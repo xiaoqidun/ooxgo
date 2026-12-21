@@ -215,6 +215,10 @@ func saveOOXMLFileAtomic(ctx context.Context, filePath string, writeFn func(io.W
 	if writeFn == nil {
 		return fmt.Errorf("%w: nil write callback", ErrNilArgument)
 	}
+	mode := os.FileMode(0o644)
+	if info, serr := os.Stat(filePath); serr == nil && info.Mode().IsRegular() {
+		mode = info.Mode().Perm()
+	}
 	dir := filepath.Dir(filePath)
 	tmpFile, err := createTempFile(dir, ".ooxgo-save-*")
 	if err != nil {
@@ -225,7 +229,7 @@ func saveOOXMLFileAtomic(ctx context.Context, filePath string, writeFn func(io.W
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
 		}
-		return os.WriteFile(filePath, buf.Bytes(), 0o644)
+		return os.WriteFile(filePath, buf.Bytes(), mode)
 	}
 	tmpPath := tmpFile.Name()
 	cleanup := true
@@ -242,6 +246,7 @@ func saveOOXMLFileAtomic(ctx context.Context, filePath string, writeFn func(io.W
 		_ = tmpFile.Close()
 		return cerr
 	}
+	_ = tmpFile.Chmod(mode)
 	if cerr := tmpFile.Close(); cerr != nil {
 		return cerr
 	}

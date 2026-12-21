@@ -39,14 +39,13 @@ import (
 	baseimg "github.com/xiaoqidun/ooxgo/internal/base/image"
 )
 
-// 默认光栅DPI、SVG浮点精度、回退光栅上限与JPEG压缩质量常量
+// 默认光栅DPI、SVG浮点精度与JPEG压缩质量常量
 const (
-	defaultRenderDPI        = 96.0
-	defaultSVGPrecision     = 3
-	defaultJPEGQuality      = 90
-	syntheticItalicSkew     = 0.22
-	syntheticBoldRatio      = 0.032
-	svgMaxFallbackRasterDim = 2048
+	defaultRenderDPI    = 96.0
+	defaultSVGPrecision = 3
+	defaultJPEGQuality  = 90
+	syntheticItalicSkew = 0.22
+	syntheticBoldRatio  = 0.032
 )
 
 // 视觉效果像素滤镜模式枚举
@@ -266,8 +265,10 @@ type textBuildResult struct {
 	bounds       gfxgo.Rect
 }
 
-// svgSceneWriter 维护单页矢量SVG序列化过程中的定义区、元素正文、诊断回调与去重编号状态
+// svgSceneWriter 维护单页矢量SVG序列化过程中的上下文、定义区、元素正文、诊断回调与去重编号状态
 type svgSceneWriter struct {
+	ctx         context.Context
+	ctxErr      error
 	prec        int
 	opts        SVGOptions
 	fonts       *fontCatalog
@@ -1603,11 +1604,11 @@ func computePageViewport(page *PageScene, opts RenderOptions) (pxW, pxH int, sca
 	return pxW, pxH, scale, transform, nil
 }
 
-// buildGFXRenderOptions 汇总页面变换、背景色、并发工作线程数与资源上限为gfxgo.RenderOptions
+// buildGFXRenderOptions 汇总页面变换、背景色、并发工作线程数与可选资源上限为gfxgo.RenderOptions（Limits为nil时不施加默认限制）
 // 入参: bg 生效页面背景色, transform 视口仿射变换矩阵, opts 渲染选项
 // 返回: gfxgo.RenderOptions gfxgo底层光栅化渲染选项
 func buildGFXRenderOptions(bg gfxgo.Color, transform gfxgo.Matrix, opts RenderOptions) gfxgo.RenderOptions {
-	limits := gfxgo.DefaultLimits()
+	var limits gfxgo.Limits
 	if opts.Limits != nil {
 		limits = *opts.Limits
 	}
@@ -3014,6 +3015,7 @@ func renderSceneToPNGCore(ctx context.Context, page *PageScene, w io.Writer, opt
 	bg := resolvePageBackground(page, opts)
 	return gfxgo.RenderPNGContext(ctx, w, scene, pxW, pxH, buildGFXRenderOptions(bg, transform, opts), gfxgo.PNGEncodeOptions{
 		CompressionLevel: 5,
+		Workers:          opts.Workers,
 		Encoder:          enc,
 		KnownOpaque:      bg.A >= 1,
 	})
@@ -3043,6 +3045,7 @@ func renderSceneToJPEGCore(ctx context.Context, page *PageScene, w io.Writer, qu
 	white := gfxgo.White
 	return gfxgo.RenderJPEGContext(ctx, w, scene, pxW, pxH, buildGFXRenderOptions(bg, transform, opts), gfxgo.JPEGEncodeOptions{
 		Quality:    quality,
+		Workers:    opts.Workers,
 		Background: &white,
 	})
 }
@@ -3068,6 +3071,7 @@ func renderSceneToSVGCore(ctx context.Context, page *PageScene, w io.Writer, opt
 		prec = defaultSVGPrecision
 	}
 	sw := &svgSceneWriter{
+		ctx:         ctx,
 		prec:        prec,
 		opts:        opts,
 		fonts:       fonts,
@@ -3637,7 +3641,7 @@ func (r *Renderer) RenderPage(ctx context.Context, index int) (*image.RGBA, erro
 	return renderSceneToRGBACore(ctx, page, r.opts, fonts, r.effectiveWarning(r.opts.Warning, fonts), imgCache)
 }
 
-// RenderPageWithOptions 使用覆盖渲染选项将指定页码光栅化为*image.RGBA图像
+// RenderPageWithOptions 使用覆盖渲染选项将指定页码光栅化为*image.RGBA图像（非零字段覆盖默认配置，零值字段继承构造时默认配置）
 // 入参: ctx 取消Context, index 0基页码索引, opts 覆盖渲染选项
 // 返回: *image.RGBA 光栅化像素图像, error 关闭、越界、取消或渲染错误
 func (r *Renderer) RenderPageWithOptions(ctx context.Context, index int, opts RenderOptions) (*image.RGBA, error) {
@@ -3651,12 +3655,13 @@ func (r *Renderer) RenderPageWithOptions(ctx context.Context, index int, opts Re
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	effOpts := r.mergeOptions(opts)
 	fonts, warn := r.fontsFor(opts, baseFonts)
 	page, err := rd.provider.pageScene(ctx, index, fonts)
 	if err != nil {
 		return nil, err
 	}
-	return renderSceneToRGBACore(ctx, page, opts, fonts, warn, imgCache)
+	return renderSceneToRGBACore(ctx, page, effOpts, fonts, warn, imgCache)
 }
 
 // RenderPagePNG 将指定页码分带流式渲染并直连无损PNG编码器写入输出流
@@ -3687,7 +3692,7 @@ func (r *Renderer) RenderPagePNG(ctx context.Context, index int, w io.Writer) er
 	return renderSceneToPNGCore(ctx, page, w, opts, fonts, r.effectiveWarning(opts.Warning, fonts), imgCache, enc)
 }
 
-// RenderPagePNGWithOptions 使用覆盖渲染选项将指定页码分带流式渲染并编码为无损PNG写入输出流
+// RenderPagePNGWithOptions 使用覆盖渲染选项将指定页码分带流式渲染并编码为无损PNG写入输出流（非零字段覆盖默认配置，零值字段继承构造时默认配置）
 // 入参: ctx 取消Context, index 0基页码索引, w 目标PNG输出流, opts 覆盖渲染选项
 // 返回: error 参数、关闭、越界、取消、渲染或写入错误
 func (r *Renderer) RenderPagePNGWithOptions(ctx context.Context, index int, w io.Writer, opts RenderOptions) error {
@@ -3704,6 +3709,7 @@ func (r *Renderer) RenderPagePNGWithOptions(ctx context.Context, index int, w io
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	effOpts := r.mergeOptions(opts)
 	fonts, warn := r.fontsFor(opts, baseFonts)
 	page, err := rd.provider.pageScene(ctx, index, fonts)
 	if err != nil {
@@ -3712,7 +3718,7 @@ func (r *Renderer) RenderPagePNGWithOptions(ctx context.Context, index int, w io
 	r.mu.Lock()
 	enc := r.pngEncoder
 	r.mu.Unlock()
-	return renderSceneToPNGCore(ctx, page, w, opts, fonts, warn, imgCache, enc)
+	return renderSceneToPNGCore(ctx, page, w, effOpts, fonts, warn, imgCache, enc)
 }
 
 // RenderPageJPEG 将指定页码分带流式渲染并直连白底JPEG编码器写入输出流
@@ -3739,7 +3745,7 @@ func (r *Renderer) RenderPageJPEG(ctx context.Context, index int, w io.Writer, q
 	return renderSceneToJPEGCore(ctx, page, w, quality, r.opts, fonts, r.effectiveWarning(r.opts.Warning, fonts), imgCache)
 }
 
-// RenderPageJPEGWithOptions 使用覆盖渲染选项将指定页码分带流式渲染并编码为白底JPEG写入输出流
+// RenderPageJPEGWithOptions 使用覆盖渲染选项将指定页码分带流式渲染并编码为白底JPEG写入输出流（非零字段覆盖默认配置，零值字段继承构造时默认配置）
 // 入参: ctx 取消Context, index 0基页码索引, w 目标JPEG输出流, quality JPEG压缩质量(1..100，非正值采用默认值), opts 覆盖渲染选项
 // 返回: error 参数、关闭、越界、取消、渲染或写入错误
 func (r *Renderer) RenderPageJPEGWithOptions(ctx context.Context, index int, w io.Writer, quality int, opts RenderOptions) error {
@@ -3756,12 +3762,13 @@ func (r *Renderer) RenderPageJPEGWithOptions(ctx context.Context, index int, w i
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	effOpts := r.mergeOptions(opts)
 	fonts, warn := r.fontsFor(opts, baseFonts)
 	page, err := rd.provider.pageScene(ctx, index, fonts)
 	if err != nil {
 		return err
 	}
-	return renderSceneToJPEGCore(ctx, page, w, quality, opts, fonts, warn, imgCache)
+	return renderSceneToJPEGCore(ctx, page, w, quality, effOpts, fonts, warn, imgCache)
 }
 
 // RenderPageSVG 将指定页码导出为高精度标准矢量SVG写入输出流
@@ -3805,6 +3812,38 @@ func (r *Renderer) state() (*Reader, *fontCatalog, *renderImageCache, error) {
 		return nil, nil, nil, os.ErrClosed
 	}
 	return rd, fonts, imgCache, nil
+}
+
+// mergeOptions 以渲染器默认配置为基准合并单次覆盖选项（非零字段覆盖，零值字段继承默认配置）
+// 入参: override 单次渲染覆盖选项
+// 返回: RenderOptions 合并后的有效渲染选项
+func (r *Renderer) mergeOptions(override RenderOptions) RenderOptions {
+	eff := r.opts
+	if override.DPI > 0 {
+		eff.DPI = override.DPI
+	}
+	if override.Scale > 0 {
+		eff.Scale = override.Scale
+	}
+	if override.Region != nil {
+		eff.Region = override.Region
+	}
+	if override.Background != nil {
+		eff.Background = override.Background
+	}
+	if override.Workers > 0 {
+		eff.Workers = override.Workers
+	}
+	if override.Limits != nil {
+		eff.Limits = override.Limits
+	}
+	if override.Fonts != nil {
+		eff.Fonts = override.Fonts
+	}
+	if override.Warning != nil {
+		eff.Warning = override.Warning
+	}
+	return eff
 }
 
 // effectiveWarning 解析当前渲染调用生效的非致命诊断回调
@@ -4022,6 +4061,9 @@ func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement
 	clipDepth := 0
 	groupDepth := 0
 	for i := 0; i < len(elems); i++ {
+		if w.ctxErr != nil {
+			return w.ctxErr
+		}
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -4067,7 +4109,9 @@ func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement
 					}
 					w.writeMatrixAttr(&w.body, el.Group.Matrix)
 					w.body.WriteByte('>')
-					_ = w.writeElements(ctx, subElems)
+					if err := w.writeElements(ctx, subElems); err != nil && w.ctxErr == nil {
+						w.ctxErr = err
+					}
 					w.body.WriteString(`</g>`)
 				})
 				i = endIdx
@@ -4107,6 +4151,9 @@ func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement
 	for clipDepth > 0 {
 		w.body.WriteString(`</g>`)
 		clipDepth--
+	}
+	if w.ctxErr != nil {
+		return w.ctxErr
 	}
 	return nil
 }
@@ -4753,20 +4800,35 @@ func (w *svgSceneWriter) rasterizePaintFallbackPattern(p ScenePaint) (string, bo
 	if scale <= 0 {
 		return "", false
 	}
-	pxW := max(1, min(svgMaxFallbackRasterDim, int(math.Ceil(b.Width()*scale))))
-	pxH := max(1, min(svgMaxFallbackRasterDim, int(math.Ceil(b.Height()*scale))))
+	ctx := w.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		if w.ctxErr == nil {
+			w.ctxErr = err
+		}
+		return "", false
+	}
+	pxW := max(1, int(math.Ceil(b.Width()*scale)))
+	pxH := max(1, int(math.Ceil(b.Height()*scale)))
 	var pb gfxgo.PathBuilder
 	pb.AddRect(b)
 	rec := gfxgo.NewRecorder()
 	rec.Fill(pb.Build(), gfxgo.FillNonZero, scenePaintToGFX(p, nil))
 	transform := gfxgo.Scale(float64(pxW)/b.Width(), float64(pxH)/b.Height()).Mul(gfxgo.Translate(-b.Min.X, -b.Min.Y))
 	bg := gfxgo.Transparent
-	rgba, err := gfxgo.RenderImage(context.Background(), rec.Finish(), pxW, pxH, gfxgo.RenderOptions{
+	rgba, err := gfxgo.RenderImage(ctx, rec.Finish(), pxW, pxH, gfxgo.RenderOptions{
 		Transform:  transform,
 		Background: &bg,
-		Limits:     gfxgo.DefaultLimits(),
 	})
 	if err != nil {
+		if ctx.Err() != nil {
+			if w.ctxErr == nil {
+				w.ctxErr = ctx.Err()
+			}
+			return "", false
+		}
 		if w.warning != nil {
 			w.warning(Diagnostic{Stage: "svg", Code: "fallbackRasterFailed", Message: err.Error()})
 		}
@@ -5491,7 +5553,9 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 			}
 			w.writeMatrixAttr(&w.body, m)
 			w.body.WriteByte('>')
-			_ = w.writeElements(context.Background(), elems)
+			if err := w.writeElements(w.ctx, elems); err != nil && w.ctxErr == nil {
+				w.ctxErr = err
+			}
 			w.body.WriteString(`</g>`)
 			if needClip {
 				w.body.WriteString(`</g>`)

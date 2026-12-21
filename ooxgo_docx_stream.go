@@ -96,7 +96,7 @@ func NewWordStreamWriter(w io.Writer, opts ...WriteOption) (*WordStreamWriter, e
 	var bodyFile *os.File
 	var bodyMem *bytes.Buffer
 	var bodyDst io.Writer
-	if tmp, err := os.CreateTemp("", "ooxgo-docx-body-*.xml"); err == nil {
+	if tmp, err := createTempFile("", "ooxgo-docx-body-*.xml"); err == nil {
 		bodyFile = tmp
 		bodyDst = tmp
 	} else {

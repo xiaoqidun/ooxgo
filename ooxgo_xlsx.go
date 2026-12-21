@@ -12887,8 +12887,8 @@ func (r *Reader) Workbook() (*Workbook, error) {
 // Layout 对内存中的Workbook执行完整打印分页排版并返回所有可见工作表的PageScene（支持WithFonts/WithWarning）
 // 入参: ctx 取消Context，nil采用Background, opts 字体与诊断相关阅读选项
 // 返回: []*PageScene 全部可见工作表分页场景切片, error 参数、取消、序列化或排版错误
-func (w *Workbook) Layout(ctx context.Context, opts ...ReaderOption) ([]*PageScene, error) {
-	if w == nil {
+func (wb *Workbook) Layout(ctx context.Context, opts ...ReaderOption) ([]*PageScene, error) {
+	if wb == nil {
 		return nil, ErrNilArgument
 	}
 	if ctx == nil {
@@ -12898,7 +12898,7 @@ func (w *Workbook) Layout(ctx context.Context, opts ...ReaderOption) ([]*PageSce
 		return nil, err
 	}
 	var buf bytes.Buffer
-	if _, err := w.WriteToContext(ctx, &buf); err != nil {
+	if _, err := wb.WriteToContext(ctx, &buf); err != nil {
 		return nil, err
 	}
 	raw := buf.Bytes()

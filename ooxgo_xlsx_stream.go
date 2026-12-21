@@ -1009,11 +1009,11 @@ func (s *xlsxStreamSST) appendItem(encBuf []byte, it xlsxSharedStringItem) ([]by
 	return encBuf, nil
 }
 
-// spillToDisk 将已有内存共享字符串刷入os.CreateTemp临时文件并释放堆切片以维持常数内存
+// spillToDisk 将已有内存共享字符串刷入临时文件并释放堆切片以维持常数内存
 // 入参: encBuf 可复用的编码临时缓冲
 // 返回: []byte 复用后的编码缓冲, error 临时文件创建或写入错误
 func (s *xlsxStreamSST) spillToDisk(encBuf []byte) ([]byte, error) {
-	f, err := os.CreateTemp("", "ooxgo-sst-*")
+	f, err := createTempFile("", "ooxgo-sst-*")
 	if err != nil {
 		return encBuf, err
 	}
