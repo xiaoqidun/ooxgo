@@ -132,26 +132,25 @@ var (
 
 // WordDocument 表示WordprocessingML结构化文档模型
 type WordDocument struct {
-	Properties         DocProperties
-	Sections           []*WordSection
-	DefaultTabStop     float64
-	MirrorMargins      bool
-	PageBackground     *gfxgo.Color
-	PageBackgroundFill *ScenePaint
-	Footnotes          []WordNote
-	Endnotes           []WordNote
-	Comments           []WordComment
-	Bookmarks          []WordBookmark
-	Lists              []WordListDef
-	Styles             []WordStyleDef
-	SDTs               []*WordSDT
-	EmbeddedFonts      []WordEmbeddedFont
-	Protection         *WordProtection
-	TrackRevisions     bool
-	UpdateFields       bool
-	RevisionMode       string
-	srcPkg             *opcPackage
-	srcMainPart        string
+	Properties     DocProperties
+	Sections       []*WordSection
+	DefaultTabStop float64
+	MirrorMargins  bool
+	PageBackground *ScenePaint
+	Footnotes      []WordNote
+	Endnotes       []WordNote
+	Comments       []WordComment
+	Bookmarks      []WordBookmark
+	Lists          []WordListDef
+	Styles         []WordStyleDef
+	SDTs           []*WordSDT
+	EmbeddedFonts  []WordEmbeddedFont
+	Protection     *WordProtection
+	TrackRevisions bool
+	UpdateFields   bool
+	RevisionMode   string
+	srcPkg         *opcPackage
+	srcMainPart    string
 }
 
 // WordEmbeddedFont 表示DOCX内嵌TTF/OTF或ODTTF混淆字体资源
@@ -199,7 +198,7 @@ type WordTextMatch struct {
 type WordProtection struct {
 	Edit                    string
 	Enforcement             bool
-	Password                string
+	Password                []byte
 	Hash                    ProtectionHash
 	WriteProtect            bool
 	WriteProtectRecommended bool
@@ -259,7 +258,7 @@ type WordSection struct {
 	DocGrid          *WordDocGrid
 	TextDirection    string
 	VerticalAlign    string
-	Bidi             bool
+	RTL              bool
 	Background       *gfxgo.Color
 }
 
@@ -367,10 +366,10 @@ type WordAnchor struct {
 	HasPctPosV     bool
 	PctWidth       float64
 	PctHeight      float64
-	DistT          float64
-	DistB          float64
-	DistL          float64
-	DistR          float64
+	DistTop        float64
+	DistBottom     float64
+	DistLeft       float64
+	DistRight      float64
 	WrapText       string
 	WrapPolygon    []gfxgo.Point
 	RelativeHeight int
@@ -399,12 +398,6 @@ type WordChart struct {
 
 // WordSmartArt 表示DOCX内嵌SmartArt图示引用
 type WordSmartArt struct {
-	SourcePart    string
-	DataRID       string
-	LayoutRID     string
-	QuickStyleRID string
-	ColorRID      string
-	DrawingRID    string
 	Width         float64
 	Height        float64
 	Inline        bool
@@ -414,6 +407,12 @@ type WordSmartArt struct {
 	Wrap          string
 	Alt           string
 	Anchor        *WordAnchor
+	sourcePart    string
+	dataRID       string
+	layoutRID     string
+	quickStyleRID string
+	colorRID      string
+	drawingRID    string
 	pkg           *opcPackage
 	theme         *themeData
 }
@@ -529,8 +528,8 @@ type WordParagraph struct {
 	ContextualSpacing   bool
 	WidowControl        *bool
 	SnapToGrid          *bool
-	Bidi                bool
-	Tabs                []WordTabStop
+	RTL                 bool
+	TabStops            []WordTabStop
 	DropCap             *WordDropCap
 	ListID              int
 	ListLevel           int
@@ -581,9 +580,9 @@ type WordRun struct {
 	SmallCaps        bool
 	Hidden           bool
 	Border           *SceneStroke
-	TextFill         *ScenePaint
-	TextStroke       *SceneStroke
-	TextEffects      *SceneEffects
+	Fill             *ScenePaint
+	Stroke           *SceneStroke
+	Effects          *SceneEffects
 	RTL              bool
 	ColumnBreak      bool
 	BreakClear       string
@@ -624,55 +623,55 @@ type WordImage struct {
 	PresetGeom   string
 	AdjustValues map[string]float64
 	Stroke       *SceneStroke
-	ColorEffects *SceneImageEffects
+	ImageEffects *SceneImageEffects
 	Effects      *SceneEffects
 	Anchor       *WordAnchor
 }
 
 // WordShape 表示行内或浮动DrawingML矢量形状、连接线、组合、画布与文本框
 type WordShape struct {
-	Preset         string
-	Width          float64
-	Height         float64
-	Inline         bool
-	X              float64
-	Y              float64
-	Rotation       float64
-	Fill           ScenePaint
-	Stroke         *SceneStroke
-	Text           []WordParagraph
-	FlipH          bool
-	FlipV          bool
-	BehindDoc      bool
-	Wrap           string
-	Anchor         *WordAnchor
-	AdjustValues   map[string]float64
-	Effects        *SceneEffects
-	Blocks         []WordBlock
-	BodyInset      [4]float64
-	HasBodyInset   [4]bool
-	TextVAlign     string
-	TextVert       string
-	TextWrap       string
-	AutoFit        string
-	FontScale      float64
-	LnSpcReduction float64
-	Children       []*WordShape
-	ChildImages    []*WordImage
-	ChildCharts    []*WordChart
-	ChildSmartArts []*WordSmartArt
-	IsGroup        bool
-	IsCanvas       bool
-	IsConnector    bool
-	BlipData       []byte
-	BlipFormat     string
-	BlipEffects    *SceneImageEffects
-	BlipCrop       gfxgo.Rect
-	rawProps       *dmlShapeProps
-	groupXfrm      *dmlTransform
-	pkg            *opcPackage
-	theme          *themeData
-	part           string
+	PresetGeom         string
+	Width              float64
+	Height             float64
+	Inline             bool
+	X                  float64
+	Y                  float64
+	Rotation           float64
+	Fill               *ScenePaint
+	Stroke             *SceneStroke
+	Paragraphs         []WordParagraph
+	FlipH              bool
+	FlipV              bool
+	BehindDoc          bool
+	Wrap               string
+	Anchor             *WordAnchor
+	AdjustValues       map[string]float64
+	Effects            *SceneEffects
+	Blocks             []WordBlock
+	TextPadding        [4]float64
+	HasTextPadding     [4]bool
+	TextVAlign         string
+	TextVert           string
+	TextWrap           string
+	TextAutoFit        string
+	TextFontScale      float64
+	TextLnSpcReduction float64
+	Children           []*WordShape
+	ChildImages        []*WordImage
+	ChildCharts        []*WordChart
+	ChildSmartArts     []*WordSmartArt
+	IsGroup            bool
+	IsCanvas           bool
+	IsConnector        bool
+	BlipData           []byte
+	BlipFormat         string
+	ImageEffects       *SceneImageEffects
+	BlipCrop           gfxgo.Rect
+	rawProps           *dmlShapeProps
+	groupXfrm          *dmlTransform
+	pkg                *opcPackage
+	theme              *themeData
+	part               string
 }
 
 // WordTable 表示WordprocessingML表格网格、布局、边距、边框与浮动定位定义
@@ -709,7 +708,7 @@ type WordTableRow struct {
 	WidthAfter  float64
 }
 
-// WordTableCell 表示表格单元格的合并跨度、对齐、底色、边框、斜线、竖排、内边距与块内容
+// WordTableCell 表示表格单元格的合并跨度、对齐、底色、边框、斜线（DiagTLBR对应左上至右下，DiagBLTR对应左下至右上）、竖排、内边距与块内容
 type WordTableCell struct {
 	Width           float64
 	ColSpan         int
@@ -724,8 +723,8 @@ type WordTableCell struct {
 	HasPadding      [4]bool
 	ExplicitBorders [4]bool
 	BorderStyles    [4]string
-	DiagTL2BR       *SceneStroke
-	DiagTR2BL       *SceneStroke
+	DiagTLBR        *SceneStroke
+	DiagBLTR        *SceneStroke
 	TextDirection   string
 	NoWrap          bool
 	borderSpecs     [4]docxBorderSpec
@@ -2398,9 +2397,9 @@ func docxShapePlainTextWithMode(sh *WordShape, revMode string) string {
 	var sb strings.Builder
 	if len(sh.Blocks) > 0 {
 		sb.WriteString(docxBlocksPlainTextWithMode(sh.Blocks, revMode))
-	} else if len(sh.Text) > 0 {
-		for i := range sh.Text {
-			if t := docxParagraphPlainTextWithMode(&sh.Text[i], revMode); t != "" {
+	} else if len(sh.Paragraphs) > 0 {
+		for i := range sh.Paragraphs {
+			if t := docxParagraphPlainTextWithMode(&sh.Paragraphs[i], revMode); t != "" {
 				if sb.Len() > 0 {
 					sb.WriteByte(' ')
 				}
@@ -2623,8 +2622,8 @@ func docxReplaceShapeText(sh *WordShape, keys []string, replacements map[string]
 	if len(sh.Blocks) > 0 {
 		total += docxReplaceBlocksText(sh.Blocks, keys, replacements)
 	}
-	for j := range sh.Text {
-		total += docxReplaceParagraphText(&sh.Text[j], keys, replacements)
+	for j := range sh.Paragraphs {
+		total += docxReplaceParagraphText(&sh.Paragraphs[j], keys, replacements)
 	}
 	for _, ch := range sh.Children {
 		total += docxReplaceShapeText(ch, keys, replacements)
@@ -3059,10 +3058,10 @@ func docxStripCommentIDsFromShape(sh *WordShape, id int) {
 		return
 	}
 	docxStripCommentIDsFromBlocks(sh.Blocks, id)
-	for i := range sh.Text {
-		sh.Text[i].CommentIDs = docxRemoveInt(sh.Text[i].CommentIDs, id)
-		for j := range sh.Text[i].Runs {
-			sh.Text[i].Runs[j].CommentIDs = docxRemoveInt(sh.Text[i].Runs[j].CommentIDs, id)
+	for i := range sh.Paragraphs {
+		sh.Paragraphs[i].CommentIDs = docxRemoveInt(sh.Paragraphs[i].CommentIDs, id)
+		for j := range sh.Paragraphs[i].Runs {
+			sh.Paragraphs[i].Runs[j].CommentIDs = docxRemoveInt(sh.Paragraphs[i].Runs[j].CommentIDs, id)
 		}
 	}
 	for _, ch := range sh.Children {
@@ -3115,8 +3114,8 @@ func docxReplaceShapeImage(sh *WordShape, placeholder string, img WordImage) int
 	if len(sh.Blocks) > 0 {
 		total += docxReplaceBlocksImage(sh.Blocks, placeholder, img)
 	}
-	for i := range sh.Text {
-		total += docxReplaceParagraphImage(&sh.Text[i], placeholder, img)
+	for i := range sh.Paragraphs {
+		total += docxReplaceParagraphImage(&sh.Paragraphs[i], placeholder, img)
 	}
 	for _, ch := range sh.Children {
 		total += docxReplaceShapeImage(ch, placeholder, img)
@@ -3334,7 +3333,7 @@ func docxPairKern(prev, cur docxInlineItem, autoDE, autoDN bool) float64 {
 	return cjkLatinAutoSpace(prevLast, curFirst, sz, autoDE, autoDN) - cjkPunctCompression(prevLast, curFirst, sz)
 }
 
-// docxComputeExcludesSpans 根据排除区集合计算单行可用多段水平区间（支持bothSides双侧绕排、through凹多边形与真实DistL/DistR）
+// docxComputeExcludesSpans 根据排除区集合计算单行可用多段水平区间（支持bothSides双侧绕排、through凹多边形与真实DistLeft/DistRight）
 // 入参: excludes 浮动排除区切片, baseL 基础左边界, baseR 基础右边界, y 当前行纵坐标, h 当前行高度
 // 返回: []docxHorizSpan 可用水平区间切片, float64 推进后纵坐标
 func docxComputeExcludesSpans(excludes []docxFloatExclude, baseL, baseR, y, h float64) ([]docxHorizSpan, float64) {
@@ -3594,21 +3593,21 @@ func docxCloneImage(im *WordImage) *WordImage {
 		}
 	}
 	cp.Stroke = cloneSceneStrokePtr(im.Stroke)
-	if im.ColorEffects != nil {
-		ce := *im.ColorEffects
-		if im.ColorEffects.ColorFrom != nil {
-			cf := *im.ColorEffects.ColorFrom
+	if im.ImageEffects != nil {
+		ce := *im.ImageEffects
+		if im.ImageEffects.ColorFrom != nil {
+			cf := *im.ImageEffects.ColorFrom
 			ce.ColorFrom = &cf
 		}
-		if im.ColorEffects.ColorTo != nil {
-			ct := *im.ColorEffects.ColorTo
+		if im.ImageEffects.ColorTo != nil {
+			ct := *im.ImageEffects.ColorTo
 			ce.ColorTo = &ct
 		}
-		if im.ColorEffects.ColorReplace != nil {
-			cr := *im.ColorEffects.ColorReplace
+		if im.ImageEffects.ColorReplace != nil {
+			cr := *im.ImageEffects.ColorReplace
 			ce.ColorReplace = &cr
 		}
-		cp.ColorEffects = &ce
+		cp.ImageEffects = &ce
 	}
 	cp.Effects = cloneSceneEffectsPtr(im.Effects)
 	cp.Anchor = docxCloneAnchor(im.Anchor)
@@ -3759,7 +3758,7 @@ func docxCloneShape(sh *WordShape) *WordShape {
 		return nil
 	}
 	cp := *sh
-	cp.Fill = cloneScenePaint(sh.Fill)
+	cp.Fill = cloneScenePaintPtr(sh.Fill)
 	cp.Stroke = cloneSceneStrokePtr(sh.Stroke)
 	cp.Anchor = docxCloneAnchor(sh.Anchor)
 	cp.Effects = cloneSceneEffectsPtr(sh.Effects)
@@ -3769,10 +3768,10 @@ func docxCloneShape(sh *WordShape) *WordShape {
 			cp.AdjustValues[k] = v
 		}
 	}
-	if len(sh.Text) > 0 {
-		cp.Text = make([]WordParagraph, len(sh.Text))
-		for i := range sh.Text {
-			cp.Text[i] = *docxCloneParagraph(&sh.Text[i])
+	if len(sh.Paragraphs) > 0 {
+		cp.Paragraphs = make([]WordParagraph, len(sh.Paragraphs))
+		for i := range sh.Paragraphs {
+			cp.Paragraphs[i] = *docxCloneParagraph(&sh.Paragraphs[i])
 		}
 	}
 	if len(sh.Blocks) > 0 {
@@ -3805,9 +3804,21 @@ func docxCloneShape(sh *WordShape) *WordShape {
 	if len(sh.BlipData) > 0 {
 		cp.BlipData = bytes.Clone(sh.BlipData)
 	}
-	if sh.BlipEffects != nil {
-		be := *sh.BlipEffects
-		cp.BlipEffects = &be
+	if sh.ImageEffects != nil {
+		be := *sh.ImageEffects
+		if sh.ImageEffects.ColorFrom != nil {
+			cf := *sh.ImageEffects.ColorFrom
+			be.ColorFrom = &cf
+		}
+		if sh.ImageEffects.ColorTo != nil {
+			ct := *sh.ImageEffects.ColorTo
+			be.ColorTo = &ct
+		}
+		if sh.ImageEffects.ColorReplace != nil {
+			cr := *sh.ImageEffects.ColorReplace
+			be.ColorReplace = &cr
+		}
+		cp.ImageEffects = &be
 	}
 	if sh.groupXfrm != nil {
 		gx := *sh.groupXfrm
@@ -3848,9 +3859,9 @@ func docxCloneRun(r WordRun) WordRun {
 	cp.Shading = docxCloneColorPtr(r.Shading)
 	cp.UnderlineColor = docxCloneColorPtr(r.UnderlineColor)
 	cp.Border = cloneSceneStrokePtr(r.Border)
-	cp.TextFill = cloneScenePaintPtr(r.TextFill)
-	cp.TextStroke = cloneSceneStrokePtr(r.TextStroke)
-	cp.TextEffects = cloneSceneEffectsPtr(r.TextEffects)
+	cp.Fill = cloneScenePaintPtr(r.Fill)
+	cp.Stroke = cloneSceneStrokePtr(r.Stroke)
+	cp.Effects = cloneSceneEffectsPtr(r.Effects)
 	cp.Image = docxCloneImage(r.Image)
 	cp.Shape = docxCloneShape(r.Shape)
 	cp.Math = docxCloneMath(r.Math)
@@ -3894,8 +3905,8 @@ func docxCloneParagraph(p *WordParagraph) *WordParagraph {
 	cp.AutoSpaceDE = docxCloneBoolPtr(p.AutoSpaceDE)
 	cp.AutoSpaceDN = docxCloneBoolPtr(p.AutoSpaceDN)
 	cp.HangingPunct = docxCloneBoolPtr(p.HangingPunct)
-	if len(p.Tabs) > 0 {
-		cp.Tabs = append([]WordTabStop(nil), p.Tabs...)
+	if len(p.TabStops) > 0 {
+		cp.TabStops = append([]WordTabStop(nil), p.TabStops...)
 	}
 	if p.DropCap != nil {
 		dc := *p.DropCap
@@ -3932,8 +3943,8 @@ func docxCloneTableCell(c WordTableCell) WordTableCell {
 		cp.Borders[i] = cloneSceneStrokePtr(c.Borders[i])
 		cp.borderSpecs[i].stroke = cloneSceneStrokePtr(c.borderSpecs[i].stroke)
 	}
-	cp.DiagTL2BR = cloneSceneStrokePtr(c.DiagTL2BR)
-	cp.DiagTR2BL = cloneSceneStrokePtr(c.DiagTR2BL)
+	cp.DiagTLBR = cloneSceneStrokePtr(c.DiagTLBR)
+	cp.DiagBLTR = cloneSceneStrokePtr(c.DiagBLTR)
 	if len(c.Blocks) > 0 {
 		cp.Blocks = docxCloneBlocks(c.Blocks)
 	}
@@ -4095,16 +4106,15 @@ func docxCloneDocument(d *WordDocument) *WordDocument {
 		return nil
 	}
 	cp := &WordDocument{
-		Properties:         docxCloneDocProperties(d.Properties),
-		DefaultTabStop:     d.DefaultTabStop,
-		MirrorMargins:      d.MirrorMargins,
-		PageBackground:     docxCloneColorPtr(d.PageBackground),
-		PageBackgroundFill: cloneScenePaintPtr(d.PageBackgroundFill),
-		TrackRevisions:     d.TrackRevisions,
-		UpdateFields:       d.UpdateFields,
-		RevisionMode:       d.RevisionMode,
-		srcPkg:             d.srcPkg,
-		srcMainPart:        d.srcMainPart,
+		Properties:     docxCloneDocProperties(d.Properties),
+		DefaultTabStop: d.DefaultTabStop,
+		MirrorMargins:  d.MirrorMargins,
+		PageBackground: cloneScenePaintPtr(d.PageBackground),
+		TrackRevisions: d.TrackRevisions,
+		UpdateFields:   d.UpdateFields,
+		RevisionMode:   d.RevisionMode,
+		srcPkg:         d.srcPkg,
+		srcMainPart:    d.srcMainPart,
 	}
 	if len(d.Sections) > 0 {
 		cp.Sections = make([]*WordSection, len(d.Sections))
@@ -4175,6 +4185,7 @@ func docxCloneDocument(d *WordDocument) *WordDocument {
 	}
 	if d.Protection != nil {
 		pr := *d.Protection
+		pr.Password = bytes.Clone(d.Protection.Password)
 		pr.Hash.Hash = bytes.Clone(d.Protection.Hash.Hash)
 		pr.Hash.Salt = bytes.Clone(d.Protection.Hash.Salt)
 		pr.WriteHash.Hash = bytes.Clone(d.Protection.WriteHash.Hash)
@@ -4239,8 +4250,8 @@ func docxFindShapeText(sh *WordShape, query string, secIdx, blkIdx int, loc stri
 		return
 	}
 	docxFindBlocksText(sh.Blocks, query, secIdx, loc, out)
-	for i := range sh.Text {
-		docxFindParagraphText(&sh.Text[i], query, secIdx, blkIdx, loc, out)
+	for i := range sh.Paragraphs {
+		docxFindParagraphText(&sh.Paragraphs[i], query, secIdx, blkIdx, loc, out)
 	}
 	for _, ch := range sh.Children {
 		docxFindShapeText(ch, query, secIdx, blkIdx, loc, out)
@@ -4348,8 +4359,8 @@ func docxReplaceShapeRegexp(sh *WordShape, re *regexp.Regexp, repl string) int {
 		return 0
 	}
 	total := docxReplaceBlocksRegexp(sh.Blocks, re, repl)
-	for i := range sh.Text {
-		total += docxReplaceParagraphRegexp(&sh.Text[i], re, repl)
+	for i := range sh.Paragraphs {
+		total += docxReplaceParagraphRegexp(&sh.Paragraphs[i], re, repl)
 	}
 	for _, ch := range sh.Children {
 		total += docxReplaceShapeRegexp(ch, re, repl)
@@ -4478,8 +4489,8 @@ func docxReplaceShapeImageByAlt(sh *WordShape, altText string, imgData []byte, e
 		return 0
 	}
 	total := docxReplaceBlocksImageByAlt(sh.Blocks, altText, imgData, ext)
-	for i := range sh.Text {
-		total += docxReplaceRunsImageByAlt(sh.Text[i].Runs, altText, imgData, ext)
+	for i := range sh.Paragraphs {
+		total += docxReplaceRunsImageByAlt(sh.Paragraphs[i].Runs, altText, imgData, ext)
 	}
 	for _, im := range sh.ChildImages {
 		if im != nil && im.Alt == altText {
@@ -4588,8 +4599,8 @@ func docxProcessShapeRevisions(sh *WordShape, accept bool) {
 		return
 	}
 	docxProcessBlocksRevisions(sh.Blocks, accept)
-	for i := range sh.Text {
-		sh.Text[i].Runs = docxProcessRunsRevisions(sh.Text[i].Runs, accept)
+	for i := range sh.Paragraphs {
+		sh.Paragraphs[i].Runs = docxProcessRunsRevisions(sh.Paragraphs[i].Runs, accept)
 	}
 	for _, ch := range sh.Children {
 		docxProcessShapeRevisions(ch, accept)
@@ -4933,8 +4944,8 @@ func docxDeleteHyperlinkInBlocks(blocks []WordBlock, uri string) int {
 			}
 			if runs[i].Shape != nil {
 				total += docxDeleteHyperlinkInBlocks(runs[i].Shape.Blocks, uri)
-				for j := range runs[i].Shape.Text {
-					stripRuns(runs[i].Shape.Text[j].Runs)
+				for j := range runs[i].Shape.Paragraphs {
+					stripRuns(runs[i].Shape.Paragraphs[j].Runs)
 				}
 			}
 		}
@@ -5081,8 +5092,8 @@ func (p *WordProtection) VerifyPassword(password []byte) bool {
 	if (len(p.WriteHash.Hash) > 0 || p.WriteHash.LegacyXOR != 0) && verifyProtectionPassword(password, p.WriteHash) {
 		return true
 	}
-	if len(p.Hash.Hash) == 0 && p.Hash.LegacyXOR == 0 && len(p.WriteHash.Hash) == 0 && p.WriteHash.LegacyXOR == 0 && p.Password != "" {
-		return subtle.ConstantTimeCompare(password, []byte(p.Password)) == 1
+	if len(p.Hash.Hash) == 0 && p.Hash.LegacyXOR == 0 && len(p.WriteHash.Hash) == 0 && p.WriteHash.LegacyXOR == 0 && len(p.Password) > 0 {
+		return subtle.ConstantTimeCompare(password, p.Password) == 1
 	}
 	return false
 }
@@ -6465,8 +6476,12 @@ func (p *docxParser) parse() (*WordDocument, error) {
 		def := docxDefaultSection()
 		doc.Sections = []*WordSection{&def}
 	}
-	doc.PageBackground = p.pageBg
-	doc.PageBackgroundFill = p.pageBgFill
+	if p.pageBgFill != nil {
+		doc.PageBackground = p.pageBgFill
+	} else if p.pageBg != nil {
+		bg := SolidScenePaint(*p.pageBg)
+		doc.PageBackground = &bg
+	}
 	doc.Footnotes = p.loadFootnotes()
 	doc.Endnotes = p.loadEndnotes()
 	doc.Comments = p.loadComments()
@@ -6571,9 +6586,9 @@ func (p *docxParser) exportStyleDefs() []WordStyleDef {
 				KeepLines:           st.pPr.keepLines,
 				PageBreakBefore:     st.pPr.pageBreakBefore,
 				ContextualSpacing:   st.pPr.contextualSpacing,
-				Bidi:                st.pPr.bidi,
+				RTL:                 st.pPr.bidi,
 				Shading:             st.pPr.shading,
-				Tabs:                st.pPr.tabs,
+				TabStops:            st.pPr.tabs,
 				ExplicitSpaceBefore: st.pPr.hasSpaceBefore,
 				ExplicitSpaceAfter:  st.pPr.hasSpaceAfter,
 				ExplicitAlign:       st.pPr.hasAlign,
@@ -8334,7 +8349,7 @@ func (p *docxParser) buildSection(sp docxSectSpec, blocks []WordBlock, prev *Wor
 		DocGrid:          sp.docGrid,
 		TextDirection:    sp.textDirection,
 		VerticalAlign:    sp.verticalAlign,
-		Bidi:             sp.bidi,
+		RTL:              sp.bidi,
 	}
 	sec.Header = p.loadHeaderFooter(sp.headerRID)
 	sec.Footer = p.loadHeaderFooter(sp.footerRID)
@@ -9114,9 +9129,9 @@ func (p *docxParser) buildWordRuns(rPr docxRPr, text, linkURI string) []WordRun 
 			Shading:          rPr.shading,
 			LinkURI:          linkURI,
 			RTL:              rPr.rtl,
-			TextFill:         rPr.textFill,
-			TextStroke:       rPr.textStroke,
-			TextEffects:      rPr.textEffects,
+			Fill:             rPr.textFill,
+			Stroke:           rPr.textStroke,
+			Effects:          rPr.textEffects,
 			hasExplicitColor: hasExpClr,
 		}
 	}
@@ -9894,12 +9909,12 @@ func (p *docxParser) parseParagraph(sc *xmlScanner, part string, tctx *docxTable
 		ContextualSpacing:   effP.contextualSpacing,
 		WidowControl:        widowPtr,
 		SnapToGrid:          snapPtr,
-		Bidi:                effP.bidi,
+		RTL:                 effP.bidi,
 		Kinsoku:             kinsokuPtr,
 		AutoSpaceDE:         autoDEPtr,
 		AutoSpaceDN:         autoDNPtr,
 		HangingPunct:        hangPtr,
-		Tabs:                effP.tabs,
+		TabStops:            effP.tabs,
 		DropCap:             effP.dropCap,
 		Bookmarks:           paraBookmarks,
 		CommentIDs:          paraCommentIDs,
@@ -10270,8 +10285,8 @@ func (p *docxParser) parseTable(sc *xmlScanner, part string) *WordTable {
 				ExplicitBorders: cExpBorders,
 				Padding:         pad,
 				HasPadding:      hasPad,
-				DiagTL2BR:       diagTL,
-				DiagTR2BL:       diagTR,
+				DiagTLBR:        diagTL,
+				DiagBLTR:        diagTR,
 				TextDirection:   effTc.textDirection,
 				NoWrap:          effTc.noWrap,
 				Blocks:          parsedCell.blocks,
@@ -10805,7 +10820,7 @@ func (e *docxLayoutEngine) buildSectionColumns(pb *docxPageBuilder, sec *WordSec
 		if totalSpec > availW && totalSpec > 0 {
 			scale = availW / totalSpec
 		}
-		if sec.Bidi {
+		if sec.RTL {
 			x := contentR
 			for _, c := range cols.Cols {
 				cw := math.Max(c.Width, 24.0) * scale
@@ -10837,7 +10852,7 @@ func (e *docxLayoutEngine) buildSectionColumns(pb *docxPageBuilder, sec *WordSec
 		bounds[i] = [2]float64{x, x + cw}
 		x += cw + gap
 	}
-	if sec.Bidi {
+	if sec.RTL {
 		for l, r := 0, len(bounds)-1; l < r; l, r = l+1, r-1 {
 			bounds[l], bounds[r] = bounds[r], bounds[l]
 		}
@@ -11257,7 +11272,7 @@ func (e *docxLayoutEngine) pageContentX(pb *docxPageBuilder) (float64, float64) 
 		ml, mr = mr, ml
 	}
 	if !sec.GutterTop && sec.Gutter > 0 {
-		gutterRight := (mirror && isEven) != sec.Bidi
+		gutterRight := (mirror && isEven) != sec.RTL
 		if gutterRight {
 			mr += sec.Gutter
 		} else {
@@ -11770,8 +11785,8 @@ func (e *docxLayoutEngine) placeFloatObj(pb *docxPageBuilder, fo docxFloatObj, b
 				for _, prev := range target.placedFloats {
 					if docxRectsOverlap(bounds, prev) {
 						dT := 2.0
-						if anc != nil && anc.DistT > dT {
-							dT = anc.DistT
+						if anc != nil && anc.DistTop > dT {
+							dT = anc.DistTop
 						}
 						bounds = gfxgo.RectXYWH(bounds.Min.X, prev.Max.Y+dT, bounds.Width(), bounds.Height())
 						shifted = true
@@ -11812,7 +11827,7 @@ func (e *docxLayoutEngine) placeFloatObj(pb *docxPageBuilder, fo docxFloatObj, b
 		wt := ""
 		var poly []gfxgo.Point
 		if anc != nil {
-			dL, dR, dT, dB = anc.DistL, anc.DistR, anc.DistT, anc.DistB
+			dL, dR, dT, dB = anc.DistLeft, anc.DistRight, anc.DistTop, anc.DistBottom
 			wt = anc.WrapText
 			poly = anc.WrapPolygon
 		}
@@ -11921,11 +11936,11 @@ func (e *docxLayoutEngine) placeFloatObj(pb *docxPageBuilder, fo docxFloatObj, b
 			if registerExclude && h0.WrapType != "" && h0.WrapType != "none" {
 				b := gfxgo.RectXYWH(h0.Bounds.Min.X+dx, h0.Bounds.Min.Y+dy, h0.Bounds.Width(), h0.Bounds.Height())
 				addExclude(pb, b, h0.WrapType, &WordAnchor{
-					DistL:    math.Max(h0.MarginLeft, docxFloatWrapMargin),
-					DistR:    math.Max(h0.MarginRight, docxFloatWrapMargin),
-					DistT:    math.Max(h0.MarginTop, docxFloatWrapMargin),
-					DistB:    math.Max(h0.MarginBottom, docxFloatWrapMargin),
-					WrapText: h0.WrapSide,
+					DistLeft:   math.Max(h0.MarginLeft, docxFloatWrapMargin),
+					DistRight:  math.Max(h0.MarginRight, docxFloatWrapMargin),
+					DistTop:    math.Max(h0.MarginTop, docxFloatWrapMargin),
+					DistBottom: math.Max(h0.MarginBottom, docxFloatWrapMargin),
+					WrapText:   h0.WrapSide,
 				})
 			}
 		}
@@ -12019,7 +12034,7 @@ func (e *docxLayoutEngine) layoutFlowParagraph(p *WordParagraph, contentL, avail
 	dropCharText, dropCharRun, dropPara, dropWholePara := docxExtractDropCap(p, revMode)
 	allItems := e.tokenizeParagraph(dropPara)
 	var barTabs []float64
-	for _, ts := range p.Tabs {
+	for _, ts := range p.TabStops {
 		if ts.Align == "bar" {
 			barTabs = append(barTabs, ts.Pos)
 		}
@@ -12935,7 +12950,7 @@ func (e *docxLayoutEngine) splitOverwideWord(item docxInlineItem, maxW float64) 
 func (e *docxLayoutEngine) findNextTabStop(p *WordParagraph, absX float64, isFirstLine bool) (float64, string, string) {
 	if isFirstLine && p.FirstLine < 0 && absX < p.IndentLeft-0.5 {
 		hasEarlier := false
-		for _, ts := range p.Tabs {
+		for _, ts := range p.TabStops {
 			if ts.Align != "bar" && ts.Align != "clear" && ts.Pos > absX+0.5 && ts.Pos < p.IndentLeft-0.5 {
 				hasEarlier = true
 				break
@@ -12945,7 +12960,7 @@ func (e *docxLayoutEngine) findNextTabStop(p *WordParagraph, absX float64, isFir
 			return p.IndentLeft, "left", ""
 		}
 	}
-	for _, ts := range p.Tabs {
+	for _, ts := range p.TabStops {
 		if ts.Align == "bar" || ts.Align == "clear" {
 			continue
 		}
@@ -12970,7 +12985,7 @@ func (e *docxLayoutEngine) breakParagraph(p *WordParagraph, baseL, availW, start
 		return nil, 0
 	}
 	var barTabs []float64
-	for _, ts := range p.Tabs {
+	for _, ts := range p.TabStops {
 		if ts.Align == "bar" {
 			barTabs = append(barTabs, ts.Pos)
 		}
@@ -13398,14 +13413,14 @@ func (e *docxLayoutEngine) breakParagraphItems(p *WordParagraph, origItems []doc
 	return lines, totalH
 }
 
-// shapeLineBiDiItems 接入reorderBidiRuns对含RTL或p.Bidi段落的单行跨Run执行UAX#9阿拉伯连写、括号镜像与精确视觉重排
+// shapeLineBiDiItems 接入reorderBidiRuns对含RTL或p.RTL段落的单行跨Run执行UAX#9阿拉伯连写、括号镜像与精确视觉重排
 // 入参: p 段落指针, items 单行内联原子切片
 // 返回: []docxInlineItem 视觉重排后的内联原子切片
 func (e *docxLayoutEngine) shapeLineBiDiItems(p *WordParagraph, items []docxInlineItem) []docxInlineItem {
 	if len(items) == 0 {
 		return items
 	}
-	hasRTL := p.Bidi
+	hasRTL := p.RTL
 	if !hasRTL {
 		for _, it := range items {
 			if it.kind == docxInlineText && (it.isRTL || it.run.RTL || containsRTLRune(it.text)) {
@@ -13442,7 +13457,7 @@ func (e *docxLayoutEngine) shapeLineBiDiItems(p *WordParagraph, items []docxInli
 		segs := make([]bidiSeg, 0, len(span))
 		for i := 0; i < len(span); {
 			if span[i].kind != docxInlineText {
-				segs = append(segs, bidiSeg{base: span[i], text: "\uFFFC", runRTL: p.Bidi, nonText: true})
+				segs = append(segs, bidiSeg{base: span[i], text: "\uFFFC", runRTL: p.RTL, nonText: true})
 				i++
 				continue
 			}
@@ -13456,7 +13471,7 @@ func (e *docxLayoutEngine) shapeLineBiDiItems(p *WordParagraph, items []docxInli
 			}
 			shaped := shapeArabicPresentationForms(sb.String())
 			rRTL := span[i].run.RTL
-			if !rRTL && p.Bidi && (containsRTLRune(shaped) || strings.TrimSpace(shaped) == "") {
+			if !rRTL && p.RTL && (containsRTLRune(shaped) || strings.TrimSpace(shaped) == "") {
 				rRTL = true
 			}
 			segs = append(segs, bidiSeg{base: span[i], text: shaped, runRTL: rRTL})
@@ -13468,7 +13483,7 @@ func (e *docxLayoutEngine) shapeLineBiDiItems(p *WordParagraph, items []docxInli
 			texts[i] = sg.text
 			runRTLs[i] = sg.runRTL
 		}
-		vSpans := reorderBidiRuns(texts, runRTLs, p.Bidi)
+		vSpans := reorderBidiRuns(texts, runRTLs, p.RTL)
 		if len(vSpans) == 0 {
 			return span
 		}
@@ -13801,7 +13816,7 @@ func (e *docxLayoutEngine) emitLineElements(p *WordParagraph, ln docxLineBox, ba
 		if docxEffectiveColor(ra.Color) != docxEffectiveColor(rb.Color) || ra.LinkURI != rb.LinkURI {
 			return false
 		}
-		if (ra.Border == nil) != (rb.Border == nil) || (ra.TextFill == nil) != (rb.TextFill == nil) || (ra.TextStroke == nil) != (rb.TextStroke == nil) {
+		if (ra.Border == nil) != (rb.Border == nil) || (ra.Fill == nil) != (rb.Fill == nil) || (ra.Stroke == nil) != (rb.Stroke == nil) {
 			return false
 		}
 		bga, bgb := effBg(ra), effBg(rb)
@@ -13876,9 +13891,9 @@ func (e *docxLayoutEngine) emitLineElements(p *WordParagraph, ln docxLineBox, ba
 				CharScaleX:     r.CharScaleX,
 				Color:          docxEffectiveColor(r.Color),
 				Background:     effBg(r),
-				Fill:           r.TextFill,
-				Stroke:         r.TextStroke,
-				Effects:        r.TextEffects,
+				Fill:           r.Fill,
+				Stroke:         r.Stroke,
+				Effects:        r.Effects,
 				Text:           sb.String(),
 				Glyphs:         glyphs,
 				Matrix:         gfxgo.Identity(),
@@ -14283,7 +14298,7 @@ func (e *docxLayoutEngine) layoutConstrainedBlocks(blocks []WordBlock, width flo
 					wt := ""
 					var poly []gfxgo.Point
 					if anc != nil {
-						dL, dR, dT, dB = anc.DistL, anc.DistR, anc.DistT, anc.DistB
+						dL, dR, dT, dB = anc.DistLeft, anc.DistRight, anc.DistTop, anc.DistBottom
 						wt = anc.WrapText
 						poly = anc.WrapPolygon
 					}
@@ -14303,7 +14318,7 @@ func (e *docxLayoutEngine) layoutConstrainedBlocks(blocks []WordBlock, width flo
 			}
 			paraY0 := y
 			var barTabs []float64
-			for _, ts := range p.Tabs {
+			for _, ts := range p.TabStops {
 				if ts.Align == "bar" {
 					barTabs = append(barTabs, ts.Pos)
 				}
@@ -14768,7 +14783,7 @@ func (e *docxLayoutEngine) emitTableSlice(tbl *WordTable, tableID string, colWid
 				lk.Bounds = gfxgo.RectXYWH(lk.Bounds.Min.X+dx, lk.Bounds.Min.Y+dy, lk.Bounds.Width(), lk.Bounds.Height())
 				links = append(links, lk)
 			}
-			drawCellBorders(cellRect, cl.cell.Borders, cl.cell.BorderStyles, cl.cell.DiagTL2BR, cl.cell.DiagTR2BL, si == 0, endSlice == sliceRows)
+			drawCellBorders(cellRect, cl.cell.Borders, cl.cell.BorderStyles, cl.cell.DiagTLBR, cl.cell.DiagBLTR, si == 0, endSlice == sliceRows)
 			sceneCells = append(sceneCells, SceneTableCell{
 				Row:        si,
 				Col:        c0,
@@ -15140,11 +15155,11 @@ func (e *docxLayoutEngine) emitSplitTableRowBlocks(tbl *WordTable, tableID strin
 			borderElems = append(borderElems, docxEmitBorderElements(cellRect.Min.X, cellRect.Min.Y, cellRect.Min.X, cellRect.Max.Y, bdrs[3], styles[3])...)
 		}
 		if isFirst && isLast {
-			if cl.cell.DiagTL2BR != nil {
-				borderElems = append(borderElems, docxEmitBorderElements(cellRect.Min.X, cellRect.Min.Y, cellRect.Max.X, cellRect.Max.Y, cl.cell.DiagTL2BR, "")...)
+			if cl.cell.DiagTLBR != nil {
+				borderElems = append(borderElems, docxEmitBorderElements(cellRect.Min.X, cellRect.Min.Y, cellRect.Max.X, cellRect.Max.Y, cl.cell.DiagTLBR, "")...)
 			}
-			if cl.cell.DiagTR2BL != nil {
-				borderElems = append(borderElems, docxEmitBorderElements(cellRect.Max.X, cellRect.Min.Y, cellRect.Min.X, cellRect.Max.Y, cl.cell.DiagTR2BL, "")...)
+			if cl.cell.DiagBLTR != nil {
+				borderElems = append(borderElems, docxEmitBorderElements(cellRect.Max.X, cellRect.Min.Y, cellRect.Min.X, cellRect.Max.Y, cl.cell.DiagBLTR, "")...)
 			}
 		}
 		sceneCells = append(sceneCells, SceneTableCell{
@@ -15479,7 +15494,7 @@ func (e *docxLayoutEngine) layoutFlowTable(tbl *WordTable, contentL, availW floa
 								allItems := e.tokenizeParagraph(st.curPara)
 								if startItem < len(allItems) {
 									var barTabs []float64
-									for _, ts := range st.curPara.Tabs {
+									for _, ts := range st.curPara.TabStops {
 										if ts.Align == "bar" {
 											barTabs = append(barTabs, ts.Pos)
 										}

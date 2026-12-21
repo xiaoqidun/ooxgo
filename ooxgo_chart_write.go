@@ -252,8 +252,7 @@ type ChartSeries struct {
 	Fill            *ScenePaint
 	Stroke          *SceneStroke
 	DataLabels      *ChartDataLabels
-	Trendline       string
-	TrendlineSpec   *ChartTrendline
+	Trendline       *ChartTrendline
 	ErrorBars       *ChartErrorBars
 	DataPoints      []ChartDataPoint
 	Subtotals       []int
@@ -1048,8 +1047,7 @@ func parsePublicChartXMLWithTheme(data []byte, theme *themeData) (*Chart, error)
 				ps.DataLabels = chartDataLabelsToPublic(s.dLbls)
 			}
 			if len(s.trendlines) > 0 {
-				ps.Trendline = s.trendlines[0].kind
-				ps.TrendlineSpec = chartTrendlineToPublic(&s.trendlines[0], theme)
+				ps.Trendline = chartTrendlineToPublic(&s.trendlines[0], theme)
 			}
 			if len(s.errBars) > 0 {
 				ps.ErrorBars = chartErrBarsToPublic(&s.errBars[0], theme)
@@ -1498,17 +1496,14 @@ func chartAppendDataLabelsXML(buf []byte, dl *ChartDataLabels, plotType ChartTyp
 	return append(buf, `</c:dLbls>`...)
 }
 
-// chartAppendTrendlineSpecXML 按ECMA-376 CT_Trendline严格子元素顺序写出完整<c:trendline>节点
-// 入参: buf 目标XML字节缓冲, spec 完整趋势线配置指针, fallbackKind 简写趋势线类型回退值
+// chartAppendTrendlineXML 按ECMA-376 CT_Trendline严格子元素顺序写出完整<c:trendline>节点
+// 入参: buf 目标XML字节缓冲, spec 趋势线配置指针
 // 返回: []byte 追加完成后的XML字节缓冲
-func chartAppendTrendlineSpecXML(buf []byte, spec *ChartTrendline, fallbackKind string) []byte {
+func chartAppendTrendlineXML(buf []byte, spec *ChartTrendline) []byte {
 	if spec == nil {
-		return chartAppendTrendlineXML(buf, fallbackKind)
+		return buf
 	}
 	k := strings.TrimSpace(spec.Type)
-	if k == "" {
-		k = strings.TrimSpace(fallbackKind)
-	}
 	switch k {
 	case "linear", "exp", "log", "poly", "power", "movingAvg":
 	default:
@@ -1633,27 +1628,6 @@ func chartAppendDataPointsXML(buf []byte, dpts []ChartDataPoint, plotType ChartT
 		buf = append(buf, `</c:dPt>`...)
 	}
 	return buf
-}
-
-// chartAppendTrendlineXML 按ECMA-376规范写出<c:trendline>趋势线拟合配置节点
-// 入参: buf 目标XML字节缓冲, kind 趋势线类型枚举
-// 返回: []byte 追加完成后的XML字节缓冲
-func chartAppendTrendlineXML(buf []byte, kind string) []byte {
-	k := strings.TrimSpace(kind)
-	switch k {
-	case "linear", "exp", "log", "poly", "power", "movingAvg":
-	default:
-		return buf
-	}
-	buf = append(buf, `<c:trendline><c:trendlineType val="`...)
-	buf = append(buf, k...)
-	buf = append(buf, `"/>`...)
-	if k == "poly" {
-		buf = append(buf, `<c:order val="2"/>`...)
-	} else if k == "movingAvg" {
-		buf = append(buf, `<c:period val="2"/>`...)
-	}
-	return append(buf, `</c:trendline>`...)
 }
 
 // chartAppendMarkerXML 写出折线图、散点图或雷达图数据点<c:marker>标记符号节点
@@ -2051,7 +2025,7 @@ func chartAppendSeriesXML(buf []byte, plotType ChartType, item chartWriteSeriesI
 		buf = append(buf, `<c:invertIfNegative val="0"/>`...)
 		buf = chartAppendDataPointsXML(buf, s.DataPoints, plotType)
 		buf = chartAppendDataLabelsXML(buf, s.DataLabels, plotType)
-		buf = chartAppendTrendlineSpecXML(buf, s.TrendlineSpec, s.Trendline)
+		buf = chartAppendTrendlineXML(buf, s.Trendline)
 		buf = chartAppendErrorBarsXML(buf, s.ErrorBars)
 		buf = chartAppendCategoryXML(buf, catFormula, cats)
 		buf = chartAppendNumericXML(buf, "c:val", s.ValueFormula, s.Values, valNumFmt)
@@ -2059,7 +2033,7 @@ func chartAppendSeriesXML(buf []byte, plotType ChartType, item chartWriteSeriesI
 		buf = chartAppendMarkerXML(buf, s.Marker)
 		buf = chartAppendDataPointsXML(buf, s.DataPoints, plotType)
 		buf = chartAppendDataLabelsXML(buf, s.DataLabels, plotType)
-		buf = chartAppendTrendlineSpecXML(buf, s.TrendlineSpec, s.Trendline)
+		buf = chartAppendTrendlineXML(buf, s.Trendline)
 		buf = chartAppendErrorBarsXML(buf, s.ErrorBars)
 		buf = chartAppendCategoryXML(buf, catFormula, cats)
 		buf = chartAppendNumericXML(buf, "c:val", s.ValueFormula, s.Values, valNumFmt)
@@ -2067,7 +2041,7 @@ func chartAppendSeriesXML(buf []byte, plotType ChartType, item chartWriteSeriesI
 	case ChartArea:
 		buf = chartAppendDataPointsXML(buf, s.DataPoints, plotType)
 		buf = chartAppendDataLabelsXML(buf, s.DataLabels, plotType)
-		buf = chartAppendTrendlineSpecXML(buf, s.TrendlineSpec, s.Trendline)
+		buf = chartAppendTrendlineXML(buf, s.Trendline)
 		buf = chartAppendErrorBarsXML(buf, s.ErrorBars)
 		buf = chartAppendCategoryXML(buf, catFormula, cats)
 		buf = chartAppendNumericXML(buf, "c:val", s.ValueFormula, s.Values, valNumFmt)
@@ -2085,7 +2059,7 @@ func chartAppendSeriesXML(buf []byte, plotType ChartType, item chartWriteSeriesI
 		buf = chartAppendMarkerXML(buf, s.Marker)
 		buf = chartAppendDataPointsXML(buf, s.DataPoints, plotType)
 		buf = chartAppendDataLabelsXML(buf, s.DataLabels, plotType)
-		buf = chartAppendTrendlineSpecXML(buf, s.TrendlineSpec, s.Trendline)
+		buf = chartAppendTrendlineXML(buf, s.Trendline)
 		buf = chartAppendErrorBarsXML(buf, s.ErrorBars)
 		xVals := s.XValues
 		if len(xVals) == 0 && s.XFormula == "" && len(s.Values) > 0 {
@@ -2101,7 +2075,7 @@ func chartAppendSeriesXML(buf []byte, plotType ChartType, item chartWriteSeriesI
 		buf = append(buf, `<c:invertIfNegative val="0"/>`...)
 		buf = chartAppendDataPointsXML(buf, s.DataPoints, plotType)
 		buf = chartAppendDataLabelsXML(buf, s.DataLabels, plotType)
-		buf = chartAppendTrendlineSpecXML(buf, s.TrendlineSpec, s.Trendline)
+		buf = chartAppendTrendlineXML(buf, s.Trendline)
 		buf = chartAppendErrorBarsXML(buf, s.ErrorBars)
 		xVals := s.XValues
 		if len(xVals) == 0 && s.XFormula == "" && len(s.Values) > 0 {

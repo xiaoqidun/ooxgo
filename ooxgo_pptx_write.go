@@ -403,7 +403,7 @@ func pptxAppendPaintXMLWithMedia(buf []byte, paint *ScenePaint, bounds gfxgo.Rec
 			}
 		}
 		return append(buf, `</a:gradFill>`...)
-	case ScenePaintRadial, ScenePaintPathGrad:
+	case ScenePaintRadial, ScenePaintPathGradient:
 		if len(paint.Stops) == 0 {
 			return append(buf, `<a:noFill/>`...)
 		}
@@ -426,7 +426,7 @@ func pptxAppendPaintXMLWithMedia(buf []byte, paint *ScenePaint, bounds gfxgo.Rec
 		}
 		pathType := paint.PathType
 		if pathType == "" {
-			if paint.Kind == ScenePaintPathGrad {
+			if paint.Kind == ScenePaintPathGradient {
 				pathType = "rect"
 			} else {
 				pathType = "circle"
@@ -928,7 +928,7 @@ func pptxAppendBodyPrXML(buf []byte, el SlideElement) []byte {
 	}
 	buf = append(buf, '>')
 	if hasWarp {
-		buf = pptxAppendWarpXML(buf, el.TextWarp, el.TextWarpAdjusts)
+		buf = pptxAppendWarpXML(buf, el.TextWarp, el.TextWarpAdjustValues)
 	}
 	switch el.TextAutoFit {
 	case "none":
@@ -940,9 +940,9 @@ func pptxAppendBodyPrXML(buf []byte, el SlideElement) []byte {
 			buf = strconv.AppendInt(buf, int64(math.Round(el.TextFontScale*100000.0)), 10)
 			buf = append(buf, '"')
 		}
-		if el.TextLnSpcRed > 0 {
+		if el.TextLnSpcReduction > 0 {
 			buf = append(buf, ` lnSpcReduction="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(el.TextLnSpcRed*100000.0)), 10)
+			buf = strconv.AppendInt(buf, int64(math.Round(el.TextLnSpcReduction*100000.0)), 10)
 			buf = append(buf, '"')
 		}
 		buf = append(buf, `/>`...)
@@ -997,9 +997,9 @@ func pptxAppendCellBodyPrXML(buf []byte, cell SlideTableCell) []byte {
 			buf = strconv.AppendInt(buf, int64(math.Round(cell.TextFontScale*100000.0)), 10)
 			buf = append(buf, '"')
 		}
-		if cell.TextLnSpcRed > 0 {
+		if cell.TextLnSpcReduction > 0 {
 			buf = append(buf, ` lnSpcReduction="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(cell.TextLnSpcRed*100000.0)), 10)
+			buf = strconv.AppendInt(buf, int64(math.Round(cell.TextLnSpcReduction*100000.0)), 10)
 			buf = append(buf, '"')
 		}
 		return append(buf, `/></a:bodyPr>`...)
@@ -1082,26 +1082,26 @@ func pptxAppendRunPrXML(buf []byte, r SlideRun, addLink func(string) string, add
 		buf = append(buf, `<a:latin typeface="`...)
 		buf = appendXMLEscaped(buf, r.FontFamily)
 		buf = append(buf, `"/>`...)
-		ea := r.EAFont
+		ea := r.FontEastAsia
 		if ea == "" {
 			ea = r.FontFamily
 		}
 		buf = append(buf, `<a:ea typeface="`...)
 		buf = appendXMLEscaped(buf, ea)
 		buf = append(buf, `"/>`...)
-	} else if r.EAFont != "" {
+	} else if r.FontEastAsia != "" {
 		buf = append(buf, `<a:ea typeface="`...)
-		buf = appendXMLEscaped(buf, r.EAFont)
+		buf = appendXMLEscaped(buf, r.FontEastAsia)
 		buf = append(buf, `"/>`...)
 	}
-	if r.CSFont != "" {
+	if r.FontCS != "" {
 		buf = append(buf, `<a:cs typeface="`...)
-		buf = appendXMLEscaped(buf, r.CSFont)
+		buf = appendXMLEscaped(buf, r.FontCS)
 		buf = append(buf, `"/>`...)
 	}
-	if r.SymFont != "" {
+	if r.FontSymbol != "" {
 		buf = append(buf, `<a:sym typeface="`...)
-		buf = appendXMLEscaped(buf, r.SymFont)
+		buf = appendXMLEscaped(buf, r.FontSymbol)
 		buf = append(buf, `"/>`...)
 	}
 	if r.LinkURI != "" && addLink != nil {
@@ -1203,7 +1203,7 @@ func pptxAppendParagraphsXML(buf []byte, paras []SlideParagraph, addLink func(ur
 				buf = append(buf, `"/>`...)
 			}
 			if len(p.BulletImage) > 0 && addMedia != nil {
-				if rid, ok := addMedia(p.BulletImage, p.BulletImageFmt); ok {
+				if rid, ok := addMedia(p.BulletImage, p.BulletImageFormat); ok {
 					buf = append(buf, `<a:buBlip><a:blip r:embed="`...)
 					buf = appendXMLEscaped(buf, rid)
 					buf = append(buf, `"/></a:buBlip>`...)
@@ -1509,9 +1509,9 @@ func pptxAppendChartXML(buf []byte, el SlideElement, shapeID int, name string, a
 	buf = strconv.AppendInt(buf, int64(shapeID), 10)
 	buf = append(buf, `" name="`...)
 	buf = appendXMLEscaped(buf, name)
-	if el.AltText != "" {
+	if el.Alt != "" {
 		buf = append(buf, `" descr="`...)
-		buf = appendXMLEscaped(buf, el.AltText)
+		buf = appendXMLEscaped(buf, el.Alt)
 	}
 	buf = append(buf, `"`...)
 	if el.LinkURI != "" && addLink != nil {
@@ -1723,9 +1723,9 @@ func pptxAppendMediaXML(buf []byte, el SlideElement, shapeID int, name string, a
 	buf = strconv.AppendInt(buf, int64(shapeID), 10)
 	buf = append(buf, `" name="`...)
 	buf = appendXMLEscaped(buf, name)
-	if el.AltText != "" {
+	if el.Alt != "" {
 		buf = append(buf, `" descr="`...)
-		buf = appendXMLEscaped(buf, el.AltText)
+		buf = appendXMLEscaped(buf, el.Alt)
 	}
 	buf = append(buf, `"`...)
 	if el.LinkURI != "" && addLink != nil {
@@ -1764,7 +1764,7 @@ func pptxAppendMediaXML(buf []byte, el SlideElement, shapeID int, name string, a
 	if el.CustomPath != nil && !el.CustomPath.Empty() {
 		buf = pptxAppendCustomGeomXML(buf, *el.CustomPath, el.Bounds.Width(), el.Bounds.Height())
 	} else {
-		buf = pptxAppendPresetGeomXML(buf, el.Preset, el.Adjusts)
+		buf = pptxAppendPresetGeomXML(buf, el.PresetGeom, el.AdjustValues)
 	}
 	if el.Stroke != nil {
 		buf = pptxAppendStrokeXML(buf, "a:ln", el.Stroke, gfxgo.RectXYWH(0, 0, el.Bounds.Width(), el.Bounds.Height()))
@@ -1880,9 +1880,9 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, ne
 		buf = strconv.AppendInt(buf, int64(shapeID), 10)
 		buf = append(buf, `" name="`...)
 		buf = appendXMLEscaped(buf, name)
-		if el.AltText != "" {
+		if el.Alt != "" {
 			buf = append(buf, `" descr="`...)
-			buf = appendXMLEscaped(buf, el.AltText)
+			buf = appendXMLEscaped(buf, el.Alt)
 		}
 		buf = append(buf, `"`...)
 		if el.LinkURI != "" {
@@ -1936,7 +1936,7 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, ne
 		if el.CustomPath != nil && !el.CustomPath.Empty() {
 			buf = pptxAppendCustomGeomXML(buf, *el.CustomPath, el.Bounds.Width(), el.Bounds.Height())
 		} else {
-			buf = pptxAppendPresetGeomXML(buf, el.Preset, el.Adjusts)
+			buf = pptxAppendPresetGeomXML(buf, el.PresetGeom, el.AdjustValues)
 		}
 		if el.Stroke != nil {
 			buf = pptxAppendStrokeXML(buf, "a:ln", el.Stroke, gfxgo.RectXYWH(0, 0, el.Bounds.Width(), el.Bounds.Height()))
@@ -1953,9 +1953,9 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, ne
 		buf = strconv.AppendInt(buf, int64(shapeID), 10)
 		buf = append(buf, `" name="`...)
 		buf = appendXMLEscaped(buf, name)
-		if el.AltText != "" {
+		if el.Alt != "" {
 			buf = append(buf, `" descr="`...)
-			buf = appendXMLEscaped(buf, el.AltText)
+			buf = appendXMLEscaped(buf, el.Alt)
 		}
 		buf = append(buf, `"`...)
 		if el.LinkURI != "" {
@@ -1992,7 +1992,7 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, ne
 		if el.CustomPath != nil && !el.CustomPath.Empty() {
 			buf = pptxAppendCustomGeomXML(buf, *el.CustomPath, el.Bounds.Width(), el.Bounds.Height())
 		} else {
-			buf = pptxAppendPresetGeomXML(buf, el.Preset, el.Adjusts)
+			buf = pptxAppendPresetGeomXML(buf, el.PresetGeom, el.AdjustValues)
 		}
 		localBounds := gfxgo.RectXYWH(0, 0, el.Bounds.Width(), el.Bounds.Height())
 		buf = pptxAppendPaintXMLWithMedia(buf, el.Fill, localBounds, addMedia)
@@ -2230,10 +2230,10 @@ func pptxResolveProtectionHash(prot *PresentationProtection) (ProtectionHash, bo
 	if len(prot.Hash.Hash) > 0 {
 		return prot.Hash, true
 	}
-	if prot.Password == "" {
+	if len(prot.Password) == 0 {
 		return ProtectionHash{}, false
 	}
-	ph, err := hashProtectionPassword([]byte(prot.Password), prot.Hash.Algorithm, prot.Hash.SpinCount)
+	ph, err := hashProtectionPassword(prot.Password, prot.Hash.Algorithm, prot.Hash.SpinCount)
 	if err != nil {
 		return ProtectionHash{}, false
 	}
@@ -2782,7 +2782,7 @@ func pptxBuildLegacyCommentsXML(ctx *pptxWriteContext, comments []SlideComment) 
 	buf = append(buf, pptxNSP...)
 	buf = append(buf, `">`...)
 	for i, c := range comments {
-		aid := ctx.pptxRegisterLegacyAuthor(c.Author, c.AuthorInitials)
+		aid := ctx.pptxRegisterLegacyAuthor(c.Author, c.Initials)
 		dt := c.Date
 		if dt == "" {
 			dt = time.Now().UTC().Format("2006-01-02T15:04:05.000")
@@ -2888,7 +2888,7 @@ func pptxBuildModernCommentsXML(ctx *pptxWriteContext, slideNum int, comments []
 	sldID := 256 + slideNum - 1
 	cID := 387212800 + slideNum
 	for i, c := range comments {
-		aid := ctx.pptxRegisterModernAuthor(c.Author, c.AuthorInitials, c.AuthorID)
+		aid := ctx.pptxRegisterModernAuthor(c.Author, c.Initials, c.AuthorID)
 		cid := c.ID
 		if !pptxIsValidGUID(cid) {
 			cid = fmt.Sprintf("{C000%04X-0000-4000-8000-%012X}", slideNum&0xFFFF, i+1)
@@ -2921,7 +2921,7 @@ func pptxBuildModernCommentsXML(ctx *pptxWriteContext, slideNum int, comments []
 		if len(c.Replies) > 0 {
 			buf = append(buf, `<p188:replyLst>`...)
 			for ri, rep := range c.Replies {
-				raid := ctx.pptxRegisterModernAuthor(rep.Author, rep.AuthorInitials, rep.AuthorID)
+				raid := ctx.pptxRegisterModernAuthor(rep.Author, rep.Initials, rep.AuthorID)
 				rcid := rep.ID
 				if !pptxIsValidGUID(rcid) {
 					rcid = fmt.Sprintf("{E000%04X-%04X-4000-8000-%012X}", slideNum&0xFFFF, (i+1)&0xFFFF, ri+1)
@@ -2951,7 +2951,7 @@ func pptxBuildModernCommentsXML(ctx *pptxWriteContext, slideNum int, comments []
 // pptxWriteEmbeddedFonts 将Presentation.EmbeddedFonts写入ppt/fonts/并返回<p:embeddedFontLst>节点字节
 // 入参: ctx PPTX写出状态, presPart 演示文稿主部件路径, fonts 内嵌字体列表, allocPresRID 分配主部件关系ID的回调
 // 返回: []byte 内嵌字体列表XML字节切片, error 部件写出错误
-func pptxWriteEmbeddedFonts(ctx *pptxWriteContext, presPart string, fonts []PresentationFont, allocPresRID func() string) ([]byte, error) {
+func pptxWriteEmbeddedFonts(ctx *pptxWriteContext, presPart string, fonts []PresentationEmbeddedFont, allocPresRID func() string) ([]byte, error) {
 	if len(fonts) == 0 || ctx == nil || ctx.sink == nil {
 		return nil, nil
 	}
@@ -3289,7 +3289,7 @@ func pptxWriteSlidePartExt(ctx *pptxWriteContext, slide Slide, slideNum int, pre
 	buf = append(buf, '>')
 	bgPaint := slide.Background
 	if bgPaint == nil && len(slide.BackgroundImage) > 0 {
-		ip := ImageScenePaint(slide.BackgroundImage, slide.BackgroundImgFmt, pageBounds)
+		ip := ImageScenePaint(slide.BackgroundImage, slide.BackgroundImageFormat, pageBounds)
 		ip.Crop = slide.BackgroundCrop
 		ip.Tile = slide.BackgroundTile
 		bgPaint = &ip
@@ -4012,16 +4012,6 @@ func pptxReplaceElementRegexp(el *SlideElement, re *regexp.Regexp, repl string) 
 	return total
 }
 
-// pptxReindexSlides 重新对齐演示文稿全部幻灯片的0基Index字段
-// 入参: slides 幻灯片指针切片
-func pptxReindexSlides(slides []*Slide) {
-	for i, sl := range slides {
-		if sl != nil {
-			sl.Index = i
-		}
-	}
-}
-
 // pptxBuildNotesSlideXMLRich 构造支持富文本段落与超链接的ppt/notesSlides/notesSlideN.xml备注部件字节切片
 // 入参: notes 演讲者备注纯文本, paras 演讲者备注富文本段落列表, notesSnap 解析时备注纯文本快照, addLink 注册备注超链接并返回关系ID的回调
 // 返回: []byte notesSlideN.xml字节切片
@@ -4689,8 +4679,7 @@ func (p *Presentation) AddSlide() *Slide {
 	if p == nil {
 		return nil
 	}
-	idx := len(p.Slides)
-	sl := &Slide{Index: idx}
+	sl := &Slide{}
 	p.Slides = append(p.Slides, sl)
 	return sl
 }
@@ -4702,9 +4691,7 @@ func (p *Presentation) AddSlideWithLayout(layoutName string) *Slide {
 	if p == nil {
 		return nil
 	}
-	idx := len(p.Slides)
 	sl := &Slide{
-		Index:      idx,
 		LayoutName: layoutName,
 	}
 	for _, m := range p.Masters {
@@ -4724,7 +4711,7 @@ func (p *Presentation) AddSlideWithLayout(layoutName string) *Slide {
 	return sl
 }
 
-// InsertSlide 在指定位置插入给定幻灯片指针并重排后续幻灯片索引
+// InsertSlide 在指定位置插入给定幻灯片指针
 // 入参: idx 插入目标0基索引, slide 待插入幻灯片指针
 // 返回: error 参数非法或索引越界错误
 func (p *Presentation) InsertSlide(idx int, slide *Slide) error {
@@ -4737,11 +4724,10 @@ func (p *Presentation) InsertSlide(idx int, slide *Slide) error {
 	p.Slides = append(p.Slides, nil)
 	copy(p.Slides[idx+1:], p.Slides[idx:])
 	p.Slides[idx] = slide
-	pptxReindexSlides(p.Slides)
 	return nil
 }
 
-// DeleteSlide 删除指定索引处的幻灯片并重排剩余幻灯片索引
+// DeleteSlide 删除指定索引处的幻灯片
 // 入参: idx 待删除幻灯片0基索引
 // 返回: error 参数非法或索引越界错误
 func (p *Presentation) DeleteSlide(idx int) error {
@@ -4754,7 +4740,6 @@ func (p *Presentation) DeleteSlide(idx int) error {
 	copy(p.Slides[idx:], p.Slides[idx+1:])
 	p.Slides[len(p.Slides)-1] = nil
 	p.Slides = p.Slides[:len(p.Slides)-1]
-	pptxReindexSlides(p.Slides)
 	return nil
 }
 
@@ -4773,7 +4758,6 @@ func (p *Presentation) CloneSlide(idx int) (*Slide, error) {
 	p.Slides = append(p.Slides, nil)
 	copy(p.Slides[dstIdx+1:], p.Slides[dstIdx:])
 	p.Slides[dstIdx] = cloned
-	pptxReindexSlides(p.Slides)
 	return cloned, nil
 }
 
@@ -4797,7 +4781,6 @@ func (p *Presentation) MoveSlide(from, to int) error {
 		copy(p.Slides[to+1:from+1], p.Slides[to:from])
 	}
 	p.Slides[to] = sl
-	pptxReindexSlides(p.Slides)
 	return nil
 }
 
@@ -4822,7 +4805,6 @@ func (p *Presentation) ReorderSlides(order []int) error {
 		next[i] = p.Slides[src]
 	}
 	p.Slides = next
-	pptxReindexSlides(p.Slides)
 	return nil
 }
 
@@ -4941,7 +4923,7 @@ func (s *Slide) ReplaceText(replacements map[string]string) int {
 	return total
 }
 
-// FindText 跨Run在单张幻灯片（含文本框、形状、表格、组合元素与演讲者备注）中查找匹配文本
+// FindText 跨Run在单张幻灯片（含文本框、形状、表格、组合元素与演讲者备注）中查找匹配文本（结果中SlideIndex恒为0）
 // 入参: query 搜索关键字
 // 返回: []SlideTextMatch 匹配结果列表
 func (s *Slide) FindText(query string) []SlideTextMatch {
@@ -4949,7 +4931,7 @@ func (s *Slide) FindText(query string) []SlideTextMatch {
 		return nil
 	}
 	var matches []SlideTextMatch
-	pptxFindSlideText(s, s.Index, query, &matches)
+	pptxFindSlideText(s, 0, query, &matches)
 	return matches
 }
 
@@ -5030,12 +5012,12 @@ func (s *Slide) AddComment(author, text string, pos gfxgo.Point) *SlideComment {
 		return nil
 	}
 	s.Comments = append(s.Comments, SlideComment{
-		ID:             strconv.Itoa(len(s.Comments) + 1),
-		Author:         author,
-		AuthorInitials: pptxAuthorInitials(author),
-		Date:           time.Now().UTC().Format("2006-01-02T15:04:05.000"),
-		Position:       pos,
-		Text:           text,
+		ID:       strconv.Itoa(len(s.Comments) + 1),
+		Author:   author,
+		Initials: pptxAuthorInitials(author),
+		Date:     time.Now().UTC().Format("2006-01-02T15:04:05.000"),
+		Position: pos,
+		Text:     text,
 	})
 	return &s.Comments[len(s.Comments)-1]
 }
@@ -5048,14 +5030,14 @@ func (s *Slide) AddThreadedComment(author, text string, pos gfxgo.Point) *SlideC
 		return nil
 	}
 	s.Comments = append(s.Comments, SlideComment{
-		ID:             fmt.Sprintf("{C0000000-0000-4000-8000-%012X}", len(s.Comments)+1),
-		Author:         author,
-		AuthorInitials: pptxAuthorInitials(author),
-		Date:           time.Now().UTC().Format("2006-01-02T15:04:05.000"),
-		Position:       pos,
-		Text:           text,
-		Status:         "active",
-		Threaded:       true,
+		ID:       fmt.Sprintf("{C0000000-0000-4000-8000-%012X}", len(s.Comments)+1),
+		Author:   author,
+		Initials: pptxAuthorInitials(author),
+		Date:     time.Now().UTC().Format("2006-01-02T15:04:05.000"),
+		Position: pos,
+		Text:     text,
+		Status:   "active",
+		Threaded: true,
 	})
 	return &s.Comments[len(s.Comments)-1]
 }
@@ -5085,7 +5067,7 @@ func (s *Slide) AddTextBox(bounds gfxgo.Rect, text string) *SlideElement {
 		Kind:        "textbox",
 		Name:        fmt.Sprintf("TextBox %d", len(s.Elements)+1),
 		Bounds:      bounds,
-		Preset:      "rect",
+		PresetGeom:  "rect",
 		Paragraphs:  paras,
 		TextPadding: [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
 		TextVAlign:  "top",
@@ -5111,7 +5093,7 @@ func (s *Slide) AddShape(preset string, bounds gfxgo.Rect, fill *ScenePaint, str
 		Bounds:      bounds,
 		Fill:        cloneScenePaintPtr(fill),
 		Stroke:      cloneSceneStrokePtr(stroke),
-		Preset:      preset,
+		PresetGeom:  preset,
 		TextPadding: [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
 		TextVAlign:  "middle",
 		TextWrap:    true,
@@ -5162,7 +5144,7 @@ func (s *Slide) AddImage(bounds gfxgo.Rect, data []byte, format string) *SlideEl
 		Kind:        "image",
 		Name:        fmt.Sprintf("Picture %d", len(s.Elements)+1),
 		Bounds:      bounds,
-		Preset:      "rect",
+		PresetGeom:  "rect",
 		ImageData:   cp,
 		ImageFormat: format,
 		SVGData:     svgData,
@@ -5278,7 +5260,7 @@ func (s *Slide) AddMedia(bounds gfxgo.Rect, media SlideMedia) *SlideElement {
 		Kind:        "media",
 		Name:        fmt.Sprintf("Media %d", len(s.Elements)+1),
 		Bounds:      bounds,
-		Preset:      "rect",
+		PresetGeom:  "rect",
 		ImageData:   bytes.Clone(cp.PosterData),
 		ImageFormat: cp.PosterFormat,
 		Media:       &cp,
@@ -5447,13 +5429,13 @@ func (c *SlideComment) AddReply(author, text string) *SlideComment {
 		c.Status = "active"
 	}
 	c.Replies = append(c.Replies, SlideComment{
-		ID:             fmt.Sprintf("{E0000000-0000-4000-8000-%012X}", len(c.Replies)+1),
-		Author:         author,
-		AuthorInitials: pptxAuthorInitials(author),
-		Date:           time.Now().UTC().Format("2006-01-02T15:04:05.000"),
-		Text:           text,
-		ParentID:       c.ID,
-		Threaded:       true,
+		ID:       fmt.Sprintf("{E0000000-0000-4000-8000-%012X}", len(c.Replies)+1),
+		Author:   author,
+		Initials: pptxAuthorInitials(author),
+		Date:     time.Now().UTC().Format("2006-01-02T15:04:05.000"),
+		Text:     text,
+		ParentID: c.ID,
+		Threaded: true,
 	})
 	return &c.Replies[len(c.Replies)-1]
 }

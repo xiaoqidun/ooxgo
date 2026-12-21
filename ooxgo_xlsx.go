@@ -473,8 +473,8 @@ type Cell struct {
 	cmIdx            int
 }
 
-// CellMerge 描述零基行列坐标的合并单元格或打印区域矩形范围
-type CellMerge struct {
+// CellRange 描述零基行列坐标的单元格矩形范围（用于合并单元格、打印区域、表格与规则区间等）
+type CellRange struct {
 	StartRow int
 	StartCol int
 	EndRow   int
@@ -514,8 +514,8 @@ type SheetHeaderFooter struct {
 	FirstFooter      string
 }
 
-// HeaderFooterImage 描述页眉页脚VML中通过&G引用的Logo或水印图片资源
-type HeaderFooterImage struct {
+// SheetHeaderFooterImage 描述页眉页脚VML中通过&G引用的Logo或水印图片资源
+type SheetHeaderFooterImage struct {
 	ID         string
 	Data       []byte
 	Format     string
@@ -533,7 +533,7 @@ type HeaderFooterImage struct {
 type SheetView struct {
 	ZoomScale         int
 	ShowRowColHeaders *bool
-	RightToLeft       bool
+	RTL               bool
 	ViewMode          string
 }
 
@@ -541,7 +541,7 @@ type SheetView struct {
 // ShowDropDown遵循直观语义：true表示显示下拉箭头，false表示隐藏下拉箭头
 type DataValidation struct {
 	SqRef            string
-	Ranges           []CellMerge
+	Ranges           []CellRange
 	Type             string
 	Operator         string
 	Formula1         string
@@ -561,15 +561,15 @@ type DataValidation struct {
 type WorkbookProtection struct {
 	LockStructure bool
 	LockWindows   bool
-	Password      string
+	Password      []byte
 	Hash          ProtectionHash
 }
 
-// FileSharing 描述工作簿只读推荐与修改保护口令配置
-type FileSharing struct {
+// WorkbookFileSharing 描述工作簿只读推荐与修改保护口令配置
+type WorkbookFileSharing struct {
 	ReadOnlyRecommended bool
 	UserName            string
-	Password            string
+	Password            []byte
 	Hash                ProtectionHash
 }
 
@@ -592,7 +592,7 @@ type SheetProtection struct {
 	AutoFilter          bool
 	PivotTables         bool
 	SelectUnlockedCells bool
-	Password            string
+	Password            []byte
 	Hash                ProtectionHash
 }
 
@@ -634,7 +634,7 @@ type SparklineGroup struct {
 	Last           bool
 	Negative       bool
 	DisplayXAxis   bool
-	RightToLeft    bool
+	RTL            bool
 	SeriesColor    *gfxgo.Color
 	NegativeColor  *gfxgo.Color
 	AxisColor      *gfxgo.Color
@@ -683,8 +683,7 @@ type SheetPageSetup struct {
 	BlackAndWhite      bool
 	CellComments       string
 	HeaderFooter       SheetHeaderFooter
-	PrintArea          *CellMerge
-	PrintAreas         []CellMerge
+	PrintAreas         []CellRange
 	RepeatRows         string
 	RepeatCols         string
 	hasFitToWidth      bool
@@ -751,8 +750,8 @@ type SheetShape struct {
 	VAlign     string
 }
 
-// CommentPerson 描述Office 365现代线程批注作者档案条目
-type CommentPerson struct {
+// WorkbookCommentPerson 描述Office 365现代线程批注作者档案条目
+type WorkbookCommentPerson struct {
 	ID          string
 	DisplayName string
 	UserID      string
@@ -761,17 +760,17 @@ type CommentPerson struct {
 
 // SheetComment 描述工作表单个单元格传统批注或现代线程批注内容
 type SheetComment struct {
-	Row       int
-	Col       int
-	Author    string
-	Text      string
-	RichText  []CellRichRun
-	Threaded  bool
-	ID        string
-	ParentID  string
-	PersonID  string
-	Done      bool
-	Timestamp string
+	Row      int
+	Col      int
+	Author   string
+	Text     string
+	RichText []CellRichRun
+	Threaded bool
+	ID       string
+	ParentID string
+	PersonID string
+	Done     bool
+	Date     string
 }
 
 // PivotField 描述数据透视表单个字段名称、所在轴位与缓存项列表
@@ -791,7 +790,7 @@ type PivotDataField struct {
 // PivotTable 描述工作表数据透视表的布局区域、数据源、行列筛选值字段与样式定义
 type PivotTable struct {
 	Name         string
-	Location     CellMerge
+	Location     CellRange
 	SourceSheet  string
 	SourceRef    string
 	CacheID      int
@@ -805,17 +804,17 @@ type PivotTable struct {
 	cacheDefPath string
 }
 
-// ExternalLinkSheet 描述外部链接工作簿内单张工作表的缓存单元格数据
-type ExternalLinkSheet struct {
+// WorkbookExternalLinkSheet 描述外部链接工作簿内单张工作表的缓存单元格数据
+type WorkbookExternalLinkSheet struct {
 	Name  string
 	Cells map[int]map[int]Cell
 }
 
-// ExternalLink 描述工作簿引用的单个外部工作簿链接及其缓存工作表集合
-type ExternalLink struct {
+// WorkbookExternalLink 描述工作簿引用的单个外部工作簿链接及其缓存工作表集合
+type WorkbookExternalLink struct {
 	Index  int
 	Target string
-	Sheets []ExternalLinkSheet
+	Sheets []WorkbookExternalLinkSheet
 }
 
 // SheetPane 描述工作表视图冻结或拆分窗格配置
@@ -837,7 +836,7 @@ type SheetTable struct {
 	ID                int
 	Name              string
 	DisplayName       string
-	Ref               CellMerge
+	Ref               CellRange
 	HeaderRowCount    int
 	TotalsRowCount    int
 	TotalsRowShown    bool
@@ -867,8 +866,8 @@ type ConditionalFormatStyle struct {
 	NumFmt         string
 }
 
-// CFVO 描述条件格式色阶、数据条或图标集的阈值对象定义
-type CFVO struct {
+// ConditionalFormatValue 描述条件格式色阶、数据条或图标集的阈值对象定义
+type ConditionalFormatValue struct {
 	Type  string
 	Value string
 	GTE   *bool
@@ -890,7 +889,7 @@ type ConditionalFormatRule struct {
 	EqualAverage       bool
 	StdDev             int
 	Style              *ConditionalFormatStyle
-	CFVOs              []CFVO
+	Values             []ConditionalFormatValue
 	Colors             []gfxgo.Color
 	DataBarMinLen      int
 	DataBarMaxLen      int
@@ -912,7 +911,7 @@ type ConditionalFormatRule struct {
 // ConditionalFormatting 描述绑定到一组sqref区域的条件格式规则集合
 type ConditionalFormatting struct {
 	SqRef  string
-	Ranges []CellMerge
+	Ranges []CellRange
 	Rules  []ConditionalFormatRule
 }
 
@@ -934,7 +933,7 @@ type Sheet struct {
 	DefaultColWidth    float64
 	DefaultRowHeight   float64
 	ZeroHeight         bool
-	Merges             []CellMerge
+	Merges             []CellRange
 	PageSetup          SheetPageSetup
 	View               SheetView
 	Images             []SheetImage
@@ -946,7 +945,7 @@ type Sheet struct {
 	ConditionalFormats []ConditionalFormatting
 	DataValidations    []DataValidation
 	SparklineGroups    []SparklineGroup
-	HeaderFooterImages map[string]HeaderFooterImage
+	HeaderFooterImages map[string]SheetHeaderFooterImage
 	Protection         *SheetProtection
 	Pane               *SheetPane
 	AutoFilter         *SheetAutoFilter
@@ -971,11 +970,11 @@ type Workbook struct {
 	Properties    DocProperties
 	Sheets        []*Sheet
 	DefinedNames  []DefinedName
-	ExternalLinks []ExternalLink
-	Persons       []CommentPerson
+	ExternalLinks []WorkbookExternalLink
+	Persons       []WorkbookCommentPerson
 	ActiveSheet   int
 	Protection    *WorkbookProtection
-	FileSharing   *FileSharing
+	FileSharing   *WorkbookFileSharing
 	Date1904      bool
 	srcPkg        *opcPackage
 }
@@ -1299,8 +1298,7 @@ type xlsxSheetMeta struct {
 	veryHidden   bool
 	isChartSheet bool
 	partPath     string
-	printArea    *CellMerge
-	printAreas   []CellMerge
+	printAreas   []CellRange
 	repRows      string
 	repCols      string
 	once         sync.Once
@@ -1401,14 +1399,14 @@ type xlsxProvider struct {
 	date1904        bool
 	activeSheet     int
 	protection      *WorkbookProtection
-	fileSharing     *FileSharing
+	fileSharing     *WorkbookFileSharing
 	theme           *themeData
 	themeStyle      *xlsxThemeStyle
 	defaultFonts    *fontCatalog
 	definedNames    []DefinedName
-	externalLinks   []ExternalLink
-	persons         map[string]CommentPerson
-	personList      []CommentPerson
+	externalLinks   []WorkbookExternalLink
+	persons         map[string]WorkbookCommentPerson
+	personList      []WorkbookCommentPerson
 	sheets          []*xlsxSheetMeta
 	ssOnce          sync.Once
 	ss              []xlsxSharedStringItem
@@ -1668,7 +1666,7 @@ func xlsxFormatRepeatCols(start, end int) string {
 // 入参: ps 原始工作表页面设置
 // 返回: SheetPageSetup 规范化后的页面设置
 func xlsxNormalizePageSetup(ps SheetPageSetup) SheetPageSetup {
-	isZero := ps.PaperWidth == 0 && ps.PaperHeight == 0 && ps.PaperSize == 0 && ps.Scale == 0 && ps.FitToWidth == 0 && ps.FitToHeight == 0 && !ps.FitToPage && ps.MarginTop == 0 && ps.MarginBottom == 0 && ps.MarginLeft == 0 && ps.MarginRight == 0 && !ps.Landscape && !ps.ShowGridLines && !ps.PrintGridLines && !ps.PrintHeadings && !ps.HorizontalCentered && !ps.VerticalCentered && !ps.BlackAndWhite && ps.PrintArea == nil && len(ps.PrintAreas) == 0 && ps.RepeatRows == "" && ps.RepeatCols == "" && ps.PageOrder == "" && ps.CellComments == "" && ps.HeaderFooter == (SheetHeaderFooter{})
+	isZero := ps.PaperWidth == 0 && ps.PaperHeight == 0 && ps.PaperSize == 0 && ps.Scale == 0 && ps.FitToWidth == 0 && ps.FitToHeight == 0 && !ps.FitToPage && ps.MarginTop == 0 && ps.MarginBottom == 0 && ps.MarginLeft == 0 && ps.MarginRight == 0 && !ps.Landscape && !ps.ShowGridLines && !ps.PrintGridLines && !ps.PrintHeadings && !ps.HorizontalCentered && !ps.VerticalCentered && !ps.BlackAndWhite && len(ps.PrintAreas) == 0 && ps.RepeatRows == "" && ps.RepeatCols == "" && ps.PageOrder == "" && ps.CellComments == "" && ps.HeaderFooter == (SheetHeaderFooter{})
 	if isZero {
 		return DefaultSheetPageSetup()
 	}
@@ -1848,10 +1846,10 @@ func xlsxFormatCellRef(row, col int) string {
 	return xlsxColIndexToName(col) + strconv.Itoa(row+1)
 }
 
-// xlsxFormatRangeRef 将零基CellMerge格式化为A1或A1:C5区域字符串
+// xlsxFormatRangeRef 将零基CellRange格式化为A1或A1:C5区域字符串
 // 入参: m 零基矩形区域
 // 返回: string 区域A1引用字符串
-func xlsxFormatRangeRef(m CellMerge) string {
+func xlsxFormatRangeRef(m CellRange) string {
 	sr, sc := max(0, m.StartRow), max(0, m.StartCol)
 	er, ec := max(sr, m.EndRow), max(sc, m.EndCol)
 	if sr == er && sc == ec {
@@ -1900,10 +1898,10 @@ func xlsxParseCellRef(ref string) (int, int, bool) {
 	return row - 1, col - 1, true
 }
 
-// xlsxParseRangeRef 解析单个A1:C5或单格A1区域引用为零基CellMerge
+// xlsxParseRangeRef 解析单个A1:C5或单格A1区域引用为零基CellRange
 // 入参: ref 区域或单格引用字符串
-// 返回: CellMerge 零基矩形区域, bool 是否解析成功
-func xlsxParseRangeRef(ref string) (CellMerge, bool) {
+// 返回: CellRange 零基矩形区域, bool 是否解析成功
+func xlsxParseRangeRef(ref string) (CellRange, bool) {
 	s := strings.TrimSpace(ref)
 	if bang := strings.LastIndexByte(s, '!'); bang >= 0 {
 		s = s[bang+1:]
@@ -1912,17 +1910,17 @@ func xlsxParseRangeRef(ref string) (CellMerge, bool) {
 	if len(parts) == 1 {
 		r, c, ok := xlsxParseCellRef(parts[0])
 		if !ok {
-			return CellMerge{}, false
+			return CellRange{}, false
 		}
-		return CellMerge{StartRow: r, StartCol: c, EndRow: r, EndCol: c}, true
+		return CellRange{StartRow: r, StartCol: c, EndRow: r, EndCol: c}, true
 	}
 	if len(parts) != 2 {
-		return CellMerge{}, false
+		return CellRange{}, false
 	}
 	r0, c0, ok0 := xlsxParseCellRef(parts[0])
 	r1, c1, ok1 := xlsxParseCellRef(parts[1])
 	if !ok0 || !ok1 {
-		return CellMerge{}, false
+		return CellRange{}, false
 	}
 	if r0 > r1 {
 		r0, r1 = r1, r0
@@ -1930,14 +1928,14 @@ func xlsxParseRangeRef(ref string) (CellMerge, bool) {
 	if c0 > c1 {
 		c0, c1 = c1, c0
 	}
-	return CellMerge{StartRow: r0, StartCol: c0, EndRow: r1, EndCol: c1}, true
+	return CellRange{StartRow: r0, StartCol: c0, EndRow: r1, EndCol: c1}, true
 }
 
-// xlsxParseSqRef 解析空白分隔的多个区域引用字符串为CellMerge切片
+// xlsxParseSqRef 解析空白分隔的多个区域引用字符串为CellRange切片
 // 入参: sqref 空白分隔的区域引用列表
-// 返回: []CellMerge 解析得到的零基区域切片
-func xlsxParseSqRef(sqref string) []CellMerge {
-	var out []CellMerge
+// 返回: []CellRange 解析得到的零基区域切片
+func xlsxParseSqRef(sqref string) []CellRange {
+	var out []CellRange
 	for _, field := range strings.Fields(sqref) {
 		if m, ok := xlsxParseRangeRef(field); ok {
 			out = append(out, m)
@@ -4482,17 +4480,17 @@ func xlsxParseCommentsXML(data []byte, theme *themeData, pal *[64][3]uint8) []Sh
 
 // xlsxParsePersonsXML 解析Office 365作者目录部件xl/persons/person.xml
 // 入参: data person.xml原始字节
-// 返回: []CommentPerson 作者档案列表, map[string]CommentPerson 按作者ID索引的档案映射
-func xlsxParsePersonsXML(data []byte) ([]CommentPerson, map[string]CommentPerson) {
+// 返回: []WorkbookCommentPerson 作者档案列表, map[string]WorkbookCommentPerson 按作者ID索引的档案映射
+func xlsxParsePersonsXML(data []byte) ([]WorkbookCommentPerson, map[string]WorkbookCommentPerson) {
 	if len(data) == 0 {
 		return nil, nil
 	}
 	sc := newXMLScanner(data)
-	var list []CommentPerson
-	byID := make(map[string]CommentPerson)
+	var list []WorkbookCommentPerson
+	byID := make(map[string]WorkbookCommentPerson)
 	for sc.next() {
 		if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("person") {
-			cp := CommentPerson{
+			cp := WorkbookCommentPerson{
 				ID:          sc.attrValue("id"),
 				DisplayName: decodeXString(sc.attrValue("displayName")),
 				UserID:      decodeXString(sc.attrValue("userId")),
@@ -4511,7 +4509,7 @@ func xlsxParsePersonsXML(data []byte) ([]CommentPerson, map[string]CommentPerson
 // xlsxParseThreadedCommentsXML 解析Office 365线程批注部件xl/threadedComments/*.xml并映射作者显示名
 // 入参: data 线程批注XML原始字节, persons 作者ID到档案的映射
 // 返回: []SheetComment 现代线程批注切片
-func xlsxParseThreadedCommentsXML(data []byte, persons map[string]CommentPerson) []SheetComment {
+func xlsxParseThreadedCommentsXML(data []byte, persons map[string]WorkbookCommentPerson) []SheetComment {
 	if len(data) == 0 {
 		return nil
 	}
@@ -4542,15 +4540,15 @@ func xlsxParseThreadedCommentsXML(data []byte, persons map[string]CommentPerson)
 					}
 				}
 				cur = SheetComment{
-					Row:       r,
-					Col:       c,
-					Author:    author,
-					Threaded:  true,
-					ID:        sc.attrValue("id"),
-					ParentID:  sc.attrValue("parentId"),
-					PersonID:  pid,
-					Done:      parseXMLBoolAttr(sc.attrValue("done")),
-					Timestamp: sc.attrValue("dT"),
+					Row:      r,
+					Col:      c,
+					Author:   author,
+					Threaded: true,
+					ID:       sc.attrValue("id"),
+					ParentID: sc.attrValue("parentId"),
+					PersonID: pid,
+					Done:     parseXMLBoolAttr(sc.attrValue("done")),
+					Date:     sc.attrValue("dT"),
 				}
 				if sc.kind == xmlStart {
 					inTC = true
@@ -4964,16 +4962,16 @@ func xlsxParsePivotTableXML(pkg *opcPackage, ptPath string) (PivotTable, bool) {
 
 // xlsxParseExternalLinkXML 解析xl/externalLinks/externalLinkN.xml的目标路径与缓存单元格数据
 // 入参: pkg 只读OPC容器包, linkPath 外部链接部件路径, index 1基外部链接序号
-// 返回: ExternalLink 外部链接及缓存工作表模型, bool 是否解析成功
-func xlsxParseExternalLinkXML(pkg *opcPackage, linkPath string, index int) (ExternalLink, bool) {
+// 返回: WorkbookExternalLink 外部链接及缓存工作表模型, bool 是否解析成功
+func xlsxParseExternalLinkXML(pkg *opcPackage, linkPath string, index int) (WorkbookExternalLink, bool) {
 	if pkg == nil || linkPath == "" {
-		return ExternalLink{}, false
+		return WorkbookExternalLink{}, false
 	}
 	data, err := pkg.readPart(linkPath)
 	if err != nil || len(data) == 0 {
-		return ExternalLink{}, false
+		return WorkbookExternalLink{}, false
 	}
-	el := ExternalLink{Index: index}
+	el := WorkbookExternalLink{Index: index}
 	if r, ok := pkg.firstRelByType(linkPath, xlsxRelExternalLinkPath); ok {
 		el.Target = r.Target
 	}
@@ -5000,7 +4998,7 @@ func xlsxParseExternalLinkXML(pkg *opcPackage, linkPath string, index int) (Exte
 						if len(el.Sheets) < len(sheetNames) {
 							sName = sheetNames[len(el.Sheets)]
 						}
-						el.Sheets = append(el.Sheets, ExternalLinkSheet{Name: sName, Cells: make(map[int]map[int]Cell)})
+						el.Sheets = append(el.Sheets, WorkbookExternalLinkSheet{Name: sName, Cells: make(map[int]map[int]Cell)})
 					}
 					if sc.kind == xmlStart {
 						inSheetData = true
@@ -5064,7 +5062,7 @@ func xlsxParseExternalLinkXML(pkg *opcPackage, linkPath string, index int) (Exte
 				el.Sheets[i].Name = name
 			}
 		} else {
-			el.Sheets = append(el.Sheets, ExternalLinkSheet{Name: name, Cells: make(map[int]map[int]Cell)})
+			el.Sheets = append(el.Sheets, WorkbookExternalLinkSheet{Name: name, Cells: make(map[int]map[int]Cell)})
 		}
 	}
 	return el, el.Target != "" || len(el.Sheets) > 0
@@ -5179,7 +5177,7 @@ func xlsxScanCFRule(sc *xmlScanner, theme *themeData, pal *[64][3]uint8, dxfs []
 				}
 				rule.IconSetReverse = parseXMLBoolAttr(sc.attrValue("reverse"))
 			case "cfvo":
-				vo := CFVO{
+				vo := ConditionalFormatValue{
 					Type:  sc.attrValue("type"),
 					Value: sc.attrValue("val"),
 				}
@@ -5187,7 +5185,7 @@ func xlsxScanCFRule(sc *xmlScanner, theme *themeData, pal *[64][3]uint8, dxfs []
 					bv := parseXMLBoolAttr(s)
 					vo.GTE = &bv
 				}
-				rule.CFVOs = append(rule.CFVOs, vo)
+				rule.Values = append(rule.Values, vo)
 			case "color":
 				if c := xlsxScanColorAttrWithPalette(sc, theme, nil, pal); c != nil {
 					rule.Colors = append(rule.Colors, *c)
@@ -5316,8 +5314,8 @@ func xlsxScanX14CFRule(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) Cond
 			case "f":
 				if sc.kind == xmlStart {
 					fTxt := decodeXString(sc.readElementText())
-					if inCFVO && len(rule.CFVOs) > 0 {
-						rule.CFVOs[len(rule.CFVOs)-1].Value = fTxt
+					if inCFVO && len(rule.Values) > 0 {
+						rule.Values[len(rule.Values)-1].Value = fTxt
 					} else {
 						rule.Formulas = append(rule.Formulas, fTxt)
 					}
@@ -5356,12 +5354,12 @@ func xlsxScanX14CFRule(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) Cond
 				}
 				rule.IconSetReverse = parseXMLBoolAttr(sc.attrValue("reverse"))
 			case "cfvo":
-				vo := CFVO{Type: sc.attrValue("type")}
+				vo := ConditionalFormatValue{Type: sc.attrValue("type")}
 				if s, ok := sc.attrString("gte"); ok {
 					bv := parseXMLBoolAttr(s)
 					vo.GTE = &bv
 				}
-				rule.CFVOs = append(rule.CFVOs, vo)
+				rule.Values = append(rule.Values, vo)
 				if sc.kind == xmlStart {
 					inCFVO = true
 				}
@@ -5676,7 +5674,7 @@ func xlsxEvaluateConditionalFormats(s *Sheet, sheetIdx int, allSheets []*Sheet, 
 		return nil
 	}
 	type ruleEntry struct {
-		ranges  []CellMerge
+		ranges  []CellRange
 		baseRow int
 		baseCol int
 		rule    ConditionalFormatRule
@@ -5743,7 +5741,7 @@ func xlsxEvaluateConditionalFormats(s *Sheet, sheetIdx int, allSheets []*Sheet, 
 		}
 		return 0, false
 	}
-	resolveCFVO := func(vo CFVO, nums []float64, minV, maxV float64, r, c int) float64 {
+	resolveValue := func(vo ConditionalFormatValue, nums []float64, minV, maxV float64, r, c int) float64 {
 		switch strings.ToLower(vo.Type) {
 		case "min", "automin":
 			return minV
@@ -5842,16 +5840,16 @@ func xlsxEvaluateConditionalFormats(s *Sheet, sheetIdx int, allSheets []*Sheet, 
 					continue
 				}
 				var t0, t1, t2 float64
-				if len(rl.CFVOs) >= 2 {
-					t0 = resolveCFVO(rl.CFVOs[0], sortedNums, minV, maxV, k.row, k.col)
-					t1 = resolveCFVO(rl.CFVOs[1], sortedNums, minV, maxV, k.row, k.col)
+				if len(rl.Values) >= 2 {
+					t0 = resolveValue(rl.Values[0], sortedNums, minV, maxV, k.row, k.col)
+					t1 = resolveValue(rl.Values[1], sortedNums, minV, maxV, k.row, k.col)
 				} else {
 					t0, t1 = minV, maxV
 				}
 				var col gfxgo.Color
 				if len(rl.Colors) >= 3 {
-					if len(rl.CFVOs) >= 3 {
-						t2 = resolveCFVO(rl.CFVOs[2], sortedNums, minV, maxV, k.row, k.col)
+					if len(rl.Values) >= 3 {
+						t2 = resolveValue(rl.Values[2], sortedNums, minV, maxV, k.row, k.col)
 					} else {
 						t2 = maxV
 					}
@@ -5883,9 +5881,9 @@ func xlsxEvaluateConditionalFormats(s *Sheet, sheetIdx int, allSheets []*Sheet, 
 					continue
 				}
 				lo, hi := minV, maxV
-				if len(rl.CFVOs) >= 2 {
-					lo = resolveCFVO(rl.CFVOs[0], sortedNums, minV, maxV, k.row, k.col)
-					hi = resolveCFVO(rl.CFVOs[1], sortedNums, minV, maxV, k.row, k.col)
+				if len(rl.Values) >= 2 {
+					lo = resolveValue(rl.Values[0], sortedNums, minV, maxV, k.row, k.col)
+					hi = resolveValue(rl.Values[1], sortedNums, minV, maxV, k.row, k.col)
 				}
 				fillClr := rgb8Color(0x63, 0x8E, 0xC6)
 				if len(rl.Colors) > 0 {
@@ -5946,11 +5944,11 @@ func xlsxEvaluateConditionalFormats(s *Sheet, sheetIdx int, allSheets []*Sheet, 
 					cnt = 5
 				}
 				idx := 0
-				for ti := 1; ti < len(rl.CFVOs) && ti < cnt; ti++ {
-					th := resolveCFVO(rl.CFVOs[ti], sortedNums, minV, maxV, k.row, k.col)
+				for ti := 1; ti < len(rl.Values) && ti < cnt; ti++ {
+					th := resolveValue(rl.Values[ti], sortedNums, minV, maxV, k.row, k.col)
 					gte := true
-					if rl.CFVOs[ti].GTE != nil {
-						gte = *rl.CFVOs[ti].GTE
+					if rl.Values[ti].GTE != nil {
+						gte = *rl.Values[ti].GTE
 					}
 					if (gte && v >= th-1e-12) || (!gte && v > th+1e-12) {
 						idx = ti
@@ -7549,7 +7547,7 @@ func xlsxMakeCellFillPaint(rect gfxgo.Rect, grad *CellGradientFill, pattern stri
 		}
 		if strings.EqualFold(grad.Type, "path") {
 			f2r := [4]float64{clamp01(grad.Left), clamp01(grad.Top), clamp01(1.0 - grad.Right), clamp01(1.0 - grad.Bottom)}
-			return PathGradScenePaint(rect, f2r, "rect", stops), true
+			return PathGradientScenePaint(rect, f2r, "rect", stops), true
 		}
 		rad := grad.Degree * math.Pi / 180.0
 		dx, dy := math.Cos(rad), math.Sin(rad)
@@ -8101,8 +8099,8 @@ func xlsxHFSlotKey(isHeader bool, pageKind string, zone int) string {
 
 // xlsxParseLegacyDrawingHF 解析<legacyDrawingHF>关联的VML部件及其引用的页眉页脚&G图片媒体
 // 入参: pkg 只读OPC容器包, vmlPath 页眉页脚VML部件路径
-// 返回: map[string]HeaderFooterImage 按槽位键映射的页眉页脚图片表
-func xlsxParseLegacyDrawingHF(pkg *opcPackage, vmlPath string) map[string]HeaderFooterImage {
+// 返回: map[string]SheetHeaderFooterImage 按槽位键映射的页眉页脚图片表
+func xlsxParseLegacyDrawingHF(pkg *opcPackage, vmlPath string) map[string]SheetHeaderFooterImage {
 	if pkg == nil || vmlPath == "" {
 		return nil
 	}
@@ -8114,7 +8112,7 @@ func xlsxParseLegacyDrawingHF(pkg *opcPackage, vmlPath string) map[string]Header
 	if node == nil || len(node.Shapes) == 0 {
 		return nil
 	}
-	out := make(map[string]HeaderFooterImage)
+	out := make(map[string]SheetHeaderFooterImage)
 	for _, sh := range node.Shapes {
 		slot := xlsxNormalizeHFSlotID(sh.ID)
 		if slot == "" {
@@ -8162,7 +8160,7 @@ func xlsxParseLegacyDrawingHF(pkg *opcPackage, vmlPath string) map[string]Header
 		if h <= 0 {
 			h = 24.0
 		}
-		hfImg := HeaderFooterImage{
+		hfImg := SheetHeaderFooterImage{
 			ID:     slot,
 			Data:   imgBytes,
 			Format: fmtName,
@@ -8410,7 +8408,7 @@ func xlsxParseHeaderFooter(raw string, pageNum, totalPages int, sheetName, docTi
 // xlsxIsHFWatermarkImage 判断页眉页脚&G图片是否属于全页冲蚀或超高背景水印
 // 入参: img 页眉页脚图片定义, hfScale 页眉页脚缩放因子, pageH 逻辑页面总高度
 // 返回: bool 是否按全页水印绘制
-func xlsxIsHFWatermarkImage(img HeaderFooterImage, hfScale, pageH float64) bool {
+func xlsxIsHFWatermarkImage(img SheetHeaderFooterImage, hfScale, pageH float64) bool {
 	if img.Height*hfScale > pageH*0.35 {
 		return true
 	}
@@ -8435,7 +8433,7 @@ func xlsxHFEffectiveBounds(pageW, marginL, marginR, docScale float64, hf SheetHe
 // xlsxMeasureHeaderFooterHeight 前置测量单条页眉或页脚包含多行大字号与Logo图片的真实总高度
 // 入参: raw 原始页眉页脚格式串, isHeader 是否为页眉, pageKind 页型标识, hfImages 页眉页脚图片映射, hfScale 页眉页脚缩放因子, pageH 逻辑页面高度, sheetName 工作表名称, theme 主题配色数据
 // 返回: float64 测算得到的真实总高度（单位pt）
-func xlsxMeasureHeaderFooterHeight(raw string, isHeader bool, pageKind string, hfImages map[string]HeaderFooterImage, hfScale, pageH float64, sheetName string, theme *themeData) float64 {
+func xlsxMeasureHeaderFooterHeight(raw string, isHeader bool, pageKind string, hfImages map[string]SheetHeaderFooterImage, hfScale, pageH float64, sheetName string, theme *themeData) float64 {
 	if strings.TrimSpace(raw) == "" {
 		return 0
 	}
@@ -9009,11 +9007,9 @@ func xlsxComputeSheetLayout(s *Sheet, fonts *fontCatalog, theme *themeData) *xls
 	if availH < 36 {
 		availH = 36
 	}
-	var printAreas []CellMerge
+	var printAreas []CellRange
 	if len(ps.PrintAreas) > 0 {
 		printAreas = ps.PrintAreas
-	} else if ps.PrintArea != nil {
-		printAreas = []CellMerge{*ps.PrintArea}
 	} else {
 		minRow, maxRow, minCol, maxCol := 0, -1, 0, -1
 		found := false
@@ -9090,7 +9086,7 @@ func xlsxComputeSheetLayout(s *Sheet, fonts *fontCatalog, theme *themeData) *xls
 			if minCol > 0 {
 				minCol = 0
 			}
-			printAreas = []CellMerge{{StartRow: minRow, StartCol: minCol, EndRow: maxRow, EndCol: maxCol}}
+			printAreas = []CellRange{{StartRow: minRow, StartCol: minCol, EndRow: maxRow, EndCol: maxCol}}
 		}
 	}
 	defColW := s.DefaultColWidth
@@ -9101,7 +9097,7 @@ func xlsxComputeSheetLayout(s *Sheet, fonts *fontCatalog, theme *themeData) *xls
 	if defRowH <= 0 {
 		defRowH = xlsxDefaultRowHeightPt
 	}
-	mergeMap := make(map[xlsxMergeKey]CellMerge, len(s.Merges))
+	mergeMap := make(map[xlsxMergeKey]CellRange, len(s.Merges))
 	for _, m := range s.Merges {
 		mergeMap[xlsxMergeKey{row: m.StartRow, col: m.StartCol}] = m
 	}
@@ -9830,7 +9826,7 @@ func xlsxRenderSparklines(scene *PageScene, s *Sheet, allSheets []*Sheet, sl xls
 			if n == 0 {
 				continue
 			}
-			if grp.RightToLeft {
+			if grp.RTL {
 				for l, rt := 0, n-1; l < rt; l, rt = l+1, rt-1 {
 					vals[l], vals[rt] = vals[rt], vals[l]
 					valid[l], valid[rt] = valid[rt], valid[l]
@@ -11413,7 +11409,7 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 			renderCellTextAt(r, c, lr, lc, layoutRect, layoutRect, cell, st, ov, cf, iconOffset, true)
 		}
 	}
-	mergeCoverMap := make(map[xlsxMergeKey]CellMerge, len(s.Merges)*2)
+	mergeCoverMap := make(map[xlsxMergeKey]CellRange, len(s.Merges)*2)
 	for _, m := range s.Merges {
 		for mr := m.StartRow; mr <= m.EndRow; mr++ {
 			for mc := m.StartCol; mc <= m.EndCol; mc++ {
@@ -12102,7 +12098,7 @@ func xlsxCloneSheetChart(sc SheetChart) SheetChart {
 // 入参: dv 源数据验证规则
 // 返回: DataValidation 深拷贝后的数据验证规则
 func xlsxCloneDataValidation(dv DataValidation) DataValidation {
-	dv.Ranges = append([]CellMerge(nil), dv.Ranges...)
+	dv.Ranges = append([]CellRange(nil), dv.Ranges...)
 	return dv
 }
 
@@ -12311,7 +12307,7 @@ func xlsxScanSparklineGroup(sc *xmlScanner, theme *themeData, pal *[64][3]uint8)
 		Last:           parseXMLBoolAttr(sc.attrValue("last")),
 		Negative:       parseXMLBoolAttr(sc.attrValue("negative")),
 		DisplayXAxis:   parseXMLBoolAttr(sc.attrValue("displayXAxis")),
-		RightToLeft:    parseXMLBoolAttr(sc.attrValue("rightToLeft")),
+		RTL:            parseXMLBoolAttr(sc.attrValue("rightToLeft")),
 	}
 	if sg.Type == "" {
 		sg.Type = "line"
@@ -12623,7 +12619,7 @@ func xlsxCloneSheet(s *Sheet) *Sheet {
 		DefaultColWidth:    s.DefaultColWidth,
 		DefaultRowHeight:   s.DefaultRowHeight,
 		ZeroHeight:         s.ZeroHeight,
-		Merges:             append([]CellMerge(nil), s.Merges...),
+		Merges:             append([]CellRange(nil), s.Merges...),
 		PageSetup:          s.PageSetup,
 		View:               s.View,
 		Images:             make([]SheetImage, len(s.Images)),
@@ -12649,12 +12645,8 @@ func xlsxCloneSheet(s *Sheet) *Sheet {
 		date1904:           s.date1904,
 		explicitRowHidden:  make(map[int]bool, len(s.explicitRowHidden)),
 	}
-	if s.PageSetup.PrintArea != nil {
-		pa := *s.PageSetup.PrintArea
-		out.PageSetup.PrintArea = &pa
-	}
 	if len(s.PageSetup.PrintAreas) > 0 {
-		out.PageSetup.PrintAreas = append([]CellMerge(nil), s.PageSetup.PrintAreas...)
+		out.PageSetup.PrintAreas = append([]CellRange(nil), s.PageSetup.PrintAreas...)
 	}
 	if s.View.ShowRowColHeaders != nil {
 		v := *s.View.ShowRowColHeaders
@@ -12662,11 +12654,12 @@ func xlsxCloneSheet(s *Sheet) *Sheet {
 	}
 	if s.Protection != nil {
 		pr := *s.Protection
+		pr.Password = bytes.Clone(s.Protection.Password)
 		pr.Hash = xlsxCloneProtectionHash(s.Protection.Hash)
 		out.Protection = &pr
 	}
 	if len(s.HeaderFooterImages) > 0 {
-		out.HeaderFooterImages = make(map[string]HeaderFooterImage, len(s.HeaderFooterImages))
+		out.HeaderFooterImages = make(map[string]SheetHeaderFooterImage, len(s.HeaderFooterImages))
 		for k, img := range s.HeaderFooterImages {
 			cp := img
 			cp.Data = append([]byte(nil), img.Data...)
@@ -12699,20 +12692,20 @@ func xlsxCloneSheet(s *Sheet) *Sheet {
 	for i, cf := range s.ConditionalFormats {
 		cp := ConditionalFormatting{
 			SqRef:  cf.SqRef,
-			Ranges: append([]CellMerge(nil), cf.Ranges...),
+			Ranges: append([]CellRange(nil), cf.Ranges...),
 			Rules:  make([]ConditionalFormatRule, len(cf.Rules)),
 		}
 		for ri, rl := range cf.Rules {
 			rc := rl
 			rc.Formulas = append([]string(nil), rl.Formulas...)
-			rc.CFVOs = make([]CFVO, len(rl.CFVOs))
-			for vi, vo := range rl.CFVOs {
+			rc.Values = make([]ConditionalFormatValue, len(rl.Values))
+			for vi, vo := range rl.Values {
 				vc := vo
 				if vo.GTE != nil {
 					v := *vo.GTE
 					vc.GTE = &v
 				}
-				rc.CFVOs[vi] = vc
+				rc.Values[vi] = vc
 			}
 			rc.Colors = append([]gfxgo.Color(nil), rl.Colors...)
 			rc.Style = xlsxCloneConditionalFormatStyle(rl.Style)
@@ -12857,7 +12850,7 @@ func (p *WorkbookProtection) VerifyPassword(password []byte) bool {
 // VerifyPassword 校验给定口令是否匹配工作簿修改保护哈希
 // 入参: password 待校验明文口令字节
 // 返回: bool 口令是否匹配
-func (f *FileSharing) VerifyPassword(password []byte) bool {
+func (f *WorkbookFileSharing) VerifyPassword(password []byte) bool {
 	if f == nil {
 		return false
 	}
@@ -13167,7 +13160,7 @@ func (p *xlsxProvider) parseWorkbookXML(data []byte) error {
 			}
 			p.protection = wp
 		case "fileSharing":
-			fs := &FileSharing{
+			fs := &WorkbookFileSharing{
 				ReadOnlyRecommended: parseXMLBoolAttr(sc.attrValue("readOnlyRecommended")),
 				UserName:            decodeXString(sc.attrValue("userName")),
 				Hash:                xlsxParseProtectionHashAttrs(sc, "algorithmName", "hashValue", "saltValue", "spinCount", "reservationPassword"),
@@ -13248,7 +13241,7 @@ func (p *xlsxProvider) parseWorkbookXML(data []byte) error {
 			continue
 		}
 		if lowName == "_xlnm.print_area" {
-			var areas []CellMerge
+			var areas []CellRange
 			for _, seg := range xlsxSplitFormulaList(dn.Formula) {
 				if m, ok := xlsxParseRangeRef(seg); ok {
 					areas = append(areas, m)
@@ -13256,8 +13249,6 @@ func (p *xlsxProvider) parseWorkbookXML(data []byte) error {
 			}
 			if len(areas) > 0 {
 				p.sheets[sheetIdx].printAreas = areas
-				first := areas[0]
-				p.sheets[sheetIdx].printArea = &first
 			}
 		} else {
 			rr, rc := xlsxParsePrintTitles(dn.Formula)
@@ -13512,7 +13503,7 @@ func (p *xlsxProvider) loadChartSheet(sm *xlsxSheetMeta, data []byte) *Sheet {
 		if target, ok := p.pkg.resolveRel(sm.partPath, rid); ok {
 			if hfImgs := xlsxParseLegacyDrawingHF(p.pkg, target); len(hfImgs) > 0 {
 				if sh.HeaderFooterImages == nil {
-					sh.HeaderFooterImages = make(map[string]HeaderFooterImage, len(hfImgs))
+					sh.HeaderFooterImages = make(map[string]SheetHeaderFooterImage, len(hfImgs))
 				}
 				for k, v := range hfImgs {
 					sh.HeaderFooterImages[k] = v
@@ -13533,12 +13524,8 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 	sm := p.sheets[idx]
 	sm.once.Do(func() {
 		ps := DefaultSheetPageSetup()
-		if sm.printArea != nil {
-			pa := *sm.printArea
-			ps.PrintArea = &pa
-		}
 		if len(sm.printAreas) > 0 {
-			ps.PrintAreas = append([]CellMerge(nil), sm.printAreas...)
+			ps.PrintAreas = append([]CellRange(nil), sm.printAreas...)
 		}
 		ps.RepeatRows = sm.repRows
 		ps.RepeatCols = sm.repCols
@@ -13639,7 +13626,7 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 						sh.View.ShowRowColHeaders = &v
 					}
 					if rtl, ok := sc.attrString("rightToLeft"); ok {
-						sh.View.RightToLeft = parseXMLBoolAttr(rtl)
+						sh.View.RTL = parseXMLBoolAttr(rtl)
 					}
 					if vm := sc.attrValue("view"); vm != "" {
 						sh.View.ViewMode = vm
@@ -14371,7 +14358,7 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 			if target, ok := p.pkg.resolveRel(sm.partPath, rid); ok {
 				if hfImgs := xlsxParseLegacyDrawingHF(p.pkg, target); len(hfImgs) > 0 {
 					if sh.HeaderFooterImages == nil {
-						sh.HeaderFooterImages = make(map[string]HeaderFooterImage, len(hfImgs))
+						sh.HeaderFooterImages = make(map[string]SheetHeaderFooterImage, len(hfImgs))
 					}
 					for k, v := range hfImgs {
 						sh.HeaderFooterImages[k] = v
@@ -14412,17 +14399,17 @@ func (p *xlsxProvider) buildWorkbook(props DocProperties) (*Workbook, error) {
 		Properties:   props,
 		Sheets:       make([]*Sheet, 0, len(p.sheets)),
 		DefinedNames: append([]DefinedName(nil), p.definedNames...),
-		Persons:      append([]CommentPerson(nil), p.personList...),
+		Persons:      append([]WorkbookCommentPerson(nil), p.personList...),
 		ActiveSheet:  p.activeSheet,
 		Date1904:     p.date1904,
 		srcPkg:       p.pkg,
 	}
 	if len(p.externalLinks) > 0 {
-		wb.ExternalLinks = make([]ExternalLink, len(p.externalLinks))
+		wb.ExternalLinks = make([]WorkbookExternalLink, len(p.externalLinks))
 		for i, el := range p.externalLinks {
-			cp := ExternalLink{Index: el.Index, Target: el.Target, Sheets: make([]ExternalLinkSheet, len(el.Sheets))}
+			cp := WorkbookExternalLink{Index: el.Index, Target: el.Target, Sheets: make([]WorkbookExternalLinkSheet, len(el.Sheets))}
 			for si, es := range el.Sheets {
-				esCopy := ExternalLinkSheet{Name: es.Name, Cells: make(map[int]map[int]Cell, len(es.Cells))}
+				esCopy := WorkbookExternalLinkSheet{Name: es.Name, Cells: make(map[int]map[int]Cell, len(es.Cells))}
 				for r, cols := range es.Cells {
 					rc := make(map[int]Cell, len(cols))
 					for c, cell := range cols {
@@ -14437,11 +14424,13 @@ func (p *xlsxProvider) buildWorkbook(props DocProperties) (*Workbook, error) {
 	}
 	if p.protection != nil {
 		wp := *p.protection
+		wp.Password = bytes.Clone(p.protection.Password)
 		wp.Hash = xlsxCloneProtectionHash(p.protection.Hash)
 		wb.Protection = &wp
 	}
 	if p.fileSharing != nil {
 		fs := *p.fileSharing
+		fs.Password = bytes.Clone(p.fileSharing.Password)
 		fs.Hash = xlsxCloneProtectionHash(p.fileSharing.Hash)
 		wb.FileSharing = &fs
 	}

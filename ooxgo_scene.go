@@ -32,8 +32,8 @@ const (
 	ScenePaintLinear
 	// ScenePaintRadial 表示径向渐变着色
 	ScenePaintRadial
-	// ScenePaintPathGrad 表示矩形或形状路径渐变着色
-	ScenePaintPathGrad
+	// ScenePaintPathGradient 表示矩形或形状路径渐变着色
+	ScenePaintPathGradient
 	// ScenePaintPattern 表示预置图案平铺着色
 	ScenePaintPattern
 	// ScenePaintImage 表示图像纹理着色
@@ -280,7 +280,7 @@ type SceneImage struct {
 	Matrix       gfxgo.Matrix
 	Opacity      float64
 	Alt          string
-	ColorEffects *SceneImageEffects
+	ImageEffects *SceneImageEffects
 	Effects      *SceneEffects
 }
 
@@ -418,20 +418,35 @@ func RadialScenePaint(center gfxgo.Point, radius float64, stops []SceneGradientS
 	}
 }
 
-// PathGradScenePaint 构造矩形或形状路径渐变场景画刷
+// PathGradientScenePaint 构造矩形或形状路径渐变场景画刷
 // 入参: bounds 目标填充边界矩形, fillToRect 渐变中心内缩四边比例, pathType 路径渐变类型（rect或shape）, stops 渐变色标切片
 // 返回: ScenePaint 路径渐变场景画刷
-func PathGradScenePaint(bounds gfxgo.Rect, fillToRect [4]float64, pathType string, stops []SceneGradientStop) ScenePaint {
+func PathGradientScenePaint(bounds gfxgo.Rect, fillToRect [4]float64, pathType string, stops []SceneGradientStop) ScenePaint {
 	cp := make([]SceneGradientStop, len(stops))
 	copy(cp, stops)
 	if pathType == "" {
 		pathType = "rect"
 	}
 	return ScenePaint{
-		Kind:       ScenePaintPathGrad,
+		Kind:       ScenePaintPathGradient,
 		Bounds:     bounds,
 		FillToRect: fillToRect,
 		PathType:   pathType,
+		Stops:      cp,
+	}
+}
+
+// SweepScenePaint 构造扫描渐变场景画刷
+// 入参: center 渐变中心点, startAngle 起始扫描角度（弧度）, endAngle 终止扫描角度（弧度）, stops 渐变色标切片
+// 返回: ScenePaint 扫描渐变场景画刷
+func SweepScenePaint(center gfxgo.Point, startAngle, endAngle float64, stops []SceneGradientStop) ScenePaint {
+	cp := make([]SceneGradientStop, len(stops))
+	copy(cp, stops)
+	return ScenePaint{
+		Kind:       ScenePaintSweep,
+		Start:      center,
+		StartAngle: startAngle,
+		EndAngle:   endAngle,
 		Stops:      cp,
 	}
 }
@@ -595,7 +610,7 @@ func dmlFillToScenePaint(fill dmlFill, bounds gfxgo.Rect, theme *themeData, clrM
 		}
 		ft := fill.FillToRect
 		if fill.PathType == "rect" || fill.PathType == "shape" {
-			return applyRotFlag(PathGradScenePaint(bounds, [4]float64{ft.L, ft.T, ft.R, ft.B}, fill.PathType, stops))
+			return applyRotFlag(PathGradientScenePaint(bounds, [4]float64{ft.L, ft.T, ft.R, ft.B}, fill.PathType, stops))
 		}
 		w, h := bounds.Width(), bounds.Height()
 		cx, cy := bounds.Center().X, bounds.Center().Y
@@ -902,7 +917,7 @@ func applyGeomPartFillMode(paint ScenePaint, mode string) ScenePaint {
 	switch paint.Kind {
 	case ScenePaintSolid:
 		out.Color = adjustColorForGeomFillMode(paint.Color, mode)
-	case ScenePaintLinear, ScenePaintRadial, ScenePaintPathGrad:
+	case ScenePaintLinear, ScenePaintRadial, ScenePaintPathGradient:
 		if len(paint.Stops) > 0 {
 			stops := make([]SceneGradientStop, len(paint.Stops))
 			for i, s := range paint.Stops {
@@ -1010,7 +1025,7 @@ func dmlShapeToSceneElements(sp dmlShapeProps, theme *themeData, clrMap map[stri
 					Crop:         dmlSrcRectToCrop(sp.Fill.SrcRect),
 					Matrix:       imgMat,
 					Opacity:      1,
-					ColorEffects: imgEff,
+					ImageEffects: imgEff,
 				},
 			})
 			if needClip {

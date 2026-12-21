@@ -35,24 +35,24 @@ const (
 	FormatPPTX = "pptx"
 )
 
-// PageWidthA4Pt 等常量定义常用纸张与幻灯片标准尺寸（单位pt）
+// PageA4Width 等常量定义常用纸张与幻灯片标准尺寸（单位pt）
 const (
-	// PageWidthA4Pt 表示A4纵向页面标准宽度（磅）
-	PageWidthA4Pt = 595.28
-	// PageHeightA4Pt 表示A4纵向页面标准高度（磅）
-	PageHeightA4Pt = 841.89
-	// PageWidthLetterPt 表示Letter纵向页面标准宽度（磅）
-	PageWidthLetterPt = 612.0
-	// PageHeightLetterPt 表示Letter纵向页面标准高度（磅）
-	PageHeightLetterPt = 792.0
-	// SlideWidth16x9Pt 表示16:9宽屏幻灯片标准宽度（磅）
-	SlideWidth16x9Pt = 960.0
-	// SlideHeight16x9Pt 表示16:9宽屏幻灯片标准高度（磅）
-	SlideHeight16x9Pt = 540.0
-	// SlideWidth4x3Pt 表示4:3标准幻灯片宽度（磅）
-	SlideWidth4x3Pt = 720.0
-	// SlideHeight4x3Pt 表示4:3标准幻灯片高度（磅）
-	SlideHeight4x3Pt = 540.0
+	// PageA4Width 表示A4纵向页面标准宽度（磅）
+	PageA4Width = 595.28
+	// PageA4Height 表示A4纵向页面标准高度（磅）
+	PageA4Height = 841.89
+	// PageLetterWidth 表示Letter纵向页面标准宽度（磅）
+	PageLetterWidth = 612.0
+	// PageLetterHeight 表示Letter纵向页面标准高度（磅）
+	PageLetterHeight = 792.0
+	// Slide16x9Width 表示16:9宽屏幻灯片标准宽度（磅）
+	Slide16x9Width = 960.0
+	// Slide16x9Height 表示16:9宽屏幻灯片标准高度（磅）
+	Slide16x9Height = 540.0
+	// Slide4x3Width 表示4:3标准幻灯片宽度（磅）
+	Slide4x3Width = 720.0
+	// Slide4x3Height 表示4:3标准幻灯片高度（磅）
+	Slide4x3Height = 540.0
 )
 
 // OpenReader内存转临时文件阈值与分块读取缓冲尺寸常量
@@ -283,10 +283,10 @@ func WithExtraPart(part OPCPart) WriteOption {
 	}
 }
 
-// WithExtraRel 配置写出OOXML文档时额外挂载的OPC包级或部件级关系
+// WithExtraRelationship 配置写出OOXML文档时额外挂载的OPC包级或部件级关系
 // 入参: sourcePart 源部件路径，空串表示根级关系, rel 关系条目定义
 // 返回: WriteOption 写出配置项
-func WithExtraRel(sourcePart string, rel OPCRelationship) WriteOption {
+func WithExtraRelationship(sourcePart string, rel OPCRelationship) WriteOption {
 	return func(c *writeConfig) {
 		c.extraRels = append(c.extraRels, extraOPCRel{
 			sourcePart: sourcePart,
@@ -736,10 +736,10 @@ func (r *Reader) PartContentType(name string) string {
 	return r.pkg.contentType(name)
 }
 
-// PartRels 返回OPC容器内指定源部件的全部关系列表（空串表示根级关系）
+// PartRelationships 返回OPC容器内指定源部件的全部关系列表（空串表示根级关系）
 // 入参: part 源部件路径，空串表示根级关系
 // 返回: []OPCRelationship 关系条目列表, error 读取或关闭错误
-func (r *Reader) PartRels(part string) ([]OPCRelationship, error) {
+func (r *Reader) PartRelationships(part string) ([]OPCRelationship, error) {
 	if r == nil || r.isClosed() || r.pkg == nil {
 		return nil, os.ErrClosed
 	}

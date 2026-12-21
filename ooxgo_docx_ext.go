@@ -2663,25 +2663,25 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 		SimplePos:    parseXMLBoolAttr(sc.attrValue("simplePos")),
 		LayoutInCell: true,
 		AllowOverlap: true,
-		DistL:        docxDefaultFloatDistLR,
-		DistR:        docxDefaultFloatDistLR,
-		DistT:        docxDefaultFloatDistTB,
-		DistB:        docxDefaultFloatDistTB,
+		DistLeft:     docxDefaultFloatDistLR,
+		DistRight:    docxDefaultFloatDistLR,
+		DistTop:      docxDefaultFloatDistTB,
+		DistBottom:   docxDefaultFloatDistTB,
 	}
 	if v, ok := parseIntBytes(attrOrEmpty(sc, "relativeHeight")); ok {
 		anc.RelativeHeight = int(v)
 	}
 	if v, ok := parseFloatBytes(attrOrEmpty(sc, "distT")); ok {
-		anc.DistT = emuToPt(v)
+		anc.DistTop = emuToPt(v)
 	}
 	if v, ok := parseFloatBytes(attrOrEmpty(sc, "distB")); ok {
-		anc.DistB = emuToPt(v)
+		anc.DistBottom = emuToPt(v)
 	}
 	if v, ok := parseFloatBytes(attrOrEmpty(sc, "distL")); ok {
-		anc.DistL = emuToPt(v)
+		anc.DistLeft = emuToPt(v)
 	}
 	if v, ok := parseFloatBytes(attrOrEmpty(sc, "distR")); ok {
-		anc.DistR = emuToPt(v)
+		anc.DistRight = emuToPt(v)
 	}
 	if v, ok := sc.attrString("layoutInCell"); ok {
 		anc.LayoutInCell = parseXMLBoolAttr(v)
@@ -2924,16 +2924,16 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 // 入参: sc 指向环绕元素的XML扫描器, anc 目标锚点定位配置指针
 func (p *docxParser) parseWrapDistAttrs(sc *xmlScanner, anc *WordAnchor) {
 	if v, ok := parseFloatBytes(attrOrEmpty(sc, "distT")); ok {
-		anc.DistT = emuToPt(v)
+		anc.DistTop = emuToPt(v)
 	}
 	if v, ok := parseFloatBytes(attrOrEmpty(sc, "distB")); ok {
-		anc.DistB = emuToPt(v)
+		anc.DistBottom = emuToPt(v)
 	}
 	if v, ok := parseFloatBytes(attrOrEmpty(sc, "distL")); ok {
-		anc.DistL = emuToPt(v)
+		anc.DistLeft = emuToPt(v)
 	}
 	if v, ok := parseFloatBytes(attrOrEmpty(sc, "distR")); ok {
-		anc.DistR = emuToPt(v)
+		anc.DistRight = emuToPt(v)
 	}
 }
 
@@ -3050,17 +3050,17 @@ func (p *docxParser) parseGraphicData(sc *xmlScanner, part string, w, h float64,
 					if rids.DataRID != "" || rids.LayoutRID != "" {
 						items = append(items, docxDrawingItem{
 							smartArt: &WordSmartArt{
-								SourcePart:    part,
-								DataRID:       rids.DataRID,
-								LayoutRID:     rids.LayoutRID,
-								QuickStyleRID: rids.QuickStyleRID,
-								ColorRID:      rids.ColorRID,
 								Width:         w,
 								Height:        h,
 								Inline:        inline,
 								Wrap:          wrap,
 								BehindDoc:     anc.BehindDoc,
 								Alt:           alt,
+								sourcePart:    part,
+								dataRID:       rids.DataRID,
+								layoutRID:     rids.LayoutRID,
+								quickStyleRID: rids.QuickStyleRID,
+								colorRID:      rids.ColorRID,
 								pkg:           p.pkg,
 								theme:         p.theme,
 							},
@@ -3155,7 +3155,7 @@ func (p *docxParser) parseDMLPic(sc *xmlScanner, part string, w, h float64) *Wor
 		PresetGeom:   spPr.PresetGeom,
 		AdjustValues: spPr.AdjustValues,
 		Stroke:       dmlStrokeToSceneStroke(spPr.Stroke, bounds, p.theme, nil, nil),
-		ColorEffects: dmlBlipEffectsToSceneImageEffects(fill, p.theme, nil, nil),
+		ImageEffects: dmlBlipEffectsToSceneImageEffects(fill, p.theme, nil, nil),
 		Effects:      dmlEffectsToSceneEffects(spPr.Effects, p.theme, nil, nil),
 		Crop:         dmlSrcRectToCrop(fill.SrcRect),
 	}
@@ -3251,35 +3251,39 @@ func (p *docxParser) parseWSPShape(sc *xmlScanner, part string, w, h float64, is
 			textParas = append(textParas, *blk.Paragraph)
 		}
 	}
+	var fillPtr *ScenePaint
+	if fp := dmlFillToScenePaint(spPr.Fill, bounds, p.theme, nil, nil); fp.Kind != ScenePaintNone {
+		fillPtr = &fp
+	}
 	spCopy := spPr
 	sh := &WordShape{
-		Preset:         preset,
-		Width:          w,
-		Height:         h,
-		X:              spPr.Transform.X,
-		Y:              spPr.Transform.Y,
-		Rotation:       spPr.Transform.Rot,
-		FlipH:          spPr.Transform.FlipH,
-		FlipV:          spPr.Transform.FlipV,
-		Fill:           dmlFillToScenePaint(spPr.Fill, bounds, p.theme, nil, nil),
-		Stroke:         dmlStrokeToSceneStroke(spPr.Stroke, bounds, p.theme, nil, nil),
-		Text:           textParas,
-		Blocks:         blocks,
-		AdjustValues:   spPr.AdjustValues,
-		Effects:        dmlEffectsToSceneEffects(spPr.Effects, p.theme, nil, nil),
-		BodyInset:      bodyPr.inset,
-		HasBodyInset:   bodyPr.hasInset,
-		TextVAlign:     bodyPr.anchor,
-		TextVert:       bodyPr.vert,
-		TextWrap:       bodyPr.wrap,
-		AutoFit:        bodyPr.autoFit,
-		FontScale:      bodyPr.fontScale,
-		LnSpcReduction: bodyPr.lnSpcReduction,
-		IsConnector:    isCxn,
-		rawProps:       &spCopy,
-		pkg:            p.pkg,
-		theme:          p.theme,
-		part:           part,
+		PresetGeom:         preset,
+		Width:              w,
+		Height:             h,
+		X:                  spPr.Transform.X,
+		Y:                  spPr.Transform.Y,
+		Rotation:           spPr.Transform.Rot,
+		FlipH:              spPr.Transform.FlipH,
+		FlipV:              spPr.Transform.FlipV,
+		Fill:               fillPtr,
+		Stroke:             dmlStrokeToSceneStroke(spPr.Stroke, bounds, p.theme, nil, nil),
+		Paragraphs:         textParas,
+		Blocks:             blocks,
+		AdjustValues:       spPr.AdjustValues,
+		Effects:            dmlEffectsToSceneEffects(spPr.Effects, p.theme, nil, nil),
+		TextPadding:        bodyPr.inset,
+		HasTextPadding:     bodyPr.hasInset,
+		TextVAlign:         bodyPr.anchor,
+		TextVert:           bodyPr.vert,
+		TextWrap:           bodyPr.wrap,
+		TextAutoFit:        bodyPr.autoFit,
+		TextFontScale:      bodyPr.fontScale,
+		TextLnSpcReduction: bodyPr.lnSpcReduction,
+		IsConnector:        isCxn,
+		rawProps:           &spCopy,
+		pkg:                p.pkg,
+		theme:              p.theme,
+		part:               part,
 	}
 	if spPr.Fill.Kind == dmlFillBlip {
 		svgRID := spPr.Fill.BlipSVGRID
@@ -3303,7 +3307,7 @@ func (p *docxParser) parseWSPShape(sc *xmlScanner, part string, w, h float64, is
 			}
 		}
 		sh.BlipCrop = dmlSrcRectToCrop(spPr.Fill.SrcRect)
-		sh.BlipEffects = dmlBlipEffectsToSceneImageEffects(spPr.Fill, p.theme, nil, nil)
+		sh.ImageEffects = dmlBlipEffectsToSceneImageEffects(spPr.Fill, p.theme, nil, nil)
 	}
 	return sh
 }
@@ -3336,13 +3340,13 @@ func (p *docxParser) parseTxbxElement(sc *xmlScanner, part string) []WordBlock {
 // 返回: *WordShape 解析后的组合形状对象
 func (p *docxParser) parseWPGGroup(sc *xmlScanner, part string, w, h float64) *WordShape {
 	grp := &WordShape{
-		Preset:  "rect",
-		Width:   w,
-		Height:  h,
-		IsGroup: true,
-		pkg:     p.pkg,
-		theme:   p.theme,
-		part:    part,
+		PresetGeom: "rect",
+		Width:      w,
+		Height:     h,
+		IsGroup:    true,
+		pkg:        p.pkg,
+		theme:      p.theme,
+		part:       part,
 	}
 	var grpSpPr dmlShapeProps
 	depth := 1
@@ -3414,13 +3418,13 @@ func (p *docxParser) parseWPGGroup(sc *xmlScanner, part string, w, h float64) *W
 // 返回: *WordShape 解析后的画布形状对象
 func (p *docxParser) parseWPCCanvas(sc *xmlScanner, part string, w, h float64) *WordShape {
 	cnv := &WordShape{
-		Preset:   "rect",
-		Width:    w,
-		Height:   h,
-		IsCanvas: true,
-		pkg:      p.pkg,
-		theme:    p.theme,
-		part:     part,
+		PresetGeom: "rect",
+		Width:      w,
+		Height:     h,
+		IsCanvas:   true,
+		pkg:        p.pkg,
+		theme:      p.theme,
+		part:       part,
 	}
 	bounds := gfxgo.RectXYWH(0, 0, w, h)
 	depth := 1
@@ -3436,7 +3440,11 @@ func (p *docxParser) parseWPCCanvas(sc *xmlScanner, part string, w, h float64) *
 						case xmlStart, xmlSelfClose:
 							if bgDepth == 1 && isDMLFillTag(sc.local) {
 								f := scanDMLFill(sc)
-								cnv.Fill = dmlFillToScenePaint(f, bounds, p.theme, nil, nil)
+								if fp := dmlFillToScenePaint(f, bounds, p.theme, nil, nil); fp.Kind != ScenePaintNone {
+									cnv.Fill = &fp
+								} else {
+									cnv.Fill = nil
+								}
 								continue
 							}
 							if sc.kind == xmlStart {
@@ -3546,15 +3554,15 @@ func (p *docxParser) parseGroupGraphicFrame(sc *xmlScanner, part string, parent 
 				cs := sc.attrValue("cs")
 				if dm != "" || lo != "" {
 					parent.ChildSmartArts = append(parent.ChildSmartArts, &WordSmartArt{
-						SourcePart:    part,
-						DataRID:       dm,
-						LayoutRID:     lo,
-						QuickStyleRID: qs,
-						ColorRID:      cs,
 						X:             xf.X,
 						Y:             xf.Y,
 						Width:         xf.W,
 						Height:        xf.H,
+						sourcePart:    part,
+						dataRID:       dm,
+						layoutRID:     lo,
+						quickStyleRID: qs,
+						colorRID:      cs,
 						pkg:           p.pkg,
 						theme:         p.theme,
 					})
@@ -3918,7 +3926,7 @@ func (e *docxLayoutEngine) buildImageElementsEx(im *WordImage, x, y, w, h float6
 				Matrix:       gfxgo.Identity(),
 				Opacity:      1,
 				Alt:          im.Alt,
-				ColorEffects: im.ColorEffects,
+				ImageEffects: im.ImageEffects,
 				Effects:      im.Effects,
 			},
 		}}
@@ -3949,7 +3957,7 @@ func (e *docxLayoutEngine) buildImageElementsEx(im *WordImage, x, y, w, h float6
 			Matrix:       mat,
 			Opacity:      1,
 			Alt:          im.Alt,
-			ColorEffects: im.ColorEffects,
+			ImageEffects: im.ImageEffects,
 			Effects:      im.Effects,
 		},
 	})
@@ -3980,12 +3988,16 @@ func (e *docxLayoutEngine) buildShapeElementsEx(sh *WordShape, x, y float64) ([]
 	var out []SceneElement
 	var links []SceneLink
 	if sh.IsGroup || sh.IsCanvas {
-		if sh.IsCanvas && (sh.Fill.Kind != ScenePaintNone || sh.Stroke != nil) {
+		if sh.IsCanvas && ((sh.Fill != nil && sh.Fill.Kind != ScenePaintNone) || sh.Stroke != nil) {
+			var fill ScenePaint
+			if sh.Fill != nil {
+				fill = *sh.Fill
+			}
 			out = append(out, SceneElement{
 				Kind: SceneElementPath,
 				Path: &ScenePath{
 					Path:     docxRectPath(gfxgo.RectXYWH(x, y, sh.Width, sh.Height)),
-					Fill:     sh.Fill,
+					Fill:     fill,
 					FillRule: gfxgo.FillNonZero,
 					Stroke:   sh.Stroke,
 					Matrix:   gfxgo.Identity(),
@@ -4066,7 +4078,7 @@ func (e *docxLayoutEngine) buildShapeElementsEx(sh *WordShape, x, y float64) ([]
 		}
 		out = append(out, dmlShapeToSceneElements(sp, sh.theme, nil, nil, resolveBlip)...)
 	} else {
-		preset := sh.Preset
+		preset := sh.PresetGeom
 		if preset == "" {
 			preset = "rect"
 		}
@@ -4075,12 +4087,16 @@ func (e *docxLayoutEngine) buildShapeElementsEx(sh *WordShape, x, y float64) ([]
 			path = docxRectPath(gfxgo.RectXYWH(0, 0, w, h))
 		}
 		mat := dmlTransformMatrix(dmlTransform{X: x, Y: y, W: w, H: h, Rot: sh.Rotation, FlipH: sh.FlipH, FlipV: sh.FlipV})
-		if sh.Fill.Kind != ScenePaintNone || sh.Stroke != nil {
+		if (sh.Fill != nil && sh.Fill.Kind != ScenePaintNone) || sh.Stroke != nil {
+			var fill ScenePaint
+			if sh.Fill != nil {
+				fill = *sh.Fill
+			}
 			out = append(out, SceneElement{
 				Kind: SceneElementPath,
 				Path: &ScenePath{
 					Path:     path,
-					Fill:     sh.Fill,
+					Fill:     fill,
 					FillRule: gfxgo.FillNonZero,
 					Stroke:   sh.Stroke,
 					Matrix:   mat,
@@ -4091,20 +4107,20 @@ func (e *docxLayoutEngine) buildShapeElementsEx(sh *WordShape, x, y float64) ([]
 		}
 	}
 	blocks := sh.Blocks
-	if len(blocks) == 0 && len(sh.Text) > 0 {
-		blocks = make([]WordBlock, len(sh.Text))
-		for i := range sh.Text {
-			cp := sh.Text[i]
+	if len(blocks) == 0 && len(sh.Paragraphs) > 0 {
+		blocks = make([]WordBlock, len(sh.Paragraphs))
+		for i := range sh.Paragraphs {
+			cp := sh.Paragraphs[i]
 			blocks[i] = WordBlock{Kind: "paragraph", Paragraph: &cp}
 		}
 	}
 	if len(blocks) > 0 {
-		textRect := presetTextRect(sh.Preset, w, h, sh.AdjustValues)
+		textRect := presetTextRect(sh.PresetGeom, w, h, sh.AdjustValues)
 		if textRect.Empty() {
 			textRect = gfxgo.RectXYWH(0, 0, w, h)
 		}
-		insT, insR, insB, insL := sh.BodyInset[0], sh.BodyInset[1], sh.BodyInset[2], sh.BodyInset[3]
-		if !sh.HasBodyInset[0] && !sh.HasBodyInset[1] && !sh.HasBodyInset[2] && !sh.HasBodyInset[3] && insT == 0 && insR == 0 && insB == 0 && insL == 0 {
+		insT, insR, insB, insL := sh.TextPadding[0], sh.TextPadding[1], sh.TextPadding[2], sh.TextPadding[3]
+		if !sh.HasTextPadding[0] && !sh.HasTextPadding[1] && !sh.HasTextPadding[2] && !sh.HasTextPadding[3] && insT == 0 && insR == 0 && insB == 0 && insL == 0 {
 			insT, insB = docxDefaultBodyInsetTB, docxDefaultBodyInsetTB
 			insL, insR = docxDefaultBodyInsetLR, docxDefaultBodyInsetLR
 		}
@@ -4113,8 +4129,8 @@ func (e *docxLayoutEngine) buildShapeElementsEx(sh *WordShape, x, y float64) ([]
 		innerW := math.Max(8.0, textRect.Width()-insL-insR)
 		innerH := math.Max(8.0, textRect.Height()-insT-insB)
 		layoutBlocks := blocks
-		if sh.AutoFit == "norm" && sh.FontScale > 0 && sh.FontScale < 0.999 {
-			layoutBlocks = docxScaleBlocksFont(blocks, sh.FontScale)
+		if sh.TextAutoFit == "norm" && sh.TextFontScale > 0 && sh.TextFontScale < 0.999 {
+			layoutBlocks = docxScaleBlocksFont(blocks, sh.TextFontScale)
 		}
 		var tH float64
 		var tElems []SceneElement
@@ -4127,7 +4143,7 @@ func (e *docxLayoutEngine) buildShapeElementsEx(sh *WordShape, x, y float64) ([]
 				effW = math.Max(innerW, 4000.0)
 			}
 			tH, tElems, tLinks, _ = e.layoutConstrainedBlocks(layoutBlocks, effW, "", 0, 0)
-			if sh.AutoFit == "norm" && tH > innerH && tH > 1 && (sh.FontScale <= 0 || sh.FontScale >= 0.999) {
+			if sh.TextAutoFit == "norm" && tH > innerH && tH > 1 && (sh.TextFontScale <= 0 || sh.TextFontScale >= 0.999) {
 				ratio := math.Max(0.5, innerH/tH)
 				tH, tElems, tLinks, _ = e.layoutConstrainedBlocks(docxScaleBlocksFont(blocks, ratio), effW, "", 0, 0)
 			}
@@ -4193,13 +4209,13 @@ func (e *docxLayoutEngine) buildSmartArtElements(sa *WordSmartArt, x, y, w, h fl
 		return nil
 	}
 	rids := dmlDiagramRelIDs{
-		DataRID:       sa.DataRID,
-		LayoutRID:     sa.LayoutRID,
-		QuickStyleRID: sa.QuickStyleRID,
-		ColorRID:      sa.ColorRID,
-		DrawingRID:    sa.DrawingRID,
+		DataRID:       sa.dataRID,
+		LayoutRID:     sa.layoutRID,
+		QuickStyleRID: sa.quickStyleRID,
+		ColorRID:      sa.colorRID,
+		DrawingRID:    sa.drawingRID,
 	}
-	return renderSmartArtToSceneElements(sa.pkg, sa.SourcePart, rids, sa.theme, nil, e.fonts, gfxgo.RectXYWH(x, y, w, h))
+	return renderSmartArtToSceneElements(sa.pkg, sa.sourcePart, rids, sa.theme, nil, e.fonts, gfxgo.RectXYWH(x, y, w, h))
 }
 
 // buildVMLElements 将WordVML委托给ooxgo_vml渲染并支持内部文本框递归排版与OLE占位回退
@@ -4526,8 +4542,8 @@ func (e *docxLayoutEngine) layoutVerticalBlocks(blocks []WordBlock, width, heigh
 // 返回: gfxgo.Color 页面最终底色
 func (e *docxLayoutEngine) renderPageBackgroundAndBorders(pb *docxPageBuilder, pageNum int) gfxgo.Color {
 	bg := gfxgo.White
-	if e.doc.PageBackground != nil {
-		bg = *e.doc.PageBackground
+	if e.doc.PageBackground != nil && e.doc.PageBackground.Kind == ScenePaintSolid {
+		bg = e.doc.PageBackground.Color
 		if bg.A == 0 {
 			bg.A = 1
 		}
@@ -4545,12 +4561,12 @@ func (e *docxLayoutEngine) renderPageBackgroundAndBorders(pb *docxPageBuilder, p
 	if pb.isBlankPad {
 		return bg
 	}
-	if e.doc.PageBackgroundFill != nil && e.doc.PageBackgroundFill.Kind != ScenePaintNone {
+	if e.doc.PageBackground != nil && e.doc.PageBackground.Kind != ScenePaintNone && e.doc.PageBackground.Kind != ScenePaintSolid {
 		el := SceneElement{
 			Kind: SceneElementPath,
 			Path: &ScenePath{
 				Path:     docxRectPath(gfxgo.RectXYWH(0, 0, pb.width, pb.height)),
-				Fill:     *e.doc.PageBackgroundFill,
+				Fill:     *e.doc.PageBackground,
 				FillRule: gfxgo.FillNonZero,
 				Matrix:   gfxgo.Identity(),
 				Opacity:  1,

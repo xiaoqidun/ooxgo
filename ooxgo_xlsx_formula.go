@@ -183,7 +183,7 @@ type xlsxFormulaEval struct {
 	sheets        []*Sheet
 	sheetIndex    map[string]int
 	definedNames  []DefinedName
-	externalLinks []ExternalLink
+	externalLinks []WorkbookExternalLink
 	date1904      bool
 	cache         map[xlsxCellCoord]xlsxFormulaValue
 	rawCache      map[xlsxCellCoord]xlsxFormulaValue
@@ -1059,7 +1059,7 @@ func xlsxParseFormulaAST(formula string) *xlsxExpr {
 // xlsxNewFormulaEvalWithLinks 构造含外部工作簿缓存链接的公式求值器
 // 入参: sheets 工作表指针切片, definedNames 命名常量与命名区域切片, externalLinks 外部工作簿缓存链接切片, date1904 是否启用1904日期历法
 // 返回: *xlsxFormulaEval 公式求值器实例
-func xlsxNewFormulaEvalWithLinks(sheets []*Sheet, definedNames []DefinedName, externalLinks []ExternalLink, date1904 bool) *xlsxFormulaEval {
+func xlsxNewFormulaEvalWithLinks(sheets []*Sheet, definedNames []DefinedName, externalLinks []WorkbookExternalLink, date1904 bool) *xlsxFormulaEval {
 	idx := make(map[string]int, len(sheets))
 	for i, s := range sheets {
 		if s != nil {
@@ -1083,14 +1083,14 @@ func xlsxNewFormulaEvalWithLinks(sheets []*Sheet, definedNames []DefinedName, ex
 
 // xlsxEvalWorkbookMissingWithLinks 支持外部链接、动态数组自动溢出与#SPILL!检测的工作簿公式求值入口
 // 入参: sheets 工作表指针切片, definedNames 命名常量与命名区域切片, externalLinks 外部工作簿缓存链接切片, date1904 是否启用1904日期历法, forceAll 是否强制重算已有缓存值的公式
-func xlsxEvalWorkbookMissingWithLinks(sheets []*Sheet, definedNames []DefinedName, externalLinks []ExternalLink, date1904 bool, forceAll bool) {
+func xlsxEvalWorkbookMissingWithLinks(sheets []*Sheet, definedNames []DefinedName, externalLinks []WorkbookExternalLink, date1904 bool, forceAll bool) {
 	_ = xlsxEvalWorkbookContext(context.Background(), sheets, definedNames, externalLinks, date1904, forceAll)
 }
 
 // xlsxEvalWorkbookContext 在支持Context取消的前提下执行全工作簿公式求值与动态数组溢出写入
 // 入参: ctx 取消Context，nil不检查取消, sheets 工作表指针切片, definedNames 命名常量与命名区域切片, externalLinks 外部工作簿缓存链接切片, date1904 是否启用1904日期历法, forceAll 是否强制重算已有缓存值的公式
 // 返回: error Context取消错误
-func xlsxEvalWorkbookContext(ctx context.Context, sheets []*Sheet, definedNames []DefinedName, externalLinks []ExternalLink, date1904 bool, forceAll bool) error {
+func xlsxEvalWorkbookContext(ctx context.Context, sheets []*Sheet, definedNames []DefinedName, externalLinks []WorkbookExternalLink, date1904 bool, forceAll bool) error {
 	hasAny := false
 	for _, s := range sheets {
 		if s == nil {
@@ -1222,7 +1222,7 @@ func xlsxApplyDynamicSpill(ev *xlsxFormulaEval, s *Sheet, si, r, c int, arr xlsx
 		return
 	}
 	spillRng := xlsxCellRange{sheet: si, startRow: r, startCol: c, endRow: r + arr.rows - 1, endCol: c + arr.cols - 1}
-	spillRef := xlsxFormatRangeRef(CellMerge{StartRow: spillRng.startRow, StartCol: spillRng.startCol, EndRow: spillRng.endRow, EndCol: spillRng.endCol})
+	spillRef := xlsxFormatRangeRef(CellRange{StartRow: spillRng.startRow, StartCol: spillRng.startCol, EndRow: spillRng.endRow, EndCol: spillRng.endCol})
 	anchor.FormulaType = "array"
 	anchor.FormulaRef = spillRef
 	anchor.SpillRef = spillRef

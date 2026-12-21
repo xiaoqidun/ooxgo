@@ -129,18 +129,16 @@ type effectFilterMode uint8
 // vertPunctKind 定义东亚竖排标点修正模式
 type vertPunctKind uint8
 
-// RenderOptions 配置OOXML页面光栅化渲染参数
+// RenderOptions 配置OOXML页面光栅化渲染参数，Region为可选输出像素坐标系局部视口矩形（单位像素，原点左上角）
 type RenderOptions struct {
-	DPI                float64
-	Scale              float64
-	Region             *gfxgo.Rect
-	Background         *gfxgo.Color
-	Workers            int
-	Limits             *gfxgo.Limits
-	Fonts              *FontOptions
-	Warning            WarningFunc
-	DisableSystemFonts bool
-	FontLookup         FontLookupFunc
+	DPI        float64
+	Scale      float64
+	Region     *image.Rectangle
+	Background *gfxgo.Color
+	Workers    int
+	Limits     *gfxgo.Limits
+	Fonts      *FontOptions
+	Warning    WarningFunc
 }
 
 // SVGOptions 配置OOXML页面矢量SVG导出参数
@@ -291,7 +289,7 @@ func NewRenderer(reader *Reader, opts RenderOptions) (*Renderer, error) {
 	if reader.isClosed() {
 		return nil, os.ErrClosed
 	}
-	fonts, _ := resolveRenderFonts(reader.fonts, reader.fontOpts, reader.warning, opts, true)
+	fonts, _ := resolveRenderFonts(reader.fonts, reader.fontOpts, reader.warning, opts)
 	return &Renderer{
 		reader:     reader,
 		opts:       opts,
@@ -302,42 +300,25 @@ func NewRenderer(reader *Reader, opts RenderOptions) (*Renderer, error) {
 }
 
 // resolveRenderFonts 根据基准字体目录与RenderOptions决定复用或派生新的字体目录与有效诊断回调
-// 入参: base 基准字体目录, baseOpts 基准字体选项, baseWarn 基准诊断回调, opts 本次渲染选项, overrideDisable 是否允许DisableSystemFonts双向覆盖基准开关
+// 入参: base 基准字体目录, baseOpts 基准字体选项, baseWarn 基准诊断回调, opts 本次渲染选项
 // 返回: *fontCatalog 生效的字体目录, WarningFunc 生效的诊断回调函数
-func resolveRenderFonts(base *fontCatalog, baseOpts FontOptions, baseWarn WarningFunc, opts RenderOptions, overrideDisable bool) (*fontCatalog, WarningFunc) {
+func resolveRenderFonts(base *fontCatalog, baseOpts FontOptions, baseWarn WarningFunc, opts RenderOptions) (*fontCatalog, WarningFunc) {
 	warn := opts.Warning
 	if warn == nil {
 		warn = baseWarn
 	}
 	if opts.Fonts != nil {
 		eff := cloneFontOptions(*opts.Fonts)
-		if opts.FontLookup != nil && eff.Lookup == nil {
-			eff.Lookup = opts.FontLookup
-		}
-		if opts.DisableSystemFonts {
-			eff.DisableSystem = true
-		}
 		if base != nil {
 			return base.cloneWithOptions(eff, warn), warn
 		}
 		return newFontCatalogWithOptions(eff, warn), warn
 	}
-	disableChanged := overrideDisable && opts.DisableSystemFonts != baseOpts.DisableSystem
-	if !overrideDisable && opts.DisableSystemFonts && !baseOpts.DisableSystem {
-		disableChanged = true
-	}
-	if opts.FontLookup != nil || disableChanged || opts.Warning != nil {
-		eff := cloneFontOptions(baseOpts)
-		if opts.FontLookup != nil {
-			eff.Lookup = opts.FontLookup
-		}
-		if disableChanged {
-			eff.DisableSystem = opts.DisableSystemFonts
-		}
+	if opts.Warning != nil {
 		if base != nil {
-			return base.cloneWithOptions(eff, warn), warn
+			return base.cloneWithOptions(baseOpts, warn), warn
 		}
-		return newFontCatalogWithOptions(eff, warn), warn
+		return newFontCatalogWithOptions(cloneFontOptions(baseOpts), warn), warn
 	}
 	return base, warn
 }
@@ -998,7 +979,7 @@ func scenePaintToGFX(p ScenePaint, imgCache *renderImageCache) gfxgo.Paint {
 			stops[i] = gfxgo.ColorStop{Offset: s.Offset, Color: s.Color}
 		}
 		return gfxgo.SweepGradient(p.Start, p.StartAngle, p.EndAngle, stops, colrExtendToSpread(p.Spread))
-	case ScenePaintPathGrad:
+	case ScenePaintPathGradient:
 		return buildPathGradientPaint(p)
 	case ScenePaintPattern:
 		if imgCache == nil {
@@ -1591,7 +1572,7 @@ func resolvePageBackground(page *PageScene, opts RenderOptions) gfxgo.Color {
 	return gfxgo.White
 }
 
-// computePageViewport 按页面逻辑尺寸、DPI、Scale与局部Region视口计算输出像素尺寸、有效缩放倍率与视口变换矩阵
+// computePageViewport 按页面逻辑尺寸、DPI、Scale与局部像素Region视口计算输出像素尺寸、有效缩放倍率与视口变换矩阵
 // 入参: page 页面场景, opts 渲染选项
 // 返回: int 输出像素宽度, int 输出像素高度, float64 有效像素缩放倍率, gfxgo.Matrix 逻辑到像素视口变换矩阵, error 页面或视口尺寸非法错误
 func computePageViewport(page *PageScene, opts RenderOptions) (pxW, pxH int, scale float64, transform gfxgo.Matrix, err error) {
@@ -1607,19 +1588,18 @@ func computePageViewport(page *PageScene, opts RenderOptions) (pxW, pxH int, sca
 		mul = 1.0
 	}
 	scale = (dpi / 72.0) * mul
-	vp := gfxgo.RectXYWH(0, 0, page.Width, page.Height)
 	if opts.Region != nil {
-		if opts.Region.Empty() || math.IsNaN(opts.Region.Min.X) || math.IsNaN(opts.Region.Min.Y) || math.IsNaN(opts.Region.Max.X) || math.IsNaN(opts.Region.Max.Y) || math.IsInf(opts.Region.Width(), 0) || math.IsInf(opts.Region.Height(), 0) {
+		if opts.Region.Empty() {
 			return 0, 0, 0, gfxgo.Matrix{}, fmt.Errorf("ooxgo: empty render region")
 		}
-		vp = *opts.Region
+		pxW = opts.Region.Dx()
+		pxH = opts.Region.Dy()
+		transform = gfxgo.Translate(-float64(opts.Region.Min.X), -float64(opts.Region.Min.Y)).Mul(gfxgo.Scale(scale, scale))
+		return pxW, pxH, scale, transform, nil
 	}
-	pxW = max(1, int(math.Ceil(vp.Width()*scale)))
-	pxH = max(1, int(math.Ceil(vp.Height()*scale)))
+	pxW = max(1, int(math.Ceil(page.Width*scale)))
+	pxH = max(1, int(math.Ceil(page.Height*scale)))
 	transform = gfxgo.Scale(scale, scale)
-	if opts.Region != nil && (vp.Min.X != 0 || vp.Min.Y != 0) {
-		transform = transform.Mul(gfxgo.Translate(-vp.Min.X, -vp.Min.Y))
-	}
 	return pxW, pxH, scale, transform, nil
 }
 
@@ -1856,7 +1836,7 @@ func paintNoRotateWithShape(p ScenePaint, path gfxgo.Path, mat gfxgo.Matrix) (Sc
 		wp.End = wc
 		wp.Radius = r
 		wp.Bounds = wb
-	case ScenePaintPathGrad, ScenePaintImage:
+	case ScenePaintPathGradient, ScenePaintImage:
 		wp.Bounds = wb
 	}
 	return wp, worldPath, true
@@ -2923,12 +2903,12 @@ func recordSceneImage(rec *gfxgo.Recorder, img *SceneImage, rc *renderContext) {
 				}
 			}
 		default:
-			if bm, err := rc.imgCache.loadBitmapWithEffects(img.Data, img.ColorEffects); err == nil && bm.surf != nil {
-				if img.ColorEffects != nil && img.ColorEffects.Tile {
+			if bm, err := rc.imgCache.loadBitmapWithEffects(img.Data, img.ImageEffects); err == nil && bm.surf != nil {
+				if img.ImageEffects != nil && img.ImageEffects.Tile {
 					rgba := bm.rgba
 					surf := bm.surf
 					spread := gfxgo.SpreadRepeat
-					flip := img.ColorEffects.TileFlip
+					flip := img.ImageEffects.TileFlip
 					if flip == "x" || flip == "y" {
 						if flipped := buildFlippedTileRGBA(rgba, flip); flipped != nil {
 							if fs, ferr := gfxgo.SurfaceFromRGBA(flipped, gfxgo.SRGB()); ferr == nil {
@@ -2939,7 +2919,7 @@ func recordSceneImage(rec *gfxgo.Recorder, img *SceneImage, rc *renderContext) {
 					} else if flip == "xy" {
 						spread = gfxgo.SpreadReflect
 					}
-					m := buildTileImageMatrix(img.Bounds, rgba.Bounds().Dx(), rgba.Bounds().Dy(), img.ColorEffects.TileScaleX, img.ColorEffects.TileScaleY, img.ColorEffects.TileOffsetX, img.ColorEffects.TileOffsetY, img.ColorEffects.TileAlign)
+					m := buildTileImageMatrix(img.Bounds, rgba.Bounds().Dx(), rgba.Bounds().Dy(), img.ImageEffects.TileScaleX, img.ImageEffects.TileScaleY, img.ImageEffects.TileOffsetX, img.ImageEffects.TileOffsetY, img.ImageEffects.TileAlign)
 					paint := gfxgo.ImagePaint(surf, m, gfxgo.FilterBilinear)
 					paint.Image.Spread = spread
 					paint.Image.Opacity = float32(opacity)
@@ -3859,7 +3839,7 @@ func (r *Renderer) fontsFor(opts RenderOptions, base *fontCatalog) (*fontCatalog
 	if baseWarn == nil && r != nil {
 		baseWarn = r.opts.Warning
 	}
-	return resolveRenderFonts(base, baseOpts, baseWarn, opts, true)
+	return resolveRenderFonts(base, baseOpts, baseWarn, opts)
 }
 
 // fontsForSVG 按本次SVG导出选项复用默认字体目录或派生带新字体与诊断配置的字体目录
@@ -4632,7 +4612,7 @@ func (w *svgSceneWriter) resolveSVGPaint(p ScenePaint) (string, float64) {
 		}
 		w.defs.WriteString(`</linearGradient>`)
 		return "url(#" + id + ")", 1
-	case ScenePaintPathGrad:
+	case ScenePaintPathGradient:
 		if len(p.Stops) == 0 {
 			return "none", 0
 		}
@@ -5522,15 +5502,15 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 	if !w.opts.EmbedImages {
 		return
 	}
-	if img.ColorEffects != nil && img.ColorEffects.Tile {
+	if img.ImageEffects != nil && img.ImageEffects.Tile {
 		if rgba, _, err := baseimg.Decode(img.Data); err == nil {
-			tileRGBA := applyImageColorEffects(rgba, img.ColorEffects)
-			if img.ColorEffects.TileFlip == "x" || img.ColorEffects.TileFlip == "y" || img.ColorEffects.TileFlip == "xy" {
-				tileRGBA = buildFlippedTileRGBA(tileRGBA, img.ColorEffects.TileFlip)
+			tileRGBA := applyImageColorEffects(rgba, img.ImageEffects)
+			if img.ImageEffects.TileFlip == "x" || img.ImageEffects.TileFlip == "y" || img.ImageEffects.TileFlip == "xy" {
+				tileRGBA = buildFlippedTileRGBA(tileRGBA, img.ImageEffects.TileFlip)
 			}
 			var pngBuf bytes.Buffer
 			if png.Encode(&pngBuf, tileRGBA) == nil {
-				sx, sy := img.ColorEffects.TileScaleX, img.ColorEffects.TileScaleY
+				sx, sy := img.ImageEffects.TileScaleX, img.ImageEffects.TileScaleY
 				if sx <= 0 {
 					sx = 1
 				}
@@ -5543,9 +5523,9 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 				w.defs.WriteString(`<pattern id="`)
 				w.defs.WriteString(pid)
 				w.defs.WriteString(`" patternUnits="userSpaceOnUse" x="`)
-				w.defs.WriteString(w.fmtNum(img.Bounds.Min.X + img.ColorEffects.TileOffsetX))
+				w.defs.WriteString(w.fmtNum(img.Bounds.Min.X + img.ImageEffects.TileOffsetX))
 				w.defs.WriteString(`" y="`)
-				w.defs.WriteString(w.fmtNum(img.Bounds.Min.Y + img.ColorEffects.TileOffsetY))
+				w.defs.WriteString(w.fmtNum(img.Bounds.Min.Y + img.ImageEffects.TileOffsetY))
 				w.defs.WriteString(`" width="`)
 				w.defs.WriteString(w.fmtNum(tw))
 				w.defs.WriteString(`" height="`)
@@ -5584,7 +5564,7 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 			}
 		}
 	}
-	payload, mime := w.encodeImagePayload(img.Data, format, img.ColorEffects)
+	payload, mime := w.encodeImagePayload(img.Data, format, img.ImageEffects)
 	if mime == "" {
 		return
 	}

@@ -111,7 +111,7 @@ var (
 
 // PresentationProtection 表示PPTX演示文稿的只读修改保护口令与哈希校验配置
 type PresentationProtection struct {
-	Password string
+	Password []byte
 	Hash     ProtectionHash
 }
 
@@ -137,8 +137,8 @@ type SlideMedia struct {
 	Loop         bool
 }
 
-// PresentationFont 表示演示文稿内嵌字体资源及其家族名、字形样式与原始字体字节
-type PresentationFont struct {
+// PresentationEmbeddedFont 表示演示文稿内嵌字体资源及其家族名、字形样式与原始字体字节
+type PresentationEmbeddedFont struct {
 	Family string
 	Style  string
 	Data   []byte
@@ -168,17 +168,17 @@ type SlideMaster struct {
 
 // SlideComment 表示幻灯片中的传统批注或Office 365现代线程批注（含嵌套回复与解决状态）
 type SlideComment struct {
-	ID             string
-	Author         string
-	AuthorInitials string
-	AuthorID       string
-	Date           string
-	Position       gfxgo.Point
-	Text           string
-	Status         string
-	Threaded       bool
-	ParentID       string
-	Replies        []SlideComment
+	ID       string
+	Author   string
+	Initials string
+	AuthorID string
+	Date     string
+	Position gfxgo.Point
+	Text     string
+	Status   string
+	Threaded bool
+	ParentID string
+	Replies  []SlideComment
 }
 
 // SlideTransition 表示幻灯片切换效果（支持标准ECMA-376切换及p14/p159平滑Morph等扩展切换）
@@ -207,7 +207,7 @@ type Presentation struct {
 	Theme         *PresentationTheme
 	Protection    *PresentationProtection
 	Masters       []*SlideMaster
-	EmbeddedFonts []PresentationFont
+	EmbeddedFonts []PresentationEmbeddedFont
 	Slides        []*Slide
 	srcPkg        *opcPackage
 	srcPresPath   string
@@ -215,7 +215,6 @@ type Presentation struct {
 
 // Slide 表示演示文稿中的单张幻灯片
 type Slide struct {
-	Index           int
 	Name            string
 	LayoutName      string
 	Hidden          bool
@@ -224,61 +223,61 @@ type Slide struct {
 	Comments        []SlideComment
 	Transition      *SlideTransition
 	// TimingRawXML 保存原始<p:timing>动画与计时XML字节以供原样透传与高级逃生舱扩展
-	TimingRawXML      []byte
-	Background        *ScenePaint
-	BackgroundImage   []byte
-	BackgroundImgFmt  string
-	BackgroundCrop    gfxgo.Rect
-	BackgroundTile    bool
-	BackgroundEffects *SceneEffects
-	Elements          []*SlideElement
-	layoutPath        string
-	srcPartPath       string
-	notesSnap         string
+	TimingRawXML          []byte
+	Background            *ScenePaint
+	BackgroundImage       []byte
+	BackgroundImageFormat string
+	BackgroundCrop        gfxgo.Rect
+	BackgroundTile        bool
+	BackgroundEffects     *SceneEffects
+	Elements              []*SlideElement
+	layoutPath            string
+	srcPartPath           string
+	notesSnap             string
 }
 
 // SlideElement 表示幻灯片中的矢量形状、文本框、图像、表格、图表、SmartArt、OLE或组合元素
 type SlideElement struct {
-	Kind             string
-	Name             string
-	AltText          string
-	Placeholder      string
-	PlaceholderIdx   string
-	Bounds           gfxgo.Rect
-	Rotation         float64
-	FlipH            bool
-	FlipV            bool
-	Fill             *ScenePaint
-	Stroke           *SceneStroke
-	Effects          *SceneEffects
-	Preset           string
-	Adjusts          map[string]float64
-	CustomPath       *gfxgo.Path
-	Paragraphs       []SlideParagraph
-	TextPadding      [4]float64
-	TextVAlign       string
-	TextWrap         bool
-	TextVert         string
-	TextRot          float64
-	TextAnchorCtr    bool
-	TextNumCol       int
-	TextSpcCol       float64
-	TextAutoFit      string
-	TextFontScale    float64
-	TextLnSpcRed     float64
-	TextUpright      bool
-	TextWarp         string
-	TextWarpAdjusts  map[string]float64
-	TextVertOverflow string
-	LinkURI          string
-	ImageData        []byte
-	ImageFormat      string
-	SVGData          []byte
-	ImageEffects     *SceneImageEffects
-	Crop             gfxgo.Rect
-	Table            *SlideTable
-	Chart            *Chart
-	Media            *SlideMedia
+	Kind                 string
+	Name                 string
+	Alt                  string
+	Placeholder          string
+	PlaceholderIdx       string
+	Bounds               gfxgo.Rect
+	Rotation             float64
+	FlipH                bool
+	FlipV                bool
+	Fill                 *ScenePaint
+	Stroke               *SceneStroke
+	Effects              *SceneEffects
+	PresetGeom           string
+	AdjustValues         map[string]float64
+	CustomPath           *gfxgo.Path
+	Paragraphs           []SlideParagraph
+	TextPadding          [4]float64
+	TextVAlign           string
+	TextWrap             bool
+	TextVert             string
+	TextRot              float64
+	TextAnchorCtr        bool
+	TextNumCol           int
+	TextSpcCol           float64
+	TextAutoFit          string
+	TextFontScale        float64
+	TextLnSpcReduction   float64
+	TextUpright          bool
+	TextWarp             string
+	TextWarpAdjustValues map[string]float64
+	TextVertOverflow     string
+	LinkURI              string
+	ImageData            []byte
+	ImageFormat          string
+	SVGData              []byte
+	ImageEffects         *SceneImageEffects
+	Crop                 gfxgo.Rect
+	Table                *SlideTable
+	Chart                *Chart
+	Media                *SlideMedia
 	// RawGraphicXML 保存原始<p:graphicFrame>图形框架XML字节以供SmartArt或OLE原样透传与高级逃生舱扩展
 	RawGraphicXML []byte
 	Children      []SlideElement
@@ -286,7 +285,7 @@ type SlideElement struct {
 	srcPartPath   string
 }
 
-// SlideTextMatch 表示幻灯片跨Run文本搜索命中的位置与片段，SlideIndex、ElementIndex与ParagraphIndex均为0基索引（演讲者备注场景下ElementIndex为-1）
+// SlideTextMatch 表示幻灯片跨Run文本搜索命中的位置与片段，SlideIndex、ElementIndex与ParagraphIndex均为0基索引（单张Slide.FindText调用时SlideIndex为0，演讲者备注场景下ElementIndex为-1）
 type SlideTextMatch struct {
 	SlideIndex     int    `json:"slideIndex"`
 	ElementIndex   int    `json:"elementIndex"`
@@ -302,38 +301,38 @@ type SlideTabStop struct {
 
 // SlideParagraph 表示文本框或表格单元格中的单个排版段落
 type SlideParagraph struct {
-	Align          string
-	FontAlign      string
-	Level          int
-	SpaceBefore    float64
-	SpaceAfter     float64
-	LineSpacing    float64
-	LineSpacingPts float64
-	IndentLeft     float64
-	IndentRight    float64
-	FirstLine      float64
-	DefTabSize     float64
-	TabStops       []SlideTabStop
-	Bullet         string
-	BulletAutoType string
-	BulletStartAt  int
-	BulletFont     string
-	BulletColor    *gfxgo.Color
-	BulletSizePct  float64
-	BulletSizePts  float64
-	BulletImage    []byte
-	BulletImageFmt string
-	RTL            bool
-	Runs           []SlideRun
+	Align             string
+	FontAlign         string
+	Level             int
+	SpaceBefore       float64
+	SpaceAfter        float64
+	LineSpacing       float64
+	LineSpacingPts    float64
+	IndentLeft        float64
+	IndentRight       float64
+	FirstLine         float64
+	DefTabSize        float64
+	TabStops          []SlideTabStop
+	Bullet            string
+	BulletAutoType    string
+	BulletStartAt     int
+	BulletFont        string
+	BulletColor       *gfxgo.Color
+	BulletSizePct     float64
+	BulletSizePts     float64
+	BulletImage       []byte
+	BulletImageFormat string
+	RTL               bool
+	Runs              []SlideRun
 }
 
 // SlideRun 表示段落中具有统一字体与颜色样式的文本片段
 type SlideRun struct {
 	Text           string
 	FontFamily     string
-	EAFont         string
-	CSFont         string
-	SymFont        string
+	FontEastAsia   string
+	FontCS         string
+	FontSymbol     string
 	FontSize       float64
 	Bold           bool
 	Italic         bool
@@ -374,29 +373,29 @@ type SlideTable struct {
 
 // SlideTableCell 表示表格中的单个单元格内容、合并跨度与样式（Borders与Padding按上右下左顺序）
 type SlideTableCell struct {
-	Text             string
-	Paragraphs       []SlideParagraph
-	RowSpan          int
-	ColSpan          int
-	Merged           bool
-	Fill             *gfxgo.Color
-	FillPaint        *ScenePaint
-	Borders          [4]*SceneStroke
-	DiagTLBR         *SceneStroke
-	DiagBLTR         *SceneStroke
-	VAlign           string
-	AnchorCtr        bool
-	Vert             string
-	Padding          [4]float64
-	TextRot          float64
-	TextAutoFit      string
-	TextFontScale    float64
-	TextLnSpcRed     float64
-	TextNumCol       int
-	TextSpcCol       float64
-	TextWrap         *bool
-	TextUpright      bool
-	TextVertOverflow string
+	Text               string
+	Paragraphs         []SlideParagraph
+	RowSpan            int
+	ColSpan            int
+	Merged             bool
+	Fill               *gfxgo.Color
+	FillPaint          *ScenePaint
+	Borders            [4]*SceneStroke
+	DiagTLBR           *SceneStroke
+	DiagBLTR           *SceneStroke
+	VAlign             string
+	AnchorCtr          bool
+	Vert               string
+	Padding            [4]float64
+	TextRot            float64
+	TextAutoFit        string
+	TextFontScale      float64
+	TextLnSpcReduction float64
+	TextNumCol         int
+	TextSpcCol         float64
+	TextWrap           *bool
+	TextUpright        bool
+	TextVertOverflow   string
 }
 
 // pptxEmbeddedFont 保存演示文稿中声明的内嵌字体字节与ODTTF去混淆GUID
@@ -3954,7 +3953,7 @@ func pptxParseLegacyComments(data []byte, authors map[string][2]string) []SlideC
 			}
 			if info, ok := authors[aid]; ok {
 				c.Author = info[0]
-				c.AuthorInitials = info[1]
+				c.Initials = info[1]
 			}
 			depth := 1
 			for depth > 0 && sc.next() {
@@ -4069,7 +4068,7 @@ func pptxParseModernComments(data []byte, authors map[string][2]string) []SlideC
 			}
 			if info, ok := authors[aid]; ok {
 				c.Author = info[0]
-				c.AuthorInitials = info[1]
+				c.Initials = info[1]
 			}
 			depth := 1
 			for depth > 0 && sc.next() {
@@ -4098,7 +4097,7 @@ func pptxParseModernComments(data []byte, authors map[string][2]string) []SlideC
 						}
 						if info, ok := authors[raid]; ok {
 							rep.Author = info[0]
-							rep.AuthorInitials = info[1]
+							rep.Initials = info[1]
 						}
 						rDepth := 1
 						for rDepth > 0 && sc.next() {
@@ -5223,7 +5222,7 @@ func pptxResolveParagraphs(pkg *opcPackage, partPath string, slideNum int, rawPa
 				if target, ok := pkg.resolveRel(blipSrc, bs.blipRID); ok && target != "" {
 					if data, err := pkg.readPart(target); err == nil && len(data) > 0 {
 						sp.BulletImage = data
-						sp.BulletImageFmt = baseimg.Detect(data)
+						sp.BulletImageFormat = baseimg.Detect(data)
 					}
 				}
 			} else if eff.bulletAutoType != "" {
@@ -5375,7 +5374,7 @@ func pptxResolveParagraphs(pkg *opcPackage, partPath string, slideNum int, rawPa
 				Stroke:         textStroke,
 				Highlight:      hlPtr,
 				Effects:        textEff,
-				SymFont:        effRun.symFont,
+				FontSymbol:     effRun.symFont,
 				FieldType:      rr.fldType,
 				FieldID:        rr.fldID,
 				LinkURI:        uri,
@@ -5397,8 +5396,8 @@ func pptxResolveParagraphs(pkg *opcPackage, partPath string, slideNum int, rawPa
 				sr := baseRun
 				sr.Text = txt
 				sr.FontFamily = latinFam
-				sr.EAFont = eaFam
-				sr.CSFont = csFam
+				sr.FontEastAsia = eaFam
+				sr.FontCS = csFam
 				sp.Runs = append(sp.Runs, sr)
 				continue
 			}
@@ -5410,8 +5409,8 @@ func pptxResolveParagraphs(pkg *opcPackage, partPath string, slideNum int, rawPa
 				sr := baseRun
 				sr.Text = seg.Text
 				sr.FontFamily = seg.Family
-				sr.EAFont = eaFam
-				sr.CSFont = csFam
+				sr.FontEastAsia = eaFam
+				sr.FontCS = csFam
 				if sr.Fill != nil {
 					sr.Fill = cloneScenePaintPtr(sr.Fill)
 				}
@@ -5569,9 +5568,9 @@ func pptxExtractSmartArtPlainText(pkg *opcPackage, sourcePart string, relIDs dml
 }
 
 // pptxExtractSlideTitle 提取单张幻灯片标题及纵向位置用于文档大纲生成
-// 入参: slide 幻灯片模型指针
+// 入参: slide 幻灯片模型指针, index 幻灯片0基索引
 // 返回: string 幻灯片标题文本, float64 标题所在纵向坐标(pt)
-func pptxExtractSlideTitle(slide *Slide) (string, float64) {
+func pptxExtractSlideTitle(slide *Slide, index int) (string, float64) {
 	if slide == nil {
 		return "", 0
 	}
@@ -5624,7 +5623,7 @@ func pptxExtractSlideTitle(slide *Slide) (string, float64) {
 	if bestText != "" {
 		return bestText, bestY
 	}
-	return fmt.Sprintf("Slide %d", slide.Index+1), 0
+	return fmt.Sprintf("Slide %d", index+1), 0
 }
 
 // pptxFirstNonEmptyLine 提取字符串中首个非空行并裁剪首尾空白
@@ -6293,7 +6292,7 @@ func pptxLayoutParagraphs(paras []SlideParagraph, maxW float64, wrap bool, fonts
 			vl.bullet = para.Bullet
 			vl.bulletRun = bulletRun
 			vl.bulletImg = para.BulletImage
-			vl.bulletImgFmt = para.BulletImageFmt
+			vl.bulletImgFmt = para.BulletImageFormat
 			vl.bulletSize = bSz
 			vl.bulletAspect = bulletAspect
 		}
@@ -6412,7 +6411,7 @@ func pptxRemapTextPaint(p *ScenePaint, rect gfxgo.Rect) *ScenePaint {
 		cp.End = cp.Start
 		cp.Radius = math.Max(rect.Width(), rect.Height()) * 0.5
 		cp.Bounds = rect
-	case ScenePaintPathGrad:
+	case ScenePaintPathGradient:
 		cp.Bounds = rect
 	}
 	return cp
@@ -6766,7 +6765,7 @@ func pptxLayoutVerticalCols(paras []SlideParagraph, maxH float64, wrap bool, ren
 			cur.bullet = para.Bullet
 			cur.bulletRun = bulletRun
 			cur.bulletImg = para.BulletImage
-			cur.bulletFmt = para.BulletImageFmt
+			cur.bulletFmt = para.BulletImageFormat
 			cur.bulletSize = bSz
 			cur.bulletAsp = bulletAsp
 		}
@@ -8511,7 +8510,7 @@ func pptxCellTextBoxOptions(cell SlideTableCell) pptxTextBoxOptions {
 		spcCol:       cell.TextSpcCol,
 		autoFit:      cell.TextAutoFit,
 		fontScale:    fs,
-		lnSpcRed:     cell.TextLnSpcRed,
+		lnSpcRed:     cell.TextLnSpcReduction,
 		upright:      cell.TextUpright,
 		vertOverflow: cell.TextVertOverflow,
 	}
@@ -9160,7 +9159,7 @@ func pptxCloneProtectionPtr(p *PresentationProtection) *PresentationProtection {
 		return nil
 	}
 	return &PresentationProtection{
-		Password: p.Password,
+		Password: bytes.Clone(p.Password),
 		Hash: ProtectionHash{
 			Algorithm: p.Hash.Algorithm,
 			Salt:      bytes.Clone(p.Hash.Salt),
@@ -9304,16 +9303,16 @@ func pptxCloneElement(src SlideElement) SlideElement {
 	dst.Effects = cloneSceneEffectsPtr(src.Effects)
 	dst.CustomPath = pptxClonePathPtr(src.CustomPath)
 	dst.ImageEffects = cloneSceneImageEffectsPtr(src.ImageEffects)
-	if len(src.Adjusts) > 0 {
-		dst.Adjusts = make(map[string]float64, len(src.Adjusts))
-		for k, v := range src.Adjusts {
-			dst.Adjusts[k] = v
+	if len(src.AdjustValues) > 0 {
+		dst.AdjustValues = make(map[string]float64, len(src.AdjustValues))
+		for k, v := range src.AdjustValues {
+			dst.AdjustValues[k] = v
 		}
 	}
-	if len(src.TextWarpAdjusts) > 0 {
-		dst.TextWarpAdjusts = make(map[string]float64, len(src.TextWarpAdjusts))
-		for k, v := range src.TextWarpAdjusts {
-			dst.TextWarpAdjusts[k] = v
+	if len(src.TextWarpAdjustValues) > 0 {
+		dst.TextWarpAdjustValues = make(map[string]float64, len(src.TextWarpAdjustValues))
+		for k, v := range src.TextWarpAdjustValues {
+			dst.TextWarpAdjustValues[k] = v
 		}
 	}
 	dst.Paragraphs = pptxCloneParagraphs(src.Paragraphs)
@@ -9404,8 +9403,8 @@ func (p *PresentationProtection) VerifyPassword(password []byte) bool {
 	if len(p.Hash.Hash) > 0 || p.Hash.LegacyXOR != 0 {
 		return verifyProtectionPassword(password, p.Hash)
 	}
-	if p.Password != "" {
-		return subtle.ConstantTimeCompare(password, []byte(p.Password)) == 1
+	if len(p.Password) > 0 {
+		return subtle.ConstantTimeCompare(password, p.Password) == 1
 	}
 	return false
 }
@@ -9537,7 +9536,7 @@ func (p *pptxProvider) pageScene(ctx context.Context, index int, fonts *fontCata
 			Crop:         parsed.bgImgCrop,
 			Matrix:       gfxgo.Identity(),
 			Opacity:      1,
-			ColorEffects: imgEff,
+			ImageEffects: imgEff,
 			Effects:      parsed.bgEffects,
 		})
 	} else if parsed.bgPaint != nil {
@@ -9557,7 +9556,7 @@ func (p *pptxProvider) pageScene(ctx context.Context, index int, fonts *fontCata
 			} else {
 				scene.Background = parsed.bgPaint.Color
 			}
-		case ScenePaintLinear, ScenePaintRadial, ScenePaintPathGrad, ScenePaintPattern, ScenePaintImage:
+		case ScenePaintLinear, ScenePaintRadial, ScenePaintPathGradient, ScenePaintPattern, ScenePaintImage:
 			var pb gfxgo.PathBuilder
 			pb.AddRect(pageRect)
 			scene.AddPath(&ScenePath{
@@ -9623,7 +9622,7 @@ func (p *pptxProvider) outlines(ctx context.Context) ([]OutlineItem, error) {
 		if err != nil {
 			return nil, err
 		}
-		title, top := pptxExtractSlideTitle(parsed.slideModel)
+		title, top := pptxExtractSlideTitle(parsed.slideModel, i)
 		items = append(items, OutlineItem{
 			Title: title,
 			Level: 0,
@@ -10369,25 +10368,24 @@ func (p *pptxProvider) pptxParseSlideUncached(index int) (*pptxParsedSlide, erro
 		layoutName = layout.name
 	}
 	slModel := &Slide{
-		Index:             index,
-		Name:              slideName,
-		LayoutName:        layoutName,
-		Hidden:            slideHidden,
-		Notes:             notesText,
-		NotesParagraphs:   notesParas,
-		Comments:          comments,
-		Transition:        slideTransition,
-		TimingRawXML:      timingRawXML,
-		Background:        bgPaint,
-		BackgroundImage:   bgImg,
-		BackgroundImgFmt:  bgImgFmt,
-		BackgroundCrop:    bgImgCrop,
-		BackgroundTile:    bgImgTile,
-		BackgroundEffects: bgEff,
-		Elements:          modelElems,
-		layoutPath:        layoutPath,
-		srcPartPath:       slidePath,
-		notesSnap:         notesText,
+		Name:                  slideName,
+		LayoutName:            layoutName,
+		Hidden:                slideHidden,
+		Notes:                 notesText,
+		NotesParagraphs:       notesParas,
+		Comments:              comments,
+		Transition:            slideTransition,
+		TimingRawXML:          timingRawXML,
+		Background:            bgPaint,
+		BackgroundImage:       bgImg,
+		BackgroundImageFormat: bgImgFmt,
+		BackgroundCrop:        bgImgCrop,
+		BackgroundTile:        bgImgTile,
+		BackgroundEffects:     bgEff,
+		Elements:              modelElems,
+		layoutPath:            layoutPath,
+		srcPartPath:           slidePath,
+		notesSnap:             notesText,
 	}
 	return &pptxParsedSlide{
 		index:      index,
@@ -10554,7 +10552,7 @@ func (p *pptxProvider) pptxResolveOLEElement(slideIdx int, el *pptxRawElement, s
 		model: SlideElement{
 			Kind:           "ole",
 			Name:           name,
-			AltText:        el.altText,
+			Alt:            el.altText,
 			Placeholder:    effPHType,
 			PlaceholderIdx: el.phIdx,
 			Bounds:         bounds,
@@ -10583,7 +10581,7 @@ func (p *pptxProvider) pptxResolveOLEElement(slideIdx int, el *pptxRawElement, s
 			res.model.ImageFormat = imgFmt
 			res.model.Crop = dmlSrcRectToCrop(pic.srcRect)
 			if pic.shapeProps.PresetGeom != "" {
-				res.model.Preset = pic.shapeProps.PresetGeom
+				res.model.PresetGeom = pic.shapeProps.PresetGeom
 			}
 			if pic.xfrm.hasOff || pic.xfrm.hasExt {
 				pxf := pptxMergeTransform(pptxTransformSpec{xf: xf, hasOff: true, hasExt: true}, pic.xfrm).xf
@@ -10672,7 +10670,7 @@ func (p *pptxProvider) pptxResolveElement(slideIdx int, el *pptxRawElement, mast
 			model: SlideElement{
 				Kind:     "group",
 				Name:     el.name,
-				AltText:  el.altText,
+				Alt:      el.altText,
 				Bounds:   gfxgo.RectXYWH(xf.X, xf.Y, xf.W, xf.H),
 				Rotation: xf.Rot,
 				FlipH:    xf.FlipH,
@@ -10762,7 +10760,7 @@ func (p *pptxProvider) pptxResolveElement(slideIdx int, el *pptxRawElement, mast
 			model: SlideElement{
 				Kind:           kind,
 				Name:           el.name,
-				AltText:        el.altText,
+				Alt:            el.altText,
 				Placeholder:    effPHType,
 				PlaceholderIdx: el.phIdx,
 				Bounds:         bounds,
@@ -10771,8 +10769,8 @@ func (p *pptxProvider) pptxResolveElement(slideIdx int, el *pptxRawElement, mast
 				FlipV:          xf.FlipV,
 				Stroke:         stroke,
 				Effects:        effects,
-				Preset:         sp.PresetGeom,
-				Adjusts:        sp.AdjustValues,
+				PresetGeom:     sp.PresetGeom,
+				AdjustValues:   sp.AdjustValues,
 				CustomPath:     custPath,
 				LinkURI:        elemLink,
 				ImageData:      imgData,
@@ -10796,7 +10794,7 @@ func (p *pptxProvider) pptxResolveElement(slideIdx int, el *pptxRawElement, mast
 			model: SlideElement{
 				Kind:           "table",
 				Name:           el.name,
-				AltText:        el.altText,
+				Alt:            el.altText,
 				Placeholder:    effPHType,
 				PlaceholderIdx: el.phIdx,
 				Bounds:         bounds,
@@ -10844,7 +10842,7 @@ func (p *pptxProvider) pptxResolveElement(slideIdx int, el *pptxRawElement, mast
 			model: SlideElement{
 				Kind:           "chart",
 				Name:           el.name,
-				AltText:        el.altText,
+				Alt:            el.altText,
 				Placeholder:    effPHType,
 				PlaceholderIdx: el.phIdx,
 				Bounds:         bounds,
@@ -10868,7 +10866,7 @@ func (p *pptxProvider) pptxResolveElement(slideIdx int, el *pptxRawElement, mast
 			model: SlideElement{
 				Kind:           "smartart",
 				Name:           el.name,
-				AltText:        el.altText,
+				Alt:            el.altText,
 				Placeholder:    effPHType,
 				PlaceholderIdx: el.phIdx,
 				Bounds:         bounds,
@@ -10955,38 +10953,38 @@ func (p *pptxProvider) pptxResolveElement(slideIdx int, el *pptxRawElement, mast
 			theme:      ts,
 			clrMap:     clrMap,
 			model: SlideElement{
-				Kind:             kind,
-				Name:             el.name,
-				AltText:          el.altText,
-				Placeholder:      effPHType,
-				PlaceholderIdx:   el.phIdx,
-				Bounds:           bounds,
-				Rotation:         xf.Rot,
-				FlipH:            xf.FlipH,
-				FlipV:            xf.FlipV,
-				Fill:             fillPtr,
-				Stroke:           strokePtr,
-				Effects:          effectsPtr,
-				Preset:           sp.PresetGeom,
-				Adjusts:          sp.AdjustValues,
-				CustomPath:       custPath,
-				Paragraphs:       paras,
-				TextPadding:      [4]float64{padTop, padRight, padBottom, padLeft},
-				TextVAlign:       vAlign,
-				TextWrap:         wrap,
-				TextVert:         bp.vert,
-				TextRot:          bp.rot,
-				TextAnchorCtr:    bp.anchorCtr,
-				TextNumCol:       bp.numCol,
-				TextSpcCol:       bp.spcCol,
-				TextAutoFit:      bp.autoFit,
-				TextFontScale:    fontScale,
-				TextLnSpcRed:     bp.lnSpcRed,
-				TextUpright:      bp.upright,
-				TextWarp:         bp.textWarp,
-				TextWarpAdjusts:  bp.textWarpAdj,
-				TextVertOverflow: bp.vertOverflow,
-				LinkURI:          elemLink,
+				Kind:                 kind,
+				Name:                 el.name,
+				Alt:                  el.altText,
+				Placeholder:          effPHType,
+				PlaceholderIdx:       el.phIdx,
+				Bounds:               bounds,
+				Rotation:             xf.Rot,
+				FlipH:                xf.FlipH,
+				FlipV:                xf.FlipV,
+				Fill:                 fillPtr,
+				Stroke:               strokePtr,
+				Effects:              effectsPtr,
+				PresetGeom:           sp.PresetGeom,
+				AdjustValues:         sp.AdjustValues,
+				CustomPath:           custPath,
+				Paragraphs:           paras,
+				TextPadding:          [4]float64{padTop, padRight, padBottom, padLeft},
+				TextVAlign:           vAlign,
+				TextWrap:             wrap,
+				TextVert:             bp.vert,
+				TextRot:              bp.rot,
+				TextAnchorCtr:        bp.anchorCtr,
+				TextNumCol:           bp.numCol,
+				TextSpcCol:           bp.spcCol,
+				TextAutoFit:          bp.autoFit,
+				TextFontScale:        fontScale,
+				TextLnSpcReduction:   bp.lnSpcRed,
+				TextUpright:          bp.upright,
+				TextWarp:             bp.textWarp,
+				TextWarpAdjustValues: bp.textWarpAdj,
+				TextVertOverflow:     bp.vertOverflow,
+				LinkURI:              elemLink,
 			},
 		}
 	}
@@ -11082,21 +11080,21 @@ func (p *pptxProvider) pptxResolveTable(slideIdx int, partPath string, raw *pptx
 			}
 			anchorCtr := rtc.anchorCtr || (rtc.body.hasAnchorCtr && rtc.body.anchorCtr)
 			cell := SlideTableCell{
-				RowSpan:          rs,
-				ColSpan:          cs,
-				Merged:           rtc.hMerge || rtc.vMerge,
-				VAlign:           vAlign,
-				AnchorCtr:        anchorCtr,
-				Vert:             vert,
-				Padding:          [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
-				TextRot:          rtc.body.rot,
-				TextAutoFit:      rtc.body.autoFit,
-				TextFontScale:    rtc.body.fontScale,
-				TextLnSpcRed:     rtc.body.lnSpcRed,
-				TextNumCol:       rtc.body.numCol,
-				TextSpcCol:       rtc.body.spcCol,
-				TextUpright:      rtc.body.upright,
-				TextVertOverflow: rtc.body.vertOverflow,
+				RowSpan:            rs,
+				ColSpan:            cs,
+				Merged:             rtc.hMerge || rtc.vMerge,
+				VAlign:             vAlign,
+				AnchorCtr:          anchorCtr,
+				Vert:               vert,
+				Padding:            [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
+				TextRot:            rtc.body.rot,
+				TextAutoFit:        rtc.body.autoFit,
+				TextFontScale:      rtc.body.fontScale,
+				TextLnSpcReduction: rtc.body.lnSpcRed,
+				TextNumCol:         rtc.body.numCol,
+				TextSpcCol:         rtc.body.spcCol,
+				TextUpright:        rtc.body.upright,
+				TextVertOverflow:   rtc.body.vertOverflow,
 			}
 			if rtc.body.hasWrap {
 				w := rtc.body.wrap
@@ -11129,7 +11127,7 @@ func (p *pptxProvider) pptxResolveTable(slideIdx int, partPath string, raw *pptx
 				case ScenePaintSolid:
 					col := paint.Color
 					cell.Fill = &col
-				case ScenePaintLinear, ScenePaintRadial, ScenePaintPathGrad:
+				case ScenePaintLinear, ScenePaintRadial, ScenePaintPathGradient:
 					if len(paint.Stops) > 0 {
 						col := paint.Stops[0].Color
 						cell.Fill = &col
@@ -11263,13 +11261,13 @@ func (p *pptxProvider) pptxRenderResolvedElement(scene *PageScene, fonts *fontCa
 			fullMat = parentMat.Mul(mat)
 		}
 		localBounds := gfxgo.RectXYWH(0, 0, xf.W, xf.H)
-		needClip := el.shapeProps.CustomGeom != nil || (m.Preset != "" && m.Preset != "rect")
+		needClip := el.shapeProps.CustomGeom != nil || (m.PresetGeom != "" && m.PresetGeom != "rect")
 		var clipPath gfxgo.Path
 		if needClip {
 			if el.shapeProps.CustomGeom != nil {
 				clipPath = buildCustomGeometry(*el.shapeProps.CustomGeom, xf.W, xf.H)
 			} else {
-				clipPath = buildPresetGeometry(m.Preset, xf.W, xf.H, el.shapeProps.AdjustValues)
+				clipPath = buildPresetGeometry(m.PresetGeom, xf.W, xf.H, el.shapeProps.AdjustValues)
 			}
 			if !clipPath.Empty() {
 				scene.PushClip(&SceneClip{Path: clipPath, Rule: gfxgo.FillNonZero, Matrix: mat})
@@ -11285,7 +11283,7 @@ func (p *pptxProvider) pptxRenderResolvedElement(scene *PageScene, fonts *fontCa
 			Matrix:       mat,
 			Opacity:      1,
 			Alt:          m.Name,
-			ColorEffects: m.ImageEffects,
+			ImageEffects: m.ImageEffects,
 			Effects:      m.Effects,
 		})
 		if needClip {
@@ -11457,11 +11455,11 @@ func (p *pptxProvider) pptxRenderResolvedElement(scene *PageScene, fonts *fontCa
 				spcCol:       m.TextSpcCol,
 				autoFit:      m.TextAutoFit,
 				fontScale:    m.TextFontScale,
-				lnSpcRed:     m.TextLnSpcRed,
+				lnSpcRed:     m.TextLnSpcReduction,
 				upright:      m.TextUpright,
 				cumRot:       cumRot + xf.Rot,
 				textWarp:     m.TextWarp,
-				textWarpAdj:  m.TextWarpAdjusts,
+				textWarpAdj:  m.TextWarpAdjustValues,
 				vertOverflow: m.TextVertOverflow,
 				flipH:        xf.FlipH,
 				flipV:        xf.FlipV,
@@ -11611,11 +11609,11 @@ func (p *pptxProvider) pptxBuildPublicMasters() []*SlideMaster {
 // 入参: props 文档核心与扩展属性
 // 返回: *Presentation 深拷贝后的导出演示文稿模型, error 幻灯片解析错误
 func (p *pptxProvider) pptxBuildPresentation(props DocProperties) (*Presentation, error) {
-	var embFonts []PresentationFont
+	var embFonts []PresentationEmbeddedFont
 	if len(p.embeddedFonts) > 0 {
-		embFonts = make([]PresentationFont, len(p.embeddedFonts))
+		embFonts = make([]PresentationEmbeddedFont, len(p.embeddedFonts))
 		for i, ef := range p.embeddedFonts {
-			embFonts[i] = PresentationFont{
+			embFonts[i] = PresentationEmbeddedFont{
 				Family: ef.family,
 				Style:  ef.style,
 				Data:   bytes.Clone(ef.data),

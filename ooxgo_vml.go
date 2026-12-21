@@ -2636,7 +2636,7 @@ func buildVMLSceneImage(img *vmlImageData, data []byte, format string, bounds gf
 		Matrix:       mat,
 		Opacity:      1,
 		Alt:          alt,
-		ColorEffects: eff,
+		ImageEffects: eff,
 	}
 }
 

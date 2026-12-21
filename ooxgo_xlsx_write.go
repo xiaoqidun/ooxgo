@@ -15,6 +15,7 @@
 package ooxgo
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
@@ -490,15 +491,15 @@ func xlsxWriteRichRunsXML(buf []byte, runs []CellRichRun) []byte {
 }
 
 // xlsxResolveProtectionHash 当明文口令非空且未预置哈希时自动派生Agile SHA-512保护哈希与经典XOR摘要
-// 入参: password 明文保护口令, ph 已有保护哈希配置
+// 入参: password 明文保护口令字节切片, ph 已有保护哈希配置
 // 返回: ProtectionHash 解析或派生后的保护哈希
-func xlsxResolveProtectionHash(password string, ph ProtectionHash) ProtectionHash {
-	if len(ph.Hash) > 0 || ph.LegacyXOR != 0 || password == "" {
+func xlsxResolveProtectionHash(password []byte, ph ProtectionHash) ProtectionHash {
+	if len(ph.Hash) > 0 || ph.LegacyXOR != 0 || len(password) == 0 {
 		return ph
 	}
-	gen, err := hashProtectionPassword([]byte(password), "SHA-512", offCryptoDefaultSpinCount)
+	gen, err := hashProtectionPassword(password, "SHA-512", offCryptoDefaultSpinCount)
 	if err != nil {
-		return ProtectionHash{LegacyXOR: legacyXORPasswordHash([]byte(password))}
+		return ProtectionHash{LegacyXOR: legacyXORPasswordHash(password)}
 	}
 	return gen
 }
@@ -776,7 +777,7 @@ func xlsxAppendSheetExtLstXML(buf []byte, groups []SparklineGroup, dvs []DataVal
 			if g.DisplayXAxis {
 				buf = append(buf, ` displayXAxis="1"`...)
 			}
-			if g.RightToLeft {
+			if g.RTL {
 				buf = append(buf, ` rightToLeft="1"`...)
 			}
 			buf = append(buf, '>')
@@ -883,7 +884,7 @@ func xlsxAppendSheetExtLstXML(buf []byte, groups []SparklineGroup, dvs []DataVal
 // xlsxBuildWorkbookXML 生成包含文件共享、工作簿保护、活动页签、工作表清单、历法与全部定义名称的xl/workbook.xml
 // 入参: sheets 工作表指针切片, names 规范化工作表名称切片, definedNames 定义名称切片, date1904 是否启用1904历法, activeSheet 默认激活的0基工作表索引, prot 工作簿保护配置, sharing 工作簿文件共享配置
 // 返回: []byte 完整workbook.xml字节切片
-func xlsxBuildWorkbookXML(sheets []*Sheet, names []string, definedNames []DefinedName, date1904 bool, activeSheet int, prot *WorkbookProtection, sharing *FileSharing) []byte {
+func xlsxBuildWorkbookXML(sheets []*Sheet, names []string, definedNames []DefinedName, date1904 bool, activeSheet int, prot *WorkbookProtection, sharing *WorkbookFileSharing) []byte {
 	var buf []byte
 	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`...)
 	buf = append(buf, `<workbook xmlns="`+xlsxNSMain+`" xmlns:r="`+xlsxNSRels+`">`...)
@@ -968,15 +969,9 @@ func xlsxBuildWorkbookXML(sheets []*Sheet, names []string, definedNames []Define
 		}
 		ps := xlsxNormalizePageSetup(sh.PageSetup)
 		qName := xlsxQuoteSheetName(names[i])
-		var areas []CellMerge
 		if len(ps.PrintAreas) > 0 {
-			areas = ps.PrintAreas
-		} else if ps.PrintArea != nil {
-			areas = []CellMerge{*ps.PrintArea}
-		}
-		if len(areas) > 0 {
 			var areaStrs []string
-			for _, pa := range areas {
+			for _, pa := range ps.PrintAreas {
 				sr, sc := max(0, pa.StartRow), max(0, pa.StartCol)
 				er, ec := max(sr, pa.EndRow), max(sc, pa.EndCol)
 				areaStrs = append(areaStrs, fmt.Sprintf("%s!$%s$%d:$%s$%d", qName, xlsxColIndexToName(sc), sr+1, xlsxColIndexToName(ec), er+1))
@@ -1265,7 +1260,7 @@ func xlsxBuildSheetXML(s *Sheet, sheetIdx, activeSheet int, ss *xlsxSSBuilder, s
 	if s.View.ShowRowColHeaders != nil && !*s.View.ShowRowColHeaders {
 		buf = append(buf, ` showRowColHeaders="0"`...)
 	}
-	if s.View.RightToLeft {
+	if s.View.RTL {
 		buf = append(buf, ` rightToLeft="1"`...)
 	}
 	if s.View.ZoomScale > 0 && s.View.ZoomScale != 100 {
@@ -1766,7 +1761,7 @@ func xlsxBuildSheetXML(s *Sheet, sheetIdx, activeSheet int, ss *xlsxSSBuilder, s
 			switch rl.Type {
 			case "colorScale":
 				buf = append(buf, `<colorScale>`...)
-				for _, vo := range rl.CFVOs {
+				for _, vo := range rl.Values {
 					buf = xlsxWriteCFVOXML(buf, vo)
 				}
 				for _, c := range rl.Colors {
@@ -1781,7 +1776,7 @@ func xlsxBuildSheetXML(s *Sheet, sheetIdx, activeSheet int, ss *xlsxSSBuilder, s
 					buf = append(buf, ` showValue="0"`...)
 				}
 				buf = append(buf, '>')
-				for _, vo := range rl.CFVOs {
+				for _, vo := range rl.Values {
 					buf = xlsxWriteCFVOXML(buf, vo)
 				}
 				if len(rl.Colors) > 0 {
@@ -1804,7 +1799,7 @@ func xlsxBuildSheetXML(s *Sheet, sheetIdx, activeSheet int, ss *xlsxSSBuilder, s
 					buf = append(buf, ` reverse="1"`...)
 				}
 				buf = append(buf, '>')
-				for _, vo := range rl.CFVOs {
+				for _, vo := range rl.Values {
 					buf = xlsxWriteCFVOXML(buf, vo)
 				}
 				buf = append(buf, `</iconSet>`...)
@@ -2263,7 +2258,7 @@ func xlsxBuildChartSheetDrawingXML(charts []SheetChart, chartRIDs []string, char
 // xlsxBuildHeaderFooterVML 为工作表页眉页脚&G图片生成标准legacyDrawingHF配套VML部件XML
 // 入参: hfImages 按槽位索引的页眉页脚图片映射, rids 按槽位索引的图片关系ID映射
 // 返回: []byte 页眉页脚VML部件XML字节切片
-func xlsxBuildHeaderFooterVML(hfImages map[string]HeaderFooterImage, rids map[string]string) []byte {
+func xlsxBuildHeaderFooterVML(hfImages map[string]SheetHeaderFooterImage, rids map[string]string) []byte {
 	keys := make([]string, 0, len(hfImages))
 	for k := range hfImages {
 		if rids[k] != "" {
@@ -2331,7 +2326,7 @@ func xlsxBuildHeaderFooterVML(hfImages map[string]HeaderFooterImage, rids map[st
 // xlsxBuildPersonsXML 生成Office 365现代线程批注作者目录xl/persons/person.xml
 // 入参: persons 批注作者档案切片
 // 返回: []byte 作者目录XML字节切片
-func xlsxBuildPersonsXML(persons []CommentPerson) []byte {
+func xlsxBuildPersonsXML(persons []WorkbookCommentPerson) []byte {
 	var buf []byte
 	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`...)
 	buf = append(buf, `<personList xmlns="`+xlsxNSThreaded+`">`...)
@@ -2375,7 +2370,7 @@ func xlsxBuildThreadedCommentsXML(comments []SheetComment, personIDByAuthor map[
 		if pid == "" {
 			pid = personIDByAuthor[cm.Author]
 		}
-		dt := cm.Timestamp
+		dt := cm.Date
 		if dt == "" {
 			dt = time.Now().UTC().Format("2006-01-02T15:04:05.00")
 		}
@@ -2510,7 +2505,7 @@ func xlsxBuildFeaturePropertyBagXML() []byte {
 // xlsxWriteCFVOXML 序列化单个条件格式阈值对象<cfvo>
 // 入参: buf 目标字节缓冲, vo 条件格式阈值对象
 // 返回: []byte 追加cfvo节点后的字节切片
-func xlsxWriteCFVOXML(buf []byte, vo CFVO) []byte {
+func xlsxWriteCFVOXML(buf []byte, vo ConditionalFormatValue) []byte {
 	buf = append(buf, `<cfvo type="`...)
 	buf = appendXMLEscaped(buf, vo.Type)
 	buf = append(buf, '"')
@@ -2903,7 +2898,7 @@ func xlsxBuildOPC(wb *Workbook, cfg writeConfig) (*opcWriter, error) {
 	tcSeq := 0
 	hasDynamicArray := false
 	var richItems []xlsxRichImageWriteItem
-	var allPersons []CommentPerson
+	var allPersons []WorkbookCommentPerson
 	personIDByAuthor := make(map[string]string)
 	personSeenID := make(map[string]bool)
 	for _, p := range wb.Persons {
@@ -2923,7 +2918,7 @@ func xlsxBuildOPC(wb *Workbook, cfg writeConfig) (*opcWriter, error) {
 				if dn == "" {
 					dn = "User"
 				}
-				allPersons = append(allPersons, CommentPerson{ID: pid, DisplayName: dn, ProviderID: "None"})
+				allPersons = append(allPersons, WorkbookCommentPerson{ID: pid, DisplayName: dn, ProviderID: "None"})
 				if _, exists := personIDByAuthor[dn]; !exists {
 					personIDByAuthor[dn] = pid
 				}
@@ -2939,7 +2934,7 @@ func xlsxBuildOPC(wb *Workbook, cfg writeConfig) (*opcWriter, error) {
 		newID := fmt.Sprintf("{10000000-0000-0000-0000-%012d}", len(allPersons)+1)
 		personSeenID[newID] = true
 		personIDByAuthor[author] = newID
-		allPersons = append(allPersons, CommentPerson{ID: newID, DisplayName: author, ProviderID: "None"})
+		allPersons = append(allPersons, WorkbookCommentPerson{ID: newID, DisplayName: author, ProviderID: "None"})
 		return newID
 	}
 	activeSheet := wb.ActiveSheet
@@ -3165,7 +3160,7 @@ func xlsxBuildOPC(wb *Workbook, cfg writeConfig) (*opcWriter, error) {
 			var legacyList []SheetComment
 			seenThreadedCell := make(map[xlsxMergeKey]bool)
 			for _, cm := range sh.Comments {
-				if cm.Threaded || cm.ID != "" || cm.ParentID != "" || cm.PersonID != "" || cm.Done || cm.Timestamp != "" {
+				if cm.Threaded || cm.ID != "" || cm.ParentID != "" || cm.PersonID != "" || cm.Done || cm.Date != "" {
 					cm.Threaded = true
 					cm.PersonID = ensurePerson(cm.Author, cm.PersonID)
 					threadedList = append(threadedList, cm)
@@ -3350,10 +3345,10 @@ func xlsxBuildOPC(wb *Workbook, cfg writeConfig) (*opcWriter, error) {
 	return opc, nil
 }
 
-// xlsxAdjustCellMerge 按行列插入或删除规则调整单个零基矩形区域并返回是否保留
-// 入参: m 待调整合并区域, isRow 是否按行轴调整, at 插入或删除的0基起始位置, delta 偏移行数或列数（正增负删）
-// 返回: CellMerge 调整后的矩形区域, bool 区域是否仍有效保留
-func xlsxAdjustCellMerge(m CellMerge, isRow bool, at, delta int) (CellMerge, bool) {
+// xlsxAdjustCellRange 按行列插入或删除规则调整单个零基矩形区域并返回是否保留
+// 入参: m 待调整矩形区域, isRow 是否按行轴调整, at 插入或删除的0基起始位置, delta 偏移行数或列数（正增负删）
+// 返回: CellRange 调整后的矩形区域, bool 区域是否仍有效保留
+func xlsxAdjustCellRange(m CellRange, isRow bool, at, delta int) (CellRange, bool) {
 	var valid bool
 	if isRow {
 		m.StartRow, m.EndRow, valid = xlsxAdjustAxisRangeForInsertDelete(m.StartRow, m.EndRow, at, delta, xlsxMaxRowIdx)
@@ -3365,8 +3360,8 @@ func xlsxAdjustCellMerge(m CellMerge, isRow bool, at, delta int) (CellMerge, boo
 
 // xlsxAdjustSqRef 按行列增删规则调整一组零基区域并同步生成规范sqref文本
 // 入参: sqref 原始sqref文本, ranges 原始零基区域切片, isRow 是否按行轴调整, at 插入或删除的0基起始位置, delta 偏移行数或列数（正增负删）
-// 返回: string 调整后的sqref文本, []CellMerge 调整后的区域切片, bool 是否仍有有效区域保留
-func xlsxAdjustSqRef(sqref string, ranges []CellMerge, isRow bool, at, delta int) (string, []CellMerge, bool) {
+// 返回: string 调整后的sqref文本, []CellRange 调整后的区域切片, bool 是否仍有有效区域保留
+func xlsxAdjustSqRef(sqref string, ranges []CellRange, isRow bool, at, delta int) (string, []CellRange, bool) {
 	src := ranges
 	if len(src) == 0 && sqref != "" {
 		src = xlsxParseSqRef(sqref)
@@ -3374,10 +3369,10 @@ func xlsxAdjustSqRef(sqref string, ranges []CellMerge, isRow bool, at, delta int
 	if len(src) == 0 {
 		return sqref, ranges, sqref != ""
 	}
-	var out []CellMerge
+	var out []CellRange
 	var parts []string
 	for _, r := range src {
-		if adj, ok := xlsxAdjustCellMerge(r, isRow, at, delta); ok {
+		if adj, ok := xlsxAdjustCellRange(r, isRow, at, delta); ok {
 			out = append(out, adj)
 			parts = append(parts, xlsxFormatRangeRef(adj))
 		}
@@ -5083,18 +5078,20 @@ func (wb *Workbook) SetProtection(prot WorkbookProtection) {
 		return
 	}
 	cp := prot
-	cp.Hash = xlsxResolveProtectionHash(prot.Password, xlsxCloneProtectionHash(prot.Hash))
+	cp.Password = bytes.Clone(prot.Password)
+	cp.Hash = xlsxResolveProtectionHash(cp.Password, xlsxCloneProtectionHash(prot.Hash))
 	wb.Protection = &cp
 }
 
 // SetFileSharing 设置工作簿只读推荐与修改保护口令配置
 // 入参: fs 工作簿文件共享配置
-func (wb *Workbook) SetFileSharing(fs FileSharing) {
+func (wb *Workbook) SetFileSharing(fs WorkbookFileSharing) {
 	if wb == nil {
 		return
 	}
 	cp := fs
-	cp.Hash = xlsxResolveProtectionHash(fs.Password, xlsxCloneProtectionHash(fs.Hash))
+	cp.Password = bytes.Clone(fs.Password)
+	cp.Hash = xlsxResolveProtectionHash(cp.Password, xlsxCloneProtectionHash(fs.Hash))
 	wb.FileSharing = &cp
 }
 
@@ -5196,17 +5193,17 @@ func (wb *Workbook) FindText(query string) []CellTextMatch {
 	return matches
 }
 
-// ReplaceText 在整份工作簿全部工作表中替换单元格文本并同步清空旧公式与数组标记，返回替换总次数
-// 入参: old 待替换原文本, new 替换目标文本
+// ReplaceText 在整份工作簿全部工作表中按映射表批量替换单元格文本并同步清空旧公式与数组标记，返回替换总次数
+// 入参: replacements 待替换原文本到目标文本的映射表
 // 返回: int 实际替换总次数
-func (wb *Workbook) ReplaceText(old, new string) int {
-	if wb == nil || old == "" {
+func (wb *Workbook) ReplaceText(replacements map[string]string) int {
+	if wb == nil || len(replacements) == 0 {
 		return 0
 	}
 	total := 0
 	for _, sh := range wb.Sheets {
 		if sh != nil {
-			total += sh.ReplaceText(old, new)
+			total += sh.ReplaceText(replacements)
 		}
 	}
 	return total
@@ -5509,7 +5506,7 @@ func (s *Sheet) MergeCells(startRow, startCol, endRow, endCol int) error {
 	if startCol > endCol {
 		startCol, endCol = endCol, startCol
 	}
-	m := CellMerge{StartRow: startRow, StartCol: startCol, EndRow: endRow, EndCol: endCol}
+	m := CellRange{StartRow: startRow, StartCol: startCol, EndRow: endRow, EndCol: endCol}
 	for _, ex := range s.Merges {
 		if ex == m {
 			return nil
@@ -5605,16 +5602,6 @@ func (s *Sheet) AddShape(shape SheetShape) {
 	s.Shapes = append(s.Shapes, shape)
 }
 
-// AddComment 向工作表追加单元格批注
-// 入参: c 单元格批注定义
-func (s *Sheet) AddComment(c SheetComment) {
-	if s == nil || c.Row < 0 || c.Col < 0 {
-		return
-	}
-	c.RichText = xlsxCloneRichRuns(c.RichText)
-	s.Comments = append(s.Comments, c)
-}
-
 // AddTable 向工作表追加Excel超级表ListObject并更新最大边界
 // 入参: tbl 超级表定义
 func (s *Sheet) AddTable(tbl SheetTable) {
@@ -5705,10 +5692,10 @@ func (s *Sheet) CellByRef(ref string) (Cell, error) {
 	return s.Cell(r, c), nil
 }
 
-// GetCellValueByRef 按Excel单元格坐标引用(如"A1")返回单元格格式化显示文本
+// CellValueByRef 按Excel单元格坐标引用(如"A1")返回单元格格式化显示文本
 // 入参: ref A1格式单元格坐标引用
 // 返回: string 单元格显示文本, error 空工作表或引用格式非法错误
-func (s *Sheet) GetCellValueByRef(ref string) (string, error) {
+func (s *Sheet) CellValueByRef(ref string) (string, error) {
 	cell, err := s.CellByRef(ref)
 	if err != nil {
 		return "", err
@@ -5770,10 +5757,10 @@ func (s *Sheet) SetColWidthChars(col int, chars float64) {
 	s.SetColWidth(col, xlsxColWidthCharsToPt(chars))
 }
 
-// GetRange 批量读取指定起止单元格引用矩形内的Go原生值二维切片
+// Range 批量读取指定起止单元格引用矩形内的Go原生值二维切片
 // 入参: startRef 起始单元格A1引用, endRef 结束单元格A1引用
 // 返回: [][]any 二维Go原生值切片, error 空工作表或引用非法错误
-func (s *Sheet) GetRange(startRef, endRef string) ([][]any, error) {
+func (s *Sheet) Range(startRef, endRef string) ([][]any, error) {
 	if s == nil {
 		return nil, fmt.Errorf("%w: sheet", ErrNilArgument)
 	}
@@ -6258,10 +6245,10 @@ func (s *Sheet) UnmergeCells(startRow, startCol, endRow, endCol int) error {
 	return nil
 }
 
-// GetComment 查找指定零基行列单元格的批注并返回深拷贝指针
+// Comment 查找指定零基行列单元格的批注并返回深拷贝指针
 // 入参: row 零基行号, col 零基列号
 // 返回: *SheetComment 批注深拷贝指针, bool 是否存在批注
-func (s *Sheet) GetComment(row, col int) (*SheetComment, bool) {
+func (s *Sheet) Comment(row, col int) (*SheetComment, bool) {
 	if s == nil {
 		return nil, false
 	}
@@ -6275,7 +6262,7 @@ func (s *Sheet) GetComment(row, col int) (*SheetComment, bool) {
 	return nil, false
 }
 
-// SetComment 设置指定单元格批注（同格已存在时原地覆写而不产生重复条目）
+// SetComment 设置单元格批注：传统批注同格已存在时原地覆写，现代线程批注同格同非空ID原地更新否则追加
 // 入参: c 单元格批注定义
 func (s *Sheet) SetComment(c SheetComment) {
 	if s == nil || c.Row < 0 || c.Col < 0 {
@@ -6283,7 +6270,15 @@ func (s *Sheet) SetComment(c SheetComment) {
 	}
 	c.RichText = xlsxCloneRichRuns(c.RichText)
 	for i := range s.Comments {
-		if s.Comments[i].Row == c.Row && s.Comments[i].Col == c.Col {
+		if s.Comments[i].Row != c.Row || s.Comments[i].Col != c.Col {
+			continue
+		}
+		if c.Threaded {
+			if s.Comments[i].Threaded && c.ID != "" && s.Comments[i].ID == c.ID {
+				s.Comments[i] = c
+				return
+			}
+		} else if !s.Comments[i].Threaded {
 			s.Comments[i] = c
 			return
 		}
@@ -6392,7 +6387,8 @@ func (s *Sheet) SetProtection(prot SheetProtection) {
 		return
 	}
 	cp := prot
-	cp.Hash = xlsxResolveProtectionHash(prot.Password, xlsxCloneProtectionHash(prot.Hash))
+	cp.Password = bytes.Clone(prot.Password)
+	cp.Hash = xlsxResolveProtectionHash(cp.Password, xlsxCloneProtectionHash(prot.Hash))
 	s.Protection = &cp
 }
 
@@ -6549,7 +6545,7 @@ func (s *Sheet) shiftAxisMetadata(isRow bool, at, delta int) {
 		}
 		if cell.FormulaRef != "" {
 			if m, ok := xlsxParseRangeRef(cell.FormulaRef); ok {
-				if adj, valid := xlsxAdjustCellMerge(m, isRow, at, delta); valid {
+				if adj, valid := xlsxAdjustCellRange(m, isRow, at, delta); valid {
 					cell.FormulaRef = xlsxFormatRangeRef(adj)
 				} else {
 					cell.FormulaRef = ""
@@ -6558,7 +6554,7 @@ func (s *Sheet) shiftAxisMetadata(isRow bool, at, delta int) {
 		}
 		if cell.SpillRef != "" {
 			if m, ok := xlsxParseRangeRef(cell.SpillRef); ok {
-				if adj, valid := xlsxAdjustCellMerge(m, isRow, at, delta); valid {
+				if adj, valid := xlsxAdjustCellRange(m, isRow, at, delta); valid {
 					cell.SpillRef = xlsxFormatRangeRef(adj)
 				} else {
 					cell.SpillRef = ""
@@ -6736,7 +6732,7 @@ func (s *Sheet) shiftAxisMetadata(isRow bool, at, delta int) {
 	if len(s.Merges) > 0 {
 		kept := s.Merges[:0]
 		for _, m := range s.Merges {
-			if adj, ok := xlsxAdjustCellMerge(m, isRow, at, delta); ok && (adj.EndRow > adj.StartRow || adj.EndCol > adj.StartCol) {
+			if adj, ok := xlsxAdjustCellRange(m, isRow, at, delta); ok && (adj.EndRow > adj.StartRow || adj.EndCol > adj.StartCol) {
 				kept = append(kept, adj)
 			}
 		}
@@ -6799,7 +6795,7 @@ func (s *Sheet) shiftAxisMetadata(isRow bool, at, delta int) {
 	if len(s.Tables) > 0 {
 		kept := s.Tables[:0]
 		for _, tbl := range s.Tables {
-			if adj, ok := xlsxAdjustCellMerge(tbl.Ref, isRow, at, delta); ok {
+			if adj, ok := xlsxAdjustCellRange(tbl.Ref, isRow, at, delta); ok {
 				tbl.Ref = adj
 				kept = append(kept, tbl)
 			}
@@ -6808,24 +6804,17 @@ func (s *Sheet) shiftAxisMetadata(isRow bool, at, delta int) {
 	}
 	if s.AutoFilter != nil && s.AutoFilter.Ref != "" {
 		if m, ok := xlsxParseRangeRef(s.AutoFilter.Ref); ok {
-			if adj, valid := xlsxAdjustCellMerge(m, isRow, at, delta); valid {
+			if adj, valid := xlsxAdjustCellRange(m, isRow, at, delta); valid {
 				s.AutoFilter.Ref = xlsxFormatRangeRef(adj)
 			} else {
 				s.AutoFilter = nil
 			}
 		}
 	}
-	if s.PageSetup.PrintArea != nil {
-		if adj, ok := xlsxAdjustCellMerge(*s.PageSetup.PrintArea, isRow, at, delta); ok {
-			s.PageSetup.PrintArea = &adj
-		} else {
-			s.PageSetup.PrintArea = nil
-		}
-	}
 	if len(s.PageSetup.PrintAreas) > 0 {
 		kept := s.PageSetup.PrintAreas[:0]
 		for _, pa := range s.PageSetup.PrintAreas {
-			if adj, ok := xlsxAdjustCellMerge(pa, isRow, at, delta); ok {
+			if adj, ok := xlsxAdjustCellRange(pa, isRow, at, delta); ok {
 				kept = append(kept, adj)
 			}
 		}
@@ -6951,23 +6940,48 @@ func (s *Sheet) FindText(query string) []CellTextMatch {
 	return matches
 }
 
-// ReplaceText 在当前工作表中替换单元格文本（支持富文本跨Run保留样式）并同步清空旧公式与数组标记，返回替换总次数
-// 入参: old 待替换原文本, new 替换目标文本
+// ReplaceText 在当前工作表中按映射表批量替换单元格文本（支持富文本跨Run保留样式）并同步清空旧公式与数组标记，返回替换总次数
+// 入参: replacements 待替换原文本到目标文本的映射表
 // 返回: int 实际替换总次数
-func (s *Sheet) ReplaceText(old, new string) int {
-	if s == nil || old == "" || len(s.Rows) == 0 {
+func (s *Sheet) ReplaceText(replacements map[string]string) int {
+	if s == nil || len(replacements) == 0 || len(s.Rows) == 0 {
 		return 0
 	}
+	keys := make([]string, 0, len(replacements))
+	for k := range replacements {
+		if k != "" {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return 0
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if len(keys[i]) != len(keys[j]) {
+			return len(keys[i]) > len(keys[j])
+		}
+		return keys[i] < keys[j]
+	})
 	total := 0
 	for _, r := range xlsxSortedRowKeys(s.Rows) {
 		cols := s.Rows[r]
 		for _, c := range xlsxSortedColKeys(cols) {
 			cell := cols[c]
 			if len(cell.RichText) > 0 {
-				newRuns, plain, n := xlsxReplaceRichRunsLiteral(cell.RichText, old, new)
-				if n > 0 {
-					cols[c] = xlsxApplyReplacedCell(cell, plain, newRuns)
-					total += n
+				runs := cell.RichText
+				plain := ""
+				cellHits := 0
+				for _, oldStr := range keys {
+					newRuns, newPlain, n := xlsxReplaceRichRunsLiteral(runs, oldStr, replacements[oldStr])
+					if n > 0 {
+						runs = newRuns
+						plain = newPlain
+						cellHits += n
+					}
+				}
+				if cellHits > 0 {
+					cols[c] = xlsxApplyReplacedCell(cell, plain, runs)
+					total += cellHits
 				}
 				continue
 			}
@@ -6975,11 +6989,17 @@ func (s *Sheet) ReplaceText(old, new string) int {
 			if txt == "" {
 				continue
 			}
-			n := strings.Count(txt, old)
-			if n > 0 {
-				replaced := strings.ReplaceAll(txt, old, new)
-				cols[c] = xlsxApplyReplacedCell(cell, replaced, nil)
-				total += n
+			cellHits := 0
+			for _, oldStr := range keys {
+				n := strings.Count(txt, oldStr)
+				if n > 0 {
+					txt = strings.ReplaceAll(txt, oldStr, replacements[oldStr])
+					cellHits += n
+				}
+			}
+			if cellHits > 0 {
+				cols[c] = xlsxApplyReplacedCell(cell, txt, nil)
+				total += cellHits
 			}
 		}
 	}

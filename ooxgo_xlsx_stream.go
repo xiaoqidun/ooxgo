@@ -16,6 +16,7 @@ package ooxgo
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -42,8 +43,8 @@ var (
 	xlsxStreamSSMemLimitItems       = 250000
 )
 
-// StreamSheetOption 配置流式写出工作表的页面设置、冻结窗格、筛选、保护、维度与字符串存储模式
-type StreamSheetOption func(*xlsxStreamSheetConfig)
+// SheetStreamOption 配置流式写出工作表的页面设置、冻结窗格、筛选、保护、维度与字符串存储模式
+type SheetStreamOption func(*xlsxStreamSheetConfig)
 
 // xlsxStreamSheetConfig 保存单个流式工作表的初始化选项
 type xlsxStreamSheetConfig struct {
@@ -57,18 +58,18 @@ type xlsxStreamSheetConfig struct {
 	dimension        string
 }
 
-// StreamCell 描述流式写入单行中的单个单元格数据、公式、预注册样式、富文本与超链接
-type StreamCell struct {
-	Value            any
-	Formula          string
-	StyleID          int
-	RichText         []CellRichRun
-	Hyperlink        string
-	HyperlinkTooltip string
+// SheetStreamCell 描述流式写入单行中的单个单元格数据、公式、预注册样式、富文本与超链接
+type SheetStreamCell struct {
+	Value       any
+	Formula     string
+	StyleID     int
+	RichText    []CellRichRun
+	LinkURI     string
+	LinkTooltip string
 }
 
-// StreamRowOptions 描述流式写入单行的行高、隐藏、默认样式与分组大纲级别选项
-type StreamRowOptions struct {
+// SheetStreamRowOptions 描述流式写入单行的行高、隐藏、默认样式与分组大纲级别选项
+type SheetStreamRowOptions struct {
 	HeightPt     float64
 	Hidden       bool
 	StyleID      int
@@ -138,7 +139,7 @@ type WorkbookStreamWriter struct {
 	tabSelectedWritten bool
 	definedNames       []DefinedName
 	protection         *WorkbookProtection
-	fileSharing        *FileSharing
+	fileSharing        *WorkbookFileSharing
 	sheets             []xlsxStreamSheetRecord
 	curSheet           *SheetStreamWriter
 	dateStyleID        int
@@ -167,7 +168,7 @@ type SheetStreamWriter struct {
 	closed        bool
 	lastRow       int
 	cols          []xlsxStreamColSpec
-	merges        []CellMerge
+	merges        []CellRange
 	hyperlinks    []xlsxStreamHyperlink
 	images        []SheetImage
 	comments      []SheetComment
@@ -187,7 +188,7 @@ type SheetRows struct {
 	ssLoaded      bool
 	colStyles     []xlsxStreamColStyleRange
 	sharedMasters map[int]xlsxSharedFormulaMaster
-	merges        []CellMerge
+	merges        []CellRange
 	mergesLoaded  bool
 	inSheetData   bool
 	sheetDataDone bool
@@ -197,27 +198,23 @@ type SheetRows struct {
 	closed        bool
 }
 
-// WithStreamSheetPageSetup 为流式工作表配置纸张、方向、页边距、缩放适应与页眉页脚
+// WithSheetStreamPageSetup 为流式工作表配置纸张、方向、页边距、缩放适应与页眉页脚
 // 入参: ps 工作表页面设置
-// 返回: StreamSheetOption 流式工作表配置选项
-func WithStreamSheetPageSetup(ps SheetPageSetup) StreamSheetOption {
+// 返回: SheetStreamOption 流式工作表配置选项
+func WithSheetStreamPageSetup(ps SheetPageSetup) SheetStreamOption {
 	cp := ps
-	if ps.PrintArea != nil {
-		pa := *ps.PrintArea
-		cp.PrintArea = &pa
-	}
 	if len(ps.PrintAreas) > 0 {
-		cp.PrintAreas = append([]CellMerge(nil), ps.PrintAreas...)
+		cp.PrintAreas = append([]CellRange(nil), ps.PrintAreas...)
 	}
 	return func(c *xlsxStreamSheetConfig) {
 		c.pageSetup = &cp
 	}
 }
 
-// WithStreamSheetFreezePane 为流式工作表配置首部冻结行数与冻结列数
+// WithSheetStreamFreezePane 为流式工作表配置首部冻结行数与冻结列数
 // 入参: rows 顶部冻结行数, cols 左侧冻结列数
-// 返回: StreamSheetOption 流式工作表配置选项
-func WithStreamSheetFreezePane(rows, cols int) StreamSheetOption {
+// 返回: SheetStreamOption 流式工作表配置选项
+func WithSheetStreamFreezePane(rows, cols int) SheetStreamOption {
 	return func(c *xlsxStreamSheetConfig) {
 		c.hasFreeze = true
 		c.freezeRows = max(0, rows)
@@ -225,40 +222,44 @@ func WithStreamSheetFreezePane(rows, cols int) StreamSheetOption {
 	}
 }
 
-// WithStreamSheetAutoFilter 为流式工作表配置自动筛选区域引用（如"A1:F100"）
+// WithSheetStreamAutoFilter 为流式工作表配置自动筛选区域引用（如"A1:F100"）
 // 入参: ref 自动筛选区域引用
-// 返回: StreamSheetOption 流式工作表配置选项
-func WithStreamSheetAutoFilter(ref string) StreamSheetOption {
+// 返回: SheetStreamOption 流式工作表配置选项
+func WithSheetStreamAutoFilter(ref string) SheetStreamOption {
 	trimmed := strings.TrimSpace(ref)
 	return func(c *xlsxStreamSheetConfig) {
 		c.autoFilter = trimmed
 	}
 }
 
-// WithStreamSheetProtection 为流式工作表配置工作表保护权限与口令哈希
+// WithSheetStreamProtection 为流式工作表配置工作表保护权限与口令哈希
 // 入参: prot 工作表保护配置
-// 返回: StreamSheetOption 流式工作表配置选项
-func WithStreamSheetProtection(prot SheetProtection) StreamSheetOption {
+// 返回: SheetStreamOption 流式工作表配置选项
+func WithSheetStreamProtection(prot SheetProtection) SheetStreamOption {
 	cp := prot
-	cp.Hash = xlsxResolveProtectionHash(prot.Password, xlsxCloneProtectionHash(prot.Hash))
+	cp.Password = bytes.Clone(prot.Password)
+	cp.Hash = xlsxResolveProtectionHash(cp.Password, xlsxCloneProtectionHash(prot.Hash))
 	return func(c *xlsxStreamSheetConfig) {
-		c.protection = &cp
+		clone := cp
+		clone.Password = bytes.Clone(cp.Password)
+		clone.Hash = xlsxCloneProtectionHash(cp.Hash)
+		c.protection = &clone
 	}
 }
 
-// WithStreamSheetSharedStrings 控制流式工作表是否将文本写入共享字符串表，默认false使用inlineStr实现零内存膨胀
+// WithSheetStreamSharedStrings 控制流式工作表是否将文本写入共享字符串表，默认false使用inlineStr实现零内存膨胀
 // 入参: enable 是否启用共享字符串表
-// 返回: StreamSheetOption 流式工作表配置选项
-func WithStreamSheetSharedStrings(enable bool) StreamSheetOption {
+// 返回: SheetStreamOption 流式工作表配置选项
+func WithSheetStreamSharedStrings(enable bool) SheetStreamOption {
 	return func(c *xlsxStreamSheetConfig) {
 		c.useSharedStrings = enable
 	}
 }
 
-// WithStreamSheetDimension 为流式工作表预设数据维度引用（如"A1:Z1000"），将在写入工作表头时输出<dimension>
+// WithSheetStreamDimension 为流式工作表预设数据维度引用（如"A1:Z1000"），将在写入工作表头时输出<dimension>
 // 入参: ref 工作表数据维度引用
-// 返回: StreamSheetOption 流式工作表配置选项
-func WithStreamSheetDimension(ref string) StreamSheetOption {
+// 返回: SheetStreamOption 流式工作表配置选项
+func WithSheetStreamDimension(ref string) SheetStreamOption {
 	trimmed := strings.TrimSpace(ref)
 	return func(c *xlsxStreamSheetConfig) {
 		c.dimension = trimmed
@@ -964,10 +965,10 @@ func xlsxStreamParseSharedStringsStore(r io.Reader, theme *themeData, pal *[64][
 
 // xlsxStreamScanMergesFromReader 流式扫描工作表XML中的<mergeCells>区域集合
 // 入参: r 工作表XML输入流
-// 返回: []CellMerge 合并单元格区域切片, error 扫描或读取错误
-func xlsxStreamScanMergesFromReader(r io.Reader) ([]CellMerge, error) {
+// 返回: []CellRange 合并单元格区域切片, error 扫描或读取错误
+func xlsxStreamScanMergesFromReader(r io.Reader) ([]CellRange, error) {
 	sc := newXMLStreamScanner(r)
-	var merges []CellMerge
+	var merges []CellRange
 	for sc.next() {
 		ev := sc.event()
 		if (ev == xmlStart || ev == xmlSelfClose) && sc.isLocal("mergeCell") {
@@ -1154,18 +1155,20 @@ func (w *WorkbookStreamWriter) SetProtection(prot WorkbookProtection) {
 		return
 	}
 	cp := prot
-	cp.Hash = xlsxResolveProtectionHash(prot.Password, xlsxCloneProtectionHash(prot.Hash))
+	cp.Password = bytes.Clone(prot.Password)
+	cp.Hash = xlsxResolveProtectionHash(cp.Password, xlsxCloneProtectionHash(prot.Hash))
 	w.protection = &cp
 }
 
 // SetFileSharing 设置流式工作簿只读推荐与修改保护口令配置
 // 入参: fs 工作簿共享与修改保护配置
-func (w *WorkbookStreamWriter) SetFileSharing(fs FileSharing) {
+func (w *WorkbookStreamWriter) SetFileSharing(fs WorkbookFileSharing) {
 	if w == nil || w.closed {
 		return
 	}
 	cp := fs
-	cp.Hash = xlsxResolveProtectionHash(fs.Password, xlsxCloneProtectionHash(fs.Hash))
+	cp.Password = bytes.Clone(fs.Password)
+	cp.Hash = xlsxResolveProtectionHash(cp.Password, xlsxCloneProtectionHash(fs.Hash))
 	w.fileSharing = &cp
 }
 
@@ -1229,7 +1232,7 @@ func (w *WorkbookStreamWriter) addSharedRich(runs []CellRichRun) int {
 // NewSheet 自动封闭前一张流式工作表并开启新的工作表流式写出器
 // 入参: name 新工作表名称, opts 流式工作表配置选项
 // 返回: *SheetStreamWriter 工作表流式写出器, error 关闭、刷写或创建部件错误
-func (w *WorkbookStreamWriter) NewSheet(name string, opts ...StreamSheetOption) (*SheetStreamWriter, error) {
+func (w *WorkbookStreamWriter) NewSheet(name string, opts ...SheetStreamOption) (*SheetStreamWriter, error) {
 	if w == nil || w.closed {
 		return nil, os.ErrClosed
 	}
@@ -1435,10 +1438,10 @@ func (s *SheetStreamWriter) SetColWidthChars(startCol, endCol int, widthChars fl
 	return nil
 }
 
-// SetColWidthPt 按磅值单位为0基闭区间[startCol,endCol]设置列宽，必须在写入首行前调用
+// SetColWidth 按磅值单位为0基闭区间[startCol,endCol]设置列宽，必须在写入首行前调用
 // 入参: startCol 起始0基列号, endCol 结束0基列号, widthPt 磅值单位列宽
 // 返回: error 状态、列区间或宽度非法错误
-func (s *SheetStreamWriter) SetColWidthPt(startCol, endCol int, widthPt float64) error {
+func (s *SheetStreamWriter) SetColWidth(startCol, endCol int, widthPt float64) error {
 	if err := s.checkColRange(startCol, endCol); err != nil {
 		return err
 	}
@@ -1604,13 +1607,13 @@ func (s *SheetStreamWriter) writeHeader() error {
 // appendStreamCellXML 将单个流式单元格序列化为<c>节点并追加至行缓冲区
 // 入参: buf 目标行缓冲区, row 零基行号, col 零基列号, cell 流式单元格数据, maxStyleID 当前最大有效样式索引指针
 // 返回: []byte 追加单元格XML后的字节切片
-func (s *SheetStreamWriter) appendStreamCellXML(buf []byte, row, col int, cell *StreamCell, maxStyleID *int) []byte {
-	if cell.Hyperlink != "" {
-		hl := xlsxStreamHyperlink{row: row, col: col, tooltip: cell.HyperlinkTooltip}
-		if strings.HasPrefix(cell.Hyperlink, "#") {
-			hl.location = strings.TrimPrefix(cell.Hyperlink, "#")
+func (s *SheetStreamWriter) appendStreamCellXML(buf []byte, row, col int, cell *SheetStreamCell, maxStyleID *int) []byte {
+	if cell.LinkURI != "" {
+		hl := xlsxStreamHyperlink{row: row, col: col, tooltip: cell.LinkTooltip}
+		if strings.HasPrefix(cell.LinkURI, "#") {
+			hl.location = strings.TrimPrefix(cell.LinkURI, "#")
 		} else {
-			hl.uri = cell.Hyperlink
+			hl.uri = cell.LinkURI
 			hl.rid = "rId" + strconv.Itoa(s.nextRID)
 			s.nextRID++
 		}
@@ -1808,7 +1811,7 @@ func (s *SheetStreamWriter) appendStreamCellXML(buf []byte, row, col int, cell *
 // WriteRow 按严格递增的0基行号流式写入一行单元格并直接刷入底层缓冲ZIP流
 // 入参: row 零基行号, cells 该行单元格切片, opts 行级样式与高度选项
 // 返回: error 状态、行号越界、非递增或写入错误
-func (s *SheetStreamWriter) WriteRow(row int, cells []StreamCell, opts ...StreamRowOptions) error {
+func (s *SheetStreamWriter) WriteRow(row int, cells []SheetStreamCell, opts ...SheetStreamRowOptions) error {
 	if s == nil || s.closed || s.flushed {
 		return os.ErrClosed
 	}
@@ -1821,7 +1824,7 @@ func (s *SheetStreamWriter) WriteRow(row int, cells []StreamCell, opts ...Stream
 	if row <= s.lastRow {
 		return fmt.Errorf("ooxgo: stream row %d must be strictly greater than previous row %d", row, s.lastRow)
 	}
-	var ro StreamRowOptions
+	var ro SheetStreamRowOptions
 	for _, opt := range opts {
 		if opt.HeightPt > 0 {
 			ro.HeightPt = opt.HeightPt
@@ -1840,7 +1843,7 @@ func (s *SheetStreamWriter) WriteRow(row int, cells []StreamCell, opts ...Stream
 	hasAnyCell := false
 	for i := range cells {
 		c := &cells[i]
-		if c.Value != nil || c.Formula != "" || c.StyleID > 0 || len(c.RichText) > 0 || c.Hyperlink != "" {
+		if c.Value != nil || c.Formula != "" || c.StyleID > 0 || len(c.RichText) > 0 || c.LinkURI != "" {
 			hasAnyCell = true
 			break
 		}
@@ -1912,7 +1915,7 @@ func (s *SheetStreamWriter) WriteRow(row int, cells []StreamCell, opts ...Stream
 // WriteSparseRow 按严格递增的0基行号流式写入稀疏列映射（自动按列号升序跳空写出，零空隙分配）
 // 入参: row 零基行号, cells 按0基列号索引的稀疏单元格映射, opts 行级样式与高度选项
 // 返回: error 状态、行列越界、非递增或写入错误
-func (s *SheetStreamWriter) WriteSparseRow(row int, cells map[int]StreamCell, opts ...StreamRowOptions) error {
+func (s *SheetStreamWriter) WriteSparseRow(row int, cells map[int]SheetStreamCell, opts ...SheetStreamRowOptions) error {
 	if s == nil || s.closed || s.flushed {
 		return os.ErrClosed
 	}
@@ -1925,7 +1928,7 @@ func (s *SheetStreamWriter) WriteSparseRow(row int, cells map[int]StreamCell, op
 	if row <= s.lastRow {
 		return fmt.Errorf("ooxgo: stream row %d must be strictly greater than previous row %d", row, s.lastRow)
 	}
-	var ro StreamRowOptions
+	var ro SheetStreamRowOptions
 	for _, opt := range opts {
 		if opt.HeightPt > 0 {
 			ro.HeightPt = opt.HeightPt
@@ -1945,7 +1948,7 @@ func (s *SheetStreamWriter) WriteSparseRow(row int, cells map[int]StreamCell, op
 		if col < 0 || col > xlsxMaxColIdx {
 			return fmt.Errorf("%w: col index %d", ErrOutOfRange, col)
 		}
-		if c.Value != nil || c.Formula != "" || c.StyleID > 0 || len(c.RichText) > 0 || c.Hyperlink != "" {
+		if c.Value != nil || c.Formula != "" || c.StyleID > 0 || len(c.RichText) > 0 || c.LinkURI != "" {
 			colKeys = append(colKeys, col)
 		}
 	}
@@ -2059,7 +2062,7 @@ func (s *SheetStreamWriter) AddComment(c SheetComment) error {
 // AppendRow 自动自增行号并流式写入下一行单元格
 // 入参: cells 该行单元格切片, opts 行级样式与高度选项
 // 返回: error 状态、行号越界或写入错误
-func (s *SheetStreamWriter) AppendRow(cells []StreamCell, opts ...StreamRowOptions) error {
+func (s *SheetStreamWriter) AppendRow(cells []SheetStreamCell, opts ...SheetStreamRowOptions) error {
 	if s == nil {
 		return os.ErrClosed
 	}
@@ -2085,7 +2088,7 @@ func (s *SheetStreamWriter) MergeCells(startRow, startCol, endRow, endCol int) e
 	if startCol > endCol {
 		startCol, endCol = endCol, startCol
 	}
-	s.merges = append(s.merges, CellMerge{StartRow: startRow, StartCol: startCol, EndRow: endRow, EndCol: endCol})
+	s.merges = append(s.merges, CellRange{StartRow: startRow, StartCol: startCol, EndRow: endRow, EndCol: endCol})
 	return nil
 }
 
@@ -2742,8 +2745,8 @@ func (sr *SheetRows) drainTailMerges() {
 }
 
 // MergedCells 返回当前流式工作表的全部合并单元格区域清单（随时可调用，按需流式扫描并缓存）
-// 返回: []CellMerge 合并单元格区域副本切片, error 关闭、打开或扫描错误
-func (sr *SheetRows) MergedCells() ([]CellMerge, error) {
+// 返回: []CellRange 合并单元格区域副本切片, error 关闭、打开或扫描错误
+func (sr *SheetRows) MergedCells() ([]CellRange, error) {
 	if sr == nil || sr.closed {
 		return nil, os.ErrClosed
 	}
@@ -2765,7 +2768,7 @@ func (sr *SheetRows) MergedCells() ([]CellMerge, error) {
 	if len(sr.merges) == 0 {
 		return nil, nil
 	}
-	out := make([]CellMerge, len(sr.merges))
+	out := make([]CellRange, len(sr.merges))
 	copy(out, sr.merges)
 	return out, nil
 }

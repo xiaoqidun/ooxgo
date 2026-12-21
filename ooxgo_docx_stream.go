@@ -210,14 +210,14 @@ func (w *WordStreamWriter) SetPageSetup(sec WordSection) {
 }
 
 // SetHeader 设置当前活跃节富块页眉，kind支持""/"default"（常规页）、"first"（首页）与"even"（偶数页），缺省或未知值按"default"处理
-// 入参: kind 页眉类型标识, hf 页眉内容
-func (w *WordStreamWriter) SetHeader(kind string, hf WordHeaderFooter) {
+// 入参: kind 页眉类型标识, hf 页眉内容指针，nil或空块清空
+func (w *WordStreamWriter) SetHeader(kind string, hf *WordHeaderFooter) {
 	if w == nil || w.closed {
 		return
 	}
 	var ptr *WordHeaderFooter
-	if len(hf.Blocks) > 0 {
-		cp := WordHeaderFooter{Blocks: append([]WordBlock(nil), hf.Blocks...)}
+	if hf != nil && len(hf.Blocks) > 0 {
+		cp := WordHeaderFooter{Blocks: docxCloneBlocks(hf.Blocks)}
 		ptr = &cp
 	}
 	switch strings.ToLower(strings.TrimSpace(kind)) {
@@ -238,14 +238,14 @@ func (w *WordStreamWriter) SetHeader(kind string, hf WordHeaderFooter) {
 }
 
 // SetFooter 设置当前活跃节富块页脚，kind支持""/"default"（常规页）、"first"（首页）与"even"（偶数页），缺省或未知值按"default"处理
-// 入参: kind 页脚类型标识, hf 页脚内容
-func (w *WordStreamWriter) SetFooter(kind string, hf WordHeaderFooter) {
+// 入参: kind 页脚类型标识, hf 页脚内容指针，nil或空块清空
+func (w *WordStreamWriter) SetFooter(kind string, hf *WordHeaderFooter) {
 	if w == nil || w.closed {
 		return
 	}
 	var ptr *WordHeaderFooter
-	if len(hf.Blocks) > 0 {
-		cp := WordHeaderFooter{Blocks: append([]WordBlock(nil), hf.Blocks...)}
+	if hf != nil && len(hf.Blocks) > 0 {
+		cp := WordHeaderFooter{Blocks: docxCloneBlocks(hf.Blocks)}
 		ptr = &cp
 	}
 	switch strings.ToLower(strings.TrimSpace(kind)) {
@@ -318,6 +318,11 @@ func (w *WordStreamWriter) SetProtection(prot *WordProtection) {
 		return
 	}
 	cp := *prot
+	cp.Password = bytes.Clone(prot.Password)
+	cp.Hash.Hash = bytes.Clone(prot.Hash.Hash)
+	cp.Hash.Salt = bytes.Clone(prot.Hash.Salt)
+	cp.WriteHash.Hash = bytes.Clone(prot.WriteHash.Hash)
+	cp.WriteHash.Salt = bytes.Clone(prot.WriteHash.Salt)
 	w.protection = &cp
 }
 

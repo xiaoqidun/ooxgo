@@ -136,7 +136,7 @@ func (w *PresentationStreamWriter) SetModifyProtection(p PresentationProtection)
 	if w == nil || w.closed {
 		return
 	}
-	if p.Password == "" && len(p.Hash.Hash) == 0 && p.Hash.LegacyXOR == 0 {
+	if len(p.Password) == 0 && len(p.Hash.Hash) == 0 && p.Hash.LegacyXOR == 0 {
 		w.protection = nil
 		return
 	}

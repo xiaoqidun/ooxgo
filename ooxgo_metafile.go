@@ -3627,7 +3627,7 @@ func transformScenePaint(p ScenePaint, m gfxgo.Matrix, avgScale float64) ScenePa
 		if !p.Bounds.Empty() {
 			p.Bounds = p.Bounds.Transform(m)
 		}
-	case ScenePaintPathGrad, ScenePaintImage:
+	case ScenePaintPathGradient, ScenePaintImage:
 		if !p.Bounds.Empty() {
 			p.Bounds = p.Bounds.Transform(m)
 		}
