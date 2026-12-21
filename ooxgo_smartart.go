@@ -1,0 +1,2254 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ooxgo
+
+import (
+	"bytes"
+	"math"
+	"path"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/xiaoqidun/gfxgo"
+)
+
+// SmartArt降级拓扑布局类型枚举
+const (
+	smartArtLayoutList smartArtLayoutKind = iota
+	smartArtLayoutProcess
+	smartArtLayoutChevron
+	smartArtLayoutHierarchy
+	smartArtLayoutCycle
+	smartArtLayoutRadial
+	smartArtLayoutMatrix
+	smartArtLayoutPyramid
+)
+
+// SmartArt默认文本内边距与排版常量
+const (
+	smartArtDefaultInsetLR  = 5.4
+	smartArtDefaultInsetTB  = 3.6
+	smartArtDefaultFontPt   = 11.0
+	smartArtLineHeightRatio = 1.22
+)
+
+// smartArtAccentSlots 定义SmartArt缺失颜色部件时的默认主题强调色槽位循环序列
+var smartArtAccentSlots = [6]string{"accent1", "accent2", "accent3", "accent4", "accent5", "accent6"}
+
+// smartArtLayoutKind 表示SmartArt语义拓扑降级布局模式
+type smartArtLayoutKind uint8
+
+// dmlDiagramRelIDs 保存DrawingML SmartArt图形关联的五类OPC关系标识
+type dmlDiagramRelIDs struct {
+	DataRID       string
+	LayoutRID     string
+	QuickStyleRID string
+	ColorRID      string
+	DrawingRID    string
+}
+
+// smartArtStyleRef 保存<dsp:style>中引用的线条、填充与文字主题颜色规格
+type smartArtStyleRef struct {
+	lnIdx     int
+	lnColor   dmlColorSpec
+	fillIdx   int
+	fillColor dmlColorSpec
+	fontColor dmlColorSpec
+}
+
+// smartArtTextRun 表示SmartArt文本框内的单个带格式文本片段
+type smartArtTextRun struct {
+	text       string
+	fontSize   float64
+	fontFamily string
+	bold       bool
+	italic     bool
+	underline  bool
+	strike     bool
+	rtl        bool
+	hasRTL     bool
+	hasColor   bool
+	color      dmlColorSpec
+}
+
+// smartArtTextPara 表示SmartArt文本框内的单个段落
+type smartArtTextPara struct {
+	align         string
+	hasAlign      bool
+	rtl           bool
+	bullet        string
+	runs          []smartArtTextRun
+	defFontSize   float64
+	defFontFamily string
+	defBold       bool
+	defItalic     bool
+	hasDefColor   bool
+	defColor      dmlColorSpec
+}
+
+// smartArtTextBody 表示SmartArt形状内部<dsp:txBody>的边距、对齐、竖排模式与段落列表
+type smartArtTextBody struct {
+	lIns   float64
+	tIns   float64
+	rIns   float64
+	bIns   float64
+	anchor string
+	wrap   bool
+	rot    float64
+	vert   string
+	paras  []smartArtTextPara
+}
+
+// smartArtDrawNode 表示<dsp:spTree>中解析出的形状、连接线或组合节点
+type smartArtDrawNode struct {
+	isGroup   bool
+	isCxn     bool
+	spPr      dmlShapeProps
+	style     smartArtStyleRef
+	hasTxXfrm bool
+	txXfrm    dmlTransform
+	txBody    *smartArtTextBody
+	children  []*smartArtDrawNode
+}
+
+// smartArtDataNode 表示diagrams/dataN.xml数据模型中的逻辑节点树项
+type smartArtDataNode struct {
+	id       string
+	kind     string
+	text     string
+	lines    []string
+	children []*smartArtDataNode
+}
+
+// smartArtConnEdge 表示diagrams/dataN.xml中的父子连接边与兄弟排序序号
+type smartArtConnEdge struct {
+	srcID  string
+	destID string
+	ord    int
+}
+
+// renderSmartArtToSceneElements 优先按预计算drawingN.xml高保真还原SmartArt，缺失时自动降级为拓扑矢量排版
+// 入参: pkg OPC文档包, sourcePart 引用SmartArt的源部件路径, relIDs SmartArt五类关系标识, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, bounds 目标绘制区域
+// 返回: []SceneElement 渲染后的场景元素切片
+func renderSmartArtToSceneElements(pkg *opcPackage, sourcePart string, relIDs dmlDiagramRelIDs, theme *themeData, clrMap map[string]string, fonts *fontCatalog, bounds gfxgo.Rect) []SceneElement {
+	if pkg == nil || bounds.Width() <= 0 || bounds.Height() <= 0 {
+		return nil
+	}
+	th := theme
+	if th == nil {
+		th = defaultTheme()
+	}
+	var dataPart string
+	var dataXML []byte
+	if relIDs.DataRID != "" {
+		if target, ok := pkg.resolveRel(sourcePart, relIDs.DataRID); ok && target != "" {
+			dataPart = target
+			dataXML, _ = pkg.readPart(target)
+		}
+	}
+	drawingPart := locateSmartArtDrawingPart(pkg, sourcePart, relIDs, dataXML, dataPart)
+	if drawingPart != "" {
+		if drawXML, err := pkg.readPart(drawingPart); err == nil && len(drawXML) > 0 {
+			if elems := renderSmartArtDrawingXML(drawXML, pkg, drawingPart, th, clrMap, fonts, bounds); len(elems) > 0 {
+				return elems
+			}
+		}
+	}
+	var layoutXML, colorXML []byte
+	if relIDs.LayoutRID != "" {
+		if target, ok := pkg.resolveRel(sourcePart, relIDs.LayoutRID); ok && target != "" {
+			layoutXML, _ = pkg.readPart(target)
+		}
+	}
+	if relIDs.ColorRID != "" {
+		if target, ok := pkg.resolveRel(sourcePart, relIDs.ColorRID); ok && target != "" {
+			colorXML, _ = pkg.readPart(target)
+		}
+	}
+	if len(dataXML) == 0 {
+		if rel, ok := pkg.firstRelByType(sourcePart, relTypeDiagramData); ok {
+			dataPart = pkg.resolveTarget(sourcePart, rel.Target)
+			dataXML, _ = pkg.readPart(dataPart)
+		}
+	}
+	if len(dataXML) == 0 {
+		return nil
+	}
+	return renderSmartArtDataFallback(dataXML, layoutXML, colorXML, th, clrMap, fonts, bounds)
+}
+
+// locateSmartArtDrawingPart 按显式关系ID、dataModelExt扩展ID、同序号推断及关系类型依次定位drawingN.xml
+// 入参: pkg OPC文档包, sourcePart 引用源部件路径, relIDs SmartArt五类关系标识, dataXML 数据部件XML字节, dataPart 数据部件路径
+// 返回: string 命中的drawing部件路径，未找到返回空串
+func locateSmartArtDrawingPart(pkg *opcPackage, sourcePart string, relIDs dmlDiagramRelIDs, dataXML []byte, dataPart string) string {
+	if relIDs.DrawingRID != "" {
+		if target, ok := pkg.resolveRel(sourcePart, relIDs.DrawingRID); ok && pkg.hasPart(target) {
+			return target
+		}
+	}
+	if len(dataXML) > 0 {
+		if extRID := extractSmartArtDrawingRelID(dataXML); extRID != "" {
+			if target, ok := pkg.resolveRel(sourcePart, extRID); ok && pkg.hasPart(target) {
+				return target
+			}
+			if dataPart != "" {
+				if target, ok := pkg.resolveRel(dataPart, extRID); ok && pkg.hasPart(target) {
+					return target
+				}
+			}
+		}
+	}
+	if dataPart != "" {
+		dir, base := path.Split(dataPart)
+		lowBase := strings.ToLower(base)
+		if strings.HasPrefix(lowBase, "data") && strings.HasSuffix(lowBase, ".xml") {
+			candidate := dir + "drawing" + base[4:]
+			if pkg.hasPart(candidate) {
+				return candidate
+			}
+		}
+	}
+	if rel, ok := pkg.firstRelByType(sourcePart, relTypeDiagramDrawing); ok {
+		target := pkg.resolveTarget(sourcePart, rel.Target)
+		if pkg.hasPart(target) {
+			return target
+		}
+	}
+	return ""
+}
+
+// extractSmartArtDrawingRelID 从diagrams/dataN.xml的dsp:dataModelExt提取关联drawing部件的relId
+// 入参: dataXML 数据部件XML字节
+// 返回: string 提取出的关系ID，未找到返回空串
+func extractSmartArtDrawingRelID(dataXML []byte) string {
+	sc := newXMLScanner(dataXML)
+	for sc.next() {
+		if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("dataModelExt") {
+			if rid, ok := sc.attrString("relId"); ok && rid != "" {
+				return rid
+			}
+		}
+	}
+	return ""
+}
+
+// renderSmartArtDrawingXML 解析<dsp:drawing>预计算形状树并精确映射到目标bounds区域
+// 入参: data drawing部件XML字节, pkg OPC文档包, drawingPart drawing部件路径, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, bounds 目标绘制区域
+// 返回: []SceneElement 渲染后的场景元素切片
+func renderSmartArtDrawingXML(data []byte, pkg *opcPackage, drawingPart string, theme *themeData, clrMap map[string]string, fonts *fontCatalog, bounds gfxgo.Rect) []SceneElement {
+	if len(data) == 0 || bounds.Width() <= 0 || bounds.Height() <= 0 {
+		return nil
+	}
+	th := theme
+	if th == nil {
+		th = defaultTheme()
+	}
+	nodes := parseSmartArtDrawingTree(data)
+	if len(nodes) == 0 {
+		return nil
+	}
+	srcBounds, ok := measureSmartArtTreeBounds(nodes, gfxgo.Identity())
+	if !ok || srcBounds.Width() <= 1e-6 || srcBounds.Height() <= 1e-6 {
+		return nil
+	}
+	sx := bounds.Width() / srcBounds.Width()
+	sy := bounds.Height() / srcBounds.Height()
+	scale := math.Min(sx, sy)
+	tx := bounds.Min.X + (bounds.Width()-srcBounds.Width()*scale)*0.5 - srcBounds.Min.X*scale
+	ty := bounds.Min.Y + (bounds.Height()-srcBounds.Height()*scale)*0.5 - srcBounds.Min.Y*scale
+	fitMat := gfxgo.Translate(tx, ty).Mul(gfxgo.Scale(scale, scale))
+	var resolveBlip func(rid string) ([]byte, string, bool)
+	if pkg != nil && drawingPart != "" {
+		resolveBlip = func(rid string) ([]byte, string, bool) {
+			target, rok := pkg.resolveRel(drawingPart, rid)
+			if !rok || target == "" {
+				return nil, "", false
+			}
+			imgData, err := pkg.readPart(target)
+			if err != nil || len(imgData) == 0 {
+				return nil, "", false
+			}
+			return imgData, smartArtImageFormatFromPath(target, imgData), true
+		}
+	}
+	var out []SceneElement
+	renderSmartArtDrawNodes(nodes, fitMat, th, clrMap, fonts, resolveBlip, &out)
+	return out
+}
+
+// parseSmartArtDrawingTree 从<dsp:drawing>XML解析完整的顶级形状节点树
+// 入参: data drawing部件XML字节
+// 返回: []*smartArtDrawNode 顶级形状节点切片
+func parseSmartArtDrawingTree(data []byte) []*smartArtDrawNode {
+	sc := newXMLScanner(data)
+	for sc.next() {
+		if sc.kind == xmlStart && sc.isLocal("spTree") {
+			return scanSmartArtShapeTree(sc)
+		}
+	}
+	return nil
+}
+
+// scanSmartArtShapeTree 扫描<dsp:spTree>或<dsp:grpSp>内部的形状、连接线与子组合节点
+// 入参: sc XML流式扫描器
+// 返回: []*smartArtDrawNode 解析出的子节点切片
+func scanSmartArtShapeTree(sc *xmlScanner) []*smartArtDrawNode {
+	var nodes []*smartArtDrawNode
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "sp":
+					if n := scanSmartArtShapeNode(sc, false); n != nil {
+						nodes = append(nodes, n)
+					}
+					continue
+				case "cxnSp":
+					if n := scanSmartArtShapeNode(sc, true); n != nil {
+						nodes = append(nodes, n)
+					}
+					continue
+				case "grpSp":
+					if n := scanSmartArtGroupNode(sc); n != nil {
+						nodes = append(nodes, n)
+					}
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return nodes
+}
+
+// scanSmartArtShapeNode 扫描单个<dsp:sp>或<dsp:cxnSp>的图形属性、样式引用、文本变换与富文本体
+// 入参: sc XML流式扫描器, isCxn 是否为连接线形状
+// 返回: *smartArtDrawNode 解析出的形状节点
+func scanSmartArtShapeNode(sc *xmlScanner, isCxn bool) *smartArtDrawNode {
+	n := &smartArtDrawNode{isCxn: isCxn}
+	if sc.kind != xmlStart {
+		return n
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "spPr":
+					n.spPr = scanDMLShapeProps(sc)
+					continue
+				case "style":
+					n.style = scanSmartArtStyle(sc)
+					continue
+				case "txXfrm":
+					n.hasTxXfrm = true
+					n.txXfrm = scanDMLTransform(sc)
+					continue
+				case "txBody":
+					n.txBody = scanSmartArtTextBody(sc)
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return n
+}
+
+// scanSmartArtGroupNode 扫描<dsp:grpSp>组合变换与递归子形状列表
+// 入参: sc XML流式扫描器
+// 返回: *smartArtDrawNode 解析出的组合节点
+func scanSmartArtGroupNode(sc *xmlScanner) *smartArtDrawNode {
+	n := &smartArtDrawNode{isGroup: true}
+	if sc.kind != xmlStart {
+		return n
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "grpSpPr":
+					n.spPr = scanDMLShapeProps(sc)
+					continue
+				case "sp":
+					if ch := scanSmartArtShapeNode(sc, false); ch != nil {
+						n.children = append(n.children, ch)
+					}
+					continue
+				case "cxnSp":
+					if ch := scanSmartArtShapeNode(sc, true); ch != nil {
+						n.children = append(n.children, ch)
+					}
+					continue
+				case "grpSp":
+					if ch := scanSmartArtGroupNode(sc); ch != nil {
+						n.children = append(n.children, ch)
+					}
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return n
+}
+
+// scanSmartArtStyle 扫描<dsp:style>内的lnRef、fillRef与fontRef颜色定义
+// 入参: sc XML流式扫描器
+// 返回: smartArtStyleRef 解析出的样式引用
+func scanSmartArtStyle(sc *xmlScanner) smartArtStyleRef {
+	var st smartArtStyleRef
+	if sc.kind != xmlStart {
+		return st
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "lnRef":
+					idx, _ := parseIntBytes(attrOrEmpty(sc, "idx"))
+					st.lnIdx = int(idx)
+					if sc.kind == xmlStart {
+						st.lnColor = scanChildDMLColor(sc)
+					}
+					continue
+				case "fillRef":
+					idx, _ := parseIntBytes(attrOrEmpty(sc, "idx"))
+					st.fillIdx = int(idx)
+					if sc.kind == xmlStart {
+						st.fillColor = scanChildDMLColor(sc)
+					}
+					continue
+				case "fontRef":
+					if sc.kind == xmlStart {
+						st.fontColor = scanChildDMLColor(sc)
+					}
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return st
+}
+
+// scanSmartArtTextBody 扫描<dsp:txBody>的bodyPr与全部<a:p>段落
+// 入参: sc XML流式扫描器
+// 返回: *smartArtTextBody 解析出的文本框内容
+func scanSmartArtTextBody(sc *xmlScanner) *smartArtTextBody {
+	tb := &smartArtTextBody{
+		lIns:   smartArtDefaultInsetLR,
+		tIns:   smartArtDefaultInsetTB,
+		rIns:   smartArtDefaultInsetLR,
+		bIns:   smartArtDefaultInsetTB,
+		anchor: "ctr",
+		wrap:   true,
+	}
+	if sc.kind != xmlStart {
+		return tb
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "bodyPr":
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "lIns")); ok {
+						tb.lIns = emuToPt(v)
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "tIns")); ok {
+						tb.tIns = emuToPt(v)
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "rIns")); ok {
+						tb.rIns = emuToPt(v)
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "bIns")); ok {
+						tb.bIns = emuToPt(v)
+					}
+					if anc, ok := sc.attrString("anchor"); ok && anc != "" {
+						tb.anchor = anc
+					}
+					if w, ok := sc.attrString("wrap"); ok && w == "none" {
+						tb.wrap = false
+					}
+					if rot, ok := parseDMLAngleDegBytes(attrOrEmpty(sc, "rot")); ok {
+						tb.rot = rot
+					}
+					if v, ok := sc.attrString("vert"); ok && v != "" {
+						tb.vert = v
+					}
+					if sc.kind == xmlStart {
+						sc.skipElement()
+					}
+					continue
+				case "p":
+					tb.paras = append(tb.paras, scanSmartArtTextPara(sc))
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return tb
+}
+
+// scanSmartArtTextPara 扫描单个DrawingML<a:p>段落属性与全部文本片段
+// 入参: sc XML流式扫描器
+// 返回: smartArtTextPara 解析出的段落结构
+func scanSmartArtTextPara(sc *xmlScanner) smartArtTextPara {
+	p := smartArtTextPara{align: "ctr"}
+	if sc.kind != xmlStart {
+		return p
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "pPr":
+					if algn, ok := sc.attrString("algn"); ok && algn != "" {
+						p.align = algn
+						p.hasAlign = true
+					}
+					if rtlAttr, ok := sc.attrString("rtl"); ok {
+						p.rtl = parseXMLBoolAttr(rtlAttr)
+					}
+					if sc.kind == xmlStart {
+						pDepth := 1
+						for pDepth > 0 && sc.next() {
+							switch sc.kind {
+							case xmlStart, xmlSelfClose:
+								if pDepth == 1 {
+									switch string(sc.local) {
+									case "buChar":
+										p.bullet = sc.attrValue("char")
+									case "buNone":
+										p.bullet = ""
+									case "defRPr":
+										var u, st bool
+										applySmartArtRunProps(sc, &p.defFontSize, &p.defFontFamily, &p.defBold, &p.defItalic, &u, &st, &p.hasDefColor, &p.defColor)
+										continue
+									}
+								}
+								if sc.kind == xmlStart {
+									pDepth++
+								}
+							case xmlEnd:
+								pDepth--
+							}
+						}
+					}
+					continue
+				case "r", "fld":
+					r := scanSmartArtTextRun(sc)
+					if r.text != "" {
+						p.runs = append(p.runs, r)
+					}
+					continue
+				case "br":
+					p.runs = append(p.runs, smartArtTextRun{text: "\n"})
+					if sc.kind == xmlStart {
+						sc.skipElement()
+					}
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return p
+}
+
+// scanSmartArtTextRun 扫描单个<a:r>或<a:fld>内的格式属性与文本内容
+// 入参: sc XML流式扫描器
+// 返回: smartArtTextRun 解析出的带格式文本片段
+func scanSmartArtTextRun(sc *xmlScanner) smartArtTextRun {
+	var r smartArtTextRun
+	if sc.kind != xmlStart {
+		return r
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "rPr":
+					if rtlAttr, ok := sc.attrString("rtl"); ok {
+						r.rtl = parseXMLBoolAttr(rtlAttr)
+						r.hasRTL = true
+					}
+					applySmartArtRunProps(sc, &r.fontSize, &r.fontFamily, &r.bold, &r.italic, &r.underline, &r.strike, &r.hasColor, &r.color)
+					continue
+				case "t":
+					if sc.kind == xmlStart {
+						r.text += sc.readElementText()
+					}
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return r
+}
+
+// applySmartArtRunProps 解析<a:rPr>或<a:defRPr>的字号、粗斜体、字体与纯色填充
+// 入参: sc XML流式扫描器, fontSize 字号输出指针, fontFamily 字体族输出指针, bold 加粗标志输出指针, italic 斜体标志输出指针, underline 下划线标志输出指针, strike 删除线标志输出指针, hasColor 颜色有效标志输出指针, color 颜色规格输出指针
+func applySmartArtRunProps(sc *xmlScanner, fontSize *float64, fontFamily *string, bold, italic, underline, strike, hasColor *bool, color *dmlColorSpec) {
+	if sz, ok := parseFloatBytes(attrOrEmpty(sc, "sz")); ok && sz > 0 {
+		*fontSize = sz / 100.0
+	}
+	if b, ok := sc.attrString("b"); ok {
+		*bold = parseXMLBoolAttr(b)
+	}
+	if it, ok := sc.attrString("i"); ok {
+		*italic = parseXMLBoolAttr(it)
+	}
+	if u, ok := sc.attrString("u"); ok && u != "" && u != "none" {
+		*underline = true
+	}
+	if st, ok := sc.attrString("strike"); ok && st != "" && st != "noStrike" {
+		*strike = true
+	}
+	if sc.kind != xmlStart {
+		return
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "solidFill":
+					fill := scanDMLFill(sc)
+					if fill.Kind == dmlFillSolid && fill.Color.Kind != dmlColorNone {
+						*hasColor = true
+						*color = fill.Color
+					}
+					continue
+				case "latin", "ea":
+					if tf := sc.attrValue("typeface"); tf != "" && *fontFamily == "" {
+						*fontFamily = tf
+					}
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+}
+
+// measureSmartArtTreeBounds 递归计算<dsp:spTree>所有形状经变换后的联合外接矩形
+// 入参: nodes 形状节点列表, parentMat 父级仿射变换矩阵
+// 返回: gfxgo.Rect 联合外接矩形, bool 是否存在有效几何边界
+func measureSmartArtTreeBounds(nodes []*smartArtDrawNode, parentMat gfxgo.Matrix) (gfxgo.Rect, bool) {
+	var union gfxgo.Rect
+	has := false
+	addRect := func(r gfxgo.Rect) {
+		if !has {
+			union = r
+			has = true
+			return
+		}
+		if r.Min.X < union.Min.X {
+			union.Min.X = r.Min.X
+		}
+		if r.Min.Y < union.Min.Y {
+			union.Min.Y = r.Min.Y
+		}
+		if r.Max.X > union.Max.X {
+			union.Max.X = r.Max.X
+		}
+		if r.Max.Y > union.Max.Y {
+			union.Max.Y = r.Max.Y
+		}
+	}
+	for _, n := range nodes {
+		if n.isGroup {
+			gm := parentMat
+			if n.spPr.HasTransform {
+				gm = parentMat.Mul(dmlGroupChildMatrix(n.spPr.Transform))
+			}
+			if cb, ok := measureSmartArtTreeBounds(n.children, gm); ok {
+				addRect(cb)
+			}
+			continue
+		}
+		if n.spPr.HasTransform && (n.spPr.Transform.W > 0 || n.spPr.Transform.H > 0) {
+			m := parentMat.Mul(dmlTransformMatrix(n.spPr.Transform))
+			addRect(gfxgo.RectXYWH(0, 0, n.spPr.Transform.W, n.spPr.Transform.H).Transform(m))
+		}
+		if n.hasTxXfrm && (n.txXfrm.W > 0 || n.txXfrm.H > 0) {
+			m := parentMat.Mul(dmlTransformMatrix(n.txXfrm))
+			addRect(gfxgo.RectXYWH(0, 0, n.txXfrm.W, n.txXfrm.H).Transform(m))
+		}
+	}
+	return union, has
+}
+
+// renderSmartArtDrawNodes 递归将<dsp:spTree>节点树渲染为带坐标变换的SceneElement列表
+// 入参: nodes 形状节点列表, parentMat 父级仿射变换矩阵, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, resolveBlip 图片关系解析回调, out 场景元素输出切片指针
+func renderSmartArtDrawNodes(nodes []*smartArtDrawNode, parentMat gfxgo.Matrix, theme *themeData, clrMap map[string]string, fonts *fontCatalog, resolveBlip func(string) ([]byte, string, bool), out *[]SceneElement) {
+	for _, n := range nodes {
+		if n.isGroup {
+			gm := parentMat
+			if n.spPr.HasTransform {
+				gm = parentMat.Mul(dmlGroupChildMatrix(n.spPr.Transform))
+			}
+			renderSmartArtDrawNodes(n.children, gm, theme, clrMap, fonts, resolveBlip, out)
+			continue
+		}
+		sp := n.spPr
+		if sp.PresetGeom == "" && sp.CustomGeom == nil {
+			if n.isCxn {
+				sp.PresetGeom = "line"
+			} else {
+				sp.PresetGeom = "rect"
+			}
+		}
+		if sp.Fill.Kind == dmlFillInherit && !n.isCxn && n.style.fillIdx > 0 && n.style.fillColor.Kind != dmlColorNone {
+			sp.Fill = dmlFill{Kind: dmlFillSolid, Color: n.style.fillColor}
+		}
+		if !sp.Stroke.HasLine && n.style.lnIdx > 0 && n.style.lnColor.Kind != dmlColorNone {
+			w := 0.75
+			if n.style.lnIdx >= 2 {
+				w = 1.25
+			}
+			sp.Stroke = dmlStroke{
+				HasLine:  true,
+				Width:    w,
+				Fill:     dmlFill{Kind: dmlFillSolid, Color: n.style.lnColor},
+				Cap:      gfxgo.CapButt,
+				Join:     gfxgo.JoinMiter,
+				MiterLim: 8.0,
+			}
+		}
+		hasDarkFill := false
+		if sp.Fill.Kind == dmlFillSolid {
+			if c, ok := theme.resolveColor(sp.Fill.Color, clrMap, nil); ok && c.A > 0.4 {
+				hasDarkFill = smartArtColorLuminance(c) < 0.48
+			}
+		}
+		if sp.HasTransform && (sp.Transform.W > 0 || sp.Transform.H > 0) {
+			elems := dmlShapeToSceneElements(sp, theme, clrMap, nil, resolveBlip)
+			groupDepth := 0
+			for i := range elems {
+				if elems[i].Kind == SceneElementGroupPop {
+					if groupDepth > 0 {
+						groupDepth--
+					}
+					continue
+				}
+				if groupDepth == 0 {
+					prefixSceneElementMatrix(&elems[i], parentMat)
+				}
+				if elems[i].Kind == SceneElementGroupPush {
+					groupDepth++
+				}
+			}
+			*out = append(*out, elems...)
+		}
+		if n.txBody != nil && len(n.txBody.paras) > 0 {
+			txXf := sp.Transform
+			if n.hasTxXfrm && (n.txXfrm.W > 0 || n.txXfrm.H > 0) {
+				txXf = n.txXfrm
+			}
+			if txXf.W > 0 && txXf.H > 0 {
+				renderSmartArtTextBody(n.txBody, txXf, parentMat, n.style, hasDarkFill, theme, clrMap, fonts, out)
+			}
+		}
+	}
+}
+
+// buildSmartArtSpanSceneText 为单段经BiDi视觉重排后的SmartArt文本切片构造支持RTL逻辑整形的SceneText
+// 入参: fonts 字体目录, x 起始横坐标, y 起始纵坐标, fontSize 字号, family 字体族名, bold 是否加粗, italic 是否斜体, color 文本颜色, seg 文本内容, rtl 是否从右向左排版
+// 返回: *SceneText 构建的场景文本元素
+func buildSmartArtSpanSceneText(fonts *fontCatalog, x, y, fontSize float64, family string, bold, italic bool, color gfxgo.Color, seg string, rtl bool) *SceneText {
+	if !rtl {
+		return buildSceneText(fonts, x, y, fontSize, family, bold, italic, color, seg)
+	}
+	asc, desc, _ := fonts.lineMetrics(family, bold, italic, fontSize)
+	posGlyphs, totalW := fonts.measureRunesForDir(family, bold, italic, fontSize, seg, true)
+	glyphs := make([]SceneGlyph, 0, len(posGlyphs))
+	for _, pg := range posGlyphs {
+		glyphs = append(glyphs, buildSceneGlyph(fonts, pg, 0, family, bold, italic))
+	}
+	visText := seg
+	if brs := shapeBiDiText(seg, true); len(brs) > 0 {
+		var sb strings.Builder
+		for _, br := range brs {
+			sb.WriteString(br.Text)
+		}
+		if sb.Len() > 0 {
+			visText = sb.String()
+		}
+	}
+	return &SceneText{
+		X:          x,
+		Y:          y,
+		Width:      totalW,
+		Height:     asc + desc,
+		FontSize:   fontSize,
+		Baseline:   y + asc,
+		FontFamily: family,
+		Bold:       bold,
+		Italic:     italic,
+		Color:      color,
+		Text:       visText,
+		Glyphs:     glyphs,
+		Matrix:     gfxgo.Identity(),
+	}
+}
+
+// renderSmartArtTextBody 在形状文本框区域内完成BiDi重排、竖排文本流、重折行自适应缩放、防翻转镜像保护与对齐排版
+// 入参: tb 文本框结构, xf 形状局部变换, parentMat 父级仿射变换矩阵, style 形状样式引用, hasDarkFill 形状底色是否为深色, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
+func renderSmartArtTextBody(tb *smartArtTextBody, xf dmlTransform, parentMat gfxgo.Matrix, style smartArtStyleRef, hasDarkFill bool, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
+	innerW := xf.W - tb.lIns - tb.rIns
+	innerH := xf.H - tb.tIns - tb.bIns
+	if innerW <= 2 || innerH <= 2 {
+		return
+	}
+	defFamily := theme.resolveThemeFont("+mn-lt", "latin")
+	if defFamily == "" {
+		defFamily = "Calibri"
+	}
+	defColor := gfxgo.Black
+	if hasDarkFill {
+		defColor = gfxgo.White
+	}
+	if style.fontColor.Kind != dmlColorNone {
+		if c, ok := theme.resolveColor(style.fontColor, clrMap, nil); ok {
+			defColor = c
+		}
+	}
+	type normPara struct {
+		align string
+		rtl   bool
+		runs  []smartArtTextRun
+	}
+	normParas := make([]normPara, 0, len(tb.paras))
+	for _, p := range tb.paras {
+		pRuns := make([]smartArtTextRun, 0, len(p.runs)+1)
+		if p.bullet != "" && len(p.runs) > 0 {
+			pRuns = append(pRuns, smartArtTextRun{
+				text:       p.bullet + " ",
+				fontSize:   p.defFontSize,
+				fontFamily: p.defFontFamily,
+				bold:       p.defBold,
+				italic:     p.defItalic,
+				rtl:        p.rtl,
+				hasRTL:     true,
+				hasColor:   p.hasDefColor,
+				color:      p.defColor,
+			})
+		}
+		for _, r := range p.runs {
+			if r.fontSize <= 0 {
+				r.fontSize = p.defFontSize
+			}
+			if r.fontSize <= 0 {
+				r.fontSize = smartArtDefaultFontPt
+			}
+			if r.fontFamily == "" {
+				r.fontFamily = p.defFontFamily
+			}
+			if r.fontFamily == "" {
+				r.fontFamily = defFamily
+			} else {
+				r.fontFamily = theme.resolveThemeFont(r.fontFamily, "latin")
+			}
+			if !r.hasColor && p.hasDefColor {
+				r.hasColor = true
+				r.color = p.defColor
+			}
+			if !r.hasRTL {
+				r.rtl = p.rtl
+			}
+			pRuns = append(pRuns, r)
+		}
+		if len(pRuns) == 0 {
+			continue
+		}
+		al := p.align
+		if !p.hasAlign && p.rtl {
+			al = "r"
+		}
+		normParas = append(normParas, normPara{align: al, rtl: p.rtl, runs: pRuns})
+	}
+	if len(normParas) == 0 {
+		return
+	}
+	localXf := xf
+	localXf.FlipH = false
+	localXf.FlipV = false
+	if tb.rot != 0 {
+		localXf.Rot += tb.rot
+	}
+	mat := parentMat.Mul(dmlTransformMatrix(localXf))
+	isStackVert := tb.vert == "eaVert" || tb.vert == "wordArtVert" || tb.vert == "mongolianVert"
+	isRotVert := tb.vert == "vert" || tb.vert == "vert270"
+	if isStackVert {
+		type vertCol struct {
+			align   string
+			runs    []smartArtTextRun
+			height  float64
+			width   float64
+			maxSize float64
+		}
+		layoutVertCols := func(scale float64) ([]vertCol, float64) {
+			var cols []vertCol
+			totW := 0.0
+			for _, np := range normParas {
+				scaledRuns := make([]smartArtTextRun, len(np.runs))
+				for i, r := range np.runs {
+					sr := r
+					if sr.fontSize <= 0 {
+						sr.fontSize = smartArtDefaultFontPt
+					}
+					sr.fontSize *= scale
+					scaledRuns[i] = sr
+				}
+				var curRuns []smartArtTextRun
+				curH := 0.0
+				maxSz := 0.0
+				flushCol := func() {
+					if len(curRuns) == 0 {
+						return
+					}
+					if maxSz <= 0 {
+						maxSz = smartArtDefaultFontPt * scale
+					}
+					cw := maxSz * smartArtLineHeightRatio
+					cols = append(cols, vertCol{align: np.align, runs: curRuns, height: curH, width: cw, maxSize: maxSz})
+					totW += cw
+					curRuns = nil
+					curH = 0
+					maxSz = 0
+				}
+				maxColH := innerH
+				if !tb.wrap {
+					maxColH = 1e9
+				}
+				for _, sr := range scaledRuns {
+					if sr.text == "\n" {
+						flushCol()
+						continue
+					}
+					var seg strings.Builder
+					segH := 0.0
+					emitSeg := func() {
+						if seg.Len() == 0 {
+							return
+						}
+						nr := sr
+						nr.text = seg.String()
+						curRuns = append(curRuns, nr)
+						curH += segH
+						if sr.fontSize > maxSz {
+							maxSz = sr.fontSize
+						}
+						seg.Reset()
+						segH = 0
+					}
+					for _, r := range sr.text {
+						step := sr.fontSize * 1.12
+						if curH+segH+step > maxColH && (len(curRuns) > 0 || seg.Len() > 0) {
+							emitSeg()
+							flushCol()
+						}
+						seg.WriteRune(r)
+						segH += step
+					}
+					emitSeg()
+				}
+				flushCol()
+			}
+			return cols, totW
+		}
+		cols, totW := layoutVertCols(1.0)
+		if totW > innerW && innerW > 0 {
+			lo, hi := 0.45, 1.0
+			bestCols, bestW := cols, totW
+			for iter := 0; iter < 8; iter++ {
+				mid := 0.5 * (lo + hi)
+				cCols, cW := layoutVertCols(mid)
+				if cW <= innerW {
+					bestCols, bestW = cCols, cW
+					lo = mid
+				} else {
+					hi = mid
+				}
+			}
+			if bestW > innerW {
+				cCols, cW := layoutVertCols(lo)
+				if cW > innerW && cW > 0 {
+					s := math.Max(0.35, lo*innerW/cW)
+					bestCols, bestW = layoutVertCols(s)
+				} else {
+					bestCols, bestW = cCols, cW
+				}
+			}
+			cols, totW = bestCols, bestW
+		}
+		vMode := tb.vert
+		if vMode == "mongolianVert" {
+			vMode = "eaVert"
+		}
+		var startRightX float64
+		switch tb.anchor {
+		case "t":
+			startRightX = xf.W - tb.rIns
+		case "b":
+			startRightX = tb.lIns + totW
+		default:
+			startRightX = tb.lIns + (innerW+totW)*0.5
+		}
+		curRightX := startRightX
+		for _, col := range cols {
+			colX := curRightX - col.width
+			curY := tb.tIns
+			switch col.align {
+			case "r":
+				curY = xf.H - tb.bIns - col.height
+			case "l", "just":
+				curY = tb.tIns
+			default:
+				curY = tb.tIns + (innerH-col.height)*0.5
+			}
+			for _, rr := range col.runs {
+				if rr.text == "" {
+					continue
+				}
+				colr := defColor
+				if rr.hasColor {
+					if c, ok := theme.resolveColor(rr.color, clrMap, nil); ok {
+						colr = c
+					}
+				}
+				st := buildSceneText(fonts, colX, curY, rr.fontSize, rr.fontFamily, rr.bold, rr.italic, colr, rr.text)
+				st.Vertical = true
+				st.VerticalMode = vMode
+				st.Underline = rr.underline
+				st.Strikeout = rr.strike
+				st.Matrix = mat
+				*out = append(*out, SceneElement{Kind: SceneElementText, Text: st})
+				curY += float64(len([]rune(rr.text))) * rr.fontSize * 1.12
+			}
+			curRightX -= col.width
+		}
+		return
+	}
+	boxW, boxH := innerW, innerH
+	boxL, boxT, boxFullW, boxFullH := tb.lIns, tb.tIns, xf.W, xf.H
+	if isRotVert {
+		boxW, boxH = innerH, innerW
+		boxL, boxT = tb.tIns, tb.rIns
+		boxFullW, boxFullH = xf.H, xf.W
+		if tb.vert == "vert" {
+			mat = mat.Mul(gfxgo.Translate(xf.W, 0).Mul(gfxgo.Rotate(math.Pi * 0.5)))
+		} else {
+			mat = mat.Mul(gfxgo.Translate(0, xf.H).Mul(gfxgo.Rotate(-math.Pi * 0.5)))
+		}
+	}
+	type laidOutLine struct {
+		align   string
+		rtl     bool
+		runs    []smartArtTextRun
+		width   float64
+		height  float64
+		maxSize float64
+	}
+	layoutAtScale := func(scale float64) ([]laidOutLine, float64) {
+		var res []laidOutLine
+		sumH := 0.0
+		maxW := boxW
+		if !tb.wrap {
+			maxW = 1e9
+		}
+		for _, np := range normParas {
+			scaledRuns := make([]smartArtTextRun, len(np.runs))
+			for i, r := range np.runs {
+				sr := r
+				if sr.fontSize <= 0 {
+					sr.fontSize = smartArtDefaultFontPt
+				}
+				sr.fontSize *= scale
+				scaledRuns[i] = sr
+			}
+			wrapped := wrapSmartArtParagraphLines(scaledRuns, maxW, fonts, defFamily, smartArtDefaultFontPt*scale)
+			for _, wl := range wrapped {
+				lw := 0.0
+				maxSz := smartArtDefaultFontPt * scale
+				if len(wl) > 0 {
+					maxSz = 0
+				}
+				for _, rr := range wl {
+					sz := rr.fontSize
+					if sz <= 0 {
+						sz = smartArtDefaultFontPt * scale
+					}
+					if sz > maxSz {
+						maxSz = sz
+					}
+					lw += fonts.measureText(rr.fontFamily, rr.bold, rr.italic, sz, rr.text)
+				}
+				lh := maxSz * smartArtLineHeightRatio
+				res = append(res, laidOutLine{align: np.align, rtl: np.rtl, runs: wl, width: lw, height: lh, maxSize: maxSz})
+				sumH += lh
+			}
+		}
+		return res, sumH
+	}
+	lines, totalH := layoutAtScale(1.0)
+	if len(lines) == 0 {
+		return
+	}
+	if totalH > boxH && boxH > 0 {
+		lo, hi := 0.45, 1.0
+		bestLines, bestH := lines, totalH
+		for iter := 0; iter < 8; iter++ {
+			mid := 0.5 * (lo + hi)
+			cLines, cH := layoutAtScale(mid)
+			if cH <= boxH {
+				bestLines, bestH = cLines, cH
+				lo = mid
+			} else {
+				hi = mid
+			}
+		}
+		if bestH > boxH {
+			cLines, cH := layoutAtScale(lo)
+			if cH > boxH && cH > 0 {
+				s := math.Max(0.35, lo*boxH/cH)
+				bestLines, bestH = layoutAtScale(s)
+			} else {
+				bestLines, bestH = cLines, cH
+			}
+		}
+		lines, totalH = bestLines, bestH
+	}
+	startY := boxT
+	switch tb.anchor {
+	case "b":
+		startY = boxFullH - tb.bIns - totalH
+	case "t":
+		startY = boxT
+	default:
+		startY = boxT + (boxH-totalH)*0.5
+	}
+	if startY < 0 {
+		startY = 0
+	}
+	curY := startY
+	for _, ln := range lines {
+		lh := ln.height
+		needsBidi := ln.rtl
+		if !needsBidi {
+			for _, rr := range ln.runs {
+				if rr.rtl || containsRTLRune(rr.text) {
+					needsBidi = true
+					break
+				}
+			}
+		}
+		var pieces []*SceneText
+		lineW := 0.0
+		if needsBidi {
+			texts := make([]string, len(ln.runs))
+			runRTL := make([]bool, len(ln.runs))
+			for i, rr := range ln.runs {
+				texts[i] = rr.text
+				runRTL[i] = rr.rtl
+			}
+			spans := reorderBidiRuns(texts, runRTL, ln.rtl)
+			for _, sp := range spans {
+				rr := ln.runs[sp.runIdx]
+				seg := rr.text[sp.start:sp.end]
+				if seg == "" {
+					continue
+				}
+				sz := rr.fontSize
+				if sz <= 0 {
+					sz = smartArtDefaultFontPt
+				}
+				col := defColor
+				if rr.hasColor {
+					if c, ok := theme.resolveColor(rr.color, clrMap, nil); ok {
+						col = c
+					}
+				}
+				st := buildSmartArtSpanSceneText(fonts, 0, curY, sz, rr.fontFamily, rr.bold, rr.italic, col, seg, sp.rtl)
+				st.Underline = rr.underline
+				st.Strikeout = rr.strike
+				st.Matrix = mat
+				lineW += st.Width
+				pieces = append(pieces, st)
+			}
+		} else {
+			for _, rr := range ln.runs {
+				if rr.text == "" {
+					continue
+				}
+				sz := rr.fontSize
+				if sz <= 0 {
+					sz = smartArtDefaultFontPt
+				}
+				col := defColor
+				if rr.hasColor {
+					if c, ok := theme.resolveColor(rr.color, clrMap, nil); ok {
+						col = c
+					}
+				}
+				st := buildSceneText(fonts, 0, curY, sz, rr.fontFamily, rr.bold, rr.italic, col, rr.text)
+				st.Underline = rr.underline
+				st.Strikeout = rr.strike
+				st.Matrix = mat
+				lineW += st.Width
+				pieces = append(pieces, st)
+			}
+		}
+		curX := boxL
+		switch ln.align {
+		case "r":
+			curX = boxFullW - tb.rIns - lineW
+		case "l", "just":
+			curX = boxL
+		default:
+			curX = boxL + (boxW-lineW)*0.5
+		}
+		for _, st := range pieces {
+			st.X = curX
+			*out = append(*out, SceneElement{Kind: SceneElementText, Text: st})
+			curX += st.Width
+		}
+		curY += lh
+	}
+}
+
+// wrapSmartArtParagraphLines 按可用宽度对带样式的文本片段执行自动折行
+// 入参: runs 段落内文本片段列表, maxW 单行最大可用宽度, fonts 字体目录, defFamily 默认字体族名, defSize 默认字号
+// 返回: [][]smartArtTextRun 折行后的二维文本片段列表
+func wrapSmartArtParagraphLines(runs []smartArtTextRun, maxW float64, fonts *fontCatalog, defFamily string, defSize float64) [][]smartArtTextRun {
+	var lines [][]smartArtTextRun
+	var curLine []smartArtTextRun
+	curW := 0.0
+	flush := func() {
+		if len(curLine) > 0 {
+			lines = append(lines, curLine)
+			curLine = nil
+			curW = 0
+		}
+	}
+	for _, r := range runs {
+		if r.text == "\n" {
+			flush()
+			continue
+		}
+		fam := r.fontFamily
+		if fam == "" {
+			fam = defFamily
+		}
+		sz := r.fontSize
+		if sz <= 0 {
+			sz = defSize
+		}
+		var seg strings.Builder
+		segW := 0.0
+		emitSeg := func() {
+			if seg.Len() == 0 {
+				return
+			}
+			nr := r
+			nr.fontFamily = fam
+			nr.fontSize = sz
+			nr.text = seg.String()
+			curLine = append(curLine, nr)
+			curW += segW
+			seg.Reset()
+			segW = 0
+		}
+		for _, ch := range r.text {
+			if ch == '\n' {
+				emitSeg()
+				flush()
+				continue
+			}
+			cw := fonts.measureText(fam, r.bold, r.italic, sz, string(ch))
+			if curW+segW+cw > maxW && (curW > 0 || seg.Len() > 0) {
+				emitSeg()
+				flush()
+			}
+			seg.WriteRune(ch)
+			segW += cw
+		}
+		emitSeg()
+	}
+	flush()
+	return lines
+}
+
+// prefixSceneElementMatrix 为单个SceneElement的局部变换矩阵前乘外层父级仿射矩阵
+// 入参: el 待更新矩阵的场景元素指针, m 外层父级仿射变换矩阵
+func prefixSceneElementMatrix(el *SceneElement, m gfxgo.Matrix) {
+	if el == nil || m.IsZero() || m.IsIdentity() {
+		return
+	}
+	apply := func(dst *gfxgo.Matrix) {
+		if dst.IsZero() || dst.IsIdentity() {
+			*dst = m
+			return
+		}
+		*dst = m.Mul(*dst)
+	}
+	switch el.Kind {
+	case SceneElementPath:
+		if el.Path != nil {
+			apply(&el.Path.Matrix)
+		}
+	case SceneElementText:
+		if el.Text != nil {
+			apply(&el.Text.Matrix)
+		}
+	case SceneElementImage:
+		if el.Image != nil {
+			apply(&el.Image.Matrix)
+		}
+	case SceneElementClipPush:
+		if el.Clip != nil {
+			apply(&el.Clip.Matrix)
+		}
+	case SceneElementGroupPush:
+		if el.Group != nil {
+			apply(&el.Group.Matrix)
+		}
+	}
+}
+
+// smartArtColorLuminance 计算sRGB颜色感知相对亮度用于自适应黑/白文字对比度
+// 入参: c 待计算亮度的颜色
+// 返回: float64 归一化相对亮度值
+func smartArtColorLuminance(c gfxgo.Color) float64 {
+	return 0.2126*float64(c.R) + 0.7152*float64(c.G) + 0.0722*float64(c.B)
+}
+
+// smartArtImageFormatFromPath 根据OPC路径扩展名与文件魔数识别图片格式名
+// 入参: p 图片部件路径, data 图片原始字节
+// 返回: string 小写图片格式名称
+func smartArtImageFormatFromPath(p string, data []byte) string {
+	if len(data) >= 8 && bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}) {
+		return "png"
+	}
+	if len(data) >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
+		return "jpeg"
+	}
+	if len(data) >= 6 && (bytes.HasPrefix(data, []byte("GIF87a")) || bytes.HasPrefix(data, []byte("GIF89a"))) {
+		return "gif"
+	}
+	if len(data) >= 4 && bytes.Equal(data[:4], []byte("RIFF")) {
+		return "webp"
+	}
+	ext := strings.ToLower(strings.TrimPrefix(path.Ext(p), "."))
+	if ext == "jpg" {
+		return "jpeg"
+	}
+	return ext
+}
+
+// renderSmartArtDataFallback 在缺失预计算drawing部件时依据data/layout/colors拓扑自动生成矢量布局
+// 入参: dataXML 数据模型XML字节, layoutXML 布局定义XML字节, colorXML 配色定义XML字节, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, bounds 目标绘制区域
+// 返回: []SceneElement 降级排版生成的场景元素切片
+func renderSmartArtDataFallback(dataXML, layoutXML, colorXML []byte, theme *themeData, clrMap map[string]string, fonts *fontCatalog, bounds gfxgo.Rect) []SceneElement {
+	if len(dataXML) == 0 || bounds.Width() <= 0 || bounds.Height() <= 0 {
+		return nil
+	}
+	th := theme
+	if th == nil {
+		th = defaultTheme()
+	}
+	roots := parseSmartArtDataModel(dataXML)
+	if len(roots) == 0 {
+		return nil
+	}
+	palette := parseSmartArtColors(colorXML, th, clrMap)
+	kind := detectSmartArtLayoutKind(layoutXML, roots)
+	switch kind {
+	case smartArtLayoutProcess:
+		return layoutSmartArtProcess(roots, false, palette, th, fonts, bounds)
+	case smartArtLayoutChevron:
+		return layoutSmartArtProcess(roots, true, palette, th, fonts, bounds)
+	case smartArtLayoutHierarchy:
+		return layoutSmartArtHierarchy(roots, palette, th, fonts, bounds)
+	case smartArtLayoutCycle:
+		return layoutSmartArtCycle(roots, false, palette, th, fonts, bounds)
+	case smartArtLayoutRadial:
+		return layoutSmartArtCycle(roots, true, palette, th, fonts, bounds)
+	case smartArtLayoutMatrix:
+		return layoutSmartArtMatrix(roots, palette, th, fonts, bounds)
+	case smartArtLayoutPyramid:
+		return layoutSmartArtPyramid(roots, palette, th, fonts, bounds)
+	default:
+		return layoutSmartArtList(roots, palette, th, fonts, bounds)
+	}
+}
+
+// parseSmartArtDataModel 解析diagrams/dataN.xml中的ptLst节点文本与cxnLst父子层次树
+// 入参: dataXML 数据模型XML字节
+// 返回: []*smartArtDataNode 顶级逻辑节点列表
+func parseSmartArtDataModel(dataXML []byte) []*smartArtDataNode {
+	nodesByID := make(map[string]*smartArtDataNode)
+	var nodeOrder []*smartArtDataNode
+	var edges []smartArtConnEdge
+	var docID string
+	sc := newXMLScanner(dataXML)
+	for sc.next() {
+		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
+			continue
+		}
+		switch string(sc.local) {
+		case "pt":
+			id := sc.attrValue("modelId")
+			ptType := sc.attrValue("type")
+			if ptType == "" {
+				ptType = "node"
+			}
+			nd := &smartArtDataNode{id: id, kind: ptType}
+			if ptType == "doc" {
+				docID = id
+			}
+			if sc.kind == xmlStart {
+				ptDepth := 1
+				var curPara strings.Builder
+				inPara := false
+				for ptDepth > 0 && sc.next() {
+					switch sc.kind {
+					case xmlStart, xmlSelfClose:
+						if sc.isLocal("p") {
+							inPara = true
+							curPara.Reset()
+						} else if sc.isLocal("t") && sc.kind == xmlStart {
+							txt := sc.readElementText()
+							if inPara {
+								curPara.WriteString(txt)
+							} else {
+								nd.lines = append(nd.lines, txt)
+							}
+							continue
+						}
+						if sc.kind == xmlStart {
+							ptDepth++
+						}
+					case xmlEnd:
+						if sc.isLocal("p") && inPara {
+							line := strings.TrimSpace(curPara.String())
+							if line != "" {
+								nd.lines = append(nd.lines, line)
+							}
+							inPara = false
+						}
+						ptDepth--
+					}
+				}
+			}
+			if len(nd.lines) > 0 {
+				nd.text = strings.Join(nd.lines, "\n")
+			}
+			if id != "" {
+				nodesByID[id] = nd
+				nodeOrder = append(nodeOrder, nd)
+			}
+		case "cxn":
+			cType := sc.attrValue("type")
+			if cType == "" || cType == "parOf" {
+				src := sc.attrValue("srcId")
+				dst := sc.attrValue("destId")
+				ord, _ := parseIntBytes(attrOrEmpty(sc, "srcOrd"))
+				if src != "" && dst != "" {
+					edges = append(edges, smartArtConnEdge{srcID: src, destID: dst, ord: int(ord)})
+				}
+			}
+		}
+	}
+	sort.SliceStable(edges, func(i, j int) bool {
+		if edges[i].srcID != edges[j].srcID {
+			return edges[i].srcID < edges[j].srcID
+		}
+		return edges[i].ord < edges[j].ord
+	})
+	hasParent := make(map[string]bool)
+	for _, e := range edges {
+		parent, okP := nodesByID[e.srcID]
+		child, okC := nodesByID[e.destID]
+		if !okP || !okC || child.kind != "node" && child.kind != "asst" {
+			continue
+		}
+		parent.children = append(parent.children, child)
+		hasParent[child.id] = true
+	}
+	if docID != "" {
+		if doc, ok := nodesByID[docID]; ok && len(doc.children) > 0 {
+			return doc.children
+		}
+	}
+	var roots []*smartArtDataNode
+	for _, nd := range nodeOrder {
+		if (nd.kind == "node" || nd.kind == "asst") && !hasParent[nd.id] {
+			roots = append(roots, nd)
+		}
+	}
+	return roots
+}
+
+// parseSmartArtColors 解析diagrams/colorsN.xml填充色序列，缺失时回退主题accent1..6
+// 入参: colorXML 配色部件XML字节, theme 文档主题数据, clrMap 颜色映射表
+// 返回: []gfxgo.Color 解析出的调色板颜色切片
+func parseSmartArtColors(colorXML []byte, theme *themeData, clrMap map[string]string) []gfxgo.Color {
+	var palette []gfxgo.Color
+	if len(colorXML) > 0 {
+		sc := newXMLScanner(colorXML)
+		inFill := false
+		fillDepth := 0
+		for sc.next() {
+			switch sc.kind {
+			case xmlStart, xmlSelfClose:
+				if sc.isLocal("fillClrLst") {
+					inFill = true
+					fillDepth = sc.depth
+					continue
+				}
+				if inFill && isDMLColorTag(sc.local) {
+					spec := scanDMLColorElement(sc)
+					if c, ok := theme.resolveColor(spec, clrMap, nil); ok {
+						palette = append(palette, c)
+					}
+					continue
+				}
+			case xmlEnd:
+				if inFill && sc.depth <= fillDepth {
+					inFill = false
+				}
+			}
+		}
+	}
+	if len(palette) > 0 {
+		return palette
+	}
+	for _, slot := range smartArtAccentSlots {
+		if c, ok := theme.resolveColor(dmlColorSpec{Kind: dmlColorScheme, Scheme: slot}, clrMap, nil); ok {
+			palette = append(palette, c)
+		}
+	}
+	if len(palette) == 0 {
+		palette = []gfxgo.Color{rgb8Color(0x44, 0x72, 0xC4)}
+	}
+	return palette
+}
+
+// detectSmartArtLayoutKind 根据layoutN.xml语义标识与节点深度识别最佳降级布局类型
+// 入参: layoutXML 布局定义XML字节, roots 顶级逻辑节点列表
+// 返回: smartArtLayoutKind 识别出的降级布局枚举
+func detectSmartArtLayoutKind(layoutXML []byte, roots []*smartArtDataNode) smartArtLayoutKind {
+	if len(layoutXML) > 0 {
+		low := strings.ToLower(string(layoutXML))
+		switch {
+		case strings.Contains(low, "chevron") || strings.Contains(low, "arrowprocess"):
+			return smartArtLayoutChevron
+		case strings.Contains(low, "process") || strings.Contains(low, "arrow") || strings.Contains(low, "timeline"):
+			return smartArtLayoutProcess
+		case strings.Contains(low, "hierarchy") || strings.Contains(low, "orgchart") || strings.Contains(low, "hierchild"):
+			return smartArtLayoutHierarchy
+		case strings.Contains(low, "radial"):
+			return smartArtLayoutRadial
+		case strings.Contains(low, "cycle"):
+			return smartArtLayoutCycle
+		case strings.Contains(low, "matrix") || strings.Contains(low, "grid"):
+			return smartArtLayoutMatrix
+		case strings.Contains(low, "pyramid"):
+			return smartArtLayoutPyramid
+		case strings.Contains(low, "list"):
+			return smartArtLayoutList
+		}
+	}
+	if len(roots) == 1 && len(roots[0].children) > 0 {
+		return smartArtLayoutHierarchy
+	}
+	return smartArtLayoutList
+}
+
+// layoutSmartArtProcess 以横向圆角步骤卡片或Chevron箭头序列排版流程型SmartArt
+// 入参: nodes 顶级逻辑节点列表, chevron 是否采用燕尾箭头样式, palette 调色板颜色切片, theme 文档主题数据, fonts 字体目录, bounds 目标绘制区域
+// 返回: []SceneElement 排版生成的场景元素切片
+func layoutSmartArtProcess(nodes []*smartArtDataNode, chevron bool, palette []gfxgo.Color, theme *themeData, fonts *fontCatalog, bounds gfxgo.Rect) []SceneElement {
+	n := len(nodes)
+	if n == 0 {
+		return nil
+	}
+	pad := math.Min(bounds.Width(), bounds.Height()) * 0.04
+	area := gfxgo.RectXYWH(bounds.Min.X+pad, bounds.Min.Y+pad, bounds.Width()-2*pad, bounds.Height()-2*pad)
+	cols := n
+	rows := 1
+	if n > 5 {
+		cols = int(math.Ceil(float64(n) / 2.0))
+		rows = 2
+	}
+	gapX := math.Min(18.0, area.Width()*0.04)
+	if chevron {
+		gapX = math.Min(6.0, area.Width()*0.015)
+	}
+	gapY := math.Min(16.0, area.Height()*0.08)
+	cardW := (area.Width() - gapX*float64(cols-1)) / float64(cols)
+	cardH := (area.Height() - gapY*float64(rows-1)) / float64(rows)
+	fam := theme.resolveThemeFont("+mn-lt", "latin")
+	if fam == "" {
+		fam = "Calibri"
+	}
+	var out []SceneElement
+	for i, nd := range nodes {
+		r := i / cols
+		c := i % cols
+		x := area.Min.X + float64(c)*(cardW+gapX)
+		y := area.Min.Y + float64(r)*(cardH+gapY)
+		fill := palette[i%len(palette)]
+		var path gfxgo.Path
+		if chevron {
+			tip := math.Min(cardW*0.22, cardH*0.45)
+			var pb gfxgo.PathBuilder
+			pb.MoveTo(gfxgo.Pt(x, y))
+			pb.LineTo(gfxgo.Pt(x+cardW-tip, y))
+			pb.LineTo(gfxgo.Pt(x+cardW, y+cardH*0.5))
+			pb.LineTo(gfxgo.Pt(x+cardW-tip, y+cardH))
+			pb.LineTo(gfxgo.Pt(x, y+cardH))
+			if c > 0 {
+				pb.LineTo(gfxgo.Pt(x+tip, y+cardH*0.5))
+			}
+			pb.Close()
+			path = pb.Build()
+		} else {
+			path = smartArtRoundRectPath(gfxgo.RectXYWH(x, y, cardW, cardH), math.Min(8.0, math.Min(cardW, cardH)*0.15))
+		}
+		out = append(out, SceneElement{
+			Kind: SceneElementPath,
+			Path: &ScenePath{
+				Path:     path,
+				Fill:     SolidScenePaint(fill),
+				FillRule: gfxgo.FillNonZero,
+				Stroke:   &SceneStroke{Paint: SolidScenePaint(gfxgo.White), Width: 1.0, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8},
+				Matrix:   gfxgo.Identity(),
+				Opacity:  1,
+			},
+		})
+		if !chevron && i+1 < n && (i+1)%cols != 0 {
+			p0 := gfxgo.Pt(x+cardW+2, y+cardH*0.5)
+			p1 := gfxgo.Pt(x+cardW+gapX-2, y+cardH*0.5)
+			smartArtDrawArrow(p0, p1, rgb8Color(0x59, 0x59, 0x59), 1.5, &out)
+		}
+		textCol := gfxgo.White
+		if smartArtColorLuminance(fill) >= 0.62 {
+			textCol = rgb8Color(0x1F, 0x1F, 0x1F)
+		}
+		textRect := gfxgo.RectXYWH(x+6, y+5, cardW-12, cardH-10)
+		if chevron {
+			tip := math.Min(cardW*0.22, cardH*0.45)
+			textRect = gfxgo.RectXYWH(x+tip*0.75, y+5, cardW-tip*1.5, cardH-10)
+		}
+		title, bullets := smartArtNodeTitleAndBullets(nd)
+		smartArtDrawCardText(title, bullets, textRect, textCol, fam, math.Min(11.0, cardH*0.22), true, fonts, &out)
+	}
+	return out
+}
+
+// layoutSmartArtHierarchy 按树层深度与子树叶宽自动排版组织架构图及正交连线
+// 入参: roots 顶级逻辑节点列表, palette 调色板颜色切片, theme 文档主题数据, fonts 字体目录, bounds 目标绘制区域
+// 返回: []SceneElement 排版生成的场景元素切片
+func layoutSmartArtHierarchy(roots []*smartArtDataNode, palette []gfxgo.Color, theme *themeData, fonts *fontCatalog, bounds gfxgo.Rect) []SceneElement {
+	if len(roots) == 0 {
+		return nil
+	}
+	maxDepth := 1
+	var measureDepth func(n *smartArtDataNode, d int)
+	measureDepth = func(n *smartArtDataNode, d int) {
+		if d > maxDepth {
+			maxDepth = d
+		}
+		for _, ch := range n.children {
+			measureDepth(ch, d+1)
+		}
+	}
+	totalLeaves := 0
+	for _, r := range roots {
+		measureDepth(r, 1)
+		totalLeaves += smartArtLeafCount(r)
+	}
+	if totalLeaves < 1 {
+		totalLeaves = 1
+	}
+	pad := math.Min(bounds.Width(), bounds.Height()) * 0.04
+	area := gfxgo.RectXYWH(bounds.Min.X+pad, bounds.Min.Y+pad, bounds.Width()-2*pad, bounds.Height()-2*pad)
+	rowGap := math.Min(20.0, area.Height()*0.08)
+	colGap := math.Min(12.0, area.Width()*0.03)
+	boxH := (area.Height() - rowGap*float64(maxDepth-1)) / float64(maxDepth)
+	unitW := area.Width() / float64(totalLeaves)
+	fam := theme.resolveThemeFont("+mn-lt", "latin")
+	if fam == "" {
+		fam = "Calibri"
+	}
+	var out []SceneElement
+	lineCol := rgb8Color(0x66, 0x66, 0x66)
+	var drawTree func(n *smartArtDataNode, depth int, x0, x1 float64) gfxgo.Rect
+	drawTree = func(n *smartArtDataNode, depth int, x0, x1 float64) gfxgo.Rect {
+		bw := math.Min(x1-x0-colGap, math.Max(unitW-colGap, 44.0))
+		if bw > (x1-x0)*0.92 {
+			bw = (x1 - x0) * 0.92
+		}
+		if bw < 16 {
+			bw = math.Max(x1-x0-2, 12)
+		}
+		cx := (x0 + x1) * 0.5
+		y := area.Min.Y + float64(depth)*(boxH+rowGap)
+		rect := gfxgo.RectXYWH(cx-bw*0.5, y, bw, boxH)
+		fill := palette[depth%len(palette)]
+		out = append(out, SceneElement{
+			Kind: SceneElementPath,
+			Path: &ScenePath{
+				Path:     smartArtRoundRectPath(rect, math.Min(6.0, boxH*0.18)),
+				Fill:     SolidScenePaint(fill),
+				FillRule: gfxgo.FillNonZero,
+				Stroke:   &SceneStroke{Paint: SolidScenePaint(gfxgo.White), Width: 1.0, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8},
+				Matrix:   gfxgo.Identity(),
+				Opacity:  1,
+			},
+		})
+		textCol := gfxgo.White
+		if smartArtColorLuminance(fill) >= 0.62 {
+			textCol = rgb8Color(0x1F, 0x1F, 0x1F)
+		}
+		smartArtDrawCardText(n.text, nil, gfxgo.RectXYWH(rect.Min.X+4, rect.Min.Y+3, rect.Width()-8, rect.Height()-6), textCol, fam, math.Min(10.5, boxH*0.28), true, fonts, &out)
+		if len(n.children) > 0 {
+			childTotal := 0
+			for _, ch := range n.children {
+				childTotal += smartArtLeafCount(ch)
+			}
+			curX := x0
+			midY := rect.Max.Y + rowGap*0.5
+			var pb gfxgo.PathBuilder
+			pb.MoveTo(gfxgo.Pt(cx, rect.Max.Y))
+			pb.LineTo(gfxgo.Pt(cx, midY))
+			firstX, lastX := cx, cx
+			for ci, ch := range n.children {
+				w := (x1 - x0) * float64(smartArtLeafCount(ch)) / float64(childTotal)
+				cr := drawTree(ch, depth+1, curX, curX+w)
+				ccx := cr.Center().X
+				if ci == 0 || ccx < firstX {
+					firstX = ccx
+				}
+				if ci == 0 || ccx > lastX {
+					lastX = ccx
+				}
+				pb.MoveTo(gfxgo.Pt(ccx, midY))
+				pb.LineTo(gfxgo.Pt(ccx, cr.Min.Y))
+				curX += w
+			}
+			pb.MoveTo(gfxgo.Pt(firstX, midY))
+			pb.LineTo(gfxgo.Pt(lastX, midY))
+			out = append(out, SceneElement{
+				Kind: SceneElementPath,
+				Path: &ScenePath{
+					Path:    pb.Build(),
+					Stroke:  &SceneStroke{Paint: SolidScenePaint(lineCol), Width: 1.0, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8},
+					Matrix:  gfxgo.Identity(),
+					Opacity: 1,
+				},
+			})
+		}
+		return rect
+	}
+	curX := area.Min.X
+	for _, r := range roots {
+		w := area.Width() * float64(smartArtLeafCount(r)) / float64(totalLeaves)
+		drawTree(r, 0, curX, curX+w)
+		curX += w
+	}
+	return out
+}
+
+// layoutSmartArtCycle 以环形循环或辐射卫星圆拓扑排版Cycle/Radial类型SmartArt
+// 入参: nodes 顶级逻辑节点列表, radial 是否采用中心辐射布局, palette 调色板颜色切片, theme 文档主题数据, fonts 字体目录, bounds 目标绘制区域
+// 返回: []SceneElement 排版生成的场景元素切片
+func layoutSmartArtCycle(nodes []*smartArtDataNode, radial bool, palette []gfxgo.Color, theme *themeData, fonts *fontCatalog, bounds gfxgo.Rect) []SceneElement {
+	n := len(nodes)
+	if n == 0 {
+		return nil
+	}
+	cx, cy := bounds.Center().X, bounds.Center().Y
+	minSide := math.Min(bounds.Width(), bounds.Height())
+	fam := theme.resolveThemeFont("+mn-lt", "latin")
+	if fam == "" {
+		fam = "Calibri"
+	}
+	var out []SceneElement
+	if radial && n >= 2 {
+		centerR := minSide * 0.16
+		satN := n - 1
+		orbitR := minSide * 0.34
+		satR := math.Min(minSide*0.13, orbitR*math.Pi/float64(satN+1)*0.75)
+		for i := 0; i < satN; i++ {
+			ang := -math.Pi*0.5 + 2*math.Pi*float64(i)/float64(satN)
+			sx := cx + orbitR*math.Cos(ang)
+			sy := cy + orbitR*math.Sin(ang)
+			var lp gfxgo.PathBuilder
+			lp.MoveTo(gfxgo.Pt(cx+centerR*math.Cos(ang), cy+centerR*math.Sin(ang)))
+			lp.LineTo(gfxgo.Pt(sx-satR*math.Cos(ang), sy-satR*math.Sin(ang)))
+			out = append(out, SceneElement{
+				Kind: SceneElementPath,
+				Path: &ScenePath{
+					Path:    lp.Build(),
+					Stroke:  &SceneStroke{Paint: SolidScenePaint(rgb8Color(0x7F, 0x7F, 0x7F)), Width: 1.25, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8},
+					Matrix:  gfxgo.Identity(),
+					Opacity: 1,
+				},
+			})
+			fill := palette[(i+1)%len(palette)]
+			var cp gfxgo.PathBuilder
+			cp.AddCircle(gfxgo.Pt(sx, sy), satR)
+			out = append(out, SceneElement{
+				Kind: SceneElementPath,
+				Path: &ScenePath{
+					Path:     cp.Build(),
+					Fill:     SolidScenePaint(fill),
+					FillRule: gfxgo.FillNonZero,
+					Stroke:   &SceneStroke{Paint: SolidScenePaint(gfxgo.White), Width: 1.25, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8},
+					Matrix:   gfxgo.Identity(),
+					Opacity:  1,
+				},
+			})
+			tc := gfxgo.White
+			if smartArtColorLuminance(fill) >= 0.62 {
+				tc = rgb8Color(0x1F, 0x1F, 0x1F)
+			}
+			title, bullets := smartArtNodeTitleAndBullets(nodes[i+1])
+			smartArtDrawCardText(title, bullets, gfxgo.RectXYWH(sx-satR*0.8, sy-satR*0.7, satR*1.6, satR*1.4), tc, fam, math.Min(10.0, satR*0.36), true, fonts, &out)
+		}
+		var centerP gfxgo.PathBuilder
+		centerP.AddCircle(gfxgo.Pt(cx, cy), centerR)
+		cFill := palette[0]
+		out = append(out, SceneElement{
+			Kind: SceneElementPath,
+			Path: &ScenePath{
+				Path:     centerP.Build(),
+				Fill:     SolidScenePaint(cFill),
+				FillRule: gfxgo.FillNonZero,
+				Stroke:   &SceneStroke{Paint: SolidScenePaint(gfxgo.White), Width: 1.5, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8},
+				Matrix:   gfxgo.Identity(),
+				Opacity:  1,
+			},
+		})
+		tc := gfxgo.White
+		if smartArtColorLuminance(cFill) >= 0.62 {
+			tc = rgb8Color(0x1F, 0x1F, 0x1F)
+		}
+		title, bullets := smartArtNodeTitleAndBullets(nodes[0])
+		smartArtDrawCardText(title, bullets, gfxgo.RectXYWH(cx-centerR*0.8, cy-centerR*0.7, centerR*1.6, centerR*1.4), tc, fam, math.Min(11.0, centerR*0.35), true, fonts, &out)
+		return out
+	}
+	orbitR := minSide * 0.32
+	nodeR := math.Min(minSide*0.14, orbitR*math.Pi/float64(n+1)*0.78)
+	var ringPB gfxgo.PathBuilder
+	ringPB.AddCircle(gfxgo.Pt(cx, cy), orbitR)
+	out = append(out, SceneElement{
+		Kind: SceneElementPath,
+		Path: &ScenePath{
+			Path:    ringPB.Build(),
+			Stroke:  &SceneStroke{Paint: SolidScenePaint(rgb8Color(0xA6, 0xA6, 0xA6)), Width: 1.5, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8},
+			Matrix:  gfxgo.Identity(),
+			Opacity: 1,
+		},
+	})
+	for i, nd := range nodes {
+		ang := -math.Pi*0.5 + 2*math.Pi*float64(i)/float64(n)
+		nx := cx + orbitR*math.Cos(ang)
+		ny := cy + orbitR*math.Sin(ang)
+		nextAng := -math.Pi*0.5 + 2*math.Pi*float64(i+1)/float64(n)
+		midAng := (ang + nextAng) * 0.5
+		ax := cx + orbitR*math.Cos(midAng)
+		ay := cy + orbitR*math.Sin(midAng)
+		tx := -math.Sin(midAng)
+		ty := math.Cos(midAng)
+		smartArtDrawArrow(gfxgo.Pt(ax-tx*4, ay-ty*4), gfxgo.Pt(ax+tx*5, ay+ty*5), rgb8Color(0x59, 0x59, 0x59), 1.5, &out)
+		fill := palette[i%len(palette)]
+		var cp gfxgo.PathBuilder
+		cp.AddCircle(gfxgo.Pt(nx, ny), nodeR)
+		out = append(out, SceneElement{
+			Kind: SceneElementPath,
+			Path: &ScenePath{
+				Path:     cp.Build(),
+				Fill:     SolidScenePaint(fill),
+				FillRule: gfxgo.FillNonZero,
+				Stroke:   &SceneStroke{Paint: SolidScenePaint(gfxgo.White), Width: 1.25, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8},
+				Matrix:   gfxgo.Identity(),
+				Opacity:  1,
+			},
+		})
+		tc := gfxgo.White
+		if smartArtColorLuminance(fill) >= 0.62 {
+			tc = rgb8Color(0x1F, 0x1F, 0x1F)
+		}
+		title, bullets := smartArtNodeTitleAndBullets(nd)
+		smartArtDrawCardText(title, bullets, gfxgo.RectXYWH(nx-nodeR*0.82, ny-nodeR*0.72, nodeR*1.64, nodeR*1.44), tc, fam, math.Min(10.5, nodeR*0.35), true, fonts, &out)
+	}
+	return out
+}
+
+// layoutSmartArtMatrix 以匀称行列网格卡片排版矩阵型SmartArt
+// 入参: nodes 顶级逻辑节点列表, palette 调色板颜色切片, theme 文档主题数据, fonts 字体目录, bounds 目标绘制区域
+// 返回: []SceneElement 排版生成的场景元素切片
+func layoutSmartArtMatrix(nodes []*smartArtDataNode, palette []gfxgo.Color, theme *themeData, fonts *fontCatalog, bounds gfxgo.Rect) []SceneElement {
+	n := len(nodes)
+	if n == 0 {
+		return nil
+	}
+	cols := int(math.Ceil(math.Sqrt(float64(n))))
+	rows := int(math.Ceil(float64(n) / float64(cols)))
+	pad := math.Min(bounds.Width(), bounds.Height()) * 0.04
+	area := gfxgo.RectXYWH(bounds.Min.X+pad, bounds.Min.Y+pad, bounds.Width()-2*pad, bounds.Height()-2*pad)
+	gap := math.Min(10.0, math.Min(area.Width(), area.Height())*0.04)
+	cw := (area.Width() - gap*float64(cols-1)) / float64(cols)
+	ch := (area.Height() - gap*float64(rows-1)) / float64(rows)
+	fam := theme.resolveThemeFont("+mn-lt", "latin")
+	if fam == "" {
+		fam = "Calibri"
+	}
+	var out []SceneElement
+	for i, nd := range nodes {
+		r := i / cols
+		c := i % cols
+		rect := gfxgo.RectXYWH(area.Min.X+float64(c)*(cw+gap), area.Min.Y+float64(r)*(ch+gap), cw, ch)
+		fill := palette[i%len(palette)]
+		out = append(out, SceneElement{
+			Kind: SceneElementPath,
+			Path: &ScenePath{
+				Path:     smartArtRoundRectPath(rect, math.Min(8.0, math.Min(cw, ch)*0.12)),
+				Fill:     SolidScenePaint(fill),
+				FillRule: gfxgo.FillNonZero,
+				Stroke:   &SceneStroke{Paint: SolidScenePaint(gfxgo.White), Width: 1.0, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8},
+				Matrix:   gfxgo.Identity(),
+				Opacity:  1,
+			},
+		})
+		tc := gfxgo.White
+		if smartArtColorLuminance(fill) >= 0.62 {
+			tc = rgb8Color(0x1F, 0x1F, 0x1F)
+		}
+		title, bullets := smartArtNodeTitleAndBullets(nd)
+		smartArtDrawCardText(title, bullets, gfxgo.RectXYWH(rect.Min.X+8, rect.Min.Y+6, rect.Width()-16, rect.Height()-12), tc, fam, math.Min(11.0, ch*0.22), true, fonts, &out)
+	}
+	return out
+}
+
+// layoutSmartArtPyramid 自顶向下按等高阶梯梯形排版金字塔型SmartArt
+// 入参: nodes 顶级逻辑节点列表, palette 调色板颜色切片, theme 文档主题数据, fonts 字体目录, bounds 目标绘制区域
+// 返回: []SceneElement 排版生成的场景元素切片
+func layoutSmartArtPyramid(nodes []*smartArtDataNode, palette []gfxgo.Color, theme *themeData, fonts *fontCatalog, bounds gfxgo.Rect) []SceneElement {
+	n := len(nodes)
+	if n == 0 {
+		return nil
+	}
+	pad := math.Min(bounds.Width(), bounds.Height()) * 0.05
+	area := gfxgo.RectXYWH(bounds.Min.X+pad, bounds.Min.Y+pad, bounds.Width()-2*pad, bounds.Height()-2*pad)
+	gap := 3.0
+	layerH := (area.Height() - gap*float64(n-1)) / float64(n)
+	cx := area.Center().X
+	fam := theme.resolveThemeFont("+mn-lt", "latin")
+	if fam == "" {
+		fam = "Calibri"
+	}
+	var out []SceneElement
+	for i, nd := range nodes {
+		y0 := area.Min.Y + float64(i)*(layerH+gap)
+		y1 := y0 + layerH
+		topHalf := (area.Width() * 0.5) * (float64(i) / float64(n))
+		botHalf := (area.Width() * 0.5) * (float64(i+1) / float64(n))
+		var pb gfxgo.PathBuilder
+		pb.MoveTo(gfxgo.Pt(cx-topHalf, y0))
+		pb.LineTo(gfxgo.Pt(cx+topHalf, y0))
+		pb.LineTo(gfxgo.Pt(cx+botHalf, y1))
+		pb.LineTo(gfxgo.Pt(cx-botHalf, y1))
+		pb.Close()
+		fill := palette[i%len(palette)]
+		out = append(out, SceneElement{
+			Kind: SceneElementPath,
+			Path: &ScenePath{
+				Path:     pb.Build(),
+				Fill:     SolidScenePaint(fill),
+				FillRule: gfxgo.FillNonZero,
+				Stroke:   &SceneStroke{Paint: SolidScenePaint(gfxgo.White), Width: 1.0, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8},
+				Matrix:   gfxgo.Identity(),
+				Opacity:  1,
+			},
+		})
+		tc := gfxgo.White
+		if smartArtColorLuminance(fill) >= 0.62 {
+			tc = rgb8Color(0x1F, 0x1F, 0x1F)
+		}
+		midW := (topHalf + botHalf) * 0.9
+		if midW < 24 {
+			midW = math.Max(botHalf*1.4, 24)
+		}
+		title, bullets := smartArtNodeTitleAndBullets(nd)
+		smartArtDrawCardText(title, bullets, gfxgo.RectXYWH(cx-midW*0.5, y0+2, midW, layerH-4), tc, fam, math.Min(10.5, layerH*0.36), true, fonts, &out)
+	}
+	return out
+}
+
+// layoutSmartArtList 以带左侧主题色徽章条的纵向圆角卡片列表排版List型SmartArt
+// 入参: nodes 顶级逻辑节点列表, palette 调色板颜色切片, theme 文档主题数据, fonts 字体目录, bounds 目标绘制区域
+// 返回: []SceneElement 排版生成的场景元素切片
+func layoutSmartArtList(nodes []*smartArtDataNode, palette []gfxgo.Color, theme *themeData, fonts *fontCatalog, bounds gfxgo.Rect) []SceneElement {
+	n := len(nodes)
+	if n == 0 {
+		return nil
+	}
+	pad := math.Min(bounds.Width(), bounds.Height()) * 0.04
+	area := gfxgo.RectXYWH(bounds.Min.X+pad, bounds.Min.Y+pad, bounds.Width()-2*pad, bounds.Height()-2*pad)
+	gap := math.Min(8.0, area.Height()*0.04)
+	rowH := (area.Height() - gap*float64(n-1)) / float64(n)
+	badgeW := math.Min(area.Width()*0.18, math.Max(28.0, rowH*0.9))
+	fam := theme.resolveThemeFont("+mn-lt", "latin")
+	if fam == "" {
+		fam = "Calibri"
+	}
+	var out []SceneElement
+	for i, nd := range nodes {
+		y := area.Min.Y + float64(i)*(rowH+gap)
+		fill := palette[i%len(palette)]
+		tintBg := applyDMLColorMods(fill, []dmlColorMod{{Kind: dmlModTint, Value: 0.16}})
+		cardRect := gfxgo.RectXYWH(area.Min.X, y, area.Width(), rowH)
+		out = append(out, SceneElement{
+			Kind: SceneElementPath,
+			Path: &ScenePath{
+				Path:     smartArtRoundRectPath(cardRect, math.Min(6.0, rowH*0.2)),
+				Fill:     SolidScenePaint(tintBg),
+				FillRule: gfxgo.FillNonZero,
+				Stroke:   &SceneStroke{Paint: SolidScenePaint(fill), Width: 0.75, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8},
+				Matrix:   gfxgo.Identity(),
+				Opacity:  1,
+			},
+		})
+		badgeRect := gfxgo.RectXYWH(area.Min.X, y, badgeW, rowH)
+		out = append(out, SceneElement{
+			Kind: SceneElementPath,
+			Path: &ScenePath{
+				Path:     smartArtRoundRectPath(badgeRect, math.Min(6.0, rowH*0.2)),
+				Fill:     SolidScenePaint(fill),
+				FillRule: gfxgo.FillNonZero,
+				Matrix:   gfxgo.Identity(),
+				Opacity:  1,
+			},
+		})
+		badgeTC := gfxgo.White
+		if smartArtColorLuminance(fill) >= 0.62 {
+			badgeTC = rgb8Color(0x1F, 0x1F, 0x1F)
+		}
+		smartArtDrawCardText(strconv.Itoa(i+1), nil, badgeRect, badgeTC, fam, math.Min(12.0, rowH*0.42), true, fonts, &out)
+		title, bullets := smartArtNodeTitleAndBullets(nd)
+		textRect := gfxgo.RectXYWH(area.Min.X+badgeW+8, y+4, area.Width()-badgeW-14, rowH-8)
+		smartArtDrawCardText(title, bullets, textRect, rgb8Color(0x1F, 0x1F, 0x1F), fam, math.Min(10.5, rowH*0.32), false, fonts, &out)
+	}
+	return out
+}
+
+// smartArtDrawCardText 在指定卡片矩形内绘制自适应字号与折行的标题和子要点文本
+// 入参: title 卡片主标题文本, details 子要点文本列表, rect 目标排版矩形, textColor 文字颜色, fontFamily 字体族名, baseSize 基准字号, alignCenter 是否居中对齐, fonts 字体目录, out 场景元素输出切片指针
+func smartArtDrawCardText(title string, details []string, rect gfxgo.Rect, textColor gfxgo.Color, fontFamily string, baseSize float64, alignCenter bool, fonts *fontCatalog, out *[]SceneElement) {
+	if rect.Width() <= 4 || rect.Height() <= 4 {
+		return
+	}
+	if baseSize < 6.5 {
+		baseSize = 6.5
+	}
+	var allParas []smartArtTextPara
+	align := "l"
+	if alignCenter {
+		align = "ctr"
+	}
+	if strings.TrimSpace(title) != "" {
+		allParas = append(allParas, smartArtTextPara{
+			align: align,
+			runs:  []smartArtTextRun{{text: strings.TrimSpace(title), fontSize: baseSize, fontFamily: fontFamily, bold: true}},
+		})
+	}
+	subSize := math.Max(6.0, baseSize*0.84)
+	for _, d := range details {
+		if strings.TrimSpace(d) == "" {
+			continue
+		}
+		allParas = append(allParas, smartArtTextPara{
+			align: align,
+			runs:  []smartArtTextRun{{text: "• " + strings.TrimSpace(d), fontSize: subSize, fontFamily: fontFamily}},
+		})
+	}
+	if len(allParas) == 0 {
+		return
+	}
+	tb := &smartArtTextBody{
+		lIns:   0,
+		tIns:   0,
+		rIns:   0,
+		bIns:   0,
+		anchor: "ctr",
+		wrap:   true,
+		paras:  allParas,
+	}
+	st := smartArtStyleRef{fontColor: dmlColorSpec{Kind: dmlColorSRGB, RGB: textColor}}
+	xf := dmlTransform{X: rect.Min.X, Y: rect.Min.Y, W: rect.Width(), H: rect.Height()}
+	renderSmartArtTextBody(tb, xf, gfxgo.Identity(), st, false, nil, nil, fonts, out)
+}
+
+// smartArtDrawArrow 绘制从from指向to的矢量线段与实心三角形箭头
+// 入参: from 起点坐标, to 终点坐标, color 箭头颜色, width 线段宽度, out 场景元素输出切片指针
+func smartArtDrawArrow(from, to gfxgo.Point, color gfxgo.Color, width float64, out *[]SceneElement) {
+	dx := to.X - from.X
+	dy := to.Y - from.Y
+	dist := math.Hypot(dx, dy)
+	if dist <= 1e-4 {
+		return
+	}
+	ux, uy := dx/dist, dy/dist
+	headLen := math.Min(dist*0.55, math.Max(5.0, width*3.5))
+	headW := headLen * 0.5
+	var linePB gfxgo.PathBuilder
+	linePB.MoveTo(from)
+	linePB.LineTo(gfxgo.Pt(to.X-ux*headLen*0.7, to.Y-uy*headLen*0.7))
+	*out = append(*out, SceneElement{
+		Kind: SceneElementPath,
+		Path: &ScenePath{
+			Path:    linePB.Build(),
+			Stroke:  &SceneStroke{Paint: SolidScenePaint(color), Width: width, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8},
+			Matrix:  gfxgo.Identity(),
+			Opacity: 1,
+		},
+	})
+	baseX, baseY := to.X-ux*headLen, to.Y-uy*headLen
+	nx, ny := -uy*headW, ux*headW
+	var headPB gfxgo.PathBuilder
+	headPB.MoveTo(to)
+	headPB.LineTo(gfxgo.Pt(baseX+nx, baseY+ny))
+	headPB.LineTo(gfxgo.Pt(baseX-nx, baseY-ny))
+	headPB.Close()
+	*out = append(*out, SceneElement{
+		Kind: SceneElementPath,
+		Path: &ScenePath{
+			Path:     headPB.Build(),
+			Fill:     SolidScenePaint(color),
+			FillRule: gfxgo.FillNonZero,
+			Matrix:   gfxgo.Identity(),
+			Opacity:  1,
+		},
+	})
+}
+
+// smartArtRoundRectPath 构建绝对坐标矩形的圆角闭合矢量路径
+// 入参: r 目标矩形区域, rad 圆角半径
+// 返回: gfxgo.Path 构建的圆角矩形路径
+func smartArtRoundRectPath(r gfxgo.Rect, rad float64) gfxgo.Path {
+	w, h := r.Width(), r.Height()
+	if w <= 0 || h <= 0 {
+		return gfxgo.Path{}
+	}
+	maxR := math.Min(w, h) * 0.5
+	if rad > maxR {
+		rad = maxR
+	}
+	if rad < 0 {
+		rad = 0
+	}
+	var pb gfxgo.PathBuilder
+	buildCornerRectPath(&pb, w, h, rad, rad, rad, rad, false, false, false, false)
+	return pb.Build().Transform(gfxgo.Translate(r.Min.X, r.Min.Y))
+}
+
+// smartArtNodeTitleAndBullets 提取SmartArt节点的标题与子节点要点文本列表
+// 入参: n 逻辑数据节点指针
+// 返回: string 节点标题文本, []string 子节点要点文本列表
+func smartArtNodeTitleAndBullets(n *smartArtDataNode) (string, []string) {
+	if n == nil {
+		return "", nil
+	}
+	title := strings.TrimSpace(n.text)
+	var bullets []string
+	for _, ch := range n.children {
+		if t := strings.TrimSpace(ch.text); t != "" {
+			bullets = append(bullets, t)
+		}
+	}
+	return title, bullets
+}
+
+// smartArtLeafCount 递归统计树节点占据的水平叶子宽度单位数
+// 入参: n 逻辑数据节点指针
+// 返回: int 叶子宽度单位数，最小为1
+func smartArtLeafCount(n *smartArtDataNode) int {
+	if n == nil || len(n.children) == 0 {
+		return 1
+	}
+	sum := 0
+	for _, ch := range n.children {
+		sum += smartArtLeafCount(ch)
+	}
+	if sum < 1 {
+		return 1
+	}
+	return sum
+}

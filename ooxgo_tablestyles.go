@@ -1,0 +1,1654 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ooxgo
+
+import (
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/xiaoqidun/gfxgo"
+)
+
+// PowerPoint内置标准表格样式族枚举
+const (
+	pptTblKindNoGrid pptBuiltinTableKind = iota
+	pptTblKindTableGrid
+	pptTblKindThemed1
+	pptTblKindThemed2
+	pptTblKindLight1
+	pptTblKindLight2
+	pptTblKindLight3
+	pptTblKindMedium1
+	pptTblKindMedium2
+	pptTblKindMedium3
+	pptTblKindMedium4
+	pptTblKindDark1
+	pptTblKindDark2
+)
+
+// PowerPoint完整74种标准内置表格样式GUID映射表及缓存
+var (
+	pptBuiltinTableStyleSpecs = map[string]pptBuiltinTableStyleSpec{
+		"{2D5ABB26-0587-4C30-8999-92F81FD0307C}": {ID: "{2D5ABB26-0587-4C30-8999-92F81FD0307C}", Name: "No Style, No Grid", Kind: pptTblKindNoGrid},
+		"{5940675A-B579-460E-94D1-54222C63F5DA}": {ID: "{5940675A-B579-460E-94D1-54222C63F5DA}", Name: "No Style, Table Grid", Kind: pptTblKindTableGrid, Accent: "tx1"},
+		"{3C2FFA5D-87B4-456A-9821-1D502468CF0F}": {ID: "{3C2FFA5D-87B4-456A-9821-1D502468CF0F}", Name: "Themed Style 1 - Accent 1", Kind: pptTblKindThemed1, Accent: "accent1"},
+		"{284E427A-3D55-4303-BF80-6455036E1DE7}": {ID: "{284E427A-3D55-4303-BF80-6455036E1DE7}", Name: "Themed Style 1 - Accent 2", Kind: pptTblKindThemed1, Accent: "accent2"},
+		"{69C7853C-536D-4A76-A0AE-DD22124D55A5}": {ID: "{69C7853C-536D-4A76-A0AE-DD22124D55A5}", Name: "Themed Style 1 - Accent 3", Kind: pptTblKindThemed1, Accent: "accent3"},
+		"{775DCB02-9BB8-47FD-8907-85C794F793BA}": {ID: "{775DCB02-9BB8-47FD-8907-85C794F793BA}", Name: "Themed Style 1 - Accent 4", Kind: pptTblKindThemed1, Accent: "accent4"},
+		"{35758FB7-9AC5-4552-8A53-C91805E547FA}": {ID: "{35758FB7-9AC5-4552-8A53-C91805E547FA}", Name: "Themed Style 1 - Accent 5", Kind: pptTblKindThemed1, Accent: "accent5"},
+		"{08FB837D-C827-4EFA-A057-4D05807E0F7C}": {ID: "{08FB837D-C827-4EFA-A057-4D05807E0F7C}", Name: "Themed Style 1 - Accent 6", Kind: pptTblKindThemed1, Accent: "accent6"},
+		"{D113A9D2-9D6B-4929-AA2D-F23B5EE8CBE7}": {ID: "{D113A9D2-9D6B-4929-AA2D-F23B5EE8CBE7}", Name: "Themed Style 2 - Accent 1", Kind: pptTblKindThemed2, Accent: "accent1"},
+		"{18603FDC-E32A-4AB5-989C-0864C3EAD2B8}": {ID: "{18603FDC-E32A-4AB5-989C-0864C3EAD2B8}", Name: "Themed Style 2 - Accent 2", Kind: pptTblKindThemed2, Accent: "accent2"},
+		"{306799F8-075E-4A3A-A7F6-7FBC6576F1A4}": {ID: "{306799F8-075E-4A3A-A7F6-7FBC6576F1A4}", Name: "Themed Style 2 - Accent 3", Kind: pptTblKindThemed2, Accent: "accent3"},
+		"{E269D01E-BC32-4049-B463-5C60D7B0CCD2}": {ID: "{E269D01E-BC32-4049-B463-5C60D7B0CCD2}", Name: "Themed Style 2 - Accent 4", Kind: pptTblKindThemed2, Accent: "accent4"},
+		"{327F97BB-C833-4FB7-BDE5-3F7075034690}": {ID: "{327F97BB-C833-4FB7-BDE5-3F7075034690}", Name: "Themed Style 2 - Accent 5", Kind: pptTblKindThemed2, Accent: "accent5"},
+		"{638B1855-1B75-4FBE-930C-398BA8C253C6}": {ID: "{638B1855-1B75-4FBE-930C-398BA8C253C6}", Name: "Themed Style 2 - Accent 6", Kind: pptTblKindThemed2, Accent: "accent6"},
+		"{9D7B26C5-4107-4FEC-AEDC-1716B250A1EF}": {ID: "{9D7B26C5-4107-4FEC-AEDC-1716B250A1EF}", Name: "Light Style 1", Kind: pptTblKindLight1, Accent: "tx1"},
+		"{3B4B98B0-60AC-42C2-AFA5-B58CD77FA1E5}": {ID: "{3B4B98B0-60AC-42C2-AFA5-B58CD77FA1E5}", Name: "Light Style 1 - Accent 1", Kind: pptTblKindLight1, Accent: "accent1"},
+		"{0E3FDE45-AF77-4B5C-9715-49D594BDF05E}": {ID: "{0E3FDE45-AF77-4B5C-9715-49D594BDF05E}", Name: "Light Style 1 - Accent 2", Kind: pptTblKindLight1, Accent: "accent2"},
+		"{C083E6E3-FA7D-4D7B-A595-EF9225AFEA82}": {ID: "{C083E6E3-FA7D-4D7B-A595-EF9225AFEA82}", Name: "Light Style 1 - Accent 3", Kind: pptTblKindLight1, Accent: "accent3"},
+		"{D27102A9-8310-4765-A935-A1911B00CA55}": {ID: "{D27102A9-8310-4765-A935-A1911B00CA55}", Name: "Light Style 1 - Accent 4", Kind: pptTblKindLight1, Accent: "accent4"},
+		"{5FD0F851-EC5A-4D38-B0AD-8093EC10F338}": {ID: "{5FD0F851-EC5A-4D38-B0AD-8093EC10F338}", Name: "Light Style 1 - Accent 5", Kind: pptTblKindLight1, Accent: "accent5"},
+		"{68D230F3-CF80-4859-8CE7-A43EE81993B5}": {ID: "{68D230F3-CF80-4859-8CE7-A43EE81993B5}", Name: "Light Style 1 - Accent 6", Kind: pptTblKindLight1, Accent: "accent6"},
+		"{7E9639D4-E3E2-4D34-9284-5A2195B3D0D7}": {ID: "{7E9639D4-E3E2-4D34-9284-5A2195B3D0D7}", Name: "Light Style 2", Kind: pptTblKindLight2, Accent: "tx1"},
+		"{69012ECD-51FC-41F1-AA8D-1B2483CD663E}": {ID: "{69012ECD-51FC-41F1-AA8D-1B2483CD663E}", Name: "Light Style 2 - Accent 1", Kind: pptTblKindLight2, Accent: "accent1"},
+		"{72833802-FEF1-4C79-8D5D-14CF1EAF98D9}": {ID: "{72833802-FEF1-4C79-8D5D-14CF1EAF98D9}", Name: "Light Style 2 - Accent 2", Kind: pptTblKindLight2, Accent: "accent2"},
+		"{F2DE63D5-997A-4646-A377-4702673A728D}": {ID: "{F2DE63D5-997A-4646-A377-4702673A728D}", Name: "Light Style 2 - Accent 3", Kind: pptTblKindLight2, Accent: "accent3"},
+		"{17292A2E-F333-43FB-9621-5CBBE7FDCDCB}": {ID: "{17292A2E-F333-43FB-9621-5CBBE7FDCDCB}", Name: "Light Style 2 - Accent 4", Kind: pptTblKindLight2, Accent: "accent4"},
+		"{5A111915-BE36-4E01-A7E5-04B1672EAD32}": {ID: "{5A111915-BE36-4E01-A7E5-04B1672EAD32}", Name: "Light Style 2 - Accent 5", Kind: pptTblKindLight2, Accent: "accent5"},
+		"{912C8C85-51F0-491E-9774-3900AFEF0FD7}": {ID: "{912C8C85-51F0-491E-9774-3900AFEF0FD7}", Name: "Light Style 2 - Accent 6", Kind: pptTblKindLight2, Accent: "accent6"},
+		"{616DA210-FB5B-4158-B5E0-FEB733F419BA}": {ID: "{616DA210-FB5B-4158-B5E0-FEB733F419BA}", Name: "Light Style 3", Kind: pptTblKindLight3, Accent: "tx1"},
+		"{BC89EF96-8CEA-46FF-86C4-4CE0E7609802}": {ID: "{BC89EF96-8CEA-46FF-86C4-4CE0E7609802}", Name: "Light Style 3 - Accent 1", Kind: pptTblKindLight3, Accent: "accent1"},
+		"{5DA37D80-6434-44D0-A028-1B22A696006F}": {ID: "{5DA37D80-6434-44D0-A028-1B22A696006F}", Name: "Light Style 3 - Accent 2", Kind: pptTblKindLight3, Accent: "accent2"},
+		"{8799B23B-EC83-4686-B30A-512413B5E67A}": {ID: "{8799B23B-EC83-4686-B30A-512413B5E67A}", Name: "Light Style 3 - Accent 3", Kind: pptTblKindLight3, Accent: "accent3"},
+		"{ED083AE6-46FA-4A59-8FB0-9F97EB10719F}": {ID: "{ED083AE6-46FA-4A59-8FB0-9F97EB10719F}", Name: "Light Style 3 - Accent 4", Kind: pptTblKindLight3, Accent: "accent4"},
+		"{BDBED569-4797-4DF1-A0F4-6AAB3CD982D8}": {ID: "{BDBED569-4797-4DF1-A0F4-6AAB3CD982D8}", Name: "Light Style 3 - Accent 5", Kind: pptTblKindLight3, Accent: "accent5"},
+		"{E8B1032C-EA38-4F05-BA0D-38AFFFC7BED3}": {ID: "{E8B1032C-EA38-4F05-BA0D-38AFFFC7BED3}", Name: "Light Style 3 - Accent 6", Kind: pptTblKindLight3, Accent: "accent6"},
+		"{793D81CF-94F2-401A-BA57-92F5A7B2D0C5}": {ID: "{793D81CF-94F2-401A-BA57-92F5A7B2D0C5}", Name: "Medium Style 1", Kind: pptTblKindMedium1, Accent: "tx1"},
+		"{B301B821-A1FF-4177-AEE7-76D212191A09}": {ID: "{B301B821-A1FF-4177-AEE7-76D212191A09}", Name: "Medium Style 1 - Accent 1", Kind: pptTblKindMedium1, Accent: "accent1"},
+		"{9DCAF9ED-07DC-4A11-8D7F-57B35C25682E}": {ID: "{9DCAF9ED-07DC-4A11-8D7F-57B35C25682E}", Name: "Medium Style 1 - Accent 2", Kind: pptTblKindMedium1, Accent: "accent2"},
+		"{1FECB4D8-DB02-4DC6-A0A2-4F2EBAE1DC90}": {ID: "{1FECB4D8-DB02-4DC6-A0A2-4F2EBAE1DC90}", Name: "Medium Style 1 - Accent 3", Kind: pptTblKindMedium1, Accent: "accent3"},
+		"{1E171933-4619-4E11-9A3F-F7608DF75F80}": {ID: "{1E171933-4619-4E11-9A3F-F7608DF75F80}", Name: "Medium Style 1 - Accent 4", Kind: pptTblKindMedium1, Accent: "accent4"},
+		"{FABFCF23-3B69-468F-B69F-88F6DE6A72F2}": {ID: "{FABFCF23-3B69-468F-B69F-88F6DE6A72F2}", Name: "Medium Style 1 - Accent 5", Kind: pptTblKindMedium1, Accent: "accent5"},
+		"{10A1B5D5-9B99-4C35-A422-299274C87663}": {ID: "{10A1B5D5-9B99-4C35-A422-299274C87663}", Name: "Medium Style 1 - Accent 6", Kind: pptTblKindMedium1, Accent: "accent6"},
+		"{073A0DAA-6AF3-43AB-8588-CEC1D06C72B9}": {ID: "{073A0DAA-6AF3-43AB-8588-CEC1D06C72B9}", Name: "Medium Style 2", Kind: pptTblKindMedium2, Accent: "tx1"},
+		"{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}": {ID: "{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}", Name: "Medium Style 2 - Accent 1", Kind: pptTblKindMedium2, Accent: "accent1"},
+		"{21E4AEA4-8DFA-4A89-87EB-49C32662AFE0}": {ID: "{21E4AEA4-8DFA-4A89-87EB-49C32662AFE0}", Name: "Medium Style 2 - Accent 2", Kind: pptTblKindMedium2, Accent: "accent2"},
+		"{F5AB1C69-6EDB-4FF4-983F-18BD219EF322}": {ID: "{F5AB1C69-6EDB-4FF4-983F-18BD219EF322}", Name: "Medium Style 2 - Accent 3", Kind: pptTblKindMedium2, Accent: "accent3"},
+		"{00A15C55-8517-42AA-B614-E9B94910E393}": {ID: "{00A15C55-8517-42AA-B614-E9B94910E393}", Name: "Medium Style 2 - Accent 4", Kind: pptTblKindMedium2, Accent: "accent4"},
+		"{7DF18680-E054-41AD-8BC1-D1AEF772440D}": {ID: "{7DF18680-E054-41AD-8BC1-D1AEF772440D}", Name: "Medium Style 2 - Accent 5", Kind: pptTblKindMedium2, Accent: "accent5"},
+		"{93296810-A885-4BE3-A3E7-6D5BEEA58F35}": {ID: "{93296810-A885-4BE3-A3E7-6D5BEEA58F35}", Name: "Medium Style 2 - Accent 6", Kind: pptTblKindMedium2, Accent: "accent6"},
+		"{8EC20E35-A176-4012-BC5E-935CFFF8708E}": {ID: "{8EC20E35-A176-4012-BC5E-935CFFF8708E}", Name: "Medium Style 3", Kind: pptTblKindMedium3, Accent: "tx1"},
+		"{6E25E649-3F16-4E02-A733-19D2CDBF48F0}": {ID: "{6E25E649-3F16-4E02-A733-19D2CDBF48F0}", Name: "Medium Style 3 - Accent 1", Kind: pptTblKindMedium3, Accent: "accent1"},
+		"{85BE263C-DBD7-4A20-BB59-AAB30ACAA65A}": {ID: "{85BE263C-DBD7-4A20-BB59-AAB30ACAA65A}", Name: "Medium Style 3 - Accent 2", Kind: pptTblKindMedium3, Accent: "accent2"},
+		"{EB344D84-9AFB-497E-A393-DC336BA19D2E}": {ID: "{EB344D84-9AFB-497E-A393-DC336BA19D2E}", Name: "Medium Style 3 - Accent 3", Kind: pptTblKindMedium3, Accent: "accent3"},
+		"{EB9631B5-78F2-41C9-869B-9F39066F8104}": {ID: "{EB9631B5-78F2-41C9-869B-9F39066F8104}", Name: "Medium Style 3 - Accent 4", Kind: pptTblKindMedium3, Accent: "accent4"},
+		"{74C1A8A3-306A-4EB7-A6B1-4F7E0EB9C5D6}": {ID: "{74C1A8A3-306A-4EB7-A6B1-4F7E0EB9C5D6}", Name: "Medium Style 3 - Accent 5", Kind: pptTblKindMedium3, Accent: "accent5"},
+		"{2A488322-F2BA-4B5B-9748-0D474271808F}": {ID: "{2A488322-F2BA-4B5B-9748-0D474271808F}", Name: "Medium Style 3 - Accent 6", Kind: pptTblKindMedium3, Accent: "accent6"},
+		"{D7AC3CCA-C797-4891-BE02-D94E43425B78}": {ID: "{D7AC3CCA-C797-4891-BE02-D94E43425B78}", Name: "Medium Style 4", Kind: pptTblKindMedium4, Accent: "tx1"},
+		"{69CF1AB2-1976-4502-BF36-3FF5EA218861}": {ID: "{69CF1AB2-1976-4502-BF36-3FF5EA218861}", Name: "Medium Style 4 - Accent 1", Kind: pptTblKindMedium4, Accent: "accent1"},
+		"{8A107856-5554-42FB-B03E-39F5DBC370BA}": {ID: "{8A107856-5554-42FB-B03E-39F5DBC370BA}", Name: "Medium Style 4 - Accent 2", Kind: pptTblKindMedium4, Accent: "accent2"},
+		"{0505E3EF-67EA-436B-97B2-0124C06EBD24}": {ID: "{0505E3EF-67EA-436B-97B2-0124C06EBD24}", Name: "Medium Style 4 - Accent 3", Kind: pptTblKindMedium4, Accent: "accent3"},
+		"{C4B1156A-380E-4F78-BDF5-A606A8083BF9}": {ID: "{C4B1156A-380E-4F78-BDF5-A606A8083BF9}", Name: "Medium Style 4 - Accent 4", Kind: pptTblKindMedium4, Accent: "accent4"},
+		"{22838BEF-8BB2-4498-84A7-C5851F593DF1}": {ID: "{22838BEF-8BB2-4498-84A7-C5851F593DF1}", Name: "Medium Style 4 - Accent 5", Kind: pptTblKindMedium4, Accent: "accent5"},
+		"{16D9F66E-5EB9-4882-86FB-DCBF35E3C3E4}": {ID: "{16D9F66E-5EB9-4882-86FB-DCBF35E3C3E4}", Name: "Medium Style 4 - Accent 6", Kind: pptTblKindMedium4, Accent: "accent6"},
+		"{E8034E78-7F5D-4C2E-B375-FC64B27BC917}": {ID: "{E8034E78-7F5D-4C2E-B375-FC64B27BC917}", Name: "Dark Style 1", Kind: pptTblKindDark1, Accent: "tx1"},
+		"{125E5076-3810-47DD-B79F-674D7AD40C01}": {ID: "{125E5076-3810-47DD-B79F-674D7AD40C01}", Name: "Dark Style 1 - Accent 1", Kind: pptTblKindDark1, Accent: "accent1"},
+		"{37CE84F3-28C3-443E-9E96-99CF82512B78}": {ID: "{37CE84F3-28C3-443E-9E96-99CF82512B78}", Name: "Dark Style 1 - Accent 2", Kind: pptTblKindDark1, Accent: "accent2"},
+		"{D03447BB-5D67-496B-8E87-E561075AD55C}": {ID: "{D03447BB-5D67-496B-8E87-E561075AD55C}", Name: "Dark Style 1 - Accent 3", Kind: pptTblKindDark1, Accent: "accent3"},
+		"{E929F9F4-4A8F-4326-A1B4-22849713DDAB}": {ID: "{E929F9F4-4A8F-4326-A1B4-22849713DDAB}", Name: "Dark Style 1 - Accent 4", Kind: pptTblKindDark1, Accent: "accent4"},
+		"{8FD4443E-F989-4FC4-A0C8-D5A2AF1F390B}": {ID: "{8FD4443E-F989-4FC4-A0C8-D5A2AF1F390B}", Name: "Dark Style 1 - Accent 5", Kind: pptTblKindDark1, Accent: "accent5"},
+		"{AF606853-7671-496A-8E4F-DF71F8EC918B}": {ID: "{AF606853-7671-496A-8E4F-DF71F8EC918B}", Name: "Dark Style 1 - Accent 6", Kind: pptTblKindDark1, Accent: "accent6"},
+		"{5202B0CA-FC54-4496-8BCA-5EF66A818D29}": {ID: "{5202B0CA-FC54-4496-8BCA-5EF66A818D29}", Name: "Dark Style 2", Kind: pptTblKindDark2, Accent: "tx1", Accent2: "dk2"},
+		"{0660B408-B3CF-4A94-85FC-2B1E0A45F4A2}": {ID: "{0660B408-B3CF-4A94-85FC-2B1E0A45F4A2}", Name: "Dark Style 2 - Accent 1/Accent 2", Kind: pptTblKindDark2, Accent: "accent1", Accent2: "accent2"},
+		"{91EBBBCC-DAD2-459C-BE2E-F6DE35CF9A28}": {ID: "{91EBBBCC-DAD2-459C-BE2E-F6DE35CF9A28}", Name: "Dark Style 2 - Accent 3/Accent 4", Kind: pptTblKindDark2, Accent: "accent3", Accent2: "accent4"},
+		"{46F890A9-2807-4EBB-B81D-B2AA78EC7F39}": {ID: "{46F890A9-2807-4EBB-B81D-B2AA78EC7F39}", Name: "Dark Style 2 - Accent 5/Accent 6", Kind: pptTblKindDark2, Accent: "accent5", Accent2: "accent6"},
+	}
+	pptBuiltinTableStyleOnce  sync.Once
+	pptBuiltinTableStyleCache map[string]*pptTableStyle
+	xlsxTableAccentOrder      = [7]string{"dk1", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6"}
+)
+
+// pptBuiltinTableKind 表示PowerPoint内置表格样式所属视觉家族
+type pptBuiltinTableKind uint8
+
+// pptBuiltinTableStyleSpec 描述单个PowerPoint内置标准表格样式的元数据与主题色槽位
+type pptBuiltinTableStyleSpec struct {
+	ID      string
+	Name    string
+	Kind    pptBuiltinTableKind
+	Accent  string
+	Accent2 string
+}
+
+// pptTablePartStyle 表示PowerPoint表格单个分区的填充、边框与文字样式
+type pptTablePartStyle struct {
+	Fill         dmlFill
+	Left         dmlStroke
+	Right        dmlStroke
+	Top          dmlStroke
+	Bottom       dmlStroke
+	InsideH      dmlStroke
+	InsideV      dmlStroke
+	HasTextColor bool
+	TextColor    dmlColorSpec
+	HasBold      bool
+	Bold         bool
+	HasItalic    bool
+	Italic       bool
+	FontRef      string
+}
+
+// pptTableStyle 表示PowerPoint完整表格样式及全部13个分区覆盖定义
+type pptTableStyle struct {
+	ID       string
+	Name     string
+	TblBg    dmlFill
+	WholeTbl *pptTablePartStyle
+	Band1H   *pptTablePartStyle
+	Band2H   *pptTablePartStyle
+	Band1V   *pptTablePartStyle
+	Band2V   *pptTablePartStyle
+	FirstRow *pptTablePartStyle
+	LastRow  *pptTablePartStyle
+	FirstCol *pptTablePartStyle
+	LastCol  *pptTablePartStyle
+	NWCell   *pptTablePartStyle
+	NECell   *pptTablePartStyle
+	SWCell   *pptTablePartStyle
+	SECell   *pptTablePartStyle
+}
+
+// pptTableCellResolvedStyle 表示表格单个单元格合并全部生效分区后的最终视觉样式
+type pptTableCellResolvedStyle struct {
+	HasFill      bool
+	Fill         ScenePaint
+	Borders      [4]*SceneStroke
+	HasTextColor bool
+	TextColor    gfxgo.Color
+	HasBold      bool
+	Bold         bool
+	HasItalic    bool
+	Italic       bool
+}
+
+// xlsxBuiltinTableStyle 表示Excel超级表内置样式在指定主题下求值后的完整视觉配置
+type xlsxBuiltinTableStyle struct {
+	Name                  string
+	HasHeaderFill         bool
+	HeaderFill            gfxgo.Color
+	HeaderText            gfxgo.Color
+	HeaderBold            bool
+	HasWholeFill          bool
+	WholeFill             gfxgo.Color
+	WholeText             gfxgo.Color
+	HasStripeRowFill      bool
+	StripeRowFill         gfxgo.Color
+	HasStripeRow2Fill     bool
+	StripeRow2Fill        gfxgo.Color
+	HasStripeColFill      bool
+	StripeColFill         gfxgo.Color
+	HasFirstColFill       bool
+	FirstColFill          gfxgo.Color
+	FirstColText          gfxgo.Color
+	FirstColBold          bool
+	HasLastColFill        bool
+	LastColFill           gfxgo.Color
+	LastColText           gfxgo.Color
+	LastColBold           bool
+	HasTotalFill          bool
+	TotalFill             gfxgo.Color
+	TotalText             gfxgo.Color
+	TotalBold             bool
+	HasOuterBorder        bool
+	OuterBorder           gfxgo.Color
+	OuterWidth            float64
+	HasInnerHBorder       bool
+	InnerHBorder          gfxgo.Color
+	InnerHWidth           float64
+	HasInnerVBorder       bool
+	InnerVBorder          gfxgo.Color
+	InnerVWidth           float64
+	HasHeaderBottomBorder bool
+	HeaderBottomBorder    gfxgo.Color
+	HeaderBottomWidth     float64
+	HasTotalTopBorder     bool
+	TotalTopBorder        gfxgo.Color
+	TotalTopWidth         float64
+	TotalBottomDouble     bool
+	TotalBottomBorder     gfxgo.Color
+}
+
+// normalizeTableStyleGUID 将表格样式GUID规范化为带花括号的大写形式
+// 入参: id 原始表格样式GUID字符串
+// 返回: string 规范化后的大写GUID，空输入返回空串
+func normalizeTableStyleGUID(id string) string {
+	s := strings.ToUpper(strings.TrimSpace(id))
+	if s == "" {
+		return ""
+	}
+	if s[0] != '{' {
+		s = "{" + s
+	}
+	if s[len(s)-1] != '}' {
+		s = s + "}"
+	}
+	return s
+}
+
+// parsePPTTableStyles 解析ppt/tableStyles.xml为按规范化GUID索引的表格样式映射表
+// 入参: data tableStyles.xml原始字节
+// 返回: map[string]*pptTableStyle 按规范化GUID索引的表格样式表
+func parsePPTTableStyles(data []byte) map[string]*pptTableStyle {
+	out := make(map[string]*pptTableStyle)
+	if len(data) == 0 {
+		return out
+	}
+	sc := newXMLScanner(data)
+	for sc.next() {
+		if sc.kind == xmlStart && sc.isLocal("tblStyle") {
+			ts := scanPPTTableStyle(sc)
+			if ts != nil && ts.ID != "" {
+				out[ts.ID] = ts
+			}
+		}
+	}
+	return out
+}
+
+// scanPPTTableStyle 从<a:tblStyle>开始事件扫描单个完整PowerPoint表格样式定义
+// 入参: sc 处于tblStyle起始标签的XML扫描器
+// 返回: *pptTableStyle 解析得到的PowerPoint表格样式
+func scanPPTTableStyle(sc *xmlScanner) *pptTableStyle {
+	ts := &pptTableStyle{
+		ID:   normalizeTableStyleGUID(sc.attrValue("styleId")),
+		Name: sc.attrValue("styleName"),
+	}
+	if sc.kind != xmlStart {
+		return ts
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "tblBg":
+					ts.TblBg = scanPPTTableBg(sc)
+					continue
+				case "wholeTbl":
+					ts.WholeTbl = scanPPTTablePartStyle(sc)
+					continue
+				case "band1H":
+					ts.Band1H = scanPPTTablePartStyle(sc)
+					continue
+				case "band2H":
+					ts.Band2H = scanPPTTablePartStyle(sc)
+					continue
+				case "band1V":
+					ts.Band1V = scanPPTTablePartStyle(sc)
+					continue
+				case "band2V":
+					ts.Band2V = scanPPTTablePartStyle(sc)
+					continue
+				case "firstRow":
+					ts.FirstRow = scanPPTTablePartStyle(sc)
+					continue
+				case "lastRow":
+					ts.LastRow = scanPPTTablePartStyle(sc)
+					continue
+				case "firstCol":
+					ts.FirstCol = scanPPTTablePartStyle(sc)
+					continue
+				case "lastCol":
+					ts.LastCol = scanPPTTablePartStyle(sc)
+					continue
+				case "nwCell":
+					ts.NWCell = scanPPTTablePartStyle(sc)
+					continue
+				case "neCell":
+					ts.NECell = scanPPTTablePartStyle(sc)
+					continue
+				case "swCell":
+					ts.SWCell = scanPPTTablePartStyle(sc)
+					continue
+				case "seCell":
+					ts.SECell = scanPPTTablePartStyle(sc)
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return ts
+}
+
+// scanPPTTableBg 扫描<a:tblBg>表格整体背景填充
+// 入参: sc 处于tblBg起始标签的XML扫描器
+// 返回: dmlFill 表格整体背景填充样式
+func scanPPTTableBg(sc *xmlScanner) dmlFill {
+	var fill dmlFill
+	if sc.kind != xmlStart {
+		return fill
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				if sc.isLocal("fillRef") {
+					fill = scanPPTTableFillRef(sc)
+					continue
+				}
+				if isDMLFillTag(sc.local) {
+					fill = scanDMLFill(sc)
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return fill
+}
+
+// scanPPTTablePartStyle 扫描单个表格分区的<a:tcTxStyle>与<a:tcStyle>样式定义
+// 入参: sc 处于表格分区起始标签的XML扫描器
+// 返回: *pptTablePartStyle 表格分区样式定义
+func scanPPTTablePartStyle(sc *xmlScanner) *pptTablePartStyle {
+	ps := &pptTablePartStyle{}
+	if sc.kind != xmlStart {
+		return ps
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "tcTxStyle":
+					scanPPTTableCellTextStyle(sc, ps)
+					continue
+				case "tcStyle":
+					scanPPTTableCellStyle(sc, ps)
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return ps
+}
+
+// scanPPTTableCellTextStyle 扫描<a:tcTxStyle>内的粗斜体、字体引用与文字颜色
+// 入参: sc 处于tcTxStyle事件的XML扫描器, ps 目标表格分区样式
+func scanPPTTableCellTextStyle(sc *xmlScanner, ps *pptTablePartStyle) {
+	if b, ok := sc.attrString("b"); ok {
+		if b == "on" || b == "1" || strings.EqualFold(b, "true") {
+			ps.HasBold = true
+			ps.Bold = true
+		} else if b == "off" || b == "0" || strings.EqualFold(b, "false") {
+			ps.HasBold = true
+			ps.Bold = false
+		}
+	}
+	if it, ok := sc.attrString("i"); ok {
+		if it == "on" || it == "1" || strings.EqualFold(it, "true") {
+			ps.HasItalic = true
+			ps.Italic = true
+		} else if it == "off" || it == "0" || strings.EqualFold(it, "false") {
+			ps.HasItalic = true
+			ps.Italic = false
+		}
+	}
+	if sc.kind != xmlStart {
+		return
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				if sc.isLocal("fontRef") {
+					ps.FontRef = sc.attrValue("idx")
+					if sc.kind == xmlStart {
+						c := scanChildDMLColor(sc)
+						if c.Kind != dmlColorNone && !ps.HasTextColor {
+							ps.HasTextColor = true
+							ps.TextColor = c
+						}
+						continue
+					}
+				} else if isDMLColorTag(sc.local) {
+					c := scanDMLColorElement(sc)
+					if c.Kind != dmlColorNone {
+						ps.HasTextColor = true
+						ps.TextColor = c
+					}
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+}
+
+// scanPPTTableCellStyle 扫描<a:tcStyle>内的边框集合与填充定义
+// 入参: sc 处于tcStyle起始标签的XML扫描器, ps 目标表格分区样式
+func scanPPTTableCellStyle(sc *xmlScanner, ps *pptTablePartStyle) {
+	if sc.kind != xmlStart {
+		return
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "tcBdr":
+					scanPPTTableBorders(sc, ps)
+					continue
+				case "fill":
+					ps.Fill = scanPPTTableFillContainer(sc)
+					continue
+				case "fillRef":
+					ps.Fill = scanPPTTableFillRef(sc)
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+}
+
+// scanPPTTableBorders 扫描<a:tcBdr>内的四边与内外网格边框描边样式
+// 入参: sc 处于tcBdr起始标签的XML扫描器, ps 目标表格分区样式
+func scanPPTTableBorders(sc *xmlScanner, ps *pptTablePartStyle) {
+	if sc.kind != xmlStart {
+		return
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "left":
+					ps.Left = scanPPTTableBorderEdge(sc)
+					continue
+				case "right":
+					ps.Right = scanPPTTableBorderEdge(sc)
+					continue
+				case "top":
+					ps.Top = scanPPTTableBorderEdge(sc)
+					continue
+				case "bottom":
+					ps.Bottom = scanPPTTableBorderEdge(sc)
+					continue
+				case "insideH":
+					ps.InsideH = scanPPTTableBorderEdge(sc)
+					continue
+				case "insideV":
+					ps.InsideV = scanPPTTableBorderEdge(sc)
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+}
+
+// scanPPTTableBorderEdge 扫描单条表格边框容器内的<a:ln>或<a:lnRef>定义
+// 入参: sc 处于边框边容器起始标签的XML扫描器
+// 返回: dmlStroke 单边边框描边样式
+func scanPPTTableBorderEdge(sc *xmlScanner) dmlStroke {
+	var st dmlStroke
+	if sc.kind != xmlStart {
+		return st
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				if sc.isLocal("ln") {
+					st = scanDMLStroke(sc)
+					continue
+				}
+				if sc.isLocal("lnRef") {
+					st = scanPPTTableLineRef(sc)
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return st
+}
+
+// scanPPTTableFillContainer 扫描<a:fill>容器内的DrawingML填充元素
+// 入参: sc 处于fill容器起始标签的XML扫描器
+// 返回: dmlFill 单元格填充样式
+func scanPPTTableFillContainer(sc *xmlScanner) dmlFill {
+	var fill dmlFill
+	if sc.kind != xmlStart {
+		return fill
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 && isDMLFillTag(sc.local) {
+				fill = scanDMLFill(sc)
+				continue
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return fill
+}
+
+// scanPPTTableFillRef 扫描<a:fillRef>主题填充引用并转换为dmlFill
+// 入参: sc 处于fillRef事件的XML扫描器
+// 返回: dmlFill 转换后的填充样式
+func scanPPTTableFillRef(sc *xmlScanner) dmlFill {
+	idx, _ := parseIntBytes(attrOrEmpty(sc, "idx"))
+	var c dmlColorSpec
+	if sc.kind == xmlStart {
+		c = scanChildDMLColor(sc)
+	}
+	if idx == 0 {
+		return dmlFill{Kind: dmlFillNone}
+	}
+	if c.Kind != dmlColorNone {
+		return dmlFill{Kind: dmlFillSolid, Color: c}
+	}
+	return dmlFill{}
+}
+
+// scanPPTTableLineRef 扫描<a:lnRef>主题线条引用并转换为dmlStroke
+// 入参: sc 处于lnRef事件的XML扫描器
+// 返回: dmlStroke 转换后的描边样式
+func scanPPTTableLineRef(sc *xmlScanner) dmlStroke {
+	idx, _ := parseIntBytes(attrOrEmpty(sc, "idx"))
+	var c dmlColorSpec
+	if sc.kind == xmlStart {
+		c = scanChildDMLColor(sc)
+	}
+	if idx == 0 {
+		return dmlStroke{HasLine: true, NoFill: true}
+	}
+	w := 0.75
+	if idx == 2 {
+		w = 1.0
+	} else if idx >= 3 {
+		w = 1.5
+	}
+	if c.Kind != dmlColorNone {
+		return dmlStroke{
+			HasLine:  true,
+			Width:    w,
+			Fill:     dmlFill{Kind: dmlFillSolid, Color: c},
+			Cap:      gfxgo.CapButt,
+			Join:     gfxgo.JoinMiter,
+			MiterLim: 8.0,
+		}
+	}
+	return dmlStroke{}
+}
+
+// ensurePPTBuiltinTableStyles 按需构建并缓存全部74种PowerPoint标准内置表格样式
+// 返回: map[string]*pptTableStyle 内置表格样式映射表
+func ensurePPTBuiltinTableStyles() map[string]*pptTableStyle {
+	pptBuiltinTableStyleOnce.Do(func() {
+		cache := make(map[string]*pptTableStyle, len(pptBuiltinTableStyleSpecs))
+		for id, spec := range pptBuiltinTableStyleSpecs {
+			cache[id] = buildPPTBuiltinTableStyle(spec)
+		}
+		pptBuiltinTableStyleCache = cache
+	})
+	return pptBuiltinTableStyleCache
+}
+
+// lookupPPTTableStyle 优先在文档自定义tableStyles中查找，未命中时回退至74种Office标准内置预设
+// 入参: styleID 表格样式GUID, custom 文档自定义表格样式映射表
+// 返回: *pptTableStyle 匹配的表格样式，未命中时返回nil
+func lookupPPTTableStyle(styleID string, custom map[string]*pptTableStyle) *pptTableStyle {
+	key := normalizeTableStyleGUID(styleID)
+	if key == "" {
+		return nil
+	}
+	if custom != nil {
+		if ts, ok := custom[key]; ok && ts != nil {
+			return ts
+		}
+	}
+	builtins := ensurePPTBuiltinTableStyles()
+	if ts, ok := builtins[key]; ok {
+		return ts
+	}
+	return nil
+}
+
+// resolvePPTTableCellStyle 按ECMA-376分区优先级计算PowerPoint表格指定单元格的最终填充、边框与文字样式
+// 入参: style 表格样式定义, row 单元格0基行索引, col 单元格0基列索引, numRows 表格总行数, numCols 表格总列数, firstRow 是否启用标题行, lastRow 是否启用汇总行, firstCol 是否启用首列强调, lastCol 是否启用末列强调, bandRow 是否启用镶边行, bandCol 是否启用镶边列, theme 文档主题数据, clrMap 颜色槽位映射表
+// 返回: pptTableCellResolvedStyle 合并后的单元格最终视觉样式
+func resolvePPTTableCellStyle(style *pptTableStyle, row, col, numRows, numCols int, firstRow, lastRow, firstCol, lastCol, bandRow, bandCol bool, theme *themeData, clrMap map[string]string) pptTableCellResolvedStyle {
+	var out pptTableCellResolvedStyle
+	if style == nil {
+		return out
+	}
+	if style.TblBg.Kind != dmlFillInherit && style.TblBg.Kind != dmlFillNone {
+		p := dmlFillToScenePaint(style.TblBg, gfxgo.RectXYWH(0, 0, 100, 100), theme, clrMap, nil)
+		if p.Kind != ScenePaintNone {
+			out.HasFill = true
+			out.Fill = p
+		}
+	}
+	applyPPTTablePartToCell(&out, style.WholeTbl, row, col, numRows, numCols, theme, clrMap)
+	if bandCol {
+		colIdx := col
+		if firstCol {
+			colIdx--
+		}
+		if colIdx >= 0 && !(lastCol && col == numCols-1) {
+			if colIdx%2 == 0 {
+				applyPPTTablePartToCell(&out, style.Band1V, row, col, numRows, numCols, theme, clrMap)
+			} else {
+				applyPPTTablePartToCell(&out, style.Band2V, row, col, numRows, numCols, theme, clrMap)
+			}
+		}
+	}
+	if bandRow {
+		rowIdx := row
+		if firstRow {
+			rowIdx--
+		}
+		if rowIdx >= 0 && !(lastRow && row == numRows-1) {
+			if rowIdx%2 == 0 {
+				applyPPTTablePartToCell(&out, style.Band1H, row, col, numRows, numCols, theme, clrMap)
+			} else {
+				applyPPTTablePartToCell(&out, style.Band2H, row, col, numRows, numCols, theme, clrMap)
+			}
+		}
+	}
+	if firstCol && col == 0 {
+		applyPPTTablePartToCell(&out, style.FirstCol, row, col, numRows, numCols, theme, clrMap)
+	}
+	if lastCol && col == numCols-1 {
+		applyPPTTablePartToCell(&out, style.LastCol, row, col, numRows, numCols, theme, clrMap)
+	}
+	if lastRow && row == numRows-1 {
+		applyPPTTablePartToCell(&out, style.LastRow, row, col, numRows, numCols, theme, clrMap)
+	}
+	if firstRow && row == 0 {
+		applyPPTTablePartToCell(&out, style.FirstRow, row, col, numRows, numCols, theme, clrMap)
+	}
+	if firstRow && firstCol && row == 0 && col == 0 {
+		applyPPTTablePartToCell(&out, style.NWCell, row, col, numRows, numCols, theme, clrMap)
+	}
+	if firstRow && lastCol && row == 0 && col == numCols-1 {
+		applyPPTTablePartToCell(&out, style.NECell, row, col, numRows, numCols, theme, clrMap)
+	}
+	if lastRow && firstCol && row == numRows-1 && col == 0 {
+		applyPPTTablePartToCell(&out, style.SWCell, row, col, numRows, numCols, theme, clrMap)
+	}
+	if lastRow && lastCol && row == numRows-1 && col == numCols-1 {
+		applyPPTTablePartToCell(&out, style.SECell, row, col, numRows, numCols, theme, clrMap)
+	}
+	return out
+}
+
+// applyPPTTablePartToCell 将单个表格分区的填充、四边边框与文字样式叠加到单元格解析结果
+// 入参: dst 目标单元格解析样式, part 表格分区样式, row 单元格0基行索引, col 单元格0基列索引, numRows 表格总行数, numCols 表格总列数, theme 文档主题数据, clrMap 颜色槽位映射表
+func applyPPTTablePartToCell(dst *pptTableCellResolvedStyle, part *pptTablePartStyle, row, col, numRows, numCols int, theme *themeData, clrMap map[string]string) {
+	if part == nil {
+		return
+	}
+	unitRect := gfxgo.RectXYWH(0, 0, 100, 100)
+	if part.Fill.Kind == dmlFillNone {
+		dst.HasFill = false
+		dst.Fill = ScenePaint{}
+	} else if part.Fill.Kind != dmlFillInherit {
+		p := dmlFillToScenePaint(part.Fill, unitRect, theme, clrMap, nil)
+		if p.Kind != ScenePaintNone {
+			dst.HasFill = true
+			dst.Fill = p
+		}
+	}
+	applyEdge := func(idx int, st dmlStroke) {
+		if !st.HasLine {
+			return
+		}
+		if st.NoFill {
+			dst.Borders[idx] = nil
+			return
+		}
+		if ss := dmlStrokeToSceneStroke(st, unitRect, theme, clrMap, nil); ss != nil {
+			dst.Borders[idx] = ss
+		}
+	}
+	if row == 0 {
+		applyEdge(0, part.Top)
+	} else if part.InsideH.HasLine {
+		applyEdge(0, part.InsideH)
+	} else {
+		applyEdge(0, part.Top)
+	}
+	if col == numCols-1 {
+		applyEdge(1, part.Right)
+	} else if part.InsideV.HasLine {
+		applyEdge(1, part.InsideV)
+	} else {
+		applyEdge(1, part.Right)
+	}
+	if row == numRows-1 {
+		applyEdge(2, part.Bottom)
+	} else if part.InsideH.HasLine {
+		applyEdge(2, part.InsideH)
+	} else {
+		applyEdge(2, part.Bottom)
+	}
+	if col == 0 {
+		applyEdge(3, part.Left)
+	} else if part.InsideV.HasLine {
+		applyEdge(3, part.InsideV)
+	} else {
+		applyEdge(3, part.Left)
+	}
+	if part.HasTextColor {
+		if c, ok := theme.resolveColor(part.TextColor, clrMap, nil); ok {
+			dst.HasTextColor = true
+			dst.TextColor = c
+		}
+	}
+	if part.HasBold {
+		dst.HasBold = true
+		dst.Bold = part.Bold
+	}
+	if part.HasItalic {
+		dst.HasItalic = true
+		dst.Italic = part.Italic
+	}
+}
+
+// tblSchemeSpec 按主题色槽位与修饰算子构造DrawingML颜色规格
+// 入参: scheme 主题色槽位名称, mods 可选颜色修饰算子列表
+// 返回: dmlColorSpec 构造后的DrawingML颜色规格
+func tblSchemeSpec(scheme string, mods ...dmlColorMod) dmlColorSpec {
+	return dmlColorSpec{Kind: dmlColorScheme, Scheme: scheme, Mods: mods}
+}
+
+// tblSchemeFill 按主题色槽位与修饰算子构造纯色DrawingML填充
+// 入参: scheme 主题色槽位名称, mods 可选颜色修饰算子列表
+// 返回: dmlFill 构造后的纯色填充样式
+func tblSchemeFill(scheme string, mods ...dmlColorMod) dmlFill {
+	return dmlFill{Kind: dmlFillSolid, Color: tblSchemeSpec(scheme, mods...)}
+}
+
+// tblSchemeStroke 按线宽、主题色槽位与修饰算子构造DrawingML描边
+// 入参: widthPt 线宽pt, scheme 主题色槽位名称, mods 可选颜色修饰算子列表
+// 返回: dmlStroke 构造后的描边样式
+func tblSchemeStroke(widthPt float64, scheme string, mods ...dmlColorMod) dmlStroke {
+	return dmlStroke{
+		HasLine:  true,
+		Width:    widthPt,
+		Fill:     tblSchemeFill(scheme, mods...),
+		Cap:      gfxgo.CapButt,
+		Join:     gfxgo.JoinMiter,
+		MiterLim: 8.0,
+	}
+}
+
+// tblNoLineStroke 构造显式清除边框的空描边定义
+// 返回: dmlStroke 显式无填充描边样式
+func tblNoLineStroke() dmlStroke {
+	return dmlStroke{HasLine: true, NoFill: true}
+}
+
+// buildPPTBuiltinTableStyle 根据标准样式家族与主题槽位动态构建PowerPoint内置表格样式
+// 入参: spec PowerPoint内置表格样式元数据规格
+// 返回: *pptTableStyle 构建完成的PowerPoint表格样式
+func buildPPTBuiltinTableStyle(spec pptBuiltinTableStyleSpec) *pptTableStyle {
+	acc := spec.Accent
+	if acc == "" {
+		acc = "tx1"
+	}
+	acc2 := spec.Accent2
+	if acc2 == "" {
+		acc2 = acc
+	}
+	tint20 := dmlColorMod{Kind: dmlModTint, Value: 0.20}
+	tint40 := dmlColorMod{Kind: dmlModTint, Value: 0.40}
+	tint60 := dmlColorMod{Kind: dmlModTint, Value: 0.60}
+	shade75 := dmlColorMod{Kind: dmlModShade, Value: 0.75}
+	shade55 := dmlColorMod{Kind: dmlModShade, Value: 0.55}
+	shade40 := dmlColorMod{Kind: dmlModShade, Value: 0.40}
+	ts := &pptTableStyle{ID: spec.ID, Name: spec.Name}
+	switch spec.Kind {
+	case pptTblKindNoGrid:
+		ts.WholeTbl = &pptTablePartStyle{
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("tx1"),
+			Left:         tblNoLineStroke(),
+			Right:        tblNoLineStroke(),
+			Top:          tblNoLineStroke(),
+			Bottom:       tblNoLineStroke(),
+			InsideH:      tblNoLineStroke(),
+			InsideV:      tblNoLineStroke(),
+		}
+	case pptTblKindTableGrid:
+		gridLn := tblSchemeStroke(1.0, "tx1")
+		ts.WholeTbl = &pptTablePartStyle{
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("tx1"),
+			Left:         gridLn,
+			Right:        gridLn,
+			Top:          gridLn,
+			Bottom:       gridLn,
+			InsideH:      gridLn,
+			InsideV:      gridLn,
+		}
+	case pptTblKindThemed1:
+		whiteLn := tblSchemeStroke(1.0, "bg1")
+		accLn := tblSchemeStroke(1.0, acc)
+		ts.WholeTbl = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc, tint20),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("tx1"),
+			Left:         whiteLn,
+			Right:        whiteLn,
+			Top:          accLn,
+			Bottom:       accLn,
+			InsideH:      whiteLn,
+			InsideV:      whiteLn,
+		}
+		ts.Band1H = &pptTablePartStyle{Fill: tblSchemeFill(acc, tint40)}
+		ts.Band1V = &pptTablePartStyle{Fill: tblSchemeFill(acc, tint40)}
+		ts.FirstRow = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("bg1"),
+			HasBold:      true,
+			Bold:         true,
+			Bottom:       tblSchemeStroke(2.25, "bg1"),
+		}
+		ts.LastRow = &pptTablePartStyle{
+			HasBold: true,
+			Bold:    true,
+			Top:     tblSchemeStroke(1.5, acc),
+		}
+		ts.FirstCol = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("bg1"),
+			HasBold:      true,
+			Bold:         true,
+		}
+		ts.LastCol = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("bg1"),
+			HasBold:      true,
+			Bold:         true,
+		}
+	case pptTblKindThemed2:
+		accLn := tblSchemeStroke(1.0, acc)
+		lightLn := tblSchemeStroke(0.75, acc, tint60)
+		ts.WholeTbl = &pptTablePartStyle{
+			Fill:         tblSchemeFill("bg1"),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("tx1"),
+			Left:         accLn,
+			Right:        accLn,
+			Top:          accLn,
+			Bottom:       accLn,
+			InsideH:      lightLn,
+			InsideV:      lightLn,
+		}
+		ts.Band1H = &pptTablePartStyle{Fill: tblSchemeFill(acc, tint20)}
+		ts.Band1V = &pptTablePartStyle{Fill: tblSchemeFill(acc, tint20)}
+		ts.FirstRow = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("bg1"),
+			HasBold:      true,
+			Bold:         true,
+			Bottom:       tblSchemeStroke(1.5, acc),
+		}
+		ts.LastRow = &pptTablePartStyle{
+			HasBold: true,
+			Bold:    true,
+			Top:     tblSchemeStroke(1.5, acc),
+			Bottom:  tblSchemeStroke(2.0, acc),
+		}
+		ts.FirstCol = &pptTablePartStyle{HasBold: true, Bold: true}
+		ts.LastCol = &pptTablePartStyle{HasBold: true, Bold: true}
+	case pptTblKindLight1:
+		topBotLn := tblSchemeStroke(1.0, acc)
+		ts.WholeTbl = &pptTablePartStyle{
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("tx1"),
+			Top:          topBotLn,
+			Bottom:       topBotLn,
+		}
+		ts.Band1H = &pptTablePartStyle{Fill: tblSchemeFill(acc, tint20)}
+		ts.Band1V = &pptTablePartStyle{Fill: tblSchemeFill(acc, tint20)}
+		ts.FirstRow = &pptTablePartStyle{
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec(acc),
+			HasBold:      true,
+			Bold:         true,
+			Top:          tblSchemeStroke(1.5, acc),
+			Bottom:       tblSchemeStroke(1.5, acc),
+		}
+		ts.LastRow = &pptTablePartStyle{
+			HasBold: true,
+			Bold:    true,
+			Top:     tblSchemeStroke(1.5, acc),
+			Bottom:  tblSchemeStroke(1.5, acc),
+		}
+		ts.FirstCol = &pptTablePartStyle{HasBold: true, Bold: true}
+		ts.LastCol = &pptTablePartStyle{HasBold: true, Bold: true}
+	case pptTblKindLight2:
+		ln := tblSchemeStroke(0.75, acc)
+		ts.WholeTbl = &pptTablePartStyle{
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("tx1"),
+			Left:         ln,
+			Right:        ln,
+			Top:          ln,
+			Bottom:       ln,
+			InsideH:      ln,
+		}
+		ts.Band1H = &pptTablePartStyle{Fill: tblSchemeFill(acc, tint20)}
+		ts.Band1V = &pptTablePartStyle{Fill: tblSchemeFill(acc, tint20)}
+		ts.FirstRow = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc, tint20),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("tx1"),
+			HasBold:      true,
+			Bold:         true,
+			Bottom:       tblSchemeStroke(1.5, acc),
+		}
+		ts.LastRow = &pptTablePartStyle{
+			HasBold: true,
+			Bold:    true,
+			Top:     tblSchemeStroke(1.5, acc),
+			Bottom:  tblSchemeStroke(1.5, acc),
+		}
+		ts.FirstCol = &pptTablePartStyle{HasBold: true, Bold: true}
+		ts.LastCol = &pptTablePartStyle{HasBold: true, Bold: true}
+	case pptTblKindLight3:
+		gridLn := tblSchemeStroke(0.75, acc)
+		ts.WholeTbl = &pptTablePartStyle{
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("tx1"),
+			Left:         gridLn,
+			Right:        gridLn,
+			Top:          gridLn,
+			Bottom:       gridLn,
+			InsideH:      gridLn,
+			InsideV:      gridLn,
+		}
+		ts.Band1H = &pptTablePartStyle{Fill: tblSchemeFill(acc, tint20)}
+		ts.Band1V = &pptTablePartStyle{Fill: tblSchemeFill(acc, tint20)}
+		ts.FirstRow = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("bg1"),
+			HasBold:      true,
+			Bold:         true,
+			Bottom:       tblSchemeStroke(1.5, acc),
+		}
+		ts.LastRow = &pptTablePartStyle{
+			HasBold: true,
+			Bold:    true,
+			Top:     tblSchemeStroke(1.5, acc),
+		}
+		ts.FirstCol = &pptTablePartStyle{HasBold: true, Bold: true}
+		ts.LastCol = &pptTablePartStyle{HasBold: true, Bold: true}
+	case pptTblKindMedium1:
+		hLn := tblSchemeStroke(0.75, acc)
+		ts.WholeTbl = &pptTablePartStyle{
+			Fill:         tblSchemeFill("bg1"),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("tx1"),
+			Top:          hLn,
+			Bottom:       hLn,
+			InsideH:      hLn,
+		}
+		ts.Band1H = &pptTablePartStyle{Fill: tblSchemeFill(acc, tint20)}
+		ts.Band1V = &pptTablePartStyle{Fill: tblSchemeFill(acc, tint20)}
+		ts.FirstRow = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("bg1"),
+			HasBold:      true,
+			Bold:         true,
+			Bottom:       tblSchemeStroke(2.0, acc),
+		}
+		ts.LastRow = &pptTablePartStyle{
+			HasBold: true,
+			Bold:    true,
+			Top:     tblSchemeStroke(1.5, acc),
+			Bottom:  tblSchemeStroke(1.5, acc),
+		}
+		ts.FirstCol = &pptTablePartStyle{HasBold: true, Bold: true}
+		ts.LastCol = &pptTablePartStyle{HasBold: true, Bold: true}
+	case pptTblKindMedium2:
+		whiteLn := tblSchemeStroke(1.0, "bg1")
+		ts.WholeTbl = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc, tint20),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("tx1"),
+			Left:         whiteLn,
+			Right:        whiteLn,
+			Top:          whiteLn,
+			Bottom:       whiteLn,
+			InsideH:      whiteLn,
+			InsideV:      whiteLn,
+		}
+		ts.Band1H = &pptTablePartStyle{Fill: tblSchemeFill(acc, tint40)}
+		ts.Band2H = &pptTablePartStyle{Fill: tblSchemeFill(acc, tint20)}
+		ts.Band1V = &pptTablePartStyle{Fill: tblSchemeFill(acc, tint40)}
+		ts.Band2V = &pptTablePartStyle{Fill: tblSchemeFill(acc, tint20)}
+		ts.FirstRow = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("bg1"),
+			HasBold:      true,
+			Bold:         true,
+			Bottom:       tblSchemeStroke(2.25, "bg1"),
+		}
+		ts.LastRow = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc, tint40),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("tx1"),
+			HasBold:      true,
+			Bold:         true,
+			Top:          tblSchemeStroke(2.0, "bg1"),
+		}
+		ts.FirstCol = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("bg1"),
+			HasBold:      true,
+			Bold:         true,
+		}
+		ts.LastCol = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("bg1"),
+			HasBold:      true,
+			Bold:         true,
+		}
+	case pptTblKindMedium3:
+		gridLn := tblSchemeStroke(0.75, acc, shade75)
+		ts.WholeTbl = &pptTablePartStyle{
+			Fill:         tblSchemeFill("bg1"),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("tx1"),
+			Left:         gridLn,
+			Right:        gridLn,
+			Top:          gridLn,
+			Bottom:       gridLn,
+			InsideH:      gridLn,
+			InsideV:      gridLn,
+		}
+		ts.Band1H = &pptTablePartStyle{Fill: tblSchemeFill(acc, tint20)}
+		ts.Band1V = &pptTablePartStyle{Fill: tblSchemeFill(acc, tint20)}
+		ts.FirstRow = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc, shade75),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("bg1"),
+			HasBold:      true,
+			Bold:         true,
+			Bottom:       tblSchemeStroke(1.5, acc, shade55),
+		}
+		ts.LastRow = &pptTablePartStyle{
+			Fill:    tblSchemeFill(acc, tint40),
+			HasBold: true,
+			Bold:    true,
+			Top:     tblSchemeStroke(1.5, acc, shade75),
+		}
+		ts.FirstCol = &pptTablePartStyle{
+			Fill:    tblSchemeFill(acc, tint40),
+			HasBold: true,
+			Bold:    true,
+		}
+		ts.LastCol = &pptTablePartStyle{
+			Fill:    tblSchemeFill(acc, tint40),
+			HasBold: true,
+			Bold:    true,
+		}
+	case pptTblKindMedium4:
+		whiteLn := tblSchemeStroke(1.0, "bg1")
+		ts.WholeTbl = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc, tint20),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("tx1"),
+			Left:         whiteLn,
+			Right:        whiteLn,
+			Top:          whiteLn,
+			Bottom:       whiteLn,
+			InsideH:      whiteLn,
+			InsideV:      whiteLn,
+		}
+		ts.Band1H = &pptTablePartStyle{Fill: tblSchemeFill(acc, tint60)}
+		ts.Band1V = &pptTablePartStyle{Fill: tblSchemeFill(acc, tint60)}
+		ts.FirstRow = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc, shade75),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("bg1"),
+			HasBold:      true,
+			Bold:         true,
+			Bottom:       tblSchemeStroke(2.25, "bg1"),
+		}
+		ts.LastRow = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("bg1"),
+			HasBold:      true,
+			Bold:         true,
+			Top:          tblSchemeStroke(2.0, "bg1"),
+		}
+		ts.FirstCol = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc, shade75),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("bg1"),
+			HasBold:      true,
+			Bold:         true,
+		}
+		ts.LastCol = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc, shade75),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("bg1"),
+			HasBold:      true,
+			Bold:         true,
+		}
+	case pptTblKindDark1:
+		whiteLn := tblSchemeStroke(0.75, "bg1")
+		ts.WholeTbl = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc, shade55),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("bg1"),
+			Left:         whiteLn,
+			Right:        whiteLn,
+			Top:          whiteLn,
+			Bottom:       whiteLn,
+			InsideH:      whiteLn,
+			InsideV:      whiteLn,
+		}
+		ts.Band1H = &pptTablePartStyle{Fill: tblSchemeFill(acc, shade75)}
+		ts.Band1V = &pptTablePartStyle{Fill: tblSchemeFill(acc, shade75)}
+		ts.FirstRow = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc, shade40),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("bg1"),
+			HasBold:      true,
+			Bold:         true,
+			Bottom:       tblSchemeStroke(2.25, "bg1"),
+		}
+		ts.LastRow = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc, shade40),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("bg1"),
+			HasBold:      true,
+			Bold:         true,
+			Top:          tblSchemeStroke(2.0, "bg1"),
+		}
+		ts.FirstCol = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc, shade40),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("bg1"),
+			HasBold:      true,
+			Bold:         true,
+		}
+		ts.LastCol = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc, shade40),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("bg1"),
+			HasBold:      true,
+			Bold:         true,
+		}
+	case pptTblKindDark2:
+		whiteLn := tblSchemeStroke(1.0, "bg1")
+		ts.WholeTbl = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc2, tint20),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("tx1"),
+			Left:         whiteLn,
+			Right:        whiteLn,
+			Top:          whiteLn,
+			Bottom:       whiteLn,
+			InsideH:      whiteLn,
+			InsideV:      whiteLn,
+		}
+		ts.Band1H = &pptTablePartStyle{Fill: tblSchemeFill(acc2, tint40)}
+		ts.Band1V = &pptTablePartStyle{Fill: tblSchemeFill(acc2, tint40)}
+		ts.FirstRow = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("bg1"),
+			HasBold:      true,
+			Bold:         true,
+			Bottom:       tblSchemeStroke(2.25, "bg1"),
+		}
+		ts.LastRow = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc2),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("bg1"),
+			HasBold:      true,
+			Bold:         true,
+			Top:          tblSchemeStroke(2.0, "bg1"),
+		}
+		ts.FirstCol = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc2, shade75),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("bg1"),
+			HasBold:      true,
+			Bold:         true,
+		}
+		ts.LastCol = &pptTablePartStyle{
+			Fill:         tblSchemeFill(acc2, shade75),
+			HasTextColor: true,
+			TextColor:    tblSchemeSpec("bg1"),
+			HasBold:      true,
+			Bold:         true,
+		}
+	}
+	return ts
+}
+
+// lookupXLSXTableStyle 按名称解析全部60种Excel标准内置超级表样式并结合文档主题实时派生颜色
+// 入参: name Excel超级表样式名称, theme 文档主题数据（nil采用默认主题）
+// 返回: *xlsxBuiltinTableStyle 派生后的超级表样式，未命中时返回nil
+func lookupXLSXTableStyle(name string, theme *themeData) *xlsxBuiltinTableStyle {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return nil
+	}
+	th := theme
+	if th == nil {
+		th = defaultTheme()
+	}
+	low := strings.ToLower(trimmed)
+	if strings.HasPrefix(low, "tablestylelight") {
+		n, err := strconv.Atoi(low[len("tablestylelight"):])
+		if err == nil && n >= 1 && n <= 21 {
+			return buildXLSXLightTableStyle("TableStyleLight"+strconv.Itoa(n), n, th)
+		}
+	}
+	if strings.HasPrefix(low, "tablestylemedium") {
+		n, err := strconv.Atoi(low[len("tablestylemedium"):])
+		if err == nil && n >= 1 && n <= 28 {
+			return buildXLSXMediumTableStyle("TableStyleMedium"+strconv.Itoa(n), n, th)
+		}
+	}
+	if strings.HasPrefix(low, "tablestyledark") {
+		n, err := strconv.Atoi(low[len("tablestyledark"):])
+		if err == nil && n >= 1 && n <= 11 {
+			return buildXLSXDarkTableStyle("TableStyleDark"+strconv.Itoa(n), n, th)
+		}
+	}
+	return nil
+}
+
+// xlsxThemeColorWithMod 从主题色槽位求值并应用可选DrawingML颜色修饰算子
+// 入参: th 文档主题数据, scheme 主题色槽位名称, mods 可选颜色修饰算子列表
+// 返回: gfxgo.Color 求值后的颜色，解析失败时回退为黑色
+func xlsxThemeColorWithMod(th *themeData, scheme string, mods ...dmlColorMod) gfxgo.Color {
+	c, ok := th.resolveColor(dmlColorSpec{Kind: dmlColorScheme, Scheme: scheme, Mods: mods}, nil, nil)
+	if !ok {
+		return gfxgo.Black
+	}
+	return c
+}
+
+// buildXLSXLightTableStyle 构建TableStyleLight1..21浅色系超级表样式
+// 入参: name 规范化样式名称, idx 浅色系样式序号(1..21), th 文档主题数据
+// 返回: *xlsxBuiltinTableStyle 浅色系超级表样式配置
+func buildXLSXLightTableStyle(name string, idx int, th *themeData) *xlsxBuiltinTableStyle {
+	group := (idx - 1) / 7
+	acc := xlsxTableAccentOrder[(idx-1)%7]
+	base := xlsxThemeColorWithMod(th, acc)
+	light20 := xlsxThemeColorWithMod(th, acc, dmlColorMod{Kind: dmlModTint, Value: 0.20})
+	light40 := xlsxThemeColorWithMod(th, acc, dmlColorMod{Kind: dmlModTint, Value: 0.40})
+	dk1 := xlsxThemeColorWithMod(th, "dk1")
+	lt1 := xlsxThemeColorWithMod(th, "lt1")
+	st := &xlsxBuiltinTableStyle{
+		Name:              name,
+		HeaderBold:        true,
+		WholeText:         dk1,
+		FirstColBold:      true,
+		FirstColText:      dk1,
+		LastColBold:       true,
+		LastColText:       dk1,
+		TotalBold:         true,
+		TotalText:         dk1,
+		HasTotalTopBorder: true,
+		TotalTopBorder:    base,
+		TotalTopWidth:     0.75,
+		TotalBottomDouble: true,
+		TotalBottomBorder: base,
+	}
+	switch group {
+	case 0:
+		st.HeaderText = dk1
+		st.HasHeaderBottomBorder = true
+		st.HeaderBottomBorder = base
+		st.HeaderBottomWidth = 1.25
+		st.HasStripeRowFill = true
+		st.StripeRowFill = light20
+		st.HasStripeColFill = true
+		st.StripeColFill = light20
+	case 1:
+		st.HasHeaderFill = true
+		st.HeaderFill = base
+		st.HeaderText = lt1
+		st.HasHeaderBottomBorder = true
+		st.HeaderBottomBorder = base
+		st.HeaderBottomWidth = 1.0
+		st.HasStripeRowFill = true
+		st.StripeRowFill = light20
+		st.HasStripeColFill = true
+		st.StripeColFill = light20
+		st.HasOuterBorder = true
+		st.OuterBorder = base
+		st.OuterWidth = 0.75
+		st.HasInnerHBorder = true
+		st.InnerHBorder = light40
+		st.InnerHWidth = 0.5
+	case 2:
+		st.HasHeaderFill = true
+		st.HeaderFill = light20
+		st.HeaderText = dk1
+		st.HasHeaderBottomBorder = true
+		st.HeaderBottomBorder = base
+		st.HeaderBottomWidth = 1.25
+		st.HasStripeRowFill = true
+		st.StripeRowFill = light20
+		st.HasStripeColFill = true
+		st.StripeColFill = light20
+		st.HasOuterBorder = true
+		st.OuterBorder = base
+		st.OuterWidth = 0.75
+		st.HasInnerHBorder = true
+		st.InnerHBorder = light40
+		st.InnerHWidth = 0.5
+		st.HasInnerVBorder = true
+		st.InnerVBorder = light40
+		st.InnerVWidth = 0.5
+	}
+	return st
+}
+
+// buildXLSXMediumTableStyle 构建TableStyleMedium1..28中度色系超级表样式
+// 入参: name 规范化样式名称, idx 中度色系样式序号(1..28), th 文档主题数据
+// 返回: *xlsxBuiltinTableStyle 中度色系超级表样式配置
+func buildXLSXMediumTableStyle(name string, idx int, th *themeData) *xlsxBuiltinTableStyle {
+	group := (idx - 1) / 7
+	acc := xlsxTableAccentOrder[(idx-1)%7]
+	base := xlsxThemeColorWithMod(th, acc)
+	dark75 := xlsxThemeColorWithMod(th, acc, dmlColorMod{Kind: dmlModShade, Value: 0.75})
+	light20 := xlsxThemeColorWithMod(th, acc, dmlColorMod{Kind: dmlModTint, Value: 0.20})
+	light40 := xlsxThemeColorWithMod(th, acc, dmlColorMod{Kind: dmlModTint, Value: 0.40})
+	light60 := xlsxThemeColorWithMod(th, acc, dmlColorMod{Kind: dmlModTint, Value: 0.60})
+	dk1 := xlsxThemeColorWithMod(th, "dk1")
+	lt1 := xlsxThemeColorWithMod(th, "lt1")
+	st := &xlsxBuiltinTableStyle{
+		Name:              name,
+		HeaderBold:        true,
+		WholeText:         dk1,
+		FirstColBold:      true,
+		FirstColText:      dk1,
+		LastColBold:       true,
+		LastColText:       dk1,
+		TotalBold:         true,
+		TotalText:         dk1,
+		HasTotalTopBorder: true,
+		TotalTopBorder:    base,
+		TotalTopWidth:     1.0,
+		TotalBottomDouble: true,
+		TotalBottomBorder: base,
+	}
+	switch group {
+	case 0:
+		st.HasHeaderFill = true
+		st.HeaderFill = base
+		st.HeaderText = lt1
+		st.HasStripeRowFill = true
+		st.StripeRowFill = light20
+		st.HasStripeColFill = true
+		st.StripeColFill = light20
+		st.HasInnerHBorder = true
+		st.InnerHBorder = light60
+		st.InnerHWidth = 0.5
+		st.HasOuterBorder = true
+		st.OuterBorder = base
+		st.OuterWidth = 0.75
+	case 1:
+		st.HasHeaderFill = true
+		st.HeaderFill = base
+		st.HeaderText = lt1
+		st.HasStripeRowFill = true
+		st.StripeRowFill = light20
+		st.HasStripeColFill = true
+		st.StripeColFill = light20
+		st.HasOuterBorder = true
+		st.OuterBorder = base
+		st.OuterWidth = 0.75
+		st.HasInnerHBorder = true
+		st.InnerHBorder = light60
+		st.InnerHWidth = 0.5
+		st.HasInnerVBorder = true
+		st.InnerVBorder = light60
+		st.InnerVWidth = 0.5
+	case 2:
+		st.HasHeaderFill = true
+		st.HeaderFill = dark75
+		st.HeaderText = lt1
+		st.HasWholeFill = true
+		st.WholeFill = light20
+		st.HasStripeRowFill = true
+		st.StripeRowFill = light40
+		st.HasStripeColFill = true
+		st.StripeColFill = light40
+		st.HasOuterBorder = true
+		st.OuterBorder = dark75
+		st.OuterWidth = 1.0
+		st.HasInnerHBorder = true
+		st.InnerHBorder = lt1
+		st.InnerHWidth = 0.75
+		st.HasInnerVBorder = true
+		st.InnerVBorder = lt1
+		st.InnerVWidth = 0.75
+	case 3:
+		st.HasHeaderFill = true
+		st.HeaderFill = base
+		st.HeaderText = lt1
+		st.HasWholeFill = true
+		st.WholeFill = light20
+		st.HasStripeRowFill = true
+		st.StripeRowFill = light40
+		st.HasStripeRow2Fill = true
+		st.StripeRow2Fill = light20
+		st.HasStripeColFill = true
+		st.StripeColFill = light40
+		st.HasFirstColFill = true
+		st.FirstColFill = light40
+		st.HasLastColFill = true
+		st.LastColFill = light40
+		st.HasTotalFill = true
+		st.TotalFill = light40
+		st.HasOuterBorder = true
+		st.OuterBorder = base
+		st.OuterWidth = 1.0
+		st.HasInnerHBorder = true
+		st.InnerHBorder = lt1
+		st.InnerHWidth = 0.75
+		st.HasInnerVBorder = true
+		st.InnerVBorder = lt1
+		st.InnerVWidth = 0.75
+	}
+	return st
+}
+
+// buildXLSXDarkTableStyle 构建TableStyleDark1..11深色系超级表样式
+// 入参: name 规范化样式名称, idx 深色系样式序号(1..11), th 文档主题数据
+// 返回: *xlsxBuiltinTableStyle 深色系超级表样式配置
+func buildXLSXDarkTableStyle(name string, idx int, th *themeData) *xlsxBuiltinTableStyle {
+	dk1 := xlsxThemeColorWithMod(th, "dk1")
+	lt1 := xlsxThemeColorWithMod(th, "lt1")
+	if idx <= 7 {
+		acc := xlsxTableAccentOrder[idx-1]
+		base := xlsxThemeColorWithMod(th, acc)
+		dark45 := xlsxThemeColorWithMod(th, acc, dmlColorMod{Kind: dmlModShade, Value: 0.45})
+		dark65 := xlsxThemeColorWithMod(th, acc, dmlColorMod{Kind: dmlModShade, Value: 0.65})
+		light40 := xlsxThemeColorWithMod(th, acc, dmlColorMod{Kind: dmlModTint, Value: 0.40})
+		light20 := xlsxThemeColorWithMod(th, acc, dmlColorMod{Kind: dmlModTint, Value: 0.20})
+		return &xlsxBuiltinTableStyle{
+			Name:                  name,
+			HasHeaderFill:         true,
+			HeaderFill:            dark45,
+			HeaderText:            lt1,
+			HeaderBold:            true,
+			HasWholeFill:          true,
+			WholeFill:             light20,
+			WholeText:             dk1,
+			HasStripeRowFill:      true,
+			StripeRowFill:         light40,
+			HasStripeColFill:      true,
+			StripeColFill:         light40,
+			HasFirstColFill:       true,
+			FirstColFill:          dark65,
+			FirstColText:          lt1,
+			FirstColBold:          true,
+			HasLastColFill:        true,
+			LastColFill:           dark65,
+			LastColText:           lt1,
+			LastColBold:           true,
+			HasTotalFill:          true,
+			TotalFill:             dark65,
+			TotalText:             lt1,
+			TotalBold:             true,
+			HasOuterBorder:        true,
+			OuterBorder:           dark45,
+			OuterWidth:            1.0,
+			HasInnerHBorder:       true,
+			InnerHBorder:          lt1,
+			InnerHWidth:           0.75,
+			HasInnerVBorder:       true,
+			InnerVBorder:          lt1,
+			InnerVWidth:           0.75,
+			HasHeaderBottomBorder: true,
+			HeaderBottomBorder:    lt1,
+			HeaderBottomWidth:     1.5,
+			HasTotalTopBorder:     true,
+			TotalTopBorder:        base,
+			TotalTopWidth:         1.25,
+			TotalBottomDouble:     true,
+			TotalBottomBorder:     dark45,
+		}
+	}
+	pairs := [4][2]string{
+		{"dk1", "dk2"},
+		{"accent1", "accent2"},
+		{"accent3", "accent4"},
+		{"accent5", "accent6"},
+	}
+	pair := pairs[idx-8]
+	c1 := xlsxThemeColorWithMod(th, pair[0])
+	c2 := xlsxThemeColorWithMod(th, pair[1])
+	c2Light20 := xlsxThemeColorWithMod(th, pair[1], dmlColorMod{Kind: dmlModTint, Value: 0.20})
+	c2Light40 := xlsxThemeColorWithMod(th, pair[1], dmlColorMod{Kind: dmlModTint, Value: 0.40})
+	c2Dark70 := xlsxThemeColorWithMod(th, pair[1], dmlColorMod{Kind: dmlModShade, Value: 0.70})
+	return &xlsxBuiltinTableStyle{
+		Name:                  name,
+		HasHeaderFill:         true,
+		HeaderFill:            c1,
+		HeaderText:            lt1,
+		HeaderBold:            true,
+		HasWholeFill:          true,
+		WholeFill:             c2Light20,
+		WholeText:             dk1,
+		HasStripeRowFill:      true,
+		StripeRowFill:         c2Light40,
+		HasStripeColFill:      true,
+		StripeColFill:         c2Light40,
+		HasFirstColFill:       true,
+		FirstColFill:          c2Dark70,
+		FirstColText:          lt1,
+		FirstColBold:          true,
+		HasLastColFill:        true,
+		LastColFill:           c2Dark70,
+		LastColText:           lt1,
+		LastColBold:           true,
+		HasTotalFill:          true,
+		TotalFill:             c2,
+		TotalText:             lt1,
+		TotalBold:             true,
+		HasOuterBorder:        true,
+		OuterBorder:           c1,
+		OuterWidth:            1.0,
+		HasInnerHBorder:       true,
+		InnerHBorder:          lt1,
+		InnerHWidth:           0.75,
+		HasInnerVBorder:       true,
+		InnerVBorder:          lt1,
+		InnerVWidth:           0.75,
+		HasHeaderBottomBorder: true,
+		HeaderBottomBorder:    lt1,
+		HeaderBottomWidth:     1.5,
+		HasTotalTopBorder:     true,
+		TotalTopBorder:        c1,
+		TotalTopWidth:         1.25,
+		TotalBottomDouble:     true,
+		TotalBottomBorder:     c1,
+	}
+}

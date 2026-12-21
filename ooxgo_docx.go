@@ -1,0 +1,15669 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ooxgo
+
+import (
+	"bytes"
+	"context"
+	"crypto/subtle"
+	"encoding/base64"
+	"fmt"
+	"math"
+	"os"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/xiaoqidun/gfxgo"
+	baseimg "github.com/xiaoqidun/ooxgo/internal/base/image"
+)
+
+// DOCX默认页面几何、关系类型与域占位标识常量
+const (
+	docxDefaultPageWidth          = 595.28
+	docxDefaultPageHeight         = 841.89
+	docxDefaultMarginTop          = 72.0
+	docxDefaultMarginBot          = 72.0
+	docxDefaultMarginLeft         = 90.0
+	docxDefaultMarginRight        = 90.0
+	docxDefaultHeaderDist         = 36.0
+	docxDefaultFooterDist         = 36.0
+	docxDefaultFontSize           = 10.5
+	docxDefaultTabStop            = 36.0
+	docxMinCellHeight             = 14.0
+	docxDefaultCellPadTB          = 2.0
+	docxDefaultCellPadLR          = 5.4
+	docxFloatWrapMargin           = 4.0
+	docxFieldPageToken            = "{PAGE}"
+	docxFieldNumPagesToken        = "{NUMPAGES}"
+	docxRelTypeStyles             = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles"
+	docxRelTypeNumbering          = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering"
+	docxRelTypeSettings           = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings"
+	docxRelTypeFontTable          = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/fontTable"
+	docxRelTypeHeader             = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"
+	docxRelTypeFooter             = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer"
+	docxRelTypeCommentsExtended   = "http://schemas.microsoft.com/office/2011/relationships/commentsExtended"
+	docxRelTypeCommentsExtensible = "http://schemas.microsoft.com/office/2018/08/relationships/commentsExtensible"
+	docxRelTypePeople             = "http://schemas.microsoft.com/office/2011/relationships/people"
+)
+
+// docxInlineText 等常量定义段落折行阶段的内联原子类型枚举
+const (
+	docxInlineText docxInlineKind = iota
+	docxInlineTab
+	docxInlinePTab
+	docxInlineBreak
+	docxInlinePageBreak
+	docxInlineColBreak
+	docxInlineImage
+	docxInlineShape
+	docxInlineMath
+	docxInlineRuby
+	docxInlineChart
+	docxInlineSmartArt
+	docxInlineVML
+)
+
+// WordprocessingML标准高亮色表、主题色名映射与中文避头尾禁则字符集合
+var (
+	docxHighlightColors = map[string][3]uint8{
+		"yellow":      {255, 255, 0},
+		"green":       {0, 255, 0},
+		"cyan":        {0, 255, 255},
+		"magenta":     {255, 0, 255},
+		"blue":        {0, 0, 255},
+		"red":         {255, 0, 0},
+		"darkblue":    {0, 0, 128},
+		"darkcyan":    {0, 128, 128},
+		"darkgreen":   {0, 128, 0},
+		"darkmagenta": {128, 0, 128},
+		"darkred":     {128, 0, 0},
+		"darkyellow":  {128, 128, 0},
+		"darkgray":    {128, 128, 128},
+		"lightgray":   {192, 192, 192},
+		"black":       {0, 0, 0},
+		"white":       {255, 255, 255},
+	}
+	docxThemeColorMap = map[string]string{
+		"dark1":             "dk1",
+		"light1":            "lt1",
+		"dark2":             "dk2",
+		"light2":            "lt2",
+		"text1":             "dk1",
+		"background1":       "lt1",
+		"text2":             "dk2",
+		"background2":       "lt2",
+		"accent1":           "accent1",
+		"accent2":           "accent2",
+		"accent3":           "accent3",
+		"accent4":           "accent4",
+		"accent5":           "accent5",
+		"accent6":           "accent6",
+		"hyperlink":         "hlink",
+		"followedhyperlink": "folHlink",
+	}
+	docxSymbolBullets = map[rune]string{
+		'\uF0B7': "•",
+		'\uF0A7': "▪",
+		'\uF0D8': "❖",
+		'\uF0FC': "✓",
+		'\uF076': "❖",
+		'\uF0A8': "▪",
+		'\uF075': "◆",
+		'\uF0B0': "◦",
+	}
+)
+
+// WordDocument 表示WordprocessingML结构化文档模型
+type WordDocument struct {
+	Properties         DocProperties
+	Sections           []*WordSection
+	DefaultTabStop     float64
+	MirrorMargins      bool
+	PageBackground     *gfxgo.Color
+	PageBackgroundFill *ScenePaint
+	Footnotes          []WordNote
+	Endnotes           []WordNote
+	Comments           []WordComment
+	Bookmarks          []WordBookmark
+	Lists              []WordListDef
+	Styles             []WordStyleDef
+	SDTs               []*WordSDT
+	EmbeddedFonts      []WordEmbeddedFont
+	Protection         *WordProtection
+	TrackRevisions     bool
+	UpdateFields       bool
+	RevisionMode       string
+	srcPkg             *opcPackage
+	srcMainPart        string
+}
+
+// WordEmbeddedFont 表示DOCX内嵌TTF/OTF或ODTTF混淆字体资源
+type WordEmbeddedFont struct {
+	Family string
+	Style  string
+	Data   []byte
+	GUID   string
+}
+
+// WordSDTListItem 表示下拉列表或组合框内容控件的候选项条目
+type WordSDTListItem struct {
+	DisplayText string
+	Value       string
+}
+
+// WordSDT 表示Word结构化文档标签内容控件DOM模型
+type WordSDT struct {
+	ID         string
+	Tag        string
+	Alias      string
+	Type       string
+	Checked    bool
+	DateFormat string
+	ListItems  []WordSDTListItem
+	Blocks     []WordBlock
+	Runs       []WordRun
+	isTOC      bool
+	tocTitle   string
+	tocMaxLvl  int
+}
+
+// WordTextMatch 表示文档跨Run文本搜索命中的位置与段落引用，SectionIndex与BlockIndex为0基索引（脚注/尾注/批注场景下SectionIndex为-1），Start与End为段落纯文本0基字节偏移区间
+type WordTextMatch struct {
+	SectionIndex int            `json:"sectionIndex"`
+	BlockIndex   int            `json:"blockIndex"`
+	Location     string         `json:"location"`
+	Text         string         `json:"text"`
+	Start        int            `json:"start"`
+	End          int            `json:"end"`
+	Paragraph    *WordParagraph `json:"-"`
+}
+
+// WordProtection 表示word/settings.xml文档编辑保护与写保护配置，Edit合法值为"readOnly"/"comments"/"trackedChanges"/"forms"
+type WordProtection struct {
+	Edit                    string
+	Enforcement             bool
+	Password                string
+	Hash                    ProtectionHash
+	WriteProtect            bool
+	WriteProtectRecommended bool
+	WriteHash               ProtectionHash
+}
+
+// WordStyleDef 表示可读写与定制的Word样式定义
+type WordStyleDef struct {
+	ID        string
+	Type      string
+	Name      string
+	BasedOn   string
+	Next      string
+	IsDefault bool
+	Paragraph *WordParagraph
+	Run       *WordRun
+	Table     *WordTable
+	Cell      *WordTableCell
+}
+
+// WordRevision 表示Word修订痕迹（插入或删除）元数据
+type WordRevision struct {
+	Type   string
+	ID     int
+	Author string
+	Date   string
+}
+
+// WordSection 表示DOCX单个节的页面几何、分栏、页码、边框、页眉页脚与正文块流
+type WordSection struct {
+	PageWidth        float64
+	PageHeight       float64
+	Landscape        bool
+	MarginTop        float64
+	MarginBottom     float64
+	MarginLeft       float64
+	MarginRight      float64
+	HeaderDist       float64
+	FooterDist       float64
+	DifferentFirst   bool
+	DifferentOddEven bool
+	Header           *WordHeaderFooter
+	Footer           *WordHeaderFooter
+	FirstHeader      *WordHeaderFooter
+	FirstFooter      *WordHeaderFooter
+	EvenHeader       *WordHeaderFooter
+	EvenFooter       *WordHeaderFooter
+	Blocks           []WordBlock
+	SectionType      string
+	Gutter           float64
+	GutterTop        bool
+	Columns          *WordColumns
+	PageNumStart     int
+	HasPageNumStart  bool
+	PageNumFormat    string
+	PageBorders      *WordPageBorders
+	DocGrid          *WordDocGrid
+	TextDirection    string
+	VerticalAlign    string
+	Bidi             bool
+	Background       *gfxgo.Color
+}
+
+// WordHeaderFooter 表示页眉或页脚内的块级内容列表
+type WordHeaderFooter struct {
+	Blocks []WordBlock
+}
+
+// WordBlock 表示正文或单元格内的段落、表格或内容控件块
+type WordBlock struct {
+	Kind      string
+	Paragraph *WordParagraph
+	Table     *WordTable
+	SDT       *WordSDT
+}
+
+// WordTabStop 表示段落自定义制表位的位置、对齐方式与前导符
+type WordTabStop struct {
+	Pos    float64
+	Align  string
+	Leader string
+}
+
+// WordPosTab 表示<w:ptab>绝对定位制表符的对齐目标与前导符
+type WordPosTab struct {
+	Align      string
+	RelativeTo string
+	Leader     string
+}
+
+// WordColumn 表示不等宽分栏中的单栏宽度与栏间距
+type WordColumn struct {
+	Width float64
+	Space float64
+}
+
+// WordColumns 表示节级多栏排版配置
+type WordColumns struct {
+	Count      int
+	Space      float64
+	EqualWidth bool
+	Sep        bool
+	Cols       []WordColumn
+}
+
+// WordDropCap 表示段落首字下沉配置
+type WordDropCap struct {
+	Type   string
+	Lines  int
+	HSpace float64
+}
+
+// WordPageBorders 表示节级页面四周边框配置
+type WordPageBorders struct {
+	OffsetFrom string
+	ZOrder     string
+	Display    string
+	Borders    [4]*SceneStroke
+	Space      [4]float64
+	Styles     [4]string
+}
+
+// WordDocGrid 表示文档网格行距与字距参数
+type WordDocGrid struct {
+	Type      string
+	LinePitch float64
+	CharSpace float64
+}
+
+// WordRuby 表示东亚拼音注音结构（正文基准与上方注音）
+type WordRuby struct {
+	Base     []WordRun
+	RT       []WordRun
+	Align    string
+	FontSize float64
+	BaseSize float64
+	Raise    float64
+	baseRaw  []docxRawChild
+	rtRaw    []docxRawChild
+}
+
+// WordMath 表示OMML行内或块级数学公式对象
+type WordMath struct {
+	// RawXML 保存原始OMML数学公式XML字节以供原样透传与高级逃生舱扩展
+	RawXML    []byte
+	PlainText string
+	Display   bool
+	Align     string
+	node      *ommlNode
+}
+
+// WordAnchor 表示DrawingML的wp:anchor完整参照定位、百分比偏移、环绕与Z-order属性
+type WordAnchor struct {
+	RelFromH       string
+	RelFromV       string
+	AlignH         string
+	AlignV         string
+	PosX           float64
+	PosY           float64
+	HasPosX        bool
+	HasPosY        bool
+	PctPosH        float64
+	HasPctPosH     bool
+	PctPosV        float64
+	HasPctPosV     bool
+	PctWidth       float64
+	PctHeight      float64
+	DistT          float64
+	DistB          float64
+	DistL          float64
+	DistR          float64
+	WrapText       string
+	WrapPolygon    []gfxgo.Point
+	RelativeHeight int
+	BehindDoc      bool
+	LayoutInCell   bool
+	AllowOverlap   bool
+	SimplePos      bool
+}
+
+// WordChart 表示DOCX内嵌DrawingML图表或ChartEx扩展图表引用
+type WordChart struct {
+	PartPath  string
+	Chart     *Chart
+	Width     float64
+	Height    float64
+	Inline    bool
+	X         float64
+	Y         float64
+	BehindDoc bool
+	Wrap      string
+	Alt       string
+	Anchor    *WordAnchor
+	pkg       *opcPackage
+	theme     *themeData
+}
+
+// WordSmartArt 表示DOCX内嵌SmartArt图示引用
+type WordSmartArt struct {
+	SourcePart    string
+	DataRID       string
+	LayoutRID     string
+	QuickStyleRID string
+	ColorRID      string
+	DrawingRID    string
+	Width         float64
+	Height        float64
+	Inline        bool
+	X             float64
+	Y             float64
+	BehindDoc     bool
+	Wrap          string
+	Alt           string
+	Anchor        *WordAnchor
+	pkg           *opcPackage
+	theme         *themeData
+}
+
+// WordVML 表示<w:pict>VML矢量/图片/水印/文本框或<w:object>OLE嵌入对象
+type WordVML struct {
+	PartPath string
+	// RawXML 保存原始VML或OLE对象XML字节以供原样透传与高级逃生舱扩展
+	RawXML    []byte
+	Inline    bool
+	Width     float64
+	Height    float64
+	BehindDoc bool
+	IsOLE     bool
+	OLEProgID string
+	shapes    []vmlShape
+	pkg       *opcPackage
+	textBoxes map[string][]WordBlock
+}
+
+// WordNote 表示脚注或尾注条目内容
+type WordNote struct {
+	ID     int
+	Type   string
+	Blocks []WordBlock
+}
+
+// WordComment 表示word/comments.xml批注条目及Office365现代线程批注元数据
+type WordComment struct {
+	ID           int
+	Author       string
+	Initials     string
+	Date         string
+	ParaID       string
+	ParentParaID string
+	Done         bool
+	DurableID    string
+	DateUTC      string
+	AuthorID     string
+	UserID       string
+	Blocks       []WordBlock
+}
+
+// WordBookmark 表示文档书签名称与排版后解析出的页面位置
+type WordBookmark struct {
+	ID   string
+	Name string
+	Page int
+	Top  float64
+}
+
+// WordTableFloat 表示<w:tblpPr>浮动表格定位、环绕边距与防重叠配置
+type WordTableFloat struct {
+	HorzAnchor     string
+	VertAnchor     string
+	X              float64
+	Y              float64
+	HasX           bool
+	HasY           bool
+	AlignH         string
+	AlignV         string
+	LeftFromText   float64
+	RightFromText  float64
+	TopFromText    float64
+	BottomFromText float64
+	Overlap        string
+}
+
+// WordListLevel 表示可写出的多级自动编号单级定义
+type WordListLevel struct {
+	Level      int
+	Start      int
+	Format     string
+	Text       string
+	Suffix     string
+	IndentLeft float64
+	FirstLine  float64
+	FontFamily string
+	IsLegal    bool
+}
+
+// WordListDef 表示可写出的多级自动编号列表定义
+type WordListDef struct {
+	ID         int
+	MultiLevel bool
+	Levels     []WordListLevel
+}
+
+// WordParagraph 表示解析与继承完成后的段落结构及样式属性
+type WordParagraph struct {
+	StyleID             string
+	OutlineLevel        int
+	Align               string
+	SpaceBefore         float64
+	SpaceAfter          float64
+	LineSpacing         float64
+	LineRule            string
+	IndentLeft          float64
+	IndentRight         float64
+	FirstLine           float64
+	KeepNext            bool
+	KeepLines           bool
+	PageBreakBefore     bool
+	ListLabel           string
+	Shading             *gfxgo.Color
+	Borders             [4]*SceneStroke
+	Runs                []WordRun
+	ExplicitSpaceBefore bool
+	ExplicitSpaceAfter  bool
+	ExplicitAlign       bool
+	ExplicitBorders     [4]bool
+	BorderStyles        [4]string
+	ContextualSpacing   bool
+	WidowControl        *bool
+	SnapToGrid          *bool
+	Bidi                bool
+	Tabs                []WordTabStop
+	DropCap             *WordDropCap
+	ListID              int
+	ListLevel           int
+	ListSuffix          string
+	ListLabelRun        *WordRun
+	ListBulletImage     *WordImage
+	Bookmarks           []string
+	CommentIDs          []int
+	Kinsoku             *bool
+	AutoSpaceDE         *bool
+	AutoSpaceDN         *bool
+	HangingPunct        *bool
+	MathPara            *WordMath
+	sectCarrierEmpty    bool
+}
+
+// WordRun 表示段落内的单个文本片段、控制符、内嵌图片、形状、公式、拼音、图表、SmartArt或VML
+type WordRun struct {
+	Text             string
+	FontFamily       string
+	FontSize         float64
+	Bold             bool
+	Italic           bool
+	Underline        bool
+	Strikeout        bool
+	Superscript      bool
+	Subscript        bool
+	Color            gfxgo.Color
+	Highlight        *gfxgo.Color
+	LinkURI          string
+	Tab              bool
+	Break            bool
+	PageBreak        bool
+	Image            *WordImage
+	Shape            *WordShape
+	FontAscii        string
+	FontEastAsia     string
+	FontCS           string
+	Shading          *gfxgo.Color
+	UnderlineStyle   string
+	UnderlineColor   *gfxgo.Color
+	DoubleStrike     bool
+	EmphasisMark     string
+	CharSpacing      float64
+	CharScaleX       float64
+	Position         float64
+	Caps             bool
+	SmallCaps        bool
+	Hidden           bool
+	Border           *SceneStroke
+	TextFill         *ScenePaint
+	TextStroke       *SceneStroke
+	TextEffects      *SceneEffects
+	RTL              bool
+	ColumnBreak      bool
+	BreakClear       string
+	PTab             *WordPosTab
+	Ruby             *WordRuby
+	Math             *WordMath
+	Chart            *WordChart
+	SmartArt         *WordSmartArt
+	VML              *WordVML
+	SDT              *WordSDT
+	FootnoteID       int
+	EndnoteID        int
+	FieldInstr       string
+	FieldFormat      string
+	BookmarkNames    []string
+	CommentIDs       []int
+	Revision         *WordRevision
+	hasExplicitColor bool
+}
+
+// WordImage 表示行内或浮动环绕图像对象
+type WordImage struct {
+	Data         []byte
+	Format       string
+	Width        float64
+	Height       float64
+	Inline       bool
+	X            float64
+	Y            float64
+	Wrap         string
+	BehindDoc    bool
+	Alt          string
+	Crop         gfxgo.Rect
+	SVGData      []byte
+	Rotation     float64
+	FlipH        bool
+	FlipV        bool
+	PresetGeom   string
+	AdjustValues map[string]float64
+	Stroke       *SceneStroke
+	ColorEffects *SceneImageEffects
+	Effects      *SceneEffects
+	Anchor       *WordAnchor
+}
+
+// WordShape 表示行内或浮动DrawingML矢量形状、连接线、组合、画布与文本框
+type WordShape struct {
+	Preset         string
+	Width          float64
+	Height         float64
+	Inline         bool
+	X              float64
+	Y              float64
+	Rotation       float64
+	Fill           ScenePaint
+	Stroke         *SceneStroke
+	Text           []WordParagraph
+	FlipH          bool
+	FlipV          bool
+	BehindDoc      bool
+	Wrap           string
+	Anchor         *WordAnchor
+	AdjustValues   map[string]float64
+	Effects        *SceneEffects
+	Blocks         []WordBlock
+	BodyInset      [4]float64
+	HasBodyInset   [4]bool
+	TextVAlign     string
+	TextVert       string
+	TextWrap       string
+	AutoFit        string
+	FontScale      float64
+	LnSpcReduction float64
+	Children       []*WordShape
+	ChildImages    []*WordImage
+	ChildCharts    []*WordChart
+	ChildSmartArts []*WordSmartArt
+	IsGroup        bool
+	IsCanvas       bool
+	IsConnector    bool
+	BlipData       []byte
+	BlipFormat     string
+	BlipEffects    *SceneImageEffects
+	BlipCrop       gfxgo.Rect
+	rawProps       *dmlShapeProps
+	groupXfrm      *dmlTransform
+	pkg            *opcPackage
+	theme          *themeData
+	part           string
+}
+
+// WordTable 表示WordprocessingML表格网格、布局、边距、边框与浮动定位定义
+type WordTable struct {
+	ColWidths         []float64
+	Align             string
+	Indent            float64
+	Rows              []WordTableRow
+	Borders           [6]*SceneStroke
+	Width             float64
+	WidthType         string
+	LayoutFixed       bool
+	HasLayout         bool
+	CellSpacing       float64
+	DefaultPadding    [4]float64
+	HasDefaultPadding [4]bool
+	Floating          *WordTableFloat
+	ExplicitBorders   [6]bool
+	BorderStyles      [6]string
+	Shading           *gfxgo.Color
+	StyleID           string
+}
+
+// WordTableRow 表示表格单行高度约束、跨页行为与单元格序列
+type WordTableRow struct {
+	Height      float64
+	ExactHeight bool
+	CantSplit   bool
+	IsHeader    bool
+	Cells       []WordTableCell
+	GridBefore  int
+	GridAfter   int
+	WidthBefore float64
+	WidthAfter  float64
+}
+
+// WordTableCell 表示表格单元格的合并跨度、对齐、底色、边框、斜线、竖排、内边距与块内容
+type WordTableCell struct {
+	Width           float64
+	ColSpan         int
+	RowSpan         int
+	VMergeContinue  bool
+	VAlign          string
+	Shading         *gfxgo.Color
+	Borders         [4]*SceneStroke
+	Padding         [4]float64
+	Blocks          []WordBlock
+	WidthPct        float64
+	HasPadding      [4]bool
+	ExplicitBorders [4]bool
+	BorderStyles    [4]string
+	DiagTL2BR       *SceneStroke
+	DiagTR2BL       *SceneStroke
+	TextDirection   string
+	NoWrap          bool
+	borderSpecs     [4]docxBorderSpec
+}
+
+// docxEmbeddedFont 保存fontTable中解析出的文档内嵌字体及其ODTTF混淆密钥
+type docxEmbeddedFont struct {
+	family string
+	style  string
+	data   []byte
+	guid   string
+}
+
+// docxBorderSpec 表示XML边框解析后的显式可见或隐藏规格与冲突仲裁参数
+type docxBorderSpec struct {
+	set    bool
+	none   bool
+	style  string
+	space  float64
+	rawSz  float64
+	stroke *SceneStroke
+}
+
+// docxRPr 表示带显式标记的Word字符样式属性集合
+type docxRPr struct {
+	styleID         string
+	hasFontAscii    bool
+	fontAscii       string
+	hasFontHAnsi    bool
+	fontHAnsi       string
+	hasFontEA       bool
+	fontEA          string
+	hasFontCS       bool
+	fontCS          string
+	hasAsciiTheme   bool
+	asciiTheme      string
+	hasEATheme      bool
+	eaTheme         string
+	hasCSTheme      bool
+	csTheme         string
+	hint            string
+	langEA          string
+	hasSize         bool
+	sizePt          float64
+	hasBold         bool
+	bold            bool
+	hasItalic       bool
+	italic          bool
+	hasUnderline    bool
+	underline       bool
+	underlineStyle  string
+	hasUnderColor   bool
+	underlineColor  *gfxgo.Color
+	hasStrike       bool
+	strike          bool
+	hasDoubleStrike bool
+	doubleStrike    bool
+	hasEm           bool
+	emphasisMark    string
+	hasCharSpacing  bool
+	charSpacing     float64
+	hasCharScaleX   bool
+	charScaleX      float64
+	hasPosition     bool
+	position        float64
+	hasCaps         bool
+	caps            bool
+	hasSmallCaps    bool
+	smallCaps       bool
+	hasHidden       bool
+	hidden          bool
+	hasBorder       bool
+	border          docxBorderSpec
+	hasVertAlign    bool
+	vertAlign       string
+	hasColor        bool
+	color           gfxgo.Color
+	hasHighlight    bool
+	highlight       *gfxgo.Color
+	hasShading      bool
+	shading         *gfxgo.Color
+	hasRTL          bool
+	rtl             bool
+	hasTextFill     bool
+	textFill        *ScenePaint
+	hasTextStroke   bool
+	textStroke      *SceneStroke
+	hasTextEffects  bool
+	textEffects     *SceneEffects
+}
+
+// docxPPr 表示带显式标记的Word段落样式属性集合
+type docxPPr struct {
+	styleID              string
+	hasOutlineLvl        bool
+	outlineLvl           int
+	hasAlign             bool
+	align                string
+	hasSpaceBefore       bool
+	spaceBefore          float64
+	hasSpaceBeforeLines  bool
+	spaceBeforeLines     float64
+	hasSpaceAfter        bool
+	spaceAfter           float64
+	hasSpaceAfterLines   bool
+	spaceAfterLines      float64
+	beforeAutoSpacing    bool
+	afterAutoSpacing     bool
+	hasLine              bool
+	lineSpacing          float64
+	lineRule             string
+	hasIndentLeft        bool
+	indentLeft           float64
+	hasIndentLeftChars   bool
+	indentLeftChars      float64
+	hasIndentRight       bool
+	indentRight          float64
+	hasIndentRightChars  bool
+	indentRightChars     float64
+	hasFirstLine         bool
+	firstLine            float64
+	hasFirstLineChars    bool
+	firstLineChars       float64
+	hasKeepNext          bool
+	keepNext             bool
+	hasKeepLines         bool
+	keepLines            bool
+	hasPageBreakBefore   bool
+	pageBreakBefore      bool
+	hasContextualSpacing bool
+	contextualSpacing    bool
+	hasWidowControl      bool
+	widowControl         bool
+	hasSnapToGrid        bool
+	snapToGrid           bool
+	hasBidi              bool
+	bidi                 bool
+	hasKinsoku           bool
+	kinsoku              bool
+	hasAutoSpaceDE       bool
+	autoSpaceDE          bool
+	hasAutoSpaceDN       bool
+	autoSpaceDN          bool
+	hasOverflowPunct     bool
+	overflowPunct        bool
+	tabs                 []WordTabStop
+	dropCap              *WordDropCap
+	hasNum               bool
+	numID                int
+	ilvl                 int
+	hasShading           bool
+	shading              *gfxgo.Color
+	borders              [4]docxBorderSpec
+	hasRPr               bool
+	rPr                  docxRPr
+}
+
+// docxTblLook 表示表格条件样式生效掩码标志
+type docxTblLook struct {
+	firstRow    bool
+	lastRow     bool
+	firstColumn bool
+	lastColumn  bool
+	noHBand     bool
+	noVBand     bool
+}
+
+// docxTblPr 表示带显式标记的Word表格属性集合
+type docxTblPr struct {
+	styleID        string
+	hasAlign       bool
+	align          string
+	hasIndent      bool
+	indent         float64
+	hasWidth       bool
+	width          float64
+	widthType      string
+	borders        [6]docxBorderSpec
+	hasCellMar     [4]bool
+	cellMar        [4]float64
+	hasLook        bool
+	look           docxTblLook
+	hasLayoutFixed bool
+	layoutFixed    bool
+	hasShading     bool
+	shading        *gfxgo.Color
+	hasCellSpacing bool
+	cellSpacing    float64
+	rowBandSize    int
+	colBandSize    int
+	floating       *WordTableFloat
+	overlap        string
+}
+
+// docxTcPr 表示带显式标记的Word单元格属性集合
+type docxTcPr struct {
+	hasWidth      bool
+	width         float64
+	widthType     string
+	hasSpan       bool
+	gridSpan      int
+	hasVMerge     bool
+	vMerge        string
+	hasVAlign     bool
+	vAlign        string
+	hasShading    bool
+	shading       *gfxgo.Color
+	borders       [4]docxBorderSpec
+	diagTL2BR     docxBorderSpec
+	diagTR2BL     docxBorderSpec
+	hasMar        [4]bool
+	mar           [4]float64
+	hasTextDir    bool
+	textDirection string
+	hasNoWrap     bool
+	noWrap        bool
+}
+
+// docxTblStyleCond 表示表格样式中的单个条件样式覆盖项
+type docxTblStyleCond struct {
+	pPr   docxPPr
+	rPr   docxRPr
+	tblPr docxTblPr
+	tcPr  docxTcPr
+}
+
+// docxStyle 表示styles.xml中的单个样式定义
+type docxStyle struct {
+	id        string
+	typ       string
+	name      string
+	basedOn   string
+	next      string
+	isDefault bool
+	pPr       docxPPr
+	rPr       docxRPr
+	tblPr     docxTblPr
+	tcPr      docxTcPr
+	tblConds  map[string]*docxTblStyleCond
+}
+
+// docxNumLvl 表示numbering.xml中的单级列表格式、重启策略、合法十进制标志、图片符号与缩进定义
+type docxNumLvl struct {
+	ilvl        int
+	start       int
+	hasStart    bool
+	numFmt      string
+	lvlText     string
+	suff        string
+	lvlRestart  int
+	hasRestart  bool
+	isLgl       bool
+	picBulletID int
+	hasPic      bool
+	pPr         docxPPr
+	rPr         docxRPr
+}
+
+// docxAbstractNum 表示numbering.xml中的抽象多级列表定义
+type docxAbstractNum struct {
+	id           int
+	numStyleLink string
+	styleLink    string
+	lvls         map[int]*docxNumLvl
+}
+
+// docxNumOverride 表示具体列表对某级起始值或格式的覆盖项
+type docxNumOverride struct {
+	ilvl             int
+	hasStartOverride bool
+	startOverride    int
+	lvl              *docxNumLvl
+}
+
+// docxNumDef 表示numbering.xml中的具体列表实例定义
+type docxNumDef struct {
+	id            int
+	abstractNumID int
+	overrides     map[int]*docxNumOverride
+}
+
+// docxNumState 维护文档解析期间各多级列表的实时递增计数器
+type docxNumState struct {
+	counters map[int][9]int
+	started  map[int][9]bool
+}
+
+// docxSectSpec 保存从XML解析出的单节属性、分栏、页码、边框与页眉页脚关系ID
+type docxSectSpec struct {
+	pageWidth       float64
+	pageHeight      float64
+	landscape       bool
+	marginTop       float64
+	marginBottom    float64
+	marginLeft      float64
+	marginRight     float64
+	headerDist      float64
+	footerDist      float64
+	gutter          float64
+	gutterTop       bool
+	differentFirst  bool
+	sectionType     string
+	columns         *WordColumns
+	pageNumStart    int
+	hasPageNumStart bool
+	pageNumFormat   string
+	pageBorders     *WordPageBorders
+	docGrid         *WordDocGrid
+	textDirection   string
+	verticalAlign   string
+	bidi            bool
+	headerRID       string
+	footerRID       string
+	firstHeaderRID  string
+	firstFooterRID  string
+	evenHeaderRID   string
+	evenFooterRID   string
+}
+
+// docxTableCtx 描述单元格在表格中的行列位置及命中的表格样式继承环境
+type docxTableCtx struct {
+	tblStyle    *docxStyle
+	tblConds    map[string]*docxTblStyleCond
+	tblPr       docxTblPr
+	rowIdx      int
+	rowCount    int
+	colIdx      int
+	colCount    int
+	rowBandSize int
+	colBandSize int
+}
+
+// docxFieldFrame 表示复杂域嵌套栈中的单层域状态
+type docxFieldFrame struct {
+	phase          int
+	instr          strings.Builder
+	rPr            docxRPr
+	linkURI        string
+	activeLink     string
+	suppress       bool
+	hasResultText  bool
+	pendingFormula string
+	pendingFmt     string
+	rawInstr       string
+	resultStartIdx int
+}
+
+// docxRawChild 表示段落解析期间尚未完成最终字符样式继承的原始内联原子
+type docxRawChild struct {
+	rPr         docxRPr
+	text        string
+	linkURI     string
+	tab         bool
+	ptab        *WordPosTab
+	br          bool
+	breakClear  string
+	pageBreak   bool
+	colBreak    bool
+	img         *WordImage
+	shape       *WordShape
+	math        *WordMath
+	ruby        *WordRuby
+	chart       *WordChart
+	smartArt    *WordSmartArt
+	vml         *WordVML
+	sdt         *WordSDT
+	sdtRaw      []docxRawChild
+	footnoteID  int
+	endnoteID   int
+	fieldInstr  string
+	fieldFormat string
+	bookmarks   []string
+	commentIDs  []int
+	revision    *WordRevision
+}
+
+// docxParser 封装DOCX整包解析状态与样式、编号、域栈、书签、SDT与主题缓存
+type docxParser struct {
+	pkg             *opcPackage
+	mainPart        string
+	props           DocProperties
+	theme           *themeData
+	docDefaultPPr   docxPPr
+	docDefaultRPr   docxRPr
+	styles          map[string]*docxStyle
+	styleOrder      []string
+	defaultParaID   string
+	defaultTableID  string
+	abstractNums    map[int]*docxAbstractNum
+	nums            map[int]*docxNumDef
+	picBullets      map[int]*WordImage
+	numState        docxNumState
+	evenOddHeaders  bool
+	mirrorMargins   bool
+	gutterAtTop     bool
+	defaultTabStop  float64
+	trackRevisions  bool
+	updateFields    bool
+	protection      *WordProtection
+	embeddedFonts   []docxEmbeddedFont
+	hfCache         map[string]*WordHeaderFooter
+	styleChainCache map[string][]*docxStyle
+	fieldStack      []*docxFieldFrame
+	seqCounters     map[string]int
+	activeBookmarks map[string]string
+	boundBookmarks  map[string]bool
+	bookmarkTexts   map[string]*strings.Builder
+	bookmarks       []WordBookmark
+	sdts            []*WordSDT
+	activeComments  []int
+	pageBg          *gfxgo.Color
+	pageBgFill      *ScenePaint
+}
+
+// docxProvider 实现面向Reader的DOCX文档引擎documentProvider
+type docxProvider struct {
+	pkg             *opcPackage
+	defaultFonts    *fontCatalog
+	defaultTabStop  float64
+	mu              sync.Mutex
+	parsed          bool
+	doc             *WordDocument
+	embeddedFonts   []docxEmbeddedFont
+	registeredFonts map[*fontCatalog]bool
+	cachedFonts     *fontCatalog
+	pages           []*PageScene
+	outlinesCache   []OutlineItem
+	closed          bool
+}
+
+// docxInlineKind 标识段落折行阶段的内联原子类型
+type docxInlineKind uint8
+
+// docxInlineItem 表示段落分词断行阶段的最小排版原子
+type docxInlineItem struct {
+	kind          docxInlineKind
+	text          string
+	run           WordRun
+	runIdx        int
+	fontSize      float64
+	ascent        float64
+	descent       float64
+	lineGap       float64
+	width         float64
+	height        float64
+	yShift        float64
+	isSpace       bool
+	isCJK         bool
+	isRTL         bool
+	bidiLevel     int
+	noStart       bool
+	noEnd         bool
+	noBreakBefore bool
+	softHyphen    bool
+	tabAlign      string
+	tabLeader     string
+	glyphs        []positionedGlyph
+}
+
+// docxHorizSpan 表示绕排排除后单行可用的水平区间[L,R]
+type docxHorizSpan struct {
+	L float64
+	R float64
+}
+
+// docxLineItemPos 表示单个内联原子在已完成折行内的水平定位
+type docxLineItemPos struct {
+	item   docxInlineItem
+	x      float64
+	width  float64
+	glyphX []float64
+}
+
+// docxLineBox 表示段落完成折行与对齐后的单行盒子
+type docxLineBox struct {
+	items        []docxLineItemPos
+	xOffset      float64
+	availW       float64
+	contentW     float64
+	height       float64
+	ascent       float64
+	descent      float64
+	baselineOff  float64
+	pageBreakEnd bool
+	colBreakEnd  bool
+	clearFloat   string
+	barTabs      []float64
+	startItem    int
+	endItem      int
+	maxRunIdx    int
+	firstRunIdx  int
+}
+
+// docxFloatObj 表示待放置或已放置的浮动图片、矢量形状、图表、SmartArt或VML对象
+type docxFloatObj struct {
+	runIdx   int
+	image    *WordImage
+	shape    *WordShape
+	chart    *WordChart
+	smartArt *WordSmartArt
+	vml      *WordVML
+}
+
+// docxFloatExclude 表示页面上浮动对象形成的正文绕排排除区域
+type docxFloatExclude struct {
+	rect     gfxgo.Rect
+	wrap     string
+	wrapText string
+	poly     []gfxgo.Point
+	polyBox  gfxgo.Rect
+	distL    float64
+	distR    float64
+}
+
+// docxZElement 保存带Z-order层叠顺序的场景元素组
+type docxZElement struct {
+	z     int
+	elems []SceneElement
+}
+
+// docxColSepSeg 记录多栏区域待绘制的栏间垂直分隔线段
+type docxColSepSeg struct {
+	x  float64
+	y0 float64
+	y1 float64
+}
+
+// docxPageFootnote 保存已分配至单页底部待绘制的脚注片段
+type docxPageFootnote struct {
+	num       int
+	height    float64
+	elems     []SceneElement
+	links     []SceneLink
+	continued bool
+}
+
+// docxBookmarkLoc 记录书签在最终分页后的页索引与纵坐标
+type docxBookmarkLoc struct {
+	page int
+	top  float64
+}
+
+// docxStyleRefRec 记录用于STYLEREF域查询的段落样式与文本记录
+type docxStyleRefRec struct {
+	page     int
+	styleKey string
+	text     string
+}
+
+// docxPageBlockSpan 记录单页正文内每个逻辑块在切片中的元素区间以支持VerticalAlign垂直分布
+type docxPageBlockSpan struct {
+	bgStart    int
+	bgEnd      int
+	bodyStart  int
+	bodyEnd    int
+	linkStart  int
+	linkEnd    int
+	tableStart int
+	tableEnd   int
+	y0         float64
+	y1         float64
+}
+
+// docxDynamicTextRec 记录页面上真实动态域SceneText对应的域指令与格式开关
+type docxDynamicTextRec struct {
+	fieldInstr string
+	fieldFmt   string
+}
+
+// docxColRegionSnap 保存多栏区域起始快照以支持Continuous分节前等高二分平衡重排
+type docxColRegionSnap struct {
+	active       bool
+	partial      bool
+	pagesLen     int
+	pendingFnLen int
+	bgLen        int
+	bgZLen       int
+	bodyLen      int
+	fgLen        int
+	fgZLen       int
+	linkLen      int
+	tableLen     int
+	exclLen      int
+	placedLen    int
+	fnLen        int
+	colSepsLen   int
+	blockSpanLen int
+	outlineLen   int
+	styleRefLen  int
+	footnoteSeq  int
+	endnoteSeq   int
+	usedEndLen   int
+	nextTableID  int
+	colTopY      float64
+	maxY         float64
+	hasContent   bool
+	prevAfter    float64
+	prevStyleID  string
+	prevBarTabs  []float64
+	prevBarY     float64
+	bookmarkLocs map[string]docxBookmarkLoc
+	lineAlignByY map[int]string
+	dynamicTexts map[*SceneText]docxDynamicTextRec
+	blocks       []WordBlock
+}
+
+// docxCellSplitState 维护单个跨页拆行单元格的块级流式分页进度
+type docxCellSplitState struct {
+	cl           docxCellLayout
+	origin       *docxCellLayout
+	blocks       []WordBlock
+	blockIdx     int
+	curPara      *WordParagraph
+	curLines     []docxLineBox
+	curLineIdx   int
+	curParaFirst bool
+	curTbl       *WordTable
+	curTblCols   []float64
+	curTblRowH   []float64
+	curTblCells  [][]docxCellLayout
+	curTblRowIdx int
+	curVertDone  bool
+	prevAfter    float64
+	prevStyle    string
+	done         bool
+}
+
+// docxPageBuilder 保存单页流式分页期间的分层显示元素、多栏状态、脚注与元数据
+type docxPageBuilder struct {
+	index        int
+	secIdx       int
+	pageInSec    int
+	dispPageNum  int
+	isBlankPad   bool
+	sec          *WordSection
+	hfSec        *WordSection
+	hfSecIdx     int
+	borderSec    *WordSection
+	width        float64
+	height       float64
+	curY         float64
+	minY         float64
+	maxY         float64
+	origMaxY     float64
+	hasContent   bool
+	prevAfter    float64
+	prevStyleID  string
+	prevBarTabs  []float64
+	prevBarY     float64
+	colIdx       int
+	colCount     int
+	colBounds    [][2]float64
+	colTopY      float64
+	colMaxBottom float64
+	colSep       bool
+	colSeps      []docxColSepSeg
+	colSnap      docxColRegionSnap
+	bgElements   []SceneElement
+	bgZFloats    []docxZElement
+	bodyElements []SceneElement
+	fgElements   []SceneElement
+	fgZFloats    []docxZElement
+	hfElements   []SceneElement
+	links        []SceneLink
+	tables       []SceneTable
+	excludes     []docxFloatExclude
+	placedFloats []gfxgo.Rect
+	footnotes    []docxPageFootnote
+	lineAlignByY map[int]string
+	dynamicTexts map[*SceneText]docxDynamicTextRec
+	blockSpans   []docxPageBlockSpan
+}
+
+// docxOutlineMark 记录排版阶段捕获的标题大纲锚点
+type docxOutlineMark struct {
+	title string
+	level int
+	page  int
+	top   float64
+}
+
+// docxLayoutEngine 管理整份WordDocument的流式分页、脚注尾注、书签与场景生成状态
+type docxLayoutEngine struct {
+	doc              *WordDocument
+	fonts            *fontCatalog
+	tabStop          float64
+	sections         []*WordSection
+	pages            []*docxPageBuilder
+	curPage          *docxPageBuilder
+	outlineMarks     []docxOutlineMark
+	bookmarkLocs     map[string]docxBookmarkLoc
+	styleRefs        []docxStyleRefRec
+	styleAliases     map[string][]string
+	footnoteByID     map[int]*WordNote
+	endnoteByID      map[int]*WordNote
+	footnoteSeq      int
+	endnoteSeq       int
+	usedEndnotes     []int
+	usedEndnoteSet   map[int]int
+	pendingFootnotes []docxPageFootnote
+	nextTableID      int
+	balancingMode    bool
+	balanceOverflow  bool
+	balancePageMaxY  float64
+}
+
+// docxCellLayout 保存单个表格单元格预排版后的内容高度与相对定位场景片段
+type docxCellLayout struct {
+	row        int
+	col        int
+	colSpan    int
+	rowSpan    int
+	cell       WordTableCell
+	contentW   float64
+	contentH   float64
+	elements   []SceneElement
+	links      []SceneLink
+	plainText  string
+	firstAlign string
+}
+
+// docxRawTableCellTemp 保存两趟表格解析期间的单元格原始XML与跨度元数据
+type docxRawTableCellTemp struct {
+	tcPr     docxTcPr
+	blocks   []WordBlock
+	rawXML   []byte
+	gridSpan int
+}
+
+// docxRawTableRowTemp 保存表格单行解析期间的临时行属性与单元格列表
+type docxRawTableRowTemp struct {
+	height      float64
+	exactHeight bool
+	cantSplit   bool
+	isHeader    bool
+	gridBefore  int
+	gridAfter   int
+	widthBefore float64
+	widthAfter  float64
+	cells       []docxRawTableCellTemp
+}
+
+// init 向顶层阅读器注册DOCX格式解析与排版提供者工厂
+func init() {
+	registerFormatProvider(FormatDOCX, newDOCXProvider)
+}
+
+// newDOCXProvider 构建基于已打开OPC容器的DOCX文档引擎提供者
+// 入参: pkg 已打开的OPC容器包, cfg 阅读器配置
+// 返回: documentProvider 文档提供者, error 错误信息
+func newDOCXProvider(pkg *opcPackage, cfg *readerConfig) (documentProvider, error) {
+	var defFonts *fontCatalog
+	if cfg != nil {
+		defFonts = newFontCatalogWithOptions(cfg.fontOpts, cfg.warning)
+	} else {
+		defFonts = newFontCatalogWithOptions(FontOptions{}, nil)
+	}
+	return &docxProvider{
+		pkg:             pkg,
+		defaultFonts:    defFonts,
+		defaultTabStop:  docxDefaultTabStop,
+		registeredFonts: make(map[*fontCatalog]bool),
+	}, nil
+}
+
+// docxParseOnOff 解析OOXML开关属性（缺省为true，0/false/off/none为false）
+// 入参: sc XML扫描器
+// 返回: bool 开关布尔值
+func docxParseOnOff(sc *xmlScanner) bool {
+	val, ok := sc.attrString("val")
+	if !ok || val == "" {
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(val))
+	return low != "0" && low != "false" && low != "off" && low != "none"
+}
+
+// docxDefaultSection 返回符合Word标准的默认A4节几何配置
+// 返回: WordSection 默认节配置
+func docxDefaultSection() WordSection {
+	return WordSection{
+		PageWidth:    docxDefaultPageWidth,
+		PageHeight:   docxDefaultPageHeight,
+		MarginTop:    docxDefaultMarginTop,
+		MarginBottom: docxDefaultMarginBot,
+		MarginLeft:   docxDefaultMarginLeft,
+		MarginRight:  docxDefaultMarginRight,
+		HeaderDist:   docxDefaultHeaderDist,
+		FooterDist:   docxDefaultFooterDist,
+	}
+}
+
+// docxDefaultSectSpec 返回带默认A4页面与标准边距的节规格
+// 返回: docxSectSpec 默认节规格
+func docxDefaultSectSpec() docxSectSpec {
+	return docxSectSpec{
+		pageWidth:    docxDefaultPageWidth,
+		pageHeight:   docxDefaultPageHeight,
+		marginTop:    docxDefaultMarginTop,
+		marginBottom: docxDefaultMarginBot,
+		marginLeft:   docxDefaultMarginLeft,
+		marginRight:  docxDefaultMarginRight,
+		headerDist:   docxDefaultHeaderDist,
+		footerDist:   docxDefaultFooterDist,
+	}
+}
+
+// docxApplyTintShade 对主题基色按Word两位十六进制themeTint或themeShade调整明暗
+// 入参: base 基础颜色, tintHex 提亮十六进制值, shadeHex 变暗十六进制值
+// 返回: gfxgo.Color 调整后颜色
+func docxApplyTintShade(base gfxgo.Color, tintHex, shadeHex string) gfxgo.Color {
+	r, g, b := float64(base.R), float64(base.G), float64(base.B)
+	if tintHex != "" {
+		if v, err := strconv.ParseUint(strings.TrimSpace(tintHex), 16, 16); err == nil {
+			t := clamp01(float64(v) / 255.0)
+			r = r*t + (1.0 - t)
+			g = g*t + (1.0 - t)
+			b = b*t + (1.0 - t)
+		}
+	}
+	if shadeHex != "" {
+		if v, err := strconv.ParseUint(strings.TrimSpace(shadeHex), 16, 16); err == nil {
+			s := clamp01(float64(v) / 255.0)
+			r *= s
+			g *= s
+			b *= s
+		}
+	}
+	return gfxgo.Color{R: float32(clamp01(r)), G: float32(clamp01(g)), B: float32(clamp01(b)), A: base.A}
+}
+
+// docxResolveWordColor 解析Word颜色属性（val/themeColor/themeTint/themeShade）
+// 入参: val 颜色十六进制值, themeClr 主题色槽名, themeTint 主题提亮值, themeShade 主题变暗值, theme 主题数据
+// 返回: gfxgo.Color 解析后颜色, bool 是否存在有效颜色
+func docxResolveWordColor(val, themeClr, themeTint, themeShade string, theme *themeData) (gfxgo.Color, bool) {
+	if themeClr != "" {
+		slot := docxThemeColorMap[strings.ToLower(strings.TrimSpace(themeClr))]
+		if slot == "" {
+			slot = themeClr
+		}
+		th := theme
+		if th == nil {
+			th = defaultTheme()
+		}
+		if c, ok := th.Colors[slot]; ok {
+			return docxApplyTintShade(c, themeTint, themeShade), true
+		}
+	}
+	v := strings.TrimSpace(val)
+	if v == "" || strings.EqualFold(v, "auto") || strings.EqualFold(v, "nil") || strings.EqualFold(v, "none") {
+		return gfxgo.Color{}, false
+	}
+	return parseHexRGB(v)
+}
+
+// docxMergeBorderSpec 按后覆盖前原则合并两个边框规格
+// 入参: dst 目标边框规格指针, src 源边框规格
+func docxMergeBorderSpec(dst *docxBorderSpec, src docxBorderSpec) {
+	if src.set {
+		*dst = src
+	}
+}
+
+// docxMergeTabs 按ECMA-376规则合并两级制表位列表（支持clear清除继承位置并按Pos升序）
+// 入参: dst 父级制表位列表, src 子级制表位列表
+// 返回: []WordTabStop 合并并排序后的制表位列表
+func docxMergeTabs(dst []WordTabStop, src []WordTabStop) []WordTabStop {
+	if len(src) == 0 {
+		return dst
+	}
+	out := append([]WordTabStop(nil), dst...)
+	for _, st := range src {
+		if strings.EqualFold(st.Align, "clear") {
+			kept := out[:0]
+			for _, ex := range out {
+				if math.Abs(ex.Pos-st.Pos) > 0.5 {
+					kept = append(kept, ex)
+				}
+			}
+			out = kept
+			continue
+		}
+		replaced := false
+		for i := range out {
+			if math.Abs(out[i].Pos-st.Pos) <= 0.5 {
+				out[i] = st
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			out = append(out, st)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Pos < out[j].Pos
+	})
+	return out
+}
+
+// docxMergeRPr 将子级字符属性叠加合并至目标字符属性
+// 入参: dst 目标字符属性指针, src 源字符属性
+func docxMergeRPr(dst *docxRPr, src docxRPr) {
+	if src.styleID != "" {
+		dst.styleID = src.styleID
+	}
+	if src.hasFontAscii {
+		dst.hasFontAscii = true
+		dst.fontAscii = src.fontAscii
+	}
+	if src.hasFontHAnsi {
+		dst.hasFontHAnsi = true
+		dst.fontHAnsi = src.fontHAnsi
+	}
+	if src.hasFontEA {
+		dst.hasFontEA = true
+		dst.fontEA = src.fontEA
+	}
+	if src.hasFontCS {
+		dst.hasFontCS = true
+		dst.fontCS = src.fontCS
+	}
+	if src.hasAsciiTheme {
+		dst.hasAsciiTheme = true
+		dst.asciiTheme = src.asciiTheme
+	}
+	if src.hasEATheme {
+		dst.hasEATheme = true
+		dst.eaTheme = src.eaTheme
+	}
+	if src.hasCSTheme {
+		dst.hasCSTheme = true
+		dst.csTheme = src.csTheme
+	}
+	if src.hint != "" {
+		dst.hint = src.hint
+	}
+	if src.langEA != "" {
+		dst.langEA = src.langEA
+	}
+	if src.hasSize {
+		dst.hasSize = true
+		dst.sizePt = src.sizePt
+	}
+	if src.hasBold {
+		dst.hasBold = true
+		dst.bold = src.bold
+	}
+	if src.hasItalic {
+		dst.hasItalic = true
+		dst.italic = src.italic
+	}
+	if src.hasUnderline {
+		dst.hasUnderline = true
+		dst.underline = src.underline
+		dst.underlineStyle = src.underlineStyle
+	}
+	if src.hasUnderColor {
+		dst.hasUnderColor = true
+		dst.underlineColor = src.underlineColor
+	}
+	if src.hasStrike {
+		dst.hasStrike = true
+		dst.strike = src.strike
+	}
+	if src.hasDoubleStrike {
+		dst.hasDoubleStrike = true
+		dst.doubleStrike = src.doubleStrike
+	}
+	if src.hasEm {
+		dst.hasEm = true
+		dst.emphasisMark = src.emphasisMark
+	}
+	if src.hasCharSpacing {
+		dst.hasCharSpacing = true
+		dst.charSpacing = src.charSpacing
+	}
+	if src.hasCharScaleX {
+		dst.hasCharScaleX = true
+		dst.charScaleX = src.charScaleX
+	}
+	if src.hasPosition {
+		dst.hasPosition = true
+		dst.position = src.position
+	}
+	if src.hasCaps {
+		dst.hasCaps = true
+		dst.caps = src.caps
+	}
+	if src.hasSmallCaps {
+		dst.hasSmallCaps = true
+		dst.smallCaps = src.smallCaps
+	}
+	if src.hasHidden {
+		dst.hasHidden = true
+		dst.hidden = src.hidden
+	}
+	if src.hasBorder {
+		dst.hasBorder = true
+		dst.border = src.border
+	}
+	if src.hasVertAlign {
+		dst.hasVertAlign = true
+		dst.vertAlign = src.vertAlign
+	}
+	if src.hasColor {
+		dst.hasColor = true
+		dst.color = src.color
+	}
+	if src.hasHighlight {
+		dst.hasHighlight = true
+		dst.highlight = src.highlight
+	}
+	if src.hasShading {
+		dst.hasShading = true
+		dst.shading = src.shading
+	}
+	if src.hasRTL {
+		dst.hasRTL = true
+		dst.rtl = src.rtl
+	}
+	if src.hasTextFill {
+		dst.hasTextFill = true
+		dst.textFill = src.textFill
+	}
+	if src.hasTextStroke {
+		dst.hasTextStroke = true
+		dst.textStroke = src.textStroke
+	}
+	if src.hasTextEffects {
+		dst.hasTextEffects = true
+		dst.textEffects = src.textEffects
+	}
+}
+
+// docxMergePPr 将子级段落属性叠加合并至目标段落属性
+// 入参: dst 目标段落属性指针, src 源段落属性
+func docxMergePPr(dst *docxPPr, src docxPPr) {
+	if src.styleID != "" {
+		dst.styleID = src.styleID
+	}
+	if src.hasOutlineLvl {
+		dst.hasOutlineLvl = true
+		dst.outlineLvl = src.outlineLvl
+	}
+	if src.hasAlign {
+		dst.hasAlign = true
+		dst.align = src.align
+	}
+	if src.hasSpaceBefore {
+		dst.hasSpaceBefore = true
+		dst.spaceBefore = src.spaceBefore
+	}
+	if src.hasSpaceBeforeLines {
+		dst.hasSpaceBeforeLines = true
+		dst.spaceBeforeLines = src.spaceBeforeLines
+	}
+	if src.hasSpaceAfter {
+		dst.hasSpaceAfter = true
+		dst.spaceAfter = src.spaceAfter
+	}
+	if src.hasSpaceAfterLines {
+		dst.hasSpaceAfterLines = true
+		dst.spaceAfterLines = src.spaceAfterLines
+	}
+	if src.beforeAutoSpacing {
+		dst.beforeAutoSpacing = true
+	}
+	if src.afterAutoSpacing {
+		dst.afterAutoSpacing = true
+	}
+	if src.hasLine {
+		dst.hasLine = true
+		dst.lineSpacing = src.lineSpacing
+		dst.lineRule = src.lineRule
+	}
+	if src.hasIndentLeft {
+		dst.hasIndentLeft = true
+		dst.indentLeft = src.indentLeft
+	}
+	if src.hasIndentLeftChars {
+		dst.hasIndentLeftChars = true
+		dst.indentLeftChars = src.indentLeftChars
+	}
+	if src.hasIndentRight {
+		dst.hasIndentRight = true
+		dst.indentRight = src.indentRight
+	}
+	if src.hasIndentRightChars {
+		dst.hasIndentRightChars = true
+		dst.indentRightChars = src.indentRightChars
+	}
+	if src.hasFirstLine {
+		dst.hasFirstLine = true
+		dst.firstLine = src.firstLine
+	}
+	if src.hasFirstLineChars {
+		dst.hasFirstLineChars = true
+		dst.firstLineChars = src.firstLineChars
+	}
+	if src.hasKeepNext {
+		dst.hasKeepNext = true
+		dst.keepNext = src.keepNext
+	}
+	if src.hasKeepLines {
+		dst.hasKeepLines = true
+		dst.keepLines = src.keepLines
+	}
+	if src.hasPageBreakBefore {
+		dst.hasPageBreakBefore = true
+		dst.pageBreakBefore = src.pageBreakBefore
+	}
+	if src.hasContextualSpacing {
+		dst.hasContextualSpacing = true
+		dst.contextualSpacing = src.contextualSpacing
+	}
+	if src.hasWidowControl {
+		dst.hasWidowControl = true
+		dst.widowControl = src.widowControl
+	}
+	if src.hasSnapToGrid {
+		dst.hasSnapToGrid = true
+		dst.snapToGrid = src.snapToGrid
+	}
+	if src.hasBidi {
+		dst.hasBidi = true
+		dst.bidi = src.bidi
+	}
+	if src.hasKinsoku {
+		dst.hasKinsoku = true
+		dst.kinsoku = src.kinsoku
+	}
+	if src.hasAutoSpaceDE {
+		dst.hasAutoSpaceDE = true
+		dst.autoSpaceDE = src.autoSpaceDE
+	}
+	if src.hasAutoSpaceDN {
+		dst.hasAutoSpaceDN = true
+		dst.autoSpaceDN = src.autoSpaceDN
+	}
+	if src.hasOverflowPunct {
+		dst.hasOverflowPunct = true
+		dst.overflowPunct = src.overflowPunct
+	}
+	if len(src.tabs) > 0 {
+		dst.tabs = docxMergeTabs(dst.tabs, src.tabs)
+	}
+	if src.dropCap != nil {
+		cp := *src.dropCap
+		dst.dropCap = &cp
+	}
+	if src.hasNum {
+		dst.hasNum = true
+		dst.numID = src.numID
+		dst.ilvl = src.ilvl
+	}
+	if src.hasShading {
+		dst.hasShading = true
+		dst.shading = src.shading
+	}
+	for i := 0; i < 4; i++ {
+		docxMergeBorderSpec(&dst.borders[i], src.borders[i])
+	}
+	if src.hasRPr {
+		dst.hasRPr = true
+		docxMergeRPr(&dst.rPr, src.rPr)
+	}
+}
+
+// docxMergeTblPr 将子级表格属性叠加合并至目标表格属性
+// 入参: dst 目标表格属性指针, src 源表格属性
+func docxMergeTblPr(dst *docxTblPr, src docxTblPr) {
+	if src.styleID != "" {
+		dst.styleID = src.styleID
+	}
+	if src.hasAlign {
+		dst.hasAlign = true
+		dst.align = src.align
+	}
+	if src.hasIndent {
+		dst.hasIndent = true
+		dst.indent = src.indent
+	}
+	if src.hasWidth {
+		dst.hasWidth = true
+		dst.width = src.width
+		dst.widthType = src.widthType
+	}
+	for i := 0; i < 6; i++ {
+		docxMergeBorderSpec(&dst.borders[i], src.borders[i])
+	}
+	for i := 0; i < 4; i++ {
+		if src.hasCellMar[i] {
+			dst.hasCellMar[i] = true
+			dst.cellMar[i] = src.cellMar[i]
+		}
+	}
+	if src.hasLook {
+		dst.hasLook = true
+		dst.look = src.look
+	}
+	if src.hasLayoutFixed {
+		dst.hasLayoutFixed = true
+		dst.layoutFixed = src.layoutFixed
+	}
+	if src.hasShading {
+		dst.hasShading = true
+		dst.shading = src.shading
+	}
+	if src.hasCellSpacing {
+		dst.hasCellSpacing = true
+		dst.cellSpacing = src.cellSpacing
+	}
+	if src.rowBandSize > 0 {
+		dst.rowBandSize = src.rowBandSize
+	}
+	if src.colBandSize > 0 {
+		dst.colBandSize = src.colBandSize
+	}
+	if src.floating != nil {
+		cp := *src.floating
+		dst.floating = &cp
+	}
+	if src.overlap != "" {
+		dst.overlap = src.overlap
+		if dst.floating != nil && dst.floating.Overlap == "" {
+			dst.floating.Overlap = src.overlap
+		}
+	}
+}
+
+// docxMergeTcPr 将子级单元格属性叠加合并至目标单元格属性
+// 入参: dst 目标单元格属性指针, src 源单元格属性
+func docxMergeTcPr(dst *docxTcPr, src docxTcPr) {
+	if src.hasWidth {
+		dst.hasWidth = true
+		dst.width = src.width
+		dst.widthType = src.widthType
+	}
+	if src.hasSpan {
+		dst.hasSpan = true
+		dst.gridSpan = src.gridSpan
+	}
+	if src.hasVMerge {
+		dst.hasVMerge = true
+		dst.vMerge = src.vMerge
+	}
+	if src.hasVAlign {
+		dst.hasVAlign = true
+		dst.vAlign = src.vAlign
+	}
+	if src.hasShading {
+		dst.hasShading = true
+		dst.shading = src.shading
+	}
+	for i := 0; i < 4; i++ {
+		docxMergeBorderSpec(&dst.borders[i], src.borders[i])
+		if src.hasMar[i] {
+			dst.hasMar[i] = true
+			dst.mar[i] = src.mar[i]
+		}
+	}
+	docxMergeBorderSpec(&dst.diagTL2BR, src.diagTL2BR)
+	docxMergeBorderSpec(&dst.diagTR2BL, src.diagTR2BL)
+	if src.hasTextDir {
+		dst.hasTextDir = true
+		dst.textDirection = src.textDirection
+	}
+	if src.hasNoWrap {
+		dst.hasNoWrap = true
+		dst.noWrap = src.noWrap
+	}
+}
+
+// docxParseTblW 解析表格或单元格宽度值并按单位换算为pt或百分比比例
+// 入参: sc XML扫描器
+// 返回: float64 换算后宽度值或比例, string 宽度单位类型, bool 是否解析成功
+func docxParseTblW(sc *xmlScanner) (float64, string, bool) {
+	typ := strings.ToLower(strings.TrimSpace(sc.attrValue("type")))
+	v, ok := parseFloatBytes(attrOrEmpty(sc, "w"))
+	if !ok {
+		return 0, typ, false
+	}
+	switch typ {
+	case "", "dxa":
+		return twipsToPt(v), "dxa", true
+	case "pct":
+		return v / 5000.0, "pct", true
+	case "auto", "nil":
+		return 0, typ, true
+	}
+	return twipsToPt(v), typ, true
+}
+
+// docxParseShading 解析w:shd底纹填充色
+// 入参: sc XML扫描器, theme 主题数据
+// 返回: *gfxgo.Color 解析后底纹色指针, bool 是否存在底纹属性
+func docxParseShading(sc *xmlScanner, theme *themeData) (*gfxgo.Color, bool) {
+	val := strings.ToLower(strings.TrimSpace(sc.attrValue("val")))
+	if val == "nil" || val == "none" {
+		return nil, true
+	}
+	if c, ok := docxResolveWordColor(sc.attrValue("fill"), sc.attrValue("themeFill"), sc.attrValue("themeFillTint"), sc.attrValue("themeFillShade"), theme); ok {
+		return &c, true
+	}
+	if val == "solid" {
+		if c, ok := docxResolveWordColor(sc.attrValue("color"), sc.attrValue("themeColor"), sc.attrValue("themeTint"), sc.attrValue("themeShade"), theme); ok {
+			return &c, true
+		}
+	}
+	return nil, false
+}
+
+// docxContainsCJK 判断文本中是否包含中日韩表意字符或全角标点
+// 入参: s 待检测文本
+// 返回: bool 是否包含中日韩字符
+func docxContainsCJK(s string) bool {
+	for _, r := range s {
+		if isCJKRune(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// docxResolveFontSlots 从docxRPr与主题方案分别解析拉丁、东亚与复杂脚本三槽有效字体族名
+// 入参: rPr 字符属性, theme 主题数据
+// 返回: string 拉丁字体族名, string 东亚字体族名, string 复杂脚本字体族名
+func docxResolveFontSlots(rPr docxRPr, theme *themeData) (latin, ea, cs string) {
+	script := docxParseLangScript(rPr.langEA)
+	if rPr.hasFontAscii && rPr.fontAscii != "" {
+		latin = theme.resolveThemeFont(rPr.fontAscii, "latin")
+	} else if rPr.hasFontHAnsi && rPr.fontHAnsi != "" {
+		latin = theme.resolveThemeFont(rPr.fontHAnsi, "latin")
+	} else if rPr.hasAsciiTheme && rPr.asciiTheme != "" {
+		latin = theme.resolveThemeFont(rPr.asciiTheme, "latin")
+	}
+	if rPr.hasFontEA && rPr.fontEA != "" {
+		ea = theme.resolveThemeFont(rPr.fontEA, script)
+	} else if rPr.hasEATheme && rPr.eaTheme != "" {
+		ea = theme.resolveThemeFont(rPr.eaTheme, script)
+	}
+	if rPr.hasFontCS && rPr.fontCS != "" {
+		cs = theme.resolveThemeFont(rPr.fontCS, "cs")
+	} else if rPr.hasCSTheme && rPr.csTheme != "" {
+		cs = theme.resolveThemeFont(rPr.csTheme, "cs")
+	}
+	if latin == "" {
+		if ea != "" {
+			latin = ea
+		} else {
+			latin = theme.resolveThemeFont("+mn-lt", "latin")
+		}
+	}
+	if ea == "" {
+		if rPr.hasFontAscii || rPr.hasFontHAnsi {
+			ea = latin
+		} else {
+			ea = theme.resolveThemeFont("+mn-ea", script)
+		}
+	}
+	if cs == "" {
+		cs = latin
+	}
+	return latin, ea, cs
+}
+
+// docxResolveRunFont 按字符集与主题字体规则从docxRPr解析有效字体族名
+// 入参: rPr 字符属性, text 文本内容, theme 主题数据
+// 返回: string 生效字体族名
+func docxResolveRunFont(rPr docxRPr, text string, theme *themeData) string {
+	latin, ea, cs := docxResolveFontSlots(rPr, theme)
+	if rPr.hint == "eastAsia" && ea != "" {
+		return ea
+	}
+	if rPr.hint == "cs" && cs != "" {
+		return cs
+	}
+	if docxContainsCJK(text) && ea != "" {
+		return ea
+	}
+	if containsRTLRune(text) && cs != "" {
+		return cs
+	}
+	return latin
+}
+
+// docxInferHeadingLevel 根据样式标识或样式名识别1至9级标准标题级别
+// 入参: styleID 样式标识, styleName 样式名称
+// 返回: int 标题级别（非标题返回0）
+func docxInferHeadingLevel(styleID, styleName string) int {
+	for _, raw := range []string{styleID, styleName} {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if s == "" {
+			continue
+		}
+		for _, pref := range []string{"heading ", "heading", "标题 ", "标题"} {
+			if strings.HasPrefix(s, pref) {
+				rest := strings.TrimSpace(strings.TrimPrefix(s, pref))
+				if lvl, err := strconv.Atoi(rest); err == nil && lvl >= 1 && lvl <= 9 {
+					return lvl
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// docxFormatLetters 将1起始序号格式化为Excel/Word字母序列（a..z,aa..）
+// 入参: n 正整数序号, upper 是否输出大写字母
+// 返回: string 字母序号文本
+func docxFormatLetters(n int, upper bool) string {
+	if n <= 0 {
+		return ""
+	}
+	base := byte('a')
+	if upper {
+		base = 'A'
+	}
+	var rev []byte
+	for n > 0 {
+		n--
+		rev = append(rev, base+byte(n%26))
+		n /= 26
+	}
+	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+		rev[i], rev[j] = rev[j], rev[i]
+	}
+	return string(rev)
+}
+
+// docxFormatRoman 将正整数格式化为大写罗马数字
+// 入参: n 正整数值
+// 返回: string 罗马数字文本
+func docxFormatRoman(n int) string {
+	if n <= 0 || n > 3999 {
+		return strconv.Itoa(n)
+	}
+	vals := [13]int{1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1}
+	syms := [13]string{"M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"}
+	var sb strings.Builder
+	for i := 0; i < 13; i++ {
+		for n >= vals[i] {
+			sb.WriteString(syms[i])
+			n -= vals[i]
+		}
+	}
+	return sb.String()
+}
+
+// docxFormatChineseNumber 将整数格式化为中文计数序列（一至九千九百九十九）
+// 入参: n 整数值
+// 返回: string 中文数字文本
+func docxFormatChineseNumber(n int) string {
+	digits := [10]string{"零", "一", "二", "三", "四", "五", "六", "七", "八", "九"}
+	if n <= 0 {
+		return digits[0]
+	}
+	if n < 10 {
+		return digits[n]
+	}
+	if n < 20 {
+		if n == 10 {
+			return "十"
+		}
+		return "十" + digits[n%10]
+	}
+	if n >= 10000 {
+		return strconv.Itoa(n)
+	}
+	units := [4]string{"", "十", "百", "千"}
+	var d [4]int
+	d[3] = n / 1000
+	d[2] = (n / 100) % 10
+	d[1] = (n / 10) % 10
+	d[0] = n % 10
+	var sb strings.Builder
+	needZero := false
+	started := false
+	for i := 3; i >= 0; i-- {
+		v := d[i]
+		if v == 0 {
+			if started {
+				needZero = true
+			}
+			continue
+		}
+		if needZero {
+			sb.WriteString("零")
+			needZero = false
+		}
+		sb.WriteString(digits[v])
+		sb.WriteString(units[i])
+		started = true
+	}
+	return sb.String()
+}
+
+// docxNormalizeBullet 将Word项目符号私有区码点规范化为通用Unicode符号
+// 入参: s 原始项目符号文本, fontFamily 符号字体名
+// 返回: string 规范化后的符号文本
+func docxNormalizeBullet(s string, fontFamily string) string {
+	if s == "" {
+		return "•"
+	}
+	if s == "o" || s == "O" {
+		return "◦"
+	}
+	isSym := isSymbolFontFamily(fontFamily)
+	var sb strings.Builder
+	for _, r := range s {
+		if isSym {
+			mapped := mapSymbolFontRune(fontFamily, r)
+			if mapped != r {
+				sb.WriteRune(mapped)
+				continue
+			}
+		}
+		if mapped, ok := docxSymbolBullets[r]; ok {
+			sb.WriteString(mapped)
+		} else {
+			sb.WriteRune(r)
+		}
+	}
+	return sb.String()
+}
+
+// docxReplaceFieldTokens 将文本中的页码与总页数占位符替换为当前实际页码与总页数
+// 入参: text 含占位符文本, pageNum 当前页码, totalPages 总页数
+// 返回: string 替换后文本
+func docxReplaceFieldTokens(text string, pageNum, totalPages int) string {
+	if !strings.ContainsRune(text, '{') {
+		return text
+	}
+	if strings.Contains(text, docxFieldPageToken) {
+		text = strings.ReplaceAll(text, docxFieldPageToken, strconv.Itoa(pageNum))
+	}
+	if strings.Contains(text, docxFieldNumPagesToken) {
+		text = strings.ReplaceAll(text, docxFieldNumPagesToken, strconv.Itoa(totalPages))
+	}
+	return text
+}
+
+// docxEffectiveColor 将未设置Alpha的零值颜色回退为不透明黑色
+// 入参: c 原始颜色
+// 返回: gfxgo.Color 有效渲染颜色
+func docxEffectiveColor(c gfxgo.Color) gfxgo.Color {
+	if c.A == 0 {
+		return gfxgo.Black
+	}
+	return c
+}
+
+// docxRunVisible 按修订显示模式判断单个WordRun是否可见
+// 入参: r 文本Run, mode 修订显示模式
+// 返回: bool 是否可见
+func docxRunVisible(r WordRun, mode string) bool {
+	if r.Hidden {
+		return false
+	}
+	if r.Revision == nil {
+		return true
+	}
+	typ := strings.ToLower(strings.TrimSpace(r.Revision.Type))
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "all":
+		return true
+	case "reject":
+		return typ != "ins" && typ != "moveto"
+	default:
+		return typ != "del" && typ != "movefrom"
+	}
+}
+
+// docxParagraphPlainText 汇总单个段落的列表标签、所有文本Run、公式、拼音与文本框的纯文本
+// 入参: p 段落指针
+// 返回: string 段落纯文本
+func docxParagraphPlainText(p *WordParagraph) string {
+	return docxParagraphPlainTextWithMode(p, "")
+}
+
+// docxParagraphPlainTextWithMode 按指定修订模式汇总单个段落纯文本
+// 入参: p 段落指针, revMode 修订显示模式
+// 返回: string 段落纯文本
+func docxParagraphPlainTextWithMode(p *WordParagraph, revMode string) string {
+	if p == nil {
+		return ""
+	}
+	var sb strings.Builder
+	if p.ListLabel != "" {
+		sb.WriteString(p.ListLabel)
+		if p.ListSuffix == "tab" && !strings.HasSuffix(p.ListLabel, "\t") && !strings.HasSuffix(p.ListLabel, " ") {
+			sb.WriteByte(' ')
+		}
+	}
+	if p.MathPara != nil {
+		docxEnsureMathNode(p.MathPara)
+		mt := p.MathPara.PlainText
+		if mt == "" && p.MathPara.node != nil {
+			mt = ommlExtractPlainText(p.MathPara.node)
+		}
+		if mt != "" {
+			sb.WriteString(mt)
+		}
+	}
+	var visitRuns func(runs []WordRun)
+	visitRuns = func(runs []WordRun) {
+		for _, r := range runs {
+			if !docxRunVisible(r, revMode) {
+				continue
+			}
+			if r.SDT != nil {
+				visitRuns(r.SDT.Runs)
+				continue
+			}
+			if r.Tab || r.PTab != nil {
+				sb.WriteByte('\t')
+			}
+			if r.Text != "" {
+				sb.WriteString(r.Text)
+			}
+			if r.Math != nil {
+				docxEnsureMathNode(r.Math)
+				mt := r.Math.PlainText
+				if mt == "" && r.Math.node != nil {
+					mt = ommlExtractPlainText(r.Math.node)
+				}
+				sb.WriteString(mt)
+			}
+			if r.Ruby != nil {
+				for _, br := range r.Ruby.Base {
+					sb.WriteString(br.Text)
+				}
+			}
+			if r.Break || r.PageBreak || r.ColumnBreak {
+				sb.WriteByte('\n')
+			}
+			if r.Shape != nil {
+				shapeTxt := docxShapePlainTextWithMode(r.Shape, revMode)
+				if shapeTxt != "" {
+					if sb.Len() > 0 {
+						sb.WriteByte(' ')
+					}
+					sb.WriteString(shapeTxt)
+				}
+			}
+			if r.VML != nil {
+				for _, blks := range r.VML.textBoxes {
+					if vt := docxBlocksPlainTextWithMode(blks, revMode); vt != "" {
+						if sb.Len() > 0 {
+							sb.WriteByte(' ')
+						}
+						sb.WriteString(vt)
+					}
+				}
+			}
+		}
+	}
+	visitRuns(p.Runs)
+	return sb.String()
+}
+
+// docxShapePlainTextWithMode 递归汇总形状、组合与画布内全部文本框纯文本
+// 入参: sh 形状指针, revMode 修订显示模式
+// 返回: string 形状内纯文本
+func docxShapePlainTextWithMode(sh *WordShape, revMode string) string {
+	if sh == nil {
+		return ""
+	}
+	var sb strings.Builder
+	if len(sh.Blocks) > 0 {
+		sb.WriteString(docxBlocksPlainTextWithMode(sh.Blocks, revMode))
+	} else if len(sh.Text) > 0 {
+		for i := range sh.Text {
+			if t := docxParagraphPlainTextWithMode(&sh.Text[i], revMode); t != "" {
+				if sb.Len() > 0 {
+					sb.WriteByte(' ')
+				}
+				sb.WriteString(t)
+			}
+		}
+	}
+	for _, ch := range sh.Children {
+		if ct := docxShapePlainTextWithMode(ch, revMode); ct != "" {
+			if sb.Len() > 0 {
+				sb.WriteByte(' ')
+			}
+			sb.WriteString(ct)
+		}
+	}
+	return sb.String()
+}
+
+// docxBlocksPlainText 汇总块列表（含嵌套表格）的全部纯文本内容
+// 入参: blocks 块列表
+// 返回: string 汇总纯文本
+func docxBlocksPlainText(blocks []WordBlock) string {
+	return docxBlocksPlainTextWithMode(blocks, "")
+}
+
+// docxBlocksPlainTextWithMode 按指定修订模式汇总块列表纯文本内容
+// 入参: blocks 块列表, revMode 修订显示模式
+// 返回: string 汇总纯文本
+func docxBlocksPlainTextWithMode(blocks []WordBlock, revMode string) string {
+	var sb strings.Builder
+	for _, blk := range blocks {
+		switch blk.Kind {
+		case "paragraph":
+			if blk.Paragraph != nil {
+				if sb.Len() > 0 {
+					sb.WriteByte('\n')
+				}
+				sb.WriteString(docxParagraphPlainTextWithMode(blk.Paragraph, revMode))
+			}
+		case "table":
+			if blk.Table != nil {
+				for _, row := range blk.Table.Rows {
+					if sb.Len() > 0 {
+						sb.WriteByte('\n')
+					}
+					firstCell := true
+					for _, cell := range row.Cells {
+						if cell.VMergeContinue {
+							continue
+						}
+						if !firstCell {
+							sb.WriteByte('\t')
+						}
+						firstCell = false
+						sb.WriteString(strings.ReplaceAll(docxBlocksPlainTextWithMode(cell.Blocks, revMode), "\n", " "))
+					}
+				}
+			}
+		case "sdt":
+			if blk.SDT != nil && len(blk.SDT.Blocks) > 0 {
+				if st := docxBlocksPlainTextWithMode(blk.SDT.Blocks, revMode); st != "" {
+					if sb.Len() > 0 {
+						sb.WriteByte('\n')
+					}
+					sb.WriteString(st)
+				}
+			}
+		}
+	}
+	return sb.String()
+}
+
+// docxBuildOutlineTree 将扁平大纲锚点序列构建为层级嵌套的OutlineItem目录树
+// 入参: marks 大纲锚点切片
+// 返回: []OutlineItem 顶层目录节点列表
+func docxBuildOutlineTree(marks []docxOutlineMark) []OutlineItem {
+	if len(marks) == 0 {
+		return nil
+	}
+	type buildNode struct {
+		item     OutlineItem
+		children []*buildNode
+	}
+	var rootNodes []*buildNode
+	var stack []*buildNode
+	for _, m := range marks {
+		title := strings.TrimSpace(m.title)
+		if title == "" {
+			continue
+		}
+		bn := &buildNode{
+			item: OutlineItem{
+				Title: title,
+				Level: m.level,
+				Page:  m.page,
+				Top:   m.top,
+			},
+		}
+		for len(stack) > 0 && stack[len(stack)-1].item.Level >= m.level {
+			stack = stack[:len(stack)-1]
+		}
+		if len(stack) == 0 {
+			rootNodes = append(rootNodes, bn)
+		} else {
+			parent := stack[len(stack)-1]
+			parent.children = append(parent.children, bn)
+		}
+		stack = append(stack, bn)
+	}
+	var materialize func(nodes []*buildNode) []OutlineItem
+	materialize = func(nodes []*buildNode) []OutlineItem {
+		if len(nodes) == 0 {
+			return nil
+		}
+		out := make([]OutlineItem, len(nodes))
+		for i, n := range nodes {
+			out[i] = n.item
+			if len(n.children) > 0 {
+				out[i].Children = materialize(n.children)
+			}
+		}
+		return out
+	}
+	return materialize(rootNodes)
+}
+
+// docxRectPath 构造单矩形闭合矢量路径
+// 入参: r 目标矩形
+// 返回: gfxgo.Path 矩形路径
+func docxRectPath(r gfxgo.Rect) gfxgo.Path {
+	var pb gfxgo.PathBuilder
+	pb.AddRect(r)
+	return pb.Build()
+}
+
+// docxLinePath 构造单线段矢量路径
+// 入参: x0 起点横坐标, y0 起点纵坐标, x1 终点横坐标, y1 终点纵坐标
+// 返回: gfxgo.Path 线段路径
+func docxLinePath(x0, y0, x1, y1 float64) gfxgo.Path {
+	var pb gfxgo.PathBuilder
+	pb.MoveTo(gfxgo.Pt(x0, y0))
+	pb.LineTo(gfxgo.Pt(x1, y1))
+	return pb.Build()
+}
+
+// docxTranslateElements 对场景元素列表中的所有坐标施加统一二维平移
+// 入参: elems 场景元素列表, dx 水平偏移量, dy 垂直偏移量
+// 返回: []SceneElement 平移后场景元素列表
+func docxTranslateElements(elems []SceneElement, dx, dy float64) []SceneElement {
+	if len(elems) == 0 {
+		return nil
+	}
+	out := make([]SceneElement, len(elems))
+	tm := gfxgo.Translate(dx, dy)
+	for i, el := range elems {
+		switch el.Kind {
+		case SceneElementText:
+			if el.Text != nil {
+				cp := *el.Text
+				cp.X += dx
+				cp.Y += dy
+				cp.Baseline += dy
+				out[i] = SceneElement{Kind: SceneElementText, Text: &cp}
+			}
+		case SceneElementImage:
+			if el.Image != nil {
+				cp := *el.Image
+				if cp.Matrix.IsZero() || cp.Matrix.IsIdentity() {
+					cp.Bounds = gfxgo.RectXYWH(cp.Bounds.Min.X+dx, cp.Bounds.Min.Y+dy, cp.Bounds.Width(), cp.Bounds.Height())
+				} else {
+					cp.Matrix = tm.Mul(cp.Matrix)
+				}
+				out[i] = SceneElement{Kind: SceneElementImage, Image: &cp}
+			}
+		case SceneElementPath:
+			if el.Path != nil {
+				cp := *el.Path
+				if cp.Matrix.IsZero() || cp.Matrix.IsIdentity() {
+					cp.Matrix = tm
+				} else {
+					cp.Matrix = tm.Mul(cp.Matrix)
+				}
+				out[i] = SceneElement{Kind: SceneElementPath, Path: &cp}
+			}
+		case SceneElementClipPush:
+			if el.Clip != nil {
+				cp := *el.Clip
+				if cp.Matrix.IsZero() || cp.Matrix.IsIdentity() {
+					cp.Matrix = tm
+				} else {
+					cp.Matrix = tm.Mul(cp.Matrix)
+				}
+				out[i] = SceneElement{Kind: SceneElementClipPush, Clip: &cp}
+			}
+		case SceneElementGroupPush:
+			if el.Group != nil {
+				cp := *el.Group
+				if cp.Matrix.IsZero() || cp.Matrix.IsIdentity() {
+					cp.Matrix = tm
+				} else {
+					cp.Matrix = tm.Mul(cp.Matrix)
+				}
+				out[i] = SceneElement{Kind: SceneElementGroupPush, Group: &cp}
+			}
+		default:
+			out[i] = el
+		}
+	}
+	return out
+}
+
+// docxReplaceShapeText 递归替换形状、文本框及其所有嵌套子形状内的占位符
+// 入参: sh 形状指针, keys 排序后的占位符键列表, replacements 占位符替换映射表
+// 返回: int 实际替换次数
+func docxReplaceShapeText(sh *WordShape, keys []string, replacements map[string]string) int {
+	if sh == nil {
+		return 0
+	}
+	total := 0
+	if len(sh.Blocks) > 0 {
+		total += docxReplaceBlocksText(sh.Blocks, keys, replacements)
+	}
+	for j := range sh.Text {
+		total += docxReplaceParagraphText(&sh.Text[j], keys, replacements)
+	}
+	for _, ch := range sh.Children {
+		total += docxReplaceShapeText(ch, keys, replacements)
+	}
+	return total
+}
+
+// docxReplaceParagraphText 在单个段落内执行跨Run安全占位符替换并返回替换次数
+// 入参: p 段落指针, keys 排序后的占位符键列表, replacements 占位符替换映射表
+// 返回: int 实际替换次数
+func docxReplaceParagraphText(p *WordParagraph, keys []string, replacements map[string]string) int {
+	if p == nil || len(p.Runs) == 0 || len(keys) == 0 {
+		return 0
+	}
+	total := 0
+	isTextRun := func(r WordRun) bool {
+		return !r.Tab && r.PTab == nil && !r.Break && !r.PageBreak && !r.ColumnBreak && r.Image == nil && r.Shape == nil && r.Math == nil && r.Ruby == nil && r.Chart == nil && r.SmartArt == nil && r.VML == nil && r.SDT == nil
+	}
+	for i := range p.Runs {
+		if p.Runs[i].SDT != nil {
+			tmp := &WordParagraph{Runs: p.Runs[i].SDT.Runs}
+			total += docxReplaceParagraphText(tmp, keys, replacements)
+			p.Runs[i].SDT.Runs = tmp.Runs
+		}
+		if p.Runs[i].Shape != nil {
+			total += docxReplaceShapeText(p.Runs[i].Shape, keys, replacements)
+		}
+		if p.Runs[i].VML != nil {
+			for k, blks := range p.Runs[i].VML.textBoxes {
+				total += docxReplaceBlocksText(blks, keys, replacements)
+				p.Runs[i].VML.textBoxes[k] = blks
+			}
+		}
+	}
+	idx := 0
+	for idx < len(p.Runs) {
+		if !isTextRun(p.Runs[idx]) {
+			idx++
+			continue
+		}
+		segStart := idx
+		for idx < len(p.Runs) && isTextRun(p.Runs[idx]) {
+			idx++
+		}
+		segEnd := idx
+		total += docxReplaceRunSpan(p.Runs[segStart:segEnd], keys, replacements)
+	}
+	cleaned := p.Runs[:0]
+	for _, r := range p.Runs {
+		if isTextRun(r) && r.Text == "" && r.FootnoteID == 0 && r.EndnoteID == 0 && len(r.BookmarkNames) == 0 {
+			continue
+		}
+		cleaned = append(cleaned, r)
+	}
+	p.Runs = cleaned
+	return total
+}
+
+// docxReplaceRunSpan 在连续纯文本Run切片上执行跨Run占位符替换并保留首个命中Run样式
+// 入参: runs 连续文本Run切片, keys 排序后的占位符键列表, replacements 占位符替换映射表
+// 返回: int 实际替换次数
+func docxReplaceRunSpan(runs []WordRun, keys []string, replacements map[string]string) int {
+	if len(runs) == 0 {
+		return 0
+	}
+	count := 0
+	searchFrom := 0
+	for {
+		var sb strings.Builder
+		starts := make([]int, len(runs))
+		ends := make([]int, len(runs))
+		for i, r := range runs {
+			starts[i] = sb.Len()
+			sb.WriteString(r.Text)
+			ends[i] = sb.Len()
+		}
+		joined := sb.String()
+		if searchFrom >= len(joined) {
+			break
+		}
+		bestPos := -1
+		bestKey := ""
+		for _, k := range keys {
+			pos := strings.Index(joined[searchFrom:], k)
+			if pos < 0 {
+				continue
+			}
+			absPos := searchFrom + pos
+			if bestPos < 0 || absPos < bestPos || (absPos == bestPos && len(k) > len(bestKey)) {
+				bestPos = absPos
+				bestKey = k
+			}
+		}
+		if bestPos < 0 {
+			break
+		}
+		val := replacements[bestKey]
+		matchEnd := bestPos + len(bestKey)
+		firstRun := -1
+		for i := range runs {
+			if ends[i] <= bestPos {
+				continue
+			}
+			if starts[i] >= matchEnd {
+				break
+			}
+			if firstRun < 0 {
+				firstRun = i
+				prefix := runs[i].Text[:bestPos-starts[i]]
+				suffix := ""
+				if ends[i] > matchEnd {
+					suffix = runs[i].Text[matchEnd-starts[i]:]
+				}
+				runs[i].Text = prefix + val + suffix
+			} else if ends[i] <= matchEnd {
+				runs[i].Text = ""
+			} else {
+				runs[i].Text = runs[i].Text[matchEnd-starts[i]:]
+			}
+		}
+		count++
+		searchFrom = bestPos + len(val)
+	}
+	return count
+}
+
+// docxReplaceBlocksText 递归替换块列表及其嵌套表格单元格与SDT内的全部模板占位符
+// 入参: blocks 块列表, keys 排序后的占位符键列表, replacements 占位符替换映射表
+// 返回: int 实际替换次数
+func docxReplaceBlocksText(blocks []WordBlock, keys []string, replacements map[string]string) int {
+	total := 0
+	for i := range blocks {
+		if blocks[i].Paragraph != nil {
+			total += docxReplaceParagraphText(blocks[i].Paragraph, keys, replacements)
+		}
+		if blocks[i].Table != nil {
+			for ri := range blocks[i].Table.Rows {
+				for ci := range blocks[i].Table.Rows[ri].Cells {
+					total += docxReplaceBlocksText(blocks[i].Table.Rows[ri].Cells[ci].Blocks, keys, replacements)
+				}
+			}
+		}
+		if blocks[i].SDT != nil {
+			total += docxReplaceBlocksText(blocks[i].SDT.Blocks, keys, replacements)
+		}
+	}
+	return total
+}
+
+// docxComputeTableRowSpans 根据vMerge续接标记精确计算表格所有起始单元格的RowSpan并继承底边框
+// 入参: tbl 表格指针
+func docxComputeTableRowSpans(tbl *WordTable) {
+	if tbl == nil || len(tbl.Rows) == 0 {
+		return
+	}
+	type cellRef struct {
+		rowIdx  int
+		cellIdx int
+	}
+	active := make(map[int]cellRef)
+	for ri := range tbl.Rows {
+		col := tbl.Rows[ri].GridBefore
+		for ci := range tbl.Rows[ri].Cells {
+			cell := &tbl.Rows[ri].Cells[ci]
+			span := cell.ColSpan
+			if span < 1 {
+				span = 1
+				cell.ColSpan = 1
+			}
+			if cell.VMergeContinue {
+				if ref, ok := active[col]; ok {
+					origin := &tbl.Rows[ref.rowIdx].Cells[ref.cellIdx]
+					origin.RowSpan++
+					if cell.Borders[2] != nil {
+						origin.Borders[2] = cell.Borders[2]
+						origin.BorderStyles[2] = cell.BorderStyles[2]
+						origin.borderSpecs[2] = cell.borderSpecs[2]
+					}
+				}
+			} else {
+				cell.RowSpan = 1
+				for c := col; c < col+span; c++ {
+					active[c] = cellRef{rowIdx: ri, cellIdx: ci}
+				}
+			}
+			col += span
+		}
+	}
+}
+
+// docxResolveTableSharedBorders 按ECMA-376规范17.4.40对共享单元格边框执行优先级冲突仲裁
+// 入参: tbl 表格指针
+func docxResolveTableSharedBorders(tbl *WordTable) {
+	if tbl == nil || len(tbl.Rows) == 0 || tbl.CellSpacing > 0 {
+		return
+	}
+	numRows := len(tbl.Rows)
+	type gridSlot struct {
+		ri   int
+		ci   int
+		cell *WordTableCell
+	}
+	maxCols := len(tbl.ColWidths)
+	for _, row := range tbl.Rows {
+		c := row.GridBefore
+		for _, cell := range row.Cells {
+			c += max(cell.ColSpan, 1)
+		}
+		if c+row.GridAfter > maxCols {
+			maxCols = c + row.GridAfter
+		}
+	}
+	if maxCols == 0 {
+		return
+	}
+	grid := make([][]gridSlot, numRows)
+	for ri := range tbl.Rows {
+		grid[ri] = make([]gridSlot, maxCols)
+		col := tbl.Rows[ri].GridBefore
+		for ci := range tbl.Rows[ri].Cells {
+			cell := &tbl.Rows[ri].Cells[ci]
+			span := max(cell.ColSpan, 1)
+			for k := 0; k < span && col+k < maxCols; k++ {
+				grid[ri][col+k] = gridSlot{ri: ri, ci: ci, cell: cell}
+			}
+			col += span
+		}
+	}
+	for ri := 0; ri < numRows; ri++ {
+		for c := 0; c < maxCols-1; c++ {
+			a, b := grid[ri][c].cell, grid[ri][c+1].cell
+			if a == nil || b == nil || a == b {
+				continue
+			}
+			win := docxResolveBorderConflict(a.borderSpecs[1], b.borderSpecs[3])
+			a.borderSpecs[1] = win
+			b.borderSpecs[3] = win
+			if win.set && !win.none {
+				a.Borders[1] = win.stroke
+				a.BorderStyles[1] = win.style
+				b.Borders[3] = win.stroke
+				b.BorderStyles[3] = win.style
+			} else {
+				a.Borders[1] = nil
+				b.Borders[3] = nil
+			}
+		}
+	}
+	for ri := 0; ri < numRows-1; ri++ {
+		for c := 0; c < maxCols; c++ {
+			a, b := grid[ri][c].cell, grid[ri+1][c].cell
+			if a == nil || b == nil || a == b || b.VMergeContinue {
+				continue
+			}
+			win := docxResolveBorderConflict(a.borderSpecs[2], b.borderSpecs[0])
+			a.borderSpecs[2] = win
+			b.borderSpecs[0] = win
+			if win.set && !win.none {
+				a.Borders[2] = win.stroke
+				a.BorderStyles[2] = win.style
+				b.Borders[0] = win.stroke
+				b.BorderStyles[0] = win.style
+			} else {
+				a.Borders[2] = nil
+				b.Borders[0] = nil
+			}
+		}
+	}
+}
+
+// docxCloneBlocksWithFields 浅克隆块结构并将所有文本Run中的页码域替换为当前页实值
+// 入参: blocks 块列表, pageNum 当前页码, totalPages 总页数
+// 返回: []WordBlock 替换后块列表副本
+func docxCloneBlocksWithFields(blocks []WordBlock, pageNum, totalPages int) []WordBlock {
+	out := make([]WordBlock, len(blocks))
+	for i, blk := range blocks {
+		out[i].Kind = blk.Kind
+		if blk.Paragraph != nil {
+			cp := *blk.Paragraph
+			cp.Runs = make([]WordRun, len(blk.Paragraph.Runs))
+			for j, r := range blk.Paragraph.Runs {
+				r.Text = docxReplaceFieldTokens(r.Text, pageNum, totalPages)
+				cp.Runs[j] = r
+			}
+			out[i].Paragraph = &cp
+		}
+		if blk.Table != nil {
+			ct := *blk.Table
+			ct.Rows = make([]WordTableRow, len(blk.Table.Rows))
+			for ri, row := range blk.Table.Rows {
+				row.Cells = make([]WordTableCell, len(blk.Table.Rows[ri].Cells))
+				for ci, cell := range blk.Table.Rows[ri].Cells {
+					cell.Blocks = docxCloneBlocksWithFields(cell.Blocks, pageNum, totalPages)
+					row.Cells[ci] = cell
+				}
+				ct.Rows[ri] = row
+			}
+			out[i].Table = &ct
+		}
+	}
+	return out
+}
+
+// docxCollectParagraphFloats 提取段落中所有非行内的浮动图片、形状、图表、SmartArt与VML对象及所属Run索引
+// 入参: p 段落指针
+// 返回: []docxFloatObj 浮动对象列表
+func docxCollectParagraphFloats(p *WordParagraph) []docxFloatObj {
+	if p == nil {
+		return nil
+	}
+	var floats []docxFloatObj
+	var visit func(runs []WordRun, baseIdx int)
+	visit = func(runs []WordRun, baseIdx int) {
+		for ri, r := range runs {
+			if r.Hidden {
+				continue
+			}
+			useIdx := ri
+			if baseIdx >= 0 {
+				useIdx = baseIdx
+			}
+			if r.SDT != nil {
+				visit(r.SDT.Runs, useIdx)
+				continue
+			}
+			if r.Image != nil && !r.Image.Inline {
+				floats = append(floats, docxFloatObj{runIdx: useIdx, image: r.Image})
+			}
+			if r.Shape != nil && !r.Shape.Inline {
+				floats = append(floats, docxFloatObj{runIdx: useIdx, shape: r.Shape})
+			}
+			if r.Chart != nil && !r.Chart.Inline {
+				floats = append(floats, docxFloatObj{runIdx: useIdx, chart: r.Chart})
+			}
+			if r.SmartArt != nil && !r.SmartArt.Inline {
+				floats = append(floats, docxFloatObj{runIdx: useIdx, smartArt: r.SmartArt})
+			}
+			if r.VML != nil && !r.VML.Inline {
+				floats = append(floats, docxFloatObj{runIdx: useIdx, vml: r.VML})
+			}
+		}
+	}
+	visit(p.Runs, -1)
+	return floats
+}
+
+// docxAlgNameFromSid 将WordprocessingML的cryptAlgorithmSid数值映射为标准摘要算法名
+// 入参: sid 加密算法编号
+// 返回: string 摘要算法名称
+func docxAlgNameFromSid(sid int) string {
+	switch sid {
+	case 3:
+		return "MD5"
+	case 4:
+		return "SHA-1"
+	case 12:
+		return "SHA-256"
+	case 13:
+		return "SHA-384"
+	case 14:
+		return "SHA-512"
+	default:
+		return ""
+	}
+}
+
+// docxParseProtectionHash 解析documentProtection或writeProtection上的哈希与盐值属性
+// 入参: sc XML扫描器
+// 返回: ProtectionHash 保护哈希配置
+func docxParseProtectionHash(sc *xmlScanner) ProtectionHash {
+	var ph ProtectionHash
+	if alg := strings.TrimSpace(sc.attrValue("algorithmName")); alg != "" {
+		ph.Algorithm = alg
+	} else if sid, ok := parseIntBytes(attrOrEmpty(sc, "cryptAlgorithmSid")); ok {
+		ph.Algorithm = docxAlgNameFromSid(int(sid))
+	}
+	if spin, ok := parseIntBytes(attrOrEmpty(sc, "cryptSpinCount")); ok && spin > 0 {
+		ph.SpinCount = int(spin)
+	} else if spin, ok := parseIntBytes(attrOrEmpty(sc, "spinCount")); ok && spin > 0 {
+		ph.SpinCount = int(spin)
+	}
+	hStr := sc.attrValue("hash")
+	if hStr == "" {
+		hStr = sc.attrValue("hashValue")
+	}
+	if hStr != "" {
+		if b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(hStr)); err == nil {
+			ph.Hash = b
+		}
+	}
+	sStr := sc.attrValue("salt")
+	if sStr == "" {
+		sStr = sc.attrValue("saltValue")
+	}
+	if sStr != "" {
+		if b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(sStr)); err == nil {
+			ph.Salt = b
+		}
+	}
+	return ph
+}
+
+// docxAppendUniqueInt 向整数切片追加唯一元素
+// 入参: list 整数切片, v 待追加元素
+// 返回: []int 追加去重后切片
+func docxAppendUniqueInt(list []int, v int) []int {
+	for _, x := range list {
+		if x == v {
+			return list
+		}
+	}
+	return append(list, v)
+}
+
+// docxRemoveInt 从整数切片中删除指定值
+// 入参: list 整数切片, v 待移除元素
+// 返回: []int 移除后切片
+func docxRemoveInt(list []int, v int) []int {
+	out := list[:0]
+	for _, x := range list {
+		if x != v {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// docxStripCommentIDsFromShape 递归移除形状及其子形状文本框内的指定批注ID
+// 入参: sh 形状指针, id 待移除批注编号
+func docxStripCommentIDsFromShape(sh *WordShape, id int) {
+	if sh == nil {
+		return
+	}
+	docxStripCommentIDsFromBlocks(sh.Blocks, id)
+	for i := range sh.Text {
+		sh.Text[i].CommentIDs = docxRemoveInt(sh.Text[i].CommentIDs, id)
+		for j := range sh.Text[i].Runs {
+			sh.Text[i].Runs[j].CommentIDs = docxRemoveInt(sh.Text[i].Runs[j].CommentIDs, id)
+		}
+	}
+	for _, ch := range sh.Children {
+		docxStripCommentIDsFromShape(ch, id)
+	}
+}
+
+// docxStripCommentIDsFromBlocks 递归移除块列表及其表格单元格与SDT中对指定批注ID的引用
+// 入参: blocks 块列表, id 待移除批注编号
+func docxStripCommentIDsFromBlocks(blocks []WordBlock, id int) {
+	var stripRuns func(runs []WordRun)
+	stripRuns = func(runs []WordRun) {
+		for j := range runs {
+			runs[j].CommentIDs = docxRemoveInt(runs[j].CommentIDs, id)
+			if runs[j].Shape != nil {
+				docxStripCommentIDsFromShape(runs[j].Shape, id)
+			}
+			if runs[j].SDT != nil {
+				stripRuns(runs[j].SDT.Runs)
+			}
+		}
+	}
+	for i := range blocks {
+		if blocks[i].Paragraph != nil {
+			p := blocks[i].Paragraph
+			p.CommentIDs = docxRemoveInt(p.CommentIDs, id)
+			stripRuns(p.Runs)
+		}
+		if blocks[i].Table != nil {
+			for ri := range blocks[i].Table.Rows {
+				for ci := range blocks[i].Table.Rows[ri].Cells {
+					docxStripCommentIDsFromBlocks(blocks[i].Table.Rows[ri].Cells[ci].Blocks, id)
+				}
+			}
+		}
+		if blocks[i].SDT != nil {
+			docxStripCommentIDsFromBlocks(blocks[i].SDT.Blocks, id)
+		}
+	}
+}
+
+// docxReplaceShapeImage 递归将形状、文本框及其子形状中的文本占位符原地替换为内嵌图片
+// 入参: sh 形状指针, placeholder 占位符文本, img 目标内嵌图片
+// 返回: int 实际替换次数
+func docxReplaceShapeImage(sh *WordShape, placeholder string, img WordImage) int {
+	if sh == nil {
+		return 0
+	}
+	total := 0
+	if len(sh.Blocks) > 0 {
+		total += docxReplaceBlocksImage(sh.Blocks, placeholder, img)
+	}
+	for i := range sh.Text {
+		total += docxReplaceParagraphImage(&sh.Text[i], placeholder, img)
+	}
+	for _, ch := range sh.Children {
+		total += docxReplaceShapeImage(ch, placeholder, img)
+	}
+	return total
+}
+
+// docxReplaceParagraphImage 在单个段落内跨Run查找文本占位符并原地替换为内嵌图片Run
+// 入参: p 段落指针, placeholder 占位符文本, img 目标内嵌图片
+// 返回: int 实际替换次数
+func docxReplaceParagraphImage(p *WordParagraph, placeholder string, img WordImage) int {
+	if p == nil || placeholder == "" || len(p.Runs) == 0 {
+		return 0
+	}
+	total := 0
+	isTextRun := func(r WordRun) bool {
+		return !r.Tab && r.PTab == nil && !r.Break && !r.PageBreak && !r.ColumnBreak && r.Image == nil && r.Shape == nil && r.Math == nil && r.Ruby == nil && r.Chart == nil && r.SmartArt == nil && r.VML == nil && r.SDT == nil
+	}
+	for i := range p.Runs {
+		if p.Runs[i].SDT != nil {
+			tmp := &WordParagraph{Runs: p.Runs[i].SDT.Runs}
+			total += docxReplaceParagraphImage(tmp, placeholder, img)
+			p.Runs[i].SDT.Runs = tmp.Runs
+		}
+		if p.Runs[i].Shape != nil {
+			total += docxReplaceShapeImage(p.Runs[i].Shape, placeholder, img)
+		}
+		if p.Runs[i].VML != nil {
+			for k, blks := range p.Runs[i].VML.textBoxes {
+				total += docxReplaceBlocksImage(blks, placeholder, img)
+				p.Runs[i].VML.textBoxes[k] = blks
+			}
+		}
+	}
+	out := make([]WordRun, 0, len(p.Runs))
+	for idx := 0; idx < len(p.Runs); {
+		if !isTextRun(p.Runs[idx]) {
+			out = append(out, p.Runs[idx])
+			idx++
+			continue
+		}
+		segStart := idx
+		for idx < len(p.Runs) && isTextRun(p.Runs[idx]) {
+			idx++
+		}
+		seg := p.Runs[segStart:idx]
+		var sb strings.Builder
+		starts := make([]int, len(seg))
+		ends := make([]int, len(seg))
+		for i, r := range seg {
+			starts[i] = sb.Len()
+			sb.WriteString(r.Text)
+			ends[i] = sb.Len()
+		}
+		joined := sb.String()
+		if !strings.Contains(joined, placeholder) {
+			out = append(out, seg...)
+			continue
+		}
+		emitSlice := func(from, to int) {
+			if to <= from {
+				return
+			}
+			for i, r := range seg {
+				if ends[i] <= from {
+					continue
+				}
+				if starts[i] >= to {
+					break
+				}
+				lo := max(from, starts[i]) - starts[i]
+				hi := min(to, ends[i]) - starts[i]
+				if hi > lo {
+					cp := r
+					cp.Text = r.Text[lo:hi]
+					out = append(out, cp)
+				}
+			}
+		}
+		cursor := 0
+		for cursor < len(joined) {
+			pos := strings.Index(joined[cursor:], placeholder)
+			if pos < 0 {
+				emitSlice(cursor, len(joined))
+				break
+			}
+			absPos := cursor + pos
+			emitSlice(cursor, absPos)
+			icp := img
+			icp.Inline = true
+			out = append(out, WordRun{Image: &icp})
+			total++
+			cursor = absPos + len(placeholder)
+		}
+	}
+	p.Runs = out
+	return total
+}
+
+// docxReplaceBlocksImage 递归替换块列表及嵌套表格单元格与SDT中的文本占位符为内嵌图片
+// 入参: blocks 块列表, placeholder 占位符文本, img 目标内嵌图片
+// 返回: int 实际替换次数
+func docxReplaceBlocksImage(blocks []WordBlock, placeholder string, img WordImage) int {
+	total := 0
+	for i := range blocks {
+		if blocks[i].Paragraph != nil {
+			total += docxReplaceParagraphImage(blocks[i].Paragraph, placeholder, img)
+		}
+		if blocks[i].Table != nil {
+			for ri := range blocks[i].Table.Rows {
+				for ci := range blocks[i].Table.Rows[ri].Cells {
+					total += docxReplaceBlocksImage(blocks[i].Table.Rows[ri].Cells[ci].Blocks, placeholder, img)
+				}
+			}
+		}
+		if blocks[i].SDT != nil {
+			total += docxReplaceBlocksImage(blocks[i].SDT.Blocks, placeholder, img)
+		}
+	}
+	return total
+}
+
+// docxRectsOverlap 判断两个轴对齐矩形是否发生实质性重叠
+// 入参: a 首个矩形, b 第二个矩形
+// 返回: bool 是否重叠
+func docxRectsOverlap(a, b gfxgo.Rect) bool {
+	return a.Min.X < b.Max.X-0.5 && a.Max.X > b.Min.X+0.5 && a.Min.Y < b.Max.Y-0.5 && a.Max.Y > b.Min.Y+0.5
+}
+
+// docxSubtractSpan 从可用水平区间集合中剔除单个阻塞区间并保留不小于minW的子区间
+// 入参: spans 原始可用区间切片, block 待剔除阻塞区间, minW 最小保留宽度
+// 返回: []docxHorizSpan 剔除后剩余可用区间切片
+func docxSubtractSpan(spans []docxHorizSpan, block docxHorizSpan, minW float64) []docxHorizSpan {
+	if block.R <= block.L {
+		return spans
+	}
+	out := make([]docxHorizSpan, 0, len(spans)+1)
+	for _, s := range spans {
+		if block.R <= s.L+0.25 || block.L >= s.R-0.25 {
+			if s.R-s.L >= minW {
+				out = append(out, s)
+			}
+			continue
+		}
+		if block.L > s.L+minW {
+			out = append(out, docxHorizSpan{L: s.L, R: block.L})
+		}
+		if s.R > block.R+minW {
+			out = append(out, docxHorizSpan{L: block.R, R: s.R})
+		}
+	}
+	return out
+}
+
+// docxMergeHorizSpans 按左边界排序并合并重叠或相邻的水平区间
+// 入参: spans 水平区间切片
+// 返回: []docxHorizSpan 合并排序后的区间切片
+func docxMergeHorizSpans(spans []docxHorizSpan) []docxHorizSpan {
+	if len(spans) <= 1 {
+		return spans
+	}
+	sort.Slice(spans, func(i, j int) bool {
+		return spans[i].L < spans[j].L
+	})
+	out := []docxHorizSpan{spans[0]}
+	for i := 1; i < len(spans); i++ {
+		last := &out[len(out)-1]
+		if spans[i].L <= last.R+0.25 {
+			if spans[i].R > last.R {
+				last.R = spans[i].R
+			}
+		} else {
+			out = append(out, spans[i])
+		}
+	}
+	return out
+}
+
+// docxIsHangingPunctRune 判断码点是否允许作为行尾悬挂标点轻度溢出右边界
+// 入参: r Unicode码点
+// 返回: bool 是否允许行尾悬挂
+func docxIsHangingPunctRune(r rune) bool {
+	switch r {
+	case '，', '。', '、', '；', '：', '！', '？', '）', '」', '』', '”', '’', ',', '.', ';', ':', '!', '?':
+		return true
+	}
+	return false
+}
+
+// docxFirstLastRune 返回非空字符串的首个与最后一个Unicode码点
+// 入参: s 目标字符串
+// 返回: rune 首码点, rune 末码点
+func docxFirstLastRune(s string) (rune, rune) {
+	if s == "" {
+		return 0, 0
+	}
+	first, _ := utf8.DecodeRuneInString(s)
+	last, _ := utf8.DecodeLastRuneInString(s)
+	return first, last
+}
+
+// docxPairKern 计算相邻两个文本原子间的中西文四分之一字距与连续全角标点压缩增量
+// 入参: prev 前一内联原子, cur 当前内联原子, autoDE 是否启用中西文自动间距, autoDN 是否启用中文与数字自动间距
+// 返回: float64 字距调整增量（单位pt）
+func docxPairKern(prev, cur docxInlineItem, autoDE, autoDN bool) float64 {
+	if prev.kind != docxInlineText || cur.kind != docxInlineText || prev.isSpace || cur.isSpace || prev.text == "" || cur.text == "" {
+		return 0
+	}
+	_, prevLast := docxFirstLastRune(prev.text)
+	curFirst, _ := docxFirstLastRune(cur.text)
+	sz := cur.fontSize
+	if sz <= 0 {
+		sz = prev.fontSize
+	}
+	return cjkLatinAutoSpace(prevLast, curFirst, sz, autoDE, autoDN) - cjkPunctCompression(prevLast, curFirst, sz)
+}
+
+// docxComputeExcludesSpans 根据排除区集合计算单行可用多段水平区间（支持bothSides双侧绕排、through凹多边形与真实DistL/DistR）
+// 入参: excludes 浮动排除区切片, baseL 基础左边界, baseR 基础右边界, y 当前行纵坐标, h 当前行高度
+// 返回: []docxHorizSpan 可用水平区间切片, float64 推进后纵坐标
+func docxComputeExcludesSpans(excludes []docxFloatExclude, baseL, baseR, y, h float64) ([]docxHorizSpan, float64) {
+	if len(excludes) == 0 || baseR-baseL < 24.0 {
+		return []docxHorizSpan{{L: baseL, R: baseR}}, y
+	}
+	for iter := 0; iter < 12; iter++ {
+		spans := []docxHorizSpan{{L: baseL, R: baseR}}
+		pushed := false
+		minPushY := math.Inf(1)
+		for _, ex := range excludes {
+			if y+h <= ex.rect.Min.Y+0.5 || y >= ex.rect.Max.Y-0.5 {
+				continue
+			}
+			if ex.wrap == "topAndBottom" {
+				y = ex.rect.Max.Y + 1.0
+				pushed = true
+				break
+			}
+			if ex.wrap != "square" && ex.wrap != "tight" && ex.wrap != "through" {
+				continue
+			}
+			var blocks []docxHorizSpan
+			if len(ex.poly) >= 3 && (ex.wrap == "tight" || ex.wrap == "through") {
+				ivs, ok := docxWrapPolygonIntervals(ex.poly, ex.polyBox, y, y+h, ex.wrap == "through")
+				if !ok || len(ivs) == 0 {
+					continue
+				}
+				dL, dR := ex.distL, ex.distR
+				for _, iv := range ivs {
+					blocks = append(blocks, docxHorizSpan{
+						L: math.Max(baseL, iv.L-dL),
+						R: math.Min(baseR, iv.R+dR),
+					})
+				}
+				blocks = docxMergeHorizSpans(blocks)
+			} else {
+				blocks = []docxHorizSpan{{L: ex.rect.Min.X, R: ex.rect.Max.X}}
+			}
+			if len(blocks) == 0 {
+				continue
+			}
+			exMinX := blocks[0].L
+			exMaxX := blocks[len(blocks)-1].R
+			wt := strings.ToLower(ex.wrapText)
+			switch wt {
+			case "left":
+				var next []docxHorizSpan
+				for _, s := range spans {
+					if exMinX > s.L+24.0 {
+						next = append(next, docxHorizSpan{L: s.L, R: math.Min(s.R, exMinX)})
+					}
+				}
+				spans = next
+			case "right":
+				var next []docxHorizSpan
+				for _, s := range spans {
+					if s.R > exMaxX+24.0 {
+						next = append(next, docxHorizSpan{L: math.Max(s.L, exMaxX), R: s.R})
+					}
+				}
+				spans = next
+			case "largest":
+				cand := spans
+				for _, blk := range blocks {
+					cand = docxSubtractSpan(cand, blk, 24.0)
+				}
+				if len(cand) > 1 {
+					best := cand[0]
+					for _, s := range cand[1:] {
+						if s.R-s.L > best.R-best.L {
+							best = s
+						}
+					}
+					spans = []docxHorizSpan{best}
+				} else {
+					spans = cand
+				}
+			default:
+				for _, blk := range blocks {
+					spans = docxSubtractSpan(spans, blk, 24.0)
+				}
+			}
+			if len(spans) == 0 {
+				if ex.rect.Max.Y+1.0 < minPushY {
+					minPushY = ex.rect.Max.Y + 1.0
+				}
+				y = minPushY
+				pushed = true
+				break
+			}
+		}
+		if !pushed {
+			if len(spans) == 0 {
+				return []docxHorizSpan{{L: baseL, R: baseR}}, y
+			}
+			return spans, y
+		}
+	}
+	return []docxHorizSpan{{L: baseL, R: baseR}}, y
+}
+
+// docxExtractDropCap 从段落中提取首字、整词或独立整段下沉文本并返回剩余段落
+// 入参: p 段落指针, revMode 修订显示模式
+// 返回: string 下沉文本, WordRun 样式基准Run, *WordParagraph 剩余正文段落, bool 是否成功提取
+func docxExtractDropCap(p *WordParagraph, revMode string) (string, WordRun, *WordParagraph, bool) {
+	if p == nil || p.DropCap == nil || p.DropCap.Lines <= 0 {
+		return "", WordRun{}, p, false
+	}
+	var allText strings.Builder
+	firstRunIdx := -1
+	for ri, r := range p.Runs {
+		if !docxRunVisible(r, revMode) || r.Text == "" {
+			continue
+		}
+		if firstRunIdx < 0 {
+			firstRunIdx = ri
+		}
+		allText.WriteString(r.Text)
+	}
+	if firstRunIdx < 0 {
+		return "", WordRun{}, p, false
+	}
+	full := strings.TrimSpace(allText.String())
+	fullRunes := []rune(full)
+	hasSpace := strings.ContainsAny(full, " \t\n\r")
+	if len(fullRunes) > 0 && len(fullRunes) <= 16 && !hasSpace {
+		cp := *p
+		cp.Runs = nil
+		return full, p.Runs[firstRunIdx], &cp, true
+	}
+	rs := []rune(p.Runs[firstRunIdx].Text)
+	if len(rs) == 0 {
+		return "", WordRun{}, p, false
+	}
+	take := 1
+	if !isCJKRune(rs[0]) && (unicode.IsLetter(rs[0]) || unicode.IsDigit(rs[0])) {
+		j := 1
+		for j < len(rs) && j < 12 && !unicode.IsSpace(rs[j]) && !isCJKRune(rs[j]) {
+			j++
+		}
+		if j < len(rs) && unicode.IsSpace(rs[j]) {
+			take = j
+		}
+	}
+	dropText := string(rs[:take])
+	restStart := take
+	if take > 1 && restStart < len(rs) && rs[restStart] == ' ' {
+		restStart++
+	}
+	cp := *p
+	cp.Runs = append([]WordRun(nil), p.Runs...)
+	cp.Runs[firstRunIdx].Text = string(rs[restStart:])
+	return dropText, p.Runs[firstRunIdx], &cp, false
+}
+
+// docxCellEffectivePadding 返回单元格真实有效内边距（绝不覆写显式设置的零边距）
+// 入参: cell 表格单元格
+// 返回: float64 上内边距, float64 右内边距, float64 下内边距, float64 左内边距
+func docxCellEffectivePadding(cell WordTableCell) (top, right, bottom, left float64) {
+	top, right, bottom, left = cell.Padding[0], cell.Padding[1], cell.Padding[2], cell.Padding[3]
+	if !cell.HasPadding[0] && !cell.HasPadding[1] && !cell.HasPadding[2] && !cell.HasPadding[3] && top == 0 && right == 0 && bottom == 0 && left == 0 {
+		return docxDefaultCellPadTB, docxDefaultCellPadLR, docxDefaultCellPadTB, docxDefaultCellPadLR
+	}
+	return top, right, bottom, left
+}
+
+// docxParseWordMath 从已位于<m:oMath>或<m:oMathPara>的xmlScanner捕获RawXML并解析完整WordMath对象
+// 入参: sc XML扫描器
+// 返回: *WordMath 数学公式对象指针
+func docxParseWordMath(sc *xmlScanner) *WordMath {
+	if sc == nil || (sc.kind != xmlStart && sc.kind != xmlSelfClose) {
+		return nil
+	}
+	raw := sc.captureElementXML()
+	if len(raw) == 0 {
+		return nil
+	}
+	node := parseOMMLBytes(raw)
+	if node == nil {
+		return nil
+	}
+	return &WordMath{
+		RawXML:    raw,
+		PlainText: ommlExtractPlainText(node),
+		Display:   node.Kind == ommlKindMathPara,
+		Align:     node.JC,
+		node:      node,
+	}
+}
+
+// docxEnsureMathNode 按需从WordMath.RawXML惰性解析内部OMML语法树节点
+// 入参: m 数学公式对象指针
+func docxEnsureMathNode(m *WordMath) {
+	if m != nil && m.node == nil && len(m.RawXML) > 0 {
+		m.node = parseOMMLBytes(m.RawXML)
+		if m.node != nil && m.PlainText == "" {
+			m.PlainText = ommlExtractPlainText(m.node)
+		}
+	}
+}
+
+// docxCloneColorPtr 深拷贝可选颜色指针
+// 入参: c 源颜色指针
+// 返回: *gfxgo.Color 深拷贝颜色指针
+func docxCloneColorPtr(c *gfxgo.Color) *gfxgo.Color {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	return &cp
+}
+
+// docxCloneBoolPtr 深拷贝可选布尔指针
+// 入参: v 源布尔指针
+// 返回: *bool 深拷贝布尔指针
+func docxCloneBoolPtr(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
+}
+
+// docxCloneAnchor 深拷贝浮动定位锚点
+// 入参: anc 源定位锚点指针
+// 返回: *WordAnchor 深拷贝定位锚点指针
+func docxCloneAnchor(anc *WordAnchor) *WordAnchor {
+	if anc == nil {
+		return nil
+	}
+	cp := *anc
+	if len(anc.WrapPolygon) > 0 {
+		cp.WrapPolygon = append([]gfxgo.Point(nil), anc.WrapPolygon...)
+	}
+	return &cp
+}
+
+// docxCloneImage 深拷贝WordImage对象
+// 入参: im 源图片指针
+// 返回: *WordImage 深拷贝图片指针
+func docxCloneImage(im *WordImage) *WordImage {
+	if im == nil {
+		return nil
+	}
+	cp := *im
+	if len(im.Data) > 0 {
+		cp.Data = bytes.Clone(im.Data)
+	}
+	if len(im.SVGData) > 0 {
+		cp.SVGData = bytes.Clone(im.SVGData)
+	}
+	if len(im.AdjustValues) > 0 {
+		cp.AdjustValues = make(map[string]float64, len(im.AdjustValues))
+		for k, v := range im.AdjustValues {
+			cp.AdjustValues[k] = v
+		}
+	}
+	cp.Stroke = cloneSceneStrokePtr(im.Stroke)
+	if im.ColorEffects != nil {
+		ce := *im.ColorEffects
+		if im.ColorEffects.ColorFrom != nil {
+			cf := *im.ColorEffects.ColorFrom
+			ce.ColorFrom = &cf
+		}
+		if im.ColorEffects.ColorTo != nil {
+			ct := *im.ColorEffects.ColorTo
+			ce.ColorTo = &ct
+		}
+		if im.ColorEffects.ColorReplace != nil {
+			cr := *im.ColorEffects.ColorReplace
+			ce.ColorReplace = &cr
+		}
+		cp.ColorEffects = &ce
+	}
+	cp.Effects = cloneSceneEffectsPtr(im.Effects)
+	cp.Anchor = docxCloneAnchor(im.Anchor)
+	return &cp
+}
+
+// docxCloneChart 深拷贝WordChart对象及内部Chart模型
+// 入参: ch 源图表指针
+// 返回: *WordChart 深拷贝图表指针
+func docxCloneChart(ch *WordChart) *WordChart {
+	if ch == nil {
+		return nil
+	}
+	cp := *ch
+	cp.Anchor = docxCloneAnchor(ch.Anchor)
+	if ch.Chart != nil {
+		c := *ch.Chart
+		if len(ch.Chart.RawXML) > 0 {
+			c.RawXML = bytes.Clone(ch.Chart.RawXML)
+		}
+		if len(ch.Chart.StyleXML) > 0 {
+			c.StyleXML = bytes.Clone(ch.Chart.StyleXML)
+		}
+		if len(ch.Chart.ColorStyleXML) > 0 {
+			c.ColorStyleXML = bytes.Clone(ch.Chart.ColorStyleXML)
+		}
+		if len(ch.Chart.Series) > 0 {
+			c.Series = make([]ChartSeries, len(ch.Chart.Series))
+			for i, s := range ch.Chart.Series {
+				sc := s
+				if len(s.Categories) > 0 {
+					sc.Categories = append([]string(nil), s.Categories...)
+				}
+				if len(s.Values) > 0 {
+					sc.Values = append([]float64(nil), s.Values...)
+				}
+				if len(s.XValues) > 0 {
+					sc.XValues = append([]float64(nil), s.XValues...)
+				}
+				if len(s.BubbleSizes) > 0 {
+					sc.BubbleSizes = append([]float64(nil), s.BubbleSizes...)
+				}
+				if len(s.Subtotals) > 0 {
+					sc.Subtotals = append([]int(nil), s.Subtotals...)
+				}
+				if len(s.CategoryLevels) > 0 {
+					sc.CategoryLevels = make([][]string, len(s.CategoryLevels))
+					for li, lv := range s.CategoryLevels {
+						sc.CategoryLevels[li] = append([]string(nil), lv...)
+					}
+				}
+				if len(s.DataPoints) > 0 {
+					sc.DataPoints = make([]ChartDataPoint, len(s.DataPoints))
+					for di, dp := range s.DataPoints {
+						dpc := dp
+						dpc.Fill = cloneScenePaintPtr(dp.Fill)
+						dpc.Stroke = cloneSceneStrokePtr(dp.Stroke)
+						sc.DataPoints[di] = dpc
+					}
+				}
+				sc.Fill = cloneScenePaintPtr(s.Fill)
+				sc.Stroke = cloneSceneStrokePtr(s.Stroke)
+				c.Series[i] = sc
+			}
+		}
+		cp.Chart = &c
+	}
+	return &cp
+}
+
+// docxCloneSmartArt 深拷贝WordSmartArt对象
+// 入参: sa 源SmartArt指针
+// 返回: *WordSmartArt 深拷贝SmartArt指针
+func docxCloneSmartArt(sa *WordSmartArt) *WordSmartArt {
+	if sa == nil {
+		return nil
+	}
+	cp := *sa
+	cp.Anchor = docxCloneAnchor(sa.Anchor)
+	return &cp
+}
+
+// docxCloneVML 深拷贝WordVML对象及其文本框块树
+// 入参: v 源VML对象指针
+// 返回: *WordVML 深拷贝VML对象指针
+func docxCloneVML(v *WordVML) *WordVML {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	if len(v.RawXML) > 0 {
+		cp.RawXML = bytes.Clone(v.RawXML)
+	}
+	if len(v.shapes) > 0 {
+		cp.shapes = append([]vmlShape(nil), v.shapes...)
+	}
+	if len(v.textBoxes) > 0 {
+		cp.textBoxes = make(map[string][]WordBlock, len(v.textBoxes))
+		for k, blks := range v.textBoxes {
+			cp.textBoxes[k] = docxCloneBlocks(blks)
+		}
+	}
+	return &cp
+}
+
+// docxCloneMath 深拷贝WordMath数学公式对象
+// 入参: m 源数学公式指针
+// 返回: *WordMath 深拷贝数学公式指针
+func docxCloneMath(m *WordMath) *WordMath {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	if len(m.RawXML) > 0 {
+		cp.RawXML = bytes.Clone(m.RawXML)
+	}
+	return &cp
+}
+
+// docxCloneRuby 深拷贝WordRuby东亚拼音注音对象
+// 入参: rb 源拼音对象指针
+// 返回: *WordRuby 深拷贝拼音对象指针
+func docxCloneRuby(rb *WordRuby) *WordRuby {
+	if rb == nil {
+		return nil
+	}
+	cp := *rb
+	if len(rb.Base) > 0 {
+		cp.Base = make([]WordRun, len(rb.Base))
+		for i := range rb.Base {
+			cp.Base[i] = docxCloneRun(rb.Base[i])
+		}
+	}
+	if len(rb.RT) > 0 {
+		cp.RT = make([]WordRun, len(rb.RT))
+		for i := range rb.RT {
+			cp.RT[i] = docxCloneRun(rb.RT[i])
+		}
+	}
+	return &cp
+}
+
+// docxCloneShape 深拷贝WordShape矢量形状、组合与文本框
+// 入参: sh 源形状指针
+// 返回: *WordShape 深拷贝形状指针
+func docxCloneShape(sh *WordShape) *WordShape {
+	if sh == nil {
+		return nil
+	}
+	cp := *sh
+	cp.Fill = cloneScenePaint(sh.Fill)
+	cp.Stroke = cloneSceneStrokePtr(sh.Stroke)
+	cp.Anchor = docxCloneAnchor(sh.Anchor)
+	cp.Effects = cloneSceneEffectsPtr(sh.Effects)
+	if len(sh.AdjustValues) > 0 {
+		cp.AdjustValues = make(map[string]float64, len(sh.AdjustValues))
+		for k, v := range sh.AdjustValues {
+			cp.AdjustValues[k] = v
+		}
+	}
+	if len(sh.Text) > 0 {
+		cp.Text = make([]WordParagraph, len(sh.Text))
+		for i := range sh.Text {
+			cp.Text[i] = *docxCloneParagraph(&sh.Text[i])
+		}
+	}
+	if len(sh.Blocks) > 0 {
+		cp.Blocks = docxCloneBlocks(sh.Blocks)
+	}
+	if len(sh.Children) > 0 {
+		cp.Children = make([]*WordShape, len(sh.Children))
+		for i, ch := range sh.Children {
+			cp.Children[i] = docxCloneShape(ch)
+		}
+	}
+	if len(sh.ChildImages) > 0 {
+		cp.ChildImages = make([]*WordImage, len(sh.ChildImages))
+		for i, im := range sh.ChildImages {
+			cp.ChildImages[i] = docxCloneImage(im)
+		}
+	}
+	if len(sh.ChildCharts) > 0 {
+		cp.ChildCharts = make([]*WordChart, len(sh.ChildCharts))
+		for i, ch := range sh.ChildCharts {
+			cp.ChildCharts[i] = docxCloneChart(ch)
+		}
+	}
+	if len(sh.ChildSmartArts) > 0 {
+		cp.ChildSmartArts = make([]*WordSmartArt, len(sh.ChildSmartArts))
+		for i, sa := range sh.ChildSmartArts {
+			cp.ChildSmartArts[i] = docxCloneSmartArt(sa)
+		}
+	}
+	if len(sh.BlipData) > 0 {
+		cp.BlipData = bytes.Clone(sh.BlipData)
+	}
+	if sh.BlipEffects != nil {
+		be := *sh.BlipEffects
+		cp.BlipEffects = &be
+	}
+	if sh.groupXfrm != nil {
+		gx := *sh.groupXfrm
+		cp.groupXfrm = &gx
+	}
+	return &cp
+}
+
+// docxCloneSDT 深拷贝WordSDT内容控件DOM
+// 入参: s 源内容控件指针
+// 返回: *WordSDT 深拷贝内容控件指针
+func docxCloneSDT(s *WordSDT) *WordSDT {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	if len(s.ListItems) > 0 {
+		cp.ListItems = append([]WordSDTListItem(nil), s.ListItems...)
+	}
+	if len(s.Blocks) > 0 {
+		cp.Blocks = docxCloneBlocks(s.Blocks)
+	}
+	if len(s.Runs) > 0 {
+		cp.Runs = make([]WordRun, len(s.Runs))
+		for i := range s.Runs {
+			cp.Runs[i] = docxCloneRun(s.Runs[i])
+		}
+	}
+	return &cp
+}
+
+// docxCloneRun 深拷贝单个WordRun
+// 入参: r 源文本Run
+// 返回: WordRun 深拷贝文本Run
+func docxCloneRun(r WordRun) WordRun {
+	cp := r
+	cp.Highlight = docxCloneColorPtr(r.Highlight)
+	cp.Shading = docxCloneColorPtr(r.Shading)
+	cp.UnderlineColor = docxCloneColorPtr(r.UnderlineColor)
+	cp.Border = cloneSceneStrokePtr(r.Border)
+	cp.TextFill = cloneScenePaintPtr(r.TextFill)
+	cp.TextStroke = cloneSceneStrokePtr(r.TextStroke)
+	cp.TextEffects = cloneSceneEffectsPtr(r.TextEffects)
+	cp.Image = docxCloneImage(r.Image)
+	cp.Shape = docxCloneShape(r.Shape)
+	cp.Math = docxCloneMath(r.Math)
+	cp.Ruby = docxCloneRuby(r.Ruby)
+	cp.Chart = docxCloneChart(r.Chart)
+	cp.SmartArt = docxCloneSmartArt(r.SmartArt)
+	cp.VML = docxCloneVML(r.VML)
+	cp.SDT = docxCloneSDT(r.SDT)
+	if r.PTab != nil {
+		pt := *r.PTab
+		cp.PTab = &pt
+	}
+	if len(r.BookmarkNames) > 0 {
+		cp.BookmarkNames = append([]string(nil), r.BookmarkNames...)
+	}
+	if len(r.CommentIDs) > 0 {
+		cp.CommentIDs = append([]int(nil), r.CommentIDs...)
+	}
+	if r.Revision != nil {
+		rv := *r.Revision
+		cp.Revision = &rv
+	}
+	return cp
+}
+
+// docxCloneParagraph 深拷贝WordParagraph
+// 入参: p 源段落指针
+// 返回: *WordParagraph 深拷贝段落指针
+func docxCloneParagraph(p *WordParagraph) *WordParagraph {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.Shading = docxCloneColorPtr(p.Shading)
+	for i := 0; i < 4; i++ {
+		cp.Borders[i] = cloneSceneStrokePtr(p.Borders[i])
+	}
+	cp.WidowControl = docxCloneBoolPtr(p.WidowControl)
+	cp.SnapToGrid = docxCloneBoolPtr(p.SnapToGrid)
+	cp.Kinsoku = docxCloneBoolPtr(p.Kinsoku)
+	cp.AutoSpaceDE = docxCloneBoolPtr(p.AutoSpaceDE)
+	cp.AutoSpaceDN = docxCloneBoolPtr(p.AutoSpaceDN)
+	cp.HangingPunct = docxCloneBoolPtr(p.HangingPunct)
+	if len(p.Tabs) > 0 {
+		cp.Tabs = append([]WordTabStop(nil), p.Tabs...)
+	}
+	if p.DropCap != nil {
+		dc := *p.DropCap
+		cp.DropCap = &dc
+	}
+	if p.ListLabelRun != nil {
+		lr := docxCloneRun(*p.ListLabelRun)
+		cp.ListLabelRun = &lr
+	}
+	cp.ListBulletImage = docxCloneImage(p.ListBulletImage)
+	if len(p.Bookmarks) > 0 {
+		cp.Bookmarks = append([]string(nil), p.Bookmarks...)
+	}
+	if len(p.CommentIDs) > 0 {
+		cp.CommentIDs = append([]int(nil), p.CommentIDs...)
+	}
+	cp.MathPara = docxCloneMath(p.MathPara)
+	if len(p.Runs) > 0 {
+		cp.Runs = make([]WordRun, len(p.Runs))
+		for i := range p.Runs {
+			cp.Runs[i] = docxCloneRun(p.Runs[i])
+		}
+	}
+	return &cp
+}
+
+// docxCloneTableCell 深拷贝WordTableCell
+// 入参: c 源表格单元格
+// 返回: WordTableCell 深拷贝表格单元格
+func docxCloneTableCell(c WordTableCell) WordTableCell {
+	cp := c
+	cp.Shading = docxCloneColorPtr(c.Shading)
+	for i := 0; i < 4; i++ {
+		cp.Borders[i] = cloneSceneStrokePtr(c.Borders[i])
+		cp.borderSpecs[i].stroke = cloneSceneStrokePtr(c.borderSpecs[i].stroke)
+	}
+	cp.DiagTL2BR = cloneSceneStrokePtr(c.DiagTL2BR)
+	cp.DiagTR2BL = cloneSceneStrokePtr(c.DiagTR2BL)
+	if len(c.Blocks) > 0 {
+		cp.Blocks = docxCloneBlocks(c.Blocks)
+	}
+	return cp
+}
+
+// docxCloneTableRow 深拷贝WordTableRow
+// 入参: r 源表格行指针
+// 返回: *WordTableRow 深拷贝表格行指针
+func docxCloneTableRow(r *WordTableRow) *WordTableRow {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	if len(r.Cells) > 0 {
+		cp.Cells = make([]WordTableCell, len(r.Cells))
+		for i := range r.Cells {
+			cp.Cells[i] = docxCloneTableCell(r.Cells[i])
+		}
+	}
+	return &cp
+}
+
+// docxCloneTable 深拷贝WordTable
+// 入参: t 源表格指针
+// 返回: *WordTable 深拷贝表格指针
+func docxCloneTable(t *WordTable) *WordTable {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	if len(t.ColWidths) > 0 {
+		cp.ColWidths = append([]float64(nil), t.ColWidths...)
+	}
+	for i := 0; i < 6; i++ {
+		cp.Borders[i] = cloneSceneStrokePtr(t.Borders[i])
+	}
+	cp.Shading = docxCloneColorPtr(t.Shading)
+	if t.Floating != nil {
+		fl := *t.Floating
+		cp.Floating = &fl
+	}
+	if len(t.Rows) > 0 {
+		cp.Rows = make([]WordTableRow, len(t.Rows))
+		for i := range t.Rows {
+			cp.Rows[i] = *docxCloneTableRow(&t.Rows[i])
+		}
+	}
+	return &cp
+}
+
+// docxCloneBlocks 深拷贝WordBlock切片
+// 入参: blocks 源块列表
+// 返回: []WordBlock 深拷贝块列表
+func docxCloneBlocks(blocks []WordBlock) []WordBlock {
+	if len(blocks) == 0 {
+		return nil
+	}
+	out := make([]WordBlock, len(blocks))
+	for i, blk := range blocks {
+		out[i] = blk.Clone()
+	}
+	return out
+}
+
+// docxCloneHeaderFooter 深拷贝WordHeaderFooter
+// 入参: hf 源页眉页脚指针
+// 返回: *WordHeaderFooter 深拷贝页眉页脚指针
+func docxCloneHeaderFooter(hf *WordHeaderFooter) *WordHeaderFooter {
+	if hf == nil {
+		return nil
+	}
+	return &WordHeaderFooter{Blocks: docxCloneBlocks(hf.Blocks)}
+}
+
+// docxCloneSection 深拷贝WordSection
+// 入参: sec 源文档节指针
+// 返回: *WordSection 深拷贝文档节指针
+func docxCloneSection(sec *WordSection) *WordSection {
+	if sec == nil {
+		return nil
+	}
+	cp := *sec
+	cp.Header = docxCloneHeaderFooter(sec.Header)
+	cp.Footer = docxCloneHeaderFooter(sec.Footer)
+	cp.FirstHeader = docxCloneHeaderFooter(sec.FirstHeader)
+	cp.FirstFooter = docxCloneHeaderFooter(sec.FirstFooter)
+	cp.EvenHeader = docxCloneHeaderFooter(sec.EvenHeader)
+	cp.EvenFooter = docxCloneHeaderFooter(sec.EvenFooter)
+	cp.Blocks = docxCloneBlocks(sec.Blocks)
+	if sec.Columns != nil {
+		cc := *sec.Columns
+		if len(sec.Columns.Cols) > 0 {
+			cc.Cols = append([]WordColumn(nil), sec.Columns.Cols...)
+		}
+		cp.Columns = &cc
+	}
+	if sec.PageBorders != nil {
+		pb := *sec.PageBorders
+		for i := 0; i < 4; i++ {
+			pb.Borders[i] = cloneSceneStrokePtr(sec.PageBorders.Borders[i])
+		}
+		cp.PageBorders = &pb
+	}
+	if sec.DocGrid != nil {
+		dg := *sec.DocGrid
+		cp.DocGrid = &dg
+	}
+	cp.Background = docxCloneColorPtr(sec.Background)
+	return &cp
+}
+
+// docxCloneDocProperties 深拷贝DocProperties及其Custom自定义属性切片
+// 入参: props 源文档属性
+// 返回: DocProperties 深拷贝文档属性
+func docxCloneDocProperties(props DocProperties) DocProperties {
+	cp := props
+	if len(props.Custom) > 0 {
+		cp.Custom = append([]DocCustomProperty(nil), props.Custom...)
+	}
+	return cp
+}
+
+// docxCollectSDTsFromBlocks 递归收集块树与行内Run中的全部WordSDT指针
+// 入参: blocks 块列表, out 结果切片指针
+func docxCollectSDTsFromBlocks(blocks []WordBlock, out *[]*WordSDT) {
+	var collectRuns func(runs []WordRun)
+	collectRuns = func(runs []WordRun) {
+		for i := range runs {
+			if runs[i].SDT != nil {
+				*out = append(*out, runs[i].SDT)
+				collectRuns(runs[i].SDT.Runs)
+			}
+		}
+	}
+	for i := range blocks {
+		if blocks[i].SDT != nil {
+			*out = append(*out, blocks[i].SDT)
+			docxCollectSDTsFromBlocks(blocks[i].SDT.Blocks, out)
+		}
+		if blocks[i].Paragraph != nil {
+			collectRuns(blocks[i].Paragraph.Runs)
+		}
+		if blocks[i].Table != nil {
+			for ri := range blocks[i].Table.Rows {
+				for ci := range blocks[i].Table.Rows[ri].Cells {
+					docxCollectSDTsFromBlocks(blocks[i].Table.Rows[ri].Cells[ci].Blocks, out)
+				}
+			}
+		}
+	}
+}
+
+// docxCloneDocument 深拷贝WordDocument并保留只读srcPkg引用用于OPC增量保真
+// 入参: d 源文档指针
+// 返回: *WordDocument 深拷贝文档指针
+func docxCloneDocument(d *WordDocument) *WordDocument {
+	if d == nil {
+		return nil
+	}
+	cp := &WordDocument{
+		Properties:         docxCloneDocProperties(d.Properties),
+		DefaultTabStop:     d.DefaultTabStop,
+		MirrorMargins:      d.MirrorMargins,
+		PageBackground:     docxCloneColorPtr(d.PageBackground),
+		PageBackgroundFill: cloneScenePaintPtr(d.PageBackgroundFill),
+		TrackRevisions:     d.TrackRevisions,
+		UpdateFields:       d.UpdateFields,
+		RevisionMode:       d.RevisionMode,
+		srcPkg:             d.srcPkg,
+		srcMainPart:        d.srcMainPart,
+	}
+	if len(d.Sections) > 0 {
+		cp.Sections = make([]*WordSection, len(d.Sections))
+		for i, sec := range d.Sections {
+			cp.Sections[i] = docxCloneSection(sec)
+		}
+	}
+	if len(d.Footnotes) > 0 {
+		cp.Footnotes = make([]WordNote, len(d.Footnotes))
+		for i, n := range d.Footnotes {
+			cp.Footnotes[i] = WordNote{ID: n.ID, Type: n.Type, Blocks: docxCloneBlocks(n.Blocks)}
+		}
+	}
+	if len(d.Endnotes) > 0 {
+		cp.Endnotes = make([]WordNote, len(d.Endnotes))
+		for i, n := range d.Endnotes {
+			cp.Endnotes[i] = WordNote{ID: n.ID, Type: n.Type, Blocks: docxCloneBlocks(n.Blocks)}
+		}
+	}
+	if len(d.Comments) > 0 {
+		cp.Comments = make([]WordComment, len(d.Comments))
+		for i, c := range d.Comments {
+			cc := c
+			cc.Blocks = docxCloneBlocks(c.Blocks)
+			cp.Comments[i] = cc
+		}
+	}
+	if len(d.Bookmarks) > 0 {
+		cp.Bookmarks = append([]WordBookmark(nil), d.Bookmarks...)
+	}
+	if len(d.Lists) > 0 {
+		cp.Lists = make([]WordListDef, len(d.Lists))
+		for i, ld := range d.Lists {
+			cp.Lists[i] = WordListDef{
+				ID:         ld.ID,
+				MultiLevel: ld.MultiLevel,
+				Levels:     append([]WordListLevel(nil), ld.Levels...),
+			}
+		}
+	}
+	if len(d.Styles) > 0 {
+		cp.Styles = make([]WordStyleDef, len(d.Styles))
+		for i, st := range d.Styles {
+			sc := st
+			sc.Paragraph = docxCloneParagraph(st.Paragraph)
+			if st.Run != nil {
+				r := docxCloneRun(*st.Run)
+				sc.Run = &r
+			}
+			sc.Table = docxCloneTable(st.Table)
+			if st.Cell != nil {
+				cl := docxCloneTableCell(*st.Cell)
+				sc.Cell = &cl
+			}
+			cp.Styles[i] = sc
+		}
+	}
+	if len(d.EmbeddedFonts) > 0 {
+		cp.EmbeddedFonts = make([]WordEmbeddedFont, len(d.EmbeddedFonts))
+		for i, ef := range d.EmbeddedFonts {
+			cp.EmbeddedFonts[i] = WordEmbeddedFont{
+				Family: ef.Family,
+				Style:  ef.Style,
+				Data:   bytes.Clone(ef.Data),
+				GUID:   ef.GUID,
+			}
+		}
+	}
+	if d.Protection != nil {
+		pr := *d.Protection
+		pr.Hash.Hash = bytes.Clone(d.Protection.Hash.Hash)
+		pr.Hash.Salt = bytes.Clone(d.Protection.Hash.Salt)
+		pr.WriteHash.Hash = bytes.Clone(d.Protection.WriteHash.Hash)
+		pr.WriteHash.Salt = bytes.Clone(d.Protection.WriteHash.Salt)
+		cp.Protection = &pr
+	}
+	for _, sec := range cp.Sections {
+		if sec == nil {
+			continue
+		}
+		docxCollectSDTsFromBlocks(sec.Blocks, &cp.SDTs)
+		for _, hf := range []*WordHeaderFooter{sec.Header, sec.Footer, sec.FirstHeader, sec.FirstFooter, sec.EvenHeader, sec.EvenFooter} {
+			if hf != nil {
+				docxCollectSDTsFromBlocks(hf.Blocks, &cp.SDTs)
+			}
+		}
+	}
+	return cp
+}
+
+// docxFindParagraphText 在单个段落（含嵌套形状与VML文本框）内查找所有匹配子串
+// 入参: p 段落指针, query 查询子串, secIdx 所属节索引, blkIdx 所属块索引, loc 位置标识, out 匹配结果切片指针
+func docxFindParagraphText(p *WordParagraph, query string, secIdx, blkIdx int, loc string, out *[]WordTextMatch) {
+	if p == nil || query == "" {
+		return
+	}
+	plain := docxParagraphPlainText(p)
+	searchFrom := 0
+	for searchFrom < len(plain) {
+		pos := strings.Index(plain[searchFrom:], query)
+		if pos < 0 {
+			break
+		}
+		absPos := searchFrom + pos
+		*out = append(*out, WordTextMatch{
+			SectionIndex: secIdx,
+			BlockIndex:   blkIdx,
+			Location:     loc,
+			Text:         plain[absPos : absPos+len(query)],
+			Start:        absPos,
+			End:          absPos + len(query),
+			Paragraph:    p,
+		})
+		searchFrom = absPos + len(query)
+	}
+	for i := range p.Runs {
+		if p.Runs[i].Shape != nil {
+			docxFindShapeText(p.Runs[i].Shape, query, secIdx, blkIdx, loc+":shape", out)
+		}
+		if p.Runs[i].VML != nil {
+			for _, blks := range p.Runs[i].VML.textBoxes {
+				docxFindBlocksText(blks, query, secIdx, loc+":vml", out)
+			}
+		}
+	}
+}
+
+// docxFindShapeText 递归在形状与组合子形状文本框中查找目标子串
+// 入参: sh 形状指针, query 查询子串, secIdx 所属节索引, blkIdx 所属块索引, loc 位置标识, out 匹配结果切片指针
+func docxFindShapeText(sh *WordShape, query string, secIdx, blkIdx int, loc string, out *[]WordTextMatch) {
+	if sh == nil {
+		return
+	}
+	docxFindBlocksText(sh.Blocks, query, secIdx, loc, out)
+	for i := range sh.Text {
+		docxFindParagraphText(&sh.Text[i], query, secIdx, blkIdx, loc, out)
+	}
+	for _, ch := range sh.Children {
+		docxFindShapeText(ch, query, secIdx, blkIdx, loc, out)
+	}
+}
+
+// docxFindBlocksText 递归在块切片（正文、表格、SDT）中查找全部文本匹配
+// 入参: blocks 块列表, query 查询子串, secIdx 所属节索引, loc 位置标识, out 匹配结果切片指针
+func docxFindBlocksText(blocks []WordBlock, query string, secIdx int, loc string, out *[]WordTextMatch) {
+	for bi := range blocks {
+		if blocks[bi].Paragraph != nil {
+			docxFindParagraphText(blocks[bi].Paragraph, query, secIdx, bi, loc, out)
+		}
+		if blocks[bi].Table != nil {
+			for ri := range blocks[bi].Table.Rows {
+				for ci := range blocks[bi].Table.Rows[ri].Cells {
+					docxFindBlocksText(blocks[bi].Table.Rows[ri].Cells[ci].Blocks, query, secIdx, loc+":table", out)
+				}
+			}
+		}
+		if blocks[bi].SDT != nil {
+			docxFindBlocksText(blocks[bi].SDT.Blocks, query, secIdx, loc+":sdt", out)
+		}
+	}
+}
+
+// docxReplaceRunSpanRegexp 在连续纯文本Run切片上执行跨Run正则替换并保留首个命中Run样式
+// 入参: runs 连续文本Run切片, re 正则表达式对象, repl 替换模板字符串
+// 返回: int 实际替换次数
+func docxReplaceRunSpanRegexp(runs []WordRun, re *regexp.Regexp, repl string) int {
+	if len(runs) == 0 || re == nil {
+		return 0
+	}
+	count := 0
+	searchFrom := 0
+	for {
+		var sb strings.Builder
+		starts := make([]int, len(runs))
+		ends := make([]int, len(runs))
+		for i, r := range runs {
+			starts[i] = sb.Len()
+			sb.WriteString(r.Text)
+			ends[i] = sb.Len()
+		}
+		joined := sb.String()
+		if searchFrom > len(joined) {
+			break
+		}
+		sub := re.FindStringSubmatchIndex(joined[searchFrom:])
+		if len(sub) < 2 {
+			break
+		}
+		shifted := make([]int, len(sub))
+		for i, v := range sub {
+			if v >= 0 {
+				shifted[i] = v + searchFrom
+			} else {
+				shifted[i] = -1
+			}
+		}
+		matchStart := shifted[0]
+		matchEnd := shifted[1]
+		if matchEnd == matchStart {
+			if searchFrom >= len(joined) {
+				break
+			}
+			_, sz := utf8.DecodeRuneInString(joined[searchFrom:])
+			searchFrom += max(sz, 1)
+			continue
+		}
+		val := string(re.ExpandString(nil, repl, joined, shifted))
+		firstRun := -1
+		for i := range runs {
+			if ends[i] <= matchStart {
+				continue
+			}
+			if starts[i] >= matchEnd {
+				break
+			}
+			if firstRun < 0 {
+				firstRun = i
+				prefix := runs[i].Text[:matchStart-starts[i]]
+				suffix := ""
+				if ends[i] > matchEnd {
+					suffix = runs[i].Text[matchEnd-starts[i]:]
+				}
+				runs[i].Text = prefix + val + suffix
+			} else if ends[i] <= matchEnd {
+				runs[i].Text = ""
+			} else {
+				runs[i].Text = runs[i].Text[matchEnd-starts[i]:]
+			}
+		}
+		count++
+		searchFrom = matchStart + len(val)
+	}
+	return count
+}
+
+// docxReplaceShapeRegexp 递归对形状文本框及其子形状执行跨Run正则替换
+// 入参: sh 形状指针, re 正则表达式对象, repl 替换模板字符串
+// 返回: int 实际替换次数
+func docxReplaceShapeRegexp(sh *WordShape, re *regexp.Regexp, repl string) int {
+	if sh == nil {
+		return 0
+	}
+	total := docxReplaceBlocksRegexp(sh.Blocks, re, repl)
+	for i := range sh.Text {
+		total += docxReplaceParagraphRegexp(&sh.Text[i], re, repl)
+	}
+	for _, ch := range sh.Children {
+		total += docxReplaceShapeRegexp(ch, re, repl)
+	}
+	return total
+}
+
+// docxReplaceParagraphRegexp 在单个段落内执行跨Run正则表达式替换并返回替换次数
+// 入参: p 段落指针, re 正则表达式对象, repl 替换模板字符串
+// 返回: int 实际替换次数
+func docxReplaceParagraphRegexp(p *WordParagraph, re *regexp.Regexp, repl string) int {
+	if p == nil || re == nil || len(p.Runs) == 0 {
+		return 0
+	}
+	total := 0
+	isTextRun := func(r WordRun) bool {
+		return !r.Tab && r.PTab == nil && !r.Break && !r.PageBreak && !r.ColumnBreak && r.Image == nil && r.Shape == nil && r.Math == nil && r.Ruby == nil && r.Chart == nil && r.SmartArt == nil && r.VML == nil && r.SDT == nil
+	}
+	for i := range p.Runs {
+		if p.Runs[i].SDT != nil {
+			tmp := &WordParagraph{Runs: p.Runs[i].SDT.Runs}
+			total += docxReplaceParagraphRegexp(tmp, re, repl)
+			p.Runs[i].SDT.Runs = tmp.Runs
+		}
+		if p.Runs[i].Shape != nil {
+			total += docxReplaceShapeRegexp(p.Runs[i].Shape, re, repl)
+		}
+		if p.Runs[i].VML != nil {
+			for k, blks := range p.Runs[i].VML.textBoxes {
+				total += docxReplaceBlocksRegexp(blks, re, repl)
+				p.Runs[i].VML.textBoxes[k] = blks
+			}
+		}
+	}
+	idx := 0
+	for idx < len(p.Runs) {
+		if !isTextRun(p.Runs[idx]) {
+			idx++
+			continue
+		}
+		segStart := idx
+		for idx < len(p.Runs) && isTextRun(p.Runs[idx]) {
+			idx++
+		}
+		total += docxReplaceRunSpanRegexp(p.Runs[segStart:idx], re, repl)
+	}
+	cleaned := p.Runs[:0]
+	for _, r := range p.Runs {
+		if isTextRun(r) && r.Text == "" && r.FootnoteID == 0 && r.EndnoteID == 0 && len(r.BookmarkNames) == 0 {
+			continue
+		}
+		cleaned = append(cleaned, r)
+	}
+	p.Runs = cleaned
+	return total
+}
+
+// docxReplaceBlocksRegexp 递归对块列表（含表格与SDT）执行跨Run正则替换
+// 入参: blocks 块列表, re 正则表达式对象, repl 替换模板字符串
+// 返回: int 实际替换次数
+func docxReplaceBlocksRegexp(blocks []WordBlock, re *regexp.Regexp, repl string) int {
+	total := 0
+	for i := range blocks {
+		if blocks[i].Paragraph != nil {
+			total += docxReplaceParagraphRegexp(blocks[i].Paragraph, re, repl)
+		}
+		if blocks[i].Table != nil {
+			for ri := range blocks[i].Table.Rows {
+				for ci := range blocks[i].Table.Rows[ri].Cells {
+					total += docxReplaceBlocksRegexp(blocks[i].Table.Rows[ri].Cells[ci].Blocks, re, repl)
+				}
+			}
+		}
+		if blocks[i].SDT != nil {
+			total += docxReplaceBlocksRegexp(blocks[i].SDT.Blocks, re, repl)
+		}
+	}
+	return total
+}
+
+// docxApplyImageDataUpdate 将新图像字节及规范化格式应用到目标WordImage指针
+// 入参: im 目标图片指针, imgData 新图像字节数据, ext 目标扩展名
+func docxApplyImageDataUpdate(im *WordImage, imgData []byte, ext string) {
+	if im == nil {
+		return
+	}
+	detExt, _ := detectMediaExtAndMIME(imgData, ext)
+	if detExt == "" {
+		detExt = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ext), "."))
+	}
+	if detExt == "" {
+		detExt = "png"
+	}
+	im.Format = detExt
+	if detExt == "svg" {
+		im.SVGData = bytes.Clone(imgData)
+		im.Data = bytes.Clone(imgData)
+	} else {
+		im.SVGData = nil
+		im.Data = bytes.Clone(imgData)
+	}
+	if (im.Width <= 0 || im.Height <= 0) && len(imgData) > 0 {
+		if info, err := baseimg.Probe(imgData); err == nil && info.Width > 0 && info.Height > 0 {
+			dpiX, dpiY := info.DPIX, info.DPIY
+			if dpiX <= 0 {
+				dpiX = 96.0
+			}
+			if dpiY <= 0 {
+				dpiY = 96.0
+			}
+			if im.Width <= 0 {
+				im.Width = float64(info.Width) * 72.0 / dpiX
+			}
+			if im.Height <= 0 {
+				im.Height = float64(info.Height) * 72.0 / dpiY
+			}
+		}
+	}
+}
+
+// docxReplaceShapeImageByAlt 递归按Alt文本替换形状及子形状组合中的图片字节
+// 入参: sh 形状指针, altText 目标替代文本, imgData 新图像字节数据, ext 目标扩展名
+// 返回: int 实际替换次数
+func docxReplaceShapeImageByAlt(sh *WordShape, altText string, imgData []byte, ext string) int {
+	if sh == nil {
+		return 0
+	}
+	total := docxReplaceBlocksImageByAlt(sh.Blocks, altText, imgData, ext)
+	for i := range sh.Text {
+		total += docxReplaceRunsImageByAlt(sh.Text[i].Runs, altText, imgData, ext)
+	}
+	for _, im := range sh.ChildImages {
+		if im != nil && im.Alt == altText {
+			docxApplyImageDataUpdate(im, imgData, ext)
+			total++
+		}
+	}
+	for _, ch := range sh.Children {
+		total += docxReplaceShapeImageByAlt(ch, altText, imgData, ext)
+	}
+	return total
+}
+
+// docxReplaceRunsImageByAlt 遍历Run切片按Alt文本替换匹配图片数据
+// 入参: runs 文本Run切片, altText 目标替代文本, imgData 新图像字节数据, ext 目标扩展名
+// 返回: int 实际替换次数
+func docxReplaceRunsImageByAlt(runs []WordRun, altText string, imgData []byte, ext string) int {
+	total := 0
+	for i := range runs {
+		if runs[i].Image != nil && runs[i].Image.Alt == altText {
+			docxApplyImageDataUpdate(runs[i].Image, imgData, ext)
+			total++
+		}
+		if runs[i].Shape != nil {
+			total += docxReplaceShapeImageByAlt(runs[i].Shape, altText, imgData, ext)
+		}
+		if runs[i].SDT != nil {
+			total += docxReplaceRunsImageByAlt(runs[i].SDT.Runs, altText, imgData, ext)
+		}
+		if runs[i].VML != nil {
+			for _, blks := range runs[i].VML.textBoxes {
+				total += docxReplaceBlocksImageByAlt(blks, altText, imgData, ext)
+			}
+		}
+	}
+	return total
+}
+
+// docxReplaceBlocksImageByAlt 递归在块切片（正文、表格、SDT）内按Alt文本替换占位图片
+// 入参: blocks 块列表, altText 目标替代文本, imgData 新图像字节数据, ext 目标扩展名
+// 返回: int 实际替换次数
+func docxReplaceBlocksImageByAlt(blocks []WordBlock, altText string, imgData []byte, ext string) int {
+	total := 0
+	for i := range blocks {
+		if blocks[i].Paragraph != nil {
+			total += docxReplaceRunsImageByAlt(blocks[i].Paragraph.Runs, altText, imgData, ext)
+		}
+		if blocks[i].Table != nil {
+			for ri := range blocks[i].Table.Rows {
+				for ci := range blocks[i].Table.Rows[ri].Cells {
+					total += docxReplaceBlocksImageByAlt(blocks[i].Table.Rows[ri].Cells[ci].Blocks, altText, imgData, ext)
+				}
+			}
+		}
+		if blocks[i].SDT != nil {
+			total += docxReplaceBlocksImageByAlt(blocks[i].SDT.Blocks, altText, imgData, ext)
+		}
+	}
+	return total
+}
+
+// docxProcessRunsRevisions 按接受或拒绝策略清理Run切片中的插入与删除修订痕迹
+// 入参: runs 文本Run切片, accept 是否接受修订（false表示拒绝）
+// 返回: []WordRun 清理后Run切片
+func docxProcessRunsRevisions(runs []WordRun, accept bool) []WordRun {
+	if len(runs) == 0 {
+		return runs
+	}
+	out := make([]WordRun, 0, len(runs))
+	for _, r := range runs {
+		if r.SDT != nil {
+			r.SDT.Runs = docxProcessRunsRevisions(r.SDT.Runs, accept)
+		}
+		if r.Shape != nil {
+			docxProcessShapeRevisions(r.Shape, accept)
+		}
+		if r.VML != nil {
+			for k, blks := range r.VML.textBoxes {
+				docxProcessBlocksRevisions(blks, accept)
+				r.VML.textBoxes[k] = blks
+			}
+		}
+		if r.Revision != nil {
+			typ := strings.ToLower(strings.TrimSpace(r.Revision.Type))
+			if accept {
+				if typ == "del" || typ == "movefrom" {
+					continue
+				}
+				r.Revision = nil
+			} else {
+				if typ == "ins" || typ == "moveto" {
+					continue
+				}
+				r.Revision = nil
+			}
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// docxProcessShapeRevisions 递归清理形状及其子形状文本框内的修订痕迹
+// 入参: sh 形状指针, accept 是否接受修订（false表示拒绝）
+func docxProcessShapeRevisions(sh *WordShape, accept bool) {
+	if sh == nil {
+		return
+	}
+	docxProcessBlocksRevisions(sh.Blocks, accept)
+	for i := range sh.Text {
+		sh.Text[i].Runs = docxProcessRunsRevisions(sh.Text[i].Runs, accept)
+	}
+	for _, ch := range sh.Children {
+		docxProcessShapeRevisions(ch, accept)
+	}
+}
+
+// docxProcessBlocksRevisions 递归清理块树（正文、表格、SDT）中的全部修订痕迹
+// 入参: blocks 块列表, accept 是否接受修订（false表示拒绝）
+func docxProcessBlocksRevisions(blocks []WordBlock, accept bool) {
+	for i := range blocks {
+		if blocks[i].Paragraph != nil {
+			blocks[i].Paragraph.Runs = docxProcessRunsRevisions(blocks[i].Paragraph.Runs, accept)
+		}
+		if blocks[i].Table != nil {
+			for ri := range blocks[i].Table.Rows {
+				for ci := range blocks[i].Table.Rows[ri].Cells {
+					docxProcessBlocksRevisions(blocks[i].Table.Rows[ri].Cells[ci].Blocks, accept)
+				}
+			}
+		}
+		if blocks[i].SDT != nil {
+			docxProcessBlocksRevisions(blocks[i].SDT.Blocks, accept)
+		}
+	}
+}
+
+// docxFindSDTInBlocks 递归按匹配条件在块树与行内Run中查找首个满足条件的WordSDT
+// 入参: blocks 块列表, match 内容控件匹配谓词函数
+// 返回: *WordSDT 首个匹配的内容控件指针
+func docxFindSDTInBlocks(blocks []WordBlock, match func(*WordSDT) bool) *WordSDT {
+	var findInRuns func(runs []WordRun) *WordSDT
+	findInRuns = func(runs []WordRun) *WordSDT {
+		for i := range runs {
+			if runs[i].SDT != nil {
+				if match(runs[i].SDT) {
+					return runs[i].SDT
+				}
+				if hit := findInRuns(runs[i].SDT.Runs); hit != nil {
+					return hit
+				}
+			}
+			if runs[i].Shape != nil {
+				if hit := docxFindSDTInBlocks(runs[i].Shape.Blocks, match); hit != nil {
+					return hit
+				}
+			}
+		}
+		return nil
+	}
+	for i := range blocks {
+		if blocks[i].SDT != nil {
+			if match(blocks[i].SDT) {
+				return blocks[i].SDT
+			}
+			if hit := docxFindSDTInBlocks(blocks[i].SDT.Blocks, match); hit != nil {
+				return hit
+			}
+		}
+		if blocks[i].Paragraph != nil {
+			if hit := findInRuns(blocks[i].Paragraph.Runs); hit != nil {
+				return hit
+			}
+		}
+		if blocks[i].Table != nil {
+			for ri := range blocks[i].Table.Rows {
+				for ci := range blocks[i].Table.Rows[ri].Cells {
+					if hit := docxFindSDTInBlocks(blocks[i].Table.Rows[ri].Cells[ci].Blocks, match); hit != nil {
+						return hit
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// docxSetSDTText 更新内容控件的纯文本值或复选框状态并保留原有首段/首Run格式
+// 入参: sdt 内容控件指针, text 目标文本或复选框状态文本
+func docxSetSDTText(sdt *WordSDT, text string) {
+	if sdt == nil {
+		return
+	}
+	if strings.EqualFold(sdt.Type, "checkbox") {
+		low := strings.ToLower(strings.TrimSpace(text))
+		sdt.Checked = low == "1" || low == "true" || low == "yes" || low == "☑" || low == "x"
+		sym := "☐"
+		if sdt.Checked {
+			sym = "☑"
+		}
+		text = sym
+	}
+	if len(sdt.Blocks) > 0 {
+		var basePara *WordParagraph
+		for i := range sdt.Blocks {
+			if sdt.Blocks[i].Paragraph != nil {
+				basePara = sdt.Blocks[i].Paragraph
+				break
+			}
+		}
+		if basePara == nil {
+			basePara = &WordParagraph{}
+		}
+		var baseRun WordRun
+		if len(basePara.Runs) > 0 {
+			baseRun = basePara.Runs[0]
+			baseRun.Image = nil
+			baseRun.Shape = nil
+			baseRun.Math = nil
+			baseRun.SDT = nil
+			baseRun.FieldInstr = ""
+		}
+		baseRun.Text = text
+		basePara.Runs = []WordRun{baseRun}
+		sdt.Blocks = []WordBlock{{Kind: "paragraph", Paragraph: basePara}}
+		return
+	}
+	var baseRun WordRun
+	if len(sdt.Runs) > 0 {
+		baseRun = sdt.Runs[0]
+		baseRun.Image = nil
+		baseRun.Shape = nil
+		baseRun.Math = nil
+		baseRun.SDT = nil
+		baseRun.FieldInstr = ""
+	}
+	baseRun.Text = text
+	sdt.Runs = []WordRun{baseRun}
+}
+
+// docxStringSliceContains 判断字符串切片是否包含目标元素
+// 入参: list 字符串切片, target 目标字符串
+// 返回: bool 是否包含
+func docxStringSliceContains(list []string, target string) bool {
+	for _, s := range list {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
+// docxRemoveStringFromSlice 从字符串切片移除所有匹配目标值的元素并返回是否存在匹配
+// 入参: list 字符串切片, target 目标字符串
+// 返回: []string 过滤后切片, bool 是否存在匹配项
+func docxRemoveStringFromSlice(list []string, target string) ([]string, bool) {
+	found := false
+	out := list[:0]
+	for _, s := range list {
+		if s == target {
+			found = true
+			continue
+		}
+		out = append(out, s)
+	}
+	return out, found
+}
+
+// docxCollectBookmarkTextInBlocks 递归收集指定书签名称在块树内覆盖的Run级或段落级文本
+// 入参: blocks 块列表, name 书签名称, runBuf Run级文本缓冲, paraBuf 段落级文本缓冲, foundRun 是否命中Run级标记指针, foundPara 是否命中段落级标记指针
+func docxCollectBookmarkTextInBlocks(blocks []WordBlock, name string, runBuf, paraBuf *strings.Builder, foundRun, foundPara *bool) {
+	var visitRuns func(runs []WordRun)
+	visitRuns = func(runs []WordRun) {
+		for _, r := range runs {
+			if r.SDT != nil {
+				visitRuns(r.SDT.Runs)
+				continue
+			}
+			if docxStringSliceContains(r.BookmarkNames, name) {
+				*foundRun = true
+				runBuf.WriteString(r.Text)
+			}
+		}
+	}
+	for i := range blocks {
+		if blocks[i].Paragraph != nil {
+			p := blocks[i].Paragraph
+			visitRuns(p.Runs)
+			if docxStringSliceContains(p.Bookmarks, name) {
+				if *foundPara && paraBuf.Len() > 0 {
+					paraBuf.WriteByte('\n')
+				}
+				*foundPara = true
+				paraBuf.WriteString(docxParagraphPlainText(p))
+			}
+		}
+		if blocks[i].Table != nil {
+			for ri := range blocks[i].Table.Rows {
+				for ci := range blocks[i].Table.Rows[ri].Cells {
+					docxCollectBookmarkTextInBlocks(blocks[i].Table.Rows[ri].Cells[ci].Blocks, name, runBuf, paraBuf, foundRun, foundPara)
+				}
+			}
+		}
+		if blocks[i].SDT != nil {
+			docxCollectBookmarkTextInBlocks(blocks[i].SDT.Blocks, name, runBuf, paraBuf, foundRun, foundPara)
+		}
+	}
+}
+
+// docxSetBookmarkTextInBlocks 在块树内替换指定书签范围（优先Run级其次段落级）的文本并返回是否命中
+// 入参: blocks 块列表, name 书签名称, text 新文本内容
+// 返回: bool 是否命中并完成替换
+func docxSetBookmarkTextInBlocks(blocks []WordBlock, name, text string) bool {
+	replacedRun := false
+	var replaceInRuns func(runs []WordRun)
+	replaceInRuns = func(runs []WordRun) {
+		for i := range runs {
+			if runs[i].SDT != nil {
+				replaceInRuns(runs[i].SDT.Runs)
+				continue
+			}
+			if docxStringSliceContains(runs[i].BookmarkNames, name) {
+				if !replacedRun {
+					runs[i].Text = text
+					replacedRun = true
+				} else {
+					runs[i].Text = ""
+				}
+			}
+		}
+	}
+	var walkRunLevel func(blks []WordBlock)
+	walkRunLevel = func(blks []WordBlock) {
+		for i := range blks {
+			if blks[i].Paragraph != nil {
+				replaceInRuns(blks[i].Paragraph.Runs)
+			}
+			if blks[i].Table != nil {
+				for ri := range blks[i].Table.Rows {
+					for ci := range blks[i].Table.Rows[ri].Cells {
+						walkRunLevel(blks[i].Table.Rows[ri].Cells[ci].Blocks)
+					}
+				}
+			}
+			if blks[i].SDT != nil {
+				walkRunLevel(blks[i].SDT.Blocks)
+			}
+		}
+	}
+	walkRunLevel(blocks)
+	if replacedRun {
+		return true
+	}
+	replacedPara := false
+	var walkParaLevel func(blks []WordBlock)
+	walkParaLevel = func(blks []WordBlock) {
+		for i := range blks {
+			if blks[i].Paragraph != nil && docxStringSliceContains(blks[i].Paragraph.Bookmarks, name) {
+				p := blks[i].Paragraph
+				if !replacedPara {
+					var base WordRun
+					if len(p.Runs) > 0 {
+						base = p.Runs[0]
+						base.Image = nil
+						base.Shape = nil
+						base.Math = nil
+						base.SDT = nil
+						base.FieldInstr = ""
+					}
+					base.Text = text
+					p.Runs = []WordRun{base}
+					replacedPara = true
+				} else {
+					p.Runs = nil
+				}
+			}
+			if blks[i].Table != nil {
+				for ri := range blks[i].Table.Rows {
+					for ci := range blks[i].Table.Rows[ri].Cells {
+						walkParaLevel(blks[i].Table.Rows[ri].Cells[ci].Blocks)
+					}
+				}
+			}
+			if blks[i].SDT != nil {
+				walkParaLevel(blks[i].SDT.Blocks)
+			}
+		}
+	}
+	walkParaLevel(blocks)
+	return replacedPara
+}
+
+// docxDeleteBookmarkInBlocks 递归从块树中移除指定书签名称的所有段落级与Run级引用
+// 入参: blocks 块列表, name 书签名称
+// 返回: bool 是否存在被移除的书签
+func docxDeleteBookmarkInBlocks(blocks []WordBlock, name string) bool {
+	found := false
+	var stripRuns func(runs []WordRun)
+	stripRuns = func(runs []WordRun) {
+		for i := range runs {
+			if runs[i].SDT != nil {
+				stripRuns(runs[i].SDT.Runs)
+			}
+			var hit bool
+			runs[i].BookmarkNames, hit = docxRemoveStringFromSlice(runs[i].BookmarkNames, name)
+			if hit {
+				found = true
+			}
+		}
+	}
+	for i := range blocks {
+		if blocks[i].Paragraph != nil {
+			var hit bool
+			blocks[i].Paragraph.Bookmarks, hit = docxRemoveStringFromSlice(blocks[i].Paragraph.Bookmarks, name)
+			if hit {
+				found = true
+			}
+			stripRuns(blocks[i].Paragraph.Runs)
+		}
+		if blocks[i].Table != nil {
+			for ri := range blocks[i].Table.Rows {
+				for ci := range blocks[i].Table.Rows[ri].Cells {
+					if docxDeleteBookmarkInBlocks(blocks[i].Table.Rows[ri].Cells[ci].Blocks, name) {
+						found = true
+					}
+				}
+			}
+		}
+		if blocks[i].SDT != nil {
+			if docxDeleteBookmarkInBlocks(blocks[i].SDT.Blocks, name) {
+				found = true
+			}
+		}
+	}
+	return found
+}
+
+// docxDeleteHyperlinkInBlocks 递归清除块树中匹配目标URI的超链接属性并返回清除条数
+// 入参: blocks 块列表, uri 目标超链接URI（空串匹配全部）
+// 返回: int 清除的超链接数量
+func docxDeleteHyperlinkInBlocks(blocks []WordBlock, uri string) int {
+	total := 0
+	var stripRuns func(runs []WordRun)
+	stripRuns = func(runs []WordRun) {
+		for i := range runs {
+			if runs[i].LinkURI != "" && (uri == "" || runs[i].LinkURI == uri) {
+				runs[i].LinkURI = ""
+				total++
+			}
+			if runs[i].SDT != nil {
+				stripRuns(runs[i].SDT.Runs)
+			}
+			if runs[i].Shape != nil {
+				total += docxDeleteHyperlinkInBlocks(runs[i].Shape.Blocks, uri)
+				for j := range runs[i].Shape.Text {
+					stripRuns(runs[i].Shape.Text[j].Runs)
+				}
+			}
+		}
+	}
+	for i := range blocks {
+		if blocks[i].Paragraph != nil {
+			stripRuns(blocks[i].Paragraph.Runs)
+		}
+		if blocks[i].Table != nil {
+			for ri := range blocks[i].Table.Rows {
+				for ci := range blocks[i].Table.Rows[ri].Cells {
+					total += docxDeleteHyperlinkInBlocks(blocks[i].Table.Rows[ri].Cells[ci].Blocks, uri)
+				}
+			}
+		}
+		if blocks[i].SDT != nil {
+			total += docxDeleteHyperlinkInBlocks(blocks[i].SDT.Blocks, uri)
+		}
+	}
+	return total
+}
+
+// docxStripNoteIDsFromBlocks 递归清除块树中对指定脚注或尾注ID的引用
+// 入参: blocks 块列表, isFootnote 是否为脚注（false表示尾注）, id 注释编号
+func docxStripNoteIDsFromBlocks(blocks []WordBlock, isFootnote bool, id int) {
+	var stripRuns func(runs []WordRun) []WordRun
+	stripRuns = func(runs []WordRun) []WordRun {
+		out := runs[:0]
+		for _, r := range runs {
+			if r.SDT != nil {
+				r.SDT.Runs = stripRuns(r.SDT.Runs)
+			}
+			if isFootnote && r.FootnoteID == id {
+				r.FootnoteID = 0
+				if r.Text == "" && !r.Tab && r.PTab == nil && !r.Break && !r.PageBreak && !r.ColumnBreak && r.Image == nil && r.Shape == nil && r.Math == nil && r.Ruby == nil && r.Chart == nil && r.SmartArt == nil && r.VML == nil && r.SDT == nil && r.EndnoteID == 0 {
+					continue
+				}
+			}
+			if !isFootnote && r.EndnoteID == id {
+				r.EndnoteID = 0
+				if r.Text == "" && !r.Tab && r.PTab == nil && !r.Break && !r.PageBreak && !r.ColumnBreak && r.Image == nil && r.Shape == nil && r.Math == nil && r.Ruby == nil && r.Chart == nil && r.SmartArt == nil && r.VML == nil && r.SDT == nil && r.FootnoteID == 0 {
+					continue
+				}
+			}
+			out = append(out, r)
+		}
+		return out
+	}
+	for i := range blocks {
+		if blocks[i].Paragraph != nil {
+			blocks[i].Paragraph.Runs = stripRuns(blocks[i].Paragraph.Runs)
+		}
+		if blocks[i].Table != nil {
+			for ri := range blocks[i].Table.Rows {
+				for ci := range blocks[i].Table.Rows[ri].Cells {
+					docxStripNoteIDsFromBlocks(blocks[i].Table.Rows[ri].Cells[ci].Blocks, isFootnote, id)
+				}
+			}
+		}
+		if blocks[i].SDT != nil {
+			docxStripNoteIDsFromBlocks(blocks[i].SDT.Blocks, isFootnote, id)
+		}
+	}
+}
+
+// docxFlattenBlocks 递归透明展开块切片中的块级WordSDT内容控件供分页与受限容器排版使用
+// 入参: blocks 块列表
+// 返回: []WordBlock 展开后的扁平块列表
+func docxFlattenBlocks(blocks []WordBlock) []WordBlock {
+	hasSDT := false
+	for i := range blocks {
+		if blocks[i].Kind == "sdt" && blocks[i].SDT != nil {
+			hasSDT = true
+			break
+		}
+	}
+	if !hasSDT {
+		return blocks
+	}
+	out := make([]WordBlock, 0, len(blocks))
+	for _, blk := range blocks {
+		if blk.Kind == "sdt" && blk.SDT != nil {
+			out = append(out, docxFlattenBlocks(blk.SDT.Blocks)...)
+			continue
+		}
+		out = append(out, blk)
+	}
+	return out
+}
+
+// docxReverseVisualRTLText 将单个逻辑顺序RTL切片做括号镜像并按字素簇反转为视觉从左到右顺序
+// 入参: s 逻辑顺序RTL文本
+// 返回: string 视觉从左到右顺序文本
+func docxReverseVisualRTLText(s string) string {
+	if s == "" {
+		return ""
+	}
+	clusters := splitGraphemeClusters(s)
+	for i := range clusters {
+		clusters[i] = mirrorBiDiBrackets(clusters[i])
+	}
+	for l, r := 0, len(clusters)-1; l < r; l, r = l+1, r-1 {
+		clusters[l], clusters[r] = clusters[r], clusters[l]
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for _, cl := range clusters {
+		sb.WriteString(cl)
+	}
+	return sb.String()
+}
+
+// Word 解析并返回DOCX格式文档的独立深拷贝WordDocument副本（关闭后返回os.ErrClosed）
+// 返回: *WordDocument 文档副本指针, error 错误信息
+func (r *Reader) Word() (*WordDocument, error) {
+	if r == nil || r.isClosed() {
+		return nil, os.ErrClosed
+	}
+	if r.format != FormatDOCX {
+		return nil, ErrUnsupportedFormat
+	}
+	prov, ok := r.provider.(*docxProvider)
+	if !ok {
+		return nil, ErrUnsupportedFormat
+	}
+	doc, err := prov.ensureParsed()
+	if err != nil {
+		return nil, err
+	}
+	prov.ensureFontsRegistered(r.fonts)
+	return docxCloneDocument(doc), nil
+}
+
+// VerifyPassword 校验给定明文口令是否匹配文档编辑保护或写保护口令哈希及明文配置
+// 入参: password 明文口令字节切片
+// 返回: bool 口令是否匹配
+func (p *WordProtection) VerifyPassword(password []byte) bool {
+	if p == nil {
+		return false
+	}
+	if (len(p.Hash.Hash) > 0 || p.Hash.LegacyXOR != 0) && verifyProtectionPassword(password, p.Hash) {
+		return true
+	}
+	if (len(p.WriteHash.Hash) > 0 || p.WriteHash.LegacyXOR != 0) && verifyProtectionPassword(password, p.WriteHash) {
+		return true
+	}
+	if len(p.Hash.Hash) == 0 && p.Hash.LegacyXOR == 0 && len(p.WriteHash.Hash) == 0 && p.WriteHash.LegacyXOR == 0 && p.Password != "" {
+		return subtle.ConstantTimeCompare(password, []byte(p.Password)) == 1
+	}
+	return false
+}
+
+// Clone 深拷贝当前WordBlock（段落、表格或内容控件）
+// 返回: WordBlock 深拷贝块对象
+func (b WordBlock) Clone() WordBlock {
+	cp := WordBlock{Kind: b.Kind}
+	if b.Paragraph != nil {
+		cp.Paragraph = docxCloneParagraph(b.Paragraph)
+	}
+	if b.Table != nil {
+		cp.Table = docxCloneTable(b.Table)
+	}
+	if b.SDT != nil {
+		cp.SDT = docxCloneSDT(b.SDT)
+	}
+	return cp
+}
+
+// Clone 深拷贝当前段落及其全部Run、样式与内嵌对象
+// 返回: *WordParagraph 深拷贝段落指针
+func (p *WordParagraph) Clone() *WordParagraph {
+	return docxCloneParagraph(p)
+}
+
+// AddHyperlink 向段落末尾追加带默认蓝色下划线样式的超链接Run并返回其指针
+// 入参: text 显示文本, uri 目标链接URI
+// 返回: *WordRun 新追加的超链接Run指针
+func (p *WordParagraph) AddHyperlink(text, uri string) *WordRun {
+	if p == nil || uri == "" {
+		return nil
+	}
+	if text == "" {
+		text = uri
+	}
+	p.Runs = append(p.Runs, WordRun{
+		Text:           text,
+		LinkURI:        uri,
+		Color:          rgb8Color(0x05, 0x63, 0xC1),
+		Underline:      true,
+		UnderlineStyle: "single",
+	})
+	return &p.Runs[len(p.Runs)-1]
+}
+
+// DeleteHyperlink 清除段落中匹配目标URI的超链接属性（空串清除全部）并返回清除数量
+// 入参: uri 目标超链接URI（空串清除全部）
+// 返回: int 清除的超链接数量
+func (p *WordParagraph) DeleteHyperlink(uri string) int {
+	if p == nil {
+		return 0
+	}
+	return docxDeleteHyperlinkInBlocks([]WordBlock{{Kind: "paragraph", Paragraph: p}}, uri)
+}
+
+// Clone 深拷贝当前表格及其全部行、单元格、样式与块树
+// 返回: *WordTable 深拷贝表格指针
+func (t *WordTable) Clone() *WordTable {
+	return docxCloneTable(t)
+}
+
+// Clone 深拷贝当前表格行及其全部单元格与块树
+// 返回: *WordTableRow 深拷贝表格行指针
+func (r *WordTableRow) Clone() *WordTableRow {
+	return docxCloneTableRow(r)
+}
+
+// ReplaceText 跨Run安全替换整份文档（含页眉页脚、正文、表格、SDT、文本框、脚注与尾注）中的占位符并返回替换总次数
+// 入参: replacements 占位符到替换文本的映射表
+// 返回: int 替换总次数
+func (d *WordDocument) ReplaceText(replacements map[string]string) int {
+	if d == nil || len(replacements) == 0 {
+		return 0
+	}
+	keys := make([]string, 0, len(replacements))
+	for k := range replacements {
+		if k != "" {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return 0
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if len(keys[i]) != len(keys[j]) {
+			return len(keys[i]) > len(keys[j])
+		}
+		return keys[i] < keys[j]
+	})
+	total := 0
+	for _, sec := range d.Sections {
+		if sec == nil {
+			continue
+		}
+		for _, hf := range []*WordHeaderFooter{sec.Header, sec.Footer, sec.FirstHeader, sec.FirstFooter, sec.EvenHeader, sec.EvenFooter} {
+			if hf != nil {
+				total += docxReplaceBlocksText(hf.Blocks, keys, replacements)
+			}
+		}
+		total += docxReplaceBlocksText(sec.Blocks, keys, replacements)
+	}
+	for i := range d.Footnotes {
+		total += docxReplaceBlocksText(d.Footnotes[i].Blocks, keys, replacements)
+	}
+	for i := range d.Endnotes {
+		total += docxReplaceBlocksText(d.Endnotes[i].Blocks, keys, replacements)
+	}
+	for i := range d.Comments {
+		total += docxReplaceBlocksText(d.Comments[i].Blocks, keys, replacements)
+	}
+	return total
+}
+
+// FindText 跨Run在整份文档中查找所有匹配文本片段的位置与段落引用
+// 入参: query 目标查询子串
+// 返回: []WordTextMatch 文本匹配结果切片
+func (d *WordDocument) FindText(query string) []WordTextMatch {
+	if d == nil || query == "" {
+		return nil
+	}
+	var matches []WordTextMatch
+	for si, sec := range d.Sections {
+		if sec == nil {
+			continue
+		}
+		for _, pair := range []struct {
+			name string
+			hf   *WordHeaderFooter
+		}{
+			{"header", sec.Header},
+			{"footer", sec.Footer},
+			{"firstHeader", sec.FirstHeader},
+			{"firstFooter", sec.FirstFooter},
+			{"evenHeader", sec.EvenHeader},
+			{"evenFooter", sec.EvenFooter},
+		} {
+			if pair.hf != nil {
+				docxFindBlocksText(pair.hf.Blocks, query, si, pair.name, &matches)
+			}
+		}
+		docxFindBlocksText(sec.Blocks, query, si, "body", &matches)
+	}
+	for i := range d.Footnotes {
+		docxFindBlocksText(d.Footnotes[i].Blocks, query, -1, "footnote", &matches)
+	}
+	for i := range d.Endnotes {
+		docxFindBlocksText(d.Endnotes[i].Blocks, query, -1, "endnote", &matches)
+	}
+	for i := range d.Comments {
+		docxFindBlocksText(d.Comments[i].Blocks, query, -1, "comment", &matches)
+	}
+	return matches
+}
+
+// ReplaceTextRegexp 跨Run使用正则表达式替换整份文档中的匹配文本并返回替换总次数
+// 入参: re 正则表达式对象, repl 替换模板字符串
+// 返回: int 替换总次数
+func (d *WordDocument) ReplaceTextRegexp(re *regexp.Regexp, repl string) int {
+	if d == nil || re == nil {
+		return 0
+	}
+	total := 0
+	for _, sec := range d.Sections {
+		if sec == nil {
+			continue
+		}
+		for _, hf := range []*WordHeaderFooter{sec.Header, sec.Footer, sec.FirstHeader, sec.FirstFooter, sec.EvenHeader, sec.EvenFooter} {
+			if hf != nil {
+				total += docxReplaceBlocksRegexp(hf.Blocks, re, repl)
+			}
+		}
+		total += docxReplaceBlocksRegexp(sec.Blocks, re, repl)
+	}
+	for i := range d.Footnotes {
+		total += docxReplaceBlocksRegexp(d.Footnotes[i].Blocks, re, repl)
+	}
+	for i := range d.Endnotes {
+		total += docxReplaceBlocksRegexp(d.Endnotes[i].Blocks, re, repl)
+	}
+	for i := range d.Comments {
+		total += docxReplaceBlocksRegexp(d.Comments[i].Blocks, re, repl)
+	}
+	return total
+}
+
+// ReplaceImage 在整份文档（含页眉页脚、正文、表格、SDT、文本框、组合形状、脚注、尾注与批注）中将文本占位符原地替换为内嵌图片并返回替换次数
+// 入参: placeholder 文本占位符, img 目标内嵌图片
+// 返回: int 替换总次数
+func (d *WordDocument) ReplaceImage(placeholder string, img WordImage) int {
+	if d == nil || placeholder == "" || (len(img.Data) == 0 && len(img.SVGData) == 0) {
+		return 0
+	}
+	cp := img
+	if cp.Format == "" && len(cp.Data) > 0 {
+		cp.Format = baseimg.Detect(cp.Data)
+	}
+	if (cp.Width <= 0 || cp.Height <= 0) && len(cp.Data) > 0 {
+		if info, err := baseimg.Probe(cp.Data); err == nil && info.Width > 0 && info.Height > 0 {
+			dpiX, dpiY := info.DPIX, info.DPIY
+			if dpiX <= 0 {
+				dpiX = 96.0
+			}
+			if dpiY <= 0 {
+				dpiY = 96.0
+			}
+			natW := float64(info.Width) * 72.0 / dpiX
+			natH := float64(info.Height) * 72.0 / dpiY
+			if cp.Width <= 0 && cp.Height <= 0 {
+				cp.Width, cp.Height = natW, natH
+			} else if cp.Width <= 0 {
+				cp.Width = cp.Height * (natW / natH)
+			} else {
+				cp.Height = cp.Width * (natH / natW)
+			}
+		}
+	}
+	if cp.Width <= 0 {
+		cp.Width = 72.0
+	}
+	if cp.Height <= 0 {
+		cp.Height = 72.0
+	}
+	cp.Inline = true
+	total := 0
+	for _, sec := range d.Sections {
+		if sec == nil {
+			continue
+		}
+		for _, hf := range []*WordHeaderFooter{sec.Header, sec.Footer, sec.FirstHeader, sec.FirstFooter, sec.EvenHeader, sec.EvenFooter} {
+			if hf != nil {
+				total += docxReplaceBlocksImage(hf.Blocks, placeholder, cp)
+			}
+		}
+		total += docxReplaceBlocksImage(sec.Blocks, placeholder, cp)
+	}
+	for i := range d.Footnotes {
+		total += docxReplaceBlocksImage(d.Footnotes[i].Blocks, placeholder, cp)
+	}
+	for i := range d.Endnotes {
+		total += docxReplaceBlocksImage(d.Endnotes[i].Blocks, placeholder, cp)
+	}
+	for i := range d.Comments {
+		total += docxReplaceBlocksImage(d.Comments[i].Blocks, placeholder, cp)
+	}
+	return total
+}
+
+// ReplaceImageByAltText 按Alt替代文本在整份文档（含正文、表格与页眉页脚）中原地替换占位图片字节并返回替换总数
+// 入参: altText 目标替代文本, imgData 新图像字节数据, ext 目标图像扩展名
+// 返回: int 替换总次数
+func (d *WordDocument) ReplaceImageByAltText(altText string, imgData []byte, ext string) int {
+	if d == nil || altText == "" || len(imgData) == 0 {
+		return 0
+	}
+	total := 0
+	for _, sec := range d.Sections {
+		if sec == nil {
+			continue
+		}
+		for _, hf := range []*WordHeaderFooter{sec.Header, sec.Footer, sec.FirstHeader, sec.FirstFooter, sec.EvenHeader, sec.EvenFooter} {
+			if hf != nil {
+				total += docxReplaceBlocksImageByAlt(hf.Blocks, altText, imgData, ext)
+			}
+		}
+		total += docxReplaceBlocksImageByAlt(sec.Blocks, altText, imgData, ext)
+	}
+	for i := range d.Footnotes {
+		total += docxReplaceBlocksImageByAlt(d.Footnotes[i].Blocks, altText, imgData, ext)
+	}
+	for i := range d.Endnotes {
+		total += docxReplaceBlocksImageByAlt(d.Endnotes[i].Blocks, altText, imgData, ext)
+	}
+	for i := range d.Comments {
+		total += docxReplaceBlocksImageByAlt(d.Comments[i].Blocks, altText, imgData, ext)
+	}
+	return total
+}
+
+// AcceptAllRevisions 接受整份文档的全部修订（保留插入内容并清除标记、彻底删除修订删除内容）
+func (d *WordDocument) AcceptAllRevisions() {
+	if d == nil {
+		return
+	}
+	for _, sec := range d.Sections {
+		if sec == nil {
+			continue
+		}
+		for _, hf := range []*WordHeaderFooter{sec.Header, sec.Footer, sec.FirstHeader, sec.FirstFooter, sec.EvenHeader, sec.EvenFooter} {
+			if hf != nil {
+				docxProcessBlocksRevisions(hf.Blocks, true)
+			}
+		}
+		docxProcessBlocksRevisions(sec.Blocks, true)
+	}
+	for i := range d.Footnotes {
+		docxProcessBlocksRevisions(d.Footnotes[i].Blocks, true)
+	}
+	for i := range d.Endnotes {
+		docxProcessBlocksRevisions(d.Endnotes[i].Blocks, true)
+	}
+	for i := range d.Comments {
+		docxProcessBlocksRevisions(d.Comments[i].Blocks, true)
+	}
+}
+
+// RejectAllRevisions 拒绝整份文档的全部修订（删除修订插入内容、恢复删除内容并清除标记）
+func (d *WordDocument) RejectAllRevisions() {
+	if d == nil {
+		return
+	}
+	for _, sec := range d.Sections {
+		if sec == nil {
+			continue
+		}
+		for _, hf := range []*WordHeaderFooter{sec.Header, sec.Footer, sec.FirstHeader, sec.FirstFooter, sec.EvenHeader, sec.EvenFooter} {
+			if hf != nil {
+				docxProcessBlocksRevisions(hf.Blocks, false)
+			}
+		}
+		docxProcessBlocksRevisions(sec.Blocks, false)
+	}
+	for i := range d.Footnotes {
+		docxProcessBlocksRevisions(d.Footnotes[i].Blocks, false)
+	}
+	for i := range d.Endnotes {
+		docxProcessBlocksRevisions(d.Endnotes[i].Blocks, false)
+	}
+	for i := range d.Comments {
+		docxProcessBlocksRevisions(d.Comments[i].Blocks, false)
+	}
+}
+
+// FindSDTByTag 按Tag属性查找文档内首个匹配的WordSDT内容控件
+// 入参: tag 内容控件标签名
+// 返回: *WordSDT 匹配的内容控件指针
+func (d *WordDocument) FindSDTByTag(tag string) *WordSDT {
+	if d == nil || tag == "" {
+		return nil
+	}
+	return d.findSDT(func(s *WordSDT) bool { return s.Tag == tag })
+}
+
+// FindSDTByAlias 按Alias别名属性查找文档内首个匹配的WordSDT内容控件
+// 入参: alias 内容控件别名
+// 返回: *WordSDT 匹配的内容控件指针
+func (d *WordDocument) FindSDTByAlias(alias string) *WordSDT {
+	if d == nil || alias == "" {
+		return nil
+	}
+	return d.findSDT(func(s *WordSDT) bool { return s.Alias == alias })
+}
+
+// FindSDTByID 按ID属性查找文档内首个匹配的WordSDT内容控件
+// 入参: id 内容控件标识
+// 返回: *WordSDT 匹配的内容控件指针
+func (d *WordDocument) FindSDTByID(id string) *WordSDT {
+	if d == nil || id == "" {
+		return nil
+	}
+	return d.findSDT(func(s *WordSDT) bool { return s.ID == id })
+}
+
+// SetSDTTextByTag 按Tag定位内容控件并更新其显示文本或复选框状态
+// 入参: tag 内容控件标签名, text 目标文本或复选框状态文本
+// 返回: error 错误信息
+func (d *WordDocument) SetSDTTextByTag(tag, text string) error {
+	if d == nil {
+		return ErrNilArgument
+	}
+	sdt := d.FindSDTByTag(tag)
+	if sdt == nil {
+		return fmt.Errorf("ooxgo: sdt tag %q: %w", tag, ErrNotFound)
+	}
+	docxSetSDTText(sdt, text)
+	return nil
+}
+
+// findSDT 遍历文档各节、页眉页脚与SDT表查找首个满足条件的WordSDT
+// 入参: match 内容控件匹配谓词函数
+// 返回: *WordSDT 首个匹配的内容控件指针
+func (d *WordDocument) findSDT(match func(*WordSDT) bool) *WordSDT {
+	for _, sec := range d.Sections {
+		if sec == nil {
+			continue
+		}
+		if hit := docxFindSDTInBlocks(sec.Blocks, match); hit != nil {
+			return hit
+		}
+		for _, hf := range []*WordHeaderFooter{sec.Header, sec.Footer, sec.FirstHeader, sec.FirstFooter, sec.EvenHeader, sec.EvenFooter} {
+			if hf != nil {
+				if hit := docxFindSDTInBlocks(hf.Blocks, match); hit != nil {
+					return hit
+				}
+			}
+		}
+	}
+	for _, s := range d.SDTs {
+		if s != nil && match(s) {
+			return s
+		}
+	}
+	return nil
+}
+
+// BookmarkText 返回指定书签覆盖范围内的纯文本内容（不存在返回ErrNotFound）
+// 入参: name 书签名称
+// 返回: string 书签覆盖纯文本, error 错误信息
+func (d *WordDocument) BookmarkText(name string) (string, error) {
+	if d == nil {
+		return "", ErrNilArgument
+	}
+	if name == "" {
+		return "", fmt.Errorf("ooxgo: bookmark %q: %w", name, ErrNotFound)
+	}
+	var runBuf, paraBuf strings.Builder
+	foundRun, foundPara := false, false
+	for _, sec := range d.Sections {
+		if sec == nil {
+			continue
+		}
+		docxCollectBookmarkTextInBlocks(sec.Blocks, name, &runBuf, &paraBuf, &foundRun, &foundPara)
+		for _, hf := range []*WordHeaderFooter{sec.Header, sec.Footer, sec.FirstHeader, sec.FirstFooter, sec.EvenHeader, sec.EvenFooter} {
+			if hf != nil {
+				docxCollectBookmarkTextInBlocks(hf.Blocks, name, &runBuf, &paraBuf, &foundRun, &foundPara)
+			}
+		}
+	}
+	if foundRun {
+		return runBuf.String(), nil
+	}
+	if foundPara {
+		return paraBuf.String(), nil
+	}
+	for _, bm := range d.Bookmarks {
+		if bm.Name == name {
+			return "", nil
+		}
+	}
+	return "", fmt.Errorf("ooxgo: bookmark %q: %w", name, ErrNotFound)
+}
+
+// SetBookmarkText 替换指定书签范围内的文本内容并保留原有格式（不存在返回ErrNotFound）
+// 入参: name 书签名称, text 目标替换文本
+// 返回: error 错误信息
+func (d *WordDocument) SetBookmarkText(name, text string) error {
+	if d == nil {
+		return ErrNilArgument
+	}
+	if name == "" {
+		return fmt.Errorf("ooxgo: bookmark %q: %w", name, ErrNotFound)
+	}
+	for _, sec := range d.Sections {
+		if sec == nil {
+			continue
+		}
+		if docxSetBookmarkTextInBlocks(sec.Blocks, name, text) {
+			return nil
+		}
+		for _, hf := range []*WordHeaderFooter{sec.Header, sec.Footer, sec.FirstHeader, sec.FirstFooter, sec.EvenHeader, sec.EvenFooter} {
+			if hf != nil && docxSetBookmarkTextInBlocks(hf.Blocks, name, text) {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("ooxgo: bookmark %q: %w", name, ErrNotFound)
+}
+
+// DeleteBookmark 删除指定名称书签及其在全文档段落与Run上的标记（不存在返回ErrNotFound）
+// 入参: name 书签名称
+// 返回: error 错误信息
+func (d *WordDocument) DeleteBookmark(name string) error {
+	if d == nil {
+		return ErrNilArgument
+	}
+	if name == "" {
+		return fmt.Errorf("ooxgo: bookmark %q: %w", name, ErrNotFound)
+	}
+	found := false
+	kept := d.Bookmarks[:0]
+	for _, bm := range d.Bookmarks {
+		if bm.Name == name {
+			found = true
+			continue
+		}
+		kept = append(kept, bm)
+	}
+	d.Bookmarks = kept
+	for _, sec := range d.Sections {
+		if sec == nil {
+			continue
+		}
+		if docxDeleteBookmarkInBlocks(sec.Blocks, name) {
+			found = true
+		}
+		for _, hf := range []*WordHeaderFooter{sec.Header, sec.Footer, sec.FirstHeader, sec.FirstFooter, sec.EvenHeader, sec.EvenFooter} {
+			if hf != nil && docxDeleteBookmarkInBlocks(hf.Blocks, name) {
+				found = true
+			}
+		}
+	}
+	if !found {
+		return fmt.Errorf("ooxgo: bookmark %q: %w", name, ErrNotFound)
+	}
+	return nil
+}
+
+// AddHyperlink 向文档最后一节追加包含超链接的段落并返回段落指针
+// 入参: text 显示文本, uri 目标链接URI
+// 返回: *WordParagraph 新追加的段落指针
+func (d *WordDocument) AddHyperlink(text, uri string) *WordParagraph {
+	if d == nil || uri == "" {
+		return nil
+	}
+	p := d.AddParagraph(WordParagraph{})
+	p.AddHyperlink(text, uri)
+	return p
+}
+
+// DeleteHyperlink 清除整份文档中匹配目标URI的超链接（空串清除全部）并返回清除数量
+// 入参: uri 目标超链接URI（空串清除全部）
+// 返回: int 清除的超链接数量
+func (d *WordDocument) DeleteHyperlink(uri string) int {
+	if d == nil {
+		return 0
+	}
+	total := 0
+	for _, sec := range d.Sections {
+		if sec == nil {
+			continue
+		}
+		total += docxDeleteHyperlinkInBlocks(sec.Blocks, uri)
+		for _, hf := range []*WordHeaderFooter{sec.Header, sec.Footer, sec.FirstHeader, sec.FirstFooter, sec.EvenHeader, sec.EvenFooter} {
+			if hf != nil {
+				total += docxDeleteHyperlinkInBlocks(hf.Blocks, uri)
+			}
+		}
+	}
+	for i := range d.Footnotes {
+		total += docxDeleteHyperlinkInBlocks(d.Footnotes[i].Blocks, uri)
+	}
+	for i := range d.Endnotes {
+		total += docxDeleteHyperlinkInBlocks(d.Endnotes[i].Blocks, uri)
+	}
+	return total
+}
+
+// AddFootnote 追加脚注并在可选目标段落末尾插入脚注引用，返回新分配的脚注ID
+// 入参: text 脚注文本内容, targetPara 可选目标段落指针
+// 返回: int 新分配的脚注编号, error 错误信息
+func (d *WordDocument) AddFootnote(text string, targetPara *WordParagraph) (int, error) {
+	if d == nil {
+		return 0, ErrNilArgument
+	}
+	nextID := 1
+	for _, n := range d.Footnotes {
+		if n.ID >= nextID {
+			nextID = n.ID + 1
+		}
+	}
+	d.Footnotes = append(d.Footnotes, WordNote{
+		ID: nextID,
+		Blocks: []WordBlock{
+			{
+				Kind:      "paragraph",
+				Paragraph: &WordParagraph{Runs: []WordRun{{Text: text, FontSize: docxFootnoteFontSize}}},
+			},
+		},
+	})
+	if targetPara != nil {
+		targetPara.Runs = append(targetPara.Runs, WordRun{FootnoteID: nextID})
+	}
+	return nextID, nil
+}
+
+// DeleteFootnote 按ID删除脚注并清理全文档引用（不存在返回ErrNotFound）
+// 入参: id 脚注编号
+// 返回: error 错误信息
+func (d *WordDocument) DeleteFootnote(id int) error {
+	if d == nil {
+		return ErrNilArgument
+	}
+	found := false
+	kept := d.Footnotes[:0]
+	for _, n := range d.Footnotes {
+		if n.ID == id {
+			found = true
+			continue
+		}
+		kept = append(kept, n)
+	}
+	d.Footnotes = kept
+	if !found {
+		return fmt.Errorf("ooxgo: footnote %d: %w", id, ErrNotFound)
+	}
+	for _, sec := range d.Sections {
+		if sec == nil {
+			continue
+		}
+		docxStripNoteIDsFromBlocks(sec.Blocks, true, id)
+	}
+	return nil
+}
+
+// AddEndnote 追加尾注并在可选目标段落末尾插入尾注引用，返回新分配的尾注ID
+// 入参: text 尾注文本内容, targetPara 可选目标段落指针
+// 返回: int 新分配的尾注编号, error 错误信息
+func (d *WordDocument) AddEndnote(text string, targetPara *WordParagraph) (int, error) {
+	if d == nil {
+		return 0, ErrNilArgument
+	}
+	nextID := 1
+	for _, n := range d.Endnotes {
+		if n.ID >= nextID {
+			nextID = n.ID + 1
+		}
+	}
+	d.Endnotes = append(d.Endnotes, WordNote{
+		ID: nextID,
+		Blocks: []WordBlock{
+			{
+				Kind:      "paragraph",
+				Paragraph: &WordParagraph{Runs: []WordRun{{Text: text, FontSize: docxFootnoteFontSize}}},
+			},
+		},
+	})
+	if targetPara != nil {
+		targetPara.Runs = append(targetPara.Runs, WordRun{EndnoteID: nextID})
+	}
+	return nextID, nil
+}
+
+// DeleteEndnote 按ID删除尾注并清理全文档引用（不存在返回ErrNotFound）
+// 入参: id 尾注编号
+// 返回: error 错误信息
+func (d *WordDocument) DeleteEndnote(id int) error {
+	if d == nil {
+		return ErrNilArgument
+	}
+	found := false
+	kept := d.Endnotes[:0]
+	for _, n := range d.Endnotes {
+		if n.ID == id {
+			found = true
+			continue
+		}
+		kept = append(kept, n)
+	}
+	d.Endnotes = kept
+	if !found {
+		return fmt.Errorf("ooxgo: endnote %d: %w", id, ErrNotFound)
+	}
+	for _, sec := range d.Sections {
+		if sec == nil {
+			continue
+		}
+		docxStripNoteIDsFromBlocks(sec.Blocks, false, id)
+	}
+	return nil
+}
+
+// AppendRow 向表格末尾追加新行（若未提供单元格则自动按列数补齐）并返回该行指针
+// 入参: row 待追加的表格行
+// 返回: *WordTableRow 新追加的表格行指针
+func (t *WordTable) AppendRow(row WordTableRow) *WordTableRow {
+	if t == nil {
+		return nil
+	}
+	_ = t.InsertRow(len(t.Rows), row)
+	return &t.Rows[len(t.Rows)-1]
+}
+
+// InsertRow 在表格指定索引处插入一行并维护垂直合并跨度（越界返回ErrOutOfRange）
+// 入参: idx 插入位置行索引, row 待插入的表格行
+// 返回: error 错误信息
+func (t *WordTable) InsertRow(idx int, row WordTableRow) error {
+	if t == nil {
+		return ErrNilArgument
+	}
+	if idx < 0 || idx > len(t.Rows) {
+		return fmt.Errorf("ooxgo: row index %d out of range [0,%d]: %w", idx, len(t.Rows), ErrOutOfRange)
+	}
+	if len(row.Cells) == 0 {
+		numCols := len(t.ColWidths)
+		if numCols == 0 && len(t.Rows) > 0 {
+			for _, c := range t.Rows[0].Cells {
+				numCols += max(c.ColSpan, 1)
+			}
+		}
+		for i := 0; i < numCols; i++ {
+			row.Cells = append(row.Cells, WordTableCell{ColSpan: 1, RowSpan: 1})
+		}
+	}
+	t.Rows = append(t.Rows, WordTableRow{})
+	copy(t.Rows[idx+1:], t.Rows[idx:])
+	t.Rows[idx] = row
+	docxComputeTableRowSpans(t)
+	return nil
+}
+
+// DeleteRow 删除表格指定索引的行并自动维护跨行合并起始单元格（越界返回ErrOutOfRange）
+// 入参: idx 待删除行索引
+// 返回: error 错误信息
+func (t *WordTable) DeleteRow(idx int) error {
+	if t == nil {
+		return ErrNilArgument
+	}
+	if idx < 0 || idx >= len(t.Rows) {
+		return fmt.Errorf("ooxgo: row index %d out of range [0,%d): %w", idx, len(t.Rows), ErrOutOfRange)
+	}
+	if idx+1 < len(t.Rows) {
+		col := t.Rows[idx].GridBefore
+		for _, c := range t.Rows[idx].Cells {
+			span := max(c.ColSpan, 1)
+			if !c.VMergeContinue && c.RowSpan > 1 {
+				nextCol := t.Rows[idx+1].GridBefore
+				for ni := range t.Rows[idx+1].Cells {
+					nc := &t.Rows[idx+1].Cells[ni]
+					if nextCol == col && nc.VMergeContinue {
+						nc.VMergeContinue = false
+						if len(nc.Blocks) == 0 {
+							nc.Blocks = c.Blocks
+						}
+						if nc.Shading == nil {
+							nc.Shading = c.Shading
+						}
+						break
+					}
+					nextCol += max(nc.ColSpan, 1)
+				}
+			}
+			col += span
+		}
+	}
+	t.Rows = append(t.Rows[:idx], t.Rows[idx+1:]...)
+	docxComputeTableRowSpans(t)
+	return nil
+}
+
+// CloneRow 深拷贝指定索引行并紧随其后插入，返回新插入行指针
+// 入参: idx 源行索引
+// 返回: *WordTableRow 新插入的表格行指针, error 错误信息
+func (t *WordTable) CloneRow(idx int) (*WordTableRow, error) {
+	if t == nil {
+		return nil, ErrNilArgument
+	}
+	if idx < 0 || idx >= len(t.Rows) {
+		return nil, fmt.Errorf("ooxgo: row index %d out of range [0,%d): %w", idx, len(t.Rows), ErrOutOfRange)
+	}
+	cloned := docxCloneTableRow(&t.Rows[idx])
+	for ci := range cloned.Cells {
+		cloned.Cells[ci].VMergeContinue = false
+		cloned.Cells[ci].RowSpan = 1
+	}
+	if err := t.InsertRow(idx+1, *cloned); err != nil {
+		return nil, err
+	}
+	return &t.Rows[idx+1], nil
+}
+
+// UnmergeCells 拆分位于逻辑坐标(row,col)处的合并单元格（支持跨行与跨列合并还原）
+// 入参: row 逻辑行索引, col 逻辑列索引
+// 返回: error 错误信息
+func (t *WordTable) UnmergeCells(row, col int) error {
+	if t == nil {
+		return ErrNilArgument
+	}
+	if row < 0 || row >= len(t.Rows) || col < 0 {
+		return fmt.Errorf("ooxgo: cell (%d,%d): %w", row, col, ErrOutOfRange)
+	}
+	locate := func(rIdx, targetCol int) (int, int, bool) {
+		c := t.Rows[rIdx].GridBefore
+		for ci := range t.Rows[rIdx].Cells {
+			sp := max(t.Rows[rIdx].Cells[ci].ColSpan, 1)
+			if targetCol >= c && targetCol < c+sp {
+				return ci, c, true
+			}
+			c += sp
+		}
+		return -1, 0, false
+	}
+	ci, startCol, ok := locate(row, col)
+	if !ok {
+		return fmt.Errorf("ooxgo: cell (%d,%d): %w", row, col, ErrOutOfRange)
+	}
+	originRow := row
+	for originRow > 0 && t.Rows[originRow].Cells[ci].VMergeContinue {
+		prevCI, prevStart, pok := locate(originRow-1, startCol)
+		if !pok {
+			break
+		}
+		originRow--
+		ci = prevCI
+		startCol = prevStart
+	}
+	originCell := t.Rows[originRow].Cells[ci]
+	colSpan := max(originCell.ColSpan, 1)
+	rowSpan := max(originCell.RowSpan, 1)
+	if colSpan == 1 && rowSpan == 1 && !originCell.VMergeContinue {
+		return nil
+	}
+	splitRowCell := func(rIdx, targetCol int, clearVMerge bool) {
+		idx, _, found := locate(rIdx, targetCol)
+		if !found {
+			return
+		}
+		cell := t.Rows[rIdx].Cells[idx]
+		sp := max(cell.ColSpan, 1)
+		if clearVMerge {
+			cell.VMergeContinue = false
+		}
+		cell.RowSpan = 1
+		if sp <= 1 {
+			t.Rows[rIdx].Cells[idx] = cell
+			return
+		}
+		cell.ColSpan = 1
+		eachW := 0.0
+		if cell.Width > 0 {
+			eachW = cell.Width / float64(sp)
+			cell.Width = eachW
+		}
+		expanded := make([]WordTableCell, 0, sp)
+		expanded = append(expanded, cell)
+		for k := 1; k < sp; k++ {
+			nc := WordTableCell{
+				Width:           eachW,
+				ColSpan:         1,
+				RowSpan:         1,
+				VAlign:          cell.VAlign,
+				Shading:         docxCloneColorPtr(cell.Shading),
+				Padding:         cell.Padding,
+				HasPadding:      cell.HasPadding,
+				ExplicitBorders: cell.ExplicitBorders,
+				BorderStyles:    cell.BorderStyles,
+				TextDirection:   cell.TextDirection,
+			}
+			for b := 0; b < 4; b++ {
+				nc.Borders[b] = cloneSceneStrokePtr(cell.Borders[b])
+			}
+			expanded = append(expanded, nc)
+		}
+		rowCells := t.Rows[rIdx].Cells
+		newCells := make([]WordTableCell, 0, len(rowCells)+sp-1)
+		newCells = append(newCells, rowCells[:idx]...)
+		newCells = append(newCells, expanded...)
+		newCells = append(newCells, rowCells[idx+1:]...)
+		t.Rows[rIdx].Cells = newCells
+	}
+	endRow := min(originRow+rowSpan, len(t.Rows))
+	for rIdx := originRow; rIdx < endRow; rIdx++ {
+		splitRowCell(rIdx, startCol, true)
+	}
+	docxComputeTableRowSpans(t)
+	return nil
+}
+
+// SetCellText 设置表格逻辑坐标(row,col)单元格的文本内容并保留首段首Run格式
+// 入参: row 逻辑行索引, col 逻辑列索引, text 目标文本内容
+// 返回: error 错误信息
+func (t *WordTable) SetCellText(row, col int, text string) error {
+	if t == nil {
+		return ErrNilArgument
+	}
+	cell := t.Cell(row, col)
+	if cell == nil {
+		return fmt.Errorf("ooxgo: cell (%d,%d): %w", row, col, ErrOutOfRange)
+	}
+	var para *WordParagraph
+	for i := range cell.Blocks {
+		if cell.Blocks[i].Paragraph != nil {
+			para = cell.Blocks[i].Paragraph
+			break
+		}
+	}
+	if para == nil {
+		para = &WordParagraph{}
+	}
+	var baseRun WordRun
+	if len(para.Runs) > 0 {
+		baseRun = para.Runs[0]
+		baseRun.Image = nil
+		baseRun.Shape = nil
+		baseRun.Math = nil
+		baseRun.SDT = nil
+		baseRun.FieldInstr = ""
+	}
+	baseRun.Text = text
+	para.Runs = []WordRun{baseRun}
+	cell.Blocks = []WordBlock{{Kind: "paragraph", Paragraph: para}}
+	return nil
+}
+
+// InsertCol 在表格指定网格列位置插入新列并同步更新列宽与各行单元格（越界返回ErrOutOfRange）
+// 入参: idx 插入位置列索引, widthPt 新列宽度（单位pt）
+// 返回: error 错误信息
+func (t *WordTable) InsertCol(idx int, widthPt float64) error {
+	if t == nil {
+		return ErrNilArgument
+	}
+	numCols := len(t.ColWidths)
+	for _, row := range t.Rows {
+		c := row.GridBefore + row.GridAfter
+		for _, cell := range row.Cells {
+			c += max(cell.ColSpan, 1)
+		}
+		if c > numCols {
+			numCols = c
+		}
+	}
+	if idx < 0 || idx > numCols {
+		return fmt.Errorf("ooxgo: col index %d out of range [0,%d]: %w", idx, numCols, ErrOutOfRange)
+	}
+	if widthPt <= 0 {
+		widthPt = 72.0
+	}
+	if len(t.ColWidths) < numCols {
+		for len(t.ColWidths) < numCols {
+			t.ColWidths = append(t.ColWidths, widthPt)
+		}
+	}
+	t.ColWidths = append(t.ColWidths, 0)
+	copy(t.ColWidths[idx+1:], t.ColWidths[idx:])
+	t.ColWidths[idx] = widthPt
+	for ri := range t.Rows {
+		row := &t.Rows[ri]
+		col := row.GridBefore
+		inserted := false
+		for ci := range row.Cells {
+			span := max(row.Cells[ci].ColSpan, 1)
+			if col == idx {
+				nc := WordTableCell{Width: widthPt, ColSpan: 1, RowSpan: 1}
+				row.Cells = append(row.Cells, WordTableCell{})
+				copy(row.Cells[ci+1:], row.Cells[ci:])
+				row.Cells[ci] = nc
+				inserted = true
+				break
+			}
+			if col < idx && idx < col+span {
+				row.Cells[ci].ColSpan = span + 1
+				if row.Cells[ci].Width > 0 {
+					row.Cells[ci].Width += widthPt
+				}
+				inserted = true
+				break
+			}
+			col += span
+		}
+		if !inserted {
+			row.Cells = append(row.Cells, WordTableCell{Width: widthPt, ColSpan: 1, RowSpan: 1})
+		}
+	}
+	docxComputeTableRowSpans(t)
+	return nil
+}
+
+// DeleteCol 删除表格指定网格列并同步收缩列宽与跨列单元格（越界返回ErrOutOfRange）
+// 入参: idx 待删除列索引
+// 返回: error 错误信息
+func (t *WordTable) DeleteCol(idx int) error {
+	if t == nil {
+		return ErrNilArgument
+	}
+	numCols := len(t.ColWidths)
+	for _, row := range t.Rows {
+		c := row.GridBefore + row.GridAfter
+		for _, cell := range row.Cells {
+			c += max(cell.ColSpan, 1)
+		}
+		if c > numCols {
+			numCols = c
+		}
+	}
+	if idx < 0 || idx >= numCols {
+		return fmt.Errorf("ooxgo: col index %d out of range [0,%d): %w", idx, numCols, ErrOutOfRange)
+	}
+	if idx < len(t.ColWidths) {
+		t.ColWidths = append(t.ColWidths[:idx], t.ColWidths[idx+1:]...)
+	}
+	for ri := range t.Rows {
+		row := &t.Rows[ri]
+		col := row.GridBefore
+		for ci := range row.Cells {
+			span := max(row.Cells[ci].ColSpan, 1)
+			if idx >= col && idx < col+span {
+				if span > 1 {
+					row.Cells[ci].ColSpan = span - 1
+					row.Cells[ci].Width = 0
+				} else {
+					row.Cells = append(row.Cells[:ci], row.Cells[ci+1:]...)
+				}
+				break
+			}
+			col += span
+		}
+	}
+	docxComputeTableRowSpans(t)
+	return nil
+}
+
+// MergeCells 合并表格中[r0..r1,c0..c1]矩形区域单元格并保留主格与被合并格块内容（越界返回ErrOutOfRange）
+// 入参: r0 起始行索引, c0 起始列索引, r1 结束行索引, c1 结束列索引
+// 返回: error 错误信息
+func (t *WordTable) MergeCells(r0, c0, r1, c1 int) error {
+	if t == nil {
+		return ErrNilArgument
+	}
+	if r0 > r1 {
+		r0, r1 = r1, r0
+	}
+	if c0 > c1 {
+		c0, c1 = c1, c0
+	}
+	if len(t.Rows) == 0 || r0 < 0 || r1 >= len(t.Rows) || c0 < 0 {
+		return fmt.Errorf("ooxgo: merge range (%d,%d)-(%d,%d): %w", r0, c0, r1, c1, ErrOutOfRange)
+	}
+	for r := r0; r <= r1; r++ {
+		rowStart := t.Rows[r].GridBefore
+		rowEnd := rowStart
+		for _, cell := range t.Rows[r].Cells {
+			rowEnd += max(cell.ColSpan, 1)
+		}
+		if c0 < rowStart || c1 >= rowEnd {
+			return fmt.Errorf("ooxgo: merge col range [%d,%d] out of [%d,%d): %w", c0, c1, rowStart, rowEnd, ErrOutOfRange)
+		}
+	}
+	if r0 == r1 && c0 == c1 {
+		return nil
+	}
+	var mergedBlocks []WordBlock
+	spanCols := c1 - c0 + 1
+	for r := r0; r <= r1; r++ {
+		row := &t.Rows[r]
+		col := row.GridBefore
+		startIdx := -1
+		endIdx := -1
+		for ci := range row.Cells {
+			sp := max(row.Cells[ci].ColSpan, 1)
+			cellEnd := col + sp - 1
+			if cellEnd >= c0 && col <= c1 {
+				if startIdx < 0 {
+					startIdx = ci
+				}
+				endIdx = ci
+				if !(r == r0 && ci == startIdx) {
+					for _, blk := range row.Cells[ci].Blocks {
+						if blk.Paragraph != nil && docxParagraphPlainText(blk.Paragraph) == "" && len(blk.Paragraph.Runs) == 0 {
+							continue
+						}
+						mergedBlocks = append(mergedBlocks, blk)
+					}
+				}
+			}
+			col += sp
+		}
+		if startIdx < 0 || endIdx < startIdx {
+			continue
+		}
+		if r == r0 {
+			row.Cells[startIdx].ColSpan = spanCols
+			row.Cells[startIdx].RowSpan = r1 - r0 + 1
+			row.Cells[startIdx].VMergeContinue = false
+			row.Cells[startIdx].Width = 0
+		} else {
+			row.Cells[startIdx].ColSpan = spanCols
+			row.Cells[startIdx].RowSpan = 1
+			row.Cells[startIdx].VMergeContinue = true
+			row.Cells[startIdx].Blocks = nil
+			row.Cells[startIdx].Width = 0
+		}
+		if endIdx > startIdx {
+			row.Cells = append(row.Cells[:startIdx+1], row.Cells[endIdx+1:]...)
+		}
+	}
+	if len(mergedBlocks) > 0 {
+		if anchor := t.Cell(r0, c0); anchor != nil {
+			anchor.Blocks = append(anchor.Blocks, mergedBlocks...)
+		}
+	}
+	docxComputeTableRowSpans(t)
+	return nil
+}
+
+// Cell 按逻辑网格行列(r,c)返回表格单元格指针，越界返回nil
+// 入参: r 逻辑行索引, c 逻辑列索引
+// 返回: *WordTableCell 单元格指针
+func (t *WordTable) Cell(r, c int) *WordTableCell {
+	if t == nil || r < 0 || r >= len(t.Rows) || c < 0 {
+		return nil
+	}
+	row := &t.Rows[r]
+	col := row.GridBefore
+	for ci := range row.Cells {
+		span := max(row.Cells[ci].ColSpan, 1)
+		if c >= col && c < col+span {
+			return &row.Cells[ci]
+		}
+		col += span
+	}
+	return nil
+}
+
+// Layout 对内存中的WordDocument执行完整流式分页排版并返回所有页面场景（支持WithFonts/WithWarning）
+// 入参: ctx 取消Context, opts 可选阅读器配置项
+// 返回: []*PageScene 分页场景切片, error 错误信息
+func (d *WordDocument) Layout(ctx context.Context, opts ...ReaderOption) ([]*PageScene, error) {
+	if d == nil {
+		return nil, ErrNilArgument
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cfg := applyReaderOptions(opts)
+	fonts := newFontCatalogWithOptions(cfg.fontOpts, cfg.warning)
+	for _, ef := range d.EmbeddedFonts {
+		if len(ef.Data) > 0 && ef.Family != "" {
+			_ = fonts.registerEmbedded(ef.Family, ef.Style, ef.Data, ef.GUID)
+		}
+	}
+	scenes, _, err := d.layout(ctx, fonts)
+	return scenes, err
+}
+
+// layout 对内存中的WordDocument执行内部流式分页排版并输出所有页面场景与大纲树
+// 入参: ctx 取消Context, fonts 字体目录
+// 返回: []*PageScene 分页场景切片, []OutlineItem 大纲目录树, error 错误信息
+func (d *WordDocument) layout(ctx context.Context, fonts *fontCatalog) ([]*PageScene, []OutlineItem, error) {
+	if d == nil {
+		return nil, nil, ErrNilArgument
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if fonts == nil {
+		fonts = newFontCatalogWithOptions(FontOptions{}, nil)
+	}
+	tabStop := d.DefaultTabStop
+	if tabStop <= 0 {
+		tabStop = docxDefaultTabStop
+	}
+	aliases := make(map[string][]string, len(d.Styles))
+	for _, st := range d.Styles {
+		if st.ID == "" {
+			continue
+		}
+		idKey := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(st.ID), " ", ""))
+		keys := []string{idKey}
+		if st.Name != "" {
+			nameKey := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(st.Name), " ", ""))
+			if nameKey != "" && nameKey != idKey {
+				keys = append(keys, nameKey)
+			}
+		}
+		aliases[idKey] = keys
+	}
+	eng := &docxLayoutEngine{
+		doc:            d,
+		fonts:          fonts,
+		tabStop:        tabStop,
+		bookmarkLocs:   make(map[string]docxBookmarkLoc),
+		styleAliases:   aliases,
+		footnoteByID:   make(map[int]*WordNote),
+		endnoteByID:    make(map[int]*WordNote),
+		usedEndnoteSet: make(map[int]int),
+	}
+	return eng.run(ctx)
+}
+
+// ensureParsed 延迟解析DOCX容器并缓存结构化模型与嵌入字体清单
+// 返回: *WordDocument 文档模型指针, error 错误信息
+func (p *docxProvider) ensureParsed() (*WordDocument, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, os.ErrClosed
+	}
+	if p.parsed {
+		return p.doc, nil
+	}
+	parser := &docxParser{
+		pkg:             p.pkg,
+		theme:           defaultTheme(),
+		styles:          make(map[string]*docxStyle),
+		abstractNums:    make(map[int]*docxAbstractNum),
+		nums:            make(map[int]*docxNumDef),
+		picBullets:      make(map[int]*WordImage),
+		numState:        docxNumState{counters: make(map[int][9]int), started: make(map[int][9]bool)},
+		defaultTabStop:  docxDefaultTabStop,
+		hfCache:         make(map[string]*WordHeaderFooter),
+		styleChainCache: make(map[string][]*docxStyle),
+		seqCounters:     make(map[string]int),
+		activeBookmarks: make(map[string]string),
+		boundBookmarks:  make(map[string]bool),
+		bookmarkTexts:   make(map[string]*strings.Builder),
+	}
+	doc, err := parser.parse()
+	if err != nil {
+		return nil, err
+	}
+	p.doc = doc
+	p.embeddedFonts = parser.embeddedFonts
+	p.defaultTabStop = parser.defaultTabStop
+	p.parsed = true
+	return p.doc, nil
+}
+
+// ensureFontsRegistered 将DOCX内嵌ODTTF与EOT字体一次性去混淆并注册到指定fontCatalog
+// 入参: fonts 目标字体目录
+func (p *docxProvider) ensureFontsRegistered(fonts *fontCatalog) {
+	if fonts == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.registeredFonts[fonts] {
+		p.mu.Unlock()
+		return
+	}
+	emb := p.embeddedFonts
+	p.registeredFonts[fonts] = true
+	p.mu.Unlock()
+	for _, ef := range emb {
+		_ = fonts.registerEmbedded(ef.family, ef.style, ef.data, ef.guid)
+	}
+}
+
+// ensureLayout 按需惰性执行流式分页并按fontCatalog缓存所有页面场景与大纲树
+// 入参: ctx 取消Context, fonts 字体目录
+// 返回: []*PageScene 分页场景切片, []OutlineItem 大纲目录树, error 错误信息
+func (p *docxProvider) ensureLayout(ctx context.Context, fonts *fontCatalog) ([]*PageScene, []OutlineItem, error) {
+	doc, err := p.ensureParsed()
+	if err != nil {
+		return nil, nil, err
+	}
+	if fonts == nil {
+		fonts = p.defaultFonts
+	}
+	p.ensureFontsRegistered(fonts)
+	p.mu.Lock()
+	if p.pages != nil && p.cachedFonts == fonts {
+		pages, outlines := p.pages, p.outlinesCache
+		p.mu.Unlock()
+		return pages, outlines, nil
+	}
+	p.mu.Unlock()
+	pages, outlines, err := doc.layout(ctx, fonts)
+	if err != nil {
+		return nil, nil, err
+	}
+	p.mu.Lock()
+	p.cachedFonts = fonts
+	p.pages = pages
+	p.outlinesCache = outlines
+	p.mu.Unlock()
+	return pages, outlines, nil
+}
+
+// pageCount 返回DOCX流式分页后的逻辑总页数
+// 入参: ctx 取消Context
+// 返回: int 逻辑总页数, error 错误信息
+func (p *docxProvider) pageCount(ctx context.Context) (int, error) {
+	pages, _, err := p.ensureLayout(ctx, p.defaultFonts)
+	if err != nil {
+		return 0, err
+	}
+	return len(pages), nil
+}
+
+// pageSize 返回指定0基页码的逻辑页面宽高（单位pt）
+// 入参: ctx 取消Context, index 页码索引（0起始）
+// 返回: float64 页面宽度, float64 页面高度, error 错误信息
+func (p *docxProvider) pageSize(ctx context.Context, index int) (float64, float64, error) {
+	pages, _, err := p.ensureLayout(ctx, p.defaultFonts)
+	if err != nil {
+		return 0, 0, err
+	}
+	if index < 0 || index >= len(pages) {
+		return 0, 0, fmt.Errorf("ooxgo: page index %d out of range [0,%d): %w", index, len(pages), ErrOutOfRange)
+	}
+	return pages[index].Width, pages[index].Height, nil
+}
+
+// pageScene 返回指定0基页码的完整矢量语义场景
+// 入参: ctx 取消Context, index 页码索引（0起始）, fonts 字体目录
+// 返回: *PageScene 页面场景指针, error 错误信息
+func (p *docxProvider) pageScene(ctx context.Context, index int, fonts *fontCatalog) (*PageScene, error) {
+	pages, _, err := p.ensureLayout(ctx, fonts)
+	if err != nil {
+		return nil, err
+	}
+	if index < 0 || index >= len(pages) {
+		return nil, fmt.Errorf("ooxgo: page index %d out of range [0,%d): %w", index, len(pages), ErrOutOfRange)
+	}
+	return pages[index], nil
+}
+
+// extractText 提取DOCX文档全部正文、表格、公式、脚注与尾注纯文本内容
+// 入参: ctx 取消Context
+// 返回: string 文档纯文本, error 错误信息
+func (p *docxProvider) extractText(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	doc, err := p.ensureParsed()
+	if err != nil {
+		return "", err
+	}
+	var sb strings.Builder
+	for _, sec := range doc.Sections {
+		if sec == nil {
+			continue
+		}
+		t := docxBlocksPlainTextWithMode(sec.Blocks, doc.RevisionMode)
+		if t == "" {
+			continue
+		}
+		if sb.Len() > 0 {
+			sb.WriteByte('\n')
+		}
+		sb.WriteString(t)
+	}
+	return sb.String(), nil
+}
+
+// outlines 返回根据outlineLvl或Heading样式构建的多级大纲目录树
+// 入参: ctx 取消Context
+// 返回: []OutlineItem 大纲目录树, error 错误信息
+func (p *docxProvider) outlines(ctx context.Context) ([]OutlineItem, error) {
+	_, outlines, err := p.ensureLayout(ctx, p.defaultFonts)
+	if err != nil {
+		return nil, err
+	}
+	return outlines, nil
+}
+
+// close 释放DOCX提供者缓存资源
+// 返回: error 错误信息
+func (p *docxProvider) close() error {
+	p.mu.Lock()
+	p.closed = true
+	p.pages = nil
+	p.outlinesCache = nil
+	p.mu.Unlock()
+	return nil
+}
+
+// parse 执行DOCX包所有辅助部件与主文档的完整解析
+// 返回: *WordDocument 解析后的文档模型指针, error 错误信息
+func (p *docxParser) parse() (*WordDocument, error) {
+	p.mainPart = "word/document.xml"
+	if rel, ok := p.pkg.firstRelByType("", relTypeOfficeDocument); ok {
+		if target := p.pkg.resolveTarget("", rel.Target); target != "" {
+			p.mainPart = target
+		}
+	}
+	p.props = p.pkg.properties()
+	p.loadTheme()
+	p.loadSettings()
+	p.loadFontTable()
+	p.loadStyles()
+	p.loadNumbering()
+	docData, err := p.pkg.readPart(p.mainPart)
+	if err != nil {
+		return nil, fmt.Errorf("ooxgo: missing main word document part %q: %w", p.mainPart, err)
+	}
+	doc := &WordDocument{
+		Properties:     p.props,
+		DefaultTabStop: p.defaultTabStop,
+		MirrorMargins:  p.mirrorMargins,
+		Protection:     p.protection,
+		TrackRevisions: p.trackRevisions,
+		UpdateFields:   p.updateFields,
+		srcPkg:         p.pkg,
+		srcMainPart:    p.mainPart,
+	}
+	doc.Sections = p.parseBody(docData, p.mainPart)
+	if len(doc.Sections) == 0 {
+		def := docxDefaultSection()
+		doc.Sections = []*WordSection{&def}
+	}
+	doc.PageBackground = p.pageBg
+	doc.PageBackgroundFill = p.pageBgFill
+	doc.Footnotes = p.loadFootnotes()
+	doc.Endnotes = p.loadEndnotes()
+	doc.Comments = p.loadComments()
+	doc.Bookmarks = p.bookmarks
+	doc.Lists = p.exportListDefs()
+	doc.Styles = p.exportStyleDefs()
+	doc.SDTs = p.sdts
+	if len(p.embeddedFonts) > 0 {
+		doc.EmbeddedFonts = make([]WordEmbeddedFont, len(p.embeddedFonts))
+		for i, ef := range p.embeddedFonts {
+			doc.EmbeddedFonts[i] = WordEmbeddedFont{
+				Family: ef.family,
+				Style:  ef.style,
+				Data:   bytes.Clone(ef.data),
+				GUID:   ef.guid,
+			}
+		}
+	}
+	return doc, nil
+}
+
+// exportListDefs 将numbering.xml解析出的全部有效列表定义回填导出为WordListDef切片
+// 返回: []WordListDef 列表定义切片
+func (p *docxParser) exportListDefs() []WordListDef {
+	if len(p.nums) == 0 {
+		return nil
+	}
+	ids := make([]int, 0, len(p.nums))
+	for nid := range p.nums {
+		ids = append(ids, nid)
+	}
+	sort.Ints(ids)
+	out := make([]WordListDef, 0, len(ids))
+	for _, nid := range ids {
+		var levels []WordListLevel
+		for ilvl := 0; ilvl < 9; ilvl++ {
+			lvl, start := p.resolveNumLevel(nid, ilvl)
+			if lvl == nil {
+				continue
+			}
+			fam := lvl.rPr.fontEA
+			if fam == "" {
+				fam = lvl.rPr.fontAscii
+			}
+			if fam == "" {
+				fam = lvl.rPr.fontHAnsi
+			}
+			levels = append(levels, WordListLevel{
+				Level:      ilvl,
+				Start:      start,
+				Format:     lvl.numFmt,
+				Text:       lvl.lvlText,
+				Suffix:     lvl.suff,
+				IndentLeft: lvl.pPr.indentLeft,
+				FirstLine:  lvl.pPr.firstLine,
+				FontFamily: fam,
+				IsLegal:    lvl.isLgl,
+			})
+		}
+		if len(levels) > 0 {
+			out = append(out, WordListDef{
+				ID:         nid,
+				MultiLevel: len(levels) > 1,
+				Levels:     levels,
+			})
+		}
+	}
+	return out
+}
+
+// exportStyleDefs 将styles.xml解析出的样式表导出为可序列化WordStyleDef切片
+// 返回: []WordStyleDef 样式定义切片
+func (p *docxParser) exportStyleDefs() []WordStyleDef {
+	if len(p.styleOrder) == 0 {
+		return nil
+	}
+	out := make([]WordStyleDef, 0, len(p.styleOrder))
+	for _, id := range p.styleOrder {
+		st := p.styles[id]
+		if st == nil {
+			continue
+		}
+		def := WordStyleDef{
+			ID:        st.id,
+			Type:      st.typ,
+			Name:      st.name,
+			BasedOn:   st.basedOn,
+			Next:      st.next,
+			IsDefault: st.isDefault,
+		}
+		if st.typ == "paragraph" || st.pPr.hasAlign || st.pPr.hasSpaceBefore || st.pPr.hasSpaceAfter || st.pPr.hasLine || st.pPr.hasIndentLeft || st.pPr.hasIndentRight || st.pPr.hasFirstLine || st.pPr.hasOutlineLvl || st.pPr.hasKeepNext || st.pPr.hasKeepLines || st.pPr.hasShading {
+			para := &WordParagraph{
+				Align:               st.pPr.align,
+				SpaceBefore:         st.pPr.spaceBefore,
+				SpaceAfter:          st.pPr.spaceAfter,
+				LineSpacing:         st.pPr.lineSpacing,
+				LineRule:            st.pPr.lineRule,
+				IndentLeft:          st.pPr.indentLeft,
+				IndentRight:         st.pPr.indentRight,
+				FirstLine:           st.pPr.firstLine,
+				KeepNext:            st.pPr.keepNext,
+				KeepLines:           st.pPr.keepLines,
+				PageBreakBefore:     st.pPr.pageBreakBefore,
+				ContextualSpacing:   st.pPr.contextualSpacing,
+				Bidi:                st.pPr.bidi,
+				Shading:             st.pPr.shading,
+				Tabs:                st.pPr.tabs,
+				ExplicitSpaceBefore: st.pPr.hasSpaceBefore,
+				ExplicitSpaceAfter:  st.pPr.hasSpaceAfter,
+				ExplicitAlign:       st.pPr.hasAlign,
+			}
+			if st.pPr.hasOutlineLvl && st.pPr.outlineLvl >= 0 && st.pPr.outlineLvl < 9 {
+				para.OutlineLevel = st.pPr.outlineLvl + 1
+			}
+			for i := 0; i < 4; i++ {
+				if st.pPr.borders[i].set {
+					para.ExplicitBorders[i] = true
+					if !st.pPr.borders[i].none {
+						para.Borders[i] = st.pPr.borders[i].stroke
+						para.BorderStyles[i] = st.pPr.borders[i].style
+					}
+				}
+			}
+			def.Paragraph = para
+		}
+		if st.rPr.hasSize || st.rPr.hasBold || st.rPr.hasItalic || st.rPr.hasUnderline || st.rPr.hasStrike || st.rPr.hasColor || st.rPr.hasFontAscii || st.rPr.hasFontEA || st.rPr.hasFontCS || st.rPr.hasShading || st.rPr.hasHighlight || st.rPr.hasCharSpacing || st.rPr.hasCharScaleX || st.rPr.hasCaps || st.rPr.hasSmallCaps {
+			wr := p.buildWordRun(st.rPr, "", "")
+			if !st.rPr.hasColor {
+				wr.Color = gfxgo.Color{}
+			}
+			if !st.rPr.hasSize {
+				wr.FontSize = 0
+			}
+			if !st.rPr.hasFontAscii && !st.rPr.hasFontHAnsi && !st.rPr.hasFontEA && !st.rPr.hasFontCS {
+				wr.FontFamily = ""
+				wr.FontAscii = ""
+				wr.FontEastAsia = ""
+				wr.FontCS = ""
+			}
+			def.Run = &wr
+		}
+		if st.typ == "table" {
+			tbl := &WordTable{
+				Align:             st.tblPr.align,
+				Indent:            st.tblPr.indent,
+				Width:             st.tblPr.width,
+				WidthType:         st.tblPr.widthType,
+				LayoutFixed:       st.tblPr.layoutFixed,
+				HasLayout:         st.tblPr.hasLayoutFixed,
+				CellSpacing:       st.tblPr.cellSpacing,
+				DefaultPadding:    st.tblPr.cellMar,
+				HasDefaultPadding: st.tblPr.hasCellMar,
+				Shading:           st.tblPr.shading,
+			}
+			for i := 0; i < 6; i++ {
+				if st.tblPr.borders[i].set {
+					tbl.ExplicitBorders[i] = true
+					if !st.tblPr.borders[i].none {
+						tbl.Borders[i] = st.tblPr.borders[i].stroke
+						tbl.BorderStyles[i] = st.tblPr.borders[i].style
+					}
+				}
+			}
+			def.Table = tbl
+		}
+		out = append(out, def)
+	}
+	return out
+}
+
+// loadTheme 加载并解析word/theme/theme*.xml主题定义
+func (p *docxParser) loadTheme() {
+	part := "word/theme/theme1.xml"
+	if rel, ok := p.pkg.firstRelByType(p.mainPart, relTypeTheme); ok {
+		if target := p.pkg.resolveTarget(p.mainPart, rel.Target); target != "" {
+			part = target
+		}
+	}
+	if data, err := p.pkg.readPart(part); err == nil {
+		p.theme = parseTheme(data)
+	}
+}
+
+// loadSettings 加载并解析word/settings.xml文档级排版设置
+func (p *docxParser) loadSettings() {
+	part := "word/settings.xml"
+	if rel, ok := p.pkg.firstRelByType(p.mainPart, docxRelTypeSettings); ok {
+		if target := p.pkg.resolveTarget(p.mainPart, rel.Target); target != "" {
+			part = target
+		}
+	}
+	data, err := p.pkg.readPart(part)
+	if err != nil {
+		return
+	}
+	sc := newXMLScanner(data)
+	for sc.next() {
+		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
+			continue
+		}
+		switch string(sc.local) {
+		case "evenAndOddHeaders":
+			p.evenOddHeaders = docxParseOnOff(sc)
+		case "mirrorMargins":
+			p.mirrorMargins = docxParseOnOff(sc)
+		case "gutterAtTop":
+			p.gutterAtTop = docxParseOnOff(sc)
+		case "trackRevisions":
+			p.trackRevisions = docxParseOnOff(sc)
+		case "updateFields":
+			p.updateFields = docxParseOnOff(sc)
+		case "documentProtection":
+			if p.protection == nil {
+				p.protection = &WordProtection{}
+			}
+			p.protection.Edit = strings.TrimSpace(sc.attrValue("edit"))
+			p.protection.Enforcement = parseXMLBoolAttr(sc.attrValue("enforcement"))
+			p.protection.Hash = docxParseProtectionHash(sc)
+		case "writeProtection":
+			if p.protection == nil {
+				p.protection = &WordProtection{}
+			}
+			p.protection.WriteProtect = true
+			p.protection.WriteProtectRecommended = parseXMLBoolAttr(sc.attrValue("recommended"))
+			p.protection.WriteHash = docxParseProtectionHash(sc)
+		case "defaultTabStop":
+			if v, ok := parseFloatBytes(attrOrEmpty(sc, "val")); ok && v > 0 {
+				p.defaultTabStop = twipsToPt(v)
+			}
+		}
+	}
+}
+
+// loadFontTable 加载并解析word/fontTable.xml中的内嵌ODTTF与普通字体资源
+func (p *docxParser) loadFontTable() {
+	part := "word/fontTable.xml"
+	if rel, ok := p.pkg.firstRelByType(p.mainPart, docxRelTypeFontTable); ok {
+		if target := p.pkg.resolveTarget(p.mainPart, rel.Target); target != "" {
+			part = target
+		}
+	}
+	data, err := p.pkg.readPart(part)
+	if err != nil {
+		return
+	}
+	sc := newXMLScanner(data)
+	curFamily := ""
+	for sc.next() {
+		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
+			if sc.kind == xmlEnd && sc.isLocal("font") {
+				curFamily = ""
+			}
+			continue
+		}
+		switch string(sc.local) {
+		case "font":
+			curFamily = sc.attrValue("name")
+		case "embedRegular", "embedBold", "embedItalic", "embedBoldItalic":
+			rid := sc.attrValue("r:id")
+			if rid == "" {
+				rid = sc.attrValue("id")
+			}
+			if rid == "" {
+				continue
+			}
+			target, ok := p.pkg.resolveRel(part, rid)
+			if !ok {
+				continue
+			}
+			fontBytes, rerr := p.pkg.readPart(target)
+			if rerr != nil || len(fontBytes) == 0 {
+				continue
+			}
+			style := ""
+			switch string(sc.local) {
+			case "embedBold":
+				style = "bold"
+			case "embedItalic":
+				style = "italic"
+			case "embedBoldItalic":
+				style = "bold italic"
+			}
+			guid := sc.attrValue("fontKey")
+			p.embeddedFonts = append(p.embeddedFonts, docxEmbeddedFont{
+				family: curFamily,
+				style:  style,
+				data:   fontBytes,
+				guid:   guid,
+			})
+		}
+	}
+}
+
+// loadStyles 加载并解析word/styles.xml中的docDefaults与全部样式及条件表格样式
+func (p *docxParser) loadStyles() {
+	part := "word/styles.xml"
+	if rel, ok := p.pkg.firstRelByType(p.mainPart, docxRelTypeStyles); ok {
+		if target := p.pkg.resolveTarget(p.mainPart, rel.Target); target != "" {
+			part = target
+		}
+	}
+	data, err := p.pkg.readPart(part)
+	if err != nil {
+		return
+	}
+	sc := newXMLScanner(data)
+	for sc.next() {
+		if sc.kind != xmlStart {
+			continue
+		}
+		switch string(sc.local) {
+		case "docDefaults":
+			p.parseDocDefaults(sc)
+		case "style":
+			st := p.parseStyleElement(sc)
+			if st.id != "" {
+				if _, exists := p.styles[st.id]; !exists {
+					p.styleOrder = append(p.styleOrder, st.id)
+				}
+				p.styles[st.id] = st
+				if st.isDefault && st.typ == "paragraph" && p.defaultParaID == "" {
+					p.defaultParaID = st.id
+				}
+				if st.isDefault && st.typ == "table" && p.defaultTableID == "" {
+					p.defaultTableID = st.id
+				}
+			}
+		}
+	}
+	if p.defaultParaID == "" {
+		if _, ok := p.styles["Normal"]; ok {
+			p.defaultParaID = "Normal"
+		}
+	}
+}
+
+// parseDocDefaults 解析<w:docDefaults>中的全局默认段落与字符属性
+// 入参: sc XML扫描器
+func (p *docxParser) parseDocDefaults(sc *xmlScanner) {
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if sc.isLocal("rPr") && sc.kind == xmlStart {
+				docxMergeRPr(&p.docDefaultRPr, p.parseRPr(sc))
+				continue
+			}
+			if sc.isLocal("pPr") && sc.kind == xmlStart {
+				docxMergePPr(&p.docDefaultPPr, p.parsePPr(sc, nil))
+				continue
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+}
+
+// parseStyleElement 解析单个<w:style>及其条件表格样式定义
+// 入参: sc XML扫描器
+// 返回: *docxStyle 样式定义指针
+func (p *docxParser) parseStyleElement(sc *xmlScanner) *docxStyle {
+	st := &docxStyle{
+		id:        sc.attrValue("styleId"),
+		typ:       strings.ToLower(sc.attrValue("type")),
+		isDefault: parseXMLBoolAttr(sc.attrValue("default")),
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "name":
+					st.name = sc.attrValue("val")
+				case "basedOn":
+					st.basedOn = sc.attrValue("val")
+				case "next":
+					st.next = sc.attrValue("val")
+				case "pPr":
+					if sc.kind == xmlStart {
+						docxMergePPr(&st.pPr, p.parsePPr(sc, nil))
+						continue
+					}
+				case "rPr":
+					if sc.kind == xmlStart {
+						docxMergeRPr(&st.rPr, p.parseRPr(sc))
+						continue
+					}
+				case "tblPr":
+					if sc.kind == xmlStart {
+						docxMergeTblPr(&st.tblPr, p.parseTblPr(sc))
+						continue
+					}
+				case "tcPr":
+					if sc.kind == xmlStart {
+						docxMergeTcPr(&st.tcPr, p.parseTcPr(sc))
+						continue
+					}
+				case "tblStylePr":
+					condType := sc.attrValue("type")
+					if sc.kind == xmlStart {
+						cond := p.parseTblStylePr(sc)
+						if condType != "" {
+							if st.tblConds == nil {
+								st.tblConds = make(map[string]*docxTblStyleCond)
+							}
+							st.tblConds[condType] = cond
+						}
+						continue
+					}
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return st
+}
+
+// parseTblStylePr 解析<w:tblStylePr>条件表格样式节点
+// 入参: sc XML扫描器
+// 返回: *docxTblStyleCond 条件表格样式指针
+func (p *docxParser) parseTblStylePr(sc *xmlScanner) *docxTblStyleCond {
+	cond := &docxTblStyleCond{}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 && sc.kind == xmlStart {
+				switch string(sc.local) {
+				case "pPr":
+					docxMergePPr(&cond.pPr, p.parsePPr(sc, nil))
+					continue
+				case "rPr":
+					docxMergeRPr(&cond.rPr, p.parseRPr(sc))
+					continue
+				case "tblPr":
+					docxMergeTblPr(&cond.tblPr, p.parseTblPr(sc))
+					continue
+				case "tcPr":
+					docxMergeTcPr(&cond.tcPr, p.parseTcPr(sc))
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return cond
+}
+
+// resolveStyleChain 递归展开basedOn样式继承链并防环（返回由根到叶顺序）
+// 入参: id 样式标识
+// 返回: []*docxStyle 样式继承链切片
+func (p *docxParser) resolveStyleChain(id string) []*docxStyle {
+	if id == "" {
+		return nil
+	}
+	if cached, ok := p.styleChainCache[id]; ok {
+		return cached
+	}
+	var rev []*docxStyle
+	visited := make(map[string]bool)
+	cur := id
+	for cur != "" && !visited[cur] {
+		visited[cur] = true
+		st, ok := p.styles[cur]
+		if !ok {
+			break
+		}
+		rev = append(rev, st)
+		cur = st.basedOn
+	}
+	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+		rev[i], rev[j] = rev[j], rev[i]
+	}
+	p.styleChainCache[id] = rev
+	return rev
+}
+
+// collectTableStyleConds 沿表格样式basedOn继承链向上合并所有tblStylePr条件样式集合
+// 入参: styleID 表格样式标识
+// 返回: map[string]*docxTblStyleCond 条件类型到条件样式的映射表
+func (p *docxParser) collectTableStyleConds(styleID string) map[string]*docxTblStyleCond {
+	chain := p.resolveStyleChain(styleID)
+	if len(chain) == 0 {
+		return nil
+	}
+	merged := make(map[string]*docxTblStyleCond)
+	for _, st := range chain {
+		for k, cond := range st.tblConds {
+			if cond == nil {
+				continue
+			}
+			dst, ok := merged[k]
+			if !ok {
+				cp := *cond
+				merged[k] = &cp
+				continue
+			}
+			docxMergePPr(&dst.pPr, cond.pPr)
+			docxMergeRPr(&dst.rPr, cond.rPr)
+			docxMergeTblPr(&dst.tblPr, cond.tblPr)
+			docxMergeTcPr(&dst.tcPr, cond.tcPr)
+		}
+	}
+	return merged
+}
+
+// loadNumbering 加载并解析word/numbering.xml中的abstractNum、num与numPicBullet定义
+func (p *docxParser) loadNumbering() {
+	part := "word/numbering.xml"
+	if rel, ok := p.pkg.firstRelByType(p.mainPart, docxRelTypeNumbering); ok {
+		if target := p.pkg.resolveTarget(p.mainPart, rel.Target); target != "" {
+			part = target
+		}
+	}
+	data, err := p.pkg.readPart(part)
+	if err != nil {
+		return
+	}
+	sc := newXMLScanner(data)
+	for sc.next() {
+		if sc.kind != xmlStart {
+			continue
+		}
+		switch string(sc.local) {
+		case "numPicBullet":
+			if pid, ok := parseIntBytes(attrOrEmpty(sc, "numPicBulletId")); ok {
+				if img := p.parseNumPicBullet(sc, part); img != nil {
+					p.picBullets[int(pid)] = img
+				}
+			} else {
+				sc.skipElement()
+			}
+		case "abstractNum":
+			if aid, ok := parseIntBytes(attrOrEmpty(sc, "abstractNumId")); ok {
+				p.abstractNums[int(aid)] = p.parseAbstractNum(sc, int(aid))
+			} else {
+				sc.skipElement()
+			}
+		case "num":
+			if nid, ok := parseIntBytes(attrOrEmpty(sc, "numId")); ok {
+				p.nums[int(nid)] = p.parseNumDef(sc, int(nid))
+			} else {
+				sc.skipElement()
+			}
+		}
+	}
+}
+
+// parseAbstractNum 解析单个<w:abstractNum>及其全部<w:lvl>与样式链接定义
+// 入参: sc XML扫描器, aid 抽象编号标识
+// 返回: *docxAbstractNum 抽象编号定义指针
+func (p *docxParser) parseAbstractNum(sc *xmlScanner, aid int) *docxAbstractNum {
+	an := &docxAbstractNum{id: aid, lvls: make(map[int]*docxNumLvl)}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "numStyleLink":
+					an.numStyleLink = sc.attrValue("val")
+				case "styleLink":
+					an.styleLink = sc.attrValue("val")
+				case "lvl":
+					if sc.kind == xmlStart {
+						lvl := p.parseNumLvl(sc)
+						an.lvls[lvl.ilvl] = lvl
+						continue
+					}
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return an
+}
+
+// parseNumLvl 解析单个<w:lvl>的编号格式、模板、起始值、重启级别、图片符号、缩进与字符样式
+// 入参: sc XML扫描器
+// 返回: *docxNumLvl 列表级别定义指针
+func (p *docxParser) parseNumLvl(sc *xmlScanner) *docxNumLvl {
+	ilvl := 0
+	if v, ok := parseIntBytes(attrOrEmpty(sc, "ilvl")); ok {
+		ilvl = int(v)
+	}
+	lvl := &docxNumLvl{ilvl: ilvl, start: 1, suff: "tab"}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "start":
+					if v, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok {
+						lvl.start = int(v)
+						lvl.hasStart = true
+					}
+				case "numFmt":
+					lvl.numFmt = sc.attrValue("val")
+				case "lvlText":
+					lvl.lvlText = sc.attrValue("val")
+				case "suff":
+					lvl.suff = sc.attrValue("val")
+				case "lvlRestart":
+					if v, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok {
+						lvl.lvlRestart = int(v)
+						lvl.hasRestart = true
+					}
+				case "isLgl":
+					lvl.isLgl = docxParseOnOff(sc)
+				case "lvlPicBulletId":
+					if v, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok {
+						lvl.picBulletID = int(v)
+						lvl.hasPic = true
+					}
+				case "pPr":
+					if sc.kind == xmlStart {
+						docxMergePPr(&lvl.pPr, p.parsePPr(sc, nil))
+						continue
+					}
+				case "rPr":
+					if sc.kind == xmlStart {
+						docxMergeRPr(&lvl.rPr, p.parseRPr(sc))
+						continue
+					}
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return lvl
+}
+
+// parseNumDef 解析单个<w:num>及其<w:lvlOverride>覆盖项
+// 入参: sc XML扫描器, nid 编号实例标识
+// 返回: *docxNumDef 编号实例定义指针
+func (p *docxParser) parseNumDef(sc *xmlScanner, nid int) *docxNumDef {
+	nd := &docxNumDef{id: nid, overrides: make(map[int]*docxNumOverride)}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "abstractNumId":
+					if v, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok {
+						nd.abstractNumID = int(v)
+					}
+				case "lvlOverride":
+					if sc.kind == xmlStart {
+						ov := p.parseLvlOverride(sc)
+						nd.overrides[ov.ilvl] = ov
+						continue
+					}
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return nd
+}
+
+// parseLvlOverride 解析<w:lvlOverride>中的起始值与级定义覆盖
+// 入参: sc XML扫描器
+// 返回: *docxNumOverride 列表级别覆盖配置指针
+func (p *docxParser) parseLvlOverride(sc *xmlScanner) *docxNumOverride {
+	ilvl := 0
+	if v, ok := parseIntBytes(attrOrEmpty(sc, "ilvl")); ok {
+		ilvl = int(v)
+	}
+	ov := &docxNumOverride{ilvl: ilvl}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "startOverride":
+					if v, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok {
+						ov.hasStartOverride = true
+						ov.startOverride = int(v)
+					}
+				case "lvl":
+					if sc.kind == xmlStart {
+						ov.lvl = p.parseNumLvl(sc)
+						continue
+					}
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return ov
+}
+
+// resolveNumLevel 查询指定numId与ilvl对应的最终生效列表级别定义（支持numStyleLink间接引用）
+// 入参: numID 编号实例标识, ilvl 列表层级索引
+// 返回: *docxNumLvl 生效级别定义指针, int 生效起始序号
+func (p *docxParser) resolveNumLevel(numID, ilvl int) (*docxNumLvl, int) {
+	nd, ok := p.nums[numID]
+	if !ok {
+		return nil, 1
+	}
+	var base *docxNumLvl
+	if an := p.resolveAbstractNum(nd.abstractNumID); an != nil {
+		base = an.lvls[ilvl]
+	}
+	start := 1
+	if base != nil && base.hasStart {
+		start = base.start
+	}
+	if ov, ok3 := nd.overrides[ilvl]; ok3 {
+		if ov.lvl != nil {
+			base = ov.lvl
+			if base.hasStart {
+				start = base.start
+			}
+		}
+		if ov.hasStartOverride {
+			start = ov.startOverride
+		}
+	}
+	return base, start
+}
+
+// nextListLabel 推进多级列表状态机并返回编号文本、后缀、缩进属性、独立字符样式与可选图片符号
+// 入参: numID 编号实例标识, ilvl 列表层级索引
+// 返回: string 编号标签文本, string 标签后缀类型, docxPPr 级别段落缩进属性, docxRPr 级别字符样式属性, *WordImage 可选图片项目符号指针
+func (p *docxParser) nextListLabel(numID, ilvl int) (string, string, docxPPr, docxRPr, *WordImage) {
+	if numID <= 0 || ilvl < 0 || ilvl >= 9 {
+		return "", "", docxPPr{}, docxRPr{}, nil
+	}
+	lvl, start := p.resolveNumLevel(numID, ilvl)
+	if lvl == nil {
+		return "", "", docxPPr{}, docxRPr{}, nil
+	}
+	cnts := p.numState.counters[numID]
+	started := p.numState.started[numID]
+	if !started[ilvl] {
+		cnts[ilvl] = start
+		started[ilvl] = true
+	} else {
+		cnts[ilvl]++
+	}
+	for d := ilvl + 1; d < 9; d++ {
+		dLvl, _ := p.resolveNumLevel(numID, d)
+		shouldRestart := true
+		if dLvl != nil && dLvl.hasRestart {
+			if dLvl.lvlRestart == 0 {
+				shouldRestart = false
+			} else if ilvl >= dLvl.lvlRestart {
+				shouldRestart = false
+			}
+		}
+		if shouldRestart {
+			started[d] = false
+			cnts[d] = 0
+		}
+	}
+	p.numState.counters[numID] = cnts
+	p.numState.started[numID] = started
+	var picBullet *WordImage
+	if lvl.hasPic {
+		if pb, ok := p.picBullets[lvl.picBulletID]; ok && pb != nil {
+			cp := *pb
+			picBullet = &cp
+		}
+	}
+	var label string
+	if picBullet != nil {
+		label = ""
+	} else if lvl.numFmt == "bullet" {
+		symFont := lvl.rPr.fontAscii
+		if symFont == "" {
+			symFont = lvl.rPr.fontHAnsi
+		}
+		label = docxNormalizeBullet(lvl.lvlText, symFont)
+	} else if lvl.numFmt == "none" {
+		label = ""
+	} else {
+		tmpl := lvl.lvlText
+		if tmpl == "" {
+			tmpl = "%" + strconv.Itoa(ilvl+1) + "."
+		}
+		for k := 0; k < 9; k++ {
+			tok := "%" + strconv.Itoa(k+1)
+			if !strings.Contains(tmpl, tok) {
+				continue
+			}
+			kLvl, kStart := p.resolveNumLevel(numID, k)
+			val := cnts[k]
+			if !started[k] {
+				val = kStart
+			}
+			fmtName := "decimal"
+			if lvl.isLgl && k < ilvl {
+				fmtName = "decimal"
+			} else if kLvl != nil && kLvl.numFmt != "" {
+				fmtName = kLvl.numFmt
+			}
+			tmpl = strings.ReplaceAll(tmpl, tok, docxFormatNumberExt(fmtName, val))
+		}
+		label = tmpl
+	}
+	suff := lvl.suff
+	if suff == "" {
+		suff = "tab"
+	}
+	if label != "" && suff == "space" {
+		label += " "
+	}
+	return label, suff, lvl.pPr, lvl.rPr, picBullet
+}
+
+// parseRPr 解析<w:rPr>完整字符样式属性节点（含mc:AlternateContent协商与w14文字艺术效果）
+// 入参: sc XML扫描器
+// 返回: docxRPr 字符样式属性
+func (p *docxParser) parseRPr(sc *xmlScanner) docxRPr {
+	var r docxRPr
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				if p.parseRPrChild(sc, &r) {
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return r
+}
+
+// parseRPrChild 解析<w:rPr>的单个直接子元素并决定是否已消耗完整子树
+// 入参: sc XML扫描器, r 目标字符属性指针
+// 返回: bool 是否已消耗当前子元素子树
+func (p *docxParser) parseRPrChild(sc *xmlScanner, r *docxRPr) bool {
+	switch string(sc.local) {
+	case "AlternateContent":
+		if sc.kind == xmlStart {
+			docxScanAlternateContent(sc, func(bSc *xmlScanner) bool {
+				got := false
+				bDepth := 1
+				for bDepth > 0 && bSc.next() {
+					switch bSc.kind {
+					case xmlStart, xmlSelfClose:
+						if bDepth == 1 {
+							if p.parseRPrChild(bSc, r) {
+								got = true
+								continue
+							}
+							got = true
+						}
+						if bSc.kind == xmlStart {
+							bDepth++
+						}
+					case xmlEnd:
+						bDepth--
+					}
+				}
+				return got
+			})
+			return true
+		}
+	case "rStyle":
+		r.styleID = sc.attrValue("val")
+	case "rFonts":
+		if v, ok := sc.attrString("ascii"); ok && v != "" {
+			r.hasFontAscii = true
+			r.fontAscii = v
+		}
+		if v, ok := sc.attrString("hAnsi"); ok && v != "" {
+			r.hasFontHAnsi = true
+			r.fontHAnsi = v
+		}
+		if v, ok := sc.attrString("eastAsia"); ok && v != "" {
+			r.hasFontEA = true
+			r.fontEA = v
+		}
+		if v, ok := sc.attrString("cs"); ok && v != "" {
+			r.hasFontCS = true
+			r.fontCS = v
+		}
+		if v, ok := sc.attrString("asciiTheme"); ok && v != "" {
+			r.hasAsciiTheme = true
+			r.asciiTheme = v
+		} else if v, ok := sc.attrString("hAnsiTheme"); ok && v != "" {
+			r.hasAsciiTheme = true
+			r.asciiTheme = v
+		}
+		if v, ok := sc.attrString("eastAsiaTheme"); ok && v != "" {
+			r.hasEATheme = true
+			r.eaTheme = v
+		}
+		if v, ok := sc.attrString("cstheme"); ok && v != "" {
+			r.hasCSTheme = true
+			r.csTheme = v
+		}
+		if v, ok := sc.attrString("hint"); ok && v != "" {
+			r.hint = v
+		}
+	case "lang":
+		if v, ok := sc.attrString("eastAsia"); ok && v != "" {
+			r.langEA = v
+		}
+	case "sz":
+		if v, ok := parseFloatBytes(attrOrEmpty(sc, "val")); ok && v > 0 {
+			r.hasSize = true
+			r.sizePt = halfPtToPt(v)
+		}
+	case "b":
+		r.hasBold = true
+		r.bold = docxParseOnOff(sc)
+	case "i":
+		r.hasItalic = true
+		r.italic = docxParseOnOff(sc)
+	case "u":
+		style, on := docxNormalizeUnderlineStyle(sc.attrValue("val"))
+		r.hasUnderline = true
+		r.underline = on
+		r.underlineStyle = style
+		if c, ok := docxResolveWordColor(sc.attrValue("color"), sc.attrValue("themeColor"), sc.attrValue("themeTint"), sc.attrValue("themeShade"), p.theme); ok {
+			r.hasUnderColor = true
+			r.underlineColor = &c
+		}
+	case "strike":
+		r.hasStrike = true
+		r.strike = docxParseOnOff(sc)
+	case "dstrike":
+		r.hasDoubleStrike = true
+		r.doubleStrike = docxParseOnOff(sc)
+	case "em":
+		v := strings.ToLower(strings.TrimSpace(sc.attrValue("val")))
+		r.hasEm = true
+		if v == "" || v == "none" {
+			r.emphasisMark = ""
+		} else {
+			r.emphasisMark = v
+		}
+	case "spacing":
+		if v, ok := parseFloatBytes(attrOrEmpty(sc, "val")); ok {
+			r.hasCharSpacing = true
+			r.charSpacing = twipsToPt(v)
+		}
+	case "w":
+		if v, ok := parseFloatBytes(attrOrEmpty(sc, "val")); ok && v > 0 {
+			r.hasCharScaleX = true
+			r.charScaleX = v / 100.0
+		}
+	case "position":
+		if v, ok := parseFloatBytes(attrOrEmpty(sc, "val")); ok {
+			r.hasPosition = true
+			r.position = halfPtToPt(v)
+		}
+	case "caps":
+		r.hasCaps = true
+		r.caps = docxParseOnOff(sc)
+	case "smallCaps":
+		r.hasSmallCaps = true
+		r.smallCaps = docxParseOnOff(sc)
+	case "vanish", "webHidden":
+		r.hasHidden = true
+		r.hidden = docxParseOnOff(sc)
+	case "bdr":
+		r.hasBorder = true
+		r.border = docxParseBorderExt(sc, p.theme)
+	case "vertAlign":
+		r.hasVertAlign = true
+		r.vertAlign = strings.ToLower(strings.TrimSpace(sc.attrValue("val")))
+	case "color":
+		if c, ok := docxResolveWordColor(sc.attrValue("val"), sc.attrValue("themeColor"), sc.attrValue("themeTint"), sc.attrValue("themeShade"), p.theme); ok {
+			r.hasColor = true
+			r.color = c
+		}
+	case "highlight":
+		name := strings.ToLower(strings.TrimSpace(sc.attrValue("val")))
+		if name == "none" {
+			r.hasHighlight = true
+			r.highlight = nil
+		} else if rgb, ok := docxHighlightColors[name]; ok {
+			c := rgb8Color(rgb[0], rgb[1], rgb[2])
+			r.hasHighlight = true
+			r.highlight = &c
+		}
+	case "shd":
+		if c, ok := docxParseShading(sc, p.theme); ok {
+			r.hasShading = true
+			r.shading = c
+		}
+	case "rtl":
+		r.hasRTL = true
+		r.rtl = docxParseOnOff(sc)
+	case "textFill":
+		if sc.kind == xmlStart {
+			fDepth := 1
+			for fDepth > 0 && sc.next() {
+				switch sc.kind {
+				case xmlStart, xmlSelfClose:
+					if fDepth == 1 && isDMLFillTag(sc.local) {
+						f := scanDMLFill(sc)
+						sp := dmlFillToScenePaint(f, gfxgo.RectXYWH(0, 0, 100, 20), p.theme, nil, nil)
+						if sp.Kind != ScenePaintNone {
+							r.hasTextFill = true
+							r.textFill = &sp
+						}
+						continue
+					}
+					if sc.kind == xmlStart {
+						fDepth++
+					}
+				case xmlEnd:
+					fDepth--
+				}
+			}
+			return true
+		}
+	case "textOutline":
+		if sc.kind == xmlStart {
+			st := scanDMLStroke(sc)
+			if ss := dmlStrokeToSceneStroke(st, gfxgo.RectXYWH(0, 0, 100, 20), p.theme, nil, nil); ss != nil {
+				r.hasTextStroke = true
+				r.textStroke = ss
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// parsePPr 解析<w:pPr>段落完整属性并在遇到<w:sectPr>时输出节定义
+// 入参: sc XML扫描器, sectOut 输出分节规格二级指针
+// 返回: docxPPr 段落属性
+func (p *docxParser) parsePPr(sc *xmlScanner, sectOut **docxSectSpec) docxPPr {
+	var pp docxPPr
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "pStyle":
+					pp.styleID = sc.attrValue("val")
+				case "outlineLvl":
+					if v, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok {
+						pp.hasOutlineLvl = true
+						pp.outlineLvl = int(v)
+					}
+				case "jc":
+					val := strings.ToLower(strings.TrimSpace(sc.attrValue("val")))
+					switch val {
+					case "start":
+						val = "left"
+					case "end":
+						val = "right"
+					}
+					if val != "" {
+						pp.hasAlign = true
+						pp.align = val
+					}
+				case "spacing":
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "before")); ok {
+						pp.hasSpaceBefore = true
+						pp.spaceBefore = twipsToPt(v)
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "beforeLines")); ok {
+						pp.hasSpaceBeforeLines = true
+						pp.spaceBeforeLines = v / 100.0
+					}
+					if v, ok := sc.attrString("beforeAutospacing"); ok && parseXMLBoolAttr(v) {
+						pp.beforeAutoSpacing = true
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "after")); ok {
+						pp.hasSpaceAfter = true
+						pp.spaceAfter = twipsToPt(v)
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "afterLines")); ok {
+						pp.hasSpaceAfterLines = true
+						pp.spaceAfterLines = v / 100.0
+					}
+					if v, ok := sc.attrString("afterAutospacing"); ok && parseXMLBoolAttr(v) {
+						pp.afterAutoSpacing = true
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "line")); ok && v > 0 {
+						rule := strings.TrimSpace(sc.attrValue("lineRule"))
+						pp.hasLine = true
+						if strings.EqualFold(rule, "exact") {
+							pp.lineRule = "exact"
+							pp.lineSpacing = twipsToPt(v)
+						} else if strings.EqualFold(rule, "atLeast") {
+							pp.lineRule = "atLeast"
+							pp.lineSpacing = twipsToPt(v)
+						} else {
+							pp.lineRule = "auto"
+							pp.lineSpacing = v / 240.0
+						}
+					}
+				case "ind":
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "left")); ok {
+						pp.hasIndentLeft = true
+						pp.indentLeft = twipsToPt(v)
+					} else if v, ok := parseFloatBytes(attrOrEmpty(sc, "start")); ok {
+						pp.hasIndentLeft = true
+						pp.indentLeft = twipsToPt(v)
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "leftChars")); ok {
+						pp.hasIndentLeftChars = true
+						pp.indentLeftChars = v / 100.0
+					} else if v, ok := parseFloatBytes(attrOrEmpty(sc, "startChars")); ok {
+						pp.hasIndentLeftChars = true
+						pp.indentLeftChars = v / 100.0
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "right")); ok {
+						pp.hasIndentRight = true
+						pp.indentRight = twipsToPt(v)
+					} else if v, ok := parseFloatBytes(attrOrEmpty(sc, "end")); ok {
+						pp.hasIndentRight = true
+						pp.indentRight = twipsToPt(v)
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "rightChars")); ok {
+						pp.hasIndentRightChars = true
+						pp.indentRightChars = v / 100.0
+					} else if v, ok := parseFloatBytes(attrOrEmpty(sc, "endChars")); ok {
+						pp.hasIndentRightChars = true
+						pp.indentRightChars = v / 100.0
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "firstLine")); ok {
+						pp.hasFirstLine = true
+						pp.firstLine = twipsToPt(v)
+					} else if v, ok := parseFloatBytes(attrOrEmpty(sc, "hanging")); ok {
+						pp.hasFirstLine = true
+						pp.firstLine = -twipsToPt(v)
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "firstLineChars")); ok {
+						pp.hasFirstLineChars = true
+						pp.firstLineChars = v / 100.0
+					} else if v, ok := parseFloatBytes(attrOrEmpty(sc, "hangingChars")); ok {
+						pp.hasFirstLineChars = true
+						pp.firstLineChars = -v / 100.0
+					}
+				case "keepNext":
+					pp.hasKeepNext = true
+					pp.keepNext = docxParseOnOff(sc)
+				case "keepLines":
+					pp.hasKeepLines = true
+					pp.keepLines = docxParseOnOff(sc)
+				case "pageBreakBefore":
+					pp.hasPageBreakBefore = true
+					pp.pageBreakBefore = docxParseOnOff(sc)
+				case "contextualSpacing":
+					pp.hasContextualSpacing = true
+					pp.contextualSpacing = docxParseOnOff(sc)
+				case "widowControl":
+					pp.hasWidowControl = true
+					pp.widowControl = docxParseOnOff(sc)
+				case "snapToGrid":
+					pp.hasSnapToGrid = true
+					pp.snapToGrid = docxParseOnOff(sc)
+				case "bidi":
+					pp.hasBidi = true
+					pp.bidi = docxParseOnOff(sc)
+				case "kinsoku":
+					pp.hasKinsoku = true
+					pp.kinsoku = docxParseOnOff(sc)
+				case "autoSpaceDE":
+					pp.hasAutoSpaceDE = true
+					pp.autoSpaceDE = docxParseOnOff(sc)
+				case "autoSpaceDN":
+					pp.hasAutoSpaceDN = true
+					pp.autoSpaceDN = docxParseOnOff(sc)
+				case "overflowPunct":
+					pp.hasOverflowPunct = true
+					pp.overflowPunct = docxParseOnOff(sc)
+				case "tabs":
+					if sc.kind == xmlStart {
+						pp.tabs = docxMergeTabs(pp.tabs, p.parseTabs(sc))
+						continue
+					}
+				case "framePr":
+					if dc := strings.ToLower(strings.TrimSpace(sc.attrValue("dropCap"))); dc == "drop" || dc == "margin" {
+						lines := 3
+						if v, ok := parseIntBytes(attrOrEmpty(sc, "lines")); ok && v > 0 {
+							lines = int(v)
+						}
+						hsp := 0.0
+						if v, ok := parseFloatBytes(attrOrEmpty(sc, "hSpace")); ok && v > 0 {
+							hsp = twipsToPt(v)
+						}
+						pp.dropCap = &WordDropCap{Type: dc, Lines: lines, HSpace: hsp}
+					}
+				case "shd":
+					if c, ok := docxParseShading(sc, p.theme); ok {
+						pp.hasShading = true
+						pp.shading = c
+					}
+				case "pBdr":
+					if sc.kind == xmlStart {
+						p.parseBorders4(sc, &pp.borders)
+						continue
+					}
+				case "numPr":
+					if sc.kind == xmlStart {
+						p.parseNumPr(sc, &pp)
+						continue
+					}
+				case "rPr":
+					if sc.kind == xmlStart {
+						pp.hasRPr = true
+						docxMergeRPr(&pp.rPr, p.parseRPr(sc))
+						continue
+					}
+				case "sectPr":
+					if sc.kind == xmlStart {
+						sp := p.parseSectPr(sc)
+						if sectOut != nil {
+							*sectOut = &sp
+						}
+						continue
+					}
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return pp
+}
+
+// parseTabs 解析<w:tabs>中的所有自定义制表位定义
+// 入参: sc XML扫描器
+// 返回: []WordTabStop 制表位切片
+func (p *docxParser) parseTabs(sc *xmlScanner) []WordTabStop {
+	var tabs []WordTabStop
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 && sc.isLocal("tab") {
+				val := strings.ToLower(strings.TrimSpace(sc.attrValue("val")))
+				if pos, ok := parseFloatBytes(attrOrEmpty(sc, "pos")); ok {
+					if val == "" {
+						val = "left"
+					}
+					if val == "start" {
+						val = "left"
+					} else if val == "end" {
+						val = "right"
+					}
+					tabs = append(tabs, WordTabStop{
+						Pos:    twipsToPt(pos),
+						Align:  val,
+						Leader: strings.TrimSpace(sc.attrValue("leader")),
+					})
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return tabs
+}
+
+// parseNumPr 解析<w:numPr>中的numId与ilvl
+// 入参: sc XML扫描器, pp 目标段落属性指针
+func (p *docxParser) parseNumPr(sc *xmlScanner, pp *docxPPr) {
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "numId":
+					if v, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok {
+						pp.hasNum = true
+						pp.numID = int(v)
+					}
+				case "ilvl":
+					if v, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok {
+						pp.ilvl = int(v)
+					}
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+}
+
+// parseBorders4 解析四边边框容器（pBdr，顺时针TRBL）
+// 入参: sc XML扫描器, out 四边边框规格数组指针
+func (p *docxParser) parseBorders4(sc *xmlScanner, out *[4]docxBorderSpec) {
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "top":
+					out[0] = docxParseBorderExt(sc, p.theme)
+				case "right", "end":
+					out[1] = docxParseBorderExt(sc, p.theme)
+				case "bottom":
+					out[2] = docxParseBorderExt(sc, p.theme)
+				case "left", "start":
+					out[3] = docxParseBorderExt(sc, p.theme)
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+}
+
+// parseTcBorders 解析单元格边框容器（含tl2br与tr2bl两条斜线）
+// 入参: sc XML扫描器, tc 目标单元格属性指针
+func (p *docxParser) parseTcBorders(sc *xmlScanner, tc *docxTcPr) {
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "top":
+					tc.borders[0] = docxParseBorderExt(sc, p.theme)
+				case "right", "end":
+					tc.borders[1] = docxParseBorderExt(sc, p.theme)
+				case "bottom":
+					tc.borders[2] = docxParseBorderExt(sc, p.theme)
+				case "left", "start":
+					tc.borders[3] = docxParseBorderExt(sc, p.theme)
+				case "tl2br":
+					tc.diagTL2BR = docxParseBorderExt(sc, p.theme)
+				case "tr2bl":
+					tc.diagTR2BL = docxParseBorderExt(sc, p.theme)
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+}
+
+// parseBorders6 解析六边表格边框容器（tblBorders：上右下左内横内竖）
+// 入参: sc XML扫描器, out 六边边框规格数组指针
+func (p *docxParser) parseBorders6(sc *xmlScanner, out *[6]docxBorderSpec) {
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "top":
+					out[0] = docxParseBorderExt(sc, p.theme)
+				case "right", "end":
+					out[1] = docxParseBorderExt(sc, p.theme)
+				case "bottom":
+					out[2] = docxParseBorderExt(sc, p.theme)
+				case "left", "start":
+					out[3] = docxParseBorderExt(sc, p.theme)
+				case "insideH":
+					out[4] = docxParseBorderExt(sc, p.theme)
+				case "insideV":
+					out[5] = docxParseBorderExt(sc, p.theme)
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+}
+
+// parseCellMargins 解析单元格或表格默认四边内边距（顺时针TRBL）
+// 入参: sc XML扫描器, has 四边存在标志数组指针, val 四边内边距数组指针
+func (p *docxParser) parseCellMargins(sc *xmlScanner, has *[4]bool, val *[4]float64) {
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				w, typ, ok := docxParseTblW(sc)
+				if ok && (typ == "dxa" || typ == "") {
+					switch string(sc.local) {
+					case "top":
+						has[0], val[0] = true, w
+					case "right", "end":
+						has[1], val[1] = true, w
+					case "bottom":
+						has[2], val[2] = true, w
+					case "left", "start":
+						has[3], val[3] = true, w
+					}
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+}
+
+// parseTblPr 解析<w:tblPr>表格级样式、网格、间距、带大小与浮动表格定位属性
+// 入参: sc XML扫描器
+// 返回: docxTblPr 表格属性
+func (p *docxParser) parseTblPr(sc *xmlScanner) docxTblPr {
+	var tp docxTblPr
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "tblStyle":
+					tp.styleID = sc.attrValue("val")
+				case "tblStyleRowBandSize":
+					if v, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok && v > 0 {
+						tp.rowBandSize = int(v)
+					}
+				case "tblStyleColBandSize":
+					if v, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok && v > 0 {
+						tp.colBandSize = int(v)
+					}
+				case "jc":
+					val := strings.ToLower(strings.TrimSpace(sc.attrValue("val")))
+					if val == "start" {
+						val = "left"
+					} else if val == "end" {
+						val = "right"
+					}
+					if val != "" {
+						tp.hasAlign = true
+						tp.align = val
+					}
+				case "tblInd":
+					if w, typ, ok := docxParseTblW(sc); ok && typ == "dxa" {
+						tp.hasIndent = true
+						tp.indent = w
+					}
+				case "tblW":
+					if w, typ, ok := docxParseTblW(sc); ok {
+						tp.hasWidth = true
+						tp.width = w
+						tp.widthType = typ
+					}
+				case "tblCellSpacing":
+					if w, typ, ok := docxParseTblW(sc); ok && typ == "dxa" {
+						tp.hasCellSpacing = true
+						tp.cellSpacing = w
+					}
+				case "tblpPr":
+					tf := &WordTableFloat{
+						HorzAnchor: sc.attrValue("horzAnchor"),
+						VertAnchor: sc.attrValue("vertAnchor"),
+						AlignH:     sc.attrValue("tblpXSpec"),
+						AlignV:     sc.attrValue("tblpYSpec"),
+						Overlap:    tp.overlap,
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "tblpX")); ok {
+						tf.X = twipsToPt(v)
+						tf.HasX = true
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "tblpY")); ok {
+						tf.Y = twipsToPt(v)
+						tf.HasY = true
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "leftFromText")); ok {
+						tf.LeftFromText = twipsToPt(v)
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "rightFromText")); ok {
+						tf.RightFromText = twipsToPt(v)
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "topFromText")); ok {
+						tf.TopFromText = twipsToPt(v)
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "bottomFromText")); ok {
+						tf.BottomFromText = twipsToPt(v)
+					}
+					tp.floating = tf
+				case "tblOverlap":
+					tp.overlap = strings.ToLower(strings.TrimSpace(sc.attrValue("val")))
+					if tp.floating != nil {
+						tp.floating.Overlap = tp.overlap
+					}
+				case "tblBorders":
+					if sc.kind == xmlStart {
+						p.parseBorders6(sc, &tp.borders)
+						continue
+					}
+				case "tblCellMar":
+					if sc.kind == xmlStart {
+						p.parseCellMargins(sc, &tp.hasCellMar, &tp.cellMar)
+						continue
+					}
+				case "tblLook":
+					tp.hasLook = true
+					if v, ok := sc.attrString("firstRow"); ok {
+						tp.look.firstRow = parseXMLBoolAttr(v)
+					}
+					if v, ok := sc.attrString("lastRow"); ok {
+						tp.look.lastRow = parseXMLBoolAttr(v)
+					}
+					if v, ok := sc.attrString("firstColumn"); ok {
+						tp.look.firstColumn = parseXMLBoolAttr(v)
+					}
+					if v, ok := sc.attrString("lastColumn"); ok {
+						tp.look.lastColumn = parseXMLBoolAttr(v)
+					}
+					if v, ok := sc.attrString("noHBand"); ok {
+						tp.look.noHBand = parseXMLBoolAttr(v)
+					}
+					if v, ok := sc.attrString("noVBand"); ok {
+						tp.look.noVBand = parseXMLBoolAttr(v)
+					}
+					if hexVal, ok := sc.attrString("val"); ok && hexVal != "" {
+						if bits, err := strconv.ParseUint(hexVal, 16, 16); err == nil {
+							if _, hasAttr := sc.attr("firstRow"); !hasAttr {
+								tp.look.firstRow = (bits & 0x0020) != 0
+								tp.look.lastRow = (bits & 0x0040) != 0
+								tp.look.firstColumn = (bits & 0x0080) != 0
+								tp.look.lastColumn = (bits & 0x0100) != 0
+								tp.look.noHBand = (bits & 0x0200) != 0
+								tp.look.noVBand = (bits & 0x0400) != 0
+							}
+						}
+					}
+				case "tblLayout":
+					tp.hasLayoutFixed = true
+					tp.layoutFixed = strings.EqualFold(sc.attrValue("type"), "fixed")
+				case "shd":
+					if c, ok := docxParseShading(sc, p.theme); ok {
+						tp.hasShading = true
+						tp.shading = c
+					}
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return tp
+}
+
+// parseTcPr 解析<w:tcPr>单元格属性（含斜线、竖排、不折行与精确零边距）
+// 入参: sc XML扫描器
+// 返回: docxTcPr 单元格属性
+func (p *docxParser) parseTcPr(sc *xmlScanner) docxTcPr {
+	var tc docxTcPr
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "tcW":
+					if w, typ, ok := docxParseTblW(sc); ok {
+						tc.hasWidth = true
+						tc.width = w
+						tc.widthType = typ
+					}
+				case "gridSpan":
+					if v, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok && v > 0 {
+						tc.hasSpan = true
+						tc.gridSpan = int(v)
+					}
+				case "vMerge":
+					tc.hasVMerge = true
+					val := strings.ToLower(strings.TrimSpace(sc.attrValue("val")))
+					if val == "restart" {
+						tc.vMerge = "restart"
+					} else {
+						tc.vMerge = "continue"
+					}
+				case "vAlign":
+					tc.hasVAlign = true
+					tc.vAlign = strings.ToLower(strings.TrimSpace(sc.attrValue("val")))
+				case "shd":
+					if c, ok := docxParseShading(sc, p.theme); ok {
+						tc.hasShading = true
+						tc.shading = c
+					}
+				case "tcBorders":
+					if sc.kind == xmlStart {
+						p.parseTcBorders(sc, &tc)
+						continue
+					}
+				case "tcMar":
+					if sc.kind == xmlStart {
+						p.parseCellMargins(sc, &tc.hasMar, &tc.mar)
+						continue
+					}
+				case "textDirection":
+					if v := strings.TrimSpace(sc.attrValue("val")); v != "" {
+						tc.hasTextDir = true
+						tc.textDirection = v
+					}
+				case "noWrap":
+					tc.hasNoWrap = true
+					tc.noWrap = docxParseOnOff(sc)
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return tc
+}
+
+// parseSectPr 解析<w:sectPr>节页面几何、装订线、分栏、分节类型、页码、页面边框、网格与页眉页脚引用
+// 入参: sc XML扫描器
+// 返回: docxSectSpec 文档节规格
+func (p *docxParser) parseSectPr(sc *xmlScanner) docxSectSpec {
+	sp := docxDefaultSectSpec()
+	sp.gutterTop = p.gutterAtTop
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "type":
+					sp.sectionType = strings.TrimSpace(sc.attrValue("val"))
+				case "pgSz":
+					if w, ok := parseFloatBytes(attrOrEmpty(sc, "w")); ok && w > 0 {
+						sp.pageWidth = twipsToPt(w)
+					}
+					if h, ok := parseFloatBytes(attrOrEmpty(sc, "h")); ok && h > 0 {
+						sp.pageHeight = twipsToPt(h)
+					}
+					if strings.EqualFold(sc.attrValue("orient"), "landscape") {
+						sp.landscape = true
+					}
+				case "pgMar":
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "top")); ok {
+						sp.marginTop = math.Abs(twipsToPt(v))
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "bottom")); ok {
+						sp.marginBottom = math.Abs(twipsToPt(v))
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "left")); ok {
+						sp.marginLeft = math.Abs(twipsToPt(v))
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "right")); ok {
+						sp.marginRight = math.Abs(twipsToPt(v))
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "header")); ok {
+						sp.headerDist = math.Abs(twipsToPt(v))
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "footer")); ok {
+						sp.footerDist = math.Abs(twipsToPt(v))
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "gutter")); ok && v > 0 {
+						sp.gutter = twipsToPt(v)
+					}
+				case "pgNumType":
+					if v, ok := parseIntBytes(attrOrEmpty(sc, "start")); ok {
+						sp.pageNumStart = int(v)
+						sp.hasPageNumStart = true
+					}
+					if f := strings.TrimSpace(sc.attrValue("fmt")); f != "" {
+						sp.pageNumFormat = f
+					}
+				case "cols":
+					cols := &WordColumns{
+						Count:      1,
+						Space:      36.0,
+						EqualWidth: true,
+					}
+					if v, ok := parseIntBytes(attrOrEmpty(sc, "num")); ok && v > 0 {
+						cols.Count = int(v)
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "space")); ok && v >= 0 {
+						cols.Space = twipsToPt(v)
+					}
+					if v, ok := sc.attrString("equalWidth"); ok {
+						cols.EqualWidth = parseXMLBoolAttr(v)
+					}
+					if v, ok := sc.attrString("sep"); ok {
+						cols.Sep = parseXMLBoolAttr(v)
+					}
+					if sc.kind == xmlStart {
+						cDepth := 1
+						for cDepth > 0 && sc.next() {
+							switch sc.kind {
+							case xmlStart, xmlSelfClose:
+								if cDepth == 1 && sc.isLocal("col") {
+									wc := WordColumn{}
+									if wv, ok := parseFloatBytes(attrOrEmpty(sc, "w")); ok && wv > 0 {
+										wc.Width = twipsToPt(wv)
+									}
+									if sv, ok := parseFloatBytes(attrOrEmpty(sc, "space")); ok && sv >= 0 {
+										wc.Space = twipsToPt(sv)
+									}
+									cols.Cols = append(cols.Cols, wc)
+								}
+								if sc.kind == xmlStart {
+									cDepth++
+								}
+							case xmlEnd:
+								cDepth--
+							}
+						}
+						if len(cols.Cols) > cols.Count {
+							cols.Count = len(cols.Cols)
+						}
+						sp.columns = cols
+						continue
+					}
+					sp.columns = cols
+				case "pgBorders":
+					pgb := &WordPageBorders{
+						OffsetFrom: sc.attrValue("offsetFrom"),
+						ZOrder:     sc.attrValue("zOrder"),
+						Display:    sc.attrValue("display"),
+					}
+					if sc.kind == xmlStart {
+						var specs [4]docxBorderSpec
+						p.parseBorders4(sc, &specs)
+						for i := 0; i < 4; i++ {
+							if specs[i].set && !specs[i].none {
+								pgb.Borders[i] = specs[i].stroke
+								pgb.Space[i] = specs[i].space
+								pgb.Styles[i] = specs[i].style
+							}
+						}
+						sp.pageBorders = pgb
+						continue
+					}
+				case "docGrid":
+					dg := &WordDocGrid{Type: sc.attrValue("type")}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "linePitch")); ok && v > 0 {
+						dg.LinePitch = twipsToPt(v)
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "charSpace")); ok {
+						dg.CharSpace = v / 4096.0
+					}
+					sp.docGrid = dg
+				case "textDirection":
+					sp.textDirection = strings.TrimSpace(sc.attrValue("val"))
+				case "vAlign":
+					sp.verticalAlign = strings.TrimSpace(sc.attrValue("val"))
+				case "bidi":
+					sp.bidi = docxParseOnOff(sc)
+				case "titlePg":
+					sp.differentFirst = docxParseOnOff(sc)
+				case "headerReference":
+					rid := sc.attrValue("r:id")
+					if rid == "" {
+						rid = sc.attrValue("id")
+					}
+					switch strings.ToLower(sc.attrValue("type")) {
+					case "first":
+						sp.firstHeaderRID = rid
+					case "even":
+						sp.evenHeaderRID = rid
+					default:
+						sp.headerRID = rid
+					}
+				case "footerReference":
+					rid := sc.attrValue("r:id")
+					if rid == "" {
+						rid = sc.attrValue("id")
+					}
+					switch strings.ToLower(sc.attrValue("type")) {
+					case "first":
+						sp.firstFooterRID = rid
+					case "even":
+						sp.evenFooterRID = rid
+					default:
+						sp.footerRID = rid
+					}
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return sp
+}
+
+// buildSection 将节规格、块流与前节页眉页脚继承组装为WordSection指针
+// 入参: sp 文档节规格, blocks 节内块列表, prev 前一节指针
+// 返回: *WordSection 组装后的文档节指针
+func (p *docxParser) buildSection(sp docxSectSpec, blocks []WordBlock, prev *WordSection) *WordSection {
+	sec := &WordSection{
+		PageWidth:        sp.pageWidth,
+		PageHeight:       sp.pageHeight,
+		Landscape:        sp.landscape,
+		MarginTop:        sp.marginTop,
+		MarginBottom:     sp.marginBottom,
+		MarginLeft:       sp.marginLeft,
+		MarginRight:      sp.marginRight,
+		HeaderDist:       sp.headerDist,
+		FooterDist:       sp.footerDist,
+		DifferentFirst:   sp.differentFirst,
+		DifferentOddEven: p.evenOddHeaders,
+		Blocks:           blocks,
+		SectionType:      sp.sectionType,
+		Gutter:           sp.gutter,
+		GutterTop:        sp.gutterTop,
+		Columns:          sp.columns,
+		PageNumStart:     sp.pageNumStart,
+		HasPageNumStart:  sp.hasPageNumStart,
+		PageNumFormat:    sp.pageNumFormat,
+		PageBorders:      sp.pageBorders,
+		DocGrid:          sp.docGrid,
+		TextDirection:    sp.textDirection,
+		VerticalAlign:    sp.verticalAlign,
+		Bidi:             sp.bidi,
+	}
+	sec.Header = p.loadHeaderFooter(sp.headerRID)
+	sec.Footer = p.loadHeaderFooter(sp.footerRID)
+	sec.FirstHeader = p.loadHeaderFooter(sp.firstHeaderRID)
+	sec.FirstFooter = p.loadHeaderFooter(sp.firstFooterRID)
+	sec.EvenHeader = p.loadHeaderFooter(sp.evenHeaderRID)
+	sec.EvenFooter = p.loadHeaderFooter(sp.evenFooterRID)
+	if prev != nil {
+		if sec.Header == nil {
+			sec.Header = prev.Header
+		}
+		if sec.Footer == nil {
+			sec.Footer = prev.Footer
+		}
+		if sec.FirstHeader == nil {
+			sec.FirstHeader = prev.FirstHeader
+		}
+		if sec.FirstFooter == nil {
+			sec.FirstFooter = prev.FirstFooter
+		}
+		if sec.EvenHeader == nil {
+			sec.EvenHeader = prev.EvenHeader
+		}
+		if sec.EvenFooter == nil {
+			sec.EvenFooter = prev.EvenFooter
+		}
+	}
+	return sec
+}
+
+// loadHeaderFooter 按主文档关系ID加载并缓存header*.xml或footer*.xml块级内容
+// 入参: rid 关系标识
+// 返回: *WordHeaderFooter 页眉或页脚对象指针
+func (p *docxParser) loadHeaderFooter(rid string) *WordHeaderFooter {
+	if rid == "" {
+		return nil
+	}
+	target, ok := p.pkg.resolveRel(p.mainPart, rid)
+	if !ok || target == "" {
+		return nil
+	}
+	if cached, exists := p.hfCache[target]; exists {
+		return cached
+	}
+	data, err := p.pkg.readPart(target)
+	if err != nil {
+		return nil
+	}
+	savedStack := p.fieldStack
+	p.fieldStack = nil
+	hf := &WordHeaderFooter{
+		Blocks: p.parseBlockStream(data, target),
+	}
+	p.fieldStack = savedStack
+	p.hfCache[target] = hf
+	return hf
+}
+
+// parseBody 解析word/document.xml主文档<w:background>与<w:body>中的所有节与块级内容
+// 入参: data 主文档XML字节数据, part 主文档部件路径
+// 返回: []*WordSection 文档节指针切片
+func (p *docxParser) parseBody(data []byte, part string) []*WordSection {
+	sc := newXMLScanner(data)
+	for sc.next() {
+		if sc.kind == xmlStart || sc.kind == xmlSelfClose {
+			if sc.isLocal("background") {
+				var baseBg *gfxgo.Color
+				if c, ok := docxResolveWordColor(sc.attrValue("color"), sc.attrValue("themeColor"), sc.attrValue("themeTint"), sc.attrValue("themeShade"), p.theme); ok {
+					p.pageBg = &c
+					baseBg = &c
+				}
+				if sc.kind == xmlStart {
+					bgDepth := 1
+					for bgDepth > 0 && sc.next() {
+						switch sc.kind {
+						case xmlStart, xmlSelfClose:
+							if sc.isLocal("fill") {
+								ft := strings.ToLower(strings.TrimSpace(sc.attrValue("type")))
+								if ft == "gradient" || ft == "gradientradial" {
+									c1 := gfxgo.White
+									if baseBg != nil {
+										c1 = *baseBg
+									}
+									if fc, ok := parseVMLColor(sc.attrValue("color"), 1); ok {
+										c1 = fc
+									}
+									c2 := gfxgo.White
+									if fc2, ok := parseVMLColor(sc.attrValue("color2"), 1); ok {
+										c2 = fc2
+									}
+									ang := 0.0
+									if av, err := strconv.ParseFloat(strings.TrimSpace(sc.attrValue("angle")), 64); err == nil {
+										ang = av
+									}
+									rad := ang * math.Pi / 180.0
+									dx, dy := math.Sin(rad), math.Cos(rad)
+									paint := ScenePaint{
+										Kind:  ScenePaintLinear,
+										Start: gfxgo.Pt(0.5-dx*0.5, 0.5-dy*0.5),
+										End:   gfxgo.Pt(0.5+dx*0.5, 0.5+dy*0.5),
+										Stops: []SceneGradientStop{{Offset: 0, Color: c1}, {Offset: 1, Color: c2}},
+									}
+									p.pageBgFill = &paint
+								} else if ft == "frame" || ft == "tile" || ft == "pattern" {
+									rid := sc.attrValue("id")
+									if rid == "" {
+										rid = sc.attrValue("relid")
+									}
+									if rid != "" {
+										if target, ok := p.pkg.resolveRel(part, rid); ok {
+											if raw, err := p.pkg.readPart(target); err == nil && len(raw) > 0 {
+												paint := ScenePaint{
+													Kind:        ScenePaintImage,
+													ImageData:   raw,
+													ImageFormat: baseimg.Detect(raw),
+													Tile:        ft == "tile" || ft == "pattern",
+												}
+												p.pageBgFill = &paint
+											}
+										}
+									}
+								}
+							}
+							if sc.kind == xmlStart {
+								bgDepth++
+							}
+						case xmlEnd:
+							bgDepth--
+						}
+					}
+				}
+				continue
+			}
+			if sc.kind == xmlStart && sc.isLocal("body") {
+				break
+			}
+		}
+	}
+	if sc.kind != xmlStart {
+		return nil
+	}
+	var sections []*WordSection
+	var curBlocks []WordBlock
+	var finalSect *docxSectSpec
+	commitSect := func(sp docxSectSpec) {
+		var prev *WordSection
+		if len(sections) > 0 {
+			prev = sections[len(sections)-1]
+		}
+		sections = append(sections, p.buildSection(sp, curBlocks, prev))
+		curBlocks = nil
+	}
+	var handleBodyNode func(s *xmlScanner) bool
+	handleBodyNode = func(s *xmlScanner) bool {
+		switch string(s.local) {
+		case "p":
+			var para *WordParagraph
+			var sectBreak *docxSectSpec
+			if s.kind == xmlStart {
+				para, sectBreak = p.parseParagraph(s, part, nil)
+			} else {
+				para = p.emptyParagraph(nil)
+			}
+			if sectBreak != nil && len(para.Runs) == 0 && para.ListLabel == "" && para.MathPara == nil && para.LineRule == "exact" && para.LineSpacing <= 1.5 && len(curBlocks) > 0 && curBlocks[len(curBlocks)-1].Kind == "table" {
+				para.sectCarrierEmpty = true
+			}
+			if !para.sectCarrierEmpty {
+				curBlocks = append(curBlocks, WordBlock{Kind: "paragraph", Paragraph: para})
+			}
+			if sectBreak != nil {
+				commitSect(*sectBreak)
+			}
+			return true
+		case "tbl":
+			if s.kind == xmlStart {
+				tbl := p.parseTable(s, part)
+				curBlocks = append(curBlocks, WordBlock{Kind: "table", Table: tbl})
+				return true
+			}
+		case "oMathPara", "oMath":
+			if mp := docxParseWordMath(s); mp != nil {
+				para := p.emptyParagraph(nil)
+				para.MathPara = mp
+				curBlocks = append(curBlocks, WordBlock{Kind: "paragraph", Paragraph: para})
+				return true
+			}
+		case "sectPr":
+			if s.kind == xmlStart {
+				sp := p.parseSectPr(s)
+				finalSect = &sp
+				return true
+			}
+		case "sdt":
+			if s.kind == xmlStart {
+				p.parseSDTBody(s, part, handleBodyNode, &curBlocks, &sections)
+				return true
+			}
+		case "smartTag", "customXml":
+			if s.kind == xmlStart {
+				cDepth := 1
+				for cDepth > 0 && s.next() {
+					switch s.kind {
+					case xmlStart, xmlSelfClose:
+						if cDepth == 1 && handleBodyNode(s) {
+							continue
+						}
+						if s.kind == xmlStart {
+							cDepth++
+						}
+					case xmlEnd:
+						cDepth--
+					}
+				}
+				return true
+			}
+		case "AlternateContent":
+			if s.kind == xmlStart {
+				return docxScanAlternateContent(s, func(bSc *xmlScanner) bool {
+					got := false
+					bDepth := 1
+					for bDepth > 0 && bSc.next() {
+						switch bSc.kind {
+						case xmlStart, xmlSelfClose:
+							if bDepth == 1 && handleBodyNode(bSc) {
+								got = true
+								continue
+							}
+							if bSc.kind == xmlStart {
+								bDepth++
+							}
+						case xmlEnd:
+							bDepth--
+						}
+					}
+					return got
+				})
+			}
+		case "bookmarkStart":
+			id := s.attrValue("id")
+			name := s.attrValue("name")
+			if name != "" && name != "_GoBack" {
+				p.activeBookmarks[id] = name
+				p.bookmarks = append(p.bookmarks, WordBookmark{ID: id, Name: name})
+			}
+		case "bookmarkEnd":
+			delete(p.activeBookmarks, s.attrValue("id"))
+		}
+		return false
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 && handleBodyNode(sc) {
+				continue
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	if len(curBlocks) > 0 || len(sections) == 0 {
+		sp := docxDefaultSectSpec()
+		if finalSect != nil {
+			sp = *finalSect
+		}
+		commitSect(sp)
+	}
+	return sections
+}
+
+// parseSDTPr 解析<w:sdtPr>内容控件属性（含id/tag/alias/type/dateFormat/listItems/checkbox）
+// 入参: sc XML扫描器
+// 返回: *WordSDT 内容控件指针
+func (p *docxParser) parseSDTPr(sc *xmlScanner) *WordSDT {
+	sdt := &WordSDT{Type: "richText"}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			switch string(sc.local) {
+			case "id":
+				if depth == 1 {
+					sdt.ID = sc.attrValue("val")
+				}
+			case "tag":
+				if depth == 1 {
+					sdt.Tag = sc.attrValue("val")
+				}
+			case "alias":
+				if depth == 1 {
+					sdt.Alias = sc.attrValue("val")
+				}
+			case "text":
+				if depth == 1 {
+					sdt.Type = "plainText"
+				}
+			case "richText":
+				if depth == 1 {
+					sdt.Type = "richText"
+				}
+			case "picture":
+				if depth == 1 {
+					sdt.Type = "picture"
+				}
+			case "date":
+				if depth == 1 {
+					sdt.Type = "date"
+				}
+			case "dateFormat":
+				if v := sc.attrValue("val"); v != "" {
+					sdt.DateFormat = v
+				}
+			case "dropDownList":
+				if depth == 1 {
+					sdt.Type = "dropDownList"
+				}
+			case "comboBox":
+				if depth == 1 {
+					sdt.Type = "comboBox"
+				}
+			case "listItem":
+				sdt.ListItems = append(sdt.ListItems, WordSDTListItem{
+					DisplayText: sc.attrValue("displayText"),
+					Value:       sc.attrValue("value"),
+				})
+			case "checkbox":
+				sdt.Type = "checkbox"
+			case "checked":
+				sdt.Type = "checkbox"
+				sdt.Checked = docxParseOnOff(sc)
+			case "docPartGallery":
+				if strings.EqualFold(sc.attrValue("val"), "Table of Contents") {
+					sdt.isTOC = true
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return sdt
+}
+
+// parseSDTBody 解析<w:body>内的<w:sdt>并优先封装为块级WordSDT（若含分节符则透传分节）
+// 入参: sc XML扫描器, part 当前部件路径, onNode 子节点分派回调, curBlocks 当前节块列表指针, sections 已完成文档节切片指针
+func (p *docxParser) parseSDTBody(sc *xmlScanner, part string, onNode func(*xmlScanner) bool, curBlocks *[]WordBlock, sections *[]*WordSection) {
+	var sdt *WordSDT
+	secBefore := len(*sections)
+	blkBefore := len(*curBlocks)
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 && sc.kind == xmlStart {
+				if sc.isLocal("sdtPr") {
+					sdt = p.parseSDTPr(sc)
+					continue
+				}
+				if sc.isLocal("sdtEndPr") {
+					sc.skipElement()
+					continue
+				}
+				if sc.isLocal("sdtContent") {
+					cDepth := 1
+					for cDepth > 0 && sc.next() {
+						switch sc.kind {
+						case xmlStart, xmlSelfClose:
+							if cDepth == 1 && onNode(sc) {
+								continue
+							}
+							if sc.kind == xmlStart {
+								cDepth++
+							}
+						case xmlEnd:
+							cDepth--
+						}
+					}
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	if sdt != nil && len(*sections) == secBefore && len(*curBlocks) > blkBefore && (sdt.Tag != "" || sdt.Alias != "" || sdt.ID != "" || sdt.Type != "richText" || sdt.isTOC) {
+		inner := append([]WordBlock(nil), (*curBlocks)[blkBefore:]...)
+		*curBlocks = (*curBlocks)[:blkBefore]
+		sdt.Blocks = inner
+		*curBlocks = append(*curBlocks, WordBlock{Kind: "sdt", SDT: sdt})
+		p.sdts = append(p.sdts, sdt)
+	}
+	_ = part
+}
+
+// parseBlockStream 解析页眉、页脚、脚注、批注或VML文本框XML根容器内的全部块级内容
+// 入参: data 容器XML字节数据, part 当前部件路径
+// 返回: []WordBlock 块列表
+func (p *docxParser) parseBlockStream(data []byte, part string) []WordBlock {
+	sc := newXMLScanner(data)
+	for sc.next() {
+		if sc.kind == xmlStart {
+			return p.parseContainerBlocks(sc, part, nil)
+		}
+	}
+	return nil
+}
+
+// parseContainerBlocks 解析当前已进入的块容器（hdr/ftr/txbxContent/tc/sdtContent等）全部段落、表格、公式与SDT
+// 入参: sc XML扫描器, part 当前部件路径, tctx 可选表格解析状态指针
+// 返回: []WordBlock 块列表
+func (p *docxParser) parseContainerBlocks(sc *xmlScanner, part string, tctx *docxTableCtx) []WordBlock {
+	var blocks []WordBlock
+	var handleNode func(s *xmlScanner) bool
+	handleNode = func(s *xmlScanner) bool {
+		switch string(s.local) {
+		case "p":
+			if s.kind == xmlStart {
+				para, _ := p.parseParagraph(s, part, tctx)
+				blocks = append(blocks, WordBlock{Kind: "paragraph", Paragraph: para})
+			} else {
+				blocks = append(blocks, WordBlock{Kind: "paragraph", Paragraph: p.emptyParagraph(tctx)})
+			}
+			return true
+		case "tbl":
+			if s.kind == xmlStart {
+				tbl := p.parseTable(s, part)
+				blocks = append(blocks, WordBlock{Kind: "table", Table: tbl})
+				return true
+			}
+		case "oMathPara", "oMath":
+			if mp := docxParseWordMath(s); mp != nil {
+				para := p.emptyParagraph(tctx)
+				para.MathPara = mp
+				blocks = append(blocks, WordBlock{Kind: "paragraph", Paragraph: para})
+				return true
+			}
+		case "sdt":
+			if s.kind == xmlStart {
+				blocks = append(blocks, p.parseSDTBlocks(s, part, tctx)...)
+				return true
+			}
+		case "smartTag", "customXml", "txbxContent":
+			if s.kind == xmlStart {
+				blocks = append(blocks, p.parseContainerBlocks(s, part, tctx)...)
+				return true
+			}
+		case "AlternateContent":
+			if s.kind == xmlStart {
+				return docxScanAlternateContent(s, func(bSc *xmlScanner) bool {
+					before := len(blocks)
+					bDepth := 1
+					for bDepth > 0 && bSc.next() {
+						switch bSc.kind {
+						case xmlStart, xmlSelfClose:
+							if bDepth == 1 && handleNode(bSc) {
+								continue
+							}
+							if bSc.kind == xmlStart {
+								bDepth++
+							}
+						case xmlEnd:
+							bDepth--
+						}
+					}
+					return len(blocks) > before
+				})
+			}
+		case "bookmarkStart":
+			id := s.attrValue("id")
+			name := s.attrValue("name")
+			if name != "" && name != "_GoBack" {
+				p.activeBookmarks[id] = name
+				p.bookmarks = append(p.bookmarks, WordBookmark{ID: id, Name: name})
+			}
+		case "bookmarkEnd":
+			delete(p.activeBookmarks, s.attrValue("id"))
+		}
+		return false
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 && handleNode(sc) {
+				continue
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return blocks
+}
+
+// parseSDTBlocks 解析结构化文档标签<w:sdt>并保留块级WordSDT对象
+// 入参: sc XML扫描器, part 当前部件路径, tctx 可选表格解析状态指针
+// 返回: []WordBlock 块列表
+func (p *docxParser) parseSDTBlocks(sc *xmlScanner, part string, tctx *docxTableCtx) []WordBlock {
+	var sdt *WordSDT
+	var blocks []WordBlock
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 && sc.kind == xmlStart {
+				if sc.isLocal("sdtPr") {
+					sdt = p.parseSDTPr(sc)
+					continue
+				}
+				if sc.isLocal("sdtEndPr") {
+					sc.skipElement()
+					continue
+				}
+				if sc.isLocal("sdtContent") {
+					blocks = append(blocks, p.parseContainerBlocks(sc, part, tctx)...)
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	if sdt != nil && (sdt.Tag != "" || sdt.Alias != "" || sdt.ID != "" || sdt.Type != "richText" || sdt.isTOC) {
+		sdt.Blocks = blocks
+		p.sdts = append(p.sdts, sdt)
+		return []WordBlock{{Kind: "sdt", SDT: sdt}}
+	}
+	return blocks
+}
+
+// emptyParagraph 构造遵循样式继承链的空段落（对应自闭合<w:p/>）
+// 入参: tctx 可选表格解析状态指针
+// 返回: *WordParagraph 空段落指针
+func (p *docxParser) emptyParagraph(tctx *docxTableCtx) *WordParagraph {
+	effP, _, _, _, _, _, _, _ := p.resolveParagraphHierarchy(docxPPr{}, tctx)
+	align := effP.align
+	if align == "" {
+		align = "left"
+	}
+	return &WordParagraph{
+		StyleID:     effP.styleID,
+		Align:       align,
+		SpaceBefore: effP.spaceBefore,
+		SpaceAfter:  effP.spaceAfter,
+		LineSpacing: effP.lineSpacing,
+		LineRule:    effP.lineRule,
+		IndentLeft:  effP.indentLeft,
+		IndentRight: effP.indentRight,
+		FirstLine:   effP.firstLine,
+	}
+}
+
+// resolveTableConds 按ECMA-376规范17.7.6.6优先级收集表格条件样式（支持wholeTable、bandSize与basedOn继承）
+// 入参: tctx 表格解析状态指针
+// 返回: []*docxTblStyleCond 按优先级排序的条件样式切片
+func (p *docxParser) resolveTableConds(tctx *docxTableCtx) []*docxTblStyleCond {
+	if tctx == nil || len(tctx.tblConds) == 0 {
+		return nil
+	}
+	look := tctx.tblPr.look
+	if !tctx.tblPr.hasLook {
+		look = docxTblLook{firstRow: true, firstColumn: true}
+	}
+	var conds []*docxTblStyleCond
+	addCond := func(key string) {
+		if c, ok := tctx.tblConds[key]; ok && c != nil {
+			conds = append(conds, c)
+		}
+	}
+	addCond("wholeTable")
+	isFirstRow := look.firstRow && tctx.rowIdx == 0
+	isLastRow := look.lastRow && tctx.rowCount > 1 && tctx.rowIdx == tctx.rowCount-1
+	isFirstCol := look.firstColumn && tctx.colIdx == 0
+	isLastCol := look.lastColumn && tctx.colCount > 1 && tctx.colIdx == tctx.colCount-1
+	rBand := tctx.rowBandSize
+	if rBand <= 0 {
+		rBand = 1
+	}
+	cBand := tctx.colBandSize
+	if cBand <= 0 {
+		cBand = 1
+	}
+	if !look.noVBand && !isFirstCol && !isLastCol {
+		effCol := tctx.colIdx
+		if look.firstColumn {
+			effCol--
+		}
+		if (effCol/cBand)%2 == 0 {
+			addCond("band1Vert")
+		} else {
+			addCond("band2Vert")
+		}
+	}
+	if !look.noHBand && !isFirstRow && !isLastRow {
+		effRow := tctx.rowIdx
+		if look.firstRow {
+			effRow--
+		}
+		if (effRow/rBand)%2 == 0 {
+			addCond("band1Horz")
+		} else {
+			addCond("band2Horz")
+		}
+	}
+	if isFirstCol {
+		addCond("firstCol")
+	}
+	if isLastCol {
+		addCond("lastCol")
+	}
+	if isFirstRow {
+		addCond("firstRow")
+	}
+	if isLastRow {
+		addCond("lastRow")
+	}
+	if isFirstRow && isFirstCol {
+		addCond("nwCell")
+	}
+	if isFirstRow && isLastCol {
+		addCond("neCell")
+	}
+	if isLastRow && isFirstCol {
+		addCond("swCell")
+	}
+	if isLastRow && isLastCol {
+		addCond("seCell")
+	}
+	return conds
+}
+
+// resolveParagraphHierarchy 按ECMA-376六层样式继承链合成段落与默认Run属性（隔离lvl.rPr绝不污染正文）
+// 入参: directPPr 段落直接属性, tctx 可选表格解析状态指针
+// 返回: docxPPr 合成段落属性, docxRPr 合成默认字符属性, string 列表标签文本, string 列表后缀类型, docxRPr 列表标签独立字符属性, *WordImage 可选图片项目符号指针, int 列表编号标识, int 列表层级索引
+func (p *docxParser) resolveParagraphHierarchy(directPPr docxPPr, tctx *docxTableCtx) (docxPPr, docxRPr, string, string, docxRPr, *WordImage, int, int) {
+	var effP docxPPr
+	var effR docxRPr
+	docxMergePPr(&effP, p.docDefaultPPr)
+	docxMergeRPr(&effR, p.docDefaultRPr)
+	if tctx != nil && tctx.tblStyle != nil {
+		for _, st := range p.resolveStyleChain(tctx.tblStyle.id) {
+			docxMergePPr(&effP, st.pPr)
+			docxMergeRPr(&effR, st.rPr)
+		}
+		for _, cond := range p.resolveTableConds(tctx) {
+			docxMergePPr(&effP, cond.pPr)
+			docxMergeRPr(&effR, cond.rPr)
+		}
+	}
+	styleID := directPPr.styleID
+	if styleID == "" {
+		styleID = p.defaultParaID
+	}
+	inferredHeading := 0
+	for _, st := range p.resolveStyleChain(styleID) {
+		docxMergePPr(&effP, st.pPr)
+		docxMergeRPr(&effR, st.rPr)
+		if lvl := docxInferHeadingLevel(st.id, st.name); lvl > 0 {
+			inferredHeading = lvl
+		}
+	}
+	if !effP.hasOutlineLvl && inferredHeading > 0 {
+		effP.hasOutlineLvl = true
+		effP.outlineLvl = inferredHeading - 1
+	}
+	numID := effP.numID
+	ilvl := effP.ilvl
+	hasNum := effP.hasNum
+	if directPPr.hasNum {
+		hasNum = true
+		numID = directPPr.numID
+		ilvl = directPPr.ilvl
+	}
+	listLabel := ""
+	listSuff := ""
+	var numRPr docxRPr
+	var picBullet *WordImage
+	if hasNum && numID > 0 {
+		lbl, suff, numPPr, lrPr, pb := p.nextListLabel(numID, ilvl)
+		listLabel = lbl
+		listSuff = suff
+		numRPr = lrPr
+		picBullet = pb
+		docxMergePPr(&effP, numPPr)
+	}
+	docxMergePPr(&effP, directPPr)
+	if effP.hasRPr {
+		docxMergeRPr(&effR, effP.rPr)
+	}
+	effP.styleID = directPPr.styleID
+	if effP.styleID == "" {
+		effP.styleID = styleID
+	}
+	return effP, effR, listLabel, listSuff, numRPr, picBullet, numID, ilvl
+}
+
+// resolveRunHierarchy 将字符样式（第5层）与直接格式（第6层）叠加到段落默认Run属性
+// 入参: baseRPr 段落默认字符属性, directRPr 字符直接属性
+// 返回: docxRPr 合成后字符属性
+func (p *docxParser) resolveRunHierarchy(baseRPr, directRPr docxRPr) docxRPr {
+	eff := baseRPr
+	if directRPr.styleID != "" {
+		for _, st := range p.resolveStyleChain(directRPr.styleID) {
+			docxMergeRPr(&eff, st.rPr)
+		}
+	}
+	docxMergeRPr(&eff, directRPr)
+	return eff
+}
+
+// buildWordRuns 根据合成后的docxRPr与文本按脚本拆分为精确中西文混排WordRun列表
+// 入参: rPr 合成字符属性, text 文本内容, linkURI 关联超链接URI
+// 返回: []WordRun 拆分后的文本Run列表
+func (p *docxParser) buildWordRuns(rPr docxRPr, text, linkURI string) []WordRun {
+	fontSize := docxDefaultFontSize
+	if rPr.hasSize && rPr.sizePt > 0 {
+		fontSize = rPr.sizePt
+	}
+	clr := gfxgo.Black
+	hasExpClr := false
+	if rPr.hasColor {
+		clr = rPr.color
+		hasExpClr = true
+	} else if linkURI != "" {
+		if hc, ok := p.theme.Colors["hlink"]; ok {
+			clr = hc
+		} else {
+			clr = rgb8Color(0x05, 0x63, 0xC1)
+		}
+		hasExpClr = true
+	}
+	latin, ea, cs := docxResolveFontSlots(rPr, p.theme)
+	var bdr *SceneStroke
+	if rPr.hasBorder && rPr.border.set && !rPr.border.none {
+		bdr = rPr.border.stroke
+	}
+	makeRun := func(segText, fam string) WordRun {
+		return WordRun{
+			Text:             segText,
+			FontFamily:       fam,
+			FontAscii:        latin,
+			FontEastAsia:     ea,
+			FontCS:           cs,
+			FontSize:         fontSize,
+			Bold:             rPr.bold,
+			Italic:           rPr.italic,
+			Underline:        rPr.underline || (linkURI != "" && !rPr.hasUnderline),
+			UnderlineStyle:   rPr.underlineStyle,
+			UnderlineColor:   rPr.underlineColor,
+			Strikeout:        rPr.strike,
+			DoubleStrike:     rPr.doubleStrike,
+			EmphasisMark:     rPr.emphasisMark,
+			CharSpacing:      rPr.charSpacing,
+			CharScaleX:       rPr.charScaleX,
+			Position:         rPr.position,
+			Caps:             rPr.caps,
+			SmallCaps:        rPr.smallCaps,
+			Hidden:           rPr.hidden,
+			Border:           bdr,
+			Superscript:      rPr.vertAlign == "superscript",
+			Subscript:        rPr.vertAlign == "subscript",
+			Color:            clr,
+			Highlight:        rPr.highlight,
+			Shading:          rPr.shading,
+			LinkURI:          linkURI,
+			RTL:              rPr.rtl,
+			TextFill:         rPr.textFill,
+			TextStroke:       rPr.textStroke,
+			TextEffects:      rPr.textEffects,
+			hasExplicitColor: hasExpClr,
+		}
+	}
+	if text == "" || (latin == ea && latin == cs) || rPr.hint == "eastAsia" || rPr.hint == "cs" {
+		return []WordRun{makeRun(text, docxResolveRunFont(rPr, text, p.theme))}
+	}
+	segs := splitTextByScript(text, latin, ea, cs)
+	if len(segs) <= 1 {
+		fam := latin
+		if len(segs) == 1 && segs[0].Family != "" {
+			fam = segs[0].Family
+		}
+		return []WordRun{makeRun(text, fam)}
+	}
+	out := make([]WordRun, 0, len(segs))
+	for _, seg := range segs {
+		out = append(out, makeRun(seg.Text, seg.Family))
+	}
+	return out
+}
+
+// buildWordRun 构造单个WordRun供列表标签与非文本Run复用
+// 入参: rPr 合成字符属性, text 文本内容, linkURI 关联超链接URI
+// 返回: WordRun 构造后的文本Run
+func (p *docxParser) buildWordRun(rPr docxRPr, text, linkURI string) WordRun {
+	runs := p.buildWordRuns(rPr, text, linkURI)
+	if len(runs) > 0 {
+		return runs[0]
+	}
+	return WordRun{Text: text, LinkURI: linkURI}
+}
+
+// activeFieldLink 返回当前嵌套域栈中离栈顶最近的活跃HYPERLINK链接地址
+// 返回: string 活跃超链接URI
+func (p *docxParser) activeFieldLink() string {
+	for i := len(p.fieldStack) - 1; i >= 0; i-- {
+		if p.fieldStack[i].activeLink != "" {
+			return p.fieldStack[i].activeLink
+		}
+	}
+	return ""
+}
+
+// isFieldSuppressingText 判断当前嵌套域栈是否处于指令采集阶段或需抑止旧缓存结果
+// 返回: bool 是否应抑止文本输出
+func (p *docxParser) isFieldSuppressingText() bool {
+	for i := len(p.fieldStack) - 1; i >= 0; i-- {
+		fr := p.fieldStack[i]
+		if fr.phase == 0 || fr.suppress {
+			return true
+		}
+	}
+	return false
+}
+
+// parseSingleRun 解析单个<w:r>内的样式、域标记、文本、符号、制表符、断行、公式、图元与AlternateContent
+// 入参: runSc XML扫描器, part 当前部件路径, linkURI 外层超链接URI, rawRuns 原始子项收集切片指针
+func (p *docxParser) parseSingleRun(runSc *xmlScanner, part, linkURI string, rawRuns *[]docxRawChild) {
+	var rPr docxRPr
+	effLink := func() string {
+		if linkURI != "" {
+			return linkURI
+		}
+		return p.activeFieldLink()
+	}
+	var handleRunChild func(sc *xmlScanner) bool
+	handleRunChild = func(sc *xmlScanner) bool {
+		switch string(sc.local) {
+		case "rPr":
+			if sc.kind == xmlStart {
+				docxMergeRPr(&rPr, p.parseRPr(sc))
+				return true
+			}
+		case "fldChar":
+			ft := strings.ToLower(sc.attrValue("fldCharType"))
+			switch ft {
+			case "begin":
+				p.fieldStack = append(p.fieldStack, &docxFieldFrame{
+					phase:   0,
+					rPr:     rPr,
+					linkURI: linkURI,
+				})
+			case "separate":
+				if n := len(p.fieldStack); n > 0 {
+					fr := p.fieldStack[n-1]
+					if fr.phase == 0 {
+						fr.phase = 1
+						fr.rawInstr = fr.instr.String()
+						fr.resultStartIdx = len(*rawRuns)
+						parentInInstr := n >= 2 && p.fieldStack[n-2].phase == 0
+						if parentInInstr {
+							txt, _, _, _, _ := p.evalFieldInstruction(fr.rawInstr, "")
+							if txt != "" {
+								p.fieldStack[n-2].instr.WriteString(txt)
+							}
+							fr.suppress = true
+						} else {
+							txt, uri, suppress, fInstr, fFmt := p.evalFieldInstruction(fr.rawInstr, "")
+							if uri != "" {
+								fr.activeLink = uri
+							}
+							if suppress {
+								fr.suppress = true
+								if txt != "" {
+									lk := uri
+									if lk == "" {
+										lk = effLink()
+									}
+									*rawRuns = append(*rawRuns, docxRawChild{rPr: fr.rPr, text: txt, linkURI: lk, fieldInstr: fInstr, fieldFormat: fFmt})
+								}
+							} else if strings.HasPrefix(strings.TrimSpace(fInstr), "=") {
+								fr.pendingFormula = fInstr
+								fr.pendingFmt = fFmt
+							}
+						}
+					}
+				}
+			case "end":
+				if n := len(p.fieldStack); n > 0 {
+					fr := p.fieldStack[n-1]
+					p.fieldStack = p.fieldStack[:n-1]
+					parentInInstr := len(p.fieldStack) > 0 && p.fieldStack[len(p.fieldStack)-1].phase == 0
+					if fr.phase == 0 {
+						raw := fr.instr.String()
+						txt, uri, _, fInstr, fFmt := p.evalFieldInstruction(raw, "")
+						if parentInInstr {
+							if txt != "" {
+								p.fieldStack[len(p.fieldStack)-1].instr.WriteString(txt)
+							}
+						} else if txt != "" || strings.HasPrefix(strings.TrimSpace(fInstr), "=") {
+							lk := uri
+							if lk == "" {
+								lk = effLink()
+							}
+							*rawRuns = append(*rawRuns, docxRawChild{rPr: fr.rPr, text: txt, linkURI: lk, fieldInstr: fInstr, fieldFormat: fFmt})
+						}
+					} else if !fr.suppress && !parentInInstr {
+						if fr.pendingFormula != "" {
+							if fr.hasResultText && fr.resultStartIdx < len(*rawRuns) {
+								(*rawRuns)[fr.resultStartIdx].fieldInstr = fr.pendingFormula
+								(*rawRuns)[fr.resultStartIdx].fieldFormat = fr.pendingFmt
+							} else {
+								*rawRuns = append(*rawRuns, docxRawChild{rPr: fr.rPr, linkURI: effLink(), fieldInstr: fr.pendingFormula, fieldFormat: fr.pendingFmt})
+							}
+						} else if !fr.hasResultText {
+							if txt, uri, _, fInstr, fFmt := p.evalFieldInstruction(fr.rawInstr, ""); txt != "" {
+								lk := uri
+								if lk == "" {
+									lk = effLink()
+								}
+								*rawRuns = append(*rawRuns, docxRawChild{rPr: fr.rPr, text: txt, linkURI: lk, fieldInstr: fInstr, fieldFormat: fFmt})
+							}
+						}
+					}
+				}
+			}
+			if sc.kind == xmlStart {
+				sc.skipElement()
+				return true
+			}
+		case "instrText":
+			txt := ""
+			if sc.kind == xmlStart {
+				txt = sc.readElementText()
+			}
+			if n := len(p.fieldStack); n > 0 && p.fieldStack[n-1].phase == 0 {
+				p.fieldStack[n-1].instr.WriteString(txt)
+			}
+			return sc.kind == xmlStart
+		case "t", "delText":
+			txt := ""
+			if sc.kind == xmlStart {
+				txt = sc.readElementText()
+			}
+			if p.isFieldSuppressingText() {
+				return sc.kind == xmlStart
+			}
+			if n := len(p.fieldStack); n > 0 && txt != "" {
+				p.fieldStack[n-1].hasResultText = true
+			}
+			if txt != "" {
+				var bmNames []string
+				if !sc.isLocal("delText") && len(p.activeBookmarks) > 0 {
+					bmNames = make([]string, 0, len(p.activeBookmarks))
+					for _, bmName := range p.activeBookmarks {
+						sb := p.bookmarkTexts[bmName]
+						if sb == nil {
+							sb = &strings.Builder{}
+							p.bookmarkTexts[bmName] = sb
+						}
+						sb.WriteString(txt)
+						bmNames = append(bmNames, bmName)
+					}
+					sort.Strings(bmNames)
+				}
+				var cids []int
+				if len(p.activeComments) > 0 {
+					cids = append([]int(nil), p.activeComments...)
+				}
+				*rawRuns = append(*rawRuns, docxRawChild{rPr: rPr, text: txt, linkURI: effLink(), bookmarks: bmNames, commentIDs: cids})
+			}
+			return sc.kind == xmlStart
+		case "commentReference":
+			if v, ok := parseIntBytes(attrOrEmpty(sc, "id")); ok {
+				if len(*rawRuns) > 0 {
+					last := &(*rawRuns)[len(*rawRuns)-1]
+					last.commentIDs = docxAppendUniqueInt(last.commentIDs, int(v))
+				}
+			}
+		case "sym":
+			if !p.isFieldSuppressingText() {
+				symFont := sc.attrValue("font")
+				chHex := strings.TrimSpace(sc.attrValue("char"))
+				if code, err := strconv.ParseUint(chHex, 16, 32); err == nil && code > 0 {
+					r := rune(code)
+					if isSymbolFontFamily(symFont) {
+						r = mapSymbolFontRune(symFont, r)
+					}
+					srPr := rPr
+					if symFont != "" && !isSymbolFontFamily(symFont) {
+						srPr.hasFontAscii = true
+						srPr.fontAscii = symFont
+					}
+					*rawRuns = append(*rawRuns, docxRawChild{rPr: srPr, text: string(r), linkURI: effLink()})
+				}
+			}
+		case "pgNum":
+			if !p.isFieldSuppressingText() {
+				*rawRuns = append(*rawRuns, docxRawChild{rPr: rPr, text: docxFieldPageToken, linkURI: effLink(), fieldInstr: "PAGE"})
+			}
+		case "noBreakHyphen":
+			if !p.isFieldSuppressingText() {
+				*rawRuns = append(*rawRuns, docxRawChild{rPr: rPr, text: "\u2011", linkURI: effLink()})
+			}
+		case "softHyphen":
+			if !p.isFieldSuppressingText() {
+				*rawRuns = append(*rawRuns, docxRawChild{rPr: rPr, text: "\u00AD", linkURI: effLink()})
+			}
+		case "tab":
+			if !p.isFieldSuppressingText() {
+				*rawRuns = append(*rawRuns, docxRawChild{rPr: rPr, tab: true, linkURI: effLink()})
+			}
+		case "ptab":
+			if !p.isFieldSuppressingText() {
+				*rawRuns = append(*rawRuns, docxRawChild{
+					rPr:     rPr,
+					linkURI: effLink(),
+					ptab: &WordPosTab{
+						Align:      strings.ToLower(strings.TrimSpace(sc.attrValue("alignment"))),
+						RelativeTo: strings.ToLower(strings.TrimSpace(sc.attrValue("relativeTo"))),
+						Leader:     strings.TrimSpace(sc.attrValue("leader")),
+					},
+				})
+			}
+		case "br":
+			if !p.isFieldSuppressingText() {
+				typ := strings.ToLower(strings.TrimSpace(sc.attrValue("type")))
+				clr := strings.ToLower(strings.TrimSpace(sc.attrValue("clear")))
+				switch typ {
+				case "page":
+					*rawRuns = append(*rawRuns, docxRawChild{rPr: rPr, pageBreak: true})
+				case "column":
+					*rawRuns = append(*rawRuns, docxRawChild{rPr: rPr, colBreak: true})
+				default:
+					*rawRuns = append(*rawRuns, docxRawChild{rPr: rPr, br: true, breakClear: clr})
+				}
+			}
+		case "cr":
+			if !p.isFieldSuppressingText() {
+				*rawRuns = append(*rawRuns, docxRawChild{rPr: rPr, br: true})
+			}
+		case "footnoteReference":
+			if !p.isFieldSuppressingText() {
+				if v, ok := parseIntBytes(attrOrEmpty(sc, "id")); ok && v > 0 {
+					*rawRuns = append(*rawRuns, docxRawChild{rPr: rPr, footnoteID: int(v)})
+				}
+			}
+		case "endnoteReference":
+			if !p.isFieldSuppressingText() {
+				if v, ok := parseIntBytes(attrOrEmpty(sc, "id")); ok && v > 0 {
+					*rawRuns = append(*rawRuns, docxRawChild{rPr: rPr, endnoteID: int(v)})
+				}
+			}
+		case "ruby":
+			if sc.kind == xmlStart {
+				if !p.isFieldSuppressingText() {
+					if rb := p.parseRubyElement(sc, part, effLink()); rb != nil {
+						*rawRuns = append(*rawRuns, docxRawChild{rPr: rPr, ruby: rb, linkURI: effLink()})
+					}
+				} else {
+					sc.skipElement()
+				}
+				return true
+			}
+		case "drawing":
+			if sc.kind == xmlStart {
+				items := p.parseDrawingItems(sc, part)
+				if !p.isFieldSuppressingText() {
+					for _, it := range items {
+						*rawRuns = append(*rawRuns, docxRawChild{
+							rPr:      rPr,
+							img:      it.image,
+							shape:    it.shape,
+							chart:    it.chart,
+							smartArt: it.smartArt,
+							linkURI:  effLink(),
+						})
+					}
+				}
+				return true
+			}
+		case "pict":
+			if sc.kind == xmlStart {
+				vml := p.parsePictElement(sc, part)
+				if vml != nil && !p.isFieldSuppressingText() {
+					*rawRuns = append(*rawRuns, docxRawChild{rPr: rPr, vml: vml, linkURI: effLink()})
+				}
+				return true
+			}
+		case "object":
+			if sc.kind == xmlStart {
+				vml := p.parseObjectElement(sc, part)
+				if vml != nil && !p.isFieldSuppressingText() {
+					*rawRuns = append(*rawRuns, docxRawChild{rPr: rPr, vml: vml, linkURI: effLink()})
+				}
+				return true
+			}
+		case "AlternateContent":
+			if sc.kind == xmlStart {
+				docxScanAlternateContent(sc, func(bSc *xmlScanner) bool {
+					before := len(*rawRuns)
+					bDepth := 1
+					for bDepth > 0 && bSc.next() {
+						switch bSc.kind {
+						case xmlStart, xmlSelfClose:
+							if bDepth == 1 && handleRunChild(bSc) {
+								continue
+							}
+							if bSc.kind == xmlStart {
+								bDepth++
+							}
+						case xmlEnd:
+							bDepth--
+						}
+					}
+					return len(*rawRuns) > before
+				})
+				return true
+			}
+		}
+		return false
+	}
+	rDepth := 1
+	for rDepth > 0 && runSc.next() {
+		switch runSc.kind {
+		case xmlStart, xmlSelfClose:
+			if rDepth == 1 && handleRunChild(runSc) {
+				continue
+			}
+			if runSc.kind == xmlStart {
+				rDepth++
+			}
+		case xmlEnd:
+			rDepth--
+		}
+	}
+}
+
+// parseInlineContainer 递归展开段落级内联容器（p/hyperlink/ins/moveTo/sdt/smartTag/customXml/AlternateContent）
+// 入参: sc XML扫描器, part 当前部件路径, linkURI 外层超链接URI, rawRuns 原始子项收集切片指针, paraBookmarks 段落书签切片指针, mathParaOut 独立公式段落输出二级指针, directPPr 段落直接属性指针, sectOut 分节规格输出二级指针
+func (p *docxParser) parseInlineContainer(sc *xmlScanner, part, linkURI string, rawRuns *[]docxRawChild, paraBookmarks *[]string, mathParaOut **WordMath, directPPr *docxPPr, sectOut **docxSectSpec) {
+	var handleChild func(s *xmlScanner) bool
+	handleChild = func(s *xmlScanner) bool {
+		switch string(s.local) {
+		case "pPr":
+			if directPPr != nil && s.kind == xmlStart {
+				docxMergePPr(directPPr, p.parsePPr(s, sectOut))
+				return true
+			}
+		case "r":
+			if s.kind == xmlStart {
+				p.parseSingleRun(s, part, linkURI, rawRuns)
+				return true
+			}
+		case "hyperlink":
+			if s.kind == xmlStart {
+				uri := linkURI
+				rid := s.attrValue("r:id")
+				if rid == "" {
+					rid = s.attrValue("id")
+				}
+				if rid != "" {
+					if resolved, ok := p.pkg.resolveRel(part, rid); ok {
+						uri = resolved
+					}
+				} else if anchor := s.attrValue("anchor"); anchor != "" {
+					uri = "#" + anchor
+				}
+				p.parseInlineContainer(s, part, uri, rawRuns, paraBookmarks, mathParaOut, nil, nil)
+				return true
+			}
+		case "fldSimple":
+			if s.kind == xmlStart {
+				rawInstr := s.attrValue("instr")
+				var sub []docxRawChild
+				p.parseInlineContainer(s, part, linkURI, &sub, paraBookmarks, mathParaOut, nil, nil)
+				var cached strings.Builder
+				for _, ch := range sub {
+					cached.WriteString(ch.text)
+				}
+				txt, uri, suppress, fInstr, fFmt := p.evalFieldInstruction(rawInstr, cached.String())
+				if suppress {
+					var rPr docxRPr
+					if len(sub) > 0 {
+						rPr = sub[0].rPr
+					}
+					lk := uri
+					if lk == "" {
+						lk = linkURI
+					}
+					if txt != "" {
+						*rawRuns = append(*rawRuns, docxRawChild{rPr: rPr, text: txt, linkURI: lk, fieldInstr: fInstr, fieldFormat: fFmt})
+					}
+				} else {
+					if uri != "" {
+						for i := range sub {
+							if sub[i].linkURI == "" {
+								sub[i].linkURI = uri
+							}
+						}
+					}
+					if strings.HasPrefix(strings.TrimSpace(fInstr), "=") {
+						if len(sub) > 0 {
+							sub[0].fieldInstr = fInstr
+							sub[0].fieldFormat = fFmt
+							*rawRuns = append(*rawRuns, sub[0])
+						} else {
+							*rawRuns = append(*rawRuns, docxRawChild{linkURI: linkURI, fieldInstr: fInstr, fieldFormat: fFmt})
+						}
+					} else {
+						*rawRuns = append(*rawRuns, sub...)
+					}
+				}
+				return true
+			}
+		case "ins":
+			if s.kind == xmlStart {
+				revID, _ := parseIntBytes(attrOrEmpty(s, "id"))
+				rev := &WordRevision{
+					Type:   "ins",
+					ID:     int(revID),
+					Author: s.attrValue("author"),
+					Date:   s.attrValue("date"),
+				}
+				before := len(*rawRuns)
+				p.parseInlineContainer(s, part, linkURI, rawRuns, paraBookmarks, mathParaOut, nil, nil)
+				for i := before; i < len(*rawRuns); i++ {
+					if (*rawRuns)[i].revision == nil {
+						rcp := *rev
+						(*rawRuns)[i].revision = &rcp
+					}
+				}
+				return true
+			}
+		case "del":
+			if s.kind == xmlStart {
+				revID, _ := parseIntBytes(attrOrEmpty(s, "id"))
+				rev := &WordRevision{
+					Type:   "del",
+					ID:     int(revID),
+					Author: s.attrValue("author"),
+					Date:   s.attrValue("date"),
+				}
+				before := len(*rawRuns)
+				p.parseInlineContainer(s, part, linkURI, rawRuns, paraBookmarks, mathParaOut, nil, nil)
+				for i := before; i < len(*rawRuns); i++ {
+					if (*rawRuns)[i].revision == nil {
+						rcp := *rev
+						(*rawRuns)[i].revision = &rcp
+					}
+				}
+				return true
+			}
+		case "moveTo", "smartTag", "customXml":
+			if s.kind == xmlStart {
+				p.parseInlineContainer(s, part, linkURI, rawRuns, paraBookmarks, mathParaOut, nil, nil)
+				return true
+			}
+		case "moveFrom":
+			if s.kind == xmlStart {
+				s.skipElement()
+				return true
+			}
+		case "commentRangeStart":
+			if v, ok := parseIntBytes(attrOrEmpty(s, "id")); ok {
+				p.activeComments = docxAppendUniqueInt(p.activeComments, int(v))
+			}
+		case "commentRangeEnd":
+			if v, ok := parseIntBytes(attrOrEmpty(s, "id")); ok {
+				p.activeComments = docxRemoveInt(p.activeComments, int(v))
+			}
+		case "sdt":
+			if s.kind == xmlStart {
+				p.parseInlineSDT(s, part, linkURI, rawRuns, paraBookmarks, mathParaOut)
+				return true
+			}
+		case "oMathPara":
+			if mp := docxParseWordMath(s); mp != nil {
+				mp.Display = true
+				if mathParaOut != nil {
+					*mathParaOut = mp
+				} else {
+					*rawRuns = append(*rawRuns, docxRawChild{math: mp, linkURI: linkURI})
+				}
+				return true
+			}
+		case "oMath":
+			if m := docxParseWordMath(s); m != nil {
+				m.Display = false
+				*rawRuns = append(*rawRuns, docxRawChild{
+					math:    m,
+					linkURI: linkURI,
+				})
+				return true
+			}
+		case "bookmarkStart":
+			id := s.attrValue("id")
+			name := s.attrValue("name")
+			if name != "" && name != "_GoBack" {
+				p.activeBookmarks[id] = name
+				p.bookmarks = append(p.bookmarks, WordBookmark{ID: id, Name: name})
+				if paraBookmarks != nil {
+					*paraBookmarks = append(*paraBookmarks, name)
+					p.boundBookmarks[name] = true
+				}
+			}
+		case "bookmarkEnd":
+			delete(p.activeBookmarks, s.attrValue("id"))
+		case "AlternateContent":
+			if s.kind == xmlStart {
+				return docxScanAlternateContent(s, func(bSc *xmlScanner) bool {
+					before := len(*rawRuns)
+					hadMP := mathParaOut != nil && *mathParaOut != nil
+					bDepth := 1
+					for bDepth > 0 && bSc.next() {
+						switch bSc.kind {
+						case xmlStart, xmlSelfClose:
+							if bDepth == 1 && handleChild(bSc) {
+								continue
+							}
+							if bSc.kind == xmlStart {
+								bDepth++
+							}
+						case xmlEnd:
+							bDepth--
+						}
+					}
+					return len(*rawRuns) > before || (mathParaOut != nil && !hadMP && *mathParaOut != nil)
+				})
+			}
+		}
+		return false
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 && handleChild(sc) {
+				continue
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+}
+
+// parseInlineSDT 解析段落内<w:sdt>内容控件并保留完整WordSDT元数据与勾选状态
+// 入参: sc XML扫描器, part 当前部件路径, linkURI 外层超链接URI, rawRuns 原始子项收集切片指针, paraBookmarks 段落书签切片指针, mathParaOut 独立公式段落输出二级指针
+func (p *docxParser) parseInlineSDT(sc *xmlScanner, part, linkURI string, rawRuns *[]docxRawChild, paraBookmarks *[]string, mathParaOut **WordMath) {
+	var sdt *WordSDT
+	var sub []docxRawChild
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 && sc.kind == xmlStart {
+				if sc.isLocal("sdtPr") {
+					sdt = p.parseSDTPr(sc)
+					continue
+				}
+				if sc.isLocal("sdtEndPr") {
+					sc.skipElement()
+					continue
+				}
+				if sc.isLocal("sdtContent") {
+					p.parseInlineContainer(sc, part, linkURI, &sub, paraBookmarks, mathParaOut, nil, nil)
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	if sdt != nil && strings.EqualFold(sdt.Type, "checkbox") {
+		sym := "☐"
+		if sdt.Checked {
+			sym = "☑"
+		}
+		hasText := false
+		replaced := false
+		for i := range sub {
+			tr := strings.TrimSpace(sub[i].text)
+			if tr != "" {
+				hasText = true
+				if tr == "☐" || tr == "☑" || tr == "☒" || tr == "\uF0A8" || tr == "\uF0FE" {
+					sub[i].text = sym
+					replaced = true
+				}
+			}
+		}
+		if !hasText && !replaced {
+			sub = append(sub, docxRawChild{text: sym, linkURI: linkURI})
+		}
+	}
+	if sdt != nil && (sdt.Tag != "" || sdt.Alias != "" || sdt.ID != "" || sdt.Type != "richText") {
+		p.sdts = append(p.sdts, sdt)
+		*rawRuns = append(*rawRuns, docxRawChild{sdt: sdt, sdtRaw: sub, linkURI: linkURI})
+		return
+	}
+	*rawRuns = append(*rawRuns, sub...)
+}
+
+// parseParagraph 解析单个<w:p>段落及其全部文本Run、超链接、域、公式、拼音、书签与图文对象
+// 入参: sc XML扫描器, part 当前部件路径, tctx 可选表格解析状态指针
+// 返回: *WordParagraph 解析后的段落指针, *docxSectSpec 可选段内分节规格指针
+func (p *docxParser) parseParagraph(sc *xmlScanner, part string, tctx *docxTableCtx) (*WordParagraph, *docxSectSpec) {
+	var directPPr docxPPr
+	var sectBreak *docxSectSpec
+	var rawRuns []docxRawChild
+	var paraBookmarks []string
+	for _, bmName := range p.activeBookmarks {
+		if !p.boundBookmarks[bmName] {
+			paraBookmarks = append(paraBookmarks, bmName)
+			p.boundBookmarks[bmName] = true
+		}
+	}
+	var mathPara *WordMath
+	p.parseInlineContainer(sc, part, "", &rawRuns, &paraBookmarks, &mathPara, &directPPr, &sectBreak)
+	effP, baseR, listLabel, listSuff, numRPr, picBullet, numID, ilvl := p.resolveParagraphHierarchy(directPPr, tctx)
+	align := effP.align
+	if align == "" {
+		if effP.bidi {
+			align = "right"
+		} else {
+			align = "left"
+		}
+	}
+	baseFontSize := docxDefaultFontSize
+	if baseR.hasSize && baseR.sizePt > 0 {
+		baseFontSize = baseR.sizePt
+	}
+	spaceBefore := effP.spaceBefore
+	if effP.hasSpaceBeforeLines && !effP.hasSpaceBefore {
+		spaceBefore = effP.spaceBeforeLines * baseFontSize * 1.3
+	} else if effP.beforeAutoSpacing && !effP.hasSpaceBefore {
+		spaceBefore = 5.0
+	}
+	spaceAfter := effP.spaceAfter
+	if effP.hasSpaceAfterLines && !effP.hasSpaceAfter {
+		spaceAfter = effP.spaceAfterLines * baseFontSize * 1.3
+	} else if effP.afterAutoSpacing && !effP.hasSpaceAfter {
+		spaceAfter = 5.0
+	}
+	indentLeft := effP.indentLeft
+	if effP.hasIndentLeftChars && !effP.hasIndentLeft {
+		indentLeft = effP.indentLeftChars * baseFontSize
+	}
+	indentRight := effP.indentRight
+	if effP.hasIndentRightChars && !effP.hasIndentRight {
+		indentRight = effP.indentRightChars * baseFontSize
+	}
+	firstLine := effP.firstLine
+	if effP.hasFirstLineChars && (!effP.hasFirstLine || effP.firstLine == 0) {
+		firstLine = effP.firstLineChars * baseFontSize
+	}
+	outlineLvl := 0
+	if effP.hasOutlineLvl && effP.outlineLvl >= 0 && effP.outlineLvl < 9 {
+		outlineLvl = effP.outlineLvl + 1
+	}
+	var borders [4]*SceneStroke
+	var borderStyles [4]string
+	var expBorders [4]bool
+	for i := 0; i < 4; i++ {
+		if effP.borders[i].set {
+			expBorders[i] = true
+			if !effP.borders[i].none {
+				borders[i] = effP.borders[i].stroke
+				borderStyles[i] = effP.borders[i].style
+			}
+		}
+	}
+	var widowPtr, snapPtr, kinsokuPtr, autoDEPtr, autoDNPtr, hangPtr *bool
+	if effP.hasWidowControl {
+		v := effP.widowControl
+		widowPtr = &v
+	}
+	if effP.hasSnapToGrid {
+		v := effP.snapToGrid
+		snapPtr = &v
+	}
+	if effP.hasKinsoku {
+		v := effP.kinsoku
+		kinsokuPtr = &v
+	}
+	if effP.hasAutoSpaceDE {
+		v := effP.autoSpaceDE
+		autoDEPtr = &v
+	}
+	if effP.hasAutoSpaceDN {
+		v := effP.autoSpaceDN
+		autoDNPtr = &v
+	}
+	if effP.hasOverflowPunct {
+		v := effP.overflowPunct
+		hangPtr = &v
+	}
+	var paraCommentIDs []int
+	for _, cid := range p.activeComments {
+		paraCommentIDs = docxAppendUniqueInt(paraCommentIDs, cid)
+	}
+	for _, rc := range rawRuns {
+		for _, cid := range rc.commentIDs {
+			paraCommentIDs = docxAppendUniqueInt(paraCommentIDs, cid)
+		}
+	}
+	var lblRun *WordRun
+	if listLabel != "" {
+		effNumR := p.resolveRunHierarchy(baseR, numRPr)
+		lr := p.buildWordRun(effNumR, listLabel, "")
+		lblRun = &lr
+	}
+	para := &WordParagraph{
+		StyleID:             effP.styleID,
+		OutlineLevel:        outlineLvl,
+		Align:               align,
+		SpaceBefore:         spaceBefore,
+		SpaceAfter:          spaceAfter,
+		LineSpacing:         effP.lineSpacing,
+		LineRule:            effP.lineRule,
+		IndentLeft:          indentLeft,
+		IndentRight:         indentRight,
+		FirstLine:           firstLine,
+		KeepNext:            effP.keepNext,
+		KeepLines:           effP.keepLines,
+		PageBreakBefore:     effP.pageBreakBefore,
+		ListLabel:           listLabel,
+		ListSuffix:          listSuff,
+		ListLabelRun:        lblRun,
+		ListBulletImage:     picBullet,
+		ListID:              numID,
+		ListLevel:           ilvl,
+		Shading:             effP.shading,
+		Borders:             borders,
+		BorderStyles:        borderStyles,
+		ExplicitBorders:     expBorders,
+		ExplicitSpaceBefore: directPPr.hasSpaceBefore,
+		ExplicitSpaceAfter:  directPPr.hasSpaceAfter,
+		ExplicitAlign:       directPPr.hasAlign,
+		ContextualSpacing:   effP.contextualSpacing,
+		WidowControl:        widowPtr,
+		SnapToGrid:          snapPtr,
+		Bidi:                effP.bidi,
+		Kinsoku:             kinsokuPtr,
+		AutoSpaceDE:         autoDEPtr,
+		AutoSpaceDN:         autoDNPtr,
+		HangingPunct:        hangPtr,
+		Tabs:                effP.tabs,
+		DropCap:             effP.dropCap,
+		Bookmarks:           paraBookmarks,
+		CommentIDs:          paraCommentIDs,
+		MathPara:            mathPara,
+		Runs:                make([]WordRun, 0, len(rawRuns)),
+	}
+	var convertRawRuns func(list []docxRawChild) []WordRun
+	convertRawRuns = func(list []docxRawChild) []WordRun {
+		out := make([]WordRun, 0, len(list))
+		for _, rc := range list {
+			effR := p.resolveRunHierarchy(baseR, rc.rPr)
+			if rc.sdt != nil {
+				rc.sdt.Runs = convertRawRuns(rc.sdtRaw)
+				out = append(out, WordRun{SDT: rc.sdt})
+				continue
+			}
+			if rc.ruby != nil {
+				rb := rc.ruby
+				for _, br := range rb.baseRaw {
+					rb.Base = append(rb.Base, p.buildWordRuns(p.resolveRunHierarchy(baseR, br.rPr), br.text, br.linkURI)...)
+				}
+				for _, rr := range rb.rtRaw {
+					rtRuns := p.buildWordRuns(p.resolveRunHierarchy(baseR, rr.rPr), rr.text, rr.linkURI)
+					for i := range rtRuns {
+						if rb.FontSize > 0 {
+							rtRuns[i].FontSize = rb.FontSize
+						}
+					}
+					rb.RT = append(rb.RT, rtRuns...)
+				}
+				wr := p.buildWordRun(effR, "", rc.linkURI)
+				wr.Ruby = rb
+				wr.CommentIDs = rc.commentIDs
+				wr.Revision = rc.revision
+				out = append(out, wr)
+				continue
+			}
+			if rc.text != "" && !rc.tab && rc.ptab == nil && !rc.br && !rc.pageBreak && !rc.colBreak && rc.img == nil && rc.shape == nil && rc.math == nil && rc.chart == nil && rc.smartArt == nil && rc.vml == nil && rc.footnoteID == 0 && rc.endnoteID == 0 {
+				splitRuns := p.buildWordRuns(effR, rc.text, rc.linkURI)
+				for i := range splitRuns {
+					splitRuns[i].FieldInstr = rc.fieldInstr
+					splitRuns[i].FieldFormat = rc.fieldFormat
+					splitRuns[i].CommentIDs = rc.commentIDs
+					splitRuns[i].BookmarkNames = append([]string(nil), rc.bookmarks...)
+					if rc.revision != nil {
+						rcp := *rc.revision
+						splitRuns[i].Revision = &rcp
+					}
+				}
+				out = append(out, splitRuns...)
+				continue
+			}
+			wr := p.buildWordRun(effR, rc.text, rc.linkURI)
+			wr.Tab = rc.tab
+			wr.PTab = rc.ptab
+			wr.Break = rc.br
+			wr.BreakClear = rc.breakClear
+			wr.PageBreak = rc.pageBreak
+			wr.ColumnBreak = rc.colBreak
+			wr.Image = rc.img
+			wr.Shape = rc.shape
+			wr.Math = rc.math
+			wr.Chart = rc.chart
+			wr.SmartArt = rc.smartArt
+			wr.VML = rc.vml
+			wr.FootnoteID = rc.footnoteID
+			wr.EndnoteID = rc.endnoteID
+			wr.FieldInstr = rc.fieldInstr
+			wr.FieldFormat = rc.fieldFormat
+			wr.BookmarkNames = rc.bookmarks
+			wr.CommentIDs = rc.commentIDs
+			if rc.revision != nil {
+				rcp := *rc.revision
+				wr.Revision = &rcp
+			}
+			out = append(out, wr)
+		}
+		return out
+	}
+	para.Runs = convertRawRuns(rawRuns)
+	return para, sectBreak
+}
+
+// parseTable 两趟解析<w:tbl>网格、条件样式、共享边框冲突仲裁、垂直合并跨度与表格公式
+// 入参: sc XML扫描器, part 当前部件路径
+// 返回: *WordTable 解析后的表格指针
+func (p *docxParser) parseTable(sc *xmlScanner, part string) *WordTable {
+	var directTblPr docxTblPr
+	var gridCols []float64
+	var rawRows []docxRawTableRowTemp
+	var scanTblRows func(s *xmlScanner)
+	scanTblRows = func(s *xmlScanner) {
+		depth := 1
+		for depth > 0 && s.next() {
+			switch s.kind {
+			case xmlStart, xmlSelfClose:
+				if depth == 1 && s.kind == xmlStart {
+					switch string(s.local) {
+					case "tblPr":
+						directTblPr = p.parseTblPr(s)
+						continue
+					case "tblGrid":
+						gDepth := 1
+						for gDepth > 0 && s.next() {
+							switch s.kind {
+							case xmlStart, xmlSelfClose:
+								if gDepth == 1 && s.isLocal("gridCol") {
+									if v, ok := parseFloatBytes(attrOrEmpty(s, "w")); ok && v > 0 {
+										gridCols = append(gridCols, twipsToPt(v))
+									}
+								}
+								if s.kind == xmlStart {
+									gDepth++
+								}
+							case xmlEnd:
+								gDepth--
+							}
+						}
+						continue
+					case "tr":
+						rawRows = append(rawRows, p.captureTableRowRaw(s))
+						continue
+					case "sdt":
+						sDepth := 1
+						for sDepth > 0 && s.next() {
+							switch s.kind {
+							case xmlStart, xmlSelfClose:
+								if sDepth == 1 && s.kind == xmlStart {
+									if s.isLocal("sdtPr") || s.isLocal("sdtEndPr") {
+										s.skipElement()
+										continue
+									}
+									if s.isLocal("sdtContent") {
+										scanTblRows(s)
+										continue
+									}
+								}
+								if s.kind == xmlStart {
+									sDepth++
+								}
+							case xmlEnd:
+								sDepth--
+							}
+						}
+						continue
+					}
+				}
+				if s.kind == xmlStart {
+					depth++
+				}
+			case xmlEnd:
+				depth--
+			}
+		}
+	}
+	scanTblRows(sc)
+	var effTblPr docxTblPr
+	var tblStyle *docxStyle
+	var tblConds map[string]*docxTblStyleCond
+	sid := directTblPr.styleID
+	if sid == "" {
+		sid = p.defaultTableID
+	}
+	if sid != "" {
+		tblStyle = p.styles[sid]
+		for _, st := range p.resolveStyleChain(sid) {
+			docxMergeTblPr(&effTblPr, st.tblPr)
+		}
+		tblConds = p.collectTableStyleConds(sid)
+		if whole, ok := tblConds["wholeTable"]; ok && whole != nil {
+			docxMergeTblPr(&effTblPr, whole.tblPr)
+		}
+	}
+	docxMergeTblPr(&effTblPr, directTblPr)
+	numCols := len(gridCols)
+	for _, rr := range rawRows {
+		rowCols := rr.gridBefore + rr.gridAfter
+		for _, c := range rr.cells {
+			span := max(c.gridSpan, 1)
+			rowCols += span
+		}
+		if rowCols > numCols {
+			numCols = rowCols
+		}
+	}
+	var tblBorders [6]*SceneStroke
+	var tblBorderStyles [6]string
+	var tblExpBorders [6]bool
+	for i := 0; i < 6; i++ {
+		if effTblPr.borders[i].set {
+			tblExpBorders[i] = true
+			if !effTblPr.borders[i].none {
+				tblBorders[i] = effTblPr.borders[i].stroke
+				tblBorderStyles[i] = effTblPr.borders[i].style
+			}
+		}
+	}
+	defPad := [4]float64{docxDefaultCellPadTB, docxDefaultCellPadLR, docxDefaultCellPadTB, docxDefaultCellPadLR}
+	var hasDefPad [4]bool
+	for i := 0; i < 4; i++ {
+		if effTblPr.hasCellMar[i] {
+			defPad[i] = effTblPr.cellMar[i]
+			hasDefPad[i] = true
+		}
+	}
+	align := effTblPr.align
+	if align == "" {
+		align = "left"
+	}
+	rowBandSize := effTblPr.rowBandSize
+	if rowBandSize <= 0 {
+		rowBandSize = 1
+	}
+	colBandSize := effTblPr.colBandSize
+	if colBandSize <= 0 {
+		colBandSize = 1
+	}
+	tbl := &WordTable{
+		ColWidths:         gridCols,
+		Align:             align,
+		Indent:            effTblPr.indent,
+		Rows:              make([]WordTableRow, len(rawRows)),
+		Borders:           tblBorders,
+		ExplicitBorders:   tblExpBorders,
+		BorderStyles:      tblBorderStyles,
+		Width:             effTblPr.width,
+		WidthType:         effTblPr.widthType,
+		LayoutFixed:       effTblPr.layoutFixed,
+		HasLayout:         effTblPr.hasLayoutFixed,
+		CellSpacing:       effTblPr.cellSpacing,
+		DefaultPadding:    defPad,
+		HasDefaultPadding: hasDefPad,
+		Floating:          effTblPr.floating,
+		Shading:           effTblPr.shading,
+		StyleID:           sid,
+	}
+	rowCount := len(rawRows)
+	for ri, rr := range rawRows {
+		wRow := WordTableRow{
+			Height:      rr.height,
+			ExactHeight: rr.exactHeight,
+			CantSplit:   rr.cantSplit,
+			IsHeader:    rr.isHeader,
+			GridBefore:  rr.gridBefore,
+			GridAfter:   rr.gridAfter,
+			WidthBefore: rr.widthBefore,
+			WidthAfter:  rr.widthAfter,
+			Cells:       make([]WordTableCell, 0, len(rr.cells)),
+		}
+		colCursor := rr.gridBefore
+		for _, rc := range rr.cells {
+			tctx := &docxTableCtx{
+				tblStyle:    tblStyle,
+				tblConds:    tblConds,
+				tblPr:       effTblPr,
+				rowIdx:      ri,
+				rowCount:    rowCount,
+				colIdx:      colCursor,
+				colCount:    numCols,
+				rowBandSize: rowBandSize,
+				colBandSize: colBandSize,
+			}
+			parsedCell := p.parseCapturedTableCell(rc.rawXML, part, tctx)
+			span := 1
+			if parsedCell.tcPr.hasSpan && parsedCell.tcPr.gridSpan > 1 {
+				span = parsedCell.tcPr.gridSpan
+			}
+			var effTc docxTcPr
+			if tblStyle != nil {
+				for _, st := range p.resolveStyleChain(tblStyle.id) {
+					docxMergeTcPr(&effTc, st.tcPr)
+				}
+				for _, cond := range p.resolveTableConds(tctx) {
+					docxMergeTcPr(&effTc, cond.tcPr)
+				}
+			}
+			docxMergeTcPr(&effTc, parsedCell.tcPr)
+			pad := defPad
+			hasPad := hasDefPad
+			for i := 0; i < 4; i++ {
+				if effTc.hasMar[i] {
+					pad[i] = effTc.mar[i]
+					hasPad[i] = true
+				}
+			}
+			var cBorders [4]*SceneStroke
+			var cStyles [4]string
+			var cExpBorders [4]bool
+			var cSpecs [4]docxBorderSpec
+			for side := 0; side < 4; side++ {
+				if effTc.borders[side].set {
+					cExpBorders[side] = true
+					cSpecs[side] = effTc.borders[side]
+					if !effTc.borders[side].none {
+						cBorders[side] = effTc.borders[side].stroke
+						cStyles[side] = effTc.borders[side].style
+					}
+					continue
+				}
+				var inherited docxBorderSpec
+				switch side {
+				case 0:
+					if ri == 0 {
+						inherited = effTblPr.borders[0]
+					} else {
+						inherited = effTblPr.borders[4]
+					}
+				case 1:
+					if colCursor+span >= numCols {
+						inherited = effTblPr.borders[1]
+					} else {
+						inherited = effTblPr.borders[5]
+					}
+				case 2:
+					if ri == rowCount-1 {
+						inherited = effTblPr.borders[2]
+					} else {
+						inherited = effTblPr.borders[4]
+					}
+				case 3:
+					if colCursor == 0 {
+						inherited = effTblPr.borders[3]
+					} else {
+						inherited = effTblPr.borders[5]
+					}
+				}
+				cSpecs[side] = inherited
+				if inherited.set && !inherited.none {
+					cBorders[side] = inherited.stroke
+					cStyles[side] = inherited.style
+				}
+			}
+			var diagTL, diagTR *SceneStroke
+			if effTc.diagTL2BR.set && !effTc.diagTL2BR.none {
+				diagTL = effTc.diagTL2BR.stroke
+			}
+			if effTc.diagTR2BL.set && !effTc.diagTR2BL.none {
+				diagTR = effTc.diagTR2BL.stroke
+			}
+			shd := effTc.shading
+			if shd == nil && effTblPr.hasShading {
+				shd = effTblPr.shading
+			}
+			vAlign := effTc.vAlign
+			if vAlign == "" {
+				vAlign = "top"
+			}
+			w := 0.0
+			wPct := 0.0
+			if effTc.hasWidth {
+				if effTc.widthType == "pct" {
+					wPct = effTc.width
+				} else if effTc.widthType == "dxa" {
+					w = effTc.width
+				}
+			}
+			vCont := effTc.hasVMerge && effTc.vMerge == "continue"
+			wRow.Cells = append(wRow.Cells, WordTableCell{
+				Width:           w,
+				WidthPct:        wPct,
+				ColSpan:         span,
+				RowSpan:         1,
+				VMergeContinue:  vCont,
+				VAlign:          vAlign,
+				Shading:         shd,
+				Borders:         cBorders,
+				BorderStyles:    cStyles,
+				ExplicitBorders: cExpBorders,
+				Padding:         pad,
+				HasPadding:      hasPad,
+				DiagTL2BR:       diagTL,
+				DiagTR2BL:       diagTR,
+				TextDirection:   effTc.textDirection,
+				NoWrap:          effTc.noWrap,
+				Blocks:          parsedCell.blocks,
+				borderSpecs:     cSpecs,
+			})
+			colCursor += span
+		}
+		tbl.Rows[ri] = wRow
+	}
+	docxComputeTableRowSpans(tbl)
+	docxResolveTableSharedBorders(tbl)
+	p.resolveTableFormulas(tbl)
+	return tbl
+}
+
+// captureTableRowRaw 在表格第一趟扫描中捕获单行trPr与全部单元格原始XML（支持<w:tr>内<w:sdt>包裹<w:tc>）
+// 入参: sc XML扫描器
+// 返回: docxRawTableRowTemp 捕获的原始表格行临时结构
+func (p *docxParser) captureTableRowRaw(sc *xmlScanner) docxRawTableRowTemp {
+	var row docxRawTableRowTemp
+	var scanCells func(s *xmlScanner)
+	scanCells = func(s *xmlScanner) {
+		depth := 1
+		for depth > 0 && s.next() {
+			switch s.kind {
+			case xmlStart, xmlSelfClose:
+				if depth == 1 && s.kind == xmlStart {
+					switch string(s.local) {
+					case "trPr":
+						p.parseTrPr(s, &row)
+						continue
+					case "tc":
+						raw := s.captureElementXML()
+						span := 1
+						probe := newXMLScanner(raw)
+						for probe.next() {
+							if (probe.kind == xmlStart || probe.kind == xmlSelfClose) && probe.isLocal("gridSpan") {
+								if v, ok := parseIntBytes(attrOrEmpty(probe, "val")); ok && v > 0 {
+									span = int(v)
+								}
+								break
+							}
+							if probe.kind == xmlEnd && probe.isLocal("tcPr") {
+								break
+							}
+						}
+						row.cells = append(row.cells, docxRawTableCellTemp{rawXML: raw, gridSpan: span})
+						continue
+					case "sdt":
+						sDepth := 1
+						for sDepth > 0 && s.next() {
+							switch s.kind {
+							case xmlStart, xmlSelfClose:
+								if sDepth == 1 && s.kind == xmlStart {
+									if s.isLocal("sdtPr") || s.isLocal("sdtEndPr") {
+										s.skipElement()
+										continue
+									}
+									if s.isLocal("sdtContent") {
+										scanCells(s)
+										continue
+									}
+								}
+								if s.kind == xmlStart {
+									sDepth++
+								}
+							case xmlEnd:
+								sDepth--
+							}
+						}
+						continue
+					}
+				}
+				if s.kind == xmlStart {
+					depth++
+				}
+			case xmlEnd:
+				depth--
+			}
+		}
+	}
+	scanCells(sc)
+	return row
+}
+
+// parseTrPr 解析<w:trPr>行高、禁止跨页拆分、重复表头与gridBefore/gridAfter属性
+// 入参: sc XML扫描器, row 目标原始表格行指针
+func (p *docxParser) parseTrPr(sc *xmlScanner, row *docxRawTableRowTemp) {
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "trHeight":
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "val")); ok && v > 0 {
+						row.height = twipsToPt(v)
+					}
+					if strings.EqualFold(sc.attrValue("hRule"), "exact") {
+						row.exactHeight = true
+					}
+				case "cantSplit":
+					row.cantSplit = docxParseOnOff(sc)
+				case "tblHeader":
+					row.isHeader = docxParseOnOff(sc)
+				case "gridBefore":
+					if v, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok && v > 0 {
+						row.gridBefore = int(v)
+					}
+				case "gridAfter":
+					if v, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok && v > 0 {
+						row.gridAfter = int(v)
+					}
+				case "wBefore":
+					if w, typ, ok := docxParseTblW(sc); ok && typ == "dxa" {
+						row.widthBefore = w
+					}
+				case "wAfter":
+					if w, typ, ok := docxParseTblW(sc); ok && typ == "dxa" {
+						row.widthAfter = w
+					}
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+}
+
+// parseCapturedTableCell 在表格第二趟中按完整行列环境解析单个<w:tc>原始XML
+// 入参: rawXML 单元格原始XML字节, part 当前部件路径, tctx 表格解析状态指针
+// 返回: docxRawTableCellTemp 解析后的单元格临时结构
+func (p *docxParser) parseCapturedTableCell(rawXML []byte, part string, tctx *docxTableCtx) docxRawTableCellTemp {
+	var res docxRawTableCellTemp
+	if len(rawXML) == 0 {
+		return res
+	}
+	sc := newXMLScanner(rawXML)
+	for sc.next() {
+		if sc.kind == xmlStart && sc.isLocal("tc") {
+			break
+		}
+	}
+	if sc.kind != xmlStart {
+		return res
+	}
+	var handleCellNode func(s *xmlScanner) bool
+	handleCellNode = func(s *xmlScanner) bool {
+		switch string(s.local) {
+		case "tcPr":
+			if s.kind == xmlStart {
+				res.tcPr = p.parseTcPr(s)
+				return true
+			}
+		case "p":
+			if s.kind == xmlStart {
+				para, _ := p.parseParagraph(s, part, tctx)
+				res.blocks = append(res.blocks, WordBlock{Kind: "paragraph", Paragraph: para})
+			} else {
+				res.blocks = append(res.blocks, WordBlock{Kind: "paragraph", Paragraph: p.emptyParagraph(tctx)})
+			}
+			return true
+		case "tbl":
+			if s.kind == xmlStart {
+				subTbl := p.parseTable(s, part)
+				res.blocks = append(res.blocks, WordBlock{Kind: "table", Table: subTbl})
+				return true
+			}
+		case "oMathPara", "oMath":
+			if node := parseOMMLMath(s); node != nil {
+				para := p.emptyParagraph(tctx)
+				para.MathPara = &WordMath{PlainText: ommlExtractPlainText(node), Display: node.Kind == ommlKindMathPara, Align: node.JC, node: node}
+				res.blocks = append(res.blocks, WordBlock{Kind: "paragraph", Paragraph: para})
+				return true
+			}
+		case "sdt":
+			if s.kind == xmlStart {
+				res.blocks = append(res.blocks, p.parseSDTBlocks(s, part, tctx)...)
+				return true
+			}
+		case "AlternateContent":
+			if s.kind == xmlStart {
+				return docxScanAlternateContent(s, func(bSc *xmlScanner) bool {
+					before := len(res.blocks)
+					bDepth := 1
+					for bDepth > 0 && bSc.next() {
+						switch bSc.kind {
+						case xmlStart, xmlSelfClose:
+							if bDepth == 1 && handleCellNode(bSc) {
+								continue
+							}
+							if bSc.kind == xmlStart {
+								bDepth++
+							}
+						case xmlEnd:
+							bDepth--
+						}
+					}
+					return len(res.blocks) > before
+				})
+			}
+		}
+		return false
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 && handleCellNode(sc) {
+				continue
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return res
+}
+
+// run 执行整份WordDocument的多栏分节流式分页、脚注尾注、页眉页脚、垂直对齐、书签回填与场景组装
+// 入参: ctx 取消Context
+// 返回: []*PageScene 分页场景切片, []OutlineItem 大纲目录树, error 错误信息
+func (e *docxLayoutEngine) run(ctx context.Context) ([]*PageScene, []OutlineItem, error) {
+	for i := range e.doc.Footnotes {
+		fn := &e.doc.Footnotes[i]
+		if fn.ID > 0 {
+			e.footnoteByID[fn.ID] = fn
+		}
+	}
+	for i := range e.doc.Endnotes {
+		en := &e.doc.Endnotes[i]
+		if en.ID > 0 {
+			e.endnoteByID[en.ID] = en
+		}
+	}
+	sections := make([]*WordSection, 0, len(e.doc.Sections))
+	for _, sec := range e.doc.Sections {
+		if sec != nil {
+			sections = append(sections, sec)
+		}
+	}
+	if len(sections) == 0 {
+		def := docxDefaultSection()
+		sections = []*WordSection{&def}
+	}
+	e.sections = sections
+	for si, sec := range sections {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		sType := strings.ToLower(strings.TrimSpace(sec.SectionType))
+		if si == 0 || e.curPage == nil {
+			e.startPage(si, sec)
+		} else if sType == "continuous" {
+			e.startContinuousSection(ctx, si, sec)
+		} else {
+			e.finishColumnRegion(e.curPage)
+			prev := e.curPage
+			nextDisp := prev.dispPageNum + 1
+			if sType == "oddpage" && nextDisp%2 == 0 {
+				e.startBlankPadPage(prev.secIdx, prev.sec)
+			} else if sType == "evenpage" && nextDisp%2 == 1 {
+				e.startBlankPadPage(prev.secIdx, prev.sec)
+			}
+			e.startPage(si, sec)
+		}
+		e.layoutSectionBlocks(ctx, sec)
+	}
+	e.renderEndnotesSection(ctx)
+	if len(e.pages) == 0 {
+		def := docxDefaultSection()
+		e.startPage(0, &def)
+	}
+	for _, pb := range e.pages {
+		e.finishColumnRegion(pb)
+		e.applySectionVerticalAlign(pb)
+	}
+	for i := range e.doc.Bookmarks {
+		if loc, ok := e.lookupBookmark(e.doc.Bookmarks[i].Name); ok {
+			e.doc.Bookmarks[i].Page = loc.page
+			e.doc.Bookmarks[i].Top = loc.top
+		}
+	}
+	secPageCounts := make(map[int]int)
+	for _, pb := range e.pages {
+		if !pb.isBlankPad {
+			secPageCounts[pb.secIdx]++
+		}
+	}
+	totalPages := len(e.pages)
+	scenes := make([]*PageScene, totalPages)
+	for i, pb := range e.pages {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		secPages := secPageCounts[pb.secIdx]
+		bgClr := e.renderPageBackgroundAndBorders(pb, i+1)
+		e.renderColumnSeparators(pb)
+		e.renderFootnotesForPage(pb)
+		e.renderHeaderFooter(pb, i+1, totalPages, secPages)
+		e.resolvePageFieldsAndLinks(pb, i+1, totalPages, secPages)
+		bgFloats := sortZElements(pb.bgZFloats)
+		fgFloats := sortZElements(pb.fgZFloats)
+		elems := make([]SceneElement, 0, len(pb.bgElements)+len(bgFloats)+len(pb.hfElements)+len(pb.bodyElements)+len(pb.fgElements)+len(fgFloats))
+		elems = append(elems, pb.bgElements...)
+		elems = append(elems, bgFloats...)
+		elems = append(elems, pb.hfElements...)
+		elems = append(elems, pb.bodyElements...)
+		elems = append(elems, pb.fgElements...)
+		elems = append(elems, fgFloats...)
+		scenes[i] = &PageScene{
+			Index:      i,
+			Width:      pb.width,
+			Height:     pb.height,
+			Background: bgClr,
+			Elements:   elems,
+			Links:      pb.links,
+			Tables:     pb.tables,
+		}
+	}
+	return scenes, docxBuildOutlineTree(e.outlineMarks), nil
+}
+
+// resolveEffectiveHF 按首页不同、奇偶页不同与linkToPrevious节间继承链解析单页生效页眉与页脚
+// 入参: secIdx 当前节索引, sec 当前文档节指针, pageInSec 节内页索引, dispPage 显示页码
+// 返回: *WordHeaderFooter 生效页眉指针, *WordHeaderFooter 生效页脚指针
+func (e *docxLayoutEngine) resolveEffectiveHF(secIdx int, sec *WordSection, pageInSec, dispPage int) (*WordHeaderFooter, *WordHeaderFooter) {
+	if sec == nil {
+		return nil, nil
+	}
+	pick := func(getter func(*WordSection) *WordHeaderFooter) *WordHeaderFooter {
+		if v := getter(sec); v != nil {
+			return v
+		}
+		for i := secIdx - 1; i >= 0 && i < len(e.sections); i-- {
+			if e.sections[i] != nil {
+				if v := getter(e.sections[i]); v != nil {
+					return v
+				}
+			}
+		}
+		return nil
+	}
+	if sec.DifferentFirst && pageInSec == 0 {
+		hdr := pick(func(s *WordSection) *WordHeaderFooter { return s.FirstHeader })
+		ftr := pick(func(s *WordSection) *WordHeaderFooter { return s.FirstFooter })
+		return hdr, ftr
+	}
+	if sec.DifferentOddEven && dispPage%2 == 0 {
+		hdr := pick(func(s *WordSection) *WordHeaderFooter { return s.EvenHeader })
+		ftr := pick(func(s *WordSection) *WordHeaderFooter { return s.EvenFooter })
+		return hdr, ftr
+	}
+	hdr := pick(func(s *WordSection) *WordHeaderFooter { return s.Header })
+	ftr := pick(func(s *WordSection) *WordHeaderFooter { return s.Footer })
+	return hdr, ftr
+}
+
+// measureHeaderFooterHeights 在正文进入单页前前置测量页眉与页脚实际高度并动态挤压正文区上下边界
+// 入参: pb 页面构建器指针
+func (e *docxLayoutEngine) measureHeaderFooterHeights(pb *docxPageBuilder) {
+	if pb == nil || pb.isBlankPad {
+		return
+	}
+	sec := pb.hfSec
+	if sec == nil {
+		sec = pb.sec
+	}
+	if sec == nil {
+		return
+	}
+	dispPage := e.displayPageNumber(pb, pb.index+1)
+	hdr, ftr := e.resolveEffectiveHF(pb.hfSecIdx, sec, pb.pageInSec, dispPage)
+	if (hdr == nil || len(hdr.Blocks) == 0) && (ftr == nil || len(ftr.Blocks) == 0) {
+		return
+	}
+	contentL, contentR := e.pageContentX(pb)
+	availW := math.Max(24.0, contentR-contentL)
+	stripFloats := func(blocks []WordBlock) []WordBlock {
+		res := e.cloneBlocksWithFieldsExt(blocks, pb, dispPage, 999, 999)
+		for i := range res {
+			if res[i].Paragraph != nil {
+				cp := *res[i].Paragraph
+				cp.Runs = make([]WordRun, 0, len(res[i].Paragraph.Runs))
+				for _, r := range res[i].Paragraph.Runs {
+					if (r.Image != nil && !r.Image.Inline) || (r.Shape != nil && !r.Shape.Inline) || (r.Chart != nil && !r.Chart.Inline) || (r.SmartArt != nil && !r.SmartArt.Inline) || (r.VML != nil && !r.VML.Inline) {
+						continue
+					}
+					cp.Runs = append(cp.Runs, r)
+				}
+				res[i].Paragraph = &cp
+			}
+		}
+		return res
+	}
+	if hdr != nil && len(hdr.Blocks) > 0 {
+		hDist := sec.HeaderDist
+		if hDist <= 0 {
+			hDist = docxDefaultHeaderDist
+		}
+		hdrH, _, _, _ := e.layoutConstrainedBlocks(stripFloats(hdr.Blocks), availW, "", 0, 0)
+		if hdrH > 0 && hDist+hdrH > pb.minY {
+			newMinY := math.Min(hDist+hdrH+4.0, pb.maxY-36.0)
+			if newMinY > pb.minY {
+				pb.minY = newMinY
+				pb.curY = newMinY
+				pb.colTopY = newMinY
+				pb.colMaxBottom = newMinY
+			}
+		}
+	}
+	if ftr != nil && len(ftr.Blocks) > 0 {
+		fDist := sec.FooterDist
+		if fDist <= 0 {
+			fDist = docxDefaultFooterDist
+		}
+		ftrH, _, _, _ := e.layoutConstrainedBlocks(stripFloats(ftr.Blocks), availW, "", 0, 0)
+		if ftrH > 0 {
+			ftrTop := pb.height - fDist - ftrH
+			if ftrTop < pb.maxY {
+				newMaxY := math.Max(pb.minY+36.0, ftrTop-4.0)
+				if newMaxY < pb.maxY {
+					pb.maxY = newMaxY
+					pb.origMaxY = newMaxY
+				}
+			}
+		}
+	}
+}
+
+// applySectionVerticalAlign 按节级WordSection.VerticalAlign(center/bottom/both)调整单页正文垂直位置
+// 入参: pb 页面构建器指针
+func (e *docxLayoutEngine) applySectionVerticalAlign(pb *docxPageBuilder) {
+	if pb == nil || pb.isBlankPad || !pb.hasContent || pb.sec == nil || len(pb.bodyElements) == 0 {
+		return
+	}
+	va := strings.ToLower(strings.TrimSpace(pb.sec.VerticalAlign))
+	if va == "" || va == "top" {
+		return
+	}
+	td := strings.ToLower(strings.TrimSpace(pb.sec.TextDirection))
+	if td == "tbrl" || td == "tbrlv" || td == "eavert" {
+		return
+	}
+	usedBottom := pb.curY
+	if pb.colMaxBottom > usedBottom {
+		usedBottom = pb.colMaxBottom
+	}
+	if usedBottom <= pb.minY || usedBottom >= pb.maxY-0.5 {
+		return
+	}
+	shiftRange := func(bgS, bgE, bodyS, bodyE, lkS, lkE, tblS, tblE int, dy float64) {
+		if math.Abs(dy) <= 0.25 {
+			return
+		}
+		if bgS < bgE && bgE <= len(pb.bgElements) {
+			shifted := docxTranslateElements(pb.bgElements[bgS:bgE], 0, dy)
+			copy(pb.bgElements[bgS:bgE], shifted)
+		}
+		if bodyS < bodyE && bodyE <= len(pb.bodyElements) {
+			shifted := docxTranslateElements(pb.bodyElements[bodyS:bodyE], 0, dy)
+			copy(pb.bodyElements[bodyS:bodyE], shifted)
+		}
+		for i := lkS; i < lkE && i < len(pb.links); i++ {
+			b := pb.links[i].Bounds
+			pb.links[i].Bounds = gfxgo.RectXYWH(b.Min.X, b.Min.Y+dy, b.Width(), b.Height())
+		}
+		for i := tblS; i < tblE && i < len(pb.tables); i++ {
+			b := pb.tables[i].Bounds
+			pb.tables[i].Bounds = gfxgo.RectXYWH(b.Min.X, b.Min.Y+dy, b.Width(), b.Height())
+			for ci := range pb.tables[i].Cells {
+				cb := pb.tables[i].Cells[ci].Bounds
+				pb.tables[i].Cells[ci].Bounds = gfxgo.RectXYWH(cb.Min.X, cb.Min.Y+dy, cb.Width(), cb.Height())
+			}
+		}
+	}
+	extra := pb.maxY - usedBottom
+	switch va {
+	case "center":
+		shiftRange(0, len(pb.bgElements), 0, len(pb.bodyElements), 0, len(pb.links), 0, len(pb.tables), extra*0.5)
+		for i := range pb.colSeps {
+			pb.colSeps[i].y0 += extra * 0.5
+			pb.colSeps[i].y1 += extra * 0.5
+		}
+	case "bottom":
+		shiftRange(0, len(pb.bgElements), 0, len(pb.bodyElements), 0, len(pb.links), 0, len(pb.tables), extra)
+		for i := range pb.colSeps {
+			pb.colSeps[i].y0 += extra
+			pb.colSeps[i].y1 += extra
+		}
+	case "both":
+		n := len(pb.blockSpans)
+		if n >= 2 && pb.colCount <= 1 {
+			step := extra / float64(n-1)
+			for i := 1; i < n; i++ {
+				sp := pb.blockSpans[i]
+				shiftRange(sp.bgStart, sp.bgEnd, sp.bodyStart, sp.bodyEnd, sp.linkStart, sp.linkEnd, sp.tableStart, sp.tableEnd, float64(i)*step)
+			}
+		} else {
+			shiftRange(0, len(pb.bgElements), 0, len(pb.bodyElements), 0, len(pb.links), 0, len(pb.tables), extra*0.5)
+		}
+	}
+}
+
+// buildSectionColumns 根据当前页内容区、节多栏配置与RTL分节方向计算每栏左右边界切片
+// 入参: pb 页面构建器指针, sec 当前文档节指针
+// 返回: [][2]float64 每栏左右边界切片, bool 是否绘制栏间分隔线
+func (e *docxLayoutEngine) buildSectionColumns(pb *docxPageBuilder, sec *WordSection) ([][2]float64, bool) {
+	contentL, contentR := e.pageContentX(pb)
+	availW := contentR - contentL
+	if sec == nil || sec.Columns == nil || sec.Columns.Count <= 1 {
+		return [][2]float64{{contentL, contentR}}, false
+	}
+	cols := sec.Columns
+	var bounds [][2]float64
+	if !cols.EqualWidth && len(cols.Cols) > 1 {
+		bounds = make([][2]float64, 0, len(cols.Cols))
+		totalSpec := 0.0
+		for i, c := range cols.Cols {
+			totalSpec += math.Max(c.Width, 24.0)
+			if i < len(cols.Cols)-1 {
+				totalSpec += c.Space
+			}
+		}
+		scale := 1.0
+		if totalSpec > availW && totalSpec > 0 {
+			scale = availW / totalSpec
+		}
+		if sec.Bidi {
+			x := contentR
+			for _, c := range cols.Cols {
+				cw := math.Max(c.Width, 24.0) * scale
+				bounds = append(bounds, [2]float64{x - cw, x})
+				x -= cw + c.Space*scale
+			}
+			return bounds, cols.Sep
+		}
+		x := contentL
+		for _, c := range cols.Cols {
+			cw := math.Max(c.Width, 24.0) * scale
+			bounds = append(bounds, [2]float64{x, x + cw})
+			x += cw + c.Space*scale
+		}
+		return bounds, cols.Sep
+	}
+	n := cols.Count
+	gap := cols.Space
+	if gap <= 0 {
+		gap = 18.0
+	}
+	cw := (availW - gap*float64(n-1)) / float64(n)
+	if cw < 24.0 {
+		return [][2]float64{{contentL, contentR}}, false
+	}
+	bounds = make([][2]float64, n)
+	x := contentL
+	for i := 0; i < n; i++ {
+		bounds[i] = [2]float64{x, x + cw}
+		x += cw + gap
+	}
+	if sec.Bidi {
+		for l, r := 0, len(bounds)-1; l < r; l, r = l+1, r-1 {
+			bounds[l], bounds[r] = bounds[r], bounds[l]
+		}
+	}
+	return bounds, cols.Sep
+}
+
+// initColRegionSnap 记录当前页活跃多栏区域完整状态快照以支持连续分节前多栏等高平衡
+// 入参: pb 页面构建器指针
+func (e *docxLayoutEngine) initColRegionSnap(pb *docxPageBuilder) {
+	if pb == nil || pb.colCount <= 1 {
+		if pb != nil {
+			pb.colSnap = docxColRegionSnap{}
+		}
+		return
+	}
+	bmCopy := make(map[string]docxBookmarkLoc, len(e.bookmarkLocs))
+	for k, v := range e.bookmarkLocs {
+		bmCopy[k] = v
+	}
+	alignCopy := make(map[int]string, len(pb.lineAlignByY))
+	for k, v := range pb.lineAlignByY {
+		alignCopy[k] = v
+	}
+	dynCopy := make(map[*SceneText]docxDynamicTextRec, len(pb.dynamicTexts))
+	for k, v := range pb.dynamicTexts {
+		dynCopy[k] = v
+	}
+	pb.colSnap = docxColRegionSnap{
+		active:       true,
+		pagesLen:     len(e.pages),
+		pendingFnLen: len(e.pendingFootnotes),
+		bgLen:        len(pb.bgElements),
+		bgZLen:       len(pb.bgZFloats),
+		bodyLen:      len(pb.bodyElements),
+		fgLen:        len(pb.fgElements),
+		fgZLen:       len(pb.fgZFloats),
+		linkLen:      len(pb.links),
+		tableLen:     len(pb.tables),
+		exclLen:      len(pb.excludes),
+		placedLen:    len(pb.placedFloats),
+		fnLen:        len(pb.footnotes),
+		colSepsLen:   len(pb.colSeps),
+		blockSpanLen: len(pb.blockSpans),
+		outlineLen:   len(e.outlineMarks),
+		styleRefLen:  len(e.styleRefs),
+		footnoteSeq:  e.footnoteSeq,
+		endnoteSeq:   e.endnoteSeq,
+		usedEndLen:   len(e.usedEndnotes),
+		nextTableID:  e.nextTableID,
+		colTopY:      pb.colTopY,
+		maxY:         pb.maxY,
+		hasContent:   pb.hasContent,
+		prevAfter:    pb.prevAfter,
+		prevStyleID:  pb.prevStyleID,
+		prevBarTabs:  append([]float64(nil), pb.prevBarTabs...),
+		prevBarY:     pb.prevBarY,
+		bookmarkLocs: bmCopy,
+		lineAlignByY: alignCopy,
+		dynamicTexts: dynCopy,
+	}
+}
+
+// restoreColRegionSnap 将页面与引擎全部状态无损回滚至活跃多栏区域快照以便二分等高重排
+// 入参: pb 页面构建器指针, snap 多栏区域状态快照
+func (e *docxLayoutEngine) restoreColRegionSnap(pb *docxPageBuilder, snap docxColRegionSnap) {
+	if snap.pagesLen > 0 && len(e.pages) > snap.pagesLen {
+		e.pages = e.pages[:snap.pagesLen]
+	}
+	e.curPage = pb
+	if len(e.pendingFootnotes) > snap.pendingFnLen {
+		e.pendingFootnotes = e.pendingFootnotes[:snap.pendingFnLen]
+	}
+	pb.bgElements = pb.bgElements[:snap.bgLen]
+	pb.bgZFloats = pb.bgZFloats[:snap.bgZLen]
+	pb.bodyElements = pb.bodyElements[:snap.bodyLen]
+	pb.fgElements = pb.fgElements[:snap.fgLen]
+	pb.fgZFloats = pb.fgZFloats[:snap.fgZLen]
+	pb.links = pb.links[:snap.linkLen]
+	pb.tables = pb.tables[:snap.tableLen]
+	pb.excludes = pb.excludes[:snap.exclLen]
+	pb.placedFloats = pb.placedFloats[:snap.placedLen]
+	pb.footnotes = pb.footnotes[:snap.fnLen]
+	pb.colSeps = pb.colSeps[:snap.colSepsLen]
+	pb.blockSpans = pb.blockSpans[:snap.blockSpanLen]
+	e.outlineMarks = e.outlineMarks[:snap.outlineLen]
+	e.styleRefs = e.styleRefs[:snap.styleRefLen]
+	e.footnoteSeq = snap.footnoteSeq
+	e.endnoteSeq = snap.endnoteSeq
+	e.nextTableID = snap.nextTableID
+	if len(e.usedEndnotes) > snap.usedEndLen {
+		for _, id := range e.usedEndnotes[snap.usedEndLen:] {
+			delete(e.usedEndnoteSet, id)
+		}
+		e.usedEndnotes = e.usedEndnotes[:snap.usedEndLen]
+	}
+	e.bookmarkLocs = make(map[string]docxBookmarkLoc, len(snap.bookmarkLocs))
+	for k, v := range snap.bookmarkLocs {
+		e.bookmarkLocs[k] = v
+	}
+	pb.lineAlignByY = make(map[int]string, len(snap.lineAlignByY))
+	for k, v := range snap.lineAlignByY {
+		pb.lineAlignByY[k] = v
+	}
+	pb.dynamicTexts = make(map[*SceneText]docxDynamicTextRec, len(snap.dynamicTexts))
+	for k, v := range snap.dynamicTexts {
+		pb.dynamicTexts[k] = v
+	}
+	pb.colIdx = 0
+	pb.curY = snap.colTopY
+	pb.colTopY = snap.colTopY
+	pb.colMaxBottom = snap.colTopY
+	pb.maxY = snap.maxY
+	pb.hasContent = snap.hasContent
+	pb.prevAfter = snap.prevAfter
+	pb.prevStyleID = snap.prevStyleID
+	pb.prevBarTabs = append([]float64(nil), snap.prevBarTabs...)
+	pb.prevBarY = snap.prevBarY
+}
+
+// balanceColumnRegion 在Continuous连续分节切入前对前节多栏流式区域执行等高二分平衡重排并完整保留脚注预留高度
+// 入参: ctx 取消Context, pb 页面构建器指针
+func (e *docxLayoutEngine) balanceColumnRegion(ctx context.Context, pb *docxPageBuilder) {
+	if pb == nil || pb.colCount <= 1 || !pb.colSnap.active || pb.colSnap.partial || len(pb.colSnap.blocks) == 0 {
+		return
+	}
+	if pb.curY > pb.colMaxBottom {
+		pb.colMaxBottom = pb.curY
+	}
+	origH := pb.colMaxBottom - pb.colSnap.colTopY
+	if origH <= 24.0 {
+		return
+	}
+	snap := pb.colSnap
+	baseMaxY := snap.maxY
+	if baseMaxY <= 0 {
+		baseMaxY = pb.maxY
+	}
+	replayBlocks := func(limitH float64) bool {
+		e.restoreColRegionSnap(pb, snap)
+		pb.maxY = math.Min(baseMaxY, snap.colTopY+limitH)
+		e.balancingMode = true
+		e.balanceOverflow = false
+		e.balancePageMaxY = baseMaxY
+		for bi := range snap.blocks {
+			if e.balanceOverflow || ctx.Err() != nil {
+				break
+			}
+			blk := &snap.blocks[bi]
+			cL, aW := e.currentColSpan(pb)
+			var nextMinH float64
+			if bi+1 < len(snap.blocks) {
+				nextMinH = e.estimateKeepNextChainHeight(snap.blocks, bi+1, aW)
+			}
+			if blk.Kind == "paragraph" && blk.Paragraph != nil {
+				e.layoutFlowParagraph(blk.Paragraph, cL, aW, nextMinH)
+			} else if blk.Kind == "table" && blk.Table != nil {
+				e.layoutFlowTable(blk.Table, cL, aW)
+			}
+		}
+		overflow := e.balanceOverflow
+		e.balancingMode = false
+		e.balanceOverflow = false
+		e.balancePageMaxY = 0
+		return !overflow
+	}
+	lo := 12.0
+	hi := origH
+	bestH := origH
+	for iter := 0; iter < 11 && hi-lo > 1.0; iter++ {
+		mid := 0.5 * (lo + hi)
+		if replayBlocks(mid) {
+			bestH = mid
+			hi = mid
+		} else {
+			lo = mid
+		}
+	}
+	replayBlocks(bestH + 0.5)
+	fnDeduct := 0.0
+	if len(pb.footnotes) > snap.fnLen {
+		if snap.fnLen == 0 {
+			fnDeduct += 10.0
+		}
+		for _, fn := range pb.footnotes[snap.fnLen:] {
+			fnDeduct += fn.height
+		}
+	}
+	pb.maxY = math.Max(pb.minY+24.0, baseMaxY-fnDeduct)
+	if pb.curY > pb.colMaxBottom {
+		pb.colMaxBottom = pb.curY
+	}
+	pb.colSnap = docxColRegionSnap{}
+}
+
+// finishColumnRegion 结算当前页活跃多栏区域并登记栏间垂直分隔线
+// 入参: pb 页面构建器指针
+func (e *docxLayoutEngine) finishColumnRegion(pb *docxPageBuilder) {
+	if pb == nil || pb.colCount <= 1 {
+		return
+	}
+	if pb.curY > pb.colMaxBottom {
+		pb.colMaxBottom = pb.curY
+	}
+	if pb.colSep && pb.colMaxBottom > pb.colTopY+2.0 {
+		for i := 0; i < len(pb.colBounds)-1; i++ {
+			a, b := pb.colBounds[i], pb.colBounds[i+1]
+			midX := 0.5 * (a[1] + b[0])
+			if a[0] > b[0] {
+				midX = 0.5 * (b[1] + a[0])
+			}
+			pb.colSeps = append(pb.colSeps, docxColSepSeg{x: midX, y0: pb.colTopY, y1: pb.colMaxBottom})
+		}
+	}
+	pb.colSep = false
+}
+
+// startContinuousSection 在当前页内平衡前节多栏并切换至连续分节新栏区而不污染页眉页脚与页面边框
+// 入参: ctx 取消Context, secIdx 目标节索引, sec 目标文档节指针
+func (e *docxLayoutEngine) startContinuousSection(ctx context.Context, secIdx int, sec *WordSection) {
+	pb := e.curPage
+	if pb == nil {
+		e.startPage(secIdx, sec)
+		return
+	}
+	e.balanceColumnRegion(ctx, pb)
+	e.finishColumnRegion(pb)
+	if pb.colCount > 1 && pb.colMaxBottom > pb.curY {
+		pb.curY = pb.colMaxBottom
+	}
+	pb.secIdx = secIdx
+	pb.sec = sec
+	bounds, sep := e.buildSectionColumns(pb, sec)
+	pb.colIdx = 0
+	pb.colCount = len(bounds)
+	pb.colBounds = bounds
+	pb.colTopY = pb.curY
+	pb.colMaxBottom = pb.curY
+	pb.colSep = sep
+	e.initColRegionSnap(pb)
+}
+
+// advanceColumnOrPage 在多栏内切至下一栏，若已到末栏则开启新页（二分平衡模式检测溢出不建新页）
+// 返回: *docxPageBuilder 当前活跃页面构建器指针
+func (e *docxLayoutEngine) advanceColumnOrPage() *docxPageBuilder {
+	pb := e.curPage
+	if pb != nil && pb.colCount > 1 && pb.colIdx+1 < pb.colCount {
+		if pb.curY > pb.colMaxBottom {
+			pb.colMaxBottom = pb.curY
+		}
+		pb.colIdx++
+		pb.curY = pb.colTopY
+		pb.prevAfter = 0
+		return pb
+	}
+	if e.balancingMode {
+		e.balanceOverflow = true
+		return pb
+	}
+	e.finishColumnRegion(pb)
+	np := e.startPage(pb.secIdx, pb.sec)
+	np.colSnap.partial = true
+	return np
+}
+
+// currentColSpan 返回当前页当前活跃栏的左边界与可用宽度
+// 入参: pb 页面构建器指针
+// 返回: float64 活跃栏左边界, float64 活跃栏可用宽度
+func (e *docxLayoutEngine) currentColSpan(pb *docxPageBuilder) (float64, float64) {
+	if pb != nil && pb.colIdx >= 0 && pb.colIdx < len(pb.colBounds) {
+		b := pb.colBounds[pb.colIdx]
+		return b[0], math.Max(24.0, b[1]-b[0])
+	}
+	l, r := e.pageContentX(pb)
+	return l, math.Max(24.0, r-l)
+}
+
+// startBlankPadPage 为oddPage/evenPage分节插入不绘页眉页脚/边框且不占用下一节pageInSec==0的空白垫页
+// 入参: secIdx 所属节索引, sec 所属文档节指针
+// 返回: *docxPageBuilder 新建空白垫页构建器指针
+func (e *docxLayoutEngine) startBlankPadPage(secIdx int, sec *WordSection) *docxPageBuilder {
+	pw, ph := sec.PageWidth, sec.PageHeight
+	if pw <= 0 {
+		pw = docxDefaultPageWidth
+	}
+	if ph <= 0 {
+		ph = docxDefaultPageHeight
+	}
+	disp := len(e.pages) + 1
+	if e.curPage != nil && e.curPage.dispPageNum > 0 {
+		disp = e.curPage.dispPageNum + 1
+	}
+	pb := &docxPageBuilder{
+		index:        len(e.pages),
+		secIdx:       secIdx,
+		pageInSec:    -1,
+		dispPageNum:  disp,
+		isBlankPad:   true,
+		sec:          sec,
+		hfSec:        sec,
+		hfSecIdx:     secIdx,
+		borderSec:    sec,
+		width:        pw,
+		height:       ph,
+		lineAlignByY: make(map[int]string),
+		dynamicTexts: make(map[*SceneText]docxDynamicTextRec),
+	}
+	e.pages = append(e.pages, pb)
+	e.curPage = pb
+	return pb
+}
+
+// startPage 在指定节下开启新页面、前置测量页眉页脚挤压正文区、初始化装订线/多栏并承接跨页延续脚注
+// 入参: secIdx 所属节索引, sec 所属文档节指针
+// 返回: *docxPageBuilder 新建页面构建器指针
+func (e *docxLayoutEngine) startPage(secIdx int, sec *WordSection) *docxPageBuilder {
+	if e.balancingMode && e.curPage != nil {
+		e.balanceOverflow = true
+		return e.curPage
+	}
+	pw, ph := sec.PageWidth, sec.PageHeight
+	if pw <= 0 {
+		pw = docxDefaultPageWidth
+	}
+	if ph <= 0 {
+		ph = docxDefaultPageHeight
+	}
+	mt, mb := sec.MarginTop, sec.MarginBottom
+	if mt <= 0 && mb <= 0 {
+		mt = docxDefaultMarginTop
+		mb = docxDefaultMarginBot
+	}
+	if sec.GutterTop && sec.Gutter > 0 {
+		mt += sec.Gutter
+	}
+	pageInSec := 0
+	if e.curPage != nil && e.curPage.secIdx == secIdx && !e.curPage.isBlankPad {
+		pageInSec = e.curPage.pageInSec + 1
+	}
+	var dispPage int
+	if pageInSec == 0 && sec.HasPageNumStart {
+		dispPage = sec.PageNumStart
+	} else if e.curPage != nil && e.curPage.dispPageNum > 0 {
+		dispPage = e.curPage.dispPageNum + 1
+	} else {
+		dispPage = len(e.pages) + 1
+	}
+	maxY := math.Max(mt+36.0, ph-mb)
+	pb := &docxPageBuilder{
+		index:        len(e.pages),
+		secIdx:       secIdx,
+		pageInSec:    pageInSec,
+		dispPageNum:  dispPage,
+		sec:          sec,
+		hfSec:        sec,
+		hfSecIdx:     secIdx,
+		borderSec:    sec,
+		width:        pw,
+		height:       ph,
+		curY:         mt,
+		minY:         mt,
+		maxY:         maxY,
+		origMaxY:     maxY,
+		lineAlignByY: make(map[int]string),
+		dynamicTexts: make(map[*SceneText]docxDynamicTextRec),
+	}
+	e.measureHeaderFooterHeights(pb)
+	bounds, sep := e.buildSectionColumns(pb, sec)
+	pb.colIdx = 0
+	pb.colCount = len(bounds)
+	pb.colBounds = bounds
+	pb.colTopY = pb.minY
+	pb.colMaxBottom = pb.minY
+	pb.colSep = sep
+	e.pages = append(e.pages, pb)
+	e.curPage = pb
+	if len(e.pendingFootnotes) > 0 {
+		pend := e.pendingFootnotes
+		e.pendingFootnotes = nil
+		for _, fn := range pend {
+			sepExtra := 0.0
+			if len(pb.footnotes) == 0 {
+				sepExtra = 10.0
+			}
+			if pb.maxY-pb.minY > fn.height+sepExtra+24.0 {
+				pb.maxY -= fn.height + sepExtra
+				pb.footnotes = append(pb.footnotes, fn)
+			} else {
+				e.pendingFootnotes = append(e.pendingFootnotes, fn)
+			}
+		}
+	}
+	e.initColRegionSnap(pb)
+	return pb
+}
+
+// pageContentX 按当前页奇偶、镜像页边距、RTL分节方向与装订线规则计算页面正文区左右边界
+// 入参: pb 页面构建器指针
+// 返回: float64 正文区左边界, float64 正文区右边界
+func (e *docxLayoutEngine) pageContentX(pb *docxPageBuilder) (float64, float64) {
+	sec := pb.sec
+	if sec == nil {
+		return docxDefaultMarginLeft, docxDefaultPageWidth - docxDefaultMarginRight
+	}
+	pw := sec.PageWidth
+	if pw <= 0 {
+		pw = docxDefaultPageWidth
+	}
+	ml, mr := sec.MarginLeft, sec.MarginRight
+	if ml <= 0 && mr <= 0 {
+		ml = docxDefaultMarginLeft
+		mr = docxDefaultMarginRight
+	}
+	isEven := (pb.index+1)%2 == 0
+	mirror := e.doc != nil && e.doc.MirrorMargins
+	if mirror && isEven {
+		ml, mr = mr, ml
+	}
+	if !sec.GutterTop && sec.Gutter > 0 {
+		gutterRight := (mirror && isEven) != sec.Bidi
+		if gutterRight {
+			mr += sec.Gutter
+		} else {
+			ml += sec.Gutter
+		}
+	}
+	right := math.Max(ml+72.0, pw-mr)
+	return ml, right
+}
+
+// layoutVerticalSectionBlocks 对整页竖排节(tbRl/tbRlV/eaVert/lrTbV)执行竖排分页列流排版与表格90度旋转映射
+// 入参: ctx 取消Context, sec 当前文档节指针
+func (e *docxLayoutEngine) layoutVerticalSectionBlocks(ctx context.Context, sec *WordSection) {
+	pb := e.curPage
+	if pb == nil {
+		return
+	}
+	td := strings.ToLower(strings.TrimSpace(sec.TextDirection))
+	leftToRight := td == "lrtbv"
+	contentL, contentR := e.pageContentX(pb)
+	availW := math.Max(24.0, contentR-contentL)
+	availH := math.Max(36.0, pb.maxY-pb.minY)
+	vMode := "eaVert"
+	revMode := ""
+	if e.doc != nil {
+		revMode = e.doc.RevisionMode
+	}
+	colX := contentR
+	if leftToRight {
+		colX = contentL
+	}
+	prevAfter := 0.0
+	ensureCol := func(needW float64) {
+		overflow := (!leftToRight && colX-needW < contentL-0.5) || (leftToRight && colX+needW > contentR+0.5)
+		if overflow && pb.hasContent {
+			pb = e.startPage(pb.secIdx, sec)
+			contentL, contentR = e.pageContentX(pb)
+			availW = math.Max(24.0, contentR-contentL)
+			availH = math.Max(36.0, pb.maxY-pb.minY)
+			if leftToRight {
+				colX = contentL
+			} else {
+				colX = contentR
+			}
+			prevAfter = 0
+		}
+	}
+	allocCol := func(w float64) float64 {
+		ensureCol(w)
+		if leftToRight {
+			x := colX
+			colX += w
+			return x
+		}
+		colX -= w
+		return colX
+	}
+	advanceGap := func(g float64) {
+		if g <= 0 {
+			return
+		}
+		if leftToRight {
+			colX += g
+		} else {
+			colX -= g
+		}
+	}
+	flatBlocks := docxFlattenBlocks(sec.Blocks)
+	for bi := range flatBlocks {
+		if err := ctx.Err(); err != nil {
+			return
+		}
+		blk := &flatBlocks[bi]
+		if blk.Kind == "table" && blk.Table != nil {
+			th, te, tl := e.layoutNestedTable(blk.Table, availH)
+			tblW := math.Max(th, 24.0)
+			if pb.hasContent && prevAfter > 0 {
+				advanceGap(prevAfter)
+			}
+			tx := allocCol(tblW)
+			mat := gfxgo.Translate(tx+tblW, pb.minY).Mul(gfxgo.Rotate(math.Pi * 0.5))
+			pb.bodyElements = append(pb.bodyElements, docxTransformElementsMatrix(te, mat)...)
+			for _, lk := range tl {
+				lk.Bounds = lk.Bounds.Transform(mat)
+				pb.links = append(pb.links, lk)
+			}
+			e.nextTableID++
+			tblSpanH := 0.0
+			for _, cw := range blk.Table.ColWidths {
+				tblSpanH += cw
+			}
+			if tblSpanH <= 0 || tblSpanH > availH {
+				tblSpanH = availH
+			}
+			colCnt := len(blk.Table.ColWidths)
+			if colCnt == 0 && len(blk.Table.Rows) > 0 {
+				colCnt = len(blk.Table.Rows[0].Cells)
+			}
+			pb.tables = append(pb.tables, SceneTable{
+				ID:     "tbl_" + strconv.Itoa(e.nextTableID),
+				Bounds: gfxgo.RectXYWH(tx, pb.minY, tblW, tblSpanH),
+				Rows:   len(blk.Table.Rows),
+				Cols:   colCnt,
+			})
+			pb.hasContent = true
+			prevAfter = 4.0
+			continue
+		}
+		if blk.Kind != "paragraph" || blk.Paragraph == nil {
+			continue
+		}
+		p := blk.Paragraph
+		if p.PageBreakBefore && pb.hasContent {
+			pb = e.startPage(pb.secIdx, sec)
+			contentL, contentR = e.pageContentX(pb)
+			availH = math.Max(36.0, pb.maxY-pb.minY)
+			if leftToRight {
+				colX = contentL
+			} else {
+				colX = contentR
+			}
+			prevAfter = 0
+		}
+		var flatRuns []WordRun
+		var collectRuns func(runs []WordRun)
+		collectRuns = func(runs []WordRun) {
+			for _, r := range runs {
+				if !docxRunVisible(r, revMode) {
+					continue
+				}
+				if r.SDT != nil {
+					collectRuns(r.SDT.Runs)
+					continue
+				}
+				flatRuns = append(flatRuns, r)
+			}
+		}
+		collectRuns(p.Runs)
+		maxSz := docxDefaultFontSize
+		for _, r := range flatRuns {
+			if r.FontSize > maxSz {
+				maxSz = r.FontSize
+			}
+		}
+		colStep := maxSz * 1.35
+		if p.LineRule == "exact" && p.LineSpacing > 0 {
+			colStep = p.LineSpacing
+		} else if p.LineRule == "atLeast" && p.LineSpacing > colStep {
+			colStep = p.LineSpacing
+		} else if p.LineSpacing > 0 {
+			colStep = maxSz * 1.25 * p.LineSpacing
+		}
+		if pb.hasContent {
+			advanceGap(math.Max(prevAfter, p.SpaceBefore))
+		}
+		for _, bm := range p.Bookmarks {
+			e.bookmarkLocs[bm] = docxBookmarkLoc{page: pb.index, top: pb.minY}
+		}
+		if p.OutlineLevel > 0 {
+			e.outlineMarks = append(e.outlineMarks, docxOutlineMark{title: docxParagraphPlainTextWithMode(p, revMode), level: p.OutlineLevel, page: pb.index, top: pb.minY})
+		}
+		drawX := allocCol(colStep)
+		topLimit := pb.minY + p.IndentLeft + p.FirstLine
+		if topLimit < pb.minY {
+			topLimit = pb.minY
+		}
+		botLimit := math.Max(topLimit+24.0, pb.maxY-p.IndentRight)
+		curY := topLimit
+		nextCol := func() {
+			drawX = allocCol(colStep)
+			curY = pb.minY + p.IndentLeft
+			if curY < pb.minY {
+				curY = pb.minY
+			}
+		}
+		var allRuns []WordRun
+		if p.ListLabel != "" {
+			lr := WordRun{Text: p.ListLabel, FontFamily: "Calibri", FontSize: maxSz, Color: gfxgo.Black}
+			if p.ListLabelRun != nil {
+				lr = *p.ListLabelRun
+				lr.Text = p.ListLabel
+			}
+			allRuns = append(allRuns, lr)
+		}
+		allRuns = append(allRuns, flatRuns...)
+		for _, r := range allRuns {
+			if r.PageBreak {
+				pb = e.startPage(pb.secIdx, sec)
+				contentL, contentR = e.pageContentX(pb)
+				availH = math.Max(36.0, pb.maxY-pb.minY)
+				if leftToRight {
+					colX = contentL
+				} else {
+					colX = contentR
+				}
+				drawX = allocCol(colStep)
+				curY = pb.minY + p.IndentLeft
+				continue
+			}
+			if r.Break || r.ColumnBreak {
+				nextCol()
+				continue
+			}
+			if r.Image != nil && r.Image.Inline {
+				iw, ih := r.Image.Width, r.Image.Height
+				if iw <= 0 {
+					iw = colStep
+				}
+				if ih <= 0 {
+					ih = colStep
+				}
+				if curY+ih > botLimit+0.5 && curY > topLimit+0.5 {
+					nextCol()
+				}
+				pb.bodyElements = append(pb.bodyElements, e.buildImageElementsEx(r.Image, drawX, curY, iw, ih)...)
+				curY += ih
+				pb.hasContent = true
+				continue
+			}
+			if r.Text == "" {
+				continue
+			}
+			sz := r.FontSize
+			if sz <= 0 {
+				sz = docxDefaultFontSize
+			}
+			var segBuf strings.Builder
+			segStartY := curY
+			flushSeg := func() {
+				if segBuf.Len() == 0 {
+					return
+				}
+				st := buildSceneText(e.fonts, drawX, segStartY, sz, r.FontFamily, r.Bold, r.Italic, docxEffectiveColor(r.Color), segBuf.String())
+				st.Vertical = true
+				st.VerticalMode = vMode
+				st.CharSpacing = r.CharSpacing
+				st.CharScaleX = r.CharScaleX
+				st.LinkURI = r.LinkURI
+				if r.FieldInstr != "" {
+					pb.dynamicTexts[st] = docxDynamicTextRec{fieldInstr: r.FieldInstr, fieldFmt: r.FieldFormat}
+				}
+				pb.bodyElements = append(pb.bodyElements, SceneElement{Kind: SceneElementText, Text: st})
+				pb.hasContent = true
+				segBuf.Reset()
+				segStartY = curY
+			}
+			for _, ch := range r.Text {
+				if ch == '\r' {
+					continue
+				}
+				if ch == '\n' {
+					flushSeg()
+					nextCol()
+					segStartY = curY
+					continue
+				}
+				stH := docxVerticalRuneStep(e.fonts, r, sz, ch, vMode)
+				if curY+stH > botLimit+0.5 && (segBuf.Len() > 0 || curY > topLimit+0.5) {
+					flushSeg()
+					nextCol()
+					segStartY = curY
+				}
+				segBuf.WriteRune(ch)
+				curY += stH
+			}
+			flushSeg()
+		}
+		pb.hasContent = true
+		prevAfter = p.SpaceAfter
+	}
+	_ = availW
+}
+
+// layoutSectionBlocks 顺序排版单节内的全部段落、表格与块级SDT（支持整页竖排、链式keepNext与多栏平衡收集）
+// 入参: ctx 取消Context, sec 当前文档节指针
+func (e *docxLayoutEngine) layoutSectionBlocks(ctx context.Context, sec *WordSection) {
+	td := strings.ToLower(strings.TrimSpace(sec.TextDirection))
+	if td == "tbrl" || td == "tbrlv" || td == "eavert" || td == "lrtbv" {
+		e.layoutVerticalSectionBlocks(ctx, sec)
+		return
+	}
+	flatBlocks := docxFlattenBlocks(sec.Blocks)
+	for bi := range flatBlocks {
+		if err := ctx.Err(); err != nil {
+			return
+		}
+		blk := &flatBlocks[bi]
+		startPage := e.curPage
+		contentL, availW := e.currentColSpan(startPage)
+		var nextMinH float64
+		if bi+1 < len(flatBlocks) {
+			nextMinH = e.estimateKeepNextChainHeight(flatBlocks, bi+1, availW)
+		}
+		bgS, bodyS, lkS, tblS := len(startPage.bgElements), len(startPage.bodyElements), len(startPage.links), len(startPage.tables)
+		y0 := startPage.curY
+		switch blk.Kind {
+		case "paragraph":
+			if blk.Paragraph != nil {
+				e.layoutFlowParagraph(blk.Paragraph, contentL, availW, nextMinH)
+			}
+		case "table":
+			if blk.Table != nil {
+				e.layoutFlowTable(blk.Table, contentL, availW)
+			}
+		}
+		endPage := e.curPage
+		if endPage == startPage && len(endPage.bodyElements) > bodyS {
+			endPage.blockSpans = append(endPage.blockSpans, docxPageBlockSpan{
+				bgStart: bgS, bgEnd: len(endPage.bgElements),
+				bodyStart: bodyS, bodyEnd: len(endPage.bodyElements),
+				linkStart: lkS, linkEnd: len(endPage.links),
+				tableStart: tblS, tableEnd: len(endPage.tables),
+				y0: y0, y1: endPage.curY,
+			})
+		}
+		if !e.balancingMode && endPage != nil && endPage.colSnap.active {
+			if endPage == startPage && !endPage.colSnap.partial {
+				endPage.colSnap.blocks = append(endPage.colSnap.blocks, *blk)
+			} else if endPage != startPage {
+				endPage.colSnap.partial = true
+			}
+		}
+	}
+}
+
+// estimateKeepNextChainHeight 沿连续keepNext段落链累加最小不可分高度（含表格首行真实预估）
+// 入参: blocks 块列表, startIdx 起始块索引, availW 可用排版宽度
+// 返回: float64 链式最小不可分高度
+func (e *docxLayoutEngine) estimateKeepNextChainHeight(blocks []WordBlock, startIdx int, availW float64) float64 {
+	if startIdx < 0 || startIdx >= len(blocks) {
+		return 0
+	}
+	total := 0.0
+	prevAfter := 0.0
+	for i := startIdx; i < len(blocks) && i < startIdx+16; i++ {
+		blk := &blocks[i]
+		if blk.Kind == "paragraph" && blk.Paragraph != nil {
+			p := blk.Paragraph
+			if i > startIdx {
+				total += math.Max(prevAfter, p.SpaceBefore)
+			}
+			if p.KeepNext && i+1 < len(blocks) {
+				lines, paraH := e.breakParagraph(p, 0, availW, 0, false)
+				if paraH <= 0 {
+					paraH = 14.0
+				}
+				if p.KeepLines || len(lines) <= 2 {
+					total += paraH
+				} else {
+					total += lines[0].height + lines[1].height
+				}
+				prevAfter = p.SpaceAfter
+				continue
+			}
+			total += e.estimateBlockMinHeight(blk, availW)
+			break
+		}
+		total += e.estimateBlockMinHeight(blk, availW)
+		break
+	}
+	return total
+}
+
+// estimateBlockMinHeight 估算下一块用于keepNext判定的最小不可分高度（支持表格首行真实内容高度测量）
+// 入参: blk 目标块指针, availW 可用排版宽度
+// 返回: float64 估算最小高度
+func (e *docxLayoutEngine) estimateBlockMinHeight(blk *WordBlock, availW float64) float64 {
+	if blk == nil {
+		return 0
+	}
+	if blk.Kind == "paragraph" && blk.Paragraph != nil {
+		if blk.Paragraph.MathPara != nil {
+			docxEnsureMathNode(blk.Paragraph.MathPara)
+		}
+		if blk.Paragraph.MathPara != nil && blk.Paragraph.MathPara.node != nil {
+			_, asc, desc := measureOMML(blk.Paragraph.MathPara.node, e.fonts, docxDefaultFontSize, gfxgo.Black)
+			return math.Max(asc+desc+6.0, 16.0)
+		}
+		lines, _ := e.breakParagraph(blk.Paragraph, 0, availW, 0, false)
+		if len(lines) == 0 {
+			return 14.0
+		}
+		if blk.Paragraph.KeepLines {
+			total := 0.0
+			for _, ln := range lines {
+				total += ln.height
+			}
+			return total
+		}
+		widowOn := blk.Paragraph.WidowControl == nil || *blk.Paragraph.WidowControl
+		if widowOn && len(lines) >= 2 {
+			return lines[0].height + lines[1].height
+		}
+		return lines[0].height
+	}
+	if blk.Kind == "table" && blk.Table != nil && len(blk.Table.Rows) > 0 {
+		return e.estimateTableFirstRowHeight(blk.Table, availW)
+	}
+	return 0
+}
+
+// estimateTableFirstRowHeight 真实测量表格首行（含表头+首数据行）单元格内容最小高度
+// 入参: tbl 表格指针, availW 可用排版宽度
+// 返回: float64 首行最小高度
+func (e *docxLayoutEngine) estimateTableFirstRowHeight(tbl *WordTable, availW float64) float64 {
+	if tbl == nil || len(tbl.Rows) == 0 {
+		return 0
+	}
+	colWidths := e.resolveTableColWidths(tbl, availW)
+	if len(colWidths) == 0 {
+		return math.Max(tbl.Rows[0].Height, docxMinCellHeight)
+	}
+	measureRow := func(row WordTableRow) float64 {
+		rowH := math.Max(row.Height, docxMinCellHeight)
+		if row.ExactHeight && row.Height > 0 {
+			return row.Height
+		}
+		col := row.GridBefore
+		for _, cell := range row.Cells {
+			span := max(cell.ColSpan, 1)
+			cw := 0.0
+			for k := 0; k < span && col+k < len(colWidths); k++ {
+				cw += colWidths[col+k]
+			}
+			if !cell.VMergeContinue {
+				padT, padR, padB, padL := docxCellEffectivePadding(cell)
+				innerW := math.Max(8.0, cw-padL-padR-tbl.CellSpacing*2.0)
+				ch, _, _, _ := e.layoutConstrainedBlocks(cell.Blocks, innerW, "", 0, col)
+				need := ch + padT + padB + tbl.CellSpacing*2.0
+				if need > rowH {
+					rowH = need
+				}
+			}
+			col += span
+		}
+		return rowH
+	}
+	h := measureRow(tbl.Rows[0])
+	if tbl.Rows[0].IsHeader && len(tbl.Rows) > 1 {
+		h += measureRow(tbl.Rows[1])
+	}
+	return h
+}
+
+// computeEffectiveLineSpans 返回当前页浮动排除后单行可用的多段水平区间与推进后的Y坐标
+// 入参: baseL 基础左边界, baseR 基础右边界, y 当前行纵坐标, h 当前行高度
+// 返回: []docxHorizSpan 可用水平区间切片, float64 推进后纵坐标
+func (pb *docxPageBuilder) computeEffectiveLineSpans(baseL, baseR, y, h float64) ([]docxHorizSpan, float64) {
+	return docxComputeExcludesSpans(pb.excludes, baseL, baseR, y, h)
+}
+
+// clearFloatsY 按w:br的clear属性(left/right/all)计算越过对应侧浮动对象底部的目标纵坐标
+// 入参: baseL 基础左边界, baseR 基础右边界, curY 当前纵坐标, side 清除绕排侧向标识
+// 返回: float64 越过浮动区后的纵坐标
+func (pb *docxPageBuilder) clearFloatsY(baseL, baseR, curY float64, side string) float64 {
+	if len(pb.excludes) == 0 || side == "" || side == "none" {
+		return curY
+	}
+	mid := 0.5 * (baseL + baseR)
+	best := curY
+	for _, ex := range pb.excludes {
+		if ex.rect.Max.Y <= curY {
+			continue
+		}
+		match := true
+		switch side {
+		case "left":
+			match = ex.rect.Min.X < mid
+		case "right":
+			match = ex.rect.Max.X > mid
+		}
+		if match && ex.rect.Max.Y+1.0 > best {
+			best = ex.rect.Max.Y + 1.0
+		}
+	}
+	return best
+}
+
+// placeFloatObj 将浮动图片、形状、图表、SmartArt或VML按wp:anchor、allowOverlap与跨页顺移规则加入页面并登记排除区
+// 入参: pb 页面构建器指针, fo 浮动对象包装, baseL 当前栏左边界, baseR 当前栏右边界, anchorY 锚点纵坐标, registerExclude 是否登记文字绕排排除区
+func (e *docxLayoutEngine) placeFloatObj(pb *docxPageBuilder, fo docxFloatObj, baseL, baseR, anchorY float64, registerExclude bool) {
+	isEven := (pb.index+1)%2 == 0
+	mirror := e.doc != nil && e.doc.MirrorMargins
+	resolveTargetPageAndBounds := func(anc *WordAnchor, w, h, fallbackX, fallbackY float64, behind bool) (*docxPageBuilder, gfxgo.Rect) {
+		target := pb
+		tBaseL, tBaseR := baseL, baseR
+		tAnchorY := anchorY
+		bounds := docxResolveAnchorRect(anc, w, h, target.width, target.height, target.minY, target.maxY, tBaseL, tBaseR, tAnchorY, fallbackX, fallbackY, isEven, mirror)
+		relV := ""
+		if anc != nil {
+			relV = strings.ToLower(strings.TrimSpace(anc.RelFromV))
+		}
+		isFlowAnchor := relV == "" || relV == "paragraph" || relV == "line"
+		if registerExclude && isFlowAnchor && !behind && target.hasContent && bounds.Max.Y > target.maxY+0.5 && bounds.Height() <= target.maxY-target.minY+0.5 && !e.balancingMode {
+			nextPage := e.startPage(target.secIdx, target.sec)
+			tBaseL, tAvailW := e.currentColSpan(nextPage)
+			tBaseR = tBaseL + tAvailW
+			tAnchorY = nextPage.minY
+			target = nextPage
+			isEven = (target.index+1)%2 == 0
+			bounds = docxResolveAnchorRect(anc, w, h, target.width, target.height, target.minY, target.maxY, tBaseL, tBaseR, tAnchorY, fallbackX, fallbackY, isEven, mirror)
+		}
+		allowOverlap := true
+		if anc != nil {
+			allowOverlap = anc.AllowOverlap
+		}
+		if !allowOverlap && !behind {
+			for iter := 0; iter < 16; iter++ {
+				shifted := false
+				for _, prev := range target.placedFloats {
+					if docxRectsOverlap(bounds, prev) {
+						dT := 2.0
+						if anc != nil && anc.DistT > dT {
+							dT = anc.DistT
+						}
+						bounds = gfxgo.RectXYWH(bounds.Min.X, prev.Max.Y+dT, bounds.Width(), bounds.Height())
+						shifted = true
+						break
+					}
+				}
+				if !shifted {
+					break
+				}
+			}
+			if registerExclude && isFlowAnchor && target.hasContent && bounds.Max.Y > target.maxY+0.5 && bounds.Height() <= target.maxY-target.minY+0.5 && !e.balancingMode {
+				nextPage := e.startPage(target.secIdx, target.sec)
+				target = nextPage
+				bounds = gfxgo.RectXYWH(bounds.Min.X, target.minY, bounds.Width(), bounds.Height())
+			}
+		}
+		if !behind {
+			target.placedFloats = append(target.placedFloats, bounds)
+		}
+		return target, bounds
+	}
+	addLayered := func(target *docxPageBuilder, elems []SceneElement, links []SceneLink, behind bool, z int) {
+		if len(elems) > 0 {
+			if behind {
+				target.bgZFloats = append(target.bgZFloats, docxZElement{z: z, elems: elems})
+			} else {
+				target.fgZFloats = append(target.fgZFloats, docxZElement{z: z, elems: elems})
+			}
+		}
+		target.links = append(target.links, links...)
+		target.hasContent = true
+	}
+	addExclude := func(target *docxPageBuilder, bounds gfxgo.Rect, wrap string, anc *WordAnchor) {
+		if !registerExclude || wrap == "" || wrap == "none" {
+			return
+		}
+		dL, dR, dT, dB := docxFloatWrapMargin, docxFloatWrapMargin, docxFloatWrapMargin, docxFloatWrapMargin
+		wt := ""
+		var poly []gfxgo.Point
+		if anc != nil {
+			dL, dR, dT, dB = anc.DistL, anc.DistR, anc.DistT, anc.DistB
+			wt = anc.WrapText
+			poly = anc.WrapPolygon
+		}
+		tL, tW := e.currentColSpan(target)
+		tR := tL + tW
+		exRect := gfxgo.Rect{
+			Min: gfxgo.Pt(math.Max(tL, bounds.Min.X-dL), bounds.Min.Y-dT),
+			Max: gfxgo.Pt(math.Min(tR, bounds.Max.X+dR), bounds.Max.Y+dB),
+		}
+		target.excludes = append(target.excludes, docxFloatExclude{
+			rect:     exRect,
+			wrap:     wrap,
+			wrapText: wt,
+			poly:     poly,
+			polyBox:  bounds,
+			distL:    dL,
+			distR:    dR,
+		})
+	}
+	if fo.image != nil {
+		im := fo.image
+		w, h := im.Width, im.Height
+		if w <= 0 || h <= 0 {
+			w, h = 72, 72
+		}
+		target, bounds := resolveTargetPageAndBounds(im.Anchor, w, h, im.X, im.Y, im.BehindDoc)
+		elems := e.buildImageElementsEx(im, bounds.Min.X, bounds.Min.Y, bounds.Width(), bounds.Height())
+		z := 0
+		if im.Anchor != nil {
+			z = im.Anchor.RelativeHeight
+		}
+		addLayered(target, elems, nil, im.BehindDoc, z)
+		addExclude(target, bounds, im.Wrap, im.Anchor)
+		return
+	}
+	if fo.shape != nil {
+		sh := fo.shape
+		w, h := sh.Width, sh.Height
+		if w <= 0 && h <= 0 && !sh.IsGroup && !sh.IsCanvas {
+			return
+		}
+		target, bounds := resolveTargetPageAndBounds(sh.Anchor, w, h, sh.X, sh.Y, sh.BehindDoc)
+		elems, links := e.buildShapeElementsEx(sh, bounds.Min.X, bounds.Min.Y)
+		z := 0
+		if sh.Anchor != nil {
+			z = sh.Anchor.RelativeHeight
+		}
+		addLayered(target, elems, links, sh.BehindDoc, z)
+		addExclude(target, bounds, sh.Wrap, sh.Anchor)
+		return
+	}
+	if fo.chart != nil {
+		ch := fo.chart
+		target, bounds := resolveTargetPageAndBounds(ch.Anchor, ch.Width, ch.Height, ch.X, ch.Y, ch.BehindDoc)
+		elems := e.buildChartElements(ch, bounds.Min.X, bounds.Min.Y, bounds.Width(), bounds.Height())
+		z := 0
+		if ch.Anchor != nil {
+			z = ch.Anchor.RelativeHeight
+		}
+		addLayered(target, elems, nil, ch.BehindDoc, z)
+		addExclude(target, bounds, ch.Wrap, ch.Anchor)
+		return
+	}
+	if fo.smartArt != nil {
+		sa := fo.smartArt
+		target, bounds := resolveTargetPageAndBounds(sa.Anchor, sa.Width, sa.Height, sa.X, sa.Y, sa.BehindDoc)
+		elems := e.buildSmartArtElements(sa, bounds.Min.X, bounds.Min.Y, bounds.Width(), bounds.Height())
+		z := 0
+		if sa.Anchor != nil {
+			z = sa.Anchor.RelativeHeight
+		}
+		addLayered(target, elems, nil, sa.BehindDoc, z)
+		addExclude(target, bounds, sa.Wrap, sa.Anchor)
+		return
+	}
+	if fo.vml != nil {
+		v := fo.vml
+		elems, hints := e.buildVMLElements(v, pb.width, pb.height)
+		behind := v.BehindDoc
+		z := 0
+		dx, dy := 0.0, 0.0
+		if len(hints) > 0 {
+			h0 := hints[0]
+			z = h0.ZIndex
+			if h0.BehindDoc || h0.IsWatermark {
+				behind = true
+			}
+			if h0.HorizRel == "margin" || h0.HorizRel == "column" || h0.HorizRel == "text" {
+				if h0.HorizAlign == "center" {
+					dx = (baseL+baseR)*0.5 - pb.width*0.5
+				} else if h0.HorizAlign == "" {
+					dx = baseL
+				}
+			} else if h0.HorizRel == "" && h0.HorizAlign == "" && !h0.IsWatermark {
+				dx = baseL
+			}
+			if h0.VertRel == "margin" {
+				if h0.VertAlign == "center" {
+					dy = (pb.minY+pb.maxY)*0.5 - pb.height*0.5
+				} else if h0.VertAlign == "" {
+					dy = pb.minY
+				}
+			} else if (h0.VertRel == "" || h0.VertRel == "paragraph" || h0.VertRel == "line") && h0.VertAlign == "" && !h0.IsWatermark {
+				dy = anchorY
+			}
+			if registerExclude && h0.WrapType != "" && h0.WrapType != "none" {
+				b := gfxgo.RectXYWH(h0.Bounds.Min.X+dx, h0.Bounds.Min.Y+dy, h0.Bounds.Width(), h0.Bounds.Height())
+				addExclude(pb, b, h0.WrapType, &WordAnchor{
+					DistL:    math.Max(h0.MarginLeft, docxFloatWrapMargin),
+					DistR:    math.Max(h0.MarginRight, docxFloatWrapMargin),
+					DistT:    math.Max(h0.MarginTop, docxFloatWrapMargin),
+					DistB:    math.Max(h0.MarginBottom, docxFloatWrapMargin),
+					WrapText: h0.WrapSide,
+				})
+			}
+		}
+		if dx != 0 || dy != 0 {
+			elems = docxTranslateElements(elems, dx, dy)
+		}
+		addLayered(pb, elems, nil, behind, z)
+	}
+}
+
+// layoutFlowParagraph 执行正文段落的分页、按Run延迟浮动锚点定位、首字下沉、孤行控制、跨栏重折行与多栏脚注防覆盖
+// 入参: p 段落指针, contentL 当前栏左边界, availW 可用排版宽度, nextMinH 后续跟随块最小高度
+func (e *docxLayoutEngine) layoutFlowParagraph(p *WordParagraph, contentL, availW, nextMinH float64) {
+	pb := e.curPage
+	revMode := ""
+	if e.doc != nil {
+		revMode = e.doc.RevisionMode
+	}
+	if p.PageBreakBefore && pb.hasContent {
+		pb = e.advanceColumnOrPage()
+		contentL, availW = e.currentColSpan(pb)
+	}
+	gap := 0.0
+	if pb.hasContent {
+		if p.ContextualSpacing && p.StyleID != "" && p.StyleID == pb.prevStyleID {
+			gap = 0
+		} else {
+			gap = math.Max(pb.prevAfter, p.SpaceBefore)
+		}
+	}
+	if p.MathPara != nil {
+		docxEnsureMathNode(p.MathPara)
+	}
+	if p.MathPara != nil && p.MathPara.node != nil && len(p.Runs) == 0 {
+		_, asc, desc := measureOMML(p.MathPara.node, e.fonts, docxDefaultFontSize, gfxgo.Black)
+		mh := math.Max(asc+desc+6.0, 16.0)
+		if pb.hasContent && pb.curY+gap+mh > pb.maxY+0.5 {
+			pb = e.advanceColumnOrPage()
+			if e.balancingMode && e.balanceOverflow {
+				return
+			}
+			contentL, availW = e.currentColSpan(pb)
+			gap = 0
+		}
+		pb.curY += gap
+		for _, bm := range p.Bookmarks {
+			e.bookmarkLocs[bm] = docxBookmarkLoc{page: pb.index, top: pb.curY}
+		}
+		elems, _, rAsc, rDesc := renderOMMLToScene(p.MathPara.node, e.fonts, contentL+p.IndentLeft, pb.curY+asc+2.0, docxDefaultFontSize, gfxgo.Black, math.Max(24.0, availW-p.IndentLeft-p.IndentRight))
+		pb.bodyElements = append(pb.bodyElements, elems...)
+		pb.curY += math.Max(rAsc+rDesc+6.0, mh)
+		pb.hasContent = true
+		pb.prevAfter = p.SpaceAfter
+		pb.prevStyleID = p.StyleID
+		pb.prevBarTabs = nil
+		return
+	}
+	floats := docxCollectParagraphFloats(p)
+	firstTextRunIdx := -1
+	for ri, r := range p.Runs {
+		if docxRunVisible(r, revMode) && (r.Text != "" || r.Tab || r.PTab != nil || r.Math != nil || r.Ruby != nil || (r.Image != nil && r.Image.Inline) || (r.Shape != nil && r.Shape.Inline)) {
+			firstTextRunIdx = ri
+			break
+		}
+	}
+	var headFloats []docxFloatObj
+	var deferredFloats []docxFloatObj
+	for _, fo := range floats {
+		var anc *WordAnchor
+		if fo.image != nil {
+			anc = fo.image.Anchor
+		} else if fo.shape != nil {
+			anc = fo.shape.Anchor
+		} else if fo.chart != nil {
+			anc = fo.chart.Anchor
+		} else if fo.smartArt != nil {
+			anc = fo.smartArt.Anchor
+		}
+		relV := ""
+		if anc != nil {
+			relV = strings.ToLower(strings.TrimSpace(anc.RelFromV))
+		}
+		isPageFixed := relV == "page" || relV == "margin" || relV == "topmargin" || relV == "bottommargin"
+		if isPageFixed || firstTextRunIdx < 0 || fo.runIdx <= firstTextRunIdx {
+			headFloats = append(headFloats, fo)
+		} else {
+			deferredFloats = append(deferredFloats, fo)
+		}
+	}
+	origAvailW := availW
+	dropCharText, dropCharRun, dropPara, dropWholePara := docxExtractDropCap(p, revMode)
+	allItems := e.tokenizeParagraph(dropPara)
+	var barTabs []float64
+	for _, ts := range p.Tabs {
+		if ts.Align == "bar" {
+			barTabs = append(barTabs, ts.Pos)
+		}
+	}
+	lines, _ := e.breakParagraphItems(dropPara, allItems, contentL, availW, pb.curY+gap, true, nil, false, barTabs)
+	if len(lines) == 0 && !dropWholePara {
+		asc, desc, lg := e.fonts.lineMetrics("Calibri", false, false, docxDefaultFontSize)
+		h := math.Max(asc+desc+lg, docxDefaultFontSize*1.15)
+		lines = []docxLineBox{{height: h, ascent: asc, descent: desc, baselineOff: asc, availW: availW}}
+	}
+	totalH := 0.0
+	for _, ln := range lines {
+		totalH += ln.height
+	}
+	pageAvailH := pb.maxY - pb.minY
+	widowOn := p.WidowControl == nil || *p.WidowControl
+	if pb.hasContent && len(lines) > 0 {
+		if p.KeepLines && totalH <= pageAvailH && pb.curY+gap+totalH > pb.maxY+0.5 {
+			pb = e.advanceColumnOrPage()
+			contentL, availW = e.currentColSpan(pb)
+			gap = 0
+		} else if p.KeepNext && totalH+nextMinH <= pageAvailH && pb.curY+gap+totalH+nextMinH > pb.maxY+0.5 {
+			pb = e.advanceColumnOrPage()
+			contentL, availW = e.currentColSpan(pb)
+			gap = 0
+		} else if widowOn && len(lines) == 3 && totalH <= pageAvailH && pb.curY+gap+totalH > pb.maxY+0.5 {
+			pb = e.advanceColumnOrPage()
+			contentL, availW = e.currentColSpan(pb)
+			gap = 0
+		} else if widowOn && len(lines) >= 2 && pb.curY+gap+lines[0].height+lines[1].height > pb.maxY+0.5 && lines[0].height+lines[1].height <= pageAvailH {
+			pb = e.advanceColumnOrPage()
+			contentL, availW = e.currentColSpan(pb)
+			gap = 0
+		} else if pb.curY+gap+lines[0].height > pb.maxY+0.5 {
+			pb = e.advanceColumnOrPage()
+			contentL, availW = e.currentColSpan(pb)
+			gap = 0
+		}
+		if e.balancingMode && e.balanceOverflow {
+			return
+		}
+	}
+	if dropCharText != "" {
+		dcLines := p.DropCap.Lines
+		if dcLines < 1 {
+			dcLines = 3
+		}
+		baseLineH := docxDefaultFontSize * 1.2
+		baseAsc := docxDefaultFontSize * 0.9
+		if len(lines) > 0 {
+			baseLineH = lines[0].height
+			baseAsc = lines[0].ascent
+		}
+		dcHeight := baseLineH*float64(dcLines-1) + baseAsc
+		if pb.hasContent && pb.curY+gap+dcHeight > pb.maxY+0.5 && dcHeight <= pageAvailH {
+			pb = e.advanceColumnOrPage()
+			contentL, availW = e.currentColSpan(pb)
+			gap = 0
+		}
+	}
+	if len(barTabs) > 0 && len(pb.prevBarTabs) > 0 && gap > 0.25 && pb.curY == pb.prevBarY {
+		for _, bx := range barTabs {
+			for _, pbx := range pb.prevBarTabs {
+				if math.Abs(bx-pbx) <= 0.5 {
+					pb.bodyElements = append(pb.bodyElements, SceneElement{
+						Kind: SceneElementPath,
+						Path: &ScenePath{
+							Path:    docxLinePath(contentL+bx, pb.curY, contentL+bx, pb.curY+gap),
+							Stroke:  &SceneStroke{Paint: SolidScenePaint(gfxgo.Black), Width: 0.5, Cap: gfxgo.CapButt, Join: gfxgo.JoinMiter},
+							Matrix:  gfxgo.Identity(),
+							Opacity: 1,
+						},
+					})
+					break
+				}
+			}
+		}
+	}
+	pb.curY += gap
+	for _, fo := range headFloats {
+		e.placeFloatObj(pb, fo, contentL, contentL+availW, pb.curY, true)
+	}
+	if dropCharText != "" {
+		dcLines := p.DropCap.Lines
+		if dcLines < 1 {
+			dcLines = 3
+		}
+		baseLineH := docxDefaultFontSize * 1.2
+		baseAsc := docxDefaultFontSize * 0.9
+		if len(lines) > 0 {
+			baseLineH = lines[0].height
+			baseAsc = lines[0].ascent
+		}
+		dcTargetH := baseLineH*float64(dcLines-1) + baseAsc
+		capRatio := 0.72
+		if face, gid := e.fonts.resolveGlyph(dropCharRun.FontFamily, dropCharRun.Bold, dropCharRun.Italic, 'H'); face != nil && gid != 0 {
+			if gp, ok := e.fonts.glyphOutline(face, gid); ok && !gp.Empty() {
+				if r := gp.Bounds().Height(); r >= 0.50 && r <= 0.95 {
+					capRatio = r
+				}
+			} else if ascVal := face.Ascent(); ascVal > 0 {
+				if r := (ascVal / 1000.0) * 0.85; r >= 0.50 && r <= 0.95 {
+					capRatio = r
+				}
+			}
+		}
+		dcSize := dcTargetH / capRatio
+		dcAsc, _, _ := e.fonts.lineMetrics(dropCharRun.FontFamily, dropCharRun.Bold, dropCharRun.Italic, dcSize)
+		dcCapH := dcSize * capRatio
+		dcBaseline := pb.curY + dcTargetH
+		dcTopY := dcBaseline - dcAsc
+		dcW := e.fonts.measureText(dropCharRun.FontFamily, dropCharRun.Bold, dropCharRun.Italic, dcSize, dropCharText)
+		dcX := contentL + p.IndentLeft
+		if p.DropCap.Type == "margin" {
+			dcX = math.Max(4.0, contentL-dcW-p.DropCap.HSpace-4.0)
+		}
+		st := buildSceneText(e.fonts, dcX, dcTopY, dcSize, dropCharRun.FontFamily, dropCharRun.Bold, dropCharRun.Italic, docxEffectiveColor(dropCharRun.Color), dropCharText)
+		st.Baseline = dcBaseline
+		pb.bodyElements = append(pb.bodyElements, SceneElement{Kind: SceneElementText, Text: st})
+		pb.hasContent = true
+		if p.DropCap.Type != "margin" {
+			exH := math.Max(dcCapH, baseLineH*float64(dcLines))
+			exR := gfxgo.RectXYWH(dcX, pb.curY, dcW+p.DropCap.HSpace+4.0, exH)
+			pb.excludes = append(pb.excludes, docxFloatExclude{rect: exR, wrap: "square", wrapText: "right"})
+		}
+		if dropWholePara {
+			for _, bm := range p.Bookmarks {
+				e.bookmarkLocs[bm] = docxBookmarkLoc{page: pb.index, top: pb.curY}
+			}
+			pb.prevAfter = 0
+			pb.prevStyleID = p.StyleID
+			pb.prevBarTabs = nil
+			return
+		}
+	}
+	if len(pb.excludes) > 0 || len(headFloats) > 0 || dropCharText != "" || math.Abs(availW-origAvailW) > 0.5 {
+		lines, _ = e.breakParagraphItems(dropPara, allItems, contentL, availW, pb.curY, true, nil, false, barTabs)
+		if len(lines) == 0 {
+			asc, desc, lg := e.fonts.lineMetrics("Calibri", false, false, docxDefaultFontSize)
+			h := math.Max(asc+desc+lg, docxDefaultFontSize*1.15)
+			lines = []docxLineBox{{height: h, ascent: asc, descent: desc, baselineOff: asc, availW: availW}}
+		}
+	}
+	for _, bm := range p.Bookmarks {
+		e.bookmarkLocs[bm] = docxBookmarkLoc{page: pb.index, top: pb.curY}
+	}
+	if p.StyleID != "" {
+		if plain := strings.TrimSpace(docxParagraphPlainTextWithMode(p, revMode)); plain != "" {
+			key := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p.StyleID), " ", ""))
+			e.styleRefs = append(e.styleRefs, docxStyleRefRec{page: pb.index, styleKey: key, text: plain})
+			for _, alias := range e.styleAliases[key] {
+				if alias != key {
+					e.styleRefs = append(e.styleRefs, docxStyleRefRec{page: pb.index, styleKey: alias, text: plain})
+				}
+			}
+		}
+	}
+	outlineRecorded := false
+	segStartY := pb.curY
+	segPage := pb
+	segColL := contentL
+	segAvailW := availW
+	flushParaBox := func(target *docxPageBuilder, cL, aW, y0, y1 float64, isFirstSeg, isLastSeg bool) {
+		if y1 <= y0 {
+			return
+		}
+		boxL := cL + p.IndentLeft
+		if p.FirstLine < 0 {
+			boxL = math.Max(cL, boxL+p.FirstLine)
+		}
+		boxR := math.Max(boxL+12.0, cL+aW-p.IndentRight)
+		rect := gfxgo.Rect{Min: gfxgo.Pt(boxL, y0), Max: gfxgo.Pt(boxR, y1)}
+		if p.Shading != nil {
+			bg := *p.Shading
+			if bg.A == 0 {
+				bg.A = 1
+			}
+			target.bgElements = append(target.bgElements, SceneElement{
+				Kind: SceneElementPath,
+				Path: &ScenePath{
+					Path:     docxRectPath(rect),
+					Fill:     SolidScenePaint(bg),
+					FillRule: gfxgo.FillNonZero,
+					Matrix:   gfxgo.Identity(),
+					Opacity:  1,
+				},
+			})
+		}
+		if isFirstSeg && p.Borders[0] != nil {
+			target.bodyElements = append(target.bodyElements, docxEmitBorderElements(rect.Min.X, rect.Min.Y, rect.Max.X, rect.Min.Y, p.Borders[0], p.BorderStyles[0])...)
+		}
+		if p.Borders[1] != nil {
+			target.bodyElements = append(target.bodyElements, docxEmitBorderElements(rect.Max.X, rect.Min.Y, rect.Max.X, rect.Max.Y, p.Borders[1], p.BorderStyles[1])...)
+		}
+		if isLastSeg && p.Borders[2] != nil {
+			target.bodyElements = append(target.bodyElements, docxEmitBorderElements(rect.Min.X, rect.Max.Y, rect.Max.X, rect.Max.Y, p.Borders[2], p.BorderStyles[2])...)
+		}
+		if p.Borders[3] != nil {
+			target.bodyElements = append(target.bodyElements, docxEmitBorderElements(rect.Min.X, rect.Min.Y, rect.Min.X, rect.Max.Y, p.Borders[3], p.BorderStyles[3])...)
+		}
+	}
+	isFirstSeg := true
+	deferredPlaced := make([]bool, len(deferredFloats))
+	linesOnCurPage := 0
+	rebreakCount := 0
+	for li := 0; li < len(lines); {
+		if e.balancingMode && e.balanceOverflow {
+			return
+		}
+		ln := lines[li]
+		needBreak := pb.hasContent && pb.curY+ln.height > pb.maxY+0.5
+		if !needBreak && widowOn && li == len(lines)-2 && len(lines) >= 4 && linesOnCurPage >= 2 && pb.hasContent {
+			if pb.curY+ln.height+lines[li+1].height > pb.maxY+0.5 && pb.curY+ln.height <= pb.maxY+0.5 {
+				needBreak = true
+			}
+		}
+		fnNeedH := 0.0
+		fnCount := 0
+		for _, ip := range ln.items {
+			if ip.item.run.FootnoteID > 0 {
+				fnCount++
+				fnNeedH += e.measureFootnoteHeight(pb, ip.item.run.FootnoteID, e.footnoteSeq+fnCount)
+			}
+		}
+		if fnNeedH > 0 {
+			sepExtra := 0.0
+			if len(pb.footnotes) == 0 {
+				sepExtra = 10.0
+			}
+			fnMaxY := pb.maxY
+			if e.balancingMode && e.balancePageMaxY > 0 {
+				fnMaxY = e.balancePageMaxY
+			}
+			afterBottom := math.Max(pb.curY+ln.height, pb.colMaxBottom)
+			if !needBreak && pb.hasContent && afterBottom+fnNeedH+sepExtra+6.0 > fnMaxY+0.5 && ln.height+fnNeedH+sepExtra+6.0 <= fnMaxY-pb.minY {
+				needBreak = true
+			}
+		}
+		if needBreak {
+			flushParaBox(segPage, segColL, segAvailW, segStartY, pb.curY, isFirstSeg, false)
+			prevAvailW := availW
+			prevExclCount := len(pb.excludes)
+			fnCheckMaxY := pb.maxY
+			if e.balancingMode && e.balancePageMaxY > 0 {
+				fnCheckMaxY = e.balancePageMaxY
+			}
+			if fnNeedH > 0 && pb.colCount > 1 && pb.colMaxBottom+fnNeedH+16.0 > fnCheckMaxY+0.5 {
+				if e.balancingMode {
+					e.balanceOverflow = true
+					return
+				}
+				e.finishColumnRegion(pb)
+				pb = e.startPage(pb.secIdx, pb.sec)
+			} else {
+				pb = e.advanceColumnOrPage()
+				if e.balancingMode && e.balanceOverflow {
+					return
+				}
+			}
+			contentL, availW = e.currentColSpan(pb)
+			segPage = pb
+			segColL = contentL
+			segAvailW = availW
+			segStartY = pb.curY
+			isFirstSeg = false
+			linesOnCurPage = 0
+			if (math.Abs(availW-prevAvailW) > 0.5 || len(pb.excludes) != prevExclCount) && ln.startItem < len(allItems) {
+				remLines, _ := e.breakParagraphItems(dropPara, allItems[ln.startItem:], contentL, availW, pb.curY, true, nil, true, barTabs)
+				if len(remLines) > 0 {
+					for k := range remLines {
+						remLines[k].startItem += ln.startItem
+						remLines[k].endItem += ln.startItem
+					}
+					lines = append(lines[:li], remLines...)
+					continue
+				}
+			}
+			ln = lines[li]
+		}
+		if len(pb.excludes) > 0 {
+			lineL := contentL + dropPara.IndentLeft
+			if li == 0 {
+				lineL += dropPara.FirstLine
+			}
+			lineR := math.Max(lineL+24.0, contentL+availW-dropPara.IndentRight)
+			spans, pushedY := pb.computeEffectiveLineSpans(lineL, lineR, pb.curY, ln.height)
+			if pushedY > pb.curY {
+				if pb.hasContent && pushedY+ln.height > pb.maxY+0.5 {
+					flushParaBox(segPage, segColL, segAvailW, segStartY, pb.curY, isFirstSeg, false)
+					pb = e.advanceColumnOrPage()
+					if e.balancingMode && e.balanceOverflow {
+						return
+					}
+					contentL, availW = e.currentColSpan(pb)
+					segPage = pb
+					segColL = contentL
+					segAvailW = availW
+					segStartY = pb.curY
+					isFirstSeg = false
+					linesOnCurPage = 0
+				} else {
+					pb.curY = pushedY
+				}
+				if rebreakCount < 8 && ln.startItem < len(allItems) {
+					rebreakCount++
+					remLines, _ := e.breakParagraphItems(dropPara, allItems[ln.startItem:], contentL, availW, pb.curY, true, nil, li > 0, barTabs)
+					if len(remLines) > 0 {
+						for k := range remLines {
+							remLines[k].startItem += ln.startItem
+							remLines[k].endItem += ln.startItem
+						}
+						lines = append(lines[:li], remLines...)
+						continue
+					}
+				}
+			} else if rebreakCount < 8 && ln.startItem < len(allItems) && len(spans) > 0 {
+				hitExclude := false
+				for _, ip := range ln.items {
+					if ip.width <= 0 {
+						continue
+					}
+					ix0 := contentL + ln.xOffset + ip.x
+					ix1 := ix0 + ip.width
+					inSpan := false
+					for _, sp := range spans {
+						if ix0 >= sp.L-1.0 && ix1 <= sp.R+1.0 {
+							inSpan = true
+							break
+						}
+					}
+					if !inSpan {
+						hitExclude = true
+						break
+					}
+				}
+				if hitExclude {
+					rebreakCount++
+					remLines, _ := e.breakParagraphItems(dropPara, allItems[ln.startItem:], contentL, availW, pb.curY, true, nil, li > 0, barTabs)
+					if len(remLines) > 0 {
+						for k := range remLines {
+							remLines[k].startItem += ln.startItem
+							remLines[k].endItem += ln.startItem
+						}
+						lines = append(lines[:li], remLines...)
+						continue
+					}
+				}
+			}
+		}
+		placedNewFloat := false
+		for fi, fo := range deferredFloats {
+			if deferredPlaced[fi] {
+				continue
+			}
+			if (ln.maxRunIdx >= fo.runIdx) || li == len(lines)-1 {
+				deferredPlaced[fi] = true
+				e.placeFloatObj(pb, fo, contentL, contentL+availW, pb.curY, true)
+				placedNewFloat = true
+			}
+		}
+		if placedNewFloat && li+1 < len(lines) && lines[li+1].startItem < len(allItems) {
+			nextStart := lines[li+1].startItem
+			remLines, _ := e.breakParagraphItems(dropPara, allItems[nextStart:], contentL, availW, pb.curY+ln.height, true, nil, true, barTabs)
+			if len(remLines) > 0 {
+				for k := range remLines {
+					remLines[k].startItem += nextStart
+					remLines[k].endItem += nextStart
+				}
+				lines = append(lines[:li+1], remLines...)
+			}
+		}
+		if !outlineRecorded && p.OutlineLevel > 0 {
+			outlineRecorded = true
+			e.outlineMarks = append(e.outlineMarks, docxOutlineMark{
+				title: docxParagraphPlainTextWithMode(p, revMode),
+				level: p.OutlineLevel,
+				page:  pb.index,
+				top:   pb.curY,
+			})
+		}
+		for _, ip := range ln.items {
+			if ip.item.run.FootnoteID > 0 {
+				e.enqueueFootnote(pb, ip.item.run.FootnoteID)
+			}
+			if ip.item.run.EndnoteID > 0 {
+				if _, exists := e.usedEndnoteSet[ip.item.run.EndnoteID]; !exists {
+					e.endnoteSeq++
+					e.usedEndnoteSet[ip.item.run.EndnoteID] = e.endnoteSeq
+					e.usedEndnotes = append(e.usedEndnotes, ip.item.run.EndnoteID)
+				}
+			}
+			for _, bm := range ip.item.run.BookmarkNames {
+				e.bookmarkLocs[bm] = docxBookmarkLoc{page: pb.index, top: pb.curY}
+			}
+		}
+		elems, links := e.emitLineElements(p, ln, contentL, pb.curY, "", 0, 0)
+		pb.lineAlignByY[int(math.Round((pb.curY+ln.baselineOff)*2.0))] = strings.ToLower(p.Align)
+		pb.bodyElements = append(pb.bodyElements, elems...)
+		pb.links = append(pb.links, links...)
+		pb.curY += ln.height
+		if pb.curY > pb.colMaxBottom {
+			pb.colMaxBottom = pb.curY
+		}
+		pb.hasContent = true
+		linesOnCurPage++
+		if ln.clearFloat != "" {
+			pb.curY = pb.clearFloatsY(contentL, contentL+availW, pb.curY, ln.clearFloat)
+		}
+		if ln.pageBreakEnd && li < len(lines) {
+			flushParaBox(segPage, segColL, segAvailW, segStartY, pb.curY, isFirstSeg, li == len(lines)-1)
+			if e.balancingMode {
+				e.balanceOverflow = true
+				return
+			}
+			e.finishColumnRegion(pb)
+			prevAvailW := availW
+			pb = e.startPage(pb.secIdx, pb.sec)
+			contentL, availW = e.currentColSpan(pb)
+			segPage = pb
+			segColL = contentL
+			segAvailW = availW
+			segStartY = pb.curY
+			isFirstSeg = false
+			linesOnCurPage = 0
+			if math.Abs(availW-prevAvailW) > 0.5 && li+1 < len(lines) && lines[li+1].startItem < len(allItems) {
+				nextStart := lines[li+1].startItem
+				remLines, _ := e.breakParagraphItems(dropPara, allItems[nextStart:], contentL, availW, pb.curY, true, nil, true, barTabs)
+				if len(remLines) > 0 {
+					for k := range remLines {
+						remLines[k].startItem += nextStart
+						remLines[k].endItem += nextStart
+					}
+					lines = append(lines[:li+1], remLines...)
+				}
+			}
+		} else if ln.colBreakEnd && li < len(lines) {
+			flushParaBox(segPage, segColL, segAvailW, segStartY, pb.curY, isFirstSeg, li == len(lines)-1)
+			prevAvailW := availW
+			pb = e.advanceColumnOrPage()
+			if e.balancingMode && e.balanceOverflow {
+				return
+			}
+			contentL, availW = e.currentColSpan(pb)
+			segPage = pb
+			segColL = contentL
+			segAvailW = availW
+			segStartY = pb.curY
+			isFirstSeg = false
+			linesOnCurPage = 0
+			if math.Abs(availW-prevAvailW) > 0.5 && li+1 < len(lines) && lines[li+1].startItem < len(allItems) {
+				nextStart := lines[li+1].startItem
+				remLines, _ := e.breakParagraphItems(dropPara, allItems[nextStart:], contentL, availW, pb.curY, true, nil, true, barTabs)
+				if len(remLines) > 0 {
+					for k := range remLines {
+						remLines[k].startItem += nextStart
+						remLines[k].endItem += nextStart
+					}
+					lines = append(lines[:li+1], remLines...)
+				}
+			}
+		}
+		li++
+	}
+	flushParaBox(segPage, segColL, segAvailW, segStartY, pb.curY, isFirstSeg, true)
+	pb.prevAfter = p.SpaceAfter
+	pb.prevStyleID = p.StyleID
+	if len(barTabs) > 0 {
+		pb.prevBarTabs = barTabs
+		pb.prevBarY = pb.curY
+	} else {
+		pb.prevBarTabs = nil
+	}
+}
+
+// measureRunToken 按字符间距与横向缩放精准测量单段文本字形与总宽
+// 入参: r 文本Run, effSize 生效字号, tok 文本片段
+// 返回: []positionedGlyph 定位字形切片, float64 文本总宽度
+func (e *docxLayoutEngine) measureRunToken(r WordRun, effSize float64, tok string) ([]positionedGlyph, float64) {
+	gl, w := e.fonts.measureRunes(r.FontFamily, r.Bold, r.Italic, effSize, tok)
+	scaleX := r.CharScaleX
+	if scaleX <= 0 {
+		scaleX = 1.0
+	}
+	if scaleX != 1.0 || r.CharSpacing != 0 {
+		w = w*scaleX + float64(len(gl))*r.CharSpacing
+	}
+	return gl, math.Max(0, w)
+}
+
+// tokenizeParagraph 将段落拆分为支持UAX#14断词、CJK避头尾开关、SmallCaps整词绑定、DocGrid字距与修订模式的最小原子列表
+// 入参: p 段落指针
+// 返回: []docxInlineItem 内联原子切片
+func (e *docxLayoutEngine) tokenizeParagraph(p *WordParagraph) []docxInlineItem {
+	var items []docxInlineItem
+	kinsokuOn := p.Kinsoku == nil || *p.Kinsoku
+	revMode := ""
+	if e.doc != nil {
+		revMode = e.doc.RevisionMode
+	}
+	charGridExtra := 0.0
+	if e.curPage != nil && e.curPage.sec != nil && e.curPage.sec.DocGrid != nil {
+		dg := e.curPage.sec.DocGrid
+		snap := p.SnapToGrid == nil || *p.SnapToGrid
+		if snap && dg.CharSpace != 0 && (strings.EqualFold(dg.Type, "linesAndChars") || strings.EqualFold(dg.Type, "snapToChars")) {
+			charGridExtra = dg.CharSpace
+		}
+	}
+	appendTextRun := func(r WordRun, text string, runIdx int) {
+		if text == "" || !docxRunVisible(r, revMode) {
+			return
+		}
+		if strings.EqualFold(revMode, "all") && r.Revision != nil {
+			if strings.EqualFold(r.Revision.Type, "ins") {
+				r.Underline = true
+			} else if strings.EqualFold(r.Revision.Type, "del") {
+				r.Strikeout = true
+			}
+		}
+		if r.Caps {
+			text = strings.ToUpper(text)
+		}
+		origSize := r.FontSize
+		if origSize <= 0 {
+			origSize = docxDefaultFontSize
+		}
+		effSize := origSize
+		yShift := -r.Position
+		if r.Superscript {
+			effSize = origSize * 0.65
+			yShift -= origSize * 0.35
+		} else if r.Subscript {
+			effSize = origSize * 0.65
+			yShift += origSize * 0.15
+		}
+		asc, desc, lg := e.fonts.lineMetrics(r.FontFamily, r.Bold, r.Italic, effSize)
+		emitWordToken := func(tok string, isRTL bool) {
+			if tok == "" {
+				return
+			}
+			if r.SmallCaps {
+				rs := []rune(tok)
+				firstSeg := true
+				for i := 0; i < len(rs); {
+					isLow := docxIsSmallCapLower(rs[i])
+					j := i + 1
+					for j < len(rs) && docxIsSmallCapLower(rs[j]) == isLow {
+						j++
+					}
+					segTxt := string(rs[i:j])
+					segRun := r
+					segSize, segAsc, segDesc, segLg := effSize, asc, desc, lg
+					if isLow {
+						segRun.SmallCaps = false
+						segSize = effSize * 0.80
+						segAsc, segDesc, segLg = e.fonts.lineMetrics(r.FontFamily, r.Bold, r.Italic, segSize)
+						segTxt = strings.ToUpper(segTxt)
+					}
+					gl, w := e.measureRunToken(segRun, segSize, segTxt)
+					items = append(items, docxInlineItem{
+						kind: docxInlineText, text: segTxt, run: segRun, runIdx: runIdx, fontSize: segSize,
+						ascent: segAsc, descent: segDesc, lineGap: segLg, width: w, height: segAsc + segDesc,
+						yShift: yShift, isRTL: isRTL, noBreakBefore: !firstSeg, glyphs: gl,
+					})
+					firstSeg = false
+					i = j
+				}
+				return
+			}
+			cleanTok := strings.ReplaceAll(tok, "\u2011", "-")
+			gl, w := e.measureRunToken(r, effSize, cleanTok)
+			items = append(items, docxInlineItem{
+				kind: docxInlineText, text: cleanTok, run: r, runIdx: runIdx, fontSize: effSize,
+				ascent: asc, descent: desc, lineGap: lg, width: w, height: asc + desc,
+				yShift: yShift, isRTL: isRTL, glyphs: gl,
+			})
+		}
+		tokens := splitLineBreakTokens(text)
+		for _, tok := range tokens {
+			if tok == "" || tok == "\r" {
+				continue
+			}
+			if tok == "\r\n" || tok == "\n" {
+				items = append(items, docxInlineItem{kind: docxInlineBreak, run: r, runIdx: runIdx, fontSize: effSize, ascent: asc, descent: desc, lineGap: lg})
+				continue
+			}
+			if tok == "\t" {
+				items = append(items, docxInlineItem{kind: docxInlineTab, run: r, runIdx: runIdx, fontSize: effSize, ascent: asc, descent: desc, lineGap: lg})
+				continue
+			}
+			if tok == "\u00AD" {
+				items = append(items, docxInlineItem{kind: docxInlineText, text: "", run: r, runIdx: runIdx, fontSize: effSize, ascent: asc, descent: desc, lineGap: lg, softHyphen: true})
+				continue
+			}
+			if tok == " " {
+				gl, w := e.measureRunToken(r, effSize, " ")
+				items = append(items, docxInlineItem{
+					kind: docxInlineText, text: " ", run: r, runIdx: runIdx, fontSize: effSize,
+					ascent: asc, descent: desc, lineGap: lg, width: w, height: asc + desc,
+					yShift: yShift, isSpace: true, isRTL: r.RTL, glyphs: gl,
+				})
+				continue
+			}
+			if strings.ContainsRune(tok, '\u00AD') {
+				subParts := strings.Split(tok, "\u00AD")
+				for si, sp := range subParts {
+					if sp != "" {
+						emitWordToken(sp, r.RTL || containsRTLRune(sp))
+					}
+					if si < len(subParts)-1 {
+						items = append(items, docxInlineItem{kind: docxInlineText, text: "", run: r, runIdx: runIdx, fontSize: effSize, ascent: asc, descent: desc, lineGap: lg, softHyphen: true})
+					}
+				}
+				continue
+			}
+			firstR, _ := utf8.DecodeRuneInString(tok)
+			if len([]rune(tok)) == 1 && !isBreakableWordRune(firstR) {
+				gl, w := e.measureRunToken(r, effSize, tok)
+				cjk := isCJKRune(firstR)
+				if cjk && charGridExtra != 0 {
+					w = math.Max(1.0, w+charGridExtra)
+				}
+				noStart, noEnd := false, false
+				if kinsokuOn {
+					noStart = isKinsokuLineStartForbidden(firstR)
+					noEnd = isKinsokuLineEndForbidden(firstR)
+				}
+				items = append(items, docxInlineItem{
+					kind: docxInlineText, text: tok, run: r, runIdx: runIdx, fontSize: effSize,
+					ascent: asc, descent: desc, lineGap: lg, width: w, height: asc + desc,
+					yShift: yShift, isCJK: cjk, isRTL: r.RTL || containsRTLRune(tok),
+					noStart: noStart, noEnd: noEnd, glyphs: gl,
+				})
+				continue
+			}
+			emitWordToken(tok, r.RTL || containsRTLRune(tok))
+		}
+	}
+	if p.ListBulletImage != nil && len(p.ListBulletImage.Data) > 0 {
+		im := p.ListBulletImage
+		w, h := im.Width, im.Height
+		if w <= 0 {
+			w = 9.0
+		}
+		if h <= 0 {
+			h = 9.0
+		}
+		items = append(items, docxInlineItem{kind: docxInlineImage, run: WordRun{Image: im}, runIdx: -1, width: w, height: h, ascent: h})
+		if p.ListSuffix == "tab" {
+			items = append(items, docxInlineItem{kind: docxInlineTab, runIdx: -1, fontSize: docxDefaultFontSize, ascent: h})
+		}
+	} else if p.ListLabel != "" {
+		lblRun := WordRun{FontFamily: "Calibri", FontSize: docxDefaultFontSize, Color: gfxgo.Black}
+		if p.ListLabelRun != nil {
+			lblRun = *p.ListLabelRun
+			lblRun.Text = ""
+			lblRun.LinkURI = ""
+		} else if len(p.Runs) > 0 {
+			lblRun = p.Runs[0]
+			lblRun.Text = ""
+			lblRun.LinkURI = ""
+			lblRun.Underline = false
+			lblRun.Strikeout = false
+			lblRun.Image = nil
+			lblRun.Shape = nil
+		}
+		appendTextRun(lblRun, p.ListLabel, -1)
+		if p.ListSuffix == "tab" {
+			sz := lblRun.FontSize
+			if sz <= 0 {
+				sz = docxDefaultFontSize
+			}
+			asc, desc, lg := e.fonts.lineMetrics(lblRun.FontFamily, lblRun.Bold, lblRun.Italic, sz)
+			items = append(items, docxInlineItem{kind: docxInlineTab, run: lblRun, runIdx: -1, fontSize: sz, ascent: asc, descent: desc, lineGap: lg})
+		}
+	}
+	var flatRuns []WordRun
+	var flatRunIndices []int
+	var expandRuns func(runs []WordRun, origIdx int)
+	expandRuns = func(runs []WordRun, origIdx int) {
+		for ri, r := range runs {
+			useIdx := ri
+			if origIdx >= 0 {
+				useIdx = origIdx
+			}
+			if !docxRunVisible(r, revMode) {
+				continue
+			}
+			if r.SDT != nil {
+				expandRuns(r.SDT.Runs, useIdx)
+				continue
+			}
+			flatRuns = append(flatRuns, r)
+			flatRunIndices = append(flatRunIndices, useIdx)
+		}
+	}
+	expandRuns(p.Runs, -1)
+	for fi, r := range flatRuns {
+		ri := flatRunIndices[fi]
+		noteLabelEmitted := false
+		if r.FootnoteID > 0 {
+			fnRun := r
+			fnRun.Superscript = true
+			num := e.footnoteSeq + 1
+			appendTextRun(fnRun, strconv.Itoa(num), ri)
+			noteLabelEmitted = true
+		}
+		if r.EndnoteID > 0 {
+			enRun := r
+			enRun.Superscript = true
+			seq := e.endnoteSeq + 1
+			if ex, ok := e.usedEndnoteSet[r.EndnoteID]; ok {
+				seq = ex
+			}
+			appendTextRun(enRun, strings.ToLower(docxFormatRoman(seq)), ri)
+			noteLabelEmitted = true
+		}
+		if r.Tab {
+			sz := r.FontSize
+			if sz <= 0 {
+				sz = docxDefaultFontSize
+			}
+			asc, desc, lg := e.fonts.lineMetrics(r.FontFamily, r.Bold, r.Italic, sz)
+			items = append(items, docxInlineItem{kind: docxInlineTab, run: r, runIdx: ri, fontSize: sz, ascent: asc, descent: desc, lineGap: lg})
+		}
+		if r.PTab != nil {
+			sz := r.FontSize
+			if sz <= 0 {
+				sz = docxDefaultFontSize
+			}
+			asc, desc, lg := e.fonts.lineMetrics(r.FontFamily, r.Bold, r.Italic, sz)
+			items = append(items, docxInlineItem{kind: docxInlinePTab, run: r, runIdx: ri, fontSize: sz, ascent: asc, descent: desc, lineGap: lg, tabAlign: r.PTab.Align, tabLeader: r.PTab.Leader})
+		}
+		if r.Text != "" && !noteLabelEmitted {
+			appendTextRun(r, r.Text, ri)
+		}
+		if r.Math != nil {
+			docxEnsureMathNode(r.Math)
+		}
+		if r.Math != nil && r.Math.node != nil {
+			sz := r.FontSize
+			if sz <= 0 {
+				sz = docxDefaultFontSize
+			}
+			mw, mAsc, mDesc := measureOMML(r.Math.node, e.fonts, sz, docxEffectiveColor(r.Color))
+			items = append(items, docxInlineItem{kind: docxInlineMath, run: r, runIdx: ri, fontSize: sz, width: mw, height: mAsc + mDesc, ascent: mAsc, descent: mDesc})
+		}
+		if r.Ruby != nil {
+			sz := r.FontSize
+			if sz <= 0 {
+				sz = docxDefaultFontSize
+			}
+			if r.Ruby.BaseSize > 0 {
+				sz = r.Ruby.BaseSize
+			}
+			rtSz := r.Ruby.FontSize
+			if rtSz <= 0 {
+				rtSz = math.Max(sz*0.5, 5.0)
+			}
+			baseW, rtW := 0.0, 0.0
+			for _, br := range r.Ruby.Base {
+				bs := br.FontSize
+				if bs <= 0 {
+					bs = sz
+				}
+				baseW += e.fonts.measureText(br.FontFamily, br.Bold, br.Italic, bs, br.Text)
+			}
+			for _, rr := range r.Ruby.RT {
+				rs := rr.FontSize
+				if rs <= 0 {
+					rs = rtSz
+				}
+				rtW += e.fonts.measureText(rr.FontFamily, rr.Bold, rr.Italic, rs, rr.Text)
+			}
+			bAsc, bDesc, bLg := e.fonts.lineMetrics(r.FontFamily, r.Bold, r.Italic, sz)
+			rAsc, rDesc, _ := e.fonts.lineMetrics(r.FontFamily, false, false, rtSz)
+			raise := r.Ruby.Raise
+			if raise <= 0 {
+				raise = bAsc + 1.0
+			}
+			totAsc := math.Max(bAsc, raise+rAsc)
+			items = append(items, docxInlineItem{
+				kind: docxInlineRuby, run: r, runIdx: ri, fontSize: sz,
+				width: math.Max(baseW, rtW), height: totAsc + bDesc + rDesc*0.2,
+				ascent: totAsc, descent: bDesc, lineGap: bLg,
+			})
+		}
+		if r.Image != nil && r.Image.Inline {
+			w, h := r.Image.Width, r.Image.Height
+			if w <= 0 {
+				w = 72
+			}
+			if h <= 0 {
+				h = 72
+			}
+			items = append(items, docxInlineItem{kind: docxInlineImage, run: r, runIdx: ri, width: w, height: h, ascent: h})
+		}
+		if r.Shape != nil && r.Shape.Inline {
+			w, h := r.Shape.Width, r.Shape.Height
+			if w <= 0 {
+				w = 72
+			}
+			if h <= 0 {
+				h = 36
+			}
+			items = append(items, docxInlineItem{kind: docxInlineShape, run: r, runIdx: ri, width: w, height: h, ascent: h})
+		}
+		if r.Chart != nil && r.Chart.Inline {
+			w, h := r.Chart.Width, r.Chart.Height
+			if w <= 0 {
+				w = 240
+			}
+			if h <= 0 {
+				h = 150
+			}
+			items = append(items, docxInlineItem{kind: docxInlineChart, run: r, runIdx: ri, width: w, height: h, ascent: h})
+		}
+		if r.SmartArt != nil && r.SmartArt.Inline {
+			w, h := r.SmartArt.Width, r.SmartArt.Height
+			if w <= 0 {
+				w = 240
+			}
+			if h <= 0 {
+				h = 120
+			}
+			items = append(items, docxInlineItem{kind: docxInlineSmartArt, run: r, runIdx: ri, width: w, height: h, ascent: h})
+		}
+		if r.VML != nil && r.VML.Inline {
+			w, h := r.VML.Width, r.VML.Height
+			if w <= 0 {
+				w = 72
+			}
+			if h <= 0 {
+				h = 48
+			}
+			items = append(items, docxInlineItem{kind: docxInlineVML, run: r, runIdx: ri, width: w, height: h, ascent: h})
+		}
+		if r.Break {
+			sz := r.FontSize
+			if sz <= 0 {
+				sz = docxDefaultFontSize
+			}
+			asc, desc, lg := e.fonts.lineMetrics(r.FontFamily, r.Bold, r.Italic, sz)
+			items = append(items, docxInlineItem{kind: docxInlineBreak, run: r, runIdx: ri, fontSize: sz, ascent: asc, descent: desc, lineGap: lg})
+		}
+		if r.PageBreak {
+			sz := r.FontSize
+			if sz <= 0 {
+				sz = docxDefaultFontSize
+			}
+			asc, desc, lg := e.fonts.lineMetrics(r.FontFamily, r.Bold, r.Italic, sz)
+			items = append(items, docxInlineItem{kind: docxInlinePageBreak, run: r, runIdx: ri, fontSize: sz, ascent: asc, descent: desc, lineGap: lg})
+		}
+		if r.ColumnBreak {
+			sz := r.FontSize
+			if sz <= 0 {
+				sz = docxDefaultFontSize
+			}
+			asc, desc, lg := e.fonts.lineMetrics(r.FontFamily, r.Bold, r.Italic, sz)
+			items = append(items, docxInlineItem{kind: docxInlineColBreak, run: r, runIdx: ri, fontSize: sz, ascent: asc, descent: desc, lineGap: lg})
+		}
+	}
+	return items
+}
+
+// splitOverwideWord 将超过整行可用宽度的超长西文单词按字符安全切分
+// 入参: item 超宽内联原子, maxW 最大可用行宽
+// 返回: docxInlineItem 切分前半部分原子, docxInlineItem 剩余后半部分原子, bool 是否成功切分
+func (e *docxLayoutEngine) splitOverwideWord(item docxInlineItem, maxW float64) (docxInlineItem, docxInlineItem, bool) {
+	runes := []rune(item.text)
+	if len(runes) <= 1 {
+		return item, docxInlineItem{}, false
+	}
+	scaleX := item.run.CharScaleX
+	if scaleX <= 0 {
+		scaleX = 1.0
+	}
+	acc := 0.0
+	splitAt := 0
+	for i := range runes {
+		adv := 0.0
+		if i < len(item.glyphs) {
+			adv = item.glyphs[i].Advance*scaleX + item.run.CharSpacing
+		} else {
+			adv = e.fonts.measureText(item.run.FontFamily, item.run.Bold, item.run.Italic, item.fontSize, string(runes[i]))*scaleX + item.run.CharSpacing
+		}
+		if splitAt > 0 && acc+adv > maxW {
+			break
+		}
+		acc += adv
+		splitAt = i + 1
+	}
+	if splitAt <= 0 || splitAt >= len(runes) {
+		return item, docxInlineItem{}, false
+	}
+	headTxt := string(runes[:splitAt])
+	tailTxt := string(runes[splitAt:])
+	gl1, w1 := e.measureRunToken(item.run, item.fontSize, headTxt)
+	gl2, w2 := e.measureRunToken(item.run, item.fontSize, tailTxt)
+	head := item
+	head.text = headTxt
+	head.width = w1
+	head.glyphs = gl1
+	tail := item
+	tail.text = tailTxt
+	tail.width = w2
+	tail.glyphs = gl2
+	return head, tail, true
+}
+
+// findNextTabStop 按段落自定义制表位、悬挂缩进隐式制表位与默认制表位间隔解析下一制表目标
+// 入参: p 段落指针, absX 当前行内绝对横坐标, isFirstLine 是否为段落首行
+// 返回: float64 下一制表位坐标, string 对齐方式, string 前导符样式
+func (e *docxLayoutEngine) findNextTabStop(p *WordParagraph, absX float64, isFirstLine bool) (float64, string, string) {
+	if isFirstLine && p.FirstLine < 0 && absX < p.IndentLeft-0.5 {
+		hasEarlier := false
+		for _, ts := range p.Tabs {
+			if ts.Align != "bar" && ts.Align != "clear" && ts.Pos > absX+0.5 && ts.Pos < p.IndentLeft-0.5 {
+				hasEarlier = true
+				break
+			}
+		}
+		if !hasEarlier {
+			return p.IndentLeft, "left", ""
+		}
+	}
+	for _, ts := range p.Tabs {
+		if ts.Align == "bar" || ts.Align == "clear" {
+			continue
+		}
+		if ts.Pos > absX+0.5 {
+			return ts.Pos, ts.Align, ts.Leader
+		}
+	}
+	step := e.tabStop
+	if step <= 0 {
+		step = docxDefaultTabStop
+	}
+	nextPos := (math.Floor((absX+0.01)/step) + 1.0) * step
+	return nextPos, "left", ""
+}
+
+// breakParagraph 对段落执行中英文混排折行并返回行盒切片与总高度
+// 入参: p 段落指针, baseL 排版左边界, availW 可用排版宽度, startY 起始纵坐标, useFloats 是否参与页面浮动绕排
+// 返回: []docxLineBox 折行结果切片, float64 段落总高度
+func (e *docxLayoutEngine) breakParagraph(p *WordParagraph, baseL, availW, startY float64, useFloats bool) ([]docxLineBox, float64) {
+	items := e.tokenizeParagraph(p)
+	if len(items) == 0 {
+		return nil, 0
+	}
+	var barTabs []float64
+	for _, ts := range p.Tabs {
+		if ts.Align == "bar" {
+			barTabs = append(barTabs, ts.Pos)
+		}
+	}
+	return e.breakParagraphItems(p, items, baseL, availW, startY, useFloats, nil, false, barTabs)
+}
+
+// breakParagraphItems 对给定原子切片执行多段同行绕排(bothSides/through)、CJK字距压缩、行尾标点悬挂与精确制表位折行
+// 入参: p 段落指针, origItems 原始内联原子切片, baseL 排版左边界, availW 可用排版宽度, startY 起始纵坐标, useFloats 是否启用页面浮动绕排, localExcludes 容器局部排除区切片, isContinuation 是否为跨栏续排段, barTabs 竖线制表位坐标切片
+// 返回: []docxLineBox 折行结果切片, float64 段落总高度
+func (e *docxLayoutEngine) breakParagraphItems(p *WordParagraph, origItems []docxInlineItem, baseL, availW, startY float64, useFloats bool, localExcludes []docxFloatExclude, isContinuation bool, barTabs []float64) ([]docxLineBox, float64) {
+	if len(origItems) == 0 {
+		return nil, 0
+	}
+	items := append([]docxInlineItem(nil), origItems...)
+	autoDE := p.AutoSpaceDE == nil || *p.AutoSpaceDE
+	autoDN := p.AutoSpaceDN == nil || *p.AutoSpaceDN
+	hangPunct := p.HangingPunct != nil && *p.HangingPunct
+	var lines []docxLineBox
+	curY := startY
+	lineIdx := 0
+	lineSpans := func(li int, estH float64) []docxHorizSpan {
+		lOff := p.IndentLeft
+		if li == 0 && !isContinuation {
+			lOff += p.FirstLine
+		}
+		rOff := p.IndentRight
+		l := baseL + lOff
+		r := baseL + availW - rOff
+		if r-l < 24.0 {
+			r = l + 24.0
+		}
+		if len(localExcludes) > 0 {
+			sp, ny := docxComputeExcludesSpans(localExcludes, l, r, curY, estH)
+			curY = ny
+			return sp
+		}
+		if useFloats && e.curPage != nil && len(e.curPage.excludes) > 0 {
+			sp, ny := e.curPage.computeEffectiveLineSpans(l, r, curY, estH)
+			curY = ny
+			return sp
+		}
+		return []docxHorizSpan{{L: l, R: r}}
+	}
+	type segChunk struct {
+		span  docxHorizSpan
+		items []docxInlineItem
+	}
+	curSpans := lineSpans(0, 14.0)
+	spanIdx := 0
+	var rowChunks []segChunk
+	var cur []docxInlineItem
+	curX := 0.0
+	curLineStartItem := 0
+	curSpan := func() docxHorizSpan {
+		if spanIdx < len(curSpans) {
+			return curSpans[spanIdx]
+		}
+		return docxHorizSpan{L: baseL + p.IndentLeft, R: baseL + availW - p.IndentRight}
+	}
+	curSpanAvail := func() float64 {
+		sp := curSpan()
+		return math.Max(24.0, sp.R-sp.L)
+	}
+	curSpanOff := func() float64 {
+		return curSpan().L - baseL
+	}
+	trimTrailingSpaces := func(list []docxInlineItem, hardBreak bool) []docxInlineItem {
+		filtered := list[:0]
+		for _, ci := range list {
+			if ci.softHyphen && ci.text == "" {
+				continue
+			}
+			filtered = append(filtered, ci)
+		}
+		list = filtered
+		for len(list) > 0 && list[len(list)-1].isSpace && !hardBreak {
+			list = list[:len(list)-1]
+		}
+		return list
+	}
+	flushVisualLine := func(endIdx int, hardBreak, pageBreakEnd, colBreakEnd, isLast bool, clearFloat string) {
+		cur = trimTrailingSpaces(cur, hardBreak)
+		if len(rowChunks) == 0 {
+			sp := curSpan()
+			box := e.finalizeLineBox(p, cur, sp.L-baseL, math.Max(24.0, sp.R-sp.L), hardBreak, pageBreakEnd, colBreakEnd, isLast, clearFloat, barTabs)
+			box.startItem = curLineStartItem
+			box.endItem = endIdx
+			box.firstRunIdx, box.maxRunIdx = -1, -1
+			for _, ip := range box.items {
+				if ip.item.runIdx >= 0 {
+					if box.firstRunIdx < 0 || ip.item.runIdx < box.firstRunIdx {
+						box.firstRunIdx = ip.item.runIdx
+					}
+					if ip.item.runIdx > box.maxRunIdx {
+						box.maxRunIdx = ip.item.runIdx
+					}
+				}
+			}
+			lines = append(lines, box)
+			curY += box.height
+		} else {
+			if len(cur) > 0 {
+				rowChunks = append(rowChunks, segChunk{span: curSpan(), items: append([]docxInlineItem(nil), cur...)})
+			}
+			originL := rowChunks[0].span.L
+			var mergedPos []docxLineItemPos
+			maxH, maxAsc, maxDesc, maxBase := 0.0, 0.0, 0.0, 0.0
+			totalCW := 0.0
+			for ci, ch := range rowChunks {
+				spW := math.Max(24.0, ch.span.R-ch.span.L)
+				subLast := isLast && ci == len(rowChunks)-1
+				subBox := e.finalizeLineBox(p, ch.items, ch.span.L-baseL, spW, hardBreak, pageBreakEnd, colBreakEnd, subLast, clearFloat, nil)
+				if subBox.height > maxH {
+					maxH = subBox.height
+				}
+				if subBox.ascent > maxAsc {
+					maxAsc = subBox.ascent
+				}
+				if subBox.descent > maxDesc {
+					maxDesc = subBox.descent
+				}
+				if subBox.baselineOff > maxBase {
+					maxBase = subBox.baselineOff
+				}
+				relShift := ch.span.L - originL
+				for _, ip := range subBox.items {
+					ip.x += relShift
+					mergedPos = append(mergedPos, ip)
+				}
+				totalCW += subBox.contentW
+			}
+			box := docxLineBox{
+				items:        mergedPos,
+				xOffset:      originL - baseL,
+				availW:       rowChunks[len(rowChunks)-1].span.R - originL,
+				contentW:     totalCW,
+				height:       maxH,
+				ascent:       maxAsc,
+				descent:      maxDesc,
+				baselineOff:  maxBase,
+				pageBreakEnd: pageBreakEnd,
+				colBreakEnd:  colBreakEnd,
+				clearFloat:   clearFloat,
+				barTabs:      barTabs,
+				startItem:    curLineStartItem,
+				endItem:      endIdx,
+				firstRunIdx:  -1,
+				maxRunIdx:    -1,
+			}
+			for _, ip := range box.items {
+				if ip.item.runIdx >= 0 {
+					if box.firstRunIdx < 0 || ip.item.runIdx < box.firstRunIdx {
+						box.firstRunIdx = ip.item.runIdx
+					}
+					if ip.item.runIdx > box.maxRunIdx {
+						box.maxRunIdx = ip.item.runIdx
+					}
+				}
+			}
+			lines = append(lines, box)
+			curY += box.height
+		}
+		lineIdx++
+		cur = nil
+		rowChunks = nil
+		curX = 0
+		curLineStartItem = endIdx
+		curSpans = lineSpans(lineIdx, 14.0)
+		spanIdx = 0
+	}
+	advanceSpanOrFlush := func(endIdx int) {
+		if spanIdx+1 < len(curSpans) {
+			trimmed := trimTrailingSpaces(cur, false)
+			rowChunks = append(rowChunks, segChunk{span: curSpan(), items: append([]docxInlineItem(nil), trimmed...)})
+			cur = nil
+			curX = 0
+			spanIdx++
+			return
+		}
+		flushVisualLine(endIdx, false, false, false, false, "")
+	}
+	measureTabSegWidth := func(startIdx int, stopAtDecimal bool) float64 {
+		sw := 0.0
+		if stopAtDecimal {
+			hasDot := false
+			for k := startIdx; k < len(items); k++ {
+				nk := items[k]
+				if nk.kind == docxInlineTab || nk.kind == docxInlinePTab || nk.kind == docxInlineBreak || nk.kind == docxInlinePageBreak || nk.kind == docxInlineColBreak {
+					break
+				}
+				if nk.kind == docxInlineText && strings.IndexByte(nk.text, '.') >= 0 {
+					hasDot = true
+					break
+				}
+			}
+			decSep := byte('.')
+			if !hasDot {
+				decSep = ','
+			}
+			for k := startIdx; k < len(items); k++ {
+				nk := items[k]
+				if nk.kind == docxInlineTab || nk.kind == docxInlinePTab || nk.kind == docxInlineBreak || nk.kind == docxInlinePageBreak || nk.kind == docxInlineColBreak {
+					break
+				}
+				if nk.kind == docxInlineText {
+					if dot := strings.IndexByte(nk.text, decSep); dot >= 0 {
+						_, pw := e.measureRunToken(nk.run, nk.fontSize, nk.text[:dot])
+						return sw + pw
+					}
+				}
+				sw += nk.width
+			}
+			return sw
+		}
+		for k := startIdx; k < len(items); k++ {
+			nk := items[k]
+			if nk.kind == docxInlineTab || nk.kind == docxInlinePTab || nk.kind == docxInlineBreak || nk.kind == docxInlinePageBreak || nk.kind == docxInlineColBreak {
+				break
+			}
+			sw += nk.width
+		}
+		return sw
+	}
+	for idx := 0; idx < len(items); {
+		it := items[idx]
+		curAvail := curSpanAvail()
+		curOff := curSpanOff()
+		if it.softHyphen {
+			cur = append(cur, it)
+			idx++
+			continue
+		}
+		if it.kind == docxInlineBreak {
+			flushVisualLine(idx+1, true, false, false, idx == len(items)-1, it.run.BreakClear)
+			idx++
+			continue
+		}
+		if it.kind == docxInlinePageBreak {
+			flushVisualLine(idx+1, true, true, false, idx == len(items)-1, "")
+			idx++
+			continue
+		}
+		if it.kind == docxInlineColBreak {
+			flushVisualLine(idx+1, true, false, true, idx == len(items)-1, "")
+			idx++
+			continue
+		}
+		if it.kind == docxInlinePTab {
+			targetW := curAvail
+			if it.run.PTab != nil && it.run.PTab.RelativeTo == "margin" {
+				targetW = availW - curOff
+			}
+			segW := measureTabSegWidth(idx+1, false)
+			var destX float64
+			switch it.tabAlign {
+			case "center":
+				destX = targetW*0.5 - segW*0.5
+			case "right":
+				destX = targetW - segW
+			default:
+				destX = curX
+			}
+			it.width = math.Max(destX-curX, 2.0)
+			cur = append(cur, it)
+			curX += it.width
+			idx++
+			continue
+		}
+		if it.kind == docxInlineTab {
+			absX := curOff + curX
+			targetPos, tabAlign, leader := e.findNextTabStop(p, absX, lineIdx == 0 && !isContinuation)
+			it.tabAlign = tabAlign
+			it.tabLeader = leader
+			relTarget := targetPos - curOff
+			segW := measureTabSegWidth(idx+1, false)
+			switch tabAlign {
+			case "center":
+				it.width = math.Max(relTarget-curX-segW*0.5, 2.0)
+			case "right":
+				it.width = math.Max(relTarget-curX-segW, 2.0)
+			case "decimal":
+				decW := measureTabSegWidth(idx+1, true)
+				it.width = math.Max(relTarget-curX-decW, 2.0)
+			default:
+				it.width = math.Max(relTarget-curX, 4.0)
+			}
+			needTabBreak := false
+			if len(cur) > 0 {
+				if tabAlign == "left" && curX+it.width > curAvail+0.5 {
+					needTabBreak = true
+				} else if (tabAlign == "center" || tabAlign == "right" || tabAlign == "decimal") && curX+it.width+segW > curAvail+0.5 && segW <= curAvail {
+					needTabBreak = true
+				}
+			}
+			if needTabBreak {
+				advanceSpanOrFlush(idx)
+				continue
+			}
+			cur = append(cur, it)
+			curX += it.width
+			idx++
+			continue
+		}
+		if len(cur) == 0 && it.isSpace && (lineIdx > 0 || spanIdx > 0) {
+			idx++
+			continue
+		}
+		kern := 0.0
+		if len(cur) > 0 {
+			kern = docxPairKern(cur[len(cur)-1], it, autoDE, autoDN)
+		}
+		if len(cur) > 0 && curX+kern+it.width > curAvail+0.5 {
+			if it.isSpace {
+				advanceSpanOrFlush(idx + 1)
+				idx++
+				continue
+			}
+			if hangPunct && it.kind == docxInlineText && len([]rune(it.text)) == 1 && curX <= curAvail+0.5 {
+				r0, _ := utf8.DecodeRuneInString(it.text)
+				if docxIsHangingPunctRune(r0) {
+					cur = append(cur, it)
+					curX += kern + it.width
+					idx++
+					advanceSpanOrFlush(idx)
+					continue
+				}
+			}
+			if it.noBreakBefore && len(cur) > 0 {
+				pull := len(cur) - 1
+				for pull > 0 && cur[pull].noBreakBefore {
+					pull--
+				}
+				if pull > 0 {
+					moved := append([]docxInlineItem(nil), cur[pull:]...)
+					cur = cur[:pull]
+					advanceSpanOrFlush(idx - len(moved))
+					for _, m := range moved {
+						k2 := 0.0
+						if len(cur) > 0 {
+							k2 = docxPairKern(cur[len(cur)-1], m, autoDE, autoDN)
+						}
+						cur = append(cur, m)
+						curX += k2 + m.width
+					}
+					continue
+				}
+			}
+			if it.noStart && len(cur) > 1 {
+				pull := len(cur) - 1
+				for pull > 0 && (cur[pull].noStart || cur[pull].noBreakBefore) {
+					pull--
+				}
+				if pull > 0 {
+					moved := append([]docxInlineItem(nil), cur[pull:]...)
+					cur = cur[:pull]
+					advanceSpanOrFlush(idx - len(moved))
+					for _, m := range moved {
+						k2 := 0.0
+						if len(cur) > 0 {
+							k2 = docxPairKern(cur[len(cur)-1], m, autoDE, autoDN)
+						}
+						cur = append(cur, m)
+						curX += k2 + m.width
+					}
+					continue
+				}
+			}
+			if len(cur) > 1 && cur[len(cur)-1].noEnd {
+				last := cur[len(cur)-1]
+				cur = cur[:len(cur)-1]
+				advanceSpanOrFlush(idx - 1)
+				cur = append(cur, last)
+				curX = last.width
+				continue
+			}
+			shPos := -1
+			for k := len(cur) - 1; k >= 0; k-- {
+				if cur[k].isSpace {
+					break
+				}
+				if cur[k].softHyphen && cur[k].text == "" {
+					shPos = k
+					break
+				}
+			}
+			if shPos > 0 {
+				hyph := cur[shPos]
+				hyph.softHyphen = false
+				hyph.kind = docxInlineText
+				hyph.text = "-"
+				hyph.width = e.fonts.measureText(hyph.run.FontFamily, hyph.run.Bold, hyph.run.Italic, hyph.fontSize, "-")
+				tailItems := append([]docxInlineItem(nil), cur[shPos+1:]...)
+				cur = append(cur[:shPos], hyph)
+				advanceSpanOrFlush(idx - len(tailItems))
+				for _, m := range tailItems {
+					cur = append(cur, m)
+					curX += m.width
+				}
+				continue
+			}
+			advanceSpanOrFlush(idx)
+			continue
+		}
+		if len(cur) == 0 && it.kind == docxInlineText && it.width > curAvail+0.5 {
+			if head, tail, ok := e.splitOverwideWord(it, curAvail); ok {
+				cur = append(cur, head)
+				curX = head.width
+				items[idx] = tail
+				advanceSpanOrFlush(idx)
+				continue
+			}
+		}
+		cur = append(cur, it)
+		curX += kern + it.width
+		idx++
+	}
+	if len(cur) > 0 || len(rowChunks) > 0 || len(lines) == 0 {
+		flushVisualLine(len(items), false, false, false, true, "")
+	}
+	totalH := 0.0
+	for _, ln := range lines {
+		totalH += ln.height
+	}
+	return lines, totalH
+}
+
+// shapeLineBiDiItems 接入reorderBidiRuns对含RTL或p.Bidi段落的单行跨Run执行UAX#9阿拉伯连写、括号镜像与精确视觉重排
+// 入参: p 段落指针, items 单行内联原子切片
+// 返回: []docxInlineItem 视觉重排后的内联原子切片
+func (e *docxLayoutEngine) shapeLineBiDiItems(p *WordParagraph, items []docxInlineItem) []docxInlineItem {
+	if len(items) == 0 {
+		return items
+	}
+	hasRTL := p.Bidi
+	if !hasRTL {
+		for _, it := range items {
+			if it.kind == docxInlineText && (it.isRTL || it.run.RTL || containsRTLRune(it.text)) {
+				hasRTL = true
+				break
+			}
+		}
+	}
+	if !hasRTL {
+		return items
+	}
+	sameTextStyle := func(a, b docxInlineItem) bool {
+		if a.kind != docxInlineText || b.kind != docxInlineText {
+			return false
+		}
+		ra, rb := a.run, b.run
+		return ra.FontFamily == rb.FontFamily && a.fontSize == b.fontSize && a.yShift == b.yShift &&
+			ra.Bold == rb.Bold && ra.Italic == rb.Italic && ra.Underline == rb.Underline &&
+			ra.Strikeout == rb.Strikeout && ra.Color == rb.Color && ra.LinkURI == rb.LinkURI &&
+			ra.CharSpacing == rb.CharSpacing && ra.CharScaleX == rb.CharScaleX &&
+			ra.RTL == rb.RTL && ra.FieldInstr == "" && rb.FieldInstr == "" &&
+			ra.FootnoteID == 0 && rb.FootnoteID == 0 && ra.EndnoteID == 0 && rb.EndnoteID == 0
+	}
+	shapeSpan := func(span []docxInlineItem) []docxInlineItem {
+		if len(span) == 0 {
+			return nil
+		}
+		type bidiSeg struct {
+			base    docxInlineItem
+			text    string
+			runRTL  bool
+			nonText bool
+		}
+		segs := make([]bidiSeg, 0, len(span))
+		for i := 0; i < len(span); {
+			if span[i].kind != docxInlineText {
+				segs = append(segs, bidiSeg{base: span[i], text: "\uFFFC", runRTL: p.Bidi, nonText: true})
+				i++
+				continue
+			}
+			j := i + 1
+			for j < len(span) && sameTextStyle(span[i], span[j]) {
+				j++
+			}
+			var sb strings.Builder
+			for k := i; k < j; k++ {
+				sb.WriteString(span[k].text)
+			}
+			shaped := shapeArabicPresentationForms(sb.String())
+			rRTL := span[i].run.RTL
+			if !rRTL && p.Bidi && (containsRTLRune(shaped) || strings.TrimSpace(shaped) == "") {
+				rRTL = true
+			}
+			segs = append(segs, bidiSeg{base: span[i], text: shaped, runRTL: rRTL})
+			i = j
+		}
+		texts := make([]string, len(segs))
+		runRTLs := make([]bool, len(segs))
+		for i, sg := range segs {
+			texts[i] = sg.text
+			runRTLs[i] = sg.runRTL
+		}
+		vSpans := reorderBidiRuns(texts, runRTLs, p.Bidi)
+		if len(vSpans) == 0 {
+			return span
+		}
+		out := make([]docxInlineItem, 0, len(vSpans))
+		for _, vs := range vSpans {
+			if vs.runIdx < 0 || vs.runIdx >= len(segs) {
+				continue
+			}
+			sg := segs[vs.runIdx]
+			if sg.nonText {
+				out = append(out, sg.base)
+				continue
+			}
+			if vs.start < 0 || vs.end > len(sg.text) || vs.start >= vs.end {
+				continue
+			}
+			subTxt := sg.text[vs.start:vs.end]
+			if vs.rtl {
+				subTxt = docxReverseVisualRTLText(subTxt)
+			}
+			gl, w := e.measureRunToken(sg.base.run, sg.base.fontSize, subTxt)
+			it := sg.base
+			it.text = subTxt
+			it.width = w
+			it.glyphs = gl
+			it.isRTL = vs.rtl
+			it.bidiLevel = int(vs.level)
+			it.isSpace = strings.TrimSpace(subTxt) == ""
+			out = append(out, it)
+		}
+		return out
+	}
+	var res []docxInlineItem
+	segStart := 0
+	for i := 0; i <= len(items); i++ {
+		if i == len(items) || items[i].kind == docxInlineTab || items[i].kind == docxInlinePTab {
+			if i > segStart {
+				res = append(res, shapeSpan(items[segStart:i])...)
+			}
+			if i < len(items) {
+				res = append(res, items[i])
+			}
+			segStart = i + 1
+		}
+	}
+	return res
+}
+
+// finalizeLineBox 计算单行Word行距（仅在非default网格对齐）、BiDi视觉重排、中西文字距压缩、真分散与两端对齐
+// 入参: p 段落指针, items 单行内联原子切片, xOffset 行起始水平偏移, availW 当前行可用宽度, hardBreak 是否以硬换行结束, pageBreakEnd 是否以分页符结束, colBreakEnd 是否以分栏符结束, isLast 是否为段落末行, clearFloat 清除绕排侧向标识, barTabs 竖线制表位坐标切片
+// 返回: docxLineBox 完整定位的单行盒子
+func (e *docxLayoutEngine) finalizeLineBox(p *WordParagraph, items []docxInlineItem, xOffset, availW float64, hardBreak, pageBreakEnd, colBreakEnd, isLast bool, clearFloat string, barTabs []float64) docxLineBox {
+	items = e.shapeLineBiDiItems(p, items)
+	autoDE := p.AutoSpaceDE == nil || *p.AutoSpaceDE
+	autoDN := p.AutoSpaceDN == nil || *p.AutoSpaceDN
+	kerns := make([]float64, len(items))
+	maxAsc := 0.0
+	maxDesc := 0.0
+	maxGap := 0.0
+	maxFont := 0.0
+	maxObjH := 0.0
+	contentW := 0.0
+	for i, it := range items {
+		if i > 0 {
+			kerns[i] = docxPairKern(items[i-1], it, autoDE, autoDN)
+			contentW += kerns[i]
+		}
+		contentW += it.width
+		if it.kind == docxInlineImage || it.kind == docxInlineShape || it.kind == docxInlineChart || it.kind == docxInlineSmartArt || it.kind == docxInlineVML {
+			if it.height > maxObjH {
+				maxObjH = it.height
+			}
+		} else {
+			if it.ascent > maxAsc {
+				maxAsc = it.ascent
+			}
+			if it.descent > maxDesc {
+				maxDesc = it.descent
+			}
+			if it.lineGap > maxGap {
+				maxGap = it.lineGap
+			}
+			if it.fontSize > maxFont {
+				maxFont = it.fontSize
+			}
+		}
+	}
+	if maxAsc <= 0 && maxObjH <= 0 {
+		asc, desc, lg := e.fonts.lineMetrics("Calibri", false, false, docxDefaultFontSize)
+		maxAsc, maxDesc, maxGap, maxFont = asc, desc, lg, docxDefaultFontSize
+	}
+	textAsc := maxAsc
+	if maxObjH > maxAsc {
+		maxAsc = maxObjH
+	}
+	textSingle := math.Max(textAsc+maxDesc+maxGap, maxFont*1.15)
+	singleH := math.Max(textSingle, maxAsc+maxDesc)
+	lineH := singleH
+	baselineOff := maxAsc
+	switch p.LineRule {
+	case "exact":
+		if p.LineSpacing > 0 {
+			lineH = p.LineSpacing
+			baselineOff = math.Max(lineH-maxDesc, lineH*0.80)
+		}
+	case "atLeast":
+		if p.LineSpacing > lineH {
+			extra := p.LineSpacing - lineH
+			lineH = p.LineSpacing
+			baselineOff = maxAsc + extra
+		}
+	default:
+		mult := p.LineSpacing
+		if mult <= 0 {
+			mult = 1.0
+		}
+		if maxObjH > textSingle {
+			lineH = math.Max(maxObjH+maxDesc, textSingle*mult)
+		} else {
+			lineH = singleH * mult
+		}
+		if e.curPage != nil && e.curPage.sec != nil && e.curPage.sec.DocGrid != nil && e.curPage.sec.DocGrid.LinePitch > 0 {
+			dgType := strings.ToLower(strings.TrimSpace(e.curPage.sec.DocGrid.Type))
+			gridActive := dgType != "" && dgType != "default" && dgType != "snaptochars"
+			snap := p.SnapToGrid == nil || *p.SnapToGrid
+			if gridActive && snap {
+				pitch := e.curPage.sec.DocGrid.LinePitch
+				snapped := math.Ceil((lineH-0.1)/pitch) * pitch
+				if snapped > lineH {
+					baselineOff += (snapped - lineH) * 0.5
+					lineH = snapped
+				}
+			}
+		}
+	}
+	align := strings.ToLower(p.Align)
+	startX := 0.0
+	switch align {
+	case "center":
+		if availW > contentW {
+			startX = (availW - contentW) * 0.5
+		}
+	case "right":
+		if availW > contentW {
+			startX = availW - contentW
+		}
+	}
+	posList := make([]docxLineItemPos, len(items))
+	if align == "distribute" && availW > contentW+0.5 && len(items) > 0 {
+		totalChars := 0
+		for _, it := range items {
+			if it.kind == docxInlineText && len(it.glyphs) > 0 {
+				totalChars += len(it.glyphs)
+			} else {
+				totalChars++
+			}
+		}
+		if totalChars > 1 {
+			extraPerGap := (availW - contentW) / float64(totalChars-1)
+			cx := 0.0
+			for i, it := range items {
+				cx += kerns[i]
+				if it.kind == docxInlineText && len(it.glyphs) > 1 {
+					scaleX := it.run.CharScaleX
+					if scaleX <= 0 {
+						scaleX = 1.0
+					}
+					gx := make([]float64, len(it.glyphs))
+					ix := 0.0
+					for gi, g := range it.glyphs {
+						gx[gi] = ix
+						ix += g.Advance*scaleX + it.run.CharSpacing
+						if gi < len(it.glyphs)-1 {
+							ix += extraPerGap
+						}
+					}
+					posList[i] = docxLineItemPos{item: it, x: cx, width: ix, glyphX: gx}
+					cx += ix + extraPerGap
+				} else {
+					posList[i] = docxLineItemPos{item: it, x: cx, width: it.width}
+					cx += it.width + extraPerGap
+				}
+			}
+			return docxLineBox{
+				items:        posList,
+				xOffset:      xOffset,
+				availW:       availW,
+				contentW:     availW,
+				height:       lineH,
+				ascent:       maxAsc,
+				descent:      maxDesc,
+				baselineOff:  baselineOff,
+				pageBreakEnd: pageBreakEnd,
+				colBreakEnd:  colBreakEnd,
+				clearFloat:   clearFloat,
+				barTabs:      barTabs,
+			}
+		}
+	}
+	if (align == "both" || align == "justify") && !isLast && !hardBreak && !pageBreakEnd && !colBreakEnd && availW > contentW+0.5 && len(items) > 1 {
+		weights := make([]float64, len(items))
+		totalWeight := 0.0
+		for i := 0; i < len(items)-1; i++ {
+			curIt := items[i]
+			nextIt := items[i+1]
+			if curIt.kind == docxInlineTab || curIt.kind == docxInlinePTab {
+				continue
+			}
+			if curIt.isSpace && i > 0 {
+				weights[i] = 2.0
+				totalWeight += 2.0
+			} else if curIt.isCJK || nextIt.isCJK {
+				weights[i] = 1.0
+				totalWeight += 1.0
+			}
+		}
+		if totalWeight <= 0 {
+			for i := 0; i < len(items)-1; i++ {
+				weights[i] = 1.0
+				totalWeight += 1.0
+			}
+		}
+		rem := availW - contentW
+		cx := 0.0
+		for i, it := range items {
+			cx += kerns[i]
+			w := it.width
+			addAfter := 0.0
+			if totalWeight > 0 && weights[i] > 0 {
+				delta := rem * (weights[i] / totalWeight)
+				if it.isSpace {
+					w += delta
+				} else {
+					addAfter = delta
+				}
+			}
+			posList[i] = docxLineItemPos{item: it, x: cx, width: w}
+			cx += w + addAfter
+		}
+		return docxLineBox{
+			items:        posList,
+			xOffset:      xOffset,
+			availW:       availW,
+			contentW:     availW,
+			height:       lineH,
+			ascent:       maxAsc,
+			descent:      maxDesc,
+			baselineOff:  baselineOff,
+			pageBreakEnd: pageBreakEnd,
+			colBreakEnd:  colBreakEnd,
+			clearFloat:   clearFloat,
+			barTabs:      barTabs,
+		}
+	}
+	cx := startX
+	for i, it := range items {
+		cx += kerns[i]
+		posList[i] = docxLineItemPos{item: it, x: cx, width: it.width}
+		cx += it.width
+	}
+	return docxLineBox{
+		items:        posList,
+		xOffset:      xOffset,
+		availW:       availW,
+		contentW:     contentW,
+		height:       lineH,
+		ascent:       maxAsc,
+		descent:      maxDesc,
+		baselineOff:  baselineOff,
+		pageBreakEnd: pageBreakEnd,
+		colBreakEnd:  colBreakEnd,
+		clearFloat:   clearFloat,
+		barTabs:      barTabs,
+	}
+}
+
+// emitLineElements 将单行盒子内的连续同样式文本、制表符前导符、栏线、拼音、公式、图表、SmartArt、VML、图片与形状发射为SceneElement
+// 入参: p 段落指针, ln 单行盒子, baseX 行基准横坐标, y 行顶纵坐标, tableID 所属语义表格标识, tableRow 所属表格行索引, tableCol 所属表格列索引
+// 返回: []SceneElement 场景元素切片, []SceneLink 场景超链接切片
+func (e *docxLayoutEngine) emitLineElements(p *WordParagraph, ln docxLineBox, baseX, y float64, tableID string, tableRow, tableCol int) ([]SceneElement, []SceneLink) {
+	var elems []SceneElement
+	var links []SceneLink
+	lineX0 := baseX + ln.xOffset
+	baseY := y + ln.baselineOff
+	for _, bx := range ln.barTabs {
+		elems = append(elems, SceneElement{
+			Kind: SceneElementPath,
+			Path: &ScenePath{
+				Path:    docxLinePath(baseX+bx, y, baseX+bx, y+ln.height),
+				Stroke:  &SceneStroke{Paint: SolidScenePaint(gfxgo.Black), Width: 0.5, Cap: gfxgo.CapButt, Join: gfxgo.JoinMiter},
+				Matrix:  gfxgo.Identity(),
+				Opacity: 1,
+			},
+		})
+	}
+	effBg := func(r WordRun) *gfxgo.Color {
+		if r.Highlight != nil {
+			return r.Highlight
+		}
+		return r.Shading
+	}
+	canMerge := func(a, b docxLineItemPos) bool {
+		if a.item.kind != docxInlineText || b.item.kind != docxInlineText {
+			return false
+		}
+		if len(a.glyphX) > 0 || len(b.glyphX) > 0 {
+			return false
+		}
+		if a.item.isRTL != b.item.isRTL || a.item.bidiLevel != b.item.bidiLevel {
+			return false
+		}
+		gap := b.x - (a.x + a.width)
+		sz := math.Max(a.item.fontSize, 8.0)
+		if gap < -sz*0.6 || gap > sz*0.45 {
+			return false
+		}
+		ra, rb := a.item.run, b.item.run
+		if (ra.FieldInstr != "") != (rb.FieldInstr != "") || ra.FieldInstr != rb.FieldInstr || ra.FieldFormat != rb.FieldFormat {
+			return false
+		}
+		if ra.FontFamily != rb.FontFamily || a.item.fontSize != b.item.fontSize || a.item.yShift != b.item.yShift {
+			return false
+		}
+		if ra.Bold != rb.Bold || ra.Italic != rb.Italic || ra.Underline != rb.Underline || ra.UnderlineStyle != rb.UnderlineStyle || ra.Strikeout != rb.Strikeout || ra.DoubleStrike != rb.DoubleStrike || ra.EmphasisMark != rb.EmphasisMark {
+			return false
+		}
+		if ra.CharSpacing != rb.CharSpacing || ra.CharScaleX != rb.CharScaleX {
+			return false
+		}
+		if docxEffectiveColor(ra.Color) != docxEffectiveColor(rb.Color) || ra.LinkURI != rb.LinkURI {
+			return false
+		}
+		if (ra.Border == nil) != (rb.Border == nil) || (ra.TextFill == nil) != (rb.TextFill == nil) || (ra.TextStroke == nil) != (rb.TextStroke == nil) {
+			return false
+		}
+		bga, bgb := effBg(ra), effBg(rb)
+		if (bga == nil) != (bgb == nil) {
+			return false
+		}
+		if bga != nil && bgb != nil && *bga != *bgb {
+			return false
+		}
+		if (ra.UnderlineColor == nil) != (rb.UnderlineColor == nil) {
+			return false
+		}
+		if ra.UnderlineColor != nil && rb.UnderlineColor != nil && *ra.UnderlineColor != *rb.UnderlineColor {
+			return false
+		}
+		return true
+	}
+	i := 0
+	for i < len(ln.items) {
+		cur := ln.items[i]
+		switch cur.item.kind {
+		case docxInlineTab, docxInlinePTab:
+			if cur.item.tabLeader != "" && cur.item.tabLeader != "none" && cur.width > 2.0 {
+				lx0 := lineX0 + cur.x
+				lx1 := lx0 + cur.width
+				elems = append(elems, docxBuildTabLeaderElements(e.fonts, cur.item.tabLeader, lx0, lx1, baseY, cur.item.fontSize, docxEffectiveColor(cur.item.run.Color))...)
+			}
+			i++
+		case docxInlineText:
+			j := i + 1
+			for j < len(ln.items) && canMerge(ln.items[j-1], ln.items[j]) {
+				j++
+			}
+			var sb strings.Builder
+			var glyphs []SceneGlyph
+			startX := cur.x
+			endX := ln.items[j-1].x + ln.items[j-1].width
+			for k := i; k < j; k++ {
+				itPos := ln.items[k]
+				sb.WriteString(itPos.item.text)
+				relOff := itPos.x - startX
+				for gi, pg := range itPos.item.glyphs {
+					sg := buildSceneGlyph(e.fonts, pg, relOff, itPos.item.run.FontFamily, itPos.item.run.Bold, itPos.item.run.Italic)
+					if gi < len(itPos.glyphX) {
+						sg.X = relOff + itPos.glyphX[gi]
+					}
+					glyphs = append(glyphs, sg)
+				}
+			}
+			r := cur.item.run
+			tBaseY := baseY + cur.item.yShift
+			tY := tBaseY - cur.item.ascent
+			tH := cur.item.ascent + cur.item.descent
+			tW := math.Max(endX-startX, 0)
+			st := &SceneText{
+				X:              lineX0 + startX,
+				Y:              tY,
+				Width:          tW,
+				Height:         tH,
+				FontSize:       cur.item.fontSize,
+				Baseline:       tBaseY,
+				FontFamily:     r.FontFamily,
+				Bold:           r.Bold,
+				Italic:         r.Italic,
+				Underline:      r.Underline,
+				UnderlineStyle: r.UnderlineStyle,
+				UnderlineColor: r.UnderlineColor,
+				Strikeout:      r.Strikeout,
+				DoubleStrike:   r.DoubleStrike,
+				EmphasisMark:   r.EmphasisMark,
+				CharSpacing:    r.CharSpacing,
+				CharScaleX:     r.CharScaleX,
+				Color:          docxEffectiveColor(r.Color),
+				Background:     effBg(r),
+				Fill:           r.TextFill,
+				Stroke:         r.TextStroke,
+				Effects:        r.TextEffects,
+				Text:           sb.String(),
+				Glyphs:         glyphs,
+				Matrix:         gfxgo.Identity(),
+				LinkURI:        r.LinkURI,
+				TableID:        tableID,
+				TableRow:       tableRow,
+				TableCol:       tableCol,
+			}
+			elems = append(elems, SceneElement{Kind: SceneElementText, Text: st})
+			if r.FieldInstr != "" && e.curPage != nil {
+				if e.curPage.dynamicTexts == nil {
+					e.curPage.dynamicTexts = make(map[*SceneText]docxDynamicTextRec)
+				}
+				e.curPage.dynamicTexts[st] = docxDynamicTextRec{fieldInstr: r.FieldInstr, fieldFmt: r.FieldFormat}
+			}
+			if r.Border != nil && tW > 0 && tH > 0 {
+				elems = append(elems, SceneElement{
+					Kind: SceneElementPath,
+					Path: &ScenePath{
+						Path:    docxRectPath(gfxgo.RectXYWH(st.X, st.Y, tW, tH)),
+						Stroke:  r.Border,
+						Matrix:  gfxgo.Identity(),
+						Opacity: 1,
+					},
+				})
+			}
+			if r.LinkURI != "" && tW > 0 && tH > 0 {
+				links = append(links, SceneLink{
+					Bounds: gfxgo.RectXYWH(st.X, st.Y, tW, tH),
+					URI:    r.LinkURI,
+				})
+			}
+			i = j
+		case docxInlineMath:
+			m := cur.item.run.Math
+			if m != nil && m.node != nil {
+				mx := lineX0 + cur.x
+				me, _, _, _ := renderOMMLToScene(m.node, e.fonts, mx, baseY, cur.item.fontSize, docxEffectiveColor(cur.item.run.Color), ln.availW)
+				elems = append(elems, me...)
+			}
+			i++
+		case docxInlineRuby:
+			rb := cur.item.run.Ruby
+			if rb != nil {
+				rx := lineX0 + cur.x
+				baseSz := cur.item.fontSize
+				rtSz := rb.FontSize
+				if rtSz <= 0 {
+					rtSz = math.Max(baseSz*0.5, 5.0)
+				}
+				baseW, rtW := 0.0, 0.0
+				for _, br := range rb.Base {
+					bs := br.FontSize
+					if bs <= 0 {
+						bs = baseSz
+					}
+					baseW += e.fonts.measureText(br.FontFamily, br.Bold, br.Italic, bs, br.Text)
+				}
+				for _, rr := range rb.RT {
+					rs := rr.FontSize
+					if rs <= 0 {
+						rs = rtSz
+					}
+					rtW += e.fonts.measureText(rr.FontFamily, rr.Bold, rr.Italic, rs, rr.Text)
+				}
+				bx := rx + math.Max(0, (cur.width-baseW)*0.5)
+				for _, br := range rb.Base {
+					bs := br.FontSize
+					if bs <= 0 {
+						bs = baseSz
+					}
+					asc, _, _ := e.fonts.lineMetrics(br.FontFamily, br.Bold, br.Italic, bs)
+					st := buildSceneText(e.fonts, bx, baseY-asc, bs, br.FontFamily, br.Bold, br.Italic, docxEffectiveColor(br.Color), br.Text)
+					st.Baseline = baseY
+					st.TableID, st.TableRow, st.TableCol = tableID, tableRow, tableCol
+					elems = append(elems, SceneElement{Kind: SceneElementText, Text: st})
+					if br.FieldInstr != "" && e.curPage != nil {
+						if e.curPage.dynamicTexts == nil {
+							e.curPage.dynamicTexts = make(map[*SceneText]docxDynamicTextRec)
+						}
+						e.curPage.dynamicTexts[st] = docxDynamicTextRec{fieldInstr: br.FieldInstr, fieldFmt: br.FieldFormat}
+					}
+					bx += st.Width
+				}
+				bAsc, _, _ := e.fonts.lineMetrics(cur.item.run.FontFamily, cur.item.run.Bold, cur.item.run.Italic, baseSz)
+				raise := rb.Raise
+				if raise <= 0 {
+					raise = bAsc + 1.0
+				}
+				rtBaseY := baseY - raise
+				tx := rx + math.Max(0, (cur.width-rtW)*0.5)
+				if rb.Align == "left" {
+					tx = rx
+				} else if rb.Align == "right" {
+					tx = rx + math.Max(0, cur.width-rtW)
+				}
+				for _, rr := range rb.RT {
+					rs := rr.FontSize
+					if rs <= 0 {
+						rs = rtSz
+					}
+					rAsc, _, _ := e.fonts.lineMetrics(rr.FontFamily, rr.Bold, rr.Italic, rs)
+					st := buildSceneText(e.fonts, tx, rtBaseY-rAsc, rs, rr.FontFamily, rr.Bold, rr.Italic, docxEffectiveColor(rr.Color), rr.Text)
+					st.Baseline = rtBaseY
+					st.TableID, st.TableRow, st.TableCol = tableID, tableRow, tableCol
+					elems = append(elems, SceneElement{Kind: SceneElementText, Text: st})
+					if rr.FieldInstr != "" && e.curPage != nil {
+						if e.curPage.dynamicTexts == nil {
+							e.curPage.dynamicTexts = make(map[*SceneText]docxDynamicTextRec)
+						}
+						e.curPage.dynamicTexts[st] = docxDynamicTextRec{fieldInstr: rr.FieldInstr, fieldFmt: rr.FieldFormat}
+					}
+					tx += st.Width
+				}
+			}
+			i++
+		case docxInlineImage:
+			im := cur.item.run.Image
+			ix := lineX0 + cur.x
+			iy := baseY - cur.item.height
+			elems = append(elems, e.buildImageElementsEx(im, ix, iy, cur.item.width, cur.item.height)...)
+			if cur.item.run.LinkURI != "" {
+				links = append(links, SceneLink{Bounds: gfxgo.RectXYWH(ix, iy, cur.item.width, cur.item.height), URI: cur.item.run.LinkURI})
+			}
+			i++
+		case docxInlineShape:
+			sh := cur.item.run.Shape
+			sx := lineX0 + cur.x
+			sy := baseY - cur.item.height
+			se, sl := e.buildShapeElementsEx(sh, sx, sy)
+			elems = append(elems, se...)
+			links = append(links, sl...)
+			i++
+		case docxInlineChart:
+			ch := cur.item.run.Chart
+			cx := lineX0 + cur.x
+			cy := baseY - cur.item.height
+			elems = append(elems, e.buildChartElements(ch, cx, cy, cur.item.width, cur.item.height)...)
+			i++
+		case docxInlineSmartArt:
+			sa := cur.item.run.SmartArt
+			sx := lineX0 + cur.x
+			sy := baseY - cur.item.height
+			elems = append(elems, e.buildSmartArtElements(sa, sx, sy, cur.item.width, cur.item.height)...)
+			i++
+		case docxInlineVML:
+			v := cur.item.run.VML
+			vx := lineX0 + cur.x
+			vy := baseY - cur.item.height
+			ve, hints := e.buildVMLElements(v, cur.item.width, cur.item.height)
+			minX, minY := 0.0, 0.0
+			if len(hints) > 0 {
+				minX, minY = hints[0].Bounds.Min.X, hints[0].Bounds.Min.Y
+			}
+			elems = append(elems, docxTranslateElements(ve, vx-minX, vy-minY)...)
+			i++
+		default:
+			i++
+		}
+	}
+	return elems, links
+}
+
+// resolveTableColWidths 计算表格固定、百分比或AutoFit内容自适应列宽并夹紧至容器可用宽度
+// 入参: tbl 表格指针, availW 容器可用宽度
+// 返回: []float64 最终列宽切片（单位pt）
+func (e *docxLayoutEngine) resolveTableColWidths(tbl *WordTable, availW float64) []float64 {
+	numCols := len(tbl.ColWidths)
+	for _, row := range tbl.Rows {
+		c := row.GridBefore
+		for _, cell := range row.Cells {
+			c += max(cell.ColSpan, 1)
+		}
+		c += row.GridAfter
+		if c > numCols {
+			numCols = c
+		}
+	}
+	if numCols == 0 {
+		return nil
+	}
+	targetTotalW := availW
+	if tbl.WidthType == "pct" && tbl.Width > 0 {
+		targetTotalW = math.Min(availW, availW*tbl.Width)
+	} else if tbl.WidthType == "dxa" && tbl.Width > 0 {
+		targetTotalW = math.Min(availW, tbl.Width)
+	}
+	pctWidths := make([]float64, numCols)
+	hasPct := false
+	for _, row := range tbl.Rows {
+		col := row.GridBefore
+		for _, cell := range row.Cells {
+			span := max(cell.ColSpan, 1)
+			if span == 1 && col < numCols && cell.WidthPct > 0 {
+				if cell.WidthPct > pctWidths[col] {
+					pctWidths[col] = cell.WidthPct
+					hasPct = true
+				}
+			}
+			col += span
+		}
+	}
+	if hasPct {
+		sumPct := 0.0
+		for _, pw := range pctWidths {
+			sumPct += pw
+		}
+		widths := make([]float64, numCols)
+		if sumPct > 0 {
+			for i := range widths {
+				if pctWidths[i] > 0 {
+					widths[i] = targetTotalW * (pctWidths[i] / math.Max(sumPct, 1.0))
+				} else {
+					widths[i] = math.Max(24.0, (targetTotalW*(1.0-math.Min(sumPct, 0.9)))/float64(numCols))
+				}
+			}
+			return widths
+		}
+	}
+	widths := make([]float64, numCols)
+	hasExplicit := false
+	for i := 0; i < len(tbl.ColWidths) && i < numCols; i++ {
+		if tbl.ColWidths[i] > 0 {
+			widths[i] = tbl.ColWidths[i]
+			hasExplicit = true
+		}
+	}
+	if !hasExplicit {
+		for _, row := range tbl.Rows {
+			col := row.GridBefore
+			for _, cell := range row.Cells {
+				span := max(cell.ColSpan, 1)
+				if span == 1 && col < numCols && cell.Width > widths[col] {
+					widths[col] = cell.Width
+					hasExplicit = true
+				}
+				col += span
+			}
+		}
+	}
+	useAutoFit := !hasExplicit || (tbl.HasLayout && !tbl.LayoutFixed)
+	if useAutoFit {
+		minPref := make([]float64, numCols)
+		maxPref := make([]float64, numCols)
+		for _, row := range tbl.Rows {
+			col := row.GridBefore
+			for _, cell := range row.Cells {
+				span := max(cell.ColSpan, 1)
+				if span == 1 && col < numCols && !cell.VMergeContinue {
+					padL, padR := cell.Padding[3], cell.Padding[1]
+					if !cell.HasPadding[3] && !cell.HasPadding[1] && padL == 0 && padR == 0 {
+						padL, padR = docxDefaultCellPadLR, docxDefaultCellPadLR
+					}
+					txt := strings.ReplaceAll(docxBlocksPlainText(cell.Blocks), "\n", " ")
+					natW := e.fonts.measureText("Calibri", false, false, docxDefaultFontSize, txt) + padL + padR + 8.0
+					if natW > maxPref[col] {
+						maxPref[col] = natW
+					}
+					if cell.NoWrap && natW > minPref[col] {
+						minPref[col] = natW
+					} else {
+						for _, word := range strings.Fields(txt) {
+							ww := e.fonts.measureText("Calibri", false, false, docxDefaultFontSize, word) + padL + padR + 4.0
+							if ww > minPref[col] {
+								minPref[col] = ww
+							}
+						}
+					}
+				}
+				col += span
+			}
+		}
+		sumMax := 0.0
+		for i := range maxPref {
+			if maxPref[i] < 24.0 {
+				maxPref[i] = 24.0
+			}
+			if minPref[i] < 20.0 {
+				minPref[i] = 20.0
+			}
+			if maxPref[i] < minPref[i] {
+				maxPref[i] = minPref[i]
+			}
+			sumMax += maxPref[i]
+		}
+		if !hasExplicit {
+			for i := range widths {
+				widths[i] = targetTotalW * (maxPref[i] / sumMax)
+			}
+			return widths
+		}
+		if sumMax > 0 && tbl.HasLayout && !tbl.LayoutFixed {
+			sumW := 0.0
+			for i := range widths {
+				if widths[i] < minPref[i] {
+					widths[i] = minPref[i]
+				}
+				sumW += widths[i]
+			}
+			if sumW > targetTotalW {
+				scale := targetTotalW / sumW
+				for i := range widths {
+					widths[i] *= scale
+				}
+			}
+			return widths
+		}
+	}
+	missing := 0
+	knownSum := 0.0
+	for i := range widths {
+		if widths[i] <= 0 {
+			missing++
+		} else {
+			knownSum += widths[i]
+		}
+	}
+	if missing > 0 {
+		rem := math.Max(targetTotalW-knownSum, float64(missing)*36.0)
+		each := rem / float64(missing)
+		for i := range widths {
+			if widths[i] <= 0 {
+				widths[i] = each
+			}
+		}
+	}
+	total := 0.0
+	for _, w := range widths {
+		total += w
+	}
+	if total > availW && total > 0 {
+		scale := availW / total
+		for i := range widths {
+			widths[i] *= scale
+		}
+	}
+	return widths
+}
+
+// layoutConstrainedBlocks 在受限宽度（单元格、文本框或页眉页脚）内完整排版块列表（支持layoutInCell与单元格内文字绕排）
+// 入参: blocks 块列表, width 容器可用宽度, tableID 所属语义表格标识, tableRow 所属表格行索引, tableCol 所属表格列索引
+// 返回: float64 排版后总高度, []SceneElement 场景元素切片, []SceneLink 场景超链接切片, string 首段水平对齐方式
+func (e *docxLayoutEngine) layoutConstrainedBlocks(blocks []WordBlock, width float64, tableID string, tableRow, tableCol int) (float64, []SceneElement, []SceneLink, string) {
+	y := 0.0
+	prevAfter := 0.0
+	prevStyle := ""
+	var bgElems []SceneElement
+	var bodyElems []SceneElement
+	var fgElems []SceneElement
+	var links []SceneLink
+	var localExcludes []docxFloatExclude
+	firstAlign := "left"
+	gotAlign := false
+	for _, blk := range docxFlattenBlocks(blocks) {
+		if blk.Kind == "paragraph" && blk.Paragraph != nil {
+			p := blk.Paragraph
+			if !gotAlign {
+				firstAlign = p.Align
+				gotAlign = true
+			}
+			if y > 0 && (!p.ContextualSpacing || p.StyleID == "" || p.StyleID != prevStyle) {
+				y += math.Max(prevAfter, p.SpaceBefore)
+			}
+			if p.MathPara != nil {
+				docxEnsureMathNode(p.MathPara)
+			}
+			if p.MathPara != nil && p.MathPara.node != nil && len(p.Runs) == 0 {
+				_, asc, desc := measureOMML(p.MathPara.node, e.fonts, docxDefaultFontSize, gfxgo.Black)
+				me, _, rAsc, rDesc := renderOMMLToScene(p.MathPara.node, e.fonts, p.IndentLeft, y+asc+2.0, docxDefaultFontSize, gfxgo.Black, math.Max(12.0, width-p.IndentLeft-p.IndentRight))
+				bodyElems = append(bodyElems, me...)
+				y += math.Max(rAsc+rDesc+4.0, asc+desc+4.0)
+				prevAfter = p.SpaceAfter
+				prevStyle = p.StyleID
+				continue
+			}
+			floats := docxCollectParagraphFloats(p)
+			for _, fo := range floats {
+				var anc *WordAnchor
+				if fo.image != nil {
+					anc = fo.image.Anchor
+				} else if fo.shape != nil {
+					anc = fo.shape.Anchor
+				} else if fo.chart != nil {
+					anc = fo.chart.Anchor
+				} else if fo.smartArt != nil {
+					anc = fo.smartArt.Anchor
+				}
+				if tableID != "" && anc != nil && !anc.LayoutInCell && e.curPage != nil {
+					pL, pR := e.pageContentX(e.curPage)
+					e.placeFloatObj(e.curPage, fo, pL, pR, e.curPage.curY+y, true)
+					continue
+				}
+				fe, fl, behind, fBounds, fWrap := e.renderConstrainedFloatEx(fo, width, y)
+				if behind {
+					bgElems = append(bgElems, fe...)
+				} else {
+					fgElems = append(fgElems, fe...)
+				}
+				links = append(links, fl...)
+				if fWrap != "" && fWrap != "none" && !fBounds.Empty() {
+					dL, dR, dT, dB := docxFloatWrapMargin, docxFloatWrapMargin, docxFloatWrapMargin, docxFloatWrapMargin
+					wt := ""
+					var poly []gfxgo.Point
+					if anc != nil {
+						dL, dR, dT, dB = anc.DistL, anc.DistR, anc.DistT, anc.DistB
+						wt = anc.WrapText
+						poly = anc.WrapPolygon
+					}
+					localExcludes = append(localExcludes, docxFloatExclude{
+						rect: gfxgo.Rect{
+							Min: gfxgo.Pt(math.Max(0, fBounds.Min.X-dL), fBounds.Min.Y-dT),
+							Max: gfxgo.Pt(math.Min(width, fBounds.Max.X+dR), fBounds.Max.Y+dB),
+						},
+						wrap:     fWrap,
+						wrapText: wt,
+						poly:     poly,
+						polyBox:  fBounds,
+						distL:    dL,
+						distR:    dR,
+					})
+				}
+			}
+			paraY0 := y
+			var barTabs []float64
+			for _, ts := range p.Tabs {
+				if ts.Align == "bar" {
+					barTabs = append(barTabs, ts.Pos)
+				}
+			}
+			pItems := e.tokenizeParagraph(p)
+			lines, _ := e.breakParagraphItems(p, pItems, 0, width, y, false, localExcludes, false, barTabs)
+			if len(lines) == 0 {
+				asc, desc, lg := e.fonts.lineMetrics("Calibri", false, false, docxDefaultFontSize)
+				lines = []docxLineBox{{height: math.Max(asc+desc+lg, docxDefaultFontSize*1.15), ascent: asc, descent: desc, baselineOff: asc, availW: width}}
+			}
+			for _, ln := range lines {
+				if len(localExcludes) > 0 {
+					_, pushedY := docxComputeExcludesSpans(localExcludes, 0, width, y, ln.height)
+					if pushedY > y {
+						y = pushedY
+					}
+				}
+				le, ll := e.emitLineElements(p, ln, 0, y, tableID, tableRow, tableCol)
+				bodyElems = append(bodyElems, le...)
+				links = append(links, ll...)
+				y += ln.height
+			}
+			if y > paraY0 {
+				boxL := p.IndentLeft
+				if p.FirstLine < 0 {
+					boxL = math.Max(0, boxL+p.FirstLine)
+				}
+				boxR := math.Max(boxL+8.0, width-p.IndentRight)
+				rect := gfxgo.Rect{Min: gfxgo.Pt(boxL, paraY0), Max: gfxgo.Pt(boxR, y)}
+				if p.Shading != nil {
+					bg := *p.Shading
+					if bg.A == 0 {
+						bg.A = 1
+					}
+					bgElems = append(bgElems, SceneElement{
+						Kind: SceneElementPath,
+						Path: &ScenePath{Path: docxRectPath(rect), Fill: SolidScenePaint(bg), FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1},
+					})
+				}
+				if p.Borders[0] != nil {
+					bodyElems = append(bodyElems, docxEmitBorderElements(rect.Min.X, rect.Min.Y, rect.Max.X, rect.Min.Y, p.Borders[0], p.BorderStyles[0])...)
+				}
+				if p.Borders[1] != nil {
+					bodyElems = append(bodyElems, docxEmitBorderElements(rect.Max.X, rect.Min.Y, rect.Max.X, rect.Max.Y, p.Borders[1], p.BorderStyles[1])...)
+				}
+				if p.Borders[2] != nil {
+					bodyElems = append(bodyElems, docxEmitBorderElements(rect.Min.X, rect.Max.Y, rect.Max.X, rect.Max.Y, p.Borders[2], p.BorderStyles[2])...)
+				}
+				if p.Borders[3] != nil {
+					bodyElems = append(bodyElems, docxEmitBorderElements(rect.Min.X, rect.Min.Y, rect.Min.X, rect.Max.Y, p.Borders[3], p.BorderStyles[3])...)
+				}
+			}
+			prevAfter = p.SpaceAfter
+			prevStyle = p.StyleID
+		} else if blk.Kind == "table" && blk.Table != nil {
+			th, te, tl := e.layoutNestedTable(blk.Table, width)
+			if y > 0 {
+				y += prevAfter
+			}
+			bodyElems = append(bodyElems, docxTranslateElements(te, 0, y)...)
+			for _, lk := range tl {
+				lk.Bounds = gfxgo.RectXYWH(lk.Bounds.Min.X, lk.Bounds.Min.Y+y, lk.Bounds.Width(), lk.Bounds.Height())
+				links = append(links, lk)
+			}
+			y += th
+			prevAfter = 0
+			prevStyle = ""
+		}
+	}
+	for _, ex := range localExcludes {
+		if ex.rect.Max.Y > y {
+			y = ex.rect.Max.Y
+		}
+	}
+	elems := make([]SceneElement, 0, len(bgElems)+len(bodyElems)+len(fgElems))
+	elems = append(elems, bgElems...)
+	elems = append(elems, bodyElems...)
+	elems = append(elems, fgElems...)
+	return y, elems, links, firstAlign
+}
+
+// renderConstrainedFloatEx 渲染单元格或文本框内部锚定的浮动图文对象并返回包围盒与绕排类型
+// 入参: fo 浮动对象包装, width 容器宽度, curY 当前纵坐标
+// 返回: []SceneElement 场景元素切片, []SceneLink 场景超链接切片, bool 是否置于文字下方, gfxgo.Rect 对象包围盒, string 绕排类型
+func (e *docxLayoutEngine) renderConstrainedFloatEx(fo docxFloatObj, width, curY float64) ([]SceneElement, []SceneLink, bool, gfxgo.Rect, string) {
+	if fo.image != nil {
+		im := fo.image
+		w, h := im.Width, im.Height
+		if w <= 0 || h <= 0 {
+			w, h = 72, 72
+		}
+		x := im.X
+		y := curY + im.Y
+		if im.Anchor != nil {
+			if im.Anchor.AlignH == "center" {
+				x = (width - w) * 0.5
+			} else if im.Anchor.AlignH == "right" {
+				x = width - w
+			} else if im.Anchor.HasPosX {
+				x = im.Anchor.PosX
+			}
+			if im.Anchor.HasPosY {
+				y = curY + im.Anchor.PosY
+			}
+		}
+		return e.buildImageElementsEx(im, x, y, w, h), nil, im.BehindDoc, gfxgo.RectXYWH(x, y, w, h), im.Wrap
+	}
+	if fo.shape != nil {
+		sh := fo.shape
+		x := sh.X
+		y := curY + sh.Y
+		if sh.Anchor != nil {
+			if sh.Anchor.AlignH == "center" {
+				x = (width - sh.Width) * 0.5
+			} else if sh.Anchor.AlignH == "right" {
+				x = width - sh.Width
+			} else if sh.Anchor.HasPosX {
+				x = sh.Anchor.PosX
+			}
+			if sh.Anchor.HasPosY {
+				y = curY + sh.Anchor.PosY
+			}
+		}
+		se, sl := e.buildShapeElementsEx(sh, x, y)
+		return se, sl, sh.BehindDoc, gfxgo.RectXYWH(x, y, sh.Width, sh.Height), sh.Wrap
+	}
+	if fo.chart != nil {
+		ch := fo.chart
+		return e.buildChartElements(ch, ch.X, curY+ch.Y, ch.Width, ch.Height), nil, ch.BehindDoc, gfxgo.RectXYWH(ch.X, curY+ch.Y, ch.Width, ch.Height), ch.Wrap
+	}
+	if fo.smartArt != nil {
+		sa := fo.smartArt
+		return e.buildSmartArtElements(sa, sa.X, curY+sa.Y, sa.Width, sa.Height), nil, sa.BehindDoc, gfxgo.RectXYWH(sa.X, curY+sa.Y, sa.Width, sa.Height), sa.Wrap
+	}
+	if fo.vml != nil {
+		ve, _ := e.buildVMLElements(fo.vml, width, math.Max(curY+fo.vml.Height, 100))
+		return docxTranslateElements(ve, 0, curY), nil, fo.vml.BehindDoc, gfxgo.RectXYWH(0, curY, fo.vml.Width, fo.vml.Height), ""
+	}
+	return nil, nil, false, gfxgo.Rect{}, ""
+}
+
+// renderConstrainedFloat 渲染单元格或文本框内部锚定的浮动图文对象
+// 入参: fo 浮动对象包装, width 容器宽度, curY 当前纵坐标
+// 返回: []SceneElement 场景元素切片, []SceneLink 场景超链接切片, bool 是否置于文字下方
+func (e *docxLayoutEngine) renderConstrainedFloat(fo docxFloatObj, width, curY float64) ([]SceneElement, []SceneLink, bool) {
+	el, lk, behind, _, _ := e.renderConstrainedFloatEx(fo, width, curY)
+	return el, lk, behind
+}
+
+// layoutNestedTable 将嵌套子表格整体预排版为相对坐标场景元素并返回总高度
+// 入参: tbl 嵌套表格指针, availW 容器可用宽度
+// 返回: float64 表格总高度, []SceneElement 场景元素切片, []SceneLink 场景超链接切片
+func (e *docxLayoutEngine) layoutNestedTable(tbl *WordTable, availW float64) (float64, []SceneElement, []SceneLink) {
+	colWidths, rowHeights, cellsByRow := e.measureTable(tbl, availW, "")
+	if len(colWidths) == 0 || len(rowHeights) == 0 {
+		return 0, nil, nil
+	}
+	allRows := make([]int, len(rowHeights))
+	for i := range allRows {
+		allRows[i] = i
+	}
+	elems, links, _ := e.emitTableSlice(tbl, "", colWidths, rowHeights, cellsByRow, allRows, 0, 0)
+	totalH := 0.0
+	for _, h := range rowHeights {
+		totalH += h
+	}
+	return totalH, elems, links
+}
+
+// measureTable 测量表格全部列宽、行高（含gridBefore/gridAfter、单元格竖排与精确零边距）与单元格预排版结果
+// 入参: tbl 表格指针, availW 可用宽度, tableID 语义表格标识
+// 返回: []float64 列宽切片, []float64 行高切片, [][]docxCellLayout 按行组织的单元格排版矩阵
+func (e *docxLayoutEngine) measureTable(tbl *WordTable, availW float64, tableID string) ([]float64, []float64, [][]docxCellLayout) {
+	colWidths := e.resolveTableColWidths(tbl, availW)
+	if len(colWidths) == 0 || len(tbl.Rows) == 0 {
+		return nil, nil, nil
+	}
+	numRows := len(tbl.Rows)
+	rowHeights := make([]float64, numRows)
+	cellsByRow := make([][]docxCellLayout, numRows)
+	spacing := tbl.CellSpacing
+	for ri, row := range tbl.Rows {
+		rowH := math.Max(row.Height, docxMinCellHeight)
+		col := row.GridBefore
+		for _, cell := range row.Cells {
+			span := max(cell.ColSpan, 1)
+			rSpan := max(cell.RowSpan, 1)
+			cw := 0.0
+			for k := 0; k < span && col+k < len(colWidths); k++ {
+				cw += colWidths[col+k]
+			}
+			cl := docxCellLayout{
+				row:     ri,
+				col:     col,
+				colSpan: span,
+				rowSpan: rSpan,
+				cell:    cell,
+			}
+			if !cell.VMergeContinue {
+				padT, padR, padB, padL := docxCellEffectivePadding(cell)
+				innerW := math.Max(8.0, cw-padL-padR-spacing*2.0)
+				if cell.NoWrap {
+					txtW := e.fonts.measureText("Calibri", false, false, docxDefaultFontSize, strings.ReplaceAll(docxBlocksPlainText(cell.Blocks), "\n", " "))
+					if txtW > innerW {
+						innerW = txtW + 4.0
+					}
+				}
+				var ch float64
+				var ce []SceneElement
+				var clks []SceneLink
+				fa := "left"
+				td := strings.ToLower(strings.TrimSpace(cell.TextDirection))
+				if td == "tbrl" || td == "tbrlv" || td == "btlr" || td == "lrtbv" {
+					ch, ce, clks = e.layoutVerticalBlocks(cell.Blocks, innerW, math.Max(row.Height-padT-padB, 40.0), td)
+				} else {
+					ch, ce, clks, fa = e.layoutConstrainedBlocks(cell.Blocks, innerW, tableID, ri, col)
+				}
+				cl.contentW = innerW
+				cl.contentH = ch
+				cl.elements = ce
+				cl.links = clks
+				cl.plainText = docxBlocksPlainText(cell.Blocks)
+				cl.firstAlign = fa
+				if rSpan == 1 && !row.ExactHeight {
+					need := ch + padT + padB + spacing*2.0
+					if need > rowH {
+						rowH = need
+					}
+				}
+			}
+			cellsByRow[ri] = append(cellsByRow[ri], cl)
+			col += span
+		}
+		if row.ExactHeight && row.Height > 0 {
+			rowH = row.Height
+		}
+		rowHeights[ri] = rowH
+	}
+	for ri := range cellsByRow {
+		for _, cl := range cellsByRow[ri] {
+			if cl.cell.VMergeContinue || cl.rowSpan <= 1 {
+				continue
+			}
+			endRow := min(ri+cl.rowSpan, numRows)
+			padT, _, padB, _ := docxCellEffectivePadding(cl.cell)
+			need := cl.contentH + padT + padB + spacing*2.0
+			sumH := 0.0
+			for k := ri; k < endRow; k++ {
+				sumH += rowHeights[k]
+			}
+			if need > sumH && endRow > ri {
+				rowHeights[endRow-1] += need - sumH
+			}
+		}
+	}
+	return colWidths, rowHeights, cellsByRow
+}
+
+// emitTableSlice 将选定行索引序列绘制为当前页矢量元素与SceneTable（含跨页RowSpan续接补全与斜线）
+// 入参: tbl 表格指针, tableID 语义表格标识, colWidths 列宽切片, rowHeights 行高切片, cellsByRow 单元格排版矩阵, rowIndices 本页行索引列表, startX 表格左上角横坐标, startY 表格左上角纵坐标
+// 返回: []SceneElement 场景元素切片, []SceneLink 场景超链接切片, SceneTable 语义表格结构
+func (e *docxLayoutEngine) emitTableSlice(tbl *WordTable, tableID string, colWidths, rowHeights []float64, cellsByRow [][]docxCellLayout, rowIndices []int, startX, startY float64) ([]SceneElement, []SceneLink, SceneTable) {
+	totalW := 0.0
+	for _, w := range colWidths {
+		totalW += w
+	}
+	colX := make([]float64, len(colWidths)+1)
+	colX[0] = startX
+	for i, w := range colWidths {
+		colX[i+1] = colX[i] + w
+	}
+	sliceRows := len(rowIndices)
+	sliceRowY := make([]float64, sliceRows+1)
+	sliceRowH := make([]float64, sliceRows)
+	sliceRowY[0] = startY
+	origToSlice := make(map[int]int, sliceRows)
+	for si, origR := range rowIndices {
+		sliceRowH[si] = rowHeights[origR]
+		sliceRowY[si+1] = sliceRowY[si] + rowHeights[origR]
+		origToSlice[origR] = si
+	}
+	findMergeOrigin := func(origR, col int) *docxCellLayout {
+		for r := origR - 1; r >= 0; r-- {
+			for idx := range cellsByRow[r] {
+				c := &cellsByRow[r][idx]
+				if c.col == col && !c.cell.VMergeContinue {
+					return c
+				}
+			}
+		}
+		return nil
+	}
+	var bgElems []SceneElement
+	var contentElems []SceneElement
+	var borderElems []SceneElement
+	var links []SceneLink
+	var sceneCells []SceneTableCell
+	totalH := sliceRowY[sliceRows] - startY
+	spacing := tbl.CellSpacing
+	drawCellBorders := func(cellRect gfxgo.Rect, bdrs [4]*SceneStroke, styles [4]string, diagTL, diagTR *SceneStroke, isTopEdge, isBotEdge bool) {
+		if bdrs[0] == nil && isTopEdge && tbl.Borders[0] != nil {
+			bdrs[0] = tbl.Borders[0]
+			styles[0] = tbl.BorderStyles[0]
+		}
+		if bdrs[2] == nil && isBotEdge && tbl.Borders[2] != nil {
+			bdrs[2] = tbl.Borders[2]
+			styles[2] = tbl.BorderStyles[2]
+		}
+		if bdrs[0] != nil {
+			borderElems = append(borderElems, docxEmitBorderElements(cellRect.Min.X, cellRect.Min.Y, cellRect.Max.X, cellRect.Min.Y, bdrs[0], styles[0])...)
+		}
+		if bdrs[1] != nil {
+			borderElems = append(borderElems, docxEmitBorderElements(cellRect.Max.X, cellRect.Min.Y, cellRect.Max.X, cellRect.Max.Y, bdrs[1], styles[1])...)
+		}
+		if bdrs[2] != nil {
+			borderElems = append(borderElems, docxEmitBorderElements(cellRect.Min.X, cellRect.Max.Y, cellRect.Max.X, cellRect.Max.Y, bdrs[2], styles[2])...)
+		}
+		if bdrs[3] != nil {
+			borderElems = append(borderElems, docxEmitBorderElements(cellRect.Min.X, cellRect.Min.Y, cellRect.Min.X, cellRect.Max.Y, bdrs[3], styles[3])...)
+		}
+		if diagTL != nil {
+			borderElems = append(borderElems, docxEmitBorderElements(cellRect.Min.X, cellRect.Min.Y, cellRect.Max.X, cellRect.Max.Y, diagTL, "")...)
+		}
+		if diagTR != nil {
+			borderElems = append(borderElems, docxEmitBorderElements(cellRect.Max.X, cellRect.Min.Y, cellRect.Min.X, cellRect.Max.Y, diagTR, "")...)
+		}
+	}
+	for si, origR := range rowIndices {
+		for _, cl := range cellsByRow[origR] {
+			c0 := cl.col
+			c1 := min(cl.col+cl.colSpan, len(colWidths))
+			if c0 >= len(colWidths) || c1 <= c0 {
+				continue
+			}
+			if cl.cell.VMergeContinue {
+				origin := findMergeOrigin(origR, cl.col)
+				if origin != nil {
+					if _, inSlice := origToSlice[origin.row]; inSlice {
+						continue
+					}
+					if si > 0 && rowIndices[si-1] == origR-1 {
+						continue
+					}
+					endSlice := si + 1
+					for k := si + 1; k < sliceRows; k++ {
+						if rowIndices[k] != origR+(k-si) {
+							break
+						}
+						isCont := false
+						for _, nextCL := range cellsByRow[rowIndices[k]] {
+							if nextCL.col == cl.col && nextCL.cell.VMergeContinue {
+								isCont = true
+								break
+							}
+						}
+						if !isCont {
+							break
+						}
+						endSlice = k + 1
+					}
+					cellRect := gfxgo.Rect{
+						Min: gfxgo.Pt(colX[c0]+spacing, sliceRowY[si]+spacing),
+						Max: gfxgo.Pt(colX[c1]-spacing, sliceRowY[endSlice]-spacing),
+					}
+					shd := cl.cell.Shading
+					if shd == nil {
+						shd = origin.cell.Shading
+					}
+					if shd != nil {
+						bg := *shd
+						if bg.A == 0 {
+							bg.A = 1
+						}
+						bgElems = append(bgElems, SceneElement{
+							Kind: SceneElementPath,
+							Path: &ScenePath{Path: docxRectPath(cellRect), Fill: SolidScenePaint(bg), FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1},
+						})
+					}
+					bdrs := origin.cell.Borders
+					styles := origin.cell.BorderStyles
+					if bdrs[0] == nil {
+						if tbl.Borders[0] != nil {
+							bdrs[0] = tbl.Borders[0]
+							styles[0] = tbl.BorderStyles[0]
+						} else if tbl.Borders[4] != nil {
+							bdrs[0] = tbl.Borders[4]
+							styles[0] = tbl.BorderStyles[4]
+						}
+					}
+					if cl.cell.Borders[2] != nil {
+						bdrs[2] = cl.cell.Borders[2]
+						styles[2] = cl.cell.BorderStyles[2]
+					}
+					drawCellBorders(cellRect, bdrs, styles, nil, nil, true, endSlice == sliceRows)
+					sceneCells = append(sceneCells, SceneTableCell{
+						Row:        si,
+						Col:        c0,
+						RowSpan:    endSlice - si,
+						ColSpan:    c1 - c0,
+						Bounds:     cellRect,
+						Text:       "",
+						Align:      origin.firstAlign,
+						VAlign:     origin.cell.VAlign,
+						Background: shd,
+					})
+				}
+				continue
+			}
+			endSlice := si + 1
+			if cl.rowSpan > 1 {
+				for k := 1; k < cl.rowSpan; k++ {
+					if nextS, ok := origToSlice[origR+k]; ok && nextS == si+k {
+						endSlice = nextS + 1
+					} else {
+						break
+					}
+				}
+			}
+			cellRect := gfxgo.Rect{
+				Min: gfxgo.Pt(colX[c0]+spacing, sliceRowY[si]+spacing),
+				Max: gfxgo.Pt(colX[c1]-spacing, sliceRowY[endSlice]-spacing),
+			}
+			if cl.cell.Shading != nil {
+				bg := *cl.cell.Shading
+				if bg.A == 0 {
+					bg.A = 1
+				}
+				bgElems = append(bgElems, SceneElement{
+					Kind: SceneElementPath,
+					Path: &ScenePath{
+						Path:     docxRectPath(cellRect),
+						Fill:     SolidScenePaint(bg),
+						FillRule: gfxgo.FillNonZero,
+						Matrix:   gfxgo.Identity(),
+						Opacity:  1,
+					},
+				})
+			}
+			padT, _, padB, padL := docxCellEffectivePadding(cl.cell)
+			availCellH := cellRect.Height() - padT - padB
+			vOff := padT
+			switch cl.cell.VAlign {
+			case "center":
+				if availCellH > cl.contentH {
+					vOff = padT + (availCellH-cl.contentH)*0.5
+				}
+			case "bottom":
+				if availCellH > cl.contentH {
+					vOff = padT + (availCellH - cl.contentH)
+				}
+			}
+			dx := cellRect.Min.X + padL
+			dy := cellRect.Min.Y + vOff
+			translated := docxTranslateElements(cl.elements, dx, dy)
+			for ti := range translated {
+				if translated[ti].Kind == SceneElementText && translated[ti].Text != nil {
+					translated[ti].Text.TableRow = si
+				}
+			}
+			contentElems = append(contentElems, translated...)
+			for _, lk := range cl.links {
+				lk.Bounds = gfxgo.RectXYWH(lk.Bounds.Min.X+dx, lk.Bounds.Min.Y+dy, lk.Bounds.Width(), lk.Bounds.Height())
+				links = append(links, lk)
+			}
+			drawCellBorders(cellRect, cl.cell.Borders, cl.cell.BorderStyles, cl.cell.DiagTL2BR, cl.cell.DiagTR2BL, si == 0, endSlice == sliceRows)
+			sceneCells = append(sceneCells, SceneTableCell{
+				Row:        si,
+				Col:        c0,
+				RowSpan:    endSlice - si,
+				ColSpan:    c1 - c0,
+				Bounds:     cellRect,
+				Text:       cl.plainText,
+				Align:      cl.firstAlign,
+				VAlign:     cl.cell.VAlign,
+				Background: cl.cell.Shading,
+			})
+		}
+	}
+	elems := make([]SceneElement, 0, len(bgElems)+len(contentElems)+len(borderElems))
+	elems = append(elems, bgElems...)
+	elems = append(elems, contentElems...)
+	elems = append(elems, borderElems...)
+	st := SceneTable{
+		ID:         tableID,
+		Bounds:     gfxgo.RectXYWH(startX, startY, totalW, totalH),
+		Rows:       sliceRows,
+		Cols:       len(colWidths),
+		ColWidths:  append([]float64(nil), colWidths...),
+		RowHeights: sliceRowH,
+		Cells:      sceneCells,
+	}
+	return elems, links, st
+}
+
+// consumeCellSplitSlice 从单元格块级分页状态中按当前页可用高度逐行/逐块切出本页片段并保留超链接与分组裁剪
+// 入参: st 单元格块级分页状态指针, maxContentH 当前页最大可用内容高度, tableID 语义表格标识
+// 返回: float64 消耗的内容高度, []SceneElement 场景元素切片, []SceneLink 场景超链接切片, string 片段纯文本
+func (e *docxLayoutEngine) consumeCellSplitSlice(st *docxCellSplitState, maxContentH float64, tableID string) (float64, []SceneElement, []SceneLink, string) {
+	if st == nil || st.done || st.cl.cell.VMergeContinue {
+		if st != nil {
+			st.done = true
+		}
+		return 0, nil, nil, ""
+	}
+	width := math.Max(8.0, st.cl.contentW)
+	td := strings.ToLower(strings.TrimSpace(st.cl.cell.TextDirection))
+	if td == "tbrl" || td == "tbrlv" || td == "btlr" || td == "lrtbv" {
+		if !st.curVertDone {
+			st.curVertDone = true
+			st.done = true
+			return st.cl.contentH, st.cl.elements, st.cl.links, st.cl.plainText
+		}
+		st.done = true
+		return 0, nil, nil, ""
+	}
+	y := 0.0
+	var bgElems, bodyElems, fgElems []SceneElement
+	var links []SceneLink
+	var txtBuf strings.Builder
+	emittedAny := false
+	for {
+		if st.curPara != nil {
+			p := st.curPara
+			paraY0 := y
+			isFirstSeg := st.curParaFirst
+			consumedLines := 0
+			for st.curLineIdx < len(st.curLines) {
+				ln := st.curLines[st.curLineIdx]
+				if (emittedAny || consumedLines > 0) && y+ln.height > maxContentH+0.5 {
+					break
+				}
+				le, ll := e.emitLineElements(p, ln, 0, y, tableID, 0, st.cl.col)
+				bodyElems = append(bodyElems, le...)
+				links = append(links, ll...)
+				for _, ip := range ln.items {
+					if ip.item.text != "" {
+						txtBuf.WriteString(ip.item.text)
+					}
+				}
+				y += ln.height
+				st.curLineIdx++
+				consumedLines++
+				emittedAny = true
+			}
+			isLastSeg := st.curLineIdx >= len(st.curLines)
+			if y > paraY0 {
+				boxL := p.IndentLeft
+				if p.FirstLine < 0 {
+					boxL = math.Max(0, boxL+p.FirstLine)
+				}
+				boxR := math.Max(boxL+8.0, width-p.IndentRight)
+				rect := gfxgo.Rect{Min: gfxgo.Pt(boxL, paraY0), Max: gfxgo.Pt(boxR, y)}
+				if p.Shading != nil {
+					bg := *p.Shading
+					if bg.A == 0 {
+						bg.A = 1
+					}
+					bgElems = append(bgElems, SceneElement{
+						Kind: SceneElementPath,
+						Path: &ScenePath{Path: docxRectPath(rect), Fill: SolidScenePaint(bg), FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1},
+					})
+				}
+				if isFirstSeg && p.Borders[0] != nil {
+					bodyElems = append(bodyElems, docxEmitBorderElements(rect.Min.X, rect.Min.Y, rect.Max.X, rect.Min.Y, p.Borders[0], p.BorderStyles[0])...)
+				}
+				if p.Borders[1] != nil {
+					bodyElems = append(bodyElems, docxEmitBorderElements(rect.Max.X, rect.Min.Y, rect.Max.X, rect.Max.Y, p.Borders[1], p.BorderStyles[1])...)
+				}
+				if isLastSeg && p.Borders[2] != nil {
+					bodyElems = append(bodyElems, docxEmitBorderElements(rect.Min.X, rect.Max.Y, rect.Max.X, rect.Max.Y, p.Borders[2], p.BorderStyles[2])...)
+				}
+				if p.Borders[3] != nil {
+					bodyElems = append(bodyElems, docxEmitBorderElements(rect.Min.X, rect.Min.Y, rect.Min.X, rect.Max.Y, p.Borders[3], p.BorderStyles[3])...)
+				}
+			}
+			if isLastSeg {
+				st.prevAfter = p.SpaceAfter
+				st.prevStyle = p.StyleID
+				st.curPara = nil
+				st.curLines = nil
+				st.curLineIdx = 0
+				st.curParaFirst = false
+				if txtBuf.Len() > 0 {
+					txtBuf.WriteByte('\n')
+				}
+			} else {
+				st.curParaFirst = false
+				break
+			}
+			continue
+		}
+		if st.curTbl != nil {
+			var sliceRows []int
+			sliceH := 0.0
+			for st.curTblRowIdx < len(st.curTblRowH) {
+				rh := st.curTblRowH[st.curTblRowIdx]
+				if (emittedAny || len(sliceRows) > 0) && y+sliceH+rh > maxContentH+0.5 {
+					break
+				}
+				sliceRows = append(sliceRows, st.curTblRowIdx)
+				sliceH += rh
+				st.curTblRowIdx++
+			}
+			if len(sliceRows) > 0 {
+				te, tl, _ := e.emitTableSlice(st.curTbl, "", st.curTblCols, st.curTblRowH, st.curTblCells, sliceRows, 0, y)
+				bodyElems = append(bodyElems, te...)
+				links = append(links, tl...)
+				y += sliceH
+				emittedAny = true
+			}
+			if st.curTblRowIdx >= len(st.curTblRowH) {
+				st.curTbl = nil
+				st.curTblCols = nil
+				st.curTblRowH = nil
+				st.curTblCells = nil
+				st.curTblRowIdx = 0
+				st.prevAfter = 0
+				st.prevStyle = ""
+			} else {
+				break
+			}
+			continue
+		}
+		if st.blockIdx >= len(st.blocks) {
+			st.done = true
+			break
+		}
+		blk := st.blocks[st.blockIdx]
+		if blk.Kind == "paragraph" && blk.Paragraph != nil {
+			p := blk.Paragraph
+			gap := 0.0
+			if emittedAny {
+				if p.ContextualSpacing && p.StyleID != "" && p.StyleID == st.prevStyle {
+					gap = 0
+				} else {
+					gap = math.Max(st.prevAfter, p.SpaceBefore)
+				}
+			}
+			if p.MathPara != nil {
+				docxEnsureMathNode(p.MathPara)
+			}
+			if p.MathPara != nil && p.MathPara.node != nil && len(p.Runs) == 0 {
+				_, asc, desc := measureOMML(p.MathPara.node, e.fonts, docxDefaultFontSize, gfxgo.Black)
+				mh := math.Max(asc+desc+4.0, 14.0)
+				if emittedAny && y+gap+mh > maxContentH+0.5 {
+					break
+				}
+				y += gap
+				me, _, rAsc, rDesc := renderOMMLToScene(p.MathPara.node, e.fonts, p.IndentLeft, y+asc+2.0, docxDefaultFontSize, gfxgo.Black, math.Max(12.0, width-p.IndentLeft-p.IndentRight))
+				bodyElems = append(bodyElems, me...)
+				y += math.Max(rAsc+rDesc+4.0, mh)
+				st.prevAfter = p.SpaceAfter
+				st.prevStyle = p.StyleID
+				st.blockIdx++
+				emittedAny = true
+				continue
+			}
+			lines, _ := e.breakParagraph(p, 0, width, y+gap, false)
+			if len(lines) == 0 {
+				asc, desc, lg := e.fonts.lineMetrics("Calibri", false, false, docxDefaultFontSize)
+				lines = []docxLineBox{{height: math.Max(asc+desc+lg, docxDefaultFontSize*1.15), ascent: asc, descent: desc, baselineOff: asc, availW: width}}
+			}
+			if emittedAny && y+gap+lines[0].height > maxContentH+0.5 {
+				break
+			}
+			y += gap
+			for _, fo := range docxCollectParagraphFloats(p) {
+				fe, fl, behind := e.renderConstrainedFloat(fo, width, y)
+				if behind {
+					bgElems = append(bgElems, fe...)
+				} else {
+					fgElems = append(fgElems, fe...)
+				}
+				links = append(links, fl...)
+			}
+			st.curPara = p
+			st.curLines = lines
+			st.curLineIdx = 0
+			st.curParaFirst = true
+			st.blockIdx++
+			continue
+		}
+		if blk.Kind == "table" && blk.Table != nil {
+			tCols, tRowH, tCells := e.measureTable(blk.Table, width, "")
+			if len(tCols) == 0 || len(tRowH) == 0 {
+				st.blockIdx++
+				continue
+			}
+			gap := 0.0
+			if emittedAny {
+				gap = st.prevAfter
+			}
+			if emittedAny && y+gap+tRowH[0] > maxContentH+0.5 {
+				break
+			}
+			y += gap
+			st.curTbl = blk.Table
+			st.curTblCols = tCols
+			st.curTblRowH = tRowH
+			st.curTblCells = tCells
+			st.curTblRowIdx = 0
+			st.blockIdx++
+			continue
+		}
+		st.blockIdx++
+	}
+	elems := make([]SceneElement, 0, len(bgElems)+len(bodyElems)+len(fgElems))
+	elems = append(elems, bgElems...)
+	elems = append(elems, bodyElems...)
+	elems = append(elems, fgElems...)
+	return y, elems, links, strings.TrimSpace(txtBuf.String())
+}
+
+// emitSplitTableRowBlocks 对允许跨页拆分的单行执行真正块级重分页并补绘封口横线、保留超链接/CellSpacing/VMergeContinue
+// 入参: tbl 表格指针, tableID 语义表格标识, colWidths 列宽切片, states 各单元格分页状态指针切片, availH 当前页可用高度, startX 表格左上角横坐标, startY 表格左上角纵坐标, isFirst 是否为拆行首片
+// 返回: []SceneElement 场景元素切片, []SceneLink 场景超链接切片, SceneTable 语义表格片段, float64 本片段消耗高度, bool 是否仍有剩余内容待续页
+func (e *docxLayoutEngine) emitSplitTableRowBlocks(tbl *WordTable, tableID string, colWidths []float64, states []*docxCellSplitState, availH, startX, startY float64, isFirst bool) ([]SceneElement, []SceneLink, SceneTable, float64, bool) {
+	totalW := 0.0
+	for _, w := range colWidths {
+		totalW += w
+	}
+	colX := make([]float64, len(colWidths)+1)
+	colX[0] = startX
+	for i, w := range colWidths {
+		colX[i+1] = colX[i] + w
+	}
+	spacing := tbl.CellSpacing
+	type cellPiece struct {
+		st    *docxCellSplitState
+		padT  float64
+		padB  float64
+		padL  float64
+		usedH float64
+		elems []SceneElement
+		links []SceneLink
+		text  string
+	}
+	pieces := make([]cellPiece, len(states))
+	segH := docxMinCellHeight
+	hasMore := false
+	for i, st := range states {
+		padT, _, padB, padL := docxCellEffectivePadding(st.cl.cell)
+		effPadT := padT
+		if !isFirst {
+			effPadT = math.Min(padT, 2.0)
+		}
+		maxInnerH := math.Max(14.0, availH-effPadT-padB-spacing*2.0)
+		uh, ce, clks, txt := e.consumeCellSplitSlice(st, maxInnerH, tableID)
+		if !st.done {
+			hasMore = true
+		}
+		effPadB := padB
+		if !st.done {
+			effPadB = math.Min(padB, 2.0)
+		}
+		needH := uh + effPadT + effPadB + spacing*2.0
+		if needH > segH {
+			segH = needH
+		}
+		pieces[i] = cellPiece{st: st, padT: effPadT, padB: effPadB, padL: padL, usedH: uh, elems: ce, links: clks, text: txt}
+	}
+	isLast := !hasMore
+	var bgElems, contentElems, borderElems []SceneElement
+	var links []SceneLink
+	var sceneCells []SceneTableCell
+	pickSealBorder := func(primary, tblEdge, tblInside *SceneStroke, pStyle, eStyle, iStyle string) (*SceneStroke, string) {
+		if primary != nil {
+			return primary, pStyle
+		}
+		if tblEdge != nil {
+			return tblEdge, eStyle
+		}
+		if tblInside != nil {
+			return tblInside, iStyle
+		}
+		return nil, ""
+	}
+	for _, pc := range pieces {
+		cl := pc.st.cl
+		c0 := cl.col
+		c1 := min(cl.col+cl.colSpan, len(colWidths))
+		if c0 >= len(colWidths) || c1 <= c0 {
+			continue
+		}
+		cellRect := gfxgo.Rect{
+			Min: gfxgo.Pt(colX[c0]+spacing, startY+spacing),
+			Max: gfxgo.Pt(colX[c1]-spacing, startY+segH-spacing),
+		}
+		shd := cl.cell.Shading
+		if shd == nil && pc.st.origin != nil {
+			shd = pc.st.origin.cell.Shading
+		}
+		if shd != nil {
+			bg := *shd
+			if bg.A == 0 {
+				bg.A = 1
+			}
+			bgElems = append(bgElems, SceneElement{
+				Kind: SceneElementPath,
+				Path: &ScenePath{Path: docxRectPath(cellRect), Fill: SolidScenePaint(bg), FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1},
+			})
+		}
+		dx := cellRect.Min.X + pc.padL
+		dy := cellRect.Min.Y + pc.padT
+		if len(pc.elems) > 0 {
+			contentElems = append(contentElems, docxTranslateElements(pc.elems, dx, dy)...)
+		}
+		for _, lk := range pc.links {
+			lk.Bounds = gfxgo.RectXYWH(lk.Bounds.Min.X+dx, lk.Bounds.Min.Y+dy, lk.Bounds.Width(), lk.Bounds.Height())
+			links = append(links, lk)
+		}
+		bdrs := cl.cell.Borders
+		styles := cl.cell.BorderStyles
+		if cl.cell.VMergeContinue && pc.st.origin != nil {
+			bdrs = pc.st.origin.cell.Borders
+			styles = pc.st.origin.cell.BorderStyles
+			if cl.cell.Borders[2] != nil {
+				bdrs[2] = cl.cell.Borders[2]
+				styles[2] = cl.cell.BorderStyles[2]
+			}
+		}
+		topBdr, topStyle := pickSealBorder(bdrs[0], tbl.Borders[0], tbl.Borders[4], styles[0], tbl.BorderStyles[0], tbl.BorderStyles[4])
+		botBdr, botStyle := pickSealBorder(bdrs[2], tbl.Borders[2], tbl.Borders[4], styles[2], tbl.BorderStyles[2], tbl.BorderStyles[4])
+		if topBdr != nil {
+			borderElems = append(borderElems, docxEmitBorderElements(cellRect.Min.X, cellRect.Min.Y, cellRect.Max.X, cellRect.Min.Y, topBdr, topStyle)...)
+		}
+		if bdrs[1] != nil {
+			borderElems = append(borderElems, docxEmitBorderElements(cellRect.Max.X, cellRect.Min.Y, cellRect.Max.X, cellRect.Max.Y, bdrs[1], styles[1])...)
+		}
+		if botBdr != nil {
+			borderElems = append(borderElems, docxEmitBorderElements(cellRect.Min.X, cellRect.Max.Y, cellRect.Max.X, cellRect.Max.Y, botBdr, botStyle)...)
+		}
+		if bdrs[3] != nil {
+			borderElems = append(borderElems, docxEmitBorderElements(cellRect.Min.X, cellRect.Min.Y, cellRect.Min.X, cellRect.Max.Y, bdrs[3], styles[3])...)
+		}
+		if isFirst && isLast {
+			if cl.cell.DiagTL2BR != nil {
+				borderElems = append(borderElems, docxEmitBorderElements(cellRect.Min.X, cellRect.Min.Y, cellRect.Max.X, cellRect.Max.Y, cl.cell.DiagTL2BR, "")...)
+			}
+			if cl.cell.DiagTR2BL != nil {
+				borderElems = append(borderElems, docxEmitBorderElements(cellRect.Max.X, cellRect.Min.Y, cellRect.Min.X, cellRect.Max.Y, cl.cell.DiagTR2BL, "")...)
+			}
+		}
+		sceneCells = append(sceneCells, SceneTableCell{
+			Row: 0, Col: c0, RowSpan: 1, ColSpan: c1 - c0,
+			Bounds: cellRect, Text: pc.text, Align: cl.firstAlign, VAlign: cl.cell.VAlign, Background: shd,
+		})
+	}
+	elems := make([]SceneElement, 0, len(bgElems)+len(contentElems)+len(borderElems))
+	elems = append(elems, bgElems...)
+	elems = append(elems, contentElems...)
+	elems = append(elems, borderElems...)
+	st := SceneTable{
+		ID: tableID, Bounds: gfxgo.RectXYWH(startX, startY, totalW, segH),
+		Rows: 1, Cols: len(colWidths), ColWidths: append([]float64(nil), colWidths...), RowHeights: []float64{segH}, Cells: sceneCells,
+	}
+	return elems, links, st, segH, hasMore
+}
+
+// layoutFloatingTable 处理tblpPr浮动表格的精准参照定位、tblOverlap="never"防重叠、Z-order与跨页拆分
+// 入参: tbl 表格指针, tableID 语义表格标识, colWidths 列宽切片, rowHeights 行高切片, cellsByRow 单元格排版矩阵, totalW 表格总宽度, contentL 当前栏左边界, availW 当前栏可用宽度
+func (e *docxLayoutEngine) layoutFloatingTable(tbl *WordTable, tableID string, colWidths, rowHeights []float64, cellsByRow [][]docxCellLayout, totalW, contentL, availW float64) {
+	pb := e.curPage
+	tf := tbl.Floating
+	pL, pR := e.pageContentX(pb)
+	refL, refR := contentL, contentL+availW
+	switch strings.ToLower(strings.TrimSpace(tf.HorzAnchor)) {
+	case "page":
+		refL, refR = 0, pb.width
+	case "margin", "text":
+		refL, refR = pL, pR
+	}
+	fx := refL + tf.X
+	isEven := (pb.index+1)%2 == 0
+	ah := strings.ToLower(strings.TrimSpace(tf.AlignH))
+	if ah == "inside" {
+		if isEven {
+			ah = "right"
+		} else {
+			ah = "left"
+		}
+	} else if ah == "outside" {
+		if isEven {
+			ah = "left"
+		} else {
+			ah = "right"
+		}
+	}
+	switch ah {
+	case "left":
+		fx = refL
+	case "center":
+		fx = refL + (refR-refL-totalW)*0.5
+	case "right":
+		fx = refR - totalW
+	}
+	totalH := 0.0
+	for _, h := range rowHeights {
+		totalH += h
+	}
+	refT, refB := pb.curY, pb.maxY
+	switch strings.ToLower(strings.TrimSpace(tf.VertAnchor)) {
+	case "page":
+		refT, refB = 0, pb.height
+	case "margin":
+		refT, refB = pb.minY, pb.maxY
+	}
+	fy := refT + tf.Y
+	switch strings.ToLower(strings.TrimSpace(tf.AlignV)) {
+	case "top":
+		fy = refT
+	case "center":
+		fy = refT + (refB-refT-totalH)*0.5
+	case "bottom":
+		fy = refB - totalH
+	}
+	dL := math.Max(tf.LeftFromText, docxFloatWrapMargin)
+	dR := math.Max(tf.RightFromText, docxFloatWrapMargin)
+	dT := math.Max(tf.TopFromText, docxFloatWrapMargin)
+	dB := math.Max(tf.BottomFromText, docxFloatWrapMargin)
+	if strings.EqualFold(tf.Overlap, "never") {
+		cand := gfxgo.RectXYWH(fx, fy, totalW, math.Min(totalH, math.Max(24.0, pb.maxY-pb.minY)))
+		for iter := 0; iter < 16; iter++ {
+			shifted := false
+			for _, prev := range pb.placedFloats {
+				if docxRectsOverlap(cand, prev) {
+					fy = prev.Max.Y + math.Max(dT, 2.0)
+					cand = gfxgo.RectXYWH(fx, fy, totalW, cand.Height())
+					shifted = true
+					break
+				}
+			}
+			if !shifted {
+				for _, ex := range pb.excludes {
+					if docxRectsOverlap(cand, ex.rect) {
+						fy = ex.rect.Max.Y + math.Max(dT, 2.0)
+						cand = gfxgo.RectXYWH(fx, fy, totalW, cand.Height())
+						shifted = true
+						break
+					}
+				}
+			}
+			if !shifted {
+				break
+			}
+		}
+	}
+	headerCount := 0
+	headerH := 0.0
+	for i := 0; i < len(tbl.Rows) && tbl.Rows[i].IsHeader; i++ {
+		headerCount++
+		headerH += rowHeights[i]
+	}
+	headerRows := make([]int, headerCount)
+	for i := 0; i < headerCount; i++ {
+		headerRows[i] = i
+	}
+	target := pb
+	curY := fy
+	ri := 0
+	firstPage := true
+	for ri < len(tbl.Rows) {
+		if !firstPage {
+			if e.balancingMode {
+				e.balanceOverflow = true
+				return
+			}
+			target = e.startPage(target.secIdx, target.sec)
+			curY = target.minY
+		}
+		var slice []int
+		sliceH := 0.0
+		if !firstPage && headerCount > 0 && ri >= headerCount && curY+headerH < target.maxY {
+			slice = append(slice, headerRows...)
+			sliceH += headerH
+		}
+		for ri < len(tbl.Rows) {
+			rh := rowHeights[ri]
+			if len(slice) > 0 && curY+sliceH+rh > target.maxY+0.5 {
+				break
+			}
+			slice = append(slice, ri)
+			sliceH += rh
+			ri++
+		}
+		if len(slice) == 0 {
+			slice = append(slice, ri)
+			sliceH = rowHeights[ri]
+			ri++
+		}
+		elems, links, st := e.emitTableSlice(tbl, tableID, colWidths, rowHeights, cellsByRow, slice, fx, curY)
+		target.fgZFloats = append(target.fgZFloats, docxZElement{z: 1000, elems: elems})
+		target.links = append(target.links, links...)
+		target.tables = append(target.tables, st)
+		target.hasContent = true
+		bounds := gfxgo.RectXYWH(fx, curY, totalW, sliceH)
+		target.placedFloats = append(target.placedFloats, bounds)
+		tL, tW := e.currentColSpan(target)
+		exRect := gfxgo.Rect{
+			Min: gfxgo.Pt(math.Max(tL, fx-dL), curY-dT),
+			Max: gfxgo.Pt(math.Min(tL+tW, fx+totalW+dR), curY+sliceH+dB),
+		}
+		target.excludes = append(target.excludes, docxFloatExclude{
+			rect: exRect, wrap: "square", distL: dL, distR: dR,
+		})
+		firstPage = false
+	}
+}
+
+// layoutFlowTable 执行正文表格的浮动定位、换栏重算列宽与对齐、块级跨页拆行、表头重复与语义表格输出
+// 入参: tbl 表格指针, contentL 当前栏左边界, availW 当前栏可用宽度
+func (e *docxLayoutEngine) layoutFlowTable(tbl *WordTable, contentL, availW float64) {
+	if tbl == nil || len(tbl.Rows) == 0 {
+		return
+	}
+	e.nextTableID++
+	tableID := "tbl-" + strconv.Itoa(e.nextTableID)
+	measuredW := availW
+	colWidths, rowHeights, cellsByRow := e.measureTable(tbl, availW, tableID)
+	if len(colWidths) == 0 {
+		return
+	}
+	calcTotalW := func(cw []float64) float64 {
+		s := 0.0
+		for _, w := range cw {
+			s += w
+		}
+		return s
+	}
+	totalW := calcTotalW(colWidths)
+	pb := e.curPage
+	if tbl.Floating != nil {
+		e.layoutFloatingTable(tbl, tableID, colWidths, rowHeights, cellsByRow, totalW, contentL, availW)
+		return
+	}
+	calcStartX := func(cL, aW, tW float64) float64 {
+		sx := cL + tbl.Indent
+		switch strings.ToLower(tbl.Align) {
+		case "center":
+			if aW > tW {
+				sx = cL + (aW-tW)*0.5
+			}
+		case "right":
+			if aW > tW {
+				sx = cL + (aW - tW)
+			}
+		}
+		return sx
+	}
+	headerCount := 0
+	headerH := 0.0
+	recomputeHeaders := func() []int {
+		headerCount = 0
+		headerH = 0
+		for i := 0; i < len(tbl.Rows) && tbl.Rows[i].IsHeader; i++ {
+			headerCount++
+			headerH += rowHeights[i]
+		}
+		hr := make([]int, headerCount)
+		for i := 0; i < headerCount; i++ {
+			hr[i] = i
+		}
+		return hr
+	}
+	headerRows := recomputeHeaders()
+	startX := calcStartX(contentL, availW, totalW)
+	remeasureForNewSpan := func() {
+		contentL, availW = e.currentColSpan(pb)
+		if math.Abs(availW-measuredW) > 0.5 {
+			measuredW = availW
+			colWidths, rowHeights, cellsByRow = e.measureTable(tbl, availW, tableID)
+			totalW = calcTotalW(colWidths)
+			headerRows = recomputeHeaders()
+		}
+		startX = calcStartX(contentL, availW, totalW)
+	}
+	if pb.hasContent {
+		pb.curY += pb.prevAfter
+	}
+	pageAvail := pb.maxY - pb.minY
+	if headerCount > 0 && headerCount < len(tbl.Rows) && pb.hasContent {
+		firstGroupH := headerH + rowHeights[headerCount]
+		if firstGroupH <= pageAvail && pb.curY+firstGroupH > pb.maxY+0.5 {
+			pb = e.advanceColumnOrPage()
+			if e.balancingMode && e.balanceOverflow {
+				return
+			}
+			remeasureForNewSpan()
+			pageAvail = pb.maxY - pb.minY
+		}
+	}
+	var curSlice []int
+	curSliceH := 0.0
+	flushSlice := func() {
+		if len(curSlice) == 0 {
+			return
+		}
+		elems, links, st := e.emitTableSlice(tbl, tableID, colWidths, rowHeights, cellsByRow, curSlice, startX, pb.curY)
+		pb.bodyElements = append(pb.bodyElements, elems...)
+		pb.links = append(pb.links, links...)
+		pb.tables = append(pb.tables, st)
+		pb.curY += curSliceH
+		if pb.curY > pb.colMaxBottom {
+			pb.colMaxBottom = pb.curY
+		}
+		pb.hasContent = true
+		curSlice = nil
+		curSliceH = 0
+	}
+	findMergeOrigin := func(origR, col int) *docxCellLayout {
+		for r := origR - 1; r >= 0; r-- {
+			for idx := range cellsByRow[r] {
+				c := &cellsByRow[r][idx]
+				if c.col == col && !c.cell.VMergeContinue {
+					return c
+				}
+			}
+		}
+		return nil
+	}
+	ri := 0
+	for ri < len(tbl.Rows) {
+		groupEnd := ri + 1
+		if ri >= headerCount {
+			maxSpanEnd := ri + 1
+			for _, cl := range cellsByRow[ri] {
+				if !cl.cell.VMergeContinue && cl.rowSpan > 1 {
+					if end := ri + cl.rowSpan; end > maxSpanEnd {
+						maxSpanEnd = end
+					}
+				}
+			}
+			if maxSpanEnd > groupEnd {
+				spanH := 0.0
+				for k := ri; k < min(maxSpanEnd, len(tbl.Rows)); k++ {
+					spanH += rowHeights[k]
+				}
+				if spanH+headerH <= pageAvail {
+					groupEnd = min(maxSpanEnd, len(tbl.Rows))
+				}
+			}
+		}
+		groupH := 0.0
+		for k := ri; k < groupEnd; k++ {
+			groupH += rowHeights[k]
+		}
+		canSplitRow := !tbl.Rows[ri].CantSplit && (rowHeights[ri] > pageAvail+0.5 || ((pb.hasContent || len(curSlice) > 0) && pb.curY+curSliceH+rowHeights[ri] > pb.maxY+0.5 && pb.maxY-(pb.curY+curSliceH) >= 36.0))
+		if canSplitRow {
+			flushSlice()
+			states := make([]*docxCellSplitState, len(cellsByRow[ri]))
+			for ci, cl := range cellsByRow[ri] {
+				var orig *docxCellLayout
+				if cl.cell.VMergeContinue {
+					orig = findMergeOrigin(ri, cl.col)
+				}
+				states[ci] = &docxCellSplitState{
+					cl:     cl,
+					origin: orig,
+					blocks: docxFlattenBlocks(cl.cell.Blocks),
+				}
+			}
+			syncSplitStatesWidth := func() {
+				if ri >= len(cellsByRow) {
+					return
+				}
+				for ci, st := range states {
+					if ci < len(cellsByRow[ri]) {
+						newW := cellsByRow[ri][ci].contentW
+						if math.Abs(newW-st.cl.contentW) > 0.5 {
+							st.cl.contentW = newW
+							if st.curPara != nil && st.curLineIdx < len(st.curLines) {
+								startItem := st.curLines[st.curLineIdx].startItem
+								allItems := e.tokenizeParagraph(st.curPara)
+								if startItem < len(allItems) {
+									var barTabs []float64
+									for _, ts := range st.curPara.Tabs {
+										if ts.Align == "bar" {
+											barTabs = append(barTabs, ts.Pos)
+										}
+									}
+									remLines, _ := e.breakParagraphItems(st.curPara, allItems[startItem:], 0, math.Max(8.0, newW), 0, false, nil, true, barTabs)
+									if len(remLines) > 0 {
+										for k := range remLines {
+											remLines[k].startItem += startItem
+											remLines[k].endItem += startItem
+										}
+										st.curLines = remLines
+										st.curLineIdx = 0
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			firstPart := true
+			for step := 0; step < 256; step++ {
+				if e.balancingMode && e.balanceOverflow {
+					return
+				}
+				remH := pb.maxY - pb.curY
+				if remH < 24.0 && pb.hasContent {
+					pb = e.advanceColumnOrPage()
+					if e.balancingMode && e.balanceOverflow {
+						return
+					}
+					remeasureForNewSpan()
+					syncSplitStatesWidth()
+					pageAvail = pb.maxY - pb.minY
+					if headerCount > 0 && ri >= headerCount && headerH < pageAvail-24.0 {
+						he, hl, hs := e.emitTableSlice(tbl, tableID, colWidths, rowHeights, cellsByRow, headerRows, startX, pb.curY)
+						pb.bodyElements = append(pb.bodyElements, he...)
+						pb.links = append(pb.links, hl...)
+						pb.tables = append(pb.tables, hs)
+						pb.curY += headerH
+						pb.hasContent = true
+					}
+					remH = pb.maxY - pb.curY
+				}
+				se, sl, st, segH, hasMore := e.emitSplitTableRowBlocks(tbl, tableID, colWidths, states, math.Max(remH, 24.0), startX, pb.curY, firstPart)
+				pb.bodyElements = append(pb.bodyElements, se...)
+				pb.links = append(pb.links, sl...)
+				pb.tables = append(pb.tables, st)
+				pb.curY += segH
+				if pb.curY > pb.colMaxBottom {
+					pb.colMaxBottom = pb.curY
+				}
+				pb.hasContent = true
+				firstPart = false
+				if !hasMore {
+					break
+				}
+				pb = e.advanceColumnOrPage()
+				if e.balancingMode && e.balanceOverflow {
+					return
+				}
+				remeasureForNewSpan()
+				syncSplitStatesWidth()
+				pageAvail = pb.maxY - pb.minY
+				if headerCount > 0 && ri >= headerCount && headerH < pageAvail-24.0 {
+					he, hl, hs := e.emitTableSlice(tbl, tableID, colWidths, rowHeights, cellsByRow, headerRows, startX, pb.curY)
+					pb.bodyElements = append(pb.bodyElements, he...)
+					pb.links = append(pb.links, hl...)
+					pb.tables = append(pb.tables, hs)
+					pb.curY += headerH
+					pb.hasContent = true
+				}
+			}
+			ri++
+			continue
+		}
+		if (pb.hasContent || len(curSlice) > 0) && pb.curY+curSliceH+groupH > pb.maxY+0.5 {
+			flushSlice()
+			pb = e.advanceColumnOrPage()
+			if e.balancingMode && e.balanceOverflow {
+				return
+			}
+			remeasureForNewSpan()
+			pageAvail = pb.maxY - pb.minY
+			if headerCount > 0 && ri >= headerCount && headerH+groupH <= pageAvail {
+				curSlice = append(curSlice, headerRows...)
+				curSliceH += headerH
+			}
+		}
+		for k := ri; k < groupEnd; k++ {
+			curSlice = append(curSlice, k)
+			curSliceH += rowHeights[k]
+		}
+		ri = groupEnd
+	}
+	flushSlice()
+	pb.prevAfter = 4.0
+	pb.prevStyleID = ""
+	pb.prevBarTabs = nil
+}
+
+// renderHeaderFooter 按首页不同、奇偶页不同、linkToPrevious继承与镜像页边距规则渲染页眉页脚
+// 入参: pb 页面构建器指针, pageNum 当前显示页码, totalPages 文档总页数, secPages 当前节总页数
+func (e *docxLayoutEngine) renderHeaderFooter(pb *docxPageBuilder, pageNum, totalPages, secPages int) {
+	if pb == nil || pb.isBlankPad {
+		return
+	}
+	sec := pb.hfSec
+	if sec == nil {
+		sec = pb.sec
+	}
+	if sec == nil {
+		return
+	}
+	dispPage := e.displayPageNumber(pb, pageNum)
+	hdr, ftr := e.resolveEffectiveHF(pb.hfSecIdx, sec, pb.pageInSec, dispPage)
+	contentL, contentR := e.pageContentX(pb)
+	availW := contentR - contentL
+	emitHFFloats := func(blocks []WordBlock, anchorY float64) []WordBlock {
+		cleaned := make([]WordBlock, len(blocks))
+		for i, blk := range blocks {
+			cleaned[i].Kind = blk.Kind
+			if blk.Paragraph != nil {
+				cp := *blk.Paragraph
+				cp.Runs = make([]WordRun, 0, len(blk.Paragraph.Runs))
+				for _, r := range blk.Paragraph.Runs {
+					if r.Image != nil && !r.Image.Inline {
+						e.placeFloatObj(pb, docxFloatObj{image: r.Image}, contentL, contentR, anchorY, false)
+						continue
+					}
+					if r.Shape != nil && !r.Shape.Inline {
+						e.placeFloatObj(pb, docxFloatObj{shape: r.Shape}, contentL, contentR, anchorY, false)
+						continue
+					}
+					if r.Chart != nil && !r.Chart.Inline {
+						e.placeFloatObj(pb, docxFloatObj{chart: r.Chart}, contentL, contentR, anchorY, false)
+						continue
+					}
+					if r.SmartArt != nil && !r.SmartArt.Inline {
+						e.placeFloatObj(pb, docxFloatObj{smartArt: r.SmartArt}, contentL, contentR, anchorY, false)
+						continue
+					}
+					if r.VML != nil && !r.VML.Inline {
+						e.placeFloatObj(pb, docxFloatObj{vml: r.VML}, contentL, contentR, anchorY, false)
+						continue
+					}
+					cp.Runs = append(cp.Runs, r)
+				}
+				cleaned[i].Paragraph = &cp
+			} else {
+				cleaned[i].Table = blk.Table
+			}
+		}
+		return cleaned
+	}
+	if hdr != nil && len(hdr.Blocks) > 0 {
+		hy := sec.HeaderDist
+		if hy <= 0 {
+			hy = docxDefaultHeaderDist
+		}
+		resolved := e.cloneBlocksWithFieldsExt(hdr.Blocks, pb, pageNum, totalPages, secPages)
+		resolved = emitHFFloats(resolved, hy)
+		_, elems, links, _ := e.layoutConstrainedBlocks(resolved, availW, "", 0, 0)
+		pb.hfElements = append(pb.hfElements, docxTranslateElements(elems, contentL, hy)...)
+		for _, lk := range links {
+			lk.Bounds = gfxgo.RectXYWH(lk.Bounds.Min.X+contentL, lk.Bounds.Min.Y+hy, lk.Bounds.Width(), lk.Bounds.Height())
+			pb.links = append(pb.links, lk)
+		}
+	}
+	if ftr != nil && len(ftr.Blocks) > 0 {
+		fDist := sec.FooterDist
+		if fDist <= 0 {
+			fDist = docxDefaultFooterDist
+		}
+		resolved := e.cloneBlocksWithFieldsExt(ftr.Blocks, pb, pageNum, totalPages, secPages)
+		resolved = emitHFFloats(resolved, pb.height-fDist)
+		fh, elems, links, _ := e.layoutConstrainedBlocks(resolved, availW, "", 0, 0)
+		fy := pb.height - fDist - fh
+		if fy < pb.minY {
+			fy = pb.minY
+		}
+		pb.hfElements = append(pb.hfElements, docxTranslateElements(elems, contentL, fy)...)
+		for _, lk := range links {
+			lk.Bounds = gfxgo.RectXYWH(lk.Bounds.Min.X+contentL, lk.Bounds.Min.Y+fy, lk.Bounds.Width(), lk.Bounds.Height())
+			pb.links = append(pb.links, lk)
+		}
+	}
+}

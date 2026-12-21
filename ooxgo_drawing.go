@@ -1,0 +1,5028 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ooxgo
+
+import (
+	"encoding/binary"
+	"math"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/xiaoqidun/gfxgo"
+)
+
+// DrawingML填充与自定义路径命令枚举
+const (
+	dmlFillInherit dmlFillKind = iota
+	dmlFillNone
+	dmlFillSolid
+	dmlFillLinearGrad
+	dmlFillPathGrad
+	dmlFillBlip
+	dmlFillPattern
+)
+
+// 自定义几何路径指令类型枚举
+const (
+	dmlCmdMoveTo dmlGeomCmdKind = iota
+	dmlCmdLnTo
+	dmlCmdCubicBezTo
+	dmlCmdQuadBezTo
+	dmlCmdArcTo
+	dmlCmdClose
+)
+
+// EMF记录类型与GDI预置对象常量
+const (
+	emrHeader               uint32 = 1
+	emrPolyBezier           uint32 = 2
+	emrPolygon              uint32 = 3
+	emrPolyline             uint32 = 4
+	emrPolyBezierTo         uint32 = 5
+	emrPolylineTo           uint32 = 6
+	emrPolyPolyline         uint32 = 7
+	emrPolyPolygon          uint32 = 8
+	emrSetWindowExtEx       uint32 = 9
+	emrSetWindowOrgEx       uint32 = 10
+	emrSetViewportExtEx     uint32 = 11
+	emrSetViewportOrgEx     uint32 = 12
+	emrEOF                  uint32 = 14
+	emrSetPolyFillMode      uint32 = 19
+	emrMoveToEx             uint32 = 27
+	emrSaveDC               uint32 = 33
+	emrRestoreDC            uint32 = 34
+	emrSetWorldTransform    uint32 = 35
+	emrModifyWorldTransform uint32 = 36
+	emrSelectObject         uint32 = 37
+	emrCreatePen            uint32 = 38
+	emrCreateBrushIndirect  uint32 = 39
+	emrDeleteObject         uint32 = 40
+	emrEllipse              uint32 = 42
+	emrRectangle            uint32 = 43
+	emrRoundRect            uint32 = 44
+	emrLineTo               uint32 = 54
+	emrBeginPath            uint32 = 59
+	emrEndPath              uint32 = 60
+	emrCloseFigure          uint32 = 61
+	emrFillPath             uint32 = 62
+	emrStrokeAndFillPath    uint32 = 63
+	emrStrokePath           uint32 = 64
+	emrPolyBezier16         uint32 = 85
+	emrPolygon16            uint32 = 86
+	emrPolyline16           uint32 = 87
+	emrPolyBezierTo16       uint32 = 88
+	emrPolylineTo16         uint32 = 89
+	emrPolyPolyline16       uint32 = 90
+	emrPolyPolygon16        uint32 = 91
+	emrExtCreatePen         uint32 = 95
+	emfSignature            uint32 = 0x464D4520
+	emfStockMask            uint32 = 0x80000000
+	emfPenStyleMask         uint32 = 0x0000000F
+	emfPenNull              uint32 = 5
+	emfBrushNull            uint32 = 1
+	emfMwtIdentity          uint32 = 1
+	emfMwtLeftMultiply      uint32 = 2
+	emfMwtRightMultiply     uint32 = 3
+)
+
+// WMF记录类型与魔数常量
+const (
+	wmfAldusMagic          uint32 = 0x9AC6CDD7
+	wmrEOF                 uint16 = 0x0000
+	wmrSaveDC              uint16 = 0x001E
+	wmrSetPolyFillMode     uint16 = 0x0106
+	wmrRestoreDC           uint16 = 0x0127
+	wmrSelectObject        uint16 = 0x012D
+	wmrDeleteObject        uint16 = 0x01F0
+	wmrSetWindowOrg        uint16 = 0x020B
+	wmrSetWindowExt        uint16 = 0x020C
+	wmrLineTo              uint16 = 0x0213
+	wmrMoveTo              uint16 = 0x0214
+	wmrCreatePenIndirect   uint16 = 0x02FA
+	wmrCreateBrushIndirect uint16 = 0x02FC
+	wmrPolygon             uint16 = 0x0324
+	wmrPolyline            uint16 = 0x0325
+	wmrEllipse             uint16 = 0x0418
+	wmrRectangle           uint16 = 0x041B
+	wmrPolyPolygon         uint16 = 0x0538
+	wmrRoundRect           uint16 = 0x061C
+)
+
+// dmlFillKind 表示DrawingML填充类型枚举
+type dmlFillKind uint8
+
+// dmlGeomCmdKind 表示自定义几何路径指令类型枚举
+type dmlGeomCmdKind uint8
+
+// dmlGradStop 表示渐变色标位置与颜色规格
+type dmlGradStop struct {
+	Pos   float64
+	Color dmlColorSpec
+}
+
+// dmlSrcRect 表示图片裁剪或路径渐变中心偏移的四边百分比
+type dmlSrcRect struct {
+	L, T, R, B float64
+}
+
+// dmlTileSpec 表示图片平铺填充的缩放、偏移、翻转与对齐规格
+type dmlTileSpec struct {
+	TX, TY float64
+	SX, SY float64
+	Flip   string
+	Align  string
+}
+
+// dmlBlipEffects 表示<a:blip>内部声明的图像颜色与透明度特效集合
+type dmlBlipEffects struct {
+	AlphaModFix  float64
+	HasAlphaMod  bool
+	LumBright    float64
+	LumContrast  float64
+	Grayscale    bool
+	BiLevel      float64
+	HasBiLevel   bool
+	ClrFrom      dmlColorSpec
+	ClrTo        dmlColorSpec
+	HasClrChange bool
+	Duotone      [2]dmlColorSpec
+	HasDuotone   bool
+	ClrRepl      dmlColorSpec
+	HasClrRepl   bool
+}
+
+// dmlEffectSpec 表示单个DrawingML效果（阴影、发光、柔边、倒影或模糊）解析参数
+type dmlEffectSpec struct {
+	Has     bool
+	BlurRad float64
+	Dist    float64
+	Dir     float64
+	Rad     float64
+	Color   dmlColorSpec
+	SX      float64
+	SY      float64
+	Align   string
+	StA     float64
+	EndA    float64
+	FadeDir float64
+	Prst    string
+}
+
+// dmlEffects 表示<a:effectLst>容器解析得到的全部视觉效果集合
+type dmlEffects struct {
+	OuterShadow dmlEffectSpec
+	InnerShadow dmlEffectSpec
+	Glow        dmlEffectSpec
+	SoftEdge    dmlEffectSpec
+	Reflection  dmlEffectSpec
+	Blur        dmlEffectSpec
+	PrstShadow  dmlEffectSpec
+}
+
+// dmlFill 表示DrawingML完整填充样式
+type dmlFill struct {
+	Kind            dmlFillKind
+	Color           dmlColorSpec
+	BgColor         dmlColorSpec
+	GradStops       []dmlGradStop
+	GradAngle       float64
+	GradScaled      bool
+	HasGradScaled   bool
+	PathType        string
+	FillToRect      dmlSrcRect
+	TileRect        dmlSrcRect
+	BlipRID         string
+	BlipSVGRID      string
+	BlipEffects     dmlBlipEffects
+	Stretch         bool
+	FillRect        dmlSrcRect
+	Tile            bool
+	TileSpec        dmlTileSpec
+	SrcRect         dmlSrcRect
+	Pattern         string
+	RotWithShape    bool
+	HasRotWithShape bool
+}
+
+// dmlLineEnd 表示线条起止箭头端点规格
+type dmlLineEnd struct {
+	Type   string
+	Width  string
+	Length string
+}
+
+// dmlStroke 表示DrawingML完整描边线条样式
+type dmlStroke struct {
+	HasLine    bool
+	NoFill     bool
+	Width      float64
+	Fill       dmlFill
+	Cap        gfxgo.LineCap
+	Join       gfxgo.LineJoin
+	MiterLim   float64
+	Compound   string
+	Align      string
+	PrstDash   string
+	CustomDash []float64
+	HeadEnd    dmlLineEnd
+	TailEnd    dmlLineEnd
+}
+
+// dmlTransform 表示DrawingML位置尺寸旋转翻转与子坐标系变换
+type dmlTransform struct {
+	X, Y     float64
+	W, H     float64
+	Rot      float64
+	FlipH    bool
+	FlipV    bool
+	HasChOff bool
+	ChX, ChY float64
+	ChW, ChH float64
+}
+
+// dmlGeomGuide 表示自定义几何的调整手柄或公式指引项
+type dmlGeomGuide struct {
+	Name    string
+	Formula string
+}
+
+// dmlGeomCmd 表示自定义几何路径单条绘图指令
+type dmlGeomCmd struct {
+	Kind   dmlGeomCmdKind
+	Pts    [3][2]string
+	WR, HR string
+	StAng  string
+	SwAng  string
+}
+
+// dmlGeomPath 表示自定义几何中的单条子路径定义
+type dmlGeomPath struct {
+	W, H   float64
+	Fill   string
+	Stroke bool
+	Cmds   []dmlGeomCmd
+}
+
+// dmlGeomPathPart 表示预设或自定义几何中带独立明暗填充与描边控制的子路径片段
+type dmlGeomPathPart struct {
+	Path     gfxgo.Path
+	FillMode string
+	Stroke   bool
+}
+
+// dmlCustomGeom 表示ECMA-376<a:custGeom>完整自定义几何定义
+type dmlCustomGeom struct {
+	AvLst []dmlGeomGuide
+	GdLst []dmlGeomGuide
+	Paths []dmlGeomPath
+}
+
+// dmlShapeProps 表示DrawingML完整图形属性集合
+type dmlShapeProps struct {
+	HasTransform bool
+	Transform    dmlTransform
+	PresetGeom   string
+	AdjustValues map[string]float64
+	CustomGeom   *dmlCustomGeom
+	Fill         dmlFill
+	Stroke       dmlStroke
+	Effects      dmlEffects
+	BlipSVGRID   string
+}
+
+// dmlVectorOp 表示EMF/WMF矢量解析输出的统一矢量绘制指令
+type dmlVectorOp struct {
+	Path        gfxgo.Path
+	HasFill     bool
+	FillColor   gfxgo.Color
+	FillRule    gfxgo.FillRule
+	HasStroke   bool
+	StrokeColor gfxgo.Color
+	StrokeWidth float64
+	StrokeCap   gfxgo.LineCap
+	StrokeJoin  gfxgo.LineJoin
+	Dashes      []float64
+}
+
+// gdiPen 表示EMF/WMF画笔对象
+type gdiPen struct {
+	Null   bool
+	Color  gfxgo.Color
+	Width  float64
+	Cap    gfxgo.LineCap
+	Join   gfxgo.LineJoin
+	Dashes []float64
+}
+
+// gdiBrush 表示EMF/WMF画刷对象
+type gdiBrush struct {
+	Null  bool
+	Color gfxgo.Color
+}
+
+// gdiObject 表示EMF/WMF对象表槽位
+type gdiObject struct {
+	IsPen   bool
+	IsBrush bool
+	Pen     gdiPen
+	Brush   gdiBrush
+}
+
+// gdiDCState 表示EMF/WMF可压栈恢复的GDI设备状态(DC)
+type gdiDCState struct {
+	winOrgX      float64
+	winOrgY      float64
+	winExtX      float64
+	winExtY      float64
+	vpOrgX       float64
+	vpOrgY       float64
+	vpExtX       float64
+	vpExtY       float64
+	hasWinExt    bool
+	hasVpExt     bool
+	world        gfxgo.Matrix
+	curX         float64
+	curY         float64
+	polyFillMode gfxgo.FillRule
+	pen          gdiPen
+	brush        gdiBrush
+}
+
+// isDMLFillTag 判断XML本地标签名是否为DrawingML填充元素
+// 入参: local XML标签本地名原始字节
+// 返回: bool 是否为DrawingML填充标签
+func isDMLFillTag(local []byte) bool {
+	switch string(local) {
+	case "noFill", "solidFill", "gradFill", "blipFill", "pattFill":
+		return true
+	}
+	return false
+}
+
+// scanDMLBlipElement 扫描<a:blip>内部图像特效子元素与svgBlip扩展关系ID
+// 入参: sc 处于blip事件的XML扫描器, fill 目标图像填充结构指针
+func scanDMLBlipElement(sc *xmlScanner, fill *dmlFill) {
+	if rid, ok := sc.attrString("r:embed"); ok && rid != "" {
+		fill.BlipRID = rid
+	} else if rid, ok := sc.attrString("embed"); ok && rid != "" {
+		fill.BlipRID = rid
+	} else if rid, ok := sc.attrString("r:link"); ok && rid != "" {
+		fill.BlipRID = rid
+	}
+	if sc.kind != xmlStart {
+		return
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			switch string(sc.local) {
+			case "alphaModFix":
+				if amt, ok := parseDMLPercentBytes(attrOrEmpty(sc, "amt")); ok {
+					fill.BlipEffects.HasAlphaMod = true
+					fill.BlipEffects.AlphaModFix = clamp01(amt)
+				}
+			case "lum":
+				if br, ok := parseDMLPercentBytes(attrOrEmpty(sc, "bright")); ok {
+					fill.BlipEffects.LumBright = br
+				}
+				if ct, ok := parseDMLPercentBytes(attrOrEmpty(sc, "contrast")); ok {
+					fill.BlipEffects.LumContrast = ct
+				}
+			case "grayscl":
+				fill.BlipEffects.Grayscale = true
+			case "biLevel":
+				if th, ok := parseDMLPercentBytes(attrOrEmpty(sc, "thresh")); ok {
+					fill.BlipEffects.HasBiLevel = true
+					fill.BlipEffects.BiLevel = clamp01(th)
+				}
+			case "clrChange":
+				if sc.kind == xmlStart {
+					ccDepth := 1
+					for ccDepth > 0 && sc.next() {
+						switch sc.kind {
+						case xmlStart, xmlSelfClose:
+							if sc.isLocal("clrFrom") && sc.kind == xmlStart {
+								fill.BlipEffects.ClrFrom = scanChildDMLColor(sc)
+								continue
+							}
+							if sc.isLocal("clrTo") && sc.kind == xmlStart {
+								fill.BlipEffects.ClrTo = scanChildDMLColor(sc)
+								continue
+							}
+							if sc.kind == xmlStart {
+								ccDepth++
+							}
+						case xmlEnd:
+							ccDepth--
+						}
+					}
+					if fill.BlipEffects.ClrFrom.Kind != dmlColorNone && fill.BlipEffects.ClrTo.Kind != dmlColorNone {
+						fill.BlipEffects.HasClrChange = true
+					}
+					continue
+				}
+			case "duotone":
+				if sc.kind == xmlStart {
+					dtDepth := 1
+					idx := 0
+					for dtDepth > 0 && sc.next() {
+						switch sc.kind {
+						case xmlStart, xmlSelfClose:
+							if dtDepth == 1 && isDMLColorTag(sc.local) {
+								c := scanDMLColorElement(sc)
+								if idx < 2 {
+									fill.BlipEffects.Duotone[idx] = c
+									idx++
+								}
+								continue
+							}
+							if sc.kind == xmlStart {
+								dtDepth++
+							}
+						case xmlEnd:
+							dtDepth--
+						}
+					}
+					if idx == 2 {
+						fill.BlipEffects.HasDuotone = true
+					}
+					continue
+				}
+			case "clrRepl":
+				if sc.kind == xmlStart {
+					fill.BlipEffects.ClrRepl = scanChildDMLColor(sc)
+					fill.BlipEffects.HasClrRepl = fill.BlipEffects.ClrRepl.Kind != dmlColorNone
+					continue
+				}
+			case "svgBlip":
+				if rid, ok := sc.attrString("r:embed"); ok && rid != "" {
+					fill.BlipSVGRID = rid
+				} else if rid, ok := sc.attrString("embed"); ok && rid != "" {
+					fill.BlipSVGRID = rid
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+}
+
+// scanDMLFill 从当前填充元素事件扫描完整填充样式
+// 入参: sc 处于填充元素事件的XML扫描器
+// 返回: dmlFill 扫描得到的填充样式
+func scanDMLFill(sc *xmlScanner) dmlFill {
+	var fill dmlFill
+	switch string(sc.local) {
+	case "noFill":
+		fill.Kind = dmlFillNone
+		if sc.kind == xmlStart {
+			sc.skipElement()
+		}
+		return fill
+	case "solidFill":
+		fill.Kind = dmlFillSolid
+		if sc.kind != xmlStart {
+			return fill
+		}
+		depth := 1
+		for depth > 0 && sc.next() {
+			switch sc.kind {
+			case xmlStart, xmlSelfClose:
+				if depth == 1 && isDMLColorTag(sc.local) {
+					fill.Color = scanDMLColorElement(sc)
+					continue
+				}
+				if sc.kind == xmlStart {
+					depth++
+				}
+			case xmlEnd:
+				depth--
+			}
+		}
+		return fill
+	case "gradFill":
+		fill.Kind = dmlFillLinearGrad
+		if rv, ok := sc.attrString("rotWithShape"); ok {
+			fill.HasRotWithShape = true
+			fill.RotWithShape = parseXMLBoolAttr(rv)
+		}
+		if sc.kind != xmlStart {
+			return fill
+		}
+		depth := 1
+		for depth > 0 && sc.next() {
+			switch sc.kind {
+			case xmlStart, xmlSelfClose:
+				switch string(sc.local) {
+				case "gs":
+					pos, _ := parseDMLPercentBytes(attrOrEmpty(sc, "pos"))
+					var stopColor dmlColorSpec
+					if sc.kind == xmlStart {
+						gsDepth := 1
+						for gsDepth > 0 && sc.next() {
+							switch sc.kind {
+							case xmlStart, xmlSelfClose:
+								if gsDepth == 1 && isDMLColorTag(sc.local) {
+									stopColor = scanDMLColorElement(sc)
+									continue
+								}
+								if sc.kind == xmlStart {
+									gsDepth++
+								}
+							case xmlEnd:
+								gsDepth--
+							}
+						}
+					}
+					fill.GradStops = append(fill.GradStops, dmlGradStop{Pos: clamp01(pos), Color: stopColor})
+					continue
+				case "lin":
+					fill.Kind = dmlFillLinearGrad
+					if ang, ok := parseDMLAngleDegBytes(attrOrEmpty(sc, "ang")); ok {
+						fill.GradAngle = ang
+					}
+					if sv, ok := sc.attrString("scaled"); ok {
+						fill.HasGradScaled = true
+						fill.GradScaled = parseXMLBoolAttr(sv)
+					}
+				case "path":
+					fill.Kind = dmlFillPathGrad
+					fill.PathType = sc.attrValue("path")
+					if fill.PathType == "" {
+						fill.PathType = "circle"
+					}
+				case "fillToRect":
+					fill.FillToRect = scanDMLSrcRectAttrs(sc)
+				case "tileRect":
+					fill.TileRect = scanDMLSrcRectAttrs(sc)
+				}
+				if sc.kind == xmlStart {
+					depth++
+				}
+			case xmlEnd:
+				depth--
+			}
+		}
+		if len(fill.GradStops) > 1 {
+			sort.SliceStable(fill.GradStops, func(i, j int) bool {
+				return fill.GradStops[i].Pos < fill.GradStops[j].Pos
+			})
+		}
+		return fill
+	case "blipFill":
+		fill.Kind = dmlFillBlip
+		if rv, ok := sc.attrString("rotWithShape"); ok {
+			fill.HasRotWithShape = true
+			fill.RotWithShape = parseXMLBoolAttr(rv)
+		}
+		if sc.kind != xmlStart {
+			return fill
+		}
+		depth := 1
+		for depth > 0 && sc.next() {
+			switch sc.kind {
+			case xmlStart, xmlSelfClose:
+				switch string(sc.local) {
+				case "blip":
+					scanDMLBlipElement(sc, &fill)
+					continue
+				case "srcRect":
+					fill.SrcRect = scanDMLSrcRectAttrs(sc)
+				case "stretch":
+					fill.Stretch = true
+				case "fillRect":
+					fill.FillRect = scanDMLSrcRectAttrs(sc)
+				case "tile":
+					fill.Tile = true
+					fill.TileSpec = dmlTileSpec{SX: 1, SY: 1, Flip: sc.attrValue("flip"), Align: sc.attrValue("algn")}
+					if tx, ok := parseFloatBytes(attrOrEmpty(sc, "tx")); ok {
+						fill.TileSpec.TX = emuToPt(tx)
+					}
+					if ty, ok := parseFloatBytes(attrOrEmpty(sc, "ty")); ok {
+						fill.TileSpec.TY = emuToPt(ty)
+					}
+					if sx, ok := parseDMLPercentBytes(attrOrEmpty(sc, "sx")); ok && sx > 0 {
+						fill.TileSpec.SX = sx
+					}
+					if sy, ok := parseDMLPercentBytes(attrOrEmpty(sc, "sy")); ok && sy > 0 {
+						fill.TileSpec.SY = sy
+					}
+				}
+				if sc.kind == xmlStart {
+					depth++
+				}
+			case xmlEnd:
+				depth--
+			}
+		}
+		return fill
+	case "pattFill":
+		fill.Kind = dmlFillPattern
+		fill.Pattern = sc.attrValue("prst")
+		if sc.kind != xmlStart {
+			return fill
+		}
+		depth := 1
+		for depth > 0 && sc.next() {
+			switch sc.kind {
+			case xmlStart, xmlSelfClose:
+				if sc.isLocal("fgClr") && sc.kind == xmlStart {
+					fill.Color = scanChildDMLColor(sc)
+					continue
+				}
+				if sc.isLocal("bgClr") && sc.kind == xmlStart {
+					fill.BgColor = scanChildDMLColor(sc)
+					continue
+				}
+				if sc.kind == xmlStart {
+					depth++
+				}
+			case xmlEnd:
+				depth--
+			}
+		}
+		return fill
+	}
+	return fill
+}
+
+// dmlScanEffects 从<a:effectLst>事件扫描外阴影、内阴影、发光、柔边、倒影、模糊与预设阴影
+// 入参: sc 处于effectLst事件的XML扫描器
+// 返回: dmlEffects 视觉效果参数集合
+func dmlScanEffects(sc *xmlScanner) dmlEffects {
+	var eff dmlEffects
+	if sc.kind != xmlStart {
+		return eff
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "outerShdw":
+					spec := dmlEffectSpec{Has: true, SX: 1, SY: 1, Align: sc.attrValue("algn")}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "blurRad")); ok && v > 0 {
+						spec.BlurRad = emuToPt(v)
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "dist")); ok && v >= 0 {
+						spec.Dist = emuToPt(v)
+					}
+					if v, ok := parseDMLAngleDegBytes(attrOrEmpty(sc, "dir")); ok {
+						spec.Dir = v
+					}
+					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "sx")); ok && v != 0 {
+						spec.SX = v
+					}
+					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "sy")); ok && v != 0 {
+						spec.SY = v
+					}
+					if sc.kind == xmlStart {
+						spec.Color = scanChildDMLColor(sc)
+					}
+					eff.OuterShadow = spec
+					continue
+				case "innerShdw":
+					spec := dmlEffectSpec{Has: true}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "blurRad")); ok && v > 0 {
+						spec.BlurRad = emuToPt(v)
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "dist")); ok && v >= 0 {
+						spec.Dist = emuToPt(v)
+					}
+					if v, ok := parseDMLAngleDegBytes(attrOrEmpty(sc, "dir")); ok {
+						spec.Dir = v
+					}
+					if sc.kind == xmlStart {
+						spec.Color = scanChildDMLColor(sc)
+					}
+					eff.InnerShadow = spec
+					continue
+				case "prstShdw":
+					spec := dmlEffectSpec{Has: true, Prst: sc.attrValue("prst"), BlurRad: 3.0}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "dist")); ok && v >= 0 {
+						spec.Dist = emuToPt(v)
+					}
+					if v, ok := parseDMLAngleDegBytes(attrOrEmpty(sc, "dir")); ok {
+						spec.Dir = v
+					}
+					if sc.kind == xmlStart {
+						spec.Color = scanChildDMLColor(sc)
+					}
+					eff.PrstShadow = spec
+					continue
+				case "glow":
+					spec := dmlEffectSpec{Has: true}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "rad")); ok && v > 0 {
+						spec.Rad = emuToPt(v)
+					}
+					if sc.kind == xmlStart {
+						spec.Color = scanChildDMLColor(sc)
+					}
+					eff.Glow = spec
+					continue
+				case "softEdge":
+					spec := dmlEffectSpec{Has: true}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "rad")); ok && v > 0 {
+						spec.Rad = emuToPt(v)
+					}
+					if sc.kind == xmlStart {
+						sc.skipElement()
+					}
+					eff.SoftEdge = spec
+					continue
+				case "reflection":
+					spec := dmlEffectSpec{Has: true, StA: 1.0, EndA: 0.0, FadeDir: 90.0, SY: -1.0}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "blurRad")); ok && v > 0 {
+						spec.BlurRad = emuToPt(v)
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "dist")); ok && v >= 0 {
+						spec.Dist = emuToPt(v)
+					}
+					if v, ok := parseDMLAngleDegBytes(attrOrEmpty(sc, "dir")); ok {
+						spec.Dir = v
+					}
+					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "stA")); ok {
+						spec.StA = clamp01(v)
+					}
+					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "endA")); ok {
+						spec.EndA = clamp01(v)
+					}
+					if v, ok := parseDMLAngleDegBytes(attrOrEmpty(sc, "fadeDir")); ok {
+						spec.FadeDir = v
+					}
+					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "sy")); ok && v != 0 {
+						spec.SY = v
+					}
+					if sc.kind == xmlStart {
+						sc.skipElement()
+					}
+					eff.Reflection = spec
+					continue
+				case "blur":
+					spec := dmlEffectSpec{Has: true}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "rad")); ok && v > 0 {
+						spec.Rad = emuToPt(v)
+					}
+					if sc.kind == xmlStart {
+						sc.skipElement()
+					}
+					eff.Blur = spec
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return eff
+}
+
+// scanChildDMLColor 扫描当前已进入容器元素内的首个颜色子元素并消耗至容器结束
+// 入参: sc 处于颜色容器起始标签的XML扫描器
+// 返回: dmlColorSpec 扫描得到的子颜色规格
+func scanChildDMLColor(sc *xmlScanner) dmlColorSpec {
+	var spec dmlColorSpec
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 && isDMLColorTag(sc.local) {
+				spec = scanDMLColorElement(sc)
+				continue
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return spec
+}
+
+// scanDMLSrcRectAttrs 提取l/t/r/b四边百分比属性
+// 入参: sc 处于目标元素事件的XML扫描器
+// 返回: dmlSrcRect 四边百分比矩形
+func scanDMLSrcRectAttrs(sc *xmlScanner) dmlSrcRect {
+	l, _ := parseDMLPercentBytes(attrOrEmpty(sc, "l"))
+	t, _ := parseDMLPercentBytes(attrOrEmpty(sc, "t"))
+	r, _ := parseDMLPercentBytes(attrOrEmpty(sc, "r"))
+	b, _ := parseDMLPercentBytes(attrOrEmpty(sc, "b"))
+	return dmlSrcRect{L: l, T: t, R: r, B: b}
+}
+
+// scanDMLStroke 从<a:ln>事件扫描完整描边样式
+// 入参: sc 处于ln事件的XML扫描器
+// 返回: dmlStroke 扫描得到的描边样式
+func scanDMLStroke(sc *xmlScanner) dmlStroke {
+	st := dmlStroke{
+		HasLine:  true,
+		Cap:      gfxgo.CapButt,
+		Join:     gfxgo.JoinMiter,
+		MiterLim: 8.0,
+		Compound: sc.attrValue("cmpd"),
+		Align:    sc.attrValue("algn"),
+	}
+	if w, ok := parseFloatBytes(attrOrEmpty(sc, "w")); ok && w > 0 {
+		st.Width = emuToPt(w)
+	}
+	switch sc.attrValue("cap") {
+	case "rnd":
+		st.Cap = gfxgo.CapRound
+	case "sq":
+		st.Cap = gfxgo.CapSquare
+	case "flat":
+		st.Cap = gfxgo.CapButt
+	}
+	if sc.kind != xmlStart {
+		return st
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "noFill":
+					st.NoFill = true
+					st.Fill = dmlFill{Kind: dmlFillNone}
+					if sc.kind == xmlStart {
+						sc.skipElement()
+					}
+					continue
+				case "solidFill", "gradFill", "pattFill":
+					st.Fill = scanDMLFill(sc)
+					continue
+				case "prstDash":
+					st.PrstDash = sc.attrValue("val")
+				case "custDash":
+					if sc.kind == xmlStart {
+						cdDepth := 1
+						for cdDepth > 0 && sc.next() {
+							switch sc.kind {
+							case xmlStart, xmlSelfClose:
+								if sc.isLocal("ds") {
+									d, okD := parseDMLPercentBytes(attrOrEmpty(sc, "d"))
+									sp, okS := parseDMLPercentBytes(attrOrEmpty(sc, "sp"))
+									if okD && okS && d > 0 && sp > 0 {
+										st.CustomDash = append(st.CustomDash, d, sp)
+									}
+								}
+								if sc.kind == xmlStart {
+									cdDepth++
+								}
+							case xmlEnd:
+								cdDepth--
+							}
+						}
+						continue
+					}
+				case "round":
+					st.Join = gfxgo.JoinRound
+				case "bevel":
+					st.Join = gfxgo.JoinBevel
+				case "miter":
+					st.Join = gfxgo.JoinMiter
+					if lim, ok := parseDMLPercentBytes(attrOrEmpty(sc, "lim")); ok && lim > 0 {
+						st.MiterLim = lim
+					}
+				case "headEnd":
+					st.HeadEnd = dmlLineEnd{
+						Type:   sc.attrValue("type"),
+						Width:  sc.attrValue("w"),
+						Length: sc.attrValue("len"),
+					}
+				case "tailEnd":
+					st.TailEnd = dmlLineEnd{
+						Type:   sc.attrValue("type"),
+						Width:  sc.attrValue("w"),
+						Length: sc.attrValue("len"),
+					}
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return st
+}
+
+// parseXMLBoolAttr 解析XML布尔属性值（1/true为真）
+// 入参: v XML属性字符串值
+// 返回: bool 解析后的布尔值
+func parseXMLBoolAttr(v string) bool {
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+// scanDMLTransform 从<a:xfrm>事件扫描位置尺寸旋转与翻转属性
+// 入参: sc 处于xfrm事件的XML扫描器
+// 返回: dmlTransform 二维变换属性
+func scanDMLTransform(sc *xmlScanner) dmlTransform {
+	var xf dmlTransform
+	if rot, ok := parseDMLAngleDegBytes(attrOrEmpty(sc, "rot")); ok {
+		xf.Rot = rot
+	}
+	xf.FlipH = parseXMLBoolAttr(sc.attrValue("flipH"))
+	xf.FlipV = parseXMLBoolAttr(sc.attrValue("flipV"))
+	if sc.kind != xmlStart {
+		return xf
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "off":
+					if x, ok := parseFloatBytes(attrOrEmpty(sc, "x")); ok {
+						xf.X = emuToPt(x)
+					}
+					if y, ok := parseFloatBytes(attrOrEmpty(sc, "y")); ok {
+						xf.Y = emuToPt(y)
+					}
+				case "ext":
+					if cx, ok := parseFloatBytes(attrOrEmpty(sc, "cx")); ok {
+						xf.W = emuToPt(cx)
+					}
+					if cy, ok := parseFloatBytes(attrOrEmpty(sc, "cy")); ok {
+						xf.H = emuToPt(cy)
+					}
+				case "chOff":
+					xf.HasChOff = true
+					if x, ok := parseFloatBytes(attrOrEmpty(sc, "x")); ok {
+						xf.ChX = emuToPt(x)
+					}
+					if y, ok := parseFloatBytes(attrOrEmpty(sc, "y")); ok {
+						xf.ChY = emuToPt(y)
+					}
+				case "chExt":
+					xf.HasChOff = true
+					if cx, ok := parseFloatBytes(attrOrEmpty(sc, "cx")); ok {
+						xf.ChW = emuToPt(cx)
+					}
+					if cy, ok := parseFloatBytes(attrOrEmpty(sc, "cy")); ok {
+						xf.ChH = emuToPt(cy)
+					}
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return xf
+}
+
+// scanDMLCustomGeom 从<a:custGeom>事件扫描自定义几何公式与路径指令
+// 入参: sc 处于custGeom事件的XML扫描器
+// 返回: *dmlCustomGeom 自定义几何定义
+func scanDMLCustomGeom(sc *xmlScanner) *dmlCustomGeom {
+	cg := &dmlCustomGeom{}
+	if sc.kind != xmlStart {
+		return cg
+	}
+	depth := 1
+	section := ""
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "avLst", "gdLst":
+					section = string(sc.local)
+				case "pathLst":
+					section = "pathLst"
+				default:
+					section = ""
+				}
+			} else if depth == 2 {
+				if (section == "avLst" || section == "gdLst") && sc.isLocal("gd") {
+					g := dmlGeomGuide{Name: sc.attrValue("name"), Formula: sc.attrValue("fmla")}
+					if section == "avLst" {
+						cg.AvLst = append(cg.AvLst, g)
+					} else {
+						cg.GdLst = append(cg.GdLst, g)
+					}
+				} else if section == "pathLst" && sc.isLocal("path") {
+					gp := scanDMLGeomPath(sc)
+					cg.Paths = append(cg.Paths, gp)
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+			if depth == 1 {
+				section = ""
+			}
+		}
+	}
+	return cg
+}
+
+// scanDMLGeomPath 从<a:path>事件扫描单条自定义几何子路径
+// 入参: sc 处于path事件的XML扫描器
+// 返回: dmlGeomPath 单条自定义几何子路径定义
+func scanDMLGeomPath(sc *xmlScanner) dmlGeomPath {
+	gp := dmlGeomPath{Stroke: true, Fill: sc.attrValue("fill")}
+	if w, ok := parseFloatBytes(attrOrEmpty(sc, "w")); ok && w > 0 {
+		gp.W = w
+	}
+	if h, ok := parseFloatBytes(attrOrEmpty(sc, "h")); ok && h > 0 {
+		gp.H = h
+	}
+	if s, ok := sc.attrString("stroke"); ok && (s == "0" || strings.EqualFold(s, "false")) {
+		gp.Stroke = false
+	}
+	if sc.kind != xmlStart {
+		return gp
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "moveTo":
+					pts := scanGeomCmdPoints(sc)
+					if len(pts) >= 1 {
+						gp.Cmds = append(gp.Cmds, dmlGeomCmd{Kind: dmlCmdMoveTo, Pts: [3][2]string{pts[0]}})
+					}
+					continue
+				case "lnTo":
+					pts := scanGeomCmdPoints(sc)
+					if len(pts) >= 1 {
+						gp.Cmds = append(gp.Cmds, dmlGeomCmd{Kind: dmlCmdLnTo, Pts: [3][2]string{pts[0]}})
+					}
+					continue
+				case "quadBezTo":
+					pts := scanGeomCmdPoints(sc)
+					if len(pts) >= 2 {
+						gp.Cmds = append(gp.Cmds, dmlGeomCmd{Kind: dmlCmdQuadBezTo, Pts: [3][2]string{pts[0], pts[1]}})
+					}
+					continue
+				case "cubicBezTo":
+					pts := scanGeomCmdPoints(sc)
+					if len(pts) >= 3 {
+						gp.Cmds = append(gp.Cmds, dmlGeomCmd{Kind: dmlCmdCubicBezTo, Pts: [3][2]string{pts[0], pts[1], pts[2]}})
+					}
+					continue
+				case "arcTo":
+					gp.Cmds = append(gp.Cmds, dmlGeomCmd{
+						Kind:  dmlCmdArcTo,
+						WR:    sc.attrValue("wR"),
+						HR:    sc.attrValue("hR"),
+						StAng: sc.attrValue("stAng"),
+						SwAng: sc.attrValue("swAng"),
+					})
+					if sc.kind == xmlStart {
+						sc.skipElement()
+					}
+					continue
+				case "close":
+					gp.Cmds = append(gp.Cmds, dmlGeomCmd{Kind: dmlCmdClose})
+					if sc.kind == xmlStart {
+						sc.skipElement()
+					}
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return gp
+}
+
+// scanGeomCmdPoints 读取绘图指令子元素内的所有<a:pt x="" y=""/>坐标表达式
+// 入参: sc 处于绘图指令起始标签的XML扫描器
+// 返回: [][2]string 控制点xy坐标表达式切片
+func scanGeomCmdPoints(sc *xmlScanner) [][2]string {
+	if sc.kind != xmlStart {
+		return nil
+	}
+	var pts [][2]string
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 && sc.isLocal("pt") {
+				pts = append(pts, [2]string{sc.attrValue("x"), sc.attrValue("y")})
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return pts
+}
+
+// scanDMLShapeProps 从<*:spPr>事件扫描图形变换、几何、填充与描边属性
+// 入参: sc 处于spPr事件的XML扫描器
+// 返回: dmlShapeProps 图形属性集合
+func scanDMLShapeProps(sc *xmlScanner) dmlShapeProps {
+	var sp dmlShapeProps
+	if sc.kind != xmlStart {
+		return sp
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "xfrm":
+					sp.HasTransform = true
+					sp.Transform = scanDMLTransform(sc)
+					continue
+				case "prstGeom":
+					sp.PresetGeom = sc.attrValue("prst")
+					if sc.kind == xmlStart {
+						sp.AdjustValues = scanPresetAdjustValues(sc)
+					}
+					continue
+				case "custGeom":
+					sp.CustomGeom = scanDMLCustomGeom(sc)
+					continue
+				case "noFill", "solidFill", "gradFill", "blipFill", "pattFill":
+					sp.Fill = scanDMLFill(sc)
+					if sp.Fill.BlipSVGRID != "" {
+						sp.BlipSVGRID = sp.Fill.BlipSVGRID
+					}
+					continue
+				case "ln":
+					sp.Stroke = scanDMLStroke(sc)
+					continue
+				case "effectLst":
+					sp.Effects = dmlScanEffects(sc)
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return sp
+}
+
+// scanPresetAdjustValues 解析<a:prstGeom>内<a:avLst>的调整手柄数值表
+// 入参: sc 处于prstGeom起始标签的XML扫描器
+// 返回: map[string]float64 调整手柄名称到数值的映射表
+func scanPresetAdjustValues(sc *xmlScanner) map[string]float64 {
+	var avs map[string]float64
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if sc.isLocal("gd") {
+				name := sc.attrValue("name")
+				fmla := strings.TrimSpace(sc.attrValue("fmla"))
+				if name != "" && fmla != "" {
+					fields := strings.Fields(fmla)
+					raw := fmla
+					if len(fields) >= 2 && fields[0] == "val" {
+						raw = fields[1]
+					}
+					if v, err := strconv.ParseFloat(raw, 64); err == nil {
+						if avs == nil {
+							avs = make(map[string]float64)
+						}
+						avs[name] = v
+					}
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return avs
+}
+
+// dmlDashPattern 将DrawingML虚线预设名按线宽转换为实虚段长度序列
+// 入参: prstDash 虚线预设名称, strokeW 描边线宽pt
+// 返回: []float64 实虚交替段长度切片，实线返回nil
+func dmlDashPattern(prstDash string, strokeW float64) []float64 {
+	sw := math.Max(strokeW, 0.75)
+	switch prstDash {
+	case "", "solid":
+		return nil
+	case "dot":
+		return []float64{sw, 3 * sw}
+	case "sysDot":
+		return []float64{sw, sw}
+	case "dash":
+		return []float64{4 * sw, 3 * sw}
+	case "sysDash":
+		return []float64{3 * sw, sw}
+	case "lgDash":
+		return []float64{8 * sw, 3 * sw}
+	case "dashDot":
+		return []float64{4 * sw, 3 * sw, sw, 3 * sw}
+	case "sysDashDot":
+		return []float64{3 * sw, sw, sw, sw}
+	case "lgDashDot":
+		return []float64{8 * sw, 3 * sw, sw, 3 * sw}
+	case "lgDashDotDot":
+		return []float64{8 * sw, 3 * sw, sw, 3 * sw, sw, 3 * sw}
+	case "sysDashDotDot":
+		return []float64{3 * sw, sw, sw, sw, sw, sw}
+	}
+	return nil
+}
+
+// dmlAdj 读取预设几何调节手柄值并按上下限夹紧（默认单位为1/100000）
+// 入参: avs 调节手柄数值表, name 手柄名称, def 默认值, lo 下限值, hi 上限值
+// 返回: float64 夹紧后的手柄数值
+func dmlAdj(avs map[string]float64, name string, def, lo, hi float64) float64 {
+	v := def
+	if avs != nil {
+		if x, ok := avs[name]; ok {
+			v = x
+		}
+	}
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+// addEllipseArcRad 按圆心半径与弧度起止角追加精确有理二次椭圆弧段
+// 入参: b 目标路径构造器, cx 圆心横坐标, cy 圆心纵坐标, rx 水平半轴, ry 垂直半轴, stRad 起始弧度, swRad 扫过弧度, moveFirst 是否先MoveTo至起点
+func addEllipseArcRad(b *gfxgo.PathBuilder, cx, cy, rx, ry, stRad, swRad float64, moveFirst bool) {
+	if rx <= 0 || ry <= 0 || math.Abs(swRad) <= 1e-9 {
+		return
+	}
+	startPt := gfxgo.Pt(cx+rx*math.Cos(stRad), cy+ry*math.Sin(stRad))
+	if moveFirst {
+		b.MoveTo(startPt)
+	}
+	segs := int(math.Ceil(math.Abs(swRad) / (math.Pi * 0.5)))
+	if segs < 1 {
+		segs = 1
+	}
+	step := swRad / float64(segs)
+	half := step * 0.5
+	w := math.Cos(half)
+	if w <= 1e-6 {
+		w = 1e-6
+	}
+	for i := 0; i < segs; i++ {
+		a0 := stRad + float64(i)*step
+		a1 := a0 + step
+		am := a0 + half
+		ctrl := gfxgo.Pt(cx+rx*math.Cos(am)/w, cy+ry*math.Sin(am)/w)
+		end := gfxgo.Pt(cx+rx*math.Cos(a1), cy+ry*math.Sin(a1))
+		b.ConicTo(ctrl, end, w)
+	}
+}
+
+// buildRegularPolygonPath 在[0,w]x[0,h]内构建顶点朝上的正多边形闭合路径
+// 入参: b 目标路径构造器, w 边界宽度, h 边界高度, sides 边数
+func buildRegularPolygonPath(b *gfxgo.PathBuilder, w, h float64, sides int) {
+	cx, cy := w*0.5, h*0.5
+	rx, ry := w*0.5, h*0.5
+	for i := 0; i < sides; i++ {
+		ang := -math.Pi*0.5 + 2*math.Pi*float64(i)/float64(sides)
+		pt := gfxgo.Pt(cx+rx*math.Cos(ang), cy+ry*math.Sin(ang))
+		if i == 0 {
+			b.MoveTo(pt)
+		} else {
+			b.LineTo(pt)
+		}
+	}
+	b.Close()
+}
+
+// buildStarPath 在[0,w]x[0,h]内构建指定角数与内径比的星形闭合路径
+// 入参: b 目标路径构造器, w 边界宽度, h 边界高度, points 星角数量, innerRatio 内半径比例
+func buildStarPath(b *gfxgo.PathBuilder, w, h float64, points int, innerRatio float64) {
+	cx, cy := w*0.5, h*0.5
+	rx, ry := w*0.5, h*0.5
+	irx, iry := rx*innerRatio, ry*innerRatio
+	total := points * 2
+	for i := 0; i < total; i++ {
+		ang := -math.Pi*0.5 + math.Pi*float64(i)/float64(points)
+		rX, rY := rx, ry
+		if i%2 == 1 {
+			rX, rY = irx, iry
+		}
+		pt := gfxgo.Pt(cx+rX*math.Cos(ang), cy+rY*math.Sin(ang))
+		if i == 0 {
+			b.MoveTo(pt)
+		} else {
+			b.LineTo(pt)
+		}
+	}
+	b.Close()
+}
+
+// buildCornerRectPath 构建支持四角独立圆角或切角的闭合矩形路径
+// 入参: b 目标路径构造器, w 宽度, h 高度, rTL 左上角半径, rTR 右上角半径, rBR 右下角半径, rBL 左下角半径, snipTL 左上是否切角, snipTR 右上是否切角, snipBR 右下是否切角, snipBL 左下是否切角
+func buildCornerRectPath(b *gfxgo.PathBuilder, w, h float64, rTL, rTR, rBR, rBL float64, snipTL, snipTR, snipBR, snipBL bool) {
+	k := math.Sqrt2 * 0.5
+	b.MoveTo(gfxgo.Pt(rTL, 0))
+	b.LineTo(gfxgo.Pt(w-rTR, 0))
+	if rTR > 0 {
+		if snipTR {
+			b.LineTo(gfxgo.Pt(w, rTR))
+		} else {
+			b.ConicTo(gfxgo.Pt(w, 0), gfxgo.Pt(w, rTR), k)
+		}
+	}
+	b.LineTo(gfxgo.Pt(w, h-rBR))
+	if rBR > 0 {
+		if snipBR {
+			b.LineTo(gfxgo.Pt(w-rBR, h))
+		} else {
+			b.ConicTo(gfxgo.Pt(w, h), gfxgo.Pt(w-rBR, h), k)
+		}
+	}
+	b.LineTo(gfxgo.Pt(rBL, h))
+	if rBL > 0 {
+		if snipBL {
+			b.LineTo(gfxgo.Pt(0, h-rBL))
+		} else {
+			b.ConicTo(gfxgo.Pt(0, h), gfxgo.Pt(0, h-rBL), k)
+		}
+	}
+	b.LineTo(gfxgo.Pt(0, rTL))
+	if rTL > 0 {
+		if snipTL {
+			b.LineTo(gfxgo.Pt(rTL, 0))
+		} else {
+			b.ConicTo(gfxgo.Pt(0, 0), gfxgo.Pt(rTL, 0), k)
+		}
+	}
+	b.Close()
+}
+
+// buildWedgeCalloutPath 构建带可调指向尖端的矩形或圆角矩形标注路径
+// 入参: b 目标路径构造器, w 宽度, h 高度, rx 圆角半径, tx 尖端横坐标, ty 尖端纵坐标
+func buildWedgeCalloutPath(b *gfxgo.PathBuilder, w, h, rx, tx, ty float64) {
+	k := math.Sqrt2 * 0.5
+	cx, cy := w*0.5, h*0.5
+	dx, dy := tx-cx, ty-cy
+	side := 2
+	if math.Abs(dx)*h > math.Abs(dy)*w {
+		if dx < 0 {
+			side = 3
+		} else {
+			side = 1
+		}
+	} else if dy < 0 {
+		side = 0
+	}
+	bw := math.Min(w, h) * 0.16
+	b.MoveTo(gfxgo.Pt(rx, 0))
+	if side == 0 {
+		mx := math.Max(rx+bw, math.Min(w-rx-bw, tx))
+		b.LineTo(gfxgo.Pt(mx-bw*0.5, 0))
+		b.LineTo(gfxgo.Pt(tx, ty))
+		b.LineTo(gfxgo.Pt(mx+bw*0.5, 0))
+	}
+	b.LineTo(gfxgo.Pt(w-rx, 0))
+	if rx > 0 {
+		b.ConicTo(gfxgo.Pt(w, 0), gfxgo.Pt(w, rx), k)
+	}
+	if side == 1 {
+		my := math.Max(rx+bw, math.Min(h-rx-bw, ty))
+		b.LineTo(gfxgo.Pt(w, my-bw*0.5))
+		b.LineTo(gfxgo.Pt(tx, ty))
+		b.LineTo(gfxgo.Pt(w, my+bw*0.5))
+	}
+	b.LineTo(gfxgo.Pt(w, h-rx))
+	if rx > 0 {
+		b.ConicTo(gfxgo.Pt(w, h), gfxgo.Pt(w-rx, h), k)
+	}
+	if side == 2 {
+		mx := math.Max(rx+bw, math.Min(w-rx-bw, tx))
+		b.LineTo(gfxgo.Pt(mx+bw*0.5, h))
+		b.LineTo(gfxgo.Pt(tx, ty))
+		b.LineTo(gfxgo.Pt(mx-bw*0.5, h))
+	}
+	b.LineTo(gfxgo.Pt(rx, h))
+	if rx > 0 {
+		b.ConicTo(gfxgo.Pt(0, h), gfxgo.Pt(0, h-rx), k)
+	}
+	if side == 3 {
+		my := math.Max(rx+bw, math.Min(h-rx-bw, ty))
+		b.LineTo(gfxgo.Pt(0, my+bw*0.5))
+		b.LineTo(gfxgo.Pt(tx, ty))
+		b.LineTo(gfxgo.Pt(0, my-bw*0.5))
+	}
+	b.LineTo(gfxgo.Pt(0, rx))
+	if rx > 0 {
+		b.ConicTo(gfxgo.Pt(0, 0), gfxgo.Pt(rx, 0), k)
+	}
+	b.Close()
+}
+
+// buildCloudOutline 追加由多段平滑贝塞尔构成的标准云朵外轮廓
+// 入参: b 目标路径构造器, w 宽度, h 高度
+func buildCloudOutline(b *gfxgo.PathBuilder, w, h float64) {
+	b.MoveTo(gfxgo.Pt(w*0.20, h*0.76))
+	b.CubicTo(gfxgo.Pt(w*0.03, h*0.76), gfxgo.Pt(w*0.00, h*0.48), gfxgo.Pt(w*0.14, h*0.42))
+	b.CubicTo(gfxgo.Pt(w*0.10, h*0.18), gfxgo.Pt(w*0.32, h*0.04), gfxgo.Pt(w*0.48, h*0.16))
+	b.CubicTo(gfxgo.Pt(w*0.60, h*0.02), gfxgo.Pt(w*0.86, h*0.08), gfxgo.Pt(w*0.85, h*0.32))
+	b.CubicTo(gfxgo.Pt(w*1.02, h*0.38), gfxgo.Pt(w*1.02, h*0.72), gfxgo.Pt(w*0.82, h*0.76))
+	b.CubicTo(gfxgo.Pt(w*0.76, h*0.92), gfxgo.Pt(w*0.54, h*0.94), gfxgo.Pt(w*0.44, h*0.82))
+	b.CubicTo(gfxgo.Pt(w*0.34, h*0.92), gfxgo.Pt(w*0.22, h*0.88), gfxgo.Pt(w*0.20, h*0.76))
+	b.Close()
+}
+
+// buildLeftBraceSubpath 追加单个左花括号曲线路径
+// 入参: b 目标路径构造器, x0 左边界横坐标, x1 右边界横坐标, y0 顶部纵坐标, y1 底部纵坐标, r 圆角半径, midY 尖端纵坐标
+func buildLeftBraceSubpath(b *gfxgo.PathBuilder, x0, x1, y0, y1, r, midY float64) {
+	k := math.Sqrt2 * 0.5
+	xm := 0.5 * (x0 + x1)
+	b.MoveTo(gfxgo.Pt(x1, y0))
+	b.ConicTo(gfxgo.Pt(xm, y0), gfxgo.Pt(xm, y0+r), k)
+	b.LineTo(gfxgo.Pt(xm, midY-r))
+	b.ConicTo(gfxgo.Pt(xm, midY), gfxgo.Pt(x0, midY), k)
+	b.ConicTo(gfxgo.Pt(xm, midY), gfxgo.Pt(xm, midY+r), k)
+	b.LineTo(gfxgo.Pt(xm, y1-r))
+	b.ConicTo(gfxgo.Pt(xm, y1), gfxgo.Pt(x1, y1), k)
+}
+
+// buildRightBraceSubpath 追加单个右花括号曲线路径
+// 入参: b 目标路径构造器, x0 左边界横坐标, x1 右边界横坐标, y0 顶部纵坐标, y1 底部纵坐标, r 圆角半径, midY 尖端纵坐标
+func buildRightBraceSubpath(b *gfxgo.PathBuilder, x0, x1, y0, y1, r, midY float64) {
+	k := math.Sqrt2 * 0.5
+	xm := 0.5 * (x0 + x1)
+	b.MoveTo(gfxgo.Pt(x0, y0))
+	b.ConicTo(gfxgo.Pt(xm, y0), gfxgo.Pt(xm, y0+r), k)
+	b.LineTo(gfxgo.Pt(xm, midY-r))
+	b.ConicTo(gfxgo.Pt(xm, midY), gfxgo.Pt(x1, midY), k)
+	b.ConicTo(gfxgo.Pt(xm, midY), gfxgo.Pt(xm, midY+r), k)
+	b.LineTo(gfxgo.Pt(xm, y1-r))
+	b.ConicTo(gfxgo.Pt(xm, y1), gfxgo.Pt(x0, y1), k)
+}
+
+// dmlAdjUnclamped 读取预设几何调节手柄值且不做区间截断以支持连接线向外绕行
+// 入参: avs 调节手柄数值表, name 手柄名称, def 默认值
+// 返回: float64 原始调节手柄数值
+func dmlAdjUnclamped(avs map[string]float64, name string, def float64) float64 {
+	if avs != nil {
+		if x, ok := avs[name]; ok {
+			return x
+		}
+	}
+	return def
+}
+
+// dmlAngleRad 读取DrawingML角度调节值（1/60000度）并转换为弧度
+// 入参: avs 调节手柄数值表, name 手柄名称, def 默认值（1/60000度）
+// 返回: float64 对应的弧度值
+func dmlAngleRad(avs map[string]float64, name string, def float64) float64 {
+	return dmlAdjUnclamped(avs, name, def) * math.Pi / 10800000.0
+}
+
+// dmlSweepRad 计算顺时针正扫过弧度区间(0,2pi]
+// 入参: st 起始弧度, en 终止弧度
+// 返回: float64 正向扫过弧度
+func dmlSweepRad(st, en float64) float64 {
+	sw := math.Mod(en-st, 2*math.Pi)
+	if sw <= 1e-9 {
+		sw += 2 * math.Pi
+	}
+	return sw
+}
+
+// singleGeomPart 将单个路径封装为默认填充描边的几何片段切片
+// 入参: p 目标矢量路径, fillMode 子路径明暗填充模式, stroke 是否允许描边
+// 返回: []dmlGeomPathPart 单元素几何片段切片，空路径返回nil
+func singleGeomPart(p gfxgo.Path, fillMode string, stroke bool) []dmlGeomPathPart {
+	if p.Empty() {
+		return nil
+	}
+	return []dmlGeomPathPart{{Path: p, FillMode: fillMode, Stroke: stroke}}
+}
+
+// buildGearPath 在[0,w]x[0,h]内构建带镂空中心圆孔的N齿齿轮路径
+// 入参: b 目标路径构造器, w 宽度, h 高度, teeth 齿轮齿数, depthRatio 齿深比例, tipRatio 齿顶收窄比例
+func buildGearPath(b *gfxgo.PathBuilder, w, h float64, teeth int, depthRatio, tipRatio float64) {
+	cx, cy := w*0.5, h*0.5
+	rx, ry := w*0.5, h*0.5
+	rIn := math.Max(0.2, 1.0-depthRatio)
+	step := 2 * math.Pi / float64(teeth)
+	halfTooth := step * 0.24
+	halfTip := math.Max(step*0.08, halfTooth*(1.0-tipRatio))
+	for i := 0; i < teeth; i++ {
+		base := -math.Pi*0.5 + float64(i)*step
+		p0 := gfxgo.Pt(cx+rx*rIn*math.Cos(base-halfTooth), cy+ry*rIn*math.Sin(base-halfTooth))
+		p1 := gfxgo.Pt(cx+rx*math.Cos(base-halfTip), cy+ry*math.Sin(base-halfTip))
+		p2 := gfxgo.Pt(cx+rx*math.Cos(base+halfTip), cy+ry*math.Sin(base+halfTip))
+		p3 := gfxgo.Pt(cx+rx*rIn*math.Cos(base+halfTooth), cy+ry*rIn*math.Sin(base+halfTooth))
+		if i == 0 {
+			b.MoveTo(p0)
+		} else {
+			b.LineTo(p0)
+		}
+		b.LineTo(p1)
+		b.LineTo(p2)
+		b.LineTo(p3)
+	}
+	b.Close()
+	rHole := rIn * 0.45
+	if rx*rHole > 0.5 && ry*rHole > 0.5 {
+		addEllipseArcRad(b, cx, cy, rx*rHole, ry*rHole, 0, -2*math.Pi, true)
+		b.Close()
+	}
+}
+
+// buildWavePath 在[0,w]x[0,h]内构建单周期或双周期波浪带闭合路径
+// 入参: b 目标路径构造器, w 宽度, h 高度, amp 波幅, shift 水平错位量, cycles 波浪周期数
+func buildWavePath(b *gfxgo.PathBuilder, w, h, amp, shift float64, cycles int) {
+	if cycles < 1 {
+		cycles = 1
+	}
+	topL := math.Max(0, shift)
+	topR := w + math.Min(0, shift)
+	botL := math.Max(0, -shift)
+	botR := w - math.Max(0, shift)
+	topW := topR - topL
+	botW := botR - botL
+	segW := topW / float64(cycles)
+	b.MoveTo(gfxgo.Pt(topL, amp))
+	for i := 0; i < cycles; i++ {
+		x0 := topL + float64(i)*segW
+		xm := x0 + segW*0.5
+		x1 := x0 + segW
+		b.QuadTo(gfxgo.Pt(x0+segW*0.25, -amp*0.6), gfxgo.Pt(xm, amp))
+		b.QuadTo(gfxgo.Pt(x0+segW*0.75, amp*2.6), gfxgo.Pt(x1, amp))
+	}
+	b.LineTo(gfxgo.Pt(botR, h-amp))
+	segWB := botW / float64(cycles)
+	for i := cycles - 1; i >= 0; i-- {
+		x0 := botL + float64(i)*segWB
+		xm := x0 + segWB*0.5
+		b.QuadTo(gfxgo.Pt(x0+segWB*0.75, h+amp*0.6), gfxgo.Pt(xm, h-amp))
+		b.QuadTo(gfxgo.Pt(x0+segWB*0.25, h-amp*2.6), gfxgo.Pt(x0, h-amp))
+	}
+	b.Close()
+}
+
+// buildArrowCalloutPath 构建全部7种块箭头标注的一体化闭合路径
+// 入参: b 目标路径构造器, w 宽度, h 高度, preset 块箭头标注预设名, avs 调节手柄数值表
+func buildArrowCalloutPath(b *gfxgo.PathBuilder, w, h float64, preset string, avs map[string]float64) {
+	ss := math.Min(w, h)
+	switch preset {
+	case "rightArrowCallout":
+		sw := ss * dmlAdj(avs, "adj1", 25000, 0, 100000) / 100000.0
+		hw := ss * dmlAdj(avs, "adj2", 25000, 0, 100000) / 100000.0
+		hl := math.Min(w*0.5, ss*dmlAdj(avs, "adj3", 25000, 0, 100000)/100000.0)
+		bw := math.Min(w-hl, w*dmlAdj(avs, "adj4", 64977, 0, 100000)/100000.0)
+		cy := h * 0.5
+		sh := math.Min(h, sw) * 0.5
+		hh := math.Min(h, math.Max(sw, hw*2)) * 0.5
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.LineTo(gfxgo.Pt(bw, 0))
+		b.LineTo(gfxgo.Pt(bw, cy-sh))
+		b.LineTo(gfxgo.Pt(w-hl, cy-sh))
+		b.LineTo(gfxgo.Pt(w-hl, cy-hh))
+		b.LineTo(gfxgo.Pt(w, cy))
+		b.LineTo(gfxgo.Pt(w-hl, cy+hh))
+		b.LineTo(gfxgo.Pt(w-hl, cy+sh))
+		b.LineTo(gfxgo.Pt(bw, cy+sh))
+		b.LineTo(gfxgo.Pt(bw, h))
+		b.LineTo(gfxgo.Pt(0, h))
+		b.Close()
+	case "leftArrowCallout":
+		sw := ss * dmlAdj(avs, "adj1", 25000, 0, 100000) / 100000.0
+		hw := ss * dmlAdj(avs, "adj2", 25000, 0, 100000) / 100000.0
+		hl := math.Min(w*0.5, ss*dmlAdj(avs, "adj3", 25000, 0, 100000)/100000.0)
+		bx := math.Max(hl, w*(1.0-dmlAdj(avs, "adj4", 64977, 0, 100000)/100000.0))
+		cy := h * 0.5
+		sh := math.Min(h, sw) * 0.5
+		hh := math.Min(h, math.Max(sw, hw*2)) * 0.5
+		b.MoveTo(gfxgo.Pt(bx, 0))
+		b.LineTo(gfxgo.Pt(w, 0))
+		b.LineTo(gfxgo.Pt(w, h))
+		b.LineTo(gfxgo.Pt(bx, h))
+		b.LineTo(gfxgo.Pt(bx, cy+sh))
+		b.LineTo(gfxgo.Pt(hl, cy+sh))
+		b.LineTo(gfxgo.Pt(hl, cy+hh))
+		b.LineTo(gfxgo.Pt(0, cy))
+		b.LineTo(gfxgo.Pt(hl, cy-hh))
+		b.LineTo(gfxgo.Pt(hl, cy-sh))
+		b.LineTo(gfxgo.Pt(bx, cy-sh))
+		b.Close()
+	case "upArrowCallout":
+		sw := ss * dmlAdj(avs, "adj1", 25000, 0, 100000) / 100000.0
+		hw := ss * dmlAdj(avs, "adj2", 25000, 0, 100000) / 100000.0
+		hl := math.Min(h*0.5, ss*dmlAdj(avs, "adj3", 25000, 0, 100000)/100000.0)
+		by := math.Max(hl, h*(1.0-dmlAdj(avs, "adj4", 64977, 0, 100000)/100000.0))
+		cx := w * 0.5
+		sh := math.Min(w, sw) * 0.5
+		hh := math.Min(w, math.Max(sw, hw*2)) * 0.5
+		b.MoveTo(gfxgo.Pt(cx, 0))
+		b.LineTo(gfxgo.Pt(cx+hh, hl))
+		b.LineTo(gfxgo.Pt(cx+sh, hl))
+		b.LineTo(gfxgo.Pt(cx+sh, by))
+		b.LineTo(gfxgo.Pt(w, by))
+		b.LineTo(gfxgo.Pt(w, h))
+		b.LineTo(gfxgo.Pt(0, h))
+		b.LineTo(gfxgo.Pt(0, by))
+		b.LineTo(gfxgo.Pt(cx-sh, by))
+		b.LineTo(gfxgo.Pt(cx-sh, hl))
+		b.LineTo(gfxgo.Pt(cx-hh, hl))
+		b.Close()
+	case "downArrowCallout":
+		sw := ss * dmlAdj(avs, "adj1", 25000, 0, 100000) / 100000.0
+		hw := ss * dmlAdj(avs, "adj2", 25000, 0, 100000) / 100000.0
+		hl := math.Min(h*0.5, ss*dmlAdj(avs, "adj3", 25000, 0, 100000)/100000.0)
+		bh := math.Min(h-hl, h*dmlAdj(avs, "adj4", 64977, 0, 100000)/100000.0)
+		cx := w * 0.5
+		sh := math.Min(w, sw) * 0.5
+		hh := math.Min(w, math.Max(sw, hw*2)) * 0.5
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.LineTo(gfxgo.Pt(w, 0))
+		b.LineTo(gfxgo.Pt(w, bh))
+		b.LineTo(gfxgo.Pt(cx+sh, bh))
+		b.LineTo(gfxgo.Pt(cx+sh, h-hl))
+		b.LineTo(gfxgo.Pt(cx+hh, h-hl))
+		b.LineTo(gfxgo.Pt(cx, h))
+		b.LineTo(gfxgo.Pt(cx-hh, h-hl))
+		b.LineTo(gfxgo.Pt(cx-sh, h-hl))
+		b.LineTo(gfxgo.Pt(cx-sh, bh))
+		b.LineTo(gfxgo.Pt(0, bh))
+		b.Close()
+	case "leftRightArrowCallout":
+		sw := ss * dmlAdj(avs, "adj1", 25000, 0, 100000) / 100000.0
+		hw := ss * dmlAdj(avs, "adj2", 25000, 0, 100000) / 100000.0
+		hl := math.Min(w*0.25, ss*dmlAdj(avs, "adj3", 25000, 0, 50000)/100000.0)
+		bx := math.Max(hl, w*(0.5-dmlAdj(avs, "adj4", 48123, 0, 100000)/200000.0))
+		cy := h * 0.5
+		sh := math.Min(h, sw) * 0.5
+		hh := math.Min(h, math.Max(sw, hw*2)) * 0.5
+		b.MoveTo(gfxgo.Pt(bx, 0))
+		b.LineTo(gfxgo.Pt(w-bx, 0))
+		b.LineTo(gfxgo.Pt(w-bx, cy-sh))
+		b.LineTo(gfxgo.Pt(w-hl, cy-sh))
+		b.LineTo(gfxgo.Pt(w-hl, cy-hh))
+		b.LineTo(gfxgo.Pt(w, cy))
+		b.LineTo(gfxgo.Pt(w-hl, cy+hh))
+		b.LineTo(gfxgo.Pt(w-hl, cy+sh))
+		b.LineTo(gfxgo.Pt(w-bx, cy+sh))
+		b.LineTo(gfxgo.Pt(w-bx, h))
+		b.LineTo(gfxgo.Pt(bx, h))
+		b.LineTo(gfxgo.Pt(bx, cy+sh))
+		b.LineTo(gfxgo.Pt(hl, cy+sh))
+		b.LineTo(gfxgo.Pt(hl, cy+hh))
+		b.LineTo(gfxgo.Pt(0, cy))
+		b.LineTo(gfxgo.Pt(hl, cy-hh))
+		b.LineTo(gfxgo.Pt(hl, cy-sh))
+		b.LineTo(gfxgo.Pt(bx, cy-sh))
+		b.Close()
+	case "upDownArrowCallout":
+		sw := ss * dmlAdj(avs, "adj1", 25000, 0, 100000) / 100000.0
+		hw := ss * dmlAdj(avs, "adj2", 25000, 0, 100000) / 100000.0
+		hl := math.Min(h*0.25, ss*dmlAdj(avs, "adj3", 25000, 0, 50000)/100000.0)
+		by := math.Max(hl, h*(0.5-dmlAdj(avs, "adj4", 48123, 0, 100000)/200000.0))
+		cx := w * 0.5
+		sh := math.Min(w, sw) * 0.5
+		hh := math.Min(w, math.Max(sw, hw*2)) * 0.5
+		b.MoveTo(gfxgo.Pt(cx, 0))
+		b.LineTo(gfxgo.Pt(cx+hh, hl))
+		b.LineTo(gfxgo.Pt(cx+sh, hl))
+		b.LineTo(gfxgo.Pt(cx+sh, by))
+		b.LineTo(gfxgo.Pt(w, by))
+		b.LineTo(gfxgo.Pt(w, h-by))
+		b.LineTo(gfxgo.Pt(cx+sh, h-by))
+		b.LineTo(gfxgo.Pt(cx+sh, h-hl))
+		b.LineTo(gfxgo.Pt(cx+hh, h-hl))
+		b.LineTo(gfxgo.Pt(cx, h))
+		b.LineTo(gfxgo.Pt(cx-hh, h-hl))
+		b.LineTo(gfxgo.Pt(cx-sh, h-hl))
+		b.LineTo(gfxgo.Pt(cx-sh, h-by))
+		b.LineTo(gfxgo.Pt(0, h-by))
+		b.LineTo(gfxgo.Pt(0, by))
+		b.LineTo(gfxgo.Pt(cx-sh, by))
+		b.LineTo(gfxgo.Pt(cx-sh, hl))
+		b.LineTo(gfxgo.Pt(cx-hh, hl))
+		b.Close()
+	case "quadArrowCallout":
+		sw := ss * dmlAdj(avs, "adj1", 18515, 0, 40000) / 100000.0
+		hw := ss * dmlAdj(avs, "adj2", 18515, 0, 40000) / 100000.0
+		hl := ss * dmlAdj(avs, "adj3", 18515, 0, 40000) / 100000.0
+		box := math.Max(hl, ss*(0.5-dmlAdj(avs, "adj4", 48123, 10000, 90000)/200000.0))
+		bx, by := math.Min(w*0.38, box), math.Min(h*0.38, box)
+		hlx, hly := math.Min(bx, hl), math.Min(by, hl)
+		cx, cy := w*0.5, h*0.5
+		sh := sw * 0.5
+		hh := math.Max(sh, hw)
+		b.MoveTo(gfxgo.Pt(cx, 0))
+		b.LineTo(gfxgo.Pt(cx+hh, hly))
+		b.LineTo(gfxgo.Pt(cx+sh, hly))
+		b.LineTo(gfxgo.Pt(cx+sh, by))
+		b.LineTo(gfxgo.Pt(w-bx, by))
+		b.LineTo(gfxgo.Pt(w-bx, cy-sh))
+		b.LineTo(gfxgo.Pt(w-hlx, cy-sh))
+		b.LineTo(gfxgo.Pt(w-hlx, cy-hh))
+		b.LineTo(gfxgo.Pt(w, cy))
+		b.LineTo(gfxgo.Pt(w-hlx, cy+hh))
+		b.LineTo(gfxgo.Pt(w-hlx, cy+sh))
+		b.LineTo(gfxgo.Pt(w-bx, cy+sh))
+		b.LineTo(gfxgo.Pt(w-bx, h-by))
+		b.LineTo(gfxgo.Pt(cx+sh, h-by))
+		b.LineTo(gfxgo.Pt(cx+sh, h-hly))
+		b.LineTo(gfxgo.Pt(cx+hh, h-hly))
+		b.LineTo(gfxgo.Pt(cx, h))
+		b.LineTo(gfxgo.Pt(cx-hh, h-hly))
+		b.LineTo(gfxgo.Pt(cx-sh, h-hly))
+		b.LineTo(gfxgo.Pt(cx-sh, h-by))
+		b.LineTo(gfxgo.Pt(bx, h-by))
+		b.LineTo(gfxgo.Pt(bx, cy+sh))
+		b.LineTo(gfxgo.Pt(hlx, cy+sh))
+		b.LineTo(gfxgo.Pt(hlx, cy+hh))
+		b.LineTo(gfxgo.Pt(0, cy))
+		b.LineTo(gfxgo.Pt(hlx, cy-hh))
+		b.LineTo(gfxgo.Pt(hlx, cy-sh))
+		b.LineTo(gfxgo.Pt(bx, cy-sh))
+		b.LineTo(gfxgo.Pt(bx, by))
+		b.LineTo(gfxgo.Pt(cx-sh, by))
+		b.LineTo(gfxgo.Pt(cx-sh, hly))
+		b.LineTo(gfxgo.Pt(cx-hh, hly))
+		b.Close()
+	}
+}
+
+// buildCircularArrowPath 构建顺时针、逆时针与双向环形弯箭头路径
+// 入参: b 目标路径构造器, w 宽度, h 高度, preset 环形箭头预设名, avs 调节手柄数值表
+func buildCircularArrowPath(b *gfxgo.PathBuilder, w, h float64, preset string, avs map[string]float64) {
+	ss := math.Min(w, h)
+	cx, cy := w*0.5, h*0.5
+	thick := ss * dmlAdj(avs, "adj1", 12500, 2000, 40000) / 100000.0
+	headAng := dmlAngleRad(avs, "adj2", 1142319)
+	if headAng <= 0.05 {
+		headAng = 0.35
+	}
+	ext := ss * dmlAdj(avs, "adj5", 12500, 0, 30000) / 100000.0
+	orx, ory := math.Max(w*0.5-ext, thick+1), math.Max(h*0.5-ext, thick+1)
+	irx, iry := math.Max(orx-thick, 1), math.Max(ory-thick, 1)
+	mrx, mry := 0.5*(orx+irx), 0.5*(ory+iry)
+	st := dmlAngleRad(avs, "adj3", 10800000)
+	en := dmlAngleRad(avs, "adj4", 0)
+	if preset == "leftCircularArrow" {
+		st = dmlAngleRad(avs, "adj3", 19200000)
+		en = dmlAngleRad(avs, "adj4", 10800000)
+	}
+	sw := dmlSweepRad(st, en)
+	if preset == "leftCircularArrow" {
+		bodySt := st + math.Min(headAng, sw*0.45)
+		bodySw := math.Max(sw-math.Min(headAng, sw*0.45), 0.05)
+		b.MoveTo(gfxgo.Pt(cx+mrx*math.Cos(st), cy+mry*math.Sin(st)))
+		b.LineTo(gfxgo.Pt(cx+(orx+ext)*math.Cos(bodySt), cy+(ory+ext)*math.Sin(bodySt)))
+		b.LineTo(gfxgo.Pt(cx+orx*math.Cos(bodySt), cy+ory*math.Sin(bodySt)))
+		addEllipseArcRad(b, cx, cy, orx, ory, bodySt, bodySw, false)
+		b.LineTo(gfxgo.Pt(cx+irx*math.Cos(en), cy+iry*math.Sin(en)))
+		addEllipseArcRad(b, cx, cy, irx, iry, en, -bodySw, false)
+		b.LineTo(gfxgo.Pt(cx+math.Max(irx-ext, 0)*math.Cos(bodySt), cy+math.Max(iry-ext, 0)*math.Sin(bodySt)))
+		b.Close()
+		return
+	}
+	if preset == "leftRightCircularArrow" {
+		ha := math.Min(headAng, sw*0.35)
+		bodySt := st + ha
+		bodyEn := st + sw - ha
+		bodySw := math.Max(bodyEn-bodySt, 0.05)
+		b.MoveTo(gfxgo.Pt(cx+mrx*math.Cos(st), cy+mry*math.Sin(st)))
+		b.LineTo(gfxgo.Pt(cx+(orx+ext)*math.Cos(bodySt), cy+(ory+ext)*math.Sin(bodySt)))
+		b.LineTo(gfxgo.Pt(cx+orx*math.Cos(bodySt), cy+ory*math.Sin(bodySt)))
+		addEllipseArcRad(b, cx, cy, orx, ory, bodySt, bodySw, false)
+		b.LineTo(gfxgo.Pt(cx+(orx+ext)*math.Cos(bodyEn), cy+(ory+ext)*math.Sin(bodyEn)))
+		b.LineTo(gfxgo.Pt(cx+mrx*math.Cos(st+sw), cy+mry*math.Sin(st+sw)))
+		b.LineTo(gfxgo.Pt(cx+math.Max(irx-ext, 0)*math.Cos(bodyEn), cy+math.Max(iry-ext, 0)*math.Sin(bodyEn)))
+		b.LineTo(gfxgo.Pt(cx+irx*math.Cos(bodyEn), cy+iry*math.Sin(bodyEn)))
+		addEllipseArcRad(b, cx, cy, irx, iry, bodyEn, -bodySw, false)
+		b.LineTo(gfxgo.Pt(cx+math.Max(irx-ext, 0)*math.Cos(bodySt), cy+math.Max(iry-ext, 0)*math.Sin(bodySt)))
+		b.Close()
+		return
+	}
+	ha := math.Min(headAng, sw*0.45)
+	bodyEn := st + sw - ha
+	bodySw := math.Max(bodyEn-st, 0.05)
+	addEllipseArcRad(b, cx, cy, orx, ory, st, bodySw, true)
+	b.LineTo(gfxgo.Pt(cx+(orx+ext)*math.Cos(bodyEn), cy+(ory+ext)*math.Sin(bodyEn)))
+	b.LineTo(gfxgo.Pt(cx+mrx*math.Cos(st+sw), cy+mry*math.Sin(st+sw)))
+	b.LineTo(gfxgo.Pt(cx+math.Max(irx-ext, 0)*math.Cos(bodyEn), cy+math.Max(iry-ext, 0)*math.Sin(bodyEn)))
+	b.LineTo(gfxgo.Pt(cx+irx*math.Cos(bodyEn), cy+iry*math.Sin(bodyEn)))
+	addEllipseArcRad(b, cx, cy, irx, iry, bodyEn, -bodySw, false)
+	b.Close()
+}
+
+// buildCurvedArrowParts 构建4种3D立体卷曲弧形箭头（含背面暗面与正面主箭头）
+// 入参: preset 卷曲箭头预设名, w 宽度, h 高度, avs 调节手柄数值表
+// 返回: []dmlGeomPathPart 多子路径几何片段切片
+func buildCurvedArrowParts(preset string, w, h float64, avs map[string]float64) []dmlGeomPathPart {
+	ss := math.Min(w, h)
+	t := math.Min(ss*0.4, ss*dmlAdj(avs, "adj1", 25000, 5000, 50000)/100000.0)
+	hw := math.Min(ss*0.6, ss*dmlAdj(avs, "adj2", 50000, 10000, 80000)/100000.0)
+	hl := math.Min(ss*0.45, ss*dmlAdj(avs, "adj3", 25000, 5000, 50000)/100000.0)
+	var backB, frontB gfxgo.PathBuilder
+	switch preset {
+	case "curvedRightArrow":
+		rx := w * 0.85
+		ry := (h - t*0.4) * 0.5
+		backB.MoveTo(gfxgo.Pt(rx, 0))
+		addEllipseArcRad(&backB, rx, ry, rx, ry, -math.Pi*0.5, -math.Pi*0.5, false)
+		backB.LineTo(gfxgo.Pt(0, ry+t))
+		addEllipseArcRad(&backB, rx, ry+t, rx, math.Max(ry-t*0.2, 1), math.Pi, math.Pi*0.5, false)
+		backB.Close()
+		ay := h - hw*0.5
+		frontB.MoveTo(gfxgo.Pt(0, ry))
+		addEllipseArcRad(&frontB, rx-hl, ry, rx-hl, math.Max(ay-ry, 1), math.Pi, -math.Pi*0.5, false)
+		frontB.LineTo(gfxgo.Pt(w-hl, ay+hw*0.5))
+		frontB.LineTo(gfxgo.Pt(w, ay))
+		frontB.LineTo(gfxgo.Pt(w-hl, ay-hw*0.5))
+		frontB.LineTo(gfxgo.Pt(w-hl, ay-t*0.5))
+		addEllipseArcRad(&frontB, rx-hl, ry, rx-hl, math.Max(ay-t*0.5-ry, 1), math.Pi*0.5, math.Pi*0.5, false)
+		frontB.Close()
+	case "curvedLeftArrow":
+		parts := buildCurvedArrowParts("curvedRightArrow", w, h, avs)
+		flip := gfxgo.Translate(w, 0).Mul(gfxgo.Scale(-1, 1))
+		for i := range parts {
+			parts[i].Path = parts[i].Path.Transform(flip)
+		}
+		return parts
+	case "curvedDownArrow":
+		parts := buildCurvedArrowParts("curvedRightArrow", h, w, avs)
+		rot := gfxgo.Translate(w, 0).Mul(gfxgo.Rotate(math.Pi * 0.5))
+		for i := range parts {
+			parts[i].Path = parts[i].Path.Transform(rot)
+		}
+		return parts
+	case "curvedUpArrow":
+		parts := buildCurvedArrowParts("curvedRightArrow", h, w, avs)
+		rot := gfxgo.Translate(0, h).Mul(gfxgo.Rotate(-math.Pi * 0.5))
+		for i := range parts {
+			parts[i].Path = parts[i].Path.Transform(rot)
+		}
+		return parts
+	}
+	return []dmlGeomPathPart{
+		{Path: backB.Build(), FillMode: "darkenLess", Stroke: true},
+		{Path: frontB.Build(), FillMode: "norm", Stroke: true},
+	}
+}
+
+// buildRibbonParts 构建5种带立体折角阴影的丝带横幅多子路径几何
+// 入参: preset 丝带横幅预设名, w 宽度, h 高度, avs 调节手柄数值表
+// 返回: []dmlGeomPathPart 多子路径几何片段切片
+func buildRibbonParts(preset string, w, h float64, avs map[string]float64) []dmlGeomPathPart {
+	switch preset {
+	case "ribbon", "ribbon2":
+		bh := h * dmlAdj(avs, "adj1", 50000, 15000, 85000) / 100000.0
+		bw := w * dmlAdj(avs, "adj2", 50000, 20000, 80000) / 100000.0
+		xL := 0.5 * (w - bw)
+		xR := w - xL
+		fold := math.Min(xL*0.4, w*0.08)
+		foldY := h - bh
+		var wingB, foldB, bodyB gfxgo.PathBuilder
+		if preset == "ribbon" {
+			wingB.MoveTo(gfxgo.Pt(0, 0))
+			wingB.LineTo(gfxgo.Pt(xL+fold, 0))
+			wingB.LineTo(gfxgo.Pt(xL+fold, bh))
+			wingB.LineTo(gfxgo.Pt(0, bh))
+			wingB.LineTo(gfxgo.Pt(xL*0.45, bh*0.5))
+			wingB.Close()
+			wingB.MoveTo(gfxgo.Pt(w, 0))
+			wingB.LineTo(gfxgo.Pt(xR-fold, 0))
+			wingB.LineTo(gfxgo.Pt(xR-fold, bh))
+			wingB.LineTo(gfxgo.Pt(w, bh))
+			wingB.LineTo(gfxgo.Pt(w-xL*0.45, bh*0.5))
+			wingB.Close()
+			foldB.MoveTo(gfxgo.Pt(xL, foldY))
+			foldB.LineTo(gfxgo.Pt(xL+fold, bh))
+			foldB.LineTo(gfxgo.Pt(xL+fold, foldY))
+			foldB.Close()
+			foldB.MoveTo(gfxgo.Pt(xR, foldY))
+			foldB.LineTo(gfxgo.Pt(xR-fold, bh))
+			foldB.LineTo(gfxgo.Pt(xR-fold, foldY))
+			foldB.Close()
+			bodyB.AddRect(gfxgo.RectXYWH(xL, foldY, bw, bh))
+		} else {
+			wingB.MoveTo(gfxgo.Pt(0, foldY))
+			wingB.LineTo(gfxgo.Pt(xL+fold, foldY))
+			wingB.LineTo(gfxgo.Pt(xL+fold, h))
+			wingB.LineTo(gfxgo.Pt(0, h))
+			wingB.LineTo(gfxgo.Pt(xL*0.45, foldY+bh*0.5))
+			wingB.Close()
+			wingB.MoveTo(gfxgo.Pt(w, foldY))
+			wingB.LineTo(gfxgo.Pt(xR-fold, foldY))
+			wingB.LineTo(gfxgo.Pt(xR-fold, h))
+			wingB.LineTo(gfxgo.Pt(w, h))
+			wingB.LineTo(gfxgo.Pt(w-xL*0.45, foldY+bh*0.5))
+			wingB.Close()
+			foldB.MoveTo(gfxgo.Pt(xL, bh))
+			foldB.LineTo(gfxgo.Pt(xL+fold, foldY))
+			foldB.LineTo(gfxgo.Pt(xL+fold, bh))
+			foldB.Close()
+			foldB.MoveTo(gfxgo.Pt(xR, bh))
+			foldB.LineTo(gfxgo.Pt(xR-fold, foldY))
+			foldB.LineTo(gfxgo.Pt(xR-fold, bh))
+			foldB.Close()
+			bodyB.AddRect(gfxgo.RectXYWH(xL, 0, bw, bh))
+		}
+		return []dmlGeomPathPart{
+			{Path: wingB.Build(), FillMode: "norm", Stroke: true},
+			{Path: foldB.Build(), FillMode: "darkenLess", Stroke: true},
+			{Path: bodyB.Build(), FillMode: "norm", Stroke: true},
+		}
+	case "ellipseRibbon", "ellipseRibbon2":
+		bw := w * dmlAdj(avs, "adj1", 25000, 10000, 45000) / 100000.0
+		bh := h * dmlAdj(avs, "adj2", 50000, 20000, 75000) / 100000.0
+		arch := h * dmlAdj(avs, "adj3", 12500, 0, 35000) / 100000.0
+		xL, xR := bw, w-bw
+		fold := bw * 0.28
+		var wingB, foldB, bodyB gfxgo.PathBuilder
+		wingB.MoveTo(gfxgo.Pt(0, h*0.18))
+		wingB.LineTo(gfxgo.Pt(xL+fold, h*0.24))
+		wingB.LineTo(gfxgo.Pt(xL+fold, h*0.24+bh*0.7))
+		wingB.LineTo(gfxgo.Pt(0, h*0.18+bh*0.7))
+		wingB.LineTo(gfxgo.Pt(bw*0.35, h*0.18+bh*0.35))
+		wingB.Close()
+		wingB.MoveTo(gfxgo.Pt(w, h*0.18))
+		wingB.LineTo(gfxgo.Pt(xR-fold, h*0.24))
+		wingB.LineTo(gfxgo.Pt(xR-fold, h*0.24+bh*0.7))
+		wingB.LineTo(gfxgo.Pt(w, h*0.18+bh*0.7))
+		wingB.LineTo(gfxgo.Pt(w-bw*0.35, h*0.18+bh*0.35))
+		wingB.Close()
+		foldB.MoveTo(gfxgo.Pt(xL, h*0.32))
+		foldB.LineTo(gfxgo.Pt(xL+fold, h*0.24))
+		foldB.LineTo(gfxgo.Pt(xL+fold, h*0.38))
+		foldB.Close()
+		foldB.MoveTo(gfxgo.Pt(xR, h*0.32))
+		foldB.LineTo(gfxgo.Pt(xR-fold, h*0.24))
+		foldB.LineTo(gfxgo.Pt(xR-fold, h*0.38))
+		foldB.Close()
+		yTop := h - bh - arch
+		bodyB.MoveTo(gfxgo.Pt(xL, yTop+arch))
+		bodyB.QuadTo(gfxgo.Pt(w*0.5, yTop-arch), gfxgo.Pt(xR, yTop+arch))
+		bodyB.LineTo(gfxgo.Pt(xR, h))
+		bodyB.QuadTo(gfxgo.Pt(w*0.5, h-arch*2), gfxgo.Pt(xL, h))
+		bodyB.Close()
+		parts := []dmlGeomPathPart{
+			{Path: wingB.Build(), FillMode: "norm", Stroke: true},
+			{Path: foldB.Build(), FillMode: "darkenLess", Stroke: true},
+			{Path: bodyB.Build(), FillMode: "norm", Stroke: true},
+		}
+		if preset == "ellipseRibbon2" {
+			flip := gfxgo.Translate(0, h).Mul(gfxgo.Scale(1, -1))
+			for i := range parts {
+				parts[i].Path = parts[i].Path.Transform(flip)
+			}
+		}
+		return parts
+	default:
+		bh := h * dmlAdj(avs, "adj1", 50000, 15000, 80000) / 100000.0
+		bw := w * dmlAdj(avs, "adj2", 50000, 20000, 80000) / 100000.0
+		xL, xR := 0.5*(w-bw), w-0.5*(w-bw)
+		var backB, frontB gfxgo.PathBuilder
+		backB.MoveTo(gfxgo.Pt(0, h*0.5))
+		backB.LineTo(gfxgo.Pt(xL, 0))
+		backB.LineTo(gfxgo.Pt(xL, h))
+		backB.Close()
+		backB.MoveTo(gfxgo.Pt(w, h*0.5))
+		backB.LineTo(gfxgo.Pt(xR, 0))
+		backB.LineTo(gfxgo.Pt(xR, h))
+		backB.Close()
+		frontB.AddRect(gfxgo.RectXYWH(xL, 0.5*(h-bh), bw, bh))
+		return []dmlGeomPathPart{
+			{Path: backB.Build(), FillMode: "darkenLess", Stroke: true},
+			{Path: frontB.Build(), FillMode: "norm", Stroke: true},
+		}
+	}
+}
+
+// buildScrollParts 构建竖卷轴与横卷轴带卷筒明暗的多子路径几何
+// 入参: vertical 是否为竖卷轴, w 宽度, h 高度, avs 调节手柄数值表
+// 返回: []dmlGeomPathPart 多子路径几何片段切片
+func buildScrollParts(vertical bool, w, h float64, avs map[string]float64) []dmlGeomPathPart {
+	if !vertical {
+		parts := buildScrollParts(true, h, w, avs)
+		m := gfxgo.Translate(0, h).Mul(gfxgo.Rotate(-math.Pi * 0.5))
+		for i := range parts {
+			parts[i].Path = parts[i].Path.Transform(m)
+		}
+		return parts
+	}
+	ss := math.Min(w, h)
+	r := math.Min(math.Min(w*0.2, h*0.2), ss*dmlAdj(avs, "adj", 12500, 2000, 25000)/100000.0)
+	var bodyB, darkB, curlB gfxgo.PathBuilder
+	bodyB.MoveTo(gfxgo.Pt(r, 0))
+	bodyB.LineTo(gfxgo.Pt(w-r, 0))
+	addEllipseArcRad(&bodyB, w-r, r, r, r, -math.Pi*0.5, math.Pi*0.5, false)
+	bodyB.LineTo(gfxgo.Pt(w-r*2, r*2))
+	bodyB.LineTo(gfxgo.Pt(w-r*2, h-r))
+	addEllipseArcRad(&bodyB, w-r*3, h-r, r, r, 0, math.Pi*0.5, false)
+	bodyB.LineTo(gfxgo.Pt(r, h))
+	addEllipseArcRad(&bodyB, r, h-r, r, r, math.Pi*0.5, math.Pi*0.5, false)
+	bodyB.LineTo(gfxgo.Pt(r*2, h-r*2))
+	bodyB.LineTo(gfxgo.Pt(r*2, r))
+	addEllipseArcRad(&bodyB, r, r, r, r, 0, -math.Pi*0.5, false)
+	bodyB.Close()
+	darkB.AddEllipse(gfxgo.Pt(w-r, r), r, r)
+	darkB.AddRect(gfxgo.RectXYWH(r, h-r*2, math.Max(w-r*4, 0), r*2))
+	curlB.AddEllipse(gfxgo.Pt(r, h-r), r, r)
+	return []dmlGeomPathPart{
+		{Path: bodyB.Build(), FillMode: "norm", Stroke: true},
+		{Path: darkB.Build(), FillMode: "darkenLess", Stroke: true},
+		{Path: curlB.Build(), FillMode: "lightenLess", Stroke: true},
+	}
+}
+
+// buildLineCalloutParts 构建全部12种线型标注（无框/有框/带重音线×1~3段折引线）
+// 入参: w 宽度, h 高度, avs 调节手柄数值表, segs 引线折段数(1..3), accent 是否绘制重音竖线, border 文本框是否描边
+// 返回: []dmlGeomPathPart 多子路径几何片段切片
+func buildLineCalloutParts(w, h float64, avs map[string]float64, segs int, accent, border bool) []dmlGeomPathPart {
+	var boxB gfxgo.PathBuilder
+	boxB.AddRect(gfxgo.RectXYWH(0, 0, w, h))
+	y1 := h * dmlAdjUnclamped(avs, "adj1", 18750) / 100000.0
+	x1 := w * dmlAdjUnclamped(avs, "adj2", -8333) / 100000.0
+	y2 := h * dmlAdjUnclamped(avs, "adj3", 112500) / 100000.0
+	x2 := w * dmlAdjUnclamped(avs, "adj4", -38333) / 100000.0
+	var lineB gfxgo.PathBuilder
+	if accent {
+		ax := 0.0
+		if x1 > w*0.5 {
+			ax = w
+		}
+		lineB.MoveTo(gfxgo.Pt(ax, 0))
+		lineB.LineTo(gfxgo.Pt(ax, h))
+	}
+	lineB.MoveTo(gfxgo.Pt(x1, y1))
+	lineB.LineTo(gfxgo.Pt(x2, y2))
+	if segs >= 2 {
+		y3 := h * dmlAdjUnclamped(avs, "adj5", 112500) / 100000.0
+		x3 := w * dmlAdjUnclamped(avs, "adj6", -60000) / 100000.0
+		lineB.LineTo(gfxgo.Pt(x3, y3))
+	}
+	if segs >= 3 {
+		y4 := h * dmlAdjUnclamped(avs, "adj7", 125000) / 100000.0
+		x4 := w * dmlAdjUnclamped(avs, "adj8", -83333) / 100000.0
+		lineB.LineTo(gfxgo.Pt(x4, y4))
+	}
+	return []dmlGeomPathPart{
+		{Path: boxB.Build(), FillMode: "norm", Stroke: border},
+		{Path: lineB.Build(), FillMode: "none", Stroke: true},
+	}
+}
+
+// buildBevelFrameParts 构建五面立体斜面底座多子路径几何供bevel与动作按钮复用
+// 入参: w 宽度, h 高度, t 斜面边框厚度
+// 返回: []dmlGeomPathPart 五面立体斜面几何片段切片
+func buildBevelFrameParts(w, h, t float64) []dmlGeomPathPart {
+	if w <= 2*t || h <= 2*t || t <= 0 {
+		var fb gfxgo.PathBuilder
+		fb.AddRect(gfxgo.RectXYWH(0, 0, w, h))
+		return singleGeomPart(fb.Build(), "norm", true)
+	}
+	var topB, leftB, rightB, botB, centerB gfxgo.PathBuilder
+	topB.MoveTo(gfxgo.Pt(0, 0))
+	topB.LineTo(gfxgo.Pt(w, 0))
+	topB.LineTo(gfxgo.Pt(w-t, t))
+	topB.LineTo(gfxgo.Pt(t, t))
+	topB.Close()
+	leftB.MoveTo(gfxgo.Pt(0, 0))
+	leftB.LineTo(gfxgo.Pt(t, t))
+	leftB.LineTo(gfxgo.Pt(t, h-t))
+	leftB.LineTo(gfxgo.Pt(0, h))
+	leftB.Close()
+	rightB.MoveTo(gfxgo.Pt(w, 0))
+	rightB.LineTo(gfxgo.Pt(w, h))
+	rightB.LineTo(gfxgo.Pt(w-t, h-t))
+	rightB.LineTo(gfxgo.Pt(w-t, t))
+	rightB.Close()
+	botB.MoveTo(gfxgo.Pt(t, h-t))
+	botB.LineTo(gfxgo.Pt(w-t, h-t))
+	botB.LineTo(gfxgo.Pt(w, h))
+	botB.LineTo(gfxgo.Pt(0, h))
+	botB.Close()
+	centerB.AddRect(gfxgo.RectXYWH(t, t, w-2*t, h-2*t))
+	return []dmlGeomPathPart{
+		{Path: centerB.Build(), FillMode: "norm", Stroke: true},
+		{Path: topB.Build(), FillMode: "lighten", Stroke: true},
+		{Path: leftB.Build(), FillMode: "lightenLess", Stroke: true},
+		{Path: rightB.Build(), FillMode: "darkenLess", Stroke: true},
+		{Path: botB.Build(), FillMode: "darken", Stroke: true},
+	}
+}
+
+// buildActionButtonParts 构建全部12种ECMA-376斜面动作按钮及中央高精度矢量图标
+// 入参: preset 动作按钮预设名, w 宽度, h 高度, avs 调节手柄数值表
+// 返回: []dmlGeomPathPart 多子路径几何片段切片
+func buildActionButtonParts(preset string, w, h float64, avs map[string]float64) []dmlGeomPathPart {
+	ss := math.Min(w, h)
+	t := ss * dmlAdj(avs, "adj", 12500, 0, 35000) / 100000.0
+	parts := buildBevelFrameParts(w, h, t)
+	if preset == "actionButtonBlank" {
+		return parts
+	}
+	cx, cy := w*0.5, h*0.5
+	s := math.Max(ss-2*t, ss*0.25) * 0.65
+	x0, y0 := cx-s*0.5, cy-s*0.5
+	var icon gfxgo.PathBuilder
+	var extraStroke gfxgo.PathBuilder
+	switch preset {
+	case "actionButtonHome":
+		icon.MoveTo(gfxgo.Pt(cx, y0))
+		icon.LineTo(gfxgo.Pt(x0+s, y0+s*0.48))
+		icon.LineTo(gfxgo.Pt(x0+s*0.84, y0+s*0.48))
+		icon.LineTo(gfxgo.Pt(x0+s*0.84, y0+s))
+		icon.LineTo(gfxgo.Pt(x0+s*0.60, y0+s))
+		icon.LineTo(gfxgo.Pt(x0+s*0.60, y0+s*0.66))
+		icon.LineTo(gfxgo.Pt(x0+s*0.40, y0+s*0.66))
+		icon.LineTo(gfxgo.Pt(x0+s*0.40, y0+s))
+		icon.LineTo(gfxgo.Pt(x0+s*0.16, y0+s))
+		icon.LineTo(gfxgo.Pt(x0+s*0.16, y0+s*0.48))
+		icon.LineTo(gfxgo.Pt(x0, y0+s*0.48))
+		icon.Close()
+	case "actionButtonHelp":
+		icon.MoveTo(gfxgo.Pt(x0+s*0.22, y0+s*0.32))
+		icon.CubicTo(gfxgo.Pt(x0+s*0.22, y0+s*0.04), gfxgo.Pt(x0+s*0.78, y0+s*0.04), gfxgo.Pt(x0+s*0.78, y0+s*0.30))
+		icon.CubicTo(gfxgo.Pt(x0+s*0.78, y0+s*0.48), gfxgo.Pt(x0+s*0.56, y0+s*0.52), gfxgo.Pt(x0+s*0.56, y0+s*0.68))
+		icon.LineTo(gfxgo.Pt(x0+s*0.44, y0+s*0.68))
+		icon.CubicTo(gfxgo.Pt(x0+s*0.44, y0+s*0.46), gfxgo.Pt(x0+s*0.64, y0+s*0.44), gfxgo.Pt(x0+s*0.64, y0+s*0.30))
+		icon.CubicTo(gfxgo.Pt(x0+s*0.64, y0+s*0.18), gfxgo.Pt(x0+s*0.36, y0+s*0.18), gfxgo.Pt(x0+s*0.36, y0+s*0.32))
+		icon.Close()
+		icon.AddCircle(gfxgo.Pt(cx, y0+s*0.86), s*0.09)
+	case "actionButtonInformation":
+		icon.AddCircle(gfxgo.Pt(cx, cy), s*0.46)
+		addEllipseArcRad(&icon, cx, cy, s*0.36, s*0.36, 0, -2*math.Pi, true)
+		icon.Close()
+		icon.AddCircle(gfxgo.Pt(cx, y0+s*0.29), s*0.07)
+		icon.AddRect(gfxgo.RectXYWH(cx-s*0.06, y0+s*0.42, s*0.12, s*0.32))
+	case "actionButtonForwardNext":
+		icon.MoveTo(gfxgo.Pt(x0+s*0.22, y0+s*0.10))
+		icon.LineTo(gfxgo.Pt(x0+s*0.86, cy))
+		icon.LineTo(gfxgo.Pt(x0+s*0.22, y0+s*0.90))
+		icon.Close()
+	case "actionButtonBackPrevious":
+		icon.MoveTo(gfxgo.Pt(x0+s*0.78, y0+s*0.10))
+		icon.LineTo(gfxgo.Pt(x0+s*0.14, cy))
+		icon.LineTo(gfxgo.Pt(x0+s*0.78, y0+s*0.90))
+		icon.Close()
+	case "actionButtonEnd":
+		icon.MoveTo(gfxgo.Pt(x0+s*0.14, y0+s*0.12))
+		icon.LineTo(gfxgo.Pt(x0+s*0.68, cy))
+		icon.LineTo(gfxgo.Pt(x0+s*0.14, y0+s*0.88))
+		icon.Close()
+		icon.AddRect(gfxgo.RectXYWH(x0+s*0.72, y0+s*0.12, s*0.14, s*0.76))
+	case "actionButtonBeginning":
+		icon.AddRect(gfxgo.RectXYWH(x0+s*0.14, y0+s*0.12, s*0.14, s*0.76))
+		icon.MoveTo(gfxgo.Pt(x0+s*0.86, y0+s*0.12))
+		icon.LineTo(gfxgo.Pt(x0+s*0.32, cy))
+		icon.LineTo(gfxgo.Pt(x0+s*0.86, y0+s*0.88))
+		icon.Close()
+	case "actionButtonReturn":
+		icon.MoveTo(gfxgo.Pt(x0+s*0.72, y0+s*0.14))
+		icon.LineTo(gfxgo.Pt(x0+s*0.88, y0+s*0.14))
+		icon.LineTo(gfxgo.Pt(x0+s*0.88, y0+s*0.62))
+		icon.CubicTo(gfxgo.Pt(x0+s*0.88, y0+s*0.92), gfxgo.Pt(x0+s*0.20, y0+s*0.92), gfxgo.Pt(x0+s*0.20, y0+s*0.62))
+		icon.LineTo(gfxgo.Pt(x0+s*0.20, y0+s*0.44))
+		icon.LineTo(gfxgo.Pt(x0+s*0.06, y0+s*0.44))
+		icon.LineTo(gfxgo.Pt(x0+s*0.28, y0+s*0.16))
+		icon.LineTo(gfxgo.Pt(x0+s*0.50, y0+s*0.44))
+		icon.LineTo(gfxgo.Pt(x0+s*0.36, y0+s*0.44))
+		icon.LineTo(gfxgo.Pt(x0+s*0.36, y0+s*0.62))
+		icon.CubicTo(gfxgo.Pt(x0+s*0.36, y0+s*0.74), gfxgo.Pt(x0+s*0.72, y0+s*0.74), gfxgo.Pt(x0+s*0.72, y0+s*0.62))
+		icon.Close()
+	case "actionButtonDocument":
+		d := s * 0.24
+		icon.MoveTo(gfxgo.Pt(x0+s*0.18, y0+s*0.08))
+		icon.LineTo(gfxgo.Pt(x0+s*0.82-d, y0+s*0.08))
+		icon.LineTo(gfxgo.Pt(x0+s*0.82, y0+s*0.08+d))
+		icon.LineTo(gfxgo.Pt(x0+s*0.82, y0+s*0.92))
+		icon.LineTo(gfxgo.Pt(x0+s*0.18, y0+s*0.92))
+		icon.Close()
+		extraStroke.MoveTo(gfxgo.Pt(x0+s*0.82-d, y0+s*0.08))
+		extraStroke.LineTo(gfxgo.Pt(x0+s*0.82-d, y0+s*0.08+d))
+		extraStroke.LineTo(gfxgo.Pt(x0+s*0.82, y0+s*0.08+d))
+	case "actionButtonSound":
+		icon.MoveTo(gfxgo.Pt(x0+s*0.08, y0+s*0.36))
+		icon.LineTo(gfxgo.Pt(x0+s*0.30, y0+s*0.36))
+		icon.LineTo(gfxgo.Pt(x0+s*0.58, y0+s*0.12))
+		icon.LineTo(gfxgo.Pt(x0+s*0.58, y0+s*0.88))
+		icon.LineTo(gfxgo.Pt(x0+s*0.30, y0+s*0.64))
+		icon.LineTo(gfxgo.Pt(x0+s*0.08, y0+s*0.64))
+		icon.Close()
+		extraStroke.MoveTo(gfxgo.Pt(x0+s*0.70, y0+s*0.34))
+		extraStroke.LineTo(gfxgo.Pt(x0+s*0.90, y0+s*0.24))
+		extraStroke.MoveTo(gfxgo.Pt(x0+s*0.70, cy))
+		extraStroke.LineTo(gfxgo.Pt(x0+s*0.94, cy))
+		extraStroke.MoveTo(gfxgo.Pt(x0+s*0.70, y0+s*0.66))
+		extraStroke.LineTo(gfxgo.Pt(x0+s*0.90, y0+s*0.76))
+	case "actionButtonMovie":
+		icon.AddRect(gfxgo.RectXYWH(x0+s*0.24, y0+s*0.38, s*0.56, s*0.42))
+		icon.AddCircle(gfxgo.Pt(x0+s*0.38, y0+s*0.24), s*0.13)
+		icon.AddCircle(gfxgo.Pt(x0+s*0.66, y0+s*0.24), s*0.13)
+		icon.MoveTo(gfxgo.Pt(x0+s*0.24, y0+s*0.50))
+		icon.LineTo(gfxgo.Pt(x0+s*0.06, y0+s*0.40))
+		icon.LineTo(gfxgo.Pt(x0+s*0.06, y0+s*0.78))
+		icon.LineTo(gfxgo.Pt(x0+s*0.24, y0+s*0.68))
+		icon.Close()
+	}
+	if p := icon.Build(); !p.Empty() {
+		parts = append(parts, dmlGeomPathPart{Path: p, FillMode: "darken", Stroke: true})
+	}
+	if p := extraStroke.Build(); !p.Empty() {
+		parts = append(parts, dmlGeomPathPart{Path: p, FillMode: "none", Stroke: true})
+	}
+	return parts
+}
+
+// buildFlowChartParts 构建全部29种ECMA-376流程图形状的多子路径几何
+// 入参: preset 流程图预设名, w 宽度, h 高度
+// 返回: []dmlGeomPathPart 多子路径几何片段切片, bool 是否匹配已知流程图预设
+func buildFlowChartParts(preset string, w, h float64) ([]dmlGeomPathPart, bool) {
+	ss := math.Min(w, h)
+	var b gfxgo.PathBuilder
+	switch preset {
+	case "flowChartProcess":
+		b.AddRect(gfxgo.RectXYWH(0, 0, w, h))
+		return singleGeomPart(b.Build(), "norm", true), true
+	case "flowChartAlternateProcess":
+		r := ss * 0.16667
+		b.AddRoundRect(gfxgo.RectXYWH(0, 0, w, h), r, r)
+		return singleGeomPart(b.Build(), "norm", true), true
+	case "flowChartDecision":
+		b.MoveTo(gfxgo.Pt(w*0.5, 0))
+		b.LineTo(gfxgo.Pt(w, h*0.5))
+		b.LineTo(gfxgo.Pt(w*0.5, h))
+		b.LineTo(gfxgo.Pt(0, h*0.5))
+		b.Close()
+		return singleGeomPart(b.Build(), "norm", true), true
+	case "flowChartInputOutput":
+		dx := w * 0.2
+		b.MoveTo(gfxgo.Pt(dx, 0))
+		b.LineTo(gfxgo.Pt(w, 0))
+		b.LineTo(gfxgo.Pt(w-dx, h))
+		b.LineTo(gfxgo.Pt(0, h))
+		b.Close()
+		return singleGeomPart(b.Build(), "norm", true), true
+	case "flowChartPredefinedProcess":
+		b.AddRect(gfxgo.RectXYWH(0, 0, w, h))
+		var ln gfxgo.PathBuilder
+		ln.MoveTo(gfxgo.Pt(w*0.125, 0))
+		ln.LineTo(gfxgo.Pt(w*0.125, h))
+		ln.MoveTo(gfxgo.Pt(w*0.875, 0))
+		ln.LineTo(gfxgo.Pt(w*0.875, h))
+		return []dmlGeomPathPart{
+			{Path: b.Build(), FillMode: "norm", Stroke: true},
+			{Path: ln.Build(), FillMode: "none", Stroke: true},
+		}, true
+	case "flowChartInternalStorage":
+		b.AddRect(gfxgo.RectXYWH(0, 0, w, h))
+		var ln gfxgo.PathBuilder
+		ln.MoveTo(gfxgo.Pt(w*0.125, 0))
+		ln.LineTo(gfxgo.Pt(w*0.125, h))
+		ln.MoveTo(gfxgo.Pt(0, h*0.125))
+		ln.LineTo(gfxgo.Pt(w, h*0.125))
+		return []dmlGeomPathPart{
+			{Path: b.Build(), FillMode: "norm", Stroke: true},
+			{Path: ln.Build(), FillMode: "none", Stroke: true},
+		}, true
+	case "flowChartDocument":
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.LineTo(gfxgo.Pt(w, 0))
+		b.LineTo(gfxgo.Pt(w, h*0.82))
+		b.CubicTo(gfxgo.Pt(w*0.72, h*0.66), gfxgo.Pt(w*0.32, h*1.08), gfxgo.Pt(0, h*0.88))
+		b.Close()
+		return singleGeomPart(b.Build(), "norm", true), true
+	case "flowChartMultidocument":
+		docAt := func(x0, y0, dw, dh float64) gfxgo.Path {
+			var db gfxgo.PathBuilder
+			db.MoveTo(gfxgo.Pt(x0, y0))
+			db.LineTo(gfxgo.Pt(x0+dw, y0))
+			db.LineTo(gfxgo.Pt(x0+dw, y0+dh*0.82))
+			db.CubicTo(gfxgo.Pt(x0+dw*0.72, y0+dh*0.66), gfxgo.Pt(x0+dw*0.32, y0+dh*1.08), gfxgo.Pt(x0, y0+dh*0.88))
+			db.Close()
+			return db.Build()
+		}
+		dw, dh := w*0.84, h*0.84
+		return []dmlGeomPathPart{
+			{Path: docAt(w*0.16, 0, dw, dh), FillMode: "norm", Stroke: true},
+			{Path: docAt(w*0.08, h*0.08, dw, dh), FillMode: "norm", Stroke: true},
+			{Path: docAt(0, h*0.16, dw, dh), FillMode: "norm", Stroke: true},
+		}, true
+	case "flowChartTerminator":
+		r := math.Min(w*0.5, h*0.5)
+		b.AddRoundRect(gfxgo.RectXYWH(0, 0, w, h), r, r)
+		return singleGeomPart(b.Build(), "norm", true), true
+	case "flowChartPreparation":
+		dx := w * 0.2
+		b.MoveTo(gfxgo.Pt(dx, 0))
+		b.LineTo(gfxgo.Pt(w-dx, 0))
+		b.LineTo(gfxgo.Pt(w, h*0.5))
+		b.LineTo(gfxgo.Pt(w-dx, h))
+		b.LineTo(gfxgo.Pt(dx, h))
+		b.LineTo(gfxgo.Pt(0, h*0.5))
+		b.Close()
+		return singleGeomPart(b.Build(), "norm", true), true
+	case "flowChartManualInput":
+		b.MoveTo(gfxgo.Pt(0, h*0.2))
+		b.LineTo(gfxgo.Pt(w, 0))
+		b.LineTo(gfxgo.Pt(w, h))
+		b.LineTo(gfxgo.Pt(0, h))
+		b.Close()
+		return singleGeomPart(b.Build(), "norm", true), true
+	case "flowChartManualOperation":
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.LineTo(gfxgo.Pt(w, 0))
+		b.LineTo(gfxgo.Pt(w*0.8, h))
+		b.LineTo(gfxgo.Pt(w*0.2, h))
+		b.Close()
+		return singleGeomPart(b.Build(), "norm", true), true
+	case "flowChartConnector":
+		b.AddEllipse(gfxgo.Pt(w*0.5, h*0.5), w*0.5, h*0.5)
+		return singleGeomPart(b.Build(), "norm", true), true
+	case "flowChartOffpageConnector":
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.LineTo(gfxgo.Pt(w, 0))
+		b.LineTo(gfxgo.Pt(w, h*0.8))
+		b.LineTo(gfxgo.Pt(w*0.5, h))
+		b.LineTo(gfxgo.Pt(0, h*0.8))
+		b.Close()
+		return singleGeomPart(b.Build(), "norm", true), true
+	case "flowChartPunchedCard":
+		b.MoveTo(gfxgo.Pt(w*0.2, 0))
+		b.LineTo(gfxgo.Pt(w, 0))
+		b.LineTo(gfxgo.Pt(w, h))
+		b.LineTo(gfxgo.Pt(0, h))
+		b.LineTo(gfxgo.Pt(0, h*0.2))
+		b.Close()
+		return singleGeomPart(b.Build(), "norm", true), true
+	case "flowChartPunchedTape":
+		buildWavePath(&b, w, h, h*0.12, 0, 1)
+		return singleGeomPart(b.Build(), "norm", true), true
+	case "flowChartSummingJunction":
+		cx, cy, rx, ry := w*0.5, h*0.5, w*0.5, h*0.5
+		b.AddEllipse(gfxgo.Pt(cx, cy), rx, ry)
+		d := math.Sqrt2 * 0.5
+		var ln gfxgo.PathBuilder
+		ln.MoveTo(gfxgo.Pt(cx-rx*d, cy-ry*d))
+		ln.LineTo(gfxgo.Pt(cx+rx*d, cy+ry*d))
+		ln.MoveTo(gfxgo.Pt(cx+rx*d, cy-ry*d))
+		ln.LineTo(gfxgo.Pt(cx-rx*d, cy+ry*d))
+		return []dmlGeomPathPart{
+			{Path: b.Build(), FillMode: "norm", Stroke: true},
+			{Path: ln.Build(), FillMode: "none", Stroke: true},
+		}, true
+	case "flowChartOr":
+		cx, cy := w*0.5, h*0.5
+		b.AddEllipse(gfxgo.Pt(cx, cy), w*0.5, h*0.5)
+		var ln gfxgo.PathBuilder
+		ln.MoveTo(gfxgo.Pt(cx, 0))
+		ln.LineTo(gfxgo.Pt(cx, h))
+		ln.MoveTo(gfxgo.Pt(0, cy))
+		ln.LineTo(gfxgo.Pt(w, cy))
+		return []dmlGeomPathPart{
+			{Path: b.Build(), FillMode: "norm", Stroke: true},
+			{Path: ln.Build(), FillMode: "none", Stroke: true},
+		}, true
+	case "flowChartCollate":
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.LineTo(gfxgo.Pt(w, 0))
+		b.LineTo(gfxgo.Pt(0, h))
+		b.LineTo(gfxgo.Pt(w, h))
+		b.Close()
+		return singleGeomPart(b.Build(), "norm", true), true
+	case "flowChartSort":
+		b.MoveTo(gfxgo.Pt(w*0.5, 0))
+		b.LineTo(gfxgo.Pt(w, h*0.5))
+		b.LineTo(gfxgo.Pt(w*0.5, h))
+		b.LineTo(gfxgo.Pt(0, h*0.5))
+		b.Close()
+		var ln gfxgo.PathBuilder
+		ln.MoveTo(gfxgo.Pt(0, h*0.5))
+		ln.LineTo(gfxgo.Pt(w, h*0.5))
+		return []dmlGeomPathPart{
+			{Path: b.Build(), FillMode: "norm", Stroke: true},
+			{Path: ln.Build(), FillMode: "none", Stroke: true},
+		}, true
+	case "flowChartExtract":
+		b.MoveTo(gfxgo.Pt(w*0.5, 0))
+		b.LineTo(gfxgo.Pt(w, h))
+		b.LineTo(gfxgo.Pt(0, h))
+		b.Close()
+		return singleGeomPart(b.Build(), "norm", true), true
+	case "flowChartMerge":
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.LineTo(gfxgo.Pt(w, 0))
+		b.LineTo(gfxgo.Pt(w*0.5, h))
+		b.Close()
+		return singleGeomPart(b.Build(), "norm", true), true
+	case "flowChartOfflineStorage":
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.LineTo(gfxgo.Pt(w, 0))
+		b.LineTo(gfxgo.Pt(w*0.5, h))
+		b.Close()
+		var ln gfxgo.PathBuilder
+		ln.MoveTo(gfxgo.Pt(w*0.4, h*0.8))
+		ln.LineTo(gfxgo.Pt(w*0.6, h*0.8))
+		return []dmlGeomPathPart{
+			{Path: b.Build(), FillMode: "norm", Stroke: true},
+			{Path: ln.Build(), FillMode: "none", Stroke: true},
+		}, true
+	case "flowChartOnlineStorage":
+		rx := w * 0.16667
+		b.MoveTo(gfxgo.Pt(rx, 0))
+		b.LineTo(gfxgo.Pt(w, 0))
+		addEllipseArcRad(&b, w, h*0.5, rx, h*0.5, -math.Pi*0.5, -math.Pi, false)
+		b.LineTo(gfxgo.Pt(rx, h))
+		addEllipseArcRad(&b, rx, h*0.5, rx, h*0.5, math.Pi*0.5, math.Pi, false)
+		b.Close()
+		return singleGeomPart(b.Build(), "norm", true), true
+	case "flowChartDelay":
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.LineTo(gfxgo.Pt(w*0.5, 0))
+		addEllipseArcRad(&b, w*0.5, h*0.5, w*0.5, h*0.5, -math.Pi*0.5, math.Pi, false)
+		b.LineTo(gfxgo.Pt(0, h))
+		b.Close()
+		return singleGeomPart(b.Build(), "norm", true), true
+	case "flowChartMagneticTape":
+		cx, cy, rx, ry := w*0.5, h*0.5, w*0.5, h*0.5
+		b.AddEllipse(gfxgo.Pt(cx, cy), rx, ry)
+		var tail gfxgo.PathBuilder
+		tail.MoveTo(gfxgo.Pt(cx, h))
+		tail.LineTo(gfxgo.Pt(w, h))
+		tail.LineTo(gfxgo.Pt(w, h*0.84))
+		tail.LineTo(gfxgo.Pt(w*0.84, h*0.84))
+		return []dmlGeomPathPart{
+			{Path: b.Build(), FillMode: "norm", Stroke: true},
+			{Path: tail.Build(), FillMode: "none", Stroke: true},
+		}, true
+	case "flowChartMagneticDisk":
+		ry := h * 0.16667
+		b.MoveTo(gfxgo.Pt(0, ry))
+		addEllipseArcRad(&b, w*0.5, ry, w*0.5, ry, math.Pi, math.Pi, false)
+		b.LineTo(gfxgo.Pt(w, h-ry))
+		addEllipseArcRad(&b, w*0.5, h-ry, w*0.5, ry, 0, math.Pi, false)
+		b.Close()
+		var topB, linesB gfxgo.PathBuilder
+		topB.AddEllipse(gfxgo.Pt(w*0.5, ry), w*0.5, ry)
+		addEllipseArcRad(&linesB, w*0.5, ry*1.6, w*0.5, ry, 0, math.Pi, true)
+		addEllipseArcRad(&linesB, w*0.5, ry*2.2, w*0.5, ry, 0, math.Pi, true)
+		return []dmlGeomPathPart{
+			{Path: b.Build(), FillMode: "norm", Stroke: true},
+			{Path: topB.Build(), FillMode: "lightenLess", Stroke: true},
+			{Path: linesB.Build(), FillMode: "none", Stroke: true},
+		}, true
+	case "flowChartMagneticDrum":
+		rx := w * 0.16667
+		b.MoveTo(gfxgo.Pt(rx, 0))
+		b.LineTo(gfxgo.Pt(w-rx, 0))
+		addEllipseArcRad(&b, w-rx, h*0.5, rx, h*0.5, -math.Pi*0.5, math.Pi, false)
+		b.LineTo(gfxgo.Pt(rx, h))
+		addEllipseArcRad(&b, rx, h*0.5, rx, h*0.5, math.Pi*0.5, math.Pi, false)
+		b.Close()
+		var capB gfxgo.PathBuilder
+		capB.AddEllipse(gfxgo.Pt(w-rx, h*0.5), rx, h*0.5)
+		return []dmlGeomPathPart{
+			{Path: b.Build(), FillMode: "norm", Stroke: true},
+			{Path: capB.Build(), FillMode: "lightenLess", Stroke: true},
+		}, true
+	case "flowChartDisplay":
+		rx := w * 0.16667
+		b.MoveTo(gfxgo.Pt(0, h*0.5))
+		b.LineTo(gfxgo.Pt(rx, 0))
+		b.LineTo(gfxgo.Pt(w-rx, 0))
+		addEllipseArcRad(&b, w-rx, h*0.5, rx, h*0.5, -math.Pi*0.5, math.Pi, false)
+		b.LineTo(gfxgo.Pt(rx, h))
+		b.Close()
+		return singleGeomPart(b.Build(), "norm", true), true
+	}
+	return nil, false
+}
+
+// buildMathShapePath 构建全部6种ECMA-376数学运算符号闭合路径
+// 入参: preset 数学符号预设名, w 宽度, h 高度, avs 调节手柄数值表
+// 返回: gfxgo.Path 数学符号路径, bool 是否匹配已知数学符号预设
+func buildMathShapePath(preset string, w, h float64, avs map[string]float64) (gfxgo.Path, bool) {
+	ss := math.Min(w, h)
+	var b gfxgo.PathBuilder
+	switch preset {
+	case "mathPlus":
+		t := math.Min(ss*0.9, ss*dmlAdj(avs, "adj1", 23520, 5000, 90000)/100000.0)
+		cx, cy := w*0.5, h*0.5
+		ht := t * 0.5
+		lenX, lenY := w*0.36, h*0.36
+		b.MoveTo(gfxgo.Pt(cx-ht, cy-lenY))
+		b.LineTo(gfxgo.Pt(cx+ht, cy-lenY))
+		b.LineTo(gfxgo.Pt(cx+ht, cy-ht))
+		b.LineTo(gfxgo.Pt(cx+lenX, cy-ht))
+		b.LineTo(gfxgo.Pt(cx+lenX, cy+ht))
+		b.LineTo(gfxgo.Pt(cx+ht, cy+ht))
+		b.LineTo(gfxgo.Pt(cx+ht, cy+lenY))
+		b.LineTo(gfxgo.Pt(cx-ht, cy+lenY))
+		b.LineTo(gfxgo.Pt(cx-ht, cy+ht))
+		b.LineTo(gfxgo.Pt(cx-lenX, cy+ht))
+		b.LineTo(gfxgo.Pt(cx-lenX, cy-ht))
+		b.LineTo(gfxgo.Pt(cx-ht, cy-ht))
+		b.Close()
+		return b.Build(), true
+	case "mathMinus":
+		t := math.Min(h*0.9, h*dmlAdj(avs, "adj1", 23520, 5000, 90000)/100000.0)
+		b.AddRect(gfxgo.RectXYWH(w*0.13, 0.5*(h-t), w*0.74, t))
+		return b.Build(), true
+	case "mathMultiply":
+		t := math.Min(ss*0.5, ss*dmlAdj(avs, "adj1", 23520, 5000, 50000)/100000.0)
+		cx, cy := w*0.5, h*0.5
+		r := ss * 0.36
+		ht := t * 0.5
+		var cross gfxgo.PathBuilder
+		cross.MoveTo(gfxgo.Pt(-ht, -r))
+		cross.LineTo(gfxgo.Pt(ht, -r))
+		cross.LineTo(gfxgo.Pt(ht, -ht))
+		cross.LineTo(gfxgo.Pt(r, -ht))
+		cross.LineTo(gfxgo.Pt(r, ht))
+		cross.LineTo(gfxgo.Pt(ht, ht))
+		cross.LineTo(gfxgo.Pt(ht, r))
+		cross.LineTo(gfxgo.Pt(-ht, r))
+		cross.LineTo(gfxgo.Pt(-ht, ht))
+		cross.LineTo(gfxgo.Pt(-r, ht))
+		cross.LineTo(gfxgo.Pt(-r, -ht))
+		cross.LineTo(gfxgo.Pt(-ht, -ht))
+		cross.Close()
+		m := gfxgo.Translate(cx, cy).Mul(gfxgo.Rotate(math.Pi * 0.25))
+		return cross.Build().Transform(m), true
+	case "mathDivide":
+		t := math.Min(h*0.4, h*dmlAdj(avs, "adj1", 23520, 5000, 40000)/100000.0)
+		gap := h * dmlAdj(avs, "adj2", 5880, 0, 25000) / 100000.0
+		dr := math.Min(ss*0.2, ss*dmlAdj(avs, "adj3", 11760, 3000, 25000)/100000.0)
+		cy := h * 0.5
+		b.AddRect(gfxgo.RectXYWH(w*0.13, cy-t*0.5, w*0.74, t))
+		b.AddCircle(gfxgo.Pt(w*0.5, cy-t*0.5-gap-dr), dr)
+		b.AddCircle(gfxgo.Pt(w*0.5, cy+t*0.5+gap+dr), dr)
+		return b.Build(), true
+	case "mathEqual":
+		t := math.Min(h*0.35, h*dmlAdj(avs, "adj1", 23520, 5000, 35000)/100000.0)
+		gap := h * dmlAdj(avs, "adj2", 11760, 2000, 40000) / 100000.0
+		cy := h * 0.5
+		b.AddRect(gfxgo.RectXYWH(w*0.13, cy-gap*0.5-t, w*0.74, t))
+		b.AddRect(gfxgo.RectXYWH(w*0.13, cy+gap*0.5, w*0.74, t))
+		return b.Build(), true
+	case "mathNotEqual":
+		t := math.Min(h*0.35, h*dmlAdj(avs, "adj1", 23520, 5000, 35000)/100000.0)
+		gap := h * dmlAdj(avs, "adj3", 11760, 2000, 40000) / 100000.0
+		ang := dmlAngleRad(avs, "adj2", 6600000)
+		cy := h * 0.5
+		b.AddRect(gfxgo.RectXYWH(w*0.13, cy-gap*0.5-t, w*0.74, t))
+		b.AddRect(gfxgo.RectXYWH(w*0.13, cy+gap*0.5, w*0.74, t))
+		var slash gfxgo.PathBuilder
+		slash.AddRect(gfxgo.RectXYWH(-t*0.5, -h*0.42, t, h*0.84))
+		m := gfxgo.Translate(w*0.5, cy).Mul(gfxgo.Rotate(math.Pi*0.5 - ang))
+		b.AddPath(slash.Build(), m)
+		return b.Build(), true
+	}
+	return gfxgo.Path{}, false
+}
+
+// buildPresetGeometryParts 按ECMA-376全部187种预设几何名与调节手柄值构建带明暗与描边控制的子路径切片
+// 入参: preset 预设几何名称, w 宽度, h 高度, avs 调节手柄数值表
+// 返回: []dmlGeomPathPart 几何子路径片段切片
+func buildPresetGeometryParts(preset string, w, h float64, avs map[string]float64) []dmlGeomPathPart {
+	if w <= 0 && h <= 0 {
+		return nil
+	}
+	if strings.HasPrefix(preset, "flowChart") {
+		if parts, ok := buildFlowChartParts(preset, w, h); ok {
+			return parts
+		}
+	}
+	if strings.HasPrefix(preset, "actionButton") {
+		return buildActionButtonParts(preset, w, h, avs)
+	}
+	if strings.HasPrefix(preset, "math") {
+		if p, ok := buildMathShapePath(preset, w, h, avs); ok {
+			return singleGeomPart(p, "norm", true)
+		}
+	}
+	var b gfxgo.PathBuilder
+	ss := math.Min(w, h)
+	k := math.Sqrt2 * 0.5
+	switch preset {
+	case "", "rect":
+		b.AddRect(gfxgo.RectXYWH(0, 0, w, h))
+	case "roundRect":
+		r := ss * dmlAdj(avs, "adj", 16667, 0, 50000) / 100000.0
+		b.AddRoundRect(gfxgo.RectXYWH(0, 0, w, h), r, r)
+	case "snip1Rect":
+		r := ss * dmlAdj(avs, "adj", 16667, 0, 50000) / 100000.0
+		buildCornerRectPath(&b, w, h, 0, r, 0, 0, false, true, false, false)
+	case "snip2SameRect":
+		r1 := ss * dmlAdj(avs, "adj1", 16667, 0, 50000) / 100000.0
+		r2 := ss * dmlAdj(avs, "adj2", 0, 0, 50000) / 100000.0
+		buildCornerRectPath(&b, w, h, r1, r1, r2, r2, true, true, true, true)
+	case "snip2DiagRect":
+		r1 := ss * dmlAdj(avs, "adj1", 0, 0, 50000) / 100000.0
+		r2 := ss * dmlAdj(avs, "adj2", 16667, 0, 50000) / 100000.0
+		buildCornerRectPath(&b, w, h, r1, r2, r1, r2, true, true, true, true)
+	case "snipRoundRect":
+		r1 := ss * dmlAdj(avs, "adj1", 16667, 0, 50000) / 100000.0
+		r2 := ss * dmlAdj(avs, "adj2", 16667, 0, 50000) / 100000.0
+		buildCornerRectPath(&b, w, h, r1, r2, 0, 0, false, true, false, false)
+	case "round1Rect":
+		r := ss * dmlAdj(avs, "adj", 16667, 0, 50000) / 100000.0
+		buildCornerRectPath(&b, w, h, 0, r, 0, 0, false, false, false, false)
+	case "round2SameRect":
+		r1 := ss * dmlAdj(avs, "adj1", 16667, 0, 50000) / 100000.0
+		r2 := ss * dmlAdj(avs, "adj2", 0, 0, 50000) / 100000.0
+		buildCornerRectPath(&b, w, h, r1, r1, r2, r2, false, false, false, false)
+	case "round2DiagRect":
+		r1 := ss * dmlAdj(avs, "adj1", 16667, 0, 50000) / 100000.0
+		r2 := ss * dmlAdj(avs, "adj2", 0, 0, 50000) / 100000.0
+		buildCornerRectPath(&b, w, h, r1, r2, r1, r2, false, false, false, false)
+	case "plaque":
+		r := ss * dmlAdj(avs, "adj", 16667, 0, 50000) / 100000.0
+		b.MoveTo(gfxgo.Pt(r, 0))
+		b.LineTo(gfxgo.Pt(w-r, 0))
+		addEllipseArcRad(&b, w, 0, r, r, math.Pi, -math.Pi*0.5, false)
+		b.LineTo(gfxgo.Pt(w, h-r))
+		addEllipseArcRad(&b, w, h, r, r, -math.Pi*0.5, -math.Pi*0.5, false)
+		b.LineTo(gfxgo.Pt(r, h))
+		addEllipseArcRad(&b, 0, h, r, r, 0, -math.Pi*0.5, false)
+		b.LineTo(gfxgo.Pt(0, r))
+		addEllipseArcRad(&b, 0, 0, r, r, math.Pi*0.5, -math.Pi*0.5, false)
+		b.Close()
+	case "teardrop":
+		adj := dmlAdj(avs, "adj", 100000, 0, 200000) / 100000.0
+		cx, cy := w*0.5, h*0.5
+		addEllipseArcRad(&b, cx, cy, cx, cy, 0, 1.5*math.Pi, true)
+		b.LineTo(gfxgo.Pt(cx+cx*adj, cy-cy*adj))
+		b.Close()
+	case "halfFrame":
+		dy := math.Min(h, ss*dmlAdj(avs, "adj1", 33333, 0, 100000)/100000.0)
+		dx := math.Min(w, ss*dmlAdj(avs, "adj2", 33333, 0, 100000)/100000.0)
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.LineTo(gfxgo.Pt(w, 0))
+		b.LineTo(gfxgo.Pt(math.Max(dx, w-dy), dy))
+		b.LineTo(gfxgo.Pt(dx, dy))
+		b.LineTo(gfxgo.Pt(dx, math.Max(dy, h-dx)))
+		b.LineTo(gfxgo.Pt(0, h))
+		b.Close()
+	case "diagStripe":
+		d := dmlAdj(avs, "adj", 50000, 0, 100000) / 100000.0
+		b.MoveTo(gfxgo.Pt(w*d, 0))
+		b.LineTo(gfxgo.Pt(w, 0))
+		b.LineTo(gfxgo.Pt(0, h))
+		b.LineTo(gfxgo.Pt(0, h*d))
+		b.Close()
+	case "foldedCorner":
+		d := ss * dmlAdj(avs, "adj", 16667, 0, 50000) / 100000.0
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.LineTo(gfxgo.Pt(w, 0))
+		b.LineTo(gfxgo.Pt(w, h-d))
+		b.LineTo(gfxgo.Pt(w-d, h))
+		b.LineTo(gfxgo.Pt(0, h))
+		b.Close()
+		var foldB gfxgo.PathBuilder
+		foldB.MoveTo(gfxgo.Pt(w-d, h))
+		foldB.LineTo(gfxgo.Pt(w-d*0.8, h-d*0.8))
+		foldB.LineTo(gfxgo.Pt(w, h-d))
+		foldB.Close()
+		return []dmlGeomPathPart{
+			{Path: b.Build(), FillMode: "norm", Stroke: true},
+			{Path: foldB.Build(), FillMode: "darkenLess", Stroke: true},
+		}
+	case "smileyFace":
+		adj := dmlAdj(avs, "adj", 4653, -4653, 4653) / 100000.0
+		b.AddEllipse(gfxgo.Pt(w*0.5, h*0.5), w*0.5, h*0.5)
+		var eyesB, mouthB gfxgo.PathBuilder
+		eyesB.AddEllipse(gfxgo.Pt(w*0.33, h*0.37), w*0.052, h*0.052)
+		eyesB.AddEllipse(gfxgo.Pt(w*0.67, h*0.37), w*0.052, h*0.052)
+		yBase := h * 0.72
+		yCtrl := yBase + h*adj*4.5
+		mouthB.MoveTo(gfxgo.Pt(w*0.26, yBase-h*adj))
+		mouthB.QuadTo(gfxgo.Pt(w*0.5, yCtrl), gfxgo.Pt(w*0.74, yBase-h*adj))
+		return []dmlGeomPathPart{
+			{Path: b.Build(), FillMode: "norm", Stroke: true},
+			{Path: eyesB.Build(), FillMode: "darken", Stroke: true},
+			{Path: mouthB.Build(), FillMode: "none", Stroke: true},
+		}
+	case "noSmoking":
+		t := ss * dmlAdj(avs, "adj", 18750, 0, 50000) / 100000.0
+		cx, cy, rx, ry := w*0.5, h*0.5, w*0.5, h*0.5
+		b.AddEllipse(gfxgo.Pt(cx, cy), rx, ry)
+		irx, iry := rx-t, ry-t
+		ht := t * 0.5
+		if irx > ht && iry > ht {
+			da := math.Asin(clamp01(ht / math.Min(irx, iry)))
+			a1 := math.Pi*0.25 + da
+			a2 := math.Pi*1.25 - da
+			if a2 > a1 {
+				addEllipseArcRad(&b, cx, cy, irx, iry, a2, -(a2 - a1), true)
+				b.Close()
+			}
+			b1 := math.Pi*1.25 + da
+			b2 := math.Pi*2.25 - da
+			if b2 > b1 {
+				addEllipseArcRad(&b, cx, cy, irx, iry, b2, -(b2 - b1), true)
+				b.Close()
+			}
+		}
+	case "blockArc":
+		st := dmlAngleRad(avs, "adj1", 10800000)
+		en := dmlAngleRad(avs, "adj2", 0)
+		sw := dmlSweepRad(st, en)
+		t := ss * dmlAdj(avs, "adj3", 25000, 0, 50000) / 100000.0
+		cx, cy, rx, ry := w*0.5, h*0.5, w*0.5, h*0.5
+		irx, iry := math.Max(rx-t, 0), math.Max(ry-t, 0)
+		addEllipseArcRad(&b, cx, cy, rx, ry, st, sw, true)
+		if irx > 0 && iry > 0 {
+			b.LineTo(gfxgo.Pt(cx+irx*math.Cos(st+sw), cy+iry*math.Sin(st+sw)))
+			addEllipseArcRad(&b, cx, cy, irx, iry, st+sw, -sw, false)
+		} else {
+			b.LineTo(gfxgo.Pt(cx, cy))
+		}
+		b.Close()
+	case "pieWedge":
+		b.MoveTo(gfxgo.Pt(w, h))
+		b.LineTo(gfxgo.Pt(0, h))
+		addEllipseArcRad(&b, w, h, w, h, math.Pi, math.Pi*0.5, false)
+		b.Close()
+	case "moon":
+		adj := dmlAdj(avs, "adj", 50000, 0, 87500) / 100000.0
+		addEllipseArcRad(&b, w, h*0.5, w, h*0.5, -math.Pi*0.5, -math.Pi, true)
+		irx := w * (1.0 - adj)
+		if irx > 1e-6 {
+			addEllipseArcRad(&b, w, h*0.5, irx, h*0.5, math.Pi*0.5, math.Pi, false)
+		} else {
+			b.LineTo(gfxgo.Pt(w, 0))
+		}
+		b.Close()
+	case "sun":
+		ray := ss * dmlAdj(avs, "adj", 25000, 12500, 46875) / 100000.0
+		cx, cy, rx, ry := w*0.5, h*0.5, w*0.5, h*0.5
+		irx, iry := math.Max(rx-ray, 1), math.Max(ry-ray, 1)
+		b.AddEllipse(gfxgo.Pt(cx, cy), irx*0.92, iry*0.92)
+		for i := 0; i < 8; i++ {
+			a := float64(i) * math.Pi * 0.25
+			da := 0.22
+			b.MoveTo(gfxgo.Pt(cx+rx*math.Cos(a), cy+ry*math.Sin(a)))
+			b.LineTo(gfxgo.Pt(cx+irx*math.Cos(a-da), cy+iry*math.Sin(a-da)))
+			b.LineTo(gfxgo.Pt(cx+irx*math.Cos(a+da), cy+iry*math.Sin(a+da)))
+			b.Close()
+		}
+	case "funnel":
+		ry := h * 0.1
+		b.MoveTo(gfxgo.Pt(0, ry))
+		addEllipseArcRad(&b, w*0.5, ry, w*0.5, ry, math.Pi, math.Pi, false)
+		b.LineTo(gfxgo.Pt(w*0.62, h*0.58))
+		b.LineTo(gfxgo.Pt(w*0.62, h*0.92))
+		addEllipseArcRad(&b, w*0.5, h*0.92, w*0.12, h*0.08, 0, math.Pi, false)
+		b.LineTo(gfxgo.Pt(w*0.38, h*0.58))
+		b.Close()
+		var mouthB gfxgo.PathBuilder
+		mouthB.AddEllipse(gfxgo.Pt(w*0.5, ry), w*0.5, ry)
+		return []dmlGeomPathPart{
+			{Path: b.Build(), FillMode: "norm", Stroke: true},
+			{Path: mouthB.Build(), FillMode: "darkenLess", Stroke: true},
+		}
+	case "gear6":
+		depth := dmlAdj(avs, "adj1", 15000, 5000, 35000) / 100000.0
+		tip := dmlAdj(avs, "adj2", 3526, 0, 15000) / 20000.0
+		buildGearPath(&b, w, h, 6, depth, tip)
+	case "gear9":
+		depth := dmlAdj(avs, "adj1", 10000, 3000, 30000) / 100000.0
+		tip := dmlAdj(avs, "adj2", 1763, 0, 10000) / 15000.0
+		buildGearPath(&b, w, h, 9, depth, tip)
+	case "cornerTabs":
+		dx, dy := w*0.1, h*0.1
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.LineTo(gfxgo.Pt(dx, 0))
+		b.LineTo(gfxgo.Pt(0, dy))
+		b.Close()
+		b.MoveTo(gfxgo.Pt(w-dx, 0))
+		b.LineTo(gfxgo.Pt(w, 0))
+		b.LineTo(gfxgo.Pt(w, dy))
+		b.Close()
+		b.MoveTo(gfxgo.Pt(w, h-dy))
+		b.LineTo(gfxgo.Pt(w, h))
+		b.LineTo(gfxgo.Pt(w-dx, h))
+		b.Close()
+		b.MoveTo(gfxgo.Pt(0, h-dy))
+		b.LineTo(gfxgo.Pt(dx, h))
+		b.LineTo(gfxgo.Pt(0, h))
+		b.Close()
+	case "squareTabs":
+		dx, dy := w*0.1, h*0.1
+		b.AddRect(gfxgo.RectXYWH(0, 0, dx, dy))
+		b.AddRect(gfxgo.RectXYWH(w-dx, 0, dx, dy))
+		b.AddRect(gfxgo.RectXYWH(w-dx, h-dy, dx, dy))
+		b.AddRect(gfxgo.RectXYWH(0, h-dy, dx, dy))
+	case "plaqueTabs":
+		dx, dy := w*0.1, h*0.1
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.LineTo(gfxgo.Pt(dx, 0))
+		addEllipseArcRad(&b, 0, 0, dx, dy, 0, math.Pi*0.5, false)
+		b.Close()
+		b.MoveTo(gfxgo.Pt(w, 0))
+		b.LineTo(gfxgo.Pt(w, dy))
+		addEllipseArcRad(&b, w, 0, dx, dy, math.Pi*0.5, math.Pi*0.5, false)
+		b.Close()
+		b.MoveTo(gfxgo.Pt(w, h))
+		b.LineTo(gfxgo.Pt(w-dx, h))
+		addEllipseArcRad(&b, w, h, dx, dy, math.Pi, math.Pi*0.5, false)
+		b.Close()
+		b.MoveTo(gfxgo.Pt(0, h))
+		b.LineTo(gfxgo.Pt(0, h-dy))
+		addEllipseArcRad(&b, 0, h, dx, dy, -math.Pi*0.5, math.Pi*0.5, false)
+		b.Close()
+	case "chartX":
+		b.AddRect(gfxgo.RectXYWH(0, 0, w, h))
+		var ln gfxgo.PathBuilder
+		ln.MoveTo(gfxgo.Pt(0, 0))
+		ln.LineTo(gfxgo.Pt(w, h))
+		ln.MoveTo(gfxgo.Pt(w, 0))
+		ln.LineTo(gfxgo.Pt(0, h))
+		return []dmlGeomPathPart{
+			{Path: b.Build(), FillMode: "norm", Stroke: true},
+			{Path: ln.Build(), FillMode: "none", Stroke: true},
+		}
+	case "chartPlus":
+		b.AddRect(gfxgo.RectXYWH(0, 0, w, h))
+		var ln gfxgo.PathBuilder
+		ln.MoveTo(gfxgo.Pt(w*0.5, 0))
+		ln.LineTo(gfxgo.Pt(w*0.5, h))
+		ln.MoveTo(gfxgo.Pt(0, h*0.5))
+		ln.LineTo(gfxgo.Pt(w, h*0.5))
+		return []dmlGeomPathPart{
+			{Path: b.Build(), FillMode: "norm", Stroke: true},
+			{Path: ln.Build(), FillMode: "none", Stroke: true},
+		}
+	case "chartStar":
+		b.AddRect(gfxgo.RectXYWH(0, 0, w, h))
+		var ln gfxgo.PathBuilder
+		ln.MoveTo(gfxgo.Pt(0, 0))
+		ln.LineTo(gfxgo.Pt(w, h))
+		ln.MoveTo(gfxgo.Pt(w, 0))
+		ln.LineTo(gfxgo.Pt(0, h))
+		ln.MoveTo(gfxgo.Pt(w*0.5, 0))
+		ln.LineTo(gfxgo.Pt(w*0.5, h))
+		ln.MoveTo(gfxgo.Pt(0, h*0.5))
+		ln.LineTo(gfxgo.Pt(w, h*0.5))
+		return []dmlGeomPathPart{
+			{Path: b.Build(), FillMode: "norm", Stroke: true},
+			{Path: ln.Build(), FillMode: "none", Stroke: true},
+		}
+	case "ellipse":
+		b.AddEllipse(gfxgo.Pt(w*0.5, h*0.5), w*0.5, h*0.5)
+	case "triangle":
+		apexX := w * dmlAdj(avs, "adj", 50000, 0, 100000) / 100000.0
+		b.MoveTo(gfxgo.Pt(apexX, 0))
+		b.LineTo(gfxgo.Pt(w, h))
+		b.LineTo(gfxgo.Pt(0, h))
+		b.Close()
+	case "rtTriangle":
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.LineTo(gfxgo.Pt(w, h))
+		b.LineTo(gfxgo.Pt(0, h))
+		b.Close()
+	case "parallelogram":
+		dx := math.Min(w, ss*dmlAdj(avs, "adj", 25000, 0, 100000)/100000.0)
+		b.MoveTo(gfxgo.Pt(dx, 0))
+		b.LineTo(gfxgo.Pt(w, 0))
+		b.LineTo(gfxgo.Pt(w-dx, h))
+		b.LineTo(gfxgo.Pt(0, h))
+		b.Close()
+	case "trapezoid":
+		dx := math.Min(w*0.5, ss*dmlAdj(avs, "adj", 25000, 0, 50000)/100000.0)
+		b.MoveTo(gfxgo.Pt(dx, 0))
+		b.LineTo(gfxgo.Pt(w-dx, 0))
+		b.LineTo(gfxgo.Pt(w, h))
+		b.LineTo(gfxgo.Pt(0, h))
+		b.Close()
+	case "nonIsoscelesTrapezoid":
+		dx1 := math.Min(w, ss*dmlAdj(avs, "adj1", 25000, 0, 100000)/100000.0)
+		dx2 := math.Min(w, ss*dmlAdj(avs, "adj2", 25000, 0, 100000)/100000.0)
+		b.MoveTo(gfxgo.Pt(dx1, 0))
+		b.LineTo(gfxgo.Pt(w, 0))
+		b.LineTo(gfxgo.Pt(w-dx2, h))
+		b.LineTo(gfxgo.Pt(0, h))
+		b.Close()
+	case "diamond":
+		b.MoveTo(gfxgo.Pt(w*0.5, 0))
+		b.LineTo(gfxgo.Pt(w, h*0.5))
+		b.LineTo(gfxgo.Pt(w*0.5, h))
+		b.LineTo(gfxgo.Pt(0, h*0.5))
+		b.Close()
+	case "pentagon":
+		buildRegularPolygonPath(&b, w, h, 5)
+	case "hexagon":
+		dx := math.Min(w*0.5, ss*dmlAdj(avs, "adj", 25000, 0, 50000)/100000.0)
+		b.MoveTo(gfxgo.Pt(dx, 0))
+		b.LineTo(gfxgo.Pt(w-dx, 0))
+		b.LineTo(gfxgo.Pt(w, h*0.5))
+		b.LineTo(gfxgo.Pt(w-dx, h))
+		b.LineTo(gfxgo.Pt(dx, h))
+		b.LineTo(gfxgo.Pt(0, h*0.5))
+		b.Close()
+	case "heptagon":
+		buildRegularPolygonPath(&b, w, h, 7)
+	case "octagon":
+		d := ss * dmlAdj(avs, "adj", 29289, 0, 50000) / 100000.0
+		buildCornerRectPath(&b, w, h, d, d, d, d, true, true, true, true)
+	case "decagon":
+		buildRegularPolygonPath(&b, w, h, 10)
+	case "dodecagon":
+		buildRegularPolygonPath(&b, w, h, 12)
+	case "plus":
+		t := ss * dmlAdj(avs, "adj", 25000, 0, 50000) / 100000.0
+		b.MoveTo(gfxgo.Pt(t, 0))
+		b.LineTo(gfxgo.Pt(w-t, 0))
+		b.LineTo(gfxgo.Pt(w-t, t))
+		b.LineTo(gfxgo.Pt(w, t))
+		b.LineTo(gfxgo.Pt(w, h-t))
+		b.LineTo(gfxgo.Pt(w-t, h-t))
+		b.LineTo(gfxgo.Pt(w-t, h))
+		b.LineTo(gfxgo.Pt(t, h))
+		b.LineTo(gfxgo.Pt(t, h-t))
+		b.LineTo(gfxgo.Pt(0, h-t))
+		b.LineTo(gfxgo.Pt(0, t))
+		b.LineTo(gfxgo.Pt(t, t))
+		b.Close()
+	case "star4":
+		buildStarPath(&b, w, h, 4, 2.0*dmlAdj(avs, "adj", 12500, 0, 50000)/100000.0)
+	case "star5":
+		buildStarPath(&b, w, h, 5, 2.0*dmlAdj(avs, "adj", 19098, 0, 50000)/100000.0)
+	case "star6":
+		buildStarPath(&b, w, h, 6, 2.0*dmlAdj(avs, "adj", 25000, 0, 50000)/100000.0)
+	case "star7":
+		buildStarPath(&b, w, h, 7, 2.0*dmlAdj(avs, "adj", 34601, 0, 50000)/100000.0)
+	case "star8":
+		buildStarPath(&b, w, h, 8, 2.0*dmlAdj(avs, "adj", 37500, 0, 50000)/100000.0)
+	case "star10":
+		buildStarPath(&b, w, h, 10, 2.0*dmlAdj(avs, "adj", 42533, 0, 50000)/100000.0)
+	case "star12":
+		buildStarPath(&b, w, h, 12, 2.0*dmlAdj(avs, "adj", 37500, 0, 50000)/100000.0)
+	case "star16":
+		buildStarPath(&b, w, h, 16, 2.0*dmlAdj(avs, "adj", 37500, 0, 50000)/100000.0)
+	case "star24":
+		buildStarPath(&b, w, h, 24, 2.0*dmlAdj(avs, "adj", 37500, 0, 50000)/100000.0)
+	case "star32":
+		buildStarPath(&b, w, h, 32, 2.0*dmlAdj(avs, "adj", 37500, 0, 50000)/100000.0)
+	case "irregularSeal1":
+		pts := [][2]float64{
+			{0.50, 0.25}, {0.68, 0.00}, {0.66, 0.23}, {0.87, 0.19}, {0.79, 0.32}, {1.00, 0.35},
+			{0.83, 0.46}, {0.98, 0.59}, {0.79, 0.57}, {0.85, 0.80}, {0.65, 0.64}, {0.62, 0.88},
+			{0.49, 0.66}, {0.39, 1.00}, {0.35, 0.69}, {0.20, 0.79}, {0.25, 0.60}, {0.01, 0.63},
+			{0.16, 0.49}, {0.00, 0.32}, {0.20, 0.27}, {0.02, 0.05}, {0.33, 0.22}, {0.38, 0.04},
+		}
+		for i, pt := range pts {
+			p := gfxgo.Pt(w*pt[0], h*pt[1])
+			if i == 0 {
+				b.MoveTo(p)
+			} else {
+				b.LineTo(p)
+			}
+		}
+		b.Close()
+	case "irregularSeal2":
+		pts := [][2]float64{
+			{0.50, 0.18}, {0.64, 0.00}, {0.63, 0.22}, {0.82, 0.09}, {0.74, 0.28}, {0.96, 0.24},
+			{0.82, 0.39}, {1.00, 0.48}, {0.83, 0.55}, {0.98, 0.72}, {0.76, 0.66}, {0.80, 0.88},
+			{0.62, 0.73}, {0.58, 0.96}, {0.48, 0.76}, {0.38, 1.00}, {0.35, 0.75}, {0.16, 0.92},
+			{0.23, 0.68}, {0.02, 0.72}, {0.17, 0.54}, {0.00, 0.42}, {0.20, 0.37}, {0.04, 0.19},
+			{0.28, 0.25}, {0.22, 0.04}, {0.42, 0.19}, {0.46, 0.02},
+		}
+		for i, pt := range pts {
+			p := gfxgo.Pt(w*pt[0], h*pt[1])
+			if i == 0 {
+				b.MoveTo(p)
+			} else {
+				b.LineTo(p)
+			}
+		}
+		b.Close()
+	case "ribbon", "ribbon2", "ellipseRibbon", "ellipseRibbon2", "leftRightRibbon":
+		return buildRibbonParts(preset, w, h, avs)
+	case "verticalScroll":
+		return buildScrollParts(true, w, h, avs)
+	case "horizontalScroll":
+		return buildScrollParts(false, w, h, avs)
+	case "wave":
+		amp := h * dmlAdj(avs, "adj1", 12500, 0, 20000) / 100000.0
+		shift := w * dmlAdj(avs, "adj2", 0, -20000, 20000) / 100000.0
+		buildWavePath(&b, w, h, amp, shift, 1)
+	case "doubleWave":
+		amp := h * dmlAdj(avs, "adj1", 6250, 0, 12500) / 100000.0
+		shift := w * dmlAdj(avs, "adj2", 0, -20000, 20000) / 100000.0
+		buildWavePath(&b, w, h, amp, shift, 2)
+	case "line", "straightConnector1":
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.LineTo(gfxgo.Pt(w, h))
+		return singleGeomPart(b.Build(), "none", true)
+	case "lineInv":
+		b.MoveTo(gfxgo.Pt(0, h))
+		b.LineTo(gfxgo.Pt(w, 0))
+		return singleGeomPart(b.Build(), "none", true)
+	case "bentConnector2":
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.LineTo(gfxgo.Pt(w, 0))
+		b.LineTo(gfxgo.Pt(w, h))
+		return singleGeomPart(b.Build(), "none", true)
+	case "bentConnector3":
+		mx := w * dmlAdjUnclamped(avs, "adj1", 50000) / 100000.0
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.LineTo(gfxgo.Pt(mx, 0))
+		b.LineTo(gfxgo.Pt(mx, h))
+		b.LineTo(gfxgo.Pt(w, h))
+		return singleGeomPart(b.Build(), "none", true)
+	case "bentConnector4":
+		mx := w * dmlAdjUnclamped(avs, "adj1", 50000) / 100000.0
+		my := h * dmlAdjUnclamped(avs, "adj2", 50000) / 100000.0
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.LineTo(gfxgo.Pt(mx, 0))
+		b.LineTo(gfxgo.Pt(mx, my))
+		b.LineTo(gfxgo.Pt(w, my))
+		b.LineTo(gfxgo.Pt(w, h))
+		return singleGeomPart(b.Build(), "none", true)
+	case "bentConnector5":
+		mx1 := w * dmlAdjUnclamped(avs, "adj1", 50000) / 100000.0
+		my := h * dmlAdjUnclamped(avs, "adj2", 50000) / 100000.0
+		mx2 := w * dmlAdjUnclamped(avs, "adj3", 50000) / 100000.0
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.LineTo(gfxgo.Pt(mx1, 0))
+		b.LineTo(gfxgo.Pt(mx1, my))
+		b.LineTo(gfxgo.Pt(mx2, my))
+		b.LineTo(gfxgo.Pt(mx2, h))
+		b.LineTo(gfxgo.Pt(w, h))
+		return singleGeomPart(b.Build(), "none", true)
+	case "curvedConnector2":
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.ConicTo(gfxgo.Pt(w, 0), gfxgo.Pt(w, h), k)
+		return singleGeomPart(b.Build(), "none", true)
+	case "curvedConnector3":
+		mx := w * dmlAdjUnclamped(avs, "adj1", 50000) / 100000.0
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.ConicTo(gfxgo.Pt(mx, 0), gfxgo.Pt(mx, h*0.5), k)
+		b.ConicTo(gfxgo.Pt(mx, h), gfxgo.Pt(w, h), k)
+		return singleGeomPart(b.Build(), "none", true)
+	case "curvedConnector4":
+		mx := w * dmlAdjUnclamped(avs, "adj1", 50000) / 100000.0
+		my := h * dmlAdjUnclamped(avs, "adj2", 50000) / 100000.0
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.ConicTo(gfxgo.Pt(mx, 0), gfxgo.Pt(mx, my*0.5), k)
+		b.ConicTo(gfxgo.Pt(mx, my), gfxgo.Pt((mx+w)*0.5, my), k)
+		b.ConicTo(gfxgo.Pt(w, my), gfxgo.Pt(w, h), k)
+		return singleGeomPart(b.Build(), "none", true)
+	case "curvedConnector5":
+		mx1 := w * dmlAdjUnclamped(avs, "adj1", 50000) / 100000.0
+		my := h * dmlAdjUnclamped(avs, "adj2", 50000) / 100000.0
+		mx2 := w * dmlAdjUnclamped(avs, "adj3", 50000) / 100000.0
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.ConicTo(gfxgo.Pt(mx1, 0), gfxgo.Pt(mx1, my*0.5), k)
+		b.ConicTo(gfxgo.Pt(mx1, my), gfxgo.Pt((mx1+mx2)*0.5, my), k)
+		b.ConicTo(gfxgo.Pt(mx2, my), gfxgo.Pt(mx2, (my+h)*0.5), k)
+		b.ConicTo(gfxgo.Pt(mx2, h), gfxgo.Pt(w, h), k)
+		return singleGeomPart(b.Build(), "none", true)
+	case "rightArrow":
+		shaftH := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
+		headW := math.Min(w, ss*dmlAdj(avs, "adj2", 50000, 0, 100000)/100000.0)
+		yTop := 0.5 * (h - shaftH)
+		yBot := h - yTop
+		xNeck := w - headW
+		b.MoveTo(gfxgo.Pt(0, yTop))
+		b.LineTo(gfxgo.Pt(xNeck, yTop))
+		b.LineTo(gfxgo.Pt(xNeck, 0))
+		b.LineTo(gfxgo.Pt(w, h*0.5))
+		b.LineTo(gfxgo.Pt(xNeck, h))
+		b.LineTo(gfxgo.Pt(xNeck, yBot))
+		b.LineTo(gfxgo.Pt(0, yBot))
+		b.Close()
+	case "leftArrow":
+		shaftH := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
+		headW := math.Min(w, ss*dmlAdj(avs, "adj2", 50000, 0, 100000)/100000.0)
+		yTop := 0.5 * (h - shaftH)
+		yBot := h - yTop
+		b.MoveTo(gfxgo.Pt(0, h*0.5))
+		b.LineTo(gfxgo.Pt(headW, 0))
+		b.LineTo(gfxgo.Pt(headW, yTop))
+		b.LineTo(gfxgo.Pt(w, yTop))
+		b.LineTo(gfxgo.Pt(w, yBot))
+		b.LineTo(gfxgo.Pt(headW, yBot))
+		b.LineTo(gfxgo.Pt(headW, h))
+		b.Close()
+	case "upArrow":
+		shaftW := w * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
+		headH := math.Min(h, ss*dmlAdj(avs, "adj2", 50000, 0, 100000)/100000.0)
+		xL := 0.5 * (w - shaftW)
+		xR := w - xL
+		b.MoveTo(gfxgo.Pt(w*0.5, 0))
+		b.LineTo(gfxgo.Pt(w, headH))
+		b.LineTo(gfxgo.Pt(xR, headH))
+		b.LineTo(gfxgo.Pt(xR, h))
+		b.LineTo(gfxgo.Pt(xL, h))
+		b.LineTo(gfxgo.Pt(xL, headH))
+		b.LineTo(gfxgo.Pt(0, headH))
+		b.Close()
+	case "downArrow":
+		shaftW := w * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
+		headH := math.Min(h, ss*dmlAdj(avs, "adj2", 50000, 0, 100000)/100000.0)
+		xL := 0.5 * (w - shaftW)
+		xR := w - xL
+		yNeck := h - headH
+		b.MoveTo(gfxgo.Pt(xL, 0))
+		b.LineTo(gfxgo.Pt(xR, 0))
+		b.LineTo(gfxgo.Pt(xR, yNeck))
+		b.LineTo(gfxgo.Pt(w, yNeck))
+		b.LineTo(gfxgo.Pt(w*0.5, h))
+		b.LineTo(gfxgo.Pt(0, yNeck))
+		b.LineTo(gfxgo.Pt(xL, yNeck))
+		b.Close()
+	case "leftRightArrow":
+		shaftH := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
+		headW := math.Min(w*0.5, ss*dmlAdj(avs, "adj2", 50000, 0, 100000)/100000.0)
+		yTop := 0.5 * (h - shaftH)
+		yBot := h - yTop
+		b.MoveTo(gfxgo.Pt(0, h*0.5))
+		b.LineTo(gfxgo.Pt(headW, 0))
+		b.LineTo(gfxgo.Pt(headW, yTop))
+		b.LineTo(gfxgo.Pt(w-headW, yTop))
+		b.LineTo(gfxgo.Pt(w-headW, 0))
+		b.LineTo(gfxgo.Pt(w, h*0.5))
+		b.LineTo(gfxgo.Pt(w-headW, h))
+		b.LineTo(gfxgo.Pt(w-headW, yBot))
+		b.LineTo(gfxgo.Pt(headW, yBot))
+		b.LineTo(gfxgo.Pt(headW, h))
+		b.Close()
+	case "upDownArrow":
+		shaftW := w * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
+		headH := math.Min(h*0.5, ss*dmlAdj(avs, "adj2", 50000, 0, 100000)/100000.0)
+		xL := 0.5 * (w - shaftW)
+		xR := w - xL
+		b.MoveTo(gfxgo.Pt(w*0.5, 0))
+		b.LineTo(gfxgo.Pt(w, headH))
+		b.LineTo(gfxgo.Pt(xR, headH))
+		b.LineTo(gfxgo.Pt(xR, h-headH))
+		b.LineTo(gfxgo.Pt(w, h-headH))
+		b.LineTo(gfxgo.Pt(w*0.5, h))
+		b.LineTo(gfxgo.Pt(0, h-headH))
+		b.LineTo(gfxgo.Pt(xL, h-headH))
+		b.LineTo(gfxgo.Pt(xL, headH))
+		b.LineTo(gfxgo.Pt(0, headH))
+		b.Close()
+	case "chevron":
+		dx := math.Min(w, ss*dmlAdj(avs, "adj", 50000, 0, 100000)/100000.0)
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.LineTo(gfxgo.Pt(w-dx, 0))
+		b.LineTo(gfxgo.Pt(w, h*0.5))
+		b.LineTo(gfxgo.Pt(w-dx, h))
+		b.LineTo(gfxgo.Pt(0, h))
+		b.LineTo(gfxgo.Pt(dx, h*0.5))
+		b.Close()
+	case "homePlate":
+		dx := math.Min(w, ss*dmlAdj(avs, "adj", 50000, 0, 100000)/100000.0)
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.LineTo(gfxgo.Pt(w-dx, 0))
+		b.LineTo(gfxgo.Pt(w, h*0.5))
+		b.LineTo(gfxgo.Pt(w-dx, h))
+		b.LineTo(gfxgo.Pt(0, h))
+		b.Close()
+	case "notchedRightArrow":
+		shaftH := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
+		headW := math.Min(w, ss*dmlAdj(avs, "adj2", 50000, 0, 100000)/100000.0)
+		yTop := 0.5 * (h - shaftH)
+		yBot := h - yTop
+		xNeck := w - headW
+		notchX := math.Min(xNeck, headW*0.5)
+		b.MoveTo(gfxgo.Pt(0, yTop))
+		b.LineTo(gfxgo.Pt(xNeck, yTop))
+		b.LineTo(gfxgo.Pt(xNeck, 0))
+		b.LineTo(gfxgo.Pt(w, h*0.5))
+		b.LineTo(gfxgo.Pt(xNeck, h))
+		b.LineTo(gfxgo.Pt(xNeck, yBot))
+		b.LineTo(gfxgo.Pt(0, yBot))
+		b.LineTo(gfxgo.Pt(notchX, h*0.5))
+		b.Close()
+	case "stripedRightArrow":
+		shaftH := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
+		headW := math.Min(w*0.6, ss*dmlAdj(avs, "adj2", 50000, 0, 100000)/100000.0)
+		yTop := 0.5 * (h - shaftH)
+		yBot := h - yTop
+		b.AddRect(gfxgo.RectXYWH(0, yTop, w*0.06, shaftH))
+		b.AddRect(gfxgo.RectXYWH(w*0.12, yTop, w*0.10, shaftH))
+		xNeck := w - headW
+		b.MoveTo(gfxgo.Pt(w*0.28, yTop))
+		b.LineTo(gfxgo.Pt(xNeck, yTop))
+		b.LineTo(gfxgo.Pt(xNeck, 0))
+		b.LineTo(gfxgo.Pt(w, h*0.5))
+		b.LineTo(gfxgo.Pt(xNeck, h))
+		b.LineTo(gfxgo.Pt(xNeck, yBot))
+		b.LineTo(gfxgo.Pt(w*0.28, yBot))
+		b.Close()
+	case "quadArrow":
+		ah := ss * dmlAdj(avs, "adj3", 22500, 0, 40000) / 100000.0
+		sw := ss * dmlAdj(avs, "adj1", 22500, 0, 40000) / 100000.0
+		hw := ss * dmlAdj(avs, "adj2", 22500, 0, 50000) / 100000.0
+		cx, cy := w*0.5, h*0.5
+		b.MoveTo(gfxgo.Pt(cx, 0))
+		b.LineTo(gfxgo.Pt(cx+hw, ah))
+		b.LineTo(gfxgo.Pt(cx+sw*0.5, ah))
+		b.LineTo(gfxgo.Pt(cx+sw*0.5, cy-sw*0.5))
+		b.LineTo(gfxgo.Pt(w-ah, cy-sw*0.5))
+		b.LineTo(gfxgo.Pt(w-ah, cy-hw))
+		b.LineTo(gfxgo.Pt(w, cy))
+		b.LineTo(gfxgo.Pt(w-ah, cy+hw))
+		b.LineTo(gfxgo.Pt(w-ah, cy+sw*0.5))
+		b.LineTo(gfxgo.Pt(cx+sw*0.5, cy+sw*0.5))
+		b.LineTo(gfxgo.Pt(cx+sw*0.5, h-ah))
+		b.LineTo(gfxgo.Pt(cx+hw, h-ah))
+		b.LineTo(gfxgo.Pt(cx, h))
+		b.LineTo(gfxgo.Pt(cx-hw, h-ah))
+		b.LineTo(gfxgo.Pt(cx-sw*0.5, h-ah))
+		b.LineTo(gfxgo.Pt(cx-sw*0.5, cy+sw*0.5))
+		b.LineTo(gfxgo.Pt(ah, cy+sw*0.5))
+		b.LineTo(gfxgo.Pt(ah, cy+hw))
+		b.LineTo(gfxgo.Pt(0, cy))
+		b.LineTo(gfxgo.Pt(ah, cy-hw))
+		b.LineTo(gfxgo.Pt(ah, cy-sw*0.5))
+		b.LineTo(gfxgo.Pt(cx-sw*0.5, cy-sw*0.5))
+		b.LineTo(gfxgo.Pt(cx-sw*0.5, ah))
+		b.LineTo(gfxgo.Pt(cx-hw, ah))
+		b.Close()
+	case "leftRightUpArrow":
+		sw := ss * dmlAdj(avs, "adj1", 25000, 0, 40000) / 100000.0
+		hw := ss * dmlAdj(avs, "adj2", 25000, 0, 45000) / 100000.0
+		ah := ss * dmlAdj(avs, "adj3", 25000, 0, 45000) / 100000.0
+		cx := w * 0.5
+		cy := h - hw
+		b.MoveTo(gfxgo.Pt(cx, 0))
+		b.LineTo(gfxgo.Pt(cx+hw, ah))
+		b.LineTo(gfxgo.Pt(cx+sw*0.5, ah))
+		b.LineTo(gfxgo.Pt(cx+sw*0.5, cy-sw*0.5))
+		b.LineTo(gfxgo.Pt(w-ah, cy-sw*0.5))
+		b.LineTo(gfxgo.Pt(w-ah, cy-hw))
+		b.LineTo(gfxgo.Pt(w, cy))
+		b.LineTo(gfxgo.Pt(w-ah, h))
+		b.LineTo(gfxgo.Pt(w-ah, cy+sw*0.5))
+		b.LineTo(gfxgo.Pt(ah, cy+sw*0.5))
+		b.LineTo(gfxgo.Pt(ah, h))
+		b.LineTo(gfxgo.Pt(0, cy))
+		b.LineTo(gfxgo.Pt(ah, cy-hw))
+		b.LineTo(gfxgo.Pt(ah, cy-sw*0.5))
+		b.LineTo(gfxgo.Pt(cx-sw*0.5, cy-sw*0.5))
+		b.LineTo(gfxgo.Pt(cx-sw*0.5, ah))
+		b.LineTo(gfxgo.Pt(cx-hw, ah))
+		b.Close()
+	case "bentUpArrow":
+		sw := ss * dmlAdj(avs, "adj1", 25000, 5000, 45000) / 100000.0
+		hw := ss * dmlAdj(avs, "adj2", 25000, 5000, 45000) / 100000.0
+		ah := ss * dmlAdj(avs, "adj3", 25000, 5000, 45000) / 100000.0
+		tipX := w - hw
+		b.MoveTo(gfxgo.Pt(0, h-sw))
+		b.LineTo(gfxgo.Pt(tipX-sw*0.5, h-sw))
+		b.LineTo(gfxgo.Pt(tipX-sw*0.5, ah))
+		b.LineTo(gfxgo.Pt(tipX-hw, ah))
+		b.LineTo(gfxgo.Pt(tipX, 0))
+		b.LineTo(gfxgo.Pt(w, ah))
+		b.LineTo(gfxgo.Pt(tipX+sw*0.5, ah))
+		b.LineTo(gfxgo.Pt(tipX+sw*0.5, h))
+		b.LineTo(gfxgo.Pt(0, h))
+		b.Close()
+	case "bentArrow":
+		sw := ss * dmlAdj(avs, "adj1", 25000, 5000, 45000) / 100000.0
+		hw := ss * dmlAdj(avs, "adj2", 25000, 5000, 45000) / 100000.0
+		ah := ss * dmlAdj(avs, "adj3", 25000, 5000, 45000) / 100000.0
+		r := math.Min(math.Min(w-ah, h-hw), ss*dmlAdj(avs, "adj4", 43750, 5000, 50000)/100000.0)
+		cy := hw
+		b.MoveTo(gfxgo.Pt(0, h))
+		b.LineTo(gfxgo.Pt(0, cy-sw*0.5+r))
+		b.ConicTo(gfxgo.Pt(0, cy-sw*0.5), gfxgo.Pt(r, cy-sw*0.5), k)
+		b.LineTo(gfxgo.Pt(w-ah, cy-sw*0.5))
+		b.LineTo(gfxgo.Pt(w-ah, 0))
+		b.LineTo(gfxgo.Pt(w, cy))
+		b.LineTo(gfxgo.Pt(w-ah, cy+hw))
+		b.LineTo(gfxgo.Pt(w-ah, cy+sw*0.5))
+		b.LineTo(gfxgo.Pt(sw+math.Max(r-sw, 0), cy+sw*0.5))
+		b.ConicTo(gfxgo.Pt(sw, cy+sw*0.5), gfxgo.Pt(sw, cy+sw*0.5+math.Max(r-sw, 0)), k)
+		b.LineTo(gfxgo.Pt(sw, h))
+		b.Close()
+	case "uturnArrow":
+		sw := ss * dmlAdj(avs, "adj1", 25000, 5000, 35000) / 100000.0
+		hw := ss * dmlAdj(avs, "adj2", 25000, 5000, 35000) / 100000.0
+		ah := ss * dmlAdj(avs, "adj3", 25000, 5000, 45000) / 100000.0
+		ry := math.Min(h-ah, w*0.42)
+		rx := (w - hw) * 0.5
+		cx := rx
+		b.MoveTo(gfxgo.Pt(0, h))
+		b.LineTo(gfxgo.Pt(0, ry))
+		addEllipseArcRad(&b, cx, ry, rx, ry, math.Pi, math.Pi, false)
+		b.LineTo(gfxgo.Pt(cx+rx, h-ah))
+		b.LineTo(gfxgo.Pt(w, h-ah))
+		b.LineTo(gfxgo.Pt(cx+rx-sw*0.5, h))
+		b.LineTo(gfxgo.Pt(cx+rx-sw-hw+sw*0.5, h-ah))
+		b.LineTo(gfxgo.Pt(cx+rx-sw, h-ah))
+		b.LineTo(gfxgo.Pt(cx+rx-sw, ry))
+		irx, iry := math.Max(rx-sw, 1), math.Max(ry-sw, 1)
+		addEllipseArcRad(&b, cx, ry, irx, iry, 0, -math.Pi, false)
+		b.LineTo(gfxgo.Pt(sw, h))
+		b.Close()
+	case "leftUpArrow":
+		sw := ss * dmlAdj(avs, "adj1", 25000, 5000, 40000) / 100000.0
+		hw := ss * dmlAdj(avs, "adj2", 25000, 5000, 40000) / 100000.0
+		ah := ss * dmlAdj(avs, "adj3", 25000, 5000, 45000) / 100000.0
+		cx := w - hw
+		cy := h - hw
+		b.MoveTo(gfxgo.Pt(cx, 0))
+		b.LineTo(gfxgo.Pt(w, ah))
+		b.LineTo(gfxgo.Pt(cx+sw*0.5, ah))
+		b.LineTo(gfxgo.Pt(cx+sw*0.5, cy+sw*0.5))
+		b.LineTo(gfxgo.Pt(ah, cy+sw*0.5))
+		b.LineTo(gfxgo.Pt(ah, h))
+		b.LineTo(gfxgo.Pt(0, cy))
+		b.LineTo(gfxgo.Pt(ah, cy-hw))
+		b.LineTo(gfxgo.Pt(ah, cy-sw*0.5))
+		b.LineTo(gfxgo.Pt(cx-sw*0.5, cy-sw*0.5))
+		b.LineTo(gfxgo.Pt(cx-sw*0.5, ah))
+		b.LineTo(gfxgo.Pt(cx-hw, ah))
+		b.Close()
+	case "circularArrow", "leftCircularArrow", "leftRightCircularArrow":
+		buildCircularArrowPath(&b, w, h, preset, avs)
+	case "swooshArrow":
+		ah := ss * dmlAdj(avs, "adj1", 25000, 5000, 50000) / 100000.0
+		aw := ss * dmlAdj(avs, "adj2", 16667, 5000, 50000) / 100000.0
+		b.MoveTo(gfxgo.Pt(0, h))
+		b.QuadTo(gfxgo.Pt(w*0.22, h*0.18), gfxgo.Pt(w-aw, ah*0.6))
+		b.LineTo(gfxgo.Pt(w-aw*1.2, 0))
+		b.LineTo(gfxgo.Pt(w, ah*0.95))
+		b.LineTo(gfxgo.Pt(w-aw*0.8, ah*2.1))
+		b.LineTo(gfxgo.Pt(w-aw*0.95, ah*1.45))
+		b.QuadTo(gfxgo.Pt(w*0.36, h*0.42), gfxgo.Pt(0, h))
+		b.Close()
+	case "curvedRightArrow", "curvedLeftArrow", "curvedUpArrow", "curvedDownArrow":
+		return buildCurvedArrowParts(preset, w, h, avs)
+	case "rightArrowCallout", "leftArrowCallout", "upArrowCallout", "downArrowCallout", "leftRightArrowCallout", "upDownArrowCallout", "quadArrowCallout":
+		buildArrowCalloutPath(&b, w, h, preset, avs)
+	case "callout1":
+		return buildLineCalloutParts(w, h, avs, 1, false, false)
+	case "callout2":
+		return buildLineCalloutParts(w, h, avs, 2, false, false)
+	case "callout3":
+		return buildLineCalloutParts(w, h, avs, 3, false, false)
+	case "accentCallout1":
+		return buildLineCalloutParts(w, h, avs, 1, true, false)
+	case "accentCallout2":
+		return buildLineCalloutParts(w, h, avs, 2, true, false)
+	case "accentCallout3":
+		return buildLineCalloutParts(w, h, avs, 3, true, false)
+	case "borderCallout1":
+		return buildLineCalloutParts(w, h, avs, 1, false, true)
+	case "borderCallout2":
+		return buildLineCalloutParts(w, h, avs, 2, false, true)
+	case "borderCallout3":
+		return buildLineCalloutParts(w, h, avs, 3, false, true)
+	case "accentBorderCallout1":
+		return buildLineCalloutParts(w, h, avs, 1, true, true)
+	case "accentBorderCallout2":
+		return buildLineCalloutParts(w, h, avs, 2, true, true)
+	case "accentBorderCallout3":
+		return buildLineCalloutParts(w, h, avs, 3, true, true)
+	case "wedgeRectCallout":
+		tx := w * (0.5 + dmlAdj(avs, "adj1", -20833, -200000, 200000)/100000.0)
+		ty := h * (0.5 + dmlAdj(avs, "adj2", 62500, -200000, 200000)/100000.0)
+		buildWedgeCalloutPath(&b, w, h, 0, tx, ty)
+	case "wedgeRoundRectCallout":
+		tx := w * (0.5 + dmlAdj(avs, "adj1", -20833, -200000, 200000)/100000.0)
+		ty := h * (0.5 + dmlAdj(avs, "adj2", 62500, -200000, 200000)/100000.0)
+		r := ss * dmlAdj(avs, "adj3", 16667, 0, 50000) / 100000.0
+		buildWedgeCalloutPath(&b, w, h, r, tx, ty)
+	case "wedgeEllipseCallout":
+		cx, cy := w*0.5, h*0.5
+		rx, ry := w*0.5, h*0.5
+		tx := w * (0.5 + dmlAdj(avs, "adj1", -20833, -200000, 200000)/100000.0)
+		ty := h * (0.5 + dmlAdj(avs, "adj2", 62500, -200000, 200000)/100000.0)
+		ang := math.Atan2((ty-cy)/math.Max(ry, 1e-6), (tx-cx)/math.Max(rx, 1e-6))
+		gap := 0.22
+		addEllipseArcRad(&b, cx, cy, rx, ry, ang+gap, 2*math.Pi-2*gap, true)
+		b.LineTo(gfxgo.Pt(tx, ty))
+		b.Close()
+	case "cloudCallout":
+		buildCloudOutline(&b, w, h)
+		tx := w * (0.5 + dmlAdj(avs, "adj1", -20833, -200000, 200000)/100000.0)
+		ty := h * (0.5 + dmlAdj(avs, "adj2", 62500, -200000, 200000)/100000.0)
+		cx, cy := w*0.5, h*0.5
+		b.AddCircle(gfxgo.Pt(cx+(tx-cx)*0.65, cy+(ty-cy)*0.65), ss*0.07)
+		b.AddCircle(gfxgo.Pt(cx+(tx-cx)*0.82, cy+(ty-cy)*0.82), ss*0.045)
+		b.AddCircle(gfxgo.Pt(tx, ty), ss*0.025)
+	case "bracePair":
+		r := math.Min(w*0.25, ss*dmlAdj(avs, "adj", 8333, 0, 25000)/100000.0)
+		bw := math.Max(r*2, w*0.12)
+		buildLeftBraceSubpath(&b, 0, bw, 0, h, r, h*0.5)
+		buildRightBraceSubpath(&b, w-bw, w, 0, h, r, h*0.5)
+		return singleGeomPart(b.Build(), "none", true)
+	case "bracketPair":
+		r := math.Min(w*0.5, ss*dmlAdj(avs, "adj", 16667, 0, 50000)/100000.0)
+		b.MoveTo(gfxgo.Pt(r, 0))
+		b.ConicTo(gfxgo.Pt(0, 0), gfxgo.Pt(0, r), k)
+		b.LineTo(gfxgo.Pt(0, h-r))
+		b.ConicTo(gfxgo.Pt(0, h), gfxgo.Pt(r, h), k)
+		b.MoveTo(gfxgo.Pt(w-r, 0))
+		b.ConicTo(gfxgo.Pt(w, 0), gfxgo.Pt(w, r), k)
+		b.LineTo(gfxgo.Pt(w, h-r))
+		b.ConicTo(gfxgo.Pt(w, h), gfxgo.Pt(w-r, h), k)
+		return singleGeomPart(b.Build(), "none", true)
+	case "leftBrace":
+		r := math.Min(h*0.25, ss*dmlAdj(avs, "adj1", 8333, 0, 25000)/100000.0)
+		midY := h * dmlAdj(avs, "adj2", 50000, 0, 100000) / 100000.0
+		buildLeftBraceSubpath(&b, 0, w, 0, h, r, midY)
+		return singleGeomPart(b.Build(), "none", true)
+	case "rightBrace":
+		r := math.Min(h*0.25, ss*dmlAdj(avs, "adj1", 8333, 0, 25000)/100000.0)
+		midY := h * dmlAdj(avs, "adj2", 50000, 0, 100000) / 100000.0
+		buildRightBraceSubpath(&b, 0, w, 0, h, r, midY)
+		return singleGeomPart(b.Build(), "none", true)
+	case "leftBracket":
+		r := math.Min(h*0.5, ss*dmlAdj(avs, "adj", 8333, 0, 50000)/100000.0)
+		b.MoveTo(gfxgo.Pt(w, 0))
+		b.ConicTo(gfxgo.Pt(0, 0), gfxgo.Pt(0, r), k)
+		b.LineTo(gfxgo.Pt(0, h-r))
+		b.ConicTo(gfxgo.Pt(0, h), gfxgo.Pt(w, h), k)
+		return singleGeomPart(b.Build(), "none", true)
+	case "rightBracket":
+		r := math.Min(h*0.5, ss*dmlAdj(avs, "adj", 8333, 0, 50000)/100000.0)
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.ConicTo(gfxgo.Pt(w, 0), gfxgo.Pt(w, r), k)
+		b.LineTo(gfxgo.Pt(w, h-r))
+		b.ConicTo(gfxgo.Pt(w, h), gfxgo.Pt(0, h), k)
+		return singleGeomPart(b.Build(), "none", true)
+	case "can":
+		ry := math.Min(h*0.5, ss*dmlAdj(avs, "adj", 25000, 0, 50000)/200000.0)
+		b.MoveTo(gfxgo.Pt(0, ry))
+		addEllipseArcRad(&b, w*0.5, ry, w*0.5, ry, math.Pi, math.Pi, false)
+		b.LineTo(gfxgo.Pt(w, h-ry))
+		addEllipseArcRad(&b, w*0.5, h-ry, w*0.5, ry, 0, math.Pi, false)
+		b.Close()
+		var topB gfxgo.PathBuilder
+		topB.AddEllipse(gfxgo.Pt(w*0.5, ry), w*0.5, ry)
+		return []dmlGeomPathPart{
+			{Path: b.Build(), FillMode: "norm", Stroke: true},
+			{Path: topB.Build(), FillMode: "lightenLess", Stroke: true},
+		}
+	case "cube":
+		d := ss * dmlAdj(avs, "adj", 25000, 0, 50000) / 100000.0
+		var frontB, topB, sideB gfxgo.PathBuilder
+		frontB.AddRect(gfxgo.RectXYWH(0, d, w-d, h-d))
+		topB.MoveTo(gfxgo.Pt(0, d))
+		topB.LineTo(gfxgo.Pt(d, 0))
+		topB.LineTo(gfxgo.Pt(w, 0))
+		topB.LineTo(gfxgo.Pt(w-d, d))
+		topB.Close()
+		sideB.MoveTo(gfxgo.Pt(w-d, d))
+		sideB.LineTo(gfxgo.Pt(w, 0))
+		sideB.LineTo(gfxgo.Pt(w, h-d))
+		sideB.LineTo(gfxgo.Pt(w-d, h))
+		sideB.Close()
+		return []dmlGeomPathPart{
+			{Path: frontB.Build(), FillMode: "norm", Stroke: true},
+			{Path: topB.Build(), FillMode: "lightenLess", Stroke: true},
+			{Path: sideB.Build(), FillMode: "darkenLess", Stroke: true},
+		}
+	case "donut":
+		t := ss * dmlAdj(avs, "adj", 25000, 0, 50000) / 100000.0
+		cx, cy := w*0.5, h*0.5
+		b.AddEllipse(gfxgo.Pt(cx, cy), w*0.5, h*0.5)
+		irx, iry := w*0.5-t, h*0.5-t
+		if irx > 0 && iry > 0 {
+			addEllipseArcRad(&b, cx, cy, irx, iry, 0, -2*math.Pi, true)
+			b.Close()
+		}
+	case "arc":
+		st := dmlAngleRad(avs, "adj1", 16200000)
+		en := dmlAngleRad(avs, "adj2", 0)
+		addEllipseArcRad(&b, w*0.5, h*0.5, w*0.5, h*0.5, st, dmlSweepRad(st, en), true)
+		return singleGeomPart(b.Build(), "none", true)
+	case "chord":
+		st := dmlAngleRad(avs, "adj1", 2700000)
+		en := dmlAngleRad(avs, "adj2", 16200000)
+		addEllipseArcRad(&b, w*0.5, h*0.5, w*0.5, h*0.5, st, dmlSweepRad(st, en), true)
+		b.Close()
+	case "pie":
+		st := dmlAngleRad(avs, "adj1", 0)
+		en := dmlAngleRad(avs, "adj2", 16200000)
+		cx, cy := w*0.5, h*0.5
+		b.MoveTo(gfxgo.Pt(cx, cy))
+		b.LineTo(gfxgo.Pt(cx+w*0.5*math.Cos(st), cy+h*0.5*math.Sin(st)))
+		addEllipseArcRad(&b, cx, cy, w*0.5, h*0.5, st, dmlSweepRad(st, en), false)
+		b.Close()
+	case "heart":
+		b.MoveTo(gfxgo.Pt(w*0.5, h*0.24))
+		b.CubicTo(gfxgo.Pt(w*0.36, -h*0.04), gfxgo.Pt(0, h*0.06), gfxgo.Pt(0, h*0.34))
+		b.CubicTo(gfxgo.Pt(0, h*0.62), gfxgo.Pt(w*0.28, h*0.78), gfxgo.Pt(w*0.5, h))
+		b.CubicTo(gfxgo.Pt(w*0.72, h*0.78), gfxgo.Pt(w, h*0.62), gfxgo.Pt(w, h*0.34))
+		b.CubicTo(gfxgo.Pt(w, h*0.06), gfxgo.Pt(w*0.64, -h*0.04), gfxgo.Pt(w*0.5, h*0.24))
+		b.Close()
+	case "lightningBolt":
+		b.MoveTo(gfxgo.Pt(w*0.39, 0))
+		b.LineTo(gfxgo.Pt(w*0.56, h*0.31))
+		b.LineTo(gfxgo.Pt(w*0.49, h*0.35))
+		b.LineTo(gfxgo.Pt(w*0.72, h*0.61))
+		b.LineTo(gfxgo.Pt(w*0.64, h*0.65))
+		b.LineTo(gfxgo.Pt(w, h))
+		b.LineTo(gfxgo.Pt(w*0.43, h*0.72))
+		b.LineTo(gfxgo.Pt(w*0.52, h*0.68))
+		b.LineTo(gfxgo.Pt(w*0.24, h*0.45))
+		b.LineTo(gfxgo.Pt(w*0.34, h*0.40))
+		b.LineTo(gfxgo.Pt(0, h*0.18))
+		b.Close()
+	case "cloud":
+		buildCloudOutline(&b, w, h)
+	case "frame":
+		t := ss * dmlAdj(avs, "adj1", 12500, 0, 50000) / 100000.0
+		b.AddRect(gfxgo.RectXYWH(0, 0, w, h))
+		if w > 2*t && h > 2*t {
+			b.MoveTo(gfxgo.Pt(t, t))
+			b.LineTo(gfxgo.Pt(t, h-t))
+			b.LineTo(gfxgo.Pt(w-t, h-t))
+			b.LineTo(gfxgo.Pt(w-t, t))
+			b.Close()
+		}
+	case "corner":
+		t1 := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
+		t2 := w * dmlAdj(avs, "adj2", 50000, 0, 100000) / 100000.0
+		b.MoveTo(gfxgo.Pt(0, 0))
+		b.LineTo(gfxgo.Pt(t2, 0))
+		b.LineTo(gfxgo.Pt(t2, h-t1))
+		b.LineTo(gfxgo.Pt(w, h-t1))
+		b.LineTo(gfxgo.Pt(w, h))
+		b.LineTo(gfxgo.Pt(0, h))
+		b.Close()
+	case "bevel":
+		t := ss * dmlAdj(avs, "adj", 12500, 0, 50000) / 100000.0
+		return buildBevelFrameParts(w, h, t)
+	default:
+		b.AddRect(gfxgo.RectXYWH(0, 0, w, h))
+	}
+	return singleGeomPart(b.Build(), "norm", true)
+}
+
+// buildPresetGeometry 按ECMA-376预设几何名与调节手柄值构建合并后的高精度gfxgo.Path
+// 入参: preset 预设几何名称, w 宽度, h 高度, avs 调节手柄数值表
+// 返回: gfxgo.Path 合并后的矢量路径
+func buildPresetGeometry(preset string, w, h float64, avs map[string]float64) gfxgo.Path {
+	return mergeGeomPartsPath(buildPresetGeometryParts(preset, w, h, avs))
+}
+
+// presetTextRect 返回ECMA-376预设几何对应的内切文本排版区域矩形
+// 入参: preset 预设几何名称, w 图形宽度, h 图形高度, avs 调节手柄数值表
+// 返回: gfxgo.Rect 内切文本排版区域矩形
+func presetTextRect(preset string, w, h float64, avs map[string]float64) gfxgo.Rect {
+	if w <= 0 || h <= 0 {
+		return gfxgo.Rect{}
+	}
+	ss := math.Min(w, h)
+	switch preset {
+	case "ellipse", "flowChartConnector", "smileyFace", "sun", "donut", "noSmoking", "wedgeEllipseCallout", "flowChartSummingJunction", "flowChartOr", "flowChartMagneticTape":
+		return gfxgo.RectXYWH(w*0.14645, h*0.14645, w*0.7071, h*0.7071)
+	case "diamond", "flowChartDecision", "flowChartSort":
+		return gfxgo.RectXYWH(w*0.25, h*0.25, w*0.5, h*0.5)
+	case "triangle", "flowChartExtract":
+		return gfxgo.RectXYWH(w*0.25, h*0.5, w*0.5, h*0.5)
+	case "rtTriangle":
+		return gfxgo.RectXYWH(w*0.08333, h*0.5, w*0.41667, h*0.5)
+	case "flowChartMerge", "flowChartOfflineStorage":
+		return gfxgo.RectXYWH(w*0.25, 0, w*0.5, h*0.5)
+	case "cube":
+		d := ss * dmlAdj(avs, "adj", 25000, 0, 50000) / 100000.0
+		return gfxgo.RectXYWH(0, d, math.Max(w-d, 1), math.Max(h-d, 1))
+	case "can":
+		ry := math.Min(h*0.5, ss*dmlAdj(avs, "adj", 25000, 0, 50000)/200000.0)
+		return gfxgo.RectXYWH(0, ry*2, w, math.Max(h-ry*3, 1))
+	case "bevel", "frame", "actionButtonBlank", "actionButtonHome", "actionButtonHelp", "actionButtonInformation", "actionButtonForwardNext", "actionButtonBackPrevious", "actionButtonEnd", "actionButtonBeginning", "actionButtonReturn", "actionButtonDocument", "actionButtonSound", "actionButtonMovie":
+		t := ss * dmlAdj(avs, "adj", 12500, 0, 35000) / 100000.0
+		return gfxgo.RectXYWH(t, t, math.Max(w-2*t, 1), math.Max(h-2*t, 1))
+	case "roundRect", "plaque", "flowChartAlternateProcess", "wedgeRoundRectCallout":
+		r := ss * dmlAdj(avs, "adj", 16667, 0, 50000) / 100000.0
+		ins := r * 0.29289
+		return gfxgo.RectXYWH(ins, ins, math.Max(w-2*ins, 1), math.Max(h-2*ins, 1))
+	case "foldedCorner":
+		d := ss * dmlAdj(avs, "adj", 16667, 0, 50000) / 100000.0
+		return gfxgo.RectXYWH(0, 0, w, math.Max(h-d, 1))
+	case "parallelogram", "flowChartInputOutput":
+		dx := math.Min(w*0.4, ss*dmlAdj(avs, "adj", 25000, 0, 100000)/100000.0)
+		return gfxgo.RectXYWH(dx, 0, math.Max(w-2*dx, 1), h)
+	case "trapezoid", "hexagon", "flowChartPreparation":
+		dx := math.Min(w*0.4, ss*dmlAdj(avs, "adj", 25000, 0, 50000)/100000.0)
+		return gfxgo.RectXYWH(dx, 0, math.Max(w-2*dx, 1), h)
+	case "rightArrow":
+		sh := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
+		hw := math.Min(w, ss*dmlAdj(avs, "adj2", 50000, 0, 100000)/100000.0)
+		return gfxgo.RectXYWH(0, 0.5*(h-sh), math.Max(w-hw*0.5, 1), math.Max(sh, 1))
+	case "leftArrow":
+		sh := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
+		hw := math.Min(w, ss*dmlAdj(avs, "adj2", 50000, 0, 100000)/100000.0)
+		return gfxgo.RectXYWH(hw*0.5, 0.5*(h-sh), math.Max(w-hw*0.5, 1), math.Max(sh, 1))
+	case "upArrow":
+		sw := w * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
+		hh := math.Min(h, ss*dmlAdj(avs, "adj2", 50000, 0, 100000)/100000.0)
+		return gfxgo.RectXYWH(0.5*(w-sw), hh*0.5, math.Max(sw, 1), math.Max(h-hh*0.5, 1))
+	case "downArrow":
+		sw := w * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
+		hh := math.Min(h, ss*dmlAdj(avs, "adj2", 50000, 0, 100000)/100000.0)
+		return gfxgo.RectXYWH(0.5*(w-sw), 0, math.Max(sw, 1), math.Max(h-hh*0.5, 1))
+	case "chevron", "homePlate":
+		dx := math.Min(w*0.45, ss*dmlAdj(avs, "adj", 50000, 0, 100000)/100000.0)
+		return gfxgo.RectXYWH(dx*0.5, 0, math.Max(w-dx, 1), h)
+	case "ribbon", "ribbon2":
+		bh := h * dmlAdj(avs, "adj1", 50000, 15000, 85000) / 100000.0
+		bw := w * dmlAdj(avs, "adj2", 50000, 20000, 80000) / 100000.0
+		y0 := h - bh
+		if preset == "ribbon2" {
+			y0 = 0
+		}
+		return gfxgo.RectXYWH(0.5*(w-bw), y0, bw, bh)
+	case "verticalScroll":
+		r := math.Min(math.Min(w*0.2, h*0.2), ss*dmlAdj(avs, "adj", 12500, 2000, 25000)/100000.0)
+		return gfxgo.RectXYWH(r*2, r, math.Max(w-r*4, 1), math.Max(h-r*3, 1))
+	case "horizontalScroll":
+		r := math.Min(math.Min(w*0.2, h*0.2), ss*dmlAdj(avs, "adj", 12500, 2000, 25000)/100000.0)
+		return gfxgo.RectXYWH(r, r*2, math.Max(w-r*3, 1), math.Max(h-r*4, 1))
+	case "cloud", "cloudCallout":
+		return gfxgo.RectXYWH(w*0.16, h*0.22, w*0.68, h*0.54)
+	case "heart":
+		return gfxgo.RectXYWH(w*0.22, h*0.24, w*0.56, h*0.46)
+	case "star4", "star5", "star6", "star7", "star8", "star10", "star12", "star16", "star24", "star32", "irregularSeal1", "irregularSeal2":
+		return gfxgo.RectXYWH(w*0.25, h*0.25, w*0.5, h*0.5)
+	case "flowChartDocument", "flowChartMultidocument":
+		return gfxgo.RectXYWH(0, 0, w, h*0.78)
+	case "flowChartPredefinedProcess":
+		return gfxgo.RectXYWH(w*0.125, 0, w*0.75, h)
+	case "flowChartInternalStorage":
+		return gfxgo.RectXYWH(w*0.125, h*0.125, w*0.875, h*0.875)
+	case "flowChartManualInput":
+		return gfxgo.RectXYWH(0, h*0.2, w, h*0.8)
+	case "flowChartManualOperation":
+		return gfxgo.RectXYWH(w*0.2, 0, w*0.6, h)
+	case "flowChartOffpageConnector":
+		return gfxgo.RectXYWH(0, 0, w, h*0.8)
+	case "flowChartMagneticDisk":
+		return gfxgo.RectXYWH(0, h*0.33333, w, h*0.5)
+	case "flowChartMagneticDrum", "flowChartOnlineStorage", "flowChartDisplay":
+		return gfxgo.RectXYWH(w*0.16667, 0, w*0.66667, h)
+	case "flowChartDelay":
+		return gfxgo.RectXYWH(0, h*0.14645, w*0.85355, h*0.7071)
+	}
+	return gfxgo.RectXYWH(0, 0, w, h)
+}
+
+// evalDMLGeomArg 从几何变量环境或数字字面量求值公式操作数
+// 入参: tok 变量名或数值字面量, env 几何变量求值环境
+// 返回: float64 求值后的浮点数值
+func evalDMLGeomArg(tok string, env map[string]float64) float64 {
+	if v, ok := env[tok]; ok {
+		return v
+	}
+	if v, err := strconv.ParseFloat(tok, 64); err == nil {
+		return v
+	}
+	return 0
+}
+
+// evalDMLGeomFormula 按ECMA-376公式指令求值单个指引表达式
+// 入参: fmla ECMA-376几何公式表达式, env 几何变量求值环境
+// 返回: float64 公式计算结果
+func evalDMLGeomFormula(fmla string, env map[string]float64) float64 {
+	fields := strings.Fields(fmla)
+	if len(fields) == 0 {
+		return 0
+	}
+	op := fields[0]
+	arg := func(i int) float64 {
+		if i < len(fields) {
+			return evalDMLGeomArg(fields[i], env)
+		}
+		return 0
+	}
+	const angScale = math.Pi / 10800000.0
+	switch op {
+	case "val":
+		return arg(1)
+	case "*/":
+		z := arg(3)
+		if z == 0 {
+			return 0
+		}
+		return (arg(1) * arg(2)) / z
+	case "+-":
+		return arg(1) + arg(2) - arg(3)
+	case "+/":
+		z := arg(3)
+		if z == 0 {
+			return 0
+		}
+		return (arg(1) + arg(2)) / z
+	case "?:":
+		if arg(1) > 0 {
+			return arg(2)
+		}
+		return arg(3)
+	case "abs":
+		return math.Abs(arg(1))
+	case "min":
+		return math.Min(arg(1), arg(2))
+	case "max":
+		return math.Max(arg(1), arg(2))
+	case "sin":
+		return arg(1) * math.Sin(arg(2)*angScale)
+	case "cos":
+		return arg(1) * math.Cos(arg(2)*angScale)
+	case "tan":
+		return arg(1) * math.Tan(arg(2)*angScale)
+	case "at2":
+		return math.Atan2(arg(2), arg(1)) / angScale
+	case "cat2":
+		return arg(1) * math.Cos(math.Atan2(arg(3), arg(2)))
+	case "sat2":
+		return arg(1) * math.Sin(math.Atan2(arg(3), arg(2)))
+	case "sqrt":
+		v := arg(1)
+		if v <= 0 {
+			return 0
+		}
+		return math.Sqrt(v)
+	case "mod":
+		x, y, z := arg(1), arg(2), arg(3)
+		return math.Sqrt(x*x + y*y + z*z)
+	case "pin":
+		x, y, z := arg(1), arg(2), arg(3)
+		if y < x {
+			return x
+		}
+		if y > z {
+			return z
+		}
+		return y
+	default:
+		return evalDMLGeomArg(op, env)
+	}
+}
+
+// initDMLGeomEnv 构建ECMA-376内置几何变量求值环境
+// 入参: w 图形宽度, h 图形高度
+// 返回: map[string]float64 初始化后的内置几何变量映射表
+func initDMLGeomEnv(w, h float64) map[string]float64 {
+	ss := math.Min(w, h)
+	ls := math.Max(w, h)
+	return map[string]float64{
+		"w":     w,
+		"h":     h,
+		"l":     0,
+		"t":     0,
+		"r":     w,
+		"b":     h,
+		"hc":    w * 0.5,
+		"vc":    h * 0.5,
+		"wd2":   w / 2,
+		"wd4":   w / 4,
+		"wd5":   w / 5,
+		"wd6":   w / 6,
+		"wd8":   w / 8,
+		"wd10":  w / 10,
+		"wd12":  w / 12,
+		"wd32":  w / 32,
+		"hd2":   h / 2,
+		"hd3":   h / 3,
+		"hd4":   h / 4,
+		"hd5":   h / 5,
+		"hd6":   h / 6,
+		"hd8":   h / 8,
+		"hd10":  h / 10,
+		"hd12":  h / 12,
+		"ss":    ss,
+		"ls":    ls,
+		"ssd2":  ss / 2,
+		"ssd4":  ss / 4,
+		"ssd6":  ss / 6,
+		"ssd8":  ss / 8,
+		"ssd16": ss / 16,
+		"ssd32": ss / 32,
+		"cd2":   10800000,
+		"cd4":   5400000,
+		"cd8":   2700000,
+		"3cd4":  16200000,
+		"3cd8":  8100000,
+		"5cd8":  13500000,
+		"7cd8":  18900000,
+	}
+}
+
+// buildCustomGeometryParts 求值<a:custGeom>公式与路径命令并保留各子路径明暗填充与描边控制
+// 入参: geom 自定义几何定义, w 图形宽度, h 图形高度
+// 返回: []dmlGeomPathPart 求值生成的子路径片段切片
+func buildCustomGeometryParts(geom dmlCustomGeom, w, h float64) []dmlGeomPathPart {
+	env := initDMLGeomEnv(w, h)
+	for _, g := range geom.AvLst {
+		if g.Name != "" {
+			env[g.Name] = evalDMLGeomFormula(g.Formula, env)
+		}
+	}
+	for _, g := range geom.GdLst {
+		if g.Name != "" {
+			env[g.Name] = evalDMLGeomFormula(g.Formula, env)
+		}
+	}
+	const angScale = math.Pi / 10800000.0
+	parts := make([]dmlGeomPathPart, 0, len(geom.Paths))
+	for _, gp := range geom.Paths {
+		var b gfxgo.PathBuilder
+		sx, sy := 1.0, 1.0
+		if gp.W > 0 {
+			sx = w / gp.W
+		}
+		if gp.H > 0 {
+			sy = h / gp.H
+		}
+		var curX, curY float64
+		var startX, startY float64
+		for _, cmd := range gp.Cmds {
+			switch cmd.Kind {
+			case dmlCmdMoveTo:
+				curX = evalDMLGeomArg(cmd.Pts[0][0], env) * sx
+				curY = evalDMLGeomArg(cmd.Pts[0][1], env) * sy
+				startX, startY = curX, curY
+				b.MoveTo(gfxgo.Pt(curX, curY))
+			case dmlCmdLnTo:
+				curX = evalDMLGeomArg(cmd.Pts[0][0], env) * sx
+				curY = evalDMLGeomArg(cmd.Pts[0][1], env) * sy
+				b.LineTo(gfxgo.Pt(curX, curY))
+			case dmlCmdQuadBezTo:
+				cX := evalDMLGeomArg(cmd.Pts[0][0], env) * sx
+				cY := evalDMLGeomArg(cmd.Pts[0][1], env) * sy
+				curX = evalDMLGeomArg(cmd.Pts[1][0], env) * sx
+				curY = evalDMLGeomArg(cmd.Pts[1][1], env) * sy
+				b.QuadTo(gfxgo.Pt(cX, cY), gfxgo.Pt(curX, curY))
+			case dmlCmdCubicBezTo:
+				c1X := evalDMLGeomArg(cmd.Pts[0][0], env) * sx
+				c1Y := evalDMLGeomArg(cmd.Pts[0][1], env) * sy
+				c2X := evalDMLGeomArg(cmd.Pts[1][0], env) * sx
+				c2Y := evalDMLGeomArg(cmd.Pts[1][1], env) * sy
+				curX = evalDMLGeomArg(cmd.Pts[2][0], env) * sx
+				curY = evalDMLGeomArg(cmd.Pts[2][1], env) * sy
+				b.CubicTo(gfxgo.Pt(c1X, c1Y), gfxgo.Pt(c2X, c2Y), gfxgo.Pt(curX, curY))
+			case dmlCmdArcTo:
+				rx := math.Abs(evalDMLGeomArg(cmd.WR, env)) * sx
+				ry := math.Abs(evalDMLGeomArg(cmd.HR, env)) * sy
+				stRad := evalDMLGeomArg(cmd.StAng, env) * angScale
+				swRad := evalDMLGeomArg(cmd.SwAng, env) * angScale
+				if rx > 0 && ry > 0 && math.Abs(swRad) > 1e-9 {
+					cx := curX - rx*math.Cos(stRad)
+					cy := curY - ry*math.Sin(stRad)
+					addEllipseArcRad(&b, cx, cy, rx, ry, stRad, swRad, false)
+					endRad := stRad + swRad
+					curX = cx + rx*math.Cos(endRad)
+					curY = cy + ry*math.Sin(endRad)
+				}
+			case dmlCmdClose:
+				b.Close()
+				curX, curY = startX, startY
+			}
+		}
+		if p := b.Build(); !p.Empty() {
+			fillMode := gp.Fill
+			if fillMode == "" {
+				fillMode = "norm"
+			}
+			parts = append(parts, dmlGeomPathPart{
+				Path:     p,
+				FillMode: fillMode,
+				Stroke:   gp.Stroke,
+			})
+		}
+	}
+	return parts
+}
+
+// buildCustomGeometry 求值<a:custGeom>公式与路径命令并构建合并gfxgo.Path
+// 入参: geom 自定义几何定义, w 图形宽度, h 图形高度
+// 返回: gfxgo.Path 合并后的自定义几何路径
+func buildCustomGeometry(geom dmlCustomGeom, w, h float64) gfxgo.Path {
+	return mergeGeomPartsPath(buildCustomGeometryParts(geom, w, h))
+}
+
+// arrowEndScale 将ECMA-376箭头宽高档位sm/med/lg映射为线宽倍率
+// 入参: size 箭头尺寸档位（sm、med或lg）
+// 返回: float64 对应的线宽倍率
+func arrowEndScale(size string) float64 {
+	switch size {
+	case "sm":
+		return 2.0
+	case "lg":
+		return 5.0
+	default:
+		return 3.0
+	}
+}
+
+// arrowShortenLength 计算主线端点需要回缩的距离以防止粗线端点穿出箭头尖端
+// 入参: end 线条端点箭头规格, strokeW 主线描边宽度pt
+// 返回: float64 端点回缩长度pt
+func arrowShortenLength(end dmlLineEnd, strokeW float64) float64 {
+	if !isArrowLineEnd(end) {
+		return 0
+	}
+	sw := math.Max(strokeW, 1.0)
+	l := sw * arrowEndScale(end.Length)
+	switch end.Type {
+	case "triangle":
+		return l * 0.85
+	case "stealth":
+		return l * 0.62
+	case "arrow", "open":
+		return sw * 0.75
+	case "diamond":
+		return l * 0.45
+	case "oval":
+		return 0
+	default:
+		return l * 0.75
+	}
+}
+
+// trimOpenPathEnds 对开放路径首尾端点按指定弧长进行修剪回缩
+// 入参: p 原始开放路径, headTrim 起点回缩长度, tailTrim 终点回缩长度
+// 返回: gfxgo.Path 修剪回缩后的路径
+func trimOpenPathEnds(p gfxgo.Path, headTrim, tailTrim float64) gfxgo.Path {
+	if p.Empty() || (headTrim <= 0 && tailTrim <= 0) {
+		return p
+	}
+	flat := p.Flatten(0.25)
+	var pts []gfxgo.Point
+	hasClose := false
+	subCount := 0
+	for seg := range flat.Segments() {
+		switch seg.Verb {
+		case gfxgo.VerbMove:
+			subCount++
+			if subCount > 1 {
+				return p
+			}
+			pts = append(pts, seg.P0)
+		case gfxgo.VerbLine:
+			pts = append(pts, seg.P0)
+		case gfxgo.VerbClose:
+			hasClose = true
+		}
+	}
+	if hasClose || len(pts) < 2 {
+		return p
+	}
+	totalLen := 0.0
+	for i := 1; i < len(pts); i++ {
+		totalLen += pts[i-1].Dist(pts[i])
+	}
+	if totalLen <= headTrim+tailTrim+0.5 {
+		return p
+	}
+	trimStart := func(in []gfxgo.Point, d float64) []gfxgo.Point {
+		if d <= 0 || len(in) < 2 {
+			return in
+		}
+		rem := d
+		for i := 1; i < len(in); i++ {
+			segLen := in[i-1].Dist(in[i])
+			if segLen <= 1e-9 {
+				continue
+			}
+			if rem < segLen {
+				t := rem / segLen
+				np := gfxgo.Pt(in[i-1].X+(in[i].X-in[i-1].X)*t, in[i-1].Y+(in[i].Y-in[i-1].Y)*t)
+				out := make([]gfxgo.Point, 0, len(in)-i+1)
+				out = append(out, np)
+				out = append(out, in[i:]...)
+				return out
+			}
+			rem -= segLen
+		}
+		return in
+	}
+	pts = trimStart(pts, headTrim)
+	for i, j := 0, len(pts)-1; i < j; i, j = i+1, j-1 {
+		pts[i], pts[j] = pts[j], pts[i]
+	}
+	pts = trimStart(pts, tailTrim)
+	for i, j := 0, len(pts)-1; i < j; i, j = i+1, j-1 {
+		pts[i], pts[j] = pts[j], pts[i]
+	}
+	if len(pts) < 2 {
+		return p
+	}
+	var b gfxgo.PathBuilder
+	b.MoveTo(pts[0])
+	for i := 1; i < len(pts); i++ {
+		b.LineTo(pts[i])
+	}
+	return b.Build()
+}
+
+// buildLineArrowHeadEx 按完整端点规格（类型与w/len 9种尺寸组合）生成箭头路径并标识是否采用真折线描边
+// 入参: tip 箭头尖端坐标, dir 朝外切向方向向量, end 线条端点规格, strokeW 主线描边宽度pt
+// 返回: gfxgo.Path 箭头矢量路径, bool 是否仅以开放折线描边绘制
+func buildLineArrowHeadEx(tip, dir gfxgo.Point, end dmlLineEnd, strokeW float64) (gfxgo.Path, bool) {
+	if !isArrowLineEnd(end) {
+		return gfxgo.Path{}, false
+	}
+	u := dir.Norm()
+	if u.LenSq() <= 1e-12 {
+		return gfxgo.Path{}, false
+	}
+	n := gfxgo.Pt(-u.Y, u.X)
+	sw := math.Max(strokeW, 1.0)
+	l := sw * arrowEndScale(end.Length)
+	hw := sw * arrowEndScale(end.Width) * 0.5
+	var b gfxgo.PathBuilder
+	switch end.Type {
+	case "triangle":
+		base := tip.Sub(u.Scale(l))
+		b.MoveTo(tip)
+		b.LineTo(base.Add(n.Scale(hw)))
+		b.LineTo(base.Sub(n.Scale(hw)))
+		b.Close()
+		return b.Build(), false
+	case "stealth":
+		back := tip.Sub(u.Scale(l))
+		notch := tip.Sub(u.Scale(l * 0.65))
+		b.MoveTo(tip)
+		b.LineTo(back.Add(n.Scale(hw)))
+		b.LineTo(notch)
+		b.LineTo(back.Sub(n.Scale(hw)))
+		b.Close()
+		return b.Build(), false
+	case "diamond":
+		hl := l * 0.5
+		mid := tip
+		front := tip.Add(u.Scale(hl))
+		tail := tip.Sub(u.Scale(hl))
+		b.MoveTo(front)
+		b.LineTo(mid.Add(n.Scale(hw)))
+		b.LineTo(tail)
+		b.LineTo(mid.Sub(n.Scale(hw)))
+		b.Close()
+		return b.Build(), false
+	case "oval":
+		var ell gfxgo.PathBuilder
+		ell.AddEllipse(gfxgo.Pt(0, 0), l*0.5, hw)
+		ang := math.Atan2(u.Y, u.X)
+		m := gfxgo.Translate(tip.X, tip.Y).Mul(gfxgo.Rotate(ang))
+		return ell.Build().Transform(m), false
+	case "arrow", "open":
+		back := tip.Sub(u.Scale(l))
+		b.MoveTo(back.Add(n.Scale(hw)))
+		b.LineTo(tip)
+		b.LineTo(back.Sub(n.Scale(hw)))
+		return b.Build(), true
+	default:
+		base := tip.Sub(u.Scale(l))
+		b.MoveTo(tip)
+		b.LineTo(base.Add(n.Scale(hw)))
+		b.LineTo(base.Sub(n.Scale(hw)))
+		b.Close()
+		return b.Build(), false
+	}
+}
+
+// gdiColorRef 从Windows COLORREF低三字节构造不透明gfxgo.Color
+// 入参: v 32位Windows COLORREF颜色值
+// 返回: gfxgo.Color 不透明颜色值
+func gdiColorRef(v uint32) gfxgo.Color {
+	return rgb8Color(uint8(v&0xFF), uint8((v>>8)&0xFF), uint8((v>>16)&0xFF))
+}
+
+// gdiPenDashes 根据Windows画笔样式返回基础虚线模式
+// 入参: style GDI画笔样式标志位, width 画笔宽度
+// 返回: []float64 虚线交替段长度切片，实线返回nil
+func gdiPenDashes(style uint32, width float64) []float64 {
+	sw := math.Max(width, 1.0)
+	switch style & emfPenStyleMask {
+	case 1:
+		return []float64{4 * sw, 3 * sw}
+	case 2:
+		return []float64{sw, 2 * sw}
+	case 3:
+		return []float64{4 * sw, 2 * sw, sw, 2 * sw}
+	case 4:
+		return []float64{4 * sw, 2 * sw, sw, 2 * sw, sw, 2 * sw}
+	}
+	return nil
+}
+
+// gdiDefaultDC 创建初始默认GDI设备状态(DC)
+// 返回: gdiDCState 默认GDI设备状态
+func gdiDefaultDC() gdiDCState {
+	return gdiDCState{
+		world:        gfxgo.Identity(),
+		polyFillMode: gfxgo.FillEvenOdd,
+		pen:          gdiPen{Color: gfxgo.Black, Width: 1, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound},
+		brush:        gdiBrush{Color: gfxgo.White},
+	}
+}
+
+// gdiStockObject 返回EMF预置库存画笔或画刷对象
+// 入参: idx 库存对象编号
+// 返回: gdiObject 对应的GDI对象, bool 是否为已知库存对象
+func gdiStockObject(idx uint32) (gdiObject, bool) {
+	switch idx {
+	case 0:
+		return gdiObject{IsBrush: true, Brush: gdiBrush{Color: gfxgo.White}}, true
+	case 1:
+		return gdiObject{IsBrush: true, Brush: gdiBrush{Color: rgb8Color(192, 192, 192)}}, true
+	case 2:
+		return gdiObject{IsBrush: true, Brush: gdiBrush{Color: rgb8Color(128, 128, 128)}}, true
+	case 3:
+		return gdiObject{IsBrush: true, Brush: gdiBrush{Color: rgb8Color(64, 64, 64)}}, true
+	case 4:
+		return gdiObject{IsBrush: true, Brush: gdiBrush{Color: gfxgo.Black}}, true
+	case 5:
+		return gdiObject{IsBrush: true, Brush: gdiBrush{Null: true}}, true
+	case 6:
+		return gdiObject{IsPen: true, Pen: gdiPen{Color: gfxgo.White, Width: 1}}, true
+	case 7:
+		return gdiObject{IsPen: true, Pen: gdiPen{Color: gfxgo.Black, Width: 1}}, true
+	case 8:
+		return gdiObject{IsPen: true, Pen: gdiPen{Null: true}}, true
+	}
+	return gdiObject{}, false
+}
+
+// parseEMFWmfToPaths 解析EMF或WMF二进制矢量图元文件并缩放至目标尺寸输出矢量指令集
+// 入参: data EMF或WMF原始字节, targetW 目标宽度pt, targetH 目标高度pt
+// 返回: []dmlVectorOp 矢量绘制指令切片, bool 是否识别并解析成功
+func parseEMFWmfToPaths(data []byte, targetW, targetH float64) ([]dmlVectorOp, bool) {
+	if len(data) >= 88 && binary.LittleEndian.Uint32(data[0:4]) == emrHeader && binary.LittleEndian.Uint32(data[40:44]) == emfSignature {
+		return parseEMFToPaths(data, targetW, targetH)
+	}
+	if len(data) >= 22 && binary.LittleEndian.Uint32(data[0:4]) == wmfAldusMagic {
+		return parseWMFToPaths(data, targetW, targetH)
+	}
+	if len(data) >= 18 {
+		ft := binary.LittleEndian.Uint16(data[0:2])
+		hs := binary.LittleEndian.Uint16(data[2:4])
+		ver := binary.LittleEndian.Uint16(data[4:6])
+		if (ft == 1 || ft == 2) && hs == 9 && (ver == 0x0300 || ver == 0x0100) {
+			return parseWMFToPaths(data, targetW, targetH)
+		}
+	}
+	return nil, false
+}
+
+// parseEMFToPaths 解析增强型图元文件EMF记录流为矢量绘制指令
+// 入参: data EMF原始字节, targetW 目标宽度pt, targetH 目标高度pt
+// 返回: []dmlVectorOp 归一化后的矢量绘制指令切片, bool 是否存在有效图元
+func parseEMFToPaths(data []byte, targetW, targetH float64) ([]dmlVectorOp, bool) {
+	bLeft := float64(int32(binary.LittleEndian.Uint32(data[8:12])))
+	bTop := float64(int32(binary.LittleEndian.Uint32(data[12:16])))
+	bRight := float64(int32(binary.LittleEndian.Uint32(data[16:20])))
+	bBottom := float64(int32(binary.LittleEndian.Uint32(data[20:24])))
+	dc := gdiDefaultDC()
+	var dcStack []gdiDCState
+	objects := make(map[uint32]gdiObject)
+	var ops []dmlVectorOp
+	var pathBuilder gfxgo.PathBuilder
+	inPath := false
+	pathHasPt := false
+	emitShape := func(p gfxgo.Path, doFill, doStroke bool) {
+		if p.Empty() {
+			return
+		}
+		op := dmlVectorOp{
+			Path:        p,
+			HasFill:     doFill && !dc.brush.Null,
+			FillColor:   dc.brush.Color,
+			FillRule:    dc.polyFillMode,
+			HasStroke:   doStroke && !dc.pen.Null,
+			StrokeColor: dc.pen.Color,
+			StrokeWidth: math.Max(dc.pen.Width, 1.0),
+			StrokeCap:   dc.pen.Cap,
+			StrokeJoin:  dc.pen.Join,
+			Dashes:      dc.pen.Dashes,
+		}
+		if op.HasFill || op.HasStroke {
+			ops = append(ops, op)
+		}
+	}
+	readEMFPoints32 := func(rec []byte, off, count int) []gfxgo.Point {
+		if count <= 0 || off+count*8 > len(rec) {
+			return nil
+		}
+		pts := make([]gfxgo.Point, count)
+		for i := 0; i < count; i++ {
+			x := float64(int32(binary.LittleEndian.Uint32(rec[off+i*8 : off+i*8+4])))
+			y := float64(int32(binary.LittleEndian.Uint32(rec[off+i*8+4 : off+i*8+8])))
+			pts[i] = dc.mapPoint(x, y)
+		}
+		return pts
+	}
+	readEMFPoints16 := func(rec []byte, off, count int) []gfxgo.Point {
+		if count <= 0 || off+count*4 > len(rec) {
+			return nil
+		}
+		pts := make([]gfxgo.Point, count)
+		for i := 0; i < count; i++ {
+			x := float64(int16(binary.LittleEndian.Uint16(rec[off+i*4 : off+i*4+2])))
+			y := float64(int16(binary.LittleEndian.Uint16(rec[off+i*4+2 : off+i*4+4])))
+			pts[i] = dc.mapPoint(x, y)
+		}
+		return pts
+	}
+	pos := 0
+	for pos+8 <= len(data) {
+		recType := binary.LittleEndian.Uint32(data[pos : pos+4])
+		recSize := int(binary.LittleEndian.Uint32(data[pos+4 : pos+8]))
+		if recSize < 8 || pos+recSize > len(data) {
+			break
+		}
+		rec := data[pos : pos+recSize]
+		pos += recSize
+		switch recType {
+		case emrEOF:
+			pos = len(data)
+		case emrSetWindowExtEx:
+			if len(rec) >= 16 {
+				dc.winExtX = float64(int32(binary.LittleEndian.Uint32(rec[8:12])))
+				dc.winExtY = float64(int32(binary.LittleEndian.Uint32(rec[12:16])))
+				dc.hasWinExt = dc.winExtX != 0 && dc.winExtY != 0
+			}
+		case emrSetWindowOrgEx:
+			if len(rec) >= 16 {
+				dc.winOrgX = float64(int32(binary.LittleEndian.Uint32(rec[8:12])))
+				dc.winOrgY = float64(int32(binary.LittleEndian.Uint32(rec[12:16])))
+			}
+		case emrSetViewportExtEx:
+			if len(rec) >= 16 {
+				dc.vpExtX = float64(int32(binary.LittleEndian.Uint32(rec[8:12])))
+				dc.vpExtY = float64(int32(binary.LittleEndian.Uint32(rec[12:16])))
+				dc.hasVpExt = dc.vpExtX != 0 && dc.vpExtY != 0
+			}
+		case emrSetViewportOrgEx:
+			if len(rec) >= 16 {
+				dc.vpOrgX = float64(int32(binary.LittleEndian.Uint32(rec[8:12])))
+				dc.vpOrgY = float64(int32(binary.LittleEndian.Uint32(rec[12:16])))
+			}
+		case emrSetWorldTransform:
+			if len(rec) >= 32 {
+				dc.world = readEMFXForm(rec[8:32])
+			}
+		case emrModifyWorldTransform:
+			if len(rec) >= 36 {
+				m := readEMFXForm(rec[8:32])
+				switch binary.LittleEndian.Uint32(rec[32:36]) {
+				case emfMwtIdentity:
+					dc.world = gfxgo.Identity()
+				case emfMwtLeftMultiply:
+					dc.world = dc.world.Mul(m)
+				case emfMwtRightMultiply:
+					dc.world = m.Mul(dc.world)
+				}
+			}
+		case emrSetPolyFillMode:
+			if len(rec) >= 12 {
+				if binary.LittleEndian.Uint32(rec[8:12]) == 2 {
+					dc.polyFillMode = gfxgo.FillNonZero
+				} else {
+					dc.polyFillMode = gfxgo.FillEvenOdd
+				}
+			}
+		case emrSaveDC:
+			dcStack = append(dcStack, dc)
+		case emrRestoreDC:
+			if len(rec) >= 12 && len(dcStack) > 0 {
+				rel := int(int32(binary.LittleEndian.Uint32(rec[8:12])))
+				idx := len(dcStack) - 1
+				if rel < 0 {
+					idx = len(dcStack) + rel
+				} else if rel > 0 {
+					idx = rel - 1
+				}
+				if idx >= 0 && idx < len(dcStack) {
+					dc = dcStack[idx]
+					dcStack = dcStack[:idx]
+				}
+			}
+		case emrCreatePen:
+			if len(rec) >= 28 {
+				ih := binary.LittleEndian.Uint32(rec[8:12])
+				style := binary.LittleEndian.Uint32(rec[12:16])
+				pw := math.Abs(float64(int32(binary.LittleEndian.Uint32(rec[16:20]))))
+				col := gdiColorRef(binary.LittleEndian.Uint32(rec[24:28]))
+				objects[ih] = gdiObject{
+					IsPen: true,
+					Pen: gdiPen{
+						Null:   (style & emfPenStyleMask) == emfPenNull,
+						Color:  col,
+						Width:  math.Max(pw, 1.0),
+						Cap:    gfxgo.CapRound,
+						Join:   gfxgo.JoinRound,
+						Dashes: gdiPenDashes(style, pw),
+					},
+				}
+			}
+		case emrExtCreatePen:
+			if len(rec) >= 44 {
+				ih := binary.LittleEndian.Uint32(rec[8:12])
+				style := binary.LittleEndian.Uint32(rec[28:32])
+				pw := float64(binary.LittleEndian.Uint32(rec[32:36]))
+				col := gdiColorRef(binary.LittleEndian.Uint32(rec[40:44]))
+				penCap := gfxgo.CapRound
+				switch style & 0x00000F00 {
+				case 0x00000100:
+					penCap = gfxgo.CapSquare
+				case 0x00000200:
+					penCap = gfxgo.CapButt
+				}
+				penJoin := gfxgo.JoinRound
+				switch style & 0x0000F000 {
+				case 0x00001000:
+					penJoin = gfxgo.JoinBevel
+				case 0x00002000:
+					penJoin = gfxgo.JoinMiter
+				}
+				objects[ih] = gdiObject{
+					IsPen: true,
+					Pen: gdiPen{
+						Null:   (style & emfPenStyleMask) == emfPenNull,
+						Color:  col,
+						Width:  math.Max(pw, 1.0),
+						Cap:    penCap,
+						Join:   penJoin,
+						Dashes: gdiPenDashes(style, pw),
+					},
+				}
+			}
+		case emrCreateBrushIndirect:
+			if len(rec) >= 24 {
+				ih := binary.LittleEndian.Uint32(rec[8:12])
+				style := binary.LittleEndian.Uint32(rec[12:16])
+				col := gdiColorRef(binary.LittleEndian.Uint32(rec[16:20]))
+				objects[ih] = gdiObject{
+					IsBrush: true,
+					Brush: gdiBrush{
+						Null:  style == emfBrushNull,
+						Color: col,
+					},
+				}
+			}
+		case emrSelectObject:
+			if len(rec) >= 12 {
+				ih := binary.LittleEndian.Uint32(rec[8:12])
+				var obj gdiObject
+				var ok bool
+				if (ih & emfStockMask) != 0 {
+					obj, ok = gdiStockObject(ih & ^emfStockMask)
+				} else {
+					obj, ok = objects[ih]
+				}
+				if ok {
+					if obj.IsPen {
+						dc.pen = obj.Pen
+					} else if obj.IsBrush {
+						dc.brush = obj.Brush
+					}
+				}
+			}
+		case emrDeleteObject:
+			if len(rec) >= 12 {
+				delete(objects, binary.LittleEndian.Uint32(rec[8:12]))
+			}
+		case emrBeginPath:
+			pathBuilder.Reset()
+			inPath = true
+			pathHasPt = false
+		case emrEndPath:
+			inPath = false
+		case emrCloseFigure:
+			if inPath {
+				pathBuilder.Close()
+			}
+		case emrFillPath:
+			emitShape(pathBuilder.BuildAndReset(), true, false)
+			pathHasPt = false
+		case emrStrokePath:
+			emitShape(pathBuilder.BuildAndReset(), false, true)
+			pathHasPt = false
+		case emrStrokeAndFillPath:
+			emitShape(pathBuilder.BuildAndReset(), true, true)
+			pathHasPt = false
+		case emrMoveToEx:
+			if len(rec) >= 16 {
+				dc.curX = float64(int32(binary.LittleEndian.Uint32(rec[8:12])))
+				dc.curY = float64(int32(binary.LittleEndian.Uint32(rec[12:16])))
+				if inPath {
+					pathBuilder.MoveTo(dc.mapPoint(dc.curX, dc.curY))
+					pathHasPt = true
+				}
+			}
+		case emrLineTo:
+			if len(rec) >= 16 {
+				nx := float64(int32(binary.LittleEndian.Uint32(rec[8:12])))
+				ny := float64(int32(binary.LittleEndian.Uint32(rec[12:16])))
+				p0 := dc.mapPoint(dc.curX, dc.curY)
+				p1 := dc.mapPoint(nx, ny)
+				dc.curX, dc.curY = nx, ny
+				if inPath {
+					if !pathHasPt {
+						pathBuilder.MoveTo(p0)
+						pathHasPt = true
+					}
+					pathBuilder.LineTo(p1)
+				} else {
+					var pb gfxgo.PathBuilder
+					pb.MoveTo(p0)
+					pb.LineTo(p1)
+					emitShape(pb.Build(), false, true)
+				}
+			}
+		case emrRectangle:
+			if len(rec) >= 24 {
+				p0 := dc.mapPoint(float64(int32(binary.LittleEndian.Uint32(rec[8:12]))), float64(int32(binary.LittleEndian.Uint32(rec[12:16]))))
+				p1 := dc.mapPoint(float64(int32(binary.LittleEndian.Uint32(rec[16:20]))), float64(int32(binary.LittleEndian.Uint32(rec[20:24]))))
+				r := gfxgo.RectXYWH(p0.X, p0.Y, p1.X-p0.X, p1.Y-p0.Y)
+				if inPath {
+					pathBuilder.AddRect(r)
+				} else {
+					var pb gfxgo.PathBuilder
+					pb.AddRect(r)
+					emitShape(pb.Build(), true, true)
+				}
+			}
+		case emrEllipse:
+			if len(rec) >= 24 {
+				p0 := dc.mapPoint(float64(int32(binary.LittleEndian.Uint32(rec[8:12]))), float64(int32(binary.LittleEndian.Uint32(rec[12:16]))))
+				p1 := dc.mapPoint(float64(int32(binary.LittleEndian.Uint32(rec[16:20]))), float64(int32(binary.LittleEndian.Uint32(rec[20:24]))))
+				r := gfxgo.RectXYWH(p0.X, p0.Y, p1.X-p0.X, p1.Y-p0.Y)
+				if inPath {
+					pathBuilder.AddEllipse(r.Center(), r.Width()*0.5, r.Height()*0.5)
+				} else {
+					var pb gfxgo.PathBuilder
+					pb.AddEllipse(r.Center(), r.Width()*0.5, r.Height()*0.5)
+					emitShape(pb.Build(), true, true)
+				}
+			}
+		case emrRoundRect:
+			if len(rec) >= 32 {
+				p0 := dc.mapPoint(float64(int32(binary.LittleEndian.Uint32(rec[8:12]))), float64(int32(binary.LittleEndian.Uint32(rec[12:16]))))
+				p1 := dc.mapPoint(float64(int32(binary.LittleEndian.Uint32(rec[16:20]))), float64(int32(binary.LittleEndian.Uint32(rec[20:24]))))
+				cw := math.Abs(float64(int32(binary.LittleEndian.Uint32(rec[24:28]))))
+				ch := math.Abs(float64(int32(binary.LittleEndian.Uint32(rec[28:32]))))
+				r := gfxgo.RectXYWH(p0.X, p0.Y, p1.X-p0.X, p1.Y-p0.Y)
+				sx, sy := dc.scaleFactors()
+				rx, ry := cw*sx*0.5, ch*sy*0.5
+				if inPath {
+					pathBuilder.AddRoundRect(r, rx, ry)
+				} else {
+					var pb gfxgo.PathBuilder
+					pb.AddRoundRect(r, rx, ry)
+					emitShape(pb.Build(), true, true)
+				}
+			}
+		case emrPolygon, emrPolygon16:
+			if len(rec) >= 28 {
+				cnt := int(binary.LittleEndian.Uint32(rec[24:28]))
+				var pts []gfxgo.Point
+				if recType == emrPolygon {
+					pts = readEMFPoints32(rec, 28, cnt)
+				} else {
+					pts = readEMFPoints16(rec, 28, cnt)
+				}
+				if len(pts) >= 2 {
+					if inPath {
+						appendPolygonToBuilder(&pathBuilder, pts, true)
+					} else {
+						var pb gfxgo.PathBuilder
+						appendPolygonToBuilder(&pb, pts, true)
+						emitShape(pb.Build(), true, true)
+					}
+				}
+			}
+		case emrPolyline, emrPolyline16:
+			if len(rec) >= 28 {
+				cnt := int(binary.LittleEndian.Uint32(rec[24:28]))
+				var pts []gfxgo.Point
+				if recType == emrPolyline {
+					pts = readEMFPoints32(rec, 28, cnt)
+				} else {
+					pts = readEMFPoints16(rec, 28, cnt)
+				}
+				if len(pts) >= 2 {
+					if inPath {
+						appendPolygonToBuilder(&pathBuilder, pts, false)
+					} else {
+						var pb gfxgo.PathBuilder
+						appendPolygonToBuilder(&pb, pts, false)
+						emitShape(pb.Build(), false, true)
+					}
+				}
+			}
+		case emrPolylineTo, emrPolylineTo16:
+			if len(rec) >= 28 {
+				cnt := int(binary.LittleEndian.Uint32(rec[24:28]))
+				var pts []gfxgo.Point
+				if recType == emrPolylineTo {
+					pts = readEMFPoints32(rec, 28, cnt)
+				} else {
+					pts = readEMFPoints16(rec, 28, cnt)
+				}
+				if len(pts) >= 1 {
+					if inPath {
+						if !pathHasPt {
+							pathBuilder.MoveTo(dc.mapPoint(dc.curX, dc.curY))
+							pathHasPt = true
+						}
+						for _, pt := range pts {
+							pathBuilder.LineTo(pt)
+						}
+					} else {
+						var pb gfxgo.PathBuilder
+						pb.MoveTo(dc.mapPoint(dc.curX, dc.curY))
+						for _, pt := range pts {
+							pb.LineTo(pt)
+						}
+						emitShape(pb.Build(), false, true)
+					}
+					if recType == emrPolylineTo && 28+cnt*8 <= len(rec) {
+						last := 28 + (cnt-1)*8
+						dc.curX = float64(int32(binary.LittleEndian.Uint32(rec[last : last+4])))
+						dc.curY = float64(int32(binary.LittleEndian.Uint32(rec[last+4 : last+8])))
+					} else if recType == emrPolylineTo16 && 28+cnt*4 <= len(rec) {
+						last := 28 + (cnt-1)*4
+						dc.curX = float64(int16(binary.LittleEndian.Uint16(rec[last : last+2])))
+						dc.curY = float64(int16(binary.LittleEndian.Uint16(rec[last+2 : last+4])))
+					}
+				}
+			}
+		case emrPolyBezier, emrPolyBezier16:
+			if len(rec) >= 28 {
+				cnt := int(binary.LittleEndian.Uint32(rec[24:28]))
+				var pts []gfxgo.Point
+				if recType == emrPolyBezier {
+					pts = readEMFPoints32(rec, 28, cnt)
+				} else {
+					pts = readEMFPoints16(rec, 28, cnt)
+				}
+				if len(pts) >= 4 {
+					if inPath {
+						appendPolyBezierToBuilder(&pathBuilder, pts, true)
+					} else {
+						var pb gfxgo.PathBuilder
+						appendPolyBezierToBuilder(&pb, pts, true)
+						emitShape(pb.Build(), false, true)
+					}
+				}
+			}
+		case emrPolyBezierTo, emrPolyBezierTo16:
+			if len(rec) >= 28 {
+				cnt := int(binary.LittleEndian.Uint32(rec[24:28]))
+				var pts []gfxgo.Point
+				if recType == emrPolyBezierTo {
+					pts = readEMFPoints32(rec, 28, cnt)
+				} else {
+					pts = readEMFPoints16(rec, 28, cnt)
+				}
+				if len(pts) >= 3 {
+					if inPath {
+						if !pathHasPt {
+							pathBuilder.MoveTo(dc.mapPoint(dc.curX, dc.curY))
+							pathHasPt = true
+						}
+						appendPolyBezierToBuilder(&pathBuilder, pts, false)
+					} else {
+						var pb gfxgo.PathBuilder
+						pb.MoveTo(dc.mapPoint(dc.curX, dc.curY))
+						appendPolyBezierToBuilder(&pb, pts, false)
+						emitShape(pb.Build(), false, true)
+					}
+					if recType == emrPolyBezierTo && 28+cnt*8 <= len(rec) {
+						last := 28 + (cnt-1)*8
+						dc.curX = float64(int32(binary.LittleEndian.Uint32(rec[last : last+4])))
+						dc.curY = float64(int32(binary.LittleEndian.Uint32(rec[last+4 : last+8])))
+					} else if recType == emrPolyBezierTo16 && 28+cnt*4 <= len(rec) {
+						last := 28 + (cnt-1)*4
+						dc.curX = float64(int16(binary.LittleEndian.Uint16(rec[last : last+2])))
+						dc.curY = float64(int16(binary.LittleEndian.Uint16(rec[last+2 : last+4])))
+					}
+				}
+			}
+		case emrPolyPolygon, emrPolyPolygon16, emrPolyPolyline, emrPolyPolyline16:
+			if len(rec) >= 32 {
+				nPolys := int(binary.LittleEndian.Uint32(rec[24:28]))
+				totalPts := int(binary.LittleEndian.Uint32(rec[28:32]))
+				ptOff := 32 + nPolys*4
+				if nPolys > 0 && ptOff <= len(rec) {
+					var allPts []gfxgo.Point
+					is16 := recType == emrPolyPolygon16 || recType == emrPolyPolyline16
+					isClosed := recType == emrPolyPolygon || recType == emrPolyPolygon16
+					if is16 {
+						allPts = readEMFPoints16(rec, ptOff, totalPts)
+					} else {
+						allPts = readEMFPoints32(rec, ptOff, totalPts)
+					}
+					if len(allPts) > 0 {
+						var pb gfxgo.PathBuilder
+						target := &pb
+						if inPath {
+							target = &pathBuilder
+						}
+						idx := 0
+						for i := 0; i < nPolys && idx < len(allPts); i++ {
+							c := int(binary.LittleEndian.Uint32(rec[32+i*4 : 36+i*4]))
+							if c > 0 && idx+c <= len(allPts) {
+								appendPolygonToBuilder(target, allPts[idx:idx+c], isClosed)
+							}
+							idx += c
+						}
+						if !inPath {
+							emitShape(pb.Build(), isClosed, true)
+						}
+					}
+				}
+			}
+		}
+	}
+	if len(ops) == 0 {
+		return nil, false
+	}
+	bounds := gfxgo.RectXYWH(bLeft, bTop, bRight-bLeft, bBottom-bTop)
+	return normalizeVectorOps(ops, bounds, targetW, targetH), true
+}
+
+// parseWMFToPaths 解析标准及Aldus可放置WMF图元文件为矢量绘制指令
+// 入参: data WMF原始字节, targetW 目标宽度pt, targetH 目标高度pt
+// 返回: []dmlVectorOp 归一化后的矢量绘制指令切片, bool 是否存在有效图元
+func parseWMFToPaths(data []byte, targetW, targetH float64) ([]dmlVectorOp, bool) {
+	pos := 0
+	var headerBounds gfxgo.Rect
+	if len(data) >= 22 && binary.LittleEndian.Uint32(data[0:4]) == wmfAldusMagic {
+		left := float64(int16(binary.LittleEndian.Uint16(data[6:8])))
+		top := float64(int16(binary.LittleEndian.Uint16(data[8:10])))
+		right := float64(int16(binary.LittleEndian.Uint16(data[10:12])))
+		bottom := float64(int16(binary.LittleEndian.Uint16(data[12:14])))
+		headerBounds = gfxgo.RectXYWH(left, top, right-left, bottom-top)
+		pos = 22
+	}
+	if pos+18 > len(data) {
+		return nil, false
+	}
+	hdrWords := int(binary.LittleEndian.Uint16(data[pos+2 : pos+4]))
+	pos += hdrWords * 2
+	dc := gdiDefaultDC()
+	var dcStack []gdiDCState
+	var objects []gdiObject
+	var occupied []bool
+	allocObj := func(obj gdiObject) {
+		for i := range occupied {
+			if !occupied[i] {
+				occupied[i] = true
+				objects[i] = obj
+				return
+			}
+		}
+		objects = append(objects, obj)
+		occupied = append(occupied, true)
+	}
+	var ops []dmlVectorOp
+	emitShape := func(p gfxgo.Path, doFill, doStroke bool) {
+		if p.Empty() {
+			return
+		}
+		op := dmlVectorOp{
+			Path:        p,
+			HasFill:     doFill && !dc.brush.Null,
+			FillColor:   dc.brush.Color,
+			FillRule:    dc.polyFillMode,
+			HasStroke:   doStroke && !dc.pen.Null,
+			StrokeColor: dc.pen.Color,
+			StrokeWidth: math.Max(dc.pen.Width, 1.0),
+			StrokeCap:   dc.pen.Cap,
+			StrokeJoin:  dc.pen.Join,
+			Dashes:      dc.pen.Dashes,
+		}
+		if op.HasFill || op.HasStroke {
+			ops = append(ops, op)
+		}
+	}
+	for pos+6 <= len(data) {
+		rdWords := int(binary.LittleEndian.Uint32(data[pos : pos+4]))
+		fn := binary.LittleEndian.Uint16(data[pos+4 : pos+6])
+		recSize := rdWords * 2
+		if recSize < 6 || pos+recSize > len(data) {
+			break
+		}
+		rec := data[pos : pos+recSize]
+		pos += recSize
+		if fn == wmrEOF {
+			break
+		}
+		switch fn {
+		case wmrSetWindowOrg:
+			if len(rec) >= 10 {
+				dc.winOrgY = float64(int16(binary.LittleEndian.Uint16(rec[6:8])))
+				dc.winOrgX = float64(int16(binary.LittleEndian.Uint16(rec[8:10])))
+			}
+		case wmrSetWindowExt:
+			if len(rec) >= 10 {
+				dc.winExtY = float64(int16(binary.LittleEndian.Uint16(rec[6:8])))
+				dc.winExtX = float64(int16(binary.LittleEndian.Uint16(rec[8:10])))
+				dc.hasWinExt = dc.winExtX != 0 && dc.winExtY != 0
+			}
+		case wmrSetPolyFillMode:
+			if len(rec) >= 8 {
+				if binary.LittleEndian.Uint16(rec[6:8]) == 2 {
+					dc.polyFillMode = gfxgo.FillNonZero
+				} else {
+					dc.polyFillMode = gfxgo.FillEvenOdd
+				}
+			}
+		case wmrSaveDC:
+			dcStack = append(dcStack, dc)
+		case wmrRestoreDC:
+			if len(dcStack) > 0 {
+				dc = dcStack[len(dcStack)-1]
+				dcStack = dcStack[:len(dcStack)-1]
+			}
+		case wmrCreatePenIndirect:
+			if len(rec) >= 16 {
+				style := uint32(binary.LittleEndian.Uint16(rec[6:8]))
+				pw := math.Abs(float64(int16(binary.LittleEndian.Uint16(rec[8:10]))))
+				col := gdiColorRef(binary.LittleEndian.Uint32(rec[12:16]))
+				allocObj(gdiObject{
+					IsPen: true,
+					Pen: gdiPen{
+						Null:   (style & emfPenStyleMask) == emfPenNull,
+						Color:  col,
+						Width:  math.Max(pw, 1.0),
+						Cap:    gfxgo.CapRound,
+						Join:   gfxgo.JoinRound,
+						Dashes: gdiPenDashes(style, pw),
+					},
+				})
+			}
+		case wmrCreateBrushIndirect:
+			if len(rec) >= 14 {
+				style := uint32(binary.LittleEndian.Uint16(rec[6:8]))
+				col := gdiColorRef(binary.LittleEndian.Uint32(rec[8:12]))
+				allocObj(gdiObject{
+					IsBrush: true,
+					Brush:   gdiBrush{Null: style == emfBrushNull, Color: col},
+				})
+			}
+		case wmrSelectObject:
+			if len(rec) >= 8 {
+				idx := int(binary.LittleEndian.Uint16(rec[6:8]))
+				if idx < len(objects) && occupied[idx] {
+					if objects[idx].IsPen {
+						dc.pen = objects[idx].Pen
+					} else if objects[idx].IsBrush {
+						dc.brush = objects[idx].Brush
+					}
+				}
+			}
+		case wmrDeleteObject:
+			if len(rec) >= 8 {
+				idx := int(binary.LittleEndian.Uint16(rec[6:8]))
+				if idx < len(occupied) {
+					occupied[idx] = false
+				}
+			}
+		case wmrMoveTo:
+			if len(rec) >= 10 {
+				dc.curY = float64(int16(binary.LittleEndian.Uint16(rec[6:8])))
+				dc.curX = float64(int16(binary.LittleEndian.Uint16(rec[8:10])))
+			}
+		case wmrLineTo:
+			if len(rec) >= 10 {
+				ny := float64(int16(binary.LittleEndian.Uint16(rec[6:8])))
+				nx := float64(int16(binary.LittleEndian.Uint16(rec[8:10])))
+				var pb gfxgo.PathBuilder
+				pb.MoveTo(gfxgo.Pt(dc.curX, dc.curY))
+				pb.LineTo(gfxgo.Pt(nx, ny))
+				dc.curX, dc.curY = nx, ny
+				emitShape(pb.Build(), false, true)
+			}
+		case wmrRectangle:
+			if len(rec) >= 14 {
+				bottom := float64(int16(binary.LittleEndian.Uint16(rec[6:8])))
+				right := float64(int16(binary.LittleEndian.Uint16(rec[8:10])))
+				top := float64(int16(binary.LittleEndian.Uint16(rec[10:12])))
+				left := float64(int16(binary.LittleEndian.Uint16(rec[12:14])))
+				var pb gfxgo.PathBuilder
+				pb.AddRect(gfxgo.RectXYWH(left, top, right-left, bottom-top))
+				emitShape(pb.Build(), true, true)
+			}
+		case wmrEllipse:
+			if len(rec) >= 14 {
+				bottom := float64(int16(binary.LittleEndian.Uint16(rec[6:8])))
+				right := float64(int16(binary.LittleEndian.Uint16(rec[8:10])))
+				top := float64(int16(binary.LittleEndian.Uint16(rec[10:12])))
+				left := float64(int16(binary.LittleEndian.Uint16(rec[12:14])))
+				r := gfxgo.RectXYWH(left, top, right-left, bottom-top)
+				var pb gfxgo.PathBuilder
+				pb.AddEllipse(r.Center(), r.Width()*0.5, r.Height()*0.5)
+				emitShape(pb.Build(), true, true)
+			}
+		case wmrRoundRect:
+			if len(rec) >= 18 {
+				eh := math.Abs(float64(int16(binary.LittleEndian.Uint16(rec[6:8]))))
+				ew := math.Abs(float64(int16(binary.LittleEndian.Uint16(rec[8:10]))))
+				bottom := float64(int16(binary.LittleEndian.Uint16(rec[10:12])))
+				right := float64(int16(binary.LittleEndian.Uint16(rec[12:14])))
+				top := float64(int16(binary.LittleEndian.Uint16(rec[14:16])))
+				left := float64(int16(binary.LittleEndian.Uint16(rec[16:18])))
+				var pb gfxgo.PathBuilder
+				pb.AddRoundRect(gfxgo.RectXYWH(left, top, right-left, bottom-top), ew*0.5, eh*0.5)
+				emitShape(pb.Build(), true, true)
+			}
+		case wmrPolygon, wmrPolyline:
+			if len(rec) >= 8 {
+				cnt := int(binary.LittleEndian.Uint16(rec[6:8]))
+				if cnt >= 2 && 8+cnt*4 <= len(rec) {
+					pts := make([]gfxgo.Point, cnt)
+					for i := 0; i < cnt; i++ {
+						x := float64(int16(binary.LittleEndian.Uint16(rec[8+i*4 : 10+i*4])))
+						y := float64(int16(binary.LittleEndian.Uint16(rec[10+i*4 : 12+i*4])))
+						pts[i] = gfxgo.Pt(x, y)
+					}
+					var pb gfxgo.PathBuilder
+					closed := fn == wmrPolygon
+					appendPolygonToBuilder(&pb, pts, closed)
+					emitShape(pb.Build(), closed, true)
+				}
+			}
+		case wmrPolyPolygon:
+			if len(rec) >= 8 {
+				nPolys := int(binary.LittleEndian.Uint16(rec[6:8]))
+				ptOff := 8 + nPolys*2
+				if nPolys > 0 && ptOff <= len(rec) {
+					var pb gfxgo.PathBuilder
+					cur := ptOff
+					for i := 0; i < nPolys; i++ {
+						c := int(binary.LittleEndian.Uint16(rec[8+i*2 : 10+i*2]))
+						if c > 0 && cur+c*4 <= len(rec) {
+							pts := make([]gfxgo.Point, c)
+							for j := 0; j < c; j++ {
+								x := float64(int16(binary.LittleEndian.Uint16(rec[cur+j*4 : cur+j*4+2])))
+								y := float64(int16(binary.LittleEndian.Uint16(rec[cur+j*4+2 : cur+j*4+4])))
+								pts[j] = gfxgo.Pt(x, y)
+							}
+							appendPolygonToBuilder(&pb, pts, true)
+						}
+						cur += c * 4
+					}
+					emitShape(pb.Build(), true, true)
+				}
+			}
+		}
+	}
+	if len(ops) == 0 {
+		return nil, false
+	}
+	if headerBounds.Empty() && dc.hasWinExt {
+		headerBounds = gfxgo.RectXYWH(dc.winOrgX, dc.winOrgY, dc.winExtX, dc.winExtY)
+	}
+	return normalizeVectorOps(ops, headerBounds, targetW, targetH), true
+}
+
+// readEMFXForm 从24字节EMF XFORM结构解码仿射变换矩阵
+// 入参: b 24字节EMF XFORM原始字节切片
+// 返回: gfxgo.Matrix 解码后的仿射变换矩阵
+func readEMFXForm(b []byte) gfxgo.Matrix {
+	m11 := float64(math.Float32frombits(binary.LittleEndian.Uint32(b[0:4])))
+	m12 := float64(math.Float32frombits(binary.LittleEndian.Uint32(b[4:8])))
+	m21 := float64(math.Float32frombits(binary.LittleEndian.Uint32(b[8:12])))
+	m22 := float64(math.Float32frombits(binary.LittleEndian.Uint32(b[12:16])))
+	dx := float64(math.Float32frombits(binary.LittleEndian.Uint32(b[16:20])))
+	dy := float64(math.Float32frombits(binary.LittleEndian.Uint32(b[20:24])))
+	return gfxgo.Affine(m11, m12, m21, m22, dx, dy)
+}
+
+// appendPolygonToBuilder 将点列追加为折线或闭合多边形子路径
+// 入参: pb 目标路径构造器, pts 顶点坐标切片, closePath 是否闭合为多边形
+func appendPolygonToBuilder(pb *gfxgo.PathBuilder, pts []gfxgo.Point, closePath bool) {
+	if len(pts) == 0 {
+		return
+	}
+	pb.MoveTo(pts[0])
+	for i := 1; i < len(pts); i++ {
+		pb.LineTo(pts[i])
+	}
+	if closePath {
+		pb.Close()
+	}
+}
+
+// appendPolyBezierToBuilder 将三次贝塞尔控制点列追加至路径构造器
+// 入参: pb 目标路径构造器, pts 控制点与终点坐标切片, moveFirst 首点是否作为MoveTo起点
+func appendPolyBezierToBuilder(pb *gfxgo.PathBuilder, pts []gfxgo.Point, moveFirst bool) {
+	idx := 0
+	if moveFirst {
+		if len(pts) < 4 {
+			return
+		}
+		pb.MoveTo(pts[0])
+		idx = 1
+	}
+	for idx+2 < len(pts) {
+		pb.CubicTo(pts[idx], pts[idx+1], pts[idx+2])
+		idx += 3
+	}
+}
+
+// normalizeVectorOps 将图元文件指令集按包围盒线性平移缩放至[0,targetW]x[0,targetH]
+// 入参: ops 矢量绘制指令切片, bounds 源坐标系包围盒, targetW 目标宽度pt, targetH 目标高度pt
+// 返回: []dmlVectorOp 归一化后的矢量绘制指令切片
+func normalizeVectorOps(ops []dmlVectorOp, bounds gfxgo.Rect, targetW, targetH float64) []dmlVectorOp {
+	if targetW <= 0 || targetH <= 0 {
+		return ops
+	}
+	src := bounds
+	if src.Empty() {
+		for _, op := range ops {
+			src = src.Union(op.Path.Bounds())
+		}
+	}
+	if src.Empty() {
+		return ops
+	}
+	sx := targetW / src.Width()
+	sy := targetH / src.Height()
+	avgScale := 0.5 * (math.Abs(sx) + math.Abs(sy))
+	m := gfxgo.Affine(sx, 0, 0, sy, -src.Min.X*sx, -src.Min.Y*sy)
+	for i := range ops {
+		ops[i].Path = ops[i].Path.Transform(m)
+		if ops[i].HasStroke {
+			ops[i].StrokeWidth = math.Max(ops[i].StrokeWidth*avgScale, 0.25)
+			if len(ops[i].Dashes) > 0 {
+				scaled := make([]float64, len(ops[i].Dashes))
+				for j, d := range ops[i].Dashes {
+					scaled[j] = math.Max(d*avgScale, 0.25)
+				}
+				ops[i].Dashes = scaled
+			}
+		}
+	}
+	return ops
+}
+
+// mapPoint 将EMF逻辑坐标经世界矩阵与窗口视口映射为设备坐标
+// 入参: x 逻辑横坐标, y 逻辑纵坐标
+// 返回: gfxgo.Point 映射后的设备坐标点
+func (dc *gdiDCState) mapPoint(x, y float64) gfxgo.Point {
+	pt := dc.world.TransformPoint(gfxgo.Pt(x, y))
+	if dc.hasWinExt && dc.hasVpExt {
+		pt.X = (pt.X-dc.winOrgX)*dc.vpExtX/dc.winExtX + dc.vpOrgX
+		pt.Y = (pt.Y-dc.winOrgY)*dc.vpExtY/dc.winExtY + dc.vpOrgY
+	}
+	return pt
+}
+
+// scaleFactors 返回当前GDI设备状态的水平与垂直缩放系数估计
+// 返回: float64 水平缩放系数, float64 垂直缩放系数
+func (dc *gdiDCState) scaleFactors() (float64, float64) {
+	sx, sy := 1.0, 1.0
+	if dc.hasWinExt && dc.hasVpExt {
+		sx = math.Abs(dc.vpExtX / dc.winExtX)
+		sy = math.Abs(dc.vpExtY / dc.winExtY)
+	}
+	return sx, sy
+}
