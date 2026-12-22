@@ -407,14 +407,14 @@ func (f *Face) ApplyGSUBFeaturesWithInfo(script string, gids []uint16, featureTa
 	return f.shaping.applyScriptFeaturesWithInfo(script, gids, featureTags...)
 }
 
-// ApplyGPOS 按脚本对整段同字体字形序列执行完整GPOS(含Single/Pair/Cursive/Mark/Context)与kern定位并返回1000-EM调整结果
-// 入参: script OpenType脚本标签, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引（可为nil）
+// ApplyGPOS 按脚本对整段同字体字形序列执行完整GPOS必需定位与可选kern字偶距定位并返回1000-EM调整结果
+// 入参: script OpenType脚本标签, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引（可为nil）, enableKern 是否启用GPOS kern与传统kern表字偶距
 // 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
-func (f *Face) ApplyGPOS(script string, gids []uint16, advances []float64, compIdxs []int) []GlyphPos {
+func (f *Face) ApplyGPOS(script string, gids []uint16, advances []float64, compIdxs []int, enableKern bool) []GlyphPos {
 	if f == nil || f.shaping == nil || len(gids) == 0 {
 		return make([]GlyphPos, len(gids))
 	}
-	return f.shaping.applyGPOS(script, gids, advances, compIdxs, f.UnitsPerEm())
+	return f.shaping.applyGPOS(script, gids, advances, compIdxs, f.UnitsPerEm(), enableKern)
 }
 
 // VerticalAdvance 返回字形在1000-EM空间中的竖排步进高度（来自vhea/vmtx表）

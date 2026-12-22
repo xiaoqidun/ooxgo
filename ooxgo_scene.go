@@ -108,6 +108,7 @@ type SceneEffect struct {
 	ScaleX     float64
 	ScaleY     float64
 	Align      string
+	Preset     string
 	StartAlpha float64
 	EndAlpha   float64
 	FadeDir    float64
@@ -226,6 +227,18 @@ type SceneGlyph struct {
 	RotatedVertical bool
 }
 
+// OpenTypeFeatures 描述Run级OpenType高级排版特性与字偶距阈值配置
+// 其中KernThreshold单位为pt（字号大于等于该阈值时启用字偶距），Ligatures支持""/"none"/"standard"/"contextual"/"historical"/"discretional"/"all"及其组合，NumForm支持""/"default"/"lining"/"oldStyle"，NumSpacing支持""/"default"/"proportional"/"tabular"，StylisticSetMask位0..19对应ss01..ss20
+type OpenTypeFeatures struct {
+	KernThreshold    float64
+	Ligatures        string
+	NumForm          string
+	NumSpacing       string
+	StylisticSetMask uint32
+	ContextualAlts   *bool
+	SmallCaps        bool
+}
+
 // SceneText 描述兼具高精度轮廓渲染与原生语义编辑能力的文本图元
 type SceneText struct {
 	X              float64
@@ -261,6 +274,10 @@ type SceneText struct {
 	CharSpacing    float64
 	CharScaleX     float64
 	Effects        *SceneEffects
+	OpenType       *OpenTypeFeatures
+	Emboss         bool
+	Imprint        bool
+	Kumimoji       bool
 }
 
 // ScenePath 描述填充、描边、局部变换与视觉效果的矢量路径图元
@@ -817,6 +834,7 @@ func dmlEffectsToSceneEffects(eff dmlEffects, theme *themeData, clrMap map[strin
 			Color:  c,
 			ScaleX: 1,
 			ScaleY: 1,
+			Preset: eff.PrstShadow.Prst,
 		}
 	}
 	if eff.InnerShadow.Has {
@@ -1406,19 +1424,53 @@ func buildSceneGlyphWithWeight(fonts *fontCatalog, pg positionedGlyph, xOffset f
 	return sg
 }
 
+// cloneOpenTypeFeaturesPtr 深拷贝OpenTypeFeatures指针及其布尔指针字段
+// 入参: ot 源OpenType排版特性指针
+// 返回: *OpenTypeFeatures 深拷贝后的排版特性指针
+func cloneOpenTypeFeaturesPtr(ot *OpenTypeFeatures) *OpenTypeFeatures {
+	if ot == nil {
+		return nil
+	}
+	cp := *ot
+	if ot.ContextualAlts != nil {
+		v := *ot.ContextualAlts
+		cp.ContextualAlts = &v
+	}
+	return &cp
+}
+
+// equalOpenTypeFeatures 比较两个可选OpenType高级排版特性配置指针内容是否等价
+// 入参: a 首个OpenType特性指针, b 第二个OpenType特性指针
+// 返回: bool 两者在值语义上是否一致
+func equalOpenTypeFeatures(a, b *OpenTypeFeatures) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if (a.ContextualAlts == nil) != (b.ContextualAlts == nil) {
+		return false
+	}
+	if a.ContextualAlts != nil && *a.ContextualAlts != *b.ContextualAlts {
+		return false
+	}
+	return a.KernThreshold == b.KernThreshold && a.Ligatures == b.Ligatures && a.NumForm == b.NumForm && a.NumSpacing == b.NumSpacing && a.StylisticSetMask == b.StylisticSetMask && a.SmallCaps == b.SmallCaps
+}
+
 // buildSceneText 使用字体目录完成文本定位、行度量与轮廓提取并构造完整SceneText图元
 // 入参: fonts 字体目录, x 左上角横坐标pt, y 左上角纵坐标pt, fontSize 字号pt, family 字体族名, bold 是否粗体, italic 是否斜体, color 文字颜色, text 文本内容
 // 返回: *SceneText 构造完成的文本图元
 func buildSceneText(fonts *fontCatalog, x, y, fontSize float64, family string, bold, italic bool, color gfxgo.Color, text string) *SceneText {
-	return buildSceneTextWithWeight(fonts, x, y, fontSize, family, 0, bold, italic, color, text)
+	return buildSceneTextWithOpenType(fonts, x, y, fontSize, family, 0, bold, italic, color, text, nil)
 }
 
-// buildSceneTextWithWeight 按100..900精确字重完成文本定位、真实行度量（含外行距保护）与轮廓提取并构造完整SceneText图元
-// 入参: fonts 字体目录, x 左上角横坐标pt, y 左上角纵坐标pt, fontSize 字号pt, family 字体族名, weight 显式100..900字重, bold 是否粗体, italic 是否斜体, color 文字颜色, text 文本内容
+// buildSceneTextWithOpenType 按字重与OpenType高级特性完成文本定位、真实行度量与轮廓提取并构造完整SceneText图元
+// 入参: fonts 字体目录, x 左上角横坐标pt, y 左上角纵坐标pt, fontSize 字号pt, family 字体族名, weight 显式100..900字重, bold 是否粗体, italic 是否斜体, color 文字颜色, text 文本内容, ot OpenType高级排版特性配置
 // 返回: *SceneText 构造完成的文本图元
-func buildSceneTextWithWeight(fonts *fontCatalog, x, y, fontSize float64, family string, weight int, bold, italic bool, color gfxgo.Color, text string) *SceneText {
+func buildSceneTextWithOpenType(fonts *fontCatalog, x, y, fontSize float64, family string, weight int, bold, italic bool, color gfxgo.Color, text string, ot *OpenTypeFeatures) *SceneText {
 	asc, desc, _ := fonts.lineMetricsWithWeight(family, weight, bold, italic, fontSize)
-	posGlyphs, totalW := fonts.measureRunesWithWeight(family, weight, bold, italic, fontSize, text, false)
+	posGlyphs, totalW := fonts.measureRunesWithOpenType(family, weight, bold, italic, fontSize, text, false, ot)
 	glyphs := make([]SceneGlyph, 0, len(posGlyphs))
 	for _, pg := range posGlyphs {
 		glyphs = append(glyphs, buildSceneGlyphWithWeight(fonts, pg, 0, family, weight, bold, italic))
@@ -1438,6 +1490,7 @@ func buildSceneTextWithWeight(fonts *fontCatalog, x, y, fontSize float64, family
 		Text:       text,
 		Glyphs:     glyphs,
 		Matrix:     gfxgo.Identity(),
+		OpenType:   cloneOpenTypeFeaturesPtr(ot),
 	}
 }
 

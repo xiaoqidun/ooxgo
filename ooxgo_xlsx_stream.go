@@ -58,19 +58,21 @@ type xlsxStreamSheetConfig struct {
 	dimension        string
 }
 
-// SheetStreamCell 描述流式写入单行中的单个单元格数据、公式、预注册样式、富文本与超链接
+// SheetStreamCell 描述流式写入单行中的单个单元格数据、公式、预注册样式、富文本与内外超链接
 type SheetStreamCell struct {
-	Value       any
-	Formula     string
-	StyleID     int
-	RichText    []CellRichRun
-	LinkURI     string
-	LinkTooltip string
+	Value        any
+	Formula      string
+	StyleID      int
+	RichText     []CellRichRun
+	LinkURI      string
+	LinkLocation string
+	LinkTooltip  string
 }
 
-// SheetStreamRowOptions 描述流式写入单行的行高、隐藏、默认样式与分组大纲级别选项
+// SheetStreamRowOptions 描述流式写入单行的行高、自定义行高锁定、隐藏、默认样式与分组大纲级别选项
 type SheetStreamRowOptions struct {
 	HeightPt     float64
+	CustomHeight bool
 	Hidden       bool
 	StyleID      int
 	OutlineLevel int
@@ -149,6 +151,10 @@ type WorkbookStreamWriter struct {
 	nextDrawingID        int
 	nextCommentID        int
 	nextVMLID            int
+	nextTableID          int
+	nextChartID          int
+	nextChartExID        int
+	nextChartStyleID     int
 	bytesWritten         int64
 	err                  error
 	closed               bool
@@ -156,25 +162,31 @@ type WorkbookStreamWriter struct {
 
 // SheetStreamWriter 提供O(1)常数内存的单工作表逐行真流式XML写出器
 type SheetStreamWriter struct {
-	wb            *WorkbookStreamWriter
-	sheetIdx      int
-	sheetPart     string
-	cfg           xlsxStreamSheetConfig
-	pageSetup     SheetPageSetup
-	dimension     string
-	bw            *bufio.Writer
-	rowBuf        []byte
-	headerWritten bool
-	flushed       bool
-	closed        bool
-	lastRow       int
-	cols          []xlsxStreamColSpec
-	merges        []CellRange
-	hyperlinks    []xlsxStreamHyperlink
-	images        []SheetImage
-	comments      []SheetComment
-	nextRID       int
-	err           error
+	wb                 *WorkbookStreamWriter
+	sheetIdx           int
+	sheetPart          string
+	cfg                xlsxStreamSheetConfig
+	pageSetup          SheetPageSetup
+	dimension          string
+	bw                 *bufio.Writer
+	rowBuf             []byte
+	headerWritten      bool
+	flushed            bool
+	closed             bool
+	lastRow            int
+	cols               []xlsxStreamColSpec
+	merges             []CellRange
+	dataValidations    []DataValidation
+	conditionalFormats []ConditionalFormatting
+	tables             []SheetTable
+	charts             []SheetChart
+	rowBreaks          []SheetPageBreak
+	colBreaks          []SheetPageBreak
+	hyperlinks         []xlsxStreamHyperlink
+	images             []SheetImage
+	comments           []SheetComment
+	nextRID            int
+	err                error
 }
 
 // SheetRows 提供O(1)常数内存的单工作表逐行真流式XLSX读取器
@@ -304,6 +316,10 @@ func NewWorkbookStreamWriter(w io.Writer, opts ...WriteOption) (*WorkbookStreamW
 		nextDrawingID:        1,
 		nextCommentID:        1,
 		nextVMLID:            1,
+		nextTableID:          1,
+		nextChartID:          1,
+		nextChartExID:        1,
+		nextChartStyleID:     1,
 	}, nil
 }
 
@@ -1658,14 +1674,21 @@ func (s *SheetStreamWriter) writeHeader() error {
 // 入参: buf 目标行缓冲区, row 零基行号, col 零基列号, cell 流式单元格数据, maxStyleID 当前最大有效样式索引指针
 // 返回: []byte 追加单元格XML后的字节切片
 func (s *SheetStreamWriter) appendStreamCellXML(buf []byte, row, col int, cell *SheetStreamCell, maxStyleID *int) []byte {
-	if cell.LinkURI != "" {
+	if cell.LinkURI != "" || cell.LinkLocation != "" {
 		hl := xlsxStreamHyperlink{row: row, col: col, tooltip: cell.LinkTooltip}
-		if strings.HasPrefix(cell.LinkURI, "#") {
-			hl.location = strings.TrimPrefix(cell.LinkURI, "#")
-		} else {
-			hl.uri = cell.LinkURI
-			hl.rid = "rId" + strconv.Itoa(s.nextRID)
-			s.nextRID++
+		if cell.LinkLocation != "" {
+			hl.location = strings.TrimPrefix(cell.LinkLocation, "#")
+		}
+		if cell.LinkURI != "" {
+			if strings.HasPrefix(cell.LinkURI, "#") {
+				if hl.location == "" {
+					hl.location = strings.TrimPrefix(cell.LinkURI, "#")
+				}
+			} else {
+				hl.uri = cell.LinkURI
+				hl.rid = "rId" + strconv.Itoa(s.nextRID)
+				s.nextRID++
+			}
 		}
 		s.hyperlinks = append(s.hyperlinks, hl)
 	}
@@ -1674,7 +1697,7 @@ func (s *SheetStreamWriter) appendStreamCellXML(buf []byte, row, col int, cell *
 	if styleID < 0 || styleID > *maxStyleID {
 		styleID = 0
 	}
-	if cell.Value == nil && formula == "" && len(cell.RichText) == 0 && styleID == 0 && cell.LinkURI == "" {
+	if cell.Value == nil && formula == "" && len(cell.RichText) == 0 && styleID == 0 && cell.LinkURI == "" && cell.LinkLocation == "" {
 		return buf
 	}
 	var dateSerial float64
@@ -1878,6 +1901,9 @@ func (s *SheetStreamWriter) WriteRow(row int, cells []SheetStreamCell, opts ...S
 		if opt.HeightPt > 0 {
 			ro.HeightPt = opt.HeightPt
 		}
+		if opt.CustomHeight {
+			ro.CustomHeight = true
+		}
 		if opt.Hidden {
 			ro.Hidden = true
 		}
@@ -1888,11 +1914,11 @@ func (s *SheetStreamWriter) WriteRow(row int, cells []SheetStreamCell, opts ...S
 			ro.OutlineLevel = opt.OutlineLevel
 		}
 	}
-	hasRowOpt := ro.HeightPt > 0 || ro.Hidden || ro.StyleID > 0 || ro.OutlineLevel > 0
+	hasRowOpt := ro.HeightPt > 0 || ro.CustomHeight || ro.Hidden || ro.StyleID > 0 || ro.OutlineLevel > 0
 	hasAnyCell := false
 	for i := range cells {
 		c := &cells[i]
-		if c.Value != nil || c.Formula != "" || c.StyleID > 0 || len(c.RichText) > 0 || c.LinkURI != "" {
+		if c.Value != nil || c.Formula != "" || c.StyleID > 0 || len(c.RichText) > 0 || c.LinkURI != "" || c.LinkLocation != "" {
 			hasAnyCell = true
 			break
 		}
@@ -1920,7 +1946,10 @@ func (s *SheetStreamWriter) WriteRow(row int, cells []SheetStreamCell, opts ...S
 	if ro.HeightPt > 0 {
 		buf = append(buf, ` ht="`...)
 		buf = append(buf, xlsxFormatFloatTrim(ro.HeightPt, 2)...)
-		buf = append(buf, `" customHeight="1"`...)
+		buf = append(buf, '"')
+	}
+	if ro.CustomHeight {
+		buf = append(buf, ` customHeight="1"`...)
 	}
 	if ro.Hidden {
 		buf = append(buf, ` hidden="1"`...)
@@ -1982,6 +2011,9 @@ func (s *SheetStreamWriter) WriteSparseRow(row int, cells map[int]SheetStreamCel
 		if opt.HeightPt > 0 {
 			ro.HeightPt = opt.HeightPt
 		}
+		if opt.CustomHeight {
+			ro.CustomHeight = true
+		}
 		if opt.Hidden {
 			ro.Hidden = true
 		}
@@ -1997,11 +2029,11 @@ func (s *SheetStreamWriter) WriteSparseRow(row int, cells map[int]SheetStreamCel
 		if col < 0 || col > xlsxMaxColIdx {
 			return fmt.Errorf("%w: col index %d", ErrOutOfRange, col)
 		}
-		if c.Value != nil || c.Formula != "" || c.StyleID > 0 || len(c.RichText) > 0 || c.LinkURI != "" {
+		if c.Value != nil || c.Formula != "" || c.StyleID > 0 || len(c.RichText) > 0 || c.LinkURI != "" || c.LinkLocation != "" {
 			colKeys = append(colKeys, col)
 		}
 	}
-	hasRowOpt := ro.HeightPt > 0 || ro.Hidden || ro.StyleID > 0 || ro.OutlineLevel > 0
+	hasRowOpt := ro.HeightPt > 0 || ro.CustomHeight || ro.Hidden || ro.StyleID > 0 || ro.OutlineLevel > 0
 	if len(colKeys) == 0 && !hasRowOpt {
 		s.lastRow = row
 		return nil
@@ -2026,7 +2058,10 @@ func (s *SheetStreamWriter) WriteSparseRow(row int, cells map[int]SheetStreamCel
 	if ro.HeightPt > 0 {
 		buf = append(buf, ` ht="`...)
 		buf = append(buf, xlsxFormatFloatTrim(ro.HeightPt, 2)...)
-		buf = append(buf, `" customHeight="1"`...)
+		buf = append(buf, '"')
+	}
+	if ro.CustomHeight {
+		buf = append(buf, ` customHeight="1"`...)
 	}
 	if ro.Hidden {
 		buf = append(buf, ` hidden="1"`...)
@@ -2118,9 +2153,9 @@ func (s *SheetStreamWriter) AppendRow(cells []SheetStreamCell, opts ...SheetStre
 	return s.WriteRow(s.lastRow+1, cells, opts...)
 }
 
-// MergeCells 登记0基闭区间合并单元格，将在工作表Flush时写入<mergeCells>
+// MergeCells 登记0基闭区间合并单元格，将在工作表Flush时写入<mergeCells>（完全相同幂等跳过，部分重叠返回错误）
 // 入参: startRow 起始0基行号, startCol 起始0基列号, endRow 结束0基行号, endCol 结束0基列号
-// 返回: error 状态或坐标越界错误
+// 返回: error 状态、坐标越界或区域重叠冲突错误
 func (s *SheetStreamWriter) MergeCells(startRow, startCol, endRow, endCol int) error {
 	if s == nil || s.closed || s.flushed {
 		return os.ErrClosed
@@ -2137,14 +2172,183 @@ func (s *SheetStreamWriter) MergeCells(startRow, startCol, endRow, endCol int) e
 	if startCol > endCol {
 		startCol, endCol = endCol, startCol
 	}
-	s.merges = append(s.merges, CellRange{StartRow: startRow, StartCol: startCol, EndRow: endRow, EndCol: endCol})
+	m := CellRange{StartRow: startRow, StartCol: startCol, EndRow: endRow, EndCol: endCol}
+	for _, ex := range s.merges {
+		if ex == m {
+			return nil
+		}
+		if xlsxRangesOverlap(ex, m) {
+			return fmt.Errorf("ooxgo: merge range %s overlaps existing merge range %s", xlsxFormatRangeRef(m), xlsxFormatRangeRef(ex))
+		}
+	}
+	s.merges = append(s.merges, m)
 	return nil
 }
 
-// Flush 封闭当前流式工作表的sheetData、保护、筛选、合并、超链接、页面设置、图片绘图与批注并刷新至底层ZIP流
-// 返回: error 写出尾部XML、绘图或批注部件错误
+// AddDataValidation 登记流式工作表数据验证规则，将在工作表Flush时写出<dataValidations>与跨表x14扩展
+// 入参: dv 数据验证规则定义
+// 返回: error 状态或无效作用区域错误
+func (s *SheetStreamWriter) AddDataValidation(dv DataValidation) error {
+	if s == nil || s.closed || s.flushed {
+		return os.ErrClosed
+	}
+	if s.err != nil {
+		return s.err
+	}
+	sq := strings.TrimSpace(dv.SqRef)
+	if sq == "" && len(dv.Ranges) == 0 {
+		return fmt.Errorf("%w: data validation sqref", ErrNilArgument)
+	}
+	cp := dv
+	if len(dv.Ranges) > 0 {
+		cp.Ranges = append([]CellRange(nil), dv.Ranges...)
+	} else {
+		cp.Ranges = xlsxParseSqRef(sq)
+	}
+	s.dataValidations = append(s.dataValidations, cp)
+	return nil
+}
+
+// AddConditionalFormatting 登记流式工作表条件格式规则，将在工作表Flush时写出<conditionalFormatting>与x14扩展
+// 入参: cf 条件格式规则集合
+// 返回: error 状态或空规则集错误
+func (s *SheetStreamWriter) AddConditionalFormatting(cf ConditionalFormatting) error {
+	if s == nil || s.closed || s.flushed {
+		return os.ErrClosed
+	}
+	if s.err != nil {
+		return s.err
+	}
+	if len(cf.Rules) == 0 || (strings.TrimSpace(cf.SqRef) == "" && len(cf.Ranges) == 0) {
+		return fmt.Errorf("%w: conditional formatting", ErrNilArgument)
+	}
+	cp := cf
+	if len(cf.Ranges) > 0 {
+		cp.Ranges = append([]CellRange(nil), cf.Ranges...)
+	} else {
+		cp.Ranges = xlsxParseSqRef(cf.SqRef)
+	}
+	cp.Rules = append([]ConditionalFormatRule(nil), cf.Rules...)
+	s.conditionalFormats = append(s.conditionalFormats, cp)
+	return nil
+}
+
+// AddTable 登记流式工作表Excel超级表ListObject，将在工作表Flush时写出<tableParts>与tableN.xml部件
+// 入参: tbl 超级表定义
+// 返回: error 状态或区域坐标越界错误
+func (s *SheetStreamWriter) AddTable(tbl SheetTable) error {
+	if s == nil || s.closed || s.flushed {
+		return os.ErrClosed
+	}
+	if s.err != nil {
+		return s.err
+	}
+	if tbl.Ref.StartRow < 0 || tbl.Ref.StartCol < 0 || tbl.Ref.EndRow < 0 || tbl.Ref.EndCol < 0 || tbl.Ref.StartRow > xlsxMaxRowIdx || tbl.Ref.EndRow > xlsxMaxRowIdx || tbl.Ref.StartCol > xlsxMaxColIdx || tbl.Ref.EndCol > xlsxMaxColIdx {
+		return fmt.Errorf("%w: table range", ErrOutOfRange)
+	}
+	if tbl.Ref.StartRow > tbl.Ref.EndRow {
+		tbl.Ref.StartRow, tbl.Ref.EndRow = tbl.Ref.EndRow, tbl.Ref.StartRow
+	}
+	if tbl.Ref.StartCol > tbl.Ref.EndCol {
+		tbl.Ref.StartCol, tbl.Ref.EndCol = tbl.Ref.EndCol, tbl.Ref.StartCol
+	}
+	if tbl.HeaderRowCount == 0 && len(tbl.Columns) > 0 {
+		tbl.HeaderRowCount = 1
+	}
+	tbl.Columns = append([]string(nil), tbl.Columns...)
+	s.tables = append(s.tables, tbl)
+	return nil
+}
+
+// AddChart 登记流式工作表锚定原生DrawingML或ChartEx图表，将在工作表Flush时写出drawing与chart部件
+// 入参: sc 锚定图表定义（锚点与尺寸全零时自动顺序排布默认双格锚点；仅指定起始锚点且未指定尺寸时补默认宽高）
+// 返回: error 状态、空图表或锚点坐标越界错误
+func (s *SheetStreamWriter) AddChart(sc SheetChart) error {
+	if s == nil || s.closed || s.flushed {
+		return os.ErrClosed
+	}
+	if s.err != nil {
+		return s.err
+	}
+	if sc.Chart == nil || (len(sc.Chart.Series) == 0 && len(sc.Chart.RawXML) == 0) {
+		return fmt.Errorf("%w: chart", ErrNilArgument)
+	}
+	if sc.FromCol < 0 || sc.FromRow < 0 || sc.ToCol < 0 || sc.ToRow < 0 || sc.FromCol > xlsxMaxColIdx || sc.ToCol > xlsxMaxColIdx || sc.FromRow > xlsxMaxRowIdx || sc.ToRow > xlsxMaxRowIdx {
+		return fmt.Errorf("%w: chart anchor", ErrOutOfRange)
+	}
+	cp := xlsxCloneChart(sc.Chart)
+	entry := sc
+	entry.Chart = cp
+	if entry.Name == "" {
+		entry.Name = cp.Title
+	}
+	if entry.FromCol == 0 && entry.FromRow == 0 && entry.ToCol == 0 && entry.ToRow == 0 && entry.Width <= 0 && entry.Height <= 0 {
+		fromRow := len(s.charts) * 16
+		if fromRow+15 > xlsxMaxRowIdx {
+			fromRow = max(0, xlsxMaxRowIdx-15)
+		}
+		entry.FromCol = 0
+		entry.FromRow = fromRow
+		entry.ToCol = 8
+		entry.ToRow = fromRow + 15
+		entry.Width = 360
+		entry.Height = 216
+	} else if entry.ToCol == 0 && entry.ToRow == 0 && entry.Width <= 0 && entry.Height <= 0 {
+		entry.Width = 360
+		entry.Height = 216
+	}
+	s.charts = append(s.charts, entry)
+	return nil
+}
+
+// AddRowBreak 在指定零基行之前登记手动行分页符（有效范围1..1048575，等价于OOXML 1基第row行之后分页）
+// 入参: row 零基新页起始行号（1..1048575）
+// 返回: error 状态或行号越界错误
+func (s *SheetStreamWriter) AddRowBreak(row int) error {
+	if s == nil || s.closed || s.flushed {
+		return os.ErrClosed
+	}
+	if s.err != nil {
+		return s.err
+	}
+	if row < 1 || row > xlsxMaxRowIdx {
+		return fmt.Errorf("%w: row break %d", ErrOutOfRange, row)
+	}
+	for _, b := range s.rowBreaks {
+		if b.ID == row {
+			return nil
+		}
+	}
+	s.rowBreaks = append(s.rowBreaks, SheetPageBreak{ID: row, Max: 16383, Manual: true})
+	return nil
+}
+
+// AddColBreak 在指定零基列之前登记手动列分页符（有效范围1..16383，等价于OOXML 1基第col列之后分页）
+// 入参: col 零基新页起始列号（1..16383）
+// 返回: error 状态或列号越界错误
+func (s *SheetStreamWriter) AddColBreak(col int) error {
+	if s == nil || s.closed || s.flushed {
+		return os.ErrClosed
+	}
+	if s.err != nil {
+		return s.err
+	}
+	if col < 1 || col > xlsxMaxColIdx {
+		return fmt.Errorf("%w: col break %d", ErrOutOfRange, col)
+	}
+	for _, b := range s.colBreaks {
+		if b.ID == col {
+			return nil
+		}
+	}
+	s.colBreaks = append(s.colBreaks, SheetPageBreak{ID: col, Max: 1048575, Manual: true})
+	return nil
+}
+
+// Flush 封闭当前流式工作表的sheetData、保护、筛选、合并、条件格式、数据验证、超链接、页面设置、分页符、绘图图表、批注、超级表与扩展并刷新至底层ZIP流
+// 返回: error 写出尾部XML、绘图、图表、超级表或批注部件错误
 func (s *SheetStreamWriter) Flush() error {
-	if s == nil {
+	if s == nil || s.wb == nil {
 		return nil
 	}
 	if s.flushed {
@@ -2152,7 +2356,7 @@ func (s *SheetStreamWriter) Flush() error {
 	}
 	s.flushed = true
 	s.closed = true
-	if s.wb != nil && s.wb.curSheet == s {
+	if s.wb.curSheet == s {
 		s.wb.curSheet = nil
 	}
 	if s.err != nil {
@@ -2187,6 +2391,11 @@ func (s *SheetStreamWriter) Flush() error {
 		}
 		buf = append(buf, `</mergeCells>`...)
 	}
+	var x14Bars []xlsxX14DataBarItem
+	if len(s.conditionalFormats) > 0 {
+		buf, x14Bars = xlsxAppendConditionalFormattingsXML(buf, s.conditionalFormats, s.wb.sb)
+	}
+	buf = xlsxAppendDataValidationsXML(buf, s.dataValidations)
 	if len(s.hyperlinks) > 0 {
 		buf = append(buf, `<hyperlinks>`...)
 		for _, hl := range s.hyperlinks {
@@ -2216,8 +2425,9 @@ func (s *SheetStreamWriter) Flush() error {
 	ps := s.pageSetup
 	useFit := ps.FitToPage
 	buf = xlsxStreamAppendPageTailXML(buf, ps, useFit)
+	buf = xlsxAppendPageBreaksXML(buf, s.rowBreaks, s.colBreaks)
 	drawRID := ""
-	if len(s.images) > 0 {
+	if len(s.images) > 0 || len(s.charts) > 0 {
 		drawRID = "rId" + strconv.Itoa(s.nextRID)
 		s.nextRID++
 		buf = append(buf, `<drawing r:id="`+drawRID+`"/>`...)
@@ -2231,32 +2441,50 @@ func (s *SheetStreamWriter) Flush() error {
 		s.nextRID++
 		buf = append(buf, `<legacyDrawing r:id="`+vmlRID+`"/>`...)
 	}
+	tableRIDs := make([]string, len(s.tables))
+	if len(s.tables) > 0 {
+		buf = append(buf, `<tableParts count="`...)
+		buf = strconv.AppendInt(buf, int64(len(s.tables)), 10)
+		buf = append(buf, `">`...)
+		for i := range s.tables {
+			rid := "rId" + strconv.Itoa(s.nextRID)
+			s.nextRID++
+			tableRIDs[i] = rid
+			buf = append(buf, `<tablePart r:id="`+rid+`"/>`...)
+		}
+		buf = append(buf, `</tableParts>`...)
+	}
+	buf = xlsxAppendSheetExtLstXML(buf, nil, s.dataValidations, x14Bars)
 	buf = append(buf, `</worksheet>`...)
 	_, werr := s.bw.Write(buf)
 	ferr := s.bw.Flush()
 	images := s.images
+	charts := s.charts
 	comments := s.comments
+	tables := s.tables
 	s.rowBuf = nil
 	s.bw = nil
 	s.merges = nil
+	s.dataValidations = nil
+	s.conditionalFormats = nil
+	s.tables = nil
+	s.charts = nil
+	s.rowBreaks = nil
+	s.colBreaks = nil
 	s.hyperlinks = nil
 	s.images = nil
 	s.comments = nil
 	if werr != nil {
 		s.err = werr
-		if s.wb != nil {
-			s.wb.err = werr
-		}
+		s.wb.err = werr
 		return werr
 	}
 	if ferr != nil {
 		s.err = ferr
-		if s.wb != nil {
-			s.wb.err = ferr
-		}
+		s.wb.err = ferr
 		return ferr
 	}
-	if len(images) > 0 && s.wb != nil {
+	if len(images) > 0 || len(charts) > 0 {
 		drawID := s.wb.nextDrawingID
 		s.wb.nextDrawingID++
 		drawPath := fmt.Sprintf("xl/drawings/drawing%d.xml", drawID)
@@ -2307,13 +2535,72 @@ func (s *SheetStreamWriter) Flush() error {
 				imgRIDs[i] = xlsxDrawImageRIDs{mainRID: mRID}
 			}
 		}
-		if err := s.wb.opc.AddPart(drawPath, xlsxCTDrawing, xlsxBuildDrawingXML(images, imgRIDs, nil, nil, nil, nil)); err != nil {
+		chartRIDs := make([]string, len(charts))
+		chartIsEx := make([]bool, len(charts))
+		for i, sc := range charts {
+			ct, relType, prefix, isEx := chartPartMeta(sc.Chart)
+			chartIsEx[i] = isEx
+			seq := 0
+			if isEx {
+				seq = s.wb.nextChartExID
+				s.wb.nextChartExID++
+			} else {
+				seq = s.wb.nextChartID
+				s.wb.nextChartID++
+			}
+			chartPart := fmt.Sprintf("xl/charts/%s%d.xml", prefix, seq)
+			if err := s.wb.opc.AddPart(chartPart, ct, buildChartSpaceXML(sc.Chart)); err != nil {
+				s.err = err
+				s.wb.err = err
+				return err
+			}
+			if stXML, csXML := chartResolveAuxStyleParts(sc.Chart, isEx); len(stXML) > 0 || len(csXML) > 0 {
+				styleSeq := s.wb.nextChartStyleID
+				s.wb.nextChartStyleID++
+				nextCRel := 1
+				if len(stXML) > 0 {
+					sf := fmt.Sprintf("style%d.xml", styleSeq)
+					if err := s.wb.opc.AddPart("xl/charts/"+sf, chartStyleContentType, stXML); err != nil {
+						s.err = err
+						s.wb.err = err
+						return err
+					}
+					s.wb.opc.AddPartRel(chartPart, "rId"+strconv.Itoa(nextCRel), chartRelTypeStyle, sf, "")
+					nextCRel++
+				}
+				if len(csXML) > 0 {
+					cf := fmt.Sprintf("colors%d.xml", styleSeq)
+					if err := s.wb.opc.AddPart("xl/charts/"+cf, chartColorStyleContentType, csXML); err != nil {
+						s.err = err
+						s.wb.err = err
+						return err
+					}
+					s.wb.opc.AddPartRel(chartPart, "rId"+strconv.Itoa(nextCRel), chartRelTypeColorStyle, cf, "")
+				}
+			}
+			cRID := "rId" + strconv.Itoa(dRelSeq)
+			dRelSeq++
+			chartRIDs[i] = cRID
+			s.wb.opc.AddPartRel(drawPath, cRID, relType, fmt.Sprintf("../charts/%s%d.xml", prefix, seq), "")
+		}
+		if err := s.wb.opc.AddPart(drawPath, xlsxCTDrawing, xlsxBuildDrawingXML(images, imgRIDs, nil, charts, chartRIDs, chartIsEx)); err != nil {
 			s.err = err
 			s.wb.err = err
 			return err
 		}
 	}
-	if len(comments) > 0 && s.wb != nil {
+	for i, tbl := range tables {
+		tID := s.wb.nextTableID
+		s.wb.nextTableID++
+		tblPart := fmt.Sprintf("xl/tables/table%d.xml", tID)
+		s.wb.opc.AddPartRel(s.sheetPart, tableRIDs[i], relTypeTable, fmt.Sprintf("../tables/table%d.xml", tID), "")
+		if err := s.wb.opc.AddPart(tblPart, xlsxCTTable, xlsxBuildTableXML(tbl, tID)); err != nil {
+			s.err = err
+			s.wb.err = err
+			return err
+		}
+	}
+	if len(comments) > 0 {
 		cmID := s.wb.nextCommentID
 		s.wb.nextCommentID++
 		vmlID := s.wb.nextVMLID

@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // Excel公式标准错误值、行列上限与词法令牌类型常量
@@ -105,6 +106,77 @@ var xlsxErrorCodes = map[string]int{
 	xlsxErrCalc:  14,
 }
 
+// xlsxFullToHalfKana 保存Excel ASC函数全角片假名到半角片假名只读映射表
+var xlsxFullToHalfKana = map[rune]string{
+	'。': "｡", '「': "｢", '」': "｣", '、': "､", '・': "･",
+	'ヲ': "ｦ", 'ァ': "ｧ", 'ィ': "ｨ", 'ゥ': "ｩ", 'ェ': "ｪ", 'ォ': "ｫ",
+	'ャ': "ｬ", 'ュ': "ｭ", 'ョ': "ｮ", 'ッ': "ｯ", 'ー': "ｰ",
+	'ア': "ｱ", 'イ': "ｲ", 'ウ': "ｳ", 'エ': "ｴ", 'オ': "ｵ",
+	'カ': "ｶ", 'キ': "ｷ", 'ク': "ｸ", 'ケ': "ｹ", 'コ': "ｺ",
+	'サ': "ｻ", 'シ': "ｼ", 'ス': "ｽ", 'セ': "ｾ", 'ソ': "ｿ",
+	'タ': "ﾀ", 'チ': "ﾁ", 'ツ': "ﾂ", 'テ': "ﾃ", 'ト': "ﾄ",
+	'ナ': "ﾅ", 'ニ': "ﾆ", 'ヌ': "ﾇ", 'ネ': "ﾈ", 'ノ': "ﾉ",
+	'ハ': "ﾊ", 'ヒ': "ﾋ", 'フ': "ﾌ", 'ヘ': "ﾍ", 'ホ': "ﾎ",
+	'マ': "ﾏ", 'ミ': "ﾐ", 'ム': "ﾑ", 'メ': "ﾒ", 'モ': "ﾓ",
+	'ヤ': "ﾔ", 'ユ': "ﾕ", 'ヨ': "ﾖ",
+	'ラ': "ﾗ", 'リ': "ﾘ", 'ル': "ﾙ", 'レ': "ﾚ", 'ロ': "ﾛ",
+	'ワ': "ﾜ", 'ン': "ﾝ", '゛': "ﾞ", '゜': "ﾟ",
+	'ガ': "ｶﾞ", 'ギ': "ｷﾞ", 'グ': "ｸﾞ", 'ゲ': "ｹﾞ", 'ゴ': "ｺﾞ",
+	'ザ': "ｻﾞ", 'ジ': "ｼﾞ", 'ズ': "ｽﾞ", 'ゼ': "ｾﾞ", 'ゾ': "ｿﾞ",
+	'ダ': "ﾀﾞ", 'ヂ': "ﾁﾞ", 'ヅ': "ﾂﾞ", 'デ': "ﾃﾞ", 'ド': "ﾄﾞ",
+	'バ': "ﾊﾞ", 'ビ': "ﾋﾞ", 'ブ': "ﾌﾞ", 'ベ': "ﾍﾞ", 'ボ': "ﾎﾞ",
+	'パ': "ﾊﾟ", 'ピ': "ﾋﾟ", 'プ': "ﾌﾟ", 'ペ': "ﾍﾟ", 'ポ': "ﾎﾟ",
+	'ヴ': "ｳﾞ",
+}
+
+// xlsxHalfToFullKana 保存Excel DBCS/JIS函数半角片假名到全角片假名只读映射表
+var xlsxHalfToFullKana = map[rune]rune{
+	'｡': '。', '｢': '「', '｣': '」', '､': '、', '･': '・',
+	'ｦ': 'ヲ', 'ｧ': 'ァ', 'ｨ': 'ィ', 'ｩ': 'ゥ', 'ｪ': 'ェ', 'ｫ': 'ォ',
+	'ｬ': 'ャ', 'ｭ': 'ュ', 'ｮ': 'ョ', 'ｯ': 'ッ', 'ｰ': 'ー',
+	'ｱ': 'ア', 'ｲ': 'イ', 'ｳ': 'ウ', 'ｴ': 'エ', 'ｵ': 'オ',
+	'ｶ': 'カ', 'ｷ': 'キ', 'ｸ': 'ク', 'ｹ': 'ケ', 'ｺ': 'コ',
+	'ｻ': 'サ', 'ｼ': 'シ', 'ｽ': 'ス', 'ｾ': 'セ', 'ｿ': 'ソ',
+	'ﾀ': 'タ', 'ﾁ': 'チ', 'ﾂ': 'ツ', 'ﾃ': 'テ', 'ﾄ': 'ト',
+	'ﾅ': 'ナ', 'ﾆ': 'ニ', 'ﾇ': 'ヌ', 'ﾈ': 'ネ', 'ﾉ': 'ノ',
+	'ﾊ': 'ハ', 'ﾋ': 'ヒ', 'ﾌ': 'フ', 'ﾍ': 'ヘ', 'ﾎ': 'ホ',
+	'ﾏ': 'マ', 'ﾐ': 'ミ', 'ﾑ': 'ム', 'ﾒ': 'メ', 'ﾓ': 'モ',
+	'ﾔ': 'ヤ', 'ﾕ': 'ユ', 'ﾖ': 'ヨ',
+	'ﾗ': 'ラ', 'ﾘ': 'リ', 'ﾙ': 'ル', 'ﾚ': 'レ', 'ﾛ': 'ロ',
+	'ﾜ': 'ワ', 'ﾝ': 'ン', 'ﾞ': '゛', 'ﾟ': '゜',
+}
+
+// xlsxKanaDakuten 保存半角片假名浊音合成只读映射表
+var xlsxKanaDakuten = map[rune]rune{
+	'ｳ': 'ヴ', 'ｶ': 'ガ', 'ｷ': 'ギ', 'ｸ': 'グ', 'ｹ': 'ゲ', 'ｺ': 'ゴ',
+	'ｻ': 'ザ', 'ｼ': 'ジ', 'ｽ': 'ズ', 'ｾ': 'ゼ', 'ｿ': 'ゾ',
+	'ﾀ': 'ダ', 'ﾁ': 'ヂ', 'ﾂ': 'ヅ', 'ﾃ': 'デ', 'ﾄ': 'ド',
+	'ﾊ': 'バ', 'ﾋ': 'ビ', 'ﾌ': 'ブ', 'ﾍ': 'ベ', 'ﾎ': 'ボ',
+}
+
+// xlsxKanaHandakuten 保存半角片假名半浊音合成只读映射表
+var xlsxKanaHandakuten = map[rune]rune{
+	'ﾊ': 'パ', 'ﾋ': 'ピ', 'ﾌ': 'プ', 'ﾍ': 'ペ', 'ﾎ': 'ポ',
+}
+
+// xlsxRomanTable 保存Excel ROMAN函数各简化级别的数值符号只读对照表
+var xlsxRomanTable = []struct {
+	val int
+	sym string
+	lvl int
+}{
+	{1000, "M", 0},
+	{999, "IM", 4}, {995, "VM", 3}, {990, "XM", 2}, {950, "LM", 1}, {900, "CM", 0},
+	{500, "D", 0},
+	{499, "ID", 4}, {495, "VD", 3}, {490, "XD", 2}, {450, "LD", 1}, {400, "CD", 0},
+	{100, "C", 0},
+	{99, "IC", 2}, {95, "VC", 1}, {90, "XC", 0},
+	{50, "L", 0},
+	{49, "IL", 2}, {45, "VL", 1}, {40, "XL", 0},
+	{10, "X", 0},
+	{9, "IX", 0}, {5, "V", 0}, {4, "IV", 0}, {1, "I", 0},
+}
+
 // xlsxFormulaValKind 表示公式求值结果的运行时类型
 type xlsxFormulaValKind uint8
 
@@ -146,6 +218,7 @@ type xlsxFormulaValue struct {
 	lambdaParams []string
 	lambdaBody   *xlsxExpr
 	lambdaEnv    map[string]xlsxFormulaValue
+	omitted      bool
 }
 
 // xlsxToken 表示公式词法分析出的单个词法单元
@@ -1677,52 +1750,100 @@ func xlsxCompareScalar(a, b xlsxFormulaValue) (int, string) {
 func xlsxWildcardMatch(pattern, text string) bool {
 	p := []rune(strings.ToLower(pattern))
 	t := []rune(strings.ToLower(text))
-	return xlsxWildcardMatchRunes(p, t, 0, 0)
+	return xlsxWildcardMatchRunes(p, t)
 }
 
-// xlsxWildcardMatchRunes 递归匹配规范化后的通配符与目标文本切片
-// 入参: p 模式rune切片, t 文本rune切片, pi 当前模式下标, ti 当前文本下标
+// xlsxWildcardMatchRunes 使用双指针迭代线性算法匹配规范化后的通配符与目标文本切片（支持*、?与~转义）
+// 入参: p 模式rune切片, t 文本rune切片
 // 返回: bool 是否匹配成功
-func xlsxWildcardMatchRunes(p, t []rune, pi, ti int) bool {
-	for pi < len(p) {
-		if p[pi] == '~' && pi+1 < len(p) {
-			pi++
-			if ti >= len(t) || t[ti] != p[pi] {
-				return false
+func xlsxWildcardMatchRunes(p, t []rune) bool {
+	pi, ti := 0, 0
+	starP, starT := -1, 0
+	for ti < len(t) {
+		if pi < len(p) && p[pi] == '~' && pi+1 < len(p) {
+			if t[ti] == p[pi+1] {
+				pi += 2
+				ti++
+				continue
 			}
-			pi++
-			ti++
-			continue
-		}
-		if p[pi] == '*' {
+		} else if pi < len(p) && p[pi] == '*' {
 			for pi < len(p) && p[pi] == '*' {
 				pi++
 			}
-			if pi == len(p) {
-				return true
-			}
-			for k := ti; k <= len(t); k++ {
-				if xlsxWildcardMatchRunes(p, t, pi, k) {
-					return true
-				}
-			}
-			return false
-		}
-		if p[pi] == '?' {
-			if ti >= len(t) {
-				return false
-			}
+			starP = pi
+			starT = ti
+			continue
+		} else if pi < len(p) && (p[pi] == '?' || p[pi] == t[ti]) {
 			pi++
 			ti++
 			continue
 		}
-		if ti >= len(t) || t[ti] != p[pi] {
+		if starP >= 0 {
+			starT++
+			ti = starT
+			pi = starP
+			continue
+		}
+		return false
+	}
+	for pi < len(p) && p[pi] == '*' {
+		pi++
+	}
+	return pi == len(p)
+}
+
+// xlsxAppendWildcardSuffix 为SEARCH/SEARCHB通配符模式尾部安全追加未转义通配符*以支持前缀子串线性匹配
+// 入参: p 小写规范化后的模式rune切片
+// 返回: []rune 尾部含未转义通配符*的模式切片
+func xlsxAppendWildcardSuffix(p []rune) []rune {
+	n := len(p)
+	if n == 0 {
+		return []rune{'*'}
+	}
+	if p[n-1] == '*' {
+		tildes := 0
+		for i := n - 2; i >= 0 && p[i] == '~'; i-- {
+			tildes++
+		}
+		if tildes%2 == 0 {
+			return p
+		}
+		return append(p, '*')
+	}
+	tildes := 0
+	for i := n - 1; i >= 0 && p[i] == '~'; i-- {
+		tildes++
+	}
+	if tildes%2 == 1 {
+		return append(p, '~', '*')
+	}
+	return append(p, '*')
+}
+
+// xlsxHasPrefixFold 零分配判断目标字符串是否按大小写不敏感规则以指定前缀开头
+// 入参: s 目标字符串, prefix 前缀字符串
+// 返回: bool 是否匹配该前缀
+func xlsxHasPrefixFold(s, prefix string) bool {
+	if len(prefix) == 0 {
+		return true
+	}
+	if len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix) {
+		return true
+	}
+	si, pi := 0, 0
+	for pi < len(prefix) {
+		if si >= len(s) {
 			return false
 		}
-		pi++
-		ti++
+		sr, sn := utf8.DecodeRuneInString(s[si:])
+		pr, pn := utf8.DecodeRuneInString(prefix[pi:])
+		if sr != pr && unicode.ToLower(sr) != unicode.ToLower(pr) {
+			return false
+		}
+		si += sn
+		pi += pn
 	}
-	return ti == len(t)
+	return true
 }
 
 // xlsxMatchCriteria 按Excel SUMIF/COUNTIF/AVERAGEIF/MAXIFS/MINIFS条件表达式判断候选值是否匹配（通配符仅匹配文本）
@@ -2737,6 +2858,1008 @@ func xlsxParseTimeText(raw string) (float64, bool) {
 	return 0, false
 }
 
+// xlsxDBCSCharBytes 返回单个Unicode字符在Excel DBCS字节函数中的字节数（ASCII与半角片假名为1，其余为2）
+// 入参: r Unicode码点
+// 返回: int DBCS字节数(1或2)
+func xlsxDBCSCharBytes(r rune) int {
+	if r <= 0x7F || (r >= 0xFF61 && r <= 0xFF9F) {
+		return 1
+	}
+	return 2
+}
+
+// xlsxDBCSByteLen 计算字符串的Excel DBCS字节总长度
+// 入参: s 目标字符串
+// 返回: int DBCS字节总长度
+func xlsxDBCSByteLen(s string) int {
+	total := 0
+	for _, r := range s {
+		total += xlsxDBCSCharBytes(r)
+	}
+	return total
+}
+
+// xlsxASCText 将全角ASCII字母数字标点、全角空格与全角片假名转换为半角字符（Excel ASC语义）
+// 入参: s 原始文本字符串
+// 返回: string 半角转换后的字符串
+func xlsxASCText(s string) string {
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for _, r := range s {
+		if r == 0x3000 {
+			sb.WriteByte(' ')
+		} else if r >= 0xFF01 && r <= 0xFF5E {
+			sb.WriteRune(r - 0xFEE0)
+		} else if h, ok := xlsxFullToHalfKana[r]; ok {
+			sb.WriteString(h)
+		} else {
+			sb.WriteRune(r)
+		}
+	}
+	return sb.String()
+}
+
+// xlsxDBCSText 将半角ASCII字母数字标点、空格与半角片假名（含浊/半浊音合成）转换为全角字符（Excel DBCS/JIS语义）
+// 入参: s 原始文本字符串
+// 返回: string 全角转换后的字符串
+func xlsxDBCSText(s string) string {
+	rs := []rune(s)
+	var sb strings.Builder
+	sb.Grow(len(s) * 2)
+	for i := 0; i < len(rs); i++ {
+		r := rs[i]
+		if r == ' ' {
+			sb.WriteRune(0x3000)
+			continue
+		}
+		if r >= 0x21 && r <= 0x7E {
+			sb.WriteRune(r + 0xFEE0)
+			continue
+		}
+		if i+1 < len(rs) {
+			if rs[i+1] == 'ﾞ' {
+				if comb, ok := xlsxKanaDakuten[r]; ok {
+					sb.WriteRune(comb)
+					i++
+					continue
+				}
+			} else if rs[i+1] == 'ﾟ' {
+				if comb, ok := xlsxKanaHandakuten[r]; ok {
+					sb.WriteRune(comb)
+					i++
+					continue
+				}
+			}
+		}
+		if f, ok := xlsxHalfToFullKana[r]; ok {
+			sb.WriteRune(f)
+			continue
+		}
+		sb.WriteRune(r)
+	}
+	return sb.String()
+}
+
+// xlsxFormatValueToText 按Excel365 VALUETOTEXT规范将标量公式值格式化为简洁或严格文本表示
+// 入参: v 标量公式值, strict 是否采用严格模式(format=1)
+// 返回: string 文本表示
+func xlsxFormatValueToText(v xlsxFormulaValue, strict bool) string {
+	switch v.kind {
+	case xlsxValEmpty:
+		return ""
+	case xlsxValNum:
+		return xlsxFormatGeneralNumber(v.num)
+	case xlsxValBool:
+		if v.bval {
+			return "TRUE"
+		}
+		return "FALSE"
+	case xlsxValErr:
+		return v.str
+	case xlsxValStr:
+		if strict {
+			return `"` + strings.ReplaceAll(v.str, `"`, `""`) + `"`
+		}
+		return v.str
+	default:
+		return ""
+	}
+}
+
+// xlsxCalcIPMT 计算等额本息或等额期初年金指定期次的利息部分
+// 入参: rate 每期利率, per 目标期次, nper 总期数, pv 现值, fv 终值, tp 付款时间类型(0期末1期初)
+// 返回: float64 该期利息金额
+func xlsxCalcIPMT(rate, per, nper, pv, fv float64, tp int) float64 {
+	pmt := xlsxCalcPMT(rate, nper, pv, fv, tp)
+	if tp == 1 && per == 1 {
+		return 0
+	}
+	var bal float64
+	if tp == 1 {
+		bal = xlsxCalcFV(rate, per-1, pmt, pv, 1) - pmt
+	} else {
+		bal = xlsxCalcFV(rate, per-1, pmt, pv, 0)
+	}
+	ipmt := bal * rate
+	if tp == 1 {
+		ipmt /= (1 + rate)
+	}
+	return ipmt
+}
+
+// xlsxShiftMonthEnd 将日期按月数偏移并在源日期为月末时对齐目标月月末
+// 入参: base 基准日期, monthsDelta 月数偏移量, keepEOM 源日期是否为月末
+// 返回: time.Time 偏移并月末对齐后的日期
+func xlsxShiftMonthEnd(base time.Time, monthsDelta int, keepEOM bool) time.Time {
+	y := base.Year()
+	m := int(base.Month()) - 1 + monthsDelta
+	for m < 0 {
+		m += 12
+		y--
+	}
+	y += m / 12
+	m %= 12
+	mon := time.Month(m + 1)
+	maxD := xlsxDaysInMonth(y, mon)
+	d := base.Day()
+	if keepEOM || d > maxD {
+		d = maxD
+	}
+	return time.Date(y, mon, d, 0, 0, 0, 0, time.UTC)
+}
+
+// xlsxBondCouponInfo 计算固定收益债券剩余付息期数N与计息期天数参数DSC、E、A
+// 入参: settlement 结算日序列号, maturity 到期日序列号, freq 年付息频率(1/2/4), basis 日计数基准(0..4), date1904 是否启用1904历法
+// 返回: int 剩余付息次数N, float64 结算日至下期付息日天数DSC, float64 当期付息周期天数E, float64 上期付息日至结算日天数A, bool 参数是否有效
+func xlsxBondCouponInfo(settlement, maturity float64, freq, basis int, date1904 bool) (int, float64, float64, float64, bool) {
+	if (freq != 1 && freq != 2 && freq != 4) || basis < 0 || basis > 4 {
+		return 0, 0, 0, 0, false
+	}
+	settleF := math.Floor(settlement)
+	matF := math.Floor(maturity)
+	if settleF >= matF {
+		return 0, 0, 0, 0, false
+	}
+	settleT := xlsxSerialToTime(settleF, date1904)
+	matT := xlsxSerialToTime(matF, date1904)
+	keepEOM := matT.Day() == xlsxDaysInMonth(matT.Year(), matT.Month())
+	step := 12 / freq
+	n := 0
+	var pcd, ncd time.Time
+	for k := 1; k <= 4000; k++ {
+		cand := xlsxShiftMonthEnd(matT, -k*step, keepEOM)
+		if !cand.After(settleT) {
+			n = k
+			pcd = cand
+			ncd = xlsxShiftMonthEnd(matT, -(k-1)*step, keepEOM)
+			break
+		}
+	}
+	if n == 0 {
+		return 0, 0, 0, 0, false
+	}
+	var eDays, aDays, dsc float64
+	switch basis {
+	case 0, 4:
+		eDays = 360.0 / float64(freq)
+		aDays = float64(xlsxDays360(pcd, settleT, basis == 4))
+		dsc = eDays - aDays
+		if dsc < 0 {
+			dsc = 0
+		}
+	case 1:
+		eDays = ncd.Sub(pcd).Hours() / 24.0
+		aDays = settleT.Sub(pcd).Hours() / 24.0
+		dsc = ncd.Sub(settleT).Hours() / 24.0
+	case 2:
+		eDays = 360.0 / float64(freq)
+		aDays = settleT.Sub(pcd).Hours() / 24.0
+		dsc = ncd.Sub(settleT).Hours() / 24.0
+	case 3:
+		eDays = 365.0 / float64(freq)
+		aDays = settleT.Sub(pcd).Hours() / 24.0
+		dsc = ncd.Sub(settleT).Hours() / 24.0
+	}
+	if eDays <= 0 {
+		return 0, 0, 0, 0, false
+	}
+	return n, dsc, eDays, aDays, true
+}
+
+// xlsxCalcBondPrice 根据付息期数与计息参数计算每百元面值债券净价
+// 入参: n 剩余付息次数, dsc 距下次付息天数, eDays 付息周期天数, aDays 已计息天数, rate 票面年利率, yld 到期收益率, redemption 到期兑付价, freq 年付息频率
+// 返回: float64 债券净价
+func xlsxCalcBondPrice(n int, dsc, eDays, aDays, rate, yld, redemption float64, freq int) float64 {
+	ff := float64(freq)
+	cpn := 100.0 * rate / ff
+	if n == 1 {
+		t1 := redemption + cpn
+		t2 := (yld/ff)*(dsc/eDays) + 1.0
+		return t1/t2 - cpn*(aDays/eDays)
+	}
+	base := 1.0 + yld/ff
+	frac := dsc / eDays
+	sum := redemption / math.Pow(base, float64(n-1)+frac)
+	for k := 1; k <= n; k++ {
+		sum += cpn / math.Pow(base, float64(k-1)+frac)
+	}
+	return sum - cpn*(aDays/eDays)
+}
+
+// xlsxNormPDF 计算标准正态分布概率密度函数值
+// 入参: z 标准正态随机变量值
+// 返回: float64 概率密度值
+func xlsxNormPDF(z float64) float64 {
+	return math.Exp(-0.5*z*z) / math.Sqrt(2.0*math.Pi)
+}
+
+// xlsxNormCDF 计算标准正态分布累积分布函数值
+// 入参: z 标准正态随机变量值
+// 返回: float64 累积概率值
+func xlsxNormCDF(z float64) float64 {
+	return 0.5 * math.Erfc(-z/math.Sqrt2)
+}
+
+// xlsxNormSInv 使用Acklam有理逼近与Halley迭代求解标准正态分布反函数（误差小于1e-14）
+// 入参: p 累积概率值(0<p<1)
+// 返回: float64 对应的标准正态分位点, bool 参数是否合法
+func xlsxNormSInv(p float64) (float64, bool) {
+	if p <= 0 || p >= 1 || math.IsNaN(p) {
+		return 0, false
+	}
+	const (
+		a1 = -3.969683028665376e+01
+		a2 = 2.209460984245205e+02
+		a3 = -2.759285104469687e+02
+		a4 = 1.383577518672690e+02
+		a5 = -3.066479806614716e+01
+		a6 = 2.506628277459239e+00
+		b1 = -5.447609879822406e+01
+		b2 = 1.615858368580409e+02
+		b3 = -1.556989798598866e+02
+		b4 = 6.680131188771972e+01
+		b5 = -1.328068155288572e+01
+		c1 = -7.784894002430293e-03
+		c2 = -3.223964580411365e-01
+		c3 = -2.400758277161838e+00
+		c4 = -2.549732539343734e+00
+		c5 = 4.374664141464968e+00
+		c6 = 2.938163982698783e+00
+		d1 = 7.784695709041462e-03
+		d2 = 3.224671290700398e-01
+		d3 = 2.445134137142996e+00
+		d4 = 3.754408661907416e+00
+	)
+	const pLow = 0.02425
+	const pHigh = 1.0 - pLow
+	var x float64
+	if p < pLow {
+		q := math.Sqrt(-2.0 * math.Log(p))
+		x = (((((c1*q+c2)*q+c3)*q+c4)*q+c5)*q + c6) / ((((d1*q+d2)*q+d3)*q+d4)*q + 1.0)
+	} else if p <= pHigh {
+		q := p - 0.5
+		r := q * q
+		x = (((((a1*r+a2)*r+a3)*r+a4)*r+a5)*r + a6) * q / (((((b1*r+b2)*r+b3)*r+b4)*r+b5)*r + 1.0)
+	} else {
+		q := math.Sqrt(-2.0 * math.Log(1.0-p))
+		x = -(((((c1*q+c2)*q+c3)*q+c4)*q+c5)*q + c6) / ((((d1*q+d2)*q+d3)*q+d4)*q + 1.0)
+	}
+	for iter := 0; iter < 2; iter++ {
+		err := xlsxNormCDF(x) - p
+		pdf := xlsxNormPDF(x)
+		if pdf == 0 {
+			break
+		}
+		u := err / pdf
+		x -= u / (1.0 + 0.5*x*u)
+	}
+	return x, true
+}
+
+// xlsxBetaCF 使用Modified Lentz算法计算正则化不完全Beta函数的连分数因子
+// 入参: a 形状参数a, b 形状参数b, x 自变量值
+// 返回: float64 连分数因子
+func xlsxBetaCF(a, b, x float64) float64 {
+	const fpMin = 1e-300
+	const eps = 3e-15
+	qab := a + b
+	qap := a + 1.0
+	qam := a - 1.0
+	c := 1.0
+	d := 1.0 - qab*x/qap
+	if math.Abs(d) < fpMin {
+		d = fpMin
+	}
+	d = 1.0 / d
+	h := d
+	for m := 1; m <= 200; m++ {
+		mf := float64(m)
+		m2 := 2.0 * mf
+		aa := mf * (b - mf) * x / ((qam + m2) * (a + m2))
+		d = 1.0 + aa*d
+		if math.Abs(d) < fpMin {
+			d = fpMin
+		}
+		c = 1.0 + aa/c
+		if math.Abs(c) < fpMin {
+			c = fpMin
+		}
+		d = 1.0 / d
+		h *= d * c
+		aa = -(a + mf) * (qab + mf) * x / ((a + m2) * (qap + m2))
+		d = 1.0 + aa*d
+		if math.Abs(d) < fpMin {
+			d = fpMin
+		}
+		c = 1.0 + aa/c
+		if math.Abs(c) < fpMin {
+			c = fpMin
+		}
+		d = 1.0 / d
+		del := d * c
+		h *= del
+		if math.Abs(del-1.0) < eps {
+			break
+		}
+	}
+	return h
+}
+
+// xlsxRegIncompleteBeta 计算正则化不完全Beta函数I_x(a,b)
+// 入参: a 形状参数a(>0), b 形状参数b(>0), x 上限值[0,1]
+// 返回: float64 正则化不完全Beta函数值
+func xlsxRegIncompleteBeta(a, b, x float64) float64 {
+	if x <= 0 {
+		return 0
+	}
+	if x >= 1 {
+		return 1
+	}
+	la, _ := math.Lgamma(a)
+	lb, _ := math.Lgamma(b)
+	lab, _ := math.Lgamma(a + b)
+	bt := math.Exp(lab - la - lb + a*math.Log(x) + b*math.Log(1.0-x))
+	if x < (a+1.0)/(a+b+2.0) {
+		return bt * xlsxBetaCF(a, b, x) / a
+	}
+	return 1.0 - bt*xlsxBetaCF(b, a, 1.0-x)/b
+}
+
+// xlsxRegIncompleteGammaPQ 计算下正则化与上正则化不完全Gamma函数P(a,x)和Q(a,x)
+// 入参: a 形状参数a(>0), x 非负自变量值
+// 返回: float64 下正则化P(a,x), float64 上正则化Q(a,x)
+func xlsxRegIncompleteGammaPQ(a, x float64) (float64, float64) {
+	if x <= 0 {
+		return 0, 1
+	}
+	const eps = 3e-15
+	const fpMin = 1e-300
+	la, _ := math.Lgamma(a)
+	if x < a+1.0 {
+		ap := a
+		sum := 1.0 / a
+		del := sum
+		for n := 1; n <= 500; n++ {
+			ap += 1.0
+			del *= x / ap
+			sum += del
+			if math.Abs(del) < math.Abs(sum)*eps {
+				break
+			}
+		}
+		p := sum * math.Exp(-x+a*math.Log(x)-la)
+		if p > 1 {
+			p = 1
+		}
+		if p < 0 {
+			p = 0
+		}
+		return p, 1.0 - p
+	}
+	b := x + 1.0 - a
+	c := 1.0 / fpMin
+	d := 1.0 / b
+	h := d
+	for i := 1; i <= 500; i++ {
+		an := -float64(i) * (float64(i) - a)
+		b += 2.0
+		d = an*d + b
+		if math.Abs(d) < fpMin {
+			d = fpMin
+		}
+		c = b + an/c
+		if math.Abs(c) < fpMin {
+			c = fpMin
+		}
+		d = 1.0 / d
+		del := d * c
+		h *= del
+		if math.Abs(del-1.0) < eps {
+			break
+		}
+	}
+	q := math.Exp(-x+a*math.Log(x)-la) * h
+	if q > 1 {
+		q = 1
+	}
+	if q < 0 {
+		q = 0
+	}
+	return 1.0 - q, q
+}
+
+// xlsxTDistPDF 计算学生t分布概率密度函数值
+// 入参: x 随机变量值, df 自由度(>=1)
+// 返回: float64 概率密度值
+func xlsxTDistPDF(x, df float64) float64 {
+	l1, _ := math.Lgamma((df + 1.0) * 0.5)
+	l2, _ := math.Lgamma(df * 0.5)
+	return math.Exp(l1 - l2 - 0.5*math.Log(df*math.Pi) - 0.5*(df+1.0)*math.Log(1.0+x*x/df))
+}
+
+// xlsxTDistCDF 计算学生t分布左尾累积分布函数值
+// 入参: x 随机变量值, df 自由度(>=1)
+// 返回: float64 累积概率值
+func xlsxTDistCDF(x, df float64) float64 {
+	if x == 0 {
+		return 0.5
+	}
+	ib := xlsxRegIncompleteBeta(df*0.5, 0.5, df/(df+x*x))
+	if x > 0 {
+		return 1.0 - 0.5*ib
+	}
+	return 0.5 * ib
+}
+
+// xlsxTInv 使用对称化二分与Newton法高精度求解学生t分布左尾反函数
+// 入参: p 左尾累积概率(0<p<1), df 自由度(>=1)
+// 返回: float64 对应t分位点, bool 参数是否有效
+func xlsxTInv(p, df float64) (float64, bool) {
+	if p <= 0 || p >= 1 || df < 1 || math.IsNaN(p) || math.IsNaN(df) {
+		return 0, false
+	}
+	if math.Abs(p-0.5) < 1e-15 {
+		return 0, true
+	}
+	sign := 1.0
+	target := p
+	if p < 0.5 {
+		sign = -1.0
+		target = 1.0 - p
+	}
+	if df == 1 {
+		return sign * math.Tan(math.Pi*(target-0.5)), true
+	}
+	z, ok := xlsxNormSInv(target)
+	if !ok {
+		return 0, false
+	}
+	x := z + (z*z*z+z)/(4.0*df)
+	if x < 0 {
+		x = 0
+	}
+	lo, hi := 0.0, math.Max(x*2.0, 2.0)
+	for xlsxTDistCDF(hi, df) < target && hi < 1e12 {
+		hi *= 2.0
+	}
+	for iter := 0; iter < 60; iter++ {
+		if x <= lo || x >= hi {
+			x = 0.5 * (lo + hi)
+		}
+		f := xlsxTDistCDF(x, df) - target
+		if math.Abs(f) < 1e-14 {
+			break
+		}
+		if f < 0 {
+			lo = x
+		} else {
+			hi = x
+		}
+		pdf := xlsxTDistPDF(x, df)
+		if pdf > 1e-300 {
+			next := x - f/pdf
+			if next > lo && next < hi {
+				if math.Abs(next-x) < 1e-13*(1.0+math.Abs(x)) {
+					x = next
+					break
+				}
+				x = next
+				continue
+			}
+		}
+		x = 0.5 * (lo + hi)
+	}
+	return sign * x, true
+}
+
+// xlsxChisqPDF 计算卡方分布概率密度函数值
+// 入参: x 非负随机变量值, df 自由度(>=1)
+// 返回: float64 概率密度值
+func xlsxChisqPDF(x, df float64) float64 {
+	if x < 0 {
+		return 0
+	}
+	k := df * 0.5
+	if x == 0 {
+		if df == 2 {
+			return 0.5
+		}
+		if df > 2 {
+			return 0
+		}
+		return math.Inf(1)
+	}
+	lk, _ := math.Lgamma(k)
+	return math.Exp((k-1.0)*math.Log(x) - 0.5*x - k*math.Ln2 - lk)
+}
+
+// xlsxChisqInv 使用Wilson-Hilferty初值与带界Newton法求解卡方分布左尾反函数
+// 入参: p 左尾累积概率[0,1), df 自由度(>=1)
+// 返回: float64 对应卡方分位点, bool 参数是否有效
+func xlsxChisqInv(p, df float64) (float64, bool) {
+	if p < 0 || p >= 1 || df < 1 || math.IsNaN(p) || math.IsNaN(df) {
+		return 0, false
+	}
+	if p == 0 {
+		return 0, true
+	}
+	k := df * 0.5
+	z, _ := xlsxNormSInv(p)
+	t := 1.0 - 2.0/(9.0*df) + z*math.Sqrt(2.0/(9.0*df))
+	x := df * t * t * t
+	if t <= 0 || x <= 0 || math.IsNaN(x) {
+		x = math.Max(1e-6, df*0.1)
+	}
+	lo, hi := 0.0, math.Max(x*2.0, df+10.0)
+	for {
+		cp, _ := xlsxRegIncompleteGammaPQ(k, hi*0.5)
+		if cp >= p || hi > 1e12 {
+			break
+		}
+		hi *= 2.0
+	}
+	for iter := 0; iter < 80; iter++ {
+		if x <= lo || x >= hi {
+			x = 0.5 * (lo + hi)
+		}
+		cp, _ := xlsxRegIncompleteGammaPQ(k, x*0.5)
+		f := cp - p
+		if math.Abs(f) < 1e-14 {
+			break
+		}
+		if f < 0 {
+			lo = x
+		} else {
+			hi = x
+		}
+		pdf := xlsxChisqPDF(x, df)
+		if pdf > 1e-300 && !math.IsInf(pdf, 0) {
+			next := x - f/pdf
+			if next > lo && next < hi {
+				if math.Abs(next-x) < 1e-13*(1.0+math.Abs(x)) {
+					x = next
+					break
+				}
+				x = next
+				continue
+			}
+		}
+		x = 0.5 * (lo + hi)
+	}
+	return x, true
+}
+
+// xlsxMatrixDet 使用部分选主元高斯消元计算n×n实数方阵行列式
+// 入参: mat n×n实数方阵
+// 返回: float64 行列式值
+func xlsxMatrixDet(mat [][]float64) float64 {
+	n := len(mat)
+	a := make([][]float64, n)
+	for i := 0; i < n; i++ {
+		a[i] = append([]float64(nil), mat[i]...)
+	}
+	det := 1.0
+	for col := 0; col < n; col++ {
+		pivot := col
+		maxAbs := math.Abs(a[col][col])
+		for r := col + 1; r < n; r++ {
+			if v := math.Abs(a[r][col]); v > maxAbs {
+				maxAbs = v
+				pivot = r
+			}
+		}
+		if maxAbs < 1e-15 {
+			return 0
+		}
+		if pivot != col {
+			a[col], a[pivot] = a[pivot], a[col]
+			det = -det
+		}
+		pivVal := a[col][col]
+		det *= pivVal
+		for r := col + 1; r < n; r++ {
+			factor := a[r][col] / pivVal
+			for c := col + 1; c < n; c++ {
+				a[r][c] -= factor * a[col][c]
+			}
+		}
+	}
+	return det
+}
+
+// xlsxMatrixInverse 使用部分选主元Gauss-Jordan消元计算n×n实数方阵逆矩阵
+// 入参: mat n×n实数方阵
+// 返回: [][]float64 逆矩阵, bool 矩阵是否可逆
+func xlsxMatrixInverse(mat [][]float64) ([][]float64, bool) {
+	n := len(mat)
+	aug := make([][]float64, n)
+	for i := 0; i < n; i++ {
+		row := make([]float64, 2*n)
+		copy(row[:n], mat[i])
+		row[n+i] = 1.0
+		aug[i] = row
+	}
+	for col := 0; col < n; col++ {
+		pivot := col
+		maxAbs := math.Abs(aug[col][col])
+		for r := col + 1; r < n; r++ {
+			if v := math.Abs(aug[r][col]); v > maxAbs {
+				maxAbs = v
+				pivot = r
+			}
+		}
+		if maxAbs < 1e-12 {
+			return nil, false
+		}
+		if pivot != col {
+			aug[col], aug[pivot] = aug[pivot], aug[col]
+		}
+		pivVal := aug[col][col]
+		for c := 0; c < 2*n; c++ {
+			aug[col][c] /= pivVal
+		}
+		for r := 0; r < n; r++ {
+			if r == col {
+				continue
+			}
+			factor := aug[r][col]
+			if factor == 0 {
+				continue
+			}
+			for c := 0; c < 2*n; c++ {
+				aug[r][c] -= factor * aug[col][c]
+			}
+		}
+	}
+	inv := make([][]float64, n)
+	for i := 0; i < n; i++ {
+		inv[i] = append([]float64(nil), aug[i][n:]...)
+	}
+	return inv, true
+}
+
+// xlsxLinestSolve 对多元线性回归设计矩阵求解最小二乘系数、标准误与完整方差分析统计量
+// 入参: ys 因变量向量, xs 自变量矩阵(每行一个观测、每列一个特征), withConst 是否包含截距项
+// 返回: []float64 按Excel逆序排列的系数[mp..m1,b], []float64 对应标准误切片, [6]float64 统计量[R2,seY,F,df,ssReg,ssResid], string 错误码
+func xlsxLinestSolve(ys []float64, xs [][]float64, withConst bool) ([]float64, []float64, [6]float64, string) {
+	n := len(ys)
+	if n == 0 || len(xs) != n {
+		return nil, nil, [6]float64{}, xlsxErrValue
+	}
+	p := len(xs[0])
+	cols := p
+	if withConst {
+		cols = p + 1
+	}
+	if cols == 0 {
+		return nil, nil, [6]float64{}, xlsxErrValue
+	}
+	design := make([][]float64, n)
+	for i := 0; i < n; i++ {
+		row := make([]float64, cols)
+		for j := 0; j < p; j++ {
+			row[j] = xs[i][p-1-j]
+		}
+		if withConst {
+			row[p] = 1.0
+		}
+		design[i] = row
+	}
+	xtx := make([][]float64, cols)
+	xty := make([]float64, cols)
+	for i := 0; i < cols; i++ {
+		xtx[i] = make([]float64, cols)
+		for j := 0; j < cols; j++ {
+			s := 0.0
+			for k := 0; k < n; k++ {
+				s += design[k][i] * design[k][j]
+			}
+			xtx[i][j] = s
+		}
+		sy := 0.0
+		for k := 0; k < n; k++ {
+			sy += design[k][i] * ys[k]
+		}
+		xty[i] = sy
+	}
+	inv, ok := xlsxMatrixInverse(xtx)
+	if !ok {
+		return nil, nil, [6]float64{}, xlsxErrNum
+	}
+	beta := make([]float64, cols)
+	for i := 0; i < cols; i++ {
+		s := 0.0
+		for j := 0; j < cols; j++ {
+			s += inv[i][j] * xty[j]
+		}
+		beta[i] = s
+	}
+	outBeta := make([]float64, p+1)
+	if withConst {
+		copy(outBeta, beta)
+	} else {
+		copy(outBeta[:p], beta)
+		outBeta[p] = 0
+	}
+	meanY := 0.0
+	for _, y := range ys {
+		meanY += y
+	}
+	meanY /= float64(n)
+	ssResid := 0.0
+	ssTotal := 0.0
+	for i := 0; i < n; i++ {
+		yhat := 0.0
+		for j := 0; j < cols; j++ {
+			yhat += design[i][j] * beta[j]
+		}
+		res := ys[i] - yhat
+		ssResid += res * res
+		if withConst {
+			dy := ys[i] - meanY
+			ssTotal += dy * dy
+		} else {
+			ssTotal += ys[i] * ys[i]
+		}
+	}
+	ssReg := ssTotal - ssResid
+	if ssReg < 0 {
+		ssReg = 0
+	}
+	r2 := 1.0
+	if ssTotal > 0 {
+		r2 = ssReg / ssTotal
+	}
+	df := float64(n - cols)
+	seY := 0.0
+	fStat := math.NaN()
+	if df > 0 {
+		mse := ssResid / df
+		seY = math.Sqrt(math.Max(0, mse))
+		if mse > 0 && p > 0 {
+			fStat = (ssReg / float64(p)) / mse
+		}
+	}
+	seOut := make([]float64, p+1)
+	for i := 0; i < p+1; i++ {
+		seOut[i] = math.NaN()
+	}
+	if df > 0 {
+		mse := ssResid / df
+		for i := 0; i < cols; i++ {
+			seOut[i] = math.Sqrt(math.Max(0, inv[i][i]*mse))
+		}
+	}
+	return outBeta, seOut, [6]float64{r2, seY, fStat, df, ssReg, ssResid}, ""
+}
+
+// xlsxGCDUint64 计算两个非负64位整数的最大公约数
+// 入参: a 第一个整数, b 第二个整数
+// 返回: uint64 最大公约数
+func xlsxGCDUint64(a, b uint64) uint64 {
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
+}
+
+// xlsxToRoman 将0..3999整数按Excel指定简化级别(0..4)转换为罗马数字字符串
+// 入参: n 整数值(0..3999), form 简化级别(0经典..4最简)
+// 返回: string 罗马数字字符串, bool 参数是否合法
+func xlsxToRoman(n, form int) (string, bool) {
+	if n < 0 || n > 3999 || form < 0 || form > 4 {
+		return "", false
+	}
+	if n == 0 {
+		return "", true
+	}
+	var sb strings.Builder
+	rem := n
+	for _, it := range xlsxRomanTable {
+		if it.lvl > form {
+			continue
+		}
+		for rem >= it.val {
+			sb.WriteString(it.sym)
+			rem -= it.val
+		}
+	}
+	return sb.String(), true
+}
+
+// xlsxFromRoman 将标准或简化罗马数字字符串（支持可选前导负号）解析为阿拉伯整数
+// 入参: s 罗马数字文本
+// 返回: float64 对应的阿拉伯整数值, bool 是否解析成功
+func xlsxFromRoman(s string) (float64, bool) {
+	t := strings.ToUpper(strings.TrimSpace(s))
+	if t == "" {
+		return 0, true
+	}
+	neg := false
+	if strings.HasPrefix(t, "-") {
+		neg = true
+		t = strings.TrimSpace(t[1:])
+		if t == "" {
+			return 0, false
+		}
+	}
+	valOf := func(c byte) int {
+		switch c {
+		case 'I':
+			return 1
+		case 'V':
+			return 5
+		case 'X':
+			return 10
+		case 'L':
+			return 50
+		case 'C':
+			return 100
+		case 'D':
+			return 500
+		case 'M':
+			return 1000
+		}
+		return 0
+	}
+	total := 0
+	prev := 0
+	for i := 0; i < len(t); i++ {
+		v := valOf(t[i])
+		if v == 0 {
+			return 0, false
+		}
+		if prev > 0 {
+			if prev < v {
+				total -= prev
+			} else {
+				total += prev
+			}
+		}
+		prev = v
+	}
+	total += prev
+	if neg {
+		return float64(-total), true
+	}
+	return float64(total), true
+}
+
+// xlsxParseEngBase 将Excel工程2/8/16进制补码字符串（最多10位）解析为有符号int64
+// 入参: raw 原始进制字符串, base 源进制(2/8/16), bits 补码位宽(10/30/40)
+// 返回: int64 有符号整数值, string Excel错误码
+func xlsxParseEngBase(raw string, base int, bits uint) (int64, string) {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	if s == "" || len(s) > 10 {
+		return 0, xlsxErrNum
+	}
+	var u uint64
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		var d int
+		if c >= '0' && c <= '9' {
+			d = int(c - '0')
+		} else if c >= 'A' && c <= 'F' {
+			d = int(c-'A') + 10
+		} else {
+			return 0, xlsxErrNum
+		}
+		if d >= base {
+			return 0, xlsxErrNum
+		}
+		u = u*uint64(base) + uint64(d)
+	}
+	signBit := uint64(1) << (bits - 1)
+	if u&signBit != 0 {
+		return int64(u) - int64(uint64(1)<<bits), ""
+	}
+	return int64(u), ""
+}
+
+// xlsxFormatEngBase 将有符号int64按Excel工程2/8/16进制补码规则与可选places宽度格式化
+// 入参: v 有符号整数值, base 目标进制(2/8/16), bits 补码位宽(10/30/40), hasPlaces 是否指定显示位数, places 最小显示位数(1..10)
+// 返回: string 格式化后的大写进制字符串, string Excel错误码
+func xlsxFormatEngBase(v int64, base int, bits uint, hasPlaces bool, places int) (string, string) {
+	minV := -(int64(1) << (bits - 1))
+	maxV := (int64(1) << (bits - 1)) - 1
+	if v < minV || v > maxV {
+		return "", xlsxErrNum
+	}
+	if hasPlaces && (places < 1 || places > 10) {
+		return "", xlsxErrNum
+	}
+	if v < 0 {
+		u := uint64(v + (int64(1) << bits))
+		out := strings.ToUpper(strconv.FormatUint(u, base))
+		if len(out) < 10 {
+			out = strings.Repeat("0", 10-len(out)) + out
+		}
+		return out, ""
+	}
+	out := strings.ToUpper(strconv.FormatInt(v, base))
+	if hasPlaces {
+		if len(out) > places {
+			return "", xlsxErrNum
+		}
+		if len(out) < places {
+			out = strings.Repeat("0", places-len(out)) + out
+		}
+	}
+	return out, ""
+}
+
+// xlsxCellFormatCodeForCELL 将Excel数字格式码映射为CELL("format")标准格式代码字符串
+// 入参: code 单元格数字格式码字符串
+// 返回: string CELL("format")标准格式代码
+func xlsxCellFormatCodeForCELL(code string) string {
+	c := strings.TrimSpace(code)
+	if c == "" || strings.EqualFold(c, "General") || strings.EqualFold(c, "G/通用格式") {
+		return "G"
+	}
+	if xlsxIsDateFormat(0, c) {
+		lc := strings.ToLower(c)
+		switch {
+		case strings.Contains(lc, "h") && strings.Contains(lc, "s") && strings.Contains(lc, "am/pm"):
+			return "D7"
+		case strings.Contains(lc, "h") && strings.Contains(lc, "am/pm"):
+			return "D6"
+		case strings.Contains(lc, "h") && strings.Contains(lc, "s"):
+			return "D8"
+		case strings.Contains(lc, "h") && !strings.Contains(lc, "y") && !strings.Contains(lc, "d"):
+			return "D9"
+		case strings.Contains(lc, "y") && strings.Contains(lc, "m") && strings.Contains(lc, "d"):
+			return "D4"
+		default:
+			return "D1"
+		}
+	}
+	sec := xlsxSplitFormatSections(c)[0]
+	dec := 0
+	if dot := strings.IndexByte(sec, '.'); dot >= 0 {
+		for i := dot + 1; i < len(sec); i++ {
+			if sec[i] == '0' || sec[i] == '#' || sec[i] == '?' {
+				dec++
+			} else if sec[i] != '"' && sec[i] != '_' {
+				break
+			}
+		}
+	}
+	suffix := strconv.Itoa(dec)
+	switch {
+	case strings.Contains(sec, "%"):
+		return "P" + suffix
+	case strings.ContainsAny(sec, "Ee") && (strings.Contains(sec, "E+") || strings.Contains(sec, "E-") || strings.Contains(sec, "e+") || strings.Contains(sec, "e-")):
+		return "S" + suffix
+	case strings.ContainsAny(sec, "$¥￥€£"):
+		return "C" + suffix
+	case strings.Contains(sec, ","):
+		return "," + suffix
+	case strings.ContainsAny(sec, "0#"):
+		return "F" + suffix
+	}
+	return "G"
+}
+
 // EvaluateFormulas 重新求值工作簿中全部公式单元格并按样式格式刷新显示文本
 func (wb *Workbook) EvaluateFormulas() {
 	if wb == nil || len(wb.Sheets) == 0 {
@@ -3045,9 +4168,9 @@ func (p *xlsxFormulaParser) parseCallArgs() []*xlsxExpr {
 	if p.peek().kind != xlsxTokRParen && p.peek().kind != xlsxTokEOF {
 		for {
 			if p.peek().kind == xlsxTokComma {
-				args = append(args, &xlsxExpr{kind: xlsxExprLit, lit: xlsxFormulaValue{kind: xlsxValEmpty}})
+				args = append(args, &xlsxExpr{kind: xlsxExprLit, lit: xlsxFormulaValue{kind: xlsxValEmpty, omitted: true}})
 			} else if p.peek().kind == xlsxTokRParen {
-				args = append(args, &xlsxExpr{kind: xlsxExprLit, lit: xlsxFormulaValue{kind: xlsxValEmpty}})
+				args = append(args, &xlsxExpr{kind: xlsxExprLit, lit: xlsxFormulaValue{kind: xlsxValEmpty, omitted: true}})
 				break
 			} else {
 				args = append(args, p.parseCompare())
@@ -4437,6 +5560,8 @@ func (e *xlsxFormulaEval) evalFunction(rawName string, args []*xlsxExpr, sheetId
 		return e.fnTranspose(args, sheetIdx, curRow, curCol)
 	case "MMULT":
 		return e.fnMMult(args, sheetIdx, curRow, curCol)
+	case "MDETERM", "MINVERSE":
+		return e.fnMatrix(fn, args, sheetIdx, curRow, curCol)
 	case "ROW":
 		if len(args) == 0 {
 			return xlsxFormulaNumVal(float64(curRow + 1))
@@ -4487,18 +5612,20 @@ func (e *xlsxFormulaEval) evalFunction(rawName string, args []*xlsxExpr, sheetId
 			return e.derefScalar(e.evalExpr(args[1], sheetIdx, curRow, curCol))
 		}
 		return e.derefScalar(e.evalExpr(args[0], sheetIdx, curRow, curCol))
-	case "ROUND", "ROUNDUP", "ROUNDDOWN", "MROUND", "INT", "TRUNC", "ABS", "MOD", "POWER", "SQRT", "SIGN", "CEILING", "CEILING.MATH", "FLOOR", "FLOOR.MATH", "EXP", "LN", "LOG", "LOG10", "SIN", "COS", "TAN", "RAND", "RANDBETWEEN":
+	case "ROUND", "ROUNDUP", "ROUNDDOWN", "MROUND", "INT", "TRUNC", "ABS", "MOD", "POWER", "SQRT", "SIGN", "CEILING", "CEILING.MATH", "FLOOR", "FLOOR.MATH", "EXP", "LN", "LOG", "LOG10", "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN", "ATAN2", "SINH", "COSH", "TANH", "ASINH", "ACOSH", "ATANH", "RAND", "RANDBETWEEN", "SUMSQ", "GCD", "LCM", "FACT", "COMBIN", "COMBINA", "PERMUT", "EVEN", "ODD", "QUOTIENT", "ROMAN", "ARABIC", "BASE", "DECIMAL", "DEC2HEX", "HEX2DEC", "DEC2BIN", "BIN2DEC", "DEC2OCT", "OCT2DEC", "BIN2HEX", "HEX2BIN", "BIN2OCT", "OCT2BIN", "OCT2HEX", "HEX2OCT":
 		return e.fnMath(fn, args, sheetIdx, curRow, curCol)
-	case "CONCAT", "CONCATENATE", "TEXTJOIN", "LEFT", "RIGHT", "MID", "LEN", "FIND", "SEARCH", "TRIM", "CLEAN", "UPPER", "LOWER", "PROPER", "SUBSTITUTE", "REPLACE", "REPT", "TEXT", "VALUE", "NUMBERVALUE", "FIXED", "EXACT", "CHAR", "CODE", "T", "N":
+	case "CONCAT", "CONCATENATE", "TEXTJOIN", "LEFT", "RIGHT", "MID", "LEN", "FIND", "SEARCH", "TRIM", "CLEAN", "UPPER", "LOWER", "PROPER", "SUBSTITUTE", "REPLACE", "REPT", "TEXT", "VALUE", "NUMBERVALUE", "FIXED", "EXACT", "CHAR", "CODE", "T", "N", "UNICODE", "UNICHAR", "ASC", "DBCS", "JIS", "LENB", "LEFTB", "RIGHTB", "MIDB", "FINDB", "SEARCHB", "REPLACEB", "RMB", "DOLLAR", "VALUETOTEXT", "ARRAYTOTEXT":
 		return e.fnText(fn, args, sheetIdx, curRow, curCol)
-	case "ISBLANK", "ISNUMBER", "ISTEXT", "ISERROR", "ISERR", "ISNA", "ISLOGICAL", "ISFORMULA", "FORMULATEXT", "ERROR.TYPE":
+	case "ISBLANK", "ISNUMBER", "ISTEXT", "ISERROR", "ISERR", "ISNA", "ISLOGICAL", "ISFORMULA", "FORMULATEXT", "ERROR.TYPE", "ISODD", "ISEVEN", "ISNONTEXT", "ISREF", "TYPE", "CELL", "SHEET", "SHEETS", "AREAS", "ISOMITTED":
 		return e.fnInfo(fn, args, sheetIdx, curRow, curCol)
 	case "DATE", "DATEVALUE", "TIMEVALUE", "YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND", "TIME", "TODAY", "NOW", "WEEKDAY", "DATEDIF", "EOMONTH", "EDATE", "DAYS", "NETWORKDAYS", "NETWORKDAYS.INTL", "WORKDAY", "WORKDAY.INTL", "WEEKNUM", "ISOWEEKNUM", "YEARFRAC", "DAYS360":
 		return e.fnDate(fn, args, sheetIdx, curRow, curCol)
-	case "PMT", "PPMT", "IPMT", "PV", "FV", "NPV", "XNPV", "IRR", "XIRR", "RATE", "NPER", "SLN", "SYD", "DDB":
+	case "PMT", "PPMT", "IPMT", "PV", "FV", "NPV", "XNPV", "IRR", "XIRR", "RATE", "NPER", "SLN", "SYD", "DDB", "MIRR", "EFFECT", "NOMINAL", "CUMIPMT", "CUMPRINC", "PRICE", "YIELD", "VDB":
 		return e.fnFinancial(fn, args, sheetIdx, curRow, curCol)
-	case "RANK", "RANK.EQ", "RANK.AVG", "LARGE", "SMALL", "PERCENTILE", "PERCENTILE.INC", "PERCENTILE.EXC", "QUARTILE", "QUARTILE.INC", "QUARTILE.EXC", "STDEV", "STDEV.S", "STDEV.P", "STDEVP", "VAR", "VAR.S", "VAR.P", "VARP", "AGGREGATE", "MODE", "MODE.SNGL", "CORREL", "SLOPE", "INTERCEPT", "FORECAST", "FORECAST.LINEAR":
+	case "RANK", "RANK.EQ", "RANK.AVG", "LARGE", "SMALL", "PERCENTILE", "PERCENTILE.INC", "PERCENTILE.EXC", "QUARTILE", "QUARTILE.INC", "QUARTILE.EXC", "STDEV", "STDEV.S", "STDEV.P", "STDEVP", "VAR", "VAR.S", "VAR.P", "VARP", "AGGREGATE", "MODE", "MODE.SNGL", "CORREL", "SLOPE", "INTERCEPT", "FORECAST", "FORECAST.LINEAR", "AVERAGEA", "MAXA", "MINA", "GEOMEAN", "HARMEAN", "TRIMMEAN", "PERCENTRANK", "PERCENTRANK.INC", "PERCENTRANK.EXC", "FREQUENCY", "COVARIANCE.P", "COVARIANCE.S", "COVAR", "PEARSON", "RSQ", "STEYX", "LINEST", "TREND", "GROWTH", "NORM.DIST", "NORM.INV", "NORM.S.DIST", "NORM.S.INV", "NORMDIST", "NORMINV", "NORMSDIST", "NORMSINV", "T.DIST", "T.DIST.2T", "T.DIST.RT", "T.INV", "T.INV.2T", "CHISQ.DIST", "CHISQ.DIST.RT", "CHISQ.INV", "CHISQ.INV.RT", "BINOM.DIST", "BINOMDIST", "POISSON.DIST", "POISSON":
 		return e.fnStats(fn, args, sheetIdx, curRow, curCol)
+	case "DSUM", "DAVERAGE", "DCOUNT", "DCOUNTA", "DMAX", "DMIN", "DGET", "DPRODUCT", "DSTDEV", "DSTDEVP", "DVAR", "DVARP":
+		return e.fnDatabase(fn, args, sheetIdx, curRow, curCol)
 	case "LET":
 		return e.fnLet(args, sheetIdx, curRow, curCol)
 	case "LAMBDA":
@@ -4507,6 +5634,8 @@ func (e *xlsxFormulaEval) evalFunction(rawName string, args []*xlsxExpr, sheetId
 		return e.fnLambdaHelper(fn, args, sheetIdx, curRow, curCol)
 	case "FILTER", "SORT", "SORTBY", "UNIQUE", "SEQUENCE", "XMATCH", "VSTACK", "HSTACK", "TAKE", "DROP", "CHOOSECOLS", "CHOOSEROWS", "TOCOL", "TOROW", "WRAPROWS", "WRAPCOLS", "EXPAND", "RANDARRAY", "TEXTSPLIT", "TEXTBEFORE", "TEXTAFTER":
 		return e.fnDynamicArray(fn, args, sheetIdx, curRow, curCol)
+	case "GROUPBY", "PIVOTBY", "PERCENTOF", "TRIMRANGE":
+		return e.fnGroupPivot(fn, args, sheetIdx, curRow, curCol)
 	case "REGEXTEST", "REGEXEXTRACT", "REGEXREPLACE":
 		return e.fnRegex(fn, args, sheetIdx, curRow, curCol)
 	default:
@@ -5767,6 +6896,415 @@ func (e *xlsxFormulaEval) fnMath(fn string, args []*xlsxExpr, sheetIdx, curRow, 
 			return xlsxFormulaErrVal(ec)
 		}
 		return xlsxFormulaNumVal(math.Tan(v))
+	case "ASIN":
+		v, ec := numArg(0)
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		if v < -1 || v > 1 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		return xlsxFormulaNumVal(math.Asin(v))
+	case "ACOS":
+		v, ec := numArg(0)
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		if v < -1 || v > 1 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		return xlsxFormulaNumVal(math.Acos(v))
+	case "ATAN":
+		v, ec := numArg(0)
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		return xlsxFormulaNumVal(math.Atan(v))
+	case "ATAN2":
+		if len(args) < 2 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		xv, ec1 := numArg(0)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		yv, ec2 := numArg(1)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		if xv == 0 && yv == 0 {
+			return xlsxFormulaErrVal(xlsxErrDiv0)
+		}
+		return xlsxFormulaNumVal(math.Atan2(yv, xv))
+	case "SINH":
+		v, ec := numArg(0)
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		return xlsxFormulaNumVal(math.Sinh(v))
+	case "COSH":
+		v, ec := numArg(0)
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		return xlsxFormulaNumVal(math.Cosh(v))
+	case "TANH":
+		v, ec := numArg(0)
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		return xlsxFormulaNumVal(math.Tanh(v))
+	case "ASINH":
+		v, ec := numArg(0)
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		return xlsxFormulaNumVal(math.Asinh(v))
+	case "ACOSH":
+		v, ec := numArg(0)
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		if v < 1 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		return xlsxFormulaNumVal(math.Acosh(v))
+	case "ATANH":
+		v, ec := numArg(0)
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		if v <= -1 || v >= 1 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		return xlsxFormulaNumVal(math.Atanh(v))
+	case "SUMSQ":
+		nums, ec := e.collectNumbers(args, sheetIdx, curRow, curCol, false)
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		sum := 0.0
+		for _, x := range nums {
+			sum += x * x
+		}
+		return xlsxFormulaNumVal(sum)
+	case "GCD", "LCM":
+		nums, ec := e.collectNumbers(args, sheetIdx, curRow, curCol, false)
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		if len(nums) == 0 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		const maxExact = 9007199254740992.0
+		var acc uint64
+		for i, x := range nums {
+			if x < 0 || x >= maxExact {
+				return xlsxFormulaErrVal(xlsxErrNum)
+			}
+			u := uint64(math.Trunc(x))
+			if i == 0 {
+				acc = u
+				continue
+			}
+			if fn == "GCD" {
+				acc = xlsxGCDUint64(acc, u)
+			} else {
+				if acc == 0 || u == 0 {
+					acc = 0
+				} else {
+					g := xlsxGCDUint64(acc, u)
+					q := acc / g
+					if u > 0 && q > math.MaxUint64/u {
+						return xlsxFormulaErrVal(xlsxErrNum)
+					}
+					acc = q * u
+				}
+			}
+		}
+		return xlsxFormulaNumVal(float64(acc))
+	case "FACT":
+		v, ec := numArg(0)
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		if v < 0 || v > 170 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		n := int(math.Trunc(v))
+		res := 1.0
+		for i := 2; i <= n; i++ {
+			res *= float64(i)
+		}
+		return xlsxFormulaNumVal(res)
+	case "COMBIN", "COMBINA", "PERMUT":
+		if len(args) < 2 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		nf, ec1 := numArg(0)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		kf, ec2 := numArg(1)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		n := int64(math.Trunc(nf))
+		k := int64(math.Trunc(kf))
+		if fn == "COMBINA" {
+			if n < 0 || k < 0 || (n == 0 && k > 0) {
+				return xlsxFormulaErrVal(xlsxErrNum)
+			}
+			if k == 0 {
+				return xlsxFormulaNumVal(1)
+			}
+			n = n + k - 1
+		} else if n < 0 || k < 0 || k > n {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		if fn == "PERMUT" {
+			res := 1.0
+			for i := int64(0); i < k; i++ {
+				res *= float64(n - i)
+			}
+			return xlsxFormulaNumVal(res)
+		}
+		if k > n-k {
+			k = n - k
+		}
+		res := 1.0
+		for i := int64(1); i <= k; i++ {
+			res = res * float64(n-k+i) / float64(i)
+		}
+		return xlsxFormulaNumVal(math.Round(res))
+	case "EVEN":
+		v, ec := numArg(0)
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		if v == 0 {
+			return xlsxFormulaNumVal(0)
+		}
+		sign := 1.0
+		if v < 0 {
+			sign = -1.0
+			v = -v
+		}
+		return xlsxFormulaNumVal(sign * math.Ceil(v/2.0) * 2.0)
+	case "ODD":
+		v, ec := numArg(0)
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		if v == 0 {
+			return xlsxFormulaNumVal(1)
+		}
+		sign := 1.0
+		if v < 0 {
+			sign = -1.0
+			v = -v
+		}
+		c := math.Ceil(v)
+		if math.Mod(c, 2.0) == 0 {
+			c += 1.0
+		}
+		return xlsxFormulaNumVal(sign * c)
+	case "QUOTIENT":
+		if len(args) < 2 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		num, ec1 := numArg(0)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		den, ec2 := numArg(1)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		if den == 0 {
+			return xlsxFormulaErrVal(xlsxErrDiv0)
+		}
+		return xlsxFormulaNumVal(math.Trunc(num / den))
+	case "ROMAN":
+		nf, ec1 := numArg(0)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		form := 0
+		if len(args) >= 2 {
+			fv := e.derefScalar(e.evalExpr(args[1], sheetIdx, curRow, curCol))
+			if fv.kind == xlsxValErr {
+				return fv
+			}
+			if fv.kind == xlsxValBool {
+				if !fv.bval {
+					form = 4
+				}
+			} else if fv.kind != xlsxValEmpty {
+				ff, fec := xlsxValToNumber(fv)
+				if fec != "" {
+					return xlsxFormulaErrVal(fec)
+				}
+				form = int(math.Trunc(ff))
+			}
+		}
+		res, ok := xlsxToRoman(int(math.Trunc(nf)), form)
+		if !ok {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		return xlsxFormulaStrVal(res)
+	case "ARABIC":
+		if len(args) < 1 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		sv := e.derefScalar(e.evalExpr(args[0], sheetIdx, curRow, curCol))
+		if sv.kind == xlsxValErr {
+			return sv
+		}
+		res, ok := xlsxFromRoman(xlsxValToString(sv))
+		if !ok {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		return xlsxFormulaNumVal(res)
+	case "BASE":
+		if len(args) < 2 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		nf, ec1 := numArg(0)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		rf, ec2 := numArg(1)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		radix := int(math.Trunc(rf))
+		if nf < 0 || nf >= 9007199254740992.0 || radix < 2 || radix > 36 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		minLen := 0
+		if len(args) >= 3 {
+			mv := e.derefScalar(e.evalExpr(args[2], sheetIdx, curRow, curCol))
+			if mv.kind != xlsxValEmpty {
+				mf, mec := xlsxValToNumber(mv)
+				if mec != "" {
+					return xlsxFormulaErrVal(mec)
+				}
+				minLen = int(math.Trunc(mf))
+				if minLen < 0 || minLen > 255 {
+					return xlsxFormulaErrVal(xlsxErrNum)
+				}
+			}
+		}
+		out := strings.ToUpper(strconv.FormatUint(uint64(math.Trunc(nf)), radix))
+		if len(out) < minLen {
+			out = strings.Repeat("0", minLen-len(out)) + out
+		}
+		return xlsxFormulaStrVal(out)
+	case "DECIMAL":
+		if len(args) < 2 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		tv := e.derefScalar(e.evalExpr(args[0], sheetIdx, curRow, curCol))
+		if tv.kind == xlsxValErr {
+			return tv
+		}
+		rf, ec2 := numArg(1)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		radix := int(math.Trunc(rf))
+		if radix < 2 || radix > 36 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		s := strings.ToUpper(strings.TrimSpace(xlsxValToString(tv)))
+		if s == "" || len(s) > 255 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		val := 0.0
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			var d int
+			if c >= '0' && c <= '9' {
+				d = int(c - '0')
+			} else if c >= 'A' && c <= 'Z' {
+				d = int(c-'A') + 10
+			} else {
+				return xlsxFormulaErrVal(xlsxErrNum)
+			}
+			if d >= radix {
+				return xlsxFormulaErrVal(xlsxErrNum)
+			}
+			val = val*float64(radix) + float64(d)
+		}
+		return xlsxFormulaNumVal(val)
+	case "DEC2HEX", "DEC2BIN", "DEC2OCT", "HEX2DEC", "BIN2DEC", "OCT2DEC", "BIN2HEX", "HEX2BIN", "BIN2OCT", "OCT2BIN", "OCT2HEX", "HEX2OCT":
+		if len(args) < 1 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		srcBase, dstBase := 10, 10
+		srcBits, dstBits := uint(0), uint(0)
+		switch fn[:3] {
+		case "BIN":
+			srcBase, srcBits = 2, 10
+		case "OCT":
+			srcBase, srcBits = 8, 30
+		case "HEX":
+			srcBase, srcBits = 16, 40
+		}
+		switch fn[4:] {
+		case "BIN":
+			dstBase, dstBits = 2, 10
+		case "OCT":
+			dstBase, dstBits = 8, 30
+		case "HEX":
+			dstBase, dstBits = 16, 40
+		}
+		var iv int64
+		if srcBase == 10 {
+			nf, ec := numArg(0)
+			if ec != "" {
+				return xlsxFormulaErrVal(ec)
+			}
+			if nf < -549755813888.0 || nf > 549755813887.0 {
+				return xlsxFormulaErrVal(xlsxErrNum)
+			}
+			iv = int64(math.Trunc(nf))
+		} else {
+			sv := e.derefScalar(e.evalExpr(args[0], sheetIdx, curRow, curCol))
+			if sv.kind == xlsxValErr {
+				return sv
+			}
+			var pec string
+			iv, pec = xlsxParseEngBase(xlsxValToString(sv), srcBase, srcBits)
+			if pec != "" {
+				return xlsxFormulaErrVal(pec)
+			}
+		}
+		if dstBase == 10 {
+			return xlsxFormulaNumVal(float64(iv))
+		}
+		hasPlaces := false
+		places := 0
+		if len(args) >= 2 {
+			pv := e.derefScalar(e.evalExpr(args[1], sheetIdx, curRow, curCol))
+			if pv.kind == xlsxValErr {
+				return pv
+			}
+			if pv.kind != xlsxValEmpty {
+				pf, pec := xlsxValToNumber(pv)
+				if pec != "" {
+					return xlsxFormulaErrVal(pec)
+				}
+				hasPlaces = true
+				places = int(math.Trunc(pf))
+			}
+		}
+		out, fec := xlsxFormatEngBase(iv, dstBase, dstBits, hasPlaces, places)
+		if fec != "" {
+			return xlsxFormulaErrVal(fec)
+		}
+		return xlsxFormulaStrVal(out)
 	case "MROUND":
 		if len(args) < 2 {
 			return xlsxFormulaErrVal(xlsxErrValue)
@@ -6001,12 +7539,10 @@ func (e *xlsxFormulaEval) fnText(fn string, args []*xlsxExpr, sheetIdx, curRow, 
 		}
 		if strings.ContainsAny(needle, "*?~") {
 			subRunes := []rune(strings.ToLower(sub))
-			patRunes := []rune(strings.ToLower(needle))
+			patRunes := xlsxAppendWildcardSuffix([]rune(strings.ToLower(needle)))
 			for pos := 0; pos <= len(subRunes); pos++ {
-				for end := pos; end <= len(subRunes); end++ {
-					if xlsxWildcardMatchRunes(patRunes, subRunes[pos:end], 0, 0) {
-						return xlsxFormulaNumVal(float64(startPos + pos))
-					}
+				if xlsxWildcardMatchRunes(patRunes, subRunes[pos:]) {
+					return xlsxFormulaNumVal(float64(startPos + pos))
 				}
 			}
 			return xlsxFormulaErrVal(xlsxErrValue)
@@ -6345,23 +7881,596 @@ func (e *xlsxFormulaEval) fnText(fn string, args []*xlsxExpr, sheetIdx, curRow, 
 		default:
 			return xlsxFormulaNumVal(0)
 		}
+	case "UNICODE":
+		s, ec := strArg(0)
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		if s == "" {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		r, _ := utf8.DecodeRuneInString(s)
+		return xlsxFormulaNumVal(float64(r))
+	case "UNICHAR":
+		nf, ec := numArg(0)
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		cp := int(math.Trunc(nf))
+		if cp < 1 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		return xlsxFormulaStrVal(string(rune(cp)))
+	case "ASC":
+		s, ec := strArg(0)
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		return xlsxFormulaStrVal(xlsxASCText(s))
+	case "DBCS", "JIS":
+		s, ec := strArg(0)
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		return xlsxFormulaStrVal(xlsxDBCSText(s))
+	case "LENB":
+		s, ec := strArg(0)
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		return xlsxFormulaNumVal(float64(xlsxDBCSByteLen(s)))
+	case "LEFTB":
+		s, ec := strArg(0)
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		cnt := 1
+		if len(args) >= 2 {
+			cf, ec2 := numArg(1)
+			if ec2 != "" {
+				return xlsxFormulaErrVal(ec2)
+			}
+			cnt = int(math.Trunc(cf))
+		}
+		if cnt < 0 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		var sb strings.Builder
+		acc := 0
+		for _, r := range s {
+			w := xlsxDBCSCharBytes(r)
+			if acc+w > cnt {
+				break
+			}
+			sb.WriteRune(r)
+			acc += w
+		}
+		return xlsxFormulaStrVal(sb.String())
+	case "RIGHTB":
+		s, ec := strArg(0)
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		cnt := 1
+		if len(args) >= 2 {
+			cf, ec2 := numArg(1)
+			if ec2 != "" {
+				return xlsxFormulaErrVal(ec2)
+			}
+			cnt = int(math.Trunc(cf))
+		}
+		if cnt < 0 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		rs := []rune(s)
+		acc := 0
+		startIdx := len(rs)
+		for i := len(rs) - 1; i >= 0; i-- {
+			w := xlsxDBCSCharBytes(rs[i])
+			if acc+w > cnt {
+				break
+			}
+			acc += w
+			startIdx = i
+		}
+		return xlsxFormulaStrVal(string(rs[startIdx:]))
+	case "MIDB":
+		s, ec1 := strArg(0)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		stF, ec2 := numArg(1)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		lenF, ec3 := numArg(2)
+		if ec3 != "" {
+			return xlsxFormulaErrVal(ec3)
+		}
+		st, ln := int(math.Trunc(stF)), int(math.Trunc(lenF))
+		if st < 1 || ln < 0 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		if ln == 0 {
+			return xlsxFormulaStrVal("")
+		}
+		lo, hi := st, st+ln-1
+		var sb strings.Builder
+		pos := 1
+		for _, r := range s {
+			w := xlsxDBCSCharBytes(r)
+			a, b := pos, pos+w-1
+			pos += w
+			if b < lo || a > hi {
+				continue
+			}
+			if a >= lo && b <= hi {
+				sb.WriteRune(r)
+			} else {
+				sb.WriteByte(' ')
+			}
+		}
+		return xlsxFormulaStrVal(sb.String())
+	case "FINDB", "SEARCHB":
+		needle, ec1 := strArg(0)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		hay, ec2 := strArg(1)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		startByte := 1
+		if len(args) >= 3 {
+			sf, ec3 := numArg(2)
+			if ec3 != "" {
+				return xlsxFormulaErrVal(ec3)
+			}
+			startByte = int(math.Trunc(sf))
+		}
+		totalBytes := xlsxDBCSByteLen(hay)
+		if startByte < 1 || startByte > totalBytes+1 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		if needle == "" {
+			return xlsxFormulaNumVal(float64(startByte))
+		}
+		hr := []rune(hay)
+		runeByteOff := make([]int, len(hr)+1)
+		for i, r := range hr {
+			runeByteOff[i+1] = runeByteOff[i] + xlsxDBCSCharBytes(r)
+		}
+		startRune := len(hr)
+		for i := range hr {
+			if runeByteOff[i]+1 >= startByte {
+				startRune = i
+				break
+			}
+		}
+		sub := string(hr[startRune:])
+		matchRelRune := -1
+		if fn == "FINDB" {
+			if idx := strings.Index(sub, needle); idx >= 0 {
+				matchRelRune = len([]rune(sub[:idx]))
+			}
+		} else if strings.ContainsAny(needle, "*?~") {
+			subRunes := []rune(strings.ToLower(sub))
+			patRunes := xlsxAppendWildcardSuffix([]rune(strings.ToLower(needle)))
+			for pos := 0; pos <= len(subRunes); pos++ {
+				if xlsxWildcardMatchRunes(patRunes, subRunes[pos:]) {
+					matchRelRune = pos
+					break
+				}
+			}
+		} else {
+			lowSub := strings.ToLower(sub)
+			lowNeedle := strings.ToLower(needle)
+			if idx := strings.Index(lowSub, lowNeedle); idx >= 0 {
+				matchRelRune = len([]rune(lowSub[:idx]))
+			}
+		}
+		if matchRelRune < 0 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		return xlsxFormulaNumVal(float64(runeByteOff[startRune+matchRelRune] + 1))
+	case "REPLACEB":
+		s, ec1 := strArg(0)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		stF, ec2 := numArg(1)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		cntF, ec3 := numArg(2)
+		if ec3 != "" {
+			return xlsxFormulaErrVal(ec3)
+		}
+		newS, ec4 := strArg(3)
+		if ec4 != "" {
+			return xlsxFormulaErrVal(ec4)
+		}
+		st, cnt := int(math.Trunc(stF)), int(math.Trunc(cntF))
+		if st < 1 || cnt < 0 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		repLo, repHi := st, st+cnt-1
+		var pre, suf strings.Builder
+		pos := 1
+		for _, r := range s {
+			w := xlsxDBCSCharBytes(r)
+			a, b := pos, pos+w-1
+			pos += w
+			if cnt == 0 {
+				if b < repLo {
+					pre.WriteRune(r)
+				} else if a >= repLo {
+					suf.WriteRune(r)
+				} else {
+					pre.WriteByte(' ')
+					suf.WriteByte(' ')
+				}
+				continue
+			}
+			if b < repLo {
+				pre.WriteRune(r)
+			} else if a > repHi {
+				suf.WriteRune(r)
+			} else if a < repLo && b >= repLo {
+				pre.WriteByte(' ')
+			} else if a <= repHi && b > repHi {
+				suf.WriteByte(' ')
+			}
+		}
+		return xlsxFormulaStrVal(pre.String() + newS + suf.String())
+	case "DOLLAR", "RMB":
+		num, ec1 := numArg(0)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		dec := 2
+		if len(args) >= 2 {
+			dv := e.derefScalar(e.evalExpr(args[1], sheetIdx, curRow, curCol))
+			if dv.kind == xlsxValErr {
+				return dv
+			}
+			if dv.kind != xlsxValEmpty {
+				df, ec2 := xlsxValToNumber(dv)
+				if ec2 != "" {
+					return xlsxFormulaErrVal(ec2)
+				}
+				dec = int(math.Trunc(df))
+			}
+		}
+		rounded := xlsxRoundHalfAwayFromZero(num, dec)
+		neg := rounded < 0
+		absV := math.Abs(rounded)
+		prec := max(0, dec)
+		str := strconv.FormatFloat(absV, 'f', prec, 64)
+		intPart := str
+		fracPart := ""
+		if dot := strings.IndexByte(str, '.'); dot >= 0 {
+			intPart = str[:dot]
+			fracPart = str[dot:]
+		}
+		body := xlsxInsertCommas(intPart) + fracPart
+		if fn == "RMB" {
+			if neg && absV != 0 {
+				return xlsxFormulaStrVal("-￥" + body)
+			}
+			return xlsxFormulaStrVal("￥" + body)
+		}
+		if neg && absV != 0 {
+			return xlsxFormulaStrVal("($" + body + ")")
+		}
+		return xlsxFormulaStrVal("$" + body)
+	case "VALUETOTEXT":
+		if len(args) < 1 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		v := e.derefScalar(e.evalExpr(args[0], sheetIdx, curRow, curCol))
+		mode := 0
+		if len(args) >= 2 {
+			mv := e.derefScalar(e.evalExpr(args[1], sheetIdx, curRow, curCol))
+			if mv.kind == xlsxValErr {
+				return mv
+			}
+			if mv.kind != xlsxValEmpty {
+				mf, mec := xlsxValToNumber(mv)
+				if mec != "" {
+					return xlsxFormulaErrVal(mec)
+				}
+				mode = int(math.Trunc(mf))
+			}
+		}
+		if mode != 0 && mode != 1 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		return xlsxFormulaStrVal(xlsxFormatValueToText(v, mode == 1))
+	case "ARRAYTOTEXT":
+		if len(args) < 1 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		mat, ec := e.expandToMatrix(e.evalExpr(args[0], sheetIdx, curRow, curCol))
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		mode := 0
+		if len(args) >= 2 {
+			mv := e.derefScalar(e.evalExpr(args[1], sheetIdx, curRow, curCol))
+			if mv.kind == xlsxValErr {
+				return mv
+			}
+			if mv.kind != xlsxValEmpty {
+				mf, mec := xlsxValToNumber(mv)
+				if mec != "" {
+					return xlsxFormulaErrVal(mec)
+				}
+				mode = int(math.Trunc(mf))
+			}
+		}
+		if mode != 0 && mode != 1 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		if mode == 1 {
+			rowStrs := make([]string, len(mat))
+			for r, row := range mat {
+				cols := make([]string, len(row))
+				for c, cv := range row {
+					cols[c] = xlsxFormatValueToText(cv, true)
+				}
+				rowStrs[r] = strings.Join(cols, ",")
+			}
+			return xlsxFormulaStrVal("{" + strings.Join(rowStrs, ";") + "}")
+		}
+		var flat []string
+		for _, row := range mat {
+			for _, cv := range row {
+				flat = append(flat, xlsxFormatValueToText(cv, false))
+			}
+		}
+		return xlsxFormulaStrVal(strings.Join(flat, ", "))
 	}
 	return xlsxFormulaErrVal(xlsxErrName)
 }
 
-// fnInfo 实现ISBLANK、ISNUMBER、ISTEXT、ISERROR、ISERR、ISNA、ISLOGICAL与ERROR.TYPE信息检查函数
+// fnInfo 实现ISBLANK、ISNUMBER、ISTEXT、ISNONTEXT、ISERROR、ISERR、ISNA、ISLOGICAL、ISODD、ISEVEN、ISREF、ISFORMULA、FORMULATEXT、ERROR.TYPE、TYPE、CELL、SHEET、SHEETS、AREAS与ISOMITTED信息与引用函数
 // 入参: fn 规范化大写函数名, args 参数AST切片, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号
 // 返回: xlsxFormulaValue 信息检查结果
 func (e *xlsxFormulaEval) fnInfo(fn string, args []*xlsxExpr, sheetIdx, curRow, curCol int) xlsxFormulaValue {
+	switch fn {
+	case "SHEET":
+		if len(args) == 0 {
+			return xlsxFormulaNumVal(float64(sheetIdx + 1))
+		}
+		raw := e.evalExpr(args[0], sheetIdx, curRow, curCol)
+		if raw.kind == xlsxValErr {
+			return raw
+		}
+		if raw.kind == xlsxValRef {
+			return xlsxFormulaNumVal(float64(raw.ref.sheet + 1))
+		}
+		if raw.kind == xlsxValRefList && len(raw.refs) > 0 {
+			return xlsxFormulaNumVal(float64(raw.refs[0].sheet + 1))
+		}
+		sc := e.derefScalar(raw)
+		if sc.kind == xlsxValStr {
+			key := strings.ToLower(strings.TrimSpace(sc.str))
+			if idx, ok := e.sheetIndex[key]; ok {
+				return xlsxFormulaNumVal(float64(idx + 1))
+			}
+			return xlsxFormulaErrVal(xlsxErrNA)
+		}
+		return xlsxFormulaErrVal(xlsxErrValue)
+	case "SHEETS":
+		if len(args) == 0 {
+			return xlsxFormulaNumVal(float64(len(e.sheets)))
+		}
+		raw := e.evalExpr(args[0], sheetIdx, curRow, curCol)
+		if raw.kind == xlsxValErr {
+			return raw
+		}
+		if raw.kind == xlsxValRef {
+			return xlsxFormulaNumVal(float64(raw.ref.sheetSpan + 1))
+		}
+		if raw.kind == xlsxValRefList {
+			seen := make(map[int]bool)
+			for _, rng := range raw.refs {
+				for off := 0; off <= rng.sheetSpan; off++ {
+					seen[rng.sheet+off] = true
+				}
+			}
+			return xlsxFormulaNumVal(float64(len(seen)))
+		}
+		return xlsxFormulaErrVal(xlsxErrValue)
+	case "ISOMITTED":
+		if len(args) != 1 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		arg := args[0]
+		if arg == nil {
+			return xlsxFormulaBoolVal(true)
+		}
+		if arg.kind == xlsxExprLit && arg.lit.omitted {
+			return xlsxFormulaBoolVal(true)
+		}
+		if arg.kind == xlsxExprName {
+			if val, ok := e.lookupEnv(arg.name); ok {
+				return xlsxFormulaBoolVal(val.omitted)
+			}
+			return xlsxFormulaBoolVal(false)
+		}
+		raw := e.evalExpr(arg, sheetIdx, curRow, curCol)
+		return xlsxFormulaBoolVal(raw.omitted)
+	}
 	if len(args) < 1 {
 		return xlsxFormulaErrVal(xlsxErrValue)
 	}
-	if fn == "ISFORMULA" || fn == "FORMULATEXT" {
+	switch fn {
+	case "ISREF":
+		raw := e.evalExpr(args[0], sheetIdx, curRow, curCol)
+		return xlsxFormulaBoolVal(raw.kind == xlsxValRef || raw.kind == xlsxValRefList)
+	case "AREAS":
 		raw := e.evalExpr(args[0], sheetIdx, curRow, curCol)
 		if raw.kind == xlsxValErr {
-			if fn == "ISFORMULA" {
+			return raw
+		}
+		if raw.kind == xlsxValRef {
+			return xlsxFormulaNumVal(1)
+		}
+		if raw.kind == xlsxValRefList {
+			return xlsxFormulaNumVal(float64(len(raw.refs)))
+		}
+		return xlsxFormulaErrVal(xlsxErrValue)
+	case "TYPE":
+		raw := e.evalExpr(args[0], sheetIdx, curRow, curCol)
+		if raw.kind == xlsxValArray || (raw.kind == xlsxValRef && (raw.ref.endRow > raw.ref.startRow || raw.ref.endCol > raw.ref.startCol)) || raw.kind == xlsxValRefList {
+			return xlsxFormulaNumVal(64)
+		}
+		if raw.kind == xlsxValLambda {
+			return xlsxFormulaNumVal(128)
+		}
+		sc := e.derefScalar(raw)
+		switch sc.kind {
+		case xlsxValEmpty, xlsxValNum:
+			return xlsxFormulaNumVal(1)
+		case xlsxValStr:
+			return xlsxFormulaNumVal(2)
+		case xlsxValBool:
+			return xlsxFormulaNumVal(4)
+		case xlsxValErr:
+			return xlsxFormulaNumVal(16)
+		case xlsxValLambda:
+			return xlsxFormulaNumVal(128)
+		default:
+			return xlsxFormulaNumVal(64)
+		}
+	case "CELL":
+		infoV := e.derefScalar(e.evalExpr(args[0], sheetIdx, curRow, curCol))
+		if infoV.kind == xlsxValErr {
+			return infoV
+		}
+		infoType := strings.ToLower(strings.TrimSpace(xlsxValToString(infoV)))
+		tSheet, tRow, tCol := sheetIdx, curRow, curCol
+		if len(args) >= 2 {
+			raw := e.evalExpr(args[1], sheetIdx, curRow, curCol)
+			if raw.kind == xlsxValErr {
 				return raw
 			}
+			if raw.kind == xlsxValRef {
+				tSheet, tRow, tCol = raw.ref.sheet, raw.ref.startRow, raw.ref.startCol
+			} else if raw.kind == xlsxValRefList && len(raw.refs) > 0 {
+				tSheet, tRow, tCol = raw.refs[0].sheet, raw.refs[0].startRow, raw.refs[0].startCol
+			} else {
+				return xlsxFormulaErrVal(xlsxErrValue)
+			}
+		}
+		if tSheet < 0 || tSheet >= len(e.sheets) || e.sheets[tSheet] == nil {
+			return xlsxFormulaErrVal(xlsxErrRef)
+		}
+		sh := e.sheets[tSheet]
+		st := sh.effectiveCellStyle(tRow, tCol)
+		switch infoType {
+		case "address", "coord":
+			addr := "$" + xlsxColIndexToName(tCol) + "$" + strconv.Itoa(tRow+1)
+			if tSheet != sheetIdx {
+				addr = xlsxQuoteSheetName(sh.Name) + "!" + addr
+			}
+			return xlsxFormulaStrVal(addr)
+		case "col":
+			return xlsxFormulaNumVal(float64(tCol + 1))
+		case "row":
+			return xlsxFormulaNumVal(float64(tRow + 1))
+		case "contents":
+			return e.evalCell(tSheet, tRow, tCol)
+		case "type":
+			cv := e.evalCell(tSheet, tRow, tCol)
+			if cv.kind == xlsxValEmpty {
+				return xlsxFormulaStrVal("b")
+			}
+			if cv.kind == xlsxValStr {
+				return xlsxFormulaStrVal("l")
+			}
+			return xlsxFormulaStrVal("v")
+		case "prefix":
+			cv := e.evalCell(tSheet, tRow, tCol)
+			if cv.kind != xlsxValStr {
+				return xlsxFormulaStrVal("")
+			}
+			h := ""
+			if st != nil {
+				h = strings.ToLower(strings.TrimSpace(st.HAlign))
+			}
+			switch h {
+			case "right":
+				return xlsxFormulaStrVal(`"`)
+			case "center", "centercontinuous":
+				return xlsxFormulaStrVal("^")
+			case "fill":
+				return xlsxFormulaStrVal(`\`)
+			default:
+				return xlsxFormulaStrVal("'")
+			}
+		case "width":
+			wPt := sh.DefaultColWidth
+			if wPt <= 0 {
+				wPt = xlsxDefaultColWidthPt
+			}
+			if cw, ok := sh.ColWidths[tCol]; ok && cw > 0 {
+				wPt = cw
+			}
+			return xlsxFormulaNumVal(math.Round(xlsxColWidthPtToChars(wPt, 0)))
+		case "format":
+			code := ""
+			if st != nil {
+				code = st.NumFmt
+				if code == "" && st.NumFmtID > 0 {
+					code = xlsxBuiltinNumFmts[st.NumFmtID]
+				}
+			}
+			return xlsxFormulaStrVal(xlsxCellFormatCodeForCELL(code))
+		case "color":
+			code := ""
+			if st != nil {
+				code = st.NumFmt
+				if code == "" && st.NumFmtID > 0 {
+					code = xlsxBuiltinNumFmts[st.NumFmtID]
+				}
+			}
+			secs := xlsxSplitFormatSections(code)
+			if len(secs) >= 2 {
+				_, clr, _, _, _, _, _ := xlsxExtractSectionMeta(secs[1], nil)
+				if clr != nil {
+					return xlsxFormulaNumVal(1)
+				}
+			}
+			return xlsxFormulaNumVal(0)
+		case "parentheses":
+			code := ""
+			if st != nil {
+				code = st.NumFmt
+				if code == "" && st.NumFmtID > 0 {
+					code = xlsxBuiltinNumFmts[st.NumFmtID]
+				}
+			}
+			secs := xlsxSplitFormatSections(code)
+			if len(secs) >= 1 && strings.Contains(secs[0], "(") {
+				return xlsxFormulaNumVal(1)
+			}
+			return xlsxFormulaNumVal(0)
+		case "protect":
+			if st != nil && st.Locked != nil && !*st.Locked {
+				return xlsxFormulaNumVal(0)
+			}
+			return xlsxFormulaNumVal(1)
+		case "filename":
+			return xlsxFormulaStrVal("[Workbook]" + sh.Name)
+		default:
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+	case "ISFORMULA", "FORMULATEXT":
+		raw := e.evalExpr(args[0], sheetIdx, curRow, curCol)
+		if raw.kind == xlsxValErr {
 			return raw
 		}
 		if raw.kind != xlsxValRef || raw.ref.extLinkIdx > 0 || raw.ref.sheet < 0 || raw.ref.sheet >= len(e.sheets) || e.sheets[raw.ref.sheet] == nil {
@@ -6390,6 +8499,8 @@ func (e *xlsxFormulaEval) fnInfo(fn string, args []*xlsxExpr, sheetIdx, curRow, 
 		return xlsxFormulaBoolVal(v.kind == xlsxValNum)
 	case "ISTEXT":
 		return xlsxFormulaBoolVal(v.kind == xlsxValStr)
+	case "ISNONTEXT":
+		return xlsxFormulaBoolVal(v.kind != xlsxValStr)
 	case "ISERROR":
 		return xlsxFormulaBoolVal(v.kind == xlsxValErr)
 	case "ISERR":
@@ -6398,6 +8509,22 @@ func (e *xlsxFormulaEval) fnInfo(fn string, args []*xlsxExpr, sheetIdx, curRow, 
 		return xlsxFormulaBoolVal(v.kind == xlsxValErr && v.str == xlsxErrNA)
 	case "ISLOGICAL":
 		return xlsxFormulaBoolVal(v.kind == xlsxValBool)
+	case "ISODD", "ISEVEN":
+		if v.kind == xlsxValErr {
+			return v
+		}
+		if v.kind == xlsxValBool {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		n, ec := xlsxValToNumber(v)
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		isEven := math.Mod(math.Trunc(n), 2.0) == 0
+		if fn == "ISEVEN" {
+			return xlsxFormulaBoolVal(isEven)
+		}
+		return xlsxFormulaBoolVal(!isEven)
 	case "ERROR.TYPE":
 		if v.kind != xlsxValErr {
 			return xlsxFormulaErrVal(xlsxErrNA)
@@ -6904,7 +9031,7 @@ func (e *xlsxFormulaEval) fnDate(fn string, args []*xlsxExpr, sheetIdx, curRow, 
 	return xlsxFormulaErrVal(xlsxErrName)
 }
 
-// fnFinancial 实现PMT、PPMT、IPMT、PV、FV、NPV、XNPV、IRR、XIRR、RATE、NPER、SLN、SYD与DDB全部14个高精度财务函数
+// fnFinancial 实现PMT、PPMT、IPMT、PV、FV、NPV、XNPV、IRR、XIRR、RATE、NPER、SLN、SYD、DDB、MIRR、EFFECT、NOMINAL、CUMIPMT、CUMPRINC、PRICE、YIELD与VDB全部22个高精度财务函数
 // 入参: fn 规范化大写函数名, args 参数AST切片, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号
 // 返回: xlsxFormulaValue 财务函数计算结果
 func (e *xlsxFormulaEval) fnFinancial(fn string, args []*xlsxExpr, sheetIdx, curRow, curCol int) xlsxFormulaValue {
@@ -7057,23 +9184,7 @@ func (e *xlsxFormulaEval) fnFinancial(fn string, args []*xlsxExpr, sheetIdx, cur
 			tp = 1
 		}
 		pmt := xlsxCalcPMT(rate, nper, pv, fv, tp)
-		var ipmt float64
-		if tp == 1 && per == 1 {
-			ipmt = 0
-		} else {
-			prevPer := per - 1
-			if tp == 1 {
-				prevPer = per - 2
-			}
-			bal := xlsxCalcFV(rate, prevPer, pmt, pv, 0)
-			if tp == 1 {
-				bal = xlsxCalcFV(rate, per-1, pmt, pv, 1) - pmt
-			}
-			ipmt = bal * rate
-			if tp == 1 {
-				ipmt /= (1 + rate)
-			}
-		}
+		ipmt := xlsxCalcIPMT(rate, per, nper, pv, fv, tp)
 		if fn == "IPMT" {
 			return xlsxFormulaNumVal(ipmt)
 		}
@@ -7472,6 +9583,308 @@ func (e *xlsxFormulaEval) fnFinancial(fn string, args []*xlsxExpr, sheetIdx, cur
 			book -= step
 		}
 		return xlsxFormulaNumVal(depr)
+	case "MIRR":
+		if len(args) < 3 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		vals, ec1 := collectSeries(args[0])
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		finRate, ec2 := numArg(1)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		reinvRate, ec3 := numArg(2)
+		if ec3 != "" {
+			return xlsxFormulaErrVal(ec3)
+		}
+		n := len(vals)
+		if n < 2 || finRate == -1 || reinvRate == -1 {
+			return xlsxFormulaErrVal(xlsxErrDiv0)
+		}
+		fvPos, pvNeg := 0.0, 0.0
+		hasPos, hasNeg := false, false
+		for i, v := range vals {
+			if v > 0 {
+				hasPos = true
+				fvPos += v * math.Pow(1.0+reinvRate, float64(n-1-i))
+			} else if v < 0 {
+				hasNeg = true
+				pvNeg += v / math.Pow(1.0+finRate, float64(i))
+			}
+		}
+		if !hasPos || !hasNeg || pvNeg == 0 {
+			return xlsxFormulaErrVal(xlsxErrDiv0)
+		}
+		return xlsxFormulaNumVal(math.Pow(-fvPos/pvNeg, 1.0/float64(n-1)) - 1.0)
+	case "EFFECT":
+		if len(args) < 2 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		nom, ec1 := numArg(0)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		npF, ec2 := numArg(1)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		npery := math.Trunc(npF)
+		if nom <= 0 || npery < 1 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		return xlsxFormulaNumVal(math.Pow(1.0+nom/npery, npery) - 1.0)
+	case "NOMINAL":
+		if len(args) < 2 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		eff, ec1 := numArg(0)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		npF, ec2 := numArg(1)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		npery := math.Trunc(npF)
+		if eff <= 0 || npery < 1 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		return xlsxFormulaNumVal(npery * (math.Pow(1.0+eff, 1.0/npery) - 1.0))
+	case "CUMIPMT", "CUMPRINC":
+		if len(args) < 6 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		rate, ec1 := numArg(0)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		nper, ec2 := numArg(1)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		pv, ec3 := numArg(2)
+		if ec3 != "" {
+			return xlsxFormulaErrVal(ec3)
+		}
+		spF, ec4 := numArg(3)
+		if ec4 != "" {
+			return xlsxFormulaErrVal(ec4)
+		}
+		epF, ec5 := numArg(4)
+		if ec5 != "" {
+			return xlsxFormulaErrVal(ec5)
+		}
+		tpF, ec6 := numArg(5)
+		if ec6 != "" {
+			return xlsxFormulaErrVal(ec6)
+		}
+		tp := int(math.Trunc(tpF))
+		if rate <= 0 || nper <= 0 || pv <= 0 || spF < 1 || epF < 1 || spF > epF || epF > nper || (tp != 0 && tp != 1) {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		sp := int(math.Ceil(spF))
+		ep := int(math.Floor(epF))
+		pmt := xlsxCalcPMT(rate, nper, pv, 0, tp)
+		sum := 0.0
+		for p := sp; p <= ep; p++ {
+			ip := xlsxCalcIPMT(rate, float64(p), nper, pv, 0, tp)
+			if fn == "CUMIPMT" {
+				sum += ip
+			} else {
+				sum += pmt - ip
+			}
+		}
+		return xlsxFormulaNumVal(sum)
+	case "PRICE", "YIELD":
+		if len(args) < 6 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		settle, ec1 := numArg(0)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		mat, ec2 := numArg(1)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		rate, ec3 := numArg(2)
+		if ec3 != "" {
+			return xlsxFormulaErrVal(ec3)
+		}
+		arg3, ec4 := numArg(3)
+		if ec4 != "" {
+			return xlsxFormulaErrVal(ec4)
+		}
+		redemp, ec5 := numArg(4)
+		if ec5 != "" {
+			return xlsxFormulaErrVal(ec5)
+		}
+		freqF, ec6 := numArg(5)
+		if ec6 != "" {
+			return xlsxFormulaErrVal(ec6)
+		}
+		basisF, ec7 := optNum(6, 0)
+		if ec7 != "" {
+			return xlsxFormulaErrVal(ec7)
+		}
+		freq := int(math.Trunc(freqF))
+		basis := int(math.Trunc(basisF))
+		n, dsc, eDays, aDays, ok := xlsxBondCouponInfo(settle, mat, freq, basis, e.date1904)
+		if !ok || rate < 0 || redemp <= 0 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		if fn == "PRICE" {
+			if arg3 < 0 {
+				return xlsxFormulaErrVal(xlsxErrNum)
+			}
+			return xlsxFormulaNumVal(xlsxCalcBondPrice(n, dsc, eDays, aDays, rate, arg3, redemp, freq))
+		}
+		pr := arg3
+		if pr <= 0 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		if n == 1 {
+			ff := float64(freq)
+			num := redemp/100.0 + rate/ff
+			den := pr/100.0 + (aDays/eDays)*(rate/ff)
+			if den <= 0 || dsc <= 0 {
+				return xlsxFormulaErrVal(xlsxErrNum)
+			}
+			return xlsxFormulaNumVal(((num / den) - 1.0) * ff * (eDays / dsc))
+		}
+		y := rate
+		if y <= 0 {
+			y = 0.05
+		}
+		evalF := func(yld float64) float64 {
+			return xlsxCalcBondPrice(n, dsc, eDays, aDays, rate, yld, redemp, freq) - pr
+		}
+		for iter := 0; iter < 100; iter++ {
+			f := evalF(y)
+			if math.Abs(f) < 1e-11 {
+				return xlsxFormulaNumVal(y)
+			}
+			eps := 1e-7
+			df := (evalF(y+eps) - evalF(y-eps)) / (2.0 * eps)
+			if math.Abs(df) < 1e-15 {
+				break
+			}
+			next := y - f/df
+			if next <= -float64(freq)+1e-6 {
+				next = (y - float64(freq) + 1e-4) * 0.5
+			}
+			if math.Abs(next-y) < 1e-12 {
+				return xlsxFormulaNumVal(next)
+			}
+			y = next
+		}
+		lo, hi := -float64(freq)+1e-4, 10.0
+		fLo, fHi := evalF(lo), evalF(hi)
+		if fLo*fHi > 0 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		for iter := 0; iter < 100; iter++ {
+			mid := 0.5 * (lo + hi)
+			fMid := evalF(mid)
+			if math.Abs(fMid) < 1e-11 || hi-lo < 1e-12 {
+				return xlsxFormulaNumVal(mid)
+			}
+			if fLo*fMid <= 0 {
+				hi = mid
+			} else {
+				lo = mid
+				fLo = fMid
+			}
+		}
+		return xlsxFormulaNumVal(0.5 * (lo + hi))
+	case "VDB":
+		if len(args) < 5 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		cost, ec1 := numArg(0)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		salvage, ec2 := numArg(1)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		life, ec3 := numArg(2)
+		if ec3 != "" {
+			return xlsxFormulaErrVal(ec3)
+		}
+		startP, ec4 := numArg(3)
+		if ec4 != "" {
+			return xlsxFormulaErrVal(ec4)
+		}
+		endP, ec5 := numArg(4)
+		if ec5 != "" {
+			return xlsxFormulaErrVal(ec5)
+		}
+		factor, ec6 := optNum(5, 2)
+		if ec6 != "" {
+			return xlsxFormulaErrVal(ec6)
+		}
+		noSwitch := false
+		if len(args) >= 7 {
+			nsV := e.derefScalar(e.evalExpr(args[6], sheetIdx, curRow, curCol))
+			if nsV.kind == xlsxValErr {
+				return nsV
+			}
+			if nsV.kind != xlsxValEmpty {
+				b, bec := xlsxValToBool(nsV)
+				if bec != "" {
+					return xlsxFormulaErrVal(bec)
+				}
+				noSwitch = b
+			}
+		}
+		if cost < 0 || salvage < 0 || life <= 0 || startP < 0 || endP < startP || endP > life || factor <= 0 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		if startP == endP {
+			return xlsxFormulaNumVal(0)
+		}
+		rate := math.Min(factor/life, 1.0)
+		book := cost
+		switched := false
+		slnPer := 0.0
+		total := 0.0
+		maxP := int(math.Ceil(endP))
+		for p := 1; p <= maxP; p++ {
+			var step float64
+			if switched {
+				step = slnPer
+			} else {
+				ddbStep := book * rate
+				if book-ddbStep < salvage {
+					ddbStep = math.Max(0, book-salvage)
+				}
+				remLife := life - float64(p-1)
+				slnStep := 0.0
+				if remLife > 0 {
+					slnStep = math.Max(0, (book-salvage)/remLife)
+				}
+				if !noSwitch && slnStep > ddbStep {
+					switched = true
+					slnPer = slnStep
+					step = slnStep
+				} else {
+					step = ddbStep
+				}
+			}
+			if book-step < salvage {
+				step = math.Max(0, book-salvage)
+			}
+			ov := math.Min(float64(p), endP) - math.Max(float64(p-1), startP)
+			if ov > 0 {
+				total += step * ov
+			}
+			book -= step
+		}
+		return xlsxFormulaNumVal(total)
 	}
 	return xlsxFormulaErrVal(xlsxErrName)
 }
@@ -7887,6 +10300,862 @@ func (e *xlsxFormulaEval) fnStats(fn string, args []*xlsxExpr, sheetIdx, curRow,
 			}
 			return xlsxFormulaNumVal(res)
 		}
+	case "AVERAGEA", "MAXA", "MINA":
+		var vals []float64
+		for _, arg := range args {
+			raw := e.evalExpr(arg, sheetIdx, curRow, curCol)
+			if raw.kind == xlsxValErr {
+				return raw
+			}
+			if raw.kind == xlsxValRef || raw.kind == xlsxValRefList || raw.kind == xlsxValArray {
+				pushItem := func(cv xlsxFormulaValue) string {
+					switch cv.kind {
+					case xlsxValErr:
+						return cv.str
+					case xlsxValEmpty:
+					case xlsxValNum:
+						vals = append(vals, cv.num)
+					case xlsxValBool:
+						if cv.bval {
+							vals = append(vals, 1)
+						} else {
+							vals = append(vals, 0)
+						}
+					case xlsxValStr:
+						vals = append(vals, 0)
+					}
+					return ""
+				}
+				if raw.kind == xlsxValRefList {
+					for _, rng := range raw.refs {
+						mat, ec := e.expandToMatrix(xlsxFormulaValue{kind: xlsxValRef, ref: rng})
+						if ec != "" {
+							return xlsxFormulaErrVal(ec)
+						}
+						for _, row := range mat {
+							for _, cv := range row {
+								if ec2 := pushItem(cv); ec2 != "" {
+									return xlsxFormulaErrVal(ec2)
+								}
+							}
+						}
+					}
+				} else {
+					mat, ec := e.expandToMatrix(raw)
+					if ec != "" {
+						return xlsxFormulaErrVal(ec)
+					}
+					for _, row := range mat {
+						for _, cv := range row {
+							if ec2 := pushItem(cv); ec2 != "" {
+								return xlsxFormulaErrVal(ec2)
+							}
+						}
+					}
+				}
+				continue
+			}
+			if raw.kind == xlsxValEmpty {
+				continue
+			}
+			n, ec := xlsxValToNumber(raw)
+			if ec != "" {
+				return xlsxFormulaErrVal(ec)
+			}
+			vals = append(vals, n)
+		}
+		if len(vals) == 0 {
+			if fn == "AVERAGEA" {
+				return xlsxFormulaErrVal(xlsxErrDiv0)
+			}
+			return xlsxFormulaNumVal(0)
+		}
+		if fn == "AVERAGEA" {
+			sum := 0.0
+			for _, x := range vals {
+				sum += x
+			}
+			return xlsxFormulaNumVal(sum / float64(len(vals)))
+		}
+		best := vals[0]
+		for _, x := range vals[1:] {
+			if (fn == "MAXA" && x > best) || (fn == "MINA" && x < best) {
+				best = x
+			}
+		}
+		return xlsxFormulaNumVal(best)
+	case "GEOMEAN", "HARMEAN":
+		nums, ec := e.collectNumbers(args, sheetIdx, curRow, curCol, false)
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		if len(nums) == 0 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		sum := 0.0
+		for _, x := range nums {
+			if x <= 0 {
+				return xlsxFormulaErrVal(xlsxErrNum)
+			}
+			if fn == "GEOMEAN" {
+				sum += math.Log(x)
+			} else {
+				sum += 1.0 / x
+			}
+		}
+		if fn == "GEOMEAN" {
+			return xlsxFormulaNumVal(math.Exp(sum / float64(len(nums))))
+		}
+		return xlsxFormulaNumVal(float64(len(nums)) / sum)
+	case "TRIMMEAN":
+		if len(args) < 2 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		nums, ec1 := e.collectNumbers(args[0:1], sheetIdx, curRow, curCol, false)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		pct, ec2 := numArg(1)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		if len(nums) == 0 || pct < 0 || pct >= 1 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		sort.Float64s(nums)
+		trimTotal := int(math.Floor(float64(len(nums)) * pct))
+		trimEach := trimTotal / 2
+		kept := nums[trimEach : len(nums)-trimEach]
+		if len(kept) == 0 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		sum := 0.0
+		for _, x := range kept {
+			sum += x
+		}
+		return xlsxFormulaNumVal(sum / float64(len(kept)))
+	case "PERCENTRANK", "PERCENTRANK.INC", "PERCENTRANK.EXC":
+		if len(args) < 2 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		nums, ec1 := e.collectNumbers(args[0:1], sheetIdx, curRow, curCol, false)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		x, ec2 := numArg(1)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		sig := 3
+		if len(args) >= 3 {
+			sv := e.derefScalar(e.evalExpr(args[2], sheetIdx, curRow, curCol))
+			if sv.kind == xlsxValErr {
+				return sv
+			}
+			if sv.kind != xlsxValEmpty {
+				sf, ec3 := xlsxValToNumber(sv)
+				if ec3 != "" {
+					return xlsxFormulaErrVal(ec3)
+				}
+				sig = int(math.Trunc(sf))
+			}
+		}
+		if sig < 1 || len(nums) == 0 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		sort.Float64s(nums)
+		n := len(nums)
+		if x < nums[0] || x > nums[n-1] {
+			return xlsxFormulaErrVal(xlsxErrNA)
+		}
+		exc := fn == "PERCENTRANK.EXC"
+		var rank float64
+		if n == 1 {
+			if exc {
+				rank = 0.5
+			} else {
+				rank = 1.0
+			}
+		} else {
+			matched := -1
+			for i := 0; i < n; i++ {
+				if xlsxCompareFloatExcel(nums[i], x) == 0 {
+					matched = i
+					break
+				}
+			}
+			if matched >= 0 {
+				if exc {
+					rank = float64(matched+1) / float64(n+1)
+				} else {
+					rank = float64(matched) / float64(n-1)
+				}
+			} else {
+				lo := 0
+				for i := 0; i+1 < n; i++ {
+					if nums[i] < x && x < nums[i+1] {
+						lo = i
+						break
+					}
+				}
+				frac := (x - nums[lo]) / (nums[lo+1] - nums[lo])
+				if exc {
+					rank = (float64(lo+1) + frac) / float64(n+1)
+				} else {
+					rank = (float64(lo) + frac) / float64(n-1)
+				}
+			}
+		}
+		p10 := math.Pow10(sig)
+		return xlsxFormulaNumVal(math.Floor(rank*p10+1e-12) / p10)
+	case "FREQUENCY":
+		if len(args) < 2 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		data, ec1 := e.collectNumbers(args[0:1], sheetIdx, curRow, curCol, false)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		bins, ec2 := e.collectNumbers(args[1:2], sheetIdx, curRow, curCol, false)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		m := len(bins)
+		type binItem struct {
+			val float64
+			idx int
+		}
+		ordered := make([]binItem, m)
+		for i, b := range bins {
+			ordered[i] = binItem{val: b, idx: i}
+		}
+		sort.SliceStable(ordered, func(i, j int) bool {
+			return ordered[i].val < ordered[j].val
+		})
+		counts := make([]int, m+1)
+		for _, v := range data {
+			placed := false
+			for _, bi := range ordered {
+				if v <= bi.val {
+					counts[bi.idx]++
+					placed = true
+					break
+				}
+			}
+			if !placed {
+				counts[m]++
+			}
+		}
+		out := make([][]xlsxFormulaValue, m+1)
+		for i := 0; i <= m; i++ {
+			out[i] = []xlsxFormulaValue{xlsxFormulaNumVal(float64(counts[i]))}
+		}
+		return xlsxMatrixToArrayValue(out)
+	case "COVARIANCE.P", "COVARIANCE.S", "COVAR", "PEARSON", "RSQ", "STEYX":
+		if len(args) < 2 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		m1, ec1 := e.expandToMatrix(e.evalExpr(args[0], sheetIdx, curRow, curCol))
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		m2, ec2 := e.expandToMatrix(e.evalExpr(args[1], sheetIdx, curRow, curCol))
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		var v1, v2 []xlsxFormulaValue
+		for _, r := range m1 {
+			v1 = append(v1, r...)
+		}
+		for _, r := range m2 {
+			v2 = append(v2, r...)
+		}
+		if len(v1) != len(v2) || len(v1) == 0 {
+			return xlsxFormulaErrVal(xlsxErrNA)
+		}
+		var ys, xs []float64
+		for i := range v1 {
+			if v1[i].kind == xlsxValErr {
+				return v1[i]
+			}
+			if v2[i].kind == xlsxValErr {
+				return v2[i]
+			}
+			if v1[i].kind == xlsxValNum && v2[i].kind == xlsxValNum {
+				ys = append(ys, v1[i].num)
+				xs = append(xs, v2[i].num)
+			}
+		}
+		n := len(xs)
+		if fn == "COVARIANCE.P" || fn == "COVAR" {
+			if n < 1 {
+				return xlsxFormulaErrVal(xlsxErrDiv0)
+			}
+		} else if fn == "STEYX" {
+			if n < 3 {
+				return xlsxFormulaErrVal(xlsxErrDiv0)
+			}
+		} else if n < 2 {
+			return xlsxFormulaErrVal(xlsxErrDiv0)
+		}
+		mx, my := 0.0, 0.0
+		for i := 0; i < n; i++ {
+			mx += xs[i]
+			my += ys[i]
+		}
+		mx /= float64(n)
+		my /= float64(n)
+		var sxy, sxx, syy float64
+		for i := 0; i < n; i++ {
+			dx := xs[i] - mx
+			dy := ys[i] - my
+			sxy += dx * dy
+			sxx += dx * dx
+			syy += dy * dy
+		}
+		switch fn {
+		case "COVARIANCE.P", "COVAR":
+			return xlsxFormulaNumVal(sxy / float64(n))
+		case "COVARIANCE.S":
+			return xlsxFormulaNumVal(sxy / float64(n-1))
+		case "PEARSON":
+			if sxx == 0 || syy == 0 {
+				return xlsxFormulaErrVal(xlsxErrDiv0)
+			}
+			return xlsxFormulaNumVal(sxy / math.Sqrt(sxx*syy))
+		case "RSQ":
+			if sxx == 0 || syy == 0 {
+				return xlsxFormulaErrVal(xlsxErrDiv0)
+			}
+			return xlsxFormulaNumVal((sxy * sxy) / (sxx * syy))
+		case "STEYX":
+			if sxx == 0 {
+				return xlsxFormulaErrVal(xlsxErrDiv0)
+			}
+			resid := syy - (sxy*sxy)/sxx
+			if resid < 0 {
+				resid = 0
+			}
+			return xlsxFormulaNumVal(math.Sqrt(resid / float64(n-2)))
+		}
+	case "LINEST", "TREND", "GROWTH":
+		if len(args) < 1 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		mY, ecY := e.expandToMatrix(e.evalExpr(args[0], sheetIdx, curRow, curCol))
+		if ecY != "" {
+			return xlsxFormulaErrVal(ecY)
+		}
+		yR, yC := len(mY), 0
+		if yR > 0 {
+			yC = len(mY[0])
+		}
+		if yR == 0 || yC == 0 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		rowMode := yR == 1 && yC > 1
+		var ys []float64
+		for r := 0; r < yR; r++ {
+			for c := 0; c < yC; c++ {
+				if mY[r][c].kind == xlsxValErr {
+					return mY[r][c]
+				}
+				if mY[r][c].kind != xlsxValNum {
+					return xlsxFormulaErrVal(xlsxErrValue)
+				}
+				ys = append(ys, mY[r][c].num)
+			}
+		}
+		n := len(ys)
+		if fn == "GROWTH" {
+			for i := range ys {
+				if ys[i] <= 0 {
+					return xlsxFormulaErrVal(xlsxErrNum)
+				}
+				ys[i] = math.Log(ys[i])
+			}
+		}
+		extractX := func(m [][]xlsxFormulaValue) ([][]float64, string) {
+			if len(m) == 0 || len(m[0]) == 0 {
+				return nil, xlsxErrValue
+			}
+			if rowMode {
+				p := len(m)
+				obs := len(m[0])
+				res := make([][]float64, obs)
+				for i := 0; i < obs; i++ {
+					res[i] = make([]float64, p)
+					for j := 0; j < p; j++ {
+						if m[j][i].kind == xlsxValErr {
+							return nil, m[j][i].str
+						}
+						if m[j][i].kind != xlsxValNum {
+							return nil, xlsxErrValue
+						}
+						res[i][j] = m[j][i].num
+					}
+				}
+				return res, ""
+			}
+			if yR > 1 && yC > 1 && len(m) == yR && len(m[0]) == yC {
+				res := make([][]float64, n)
+				idx := 0
+				for r := 0; r < yR; r++ {
+					for c := 0; c < yC; c++ {
+						if m[r][c].kind == xlsxValErr {
+							return nil, m[r][c].str
+						}
+						if m[r][c].kind != xlsxValNum {
+							return nil, xlsxErrValue
+						}
+						res[idx] = []float64{m[r][c].num}
+						idx++
+					}
+				}
+				return res, ""
+			}
+			obs := len(m)
+			p := len(m[0])
+			res := make([][]float64, obs)
+			for i := 0; i < obs; i++ {
+				res[i] = make([]float64, p)
+				for j := 0; j < p; j++ {
+					if m[i][j].kind == xlsxValErr {
+						return nil, m[i][j].str
+					}
+					if m[i][j].kind != xlsxValNum {
+						return nil, xlsxErrValue
+					}
+					res[i][j] = m[i][j].num
+				}
+			}
+			return res, ""
+		}
+		var xs [][]float64
+		hasX := len(args) >= 2 && args[1] != nil && !(args[1].kind == xlsxExprLit && args[1].lit.kind == xlsxValEmpty)
+		if hasX {
+			mX, ecX := e.expandToMatrix(e.evalExpr(args[1], sheetIdx, curRow, curCol))
+			if ecX != "" {
+				return xlsxFormulaErrVal(ecX)
+			}
+			var xec string
+			xs, xec = extractX(mX)
+			if xec != "" {
+				return xlsxFormulaErrVal(xec)
+			}
+			if len(xs) != n {
+				return xlsxFormulaErrVal(xlsxErrRef)
+			}
+		} else {
+			xs = make([][]float64, n)
+			for i := 0; i < n; i++ {
+				xs[i] = []float64{float64(i + 1)}
+			}
+		}
+		constIdx := 2
+		if fn == "TREND" || fn == "GROWTH" {
+			constIdx = 3
+		}
+		withConst := true
+		if len(args) > constIdx {
+			cv := e.derefScalar(e.evalExpr(args[constIdx], sheetIdx, curRow, curCol))
+			if cv.kind == xlsxValErr {
+				return cv
+			}
+			if cv.kind != xlsxValEmpty {
+				b, bec := xlsxValToBool(cv)
+				if bec != "" {
+					return xlsxFormulaErrVal(bec)
+				}
+				withConst = b
+			}
+		}
+		beta, seOut, stats, sec := xlsxLinestSolve(ys, xs, withConst)
+		if sec != "" {
+			return xlsxFormulaErrVal(sec)
+		}
+		if fn == "LINEST" {
+			showStats := false
+			if len(args) >= 4 {
+				sv := e.derefScalar(e.evalExpr(args[3], sheetIdx, curRow, curCol))
+				if sv.kind == xlsxValErr {
+					return sv
+				}
+				if sv.kind != xlsxValEmpty {
+					b, bec := xlsxValToBool(sv)
+					if bec != "" {
+						return xlsxFormulaErrVal(bec)
+					}
+					showStats = b
+				}
+			}
+			nCols := len(beta)
+			if !showStats {
+				row0 := make([]xlsxFormulaValue, nCols)
+				for i, b := range beta {
+					row0[i] = xlsxFormulaNumVal(b)
+				}
+				return xlsxMatrixToArrayValue([][]xlsxFormulaValue{row0})
+			}
+			out := make([][]xlsxFormulaValue, 5)
+			for r := 0; r < 5; r++ {
+				out[r] = make([]xlsxFormulaValue, nCols)
+				for c := 0; c < nCols; c++ {
+					out[r][c] = xlsxFormulaErrVal(xlsxErrNA)
+				}
+			}
+			for i, b := range beta {
+				out[0][i] = xlsxFormulaNumVal(b)
+				if !math.IsNaN(seOut[i]) {
+					out[1][i] = xlsxFormulaNumVal(seOut[i])
+				}
+			}
+			out[2][0] = xlsxFormulaNumVal(stats[0])
+			if nCols > 1 {
+				out[2][1] = xlsxFormulaNumVal(stats[1])
+			}
+			if !math.IsNaN(stats[2]) {
+				out[3][0] = xlsxFormulaNumVal(stats[2])
+			}
+			if nCols > 1 {
+				out[3][1] = xlsxFormulaNumVal(stats[3])
+			}
+			out[4][0] = xlsxFormulaNumVal(stats[4])
+			if nCols > 1 {
+				out[4][1] = xlsxFormulaNumVal(stats[5])
+			}
+			return xlsxMatrixToArrayValue(out)
+		}
+		newXs := xs
+		if len(args) >= 3 && args[2] != nil && !(args[2].kind == xlsxExprLit && args[2].lit.kind == xlsxValEmpty) {
+			mNew, ecN := e.expandToMatrix(e.evalExpr(args[2], sheetIdx, curRow, curCol))
+			if ecN != "" {
+				return xlsxFormulaErrVal(ecN)
+			}
+			var nec string
+			newXs, nec = extractX(mNew)
+			if nec != "" {
+				return xlsxFormulaErrVal(nec)
+			}
+			if len(newXs) == 0 || len(newXs[0]) != len(xs[0]) {
+				return xlsxFormulaErrVal(xlsxErrRef)
+			}
+		}
+		p := len(xs[0])
+		b0 := beta[p]
+		preds := make([]xlsxFormulaValue, len(newXs))
+		for i, row := range newXs {
+			val := b0
+			for j := 0; j < p; j++ {
+				val += beta[p-1-j] * row[j]
+			}
+			if fn == "GROWTH" {
+				val = math.Exp(val)
+			}
+			preds[i] = xlsxFormulaNumVal(val)
+		}
+		if rowMode {
+			return xlsxMatrixToArrayValue([][]xlsxFormulaValue{preds})
+		}
+		out := make([][]xlsxFormulaValue, len(preds))
+		for i, pv := range preds {
+			out[i] = []xlsxFormulaValue{pv}
+		}
+		return xlsxMatrixToArrayValue(out)
+	case "NORM.DIST", "NORMDIST":
+		if len(args) < 4 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		x, ec1 := numArg(0)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		mean, ec2 := numArg(1)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		sd, ec3 := numArg(2)
+		if ec3 != "" {
+			return xlsxFormulaErrVal(ec3)
+		}
+		cum, ec4 := xlsxValToBool(e.derefScalar(e.evalExpr(args[3], sheetIdx, curRow, curCol)))
+		if ec4 != "" {
+			return xlsxFormulaErrVal(ec4)
+		}
+		if sd <= 0 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		z := (x - mean) / sd
+		if cum {
+			return xlsxFormulaNumVal(xlsxNormCDF(z))
+		}
+		return xlsxFormulaNumVal(xlsxNormPDF(z) / sd)
+	case "NORM.INV", "NORMINV":
+		if len(args) < 3 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		p, ec1 := numArg(0)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		mean, ec2 := numArg(1)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		sd, ec3 := numArg(2)
+		if ec3 != "" {
+			return xlsxFormulaErrVal(ec3)
+		}
+		if sd <= 0 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		z, ok := xlsxNormSInv(p)
+		if !ok {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		return xlsxFormulaNumVal(mean + sd*z)
+	case "NORM.S.DIST", "NORMSDIST":
+		z, ec1 := numArg(0)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		if fn == "NORMSDIST" {
+			return xlsxFormulaNumVal(xlsxNormCDF(z))
+		}
+		if len(args) < 2 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		cum, ec2 := xlsxValToBool(e.derefScalar(e.evalExpr(args[1], sheetIdx, curRow, curCol)))
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		if cum {
+			return xlsxFormulaNumVal(xlsxNormCDF(z))
+		}
+		return xlsxFormulaNumVal(xlsxNormPDF(z))
+	case "NORM.S.INV", "NORMSINV":
+		p, ec1 := numArg(0)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		z, ok := xlsxNormSInv(p)
+		if !ok {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		return xlsxFormulaNumVal(z)
+	case "T.DIST", "T.DIST.2T", "T.DIST.RT":
+		if len(args) < 2 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		x, ec1 := numArg(0)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		dfF, ec2 := numArg(1)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		df := math.Trunc(dfF)
+		if df < 1 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		switch fn {
+		case "T.DIST":
+			if len(args) < 3 {
+				return xlsxFormulaErrVal(xlsxErrValue)
+			}
+			cum, ec3 := xlsxValToBool(e.derefScalar(e.evalExpr(args[2], sheetIdx, curRow, curCol)))
+			if ec3 != "" {
+				return xlsxFormulaErrVal(ec3)
+			}
+			if cum {
+				return xlsxFormulaNumVal(xlsxTDistCDF(x, df))
+			}
+			return xlsxFormulaNumVal(xlsxTDistPDF(x, df))
+		case "T.DIST.RT":
+			return xlsxFormulaNumVal(1.0 - xlsxTDistCDF(x, df))
+		case "T.DIST.2T":
+			if x < 0 {
+				return xlsxFormulaErrVal(xlsxErrNum)
+			}
+			return xlsxFormulaNumVal(xlsxRegIncompleteBeta(df*0.5, 0.5, df/(df+x*x)))
+		}
+	case "T.INV", "T.INV.2T":
+		if len(args) < 2 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		p, ec1 := numArg(0)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		dfF, ec2 := numArg(1)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		df := math.Trunc(dfF)
+		if fn == "T.INV.2T" {
+			if p <= 0 || p > 1 || df < 1 {
+				return xlsxFormulaErrVal(xlsxErrNum)
+			}
+			if p == 1 {
+				return xlsxFormulaNumVal(0)
+			}
+			res, ok := xlsxTInv(1.0-p*0.5, df)
+			if !ok {
+				return xlsxFormulaErrVal(xlsxErrNum)
+			}
+			return xlsxFormulaNumVal(res)
+		}
+		res, ok := xlsxTInv(p, df)
+		if !ok {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		return xlsxFormulaNumVal(res)
+	case "CHISQ.DIST", "CHISQ.DIST.RT":
+		if len(args) < 2 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		x, ec1 := numArg(0)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		dfF, ec2 := numArg(1)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		df := math.Trunc(dfF)
+		if x < 0 || df < 1 || df > 1e10 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		if fn == "CHISQ.DIST.RT" {
+			_, q := xlsxRegIncompleteGammaPQ(df*0.5, x*0.5)
+			return xlsxFormulaNumVal(q)
+		}
+		if len(args) < 3 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		cum, ec3 := xlsxValToBool(e.derefScalar(e.evalExpr(args[2], sheetIdx, curRow, curCol)))
+		if ec3 != "" {
+			return xlsxFormulaErrVal(ec3)
+		}
+		if cum {
+			p, _ := xlsxRegIncompleteGammaPQ(df*0.5, x*0.5)
+			return xlsxFormulaNumVal(p)
+		}
+		return xlsxFormulaNumVal(xlsxChisqPDF(x, df))
+	case "CHISQ.INV", "CHISQ.INV.RT":
+		if len(args) < 2 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		p, ec1 := numArg(0)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		dfF, ec2 := numArg(1)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		df := math.Trunc(dfF)
+		if fn == "CHISQ.INV.RT" {
+			if p <= 0 || p > 1 || df < 1 {
+				return xlsxFormulaErrVal(xlsxErrNum)
+			}
+			res, ok := xlsxChisqInv(1.0-p, df)
+			if !ok {
+				return xlsxFormulaErrVal(xlsxErrNum)
+			}
+			return xlsxFormulaNumVal(res)
+		}
+		res, ok := xlsxChisqInv(p, df)
+		if !ok {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		return xlsxFormulaNumVal(res)
+	case "BINOM.DIST", "BINOMDIST":
+		if len(args) < 4 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		kf, ec1 := numArg(0)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		nf, ec2 := numArg(1)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		p, ec3 := numArg(2)
+		if ec3 != "" {
+			return xlsxFormulaErrVal(ec3)
+		}
+		cum, ec4 := xlsxValToBool(e.derefScalar(e.evalExpr(args[3], sheetIdx, curRow, curCol)))
+		if ec4 != "" {
+			return xlsxFormulaErrVal(ec4)
+		}
+		k := math.Trunc(kf)
+		n := math.Trunc(nf)
+		if k < 0 || n < 0 || k > n || p < 0 || p > 1 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		if cum {
+			if k >= n {
+				return xlsxFormulaNumVal(1)
+			}
+			if p == 0 {
+				return xlsxFormulaNumVal(1)
+			}
+			if p == 1 {
+				return xlsxFormulaNumVal(0)
+			}
+			return xlsxFormulaNumVal(xlsxRegIncompleteBeta(n-k, k+1.0, 1.0-p))
+		}
+		if p == 0 {
+			if k == 0 {
+				return xlsxFormulaNumVal(1)
+			}
+			return xlsxFormulaNumVal(0)
+		}
+		if p == 1 {
+			if k == n {
+				return xlsxFormulaNumVal(1)
+			}
+			return xlsxFormulaNumVal(0)
+		}
+		ln, _ := math.Lgamma(n + 1.0)
+		lk, _ := math.Lgamma(k + 1.0)
+		lnk, _ := math.Lgamma(n - k + 1.0)
+		return xlsxFormulaNumVal(math.Exp(ln - lk - lnk + k*math.Log(p) + (n-k)*math.Log(1.0-p)))
+	case "POISSON.DIST", "POISSON":
+		if len(args) < 3 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		xf, ec1 := numArg(0)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		mean, ec2 := numArg(1)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		cum, ec3 := xlsxValToBool(e.derefScalar(e.evalExpr(args[2], sheetIdx, curRow, curCol)))
+		if ec3 != "" {
+			return xlsxFormulaErrVal(ec3)
+		}
+		k := math.Trunc(xf)
+		if k < 0 || mean < 0 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		if mean == 0 {
+			if cum || k == 0 {
+				return xlsxFormulaNumVal(1)
+			}
+			return xlsxFormulaNumVal(0)
+		}
+		if cum {
+			_, q := xlsxRegIncompleteGammaPQ(k+1.0, mean)
+			return xlsxFormulaNumVal(q)
+		}
+		lk, _ := math.Lgamma(k + 1.0)
+		return xlsxFormulaNumVal(math.Exp(-mean + k*math.Log(mean) - lk))
 	}
 	return xlsxFormulaErrVal(xlsxErrName)
 }
@@ -7952,7 +11221,7 @@ func (e *xlsxFormulaEval) invokeLambda(fnVal xlsxFormulaValue, argExprs []*xlsxE
 	if e.depth >= xlsxMaxEvalDepth {
 		return xlsxFormulaErrVal(xlsxErrCalc)
 	}
-	if len(argExprs) != len(fnVal.lambdaParams) {
+	if len(argExprs) > len(fnVal.lambdaParams) {
 		return xlsxFormulaErrVal(xlsxErrValue)
 	}
 	frame := make(map[string]xlsxFormulaValue, len(fnVal.lambdaEnv)+len(fnVal.lambdaParams))
@@ -7960,7 +11229,11 @@ func (e *xlsxFormulaEval) invokeLambda(fnVal xlsxFormulaValue, argExprs []*xlsxE
 		frame[k] = v
 	}
 	for i, pName := range fnVal.lambdaParams {
-		frame[pName] = e.evalExpr(argExprs[i], sheetIdx, curRow, curCol)
+		if i < len(argExprs) {
+			frame[pName] = e.evalExpr(argExprs[i], sheetIdx, curRow, curCol)
+		} else {
+			frame[pName] = xlsxFormulaValue{kind: xlsxValEmpty, omitted: true}
+		}
 	}
 	e.depth++
 	e.envStack = append(e.envStack, frame)
@@ -9715,6 +12988,993 @@ func (e *xlsxFormulaEval) fnRegex(fn string, args []*xlsxExpr, sheetIdx, curRow,
 		loc := locs[targetIdx]
 		expanded := re.ExpandString(nil, repl, text, loc)
 		return xlsxFormulaStrVal(text[:loc[0]] + string(expanded) + text[loc[1]:])
+	}
+	return xlsxFormulaErrVal(xlsxErrName)
+}
+
+// fnDatabase 实现Excel标准数据库聚合函数DSUM、DAVERAGE、DCOUNT、DCOUNTA、DMAX、DMIN、DGET、DPRODUCT、DSTDEV、DSTDEVP、DVAR与DVARP
+// 入参: fn 规范化大写函数名, args 参数AST切片, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号
+// 返回: xlsxFormulaValue 数据库函数计算结果
+func (e *xlsxFormulaEval) fnDatabase(fn string, args []*xlsxExpr, sheetIdx, curRow, curCol int) xlsxFormulaValue {
+	if len(args) < 3 {
+		return xlsxFormulaErrVal(xlsxErrValue)
+	}
+	dbMat, ec1 := e.expandToMatrix(e.evalExpr(args[0], sheetIdx, curRow, curCol))
+	if ec1 != "" {
+		return xlsxFormulaErrVal(ec1)
+	}
+	if len(dbMat) < 2 || len(dbMat[0]) == 0 {
+		return xlsxFormulaErrVal(xlsxErrValue)
+	}
+	critMat, ec3 := e.expandToMatrix(e.evalExpr(args[2], sheetIdx, curRow, curCol))
+	if ec3 != "" {
+		return xlsxFormulaErrVal(ec3)
+	}
+	if len(critMat) < 2 || len(critMat[0]) == 0 {
+		return xlsxFormulaErrVal(xlsxErrValue)
+	}
+	headerCol := make(map[string]int, len(dbMat[0]))
+	for c, hv := range dbMat[0] {
+		name := strings.ToLower(strings.TrimSpace(xlsxValToString(hv)))
+		if name != "" {
+			if _, exists := headerCol[name]; !exists {
+				headerCol[name] = c
+			}
+		}
+	}
+	fieldCol := -1
+	fieldVal := e.derefScalar(e.evalExpr(args[1], sheetIdx, curRow, curCol))
+	if fieldVal.kind == xlsxValErr {
+		return fieldVal
+	}
+	if fieldVal.kind == xlsxValEmpty {
+		if fn != "DCOUNT" && fn != "DCOUNTA" {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+	} else if fieldVal.kind == xlsxValNum {
+		idx := int(math.Trunc(fieldVal.num)) - 1
+		if idx < 0 || idx >= len(dbMat[0]) {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		fieldCol = idx
+	} else {
+		key := strings.ToLower(strings.TrimSpace(xlsxValToString(fieldVal)))
+		idx, ok := headerCol[key]
+		if !ok {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		fieldCol = idx
+	}
+	critCols := make([]int, len(critMat[0]))
+	for cc, chv := range critMat[0] {
+		key := strings.ToLower(strings.TrimSpace(xlsxValToString(chv)))
+		if idx, ok := headerCol[key]; ok {
+			critCols[cc] = idx
+		} else {
+			critCols[cc] = -1
+		}
+	}
+	type dbCritTerm struct {
+		colIdx     int
+		val        xlsxFormulaValue
+		prefixText string
+		isPrefix   bool
+	}
+	var critRows [][]dbCritTerm
+	hasMatchAllRow := false
+	for cr := 1; cr < len(critMat); cr++ {
+		var terms []dbCritTerm
+		rowAllEmpty := true
+		rowImpossible := false
+		for cc := 0; cc < len(critMat[cr]); cc++ {
+			cv := critMat[cr][cc]
+			if cv.kind == xlsxValEmpty || (cv.kind == xlsxValStr && cv.str == "") {
+				continue
+			}
+			rowAllEmpty = false
+			if critCols[cc] < 0 {
+				b, bec := xlsxValToBool(cv)
+				if bec != "" || !b {
+					rowImpossible = true
+					break
+				}
+				continue
+			}
+			term := dbCritTerm{colIdx: critCols[cc], val: cv}
+			if cv.kind == xlsxValStr {
+				s := cv.str
+				if !strings.HasPrefix(s, ">") && !strings.HasPrefix(s, "<") && !strings.HasPrefix(s, "=") && !strings.ContainsAny(s, "*?~") {
+					term.isPrefix = true
+					term.prefixText = s
+				}
+			}
+			terms = append(terms, term)
+		}
+		if rowAllEmpty || (!rowImpossible && len(terms) == 0) {
+			hasMatchAllRow = true
+			break
+		}
+		if !rowImpossible {
+			critRows = append(critRows, terms)
+		}
+	}
+	rowMatches := func(row []xlsxFormulaValue) bool {
+		if hasMatchAllRow {
+			return true
+		}
+		for _, terms := range critRows {
+			okRow := true
+			for _, tm := range terms {
+				cellV := row[tm.colIdx]
+				if tm.isPrefix && cellV.kind == xlsxValStr {
+					if !xlsxHasPrefixFold(cellV.str, tm.prefixText) {
+						okRow = false
+						break
+					}
+				} else if !xlsxMatchCriteria(cellV, tm.val) {
+					okRow = false
+					break
+				}
+			}
+			if okRow {
+				return true
+			}
+		}
+		return false
+	}
+	var matchedVals []xlsxFormulaValue
+	var nums []float64
+	matchedRows := 0
+	for r := 1; r < len(dbMat); r++ {
+		if !rowMatches(dbMat[r]) {
+			continue
+		}
+		matchedRows++
+		if fieldCol < 0 {
+			continue
+		}
+		v := dbMat[r][fieldCol]
+		if v.kind == xlsxValErr {
+			if fn == "DGET" {
+				matchedVals = append(matchedVals, v)
+				continue
+			}
+			return v
+		}
+		matchedVals = append(matchedVals, v)
+		if v.kind == xlsxValNum {
+			nums = append(nums, v.num)
+		}
+	}
+	switch fn {
+	case "DGET":
+		if matchedRows == 0 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		if matchedRows > 1 {
+			return xlsxFormulaErrVal(xlsxErrNum)
+		}
+		return matchedVals[0]
+	case "DCOUNT":
+		if fieldCol < 0 {
+			return xlsxFormulaNumVal(float64(matchedRows))
+		}
+		return xlsxFormulaNumVal(float64(len(nums)))
+	case "DCOUNTA":
+		if fieldCol < 0 {
+			return xlsxFormulaNumVal(float64(matchedRows))
+		}
+		cnt := 0
+		for _, v := range matchedVals {
+			if v.kind != xlsxValEmpty && !(v.kind == xlsxValStr && v.str == "") {
+				cnt++
+			}
+		}
+		return xlsxFormulaNumVal(float64(cnt))
+	case "DSUM":
+		sum := 0.0
+		for _, x := range nums {
+			sum += x
+		}
+		return xlsxFormulaNumVal(sum)
+	case "DAVERAGE":
+		if len(nums) == 0 {
+			return xlsxFormulaErrVal(xlsxErrDiv0)
+		}
+		sum := 0.0
+		for _, x := range nums {
+			sum += x
+		}
+		return xlsxFormulaNumVal(sum / float64(len(nums)))
+	case "DMAX":
+		if len(nums) == 0 {
+			return xlsxFormulaNumVal(0)
+		}
+		m := nums[0]
+		for _, x := range nums[1:] {
+			if x > m {
+				m = x
+			}
+		}
+		return xlsxFormulaNumVal(m)
+	case "DMIN":
+		if len(nums) == 0 {
+			return xlsxFormulaNumVal(0)
+		}
+		m := nums[0]
+		for _, x := range nums[1:] {
+			if x < m {
+				m = x
+			}
+		}
+		return xlsxFormulaNumVal(m)
+	case "DPRODUCT":
+		if len(nums) == 0 {
+			return xlsxFormulaNumVal(0)
+		}
+		p := 1.0
+		for _, x := range nums {
+			p *= x
+		}
+		return xlsxFormulaNumVal(p)
+	case "DSTDEV", "DSTDEVP", "DVAR", "DVARP":
+		sample := fn == "DSTDEV" || fn == "DVAR"
+		vr, vec := xlsxCalcVariance(nums, sample)
+		if vec != "" {
+			return xlsxFormulaErrVal(vec)
+		}
+		if fn == "DSTDEV" || fn == "DSTDEVP" {
+			return xlsxFormulaNumVal(math.Sqrt(vr))
+		}
+		return xlsxFormulaNumVal(vr)
+	}
+	return xlsxFormulaErrVal(xlsxErrName)
+}
+
+// fnMatrix 实现Excel MDETERM方阵行列式与MINVERSE方阵求逆函数
+// 入参: fn 规范化大写函数名, args 参数AST切片, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号
+// 返回: xlsxFormulaValue 矩阵运算结果
+func (e *xlsxFormulaEval) fnMatrix(fn string, args []*xlsxExpr, sheetIdx, curRow, curCol int) xlsxFormulaValue {
+	if len(args) < 1 {
+		return xlsxFormulaErrVal(xlsxErrValue)
+	}
+	mat, ec := e.expandToMatrix(e.evalExpr(args[0], sheetIdx, curRow, curCol))
+	if ec != "" {
+		return xlsxFormulaErrVal(ec)
+	}
+	n := len(mat)
+	if n == 0 || len(mat[0]) != n {
+		return xlsxFormulaErrVal(xlsxErrValue)
+	}
+	a := make([][]float64, n)
+	for r := 0; r < n; r++ {
+		a[r] = make([]float64, n)
+		for c := 0; c < n; c++ {
+			if mat[r][c].kind == xlsxValErr {
+				return mat[r][c]
+			}
+			if mat[r][c].kind != xlsxValNum {
+				return xlsxFormulaErrVal(xlsxErrValue)
+			}
+			a[r][c] = mat[r][c].num
+		}
+	}
+	if fn == "MDETERM" {
+		return xlsxFormulaNumVal(xlsxMatrixDet(a))
+	}
+	inv, ok := xlsxMatrixInverse(a)
+	if !ok {
+		return xlsxFormulaErrVal(xlsxErrNum)
+	}
+	out := make([][]xlsxFormulaValue, n)
+	for r := 0; r < n; r++ {
+		out[r] = make([]xlsxFormulaValue, n)
+		for c := 0; c < n; c++ {
+			out[r][c] = xlsxFormulaNumVal(inv[r][c])
+		}
+	}
+	return xlsxMatrixToArrayValue(out)
+}
+
+// evalGroupAgg 对分组或透视的值切片执行简写内置聚合函数或自定义LAMBDA聚合
+// 入参: fnExpr 聚合函数参数AST节点, subset 当前分组标量值切片, allVals 全量对比值切片, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号
+// 返回: xlsxFormulaValue 聚合计算标量结果
+func (e *xlsxFormulaEval) evalGroupAgg(fnExpr *xlsxExpr, subset, allVals []xlsxFormulaValue, sheetIdx, curRow, curCol int) xlsxFormulaValue {
+	if fnExpr == nil {
+		return xlsxFormulaErrVal(xlsxErrValue)
+	}
+	if fnExpr.kind == xlsxExprName {
+		if lv, ok := e.lookupEnv(fnExpr.name); ok && lv.kind == xlsxValLambda {
+			subArr := xlsxMatrixToArrayValue([][]xlsxFormulaValue{subset})
+			if len(lv.lambdaParams) == 2 {
+				allArr := xlsxMatrixToArrayValue([][]xlsxFormulaValue{allVals})
+				return e.derefScalar(e.invokeLambdaValues(lv, nil, []xlsxFormulaValue{subArr, allArr}, sheetIdx, curRow, curCol))
+			}
+			return e.derefScalar(e.invokeLambdaValues(lv, nil, []xlsxFormulaValue{subArr}, sheetIdx, curRow, curCol))
+		}
+		name := strings.ToUpper(strings.TrimSpace(fnExpr.name))
+		name = strings.TrimPrefix(name, "_XLFN.")
+		var nums []float64
+		for _, v := range subset {
+			if v.kind == xlsxValErr {
+				return v
+			}
+			if v.kind == xlsxValNum {
+				nums = append(nums, v.num)
+			}
+		}
+		switch name {
+		case "SUM":
+			s := 0.0
+			for _, x := range nums {
+				s += x
+			}
+			return xlsxFormulaNumVal(s)
+		case "AVERAGE":
+			if len(nums) == 0 {
+				return xlsxFormulaErrVal(xlsxErrDiv0)
+			}
+			s := 0.0
+			for _, x := range nums {
+				s += x
+			}
+			return xlsxFormulaNumVal(s / float64(len(nums)))
+		case "COUNT":
+			return xlsxFormulaNumVal(float64(len(nums)))
+		case "COUNTA":
+			cnt := 0
+			for _, v := range subset {
+				if v.kind != xlsxValEmpty {
+					cnt++
+				}
+			}
+			return xlsxFormulaNumVal(float64(cnt))
+		case "MAX":
+			if len(nums) == 0 {
+				return xlsxFormulaNumVal(0)
+			}
+			m := nums[0]
+			for _, x := range nums[1:] {
+				if x > m {
+					m = x
+				}
+			}
+			return xlsxFormulaNumVal(m)
+		case "MIN":
+			if len(nums) == 0 {
+				return xlsxFormulaNumVal(0)
+			}
+			m := nums[0]
+			for _, x := range nums[1:] {
+				if x < m {
+					m = x
+				}
+			}
+			return xlsxFormulaNumVal(m)
+		case "MEDIAN":
+			if len(nums) == 0 {
+				return xlsxFormulaErrVal(xlsxErrNum)
+			}
+			sort.Float64s(nums)
+			mid := len(nums) / 2
+			if len(nums)%2 == 1 {
+				return xlsxFormulaNumVal(nums[mid])
+			}
+			return xlsxFormulaNumVal((nums[mid-1] + nums[mid]) * 0.5)
+		case "PRODUCT":
+			if len(nums) == 0 {
+				return xlsxFormulaNumVal(0)
+			}
+			p := 1.0
+			for _, x := range nums {
+				p *= x
+			}
+			return xlsxFormulaNumVal(p)
+		case "STDEV", "STDEV.S", "STDEV.P", "STDEVP", "VAR", "VAR.S", "VAR.P", "VARP":
+			sample := name == "STDEV" || name == "STDEV.S" || name == "VAR" || name == "VAR.S"
+			vr, vec := xlsxCalcVariance(nums, sample)
+			if vec != "" {
+				return xlsxFormulaErrVal(vec)
+			}
+			if strings.HasPrefix(name, "STDEV") {
+				return xlsxFormulaNumVal(math.Sqrt(vr))
+			}
+			return xlsxFormulaNumVal(vr)
+		case "MODE", "MODE.SNGL":
+			v, mec := xlsxCalcMode(nums)
+			if mec != "" {
+				return xlsxFormulaErrVal(mec)
+			}
+			return xlsxFormulaNumVal(v)
+		case "PERCENTOF":
+			subSum, allSum := 0.0, 0.0
+			for _, x := range nums {
+				subSum += x
+			}
+			for _, v := range allVals {
+				if v.kind == xlsxValErr {
+					return v
+				}
+				if v.kind == xlsxValNum {
+					allSum += v.num
+				}
+			}
+			if allSum == 0 {
+				return xlsxFormulaErrVal(xlsxErrDiv0)
+			}
+			return xlsxFormulaNumVal(subSum / allSum)
+		case "CONCAT":
+			var sb strings.Builder
+			for _, v := range subset {
+				sb.WriteString(xlsxValToString(v))
+			}
+			return xlsxFormulaStrVal(sb.String())
+		case "ARRAYTOTEXT":
+			parts := make([]string, len(subset))
+			for i, v := range subset {
+				parts[i] = xlsxFormatValueToText(v, false)
+			}
+			return xlsxFormulaStrVal(strings.Join(parts, ", "))
+		}
+	}
+	lv := e.evalExpr(fnExpr, sheetIdx, curRow, curCol)
+	if lv.kind == xlsxValErr {
+		return lv
+	}
+	if lv.kind == xlsxValLambda {
+		subArr := xlsxMatrixToArrayValue([][]xlsxFormulaValue{subset})
+		if len(lv.lambdaParams) == 2 {
+			allArr := xlsxMatrixToArrayValue([][]xlsxFormulaValue{allVals})
+			return e.derefScalar(e.invokeLambdaValues(lv, nil, []xlsxFormulaValue{subArr, allArr}, sheetIdx, curRow, curCol))
+		}
+		return e.derefScalar(e.invokeLambdaValues(lv, nil, []xlsxFormulaValue{subArr}, sheetIdx, curRow, curCol))
+	}
+	return xlsxFormulaErrVal(xlsxErrValue)
+}
+
+// fnGroupPivot 实现Excel365 GROUPBY、PIVOTBY、PERCENTOF与TRIMRANGE现代动态数组聚合与裁剪函数
+// 入参: fn 规范化大写函数名, args 参数AST切片, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号
+// 返回: xlsxFormulaValue 动态数组聚合或裁剪结果
+func (e *xlsxFormulaEval) fnGroupPivot(fn string, args []*xlsxExpr, sheetIdx, curRow, curCol int) xlsxFormulaValue {
+	optInt := func(i, def int) (int, bool, string) {
+		if i >= len(args) || args[i] == nil {
+			return def, false, ""
+		}
+		v := e.derefScalar(e.evalExpr(args[i], sheetIdx, curRow, curCol))
+		if v.kind == xlsxValErr {
+			return 0, false, v.str
+		}
+		if v.kind == xlsxValEmpty {
+			return def, false, ""
+		}
+		n, ec := xlsxValToNumber(v)
+		if ec != "" {
+			return 0, false, ec
+		}
+		return int(math.Trunc(n)), true, ""
+	}
+	isRowEmpty := func(row []xlsxFormulaValue) bool {
+		for _, cv := range row {
+			if cv.kind != xlsxValEmpty && !(cv.kind == xlsxValStr && cv.str == "") {
+				return false
+			}
+		}
+		return true
+	}
+	tupleKey := func(vals []xlsxFormulaValue) string {
+		var sb strings.Builder
+		for i, v := range vals {
+			if i > 0 {
+				sb.WriteByte(0x1f)
+			}
+			sb.WriteByte(byte('0' + v.kind))
+			sb.WriteByte(':')
+			if v.kind == xlsxValStr {
+				sb.WriteString(strings.ToLower(v.str))
+			} else {
+				sb.WriteString(xlsxValToString(v))
+			}
+		}
+		return sb.String()
+	}
+	compareRows := func(a, b []xlsxFormulaValue, colIdx int, desc bool) int {
+		if colIdx >= 0 && colIdx < len(a) && colIdx < len(b) {
+			cmp, ec := xlsxCompareScalar(a[colIdx], b[colIdx])
+			if ec == "" && cmp != 0 {
+				if desc {
+					return -cmp
+				}
+				return cmp
+			}
+		}
+		for i := 0; i < len(a) && i < len(b); i++ {
+			cmp, ec := xlsxCompareScalar(a[i], b[i])
+			if ec == "" && cmp != 0 {
+				if desc {
+					return -cmp
+				}
+				return cmp
+			}
+		}
+		return 0
+	}
+	switch fn {
+	case "PERCENTOF":
+		if len(args) < 2 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		sub, ec1 := e.collectNumbers(args[0:1], sheetIdx, curRow, curCol, false)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		all, ec2 := e.collectNumbers(args[1:2], sheetIdx, curRow, curCol, false)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		subSum, allSum := 0.0, 0.0
+		for _, x := range sub {
+			subSum += x
+		}
+		for _, x := range all {
+			allSum += x
+		}
+		if allSum == 0 {
+			return xlsxFormulaErrVal(xlsxErrDiv0)
+		}
+		return xlsxFormulaNumVal(subSum / allSum)
+	case "TRIMRANGE":
+		if len(args) < 1 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		mat, ec := e.expandToMatrix(e.evalExpr(args[0], sheetIdx, curRow, curCol))
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		trimR, _, ec1 := optInt(1, 3)
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		trimC, _, ec2 := optInt(2, 3)
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		if trimR < 0 || trimR > 3 || trimC < 0 || trimC > 3 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		if len(mat) == 0 || len(mat[0]) == 0 {
+			return xlsxFormulaValue{kind: xlsxValEmpty}
+		}
+		r0, r1 := 0, len(mat)-1
+		if trimR == 1 || trimR == 3 {
+			for r0 <= r1 && isRowEmpty(mat[r0]) {
+				r0++
+			}
+		}
+		if trimR == 2 || trimR == 3 {
+			for r1 >= r0 && isRowEmpty(mat[r1]) {
+				r1--
+			}
+		}
+		if r0 > r1 {
+			return xlsxFormulaValue{kind: xlsxValEmpty}
+		}
+		c0, c1 := 0, len(mat[0])-1
+		isColEmpty := func(c int) bool {
+			for r := r0; r <= r1; r++ {
+				cv := mat[r][c]
+				if cv.kind != xlsxValEmpty && !(cv.kind == xlsxValStr && cv.str == "") {
+					return false
+				}
+			}
+			return true
+		}
+		if trimC == 1 || trimC == 3 {
+			for c0 <= c1 && isColEmpty(c0) {
+				c0++
+			}
+		}
+		if trimC == 2 || trimC == 3 {
+			for c1 >= c0 && isColEmpty(c1) {
+				c1--
+			}
+		}
+		if c0 > c1 {
+			return xlsxFormulaValue{kind: xlsxValEmpty}
+		}
+		out := make([][]xlsxFormulaValue, r1-r0+1)
+		for r := r0; r <= r1; r++ {
+			out[r-r0] = append([]xlsxFormulaValue(nil), mat[r][c0:c1+1]...)
+		}
+		return xlsxMatrixToArrayValue(out)
+	case "GROUPBY":
+		if len(args) < 3 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		rfMat, ec1 := e.expandToMatrix(e.evalExpr(args[0], sheetIdx, curRow, curCol))
+		if ec1 != "" {
+			return xlsxFormulaErrVal(ec1)
+		}
+		valMat, ec2 := e.expandToMatrix(e.evalExpr(args[1], sheetIdx, curRow, curCol))
+		if ec2 != "" {
+			return xlsxFormulaErrVal(ec2)
+		}
+		nR := len(rfMat)
+		if nR == 0 || len(rfMat[0]) == 0 || len(valMat) != nR || len(valMat[0]) == 0 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		nRF, nV := len(rfMat[0]), len(valMat[0])
+		hdrMode, hasHdrArg, ecH := optInt(3, 0)
+		if ecH != "" {
+			return xlsxFormulaErrVal(ecH)
+		}
+		totDepth, _, ecT := optInt(4, 1)
+		if ecT != "" {
+			return xlsxFormulaErrVal(ecT)
+		}
+		sortOrder, hasSort, ecS := optInt(5, 1)
+		if ecS != "" {
+			return xlsxFormulaErrVal(ecS)
+		}
+		if !hasHdrArg {
+			if nR >= 2 && rfMat[0][0].kind == xlsxValStr && valMat[0][0].kind == xlsxValStr && valMat[1][0].kind == xlsxValNum {
+				hdrMode = 3
+			}
+		}
+		dataStart := 0
+		if hdrMode == 1 || hdrMode == 3 {
+			dataStart = 1
+		}
+		var filterMask []bool
+		if len(args) >= 7 && args[6] != nil && !(args[6].kind == xlsxExprLit && args[6].lit.kind == xlsxValEmpty) {
+			fMat, ecF := e.expandToMatrix(e.evalExpr(args[6], sheetIdx, curRow, curCol))
+			if ecF != "" {
+				return xlsxFormulaErrVal(ecF)
+			}
+			if len(fMat) != nR {
+				return xlsxFormulaErrVal(xlsxErrValue)
+			}
+			filterMask = make([]bool, nR)
+			for r := 0; r < nR; r++ {
+				b, bec := xlsxValToBool(fMat[r][0])
+				if bec != "" {
+					return xlsxFormulaErrVal(bec)
+				}
+				filterMask[r] = b
+			}
+		}
+		type grpEntry struct {
+			keys    []xlsxFormulaValue
+			valCols [][]xlsxFormulaValue
+		}
+		grpIdx := make(map[string]int)
+		var groups []*grpEntry
+		allCols := make([][]xlsxFormulaValue, nV)
+		for r := dataStart; r < nR; r++ {
+			if filterMask != nil && !filterMask[r] {
+				continue
+			}
+			k := tupleKey(rfMat[r])
+			gi, ok := grpIdx[k]
+			if !ok {
+				gi = len(groups)
+				grpIdx[k] = gi
+				groups = append(groups, &grpEntry{
+					keys:    append([]xlsxFormulaValue(nil), rfMat[r]...),
+					valCols: make([][]xlsxFormulaValue, nV),
+				})
+			}
+			for vc := 0; vc < nV; vc++ {
+				groups[gi].valCols[vc] = append(groups[gi].valCols[vc], valMat[r][vc])
+				allCols[vc] = append(allCols[vc], valMat[r][vc])
+			}
+		}
+		bodyRows := make([][]xlsxFormulaValue, len(groups))
+		for i, g := range groups {
+			row := make([]xlsxFormulaValue, nRF+nV)
+			copy(row, g.keys)
+			for vc := 0; vc < nV; vc++ {
+				row[nRF+vc] = e.evalGroupAgg(args[2], g.valCols[vc], allCols[vc], sheetIdx, curRow, curCol)
+			}
+			bodyRows[i] = row
+		}
+		if !hasSort || sortOrder != 0 {
+			desc := sortOrder < 0
+			colIdx := sortOrder
+			if colIdx < 0 {
+				colIdx = -colIdx
+			}
+			colIdx--
+			sort.SliceStable(bodyRows, func(i, j int) bool {
+				return compareRows(bodyRows[i], bodyRows[j], colIdx, desc) < 0
+			})
+		}
+		var out [][]xlsxFormulaValue
+		if hdrMode == 2 || hdrMode == 3 {
+			hdr := make([]xlsxFormulaValue, nRF+nV)
+			if hdrMode == 3 {
+				copy(hdr[:nRF], rfMat[0])
+				copy(hdr[nRF:], valMat[0])
+			} else {
+				for i := 0; i < nRF; i++ {
+					hdr[i] = xlsxFormulaStrVal("Row Field " + strconv.Itoa(i+1))
+				}
+				for i := 0; i < nV; i++ {
+					hdr[nRF+i] = xlsxFormulaStrVal("Value " + strconv.Itoa(i+1))
+				}
+			}
+			out = append(out, hdr)
+		}
+		makeTotalRow := func() []xlsxFormulaValue {
+			tr := make([]xlsxFormulaValue, nRF+nV)
+			tr[0] = xlsxFormulaStrVal("Total")
+			for i := 1; i < nRF; i++ {
+				tr[i] = xlsxFormulaStrVal("")
+			}
+			for vc := 0; vc < nV; vc++ {
+				tr[nRF+vc] = e.evalGroupAgg(args[2], allCols[vc], allCols[vc], sheetIdx, curRow, curCol)
+			}
+			return tr
+		}
+		if totDepth < 0 {
+			out = append(out, makeTotalRow())
+		}
+		out = append(out, bodyRows...)
+		if totDepth > 0 {
+			out = append(out, makeTotalRow())
+		}
+		if len(out) == 0 {
+			return xlsxFormulaErrVal(xlsxErrCalc)
+		}
+		return xlsxMatrixToArrayValue(out)
+	case "PIVOTBY":
+		if len(args) < 4 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		valMat, ecV := e.expandToMatrix(e.evalExpr(args[2], sheetIdx, curRow, curCol))
+		if ecV != "" {
+			return xlsxFormulaErrVal(ecV)
+		}
+		nR := len(valMat)
+		if nR == 0 || len(valMat[0]) == 0 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		hasRF := args[0] != nil && !(args[0].kind == xlsxExprLit && args[0].lit.kind == xlsxValEmpty)
+		hasCF := args[1] != nil && !(args[1].kind == xlsxExprLit && args[1].lit.kind == xlsxValEmpty)
+		if !hasRF && !hasCF {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		var rfMat, cfMat [][]xlsxFormulaValue
+		nRF, nCF := 0, 0
+		if hasRF {
+			var ec1 string
+			rfMat, ec1 = e.expandToMatrix(e.evalExpr(args[0], sheetIdx, curRow, curCol))
+			if ec1 != "" {
+				return xlsxFormulaErrVal(ec1)
+			}
+			if len(rfMat) != nR || len(rfMat[0]) == 0 {
+				return xlsxFormulaErrVal(xlsxErrValue)
+			}
+			nRF = len(rfMat[0])
+		}
+		if hasCF {
+			var ec2 string
+			cfMat, ec2 = e.expandToMatrix(e.evalExpr(args[1], sheetIdx, curRow, curCol))
+			if ec2 != "" {
+				return xlsxFormulaErrVal(ec2)
+			}
+			if len(cfMat) != nR || len(cfMat[0]) == 0 {
+				return xlsxFormulaErrVal(xlsxErrValue)
+			}
+			nCF = len(cfMat[0])
+		}
+		hdrMode, hasHdrArg, ecH := optInt(4, 0)
+		if ecH != "" {
+			return xlsxFormulaErrVal(ecH)
+		}
+		rowTotDepth, _, ecRT := optInt(5, 1)
+		if ecRT != "" {
+			return xlsxFormulaErrVal(ecRT)
+		}
+		rowSort, hasRS, ecRS := optInt(6, 1)
+		if ecRS != "" {
+			return xlsxFormulaErrVal(ecRS)
+		}
+		colTotDepth, _, ecCT := optInt(7, 1)
+		if ecCT != "" {
+			return xlsxFormulaErrVal(ecCT)
+		}
+		colSort, hasCS, ecCS := optInt(8, 1)
+		if ecCS != "" {
+			return xlsxFormulaErrVal(ecCS)
+		}
+		relTo, _, ecRel := optInt(10, 0)
+		if ecRel != "" {
+			return xlsxFormulaErrVal(ecRel)
+		}
+		if !hasHdrArg && nR >= 2 && valMat[0][0].kind == xlsxValStr && valMat[1][0].kind == xlsxValNum {
+			hdrMode = 3
+		}
+		dataStart := 0
+		if hdrMode == 1 || hdrMode == 3 {
+			dataStart = 1
+		}
+		var filterMask []bool
+		if len(args) >= 10 && args[9] != nil && !(args[9].kind == xlsxExprLit && args[9].lit.kind == xlsxValEmpty) {
+			fMat, ecF := e.expandToMatrix(e.evalExpr(args[9], sheetIdx, curRow, curCol))
+			if ecF != "" {
+				return xlsxFormulaErrVal(ecF)
+			}
+			if len(fMat) != nR {
+				return xlsxFormulaErrVal(xlsxErrValue)
+			}
+			filterMask = make([]bool, nR)
+			for r := 0; r < nR; r++ {
+				b, bec := xlsxValToBool(fMat[r][0])
+				if bec != "" {
+					return xlsxFormulaErrVal(bec)
+				}
+				filterMask[r] = b
+			}
+		}
+		type keyBucket struct {
+			id   int
+			vals []xlsxFormulaValue
+		}
+		type pivotCellKey struct {
+			ri int
+			ci int
+		}
+		rMap := make(map[string]int)
+		cMap := make(map[string]int)
+		var rKeys, cKeys []keyBucket
+		cellBuckets := make(map[pivotCellKey][]xlsxFormulaValue)
+		var rowBuckets [][]xlsxFormulaValue
+		var colBuckets [][]xlsxFormulaValue
+		var allVals []xlsxFormulaValue
+		for r := dataStart; r < nR; r++ {
+			if filterMask != nil && !filterMask[r] {
+				continue
+			}
+			rk := ""
+			var rTuple []xlsxFormulaValue
+			if hasRF {
+				rTuple = rfMat[r]
+				rk = tupleKey(rTuple)
+			}
+			ri, ok := rMap[rk]
+			if !ok {
+				ri = len(rKeys)
+				rMap[rk] = ri
+				rKeys = append(rKeys, keyBucket{id: ri, vals: append([]xlsxFormulaValue(nil), rTuple...)})
+				rowBuckets = append(rowBuckets, nil)
+			}
+			ck := ""
+			var cTuple []xlsxFormulaValue
+			if hasCF {
+				cTuple = cfMat[r]
+				ck = tupleKey(cTuple)
+			}
+			ci, ok := cMap[ck]
+			if !ok {
+				ci = len(cKeys)
+				cMap[ck] = ci
+				cKeys = append(cKeys, keyBucket{id: ci, vals: append([]xlsxFormulaValue(nil), cTuple...)})
+				colBuckets = append(colBuckets, nil)
+			}
+			v := valMat[r][0]
+			pk := pivotCellKey{ri: ri, ci: ci}
+			cellBuckets[pk] = append(cellBuckets[pk], v)
+			rowBuckets[ri] = append(rowBuckets[ri], v)
+			colBuckets[ci] = append(colBuckets[ci], v)
+			allVals = append(allVals, v)
+		}
+		if hasRF && (!hasRS || rowSort != 0) {
+			desc := rowSort < 0
+			sort.SliceStable(rKeys, func(i, j int) bool {
+				return compareRows(rKeys[i].vals, rKeys[j].vals, 0, desc) < 0
+			})
+		}
+		if hasCF && (!hasCS || colSort != 0) {
+			desc := colSort < 0
+			sort.SliceStable(cKeys, func(i, j int) bool {
+				return compareRows(cKeys[i].vals, cKeys[j].vals, 0, desc) < 0
+			})
+		}
+		colHdrRows := max(1, nCF)
+		totalCols := nRF + len(cKeys)
+		hasColTot := hasCF && colTotDepth != 0
+		if hasColTot {
+			totalCols++
+		}
+		colTotAtLeft := hasColTot && colTotDepth < 0
+		var out [][]xlsxFormulaValue
+		for hr := 0; hr < colHdrRows; hr++ {
+			hRow := make([]xlsxFormulaValue, totalCols)
+			for i := range hRow {
+				hRow[i] = xlsxFormulaStrVal("")
+			}
+			if hr == colHdrRows-1 && hdrMode == 3 && hasRF {
+				copy(hRow[:nRF], rfMat[0])
+			}
+			cOff := nRF
+			if colTotAtLeft {
+				if hr == colHdrRows-1 {
+					hRow[cOff] = xlsxFormulaStrVal("Total")
+				}
+				cOff++
+			}
+			for ci, cb := range cKeys {
+				if hr < len(cb.vals) {
+					hRow[cOff+ci] = cb.vals[hr]
+				}
+			}
+			if hasColTot && !colTotAtLeft && hr == colHdrRows-1 {
+				hRow[totalCols-1] = xlsxFormulaStrVal("Total")
+			}
+			out = append(out, hRow)
+		}
+		denomFor := func(ri, ci int) []xlsxFormulaValue {
+			switch relTo {
+			case 1:
+				return rowBuckets[ri]
+			case 2:
+				return allVals
+			default:
+				return colBuckets[ci]
+			}
+		}
+		makeTotRow := func() []xlsxFormulaValue {
+			tr := make([]xlsxFormulaValue, totalCols)
+			for i := range tr {
+				tr[i] = xlsxFormulaStrVal("")
+			}
+			if nRF > 0 {
+				tr[0] = xlsxFormulaStrVal("Total")
+			}
+			cOff := nRF
+			if colTotAtLeft {
+				tr[cOff] = e.evalGroupAgg(args[3], allVals, allVals, sheetIdx, curRow, curCol)
+				cOff++
+			}
+			for ci, cb := range cKeys {
+				tr[cOff+ci] = e.evalGroupAgg(args[3], colBuckets[cb.id], allVals, sheetIdx, curRow, curCol)
+			}
+			if hasColTot && !colTotAtLeft {
+				tr[totalCols-1] = e.evalGroupAgg(args[3], allVals, allVals, sheetIdx, curRow, curCol)
+			}
+			return tr
+		}
+		if hasRF && rowTotDepth < 0 {
+			out = append(out, makeTotRow())
+		}
+		for _, rb := range rKeys {
+			row := make([]xlsxFormulaValue, totalCols)
+			for i := range row {
+				row[i] = xlsxFormulaStrVal("")
+			}
+			copy(row[:nRF], rb.vals)
+			cOff := nRF
+			if colTotAtLeft {
+				row[cOff] = e.evalGroupAgg(args[3], rowBuckets[rb.id], allVals, sheetIdx, curRow, curCol)
+				cOff++
+			}
+			for ci, cb := range cKeys {
+				bkt := cellBuckets[pivotCellKey{ri: rb.id, ci: cb.id}]
+				if len(bkt) == 0 {
+					row[cOff+ci] = xlsxFormulaValue{kind: xlsxValEmpty}
+				} else {
+					row[cOff+ci] = e.evalGroupAgg(args[3], bkt, denomFor(rb.id, cb.id), sheetIdx, curRow, curCol)
+				}
+			}
+			if hasColTot && !colTotAtLeft {
+				row[totalCols-1] = e.evalGroupAgg(args[3], rowBuckets[rb.id], allVals, sheetIdx, curRow, curCol)
+			}
+			out = append(out, row)
+		}
+		if hasRF && rowTotDepth > 0 {
+			out = append(out, makeTotRow())
+		}
+		return xlsxMatrixToArrayValue(out)
 	}
 	return xlsxFormulaErrVal(xlsxErrName)
 }

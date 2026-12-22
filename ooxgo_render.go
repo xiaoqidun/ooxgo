@@ -48,15 +48,6 @@ const (
 	syntheticBoldRatio  = 0.032
 )
 
-// 视觉效果像素滤镜模式枚举
-const (
-	effectFilterBlur effectFilterMode = iota
-	effectFilterShadow
-	effectFilterInnerShadow
-	effectFilterGlow
-	effectFilterSoftEdge
-)
-
 // 东亚竖排标点旋转与定位修正模式枚举
 const (
 	vertPunctNormal vertPunctKind = iota
@@ -121,9 +112,6 @@ var dmlPatternBits = map[string][8]uint8{
 	"trellis":    {0xFF, 0x66, 0xFF, 0x99, 0xFF, 0x66, 0xFF, 0x99},
 	"zigZag":     {0x81, 0x42, 0x24, 0x18, 0x81, 0x42, 0x24, 0x18},
 }
-
-// effectFilterMode 定义视觉效果后处理滤镜模式
-type effectFilterMode uint8
 
 // vertPunctKind 定义东亚竖排标点修正模式
 type vertPunctKind uint8
@@ -212,16 +200,6 @@ type renderContext struct {
 	warning  WarningFunc
 	scale    float64
 	ctm      gfxgo.Matrix
-}
-
-// sceneEffectFilter 实现gfxgo.LocalFilter的高性能3-pass盒式近似高斯模糊与视觉效果滤镜
-type sceneEffectFilter struct {
-	mode     effectFilterMode
-	radiusPx int
-	offsetX  int
-	offsetY  int
-	color    gfxgo.Color
-	margin   int
 }
 
 // textStrokeDecor 描述文本单条描边类装饰线（虚线/波浪下划线等）
@@ -825,9 +803,59 @@ func rectToPath(r gfxgo.Rect) gfxgo.Path {
 	return pb.Build()
 }
 
-// computeShadowTransformMatrix 计算带对齐锚点与ScaleX/ScaleY缩放的外阴影偏移矩阵
+// computePresetShadowPerspectiveMatrix 基于gfxgo.QuadToQuad为DrawingML透视预设阴影构造单应性透视矩阵
+// 入参: prst 预设阴影名称(shdw1..shdw20), bounds 世界空间本体包围盒
+// 返回: gfxgo.Matrix 透视变换矩阵, bool 是否存在透视投影变换
+func computePresetShadowPerspectiveMatrix(prst string, bounds gfxgo.Rect) (gfxgo.Matrix, bool) {
+	if prst == "" || bounds.Empty() {
+		return gfxgo.Identity(), false
+	}
+	w, h := bounds.Width(), bounds.Height()
+	if w <= 1e-4 || h <= 1e-4 {
+		return gfxgo.Identity(), false
+	}
+	x0, y0, x1, y1 := bounds.Min.X, bounds.Min.Y, bounds.Max.X, bounds.Max.Y
+	src := [4]gfxgo.Point{
+		gfxgo.Pt(x0, y0),
+		gfxgo.Pt(x1, y0),
+		gfxgo.Pt(x1, y1),
+		gfxgo.Pt(x0, y1),
+	}
+	var dst [4]gfxgo.Point
+	switch strings.ToLower(strings.TrimSpace(prst)) {
+	case "shdw5":
+		dst = [4]gfxgo.Point{gfxgo.Pt(x0+w*0.18, y0+h*0.10), gfxgo.Pt(x1+w*0.18, y0+h*0.10), gfxgo.Pt(x1, y1), gfxgo.Pt(x0, y1)}
+	case "shdw6":
+		dst = [4]gfxgo.Point{gfxgo.Pt(x0-w*0.18, y0+h*0.10), gfxgo.Pt(x1-w*0.18, y0+h*0.10), gfxgo.Pt(x1, y1), gfxgo.Pt(x0, y1)}
+	case "shdw13":
+		dst = [4]gfxgo.Point{gfxgo.Pt(x0+w*0.12, y0+h*0.45), gfxgo.Pt(x1-w*0.12, y0+h*0.45), gfxgo.Pt(x1+w*0.04, y1+h*0.08), gfxgo.Pt(x0-w*0.04, y1+h*0.08)}
+	case "shdw14":
+		dst = [4]gfxgo.Point{gfxgo.Pt(x0-w*0.24, y0+h*0.32), gfxgo.Pt(x1-w*0.16, y0+h*0.32), gfxgo.Pt(x1, y1), gfxgo.Pt(x0, y1)}
+	case "shdw15":
+		dst = [4]gfxgo.Point{gfxgo.Pt(x0+w*0.16, y0+h*0.32), gfxgo.Pt(x1+w*0.24, y0+h*0.32), gfxgo.Pt(x1, y1), gfxgo.Pt(x0, y1)}
+	case "shdw16":
+		dst = [4]gfxgo.Point{gfxgo.Pt(x0, y0), gfxgo.Pt(x1, y0), gfxgo.Pt(x1-w*0.16, y1+h*0.28), gfxgo.Pt(x0-w*0.24, y1+h*0.28)}
+	case "shdw17":
+		dst = [4]gfxgo.Point{gfxgo.Pt(x0, y0), gfxgo.Pt(x1, y0), gfxgo.Pt(x1+w*0.24, y1+h*0.28), gfxgo.Pt(x0+w*0.16, y1+h*0.28)}
+	case "shdw18":
+		dst = [4]gfxgo.Point{gfxgo.Pt(x0+w*0.14, y0+h*0.52), gfxgo.Pt(x1-w*0.14, y0+h*0.52), gfxgo.Pt(x1, y1), gfxgo.Pt(x0, y1)}
+	case "shdw19":
+		dst = [4]gfxgo.Point{gfxgo.Pt(x0-w*0.12, y1+h*0.36), gfxgo.Pt(x1+w*0.12, y1+h*0.36), gfxgo.Pt(x1, y1), gfxgo.Pt(x0, y1)}
+	case "shdw20":
+		dst = [4]gfxgo.Point{gfxgo.Pt(x0+w*0.08, y1+h*0.06), gfxgo.Pt(x1-w*0.08, y1+h*0.06), gfxgo.Pt(x1-w*0.18, y1+h*0.24), gfxgo.Pt(x0+w*0.18, y1+h*0.24)}
+	default:
+		return gfxgo.Identity(), false
+	}
+	hm, ok := gfxgo.QuadToQuad(src, dst)
+	if !ok {
+		return gfxgo.Identity(), false
+	}
+	return hm, true
+}
+
+// computeShadowTransformMatrix 计算带对齐锚点、ScaleX/ScaleY缩放与prstShdw透视投影的外阴影变换矩阵
 // 入参: sh 外阴影效果参数, bounds 本体世界空间包围盒, distScale 阴影距离缩放倍率
-// 返回: gfxgo.Matrix 外阴影变换矩阵, bool 是否存在非单位平移或缩放变换
+// 返回: gfxgo.Matrix 外阴影变换矩阵, bool 是否存在非单位平移、缩放或透视变换
 func computeShadowTransformMatrix(sh *SceneEffect, bounds gfxgo.Rect, distScale float64) (gfxgo.Matrix, bool) {
 	if sh == nil {
 		return gfxgo.Identity(), false
@@ -849,6 +877,10 @@ func computeShadowTransformMatrix(sh *SceneEffect, bounds gfxgo.Rect, distScale 
 	changed := false
 	if dx != 0 || dy != 0 {
 		m = m.Mul(gfxgo.Translate(dx, dy))
+		changed = true
+	}
+	if pm, ok := computePresetShadowPerspectiveMatrix(sh.Preset, bounds); ok {
+		m = m.Mul(pm)
 		changed = true
 	}
 	if (math.Abs(sx-1) > 1e-4 || math.Abs(sy-1) > 1e-4) && !bounds.Empty() {
@@ -877,15 +909,15 @@ func computeShadowTransformMatrix(sh *SceneEffect, bounds gfxgo.Rect, distScale 
 	return m, changed
 }
 
-// hasScaledOuterShadow 判断视觉效果是否启用了非单位比例缩放的外阴影
+// hasScaledOuterShadow 判断视觉效果是否启用了非单位比例缩放或透视预设的外阴影
 // 入参: eff 视觉效果集合
-// 返回: bool 是否包含缩放外阴影
+// 返回: bool 是否包含缩放或透视外阴影
 func hasScaledOuterShadow(eff *SceneEffects) bool {
 	if eff == nil || eff.OuterShadow == nil {
 		return false
 	}
 	sx, sy := eff.OuterShadow.ScaleX, eff.OuterShadow.ScaleY
-	return (sx != 0 && math.Abs(sx-1) > 1e-4) || (sy != 0 && math.Abs(sy-1) > 1e-4)
+	return (sx != 0 && math.Abs(sx-1) > 1e-4) || (sy != 0 && math.Abs(sy-1) > 1e-4) || eff.OuterShadow.Preset != ""
 }
 
 // stripOuterShadowAndReflection 构造不含外阴影与倒影的剩余效果副本用于SVG分层导出
@@ -1234,156 +1266,6 @@ func recordStrokeWithCompound(rec *gfxgo.Recorder, path gfxgo.Path, st *SceneStr
 	}
 }
 
-// boxBlurRadii 按高斯标准差sigma计算3-pass盒式模糊的整数半宽序列
-// 入参: sigma 高斯模糊标准差像素值
-// 返回: [3]int 三趟盒式模糊的整数半径数组
-func boxBlurRadii(sigma float64) [3]int {
-	if sigma <= 0.1 {
-		return [3]int{0, 0, 0}
-	}
-	wIdeal := math.Sqrt((12.0*sigma*sigma)/3.0 + 1.0)
-	wl := int(math.Floor(wIdeal))
-	if wl%2 == 0 {
-		wl--
-	}
-	if wl < 1 {
-		wl = 1
-	}
-	wu := wl + 2
-	mIdeal := (12.0*sigma*sigma - float64(3*wl*wl+12*wl+9)) / float64(-4*wl-4)
-	m := int(math.Round(mIdeal))
-	var res [3]int
-	for i := 0; i < 3; i++ {
-		if i < m {
-			res[i] = (wl - 1) / 2
-		} else {
-			res[i] = (wu - 1) / 2
-		}
-	}
-	return res
-}
-
-// boxBlurAlpha1Pass 对单分量Alpha平面执行O(W*H)可分离水平与垂直滑动窗口均值滤波
-// 入参: src 输入Alpha平面字节切片, tmp 水平滤波临时缓冲, dst 输出Alpha平面字节切片, w 平面宽度像素, h 平面高度像素, r 滤波半宽像素
-func boxBlurAlpha1Pass(src, tmp, dst []uint8, w, h, r int) {
-	if r <= 0 {
-		copy(dst, src)
-		return
-	}
-	diam := 2*r + 1
-	half := diam / 2
-	for y := 0; y < h; y++ {
-		row := y * w
-		fv := int(src[row])
-		lv := int(src[row+w-1])
-		acc := (r + 1) * fv
-		for j := 0; j < r; j++ {
-			idx := j
-			if idx >= w {
-				idx = w - 1
-			}
-			acc += int(src[row+idx])
-		}
-		for x := 0; x < w; x++ {
-			ri := x + r
-			if ri >= w {
-				acc += lv
-			} else {
-				acc += int(src[row+ri])
-			}
-			li := x - r - 1
-			if li < 0 {
-				acc -= fv
-			} else {
-				acc -= int(src[row+li])
-			}
-			tmp[row+x] = uint8((acc + half) / diam)
-		}
-	}
-	for x := 0; x < w; x++ {
-		fv := int(tmp[x])
-		lv := int(tmp[(h-1)*w+x])
-		acc := (r + 1) * fv
-		for j := 0; j < r; j++ {
-			idx := j
-			if idx >= h {
-				idx = h - 1
-			}
-			acc += int(tmp[idx*w+x])
-		}
-		for y := 0; y < h; y++ {
-			bi := y + r
-			if bi >= h {
-				acc += lv
-			} else {
-				acc += int(tmp[bi*w+x])
-			}
-			ti := y - r - 1
-			if ti < 0 {
-				acc -= fv
-			} else {
-				acc -= int(tmp[ti*w+x])
-			}
-			dst[y*w+x] = uint8((acc + half) / diam)
-		}
-	}
-}
-
-// boxBlurAlpha3Pass 对单分量Alpha平面执行3-pass近似高斯模糊
-// 入参: src 输入Alpha平面字节切片, w 平面宽度像素, h 平面高度像素, radius 模糊半径像素
-// 返回: []uint8 模糊后的Alpha平面字节切片
-func boxBlurAlpha3Pass(src []uint8, w, h, radius int) []uint8 {
-	n := w * h
-	if n == 0 || radius <= 0 {
-		out := make([]uint8, n)
-		copy(out, src)
-		return out
-	}
-	cur := make([]uint8, n)
-	copy(cur, src)
-	tmp := make([]uint8, n)
-	dst := make([]uint8, n)
-	radii := boxBlurRadii(float64(radius) * 0.5)
-	for _, r := range radii {
-		if r > 0 {
-			boxBlurAlpha1Pass(cur, tmp, dst, w, h, r)
-			cur, dst = dst, cur
-		}
-	}
-	return cur
-}
-
-// boxBlurRGBA3Pass 对预乘RGBA8像素平面按RGBA四分量独立执行3-pass近似高斯模糊
-// 入参: src 源预乘RGBA8表面, radius 模糊半径像素
-// 返回: *gfxgo.Surface 模糊后的预乘RGBA8表面, error 表面分配错误
-func boxBlurRGBA3Pass(src *gfxgo.Surface, radius int) (*gfxgo.Surface, error) {
-	w, h := src.Width, src.Height
-	dst, err := gfxgo.NewSurface(w, h, gfxgo.PixelRGBA8Premul, src.Space)
-	if err != nil {
-		return nil, err
-	}
-	n := w * h
-	ch := make([]uint8, n)
-	for c := 0; c < 4; c++ {
-		for y := 0; y < h; y++ {
-			row := src.Data[y*src.Stride:]
-			base := y * w
-			for x := 0; x < w; x++ {
-				ch[base+x] = row[x*4+c]
-			}
-		}
-		blurred := boxBlurAlpha3Pass(ch, w, h, radius)
-		for y := 0; y < h; y++ {
-			row := dst.Data[y*dst.Stride:]
-			base := y * w
-			for x := 0; x < w; x++ {
-				row[x*4+c] = blurred[base+x]
-			}
-		}
-	}
-	return dst, nil
-}
-
 // hasActiveEffects 判断SceneEffects是否启用了任意可见视觉效果
 // 入参: eff 视觉效果集合
 // 返回: bool 是否包含至少一项激活效果
@@ -1414,7 +1296,7 @@ func buildReflectionMaskScene(bounds gfxgo.Rect, startA, endA float64) *gfxgo.Sc
 	return rec.Finish()
 }
 
-// recordWithEffects 按标准视觉合成顺序在世界空间为任意绘制闭包叠加外阴影、发光、本体滤镜与倒影效果
+// recordWithEffects 按标准视觉合成顺序在世界空间借助gfxgo内置滤镜叠加外阴影、发光、柔边、模糊、内阴影与倒影效果
 // 入参: rec gfxgo命令录制器, eff 视觉效果集合, worldBounds 世界空间本体包围盒, distScale 效果偏移距离倍率, filterScale 滤镜像素缩放倍率, draw 本体绘制闭包
 func recordWithEffects(rec *gfxgo.Recorder, eff *SceneEffects, worldBounds gfxgo.Rect, distScale, filterScale float64, draw func(r *gfxgo.Recorder)) {
 	if !hasActiveEffects(eff) {
@@ -1428,22 +1310,17 @@ func recordWithEffects(rec *gfxgo.Recorder, eff *SceneEffects, worldBounds gfxgo
 		filterScale = 1
 	}
 	if sh := eff.OuterShadow; sh != nil {
-		blurPx := int(math.Round(sh.Blur * filterScale))
-		if blurPx < 0 {
-			blurPx = 0
-		}
-		margin := max(blurPx*2, 1)
+		sigma := math.Max(sh.Blur*filterScale*0.5, 0)
 		rec.Save()
 		if shMat, hasMat := computeShadowTransformMatrix(sh, worldBounds, distScale); hasMat {
 			rec.Concat(shMat)
 		}
 		rec.PushLayer(gfxgo.LayerSpec{
 			Isolated: true,
-			Filter: &sceneEffectFilter{
-				mode:     effectFilterShadow,
-				radiusPx: blurPx,
-				color:    sh.Color,
-				margin:   margin,
+			Filter: gfxgo.DropShadowFilter{
+				Radius:     sigma,
+				Color:      sh.Color,
+				ShadowOnly: true,
 			},
 		})
 		draw(rec)
@@ -1451,14 +1328,13 @@ func recordWithEffects(rec *gfxgo.Recorder, eff *SceneEffects, worldBounds gfxgo
 		rec.Restore()
 	}
 	if gl := eff.Glow; gl != nil && gl.Radius > 0 {
-		radPx := max(1, int(math.Round(gl.Radius*filterScale)))
+		sigma := math.Max(gl.Radius*filterScale*0.5, 0.5)
 		rec.PushLayer(gfxgo.LayerSpec{
 			Isolated: true,
-			Filter: &sceneEffectFilter{
-				mode:     effectFilterGlow,
-				radiusPx: radPx,
-				color:    gl.Color,
-				margin:   radPx * 2,
+			Filter: gfxgo.GlowFilter{
+				Radius:   sigma,
+				Color:    gl.Color,
+				GlowOnly: true,
 			},
 		})
 		draw(rec)
@@ -1466,43 +1342,33 @@ func recordWithEffects(rec *gfxgo.Recorder, eff *SceneEffects, worldBounds gfxgo
 	}
 	pushedMain := 0
 	if se := eff.SoftEdge; se != nil && se.Radius > 0 {
-		radPx := max(1, int(math.Round(se.Radius*filterScale)))
+		radPx := math.Max(se.Radius*filterScale, 0.5)
 		rec.PushLayer(gfxgo.LayerSpec{
 			Isolated: true,
-			Filter: &sceneEffectFilter{
-				mode:     effectFilterSoftEdge,
-				radiusPx: radPx,
-				margin:   radPx * 2,
-			},
+			Filter:   gfxgo.SoftEdgeFilter{Radius: radPx},
 		})
 		pushedMain++
 	}
 	if bl := eff.Blur; bl != nil && bl.Radius > 0 {
-		radPx := max(1, int(math.Round(bl.Radius*filterScale)))
+		sigma := math.Max(bl.Radius*filterScale*0.5, 0.5)
 		rec.PushLayer(gfxgo.LayerSpec{
 			Isolated: true,
-			Filter: &sceneEffectFilter{
-				mode:     effectFilterBlur,
-				radiusPx: radPx,
-				margin:   radPx * 2,
-			},
+			Filter:   gfxgo.BlurFilter{Radius: sigma},
 		})
 		pushedMain++
 	}
 	if is := eff.InnerShadow; is != nil {
 		rad := is.Dir * math.Pi / 180.0
-		ox := int(math.Round(is.Dist * math.Cos(rad) * filterScale))
-		oy := int(math.Round(is.Dist * math.Sin(rad) * filterScale))
-		blurPx := max(1, int(math.Round(is.Blur*filterScale)))
+		ox := is.Dist * math.Cos(rad) * filterScale
+		oy := is.Dist * math.Sin(rad) * filterScale
+		sigma := math.Max(is.Blur*filterScale*0.5, 0.5)
 		rec.PushLayer(gfxgo.LayerSpec{
 			Isolated: true,
-			Filter: &sceneEffectFilter{
-				mode:     effectFilterInnerShadow,
-				radiusPx: blurPx,
-				offsetX:  ox,
-				offsetY:  oy,
-				color:    is.Color,
-				margin:   max(blurPx*2, max(absInt(ox), absInt(oy))+1),
+			Filter: gfxgo.InnerShadowFilter{
+				DX:     ox,
+				DY:     oy,
+				Radius: sigma,
+				Color:  is.Color,
 			},
 		})
 		pushedMain++
@@ -1531,8 +1397,7 @@ func recordWithEffects(rec *gfxgo.Recorder, eff *SceneEffects, worldBounds gfxgo
 			},
 		}
 		if rf.Blur > 0 {
-			bPx := max(1, int(math.Round(rf.Blur*filterScale)))
-			layer.Filter = &sceneEffectFilter{mode: effectFilterBlur, radiusPx: bPx, margin: bPx * 2}
+			layer.Filter = gfxgo.BlurFilter{Radius: math.Max(rf.Blur*filterScale*0.5, 0.5)}
 		}
 		rec.Save()
 		rec.PushLayer(layer)
@@ -1542,16 +1407,6 @@ func recordWithEffects(rec *gfxgo.Recorder, eff *SceneEffects, worldBounds gfxgo
 		rec.PopLayer()
 		rec.Restore()
 	}
-}
-
-// absInt 返回整数绝对值
-// 入参: v 原始整数值
-// 返回: int 绝对值
-func absInt(v int) int {
-	if v < 0 {
-		return -v
-	}
-	return v
 }
 
 // resolvePageBackground 计算页面有效背景色（渲染选项优先，其次页面自身背景，默认纯白）
@@ -1942,6 +1797,107 @@ func effectiveUnderlineStyle(t *SceneText) string {
 	return ""
 }
 
+// appendUnderlineDecor 按17种ECMA-376标准下划线样式生成横排或竖排矢量描边/填充装饰路径
+// 入参: uStyle 生效下划线样式名, vertical 是否为竖排堆叠模式, x0 起点横坐标, y0 起点纵坐标, length 装饰线总长度, size 字号pt, thick 基础线宽pt, uColor 下划线颜色, hasExplicitColor 是否显式指定独立下划线颜色, fdB 填充装饰路径构建器, decors 描边装饰切片指针
+func appendUnderlineDecor(uStyle string, vertical bool, x0, y0, length, size, thick float64, uColor gfxgo.Color, hasExplicitColor bool, fdB *gfxgo.PathBuilder, decors *[]textStrokeDecor) {
+	if length <= 0 {
+		return
+	}
+	heavy := thick * 2.0
+	addLine := func(offset, width float64, dash []float64) {
+		var lp gfxgo.PathBuilder
+		if vertical {
+			lp.MoveTo(gfxgo.Pt(x0+offset, y0))
+			lp.LineTo(gfxgo.Pt(x0+offset, y0+length))
+		} else {
+			lp.MoveTo(gfxgo.Pt(x0, y0+offset))
+			lp.LineTo(gfxgo.Pt(x0+length, y0+offset))
+		}
+		*decors = append(*decors, textStrokeDecor{path: lp.Build(), width: width, dash: dash, color: uColor})
+	}
+	addWave := func(offset, width float64) {
+		var lp gfxgo.PathBuilder
+		step := math.Max(size*0.24, 2.5)
+		amp := math.Max(size*0.09, 0.9)
+		sign := 1.0
+		if vertical {
+			cx := x0 + offset + amp
+			lp.MoveTo(gfxgo.Pt(cx, y0))
+			for y := y0; y < y0+length; y += step {
+				ny := math.Min(y+step, y0+length)
+				my := 0.5 * (y + ny)
+				lp.QuadTo(gfxgo.Pt(cx+sign*amp, my), gfxgo.Pt(cx, ny))
+				sign = -sign
+			}
+		} else {
+			cy := y0 + offset + amp
+			lp.MoveTo(gfxgo.Pt(x0, cy))
+			for x := x0; x < x0+length; x += step {
+				nx := math.Min(x+step, x0+length)
+				mx := 0.5 * (x + nx)
+				lp.QuadTo(gfxgo.Pt(mx, cy+sign*amp), gfxgo.Pt(nx, cy))
+				sign = -sign
+			}
+		}
+		*decors = append(*decors, textStrokeDecor{path: lp.Build(), width: width, color: uColor})
+	}
+	switch uStyle {
+	case "thick":
+		addLine(thick, heavy, nil)
+	case "double":
+		var lp gfxgo.PathBuilder
+		if vertical {
+			lp.MoveTo(gfxgo.Pt(x0, y0))
+			lp.LineTo(gfxgo.Pt(x0, y0+length))
+			lp.MoveTo(gfxgo.Pt(x0+thick*2.2, y0))
+			lp.LineTo(gfxgo.Pt(x0+thick*2.2, y0+length))
+		} else {
+			lp.MoveTo(gfxgo.Pt(x0, y0))
+			lp.LineTo(gfxgo.Pt(x0+length, y0))
+			lp.MoveTo(gfxgo.Pt(x0, y0+thick*2.2))
+			lp.LineTo(gfxgo.Pt(x0+length, y0+thick*2.2))
+		}
+		*decors = append(*decors, textStrokeDecor{path: lp.Build(), width: thick * 0.85, color: uColor})
+	case "dotted":
+		addLine(thick*0.5, thick, []float64{thick, thick * 1.5})
+	case "dottedHeavy":
+		addLine(thick, heavy, []float64{heavy, heavy * 1.2})
+	case "dash", "dashed":
+		addLine(thick*0.5, thick, []float64{thick * 4, thick * 2.5})
+	case "dashedHeavy":
+		addLine(thick, heavy, []float64{heavy * 3.5, heavy * 2.0})
+	case "dashLong":
+		addLine(thick*0.5, thick, []float64{thick * 8, thick * 3.0})
+	case "dashLongHeavy":
+		addLine(thick, heavy, []float64{heavy * 6, heavy * 2.5})
+	case "dotDash":
+		addLine(thick*0.5, thick, []float64{thick * 4, thick * 2, thick, thick * 2})
+	case "dashDotHeavy":
+		addLine(thick, heavy, []float64{heavy * 3.5, heavy * 1.8, heavy, heavy * 1.8})
+	case "dotDotDash":
+		addLine(thick*0.5, thick, []float64{thick * 4, thick * 2, thick, thick * 2, thick, thick * 2})
+	case "dashDotDotHeavy":
+		addLine(thick, heavy, []float64{heavy * 3.5, heavy * 1.6, heavy, heavy * 1.6, heavy, heavy * 1.6})
+	case "wave", "wavy":
+		addWave(0, math.Max(thick*0.9, 0.5))
+	case "wavyHeavy":
+		addWave(0, math.Max(thick*1.8, 1.0))
+	case "wavyDouble":
+		gap := math.Max(size*0.18, thick*2.2)
+		w := math.Max(thick*0.8, 0.45)
+		addWave(0, w)
+		addWave(gap, w)
+	default:
+		if hasExplicitColor {
+			addLine(thick*0.5, thick, nil)
+		} else if vertical {
+			fdB.AddRect(gfxgo.RectXYWH(x0, y0, thick, length))
+		} else {
+			fdB.AddRect(gfxgo.RectXYWH(x0, y0, length, thick))
+		}
+	}
+}
+
 // buildTextRenderData 构建SceneText的合并单色字形轮廓、彩色图层、位图字形、竖排修正与全部装饰线路径
 // 入参: t 场景文本图元, fonts 字体目录
 // 返回: textBuildResult 展开后的文本渲染数据汇总
@@ -1970,7 +1926,7 @@ func buildTextRenderDataWithDPI(t *SceneText, fonts *fontCatalog, fallbackDPI fl
 	}
 	glyphs := t.Glyphs
 	if len(glyphs) == 0 && t.Text != "" && fonts != nil {
-		built := buildSceneTextWithWeight(fonts, t.X, t.Y, size, t.FontFamily, t.Weight, t.Bold, t.Italic, t.Color, t.Text)
+		built := buildSceneTextWithOpenType(fonts, t.X, t.Y, size, t.FontFamily, t.Weight, t.Bold, t.Italic, t.Color, t.Text, t.OpenType)
 		glyphs = built.Glyphs
 	}
 	scaleX := t.CharScaleX
@@ -2250,63 +2206,7 @@ func buildTextRenderDataWithDPI(t *SceneText, fonts *fontCatalog, fallbackDPI fl
 		colH := colBot - colTop
 		if uStyle != "" && colH > 0 {
 			ux := t.X + colW + math.Max(size*0.10, 0.8)
-			switch uStyle {
-			case "single":
-				if t.UnderlineColor != nil {
-					var lp gfxgo.PathBuilder
-					lp.MoveTo(gfxgo.Pt(ux+thick*0.5, colTop))
-					lp.LineTo(gfxgo.Pt(ux+thick*0.5, colBot))
-					res.strokeDecors = append(res.strokeDecors, textStrokeDecor{path: lp.Build(), width: thick, color: uColor})
-				} else {
-					fdB.AddRect(gfxgo.RectXYWH(ux, colTop, thick, colH))
-				}
-			case "thick":
-				var lp gfxgo.PathBuilder
-				lp.MoveTo(gfxgo.Pt(ux+thick, colTop))
-				lp.LineTo(gfxgo.Pt(ux+thick, colBot))
-				res.strokeDecors = append(res.strokeDecors, textStrokeDecor{path: lp.Build(), width: thick * 2.0, color: uColor})
-			case "double":
-				var lp gfxgo.PathBuilder
-				lp.MoveTo(gfxgo.Pt(ux, colTop))
-				lp.LineTo(gfxgo.Pt(ux, colBot))
-				lp.MoveTo(gfxgo.Pt(ux+thick*2.2, colTop))
-				lp.LineTo(gfxgo.Pt(ux+thick*2.2, colBot))
-				res.strokeDecors = append(res.strokeDecors, textStrokeDecor{path: lp.Build(), width: thick * 0.85, color: uColor})
-			case "dotted":
-				var lp gfxgo.PathBuilder
-				lp.MoveTo(gfxgo.Pt(ux+thick*0.5, colTop))
-				lp.LineTo(gfxgo.Pt(ux+thick*0.5, colBot))
-				res.strokeDecors = append(res.strokeDecors, textStrokeDecor{path: lp.Build(), width: thick, dash: []float64{thick, thick * 1.5}, color: uColor})
-			case "dashed":
-				var lp gfxgo.PathBuilder
-				lp.MoveTo(gfxgo.Pt(ux+thick*0.5, colTop))
-				lp.LineTo(gfxgo.Pt(ux+thick*0.5, colBot))
-				res.strokeDecors = append(res.strokeDecors, textStrokeDecor{path: lp.Build(), width: thick, dash: []float64{thick * 4, thick * 2.5}, color: uColor})
-			case "dotDash":
-				var lp gfxgo.PathBuilder
-				lp.MoveTo(gfxgo.Pt(ux+thick*0.5, colTop))
-				lp.LineTo(gfxgo.Pt(ux+thick*0.5, colBot))
-				res.strokeDecors = append(res.strokeDecors, textStrokeDecor{path: lp.Build(), width: thick, dash: []float64{thick * 4, thick * 2, thick, thick * 2}, color: uColor})
-			case "dotDotDash":
-				var lp gfxgo.PathBuilder
-				lp.MoveTo(gfxgo.Pt(ux+thick*0.5, colTop))
-				lp.LineTo(gfxgo.Pt(ux+thick*0.5, colBot))
-				res.strokeDecors = append(res.strokeDecors, textStrokeDecor{path: lp.Build(), width: thick, dash: []float64{thick * 4, thick * 2, thick, thick * 2, thick, thick * 2}, color: uColor})
-			case "wave":
-				var lp gfxgo.PathBuilder
-				step := math.Max(size*0.24, 2.5)
-				amp := math.Max(size*0.09, 0.9)
-				cx := ux + amp
-				lp.MoveTo(gfxgo.Pt(cx, colTop))
-				sign := 1.0
-				for y := colTop; y < colBot; y += step {
-					ny := math.Min(y+step, colBot)
-					my := 0.5 * (y + ny)
-					lp.QuadTo(gfxgo.Pt(cx+sign*amp, my), gfxgo.Pt(cx, ny))
-					sign = -sign
-				}
-				res.strokeDecors = append(res.strokeDecors, textStrokeDecor{path: lp.Build(), width: math.Max(thick*0.9, 0.5), color: uColor})
-			case "words":
+			if uStyle == "words" {
 				var lp gfxgo.PathBuilder
 				for _, sl := range vertSlots {
 					if sl.r == ' ' || sl.r == '\t' || sl.r == '\n' {
@@ -2318,8 +2218,8 @@ func buildTextRenderDataWithDPI(t *SceneText, fonts *fontCatalog, fallbackDPI fl
 				if p := lp.Build(); !p.Empty() {
 					res.strokeDecors = append(res.strokeDecors, textStrokeDecor{path: p, width: thick, color: uColor})
 				}
-			default:
-				fdB.AddRect(gfxgo.RectXYWH(ux, colTop, thick, colH))
+			} else {
+				appendUnderlineDecor(uStyle, true, ux, colTop, colH, size, thick, uColor, t.UnderlineColor != nil, &fdB, &res.strokeDecors)
 			}
 		}
 		if t.DoubleStrike && colH > 0 {
@@ -2330,8 +2230,12 @@ func buildTextRenderDataWithDPI(t *SceneText, fonts *fontCatalog, fallbackDPI fl
 			sx := t.X + colW*0.5 - thick*0.5
 			fdB.AddRect(gfxgo.RectXYWH(sx, colTop, thick, colH))
 		}
-		if t.EmphasisMark != "" && t.EmphasisMark != "none" {
+		if t.EmphasisMark != "" && !strings.EqualFold(t.EmphasisMark, "none") {
+			emLow := strings.ToLower(t.EmphasisMark)
 			ex := t.X + colW + math.Max(size*0.20, 1.6)
+			if emLow == "underdot" {
+				ex = t.X - math.Max(size*0.20, 1.6)
+			}
 			er := math.Max(size*0.075, 0.7)
 			var ringB gfxgo.PathBuilder
 			for _, sl := range vertSlots {
@@ -2339,7 +2243,7 @@ func buildTextRenderDataWithDPI(t *SceneText, fonts *fontCatalog, fallbackDPI fl
 					continue
 				}
 				ey := sl.centerY
-				switch t.EmphasisMark {
+				switch emLow {
 				case "circle":
 					ringB.AddCircle(gfxgo.Pt(ex, ey), er*1.1)
 				case "comma":
@@ -2358,63 +2262,7 @@ func buildTextRenderDataWithDPI(t *SceneText, fonts *fontCatalog, fallbackDPI fl
 	} else {
 		if uStyle != "" && lineW > 0 {
 			uy := baseY + math.Max(size*0.12, 0.8)
-			switch uStyle {
-			case "single":
-				if t.UnderlineColor != nil {
-					var lp gfxgo.PathBuilder
-					lp.MoveTo(gfxgo.Pt(t.X, uy+thick*0.5))
-					lp.LineTo(gfxgo.Pt(t.X+lineW, uy+thick*0.5))
-					res.strokeDecors = append(res.strokeDecors, textStrokeDecor{path: lp.Build(), width: thick, color: uColor})
-				} else {
-					fdB.AddRect(gfxgo.RectXYWH(t.X, uy, lineW, thick))
-				}
-			case "thick":
-				var lp gfxgo.PathBuilder
-				lp.MoveTo(gfxgo.Pt(t.X, uy+thick))
-				lp.LineTo(gfxgo.Pt(t.X+lineW, uy+thick))
-				res.strokeDecors = append(res.strokeDecors, textStrokeDecor{path: lp.Build(), width: thick * 2.0, color: uColor})
-			case "double":
-				var lp gfxgo.PathBuilder
-				lp.MoveTo(gfxgo.Pt(t.X, uy))
-				lp.LineTo(gfxgo.Pt(t.X+lineW, uy))
-				lp.MoveTo(gfxgo.Pt(t.X, uy+thick*2.2))
-				lp.LineTo(gfxgo.Pt(t.X+lineW, uy+thick*2.2))
-				res.strokeDecors = append(res.strokeDecors, textStrokeDecor{path: lp.Build(), width: thick * 0.85, color: uColor})
-			case "dotted":
-				var lp gfxgo.PathBuilder
-				lp.MoveTo(gfxgo.Pt(t.X, uy+thick*0.5))
-				lp.LineTo(gfxgo.Pt(t.X+lineW, uy+thick*0.5))
-				res.strokeDecors = append(res.strokeDecors, textStrokeDecor{path: lp.Build(), width: thick, dash: []float64{thick, thick * 1.5}, color: uColor})
-			case "dashed":
-				var lp gfxgo.PathBuilder
-				lp.MoveTo(gfxgo.Pt(t.X, uy+thick*0.5))
-				lp.LineTo(gfxgo.Pt(t.X+lineW, uy+thick*0.5))
-				res.strokeDecors = append(res.strokeDecors, textStrokeDecor{path: lp.Build(), width: thick, dash: []float64{thick * 4, thick * 2.5}, color: uColor})
-			case "dotDash":
-				var lp gfxgo.PathBuilder
-				lp.MoveTo(gfxgo.Pt(t.X, uy+thick*0.5))
-				lp.LineTo(gfxgo.Pt(t.X+lineW, uy+thick*0.5))
-				res.strokeDecors = append(res.strokeDecors, textStrokeDecor{path: lp.Build(), width: thick, dash: []float64{thick * 4, thick * 2, thick, thick * 2}, color: uColor})
-			case "dotDotDash":
-				var lp gfxgo.PathBuilder
-				lp.MoveTo(gfxgo.Pt(t.X, uy+thick*0.5))
-				lp.LineTo(gfxgo.Pt(t.X+lineW, uy+thick*0.5))
-				res.strokeDecors = append(res.strokeDecors, textStrokeDecor{path: lp.Build(), width: thick, dash: []float64{thick * 4, thick * 2, thick, thick * 2, thick, thick * 2}, color: uColor})
-			case "wave":
-				var lp gfxgo.PathBuilder
-				step := math.Max(size*0.24, 2.5)
-				amp := math.Max(size*0.09, 0.9)
-				cy := uy + amp
-				lp.MoveTo(gfxgo.Pt(t.X, cy))
-				sign := 1.0
-				for x := t.X; x < t.X+lineW; x += step {
-					nx := math.Min(x+step, t.X+lineW)
-					mx := 0.5 * (x + nx)
-					lp.QuadTo(gfxgo.Pt(mx, cy+sign*amp), gfxgo.Pt(nx, cy))
-					sign = -sign
-				}
-				res.strokeDecors = append(res.strokeDecors, textStrokeDecor{path: lp.Build(), width: math.Max(thick*0.9, 0.5), color: uColor})
-			case "words":
+			if uStyle == "words" {
 				var lp gfxgo.PathBuilder
 				inWord := false
 				wStart, wEnd := 0.0, 0.0
@@ -2445,8 +2293,8 @@ func buildTextRenderDataWithDPI(t *SceneText, fonts *fontCatalog, fallbackDPI fl
 				if p := lp.Build(); !p.Empty() {
 					res.strokeDecors = append(res.strokeDecors, textStrokeDecor{path: p, width: thick, color: uColor})
 				}
-			default:
-				fdB.AddRect(gfxgo.RectXYWH(t.X, uy, lineW, thick))
+			} else {
+				appendUnderlineDecor(uStyle, false, t.X, uy, lineW, size, thick, uColor, t.UnderlineColor != nil, &fdB, &res.strokeDecors)
 			}
 		}
 		if t.DoubleStrike && lineW > 0 {
@@ -2455,8 +2303,12 @@ func buildTextRenderDataWithDPI(t *SceneText, fonts *fontCatalog, fallbackDPI fl
 		} else if t.Strikeout && lineW > 0 {
 			fdB.AddRect(gfxgo.RectXYWH(t.X, baseY-size*0.30, lineW, thick))
 		}
-		if t.EmphasisMark != "" && t.EmphasisMark != "none" {
-			ey := baseY + math.Max(size*0.24, 1.8)
+		if t.EmphasisMark != "" && !strings.EqualFold(t.EmphasisMark, "none") {
+			emLow := strings.ToLower(t.EmphasisMark)
+			ey := baseY - ascMetric - math.Max(size*0.14, 1.2)
+			if emLow == "underdot" {
+				ey = baseY + math.Max(size*0.24, 1.8)
+			}
 			er := math.Max(size*0.075, 0.7)
 			var ringB gfxgo.PathBuilder
 			empSpacingAcc := 0.0
@@ -2473,7 +2325,7 @@ func buildTextRenderDataWithDPI(t *SceneText, fonts *fontCatalog, fallbackDPI fl
 					continue
 				}
 				cx := t.X + g.X*scaleX + empSpacingAcc + g.Advance*scaleX*0.5
-				switch t.EmphasisMark {
+				switch emLow {
 				case "circle":
 					ringB.AddCircle(gfxgo.Pt(cx, ey), er*1.1)
 				case "comma":
@@ -2497,6 +2349,14 @@ func buildTextRenderDataWithDPI(t *SceneText, fonts *fontCatalog, fallbackDPI fl
 	}
 	if !res.glyphPath.Empty() {
 		res.bounds = res.bounds.Union(res.glyphPath.Bounds())
+	}
+	if !res.fillDecor.Empty() {
+		res.bounds = res.bounds.Union(res.fillDecor.Bounds())
+	}
+	for _, sd := range res.strokeDecors {
+		if !sd.path.Empty() {
+			res.bounds = res.bounds.Union(sd.path.Bounds())
+		}
 	}
 	for _, cl := range res.colorLayers {
 		if !cl.path.Empty() {
@@ -2551,6 +2411,23 @@ func recordSceneText(rec *gfxgo.Recorder, t *SceneText, rc *renderContext) {
 	tr := buildTextRenderData(t, rc.fonts)
 	drawCore := func(r *gfxgo.Recorder) {
 		if !tr.glyphPath.Empty() {
+			if t.Emboss || t.Imprint {
+				off := math.Max(size*0.045, 0.45)
+				hiClr := gfxgo.Color{R: 1, G: 1, B: 1, A: 0.78}
+				loClr := gfxgo.Color{R: 0.25, G: 0.25, B: 0.25, A: 0.65}
+				tlClr, brClr := hiClr, loClr
+				if t.Imprint && !t.Emboss {
+					tlClr, brClr = loClr, hiClr
+				}
+				r.Save()
+				r.Concat(gfxgo.Translate(-off, -off))
+				r.Fill(tr.glyphPath, gfxgo.FillNonZero, gfxgo.Solid(tlClr))
+				r.Restore()
+				r.Save()
+				r.Concat(gfxgo.Translate(off, off))
+				r.Fill(tr.glyphPath, gfxgo.FillNonZero, gfxgo.Solid(brClr))
+				r.Restore()
+			}
 			r.Fill(tr.glyphPath, gfxgo.FillNonZero, fillPaint)
 		}
 		if !tr.synBoldPath.Empty() {
@@ -3423,154 +3300,6 @@ func estimateElementsBounds(elems []SceneElement, fonts *fontCatalog) gfxgo.Rect
 		}
 	}
 	return out
-}
-
-// FilterMargin 返回视觉效果滤镜所需邻域像素边距以保证跨瓦片渲染一致性
-// 返回: int 邻域扩展边距像素数
-func (f *sceneEffectFilter) FilterMargin() int {
-	return f.margin
-}
-
-// Apply 对离屏预乘RGBA8表面执行高斯模糊、外阴影、内阴影、外发光或柔边后处理
-// 入参: ctx 取消Context, src 输入离屏预乘RGBA8表面
-// 返回: *gfxgo.Surface 滤镜处理后的输出表面, error 取消或表面分配错误
-func (f *sceneEffectFilter) Apply(ctx context.Context, src *gfxgo.Surface) (*gfxgo.Surface, error) {
-	if src == nil || src.Width <= 0 || src.Height <= 0 {
-		return src, nil
-	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-	}
-	w, h := src.Width, src.Height
-	n := w * h
-	if f.mode == effectFilterBlur {
-		if f.radiusPx <= 0 {
-			return src, nil
-		}
-		return boxBlurRGBA3Pass(src, f.radiusPx)
-	}
-	alpha := make([]uint8, n)
-	for y := 0; y < h; y++ {
-		row := src.Data[y*src.Stride:]
-		base := y * w
-		for x := 0; x < w; x++ {
-			alpha[base+x] = row[x*4+3]
-		}
-	}
-	dst, err := gfxgo.NewSurface(w, h, gfxgo.PixelRGBA8Premul, src.Space)
-	if err != nil {
-		return nil, err
-	}
-	switch f.mode {
-	case effectFilterShadow, effectFilterGlow:
-		blurred := boxBlurAlpha3Pass(alpha, w, h, f.radiusPx)
-		cr := clamp01(float64(f.color.R))
-		cg := clamp01(float64(f.color.G))
-		cb := clamp01(float64(f.color.B))
-		ca := clamp01(float64(f.color.A))
-		boost := 1.0
-		if f.mode == effectFilterGlow {
-			boost = 1.45
-		}
-		for y := 0; y < h; y++ {
-			dRow := dst.Data[y*dst.Stride:]
-			base := y * w
-			for x := 0; x < w; x++ {
-				bv := float64(blurred[base+x]) / 255.0 * boost
-				if bv > 1 {
-					bv = 1
-				}
-				oa := bv * ca
-				if oa <= 1e-5 {
-					continue
-				}
-				do := x * 4
-				dRow[do] = uint8(math.Round(cr * oa * 255.0))
-				dRow[do+1] = uint8(math.Round(cg * oa * 255.0))
-				dRow[do+2] = uint8(math.Round(cb * oa * 255.0))
-				dRow[do+3] = uint8(math.Round(oa * 255.0))
-			}
-		}
-		return dst, nil
-	case effectFilterSoftEdge:
-		blurred := boxBlurAlpha3Pass(alpha, w, h, f.radiusPx)
-		for y := 0; y < h; y++ {
-			sRow := src.Data[y*src.Stride:]
-			dRow := dst.Data[y*dst.Stride:]
-			base := y * w
-			for x := 0; x < w; x++ {
-				sa := int(alpha[base+x])
-				if sa == 0 {
-					continue
-				}
-				ba := int(blurred[base+x])
-				soft := ba*2 - 255
-				if soft <= 0 {
-					continue
-				}
-				if soft > 255 {
-					soft = 255
-				}
-				oa := (sa*soft + 127) / 255
-				if oa <= 0 {
-					continue
-				}
-				do := x * 4
-				dRow[do] = uint8((int(sRow[do])*oa + sa/2) / sa)
-				dRow[do+1] = uint8((int(sRow[do+1])*oa + sa/2) / sa)
-				dRow[do+2] = uint8((int(sRow[do+2])*oa + sa/2) / sa)
-				dRow[do+3] = uint8(oa)
-			}
-		}
-		return dst, nil
-	case effectFilterInnerShadow:
-		invShift := make([]uint8, n)
-		for y := 0; y < h; y++ {
-			sy := y - f.offsetY
-			base := y * w
-			for x := 0; x < w; x++ {
-				sx := x - f.offsetX
-				if sx >= 0 && sx < w && sy >= 0 && sy < h {
-					invShift[base+x] = 255 - alpha[sy*w+sx]
-				} else {
-					invShift[base+x] = 255
-				}
-			}
-		}
-		blurredInv := boxBlurAlpha3Pass(invShift, w, h, f.radiusPx)
-		cr := clamp01(float64(f.color.R))
-		cg := clamp01(float64(f.color.G))
-		cb := clamp01(float64(f.color.B))
-		ca := clamp01(float64(f.color.A))
-		for y := 0; y < h; y++ {
-			sRow := src.Data[y*src.Stride:]
-			dRow := dst.Data[y*dst.Stride:]
-			base := y * w
-			for x := 0; x < w; x++ {
-				so := x * 4
-				sa := float64(alpha[base+x]) / 255.0
-				if sa <= 1e-5 {
-					continue
-				}
-				shA := (float64(blurredInv[base+x]) / 255.0) * ca
-				invSh := 1.0 - shA
-				sr := float64(sRow[so]) / 255.0
-				sg := float64(sRow[so+1]) / 255.0
-				sb := float64(sRow[so+2]) / 255.0
-				or := cr*shA*sa + sr*invSh
-				og := cg*shA*sa + sg*invSh
-				ob := cb*shA*sa + sb*invSh
-				dRow[so] = uint8(math.Round(clamp01(or) * 255.0))
-				dRow[so+1] = uint8(math.Round(clamp01(og) * 255.0))
-				dRow[so+2] = uint8(math.Round(clamp01(ob) * 255.0))
-				dRow[so+3] = sRow[so+3]
-			}
-		}
-		return dst, nil
-	}
-	return src, nil
 }
 
 // Close 释放当前渲染器实例自身编码器状态，不关闭外部传入的只读Reader
@@ -5287,7 +5016,7 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 			break
 		}
 	}
-	if w.opts.TextAsPath || hasColorGlyph || (t.Text == "" && len(t.Glyphs) > 0) {
+	if w.opts.TextAsPath || hasColorGlyph || t.Emboss || t.Imprint || (t.Text == "" && len(t.Glyphs) > 0) {
 		w.writeTextAsPaths(t, size, baseY)
 	} else if t.Text != "" {
 		fillAttr, fillOp := svgHexColor(t.Color), float64(t.Color.A)
@@ -5449,6 +5178,27 @@ func (w *svgSceneWriter) writeTextAsPaths(t *SceneText, size, _ float64) {
 	}
 	tr := buildTextRenderDataWithDPI(t, w.fonts, w.fallbackDPI)
 	if !tr.glyphPath.Empty() {
+		if t.Emboss || t.Imprint {
+			off := math.Max(size*0.045, 0.45)
+			tlCol, tlOp := "#FFFFFF", "0.78"
+			brCol, brOp := "#404040", "0.65"
+			if t.Imprint && !t.Emboss {
+				tlCol, tlOp, brCol, brOp = brCol, brOp, tlCol, tlOp
+			}
+			w.body.WriteString(`<path d="`)
+			w.writePathData(&w.body, tr.glyphPath.Transform(gfxgo.Translate(-off, -off)))
+			w.body.WriteString(`" fill="`)
+			w.body.WriteString(tlCol)
+			w.body.WriteString(`" fill-opacity="`)
+			w.body.WriteString(tlOp)
+			w.body.WriteString(`"/><path d="`)
+			w.writePathData(&w.body, tr.glyphPath.Transform(gfxgo.Translate(off, off)))
+			w.body.WriteString(`" fill="`)
+			w.body.WriteString(brCol)
+			w.body.WriteString(`" fill-opacity="`)
+			w.body.WriteString(brOp)
+			w.body.WriteString(`"/>`)
+		}
 		w.body.WriteString(`<path d="`)
 		w.writePathData(&w.body, tr.glyphPath)
 		w.body.WriteString(`" fill="`)

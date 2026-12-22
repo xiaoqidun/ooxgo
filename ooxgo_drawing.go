@@ -222,6 +222,7 @@ type dmlLineEnd struct {
 	Type   string
 	Width  string
 	Length string
+	Cap    gfxgo.LineCap
 }
 
 // dmlStroke 表示DrawingML完整描边线条样式
@@ -300,6 +301,37 @@ type dmlCustomGeom struct {
 	Paths    []dmlGeomPath
 }
 
+// dmlScene3D 表示<a:scene3d>三维相机视角、旋转角度与光照方向配置
+type dmlScene3D struct {
+	Has      bool
+	Camera   string
+	HasRot   bool
+	Lat      float64
+	Lon      float64
+	LightDir string
+}
+
+// dmlBevel3D 表示<a:bevelT>或<a:bevelB>三维倒角宽度与高度配置
+type dmlBevel3D struct {
+	Has bool
+	W   float64
+	H   float64
+}
+
+// dmlShape3D 表示<a:sp3d>三维挤出深度、倒角、材质与轮廓属性配置
+type dmlShape3D struct {
+	Has             bool
+	ExtrusionH      float64
+	ContourW        float64
+	Material        string
+	BevelT          dmlBevel3D
+	BevelB          dmlBevel3D
+	HasExtrusionClr bool
+	ExtrusionClr    dmlColorSpec
+	HasContourClr   bool
+	ContourClr      dmlColorSpec
+}
+
 // dmlShapeProps 表示DrawingML完整图形属性集合
 type dmlShapeProps struct {
 	HasTransform bool
@@ -310,6 +342,8 @@ type dmlShapeProps struct {
 	Fill         dmlFill
 	Stroke       dmlStroke
 	Effects      dmlEffects
+	Scene3D      dmlScene3D
+	Shape3D      dmlShape3D
 	BlipSVGRID   string
 }
 
@@ -922,12 +956,14 @@ func scanDMLStroke(sc *xmlScanner) dmlStroke {
 						Type:   sc.attrValue("type"),
 						Width:  sc.attrValue("w"),
 						Length: sc.attrValue("len"),
+						Cap:    st.Cap,
 					}
 				case "tailEnd":
 					st.TailEnd = dmlLineEnd{
 						Type:   sc.attrValue("type"),
 						Width:  sc.attrValue("w"),
 						Length: sc.attrValue("len"),
+						Cap:    st.Cap,
 					}
 				}
 			}
@@ -1208,6 +1244,12 @@ func scanDMLShapeProps(sc *xmlScanner) dmlShapeProps {
 				case "effectLst":
 					sp.Effects = dmlScanEffects(sc)
 					continue
+				case "scene3d":
+					sp.Scene3D = scanDMLScene3D(sc)
+					continue
+				case "sp3d":
+					sp.Shape3D = scanDMLShape3D(sc)
+					continue
 				}
 			}
 			if sc.kind == xmlStart {
@@ -1218,6 +1260,367 @@ func scanDMLShapeProps(sc *xmlScanner) dmlShapeProps {
 		}
 	}
 	return sp
+}
+
+// scanDMLScene3D 从<a:scene3d>事件扫描三维相机预设、旋转角与光照方向配置
+// 入参: sc 处于scene3d事件的XML扫描器
+// 返回: dmlScene3D 三维场景相机与光照配置
+func scanDMLScene3D(sc *xmlScanner) dmlScene3D {
+	s3 := dmlScene3D{Has: true}
+	if sc.kind != xmlStart {
+		return s3
+	}
+	depth := 1
+	inCamera := false
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "camera":
+					s3.Camera = sc.attrValue("prst")
+					if sc.kind == xmlStart {
+						inCamera = true
+					}
+				case "lightRig":
+					s3.LightDir = sc.attrValue("dir")
+				}
+			} else if depth == 2 && inCamera && sc.isLocal("rot") {
+				s3.HasRot = true
+				if lat, ok := parseDMLAngleDegBytes(attrOrEmpty(sc, "lat")); ok {
+					s3.Lat = lat
+				}
+				if lon, ok := parseDMLAngleDegBytes(attrOrEmpty(sc, "lon")); ok {
+					s3.Lon = lon
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			if depth == 2 && inCamera {
+				inCamera = false
+			}
+			depth--
+		}
+	}
+	return s3
+}
+
+// scanDMLShape3D 从<a:sp3d>事件扫描三维倒角、挤出深度、挤出色与轮廓边属性
+// 入参: sc 处于sp3d事件的XML扫描器
+// 返回: dmlShape3D 三维形状立体与倒角配置
+func scanDMLShape3D(sc *xmlScanner) dmlShape3D {
+	sp3 := dmlShape3D{Has: true, Material: sc.attrValue("prstMaterial")}
+	if eh, ok := parseFloatBytes(attrOrEmpty(sc, "extrusionH")); ok && eh > 0 {
+		sp3.ExtrusionH = emuToPt(eh)
+	}
+	if cw, ok := parseFloatBytes(attrOrEmpty(sc, "contourW")); ok && cw > 0 {
+		sp3.ContourW = emuToPt(cw)
+	}
+	if sc.kind != xmlStart {
+		return sp3
+	}
+	parseBevel := func(s *xmlScanner) dmlBevel3D {
+		bv := dmlBevel3D{Has: true, W: 6.0, H: 6.0}
+		if w, ok := parseFloatBytes(attrOrEmpty(s, "w")); ok && w >= 0 {
+			bv.W = emuToPt(w)
+		}
+		if h, ok := parseFloatBytes(attrOrEmpty(s, "h")); ok && h >= 0 {
+			bv.H = emuToPt(h)
+		}
+		return bv
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "bevelT":
+					sp3.BevelT = parseBevel(sc)
+				case "bevelB":
+					sp3.BevelB = parseBevel(sc)
+				case "extrusionClr":
+					if sc.kind == xmlStart {
+						spec := scanChildDMLColor(sc)
+						if spec.Kind != dmlColorNone {
+							sp3.HasExtrusionClr = true
+							sp3.ExtrusionClr = spec
+						}
+						continue
+					}
+				case "contourClr":
+					if sc.kind == xmlStart {
+						spec := scanChildDMLColor(sc)
+						if spec.Kind != dmlColorNone {
+							sp3.HasContourClr = true
+							sp3.ContourClr = spec
+						}
+						continue
+					}
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return sp3
+}
+
+// dmlHas3D 判断图形或文本是否启用了可见的三维挤出、倒角或轮廓效果
+// 入参: sp3 三维形状配置
+// 返回: bool 是否包含可见三维几何效果
+func dmlHas3D(sp3 dmlShape3D) bool {
+	if !sp3.Has {
+		return false
+	}
+	return sp3.ExtrusionH > 0.1 || sp3.ContourW > 0.1 || (sp3.BevelT.Has && (sp3.BevelT.W > 0.1 || sp3.BevelT.H > 0.1)) || (sp3.BevelB.Has && (sp3.BevelB.W > 0.1 || sp3.BevelB.H > 0.1))
+}
+
+// dmlResolve3DExtrusionOffset 根据三维相机预设与经纬角将挤出深度映射为二维投影偏移向量
+// 入参: scene3d 三维相机配置, depth 挤出深度pt
+// 返回: gfxgo.Point 二维挤出投影偏移向量pt
+func dmlResolve3DExtrusionOffset(scene3d dmlScene3D, depth float64) gfxgo.Point {
+	if depth <= 0 {
+		return gfxgo.Point{}
+	}
+	dx, dy := 0.38, 0.38
+	if scene3d.HasRot {
+		lonRad := scene3d.Lon * math.Pi / 180.0
+		latRad := scene3d.Lat * math.Pi / 180.0
+		rx := -math.Sin(lonRad) * math.Cos(latRad)
+		ry := math.Sin(latRad)
+		if math.Hypot(rx, ry) >= 0.05 {
+			dx, dy = rx, ry
+		}
+	} else if scene3d.Camera != "" {
+		low := strings.ToLower(scene3d.Camera)
+		switch {
+		case strings.Contains(low, "topleft"):
+			dx, dy = -0.5, -0.5
+		case strings.Contains(low, "topright"):
+			dx, dy = 0.5, -0.5
+		case strings.Contains(low, "bottomleft"):
+			dx, dy = -0.5, 0.5
+		case strings.Contains(low, "bottomright"):
+			dx, dy = 0.5, 0.5
+		case strings.Contains(low, "left"):
+			dx, dy = -0.52, 0.32
+		case strings.Contains(low, "right"):
+			dx, dy = 0.52, 0.32
+		case strings.Contains(low, "above") || strings.Contains(low, "topup") || strings.HasSuffix(low, "top"):
+			dx, dy = 0.32, 0.50
+		case strings.Contains(low, "below") || strings.Contains(low, "topdown") || strings.HasSuffix(low, "bottom"):
+			dx, dy = 0.32, -0.46
+		}
+	}
+	scale := 0.65
+	return gfxgo.Pt(dx*depth*scale, dy*depth*scale)
+}
+
+// dmlResolve3DLightDir 根据三维光照方向标识返回归一化平面受光方向向量
+// 入参: dir 光照方向标识(tl/t/tr/l/r/bl/b/br)
+// 返回: gfxgo.Point 归一化光照来向单位向量
+func dmlResolve3DLightDir(dir string) gfxgo.Point {
+	switch strings.ToLower(dir) {
+	case "t":
+		return gfxgo.Pt(0, -1)
+	case "tr":
+		return gfxgo.Pt(math.Sqrt2*0.5, -math.Sqrt2*0.5)
+	case "l":
+		return gfxgo.Pt(-1, 0)
+	case "r":
+		return gfxgo.Pt(1, 0)
+	case "bl":
+		return gfxgo.Pt(-math.Sqrt2*0.5, math.Sqrt2*0.5)
+	case "b":
+		return gfxgo.Pt(0, 1)
+	case "br":
+		return gfxgo.Pt(math.Sqrt2*0.5, math.Sqrt2*0.5)
+	default:
+		return gfxgo.Pt(-math.Sqrt2*0.5, -math.Sqrt2*0.5)
+	}
+}
+
+// dmlExtractPaintBaseColor 从ScenePaint中提取用于三维挤出与倒角派生的代表颜色
+// 入参: p 场景填充画刷
+// 返回: gfxgo.Color 代表色值
+func dmlExtractPaintBaseColor(p ScenePaint) gfxgo.Color {
+	switch p.Kind {
+	case ScenePaintSolid, ScenePaintPattern:
+		if p.Color.A > 0 {
+			return p.Color
+		}
+	case ScenePaintLinear, ScenePaintRadial, ScenePaintPathGradient, ScenePaintSweep:
+		if len(p.Stops) > 0 {
+			return p.Stops[0].Color
+		}
+	}
+	return gfxgo.Color{R: 0.45, G: 0.55, B: 0.72, A: 1}
+}
+
+// dmlBuild3DExtrusionElements 为任意形状或艺术字轮廓合成三维挤出背面侧面及前置高光倒角轮廓元素
+// 入参: basePath 目标二维矢量轮廓路径, baseFill 主面填充画刷, sp3 三维形状配置, scene3d 三维相机配置, mat 目标仿射变换矩阵, theme 文档主题数据, clrMap 颜色映射表, phColor 占位符基准色
+// 返回: []SceneElement 位于主体之前的立体挤出底层元素, []SceneElement 位于主体之后的高光倒角与轮廓顶层元素
+func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 dmlShape3D, scene3d dmlScene3D, mat gfxgo.Matrix, theme *themeData, clrMap map[string]string, phColor *gfxgo.Color) ([]SceneElement, []SceneElement) {
+	if basePath.Empty() || !dmlHas3D(sp3) {
+		return nil, nil
+	}
+	bounds := basePath.Bounds()
+	minDim := math.Min(bounds.Width(), bounds.Height())
+	light := dmlResolve3DLightDir(scene3d.LightDir)
+	var backElems, frontElems []SceneElement
+	if sp3.ExtrusionH > 0.1 {
+		off := dmlResolve3DExtrusionOffset(scene3d, sp3.ExtrusionH)
+		extCol := adjustColorForGeomFillMode(dmlExtractPaintBaseColor(baseFill), "darkenLess")
+		if sp3.HasExtrusionClr {
+			if c, ok := theme.resolveColor(sp3.ExtrusionClr, clrMap, phColor); ok {
+				extCol = c
+			}
+		}
+		litCol := adjustColorForGeomFillMode(extCol, "lightenLess")
+		darkCol := adjustColorForGeomFillMode(extCol, "darkenLess")
+		backPath := basePath.Transform(gfxgo.Translate(off.X, off.Y))
+		backElems = append(backElems, SceneElement{
+			Kind: SceneElementPath,
+			Path: &ScenePath{Path: backPath, Fill: SolidScenePaint(darkCol), FillRule: gfxgo.FillNonZero, Matrix: mat, Opacity: 1},
+		})
+		flat := basePath.Flatten(0.75)
+		var litPB, midPB, darkPB gfxgo.PathBuilder
+		var start, cur gfxgo.Point
+		hasCur := false
+		emitQuad := func(a, b gfxgo.Point) {
+			edge := b.Sub(a)
+			if edge.LenSq() <= 1e-6 {
+				return
+			}
+			n := gfxgo.Pt(edge.Y, -edge.X).Norm()
+			dot := n.X*light.X + n.Y*light.Y
+			dst := &midPB
+			if dot > 0.25 {
+				dst = &litPB
+			} else if dot < -0.25 {
+				dst = &darkPB
+			}
+			dst.MoveTo(a)
+			dst.LineTo(b)
+			dst.LineTo(b.Add(off))
+			dst.LineTo(a.Add(off))
+			dst.Close()
+		}
+		for seg := range flat.Segments() {
+			switch seg.Verb {
+			case gfxgo.VerbMove:
+				start, cur, hasCur = seg.P0, seg.P0, true
+			case gfxgo.VerbLine:
+				if hasCur {
+					emitQuad(cur, seg.P0)
+				}
+				cur, hasCur = seg.P0, true
+			case gfxgo.VerbClose:
+				if hasCur && cur.Dist(start) > 1e-5 {
+					emitQuad(cur, start)
+				}
+				cur = start
+			}
+		}
+		if p := darkPB.Build(); !p.Empty() {
+			backElems = append(backElems, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: p, Fill: SolidScenePaint(darkCol), FillRule: gfxgo.FillNonZero, Matrix: mat, Opacity: 1}})
+		}
+		if p := midPB.Build(); !p.Empty() {
+			backElems = append(backElems, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: p, Fill: SolidScenePaint(extCol), FillRule: gfxgo.FillNonZero, Matrix: mat, Opacity: 1}})
+		}
+		if p := litPB.Build(); !p.Empty() {
+			backElems = append(backElems, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: p, Fill: SolidScenePaint(litCol), FillRule: gfxgo.FillNonZero, Matrix: mat, Opacity: 1}})
+		}
+		if sp3.BevelB.Has && (sp3.BevelB.W > 0.1 || sp3.BevelB.H > 0.1) {
+			bw := math.Max(1.0, math.Min(math.Max(sp3.BevelB.W, sp3.BevelB.H)*0.5, math.Max(minDim*0.2, 2.0)))
+			backElems = append(backElems, SceneElement{
+				Kind: SceneElementPath,
+				Path: &ScenePath{
+					Path:    backPath,
+					Stroke:  &SceneStroke{Paint: SolidScenePaint(darkCol), Width: bw, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8},
+					Matrix:  mat,
+					Opacity: 0.8,
+				},
+			})
+		}
+	}
+	if sp3.BevelT.Has && (sp3.BevelT.W > 0.1 || sp3.BevelT.H > 0.1) && minDim > 1.0 {
+		rawB := math.Max(sp3.BevelT.W, sp3.BevelT.H)
+		bw := math.Max(1.0, math.Min(rawB*0.65, minDim*0.28))
+		shift := math.Max(0.6, bw*0.42)
+		hiAlpha := float32(0.48)
+		shAlpha := float32(0.34)
+		switch strings.ToLower(sp3.Material) {
+		case "metal", "softmetal":
+			hiAlpha = 0.62
+			shAlpha = 0.42
+		case "plastic":
+			hiAlpha = 0.56
+			shAlpha = 0.36
+		case "matte", "warmmatte":
+			hiAlpha = 0.34
+			shAlpha = 0.26
+		}
+		hiCol := gfxgo.Color{R: 1, G: 1, B: 1, A: hiAlpha}
+		shCol := gfxgo.Color{R: 0, G: 0, B: 0, A: shAlpha}
+		hiPath := basePath.Transform(gfxgo.Translate(-light.X*shift, -light.Y*shift))
+		shPath := basePath.Transform(gfxgo.Translate(light.X*shift, light.Y*shift))
+		frontElems = append(frontElems,
+			SceneElement{Kind: SceneElementClipPush, Clip: &SceneClip{Path: basePath, Rule: gfxgo.FillNonZero, Matrix: mat}},
+			SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: shPath, Stroke: &SceneStroke{Paint: SolidScenePaint(shCol), Width: bw * 1.4, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8}, Matrix: mat, Opacity: 1}},
+			SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: hiPath, Stroke: &SceneStroke{Paint: SolidScenePaint(hiCol), Width: bw * 1.25, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8}, Matrix: mat, Opacity: 1}},
+			SceneElement{Kind: SceneElementClipPop},
+		)
+	}
+	if sp3.ContourW > 0.1 {
+		cCol := adjustColorForGeomFillMode(dmlExtractPaintBaseColor(baseFill), "darkenLess")
+		if sp3.HasContourClr {
+			if c, ok := theme.resolveColor(sp3.ContourClr, clrMap, phColor); ok {
+				cCol = c
+			}
+		}
+		frontElems = append(frontElems, SceneElement{
+			Kind: SceneElementPath,
+			Path: &ScenePath{
+				Path:    basePath,
+				Stroke:  &SceneStroke{Paint: SolidScenePaint(cCol), Width: sp3.ContourW, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8},
+				Matrix:  mat,
+				Opacity: 1,
+			},
+		})
+	}
+	return backElems, frontElems
+}
+
+// dmlShape3DElements 为带<a:scene3d>/<a:sp3d>属性的DrawingML形状生成前置与后置三维合成元素
+// 入参: sp DrawingML图形属性, theme 文档主题数据, clrMap 颜色映射表, phColor 占位符基准色
+// 返回: []SceneElement 主形状前的三维挤出元素, []SceneElement 主形状后的三维倒角轮廓元素
+func dmlShape3DElements(sp dmlShapeProps, theme *themeData, clrMap map[string]string, phColor *gfxgo.Color) ([]SceneElement, []SceneElement) {
+	if !dmlHas3D(sp.Shape3D) {
+		return nil, nil
+	}
+	w, h := sp.Transform.W, sp.Transform.H
+	if w <= 0 || h <= 0 {
+		return nil, nil
+	}
+	var parts []dmlGeomPathPart
+	if sp.CustomGeom != nil {
+		parts = buildCustomGeometryParts(*sp.CustomGeom, w, h)
+	} else {
+		parts = buildPresetGeometryParts(sp.PresetGeom, w, h, sp.AdjustValues)
+	}
+	merged := mergeGeomPartsPath(parts)
+	if merged.Empty() {
+		return nil, nil
+	}
+	baseFill := dmlFillToScenePaint(sp.Fill, gfxgo.RectXYWH(0, 0, w, h), theme, clrMap, phColor)
+	return dmlBuild3DExtrusionElements(merged, baseFill, sp.Shape3D, sp.Scene3D, dmlTransformMatrix(sp.Transform), theme, clrMap, phColor)
 }
 
 // scanPresetAdjustValues 解析<a:prstGeom>内<a:avLst>的调整手柄数值表
@@ -3119,32 +3522,36 @@ func buildPresetGeometryParts(preset string, w, h float64, avs map[string]float6
 		b.LineTo(gfxgo.Pt(w, h))
 		return singleGeomPart(b.Build(), "none", true)
 	case "curvedConnector2":
-		b.MoveTo(gfxgo.Pt(0, 0))
-		b.ConicTo(gfxgo.Pt(w, 0), gfxgo.Pt(w, h), k)
+		cur := gfxgo.Pt(0, 0)
+		b.MoveTo(cur)
+		appendConnectorQuarterArc(&b, cur, gfxgo.Pt(w, 0), gfxgo.Pt(w, h), k)
 		return singleGeomPart(b.Build(), "none", true)
 	case "curvedConnector3":
 		mx := w * dmlAdjUnclamped(avs, "adj1", 50000) / 100000.0
-		b.MoveTo(gfxgo.Pt(0, 0))
-		b.ConicTo(gfxgo.Pt(mx, 0), gfxgo.Pt(mx, h*0.5), k)
-		b.ConicTo(gfxgo.Pt(mx, h), gfxgo.Pt(w, h), k)
+		cur := gfxgo.Pt(0, 0)
+		b.MoveTo(cur)
+		cur = appendConnectorQuarterArc(&b, cur, gfxgo.Pt(mx, 0), gfxgo.Pt(mx, h*0.5), k)
+		appendConnectorQuarterArc(&b, cur, gfxgo.Pt(mx, h), gfxgo.Pt(w, h), k)
 		return singleGeomPart(b.Build(), "none", true)
 	case "curvedConnector4":
 		mx := w * dmlAdjUnclamped(avs, "adj1", 50000) / 100000.0
 		my := h * dmlAdjUnclamped(avs, "adj2", 50000) / 100000.0
-		b.MoveTo(gfxgo.Pt(0, 0))
-		b.ConicTo(gfxgo.Pt(mx, 0), gfxgo.Pt(mx, my*0.5), k)
-		b.ConicTo(gfxgo.Pt(mx, my), gfxgo.Pt((mx+w)*0.5, my), k)
-		b.ConicTo(gfxgo.Pt(w, my), gfxgo.Pt(w, h), k)
+		cur := gfxgo.Pt(0, 0)
+		b.MoveTo(cur)
+		cur = appendConnectorQuarterArc(&b, cur, gfxgo.Pt(mx, 0), gfxgo.Pt(mx, my*0.5), k)
+		cur = appendConnectorQuarterArc(&b, cur, gfxgo.Pt(mx, my), gfxgo.Pt((mx+w)*0.5, my), k)
+		appendConnectorQuarterArc(&b, cur, gfxgo.Pt(w, my), gfxgo.Pt(w, h), k)
 		return singleGeomPart(b.Build(), "none", true)
 	case "curvedConnector5":
 		mx1 := w * dmlAdjUnclamped(avs, "adj1", 50000) / 100000.0
 		my := h * dmlAdjUnclamped(avs, "adj2", 50000) / 100000.0
 		mx2 := w * dmlAdjUnclamped(avs, "adj3", 50000) / 100000.0
-		b.MoveTo(gfxgo.Pt(0, 0))
-		b.ConicTo(gfxgo.Pt(mx1, 0), gfxgo.Pt(mx1, my*0.5), k)
-		b.ConicTo(gfxgo.Pt(mx1, my), gfxgo.Pt((mx1+mx2)*0.5, my), k)
-		b.ConicTo(gfxgo.Pt(mx2, my), gfxgo.Pt(mx2, (my+h)*0.5), k)
-		b.ConicTo(gfxgo.Pt(mx2, h), gfxgo.Pt(w, h), k)
+		cur := gfxgo.Pt(0, 0)
+		b.MoveTo(cur)
+		cur = appendConnectorQuarterArc(&b, cur, gfxgo.Pt(mx1, 0), gfxgo.Pt(mx1, my*0.5), k)
+		cur = appendConnectorQuarterArc(&b, cur, gfxgo.Pt(mx1, my), gfxgo.Pt((mx1+mx2)*0.5, my), k)
+		cur = appendConnectorQuarterArc(&b, cur, gfxgo.Pt(mx2, my), gfxgo.Pt(mx2, (my+h)*0.5), k)
+		appendConnectorQuarterArc(&b, cur, gfxgo.Pt(mx2, h), gfxgo.Pt(w, h), k)
 		return singleGeomPart(b.Build(), "none", true)
 	case "rightArrow":
 		shaftH := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
@@ -4378,7 +4785,39 @@ func arrowEndScale(size string) float64 {
 	}
 }
 
-// arrowShortenLength 计算主线端点需要回缩的距离以防止粗线端点穿出箭头尖端
+// appendConnectorQuarterArc 为弯曲连接线追加精确四分之一椭圆弧段并在零半径或共线超界退化时平滑回退直线保持切线连续
+// 入参: b 目标路径构造器, cur 当前起点坐标, ctrl 切线交点控制坐标, end 目标终点坐标, k 四分之一椭圆有理权重
+// 返回: gfxgo.Point 追加后的新当前点坐标
+func appendConnectorQuarterArc(b *gfxgo.PathBuilder, cur, ctrl, end gfxgo.Point, k float64) gfxgo.Point {
+	dx1, dy1 := ctrl.X-cur.X, ctrl.Y-cur.Y
+	dx2, dy2 := end.X-ctrl.X, end.Y-ctrl.Y
+	len1 := math.Hypot(dx1, dy1)
+	len2 := math.Hypot(dx2, dy2)
+	if len1 <= 1e-6 && len2 <= 1e-6 {
+		return cur
+	}
+	if len1 <= 1e-6 || len2 <= 1e-6 {
+		if cur.Dist(end) > 1e-6 {
+			b.LineTo(end)
+			return end
+		}
+		return cur
+	}
+	cross := math.Abs(dx1*dy2 - dy1*dx2)
+	if cross <= 1e-6*len1*len2 {
+		if cur.Dist(ctrl) > 1e-6 {
+			b.LineTo(ctrl)
+		}
+		if ctrl.Dist(end) > 1e-6 {
+			b.LineTo(end)
+		}
+		return end
+	}
+	b.ConicTo(ctrl, end, k)
+	return end
+}
+
+// arrowShortenLength 计算主线端点需要回缩的距离（含方帽与圆帽外延）以防止粗线端点穿出箭头尖端
 // 入参: end 线条端点箭头规格, strokeW 主线描边宽度pt
 // 返回: float64 端点回缩长度pt
 func arrowShortenLength(end dmlLineEnd, strokeW float64) float64 {
@@ -4387,96 +4826,35 @@ func arrowShortenLength(end dmlLineEnd, strokeW float64) float64 {
 	}
 	sw := math.Max(strokeW, 1.0)
 	l := sw * arrowEndScale(end.Length)
+	base := 0.0
 	switch end.Type {
 	case "triangle":
-		return l * 0.85
+		base = l * 0.85
 	case "stealth":
-		return l * 0.62
+		base = l * 0.62
 	case "arrow", "open":
-		return sw * 0.75
+		base = sw * 0.75
 	case "diamond":
-		return l * 0.45
+		base = l * 0.45
 	case "oval":
 		return 0
 	default:
-		return l * 0.75
+		base = l * 0.75
 	}
+	if end.Cap == gfxgo.CapSquare || end.Cap == gfxgo.CapRound {
+		base += 0.5 * math.Max(strokeW, 0)
+	}
+	return base
 }
 
-// trimOpenPathEnds 对开放路径首尾端点按指定弧长进行修剪回缩
-// 入参: p 原始开放路径, headTrim 起点回缩长度, tailTrim 终点回缩长度
+// trimOpenPathEnds 调用底层精确弧长算法修剪开放子路径首尾并完整保留原生曲线段
+// 入参: p 原始矢量路径, headTrim 起点回缩弧长, tailTrim 终点回缩弧长
 // 返回: gfxgo.Path 修剪回缩后的路径
 func trimOpenPathEnds(p gfxgo.Path, headTrim, tailTrim float64) gfxgo.Path {
 	if p.Empty() || (headTrim <= 0 && tailTrim <= 0) {
 		return p
 	}
-	flat := p.Flatten(0.25)
-	var pts []gfxgo.Point
-	hasClose := false
-	subCount := 0
-	for seg := range flat.Segments() {
-		switch seg.Verb {
-		case gfxgo.VerbMove:
-			subCount++
-			if subCount > 1 {
-				return p
-			}
-			pts = append(pts, seg.P0)
-		case gfxgo.VerbLine:
-			pts = append(pts, seg.P0)
-		case gfxgo.VerbClose:
-			hasClose = true
-		}
-	}
-	if hasClose || len(pts) < 2 {
-		return p
-	}
-	totalLen := 0.0
-	for i := 1; i < len(pts); i++ {
-		totalLen += pts[i-1].Dist(pts[i])
-	}
-	if totalLen <= headTrim+tailTrim+0.5 {
-		return p
-	}
-	trimStart := func(in []gfxgo.Point, d float64) []gfxgo.Point {
-		if d <= 0 || len(in) < 2 {
-			return in
-		}
-		rem := d
-		for i := 1; i < len(in); i++ {
-			segLen := in[i-1].Dist(in[i])
-			if segLen <= 1e-9 {
-				continue
-			}
-			if rem < segLen {
-				t := rem / segLen
-				np := gfxgo.Pt(in[i-1].X+(in[i].X-in[i-1].X)*t, in[i-1].Y+(in[i].Y-in[i-1].Y)*t)
-				out := make([]gfxgo.Point, 0, len(in)-i+1)
-				out = append(out, np)
-				out = append(out, in[i:]...)
-				return out
-			}
-			rem -= segLen
-		}
-		return in
-	}
-	pts = trimStart(pts, headTrim)
-	for i, j := 0, len(pts)-1; i < j; i, j = i+1, j-1 {
-		pts[i], pts[j] = pts[j], pts[i]
-	}
-	pts = trimStart(pts, tailTrim)
-	for i, j := 0, len(pts)-1; i < j; i, j = i+1, j-1 {
-		pts[i], pts[j] = pts[j], pts[i]
-	}
-	if len(pts) < 2 {
-		return p
-	}
-	var b gfxgo.PathBuilder
-	b.MoveTo(pts[0])
-	for i := 1; i < len(pts); i++ {
-		b.LineTo(pts[i])
-	}
-	return b.Build()
+	return p.TrimEnds(headTrim, tailTrim)
 }
 
 // buildLineArrowHeadEx 按完整端点规格（类型与w/len 9种尺寸组合）生成箭头路径并标识是否采用真折线描边

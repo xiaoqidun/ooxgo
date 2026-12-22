@@ -16,6 +16,7 @@ package font
 
 import (
 	"encoding/binary"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -53,10 +54,38 @@ const (
 // cjkVerticalLangTags 定义按简繁日韩区分竖排标点的OpenType语言系统标签
 var cjkVerticalLangTags = [4]string{"ZHS ", "ZHT ", "JAN ", "KOR "}
 
-// gsubTrackedFeatures 定义分脚本提取的常用OpenType GSUB替换特征集合（含拉丁、阿语、天城文与泰语）
-var gsubTrackedFeatures = [...]string{
-	"ccmp", "rlig", "liga", "calt",
-	"nukt", "akhn", "rphf", "half", "blwf", "abvf", "pstf", "cjct", "pres", "abvs", "blws", "psts",
+// gposTrackedFeatures 定义分脚本提取的OpenType GPOS定位特征集合
+var gposTrackedFeatures = map[string]bool{
+	"kern": true,
+	"dist": true,
+	"curs": true,
+	"mark": true,
+	"mkmk": true,
+	"abvm": true,
+	"blwm": true,
+}
+
+// gsubVerticalFeatures 定义竖排字形单替换提取的OpenType GSUB特征集合
+var gsubVerticalFeatures = map[string]bool{
+	"vert": true,
+	"vrt2": true,
+}
+
+// gsubTrackedFeatures 定义分脚本提取的全部OpenType GSUB替换特征集合（含Word/PowerPoint高级排版、阿语、天城文、泰语与竖排CJK）
+var gsubTrackedFeatures = map[string]bool{
+	"ccmp": true, "locl": true,
+	"isol": true, "init": true, "medi": true, "fina": true,
+	"vert": true, "vrt2": true,
+	"rlig": true, "liga": true, "clig": true, "dlig": true, "hlig": true,
+	"calt": true, "smcp": true,
+	"lnum": true, "onum": true, "pnum": true, "tnum": true,
+	"ss01": true, "ss02": true, "ss03": true, "ss04": true, "ss05": true,
+	"ss06": true, "ss07": true, "ss08": true, "ss09": true, "ss10": true,
+	"ss11": true, "ss12": true, "ss13": true, "ss14": true, "ss15": true,
+	"ss16": true, "ss17": true, "ss18": true, "ss19": true, "ss20": true,
+	"nukt": true, "akhn": true, "rphf": true, "rkrf": true, "pref": true,
+	"blwf": true, "abvf": true, "half": true, "pstf": true, "vatu": true,
+	"cjct": true, "pres": true, "abvs": true, "blws": true, "psts": true, "haln": true,
 }
 
 // PairAdjustment 描述GPOS PairPos在1000-EM空间中的前后双字形4分量定位调整值
@@ -262,13 +291,14 @@ type otGPOSLookup struct {
 	context       []otContextRule
 }
 
-// gposScriptData 保存单个脚本对应的GPOS完整查找表索引与快捷定位表集合
+// gposScriptData 保存单个脚本对应的GPOS必需定位查找表、字偶距查找表与快捷定位表集合
 type gposScriptData struct {
-	lookups  []uint16
-	pairs    []gposPairLookup
-	markBase []gposMarkLookup
-	markLig  []gposMarkLookup
-	markMark []gposMarkLookup
+	baseLookups []uint16
+	kernLookups []uint16
+	pairs       []gposPairLookup
+	markBase    []gposMarkLookup
+	markLig     []gposMarkLookup
+	markMark    []gposMarkLookup
 }
 
 // gposRunState 保存GPOS定位执行期间单个字形的设计空间偏移、附着关系与连笔链状态
@@ -761,35 +791,29 @@ func normalizeOpenTypeLangTag(lang string) string {
 	return ""
 }
 
-// collectFeatureLookupsFiltered 从GSUB或GPOS表的FeatureList按可选Feature索引白名单收集有序查找表索引
-// 入参: table GSUB或GPOS表原始字节切片, allowedFeatures 允许的Feature索引白名单（nil不限）, tags 目标特征标签列表
-// 返回: []uint16 升序去重后的查找表索引列表, int LookupList表内字节偏移, bool 是否收集到有效索引
-func collectFeatureLookupsFiltered(table []byte, allowedFeatures map[uint16]bool, tags ...string) ([]uint16, int, bool) {
-	if len(table) < 10 {
-		return nil, 0, false
+// collectFeatureLookupMap 单次遍历GSUB或GPOS表的FeatureList按白名单收集各目标特征的升序去重查找表索引
+// 入参: table GSUB或GPOS表原始字节切片, allowedFeatures 允许的Feature索引白名单（nil不限）, want 目标特征标签集合, maxLookup 查找表总数上限
+// 返回: map[string][]uint16 特征标签到升序去重查找表索引切片的映射
+func collectFeatureLookupMap(table []byte, allowedFeatures map[uint16]bool, want map[string]bool, maxLookup int) map[string][]uint16 {
+	if len(table) < 10 || len(want) == 0 || maxLookup <= 0 {
+		return nil
 	}
 	featureListOff := int(binary.BigEndian.Uint16(table[6:8]))
-	lookupListOff := int(binary.BigEndian.Uint16(table[8:10]))
-	if featureListOff == 0 || lookupListOff == 0 || featureListOff+2 > len(table) || lookupListOff+2 > len(table) {
-		return nil, 0, false
-	}
-	want := make(map[string]bool, len(tags))
-	for _, t := range tags {
-		want[t] = true
+	if featureListOff == 0 || featureListOff+2 > len(table) {
+		return nil
 	}
 	featureCount := int(binary.BigEndian.Uint16(table[featureListOff : featureListOff+2]))
 	if featureListOff+2+featureCount*6 > len(table) {
-		return nil, 0, false
+		return nil
 	}
-	seen := make(map[uint16]bool)
-	var indices []uint16
+	var out map[string][]uint16
 	for i := 0; i < featureCount; i++ {
 		if allowedFeatures != nil && !allowedFeatures[uint16(i)] {
 			continue
 		}
 		rec := featureListOff + 2 + i*6
-		tag := string(table[rec : rec+4])
-		if !want[tag] {
+		tagBytes := table[rec : rec+4]
+		if !want[string(tagBytes)] {
 			continue
 		}
 		fOff := featureListOff + int(binary.BigEndian.Uint16(table[rec+4:rec+6]))
@@ -797,21 +821,57 @@ func collectFeatureLookupsFiltered(table []byte, allowedFeatures map[uint16]bool
 			continue
 		}
 		lkCount := int(binary.BigEndian.Uint16(table[fOff+2 : fOff+4]))
-		if fOff+4+lkCount*2 > len(table) {
+		if lkCount <= 0 || fOff+4+lkCount*2 > len(table) {
 			continue
 		}
+		tag := string(tagBytes)
+		if out == nil {
+			out = make(map[string][]uint16)
+		}
+		dst := out[tag]
 		for j := 0; j < lkCount; j++ {
 			idx := binary.BigEndian.Uint16(table[fOff+4+j*2:])
-			if !seen[idx] {
-				seen[idx] = true
-				indices = append(indices, idx)
+			if int(idx) < maxLookup {
+				dst = append(dst, idx)
 			}
 		}
+		if len(dst) > 0 {
+			out[tag] = dst
+		}
 	}
-	sort.Slice(indices, func(i, j int) bool {
-		return indices[i] < indices[j]
-	})
-	return indices, lookupListOff, len(indices) > 0
+	for tag, idxs := range out {
+		slices.Sort(idxs)
+		out[tag] = slices.Compact(idxs)
+	}
+	return out
+}
+
+// mergeFeatureLookups 合并多个特征标签对应的查找表索引并返回升序去重切片
+// 入参: features 特征标签到升序查找表索引切片的映射, tags 待合并特征标签列表
+// 返回: []uint16 升序去重后的查找表索引切片
+func mergeFeatureLookups(features map[string][]uint16, tags ...string) []uint16 {
+	var single []uint16
+	hits := 0
+	total := 0
+	for _, tag := range tags {
+		if idxs := features[tag]; len(idxs) > 0 {
+			single = idxs
+			hits++
+			total += len(idxs)
+		}
+	}
+	if hits == 0 {
+		return nil
+	}
+	if hits == 1 {
+		return single
+	}
+	out := make([]uint16, 0, total)
+	for _, tag := range tags {
+		out = append(out, features[tag]...)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // readLookupInfo 读取LookupList中指定索引的LookupType、LookupFlag、MarkFilteringSet及解封装Extension后的全部子表切片
@@ -1045,26 +1105,28 @@ func parseAllGPOSLookups(gpos []byte) []otGPOSLookup {
 	return out
 }
 
-// parseGPOSScriptData 按指定Feature白名单解析单脚本GPOS全部特性查找表集合（含kern/dist/curs/mark/mkmk/abvm/blwm）
+// parseGPOSScriptData 按指定Feature白名单解析单脚本GPOS定位表并分离kern与必需定位查找表
 // 入参: gpos GPOS表原始字节切片, lookups 全部已解析GPOS查找表切片, allowedFeatures 允许的Feature索引白名单
 // 返回: gposScriptData 单脚本GPOS查找表集合
 func parseGPOSScriptData(gpos []byte, lookups []otGPOSLookup, allowedFeatures map[uint16]bool) gposScriptData {
 	var data gposScriptData
-	if allIdx, _, ok := collectFeatureLookupsFiltered(gpos, allowedFeatures, "kern", "dist", "curs", "mark", "mkmk", "abvm", "blwm"); ok {
-		data.lookups = allIdx
+	featMap := collectFeatureLookupMap(gpos, allowedFeatures, gposTrackedFeatures, len(lookups))
+	if len(featMap) == 0 {
+		return data
 	}
-	if kernIdx, _, ok := collectFeatureLookupsFiltered(gpos, allowedFeatures, "kern", "dist"); ok {
+	data.kernLookups = featMap["kern"]
+	data.baseLookups = mergeFeatureLookups(featMap, "dist", "curs", "mark", "mkmk", "abvm", "blwm")
+	if kernIdx := mergeFeatureLookups(featMap, "kern", "dist"); len(kernIdx) > 0 {
 		for _, idx := range kernIdx {
-			if int(idx) >= len(lookups) || lookups[idx].lookupType != gposTypePair || len(lookups[idx].pairs) == 0 {
+			if lookups[idx].lookupType != gposTypePair || len(lookups[idx].pairs) == 0 {
 				continue
 			}
-			lk := lookups[idx]
-			data.pairs = append(data.pairs, gposPairLookup{subtables: lk.pairs})
+			data.pairs = append(data.pairs, gposPairLookup{subtables: lookups[idx].pairs})
 		}
 	}
-	if markIdx, _, ok := collectFeatureLookupsFiltered(gpos, allowedFeatures, "mark", "mkmk", "abvm", "blwm"); ok {
+	if markIdx := mergeFeatureLookups(featMap, "mark", "mkmk", "abvm", "blwm"); len(markIdx) > 0 {
 		for _, idx := range markIdx {
-			if int(idx) >= len(lookups) || len(lookups[idx].marks) == 0 {
+			if len(lookups[idx].marks) == 0 {
 				continue
 			}
 			lk := lookups[idx]
@@ -1420,32 +1482,28 @@ func collectLigaturesFromLookups(lookups []otGSUBLookup, idxs []uint16) map[uint
 	return out
 }
 
-// parseGSUBScriptData 按指定Feature白名单提取单脚本GSUB特征查找表与映射
+// parseGSUBScriptData 按指定Feature白名单单次遍历提取单脚本GSUB全部高级特征查找表与快捷映射
 // 入参: gsub GSUB表原始字节切片, lookups 全部GSUB查找表切片, allowedFeatures 允许的Feature索引白名单
 // 返回: gsubScriptData 单脚本GSUB特征数据
 func parseGSUBScriptData(gsub []byte, lookups []otGSUBLookup, allowedFeatures map[uint16]bool) gsubScriptData {
 	var sd gsubScriptData
-	for _, tag := range gsubTrackedFeatures {
-		if idxs, _, ok := collectFeatureLookupsFiltered(gsub, allowedFeatures, tag); ok {
-			if sd.features == nil {
-				sd.features = make(map[string][]uint16)
-			}
-			sd.features[tag] = idxs
-		}
+	sd.features = collectFeatureLookupMap(gsub, allowedFeatures, gsubTrackedFeatures, len(lookups))
+	if len(sd.features) == 0 {
+		return sd
 	}
-	if idxs, _, ok := collectFeatureLookupsFiltered(gsub, allowedFeatures, "isol"); ok {
+	if idxs := sd.features["isol"]; len(idxs) > 0 {
 		sd.isol = collectSingleMapFromLookups(lookups, idxs)
 	}
-	if idxs, _, ok := collectFeatureLookupsFiltered(gsub, allowedFeatures, "init"); ok {
+	if idxs := sd.features["init"]; len(idxs) > 0 {
 		sd.init = collectSingleMapFromLookups(lookups, idxs)
 	}
-	if idxs, _, ok := collectFeatureLookupsFiltered(gsub, allowedFeatures, "medi"); ok {
+	if idxs := sd.features["medi"]; len(idxs) > 0 {
 		sd.medi = collectSingleMapFromLookups(lookups, idxs)
 	}
-	if idxs, _, ok := collectFeatureLookupsFiltered(gsub, allowedFeatures, "fina"); ok {
+	if idxs := sd.features["fina"]; len(idxs) > 0 {
 		sd.fina = collectSingleMapFromLookups(lookups, idxs)
 	}
-	if idxs, _, ok := collectFeatureLookupsFiltered(gsub, allowedFeatures, "rlig", "liga"); ok {
+	if idxs := mergeFeatureLookups(sd.features, "rlig", "liga"); len(idxs) > 0 {
 		sd.ligatures = collectLigaturesFromLookups(lookups, idxs)
 	}
 	return sd
@@ -1455,14 +1513,14 @@ func parseGSUBScriptData(gsub []byte, lookups []otGSUBLookup, allowedFeatures ma
 // 入参: gsub GSUB表原始字节切片, lookups 全部GSUB查找表切片, allowed 允许的Feature索引白名单
 // 返回: map[uint16]uint16 竖排替换映射表，无替换时返回nil
 func collectVerticalSubstMap(gsub []byte, lookups []otGSUBLookup, allowed map[uint16]bool) map[uint16]uint16 {
+	featMap := collectFeatureLookupMap(gsub, allowed, gsubVerticalFeatures, len(lookups))
+	if len(featMap) == 0 {
+		return nil
+	}
 	vertMap := make(map[uint16]uint16)
-	applyVert := func(tag string, overwrite bool) {
-		idxs, _, ok := collectFeatureLookupsFiltered(gsub, allowed, tag)
-		if !ok {
-			return
-		}
+	applyVert := func(idxs []uint16, overwrite bool) {
 		for _, idx := range idxs {
-			if int(idx) >= len(lookups) || lookups[idx].lookupType != gsubTypeSingle {
+			if lookups[idx].lookupType != gsubTypeSingle {
 				continue
 			}
 			for k, v := range lookups[idx].single {
@@ -1474,8 +1532,8 @@ func collectVerticalSubstMap(gsub []byte, lookups []otGSUBLookup, allowed map[ui
 			}
 		}
 	}
-	applyVert("vert", false)
-	applyVert("vrt2", true)
+	applyVert(featMap["vert"], false)
+	applyVert(featMap["vrt2"], true)
 	if len(vertMap) == 0 {
 		return nil
 	}
@@ -2101,7 +2159,7 @@ func (d *gposPairDelta) add(other gposPairDelta) {
 // empty 判断脚本GPOS查找表集合是否为空
 // 返回: bool 是否无任何GPOS查找表
 func (g gposScriptData) empty() bool {
-	return len(g.lookups) == 0 && len(g.pairs) == 0 && len(g.markBase) == 0 && len(g.markLig) == 0 && len(g.markMark) == 0
+	return len(g.baseLookups) == 0 && len(g.kernLookups) == 0 && len(g.pairs) == 0 && len(g.markBase) == 0 && len(g.markLig) == 0 && len(g.markMark) == 0
 }
 
 // empty 判断脚本GSUB查找表集合是否为空
@@ -2915,17 +2973,20 @@ func (s *sfntShaping) applyGPOSLookupAt(gids []uint16, compIdxs []int, state []g
 	return 1, false
 }
 
-// applyGPOS 对整段同字体字形序列按脚本执行完整GPOS(含Single/Pair/Cursive/Mark/Context)与kern定位
-// 入参: script OpenType脚本标签, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引（可为nil）, unitsPerEm 字体每EM设计单位数
+// applyGPOS 对整段同字体字形序列按脚本执行完整GPOS必需定位与可选kern字偶距定位
+// 入参: script OpenType脚本标签, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引（可为nil）, unitsPerEm 字体每EM设计单位数, enableKern 是否启用GPOS kern与传统kern表字偶距
 // 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
-func (s *sfntShaping) applyGPOS(script string, gids []uint16, advances []float64, compIdxs []int, unitsPerEm float64) []GlyphPos {
+func (s *sfntShaping) applyGPOS(script string, gids []uint16, advances []float64, compIdxs []int, unitsPerEm float64, enableKern bool) []GlyphPos {
 	n := len(gids)
 	out := make([]GlyphPos, n)
 	if s == nil || n == 0 {
 		return out
 	}
 	sd := s.gposForScript(script)
-	if (sd == nil || len(sd.lookups) == 0) && len(s.kernTables) == 0 {
+	hasBase := sd != nil && len(sd.baseLookups) > 0
+	hasKernGPOS := enableKern && sd != nil && len(sd.kernLookups) > 0
+	useLegacyKern := enableKern && !hasKernGPOS && len(s.kernTables) > 0
+	if !hasBase && !hasKernGPOS && !useLegacyKern {
 		return out
 	}
 	if unitsPerEm <= 0 {
@@ -2941,26 +3002,45 @@ func (s *sfntShaping) applyGPOS(script string, gids []uint16, advances []float64
 		}
 		state[i] = gposRunState{origAdv: adv, attachParent: -1, cursiveNext: -1}
 	}
-	hasGPOSPairs := false
-	if sd != nil && len(sd.lookups) > 0 {
-		for _, lkIdx := range sd.lookups {
-			if int(lkIdx) >= len(s.gposLookups) {
-				continue
+	runLookup := func(lkIdx uint16) {
+		if int(lkIdx) >= len(s.gposLookups) {
+			return
+		}
+		for pos := 0; pos < n; {
+			step, _ := s.applyGPOSLookupAt(gids, compIdxs, state, pos, lkIdx, 0)
+			if step < 1 {
+				step = 1
 			}
-			lt := s.gposLookups[lkIdx].lookupType
-			if lt == gposTypePair || lt == gposTypeContext || lt == gposTypeChaining {
-				hasGPOSPairs = true
-			}
-			for pos := 0; pos < n; {
-				step, _ := s.applyGPOSLookupAt(gids, compIdxs, state, pos, lkIdx, 0)
-				if step < 1 {
-					step = 1
-				}
-				pos += step
-			}
+			pos += step
 		}
 	}
-	if !hasGPOSPairs && len(s.kernTables) > 0 {
+	if hasBase && hasKernGPOS {
+		bi, ki := 0, 0
+		for bi < len(sd.baseLookups) || ki < len(sd.kernLookups) {
+			var lkIdx uint16
+			if ki >= len(sd.kernLookups) || (bi < len(sd.baseLookups) && sd.baseLookups[bi] < sd.kernLookups[ki]) {
+				lkIdx = sd.baseLookups[bi]
+				bi++
+			} else if bi >= len(sd.baseLookups) || sd.kernLookups[ki] < sd.baseLookups[bi] {
+				lkIdx = sd.kernLookups[ki]
+				ki++
+			} else {
+				lkIdx = sd.baseLookups[bi]
+				bi++
+				ki++
+			}
+			runLookup(lkIdx)
+		}
+	} else if hasBase {
+		for _, lkIdx := range sd.baseLookups {
+			runLookup(lkIdx)
+		}
+	} else if hasKernGPOS {
+		for _, lkIdx := range sd.kernLookups {
+			runLookup(lkIdx)
+		}
+	}
+	if useLegacyKern {
 		lastBase := -1
 		for i := 0; i < n; i++ {
 			if s.isMarkGlyph(gids[i]) {
@@ -3323,22 +3403,29 @@ func (s *sfntShaping) applyScriptFeaturesWithInfo(script string, gids []uint16, 
 	if sd == nil || len(sd.features) == 0 {
 		return cur
 	}
-	seen := make(map[uint16]bool)
-	var idxs []uint16
+	var single []uint16
+	hits := 0
 	for _, tag := range featureTags {
-		for _, idx := range sd.features[tag] {
-			if !seen[idx] {
-				seen[idx] = true
-				idxs = append(idxs, idx)
-			}
+		if list := sd.features[tag]; len(list) > 0 {
+			single = list
+			hits++
 		}
 	}
-	if len(idxs) == 0 {
+	if hits == 0 {
 		return cur
 	}
-	sort.Slice(idxs, func(i, j int) bool {
-		return idxs[i] < idxs[j]
-	})
+	var stackBuf [32]uint16
+	var idxs []uint16
+	if hits == 1 {
+		idxs = single
+	} else {
+		idxs = stackBuf[:0]
+		for _, tag := range featureTags {
+			idxs = append(idxs, sd.features[tag]...)
+		}
+		slices.Sort(idxs)
+		idxs = slices.Compact(idxs)
+	}
 	for _, idx := range idxs {
 		for pos := 0; pos < len(cur); {
 			next, step, _ := s.applyLookupAtInfo(cur, pos, idx, 0)

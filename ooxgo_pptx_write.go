@@ -1001,6 +1001,21 @@ func pptxAppendBodyPrXML(buf []byte, el SlideElement) []byte {
 		buf = appendXMLEscaped(buf, el.TextVertOverflow)
 		buf = append(buf, '"')
 	}
+	if el.TextHorzOverflow != "" {
+		buf = append(buf, ` horzOverflow="`...)
+		buf = appendXMLEscaped(buf, el.TextHorzOverflow)
+		buf = append(buf, '"')
+	}
+	if el.TextSpaceFirstLastPara != nil {
+		if *el.TextSpaceFirstLastPara {
+			buf = append(buf, ` spcFirstLastPara="1"`...)
+		} else {
+			buf = append(buf, ` spcFirstLastPara="0"`...)
+		}
+	}
+	if el.TextRTLCol {
+		buf = append(buf, ` rtlCol="1"`...)
+	}
 	if el.TextAnchorCtr {
 		buf = append(buf, ` anchorCtr="1"`...)
 	}
@@ -1148,6 +1163,27 @@ func pptxAppendRunPrXML(buf []byte, r SlideRun, addLink func(string) string, add
 		buf = strconv.AppendInt(buf, int64(math.Round(r.CharSpacing*100.0)), 10)
 		buf = append(buf, '"')
 	}
+	if r.Kern > 0 {
+		buf = append(buf, ` kern="`...)
+		buf = strconv.AppendInt(buf, int64(math.Round(r.Kern*100.0)), 10)
+		buf = append(buf, '"')
+	} else if r.hasExplicitKrn {
+		buf = append(buf, ` kern="0"`...)
+	}
+	if r.NormalizeH {
+		buf = append(buf, ` normalizeH="1"`...)
+	}
+	if r.Kumimoji {
+		buf = append(buf, ` kumimoji="1"`...)
+	}
+	if r.NoProof {
+		buf = append(buf, ` noProof="1"`...)
+	}
+	if r.Bookmark != "" {
+		buf = append(buf, ` bmk="`...)
+		buf = appendXMLEscaped(buf, r.Bookmark)
+		buf = append(buf, '"')
+	}
 	if r.Cap != "" && r.Cap != "none" {
 		buf = append(buf, ` cap="`...)
 		buf = appendXMLEscaped(buf, r.Cap)
@@ -1205,6 +1241,43 @@ func pptxAppendRunPrXML(buf []byte, r SlideRun, addLink func(string) string, add
 		buf = append(buf, `<a:hlinkClick r:id="`...)
 		buf = appendXMLEscaped(buf, rid)
 		buf = append(buf, `"/>`...)
+	}
+	if ot := r.OpenType; ot != nil && (ot.Ligatures != "" || ot.NumForm != "" || ot.NumSpacing != "" || ot.StylisticSetMask != 0 || ot.ContextualAlts != nil) {
+		buf = append(buf, `<a:extLst><a:ext uri="{C183D7F6-B498-43B3-948B-1728B52AA6E4}" xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main">`...)
+		if ot.Ligatures != "" {
+			buf = append(buf, `<a14:ligatures val="`...)
+			buf = appendXMLEscaped(buf, ot.Ligatures)
+			buf = append(buf, `"/>`...)
+		}
+		if ot.NumForm != "" {
+			buf = append(buf, `<a14:numForm val="`...)
+			buf = appendXMLEscaped(buf, ot.NumForm)
+			buf = append(buf, `"/>`...)
+		}
+		if ot.NumSpacing != "" {
+			buf = append(buf, `<a14:numSpacing val="`...)
+			buf = appendXMLEscaped(buf, ot.NumSpacing)
+			buf = append(buf, `"/>`...)
+		}
+		if ot.StylisticSetMask != 0 {
+			buf = append(buf, `<a14:stylisticSets>`...)
+			for i := 0; i < 20; i++ {
+				if ot.StylisticSetMask&(1<<uint(i)) != 0 {
+					buf = append(buf, `<a14:styleSet id="`...)
+					buf = strconv.AppendInt(buf, int64(i+1), 10)
+					buf = append(buf, `"/>`...)
+				}
+			}
+			buf = append(buf, `</a14:stylisticSets>`...)
+		}
+		if ot.ContextualAlts != nil {
+			if *ot.ContextualAlts {
+				buf = append(buf, `<a14:cntxtAlts val="1"/>`...)
+			} else {
+				buf = append(buf, `<a14:cntxtAlts val="0"/>`...)
+			}
+		}
+		buf = append(buf, `</a:ext></a:extLst>`...)
 	}
 	return append(buf, `</a:rPr>`...)
 }
@@ -2125,7 +2198,26 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, ne
 			} else {
 				buf = append(buf, `/>`...)
 			}
-			buf = append(buf, `<p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr><p:spPr>`...)
+			if el.StartConnID != "" || el.EndConnID != "" {
+				buf = append(buf, `<p:cNvCxnSpPr>`...)
+				if el.StartConnID != "" {
+					buf = append(buf, `<a:stCxn id="`...)
+					buf = appendXMLEscaped(buf, el.StartConnID)
+					buf = append(buf, `" idx="`...)
+					buf = strconv.AppendInt(buf, int64(el.StartConnIdx), 10)
+					buf = append(buf, `"/>`...)
+				}
+				if el.EndConnID != "" {
+					buf = append(buf, `<a:endCxn id="`...)
+					buf = appendXMLEscaped(buf, el.EndConnID)
+					buf = append(buf, `" idx="`...)
+					buf = strconv.AppendInt(buf, int64(el.EndConnIdx), 10)
+					buf = append(buf, `"/>`...)
+				}
+				buf = append(buf, `</p:cNvCxnSpPr><p:nvPr/></p:nvCxnSpPr><p:spPr>`...)
+			} else {
+				buf = append(buf, `<p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr><p:spPr>`...)
+			}
 			buf = pptxAppendXfrmXML(buf, "a:xfrm", el.Bounds, el.Rotation, el.FlipH, el.FlipV, false, gfxgo.Rect{})
 			if el.CustomPath != nil && !el.CustomPath.Empty() {
 				buf = pptxAppendCustomGeomXML(buf, *el.CustomPath, el.Bounds.Width(), el.Bounds.Height())
@@ -2281,6 +2373,16 @@ func pptxAppendTableXML(buf []byte, el SlideElement, shapeID int, name string, a
 	}
 	if tbl.BandCol {
 		buf = append(buf, ` bandCol="1"`...)
+	}
+	if tbl.BandRowSize > 1 {
+		buf = append(buf, ` bandRowSize="`...)
+		buf = strconv.AppendInt(buf, int64(tbl.BandRowSize), 10)
+		buf = append(buf, '"')
+	}
+	if tbl.BandColSize > 1 {
+		buf = append(buf, ` bandColSize="`...)
+		buf = strconv.AppendInt(buf, int64(tbl.BandColSize), 10)
+		buf = append(buf, '"')
 	}
 	if tbl.RTL {
 		buf = append(buf, ` rtl="1"`...)

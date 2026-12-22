@@ -685,6 +685,14 @@ var latinOnlyOfficeCJKFallback = map[string]string{
 	"georgia":          "SimSun",
 }
 
+// openTypeStylisticSetTags 定义OpenType ss01至ss20风格集标签查找表
+var openTypeStylisticSetTags = [20]string{
+	"ss01", "ss02", "ss03", "ss04", "ss05",
+	"ss06", "ss07", "ss08", "ss09", "ss10",
+	"ss11", "ss12", "ss13", "ss14", "ss15",
+	"ss16", "ss17", "ss18", "ss19", "ss20",
+}
+
 // bidiType 表示UAX #9双向字符分类类型
 type bidiType uint8
 
@@ -1008,6 +1016,18 @@ func isCJKRune(r rune) bool {
 		return true
 	}
 	return unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r)
+}
+
+// containsCJKRune 判断文本中是否包含中日韩表意文字、假名或全角标点字符
+// 入参: s 待检测文本字符串
+// 返回: bool 是否包含中日韩字符
+func containsCJKRune(s string) bool {
+	for _, r := range s {
+		if isCJKRune(r) {
+			return true
+		}
+	}
+	return false
 }
 
 // isMathSymbolRune 判断Unicode码点是否属于数学运算符或数学专用符号区间
@@ -2327,7 +2347,7 @@ func reorderBidiRuns(texts []string, runRTL []bool, paraRTL bool) []bidiVisualSp
 // 返回: bool 是否禁止出现在行首
 func isKinsokuLineStartForbidden(r rune) bool {
 	switch r {
-	case '。', '，', '、', '；', '：', '？', '！', '）', '】', '》', '」', '』', '〕', '〉', '｝', '］', '”', '’', '．', '％', '‰', '℃', '℉', '…', '‥', '—', '～', '〜', '·', '‧', '〃', '々', '〆', '〇',
+	case '。', '，', '、', '；', '：', '？', '！', '）', '】', '》', '」', '』', '〕', '〉', '｝', '］', '〗', '〙', '〛', '”', '’', '〞', '．', '％', '‰', '℃', '℉', '…', '‥', '—', '～', '〜', '·', '‧', '〃', '々', '〆', '〇',
 		'.', ',', ';', ':', '?', '!', ')', ']', '}', '%',
 		'ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ', 'っ', 'ゃ', 'ゅ', 'ょ', 'ゎ', 'ゕ', 'ゖ',
 		'ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ッ', 'ャ', 'ュ', 'ョ', 'ヮ', 'ヵ', 'ヶ',
@@ -2342,7 +2362,7 @@ func isKinsokuLineStartForbidden(r rune) bool {
 // 返回: bool 是否禁止出现在行尾
 func isKinsokuLineEndForbidden(r rune) bool {
 	switch r {
-	case '（', '【', '《', '「', '『', '〔', '〈', '｛', '［', '“', '‘', '￥', '＄', '￡', '(', '[', '{', '$', '¥', '£', '€', '§', '№':
+	case '（', '【', '《', '「', '『', '〔', '〈', '｛', '［', '〖', '〘', '〚', '“', '‘', '〝', '￥', '＄', '￡', '(', '[', '{', '$', '¥', '£', '€', '§', '№':
 		return true
 	}
 	return false
@@ -2353,7 +2373,7 @@ func isKinsokuLineEndForbidden(r rune) bool {
 // 返回: bool 是否为全角开括号或开引号
 func isFullWidthOpenPunct(r rune) bool {
 	switch r {
-	case '（', '【', '《', '「', '『', '〔', '〈', '｛', '［', '“', '‘':
+	case '（', '【', '《', '「', '『', '〔', '〈', '｛', '［', '〖', '〘', '〚', '“', '‘', '〝':
 		return true
 	}
 	return false
@@ -2364,13 +2384,25 @@ func isFullWidthOpenPunct(r rune) bool {
 // 返回: bool 是否为全角闭括号、闭引号或句读标点
 func isFullWidthCloseOrStopPunct(r rune) bool {
 	switch r {
-	case '）', '】', '》', '」', '』', '〕', '〉', '｝', '］', '”', '’', '。', '，', '、', '；', '：', '！', '？':
+	case '）', '】', '》', '」', '』', '〕', '〉', '｝', '］', '〗', '〙', '〛', '”', '’', '〞', '。', '，', '、', '；', '：', '！', '？', '．':
 		return true
 	}
 	return false
 }
 
-// cjkLatinAutoSpace 计算中日韩正文字符与西文字母或数字之间自动插入的四分之一字距(0.25*sizePt)
+// isJapaneseSmallKanaRune 判断字符是否为日文小假名或长音符
+// 入参: r 待判断Unicode码点
+// 返回: bool 是否为日文小假名或长音符
+func isJapaneseSmallKanaRune(r rune) bool {
+	switch r {
+	case 'ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ', 'っ', 'ゃ', 'ゅ', 'ょ', 'ゎ', 'ゕ', 'ゖ',
+		'ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ッ', 'ャ', 'ュ', 'ョ', 'ヮ', 'ヵ', 'ヶ', 'ー':
+		return true
+	}
+	return false
+}
+
+// cjkLatinAutoSpace 计算中日韩正文字符与西文字母或数字之间自动插入的六分之一字距(sizePt/6.0)
 // 入参: prev 前一字符码点, cur 当前字符码点, sizePt 字号pt, autoDE 是否启用中西文自动间距, autoDN 是否启用中文数字自动间距
 // 返回: float64 额外插入的间距宽度pt
 func cjkLatinAutoSpace(prev, cur rune, sizePt float64, autoDE, autoDN bool) float64 {
@@ -2387,26 +2419,50 @@ func cjkLatinAutoSpace(prev, cur rune, sizePt float64, autoDE, autoDN bool) floa
 		other = prev
 	}
 	if autoDN && ((other >= '0' && other <= '9') || (unicode.IsDigit(other) && !isCJKRune(other))) {
-		return 0.25 * sizePt
+		return sizePt / 6.0
 	}
 	if autoDE && unicode.IsLetter(other) && !isCJKRune(other) {
-		return 0.25 * sizePt
+		return sizePt / 6.0
 	}
 	return 0
 }
 
-// cjkPunctCompression 返回连续全角标点应挤压的半字宽压缩量(0.5*sizePt，无需挤压时返回0)
-// 入参: prev 前一字符码点, cur 当前字符码点, sizePt 字号pt
-// 返回: float64 标点挤压量pt
-func cjkPunctCompression(prev, cur rune, sizePt float64) float64 {
-	if sizePt <= 0 {
+// cjkPunctCompressionWithMode 按characterSpacingControl压缩模式计算连续全角标点与日文假名挤压量
+// 入参: prev 前一字符码点, cur 当前字符码点, sizePt 字号pt, mode 字符间距控制模式(doNotCompress/compressPunctuation/compressPunctuationAndJapaneseKana)
+// 返回: float64 挤压压缩量pt
+func cjkPunctCompressionWithMode(prev, cur rune, sizePt float64, mode string) float64 {
+	if sizePt <= 0 || prev < 0x2018 || cur < 0x2018 {
 		return 0
 	}
-	if isFullWidthCloseOrStopPunct(prev) && (isFullWidthCloseOrStopPunct(cur) || isFullWidthOpenPunct(cur)) {
+	pClose := isFullWidthCloseOrStopPunct(prev)
+	pOpen := !pClose && isFullWidthOpenPunct(prev)
+	pKana := !pClose && !pOpen && isJapaneseKanaRune(prev)
+	if !pClose && !pOpen && !pKana {
+		return 0
+	}
+	cClose := isFullWidthCloseOrStopPunct(cur)
+	cOpen := !cClose && isFullWidthOpenPunct(cur)
+	cKana := !cClose && !cOpen && isJapaneseKanaRune(cur)
+	if !cClose && !cOpen && !cKana {
+		return 0
+	}
+	m := strings.TrimSpace(mode)
+	if strings.EqualFold(m, "doNotCompress") {
+		return 0
+	}
+	if (pClose && (cClose || cOpen)) || (pOpen && cOpen) {
 		return 0.5 * sizePt
 	}
-	if isFullWidthOpenPunct(prev) && isFullWidthOpenPunct(cur) {
-		return 0.5 * sizePt
+	if strings.EqualFold(m, "compressPunctuationAndJapaneseKana") {
+		if pKana && cKana {
+			if isJapaneseSmallKanaRune(prev) || isJapaneseSmallKanaRune(cur) {
+				return 0.25 * sizePt
+			}
+			return 0.125 * sizePt
+		}
+		if (pKana && cOpen) || (pClose && cKana) {
+			return 0.25 * sizePt
+		}
 	}
 	return 0
 }
@@ -2987,6 +3043,76 @@ func resolveVerticalGlyphMetrics(face *basefont.Face, gid uint16, r rune, sizePt
 	return res
 }
 
+// buildOpenTypeGSUBFeatures 按OpenType脚本必选规则与Run级OpenTypeFeatures构造待执行GSUB特性标签列表
+// 入参: script OpenType脚本标签, ot Run级OpenType高级排版特性（可为nil）
+// 返回: []string 有序GSUB特性标签切片
+func buildOpenTypeGSUBFeatures(script string, ot *OpenTypeFeatures) []string {
+	var feats []string
+	defaultCalt := false
+	switch script {
+	case "arab":
+		feats = append(feats, "rlig")
+		defaultCalt = true
+	case "dev2", "deva":
+		feats = append(feats, "ccmp", "nukt", "akhn", "rphf", "half", "blwf", "abvf", "pstf", "cjct", "pres", "abvs", "blws", "psts")
+		defaultCalt = true
+	case "thai":
+		feats = append(feats, "ccmp")
+		defaultCalt = true
+	default:
+		feats = append(feats, "ccmp", "rlig")
+	}
+	enableCalt := defaultCalt
+	if ot != nil && ot.ContextualAlts != nil {
+		enableCalt = *ot.ContextualAlts
+	}
+	if enableCalt {
+		feats = append(feats, "calt")
+	}
+	if ot != nil {
+		lig := strings.ToLower(strings.TrimSpace(ot.Ligatures))
+		if lig == "all" {
+			feats = append(feats, "liga", "clig", "dlig", "hlig")
+		} else if lig != "" && lig != "none" {
+			if strings.Contains(lig, "standard") {
+				feats = append(feats, "liga")
+			}
+			if strings.Contains(lig, "contextual") {
+				feats = append(feats, "clig")
+			}
+			if strings.Contains(lig, "discretionary") {
+				feats = append(feats, "dlig")
+			}
+			if strings.Contains(lig, "historical") {
+				feats = append(feats, "hlig")
+			}
+		}
+		switch strings.ToLower(strings.TrimSpace(ot.NumForm)) {
+		case "lining":
+			feats = append(feats, "lnum")
+		case "oldstyle":
+			feats = append(feats, "onum")
+		}
+		switch strings.ToLower(strings.TrimSpace(ot.NumSpacing)) {
+		case "proportional":
+			feats = append(feats, "pnum")
+		case "tabular":
+			feats = append(feats, "tnum")
+		}
+		if ot.SmallCaps {
+			feats = append(feats, "smcp")
+		}
+		if mask := ot.StylisticSetMask; mask != 0 {
+			for i := 0; i < 20; i++ {
+				if mask&(1<<uint(i)) != 0 {
+					feats = append(feats, openTypeStylisticSetTags[i])
+				}
+			}
+		}
+	}
+	return feats
+}
+
 // cloneWithOptions 克隆当前内嵌字体表并应用新的FontOptions与诊断回调
 // 入参: opts 新的字体配置选项, warn 非致命诊断回调函数
 // 返回: *fontCatalog 派生后的字体目录实例
@@ -3549,24 +3675,17 @@ func (c *fontCatalog) storeRuneCache(key fontRuneKey, face *basefont.Face, gid u
 	c.mu.Unlock()
 }
 
-// measureRunes 将文本按连字、字偶距、组合附标定位与彩色Emoji提取为定位字形序列
-// 入参: family 字体族名, bold 是否粗体, italic 是否斜体, sizePt 字号pt, text 待整形文本
-// 返回: []positionedGlyph 定位字形切片, float64 文本总前进宽度pt
-func (c *fontCatalog) measureRunes(family string, bold, italic bool, sizePt float64, text string) ([]positionedGlyph, float64) {
-	return c.measureRunesWithWeight(family, 0, bold, italic, sizePt, text, false)
-}
-
-// measureRunesForDir 按指定逻辑方向执行脚本感知OpenType GSUB/GPOS塑形并在RTL模式下视觉反转
-// 入参: family 字体族名, bold 是否粗体, italic 是否斜体, sizePt 字号pt, text 待整形文本, rtl 是否按从右到左方向整形
-// 返回: []positionedGlyph 视觉定位字形切片, float64 文本总前进宽度pt
-func (c *fontCatalog) measureRunesForDir(family string, bold, italic bool, sizePt float64, text string, rtl bool) ([]positionedGlyph, float64) {
-	return c.measureRunesWithWeight(family, 0, bold, italic, sizePt, text, rtl)
-}
-
 // measureRunesWithWeight 按100..900精确字重、实际分段字体GSUB变长替换、完整GPOS定位与尾端合成斜体防裁切补偿完成文本塑形
 // 入参: family 字体族名, weight 显式100..900字重（0按bold与族名推断）, bold 是否粗体, italic 是否斜体, sizePt 字号pt, text 待整形文本, rtl 是否按从右到左方向整形
 // 返回: []positionedGlyph 视觉定位字形切片, float64 文本总排版宽度pt
 func (c *fontCatalog) measureRunesWithWeight(family string, weight int, bold, italic bool, sizePt float64, text string, rtl bool) ([]positionedGlyph, float64) {
+	return c.measureRunesWithOpenType(family, weight, bold, italic, sizePt, text, rtl, nil)
+}
+
+// measureRunesWithOpenType 按字重、脚本感知GSUB可选特性与kern阈值控制完成完整OpenType文本塑形
+// 入参: family 字体族名, weight 显式100..900字重（0按bold与族名推断）, bold 是否粗体, italic 是否斜体, sizePt 字号pt, text 待整形文本, rtl 是否按从右到左方向整形, ot Run级OpenType高级排版特性（可为nil）
+// 返回: []positionedGlyph 视觉定位字形切片, float64 文本总排版宽度pt
+func (c *fontCatalog) measureRunesWithOpenType(family string, weight int, bold, italic bool, sizePt float64, text string, rtl bool, ot *OpenTypeFeatures) ([]positionedGlyph, float64) {
 	if text == "" || sizePt <= 0 {
 		return nil, 0
 	}
@@ -3766,7 +3885,8 @@ func (c *fontCatalog) measureRunesWithWeight(family string, weight int, bold, it
 					}
 					gids2[k] = gid
 				}
-				step2 := f.ApplyGSUBFeaturesWithInfo("arab", gids2, "rlig", "calt", "liga")
+				arabFeats := buildOpenTypeGSUBFeatures("arab", ot)
+				step2 := f.ApplyGSUBFeaturesWithInfo("arab", gids2, arabFeats...)
 				emitMapped(f, seg, "arab", step2, func(idx int) (int, int) {
 					if idx < 0 || idx >= len(step1) {
 						return 0, 1
@@ -3793,18 +3913,9 @@ func (c *fontCatalog) measureRunesWithWeight(family string, weight int, bold, it
 					})
 				}
 			}
-		case segScript == "dev2" || segScript == "deva":
-			out := f.ApplyGSUBFeaturesWithInfo(segScript, gids, "ccmp", "nukt", "akhn", "rphf", "half", "blwf", "abvf", "pstf", "cjct", "pres", "abvs", "blws", "psts", "liga", "calt")
-			emitMapped(f, seg, segScript, out, func(idx int) (int, int) {
-				return idx, idx + 1
-			})
-		case segScript == "thai":
-			out := f.ApplyGSUBFeaturesWithInfo("thai", gids, "ccmp", "liga", "calt")
-			emitMapped(f, seg, "thai", out, func(idx int) (int, int) {
-				return idx, idx + 1
-			})
 		default:
-			out := f.ApplyGSUBFeaturesWithInfo(segScript, gids, "ccmp", "rlig", "liga", "calt")
+			feats := buildOpenTypeGSUBFeatures(segScript, ot)
+			out := f.ApplyGSUBFeaturesWithInfo(segScript, gids, feats...)
 			emitMapped(f, seg, segScript, out, func(idx int) (int, int) {
 				return idx, idx + 1
 			})
@@ -3866,7 +3977,8 @@ func (c *fontCatalog) measureRunesWithWeight(family string, weight int, bold, it
 			}
 			origAdvs[k] = advEM
 		}
-		posList := f.ApplyGPOS(segScript, gids, origAdvs, compIdxs)
+		enableKern := ot != nil && ot.KernThreshold > 0 && sizePt >= ot.KernThreshold
+		posList := f.ApplyGPOS(segScript, gids, origAdvs, compIdxs, enableKern)
 		for k, si := range seg {
 			gp := posList[k]
 			adv := (origAdvs[k] + gp.XAdvance) * scale

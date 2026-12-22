@@ -539,7 +539,7 @@ func docxFormatOrdinal(n int) string {
 	}
 }
 
-// docxNormalizeUnderlineStyle 将Word下划线线型值规范化为SceneText支持的UnderlineStyle标识
+// docxNormalizeUnderlineStyle 将Word下划线线型值规范化为全部17种标准UnderlineStyle枚举标识
 // 入参: raw 原始下划线线型属性值
 // 返回: string 规范化线型标识, bool 是否启用下划线
 func docxNormalizeUnderlineStyle(raw string) (string, bool) {
@@ -556,16 +556,32 @@ func docxNormalizeUnderlineStyle(raw string) (string, bool) {
 		return "double", true
 	case "thick":
 		return "thick", true
-	case "dotted", "dottedheavy":
+	case "dotted":
 		return "dotted", true
-	case "dash", "dashed", "dashedheavy", "dashlong", "dashlongheavy":
-		return "dashed", true
-	case "dotdash", "dashdotheavy":
+	case "dottedheavy":
+		return "dottedHeavy", true
+	case "dash", "dashed":
+		return "dash", true
+	case "dashedheavy":
+		return "dashedHeavy", true
+	case "dashlong":
+		return "dashLong", true
+	case "dashlongheavy":
+		return "dashLongHeavy", true
+	case "dotdash":
 		return "dotDash", true
-	case "dotdotdash", "dashdotdotheavy":
+	case "dashdotheavy":
+		return "dashDotHeavy", true
+	case "dotdotdash":
 		return "dotDotDash", true
-	case "wave", "wavyheavy", "wavydouble":
+	case "dashdotdotheavy":
+		return "dashDotDotHeavy", true
+	case "wave", "wavy":
 		return "wave", true
+	case "wavyheavy":
+		return "wavyHeavy", true
+	case "wavydouble":
+		return "wavyDouble", true
 	default:
 		return "single", true
 	}
@@ -5001,7 +5017,8 @@ func (e *docxLayoutEngine) layoutVerticalBlocks(blocks []WordBlock, width, heigh
 // 返回: gfxgo.Color 页面最终底色
 func (e *docxLayoutEngine) renderPageBackgroundAndBorders(pb *docxPageBuilder, pageNum int) gfxgo.Color {
 	bg := gfxgo.White
-	if e.doc.PageBackground != nil && e.doc.PageBackground.Kind == ScenePaintSolid {
+	showDocBg := e.doc == nil || e.doc.DisplayBackgroundShape == nil || *e.doc.DisplayBackgroundShape
+	if showDocBg && e.doc != nil && e.doc.PageBackground != nil && e.doc.PageBackground.Kind == ScenePaintSolid {
 		bg = e.doc.PageBackground.Color
 		if bg.A == 0 {
 			bg.A = 1
@@ -5011,7 +5028,7 @@ func (e *docxLayoutEngine) renderPageBackgroundAndBorders(pb *docxPageBuilder, p
 	if bSec == nil {
 		bSec = pb.sec
 	}
-	if bSec != nil && bSec.Background != nil {
+	if showDocBg && bSec != nil && bSec.Background != nil {
 		bg = *bSec.Background
 		if bg.A == 0 {
 			bg.A = 1
@@ -5020,7 +5037,7 @@ func (e *docxLayoutEngine) renderPageBackgroundAndBorders(pb *docxPageBuilder, p
 	if pb.isBlankPad {
 		return bg
 	}
-	if e.doc.PageBackground != nil && e.doc.PageBackground.Kind != ScenePaintNone && e.doc.PageBackground.Kind != ScenePaintSolid {
+	if showDocBg && e.doc != nil && e.doc.PageBackground != nil && e.doc.PageBackground.Kind != ScenePaintNone && e.doc.PageBackground.Kind != ScenePaintSolid {
 		el := SceneElement{
 			Kind: SceneElementPath,
 			Path: &ScenePath{

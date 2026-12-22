@@ -655,7 +655,7 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 		return abortClose(err)
 	}
 	docPart := "word/document.xml"
-	w.st.ow.addPart("word/styles.xml", docxCTStyles, docxBuildStylesXMLWithCustom(w.styles))
+	w.st.ow.addPart("word/styles.xml", docxCTStyles, docxBuildStylesXMLWithCustom(w.styles, nil))
 	w.st.addInternalRel(docPart, docxRelTypeStyles, "styles.xml")
 	settingsDoc := &WordDocument{Protection: w.protection, DefaultTabStop: docxDefaultTabStop}
 	w.st.ow.addPart("word/settings.xml", docxCTSettings, docxBuildSettingsXMLDoc(settingsDoc, w.evenOdd, w.gutterTop))

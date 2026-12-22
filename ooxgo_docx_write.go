@@ -158,7 +158,7 @@ func docxNormalizeSection(sec WordSection) WordSection {
 	if sec.PageHeight <= 0 {
 		sec.PageHeight = docxDefaultPageHeight
 	}
-	if sec.MarginTop <= 0 && sec.MarginBottom <= 0 {
+	if sec.MarginTop == 0 && sec.MarginBottom == 0 {
 		sec.MarginTop = docxDefaultMarginTop
 		sec.MarginBottom = docxDefaultMarginBot
 	}
@@ -995,13 +995,58 @@ func docxWriteW14TextProps(b *bytes.Buffer, fill *ScenePaint, stroke *SceneStrok
 	}
 }
 
-// docxWriteStylePPr 序列化样式定义中的<w:pPr>段落样式属性（含制表位、编号绑定、间距网格、边框与对齐）
-// 入参: b 目标字节缓冲区, p 段落样式模板指针
-func docxWriteStylePPr(b *bytes.Buffer, p *WordParagraph) {
+// docxWriteW14OpenType 将OpenType高级排版特性序列化为w14:*命名空间子元素
+// 入参: b 目标字节缓冲区, ot OpenType特性配置指针
+func docxWriteW14OpenType(b *bytes.Buffer, ot *OpenTypeFeatures) {
+	if ot == nil {
+		return
+	}
+	if ot.Ligatures != "" {
+		b.WriteString(`<w14:ligatures w14:val="`)
+		writeXMLEscaped(b, ot.Ligatures)
+		b.WriteString(`"/>`)
+	}
+	if ot.NumForm != "" {
+		b.WriteString(`<w14:numForm w14:val="`)
+		writeXMLEscaped(b, ot.NumForm)
+		b.WriteString(`"/>`)
+	}
+	if ot.NumSpacing != "" {
+		b.WriteString(`<w14:numSpacing w14:val="`)
+		writeXMLEscaped(b, ot.NumSpacing)
+		b.WriteString(`"/>`)
+	}
+	if ot.StylisticSetMask != 0 {
+		b.WriteString(`<w14:stylisticSets>`)
+		for i := 0; i < 20; i++ {
+			if (ot.StylisticSetMask & (1 << uint(i))) != 0 {
+				b.WriteString(`<w14:styleSet w14:id="`)
+				docxWriteInt(b, int64(i+1))
+				b.WriteString(`" w14:val="1"/>`)
+			}
+		}
+		b.WriteString(`</w14:stylisticSets>`)
+	}
+	if ot.ContextualAlts != nil {
+		if *ot.ContextualAlts {
+			b.WriteString(`<w14:cntxtAlts w14:val="1"/>`)
+		} else {
+			b.WriteString(`<w14:cntxtAlts w14:val="0"/>`)
+		}
+	}
+}
+
+// docxWritePPrBody 按ECMA-376 CT_PPr严格XSD顺序序列化段落属性主体子元素（供样式表与正文段落共用）
+// 入参: ppr 目标字节缓冲区, p 段落属性指针, includeStyleID 是否写出pStyle, numID 列表编号ID, ilvl 列表层级
+func docxWritePPrBody(ppr *bytes.Buffer, p *WordParagraph, includeStyleID bool, numID, ilvl int) {
 	if p == nil {
 		return
 	}
-	var ppr bytes.Buffer
+	if includeStyleID && p.StyleID != "" {
+		ppr.WriteString(`<w:pStyle w:val="`)
+		writeXMLEscaped(ppr, p.StyleID)
+		ppr.WriteString(`"/>`)
+	}
 	if p.KeepNext {
 		ppr.WriteString(`<w:keepNext/>`)
 	}
@@ -1011,6 +1056,86 @@ func docxWriteStylePPr(b *bytes.Buffer, p *WordParagraph) {
 	if p.PageBreakBefore {
 		ppr.WriteString(`<w:pageBreakBefore/>`)
 	}
+	if p.DropCap != nil {
+		ppr.WriteString(`<w:framePr w:dropCap="`)
+		ppr.WriteString(p.DropCap.Type)
+		ppr.WriteString(`" w:lines="`)
+		docxWriteInt(ppr, int64(max(p.DropCap.Lines, 1)))
+		ppr.WriteByte('"')
+		if p.DropCap.HSpace > 0 {
+			ppr.WriteString(` w:hSpace="`)
+			docxWriteInt(ppr, docxPtToTwips(p.DropCap.HSpace))
+			ppr.WriteByte('"')
+		}
+		ppr.WriteString(`/>`)
+	} else if p.Frame != nil {
+		fr := p.Frame
+		ppr.WriteString(`<w:framePr`)
+		if fr.Width > 0 {
+			ppr.WriteString(` w:w="`)
+			docxWriteInt(ppr, docxPtToTwips(fr.Width))
+			ppr.WriteByte('"')
+		}
+		if fr.Height > 0 {
+			ppr.WriteString(` w:h="`)
+			docxWriteInt(ppr, docxPtToTwips(fr.Height))
+			ppr.WriteByte('"')
+		}
+		if fr.HeightRule != "" {
+			ppr.WriteString(` w:hRule="`)
+			writeXMLEscaped(ppr, fr.HeightRule)
+			ppr.WriteByte('"')
+		}
+		if fr.HSpace > 0 {
+			ppr.WriteString(` w:hSpace="`)
+			docxWriteInt(ppr, docxPtToTwips(fr.HSpace))
+			ppr.WriteByte('"')
+		}
+		if fr.VSpace > 0 {
+			ppr.WriteString(` w:vSpace="`)
+			docxWriteInt(ppr, docxPtToTwips(fr.VSpace))
+			ppr.WriteByte('"')
+		}
+		if fr.Wrap != "" {
+			ppr.WriteString(` w:wrap="`)
+			writeXMLEscaped(ppr, fr.Wrap)
+			ppr.WriteByte('"')
+		}
+		if fr.HAnchor != "" {
+			ppr.WriteString(` w:hAnchor="`)
+			writeXMLEscaped(ppr, fr.HAnchor)
+			ppr.WriteByte('"')
+		}
+		if fr.VAnchor != "" {
+			ppr.WriteString(` w:vAnchor="`)
+			writeXMLEscaped(ppr, fr.VAnchor)
+			ppr.WriteByte('"')
+		}
+		if fr.HasX {
+			ppr.WriteString(` w:x="`)
+			docxWriteInt(ppr, docxPtToTwips(fr.X))
+			ppr.WriteByte('"')
+		}
+		if fr.AlignX != "" {
+			ppr.WriteString(` w:xAlign="`)
+			writeXMLEscaped(ppr, fr.AlignX)
+			ppr.WriteByte('"')
+		}
+		if fr.HasY {
+			ppr.WriteString(` w:y="`)
+			docxWriteInt(ppr, docxPtToTwips(fr.Y))
+			ppr.WriteByte('"')
+		}
+		if fr.AlignY != "" {
+			ppr.WriteString(` w:yAlign="`)
+			writeXMLEscaped(ppr, fr.AlignY)
+			ppr.WriteByte('"')
+		}
+		if fr.LockAnchor {
+			ppr.WriteString(` w:anchorLock="1"`)
+		}
+		ppr.WriteString(`/>`)
+	}
 	if p.WidowControl != nil {
 		if *p.WidowControl {
 			ppr.WriteString(`<w:widowControl/>`)
@@ -1018,12 +1143,15 @@ func docxWriteStylePPr(b *bytes.Buffer, p *WordParagraph) {
 			ppr.WriteString(`<w:widowControl w:val="0"/>`)
 		}
 	}
-	if p.ListID > 0 {
+	if numID > 0 {
 		ppr.WriteString(`<w:numPr><w:ilvl w:val="`)
-		docxWriteInt(&ppr, int64(max(0, min(p.ListLevel, 8))))
+		docxWriteInt(ppr, int64(max(0, min(ilvl, 8))))
 		ppr.WriteString(`"/><w:numId w:val="`)
-		docxWriteInt(&ppr, int64(p.ListID))
+		docxWriteInt(ppr, int64(numID))
 		ppr.WriteString(`"/></w:numPr>`)
+	}
+	if p.SuppressLineNumbers {
+		ppr.WriteString(`<w:suppressLineNumbers/>`)
 	}
 	hasAnyBdr := p.BorderBetween != nil
 	for i := 0; i < 4; i++ {
@@ -1034,16 +1162,16 @@ func docxWriteStylePPr(b *bytes.Buffer, p *WordParagraph) {
 	}
 	if hasAnyBdr {
 		ppr.WriteString(`<w:pBdr>`)
-		docxWriteBorderTagEx(&ppr, "top", p.Borders[0], p.BorderStyles[0], p.ExplicitBorders[0], p.BorderSpace[0])
-		docxWriteBorderTagEx(&ppr, "left", p.Borders[3], p.BorderStyles[3], p.ExplicitBorders[3], p.BorderSpace[3])
-		docxWriteBorderTagEx(&ppr, "bottom", p.Borders[2], p.BorderStyles[2], p.ExplicitBorders[2], p.BorderSpace[2])
-		docxWriteBorderTagEx(&ppr, "right", p.Borders[1], p.BorderStyles[1], p.ExplicitBorders[1], p.BorderSpace[1])
+		docxWriteBorderTagEx(ppr, "top", p.Borders[0], p.BorderStyles[0], p.ExplicitBorders[0], p.BorderSpace[0])
+		docxWriteBorderTagEx(ppr, "left", p.Borders[3], p.BorderStyles[3], p.ExplicitBorders[3], p.BorderSpace[3])
+		docxWriteBorderTagEx(ppr, "bottom", p.Borders[2], p.BorderStyles[2], p.ExplicitBorders[2], p.BorderSpace[2])
+		docxWriteBorderTagEx(ppr, "right", p.Borders[1], p.BorderStyles[1], p.ExplicitBorders[1], p.BorderSpace[1])
 		if p.BorderBetween != nil {
-			docxWriteBorderTagEx(&ppr, "between", p.BorderBetween, p.BorderBetweenStyle, false, p.BorderBetweenSpace)
+			docxWriteBorderTagEx(ppr, "between", p.BorderBetween, p.BorderBetweenStyle, false, p.BorderBetweenSpace)
 		}
 		ppr.WriteString(`</w:pBdr>`)
 	}
-	docxWriteWordShd(&ppr, p.Shading, p.ShadingPaint)
+	docxWriteWordShd(ppr, p.Shading, p.ShadingPaint)
 	if len(p.TabStops) > 0 {
 		ppr.WriteString(`<w:tabs>`)
 		for _, ts := range p.TabStops {
@@ -1060,17 +1188,13 @@ func docxWriteStylePPr(b *bytes.Buffer, p *WordParagraph) {
 				ppr.WriteByte('"')
 			}
 			ppr.WriteString(` w:pos="`)
-			docxWriteInt(&ppr, docxPtToTwips(ts.Pos))
+			docxWriteInt(ppr, docxPtToTwips(ts.Pos))
 			ppr.WriteString(`"/>`)
 		}
 		ppr.WriteString(`</w:tabs>`)
 	}
-	if p.SnapToGrid != nil {
-		if *p.SnapToGrid {
-			ppr.WriteString(`<w:snapToGrid w:val="1"/>`)
-		} else {
-			ppr.WriteString(`<w:snapToGrid w:val="0"/>`)
-		}
+	if p.SuppressAutoHyphens {
+		ppr.WriteString(`<w:suppressAutoHyphens/>`)
 	}
 	if p.Kinsoku != nil {
 		if *p.Kinsoku {
@@ -1079,11 +1203,25 @@ func docxWriteStylePPr(b *bytes.Buffer, p *WordParagraph) {
 			ppr.WriteString(`<w:kinsoku w:val="0"/>`)
 		}
 	}
+	if p.WordWrap != nil {
+		if *p.WordWrap {
+			ppr.WriteString(`<w:wordWrap w:val="1"/>`)
+		} else {
+			ppr.WriteString(`<w:wordWrap w:val="0"/>`)
+		}
+	}
 	if p.HangingPunct != nil {
 		if *p.HangingPunct {
 			ppr.WriteString(`<w:overflowPunct w:val="1"/>`)
 		} else {
 			ppr.WriteString(`<w:overflowPunct w:val="0"/>`)
+		}
+	}
+	if p.TopLinePunct != nil {
+		if *p.TopLinePunct {
+			ppr.WriteString(`<w:topLinePunct w:val="1"/>`)
+		} else {
+			ppr.WriteString(`<w:topLinePunct w:val="0"/>`)
 		}
 	}
 	if p.AutoSpaceDE != nil {
@@ -1103,71 +1241,123 @@ func docxWriteStylePPr(b *bytes.Buffer, p *WordParagraph) {
 	if p.RTL {
 		ppr.WriteString(`<w:bidi/>`)
 	}
-	if p.SpaceBefore > 0 || p.ExplicitSpaceBefore || p.SpaceAfter > 0 || p.ExplicitSpaceAfter || p.SpaceBeforeLines > 0 || p.SpaceAfterLines > 0 || p.LineSpacing > 0 || p.LineRule != "" {
+	if p.AdjustRightIndent != nil {
+		if *p.AdjustRightIndent {
+			ppr.WriteString(`<w:adjustRightInd w:val="1"/>`)
+		} else {
+			ppr.WriteString(`<w:adjustRightInd w:val="0"/>`)
+		}
+	}
+	if p.SnapToGrid != nil {
+		if *p.SnapToGrid {
+			ppr.WriteString(`<w:snapToGrid w:val="1"/>`)
+		} else {
+			ppr.WriteString(`<w:snapToGrid w:val="0"/>`)
+		}
+	}
+	if p.SpaceBefore > 0 || p.ExplicitSpaceBefore || p.SpaceAfter > 0 || p.ExplicitSpaceAfter || p.SpaceBeforeLines > 0 || p.SpaceAfterLines > 0 || p.BeforeAutoSpacing != nil || p.AfterAutoSpacing != nil || p.LineSpacing > 0 || p.LineRule != "" {
 		ppr.WriteString(`<w:spacing`)
 		if p.SpaceBefore > 0 || p.ExplicitSpaceBefore {
 			ppr.WriteString(` w:before="`)
-			docxWriteInt(&ppr, docxPtToTwips(p.SpaceBefore))
+			docxWriteInt(ppr, docxPtToTwips(p.SpaceBefore))
 			ppr.WriteByte('"')
 		}
 		if p.SpaceBeforeLines > 0 {
 			ppr.WriteString(` w:beforeLines="`)
-			docxWriteInt(&ppr, int64(math.Round(p.SpaceBeforeLines*100.0)))
+			docxWriteInt(ppr, int64(math.Round(p.SpaceBeforeLines*100.0)))
 			ppr.WriteByte('"')
+		}
+		if p.BeforeAutoSpacing != nil {
+			if *p.BeforeAutoSpacing {
+				ppr.WriteString(` w:beforeAutospacing="1"`)
+			} else {
+				ppr.WriteString(` w:beforeAutospacing="0"`)
+			}
 		}
 		if p.SpaceAfter > 0 || p.ExplicitSpaceAfter {
 			ppr.WriteString(` w:after="`)
-			docxWriteInt(&ppr, docxPtToTwips(p.SpaceAfter))
+			docxWriteInt(ppr, docxPtToTwips(p.SpaceAfter))
 			ppr.WriteByte('"')
 		}
 		if p.SpaceAfterLines > 0 {
 			ppr.WriteString(` w:afterLines="`)
-			docxWriteInt(&ppr, int64(math.Round(p.SpaceAfterLines*100.0)))
+			docxWriteInt(ppr, int64(math.Round(p.SpaceAfterLines*100.0)))
 			ppr.WriteByte('"')
+		}
+		if p.AfterAutoSpacing != nil {
+			if *p.AfterAutoSpacing {
+				ppr.WriteString(` w:afterAutospacing="1"`)
+			} else {
+				ppr.WriteString(` w:afterAutospacing="0"`)
+			}
 		}
 		if p.LineSpacing > 0 {
 			switch p.LineRule {
 			case "exact":
 				ppr.WriteString(` w:line="`)
-				docxWriteInt(&ppr, docxPtToTwips(p.LineSpacing))
+				docxWriteInt(ppr, docxPtToTwips(p.LineSpacing))
 				ppr.WriteString(`" w:lineRule="exact"`)
 			case "atLeast":
 				ppr.WriteString(` w:line="`)
-				docxWriteInt(&ppr, docxPtToTwips(p.LineSpacing))
+				docxWriteInt(ppr, docxPtToTwips(p.LineSpacing))
 				ppr.WriteString(`" w:lineRule="atLeast"`)
 			default:
 				ppr.WriteString(` w:line="`)
-				docxWriteInt(&ppr, int64(math.Round(p.LineSpacing*240.0)))
+				docxWriteInt(ppr, int64(math.Round(p.LineSpacing*240.0)))
 				ppr.WriteString(`" w:lineRule="auto"`)
 			}
 		}
 		ppr.WriteString(`/>`)
 	}
-	if p.IndentLeft != 0 || p.ExplicitIndentLeft || p.IndentRight != 0 || p.ExplicitIndentRight || p.FirstLine != 0 || p.ExplicitFirstLine {
+	if p.IndentLeft != 0 || p.ExplicitIndentLeft || p.IndentRight != 0 || p.ExplicitIndentRight || p.FirstLine != 0 || p.ExplicitFirstLine || p.LeftChars != 0 || p.RightChars != 0 || p.FirstLineChars != 0 || p.HangingChars != 0 {
 		ppr.WriteString(`<w:ind`)
 		if p.IndentLeft != 0 || p.ExplicitIndentLeft {
 			ppr.WriteString(` w:left="`)
-			docxWriteInt(&ppr, docxPtToTwips(p.IndentLeft))
+			docxWriteInt(ppr, docxPtToTwips(p.IndentLeft))
+			ppr.WriteByte('"')
+		}
+		if p.LeftChars != 0 {
+			ppr.WriteString(` w:leftChars="`)
+			docxWriteInt(ppr, int64(math.Round(p.LeftChars*100.0)))
 			ppr.WriteByte('"')
 		}
 		if p.IndentRight != 0 || p.ExplicitIndentRight {
 			ppr.WriteString(` w:right="`)
-			docxWriteInt(&ppr, docxPtToTwips(p.IndentRight))
+			docxWriteInt(ppr, docxPtToTwips(p.IndentRight))
 			ppr.WriteByte('"')
 		}
-		if p.FirstLine > 0 || (p.ExplicitFirstLine && p.FirstLine == 0) {
+		if p.RightChars != 0 {
+			ppr.WriteString(` w:rightChars="`)
+			docxWriteInt(ppr, int64(math.Round(p.RightChars*100.0)))
+			ppr.WriteByte('"')
+		}
+		if p.FirstLine > 0 || (p.ExplicitFirstLine && p.FirstLine == 0 && p.HangingChars == 0) {
 			ppr.WriteString(` w:firstLine="`)
-			docxWriteInt(&ppr, docxPtToTwips(p.FirstLine))
+			docxWriteInt(ppr, docxPtToTwips(p.FirstLine))
 			ppr.WriteByte('"')
 		} else if p.FirstLine < 0 {
 			ppr.WriteString(` w:hanging="`)
-			docxWriteInt(&ppr, docxPtToTwips(-p.FirstLine))
+			docxWriteInt(ppr, docxPtToTwips(-p.FirstLine))
+			ppr.WriteByte('"')
+		}
+		if p.HangingChars != 0 {
+			ppr.WriteString(` w:hangingChars="`)
+			docxWriteInt(ppr, int64(math.Round(p.HangingChars*100.0)))
+			ppr.WriteByte('"')
+		} else if p.FirstLineChars != 0 {
+			ppr.WriteString(` w:firstLineChars="`)
+			docxWriteInt(ppr, int64(math.Round(p.FirstLineChars*100.0)))
 			ppr.WriteByte('"')
 		}
 		ppr.WriteString(`/>`)
 	}
 	if p.ContextualSpacing {
 		ppr.WriteString(`<w:contextualSpacing/>`)
+	} else if p.ExplicitContextualSpacing {
+		ppr.WriteString(`<w:contextualSpacing w:val="0"/>`)
+	}
+	if p.MirrorIndents {
+		ppr.WriteString(`<w:mirrorIndents/>`)
 	}
 	if p.Align != "" && (p.Align != "left" || p.ExplicitAlign) {
 		jc := p.Align
@@ -1183,11 +1373,31 @@ func docxWriteStylePPr(b *bytes.Buffer, p *WordParagraph) {
 		ppr.WriteString(p.TextAlign)
 		ppr.WriteString(`"/>`)
 	}
-	if p.OutlineLevel >= 1 && p.OutlineLevel <= 9 {
-		ppr.WriteString(`<w:outlineLvl w:val="`)
-		docxWriteInt(&ppr, int64(p.OutlineLevel-1))
+	if p.TextBoxTightWrap != "" {
+		ppr.WriteString(`<w:textboxTightWrap w:val="`)
+		writeXMLEscaped(ppr, p.TextBoxTightWrap)
 		ppr.WriteString(`"/>`)
 	}
+	if p.OutlineLevel >= 1 && p.OutlineLevel <= 9 {
+		ppr.WriteString(`<w:outlineLvl w:val="`)
+		docxWriteInt(ppr, int64(p.OutlineLevel-1))
+		ppr.WriteString(`"/>`)
+	} else if p.ExplicitOutlineLevel {
+		ppr.WriteString(`<w:outlineLvl w:val="9"/>`)
+	}
+	if p.Collapsed {
+		ppr.WriteString(`<w14:collapsed/>`)
+	}
+}
+
+// docxWriteStylePPr 序列化样式定义中的<w:pPr>段落样式属性（严格遵循ECMA-376顺序）
+// 入参: b 目标字节缓冲区, p 段落样式模板指针
+func docxWriteStylePPr(b *bytes.Buffer, p *WordParagraph) {
+	if p == nil {
+		return
+	}
+	var ppr bytes.Buffer
+	docxWritePPrBody(&ppr, p, false, p.ListID, p.ListLevel)
 	if ppr.Len() > 0 {
 		b.WriteString(`<w:pPr>`)
 		b.Write(ppr.Bytes())
@@ -1489,7 +1699,25 @@ func docxMergeStylesXML(orig []byte, custom []WordStyleDef, modified map[string]
 	return out.Bytes()
 }
 
-// docxMergeSettingsXML 在PreserveOriginal模式下将文档保护、修订、域更新、页边距与主题语言/注释配置增量合并回原包settings.xml
+// docxDocumentHasPageBackground 判断文档或任意节是否设置了页面背景
+// 入参: d 文档对象指针
+// 返回: bool 是否存在页面背景
+func docxDocumentHasPageBackground(d *WordDocument) bool {
+	if d == nil {
+		return false
+	}
+	if d.PageBackground != nil {
+		return true
+	}
+	for _, sec := range d.Sections {
+		if sec != nil && sec.Background != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// docxMergeSettingsXML 在PreserveOriginal模式下将文档保护、修订、域更新、页边距、中文版式、断字、背景显示与主题语言/注释配置增量合并回原包settings.xml
 // 入参: orig 原包word/settings.xml字节, d 文档对象, evenOdd 是否启用奇偶页不同页眉页脚, gutterTop 装订线是否置于页顶
 // 返回: []byte 增量合并后的settings.xml字节
 func docxMergeSettingsXML(orig []byte, d *WordDocument, evenOdd, gutterTop bool) []byte {
@@ -1506,15 +1734,40 @@ func docxMergeSettingsXML(orig []byte, d *WordDocument, evenOdd, gutterTop bool)
 		"updateFields":       true,
 		"defaultTabStop":     true,
 	}
-	hasThemeLang := d != nil && (d.ThemeFontLang != "" || d.ThemeFontLangEastAsia != "" || d.ThemeFontLangBidi != "")
-	if hasThemeLang {
-		replaceTags["themeFontLang"] = true
-	}
-	if d != nil && d.FootnoteProperties != nil {
-		replaceTags["footnotePr"] = true
-	}
-	if d != nil && d.EndnoteProperties != nil {
-		replaceTags["endnotePr"] = true
+	if d != nil {
+		if d.DisplayBackgroundShape != nil || docxDocumentHasPageBackground(d) {
+			replaceTags["displayBackgroundShape"] = true
+		}
+		if d.AutoHyphenation {
+			replaceTags["autoHyphenation"] = true
+		}
+		if d.HyphenationZone > 0 {
+			replaceTags["hyphenationZone"] = true
+		}
+		if d.ConsecutiveHyphenLimit > 0 {
+			replaceTags["consecutiveHyphenLimit"] = true
+		}
+		if d.DoNotHyphenateCaps {
+			replaceTags["doNotHyphenateCaps"] = true
+		}
+		if d.CharacterSpacingControl != "" {
+			replaceTags["characterSpacingControl"] = true
+		}
+		if d.NoLineBreaksBefore != "" {
+			replaceTags["noLineBreaksBefore"] = true
+		}
+		if d.NoLineBreaksAfter != "" {
+			replaceTags["noLineBreaksAfter"] = true
+		}
+		if d.ThemeFontLang != "" || d.ThemeFontLangEastAsia != "" || d.ThemeFontLangBidi != "" {
+			replaceTags["themeFontLang"] = true
+		}
+		if d.FootnoteProperties != nil {
+			replaceTags["footnotePr"] = true
+		}
+		if d.EndnoteProperties != nil {
+			replaceTags["endnotePr"] = true
+		}
 	}
 	type byteSpan struct {
 		start int
@@ -1625,6 +1878,15 @@ func docxWriteSettingsBodyNodes(b *bytes.Buffer, d *WordDocument, evenOdd, gutte
 	if d != nil && d.UpdateFields {
 		b.WriteString(`<w:updateFields w:val="true"/>`)
 	}
+	if d != nil && d.DisplayBackgroundShape != nil {
+		if *d.DisplayBackgroundShape {
+			b.WriteString(`<w:displayBackgroundShape/>`)
+		} else {
+			b.WriteString(`<w:displayBackgroundShape w:val="0"/>`)
+		}
+	} else if docxDocumentHasPageBackground(d) {
+		b.WriteString(`<w:displayBackgroundShape/>`)
+	}
 	ts := docxDefaultTabStop
 	if d != nil && d.DefaultTabStop > 0 {
 		ts = d.DefaultTabStop
@@ -1632,6 +1894,37 @@ func docxWriteSettingsBodyNodes(b *bytes.Buffer, d *WordDocument, evenOdd, gutte
 	b.WriteString(`<w:defaultTabStop w:val="`)
 	docxWriteInt(b, docxPtToTwips(ts))
 	b.WriteString(`"/>`)
+	if d != nil && d.AutoHyphenation {
+		b.WriteString(`<w:autoHyphenation/>`)
+	}
+	if d != nil && d.ConsecutiveHyphenLimit > 0 {
+		b.WriteString(`<w:consecutiveHyphenLimit w:val="`)
+		docxWriteInt(b, int64(d.ConsecutiveHyphenLimit))
+		b.WriteString(`"/>`)
+	}
+	if d != nil && d.HyphenationZone > 0 {
+		b.WriteString(`<w:hyphenationZone w:val="`)
+		docxWriteInt(b, docxPtToTwips(d.HyphenationZone))
+		b.WriteString(`"/>`)
+	}
+	if d != nil && d.DoNotHyphenateCaps {
+		b.WriteString(`<w:doNotHyphenateCaps/>`)
+	}
+	if d != nil && d.CharacterSpacingControl != "" {
+		b.WriteString(`<w:characterSpacingControl w:val="`)
+		writeXMLEscaped(b, d.CharacterSpacingControl)
+		b.WriteString(`"/>`)
+	}
+	if d != nil && d.NoLineBreaksAfter != "" {
+		b.WriteString(`<w:noLineBreaksAfter w:val="`)
+		writeXMLEscaped(b, d.NoLineBreaksAfter)
+		b.WriteString(`"/>`)
+	}
+	if d != nil && d.NoLineBreaksBefore != "" {
+		b.WriteString(`<w:noLineBreaksBefore w:val="`)
+		writeXMLEscaped(b, d.NoLineBreaksBefore)
+		b.WriteString(`"/>`)
+	}
 	if d != nil && d.FootnoteProperties != nil {
 		docxWriteNotePropsXML(b, "footnotePr", d.FootnoteProperties)
 	}
@@ -1658,14 +1951,27 @@ func docxWriteSettingsBodyNodes(b *bytes.Buffer, d *WordDocument, evenOdd, gutte
 		b.WriteString(`/>`)
 	}
 	if writeCompat {
-		b.WriteString(`<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>`)
+		b.WriteString(`<w:compat>`)
+		if d != nil && d.dontUseHTMLAutoSpacing {
+			b.WriteString(`<w:dontUseHTMLParagraphAutoSpacing/>`)
+		}
+		if d != nil && d.doNotExpandShiftReturn {
+			b.WriteString(`<w:doNotExpandShiftReturn/>`)
+		}
+		compatMode := 15
+		if d != nil && d.compatibilityMode > 0 {
+			compatMode = d.compatibilityMode
+		}
+		b.WriteString(`<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="`)
+		docxWriteInt(b, int64(compatMode))
+		b.WriteString(`"/></w:compat>`)
 	}
 }
 
-// docxBuildStylesXMLWithCustom 生成含内置样式与全部自定义WordStyleDef的word/styles.xml消除StyleID悬空引用
-// 入参: custom 自定义样式定义切片
+// docxBuildStylesXMLWithCustom 生成含docDefaults、内置样式与全部自定义WordStyleDef的word/styles.xml消除StyleID悬空引用
+// 入参: custom 自定义样式定义切片, defaults 可选文档默认段落与字符属性指针
 // 返回: []byte 样式表XML字节切片
-func docxBuildStylesXMLWithCustom(custom []WordStyleDef) []byte {
+func docxBuildStylesXMLWithCustom(custom []WordStyleDef, defaults *WordDocDefaults) []byte {
 	customByID := make(map[string]WordStyleDef, len(custom))
 	for _, c := range custom {
 		if c.ID != "" {
@@ -1680,10 +1986,19 @@ func docxBuildStylesXMLWithCustom(custom []WordStyleDef) []byte {
 	b.WriteString(`" xmlns:w14="`)
 	b.WriteString(docxNSW14)
 	b.WriteString(`">`)
-	b.WriteString(`<w:docDefaults><w:rPrDefault><w:rPr>`)
-	b.WriteString(`<w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="等线" w:cs="Calibri"/>`)
-	b.WriteString(`<w:sz w:val="21"/><w:szCs w:val="21"/>`)
-	b.WriteString(`</w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults>`)
+	b.WriteString(`<w:docDefaults><w:rPrDefault>`)
+	if defaults != nil && defaults.Run != nil {
+		docxWriteRPr(&b, *defaults.Run)
+	} else {
+		b.WriteString(`<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="等线" w:cs="Calibri"/><w:sz w:val="21"/><w:szCs w:val="21"/></w:rPr>`)
+	}
+	b.WriteString(`</w:rPrDefault><w:pPrDefault>`)
+	if defaults != nil && defaults.Paragraph != nil {
+		docxWriteStylePPr(&b, defaults.Paragraph)
+	} else {
+		b.WriteString(`<w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>`)
+	}
+	b.WriteString(`</w:pPrDefault></w:docDefaults>`)
 	if _, ov := customByID["Normal"]; !ov {
 		b.WriteString(`<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style>`)
 		emitted["Normal"] = true
@@ -2084,6 +2399,8 @@ func docxWriteRPr(b *bytes.Buffer, r WordRun) {
 	}
 	if r.DoubleStrike {
 		inner.WriteString(`<w:dstrike/>`)
+	} else if r.ExplicitDoubleStrike {
+		inner.WriteString(`<w:dstrike w:val="0"/>`)
 	}
 	if r.Outline {
 		inner.WriteString(`<w:outline/>`)
@@ -2091,10 +2408,32 @@ func docxWriteRPr(b *bytes.Buffer, r WordRun) {
 	if r.Shadow {
 		inner.WriteString(`<w:shadow/>`)
 	}
+	if r.Emboss {
+		inner.WriteString(`<w:emboss/>`)
+	} else if r.ExplicitEmboss {
+		inner.WriteString(`<w:emboss w:val="0"/>`)
+	}
+	if r.Imprint {
+		inner.WriteString(`<w:imprint/>`)
+	} else if r.ExplicitImprint {
+		inner.WriteString(`<w:imprint w:val="0"/>`)
+	}
+	if r.SnapToGrid != nil {
+		if *r.SnapToGrid {
+			inner.WriteString(`<w:snapToGrid w:val="1"/>`)
+		} else {
+			inner.WriteString(`<w:snapToGrid w:val="0"/>`)
+		}
+	}
 	if r.Hidden {
 		inner.WriteString(`<w:vanish/>`)
 	} else if r.ExplicitHidden {
 		inner.WriteString(`<w:vanish w:val="0"/>`)
+	}
+	if r.WebHidden {
+		inner.WriteString(`<w:webHidden/>`)
+	} else if r.ExplicitWebHidden {
+		inner.WriteString(`<w:webHidden w:val="0"/>`)
 	}
 	if r.ColorAuto {
 		inner.WriteString(`<w:color w:val="auto"/>`)
@@ -2111,6 +2450,11 @@ func docxWriteRPr(b *bytes.Buffer, r WordRun) {
 	if r.CharScaleX > 0 && math.Abs(r.CharScaleX-1.0) > 0.005 {
 		inner.WriteString(`<w:w w:val="`)
 		docxWriteInt(&inner, int64(math.Round(r.CharScaleX*100.0)))
+		inner.WriteString(`"/>`)
+	}
+	if r.Kern > 0 {
+		inner.WriteString(`<w:kern w:val="`)
+		docxWriteInt(&inner, docxPtToHalfPt(r.Kern))
 		inner.WriteString(`"/>`)
 	}
 	if r.Position != 0 {
@@ -2132,12 +2476,9 @@ func docxWriteRPr(b *bytes.Buffer, r WordRun) {
 		inner.WriteString(`"/>`)
 	}
 	if r.Underline || (r.UnderlineStyle != "" && r.UnderlineStyle != "none") {
-		uVal := r.UnderlineStyle
+		uVal, _ := docxNormalizeUnderlineStyle(r.UnderlineStyle)
 		if uVal == "" {
 			uVal = "single"
-		}
-		if uVal == "dashed" {
-			uVal = "dash"
 		}
 		inner.WriteString(`<w:u w:val="`)
 		inner.WriteString(uVal)
@@ -2155,6 +2496,17 @@ func docxWriteRPr(b *bytes.Buffer, r WordRun) {
 		docxWriteBorderTagEx(&inner, "bdr", r.Border, "", false, 0)
 	}
 	docxWriteWordShd(&inner, r.Shading, r.ShadingPaint)
+	if r.FitText > 0 {
+		inner.WriteString(`<w:fitText w:val="`)
+		docxWriteInt(&inner, docxPtToTwips(r.FitText))
+		inner.WriteByte('"')
+		if r.FitTextID != 0 {
+			inner.WriteString(` w:id="`)
+			docxWriteInt(&inner, int64(r.FitTextID))
+			inner.WriteByte('"')
+		}
+		inner.WriteString(`/>`)
+	}
 	if r.Superscript {
 		inner.WriteString(`<w:vertAlign w:val="superscript"/>`)
 	} else if r.Subscript {
@@ -2163,9 +2515,9 @@ func docxWriteRPr(b *bytes.Buffer, r WordRun) {
 	if r.RTL {
 		inner.WriteString(`<w:rtl/>`)
 	}
-	if r.EmphasisMark != "" && r.EmphasisMark != "none" {
+	if emVal := docxNormalizeEmphasisMark(r.EmphasisMark); emVal != "" {
 		inner.WriteString(`<w:em w:val="`)
-		inner.WriteString(r.EmphasisMark)
+		inner.WriteString(emVal)
 		inner.WriteString(`"/>`)
 	}
 	if r.Lang != "" {
@@ -2205,6 +2557,7 @@ func docxWriteRPr(b *bytes.Buffer, r WordRun) {
 		inner.WriteString(`/>`)
 	}
 	docxWriteW14TextProps(&inner, r.Fill, r.Stroke, r.Effects)
+	docxWriteW14OpenType(&inner, r.OpenType)
 	if inner.Len() > 0 {
 		b.WriteString(`<w:rPr>`)
 		b.Write(inner.Bytes())
@@ -2900,13 +3253,15 @@ func (d *WordDocument) SetFooter(text string) {
 	}
 }
 
-// SetWatermark 在当前节页眉背景层设置居中斜向半透明文字水印
+// SetWatermark 在文档所有节及首页/偶数页页眉背景层设置标准Word VML斜向半透明文字水印
 // 入参: text 水印文字, color 水印颜色，Alpha为0时使用浅灰默认色, fontSize 水印字号，单位pt，非正数默认54
 func (d *WordDocument) SetWatermark(text string, color gfxgo.Color, fontSize float64) {
 	if d == nil || text == "" {
 		return
 	}
-	sec := d.docxEnsureLastSection()
+	if len(d.Sections) == 0 {
+		d.docxEnsureLastSection()
+	}
 	if fontSize <= 0 {
 		fontSize = 54.0
 	}
@@ -2915,42 +3270,69 @@ func (d *WordDocument) SetWatermark(text string, color gfxgo.Color, fontSize flo
 	}
 	w := math.Max(float64(len([]rune(text)))*fontSize*1.1, 240.0)
 	h := fontSize * 1.6
-	wmShape := &WordShape{
-		PresetGeom: "rect",
-		Width:      w,
-		Height:     h,
-		Inline:     false,
-		Rotation:   -45,
-		BehindDoc:  true,
-		Wrap:       "none",
-		TextVAlign: "ctr",
-		Anchor: &WordAnchor{
-			RelFromH:     "page",
-			RelFromV:     "page",
-			AlignH:       "center",
-			AlignV:       "center",
-			BehindDoc:    true,
-			LayoutInCell: true,
-			AllowOverlap: true,
-		},
-		Blocks: []WordBlock{
-			{
-				Kind: "paragraph",
-				Paragraph: &WordParagraph{
-					Align: "center",
-					Runs:  []WordRun{{Text: text, FontSize: fontSize, Color: color}},
-				},
-			},
-		},
+	hexClr := formatHexRGB(color)
+	opVal := clamp01(float64(color.A))
+	var vmlBuf bytes.Buffer
+	vmlBuf.WriteString(`<w:pict><v:shapetype id="_x0000_t136" coordsize="21600,21600" o:spt="136" adj="10800" path="m@7,l@8,m@5,21600l@6,21600e"><v:formulas><v:f eqn="sum #0 0 10800"/><v:f eqn="prod #0 2 1"/><v:f eqn="sum 21600 0 @1"/><v:f eqn="sum 0 0 @2"/><v:f eqn="sum 21600 0 @3"/><v:f eqn="if @0 @3 0"/><v:f eqn="if @0 21600 @1"/><v:f eqn="if @0 0 @2"/><v:f eqn="if @0 @4 21600"/><v:f eqn="mid @5 @6"/><v:f eqn="mid @8 @5"/><v:f eqn="mid @7 @8"/><v:f eqn="mid @6 @7"/><v:f eqn="sum @6 0 @5"/></v:formulas><v:path textpathok="t" o:connecttype="custom" o:connectlocs="@9,0;@10,10800;@11,21600;@12,10800" o:connectangles="270,180,90,0"/><v:textpath on="t" fitshape="t"/><v:handles><v:h position="#0,bottomRight" xrange="6629,14971"/></v:handles></v:shapetype><v:shape id="PowerPlusWaterMarkObject1" o:spid="_x0000_s2049" type="#_x0000_t136" style="position:absolute;margin-left:0;margin-top:0;width:`)
+	vmlBuf.WriteString(strconv.FormatFloat(w, 'f', 1, 64))
+	vmlBuf.WriteString(`pt;height:`)
+	vmlBuf.WriteString(strconv.FormatFloat(h, 'f', 1, 64))
+	vmlBuf.WriteString(`pt;rotation:315;z-index:-251657216;mso-position-horizontal:center;mso-position-horizontal-relative:margin;mso-position-vertical:center;mso-position-vertical-relative:margin" o:allowincell="f" fillcolor="#`)
+	vmlBuf.WriteString(hexClr)
+	vmlBuf.WriteString(`" stroked="f"><v:fill opacity="`)
+	vmlBuf.WriteString(strconv.FormatFloat(opVal, 'f', 3, 64))
+	vmlBuf.WriteString(`"/><v:textpath style="font-family:&quot;Calibri&quot;;font-size:`)
+	vmlBuf.WriteString(strconv.FormatFloat(fontSize, 'f', 1, 64))
+	vmlBuf.WriteString(`pt" string="`)
+	writeXMLEscaped(&vmlBuf, text)
+	vmlBuf.WriteString(`"/></v:shape></w:pict>`)
+	rawXML := vmlBuf.Bytes()
+	sc := newXMLScanner(rawXML)
+	var parsedShapes []vmlShape
+	for sc.next() {
+		if sc.kind == xmlStart && sc.isLocal("pict") {
+			parsedShapes = parseVMLSubtree(sc, "pict")
+			break
+		}
 	}
-	wmBlock := WordBlock{
-		Kind:      "paragraph",
-		Paragraph: &WordParagraph{Runs: []WordRun{{Shape: wmShape}}},
+	makeWMBlock := func() WordBlock {
+		vml := &WordVML{
+			RawXML:    bytes.Clone(rawXML),
+			Inline:    false,
+			Width:     w,
+			Height:    h,
+			BehindDoc: true,
+			shapes:    append([]vmlShape(nil), parsedShapes...),
+		}
+		return WordBlock{
+			Kind:      "paragraph",
+			Paragraph: &WordParagraph{Runs: []WordRun{{VML: vml}}},
+		}
 	}
-	if sec.Header == nil {
-		sec.Header = &WordHeaderFooter{Blocks: []WordBlock{wmBlock}}
-	} else {
-		sec.Header.Blocks = append([]WordBlock{wmBlock}, sec.Header.Blocks...)
+	seen := make(map[*WordHeaderFooter]bool)
+	attach := func(slot **WordHeaderFooter) {
+		if *slot == nil {
+			*slot = &WordHeaderFooter{Blocks: []WordBlock{makeWMBlock()}}
+			seen[*slot] = true
+			return
+		}
+		if seen[*slot] {
+			return
+		}
+		seen[*slot] = true
+		(*slot).Blocks = append([]WordBlock{makeWMBlock()}, (*slot).Blocks...)
+	}
+	for _, sec := range d.Sections {
+		if sec == nil {
+			continue
+		}
+		attach(&sec.Header)
+		if sec.DifferentFirst || sec.FirstHeader != nil {
+			attach(&sec.FirstHeader)
+		}
+		if sec.DifferentOddEven || sec.EvenHeader != nil {
+			attach(&sec.EvenHeader)
+		}
 	}
 }
 
@@ -3948,7 +4330,7 @@ func (s *docxWriterState) buildPackageWithPart(d *WordDocument, docPart, mainCT 
 		}
 	}
 	if len(stylesBytes) == 0 {
-		stylesBytes = docxBuildStylesXMLWithCustom(d.Styles)
+		stylesBytes = docxBuildStylesXMLWithCustom(d.Styles, d.DocDefaults)
 	}
 	s.ow.addPart("word/styles.xml", docxCTStyles, stylesBytes)
 	s.addInternalRel(docPart, docxRelTypeStyles, "styles.xml")
@@ -4171,6 +4553,31 @@ func (s *docxWriterState) buildSectPrXMLWithPrev(docPart string, sec WordSection
 		docxWriteBorderTagEx(&b, "right", pgb.Borders[1], pgb.Styles[1], false, pgb.Space[1])
 		b.WriteString(`</w:pgBorders>`)
 	}
+	if sec.LineNumbers != nil {
+		ln := sec.LineNumbers
+		b.WriteString(`<w:lnNumType`)
+		if ln.CountBy > 0 {
+			b.WriteString(` w:countBy="`)
+			docxWriteInt(&b, int64(ln.CountBy))
+			b.WriteByte('"')
+		}
+		if ln.Start > 0 {
+			b.WriteString(` w:start="`)
+			docxWriteInt(&b, int64(ln.Start))
+			b.WriteByte('"')
+		}
+		if ln.Distance > 0 {
+			b.WriteString(` w:distance="`)
+			docxWriteInt(&b, docxPtToTwips(ln.Distance))
+			b.WriteByte('"')
+		}
+		if ln.Restart != "" {
+			b.WriteString(` w:restart="`)
+			writeXMLEscaped(&b, ln.Restart)
+			b.WriteByte('"')
+		}
+		b.WriteString(`/>`)
+	}
 	if sec.HasPageNumStart || sec.PageNumFormat != "" {
 		b.WriteString(`<w:pgNumType`)
 		if sec.PageNumFormat != "" {
@@ -4218,9 +4625,6 @@ func (s *docxWriterState) buildSectPrXMLWithPrev(docPart string, sec WordSection
 			b.WriteString(`/>`)
 		}
 	}
-	if sec.RTL {
-		b.WriteString(`<w:bidi/>`)
-	}
 	if sec.VerticalAlign != "" {
 		b.WriteString(`<w:vAlign w:val="`)
 		b.WriteString(sec.VerticalAlign)
@@ -4233,6 +4637,9 @@ func (s *docxWriterState) buildSectPrXMLWithPrev(docPart string, sec WordSection
 		b.WriteString(`<w:textDirection w:val="`)
 		b.WriteString(sec.TextDirection)
 		b.WriteString(`"/>`)
+	}
+	if sec.RTL {
+		b.WriteString(`<w:bidi/>`)
 	}
 	if sec.DocGrid != nil && (sec.DocGrid.LinePitch > 0 || sec.DocGrid.Type != "") {
 		b.WriteString(`<w:docGrid`)
@@ -4417,212 +4824,11 @@ func (s *docxWriterState) writeParagraphWithParaID(b *bytes.Buffer, part string,
 		b.WriteString(`<w:p>`)
 	}
 	var ppr bytes.Buffer
-	if p.StyleID != "" {
-		ppr.WriteString(`<w:pStyle w:val="`)
-		writeXMLEscaped(&ppr, p.StyleID)
-		ppr.WriteString(`"/>`)
-	}
-	if p.KeepNext {
-		ppr.WriteString(`<w:keepNext/>`)
-	}
-	if p.KeepLines {
-		ppr.WriteString(`<w:keepLines/>`)
-	}
-	if p.PageBreakBefore {
-		ppr.WriteString(`<w:pageBreakBefore/>`)
-	}
-	if p.DropCap != nil {
-		ppr.WriteString(`<w:framePr w:dropCap="`)
-		ppr.WriteString(p.DropCap.Type)
-		ppr.WriteString(`" w:lines="`)
-		docxWriteInt(&ppr, int64(max(p.DropCap.Lines, 1)))
-		ppr.WriteByte('"')
-		if p.DropCap.HSpace > 0 {
-			ppr.WriteString(` w:hSpace="`)
-			docxWriteInt(&ppr, docxPtToTwips(p.DropCap.HSpace))
-			ppr.WriteByte('"')
-		}
-		ppr.WriteString(`/>`)
-	}
-	if p.WidowControl != nil {
-		if *p.WidowControl {
-			ppr.WriteString(`<w:widowControl/>`)
-		} else {
-			ppr.WriteString(`<w:widowControl w:val="0"/>`)
-		}
-	}
+	numID, ilvl := 0, 0
 	if p.ListID > 0 || p.ListLabel != "" {
-		if numID, ilvl := s.registerListLabel(p); numID > 0 {
-			ppr.WriteString(`<w:numPr><w:ilvl w:val="`)
-			docxWriteInt(&ppr, int64(ilvl))
-			ppr.WriteString(`"/><w:numId w:val="`)
-			docxWriteInt(&ppr, int64(numID))
-			ppr.WriteString(`"/></w:numPr>`)
-		}
+		numID, ilvl = s.registerListLabel(p)
 	}
-	hasAnyBdr := p.BorderBetween != nil
-	for i := 0; i < 4; i++ {
-		if p.Borders[i] != nil || p.ExplicitBorders[i] {
-			hasAnyBdr = true
-			break
-		}
-	}
-	if hasAnyBdr {
-		ppr.WriteString(`<w:pBdr>`)
-		docxWriteBorderTagEx(&ppr, "top", p.Borders[0], p.BorderStyles[0], p.ExplicitBorders[0], p.BorderSpace[0])
-		docxWriteBorderTagEx(&ppr, "left", p.Borders[3], p.BorderStyles[3], p.ExplicitBorders[3], p.BorderSpace[3])
-		docxWriteBorderTagEx(&ppr, "bottom", p.Borders[2], p.BorderStyles[2], p.ExplicitBorders[2], p.BorderSpace[2])
-		docxWriteBorderTagEx(&ppr, "right", p.Borders[1], p.BorderStyles[1], p.ExplicitBorders[1], p.BorderSpace[1])
-		if p.BorderBetween != nil {
-			docxWriteBorderTagEx(&ppr, "between", p.BorderBetween, p.BorderBetweenStyle, false, p.BorderBetweenSpace)
-		}
-		ppr.WriteString(`</w:pBdr>`)
-	}
-	docxWriteWordShd(&ppr, p.Shading, p.ShadingPaint)
-	if len(p.TabStops) > 0 {
-		ppr.WriteString(`<w:tabs>`)
-		for _, ts := range p.TabStops {
-			al := ts.Align
-			if al == "" {
-				al = "left"
-			}
-			ppr.WriteString(`<w:tab w:val="`)
-			ppr.WriteString(al)
-			ppr.WriteByte('"')
-			if ts.Leader != "" && ts.Leader != "none" {
-				ppr.WriteString(` w:leader="`)
-				ppr.WriteString(ts.Leader)
-				ppr.WriteByte('"')
-			}
-			ppr.WriteString(` w:pos="`)
-			docxWriteInt(&ppr, docxPtToTwips(ts.Pos))
-			ppr.WriteString(`"/>`)
-		}
-		ppr.WriteString(`</w:tabs>`)
-	}
-	if p.SnapToGrid != nil {
-		if *p.SnapToGrid {
-			ppr.WriteString(`<w:snapToGrid w:val="1"/>`)
-		} else {
-			ppr.WriteString(`<w:snapToGrid w:val="0"/>`)
-		}
-	}
-	if p.Kinsoku != nil {
-		if *p.Kinsoku {
-			ppr.WriteString(`<w:kinsoku w:val="1"/>`)
-		} else {
-			ppr.WriteString(`<w:kinsoku w:val="0"/>`)
-		}
-	}
-	if p.HangingPunct != nil {
-		if *p.HangingPunct {
-			ppr.WriteString(`<w:overflowPunct w:val="1"/>`)
-		} else {
-			ppr.WriteString(`<w:overflowPunct w:val="0"/>`)
-		}
-	}
-	if p.AutoSpaceDE != nil {
-		if *p.AutoSpaceDE {
-			ppr.WriteString(`<w:autoSpaceDE w:val="1"/>`)
-		} else {
-			ppr.WriteString(`<w:autoSpaceDE w:val="0"/>`)
-		}
-	}
-	if p.AutoSpaceDN != nil {
-		if *p.AutoSpaceDN {
-			ppr.WriteString(`<w:autoSpaceDN w:val="1"/>`)
-		} else {
-			ppr.WriteString(`<w:autoSpaceDN w:val="0"/>`)
-		}
-	}
-	if p.RTL {
-		ppr.WriteString(`<w:bidi/>`)
-	}
-	if p.SpaceBefore > 0 || p.ExplicitSpaceBefore || p.SpaceAfter > 0 || p.ExplicitSpaceAfter || p.SpaceBeforeLines > 0 || p.SpaceAfterLines > 0 || p.LineSpacing > 0 || p.LineRule != "" {
-		ppr.WriteString(`<w:spacing`)
-		if p.SpaceBefore > 0 || p.ExplicitSpaceBefore {
-			ppr.WriteString(` w:before="`)
-			docxWriteInt(&ppr, docxPtToTwips(p.SpaceBefore))
-			ppr.WriteByte('"')
-		}
-		if p.SpaceBeforeLines > 0 {
-			ppr.WriteString(` w:beforeLines="`)
-			docxWriteInt(&ppr, int64(math.Round(p.SpaceBeforeLines*100.0)))
-			ppr.WriteByte('"')
-		}
-		if p.SpaceAfter > 0 || p.ExplicitSpaceAfter {
-			ppr.WriteString(` w:after="`)
-			docxWriteInt(&ppr, docxPtToTwips(p.SpaceAfter))
-			ppr.WriteByte('"')
-		}
-		if p.SpaceAfterLines > 0 {
-			ppr.WriteString(` w:afterLines="`)
-			docxWriteInt(&ppr, int64(math.Round(p.SpaceAfterLines*100.0)))
-			ppr.WriteByte('"')
-		}
-		if p.LineSpacing > 0 {
-			switch p.LineRule {
-			case "exact":
-				ppr.WriteString(` w:line="`)
-				docxWriteInt(&ppr, docxPtToTwips(p.LineSpacing))
-				ppr.WriteString(`" w:lineRule="exact"`)
-			case "atLeast":
-				ppr.WriteString(` w:line="`)
-				docxWriteInt(&ppr, docxPtToTwips(p.LineSpacing))
-				ppr.WriteString(`" w:lineRule="atLeast"`)
-			default:
-				ppr.WriteString(` w:line="`)
-				docxWriteInt(&ppr, int64(math.Round(p.LineSpacing*240.0)))
-				ppr.WriteString(`" w:lineRule="auto"`)
-			}
-		}
-		ppr.WriteString(`/>`)
-	}
-	if p.IndentLeft != 0 || p.ExplicitIndentLeft || p.IndentRight != 0 || p.ExplicitIndentRight || p.FirstLine != 0 || p.ExplicitFirstLine {
-		ppr.WriteString(`<w:ind`)
-		if p.IndentLeft != 0 || p.ExplicitIndentLeft {
-			ppr.WriteString(` w:left="`)
-			docxWriteInt(&ppr, docxPtToTwips(p.IndentLeft))
-			ppr.WriteByte('"')
-		}
-		if p.IndentRight != 0 || p.ExplicitIndentRight {
-			ppr.WriteString(` w:right="`)
-			docxWriteInt(&ppr, docxPtToTwips(p.IndentRight))
-			ppr.WriteByte('"')
-		}
-		if p.FirstLine > 0 || (p.ExplicitFirstLine && p.FirstLine == 0) {
-			ppr.WriteString(` w:firstLine="`)
-			docxWriteInt(&ppr, docxPtToTwips(p.FirstLine))
-			ppr.WriteByte('"')
-		} else if p.FirstLine < 0 {
-			ppr.WriteString(` w:hanging="`)
-			docxWriteInt(&ppr, docxPtToTwips(-p.FirstLine))
-			ppr.WriteByte('"')
-		}
-		ppr.WriteString(`/>`)
-	}
-	if p.ContextualSpacing {
-		ppr.WriteString(`<w:contextualSpacing/>`)
-	}
-	if p.Align != "" && (p.Align != "left" || p.ExplicitAlign) {
-		jc := p.Align
-		if jc == "justify" {
-			jc = "both"
-		}
-		ppr.WriteString(`<w:jc w:val="`)
-		ppr.WriteString(jc)
-		ppr.WriteString(`"/>`)
-	}
-	if p.TextAlign != "" {
-		ppr.WriteString(`<w:textAlignment w:val="`)
-		ppr.WriteString(p.TextAlign)
-		ppr.WriteString(`"/>`)
-	}
-	if p.OutlineLevel >= 1 && p.OutlineLevel <= 9 {
-		ppr.WriteString(`<w:outlineLvl w:val="`)
-		docxWriteInt(&ppr, int64(p.OutlineLevel-1))
-		ppr.WriteString(`"/>`)
-	}
+	docxWritePPrBody(&ppr, p, true, numID, ilvl)
 	if p.MarkRun != nil {
 		docxWriteRPr(&ppr, *p.MarkRun)
 	}
@@ -6280,22 +6486,22 @@ func (s *docxWriterState) writeTable(b *bytes.Buffer, part string, tbl *WordTabl
 			b.WriteString(tf.AlignV)
 			b.WriteByte('"')
 		}
-		if tf.LeftFromText > 0 {
+		if tf.HasLeftFromText || tf.LeftFromText > 0 {
 			b.WriteString(` w:leftFromText="`)
 			docxWriteInt(b, docxPtToTwips(tf.LeftFromText))
 			b.WriteByte('"')
 		}
-		if tf.RightFromText > 0 {
+		if tf.HasRightFromText || tf.RightFromText > 0 {
 			b.WriteString(` w:rightFromText="`)
 			docxWriteInt(b, docxPtToTwips(tf.RightFromText))
 			b.WriteByte('"')
 		}
-		if tf.TopFromText > 0 {
+		if tf.HasTopFromText || tf.TopFromText > 0 {
 			b.WriteString(` w:topFromText="`)
 			docxWriteInt(b, docxPtToTwips(tf.TopFromText))
 			b.WriteByte('"')
 		}
-		if tf.BottomFromText > 0 {
+		if tf.HasBottomFromText || tf.BottomFromText > 0 {
 			b.WriteString(` w:bottomFromText="`)
 			docxWriteInt(b, docxPtToTwips(tf.BottomFromText))
 			b.WriteByte('"')

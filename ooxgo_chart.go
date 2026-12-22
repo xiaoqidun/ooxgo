@@ -49,9 +49,46 @@ var (
 // chartFormulaLookup 定义图表缓存缺失时按公式引用实时拉取分类与数值的回调函数签名
 type chartFormulaLookup func(ref string) (cats []string, vals []float64, ok bool)
 
+// chartFontTriple 保存图表文本解析后的拉丁、东亚与复杂脚本三槽字体族名
+type chartFontTriple struct {
+	latin string
+	ea    string
+	cs    string
+}
+
+// chartLabelPlacer 维护直角坐标系密集数据标签的二维包围盒集合以执行碰撞避让
+type chartLabelPlacer struct {
+	bounds gfxgo.Rect
+	placed []gfxgo.Rect
+}
+
+// chartPieOutLabel 保存饼图外部标签两列防碰撞重排所需的待绘制项信息
+type chartPieOutLabel struct {
+	text       string
+	showKey    bool
+	keyColor   gfxgo.Color
+	edgePt     gfxgo.Point
+	kneePt     gfxgo.Point
+	anchorY    float64
+	height     float64
+	width      float64
+	rightSide  bool
+	showLeader bool
+	tx         chartTextStyle
+}
+
+// chartBarGroupSlot 描述共享同一分类轴的多个柱状图之间的错位槽位分配
+type chartBarGroupSlot struct {
+	slotOffset int
+	totalSlots int
+}
+
 // chartTextStyle 表示图表标题、图例、坐标轴或数据标签的文本样式属性
 type chartTextStyle struct {
 	fontFamily string
+	fontEA     string
+	fontCS     string
+	lang       string
 	fontSize   float64
 	bold       bool
 	italic     bool
@@ -127,10 +164,15 @@ type chartDataLabelItem struct {
 // chartDataLabels 表示图表级或系列级的数据标签显示配置
 type chartDataLabels struct {
 	deleted         bool
+	hasShowVal      bool
 	showVal         bool
+	hasShowCat      bool
 	showCatName     bool
+	hasShowSer      bool
 	showSerName     bool
+	hasShowPct      bool
 	showPercent     bool
+	hasShowKey      bool
 	showLegendKey   bool
 	showLeaderLines bool
 	hasLeaderLines  bool
@@ -215,6 +257,7 @@ type chartSeries struct {
 	errBars          []chartErrBars
 	trendlines       []chartTrendline
 	cats             []string
+	catLevels        [][]string
 	catFormula       string
 	catVals          []float64
 	catValValid      []bool
@@ -222,6 +265,7 @@ type chartSeries struct {
 	vals             []float64
 	valValid         []bool
 	valFormula       string
+	valNumFmt        string
 	xVals            []float64
 	xValid           []bool
 	xFormula         string
@@ -283,6 +327,8 @@ type chartAxis struct {
 	majorTickMark string
 	minorTickMark string
 	tickLblPos    string
+	tickLblSkip   int
+	tickMarkSkip  int
 	hasMajorGrid  bool
 	majorGridSP   dmlShapeProps
 	hasMinorGrid  bool
@@ -340,6 +386,7 @@ type chartAxisScale struct {
 	baseTimeUnit string
 	dateFmt      string
 	categories   []string
+	catLevels    [][]string
 }
 
 // chartLegendEntry 描述渲染到图例中的单条色块或折线图例项
@@ -755,7 +802,7 @@ func scanChartRichText(sc *xmlScanner) (string, chartTextStyle) {
 				cur.Reset()
 			case "defRPr", "rPr":
 				var u, sk bool
-				applySmartArtRunProps(sc, &st.fontSize, &st.fontFamily, &st.bold, &st.italic, &u, &sk, &st.hasColor, &st.color)
+				applySmartArtRunProps(sc, &st.fontSize, &st.fontFamily, &st.fontEA, &st.fontCS, &st.lang, &st.bold, &st.italic, &u, &sk, &st.hasColor, &st.color)
 				continue
 			case "t":
 				if sc.kind == xmlStart {
@@ -800,6 +847,15 @@ func mergeChartTextStyle(base, override chartTextStyle) chartTextStyle {
 	out := base
 	if override.fontFamily != "" {
 		out.fontFamily = override.fontFamily
+	}
+	if override.fontEA != "" {
+		out.fontEA = override.fontEA
+	}
+	if override.fontCS != "" {
+		out.fontCS = override.fontCS
+	}
+	if override.lang != "" {
+		out.lang = override.lang
 	}
 	if override.fontSize > 0 {
 		out.fontSize = override.fontSize
@@ -1196,12 +1252,12 @@ func scanChartSeries(sc *xmlScanner) chartSeries {
 					continue
 				case "cat":
 					if sc.kind == xmlStart {
-						ser.catFormula, ser.cats, ser.catVals, ser.catValValid, ser.catNumFmt = scanChartCategoryData(sc)
+						ser.catFormula, ser.cats, ser.catLevels, ser.catVals, ser.catValValid, ser.catNumFmt = scanChartCategoryData(sc)
 					}
 					continue
 				case "val", "yVal":
 					if sc.kind == xmlStart {
-						ser.valFormula, ser.vals, ser.valValid = scanChartNumericData(sc)
+						ser.valFormula, ser.vals, ser.valValid, ser.valNumFmt = scanChartNumericDataWithFmt(sc)
 					}
 					continue
 				case "xVal":
@@ -1325,14 +1381,19 @@ func scanChartDataLabels(sc *xmlScanner) *chartDataLabels {
 				case "delete":
 					dl.deleted = chartBoolAttr(sc)
 				case "showVal":
+					dl.hasShowVal = true
 					dl.showVal = chartBoolAttr(sc)
 				case "showCatName":
+					dl.hasShowCat = true
 					dl.showCatName = chartBoolAttr(sc)
 				case "showSerName":
+					dl.hasShowSer = true
 					dl.showSerName = chartBoolAttr(sc)
 				case "showPercent":
+					dl.hasShowPct = true
 					dl.showPercent = chartBoolAttr(sc)
 				case "showLegendKey":
+					dl.hasShowKey = true
 					dl.showLegendKey = chartBoolAttr(sc)
 				case "showLeaderLines":
 					dl.hasLeaderLines = true
@@ -1547,10 +1608,11 @@ func scanChartTrendline(sc *xmlScanner) chartTrendline {
 
 // scanChartCategoryData 扫描<c:cat>中的strRef、multiLvlStrRef、numRef、strLit或numLit分类标签与数值缓存
 // 入参: sc XML流式扫描器
-// 返回: string 分类单元格公式, []string 分类标签切片, []float64 数值型分类缓存, []bool 数值有效掩码, string 数字格式代码
-func scanChartCategoryData(sc *xmlScanner) (string, []string, []float64, []bool, string) {
+// 返回: string 分类单元格公式, []string 分类标签切片, [][]string 多级分类标签层级切片, []float64 数值型分类缓存, []bool 数值有效掩码, string 数字格式代码
+func scanChartCategoryData(sc *xmlScanner) (string, []string, [][]string, []float64, []bool, string) {
 	var formula string
 	var cats []string
+	var catLevels [][]string
 	var numVals []float64
 	var numValid []bool
 	var numFmt string
@@ -1567,7 +1629,7 @@ func scanChartCategoryData(sc *xmlScanner) (string, []string, []float64, []bool,
 					continue
 				case "multiLvlStrRef":
 					if sc.kind == xmlStart {
-						formula, cats = scanChartMultiLvlStrRef(sc)
+						formula, cats, catLevels = scanChartMultiLvlStrRef(sc)
 					}
 					continue
 				case "numRef":
@@ -1613,16 +1675,25 @@ func scanChartCategoryData(sc *xmlScanner) (string, []string, []float64, []bool,
 			depth--
 		}
 	}
-	return formula, cats, numVals, numValid, numFmt
+	return formula, cats, catLevels, numVals, numValid, numFmt
 }
 
 // scanChartNumericData 扫描<c:val>/<c:xVal>/<c:yVal>/<c:bubbleSize>中的numRef或numLit数值数组
 // 入参: sc XML流式扫描器
 // 返回: string 数值单元格公式, []float64 数值切片, []bool 有效数值掩码
 func scanChartNumericData(sc *xmlScanner) (string, []float64, []bool) {
+	f, vals, valid, _ := scanChartNumericDataWithFmt(sc)
+	return f, vals, valid
+}
+
+// scanChartNumericDataWithFmt 扫描数值引用或字面量数组并提取其formatCode数字格式串
+// 入参: sc XML流式扫描器
+// 返回: string 数值单元格公式, []float64 数值切片, []bool 有效数值掩码, string 数字格式代码
+func scanChartNumericDataWithFmt(sc *xmlScanner) (string, []float64, []bool, string) {
 	var formula string
 	var vals []float64
 	var valid []bool
+	var numFmt string
 	depth := 1
 	for depth > 0 && sc.next() {
 		switch sc.kind {
@@ -1631,12 +1702,12 @@ func scanChartNumericData(sc *xmlScanner) (string, []float64, []bool) {
 				switch string(sc.local) {
 				case "numRef":
 					if sc.kind == xmlStart {
-						formula, vals, valid = scanChartNumRef(sc)
+						formula, vals, valid, numFmt = scanChartNumRefWithFmt(sc)
 					}
 					continue
 				case "numLit":
 					if sc.kind == xmlStart {
-						vals, valid = scanChartNumPoints(sc)
+						vals, valid, numFmt = scanChartNumPointsWithFmt(sc)
 					}
 					continue
 				case "strRef":
@@ -1661,7 +1732,7 @@ func scanChartNumericData(sc *xmlScanner) (string, []float64, []bool) {
 			depth--
 		}
 	}
-	return formula, vals, valid
+	return formula, vals, valid, numFmt
 }
 
 // chartStringsToFloats 尝试将字符串列表逐项转换为浮点数组与有效掩码
@@ -1713,10 +1784,10 @@ func scanChartStrRef(sc *xmlScanner) (string, []string) {
 	return formula, out
 }
 
-// scanChartMultiLvlStrRef 扫描<c:multiLvlStrRef>内的公式与多级分类标签并拼接为单级展示标签
+// scanChartMultiLvlStrRef 扫描<c:multiLvlStrRef>内的公式与多级分类标签，同时保留各层级原始数组与展平展示标签
 // 入参: sc XML流式扫描器
-// 返回: string 单元格公式, []string 拼接后的单级分类标签切片
-func scanChartMultiLvlStrRef(sc *xmlScanner) (string, []string) {
+// 返回: string 单元格公式, []string 拼接后的单级分类标签切片, [][]string 保留原始层级的多级分类切片
+func scanChartMultiLvlStrRef(sc *xmlScanner) (string, []string, [][]string) {
 	var formula string
 	var levels [][]string
 	depth := 1
@@ -1749,27 +1820,25 @@ func scanChartMultiLvlStrRef(sc *xmlScanner) (string, []string) {
 		}
 	}
 	if maxLen == 0 {
-		return formula, nil
+		return formula, nil, nil
+	}
+	normLevels := make([][]string, len(levels))
+	for l, lv := range levels {
+		row := make([]string, maxLen)
+		copy(row, lv)
+		normLevels[l] = row
 	}
 	out := make([]string, maxLen)
 	for i := 0; i < maxLen; i++ {
 		var parts []string
-		for l := len(levels) - 1; l >= 0; l-- {
-			if i < len(levels[l]) && strings.TrimSpace(levels[l][i]) != "" {
-				parts = append(parts, strings.TrimSpace(levels[l][i]))
+		for l := len(normLevels) - 1; l >= 0; l-- {
+			if s := strings.TrimSpace(normLevels[l][i]); s != "" {
+				parts = append(parts, s)
 			}
 		}
 		out[i] = strings.Join(parts, " ")
 	}
-	return formula, out
-}
-
-// scanChartNumRef 扫描<c:numRef>内的公式<c:f>与<c:numCache>数值缓存
-// 入参: sc XML流式扫描器
-// 返回: string 单元格公式, []float64 浮点数值切片, []bool 有效掩码切片
-func scanChartNumRef(sc *xmlScanner) (string, []float64, []bool) {
-	f, vals, valid, _ := scanChartNumRefWithFmt(sc)
-	return f, vals, valid
+	return formula, out, normLevels
 }
 
 // scanChartNumRefWithFmt 扫描<c:numRef>内的公式、数值缓存及formatCode格式串
@@ -1861,14 +1930,6 @@ func scanChartStrPoints(sc *xmlScanner) []string {
 		}
 	}
 	return out
-}
-
-// scanChartNumPoints 扫描numCache/numLit中按idx索引的<c:pt><c:v>浮点数组及有效掩码
-// 入参: sc XML流式扫描器
-// 返回: []float64 浮点数值切片, []bool 有效掩码切片
-func scanChartNumPoints(sc *xmlScanner) ([]float64, []bool) {
-	vals, valid, _ := scanChartNumPointsWithFmt(sc)
-	return vals, valid
 }
 
 // scanChartNumPointsWithFmt 扫描numCache/numLit中的浮点数组、有效掩码与formatCode格式串
@@ -2038,6 +2099,14 @@ func scanChartAxis(sc *xmlScanner, kind string) *chartAxis {
 				case "tickLblPos":
 					if v := sc.attrValue("val"); v != "" {
 						ax.tickLblPos = v
+					}
+				case "tickLblSkip":
+					if v, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok && v >= 1 {
+						ax.tickLblSkip = int(v)
+					}
+				case "tickMarkSkip":
+					if v, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok && v >= 1 {
+						ax.tickMarkSkip = int(v)
 					}
 				case "spPr":
 					ax.hasSP = true
@@ -2317,19 +2386,375 @@ func chartResolveStroke(hasSP bool, sp dmlShapeProps, fallbackColor gfxgo.Color,
 	}
 }
 
-// chartResolveTextStyle 解析图表文本样式的最终字族、字号、粗斜体与颜色
-// 入参: base 继承文本样式, local 局部文本样式, defSize 默认字号(pt), defBold 默认是否加粗, defColor 默认文字颜色, theme 文档主题数据, clrMap 颜色映射表
-// 返回: string 字体族名, float64 字号(pt), bool 是否加粗, bool 是否斜体, gfxgo.Color 文字颜色, float64 旋转角度(度)
-func chartResolveTextStyle(base, local chartTextStyle, defSize float64, defBold bool, defColor gfxgo.Color, theme *themeData, clrMap map[string]string) (string, float64, bool, bool, gfxgo.Color, float64) {
-	st := mergeChartTextStyle(base, local)
-	fam := st.fontFamily
-	if fam == "" {
-		fam = theme.resolveThemeFontForLang("+mn-lt", "latin")
-	} else {
-		fam = theme.resolveThemeFontForLang(fam, "latin")
+// chartResolveDefaultFonts 解析文档主题默认的正文字体三槽(拉丁/东亚/复杂脚本)
+// 入参: theme 文档主题数据
+// 返回: chartFontTriple 解析后的三槽字体族名
+func chartResolveDefaultFonts(theme *themeData) chartFontTriple {
+	latin := theme.resolveThemeFontForLang("+mn-lt", "latin")
+	if latin == "" {
+		latin = "Calibri"
 	}
-	if fam == "" {
-		fam = "Calibri"
+	ea := theme.resolveThemeFontForLang("+mn-ea", "ea")
+	if ea == "" {
+		ea = latin
+	}
+	cs := theme.resolveThemeFontForLang("+mn-cs", "cs")
+	if cs == "" {
+		cs = latin
+	}
+	return chartFontTriple{latin: latin, ea: ea, cs: cs}
+}
+
+// chartIsWeakPunctRun 判断文本片段是否仅由非字母数字的弱ASCII标点或空白组成
+// 入参: s 待检查文本片段
+// 返回: bool 是否为纯弱标点片段
+func chartIsWeakPunctRun(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r > 0x7F || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// chartSplitMergedScriptRuns 按三槽字体拆分脚本片段并合并同字体及夹在东亚文字间的弱ASCII标点
+// 入参: line 单行文本, fams 三槽字体族名
+// 返回: []scriptRun 规范合并后的同字族脚本片段切片
+func chartSplitMergedScriptRuns(line string, fams chartFontTriple) []scriptRun {
+	raw := splitTextByScript(line, fams.latin, fams.ea, fams.cs)
+	if len(raw) == 0 {
+		return nil
+	}
+	for i := range raw {
+		if raw[i].Family == "" {
+			raw[i].Family = fams.latin
+		}
+	}
+	mergeSame := func(in []scriptRun) []scriptRun {
+		var out []scriptRun
+		for _, seg := range in {
+			if len(out) > 0 && out[len(out)-1].Family == seg.Family {
+				out[len(out)-1].Text += seg.Text
+				continue
+			}
+			out = append(out, seg)
+		}
+		return out
+	}
+	runs := mergeSame(raw)
+	if len(runs) <= 1 {
+		return runs
+	}
+	for i := range runs {
+		if runs[i].Script == "ea" || !chartIsWeakPunctRun(runs[i].Text) {
+			continue
+		}
+		prevEA := i > 0 && runs[i-1].Script == "ea"
+		nextEA := i+1 < len(runs) && runs[i+1].Script == "ea"
+		if prevEA && (nextEA || i == len(runs)-1) {
+			runs[i].Script = "ea"
+			runs[i].Family = runs[i-1].Family
+		} else if nextEA && i == 0 {
+			runs[i].Script = "ea"
+			runs[i].Family = runs[i+1].Family
+		}
+	}
+	return mergeSame(runs)
+}
+
+// chartMeasureLine 按多脚本拆Run精准测量单行文本的实际排版宽度
+// 入参: fonts 字体目录, fams 三槽字体族名, bold 是否加粗, italic 是否斜体, size 字号(pt), line 单行文本
+// 返回: float64 文本总宽度(pt)
+func chartMeasureLine(fonts *fontCatalog, fams chartFontTriple, bold, italic bool, size float64, line string) float64 {
+	if line == "" || size <= 0 {
+		return 0
+	}
+	segs := chartSplitMergedScriptRuns(line, fams)
+	if len(segs) == 0 {
+		return fonts.measureText(fams.latin, bold, italic, size, line)
+	}
+	total := 0.0
+	for _, seg := range segs {
+		total += fonts.measureText(seg.Family, bold, italic, size, seg.Text)
+	}
+	return total
+}
+
+// chartMeasureTextBox 测量可能含换行符的多行文本经多脚本拆Run后的最大行宽与总高度
+// 入参: fonts 字体目录, fams 三槽字体族名, bold 是否加粗, italic 是否斜体, size 字号(pt), text 文本内容
+// 返回: float64 最大行宽(pt), float64 总高度(pt)
+func chartMeasureTextBox(fonts *fontCatalog, fams chartFontTriple, bold, italic bool, size float64, text string) (float64, float64) {
+	if text == "" || size <= 0 {
+		return 0, 0
+	}
+	lines := strings.Split(text, "\n")
+	maxW := 0.0
+	for _, ln := range lines {
+		w := chartMeasureLine(fonts, fams, bold, italic, size, ln)
+		if w > maxW {
+			maxW = w
+		}
+	}
+	return maxW, float64(len(lines)) * size * 1.2
+}
+
+// chartTruncateTextToWidth 将超出最大宽度的单行文本安全截断并追加省略号以防止溢出数据列
+// 入参: text 待裁切文本, maxW 可用最大宽度(pt), fams 三槽字体族名, bold 是否加粗, italic 是否斜体, size 字号(pt), fonts 字体目录
+// 返回: string 裁切后的单行文本
+func chartTruncateTextToWidth(text string, maxW float64, fams chartFontTriple, bold, italic bool, size float64, fonts *fontCatalog) string {
+	if text == "" || maxW <= 4 {
+		return ""
+	}
+	if chartMeasureLine(fonts, fams, bold, italic, size, text) <= maxW {
+		return text
+	}
+	ell := "…"
+	ellW := chartMeasureLine(fonts, fams, bold, italic, size, ell)
+	if ellW >= maxW {
+		return ell
+	}
+	runes := []rune(text)
+	lo, hi := 0, len(runes)
+	best := 0
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		cand := string(runes[:mid])
+		if chartMeasureLine(fonts, fams, bold, italic, size, cand)+ellW <= maxW {
+			best = mid
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	if best <= 0 {
+		return ell
+	}
+	return strings.TrimRight(string(runes[:best]), " ") + ell
+}
+
+// chartSplitCategoryTokens 将分类标签拆分为西文词、空格及东亚单字切片以便安全折行
+// 入参: text 待分词的分类标签文本
+// 返回: []string 切分后的词法片段切片
+func chartSplitCategoryTokens(text string) []string {
+	var toks []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			toks = append(toks, cur.String())
+			cur.Reset()
+		}
+	}
+	for _, r := range text {
+		switch {
+		case r == ' ' || r == '\t':
+			flush()
+			toks = append(toks, string(r))
+		case r == '-' || r == '/' || r == '、' || r == '，' || r == ',':
+			cur.WriteRune(r)
+			flush()
+		case isCJKRune(r):
+			flush()
+			toks = append(toks, string(r))
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	flush()
+	return toks
+}
+
+// chartWrapCategoryLabel 尝试按词边界或东亚字符将超宽分类标签折成不超过maxLines行
+// 入参: text 原始分类标签, maxW 单行可用最大宽度(pt), maxLines 允许最大行数, fams 三槽字体族名, bold 是否加粗, italic 是否斜体, size 字号(pt), fonts 字体目录
+// 返回: string 折行后的文本, bool 是否全部行宽均满足约束
+func chartWrapCategoryLabel(text string, maxW float64, maxLines int, fams chartFontTriple, bold, italic bool, size float64, fonts *fontCatalog) (string, bool) {
+	if maxW <= size*0.8 || maxLines < 2 {
+		return text, false
+	}
+	if chartMeasureLine(fonts, fams, bold, italic, size, text) <= maxW {
+		return text, true
+	}
+	tokens := chartSplitCategoryTokens(text)
+	var lines []string
+	var cur strings.Builder
+	curW := 0.0
+	for _, tok := range tokens {
+		tw := chartMeasureLine(fonts, fams, bold, italic, size, tok)
+		if cur.Len() > 0 && curW+tw > maxW {
+			lines = append(lines, strings.TrimSpace(cur.String()))
+			cur.Reset()
+			curW = 0
+			tok = strings.TrimLeft(tok, " ")
+			if tok == "" {
+				continue
+			}
+			tw = chartMeasureLine(fonts, fams, bold, italic, size, tok)
+		}
+		if tw > maxW {
+			return text, false
+		}
+		cur.WriteString(tok)
+		curW += tw
+	}
+	if s := strings.TrimSpace(cur.String()); s != "" {
+		lines = append(lines, s)
+	}
+	if len(lines) == 0 || len(lines) > maxLines {
+		return text, false
+	}
+	for _, ln := range lines {
+		if chartMeasureLine(fonts, fams, bold, italic, size, ln) > maxW+0.5 {
+			return text, false
+		}
+	}
+	return strings.Join(lines, "\n"), true
+}
+
+// chartLabelBBox 根据锚点、文本宽高与对齐方式计算二维碰撞包围盒
+// 入参: x 锚点横坐标, y 锚点纵坐标, w 标签宽度, h 标签高度, hAlign 水平对齐方式, vAlign 垂直对齐方式
+// 返回: gfxgo.Rect 标签碰撞包围盒矩形
+func chartLabelBBox(x, y, w, h float64, hAlign, vAlign string) gfxgo.Rect {
+	x0 := x
+	switch hAlign {
+	case "ctr":
+		x0 = x - w*0.5
+	case "r":
+		x0 = x - w
+	}
+	y0 := y
+	switch vAlign {
+	case "mid":
+		y0 = y - h*0.5
+	case "bot":
+		y0 = y - h
+	}
+	pad := 1.0
+	return gfxgo.Rect{
+		Min: gfxgo.Pt(x0-pad, y0-pad),
+		Max: gfxgo.Pt(x0+w+pad, y0+h+pad),
+	}
+}
+
+// chartRectsOverlap 判断两个二维矩形包围盒是否存在重叠区域
+// 入参: a 矩形A, b 矩形B
+// 返回: bool 是否相交重叠
+func chartRectsOverlap(a, b gfxgo.Rect) bool {
+	return a.Min.X < b.Max.X && a.Max.X > b.Min.X && a.Min.Y < b.Max.Y && a.Max.Y > b.Min.Y
+}
+
+// chartLabelPlacerPlace 为密集数据标签寻找无重叠的二维放置坐标并登记其包围盒
+// 入参: p 标签放置器指针, x 首选横坐标, y 首选纵坐标, w 标签宽度, h 标签高度, hAlign 首选水平对齐, vAlign 首选垂直对齐
+// 返回: float64 最终横坐标, float64 最终纵坐标, string 最终水平对齐, string 最终垂直对齐
+func chartLabelPlacerPlace(p *chartLabelPlacer, x, y, w, h float64, hAlign, vAlign string) (float64, float64, string, string) {
+	if p == nil || w <= 0 || h <= 0 {
+		return x, y, hAlign, vAlign
+	}
+	hasOverlap := func(r gfxgo.Rect) bool {
+		for _, ex := range p.placed {
+			if chartRectsOverlap(r, ex) {
+				return true
+			}
+		}
+		return false
+	}
+	inBounds := func(r gfxgo.Rect) bool {
+		if p.bounds.Width() <= 0 || p.bounds.Height() <= 0 {
+			return true
+		}
+		return r.Min.X >= p.bounds.Min.X-2 && r.Max.X <= p.bounds.Max.X+2 && r.Min.Y >= p.bounds.Min.Y-2 && r.Max.Y <= p.bounds.Max.Y+2
+	}
+	r0 := chartLabelBBox(x, y, w, h, hAlign, vAlign)
+	if !hasOverlap(r0) {
+		p.placed = append(p.placed, r0)
+		return x, y, hAlign, vAlign
+	}
+	stepY := h + 3.0
+	stepX := w*0.5 + 4.0
+	type cand struct {
+		dx, dy   float64
+		hAl, vAl string
+	}
+	cands := [14]cand{
+		{0, -stepY, hAlign, vAlign},
+		{0, stepY, hAlign, vAlign},
+		{stepX, 0, "l", "mid"},
+		{-stepX, 0, "r", "mid"},
+		{0, -2 * stepY, hAlign, vAlign},
+		{0, 2 * stepY, hAlign, vAlign},
+		{stepX, -stepY, "l", "bot"},
+		{-stepX, -stepY, "r", "bot"},
+		{stepX, stepY, "l", "top"},
+		{-stepX, stepY, "r", "top"},
+		{0, -3 * stepY, hAlign, vAlign},
+		{0, 3 * stepY, hAlign, vAlign},
+		{0, -4 * stepY, hAlign, vAlign},
+		{0, 4 * stepY, hAlign, vAlign},
+	}
+	var fallback *cand
+	for i := range cands {
+		c := &cands[i]
+		r := chartLabelBBox(x+c.dx, y+c.dy, w, h, c.hAl, c.vAl)
+		if !hasOverlap(r) {
+			if inBounds(r) {
+				p.placed = append(p.placed, r)
+				return x + c.dx, y + c.dy, c.hAl, c.vAl
+			}
+			if fallback == nil {
+				fallback = c
+			}
+		}
+	}
+	if fallback != nil {
+		r := chartLabelBBox(x+fallback.dx, y+fallback.dy, w, h, fallback.hAl, fallback.vAl)
+		p.placed = append(p.placed, r)
+		return x + fallback.dx, y + fallback.dy, fallback.hAl, fallback.vAl
+	}
+	p.placed = append(p.placed, r0)
+	return x, y, hAlign, vAlign
+}
+
+// chartResolveTextStyle 解析图表文本样式的拉丁/东亚/复杂脚本三槽字体、字号、粗斜体、颜色与旋转角
+// 入参: base 继承文本样式, local 局部文本样式, defSize 默认字号(pt), defBold 默认是否加粗, defColor 默认文字颜色, theme 文档主题数据, clrMap 颜色映射表
+// 返回: chartFontTriple 三槽字体族名, float64 字号(pt), bool 是否加粗, bool 是否斜体, gfxgo.Color 文字颜色, float64 旋转角度(度)
+func chartResolveTextStyle(base, local chartTextStyle, defSize float64, defBold bool, defColor gfxgo.Color, theme *themeData, clrMap map[string]string) (chartFontTriple, float64, bool, bool, gfxgo.Color, float64) {
+	st := mergeChartTextStyle(base, local)
+	isMajor := strings.HasPrefix(st.fontFamily, "+mj")
+	latin := st.fontFamily
+	if latin == "" {
+		latin = theme.resolveThemeFontForLang("+mn-lt", "latin")
+	} else {
+		latin = theme.resolveThemeFontForLang(latin, "latin")
+	}
+	if latin == "" {
+		latin = "Calibri"
+	}
+	ea := st.fontEA
+	if ea == "" {
+		if isMajor {
+			ea = theme.resolveThemeFontForLang("+mj-ea", "ea")
+		} else {
+			ea = theme.resolveThemeFontForLang("+mn-ea", "ea")
+		}
+	} else {
+		ea = theme.resolveThemeFontForLang(ea, "ea")
+	}
+	if ea == "" {
+		ea = latin
+	}
+	cs := st.fontCS
+	if cs == "" {
+		if isMajor {
+			cs = theme.resolveThemeFontForLang("+mj-cs", "cs")
+		} else {
+			cs = theme.resolveThemeFontForLang("+mn-cs", "cs")
+		}
+	} else {
+		cs = theme.resolveThemeFontForLang(cs, "cs")
+	}
+	if cs == "" {
+		cs = latin
 	}
 	sz := st.fontSize
 	if sz <= 0 {
@@ -2342,7 +2767,7 @@ func chartResolveTextStyle(base, local chartTextStyle, defSize float64, defBold 
 			col = c
 		}
 	}
-	return fam, sz, bold, st.italic, col, st.rotDeg
+	return chartFontTriple{latin: latin, ea: ea, cs: cs}, sz, bold, st.italic, col, st.rotDeg
 }
 
 // chartDrawRectBox 绘制矩形或圆角矩形区域并优先应用DrawingML形状属性
@@ -2393,9 +2818,9 @@ func chartDrawRectBox(rect gfxgo.Rect, rounded float64, hasSP bool, sp dmlShapeP
 	})
 }
 
-// chartDrawTextAligned 在锚点处按水平与垂直对齐及可选旋转角度绘制单行或多行文本
-// 入参: text 待绘制文本, ax 锚点横坐标, ay 锚点纵坐标, hAlign 水平对齐方式, vAlign 垂直对齐方式, rotDeg 旋转角度(度), fam 字体族名, size 字号(pt), bold 是否加粗, italic 是否斜体, col 文字颜色, fonts 字体目录, out 场景元素输出切片指针
-func chartDrawTextAligned(text string, ax, ay float64, hAlign, vAlign string, rotDeg float64, fam string, size float64, bold, italic bool, col gfxgo.Color, fonts *fontCatalog, out *[]SceneElement) {
+// chartDrawTextAligned 在锚点处按多脚本三槽拆Run、水平与垂直对齐及可选旋转角度绘制单行或多行文本
+// 入参: text 待绘制文本, ax 锚点横坐标, ay 锚点纵坐标, hAlign 水平对齐方式, vAlign 垂直对齐方式, rotDeg 旋转角度(度), fams 三槽字体族名, size 字号(pt), bold 是否加粗, italic 是否斜体, col 文字颜色, fonts 字体目录, out 场景元素输出切片指针
+func chartDrawTextAligned(text string, ax, ay float64, hAlign, vAlign string, rotDeg float64, fams chartFontTriple, size float64, bold, italic bool, col gfxgo.Color, fonts *fontCatalog, out *[]SceneElement) {
 	if strings.TrimSpace(text) == "" || size <= 0 {
 		return
 	}
@@ -2409,11 +2834,16 @@ func chartDrawTextAligned(text string, ax, ay float64, hAlign, vAlign string, ro
 	case "bot":
 		yStart = ay - totalH
 	}
+	rotMat := gfxgo.Identity()
+	if rotDeg != 0 {
+		rad := rotDeg * math.Pi / 180.0
+		rotMat = gfxgo.Translate(ax, ay).Mul(gfxgo.Rotate(rad)).Mul(gfxgo.Translate(-ax, -ay))
+	}
 	for i, line := range lines {
 		if line == "" {
 			continue
 		}
-		w := fonts.measureText(fam, bold, italic, size, line)
+		w := chartMeasureLine(fonts, fams, bold, italic, size, line)
 		x := ax
 		switch hAlign {
 		case "ctr":
@@ -2422,12 +2852,24 @@ func chartDrawTextAligned(text string, ax, ay float64, hAlign, vAlign string, ro
 			x = ax - w
 		}
 		y := yStart + float64(i)*lineH
-		st := buildSceneText(fonts, x, y, size, fam, bold, italic, col, line)
-		if rotDeg != 0 {
-			rad := rotDeg * math.Pi / 180.0
-			st.Matrix = gfxgo.Translate(ax, ay).Mul(gfxgo.Rotate(rad)).Mul(gfxgo.Translate(-ax, -ay))
+		segs := chartSplitMergedScriptRuns(line, fams)
+		if len(segs) == 0 {
+			st := buildSceneText(fonts, x, y, size, fams.latin, bold, italic, col, line)
+			if rotDeg != 0 {
+				st.Matrix = rotMat
+			}
+			*out = append(*out, SceneElement{Kind: SceneElementText, Text: st})
+			continue
 		}
-		*out = append(*out, SceneElement{Kind: SceneElementText, Text: st})
+		curX := x
+		for _, seg := range segs {
+			st := buildSceneText(fonts, curX, y, size, seg.Family, bold, italic, col, seg.Text)
+			if rotDeg != 0 {
+				st.Matrix = rotMat
+			}
+			*out = append(*out, SceneElement{Kind: SceneElementText, Text: st})
+			curX += fonts.measureText(seg.Family, bold, italic, size, seg.Text)
+		}
 	}
 }
 
@@ -2622,7 +3064,7 @@ func layoutAndDrawChartLegend(lg *chartLegend, baseTx chartTextStyle, entries []
 	widths := make([]float64, len(entries))
 	maxItemW := 0.0
 	for i, e := range entries {
-		w := swatchW + 4.0 + fonts.measureText(fam, bold, italic, sz, e.label)
+		w := swatchW + 4.0 + chartMeasureLine(fonts, fam, bold, italic, sz, e.label)
 		widths[i] = w
 		if w > maxItemW {
 			maxItemW = w
@@ -3729,6 +4171,18 @@ func chartPlotCategories(pl *chartPlot) []string {
 	return cats
 }
 
+// chartPlotCategoryLevels 提取子图表中首个包含多级分类数据的原始层级数组
+// 入参: pl 子图表结构指针
+// 返回: [][]string 多级分类标签层级切片，不存在多级分类时返回nil
+func chartPlotCategoryLevels(pl *chartPlot) [][]string {
+	for i := range pl.series {
+		if len(pl.series[i].catLevels) > 1 {
+			return pl.series[i].catLevels
+		}
+	}
+	return nil
+}
+
 // findPlotAxisPair 按axId绑定关系定位子图表的X轴与Y轴（缺失时自动合成默认轴）
 // 入参: cs 图表空间模型指针, pl 子图表结构指针
 // 返回: *chartAxis 水平X轴配置指针, *chartAxis 垂直Y轴配置指针
@@ -3826,41 +4280,41 @@ func renderCartesianCharts(cs *chartSpace, theme *themeData, clrMap map[string]s
 	}
 	leftPad, rightPad, topPad, bottomPad := 6.0, 10.0, 8.0, 6.0
 	for _, ax := range allAxes {
-		if ax.deleted || ax.tickLblPos == "none" {
+		if ax.deleted || ax.tickLblPos == "none" || (ax.pos != "l" && ax.pos != "r") {
 			continue
 		}
 		sc := scales[ax]
-		fam, sz, bold, italic, _, rot := chartResolveTextStyle(cs.txPr, ax.txPr, chartDefaultAxisPt, false, rgb8Color(0x59, 0x59, 0x59), theme, clrMap)
-		maxLblW, maxLblH := measureAxisTickLabels(ax, sc, fam, sz, bold, italic, rot, fonts)
+		fams, sz, bold, italic, _, rot := chartResolveTextStyle(cs.txPr, ax.txPr, chartDefaultAxisPt, false, rgb8Color(0x59, 0x59, 0x59), theme, clrMap)
+		maxLblW, _ := measureAxisTickLabels(ax, sc, fams, sz, bold, italic, rot, 0, fonts)
 		titleExtra := 0.0
 		if ax.title != nil && strings.TrimSpace(ax.title.text) != "" {
 			_, tsz, _, _, _, _ := chartResolveTextStyle(cs.txPr, ax.title.txPr, chartDefaultAxisPt+1, true, rgb8Color(0x40, 0x40, 0x40), theme, clrMap)
 			titleExtra = tsz*1.35 + 4.0
 		}
-		switch ax.pos {
-		case "l":
+		if ax.pos == "l" {
 			leftPad = math.Max(leftPad, maxLblW+8.0+titleExtra)
-		case "r":
+		} else {
 			rightPad = math.Max(rightPad, maxLblW+8.0+titleExtra)
-		case "t":
-			topPad = math.Max(topPad, maxLblH+8.0+titleExtra)
-		default:
-			if cs.dTable != nil && sc.isCategory {
-				bottomPad = math.Max(bottomPad, 4.0+titleExtra)
-			} else {
-				bottomPad = math.Max(bottomPad, maxLblH+8.0+titleExtra)
-			}
 		}
 	}
 	dTableH := 0.0
 	var dtCats []string
 	var dtSeries []chartSeries
 	var dtColors []gfxgo.Color
+	var dtValFmts []string
 	if cs.dTable != nil {
 		gIdx := 0
 		for pi := range cs.charts {
 			if len(dtCats) == 0 {
 				dtCats = chartPlotCategories(&cs.charts[pi])
+			}
+			valAx := plotPairs[pi][1]
+			if isChartHorizontalBar(&cs.charts[pi]) {
+				valAx = plotPairs[pi][0]
+			}
+			valFmt := ""
+			if valAx != nil {
+				valFmt = valAx.numFmt
 			}
 			for si := range cs.charts[pi].series {
 				ser := cs.charts[pi].series[si]
@@ -3870,15 +4324,29 @@ func renderCartesianCharts(cs *chartSpace, theme *themeData, clrMap map[string]s
 				}
 				dtSeries = append(dtSeries, ser)
 				dtColors = append(dtColors, col)
+				dtValFmts = append(dtValFmts, valFmt)
 				gIdx++
 			}
 		}
 		if len(dtSeries) > 0 && len(dtCats) > 0 {
-			_, dsz, _, _, _, _ := chartResolveTextStyle(cs.txPr, cs.dTable.txPr, chartDefaultLabelPt, false, rgb8Color(0x40, 0x40, 0x40), theme, clrMap)
+			dfams, dsz, dbold, ditalic, _, _ := chartResolveTextStyle(cs.txPr, cs.dTable.txPr, chartDefaultLabelPt, false, rgb8Color(0x40, 0x40, 0x40), theme, clrMap)
 			rowH := dsz*1.6 + 2.0
 			dTableH = float64(len(dtSeries)+1)*rowH + 4.0
-			bottomPad += dTableH
-			leftPad = math.Max(leftPad, 54.0)
+			maxSerNameW := 44.0
+			for si, ser := range dtSeries {
+				nm := ser.name
+				if nm == "" {
+					nm = fmt.Sprintf("S%d", si+1)
+				}
+				w := chartMeasureLine(fonts, dfams, dbold, ditalic, dsz, nm) + 12.0
+				if cs.dTable.showKeys {
+					w += 8.0
+				}
+				if w > maxSerNameW {
+					maxSerNameW = w
+				}
+			}
+			leftPad = math.Max(leftPad, math.Min(maxSerNameW+6.0, avail.Width()*0.32))
 		}
 	}
 	maxSidePad := avail.Width() * 0.35
@@ -3888,11 +4356,47 @@ func renderCartesianCharts(cs *chartSpace, theme *themeData, clrMap map[string]s
 	if rightPad > maxSidePad {
 		rightPad = maxSidePad
 	}
+	estPlotW := math.Max(avail.Width()-leftPad-rightPad, 40.0)
+	for _, ax := range allAxes {
+		if ax.deleted || ax.tickLblPos == "none" || (ax.pos != "t" && ax.pos != "b") {
+			continue
+		}
+		sc := scales[ax]
+		fams, sz, bold, italic, _, rot := chartResolveTextStyle(cs.txPr, ax.txPr, chartDefaultAxisPt, false, rgb8Color(0x59, 0x59, 0x59), theme, clrMap)
+		_, maxLblH := measureAxisTickLabels(ax, sc, fams, sz, bold, italic, rot, estPlotW, fonts)
+		titleExtra := 0.0
+		if ax.title != nil && strings.TrimSpace(ax.title.text) != "" {
+			_, tsz, _, _, _, _ := chartResolveTextStyle(cs.txPr, ax.title.txPr, chartDefaultAxisPt+1, true, rgb8Color(0x40, 0x40, 0x40), theme, clrMap)
+			titleExtra = tsz*1.35 + 4.0
+		}
+		if ax.pos == "t" {
+			topPad = math.Max(topPad, maxLblH+8.0+titleExtra)
+		} else {
+			if cs.dTable != nil && sc.isCategory {
+				bottomPad = math.Max(bottomPad, 4.0+titleExtra)
+			} else {
+				bottomPad = math.Max(bottomPad, maxLblH+8.0+titleExtra)
+			}
+		}
+	}
 	maxVertPad := avail.Height() * 0.42
 	if topPad > maxVertPad {
 		topPad = maxVertPad
 	}
-	if bottomPad > maxVertPad {
+	if dTableH > 0 {
+		maxDTableH := math.Max(avail.Height()-topPad-28.0, 12.0)
+		if dTableH > avail.Height()*0.55 {
+			dTableH = avail.Height() * 0.55
+		}
+		if dTableH > maxDTableH {
+			dTableH = maxDTableH
+		}
+		bottomPad = math.Max(bottomPad, 4.0) + dTableH
+		maxAllowedBottom := math.Max(avail.Height()-topPad-22.0, dTableH+4.0)
+		if bottomPad > maxAllowedBottom {
+			bottomPad = maxAllowedBottom
+		}
+	} else if bottomPad > maxVertPad {
 		bottomPad = maxVertPad
 	}
 	plotRect := gfxgo.RectXYWH(
@@ -3903,6 +4407,12 @@ func renderCartesianCharts(cs *chartSpace, theme *themeData, clrMap map[string]s
 	)
 	if mr, ok := resolveChartManualRect(cs.plotLayout, chartBounds); ok {
 		plotRect = mr
+	}
+	if cs.dTable != nil && dTableH > 0 {
+		maxPlotBottom := avail.Max.Y - dTableH - 2.0
+		if plotRect.Max.Y > maxPlotBottom {
+			plotRect.Max.Y = math.Max(plotRect.Min.Y+20.0, maxPlotBottom)
+		}
 	}
 	chartDrawRectBox(plotRect, 0, cs.plotHasSP, cs.plotSP, nil, nil, 0, theme, clrMap, out)
 	for _, ax := range allAxes {
@@ -3931,27 +4441,70 @@ func renderCartesianCharts(cs *chartSpace, theme *themeData, clrMap map[string]s
 		seriesOffset += len(cs.charts[i].series)
 	}
 	sort.SliceStable(passes, func(i, j int) bool { return passes[i].order < passes[j].order })
+	type barGroupKey struct {
+		catAx  *chartAxis
+		isHBar bool
+	}
+	barGroupTotals := make(map[barGroupKey]int)
+	barGroupPlots := make(map[barGroupKey]int)
+	barSlots := make([]chartBarGroupSlot, len(cs.charts))
+	for _, ps := range passes {
+		pl := &cs.charts[ps.plotIdx]
+		if pl.kind != "barChart" && pl.kind != "bar3DChart" {
+			continue
+		}
+		isHBar := isChartHorizontalBar(pl)
+		catAx := plotPairs[ps.plotIdx][0]
+		if isHBar {
+			catAx = plotPairs[ps.plotIdx][1]
+		}
+		key := barGroupKey{catAx: catAx, isHBar: isHBar}
+		own := len(pl.series)
+		if pl.grouping == "stacked" || pl.grouping == "percentStacked" {
+			own = 1
+		}
+		barSlots[ps.plotIdx].slotOffset = barGroupTotals[key]
+		barGroupTotals[key] += own
+		barGroupPlots[key]++
+	}
+	for _, ps := range passes {
+		pl := &cs.charts[ps.plotIdx]
+		if pl.kind != "barChart" && pl.kind != "bar3DChart" {
+			continue
+		}
+		isHBar := isChartHorizontalBar(pl)
+		catAx := plotPairs[ps.plotIdx][0]
+		if isHBar {
+			catAx = plotPairs[ps.plotIdx][1]
+		}
+		key := barGroupKey{catAx: catAx, isHBar: isHBar}
+		if barGroupPlots[key] > 1 {
+			barSlots[ps.plotIdx].totalSlots = barGroupTotals[key]
+		}
+	}
+	labelPlacer := &chartLabelPlacer{bounds: chartBounds}
 	for _, ps := range passes {
 		pl := &cs.charts[ps.plotIdx]
 		xAx, yAx := plotPairs[ps.plotIdx][0], plotPairs[ps.plotIdx][1]
 		xSc, ySc := scales[xAx], scales[yAx]
 		switch pl.kind {
 		case "barChart", "bar3DChart":
-			renderBarPlot(cs, pl, ps.seriesOffset, xAx, yAx, xSc, ySc, plotRect, theme, clrMap, fonts, out)
+			renderBarPlot(cs, pl, ps.seriesOffset, barSlots[ps.plotIdx], xAx, yAx, xSc, ySc, plotRect, labelPlacer, theme, clrMap, fonts, out)
 		case "areaChart", "area3DChart":
-			renderAreaPlot(cs, pl, ps.seriesOffset, xAx, yAx, xSc, ySc, plotRect, theme, clrMap, fonts, out)
+			renderAreaPlot(cs, pl, ps.seriesOffset, xAx, yAx, xSc, ySc, plotRect, labelPlacer, theme, clrMap, fonts, out)
 		case "lineChart", "line3DChart", "stockChart":
-			renderLinePlot(cs, pl, ps.seriesOffset, xAx, yAx, xSc, ySc, plotRect, theme, clrMap, fonts, out)
+			renderLinePlot(cs, pl, ps.seriesOffset, xAx, yAx, xSc, ySc, plotRect, labelPlacer, theme, clrMap, fonts, out)
 		case "scatterChart", "bubbleChart":
-			renderScatterBubblePlot(cs, pl, ps.seriesOffset, xAx, yAx, xSc, ySc, plotRect, theme, clrMap, fonts, out)
+			renderScatterBubblePlot(cs, pl, ps.seriesOffset, xAx, yAx, xSc, ySc, plotRect, labelPlacer, theme, clrMap, fonts, out)
 		}
 	}
 	for _, ax := range allAxes {
 		drawChartAxis(cs, ax, scales, plotRect, theme, clrMap, fonts, out)
 	}
 	if cs.dTable != nil && dTableH > 0 {
-		dtRect := gfxgo.RectXYWH(plotRect.Min.X, avail.Max.Y-dTableH, plotRect.Width(), dTableH)
-		drawChartDataTable(cs, cs.dTable, dtCats, dtSeries, dtColors, dtRect, leftPad, theme, clrMap, fonts, out)
+		dtTop := math.Max(plotRect.Max.Y+2.0, avail.Max.Y-dTableH)
+		dtRect := gfxgo.RectXYWH(plotRect.Min.X, dtTop, plotRect.Width(), math.Max(avail.Max.Y-dtTop, 10.0))
+		drawChartDataTable(cs, cs.dTable, dtCats, dtSeries, dtColors, dtValFmts, dtRect, leftPad, theme, clrMap, fonts, out)
 	}
 }
 
@@ -4251,10 +4804,16 @@ func computeAxisScaleForPlots(ax *chartAxis, plots []*chartPlot, date1904 bool) 
 	}
 	if ax.kind == "catAx" || ax.kind == "serAx" || (ax.kind == "dateAx" && len(plots) > 0 && plots[0].kind != "scatterChart" && plots[0].kind != "bubbleChart") {
 		var cats []string
+		var catLevels [][]string
 		for _, pl := range plots {
 			c := chartPlotCategories(pl)
 			if len(c) > len(cats) {
 				cats = c
+			}
+			if len(catLevels) == 0 {
+				if lv := chartPlotCategoryLevels(pl); len(lv) > 1 {
+					catLevels = lv
+				}
 			}
 		}
 		if len(cats) == 0 {
@@ -4266,6 +4825,7 @@ func computeAxisScaleForPlots(ax *chartAxis, plots []*chartPlot, date1904 bool) 
 			reversed:   ax.orientation == "maxMin",
 			isCategory: true,
 			categories: cats,
+			catLevels:  catLevels,
 		}
 	}
 	dMin := math.Inf(1)
@@ -4383,16 +4943,116 @@ func computeAxisScaleForPlots(ax *chartAxis, plots []*chartPlot, date1904 bool) 
 	return sc
 }
 
-// measureAxisTickLabels 估算坐标轴全部刻度标签经旋转后的最大占据宽度与高度
-// 入参: ax 坐标轴配置指针, sc 坐标轴刻度结构, fam 字体族名, sz 字号(pt), bold 是否加粗, italic 是否斜体, rotDeg 旋转角度(度), fonts 字体目录
+// planCategoryAxisLabels 根据真实字宽、槽宽与tickLblSkip规划水平分类轴标签的自动换行、45/90度倾斜与步进抽稀策略
+// 入参: ax 坐标轴配置指针, sc 坐标轴刻度结构, plotW 绘图区水平宽度(pt), fams 三槽字体族名, sz 字号(pt), bold 是否加粗, italic 是否斜体, userRot 用户显式旋转角(度), fonts 字体目录
+// 返回: float64 生效旋转角度(度), []string 规划后的标签文本切片, int 标签抽稀步长
+func planCategoryAxisLabels(ax *chartAxis, sc chartAxisScale, plotW float64, fams chartFontTriple, sz float64, bold, italic bool, userRot float64, fonts *fontCatalog) (float64, []string, int) {
+	n := len(sc.categories)
+	if n == 0 {
+		return userRot, nil, 1
+	}
+	stepIdx := 1
+	if ax.tickLblSkip > 1 {
+		stepIdx = ax.tickLblSkip
+	}
+	labels := make([]string, n)
+	copy(labels, sc.categories)
+	if plotW <= 10 || n <= 1 {
+		return userRot, labels, stepIdx
+	}
+	slotW := plotW / float64(n) * float64(stepIdx)
+	if userRot != 0 {
+		rad := math.Abs(userRot) * math.Pi / 180.0
+		effMinGap := sz * 1.15
+		if ax.tickLblSkip <= 0 && math.Sin(rad) > 0.25 && slotW*math.Sin(rad) < effMinGap {
+			stepIdx = int(math.Ceil(effMinGap / math.Max((plotW/float64(n))*math.Sin(rad), 1.0)))
+		}
+		return userRot, labels, stepIdx
+	}
+	maxW := 0.0
+	for i := 0; i < n; i += stepIdx {
+		w := chartMeasureLine(fonts, fams, bold, italic, sz, labels[i])
+		if w > maxW {
+			maxW = w
+		}
+	}
+	if maxW <= slotW-2.0 {
+		return 0, labels, stepIdx
+	}
+	if slotW >= sz*2.2 {
+		wrapped := make([]string, n)
+		copy(wrapped, labels)
+		allWrapOK := true
+		for i := 0; i < n; i += stepIdx {
+			wl, ok := chartWrapCategoryLabel(labels[i], slotW-3.0, 2, fams, bold, italic, sz, fonts)
+			if !ok {
+				allWrapOK = false
+				break
+			}
+			wrapped[i] = wl
+		}
+		if allWrapOK {
+			return 0, wrapped, stepIdx
+		}
+	}
+	if slotW*0.7071 >= sz*1.05 {
+		return -45.0, labels, stepIdx
+	}
+	if ax.tickLblSkip <= 0 && slotW < sz*1.05 {
+		stepIdx = int(math.Ceil((sz * 1.15) / math.Max(plotW/float64(n), 1.0)))
+	}
+	return -90.0, labels, stepIdx
+}
+
+// measureAxisTickLabels 估算坐标轴全部刻度标签经自动折行或旋转后的最大占据宽度与高度
+// 入参: ax 坐标轴配置指针, sc 坐标轴刻度结构, fams 三槽字体族名, sz 字号(pt), bold 是否加粗, italic 是否斜体, rotDeg 旋转角度(度), estPlotW 预估水平绘图区宽度(pt), fonts 字体目录
 // 返回: float64 最大标签宽度, float64 最大标签高度
-func measureAxisTickLabels(ax *chartAxis, sc chartAxisScale, fam string, sz float64, bold, italic bool, rotDeg float64, fonts *fontCatalog) (float64, float64) {
+func measureAxisTickLabels(ax *chartAxis, sc chartAxisScale, fams chartFontTriple, sz float64, bold, italic bool, rotDeg float64, estPlotW float64, fonts *fontCatalog) (float64, float64) {
+	if sc.isCategory && len(sc.catLevels) > 1 {
+		lvlH := sz*1.45 + 4.0
+		if ax.pos == "b" || ax.pos == "t" {
+			maxW := 0.0
+			for _, lv := range sc.catLevels {
+				for _, s := range lv {
+					w := chartMeasureLine(fonts, fams, bold, italic, sz, strings.TrimSpace(s))
+					if w > maxW {
+						maxW = w
+					}
+				}
+			}
+			return maxW, float64(len(sc.catLevels))*lvlH + 4.0
+		}
+		totalW := 0.0
+		for _, lv := range sc.catLevels {
+			lw := 0.0
+			for _, s := range lv {
+				w := chartMeasureLine(fonts, fams, bold, italic, sz, strings.TrimSpace(s))
+				if w > lw {
+					lw = w
+				}
+			}
+			totalW += lw + 8.0
+		}
+		return totalW, sz * 1.25
+	}
 	maxW, maxH := 0.0, sz*1.25
-	rad := math.Abs(rotDeg) * math.Pi / 180.0
+	effRot := rotDeg
+	var catLabels []string
+	stepIdx := 1
+	if sc.isCategory {
+		if (ax.pos == "b" || ax.pos == "t") && estPlotW > 10 {
+			effRot, catLabels, stepIdx = planCategoryAxisLabels(ax, sc, estPlotW, fams, sz, bold, italic, rotDeg, fonts)
+		} else {
+			catLabels = sc.categories
+		}
+	}
+	rad := math.Abs(effRot) * math.Pi / 180.0
 	cosA, sinA := math.Cos(rad), math.Sin(rad)
 	measureOne := func(lbl string) {
-		w := fonts.measureText(fam, bold, italic, sz, lbl)
-		h := sz * 1.25
+		w, h := chartMeasureTextBox(fonts, fams, bold, italic, sz, lbl)
+		if h <= 0 {
+			h = sz * 1.25
+		}
 		rw := w*cosA + h*sinA
 		rh := w*sinA + h*cosA
 		if rw > maxW {
@@ -4403,8 +5063,8 @@ func measureAxisTickLabels(ax *chartAxis, sc chartAxisScale, fam string, sz floa
 		}
 	}
 	if sc.isCategory {
-		for _, c := range sc.categories {
-			measureOne(c)
+		for i := 0; i < len(catLabels); i += stepIdx {
+			measureOne(catLabels[i])
 		}
 		return maxW, maxH
 	}
@@ -4639,10 +5299,25 @@ func drawChartAxis(cs *chartSpace, ax *chartAxis, scales map[*chartAxis]chartAxi
 		}
 		if sc.isCategory {
 			n := len(sc.categories)
-			for i := 0; i <= n; i++ {
+			markStep := 1
+			if ax.tickMarkSkip > 1 {
+				markStep = ax.tickMarkSkip
+			}
+			for i := 0; i <= n; i += markStep {
 				t := float64(i) / float64(n)
 				if sc.reversed {
 					t = 1.0 - t
+				}
+				if isHoriz {
+					addTick(plotRect.Min.X+plotRect.Width()*t, ax.majorTickMark, tickLen)
+				} else {
+					addTick(plotRect.Max.Y-plotRect.Height()*t, ax.majorTickMark, tickLen)
+				}
+			}
+			if markStep > 1 && n%markStep != 0 {
+				t := 1.0
+				if sc.reversed {
+					t = 0.0
 				}
 				if isHoriz {
 					addTick(plotRect.Min.X+plotRect.Width()*t, ax.majorTickMark, tickLen)
@@ -4688,61 +5363,176 @@ func drawChartAxis(cs *chartSpace, ax *chartAxis, scales map[*chartAxis]chartAxi
 			Path: &ScenePath{Path: pb.Build(), Stroke: axStroke, Matrix: gfxgo.Identity(), Opacity: 1},
 		})
 	}
-	fam, sz, bold, italic, col, rot := chartResolveTextStyle(cs.txPr, ax.txPr, chartDefaultAxisPt, false, rgb8Color(0x59, 0x59, 0x59), theme, clrMap)
+	fams, sz, bold, italic, col, rot := chartResolveTextStyle(cs.txPr, ax.txPr, chartDefaultAxisPt, false, rgb8Color(0x59, 0x59, 0x59), theme, clrMap)
 	if ax.tickLblPos != "none" && !(cs.dTable != nil && ax.pos == "b" && sc.isCategory) {
 		lblAnchor := linePos
+		lblSide := ax.pos
 		if ax.tickLblPos == "low" {
 			if isHoriz {
 				lblAnchor = plotRect.Max.Y
+				lblSide = "b"
 			} else {
 				lblAnchor = plotRect.Min.X
+				lblSide = "l"
 			}
 		} else if ax.tickLblPos == "high" {
 			if isHoriz {
 				lblAnchor = plotRect.Min.Y
+				lblSide = "t"
 			} else {
 				lblAnchor = plotRect.Max.X
-			}
-		} else {
-			switch ax.pos {
-			case "b":
-				lblAnchor = plotRect.Max.Y
-			case "t":
-				lblAnchor = plotRect.Min.Y
-			case "l":
-				lblAnchor = plotRect.Min.X
-			case "r":
-				lblAnchor = plotRect.Max.X
+				lblSide = "r"
 			}
 		}
-		if sc.isCategory {
+		if sc.isCategory && len(sc.catLevels) > 1 {
 			n := len(sc.categories)
-			stepIdx := 1
-			if isHoriz && n > 1 {
-				avgW := plotRect.Width() / float64(n)
-				if avgW < 18 {
-					stepIdx = int(math.Ceil(18.0 / math.Max(avgW, 1)))
+			type catGroup struct {
+				label string
+				start int
+				end   int
+			}
+			buildGroups := func(lv int) []catGroup {
+				row := sc.catLevels[lv]
+				var groups []catGroup
+				for i := 0; i < n; i++ {
+					val := ""
+					if i < len(row) {
+						val = strings.TrimSpace(row[i])
+					}
+					if lv == 0 {
+						groups = append(groups, catGroup{label: val, start: i, end: i + 1})
+						continue
+					}
+					if len(groups) == 0 {
+						groups = append(groups, catGroup{label: val, start: i, end: i + 1})
+					} else if val == "" || val == groups[len(groups)-1].label {
+						groups[len(groups)-1].end = i + 1
+					} else {
+						groups = append(groups, catGroup{label: val, start: i, end: i + 1})
+					}
 				}
+				return groups
+			}
+			var divPB gfxgo.PathBuilder
+			if isHoriz {
+				lvlH := sz*1.45 + 4.0
+				dir := 1.0
+				if lblSide == "t" {
+					dir = -1.0
+				}
+				for lv := 0; lv < len(sc.catLevels); lv++ {
+					groups := buildGroups(lv)
+					cy := lblAnchor + dir*(float64(lv)*lvlH+lvlH*0.5+2.0)
+					edgeY := lblAnchor + dir*(float64(lv+1)*lvlH+2.0)
+					for gi, g := range groups {
+						t0 := float64(g.start) / float64(n)
+						t1 := float64(g.end) / float64(n)
+						if sc.reversed {
+							t0, t1 = 1.0-t1, 1.0-t0
+						}
+						x0 := plotRect.Min.X + plotRect.Width()*t0
+						x1 := plotRect.Min.X + plotRect.Width()*t1
+						if lv > 0 {
+							if gi == 0 {
+								divPB.MoveTo(gfxgo.Pt(x0, lblAnchor))
+								divPB.LineTo(gfxgo.Pt(x0, edgeY))
+							}
+							divPB.MoveTo(gfxgo.Pt(x1, lblAnchor))
+							divPB.LineTo(gfxgo.Pt(x1, edgeY))
+						}
+						if g.label != "" {
+							txt := chartTruncateTextToWidth(g.label, math.Max(math.Abs(x1-x0)-4.0, sz), fams, bold, italic, sz, fonts)
+							chartDrawTextAligned(txt, (x0+x1)*0.5, cy, "ctr", "mid", 0, fams, sz, bold, italic, col, fonts, out)
+						}
+					}
+				}
+			} else {
+				dir := -1.0
+				if lblSide == "r" {
+					dir = 1.0
+				}
+				offX := 4.0
+				for lv := 0; lv < len(sc.catLevels); lv++ {
+					groups := buildGroups(lv)
+					colW := sz * 2.0
+					for _, g := range groups {
+						if w := chartMeasureLine(fonts, fams, bold, italic, sz, g.label); w+6.0 > colW {
+							colW = w + 6.0
+						}
+					}
+					cx := lblAnchor + dir*(offX+colW*0.5)
+					edgeX := lblAnchor + dir*(offX+colW)
+					for gi, g := range groups {
+						t0 := float64(g.start) / float64(n)
+						t1 := float64(g.end) / float64(n)
+						if sc.reversed {
+							t0, t1 = 1.0-t1, 1.0-t0
+						}
+						y0 := plotRect.Max.Y - plotRect.Height()*t0
+						y1 := plotRect.Max.Y - plotRect.Height()*t1
+						if lv > 0 {
+							if gi == 0 {
+								divPB.MoveTo(gfxgo.Pt(lblAnchor, y0))
+								divPB.LineTo(gfxgo.Pt(edgeX, y0))
+							}
+							divPB.MoveTo(gfxgo.Pt(lblAnchor, y1))
+							divPB.LineTo(gfxgo.Pt(edgeX, y1))
+						}
+						if g.label != "" {
+							chartDrawTextAligned(g.label, cx, (y0+y1)*0.5, "ctr", "mid", 0, fams, sz, bold, italic, col, fonts, out)
+						}
+					}
+					offX += colW + 4.0
+				}
+			}
+			if gp := divPB.Build(); !gp.Empty() && axStroke != nil {
+				*out = append(*out, SceneElement{
+					Kind: SceneElementPath,
+					Path: &ScenePath{Path: gp, Stroke: axStroke, Matrix: gfxgo.Identity(), Opacity: 1},
+				})
+			}
+		} else if sc.isCategory {
+			n := len(sc.categories)
+			effRot := rot
+			labels := sc.categories
+			stepIdx := 1
+			if ax.tickLblSkip > 1 {
+				stepIdx = ax.tickLblSkip
+			}
+			if isHoriz {
+				effRot, labels, stepIdx = planCategoryAxisLabels(ax, sc, plotRect.Width(), fams, sz, bold, italic, rot, fonts)
 			}
 			for i := 0; i < n; i += stepIdx {
 				t := (float64(i) + 0.5) / float64(n)
 				if sc.reversed {
 					t = 1.0 - t
 				}
-				lbl := sc.categories[i]
+				lbl := labels[i]
 				if isHoriz {
 					x := plotRect.Min.X + plotRect.Width()*t
-					if ax.pos == "t" {
-						chartDrawTextAligned(lbl, x, lblAnchor-5.0, "ctr", "bot", rot, fam, sz, bold, italic, col, fonts, out)
+					if lblSide == "t" {
+						hAl, vAl := "ctr", "bot"
+						if effRot < -5 && effRot > -85 {
+							hAl, vAl = "l", "bot"
+						} else if effRot <= -85 {
+							hAl, vAl = "l", "mid"
+						}
+						chartDrawTextAligned(lbl, x, lblAnchor-5.0, hAl, vAl, effRot, fams, sz, bold, italic, col, fonts, out)
 					} else {
-						chartDrawTextAligned(lbl, x, lblAnchor+5.0, "ctr", "top", rot, fam, sz, bold, italic, col, fonts, out)
+						hAl, vAl := "ctr", "top"
+						if effRot < -5 && effRot > -85 {
+							hAl, vAl = "r", "top"
+						} else if effRot <= -85 {
+							hAl, vAl = "r", "mid"
+						}
+						chartDrawTextAligned(lbl, x, lblAnchor+5.0, hAl, vAl, effRot, fams, sz, bold, italic, col, fonts, out)
 					}
 				} else {
 					y := plotRect.Max.Y - plotRect.Height()*t
-					if ax.pos == "r" {
-						chartDrawTextAligned(lbl, lblAnchor+5.0, y, "l", "mid", rot, fam, sz, bold, italic, col, fonts, out)
+					if lblSide == "r" {
+						chartDrawTextAligned(lbl, lblAnchor+5.0, y, "l", "mid", rot, fams, sz, bold, italic, col, fonts, out)
 					} else {
-						chartDrawTextAligned(lbl, lblAnchor-5.0, y, "r", "mid", rot, fam, sz, bold, italic, col, fonts, out)
+						chartDrawTextAligned(lbl, lblAnchor-5.0, y, "r", "mid", rot, fams, sz, bold, italic, col, fonts, out)
 					}
 				}
 			}
@@ -4759,40 +5549,40 @@ func drawChartAxis(cs *chartSpace, ax *chartAxis, scales map[*chartAxis]chartAxi
 				lbl := formatChartNumberWithDate1904(tv, fmtCode, sc.date1904)
 				if isHoriz {
 					x := plotRect.Min.X + plotRect.Width()*t
-					if ax.pos == "t" {
-						chartDrawTextAligned(lbl, x, lblAnchor-5.0, "ctr", "bot", rot, fam, sz, bold, italic, col, fonts, out)
+					if lblSide == "t" {
+						chartDrawTextAligned(lbl, x, lblAnchor-5.0, "ctr", "bot", rot, fams, sz, bold, italic, col, fonts, out)
 					} else {
-						chartDrawTextAligned(lbl, x, lblAnchor+5.0, "ctr", "top", rot, fam, sz, bold, italic, col, fonts, out)
+						chartDrawTextAligned(lbl, x, lblAnchor+5.0, "ctr", "top", rot, fams, sz, bold, italic, col, fonts, out)
 					}
 				} else {
 					y := plotRect.Max.Y - plotRect.Height()*t
-					if ax.pos == "r" {
-						chartDrawTextAligned(lbl, lblAnchor+5.0, y, "l", "mid", rot, fam, sz, bold, italic, col, fonts, out)
+					if lblSide == "r" {
+						chartDrawTextAligned(lbl, lblAnchor+5.0, y, "l", "mid", rot, fams, sz, bold, italic, col, fonts, out)
 					} else {
-						chartDrawTextAligned(lbl, lblAnchor-5.0, y, "r", "mid", rot, fam, sz, bold, italic, col, fonts, out)
+						chartDrawTextAligned(lbl, lblAnchor-5.0, y, "r", "mid", rot, fams, sz, bold, italic, col, fonts, out)
 					}
 				}
 			}
 		}
 	}
 	if ax.title != nil && strings.TrimSpace(ax.title.text) != "" {
-		tfam, tsz, tbold, titalic, tcol, trot := chartResolveTextStyle(cs.txPr, ax.title.txPr, chartDefaultAxisPt+1, true, rgb8Color(0x40, 0x40, 0x40), theme, clrMap)
-		maxW, maxH := measureAxisTickLabels(ax, sc, fam, sz, bold, italic, rot, fonts)
+		tfams, tsz, tbold, titalic, tcol, trot := chartResolveTextStyle(cs.txPr, ax.title.txPr, chartDefaultAxisPt+1, true, rgb8Color(0x40, 0x40, 0x40), theme, clrMap)
+		maxW, maxH := measureAxisTickLabels(ax, sc, fams, sz, bold, italic, rot, plotRect.Width(), fonts)
 		switch ax.pos {
 		case "b":
-			chartDrawTextAligned(ax.title.text, plotRect.Center().X, plotRect.Max.Y+maxH+10.0, "ctr", "top", trot, tfam, tsz, tbold, titalic, tcol, fonts, out)
+			chartDrawTextAligned(ax.title.text, plotRect.Center().X, plotRect.Max.Y+maxH+10.0, "ctr", "top", trot, tfams, tsz, tbold, titalic, tcol, fonts, out)
 		case "t":
-			chartDrawTextAligned(ax.title.text, plotRect.Center().X, plotRect.Min.Y-maxH-10.0, "ctr", "bot", trot, tfam, tsz, tbold, titalic, tcol, fonts, out)
+			chartDrawTextAligned(ax.title.text, plotRect.Center().X, plotRect.Min.Y-maxH-10.0, "ctr", "bot", trot, tfams, tsz, tbold, titalic, tcol, fonts, out)
 		case "l":
 			if trot == 0 {
 				trot = -90
 			}
-			chartDrawTextAligned(ax.title.text, plotRect.Min.X-maxW-12.0, plotRect.Center().Y, "ctr", "mid", trot, tfam, tsz, tbold, titalic, tcol, fonts, out)
+			chartDrawTextAligned(ax.title.text, plotRect.Min.X-maxW-12.0, plotRect.Center().Y, "ctr", "mid", trot, tfams, tsz, tbold, titalic, tcol, fonts, out)
 		case "r":
 			if trot == 0 {
 				trot = 90
 			}
-			chartDrawTextAligned(ax.title.text, plotRect.Max.X+maxW+12.0, plotRect.Center().Y, "ctr", "mid", trot, tfam, tsz, tbold, titalic, tcol, fonts, out)
+			chartDrawTextAligned(ax.title.text, plotRect.Max.X+maxW+12.0, plotRect.Center().Y, "ctr", "mid", trot, tfams, tsz, tbold, titalic, tcol, fonts, out)
 		}
 	}
 }
@@ -4816,19 +5606,29 @@ func chartDataLabelText(plotDL, serDL *chartDataLabels, ser *chartSeries, ptIdx 
 			return
 		}
 		deleted = false
-		if dl.showVal {
+		if dl.hasShowVal {
+			showVal = dl.showVal
+		} else if dl.showVal {
 			showVal = true
 		}
-		if dl.showCatName {
+		if dl.hasShowCat {
+			showCat = dl.showCatName
+		} else if dl.showCatName {
 			showCat = true
 		}
-		if dl.showSerName {
+		if dl.hasShowSer {
+			showSer = dl.showSerName
+		} else if dl.showSerName {
 			showSer = true
 		}
-		if dl.showPercent {
+		if dl.hasShowPct {
+			showPct = dl.showPercent
+		} else if dl.showPercent {
 			showPct = true
 		}
-		if dl.showLegendKey {
+		if dl.hasShowKey {
+			showKey = dl.showLegendKey
+		} else if dl.showLegendKey {
 			showKey = true
 		}
 		if dl.separator != "" {
@@ -4912,12 +5712,25 @@ func chartDataLabelText(plotDL, serDL *chartDataLabels, ser *chartSeries, ptIdx 
 // drawChartPointDataLabel 在目标坐标处绘制带可选图例小色块的数据标签
 // 入参: cs 图表空间模型指针, text 标签文本, showKey 是否绘制前置色块, keyColor 色块颜色, x 锚点横坐标, y 锚点纵坐标, hAlign 水平对齐方式, vAlign 垂直对齐方式, tx 标签文本样式, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
 func drawChartPointDataLabel(cs *chartSpace, text string, showKey bool, keyColor gfxgo.Color, x, y float64, hAlign, vAlign string, tx chartTextStyle, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
+	drawChartPointDataLabelPlaced(cs, nil, text, showKey, keyColor, x, y, hAlign, vAlign, tx, theme, clrMap, fonts, out)
+}
+
+// drawChartPointDataLabelPlaced 经可选二维碰撞避让放置器微调后绘制带可选图例色块的数据标签
+// 入参: cs 图表空间模型指针, placer 二维碰撞放置器指针, text 标签文本, showKey 是否绘制前置色块, keyColor 色块颜色, x 锚点横坐标, y 锚点纵坐标, hAlign 水平对齐方式, vAlign 垂直对齐方式, tx 标签文本样式, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
+func drawChartPointDataLabelPlaced(cs *chartSpace, placer *chartLabelPlacer, text string, showKey bool, keyColor gfxgo.Color, x, y float64, hAlign, vAlign string, tx chartTextStyle, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
 	if text == "" {
 		return
 	}
-	fam, sz, bold, italic, col, rot := chartResolveTextStyle(cs.txPr, tx, chartDefaultLabelPt, false, rgb8Color(0x40, 0x40, 0x40), theme, clrMap)
+	fams, sz, bold, italic, col, rot := chartResolveTextStyle(cs.txPr, tx, chartDefaultLabelPt, false, rgb8Color(0x40, 0x40, 0x40), theme, clrMap)
+	w, h := chartMeasureTextBox(fonts, fams, bold, italic, sz, text)
+	totalW := w
 	if showKey {
-		w := fonts.measureText(fam, bold, italic, sz, text)
+		totalW += 8.0
+	}
+	if placer != nil {
+		x, y, hAlign, vAlign = chartLabelPlacerPlace(placer, x, y, totalW, h, hAlign, vAlign)
+	}
+	if showKey {
 		kx := x
 		switch hAlign {
 		case "ctr":
@@ -4928,8 +5741,15 @@ func drawChartPointDataLabel(cs *chartSpace, text string, showKey bool, keyColor
 		default:
 			x += 8.0
 		}
+		ky := y - 2.5
+		switch vAlign {
+		case "top":
+			ky = y + h*0.5 - 2.5
+		case "bot":
+			ky = y - h*0.5 - 2.5
+		}
 		var pb gfxgo.PathBuilder
-		pb.AddRect(gfxgo.RectXYWH(kx, y-2.5, 5.0, 5.0))
+		pb.AddRect(gfxgo.RectXYWH(kx, ky, 5.0, 5.0))
 		*out = append(*out, SceneElement{
 			Kind: SceneElementPath,
 			Path: &ScenePath{
@@ -4941,12 +5761,12 @@ func drawChartPointDataLabel(cs *chartSpace, text string, showKey bool, keyColor
 			},
 		})
 	}
-	chartDrawTextAligned(text, x, y, hAlign, vAlign, rot, fam, sz, bold, italic, col, fonts, out)
+	chartDrawTextAligned(text, x, y, hAlign, vAlign, rot, fams, sz, bold, italic, col, fonts, out)
 }
 
-// renderBarPlot 渲染垂直柱状图、水平条形图与3D柱图（簇状/堆叠/百分比堆叠、正负双向、误差线与趋势线）
-// 入参: cs 图表空间模型指针, pl 子图表结构指针, serOffset 全局系列配色起始偏移, xAx X轴配置指针, yAx Y轴配置指针, xSc X轴刻度结构, ySc Y轴刻度结构, plotRect 绘图区矩形, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
-func renderBarPlot(cs *chartSpace, pl *chartPlot, serOffset int, xAx, yAx *chartAxis, xSc, ySc chartAxisScale, plotRect gfxgo.Rect, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
+// renderBarPlot 渲染垂直柱状图、水平条形图与3D柱图（簇状/堆叠/百分比堆叠、主次轴错位、正负双向、误差线与趋势线）
+// 入参: cs 图表空间模型指针, pl 子图表结构指针, serOffset 全局系列配色起始偏移, barSlot 同分类轴多柱图错位槽位, xAx X轴配置指针, yAx Y轴配置指针, xSc X轴刻度结构, ySc Y轴刻度结构, plotRect 绘图区矩形, labelPlacer 数据标签避让器, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
+func renderBarPlot(cs *chartSpace, pl *chartPlot, serOffset int, barSlot chartBarGroupSlot, xAx, yAx *chartAxis, xSc, ySc chartAxisScale, plotRect gfxgo.Rect, labelPlacer *chartLabelPlacer, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
 	nSer := len(pl.series)
 	nCat := chartPlotCategoryCount(pl)
 	if nSer == 0 || nCat == 0 {
@@ -5011,7 +5831,15 @@ func renderBarPlot(cs *chartSpace, pl *chartPlot, serOffset int, xAx, yAx *chart
 		}
 	}
 	var barThick, stepOff float64
+	ownSlots := nSer
 	if isStacked {
+		ownSlots = 1
+	}
+	multiBarGroup := barSlot.totalSlots > ownSlots
+	if multiBarGroup {
+		barThick = catSpan / (float64(barSlot.totalSlots) + gapRatio)
+		stepOff = barThick
+	} else if isStacked {
 		barThick = catSpan / (1.0 + gapRatio)
 	} else {
 		effCount := float64(nSer) - overlapRatio*float64(nSer-1)
@@ -5069,14 +5897,22 @@ func renderBarPlot(cs *chartSpace, pl *chartPlot, serOffset int, xAx, yAx *chart
 			}
 			catT := chartCategoryPointNorm(ser, pl, ci, nCat, catSc, false)
 			clusterSpan := barThick
-			if !isStacked && nSer > 1 {
+			if multiBarGroup {
+				clusterSpan = barThick * float64(barSlot.totalSlots)
+			} else if !isStacked && nSer > 1 {
 				clusterSpan = barThick + stepOff*float64(nSer-1)
+			}
+			slotPos := si
+			if isStacked {
+				slotPos = 0
 			}
 			var barRect gfxgo.Rect
 			if isHBar {
 				cy := plotRect.Max.Y - plotRect.Height()*catT
 				y0 := cy - clusterSpan*0.5
-				if !isStacked {
+				if multiBarGroup {
+					y0 += float64(barSlot.slotOffset+slotPos) * stepOff
+				} else if !isStacked {
 					y0 += float64(si) * stepOff
 				}
 				x0 := plotRect.Min.X + plotRect.Width()*clamp01(mapChartAxisNorm(v0, valSc))
@@ -5089,7 +5925,9 @@ func renderBarPlot(cs *chartSpace, pl *chartPlot, serOffset int, xAx, yAx *chart
 			} else {
 				cx := plotRect.Min.X + plotRect.Width()*catT
 				x0 := cx - clusterSpan*0.5
-				if !isStacked {
+				if multiBarGroup {
+					x0 += float64(barSlot.slotOffset+slotPos) * stepOff
+				} else if !isStacked {
 					x0 += float64(si) * stepOff
 				}
 				y0 := plotRect.Max.Y - plotRect.Height()*clamp01(mapChartAxisNorm(v0, valSc))
@@ -5178,7 +6016,7 @@ func renderBarPlot(cs *chartSpace, pl *chartPlot, serOffset int, xAx, yAx *chart
 						}
 					}
 				}
-				drawChartPointDataLabel(cs, lbl, showKey, fillCol, lx, ly, hAl, vAl, ltx, theme, clrMap, fonts, out)
+				drawChartPointDataLabelPlaced(cs, labelPlacer, lbl, showKey, fillCol, lx, ly, hAl, vAl, ltx, theme, clrMap, fonts, out)
 			}
 		}
 		for _, eb := range ser.errBars {
@@ -5225,8 +6063,8 @@ func drawChartBar3DFaces(r gfxgo.Rect, base gfxgo.Color, out *[]SceneElement) {
 }
 
 // renderLinePlot 渲染标准/堆叠/百分比折线图、平滑贝塞尔曲线、多种标记点、高低线、涨跌柱、误差线与趋势线
-// 入参: cs 图表空间模型指针, pl 子图表结构指针, serOffset 全局系列配色起始偏移, xAx X轴配置指针, yAx Y轴配置指针, xSc X轴刻度结构, ySc Y轴刻度结构, plotRect 绘图区矩形, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
-func renderLinePlot(cs *chartSpace, pl *chartPlot, serOffset int, xAx, yAx *chartAxis, xSc, ySc chartAxisScale, plotRect gfxgo.Rect, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
+// 入参: cs 图表空间模型指针, pl 子图表结构指针, serOffset 全局系列配色起始偏移, xAx X轴配置指针, yAx Y轴配置指针, xSc X轴刻度结构, ySc Y轴刻度结构, plotRect 绘图区矩形, labelPlacer 数据标签避让器, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
+func renderLinePlot(cs *chartSpace, pl *chartPlot, serOffset int, xAx, yAx *chartAxis, xSc, ySc chartAxisScale, plotRect gfxgo.Rect, labelPlacer *chartLabelPlacer, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
 	nSer := len(pl.series)
 	nCat := chartPlotCategoryCount(pl)
 	if nSer == 0 || nCat == 0 {
@@ -5447,7 +6285,7 @@ func renderLinePlot(cs *chartSpace, pl *chartPlot, serOffset int, xAx, yAx *char
 					ly = pt.Y
 					vAl = "mid"
 				}
-				drawChartPointDataLabel(cs, lbl, showKey, mkCol, lx, ly, hAl, vAl, ltx, theme, clrMap, fonts, out)
+				drawChartPointDataLabelPlaced(cs, labelPlacer, lbl, showKey, mkCol, lx, ly, hAl, vAl, ltx, theme, clrMap, fonts, out)
 			}
 		}
 		for _, eb := range ser.errBars {
@@ -5462,8 +6300,8 @@ func renderLinePlot(cs *chartSpace, pl *chartPlot, serOffset int, xAx, yAx *char
 }
 
 // renderAreaPlot 渲染标准、堆叠与百分比堆叠面积图
-// 入参: cs 图表空间模型指针, pl 子图表结构指针, serOffset 全局系列配色起始偏移, xAx X轴配置指针, yAx Y轴配置指针, xSc X轴刻度结构, ySc Y轴刻度结构, plotRect 绘图区矩形, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
-func renderAreaPlot(cs *chartSpace, pl *chartPlot, serOffset int, xAx, yAx *chartAxis, xSc, ySc chartAxisScale, plotRect gfxgo.Rect, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
+// 入参: cs 图表空间模型指针, pl 子图表结构指针, serOffset 全局系列配色起始偏移, xAx X轴配置指针, yAx Y轴配置指针, xSc X轴刻度结构, ySc Y轴刻度结构, plotRect 绘图区矩形, labelPlacer 数据标签避让器, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
+func renderAreaPlot(cs *chartSpace, pl *chartPlot, serOffset int, xAx, yAx *chartAxis, xSc, ySc chartAxisScale, plotRect gfxgo.Rect, labelPlacer *chartLabelPlacer, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
 	nSer := len(pl.series)
 	nCat := chartPlotCategoryCount(pl)
 	if nSer == 0 || nCat == 0 {
@@ -5558,15 +6396,15 @@ func renderAreaPlot(cs *chartSpace, pl *chartPlot, serOffset int, xAx, yAx *char
 			}
 			lbl, showKey, _, ltx := chartDataLabelText(pl.dLbls, ser.dLbls, ser, ci, cats[ci], ser.vals[ci], pct, yAx.numFmt, cs.date1904)
 			if lbl != "" {
-				drawChartPointDataLabel(cs, lbl, showKey, baseCol, topPts[ci].X, (topPts[ci].Y+botPts[ci].Y)*0.5, "ctr", "mid", ltx, theme, clrMap, fonts, out)
+				drawChartPointDataLabelPlaced(cs, labelPlacer, lbl, showKey, baseCol, topPts[ci].X, (topPts[ci].Y+botPts[ci].Y)*0.5, "ctr", "mid", ltx, theme, clrMap, fonts, out)
 			}
 		}
 	}
 }
 
 // renderScatterBubblePlot 渲染散点图（折线/平滑/仅标记）与按面积比例映射半径的气泡图
-// 入参: cs 图表空间模型指针, pl 子图表结构指针, serOffset 全局系列配色起始偏移, xAx X轴配置指针, yAx Y轴配置指针, xSc X轴刻度结构, ySc Y轴刻度结构, plotRect 绘图区矩形, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
-func renderScatterBubblePlot(cs *chartSpace, pl *chartPlot, serOffset int, xAx, yAx *chartAxis, xSc, ySc chartAxisScale, plotRect gfxgo.Rect, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
+// 入参: cs 图表空间模型指针, pl 子图表结构指针, serOffset 全局系列配色起始偏移, xAx X轴配置指针, yAx Y轴配置指针, xSc X轴刻度结构, ySc Y轴刻度结构, plotRect 绘图区矩形, labelPlacer 数据标签避让器, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
+func renderScatterBubblePlot(cs *chartSpace, pl *chartPlot, serOffset int, xAx, yAx *chartAxis, xSc, ySc chartAxisScale, plotRect gfxgo.Rect, labelPlacer *chartLabelPlacer, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
 	isBubble := pl.kind == "bubbleChart"
 	maxBubble := 0.0
 	if isBubble {
@@ -5688,7 +6526,7 @@ func renderScatterBubblePlot(cs *chartSpace, pl *chartPlot, serOffset int, xAx, 
 			}
 			lbl, showKey, _, ltx := chartDataLabelText(pl.dLbls, ser.dLbls, ser, i, catStr, ser.vals[i], 0, yAx.numFmt, cs.date1904)
 			if lbl != "" {
-				drawChartPointDataLabel(cs, lbl, showKey, col, pt.X, pt.Y-mkSize-2.0, "ctr", "bot", ltx, theme, clrMap, fonts, out)
+				drawChartPointDataLabelPlaced(cs, labelPlacer, lbl, showKey, col, pt.X, pt.Y-mkSize-2.0, "ctr", "bot", ltx, theme, clrMap, fonts, out)
 			}
 		}
 		for _, eb := range ser.errBars {
@@ -5705,46 +6543,64 @@ func renderScatterBubblePlot(cs *chartSpace, pl *chartPlot, serOffset int, xAx, 
 	}
 }
 
-// renderPieFamilyChart 渲染饼图、3D饼图、环形图与复合饼图/复合条饼图
+// renderPieFamilyChart 渲染饼图、3D饼图、单/多系列同心圆环图与复合饼图/复合条饼图，并对外部标签执行两列防碰撞重排
 // 入参: cs 图表空间模型指针, pl 子图表结构指针, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, avail 可用绘图矩形, out 场景元素输出切片指针
 func renderPieFamilyChart(cs *chartSpace, pl *chartPlot, theme *themeData, clrMap map[string]string, fonts *fontCatalog, avail gfxgo.Rect, out *[]SceneElement) {
 	if len(pl.series) == 0 {
-		return
-	}
-	ser := &pl.series[0]
-	n := len(ser.vals)
-	if n == 0 {
 		return
 	}
 	cats := chartPlotCategories(pl)
 	is3D := pl.kind == "pie3DChart"
 	isDoughnut := pl.kind == "doughnutChart"
 	isOfPie := pl.kind == "ofPieChart"
-	if isOfPie && n > 2 {
-		renderOfPieChart(cs, pl, ser, cats, theme, clrMap, fonts, avail, out)
+	if isOfPie && len(pl.series[0].vals) > 2 {
+		renderOfPieChart(cs, pl, &pl.series[0], cats, theme, clrMap, fonts, avail, out)
 		return
 	}
-	total := 0.0
-	for i, v := range ser.vals {
-		if i < len(ser.valValid) && !ser.valValid[i] {
-			continue
+	type pieRing struct {
+		ser   *chartSeries
+		total float64
+	}
+	var rings []pieRing
+	ringLimit := 1
+	if isDoughnut {
+		ringLimit = len(pl.series)
+	}
+	for si := 0; si < ringLimit; si++ {
+		s := &pl.series[si]
+		tot := 0.0
+		for i, v := range s.vals {
+			if i < len(s.valValid) && !s.valValid[i] {
+				continue
+			}
+			tot += math.Abs(v)
 		}
-		total += math.Abs(v)
+		if tot > 1e-12 {
+			rings = append(rings, pieRing{ser: s, total: tot})
+		}
 	}
-	if total <= 1e-12 {
+	if len(rings) == 0 {
 		return
 	}
-	hasLabels := hasAnyChartDataLabels(pl.dLbls, ser.dLbls)
-	margin := 10.0
+	hasLabels := false
+	for _, rg := range rings {
+		if hasAnyChartDataLabels(pl.dLbls, rg.ser.dLbls) {
+			hasLabels = true
+			break
+		}
+	}
+	marginX := 10.0
+	marginY := 10.0
 	if hasLabels {
-		margin = math.Min(avail.Width(), avail.Height()) * 0.14
-		if margin < 18 {
-			margin = 18
+		marginY = math.Max(18.0, math.Min(avail.Width(), avail.Height())*0.12)
+		marginX = math.Max(marginY, avail.Width()*0.18)
+		if isDoughnut && len(rings) > 1 {
+			marginX = math.Max(18.0, math.Min(avail.Width(), avail.Height())*0.14)
 		}
 	}
 	cx, cy := avail.Center().X, avail.Center().Y
-	rx := math.Max((avail.Width()-2*margin)*0.5, 16)
-	ry := math.Max((avail.Height()-2*margin)*0.5, 16)
+	rx := math.Max((avail.Width()-2*marginX)*0.5, 16)
+	ry := math.Max((avail.Height()-2*marginY)*0.5, 16)
 	r := math.Min(rx, ry)
 	outerRX, outerRY := r, r
 	depth3D := 0.0
@@ -5753,109 +6609,253 @@ func renderPieFamilyChart(cs *chartSpace, pl *chartPlot, theme *themeData, clrMa
 		depth3D = math.Max(8.0, r*0.18)
 		cy -= depth3D * 0.3
 	}
-	innerRatio := 0.0
+	baseInnerRatio := 0.0
 	if isDoughnut {
 		hs := pl.holeSize
 		if !pl.hasHoleSize {
 			hs = chartDefaultHoleSize
 		}
-		innerRatio = clamp01(hs / 100.0)
+		baseInnerRatio = clamp01(hs / 100.0)
+		if len(rings) > 1 && baseInnerRatio < 0.16 {
+			baseInnerRatio = 0.16
+		}
 	}
-	curAng := (pl.firstSliceAng - 90.0) * math.Pi / 180.0
-	for i, v := range ser.vals {
-		if i < len(ser.valValid) && !ser.valValid[i] {
-			continue
+	var outLabels []chartPieOutLabel
+	nRings := len(rings)
+	for ri, rg := range rings {
+		ser := rg.ser
+		total := rg.total
+		ringOuterRX, ringOuterRY := outerRX, outerRY
+		ringInnerRatio := baseInnerRatio
+		if isDoughnut && nRings > 1 {
+			holeR := r * baseInnerRatio
+			ringW := (r - holeR) / float64(nRings)
+			rIn := holeR + float64(ri)*ringW
+			rOut := rIn + ringW
+			ringOuterRX, ringOuterRY = rOut, rOut
+			ringInnerRatio = clamp01(rIn / math.Max(rOut, 1e-6))
 		}
-		av := math.Abs(v)
-		if av <= 1e-12 {
-			continue
-		}
-		sweep := 2 * math.Pi * (av / total)
-		midAng := curAng + sweep*0.5
-		expl := 0.0
-		if ser.hasExplosion {
-			expl = ser.explosion / 100.0
-		}
-		if dp, ok := ser.dPts[i]; ok && dp.hasExplosion {
-			expl = dp.explosion / 100.0
-		}
-		scx := cx + math.Cos(midAng)*r*expl*0.35
-		scy := cy + math.Sin(midAng)*outerRY*expl*0.35
-		col := chartPaletteColor(i, theme, clrMap, cs.styleID)
-		hasSP := ser.hasSP
-		sp := ser.spPr
-		if dp, ok := ser.dPts[i]; ok && dp.hasSP {
-			hasSP = true
-			sp = dp.spPr
-		}
-		fillCol, hasFill := chartResolveFillColor(hasSP, sp, col, theme, clrMap)
-		if is3D && hasFill && depth3D > 0 {
-			drawPie3DSkirt(scx, scy, outerRX, outerRY, depth3D, curAng, sweep, adjustColorForGeomFillMode(fillCol, "darkenLess"), out)
-		}
-		slicePath := buildPieSlicePath(scx, scy, outerRX, outerRY, innerRatio, curAng, sweep)
-		var fillP ScenePaint
-		if hasFill {
-			fillP = SolidScenePaint(fillCol)
-		}
-		st := &SceneStroke{Paint: SolidScenePaint(gfxgo.White), Width: 1.0, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8}
-		if hasSP && sp.Stroke.HasLine {
-			st = dmlStrokeToSceneStroke(sp.Stroke, avail, theme, clrMap, nil)
-		}
-		*out = append(*out, SceneElement{
-			Kind: SceneElementPath,
-			Path: &ScenePath{Path: slicePath, Fill: fillP, FillRule: gfxgo.FillEvenOdd, Stroke: st, Matrix: gfxgo.Identity(), Opacity: 1},
-		})
-		lbl, showKey, pos, ltx := chartDataLabelText(pl.dLbls, ser.dLbls, ser, i, cats[i], v, av/total, "", cs.date1904)
-		if lbl != "" {
-			inside := pos == "ctr" || pos == "inEnd" || isDoughnut && pos == ""
-			if inside {
-				lr := 0.62
-				if innerRatio > 0 {
-					lr = (1.0 + innerRatio) * 0.5
+		curAng := (pl.firstSliceAng - 90.0) * math.Pi / 180.0
+		for i, v := range ser.vals {
+			if i < len(ser.valValid) && !ser.valValid[i] {
+				continue
+			}
+			av := math.Abs(v)
+			if av <= 1e-12 {
+				continue
+			}
+			sweep := 2 * math.Pi * (av / total)
+			midAng := curAng + sweep*0.5
+			expl := 0.0
+			if nRings == 1 || ri == nRings-1 {
+				if ser.hasExplosion {
+					expl = ser.explosion / 100.0
 				}
-				lx := scx + outerRX*lr*math.Cos(midAng)
-				ly := scy + outerRY*lr*math.Sin(midAng)
-				if !ltx.hasColor && colorLuminance(fillCol) < 0.52 {
-					ltx.hasColor = true
-					ltx.color = dmlColorSpec{Kind: dmlColorSRGB, RGB: gfxgo.White}
+				if dp, ok := ser.dPts[i]; ok && dp.hasExplosion {
+					expl = dp.explosion / 100.0
 				}
-				drawChartPointDataLabel(cs, lbl, showKey, fillCol, lx, ly, "ctr", "mid", ltx, theme, clrMap, fonts, out)
-			} else {
-				pEdge := gfxgo.Pt(scx+outerRX*math.Cos(midAng), scy+outerRY*math.Sin(midAng))
-				pOut := gfxgo.Pt(scx+(outerRX+12.0)*math.Cos(midAng), scy+(outerRY+12.0)*math.Sin(midAng))
-				hAl := "l"
-				pEnd := gfxgo.Pt(pOut.X+8.0, pOut.Y)
-				if math.Cos(midAng) < 0 {
-					hAl = "r"
-					pEnd = gfxgo.Pt(pOut.X-8.0, pOut.Y)
-				}
-				showLeader := true
-				if pl.dLbls != nil && pl.dLbls.hasLeaderLines && !pl.dLbls.showLeaderLines {
-					showLeader = false
-				}
-				if ser.dLbls != nil && ser.dLbls.hasLeaderLines {
-					showLeader = ser.dLbls.showLeaderLines
-				}
-				if showLeader {
-					var lpb gfxgo.PathBuilder
-					lpb.MoveTo(pEdge)
-					lpb.LineTo(pOut)
-					lpb.LineTo(pEnd)
-					*out = append(*out, SceneElement{
-						Kind: SceneElementPath,
-						Path: &ScenePath{
-							Path:    lpb.Build(),
-							Stroke:  &SceneStroke{Paint: SolidScenePaint(rgb8Color(0xA6, 0xA6, 0xA6)), Width: 0.65, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8},
-							Matrix:  gfxgo.Identity(),
-							Opacity: 1,
-						},
+			}
+			scx := cx + math.Cos(midAng)*ringOuterRX*expl*0.35
+			scy := cy + math.Sin(midAng)*ringOuterRY*expl*0.35
+			col := chartPaletteColor(i, theme, clrMap, cs.styleID)
+			hasSP := ser.hasSP
+			sp := ser.spPr
+			if dp, ok := ser.dPts[i]; ok && dp.hasSP {
+				hasSP = true
+				sp = dp.spPr
+			}
+			fillCol, hasFill := chartResolveFillColor(hasSP, sp, col, theme, clrMap)
+			if is3D && hasFill && depth3D > 0 {
+				drawPie3DSkirt(scx, scy, ringOuterRX, ringOuterRY, depth3D, curAng, sweep, adjustColorForGeomFillMode(fillCol, "darkenLess"), out)
+			}
+			slicePath := buildPieSlicePath(scx, scy, ringOuterRX, ringOuterRY, ringInnerRatio, curAng, sweep)
+			var fillP ScenePaint
+			if hasFill {
+				fillP = SolidScenePaint(fillCol)
+			}
+			st := &SceneStroke{Paint: SolidScenePaint(gfxgo.White), Width: 1.0, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8}
+			if hasSP && sp.Stroke.HasLine {
+				st = dmlStrokeToSceneStroke(sp.Stroke, avail, theme, clrMap, nil)
+			}
+			*out = append(*out, SceneElement{
+				Kind: SceneElementPath,
+				Path: &ScenePath{Path: slicePath, Fill: fillP, FillRule: gfxgo.FillEvenOdd, Stroke: st, Matrix: gfxgo.Identity(), Opacity: 1},
+			})
+			catName := ""
+			if i < len(ser.cats) && ser.cats[i] != "" {
+				catName = ser.cats[i]
+			} else if i < len(cats) {
+				catName = cats[i]
+			}
+			lbl, showKey, pos, ltx := chartDataLabelText(pl.dLbls, ser.dLbls, ser, i, catName, v, av/total, ser.valNumFmt, cs.date1904)
+			if lbl != "" {
+				inside := pos == "ctr" || pos == "inEnd" || (isDoughnut && pos != "outEnd") || (nRings > 1 && ri < nRings-1)
+				if inside {
+					lr := 0.62
+					if ringInnerRatio > 0 {
+						lr = (1.0 + ringInnerRatio) * 0.5
+					}
+					lx := scx + ringOuterRX*lr*math.Cos(midAng)
+					ly := scy + ringOuterRY*lr*math.Sin(midAng)
+					if !ltx.hasColor && colorLuminance(fillCol) < 0.52 {
+						ltx.hasColor = true
+						ltx.color = dmlColorSpec{Kind: dmlColorSRGB, RGB: gfxgo.White}
+					}
+					drawChartPointDataLabel(cs, lbl, showKey, fillCol, lx, ly, "ctr", "mid", ltx, theme, clrMap, fonts, out)
+				} else {
+					pEdge := gfxgo.Pt(scx+ringOuterRX*math.Cos(midAng), scy+ringOuterRY*math.Sin(midAng))
+					pKnee := gfxgo.Pt(scx+(ringOuterRX+10.0)*math.Cos(midAng), scy+(ringOuterRY+10.0)*math.Sin(midAng))
+					showLeader := true
+					if pl.dLbls != nil && pl.dLbls.hasLeaderLines && !pl.dLbls.showLeaderLines {
+						showLeader = false
+					}
+					if ser.dLbls != nil && ser.dLbls.hasLeaderLines {
+						showLeader = ser.dLbls.showLeaderLines
+					}
+					lfams, lsz, lbold, litalic, _, _ := chartResolveTextStyle(cs.txPr, ltx, chartDefaultLabelPt, false, rgb8Color(0x40, 0x40, 0x40), theme, clrMap)
+					lw, lh := chartMeasureTextBox(fonts, lfams, lbold, litalic, lsz, lbl)
+					if showKey {
+						lw += 8.0
+					}
+					outLabels = append(outLabels, chartPieOutLabel{
+						text:       lbl,
+						showKey:    showKey,
+						keyColor:   fillCol,
+						edgePt:     pEdge,
+						kneePt:     pKnee,
+						anchorY:    pKnee.Y,
+						height:     math.Max(lh, lsz*1.2),
+						width:      lw,
+						rightSide:  math.Cos(midAng) >= 0,
+						showLeader: showLeader,
+						tx:         ltx,
 					})
 				}
-				drawChartPointDataLabel(cs, lbl, showKey, fillCol, pEnd.X, pEnd.Y, hAl, "mid", ltx, theme, clrMap, fonts, out)
+			}
+			curAng += sweep
+		}
+	}
+	if len(outLabels) > 0 {
+		layoutAndDrawPieOutLabels(cs, outLabels, cx, cy, outerRX, outerRY, avail, theme, clrMap, fonts, out)
+	}
+}
+
+// layoutAndDrawPieOutLabels 将饼图外部标签按左右半圆分组执行垂直防碰撞重排并绘制折线引导线与文本
+// 入参: cs 图表空间模型指针, items 待排布的外部标签列表, cx 圆心横坐标, cy 圆心纵坐标, outerRX 水平外半径, outerRY 垂直外半径, avail 可用绘图矩形, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
+func layoutAndDrawPieOutLabels(cs *chartSpace, items []chartPieOutLabel, cx, cy, outerRX, outerRY float64, avail gfxgo.Rect, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
+	var leftCols []chartPieOutLabel
+	var rightCols []chartPieOutLabel
+	for _, it := range items {
+		if it.rightSide {
+			rightCols = append(rightCols, it)
+		} else {
+			leftCols = append(leftCols, it)
+		}
+	}
+	resolveSide := func(col []chartPieOutLabel, right bool) {
+		if len(col) == 0 {
+			return
+		}
+		sort.SliceStable(col, func(i, j int) bool { return col[i].anchorY < col[j].anchorY })
+		gap := 2.5
+		minY := avail.Min.Y + 4.0
+		maxY := avail.Max.Y - 4.0
+		for i := range col {
+			halfH := col[i].height * 0.5
+			if col[i].anchorY < minY+halfH {
+				col[i].anchorY = minY + halfH
+			}
+			if i > 0 {
+				minAllowed := col[i-1].anchorY + (col[i-1].height+col[i].height)*0.5 + gap
+				if col[i].anchorY < minAllowed {
+					col[i].anchorY = minAllowed
+				}
 			}
 		}
-		curAng += sweep
+		last := len(col) - 1
+		if col[last].anchorY+col[last].height*0.5 > maxY {
+			col[last].anchorY = maxY - col[last].height*0.5
+			for i := last - 1; i >= 0; i-- {
+				maxAllowed := col[i+1].anchorY - (col[i+1].height+col[i].height)*0.5 - gap
+				if col[i].anchorY > maxAllowed {
+					col[i].anchorY = maxAllowed
+				}
+			}
+		}
+		if col[0].anchorY-col[0].height*0.5 < minY {
+			col[0].anchorY = minY + col[0].height*0.5
+			for i := 1; i < len(col); i++ {
+				minAllowed := col[i-1].anchorY + (col[i-1].height+col[i].height)*0.5 + gap
+				if col[i].anchorY < minAllowed {
+					col[i].anchorY = minAllowed
+				}
+			}
+		}
+		maxW := 0.0
+		for _, it := range col {
+			if it.width > maxW {
+				maxW = it.width
+			}
+		}
+		var colX float64
+		hAl := "l"
+		if right {
+			colX = cx + outerRX + 16.0
+			if avail.Max.X-maxW-2.0 > cx+outerRX+10.0 && colX > avail.Max.X-maxW-2.0 {
+				colX = avail.Max.X - maxW - 2.0
+			}
+		} else {
+			hAl = "r"
+			colX = cx - outerRX - 16.0
+			if avail.Min.X+maxW+2.0 < cx-outerRX-10.0 && colX < avail.Min.X+maxW+2.0 {
+				colX = avail.Min.X + maxW + 2.0
+			}
+		}
+		for _, it := range col {
+			fy := it.anchorY
+			knee := gfxgo.Pt(it.kneePt.X, fy)
+			if right {
+				minKneeX := math.Max(it.edgePt.X+4.0, cx+outerRX+6.0)
+				if knee.X < minKneeX {
+					knee.X = minKneeX
+				}
+				if knee.X > colX-4.0 {
+					knee.X = math.Max(it.edgePt.X+2.0, colX-4.0)
+				}
+			} else {
+				maxKneeX := math.Min(it.edgePt.X-4.0, cx-outerRX-6.0)
+				if knee.X > maxKneeX {
+					knee.X = maxKneeX
+				}
+				if knee.X < colX+4.0 {
+					knee.X = math.Min(it.edgePt.X-2.0, colX+4.0)
+				}
+			}
+			endPt := gfxgo.Pt(colX, fy)
+			if it.showLeader {
+				var lpb gfxgo.PathBuilder
+				lpb.MoveTo(it.edgePt)
+				lpb.LineTo(knee)
+				lpb.LineTo(endPt)
+				*out = append(*out, SceneElement{
+					Kind: SceneElementPath,
+					Path: &ScenePath{
+						Path:    lpb.Build(),
+						Stroke:  &SceneStroke{Paint: SolidScenePaint(rgb8Color(0xA6, 0xA6, 0xA6)), Width: 0.65, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8},
+						Matrix:  gfxgo.Identity(),
+						Opacity: 1,
+					},
+				})
+			}
+			textX := colX + 2.0
+			if !right {
+				textX = colX - 2.0
+			}
+			drawChartPointDataLabel(cs, it.text, it.showKey, it.keyColor, textX, fy, hAl, "mid", it.tx, theme, clrMap, fonts, out)
+		}
 	}
+	resolveSide(leftCols, false)
+	resolveSide(rightCols, true)
 }
 
 // renderOfPieChart 渲染复合饼图与复合条饼图及双切线连接线
@@ -6057,20 +7057,58 @@ func drawPie3DSkirt(cx, cy, rx, ry, depth, stRad, swRad float64, col gfxgo.Color
 	})
 }
 
-// hasAnyChartDataLabels 判断图表或系列是否启用了任意一项数据标签显示
+// hasAnyChartDataLabels 综合图表级与系列级数据标签存在位及覆写判断是否存在可见标签
 // 入参: plotDL 子图级数据标签配置, serDL 系列级数据标签配置
 // 返回: bool 是否存在可见数据标签
 func hasAnyChartDataLabels(plotDL, serDL *chartDataLabels) bool {
-	check := func(dl *chartDataLabels) bool {
-		if dl == nil || dl.deleted {
-			return false
-		}
-		if dl.showVal || dl.showCatName || dl.showSerName || dl.showPercent {
-			return true
-		}
-		return len(dl.points) > 0
+	if plotDL == nil && serDL == nil {
+		return false
 	}
-	return check(plotDL) || check(serDL)
+	var showVal, showCat, showSer, showPct, deleted bool
+	hasPts := false
+	apply := func(dl *chartDataLabels) {
+		if dl == nil {
+			return
+		}
+		if dl.deleted {
+			deleted = true
+			return
+		}
+		deleted = false
+		if dl.hasShowVal {
+			showVal = dl.showVal
+		} else if dl.showVal {
+			showVal = true
+		}
+		if dl.hasShowCat {
+			showCat = dl.showCatName
+		} else if dl.showCatName {
+			showCat = true
+		}
+		if dl.hasShowSer {
+			showSer = dl.showSerName
+		} else if dl.showSerName {
+			showSer = true
+		}
+		if dl.hasShowPct {
+			showPct = dl.showPercent
+		} else if dl.showPercent {
+			showPct = true
+		}
+		for _, pt := range dl.points {
+			if pt != nil && !pt.deleted {
+				if pt.customText != "" || pt.showVal || pt.showCatName || pt.showSerName || pt.showPercent {
+					hasPts = true
+				}
+			}
+		}
+	}
+	apply(plotDL)
+	apply(serDL)
+	if deleted {
+		return false
+	}
+	return showVal || showCat || showSer || showPct || hasPts
 }
 
 // renderRadarChart 渲染极坐标蛛网网格雷达图（standard/marker/filled）
@@ -6752,15 +7790,15 @@ func drawChartTrendline(cs *chartSpace, tr chartTrendline, pts []chartPoint2D, n
 	}
 }
 
-// drawChartDataTable 在绘图区底部绘制与分类列精准对齐的数据表及系列色块
-// 入参: cs 图表空间模型指针, dt 数据表配置指针, cats 分类标签切片, series 数据系列切片, colors 系列配色切片, dtRect 数据表主体矩形, leftPad 左侧系列名列可用留白, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
-func drawChartDataTable(cs *chartSpace, dt *chartDataTable, cats []string, series []chartSeries, colors []gfxgo.Color, dtRect gfxgo.Rect, leftPad float64, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
+// drawChartDataTable 在绘图区底部绘制与分类列精准对齐的数据表、遵循系列数字格式并防止系列名溢出数据列
+// 入参: cs 图表空间模型指针, dt 数据表配置指针, cats 分类标签切片, series 数据系列切片, colors 系列配色切片, valNumFmts 系列回退轴数字格式切片, dtRect 数据表主体矩形, leftPad 左侧系列名列可用留白, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
+func drawChartDataTable(cs *chartSpace, dt *chartDataTable, cats []string, series []chartSeries, colors []gfxgo.Color, valNumFmts []string, dtRect gfxgo.Rect, leftPad float64, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
 	nCat := len(cats)
 	nSer := len(series)
 	if nCat == 0 || nSer == 0 {
 		return
 	}
-	fam, sz, bold, italic, col, _ := chartResolveTextStyle(cs.txPr, dt.txPr, chartDefaultLabelPt, false, rgb8Color(0x40, 0x40, 0x40), theme, clrMap)
+	fams, sz, bold, italic, col, _ := chartResolveTextStyle(cs.txPr, dt.txPr, chartDefaultLabelPt, false, rgb8Color(0x40, 0x40, 0x40), theme, clrMap)
 	rowH := dtRect.Height() / float64(nSer+1)
 	colW := dtRect.Width() / float64(nCat)
 	labelW := math.Max(leftPad-4.0, 44.0)
@@ -6795,7 +7833,8 @@ func drawChartDataTable(cs *chartSpace, dt *chartDataTable, cats []string, serie
 		}
 	}
 	for c, cat := range cats {
-		chartDrawTextAligned(cat, dtRect.Min.X+(float64(c)+0.5)*colW, dtRect.Min.Y+rowH*0.5, "ctr", "mid", 0, fam, sz, true, italic, col, fonts, out)
+		headTxt := chartTruncateTextToWidth(cat, math.Max(colW-4.0, sz), fams, true, italic, sz, fonts)
+		chartDrawTextAligned(headTxt, dtRect.Min.X+(float64(c)+0.5)*colW, dtRect.Min.Y+rowH*0.5, "ctr", "mid", 0, fams, sz, true, italic, col, fonts, out)
 	}
 	for si, ser := range series {
 		ry := dtRect.Min.Y + (float64(si)+1.5)*rowH
@@ -6813,11 +7852,23 @@ func drawChartDataTable(cs *chartSpace, dt *chartDataTable, cats []string, serie
 		if name == "" {
 			name = fmt.Sprintf("S%d", si+1)
 		}
-		chartDrawTextAligned(name, tx, ry, "l", "mid", 0, fam, sz, bold, italic, col, fonts, out)
+		maxNameW := dtRect.Min.X - tx - 3.0
+		if maxNameW > 4 {
+			name = chartTruncateTextToWidth(name, maxNameW, fams, bold, italic, sz, fonts)
+			chartDrawTextAligned(name, tx, ry, "l", "mid", 0, fams, sz, bold, italic, col, fonts, out)
+		}
+		nf := strings.TrimSpace(ser.valNumFmt)
+		if nf == "" && si < len(valNumFmts) {
+			nf = strings.TrimSpace(valNumFmts[si])
+		}
+		if nf == "" {
+			nf = "General"
+		}
 		for ci := 0; ci < nCat; ci++ {
 			if ci < len(ser.vals) && (ci >= len(ser.valValid) || ser.valValid[ci]) {
-				txt := formatChartNumber(ser.vals[ci], "General")
-				chartDrawTextAligned(txt, dtRect.Min.X+(float64(ci)+0.5)*colW, ry, "ctr", "mid", 0, fam, sz, bold, italic, col, fonts, out)
+				txt := formatChartNumberWithDate1904(ser.vals[ci], nf, cs.date1904)
+				txt = chartTruncateTextToWidth(txt, math.Max(colW-3.0, sz), fams, bold, italic, sz, fonts)
+				chartDrawTextAligned(txt, dtRect.Min.X+(float64(ci)+0.5)*colW, ry, "ctr", "mid", 0, fams, sz, bold, italic, col, fonts, out)
 			}
 		}
 	}
@@ -7375,10 +8426,7 @@ func renderCXWaterfall(ser cxSeries, dt *cxDataTable, theme *themeData, clrMap m
 	incCol := chartPaletteColor(0, theme, clrMap, 2)
 	decCol := chartPaletteColor(1, theme, clrMap, 2)
 	totCol := chartPaletteColor(2, theme, clrMap, 2)
-	fam := theme.resolveThemeFontForLang("+mn-lt", "latin")
-	if fam == "" {
-		fam = "Calibri"
-	}
+	fam := chartResolveDefaultFonts(theme)
 	colW := plotRect.Width() / float64(n)
 	barW := colW * 0.62
 	var connPB gfxgo.PathBuilder
@@ -7439,10 +8487,7 @@ func renderCXFunnel(ser cxSeries, dt *cxDataTable, theme *themeData, clrMap map[
 	if maxVal <= 1e-12 {
 		return
 	}
-	fam := theme.resolveThemeFontForLang("+mn-lt", "latin")
-	if fam == "" {
-		fam = "Calibri"
-	}
+	fam := chartResolveDefaultFonts(theme)
 	labelAreaW := math.Min(80.0, avail.Width()*0.25)
 	barArea := gfxgo.RectXYWH(avail.Min.X+labelAreaW, avail.Min.Y+6, math.Max(avail.Width()-labelAreaW-8, 30), math.Max(avail.Height()-12, 20))
 	gap := 3.0
@@ -7665,10 +8710,7 @@ func renderCXTreemap(dt *cxDataTable, theme *themeData, clrMap map[string]string
 		return
 	}
 	sort.SliceStable(items, func(i, j int) bool { return items[i].val > items[j].val })
-	fam := theme.resolveThemeFontForLang("+mn-lt", "latin")
-	if fam == "" {
-		fam = "Calibri"
-	}
+	fam := chartResolveDefaultFonts(theme)
 	var split func(list []tmItem, r gfxgo.Rect)
 	split = func(list []tmItem, r gfxgo.Rect) {
 		if len(list) == 0 || r.Width() <= 1 || r.Height() <= 1 {
@@ -7757,10 +8799,7 @@ func renderCXSunburst(dt *cxDataTable, theme *themeData, clrMap map[string]strin
 	}
 	ringStart := maxR * 0.24
 	ringW := (maxR - ringStart) / float64(numRings)
-	fam := theme.resolveThemeFontForLang("+mn-lt", "latin")
-	if fam == "" {
-		fam = "Calibri"
-	}
+	fam := chartResolveDefaultFonts(theme)
 	for lv := 0; lv < numRings; lv++ {
 		rIn := ringStart + float64(lv)*ringW
 		rOut := rIn + ringW
@@ -7985,10 +9024,7 @@ func renderCXHistogramPareto(cx *cxChartSpace, theme *themeData, clrMap map[stri
 		for _, pt := range paretoPts {
 			drawChartMarker("circle", pt, 4.0, lineCol, gfxgo.White, 0.5, out)
 		}
-		fam := theme.resolveThemeFontForLang("+mn-lt", "latin")
-		if fam == "" {
-			fam = "Calibri"
-		}
+		fam := chartResolveDefaultFonts(theme)
 		for _, p := range []float64{0, 0.25, 0.5, 0.75, 1.0} {
 			y := plotRect.Max.Y - plotRect.Height()*p
 			chartDrawTextAligned(formatChartNumber(p, "0%"), plotRect.Max.X+5.0, y, "l", "mid", 0, fam, chartDefaultAxisPt, false, false, rgb8Color(0x59, 0x59, 0x59), fonts, out)
@@ -8024,10 +9060,7 @@ func renderCXRegionMap(dt *cxDataTable, theme *themeData, clrMap map[string]stri
 	gap := 4.0
 	cw := (gridArea.Width() - gap*float64(cols-1)) / float64(cols)
 	ch := (gridArea.Height() - gap*float64(rows-1)) / float64(rows)
-	fam := theme.resolveThemeFontForLang("+mn-lt", "latin")
-	if fam == "" {
-		fam = "Calibri"
-	}
+	fam := chartResolveDefaultFonts(theme)
 	for i, v := range dt.vals {
 		t := clamp01((v - dMin) / span)
 		col := gfxgo.Color{
@@ -8080,10 +9113,7 @@ func renderCXRegionMap(dt *cxDataTable, theme *themeData, clrMap map[string]stri
 // drawSimpleXYFrame 为扩展图表绘制简洁Y轴水平网格线、XY轴线与刻度标签
 // 入参: plotRect 绘图区矩形, ySc Y轴刻度结构, cats 分类标签列表, nCat 分类总数, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
 func drawSimpleXYFrame(plotRect gfxgo.Rect, ySc chartAxisScale, cats []string, nCat int, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
-	fam := theme.resolveThemeFontForLang("+mn-lt", "latin")
-	if fam == "" {
-		fam = "Calibri"
-	}
+	fam := chartResolveDefaultFonts(theme)
 	txtCol := rgb8Color(0x59, 0x59, 0x59)
 	var gridPB gfxgo.PathBuilder
 	for _, tv := range ySc.ticks {
