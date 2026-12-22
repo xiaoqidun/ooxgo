@@ -215,6 +215,7 @@ type SceneGlyph struct {
 	FontData        []byte
 	FontIndex       int
 	FontFamily      string
+	Weight          int
 	Bold            bool
 	Italic          bool
 	Outline         gfxgo.Path
@@ -234,6 +235,7 @@ type SceneText struct {
 	FontSize       float64
 	Baseline       float64
 	FontFamily     string
+	Weight         int
 	Bold           bool
 	Italic         bool
 	Underline      bool
@@ -241,6 +243,7 @@ type SceneText struct {
 	Color          gfxgo.Color
 	Background     *gfxgo.Color
 	Text           string
+	Lang           string
 	Glyphs         []SceneGlyph
 	Matrix         gfxgo.Matrix
 	LinkURI        string
@@ -1354,6 +1357,13 @@ func cloneSceneEffectsPtr(e *SceneEffects) *SceneEffects {
 // 入参: fonts 字体目录, pg 定位后的字形信息, xOffset 相对文本段起点的水平偏移, family 目标字体族名, bold 是否粗体, italic 是否斜体
 // 返回: SceneGlyph 构造完成的场景字形
 func buildSceneGlyph(fonts *fontCatalog, pg positionedGlyph, xOffset float64, family string, bold, italic bool) SceneGlyph {
+	return buildSceneGlyphWithWeight(fonts, pg, xOffset, family, 0, bold, italic)
+}
+
+// buildSceneGlyphWithWeight 按定位字形、100..900字重与字体目录构造SceneGlyph并提取轮廓或彩色图层
+// 入参: fonts 字体目录, pg 定位后的字形信息, xOffset 相对文本段起点的水平偏移, family 目标字体族名, weight 显式100..900字重, bold 是否粗体, italic 是否斜体
+// 返回: SceneGlyph 构造完成的场景字形
+func buildSceneGlyphWithWeight(fonts *fontCatalog, pg positionedGlyph, xOffset float64, family string, weight int, bold, italic bool) SceneGlyph {
 	sg := SceneGlyph{
 		Rune:          pg.Rune,
 		GID:           pg.GID,
@@ -1362,6 +1372,7 @@ func buildSceneGlyph(fonts *fontCatalog, pg positionedGlyph, xOffset float64, fa
 		YOffset:       pg.YOffset,
 		Advance:       pg.Advance,
 		FontFamily:    family,
+		Weight:        weight,
 		Bold:          bold,
 		Italic:        italic,
 		BitmapData:    pg.BitmapData,
@@ -1399,11 +1410,18 @@ func buildSceneGlyph(fonts *fontCatalog, pg positionedGlyph, xOffset float64, fa
 // 入参: fonts 字体目录, x 左上角横坐标pt, y 左上角纵坐标pt, fontSize 字号pt, family 字体族名, bold 是否粗体, italic 是否斜体, color 文字颜色, text 文本内容
 // 返回: *SceneText 构造完成的文本图元
 func buildSceneText(fonts *fontCatalog, x, y, fontSize float64, family string, bold, italic bool, color gfxgo.Color, text string) *SceneText {
-	asc, desc, _ := fonts.lineMetrics(family, bold, italic, fontSize)
-	posGlyphs, totalW := fonts.measureRunes(family, bold, italic, fontSize, text)
+	return buildSceneTextWithWeight(fonts, x, y, fontSize, family, 0, bold, italic, color, text)
+}
+
+// buildSceneTextWithWeight 按100..900精确字重完成文本定位、真实行度量（含外行距保护）与轮廓提取并构造完整SceneText图元
+// 入参: fonts 字体目录, x 左上角横坐标pt, y 左上角纵坐标pt, fontSize 字号pt, family 字体族名, weight 显式100..900字重, bold 是否粗体, italic 是否斜体, color 文字颜色, text 文本内容
+// 返回: *SceneText 构造完成的文本图元
+func buildSceneTextWithWeight(fonts *fontCatalog, x, y, fontSize float64, family string, weight int, bold, italic bool, color gfxgo.Color, text string) *SceneText {
+	asc, desc, _ := fonts.lineMetricsWithWeight(family, weight, bold, italic, fontSize)
+	posGlyphs, totalW := fonts.measureRunesWithWeight(family, weight, bold, italic, fontSize, text, false)
 	glyphs := make([]SceneGlyph, 0, len(posGlyphs))
 	for _, pg := range posGlyphs {
-		glyphs = append(glyphs, buildSceneGlyph(fonts, pg, 0, family, bold, italic))
+		glyphs = append(glyphs, buildSceneGlyphWithWeight(fonts, pg, 0, family, weight, bold, italic))
 	}
 	return &SceneText{
 		X:          x,
@@ -1413,6 +1431,39 @@ func buildSceneText(fonts *fontCatalog, x, y, fontSize float64, family string, b
 		FontSize:   fontSize,
 		Baseline:   y + asc,
 		FontFamily: family,
+		Weight:     weight,
+		Bold:       bold,
+		Italic:     italic,
+		Color:      color,
+		Text:       text,
+		Glyphs:     glyphs,
+		Matrix:     gfxgo.Identity(),
+	}
+}
+
+// buildBiDiSceneText 通过统一UAX #9分向与OpenType塑形管线构造含双向与阿拉伯文连写的完整SceneText图元
+// 入参: fonts 字体目录, x 左上角横坐标pt, y 左上角纵坐标pt, fontSize 字号pt, family 字体族名, weight 显式100..900字重, bold 是否粗体, italic 是否斜体, color 文字颜色, text 逻辑顺序文本, paraRTL 段落基础方向是否为RTL
+// 返回: *SceneText 构造完成的双向文本图元
+func buildBiDiSceneText(fonts *fontCatalog, x, y, fontSize float64, family string, weight int, bold, italic bool, color gfxgo.Color, text string, paraRTL bool) *SceneText {
+	asc, desc, _ := fonts.lineMetricsWithWeight(family, weight, bold, italic, fontSize)
+	runs, totalW := fonts.shapeBiDiTextRuns(family, weight, bold, italic, fontSize, text, paraRTL)
+	glyphs := make([]SceneGlyph, 0, len(text))
+	curX := 0.0
+	for _, r := range runs {
+		for _, pg := range r.Glyphs {
+			glyphs = append(glyphs, buildSceneGlyphWithWeight(fonts, pg, curX, family, weight, bold, italic))
+		}
+		curX += r.Width
+	}
+	return &SceneText{
+		X:          x,
+		Y:          y,
+		Width:      totalW,
+		Height:     asc + desc,
+		FontSize:   fontSize,
+		Baseline:   y + asc,
+		FontFamily: family,
+		Weight:     weight,
 		Bold:       bold,
 		Italic:     italic,
 		Color:      color,

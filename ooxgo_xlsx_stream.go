@@ -129,28 +129,29 @@ type xlsxStreamSST struct {
 
 // WorkbookStreamWriter 提供O(1)常数内存的多工作表真流式XLSX写出器（支持流式AES/Standard加密）
 type WorkbookStreamWriter struct {
-	cfg                writeConfig
-	opc                *opcStreamWriter
-	sink               *ooxmlStreamSink
-	sb                 *xlsxStyleBuilder
-	ss                 *xlsxSSBuilder
-	date1904           bool
-	activeSheet        int
-	tabSelectedWritten bool
-	definedNames       []DefinedName
-	protection         *WorkbookProtection
-	fileSharing        *WorkbookFileSharing
-	sheets             []xlsxStreamSheetRecord
-	curSheet           *SheetStreamWriter
-	dateStyleID        int
-	dateTimeStyleID    int
-	nextMediaID        int
-	nextDrawingID      int
-	nextCommentID      int
-	nextVMLID          int
-	bytesWritten       int64
-	err                error
-	closed             bool
+	cfg                  writeConfig
+	opc                  *opcStreamWriter
+	sink                 *ooxmlStreamSink
+	sb                   *xlsxStyleBuilder
+	ss                   *xlsxSSBuilder
+	date1904             bool
+	activeSheet          int
+	tabSelectedWritten   bool
+	definedNames         []DefinedName
+	protection           *WorkbookProtection
+	fileSharing          *WorkbookFileSharing
+	sheets               []xlsxStreamSheetRecord
+	curSheet             *SheetStreamWriter
+	dateStyleID          int
+	dateTimeStyleID      int
+	dateCustomStyleCache map[int64]int
+	nextMediaID          int
+	nextDrawingID        int
+	nextCommentID        int
+	nextVMLID            int
+	bytesWritten         int64
+	err                  error
+	closed               bool
 }
 
 // SheetStreamWriter 提供O(1)常数内存的单工作表逐行真流式XML写出器
@@ -292,16 +293,17 @@ func NewWorkbookStreamWriter(w io.Writer, opts ...WriteOption) (*WorkbookStreamW
 	opc.SetProperties(props)
 	opc.AddRootRel("rId1", relTypeOfficeDocument, "xl/workbook.xml")
 	return &WorkbookStreamWriter{
-		cfg:             cfg,
-		opc:             opc,
-		sink:            sink,
-		sb:              xlsxNewStyleBuilder(),
-		dateStyleID:     -1,
-		dateTimeStyleID: -1,
-		nextMediaID:     1,
-		nextDrawingID:   1,
-		nextCommentID:   1,
-		nextVMLID:       1,
+		cfg:                  cfg,
+		opc:                  opc,
+		sink:                 sink,
+		sb:                   xlsxNewStyleBuilder("", "", 0),
+		dateStyleID:          -1,
+		dateTimeStyleID:      -1,
+		dateCustomStyleCache: make(map[int64]int),
+		nextMediaID:          1,
+		nextDrawingID:        1,
+		nextCommentID:        1,
+		nextVMLID:            1,
 	}, nil
 }
 
@@ -761,7 +763,7 @@ func xlsxStreamScanColorAttr(sc *xmlStreamScanner, theme *themeData, defaultAuto
 	if themeIdx, ok := parseIntBytes(xlsxStreamAttrBytes(sc, "theme")); ok && themeIdx >= 0 && int(themeIdx) < len(xlsxThemeSlots) {
 		th := theme
 		if th == nil {
-			th = defaultTheme()
+			th = builtinDefaultTheme
 		}
 		slot := xlsxThemeSlots[themeIdx]
 		if c, cok := th.Colors[slot]; cok {
@@ -1209,6 +1211,50 @@ func (w *WorkbookStreamWriter) defaultDateStyleID(withTime bool) int {
 	return w.dateStyleID
 }
 
+// ensureDateStyleID 在保留自定义样式属性前提下为非日期格式样式自动附加日期数字格式并缓存复用
+// 入参: styleID 原样式索引, withTime 是否包含时分秒部分
+// 返回: int 包含有效日期数字格式的样式索引
+func (w *WorkbookStreamWriter) ensureDateStyleID(styleID int, withTime bool) int {
+	if styleID <= 0 || styleID >= len(w.sb.xfs) {
+		return w.defaultDateStyleID(withTime)
+	}
+	xf := w.sb.xfs[styleID]
+	code := ""
+	if xf.numFmtID >= xlsxCustomNumFmtStart {
+		for _, cf := range w.sb.customFmts {
+			if cf.id == xf.numFmtID {
+				code = cf.code
+				break
+			}
+		}
+	}
+	if xlsxIsDateFormat(xf.numFmtID, code) {
+		return styleID
+	}
+	cacheKey := int64(styleID) << 1
+	if withTime {
+		cacheKey |= 1
+	}
+	if cached, ok := w.dateCustomStyleCache[cacheKey]; ok {
+		return cached
+	}
+	dateFmt := "yyyy-mm-dd"
+	if withTime {
+		dateFmt = "yyyy-mm-dd hh:mm:ss"
+	}
+	xf.numFmtID = w.sb.addNumFmt(dateFmt)
+	var newID int
+	if existing, ok := w.sb.xfIndex[xf]; ok {
+		newID = existing
+	} else {
+		newID = len(w.sb.xfs)
+		w.sb.xfs = append(w.sb.xfs, xf)
+		w.sb.xfIndex[xf] = newID
+	}
+	w.dateCustomStyleCache[cacheKey] = newID
+	return newID
+}
+
 // addSharedString 惰性初始化共享字符串构建器并登记去重纯文本条目
 // 入参: s 待登记纯文本
 // 返回: int 共享字符串零基索引
@@ -1316,9 +1362,6 @@ func (w *WorkbookStreamWriter) CloseContext(ctx context.Context) error {
 			return abort(err)
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return abort(err)
-	}
 	if len(w.sheets) == 0 {
 		sw, err := w.NewSheet("Sheet1")
 		if err != nil {
@@ -1380,9 +1423,6 @@ func (w *WorkbookStreamWriter) CloseContext(ctx context.Context) error {
 	if err := w.opc.Close(); err != nil {
 		return abort(err)
 	}
-	if err := ctx.Err(); err != nil {
-		return abort(err)
-	}
 	n, err := w.sink.FinishContext(ctx)
 	if err != nil {
 		return abort(err)
@@ -1429,12 +1469,17 @@ func (s *SheetStreamWriter) SetColWidthChars(startCol, endCol int, widthChars fl
 	if widthChars < 0 {
 		return fmt.Errorf("ooxgo: negative column width %v", widthChars)
 	}
-	s.cols = append(s.cols, xlsxStreamColSpec{
+	spec := xlsxStreamColSpec{
 		minCol:     startCol,
 		maxCol:     endCol,
 		widthChars: widthChars,
 		hasWidth:   true,
-	})
+	}
+	if widthChars == 0 {
+		spec.hidden = true
+		spec.hasHidden = true
+	}
+	s.cols = append(s.cols, spec)
 	return nil
 }
 
@@ -1450,14 +1495,19 @@ func (s *SheetStreamWriter) SetColWidth(startCol, endCol int, widthPt float64) e
 	}
 	chars := 0.0
 	if widthPt > 0 {
-		chars = xlsxColWidthPtToChars(widthPt)
+		chars = xlsxColWidthPtToChars(widthPt, 0)
 	}
-	s.cols = append(s.cols, xlsxStreamColSpec{
+	spec := xlsxStreamColSpec{
 		minCol:     startCol,
 		maxCol:     endCol,
 		widthChars: chars,
 		hasWidth:   true,
-	})
+	}
+	if widthPt == 0 {
+		spec.hidden = true
+		spec.hasHidden = true
+	}
+	s.cols = append(s.cols, spec)
 	return nil
 }
 
@@ -1540,7 +1590,7 @@ func (s *SheetStreamWriter) writeHeader() error {
 	}
 	s.headerWritten = true
 	ps := s.pageSetup
-	useFit := ps.FitToPage || ps.FitToWidth > 0 || ps.FitToHeight > 0
+	useFit := ps.FitToPage
 	buf := s.rowBuf[:0]
 	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`...)
 	buf = append(buf, `<worksheet xmlns="`+xlsxNSMain+`" xmlns:r="`+xlsxNSRels+`">`...)
@@ -1584,7 +1634,7 @@ func (s *SheetStreamWriter) writeHeader() error {
 	} else {
 		buf = append(buf, `/></sheetViews>`...)
 	}
-	defColWChars := xlsxColWidthPtToChars(xlsxDefaultColWidthPt)
+	defColWChars := xlsxColWidthPtToChars(xlsxDefaultColWidthPt, 0)
 	buf = append(buf, `<sheetFormatPr defaultColWidth="`...)
 	buf = append(buf, xlsxFormatFloatTrim(defColWChars, 2)...)
 	buf = append(buf, `" defaultRowHeight="`...)
@@ -1624,7 +1674,7 @@ func (s *SheetStreamWriter) appendStreamCellXML(buf []byte, row, col int, cell *
 	if styleID < 0 || styleID > *maxStyleID {
 		styleID = 0
 	}
-	if cell.Value == nil && formula == "" && len(cell.RichText) == 0 && styleID == 0 {
+	if cell.Value == nil && formula == "" && len(cell.RichText) == 0 && styleID == 0 && cell.LinkURI == "" {
 		return buf
 	}
 	var dateSerial float64
@@ -1632,11 +1682,10 @@ func (s *SheetStreamWriter) appendStreamCellXML(buf []byte, row, col int, cell *
 	if tv, ok := cell.Value.(time.Time); ok {
 		isDateVal = true
 		dateSerial = xlsxTimeToSerial(tv, s.wb.date1904)
-		if styleID == 0 {
-			u := tv.UTC()
-			styleID = s.wb.defaultDateStyleID(u.Hour() != 0 || u.Minute() != 0 || u.Second() != 0)
-			*maxStyleID = len(s.wb.sb.xfs) - 1
-		}
+		u := tv.UTC()
+		withTime := u.Hour() != 0 || u.Minute() != 0 || u.Second() != 0
+		styleID = s.wb.ensureDateStyleID(styleID, withTime)
+		*maxStyleID = len(s.wb.sb.xfs) - 1
 	}
 	buf = append(buf, `<c r="`...)
 	buf = xlsxAppendCellRef(buf, row, col)
@@ -1649,7 +1698,7 @@ func (s *SheetStreamWriter) appendStreamCellXML(buf []byte, row, col int, cell *
 	appendFormula := func() {
 		if formula != "" {
 			buf = append(buf, `<f>`...)
-			buf = xlsxAppendXStringXML(buf, formula)
+			buf = xlsxAppendXStringXML(buf, xlsxNormalizeExcelFormulaForWrite(formula))
 			buf = append(buf, `</f>`...)
 		}
 	}
@@ -2080,7 +2129,7 @@ func (s *SheetStreamWriter) MergeCells(startRow, startCol, endRow, endCol int) e
 		return s.err
 	}
 	if startRow < 0 || startCol < 0 || endRow < 0 || endCol < 0 || startRow > xlsxMaxRowIdx || endRow > xlsxMaxRowIdx || startCol > xlsxMaxColIdx || endCol > xlsxMaxColIdx {
-		return fmt.Errorf("ooxgo: merge cell coordinates out of range: %w", ErrOutOfRange)
+		return fmt.Errorf("%w: merge cell coordinates", ErrOutOfRange)
 	}
 	if startRow > endRow {
 		startRow, endRow = endRow, startRow
@@ -2165,7 +2214,7 @@ func (s *SheetStreamWriter) Flush() error {
 		buf = append(buf, `</hyperlinks>`...)
 	}
 	ps := s.pageSetup
-	useFit := ps.FitToPage || ps.FitToWidth > 0 || ps.FitToHeight > 0
+	useFit := ps.FitToPage
 	buf = xlsxStreamAppendPageTailXML(buf, ps, useFit)
 	drawRID := ""
 	if len(s.images) > 0 {
@@ -2217,12 +2266,11 @@ func (s *SheetStreamWriter) Flush() error {
 		for i, img := range images {
 			ext, mime := detectMediaExtAndMIME(img.Data, img.Format)
 			if ext == "svg" {
-				fbPNG := xlsxMakeFallbackPNG()
 				fbID := s.wb.nextMediaID
 				s.wb.nextMediaID++
 				fbPath := fmt.Sprintf("xl/media/image%d.png", fbID)
 				s.wb.opc.SetDefaultContentType("png", mediaMIMETypeByExt("png"))
-				if err := s.wb.opc.AddPart(fbPath, "", fbPNG); err != nil {
+				if err := s.wb.opc.AddPart(fbPath, "", xlsxFallbackPNG); err != nil {
 					s.err = err
 					s.wb.err = err
 					return err
@@ -2455,6 +2503,7 @@ func (sr *SheetRows) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 				var inlineRuns []CellRichRun
 				fSI := -1
 				hasFormulaTag := false
+				hasCachedVal := false
 				if ev == xmlStart {
 					cDepth := 1
 					for cDepth > 0 && sr.sc.next() {
@@ -2463,8 +2512,11 @@ func (sr *SheetRows) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 						case xmlStart, xmlSelfClose:
 							switch string(sr.sc.localName()) {
 							case "v":
-								if cDepth == 1 && cev == xmlStart {
-									rawVal, _ = sr.sc.readElementText()
+								if cDepth == 1 {
+									hasCachedVal = true
+									if cev == xmlStart {
+										rawVal, _ = sr.sc.readElementText()
+									}
 									continue
 								}
 							case "f":
@@ -2522,6 +2574,7 @@ func (sr *SheetRows) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 				cell.FormulaType = fType
 				cell.FormulaRef = fRef
 				cell.FormulaSharedIdx = fSI
+				cell.hasCachedValue = hasCachedVal
 				if st != nil {
 					cell.Style = st
 				}
@@ -2543,7 +2596,7 @@ func (sr *SheetRows) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 								if len(item.runs) > 0 {
 									cell.RichText = xlsxCloneRichRuns(item.runs)
 								} else if numFmtCode != "" {
-									fv := xlsxFormatTextValue(item.text, numFmtCode)
+									fv := xlsxFormatTextValue(item.text, numFmtCode, sr.pal)
 									cell.Text = fv.text
 									cell.NumColor = fv.color
 								}
@@ -2557,7 +2610,7 @@ func (sr *SheetRows) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 					if len(inlineRuns) > 0 {
 						cell.RichText = inlineRuns
 					} else if numFmtCode != "" {
-						fv := xlsxFormatTextValue(inlineStr, numFmtCode)
+						fv := xlsxFormatTextValue(inlineStr, numFmtCode, sr.pal)
 						cell.Text = fv.text
 						cell.NumColor = fv.color
 					}
@@ -2566,7 +2619,7 @@ func (sr *SheetRows) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 					cell.Type = CellString
 					cell.Raw = decoded
 					if numFmtCode != "" {
-						fv := xlsxFormatTextValue(decoded, numFmtCode)
+						fv := xlsxFormatTextValue(decoded, numFmtCode, sr.pal)
 						cell.Text = fv.text
 						cell.NumColor = fv.color
 					} else {
@@ -2598,7 +2651,7 @@ func (sr *SheetRows) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 							}
 							useID = 0
 						}
-						fv := xlsxFormatNumberFull(ser, useID, useFmt, sr.xp.date1904)
+						fv := xlsxFormatNumberFull(ser, useID, useFmt, sr.xp.date1904, sr.pal)
 						cell.Text = fv.text
 						cell.NumColor = fv.color
 					} else {
@@ -2614,13 +2667,24 @@ func (sr *SheetRows) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 							} else {
 								cell.Type = CellNumber
 							}
-							res := xlsxFormatNumberFull(fv, numFmtID, numFmtCode, sr.xp.date1904)
+							res := xlsxFormatNumberFull(fv, numFmtID, numFmtCode, sr.xp.date1904, sr.pal)
 							cell.Text = res.text
 							cell.NumColor = res.color
 						} else {
 							decoded := decodeXString(rawVal)
 							cell.Type = CellString
 							cell.Text = decoded
+						}
+					} else if inlineStr != "" || len(inlineRuns) > 0 {
+						cell.Type = CellString
+						cell.Raw = inlineStr
+						cell.Text = inlineStr
+						if len(inlineRuns) > 0 {
+							cell.RichText = inlineRuns
+						} else if numFmtCode != "" {
+							fv := xlsxFormatTextValue(inlineStr, numFmtCode, sr.pal)
+							cell.Text = fv.text
+							cell.NumColor = fv.color
 						}
 					}
 				}
@@ -2705,7 +2769,8 @@ func (sr *SheetRows) Next() bool {
 				sr.curRowIdx++
 			}
 			rowStyleIdx := 0
-			if parseXMLBoolAttr(sr.sc.attrValue("customFormat")) {
+			cfVal, hasCF := sr.sc.attrString("customFormat")
+			if !hasCF || parseXMLBoolAttr(cfVal) {
 				if rs, ok := parseIntBytes(xlsxStreamAttrBytes(sr.sc, "s")); ok && rs > 0 {
 					rowStyleIdx = int(rs)
 				}

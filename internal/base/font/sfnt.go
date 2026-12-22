@@ -67,8 +67,6 @@ var macPostNames = [...]string{
 
 // sfntFace 保存解析后的TrueType/OpenType字体表及查找结构
 type sfntFace struct {
-	unitsPerEm   uint16
-	numGlyphs    int
 	numHMetrics  int
 	glyf         []byte
 	loca         []uint32
@@ -193,7 +191,7 @@ func fileTablesAndTag(data []byte, index int) (map[string][]byte, uint32, error)
 // 入参: tables 字体表映射, index 零基字体面索引
 // 返回: FaceInfo 提取后的字体面元信息
 func extractFaceInfo(tables map[string][]byte, index int) FaceInfo {
-	info := FaceInfo{Index: index}
+	info := FaceInfo{Index: index, Weight: 400}
 	if nameTable := tables["name"]; len(nameTable) >= 6 {
 		parseNameTable(nameTable, &info)
 	}
@@ -201,17 +199,52 @@ func extractFaceInfo(tables map[string][]byte, index int) FaceInfo {
 		macStyle := binary.BigEndian.Uint16(head[44:])
 		info.Bold = macStyle&1 != 0
 		info.Italic = macStyle&2 != 0
+		if info.Bold {
+			info.Weight = 700
+		}
 	}
-	if os2 := tables["OS/2"]; len(os2) >= 64 {
-		fsSelection := binary.BigEndian.Uint16(os2[62:])
-		weight := binary.BigEndian.Uint16(os2[4:])
-		info.Bold = info.Bold || fsSelection&32 != 0 || weight >= 600
-		info.Italic = info.Italic || fsSelection&1 != 0 || fsSelection&512 != 0
+	hasWeightClass := false
+	if os2 := tables["OS/2"]; len(os2) >= 6 {
+		w := int(binary.BigEndian.Uint16(os2[4:]))
+		if w >= 1 && w <= 9 {
+			w *= 100
+		}
+		if w >= 100 {
+			if w > 900 {
+				w = 900
+			}
+			info.Weight = w
+			hasWeightClass = true
+		}
+		if len(os2) >= 64 {
+			fsSelection := binary.BigEndian.Uint16(os2[62:])
+			info.Bold = info.Bold || fsSelection&32 != 0 || info.Weight >= 600
+			info.Italic = info.Italic || fsSelection&1 != 0 || fsSelection&512 != 0
+		} else {
+			info.Bold = info.Bold || info.Weight >= 600
+		}
+	}
+	if !hasWeightClass {
+		for _, cand := range []string{info.TypographicStyle, info.Style, info.FullName} {
+			if cand == "" {
+				continue
+			}
+			w, b, it := ParseStyleFromName(cand)
+			if w > 0 {
+				info.Weight = w
+				info.Bold = info.Bold || b
+				info.Italic = info.Italic || it
+				break
+			}
+			if it {
+				info.Italic = true
+			}
+		}
 	}
 	return info
 }
 
-// parseNameTable 解析OpenType name表并填充族名、全名、PostScript名与全部别名
+// parseNameTable 解析OpenType name表并填充族名、排版族名/子样式、全名、PostScript名与全部别名
 // 入参: data name表原始字节切片, info 目标字体面元信息指针
 func parseNameTable(data []byte, info *FaceInfo) {
 	count := int(binary.BigEndian.Uint16(data[2:]))
@@ -227,7 +260,7 @@ func parseNameTable(data []byte, info *FaceInfo) {
 			info.Names = append(info.Names, s)
 		}
 	}
-	pickScore := [7]int{}
+	pickScore := [18]int{}
 	for i := 0; i < count; i++ {
 		rec := 6 + i*12
 		platform := binary.BigEndian.Uint16(data[rec:])
@@ -278,10 +311,25 @@ func parseNameTable(data []byte, info *FaceInfo) {
 			}
 		case 16:
 			addName(text)
+			if score > pickScore[16] {
+				pickScore[16] = score
+				info.TypographicFamily = text
+			}
 			if info.Family == "" {
 				info.Family = text
 			}
+		case 17:
+			if score > pickScore[17] {
+				pickScore[17] = score
+				info.TypographicStyle = text
+			}
+			if info.Style == "" {
+				info.Style = text
+			}
 		}
+	}
+	if info.TypographicFamily != "" && info.TypographicStyle != "" {
+		addName(info.TypographicFamily + " " + info.TypographicStyle)
 	}
 }
 
@@ -333,17 +381,9 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 	head := tables["head"]
 	unitsPerEm := uint16(1000)
 	indexToLocFmt := int16(0)
-	bbox := [4]float64{0, -200, 1000, 800}
 	if len(head) >= 54 {
 		if u := binary.BigEndian.Uint16(head[18:]); u > 0 {
 			unitsPerEm = u
-		}
-		scale := 1000.0 / float64(unitsPerEm)
-		bbox = [4]float64{
-			float64(int16(binary.BigEndian.Uint16(head[36:]))) * scale,
-			float64(int16(binary.BigEndian.Uint16(head[38:]))) * scale,
-			float64(int16(binary.BigEndian.Uint16(head[40:]))) * scale,
-			float64(int16(binary.BigEndian.Uint16(head[42:]))) * scale,
 		}
 		indexToLocFmt = int16(binary.BigEndian.Uint16(head[50:]))
 	}
@@ -381,8 +421,6 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 		}
 	}
 	sf := &sfntFace{
-		unitsPerEm:  unitsPerEm,
-		numGlyphs:   numGlyphs,
 		numHMetrics: numHMetrics,
 		hmtx:        tables["hmtx"],
 	}
@@ -402,7 +440,6 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 		}
 		if numGlyphs == 0 {
 			numGlyphs = len(prog.charStrings)
-			sf.numGlyphs = numGlyphs
 		}
 		mat := prog.fontMatrix
 		if mat == ([6]float64{}) {
@@ -417,15 +454,16 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 			unitsPerEm:     float64(unitsPerEm),
 			ascent:         ascent,
 			descent:        descent,
+			hheaAscent:     ascent,
+			hheaDescent:    descent,
+			hheaLineGap:    lineGap,
 			winAscent:      winAscent,
 			winDescent:     winDescent,
 			typoAscent:     typoAscent,
 			typoDescent:    typoDescent,
 			typoLineGap:    typoLineGap,
 			useTypoMetrics: useTypoMetrics,
-			bbox:           bbox,
 			fontMatrix:     mat,
-			numGlyphs:      numGlyphs,
 			sfnt:           sf,
 			cff:            prog,
 			shaping:        shaping,
@@ -445,15 +483,16 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 				unitsPerEm:     float64(unitsPerEm),
 				ascent:         ascent,
 				descent:        descent,
+				hheaAscent:     ascent,
+				hheaDescent:    descent,
+				hheaLineGap:    lineGap,
 				winAscent:      winAscent,
 				winDescent:     winDescent,
 				typoAscent:     typoAscent,
 				typoDescent:    typoDescent,
 				typoLineGap:    typoLineGap,
 				useTypoMetrics: useTypoMetrics,
-				bbox:           bbox,
 				fontMatrix:     [6]float64{inv, 0, 0, inv, 0, 0},
-				numGlyphs:      numGlyphs,
 				sfnt:           sf,
 				shaping:        shaping,
 				color:          colorTbl,
@@ -470,7 +509,6 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 		if numGlyphs < 0 {
 			numGlyphs = 0
 		}
-		sf.numGlyphs = numGlyphs
 	}
 	sf.glyf = glyf
 	sf.loca = parseLoca(locaRaw, numGlyphs, indexToLocFmt, len(glyf))
@@ -483,15 +521,16 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 		unitsPerEm:     float64(unitsPerEm),
 		ascent:         ascent,
 		descent:        descent,
+		hheaAscent:     ascent,
+		hheaDescent:    descent,
+		hheaLineGap:    lineGap,
 		winAscent:      winAscent,
 		winDescent:     winDescent,
 		typoAscent:     typoAscent,
 		typoDescent:    typoDescent,
 		typoLineGap:    typoLineGap,
 		useTypoMetrics: useTypoMetrics,
-		bbox:           bbox,
 		fontMatrix:     [6]float64{inv, 0, 0, inv, 0, 0},
-		numGlyphs:      numGlyphs,
 		sfnt:           sf,
 		shaping:        shaping,
 		color:          colorTbl,

@@ -42,14 +42,17 @@ type FaceKind uint8
 
 // FaceInfo 描述字体或字体集合中的单个字体面元信息
 type FaceInfo struct {
-	Index          int
-	FullName       string
-	Family         string
-	Style          string
-	PostScriptName string
-	Names          []string
-	Bold           bool
-	Italic         bool
+	Index             int
+	FullName          string
+	Family            string
+	Style             string
+	TypographicFamily string
+	TypographicStyle  string
+	PostScriptName    string
+	Names             []string
+	Weight            int
+	Bold              bool
+	Italic            bool
 }
 
 // Face 表示并发只读安全的矢量字体面，支持轮廓提取、字符映射与度量查询
@@ -61,15 +64,16 @@ type Face struct {
 	unitsPerEm     float64
 	ascent         float64
 	descent        float64
+	hheaAscent     float64
+	hheaDescent    float64
+	hheaLineGap    float64
 	winAscent      float64
 	winDescent     float64
 	typoAscent     float64
 	typoDescent    float64
 	typoLineGap    float64
 	useTypoMetrics bool
-	bbox           [4]float64
 	fontMatrix     [6]float64
-	numGlyphs      int
 	sfnt           *sfntFace
 	cff            *cffProgram
 	shaping        *sfntShaping
@@ -173,12 +177,6 @@ func (f *Face) UnitsPerEm() float64 {
 	return f.unitsPerEm
 }
 
-// NumGlyphs 返回字体包含的字形总数
-// 返回: int 字形总数
-func (f *Face) NumGlyphs() int {
-	return f.numGlyphs
-}
-
 // Ascent 返回归一化到1000单位的上升高度
 // 返回: float64 1000-EM上升高度
 func (f *Face) Ascent() float64 {
@@ -189,6 +187,24 @@ func (f *Face) Ascent() float64 {
 // 返回: float64 1000-EM下降深度
 func (f *Face) Descent() float64 {
 	return f.descent
+}
+
+// HheaAscent 返回归一化到1000单位的hhea表上升高度
+// 返回: float64 1000-EM hhea上升高度
+func (f *Face) HheaAscent() float64 {
+	return f.hheaAscent
+}
+
+// HheaDescent 返回归一化到1000单位的hhea表下降深度（通常为负值）
+// 返回: float64 1000-EM hhea下降深度
+func (f *Face) HheaDescent() float64 {
+	return f.hheaDescent
+}
+
+// HheaLineGap 返回归一化到1000单位的hhea表行间距
+// 返回: float64 1000-EM hhea行间距
+func (f *Face) HheaLineGap() float64 {
+	return f.hheaLineGap
 }
 
 // WinAscent 返回归一化到1000单位的Windows上升高度（来自OS/2 usWinAscent，缺表时回退hhea Ascent）
@@ -321,6 +337,16 @@ func (f *Face) VerticalGlyph(gid uint16) (uint16, bool) {
 	return f.shaping.verticalGlyph(gid)
 }
 
+// VerticalGlyphForLang 按语言系统标签(ZHS/ZHT/JAN/KOR等)查询GSUB vrt2/vert竖排替换字形编号
+// 入参: gid 原始字形编号, lang 语言标签或BCP47语言码
+// 返回: uint16 竖排替换字形编号, bool 是否存在替换
+func (f *Face) VerticalGlyphForLang(gid uint16, lang string) (uint16, bool) {
+	if f == nil || f.shaping == nil {
+		return 0, false
+	}
+	return f.shaping.verticalGlyphForLang(gid, lang)
+}
+
 // MatchLigature 匹配字形序列前缀对应的GSUB liga连字字形与消耗字形数
 // 入参: gids 待匹配字形编号序列
 // 返回: uint16 连字目标字形编号, int 消耗的输入字形数, bool 是否匹配连字
@@ -365,6 +391,30 @@ func (f *Face) ApplyGSUBFeatures(script string, gids []uint16, featureTags ...st
 		return gids
 	}
 	return f.shaping.applyScriptFeatures(script, gids, featureTags...)
+}
+
+// ApplyGSUBFeaturesWithInfo 按脚本顺序执行指定GSUB特征集合并返回带来源索引与连字分量的字形序列
+// 入参: script OpenType脚本标签, gids 输入字形编号序列, featureTags 特征标签列表
+// 返回: []ShapedGlyph 替换后的带元数据字形序列
+func (f *Face) ApplyGSUBFeaturesWithInfo(script string, gids []uint16, featureTags ...string) []ShapedGlyph {
+	if f == nil || f.shaping == nil {
+		out := make([]ShapedGlyph, len(gids))
+		for i, g := range gids {
+			out[i] = ShapedGlyph{GID: g, SourceIndex: i, SourceEnd: i + 1, CompIndex: -1}
+		}
+		return out
+	}
+	return f.shaping.applyScriptFeaturesWithInfo(script, gids, featureTags...)
+}
+
+// ApplyGPOS 按脚本对整段同字体字形序列执行完整GPOS(含Single/Pair/Cursive/Mark/Context)与kern定位并返回1000-EM调整结果
+// 入参: script OpenType脚本标签, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引（可为nil）
+// 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
+func (f *Face) ApplyGPOS(script string, gids []uint16, advances []float64, compIdxs []int) []GlyphPos {
+	if f == nil || f.shaping == nil || len(gids) == 0 {
+		return make([]GlyphPos, len(gids))
+	}
+	return f.shaping.applyGPOS(script, gids, advances, compIdxs, f.UnitsPerEm())
 }
 
 // VerticalAdvance 返回字形在1000-EM空间中的竖排步进高度（来自vhea/vmtx表）
@@ -449,12 +499,6 @@ func (f *Face) RawData() []byte {
 // 返回: int 零基字体面索引
 func (f *Face) FaceIndex() int {
 	return f.faceIndex
-}
-
-// BBox 返回归一化到1000单位的字体边界框
-// 返回: [4]float64 1000-EM字体边界框[xMin,yMin,xMax,yMax]
-func (f *Face) BBox() [4]float64 {
-	return f.bbox
 }
 
 // GlyphID 查找Unicode码点对应的字形编号

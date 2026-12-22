@@ -39,17 +39,53 @@ import (
 
 // PPTX标准XML命名空间与静态模板部件定义常量
 const (
-	pptxNSP             = "http://schemas.openxmlformats.org/presentationml/2006/main"
-	pptxNSA             = "http://schemas.openxmlformats.org/drawingml/2006/main"
-	pptxNSR             = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-	pptxNSC             = "http://schemas.openxmlformats.org/drawingml/2006/chart"
-	pptxCTChartURI      = "http://schemas.openxmlformats.org/drawingml/2006/chart"
-	pptxMediaExtURI     = "{DAA4B4D4-6D71-4841-9C94-3DE7FCFB9230}"
+	pptxNSP                      = "http://schemas.openxmlformats.org/presentationml/2006/main"
+	pptxNSA                      = "http://schemas.openxmlformats.org/drawingml/2006/main"
+	pptxNSR                      = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+	pptxNSC                      = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+	pptxCTChartURI               = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+	pptxMediaExtURI              = "{DAA4B4D4-6D71-4841-9C94-3DE7FCFB9230}"
+	pptxThemeMajorScriptsTailXML = `<a:font script="Jpan" typeface="游ゴシック Light"/><a:font script="Hang" typeface="맑은 고딕"/><a:font script="Hant" typeface="新細明體"/><a:font script="Arab" typeface="Arial"/><a:font script="Hebr" typeface="Arial"/><a:font script="Thai" typeface="Cordia New"/><a:font script="Deva" typeface="Mangal"/><a:font script="Viet" typeface="Arial"/>`
+	pptxThemeMinorScriptsTailXML = `<a:font script="Jpan" typeface="游ゴシック"/><a:font script="Hang" typeface="맑은 고딕"/><a:font script="Hant" typeface="新細明體"/><a:font script="Arab" typeface="Arial"/><a:font script="Hebr" typeface="Arial"/><a:font script="Thai" typeface="Cordia New"/><a:font script="Deva" typeface="Mangal"/><a:font script="Viet" typeface="Arial"/>`
+	pptxMasterTxStylesXML        = `<p:txStyles><p:titleStyle>` +
+		`<a:lvl1pPr algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:lnSpc><a:spcPct val="100000"/></a:lnSpc><a:spcBef><a:spcPct val="0"/></a:spcBef><a:buNone/><a:defRPr sz="4400" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mj-lt"/><a:ea typeface="+mj-ea"/><a:cs typeface="+mj-cs"/></a:defRPr></a:lvl1pPr>` +
+		`</p:titleStyle><p:bodyStyle>` +
+		`<a:lvl1pPr marL="342900" indent="-342900" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:spcBef><a:spcPct val="20000"/></a:spcBef><a:buFont typeface="Arial"/><a:buChar char="•"/><a:defRPr sz="2800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl1pPr>` +
+		`<a:lvl2pPr marL="742950" indent="-285750" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:spcBef><a:spcPct val="20000"/></a:spcBef><a:buFont typeface="Arial"/><a:buChar char="–"/><a:defRPr sz="2400" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl2pPr>` +
+		`<a:lvl3pPr marL="1143000" indent="-228600" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:spcBef><a:spcPct val="20000"/></a:spcBef><a:buFont typeface="Arial"/><a:buChar char="•"/><a:defRPr sz="2000" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl3pPr>` +
+		`<a:lvl4pPr marL="1600200" indent="-228600" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:spcBef><a:spcPct val="20000"/></a:spcBef><a:buFont typeface="Arial"/><a:buChar char="–"/><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl4pPr>` +
+		`<a:lvl5pPr marL="2057400" indent="-228600" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:spcBef><a:spcPct val="20000"/></a:spcBef><a:buFont typeface="Arial"/><a:buChar char="»"/><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl5pPr>` +
+		`<a:lvl6pPr marL="2514600" indent="-228600" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:spcBef><a:spcPct val="20000"/></a:spcBef><a:buFont typeface="Arial"/><a:buChar char="•"/><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl6pPr>` +
+		`<a:lvl7pPr marL="2971800" indent="-228600" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:spcBef><a:spcPct val="20000"/></a:spcBef><a:buFont typeface="Arial"/><a:buChar char="•"/><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl7pPr>` +
+		`<a:lvl8pPr marL="3429000" indent="-228600" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:spcBef><a:spcPct val="20000"/></a:spcBef><a:buFont typeface="Arial"/><a:buChar char="•"/><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl8pPr>` +
+		`<a:lvl9pPr marL="3886200" indent="-228600" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:spcBef><a:spcPct val="20000"/></a:spcBef><a:buFont typeface="Arial"/><a:buChar char="•"/><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl9pPr>` +
+		`</p:bodyStyle><p:otherStyle><a:defPPr><a:defRPr/></a:defPPr>` +
+		`<a:lvl1pPr marL="0" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl1pPr>` +
+		`<a:lvl2pPr marL="457200" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl2pPr>` +
+		`<a:lvl3pPr marL="914400" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl3pPr>` +
+		`<a:lvl4pPr marL="1371600" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl4pPr>` +
+		`<a:lvl5pPr marL="1828800" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl5pPr>` +
+		`<a:lvl6pPr marL="2286000" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl6pPr>` +
+		`<a:lvl7pPr marL="2743200" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl7pPr>` +
+		`<a:lvl8pPr marL="3200400" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl8pPr>` +
+		`<a:lvl9pPr marL="3657600" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl9pPr>` +
+		`</p:otherStyle></p:txStyles>`
+	pptxDefaultTextStyleXML = `<p:defaultTextStyle><a:defPPr><a:defRPr/></a:defPPr>` +
+		`<a:lvl1pPr marL="0" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl1pPr>` +
+		`<a:lvl2pPr marL="457200" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl2pPr>` +
+		`<a:lvl3pPr marL="914400" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl3pPr>` +
+		`<a:lvl4pPr marL="1371600" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl4pPr>` +
+		`<a:lvl5pPr marL="1828800" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl5pPr>` +
+		`<a:lvl6pPr marL="2286000" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl6pPr>` +
+		`<a:lvl7pPr marL="2743200" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl7pPr>` +
+		`<a:lvl8pPr marL="3200400" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl8pPr>` +
+		`<a:lvl9pPr marL="3657600" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl9pPr>` +
+		`</p:defaultTextStyle>`
 	pptxThemeFmtTailXML = `<a:fmtScheme name="Office"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:gradFill rotWithShape="1"><a:gsLst><a:gs pos="0"><a:schemeClr val="phClr"><a:lumMod val="110000"/><a:satMod val="105000"/><a:tint val="67000"/></a:schemeClr></a:gs><a:gs pos="50000"><a:schemeClr val="phClr"><a:lumMod val="105000"/><a:satMod val="103000"/><a:tint val="73000"/></a:schemeClr></a:gs><a:gs pos="100000"><a:schemeClr val="phClr"><a:lumMod val="105000"/><a:satMod val="109000"/><a:tint val="81000"/></a:schemeClr></a:gs></a:gsLst><a:lin ang="5400000" scaled="0"/></a:gradFill><a:gradFill rotWithShape="1"><a:gsLst><a:gs pos="0"><a:schemeClr val="phClr"><a:satMod val="103000"/><a:lumMod val="102000"/><a:tint val="94000"/></a:schemeClr></a:gs><a:gs pos="50000"><a:schemeClr val="phClr"><a:satMod val="110000"/><a:lumMod val="100000"/><a:shade val="100000"/></a:schemeClr></a:gs><a:gs pos="100000"><a:schemeClr val="phClr"><a:lumMod val="99000"/><a:satMod val="120000"/><a:shade val="78000"/></a:schemeClr></a:gs></a:gsLst><a:lin ang="5400000" scaled="0"/></a:gradFill></a:fillStyleLst><a:lnStyleLst><a:ln w="6350" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:prstDash val="solid"/><a:miter lim="800000"/></a:ln><a:ln w="12700" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:prstDash val="solid"/><a:miter lim="800000"/></a:ln><a:ln w="19050" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:prstDash val="solid"/><a:miter lim="800000"/></a:ln></a:lnStyleLst><a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"><a:tint val="95000"/><a:satMod val="170000"/></a:schemeClr></a:solidFill><a:gradFill rotWithShape="1"><a:gsLst><a:gs pos="0"><a:schemeClr val="phClr"><a:tint val="93000"/><a:satMod val="150000"/><a:shade val="98000"/><a:lumMod val="102000"/></a:schemeClr></a:gs><a:gs pos="50000"><a:schemeClr val="phClr"><a:tint val="98000"/><a:satMod val="130000"/><a:shade val="90000"/><a:lumMod val="103000"/></a:schemeClr></a:gs><a:gs pos="100000"><a:schemeClr val="phClr"><a:shade val="63000"/><a:satMod val="120000"/></a:schemeClr></a:gs></a:gsLst><a:lin ang="5400000" scaled="0"/></a:gradFill></a:bgFillStyleLst></a:fmtScheme></a:themeElements><a:objectDefaults/><a:extraClrSchemeLst/></a:theme>`
 	pptxSlideMasterHead = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld>`
-	pptxSlideMasterTail = `<p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr></p:spTree></p:cSld><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/><p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst><p:txStyles><p:titleStyle><a:lvl1pPr algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:lnSpc><a:spcPct val="100000"/></a:lnSpc><a:spcBef><a:spcPct val="0"/></a:spcBef><a:buNone/><a:defRPr sz="4400" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mj-lt"/><a:ea typeface="+mj-ea"/><a:cs typeface="+mj-cs"/></a:defRPr></a:lvl1pPr></p:titleStyle><p:bodyStyle><a:lvl1pPr marL="0" indent="0" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:lnSpc><a:spcPct val="120000"/></a:lnSpc><a:buNone/><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl1pPr></p:bodyStyle><p:otherStyle><a:defPPr><a:defRPr lang="zh-CN"/></a:defPPr><a:lvl1pPr marL="0" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl1pPr></p:otherStyle></p:txStyles></p:sldMaster>`
-	pptxTheme1XML       = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Office Theme"><a:themeElements><a:clrScheme name="Office"><a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1><a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="44546A"/></a:dk2><a:lt2><a:srgbClr val="E7E6E6"/></a:lt2><a:accent1><a:srgbClr val="4472C4"/></a:accent1><a:accent2><a:srgbClr val="ED7D31"/></a:accent2><a:accent3><a:srgbClr val="A5A5A5"/></a:accent3><a:accent4><a:srgbClr val="FFC000"/></a:accent4><a:accent5><a:srgbClr val="5B9BD5"/></a:accent5><a:accent6><a:srgbClr val="70AD47"/></a:accent6><a:hlink><a:srgbClr val="0563C1"/></a:hlink><a:folHlink><a:srgbClr val="954F72"/></a:folHlink></a:clrScheme><a:fontScheme name="Office"><a:majorFont><a:latin typeface="Calibri Light"/><a:ea typeface=""/><a:cs typeface=""/><a:font script="Hans" typeface="等线 Light"/></a:majorFont><a:minorFont><a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/><a:font script="Hans" typeface="等线"/></a:minorFont></a:fontScheme><a:fmtScheme name="Office"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:gradFill rotWithShape="1"><a:gsLst><a:gs pos="0"><a:schemeClr val="phClr"><a:lumMod val="110000"/><a:satMod val="105000"/><a:tint val="67000"/></a:schemeClr></a:gs><a:gs pos="50000"><a:schemeClr val="phClr"><a:lumMod val="105000"/><a:satMod val="103000"/><a:tint val="73000"/></a:schemeClr></a:gs><a:gs pos="100000"><a:schemeClr val="phClr"><a:lumMod val="105000"/><a:satMod val="109000"/><a:tint val="81000"/></a:schemeClr></a:gs></a:gsLst><a:lin ang="5400000" scaled="0"/></a:gradFill><a:gradFill rotWithShape="1"><a:gsLst><a:gs pos="0"><a:schemeClr val="phClr"><a:satMod val="103000"/><a:lumMod val="102000"/><a:tint val="94000"/></a:schemeClr></a:gs><a:gs pos="50000"><a:schemeClr val="phClr"><a:satMod val="110000"/><a:lumMod val="100000"/><a:shade val="100000"/></a:schemeClr></a:gs><a:gs pos="100000"><a:schemeClr val="phClr"><a:lumMod val="99000"/><a:satMod val="120000"/><a:shade val="78000"/></a:schemeClr></a:gs></a:gsLst><a:lin ang="5400000" scaled="0"/></a:gradFill></a:fillStyleLst><a:lnStyleLst><a:ln w="6350" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:prstDash val="solid"/><a:miter lim="800000"/></a:ln><a:ln w="12700" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:prstDash val="solid"/><a:miter lim="800000"/></a:ln><a:ln w="19050" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:prstDash val="solid"/><a:miter lim="800000"/></a:ln></a:lnStyleLst><a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"><a:tint val="95000"/><a:satMod val="170000"/></a:schemeClr></a:solidFill><a:gradFill rotWithShape="1"><a:gsLst><a:gs pos="0"><a:schemeClr val="phClr"><a:tint val="93000"/><a:satMod val="150000"/><a:shade val="98000"/><a:lumMod val="102000"/></a:schemeClr></a:gs><a:gs pos="50000"><a:schemeClr val="phClr"><a:tint val="98000"/><a:satMod val="130000"/><a:shade val="90000"/><a:lumMod val="103000"/></a:schemeClr></a:gs><a:gs pos="100000"><a:schemeClr val="phClr"><a:shade val="63000"/><a:satMod val="120000"/></a:schemeClr></a:gs></a:gsLst><a:lin ang="5400000" scaled="0"/></a:gradFill></a:bgFillStyleLst></a:fmtScheme></a:themeElements><a:objectDefaults/><a:extraClrSchemeLst/></a:theme>`
-	pptxSlideMaster1XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:bg><p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef></p:bg><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr></p:spTree></p:cSld><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/><p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst><p:txStyles><p:titleStyle><a:lvl1pPr algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:lnSpc><a:spcPct val="100000"/></a:lnSpc><a:spcBef><a:spcPct val="0"/></a:spcBef><a:buNone/><a:defRPr sz="4400" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mj-lt"/><a:ea typeface="+mj-ea"/><a:cs typeface="+mj-cs"/></a:defRPr></a:lvl1pPr></p:titleStyle><p:bodyStyle><a:lvl1pPr marL="0" indent="0" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:lnSpc><a:spcPct val="120000"/></a:lnSpc><a:buNone/><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl1pPr></p:bodyStyle><p:otherStyle><a:defPPr><a:defRPr lang="zh-CN"/></a:defPPr><a:lvl1pPr marL="0" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl1pPr></p:otherStyle></p:txStyles></p:sldMaster>`
+	pptxSlideMasterTail = `<p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr></p:spTree></p:cSld><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/><p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst>` + pptxMasterTxStylesXML + `</p:sldMaster>`
+	pptxTheme1XML       = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Office Theme"><a:themeElements><a:clrScheme name="Office"><a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1><a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="44546A"/></a:dk2><a:lt2><a:srgbClr val="E7E6E6"/></a:lt2><a:accent1><a:srgbClr val="4472C4"/></a:accent1><a:accent2><a:srgbClr val="ED7D31"/></a:accent2><a:accent3><a:srgbClr val="A5A5A5"/></a:accent3><a:accent4><a:srgbClr val="FFC000"/></a:accent4><a:accent5><a:srgbClr val="5B9BD5"/></a:accent5><a:accent6><a:srgbClr val="70AD47"/></a:accent6><a:hlink><a:srgbClr val="0563C1"/></a:hlink><a:folHlink><a:srgbClr val="954F72"/></a:folHlink></a:clrScheme><a:fontScheme name="Office"><a:majorFont><a:latin typeface="Calibri Light"/><a:ea typeface=""/><a:cs typeface=""/><a:font script="Hans" typeface="等线 Light"/>` + pptxThemeMajorScriptsTailXML + `</a:majorFont><a:minorFont><a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/><a:font script="Hans" typeface="等线"/>` + pptxThemeMinorScriptsTailXML + `</a:minorFont></a:fontScheme>` + pptxThemeFmtTailXML
+	pptxSlideMaster1XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:bg><p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef></p:bg>` + pptxSlideMasterTail
 	pptxSlideLayout1XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" type="blank" preserve="1"><p:cSld name="Blank"><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>`
 	pptxPresPropsXML    = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:presentationPr xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>`
 	pptxViewPropsXML    = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:viewPr xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:normalViewPr><p:restoredLeft sz="15620"/><p:restoredTop sz="94660"/></p:normalViewPr><p:slideViewPr><p:cSldViewPr><p:cViewPr varScale="1"><p:scale><a:sx n="100" d="100"/><a:sy n="100" d="100"/></p:scale><p:origin x="0" y="0"/></p:cViewPr></p:cSldViewPr></p:slideViewPr><p:gridSpacing cx="72008" cy="72008"/></p:viewPr>`
@@ -59,6 +95,7 @@ const (
 // PPTX默认主题槽色顺序、色值表与音视频占位封面缓存
 var (
 	pptxThemeColorSlots = []string{"dk1", "lt1", "dk2", "lt2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"}
+	pptxClrMapAttrOrder = []string{"bg1", "tx1", "bg2", "tx2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"}
 	pptxDefaultThemeHex = map[string]string{
 		"dk1":      "000000",
 		"lt1":      "FFFFFF",
@@ -108,21 +145,24 @@ type pptxCommentAuthorEntry struct {
 
 // pptxWriteContext 保存PPTX序列化期间的OPC输出目标、图表、媒体、字体与批注编号及去重表
 type pptxWriteContext struct {
-	sink            pptxOPCSink
-	mediaSeq        int
-	chartSeq        int
-	chartStyleSeq   int
-	avSeq           int
-	fontSeq         int
-	legacyCmtSeq    int
-	modernCmtSeq    int
-	mediaMap        map[[32]byte]string
-	avMap           map[[32]byte]string
-	legacyAuthors   []pptxCommentAuthorEntry
-	legacyAuthorIdx map[string]int
-	modernAuthors   []pptxCommentAuthorEntry
-	modernAuthorIDs map[string]string
-	err             error
+	sink                pptxOPCSink
+	mediaSeq            int
+	chartSeq            int
+	chartStyleSeq       int
+	avSeq               int
+	fontSeq             int
+	legacyCmtSeq        int
+	modernCmtSeq        int
+	mediaMap            map[[32]byte]string
+	avMap               map[[32]byte]string
+	legacyAuthors       []pptxCommentAuthorEntry
+	legacyAuthorIdx     map[string]int
+	nextLegacyAuthorID  int
+	modernAuthors       []pptxCommentAuthorEntry
+	modernAuthorIDs     map[string]string
+	wroteLegacyComments bool
+	wroteModernComments bool
+	err                 error
 }
 
 // pptxCellMergeFlags 记录表格单元格展开后的ECMA-376合并属性
@@ -143,7 +183,51 @@ type pptxPresWriteSpec struct {
 	firstSlideNum   int
 	masterRelIDs    []string
 	slideRelIDs     []string
+	slideIDs        []int64
 	embeddedFontXML []byte
+	prot            *PresentationProtection
+}
+
+// pptxPresSlideEntry 表示presentation.xml中<p:sldIdLst>内的单条幻灯片编号与关系引用
+type pptxPresSlideEntry struct {
+	id  int64
+	rid string
+}
+
+// pptxOrigSlideMeta 记录源包presentation.xml中单页幻灯片的原始sldId与关系ID
+type pptxOrigSlideMeta struct {
+	id  int64
+	rid string
+}
+
+// pptxOrigPresMeta 记录源包presentation.xml的原始尺寸、起始页码、保护配置与幻灯片ID映射表
+type pptxOrigPresMeta struct {
+	slidesByNorm  map[string]pptxOrigSlideMeta
+	maxSlideID    int64
+	width         float64
+	height        float64
+	sizeType      string
+	notesWidth    float64
+	notesHeight   float64
+	firstSlideNum int
+	prot          *PresentationProtection
+}
+
+// pptxPresPatchSpec 定义PreserveOriginal模式下对源presentation.xml执行增量补丁所需的变更项
+type pptxPresPatchSpec struct {
+	slideEntries    []pptxPresSlideEntry
+	updateSize      bool
+	width           float64
+	height          float64
+	sizeType        string
+	updateNotesSize bool
+	notesWidth      float64
+	notesHeight     float64
+	updateFirstNum  bool
+	firstSlideNum   int
+	updateEmbFonts  bool
+	embeddedFontXML []byte
+	updateProt      bool
 	prot            *PresentationProtection
 }
 
@@ -564,10 +648,17 @@ func pptxAppendLineEndXML(buf []byte, tag string, end *SceneLineEnd) []byte {
 	return append(buf, `/>`...)
 }
 
-// pptxAppendStrokeXML 将SceneStroke序列化为DrawingML<a:ln>或边框节点（含复合线型、对齐与起止箭头）
+// pptxAppendStrokeXML 将SceneStroke序列化为无外部媒体依赖的DrawingML<a:ln>或边框节点
 // 入参: buf 目标XML字节缓冲, tag 描边或边框XML标签名, st 描边样式配置, bounds 目标包围盒(pt)
 // 返回: []byte 追加后的XML字节切片
 func pptxAppendStrokeXML(buf []byte, tag string, st *SceneStroke, bounds gfxgo.Rect) []byte {
+	return pptxAppendStrokeXMLWithMedia(buf, tag, st, bounds, nil)
+}
+
+// pptxAppendStrokeXMLWithMedia 将SceneStroke序列化为DrawingML<a:ln>或边框节点（含复合线型、对齐、起止箭头与图片画刷）
+// 入参: buf 目标XML字节缓冲, tag 描边或边框XML标签名, st 描边样式配置, bounds 目标包围盒(pt), addMedia 注册图片媒体并返回关系ID的回调
+// 返回: []byte 追加后的XML字节切片
+func pptxAppendStrokeXMLWithMedia(buf []byte, tag string, st *SceneStroke, bounds gfxgo.Rect, addMedia func([]byte, string) (string, bool)) []byte {
 	if st == nil {
 		return buf
 	}
@@ -606,7 +697,7 @@ func pptxAppendStrokeXML(buf []byte, tag string, st *SceneStroke, bounds gfxgo.R
 		buf = append(buf, '"')
 	}
 	buf = append(buf, '>')
-	buf = pptxAppendPaintXML(buf, &st.Paint, bounds)
+	buf = pptxAppendPaintXMLWithMedia(buf, &st.Paint, bounds, addMedia)
 	if len(st.Dash) >= 2 {
 		buf = append(buf, `<a:custDash>`...)
 		for i := 0; i+1 < len(st.Dash); i += 2 {
@@ -787,6 +878,8 @@ func pptxAlignToDML(align string) string {
 		return "justLow"
 	case "dist":
 		return "dist"
+	case "thaidist", "thai_dist":
+		return "thaiDist"
 	case "left", "l":
 		return "l"
 	}
@@ -1014,7 +1107,12 @@ func pptxAppendCellBodyPrXML(buf []byte, cell SlideTableCell) []byte {
 // 入参: buf 目标XML字节缓冲, r 文本片段模型, addLink 注册超链接并返回关系ID的回调, addMedia 注册填充图片并返回关系ID的回调
 // 返回: []byte 追加后的XML字节切片
 func pptxAppendRunPrXML(buf []byte, r SlideRun, addLink func(string) string, addMedia func([]byte, string) (string, bool)) []byte {
-	buf = append(buf, `<a:rPr lang="zh-CN"`...)
+	buf = append(buf, `<a:rPr`...)
+	if r.Lang != "" {
+		buf = append(buf, ` lang="`...)
+		buf = appendXMLEscaped(buf, r.Lang)
+		buf = append(buf, '"')
+	}
 	if r.FontSize > 0 {
 		buf = append(buf, ` sz="`...)
 		buf = strconv.AppendInt(buf, int64(math.Round(r.FontSize*100.0)), 10)
@@ -1022,9 +1120,13 @@ func pptxAppendRunPrXML(buf []byte, r SlideRun, addLink func(string) string, add
 	}
 	if r.Bold {
 		buf = append(buf, ` b="1"`...)
+	} else if r.ExplicitBold {
+		buf = append(buf, ` b="0"`...)
 	}
 	if r.Italic {
 		buf = append(buf, ` i="1"`...)
+	} else if r.ExplicitItalic {
+		buf = append(buf, ` i="0"`...)
 	}
 	if u := pptxUnderlineToDML(r.Underline, r.UnderlineStyle); u != "" {
 		buf = append(buf, ` u="`...)
@@ -1054,7 +1156,7 @@ func pptxAppendRunPrXML(buf []byte, r SlideRun, addLink func(string) string, add
 	buf = append(buf, ` dirty="0">`...)
 	unitBounds := gfxgo.RectXYWH(0, 0, 100, 100)
 	if r.Stroke != nil {
-		buf = pptxAppendStrokeXML(buf, "a:ln", r.Stroke, unitBounds)
+		buf = pptxAppendStrokeXMLWithMedia(buf, "a:ln", r.Stroke, unitBounds, addMedia)
 	}
 	if r.NoFill {
 		buf = append(buf, `<a:noFill/>`...)
@@ -1082,14 +1184,8 @@ func pptxAppendRunPrXML(buf []byte, r SlideRun, addLink func(string) string, add
 		buf = append(buf, `<a:latin typeface="`...)
 		buf = appendXMLEscaped(buf, r.FontFamily)
 		buf = append(buf, `"/>`...)
-		ea := r.FontEastAsia
-		if ea == "" {
-			ea = r.FontFamily
-		}
-		buf = append(buf, `<a:ea typeface="`...)
-		buf = appendXMLEscaped(buf, ea)
-		buf = append(buf, `"/>`...)
-	} else if r.FontEastAsia != "" {
+	}
+	if r.FontEastAsia != "" {
 		buf = append(buf, `<a:ea typeface="`...)
 		buf = appendXMLEscaped(buf, r.FontEastAsia)
 		buf = append(buf, `"/>`...)
@@ -1118,7 +1214,7 @@ func pptxAppendRunPrXML(buf []byte, r SlideRun, addLink func(string) string, add
 // 返回: []byte 追加后的XML字节切片
 func pptxAppendParagraphsXML(buf []byte, paras []SlideParagraph, addLink func(uri string) string, addMedia func([]byte, string) (string, bool)) []byte {
 	if len(paras) == 0 {
-		return append(buf, `<a:p><a:endParaRPr lang="zh-CN"/></a:p>`...)
+		return append(buf, `<a:p><a:endParaRPr/></a:p>`...)
 	}
 	fieldSeq := 1
 	for _, p := range paras {
@@ -1161,6 +1257,19 @@ func pptxAppendParagraphsXML(buf []byte, paras []SlideParagraph, addLink func(ur
 		if p.RTL {
 			buf = append(buf, ` rtl="1"`...)
 		}
+		if p.EastAsianLineBreak != nil {
+			if *p.EastAsianLineBreak {
+				buf = append(buf, ` eaLnBrk="1"`...)
+			} else {
+				buf = append(buf, ` eaLnBrk="0"`...)
+			}
+		}
+		if p.LatinLineBreak {
+			buf = append(buf, ` latinLnBrk="1"`...)
+		}
+		if p.HangingPunct {
+			buf = append(buf, ` hangingPunct="1"`...)
+		}
 		buf = append(buf, '>')
 		if p.LineSpacingPts > 0 {
 			buf = append(buf, `<a:lnSpc><a:spcPts val="`...)
@@ -1171,12 +1280,20 @@ func pptxAppendParagraphsXML(buf []byte, paras []SlideParagraph, addLink func(ur
 			buf = strconv.AppendInt(buf, int64(math.Round(p.LineSpacing*100000.0)), 10)
 			buf = append(buf, `"/></a:lnSpc>`...)
 		}
-		if p.SpaceBefore > 0 {
+		if p.spaceBeforePct > 0 && math.Abs(p.SpaceBefore-p.spaceBeforeSnap) < 1e-4 {
+			buf = append(buf, `<a:spcBef><a:spcPct val="`...)
+			buf = strconv.AppendInt(buf, int64(math.Round(p.spaceBeforePct*100000.0)), 10)
+			buf = append(buf, `"/></a:spcBef>`...)
+		} else if p.SpaceBefore > 0 {
 			buf = append(buf, `<a:spcBef><a:spcPts val="`...)
 			buf = strconv.AppendInt(buf, int64(math.Round(p.SpaceBefore*100.0)), 10)
 			buf = append(buf, `"/></a:spcBef>`...)
 		}
-		if p.SpaceAfter > 0 {
+		if p.spaceAfterPct > 0 && math.Abs(p.SpaceAfter-p.spaceAfterSnap) < 1e-4 {
+			buf = append(buf, `<a:spcAft><a:spcPct val="`...)
+			buf = strconv.AppendInt(buf, int64(math.Round(p.spaceAfterPct*100000.0)), 10)
+			buf = append(buf, `"/></a:spcAft>`...)
+		} else if p.SpaceAfter > 0 {
 			buf = append(buf, `<a:spcAft><a:spcPts val="`...)
 			buf = strconv.AppendInt(buf, int64(math.Round(p.SpaceAfter*100.0)), 10)
 			buf = append(buf, `"/></a:spcAft>`...)
@@ -1268,7 +1385,13 @@ func pptxAppendParagraphsXML(buf []byte, paras []SlideParagraph, addLink func(ur
 			parts := strings.Split(r.Text, "\n")
 			for pi, seg := range parts {
 				if pi > 0 {
-					buf = append(buf, `<a:br><a:rPr lang="zh-CN"/></a:br>`...)
+					buf = append(buf, `<a:br><a:rPr`...)
+					if r.Lang != "" {
+						buf = append(buf, ` lang="`...)
+						buf = appendXMLEscaped(buf, r.Lang)
+						buf = append(buf, '"')
+					}
+					buf = append(buf, `/></a:br>`...)
 				}
 				if seg == "" && len(parts) > 1 {
 					continue
@@ -1284,7 +1407,29 @@ func pptxAppendParagraphsXML(buf []byte, paras []SlideParagraph, addLink func(ur
 				buf = append(buf, `</a:t></a:r>`...)
 			}
 		}
-		buf = append(buf, `<a:endParaRPr lang="zh-CN"/></a:p>`...)
+		if p.EndParaFontSize > 0 || p.EndParaFontFamily != "" {
+			buf = append(buf, `<a:endParaRPr`...)
+			if p.EndParaFontSize > 0 {
+				buf = append(buf, ` sz="`...)
+				buf = strconv.AppendInt(buf, int64(math.Round(p.EndParaFontSize*100.0)), 10)
+				buf = append(buf, '"')
+			}
+			if p.EndParaFontFamily != "" {
+				buf = append(buf, `><a:latin typeface="`...)
+				buf = appendXMLEscaped(buf, p.EndParaFontFamily)
+				buf = append(buf, `"/>`...)
+				if pptxIsKnownCJKFontFamily(p.EndParaFontFamily) {
+					buf = append(buf, `<a:ea typeface="`...)
+					buf = appendXMLEscaped(buf, p.EndParaFontFamily)
+					buf = append(buf, `"/>`...)
+				}
+				buf = append(buf, `</a:endParaRPr></a:p>`...)
+			} else {
+				buf = append(buf, `/></a:p>`...)
+			}
+		} else {
+			buf = append(buf, `<a:endParaRPr/></a:p>`...)
+		}
 	}
 	return buf
 }
@@ -1409,6 +1554,14 @@ func pptxSeedWriteContextFromPkg(ctx *pptxWriteContext, srcPkg *opcPackage) {
 		case strings.HasPrefix(low, "ppt/fonts/font"):
 			if n := extractSuffixNum(base, "font"); n > ctx.fontSeq {
 				ctx.fontSeq = n
+			}
+		case strings.HasPrefix(low, "ppt/comments/comment"):
+			if n := extractSuffixNum(base, "comment"); n > ctx.legacyCmtSeq {
+				ctx.legacyCmtSeq = n
+			}
+		case strings.HasPrefix(low, "ppt/comments/moderncomment"):
+			if n := extractSuffixNum(base, "moderncomment"); n > ctx.modernCmtSeq {
+				ctx.modernCmtSeq = n
 			}
 		}
 	}
@@ -1767,7 +1920,7 @@ func pptxAppendMediaXML(buf []byte, el SlideElement, shapeID int, name string, a
 		buf = pptxAppendPresetGeomXML(buf, el.PresetGeom, el.AdjustValues)
 	}
 	if el.Stroke != nil {
-		buf = pptxAppendStrokeXML(buf, "a:ln", el.Stroke, gfxgo.RectXYWH(0, 0, el.Bounds.Width(), el.Bounds.Height()))
+		buf = pptxAppendStrokeXMLWithMedia(buf, "a:ln", el.Stroke, gfxgo.RectXYWH(0, 0, el.Bounds.Width(), el.Bounds.Height()), addMedia)
 	}
 	buf = pptxAppendEffectsXML(buf, el.Effects)
 	if timings != nil {
@@ -1798,7 +1951,7 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, ne
 		buf = append(buf, `" name="`...)
 		buf = appendXMLEscaped(buf, name)
 		buf = append(buf, `"`...)
-		if el.LinkURI != "" {
+		if el.LinkURI != "" && addLink != nil {
 			rid := addLink(el.LinkURI)
 			buf = append(buf, `><a:hlinkClick r:id="`...)
 			buf = appendXMLEscaped(buf, rid)
@@ -1808,7 +1961,12 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, ne
 		}
 		buf = append(buf, `<p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr>`...)
 		grpBounds := el.Bounds
-		chBounds := pptxGroupChildrenBounds(el.Children, grpBounds)
+		var chBounds gfxgo.Rect
+		if el.GroupChildBounds != nil {
+			chBounds = *el.GroupChildBounds
+		} else {
+			chBounds = pptxGroupChildrenBounds(el.Children, grpBounds)
+		}
 		if grpBounds.Empty() && !chBounds.Empty() {
 			grpBounds = chBounds
 		}
@@ -1885,7 +2043,7 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, ne
 			buf = appendXMLEscaped(buf, el.Alt)
 		}
 		buf = append(buf, `"`...)
-		if el.LinkURI != "" {
+		if el.LinkURI != "" && addLink != nil {
 			lrid := addLink(el.LinkURI)
 			buf = append(buf, `><a:hlinkClick r:id="`...)
 			buf = appendXMLEscaped(buf, lrid)
@@ -1939,7 +2097,7 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, ne
 			buf = pptxAppendPresetGeomXML(buf, el.PresetGeom, el.AdjustValues)
 		}
 		if el.Stroke != nil {
-			buf = pptxAppendStrokeXML(buf, "a:ln", el.Stroke, gfxgo.RectXYWH(0, 0, el.Bounds.Width(), el.Bounds.Height()))
+			buf = pptxAppendStrokeXMLWithMedia(buf, "a:ln", el.Stroke, gfxgo.RectXYWH(0, 0, el.Bounds.Width(), el.Bounds.Height()), addMedia)
 		}
 		buf = pptxAppendEffectsXML(buf, el.Effects)
 		return append(buf, `</p:spPr></p:pic>`...)
@@ -1949,6 +2107,44 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, ne
 		}
 		return pptxAppendTableXML(buf, el, shapeID, name, addLink, addMedia)
 	default:
+		if el.IsConnector {
+			buf = append(buf, `<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="`...)
+			buf = strconv.AppendInt(buf, int64(shapeID), 10)
+			buf = append(buf, `" name="`...)
+			buf = appendXMLEscaped(buf, name)
+			if el.Alt != "" {
+				buf = append(buf, `" descr="`...)
+				buf = appendXMLEscaped(buf, el.Alt)
+			}
+			buf = append(buf, `"`...)
+			if el.LinkURI != "" && addLink != nil {
+				rid := addLink(el.LinkURI)
+				buf = append(buf, `><a:hlinkClick r:id="`...)
+				buf = appendXMLEscaped(buf, rid)
+				buf = append(buf, `"/></p:cNvPr>`...)
+			} else {
+				buf = append(buf, `/>`...)
+			}
+			buf = append(buf, `<p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr><p:spPr>`...)
+			buf = pptxAppendXfrmXML(buf, "a:xfrm", el.Bounds, el.Rotation, el.FlipH, el.FlipV, false, gfxgo.Rect{})
+			if el.CustomPath != nil && !el.CustomPath.Empty() {
+				buf = pptxAppendCustomGeomXML(buf, *el.CustomPath, el.Bounds.Width(), el.Bounds.Height())
+			} else {
+				preset := el.PresetGeom
+				if preset == "" {
+					preset = "line"
+				}
+				buf = pptxAppendPresetGeomXML(buf, preset, el.AdjustValues)
+			}
+			localBounds := gfxgo.RectXYWH(0, 0, el.Bounds.Width(), el.Bounds.Height())
+			if el.Stroke != nil {
+				buf = pptxAppendStrokeXMLWithMedia(buf, "a:ln", el.Stroke, localBounds, addMedia)
+			} else {
+				buf = append(buf, `<a:ln><a:noFill/></a:ln>`...)
+			}
+			buf = pptxAppendEffectsXML(buf, el.Effects)
+			return append(buf, `</p:spPr></p:cxnSp>`...)
+		}
 		buf = append(buf, `<p:sp><p:nvSpPr><p:cNvPr id="`...)
 		buf = strconv.AppendInt(buf, int64(shapeID), 10)
 		buf = append(buf, `" name="`...)
@@ -1958,7 +2154,7 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, ne
 			buf = appendXMLEscaped(buf, el.Alt)
 		}
 		buf = append(buf, `"`...)
-		if el.LinkURI != "" {
+		if el.LinkURI != "" && addLink != nil {
 			rid := addLink(el.LinkURI)
 			buf = append(buf, `><a:hlinkClick r:id="`...)
 			buf = appendXMLEscaped(buf, rid)
@@ -1997,7 +2193,7 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, ne
 		localBounds := gfxgo.RectXYWH(0, 0, el.Bounds.Width(), el.Bounds.Height())
 		buf = pptxAppendPaintXMLWithMedia(buf, el.Fill, localBounds, addMedia)
 		if el.Stroke != nil {
-			buf = pptxAppendStrokeXML(buf, "a:ln", el.Stroke, localBounds)
+			buf = pptxAppendStrokeXMLWithMedia(buf, "a:ln", el.Stroke, localBounds, addMedia)
 		} else {
 			buf = append(buf, `<a:ln><a:noFill/></a:ln>`...)
 		}
@@ -2068,14 +2264,7 @@ func pptxAppendTableXML(buf []byte, el SlideElement, shapeID int, name string, a
 	buf = append(buf, `<a:graphic><a:graphicData uri="`...)
 	buf = append(buf, pptxCTTableURI...)
 	buf = append(buf, `"><a:tbl><a:tblPr`...)
-	hasFlags := tbl.FirstRow || tbl.LastRow || tbl.FirstCol || tbl.LastCol || tbl.BandRow || tbl.BandCol || tbl.RTL || tbl.StyleID != ""
-	firstRow := tbl.FirstRow
-	bandRow := tbl.BandRow
-	if !hasFlags {
-		firstRow = true
-		bandRow = true
-	}
-	if firstRow {
+	if tbl.FirstRow {
 		buf = append(buf, ` firstRow="1"`...)
 	}
 	if tbl.LastRow {
@@ -2087,7 +2276,7 @@ func pptxAppendTableXML(buf []byte, el SlideElement, shapeID int, name string, a
 	if tbl.LastCol {
 		buf = append(buf, ` lastCol="1"`...)
 	}
-	if bandRow {
+	if tbl.BandRow {
 		buf = append(buf, ` bandRow="1"`...)
 	}
 	if tbl.BandCol {
@@ -2096,10 +2285,29 @@ func pptxAppendTableXML(buf []byte, el SlideElement, shapeID int, name string, a
 	if tbl.RTL {
 		buf = append(buf, ` rtl="1"`...)
 	}
-	if tbl.StyleID != "" {
-		buf = append(buf, `><a:tableStyleId>`...)
-		buf = appendXMLEscaped(buf, tbl.StyleID)
-		buf = append(buf, `</a:tableStyleId></a:tblPr><a:tblGrid>`...)
+	hasTblBg := tbl.Background != nil && tbl.Background.Kind != ScenePaintNone
+	hasTblPrChild := hasTblBg || tbl.Effects != nil || tbl.StyleID != ""
+	if hasTblPrChild {
+		buf = append(buf, '>')
+		if hasTblBg {
+			totalW, totalH := 0.0, 0.0
+			for _, cw := range colWidths {
+				totalW += cw
+			}
+			for _, rh := range rowHeights {
+				totalH += rh
+			}
+			buf = pptxAppendPaintXMLWithMedia(buf, tbl.Background, gfxgo.RectXYWH(0, 0, totalW, totalH), addMedia)
+		}
+		if tbl.Effects != nil {
+			buf = pptxAppendEffectsXML(buf, tbl.Effects)
+		}
+		if tbl.StyleID != "" {
+			buf = append(buf, `<a:tableStyleId>`...)
+			buf = appendXMLEscaped(buf, tbl.StyleID)
+			buf = append(buf, `</a:tableStyleId>`...)
+		}
+		buf = append(buf, `</a:tblPr><a:tblGrid>`...)
 	} else {
 		buf = append(buf, `/><a:tblGrid>`...)
 	}
@@ -2158,9 +2366,6 @@ func pptxAppendTableXML(buf []byte, el SlideElement, shapeID int, name string, a
 			buf = pptxAppendParagraphsXML(buf, paras, addLink, addMedia)
 			buf = append(buf, `</a:txBody><a:tcPr`...)
 			pad := cell.Padding
-			if pad[0] == 0 && pad[1] == 0 && pad[2] == 0 && pad[3] == 0 {
-				pad = [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR}
-			}
 			buf = append(buf, ` marL="`...)
 			buf = strconv.AppendInt(buf, ptToEMU(pad[3]), 10)
 			buf = append(buf, `" marR="`...)
@@ -2181,13 +2386,21 @@ func pptxAppendTableXML(buf []byte, el SlideElement, shapeID int, name string, a
 				buf = append(buf, '"')
 			}
 			buf = append(buf, '>')
-			cellBounds := gfxgo.RectXYWH(0, 0, colWidths[c], rowHeights[r])
-			buf = pptxAppendStrokeXML(buf, "a:lnL", cell.Borders[3], cellBounds)
-			buf = pptxAppendStrokeXML(buf, "a:lnR", cell.Borders[1], cellBounds)
-			buf = pptxAppendStrokeXML(buf, "a:lnT", cell.Borders[0], cellBounds)
-			buf = pptxAppendStrokeXML(buf, "a:lnB", cell.Borders[2], cellBounds)
-			buf = pptxAppendStrokeXML(buf, "a:lnTlToBr", cell.DiagTLBR, cellBounds)
-			buf = pptxAppendStrokeXML(buf, "a:lnBlToTr", cell.DiagBLTR, cellBounds)
+			cwSum := 0.0
+			for dc := 0; dc < mf.gridSpan && c+dc < len(colWidths); dc++ {
+				cwSum += colWidths[c+dc]
+			}
+			rhSum := 0.0
+			for dr := 0; dr < mf.rowSpan && r+dr < len(rowHeights); dr++ {
+				rhSum += rowHeights[r+dr]
+			}
+			cellBounds := gfxgo.RectXYWH(0, 0, cwSum, rhSum)
+			buf = pptxAppendStrokeXMLWithMedia(buf, "a:lnL", cell.Borders[3], cellBounds, addMedia)
+			buf = pptxAppendStrokeXMLWithMedia(buf, "a:lnR", cell.Borders[1], cellBounds, addMedia)
+			buf = pptxAppendStrokeXMLWithMedia(buf, "a:lnT", cell.Borders[0], cellBounds, addMedia)
+			buf = pptxAppendStrokeXMLWithMedia(buf, "a:lnB", cell.Borders[2], cellBounds, addMedia)
+			buf = pptxAppendStrokeXMLWithMedia(buf, "a:lnTlToBr", cell.DiagTLBR, cellBounds, addMedia)
+			buf = pptxAppendStrokeXMLWithMedia(buf, "a:lnBlToTr", cell.DiagBLTR, cellBounds, addMedia)
 			if cell.FillPaint != nil && cell.FillPaint.Kind != ScenePaintNone {
 				buf = pptxAppendPaintXMLWithMedia(buf, cell.FillPaint, cellBounds, addMedia)
 			} else if cell.Fill != nil && cell.Fill.A > 0 {
@@ -2340,8 +2553,12 @@ func pptxBuildPresentationXMLWithSpec(spec pptxPresWriteSpec) []byte {
 	if len(spec.slideRelIDs) > 0 {
 		buf = append(buf, `<p:sldIdLst>`...)
 		for i, srid := range spec.slideRelIDs {
+			sid := int64(256 + i)
+			if i < len(spec.slideIDs) && spec.slideIDs[i] > 0 {
+				sid = spec.slideIDs[i]
+			}
 			buf = append(buf, `<p:sldId id="`...)
-			buf = strconv.AppendInt(buf, int64(256+i), 10)
+			buf = strconv.AppendInt(buf, sid, 10)
 			buf = append(buf, `" r:id="`...)
 			buf = appendXMLEscaped(buf, srid)
 			buf = append(buf, `"/>`...)
@@ -2364,7 +2581,7 @@ func pptxBuildPresentationXMLWithSpec(spec pptxPresWriteSpec) []byte {
 	if len(spec.embeddedFontXML) > 0 {
 		buf = append(buf, spec.embeddedFontXML...)
 	}
-	buf = append(buf, `<p:defaultTextStyle><a:defPPr><a:defRPr lang="zh-CN"/></a:defPPr><a:lvl1pPr marL="0" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl1pPr></p:defaultTextStyle>`...)
+	buf = append(buf, pptxDefaultTextStyleXML...)
 	buf = pptxAppendModifyVerifierXML(buf, spec.prot)
 	return append(buf, `</p:presentation>`...)
 }
@@ -2435,13 +2652,17 @@ func pptxBuildThemeXML(theme *PresentationTheme) []byte {
 	buf = appendXMLEscaped(buf, majorEA)
 	buf = append(buf, `"/><a:cs typeface=""/><a:font script="Hans" typeface="`...)
 	buf = appendXMLEscaped(buf, majorHans)
-	buf = append(buf, `"/></a:majorFont><a:minorFont><a:latin typeface="`...)
+	buf = append(buf, `"/>`...)
+	buf = append(buf, pptxThemeMajorScriptsTailXML...)
+	buf = append(buf, `</a:majorFont><a:minorFont><a:latin typeface="`...)
 	buf = appendXMLEscaped(buf, minorLatin)
 	buf = append(buf, `"/><a:ea typeface="`...)
 	buf = appendXMLEscaped(buf, minorEA)
 	buf = append(buf, `"/><a:cs typeface=""/><a:font script="Hans" typeface="`...)
 	buf = appendXMLEscaped(buf, minorHans)
-	buf = append(buf, `"/></a:minorFont></a:fontScheme>`...)
+	buf = append(buf, `"/>`...)
+	buf = append(buf, pptxThemeMinorScriptsTailXML...)
+	buf = append(buf, `</a:minorFont></a:fontScheme>`...)
 	return append(buf, pptxThemeFmtTailXML...)
 }
 
@@ -2864,11 +3085,11 @@ func pptxAppendModernCommentTxBody(buf []byte, text string) []byte {
 	for _, line := range strings.Split(text, "\n") {
 		buf = append(buf, `<a:p>`...)
 		if line != "" {
-			buf = append(buf, `<a:r><a:rPr lang="zh-CN"/><a:t>`...)
+			buf = append(buf, `<a:r><a:rPr/><a:t>`...)
 			buf = appendXMLEscaped(buf, line)
 			buf = append(buf, `</a:t></a:r>`...)
 		}
-		buf = append(buf, `<a:endParaRPr lang="zh-CN"/></a:p>`...)
+		buf = append(buf, `<a:endParaRPr/></a:p>`...)
 	}
 	return append(buf, `</p188:txBody>`...)
 }
@@ -3060,7 +3281,9 @@ func pptxBuildCustomSlideMasterXML(m *SlideMaster, layoutRIDs []string, layoutID
 		buf = appendXMLEscaped(buf, lrid)
 		buf = append(buf, `"/>`...)
 	}
-	return append(buf, `</p:sldLayoutIdLst><p:txStyles><p:titleStyle><a:lvl1pPr algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:lnSpc><a:spcPct val="100000"/></a:lnSpc><a:spcBef><a:spcPct val="0"/></a:spcBef><a:buNone/><a:defRPr sz="4400" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mj-lt"/><a:ea typeface="+mj-ea"/><a:cs typeface="+mj-cs"/></a:defRPr></a:lvl1pPr></p:titleStyle><p:bodyStyle><a:lvl1pPr marL="0" indent="0" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:lnSpc><a:spcPct val="120000"/></a:lnSpc><a:buNone/><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl1pPr></p:bodyStyle><p:otherStyle><a:defPPr><a:defRPr lang="zh-CN"/></a:defPPr><a:lvl1pPr marL="0" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl1pPr></p:otherStyle></p:txStyles></p:sldMaster>`...)
+	buf = append(buf, `</p:sldLayoutIdLst>`...)
+	buf = append(buf, pptxMasterTxStylesXML...)
+	return append(buf, `</p:sldMaster>`...)
 }
 
 // pptxBuildCustomSlideLayoutXML 按SlideLayout模型构造ppt/slideLayouts/slideLayoutL.xml
@@ -3106,21 +3329,36 @@ func pptxBuildCustomSlideLayoutXML(ly *SlideLayout, pageBounds gfxgo.Rect, addLa
 	return append(buf, `</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>`...)
 }
 
-// pptxWriteSlidePartExt 按指定presentation关系ID与目标版式路径将单张幻灯片写入目标OPC输出目标
+// pptxWriteSlidePartExt 按默认幻灯片路径、presentation关系ID与目标版式路径将单张幻灯片写入目标OPC输出目标
 // 入参: ctx PPTX写出状态, slide 待写出的幻灯片模型, slideNum 1基幻灯片序号, presPart 演示文稿主部件路径, slideRID 幻灯片关系ID, layoutTarget 相对版式目标路径, pageBounds 幻灯片页面包围盒(pt)
 // 返回: error 参数或部件写出错误
 func pptxWriteSlidePartExt(ctx *pptxWriteContext, slide Slide, slideNum int, presPart, slideRID, layoutTarget string, pageBounds gfxgo.Rect) error {
+	slidePart := fmt.Sprintf("ppt/slides/slide%d.xml", slideNum)
+	notesPart := fmt.Sprintf("ppt/notesSlides/notesSlide%d.xml", slideNum)
+	return pptxWriteSlidePartAt(ctx, slide, slidePart, notesPart, slideNum, presPart, slideRID, layoutTarget, pageBounds)
+}
+
+// pptxWriteSlidePartAt 按指定目标部件路径、备注路径与版式路径将单张幻灯片写入目标OPC输出目标
+// 入参: ctx PPTX写出状态, slide 待写出的幻灯片模型, slidePart 目标幻灯片部件路径, notesPart 目标备注部件路径, slideNum 1基幻灯片序号, presPart 演示文稿主部件路径, slideRID 幻灯片关系ID, layoutTarget 相对版式目标路径, pageBounds 幻灯片页面包围盒(pt)
+// 返回: error 参数或部件写出错误
+func pptxWriteSlidePartAt(ctx *pptxWriteContext, slide Slide, slidePart, notesPart string, slideNum int, presPart, slideRID, layoutTarget string, pageBounds gfxgo.Rect) error {
 	if ctx == nil || ctx.sink == nil {
 		return fmt.Errorf("%w: nil pptx write context", ErrNilArgument)
 	}
 	if ctx.err != nil {
 		return ctx.err
 	}
+	if slidePart == "" {
+		slidePart = fmt.Sprintf("ppt/slides/slide%d.xml", slideNum)
+	}
+	if notesPart == "" {
+		notesPart = fmt.Sprintf("ppt/notesSlides/notesSlide%d.xml", slideNum)
+	}
 	if layoutTarget == "" {
 		layoutTarget = "../slideLayouts/slideLayout1.xml"
 	}
-	slidePart := fmt.Sprintf("ppt/slides/slide%d.xml", slideNum)
-	ctx.sink.addPartRel(presPart, slideRID, pptxRelTypeSlide, fmt.Sprintf("slides/slide%d.xml", slideNum), "")
+	relSlideTarget := pptxResolveRelativeTarget(presPart, "/"+cleanOPCPartPath(slidePart), "", presPart)
+	ctx.sink.addPartRel(presPart, slideRID, pptxRelTypeSlide, relSlideTarget, "")
 	ctx.sink.addPartRel(slidePart, "rId1", pptxRelTypeSlideLayout, layoutTarget, "")
 	nextRID := 2
 	linkRels := make(map[string]string)
@@ -3134,7 +3372,13 @@ func pptxWriteSlidePartExt(ctx *pptxWriteContext, slide Slide, slideNum int, pre
 		rid := "rId" + strconv.Itoa(nextRID)
 		nextRID++
 		linkRels[uri] = rid
-		ctx.sink.addPartRel(slidePart, rid, relTypeHyperlink, uri, "External")
+		lowURI := strings.ToLower(cleanOPCPartPath(uri))
+		if strings.HasPrefix(lowURI, "ppt/slides/") && strings.HasSuffix(lowURI, ".xml") {
+			relTarget := pptxResolveRelativeTarget(slidePart, "/"+cleanOPCPartPath(uri), "", slidePart)
+			ctx.sink.addPartRel(slidePart, rid, pptxRelTypeSlide, relTarget, "")
+		} else {
+			ctx.sink.addPartRel(slidePart, rid, relTypeHyperlink, uri, "External")
+		}
 		return rid
 	}
 	addMedia := func(data []byte, format string) (string, bool) {
@@ -3209,10 +3453,10 @@ func pptxWriteSlidePartExt(ctx *pptxWriteContext, slide Slide, slideNum int, pre
 		return rid
 	}
 	if slide.Notes != "" || len(slide.NotesParagraphs) > 0 {
-		notesPart := fmt.Sprintf("ppt/notesSlides/notesSlide%d.xml", slideNum)
 		nrid := "rId" + strconv.Itoa(nextRID)
 		nextRID++
-		ctx.sink.addPartRel(slidePart, nrid, relTypeNotesSlide, fmt.Sprintf("../notesSlides/notesSlide%d.xml", slideNum), "")
+		relNotesTarget := pptxResolveRelativeTarget(slidePart, "/"+cleanOPCPartPath(notesPart), "", slidePart)
+		ctx.sink.addPartRel(slidePart, nrid, relTypeNotesSlide, relNotesTarget, "")
 		notesNextRID := 2
 		notesLinkRels := make(map[string]string)
 		addNotesLink := func(uri string) string {
@@ -3230,7 +3474,8 @@ func pptxWriteSlidePartExt(ctx *pptxWriteContext, slide Slide, slideNum int, pre
 			ctx.err = err
 			return err
 		}
-		ctx.sink.addPartRel(notesPart, "rId1", pptxRelTypeSlide, fmt.Sprintf("../slides/slide%d.xml", slideNum), "")
+		relBackSlide := pptxResolveRelativeTarget(notesPart, "/"+cleanOPCPartPath(slidePart), "", notesPart)
+		ctx.sink.addPartRel(notesPart, "rId1", pptxRelTypeSlide, relBackSlide, "")
 	}
 	modernCmtRID := ""
 	if len(slide.Comments) > 0 {
@@ -3244,6 +3489,7 @@ func pptxWriteSlidePartExt(ctx *pptxWriteContext, slide Slide, slideNum int, pre
 			}
 		}
 		if len(legacyCmts) > 0 {
+			ctx.wroteLegacyComments = true
 			ctx.legacyCmtSeq++
 			cmtFile := fmt.Sprintf("comment%d.xml", ctx.legacyCmtSeq)
 			cmtPart := "ppt/comments/" + cmtFile
@@ -3256,6 +3502,7 @@ func pptxWriteSlidePartExt(ctx *pptxWriteContext, slide Slide, slideNum int, pre
 			}
 		}
 		if len(modernCmts) > 0 {
+			ctx.wroteModernComments = true
 			ctx.modernCmtSeq++
 			cmtFile := fmt.Sprintf("modernComment%d.xml", ctx.modernCmtSeq)
 			cmtPart := "ppt/comments/" + cmtFile
@@ -3279,6 +3526,13 @@ func pptxWriteSlidePartExt(ctx *pptxWriteContext, slide Slide, slideNum int, pre
 	buf = append(buf, `"`...)
 	if slide.Hidden {
 		buf = append(buf, ` show="0"`...)
+	}
+	if slide.ShowMasterShapes != nil {
+		if *slide.ShowMasterShapes {
+			buf = append(buf, ` showMasterSp="1"`...)
+		} else {
+			buf = append(buf, ` showMasterSp="0"`...)
+		}
 	}
 	buf = append(buf, `><p:cSld`...)
 	if slide.Name != "" {
@@ -3321,7 +3575,23 @@ func pptxWriteSlidePartExt(ctx *pptxWriteContext, slide Slide, slideNum int, pre
 		buf = strconv.AppendInt(buf, int64(387212800+slideNum), 10)
 		buf = append(buf, `"/></p:ext></p:extLst>`...)
 	}
-	buf = append(buf, `</p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>`...)
+	if len(slide.ColorMapOverride) > 0 {
+		buf = append(buf, `</p:cSld><p:clrMapOvr><a:overrideClrMapping`...)
+		for _, k := range pptxClrMapAttrOrder {
+			v := slide.ColorMapOverride[k]
+			if v == "" {
+				v = pptxDefaultClrMap[k]
+			}
+			buf = append(buf, ' ')
+			buf = append(buf, k...)
+			buf = append(buf, `="`...)
+			buf = appendXMLEscaped(buf, v)
+			buf = append(buf, '"')
+		}
+		buf = append(buf, `/></p:clrMapOvr>`...)
+	} else {
+		buf = append(buf, `</p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>`...)
+	}
 	buf = pptxAppendTransitionXML(buf, slide.Transition)
 	if len(timings) > 0 {
 		buf = pptxAppendTimingXML(buf, timings)
@@ -4032,11 +4302,11 @@ func pptxBuildNotesSlideXMLRich(notes string, paras []SlideParagraph, notesSnap 
 		for _, line := range lines {
 			buf = append(buf, `<a:p>`...)
 			if line != "" {
-				buf = append(buf, `<a:r><a:rPr lang="zh-CN" dirty="0"/><a:t>`...)
+				buf = append(buf, `<a:r><a:rPr dirty="0"/><a:t>`...)
 				buf = appendXMLEscaped(buf, line)
 				buf = append(buf, `</a:t></a:r>`...)
 			}
-			buf = append(buf, `<a:endParaRPr lang="zh-CN"/></a:p>`...)
+			buf = append(buf, `<a:endParaRPr/></a:p>`...)
 		}
 	}
 	return append(buf, `</p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:notes>`...)
@@ -4132,6 +4402,497 @@ func pptxFirstLayoutPartPath(masters []*SlideMaster) string {
 	return ""
 }
 
+// pptxSeedCommentAuthorsFromPkg 将源包已有传统与现代批注作者表预加载到写出上下文以保障未修改页批注作者ID持续有效
+// 入参: ctx PPTX写出状态, srcPkg 源OPC容器包, presPart 演示文稿主部件路径
+// 返回: string 源传统批注作者部件路径, string 源现代批注作者部件路径
+func pptxSeedCommentAuthorsFromPkg(ctx *pptxWriteContext, srcPkg *opcPackage, presPart string) (string, string) {
+	if ctx == nil || srcPkg == nil {
+		return "", ""
+	}
+	legacyPath := pptxFindRelBySuffix(srcPkg, presPart, pptxRelTypeCommentAuthors, "/commentAuthors")
+	if legacyPath == "" && srcPkg.hasPart("ppt/commentAuthors.xml") {
+		legacyPath = "ppt/commentAuthors.xml"
+	}
+	if legacyPath != "" {
+		if data, err := srcPkg.readPart(legacyPath); err == nil && len(data) > 0 {
+			sc := newXMLScanner(data)
+			for sc.next() {
+				if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("cmAuthor") {
+					idVal, ok := parseIntBytes(attrOrEmpty(sc, "id"))
+					if !ok {
+						continue
+					}
+					numID := int(idVal)
+					name := sc.attrValue("name")
+					initials := sc.attrValue("initials")
+					if initials == "" {
+						initials = pptxAuthorInitials(name)
+					}
+					if name != "" {
+						if _, exists := ctx.legacyAuthorIdx[name]; !exists {
+							ctx.legacyAuthorIdx[name] = numID
+						}
+					}
+					ctx.legacyAuthors = append(ctx.legacyAuthors, pptxCommentAuthorEntry{
+						numID:    numID,
+						name:     name,
+						initials: initials,
+					})
+					if numID+1 > ctx.nextLegacyAuthorID {
+						ctx.nextLegacyAuthorID = numID + 1
+					}
+				}
+			}
+		}
+	}
+	modernPath := pptxFindRelBySuffix(srcPkg, presPart, pptxRelTypeModernAuthors, "/authors")
+	if modernPath == "" && srcPkg.hasPart("ppt/authors.xml") {
+		modernPath = "ppt/authors.xml"
+	}
+	if modernPath != "" {
+		if data, err := srcPkg.readPart(modernPath); err == nil && len(data) > 0 {
+			sc := newXMLScanner(data)
+			for sc.next() {
+				if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("author") {
+					aid := sc.attrValue("id")
+					name := sc.attrValue("name")
+					initials := sc.attrValue("initials")
+					if aid == "" {
+						continue
+					}
+					if initials == "" {
+						initials = pptxAuthorInitials(name)
+					}
+					if name != "" {
+						if _, exists := ctx.modernAuthorIDs[name]; !exists {
+							ctx.modernAuthorIDs[name] = aid
+						}
+					}
+					ctx.modernAuthors = append(ctx.modernAuthors, pptxCommentAuthorEntry{
+						id:       aid,
+						name:     name,
+						initials: initials,
+					})
+				}
+			}
+		}
+	}
+	return legacyPath, modernPath
+}
+
+// pptxScanOrigPresentationMeta 解析源包presentation.xml中的幻灯片ID映射、页面尺寸、起始页码与修改保护配置
+// 入参: srcPkg 源OPC容器包, presPart 演示文稿主部件路径
+// 返回: pptxOrigPresMeta 源演示文稿元数据快照
+func pptxScanOrigPresentationMeta(srcPkg *opcPackage, presPart string) pptxOrigPresMeta {
+	meta := pptxOrigPresMeta{
+		slidesByNorm:  make(map[string]pptxOrigSlideMeta),
+		maxSlideID:    255,
+		width:         pptxDefaultWidthPt,
+		height:        pptxDefaultHeightPt,
+		notesWidth:    pptxDefaultNotesWidthPt,
+		notesHeight:   pptxDefaultNotesHeightPt,
+		firstSlideNum: 1,
+	}
+	if srcPkg == nil || presPart == "" {
+		return meta
+	}
+	data, err := srcPkg.readPart(presPart)
+	if err != nil || len(data) == 0 {
+		return meta
+	}
+	sc := newXMLScanner(data)
+	for sc.next() {
+		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
+			continue
+		}
+		switch string(sc.local) {
+		case "presentation":
+			if fsn, ok := parseIntBytes(attrOrEmpty(sc, "firstSlideNum")); ok && fsn >= 0 {
+				meta.firstSlideNum = int(fsn)
+			}
+		case "sldSz":
+			if cx, ok := parseFloatBytes(attrOrEmpty(sc, "cx")); ok && cx > 0 {
+				meta.width = emuToPt(cx)
+			}
+			if cy, ok := parseFloatBytes(attrOrEmpty(sc, "cy")); ok && cy > 0 {
+				meta.height = emuToPt(cy)
+			}
+			meta.sizeType = sc.attrValue("type")
+		case "notesSz":
+			if cx, ok := parseFloatBytes(attrOrEmpty(sc, "cx")); ok && cx > 0 {
+				meta.notesWidth = emuToPt(cx)
+			}
+			if cy, ok := parseFloatBytes(attrOrEmpty(sc, "cy")); ok && cy > 0 {
+				meta.notesHeight = emuToPt(cy)
+			}
+		case "sldId":
+			sid, _ := parseIntBytes(attrOrEmpty(sc, "id"))
+			if sid > meta.maxSlideID {
+				meta.maxSlideID = sid
+			}
+			if rid := pptxAttrRID(sc); rid != "" {
+				if target, ok := srcPkg.resolveRel(presPart, rid); ok && target != "" {
+					exact := pptxExactPartPath(srcPkg, target)
+					meta.slidesByNorm[normalizeOPCPartName(exact)] = pptxOrigSlideMeta{
+						id:  sid,
+						rid: rid,
+					}
+				}
+			}
+		case "modifyVerifier":
+			meta.prot = pptxParseModifyVerifier(sc)
+		}
+	}
+	return meta
+}
+
+// pptxEmbeddedFontsMatchOrig 比较当前Presentation.EmbeddedFonts与源包内嵌字体列表是否完全一致
+// 入参: srcPkg 源OPC容器包, presPart 演示文稿主部件路径, cur 当前模型的内嵌字体列表
+// 返回: bool 是否与源包内嵌字体完全一致
+func pptxEmbeddedFontsMatchOrig(srcPkg *opcPackage, presPart string, cur []PresentationEmbeddedFont) bool {
+	if srcPkg == nil || presPart == "" {
+		return len(cur) == 0
+	}
+	data, err := srcPkg.readPart(presPart)
+	if err != nil || len(data) == 0 {
+		return len(cur) == 0
+	}
+	var orig []PresentationEmbeddedFont
+	sc := newXMLScanner(data)
+	for sc.next() {
+		if sc.kind != xmlStart || !sc.isLocal("embeddedFont") {
+			continue
+		}
+		family := ""
+		depth := 1
+		type fontRef struct {
+			style string
+			rid   string
+		}
+		var refs []fontRef
+		for depth > 0 && sc.next() {
+			switch sc.kind {
+			case xmlStart, xmlSelfClose:
+				if depth == 1 {
+					switch string(sc.local) {
+					case "font":
+						family = sc.attrValue("typeface")
+					case "regular", "bold", "italic", "boldItalic":
+						if rid := pptxAttrRID(sc); rid != "" {
+							refs = append(refs, fontRef{style: string(sc.local), rid: rid})
+						}
+					}
+				}
+				if sc.kind == xmlStart {
+					depth++
+				}
+			case xmlEnd:
+				depth--
+			}
+		}
+		for _, ref := range refs {
+			target, ok := srcPkg.resolveRel(presPart, ref.rid)
+			if !ok || target == "" {
+				continue
+			}
+			fb, rerr := srcPkg.readPart(target)
+			if rerr != nil || len(fb) == 0 {
+				continue
+			}
+			orig = append(orig, PresentationEmbeddedFont{
+				Family: family,
+				Style:  ref.style,
+				Data:   fb,
+			})
+		}
+	}
+	if len(orig) != len(cur) {
+		return false
+	}
+	for i := range orig {
+		if orig[i].Family != cur[i].Family || !strings.EqualFold(orig[i].Style, cur[i].Style) || !bytes.Equal(orig[i].Data, cur[i].Data) {
+			return false
+		}
+	}
+	return true
+}
+
+// pptxProtectionEqual 判断两个修改保护配置是否语义等价
+// 入参: a 源保护配置指针, b 目标保护配置指针
+// 返回: bool 两者是否等价
+func pptxProtectionEqual(a, b *PresentationProtection) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if len(b.Password) > 0 || len(a.Password) > 0 {
+		return false
+	}
+	return strings.EqualFold(a.Hash.Algorithm, b.Hash.Algorithm) &&
+		a.Hash.SpinCount == b.Hash.SpinCount &&
+		a.Hash.LegacyXOR == b.Hash.LegacyXOR &&
+		bytes.Equal(a.Hash.Salt, b.Hash.Salt) &&
+		bytes.Equal(a.Hash.Hash, b.Hash.Hash)
+}
+
+// pptxPatchRootTagAttrs 精准更新或删除XML根起始标签上的指定属性并完整保留其余命名空间与属性
+// 入参: openTag 原始起始标签字节切片, setAttrs 待更新或新增属性映射, delAttrs 待删除属性名集合
+// 返回: []byte 修补后的起始标签字节切片
+func pptxPatchRootTagAttrs(openTag []byte, setAttrs map[string]string, delAttrs map[string]bool) []byte {
+	sc := newXMLScanner(openTag)
+	if !sc.next() || (sc.kind != xmlStart && sc.kind != xmlSelfClose) {
+		return openTag
+	}
+	buf := make([]byte, 0, len(openTag)+64)
+	buf = append(buf, '<')
+	buf = append(buf, sc.rawName...)
+	written := make(map[string]bool, len(setAttrs))
+	for _, attr := range sc.attrs {
+		name := string(attr.name)
+		if delAttrs[name] {
+			continue
+		}
+		val := decodeXMLText(attr.value)
+		if nv, ok := setAttrs[name]; ok {
+			val = nv
+			written[name] = true
+		}
+		buf = append(buf, ' ')
+		buf = append(buf, name...)
+		buf = append(buf, `="`...)
+		buf = appendXMLEscaped(buf, val)
+		buf = append(buf, '"')
+	}
+	keys := make([]string, 0, len(setAttrs))
+	for k := range setAttrs {
+		if !written[k] && !delAttrs[k] {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		buf = append(buf, ' ')
+		buf = append(buf, k...)
+		buf = append(buf, `="`...)
+		buf = appendXMLEscaped(buf, setAttrs[k])
+		buf = append(buf, '"')
+	}
+	if sc.kind == xmlSelfClose {
+		return append(buf, "/>"...)
+	}
+	return append(buf, '>')
+}
+
+// pptxPatchPresentationXML 基于xmlScanner对源ppt/presentation.xml执行增量补丁并保留分节、备注母版、默认样式与扩展元数据
+// 入参: orig 源presentation.xml原始字节, spec 增量补丁规格
+// 返回: []byte 增量补丁后的presentation.xml字节, bool 是否成功完成补丁
+func pptxPatchPresentationXML(orig []byte, spec pptxPresPatchSpec) ([]byte, bool) {
+	if len(orig) == 0 {
+		return nil, false
+	}
+	type xmlSpan struct {
+		start int
+		end   int
+		found bool
+	}
+	rootStart, rootEnd, rootCloseStart := -1, -1, -1
+	pfx := "p:"
+	spans := make(map[string]xmlSpan)
+	sc := newXMLScanner(orig)
+	depth := 0
+	var curTopName string
+	curTopStart := -1
+	for sc.next() {
+		switch sc.kind {
+		case xmlStart:
+			if depth == 0 && sc.isLocal("presentation") {
+				rootStart = sc.tagStart
+				rootEnd = sc.pos
+				raw := string(sc.rawName)
+				if ci := strings.IndexByte(raw, ':'); ci >= 0 {
+					pfx = raw[:ci+1]
+				} else {
+					pfx = ""
+				}
+			} else if depth == 1 && rootStart >= 0 {
+				curTopName = string(sc.local)
+				curTopStart = sc.tagStart
+			}
+			depth++
+		case xmlSelfClose:
+			if depth == 0 && sc.isLocal("presentation") {
+				return nil, false
+			}
+			if depth == 1 && rootStart >= 0 {
+				nm := string(sc.local)
+				if _, exists := spans[nm]; !exists {
+					spans[nm] = xmlSpan{start: sc.tagStart, end: sc.pos, found: true}
+				}
+			}
+		case xmlEnd:
+			depth--
+			if depth == 1 && curTopStart >= 0 && curTopName != "" {
+				if _, exists := spans[curTopName]; !exists {
+					spans[curTopName] = xmlSpan{start: curTopStart, end: sc.pos, found: true}
+				}
+				curTopName = ""
+				curTopStart = -1
+			} else if depth == 0 && rootStart >= 0 && sc.isLocal("presentation") {
+				rootCloseStart = sc.tagStart
+			}
+		}
+	}
+	if rootStart < 0 || rootEnd < 0 || rootCloseStart < rootEnd {
+		return nil, false
+	}
+	type patchOp struct {
+		start int
+		end   int
+		order int
+		repl  []byte
+	}
+	var patches []patchOp
+	addPatch := func(start, end, order int, repl []byte) {
+		patches = append(patches, patchOp{start: start, end: end, order: order, repl: repl})
+	}
+	setAttrs := make(map[string]string)
+	delAttrs := make(map[string]bool)
+	if spec.updateFirstNum {
+		if spec.firstSlideNum > 1 {
+			setAttrs["firstSlideNum"] = strconv.Itoa(spec.firstSlideNum)
+		} else {
+			delAttrs["firstSlideNum"] = true
+		}
+	}
+	if spec.updateEmbFonts {
+		if len(spec.embeddedFontXML) > 0 {
+			setAttrs["embedTrueTypeFonts"] = "1"
+		} else {
+			delAttrs["embedTrueTypeFonts"] = true
+		}
+	}
+	if len(setAttrs) > 0 || len(delAttrs) > 0 {
+		addPatch(rootStart, rootEnd, 0, pptxPatchRootTagAttrs(orig[rootStart:rootEnd], setAttrs, delAttrs))
+	}
+	buildSldIdLst := func() []byte {
+		if len(spec.slideEntries) == 0 {
+			return nil
+		}
+		b := make([]byte, 0, 64+len(spec.slideEntries)*48)
+		b = append(b, '<')
+		b = append(b, pfx...)
+		b = append(b, "sldIdLst>"...)
+		for _, e := range spec.slideEntries {
+			b = append(b, '<')
+			b = append(b, pfx...)
+			b = append(b, `sldId id="`...)
+			b = strconv.AppendInt(b, e.id, 10)
+			b = append(b, `" r:id="`...)
+			b = appendXMLEscaped(b, e.rid)
+			b = append(b, `"/>`...)
+		}
+		b = append(b, "</"...)
+		b = append(b, pfx...)
+		return append(b, "sldIdLst>"...)
+	}
+	insertAfterAny := func(names ...string) int {
+		for _, nm := range names {
+			if sp, ok := spans[nm]; ok && sp.found {
+				return sp.end
+			}
+		}
+		return rootEnd
+	}
+	insertBeforeAny := func(names ...string) int {
+		for _, nm := range names {
+			if sp, ok := spans[nm]; ok && sp.found {
+				return sp.start
+			}
+		}
+		return rootCloseStart
+	}
+	sldIdXML := buildSldIdLst()
+	if sp, ok := spans["sldIdLst"]; ok && sp.found {
+		addPatch(sp.start, sp.end, 1, sldIdXML)
+	} else if len(sldIdXML) > 0 {
+		pos := insertAfterAny("handoutMasterIdLst", "notesMasterIdLst", "sldMasterIdLst")
+		addPatch(pos, pos, 1, sldIdXML)
+	}
+	if spec.updateSize {
+		b := make([]byte, 0, 96)
+		b = append(b, '<')
+		b = append(b, pfx...)
+		b = append(b, `sldSz cx="`...)
+		b = strconv.AppendInt(b, ptToEMU(spec.width), 10)
+		b = append(b, `" cy="`...)
+		b = strconv.AppendInt(b, ptToEMU(spec.height), 10)
+		if spec.sizeType != "" {
+			b = append(b, `" type="`...)
+			b = appendXMLEscaped(b, spec.sizeType)
+		}
+		b = append(b, `"/>`...)
+		if sp, ok := spans["sldSz"]; ok && sp.found {
+			addPatch(sp.start, sp.end, 2, b)
+		} else {
+			pos := insertAfterAny("sldIdLst", "handoutMasterIdLst", "notesMasterIdLst", "sldMasterIdLst")
+			addPatch(pos, pos, 2, b)
+		}
+	}
+	if spec.updateNotesSize {
+		b := make([]byte, 0, 80)
+		b = append(b, '<')
+		b = append(b, pfx...)
+		b = append(b, `notesSz cx="`...)
+		b = strconv.AppendInt(b, ptToEMU(spec.notesWidth), 10)
+		b = append(b, `" cy="`...)
+		b = strconv.AppendInt(b, ptToEMU(spec.notesHeight), 10)
+		b = append(b, `"/>`...)
+		if sp, ok := spans["notesSz"]; ok && sp.found {
+			addPatch(sp.start, sp.end, 3, b)
+		} else {
+			pos := insertAfterAny("sldSz", "sldIdLst", "handoutMasterIdLst", "notesMasterIdLst", "sldMasterIdLst")
+			addPatch(pos, pos, 3, b)
+		}
+	}
+	if spec.updateEmbFonts {
+		if sp, ok := spans["embeddedFontLst"]; ok && sp.found {
+			addPatch(sp.start, sp.end, 4, spec.embeddedFontXML)
+		} else if len(spec.embeddedFontXML) > 0 {
+			pos := insertBeforeAny("custShowLst", "photoAlbum", "custDataLst", "kinsoku", "defaultTextStyle", "modifyVerifier", "extLst")
+			addPatch(pos, pos, 4, spec.embeddedFontXML)
+		}
+	}
+	if spec.updateProt {
+		protXML := pptxAppendModifyVerifierXML(nil, spec.prot)
+		if sp, ok := spans["modifyVerifier"]; ok && sp.found {
+			addPatch(sp.start, sp.end, 5, protXML)
+		} else if len(protXML) > 0 {
+			pos := insertBeforeAny("extLst")
+			addPatch(pos, pos, 5, protXML)
+		}
+	}
+	sort.Slice(patches, func(i, j int) bool {
+		if patches[i].start != patches[j].start {
+			return patches[i].start < patches[j].start
+		}
+		return patches[i].order < patches[j].order
+	})
+	out := make([]byte, 0, len(orig)+256)
+	cursor := 0
+	for _, pt := range patches {
+		if pt.start < cursor {
+			continue
+		}
+		out = append(out, orig[cursor:pt.start]...)
+		out = append(out, pt.repl...)
+		cursor = pt.end
+	}
+	out = append(out, orig[cursor:]...)
+	return out, true
+}
+
 // pptxWritePresentation 按Context取消信号、OPC增量保真与全特性写出规则将Presentation序列化至目标Writer
 // 入参: ctx 取消Context，nil采用Background, p 待写出演示文稿模型, w 目标输出流, opts 可选写出配置项
 // 返回: int64 写入字节数, error 参数、取消或写出错误
@@ -4174,11 +4935,33 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 		presPart = cleanOPCPartPath(p.srcPresPath)
 	}
 	mainCT := ctPPTMain
+	var origMeta pptxOrigPresMeta
+	embFontsDirty := len(p.EmbeddedFonts) > 0
+	origLegacyAuthorsPath := ""
+	origModernAuthorsPath := ""
+	maxSlidePartNum := 0
+	maxNotesPartNum := 0
 	if preserve {
 		if srcCT := p.srcPkg.contentType(presPart); srcCT != "" {
 			mainCT = srcCT
 		}
 		pptxSeedWriteContextFromPkg(wctx, p.srcPkg)
+		origLegacyAuthorsPath, origModernAuthorsPath = pptxSeedCommentAuthorsFromPkg(wctx, p.srcPkg, presPart)
+		origMeta = pptxScanOrigPresentationMeta(p.srcPkg, presPart)
+		embFontsDirty = !pptxEmbeddedFontsMatchOrig(p.srcPkg, presPart, p.EmbeddedFonts)
+		for _, pt := range p.srcPkg.listParts() {
+			low := strings.ToLower(cleanOPCPartPath(pt))
+			base := strings.TrimSuffix(path.Base(low), path.Ext(low))
+			if strings.HasPrefix(low, "ppt/slides/slide") {
+				if v, err := strconv.Atoi(strings.TrimPrefix(base, "slide")); err == nil && v > maxSlidePartNum {
+					maxSlidePartNum = v
+				}
+			} else if strings.HasPrefix(low, "ppt/notesslides/notesslide") {
+				if v, err := strconv.Atoi(strings.TrimPrefix(base, "notesslide")); err == nil && v > maxNotesPartNum {
+					maxNotesPartNum = v
+				}
+			}
+		}
 	}
 	ow.addRootRel("rId1", relTypeOfficeDocument, presPart)
 	usedPresRIDs := make(map[string]bool)
@@ -4199,11 +4982,9 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 	usePreservedMasters := false
 	if preserve {
 		skipPresRels := map[string]bool{
-			pptxRelTypeSlide:          true,
-			pptxRelTypeCommentAuthors: true,
-			pptxRelTypeModernAuthors:  true,
+			pptxRelTypeSlide: true,
 		}
-		if len(p.EmbeddedFonts) > 0 {
+		if embFontsDirty {
 			skipPresRels[pptxRelTypeFont] = true
 		}
 		if err := ow.mergePreservedPartRels(p.srcPkg, presPart, skipPresRels); err != nil {
@@ -4224,11 +5005,9 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 			} else {
 				for _, pt := range p.srcPkg.listParts() {
 					low := strings.ToLower(cleanOPCPartPath(pt))
-					if strings.HasPrefix(low, "ppt/slidelayouts/") {
-						if strings.HasSuffix(low, ".xml") {
-							defaultLayoutPath = cleanOPCPartPath(pt)
-							break
-						}
+					if strings.HasPrefix(low, "ppt/slidelayouts/") && strings.HasSuffix(low, ".xml") {
+						defaultLayoutPath = cleanOPCPartPath(pt)
+						break
 					}
 				}
 			}
@@ -4358,7 +5137,39 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 			ow.addPartRel("ppt/slideLayouts/slideLayout1.xml", "rId1", pptxRelTypeSlideMaster, "../slideMasters/slideMaster1.xml")
 		}
 	}
+	nextSlideID := origMeta.maxSlideID + 1
+	if nextSlideID < 256 {
+		nextSlideID = 256
+	}
+	usedSlideIDs := make(map[int64]bool, len(p.Slides))
+	allocSlideID := func(prefer int64) int64 {
+		if prefer >= 256 && !usedSlideIDs[prefer] {
+			usedSlideIDs[prefer] = true
+			if prefer >= nextSlideID {
+				nextSlideID = prefer + 1
+			}
+			return prefer
+		}
+		for usedSlideIDs[nextSlideID] {
+			nextSlideID++
+		}
+		id := nextSlideID
+		nextSlideID++
+		usedSlideIDs[id] = true
+		return id
+	}
+	allocSlideRID := func(prefer string) string {
+		if prefer != "" && !usedPresRIDs[prefer] {
+			usedPresRIDs[prefer] = true
+			return prefer
+		}
+		return allocPresRID()
+	}
+	slideEntries := make([]pptxPresSlideEntry, 0, len(p.Slides))
 	slideRelIDs := make([]string, 0, len(p.Slides))
+	slideIDs := make([]int64, 0, len(p.Slides))
+	usedOrigSlideParts := make(map[string]bool)
+	keptOrigSlideParts := make(map[string]bool)
 	slideNum := 0
 	for _, sl := range p.Slides {
 		if err := ctx.Err(); err != nil {
@@ -4368,9 +5179,57 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 			continue
 		}
 		slideNum++
-		srid := allocPresRID()
+		normSrc := normalizeOPCPartName(sl.srcPartPath)
+		origSlide, hasOrigSlide := origMeta.slidesByNorm[normSrc]
+		canPassthrough := preserve && usePreservedMasters && sl.hasOrigSnap && normSrc != "" &&
+			p.srcPkg.hasPart(sl.srcPartPath) && !usedOrigSlideParts[normSrc] &&
+			pptxSlideFingerprint(sl) == sl.origSnap
+		if canPassthrough {
+			usedOrigSlideParts[normSrc] = true
+			keptOrigSlideParts[normSrc] = true
+			exactPart := pptxExactPartPath(p.srcPkg, sl.srcPartPath)
+			var prefID int64
+			prefRID := ""
+			if hasOrigSlide {
+				prefID = origSlide.id
+				prefRID = origSlide.rid
+			}
+			sid := allocSlideID(prefID)
+			srid := allocSlideRID(prefRID)
+			relTarget := pptxResolveRelativeTarget(presPart, "/"+exactPart, "", presPart)
+			ow.addPartRel(presPart, srid, pptxRelTypeSlide, relTarget)
+			slideEntries = append(slideEntries, pptxPresSlideEntry{id: sid, rid: srid})
+			slideRelIDs = append(slideRelIDs, srid)
+			slideIDs = append(slideIDs, sid)
+			continue
+		}
+		var slidePart string
+		var notesPart string
+		var prefID int64
+		prefRID := ""
+		if preserve && normSrc != "" && p.srcPkg.hasPart(sl.srcPartPath) && !usedOrigSlideParts[normSrc] {
+			usedOrigSlideParts[normSrc] = true
+			slidePart = pptxExactPartPath(p.srcPkg, sl.srcPartPath)
+			if hasOrigSlide {
+				prefID = origSlide.id
+				prefRID = origSlide.rid
+			}
+			maxNotesPartNum++
+			notesPart = fmt.Sprintf("ppt/notesSlides/notesSlide%d.xml", maxNotesPartNum)
+		} else if preserve {
+			maxSlidePartNum++
+			slidePart = fmt.Sprintf("ppt/slides/slide%d.xml", maxSlidePartNum)
+			maxNotesPartNum++
+			notesPart = fmt.Sprintf("ppt/notesSlides/notesSlide%d.xml", maxNotesPartNum)
+		} else {
+			slidePart = fmt.Sprintf("ppt/slides/slide%d.xml", slideNum)
+			notesPart = fmt.Sprintf("ppt/notesSlides/notesSlide%d.xml", slideNum)
+		}
+		sid := allocSlideID(prefID)
+		srid := allocSlideRID(prefRID)
+		slideEntries = append(slideEntries, pptxPresSlideEntry{id: sid, rid: srid})
 		slideRelIDs = append(slideRelIDs, srid)
-		slidePart := fmt.Sprintf("ppt/slides/slide%d.xml", slideNum)
+		slideIDs = append(slideIDs, sid)
 		targetLayout := defaultLayoutPath
 		if usePreservedMasters {
 			if sl.layoutPath != "" && p.srcPkg.hasPart(sl.layoutPath) {
@@ -4394,49 +5253,154 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 			}
 		}
 		relLayoutTarget := pptxResolveRelativeTarget(slidePart, "/"+cleanOPCPartPath(targetLayout), "", slidePart)
-		if err := pptxWriteSlidePartExt(wctx, *sl, slideNum, presPart, srid, relLayoutTarget, pageBounds); err != nil {
+		if err := pptxWriteSlidePartAt(wctx, *sl, slidePart, notesPart, slideNum, presPart, srid, relLayoutTarget, pageBounds); err != nil {
 			return 0, err
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if err := pptxWriteCommentAuthorParts(wctx, presPart, allocPresRID); err != nil {
-		return 0, err
+	wroteLegacyAuthorsPart := ""
+	wroteModernAuthorsPart := ""
+	if wctx.wroteLegacyComments && len(wctx.legacyAuthors) > 0 {
+		targetPart := "ppt/commentAuthors.xml"
+		if origLegacyAuthorsPath != "" {
+			targetPart = pptxExactPartPath(p.srcPkg, origLegacyAuthorsPath)
+		}
+		ow.addPart(targetPart, pptxCTCommentAuthors, pptxBuildLegacyCommentAuthorsXML(wctx.legacyAuthors))
+		wroteLegacyAuthorsPart = targetPart
+		hasRel := false
+		for _, r := range ow.partRels[cleanOPCPartPath(presPart)] {
+			if pptxRelMatches(r.Type, pptxRelTypeCommentAuthors, "/commentAuthors") {
+				hasRel = true
+				break
+			}
+		}
+		if !hasRel {
+			relTarget := pptxResolveRelativeTarget(presPart, "/"+targetPart, "", presPart)
+			ow.addPartRel(presPart, allocPresRID(), pptxRelTypeCommentAuthors, relTarget)
+		}
 	}
-	embeddedFontXML, err := pptxWriteEmbeddedFonts(wctx, presPart, p.EmbeddedFonts, allocPresRID)
-	if err != nil {
-		return 0, err
+	if wctx.wroteModernComments && len(wctx.modernAuthors) > 0 {
+		targetPart := "ppt/authors.xml"
+		if origModernAuthorsPath != "" {
+			targetPart = pptxExactPartPath(p.srcPkg, origModernAuthorsPath)
+		}
+		ow.addPart(targetPart, pptxCTModernAuthors, pptxBuildModernAuthorsXML(wctx.modernAuthors))
+		wroteModernAuthorsPart = targetPart
+		hasRel := false
+		for _, r := range ow.partRels[cleanOPCPartPath(presPart)] {
+			if pptxRelMatches(r.Type, pptxRelTypeModernAuthors, "/authors") {
+				hasRel = true
+				break
+			}
+		}
+		if !hasRel {
+			relTarget := pptxResolveRelativeTarget(presPart, "/"+targetPart, "", presPart)
+			ow.addPartRel(presPart, allocPresRID(), pptxRelTypeModernAuthors, relTarget)
+		}
 	}
-	presXML := pptxBuildPresentationXMLWithSpec(pptxPresWriteSpec{
-		width:           wPt,
-		height:          hPt,
-		sizeType:        p.SlideSizeType,
-		notesWidth:      p.NotesWidth,
-		notesHeight:     p.NotesHeight,
-		firstSlideNum:   p.FirstSlideNum,
-		masterRelIDs:    masterRelIDs,
-		slideRelIDs:     slideRelIDs,
-		embeddedFontXML: embeddedFontXML,
-		prot:            p.Protection,
-	})
+	var embeddedFontXML []byte
+	if embFontsDirty || !preserve {
+		var ferr error
+		embeddedFontXML, ferr = pptxWriteEmbeddedFonts(wctx, presPart, p.EmbeddedFonts, allocPresRID)
+		if ferr != nil {
+			return 0, ferr
+		}
+	}
+	var presXML []byte
+	if preserve && usePreservedMasters {
+		if origPresBytes, rerr := p.srcPkg.readPart(presPart); rerr == nil && len(origPresBytes) > 0 {
+			notesW := p.NotesWidth
+			if notesW <= 0 {
+				notesW = origMeta.notesWidth
+			}
+			notesH := p.NotesHeight
+			if notesH <= 0 {
+				notesH = origMeta.notesHeight
+			}
+			firstNum := p.FirstSlideNum
+			if firstNum <= 0 {
+				firstNum = 1
+			}
+			patched, ok := pptxPatchPresentationXML(origPresBytes, pptxPresPatchSpec{
+				slideEntries:    slideEntries,
+				updateSize:      math.Abs(wPt-origMeta.width) > 0.01 || math.Abs(hPt-origMeta.height) > 0.01 || p.SlideSizeType != origMeta.sizeType,
+				width:           wPt,
+				height:          hPt,
+				sizeType:        p.SlideSizeType,
+				updateNotesSize: math.Abs(notesW-origMeta.notesWidth) > 0.01 || math.Abs(notesH-origMeta.notesHeight) > 0.01,
+				notesWidth:      notesW,
+				notesHeight:     notesH,
+				updateFirstNum:  firstNum != origMeta.firstSlideNum,
+				firstSlideNum:   firstNum,
+				updateEmbFonts:  embFontsDirty,
+				embeddedFontXML: embeddedFontXML,
+				updateProt:      !pptxProtectionEqual(origMeta.prot, p.Protection),
+				prot:            p.Protection,
+			})
+			if ok {
+				presXML = patched
+			}
+		}
+	}
+	if len(presXML) == 0 {
+		presXML = pptxBuildPresentationXMLWithSpec(pptxPresWriteSpec{
+			width:           wPt,
+			height:          hPt,
+			sizeType:        p.SlideSizeType,
+			notesWidth:      p.NotesWidth,
+			notesHeight:     p.NotesHeight,
+			firstSlideNum:   p.FirstSlideNum,
+			masterRelIDs:    masterRelIDs,
+			slideRelIDs:     slideRelIDs,
+			slideIDs:        slideIDs,
+			embeddedFontXML: embeddedFontXML,
+			prot:            p.Protection,
+		})
+	}
 	ow.addPart(presPart, mainCT, presXML)
 	if preserve {
 		managedParts := map[string]bool{
-			presPart:                 true,
-			"docProps/core.xml":      true,
-			"docProps/app.xml":       true,
-			"docProps/custom.xml":    true,
-			"ppt/commentAuthors.xml": true,
-			"ppt/authors.xml":        true,
+			presPart:              true,
+			"docProps/core.xml":   true,
+			"docProps/app.xml":    true,
+			"docProps/custom.xml": true,
+		}
+		if wroteLegacyAuthorsPart != "" {
+			managedParts[wroteLegacyAuthorsPart] = true
+		}
+		if wroteModernAuthorsPart != "" {
+			managedParts[wroteModernAuthorsPart] = true
+		}
+		keptAuxParts := make(map[string]bool)
+		for normSlide := range keptOrigSlideParts {
+			if rels, rerr := p.srcPkg.partRelsList(normSlide); rerr == nil {
+				for _, rel := range rels {
+					if rel.Target == "" || strings.EqualFold(rel.TargetMode, "External") {
+						continue
+					}
+					if tgt := p.srcPkg.resolveTarget(normSlide, rel.Target); tgt != "" {
+						keptAuxParts[normalizeOPCPartName(tgt)] = true
+					}
+				}
+			}
 		}
 		for _, pt := range p.srcPkg.listParts() {
-			low := strings.ToLower(cleanOPCPartPath(pt))
-			if strings.HasPrefix(low, "ppt/slides/slide") || strings.HasPrefix(low, "ppt/notesslides/notesslide") || strings.HasPrefix(low, "ppt/comments/") {
-				managedParts[cleanOPCPartPath(pt)] = true
+			cleanPt := cleanOPCPartPath(pt)
+			normPt := normalizeOPCPartName(cleanPt)
+			low := strings.ToLower(cleanPt)
+			if strings.HasPrefix(low, "ppt/slides/slide") {
+				if !keptOrigSlideParts[normPt] {
+					managedParts[cleanPt] = true
+				}
+			} else if strings.HasPrefix(low, "ppt/notesslides/notesslide") || strings.HasPrefix(low, "ppt/comments/") {
+				if !keptAuxParts[normPt] {
+					managedParts[cleanPt] = true
+				}
 			}
-			if len(p.EmbeddedFonts) > 0 && strings.HasPrefix(low, "ppt/fonts/") {
-				managedParts[cleanOPCPartPath(pt)] = true
+			if embFontsDirty && strings.HasPrefix(low, "ppt/fonts/") {
+				managedParts[cleanPt] = true
 			}
 		}
 		managedRootRels := map[string]bool{
@@ -4462,7 +5426,7 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 		sink.Abort()
 		return 0, err
 	}
-	return sink.Finish()
+	return sink.FinishContext(ctx)
 }
 
 // addPart 向内存opcWriter写入部件字节与内容类型
@@ -4526,7 +5490,8 @@ func (ctx *pptxWriteContext) pptxRegisterLegacyAuthor(name, initials string) int
 	if id, ok := ctx.legacyAuthorIdx[name]; ok {
 		return id
 	}
-	id := len(ctx.legacyAuthors)
+	id := ctx.nextLegacyAuthorID
+	ctx.nextLegacyAuthorID++
 	if initials == "" {
 		initials = pptxAuthorInitials(name)
 	}
@@ -5053,8 +6018,7 @@ func (s *Slide) AddTextBox(bounds gfxgo.Rect, text string) *SlideElement {
 	paras := make([]SlideParagraph, len(lines))
 	for i, line := range lines {
 		paras[i] = SlideParagraph{
-			Align:       "left",
-			LineSpacing: pptxDefaultLineSpacing,
+			Align: "left",
 			Runs: []SlideRun{{
 				Text:       line,
 				FontFamily: "Calibri",
@@ -5608,7 +6572,12 @@ func (t *SlideTable) InsertCol(idx int, widthPt float64) error {
 	t.ColWidths[idx] = widthPt
 	for r := range t.Rows {
 		for len(t.Rows[r]) < nCols {
-			t.Rows[r] = append(t.Rows[r], SlideTableCell{RowSpan: 1, ColSpan: 1, VAlign: "middle"})
+			t.Rows[r] = append(t.Rows[r], SlideTableCell{
+				RowSpan: 1,
+				ColSpan: 1,
+				VAlign:  "middle",
+				Padding: [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
+			})
 		}
 		inserted := SlideTableCell{
 			RowSpan: 1,

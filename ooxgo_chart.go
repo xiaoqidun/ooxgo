@@ -86,8 +86,6 @@ type chartManualLayout struct {
 	has  bool
 	hasX bool
 	hasY bool
-	hasW bool
-	hasH bool
 	x    float64
 	y    float64
 	w    float64
@@ -97,15 +95,10 @@ type chartManualLayout struct {
 // chartView3D 表示三维图表的旋转视角、透视与轴正交配置
 type chartView3D struct {
 	rotX         int
-	hasRotX      bool
 	rotY         int
-	hasRotY      bool
 	perspective  int
-	hasPersp     bool
 	depthPercent int
-	hasDepth     bool
 	hPercent     int
-	hasHPercent  bool
 	rightAngleAx bool
 	hasRAngAx    bool
 }
@@ -282,7 +275,6 @@ type chartAxis struct {
 	minorUnit     float64
 	baseTimeUnit  string
 	majorTimeUnit string
-	minorTimeUnit string
 	crossAx       int64
 	crosses       string
 	hasCrossesAt  bool
@@ -338,7 +330,6 @@ type chartSpace struct {
 type chartAxisScale struct {
 	min          float64
 	max          float64
-	step         float64
 	minorStep    float64
 	logBase      float64
 	reversed     bool
@@ -366,15 +357,12 @@ type cxDataTable struct {
 	cats       []string
 	catLevels  [][]string
 	valFormula string
-	valNumFmt  string
 	vals       []float64
 	valValid   []bool
-	sizes      []float64
 }
 
 // cxAxis 表示Office 2016+扩展图表cx:plotArea内的坐标轴配置
 type cxAxis struct {
-	id           int64
 	isVal        bool
 	hidden       bool
 	title        string
@@ -420,9 +408,6 @@ type cxChartSpace struct {
 	series    []cxSeries
 	catAxis   *cxAxis
 	valAxis   *cxAxis
-	hasValAx  bool
-	valTitle  string
-	catTitle  string
 }
 
 // chartPoint2D 表示趋势线拟合与散点计算使用的二维数据点
@@ -454,7 +439,7 @@ func renderChartXMLToSceneElements(data []byte, pkg *opcPackage, chartPart strin
 	}
 	th := theme
 	if th == nil {
-		th = defaultTheme()
+		th = builtinDefaultTheme
 	}
 	if isChartExXML(data) {
 		cx := parseCXChartSpace(data, lookup)
@@ -628,27 +613,22 @@ func scanChartView3D(sc *xmlScanner) *chartView3D {
 				case "rotX":
 					if v, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok {
 						v3.rotX = int(v)
-						v3.hasRotX = true
 					}
 				case "rotY":
 					if v, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok {
 						v3.rotY = int(v)
-						v3.hasRotY = true
 					}
 				case "perspective":
 					if v, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok {
 						v3.perspective = int(v)
-						v3.hasPersp = true
 					}
 				case "depthPercent":
 					if v, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok {
 						v3.depthPercent = int(v)
-						v3.hasDepth = true
 					}
 				case "hPercent":
 					if v, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok {
 						v3.hPercent = int(v)
-						v3.hasHPercent = true
 					}
 				case "rAngAx":
 					v3.rightAngleAx = chartBoolAttr(sc)
@@ -910,13 +890,11 @@ func scanChartManualLayout(sc *xmlScanner) chartManualLayout {
 			case "w":
 				if v, ok := parseFloatBytes(attrOrEmpty(sc, "val")); ok {
 					ly.w = v
-					ly.hasW = true
 					ly.has = true
 				}
 			case "h":
 				if v, ok := parseFloatBytes(attrOrEmpty(sc, "val")); ok {
 					ly.h = v
-					ly.hasH = true
 					ly.has = true
 				}
 			}
@@ -2099,10 +2077,6 @@ func scanChartAxis(sc *xmlScanner, kind string) *chartAxis {
 					if v := sc.attrValue("val"); v != "" {
 						ax.majorTimeUnit = v
 					}
-				case "minorTimeUnit":
-					if v := sc.attrValue("val"); v != "" {
-						ax.minorTimeUnit = v
-					}
 				}
 			}
 			if sc.kind == xmlStart {
@@ -2350,9 +2324,9 @@ func chartResolveTextStyle(base, local chartTextStyle, defSize float64, defBold 
 	st := mergeChartTextStyle(base, local)
 	fam := st.fontFamily
 	if fam == "" {
-		fam = theme.resolveThemeFont("+mn-lt", "latin")
+		fam = theme.resolveThemeFontForLang("+mn-lt", "latin")
 	} else {
-		fam = theme.resolveThemeFont(fam, "latin")
+		fam = theme.resolveThemeFontForLang(fam, "latin")
 	}
 	if fam == "" {
 		fam = "Calibri"
@@ -2846,7 +2820,6 @@ func computeNiceAxisScale(dataMin, dataMax float64, includeZero bool, ax *chartA
 		if ax.hasMajorUnit && ax.majorUnit >= 1 {
 			expStep = math.Round(ax.majorUnit)
 		}
-		sc.step = math.Pow(base, expStep)
 		for k := 0; k < 64; k++ {
 			tv := sc.min * math.Pow(base, float64(k)*expStep)
 			if tv > sc.max*(1+1e-9) {
@@ -2928,7 +2901,6 @@ func computeNiceAxisScale(dataMin, dataMax float64, includeZero bool, ax *chartA
 	}
 	sc.min = minVal
 	sc.max = maxVal
-	sc.step = step
 	if ax != nil && ax.hasMinorUnit && ax.minorUnit > 0 {
 		sc.minorStep = ax.minorUnit
 	} else {
@@ -2937,7 +2909,6 @@ func computeNiceAxisScale(dataMin, dataMax float64, includeZero bool, ax *chartA
 	count := int(math.Floor((maxVal-minVal)/step+1e-7)) + 1
 	if count > 40 {
 		step = (maxVal - minVal) / 8.0
-		sc.step = step
 		count = 9
 	}
 	for i := 0; i < count; i++ {
@@ -4165,7 +4136,6 @@ func computeDateAxisScale(ax *chartAxis, plots []*chartPlot, date1904 bool) (cha
 		if stepY < 1 {
 			stepY = 1
 		}
-		sc.step = float64(stepY) * 365.0
 		for y := y0; y <= y1 && len(sc.ticks) < 32; y += stepY {
 			sv := chartDateTimeToExcelSerial(y, 1, 1, date1904)
 			if sv >= sc.min-1e-6 && sv <= sc.max+1e-6 {
@@ -4203,7 +4173,6 @@ func computeDateAxisScale(ax *chartAxis, plots []*chartPlot, date1904 bool) (cha
 		if stepM < 1 {
 			stepM = 1
 		}
-		sc.step = float64(stepM) * 30.0
 		cy, cm := y0, m0
 		for len(sc.ticks) < 32 {
 			sv := chartDateTimeToExcelSerial(cy, cm, 1, date1904)
@@ -4232,7 +4201,6 @@ func computeDateAxisScale(ax *chartAxis, plots []*chartPlot, date1904 bool) (cha
 				stepD = cand
 			}
 		}
-		sc.step = stepD
 		sc.minorStep = math.Max(1, math.Floor(stepD*0.5))
 		for tv := sc.min; tv <= sc.max+1e-6 && len(sc.ticks) < 32; tv += stepD {
 			sc.ticks = append(sc.ticks, tv)
@@ -4295,7 +4263,6 @@ func computeAxisScaleForPlots(ax *chartAxis, plots []*chartPlot, date1904 bool) 
 		return chartAxisScale{
 			min:        0,
 			max:        float64(len(cats)),
-			step:       1,
 			reversed:   ax.orientation == "maxMin",
 			isCategory: true,
 			categories: cats,
@@ -5848,7 +5815,7 @@ func renderPieFamilyChart(cs *chartSpace, pl *chartPlot, theme *themeData, clrMa
 				}
 				lx := scx + outerRX*lr*math.Cos(midAng)
 				ly := scy + outerRY*lr*math.Sin(midAng)
-				if !ltx.hasColor && smartArtColorLuminance(fillCol) < 0.52 {
+				if !ltx.hasColor && colorLuminance(fillCol) < 0.52 {
 					ltx.hasColor = true
 					ltx.color = dmlColorSpec{Kind: dmlColorSRGB, RGB: gfxgo.White}
 				}
@@ -6923,7 +6890,11 @@ func scanCXDataTable(sc *xmlScanner, lookup chartFormulaLookup) *cxDataTable {
 				case "numDim":
 					dimType := sc.attrValue("type")
 					if sc.kind == xmlStart {
-						f, vals, valid, fc := scanCXNumDim(sc)
+						if dimType == "size" {
+							sc.skipElement()
+							continue
+						}
+						f, vals, valid := scanCXNumDim(sc)
 						if len(vals) == 0 && f != "" && lookup != nil {
 							if _, lv, ok := lookup(f); ok && len(lv) > 0 {
 								vals = lv
@@ -6933,14 +6904,9 @@ func scanCXDataTable(sc *xmlScanner, lookup chartFormulaLookup) *cxDataTable {
 								}
 							}
 						}
-						if dimType == "size" {
-							dt.sizes = vals
-						} else {
-							dt.valFormula = f
-							dt.valNumFmt = fc
-							dt.vals = vals
-							dt.valValid = valid
-						}
+						dt.valFormula = f
+						dt.vals = vals
+						dt.valValid = valid
 					}
 					continue
 				}
@@ -7022,14 +6988,13 @@ func scanCXLevelStrings(sc *xmlScanner) []string {
 	return out
 }
 
-// scanCXNumDim 扫描<cx:numDim>公式、<cx:lvl>格式串与<cx:pt>浮点数值数组
+// scanCXNumDim 扫描<cx:numDim>公式与<cx:pt>浮点数值数组
 // 入参: sc XML流式扫描器
-// 返回: string 数值单元格公式, []float64 浮点数值切片, []bool 有效数值掩码, string 数字格式代码
-func scanCXNumDim(sc *xmlScanner) (string, []float64, []bool, string) {
+// 返回: string 数值单元格公式, []float64 浮点数值切片, []bool 有效数值掩码
+func scanCXNumDim(sc *xmlScanner) (string, []float64, []bool) {
 	var formula string
 	var vals []float64
 	var valid []bool
-	var numFmt string
 	depth := 1
 	for depth > 0 && sc.next() {
 		switch sc.kind {
@@ -7039,10 +7004,6 @@ func scanCXNumDim(sc *xmlScanner) (string, []float64, []bool, string) {
 				if sc.kind == xmlStart {
 					formula = strings.TrimSpace(sc.readElementText())
 					continue
-				}
-			case "lvl":
-				if fc := sc.attrValue("formatCode"); fc != "" && numFmt == "" {
-					numFmt = fc
 				}
 			case "pt":
 				idx, _ := parseIntBytes(attrOrEmpty(sc, "idx"))
@@ -7072,7 +7033,7 @@ func scanCXNumDim(sc *xmlScanner) (string, []float64, []bool, string) {
 			depth--
 		}
 	}
-	return formula, vals, valid, numFmt
+	return formula, vals, valid
 }
 
 // scanCXChartBody 扫描<cx:chart>标题、图例与<cx:plotArea>系列和坐标轴集合
@@ -7111,11 +7072,8 @@ func scanCXChartBody(sc *xmlScanner, cx *cxChartSpace) {
 				if ax != nil {
 					if ax.isVal {
 						cx.valAxis = ax
-						cx.hasValAx = true
-						cx.valTitle = ax.title
 					} else {
 						cx.catAxis = ax
-						cx.catTitle = ax.title
 					}
 				}
 				continue
@@ -7140,9 +7098,6 @@ func scanCXChartBody(sc *xmlScanner, cx *cxChartSpace) {
 // 返回: *cxAxis 解析出的扩展坐标轴结构
 func scanCXAxis(sc *xmlScanner) *cxAxis {
 	ax := &cxAxis{}
-	if id, ok := parseIntBytes(attrOrEmpty(sc, "id")); ok {
-		ax.id = id
-	}
 	if h, ok := sc.attrString("hidden"); ok {
 		ax.hidden = parseXMLBoolAttr(h)
 	}
@@ -7420,7 +7375,7 @@ func renderCXWaterfall(ser cxSeries, dt *cxDataTable, theme *themeData, clrMap m
 	incCol := chartPaletteColor(0, theme, clrMap, 2)
 	decCol := chartPaletteColor(1, theme, clrMap, 2)
 	totCol := chartPaletteColor(2, theme, clrMap, 2)
-	fam := theme.resolveThemeFont("+mn-lt", "latin")
+	fam := theme.resolveThemeFontForLang("+mn-lt", "latin")
 	if fam == "" {
 		fam = "Calibri"
 	}
@@ -7484,7 +7439,7 @@ func renderCXFunnel(ser cxSeries, dt *cxDataTable, theme *themeData, clrMap map[
 	if maxVal <= 1e-12 {
 		return
 	}
-	fam := theme.resolveThemeFont("+mn-lt", "latin")
+	fam := theme.resolveThemeFontForLang("+mn-lt", "latin")
 	if fam == "" {
 		fam = "Calibri"
 	}
@@ -7517,7 +7472,7 @@ func renderCXFunnel(ser cxSeries, dt *cxDataTable, theme *themeData, clrMap map[
 		}
 		if ser.showVal {
 			tc := gfxgo.White
-			if smartArtColorLuminance(col) >= 0.62 {
+			if colorLuminance(col) >= 0.62 {
 				tc = rgb8Color(0x1F, 0x1F, 0x1F)
 			}
 			chartDrawTextAligned(formatChartNumber(v, "General"), cx, (y0+y1)*0.5, "ctr", "mid", 0, fam, chartDefaultLabelPt, true, false, tc, fonts, out)
@@ -7710,7 +7665,7 @@ func renderCXTreemap(dt *cxDataTable, theme *themeData, clrMap map[string]string
 		return
 	}
 	sort.SliceStable(items, func(i, j int) bool { return items[i].val > items[j].val })
-	fam := theme.resolveThemeFont("+mn-lt", "latin")
+	fam := theme.resolveThemeFontForLang("+mn-lt", "latin")
 	if fam == "" {
 		fam = "Calibri"
 	}
@@ -7737,7 +7692,7 @@ func renderCXTreemap(dt *cxDataTable, theme *themeData, clrMap map[string]string
 			})
 			if r.Width() > 18 && r.Height() > 12 {
 				tc := gfxgo.White
-				if smartArtColorLuminance(col) >= 0.62 {
+				if colorLuminance(col) >= 0.62 {
 					tc = rgb8Color(0x1F, 0x1F, 0x1F)
 				}
 				chartDrawTextAligned(it.label, r.Center().X, r.Center().Y, "ctr", "mid", 0, fam, math.Min(chartDefaultLabelPt+1, r.Height()*0.32), true, false, tc, fonts, out)
@@ -7802,7 +7757,7 @@ func renderCXSunburst(dt *cxDataTable, theme *themeData, clrMap map[string]strin
 	}
 	ringStart := maxR * 0.24
 	ringW := (maxR - ringStart) / float64(numRings)
-	fam := theme.resolveThemeFont("+mn-lt", "latin")
+	fam := theme.resolveThemeFontForLang("+mn-lt", "latin")
 	if fam == "" {
 		fam = "Calibri"
 	}
@@ -7849,7 +7804,7 @@ func renderCXSunburst(dt *cxDataTable, theme *themeData, clrMap map[string]strin
 				midA := curAng + sw*0.5
 				mr := (rIn + rOut) * 0.5
 				tc := gfxgo.White
-				if smartArtColorLuminance(col) >= 0.62 {
+				if colorLuminance(col) >= 0.62 {
 					tc = rgb8Color(0x1F, 0x1F, 0x1F)
 				}
 				chartDrawTextAligned(lbl, cx+mr*math.Cos(midA), cy+mr*math.Sin(midA), "ctr", "mid", 0, fam, chartDefaultLabelPt*0.9, false, false, tc, fonts, out)
@@ -8030,7 +7985,7 @@ func renderCXHistogramPareto(cx *cxChartSpace, theme *themeData, clrMap map[stri
 		for _, pt := range paretoPts {
 			drawChartMarker("circle", pt, 4.0, lineCol, gfxgo.White, 0.5, out)
 		}
-		fam := theme.resolveThemeFont("+mn-lt", "latin")
+		fam := theme.resolveThemeFontForLang("+mn-lt", "latin")
 		if fam == "" {
 			fam = "Calibri"
 		}
@@ -8069,7 +8024,7 @@ func renderCXRegionMap(dt *cxDataTable, theme *themeData, clrMap map[string]stri
 	gap := 4.0
 	cw := (gridArea.Width() - gap*float64(cols-1)) / float64(cols)
 	ch := (gridArea.Height() - gap*float64(rows-1)) / float64(rows)
-	fam := theme.resolveThemeFont("+mn-lt", "latin")
+	fam := theme.resolveThemeFontForLang("+mn-lt", "latin")
 	if fam == "" {
 		fam = "Calibri"
 	}
@@ -8096,7 +8051,7 @@ func renderCXRegionMap(dt *cxDataTable, theme *themeData, clrMap map[string]stri
 			},
 		})
 		tc := gfxgo.White
-		if smartArtColorLuminance(col) >= 0.62 {
+		if colorLuminance(col) >= 0.62 {
 			tc = rgb8Color(0x1F, 0x1F, 0x1F)
 		}
 		lbl := strconv.Itoa(i + 1)
@@ -8125,7 +8080,7 @@ func renderCXRegionMap(dt *cxDataTable, theme *themeData, clrMap map[string]stri
 // drawSimpleXYFrame 为扩展图表绘制简洁Y轴水平网格线、XY轴线与刻度标签
 // 入参: plotRect 绘图区矩形, ySc Y轴刻度结构, cats 分类标签列表, nCat 分类总数, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
 func drawSimpleXYFrame(plotRect gfxgo.Rect, ySc chartAxisScale, cats []string, nCat int, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
-	fam := theme.resolveThemeFont("+mn-lt", "latin")
+	fam := theme.resolveThemeFontForLang("+mn-lt", "latin")
 	if fam == "" {
 		fam = "Calibri"
 	}

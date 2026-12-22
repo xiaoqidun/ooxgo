@@ -28,9 +28,8 @@ import (
 	baseimg "github.com/xiaoqidun/ooxgo/internal/base/image"
 )
 
-// EMF扩展记录类型、文本对齐、映射模式与裁剪模式常量
+// EMF扩展记录类型、文本对齐与裁剪模式常量
 const (
-	emrSetMapMode             uint32 = 17
 	emrSetBkMode              uint32 = 18
 	emrSetTextAlign           uint32 = 22
 	emrSetTextColor           uint32 = 24
@@ -63,7 +62,6 @@ const (
 	emfPlusCommentSig         uint32 = 0x2B464D45
 	emfBrushHatched           uint32 = 2
 	emfBkOpaque               uint32 = 2
-	emfMapText                uint32 = 1
 	emfClipAnd                uint32 = 1
 	emfClipOr                 uint32 = 2
 	emfClipXor                uint32 = 3
@@ -87,7 +85,6 @@ const (
 const (
 	wmrSetBkColor         uint16 = 0x0201
 	wmrSetBkMode          uint16 = 0x0102
-	wmrSetMapMode         uint16 = 0x0103
 	wmrSetTextColor       uint16 = 0x0209
 	wmrSetViewportOrg     uint16 = 0x020D
 	wmrSetViewportExt     uint16 = 0x020E
@@ -241,7 +238,6 @@ type mfObject struct {
 
 // mfDC 描述增强EMF/WMF可压栈恢复的设备上下文状态
 type mfDC struct {
-	mapMode      uint32
 	winOrgX      float64
 	winOrgY      float64
 	winExtX      float64
@@ -1770,7 +1766,6 @@ func extractDIBCropRect(bmi []byte, srcX, srcY, srcW, srcH float64) gfxgo.Rect {
 // 返回: mfDC 初始化后的默认设备上下文
 func mfDefaultDC() mfDC {
 	return mfDC{
-		mapMode:      emfMapText,
 		world:        gfxgo.Identity(),
 		polyFillMode: gfxgo.FillEvenOdd,
 		miterLimit:   10.0,
@@ -1953,10 +1948,6 @@ func parseClassicEMFToScene(data []byte, headerBounds gfxgo.Rect, targetW, targe
 		switch recType {
 		case emrEOF:
 			pos = len(data)
-		case emrSetMapMode:
-			if len(rec) >= 12 {
-				dc.mapMode = binary.LittleEndian.Uint32(rec[8:12])
-			}
 		case emrSetBkMode:
 			if len(rec) >= 12 {
 				dc.bkMode = binary.LittleEndian.Uint32(rec[8:12])
@@ -2986,10 +2977,6 @@ func parseWMFToScene(data []byte, targetW, targetH float64, fonts *fontCatalog) 
 			break
 		}
 		switch fn {
-		case wmrSetMapMode:
-			if len(rec) >= 8 {
-				dc.mapMode = uint32(binary.LittleEndian.Uint16(rec[6:8]))
-			}
 		case wmrSetBkMode:
 			if len(rec) >= 8 {
 				dc.bkMode = uint32(binary.LittleEndian.Uint16(rec[6:8]))

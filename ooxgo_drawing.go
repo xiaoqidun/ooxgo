@@ -283,11 +283,21 @@ type dmlGeomPathPart struct {
 	Stroke   bool
 }
 
+// dmlGeomRect 表示自定义几何<a:rect>文本框四边坐标或指南公式表达式
+type dmlGeomRect struct {
+	Has bool
+	L   string
+	T   string
+	R   string
+	B   string
+}
+
 // dmlCustomGeom 表示ECMA-376<a:custGeom>完整自定义几何定义
 type dmlCustomGeom struct {
-	AvLst []dmlGeomGuide
-	GdLst []dmlGeomGuide
-	Paths []dmlGeomPath
+	AvLst    []dmlGeomGuide
+	GdLst    []dmlGeomGuide
+	TextRect dmlGeomRect
+	Paths    []dmlGeomPath
 }
 
 // dmlShapeProps 表示DrawingML完整图形属性集合
@@ -1016,6 +1026,15 @@ func scanDMLCustomGeom(sc *xmlScanner) *dmlCustomGeom {
 				switch string(sc.local) {
 				case "avLst", "gdLst":
 					section = string(sc.local)
+				case "rect":
+					cg.TextRect = dmlGeomRect{
+						Has: true,
+						L:   sc.attrValue("l"),
+						T:   sc.attrValue("t"),
+						R:   sc.attrValue("r"),
+						B:   sc.attrValue("b"),
+					}
+					section = ""
 				case "pathLst":
 					section = "pathLst"
 				default:
@@ -1274,10 +1293,8 @@ func dmlDashPattern(prstDash string, strokeW float64) []float64 {
 // 返回: float64 夹紧后的手柄数值
 func dmlAdj(avs map[string]float64, name string, def, lo, hi float64) float64 {
 	v := def
-	if avs != nil {
-		if x, ok := avs[name]; ok {
-			v = x
-		}
+	if x, ok := avs[name]; ok {
+		v = x
 	}
 	if v < lo {
 		return lo
@@ -1286,6 +1303,16 @@ func dmlAdj(avs map[string]float64, name string, def, lo, hi float64) float64 {
 		return hi
 	}
 	return v
+}
+
+// dmlMaxAdj 计算ECMA-376预设几何基于短边的动态调节值上限100000*dim/ss
+// 入参: dim 目标方向尺寸, ss 图形短边尺寸
+// 返回: float64 动态调节值上限
+func dmlMaxAdj(dim, ss float64) float64 {
+	if ss <= 0 {
+		return 100000
+	}
+	return 100000.0 * dim / ss
 }
 
 // addEllipseArcRad 按圆心半径与弧度起止角追加精确有理二次椭圆弧段
@@ -1504,10 +1531,8 @@ func buildRightBraceSubpath(b *gfxgo.PathBuilder, x0, x1, y0, y1, r, midY float6
 // 入参: avs 调节手柄数值表, name 手柄名称, def 默认值
 // 返回: float64 原始调节手柄数值
 func dmlAdjUnclamped(avs map[string]float64, name string, def float64) float64 {
-	if avs != nil {
-		if x, ok := avs[name]; ok {
-			return x
-		}
+	if x, ok := avs[name]; ok {
+		return x
 	}
 	return def
 }
@@ -1612,7 +1637,7 @@ func buildArrowCalloutPath(b *gfxgo.PathBuilder, w, h float64, preset string, av
 	case "rightArrowCallout":
 		sw := ss * dmlAdj(avs, "adj1", 25000, 0, 100000) / 100000.0
 		hw := ss * dmlAdj(avs, "adj2", 25000, 0, 100000) / 100000.0
-		hl := math.Min(w*0.5, ss*dmlAdj(avs, "adj3", 25000, 0, 100000)/100000.0)
+		hl := math.Min(w, ss*dmlAdj(avs, "adj3", 25000, 0, dmlMaxAdj(w, ss))/100000.0)
 		bw := math.Min(w-hl, w*dmlAdj(avs, "adj4", 64977, 0, 100000)/100000.0)
 		cy := h * 0.5
 		sh := math.Min(h, sw) * 0.5
@@ -1632,7 +1657,7 @@ func buildArrowCalloutPath(b *gfxgo.PathBuilder, w, h float64, preset string, av
 	case "leftArrowCallout":
 		sw := ss * dmlAdj(avs, "adj1", 25000, 0, 100000) / 100000.0
 		hw := ss * dmlAdj(avs, "adj2", 25000, 0, 100000) / 100000.0
-		hl := math.Min(w*0.5, ss*dmlAdj(avs, "adj3", 25000, 0, 100000)/100000.0)
+		hl := math.Min(w, ss*dmlAdj(avs, "adj3", 25000, 0, dmlMaxAdj(w, ss))/100000.0)
 		bx := math.Max(hl, w*(1.0-dmlAdj(avs, "adj4", 64977, 0, 100000)/100000.0))
 		cy := h * 0.5
 		sh := math.Min(h, sw) * 0.5
@@ -1652,7 +1677,7 @@ func buildArrowCalloutPath(b *gfxgo.PathBuilder, w, h float64, preset string, av
 	case "upArrowCallout":
 		sw := ss * dmlAdj(avs, "adj1", 25000, 0, 100000) / 100000.0
 		hw := ss * dmlAdj(avs, "adj2", 25000, 0, 100000) / 100000.0
-		hl := math.Min(h*0.5, ss*dmlAdj(avs, "adj3", 25000, 0, 100000)/100000.0)
+		hl := math.Min(h, ss*dmlAdj(avs, "adj3", 25000, 0, dmlMaxAdj(h, ss))/100000.0)
 		by := math.Max(hl, h*(1.0-dmlAdj(avs, "adj4", 64977, 0, 100000)/100000.0))
 		cx := w * 0.5
 		sh := math.Min(w, sw) * 0.5
@@ -1672,7 +1697,7 @@ func buildArrowCalloutPath(b *gfxgo.PathBuilder, w, h float64, preset string, av
 	case "downArrowCallout":
 		sw := ss * dmlAdj(avs, "adj1", 25000, 0, 100000) / 100000.0
 		hw := ss * dmlAdj(avs, "adj2", 25000, 0, 100000) / 100000.0
-		hl := math.Min(h*0.5, ss*dmlAdj(avs, "adj3", 25000, 0, 100000)/100000.0)
+		hl := math.Min(h, ss*dmlAdj(avs, "adj3", 25000, 0, dmlMaxAdj(h, ss))/100000.0)
 		bh := math.Min(h-hl, h*dmlAdj(avs, "adj4", 64977, 0, 100000)/100000.0)
 		cx := w * 0.5
 		sh := math.Min(w, sw) * 0.5
@@ -1692,7 +1717,7 @@ func buildArrowCalloutPath(b *gfxgo.PathBuilder, w, h float64, preset string, av
 	case "leftRightArrowCallout":
 		sw := ss * dmlAdj(avs, "adj1", 25000, 0, 100000) / 100000.0
 		hw := ss * dmlAdj(avs, "adj2", 25000, 0, 100000) / 100000.0
-		hl := math.Min(w*0.25, ss*dmlAdj(avs, "adj3", 25000, 0, 50000)/100000.0)
+		hl := math.Min(w*0.5, ss*dmlAdj(avs, "adj3", 25000, 0, 0.5*dmlMaxAdj(w, ss))/100000.0)
 		bx := math.Max(hl, w*(0.5-dmlAdj(avs, "adj4", 48123, 0, 100000)/200000.0))
 		cy := h * 0.5
 		sh := math.Min(h, sw) * 0.5
@@ -1719,7 +1744,7 @@ func buildArrowCalloutPath(b *gfxgo.PathBuilder, w, h float64, preset string, av
 	case "upDownArrowCallout":
 		sw := ss * dmlAdj(avs, "adj1", 25000, 0, 100000) / 100000.0
 		hw := ss * dmlAdj(avs, "adj2", 25000, 0, 100000) / 100000.0
-		hl := math.Min(h*0.25, ss*dmlAdj(avs, "adj3", 25000, 0, 50000)/100000.0)
+		hl := math.Min(h*0.5, ss*dmlAdj(avs, "adj3", 25000, 0, 0.5*dmlMaxAdj(h, ss))/100000.0)
 		by := math.Max(hl, h*(0.5-dmlAdj(avs, "adj4", 48123, 0, 100000)/200000.0))
 		cx := w * 0.5
 		sh := math.Min(w, sw) * 0.5
@@ -2202,8 +2227,8 @@ func buildActionButtonParts(preset string, w, h float64, avs map[string]float64)
 		icon.Close()
 	case "actionButtonBackPrevious":
 		icon.MoveTo(gfxgo.Pt(x0+s*0.78, y0+s*0.10))
-		icon.LineTo(gfxgo.Pt(x0+s*0.14, cy))
 		icon.LineTo(gfxgo.Pt(x0+s*0.78, y0+s*0.90))
+		icon.LineTo(gfxgo.Pt(x0+s*0.14, cy))
 		icon.Close()
 	case "actionButtonEnd":
 		icon.MoveTo(gfxgo.Pt(x0+s*0.14, y0+s*0.12))
@@ -2214,8 +2239,8 @@ func buildActionButtonParts(preset string, w, h float64, avs map[string]float64)
 	case "actionButtonBeginning":
 		icon.AddRect(gfxgo.RectXYWH(x0+s*0.14, y0+s*0.12, s*0.14, s*0.76))
 		icon.MoveTo(gfxgo.Pt(x0+s*0.86, y0+s*0.12))
-		icon.LineTo(gfxgo.Pt(x0+s*0.32, cy))
 		icon.LineTo(gfxgo.Pt(x0+s*0.86, y0+s*0.88))
+		icon.LineTo(gfxgo.Pt(x0+s*0.32, cy))
 		icon.Close()
 	case "actionButtonReturn":
 		icon.MoveTo(gfxgo.Pt(x0+s*0.72, y0+s*0.14))
@@ -2695,8 +2720,8 @@ func buildPresetGeometryParts(preset string, w, h float64, avs map[string]float6
 		b.LineTo(gfxgo.Pt(cx+cx*adj, cy-cy*adj))
 		b.Close()
 	case "halfFrame":
-		dy := math.Min(h, ss*dmlAdj(avs, "adj1", 33333, 0, 100000)/100000.0)
-		dx := math.Min(w, ss*dmlAdj(avs, "adj2", 33333, 0, 100000)/100000.0)
+		dy := math.Min(h, ss*dmlAdj(avs, "adj1", 33333, 0, dmlMaxAdj(h, ss))/100000.0)
+		dx := math.Min(w, ss*dmlAdj(avs, "adj2", 33333, 0, dmlMaxAdj(w, ss))/100000.0)
 		b.MoveTo(gfxgo.Pt(0, 0))
 		b.LineTo(gfxgo.Pt(w, 0))
 		b.LineTo(gfxgo.Pt(math.Max(dx, w-dy), dy))
@@ -2923,22 +2948,23 @@ func buildPresetGeometryParts(preset string, w, h float64, avs map[string]float6
 		b.LineTo(gfxgo.Pt(0, h))
 		b.Close()
 	case "parallelogram":
-		dx := math.Min(w, ss*dmlAdj(avs, "adj", 25000, 0, 100000)/100000.0)
+		dx := math.Min(w, ss*dmlAdj(avs, "adj", 25000, 0, dmlMaxAdj(w, ss))/100000.0)
 		b.MoveTo(gfxgo.Pt(dx, 0))
 		b.LineTo(gfxgo.Pt(w, 0))
 		b.LineTo(gfxgo.Pt(w-dx, h))
 		b.LineTo(gfxgo.Pt(0, h))
 		b.Close()
 	case "trapezoid":
-		dx := math.Min(w*0.5, ss*dmlAdj(avs, "adj", 25000, 0, 50000)/100000.0)
+		dx := math.Min(w*0.5, ss*dmlAdj(avs, "adj", 25000, 0, 0.5*dmlMaxAdj(w, ss))/100000.0)
 		b.MoveTo(gfxgo.Pt(dx, 0))
 		b.LineTo(gfxgo.Pt(w-dx, 0))
 		b.LineTo(gfxgo.Pt(w, h))
 		b.LineTo(gfxgo.Pt(0, h))
 		b.Close()
 	case "nonIsoscelesTrapezoid":
-		dx1 := math.Min(w, ss*dmlAdj(avs, "adj1", 25000, 0, 100000)/100000.0)
-		dx2 := math.Min(w, ss*dmlAdj(avs, "adj2", 25000, 0, 100000)/100000.0)
+		maxW := dmlMaxAdj(w, ss)
+		dx1 := math.Min(w, ss*dmlAdj(avs, "adj1", 25000, 0, maxW)/100000.0)
+		dx2 := math.Min(w, ss*dmlAdj(avs, "adj2", 25000, 0, maxW)/100000.0)
 		b.MoveTo(gfxgo.Pt(dx1, 0))
 		b.LineTo(gfxgo.Pt(w, 0))
 		b.LineTo(gfxgo.Pt(w-dx2, h))
@@ -2953,7 +2979,7 @@ func buildPresetGeometryParts(preset string, w, h float64, avs map[string]float6
 	case "pentagon":
 		buildRegularPolygonPath(&b, w, h, 5)
 	case "hexagon":
-		dx := math.Min(w*0.5, ss*dmlAdj(avs, "adj", 25000, 0, 50000)/100000.0)
+		dx := math.Min(w*0.5, ss*dmlAdj(avs, "adj", 25000, 0, 0.5*dmlMaxAdj(w, ss))/100000.0)
 		b.MoveTo(gfxgo.Pt(dx, 0))
 		b.LineTo(gfxgo.Pt(w-dx, 0))
 		b.LineTo(gfxgo.Pt(w, h*0.5))
@@ -3122,7 +3148,7 @@ func buildPresetGeometryParts(preset string, w, h float64, avs map[string]float6
 		return singleGeomPart(b.Build(), "none", true)
 	case "rightArrow":
 		shaftH := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
-		headW := math.Min(w, ss*dmlAdj(avs, "adj2", 50000, 0, 100000)/100000.0)
+		headW := math.Min(w, ss*dmlAdj(avs, "adj2", 50000, 0, dmlMaxAdj(w, ss))/100000.0)
 		yTop := 0.5 * (h - shaftH)
 		yBot := h - yTop
 		xNeck := w - headW
@@ -3136,7 +3162,7 @@ func buildPresetGeometryParts(preset string, w, h float64, avs map[string]float6
 		b.Close()
 	case "leftArrow":
 		shaftH := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
-		headW := math.Min(w, ss*dmlAdj(avs, "adj2", 50000, 0, 100000)/100000.0)
+		headW := math.Min(w, ss*dmlAdj(avs, "adj2", 50000, 0, dmlMaxAdj(w, ss))/100000.0)
 		yTop := 0.5 * (h - shaftH)
 		yBot := h - yTop
 		b.MoveTo(gfxgo.Pt(0, h*0.5))
@@ -3149,7 +3175,7 @@ func buildPresetGeometryParts(preset string, w, h float64, avs map[string]float6
 		b.Close()
 	case "upArrow":
 		shaftW := w * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
-		headH := math.Min(h, ss*dmlAdj(avs, "adj2", 50000, 0, 100000)/100000.0)
+		headH := math.Min(h, ss*dmlAdj(avs, "adj2", 50000, 0, dmlMaxAdj(h, ss))/100000.0)
 		xL := 0.5 * (w - shaftW)
 		xR := w - xL
 		b.MoveTo(gfxgo.Pt(w*0.5, 0))
@@ -3162,7 +3188,7 @@ func buildPresetGeometryParts(preset string, w, h float64, avs map[string]float6
 		b.Close()
 	case "downArrow":
 		shaftW := w * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
-		headH := math.Min(h, ss*dmlAdj(avs, "adj2", 50000, 0, 100000)/100000.0)
+		headH := math.Min(h, ss*dmlAdj(avs, "adj2", 50000, 0, dmlMaxAdj(h, ss))/100000.0)
 		xL := 0.5 * (w - shaftW)
 		xR := w - xL
 		yNeck := h - headH
@@ -3176,7 +3202,7 @@ func buildPresetGeometryParts(preset string, w, h float64, avs map[string]float6
 		b.Close()
 	case "leftRightArrow":
 		shaftH := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
-		headW := math.Min(w*0.5, ss*dmlAdj(avs, "adj2", 50000, 0, 100000)/100000.0)
+		headW := math.Min(w*0.5, ss*dmlAdj(avs, "adj2", 50000, 0, 0.5*dmlMaxAdj(w, ss))/100000.0)
 		yTop := 0.5 * (h - shaftH)
 		yBot := h - yTop
 		b.MoveTo(gfxgo.Pt(0, h*0.5))
@@ -3192,7 +3218,7 @@ func buildPresetGeometryParts(preset string, w, h float64, avs map[string]float6
 		b.Close()
 	case "upDownArrow":
 		shaftW := w * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
-		headH := math.Min(h*0.5, ss*dmlAdj(avs, "adj2", 50000, 0, 100000)/100000.0)
+		headH := math.Min(h*0.5, ss*dmlAdj(avs, "adj2", 50000, 0, 0.5*dmlMaxAdj(h, ss))/100000.0)
 		xL := 0.5 * (w - shaftW)
 		xR := w - xL
 		b.MoveTo(gfxgo.Pt(w*0.5, 0))
@@ -3207,7 +3233,7 @@ func buildPresetGeometryParts(preset string, w, h float64, avs map[string]float6
 		b.LineTo(gfxgo.Pt(0, headH))
 		b.Close()
 	case "chevron":
-		dx := math.Min(w, ss*dmlAdj(avs, "adj", 50000, 0, 100000)/100000.0)
+		dx := math.Min(w, ss*dmlAdj(avs, "adj", 50000, 0, dmlMaxAdj(w, ss))/100000.0)
 		b.MoveTo(gfxgo.Pt(0, 0))
 		b.LineTo(gfxgo.Pt(w-dx, 0))
 		b.LineTo(gfxgo.Pt(w, h*0.5))
@@ -3216,7 +3242,7 @@ func buildPresetGeometryParts(preset string, w, h float64, avs map[string]float6
 		b.LineTo(gfxgo.Pt(dx, h*0.5))
 		b.Close()
 	case "homePlate":
-		dx := math.Min(w, ss*dmlAdj(avs, "adj", 50000, 0, 100000)/100000.0)
+		dx := math.Min(w, ss*dmlAdj(avs, "adj", 50000, 0, dmlMaxAdj(w, ss))/100000.0)
 		b.MoveTo(gfxgo.Pt(0, 0))
 		b.LineTo(gfxgo.Pt(w-dx, 0))
 		b.LineTo(gfxgo.Pt(w, h*0.5))
@@ -3225,7 +3251,7 @@ func buildPresetGeometryParts(preset string, w, h float64, avs map[string]float6
 		b.Close()
 	case "notchedRightArrow":
 		shaftH := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
-		headW := math.Min(w, ss*dmlAdj(avs, "adj2", 50000, 0, 100000)/100000.0)
+		headW := math.Min(w, ss*dmlAdj(avs, "adj2", 50000, 0, dmlMaxAdj(w, ss))/100000.0)
 		yTop := 0.5 * (h - shaftH)
 		yBot := h - yTop
 		xNeck := w - headW
@@ -3241,24 +3267,27 @@ func buildPresetGeometryParts(preset string, w, h float64, avs map[string]float6
 		b.Close()
 	case "stripedRightArrow":
 		shaftH := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
-		headW := math.Min(w*0.6, ss*dmlAdj(avs, "adj2", 50000, 0, 100000)/100000.0)
+		headW := math.Min(w*0.84375, ss*dmlAdj(avs, "adj2", 50000, 0, 0.84375*dmlMaxAdj(w, ss))/100000.0)
 		yTop := 0.5 * (h - shaftH)
 		yBot := h - yTop
-		b.AddRect(gfxgo.RectXYWH(0, yTop, w*0.06, shaftH))
-		b.AddRect(gfxgo.RectXYWH(w*0.12, yTop, w*0.10, shaftH))
+		b.AddRect(gfxgo.RectXYWH(0, yTop, w*0.03125, shaftH))
+		b.AddRect(gfxgo.RectXYWH(w*0.0625, yTop, w*0.0625, shaftH))
 		xNeck := w - headW
-		b.MoveTo(gfxgo.Pt(w*0.28, yTop))
+		b.MoveTo(gfxgo.Pt(w*0.15625, yTop))
 		b.LineTo(gfxgo.Pt(xNeck, yTop))
 		b.LineTo(gfxgo.Pt(xNeck, 0))
 		b.LineTo(gfxgo.Pt(w, h*0.5))
 		b.LineTo(gfxgo.Pt(xNeck, h))
 		b.LineTo(gfxgo.Pt(xNeck, yBot))
-		b.LineTo(gfxgo.Pt(w*0.28, yBot))
+		b.LineTo(gfxgo.Pt(w*0.15625, yBot))
 		b.Close()
 	case "quadArrow":
-		ah := ss * dmlAdj(avs, "adj3", 22500, 0, 40000) / 100000.0
-		sw := ss * dmlAdj(avs, "adj1", 22500, 0, 40000) / 100000.0
-		hw := ss * dmlAdj(avs, "adj2", 22500, 0, 50000) / 100000.0
+		a2 := dmlAdj(avs, "adj2", 22500, 0, 50000)
+		a1 := dmlAdj(avs, "adj1", 22500, 0, math.Min(2*a2, 100000))
+		a3 := dmlAdj(avs, "adj3", 22500, 0, math.Max(0, 50000-a1*0.5))
+		sw := ss * a1 / 100000.0
+		hw := ss * a2 / 100000.0
+		ah := ss * a3 / 100000.0
 		cx, cy := w*0.5, h*0.5
 		b.MoveTo(gfxgo.Pt(cx, 0))
 		b.LineTo(gfxgo.Pt(cx+hw, ah))
@@ -3286,9 +3315,13 @@ func buildPresetGeometryParts(preset string, w, h float64, avs map[string]float6
 		b.LineTo(gfxgo.Pt(cx-hw, ah))
 		b.Close()
 	case "leftRightUpArrow":
-		sw := ss * dmlAdj(avs, "adj1", 25000, 0, 40000) / 100000.0
-		hw := ss * dmlAdj(avs, "adj2", 25000, 0, 45000) / 100000.0
-		ah := ss * dmlAdj(avs, "adj3", 25000, 0, 45000) / 100000.0
+		a2 := dmlAdj(avs, "adj2", 25000, 0, 50000)
+		a1 := dmlAdj(avs, "adj1", 25000, 0, math.Min(2*a2, 100000))
+		maxA3 := math.Min(0.5*dmlMaxAdj(w, ss), math.Max(0, dmlMaxAdj(h, ss)-a2))
+		a3 := dmlAdj(avs, "adj3", 25000, 0, maxA3)
+		sw := ss * a1 / 100000.0
+		hw := ss * a2 / 100000.0
+		ah := ss * a3 / 100000.0
 		cx := w * 0.5
 		cy := h - hw
 		b.MoveTo(gfxgo.Pt(cx, 0))
@@ -3310,9 +3343,12 @@ func buildPresetGeometryParts(preset string, w, h float64, avs map[string]float6
 		b.LineTo(gfxgo.Pt(cx-hw, ah))
 		b.Close()
 	case "bentUpArrow":
-		sw := ss * dmlAdj(avs, "adj1", 25000, 5000, 45000) / 100000.0
-		hw := ss * dmlAdj(avs, "adj2", 25000, 5000, 45000) / 100000.0
-		ah := ss * dmlAdj(avs, "adj3", 25000, 5000, 45000) / 100000.0
+		a2 := dmlAdj(avs, "adj2", 25000, 0, 0.5*dmlMaxAdj(w, ss))
+		a1 := dmlAdj(avs, "adj1", 25000, 0, math.Min(2*a2, dmlMaxAdj(h, ss)))
+		a3 := dmlAdj(avs, "adj3", 25000, 0, dmlMaxAdj(h, ss))
+		sw := ss * a1 / 100000.0
+		hw := ss * a2 / 100000.0
+		ah := math.Min(h, ss*a3/100000.0)
 		tipX := w - hw
 		b.MoveTo(gfxgo.Pt(0, h-sw))
 		b.LineTo(gfxgo.Pt(tipX-sw*0.5, h-sw))
@@ -3325,10 +3361,14 @@ func buildPresetGeometryParts(preset string, w, h float64, avs map[string]float6
 		b.LineTo(gfxgo.Pt(0, h))
 		b.Close()
 	case "bentArrow":
-		sw := ss * dmlAdj(avs, "adj1", 25000, 5000, 45000) / 100000.0
-		hw := ss * dmlAdj(avs, "adj2", 25000, 5000, 45000) / 100000.0
-		ah := ss * dmlAdj(avs, "adj3", 25000, 5000, 45000) / 100000.0
-		r := math.Min(math.Min(w-ah, h-hw), ss*dmlAdj(avs, "adj4", 43750, 5000, 50000)/100000.0)
+		a2 := dmlAdj(avs, "adj2", 25000, 0, 50000)
+		a1 := dmlAdj(avs, "adj1", 25000, 0, math.Min(2*a2, 100000))
+		a3 := dmlAdj(avs, "adj3", 25000, 0, dmlMaxAdj(w, ss))
+		sw := ss * a1 / 100000.0
+		hw := ss * a2 / 100000.0
+		ah := math.Min(w, ss*a3/100000.0)
+		rMax := math.Max(0, math.Min(w-ah, h-math.Max(hw-sw*0.5, 0)))
+		r := math.Min(rMax, ss*dmlAdj(avs, "adj4", 43750, 0, dmlMaxAdj(rMax, ss))/100000.0)
 		cy := hw
 		b.MoveTo(gfxgo.Pt(0, h))
 		b.LineTo(gfxgo.Pt(0, cy-sw*0.5+r))
@@ -3343,11 +3383,12 @@ func buildPresetGeometryParts(preset string, w, h float64, avs map[string]float6
 		b.LineTo(gfxgo.Pt(sw, h))
 		b.Close()
 	case "uturnArrow":
-		sw := ss * dmlAdj(avs, "adj1", 25000, 5000, 35000) / 100000.0
-		hw := ss * dmlAdj(avs, "adj2", 25000, 5000, 35000) / 100000.0
-		ah := ss * dmlAdj(avs, "adj3", 25000, 5000, 45000) / 100000.0
-		ry := math.Min(h-ah, w*0.42)
-		rx := (w - hw) * 0.5
+		maxWAdj := 0.5 * dmlMaxAdj(w, ss)
+		sw := math.Min(w*0.45, ss*dmlAdj(avs, "adj1", 25000, 0, maxWAdj)/100000.0)
+		hw := math.Min(w*0.5, ss*dmlAdj(avs, "adj2", 25000, 0, maxWAdj)/100000.0)
+		ah := math.Min(h, ss*dmlAdj(avs, "adj3", 25000, 0, dmlMaxAdj(h, ss))/100000.0)
+		ry := math.Max(0, math.Min(h-ah, w*0.42))
+		rx := math.Max(sw, (w-hw)*0.5)
 		cx := rx
 		b.MoveTo(gfxgo.Pt(0, h))
 		b.LineTo(gfxgo.Pt(0, ry))
@@ -3363,9 +3404,12 @@ func buildPresetGeometryParts(preset string, w, h float64, avs map[string]float6
 		b.LineTo(gfxgo.Pt(sw, h))
 		b.Close()
 	case "leftUpArrow":
-		sw := ss * dmlAdj(avs, "adj1", 25000, 5000, 40000) / 100000.0
-		hw := ss * dmlAdj(avs, "adj2", 25000, 5000, 40000) / 100000.0
-		ah := ss * dmlAdj(avs, "adj3", 25000, 5000, 45000) / 100000.0
+		a2 := dmlAdj(avs, "adj2", 25000, 0, 50000)
+		a1 := dmlAdj(avs, "adj1", 25000, 0, math.Min(2*a2, 100000))
+		a3 := dmlAdj(avs, "adj3", 25000, 0, math.Max(0, 100000-a2))
+		sw := ss * a1 / 100000.0
+		hw := ss * a2 / 100000.0
+		ah := ss * a3 / 100000.0
 		cx := w - hw
 		cy := h - hw
 		b.MoveTo(gfxgo.Pt(cx, 0))
@@ -3491,7 +3535,7 @@ func buildPresetGeometryParts(preset string, w, h float64, avs map[string]float6
 		b.ConicTo(gfxgo.Pt(w, h), gfxgo.Pt(0, h), k)
 		return singleGeomPart(b.Build(), "none", true)
 	case "can":
-		ry := math.Min(h*0.5, ss*dmlAdj(avs, "adj", 25000, 0, 50000)/200000.0)
+		ry := math.Min(h*0.5, ss*dmlAdj(avs, "adj", 25000, 0, dmlMaxAdj(h, ss))/200000.0)
 		b.MoveTo(gfxgo.Pt(0, ry))
 		addEllipseArcRad(&b, w*0.5, ry, w*0.5, ry, math.Pi, math.Pi, false)
 		b.LineTo(gfxgo.Pt(w, h-ry))
@@ -3504,7 +3548,7 @@ func buildPresetGeometryParts(preset string, w, h float64, avs map[string]float6
 			{Path: topB.Build(), FillMode: "lightenLess", Stroke: true},
 		}
 	case "cube":
-		d := ss * dmlAdj(avs, "adj", 25000, 0, 50000) / 100000.0
+		d := ss * dmlAdj(avs, "adj", 25000, 0, 100000) / 100000.0
 		var frontB, topB, sideB gfxgo.PathBuilder
 		frontB.AddRect(gfxgo.RectXYWH(0, d, w-d, h-d))
 		topB.MoveTo(gfxgo.Pt(0, d))
@@ -3607,7 +3651,53 @@ func buildPresetGeometry(preset string, w, h float64, avs map[string]float64) gf
 	return mergeGeomPartsPath(buildPresetGeometryParts(preset, w, h, avs))
 }
 
-// presetTextRect 返回ECMA-376预设几何对应的内切文本排版区域矩形
+// dmlSafeTextRect 规范化内切文本矩形并确保宽高非零且处于图形边界内
+// 入参: x 左上角横坐标, y 左上角纵坐标, rw 矩形宽度, rh 矩形高度, w 图形总宽度, h 图形总高度
+// 返回: gfxgo.Rect 规范化后的安全文本排版矩形
+func dmlSafeTextRect(x, y, rw, rh, w, h float64) gfxgo.Rect {
+	if x < 0 {
+		x = 0
+	}
+	if y < 0 {
+		y = 0
+	}
+	minW := math.Min(1, w)
+	minH := math.Min(1, h)
+	if rw < minW {
+		rw = minW
+	}
+	if rh < minH {
+		rh = minH
+	}
+	if x+rw > w {
+		if rw >= w {
+			x = 0
+			rw = w
+		} else {
+			x = w - rw
+		}
+	}
+	if y+rh > h {
+		if rh >= h {
+			y = 0
+			rh = h
+		} else {
+			y = h - rh
+		}
+	}
+	return gfxgo.RectXYWH(x, y, rw, rh)
+}
+
+// presetStarTextRect 按星形角数默认内径与手柄值计算内切文本矩形
+// 入参: w 图形宽度, h 图形高度, avs 调节手柄数值表, defAdj 默认内径调节值
+// 返回: gfxgo.Rect 星形内切文本矩形
+func presetStarTextRect(w, h float64, avs map[string]float64, defAdj float64) gfxgo.Rect {
+	inner := 2.0 * dmlAdj(avs, "adj", defAdj, 0, 50000) / 100000.0
+	half := math.Max(0.15, inner*0.5*0.70711)
+	return dmlSafeTextRect(w*(0.5-half), h*(0.5-half), w*2*half, h*2*half, w, h)
+}
+
+// presetTextRect 返回全部187种ECMA-376预设几何对应的内切文本排版区域矩形
 // 入参: preset 预设几何名称, w 图形宽度, h 图形高度, avs 调节手柄数值表
 // 返回: gfxgo.Rect 内切文本排版区域矩形
 func presetTextRect(preset string, w, h float64, avs map[string]float64) gfxgo.Rect {
@@ -3616,57 +3706,329 @@ func presetTextRect(preset string, w, h float64, avs map[string]float64) gfxgo.R
 	}
 	ss := math.Min(w, h)
 	switch preset {
-	case "ellipse", "flowChartConnector", "smileyFace", "sun", "donut", "noSmoking", "wedgeEllipseCallout", "flowChartSummingJunction", "flowChartOr", "flowChartMagneticTape":
+	case "", "rect", "flowChartProcess", "chartX", "chartPlus", "chartStar",
+		"wedgeRectCallout", "callout1", "callout2", "callout3",
+		"accentCallout1", "accentCallout2", "accentCallout3",
+		"borderCallout1", "borderCallout2", "borderCallout3",
+		"accentBorderCallout1", "accentBorderCallout2", "accentBorderCallout3",
+		"line", "lineInv", "straightConnector1",
+		"bentConnector2", "bentConnector3", "bentConnector4", "bentConnector5",
+		"curvedConnector2", "curvedConnector3", "curvedConnector4", "curvedConnector5":
+		return gfxgo.RectXYWH(0, 0, w, h)
+	case "roundRect":
+		r := ss * dmlAdj(avs, "adj", 16667, 0, 50000) / 100000.0
+		ins := r * 0.29289
+		return dmlSafeTextRect(ins, ins, w-2*ins, h-2*ins, w, h)
+	case "round1Rect":
+		r := ss * dmlAdj(avs, "adj", 16667, 0, 50000) / 100000.0
+		ins := r * 0.29289
+		return dmlSafeTextRect(0, 0, w-ins, h, w, h)
+	case "round2SameRect":
+		ins1 := ss * dmlAdj(avs, "adj1", 16667, 0, 50000) / 100000.0 * 0.29289
+		ins2 := ss * dmlAdj(avs, "adj2", 0, 0, 50000) / 100000.0 * 0.29289
+		ins := math.Max(ins1, ins2)
+		return dmlSafeTextRect(ins, ins1, w-2*ins, h-ins1-ins2, w, h)
+	case "round2DiagRect":
+		ins1 := ss * dmlAdj(avs, "adj1", 16667, 0, 50000) / 100000.0 * 0.29289
+		ins2 := ss * dmlAdj(avs, "adj2", 0, 0, 50000) / 100000.0 * 0.29289
+		ins := math.Max(ins1, ins2)
+		return dmlSafeTextRect(ins, ins, w-2*ins, h-2*ins, w, h)
+	case "snip1Rect":
+		r := ss * dmlAdj(avs, "adj", 16667, 0, 50000) / 100000.0
+		return dmlSafeTextRect(0, 0, w-r*0.5, h, w, h)
+	case "snip2SameRect":
+		r1 := ss * dmlAdj(avs, "adj1", 16667, 0, 50000) / 100000.0
+		r2 := ss * dmlAdj(avs, "adj2", 0, 0, 50000) / 100000.0
+		mx := math.Max(r1, r2) * 0.5
+		return dmlSafeTextRect(mx, r1*0.5, w-2*mx, h-(r1+r2)*0.5, w, h)
+	case "snip2DiagRect":
+		r1 := ss * dmlAdj(avs, "adj1", 0, 0, 50000) / 100000.0
+		r2 := ss * dmlAdj(avs, "adj2", 16667, 0, 50000) / 100000.0
+		mx := math.Max(r1, r2) * 0.5
+		return dmlSafeTextRect(mx, mx, w-2*mx, h-2*mx, w, h)
+	case "snipRoundRect":
+		insL := ss * dmlAdj(avs, "adj1", 16667, 0, 50000) / 100000.0 * 0.29289
+		insR := ss * dmlAdj(avs, "adj2", 16667, 0, 50000) / 100000.0 * 0.5
+		insT := math.Max(insL, insR)
+		return dmlSafeTextRect(insL, insT, w-insL-insR, h-insT, w, h)
+	case "plaque":
+		r := ss * dmlAdj(avs, "adj", 16667, 0, 50000) / 100000.0
+		ins := r * 0.70711
+		return dmlSafeTextRect(ins, ins, w-2*ins, h-2*ins, w, h)
+	case "wedgeRoundRectCallout":
+		r := ss * dmlAdj(avs, "adj3", 16667, 0, 50000) / 100000.0
+		ins := r * 0.29289
+		return dmlSafeTextRect(ins, ins, w-2*ins, h-2*ins, w, h)
+	case "ellipse", "teardrop", "pie", "blockArc", "donut", "noSmoking", "chord", "arc",
+		"smileyFace", "wedgeEllipseCallout",
+		"flowChartConnector", "flowChartSummingJunction", "flowChartOr", "flowChartMagneticTape":
 		return gfxgo.RectXYWH(w*0.14645, h*0.14645, w*0.7071, h*0.7071)
-	case "diamond", "flowChartDecision", "flowChartSort":
+	case "pieWedge":
+		return gfxgo.RectXYWH(w*0.35, h*0.35, w*0.65, h*0.65)
+	case "sun":
+		ray := ss * dmlAdj(avs, "adj", 25000, 12500, 46875) / 100000.0
+		irx := math.Max(w*0.5-ray, 1) * 0.92 * 0.70711
+		iry := math.Max(h*0.5-ray, 1) * 0.92 * 0.70711
+		return dmlSafeTextRect(w*0.5-irx, h*0.5-iry, irx*2, iry*2, w, h)
+	case "moon":
+		adj := dmlAdj(avs, "adj", 50000, 0, 87500) / 100000.0
+		return dmlSafeTextRect(w*0.14645*adj, h*0.18, w*adj*0.72, h*0.64, w, h)
+	case "diamond", "flowChartDecision", "flowChartSort", "flowChartCollate", "gear6", "gear9":
 		return gfxgo.RectXYWH(w*0.25, h*0.25, w*0.5, h*0.5)
-	case "triangle", "flowChartExtract":
+	case "triangle":
+		apexX := w * dmlAdj(avs, "adj", 50000, 0, 100000) / 100000.0
+		return dmlSafeTextRect(apexX*0.5, h*0.5, w*0.5, h*0.5, w, h)
+	case "flowChartExtract":
 		return gfxgo.RectXYWH(w*0.25, h*0.5, w*0.5, h*0.5)
 	case "rtTriangle":
 		return gfxgo.RectXYWH(w*0.08333, h*0.5, w*0.41667, h*0.5)
 	case "flowChartMerge", "flowChartOfflineStorage":
 		return gfxgo.RectXYWH(w*0.25, 0, w*0.5, h*0.5)
+	case "parallelogram":
+		dx := math.Min(w, ss*dmlAdj(avs, "adj", 25000, 0, dmlMaxAdj(w, ss))/100000.0)
+		if dx <= w*0.35 {
+			return dmlSafeTextRect(dx, 0, w-2*dx, h, w, h)
+		}
+		mx := w * 0.35
+		y0 := math.Min(h*0.4, h*(1.0-mx/dx))
+		return dmlSafeTextRect(mx, y0, w-2*mx, h-2*y0, w, h)
+	case "trapezoid":
+		dx := math.Min(w*0.5, ss*dmlAdj(avs, "adj", 25000, 0, 0.5*dmlMaxAdj(w, ss))/100000.0)
+		if dx <= w*0.35 {
+			return dmlSafeTextRect(dx, 0, w-2*dx, h, w, h)
+		}
+		y0 := math.Min(h*0.5, h*(1.0-(w*0.35)/dx))
+		mx := dx * (1.0 - y0/h)
+		return dmlSafeTextRect(mx, y0, w-2*mx, h-y0, w, h)
+	case "nonIsoscelesTrapezoid":
+		maxW := dmlMaxAdj(w, ss)
+		dx1 := math.Min(w, ss*dmlAdj(avs, "adj1", 25000, 0, maxW)/100000.0)
+		dx2 := math.Min(w, ss*dmlAdj(avs, "adj2", 25000, 0, maxW)/100000.0)
+		if dx1+dx2 <= w*0.7 {
+			return dmlSafeTextRect(dx1, 0, w-dx1-dx2, h, w, h)
+		}
+		y0 := math.Min(h*0.4, h*(1.0-(w*0.7)/(dx1+dx2)))
+		l := dx1 * (1.0 - y0/h)
+		r := w - dx2*(1.0-y0/h)
+		return dmlSafeTextRect(l, y0, r-l, h-2*y0, w, h)
+	case "pentagon":
+		return gfxgo.RectXYWH(w*0.2061, h*0.25, w*0.5878, h*0.6545)
+	case "hexagon":
+		dx := math.Min(w*0.5, ss*dmlAdj(avs, "adj", 25000, 0, 0.5*dmlMaxAdj(w, ss))/100000.0)
+		if dx <= w*0.38 {
+			return dmlSafeTextRect(dx, 0, w-2*dx, h, w, h)
+		}
+		y0 := math.Min(h*0.35, h*0.5*(1.0-(w*0.38)/dx))
+		mx := dx * (1.0 - 2*y0/h)
+		return dmlSafeTextRect(mx, y0, w-2*mx, h-2*y0, w, h)
+	case "heptagon":
+		return gfxgo.RectXYWH(w*0.1815, h*0.1815, w*0.637, h*0.637)
+	case "octagon":
+		ins := ss * dmlAdj(avs, "adj", 29289, 0, 50000) / 100000.0 * 0.5
+		return dmlSafeTextRect(ins, ins, w-2*ins, h-2*ins, w, h)
+	case "decagon":
+		return gfxgo.RectXYWH(w*0.1637, h*0.1637, w*0.6726, h*0.6726)
+	case "dodecagon":
+		return gfxgo.RectXYWH(w*0.1585, h*0.1585, w*0.683, h*0.683)
+	case "plus":
+		t := ss * dmlAdj(avs, "adj", 25000, 0, 50000) / 100000.0
+		return dmlSafeTextRect(t, t, w-2*t, h-2*t, w, h)
+	case "star4":
+		return presetStarTextRect(w, h, avs, 12500)
+	case "star5":
+		return presetStarTextRect(w, h, avs, 19098)
+	case "star6":
+		return presetStarTextRect(w, h, avs, 25000)
+	case "star7":
+		return presetStarTextRect(w, h, avs, 34601)
+	case "star8":
+		return presetStarTextRect(w, h, avs, 37500)
+	case "star10":
+		return presetStarTextRect(w, h, avs, 42533)
+	case "star12", "star16", "star24", "star32":
+		return presetStarTextRect(w, h, avs, 37500)
+	case "irregularSeal1":
+		return gfxgo.RectXYWH(w*0.25, h*0.26, w*0.50, h*0.40)
+	case "irregularSeal2":
+		return gfxgo.RectXYWH(w*0.24, h*0.25, w*0.52, h*0.48)
 	case "cube":
-		d := ss * dmlAdj(avs, "adj", 25000, 0, 50000) / 100000.0
-		return gfxgo.RectXYWH(0, d, math.Max(w-d, 1), math.Max(h-d, 1))
+		d := ss * dmlAdj(avs, "adj", 25000, 0, 100000) / 100000.0
+		return dmlSafeTextRect(0, d, w-d, h-d, w, h)
 	case "can":
-		ry := math.Min(h*0.5, ss*dmlAdj(avs, "adj", 25000, 0, 50000)/200000.0)
-		return gfxgo.RectXYWH(0, ry*2, w, math.Max(h-ry*3, 1))
-	case "bevel", "frame", "actionButtonBlank", "actionButtonHome", "actionButtonHelp", "actionButtonInformation", "actionButtonForwardNext", "actionButtonBackPrevious", "actionButtonEnd", "actionButtonBeginning", "actionButtonReturn", "actionButtonDocument", "actionButtonSound", "actionButtonMovie":
-		t := ss * dmlAdj(avs, "adj", 12500, 0, 35000) / 100000.0
-		return gfxgo.RectXYWH(t, t, math.Max(w-2*t, 1), math.Max(h-2*t, 1))
-	case "roundRect", "plaque", "flowChartAlternateProcess", "wedgeRoundRectCallout":
-		r := ss * dmlAdj(avs, "adj", 16667, 0, 50000) / 100000.0
-		ins := r * 0.29289
-		return gfxgo.RectXYWH(ins, ins, math.Max(w-2*ins, 1), math.Max(h-2*ins, 1))
+		ry := math.Min(h*0.5, ss*dmlAdj(avs, "adj", 25000, 0, dmlMaxAdj(h, ss))/200000.0)
+		return dmlSafeTextRect(0, ry*2, w, h-ry*3, w, h)
+	case "bevel":
+		t := ss * dmlAdj(avs, "adj", 12500, 0, 50000) / 100000.0
+		return dmlSafeTextRect(t, t, w-2*t, h-2*t, w, h)
+	case "frame":
+		t := ss * dmlAdj(avs, "adj1", 12500, 0, 50000) / 100000.0
+		return dmlSafeTextRect(t, t, w-2*t, h-2*t, w, h)
+	case "halfFrame":
+		dy := math.Min(h, ss*dmlAdj(avs, "adj1", 33333, 0, dmlMaxAdj(h, ss))/100000.0)
+		dx := math.Min(w, ss*dmlAdj(avs, "adj2", 33333, 0, dmlMaxAdj(w, ss))/100000.0)
+		return dmlSafeTextRect(0, 0, math.Max(dx, w-dy), dy, w, h)
+	case "corner":
+		t1 := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
+		return dmlSafeTextRect(0, h-t1, w, t1, w, h)
+	case "diagStripe":
+		d := dmlAdj(avs, "adj", 50000, 0, 100000) / 100000.0
+		return dmlSafeTextRect(w*d*0.5, h*d*0.5, w*(1.0-d)*0.5, h*(1.0-d)*0.5, w, h)
 	case "foldedCorner":
 		d := ss * dmlAdj(avs, "adj", 16667, 0, 50000) / 100000.0
-		return gfxgo.RectXYWH(0, 0, w, math.Max(h-d, 1))
-	case "parallelogram", "flowChartInputOutput":
-		dx := math.Min(w*0.4, ss*dmlAdj(avs, "adj", 25000, 0, 100000)/100000.0)
-		return gfxgo.RectXYWH(dx, 0, math.Max(w-2*dx, 1), h)
-	case "trapezoid", "hexagon", "flowChartPreparation":
-		dx := math.Min(w*0.4, ss*dmlAdj(avs, "adj", 25000, 0, 50000)/100000.0)
-		return gfxgo.RectXYWH(dx, 0, math.Max(w-2*dx, 1), h)
+		return dmlSafeTextRect(0, 0, w, h-d, w, h)
+	case "actionButtonBlank", "actionButtonHome", "actionButtonHelp", "actionButtonInformation",
+		"actionButtonForwardNext", "actionButtonBackPrevious", "actionButtonEnd", "actionButtonBeginning",
+		"actionButtonReturn", "actionButtonDocument", "actionButtonSound", "actionButtonMovie":
+		t := ss * dmlAdj(avs, "adj", 12500, 0, 35000) / 100000.0
+		return dmlSafeTextRect(t, t, w-2*t, h-2*t, w, h)
+	case "lightningBolt":
+		return gfxgo.RectXYWH(w*0.34, h*0.36, w*0.30, h*0.30)
+	case "funnel":
+		return gfxgo.RectXYWH(w*0.18, h*0.20, w*0.64, h*0.38)
+	case "cornerTabs", "squareTabs", "plaqueTabs":
+		return gfxgo.RectXYWH(w*0.1, h*0.1, w*0.8, h*0.8)
 	case "rightArrow":
 		sh := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
-		hw := math.Min(w, ss*dmlAdj(avs, "adj2", 50000, 0, 100000)/100000.0)
-		return gfxgo.RectXYWH(0, 0.5*(h-sh), math.Max(w-hw*0.5, 1), math.Max(sh, 1))
+		hw := math.Min(w, ss*dmlAdj(avs, "adj2", 50000, 0, dmlMaxAdj(w, ss))/100000.0)
+		return dmlSafeTextRect(0, 0.5*(h-sh), w-hw*0.5, sh, w, h)
 	case "leftArrow":
 		sh := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
-		hw := math.Min(w, ss*dmlAdj(avs, "adj2", 50000, 0, 100000)/100000.0)
-		return gfxgo.RectXYWH(hw*0.5, 0.5*(h-sh), math.Max(w-hw*0.5, 1), math.Max(sh, 1))
+		hw := math.Min(w, ss*dmlAdj(avs, "adj2", 50000, 0, dmlMaxAdj(w, ss))/100000.0)
+		return dmlSafeTextRect(hw*0.5, 0.5*(h-sh), w-hw*0.5, sh, w, h)
 	case "upArrow":
 		sw := w * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
-		hh := math.Min(h, ss*dmlAdj(avs, "adj2", 50000, 0, 100000)/100000.0)
-		return gfxgo.RectXYWH(0.5*(w-sw), hh*0.5, math.Max(sw, 1), math.Max(h-hh*0.5, 1))
+		hh := math.Min(h, ss*dmlAdj(avs, "adj2", 50000, 0, dmlMaxAdj(h, ss))/100000.0)
+		return dmlSafeTextRect(0.5*(w-sw), hh*0.5, sw, h-hh*0.5, w, h)
 	case "downArrow":
 		sw := w * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
-		hh := math.Min(h, ss*dmlAdj(avs, "adj2", 50000, 0, 100000)/100000.0)
-		return gfxgo.RectXYWH(0.5*(w-sw), 0, math.Max(sw, 1), math.Max(h-hh*0.5, 1))
-	case "chevron", "homePlate":
-		dx := math.Min(w*0.45, ss*dmlAdj(avs, "adj", 50000, 0, 100000)/100000.0)
-		return gfxgo.RectXYWH(dx*0.5, 0, math.Max(w-dx, 1), h)
+		hh := math.Min(h, ss*dmlAdj(avs, "adj2", 50000, 0, dmlMaxAdj(h, ss))/100000.0)
+		return dmlSafeTextRect(0.5*(w-sw), 0, sw, h-hh*0.5, w, h)
+	case "leftRightArrow":
+		sh := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
+		hw := math.Min(w*0.5, ss*dmlAdj(avs, "adj2", 50000, 0, 0.5*dmlMaxAdj(w, ss))/100000.0)
+		return dmlSafeTextRect(hw*0.5, 0.5*(h-sh), w-hw, sh, w, h)
+	case "upDownArrow":
+		sw := w * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
+		hh := math.Min(h*0.5, ss*dmlAdj(avs, "adj2", 50000, 0, 0.5*dmlMaxAdj(h, ss))/100000.0)
+		return dmlSafeTextRect(0.5*(w-sw), hh*0.5, sw, h-hh, w, h)
+	case "homePlate":
+		dx := math.Min(w, ss*dmlAdj(avs, "adj", 50000, 0, dmlMaxAdj(w, ss))/100000.0)
+		return dmlSafeTextRect(0, 0, w-dx*0.5, h, w, h)
+	case "chevron":
+		dx := math.Min(w, ss*dmlAdj(avs, "adj", 50000, 0, dmlMaxAdj(w, ss))/100000.0)
+		return dmlSafeTextRect(dx*0.5, 0, w-dx, h, w, h)
+	case "stripedRightArrow":
+		sh := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
+		hw := math.Min(w*0.84375, ss*dmlAdj(avs, "adj2", 50000, 0, 0.84375*dmlMaxAdj(w, ss))/100000.0)
+		x0 := w * 0.15625
+		return dmlSafeTextRect(x0, 0.5*(h-sh), w-x0-hw*0.5, sh, w, h)
+	case "notchedRightArrow":
+		sh := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
+		hw := math.Min(w, ss*dmlAdj(avs, "adj2", 50000, 0, dmlMaxAdj(w, ss))/100000.0)
+		notchX := math.Min(w-hw, hw*0.5)
+		return dmlSafeTextRect(notchX*0.5, 0.5*(h-sh), w-hw*0.5-notchX*0.5, sh, w, h)
+	case "bentUpArrow":
+		a2 := dmlAdj(avs, "adj2", 25000, 0, 0.5*dmlMaxAdj(w, ss))
+		a1 := dmlAdj(avs, "adj1", 25000, 0, math.Min(2*a2, dmlMaxAdj(h, ss)))
+		sw := ss * a1 / 100000.0
+		hw := ss * a2 / 100000.0
+		return dmlSafeTextRect(0, h-sw, w-hw+sw*0.5, sw, w, h)
+	case "bentArrow":
+		a2 := dmlAdj(avs, "adj2", 25000, 0, 50000)
+		a1 := dmlAdj(avs, "adj1", 25000, 0, math.Min(2*a2, 100000))
+		a3 := dmlAdj(avs, "adj3", 25000, 0, dmlMaxAdj(w, ss))
+		sw := ss * a1 / 100000.0
+		hw := ss * a2 / 100000.0
+		ah := math.Min(w, ss*a3/100000.0)
+		return dmlSafeTextRect(sw*0.5, hw-sw*0.5, w-ah*0.5-sw*0.5, sw, w, h)
+	case "uturnArrow":
+		maxWAdj := 0.5 * dmlMaxAdj(w, ss)
+		sw := math.Min(w*0.45, ss*dmlAdj(avs, "adj1", 25000, 0, maxWAdj)/100000.0)
+		ah := math.Min(h, ss*dmlAdj(avs, "adj3", 25000, 0, dmlMaxAdj(h, ss))/100000.0)
+		ry := math.Max(0, math.Min(h-ah, w*0.42))
+		return dmlSafeTextRect(0, ry, sw, h-ry, w, h)
+	case "leftUpArrow":
+		a2 := dmlAdj(avs, "adj2", 25000, 0, 50000)
+		a1 := dmlAdj(avs, "adj1", 25000, 0, math.Min(2*a2, 100000))
+		a3 := dmlAdj(avs, "adj3", 25000, 0, math.Max(0, 100000-a2))
+		sw := ss * a1 / 100000.0
+		hw := ss * a2 / 100000.0
+		ah := ss * a3 / 100000.0
+		return dmlSafeTextRect(ah*0.5, h-hw-sw*0.5, w-hw+sw*0.5-ah*0.5, sw, w, h)
+	case "leftRightUpArrow":
+		a2 := dmlAdj(avs, "adj2", 25000, 0, 50000)
+		a1 := dmlAdj(avs, "adj1", 25000, 0, math.Min(2*a2, 100000))
+		maxA3 := math.Min(0.5*dmlMaxAdj(w, ss), math.Max(0, dmlMaxAdj(h, ss)-a2))
+		ah := ss * dmlAdj(avs, "adj3", 25000, 0, maxA3) / 100000.0
+		sw := ss * a1 / 100000.0
+		hw := ss * a2 / 100000.0
+		return dmlSafeTextRect(ah*0.5, h-hw-sw*0.5, w-ah, sw, w, h)
+	case "quadArrow":
+		a2 := dmlAdj(avs, "adj2", 22500, 0, 50000)
+		a1 := dmlAdj(avs, "adj1", 22500, 0, math.Min(2*a2, 100000))
+		ah := ss * dmlAdj(avs, "adj3", 22500, 0, math.Max(0, 50000-a1*0.5)) / 100000.0
+		sw := ss * a1 / 100000.0
+		return dmlSafeTextRect(ah*0.5, 0.5*(h-sw), w-ah, sw, w, h)
+	case "rightArrowCallout":
+		hl := math.Min(w, ss*dmlAdj(avs, "adj3", 25000, 0, dmlMaxAdj(w, ss))/100000.0)
+		bw := math.Min(w-hl, w*dmlAdj(avs, "adj4", 64977, 0, 100000)/100000.0)
+		return dmlSafeTextRect(0, 0, bw, h, w, h)
+	case "leftArrowCallout":
+		hl := math.Min(w, ss*dmlAdj(avs, "adj3", 25000, 0, dmlMaxAdj(w, ss))/100000.0)
+		bx := math.Max(hl, w*(1.0-dmlAdj(avs, "adj4", 64977, 0, 100000)/100000.0))
+		return dmlSafeTextRect(bx, 0, w-bx, h, w, h)
+	case "upArrowCallout":
+		hl := math.Min(h, ss*dmlAdj(avs, "adj3", 25000, 0, dmlMaxAdj(h, ss))/100000.0)
+		by := math.Max(hl, h*(1.0-dmlAdj(avs, "adj4", 64977, 0, 100000)/100000.0))
+		return dmlSafeTextRect(0, by, w, h-by, w, h)
+	case "downArrowCallout":
+		hl := math.Min(h, ss*dmlAdj(avs, "adj3", 25000, 0, dmlMaxAdj(h, ss))/100000.0)
+		bh := math.Min(h-hl, h*dmlAdj(avs, "adj4", 64977, 0, 100000)/100000.0)
+		return dmlSafeTextRect(0, 0, w, bh, w, h)
+	case "leftRightArrowCallout":
+		hl := math.Min(w*0.5, ss*dmlAdj(avs, "adj3", 25000, 0, 0.5*dmlMaxAdj(w, ss))/100000.0)
+		bx := math.Max(hl, w*(0.5-dmlAdj(avs, "adj4", 48123, 0, 100000)/200000.0))
+		return dmlSafeTextRect(bx, 0, w-2*bx, h, w, h)
+	case "upDownArrowCallout":
+		hl := math.Min(h*0.5, ss*dmlAdj(avs, "adj3", 25000, 0, 0.5*dmlMaxAdj(h, ss))/100000.0)
+		by := math.Max(hl, h*(0.5-dmlAdj(avs, "adj4", 48123, 0, 100000)/200000.0))
+		return dmlSafeTextRect(0, by, w, h-2*by, w, h)
+	case "quadArrowCallout":
+		hl := ss * dmlAdj(avs, "adj3", 18515, 0, 40000) / 100000.0
+		box := math.Max(hl, ss*(0.5-dmlAdj(avs, "adj4", 48123, 10000, 90000)/200000.0))
+		bx, by := math.Min(w*0.38, box), math.Min(h*0.38, box)
+		return dmlSafeTextRect(bx, by, w-2*bx, h-2*by, w, h)
+	case "circularArrow", "leftCircularArrow", "leftRightCircularArrow":
+		return gfxgo.RectXYWH(w*0.20, h*0.20, w*0.60, h*0.60)
+	case "curvedRightArrow":
+		return gfxgo.RectXYWH(w*0.10, h*0.50, w*0.72, h*0.42)
+	case "curvedLeftArrow":
+		return gfxgo.RectXYWH(w*0.18, h*0.50, w*0.72, h*0.42)
+	case "curvedDownArrow":
+		return gfxgo.RectXYWH(w*0.08, h*0.10, w*0.42, h*0.72)
+	case "curvedUpArrow":
+		return gfxgo.RectXYWH(w*0.50, h*0.18, w*0.42, h*0.72)
+	case "swooshArrow":
+		return gfxgo.RectXYWH(w*0.18, h*0.18, w*0.64, h*0.44)
+	case "leftBracket":
+		insY := math.Min(h*0.5, ss*dmlAdj(avs, "adj", 8333, 0, 50000)/100000.0) * 0.29289
+		return dmlSafeTextRect(w*0.29289, insY, w*0.70711, h-2*insY, w, h)
+	case "rightBracket":
+		insY := math.Min(h*0.5, ss*dmlAdj(avs, "adj", 8333, 0, 50000)/100000.0) * 0.29289
+		return dmlSafeTextRect(0, insY, w*0.70711, h-2*insY, w, h)
+	case "leftBrace":
+		insY := math.Min(h*0.25, ss*dmlAdj(avs, "adj1", 8333, 0, 25000)/100000.0) * 0.29289
+		return dmlSafeTextRect(w*0.5, insY, w*0.5, h-2*insY, w, h)
+	case "rightBrace":
+		insY := math.Min(h*0.25, ss*dmlAdj(avs, "adj1", 8333, 0, 25000)/100000.0) * 0.29289
+		return dmlSafeTextRect(0, insY, w*0.5, h-2*insY, w, h)
+	case "bracketPair":
+		ins := math.Min(w*0.5, ss*dmlAdj(avs, "adj", 16667, 0, 50000)/100000.0) * 0.29289
+		return dmlSafeTextRect(ins, ins, w-2*ins, h-2*ins, w, h)
+	case "bracePair":
+		r := math.Min(w*0.25, ss*dmlAdj(avs, "adj", 8333, 0, 25000)/100000.0)
+		bw := math.Max(r*2, w*0.12)
+		return dmlSafeTextRect(bw*0.65, r*0.29289, w-bw*1.3, h-2*r*0.29289, w, h)
 	case "ribbon", "ribbon2":
 		bh := h * dmlAdj(avs, "adj1", 50000, 15000, 85000) / 100000.0
 		bw := w * dmlAdj(avs, "adj2", 50000, 20000, 80000) / 100000.0
@@ -3674,29 +4036,59 @@ func presetTextRect(preset string, w, h float64, avs map[string]float64) gfxgo.R
 		if preset == "ribbon2" {
 			y0 = 0
 		}
-		return gfxgo.RectXYWH(0.5*(w-bw), y0, bw, bh)
+		return dmlSafeTextRect(0.5*(w-bw), y0, bw, bh, w, h)
+	case "ellipseRibbon":
+		bw := w * dmlAdj(avs, "adj1", 25000, 10000, 45000) / 100000.0
+		bh := h * dmlAdj(avs, "adj2", 50000, 20000, 75000) / 100000.0
+		arch := h * dmlAdj(avs, "adj3", 12500, 0, 35000) / 100000.0
+		return dmlSafeTextRect(bw, h-bh, w-2*bw, bh-arch, w, h)
+	case "ellipseRibbon2":
+		bw := w * dmlAdj(avs, "adj1", 25000, 10000, 45000) / 100000.0
+		bh := h * dmlAdj(avs, "adj2", 50000, 20000, 75000) / 100000.0
+		arch := h * dmlAdj(avs, "adj3", 12500, 0, 35000) / 100000.0
+		return dmlSafeTextRect(bw, arch, w-2*bw, bh-arch, w, h)
+	case "leftRightRibbon":
+		bh := h * dmlAdj(avs, "adj1", 50000, 15000, 80000) / 100000.0
+		bw := w * dmlAdj(avs, "adj2", 50000, 20000, 80000) / 100000.0
+		return dmlSafeTextRect(0.5*(w-bw), 0.5*(h-bh), bw, bh, w, h)
 	case "verticalScroll":
 		r := math.Min(math.Min(w*0.2, h*0.2), ss*dmlAdj(avs, "adj", 12500, 2000, 25000)/100000.0)
-		return gfxgo.RectXYWH(r*2, r, math.Max(w-r*4, 1), math.Max(h-r*3, 1))
+		return dmlSafeTextRect(r*2, r, w-r*4, h-r*3, w, h)
 	case "horizontalScroll":
 		r := math.Min(math.Min(w*0.2, h*0.2), ss*dmlAdj(avs, "adj", 12500, 2000, 25000)/100000.0)
-		return gfxgo.RectXYWH(r, r*2, math.Max(w-r*3, 1), math.Max(h-r*4, 1))
+		return dmlSafeTextRect(r, r*2, w-r*3, h-r*4, w, h)
+	case "wave":
+		amp := h * dmlAdj(avs, "adj1", 12500, 0, 20000) / 100000.0
+		shift := math.Abs(w * dmlAdj(avs, "adj2", 0, -20000, 20000) / 100000.0)
+		return dmlSafeTextRect(shift, amp*2, w-2*shift, h-amp*4, w, h)
+	case "doubleWave":
+		amp := h * dmlAdj(avs, "adj1", 6250, 0, 12500) / 100000.0
+		shift := math.Abs(w * dmlAdj(avs, "adj2", 0, -20000, 20000) / 100000.0)
+		return dmlSafeTextRect(shift, amp*2, w-2*shift, h-amp*4, w, h)
 	case "cloud", "cloudCallout":
 		return gfxgo.RectXYWH(w*0.16, h*0.22, w*0.68, h*0.54)
 	case "heart":
 		return gfxgo.RectXYWH(w*0.22, h*0.24, w*0.56, h*0.46)
-	case "star4", "star5", "star6", "star7", "star8", "star10", "star12", "star16", "star24", "star32", "irregularSeal1", "irregularSeal2":
-		return gfxgo.RectXYWH(w*0.25, h*0.25, w*0.5, h*0.5)
-	case "flowChartDocument", "flowChartMultidocument":
+	case "flowChartAlternateProcess":
+		ins := ss * 0.16667 * 0.29289
+		return dmlSafeTextRect(ins, ins, w-2*ins, h-2*ins, w, h)
+	case "flowChartTerminator":
+		ins := math.Min(w*0.5, h*0.5) * 0.29289
+		return dmlSafeTextRect(ins, ins, w-2*ins, h-2*ins, w, h)
+	case "flowChartInputOutput", "flowChartPreparation", "flowChartManualOperation":
+		return gfxgo.RectXYWH(w*0.2, 0, w*0.6, h)
+	case "flowChartDocument":
 		return gfxgo.RectXYWH(0, 0, w, h*0.78)
+	case "flowChartMultidocument":
+		return gfxgo.RectXYWH(0, h*0.16, w*0.84, h*0.6552)
 	case "flowChartPredefinedProcess":
 		return gfxgo.RectXYWH(w*0.125, 0, w*0.75, h)
 	case "flowChartInternalStorage":
 		return gfxgo.RectXYWH(w*0.125, h*0.125, w*0.875, h*0.875)
-	case "flowChartManualInput":
+	case "flowChartManualInput", "flowChartPunchedCard":
 		return gfxgo.RectXYWH(0, h*0.2, w, h*0.8)
-	case "flowChartManualOperation":
-		return gfxgo.RectXYWH(w*0.2, 0, w*0.6, h)
+	case "flowChartPunchedTape":
+		return gfxgo.RectXYWH(0, h*0.22, w, h*0.56)
 	case "flowChartOffpageConnector":
 		return gfxgo.RectXYWH(0, 0, w, h*0.8)
 	case "flowChartMagneticDisk":
@@ -3705,6 +4097,27 @@ func presetTextRect(preset string, w, h float64, avs map[string]float64) gfxgo.R
 		return gfxgo.RectXYWH(w*0.16667, 0, w*0.66667, h)
 	case "flowChartDelay":
 		return gfxgo.RectXYWH(0, h*0.14645, w*0.85355, h*0.7071)
+	case "mathPlus":
+		t := math.Min(ss*0.9, ss*dmlAdj(avs, "adj1", 23520, 5000, 90000)/100000.0)
+		return dmlSafeTextRect(w*0.14, 0.5*(h-t), w*0.72, t, w, h)
+	case "mathMinus":
+		t := math.Min(h*0.9, h*dmlAdj(avs, "adj1", 23520, 5000, 90000)/100000.0)
+		return dmlSafeTextRect(w*0.13, 0.5*(h-t), w*0.74, t, w, h)
+	case "mathMultiply":
+		t := math.Min(ss*0.5, ss*dmlAdj(avs, "adj1", 23520, 5000, 50000)/100000.0)
+		d := t * 0.70711
+		return dmlSafeTextRect(w*0.5-d, h*0.5-d, d*2, d*2, w, h)
+	case "mathDivide":
+		t := math.Min(h*0.4, h*dmlAdj(avs, "adj1", 23520, 5000, 40000)/100000.0)
+		return dmlSafeTextRect(w*0.13, 0.5*(h-t), w*0.74, t, w, h)
+	case "mathEqual":
+		t := math.Min(h*0.35, h*dmlAdj(avs, "adj1", 23520, 5000, 35000)/100000.0)
+		gap := h * dmlAdj(avs, "adj2", 11760, 2000, 40000) / 100000.0
+		return dmlSafeTextRect(w*0.13, 0.5*h-gap*0.5-t, w*0.74, 2*t+gap, w, h)
+	case "mathNotEqual":
+		t := math.Min(h*0.35, h*dmlAdj(avs, "adj1", 23520, 5000, 35000)/100000.0)
+		gap := h * dmlAdj(avs, "adj3", 11760, 2000, 40000) / 100000.0
+		return dmlSafeTextRect(w*0.13, 0.5*h-gap*0.5-t, w*0.74, 2*t+gap, w, h)
 	}
 	return gfxgo.RectXYWH(0, 0, w, h)
 }
@@ -3850,10 +4263,10 @@ func initDMLGeomEnv(w, h float64) map[string]float64 {
 	}
 }
 
-// buildCustomGeometryParts 求值<a:custGeom>公式与路径命令并保留各子路径明暗填充与描边控制
+// evalDMLCustomGeomEnv 求值自定义几何全部调整手柄与公式指引并输出变量环境
 // 入参: geom 自定义几何定义, w 图形宽度, h 图形高度
-// 返回: []dmlGeomPathPart 求值生成的子路径片段切片
-func buildCustomGeometryParts(geom dmlCustomGeom, w, h float64) []dmlGeomPathPart {
+// 返回: map[string]float64 求值后的几何变量映射表
+func evalDMLCustomGeomEnv(geom dmlCustomGeom, w, h float64) map[string]float64 {
 	env := initDMLGeomEnv(w, h)
 	for _, g := range geom.AvLst {
 		if g.Name != "" {
@@ -3865,6 +4278,14 @@ func buildCustomGeometryParts(geom dmlCustomGeom, w, h float64) []dmlGeomPathPar
 			env[g.Name] = evalDMLGeomFormula(g.Formula, env)
 		}
 	}
+	return env
+}
+
+// buildCustomGeometryParts 求值<a:custGeom>公式与路径命令并保留各子路径明暗填充与描边控制
+// 入参: geom 自定义几何定义, w 图形宽度, h 图形高度
+// 返回: []dmlGeomPathPart 求值生成的子路径片段切片
+func buildCustomGeometryParts(geom dmlCustomGeom, w, h float64) []dmlGeomPathPart {
+	env := evalDMLCustomGeomEnv(geom, w, h)
 	const angScale = math.Pi / 10800000.0
 	parts := make([]dmlGeomPathPart, 0, len(geom.Paths))
 	for _, gp := range geom.Paths {
@@ -5002,6 +5423,36 @@ func normalizeVectorOps(ops []dmlVectorOp, bounds gfxgo.Rect, targetW, targetH f
 		}
 	}
 	return ops
+}
+
+// textRect 按ECMA-376<a:rect>与指南公式求值自定义几何的局部文本排版矩形
+// 入参: w 图形宽度, h 图形高度
+// 返回: gfxgo.Rect 求值后的局部文本矩形, bool 是否定义了有效文本矩形
+func (g *dmlCustomGeom) textRect(w, h float64) (gfxgo.Rect, bool) {
+	if g == nil || !g.TextRect.Has || w <= 0 || h <= 0 {
+		return gfxgo.Rect{}, false
+	}
+	env := evalDMLCustomGeomEnv(*g, w, h)
+	l := 0.0
+	if g.TextRect.L != "" {
+		l = evalDMLGeomArg(g.TextRect.L, env)
+	}
+	t := 0.0
+	if g.TextRect.T != "" {
+		t = evalDMLGeomArg(g.TextRect.T, env)
+	}
+	r := w
+	if g.TextRect.R != "" {
+		r = evalDMLGeomArg(g.TextRect.R, env)
+	}
+	b := h
+	if g.TextRect.B != "" {
+		b = evalDMLGeomArg(g.TextRect.B, env)
+	}
+	if r <= l || b <= t {
+		return gfxgo.Rect{}, false
+	}
+	return gfxgo.Rect{Min: gfxgo.Pt(l, t), Max: gfxgo.Pt(r, b)}, true
 }
 
 // mapPoint 将EMF逻辑坐标经世界矩阵与窗口视口映射为设备坐标

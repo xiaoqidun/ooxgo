@@ -32,6 +32,9 @@ var nameReplacer = strings.NewReplacer(" ", "", "-", "", "_", "", ",", "", "(", 
 // indexedPathCache 缓存已按需解析的单个本地字体文件元数据，避免重复打开文件
 var indexedPathCache sync.Map
 
+// fileCmapCache 仅用于缓存系统字体路径的轻量cmap子表列表以加速全量缺字回退扫描
+var fileCmapCache sync.Map
+
 // getSystemEntries 按需惰性构建全局只读系统字体元数据索引
 var getSystemEntries = sync.OnceValue(func() []candidateEntry {
 	if !CanLoadSystemFonts() {
@@ -52,6 +55,17 @@ var getSystemEntries = sync.OnceValue(func() []candidateEntry {
 	return entries
 })
 
+// styleSuffixList 保存按从长到短排列的字体样式与字重后缀列表
+var styleSuffixList = []string{
+	"semibolditalic", "demibolditalic", "extrabolditalic", "ultrabolditalic",
+	"semilightitalic", "extralightitalic", "ultralightitalic",
+	"boldoblique", "bolditalic", "mediumitalic", "lightitalic", "blackitalic", "heavyitalic", "thinitalic",
+	"semibold", "demibold", "extrabold", "ultrabold", "semilight", "demilight", "extralight", "ultralight",
+	"regular", "normal", "roman", "medium", "book", "light", "heavy", "black", "ultra", "thin", "hairline",
+	"bold", "demi", "italic", "oblique", "slanted",
+	"psmt", "mt", "std", "pro", "lt",
+}
+
 // builtinRules 保存常见西文、Office与中文公文字体跨平台规范化映射规则
 var builtinRules = []matchRule{
 	{
@@ -65,9 +79,9 @@ var builtinRules = []matchRule{
 		files: []string{"times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf", "liberationserif*", "nimbusroman*", "dejavuserif*"},
 	},
 	{
-		keys:  []string{"courier", "couriernew", "couriernewps"},
-		names: []string{"couriernew", "courier", "liberationmono", "nimbusmonops", "dejavusansmono", "consolas"},
-		files: []string{"cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf", "liberationmono*", "dejavusansmono*"},
+		keys:  []string{"courier", "couriernew", "couriernewps", "aptosmono"},
+		names: []string{"couriernew", "courier", "consolas", "aptosmono", "liberationmono", "nimbusmonops", "dejavusansmono"},
+		files: []string{"cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf", "consola*", "liberationmono*", "dejavusansmono*"},
 	},
 	{
 		keys:  []string{"symbol"},
@@ -80,34 +94,64 @@ var builtinRules = []matchRule{
 		files: []string{"seguisym.ttf", "wingding.ttf", "d050000l*"},
 	},
 	{
-		keys:  []string{"simsun", "nsimsun", "宋体", "新宋体", "stsong", "stsonglight", "adobesongstd", "songti", "fzss", "方正书宋", "书宋", "song"},
-		names: []string{"simsun", "nsimsun", "宋体", "新宋体", "stsong", "songtisc", "notoserifcjksc", "sourcehanserifsc", "arplumingcn"},
-		files: []string{"simsun.ttc", "simsun.ttf", "stsong.ttf", "notoserifcjk*"},
+		keys:  []string{"simsun", "nsimsun", "宋体", "新宋体", "stsong", "华文宋体", "stsonglight", "stzhongsong", "华文中宋", "adobesongstd", "songti", "fzss", "方正书宋", "书宋", "song"},
+		names: []string{"simsun", "nsimsun", "宋体", "新宋体", "stsong", "华文宋体", "stzhongsong", "华文中宋", "songtisc", "notoserifcjksc", "sourcehanserifsc", "arplumingcn"},
+		files: []string{"simsun.ttc", "simsun.ttf", "stsong.ttf", "stzongs.ttf", "notoserifcjk*"},
 	},
 	{
-		keys:  []string{"simhei", "黑体", "stheiti", "heiti", "adobeheitistd", "fzht", "方正黑体"},
-		names: []string{"simhei", "黑体", "stheiti", "heitisc", "microsoftyahei", "pingfangsc", "notosanscjksc", "wenquanyizenhei"},
+		keys:  []string{"simhei", "黑体", "stheiti", "华文黑体", "heiti", "adobeheitistd", "fzht", "方正黑体"},
+		names: []string{"simhei", "黑体", "stheiti", "华文黑体", "heitisc", "microsoftyahei", "pingfangsc", "notosanscjksc", "wenquanyizenhei"},
 		files: []string{"simhei.ttf", "stxihei.ttf", "msyh.ttc", "notosanscjk*"},
 	},
 	{
-		keys:  []string{"kaiti", "simkai", "楷体", "stkaiti", "adobekaitistd", "fzkt", "方正楷体"},
-		names: []string{"kaiti", "simkai", "楷体", "stkaiti", "kaitisc", "arplukaicn"},
+		keys:  []string{"kaiti", "simkai", "楷体", "楷体gb2312", "kaitigb2312", "stkaiti", "华文楷体", "adobekaitistd", "fzkt", "方正楷体"},
+		names: []string{"kaiti", "simkai", "楷体", "楷体gb2312", "kaitigb2312", "stkaiti", "华文楷体", "kaitisc", "arplukaicn"},
 		files: []string{"simkai.ttf", "kaiti.ttf", "stkaiti.ttf"},
 	},
 	{
-		keys:  []string{"fangsong", "simfang", "仿宋", "stfangsong", "adobefangsongstd", "fzfs", "方正仿宋"},
-		names: []string{"fangsong", "simfang", "仿宋", "stfangsong", "fangsonggb2312"},
+		keys:  []string{"fangsong", "simfang", "仿宋", "仿宋gb2312", "fangsonggb2312", "stfangsong", "华文仿宋", "adobefangsongstd", "fzfs", "方正仿宋"},
+		names: []string{"fangsong", "simfang", "仿宋", "仿宋gb2312", "fangsonggb2312", "stfangsong", "华文仿宋"},
 		files: []string{"simfang.ttf", "fangsong.ttf", "stfangso.ttf"},
 	},
 	{
-		keys:  []string{"microsoftyahei", "微软雅黑", "yahei", "msyh"},
-		names: []string{"microsoftyahei", "微软雅黑", "pingfangsc", "notosanscjksc", "simhei"},
-		files: []string{"msyh.ttc", "msyhbd.ttc", "msyh.ttf"},
+		keys:  []string{"microsoftyahei", "microsoftyaheiui", "微软雅黑", "yahei", "msyh"},
+		names: []string{"microsoftyahei", "microsoftyaheiui", "微软雅黑", "pingfangsc", "notosanscjksc", "simhei"},
+		files: []string{"msyh.ttc", "msyhbd.ttc", "msyhl.ttc", "msyh.ttf"},
 	},
 	{
-		keys:  []string{"小标宋", "方正小标宋", "xiaobiaosong", "fzxiaobiaosong", "fzxbs"},
+		keys:  []string{"思源黑体", "sourcehansanssc", "sourcehansanscn", "notosanscjksc"},
+		names: []string{"思源黑体", "sourcehansanssc", "sourcehansanscn", "notosanscjksc", "microsoftyahei", "微软雅黑", "simhei"},
+		files: []string{"sourcehansans*", "notosanscjk*", "msyh.ttc", "simhei.ttf"},
+	},
+	{
+		keys:  []string{"思源宋体", "sourcehanserifsc", "sourcehanserifcn", "notoserifcjksc"},
+		names: []string{"思源宋体", "sourcehanserifsc", "sourcehanserifcn", "notoserifcjksc", "simsun", "宋体", "stsong"},
+		files: []string{"sourcehanserif*", "notoserifcjk*", "simsun.ttc", "stsong.ttf"},
+	},
+	{
+		keys:  []string{"小标宋", "方正小标宋", "方正小标宋简体", "方正小标宋gbk", "xiaobiaosong", "fzxiaobiaosong", "fzxiaobiaosongb05s", "fzxbs"},
 		names: []string{"fzxiaobiaosongb05s", "fzxiaobiaosongb05", "方正小标宋简体", "小标宋体", "simsun", "stsong"},
 		files: []string{"fzxbsjw.ttf", "fzxbs*", "simsun.ttc"},
+	},
+	{
+		keys:  []string{"隶书", "lisu", "华文隶书", "stliti"},
+		names: []string{"lisu", "隶书", "stliti", "华文隶书", "simkai", "simsun"},
+		files: []string{"simli.ttf", "stliti.ttf", "simkai.ttf"},
+	},
+	{
+		keys:  []string{"幼圆", "youyuan", "styuanti"},
+		names: []string{"youyuan", "幼圆", "styuanti", "microsoftyahei", "simhei"},
+		files: []string{"simyou.ttf", "msyh.ttc", "simhei.ttf"},
+	},
+	{
+		keys:  []string{"微軟正黑體", "微软正黑体", "microsoftjhenghei", "microsoftjhengheiui"},
+		names: []string{"microsoftjhenghei", "microsoftjhengheiui", "微軟正黑體", "pingfangtc", "notosanscjktc", "microsoftyahei"},
+		files: []string{"msjh.ttc", "msjhbd.ttc", "msjhl.ttc", "msyh.ttc"},
+	},
+	{
+		keys:  []string{"msung", "msunglight", "mingliu", "pmingliu", "细明体", "新细明体", "細明體", "新細明體"},
+		names: []string{"pmingliu", "mingliu", "新細明體", "細明體", "simsun", "notoserifcjktc"},
+		files: []string{"mingliu.ttc", "simsun.ttc"},
 	},
 	{
 		keys:  []string{"dengxian", "等线"},
@@ -115,24 +159,19 @@ var builtinRules = []matchRule{
 		files: []string{"deng.ttf", "dengb.ttf", "dengl.ttf"},
 	},
 	{
-		keys:  []string{"calibri", "aptos"},
-		names: []string{"calibri", "aptos", "carlito", "arial", "liberationsans"},
-		files: []string{"calibri.ttf", "calibrib.ttf", "carlito*"},
+		keys:  []string{"calibri", "aptos", "aptosdisplay", "aptosnarrow"},
+		names: []string{"aptos", "aptosdisplay", "aptosnarrow", "calibri", "carlito", "arial", "liberationsans"},
+		files: []string{"calibri.ttf", "calibrib.ttf", "calibril.ttf", "calibrii.ttf", "calibriz.ttf", "carlito*"},
 	},
 	{
-		keys:  []string{"cambria"},
-		names: []string{"cambria", "caladea", "timesnewroman", "liberationserif"},
-		files: []string{"cambria.ttc", "cambriab.ttf", "caladea*"},
-	},
-	{
-		keys:  []string{"msung", "msunglight", "mingliu", "pmingliu", "细明体", "新细明体"},
-		names: []string{"mingliu", "pmingliu", "simsun", "notoserifcjktc"},
-		files: []string{"mingliu.ttc", "simsun.ttc"},
+		keys:  []string{"cambria", "aptosserif"},
+		names: []string{"cambria", "aptosserif", "caladea", "timesnewroman", "liberationserif"},
+		files: []string{"cambria.ttc", "cambriab.ttf", "cambriai.ttf", "cambriaz.ttf", "caladea*"},
 	},
 	{
 		keys:  []string{"segoeui", "roboto", "opensans", "lato", "inter", "notosans", "tahoma", "verdana", "trebuchetms"},
 		names: []string{"segoeui", "calibri", "arial", "liberationsans", "dejavusans", "notosans"},
-		files: []string{"segoeui.ttf", "segoeuib.ttf", "calibri.ttf", "arial.ttf", "liberationsans*", "dejavusans*"},
+		files: []string{"segoeui.ttf", "segoeuib.ttf", "segoeuil.ttf", "segoeuisl.ttf", "seguisb.ttf", "seguibl.ttf", "segoeuii.ttf", "calibri.ttf", "arial.ttf", "liberationsans*", "dejavusans*"},
 	},
 	{
 		keys:  []string{"georgia", "garamond", "palatino", "bookantiqua", "notoserif"},
@@ -166,7 +205,7 @@ var builtinRules = []matchRule{
 	},
 }
 
-// 按脚本与字形风格划分的系统字体回退池
+// 按脚本与字形风格划分的系统字体回退池及大覆盖系统回退表
 var (
 	sansLatinFallbackPool  = []string{"Calibri", "Arial", "Segoe UI", "Helvetica", "Liberation Sans", "DejaVu Sans", "Noto Sans"}
 	serifLatinFallbackPool = []string{"Times New Roman", "Cambria", "Georgia", "Liberation Serif", "DejaVu Serif", "Noto Serif"}
@@ -177,6 +216,11 @@ var (
 	hebrewFallbackPool     = []string{"Segoe UI", "Arial", "David", "Tahoma", "Times New Roman", "Noto Sans Hebrew", "DejaVu Sans"}
 	thaiFallbackPool       = []string{"Leelawadee UI", "Tahoma", "Cordia New", "Angsana New", "Noto Sans Thai", "Thonburi", "DejaVu Sans"}
 	devanagariFallbackPool = []string{"Nirmala UI", "Mangal", "Kokila", "Noto Sans Devanagari", "Kohinoor Devanagari", "DejaVu Sans"}
+	broadCoveragePool      = []string{
+		"Segoe UI Symbol", "Cambria Math", "Arial Unicode MS", "Segoe UI", "Microsoft YaHei",
+		"SimSun", "SimSun-ExtB", "Nirmala UI", "Leelawadee UI", "Malgun Gothic", "Yu Gothic",
+		"DejaVu Sans", "Noto Sans", "Noto Sans Symbols", "Segoe UI Emoji",
+	}
 )
 
 // systemFontRef 保存由系统注册表构建的轻量字体路径索引，不提前打开字体文件
@@ -187,9 +231,10 @@ type systemFontRef struct {
 	baseNames []string
 }
 
-// Query 描述字体查找条件
+// Query 描述字体查找条件，Weight为0时按Bold推断(700/400)
 type Query struct {
 	Name   string
+	Weight int
 	Bold   bool
 	Italic bool
 }
@@ -224,17 +269,47 @@ type matchRule struct {
 	files []string
 }
 
+// matchSpec 缓存单次字体查询的规范化名称与别名展开结果
+type matchSpec struct {
+	q          Query
+	norm       string
+	baseNorm   string
+	aliases    map[string]bool
+	aliasFiles []string
+}
+
+// entryCmap 保存单个字体面的轻量cmap子表以便零解析快速探测码点覆盖
+type entryCmap struct {
+	faceIndex int
+	cmap      []byte
+	symbolic  bool
+}
+
+// glyphFallbackKey 标识已索引字形覆盖扫描的缓存键
+type glyphFallbackKey struct {
+	r      rune
+	weight int
+	italic bool
+}
+
+// glyphFallbackResult 保存已索引字形覆盖扫描的命中结果（支持负缓存）
+type glyphFallbackResult struct {
+	face *Face
+	gid  uint16
+}
+
 // Resolver 提供并发安全的外部目录、fs.FS、回调与系统字体三级查找及缓存
 type Resolver struct {
-	opts       Options
-	extOnce    sync.Once
-	extEntries []candidateEntry
-	mu         sync.RWMutex
-	faceCache  map[string]*Face
-	queryCache map[Query]*Face
-	scriptFB   map[string]*Face
-	fallback   *Face
-	fbChecked  bool
+	opts         Options
+	extOnce      sync.Once
+	extEntries   []candidateEntry
+	mu           sync.RWMutex
+	faceCache    map[string]*Face
+	queryCache   map[Query]*Face
+	scriptFB     map[string]*Face
+	glyphFBCache map[glyphFallbackKey]glyphFallbackResult
+	fallback     *Face
+	fbChecked    bool
 }
 
 // NewResolver 构造字体解析器
@@ -242,10 +317,11 @@ type Resolver struct {
 // 返回: *Resolver 并发安全的字体解析器实例
 func NewResolver(opts Options) *Resolver {
 	return &Resolver{
-		opts:       opts,
-		faceCache:  make(map[string]*Face),
-		queryCache: make(map[Query]*Face),
-		scriptFB:   make(map[string]*Face),
+		opts:         opts,
+		faceCache:    make(map[string]*Face),
+		queryCache:   make(map[Query]*Face),
+		scriptFB:     make(map[string]*Face),
+		glyphFBCache: make(map[glyphFallbackKey]glyphFallbackResult),
 	}
 }
 
@@ -268,21 +344,92 @@ func StripSubsetPrefix(name string) string {
 	return name
 }
 
-// ParseStyleFromName 从字体名中推断粗体与斜体标志
-// 入参: name 字体名称
-// 返回: bool 是否为粗体, bool 是否为斜体
-func ParseStyleFromName(name string) (bold, italic bool) {
-	lower := strings.ToLower(StripSubsetPrefix(name))
-	if strings.Contains(lower, "bold") || strings.Contains(lower, "black") || strings.Contains(lower, "heavy") || strings.Contains(lower, "semibold") || strings.Contains(lower, "demibold") {
-		bold = true
+// EffectiveWeight 将显式字重与Bold标志归约为100..900范围的有效字重
+// 入参: weight 显式字重（0表示按bold推断）, bold 是否粗体
+// 返回: int 100..900范围内的有效字重值
+func EffectiveWeight(weight int, bold bool) int {
+	if weight > 0 {
+		if weight < 100 {
+			return 100
+		}
+		if weight > 900 {
+			return 900
+		}
+		return weight
 	}
-	if strings.Contains(lower, "italic") || strings.Contains(lower, "oblique") || strings.Contains(lower, "slanted") {
-		italic = true
+	if bold {
+		return 700
 	}
-	return bold, italic
+	return 400
 }
 
-// indexFilePathCached 返回缓存的单个字体文件元数据列表，首次访问时按需解析
+// ParseStyleFromName 从字体名称或子样式中精确提取100..900字重、粗体与斜体标志
+// 入参: name 字体名称或子样式名称
+// 返回: int 提取到的字重值（未含显式字重词时返回0）, bool 是否为粗体, bool 是否为斜体
+func ParseStyleFromName(name string) (weight int, bold, italic bool) {
+	lower := strings.ToLower(StripSubsetPrefix(strings.TrimSpace(name)))
+	compact := nameReplacer.Replace(lower)
+	switch {
+	case strings.Contains(compact, "extralight") || strings.Contains(compact, "ultralight") || strings.Contains(compact, "极细"):
+		weight = 200
+	case strings.Contains(compact, "semilight") || strings.Contains(compact, "demilight"):
+		weight = 350
+	case strings.Contains(compact, "hairline") || strings.Contains(compact, "thin") || strings.Contains(compact, "纤细"):
+		weight = 100
+	case strings.Contains(compact, "light") || strings.Contains(compact, "细体"):
+		weight = 300
+	case strings.Contains(compact, "extrabold") || strings.Contains(compact, "ultrabold") || strings.Contains(compact, "特粗"):
+		weight = 800
+	case strings.Contains(compact, "semibold") || strings.Contains(compact, "demibold") || strings.Contains(compact, "半粗"):
+		weight = 600
+	case strings.Contains(compact, "black") || strings.Contains(compact, "heavy") || strings.Contains(compact, "特黑") || strings.Contains(compact, "粗黑"):
+		weight = 900
+	case strings.Contains(compact, "bold") || strings.Contains(compact, "粗体"):
+		weight = 700
+	case strings.Contains(compact, "medium") || strings.Contains(compact, "中黑") || strings.Contains(compact, "中等"):
+		weight = 500
+	case strings.Contains(compact, "regular") || strings.Contains(compact, "normal") || strings.Contains(compact, "roman") || strings.Contains(compact, "book") || strings.Contains(compact, "常规"):
+		weight = 400
+	}
+	if weight >= 600 {
+		bold = true
+	}
+	if strings.Contains(compact, "italic") || strings.Contains(compact, "oblique") || strings.Contains(compact, "slanted") || strings.Contains(compact, "斜体") {
+		italic = true
+	}
+	return weight, bold, italic
+}
+
+// resolveQueryStyle 规范化查询中的字体名、显式字重、粗体与斜体标志
+// 入参: q 原始字体查询条件
+// 返回: Query 补齐有效字重与样式后的查询条件
+func resolveQueryStyle(q Query) Query {
+	q.Name = StripSubsetPrefix(strings.TrimSpace(q.Name))
+	inferredW, inferredB, inferredI := ParseStyleFromName(q.Name)
+	q.Italic = q.Italic || inferredI
+	if q.Weight > 0 {
+		q.Weight = EffectiveWeight(q.Weight, q.Bold)
+		q.Bold = q.Weight >= 600
+		return q
+	}
+	if q.Bold {
+		if inferredW > 700 {
+			q.Weight = inferredW
+		} else {
+			q.Weight = 700
+		}
+		return q
+	}
+	if inferredW > 0 {
+		q.Weight = inferredW
+		q.Bold = inferredB
+		return q
+	}
+	q.Weight = 400
+	return q
+}
+
+// indexFilePathCached 返回缓存的单个字体文件元数据列表，首次访问时按需解析，IO失败不写入负缓存
 // 入参: p 本地字体文件路径
 // 返回: []candidateEntry 字体文件内全部字体面候选条目列表
 func indexFilePathCached(p string) []candidateEntry {
@@ -290,40 +437,144 @@ func indexFilePathCached(p string) []candidateEntry {
 		return cached.([]candidateEntry)
 	}
 	entries := indexFilePath(p)
+	if len(entries) == 0 {
+		return nil
+	}
 	actual, _ := indexedPathCache.LoadOrStore(p, entries)
 	return actual.([]candidateEntry)
 }
 
-// resolveSystemOnDemand 在支持注册表索引的平台上按需定位并仅打开命中的少量字体文件
-// 入参: q 字体查询条件
-// 返回: candidateEntry 最佳匹配字体候选条目, bool 是否匹配成功
-func resolveSystemOnDemand(q Query) (candidateEntry, bool) {
-	refs := getSystemFontRefs()
-	if len(refs) == 0 || q.Name == "" {
-		return candidateEntry{}, false
+// readFileCmapsCached 返回缓存的系统字体路径轻量cmap子表列表，IO失败不写入负缓存
+// 入参: p 系统字体文件路径
+// 返回: []entryCmap 字体文件内各字体面的轻量cmap列表
+func readFileCmapsCached(p string) []entryCmap {
+	if cached, ok := fileCmapCache.Load(p); ok {
+		return cached.([]entryCmap)
 	}
+	f, err := os.Open(p)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.Size() < 12 {
+		return nil
+	}
+	cmaps := readFaceCmapsFromReaderAt(f, fi.Size())
+	actual, _ := fileCmapCache.LoadOrStore(p, cmaps)
+	return actual.([]entryCmap)
+}
+
+// readFaceCmapsFromReaderAt 仅读取SFNT/TTC各字体面的cmap表切片以便轻量探测字符覆盖
+// 入参: ra 字体文件随机读取器, size 文件字节总长度
+// 返回: []entryCmap 各字体面对应的最佳cmap子表列表
+func readFaceCmapsFromReaderAt(ra io.ReaderAt, size int64) []entryCmap {
+	var hdr [12]byte
+	if _, err := ra.ReadAt(hdr[:], 0); err != nil {
+		return nil
+	}
+	var offsets []int64
+	switch string(hdr[:4]) {
+	case "\x00\x01\x00\x00", "OTTO", "true":
+		offsets = []int64{0}
+	case "ttcf":
+		count := int(binary.BigEndian.Uint32(hdr[8:12]))
+		if count <= 0 || count > 256 || int64(12+count*4) > size {
+			return nil
+		}
+		buf := make([]byte, count*4)
+		if _, err := ra.ReadAt(buf, 12); err != nil {
+			return nil
+		}
+		offsets = make([]int64, count)
+		for i := 0; i < count; i++ {
+			offsets[i] = int64(binary.BigEndian.Uint32(buf[i*4:]))
+		}
+	default:
+		return nil
+	}
+	out := make([]entryCmap, 0, len(offsets))
+	for idx, off := range offsets {
+		if off < 0 || off+12 > size {
+			continue
+		}
+		var sfHdr [12]byte
+		if _, err := ra.ReadAt(sfHdr[:], off); err != nil {
+			continue
+		}
+		numTables := int(binary.BigEndian.Uint16(sfHdr[4:6]))
+		if numTables <= 0 || numTables > 512 || off+12+int64(numTables*16) > size {
+			continue
+		}
+		dir := make([]byte, numTables*16)
+		if _, err := ra.ReadAt(dir, off+12); err != nil {
+			continue
+		}
+		for i := 0; i < numTables; i++ {
+			rec := i * 16
+			if string(dir[rec:rec+4]) != "cmap" {
+				continue
+			}
+			tOff := int64(binary.BigEndian.Uint32(dir[rec+8:]))
+			tLen := int64(binary.BigEndian.Uint32(dir[rec+12:]))
+			if tOff < 0 || tLen < 4 || tLen > 4<<20 || tOff+tLen > size {
+				break
+			}
+			buf := make([]byte, tLen)
+			if _, err := ra.ReadAt(buf, tOff); err == nil {
+				if sub, sym := selectCmapSubtable(buf); len(sub) >= 4 {
+					out = append(out, entryCmap{faceIndex: idx, cmap: sub, symbolic: sym})
+				}
+			}
+			break
+		}
+	}
+	return out
+}
+
+// prepareMatchSpec 预计算单次字体匹配所需的规范化名称、基础族名与别名展开结果
+// 入参: q 已规范化样式的字体查询条件
+// 返回: matchSpec 预计算完成的匹配规格
+func prepareMatchSpec(q Query) matchSpec {
 	norm := normalizeFontName(q.Name)
 	baseNorm := stripStyleSuffixes(norm)
 	aliases, aliasFiles := expandAliases(norm, baseNorm)
+	return matchSpec{
+		q:          q,
+		norm:       norm,
+		baseNorm:   baseNorm,
+		aliases:    aliases,
+		aliasFiles: aliasFiles,
+	}
+}
+
+// resolveSystemOnDemand 在支持注册表索引的平台上按需定位并仅打开命中的少量字体文件
+// 入参: spec 预计算完成的字体匹配规格
+// 返回: candidateEntry 最佳匹配字体候选条目, bool 是否匹配成功
+func resolveSystemOnDemand(spec *matchSpec) (candidateEntry, bool) {
+	refs := getSystemFontRefs()
+	if len(refs) == 0 || spec.q.Name == "" {
+		return candidateEntry{}, false
+	}
 	var matched []candidateEntry
 	for _, ref := range refs {
 		hit := false
 		for _, n := range ref.normNames {
-			if n == norm || n == baseNorm || aliases[n] {
+			if n == spec.norm || n == spec.baseNorm || spec.aliases[n] {
 				hit = true
 				break
 			}
 		}
 		if !hit {
 			for _, bn := range ref.baseNames {
-				if (bn == baseNorm && baseNorm != "") || aliases[bn] {
+				if (bn == spec.baseNorm && spec.baseNorm != "") || spec.aliases[bn] {
 					hit = true
 					break
 				}
 			}
 		}
-		if !hit && len(aliasFiles) > 0 {
-			for _, f := range aliasFiles {
+		if !hit && len(spec.aliasFiles) > 0 {
+			for _, f := range spec.aliasFiles {
 				if ref.baseLower == f || (strings.HasSuffix(f, "*") && strings.HasPrefix(ref.baseLower, strings.TrimSuffix(f, "*"))) {
 					hit = true
 					break
@@ -337,7 +588,7 @@ func resolveSystemOnDemand(q Query) (candidateEntry, bool) {
 	if len(matched) == 0 {
 		return candidateEntry{}, false
 	}
-	return matchBestCandidate(matched, q)
+	return matchBestCandidate(matched, spec)
 }
 
 // systemFontDirs 返回当前操作系统的标准系统字体目录列表
@@ -402,7 +653,7 @@ func indexFilePath(p string) []candidateEntry {
 	}
 	faces, err := readFacesFromReaderAt(f, fi.Size())
 	if err != nil || len(faces) == 0 {
-		return []candidateEntry{makeCandidate(p, nil, FaceInfo{Index: 0, Family: strings.TrimSuffix(filepath.Base(p), filepath.Ext(p))})}
+		return []candidateEntry{makeCandidate(p, nil, FaceInfo{Index: 0, Family: strings.TrimSuffix(filepath.Base(p), filepath.Ext(p)), Weight: 400})}
 	}
 	out := make([]candidateEntry, 0, len(faces))
 	for _, info := range faces {
@@ -439,7 +690,7 @@ func indexFSFile(fsys fs.FS, fsIndex int, p string) []candidateEntry {
 	}
 	faces, err := ReadFaces(data)
 	if err != nil || len(faces) == 0 {
-		c := makeCandidate(p, fsys, FaceInfo{Index: 0, Family: strings.TrimSuffix(filepath.Base(p), filepath.Ext(p))})
+		c := makeCandidate(p, fsys, FaceInfo{Index: 0, Family: strings.TrimSuffix(filepath.Base(p), filepath.Ext(p)), Weight: 400})
 		c.fsIndex = fsIndex
 		return []candidateEntry{c}
 	}
@@ -541,6 +792,10 @@ func makeCandidate(p string, fsys fs.FS, info FaceInfo) candidateEntry {
 	}
 	add(info.FullName)
 	add(info.Family)
+	add(info.TypographicFamily)
+	if info.TypographicFamily != "" && info.TypographicStyle != "" {
+		add(info.TypographicFamily + " " + info.TypographicStyle)
+	}
 	add(info.PostScriptName)
 	for _, n := range info.Names {
 		add(n)
@@ -564,59 +819,83 @@ func normalizeFontName(name string) string {
 	return strings.ToLower(nameReplacer.Replace(strings.TrimSpace(name)))
 }
 
-// stripStyleSuffixes 剥离常见粗斜体后缀以便按族名匹配
+// stripStyleSuffixes 循环剥离全部复合字重与斜体后缀以便按基础族名匹配
 // 入参: norm 规范化后的字体名称
 // 返回: string 去除样式后缀后的基础族名
 func stripStyleSuffixes(norm string) string {
-	for _, suf := range []string{"bolditalic", "boldoblique", "semibolditalic", "regular", "normal", "roman", "medium", "book", "light", "semibold", "demibold", "extrabold", "bold", "italic", "oblique", "mt", "psmt", "std", "pro", "lt"} {
-		if strings.HasSuffix(norm, suf) && len(norm) > len(suf)+1 {
-			norm = strings.TrimSuffix(norm, suf)
+	for {
+		changed := false
+		for _, suf := range styleSuffixList {
+			if strings.HasSuffix(norm, suf) && len(norm) > len(suf)+1 {
+				norm = strings.TrimSuffix(norm, suf)
+				changed = true
+				break
+			}
+		}
+		if !changed {
+			break
 		}
 	}
 	return norm
 }
 
-// matchBestCandidate 按精确名称、规则别名与样式得分从候选中挑选最佳字体面
-// 入参: entries 候选字体条目列表, q 字体查询条件
+// absDiffInt 返回两个整数的绝对差值
+// 入参: a 整数a, b 整数b
+// 返回: int 绝对差值
+func absDiffInt(a, b int) int {
+	if a > b {
+		return a - b
+	}
+	return b - a
+}
+
+// styleMatchScore 按字重距离与斜体一致性计算样式匹配附加得分（最高40分）
+// 入参: candWeight 候选字重, candItalic 候选是否斜体, reqWeight 目标字重, reqItalic 目标是否斜体
+// 返回: int 样式匹配得分
+func styleMatchScore(candWeight int, candItalic bool, reqWeight int, reqItalic bool) int {
+	sc := -absDiffInt(candWeight, reqWeight) / 5
+	if candItalic == reqItalic {
+		sc += 40
+	}
+	return sc
+}
+
+// matchBestCandidate 按精确名称、规则别名与100..900字重距离和斜体得分从候选中挑选最佳字体面
+// 入参: entries 候选字体条目列表, spec 预计算完成的字体匹配规格
 // 返回: candidateEntry 得分最高的字体候选条目, bool 是否命中有效候选
-func matchBestCandidate(entries []candidateEntry, q Query) (candidateEntry, bool) {
-	if len(entries) == 0 || q.Name == "" {
+func matchBestCandidate(entries []candidateEntry, spec *matchSpec) (candidateEntry, bool) {
+	if len(entries) == 0 || spec.q.Name == "" {
 		return candidateEntry{}, false
 	}
-	norm := normalizeFontName(q.Name)
-	baseNorm := stripStyleSuffixes(norm)
-	aliases, aliasFiles := expandAliases(norm, baseNorm)
-	type scored struct {
-		entry candidateEntry
-		score int
-	}
-	var best scored
+	bestScore := -1 << 30
+	found := false
+	var best candidateEntry
 	for _, e := range entries {
 		sc := 0
 		for _, n := range e.normNames {
-			if n == norm {
-				sc = 100
+			if n == spec.norm {
+				sc = 1000
 				break
 			}
-			if n == baseNorm {
-				sc = max(sc, 90)
-			} else if aliases[n] {
-				sc = max(sc, 80)
+			if n == spec.baseNorm && spec.baseNorm != "" {
+				sc = max(sc, 980)
+			} else if spec.aliases[n] {
+				sc = max(sc, 800)
 			}
 		}
-		if sc < 75 {
+		if sc < 960 {
 			for _, bn := range e.baseNames {
-				if bn == baseNorm && baseNorm != "" {
-					sc = max(sc, 75)
-				} else if aliases[bn] {
-					sc = max(sc, 70)
+				if bn == spec.baseNorm && spec.baseNorm != "" {
+					sc = max(sc, 960)
+				} else if spec.aliases[bn] {
+					sc = max(sc, 760)
 				}
 			}
 		}
-		if sc == 0 && len(aliasFiles) > 0 {
-			for _, f := range aliasFiles {
+		if sc == 0 && len(spec.aliasFiles) > 0 {
+			for _, f := range spec.aliasFiles {
 				if e.baseLower == f || (strings.HasSuffix(f, "*") && strings.HasPrefix(e.baseLower, strings.TrimSuffix(f, "*"))) {
-					sc = 65
+					sc = 700
 					break
 				}
 			}
@@ -624,20 +903,15 @@ func matchBestCandidate(entries []candidateEntry, q Query) (candidateEntry, bool
 		if sc == 0 {
 			continue
 		}
-		if e.info.Bold == q.Bold {
-			sc += 8
-		}
-		if e.info.Italic == q.Italic {
-			sc += 6
-		}
-		if sc > best.score {
-			best = scored{entry: e, score: sc}
+		candW := EffectiveWeight(e.info.Weight, e.info.Bold)
+		total := sc + styleMatchScore(candW, e.info.Italic, spec.q.Weight, spec.q.Italic)
+		if !found || total > bestScore {
+			bestScore = total
+			best = e
+			found = true
 		}
 	}
-	if best.score == 0 {
-		return candidateEntry{}, false
-	}
-	return best.entry, true
+	return best, found
 }
 
 // expandAliases 根据内置规则扩展字体匹配别名
@@ -701,7 +975,7 @@ func fallbackScriptForFontName(name string) string {
 			return "devanagari"
 		}
 	}
-	for _, k := range []string{"simsun", "nsimsun", "simhei", "simkai", "simfang", "kaiti", "fangsong", "yahei", "msyh", "dengxian", "song", "heiti", "mingliu", "pingfang", "hiragino", "meiryo", "gothic", "mincho", "malgun", "gulim", "batang", "cjk", "sourcehan", "wenquanyi"} {
+	for _, k := range []string{"simsun", "nsimsun", "simhei", "simkai", "simfang", "kaiti", "fangsong", "yahei", "msyh", "dengxian", "song", "heiti", "mingliu", "jhenghei", "lisu", "youyuan", "pingfang", "hiragino", "meiryo", "gothic", "mincho", "malgun", "gulim", "batang", "cjk", "sourcehan", "wenquanyi"} {
 		if strings.Contains(norm, k) {
 			return "cjk"
 		}
@@ -711,19 +985,21 @@ func fallbackScriptForFontName(name string) string {
 			return "mono"
 		}
 	}
-	for _, k := range []string{"serif", "times", "cambria", "georgia", "garamond", "palatino", "baskerville", "didot", "bodoni", "bookantiqua", "century", "constantia", "sylfaen", "roman"} {
-		if !strings.Contains(norm, "sans") && strings.Contains(norm, k) {
-			return "serif"
+	if !strings.Contains(norm, "sans") {
+		for _, k := range []string{"serif", "times", "cambria", "georgia", "garamond", "palatino", "baskerville", "didot", "bodoni", "bookantiqua", "century", "constantia", "sylfaen", "roman"} {
+			if strings.Contains(norm, k) {
+				return "serif"
+			}
 		}
 	}
 	return "sans"
 }
 
-// fallbackPoolForScript 返回指定脚本或风格类别对应的有序回退字族池
-// 入参: script 脚本或风格类别名
+// fallbackPoolForScript 返回指定小写脚本或风格类别对应的有序回退字族池
+// 入参: script 已规范化的小写脚本或风格类别名
 // 返回: []string 有序回退字体族名称列表
 func fallbackPoolForScript(script string) []string {
-	switch strings.ToLower(strings.TrimSpace(script)) {
+	switch script {
 	case "serif":
 		return serifLatinFallbackPool
 	case "mono":
@@ -745,14 +1021,18 @@ func fallbackPoolForScript(script string) []string {
 	}
 }
 
+// isSymbolOnlyPath 判断本地字体文件名或族名是否属于专有符号字体（常规缺字扫描时跳过）
+// 入参: baseLower 小写文件名
+// 返回: bool 是否为专有符号字体文件
+func isSymbolOnlyPath(baseLower string) bool {
+	return strings.HasPrefix(baseLower, "wingd") || strings.HasPrefix(baseLower, "webd") || baseLower == "symbol.ttf" || baseLower == "marlett.ttf" || baseLower == "holomdl2.ttf" || baseLower == "segmdl2.ttf"
+}
+
 // Resolve 按外部回调、外部目录/fs.FS与系统字体顺序解析字体面
 // 入参: q 字体查询条件
 // 返回: *Face 命中的只读字体面，未命中返回nil
 func (r *Resolver) Resolve(q Query) *Face {
-	q.Name = StripSubsetPrefix(strings.TrimSpace(q.Name))
-	inferredBold, inferredItalic := ParseStyleFromName(q.Name)
-	q.Bold = q.Bold || inferredBold
-	q.Italic = q.Italic || inferredItalic
+	q = resolveQueryStyle(q)
 	r.mu.RLock()
 	if face, ok := r.queryCache[q]; ok {
 		r.mu.RUnlock()
@@ -768,16 +1048,17 @@ func (r *Resolver) Resolve(q Query) *Face {
 		}
 	}
 	if face == nil {
+		spec := prepareMatchSpec(q)
 		r.extOnce.Do(r.buildExternalIndex)
-		if entry, ok := matchBestCandidate(r.extEntries, q); ok {
+		if entry, ok := matchBestCandidate(r.extEntries, &spec); ok {
 			face = r.loadCandidate(entry)
 		}
-	}
-	if face == nil && !r.opts.DisableSystem && CanLoadSystemFonts() {
-		if entry, ok := resolveSystemOnDemand(q); ok {
-			face = r.loadCandidate(entry)
-		} else if entry, ok := matchBestCandidate(getSystemEntries(), q); ok {
-			face = r.loadCandidate(entry)
+		if face == nil && !r.opts.DisableSystem && CanLoadSystemFonts() {
+			if entry, ok := resolveSystemOnDemand(&spec); ok {
+				face = r.loadCandidate(entry)
+			} else if entry, ok := matchBestCandidate(getSystemEntries(), &spec); ok {
+				face = r.loadCandidate(entry)
+			}
 		}
 	}
 	r.mu.Lock()
@@ -796,9 +1077,9 @@ func (r *Resolver) Fallback() *Face {
 		return f
 	}
 	r.mu.RUnlock()
-	picked := r.resolveFromPool(sansLatinFallbackPool, false, false)
+	picked := r.resolveFromPool(sansLatinFallbackPool, 400, false, false)
 	if picked == nil {
-		picked = r.resolveFromPool(cjkFallbackPool, false, false)
+		picked = r.resolveFromPool(cjkFallbackPool, 400, false, false)
 	}
 	if picked == nil {
 		r.extOnce.Do(r.buildExternalIndex)
@@ -822,22 +1103,21 @@ func (r *Resolver) Fallback() *Face {
 // 入参: q 字体查询条件
 // 返回: *Face 匹配的兜底字体面，无可用字体返回nil
 func (r *Resolver) FallbackForQuery(q Query) *Face {
+	q = resolveQueryStyle(q)
 	script := fallbackScriptForFontName(q.Name)
-	return r.FallbackForScript(script, q.Bold, q.Italic)
+	return r.FallbackForScriptWithWeight(script, q.Weight, q.Bold, q.Italic)
 }
 
-// FallbackForScript 按脚本或风格类别(sans/serif/mono/cjk/emoji/arabic/hebrew/thai/devanagari)返回兜底字体面
-// 入参: script 脚本或风格类别名, bold 是否优先粗体, italic 是否优先斜体
+// FallbackForScriptWithWeight 按脚本类别与显式字重返回匹配的兜底字体面
+// 入参: script 脚本或风格类别名, weight 目标字重(100..900), bold 是否优先粗体, italic 是否优先斜体
 // 返回: *Face 匹配的兜底字体面，无可用字体返回nil
-func (r *Resolver) FallbackForScript(script string, bold, italic bool) *Face {
+func (r *Resolver) FallbackForScriptWithWeight(script string, weight int, bold, italic bool) *Face {
 	key := strings.ToLower(strings.TrimSpace(script))
 	if key == "" {
 		key = "sans"
 	}
-	cacheKey := key
-	if bold {
-		cacheKey += ":b"
-	}
+	effW := EffectiveWeight(weight, bold)
+	cacheKey := key + ":" + strconv.Itoa(effW)
 	if italic {
 		cacheKey += ":i"
 	}
@@ -848,12 +1128,12 @@ func (r *Resolver) FallbackForScript(script string, bold, italic bool) *Face {
 	}
 	r.mu.RUnlock()
 	pool := fallbackPoolForScript(key)
-	picked := r.resolveFromPool(pool, bold, italic)
-	if picked == nil && (bold || italic) {
-		picked = r.resolveFromPool(pool, false, false)
+	picked := r.resolveFromPool(pool, effW, bold, italic)
+	if picked == nil && (effW != 400 || italic) {
+		picked = r.resolveFromPool(pool, 400, false, false)
 	}
 	if picked == nil && key != "sans" {
-		picked = r.resolveFromPool(sansLatinFallbackPool, bold, italic)
+		picked = r.resolveFromPool(sansLatinFallbackPool, effW, bold, italic)
 	}
 	if picked == nil {
 		picked = r.Fallback()
@@ -864,12 +1144,113 @@ func (r *Resolver) FallbackForScript(script string, bold, italic bool) *Face {
 	return picked
 }
 
+// FindGlyphFallback 在已加载缓存、外部索引与已索引系统字体中按字形覆盖扫描命中目标码点并带并发缓存
+// 入参: ch 目标Unicode码点, weight 目标字重(0按bold推断), bold 是否粗体, italic 是否斜体
+// 返回: *Face 包含目标字形的字体面, uint16 对应字形编号
+func (r *Resolver) FindGlyphFallback(ch rune, weight int, bold, italic bool) (*Face, uint16) {
+	if r == nil || ch <= 0 {
+		return nil, 0
+	}
+	effW := EffectiveWeight(weight, bold)
+	key := glyphFallbackKey{r: ch, weight: effW, italic: italic}
+	r.mu.RLock()
+	if res, ok := r.glyphFBCache[key]; ok {
+		r.mu.RUnlock()
+		return res.face, res.gid
+	}
+	loaded := make([]*Face, 0, len(r.faceCache))
+	for _, f := range r.faceCache {
+		if f != nil {
+			loaded = append(loaded, f)
+		}
+	}
+	r.mu.RUnlock()
+	var bestFace *Face
+	var bestGID uint16
+	bestScore := -1 << 30
+	considerFace := func(f *Face) {
+		if f == nil {
+			return
+		}
+		if gid, ok := f.GlyphID(ch); ok && gid != 0 {
+			cw := EffectiveWeight(f.Info.Weight, f.Info.Bold)
+			sc := styleMatchScore(cw, f.Info.Italic, effW, italic)
+			if bestFace == nil || sc > bestScore {
+				bestFace = f
+				bestGID = gid
+				bestScore = sc
+			}
+		}
+	}
+	for _, f := range loaded {
+		considerFace(f)
+	}
+	if bestFace == nil {
+		r.extOnce.Do(r.buildExternalIndex)
+		for _, e := range r.extEntries {
+			if isSymbolOnlyPath(e.baseLower) {
+				continue
+			}
+			if f := r.loadCandidate(e); f != nil {
+				considerFace(f)
+			}
+		}
+	}
+	if bestFace == nil && !r.opts.DisableSystem && CanLoadSystemFonts() {
+		for _, fam := range broadCoveragePool {
+			if f := r.Resolve(Query{Name: fam, Weight: effW, Bold: effW >= 600, Italic: italic}); f != nil {
+				considerFace(f)
+				if bestFace != nil && bestScore >= 40 {
+					break
+				}
+			}
+		}
+	}
+	if bestFace == nil && !r.opts.DisableSystem && CanLoadSystemFonts() {
+		scanSystemCmap := func(path string) bool {
+			for _, cm := range readFileCmapsCached(path) {
+				if cm.symbolic {
+					continue
+				}
+				if gid, ok := lookupCmapSubtable(cm.cmap, uint32(ch)); ok && gid != 0 {
+					if f := r.loadCandidate(candidateEntry{path: path, faceIndex: cm.faceIndex}); f != nil {
+						considerFace(f)
+					}
+				}
+			}
+			return bestFace != nil && bestScore >= 40
+		}
+		if refs := getSystemFontRefs(); len(refs) > 0 {
+			for _, ref := range refs {
+				if !isSymbolOnlyPath(ref.baseLower) && scanSystemCmap(ref.path) {
+					break
+				}
+			}
+		} else {
+			seenPath := make(map[string]bool)
+			for _, e := range getSystemEntries() {
+				if seenPath[e.path] || isSymbolOnlyPath(e.baseLower) {
+					continue
+				}
+				seenPath[e.path] = true
+				if scanSystemCmap(e.path) {
+					break
+				}
+			}
+		}
+	}
+	r.mu.Lock()
+	r.glyphFBCache[key] = glyphFallbackResult{face: bestFace, gid: bestGID}
+	r.mu.Unlock()
+	return bestFace, bestGID
+}
+
 // resolveFromPool 按优先级顺序尝试解析给定字体族列表中的首个可用字体面
-// 入参: pool 有序候选字体族名称列表, bold 是否优先粗体, italic 是否优先斜体
+// 入参: pool 有序候选字体族名称列表, weight 目标字重(100..900), bold 是否优先粗体, italic 是否优先斜体
 // 返回: *Face 首个命中的字体面，均未命中返回nil
-func (r *Resolver) resolveFromPool(pool []string, bold, italic bool) *Face {
+func (r *Resolver) resolveFromPool(pool []string, weight int, bold, italic bool) *Face {
 	for _, name := range pool {
-		if f := r.Resolve(Query{Name: name, Bold: bold, Italic: italic}); f != nil {
+		if f := r.Resolve(Query{Name: name, Weight: weight, Bold: bold, Italic: italic}); f != nil {
 			return f
 		}
 	}

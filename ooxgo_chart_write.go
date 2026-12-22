@@ -2472,7 +2472,7 @@ func chartDataLabelsToPublic(dl *chartDataLabels) *ChartDataLabels {
 // 返回: *ScenePaint 转换后的填充画刷指针, *SceneStroke 转换后的描边样式指针
 func chartDMLSPToPublic(sp dmlShapeProps, theme *themeData) (*ScenePaint, *SceneStroke) {
 	if theme == nil {
-		theme = defaultTheme()
+		theme = builtinDefaultTheme
 	}
 	bounds := gfxgo.RectXYWH(0, 0, 100, 100)
 	var fill *ScenePaint

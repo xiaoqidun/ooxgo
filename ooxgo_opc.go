@@ -175,7 +175,6 @@ type opcRel struct {
 
 // opcPackage 表示基于ZIP的只读OPC文档容器
 type opcPackage struct {
-	zr             *zip.Reader
 	files          map[string]*zip.File
 	warning        WarningFunc
 	relsMu         sync.RWMutex
@@ -272,7 +271,6 @@ func openOPC(r io.ReaderAt, size int64) (*opcPackage, error) {
 		}
 	}
 	return &opcPackage{
-		zr:             zr,
 		files:          files,
 		relsCache:      make(map[string]map[string]opcRel),
 		relsOrderCache: make(map[string][]opcRel),

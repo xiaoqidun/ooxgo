@@ -173,11 +173,6 @@ type documentProvider interface {
 // providerFactory 按已打开的OPC容器与配置构建具体格式documentProvider
 type providerFactory func(pkg *opcPackage, cfg *readerConfig) (documentProvider, error)
 
-// stubProvider 为尚未挂载具体引擎的OOXML格式提供占位实现
-type stubProvider struct {
-	format string
-}
-
 // Reader 表示已打开的统一OOXML文档只读阅读器（支持DOCX/XLSX/PPTX与透明解密）
 type Reader struct {
 	pkg       *opcPackage
@@ -210,7 +205,7 @@ func WithPassword(pw []byte) ReaderOption {
 func WithFonts(opts FontOptions) ReaderOption {
 	cp := cloneFontOptions(opts)
 	return func(c *readerConfig) {
-		c.fontOpts = cloneFontOptions(cp)
+		c.fontOpts = cp
 	}
 }
 
@@ -430,9 +425,6 @@ func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReaderO
 	encrypted := false
 	var encInfo *EncryptionInfo
 	if enc {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
 		decRA, plainSize, info, derr := decryptOOXMLWithContext(ctx, r, size, cfg.password, cfg.skipIntegrity)
 		if derr != nil {
 			return nil, derr
@@ -444,9 +436,6 @@ func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReaderO
 		srcSize = plainSize
 		encrypted = true
 		encInfo = info
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
 	}
 	pkg, err := openOPC(srcRA, srcSize)
 	if err != nil {
@@ -460,23 +449,23 @@ func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReaderO
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var provider documentProvider
-	if factory, ok := formatProviders[format]; ok {
-		provider, err = factory(pkg, &cfg)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		provider = &stubProvider{format: format}
+	factory, ok := formatProviders[format]
+	if !ok {
+		return nil, ErrUnsupportedFormat
 	}
+	provider, err := factory(pkg, &cfg)
+	if err != nil {
+		return nil, err
+	}
+	fonts := newFontCatalogWithOptions(cfg.fontOpts, cfg.warning)
 	return &Reader{
 		pkg:       pkg,
 		format:    format,
 		encrypted: encrypted,
 		encInfo:   encInfo,
-		fontOpts:  cloneFontOptions(cfg.fontOpts),
+		fontOpts:  fonts.opts,
 		warning:   cfg.warning,
-		fonts:     newFontCatalogWithOptions(cfg.fontOpts, cfg.warning),
+		fonts:     fonts,
 		provider:  provider,
 	}, nil
 }
@@ -671,7 +660,7 @@ func (r *Reader) Encrypted() bool {
 // EncryptionInfo 返回当前已解密文档的MS-OFFCRYPTO加密元数据副本，未加密或已关闭返回nil
 // 返回: *EncryptionInfo 加密元数据副本
 func (r *Reader) EncryptionInfo() *EncryptionInfo {
-	if r == nil || r.isClosed() || r.encInfo == nil {
+	if r.isClosed() || r.encInfo == nil {
 		return nil
 	}
 	cp := *r.encInfo
@@ -681,7 +670,7 @@ func (r *Reader) EncryptionInfo() *EncryptionInfo {
 // Properties 返回文档核心、扩展与自定义元数据属性并在关闭后返回os.ErrClosed
 // 返回: DocProperties 文档元数据属性, error 读取或关闭错误
 func (r *Reader) Properties() (DocProperties, error) {
-	if r == nil || r.isClosed() || r.pkg == nil {
+	if r.isClosed() {
 		return DocProperties{}, os.ErrClosed
 	}
 	return r.pkg.properties(), nil
@@ -690,7 +679,7 @@ func (r *Reader) Properties() (DocProperties, error) {
 // ListParts 返回OPC容器内所有部件路径列表并在关闭后返回os.ErrClosed
 // 返回: []string 部件路径列表, error 查询或关闭错误
 func (r *Reader) ListParts() ([]string, error) {
-	if r == nil || r.isClosed() || r.pkg == nil {
+	if r.isClosed() {
 		return nil, os.ErrClosed
 	}
 	return r.pkg.partNames(), nil
@@ -700,7 +689,7 @@ func (r *Reader) ListParts() ([]string, error) {
 // 入参: name OPC部件路径
 // 返回: bool 是否存在该部件
 func (r *Reader) HasPart(name string) bool {
-	if r == nil || r.isClosed() || r.pkg == nil {
+	if r.isClosed() {
 		return false
 	}
 	return r.pkg.hasPart(name)
@@ -710,7 +699,7 @@ func (r *Reader) HasPart(name string) bool {
 // 入参: name OPC部件路径
 // 返回: io.ReadCloser 部件只读解压流, error 打开或关闭错误
 func (r *Reader) OpenPart(name string) (io.ReadCloser, error) {
-	if r == nil || r.isClosed() || r.pkg == nil {
+	if r.isClosed() {
 		return nil, os.ErrClosed
 	}
 	return r.pkg.openPart(name)
@@ -720,7 +709,7 @@ func (r *Reader) OpenPart(name string) (io.ReadCloser, error) {
 // 入参: name OPC部件路径
 // 返回: []byte 部件完整字节内容, error 读取或关闭错误
 func (r *Reader) ReadPart(name string) ([]byte, error) {
-	if r == nil || r.isClosed() || r.pkg == nil {
+	if r.isClosed() {
 		return nil, os.ErrClosed
 	}
 	return r.pkg.readPart(name)
@@ -730,7 +719,7 @@ func (r *Reader) ReadPart(name string) ([]byte, error) {
 // 入参: name OPC部件路径
 // 返回: string MIME内容类型
 func (r *Reader) PartContentType(name string) string {
-	if r == nil || r.isClosed() || r.pkg == nil {
+	if r.isClosed() {
 		return ""
 	}
 	return r.pkg.contentType(name)
@@ -740,7 +729,7 @@ func (r *Reader) PartContentType(name string) string {
 // 入参: part 源部件路径，空串表示根级关系
 // 返回: []OPCRelationship 关系条目列表, error 读取或关闭错误
 func (r *Reader) PartRelationships(part string) ([]OPCRelationship, error) {
-	if r == nil || r.isClosed() || r.pkg == nil {
+	if r.isClosed() {
 		return nil, os.ErrClosed
 	}
 	rels, err := r.pkg.partRelsList(part)
@@ -766,7 +755,7 @@ func (r *Reader) PartRelationships(part string) ([]OPCRelationship, error) {
 // 入参: ctx 取消Context
 // 返回: int 文档总页数, error 查询或取消错误
 func (r *Reader) PageCount(ctx context.Context) (int, error) {
-	if r == nil || r.isClosed() {
+	if r.isClosed() {
 		return 0, os.ErrClosed
 	}
 	if ctx == nil {
@@ -782,7 +771,7 @@ func (r *Reader) PageCount(ctx context.Context) (int, error) {
 // 入参: ctx 取消Context, index 零基页面索引
 // 返回: float64 页面宽度（磅）, float64 页面高度（磅）, error 查询或取消错误
 func (r *Reader) PageSize(ctx context.Context, index int) (float64, float64, error) {
-	if r == nil || r.isClosed() {
+	if r.isClosed() {
 		return 0, 0, os.ErrClosed
 	}
 	if ctx == nil {
@@ -798,7 +787,7 @@ func (r *Reader) PageSize(ctx context.Context, index int) (float64, float64, err
 // 入参: ctx 取消Context, index 零基页面索引
 // 返回: *PageScene 页面矢量场景树, error 构建或取消错误
 func (r *Reader) PageScene(ctx context.Context, index int) (*PageScene, error) {
-	if r == nil || r.isClosed() {
+	if r.isClosed() {
 		return nil, os.ErrClosed
 	}
 	if ctx == nil {
@@ -814,7 +803,7 @@ func (r *Reader) PageScene(ctx context.Context, index int) (*PageScene, error) {
 // 入参: ctx 取消Context
 // 返回: string 文档纯文本内容, error 提取或取消错误
 func (r *Reader) ExtractText(ctx context.Context) (string, error) {
-	if r == nil || r.isClosed() {
+	if r.isClosed() {
 		return "", os.ErrClosed
 	}
 	if ctx == nil {
@@ -830,7 +819,7 @@ func (r *Reader) ExtractText(ctx context.Context) (string, error) {
 // 入参: ctx 取消Context
 // 返回: []OutlineItem 文档大纲节点列表, error 提取或取消错误
 func (r *Reader) Outlines(ctx context.Context) ([]OutlineItem, error) {
-	if r == nil || r.isClosed() {
+	if r.isClosed() {
 		return nil, os.ErrClosed
 	}
 	if ctx == nil {
@@ -889,45 +878,4 @@ func (r *Reader) isClosed() bool {
 	closed := r.closed
 	r.mu.RUnlock()
 	return closed
-}
-
-// pageCount 返回未实现格式的占位错误
-// 入参: context.Context 取消Context
-// 返回: int 占位页数0, error 未实现格式错误
-func (s *stubProvider) pageCount(context.Context) (int, error) {
-	return 0, fmt.Errorf("ooxgo: %s provider not implemented", s.format)
-}
-
-// pageSize 返回未实现格式的占位错误
-// 入参: context.Context 取消Context, int 零基页面索引
-// 返回: float64 占位宽度0, float64 占位高度0, error 未实现格式错误
-func (s *stubProvider) pageSize(context.Context, int) (float64, float64, error) {
-	return 0, 0, fmt.Errorf("ooxgo: %s provider not implemented", s.format)
-}
-
-// pageScene 返回未实现格式的占位错误
-// 入参: context.Context 取消Context, int 零基页面索引, *fontCatalog 字体目录
-// 返回: *PageScene 占位结果nil, error 未实现格式错误
-func (s *stubProvider) pageScene(context.Context, int, *fontCatalog) (*PageScene, error) {
-	return nil, fmt.Errorf("ooxgo: %s provider not implemented", s.format)
-}
-
-// extractText 返回未实现格式的占位错误
-// 入参: context.Context 取消Context
-// 返回: string 占位空字符串, error 未实现格式错误
-func (s *stubProvider) extractText(context.Context) (string, error) {
-	return "", fmt.Errorf("ooxgo: %s provider not implemented", s.format)
-}
-
-// outlines 返回未实现格式的占位错误
-// 入参: context.Context 取消Context
-// 返回: []OutlineItem 占位结果nil, error 未实现格式错误
-func (s *stubProvider) outlines(context.Context) ([]OutlineItem, error) {
-	return nil, fmt.Errorf("ooxgo: %s provider not implemented", s.format)
-}
-
-// close 关闭占位提供者
-// 返回: error 始终为nil
-func (s *stubProvider) close() error {
-	return nil
 }

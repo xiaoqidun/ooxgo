@@ -145,7 +145,6 @@ type cffProgram struct {
 	name        string
 	cid         bool
 	fontMatrix  [6]float64
-	bbox        [4]float64
 	charStrings [][]byte
 	globalSubrs [][]byte
 	private     cffPrivate
@@ -195,21 +194,26 @@ func parseBareCFFFace(data []byte) (*Face, error) {
 			upm = 1000
 		}
 	}
+	w, bold, italic := ParseStyleFromName(prog.name)
+	if w == 0 {
+		w = 400
+	}
 	return &Face{
 		Kind:        KindCFF,
 		Data:        data,
-		Info:        FaceInfo{FullName: prog.name, PostScriptName: prog.name},
+		Info:        FaceInfo{FullName: prog.name, PostScriptName: prog.name, Weight: w, Bold: bold, Italic: italic},
 		unitsPerEm:  upm,
 		ascent:      800,
 		descent:     -200,
+		hheaAscent:  800,
+		hheaDescent: -200,
+		hheaLineGap: 0,
 		winAscent:   800,
 		winDescent:  200,
 		typoAscent:  800,
 		typoDescent: -200,
 		typoLineGap: 0,
-		bbox:        prog.bbox,
 		fontMatrix:  mat,
-		numGlyphs:   len(prog.charStrings),
 		cff:         prog,
 	}, nil
 }
@@ -255,7 +259,6 @@ func parseCFFProgram(data []byte) (*cffProgram, error) {
 	}
 	prog := &cffProgram{
 		fontMatrix:  [6]float64{0.001, 0, 0, 0.001, 0, 0},
-		bbox:        [4]float64{0, -200, 1000, 800},
 		charStrings: charStrings,
 		globalSubrs: globalSubrs,
 		nameToGID:   make(map[string]uint16),
@@ -267,11 +270,6 @@ func parseCFFProgram(data []byte) (*cffProgram, error) {
 	if mat := topDict[1207]; len(mat) == 6 {
 		for i := 0; i < 6; i++ {
 			prog.fontMatrix[i] = mat[i]
-		}
-	}
-	if bb := topDict[5]; len(bb) == 4 {
-		for i := 0; i < 4; i++ {
-			prog.bbox[i] = bb[i]
 		}
 	}
 	_, prog.cid = topDict[1230]

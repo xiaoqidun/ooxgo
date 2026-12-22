@@ -298,6 +298,7 @@ var (
 		"bg2": "lt2",
 		"tx2": "dk2",
 	}
+	builtinDefaultTheme = defaultTheme()
 )
 
 // dmlColorKind 表示DrawingML颜色来源类型
@@ -356,25 +357,61 @@ type themeExtraColorScheme struct {
 	ClrMap map[string]string
 }
 
-// themeData 表示ECMA-376 DrawingML文档主题配色、字体方案、对象默认样式与扩展配色集合
+// themeFmtScheme 表示theme.xml中<a:fmtScheme>的填充、线条、效果与背景填充样式列表
+type themeFmtScheme struct {
+	FillStyles   []dmlFill
+	LineStyles   []dmlStroke
+	EffectStyles []dmlEffects
+	BgFillStyles []dmlFill
+}
+
+// themeData 表示ECMA-376 DrawingML文档主题配色、字体方案、格式方案、对象默认样式与扩展配色集合
 type themeData struct {
 	Name              string
 	Colors            map[string]gfxgo.Color
 	MajorFont         dmlFontCollection
 	MinorFont         dmlFontCollection
-	majorLatin        string
-	majorEA           string
-	majorCS           string
-	minorLatin        string
-	minorEA           string
-	minorCS           string
+	FmtScheme         themeFmtScheme
 	ObjectDefaults    themeObjectDefaults
 	ExtraColorSchemes []themeExtraColorScheme
 }
 
-// defaultTheme 返回内置默认Office主题配色与字体方案
+// cloneColorPtr 深拷贝可选颜色指针
+// 入参: c 源颜色指针
+// 返回: *gfxgo.Color 深拷贝后的颜色指针，源为空返回nil
+func cloneColorPtr(c *gfxgo.Color) *gfxgo.Color {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	return &cp
+}
+
+// colorLuminance 计算sRGB颜色感知相对亮度用于自适应前景/背景对比度判定
+// 入参: c 待计算亮度的颜色
+// 返回: float64 归一化感知亮度值
+func colorLuminance(c gfxgo.Color) float64 {
+	return 0.2126*float64(c.R) + 0.7152*float64(c.G) + 0.0722*float64(c.B)
+}
+
+// defaultTheme 返回内置默认Office主题配色、字体与格式方案
 // 返回: *themeData 默认主题数据
 func defaultTheme() *themeData {
+	phClr := dmlColorSpec{Kind: dmlColorScheme, Scheme: "phClr"}
+	phMod := func(mods ...dmlColorMod) dmlColorSpec {
+		return dmlColorSpec{Kind: dmlColorScheme, Scheme: "phClr", Mods: mods}
+	}
+	solidPH := dmlFill{Kind: dmlFillSolid, Color: phClr}
+	mkLn := func(w float64) dmlStroke {
+		return dmlStroke{
+			HasLine:  true,
+			Width:    w,
+			Fill:     solidPH,
+			Cap:      gfxgo.CapButt,
+			Join:     gfxgo.JoinMiter,
+			MiterLim: 8.0,
+		}
+	}
 	return &themeData{
 		Name: "Office",
 		Colors: map[string]gfxgo.Color{
@@ -392,17 +429,74 @@ func defaultTheme() *themeData {
 			"folHlink": rgb8Color(0x95, 0x4F, 0x72),
 		},
 		MajorFont: dmlFontCollection{
-			Latin:   "Calibri Light",
-			Hans:    "等线 Light",
-			Scripts: map[string]string{"Hans": "等线 Light"},
+			Latin: "Calibri Light",
+			Hans:  "等线 Light",
+			Hant:  "新細明體",
+			Jpan:  "游ゴシック Light",
+			Hang:  "맑은 고딕",
+			Scripts: map[string]string{
+				"Hans": "等线 Light",
+				"Hant": "新細明體",
+				"Jpan": "游ゴシック Light",
+				"Hang": "맑은 고딕",
+			},
 		},
 		MinorFont: dmlFontCollection{
-			Latin:   "Calibri",
-			Hans:    "等线",
-			Scripts: map[string]string{"Hans": "等线"},
+			Latin: "Calibri",
+			Hans:  "等线",
+			Hant:  "新細明體",
+			Jpan:  "游明朝",
+			Hang:  "맑은 고딕",
+			Scripts: map[string]string{
+				"Hans": "等线",
+				"Hant": "新細明體",
+				"Jpan": "游明朝",
+				"Hang": "맑은 고딕",
+			},
 		},
-		majorLatin: "Calibri Light",
-		minorLatin: "Calibri",
+		FmtScheme: themeFmtScheme{
+			FillStyles: []dmlFill{
+				solidPH,
+				{
+					Kind:            dmlFillLinearGrad,
+					GradAngle:       90,
+					HasRotWithShape: true,
+					RotWithShape:    true,
+					GradStops: []dmlGradStop{
+						{Pos: 0, Color: phMod(dmlColorMod{Kind: dmlModLumMod, Value: 1.1}, dmlColorMod{Kind: dmlModSatMod, Value: 1.05}, dmlColorMod{Kind: dmlModTint, Value: 0.67})},
+						{Pos: 0.5, Color: phMod(dmlColorMod{Kind: dmlModLumMod, Value: 1.05}, dmlColorMod{Kind: dmlModSatMod, Value: 1.03}, dmlColorMod{Kind: dmlModTint, Value: 0.73})},
+						{Pos: 1, Color: phMod(dmlColorMod{Kind: dmlModLumMod, Value: 1.05}, dmlColorMod{Kind: dmlModSatMod, Value: 1.09}, dmlColorMod{Kind: dmlModTint, Value: 0.81})},
+					},
+				},
+				{
+					Kind:            dmlFillLinearGrad,
+					GradAngle:       90,
+					HasRotWithShape: true,
+					RotWithShape:    true,
+					GradStops: []dmlGradStop{
+						{Pos: 0, Color: phMod(dmlColorMod{Kind: dmlModSatMod, Value: 1.03}, dmlColorMod{Kind: dmlModLumMod, Value: 1.02}, dmlColorMod{Kind: dmlModTint, Value: 0.94})},
+						{Pos: 0.5, Color: phMod(dmlColorMod{Kind: dmlModSatMod, Value: 1.1}, dmlColorMod{Kind: dmlModLumMod, Value: 1.0}, dmlColorMod{Kind: dmlModShade, Value: 1.0})},
+						{Pos: 1, Color: phMod(dmlColorMod{Kind: dmlModLumMod, Value: 0.99}, dmlColorMod{Kind: dmlModSatMod, Value: 1.2}, dmlColorMod{Kind: dmlModShade, Value: 0.78})},
+					},
+				},
+			},
+			LineStyles: []dmlStroke{mkLn(0.5), mkLn(1.0), mkLn(1.5)},
+			BgFillStyles: []dmlFill{
+				solidPH,
+				{Kind: dmlFillSolid, Color: phMod(dmlColorMod{Kind: dmlModTint, Value: 0.95}, dmlColorMod{Kind: dmlModSatMod, Value: 1.7})},
+				{
+					Kind:            dmlFillLinearGrad,
+					GradAngle:       90,
+					HasRotWithShape: true,
+					RotWithShape:    true,
+					GradStops: []dmlGradStop{
+						{Pos: 0, Color: phMod(dmlColorMod{Kind: dmlModTint, Value: 0.93}, dmlColorMod{Kind: dmlModSatMod, Value: 1.5}, dmlColorMod{Kind: dmlModShade, Value: 0.98}, dmlColorMod{Kind: dmlModLumMod, Value: 1.02})},
+						{Pos: 0.5, Color: phMod(dmlColorMod{Kind: dmlModTint, Value: 0.98}, dmlColorMod{Kind: dmlModSatMod, Value: 1.3}, dmlColorMod{Kind: dmlModShade, Value: 0.9}, dmlColorMod{Kind: dmlModLumMod, Value: 1.03})},
+						{Pos: 1, Color: phMod(dmlColorMod{Kind: dmlModShade, Value: 0.63}, dmlColorMod{Kind: dmlModSatMod, Value: 1.2})},
+					},
+				},
+			},
+		},
 	}
 }
 
@@ -431,6 +525,10 @@ func parseTheme(data []byte) *themeData {
 		case "fontScheme":
 			if sc.kind == xmlStart {
 				parseThemeFontScheme(sc, th)
+			}
+		case "fmtScheme":
+			if sc.kind == xmlStart {
+				parseThemeFmtScheme(sc, &th.FmtScheme)
 			}
 		case "objectDefaults":
 			if sc.kind == xmlStart {
@@ -619,15 +717,9 @@ func parseThemeFontScheme(sc *xmlScanner, th *themeData) {
 			if depth == 2 {
 				if sc.isLocal("majorFont") {
 					th.MajorFont = parseThemeFontCollection(sc)
-					th.majorLatin = th.MajorFont.Latin
-					th.majorEA = th.MajorFont.EA
-					th.majorCS = th.MajorFont.CS
 					depth--
 				} else if sc.isLocal("minorFont") {
 					th.MinorFont = parseThemeFontCollection(sc)
-					th.minorLatin = th.MinorFont.Latin
-					th.minorEA = th.MinorFont.EA
-					th.minorCS = th.MinorFont.CS
 					depth--
 				}
 			}
@@ -680,6 +772,291 @@ func parseThemeFontCollection(sc *xmlScanner) dmlFontCollection {
 		}
 	}
 	return fc
+}
+
+// parseThemeFmtScheme 解析<a:fmtScheme>中的fillStyleLst、lnStyleLst、effectStyleLst与bgFillStyleLst
+// 入参: sc 处于fmtScheme起始标签的XML扫描器, dst 目标格式方案结构指针
+func parseThemeFmtScheme(sc *xmlScanner, dst *themeFmtScheme) {
+	var fills []dmlFill
+	var lines []dmlStroke
+	var effects []dmlEffects
+	var bgFills []dmlFill
+	depth := 1
+	section := ""
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "fillStyleLst", "lnStyleLst", "effectStyleLst", "bgFillStyleLst":
+					section = string(sc.local)
+				default:
+					section = ""
+				}
+			} else if depth == 2 {
+				if section == "fillStyleLst" && isDMLFillTag(sc.local) {
+					fills = append(fills, scanDMLFill(sc))
+					continue
+				}
+				if section == "bgFillStyleLst" && isDMLFillTag(sc.local) {
+					bgFills = append(bgFills, scanDMLFill(sc))
+					continue
+				}
+				if section == "lnStyleLst" && sc.isLocal("ln") {
+					lines = append(lines, scanDMLStroke(sc))
+					continue
+				}
+				if section == "effectStyleLst" && sc.isLocal("effectStyle") {
+					var eff dmlEffects
+					if sc.kind == xmlStart {
+						esDepth := 1
+						for esDepth > 0 && sc.next() {
+							switch sc.kind {
+							case xmlStart, xmlSelfClose:
+								if esDepth == 1 && sc.isLocal("effectLst") {
+									eff = dmlScanEffects(sc)
+									continue
+								}
+								if sc.kind == xmlStart {
+									esDepth++
+								}
+							case xmlEnd:
+								esDepth--
+							}
+						}
+					}
+					effects = append(effects, eff)
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+			if depth == 1 {
+				section = ""
+			}
+		}
+	}
+	if len(fills) > 0 {
+		dst.FillStyles = fills
+	}
+	if len(lines) > 0 {
+		dst.LineStyles = lines
+	}
+	if len(effects) > 0 {
+		dst.EffectStyles = effects
+	}
+	if len(bgFills) > 0 {
+		dst.BgFillStyles = bgFills
+	}
+}
+
+// normalizeThemeScriptTag 将已知ISO15924四字母脚本子标签规范化为a:fontScheme标准键名
+// 入参: sub 小写子标签字符串
+// 返回: string 规范化脚本键名，非已知脚本返回空串
+func normalizeThemeScriptTag(sub string) string {
+	switch sub {
+	case "hans", "chs":
+		return "Hans"
+	case "hant", "cht":
+		return "Hant"
+	case "jpan", "kana", "hira":
+		return "Jpan"
+	case "hang", "kore":
+		return "Hang"
+	case "arab":
+		return "Arab"
+	case "hebr":
+		return "Hebr"
+	case "thai":
+		return "Thai"
+	case "deva":
+		return "Deva"
+	case "beng":
+		return "Beng"
+	case "gujr":
+		return "Gujr"
+	case "guru":
+		return "Guru"
+	case "taml":
+		return "Taml"
+	case "telu":
+		return "Telu"
+	case "knda":
+		return "Knda"
+	case "mlym":
+		return "Mlym"
+	case "orya":
+		return "Orya"
+	case "sinh":
+		return "Sinh"
+	case "khmr":
+		return "Khmr"
+	case "laoo":
+		return "Laoo"
+	case "mymr":
+		return "Mymr"
+	case "tibt":
+		return "Tibt"
+	case "ethi":
+		return "Ethi"
+	case "mong":
+		return "Mong"
+	case "geor":
+		return "Geor"
+	case "armn":
+		return "Armn"
+	case "viet":
+		return "Viet"
+	case "uigh":
+		return "Uigh"
+	case "yiii":
+		return "Yiii"
+	case "cher":
+		return "Cher"
+	case "cans":
+		return "Cans"
+	case "syrc":
+		return "Syrc"
+	case "thaa":
+		return "Thaa"
+	case "grek":
+		return "Grek"
+	case "cyrl":
+		return "Cyrl"
+	}
+	return ""
+}
+
+// langToThemeScript 将BCP-47语言标签或脚本标识映射为a:fontScheme中的<a:font script="...">键名
+// 入参: lang BCP-47语言标签或脚本标识（如zh-CN、zh-TW、ja-JP、ko-KR、ar-SA、he-IL）
+// 返回: string 对应的主题字体脚本键名，拉丁语系或无法识别时返回空串
+func langToThemeScript(lang string) string {
+	s := strings.TrimSpace(lang)
+	if s == "" {
+		return ""
+	}
+	low := strings.ToLower(strings.ReplaceAll(s, "_", "-"))
+	if low == "latin" || low == "ea" || low == "cs" {
+		return ""
+	}
+	if sc := normalizeThemeScriptTag(low); sc != "" {
+		return sc
+	}
+	parts := strings.Split(low, "-")
+	for i := 1; i < len(parts); i++ {
+		if sc := normalizeThemeScriptTag(parts[i]); sc != "" {
+			return sc
+		}
+	}
+	switch parts[0] {
+	case "zh", "zho", "cmn", "wuu", "nan", "hak":
+		for i := 1; i < len(parts); i++ {
+			switch parts[i] {
+			case "tw", "hk", "mo", "hant", "cht":
+				return "Hant"
+			case "cn", "sg", "my", "hans", "chs":
+				return "Hans"
+			}
+		}
+		return "Hans"
+	case "yue":
+		for i := 1; i < len(parts); i++ {
+			if parts[i] == "cn" || parts[i] == "hans" {
+				return "Hans"
+			}
+		}
+		return "Hant"
+	case "ja", "jpn":
+		return "Jpan"
+	case "ko", "kor":
+		return "Hang"
+	case "ar", "ara", "fa", "fas", "per", "ur", "urd", "ps", "pus", "sd", "snd", "ks", "ku":
+		return "Arab"
+	case "ug", "uig":
+		return "Uigh"
+	case "he", "heb", "iw", "yi", "yid":
+		return "Hebr"
+	case "th", "tha":
+		return "Thai"
+	case "hi", "hin", "mr", "mar", "ne", "nep", "sa", "san":
+		return "Deva"
+	case "bn", "ben", "as":
+		return "Beng"
+	case "gu", "guj":
+		return "Gujr"
+	case "pa", "pan":
+		return "Guru"
+	case "ta", "tam":
+		return "Taml"
+	case "te", "tel":
+		return "Telu"
+	case "kn", "kan":
+		return "Knda"
+	case "ml", "mal":
+		return "Mlym"
+	case "or", "ori":
+		return "Orya"
+	case "si", "sin":
+		return "Sinh"
+	case "km", "khm":
+		return "Khmr"
+	case "lo", "lao":
+		return "Laoo"
+	case "my", "mya":
+		return "Mymr"
+	case "bo", "bod", "tib", "dz":
+		return "Tibt"
+	case "am", "amh", "ti", "tir":
+		return "Ethi"
+	case "mn", "mon":
+		return "Mong"
+	case "ka", "kat", "geo":
+		return "Geor"
+	case "hy", "hye", "arm":
+		return "Armn"
+	case "vi", "vie":
+		return "Viet"
+	case "ii", "iii":
+		return "Yiii"
+	case "chr":
+		return "Cher"
+	case "syr", "syc":
+		return "Syrc"
+	case "dv", "div":
+		return "Thaa"
+	}
+	return ""
+}
+
+// lookupThemeCollectionScript 在主题字族集合的Scripts映射与常用东亚字段中查找指定脚本字族名
+// 入参: fc 主题字族集合, script 目标脚本键名
+// 返回: string 命中的字族名，未命中返回空串
+func lookupThemeCollectionScript(fc dmlFontCollection, script string) string {
+	if script == "" {
+		return ""
+	}
+	if tf := fc.Scripts[script]; tf != "" {
+		return tf
+	}
+	for k, tf := range fc.Scripts {
+		if strings.EqualFold(k, script) && tf != "" {
+			return tf
+		}
+	}
+	switch strings.ToLower(script) {
+	case "hans":
+		return fc.Hans
+	case "hant":
+		return fc.Hant
+	case "jpan":
+		return fc.Jpan
+	case "hang":
+		return fc.Hang
+	}
+	return ""
 }
 
 // isDMLColorTag 判断XML标签本地名是否为DrawingML颜色元素
@@ -1183,16 +1560,14 @@ func (t *themeData) resolveColor(spec dmlColorSpec, clrMap map[string]string, ph
 			}
 		} else {
 			slot := spec.Scheme
-			if clrMap != nil {
-				if mapped, ok := clrMap[slot]; ok && mapped != "" {
-					slot = mapped
-				}
+			if mapped := clrMap[slot]; mapped != "" {
+				slot = mapped
 			} else if mapped, ok := dmlDefaultSchemeAlias[slot]; ok {
 				slot = mapped
 			}
 			src := t
 			if src == nil || len(src.Colors) == 0 {
-				src = defaultTheme()
+				src = builtinDefaultTheme
 			}
 			c, ok := src.Colors[slot]
 			if !ok {
@@ -1211,75 +1586,102 @@ func (t *themeData) resolveColor(spec dmlColorSpec, clrMap map[string]string, ph
 	return applyDMLColorMods(base, spec.Mods), true
 }
 
-// resolveThemeFont 按主题引用占位符与脚本标识（latin/ea/cs或Hans/Hant/Jpan/Hang等）解析目标字体族名
-// 入参: ref 主题字体占位符或字体族名, script 目标脚本标识
-// 返回: string 解析后的字体族名
-func (t *themeData) resolveThemeFont(ref, script string) string {
+// lookupFmtFill 按ECMA-376 fillRef索引（1..999查fillStyleLst，>=1001查bgFillStyleLst）查找主题填充样式
+// 入参: idx fillRef索引值
+// 返回: dmlFill 命中的填充样式模板, bool 是否命中有效索引
+func (t *themeData) lookupFmtFill(idx int) (dmlFill, bool) {
 	src := t
 	if src == nil {
-		src = defaultTheme()
+		src = builtinDefaultTheme
+	}
+	if idx >= 1001 {
+		i := idx - 1001
+		if i < len(src.FmtScheme.BgFillStyles) {
+			return src.FmtScheme.BgFillStyles[i], true
+		}
+		return dmlFill{}, false
+	}
+	if idx >= 1 && idx-1 < len(src.FmtScheme.FillStyles) {
+		return src.FmtScheme.FillStyles[idx-1], true
+	}
+	return dmlFill{}, false
+}
+
+// lookupFmtLine 按ECMA-376 lnRef索引（1基）查找主题描边线条样式
+// 入参: idx lnRef索引值
+// 返回: dmlStroke 命中的描边样式模板, bool 是否命中有效索引
+func (t *themeData) lookupFmtLine(idx int) (dmlStroke, bool) {
+	src := t
+	if src == nil {
+		src = builtinDefaultTheme
+	}
+	if idx >= 1 && idx-1 < len(src.FmtScheme.LineStyles) {
+		return src.FmtScheme.LineStyles[idx-1], true
+	}
+	return dmlStroke{}, false
+}
+
+// resolveThemeFontForLang 按主题字体槽位与BCP-47语言或脚本标识精准解析目标字族名
+// 入参: slot 主题字体槽位占位符或字族名, lang BCP-47语言标签或脚本标识
+// 返回: string 解析后的字体族名
+func (t *themeData) resolveThemeFontForLang(slot, lang string) string {
+	src := t
+	if src == nil {
+		src = builtinDefaultTheme
 	}
 	var fc dmlFontCollection
-	defaultSlot := ""
-	switch strings.ToLower(strings.TrimSpace(ref)) {
+	defaultKind := ""
+	explicitLatin := false
+	switch strings.ToLower(strings.TrimSpace(slot)) {
 	case "+mj-lt", "majorhansi", "majorascii":
-		fc, defaultSlot = src.MajorFont, "latin"
+		fc, defaultKind, explicitLatin = src.MajorFont, "latin", true
 	case "+mn-lt", "minorhansi", "minorascii":
-		fc, defaultSlot = src.MinorFont, "latin"
+		fc, defaultKind, explicitLatin = src.MinorFont, "latin", true
 	case "+mj-ea", "majoreastasia":
-		fc, defaultSlot = src.MajorFont, "ea"
+		fc, defaultKind = src.MajorFont, "ea"
 	case "+mn-ea", "minoreastasia":
-		fc, defaultSlot = src.MinorFont, "ea"
+		fc, defaultKind = src.MinorFont, "ea"
 	case "+mj-cs", "majorbidi":
-		fc, defaultSlot = src.MajorFont, "cs"
+		fc, defaultKind = src.MajorFont, "cs"
 	case "+mn-cs", "minorbidi":
-		fc, defaultSlot = src.MinorFont, "cs"
+		fc, defaultKind = src.MinorFont, "cs"
 	case "major":
-		fc, defaultSlot = src.MajorFont, "latin"
+		fc, defaultKind = src.MajorFont, "latin"
 	case "minor":
-		fc, defaultSlot = src.MinorFont, "latin"
+		fc, defaultKind = src.MinorFont, "latin"
 	default:
-		return ref
+		return slot
 	}
-	sc := strings.TrimSpace(script)
-	if sc != "" && fc.Scripts != nil {
-		if tf, ok := fc.Scripts[sc]; ok && tf != "" {
-			return tf
-		}
-		for k, tf := range fc.Scripts {
-			if strings.EqualFold(k, sc) && tf != "" {
+	rawLang := strings.TrimSpace(lang)
+	lowLang := strings.ToLower(rawLang)
+	if !explicitLatin {
+		script := langToThemeScript(rawLang)
+		if script != "" {
+			if tf := lookupThemeCollectionScript(fc, script); tf != "" {
+				return tf
+			}
+			if script == "Uigh" {
+				if tf := lookupThemeCollectionScript(fc, "Arab"); tf != "" {
+					return tf
+				}
+			}
+			if defaultKind == "latin" {
+				if script == "Hans" || script == "Hant" || script == "Jpan" || script == "Hang" {
+					defaultKind = "ea"
+				} else {
+					defaultKind = "cs"
+				}
+			}
+		} else if rawLang != "" && lowLang != "latin" && lowLang != "ea" && lowLang != "cs" {
+			if tf := lookupThemeCollectionScript(fc, rawLang); tf != "" {
 				return tf
 			}
 		}
-	}
-	slot := strings.ToLower(sc)
-	if slot != "latin" && slot != "ea" && slot != "cs" {
-		switch slot {
-		case "hans":
-			if fc.Hans != "" {
-				return fc.Hans
-			}
-			slot = "ea"
-		case "hant":
-			if fc.Hant != "" {
-				return fc.Hant
-			}
-			slot = "ea"
-		case "jpan":
-			if fc.Jpan != "" {
-				return fc.Jpan
-			}
-			slot = "ea"
-		case "hang":
-			if fc.Hang != "" {
-				return fc.Hang
-			}
-			slot = "ea"
-		default:
-			slot = defaultSlot
+		if lowLang == "ea" || lowLang == "cs" || lowLang == "latin" {
+			defaultKind = lowLang
 		}
 	}
-	switch slot {
+	switch defaultKind {
 	case "ea":
 		if fc.EA != "" {
 			return fc.EA

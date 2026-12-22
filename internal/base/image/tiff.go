@@ -97,7 +97,6 @@ type tiffEntry struct {
 // tiffDir 保存解析后的TIFF主图像目录元数据与条带/瓦片布局
 type tiffDir struct {
 	bo            binary.ByteOrder
-	bigTIFF       bool
 	subfileType   uint32
 	width         int
 	height        int
@@ -326,7 +325,6 @@ func parseTIFFDirAt(data []byte, bo binary.ByteOrder, bigTIFF bool, off uint64) 
 	}
 	dir := &tiffDir{
 		bo:            bo,
-		bigTIFF:       bigTIFF,
 		compression:   tiffCompNone,
 		fillOrder:     1,
 		orientation:   1,

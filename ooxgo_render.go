@@ -172,7 +172,6 @@ type cachedBitmap struct {
 
 // cachedSVGDoc 保存已解析的嵌入式SVG文档及视口尺寸
 type cachedSVGDoc struct {
-	doc   *svg.Document
 	scene *gfxgo.Scene
 	w, h  float64
 }
@@ -300,49 +299,44 @@ func NewRenderer(reader *Reader, opts RenderOptions) (*Renderer, error) {
 	}, nil
 }
 
-// resolveRenderFonts 根据基准字体目录与RenderOptions决定复用或派生新的字体目录与有效诊断回调
-// 入参: base 基准字体目录, baseOpts 基准字体选项, baseWarn 基准诊断回调, opts 本次渲染选项
+// resolveOverrideFonts 按覆盖字体选项与诊断回调决定复用基准目录或派生新的字体目录
+// 入参: base 基准字体目录, baseOpts 基准字体选项, baseWarn 基准诊断回调, overrideFonts 覆盖字体选项指针, overrideWarn 覆盖诊断回调, createOnWarnOnly 无基准目录且仅覆盖诊断时是否新建字体目录
 // 返回: *fontCatalog 生效的字体目录, WarningFunc 生效的诊断回调函数
-func resolveRenderFonts(base *fontCatalog, baseOpts FontOptions, baseWarn WarningFunc, opts RenderOptions) (*fontCatalog, WarningFunc) {
-	warn := opts.Warning
+func resolveOverrideFonts(base *fontCatalog, baseOpts FontOptions, baseWarn WarningFunc, overrideFonts *FontOptions, overrideWarn WarningFunc, createOnWarnOnly bool) (*fontCatalog, WarningFunc) {
+	warn := overrideWarn
 	if warn == nil {
 		warn = baseWarn
 	}
-	if opts.Fonts != nil {
-		eff := cloneFontOptions(*opts.Fonts)
+	if overrideFonts != nil {
+		eff := cloneFontOptions(*overrideFonts)
 		if base != nil {
 			return base.cloneWithOptions(eff, warn), warn
 		}
 		return newFontCatalogWithOptions(eff, warn), warn
 	}
-	if opts.Warning != nil {
+	if overrideWarn != nil {
 		if base != nil {
 			return base.cloneWithOptions(baseOpts, warn), warn
 		}
-		return newFontCatalogWithOptions(cloneFontOptions(baseOpts), warn), warn
+		if createOnWarnOnly {
+			return newFontCatalogWithOptions(cloneFontOptions(baseOpts), warn), warn
+		}
 	}
 	return base, warn
+}
+
+// resolveRenderFonts 根据基准字体目录与RenderOptions决定复用或派生新的字体目录与有效诊断回调
+// 入参: base 基准字体目录, baseOpts 基准字体选项, baseWarn 基准诊断回调, opts 本次渲染选项
+// 返回: *fontCatalog 生效的字体目录, WarningFunc 生效的诊断回调函数
+func resolveRenderFonts(base *fontCatalog, baseOpts FontOptions, baseWarn WarningFunc, opts RenderOptions) (*fontCatalog, WarningFunc) {
+	return resolveOverrideFonts(base, baseOpts, baseWarn, opts.Fonts, opts.Warning, true)
 }
 
 // resolveSVGFonts 根据基准字体目录与SVGOptions决定复用或派生新的字体目录与有效诊断回调
 // 入参: base 基准字体目录, baseOpts 基准字体选项, baseWarn 基准诊断回调, opts SVG导出选项
 // 返回: *fontCatalog 生效的字体目录, WarningFunc 生效的诊断回调函数
 func resolveSVGFonts(base *fontCatalog, baseOpts FontOptions, baseWarn WarningFunc, opts SVGOptions) (*fontCatalog, WarningFunc) {
-	warn := opts.Warning
-	if warn == nil {
-		warn = baseWarn
-	}
-	if opts.Fonts != nil {
-		eff := cloneFontOptions(*opts.Fonts)
-		if base != nil {
-			return base.cloneWithOptions(eff, warn), warn
-		}
-		return newFontCatalogWithOptions(eff, warn), warn
-	}
-	if opts.Warning != nil && base != nil {
-		return base.cloneWithOptions(baseOpts, warn), warn
-	}
-	return base, warn
+	return resolveOverrideFonts(base, baseOpts, baseWarn, opts.Fonts, opts.Warning, false)
 }
 
 // newRenderImageCache 创建并发安全的渲染图像与图案瓦片缓存
@@ -1926,6 +1920,7 @@ func recordScenePath(rec *gfxgo.Recorder, p *ScenePath, rc *renderContext) {
 func verticalPunctStyle(r rune) vertPunctKind {
 	switch r {
 	case '（', '）', '《', '》', '【', '】', '「', '」', '『', '』', '〈', '〉', '〔', '〕', '｛', '｝', '［', '］', '〖', '〗',
+		'“', '”', '‘', '’', '·', '‧',
 		'—', '–', '―', '…', '‥', '～', '〜', '＝', '：', '；', '－':
 		return vertPunctRotate90
 	case '。', '，', '、', '．':
@@ -1963,18 +1958,19 @@ func buildTextRenderDataWithDPI(t *SceneText, fonts *fontCatalog, fallbackDPI fl
 	if size <= 0 {
 		size = 11
 	}
+	ascMetric, descMetric := size*0.85, size*0.15
+	if fonts != nil {
+		if a, d, _ := fonts.lineMetricsWithWeight(t.FontFamily, t.Weight, t.Bold, t.Italic, size); a > 0 || d > 0 {
+			ascMetric, descMetric = a, d
+		}
+	}
 	baseY := t.Baseline
 	if baseY == 0 {
-		if fonts != nil {
-			asc, _, _ := fonts.lineMetrics(t.FontFamily, t.Bold, t.Italic, size)
-			baseY = t.Y + asc
-		} else {
-			baseY = t.Y + size*0.85
-		}
+		baseY = t.Y + ascMetric
 	}
 	glyphs := t.Glyphs
 	if len(glyphs) == 0 && t.Text != "" && fonts != nil {
-		built := buildSceneText(fonts, t.X, t.Y, size, t.FontFamily, t.Bold, t.Italic, t.Color, t.Text)
+		built := buildSceneTextWithWeight(fonts, t.X, t.Y, size, t.FontFamily, t.Weight, t.Bold, t.Italic, t.Color, t.Text)
 		glyphs = built.Glyphs
 	}
 	scaleX := t.CharScaleX
@@ -1988,9 +1984,8 @@ func buildTextRenderDataWithDPI(t *SceneText, fonts *fontCatalog, fallbackDPI fl
 		vMode = "eaVert"
 	}
 	isStackVert := t.Vertical && (vMode == "eaVert" || vMode == "wordArtVert")
-	vertStep := size * 1.12
 	curY := baseY
-	colTop := baseY - size*0.85
+	colTop := baseY - ascMetric
 	colBot := colTop
 	type vertGlyphSlot struct {
 		r       rune
@@ -2007,9 +2002,13 @@ func buildTextRenderDataWithDPI(t *SceneText, fonts *fontCatalog, fallbackDPI fl
 	seenBase := false
 	lastVertBaseY := curY
 	lastVertSlotTop := colTop
+	lastVertStep := size * 1.12
+	isMarkFlags := make([]bool, len(glyphs))
+	glyphVisualX := make([]float64, len(glyphs))
 	for i, g := range glyphs {
 		face, gid := resolveSceneGlyphFaceAndGID(g, t, fonts)
 		isMark := (face != nil && gid != 0 && face.IsMarkGlyph(gid)) || unicode.Is(unicode.Mn, g.Rune) || unicode.Is(unicode.Me, g.Rune)
+		isMarkFlags[i] = isMark
 		if !isMark {
 			if seenBase {
 				spacingAcc += t.CharSpacing
@@ -2017,6 +2016,7 @@ func buildTextRenderDataWithDPI(t *SceneText, fonts *fontCatalog, fallbackDPI fl
 			seenBase = true
 		}
 		gx := g.X*scaleX + spacingAcc
+		glyphVisualX[i] = gx
 		effXOff := g.XOffset * scaleX
 		adv := g.Advance * scaleX
 		if !isMark {
@@ -2029,9 +2029,13 @@ func buildTextRenderDataWithDPI(t *SceneText, fonts *fontCatalog, fallbackDPI fl
 		if outline.Empty() && len(colorLayers) == 0 && len(bmpData) == 0 {
 			outline, face = resolveSceneGlyphOutline(g, t, fonts)
 		}
-		wantBold := t.Bold || g.Bold
+		glyphWeight := g.Weight
+		if glyphWeight <= 0 {
+			glyphWeight = t.Weight
+		}
+		wantWeight := basefont.EffectiveWeight(glyphWeight, t.Bold || g.Bold)
 		wantItalic := t.Italic || g.Italic
-		synBold := wantBold && (face == nil || !face.Info.Bold)
+		synBold := wantWeight >= 600 && (face == nil || (!face.Info.Bold && basefont.EffectiveWeight(face.Info.Weight, face.Info.Bold) < 600))
 		synItalic := wantItalic && (face == nil || !face.Info.Italic)
 		skew := 0.0
 		if synItalic {
@@ -2040,46 +2044,46 @@ func buildTextRenderDataWithDPI(t *SceneText, fonts *fontCatalog, fallbackDPI fl
 		var gm gfxgo.Matrix
 		var slotTop, slotBot, slotCenter float64
 		if isStackVert {
-			effGID := gid
-			usedVertSub := false
-			if face != nil && gid != 0 && len(colorLayers) == 0 && len(bmpData) == 0 {
-				if vGID, ok := face.VerticalGlyph(gid); ok && vGID != 0 && vGID != gid {
-					effGID = vGID
-					if fonts != nil {
-						if vp, vok := fonts.glyphOutline(face, vGID); vok && !vp.Empty() {
-							outline = vp
-							usedVertSub = true
-						}
-					} else if vp, vok, verr := face.Outline(vGID); verr == nil && vok && !vp.Empty() {
-						outline = vp
-						usedVertSub = true
-					}
+			vm := resolveVerticalGlyphMetrics(face, gid, g.Rune, size, adv, vMode, t.Lang)
+			if vm.UsedVertSub && len(colorLayers) == 0 && len(bmpData) == 0 {
+				var vp gfxgo.Path
+				var vok bool
+				if fonts != nil {
+					vp, vok = fonts.glyphOutline(face, vm.GID)
+				} else if op, ook, verr := face.Outline(vm.GID); verr == nil && ook {
+					vp, vok = op, true
+				}
+				if vok && !vp.Empty() {
+					outline = vp
+				} else {
+					vm.UsedVertSub = false
+					vm.PunctKind = verticalPunctStyle(g.Rune)
 				}
 			}
-			step := vertStep
-			if face != nil && effGID != 0 {
-				if vAdv, ok := face.VerticalAdvance(effGID); ok && vAdv > 0 {
-					step = vAdv * size / 1000.0
-				}
-			}
-			vpStyle := vertPunctNormal
-			if !usedVertSub {
-				vpStyle = verticalPunctStyle(g.Rune)
-			}
+			step := vm.Step
+			vpStyle := vm.PunctKind
 			if isMark {
 				slotTop = lastVertSlotTop
 				gm = gfxgo.Affine(size*scaleX, 0, skew, -size, t.X+effXOff, lastVertBaseY-g.YOffset)
-				slotBot = lastVertBaseY + size*0.15
-				slotCenter = lastVertBaseY - size*0.38
+				slotBot = lastVertSlotTop + lastVertStep
+				slotCenter = lastVertSlotTop + lastVertStep*0.5
 			} else {
-				slotTop = curY - size*0.85
+				slotTop = curY - ascMetric
 				glyphBaseY := curY
-				if face != nil && effGID != 0 {
-					if vOrigY, ok := face.VerticalOriginY(effGID); ok {
-						glyphBaseY = slotTop + vOrigY*size/1000.0
-					} else if tsb, ok := face.VerticalTopSideBearing(effGID); ok && !outline.Empty() {
-						glyphBaseY = slotTop + (tsb/1000.0+outline.Bounds().Max.Y)*size
+				if vm.HasVOrigin {
+					glyphBaseY = slotTop + vm.VOriginY*size/1000.0
+				} else if vm.HasTSB && !outline.Empty() {
+					glyphBaseY = slotTop + (vm.TSB/1000.0+outline.Bounds().Max.Y)*size
+				} else {
+					emAsc, emDesc := ascMetric*1000.0/size, descMetric*1000.0/size
+					if face != nil {
+						if ta, td := face.TypoAscent(), -face.TypoDescent(); ta > 0 || td > 0 {
+							emAsc, emDesc = ta, td
+						} else if ha, hd := face.HheaAscent(), -face.HheaDescent(); ha > 0 || hd > 0 {
+							emAsc, emDesc = ha, hd
+						}
 					}
+					glyphBaseY = slotTop + step*0.5 + (emAsc-emDesc)*size/2000.0
 				}
 				switch {
 				case vpStyle == vertPunctRotate90 || g.RotatedVertical:
@@ -2089,12 +2093,13 @@ func buildTextRenderDataWithDPI(t *SceneText, fonts *fontCatalog, fallbackDPI fl
 						ocx, ocy = oc.X, oc.Y
 					}
 					dstX := t.X + size*scaleX*0.5
-					dstY := curY - size*0.38
+					dstY := slotTop + step*0.5
 					gm = gfxgo.Translate(dstX, dstY).Mul(gfxgo.Rotate(math.Pi * 0.5)).Mul(gfxgo.Affine(size*scaleX, 0, skew, -size, 0, 0)).Mul(gfxgo.Translate(-ocx, -ocy))
-					slotBot = curY + size*0.15
+					slotBot = slotTop + step
 					slotCenter = dstY
-					lastVertBaseY = curY
+					lastVertBaseY = glyphBaseY
 					lastVertSlotTop = slotTop
+					lastVertStep = step
 					curY += step + t.CharSpacing
 				case vpStyle == vertPunctTopRight:
 					shiftX, shiftY := 0.52, 0.52
@@ -2103,26 +2108,30 @@ func buildTextRenderDataWithDPI(t *SceneText, fonts *fontCatalog, fallbackDPI fl
 						shiftX = 0.76 - oc.X
 						shiftY = 0.72 - oc.Y
 					}
-					gm = gfxgo.Affine(size*scaleX, 0, skew, -size, t.X, curY).Mul(gfxgo.Translate(shiftX, shiftY))
-					slotBot = curY + size*0.15
-					slotCenter = curY - size*0.38
-					lastVertBaseY = curY
+					gm = gfxgo.Affine(size*scaleX, 0, skew, -size, t.X, glyphBaseY).Mul(gfxgo.Translate(shiftX, shiftY))
+					slotBot = slotTop + step
+					slotCenter = slotTop + step*0.5
+					lastVertBaseY = glyphBaseY
 					lastVertSlotTop = slotTop
+					lastVertStep = step
 					curY += step + t.CharSpacing
-				case vMode == "eaVert" && !isCJKRune(g.Rune):
-					gm = gfxgo.Translate(t.X+size*0.2, curY-size*0.75).Mul(gfxgo.Rotate(math.Pi * 0.5)).Mul(gfxgo.Affine(size*scaleX, 0, skew, -size, 0, 0))
-					latinStep := math.Max(adv, size*0.6)
-					slotBot = slotTop + latinStep
-					slotCenter = 0.5 * (slotTop + slotBot)
-					lastVertBaseY = curY
+				case vm.RotateLatin:
+					colCenterX := t.X + size*scaleX*0.5
+					rotBaseX := colCenterX - 0.5*(ascMetric-descMetric)
+					gm = gfxgo.Translate(rotBaseX, slotTop).Mul(gfxgo.Rotate(math.Pi * 0.5)).Mul(gfxgo.Affine(size*scaleX, 0, skew, -size, 0, 0))
+					slotBot = slotTop + step
+					slotCenter = slotTop + step*0.5
+					lastVertBaseY = glyphBaseY
 					lastVertSlotTop = slotTop
-					curY += latinStep + t.CharSpacing
+					lastVertStep = step
+					curY += step + t.CharSpacing
 				default:
 					gm = gfxgo.Affine(size*scaleX, 0, skew, -size, t.X+effXOff, glyphBaseY-g.YOffset)
 					slotBot = slotTop + step
-					slotCenter = 0.5 * (slotTop + slotBot)
+					slotCenter = slotTop + step*0.5
 					lastVertBaseY = glyphBaseY
 					lastVertSlotTop = slotTop
+					lastVertStep = step
 					curY += step + t.CharSpacing
 				}
 				if slotBot > colBot {
@@ -2198,12 +2207,12 @@ func buildTextRenderDataWithDPI(t *SceneText, fonts *fontCatalog, fallbackDPI fl
 					descPt := math.Abs(face.Descent()) * size / 1000.0
 					bh := ascPt + descPt
 					if bh <= 0 {
-						ascPt = size * 0.85
-						bh = size
+						ascPt = ascMetric
+						bh = ascMetric + descMetric
 					}
 					rect = gfxgo.RectXYWH(t.X+gx+effXOff, baseY-ascPt-g.YOffset, bw, bh)
 				} else {
-					rect = gfxgo.RectXYWH(t.X+gx+effXOff, baseY-size*0.85-g.YOffset, bw, size)
+					rect = gfxgo.RectXYWH(t.X+gx+effXOff, baseY-ascMetric-g.YOffset, bw, ascMetric+descMetric)
 				}
 			}
 			res.bitmapGlyphs = append(res.bitmapGlyphs, textBitmapGlyph{bounds: rect, data: bmpData, format: bmpFmt})
@@ -2224,7 +2233,7 @@ func buildTextRenderDataWithDPI(t *SceneText, fonts *fontCatalog, fallbackDPI fl
 		lineW = measuredEnd
 	}
 	if lineW <= 0 && fonts != nil && t.Text != "" {
-		lineW = fonts.measureText(t.FontFamily, t.Bold, t.Italic, size, t.Text) * scaleX
+		lineW = fonts.measureTextWithWeight(t.FontFamily, t.Weight, t.Bold, t.Italic, size, t.Text) * scaleX
 	}
 	var fdB gfxgo.PathBuilder
 	uStyle := effectiveUnderlineStyle(t)
@@ -2410,7 +2419,10 @@ func buildTextRenderDataWithDPI(t *SceneText, fonts *fontCatalog, fallbackDPI fl
 				inWord := false
 				wStart, wEnd := 0.0, 0.0
 				for i, g := range glyphs {
-					gx := t.X + g.X*scaleX + float64(i)*t.CharSpacing
+					if isMarkFlags[i] {
+						continue
+					}
+					gx := t.X + glyphVisualX[i]
 					adv := g.Advance * scaleX
 					if g.Rune == ' ' || g.Rune == '\t' {
 						if inWord && wEnd > wStart {
@@ -2680,7 +2692,11 @@ func resolveSceneGlyphFaceAndGID(g SceneGlyph, t *SceneText, fonts *fontCatalog)
 		if fam == "" {
 			fam = t.FontFamily
 		}
-		return fonts.resolveGlyph(fam, t.Bold || g.Bold, t.Italic || g.Italic, g.Rune)
+		w := g.Weight
+		if w <= 0 {
+			w = t.Weight
+		}
+		return fonts.resolveGlyphWithWeight(fam, w, t.Bold || g.Bold, t.Italic || g.Italic, g.Rune)
 	}
 	return nil, gid
 }
@@ -2752,7 +2768,11 @@ func resolveSceneGlyphOutline(g SceneGlyph, t *SceneText, fonts *fontCatalog) (g
 		if fam == "" {
 			fam = t.FontFamily
 		}
-		rf, gid := fonts.resolveGlyph(fam, t.Bold || g.Bold, t.Italic || g.Italic, g.Rune)
+		w := g.Weight
+		if w <= 0 {
+			w = t.Weight
+		}
+		rf, gid := fonts.resolveGlyphWithWeight(fam, w, t.Bold || g.Bold, t.Italic || g.Italic, g.Rune)
 		if rf != nil {
 			if p, ok := fonts.glyphOutline(rf, gid); ok {
 				return p, rf
@@ -2787,7 +2807,7 @@ func computeImageCropRect(bounds, crop gfxgo.Rect) (gfxgo.Rect, bool) {
 	), true
 }
 
-// makeSVGTextResolver 构造将gfxgo/svg文本节点桥接至ooxgo fontCatalog矢量字形轮廓的回调函数
+// makeSVGTextResolver 构造将gfxgo/svg文本节点桥接至ooxgo fontCatalog矢量字形轮廓（含合成粗斜体）的回调函数
 // 入参: fonts 字体目录
 // 返回: func(context.Context, svg.TextSpan) (gfxgo.Path, error) SVG文本转矢量路径解析回调
 func makeSVGTextResolver(fonts *fontCatalog) func(context.Context, svg.TextSpan) (gfxgo.Path, error) {
@@ -2803,7 +2823,24 @@ func makeSVGTextResolver(fonts *fontCatalog) func(context.Context, svg.TextSpan)
 			size = 12
 		}
 		fw := strings.ToLower(strings.TrimSpace(span.FontWeight))
-		bold := fw == "bold" || fw == "bolder" || fw == "700" || fw == "800" || fw == "900"
+		weight := 0
+		if numW, err := strconv.Atoi(fw); err == nil && numW >= 100 && numW <= 900 {
+			weight = numW
+		} else {
+			switch fw {
+			case "bold", "bolder":
+				weight = 700
+			case "semibold", "demibold":
+				weight = 600
+			case "medium":
+				weight = 500
+			case "light", "lighter":
+				weight = 300
+			case "normal":
+				weight = 400
+			}
+		}
+		bold := weight >= 600
 		fs := strings.ToLower(strings.TrimSpace(span.FontStyle))
 		italic := fs == "italic" || fs == "oblique"
 		family := span.FontFamily
@@ -2811,7 +2848,7 @@ func makeSVGTextResolver(fonts *fontCatalog) func(context.Context, svg.TextSpan)
 			family = strings.TrimSpace(family[:idx])
 		}
 		family = strings.Trim(family, `"' `)
-		posGlyphs, totalW := fonts.measureRunes(family, bold, italic, size, span.Text)
+		posGlyphs, totalW := fonts.measureRunesWithWeight(family, weight, bold, italic, size, span.Text, false)
 		startX := span.X
 		switch strings.ToLower(strings.TrimSpace(span.TextAnchor)) {
 		case "middle":
@@ -2819,6 +2856,7 @@ func makeSVGTextResolver(fonts *fontCatalog) func(context.Context, svg.TextSpan)
 		case "end":
 			startX -= totalW
 		}
+		_, effBold, effItalic := resolveEffectiveStyle(family, weight, bold, italic)
 		var pb gfxgo.PathBuilder
 		for _, pg := range posGlyphs {
 			if pg.Face == nil || pg.GID == 0 {
@@ -2829,11 +2867,21 @@ func makeSVGTextResolver(fonts *fontCatalog) func(context.Context, svg.TextSpan)
 				continue
 			}
 			skew := 0.0
-			if italic && !pg.Face.Info.Italic {
+			if effItalic && !pg.Face.Info.Italic {
 				skew = syntheticItalicSkew * size
 			}
 			gm := gfxgo.Affine(size, 0, skew, -size, startX+pg.X+pg.XOffset, span.Y-pg.YOffset)
 			pb.AddPath(outline, gm)
+			synBold := effBold && !pg.Face.Info.Bold && basefont.EffectiveWeight(pg.Face.Info.Weight, pg.Face.Info.Bold) < 600
+			if synBold {
+				if expanded, serr := gfxgo.StrokePath(outline.Transform(gm), gfxgo.StrokeStyle{
+					Width: size * syntheticBoldRatio,
+					Cap:   gfxgo.CapRound,
+					Join:  gfxgo.JoinRound,
+				}); serr == nil && !expanded.Empty() {
+					pb.AddPath(expanded, gfxgo.Identity())
+				}
+			}
 		}
 		return pb.Build(), nil
 	}
@@ -3292,14 +3340,20 @@ func estimateTextBounds(t *SceneText, fonts *fontCatalog) gfxgo.Rect {
 	w := t.Width
 	if w <= 0 {
 		if fonts != nil && t.Text != "" {
-			w = fonts.measureText(t.FontFamily, t.Bold, t.Italic, size, t.Text)
+			w = fonts.measureTextWithWeight(t.FontFamily, t.Weight, t.Bold, t.Italic, size, t.Text)
 		} else {
 			w = size
 		}
 	}
 	h := t.Height
 	if h <= 0 {
-		h = size * 1.2
+		if fonts != nil {
+			asc, desc, _ := fonts.lineMetricsWithWeight(t.FontFamily, t.Weight, t.Bold, t.Italic, size)
+			h = asc + desc
+		}
+		if h <= 0 {
+			h = size * 1.2
+		}
 	}
 	return gfxgo.RectXYWH(t.X, t.Y, w, h)
 }
@@ -3862,10 +3916,10 @@ func (r *Renderer) effectiveWarning(optWarn WarningFunc, fonts *fontCatalog) War
 	return nil
 }
 
-// fontsFor 按本次覆盖渲染选项复用默认字体目录或派生带新字体与诊断配置的字体目录
-// 入参: opts 覆盖渲染选项, base 渲染器默认字体目录
-// 返回: *fontCatalog 生效字体目录, WarningFunc 生效诊断回调
-func (r *Renderer) fontsFor(opts RenderOptions, base *fontCatalog) (*fontCatalog, WarningFunc) {
+// baseFontSettings 提取渲染器当前的基准字体选项与默认诊断回调
+// 入参: base 渲染器默认字体目录
+// 返回: FontOptions 基准字体选项, WarningFunc 基准诊断回调
+func (r *Renderer) baseFontSettings(base *fontCatalog) (FontOptions, WarningFunc) {
 	var baseOpts FontOptions
 	var baseWarn WarningFunc
 	if base != nil {
@@ -3878,6 +3932,14 @@ func (r *Renderer) fontsFor(opts RenderOptions, base *fontCatalog) (*fontCatalog
 	if baseWarn == nil && r != nil {
 		baseWarn = r.opts.Warning
 	}
+	return baseOpts, baseWarn
+}
+
+// fontsFor 按本次覆盖渲染选项复用默认字体目录或派生带新字体与诊断配置的字体目录
+// 入参: opts 覆盖渲染选项, base 渲染器默认字体目录
+// 返回: *fontCatalog 生效字体目录, WarningFunc 生效诊断回调
+func (r *Renderer) fontsFor(opts RenderOptions, base *fontCatalog) (*fontCatalog, WarningFunc) {
+	baseOpts, baseWarn := r.baseFontSettings(base)
 	return resolveRenderFonts(base, baseOpts, baseWarn, opts)
 }
 
@@ -3885,18 +3947,7 @@ func (r *Renderer) fontsFor(opts RenderOptions, base *fontCatalog) (*fontCatalog
 // 入参: opts SVG导出选项, base 渲染器默认字体目录
 // 返回: *fontCatalog 生效字体目录, WarningFunc 生效诊断回调
 func (r *Renderer) fontsForSVG(opts SVGOptions, base *fontCatalog) (*fontCatalog, WarningFunc) {
-	var baseOpts FontOptions
-	var baseWarn WarningFunc
-	if base != nil {
-		baseOpts = base.opts
-		baseWarn = base.warning
-	} else if r != nil && r.reader != nil {
-		baseOpts = r.reader.fontOpts
-		baseWarn = r.reader.warning
-	}
-	if baseWarn == nil && r != nil {
-		baseWarn = r.opts.Warning
-	}
+	baseOpts, baseWarn := r.baseFontSettings(base)
 	return resolveSVGFonts(base, baseOpts, baseWarn, opts)
 }
 
@@ -4043,7 +4094,7 @@ func (c *renderImageCache) loadSVG(ctx context.Context, data []byte, fonts *font
 			}
 		}
 	}
-	entry := &cachedSVGDoc{doc: doc, scene: scene, w: w, h: h}
+	entry := &cachedSVGDoc{scene: scene, w: w, h: h}
 	c.mu.Lock()
 	if old, ok := c.svgs[key]; ok {
 		c.mu.Unlock()
@@ -5223,7 +5274,7 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 	baseY := t.Baseline
 	if baseY == 0 {
 		if w.fonts != nil {
-			asc, _, _ := w.fonts.lineMetrics(t.FontFamily, t.Bold, t.Italic, size)
+			asc, _, _ := w.fonts.lineMetricsWithWeight(t.FontFamily, t.Weight, t.Bold, t.Italic, size)
 			baseY = t.Y + asc
 		} else {
 			baseY = t.Y + size*0.85
@@ -5269,7 +5320,11 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 			w.writeEscaped(&w.body, svgFontFamilyValue(t.FontFamily, t.Text))
 			w.body.WriteByte('"')
 		}
-		if t.Bold {
+		if t.Weight > 0 && t.Weight != 400 {
+			w.body.WriteString(` font-weight="`)
+			w.body.WriteString(strconv.Itoa(t.Weight))
+			w.body.WriteByte('"')
+		} else if t.Bold {
 			w.body.WriteString(` font-weight="bold"`)
 		}
 		if t.Italic {

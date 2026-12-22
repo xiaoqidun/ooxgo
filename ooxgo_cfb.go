@@ -66,7 +66,6 @@ type cfbDirEntry struct {
 
 // cfbStreamMeta 保存复合文档中可定位流的元数据
 type cfbStreamMeta struct {
-	name        string
 	startSector uint32
 	size        uint64
 }
@@ -856,7 +855,7 @@ func (c *cfbReader) walkDirTree(entries []cfbDirEntry, id uint32, prefix string,
 	}
 	switch e.objectType {
 	case cfbObjStream:
-		meta := &cfbStreamMeta{name: fullName, startSector: e.startSector, size: e.streamSize}
+		meta := &cfbStreamMeta{startSector: e.startSector, size: e.streamSize}
 		c.byName[fullName] = meta
 		c.byLower[strings.ToLower(fullName)] = meta
 	case cfbObjStorage:

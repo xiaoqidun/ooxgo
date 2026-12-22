@@ -134,22 +134,36 @@ type pptBuiltinTableStyleSpec struct {
 	Accent2 string
 }
 
+// pptTableStyleRef 表示表格样式中的fillRef或lnRef主题格式方案索引与基准色
+type pptTableStyleRef struct {
+	Has   bool
+	Idx   int
+	Color dmlColorSpec
+}
+
 // pptTablePartStyle 表示PowerPoint表格单个分区的填充、边框与文字样式
 type pptTablePartStyle struct {
-	Fill         dmlFill
-	Left         dmlStroke
-	Right        dmlStroke
-	Top          dmlStroke
-	Bottom       dmlStroke
-	InsideH      dmlStroke
-	InsideV      dmlStroke
-	HasTextColor bool
-	TextColor    dmlColorSpec
-	HasBold      bool
-	Bold         bool
-	HasItalic    bool
-	Italic       bool
-	FontRef      string
+	Fill            dmlFill
+	FillRef         pptTableStyleRef
+	Left            dmlStroke
+	Right           dmlStroke
+	Top             dmlStroke
+	Bottom          dmlStroke
+	InsideH         dmlStroke
+	InsideV         dmlStroke
+	BorderRefs      [6]pptTableStyleRef
+	HasTextColor    bool
+	TextColor       dmlColorSpec
+	HasFontRefColor bool
+	FontRefColor    dmlColorSpec
+	HasBold         bool
+	Bold            bool
+	HasItalic       bool
+	Italic          bool
+	FontRef         string
+	FontLatin       string
+	FontEA          string
+	FontCS          string
 }
 
 // pptTableStyle 表示PowerPoint完整表格样式及全部13个分区覆盖定义
@@ -157,6 +171,7 @@ type pptTableStyle struct {
 	ID       string
 	Name     string
 	TblBg    dmlFill
+	TblBgRef pptTableStyleRef
 	WholeTbl *pptTablePartStyle
 	Band1H   *pptTablePartStyle
 	Band2H   *pptTablePartStyle
@@ -174,15 +189,22 @@ type pptTableStyle struct {
 
 // pptTableCellResolvedStyle 表示表格单个单元格合并全部生效分区后的最终视觉样式
 type pptTableCellResolvedStyle struct {
-	HasFill      bool
-	Fill         ScenePaint
-	Borders      [4]*SceneStroke
-	HasTextColor bool
-	TextColor    gfxgo.Color
-	HasBold      bool
-	Bold         bool
-	HasItalic    bool
-	Italic       bool
+	HasFill         bool
+	Fill            ScenePaint
+	Borders         [4]*SceneStroke
+	HasTextColor    bool
+	TextColor       gfxgo.Color
+	HasBold         bool
+	Bold            bool
+	HasItalic       bool
+	Italic          bool
+	HasFontRef      bool
+	FontRef         string
+	HasFontRefColor bool
+	FontRefColor    gfxgo.Color
+	FontLatin       string
+	FontEA          string
+	FontCS          string
 }
 
 // xlsxBuiltinTableStyle 表示Excel超级表内置样式在指定主题下求值后的完整视觉配置
@@ -287,7 +309,7 @@ func scanPPTTableStyle(sc *xmlScanner) *pptTableStyle {
 			if depth == 1 {
 				switch string(sc.local) {
 				case "tblBg":
-					ts.TblBg = scanPPTTableBg(sc)
+					ts.TblBg, ts.TblBgRef = scanPPTTableBg(sc)
 					continue
 				case "wholeTbl":
 					ts.WholeTbl = scanPPTTablePartStyle(sc)
@@ -340,13 +362,14 @@ func scanPPTTableStyle(sc *xmlScanner) *pptTableStyle {
 	return ts
 }
 
-// scanPPTTableBg 扫描<a:tblBg>表格整体背景填充
+// scanPPTTableBg 扫描<a:tblBg>表格整体背景填充或主题fillRef引用
 // 入参: sc 处于tblBg起始标签的XML扫描器
-// 返回: dmlFill 表格整体背景填充样式
-func scanPPTTableBg(sc *xmlScanner) dmlFill {
+// 返回: dmlFill 直接填充样式, pptTableStyleRef 主题填充引用
+func scanPPTTableBg(sc *xmlScanner) (dmlFill, pptTableStyleRef) {
 	var fill dmlFill
+	var ref pptTableStyleRef
 	if sc.kind != xmlStart {
-		return fill
+		return fill, ref
 	}
 	depth := 1
 	for depth > 0 && sc.next() {
@@ -354,11 +377,13 @@ func scanPPTTableBg(sc *xmlScanner) dmlFill {
 		case xmlStart, xmlSelfClose:
 			if depth == 1 {
 				if sc.isLocal("fillRef") {
-					fill = scanPPTTableFillRef(sc)
+					ref = scanPPTTableFillRef(sc)
+					fill = dmlFill{}
 					continue
 				}
 				if isDMLFillTag(sc.local) {
 					fill = scanDMLFill(sc)
+					ref = pptTableStyleRef{}
 					continue
 				}
 			}
@@ -369,7 +394,7 @@ func scanPPTTableBg(sc *xmlScanner) dmlFill {
 			depth--
 		}
 	}
-	return fill
+	return fill, ref
 }
 
 // scanPPTTablePartStyle 扫描单个表格分区的<a:tcTxStyle>与<a:tcStyle>样式定义
@@ -437,12 +462,39 @@ func scanPPTTableCellTextStyle(sc *xmlScanner, ps *pptTablePartStyle) {
 					ps.FontRef = sc.attrValue("idx")
 					if sc.kind == xmlStart {
 						c := scanChildDMLColor(sc)
-						if c.Kind != dmlColorNone && !ps.HasTextColor {
-							ps.HasTextColor = true
-							ps.TextColor = c
+						if c.Kind != dmlColorNone {
+							ps.HasFontRefColor = true
+							ps.FontRefColor = c
+							if !ps.HasTextColor {
+								ps.HasTextColor = true
+								ps.TextColor = c
+							}
 						}
 						continue
 					}
+				} else if sc.isLocal("font") && sc.kind == xmlStart {
+					fDepth := 1
+					for fDepth > 0 && sc.next() {
+						switch sc.kind {
+						case xmlStart, xmlSelfClose:
+							if fDepth == 1 {
+								switch string(sc.local) {
+								case "latin":
+									ps.FontLatin = sc.attrValue("typeface")
+								case "ea":
+									ps.FontEA = sc.attrValue("typeface")
+								case "cs":
+									ps.FontCS = sc.attrValue("typeface")
+								}
+							}
+							if sc.kind == xmlStart {
+								fDepth++
+							}
+						case xmlEnd:
+							fDepth--
+						}
+					}
+					continue
 				} else if isDMLColorTag(sc.local) {
 					c := scanDMLColorElement(sc)
 					if c.Kind != dmlColorNone {
@@ -478,9 +530,11 @@ func scanPPTTableCellStyle(sc *xmlScanner, ps *pptTablePartStyle) {
 					continue
 				case "fill":
 					ps.Fill = scanPPTTableFillContainer(sc)
+					ps.FillRef = pptTableStyleRef{}
 					continue
 				case "fillRef":
-					ps.Fill = scanPPTTableFillRef(sc)
+					ps.FillRef = scanPPTTableFillRef(sc)
+					ps.Fill = dmlFill{}
 					continue
 				}
 			}
@@ -506,22 +560,22 @@ func scanPPTTableBorders(sc *xmlScanner, ps *pptTablePartStyle) {
 			if depth == 1 {
 				switch string(sc.local) {
 				case "left":
-					ps.Left = scanPPTTableBorderEdge(sc)
+					ps.Left, ps.BorderRefs[3] = scanPPTTableBorderEdge(sc)
 					continue
 				case "right":
-					ps.Right = scanPPTTableBorderEdge(sc)
+					ps.Right, ps.BorderRefs[1] = scanPPTTableBorderEdge(sc)
 					continue
 				case "top":
-					ps.Top = scanPPTTableBorderEdge(sc)
+					ps.Top, ps.BorderRefs[0] = scanPPTTableBorderEdge(sc)
 					continue
 				case "bottom":
-					ps.Bottom = scanPPTTableBorderEdge(sc)
+					ps.Bottom, ps.BorderRefs[2] = scanPPTTableBorderEdge(sc)
 					continue
 				case "insideH":
-					ps.InsideH = scanPPTTableBorderEdge(sc)
+					ps.InsideH, ps.BorderRefs[4] = scanPPTTableBorderEdge(sc)
 					continue
 				case "insideV":
-					ps.InsideV = scanPPTTableBorderEdge(sc)
+					ps.InsideV, ps.BorderRefs[5] = scanPPTTableBorderEdge(sc)
 					continue
 				}
 			}
@@ -536,11 +590,12 @@ func scanPPTTableBorders(sc *xmlScanner, ps *pptTablePartStyle) {
 
 // scanPPTTableBorderEdge 扫描单条表格边框容器内的<a:ln>或<a:lnRef>定义
 // 入参: sc 处于边框边容器起始标签的XML扫描器
-// 返回: dmlStroke 单边边框描边样式
-func scanPPTTableBorderEdge(sc *xmlScanner) dmlStroke {
+// 返回: dmlStroke 直接描边样式, pptTableStyleRef 主题线条引用
+func scanPPTTableBorderEdge(sc *xmlScanner) (dmlStroke, pptTableStyleRef) {
 	var st dmlStroke
+	var ref pptTableStyleRef
 	if sc.kind != xmlStart {
-		return st
+		return st, ref
 	}
 	depth := 1
 	for depth > 0 && sc.next() {
@@ -549,10 +604,12 @@ func scanPPTTableBorderEdge(sc *xmlScanner) dmlStroke {
 			if depth == 1 {
 				if sc.isLocal("ln") {
 					st = scanDMLStroke(sc)
+					ref = pptTableStyleRef{}
 					continue
 				}
 				if sc.isLocal("lnRef") {
-					st = scanPPTTableLineRef(sc)
+					ref = scanPPTTableLineRef(sc)
+					st = dmlStroke{}
 					continue
 				}
 			}
@@ -563,7 +620,7 @@ func scanPPTTableBorderEdge(sc *xmlScanner) dmlStroke {
 			depth--
 		}
 	}
-	return st
+	return st, ref
 }
 
 // scanPPTTableFillContainer 扫描<a:fill>容器内的DrawingML填充元素
@@ -592,53 +649,28 @@ func scanPPTTableFillContainer(sc *xmlScanner) dmlFill {
 	return fill
 }
 
-// scanPPTTableFillRef 扫描<a:fillRef>主题填充引用并转换为dmlFill
+// scanPPTTableFillRef 扫描<a:fillRef>主题格式方案填充索引与phClr基准色
 // 入参: sc 处于fillRef事件的XML扫描器
-// 返回: dmlFill 转换后的填充样式
-func scanPPTTableFillRef(sc *xmlScanner) dmlFill {
+// 返回: pptTableStyleRef 主题填充引用定义
+func scanPPTTableFillRef(sc *xmlScanner) pptTableStyleRef {
 	idx, _ := parseIntBytes(attrOrEmpty(sc, "idx"))
 	var c dmlColorSpec
 	if sc.kind == xmlStart {
 		c = scanChildDMLColor(sc)
 	}
-	if idx == 0 {
-		return dmlFill{Kind: dmlFillNone}
-	}
-	if c.Kind != dmlColorNone {
-		return dmlFill{Kind: dmlFillSolid, Color: c}
-	}
-	return dmlFill{}
+	return pptTableStyleRef{Has: true, Idx: int(idx), Color: c}
 }
 
-// scanPPTTableLineRef 扫描<a:lnRef>主题线条引用并转换为dmlStroke
+// scanPPTTableLineRef 扫描<a:lnRef>主题格式方案描边索引与phClr基准色
 // 入参: sc 处于lnRef事件的XML扫描器
-// 返回: dmlStroke 转换后的描边样式
-func scanPPTTableLineRef(sc *xmlScanner) dmlStroke {
+// 返回: pptTableStyleRef 主题描边引用定义
+func scanPPTTableLineRef(sc *xmlScanner) pptTableStyleRef {
 	idx, _ := parseIntBytes(attrOrEmpty(sc, "idx"))
 	var c dmlColorSpec
 	if sc.kind == xmlStart {
 		c = scanChildDMLColor(sc)
 	}
-	if idx == 0 {
-		return dmlStroke{HasLine: true, NoFill: true}
-	}
-	w := 0.75
-	if idx == 2 {
-		w = 1.0
-	} else if idx >= 3 {
-		w = 1.5
-	}
-	if c.Kind != dmlColorNone {
-		return dmlStroke{
-			HasLine:  true,
-			Width:    w,
-			Fill:     dmlFill{Kind: dmlFillSolid, Color: c},
-			Cap:      gfxgo.CapButt,
-			Join:     gfxgo.JoinMiter,
-			MiterLim: 8.0,
-		}
-	}
-	return dmlStroke{}
+	return pptTableStyleRef{Has: true, Idx: int(idx), Color: c}
 }
 
 // ensurePPTBuiltinTableStyles 按需构建并缓存全部74种PowerPoint标准内置表格样式
@@ -662,10 +694,8 @@ func lookupPPTTableStyle(styleID string, custom map[string]*pptTableStyle) *pptT
 	if key == "" {
 		return nil
 	}
-	if custom != nil {
-		if ts, ok := custom[key]; ok && ts != nil {
-			return ts
-		}
+	if ts := custom[key]; ts != nil {
+		return ts
 	}
 	builtins := ensurePPTBuiltinTableStyles()
 	if ts, ok := builtins[key]; ok {
@@ -674,131 +704,243 @@ func lookupPPTTableStyle(styleID string, custom map[string]*pptTableStyle) *pptT
 	return nil
 }
 
-// resolvePPTTableCellStyle 按ECMA-376分区优先级计算PowerPoint表格指定单元格的最终填充、边框与文字样式
-// 入参: style 表格样式定义, row 单元格0基行索引, col 单元格0基列索引, numRows 表格总行数, numCols 表格总列数, firstRow 是否启用标题行, lastRow 是否启用汇总行, firstCol 是否启用首列强调, lastCol 是否启用末列强调, bandRow 是否启用镶边行, bandCol 是否启用镶边列, theme 文档主题数据, clrMap 颜色槽位映射表
+// resolvePPTTableFill 结合主题fmtScheme与phClr基准色求值表格直接填充或fillRef引用
+// 入参: fill 直接填充样式, ref 主题填充引用, bounds 局部包围盒, theme 文档主题数据, clrMap 颜色槽位映射表
+// 返回: ScenePaint 求值后的画刷, bool 是否有有效填充, bool 是否显式清除填充
+func resolvePPTTableFill(fill dmlFill, ref pptTableStyleRef, bounds gfxgo.Rect, theme *themeData, clrMap map[string]string) (ScenePaint, bool, bool) {
+	if ref.Has {
+		if ref.Idx == 0 {
+			return ScenePaint{}, false, true
+		}
+		var phColor *gfxgo.Color
+		if ref.Color.Kind != dmlColorNone {
+			if c, ok := theme.resolveColor(ref.Color, clrMap, nil); ok {
+				phColor = &c
+			}
+		}
+		if tmpl, ok := theme.lookupFmtFill(ref.Idx); ok {
+			if tmpl.Kind == dmlFillNone {
+				return ScenePaint{}, false, true
+			}
+			p := dmlFillToScenePaint(tmpl, bounds, theme, clrMap, phColor)
+			if p.Kind != ScenePaintNone {
+				return p, true, false
+			}
+		}
+		if phColor != nil {
+			return SolidScenePaint(*phColor), true, false
+		}
+		return ScenePaint{}, false, false
+	}
+	if fill.Kind == dmlFillNone {
+		return ScenePaint{}, false, true
+	}
+	if fill.Kind != dmlFillInherit {
+		p := dmlFillToScenePaint(fill, bounds, theme, clrMap, nil)
+		if p.Kind != ScenePaintNone {
+			return p, true, false
+		}
+	}
+	return ScenePaint{}, false, false
+}
+
+// resolvePPTTableStroke 结合主题fmtScheme与phClr基准色求值表格直接描边或lnRef引用
+// 入参: st 直接描边样式, ref 主题描边引用, bounds 局部包围盒, theme 文档主题数据, clrMap 颜色槽位映射表
+// 返回: *SceneStroke 求值后的描边, bool 是否有有效描边, bool 是否显式清除描边
+func resolvePPTTableStroke(st dmlStroke, ref pptTableStyleRef, bounds gfxgo.Rect, theme *themeData, clrMap map[string]string) (*SceneStroke, bool, bool) {
+	if ref.Has {
+		if ref.Idx == 0 {
+			return nil, false, true
+		}
+		var phColor *gfxgo.Color
+		if ref.Color.Kind != dmlColorNone {
+			if c, ok := theme.resolveColor(ref.Color, clrMap, nil); ok {
+				phColor = &c
+			}
+		}
+		if tmpl, ok := theme.lookupFmtLine(ref.Idx); ok {
+			if tmpl.NoFill {
+				return nil, false, true
+			}
+			if ss := dmlStrokeToSceneStroke(tmpl, bounds, theme, clrMap, phColor); ss != nil {
+				return ss, true, false
+			}
+		}
+		if phColor != nil {
+			w := 0.5
+			if ref.Idx == 2 {
+				w = 1.0
+			} else if ref.Idx >= 3 {
+				w = 1.5
+			}
+			return &SceneStroke{
+				Paint:      SolidScenePaint(*phColor),
+				Width:      w,
+				Cap:        gfxgo.CapButt,
+				Join:       gfxgo.JoinMiter,
+				MiterLimit: 8.0,
+			}, true, false
+		}
+		return nil, false, false
+	}
+	if !st.HasLine {
+		return nil, false, false
+	}
+	if st.NoFill {
+		return nil, false, true
+	}
+	if ss := dmlStrokeToSceneStroke(st, bounds, theme, clrMap, nil); ss != nil {
+		return ss, true, false
+	}
+	return nil, false, false
+}
+
+// resolvePPTTableCellStyleBand 按ECMA-376分区优先级与条纹步长计算PowerPoint表格指定单元格的最终样式
+// 入参: style 表格样式定义, row 单元格0基行索引, col 单元格0基列索引, numRows 表格总行数, numCols 表格总列数, firstRow 是否启用标题行, lastRow 是否启用汇总行, firstCol 是否启用首列强调, lastCol 是否启用末列强调, bandRow 是否启用镶边行, bandCol 是否启用镶边列, rowBandSize 行条纹步长, colBandSize 列条纹步长, theme 文档主题数据, clrMap 颜色槽位映射表
 // 返回: pptTableCellResolvedStyle 合并后的单元格最终视觉样式
-func resolvePPTTableCellStyle(style *pptTableStyle, row, col, numRows, numCols int, firstRow, lastRow, firstCol, lastCol, bandRow, bandCol bool, theme *themeData, clrMap map[string]string) pptTableCellResolvedStyle {
+func resolvePPTTableCellStyleBand(style *pptTableStyle, row, col, numRows, numCols int, firstRow, lastRow, firstCol, lastCol, bandRow, bandCol bool, rowBandSize, colBandSize int, theme *themeData, clrMap map[string]string) pptTableCellResolvedStyle {
 	var out pptTableCellResolvedStyle
 	if style == nil {
 		return out
 	}
-	if style.TblBg.Kind != dmlFillInherit && style.TblBg.Kind != dmlFillNone {
-		p := dmlFillToScenePaint(style.TblBg, gfxgo.RectXYWH(0, 0, 100, 100), theme, clrMap, nil)
-		if p.Kind != ScenePaintNone {
-			out.HasFill = true
-			out.Fill = p
-		}
+	if rowBandSize <= 0 {
+		rowBandSize = 1
 	}
-	applyPPTTablePartToCell(&out, style.WholeTbl, row, col, numRows, numCols, theme, clrMap)
+	if colBandSize <= 0 {
+		colBandSize = 1
+	}
+	unitRect := gfxgo.RectXYWH(0, 0, 100, 100)
+	if p, ok, _ := resolvePPTTableFill(style.TblBg, style.TblBgRef, unitRect, theme, clrMap); ok {
+		out.HasFill = true
+		out.Fill = p
+	}
+	applyPPTTablePartToCell(&out, style.WholeTbl, row == 0, col == numCols-1, row == numRows-1, col == 0, theme, clrMap)
 	if bandCol {
-		colIdx := col
+		dataC0 := 0
 		if firstCol {
-			colIdx--
+			dataC0 = 1
 		}
-		if colIdx >= 0 && !(lastCol && col == numCols-1) {
-			if colIdx%2 == 0 {
-				applyPPTTablePartToCell(&out, style.Band1V, row, col, numRows, numCols, theme, clrMap)
-			} else {
-				applyPPTTablePartToCell(&out, style.Band2V, row, col, numRows, numCols, theme, clrMap)
+		dataC1 := numCols - 1
+		if lastCol {
+			dataC1 = numCols - 2
+		}
+		if col >= dataC0 && col <= dataC1 {
+			bandIdx := (col - dataC0) / colBandSize
+			bandC0 := dataC0 + bandIdx*colBandSize
+			bandC1 := bandC0 + colBandSize - 1
+			if bandC1 > dataC1 {
+				bandC1 = dataC1
 			}
+			part := style.Band1V
+			if bandIdx%2 == 1 {
+				part = style.Band2V
+			}
+			applyPPTTablePartToCell(&out, part, row == 0, col == bandC1, row == numRows-1, col == bandC0, theme, clrMap)
 		}
 	}
 	if bandRow {
-		rowIdx := row
+		dataR0 := 0
 		if firstRow {
-			rowIdx--
+			dataR0 = 1
 		}
-		if rowIdx >= 0 && !(lastRow && row == numRows-1) {
-			if rowIdx%2 == 0 {
-				applyPPTTablePartToCell(&out, style.Band1H, row, col, numRows, numCols, theme, clrMap)
-			} else {
-				applyPPTTablePartToCell(&out, style.Band2H, row, col, numRows, numCols, theme, clrMap)
+		dataR1 := numRows - 1
+		if lastRow {
+			dataR1 = numRows - 2
+		}
+		if row >= dataR0 && row <= dataR1 {
+			bandIdx := (row - dataR0) / rowBandSize
+			bandR0 := dataR0 + bandIdx*rowBandSize
+			bandR1 := bandR0 + rowBandSize - 1
+			if bandR1 > dataR1 {
+				bandR1 = dataR1
 			}
+			part := style.Band1H
+			if bandIdx%2 == 1 {
+				part = style.Band2H
+			}
+			applyPPTTablePartToCell(&out, part, row == bandR0, col == numCols-1, row == bandR1, col == 0, theme, clrMap)
 		}
 	}
 	if firstCol && col == 0 {
-		applyPPTTablePartToCell(&out, style.FirstCol, row, col, numRows, numCols, theme, clrMap)
+		applyPPTTablePartToCell(&out, style.FirstCol, row == 0, true, row == numRows-1, true, theme, clrMap)
 	}
 	if lastCol && col == numCols-1 {
-		applyPPTTablePartToCell(&out, style.LastCol, row, col, numRows, numCols, theme, clrMap)
+		applyPPTTablePartToCell(&out, style.LastCol, row == 0, true, row == numRows-1, true, theme, clrMap)
 	}
 	if lastRow && row == numRows-1 {
-		applyPPTTablePartToCell(&out, style.LastRow, row, col, numRows, numCols, theme, clrMap)
+		applyPPTTablePartToCell(&out, style.LastRow, true, col == numCols-1, true, col == 0, theme, clrMap)
 	}
 	if firstRow && row == 0 {
-		applyPPTTablePartToCell(&out, style.FirstRow, row, col, numRows, numCols, theme, clrMap)
+		applyPPTTablePartToCell(&out, style.FirstRow, true, col == numCols-1, true, col == 0, theme, clrMap)
 	}
 	if firstRow && firstCol && row == 0 && col == 0 {
-		applyPPTTablePartToCell(&out, style.NWCell, row, col, numRows, numCols, theme, clrMap)
+		applyPPTTablePartToCell(&out, style.NWCell, true, true, true, true, theme, clrMap)
 	}
 	if firstRow && lastCol && row == 0 && col == numCols-1 {
-		applyPPTTablePartToCell(&out, style.NECell, row, col, numRows, numCols, theme, clrMap)
+		applyPPTTablePartToCell(&out, style.NECell, true, true, true, true, theme, clrMap)
 	}
 	if lastRow && firstCol && row == numRows-1 && col == 0 {
-		applyPPTTablePartToCell(&out, style.SWCell, row, col, numRows, numCols, theme, clrMap)
+		applyPPTTablePartToCell(&out, style.SWCell, true, true, true, true, theme, clrMap)
 	}
 	if lastRow && lastCol && row == numRows-1 && col == numCols-1 {
-		applyPPTTablePartToCell(&out, style.SECell, row, col, numRows, numCols, theme, clrMap)
+		applyPPTTablePartToCell(&out, style.SECell, true, true, true, true, theme, clrMap)
 	}
 	return out
 }
 
-// applyPPTTablePartToCell 将单个表格分区的填充、四边边框与文字样式叠加到单元格解析结果
-// 入参: dst 目标单元格解析样式, part 表格分区样式, row 单元格0基行索引, col 单元格0基列索引, numRows 表格总行数, numCols 表格总列数, theme 文档主题数据, clrMap 颜色槽位映射表
-func applyPPTTablePartToCell(dst *pptTableCellResolvedStyle, part *pptTablePartStyle, row, col, numRows, numCols int, theme *themeData, clrMap map[string]string) {
+// applyPPTTablePartToCell 按当前条件子区域四边边界将表格分区的填充、边框与文字样式叠加到单元格解析结果
+// 入参: dst 目标单元格解析样式, part 表格分区样式, atTop 是否处于子区域顶边, atRight 是否处于子区域右边, atBottom 是否处于子区域底边, atLeft 是否处于子区域左边, theme 文档主题数据, clrMap 颜色槽位映射表
+func applyPPTTablePartToCell(dst *pptTableCellResolvedStyle, part *pptTablePartStyle, atTop, atRight, atBottom, atLeft bool, theme *themeData, clrMap map[string]string) {
 	if part == nil {
 		return
 	}
 	unitRect := gfxgo.RectXYWH(0, 0, 100, 100)
-	if part.Fill.Kind == dmlFillNone {
+	if p, hasFill, clearFill := resolvePPTTableFill(part.Fill, part.FillRef, unitRect, theme, clrMap); clearFill {
 		dst.HasFill = false
 		dst.Fill = ScenePaint{}
-	} else if part.Fill.Kind != dmlFillInherit {
-		p := dmlFillToScenePaint(part.Fill, unitRect, theme, clrMap, nil)
-		if p.Kind != ScenePaintNone {
-			dst.HasFill = true
-			dst.Fill = p
-		}
+	} else if hasFill {
+		dst.HasFill = true
+		dst.Fill = p
 	}
-	applyEdge := func(idx int, st dmlStroke) {
-		if !st.HasLine {
-			return
-		}
-		if st.NoFill {
+	applyEdge := func(idx int, st dmlStroke, ref pptTableStyleRef) {
+		ss, hasLine, clearLine := resolvePPTTableStroke(st, ref, unitRect, theme, clrMap)
+		if clearLine {
 			dst.Borders[idx] = nil
 			return
 		}
-		if ss := dmlStrokeToSceneStroke(st, unitRect, theme, clrMap, nil); ss != nil {
+		if hasLine {
 			dst.Borders[idx] = ss
 		}
 	}
-	if row == 0 {
-		applyEdge(0, part.Top)
-	} else if part.InsideH.HasLine {
-		applyEdge(0, part.InsideH)
+	if atTop {
+		applyEdge(0, part.Top, part.BorderRefs[0])
 	} else {
-		applyEdge(0, part.Top)
+		applyEdge(0, part.InsideH, part.BorderRefs[4])
 	}
-	if col == numCols-1 {
-		applyEdge(1, part.Right)
-	} else if part.InsideV.HasLine {
-		applyEdge(1, part.InsideV)
+	if atRight {
+		applyEdge(1, part.Right, part.BorderRefs[1])
 	} else {
-		applyEdge(1, part.Right)
+		applyEdge(1, part.InsideV, part.BorderRefs[5])
 	}
-	if row == numRows-1 {
-		applyEdge(2, part.Bottom)
-	} else if part.InsideH.HasLine {
-		applyEdge(2, part.InsideH)
+	if atBottom {
+		applyEdge(2, part.Bottom, part.BorderRefs[2])
 	} else {
-		applyEdge(2, part.Bottom)
+		applyEdge(2, part.InsideH, part.BorderRefs[4])
 	}
-	if col == 0 {
-		applyEdge(3, part.Left)
-	} else if part.InsideV.HasLine {
-		applyEdge(3, part.InsideV)
+	if atLeft {
+		applyEdge(3, part.Left, part.BorderRefs[3])
 	} else {
-		applyEdge(3, part.Left)
+		applyEdge(3, part.InsideV, part.BorderRefs[5])
+	}
+	if part.HasFontRefColor {
+		if c, ok := theme.resolveColor(part.FontRefColor, clrMap, nil); ok {
+			dst.HasFontRefColor = true
+			dst.FontRefColor = c
+			if !part.HasTextColor {
+				dst.HasTextColor = true
+				dst.TextColor = c
+			}
+		}
 	}
 	if part.HasTextColor {
 		if c, ok := theme.resolveColor(part.TextColor, clrMap, nil); ok {
@@ -813,6 +955,19 @@ func applyPPTTablePartToCell(dst *pptTableCellResolvedStyle, part *pptTablePartS
 	if part.HasItalic {
 		dst.HasItalic = true
 		dst.Italic = part.Italic
+	}
+	if part.FontRef != "" {
+		dst.HasFontRef = true
+		dst.FontRef = part.FontRef
+	}
+	if part.FontLatin != "" {
+		dst.FontLatin = part.FontLatin
+	}
+	if part.FontEA != "" {
+		dst.FontEA = part.FontEA
+	}
+	if part.FontCS != "" {
+		dst.FontCS = part.FontCS
 	}
 }
 
@@ -1315,7 +1470,7 @@ func lookupXLSXTableStyle(name string, theme *themeData) *xlsxBuiltinTableStyle 
 	}
 	th := theme
 	if th == nil {
-		th = defaultTheme()
+		th = builtinDefaultTheme
 	}
 	low := strings.ToLower(trimmed)
 	if strings.HasPrefix(low, "tablestylelight") {
@@ -1651,4 +1806,495 @@ func buildXLSXDarkTableStyle(name string, idx int, th *themeData) *xlsxBuiltinTa
 		TotalBottomDouble:     true,
 		TotalBottomBorder:     c1,
 	}
+}
+
+// docxBuiltinBorder 构造指定线宽、线型与颜色的DOCX边框规格
+// 入参: widthPt 边框线宽pt, style Word边框样式名, c 边框颜色
+// 返回: docxBorderSpec 构造后的DOCX边框规格
+func docxBuiltinBorder(widthPt float64, style string, c gfxgo.Color) docxBorderSpec {
+	return docxBorderSpec{
+		set:   true,
+		style: style,
+		rawSz: widthPt * 8.0,
+		stroke: &SceneStroke{
+			Paint:      SolidScenePaint(c),
+			Width:      widthPt,
+			Cap:        gfxgo.CapButt,
+			Join:       gfxgo.JoinMiter,
+			MiterLimit: 8.0,
+		},
+	}
+}
+
+// docxBuiltinNoBorder 构造显式隐藏的DOCX空边框规格
+// 返回: docxBorderSpec 显式无边框规格
+func docxBuiltinNoBorder() docxBorderSpec {
+	return docxBorderSpec{set: true, none: true, style: "none"}
+}
+
+// docxBuiltinColorPtr 将颜色值包装为独立指针供DOCX底纹字段使用
+// 入参: c 目标颜色值
+// 返回: *gfxgo.Color 颜色值指针
+func docxBuiltinColorPtr(c gfxgo.Color) *gfxgo.Color {
+	cp := c
+	return &cp
+}
+
+// docxParseBuiltinTableStyleID 解析并规范化Word内置表格样式标识为样式族名与主题accent槽位
+// 入参: styleID 原始DOCX表格样式ID或样式名
+// 返回: string 规范化样式族名, string 主题accent槽位（无变体为空串）, bool 是否命中内置样式
+func docxParseBuiltinTableStyleID(styleID string) (string, string, bool) {
+	var b strings.Builder
+	for i := 0; i < len(styleID); i++ {
+		ch := styleID[i]
+		if ch == ' ' || ch == '-' || ch == '_' || ch == '\t' {
+			continue
+		}
+		if ch >= 'A' && ch <= 'Z' {
+			ch += 'a' - 'A'
+		}
+		b.WriteByte(ch)
+	}
+	key := b.String()
+	switch key {
+	case "tablenormal", "normaltable":
+		return "TableNormal", "", true
+	case "tablegrid":
+		return "TableGrid", "", true
+	case "tablegridlight":
+		return "TableGridLight", "", true
+	}
+	accent := ""
+	base := key
+	if len(key) > 7 && strings.HasPrefix(key[len(key)-7:], "accent") {
+		d := key[len(key)-1]
+		if d >= '1' && d <= '6' {
+			accent = "accent" + string(d)
+			base = key[:len(key)-7]
+		}
+	}
+	switch base {
+	case "lightshading":
+		return "LightShading", accent, true
+	case "lightlist":
+		return "LightList", accent, true
+	case "lightgrid":
+		return "LightGrid", accent, true
+	case "mediumshading1":
+		return "MediumShading1", accent, true
+	case "mediumshading2":
+		return "MediumShading2", accent, true
+	case "mediumlist1":
+		return "MediumList1", accent, true
+	case "mediumlist2":
+		return "MediumList2", accent, true
+	case "mediumgrid1":
+		return "MediumGrid1", accent, true
+	case "mediumgrid2":
+		return "MediumGrid2", accent, true
+	case "mediumgrid3":
+		return "MediumGrid3", accent, true
+	case "darklist":
+		return "DarkList", accent, true
+	case "colorfulshading":
+		return "ColorfulShading", accent, true
+	case "colorfullist":
+		return "ColorfulList", accent, true
+	case "colorfulgrid":
+		return "ColorfulGrid", accent, true
+	}
+	return "", "", false
+}
+
+// docxNextAccentSlot 返回多彩表格样式使用的相邻主题辅色槽位
+// 入参: accent 当前主色槽位
+// 返回: string 相邻辅助主题色槽位
+func docxNextAccentSlot(accent string) string {
+	switch accent {
+	case "accent1":
+		return "accent2"
+	case "accent2":
+		return "accent3"
+	case "accent3":
+		return "accent4"
+	case "accent4":
+		return "accent5"
+	case "accent5":
+		return "accent6"
+	case "accent6":
+		return "accent1"
+	default:
+		return "accent2"
+	}
+}
+
+// docxBuiltinTableStyle 返回Word常用内置表格样式（含Accent1..6变体）的兜底docxStyle定义
+// 入参: styleID DOCX表格样式ID或样式名, theme 文档主题数据（nil采用默认主题）
+// 返回: *docxStyle 内置表格样式定义，未命中时返回nil
+func docxBuiltinTableStyle(styleID string, theme *themeData) *docxStyle {
+	family, accent, ok := docxParseBuiltinTableStyleID(styleID)
+	if !ok {
+		return nil
+	}
+	th := theme
+	if th == nil {
+		th = builtinDefaultTheme
+	}
+	dk1 := xlsxThemeColorWithMod(th, "dk1")
+	lt1 := xlsxThemeColorWithMod(th, "lt1")
+	accSlot := accent
+	if accSlot == "" {
+		if strings.HasPrefix(family, "Colorful") {
+			accSlot = "accent1"
+		} else {
+			accSlot = "dk1"
+		}
+	}
+	acc2Slot := docxNextAccentSlot(accSlot)
+	acc := xlsxThemeColorWithMod(th, accSlot)
+	acc2 := xlsxThemeColorWithMod(th, acc2Slot)
+	tint15 := xlsxThemeColorWithMod(th, accSlot, dmlColorMod{Kind: dmlModTint, Value: 0.15})
+	tint20 := xlsxThemeColorWithMod(th, accSlot, dmlColorMod{Kind: dmlModTint, Value: 0.20})
+	tint25 := xlsxThemeColorWithMod(th, accSlot, dmlColorMod{Kind: dmlModTint, Value: 0.25})
+	tint30 := xlsxThemeColorWithMod(th, accSlot, dmlColorMod{Kind: dmlModTint, Value: 0.30})
+	tint40 := xlsxThemeColorWithMod(th, accSlot, dmlColorMod{Kind: dmlModTint, Value: 0.40})
+	tint50 := xlsxThemeColorWithMod(th, accSlot, dmlColorMod{Kind: dmlModTint, Value: 0.50})
+	tint60 := xlsxThemeColorWithMod(th, accSlot, dmlColorMod{Kind: dmlModTint, Value: 0.60})
+	acc2Tint20 := xlsxThemeColorWithMod(th, acc2Slot, dmlColorMod{Kind: dmlModTint, Value: 0.20})
+	acc2Tint25 := xlsxThemeColorWithMod(th, acc2Slot, dmlColorMod{Kind: dmlModTint, Value: 0.25})
+	shade40 := xlsxThemeColorWithMod(th, accSlot, dmlColorMod{Kind: dmlModShade, Value: 0.40})
+	shade55 := xlsxThemeColorWithMod(th, accSlot, dmlColorMod{Kind: dmlModShade, Value: 0.55})
+	shade75 := xlsxThemeColorWithMod(th, accSlot, dmlColorMod{Kind: dmlModShade, Value: 0.75})
+	if accSlot == "dk1" {
+		shade40 = rgb8Color(0x00, 0x00, 0x00)
+		shade55 = rgb8Color(0x26, 0x26, 0x26)
+		shade75 = rgb8Color(0x40, 0x40, 0x40)
+	}
+	id := family
+	if accent != "" {
+		id = family + "-Accent" + accent[len(accent)-1:]
+	}
+	st := &docxStyle{
+		id:       id,
+		typ:      "table",
+		name:     id,
+		tblPr:    docxTblPr{rowBandSize: 1, colBandSize: 1, hasCellMar: [4]bool{true, true, true, true}, cellMar: [4]float64{0, 5.4, 0, 5.4}},
+		tblConds: make(map[string]*docxTblStyleCond),
+	}
+	noBdr := docxBuiltinNoBorder()
+	boldCond := func() *docxTblStyleCond {
+		return &docxTblStyleCond{rPr: docxRPr{hasBold: true, bold: true}}
+	}
+	bandShade := func(c gfxgo.Color) *docxTblStyleCond {
+		return &docxTblStyleCond{tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(c)}}
+	}
+	switch family {
+	case "TableNormal":
+		st.tblPr.borders = [6]docxBorderSpec{noBdr, noBdr, noBdr, noBdr, noBdr, noBdr}
+	case "TableGrid":
+		b := docxBuiltinBorder(0.5, "single", dk1)
+		st.tblPr.borders = [6]docxBorderSpec{b, b, b, b, b, b}
+	case "TableGridLight":
+		b := docxBuiltinBorder(0.5, "single", rgb8Color(0xBF, 0xBF, 0xBF))
+		st.tblPr.borders = [6]docxBorderSpec{b, b, b, b, b, b}
+	case "LightShading":
+		tb := docxBuiltinBorder(1.0, "single", acc)
+		st.tblPr.borders = [6]docxBorderSpec{tb, noBdr, tb, noBdr, noBdr, noBdr}
+		st.tblConds["firstRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true, hasColor: true, color: acc},
+			tcPr: docxTcPr{borders: [4]docxBorderSpec{tb, {}, tb, {}}},
+		}
+		st.tblConds["lastRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true},
+			tcPr: docxTcPr{borders: [4]docxBorderSpec{tb, {}, tb, {}}},
+		}
+		st.tblConds["firstCol"] = boldCond()
+		st.tblConds["lastCol"] = boldCond()
+		st.tblConds["band1Horz"] = bandShade(tint20)
+		st.tblConds["band1Vert"] = bandShade(tint20)
+	case "LightList":
+		ob := docxBuiltinBorder(1.0, "single", acc)
+		ib := docxBuiltinBorder(0.5, "single", tint50)
+		st.tblPr.borders = [6]docxBorderSpec{ob, ob, ob, ob, noBdr, noBdr}
+		st.tblConds["firstRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true, hasColor: true, color: lt1},
+			tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(acc), borders: [4]docxBorderSpec{{}, {}, ob, {}}},
+		}
+		st.tblConds["lastRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true},
+			tcPr: docxTcPr{borders: [4]docxBorderSpec{ob, {}, {}, {}}},
+		}
+		st.tblConds["firstCol"] = boldCond()
+		st.tblConds["lastCol"] = boldCond()
+		st.tblConds["band1Horz"] = &docxTblStyleCond{tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(tint15), borders: [4]docxBorderSpec{ib, {}, ib, {}}}}
+		st.tblConds["band1Vert"] = &docxTblStyleCond{tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(tint15), borders: [4]docxBorderSpec{{}, ib, {}, ib}}}
+	case "LightGrid":
+		ob := docxBuiltinBorder(1.0, "single", acc)
+		ib := docxBuiltinBorder(0.5, "single", acc)
+		hb := docxBuiltinBorder(1.5, "single", acc)
+		db := docxBuiltinBorder(1.0, "double", acc)
+		st.tblPr.borders = [6]docxBorderSpec{ob, ob, ob, ob, ib, ib}
+		st.tblConds["firstRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true},
+			tcPr: docxTcPr{borders: [4]docxBorderSpec{{}, {}, hb, {}}},
+		}
+		st.tblConds["lastRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true},
+			tcPr: docxTcPr{borders: [4]docxBorderSpec{db, {}, {}, {}}},
+		}
+		st.tblConds["firstCol"] = boldCond()
+		st.tblConds["lastCol"] = boldCond()
+		st.tblConds["band1Horz"] = bandShade(tint20)
+		st.tblConds["band1Vert"] = bandShade(tint20)
+	case "MediumShading1":
+		hb := docxBuiltinBorder(0.5, "single", tint50)
+		ab := docxBuiltinBorder(1.5, "single", acc)
+		tb := docxBuiltinBorder(1.0, "single", acc)
+		st.tblPr.borders = [6]docxBorderSpec{hb, noBdr, hb, noBdr, hb, noBdr}
+		st.tblConds["firstRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true, hasColor: true, color: lt1},
+			tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(acc), borders: [4]docxBorderSpec{{}, {}, ab, {}}},
+		}
+		st.tblConds["lastRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true},
+			tcPr: docxTcPr{borders: [4]docxBorderSpec{tb, {}, ab, {}}},
+		}
+		st.tblConds["firstCol"] = boldCond()
+		st.tblConds["lastCol"] = boldCond()
+		st.tblConds["band1Horz"] = bandShade(tint20)
+		st.tblConds["band1Vert"] = bandShade(tint20)
+	case "MediumShading2":
+		ob := docxBuiltinBorder(1.5, "single", acc)
+		wb := docxBuiltinBorder(1.5, "single", lt1)
+		tb := docxBuiltinBorder(1.0, "single", acc)
+		st.tblPr.borders = [6]docxBorderSpec{ob, noBdr, ob, noBdr, noBdr, noBdr}
+		st.tblConds["firstRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true, hasColor: true, color: lt1},
+			tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(acc), borders: [4]docxBorderSpec{{}, {}, wb, {}}},
+		}
+		st.tblConds["lastRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true},
+			tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(tint40), borders: [4]docxBorderSpec{tb, {}, {}, {}}},
+		}
+		colCond := &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true, hasColor: true, color: lt1},
+			tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(acc)},
+		}
+		st.tblConds["firstCol"] = colCond
+		st.tblConds["lastCol"] = colCond
+		st.tblConds["band1Horz"] = bandShade(tint20)
+		st.tblConds["band1Vert"] = bandShade(tint20)
+	case "MediumList1":
+		ob := docxBuiltinBorder(1.0, "single", acc)
+		ih := docxBuiltinBorder(0.5, "single", tint60)
+		hb := docxBuiltinBorder(1.5, "single", acc)
+		st.tblPr.borders = [6]docxBorderSpec{ob, ob, ob, ob, ih, noBdr}
+		st.tblConds["firstRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true, hasColor: true, color: acc},
+			tcPr: docxTcPr{borders: [4]docxBorderSpec{{}, {}, hb, {}}},
+		}
+		st.tblConds["lastRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true},
+			tcPr: docxTcPr{borders: [4]docxBorderSpec{hb, {}, {}, {}}},
+		}
+		st.tblConds["firstCol"] = boldCond()
+		st.tblConds["lastCol"] = boldCond()
+		st.tblConds["band1Horz"] = bandShade(tint20)
+		st.tblConds["band1Vert"] = bandShade(tint20)
+	case "MediumList2":
+		ob := docxBuiltinBorder(1.0, "single", acc)
+		ih := docxBuiltinBorder(0.5, "single", tint60)
+		hb := docxBuiltinBorder(1.5, "single", acc)
+		st.tblPr.borders = [6]docxBorderSpec{ob, ob, ob, ob, noBdr, noBdr}
+		st.tblConds["firstRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true, hasColor: true, color: lt1},
+			tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(acc), borders: [4]docxBorderSpec{{}, {}, hb, {}}},
+		}
+		st.tblConds["lastRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true},
+			tcPr: docxTcPr{borders: [4]docxBorderSpec{hb, {}, {}, {}}},
+		}
+		colCond := &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true},
+			tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(tint20)},
+		}
+		st.tblConds["firstCol"] = colCond
+		st.tblConds["lastCol"] = colCond
+		st.tblConds["band1Horz"] = &docxTblStyleCond{tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(tint20), borders: [4]docxBorderSpec{ih, {}, ih, {}}}}
+		st.tblConds["band1Vert"] = bandShade(tint20)
+	case "MediumGrid1":
+		ob := docxBuiltinBorder(1.0, "single", acc)
+		ib := docxBuiltinBorder(0.5, "single", tint60)
+		hb := docxBuiltinBorder(1.5, "single", acc)
+		st.tblPr.borders = [6]docxBorderSpec{ob, ob, ob, ob, ib, ib}
+		st.tblConds["firstRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true},
+			tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(tint20), borders: [4]docxBorderSpec{{}, {}, hb, {}}},
+		}
+		st.tblConds["lastRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true},
+			tcPr: docxTcPr{borders: [4]docxBorderSpec{hb, {}, {}, {}}},
+		}
+		st.tblConds["firstCol"] = boldCond()
+		st.tblConds["lastCol"] = boldCond()
+		st.tblConds["band1Horz"] = bandShade(tint20)
+		st.tblConds["band1Vert"] = bandShade(tint20)
+	case "MediumGrid2":
+		ob := docxBuiltinBorder(1.5, "single", acc)
+		ib := docxBuiltinBorder(0.5, "single", acc)
+		st.tblPr.borders = [6]docxBorderSpec{ob, ob, ob, ob, ib, ib}
+		st.tblConds["firstRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true, hasColor: true, color: lt1},
+			tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(acc), borders: [4]docxBorderSpec{{}, {}, ob, {}}},
+		}
+		st.tblConds["lastRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true},
+			tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(tint40), borders: [4]docxBorderSpec{ob, {}, {}, {}}},
+		}
+		colCond := &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true},
+			tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(tint20)},
+		}
+		st.tblConds["firstCol"] = colCond
+		st.tblConds["lastCol"] = colCond
+		st.tblConds["band1Horz"] = bandShade(tint20)
+		st.tblConds["band1Vert"] = bandShade(tint20)
+	case "MediumGrid3":
+		ow := docxBuiltinBorder(1.5, "single", lt1)
+		iw := docxBuiltinBorder(0.75, "single", lt1)
+		hw := docxBuiltinBorder(2.25, "single", lt1)
+		st.tblPr.hasShading = true
+		st.tblPr.shading = docxBuiltinColorPtr(tint20)
+		st.tblPr.borders = [6]docxBorderSpec{ow, ow, ow, ow, iw, iw}
+		st.tblConds["firstRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true, hasColor: true, color: lt1},
+			tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(acc), borders: [4]docxBorderSpec{{}, {}, hw, {}}},
+		}
+		st.tblConds["lastRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true},
+			tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(tint40), borders: [4]docxBorderSpec{ow, {}, {}, {}}},
+		}
+		colCond := &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true, hasColor: true, color: lt1},
+			tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(acc)},
+		}
+		st.tblConds["firstCol"] = colCond
+		st.tblConds["lastCol"] = colCond
+		st.tblConds["band1Horz"] = bandShade(tint40)
+		st.tblConds["band2Horz"] = bandShade(tint20)
+		st.tblConds["band1Vert"] = bandShade(tint40)
+		st.tblConds["band2Vert"] = bandShade(tint20)
+	case "DarkList":
+		iw := docxBuiltinBorder(0.5, "single", lt1)
+		hw := docxBuiltinBorder(1.5, "single", lt1)
+		st.rPr = docxRPr{hasColor: true, color: lt1}
+		st.tblPr.hasShading = true
+		st.tblPr.shading = docxBuiltinColorPtr(shade55)
+		st.tblPr.borders = [6]docxBorderSpec{noBdr, noBdr, noBdr, noBdr, iw, noBdr}
+		darkHdr := &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true, hasColor: true, color: lt1},
+			tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(shade40), borders: [4]docxBorderSpec{{}, {}, hw, {}}},
+		}
+		st.tblConds["firstRow"] = darkHdr
+		st.tblConds["lastRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true, hasColor: true, color: lt1},
+			tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(shade40), borders: [4]docxBorderSpec{hw, {}, {}, {}}},
+		}
+		darkCol := &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true, hasColor: true, color: lt1},
+			tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(shade40)},
+		}
+		st.tblConds["firstCol"] = darkCol
+		st.tblConds["lastCol"] = darkCol
+		st.tblConds["band1Horz"] = bandShade(shade75)
+		st.tblConds["band1Vert"] = bandShade(shade75)
+	case "ColorfulShading":
+		tb := docxBuiltinBorder(1.0, "single", acc)
+		hb := docxBuiltinBorder(2.0, "single", acc2)
+		lb := docxBuiltinBorder(1.5, "single", acc2)
+		st.tblPr.hasShading = true
+		st.tblPr.shading = docxBuiltinColorPtr(tint15)
+		st.tblPr.borders = [6]docxBorderSpec{tb, noBdr, tb, noBdr, noBdr, noBdr}
+		st.tblConds["firstRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true, hasColor: true, color: lt1},
+			tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(acc), borders: [4]docxBorderSpec{{}, {}, hb, {}}},
+		}
+		st.tblConds["lastRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true},
+			tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(acc2Tint20), borders: [4]docxBorderSpec{lb, {}, {}, {}}},
+		}
+		colCond := &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true, hasColor: true, color: acc},
+			tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(acc2Tint20)},
+		}
+		st.tblConds["firstCol"] = colCond
+		st.tblConds["lastCol"] = colCond
+		st.tblConds["band1Horz"] = bandShade(tint30)
+		st.tblConds["band1Vert"] = bandShade(tint30)
+	case "ColorfulList":
+		ob := docxBuiltinBorder(1.0, "single", acc)
+		ih := docxBuiltinBorder(0.5, "single", acc2)
+		hb := docxBuiltinBorder(1.5, "single", acc2)
+		lb := docxBuiltinBorder(1.5, "single", acc)
+		st.tblPr.borders = [6]docxBorderSpec{ob, ob, ob, ob, ih, noBdr}
+		st.tblConds["firstRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true, hasColor: true, color: lt1},
+			tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(acc), borders: [4]docxBorderSpec{{}, {}, hb, {}}},
+		}
+		st.tblConds["lastRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true},
+			tcPr: docxTcPr{borders: [4]docxBorderSpec{lb, {}, lb, {}}},
+		}
+		colCond := &docxTblStyleCond{rPr: docxRPr{hasBold: true, bold: true, hasColor: true, color: acc}}
+		st.tblConds["firstCol"] = colCond
+		st.tblConds["lastCol"] = colCond
+		st.tblConds["band1Horz"] = bandShade(acc2Tint20)
+		st.tblConds["band1Vert"] = bandShade(acc2Tint20)
+	case "ColorfulGrid":
+		ob := docxBuiltinBorder(1.0, "single", acc)
+		ib := docxBuiltinBorder(0.5, "single", acc2)
+		hb := docxBuiltinBorder(1.5, "single", acc2)
+		lb := docxBuiltinBorder(1.5, "single", acc)
+		st.tblPr.borders = [6]docxBorderSpec{ob, ob, ob, ob, ib, ib}
+		st.tblConds["firstRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true, hasColor: true, color: lt1},
+			tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(acc), borders: [4]docxBorderSpec{{}, {}, hb, {}}},
+		}
+		st.tblConds["lastRow"] = &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true},
+			tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(acc2Tint25), borders: [4]docxBorderSpec{lb, {}, {}, {}}},
+		}
+		colCond := &docxTblStyleCond{
+			rPr:  docxRPr{hasBold: true, bold: true},
+			tcPr: docxTcPr{hasShading: true, shading: docxBuiltinColorPtr(tint25)},
+		}
+		st.tblConds["firstCol"] = colCond
+		st.tblConds["lastCol"] = colCond
+		st.tblConds["band1Horz"] = bandShade(tint20)
+		st.tblConds["band1Vert"] = bandShade(tint20)
+	}
+	return st
+}
+
+// resolveFonts 结合表格样式fontRef（major/minor）与显式字体配置按语言解析三槽字族名
+// 入参: theme 文档主题数据, lang BCP-47语言标签或脚本标识
+// 返回: string 拉丁字族名, string 东亚字族名, string 复杂脚本字族名
+func (s pptTableCellResolvedStyle) resolveFonts(theme *themeData, lang string) (string, string, string) {
+	latin, ea, cs := s.FontLatin, s.FontEA, s.FontCS
+	if s.HasFontRef && s.FontRef != "" && !strings.EqualFold(s.FontRef, "none") {
+		ltSlot, eaSlot, csSlot := "+mn-lt", "+mn-ea", "+mn-cs"
+		if strings.EqualFold(s.FontRef, "major") {
+			ltSlot, eaSlot, csSlot = "+mj-lt", "+mj-ea", "+mj-cs"
+		}
+		if latin == "" {
+			latin = theme.resolveThemeFontForLang(ltSlot, lang)
+		}
+		if ea == "" {
+			ea = theme.resolveThemeFontForLang(eaSlot, lang)
+		}
+		if cs == "" {
+			cs = theme.resolveThemeFontForLang(csSlot, lang)
+		}
+	}
+	return latin, ea, cs
 }

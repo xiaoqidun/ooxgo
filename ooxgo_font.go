@@ -30,16 +30,17 @@ import (
 	basefont "github.com/xiaoqidun/ooxgo/internal/base/font"
 )
 
-// EOT内嵌字体格式魔数、版本、标志及合成粗体步进比例常量
+// EOT内嵌字体格式魔数、版本、标志及合成粗斜体补偿比例常量
 const (
-	eotMagicNumber                = 0x504C
-	eotVersion1                   = 0x00010000
-	eotVersion201                 = 0x00020001
-	eotVersion202                 = 0x00020002
-	eotFlagCompressed             = 0x00000001
-	eotFlagXOREncrypt             = 0x10000000
-	eotXORMask                    = 0x50
-	fontSyntheticBoldAdvanceRatio = 0.032
+	eotMagicNumber                   = 0x504C
+	eotVersion1                      = 0x00010000
+	eotVersion201                    = 0x00020001
+	eotVersion202                    = 0x00020002
+	eotFlagCompressed                = 0x00000001
+	eotFlagXOREncrypt                = 0x10000000
+	eotXORMask                       = 0x50
+	fontSyntheticBoldAdvanceRatio    = 0.032
+	fontSyntheticItalicOverhangRatio = 0.15
 )
 
 // UAX #9双向算法字符方向类型枚举
@@ -74,37 +75,89 @@ var fontFamilyReplacer = strings.NewReplacer(" ", "", "-", "", "_", "", ",", "",
 
 // officeFontAliases 保存Office度量等价字体与中英字体族名双向映射表
 var officeFontAliases = map[string][]string{
-	"calibri":        {"Calibri", "Carlito", "DengXian", "Microsoft YaHei", "Liberation Sans", "Arial"},
-	"calibrilight":   {"Calibri Light", "Calibri", "Carlito", "DengXian", "Microsoft YaHei", "Liberation Sans"},
-	"aptos":          {"Aptos", "Calibri", "Carlito", "DengXian", "Liberation Sans", "Arial"},
-	"cambria":        {"Cambria", "Caladea", "SimSun", "Liberation Serif", "Times New Roman"},
-	"arial":          {"Arial", "Liberation Sans", "Helvetica", "DejaVu Sans"},
-	"helvetica":      {"Helvetica", "Arial", "Liberation Sans", "DejaVu Sans"},
-	"timesnewroman":  {"Times New Roman", "Liberation Serif", "Times", "DejaVu Serif"},
-	"times":          {"Times", "Times New Roman", "Liberation Serif", "DejaVu Serif"},
-	"consolas":       {"Consolas", "Courier New", "Liberation Mono", "DejaVu Sans Mono"},
-	"couriernew":     {"Courier New", "Consolas", "Liberation Mono", "DejaVu Sans Mono"},
-	"courier":        {"Courier", "Courier New", "Liberation Mono", "DejaVu Sans Mono"},
-	"宋体":             {"宋体", "SimSun", "NSimSun", "新宋体", "STSong", "Noto Serif CJK SC"},
-	"simsun":         {"SimSun", "宋体", "NSimSun", "新宋体", "STSong", "Noto Serif CJK SC"},
-	"新宋体":            {"新宋体", "NSimSun", "SimSun", "宋体", "STSong"},
-	"nsimsun":        {"NSimSun", "新宋体", "SimSun", "宋体", "STSong"},
-	"仿宋":             {"仿宋", "FangSong", "SimFang", "仿宋_GB2312", "STFangsong"},
-	"fangsong":       {"FangSong", "仿宋", "SimFang", "仿宋_GB2312", "STFangsong"},
-	"fangsonggb2312": {"仿宋_GB2312", "FangSong", "仿宋", "SimFang", "STFangsong"},
-	"simfang":        {"SimFang", "FangSong", "仿宋", "STFangsong"},
-	"楷体":             {"楷体", "KaiTi", "SimKai", "楷体_GB2312", "STKaiti"},
-	"kaiti":          {"KaiTi", "楷体", "SimKai", "楷体_GB2312", "STKaiti"},
-	"kaitigb2312":    {"楷体_GB2312", "KaiTi", "楷体", "SimKai", "STKaiti"},
-	"simkai":         {"SimKai", "KaiTi", "楷体", "STKaiti"},
-	"黑体":             {"黑体", "SimHei", "STHeiti", "Microsoft YaHei", "Noto Sans CJK SC"},
-	"simhei":         {"SimHei", "黑体", "STHeiti", "Microsoft YaHei", "Noto Sans CJK SC"},
-	"微软雅黑":           {"微软雅黑", "Microsoft YaHei", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", "SimHei"},
-	"microsoftyahei": {"Microsoft YaHei", "微软雅黑", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", "SimHei"},
-	"等线":             {"等线", "DengXian", "Microsoft YaHei", "SimHei", "Noto Sans CJK SC"},
-	"dengxian":       {"DengXian", "等线", "Microsoft YaHei", "SimHei", "Noto Sans CJK SC"},
-	"等线light":        {"等线 Light", "DengXian Light", "DengXian", "等线", "Microsoft YaHei"},
-	"dengxianlight":  {"DengXian Light", "等线 Light", "DengXian", "等线", "Microsoft YaHei"},
+	"calibri":               {"Calibri", "Carlito", "DengXian", "Microsoft YaHei", "Liberation Sans", "Arial"},
+	"calibrilight":          {"Calibri Light", "Calibri", "Carlito", "DengXian", "Microsoft YaHei", "Liberation Sans"},
+	"aptos":                 {"Aptos", "Calibri", "Carlito", "DengXian", "Liberation Sans", "Arial"},
+	"aptosdisplay":          {"Aptos Display", "Aptos", "Calibri Light", "Calibri", "Carlito", "Arial"},
+	"aptosnarrow":           {"Aptos Narrow", "Aptos", "Arial Narrow", "Calibri", "Liberation Sans"},
+	"aptosserif":            {"Aptos Serif", "Cambria", "Caladea", "Georgia", "Times New Roman", "Liberation Serif"},
+	"aptosmono":             {"Aptos Mono", "Consolas", "Courier New", "Liberation Mono", "DejaVu Sans Mono"},
+	"cambria":               {"Cambria", "Caladea", "SimSun", "Liberation Serif", "Times New Roman"},
+	"segoeui":               {"Segoe UI", "Calibri", "Arial", "Liberation Sans", "DejaVu Sans"},
+	"segoeuilight":          {"Segoe UI Light", "Segoe UI", "Calibri Light", "Arial"},
+	"segoeuisemilight":      {"Segoe UI Semilight", "Segoe UI Light", "Segoe UI", "Calibri"},
+	"segoeuisemibold":       {"Segoe UI Semibold", "Segoe UI", "Calibri", "Arial"},
+	"segoeuibold":           {"Segoe UI Bold", "Segoe UI", "Calibri", "Arial"},
+	"segoeuiblack":          {"Segoe UI Black", "Segoe UI Bold", "Segoe UI", "Arial Black"},
+	"arial":                 {"Arial", "Liberation Sans", "Helvetica", "DejaVu Sans"},
+	"helvetica":             {"Helvetica", "Arial", "Liberation Sans", "DejaVu Sans"},
+	"timesnewroman":         {"Times New Roman", "Liberation Serif", "Times", "DejaVu Serif"},
+	"times":                 {"Times", "Times New Roman", "Liberation Serif", "DejaVu Serif"},
+	"consolas":              {"Consolas", "Courier New", "Liberation Mono", "DejaVu Sans Mono"},
+	"couriernew":            {"Courier New", "Consolas", "Liberation Mono", "DejaVu Sans Mono"},
+	"courier":               {"Courier", "Courier New", "Liberation Mono", "DejaVu Sans Mono"},
+	"宋体":                    {"宋体", "SimSun", "NSimSun", "新宋体", "华文宋体", "STSong", "Noto Serif CJK SC"},
+	"simsun":                {"SimSun", "宋体", "NSimSun", "新宋体", "STSong", "华文宋体", "Noto Serif CJK SC"},
+	"新宋体":                   {"新宋体", "NSimSun", "SimSun", "宋体", "STSong"},
+	"nsimsun":               {"NSimSun", "新宋体", "SimSun", "宋体", "STSong"},
+	"仿宋":                    {"仿宋", "FangSong", "SimFang", "仿宋_GB2312", "FangSong_GB2312", "华文仿宋", "STFangsong"},
+	"fangsong":              {"FangSong", "仿宋", "SimFang", "仿宋_GB2312", "FangSong_GB2312", "STFangsong", "华文仿宋"},
+	"仿宋gb2312":              {"仿宋_GB2312", "FangSong_GB2312", "FangSong", "SimFang", "仿宋", "华文仿宋", "STFangsong"},
+	"fangsonggb2312":        {"FangSong_GB2312", "仿宋_GB2312", "FangSong", "SimFang", "仿宋", "STFangsong", "华文仿宋"},
+	"simfang":               {"SimFang", "FangSong", "仿宋", "仿宋_GB2312", "STFangsong"},
+	"楷体":                    {"楷体", "KaiTi", "SimKai", "楷体_GB2312", "KaiTi_GB2312", "华文楷体", "STKaiti"},
+	"kaiti":                 {"KaiTi", "楷体", "SimKai", "楷体_GB2312", "KaiTi_GB2312", "STKaiti", "华文楷体"},
+	"楷体gb2312":              {"楷体_GB2312", "KaiTi_GB2312", "KaiTi", "SimKai", "楷体", "华文楷体", "STKaiti"},
+	"kaitigb2312":           {"KaiTi_GB2312", "楷体_GB2312", "KaiTi", "SimKai", "楷体", "STKaiti", "华文楷体"},
+	"simkai":                {"SimKai", "KaiTi", "楷体", "楷体_GB2312", "STKaiti"},
+	"黑体":                    {"黑体", "SimHei", "华文黑体", "STHeiti", "Microsoft YaHei", "Noto Sans CJK SC"},
+	"simhei":                {"SimHei", "黑体", "STHeiti", "华文黑体", "Microsoft YaHei", "Noto Sans CJK SC"},
+	"微软雅黑":                  {"微软雅黑", "Microsoft YaHei", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", "SimHei"},
+	"microsoftyahei":        {"Microsoft YaHei", "微软雅黑", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", "SimHei"},
+	"微软雅黑light":             {"微软雅黑 Light", "Microsoft YaHei Light", "Microsoft YaHei UI Light", "微软雅黑", "Microsoft YaHei", "等线 Light"},
+	"microsoftyaheilight":   {"Microsoft YaHei Light", "微软雅黑 Light", "Microsoft YaHei UI Light", "Microsoft YaHei", "微软雅黑", "DengXian Light"},
+	"microsoftyaheiui":      {"Microsoft YaHei UI", "Microsoft YaHei", "微软雅黑", "PingFang SC", "Noto Sans CJK SC"},
+	"microsoftyaheiuilight": {"Microsoft YaHei UI Light", "Microsoft YaHei Light", "微软雅黑 Light", "Microsoft YaHei UI", "Microsoft YaHei"},
+	"等线":                    {"等线", "DengXian", "Microsoft YaHei", "SimHei", "Noto Sans CJK SC"},
+	"dengxian":              {"DengXian", "等线", "Microsoft YaHei", "SimHei", "Noto Sans CJK SC"},
+	"等线light":               {"等线 Light", "DengXian Light", "DengXian", "等线", "Microsoft YaHei"},
+	"dengxianlight":         {"DengXian Light", "等线 Light", "DengXian", "等线", "Microsoft YaHei"},
+	"方正小标宋简体":               {"方正小标宋简体", "FZXiaoBiaoSong-B05S", "方正小标宋_GBK", "小标宋", "SimSun", "宋体", "STSong"},
+	"方正小标宋gbk":              {"方正小标宋_GBK", "方正小标宋简体", "FZXiaoBiaoSong-B05S", "小标宋", "SimSun", "宋体", "STSong"},
+	"小标宋":                   {"方正小标宋简体", "FZXiaoBiaoSong-B05S", "小标宋", "SimSun", "宋体", "STSong"},
+	"fzxiaobiaosongb05s":    {"FZXiaoBiaoSong-B05S", "方正小标宋简体", "小标宋", "SimSun", "宋体", "STSong"},
+	"华文宋体":                  {"华文宋体", "STSong", "SimSun", "宋体", "Noto Serif CJK SC"},
+	"stsong":                {"STSong", "华文宋体", "SimSun", "宋体", "Noto Serif CJK SC"},
+	"华文仿宋":                  {"华文仿宋", "STFangsong", "FangSong", "仿宋", "SimFang"},
+	"stfangsong":            {"STFangsong", "华文仿宋", "FangSong", "仿宋", "SimFang"},
+	"华文楷体":                  {"华文楷体", "STKaiti", "KaiTi", "楷体", "SimKai"},
+	"stkaiti":               {"STKaiti", "华文楷体", "KaiTi", "楷体", "SimKai"},
+	"华文中宋":                  {"华文中宋", "STZhongsong", "STSong", "华文宋体", "SimSun", "宋体", "Noto Serif CJK SC"},
+	"stzhongsong":           {"STZhongsong", "华文中宋", "STSong", "华文宋体", "SimSun", "宋体", "Noto Serif CJK SC"},
+	"华文黑体":                  {"华文黑体", "STHeiti", "SimHei", "黑体", "Microsoft YaHei", "Noto Sans CJK SC"},
+	"stheiti":               {"STHeiti", "华文黑体", "SimHei", "黑体", "Microsoft YaHei", "Noto Sans CJK SC"},
+	"隶书":                    {"隶书", "LiSu", "华文隶书", "STLiti", "KaiTi", "SimSun"},
+	"lisu":                  {"LiSu", "隶书", "STLiti", "华文隶书", "KaiTi", "SimSun"},
+	"幼圆":                    {"幼圆", "YouYuan", "STYuanti", "Microsoft YaHei", "SimHei"},
+	"youyuan":               {"YouYuan", "幼圆", "STYuanti", "Microsoft YaHei", "SimHei"},
+	"思源黑体":                  {"思源黑体", "Source Han Sans SC", "Source Han Sans CN", "Noto Sans CJK SC", "Microsoft YaHei", "微软雅黑", "SimHei"},
+	"sourcehansanssc":       {"Source Han Sans SC", "思源黑体", "Source Han Sans CN", "Noto Sans CJK SC", "Microsoft YaHei", "微软雅黑", "SimHei"},
+	"sourcehansanscn":       {"Source Han Sans CN", "Source Han Sans SC", "思源黑体", "Noto Sans CJK SC", "Microsoft YaHei", "SimHei"},
+	"notosanscjksc":         {"Noto Sans CJK SC", "Source Han Sans SC", "思源黑体", "Microsoft YaHei", "微软雅黑", "SimHei"},
+	"思源宋体":                  {"思源宋体", "Source Han Serif SC", "Source Han Serif CN", "Noto Serif CJK SC", "SimSun", "宋体", "STSong"},
+	"sourcehanserifsc":      {"Source Han Serif SC", "思源宋体", "Source Han Serif CN", "Noto Serif CJK SC", "SimSun", "宋体", "STSong"},
+	"sourcehanserifcn":      {"Source Han Serif CN", "Source Han Serif SC", "思源宋体", "Noto Serif CJK SC", "SimSun", "宋体", "STSong"},
+	"notoserifcjksc":        {"Noto Serif CJK SC", "Source Han Serif SC", "思源宋体", "SimSun", "宋体", "STSong"},
+	"微軟正黑體":                 {"微軟正黑體", "Microsoft JhengHei", "Microsoft JhengHei UI", "PingFang TC", "Noto Sans CJK TC", "Microsoft YaHei"},
+	"微软正黑体":                 {"微軟正黑體", "Microsoft JhengHei", "Microsoft JhengHei UI", "PingFang TC", "Noto Sans CJK TC", "Microsoft YaHei"},
+	"microsoftjhenghei":     {"Microsoft JhengHei", "微軟正黑體", "Microsoft JhengHei UI", "PingFang TC", "Noto Sans CJK TC", "Microsoft YaHei"},
+	"microsoftjhengheiui":   {"Microsoft JhengHei UI", "Microsoft JhengHei", "微軟正黑體", "PingFang TC", "Noto Sans CJK TC"},
+	"新細明體":                  {"新細明體", "PMingLiU", "細明體", "MingLiU", "Noto Serif CJK TC", "SimSun"},
+	"新细明体":                  {"新細明體", "PMingLiU", "細明體", "MingLiU", "Noto Serif CJK TC", "SimSun"},
+	"pmingliu":              {"PMingLiU", "新細明體", "MingLiU", "細明體", "Noto Serif CJK TC", "SimSun"},
+	"細明體":                   {"細明體", "MingLiU", "PMingLiU", "新細明體", "Noto Serif CJK TC", "SimSun"},
+	"细明体":                   {"細明體", "MingLiU", "PMingLiU", "新細明體", "Noto Serif CJK TC", "SimSun"},
+	"mingliu":               {"MingLiU", "細明體", "PMingLiU", "新細明體", "Noto Serif CJK TC", "SimSun"},
 }
 
 // cjkFallbackFamilies 保存中日韩缺字回退候选字体族列表
@@ -198,6 +251,72 @@ var devanagariFallbackFamilies = []string{
 	"DejaVu Sans",
 }
 
+// mathFallbackFamilies 保存数学运算符与符号优先回退字体族列表
+var mathFallbackFamilies = []string{
+	"Cambria Math",
+	"Segoe UI Symbol",
+	"STIX Two Math",
+	"Latin Modern Math",
+	"DejaVu Sans",
+	"Arial Unicode MS",
+	"SimSun",
+}
+
+// boxDrawingFallbackFamilies 保存制表框线与方块元素优先回退字体族列表
+var boxDrawingFallbackFamilies = []string{
+	"Consolas",
+	"SimSun",
+	"NSimSun",
+	"Courier New",
+	"Segoe UI Symbol",
+	"DejaVu Sans Mono",
+	"DejaVu Sans",
+}
+
+// enclosedFallbackFamilies 保存带圈序号与括号字母优先回退字体族列表
+var enclosedFallbackFamilies = []string{
+	"SimSun",
+	"Microsoft YaHei",
+	"Segoe UI Symbol",
+	"Arial Unicode MS",
+	"MS Gothic",
+	"DejaVu Sans",
+}
+
+// greekCyrillicFallbackFamilies 保存希腊与西里尔字母优先回退字体族列表
+var greekCyrillicFallbackFamilies = []string{
+	"Times New Roman",
+	"Arial",
+	"Calibri",
+	"Segoe UI",
+	"Cambria",
+	"Liberation Sans",
+	"DejaVu Sans",
+}
+
+// japaneseFallbackFamilies 保存日文平假名与片假名优先回退字体族列表
+var japaneseFallbackFamilies = []string{
+	"Yu Gothic",
+	"Meiryo",
+	"MS Gothic",
+	"MS Mincho",
+	"Hiragino Sans",
+	"Noto Sans CJK JP",
+	"Microsoft YaHei",
+	"SimSun",
+}
+
+// koreanFallbackFamilies 保存韩文谚文音节与字母优先回退字体族列表
+var koreanFallbackFamilies = []string{
+	"Malgun Gothic",
+	"Gulim",
+	"Batang",
+	"Apple SD Gothic Neo",
+	"Noto Sans CJK KR",
+	"Microsoft YaHei",
+	"SimSun",
+}
+
 // asciiWidthCalibri 保存Calibri在1000-EM空间中的95个ASCII字符(0x20..0x7E)精确步进宽度表
 var asciiWidthCalibri = [95]uint16{
 	226, 326, 401, 498, 507, 715, 682, 221, 303, 303, 498, 498, 250, 306, 252, 386,
@@ -236,6 +355,56 @@ var asciiWidthCourierNew = [95]uint16{
 	600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600,
 	600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600,
 	600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600,
+}
+
+// asciiWidthSimSun 保存宋体/仿宋/楷体在1000-EM空间中的95个半角等宽ASCII步进宽度表
+var asciiWidthSimSun = [95]uint16{
+	500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500,
+	500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500,
+	500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500,
+	500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500,
+	500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500,
+	500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500,
+}
+
+// asciiWidthCambria 保存Cambria在1000-EM空间中的95个ASCII字符(0x20..0x7E)精确步进宽度表
+var asciiWidthCambria = [95]uint16{
+	220, 286, 393, 619, 506, 890, 688, 237, 382, 382, 427, 554, 205, 332, 205, 490,
+	554, 554, 554, 554, 554, 554, 554, 554, 554, 554, 264, 264, 554, 554, 554, 422,
+	885, 623, 611, 563, 662, 575, 537, 611, 687, 324, 307, 629, 537, 815, 681, 653,
+	568, 653, 621, 496, 593, 648, 604, 921, 571, 570, 538, 350, 490, 350, 554, 371,
+	285, 488, 547, 441, 555, 488, 303, 494, 552, 278, 266, 524, 271, 832, 558, 531,
+	556, 547, 414, 430, 338, 552, 504, 774, 483, 504, 455, 387, 316, 387, 712,
+}
+
+// asciiWidthAptos 保存Aptos在1000-EM空间中的95个ASCII字符(0x20..0x7E)精确步进宽度表
+var asciiWidthAptos = [95]uint16{
+	203, 293, 370, 537, 534, 826, 643, 210, 293, 293, 457, 534, 286, 340, 286, 339,
+	534, 534, 534, 534, 534, 534, 534, 534, 534, 534, 286, 286, 534, 534, 534, 501,
+	895, 589, 604, 692, 686, 556, 524, 708, 707, 260, 331, 568, 500, 790, 706, 732,
+	577, 732, 606, 566, 479, 681, 585, 892, 553, 540, 516, 294, 339, 294, 534, 460,
+	552, 531, 561, 525, 561, 527, 301, 484, 551, 239, 239, 487, 260, 853, 551, 552,
+	561, 561, 334, 486, 323, 559, 452, 721, 442, 452, 438, 294, 270, 294, 534,
+}
+
+// asciiWidthSegoeUI 保存Segoe UI在1000-EM空间中的95个ASCII字符(0x20..0x7E)精确步进宽度表
+var asciiWidthSegoeUI = [95]uint16{
+	274, 284, 392, 591, 539, 818, 800, 230, 302, 302, 417, 684, 217, 400, 217, 390,
+	539, 539, 539, 539, 539, 539, 539, 539, 539, 539, 217, 217, 684, 684, 684, 448,
+	955, 645, 573, 619, 701, 506, 488, 686, 710, 266, 357, 580, 471, 898, 748, 754,
+	560, 754, 598, 531, 524, 687, 621, 934, 590, 553, 570, 302, 379, 302, 684, 415,
+	268, 509, 588, 462, 589, 523, 313, 589, 566, 242, 242, 497, 242, 861, 566, 586,
+	588, 589, 348, 424, 339, 566, 479, 723, 459, 484, 452, 302, 239, 302, 684,
+}
+
+// asciiWidthMicrosoftYaHei 保存Microsoft YaHei在1000-EM空间中的95个ASCII字符(0x20..0x7E)精确步进宽度表
+var asciiWidthMicrosoftYaHei = [95]uint16{
+	296, 313, 436, 638, 586, 890, 870, 256, 334, 334, 455, 742, 241, 433, 241, 427,
+	586, 586, 586, 586, 586, 586, 586, 586, 586, 586, 241, 241, 742, 742, 742, 483,
+	1031, 704, 627, 669, 762, 550, 531, 744, 773, 294, 396, 635, 513, 977, 813, 815,
+	612, 815, 653, 577, 573, 747, 676, 1018, 645, 604, 620, 334, 416, 334, 742, 448,
+	295, 553, 639, 501, 640, 567, 347, 640, 616, 266, 267, 544, 266, 937, 616, 636,
+	639, 640, 382, 463, 373, 616, 525, 790, 507, 529, 492, 334, 269, 334, 742,
 }
 
 // arabicFormMap 定义阿拉伯语及波斯语/乌尔都语扩展字母的四形(独立/词尾/词首/词中)与左右连接属性
@@ -488,24 +657,32 @@ var webdingsFontMap = [256]rune{
 
 // latinOnlyOfficeCJKFallback 映射纯西文Office字体在无本地字库时的默认东亚字体族
 var latinOnlyOfficeCJKFallback = map[string]string{
-	"":              "DengXian",
-	"calibri":       "DengXian",
-	"calibrilight":  "DengXian",
-	"aptos":         "DengXian",
-	"aptosdisplay":  "DengXian",
-	"arial":         "DengXian",
-	"helvetica":     "DengXian",
-	"verdana":       "DengXian",
-	"tahoma":        "DengXian",
-	"trebuchetms":   "DengXian",
-	"segoeui":       "DengXian",
-	"consolas":      "DengXian",
-	"couriernew":    "DengXian",
-	"courier":       "DengXian",
-	"cambria":       "SimSun",
-	"timesnewroman": "SimSun",
-	"times":         "SimSun",
-	"georgia":       "SimSun",
+	"":                 "DengXian",
+	"calibri":          "DengXian",
+	"calibrilight":     "DengXian",
+	"aptos":            "DengXian",
+	"aptosdisplay":     "DengXian",
+	"aptosnarrow":      "DengXian",
+	"aptosmono":        "DengXian",
+	"aptosserif":       "SimSun",
+	"arial":            "DengXian",
+	"helvetica":        "DengXian",
+	"verdana":          "DengXian",
+	"tahoma":           "DengXian",
+	"trebuchetms":      "DengXian",
+	"segoeui":          "DengXian",
+	"segoeuilight":     "DengXian",
+	"segoeuisemilight": "DengXian",
+	"segoeuisemibold":  "DengXian",
+	"segoeuibold":      "DengXian",
+	"segoeuiblack":     "DengXian",
+	"consolas":         "DengXian",
+	"couriernew":       "DengXian",
+	"courier":          "DengXian",
+	"cambria":          "SimSun",
+	"timesnewroman":    "SimSun",
+	"times":            "SimSun",
+	"georgia":          "SimSun",
 }
 
 // bidiType 表示UAX #9双向字符分类类型
@@ -526,6 +703,15 @@ type bidiRun struct {
 	Text  string
 	RTL   bool
 	Level int
+}
+
+// bidiShapedRun 描述经统一UAX #9分向与OpenType字体级塑形后的视觉片段及其定位字形序列
+type bidiShapedRun struct {
+	Text   string
+	RTL    bool
+	Level  int
+	Glyphs []positionedGlyph
+	Width  float64
 }
 
 // bidiClusterItem 保存参与UAX #9分级与视觉重排的单个字形簇单元
@@ -579,9 +765,10 @@ type bidiBracketPair struct {
 	closePos int
 }
 
-// FontQuery 描述外部自定义字体查找回调的查询条件
+// FontQuery 描述外部自定义字体查找回调的查询条件，Weight为0时按Bold推断(700/400)
 type FontQuery struct {
 	Family string
+	Weight int
 	Bold   bool
 	Italic bool
 	Rune   rune
@@ -614,6 +801,21 @@ type positionedGlyph struct {
 	BitmapMetrics SceneColorGlyphMetrics
 }
 
+// verticalGlyphMetrics 描述单个字形在竖排模式下的替换字形、竖直步进、标点模式与定位参数
+type verticalGlyphMetrics struct {
+	Face        *basefont.Face
+	GID         uint16
+	UsedVertSub bool
+	Step        float64
+	PunctKind   vertPunctKind
+	RotateLatin bool
+	VOriginY    float64
+	HasVOrigin  bool
+	TSB         float64
+	HasTSB      bool
+	HorzAdvance float64
+}
+
 // scriptRun 表示按字符脚本拆分后的同字族连续文本片段
 type scriptRun struct {
 	Text   string
@@ -621,17 +823,17 @@ type scriptRun struct {
 	Family string
 }
 
-// fontStyleKey 标识规范化字体族名与粗斜体组合键
+// fontStyleKey 标识规范化字体族名、字重与斜体组合键
 type fontStyleKey struct {
 	family string
-	bold   bool
+	weight int
 	italic bool
 }
 
-// fontRuneKey 标识字体族名、样式与单个Unicode码点的缓存键
+// fontRuneKey 标识字体族名、字重、斜体与单个Unicode码点的缓存键
 type fontRuneKey struct {
 	family string
-	bold   bool
+	weight int
 	italic bool
 	r      rune
 }
@@ -660,13 +862,16 @@ type resolvedGlyph struct {
 	gid  uint16
 }
 
-// embeddedFontEntry 保存文档内嵌字体及其规范化族名与粗斜体属性
+// embeddedFontEntry 保存文档内嵌字体及其规范化族名、字重与粗斜体属性
 type embeddedFontEntry struct {
-	family string
-	norm   string
-	bold   bool
-	italic bool
-	face   *basefont.Face
+	family   string
+	norm     string
+	infoNorm string
+	typoNorm string
+	weight   int
+	bold     bool
+	italic   bool
+	face     *basefont.Face
 }
 
 // fontCatalog 提供并发安全的文档内嵌、用户回调、文件系统、目录与系统字体目录
@@ -743,18 +948,26 @@ func normalizeFontFamily(family string) string {
 	return strings.ToLower(fontFamilyReplacer.Replace(cleaned))
 }
 
-// parseFontStyleFlags 从样式名解析粗体与斜体标志
-// 入参: style 字体样式名称字符串
-// 返回: bool 是否粗体, bool 是否斜体
-func parseFontStyleFlags(style string) (bold, italic bool) {
-	low := strings.ToLower(strings.TrimSpace(style))
-	if strings.Contains(low, "bold") || strings.Contains(low, "black") || strings.Contains(low, "heavy") || strings.Contains(low, "semibold") || strings.Contains(low, "demibold") {
-		bold = true
+// resolveEffectiveStyle 综合字体族名内嵌样式与显式字重/粗斜体参数得到有效100..900字重与样式标志
+// 入参: family 字体族名, weight 显式字重（0按bold与族名推断）, bold 是否粗体, italic 是否斜体
+// 返回: int 有效字重(100..900), bool 有效粗体标志, bool 有效斜体标志
+func resolveEffectiveStyle(family string, weight int, bold, italic bool) (effWeight int, effBold, effItalic bool) {
+	inferredW, inferredB, inferredI := basefont.ParseStyleFromName(family)
+	effItalic = italic || inferredI
+	if weight > 0 {
+		effWeight = basefont.EffectiveWeight(weight, bold)
+		return effWeight, effWeight >= 600, effItalic
 	}
-	if strings.Contains(low, "italic") || strings.Contains(low, "oblique") || strings.Contains(low, "slanted") {
-		italic = true
+	if bold {
+		if inferredW > 700 {
+			return inferredW, true, effItalic
+		}
+		return 700, true, effItalic
 	}
-	return bold, italic
+	if inferredW > 0 {
+		return inferredW, inferredB, effItalic
+	}
+	return 400, false, effItalic
 }
 
 // officeAliasCandidates 返回给定字体族对应的Office等价与中英别名候选列表
@@ -778,29 +991,68 @@ func cjkFamilyForLatinFont(family string) string {
 	return latinOnlyOfficeCJKFallback[normalizeFontFamily(family)]
 }
 
-// isCJKRune 判断Unicode码点是否属于中日韩表意文字或全角标点区间
+// isCJKRune 判断Unicode码点是否属于中日韩表意文字、部首、注音、兼容汉字或全角/竖排标点区间
 // 入参: r 待判断Unicode码点
-// 返回: bool 是否属于中日韩文字或全角标点
+// 返回: bool 是否属于中日韩文字或标点
 func isCJKRune(r rune) bool {
-	if r >= 0x4E00 && r <= 0x9FFF {
-		return true
-	}
-	if r >= 0x3400 && r <= 0x4DBF {
-		return true
-	}
-	if r >= 0x3000 && r <= 0x30FF {
-		return true
-	}
-	if r >= 0xFF00 && r <= 0xFFEF {
-		return true
-	}
-	if r >= 0xAC00 && r <= 0xD7AF {
-		return true
-	}
-	if r >= 0x20000 && r <= 0x2FA1F {
+	if (r >= 0x4E00 && r <= 0x9FFF) ||
+		(r >= 0x3400 && r <= 0x4DBF) ||
+		(r >= 0x2E80 && r <= 0x2FDF) ||
+		(r >= 0x3000 && r <= 0x33FF) ||
+		(r >= 0xAC00 && r <= 0xD7AF) ||
+		(r >= 0xF900 && r <= 0xFAFF) ||
+		(r >= 0xFE10 && r <= 0xFE1F) ||
+		(r >= 0xFE30 && r <= 0xFE4F) ||
+		(r >= 0xFF00 && r <= 0xFFEF) ||
+		(r >= 0x20000 && r <= 0x2FA1F) {
 		return true
 	}
 	return unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r)
+}
+
+// isMathSymbolRune 判断Unicode码点是否属于数学运算符或数学专用符号区间
+// 入参: r 待判断Unicode码点
+// 返回: bool 是否属于数学符号区间
+func isMathSymbolRune(r rune) bool {
+	return (r >= 0x2200 && r <= 0x22FF) ||
+		(r >= 0x27C0 && r <= 0x27EF) ||
+		(r >= 0x2980 && r <= 0x2AFF) ||
+		(r >= 0x1D400 && r <= 0x1D7FF)
+}
+
+// isBoxDrawingRune 判断Unicode码点是否属于制表框线或方块元素区间
+// 入参: r 待判断Unicode码点
+// 返回: bool 是否属于制表框线区间
+func isBoxDrawingRune(r rune) bool {
+	return (r >= 0x2500 && r <= 0x257F) || (r >= 0x2580 && r <= 0x259F)
+}
+
+// isEnclosedRune 判断Unicode码点是否属于带圈序号或括号字母数字区间
+// 入参: r 待判断Unicode码点
+// 返回: bool 是否属于带圈序号区间
+func isEnclosedRune(r rune) bool {
+	return (r >= 0x2460 && r <= 0x24FF) || (r >= 0x3200 && r <= 0x32FF)
+}
+
+// isGreekOrCyrillicRune 判断Unicode码点是否属于希腊语或西里尔字母区间
+// 入参: r 待判断Unicode码点
+// 返回: bool 是否属于希腊或西里尔字母
+func isGreekOrCyrillicRune(r rune) bool {
+	return (r >= 0x0370 && r <= 0x03FF) || (r >= 0x1F00 && r <= 0x1FFF) || (r >= 0x0400 && r <= 0x052F)
+}
+
+// isJapaneseKanaRune 判断Unicode码点是否属于日文平假名或片假名区间
+// 入参: r 待判断Unicode码点
+// 返回: bool 是否属于日文假名
+func isJapaneseKanaRune(r rune) bool {
+	return (r >= 0x3040 && r <= 0x30FF) || (r >= 0x31F0 && r <= 0x31FF)
+}
+
+// isKoreanRune 判断Unicode码点是否属于韩文谚文音节或字母区间
+// 入参: r 待判断Unicode码点
+// 返回: bool 是否属于韩文谚文
+func isKoreanRune(r rune) bool {
+	return (r >= 0xAC00 && r <= 0xD7AF) || (r >= 0x1100 && r <= 0x11FF) || (r >= 0x3130 && r <= 0x318F)
 }
 
 // isCJKTextRune 判断码点是否为中日韩正文表意文字或假名/谚文（不含标点符号）
@@ -1174,6 +1426,12 @@ func detectOpenTypeScript(runes []rune) string {
 		}
 		if isHebrewRune(r) {
 			return "hebr"
+		}
+		if isDevanagariRune(r) {
+			return "dev2"
+		}
+		if isThaiRune(r) {
+			return "thai"
 		}
 		if isCJKRune(r) {
 			return "hani"
@@ -2467,11 +2725,21 @@ func splitTextByScript(text string, latin, ea, cs string) []scriptRun {
 func asciiWidthTableForFamily(family string) *[95]uint16 {
 	norm := normalizeFontFamily(family)
 	switch {
+	case strings.Contains(norm, "simsun") || strings.Contains(norm, "nsimsun") || strings.Contains(norm, "宋体") || strings.Contains(norm, "fangsong") || strings.Contains(norm, "仿宋") || strings.Contains(norm, "simfang") || strings.Contains(norm, "kaiti") || strings.Contains(norm, "楷体") || strings.Contains(norm, "simkai") || strings.Contains(norm, "song"):
+		return &asciiWidthSimSun
 	case strings.Contains(norm, "courier") || strings.Contains(norm, "consolas") || strings.Contains(norm, "mono") || strings.Contains(norm, "menlo") || strings.Contains(norm, "monaco"):
 		return &asciiWidthCourierNew
-	case strings.Contains(norm, "times") || strings.Contains(norm, "cambria") || strings.Contains(norm, "georgia") || strings.Contains(norm, "garamond") || strings.Contains(norm, "palatino") || strings.Contains(norm, "simsun") || strings.Contains(norm, "song") || (!strings.Contains(norm, "sans") && strings.Contains(norm, "serif")):
+	case strings.Contains(norm, "cambria") || norm == "aptosserif":
+		return &asciiWidthCambria
+	case strings.Contains(norm, "aptos"):
+		return &asciiWidthAptos
+	case strings.Contains(norm, "segoe"):
+		return &asciiWidthSegoeUI
+	case strings.Contains(norm, "yahei") || strings.Contains(norm, "雅黑") || strings.Contains(norm, "msyh"):
+		return &asciiWidthMicrosoftYaHei
+	case strings.Contains(norm, "times") || strings.Contains(norm, "georgia") || strings.Contains(norm, "garamond") || strings.Contains(norm, "palatino") || (!strings.Contains(norm, "sans") && strings.Contains(norm, "serif")):
 		return &asciiWidthTimesNewRoman
-	case strings.Contains(norm, "arial") || strings.Contains(norm, "helvetica") || strings.Contains(norm, "verdana") || strings.Contains(norm, "tahoma") || strings.Contains(norm, "segoe") || strings.Contains(norm, "liberationsans") || strings.Contains(norm, "dejavusans"):
+	case strings.Contains(norm, "arial") || strings.Contains(norm, "helvetica") || strings.Contains(norm, "verdana") || strings.Contains(norm, "tahoma") || strings.Contains(norm, "liberationsans") || strings.Contains(norm, "dejavusans"):
 		return &asciiWidthArial
 	default:
 		return &asciiWidthCalibri
@@ -2677,6 +2945,48 @@ func convertBaseColorLayer(fonts *fontCatalog, face *basefont.Face, cl basefont.
 	return layer, true
 }
 
+// resolveVerticalGlyphMetrics 按字体GSUB竖排替换、vmtx步进、VORG/TSB与竖排标点规则计算单字形竖排布局度量
+// 入参: face 字体面, gid 原始字形编号, r 字符码点, sizePt 字号pt, horzAdv 横排步进宽度pt, mode 竖排模式(eaVert或wordArtVert), lang OpenType语言系统或BCP47语言码
+// 返回: verticalGlyphMetrics 与渲染器完全同步的竖排字形度量
+func resolveVerticalGlyphMetrics(face *basefont.Face, gid uint16, r rune, sizePt, horzAdv float64, mode, lang string) verticalGlyphMetrics {
+	if mode == "" {
+		mode = "eaVert"
+	}
+	res := verticalGlyphMetrics{
+		Face:        face,
+		GID:         gid,
+		Step:        sizePt * 1.12,
+		HorzAdvance: horzAdv,
+	}
+	if face != nil && gid != 0 {
+		if vGID, ok := face.VerticalGlyphForLang(gid, lang); ok && vGID != 0 && vGID != gid {
+			res.GID = vGID
+			res.UsedVertSub = true
+		}
+	}
+	if face != nil && res.GID != 0 {
+		if vAdv, ok := face.VerticalAdvance(res.GID); ok && vAdv > 0 {
+			res.Step = vAdv * sizePt / 1000.0
+		}
+		if vOrig, ok := face.VerticalOriginY(res.GID); ok {
+			res.VOriginY = vOrig
+			res.HasVOrigin = true
+		}
+		if tsb, ok := face.VerticalTopSideBearing(res.GID); ok {
+			res.TSB = tsb
+			res.HasTSB = true
+		}
+	}
+	if !res.UsedVertSub {
+		res.PunctKind = verticalPunctStyle(r)
+	}
+	if res.PunctKind == vertPunctNormal && mode == "eaVert" && !isCJKRune(r) {
+		res.RotateLatin = true
+		res.Step = math.Max(horzAdv, sizePt*0.6)
+	}
+	return res
+}
+
 // cloneWithOptions 克隆当前内嵌字体表并应用新的FontOptions与诊断回调
 // 入参: opts 新的字体配置选项, warn 非致命诊断回调函数
 // 返回: *fontCatalog 派生后的字体目录实例
@@ -2695,13 +3005,6 @@ func (c *fontCatalog) cloneWithOptions(opts FontOptions, warn WarningFunc) *font
 	}
 	c.mu.RUnlock()
 	return dst
-}
-
-// addEmbedded 注册文档内嵌字体，自动解包EOT与ODTTF混淆字体
-// 入参: family 字体族名, style 字体样式名, data 字体原始字节, odttfGUID ODTTF去混淆GUID（无混淆时为空）
-// 返回: error 解包或解析失败错误
-func (c *fontCatalog) addEmbedded(family, style string, data []byte, odttfGUID string) error {
-	return c.registerEmbedded(family, style, data, odttfGUID)
 }
 
 // registerEmbedded 注册文档内嵌字体，自动识别EOT解包并在提供odttfGUID时执行ECMA-376 ODTTF去混淆
@@ -2725,27 +3028,50 @@ func (c *fontCatalog) registerEmbedded(family, style string, data []byte, odttfG
 	if err != nil {
 		return err
 	}
-	bold, italic := parseFontStyleFlags(style)
+	var weight int
+	var bold, italic bool
 	if strings.TrimSpace(style) == "" {
-		bold = face.Info.Bold
+		weight = basefont.EffectiveWeight(face.Info.Weight, face.Info.Bold)
+		bold = face.Info.Bold || weight >= 600
 		italic = face.Info.Italic
+	} else {
+		sw, sb, si := basefont.ParseStyleFromName(style)
+		if sw > 0 {
+			weight = sw
+		} else if sb {
+			weight = 700
+		} else if face.Info.Weight > 0 {
+			weight = face.Info.Weight
+		} else {
+			weight = 400
+		}
+		bold = sb || weight >= 600
+		italic = si
 	}
 	fam := strings.TrimSpace(family)
 	if fam == "" {
 		fam = face.Info.Family
 	}
 	norm := normalizeFontFamily(fam)
+	infoNorm := normalizeFontFamily(face.Info.Family)
+	typoNorm := normalizeFontFamily(face.Info.TypographicFamily)
 	c.mu.Lock()
-	c.embedded[fontStyleKey{family: norm, bold: bold, italic: italic}] = face
-	if infoNorm := normalizeFontFamily(face.Info.Family); infoNorm != "" && infoNorm != norm {
-		c.embedded[fontStyleKey{family: infoNorm, bold: bold, italic: italic}] = face
+	c.embedded[fontStyleKey{family: norm, weight: weight, italic: italic}] = face
+	if infoNorm != "" && infoNorm != norm {
+		c.embedded[fontStyleKey{family: infoNorm, weight: weight, italic: italic}] = face
+	}
+	if typoNorm != "" && typoNorm != norm {
+		c.embedded[fontStyleKey{family: typoNorm, weight: weight, italic: italic}] = face
 	}
 	c.embeddedList = append(c.embeddedList, embeddedFontEntry{
-		family: fam,
-		norm:   norm,
-		bold:   bold,
-		italic: italic,
-		face:   face,
+		family:   fam,
+		norm:     norm,
+		infoNorm: infoNorm,
+		typoNorm: typoNorm,
+		weight:   weight,
+		bold:     bold,
+		italic:   italic,
+		face:     face,
 	})
 	clear(c.resolveCache)
 	clear(c.runeCache)
@@ -2778,42 +3104,55 @@ func (c *fontCatalog) parseAndCache(data []byte, faceIndex int) (*basefont.Face,
 	return face, nil
 }
 
-// lookupEmbedded 在已注册文档内嵌字体中按精确样式、同族样式与Office别名匹配
-// 入参: family 目标字体族名, bold 是否粗体, italic 是否斜体
+// lookupEmbedded 在已注册文档内嵌字体中按精确字重样式、同族字重距离与Office别名择优匹配
+// 入参: family 目标字体族名, weight 有效100..900字重, bold 是否粗体, italic 是否斜体
 // 返回: *basefont.Face 匹配的内嵌字体面，未命中时返回nil
-func (c *fontCatalog) lookupEmbedded(family string, bold, italic bool) *basefont.Face {
+func (c *fontCatalog) lookupEmbedded(family string, weight int, bold, italic bool) *basefont.Face {
 	candidates := officeAliasCandidates(family)
 	if len(candidates) == 0 {
 		return nil
 	}
+	effWeight := basefont.EffectiveWeight(weight, bold)
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if len(c.embeddedList) == 0 {
 		return nil
 	}
+	var normBuf [8]string
+	candNorms := normBuf[:0]
+	if len(candidates) > len(normBuf) {
+		candNorms = make([]string, 0, len(candidates))
+	}
 	for _, cand := range candidates {
 		norm := normalizeFontFamily(cand)
-		if f, ok := c.embedded[fontStyleKey{family: norm, bold: bold, italic: italic}]; ok {
+		candNorms = append(candNorms, norm)
+		if f, ok := c.embedded[fontStyleKey{family: norm, weight: effWeight, italic: italic}]; ok {
 			return f
 		}
 	}
-	bestScore := 0
+	bestScore := -1
 	var best *basefont.Face
-	for ci, cand := range candidates {
-		norm := normalizeFontFamily(cand)
+	for ci, norm := range candNorms {
 		for _, e := range c.embeddedList {
-			if e.norm != norm && normalizeFontFamily(e.face.Info.Family) != norm {
+			if e.norm != norm && e.infoNorm != norm && (e.typoNorm == "" || e.typoNorm != norm) {
 				continue
 			}
-			sc := 100 - ci*5
-			if sc < 10 {
-				sc = 10
+			sc := 200 - ci*10
+			if sc < 20 {
+				sc = 20
 			}
-			if e.bold == bold {
-				sc += 4
+			ew := basefont.EffectiveWeight(e.weight, e.bold)
+			diff := ew - effWeight
+			if diff < 0 {
+				diff = -diff
 			}
+			wBonus := 100 - diff/5
+			if wBonus < 0 {
+				wBonus = 0
+			}
+			sc += wBonus
 			if e.italic == italic {
-				sc += 2
+				sc += 40
 			}
 			if sc > bestScore {
 				bestScore = sc
@@ -2824,14 +3163,16 @@ func (c *fontCatalog) lookupEmbedded(family string, bold, italic bool) *basefont
 	return best
 }
 
-// lookupCustom 通过用户自定义FontLookupFunc按字体族与别名查找字体面
-// 入参: family 目标字体族名, bold 是否粗体, italic 是否斜体, r 目标Unicode码点
+// lookupCustom 通过用户自定义FontLookupFunc按字体族、字重与别名查找字体面
+// 入参: family 目标字体族名, weight 有效100..900字重, bold 是否粗体, italic 是否斜体, r 目标Unicode码点
 // 返回: *basefont.Face 查找到的外部字体面，未命中时返回nil
-func (c *fontCatalog) lookupCustom(family string, bold, italic bool, r rune) *basefont.Face {
+func (c *fontCatalog) lookupCustom(family string, weight int, bold, italic bool, r rune) *basefont.Face {
 	if c.lookup == nil {
 		return nil
 	}
-	if data, idx, err := c.lookup(FontQuery{Family: family, Bold: bold, Italic: italic, Rune: r}); err == nil && len(data) > 0 {
+	effWeight := basefont.EffectiveWeight(weight, bold)
+	effBold := effWeight >= 600
+	if data, idx, err := c.lookup(FontQuery{Family: family, Weight: effWeight, Bold: effBold, Italic: italic, Rune: r}); err == nil && len(data) > 0 {
 		if face, perr := c.parseAndCache(data, idx); perr == nil {
 			return face
 		}
@@ -2840,7 +3181,7 @@ func (c *fontCatalog) lookupCustom(family string, bold, italic bool, r rune) *ba
 		if strings.EqualFold(cand, family) {
 			continue
 		}
-		if data, idx, err := c.lookup(FontQuery{Family: cand, Bold: bold, Italic: italic, Rune: r}); err == nil && len(data) > 0 {
+		if data, idx, err := c.lookup(FontQuery{Family: cand, Weight: effWeight, Bold: effBold, Italic: italic, Rune: r}); err == nil && len(data) > 0 {
 			if face, perr := c.parseAndCache(data, idx); perr == nil {
 				return face
 			}
@@ -2882,53 +3223,53 @@ func (c *fontCatalog) warnFontFallback(key, requested string, fallback *basefont
 	})
 }
 
-// lookupResolver 通过指定字体解析器按原始族名与Office度量等价别名查找字体面
-// 入参: res 底层字体解析器, family 目标字体族名, bold 是否粗体, italic 是否斜体
+// lookupResolver 通过指定字体解析器按原始族名、字重与Office度量等价别名查找字体面
+// 入参: res 底层字体解析器, family 目标字体族名, weight 有效100..900字重, bold 是否粗体, italic 是否斜体
 // 返回: *basefont.Face 命中的字体面，未命中时返回nil
-func (c *fontCatalog) lookupResolver(res *basefont.Resolver, family string, bold, italic bool) *basefont.Face {
+func (c *fontCatalog) lookupResolver(res *basefont.Resolver, family string, weight int, bold, italic bool) *basefont.Face {
 	if res == nil {
 		return nil
 	}
-	if f := res.Resolve(basefont.Query{Name: family, Bold: bold, Italic: italic}); f != nil {
+	if f := res.Resolve(basefont.Query{Name: family, Weight: weight, Bold: bold, Italic: italic}); f != nil {
 		return f
 	}
 	for _, cand := range officeAliasCandidates(family) {
 		if strings.EqualFold(cand, family) {
 			continue
 		}
-		if f := res.Resolve(basefont.Query{Name: cand, Bold: bold, Italic: italic}); f != nil {
+		if f := res.Resolve(basefont.Query{Name: cand, Weight: weight, Bold: bold, Italic: italic}); f != nil {
 			return f
 		}
 	}
 	return nil
 }
 
-// lookupSystem 通过系统字体解析器按原始族名与Office度量等价别名查找字体面
-// 入参: family 目标字体族名, bold 是否粗体, italic 是否斜体
+// lookupSystem 通过系统字体解析器按原始族名、字重与Office度量等价别名查找字体面
+// 入参: family 目标字体族名, weight 有效100..900字重, bold 是否粗体, italic 是否斜体
 // 返回: *basefont.Face 命中的系统字体面，禁用或未命中时返回nil
-func (c *fontCatalog) lookupSystem(family string, bold, italic bool) *basefont.Face {
+func (c *fontCatalog) lookupSystem(family string, weight int, bold, italic bool) *basefont.Face {
 	if c.disableSystem {
 		return nil
 	}
-	return c.lookupResolver(c.resolver, family, bold, italic)
+	return c.lookupResolver(c.resolver, family, weight, bold, italic)
 }
 
 // lookupDirect 按embedded->Lookup->FS->Dirs->system严格优先级精确或别名查找字体面
-// 入参: fam 目标字体族名, bold 是否粗体, italic 是否斜体
+// 入参: fam 目标字体族名, weight 有效100..900字重, bold 是否粗体, italic 是否斜体
 // 返回: *basefont.Face 命中的字体面，未命中时返回nil
-func (c *fontCatalog) lookupDirect(fam string, bold, italic bool) *basefont.Face {
-	face := c.lookupEmbedded(fam, bold, italic)
+func (c *fontCatalog) lookupDirect(fam string, weight int, bold, italic bool) *basefont.Face {
+	face := c.lookupEmbedded(fam, weight, bold, italic)
 	if face == nil {
-		face = c.lookupCustom(fam, bold, italic, 0)
+		face = c.lookupCustom(fam, weight, bold, italic, 0)
 	}
 	if face == nil {
-		face = c.lookupResolver(c.fsResolver, fam, bold, italic)
+		face = c.lookupResolver(c.fsResolver, fam, weight, bold, italic)
 	}
 	if face == nil {
-		face = c.lookupResolver(c.dirResolver, fam, bold, italic)
+		face = c.lookupResolver(c.dirResolver, fam, weight, bold, italic)
 	}
 	if face == nil {
-		face = c.lookupSystem(fam, bold, italic)
+		face = c.lookupSystem(fam, weight, bold, italic)
 	}
 	return face
 }
@@ -2937,6 +3278,13 @@ func (c *fontCatalog) lookupDirect(fam string, bold, italic bool) *basefont.Face
 // 入参: family 目标字体族名, bold 是否粗体, italic 是否斜体
 // 返回: *basefont.Face 解析或回退得到的字体面，无可用字体时返回nil
 func (c *fontCatalog) resolveFace(family string, bold, italic bool) *basefont.Face {
+	return c.resolveFaceWithWeight(family, 0, bold, italic)
+}
+
+// resolveFaceWithWeight 按100..900精确字重与严格优先级解析首选字体面，未命中时绝不盲抓无关内嵌字体污染行高
+// 入参: family 目标字体族名, weight 显式100..900字重（0按bold与族名推断）, bold 是否粗体, italic 是否斜体
+// 返回: *basefont.Face 解析或回退得到的字体面，无可用字体时返回nil
+func (c *fontCatalog) resolveFaceWithWeight(family string, weight int, bold, italic bool) *basefont.Face {
 	if c == nil {
 		return nil
 	}
@@ -2944,30 +3292,36 @@ func (c *fontCatalog) resolveFace(family string, bold, italic bool) *basefont.Fa
 	if fam == "" {
 		fam = "Calibri"
 	}
+	norm := normalizeFontFamily(fam)
 	if c.hasNoExternalSource() {
 		c.mu.RLock()
 		empty := len(c.embeddedList) == 0
 		c.mu.RUnlock()
 		if empty {
 			if c.warning != nil {
-				c.warnFontFallback("face:"+normalizeFontFamily(fam), fam, nil)
+				c.warnFontFallback("face:"+norm, fam, nil)
 			}
 			return nil
 		}
 	}
-	inferredB, inferredI := basefont.ParseStyleFromName(fam)
-	bold = bold || inferredB
-	italic = italic || inferredI
-	key := fontStyleKey{family: normalizeFontFamily(fam), bold: bold, italic: italic}
+	effWeight, effBold, effItalic := resolveEffectiveStyle(fam, weight, bold, italic)
+	return c.resolveFaceNormalized(fam, norm, effWeight, effBold, effItalic)
+}
+
+// resolveFaceNormalized 使用已规范化的字体族名与有效样式参数解析并缓存首选字体面
+// 入参: fam 去空白后的字体族名, norm 规范化字体族名键, effWeight 有效100..900字重, effBold 有效粗体标志, effItalic 有效斜体标志
+// 返回: *basefont.Face 解析或回退得到的字体面，无可用字体时返回nil
+func (c *fontCatalog) resolveFaceNormalized(fam, norm string, effWeight int, effBold, effItalic bool) *basefont.Face {
+	key := fontStyleKey{family: norm, weight: effWeight, italic: effItalic}
 	c.mu.RLock()
 	if cached, ok := c.resolveCache[key]; ok {
 		c.mu.RUnlock()
 		return cached
 	}
 	c.mu.RUnlock()
-	face := c.lookupDirect(fam, bold, italic)
+	face := c.lookupDirect(fam, effWeight, effBold, effItalic)
 	if face == nil {
-		q := basefont.Query{Name: fam, Bold: bold, Italic: italic}
+		q := basefont.Query{Name: fam, Weight: effWeight, Bold: effBold, Italic: effItalic}
 		if c.fsResolver != nil {
 			face = c.fsResolver.FallbackForQuery(q)
 		}
@@ -2976,13 +3330,6 @@ func (c *fontCatalog) resolveFace(family string, bold, italic bool) *basefont.Fa
 		}
 		if face == nil && !c.disableSystem && c.resolver != nil {
 			face = c.resolver.FallbackForQuery(q)
-		}
-		if face == nil {
-			c.mu.RLock()
-			if len(c.embeddedList) > 0 {
-				face = c.embeddedList[0].face
-			}
-			c.mu.RUnlock()
 		}
 		if c.warning != nil {
 			c.warnFontFallback("face:"+key.family, fam, face)
@@ -2998,6 +3345,13 @@ func (c *fontCatalog) resolveFace(family string, bold, italic bool) *basefont.Fa
 // 入参: family 目标字体族名, bold 是否粗体, italic 是否斜体, r 目标Unicode码点
 // 返回: *basefont.Face 命中的字体面, uint16 对应字形编号
 func (c *fontCatalog) resolveGlyph(family string, bold, italic bool, r rune) (*basefont.Face, uint16) {
+	return c.resolveGlyphWithWeight(family, 0, bold, italic, r)
+}
+
+// resolveGlyphWithWeight 按100..900精确字重查找包含指定码点有效字形的字体面及字形编号，回退时保留字重与斜体并支持已索引字体字形扫描
+// 入参: family 目标字体族名, weight 显式100..900字重（0按bold与族名推断）, bold 是否粗体, italic 是否斜体, r 目标Unicode码点
+// 返回: *basefont.Face 命中的字体面, uint16 对应字形编号
+func (c *fontCatalog) resolveGlyphWithWeight(family string, weight int, bold, italic bool, r rune) (*basefont.Face, uint16) {
 	if c == nil {
 		return nil, 0
 	}
@@ -3005,25 +3359,34 @@ func (c *fontCatalog) resolveGlyph(family string, bold, italic bool, r rune) (*b
 	if fam == "" {
 		fam = "Calibri"
 	}
+	norm := normalizeFontFamily(fam)
 	if c.hasNoExternalSource() {
 		c.mu.RLock()
 		empty := len(c.embeddedList) == 0
 		c.mu.RUnlock()
 		if empty {
 			if c.warning != nil {
-				c.warnFontFallback("face:"+normalizeFontFamily(fam), fam, nil)
+				c.warnFontFallback("face:"+norm, fam, nil)
 			}
 			return nil, 0
 		}
 	}
-	key := fontRuneKey{family: normalizeFontFamily(fam), bold: bold, italic: italic, r: r}
+	effWeight, effBold, effItalic := resolveEffectiveStyle(fam, weight, bold, italic)
+	return c.resolveGlyphNormalized(fam, norm, effWeight, effBold, effItalic, r)
+}
+
+// resolveGlyphNormalized 使用已规范化的字体族名与有效样式参数解析并缓存目标码点的字体面与字形编号
+// 入参: fam 去空白后的字体族名, norm 规范化字体族名键, effWeight 有效100..900字重, effBold 有效粗体标志, effItalic 有效斜体标志, r 目标Unicode码点
+// 返回: *basefont.Face 命中的字体面, uint16 对应字形编号
+func (c *fontCatalog) resolveGlyphNormalized(fam, norm string, effWeight int, effBold, effItalic bool, r rune) (*basefont.Face, uint16) {
+	key := fontRuneKey{family: norm, weight: effWeight, italic: effItalic, r: r}
 	c.mu.RLock()
 	if cached, ok := c.runeCache[key]; ok {
 		c.mu.RUnlock()
 		return cached.face, cached.gid
 	}
 	c.mu.RUnlock()
-	primary := c.resolveFace(fam, bold, italic)
+	primary := c.resolveFaceNormalized(fam, norm, effWeight, effBold, effItalic)
 	isSymFam := isSymbolFontFamily(fam)
 	mappedR := r
 	useMapped := false
@@ -3053,7 +3416,7 @@ func (c *fontCatalog) resolveGlyph(family string, bold, italic bool, r rune) (*b
 		}
 	}
 	if c.lookup != nil {
-		if data, idx, err := c.lookup(FontQuery{Family: fam, Bold: bold, Italic: italic, Rune: targetR}); err == nil && len(data) > 0 {
+		if data, idx, err := c.lookup(FontQuery{Family: fam, Weight: effWeight, Bold: effBold, Italic: effItalic, Rune: targetR}); err == nil && len(data) > 0 {
 			if f, perr := c.parseAndCache(data, idx); perr == nil {
 				if gid, ok := f.GlyphID(targetR); ok && gid != 0 {
 					c.storeRuneCache(key, f, gid)
@@ -3062,59 +3425,43 @@ func (c *fontCatalog) resolveGlyph(family string, bold, italic bool, r rune) (*b
 			}
 		}
 	}
-	c.mu.RLock()
-	embList := make([]*basefont.Face, len(c.embeddedList))
-	for i := range c.embeddedList {
-		embList[i] = c.embeddedList[i].face
-	}
-	c.mu.RUnlock()
-	for _, ef := range embList {
-		if ef == primary {
-			continue
-		}
-		if gid, ok := ef.GlyphID(targetR); ok && gid != 0 {
-			c.storeRuneCache(key, ef, gid)
-			if c.warning != nil && primary != nil {
-				c.warnFontFallback("glyph:"+key.family+"->"+normalizeFontFamily(ef.Info.Family), fam, ef)
-			}
-			return ef, gid
-		}
-	}
-	pool := latinFallbackFamilies
+	pools := make([][]string, 0, 2)
 	switch {
 	case useMapped || isSymFam:
-		pool = symbolFallbackFamilies
+		pools = append(pools, symbolFallbackFamilies)
 	case isEmojiRune(targetR):
-		pool = emojiFallbackFamilies
+		pools = append(pools, emojiFallbackFamilies)
+	case isMathSymbolRune(targetR):
+		pools = append(pools, mathFallbackFamilies)
+	case isBoxDrawingRune(targetR):
+		pools = append(pools, boxDrawingFallbackFamilies)
+	case isEnclosedRune(targetR):
+		pools = append(pools, enclosedFallbackFamilies, cjkFallbackFamilies)
 	case isArabicRune(targetR):
-		pool = arabicFallbackFamilies
+		pools = append(pools, arabicFallbackFamilies)
 	case isHebrewRune(targetR):
-		pool = hebrewFallbackFamilies
+		pools = append(pools, hebrewFallbackFamilies)
 	case isThaiRune(targetR):
-		pool = thaiFallbackFamilies
+		pools = append(pools, thaiFallbackFamilies)
 	case isDevanagariRune(targetR):
-		pool = devanagariFallbackFamilies
+		pools = append(pools, devanagariFallbackFamilies)
+	case isKoreanRune(targetR):
+		pools = append(pools, koreanFallbackFamilies, cjkFallbackFamilies)
+	case isJapaneseKanaRune(targetR):
+		pools = append(pools, japaneseFallbackFamilies, cjkFallbackFamilies)
 	case isCJKRune(targetR):
-		pool = cjkFallbackFamilies
+		pools = append(pools, cjkFallbackFamilies)
+	case isGreekOrCyrillicRune(targetR):
+		pools = append(pools, greekCyrillicFallbackFamilies)
+	default:
+		pools = append(pools, latinFallbackFamilies)
 	}
-	for _, fbFam := range pool {
-		f := c.lookupDirect(fbFam, bold, italic)
-		if f == nil || f == primary {
-			continue
-		}
-		if gid, ok := f.GlyphID(targetR); ok && gid != 0 {
-			c.storeRuneCache(key, f, gid)
-			if c.warning != nil && primary != nil {
-				c.warnFontFallback("glyph:"+key.family+"->"+normalizeFontFamily(f.Info.Family), fam, f)
+	for _, pool := range pools {
+		for _, fbFam := range pool {
+			f := c.lookupDirect(fbFam, effWeight, effBold, effItalic)
+			if f == nil || f == primary {
+				continue
 			}
-			return f, gid
-		}
-	}
-	for _, res := range []*basefont.Resolver{c.fsResolver, c.dirResolver, c.resolver} {
-		if res == nil || (res == c.resolver && c.disableSystem) {
-			continue
-		}
-		if f := res.Fallback(); f != nil && f != primary {
 			if gid, ok := f.GlyphID(targetR); ok && gid != 0 {
 				c.storeRuneCache(key, f, gid)
 				if c.warning != nil && primary != nil {
@@ -3122,6 +3469,60 @@ func (c *fontCatalog) resolveGlyph(family string, bold, italic bool, r rune) (*b
 				}
 				return f, gid
 			}
+		}
+	}
+	c.mu.RLock()
+	embList := append([]embeddedFontEntry(nil), c.embeddedList...)
+	c.mu.RUnlock()
+	bestEmbScore := -1
+	var bestEmbFace *basefont.Face
+	var bestEmbGID uint16
+	for _, e := range embList {
+		if e.face == nil || e.face == primary {
+			continue
+		}
+		if !isSymFam && !useMapped && (isSymbolFontFamily(e.family) || isSymbolFontFamily(e.face.Info.Family)) {
+			continue
+		}
+		gid, ok := e.face.GlyphID(targetR)
+		if !ok || gid == 0 {
+			continue
+		}
+		ew := basefont.EffectiveWeight(e.weight, e.bold)
+		diff := ew - effWeight
+		if diff < 0 {
+			diff = -diff
+		}
+		sc := 100 - diff/5
+		if sc < 0 {
+			sc = 0
+		}
+		if e.italic == effItalic {
+			sc += 40
+		}
+		if sc > bestEmbScore {
+			bestEmbScore = sc
+			bestEmbFace = e.face
+			bestEmbGID = gid
+		}
+	}
+	if bestEmbFace != nil {
+		c.storeRuneCache(key, bestEmbFace, bestEmbGID)
+		if c.warning != nil && primary != nil {
+			c.warnFontFallback("glyph:"+key.family+"->"+normalizeFontFamily(bestEmbFace.Info.Family), fam, bestEmbFace)
+		}
+		return bestEmbFace, bestEmbGID
+	}
+	for _, res := range []*basefont.Resolver{c.fsResolver, c.dirResolver, c.resolver} {
+		if res == nil || (res == c.resolver && c.disableSystem) {
+			continue
+		}
+		if f, gid := res.FindGlyphFallback(targetR, effWeight, effBold, effItalic); f != nil && f != primary && gid != 0 {
+			c.storeRuneCache(key, f, gid)
+			if c.warning != nil && primary != nil {
+				c.warnFontFallback("glyph:"+key.family+"->"+normalizeFontFamily(f.Info.Family), fam, f)
+			}
+			return f, gid
 		}
 	}
 	if primary != nil {
@@ -3152,37 +3553,39 @@ func (c *fontCatalog) storeRuneCache(key fontRuneKey, face *basefont.Face, gid u
 // 入参: family 字体族名, bold 是否粗体, italic 是否斜体, sizePt 字号pt, text 待整形文本
 // 返回: []positionedGlyph 定位字形切片, float64 文本总前进宽度pt
 func (c *fontCatalog) measureRunes(family string, bold, italic bool, sizePt float64, text string) ([]positionedGlyph, float64) {
-	return c.measureRunesForDir(family, bold, italic, sizePt, text, false)
+	return c.measureRunesWithWeight(family, 0, bold, italic, sizePt, text, false)
 }
 
-// measureRunesForDir 按指定逻辑方向执行脚本感知GSUB连字、阿拉伯四形、4分量GPOS与多分量附标定位并在RTL模式下视觉反转
+// measureRunesForDir 按指定逻辑方向执行脚本感知OpenType GSUB/GPOS塑形并在RTL模式下视觉反转
 // 入参: family 字体族名, bold 是否粗体, italic 是否斜体, sizePt 字号pt, text 待整形文本, rtl 是否按从右到左方向整形
 // 返回: []positionedGlyph 视觉定位字形切片, float64 文本总前进宽度pt
 func (c *fontCatalog) measureRunesForDir(family string, bold, italic bool, sizePt float64, text string, rtl bool) ([]positionedGlyph, float64) {
+	return c.measureRunesWithWeight(family, 0, bold, italic, sizePt, text, rtl)
+}
+
+// measureRunesWithWeight 按100..900精确字重、实际分段字体GSUB变长替换、完整GPOS定位与尾端合成斜体防裁切补偿完成文本塑形
+// 入参: family 字体族名, weight 显式100..900字重（0按bold与族名推断）, bold 是否粗体, italic 是否斜体, sizePt 字号pt, text 待整形文本, rtl 是否按从右到左方向整形
+// 返回: []positionedGlyph 视觉定位字形切片, float64 文本总排版宽度pt
+func (c *fontCatalog) measureRunesWithWeight(family string, weight int, bold, italic bool, sizePt float64, text string, rtl bool) ([]positionedGlyph, float64) {
 	if text == "" || sizePt <= 0 {
 		return nil, 0
 	}
+	fam := strings.TrimSpace(family)
+	if fam == "" {
+		fam = "Calibri"
+	}
+	norm := normalizeFontFamily(fam)
+	effWeight, effBold, effItalic := resolveEffectiveStyle(fam, weight, bold, italic)
 	type rawItem struct {
 		r       rune
+		origIdx int
 		face    *basefont.Face
 		gid     uint16
 		zero    bool
 		isMark  bool
-		compIdx int
+		cached  bool
 	}
-	inText := text
-	runes := []rune(inText)
-	script := detectOpenTypeScript(runes)
-	useArabicGSUB := false
-	if script == "arab" {
-		primary := c.resolveFace(family, bold, italic)
-		if primary != nil && primary.HasArabicGSUB() {
-			useArabicGSUB = true
-		} else if rtl {
-			inText = shapeArabicPresentationForms(inText)
-			runes = []rune(inText)
-		}
-	}
+	runes := []rune(text)
 	if rtl {
 		for i, r := range runes {
 			if m, ok := bidiMirrorMap[r]; ok {
@@ -3191,307 +3594,453 @@ func (c *fontCatalog) measureRunesForDir(family string, bold, italic bool, sizeP
 		}
 	}
 	raw := make([]rawItem, len(runes))
+	hasNonZero := false
 	for i, r := range runes {
 		if r == '\r' || r == '\n' || r == 0 || r == '\u200B' || r == '\u200C' || r == '\u200D' || r == '\u200E' || r == '\u200F' || r == '\uFEFF' || r == '\uFE0E' || r == '\uFE0F' || (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) {
-			raw[i] = rawItem{r: r, zero: true, compIdx: -1}
+			raw[i] = rawItem{r: r, origIdx: i, zero: true}
 			continue
 		}
-		face, gid := c.resolveGlyph(family, bold, italic, r)
-		if useArabicGSUB && face != nil && gid != 0 {
-			if form := arabicJoinFormForIndex(runes, i); form != "" {
-				if repl, ok := face.ArabicFormGlyph(gid, form); ok && repl != 0 {
-					gid = repl
-				}
-			}
-		}
-		mk := (face != nil && gid != 0 && face.IsMarkGlyph(gid)) || unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r)
-		raw[i] = rawItem{r: r, face: face, gid: gid, isMark: mk, compIdx: -1}
+		raw[i] = rawItem{r: r, origIdx: i}
+		hasNonZero = true
 	}
-	if useArabicGSUB && len(raw) > 0 {
-		for s := 0; s < len(raw); {
-			if raw[s].zero || raw[s].face == nil || raw[s].gid == 0 || !raw[s].face.HasArabicGSUB() {
-				s++
-				continue
-			}
-			f := raw[s].face
-			e := s + 1
-			for e < len(raw) && !raw[e].zero && raw[e].face == f && raw[e].gid != 0 && !raw[e].isMark {
-				e++
-			}
-			seq := make([]uint16, e-s)
-			for k := s; k < e; k++ {
-				seq[k-s] = raw[k].gid
-			}
-			after := f.ApplyGSUBFeatures("arab", seq, "ccmp", "calt")
-			if len(after) == len(seq) {
-				for k := range after {
-					raw[s+k].gid = after[k]
+	if c != nil && hasNonZero {
+		noExt := c.hasNoExternalSource()
+		baseKey := fontRuneKey{family: norm, weight: effWeight, italic: effItalic}
+		needSlow := false
+		c.mu.RLock()
+		emptyEmbedded := noExt && len(c.embeddedList) == 0
+		if !emptyEmbedded {
+			for i, r := range runes {
+				if raw[i].zero {
+					continue
+				}
+				baseKey.r = r
+				if cached, ok := c.runeCache[baseKey]; ok {
+					raw[i].face = cached.face
+					raw[i].gid = cached.gid
+					raw[i].cached = true
+				} else {
+					needSlow = true
 				}
 			}
-			s = e
 		}
+		c.mu.RUnlock()
+		if emptyEmbedded {
+			if c.warning != nil {
+				c.warnFontFallback("face:"+norm, fam, nil)
+			}
+		} else if needSlow {
+			for i, r := range runes {
+				if raw[i].zero || raw[i].cached {
+					continue
+				}
+				raw[i].face, raw[i].gid = c.resolveGlyphNormalized(fam, norm, effWeight, effBold, effItalic, r)
+			}
+		}
+	}
+	for i := range raw {
+		if raw[i].zero {
+			continue
+		}
+		raw[i].isMark = (raw[i].face != nil && raw[i].gid != 0 && raw[i].face.IsMarkGlyph(raw[i].gid)) || unicode.Is(unicode.Mn, raw[i].r) || unicode.Is(unicode.Me, raw[i].r)
 	}
 	type shapedItem struct {
 		r       rune
 		cluster string
 		face    *basefont.Face
 		gid     uint16
+		script  string
 		zero    bool
 		isMark  bool
 		compIdx int
 	}
 	shaped := make([]shapedItem, 0, len(raw))
-	for i := 0; i < len(raw); {
-		it := raw[i]
+	emitMapped := func(f *basefont.Face, seg []rawItem, segScript string, out []basefont.ShapedGlyph, mapSource func(int) (int, int)) {
+		prevStart, prevEnd := -1, -1
+		for _, sg := range out {
+			sIdx, eIdx := mapSource(sg.SourceIndex)
+			if sg.SourceEnd > sg.SourceIndex {
+				_, e2 := mapSource(sg.SourceEnd - 1)
+				if e2 > eIdx {
+					eIdx = e2
+				}
+			}
+			if sIdx < 0 {
+				sIdx = 0
+			}
+			if sIdx >= len(seg) {
+				sIdx = len(seg) - 1
+			}
+			if eIdx <= sIdx {
+				eIdx = sIdx + 1
+			}
+			if eIdx > len(seg) {
+				eIdx = len(seg)
+			}
+			isMk := (f != nil && sg.GID != 0 && f.IsMarkGlyph(sg.GID)) || (eIdx-sIdx == 1 && seg[sIdx].isMark)
+			cluster := ""
+			if sIdx != prevStart || eIdx != prevEnd || isMk {
+				if eIdx-sIdx == 1 {
+					cluster = string(seg[sIdx].r)
+				} else {
+					var cb strings.Builder
+					for k := sIdx; k < eIdx; k++ {
+						if !isMk && seg[k].isMark {
+							continue
+						}
+						cb.WriteRune(seg[k].r)
+					}
+					cluster = cb.String()
+				}
+			}
+			if !isMk {
+				prevStart, prevEnd = sIdx, eIdx
+			}
+			shaped = append(shaped, shapedItem{
+				r:       seg[sIdx].r,
+				cluster: cluster,
+				face:    f,
+				gid:     sg.GID,
+				script:  segScript,
+				isMark:  isMk,
+				compIdx: sg.CompIndex,
+			})
+		}
+	}
+	for s := 0; s < len(raw); {
+		it := raw[s]
 		if it.r == '\uFE0E' || it.r == '\uFE0F' {
-			j := i + 1
+			j := s + 1
 			for j < len(raw) && (raw[j].r == '\uFE0E' || raw[j].r == '\uFE0F') {
 				j++
 			}
 			if len(shaped) > 0 {
 				var cb strings.Builder
-				cb.Grow(len(shaped[len(shaped)-1].cluster) + (j-i)*3)
+				cb.Grow(len(shaped[len(shaped)-1].cluster) + (j-s)*3)
 				cb.WriteString(shaped[len(shaped)-1].cluster)
-				for k := i; k < j; k++ {
+				for k := s; k < j; k++ {
 					cb.WriteRune(raw[k].r)
 				}
 				shaped[len(shaped)-1].cluster = cb.String()
 			}
-			i = j
+			s = j
 			continue
 		}
 		if it.zero {
 			shaped = append(shaped, shapedItem{r: it.r, cluster: string(it.r), zero: true, compIdx: -1})
-			i++
+			s++
 			continue
 		}
-		face := it.face
-		gid := it.gid
-		if !it.isMark && face != nil && gid != 0 {
-			var seq [8]uint16
-			var basePos [8]int
-			seqLen := 0
-			for j := i; j < len(raw) && seqLen < len(seq); j++ {
-				if raw[j].zero {
-					if raw[j].r == '\u200C' {
-						break
-					}
-					continue
-				}
-				if raw[j].face != face || raw[j].gid == 0 {
-					break
-				}
-				if raw[j].isMark {
-					if seqLen == 0 {
-						break
-					}
-					continue
-				}
-				seq[seqLen] = raw[j].gid
-				basePos[seqLen] = j
-				seqLen++
-			}
-			if seqLen >= 2 {
-				if ligGID, cnt, ok := face.MatchLigatureForScript(script, seq[:seqLen]); ok && cnt >= 2 {
-					lastPos := basePos[cnt-1]
-					var clBuf strings.Builder
-					for k := i; k <= lastPos; k++ {
-						if !raw[k].isMark {
-							clBuf.WriteRune(raw[k].r)
-						}
-					}
-					shaped = append(shaped, shapedItem{r: it.r, cluster: clBuf.String(), face: face, gid: ligGID, compIdx: -1})
-					for cIdx := 0; cIdx < cnt-1; cIdx++ {
-						for k := basePos[cIdx] + 1; k < basePos[cIdx+1]; k++ {
-							if raw[k].isMark {
-								shaped = append(shaped, shapedItem{
-									r:       raw[k].r,
-									cluster: string(raw[k].r),
-									face:    raw[k].face,
-									gid:     raw[k].gid,
-									isMark:  true,
-									compIdx: cIdx,
-								})
+		if it.face == nil || it.gid == 0 {
+			shaped = append(shaped, shapedItem{r: it.r, cluster: string(it.r), face: it.face, gid: it.gid, isMark: it.isMark, compIdx: -1})
+			s++
+			continue
+		}
+		f := it.face
+		e := s + 1
+		for e < len(raw) && !raw[e].zero && raw[e].face == f && raw[e].gid != 0 {
+			e++
+		}
+		seg := raw[s:e]
+		segRunes := make([]rune, len(seg))
+		gids := make([]uint16, len(seg))
+		for k := range seg {
+			segRunes[k] = seg[k].r
+			gids[k] = seg[k].gid
+		}
+		segScript := detectOpenTypeScript(segRunes)
+		switch {
+		case segScript == "arab":
+			if f.HasArabicGSUB() {
+				step1 := f.ApplyGSUBFeaturesWithInfo("arab", gids, "ccmp")
+				gids2 := make([]uint16, len(step1))
+				for k, sg := range step1 {
+					gid := sg.GID
+					srcIdx := sg.SourceIndex
+					if srcIdx >= 0 && srcIdx < len(seg) {
+						if form := arabicJoinFormForIndex(runes, seg[srcIdx].origIdx); form != "" {
+							if repl, ok := f.ArabicFormGlyph(gid, form); ok && repl != 0 {
+								gid = repl
 							}
 						}
 					}
-					nextPos := lastPos + 1
-					for nextPos < len(raw) && raw[nextPos].isMark {
-						shaped = append(shaped, shapedItem{
-							r:       raw[nextPos].r,
-							cluster: string(raw[nextPos].r),
-							face:    raw[nextPos].face,
-							gid:     raw[nextPos].gid,
-							isMark:  true,
-							compIdx: cnt - 1,
-						})
-						nextPos++
+					gids2[k] = gid
+				}
+				step2 := f.ApplyGSUBFeaturesWithInfo("arab", gids2, "rlig", "calt", "liga")
+				emitMapped(f, seg, "arab", step2, func(idx int) (int, int) {
+					if idx < 0 || idx >= len(step1) {
+						return 0, 1
 					}
-					i = nextPos
-					continue
+					return step1[idx].SourceIndex, step1[idx].SourceEnd
+				})
+			} else {
+				fbRunes := []rune(shapeArabicPresentationForms(string(segRunes)))
+				for _, r := range fbRunes {
+					var rf *basefont.Face
+					var rgid uint16
+					if c != nil {
+						rf, rgid = c.resolveGlyphNormalized(fam, norm, effWeight, effBold, effItalic, r)
+					}
+					mk := (rf != nil && rgid != 0 && rf.IsMarkGlyph(rgid)) || unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r)
+					shaped = append(shaped, shapedItem{
+						r:       r,
+						cluster: string(r),
+						face:    rf,
+						gid:     rgid,
+						script:  "arab",
+						isMark:  mk,
+						compIdx: -1,
+					})
 				}
 			}
+		case segScript == "dev2" || segScript == "deva":
+			out := f.ApplyGSUBFeaturesWithInfo(segScript, gids, "ccmp", "nukt", "akhn", "rphf", "half", "blwf", "abvf", "pstf", "cjct", "pres", "abvs", "blws", "psts", "liga", "calt")
+			emitMapped(f, seg, segScript, out, func(idx int) (int, int) {
+				return idx, idx + 1
+			})
+		case segScript == "thai":
+			out := f.ApplyGSUBFeaturesWithInfo("thai", gids, "ccmp", "liga", "calt")
+			emitMapped(f, seg, "thai", out, func(idx int) (int, int) {
+				return idx, idx + 1
+			})
+		default:
+			out := f.ApplyGSUBFeaturesWithInfo(segScript, gids, "ccmp", "rlig", "liga", "calt")
+			emitMapped(f, seg, segScript, out, func(idx int) (int, int) {
+				return idx, idx + 1
+			})
 		}
-		shaped = append(shaped, shapedItem{
-			r:       it.r,
-			cluster: string(it.r),
-			face:    face,
-			gid:     gid,
-			isMark:  it.isMark,
-			compIdx: it.compIdx,
-		})
-		i++
+		s = e
 	}
 	glyphs := make([]positionedGlyph, 0, len(shaped))
 	x := 0.0
+	scale := sizePt / 1000.0
 	isSym := isSymbolFontFamily(family)
 	ppem := max(16, int(math.Round(sizePt*2.0)))
-	lastBaseIdx := -1
-	lastPrevIdx := -1
-	lastBaseMarkCount := 0
-	for _, it := range shaped {
+	for s := 0; s < len(shaped); {
+		it := shaped[s]
 		if it.zero {
 			glyphs = append(glyphs, positionedGlyph{X: x, Rune: it.r, Cluster: it.cluster})
+			s++
 			continue
 		}
-		face := it.face
-		gid := it.gid
-		isMark := it.isMark
-		var curXOff, curYOff, curAdvAdj float64
-		if !isMark && lastBaseIdx >= 0 && face != nil && gid != 0 {
-			prev := &glyphs[lastBaseIdx]
-			if prev.Face == face && prev.GID != 0 {
-				if adj, ok := face.PairAdjustmentForScript(script, prev.GID, gid); ok {
-					scale := sizePt / 1000.0
-					dx1 := adj.XPlacement1 * scale
-					dy1 := adj.YPlacement1 * scale
-					dAdv1 := adj.XAdvance1 * scale
-					prev.XOffset += dx1
-					prev.YOffset += dy1
-					prev.Advance += dAdv1
-					x += dAdv1
-					for mIdx := lastBaseIdx + 1; mIdx < len(glyphs); mIdx++ {
-						glyphs[mIdx].X += dAdv1
-						glyphs[mIdx].XOffset += dx1 - dAdv1
-						glyphs[mIdx].YOffset += dy1
-					}
-					curXOff += adj.XPlacement2 * scale
-					curYOff += adj.YPlacement2 * scale
-					curAdvAdj += adj.XAdvance2 * scale
-				}
-			}
-		}
-		var adv float64
-		if face != nil && (gid != 0 || it.r == ' ') {
-			adv = face.Advance(gid)*sizePt/1000.0 + curAdvAdj
-		} else {
+		if it.face == nil || (it.gid == 0 && it.r != ' ') {
 			estR := it.r
 			if isSym {
 				estR = mapSymbolFontRune(family, it.r)
 			}
-			adv = estimateRuneAdvanceForFamily(family, estR, sizePt)
+			adv := estimateRuneAdvanceForFamily(family, estR, sizePt)
+			if effBold && it.r != ' ' && it.r != '\t' && !it.isMark && adv > 0 {
+				adv += sizePt * fontSyntheticBoldAdvanceRatio
+			}
+			glyphs = append(glyphs, positionedGlyph{
+				Face:    it.face,
+				GID:     it.gid,
+				X:       x,
+				Advance: adv,
+				Rune:    it.r,
+				Cluster: it.cluster,
+			})
+			x += adv
+			s++
+			continue
 		}
-		if bold && it.r != ' ' && it.r != '\t' && !isMark && adv > 0 && (face == nil || !face.Info.Bold) {
-			adv += sizePt * fontSyntheticBoldAdvanceRatio
+		f := it.face
+		segScript := it.script
+		e := s + 1
+		for e < len(shaped) && !shaped[e].zero && shaped[e].face == f && shaped[e].script == segScript && (shaped[e].gid != 0 || shaped[e].r == ' ') {
+			e++
 		}
-		xOff := curXOff
-		yOff := curYOff
-		if isMark && face != nil && gid != 0 {
-			placed := false
-			comp := it.compIdx
-			if comp < 0 && lastBaseIdx >= 0 {
-				if lastPrevIdx >= 0 && lastPrevIdx != lastBaseIdx && glyphs[lastPrevIdx].Face == face && glyphs[lastPrevIdx].GID != 0 {
-					if dx, dy, ok := face.MarkOffsetForScript(script, glyphs[lastPrevIdx].GID, gid, -1); ok {
-						anchor := glyphs[lastPrevIdx]
-						xOff = (anchor.X + anchor.XOffset - x) + dx*sizePt/1000.0
-						yOff = anchor.YOffset + dy*sizePt/1000.0
-						adv = 0
-						placed = true
-					}
+		seg := shaped[s:e]
+		segLen := len(seg)
+		gids := make([]uint16, segLen)
+		origAdvs := make([]float64, segLen)
+		compIdxs := make([]int, segLen)
+		needSynBoldFace := effBold && !f.Info.Bold && basefont.EffectiveWeight(f.Info.Weight, f.Info.Bold) < 600
+		synBoldEM := fontSyntheticBoldAdvanceRatio * 1000.0
+		for k, si := range seg {
+			gids[k] = si.gid
+			compIdxs[k] = si.compIdx
+			advEM := f.Advance(si.gid)
+			if needSynBoldFace && si.r != ' ' && si.r != '\t' && !si.isMark && advEM > 0 {
+				advEM += synBoldEM
+			}
+			origAdvs[k] = advEM
+		}
+		posList := f.ApplyGPOS(segScript, gids, origAdvs, compIdxs)
+		for k, si := range seg {
+			gp := posList[k]
+			adv := (origAdvs[k] + gp.XAdvance) * scale
+			if gp.Attached {
+				adv = 0
+			}
+			var colorLayers []basefont.ColorGlyphLayer
+			var bmpData []byte
+			var bmpFmt string
+			var bmpMetrics SceneColorGlyphMetrics
+			if si.gid != 0 {
+				if layers, ok := f.ColorGlyphLayers(si.gid); ok && len(layers) > 0 {
+					colorLayers = layers
+				} else if data, format, metrics, ok := f.ColorGlyphBitmapWithMetrics(si.gid, ppem); ok && len(data) > 0 {
+					bmpData = data
+					bmpFmt = format
+					bmpMetrics = toSceneColorGlyphMetrics(metrics)
 				}
 			}
-			if !placed && lastBaseIdx >= 0 && glyphs[lastBaseIdx].Face == face && glyphs[lastBaseIdx].GID != 0 {
-				tryComp := comp
-				if tryComp < 0 && lastBaseMarkCount > 0 {
-					tryComp = lastBaseMarkCount
-				}
-				if dx, dy, ok := face.MarkOffsetForScript(script, glyphs[lastBaseIdx].GID, gid, tryComp); ok {
-					anchor := glyphs[lastBaseIdx]
-					xOff = (anchor.X + anchor.XOffset - x) + dx*sizePt/1000.0
-					yOff = anchor.YOffset + dy*sizePt/1000.0
-					adv = 0
-					placed = true
-				} else if tryComp > 0 {
-					if dx, dy, ok := face.MarkOffsetForScript(script, glyphs[lastBaseIdx].GID, gid, 0); ok {
-						anchor := glyphs[lastBaseIdx]
-						xOff = (anchor.X + anchor.XOffset - x) + dx*sizePt/1000.0
-						yOff = anchor.YOffset + dy*sizePt/1000.0
-						adv = 0
-						placed = true
-					}
-				}
-			}
-			if placed {
-				lastBaseMarkCount++
-			}
+			glyphs = append(glyphs, positionedGlyph{
+				Face:          f,
+				GID:           si.gid,
+				X:             x,
+				XOffset:       gp.XOffset * scale,
+				YOffset:       gp.YOffset * scale,
+				Advance:       adv,
+				Rune:          si.r,
+				Cluster:       si.cluster,
+				ColorLayers:   colorLayers,
+				BitmapData:    bmpData,
+				BitmapFormat:  bmpFmt,
+				BitmapMetrics: bmpMetrics,
+			})
+			x += adv
 		}
-		var colorLayers []basefont.ColorGlyphLayer
-		var bmpData []byte
-		var bmpFmt string
-		var bmpMetrics SceneColorGlyphMetrics
-		if face != nil && gid != 0 {
-			if layers, ok := face.ColorGlyphLayers(gid); ok && len(layers) > 0 {
-				colorLayers = layers
-			} else if data, format, metrics, ok := face.ColorGlyphBitmapWithMetrics(gid, ppem); ok && len(data) > 0 {
-				bmpData = data
-				bmpFmt = format
-				bmpMetrics = toSceneColorGlyphMetrics(metrics)
-			}
-		}
-		glyphs = append(glyphs, positionedGlyph{
-			Face:          face,
-			GID:           gid,
-			X:             x,
-			XOffset:       xOff,
-			YOffset:       yOff,
-			Advance:       adv,
-			Rune:          it.r,
-			Cluster:       it.cluster,
-			ColorLayers:   colorLayers,
-			BitmapData:    bmpData,
-			BitmapFormat:  bmpFmt,
-			BitmapMetrics: bmpMetrics,
-		})
-		curIdx := len(glyphs) - 1
-		lastPrevIdx = curIdx
-		if !isMark {
-			lastBaseIdx = curIdx
-			lastBaseMarkCount = 0
-		}
-		x += adv
+		s = e
 	}
+	totalW := x
 	if rtl {
-		return reverseRTLGlyphClusters(glyphs)
+		glyphs, totalW = reverseRTLGlyphClusters(glyphs)
 	}
-	return glyphs, x
+	if effItalic {
+		overhang := sizePt * fontSyntheticItalicOverhangRatio
+		for i := len(glyphs) - 1; i >= 0; i-- {
+			g := glyphs[i]
+			if g.Rune == 0 || g.Rune == ' ' || g.Rune == '\t' || g.Rune == '\r' || g.Rune == '\n' {
+				continue
+			}
+			isMk := (g.Face != nil && g.GID != 0 && g.Face.IsMarkGlyph(g.GID)) || unicode.Is(unicode.Mn, g.Rune) || unicode.Is(unicode.Me, g.Rune)
+			if isMk {
+				continue
+			}
+			if g.Face == nil || !g.Face.Info.Italic {
+				if rightEdge := g.X + g.XOffset + g.Advance + overhang; rightEdge > totalW {
+					totalW = rightEdge
+				}
+			}
+			break
+		}
+	}
+	return glyphs, totalW
+}
+
+// shapeBiDiTextRuns 按UAX #9段落级双向算法分向后对每段执行统一OpenType GSUB/GPOS塑形，供DOCX/PPTX/XLSX直接复用
+// 入参: family 字体族名, weight 显式100..900字重（0按bold与族名推断）, bold 是否粗体, italic 是否斜体, sizePt 字号pt, text 逻辑顺序混合文本, paraRTL 段落基础方向是否为RTL
+// 返回: []bidiShapedRun 视觉从左到右排列的已塑形片段切片, float64 整段总排版宽度pt
+func (c *fontCatalog) shapeBiDiTextRuns(family string, weight int, bold, italic bool, sizePt float64, text string, paraRTL bool) ([]bidiShapedRun, float64) {
+	if text == "" || sizePt <= 0 {
+		return nil, 0
+	}
+	spans := reorderBidiRuns([]string{text}, []bool{paraRTL}, paraRTL)
+	if len(spans) == 0 {
+		return nil, 0
+	}
+	out := make([]bidiShapedRun, 0, len(spans))
+	totalW := 0.0
+	for _, sp := range spans {
+		sub := text[sp.start:sp.end]
+		if sub == "" {
+			continue
+		}
+		gs, w := c.measureRunesWithWeight(family, weight, bold, italic, sizePt, sub, sp.rtl)
+		out = append(out, bidiShapedRun{
+			Text:   sub,
+			RTL:    sp.rtl,
+			Level:  int(sp.level),
+			Glyphs: gs,
+			Width:  w,
+		})
+		totalW += w
+	}
+	return out, totalW
+}
+
+// measureVerticalRune 计算单个字符在竖排模式下的字形替换与垂直步进度量，与渲染器完全同步
+// 入参: family 字体族名, weight 显式100..900字重, bold 是否粗体, italic 是否斜体, sizePt 字号pt, r 目标码点, mode 竖排模式(eaVert或wordArtVert), lang OpenType语言系统或BCP47语言码
+// 返回: verticalGlyphMetrics 单字符竖排度量
+func (c *fontCatalog) measureVerticalRune(family string, weight int, bold, italic bool, sizePt float64, r rune, mode, lang string) verticalGlyphMetrics {
+	if sizePt <= 0 {
+		return verticalGlyphMetrics{}
+	}
+	effWeight, effBold, effItalic := resolveEffectiveStyle(family, weight, bold, italic)
+	face, gid := c.resolveGlyphWithWeight(family, effWeight, effBold, effItalic, r)
+	var horzAdv float64
+	if face != nil && (gid != 0 || r == ' ') {
+		horzAdv = face.Advance(gid) * sizePt / 1000.0
+	} else {
+		horzAdv = estimateRuneAdvanceForFamily(family, r, sizePt)
+	}
+	return resolveVerticalGlyphMetrics(face, gid, r, sizePt, horzAdv, mode, lang)
+}
+
+// measureVerticalText 计算整段文本在竖排模式下的逐字形竖排度量与精确列总高度，供布局阶段与渲染器保持100%一致
+// 入参: family 字体族名, weight 显式100..900字重, bold 是否粗体, italic 是否斜体, sizePt 字号pt, charSpacing 字符间距pt, charScaleX 横向缩放系数, text 文本内容, mode 竖排模式(eaVert或wordArtVert), lang 语言码
+// 返回: []verticalGlyphMetrics 逐字形竖排度量切片, float64 竖排整列精确总高度pt
+func (c *fontCatalog) measureVerticalText(family string, weight int, bold, italic bool, sizePt, charSpacing, charScaleX float64, text, mode, lang string) ([]verticalGlyphMetrics, float64) {
+	if text == "" || sizePt <= 0 {
+		return nil, 0
+	}
+	if charScaleX <= 0 {
+		charScaleX = 1.0
+	}
+	posGlyphs, _ := c.measureRunesWithWeight(family, weight, bold, italic, sizePt, text, false)
+	out := make([]verticalGlyphMetrics, 0, len(posGlyphs))
+	totalH := 0.0
+	seenBase := false
+	for _, pg := range posGlyphs {
+		isMk := (pg.Face != nil && pg.GID != 0 && pg.Face.IsMarkGlyph(pg.GID)) || unicode.Is(unicode.Mn, pg.Rune) || unicode.Is(unicode.Me, pg.Rune)
+		vm := resolveVerticalGlyphMetrics(pg.Face, pg.GID, pg.Rune, sizePt, pg.Advance*charScaleX, mode, lang)
+		if isMk {
+			vm.Step = 0
+		} else {
+			if seenBase {
+				totalH += charSpacing
+			}
+			totalH += vm.Step
+			seenBase = true
+		}
+		out = append(out, vm)
+	}
+	return out, totalH
 }
 
 // measureText 计算指定字族、样式与字号下文本字符串的总排版宽度（单位pt）
 // 入参: family 字体族名, bold 是否粗体, italic 是否斜体, sizePt 字号pt, text 待测量文本
 // 返回: float64 文本总排版宽度pt
 func (c *fontCatalog) measureText(family string, bold, italic bool, sizePt float64, text string) float64 {
-	_, totalW := c.measureRunes(family, bold, italic, sizePt, text)
+	_, totalW := c.measureRunesWithWeight(family, 0, bold, italic, sizePt, text, false)
 	return totalW
 }
 
-// lineMetrics 严格按OS/2 USE_TYPO_METRICS标志返回精确单倍行距上升高度、下降深度与行间距（单位pt）
+// measureTextWithWeight 计算指定字族、100..900字重、样式与字号下文本字符串的总排版宽度（单位pt）
+// 入参: family 字体族名, weight 显式100..900字重, bold 是否粗体, italic 是否斜体, sizePt 字号pt, text 待测量文本
+// 返回: float64 文本总排版宽度pt
+func (c *fontCatalog) measureTextWithWeight(family string, weight int, bold, italic bool, sizePt float64, text string) float64 {
+	_, totalW := c.measureRunesWithWeight(family, weight, bold, italic, sizePt, text, false)
+	return totalW
+}
+
+// lineMetrics 严格按OS/2 USE_TYPO_METRICS与Windows GDI外行距规则返回精确上升高度、下降深度与行间距（单位pt）
 // 入参: family 字体族名, bold 是否粗体, italic 是否斜体, sizePt 字号pt
 // 返回: float64 上升高度pt, float64 下降深度pt, float64 行间距pt
 func (c *fontCatalog) lineMetrics(family string, bold, italic bool, sizePt float64) (ascent, descent, lineGap float64) {
+	return c.lineMetricsWithWeight(family, 0, bold, italic, sizePt)
+}
+
+// lineMetricsWithWeight 按100..900字重与OS/2 USE_TYPO_METRICS/Windows GDI tmExternalLeading规则返回精确垂直行度量（单位pt）
+// 入参: family 字体族名, weight 显式100..900字重, bold 是否粗体, italic 是否斜体, sizePt 字号pt
+// 返回: float64 上升高度pt, float64 下降深度pt, float64 行间距pt
+func (c *fontCatalog) lineMetricsWithWeight(family string, weight int, bold, italic bool, sizePt float64) (ascent, descent, lineGap float64) {
 	if sizePt <= 0 || math.IsNaN(sizePt) || math.IsInf(sizePt, 0) {
 		return 0, 0, 0
 	}
-	face := c.resolveFace(family, bold, italic)
+	face := c.resolveFaceWithWeight(family, weight, bold, italic)
 	if face == nil {
 		return sizePt * 0.85, sizePt * 0.20, sizePt * 0.15
 	}
@@ -3501,17 +4050,38 @@ func (c *fontCatalog) lineMetrics(family string, bold, italic bool, sizePt float
 		desc = -face.TypoDescent()
 		gap = face.TypoLineGap()
 		if asc <= 0 && desc <= 0 {
-			asc = face.Ascent()
-			desc = math.Abs(face.Descent())
+			asc = face.HheaAscent()
+			desc = -face.HheaDescent()
+			gap = face.HheaLineGap()
 		}
-	} else {
-		asc = face.WinAscent()
-		desc = face.WinDescent()
 		if asc <= 0 && desc <= 0 {
 			asc = face.Ascent()
 			desc = math.Abs(face.Descent())
 		}
-		gap = 0
+	} else {
+		winAsc := face.WinAscent()
+		winDesc := face.WinDescent()
+		hheaAsc := face.HheaAscent()
+		hheaDesc := face.HheaDescent()
+		hheaGap := face.HheaLineGap()
+		if winAsc > 0 || winDesc > 0 {
+			asc = winAsc
+			desc = winDesc
+			if hheaAsc != 0 || hheaDesc != 0 || hheaGap != 0 {
+				extLeading := (hheaAsc - hheaDesc + hheaGap) - (winAsc + winDesc)
+				if extLeading > 0 {
+					gap = extLeading
+				}
+			}
+		} else {
+			asc = hheaAsc
+			desc = -hheaDesc
+			gap = hheaGap
+			if asc <= 0 && desc <= 0 {
+				asc = face.Ascent()
+				desc = math.Abs(face.Descent())
+			}
+		}
 	}
 	if asc <= 0 || math.IsNaN(asc) || math.IsInf(asc, 0) {
 		asc = 800

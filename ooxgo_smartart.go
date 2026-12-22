@@ -149,7 +149,7 @@ func renderSmartArtToSceneElements(pkg *opcPackage, sourcePart string, relIDs dm
 	}
 	th := theme
 	if th == nil {
-		th = defaultTheme()
+		th = builtinDefaultTheme
 	}
 	var dataPart string
 	var dataXML []byte
@@ -254,7 +254,7 @@ func renderSmartArtDrawingXML(data []byte, pkg *opcPackage, drawingPart string, 
 	}
 	th := theme
 	if th == nil {
-		th = defaultTheme()
+		th = builtinDefaultTheme
 	}
 	nodes := parseSmartArtDrawingTree(data)
 	if len(nodes) == 0 {
@@ -780,7 +780,7 @@ func renderSmartArtDrawNodes(nodes []*smartArtDrawNode, parentMat gfxgo.Matrix, 
 		hasDarkFill := false
 		if sp.Fill.Kind == dmlFillSolid {
 			if c, ok := theme.resolveColor(sp.Fill.Color, clrMap, nil); ok && c.A > 0.4 {
-				hasDarkFill = smartArtColorLuminance(c) < 0.48
+				hasDarkFill = colorLuminance(c) < 0.48
 			}
 		}
 		if sp.HasTransform && (sp.Transform.W > 0 || sp.Transform.H > 0) {
@@ -862,7 +862,7 @@ func renderSmartArtTextBody(tb *smartArtTextBody, xf dmlTransform, parentMat gfx
 	if innerW <= 2 || innerH <= 2 {
 		return
 	}
-	defFamily := theme.resolveThemeFont("+mn-lt", "latin")
+	defFamily := theme.resolveThemeFontForLang("+mn-lt", "latin")
 	if defFamily == "" {
 		defFamily = "Calibri"
 	}
@@ -909,7 +909,7 @@ func renderSmartArtTextBody(tb *smartArtTextBody, xf dmlTransform, parentMat gfx
 			if r.fontFamily == "" {
 				r.fontFamily = defFamily
 			} else {
-				r.fontFamily = theme.resolveThemeFont(r.fontFamily, "latin")
+				r.fontFamily = theme.resolveThemeFontForLang(r.fontFamily, "latin")
 			}
 			if !r.hasColor && p.hasDefColor {
 				r.hasColor = true
@@ -943,11 +943,10 @@ func renderSmartArtTextBody(tb *smartArtTextBody, xf dmlTransform, parentMat gfx
 	isRotVert := tb.vert == "vert" || tb.vert == "vert270"
 	if isStackVert {
 		type vertCol struct {
-			align   string
-			runs    []smartArtTextRun
-			height  float64
-			width   float64
-			maxSize float64
+			align  string
+			runs   []smartArtTextRun
+			height float64
+			width  float64
 		}
 		layoutVertCols := func(scale float64) ([]vertCol, float64) {
 			var cols []vertCol
@@ -973,7 +972,7 @@ func renderSmartArtTextBody(tb *smartArtTextBody, xf dmlTransform, parentMat gfx
 						maxSz = smartArtDefaultFontPt * scale
 					}
 					cw := maxSz * smartArtLineHeightRatio
-					cols = append(cols, vertCol{align: np.align, runs: curRuns, height: curH, width: cw, maxSize: maxSz})
+					cols = append(cols, vertCol{align: np.align, runs: curRuns, height: curH, width: cw})
 					totW += cw
 					curRuns = nil
 					curH = 0
@@ -1105,12 +1104,10 @@ func renderSmartArtTextBody(tb *smartArtTextBody, xf dmlTransform, parentMat gfx
 		}
 	}
 	type laidOutLine struct {
-		align   string
-		rtl     bool
-		runs    []smartArtTextRun
-		width   float64
-		height  float64
-		maxSize float64
+		align  string
+		rtl    bool
+		runs   []smartArtTextRun
+		height float64
 	}
 	layoutAtScale := func(scale float64) ([]laidOutLine, float64) {
 		var res []laidOutLine
@@ -1131,7 +1128,6 @@ func renderSmartArtTextBody(tb *smartArtTextBody, xf dmlTransform, parentMat gfx
 			}
 			wrapped := wrapSmartArtParagraphLines(scaledRuns, maxW, fonts, defFamily, smartArtDefaultFontPt*scale)
 			for _, wl := range wrapped {
-				lw := 0.0
 				maxSz := smartArtDefaultFontPt * scale
 				if len(wl) > 0 {
 					maxSz = 0
@@ -1144,10 +1140,9 @@ func renderSmartArtTextBody(tb *smartArtTextBody, xf dmlTransform, parentMat gfx
 					if sz > maxSz {
 						maxSz = sz
 					}
-					lw += fonts.measureText(rr.fontFamily, rr.bold, rr.italic, sz, rr.text)
 				}
 				lh := maxSz * smartArtLineHeightRatio
-				res = append(res, laidOutLine{align: np.align, rtl: np.rtl, runs: wl, width: lw, height: lh, maxSize: maxSz})
+				res = append(res, laidOutLine{align: np.align, rtl: np.rtl, runs: wl, height: lh})
 				sumH += lh
 			}
 		}
@@ -1378,13 +1373,6 @@ func prefixSceneElementMatrix(el *SceneElement, m gfxgo.Matrix) {
 	}
 }
 
-// smartArtColorLuminance 计算sRGB颜色感知相对亮度用于自适应黑/白文字对比度
-// 入参: c 待计算亮度的颜色
-// 返回: float64 归一化相对亮度值
-func smartArtColorLuminance(c gfxgo.Color) float64 {
-	return 0.2126*float64(c.R) + 0.7152*float64(c.G) + 0.0722*float64(c.B)
-}
-
 // smartArtImageFormatFromPath 根据OPC路径扩展名与文件魔数识别图片格式名
 // 入参: p 图片部件路径, data 图片原始字节
 // 返回: string 小写图片格式名称
@@ -1417,7 +1405,7 @@ func renderSmartArtDataFallback(dataXML, layoutXML, colorXML []byte, theme *them
 	}
 	th := theme
 	if th == nil {
-		th = defaultTheme()
+		th = builtinDefaultTheme
 	}
 	roots := parseSmartArtDataModel(dataXML)
 	if len(roots) == 0 {
@@ -1651,7 +1639,7 @@ func layoutSmartArtProcess(nodes []*smartArtDataNode, chevron bool, palette []gf
 	gapY := math.Min(16.0, area.Height()*0.08)
 	cardW := (area.Width() - gapX*float64(cols-1)) / float64(cols)
 	cardH := (area.Height() - gapY*float64(rows-1)) / float64(rows)
-	fam := theme.resolveThemeFont("+mn-lt", "latin")
+	fam := theme.resolveThemeFontForLang("+mn-lt", "latin")
 	if fam == "" {
 		fam = "Calibri"
 	}
@@ -1696,7 +1684,7 @@ func layoutSmartArtProcess(nodes []*smartArtDataNode, chevron bool, palette []gf
 			smartArtDrawArrow(p0, p1, rgb8Color(0x59, 0x59, 0x59), 1.5, &out)
 		}
 		textCol := gfxgo.White
-		if smartArtColorLuminance(fill) >= 0.62 {
+		if colorLuminance(fill) >= 0.62 {
 			textCol = rgb8Color(0x1F, 0x1F, 0x1F)
 		}
 		textRect := gfxgo.RectXYWH(x+6, y+5, cardW-12, cardH-10)
@@ -1741,7 +1729,7 @@ func layoutSmartArtHierarchy(roots []*smartArtDataNode, palette []gfxgo.Color, t
 	colGap := math.Min(12.0, area.Width()*0.03)
 	boxH := (area.Height() - rowGap*float64(maxDepth-1)) / float64(maxDepth)
 	unitW := area.Width() / float64(totalLeaves)
-	fam := theme.resolveThemeFont("+mn-lt", "latin")
+	fam := theme.resolveThemeFontForLang("+mn-lt", "latin")
 	if fam == "" {
 		fam = "Calibri"
 	}
@@ -1772,7 +1760,7 @@ func layoutSmartArtHierarchy(roots []*smartArtDataNode, palette []gfxgo.Color, t
 			},
 		})
 		textCol := gfxgo.White
-		if smartArtColorLuminance(fill) >= 0.62 {
+		if colorLuminance(fill) >= 0.62 {
 			textCol = rgb8Color(0x1F, 0x1F, 0x1F)
 		}
 		smartArtDrawCardText(n.text, nil, gfxgo.RectXYWH(rect.Min.X+4, rect.Min.Y+3, rect.Width()-8, rect.Height()-6), textCol, fam, math.Min(10.5, boxH*0.28), true, fonts, &out)
@@ -1834,7 +1822,7 @@ func layoutSmartArtCycle(nodes []*smartArtDataNode, radial bool, palette []gfxgo
 	}
 	cx, cy := bounds.Center().X, bounds.Center().Y
 	minSide := math.Min(bounds.Width(), bounds.Height())
-	fam := theme.resolveThemeFont("+mn-lt", "latin")
+	fam := theme.resolveThemeFontForLang("+mn-lt", "latin")
 	if fam == "" {
 		fam = "Calibri"
 	}
@@ -1875,7 +1863,7 @@ func layoutSmartArtCycle(nodes []*smartArtDataNode, radial bool, palette []gfxgo
 				},
 			})
 			tc := gfxgo.White
-			if smartArtColorLuminance(fill) >= 0.62 {
+			if colorLuminance(fill) >= 0.62 {
 				tc = rgb8Color(0x1F, 0x1F, 0x1F)
 			}
 			title, bullets := smartArtNodeTitleAndBullets(nodes[i+1])
@@ -1896,7 +1884,7 @@ func layoutSmartArtCycle(nodes []*smartArtDataNode, radial bool, palette []gfxgo
 			},
 		})
 		tc := gfxgo.White
-		if smartArtColorLuminance(cFill) >= 0.62 {
+		if colorLuminance(cFill) >= 0.62 {
 			tc = rgb8Color(0x1F, 0x1F, 0x1F)
 		}
 		title, bullets := smartArtNodeTitleAndBullets(nodes[0])
@@ -1942,7 +1930,7 @@ func layoutSmartArtCycle(nodes []*smartArtDataNode, radial bool, palette []gfxgo
 			},
 		})
 		tc := gfxgo.White
-		if smartArtColorLuminance(fill) >= 0.62 {
+		if colorLuminance(fill) >= 0.62 {
 			tc = rgb8Color(0x1F, 0x1F, 0x1F)
 		}
 		title, bullets := smartArtNodeTitleAndBullets(nd)
@@ -1966,7 +1954,7 @@ func layoutSmartArtMatrix(nodes []*smartArtDataNode, palette []gfxgo.Color, them
 	gap := math.Min(10.0, math.Min(area.Width(), area.Height())*0.04)
 	cw := (area.Width() - gap*float64(cols-1)) / float64(cols)
 	ch := (area.Height() - gap*float64(rows-1)) / float64(rows)
-	fam := theme.resolveThemeFont("+mn-lt", "latin")
+	fam := theme.resolveThemeFontForLang("+mn-lt", "latin")
 	if fam == "" {
 		fam = "Calibri"
 	}
@@ -1988,7 +1976,7 @@ func layoutSmartArtMatrix(nodes []*smartArtDataNode, palette []gfxgo.Color, them
 			},
 		})
 		tc := gfxgo.White
-		if smartArtColorLuminance(fill) >= 0.62 {
+		if colorLuminance(fill) >= 0.62 {
 			tc = rgb8Color(0x1F, 0x1F, 0x1F)
 		}
 		title, bullets := smartArtNodeTitleAndBullets(nd)
@@ -2010,7 +1998,7 @@ func layoutSmartArtPyramid(nodes []*smartArtDataNode, palette []gfxgo.Color, the
 	gap := 3.0
 	layerH := (area.Height() - gap*float64(n-1)) / float64(n)
 	cx := area.Center().X
-	fam := theme.resolveThemeFont("+mn-lt", "latin")
+	fam := theme.resolveThemeFontForLang("+mn-lt", "latin")
 	if fam == "" {
 		fam = "Calibri"
 	}
@@ -2039,7 +2027,7 @@ func layoutSmartArtPyramid(nodes []*smartArtDataNode, palette []gfxgo.Color, the
 			},
 		})
 		tc := gfxgo.White
-		if smartArtColorLuminance(fill) >= 0.62 {
+		if colorLuminance(fill) >= 0.62 {
 			tc = rgb8Color(0x1F, 0x1F, 0x1F)
 		}
 		midW := (topHalf + botHalf) * 0.9
@@ -2065,7 +2053,7 @@ func layoutSmartArtList(nodes []*smartArtDataNode, palette []gfxgo.Color, theme 
 	gap := math.Min(8.0, area.Height()*0.04)
 	rowH := (area.Height() - gap*float64(n-1)) / float64(n)
 	badgeW := math.Min(area.Width()*0.18, math.Max(28.0, rowH*0.9))
-	fam := theme.resolveThemeFont("+mn-lt", "latin")
+	fam := theme.resolveThemeFontForLang("+mn-lt", "latin")
 	if fam == "" {
 		fam = "Calibri"
 	}
@@ -2098,7 +2086,7 @@ func layoutSmartArtList(nodes []*smartArtDataNode, palette []gfxgo.Color, theme 
 			},
 		})
 		badgeTC := gfxgo.White
-		if smartArtColorLuminance(fill) >= 0.62 {
+		if colorLuminance(fill) >= 0.62 {
 			badgeTC = rgb8Color(0x1F, 0x1F, 0x1F)
 		}
 		smartArtDrawCardText(strconv.Itoa(i+1), nil, badgeRect, badgeTC, fam, math.Min(12.0, rowH*0.42), true, fonts, &out)

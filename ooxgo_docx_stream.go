@@ -65,7 +65,6 @@ type WordStreamWriter struct {
 
 // WordBlockReader 提供常数内存的DOCX正文块流式迭代器，逐块产出段落与表格而不全量加载document.xml
 type WordBlockReader struct {
-	pkg      *opcPackage
 	rc       io.ReadCloser
 	sc       *xmlStreamScanner
 	parser   *docxParser
@@ -126,8 +125,8 @@ func NewWordStreamWriter(w io.Writer, opts ...WriteOption) (*WordStreamWriter, e
 		partRelCache:   make(map[string]string),
 		mediaCache:     make(map[string]string),
 		copiedSrcParts: make(map[string]string),
-		numByKey:       make(map[string]int),
 		numByListID:    make(map[int]int),
+		hfRIDCache:     make(map[*WordHeaderFooter]string),
 	}
 	return &WordStreamWriter{
 		abortW:        abortW,
@@ -384,6 +383,10 @@ func (w *WordStreamWriter) WriteParagraph(p WordParagraph) error {
 	if w.stickyErr != nil {
 		return w.stickyErr
 	}
+	if p.ListID <= 0 && p.ListLabel == "" {
+		w.st.activeAutoListKey = ""
+		w.st.activeAutoListNumID = 0
+	}
 	w.scratch.Reset()
 	w.st.writeParagraph(&w.scratch, "word/document.xml", &p, "", w.secAvailWidth())
 	if _, err := w.bodyBuf.Write(w.scratch.Bytes()); err != nil {
@@ -438,6 +441,8 @@ func (w *WordStreamWriter) WriteTable(tbl WordTable) error {
 	if w.stickyErr != nil {
 		return w.stickyErr
 	}
+	w.st.activeAutoListKey = ""
+	w.st.activeAutoListNumID = 0
 	w.scratch.Reset()
 	w.st.writeTable(&w.scratch, "word/document.xml", &tbl, w.secAvailWidth())
 	if _, err := w.bodyBuf.Write(w.scratch.Bytes()); err != nil {
@@ -649,9 +654,6 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 	if err := w.bodyBuf.Flush(); err != nil {
 		return abortClose(err)
 	}
-	if err := ctx.Err(); err != nil {
-		return abortClose(err)
-	}
 	docPart := "word/document.xml"
 	w.st.ow.addPart("word/styles.xml", docxCTStyles, docxBuildStylesXMLWithCustom(w.styles))
 	w.st.addInternalRel(docPart, docxRelTypeStyles, "styles.xml")
@@ -678,9 +680,6 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 	w.osw.SetProperties(props)
 	w.osw.AddRootRel("rId1", relTypeOfficeDocument, "word/document.xml")
 	if err := w.osw.ApplyExtra(w.cfg); err != nil {
-		return abortClose(err)
-	}
-	if err := ctx.Err(); err != nil {
 		return abortClose(err)
 	}
 	var bodySrc io.Reader
@@ -716,13 +715,7 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 			return abortClose(rerr)
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return abortClose(err)
-	}
 	if err := w.osw.Close(); err != nil {
-		return abortClose(err)
-	}
-	if err := ctx.Err(); err != nil {
 		return abortClose(err)
 	}
 	n, err := w.sink.FinishContext(ctx)
@@ -757,7 +750,7 @@ func (r *Reader) OpenWordBlocks() (*WordBlockReader, error) {
 		pkg:             r.pkg,
 		mainPart:        mainPart,
 		props:           r.pkg.properties(),
-		theme:           defaultTheme(),
+		theme:           builtinDefaultTheme,
 		styles:          make(map[string]*docxStyle),
 		abstractNums:    make(map[int]*docxAbstractNum),
 		nums:            make(map[int]*docxNumDef),
@@ -781,7 +774,6 @@ func (r *Reader) OpenWordBlocks() (*WordBlockReader, error) {
 	}
 	sc := newXMLStreamScanner(rc)
 	br := &WordBlockReader{
-		pkg:      r.pkg,
 		rc:       rc,
 		sc:       sc,
 		parser:   parser,
