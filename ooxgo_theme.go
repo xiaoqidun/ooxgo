@@ -16,7 +16,9 @@ package ooxgo
 
 import (
 	"bytes"
+	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -365,15 +367,530 @@ type themeFmtScheme struct {
 	BgFillStyles []dmlFill
 }
 
+// ThemeColorScheme 表示DrawingML文档主题的12槽位核心配色方案
+type ThemeColorScheme struct {
+	Name              string
+	Dark1             gfxgo.Color
+	Light1            gfxgo.Color
+	Dark2             gfxgo.Color
+	Light2            gfxgo.Color
+	Accent1           gfxgo.Color
+	Accent2           gfxgo.Color
+	Accent3           gfxgo.Color
+	Accent4           gfxgo.Color
+	Accent5           gfxgo.Color
+	Accent6           gfxgo.Color
+	Hyperlink         gfxgo.Color
+	FollowedHyperlink gfxgo.Color
+}
+
+// ThemeFontSpec 表示主题标题或正文的拉丁、东亚、复杂脚本及分脚本字族配置
+type ThemeFontSpec struct {
+	Latin         string
+	EastAsia      string
+	ComplexScript string
+	Scripts       map[string]string
+}
+
+// ThemeFontScheme 表示DrawingML文档主题的标题与正文字体方案
+type ThemeFontScheme struct {
+	Name  string
+	Major ThemeFontSpec
+	Minor ThemeFontSpec
+}
+
+// Theme 表示供DOCX/XLSX/PPTX共享复用的DrawingML文档主题模型
+type Theme struct {
+	Name   string
+	Colors ThemeColorScheme
+	Fonts  ThemeFontScheme
+	RawXML []byte
+}
+
 // themeData 表示ECMA-376 DrawingML文档主题配色、字体方案、格式方案、对象默认样式与扩展配色集合
 type themeData struct {
 	Name              string
+	ColorSchemeName   string
+	FontSchemeName    string
 	Colors            map[string]gfxgo.Color
 	MajorFont         dmlFontCollection
 	MinorFont         dmlFontCollection
 	FmtScheme         themeFmtScheme
 	ObjectDefaults    themeObjectDefaults
 	ExtraColorSchemes []themeExtraColorScheme
+	RawXML            []byte
+}
+
+// DefaultTheme 返回内置默认Office文档主题模型副本
+// 返回: *Theme 默认主题模型
+func DefaultTheme() *Theme {
+	return publicThemeFromData(defaultTheme())
+}
+
+// ParseThemeXML 解析DrawingML theme*.xml字节为统一公开Theme模型并保留RawXML以支持保真回写
+// 入参: data theme*.xml原始字节切片
+// 返回: *Theme 解析后的主题模型, error 解析或格式错误
+func ParseThemeXML(data []byte) (*Theme, error) {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, fmt.Errorf("%w: empty theme xml", ErrUnsupportedFormat)
+	}
+	sc := newXMLScanner(data)
+	hasTheme := false
+	for sc.next() {
+		if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("theme") {
+			hasTheme = true
+			break
+		}
+	}
+	if !hasTheme {
+		return nil, fmt.Errorf("%w: missing theme root element", ErrUnsupportedFormat)
+	}
+	td := parseTheme(data)
+	td.RawXML = bytes.Clone(data)
+	return publicThemeFromData(td), nil
+}
+
+// isZeroThemeColor 判断颜色是否为未初始化的零值透明黑
+// 入参: c 待判定颜色
+// 返回: bool 是否为零值颜色
+func isZeroThemeColor(c gfxgo.Color) bool {
+	return c.R == 0 && c.G == 0 && c.B == 0 && c.A == 0
+}
+
+// themeFontCollectionFromSpec 将公开ThemeFontSpec转换为内部dmlFontCollection
+// 入参: spec 公开字体规格
+// 返回: dmlFontCollection 内部字体集合
+func themeFontCollectionFromSpec(spec ThemeFontSpec) dmlFontCollection {
+	fc := dmlFontCollection{
+		Latin:   spec.Latin,
+		EA:      spec.EastAsia,
+		CS:      spec.ComplexScript,
+		Scripts: make(map[string]string, len(spec.Scripts)),
+	}
+	for k, v := range spec.Scripts {
+		if k == "" || v == "" {
+			continue
+		}
+		fc.Scripts[k] = v
+		switch k {
+		case "Hans":
+			fc.Hans = v
+		case "Hant":
+			fc.Hant = v
+		case "Jpan":
+			fc.Jpan = v
+		case "Hang":
+			fc.Hang = v
+		}
+	}
+	return fc
+}
+
+// themeFontSpecFromCollection 将内部dmlFontCollection深拷贝转换为公开ThemeFontSpec
+// 入参: fc 内部字体集合
+// 返回: ThemeFontSpec 公开字体规格
+func themeFontSpecFromCollection(fc dmlFontCollection) ThemeFontSpec {
+	spec := ThemeFontSpec{
+		Latin:         fc.Latin,
+		EastAsia:      fc.EA,
+		ComplexScript: fc.CS,
+	}
+	if len(fc.Scripts) > 0 || fc.Hans != "" || fc.Hant != "" || fc.Jpan != "" || fc.Hang != "" {
+		scripts := make(map[string]string, len(fc.Scripts)+4)
+		for k, v := range fc.Scripts {
+			if k != "" && v != "" {
+				scripts[k] = v
+			}
+		}
+		if fc.Hans != "" && scripts["Hans"] == "" {
+			scripts["Hans"] = fc.Hans
+		}
+		if fc.Hant != "" && scripts["Hant"] == "" {
+			scripts["Hant"] = fc.Hant
+		}
+		if fc.Jpan != "" && scripts["Jpan"] == "" {
+			scripts["Jpan"] = fc.Jpan
+		}
+		if fc.Hang != "" && scripts["Hang"] == "" {
+			scripts["Hang"] = fc.Hang
+		}
+		if len(scripts) > 0 {
+			spec.Scripts = scripts
+		}
+	}
+	return spec
+}
+
+// themeDataFromPublic 将公开Theme模型转换为包内渲染引擎使用的*themeData结构
+// 入参: t 公开Theme模型指针（nil时返回默认Office主题）
+// 返回: *themeData 包内主题数据
+func themeDataFromPublic(t *Theme) *themeData {
+	if t == nil {
+		return defaultTheme()
+	}
+	var td *themeData
+	if len(t.RawXML) > 0 {
+		td = parseTheme(t.RawXML)
+		td.RawXML = bytes.Clone(t.RawXML)
+	} else {
+		td = defaultTheme()
+	}
+	if t.Name != "" {
+		td.Name = t.Name
+	}
+	if t.Colors.Name != "" {
+		td.ColorSchemeName = t.Colors.Name
+	}
+	if t.Fonts.Name != "" {
+		td.FontSchemeName = t.Fonts.Name
+	}
+	if td.Colors == nil {
+		td.Colors = make(map[string]gfxgo.Color, 12)
+	}
+	setSlot := func(slot string, c gfxgo.Color) {
+		if !isZeroThemeColor(c) {
+			td.Colors[slot] = c
+		}
+	}
+	setSlot("dk1", t.Colors.Dark1)
+	setSlot("lt1", t.Colors.Light1)
+	setSlot("dk2", t.Colors.Dark2)
+	setSlot("lt2", t.Colors.Light2)
+	setSlot("accent1", t.Colors.Accent1)
+	setSlot("accent2", t.Colors.Accent2)
+	setSlot("accent3", t.Colors.Accent3)
+	setSlot("accent4", t.Colors.Accent4)
+	setSlot("accent5", t.Colors.Accent5)
+	setSlot("accent6", t.Colors.Accent6)
+	setSlot("hlink", t.Colors.Hyperlink)
+	setSlot("folHlink", t.Colors.FollowedHyperlink)
+	if t.Fonts.Major.Latin != "" || t.Fonts.Major.EastAsia != "" || t.Fonts.Major.ComplexScript != "" || len(t.Fonts.Major.Scripts) > 0 {
+		td.MajorFont = themeFontCollectionFromSpec(t.Fonts.Major)
+	}
+	if t.Fonts.Minor.Latin != "" || t.Fonts.Minor.EastAsia != "" || t.Fonts.Minor.ComplexScript != "" || len(t.Fonts.Minor.Scripts) > 0 {
+		td.MinorFont = themeFontCollectionFromSpec(t.Fonts.Minor)
+	}
+	return td
+}
+
+// publicThemeFromData 将包内*themeData结构深拷贝转换为公开Theme模型
+// 入参: td 包内主题数据指针（nil时返回默认Office主题）
+// 返回: *Theme 公开主题模型
+func publicThemeFromData(td *themeData) *Theme {
+	src := td
+	if src == nil {
+		src = defaultTheme()
+	}
+	def := builtinDefaultTheme
+	pickColor := func(slot string) gfxgo.Color {
+		if c, ok := src.Colors[slot]; ok {
+			return c
+		}
+		return def.Colors[slot]
+	}
+	name := src.Name
+	if name == "" {
+		name = "Office"
+	}
+	clrName := src.ColorSchemeName
+	if clrName == "" {
+		clrName = name
+	}
+	fontName := src.FontSchemeName
+	if fontName == "" {
+		fontName = name
+	}
+	return &Theme{
+		Name: name,
+		Colors: ThemeColorScheme{
+			Name:              clrName,
+			Dark1:             pickColor("dk1"),
+			Light1:            pickColor("lt1"),
+			Dark2:             pickColor("dk2"),
+			Light2:            pickColor("lt2"),
+			Accent1:           pickColor("accent1"),
+			Accent2:           pickColor("accent2"),
+			Accent3:           pickColor("accent3"),
+			Accent4:           pickColor("accent4"),
+			Accent5:           pickColor("accent5"),
+			Accent6:           pickColor("accent6"),
+			Hyperlink:         pickColor("hlink"),
+			FollowedHyperlink: pickColor("folHlink"),
+		},
+		Fonts: ThemeFontScheme{
+			Name:  fontName,
+			Major: themeFontSpecFromCollection(src.MajorFont),
+			Minor: themeFontSpecFromCollection(src.MinorFont),
+		},
+		RawXML: bytes.Clone(src.RawXML),
+	}
+}
+
+// appendThemeTagPrefix 将可选命名空间前缀与本地标签名追加至字节缓冲
+// 入参: dst 目标字节缓冲, pfx 命名空间前缀（空串无前缀）, local 本地标签名
+// 返回: []byte 追加后的字节缓冲
+func appendThemeTagPrefix(dst []byte, pfx, local string) []byte {
+	if pfx != "" {
+		dst = append(dst, pfx...)
+		dst = append(dst, ':')
+	}
+	return append(dst, local...)
+}
+
+// appendThemeColorSlotXML 按指定命名空间前缀序列化单个主题色槽位元素
+// 入参: dst 目标字节缓冲, pfx 命名空间前缀, slot 槽位名称, c 槽位颜色值
+// 返回: []byte 追加后的字节缓冲
+func appendThemeColorSlotXML(dst []byte, pfx, slot string, c gfxgo.Color) []byte {
+	dst = append(dst, '<')
+	dst = appendThemeTagPrefix(dst, pfx, slot)
+	dst = append(dst, '>')
+	dst = append(dst, '<')
+	dst = appendThemeTagPrefix(dst, pfx, "srgbClr")
+	dst = append(dst, ` val="`...)
+	dst = append(dst, formatHexRGB(c)...)
+	if c.A > 0 && c.A < 1-1e-4 {
+		dst = append(dst, `"><`...)
+		dst = appendThemeTagPrefix(dst, pfx, "alpha")
+		dst = append(dst, ` val="`...)
+		dst = strconv.AppendInt(dst, int64(math.Round(clamp01(float64(c.A))*100000.0)), 10)
+		dst = append(dst, `"/></`...)
+		dst = appendThemeTagPrefix(dst, pfx, "srgbClr")
+		dst = append(dst, `></`...)
+	} else {
+		dst = append(dst, `"/></`...)
+	}
+	dst = appendThemeTagPrefix(dst, pfx, slot)
+	dst = append(dst, '>')
+	return dst
+}
+
+// buildThemeColorSchemeXML 序列化DrawingML <clrScheme>完整12槽位配色XML片段
+// 入参: pfx 命名空间前缀, cs 主题配色方案
+// 返回: []byte 序列化后的clrScheme片段
+func buildThemeColorSchemeXML(pfx string, cs ThemeColorScheme) []byte {
+	def := builtinDefaultTheme.Colors
+	resolve := func(c gfxgo.Color, slot string) gfxgo.Color {
+		if isZeroThemeColor(c) {
+			return def[slot]
+		}
+		return c
+	}
+	name := cs.Name
+	if name == "" {
+		name = "Office"
+	}
+	buf := make([]byte, 0, 768)
+	buf = append(buf, '<')
+	buf = appendThemeTagPrefix(buf, pfx, "clrScheme")
+	buf = append(buf, ` name="`...)
+	buf = appendXMLEscaped(buf, name)
+	buf = append(buf, `">`...)
+	buf = appendThemeColorSlotXML(buf, pfx, "dk1", resolve(cs.Dark1, "dk1"))
+	buf = appendThemeColorSlotXML(buf, pfx, "lt1", resolve(cs.Light1, "lt1"))
+	buf = appendThemeColorSlotXML(buf, pfx, "dk2", resolve(cs.Dark2, "dk2"))
+	buf = appendThemeColorSlotXML(buf, pfx, "lt2", resolve(cs.Light2, "lt2"))
+	buf = appendThemeColorSlotXML(buf, pfx, "accent1", resolve(cs.Accent1, "accent1"))
+	buf = appendThemeColorSlotXML(buf, pfx, "accent2", resolve(cs.Accent2, "accent2"))
+	buf = appendThemeColorSlotXML(buf, pfx, "accent3", resolve(cs.Accent3, "accent3"))
+	buf = appendThemeColorSlotXML(buf, pfx, "accent4", resolve(cs.Accent4, "accent4"))
+	buf = appendThemeColorSlotXML(buf, pfx, "accent5", resolve(cs.Accent5, "accent5"))
+	buf = appendThemeColorSlotXML(buf, pfx, "accent6", resolve(cs.Accent6, "accent6"))
+	buf = appendThemeColorSlotXML(buf, pfx, "hlink", resolve(cs.Hyperlink, "hlink"))
+	buf = appendThemeColorSlotXML(buf, pfx, "folHlink", resolve(cs.FollowedHyperlink, "folHlink"))
+	buf = append(buf, "</"...)
+	buf = appendThemeTagPrefix(buf, pfx, "clrScheme")
+	buf = append(buf, '>')
+	return buf
+}
+
+// appendThemeFontCollectionXML 序列化DrawingML <majorFont>或<minorFont>字族集合XML片段
+// 入参: dst 目标字节缓冲, pfx 命名空间前缀, tag 标签本地名, spec 主题字体规格
+// 返回: []byte 追加后的字节缓冲
+func appendThemeFontCollectionXML(dst []byte, pfx, tag string, spec ThemeFontSpec) []byte {
+	dst = append(dst, '<')
+	dst = appendThemeTagPrefix(dst, pfx, tag)
+	dst = append(dst, `><`...)
+	dst = appendThemeTagPrefix(dst, pfx, "latin")
+	dst = append(dst, ` typeface="`...)
+	dst = appendXMLEscaped(dst, spec.Latin)
+	dst = append(dst, `"/><`...)
+	dst = appendThemeTagPrefix(dst, pfx, "ea")
+	dst = append(dst, ` typeface="`...)
+	dst = appendXMLEscaped(dst, spec.EastAsia)
+	dst = append(dst, `"/><`...)
+	dst = appendThemeTagPrefix(dst, pfx, "cs")
+	dst = append(dst, ` typeface="`...)
+	dst = appendXMLEscaped(dst, spec.ComplexScript)
+	dst = append(dst, `"/>`...)
+	if len(spec.Scripts) > 0 {
+		keys := make([]string, 0, len(spec.Scripts))
+		for k, v := range spec.Scripts {
+			if k != "" && v != "" {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			dst = append(dst, '<')
+			dst = appendThemeTagPrefix(dst, pfx, "font")
+			dst = append(dst, ` script="`...)
+			dst = appendXMLEscaped(dst, k)
+			dst = append(dst, `" typeface="`...)
+			dst = appendXMLEscaped(dst, spec.Scripts[k])
+			dst = append(dst, `"/>`...)
+		}
+	}
+	dst = append(dst, "</"...)
+	dst = appendThemeTagPrefix(dst, pfx, tag)
+	dst = append(dst, '>')
+	return dst
+}
+
+// buildThemeFontSchemeXML 序列化DrawingML <fontScheme>标题与正文字体方案XML片段
+// 入参: pfx 命名空间前缀, fs 主题字体方案
+// 返回: []byte 序列化后的fontScheme片段
+func buildThemeFontSchemeXML(pfx string, fs ThemeFontScheme) []byte {
+	name := fs.Name
+	if name == "" {
+		name = "Office"
+	}
+	buf := make([]byte, 0, 512)
+	buf = append(buf, '<')
+	buf = appendThemeTagPrefix(buf, pfx, "fontScheme")
+	buf = append(buf, ` name="`...)
+	buf = appendXMLEscaped(buf, name)
+	buf = append(buf, `">`...)
+	buf = appendThemeFontCollectionXML(buf, pfx, "majorFont", fs.Major)
+	buf = appendThemeFontCollectionXML(buf, pfx, "minorFont", fs.Minor)
+	buf = append(buf, "</"...)
+	buf = appendThemeTagPrefix(buf, pfx, "fontScheme")
+	buf = append(buf, '>')
+	return buf
+}
+
+// replaceThemeElementsChild 在原始theme.xml的<themeElements>内原地替换首个指定子元素并保持原有前缀
+// 入参: raw 原始theme.xml字节, local 目标子元素本地名(clrScheme或fontScheme), buildFn 按原前缀生成新片段的回调
+// 返回: []byte 替换后的字节切片, bool 是否定位并完成替换
+func replaceThemeElementsChild(raw []byte, local string, buildFn func(pfx string) []byte) ([]byte, bool) {
+	sc := newXMLScanner(raw)
+	inThemeElems := false
+	themeElemsDepth := 0
+	for sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if !inThemeElems && sc.isLocal("themeElements") && sc.kind == xmlStart {
+				inThemeElems = true
+				themeElemsDepth = sc.depth
+				continue
+			}
+			if inThemeElems && sc.depth == themeElemsDepth+1 && sc.isLocal(local) {
+				start := sc.tagStart
+				pfx := string(xmlPrefixBytes(sc.rawName))
+				if sc.kind == xmlStart {
+					sc.skipElement()
+				}
+				end := sc.pos
+				repl := buildFn(pfx)
+				out := make([]byte, 0, len(raw)-(end-start)+len(repl))
+				out = append(out, raw[:start]...)
+				out = append(out, repl...)
+				out = append(out, raw[end:]...)
+				return out, true
+			}
+		case xmlEnd:
+			if inThemeElems && sc.depth == themeElemsDepth {
+				inThemeElems = false
+			}
+		}
+	}
+	return raw, false
+}
+
+// updateThemeRootNameAttr 在原始theme.xml根元素上更新name属性值（保留全部命名空间与其他属性）
+// 入参: raw 原始theme.xml字节, newName 新的主题名称
+// 返回: []byte 更新后的XML字节切片
+func updateThemeRootNameAttr(raw []byte, newName string) []byte {
+	if newName == "" {
+		return raw
+	}
+	sc := newXMLScanner(raw)
+	for sc.next() {
+		if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("theme") {
+			openTag := raw[sc.tagStart:sc.pos]
+			var rebuilt bytes.Buffer
+			rebuilt.Grow(len(openTag) + len(newName) + 16)
+			rebuilt.WriteByte('<')
+			rebuilt.Write(sc.rawName)
+			replaced := false
+			for i := range sc.attrs {
+				rebuilt.WriteByte(' ')
+				rebuilt.Write(sc.attrs[i].name)
+				rebuilt.WriteString(`="`)
+				if string(sc.attrs[i].name) == "name" {
+					rebuilt.Write(appendXMLEscaped(nil, newName))
+					replaced = true
+				} else {
+					rebuilt.Write(sc.attrs[i].value)
+				}
+				rebuilt.WriteByte('"')
+			}
+			if !replaced {
+				rebuilt.WriteString(` name="`)
+				rebuilt.Write(appendXMLEscaped(nil, newName))
+				rebuilt.WriteByte('"')
+			}
+			if sc.kind == xmlSelfClose {
+				rebuilt.WriteString("/>")
+			} else {
+				rebuilt.WriteByte('>')
+			}
+			out := make([]byte, 0, len(raw)-(sc.pos-sc.tagStart)+rebuilt.Len())
+			out = append(out, raw[:sc.tagStart]...)
+			out = append(out, rebuilt.Bytes()...)
+			out = append(out, raw[sc.pos:]...)
+			return out
+		}
+	}
+	return raw
+}
+
+// buildDefaultThemeFmtSchemeXML 生成标准Office <a:fmtScheme>默认填充、线条、效果与背景填充样式列表XML
+// 返回: []byte fmtScheme XML字节片段
+func buildDefaultThemeFmtSchemeXML() []byte {
+	return []byte(`<a:fmtScheme name="Office">` +
+		`<a:fillStyleLst>` +
+		`<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>` +
+		`<a:gradFill rotWithShape="1"><a:gsLst>` +
+		`<a:gs pos="0"><a:schemeClr val="phClr"><a:lumMod val="110000"/><a:satMod val="105000"/><a:tint val="67000"/></a:schemeClr></a:gs>` +
+		`<a:gs pos="50000"><a:schemeClr val="phClr"><a:lumMod val="105000"/><a:satMod val="103000"/><a:tint val="73000"/></a:schemeClr></a:gs>` +
+		`<a:gs pos="100000"><a:schemeClr val="phClr"><a:lumMod val="105000"/><a:satMod val="109000"/><a:tint val="81000"/></a:schemeClr></a:gs>` +
+		`</a:gsLst><a:lin ang="5400000" scaled="0"/></a:gradFill>` +
+		`<a:gradFill rotWithShape="1"><a:gsLst>` +
+		`<a:gs pos="0"><a:schemeClr val="phClr"><a:satMod val="103000"/><a:lumMod val="102000"/><a:tint val="94000"/></a:schemeClr></a:gs>` +
+		`<a:gs pos="50000"><a:schemeClr val="phClr"><a:satMod val="110000"/><a:lumMod val="100000"/><a:shade val="100000"/></a:schemeClr></a:gs>` +
+		`<a:gs pos="100000"><a:schemeClr val="phClr"><a:lumMod val="99000"/><a:satMod val="120000"/><a:shade val="78000"/></a:schemeClr></a:gs>` +
+		`</a:gsLst><a:lin ang="5400000" scaled="0"/></a:gradFill>` +
+		`</a:fillStyleLst>` +
+		`<a:lnStyleLst>` +
+		`<a:ln w="6350" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:prstDash val="solid"/><a:miter lim="800000"/></a:ln>` +
+		`<a:ln w="12700" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:prstDash val="solid"/><a:miter lim="800000"/></a:ln>` +
+		`<a:ln w="19050" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:prstDash val="solid"/><a:miter lim="800000"/></a:ln>` +
+		`</a:lnStyleLst>` +
+		`<a:effectStyleLst>` +
+		`<a:effectStyle><a:effectLst/></a:effectStyle>` +
+		`<a:effectStyle><a:effectLst/></a:effectStyle>` +
+		`<a:effectStyle><a:effectLst><a:outerShdw blurRad="57150" dist="19050" dir="5400000" algn="ctr" rotWithShape="0"><a:srgbClr val="000000"><a:alpha val="63000"/></a:srgbClr></a:outerShdw></a:effectLst></a:effectStyle>` +
+		`</a:effectStyleLst>` +
+		`<a:bgFillStyleLst>` +
+		`<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>` +
+		`<a:solidFill><a:schemeClr val="phClr"><a:tint val="95000"/><a:satMod val="170000"/></a:schemeClr></a:solidFill>` +
+		`<a:gradFill rotWithShape="1"><a:gsLst>` +
+		`<a:gs pos="0"><a:schemeClr val="phClr"><a:tint val="93000"/><a:satMod val="150000"/><a:shade val="98000"/><a:lumMod val="102000"/></a:schemeClr></a:gs>` +
+		`<a:gs pos="50000"><a:schemeClr val="phClr"><a:tint val="98000"/><a:satMod val="130000"/><a:shade val="90000"/><a:lumMod val="103000"/></a:schemeClr></a:gs>` +
+		`<a:gs pos="100000"><a:schemeClr val="phClr"><a:shade val="63000"/><a:satMod val="120000"/></a:schemeClr></a:gs>` +
+		`</a:gsLst><a:lin ang="5400000" scaled="0"/></a:gradFill>` +
+		`</a:bgFillStyleLst>` +
+		`</a:fmtScheme>`)
 }
 
 // cloneColorPtr 深拷贝可选颜色指针
@@ -413,7 +930,9 @@ func defaultTheme() *themeData {
 		}
 	}
 	return &themeData{
-		Name: "Office",
+		Name:            "Office",
+		ColorSchemeName: "Office",
+		FontSchemeName:  "Office",
 		Colors: map[string]gfxgo.Color{
 			"dk1":      rgb8Color(0x00, 0x00, 0x00),
 			"lt1":      rgb8Color(0xFF, 0xFF, 0xFF),
@@ -508,6 +1027,7 @@ func parseTheme(data []byte) *themeData {
 	if len(data) == 0 {
 		return th
 	}
+	th.RawXML = bytes.Clone(data)
 	sc := newXMLScanner(data)
 	for sc.next() {
 		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
@@ -519,10 +1039,16 @@ func parseTheme(data []byte) *themeData {
 				th.Name = name
 			}
 		case "clrScheme":
+			if name, ok := sc.attrString("name"); ok && name != "" {
+				th.ColorSchemeName = name
+			}
 			if sc.kind == xmlStart {
 				parseThemeColorSchemeInto(sc, th, th.Colors)
 			}
 		case "fontScheme":
+			if name, ok := sc.attrString("name"); ok && name != "" {
+				th.FontSchemeName = name
+			}
 			if sc.kind == xmlStart {
 				parseThemeFontScheme(sc, th)
 			}
@@ -1510,6 +2036,45 @@ func applyDMLColorMods(c gfxgo.Color, mods []dmlColorMod) gfxgo.Color {
 		}
 	}
 	return gfxgo.Color{R: float32(r), G: float32(g), B: float32(b), A: float32(a)}
+}
+
+// MarshalXMLBytes 将Theme序列化为标准DrawingML theme.xml字节切片（含RawXML时保真更新clrScheme与fontScheme）
+// 返回: []byte 序列化后的theme.xml字节切片, error 参数或序列化错误
+func (t *Theme) MarshalXMLBytes() ([]byte, error) {
+	if t == nil {
+		return nil, fmt.Errorf("%w: nil theme", ErrNilArgument)
+	}
+	name := t.Name
+	if name == "" {
+		name = "Office"
+	}
+	if len(t.RawXML) > 0 {
+		out := bytes.Clone(t.RawXML)
+		if t.Name != "" {
+			out = updateThemeRootNameAttr(out, t.Name)
+		}
+		replacedClr := false
+		out, replacedClr = replaceThemeElementsChild(out, "clrScheme", func(pfx string) []byte {
+			return buildThemeColorSchemeXML(pfx, t.Colors)
+		})
+		replacedFont := false
+		out, replacedFont = replaceThemeElementsChild(out, "fontScheme", func(pfx string) []byte {
+			return buildThemeFontSchemeXML(pfx, t.Fonts)
+		})
+		if replacedClr || replacedFont {
+			return out, nil
+		}
+	}
+	buf := make([]byte, 0, 4096)
+	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`...)
+	buf = append(buf, `<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="`...)
+	buf = appendXMLEscaped(buf, name)
+	buf = append(buf, `"><a:themeElements>`...)
+	buf = append(buf, buildThemeColorSchemeXML("a", t.Colors)...)
+	buf = append(buf, buildThemeFontSchemeXML("a", t.Fonts)...)
+	buf = append(buf, buildDefaultThemeFmtSchemeXML()...)
+	buf = append(buf, `</a:themeElements><a:objectDefaults/><a:extraClrSchemeLst/></a:theme>`...)
+	return buf, nil
 }
 
 // resolveColor 按主题色表、颜色映射表与占位符基准色求值DrawingML颜色规格

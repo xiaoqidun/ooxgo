@@ -15,6 +15,7 @@
 package ooxgo
 
 import (
+	"bytes"
 	"math"
 	"sort"
 	"strconv"
@@ -375,6 +376,13 @@ type vmlPathSegment struct {
 	Path     gfxgo.Path
 	NoFill   bool
 	NoStroke bool
+}
+
+// vmlParaTemplate 保存VML文本框原有段落的开标签及pPr/rPr样式片段用于编辑回写
+type vmlParaTemplate struct {
+	openTag []byte
+	pPr     []byte
+	rPr     []byte
 }
 
 // parseVMLDocument 解析完整VML文档字节流（如vmlDrawing*.vml）返回vmlNode
@@ -2715,5 +2723,339 @@ func renderVMLTextPath(sh vmlShape, bounds gfxgo.Rect, mat gfxgo.Matrix, ctx vml
 		st.Matrix = mat
 		out = append(out, SceneElement{Kind: SceneElementText, Text: st})
 	}
+	return out
+}
+
+// isVMLRelIDAttr 判断XML属性名是否为承载OPC关系ID的VML或OOXML属性
+// 入参: name 原始属性名字节切片
+// 返回: bool 是否为关系ID属性
+func isVMLRelIDAttr(name []byte) bool {
+	s := strings.ToLower(string(name))
+	switch s {
+	case "r:id", "o:relid", "r:embed", "r:pict", "r:link", "r:blip", "relid":
+		return true
+	}
+	return false
+}
+
+// remapVMLRelIDs 单遍词法扫描VML/OOXML标签属性并一次性查表重映射关系ID以彻底杜绝链式碰撞
+// 入参: rawXML 原始VML或XML字节切片, idMap 旧关系ID到新关系ID的映射表
+// 返回: []byte 重映射完成后的XML字节切片
+func remapVMLRelIDs(rawXML []byte, idMap map[string]string) []byte {
+	if len(rawXML) == 0 || len(idMap) == 0 {
+		return bytes.Clone(rawXML)
+	}
+	n := len(rawXML)
+	out := make([]byte, 0, n+32)
+	lastCopied := 0
+	i := 0
+	for i < n {
+		lt := bytes.IndexByte(rawXML[i:], '<')
+		if lt < 0 {
+			break
+		}
+		i += lt
+		if i+4 <= n && bytes.Equal(rawXML[i:i+4], []byte("<!--")) {
+			end := bytes.Index(rawXML[i+4:], []byte("-->"))
+			if end < 0 {
+				break
+			}
+			i += 4 + end + 3
+			continue
+		}
+		if i+9 <= n && bytes.Equal(rawXML[i:i+9], []byte("<![CDATA[")) {
+			end := bytes.Index(rawXML[i+9:], []byte("]]>"))
+			if end < 0 {
+				break
+			}
+			i += 9 + end + 3
+			continue
+		}
+		if i+2 <= n && rawXML[i+1] == '?' {
+			end := bytes.Index(rawXML[i+2:], []byte("?>"))
+			if end < 0 {
+				break
+			}
+			i += 2 + end + 2
+			continue
+		}
+		if i+2 <= n && (rawXML[i+1] == '/' || rawXML[i+1] == '!') {
+			gt := bytes.IndexByte(rawXML[i+2:], '>')
+			if gt < 0 {
+				break
+			}
+			i += 2 + gt + 1
+			continue
+		}
+		i++
+		for i < n && !isXMLSpace(rawXML[i]) && rawXML[i] != '>' && rawXML[i] != '/' {
+			i++
+		}
+		for i < n {
+			for i < n && isXMLSpace(rawXML[i]) {
+				i++
+			}
+			if i >= n {
+				break
+			}
+			if rawXML[i] == '>' {
+				i++
+				break
+			}
+			if rawXML[i] == '/' {
+				if i+1 < n && rawXML[i+1] == '>' {
+					i += 2
+					break
+				}
+				i++
+				continue
+			}
+			nameStart := i
+			for i < n && !isXMLSpace(rawXML[i]) && rawXML[i] != '=' && rawXML[i] != '>' && rawXML[i] != '/' {
+				i++
+			}
+			attrName := rawXML[nameStart:i]
+			for i < n && isXMLSpace(rawXML[i]) {
+				i++
+			}
+			if i >= n || rawXML[i] != '=' {
+				continue
+			}
+			i++
+			for i < n && isXMLSpace(rawXML[i]) {
+				i++
+			}
+			if i >= n || (rawXML[i] != '"' && rawXML[i] != '\'') {
+				continue
+			}
+			quote := rawXML[i]
+			i++
+			valStart := i
+			for i < n && rawXML[i] != quote {
+				i++
+			}
+			valEnd := i
+			if i < n && rawXML[i] == quote {
+				i++
+			}
+			if len(attrName) > 0 && isVMLRelIDAttr(attrName) {
+				oldID := decodeXMLText(rawXML[valStart:valEnd])
+				if newID, ok := idMap[oldID]; ok && newID != "" && newID != oldID {
+					out = append(out, rawXML[lastCopied:valStart]...)
+					out = appendXMLEscaped(out, newID)
+					lastCopied = valEnd
+				}
+			}
+		}
+	}
+	if lastCopied == 0 {
+		return bytes.Clone(rawXML)
+	}
+	out = append(out, rawXML[lastCopied:]...)
+	return out
+}
+
+// extractVMLParaTemplates 提取<w:txbxContent>内原有各段落的开标签及<w:pPr>/<w:rPr>样式模板
+// 入参: contentXML txbxContent内部原始XML字节
+// 返回: []vmlParaTemplate 提取出的段落样式模板切片
+func extractVMLParaTemplates(contentXML []byte) []vmlParaTemplate {
+	if len(contentXML) == 0 {
+		return nil
+	}
+	sc := newXMLScanner(contentXML)
+	var out []vmlParaTemplate
+	for sc.next() {
+		if (sc.kind != xmlStart && sc.kind != xmlSelfClose) || !sc.isLocal("p") {
+			continue
+		}
+		openRaw := bytes.Clone(contentXML[sc.tagStart:sc.pos])
+		if sc.kind == xmlSelfClose && len(openRaw) >= 2 && openRaw[len(openRaw)-2] == '/' {
+			openRaw = append(bytes.Clone(openRaw[:len(openRaw)-2]), '>')
+		}
+		tpl := vmlParaTemplate{openTag: openRaw}
+		if sc.kind == xmlStart {
+			depth := 1
+			for depth > 0 && sc.next() {
+				switch sc.kind {
+				case xmlStart, xmlSelfClose:
+					if depth == 1 && sc.isLocal("pPr") && len(tpl.pPr) == 0 {
+						tpl.pPr = sc.captureElementXML()
+						continue
+					}
+					if depth == 2 && sc.isLocal("rPr") && len(tpl.rPr) == 0 {
+						tpl.rPr = sc.captureElementXML()
+						continue
+					}
+					if sc.kind == xmlStart {
+						depth++
+					}
+				case xmlEnd:
+					depth--
+				}
+			}
+		}
+		out = append(out, tpl)
+	}
+	return out
+}
+
+// buildVMLPatchedTxBxBody 沿用原有<w:pPr>/<w:rPr>样式模板为新文本构造规范<w:p>段落集合
+// 入参: text 新文本框文本(支持\n多段落), templates 原有段落样式模板切片
+// 返回: []byte 生成的<w:txbxContent>内部XML字节
+func buildVMLPatchedTxBxBody(text string, templates []vmlParaTemplate) []byte {
+	norm := strings.ReplaceAll(text, "\r\n", "\n")
+	norm = strings.ReplaceAll(norm, "\r", "\n")
+	lines := strings.Split(norm, "\n")
+	buf := make([]byte, 0, len(text)+len(lines)*64)
+	for i, line := range lines {
+		var tpl vmlParaTemplate
+		if len(templates) > 0 {
+			if i < len(templates) {
+				tpl = templates[i]
+			} else {
+				tpl = templates[len(templates)-1]
+			}
+		}
+		if len(tpl.openTag) > 0 {
+			buf = append(buf, tpl.openTag...)
+		} else {
+			buf = append(buf, `<w:p>`...)
+		}
+		if len(tpl.pPr) > 0 {
+			buf = append(buf, tpl.pPr...)
+		}
+		if line != "" {
+			buf = append(buf, `<w:r>`...)
+			if len(tpl.rPr) > 0 {
+				buf = append(buf, tpl.rPr...)
+			}
+			buf = append(buf, `<w:t xml:space="preserve">`...)
+			buf = appendXMLEscaped(buf, line)
+			buf = append(buf, `</w:t></w:r>`...)
+		}
+		buf = append(buf, `</w:p>`...)
+	}
+	return buf
+}
+
+// patchVMLTextBoxes 按文档顺序将编辑后的新段落文本无损回写至VML中各<v:textbox>的<w:txbxContent>并保留原有段落Run样式与图形外壳
+// 入参: rawXML 原始VML XML字节切片, newTexts 按文本框顺序排列的新文本切片(每项以\n分隔多段)
+// 返回: []byte 回写完成后的VML XML字节切片
+func patchVMLTextBoxes(rawXML []byte, newTexts []string) []byte {
+	if len(rawXML) == 0 || len(newTexts) == 0 {
+		return bytes.Clone(rawXML)
+	}
+	type bytePatch struct {
+		start int
+		end   int
+		data  []byte
+	}
+	var patches []bytePatch
+	sc := newXMLScanner(rawXML)
+	tbIdx := 0
+	for sc.next() {
+		if (sc.kind != xmlStart && sc.kind != xmlSelfClose) || !sc.isLocal("textbox") {
+			continue
+		}
+		if tbIdx >= len(newTexts) {
+			break
+		}
+		newText := newTexts[tbIdx]
+		tbIdx++
+		if sc.kind == xmlSelfClose {
+			tagEnd := sc.pos
+			if sc.tagStart >= 0 && tagEnd >= sc.tagStart+2 && rawXML[tagEnd-2] == '/' {
+				tagName := string(sc.rawName)
+				var rep []byte
+				rep = append(rep, rawXML[sc.tagStart:tagEnd-2]...)
+				rep = append(rep, `><w:txbxContent>`...)
+				rep = append(rep, buildVMLPatchedTxBxBody(newText, nil)...)
+				rep = append(rep, `</w:txbxContent></`...)
+				rep = append(rep, tagName...)
+				rep = append(rep, '>')
+				patches = append(patches, bytePatch{start: sc.tagStart, end: tagEnd, data: rep})
+			}
+			continue
+		}
+		tbInnerStart := sc.pos
+		tbDepth := 1
+		patched := false
+		divStart := -1
+		divEnd := -1
+		for tbDepth > 0 && sc.next() {
+			switch sc.kind {
+			case xmlStart, xmlSelfClose:
+				if tbDepth == 1 && !patched && sc.isLocal("txbxContent") {
+					if sc.kind == xmlSelfClose {
+						tagName := string(sc.rawName)
+						if sc.tagStart >= 0 && sc.pos >= sc.tagStart+2 && rawXML[sc.pos-2] == '/' {
+							var rep []byte
+							rep = append(rep, rawXML[sc.tagStart:sc.pos-2]...)
+							rep = append(rep, '>')
+							rep = append(rep, buildVMLPatchedTxBxBody(newText, nil)...)
+							rep = append(rep, "</"...)
+							rep = append(rep, tagName...)
+							rep = append(rep, '>')
+							patches = append(patches, bytePatch{start: sc.tagStart, end: sc.pos, data: rep})
+							patched = true
+						}
+						continue
+					}
+					cStart := sc.pos
+					sc.skipElement()
+					cEnd := sc.tagStart
+					if cStart >= 0 && cEnd >= cStart && cEnd <= len(rawXML) {
+						tpls := extractVMLParaTemplates(rawXML[cStart:cEnd])
+						patches = append(patches, bytePatch{
+							start: cStart,
+							end:   cEnd,
+							data:  buildVMLPatchedTxBxBody(newText, tpls),
+						})
+						patched = true
+					}
+					continue
+				}
+				if tbDepth == 1 && !patched && divStart < 0 && sc.isLocal("div") && sc.kind == xmlStart {
+					divStart = sc.pos
+					sc.skipElement()
+					divEnd = sc.tagStart
+					continue
+				}
+				if sc.kind == xmlStart {
+					tbDepth++
+				}
+			case xmlEnd:
+				tbDepth--
+				if tbDepth == 0 && !patched {
+					if divStart >= 0 && divEnd >= divStart && divEnd <= len(rawXML) {
+						var divBuf []byte
+						divBuf = appendXMLEscaped(divBuf, newText)
+						patches = append(patches, bytePatch{start: divStart, end: divEnd, data: divBuf})
+					} else if tbInnerStart >= 0 && sc.tagStart >= tbInnerStart && sc.tagStart <= len(rawXML) {
+						var ins []byte
+						ins = append(ins, `<w:txbxContent>`...)
+						ins = append(ins, buildVMLPatchedTxBxBody(newText, nil)...)
+						ins = append(ins, `</w:txbxContent>`...)
+						patches = append(patches, bytePatch{start: tbInnerStart, end: sc.tagStart, data: ins})
+					}
+				}
+			}
+		}
+	}
+	if len(patches) == 0 {
+		return bytes.Clone(rawXML)
+	}
+	sort.Slice(patches, func(i, j int) bool { return patches[i].start < patches[j].start })
+	out := make([]byte, 0, len(rawXML)+64)
+	cursor := 0
+	for _, pt := range patches {
+		if pt.start < cursor {
+			continue
+		}
+		out = append(out, rawXML[cursor:pt.start]...)
+		out = append(out, pt.data...)
+		cursor = pt.end
+	}
+	out = append(out, rawXML[cursor:]...)
 	return out
 }

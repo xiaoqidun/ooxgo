@@ -208,7 +208,6 @@ type mfFont struct {
 	Italic     bool
 	Underline  bool
 	Strikeout  bool
-	CharSet    uint8
 }
 
 // mfPen 描述经典EMF/WMF增强画笔对象
@@ -2218,7 +2217,6 @@ func parseClassicEMFToScene(data []byte, headerBounds gfxgo.Rect, targetW, targe
 				lfItalic := lf[20] != 0
 				lfUnderline := lf[21] != 0
 				lfStrike := lf[22] != 0
-				lfCharSet := lf[23]
 				faceEnd := min(len(lf), 28+64)
 				fam := decodeUTF16LE(lf[28:faceEnd])
 				if fam == "" {
@@ -2237,7 +2235,6 @@ func parseClassicEMFToScene(data []byte, headerBounds gfxgo.Rect, targetW, targe
 						Italic:     lfItalic,
 						Underline:  lfUnderline,
 						Strikeout:  lfStrike,
-						CharSet:    lfCharSet,
 					},
 				}
 			}
@@ -3184,7 +3181,6 @@ func parseWMFToScene(data []byte, targetW, targetH float64, fonts *fontCatalog) 
 				lfItalic := lf[10] != 0
 				lfUnderline := lf[11] != 0
 				lfStrike := lf[12] != 0
-				lfCharSet := lf[13]
 				fam := decodeANSIString(lf[18:])
 				if fam == "" {
 					fam = "Arial"
@@ -3202,7 +3198,6 @@ func parseWMFToScene(data []byte, targetW, targetH float64, fonts *fontCatalog) 
 						Italic:     lfItalic,
 						Underline:  lfUnderline,
 						Strikeout:  lfStrike,
-						CharSet:    lfCharSet,
 					},
 				})
 			}
@@ -4886,6 +4881,10 @@ func (p *emfpParser) emitDrawString(flags uint16, brushID, fmtID uint32, layout 
 		st := buildSceneText(p.fonts, layout.Min.X, ly, fontSize, f.Family, f.Bold, f.Italic, col, ln)
 		st.Underline = f.Underline
 		st.Strikeout = f.Strikeout
+		if sf.Flags&0x0002 != 0 {
+			st.Vertical = true
+			st.VerticalMode = "eaVert"
+		}
 		if layout.Width() > 0 {
 			if sf.Align == 1 {
 				st.X = layout.Min.X + (layout.Width()-st.Width)*0.5

@@ -18,11 +18,25 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/flate"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha1"
+	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/subtle"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"math"
+	"math/big"
+	"net/url"
 	"path"
 	"sort"
 	"strconv"
@@ -42,6 +56,7 @@ const (
 	xmlEnd
 	xmlSelfClose
 	xmlText
+	xmlComment
 )
 
 // OOXML常用关系类型与内容类型常量
@@ -76,10 +91,15 @@ const (
 	relTypeFont                 = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/font"
 	relTypeStyles               = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles"
 	relTypeSharedStrings        = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings"
+	relTypeCustomXML            = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml"
+	relTypeCustomXMLProps       = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps"
+	relTypeDigSigOrigin         = "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/origin"
+	relTypeDigSigSignature      = "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/signature"
 	ctRels                      = "application/vnd.openxmlformats-package.relationships+xml"
 	ctCoreProps                 = "application/vnd.openxmlformats-package.core-properties+xml"
 	ctExtProps                  = "application/vnd.openxmlformats-officedocument.extended-properties+xml"
 	ctCustomProps               = "application/vnd.openxmlformats-officedocument.custom-properties+xml"
+	ctCustomXMLProps            = "application/vnd.openxmlformats-officedocument.customXmlProperties+xml"
 	customPropsDefaultFmtID     = "{D5CDD505-2E9C-101B-9397-08002B2CF9AE}"
 	xmlMaxEntityScanLen         = 16
 	ctXML                       = "application/xml"
@@ -89,6 +109,9 @@ const (
 	ctExcelTemplate             = "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml"
 	ctExcelMacroTemplate        = "application/vnd.ms-excel.template.macroEnabled.main+xml"
 	ctPPTMain                   = "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
+	opcRelTransformURI          = "http://schemas.openxmlformats.org/package/2006/RelationshipTransform"
+	xmlDSigNS                   = "http://www.w3.org/2000/09/xmldsig#"
+	xmlEnvelopedSigURI          = "http://www.w3.org/2000/09/xmldsig#enveloped-signature"
 )
 
 // OOXML常用度量单位换算与OPC读取预分配上限常量
@@ -161,8 +184,53 @@ type DocProperties struct {
 	LastModifiedBy string              `json:"lastModifiedBy,omitempty"`
 	Created        string              `json:"created,omitempty"`
 	Modified       string              `json:"modified,omitempty"`
+	Category       string              `json:"category,omitempty"`
+	ContentStatus  string              `json:"contentStatus,omitempty"`
+	Revision       string              `json:"revision,omitempty"`
+	Identifier     string              `json:"identifier,omitempty"`
+	Language       string              `json:"language,omitempty"`
+	Version        string              `json:"version,omitempty"`
 	Application    string              `json:"application,omitempty"`
+	Company        string              `json:"company,omitempty"`
+	Manager        string              `json:"manager,omitempty"`
+	Template       string              `json:"template,omitempty"`
+	AppVersion     string              `json:"appVersion,omitempty"`
+	Pages          int                 `json:"pages,omitempty"`
+	Words          int                 `json:"words,omitempty"`
+	Characters     int                 `json:"characters,omitempty"`
+	Lines          int                 `json:"lines,omitempty"`
+	Paragraphs     int                 `json:"paragraphs,omitempty"`
+	Slides         int                 `json:"slides,omitempty"`
+	Notes          int                 `json:"notes,omitempty"`
+	HiddenSlides   int                 `json:"hiddenSlides,omitempty"`
 	Custom         []DocCustomProperty `json:"custom,omitempty"`
+}
+
+// CustomXMLPart 表示OOXML文档内嵌入的自定义XML数据部件及其属性元数据
+type CustomXMLPart struct {
+	Path          string
+	ItemPropsPath string
+	ItemID        string
+	SchemaURIs    []string
+	Data          []byte
+	PropsXML      []byte
+}
+
+// DigitalSignatureInfo 表示OPC包内单个XML-DSig数字签名的元数据与密码学验签结果
+type DigitalSignatureInfo struct {
+	PartPath           string
+	Signer             string
+	Subject            string
+	Issuer             string
+	SerialNumber       string
+	NotBefore          string
+	NotAfter           string
+	SignedAt           string
+	DigestAlgorithm    string
+	SignatureAlgorithm string
+	SignedParts        []string
+	Valid              bool
+	Error              string
 }
 
 // opcRel 表示OPC部件关系条目
@@ -177,6 +245,7 @@ type opcRel struct {
 type opcPackage struct {
 	files          map[string]*zip.File
 	warning        WarningFunc
+	strict         bool
 	relsMu         sync.RWMutex
 	relsCache      map[string]map[string]opcRel
 	relsOrderCache map[string][]opcRel
@@ -236,20 +305,73 @@ type xmlNSBinding struct {
 
 // xmlScanner 提供面向OOXML热路径的零反射字节流XML扫描器
 type xmlScanner struct {
-	data        []byte
-	pos         int
-	tagStart    int
-	depth       int
-	pendingPop  bool
-	kind        xmlEventKind
-	rawName     []byte
-	local       []byte
-	text        []byte
-	attrs       []xmlAttr
-	attrScratch [16]xmlAttr
-	nsStack     []xmlNSBinding
-	nsScratch   [16]xmlNSBinding
-	inCDATA     bool
+	data         []byte
+	pos          int
+	tagStart     int
+	depth        int
+	pendingPop   bool
+	kind         xmlEventKind
+	rawName      []byte
+	local        []byte
+	text         []byte
+	attrs        []xmlAttr
+	attrScratch  [16]xmlAttr
+	nsStack      []xmlNSBinding
+	nsScratch    [16]xmlNSBinding
+	inCDATA      bool
+	emitComments bool
+}
+
+// c14nAttr 表示用于XML规范化的已解码属性项
+type c14nAttr struct {
+	rawName string
+	prefix  string
+	local   string
+	nsURI   string
+	value   string
+}
+
+// c14nNS 表示单个XML命名空间前缀与URI声明
+type c14nNS struct {
+	prefix string
+	uri    string
+}
+
+// c14nNode 表示用于XML-DSig C14N规范化的轻量文档树节点
+type c14nNode struct {
+	isText    bool
+	isComment bool
+	rawName   string
+	prefix    string
+	local     string
+	nsURI     string
+	attrs     []c14nAttr
+	nsDecls   []c14nNS
+	text      string
+	children  []*c14nNode
+}
+
+// xmlDSigTransform 表示XML-DSig Reference中的单步转换配置
+type xmlDSigTransform struct {
+	algorithm         string
+	inclusivePrefixes []string
+	sourceIDs         map[string]bool
+	sourceTypes       map[string]bool
+}
+
+// xmlDSigReference 表示XML-DSig SignedInfo或Manifest中的单条引用摘要描述
+type xmlDSigReference struct {
+	uri          string
+	transforms   []xmlDSigTransform
+	digestMethod string
+	digestValue  string
+}
+
+// xmlDSigManifestBlock 表示签名文档内单个Manifest元素及其祖先ID集合与引用列表
+type xmlDSigManifestBlock struct {
+	id          string
+	ancestorIDs []string
+	refs        []xmlDSigReference
 }
 
 // openOPC 打开只读OPC ZIP容器并注册池化高速DEFLATE解压器
@@ -768,6 +890,125 @@ func buildRelsXML(rels []opcRel) []byte {
 	return buf
 }
 
+// parseCorePropsXML 解析docProps/core.xml中的全部标准核心文档属性
+// 入参: data core.xml原始字节切片, props 目标文档属性结构指针
+func parseCorePropsXML(data []byte, props *DocProperties) {
+	if props == nil || len(data) == 0 {
+		return
+	}
+	sc := newXMLScanner(data)
+	for sc.next() {
+		if sc.kind != xmlStart {
+			continue
+		}
+		switch string(sc.local) {
+		case "title":
+			props.Title = sc.readElementText()
+		case "subject":
+			props.Subject = sc.readElementText()
+		case "creator":
+			props.Creator = sc.readElementText()
+		case "keywords":
+			props.Keywords = sc.readElementText()
+		case "description":
+			props.Description = sc.readElementText()
+		case "lastModifiedBy":
+			props.LastModifiedBy = sc.readElementText()
+		case "created":
+			props.Created = sc.readElementText()
+		case "modified":
+			props.Modified = sc.readElementText()
+		case "category":
+			props.Category = sc.readElementText()
+		case "contentStatus":
+			props.ContentStatus = sc.readElementText()
+		case "revision":
+			props.Revision = sc.readElementText()
+		case "identifier":
+			props.Identifier = sc.readElementText()
+		case "language":
+			props.Language = sc.readElementText()
+		case "version":
+			props.Version = sc.readElementText()
+		}
+	}
+}
+
+// parseAppPropsXML 解析docProps/app.xml中的全部标准扩展文档属性与统计计数
+// 入参: data app.xml原始字节切片, props 目标文档属性结构指针
+func parseAppPropsXML(data []byte, props *DocProperties) {
+	if props == nil || len(data) == 0 {
+		return
+	}
+	sc := newXMLScanner(data)
+	for sc.next() {
+		if sc.kind != xmlStart {
+			continue
+		}
+		switch string(sc.local) {
+		case "Application":
+			props.Application = sc.readElementText()
+		case "Company":
+			props.Company = sc.readElementText()
+		case "Manager":
+			props.Manager = sc.readElementText()
+		case "Template":
+			props.Template = sc.readElementText()
+		case "AppVersion":
+			props.AppVersion = sc.readElementText()
+		case "Pages":
+			if v, err := strconv.Atoi(strings.TrimSpace(sc.readElementText())); err == nil {
+				props.Pages = v
+			}
+		case "Words":
+			if v, err := strconv.Atoi(strings.TrimSpace(sc.readElementText())); err == nil {
+				props.Words = v
+			}
+		case "Characters":
+			if v, err := strconv.Atoi(strings.TrimSpace(sc.readElementText())); err == nil {
+				props.Characters = v
+			}
+		case "Lines":
+			if v, err := strconv.Atoi(strings.TrimSpace(sc.readElementText())); err == nil {
+				props.Lines = v
+			}
+		case "Paragraphs":
+			if v, err := strconv.Atoi(strings.TrimSpace(sc.readElementText())); err == nil {
+				props.Paragraphs = v
+			}
+		case "Slides":
+			if v, err := strconv.Atoi(strings.TrimSpace(sc.readElementText())); err == nil {
+				props.Slides = v
+			}
+		case "Notes":
+			if v, err := strconv.Atoi(strings.TrimSpace(sc.readElementText())); err == nil {
+				props.Notes = v
+			}
+		case "HiddenSlides":
+			if v, err := strconv.Atoi(strings.TrimSpace(sc.readElementText())); err == nil {
+				props.HiddenSlides = v
+			}
+		}
+	}
+}
+
+// appendXMLIntTag 在整数值大于0时将单个整型文本标签追加至目标XML缓冲
+// 入参: dst 目标字节缓冲, tag 标签名称, value 正整数值
+// 返回: []byte 追加后的字节缓冲
+func appendXMLIntTag(dst []byte, tag string, value int) []byte {
+	if value <= 0 {
+		return dst
+	}
+	dst = append(dst, '<')
+	dst = append(dst, tag...)
+	dst = append(dst, '>')
+	dst = strconv.AppendInt(dst, int64(value), 10)
+	dst = append(dst, "</"...)
+	dst = append(dst, tag...)
+	dst = append(dst, '>')
+	return dst
+}
+
 // buildCorePropsXML 生成OPC核心属性docProps/core.xml字节切片
 // 入参: props 文档元数据属性
 // 返回: []byte 序列化后的core.xml字节切片
@@ -781,6 +1022,12 @@ func buildCorePropsXML(props DocProperties) []byte {
 	buf = appendXMLTag(buf, "cp:keywords", props.Keywords)
 	buf = appendXMLTag(buf, "dc:description", props.Description)
 	buf = appendXMLTag(buf, "cp:lastModifiedBy", props.LastModifiedBy)
+	buf = appendXMLTag(buf, "cp:revision", props.Revision)
+	buf = appendXMLTag(buf, "cp:category", props.Category)
+	buf = appendXMLTag(buf, "cp:contentStatus", props.ContentStatus)
+	buf = appendXMLTag(buf, "dc:identifier", props.Identifier)
+	buf = appendXMLTag(buf, "dc:language", props.Language)
+	buf = appendXMLTag(buf, "cp:version", props.Version)
 	if props.Created != "" {
 		buf = append(buf, `<dcterms:created xsi:type="dcterms:W3CDTF">`...)
 		buf = appendXMLEscaped(buf, props.Created)
@@ -796,13 +1043,25 @@ func buildCorePropsXML(props DocProperties) []byte {
 }
 
 // buildAppPropsXML 生成OPC扩展属性docProps/app.xml字节切片
-// 入参: app 应用程序名称
+// 入参: props 文档元数据属性
 // 返回: []byte 序列化后的app.xml字节切片
-func buildAppPropsXML(app string) []byte {
-	buf := make([]byte, 0, 256)
+func buildAppPropsXML(props DocProperties) []byte {
+	buf := make([]byte, 0, 384)
 	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`...)
 	buf = append(buf, `<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">`...)
-	buf = appendXMLTag(buf, "Application", app)
+	buf = appendXMLTag(buf, "Template", props.Template)
+	buf = appendXMLIntTag(buf, "Pages", props.Pages)
+	buf = appendXMLIntTag(buf, "Words", props.Words)
+	buf = appendXMLIntTag(buf, "Characters", props.Characters)
+	buf = appendXMLTag(buf, "Application", props.Application)
+	buf = appendXMLIntTag(buf, "Lines", props.Lines)
+	buf = appendXMLIntTag(buf, "Paragraphs", props.Paragraphs)
+	buf = appendXMLIntTag(buf, "Slides", props.Slides)
+	buf = appendXMLIntTag(buf, "Notes", props.Notes)
+	buf = appendXMLIntTag(buf, "HiddenSlides", props.HiddenSlides)
+	buf = appendXMLTag(buf, "Manager", props.Manager)
+	buf = appendXMLTag(buf, "Company", props.Company)
+	buf = appendXMLTag(buf, "AppVersion", props.AppVersion)
 	buf = append(buf, `</Properties>`...)
 	return buf
 }
@@ -1419,12 +1678,951 @@ func upsertOPCRel(rels []opcRel, rel opcRel) []opcRel {
 	return append(rels, rel)
 }
 
+// checkOPCXMLWellFormed 使用标准库严格XML解码器校验字节流是否为良构XML文档
+// 入参: data 待校验XML原始字节切片
+// 返回: error 语法或空文档错误
+func checkOPCXMLWellFormed(data []byte) error {
+	trimmed := bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
+	if len(bytes.TrimSpace(trimmed)) == 0 {
+		return fmt.Errorf("%w: empty xml part", ErrUnsupportedFormat)
+	}
+	dec := xml.NewDecoder(bytes.NewReader(trimmed))
+	dec.Strict = true
+	hasRoot := false
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("%w: malformed xml: %v", ErrUnsupportedFormat, err)
+		}
+		if _, ok := tok.(xml.StartElement); ok {
+			hasRoot = true
+		}
+	}
+	if !hasRoot {
+		return fmt.Errorf("%w: missing xml root element", ErrUnsupportedFormat)
+	}
+	return nil
+}
+
+// opcSourcePartFromRelsPath 从.rels关系部件路径反推对应的源部件路径（包根关系返回空串）
+// 入参: relsPath 关系部件路径
+// 返回: string 源部件路径, bool 是否为合法关系部件路径
+func opcSourcePartFromRelsPath(relsPath string) (string, bool) {
+	cleaned := cleanOPCPartPath(relsPath)
+	low := strings.ToLower(cleaned)
+	if !strings.HasSuffix(low, ".rels") {
+		return "", false
+	}
+	if low == "_rels/.rels" {
+		return "", true
+	}
+	withoutSuffix := cleaned[:len(cleaned)-len(".rels")]
+	if idx := strings.LastIndex(strings.ToLower(withoutSuffix), "/_rels/"); idx >= 0 {
+		return cleanOPCPartPath(withoutSuffix[:idx+1] + withoutSuffix[idx+len("/_rels/"):]), true
+	}
+	if strings.HasPrefix(strings.ToLower(withoutSuffix), "_rels/") {
+		return cleanOPCPartPath(withoutSuffix[len("_rels/"):]), true
+	}
+	return "", false
+}
+
+// opcRelRelativePath 计算从源部件目录指向目标部件的OPC相对路径
+// 入参: sourcePart 源部件路径（空串表示包根）, targetPart 目标部件路径
+// 返回: string 相对目标路径
+func opcRelRelativePath(sourcePart, targetPart string) string {
+	src := cleanOPCPartPath(sourcePart)
+	dst := cleanOPCPartPath(targetPart)
+	if src == "" {
+		return dst
+	}
+	srcDir := path.Dir(src)
+	if srcDir == "." || srcDir == "/" {
+		return dst
+	}
+	srcSegs := strings.Split(srcDir, "/")
+	dstSegs := strings.Split(dst, "/")
+	common := 0
+	for common < len(srcSegs) && common < len(dstSegs)-1 && strings.EqualFold(srcSegs[common], dstSegs[common]) {
+		common++
+	}
+	parts := make([]string, 0, len(srcSegs)-common+len(dstSegs)-common)
+	for i := common; i < len(srcSegs); i++ {
+		parts = append(parts, "..")
+	}
+	parts = append(parts, dstSegs[common:]...)
+	return strings.Join(parts, "/")
+}
+
+// generateOPCItemUUID 生成符合ECMA-376 ds:itemID格式的大写花括号随机GUID
+// 返回: string 形如{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}的唯一标识
+func generateOPCItemUUID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0F) | 0x40
+	b[8] = (b[8] & 0x3F) | 0x80
+	return fmt.Sprintf("{%08X-%04X-%04X-%04X-%012X}",
+		binary.BigEndian.Uint32(b[0:4]),
+		binary.BigEndian.Uint16(b[4:6]),
+		binary.BigEndian.Uint16(b[6:8]),
+		binary.BigEndian.Uint16(b[8:10]),
+		b[10:16],
+	)
+}
+
+// parseCustomXMLProps 解析customXml/itemProps*.xml中的ds:itemID与全部ds:schemaRef/@ds:uri
+// 入参: data itemProps*.xml原始字节切片
+// 返回: string 数据存储项ID, []string 关联Schema URI列表
+func parseCustomXMLProps(data []byte) (string, []string) {
+	if len(data) == 0 {
+		return "", nil
+	}
+	sc := newXMLScanner(data)
+	var itemID string
+	var uris []string
+	for sc.next() {
+		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
+			continue
+		}
+		if sc.isLocal("datastoreItem") {
+			if id, ok := sc.attrByLocal("itemID"); ok {
+				itemID = decodeXMLText(id)
+			}
+		} else if sc.isLocal("schemaRef") {
+			if u, ok := sc.attrByLocal("uri"); ok {
+				val := decodeXMLText(u)
+				if val != "" {
+					uris = append(uris, val)
+				}
+			}
+		}
+	}
+	return itemID, uris
+}
+
+// buildCustomXMLProps 生成标准customXml/itemProps*.xml字节切片
+// 入参: itemID 数据存储项GUID, schemaURIs 关联Schema URI列表
+// 返回: []byte 序列化后的itemProps XML字节切片
+func buildCustomXMLProps(itemID string, schemaURIs []string) []byte {
+	id := strings.TrimSpace(itemID)
+	if id == "" {
+		id = generateOPCItemUUID()
+	}
+	buf := make([]byte, 0, 256+len(schemaURIs)*64)
+	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="no"?>`...)
+	buf = append(buf, `<ds:datastoreItem ds:itemID="`...)
+	buf = appendXMLEscaped(buf, id)
+	buf = append(buf, `" xmlns:ds="http://schemas.openxmlformats.org/officeDocument/2006/customXml">`...)
+	if len(schemaURIs) > 0 {
+		buf = append(buf, `<ds:schemaRefs>`...)
+		for _, u := range schemaURIs {
+			if u == "" {
+				continue
+			}
+			buf = append(buf, `<ds:schemaRef ds:uri="`...)
+			buf = appendXMLEscaped(buf, u)
+			buf = append(buf, `"/>`...)
+		}
+		buf = append(buf, `</ds:schemaRefs>`...)
+	} else {
+		buf = append(buf, `<ds:schemaRefs/>`...)
+	}
+	buf = append(buf, `</ds:datastoreItem>`...)
+	return buf
+}
+
+// isCustomXMLItemPath 判断OPC部件路径是否为customXml/item*.xml数据部件（排除itemProps与关系文件）
+// 入参: part 部件路径
+// 返回: bool 是否为自定义XML数据部件
+func isCustomXMLItemPath(part string) bool {
+	low := normalizeOPCPartName(part)
+	if !strings.HasPrefix(low, "customxml/") || !strings.HasSuffix(low, ".xml") {
+		return false
+	}
+	base := path.Base(low)
+	if strings.HasPrefix(base, "itemprops") {
+		return false
+	}
+	return strings.HasPrefix(base, "item")
+}
+
+// nextAvailableRelID 在已有关系列表中分配首个未使用的rIdN标识
+// 入参: rels 已有关系列表
+// 返回: string 新分配的唯一关系ID
+func nextAvailableRelID(rels []opcRel) string {
+	used := make(map[string]bool, len(rels))
+	for _, r := range rels {
+		if r.ID != "" {
+			used[r.ID] = true
+		}
+	}
+	for i := 1; ; i++ {
+		id := "rId" + strconv.Itoa(i)
+		if !used[id] {
+			return id
+		}
+	}
+}
+
+// allocCustomXMLPaths 为待写入的CustomXMLPart分配不与已有部件冲突的item与itemProps路径
+// 入参: cp 待写入自定义XML部件, exists 判断归一化路径是否已占用的回调
+// 返回: string 分配后的item部件路径, string 分配后的itemProps部件路径
+func allocCustomXMLPaths(cp CustomXMLPart, exists func(string) bool) (string, string) {
+	itemPath := cleanOPCPartPath(cp.Path)
+	propsPath := cleanOPCPartPath(cp.ItemPropsPath)
+	itemNum := 0
+	if itemPath == "" || exists(strings.ToLower(itemPath)) {
+		for n := 1; ; n++ {
+			candItem := "customXml/item" + strconv.Itoa(n) + ".xml"
+			candProps := "customXml/itemProps" + strconv.Itoa(n) + ".xml"
+			if !exists(strings.ToLower(candItem)) && !exists(strings.ToLower(candProps)) {
+				itemPath = candItem
+				itemNum = n
+				break
+			}
+		}
+	} else {
+		base := path.Base(strings.ToLower(itemPath))
+		if strings.HasPrefix(base, "item") && strings.HasSuffix(base, ".xml") {
+			if n, err := strconv.Atoi(base[len("item") : len(base)-len(".xml")]); err == nil && n > 0 {
+				itemNum = n
+			}
+		}
+	}
+	if propsPath == "" || exists(strings.ToLower(propsPath)) {
+		if itemNum > 0 {
+			cand := "customXml/itemProps" + strconv.Itoa(itemNum) + ".xml"
+			if !exists(strings.ToLower(cand)) {
+				propsPath = cand
+			}
+		}
+		if propsPath == "" || exists(strings.ToLower(propsPath)) {
+			for n := 1; ; n++ {
+				cand := "customXml/itemProps" + strconv.Itoa(n) + ".xml"
+				if !exists(strings.ToLower(cand)) {
+					propsPath = cand
+					break
+				}
+			}
+		}
+	}
+	return itemPath, propsPath
+}
+
+// findMainDocumentPartFromRootRels 从根关系列表中查找主办公文档部件路径
+// 入参: rootRels 包级根关系列表
+// 返回: string 主文档部件路径，未找到返回空串
+func findMainDocumentPartFromRootRels(rootRels []opcRel) string {
+	for _, r := range rootRels {
+		if matchRelType(r.Type, relTypeOfficeDocument) && !strings.EqualFold(r.TargetMode, "External") {
+			if cleaned := cleanOPCPartPath(r.Target); cleaned != "" {
+				return cleaned
+			}
+		}
+	}
+	return ""
+}
+
+// normalizeC14NLineEndings 按XML 1.0规范将CRLF与独立CR统一规范化为LF
+// 入参: s 原始文本字符串
+// 返回: string 换行规范化后的字符串
+func normalizeC14NLineEndings(s string) string {
+	if !strings.ContainsRune(s, '\r') {
+		return s
+	}
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.ReplaceAll(s, "\r", "\n")
+}
+
+// parseC14NTree 使用零反射xmlScanner解析XML字节为用于C14N规范化的完整节点树
+// 入参: data XML原始字节切片
+// 返回: *c14nNode 根元素节点, error 解析错误
+func parseC14NTree(data []byte) (*c14nNode, error) {
+	sc := newXMLScanner(data)
+	sc.emitComments = true
+	var root *c14nNode
+	var stack []*c14nNode
+	for sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			node := &c14nNode{
+				rawName: string(sc.rawName),
+				prefix:  string(xmlPrefixBytes(sc.rawName)),
+				local:   string(sc.local),
+				nsURI:   sc.namespaceURI(),
+			}
+			for i := range sc.attrs {
+				an := sc.attrs[i].name
+				val := normalizeC14NLineEndings(decodeXMLText(sc.attrs[i].value))
+				if len(an) == 5 && string(an) == "xmlns" {
+					node.nsDecls = append(node.nsDecls, c14nNS{prefix: "", uri: val})
+					continue
+				}
+				if len(an) > 6 && string(an[:6]) == "xmlns:" {
+					node.nsDecls = append(node.nsDecls, c14nNS{prefix: string(an[6:]), uri: val})
+					continue
+				}
+				pfx := xmlPrefixBytes(an)
+				attrNS := ""
+				if len(pfx) > 0 {
+					attrNS = sc.resolvePrefixBytes(pfx)
+				}
+				node.attrs = append(node.attrs, c14nAttr{
+					rawName: string(an),
+					prefix:  string(pfx),
+					local:   string(xmlLocalNameBytes(an)),
+					nsURI:   attrNS,
+					value:   val,
+				})
+			}
+			if len(stack) == 0 {
+				root = node
+			} else {
+				parent := stack[len(stack)-1]
+				parent.children = append(parent.children, node)
+			}
+			if sc.kind == xmlStart {
+				stack = append(stack, node)
+			}
+		case xmlEnd:
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+		case xmlText:
+			if len(stack) > 0 {
+				txt := normalizeC14NLineEndings(sc.textValue())
+				parent := stack[len(stack)-1]
+				parent.children = append(parent.children, &c14nNode{isText: true, text: txt})
+			}
+		case xmlComment:
+			if len(stack) > 0 {
+				txt := normalizeC14NLineEndings(string(sc.text))
+				parent := stack[len(stack)-1]
+				parent.children = append(parent.children, &c14nNode{isComment: true, text: txt})
+			}
+		}
+	}
+	if root == nil {
+		return nil, fmt.Errorf("%w: empty xml document", ErrUnsupportedFormat)
+	}
+	return root, nil
+}
+
+// cloneNSMap 复制命名空间前缀到URI映射表
+// 入参: src 源映射表
+// 返回: map[string]string 复制后的映射表
+func cloneNSMap(src map[string]string) map[string]string {
+	dst := make(map[string]string, len(src)+4)
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+// findC14NDirectChildByLocal 在指定父节点的直接子元素中查找首个指定本地名节点并返回父级继承命名空间映射
+// 入参: parent 父节点, local 目标本地名
+// 返回: *c14nNode 命中的直接子元素节点, map[string]string 父级继承命名空间映射
+func findC14NDirectChildByLocal(parent *c14nNode, local string) (*c14nNode, map[string]string) {
+	if parent == nil || parent.isText || parent.isComment {
+		return nil, nil
+	}
+	inherited := make(map[string]string, len(parent.nsDecls))
+	for _, ns := range parent.nsDecls {
+		inherited[ns.prefix] = ns.uri
+	}
+	for _, ch := range parent.children {
+		if ch != nil && !ch.isText && !ch.isComment && ch.local == local {
+			return ch, inherited
+		}
+	}
+	return nil, nil
+}
+
+// findC14NNodeByID 在C14N树中按Id/ID/id属性查找元素节点并避免进入嵌套Signature子树
+// 入参: node 当前节点, inherited 祖先命名空间映射, id 目标元素ID
+// 返回: *c14nNode 命中的元素节点, map[string]string 祖先继承命名空间映射
+func findC14NNodeByID(node *c14nNode, inherited map[string]string, id string) (*c14nNode, map[string]string) {
+	if node == nil || node.isText || node.isComment {
+		return nil, nil
+	}
+	for _, a := range node.attrs {
+		if (a.local == "Id" || a.local == "ID" || a.local == "id") && a.value == id {
+			return node, cloneNSMap(inherited)
+		}
+	}
+	if inherited != nil && node.local == "Signature" {
+		return nil, nil
+	}
+	cur := cloneNSMap(inherited)
+	for _, ns := range node.nsDecls {
+		cur[ns.prefix] = ns.uri
+	}
+	for _, ch := range node.children {
+		if found, ins := findC14NNodeByID(ch, cur, id); found != nil {
+			return found, ins
+		}
+	}
+	return nil, nil
+}
+
+// cloneC14NNodeSkippingSignature 深拷贝C14N节点树并移除目标嵌入式Signature子树以实现Enveloped Signature转换
+// 入参: n 源节点, skipSig 需精确剔除的当前签名节点指针（nil时剔除全部XML-DSig Signature节点）
+// 返回: *c14nNode 剥离Signature后的新节点树
+func cloneC14NNodeSkippingSignature(n, skipSig *c14nNode) *c14nNode {
+	if n == nil {
+		return nil
+	}
+	if skipSig != nil && n == skipSig {
+		return nil
+	}
+	if !n.isText && !n.isComment && n.local == "Signature" && (skipSig == nil && (n.nsURI == "" || n.nsURI == xmlDSigNS)) {
+		return nil
+	}
+	cp := &c14nNode{
+		isText:    n.isText,
+		isComment: n.isComment,
+		rawName:   n.rawName,
+		prefix:    n.prefix,
+		local:     n.local,
+		nsURI:     n.nsURI,
+		text:      n.text,
+	}
+	if len(n.attrs) > 0 {
+		cp.attrs = append([]c14nAttr(nil), n.attrs...)
+	}
+	if len(n.nsDecls) > 0 {
+		cp.nsDecls = append([]c14nNS(nil), n.nsDecls...)
+	}
+	if len(n.children) > 0 {
+		cp.children = make([]*c14nNode, 0, len(n.children))
+		for _, ch := range n.children {
+			if cch := cloneC14NNodeSkippingSignature(ch, skipSig); cch != nil {
+				cp.children = append(cp.children, cch)
+			}
+		}
+	}
+	return cp
+}
+
+// xmlDSigC14NAlgorithm 严格校验W3C XML-C14N算法URI并区分Exclusive模式与注释保留标志
+// 入参: algURI C14N算法URI
+// 返回: bool 是否Exclusive模式, bool 是否保留XML注释, bool 算法是否受支持
+func xmlDSigC14NAlgorithm(algURI string) (bool, bool, bool) {
+	switch strings.TrimSpace(algURI) {
+	case "http://www.w3.org/TR/2001/REC-xml-c14n-20010315",
+		"http://www.w3.org/2006/12/xml-c14n11":
+		return false, false, true
+	case "http://www.w3.org/TR/2001/REC-xml-c14n-20010315#WithComments",
+		"http://www.w3.org/2006/12/xml-c14n11#WithComments":
+		return false, true, true
+	case "http://www.w3.org/2001/10/xml-exc-c14n#":
+		return true, false, true
+	case "http://www.w3.org/2001/10/xml-exc-c14n#WithComments":
+		return true, true, true
+	default:
+		return false, false, false
+	}
+}
+
+// appendC14NAttrEscaped 按W3C XML-C14N 1.0规则转义属性值并追加至缓冲
+// 入参: dst 目标字节缓冲, s 属性值字符串
+// 返回: []byte 追加后的字节缓冲
+func appendC14NAttrEscaped(dst []byte, s string) []byte {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '&':
+			dst = append(dst, "&amp;"...)
+		case '<':
+			dst = append(dst, "&lt;"...)
+		case '"':
+			dst = append(dst, "&quot;"...)
+		case '\t':
+			dst = append(dst, "&#x9;"...)
+		case '\n':
+			dst = append(dst, "&#xA;"...)
+		case '\r':
+			dst = append(dst, "&#xD;"...)
+		default:
+			dst = append(dst, s[i])
+		}
+	}
+	return dst
+}
+
+// appendC14NTextEscaped 按W3C XML-C14N 1.0规则转义文本内容并追加至缓冲
+// 入参: dst 目标字节缓冲, s 文本内容字符串
+// 返回: []byte 追加后的字节缓冲
+func appendC14NTextEscaped(dst []byte, s string) []byte {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '&':
+			dst = append(dst, "&amp;"...)
+		case '<':
+			dst = append(dst, "&lt;"...)
+		case '>':
+			dst = append(dst, "&gt;"...)
+		case '\r':
+			dst = append(dst, "&#xD;"...)
+		default:
+			dst = append(dst, s[i])
+		}
+	}
+	return dst
+}
+
+// canonicalizeC14NNode 对目标节点子树执行W3C Inclusive或Exclusive C14N规范化序列化（不含注释）
+// 入参: root 目标子树根节点, inherited 祖先继承命名空间映射, exclusive 是否启用Exclusive C14N, inclusivePrefixes Exclusive模式强制保留的前缀列表
+// 返回: []byte 规范化后的UTF-8 XML字节切片
+func canonicalizeC14NNode(root *c14nNode, inherited map[string]string, exclusive bool, inclusivePrefixes []string) []byte {
+	return canonicalizeC14NNodeWithOptions(root, inherited, exclusive, false, inclusivePrefixes)
+}
+
+// canonicalizeC14NNodeWithOptions 对目标节点子树执行W3C Inclusive或Exclusive C14N规范化序列化并控制注释保留
+// 入参: root 目标子树根节点, inherited 祖先继承命名空间映射, exclusive 是否启用Exclusive C14N, withComments 是否保留XML注释, inclusivePrefixes Exclusive模式强制保留的前缀列表
+// 返回: []byte 规范化后的UTF-8 XML字节切片
+func canonicalizeC14NNodeWithOptions(root *c14nNode, inherited map[string]string, exclusive, withComments bool, inclusivePrefixes []string) []byte {
+	if root == nil {
+		return nil
+	}
+	incSet := make(map[string]bool, len(inclusivePrefixes))
+	for _, p := range inclusivePrefixes {
+		if p == "#default" {
+			incSet[""] = true
+		} else if p != "" {
+			incSet[p] = true
+		}
+	}
+	buf := make([]byte, 0, 1024)
+	var walk func(n *c14nNode, inScope map[string]string, rendered map[string]string, isSubRoot bool)
+	walk = func(n *c14nNode, inScope map[string]string, rendered map[string]string, isSubRoot bool) {
+		if n.isText {
+			buf = appendC14NTextEscaped(buf, n.text)
+			return
+		}
+		if n.isComment {
+			if withComments {
+				buf = append(buf, "<!--"...)
+				buf = append(buf, n.text...)
+				buf = append(buf, "-->"...)
+			}
+			return
+		}
+		curScope := cloneNSMap(inScope)
+		for _, d := range n.nsDecls {
+			curScope[d.prefix] = d.uri
+		}
+		curRendered := cloneNSMap(rendered)
+		var toEmit []c14nNS
+		if exclusive {
+			vis := make(map[string]bool)
+			vis[n.prefix] = true
+			for _, a := range n.attrs {
+				if a.prefix != "" && a.prefix != "xml" {
+					vis[a.prefix] = true
+				}
+			}
+			for p := range incSet {
+				if _, ok := curScope[p]; ok {
+					vis[p] = true
+				}
+			}
+			for p := range vis {
+				uri := curScope[p]
+				prev, hasPrev := curRendered[p]
+				if p == "" {
+					if uri == "" {
+						if hasPrev && prev != "" {
+							toEmit = append(toEmit, c14nNS{prefix: "", uri: ""})
+							curRendered[""] = ""
+						}
+					} else if !hasPrev || prev != uri {
+						toEmit = append(toEmit, c14nNS{prefix: "", uri: uri})
+						curRendered[""] = uri
+					}
+				} else if uri != "" && (!hasPrev || prev != uri) {
+					toEmit = append(toEmit, c14nNS{prefix: p, uri: uri})
+					curRendered[p] = uri
+				}
+			}
+		} else {
+			if isSubRoot {
+				for p, uri := range curScope {
+					if p == "" {
+						if uri != "" {
+							toEmit = append(toEmit, c14nNS{prefix: "", uri: uri})
+							curRendered[""] = uri
+						}
+					} else if uri != "" {
+						toEmit = append(toEmit, c14nNS{prefix: p, uri: uri})
+						curRendered[p] = uri
+					}
+				}
+			} else {
+				for _, d := range n.nsDecls {
+					prev, hasPrev := curRendered[d.prefix]
+					if d.prefix == "" {
+						if d.uri == "" {
+							if hasPrev && prev != "" {
+								toEmit = append(toEmit, c14nNS{prefix: "", uri: ""})
+								curRendered[""] = ""
+							}
+						} else if !hasPrev || prev != d.uri {
+							toEmit = append(toEmit, c14nNS{prefix: "", uri: d.uri})
+							curRendered[""] = d.uri
+						}
+					} else if d.uri != "" && (!hasPrev || prev != d.uri) {
+						toEmit = append(toEmit, c14nNS{prefix: d.prefix, uri: d.uri})
+						curRendered[d.prefix] = d.uri
+					}
+				}
+			}
+		}
+		sort.Slice(toEmit, func(i, j int) bool {
+			if toEmit[i].prefix == "" {
+				return toEmit[j].prefix != ""
+			}
+			if toEmit[j].prefix == "" {
+				return false
+			}
+			return toEmit[i].prefix < toEmit[j].prefix
+		})
+		attrs := make([]c14nAttr, len(n.attrs))
+		copy(attrs, n.attrs)
+		sort.Slice(attrs, func(i, j int) bool {
+			if attrs[i].nsURI != attrs[j].nsURI {
+				return attrs[i].nsURI < attrs[j].nsURI
+			}
+			return attrs[i].local < attrs[j].local
+		})
+		buf = append(buf, '<')
+		buf = append(buf, n.rawName...)
+		for _, ns := range toEmit {
+			if ns.prefix == "" {
+				buf = append(buf, ` xmlns="`...)
+			} else {
+				buf = append(buf, ` xmlns:`...)
+				buf = append(buf, ns.prefix...)
+				buf = append(buf, `="`...)
+			}
+			buf = appendC14NAttrEscaped(buf, ns.uri)
+			buf = append(buf, '"')
+		}
+		for _, a := range attrs {
+			buf = append(buf, ' ')
+			buf = append(buf, a.rawName...)
+			buf = append(buf, `="`...)
+			buf = appendC14NAttrEscaped(buf, a.value)
+			buf = append(buf, '"')
+		}
+		buf = append(buf, '>')
+		for _, ch := range n.children {
+			walk(ch, curScope, curRendered, false)
+		}
+		buf = append(buf, "</"...)
+		buf = append(buf, n.rawName...)
+		buf = append(buf, '>')
+	}
+	walk(root, inherited, map[string]string{}, true)
+	return buf
+}
+
+// canonicalizeC14NBytes 对完整XML文档执行Inclusive或Exclusive C14N规范化
+// 入参: data XML原始字节切片, exclusive 是否启用Exclusive C14N, inclusivePrefixes Exclusive模式强制保留的前缀列表
+// 返回: []byte 规范化后的XML字节切片, error 解析错误
+func canonicalizeC14NBytes(data []byte, exclusive bool, inclusivePrefixes []string) ([]byte, error) {
+	root, err := parseC14NTree(data)
+	if err != nil {
+		return nil, err
+	}
+	return canonicalizeC14NNode(root, nil, exclusive, inclusivePrefixes), nil
+}
+
+// applyOPCRelationshipTransform 按ECMA-376 Part 2 §13.2.4.24对关系部件执行过滤、补齐TargetMode与排序C14N
+// 入参: relsData 原始.rels字节切片, sourceIDs 待保留关系ID集合, sourceTypes 待保留关系类型集合
+// 返回: []byte 规范化后的关系XML字节切片
+func applyOPCRelationshipTransform(relsData []byte, sourceIDs, sourceTypes map[string]bool) []byte {
+	sc := newXMLScanner(relsData)
+	var kept []opcRel
+	filterActive := len(sourceIDs) > 0 || len(sourceTypes) > 0
+	for sc.next() {
+		if (sc.kind != xmlStart && sc.kind != xmlSelfClose) || !sc.isLocal("Relationship") {
+			continue
+		}
+		r := opcRel{
+			ID:         sc.attrValue("Id"),
+			Type:       sc.attrValue("Type"),
+			Target:     sc.attrValue("Target"),
+			TargetMode: sc.attrValue("TargetMode"),
+		}
+		if filterActive {
+			if !sourceIDs[r.ID] && !sourceTypes[r.Type] {
+				continue
+			}
+		}
+		if r.TargetMode == "" {
+			r.TargetMode = "Internal"
+		}
+		kept = append(kept, r)
+	}
+	sort.Slice(kept, func(i, j int) bool { return kept[i].ID < kept[j].ID })
+	buf := make([]byte, 0, 128+len(kept)*140)
+	buf = append(buf, `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`...)
+	for _, r := range kept {
+		buf = append(buf, `<Relationship Id="`...)
+		buf = appendC14NAttrEscaped(buf, r.ID)
+		buf = append(buf, `" Target="`...)
+		buf = appendC14NAttrEscaped(buf, r.Target)
+		buf = append(buf, `" TargetMode="`...)
+		buf = appendC14NAttrEscaped(buf, r.TargetMode)
+		buf = append(buf, `" Type="`...)
+		buf = appendC14NAttrEscaped(buf, r.Type)
+		buf = append(buf, `"></Relationship>`...)
+	}
+	buf = append(buf, `</Relationships>`...)
+	return buf
+}
+
+// xmlDSigHashAlgorithm 解析XML-DSig摘要算法URI为crypto.Hash、哈希构造器与显示名称
+// 入参: algURI XML-DSig DigestMethod算法URI
+// 返回: crypto.Hash 哈希标识, func() hash.Hash 哈希构造器, string 规范算法名, bool 是否受支持
+func xmlDSigHashAlgorithm(algURI string) (crypto.Hash, func() hash.Hash, string, bool) {
+	u := strings.ToLower(strings.TrimSpace(algURI))
+	switch {
+	case strings.HasSuffix(u, "#sha1"):
+		return crypto.SHA1, sha1.New, "SHA-1", true
+	case strings.HasSuffix(u, "#sha256"):
+		return crypto.SHA256, sha256.New, "SHA-256", true
+	case strings.HasSuffix(u, "#sha384"):
+		return crypto.SHA384, sha512.New384, "SHA-384", true
+	case strings.HasSuffix(u, "#sha512"):
+		return crypto.SHA512, sha512.New, "SHA-512", true
+	default:
+		return 0, nil, algURI, false
+	}
+}
+
+// xmlDSigSignatureAlgorithm 解析XML-DSig签名算法URI为算法族、哈希算法与规范名称
+// 入参: algURI XML-DSig SignatureMethod算法URI
+// 返回: string 算法族(rsa/rsa-pss/ecdsa), crypto.Hash 哈希标识, func() hash.Hash 哈希构造器, string 规范算法名, bool 是否受支持
+func xmlDSigSignatureAlgorithm(algURI string) (string, crypto.Hash, func() hash.Hash, string, bool) {
+	u := strings.ToLower(strings.TrimSpace(algURI))
+	switch {
+	case strings.HasSuffix(u, "#rsa-sha1"):
+		return "rsa", crypto.SHA1, sha1.New, "RSA-SHA1", true
+	case strings.HasSuffix(u, "#rsa-sha256"):
+		return "rsa", crypto.SHA256, sha256.New, "RSA-SHA256", true
+	case strings.HasSuffix(u, "#rsa-sha384"):
+		return "rsa", crypto.SHA384, sha512.New384, "RSA-SHA384", true
+	case strings.HasSuffix(u, "#rsa-sha512"):
+		return "rsa", crypto.SHA512, sha512.New, "RSA-SHA512", true
+	case strings.HasSuffix(u, "#sha1-rsa-mgf1"):
+		return "rsa-pss", crypto.SHA1, sha1.New, "RSA-PSS-SHA1", true
+	case strings.HasSuffix(u, "#sha256-rsa-mgf1"):
+		return "rsa-pss", crypto.SHA256, sha256.New, "RSA-PSS-SHA256", true
+	case strings.HasSuffix(u, "#sha384-rsa-mgf1"):
+		return "rsa-pss", crypto.SHA384, sha512.New384, "RSA-PSS-SHA384", true
+	case strings.HasSuffix(u, "#sha512-rsa-mgf1"):
+		return "rsa-pss", crypto.SHA512, sha512.New, "RSA-PSS-SHA512", true
+	case strings.HasSuffix(u, "#ecdsa-sha1"):
+		return "ecdsa", crypto.SHA1, sha1.New, "ECDSA-SHA1", true
+	case strings.HasSuffix(u, "#ecdsa-sha256"):
+		return "ecdsa", crypto.SHA256, sha256.New, "ECDSA-SHA256", true
+	case strings.HasSuffix(u, "#ecdsa-sha384"):
+		return "ecdsa", crypto.SHA384, sha512.New384, "ECDSA-SHA384", true
+	case strings.HasSuffix(u, "#ecdsa-sha512"):
+		return "ecdsa", crypto.SHA512, sha512.New, "ECDSA-SHA512", true
+	default:
+		return "", 0, nil, algURI, false
+	}
+}
+
+// verifyXMLDSigSignatureBytes 使用X.509证书公钥校验规范化SignedInfo字节的数字签名
+// 入参: cert 签名者X.509证书, algURI SignatureMethod算法URI, signedInfoC14N 规范化后的SignedInfo字节, sigBytes 解码后的签名字节
+// 返回: error 验签失败错误
+func verifyXMLDSigSignatureBytes(cert *x509.Certificate, algURI string, signedInfoC14N, sigBytes []byte) error {
+	if cert == nil {
+		return fmt.Errorf("missing signer certificate")
+	}
+	family, hashID, hashNew, _, ok := xmlDSigSignatureAlgorithm(algURI)
+	if !ok {
+		return fmt.Errorf("unsupported signature algorithm %q", algURI)
+	}
+	h := hashNew()
+	h.Write(signedInfoC14N)
+	digest := h.Sum(nil)
+	switch family {
+	case "rsa":
+		pub, ok := cert.PublicKey.(*rsa.PublicKey)
+		if !ok {
+			return fmt.Errorf("certificate public key is not RSA")
+		}
+		return rsa.VerifyPKCS1v15(pub, hashID, digest, sigBytes)
+	case "rsa-pss":
+		pub, ok := cert.PublicKey.(*rsa.PublicKey)
+		if !ok {
+			return fmt.Errorf("certificate public key is not RSA")
+		}
+		return rsa.VerifyPSS(pub, hashID, digest, sigBytes, nil)
+	case "ecdsa":
+		pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+		if !ok {
+			return fmt.Errorf("certificate public key is not ECDSA")
+		}
+		keyBytes := (pub.Curve.Params().BitSize + 7) / 8
+		if len(sigBytes) == 2*keyBytes {
+			r := new(big.Int).SetBytes(sigBytes[:keyBytes])
+			s := new(big.Int).SetBytes(sigBytes[keyBytes:])
+			if ecdsa.Verify(pub, digest, r, s) {
+				return nil
+			}
+			return fmt.Errorf("ecdsa signature verification failed")
+		}
+		if ecdsa.VerifyASN1(pub, digest, sigBytes) {
+			return nil
+		}
+		return fmt.Errorf("ecdsa signature verification failed")
+	default:
+		return fmt.Errorf("unsupported signature family %q", family)
+	}
+}
+
+// parseXMLDSigReference 从处于<Reference>起始标签的扫描器解析URI、转换链、摘要算法与摘要值
+// 入参: sc XML扫描器
+// 返回: xmlDSigReference 解析后的引用描述
+func parseXMLDSigReference(sc *xmlScanner) xmlDSigReference {
+	ref := xmlDSigReference{uri: sc.attrValue("URI")}
+	if sc.kind != xmlStart {
+		return ref
+	}
+	depth := 1
+	inTransforms := false
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 && sc.isLocal("Transforms") {
+				if sc.kind == xmlStart {
+					inTransforms = true
+					depth++
+				}
+				continue
+			}
+			if depth == 2 && inTransforms && sc.isLocal("Transform") {
+				tr := xmlDSigTransform{algorithm: sc.attrValue("Algorithm")}
+				if sc.kind == xmlStart {
+					trDepth := 1
+					for trDepth > 0 && sc.next() {
+						switch sc.kind {
+						case xmlStart, xmlSelfClose:
+							if sc.isLocal("RelationshipReference") {
+								if sid := sc.attrValue("SourceId"); sid != "" {
+									if tr.sourceIDs == nil {
+										tr.sourceIDs = make(map[string]bool)
+									}
+									tr.sourceIDs[sid] = true
+								}
+							} else if sc.isLocal("RelationshipsGroupReference") {
+								if st := sc.attrValue("SourceType"); st != "" {
+									if tr.sourceTypes == nil {
+										tr.sourceTypes = make(map[string]bool)
+									}
+									tr.sourceTypes[st] = true
+								}
+							} else if sc.isLocal("InclusiveNamespaces") {
+								if pl := sc.attrValue("PrefixList"); pl != "" {
+									tr.inclusivePrefixes = strings.Fields(pl)
+								}
+							}
+							if sc.kind == xmlStart {
+								trDepth++
+							}
+						case xmlEnd:
+							trDepth--
+						}
+					}
+				}
+				ref.transforms = append(ref.transforms, tr)
+				continue
+			}
+			if depth == 1 && sc.isLocal("DigestMethod") {
+				ref.digestMethod = sc.attrValue("Algorithm")
+				if sc.kind == xmlStart {
+					sc.skipElement()
+				}
+				continue
+			}
+			if depth == 1 && sc.isLocal("DigestValue") {
+				if sc.kind == xmlStart {
+					ref.digestValue = strings.TrimSpace(sc.readElementText())
+				}
+				continue
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			if depth == 2 && inTransforms && sc.isLocal("Transforms") {
+				inTransforms = false
+			}
+			depth--
+		}
+	}
+	return ref
+}
+
+// extractOPCSignedPartPath 从XML-DSig Reference URI提取规范化的OPC部件路径
+// 入参: rawURI Reference URI属性值
+// 返回: string 规范化OPC部件路径（#片段引用返回空串）
+func extractOPCSignedPartPath(rawURI string) string {
+	u := strings.TrimSpace(rawURI)
+	if u == "" || strings.HasPrefix(u, "#") {
+		return ""
+	}
+	if q := strings.IndexByte(u, '?'); q >= 0 {
+		u = u[:q]
+	}
+	if unesc, err := url.PathUnescape(u); err == nil {
+		u = unesc
+	}
+	return cleanOPCPartPath(u)
+}
+
+// decodeBase64Flexible 去除空白后解码Base64编码字符串
+// 入参: s 含可选换行与空格的Base64字符串
+// 返回: []byte 解码后的字节切片, error 解码错误
+func decodeBase64Flexible(s string) ([]byte, error) {
+	cleaned := strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+			return -1
+		}
+		return r
+	}, s)
+	return base64.StdEncoding.DecodeString(cleaned)
+}
+
 // isZero 判断文档核心、扩展与自定义元数据属性是否全部为空
 // 返回: bool 是否全为空
 func (p DocProperties) isZero() bool {
-	return p.Title == "" && p.Subject == "" && p.Creator == "" && p.Keywords == "" &&
-		p.Description == "" && p.LastModifiedBy == "" && p.Created == "" &&
-		p.Modified == "" && p.Application == "" && len(p.Custom) == 0
+	return !p.hasCoreProps() && !p.hasAppProps() && len(p.Custom) == 0
+}
+
+// hasCoreProps 判断文档核心属性（docProps/core.xml）是否有任意非空字段
+// 返回: bool 是否存在非空核心属性
+func (p DocProperties) hasCoreProps() bool {
+	return p.Title != "" || p.Subject != "" || p.Creator != "" || p.Keywords != "" ||
+		p.Description != "" || p.LastModifiedBy != "" || p.Created != "" ||
+		p.Modified != "" || p.Category != "" || p.ContentStatus != "" ||
+		p.Revision != "" || p.Identifier != "" || p.Language != "" || p.Version != ""
+}
+
+// hasAppProps 判断文档扩展属性（docProps/app.xml）是否有任意非空字段
+// 返回: bool 是否存在非空扩展属性
+func (p DocProperties) hasAppProps() bool {
+	return p.Application != "" || p.Company != "" || p.Manager != "" ||
+		p.Template != "" || p.AppVersion != "" || p.Pages > 0 || p.Words > 0 ||
+		p.Characters > 0 || p.Lines > 0 || p.Paragraphs > 0 || p.Slides > 0 ||
+		p.Notes > 0 || p.HiddenSlides > 0
 }
 
 // Read 从池化FlateReader读取解压后字节
@@ -1706,6 +2904,9 @@ func (p *opcPackage) relsFor(part string) (map[string]opcRel, error) {
 			return nil, err
 		}
 		if key == "" {
+			if p.strict {
+				return nil, fmt.Errorf("%w: missing %s", ErrPartNotFound, relsPath)
+			}
 			p.warn("opc", "missingPart", relsPath, err.Error())
 		}
 		p.relsMu.Lock()
@@ -1713,6 +2914,11 @@ func (p *opcPackage) relsFor(part string) (map[string]opcRel, error) {
 		p.relsOrderCache[key] = nil
 		p.relsMu.Unlock()
 		return rels, nil
+	}
+	if p.strict {
+		if werr := checkOPCXMLWellFormed(data); werr != nil {
+			return nil, fmt.Errorf("%w: invalid relationships part %q: %v", ErrUnsupportedFormat, relsPath, werr)
+		}
 	}
 	sc := newXMLScanner(data)
 	for sc.next() {
@@ -1722,6 +2928,13 @@ func (p *opcPackage) relsFor(part string) (map[string]opcRel, error) {
 				Type:       sc.attrValue("Type"),
 				Target:     sc.attrValue("Target"),
 				TargetMode: sc.attrValue("TargetMode"),
+			}
+			if p.strict && !strings.EqualFold(r.TargetMode, "External") {
+				rawTarget := strings.TrimSpace(r.Target)
+				resolved := p.resolveTarget(key, rawTarget)
+				if rawTarget == "" || !p.hasPartResolved(resolved) {
+					return nil, fmt.Errorf("%w: missing relationship target %q from %q", ErrPartNotFound, rawTarget, key)
+				}
 			}
 			if r.ID != "" {
 				rels[r.ID] = r
@@ -1827,7 +3040,11 @@ func (p *opcPackage) resolveRel(part, rid string) (string, bool) {
 	if strings.EqualFold(r.TargetMode, "External") {
 		return r.Target, true
 	}
-	return p.resolveTarget(part, r.Target), true
+	resolved := p.resolveTarget(part, r.Target)
+	if p.strict && !p.hasPartResolved(resolved) {
+		return "", false
+	}
+	return resolved, true
 }
 
 // properties 解析并缓存docProps/core.xml、docProps/app.xml与docProps/custom.xml文档元数据
@@ -1855,41 +3072,12 @@ func (p *opcPackage) properties() DocProperties {
 			}
 		}
 		if data, err := p.readPart(corePath); err == nil {
-			sc := newXMLScanner(data)
-			for sc.next() {
-				if sc.kind != xmlStart {
-					continue
-				}
-				switch string(sc.local) {
-				case "title":
-					p.props.Title = sc.readElementText()
-				case "subject":
-					p.props.Subject = sc.readElementText()
-				case "creator":
-					p.props.Creator = sc.readElementText()
-				case "keywords":
-					p.props.Keywords = sc.readElementText()
-				case "description":
-					p.props.Description = sc.readElementText()
-				case "lastModifiedBy":
-					p.props.LastModifiedBy = sc.readElementText()
-				case "created":
-					p.props.Created = sc.readElementText()
-				case "modified":
-					p.props.Modified = sc.readElementText()
-				}
-			}
+			parseCorePropsXML(data, &p.props)
 		} else if hasCoreRel {
 			p.warn("opc", "missingPart", corePath, err.Error())
 		}
 		if data, err := p.readPart(appPath); err == nil {
-			sc := newXMLScanner(data)
-			for sc.next() {
-				if sc.kind == xmlStart && sc.isLocal("Application") {
-					p.props.Application = sc.readElementText()
-					break
-				}
-			}
+			parseAppPropsXML(data, &p.props)
 		} else if hasAppRel {
 			p.warn("opc", "missingPart", appPath, err.Error())
 		}
@@ -1900,6 +3088,700 @@ func (p *opcPackage) properties() DocProperties {
 		}
 	})
 	return p.props
+}
+
+// hasPartResolved 判断归一化或百分号解码去片段后的OPC目标部件是否存在
+// 入参: target 解析后的目标部件路径
+// 返回: bool 目标部件是否存在于包内
+func (p *opcPackage) hasPartResolved(target string) bool {
+	if target == "" {
+		return false
+	}
+	if p.hasPart(target) {
+		return true
+	}
+	base := target
+	if idx := strings.IndexByte(base, '#'); idx >= 0 {
+		base = base[:idx]
+		if base != "" && p.hasPart(base) {
+			return true
+		}
+	}
+	if unesc, err := url.PathUnescape(base); err == nil && unesc != base && p.hasPart(unesc) {
+		return true
+	}
+	return false
+}
+
+// validateStrict 按WithStrict(true)严格校验[Content_Types].xml、根主部件及全部内部关系目标完整性
+// 返回: error 严格校验发现的结构或缺失部件错误
+func (p *opcPackage) validateStrict() error {
+	ctData, err := p.readPart("[Content_Types].xml")
+	if err != nil {
+		return fmt.Errorf("%w: missing [Content_Types].xml", ErrPartNotFound)
+	}
+	if err := checkOPCXMLWellFormed(ctData); err != nil {
+		return fmt.Errorf("%w: invalid [Content_Types].xml: %v", ErrUnsupportedFormat, err)
+	}
+	sc := newXMLScanner(ctData)
+	hasTypesRoot := false
+	hasTypeEntry := false
+	for sc.next() {
+		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
+			continue
+		}
+		if sc.depth == 1 && sc.isLocal("Types") {
+			hasTypesRoot = true
+		} else if sc.isLocal("Default") || sc.isLocal("Override") {
+			hasTypeEntry = true
+		}
+	}
+	if !hasTypesRoot || !hasTypeEntry {
+		return fmt.Errorf("%w: invalid [Content_Types].xml structure", ErrUnsupportedFormat)
+	}
+	rootRelsData, err := p.readPart("_rels/.rels")
+	if err != nil {
+		return fmt.Errorf("%w: missing _rels/.rels", ErrPartNotFound)
+	}
+	if err := checkOPCXMLWellFormed(rootRelsData); err != nil {
+		return fmt.Errorf("%w: invalid _rels/.rels: %v", ErrUnsupportedFormat, err)
+	}
+	rootRels, err := p.relsFor("")
+	if err != nil {
+		return err
+	}
+	hasMainDoc := false
+	for _, r := range rootRels {
+		if matchRelType(r.Type, relTypeOfficeDocument) {
+			if strings.EqualFold(r.TargetMode, "External") {
+				return fmt.Errorf("%w: officeDocument relationship cannot be external", ErrUnsupportedFormat)
+			}
+			target := p.resolveTarget("", r.Target)
+			if !p.hasPartResolved(target) {
+				return fmt.Errorf("%w: missing main document part %q", ErrPartNotFound, r.Target)
+			}
+			hasMainDoc = true
+		}
+	}
+	if !hasMainDoc {
+		return fmt.Errorf("%w: missing officeDocument root relationship", ErrUnsupportedFormat)
+	}
+	relsNames := make([]string, 0)
+	for norm, f := range p.files {
+		if strings.HasSuffix(norm, ".rels") {
+			relsNames = append(relsNames, cleanOPCPartPath(f.Name))
+		}
+	}
+	sort.Strings(relsNames)
+	for _, rp := range relsNames {
+		data, rerr := p.readPart(rp)
+		if rerr != nil {
+			return rerr
+		}
+		if werr := checkOPCXMLWellFormed(data); werr != nil {
+			return fmt.Errorf("%w: invalid relationships part %q: %v", ErrUnsupportedFormat, rp, werr)
+		}
+		srcPart, ok := opcSourcePartFromRelsPath(rp)
+		if !ok {
+			continue
+		}
+		rsc := newXMLScanner(data)
+		for rsc.next() {
+			if (rsc.kind != xmlStart && rsc.kind != xmlSelfClose) || !rsc.isLocal("Relationship") {
+				continue
+			}
+			if strings.EqualFold(rsc.attrValue("TargetMode"), "External") {
+				continue
+			}
+			rawTarget := strings.TrimSpace(rsc.attrValue("Target"))
+			resolved := p.resolveTarget(srcPart, rawTarget)
+			if rawTarget == "" || !p.hasPartResolved(resolved) {
+				return fmt.Errorf("%w: missing relationship target %q from %q", ErrPartNotFound, rawTarget, srcPart)
+			}
+		}
+	}
+	return nil
+}
+
+// customXMLParts 扫描并解析OPC容器内全部customXml数据部件及对应itemProps属性元数据
+// 返回: []CustomXMLPart 自定义XML部件列表, error 读取错误
+func (p *opcPackage) customXMLParts() ([]CustomXMLPart, error) {
+	seen := make(map[string]string)
+	addCandidate := func(partPath string) {
+		cleaned := cleanOPCPartPath(partPath)
+		if cleaned == "" {
+			return
+		}
+		norm := strings.ToLower(cleaned)
+		if !p.hasPart(norm) {
+			return
+		}
+		if _, ok := seen[norm]; !ok {
+			if f, fok := p.files[norm]; fok {
+				seen[norm] = cleanOPCPartPath(f.Name)
+			} else {
+				seen[norm] = cleaned
+			}
+		}
+	}
+	for _, f := range p.files {
+		cleaned := cleanOPCPartPath(f.Name)
+		if isCustomXMLItemPath(cleaned) {
+			addCandidate(cleaned)
+		}
+	}
+	relSources := []string{""}
+	if rootRels, err := p.relsFor(""); err == nil {
+		for _, r := range rootRels {
+			if matchRelType(r.Type, relTypeOfficeDocument) && !strings.EqualFold(r.TargetMode, "External") {
+				relSources = append(relSources, p.resolveTarget("", r.Target))
+			}
+		}
+	}
+	for _, src := range relSources {
+		if rels, err := p.relsByType(src, relTypeCustomXML); err == nil {
+			for _, r := range rels {
+				if !strings.EqualFold(r.TargetMode, "External") {
+					addCandidate(p.resolveTarget(src, r.Target))
+				}
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil, nil
+	}
+	paths := make([]string, 0, len(seen))
+	for _, orig := range seen {
+		paths = append(paths, orig)
+	}
+	sort.Strings(paths)
+	out := make([]CustomXMLPart, 0, len(paths))
+	for _, itemPath := range paths {
+		data, err := p.readPart(itemPath)
+		if err != nil {
+			return nil, err
+		}
+		part := CustomXMLPart{
+			Path: itemPath,
+			Data: data,
+		}
+		var propsPath string
+		if rel, ok := p.firstRelByType(itemPath, relTypeCustomXMLProps); ok && !strings.EqualFold(rel.TargetMode, "External") {
+			resolved := p.resolveTarget(itemPath, rel.Target)
+			if f, fok := p.files[resolved]; fok {
+				propsPath = cleanOPCPartPath(f.Name)
+			} else if p.hasPart(resolved) {
+				propsPath = resolved
+			}
+		}
+		if propsPath == "" {
+			base := path.Base(strings.ToLower(itemPath))
+			if strings.HasPrefix(base, "item") && strings.HasSuffix(base, ".xml") {
+				numStr := base[len("item") : len(base)-len(".xml")]
+				cand := path.Dir(itemPath) + "/itemProps" + numStr + ".xml"
+				if f, fok := p.files[normalizeOPCPartName(cand)]; fok {
+					propsPath = cleanOPCPartPath(f.Name)
+				}
+			}
+		}
+		if propsPath != "" {
+			if pdata, perr := p.readPart(propsPath); perr == nil {
+				part.ItemPropsPath = propsPath
+				part.PropsXML = pdata
+				part.ItemID, part.SchemaURIs = parseCustomXMLProps(pdata)
+			}
+		}
+		out = append(out, part)
+	}
+	return out, nil
+}
+
+// digitalSignatures 扫描OPC包内全部XML-DSig数字签名部件并执行完整密码学与摘要校验
+// 返回: []DigitalSignatureInfo 数字签名信息与验签结果列表, error 读取错误
+func (p *opcPackage) digitalSignatures() ([]DigitalSignatureInfo, error) {
+	sigSet := make(map[string]string)
+	addSig := func(sigPath string) {
+		norm := normalizeOPCPartName(sigPath)
+		if norm == "" || !p.hasPart(norm) {
+			return
+		}
+		if _, exists := sigSet[norm]; !exists {
+			if f, ok := p.files[norm]; ok {
+				sigSet[norm] = cleanOPCPartPath(f.Name)
+			} else {
+				sigSet[norm] = cleanOPCPartPath(sigPath)
+			}
+		}
+	}
+	if originRel, ok := p.firstRelByType("", relTypeDigSigOrigin); ok && !strings.EqualFold(originRel.TargetMode, "External") {
+		originPath := p.resolveTarget("", originRel.Target)
+		if sigRels, err := p.relsByType(originPath, relTypeDigSigSignature); err == nil {
+			for _, sr := range sigRels {
+				if !strings.EqualFold(sr.TargetMode, "External") {
+					addSig(p.resolveTarget(originPath, sr.Target))
+				}
+			}
+		}
+	}
+	if p.hasPart("_xmlsignatures/origin.sigs") {
+		if sigRels, err := p.relsByType("_xmlsignatures/origin.sigs", relTypeDigSigSignature); err == nil {
+			for _, sr := range sigRels {
+				if !strings.EqualFold(sr.TargetMode, "External") {
+					addSig(p.resolveTarget("_xmlsignatures/origin.sigs", sr.Target))
+				}
+			}
+		}
+	}
+	for norm, f := range p.files {
+		if strings.HasPrefix(norm, "_xmlsignatures/") && strings.HasSuffix(norm, ".xml") && !strings.HasSuffix(norm, ".rels") {
+			addSig(f.Name)
+		}
+	}
+	if len(sigSet) == 0 {
+		return nil, nil
+	}
+	sigPaths := make([]string, 0, len(sigSet))
+	for _, sp := range sigSet {
+		sigPaths = append(sigPaths, sp)
+	}
+	sort.Strings(sigPaths)
+	out := make([]DigitalSignatureInfo, 0, len(sigPaths))
+	for _, sp := range sigPaths {
+		info := p.verifyDigitalSignaturePart(sp)
+		out = append(out, info)
+	}
+	return out, nil
+}
+
+// verifyDigitalSignaturePart 解析单个XML-DSig签名部件并验证SignedInfo签名及全部受覆盖部件摘要
+// 入参: partPath 签名XML部件路径
+// 返回: DigitalSignatureInfo 单个数字签名的元数据与验签结果
+func (p *opcPackage) verifyDigitalSignaturePart(partPath string) DigitalSignatureInfo {
+	info := DigitalSignatureInfo{PartPath: partPath}
+	data, err := p.readPart(partPath)
+	if err != nil {
+		info.Error = err.Error()
+		return info
+	}
+	rootNode, err := parseC14NTree(data)
+	if err != nil {
+		info.Error = fmt.Sprintf("parse signature xml: %v", err)
+		return info
+	}
+	if rootNode.local != "Signature" {
+		info.Error = fmt.Sprintf("unexpected signature root element %q", rootNode.local)
+		return info
+	}
+	var c14nAlg string
+	var c14nIncPrefixes []string
+	var sigAlg string
+	var sigValB64 string
+	var certB64List []string
+	var signedInfoRefs []xmlDSigReference
+	var manifestBlocks []xmlDSigManifestBlock
+	var elemIDStack []string
+	signedInfoCount := 0
+	sigValueCount := 0
+	inSignedInfo := false
+	inKeyInfo := false
+	inSigTime := false
+	activeManifestIdx := -1
+	activeManifestDepth := 0
+	elemDepth := 0
+	readNodeID := func(sc *xmlScanner) string {
+		if v := sc.attrValue("Id"); v != "" {
+			return v
+		}
+		if v := sc.attrValue("ID"); v != "" {
+			return v
+		}
+		return sc.attrValue("id")
+	}
+	sc := newXMLScanner(data)
+	for sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			curDepth := elemDepth + 1
+			if curDepth > 1 && sc.isLocal("Signature") {
+				if sc.kind == xmlStart {
+					sc.skipElement()
+				}
+				continue
+			}
+			curID := readNodeID(sc)
+			switch {
+			case curDepth == 2 && sc.isLocal("SignedInfo"):
+				signedInfoCount++
+				if signedInfoCount == 1 && sc.kind == xmlStart {
+					inSignedInfo = true
+				}
+			case curDepth == 2 && sc.isLocal("SignatureValue"):
+				sigValueCount++
+				if sigValueCount == 1 && sc.kind == xmlStart {
+					sigValB64 = strings.TrimSpace(sc.readElementText())
+					continue
+				}
+				if sc.kind == xmlStart {
+					sc.skipElement()
+					continue
+				}
+			case curDepth == 2 && sc.isLocal("KeyInfo"):
+				if sc.kind == xmlStart {
+					inKeyInfo = true
+				}
+			case inSignedInfo && curDepth == 3 && sc.isLocal("CanonicalizationMethod"):
+				c14nAlg = sc.attrValue("Algorithm")
+				if sc.kind == xmlStart {
+					cmDepth := 1
+					for cmDepth > 0 && sc.next() {
+						switch sc.kind {
+						case xmlStart, xmlSelfClose:
+							if sc.isLocal("InclusiveNamespaces") {
+								if pl := sc.attrValue("PrefixList"); pl != "" {
+									c14nIncPrefixes = strings.Fields(pl)
+								}
+							}
+							if sc.kind == xmlStart {
+								cmDepth++
+							}
+						case xmlEnd:
+							cmDepth--
+						}
+					}
+					continue
+				}
+			case inSignedInfo && curDepth == 3 && sc.isLocal("SignatureMethod"):
+				sigAlg = sc.attrValue("Algorithm")
+				if sc.kind == xmlStart {
+					sc.skipElement()
+					continue
+				}
+			case inSignedInfo && curDepth == 3 && sc.isLocal("Reference"):
+				signedInfoRefs = append(signedInfoRefs, parseXMLDSigReference(sc))
+				continue
+			case inKeyInfo && sc.isLocal("X509Certificate"):
+				if sc.kind == xmlStart {
+					if rawCert := strings.TrimSpace(sc.readElementText()); rawCert != "" {
+						certB64List = append(certB64List, rawCert)
+					}
+					continue
+				}
+			case !inSignedInfo && !inKeyInfo && curDepth >= 2 && sc.isLocal("Manifest"):
+				if sc.kind == xmlStart && activeManifestIdx < 0 {
+					var ancIDs []string
+					for _, aid := range elemIDStack {
+						if aid != "" {
+							ancIDs = append(ancIDs, aid)
+						}
+					}
+					manifestBlocks = append(manifestBlocks, xmlDSigManifestBlock{id: curID, ancestorIDs: ancIDs})
+					activeManifestIdx = len(manifestBlocks) - 1
+					activeManifestDepth = curDepth
+				}
+			case activeManifestIdx >= 0 && curDepth == activeManifestDepth+1 && sc.isLocal("Reference"):
+				manifestBlocks[activeManifestIdx].refs = append(manifestBlocks[activeManifestIdx].refs, parseXMLDSigReference(sc))
+				continue
+			case !inSignedInfo && !inKeyInfo && sc.isLocal("SignatureTime"):
+				if sc.kind == xmlStart {
+					inSigTime = true
+				}
+			case inSigTime && sc.isLocal("Value"):
+				if sc.kind == xmlStart {
+					if val := strings.TrimSpace(sc.readElementText()); val != "" && info.SignedAt == "" {
+						info.SignedAt = val
+					}
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				elemDepth++
+				elemIDStack = append(elemIDStack, curID)
+			}
+		case xmlEnd:
+			if elemDepth == 2 {
+				if sc.isLocal("SignedInfo") {
+					inSignedInfo = false
+				} else if sc.isLocal("KeyInfo") {
+					inKeyInfo = false
+				}
+			}
+			if activeManifestIdx >= 0 && elemDepth == activeManifestDepth && sc.isLocal("Manifest") {
+				activeManifestIdx = -1
+				activeManifestDepth = 0
+			}
+			if inSigTime && sc.isLocal("SignatureTime") {
+				inSigTime = false
+			}
+			if elemDepth > 0 {
+				elemDepth--
+			}
+			if len(elemIDStack) > 0 {
+				elemIDStack = elemIDStack[:len(elemIDStack)-1]
+			}
+		}
+	}
+	if _, _, _, sigName, ok := xmlDSigSignatureAlgorithm(sigAlg); ok {
+		info.SignatureAlgorithm = sigName
+	} else {
+		info.SignatureAlgorithm = sigAlg
+	}
+	coveredIDs := make(map[string]bool, len(signedInfoRefs))
+	coversWholeDoc := false
+	for _, ref := range signedInfoRefs {
+		u := strings.TrimSpace(ref.uri)
+		if u == "" {
+			coversWholeDoc = true
+		} else if strings.HasPrefix(u, "#") {
+			if tid := strings.TrimPrefix(u, "#"); tid != "" {
+				coveredIDs[tid] = true
+			}
+		}
+	}
+	var activeManifestRefs []xmlDSigReference
+	for _, mb := range manifestBlocks {
+		covered := coversWholeDoc || (mb.id != "" && coveredIDs[mb.id])
+		if !covered {
+			for _, aid := range mb.ancestorIDs {
+				if coveredIDs[aid] {
+					covered = true
+					break
+				}
+			}
+		}
+		if covered {
+			activeManifestRefs = append(activeManifestRefs, mb.refs...)
+		}
+	}
+	allRefs := make([]xmlDSigReference, 0, len(signedInfoRefs)+len(activeManifestRefs))
+	allRefs = append(allRefs, signedInfoRefs...)
+	allRefs = append(allRefs, activeManifestRefs...)
+	signedPartSet := make(map[string]bool)
+	for _, ref := range allRefs {
+		if info.DigestAlgorithm == "" && ref.digestMethod != "" {
+			if _, _, dName, ok := xmlDSigHashAlgorithm(ref.digestMethod); ok {
+				info.DigestAlgorithm = dName
+			} else {
+				info.DigestAlgorithm = ref.digestMethod
+			}
+		}
+		if pp := extractOPCSignedPartPath(ref.uri); pp != "" {
+			signedPartSet[pp] = true
+		}
+	}
+	if len(signedPartSet) > 0 {
+		info.SignedParts = make([]string, 0, len(signedPartSet))
+		for pp := range signedPartSet {
+			info.SignedParts = append(info.SignedParts, pp)
+		}
+		sort.Strings(info.SignedParts)
+	}
+	var certs []*x509.Certificate
+	for _, cb64 := range certB64List {
+		der, derr := decodeBase64Flexible(cb64)
+		if derr != nil {
+			continue
+		}
+		if cert, cerr := x509.ParseCertificate(der); cerr == nil {
+			certs = append(certs, cert)
+		}
+	}
+	var leafCert *x509.Certificate
+	for _, c := range certs {
+		if !c.IsCA {
+			leafCert = c
+			break
+		}
+	}
+	if leafCert == nil && len(certs) > 0 {
+		leafCert = certs[0]
+	}
+	if leafCert != nil {
+		info.Subject = leafCert.Subject.String()
+		info.Signer = leafCert.Subject.CommonName
+		if info.Signer == "" {
+			info.Signer = info.Subject
+		}
+		info.Issuer = leafCert.Issuer.String()
+		if leafCert.SerialNumber != nil {
+			info.SerialNumber = strings.ToUpper(leafCert.SerialNumber.Text(16))
+		}
+		info.NotBefore = leafCert.NotBefore.UTC().Format(time.RFC3339)
+		info.NotAfter = leafCert.NotAfter.UTC().Format(time.RFC3339)
+	}
+	if signedInfoCount != 1 {
+		if signedInfoCount == 0 {
+			info.Error = "missing SignedInfo element"
+		} else {
+			info.Error = "multiple SignedInfo elements"
+		}
+		return info
+	}
+	if sigValueCount != 1 || sigValB64 == "" {
+		if sigValueCount > 1 {
+			info.Error = "multiple SignatureValue elements"
+		} else {
+			info.Error = "missing SignatureValue"
+		}
+		return info
+	}
+	if leafCert == nil {
+		info.Error = "missing valid X.509 certificate"
+		return info
+	}
+	siExclusive, siWithComments, c14nOK := xmlDSigC14NAlgorithm(c14nAlg)
+	if !c14nOK {
+		info.Error = fmt.Sprintf("unsupported canonicalization algorithm %q", c14nAlg)
+		return info
+	}
+	sigBytes, err := decodeBase64Flexible(sigValB64)
+	if err != nil {
+		info.Error = fmt.Sprintf("invalid SignatureValue base64: %v", err)
+		return info
+	}
+	siNode, siInherited := findC14NDirectChildByLocal(rootNode, "SignedInfo")
+	if siNode == nil {
+		info.Error = "missing SignedInfo element"
+		return info
+	}
+	siC14N := canonicalizeC14NNodeWithOptions(siNode, siInherited, siExclusive, siWithComments, c14nIncPrefixes)
+	sigErr := verifyXMLDSigSignatureBytes(leafCert, sigAlg, siC14N, sigBytes)
+	if sigErr != nil && len(certs) > 1 {
+		for _, cand := range certs {
+			if cand == leafCert {
+				continue
+			}
+			if verr := verifyXMLDSigSignatureBytes(cand, sigAlg, siC14N, sigBytes); verr == nil {
+				leafCert = cand
+				sigErr = nil
+				info.Subject = cand.Subject.String()
+				info.Signer = cand.Subject.CommonName
+				if info.Signer == "" {
+					info.Signer = info.Subject
+				}
+				info.Issuer = cand.Issuer.String()
+				if cand.SerialNumber != nil {
+					info.SerialNumber = strings.ToUpper(cand.SerialNumber.Text(16))
+				}
+				info.NotBefore = cand.NotBefore.UTC().Format(time.RFC3339)
+				info.NotAfter = cand.NotAfter.UTC().Format(time.RFC3339)
+				break
+			}
+		}
+	}
+	if sigErr != nil {
+		info.Error = fmt.Sprintf("signature verification failed: %v", sigErr)
+		return info
+	}
+	if len(signedInfoRefs) == 0 {
+		info.Error = "SignedInfo contains no references"
+		return info
+	}
+	verifyRef := func(ref xmlDSigReference) error {
+		_, hashNew, _, ok := xmlDSigHashAlgorithm(ref.digestMethod)
+		if !ok {
+			return fmt.Errorf("unsupported digest algorithm %q", ref.digestMethod)
+		}
+		wantDigest, derr := decodeBase64Flexible(ref.digestValue)
+		if derr != nil || len(wantDigest) == 0 {
+			return fmt.Errorf("invalid digest value for %q", ref.uri)
+		}
+		var curNode *c14nNode
+		var curInherited map[string]string
+		var payload []byte
+		var skipSigTarget *c14nNode
+		uri := strings.TrimSpace(ref.uri)
+		switch {
+		case uri == "":
+			curNode = rootNode
+			skipSigTarget = rootNode
+		case strings.HasPrefix(uri, "#"):
+			targetID := strings.TrimPrefix(uri, "#")
+			targetNode, targetInherited := findC14NNodeByID(rootNode, nil, targetID)
+			if targetNode == nil {
+				return fmt.Errorf("missing referenced xml object %q", ref.uri)
+			}
+			curNode = targetNode
+			curInherited = targetInherited
+			skipSigTarget = rootNode
+		default:
+			pp := extractOPCSignedPartPath(uri)
+			if pp == "" {
+				return fmt.Errorf("empty reference uri")
+			}
+			raw, rerr := p.readPart(pp)
+			if rerr != nil {
+				return fmt.Errorf("missing signed part %q", pp)
+			}
+			payload = raw
+		}
+		for _, tr := range ref.transforms {
+			alg := strings.TrimSpace(tr.algorithm)
+			if strings.EqualFold(alg, opcRelTransformURI) {
+				if curNode != nil {
+					payload = canonicalizeC14NNodeWithOptions(curNode, curInherited, false, false, nil)
+					curNode = nil
+					curInherited = nil
+				}
+				payload = applyOPCRelationshipTransform(payload, tr.sourceIDs, tr.sourceTypes)
+				continue
+			}
+			if strings.EqualFold(alg, xmlEnvelopedSigURI) {
+				if curNode == nil {
+					parsed, perr := parseC14NTree(payload)
+					if perr != nil {
+						return fmt.Errorf("parse enveloped signature xml %q: %v", ref.uri, perr)
+					}
+					curNode = parsed
+					curInherited = nil
+				}
+				curNode = cloneC14NNodeSkippingSignature(curNode, skipSigTarget)
+				if curNode == nil {
+					payload = nil
+					curInherited = nil
+				}
+				continue
+			}
+			if exc, wc, cOK := xmlDSigC14NAlgorithm(alg); cOK {
+				if curNode == nil {
+					parsed, perr := parseC14NTree(payload)
+					if perr != nil {
+						return fmt.Errorf("canonicalize part %q: %v", ref.uri, perr)
+					}
+					curNode = parsed
+					curInherited = nil
+				}
+				payload = canonicalizeC14NNodeWithOptions(curNode, curInherited, exc, wc, tr.inclusivePrefixes)
+				curNode = nil
+				curInherited = nil
+				continue
+			}
+			return fmt.Errorf("unsupported transform algorithm %q", tr.algorithm)
+		}
+		if curNode != nil {
+			payload = canonicalizeC14NNodeWithOptions(curNode, curInherited, false, false, nil)
+		}
+		h := hashNew()
+		h.Write(payload)
+		gotDigest := h.Sum(nil)
+		if subtle.ConstantTimeCompare(gotDigest, wantDigest) != 1 {
+			return fmt.Errorf("digest mismatch for %q", ref.uri)
+		}
+		return nil
+	}
+	for _, ref := range signedInfoRefs {
+		if verr := verifyRef(ref); verr != nil {
+			info.Error = verr.Error()
+			return info
+		}
+	}
+	for _, ref := range activeManifestRefs {
+		if verr := verifyRef(ref); verr != nil {
+			info.Error = verr.Error()
+			return info
+		}
+	}
+	info.Valid = true
+	return info
 }
 
 // addPart 向OPC写出器添加或更新部件数据与内容类型
@@ -1947,7 +3829,7 @@ func (w *opcWriter) setCompressionLevel(level int) {
 	w.compressionLevel = level
 }
 
-// applyExtra 应用通过WriteOption挂载的压缩级别、自定义内容类型、额外部件与自定义关系
+// applyExtra 应用通过WriteOption挂载的压缩级别、自定义内容类型、额外部件、自定义XML与自定义关系
 // 入参: cfg 内部写出配置
 func (w *opcWriter) applyExtra(cfg writeConfig) {
 	if cfg.hasCompressionLevel {
@@ -1971,6 +3853,29 @@ func (w *opcWriter) applyExtra(cfg writeConfig) {
 		} else {
 			cleaned := cleanOPCPartPath(er.sourcePart)
 			w.partRels[cleaned] = upsertOPCRel(w.partRels[cleaned], rel)
+		}
+	}
+	if len(cfg.customXMLParts) > 0 {
+		mainPart := findMainDocumentPartFromRootRels(w.rootRels)
+		for _, cp := range cfg.customXMLParts {
+			itemPath, propsPath := allocCustomXMLPaths(cp, w.hasPart)
+			w.addPart(itemPath, ctXML, cp.Data)
+			propsData := cp.PropsXML
+			if len(propsData) == 0 {
+				propsData = buildCustomXMLProps(cp.ItemID, cp.SchemaURIs)
+			}
+			w.addPart(propsPath, ctCustomXMLProps, propsData)
+			propsRelTarget := opcRelRelativePath(itemPath, propsPath)
+			propsRID := nextAvailableRelID(w.partRels[itemPath])
+			w.addPartRel(itemPath, propsRID, relTypeCustomXMLProps, propsRelTarget)
+			if mainPart != "" {
+				itemRelTarget := opcRelRelativePath(mainPart, itemPath)
+				mainRID := nextAvailableRelID(w.partRels[mainPart])
+				w.addPartRel(mainPart, mainRID, relTypeCustomXML, itemRelTarget)
+			} else {
+				rootRID := nextAvailableRelID(w.rootRels)
+				w.addRootRel(rootRID, relTypeCustomXML, itemPath)
+			}
 		}
 	}
 }
@@ -2161,11 +4066,11 @@ func (w *opcWriter) writeTo(out io.Writer) error {
 				rootRels = append(rootRels, opcRel{ID: nextRID(), Type: relTypeCoreProps, Target: "docProps/core.xml"})
 			}
 		}
-		if w.props.Application != "" && !partExists["docprops/app.xml"] {
+		if w.props.hasAppProps() && !partExists["docprops/app.xml"] {
 			parts = append(parts, opcWriterPart{
 				name:        "docProps/app.xml",
 				contentType: ctExtProps,
-				data:        buildAppPropsXML(w.props.Application),
+				data:        buildAppPropsXML(w.props),
 			})
 			partExists["docprops/app.xml"] = true
 			if !hasAppRel {
@@ -2326,12 +4231,24 @@ func (s *xmlScanner) next() bool {
 			return true
 		}
 		if s.pos+3 < n && data[s.pos+1] == '!' && data[s.pos+2] == '-' && data[s.pos+3] == '-' {
+			start := s.pos
 			end := bytes.Index(data[s.pos+4:], []byte("-->"))
 			if end < 0 {
 				s.pos = n
 				break
 			}
+			commentBody := data[s.pos+4 : s.pos+4+end]
 			s.pos += 4 + end + 3
+			if s.emitComments {
+				s.tagStart = start
+				s.kind = xmlComment
+				s.rawName = nil
+				s.local = nil
+				s.text = commentBody
+				s.attrs = s.attrScratch[:0]
+				s.inCDATA = false
+				return true
+			}
 			continue
 		}
 		if s.pos+8 < n && data[s.pos+1] == '!' && bytes.HasPrefix(data[s.pos+2:], []byte("[CDATA[")) {

@@ -18,6 +18,7 @@ package ooxgo
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"errors"
 	"fmt"
 	"io"
@@ -64,15 +65,15 @@ const (
 // 顶层导出哨兵错误
 var (
 	// ErrOutOfRange 表示请求的页码、工作表或元素索引超出有效范围
-	ErrOutOfRange = errors.New("ooxgo: index out of range")
+	ErrOutOfRange = errors.New("index out of range")
 	// ErrNotFound 表示请求的目标对象不存在
-	ErrNotFound = errors.New("ooxgo: not found")
+	ErrNotFound = errors.New("not found")
 	// ErrPartNotFound 表示指定的OPC容器部件不存在
-	ErrPartNotFound = errors.New("ooxgo: opc part not found")
+	ErrPartNotFound = errors.New("opc part not found")
 	// ErrInvalidReference 表示单元格、区域或关系引用格式非法
-	ErrInvalidReference = errors.New("ooxgo: invalid reference")
+	ErrInvalidReference = errors.New("invalid reference")
 	// ErrNilArgument 表示传入的必要参数为nil
-	ErrNilArgument = errors.New("ooxgo: nil argument")
+	ErrNilArgument = errors.New("nil argument")
 )
 
 // openReaderSpillLimit 定义OpenReader内存缓冲自动切换至临时文件的字节阈值
@@ -142,11 +143,13 @@ type extraOPCContentType struct {
 
 // readerConfig 保存打开OOXML阅读器时的内部配置项
 type readerConfig struct {
-	password      []byte
-	fontOpts      FontOptions
-	warning       WarningFunc
-	strict        bool
-	skipIntegrity bool
+	password         []byte
+	fontOpts         FontOptions
+	warning          WarningFunc
+	strict           bool
+	skipIntegrity    bool
+	skipHiddenSlides bool
+	decryptionKey    crypto.Decrypter
 }
 
 // writeConfig 保存写出OOXML文档时的内部配置项
@@ -158,6 +161,7 @@ type writeConfig struct {
 	extraParts          []OPCPart
 	extraRels           []extraOPCRel
 	extraContentTypes   []extraOPCContentType
+	customXMLParts      []CustomXMLPart
 	preserveOriginalSet bool
 	preserveOriginal    bool
 	hasCompressionLevel bool
@@ -237,6 +241,24 @@ func WithSkipIntegrityCheck(skip bool) ReaderOption {
 	}
 }
 
+// WithSkipHiddenSlides 配置打开演示文稿时是否跳过隐藏幻灯片
+// 入参: skip 是否跳过隐藏幻灯片
+// 返回: ReaderOption 阅读器配置项
+func WithSkipHiddenSlides(skip bool) ReaderOption {
+	return func(c *readerConfig) {
+		c.skipHiddenSlides = skip
+	}
+}
+
+// WithDecryptionKey 配置打开X.509证书加密文档时使用的私钥解密器
+// 入参: key 实现crypto.Decrypter的私钥解密器
+// 返回: ReaderOption 阅读器配置项
+func WithDecryptionKey(key crypto.Decrypter) ReaderOption {
+	return func(c *readerConfig) {
+		c.decryptionKey = key
+	}
+}
+
 // WithEncryption 配置写出OOXML文档时启用的MS-OFFCRYPTO加密参数
 // 入参: opts 加密写出参数配置
 // 返回: WriteOption 写出配置项
@@ -300,6 +322,28 @@ func WithExtraContentType(ext, contentType string) WriteOption {
 			ext:         ext,
 			contentType: contentType,
 		})
+	}
+}
+
+// WithCustomXML 配置写出OOXML文档时嵌入的自定义XML数据部件及其属性元数据
+// 入参: part 自定义XML部件定义
+// 返回: WriteOption 写出配置项
+func WithCustomXML(part CustomXMLPart) WriteOption {
+	var uris []string
+	if len(part.SchemaURIs) > 0 {
+		uris = make([]string, len(part.SchemaURIs))
+		copy(uris, part.SchemaURIs)
+	}
+	cp := CustomXMLPart{
+		Path:          part.Path,
+		ItemPropsPath: part.ItemPropsPath,
+		ItemID:        part.ItemID,
+		SchemaURIs:    uris,
+		Data:          bytes.Clone(part.Data),
+		PropsXML:      bytes.Clone(part.PropsXML),
+	}
+	return func(c *writeConfig) {
+		c.customXMLParts = append(c.customXMLParts, cp)
 	}
 }
 
@@ -418,7 +462,7 @@ func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReaderO
 	encrypted := false
 	var encInfo *EncryptionInfo
 	if enc {
-		decRA, plainSize, info, derr := decryptOOXMLWithContext(ctx, r, size, cfg.password, cfg.skipIntegrity)
+		decRA, plainSize, info, derr := decryptOOXMLWithKeyContext(ctx, r, size, cfg.password, cfg.decryptionKey, cfg.skipIntegrity)
 		if derr != nil {
 			return nil, derr
 		}
@@ -435,6 +479,12 @@ func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReaderO
 		return nil, fmt.Errorf("%w: %v", ErrUnsupportedFormat, err)
 	}
 	pkg.warning = cfg.warning
+	pkg.strict = cfg.strict
+	if cfg.strict {
+		if err := pkg.validateStrict(); err != nil {
+			return nil, err
+		}
+	}
 	format := pkg.detectFormat()
 	if format == "" {
 		return nil, ErrUnsupportedFormat
@@ -748,6 +798,24 @@ func (r *Reader) PartRelationships(part string) ([]OPCRelationship, error) {
 		}
 	}
 	return out, nil
+}
+
+// CustomXMLParts 返回OPC容器内嵌入的全部自定义XML部件及其属性元数据
+// 返回: []CustomXMLPart 自定义XML部件列表, error 读取或关闭错误
+func (r *Reader) CustomXMLParts() ([]CustomXMLPart, error) {
+	if r.isClosed() {
+		return nil, os.ErrClosed
+	}
+	return r.pkg.customXMLParts()
+}
+
+// DigitalSignatures 解析并验证OPC容器内的全部XML-DSig数字签名与部件摘要
+// 返回: []DigitalSignatureInfo 数字签名信息与验签结果列表, error 读取或关闭错误
+func (r *Reader) DigitalSignatures() ([]DigitalSignatureInfo, error) {
+	if r.isClosed() {
+		return nil, os.ErrClosed
+	}
+	return r.pkg.digitalSignatures()
 }
 
 // PageCount 返回文档逻辑总页数

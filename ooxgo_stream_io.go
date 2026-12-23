@@ -1226,11 +1226,11 @@ func (w *opcStreamWriter) CreatePart(partPath, contentType string) (io.Writer, e
 	}
 	cleaned := cleanOPCPartPath(partPath)
 	if cleaned == "" {
-		return nil, fmt.Errorf("ooxgo: empty opc part path")
+		return nil, fmt.Errorf("empty opc part path")
 	}
 	key := strings.ToLower(cleaned)
 	if w.written[key] {
-		return nil, fmt.Errorf("ooxgo: duplicate opc part %q", cleaned)
+		return nil, fmt.Errorf("duplicate opc part %q", cleaned)
 	}
 	w.partGen++
 	var ew io.Writer
@@ -1334,7 +1334,7 @@ func (w *opcStreamWriter) SetProperties(props DocProperties) {
 	w.hasProps = true
 }
 
-// ApplyExtra 应用通过WriteOption挂载的压缩级别、自定义内容类型、额外部件与自定义关系
+// ApplyExtra 应用通过WriteOption挂载的压缩级别、自定义内容类型、额外部件、自定义XML与自定义关系
 // 入参: cfg 内部写出配置
 // 返回: error 应用或写入错误
 func (w *opcStreamWriter) ApplyExtra(cfg writeConfig) error {
@@ -1368,6 +1368,36 @@ func (w *opcStreamWriter) ApplyExtra(cfg writeConfig) error {
 		} else {
 			cleaned := cleanOPCPartPath(er.sourcePart)
 			w.partRels[cleaned] = upsertOPCRel(w.partRels[cleaned], rel)
+		}
+	}
+	if len(cfg.customXMLParts) > 0 {
+		mainPart := findMainDocumentPartFromRootRels(w.rootRels)
+		hasWritten := func(norm string) bool {
+			return w.written[normalizeOPCPartName(norm)]
+		}
+		for _, cp := range cfg.customXMLParts {
+			itemPath, propsPath := allocCustomXMLPaths(cp, hasWritten)
+			if err := w.AddPart(itemPath, ctXML, cp.Data); err != nil {
+				return err
+			}
+			propsData := cp.PropsXML
+			if len(propsData) == 0 {
+				propsData = buildCustomXMLProps(cp.ItemID, cp.SchemaURIs)
+			}
+			if err := w.AddPart(propsPath, ctCustomXMLProps, propsData); err != nil {
+				return err
+			}
+			propsRelTarget := opcRelRelativePath(itemPath, propsPath)
+			propsRID := nextAvailableRelID(w.partRels[itemPath])
+			w.AddPartRel(itemPath, propsRID, relTypeCustomXMLProps, propsRelTarget, "")
+			if mainPart != "" {
+				itemRelTarget := opcRelRelativePath(mainPart, itemPath)
+				mainRID := nextAvailableRelID(w.partRels[mainPart])
+				w.AddPartRel(mainPart, mainRID, relTypeCustomXML, itemRelTarget, "")
+			} else {
+				rootRID := nextAvailableRelID(w.rootRels)
+				w.AddRootRel(rootRID, relTypeCustomXML, itemPath)
+			}
 		}
 	}
 	return nil
@@ -1419,8 +1449,8 @@ func (w *opcStreamWriter) Close() error {
 				w.rootRels = append(w.rootRels, opcRel{ID: nextRID(), Type: relTypeCoreProps, Target: "docProps/core.xml"})
 			}
 		}
-		if w.props.Application != "" && !w.written["docprops/app.xml"] {
-			if err := w.AddPart("docProps/app.xml", ctExtProps, buildAppPropsXML(w.props.Application)); err != nil {
+		if w.props.hasAppProps() && !w.written["docprops/app.xml"] {
+			if err := w.AddPart("docProps/app.xml", ctExtProps, buildAppPropsXML(w.props)); err != nil {
 				w.closed = true
 				_ = w.zw.Close()
 				return err

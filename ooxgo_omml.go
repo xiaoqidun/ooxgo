@@ -15,9 +15,15 @@
 package ooxgo
 
 import (
+	"bytes"
+	"encoding/xml"
+	"fmt"
+	"io"
 	"math"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/xiaoqidun/gfxgo"
 )
@@ -53,6 +59,8 @@ const (
 
 // OMML数学排版默认字体与几何比例常量
 const (
+	ommlNSMath          = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+	ommlNSWord          = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 	ommlDefaultFont     = "Cambria Math"
 	ommlDefaultSizePt   = 12.0
 	ommlMinScriptSizePt = 4.5
@@ -60,6 +68,7 @@ const (
 	ommlAxisRatio       = 0.28
 	ommlRuleThickRatio  = 0.055
 	ommlMinRuleThickPt  = 0.55
+	ommlMaxParseDepth   = 512
 )
 
 // ommlDoubleStruckExceptions 映射黑板粗体位于BMP字母符号区的特例码点
@@ -77,6 +86,77 @@ var ommlScriptExceptions = map[rune]rune{
 // ommlFrakturExceptions 映射数学哥特体位于BMP字母符号区的特例码点
 var ommlFrakturExceptions = map[rune]rune{
 	'C': '\u212D', 'H': '\u210C', 'I': '\u2111', 'R': '\u211C', 'Z': '\u2128',
+}
+
+// ommlTextSymbols 映射常见数学希腊字母与运算关系符号宏名到Unicode字符
+var ommlTextSymbols = map[string]string{
+	"alpha": "\u03B1", "beta": "\u03B2", "gamma": "\u03B3", "delta": "\u03B4",
+	"epsilon": "\u03B5", "varepsilon": "\u03B5", "zeta": "\u03B6", "eta": "\u03B7",
+	"theta": "\u03B8", "vartheta": "\u03D1", "iota": "\u03B9", "kappa": "\u03BA",
+	"lambda": "\u03BB", "mu": "\u03BC", "nu": "\u03BD", "xi": "\u03BE",
+	"omicron": "\u03BF", "pi": "\u03C0", "varpi": "\u03D6", "rho": "\u03C1",
+	"sigma": "\u03C3", "varsigma": "\u03C2", "tau": "\u03C4", "upsilon": "\u03C5",
+	"phi": "\u03C6", "varphi": "\u03C6", "chi": "\u03C7", "psi": "\u03C8", "omega": "\u03C9",
+	"Alpha": "\u0391", "Beta": "\u0392", "Gamma": "\u0393", "Delta": "\u0394",
+	"Epsilon": "\u0395", "Zeta": "\u0396", "Eta": "\u0397", "Theta": "\u0398",
+	"Iota": "\u0399", "Kappa": "\u039A", "Lambda": "\u039B", "Mu": "\u039C",
+	"Nu": "\u039D", "Xi": "\u039E", "Omicron": "\u039F", "Pi": "\u03A0",
+	"Rho": "\u03A1", "Sigma": "\u03A3", "Tau": "\u03A4", "Upsilon": "\u03A5",
+	"Phi": "\u03A6", "Chi": "\u03A7", "Psi": "\u03A8", "Omega": "\u03A9",
+	"pm": "\u00B1", "mp": "\u2213", "times": "\u00D7", "cdot": "\u22C5", "div": "\u00F7",
+	"le": "\u2264", "leq": "\u2264", "ge": "\u2265", "geq": "\u2265",
+	"ne": "\u2260", "neq": "\u2260", "approx": "\u2248", "equiv": "\u2261",
+	"sim": "\u223C", "simeq": "\u2243", "cong": "\u2245", "propto": "\u221D",
+	"infty": "\u221E", "partial": "\u2202", "nabla": "\u2207",
+	"forall": "\u2200", "exists": "\u2203", "in": "\u2208", "notin": "\u2209", "ni": "\u220B",
+	"subset": "\u2282", "subseteq": "\u2286", "supset": "\u2283", "supseteq": "\u2287",
+	"cup": "\u222A", "cap": "\u2229", "emptyset": "\u2205", "varnothing": "\u2205",
+	"to": "\u2192", "rightarrow": "\u2192", "leftarrow": "\u2190", "leftrightarrow": "\u2194",
+	"Rightarrow": "\u21D2", "Leftarrow": "\u21D0", "Leftrightarrow": "\u21D4",
+	"implies": "\u21D2", "iff": "\u21D4", "mapsto": "\u21A6",
+	"ldots": "\u2026", "cdots": "\u22EF", "dots": "\u2026",
+	"deg": "\u00B0", "angle": "\u2220", "perp": "\u22A5", "parallel": "\u2225",
+	"therefore": "\u2234", "because": "\u2235", "hbar": "\u210F", "ell": "\u2113",
+	"oplus": "\u2295", "otimes": "\u2297", "circ": "\u2218", "bullet": "\u2219",
+	"land": "\u2227", "lor": "\u2228", "lnot": "\u00AC", "neg": "\u00AC",
+}
+
+// ommlKnownFuncs 定义数学文本解析器自动识别为直立函数名的集合
+var ommlKnownFuncs = map[string]bool{
+	"sin": true, "cos": true, "tan": true, "cot": true, "sec": true, "csc": true,
+	"arcsin": true, "arccos": true, "arctan": true,
+	"sinh": true, "cosh": true, "tanh": true, "coth": true,
+	"log": true, "ln": true, "lg": true, "exp": true,
+	"det": true, "gcd": true, "lcm": true, "max": true, "min": true,
+	"sup": true, "inf": true, "arg": true, "dim": true, "ker": true, "lim": true,
+}
+
+// ommlAccentMacros 映射顶标重音宏名到组合重音字符
+var ommlAccentMacros = map[string]string{
+	"hat": "\u0302", "bar": "\u0304", "vec": "\u20D7", "tilde": "\u0303",
+	"dot": "\u0307", "ddot": "\u0308", "acute": "\u0301", "grave": "\u0300",
+	"check": "\u030C", "breve": "\u0306",
+}
+
+// ommlNaryMacros 映射N元大型运算符宏名到标准数学运算符字符
+var ommlNaryMacros = map[string]string{
+	"sum": "\u2211", "prod": "\u220F", "coprod": "\u2210",
+	"int": "\u222B", "iint": "\u222C", "iiint": "\u222D", "oint": "\u222E",
+	"bigcup": "\u22C3", "bigcap": "\u22C2",
+}
+
+// MathFormula 表示可跨DOCX/XLSX/PPTX复用的公开OMML数学公式模型
+type MathFormula struct {
+	RawXML    []byte
+	node      *ommlNode
+	parsedRaw []byte
+}
+
+// ommlTextParser 表示线性与LaTeX风格数学文本递归下降解析器
+type ommlTextParser struct {
+	s     string
+	pos   int
+	depth int
 }
 
 // ommlNodeKind 定义OMML公式语法树节点类型
@@ -166,6 +246,542 @@ type ommlBoxLayout struct {
 	Elems []SceneElement
 }
 
+// ParseOMML 解析OMML XML字节(<m:oMath>或<m:oMathPara>)并返回公开MathFormula模型
+// 入参: data OMML公式XML原始字节
+// 返回: *MathFormula 解析出的公式模型, error 解析失败错误
+func ParseOMML(data []byte) (*MathFormula, error) {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, fmt.Errorf("%w: empty omml xml", ErrUnsupportedFormat)
+	}
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	for {
+		_, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrUnsupportedFormat, err)
+		}
+	}
+	n := parseOMMLBytes(data)
+	if n == nil {
+		return nil, fmt.Errorf("%w: missing oMath or oMathPara element", ErrUnsupportedFormat)
+	}
+	raw := bytes.Clone(data)
+	return &MathFormula{
+		RawXML:    raw,
+		node:      n,
+		parsedRaw: bytes.Clone(raw),
+	}, nil
+}
+
+// NewMathFormulaFromText 将线性或LaTeX风格数学表达式解析为标准OMML公式模型
+// 入参: expr 数学表达式文本（支持分数、上下标、根号、希腊字母、函数、定界符及求和积分）
+// 返回: *MathFormula 生成的数学公式模型
+func NewMathFormulaFromText(expr string) *MathFormula {
+	root := parseOMMLTextExpr(expr)
+	raw := marshalOMMLNode(root)
+	return &MathFormula{
+		RawXML:    raw,
+		node:      root,
+		parsedRaw: bytes.Clone(raw),
+	}
+}
+
+// marshalOMMLNode 将完整ommlNode语法树无损序列化为标准m:命名空间OMML XML字节
+// 入参: n OMML语法树根节点
+// 返回: []byte 序列化后的XML字节切片
+func marshalOMMLNode(n *ommlNode) []byte {
+	if n == nil {
+		return nil
+	}
+	includeWordNS := ommlNodeHasHostRunProps(n)
+	buf := make([]byte, 0, 256)
+	return appendOMMLNodeXML(buf, n, true, includeWordNS)
+}
+
+// renderMathFormulaToScene 将公开MathFormula排版渲染为统一场景元素序列供三格式绘图与文本框共享调用
+// 入参: mf 公开数学公式模型指针, fonts 字体目录, x 起始横坐标, baselineY 基线纵坐标, fontSize 基准字号(pt), color 默认颜色, maxWidth 最大可用宽度(0表示不限)
+// 返回: []SceneElement 排版生成的场景元素切片, float64 公式总宽度, float64 基线上升高度, float64 基线下降深度
+func renderMathFormulaToScene(mf *MathFormula, fonts *fontCatalog, x, baselineY, fontSize float64, color gfxgo.Color, maxWidth float64) ([]SceneElement, float64, float64, float64) {
+	if mf == nil {
+		return nil, 0, 0, 0
+	}
+	return renderOMMLToScene(mf.resolvedNode(), fonts, x, baselineY, fontSize, color, maxWidth)
+}
+
+// ommlNodeHasHostRunProps 递归检测OMML节点树是否包含需声明w:命名空间的宿主字体样式属性
+// 入参: n OMML语法树节点
+// 返回: bool 是否包含宿主Run属性
+func ommlNodeHasHostRunProps(n *ommlNode) bool {
+	if n == nil {
+		return false
+	}
+	if n.Kind == ommlKindRun {
+		rp := n.RunProps
+		if rp.FontFamily != "" || rp.HasSize || rp.HasColor || rp.HasBold || rp.HasItalic {
+			return true
+		}
+	}
+	for _, ch := range n.Children {
+		if ommlNodeHasHostRunProps(ch) {
+			return true
+		}
+	}
+	return ommlNodeHasHostRunProps(n.Num) ||
+		ommlNodeHasHostRunProps(n.Den) ||
+		ommlNodeHasHostRunProps(n.Deg) ||
+		ommlNodeHasHostRunProps(n.Base) ||
+		ommlNodeHasHostRunProps(n.Sub) ||
+		ommlNodeHasHostRunProps(n.Sup) ||
+		ommlNodeHasHostRunProps(n.Lim) ||
+		ommlNodeHasHostRunProps(n.FuncName)
+}
+
+// appendOMMLValTag 写出带m:val属性的自闭合OMML属性子标签
+// 入参: buf 目标XML字节缓冲, tag 标签名, val 属性值
+// 返回: []byte 追加完成后的XML字节缓冲
+func appendOMMLValTag(buf []byte, tag, val string) []byte {
+	buf = append(buf, '<')
+	buf = append(buf, tag...)
+	buf = append(buf, ` m:val="`...)
+	buf = appendXMLEscaped(buf, val)
+	return append(buf, `"/>`...)
+}
+
+// appendOMMLBoolTag 写出带0/1布尔m:val属性的自闭合OMML属性子标签
+// 入参: buf 目标XML字节缓冲, tag 标签名, val 布尔值
+// 返回: []byte 追加完成后的XML字节缓冲
+func appendOMMLBoolTag(buf []byte, tag string, val bool) []byte {
+	if val {
+		return appendOMMLValTag(buf, tag, "1")
+	}
+	return appendOMMLValTag(buf, tag, "0")
+}
+
+// appendOMMLArgXML 写出OMML参数容器元素（如m:e、m:num、m:den、m:sub、m:sup等）
+// 入参: buf 目标XML字节缓冲, tag 参数容器标签名, arg 参数节点指针
+// 返回: []byte 追加完成后的XML字节缓冲
+func appendOMMLArgXML(buf []byte, tag string, arg *ommlNode) []byte {
+	buf = append(buf, '<')
+	buf = append(buf, tag...)
+	buf = append(buf, '>')
+	if arg != nil {
+		if arg.Kind == ommlKindArg {
+			for _, ch := range arg.Children {
+				buf = appendOMMLNodeXML(buf, ch, false, false)
+			}
+		} else {
+			buf = appendOMMLNodeXML(buf, arg, false, false)
+		}
+	}
+	buf = append(buf, "</"...)
+	buf = append(buf, tag...)
+	return append(buf, '>')
+}
+
+// appendOMMLRunPropsXML 写出<m:rPr>数学专用样式与可选<w:rPr>宿主文本样式
+// 入参: buf 目标XML字节缓冲, rp 数学Run样式属性
+// 返回: []byte 追加完成后的XML字节缓冲
+func appendOMMLRunPropsXML(buf []byte, rp ommlRunProps) []byte {
+	if rp.Nor || rp.Lit || rp.Scr != "" || rp.Sty != "" {
+		buf = append(buf, `<m:rPr>`...)
+		if rp.Nor {
+			buf = append(buf, `<m:nor/>`...)
+		}
+		if rp.Lit {
+			buf = append(buf, `<m:lit/>`...)
+		}
+		if rp.Scr != "" {
+			buf = appendOMMLValTag(buf, "m:scr", rp.Scr)
+		}
+		if rp.Sty != "" {
+			buf = appendOMMLValTag(buf, "m:sty", rp.Sty)
+		}
+		buf = append(buf, `</m:rPr>`...)
+	}
+	if rp.FontFamily != "" || rp.HasSize || rp.HasColor || rp.HasBold || rp.HasItalic {
+		buf = append(buf, `<w:rPr>`...)
+		if rp.FontFamily != "" {
+			buf = append(buf, `<w:rFonts w:ascii="`...)
+			buf = appendXMLEscaped(buf, rp.FontFamily)
+			buf = append(buf, `" w:hAnsi="`...)
+			buf = appendXMLEscaped(buf, rp.FontFamily)
+			buf = append(buf, `"/>`...)
+		}
+		if rp.HasBold {
+			if rp.Bold {
+				buf = append(buf, `<w:b/>`...)
+			} else {
+				buf = append(buf, `<w:b w:val="0"/>`...)
+			}
+		}
+		if rp.HasItalic {
+			if rp.Italic {
+				buf = append(buf, `<w:i/>`...)
+			} else {
+				buf = append(buf, `<w:i w:val="0"/>`...)
+			}
+		}
+		if rp.HasColor {
+			const hexDigits = "0123456789ABCDEF"
+			r := uint8(math.Round(clamp01(float64(rp.Color.R)) * 255))
+			g := uint8(math.Round(clamp01(float64(rp.Color.G)) * 255))
+			b := uint8(math.Round(clamp01(float64(rp.Color.B)) * 255))
+			var hx [6]byte
+			hx[0] = hexDigits[r>>4]
+			hx[1] = hexDigits[r&0xF]
+			hx[2] = hexDigits[g>>4]
+			hx[3] = hexDigits[g&0xF]
+			hx[4] = hexDigits[b>>4]
+			hx[5] = hexDigits[b&0xF]
+			buf = append(buf, `<w:color w:val="`...)
+			buf = append(buf, hx[:]...)
+			buf = append(buf, `"/>`...)
+		}
+		if rp.HasSize && rp.FontSize > 0 {
+			buf = append(buf, `<w:sz w:val="`...)
+			buf = strconv.AppendInt(buf, int64(math.Round(rp.FontSize*halfPtPerPt)), 10)
+			buf = append(buf, `"/>`...)
+		}
+		buf = append(buf, `</w:rPr>`...)
+	}
+	return buf
+}
+
+// appendOMMLNodeXML 递归序列化任意OMML语法树节点为标准XML字节
+// 入参: buf 目标XML字节缓冲, n 待序列化节点, isRoot 是否为根节点, includeWordNS 根节点是否附加w:命名空间声明
+// 返回: []byte 追加完成后的XML字节缓冲
+func appendOMMLNodeXML(buf []byte, n *ommlNode, isRoot, includeWordNS bool) []byte {
+	if n == nil {
+		return buf
+	}
+	appendRootNS := func(b []byte) []byte {
+		if !isRoot {
+			return b
+		}
+		b = append(b, ` xmlns:m="`+ommlNSMath+`"`...)
+		if includeWordNS {
+			b = append(b, ` xmlns:w="`+ommlNSWord+`"`...)
+		}
+		return b
+	}
+	switch n.Kind {
+	case ommlKindMathPara:
+		buf = append(buf, `<m:oMathPara`...)
+		buf = appendRootNS(buf)
+		buf = append(buf, '>')
+		if n.JC != "" {
+			buf = append(buf, `<m:oMathParaPr>`...)
+			buf = appendOMMLValTag(buf, "m:jc", n.JC)
+			buf = append(buf, `</m:oMathParaPr>`...)
+		}
+		for _, ch := range n.Children {
+			buf = appendOMMLNodeXML(buf, ch, false, false)
+		}
+		return append(buf, `</m:oMathPara>`...)
+	case ommlKindMath:
+		buf = append(buf, `<m:oMath`...)
+		buf = appendRootNS(buf)
+		buf = append(buf, '>')
+		for _, ch := range n.Children {
+			buf = appendOMMLNodeXML(buf, ch, false, false)
+		}
+		return append(buf, `</m:oMath>`...)
+	case ommlKindArg:
+		for _, ch := range n.Children {
+			buf = appendOMMLNodeXML(buf, ch, false, false)
+		}
+		return buf
+	case ommlKindRun:
+		buf = append(buf, `<m:r>`...)
+		buf = appendOMMLRunPropsXML(buf, n.RunProps)
+		if len(n.Text) > 0 && (n.Text[0] == ' ' || n.Text[len(n.Text)-1] == ' ' || strings.ContainsAny(n.Text, "\t\n\r")) {
+			buf = append(buf, `<m:t xml:space="preserve">`...)
+		} else {
+			buf = append(buf, `<m:t>`...)
+		}
+		buf = appendXMLEscaped(buf, n.Text)
+		return append(buf, `</m:t></m:r>`...)
+	case ommlKindFrac:
+		buf = append(buf, `<m:f>`...)
+		if n.FracType != "" {
+			buf = append(buf, `<m:fPr>`...)
+			buf = appendOMMLValTag(buf, "m:type", n.FracType)
+			buf = append(buf, `</m:fPr>`...)
+		}
+		buf = appendOMMLArgXML(buf, "m:num", n.Num)
+		buf = appendOMMLArgXML(buf, "m:den", n.Den)
+		return append(buf, `</m:f>`...)
+	case ommlKindRad:
+		buf = append(buf, `<m:rad><m:radPr>`...)
+		buf = appendOMMLBoolTag(buf, "m:degHide", n.DegHide)
+		buf = append(buf, `</m:radPr>`...)
+		buf = appendOMMLArgXML(buf, "m:deg", n.Deg)
+		buf = appendOMMLArgXML(buf, "m:e", n.Base)
+		return append(buf, `</m:rad>`...)
+	case ommlKindSSup:
+		buf = append(buf, `<m:sSup>`...)
+		buf = appendOMMLArgXML(buf, "m:e", n.Base)
+		buf = appendOMMLArgXML(buf, "m:sup", n.Sup)
+		return append(buf, `</m:sSup>`...)
+	case ommlKindSSub:
+		buf = append(buf, `<m:sSub>`...)
+		buf = appendOMMLArgXML(buf, "m:e", n.Base)
+		buf = appendOMMLArgXML(buf, "m:sub", n.Sub)
+		return append(buf, `</m:sSub>`...)
+	case ommlKindSSubSup:
+		buf = append(buf, `<m:sSubSup>`...)
+		buf = appendOMMLArgXML(buf, "m:e", n.Base)
+		buf = appendOMMLArgXML(buf, "m:sub", n.Sub)
+		buf = appendOMMLArgXML(buf, "m:sup", n.Sup)
+		return append(buf, `</m:sSubSup>`...)
+	case ommlKindSPre:
+		buf = append(buf, `<m:sPre>`...)
+		buf = appendOMMLArgXML(buf, "m:sub", n.Sub)
+		buf = appendOMMLArgXML(buf, "m:sup", n.Sup)
+		buf = appendOMMLArgXML(buf, "m:e", n.Base)
+		return append(buf, `</m:sPre>`...)
+	case ommlKindNary:
+		buf = append(buf, `<m:nary><m:naryPr>`...)
+		if n.Chr != "" {
+			buf = appendOMMLValTag(buf, "m:chr", n.Chr)
+		}
+		if n.LimLoc != "" {
+			buf = appendOMMLValTag(buf, "m:limLoc", n.LimLoc)
+		}
+		if n.HasGrow {
+			buf = appendOMMLBoolTag(buf, "m:grow", n.Grow)
+		}
+		if n.SubHide {
+			buf = appendOMMLBoolTag(buf, "m:subHide", true)
+		}
+		if n.SupHide {
+			buf = appendOMMLBoolTag(buf, "m:supHide", true)
+		}
+		buf = append(buf, `</m:naryPr>`...)
+		buf = appendOMMLArgXML(buf, "m:sub", n.Sub)
+		buf = appendOMMLArgXML(buf, "m:sup", n.Sup)
+		buf = appendOMMLArgXML(buf, "m:e", n.Base)
+		return append(buf, `</m:nary>`...)
+	case ommlKindDelim:
+		buf = append(buf, `<m:d>`...)
+		if n.HasBegChr || n.HasEndChr || n.HasSepChr || n.HasGrow || n.BegChr != "(" || n.EndChr != ")" || n.SepChr != "|" {
+			buf = append(buf, `<m:dPr>`...)
+			if n.HasBegChr || n.BegChr != "(" {
+				buf = appendOMMLValTag(buf, "m:begChr", n.BegChr)
+			}
+			if n.HasSepChr || n.SepChr != "|" {
+				buf = appendOMMLValTag(buf, "m:sepChr", n.SepChr)
+			}
+			if n.HasEndChr || n.EndChr != ")" {
+				buf = appendOMMLValTag(buf, "m:endChr", n.EndChr)
+			}
+			if n.HasGrow {
+				buf = appendOMMLBoolTag(buf, "m:grow", n.Grow)
+			}
+			buf = append(buf, `</m:dPr>`...)
+		}
+		for _, ch := range n.Children {
+			buf = appendOMMLArgXML(buf, "m:e", ch)
+		}
+		return append(buf, `</m:d>`...)
+	case ommlKindMatrix:
+		buf = append(buf, `<m:m>`...)
+		if len(n.ColAligns) > 0 || n.RowSpace > 0 || n.ColSpace > 0 {
+			buf = append(buf, `<m:mPr>`...)
+			if n.RowSpace > 0 {
+				buf = appendOMMLValTag(buf, "m:rSp", strconv.FormatInt(int64(math.Round(n.RowSpace*twipsPerPt)), 10))
+			}
+			if n.ColSpace > 0 {
+				buf = appendOMMLValTag(buf, "m:cSp", strconv.FormatInt(int64(math.Round(n.ColSpace*twipsPerPt)), 10))
+			}
+			if len(n.ColAligns) > 0 {
+				buf = append(buf, `<m:mcs>`...)
+				i := 0
+				for i < len(n.ColAligns) {
+					jc := n.ColAligns[i]
+					j := i + 1
+					for j < len(n.ColAligns) && n.ColAligns[j] == jc {
+						j++
+					}
+					buf = append(buf, `<m:mc><m:mcPr>`...)
+					buf = appendOMMLValTag(buf, "m:count", strconv.Itoa(j-i))
+					if jc != "" {
+						buf = appendOMMLValTag(buf, "m:mcJc", jc)
+					}
+					buf = append(buf, `</m:mcPr></m:mc>`...)
+					i = j
+				}
+				buf = append(buf, `</m:mcs>`...)
+			}
+			buf = append(buf, `</m:mPr>`...)
+		}
+		for _, row := range n.Children {
+			buf = append(buf, `<m:mr>`...)
+			if row != nil {
+				for _, cell := range row.Children {
+					buf = appendOMMLArgXML(buf, "m:e", cell)
+				}
+			}
+			buf = append(buf, `</m:mr>`...)
+		}
+		return append(buf, `</m:m>`...)
+	case ommlKindEqArr:
+		buf = append(buf, `<m:eqArr>`...)
+		if n.RowSpace > 0 {
+			buf = append(buf, `<m:eqArrPr>`...)
+			buf = appendOMMLValTag(buf, "m:rSp", strconv.FormatInt(int64(math.Round(n.RowSpace*twipsPerPt)), 10))
+			buf = append(buf, `</m:eqArrPr>`...)
+		}
+		for _, ch := range n.Children {
+			buf = appendOMMLArgXML(buf, "m:e", ch)
+		}
+		return append(buf, `</m:eqArr>`...)
+	case ommlKindFunc:
+		buf = append(buf, `<m:func>`...)
+		buf = appendOMMLArgXML(buf, "m:fName", n.FuncName)
+		buf = appendOMMLArgXML(buf, "m:e", n.Base)
+		return append(buf, `</m:func>`...)
+	case ommlKindLimLow:
+		buf = append(buf, `<m:limLow>`...)
+		buf = appendOMMLArgXML(buf, "m:e", n.Base)
+		buf = appendOMMLArgXML(buf, "m:lim", n.Lim)
+		return append(buf, `</m:limLow>`...)
+	case ommlKindLimUpp:
+		buf = append(buf, `<m:limUpp>`...)
+		buf = appendOMMLArgXML(buf, "m:e", n.Base)
+		buf = appendOMMLArgXML(buf, "m:lim", n.Lim)
+		return append(buf, `</m:limUpp>`...)
+	case ommlKindAcc:
+		buf = append(buf, `<m:acc>`...)
+		if n.Chr != "" {
+			buf = append(buf, `<m:accPr>`...)
+			buf = appendOMMLValTag(buf, "m:chr", n.Chr)
+			buf = append(buf, `</m:accPr>`...)
+		}
+		buf = appendOMMLArgXML(buf, "m:e", n.Base)
+		return append(buf, `</m:acc>`...)
+	case ommlKindBar:
+		buf = append(buf, `<m:bar>`...)
+		if n.Pos != "" {
+			buf = append(buf, `<m:barPr>`...)
+			buf = appendOMMLValTag(buf, "m:pos", n.Pos)
+			buf = append(buf, `</m:barPr>`...)
+		}
+		buf = appendOMMLArgXML(buf, "m:e", n.Base)
+		return append(buf, `</m:bar>`...)
+	case ommlKindGroupChr:
+		buf = append(buf, `<m:groupChr><m:groupChrPr>`...)
+		if n.Chr != "" {
+			buf = appendOMMLValTag(buf, "m:chr", n.Chr)
+		}
+		if n.Pos != "" {
+			buf = appendOMMLValTag(buf, "m:pos", n.Pos)
+		}
+		if n.VertJc != "" {
+			buf = appendOMMLValTag(buf, "m:vertJc", n.VertJc)
+		}
+		buf = append(buf, `</m:groupChrPr>`...)
+		buf = appendOMMLArgXML(buf, "m:e", n.Base)
+		return append(buf, `</m:groupChr>`...)
+	case ommlKindBox:
+		buf = append(buf, `<m:box>`...)
+		buf = appendOMMLArgXML(buf, "m:e", n.Base)
+		return append(buf, `</m:box>`...)
+	case ommlKindBorderBox:
+		buf = append(buf, `<m:borderBox>`...)
+		if n.HideTop || n.HideBot || n.HideLeft || n.HideRight || n.StrikeH || n.StrikeV || n.StrikeBLTR || n.StrikeTLBR {
+			buf = append(buf, `<m:borderBoxPr>`...)
+			if n.HideTop {
+				buf = appendOMMLBoolTag(buf, "m:hideTop", true)
+			}
+			if n.HideBot {
+				buf = appendOMMLBoolTag(buf, "m:hideBot", true)
+			}
+			if n.HideLeft {
+				buf = appendOMMLBoolTag(buf, "m:hideLeft", true)
+			}
+			if n.HideRight {
+				buf = appendOMMLBoolTag(buf, "m:hideRight", true)
+			}
+			if n.StrikeH {
+				buf = appendOMMLBoolTag(buf, "m:strikeH", true)
+			}
+			if n.StrikeV {
+				buf = appendOMMLBoolTag(buf, "m:strikeV", true)
+			}
+			if n.StrikeBLTR {
+				buf = appendOMMLBoolTag(buf, "m:strikeBLTR", true)
+			}
+			if n.StrikeTLBR {
+				buf = appendOMMLBoolTag(buf, "m:strikeTLBR", true)
+			}
+			buf = append(buf, `</m:borderBoxPr>`...)
+		}
+		buf = appendOMMLArgXML(buf, "m:e", n.Base)
+		return append(buf, `</m:borderBox>`...)
+	case ommlKindPhant:
+		buf = append(buf, `<m:phant><m:phantPr>`...)
+		buf = appendOMMLBoolTag(buf, "m:show", n.Show)
+		if n.ZeroWid {
+			buf = appendOMMLBoolTag(buf, "m:zeroWid", true)
+		}
+		if n.ZeroAsc {
+			buf = appendOMMLBoolTag(buf, "m:zeroAsc", true)
+		}
+		if n.ZeroDesc {
+			buf = appendOMMLBoolTag(buf, "m:zeroDesc", true)
+		}
+		buf = append(buf, `</m:phantPr>`...)
+		buf = appendOMMLArgXML(buf, "m:e", n.Base)
+		return append(buf, `</m:phant>`...)
+	case ommlKindBreak:
+		return append(buf, `<m:brk/>`...)
+	}
+	return buf
+}
+
+// ommlWrapArg 将零个或多个子节点封装为标准的ommlKindArg参数容器节点
+// 入参: nodes 子节点切片
+// 返回: *ommlNode 参数容器节点
+func ommlWrapArg(nodes ...*ommlNode) *ommlNode {
+	arg := &ommlNode{Kind: ommlKindArg}
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		if n.Kind == ommlKindArg {
+			arg.Children = append(arg.Children, n.Children...)
+		} else {
+			arg.Children = append(arg.Children, n)
+		}
+	}
+	return arg
+}
+
+// ommlStripOuterDelim 若节点为单圆括号定界符则解包其内部参数用于线性分数a/b的分子分母简化
+// 入参: n 待检查节点
+// 返回: *ommlNode 解包后的参数容器节点
+func ommlStripOuterDelim(n *ommlNode) *ommlNode {
+	if n != nil && n.Kind == ommlKindDelim && n.BegChr == "(" && n.EndChr == ")" && len(n.Children) == 1 {
+		return n.Children[0]
+	}
+	return ommlWrapArg(n)
+}
+
+// parseOMMLTextExpr 将线性或LaTeX风格数学表达式文本解析为标准ommlKindMath语法树
+// 入参: expr 原始数学表达式字符串
+// 返回: *ommlNode 解析生成的ommlKindMath根节点
+func parseOMMLTextExpr(expr string) *ommlNode {
+	p := &ommlTextParser{s: strings.TrimSpace(expr)}
+	children := p.parseSeq(0)
+	if len(children) == 0 && expr != "" {
+		children = []*ommlNode{{Kind: ommlKindRun, Text: expr}}
+	}
+	return &ommlNode{Kind: ommlKindMath, Children: children}
+}
+
 // parseOMMLBytes 从XML字节片段解析<m:oMath>或<m:oMathPara>数学公式树
 // 入参: data OMML公式XML原始字节
 // 返回: *ommlNode 解析出的公式根节点，未找到返回nil
@@ -185,7 +801,20 @@ func parseOMMLBytes(data []byte) *ommlNode {
 // 入参: sc XML流式扫描器
 // 返回: *ommlNode 解析出的公式根节点
 func parseOMMLMath(sc *xmlScanner) *ommlNode {
+	return parseOMMLMathDepth(sc, 0)
+}
+
+// parseOMMLMathDepth 携带递归深度上限从xmlScanner解析<m:oMath>或<m:oMathPara>完整OMML语法树
+// 入参: sc XML流式扫描器, parseDepth 当前递归深度
+// 返回: *ommlNode 解析出的公式根节点
+func parseOMMLMathDepth(sc *xmlScanner, parseDepth int) *ommlNode {
 	if sc == nil || (sc.kind != xmlStart && sc.kind != xmlSelfClose) {
+		return nil
+	}
+	if parseDepth >= ommlMaxParseDepth {
+		if sc.kind == xmlStart {
+			sc.skipElement()
+		}
 		return nil
 	}
 	if sc.isLocal("oMathPara") {
@@ -207,7 +836,7 @@ func parseOMMLMath(sc *xmlScanner) *ommlNode {
 						}
 						continue
 					case "oMath":
-						if child := parseOMMLMath(sc); child != nil {
+						if child := parseOMMLMathDepth(sc, parseDepth+1); child != nil {
 							node.Children = append(node.Children, child)
 						}
 						continue
@@ -224,7 +853,7 @@ func parseOMMLMath(sc *xmlScanner) *ommlNode {
 	if sc.kind != xmlStart {
 		return node
 	}
-	node.Children = parseOMMLChildren(sc)
+	node.Children = parseOMMLChildren(sc, parseDepth+1)
 	return node
 }
 
@@ -250,9 +879,9 @@ func parseOMMLMathParaPr(sc *xmlScanner, node *ommlNode) {
 }
 
 // parseOMMLChildren 解析当前容器元素内部全部OMML子表达式并消耗至对应结束标签
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, parseDepth 当前递归深度
 // 返回: []*ommlNode 解析出的子节点切片
-func parseOMMLChildren(sc *xmlScanner) []*ommlNode {
+func parseOMMLChildren(sc *xmlScanner, parseDepth int) []*ommlNode {
 	var out []*ommlNode
 	depth := 1
 	for depth > 0 && sc.next() {
@@ -261,7 +890,13 @@ func parseOMMLChildren(sc *xmlScanner) []*ommlNode {
 			depth--
 		case xmlStart, xmlSelfClose:
 			if depth == 1 {
-				if child, handled := parseOMMLElement(sc); handled {
+				if parseDepth >= ommlMaxParseDepth {
+					if sc.kind == xmlStart {
+						sc.skipElement()
+					}
+					continue
+				}
+				if child, handled := parseOMMLElement(sc, parseDepth); handled {
 					if child != nil {
 						out = append(out, child)
 					}
@@ -277,63 +912,73 @@ func parseOMMLChildren(sc *xmlScanner) []*ommlNode {
 }
 
 // parseOMMLArg 解析<m:e>/<m:num>/<m:den>/<m:deg>/<m:sub>/<m:sup>/<m:lim>/<m:fName>参数容器
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, parseDepth 当前递归深度
 // 返回: *ommlNode 解析出的参数容器节点
-func parseOMMLArg(sc *xmlScanner) *ommlNode {
+func parseOMMLArg(sc *xmlScanner, parseDepth int) *ommlNode {
 	arg := &ommlNode{Kind: ommlKindArg}
 	if sc.kind == xmlStart {
-		arg.Children = parseOMMLChildren(sc)
+		if parseDepth >= ommlMaxParseDepth {
+			sc.skipElement()
+			return arg
+		}
+		arg.Children = parseOMMLChildren(sc, parseDepth+1)
 	}
 	return arg
 }
 
 // parseOMMLElement 按标签本地名分发解析单个OMML数学结构节点
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, parseDepth 当前递归深度
 // 返回: *ommlNode 解析出的结构节点, bool 当前元素是否已被识别处理
-func parseOMMLElement(sc *xmlScanner) (*ommlNode, bool) {
+func parseOMMLElement(sc *xmlScanner, parseDepth int) (*ommlNode, bool) {
+	if parseDepth >= ommlMaxParseDepth {
+		if sc.kind == xmlStart {
+			sc.skipElement()
+		}
+		return nil, true
+	}
 	switch string(sc.local) {
 	case "r":
 		return parseOMMLRun(sc), true
 	case "f":
-		return parseOMMLFrac(sc), true
+		return parseOMMLFrac(sc, parseDepth), true
 	case "rad":
-		return parseOMMLRad(sc), true
+		return parseOMMLRad(sc, parseDepth), true
 	case "sSup":
-		return parseOMMLScript(sc, ommlKindSSup), true
+		return parseOMMLScript(sc, ommlKindSSup, parseDepth), true
 	case "sSub":
-		return parseOMMLScript(sc, ommlKindSSub), true
+		return parseOMMLScript(sc, ommlKindSSub, parseDepth), true
 	case "sSubSup":
-		return parseOMMLScript(sc, ommlKindSSubSup), true
+		return parseOMMLScript(sc, ommlKindSSubSup, parseDepth), true
 	case "sPre":
-		return parseOMMLScript(sc, ommlKindSPre), true
+		return parseOMMLScript(sc, ommlKindSPre, parseDepth), true
 	case "nary":
-		return parseOMMLNary(sc), true
+		return parseOMMLNary(sc, parseDepth), true
 	case "d":
-		return parseOMMLDelim(sc), true
+		return parseOMMLDelim(sc, parseDepth), true
 	case "m":
-		return parseOMMLMatrix(sc), true
+		return parseOMMLMatrix(sc, parseDepth), true
 	case "eqArr":
-		return parseOMMLEqArr(sc), true
+		return parseOMMLEqArr(sc, parseDepth), true
 	case "func":
-		return parseOMMLFunc(sc), true
+		return parseOMMLFunc(sc, parseDepth), true
 	case "limLow":
-		return parseOMMLLim(sc, ommlKindLimLow), true
+		return parseOMMLLim(sc, ommlKindLimLow, parseDepth), true
 	case "limUpp":
-		return parseOMMLLim(sc, ommlKindLimUpp), true
+		return parseOMMLLim(sc, ommlKindLimUpp, parseDepth), true
 	case "acc":
-		return parseOMMLAcc(sc), true
+		return parseOMMLAcc(sc, parseDepth), true
 	case "bar":
-		return parseOMMLBar(sc), true
+		return parseOMMLBar(sc, parseDepth), true
 	case "groupChr":
-		return parseOMMLGroupChr(sc), true
+		return parseOMMLGroupChr(sc, parseDepth), true
 	case "box":
-		return parseOMMLBox(sc), true
+		return parseOMMLBox(sc, parseDepth), true
 	case "borderBox":
-		return parseOMMLBorderBox(sc), true
+		return parseOMMLBorderBox(sc, parseDepth), true
 	case "phant":
-		return parseOMMLPhant(sc), true
+		return parseOMMLPhant(sc, parseDepth), true
 	case "oMath":
-		return parseOMMLMath(sc), true
+		return parseOMMLMathDepth(sc, parseDepth+1), true
 	case "brk":
 		if sc.kind == xmlStart {
 			sc.skipElement()
@@ -510,9 +1155,9 @@ func parseOMMLHostRunProps(sc *xmlScanner, rp *ommlRunProps) {
 }
 
 // parseOMMLFrac 解析<m:f>分数结构
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, parseDepth 当前递归深度
 // 返回: *ommlNode 解析出的分数节点
-func parseOMMLFrac(sc *xmlScanner) *ommlNode {
+func parseOMMLFrac(sc *xmlScanner, parseDepth int) *ommlNode {
 	n := &ommlNode{Kind: ommlKindFrac, FracType: "bar"}
 	if sc.kind != xmlStart {
 		return n
@@ -546,10 +1191,10 @@ func parseOMMLFrac(sc *xmlScanner) *ommlNode {
 					}
 					continue
 				case "num":
-					n.Num = parseOMMLArg(sc)
+					n.Num = parseOMMLArg(sc, parseDepth)
 					continue
 				case "den":
-					n.Den = parseOMMLArg(sc)
+					n.Den = parseOMMLArg(sc, parseDepth)
 					continue
 				}
 			}
@@ -562,9 +1207,9 @@ func parseOMMLFrac(sc *xmlScanner) *ommlNode {
 }
 
 // parseOMMLRad 解析<m:rad>根号结构
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, parseDepth 当前递归深度
 // 返回: *ommlNode 解析出的根号节点
-func parseOMMLRad(sc *xmlScanner) *ommlNode {
+func parseOMMLRad(sc *xmlScanner, parseDepth int) *ommlNode {
 	n := &ommlNode{Kind: ommlKindRad}
 	if sc.kind != xmlStart {
 		return n
@@ -596,10 +1241,10 @@ func parseOMMLRad(sc *xmlScanner) *ommlNode {
 					}
 					continue
 				case "deg":
-					n.Deg = parseOMMLArg(sc)
+					n.Deg = parseOMMLArg(sc, parseDepth)
 					continue
 				case "e":
-					n.Base = parseOMMLArg(sc)
+					n.Base = parseOMMLArg(sc, parseDepth)
 					continue
 				}
 			}
@@ -612,9 +1257,9 @@ func parseOMMLRad(sc *xmlScanner) *ommlNode {
 }
 
 // parseOMMLScript 解析<m:sSup>/<m:sSub>/<m:sSubSup>/<m:sPre>上下标结构
-// 入参: sc XML流式扫描器, kind 上下标节点类型枚举
+// 入参: sc XML流式扫描器, kind 上下标节点类型枚举, parseDepth 当前递归深度
 // 返回: *ommlNode 解析出的上下标节点
-func parseOMMLScript(sc *xmlScanner, kind ommlNodeKind) *ommlNode {
+func parseOMMLScript(sc *xmlScanner, kind ommlNodeKind, parseDepth int) *ommlNode {
 	n := &ommlNode{Kind: kind}
 	if sc.kind != xmlStart {
 		return n
@@ -628,13 +1273,13 @@ func parseOMMLScript(sc *xmlScanner, kind ommlNodeKind) *ommlNode {
 			if depth == 1 {
 				switch string(sc.local) {
 				case "e":
-					n.Base = parseOMMLArg(sc)
+					n.Base = parseOMMLArg(sc, parseDepth)
 					continue
 				case "sup":
-					n.Sup = parseOMMLArg(sc)
+					n.Sup = parseOMMLArg(sc, parseDepth)
 					continue
 				case "sub":
-					n.Sub = parseOMMLArg(sc)
+					n.Sub = parseOMMLArg(sc, parseDepth)
 					continue
 				}
 			}
@@ -647,9 +1292,9 @@ func parseOMMLScript(sc *xmlScanner, kind ommlNodeKind) *ommlNode {
 }
 
 // parseOMMLNary 解析<m:nary>积分/求和/连乘等N元运算符结构
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, parseDepth 当前递归深度
 // 返回: *ommlNode 解析出的N元运算符节点
-func parseOMMLNary(sc *xmlScanner) *ommlNode {
+func parseOMMLNary(sc *xmlScanner, parseDepth int) *ommlNode {
 	n := &ommlNode{Kind: ommlKindNary, Chr: "\u222B", Grow: true}
 	if sc.kind != xmlStart {
 		return n
@@ -695,13 +1340,13 @@ func parseOMMLNary(sc *xmlScanner) *ommlNode {
 					}
 					continue
 				case "sub":
-					n.Sub = parseOMMLArg(sc)
+					n.Sub = parseOMMLArg(sc, parseDepth)
 					continue
 				case "sup":
-					n.Sup = parseOMMLArg(sc)
+					n.Sup = parseOMMLArg(sc, parseDepth)
 					continue
 				case "e":
-					n.Base = parseOMMLArg(sc)
+					n.Base = parseOMMLArg(sc, parseDepth)
 					continue
 				}
 			}
@@ -721,9 +1366,9 @@ func parseOMMLNary(sc *xmlScanner) *ommlNode {
 }
 
 // parseOMMLDelim 解析<m:d>自适应定界符结构
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, parseDepth 当前递归深度
 // 返回: *ommlNode 解析出的定界符节点
-func parseOMMLDelim(sc *xmlScanner) *ommlNode {
+func parseOMMLDelim(sc *xmlScanner, parseDepth int) *ommlNode {
 	n := &ommlNode{Kind: ommlKindDelim, BegChr: "(", EndChr: ")", SepChr: "|", Grow: true}
 	if sc.kind != xmlStart {
 		return n
@@ -766,7 +1411,7 @@ func parseOMMLDelim(sc *xmlScanner) *ommlNode {
 					}
 					continue
 				case "e":
-					n.Children = append(n.Children, parseOMMLArg(sc))
+					n.Children = append(n.Children, parseOMMLArg(sc, parseDepth))
 					continue
 				}
 			}
@@ -779,9 +1424,9 @@ func parseOMMLDelim(sc *xmlScanner) *ommlNode {
 }
 
 // parseOMMLMatrix 解析<m:m>矩阵及列对齐属性
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, parseDepth 当前递归深度
 // 返回: *ommlNode 解析出的矩阵节点
-func parseOMMLMatrix(sc *xmlScanner) *ommlNode {
+func parseOMMLMatrix(sc *xmlScanner, parseDepth int) *ommlNode {
 	n := &ommlNode{Kind: ommlKindMatrix}
 	if sc.kind != xmlStart {
 		return n
@@ -846,7 +1491,7 @@ func parseOMMLMatrix(sc *xmlScanner) *ommlNode {
 								rD--
 							case xmlStart, xmlSelfClose:
 								if rD == 1 && sc.isLocal("e") {
-									row.Children = append(row.Children, parseOMMLArg(sc))
+									row.Children = append(row.Children, parseOMMLArg(sc, parseDepth))
 									continue
 								}
 								if sc.kind == xmlStart {
@@ -868,9 +1513,9 @@ func parseOMMLMatrix(sc *xmlScanner) *ommlNode {
 }
 
 // parseOMMLEqArr 解析<m:eqArr>多行方程组结构
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, parseDepth 当前递归深度
 // 返回: *ommlNode 解析出的方程组节点
-func parseOMMLEqArr(sc *xmlScanner) *ommlNode {
+func parseOMMLEqArr(sc *xmlScanner, parseDepth int) *ommlNode {
 	n := &ommlNode{Kind: ommlKindEqArr}
 	if sc.kind != xmlStart {
 		return n
@@ -904,7 +1549,7 @@ func parseOMMLEqArr(sc *xmlScanner) *ommlNode {
 					}
 					continue
 				case "e":
-					n.Children = append(n.Children, parseOMMLArg(sc))
+					n.Children = append(n.Children, parseOMMLArg(sc, parseDepth))
 					continue
 				}
 			}
@@ -917,9 +1562,9 @@ func parseOMMLEqArr(sc *xmlScanner) *ommlNode {
 }
 
 // parseOMMLFunc 解析<m:func>数学函数结构
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, parseDepth 当前递归深度
 // 返回: *ommlNode 解析出的函数应用节点
-func parseOMMLFunc(sc *xmlScanner) *ommlNode {
+func parseOMMLFunc(sc *xmlScanner, parseDepth int) *ommlNode {
 	n := &ommlNode{Kind: ommlKindFunc}
 	if sc.kind != xmlStart {
 		return n
@@ -933,10 +1578,10 @@ func parseOMMLFunc(sc *xmlScanner) *ommlNode {
 			if depth == 1 {
 				switch string(sc.local) {
 				case "fName":
-					n.FuncName = parseOMMLArg(sc)
+					n.FuncName = parseOMMLArg(sc, parseDepth)
 					continue
 				case "e":
-					n.Base = parseOMMLArg(sc)
+					n.Base = parseOMMLArg(sc, parseDepth)
 					continue
 				}
 			}
@@ -949,9 +1594,9 @@ func parseOMMLFunc(sc *xmlScanner) *ommlNode {
 }
 
 // parseOMMLLim 解析<m:limLow>/<m:limUpp>上下限结构
-// 入参: sc XML流式扫描器, kind 上限或下限节点类型枚举
+// 入参: sc XML流式扫描器, kind 上限或下限节点类型枚举, parseDepth 当前递归深度
 // 返回: *ommlNode 解析出的上下限节点
-func parseOMMLLim(sc *xmlScanner, kind ommlNodeKind) *ommlNode {
+func parseOMMLLim(sc *xmlScanner, kind ommlNodeKind, parseDepth int) *ommlNode {
 	n := &ommlNode{Kind: kind}
 	if sc.kind != xmlStart {
 		return n
@@ -965,10 +1610,10 @@ func parseOMMLLim(sc *xmlScanner, kind ommlNodeKind) *ommlNode {
 			if depth == 1 {
 				switch string(sc.local) {
 				case "e":
-					n.Base = parseOMMLArg(sc)
+					n.Base = parseOMMLArg(sc, parseDepth)
 					continue
 				case "lim":
-					n.Lim = parseOMMLArg(sc)
+					n.Lim = parseOMMLArg(sc, parseDepth)
 					continue
 				}
 			}
@@ -981,9 +1626,9 @@ func parseOMMLLim(sc *xmlScanner, kind ommlNodeKind) *ommlNode {
 }
 
 // parseOMMLAcc 解析<m:acc>顶标重音结构
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, parseDepth 当前递归深度
 // 返回: *ommlNode 解析出的顶标重音节点
-func parseOMMLAcc(sc *xmlScanner) *ommlNode {
+func parseOMMLAcc(sc *xmlScanner, parseDepth int) *ommlNode {
 	n := &ommlNode{Kind: ommlKindAcc, Chr: "\u0302"}
 	if sc.kind != xmlStart {
 		return n
@@ -1017,7 +1662,7 @@ func parseOMMLAcc(sc *xmlScanner) *ommlNode {
 					}
 					continue
 				case "e":
-					n.Base = parseOMMLArg(sc)
+					n.Base = parseOMMLArg(sc, parseDepth)
 					continue
 				}
 			}
@@ -1030,9 +1675,9 @@ func parseOMMLAcc(sc *xmlScanner) *ommlNode {
 }
 
 // parseOMMLBar 解析<m:bar>上/下横线结构
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, parseDepth 当前递归深度
 // 返回: *ommlNode 解析出的横线修饰节点
-func parseOMMLBar(sc *xmlScanner) *ommlNode {
+func parseOMMLBar(sc *xmlScanner, parseDepth int) *ommlNode {
 	n := &ommlNode{Kind: ommlKindBar, Pos: "top"}
 	if sc.kind != xmlStart {
 		return n
@@ -1066,7 +1711,7 @@ func parseOMMLBar(sc *xmlScanner) *ommlNode {
 					}
 					continue
 				case "e":
-					n.Base = parseOMMLArg(sc)
+					n.Base = parseOMMLArg(sc, parseDepth)
 					continue
 				}
 			}
@@ -1079,9 +1724,9 @@ func parseOMMLBar(sc *xmlScanner) *ommlNode {
 }
 
 // parseOMMLGroupChr 解析<m:groupChr>水平大括号结构
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, parseDepth 当前递归深度
 // 返回: *ommlNode 解析出的水平大括号节点
-func parseOMMLGroupChr(sc *xmlScanner) *ommlNode {
+func parseOMMLGroupChr(sc *xmlScanner, parseDepth int) *ommlNode {
 	n := &ommlNode{Kind: ommlKindGroupChr, Chr: "\u23DF", Pos: "bot", VertJc: "top"}
 	if sc.kind != xmlStart {
 		return n
@@ -1124,7 +1769,7 @@ func parseOMMLGroupChr(sc *xmlScanner) *ommlNode {
 					}
 					continue
 				case "e":
-					n.Base = parseOMMLArg(sc)
+					n.Base = parseOMMLArg(sc, parseDepth)
 					continue
 				}
 			}
@@ -1137,9 +1782,9 @@ func parseOMMLGroupChr(sc *xmlScanner) *ommlNode {
 }
 
 // parseOMMLBox 解析<m:box>包装框结构
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, parseDepth 当前递归深度
 // 返回: *ommlNode 解析出的包装框节点
-func parseOMMLBox(sc *xmlScanner) *ommlNode {
+func parseOMMLBox(sc *xmlScanner, parseDepth int) *ommlNode {
 	n := &ommlNode{Kind: ommlKindBox}
 	if sc.kind != xmlStart {
 		return n
@@ -1151,7 +1796,7 @@ func parseOMMLBox(sc *xmlScanner) *ommlNode {
 			depth--
 		case xmlStart, xmlSelfClose:
 			if depth == 1 && sc.isLocal("e") {
-				n.Base = parseOMMLArg(sc)
+				n.Base = parseOMMLArg(sc, parseDepth)
 				continue
 			}
 			if sc.kind == xmlStart {
@@ -1163,9 +1808,9 @@ func parseOMMLBox(sc *xmlScanner) *ommlNode {
 }
 
 // parseOMMLBorderBox 解析<m:borderBox>带可隐藏边框与删除线的数学框
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, parseDepth 当前递归深度
 // 返回: *ommlNode 解析出的带边框数学框节点
-func parseOMMLBorderBox(sc *xmlScanner) *ommlNode {
+func parseOMMLBorderBox(sc *xmlScanner, parseDepth int) *ommlNode {
 	n := &ommlNode{Kind: ommlKindBorderBox}
 	if sc.kind != xmlStart {
 		return n
@@ -1212,7 +1857,7 @@ func parseOMMLBorderBox(sc *xmlScanner) *ommlNode {
 					}
 					continue
 				case "e":
-					n.Base = parseOMMLArg(sc)
+					n.Base = parseOMMLArg(sc, parseDepth)
 					continue
 				}
 			}
@@ -1225,9 +1870,9 @@ func parseOMMLBorderBox(sc *xmlScanner) *ommlNode {
 }
 
 // parseOMMLPhant 解析<m:phant>占位隐形框结构
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, parseDepth 当前递归深度
 // 返回: *ommlNode 解析出的隐形占位节点
-func parseOMMLPhant(sc *xmlScanner) *ommlNode {
+func parseOMMLPhant(sc *xmlScanner, parseDepth int) *ommlNode {
 	n := &ommlNode{Kind: ommlKindPhant, Show: false}
 	if sc.kind != xmlStart {
 		return n
@@ -1266,7 +1911,7 @@ func parseOMMLPhant(sc *xmlScanner) *ommlNode {
 					}
 					continue
 				case "e":
-					n.Base = parseOMMLArg(sc)
+					n.Base = parseOMMLArg(sc, parseDepth)
 					continue
 				}
 			}
@@ -3029,4 +3674,511 @@ func layoutOMMLPhant(n *ommlNode, ctx ommlLayoutCtx) ommlBoxLayout {
 		base.Desc = 0
 	}
 	return base
+}
+
+// resolvedNode 无副作用解析并返回当前MathFormula对应的语法树根节点
+// 返回: *ommlNode 解析后的公式根节点
+func (m *MathFormula) resolvedNode() *ommlNode {
+	if m == nil {
+		return nil
+	}
+	if len(m.RawXML) > 0 {
+		if m.node != nil && bytes.Equal(m.RawXML, m.parsedRaw) {
+			return m.node
+		}
+		if n := parseOMMLBytes(m.RawXML); n != nil {
+			return n
+		}
+		if m.node != nil && len(m.parsedRaw) == 0 {
+			return m.node
+		}
+		return nil
+	}
+	if m.node != nil && len(m.parsedRaw) == 0 {
+		return m.node
+	}
+	return nil
+}
+
+// PlainText 提取当前数学公式的可读纯数学文本表示
+// 返回: string 格式化后的纯数学文本
+func (m *MathFormula) PlainText() string {
+	if m == nil {
+		return ""
+	}
+	return ommlExtractPlainText(m.resolvedNode())
+}
+
+// MarshalXMLBytes 将当前数学公式模型序列化为标准OMML XML字节切片
+// 返回: []byte 标准OMML XML字节切片, error 参数或模型无效错误
+func (m *MathFormula) MarshalXMLBytes() ([]byte, error) {
+	if m == nil {
+		return nil, ErrNilArgument
+	}
+	if n := m.resolvedNode(); n != nil {
+		return marshalOMMLNode(n), nil
+	}
+	if len(m.RawXML) > 0 {
+		return bytes.Clone(m.RawXML), nil
+	}
+	return nil, fmt.Errorf("%w: empty math formula", ErrUnsupportedFormat)
+}
+
+// skipSpaces 跳过数学表达式中的ASCII空白字符
+func (p *ommlTextParser) skipSpaces() {
+	for p.pos < len(p.s) && (p.s[p.pos] == ' ' || p.s[p.pos] == '\t' || p.s[p.pos] == '\r' || p.s[p.pos] == '\n') {
+		p.pos++
+	}
+}
+
+// peekRune 预读当前位置的Unicode码点及其字节宽度
+// 返回: rune 当前码点, int 字节宽度
+func (p *ommlTextParser) peekRune() (rune, int) {
+	if p.pos >= len(p.s) {
+		return 0, 0
+	}
+	return utf8.DecodeRuneInString(p.s[p.pos:])
+}
+
+// parseSeq 解析表达式序列直至遇到指定结束定界符或字符串结尾
+// 入参: stop 停止字符(0表示解析至结尾)
+// 返回: []*ommlNode 解析生成的节点切片
+func (p *ommlTextParser) parseSeq(stop byte) []*ommlNode {
+	if p.depth >= ommlMaxParseDepth {
+		p.pos = len(p.s)
+		return nil
+	}
+	p.depth++
+	defer func() { p.depth-- }()
+	var out []*ommlNode
+	for {
+		p.skipSpaces()
+		if p.pos >= len(p.s) {
+			break
+		}
+		if stop != 0 && p.s[p.pos] == stop {
+			p.pos++
+			break
+		}
+		if stop == 0 && strings.HasPrefix(p.s[p.pos:], `\right`) {
+			break
+		}
+		term := p.parseFracOrScript()
+		if term != nil {
+			out = append(out, term)
+		} else if p.pos < len(p.s) {
+			r, sz := p.peekRune()
+			p.pos += sz
+			out = append(out, &ommlNode{Kind: ommlKindRun, Text: string(r)})
+		}
+	}
+	return out
+}
+
+// parseFracOrScript 解析带中缀分数(a/b)与上下标绑定(^/_)的项
+// 返回: *ommlNode 解析生成的语法树节点
+func (p *ommlTextParser) parseFracOrScript() *ommlNode {
+	left := p.parseScripted()
+	if left == nil {
+		return nil
+	}
+	for {
+		save := p.pos
+		p.skipSpaces()
+		if p.pos < len(p.s) && p.s[p.pos] == '/' {
+			p.pos++
+			right := p.parseScripted()
+			if right != nil {
+				left = &ommlNode{
+					Kind:     ommlKindFrac,
+					FracType: "bar",
+					Num:      ommlStripOuterDelim(left),
+					Den:      ommlStripOuterDelim(right),
+				}
+				continue
+			}
+		}
+		p.pos = save
+		break
+	}
+	return left
+}
+
+// parseScripted 解析单个原子及其紧随的上标(^)和下标(_)修饰
+// 返回: *ommlNode 解析生成的语法树节点
+func (p *ommlTextParser) parseScripted() *ommlNode {
+	base := p.parseAtom()
+	if base == nil {
+		return nil
+	}
+	if base.Kind == ommlKindNary {
+		return base
+	}
+	var sub, sup *ommlNode
+	for {
+		save := p.pos
+		p.skipSpaces()
+		if p.pos >= len(p.s) {
+			p.pos = save
+			break
+		}
+		ch := p.s[p.pos]
+		if ch == '_' && sub == nil {
+			p.pos++
+			sub = p.parseGroupOrAtom()
+			continue
+		}
+		if ch == '^' && sup == nil {
+			p.pos++
+			sup = p.parseGroupOrAtom()
+			continue
+		}
+		p.pos = save
+		break
+	}
+	if sub != nil && sup != nil {
+		return &ommlNode{Kind: ommlKindSSubSup, Base: ommlWrapArg(base), Sub: ommlWrapArg(sub), Sup: ommlWrapArg(sup)}
+	}
+	if sup != nil {
+		return &ommlNode{Kind: ommlKindSSup, Base: ommlWrapArg(base), Sup: ommlWrapArg(sup)}
+	}
+	if sub != nil {
+		if base.Kind == ommlKindRun && base.Text == "lim" {
+			return &ommlNode{Kind: ommlKindLimLow, Base: ommlWrapArg(base), Lim: ommlWrapArg(sub)}
+		}
+		return &ommlNode{Kind: ommlKindSSub, Base: ommlWrapArg(base), Sub: ommlWrapArg(sub)}
+	}
+	return base
+}
+
+// parseGroupOrAtom 解析{...}分组参数或单个基础原子
+// 返回: *ommlNode 解析生成的参数容器或原子节点
+func (p *ommlTextParser) parseGroupOrAtom() *ommlNode {
+	p.skipSpaces()
+	if p.pos >= len(p.s) {
+		return ommlWrapArg()
+	}
+	if p.s[p.pos] == '{' {
+		p.pos++
+		return ommlWrapArg(p.parseSeq('}')...)
+	}
+	return ommlWrapArg(p.parseAtom())
+}
+
+// parseAtom 解析单个基础原子（命令宏、定界符、根号、大型运算符、函数、数字、变量或符号）
+// 返回: *ommlNode 解析生成的原子节点
+func (p *ommlTextParser) parseAtom() *ommlNode {
+	if p.depth >= ommlMaxParseDepth {
+		p.pos = len(p.s)
+		return nil
+	}
+	p.depth++
+	defer func() { p.depth-- }()
+	p.skipSpaces()
+	if p.pos >= len(p.s) {
+		return nil
+	}
+	ch := p.s[p.pos]
+	if ch == '\\' {
+		return p.parseCommand()
+	}
+	if ch == '{' {
+		p.pos++
+		return ommlWrapArg(p.parseSeq('}')...)
+	}
+	if ch == '(' || ch == '[' {
+		closeCh := byte(')')
+		endStr := ")"
+		begStr := "("
+		if ch == '[' {
+			closeCh = ']'
+			begStr = "["
+			endStr = "]"
+		}
+		p.pos++
+		inner := p.parseSeq(closeCh)
+		return &ommlNode{
+			Kind:      ommlKindDelim,
+			BegChr:    begStr,
+			HasBegChr: true,
+			EndChr:    endStr,
+			HasEndChr: true,
+			SepChr:    "|",
+			Grow:      true,
+			Children:  []*ommlNode{ommlWrapArg(inner...)},
+		}
+	}
+	r, sz := p.peekRune()
+	if r == '\u221A' {
+		p.pos += sz
+		p.skipSpaces()
+		var inner *ommlNode
+		if p.pos < len(p.s) && p.s[p.pos] == '(' {
+			inner = ommlStripOuterDelim(p.parseAtom())
+		} else {
+			inner = p.parseGroupOrAtom()
+		}
+		return &ommlNode{Kind: ommlKindRad, DegHide: true, Base: inner}
+	}
+	if r == '\u2211' || r == '\u220F' || r == '\u222B' || r == '\u222E' {
+		p.pos += sz
+		return p.parseNaryTail(string(r))
+	}
+	if unicode.IsDigit(r) {
+		start := p.pos
+		for p.pos < len(p.s) {
+			nr, nsz := p.peekRune()
+			if unicode.IsDigit(nr) || nr == '.' {
+				p.pos += nsz
+			} else {
+				break
+			}
+		}
+		return &ommlNode{Kind: ommlKindRun, Text: p.s[start:p.pos]}
+	}
+	if unicode.IsLetter(r) {
+		start := p.pos
+		for p.pos < len(p.s) {
+			nr, nsz := p.peekRune()
+			if unicode.IsLetter(nr) {
+				p.pos += nsz
+			} else {
+				break
+			}
+		}
+		word := p.s[start:p.pos]
+		if word == "sqrt" {
+			p.skipSpaces()
+			if p.pos < len(p.s) && p.s[p.pos] == '(' {
+				return &ommlNode{Kind: ommlKindRad, DegHide: true, Base: ommlStripOuterDelim(p.parseAtom())}
+			}
+			return &ommlNode{Kind: ommlKindRad, DegHide: true, Base: p.parseGroupOrAtom()}
+		}
+		if ommlKnownFuncs[word] {
+			fnRun := &ommlNode{Kind: ommlKindRun, Text: word, RunProps: ommlRunProps{Sty: "p"}}
+			if word == "lim" {
+				return fnRun
+			}
+			save := p.pos
+			p.skipSpaces()
+			if p.pos < len(p.s) {
+				nr, _ := p.peekRune()
+				if nr == '(' || nr == '{' || nr == '\\' || unicode.IsLetter(nr) || unicode.IsDigit(nr) {
+					arg := p.parseScripted()
+					if arg != nil {
+						return &ommlNode{Kind: ommlKindFunc, FuncName: ommlWrapArg(fnRun), Base: ommlWrapArg(arg)}
+					}
+				}
+			}
+			p.pos = save
+			return fnRun
+		}
+		if sym, ok := ommlTextSymbols[word]; ok {
+			return &ommlNode{Kind: ommlKindRun, Text: sym}
+		}
+		return &ommlNode{Kind: ommlKindRun, Text: word}
+	}
+	p.pos += sz
+	if r == '<' && p.pos < len(p.s) && p.s[p.pos] == '=' {
+		p.pos++
+		return &ommlNode{Kind: ommlKindRun, Text: "\u2264"}
+	}
+	if r == '>' && p.pos < len(p.s) && p.s[p.pos] == '=' {
+		p.pos++
+		return &ommlNode{Kind: ommlKindRun, Text: "\u2265"}
+	}
+	if r == '!' && p.pos < len(p.s) && p.s[p.pos] == '=' {
+		p.pos++
+		return &ommlNode{Kind: ommlKindRun, Text: "\u2260"}
+	}
+	if r == '-' && p.pos < len(p.s) && p.s[p.pos] == '>' {
+		p.pos++
+		return &ommlNode{Kind: ommlKindRun, Text: "\u2192"}
+	}
+	if r == '+' && p.pos < len(p.s) && p.s[p.pos] == '-' {
+		p.pos++
+		return &ommlNode{Kind: ommlKindRun, Text: "\u00B1"}
+	}
+	if r == '-' {
+		return &ommlNode{Kind: ommlKindRun, Text: "\u2212"}
+	}
+	return &ommlNode{Kind: ommlKindRun, Text: string(r)}
+}
+
+// parseCommand 解析反斜杠引导的LaTeX风格数学命令宏
+// 返回: *ommlNode 解析生成的OMML节点
+func (p *ommlTextParser) parseCommand() *ommlNode {
+	p.pos++
+	if p.pos >= len(p.s) {
+		return &ommlNode{Kind: ommlKindRun, Text: `\`}
+	}
+	r, sz := p.peekRune()
+	if !unicode.IsLetter(r) {
+		p.pos += sz
+		if r == '{' || r == '}' || r == '|' {
+			return &ommlNode{Kind: ommlKindRun, Text: string(r)}
+		}
+		if r == ',' || r == ';' || r == ' ' {
+			return &ommlNode{Kind: ommlKindRun, Text: " "}
+		}
+		return &ommlNode{Kind: ommlKindRun, Text: string(r)}
+	}
+	start := p.pos
+	for p.pos < len(p.s) {
+		nr, nsz := p.peekRune()
+		if unicode.IsLetter(nr) {
+			p.pos += nsz
+		} else {
+			break
+		}
+	}
+	cmd := p.s[start:p.pos]
+	switch cmd {
+	case "frac", "dfrac", "tfrac":
+		num := p.parseGroupOrAtom()
+		den := p.parseGroupOrAtom()
+		return &ommlNode{Kind: ommlKindFrac, FracType: "bar", Num: num, Den: den}
+	case "sqrt":
+		p.skipSpaces()
+		var deg *ommlNode
+		degHide := true
+		if p.pos < len(p.s) && p.s[p.pos] == '[' {
+			p.pos++
+			deg = ommlWrapArg(p.parseSeq(']')...)
+			degHide = false
+		}
+		base := p.parseGroupOrAtom()
+		return &ommlNode{Kind: ommlKindRad, DegHide: degHide, Deg: deg, Base: base}
+	case "overline":
+		return &ommlNode{Kind: ommlKindBar, Pos: "top", Base: p.parseGroupOrAtom()}
+	case "underline":
+		return &ommlNode{Kind: ommlKindBar, Pos: "bot", Base: p.parseGroupOrAtom()}
+	case "left":
+		p.skipSpaces()
+		beg := "("
+		if p.pos < len(p.s) {
+			if p.s[p.pos] == '\\' && p.pos+1 < len(p.s) {
+				beg = string(p.s[p.pos+1])
+				p.pos += 2
+			} else if p.s[p.pos] == '.' {
+				beg = ""
+				p.pos++
+			} else {
+				dr, dsz := p.peekRune()
+				beg = string(dr)
+				p.pos += dsz
+			}
+		}
+		inner := p.parseSeq(0)
+		end := ")"
+		if strings.HasPrefix(p.s[p.pos:], `\right`) {
+			p.pos += len(`\right`)
+			p.skipSpaces()
+			if p.pos < len(p.s) {
+				if p.s[p.pos] == '\\' && p.pos+1 < len(p.s) {
+					end = string(p.s[p.pos+1])
+					p.pos += 2
+				} else if p.s[p.pos] == '.' {
+					end = ""
+					p.pos++
+				} else {
+					dr, dsz := p.peekRune()
+					end = string(dr)
+					p.pos += dsz
+				}
+			}
+		}
+		return &ommlNode{
+			Kind:      ommlKindDelim,
+			BegChr:    beg,
+			HasBegChr: true,
+			EndChr:    end,
+			HasEndChr: true,
+			SepChr:    "|",
+			Grow:      true,
+			Children:  []*ommlNode{ommlWrapArg(inner...)},
+		}
+	case "text", "mathrm":
+		arg := p.parseGroupOrAtom()
+		return &ommlNode{Kind: ommlKindRun, Text: ommlExtractPlainText(arg), RunProps: ommlRunProps{Nor: true, Sty: "p"}}
+	}
+	if op, ok := ommlNaryMacros[cmd]; ok {
+		return p.parseNaryTail(op)
+	}
+	if acc, ok := ommlAccentMacros[cmd]; ok {
+		return &ommlNode{Kind: ommlKindAcc, Chr: acc, Base: p.parseGroupOrAtom()}
+	}
+	if ommlKnownFuncs[cmd] {
+		fnRun := &ommlNode{Kind: ommlKindRun, Text: cmd, RunProps: ommlRunProps{Sty: "p"}}
+		if cmd == "lim" {
+			return fnRun
+		}
+		save := p.pos
+		p.skipSpaces()
+		if p.pos < len(p.s) {
+			nr, _ := p.peekRune()
+			if nr == '(' || nr == '{' || nr == '\\' || unicode.IsLetter(nr) || unicode.IsDigit(nr) {
+				arg := p.parseScripted()
+				if arg != nil {
+					return &ommlNode{Kind: ommlKindFunc, FuncName: ommlWrapArg(fnRun), Base: ommlWrapArg(arg)}
+				}
+			}
+		}
+		p.pos = save
+		return fnRun
+	}
+	if sym, ok := ommlTextSymbols[cmd]; ok {
+		return &ommlNode{Kind: ommlKindRun, Text: sym}
+	}
+	return &ommlNode{Kind: ommlKindRun, Text: cmd}
+}
+
+// parseNaryTail 解析N元运算符的上下限与被积/求和体
+// 入参: op 运算符Unicode字符
+// 返回: *ommlNode 构造完成的ommlKindNary节点
+func (p *ommlTextParser) parseNaryTail(op string) *ommlNode {
+	if p.depth >= ommlMaxParseDepth {
+		p.pos = len(p.s)
+		return nil
+	}
+	p.depth++
+	defer func() { p.depth-- }()
+	var sub, sup *ommlNode
+	for {
+		save := p.pos
+		p.skipSpaces()
+		if p.pos >= len(p.s) {
+			p.pos = save
+			break
+		}
+		if p.s[p.pos] == '_' && sub == nil {
+			p.pos++
+			sub = p.parseGroupOrAtom()
+			continue
+		}
+		if p.s[p.pos] == '^' && sup == nil {
+			p.pos++
+			sup = p.parseGroupOrAtom()
+			continue
+		}
+		p.pos = save
+		break
+	}
+	limLoc := "undOvr"
+	if op == "\u222B" || op == "\u222C" || op == "\u222D" || op == "\u222E" {
+		limLoc = "subSup"
+	}
+	body := p.parseFracOrScript()
+	return &ommlNode{
+		Kind:    ommlKindNary,
+		Chr:     op,
+		LimLoc:  limLoc,
+		Grow:    true,
+		HasGrow: true,
+		SubHide: sub == nil,
+		SupHide: sup == nil,
+		Sub:     sub,
+		Sup:     sup,
+		Base:    ommlWrapArg(body),
+	}
 }

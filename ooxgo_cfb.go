@@ -191,7 +191,7 @@ func openCFB(r io.ReaderAt, size int64) (*cfbReader, error) {
 	}
 	dirSectors, err := cfbFollowChain(c.fat, firstDir)
 	if err != nil || len(dirSectors) == 0 {
-		return nil, fmt.Errorf("ooxgo: invalid cfb directory chain")
+		return nil, fmt.Errorf("invalid cfb directory chain")
 	}
 	dirEntries := make([]cfbDirEntry, 0, len(dirSectors)*(int(secSize)/cfbDirEntrySize))
 	for _, s := range dirSectors {
@@ -203,7 +203,7 @@ func openCFB(r io.ReaderAt, size int64) (*cfbReader, error) {
 		}
 	}
 	if len(dirEntries) == 0 || dirEntries[0].objectType != cfbObjRoot {
-		return nil, fmt.Errorf("ooxgo: missing cfb root entry")
+		return nil, fmt.Errorf("missing cfb root entry")
 	}
 	root := dirEntries[0]
 	c.miniStreamSize = root.streamSize
@@ -284,7 +284,7 @@ func cfbFollowChain(table []uint32, start uint32) ([]uint32, error) {
 	limit := len(table)
 	for steps := 0; cur != cfbEndOfChain; steps++ {
 		if cur > cfbMaxRegSect || int(cur) >= len(table) || steps > limit {
-			return nil, fmt.Errorf("ooxgo: corrupted cfb sector chain")
+			return nil, fmt.Errorf("corrupted cfb sector chain")
 		}
 		chain = append(chain, cur)
 		cur = table[cur]
@@ -385,7 +385,7 @@ func cfbCeilDiv64(n, d int64) int64 {
 func cfbSourceSize(s cfbWriteStreamSource) (int64, error) {
 	if s.reader != nil {
 		if s.size < 0 {
-			return 0, fmt.Errorf("ooxgo: negative cfb stream size")
+			return 0, fmt.Errorf("negative cfb stream size")
 		}
 		return s.size, nil
 	}
@@ -462,10 +462,10 @@ func writeCFBStreamWithVersion(w io.Writer, streams []cfbWriteStreamSource, forc
 	useV4 := forceV4
 	for i := range sorted {
 		if len(utf16.Encode([]rune(sorted[i].name))) > 31 {
-			return fmt.Errorf("ooxgo: cfb stream name too long")
+			return fmt.Errorf("cfb stream name too long")
 		}
 		if i > 0 && cfbCompareName(sorted[i-1].name, sorted[i].name) == 0 {
-			return fmt.Errorf("ooxgo: duplicate cfb stream name %q", sorted[i].name)
+			return fmt.Errorf("duplicate cfb stream name %q", sorted[i].name)
 		}
 		sz, err := cfbSourceSize(sorted[i])
 		if err != nil {
@@ -556,7 +556,7 @@ func writeCFBStreamWithVersion(w io.Writer, streams []cfbWriteStreamSource, forc
 	difatEntriesPerSec := fatEntriesPerSec - 1
 	dirSectors, miniStreamSectors, miniFATSectors, _, numFAT, numDIFAT, totalSectors := cfbCalcLayout(int64(len(nodes)), int64(len(miniStreamBytes)), int64(len(miniFAT)), largeSizes, secSize)
 	if totalSectors > int64(cfbMaxRegSect) {
-		return fmt.Errorf("ooxgo: cfb sector count overflow")
+		return fmt.Errorf("cfb sector count overflow")
 	}
 	fat := make([]uint32, numFAT*fatEntriesPerSec)
 	for i := range fat {
@@ -796,7 +796,7 @@ func writePaddedStreamReader(w io.Writer, rs io.ReadSeeker, size, secSize int64,
 func (c *cfbReader) readSectorInto(sector uint32, dst []byte) error {
 	off := (int64(sector) + 1) * int64(c.sectorSize)
 	if off < 0 || int64(c.sectorSize) > c.size || off > c.size-int64(c.sectorSize) {
-		return fmt.Errorf("ooxgo: cfb sector %d out of bounds", sector)
+		return fmt.Errorf("cfb sector %d out of bounds", sector)
 	}
 	_, err := c.r.ReadAt(dst[:c.sectorSize], off)
 	return err
@@ -807,7 +807,7 @@ func (c *cfbReader) readSectorInto(sector uint32, dst []byte) error {
 // 返回: []uint32 全部有效FAT扇区编号列表, error 读取或结构错误
 func (c *cfbReader) readDIFAT(hdr []byte, numFAT, firstDIFAT, numDIFAT uint32) ([]uint32, error) {
 	if numFAT == 0 {
-		return nil, fmt.Errorf("ooxgo: empty cfb FAT")
+		return nil, fmt.Errorf("empty cfb FAT")
 	}
 	fatSectors := make([]uint32, 0, numFAT)
 	for i := 0; i < cfbHeaderDIFATCnt && uint32(len(fatSectors)) < numFAT; i++ {
@@ -835,7 +835,7 @@ func (c *cfbReader) readDIFAT(hdr []byte, numFAT, firstDIFAT, numDIFAT uint32) (
 		}
 	}
 	if len(fatSectors) == 0 {
-		return nil, fmt.Errorf("ooxgo: no valid FAT sectors")
+		return nil, fmt.Errorf("no valid FAT sectors")
 	}
 	return fatSectors, nil
 }
@@ -881,17 +881,17 @@ func (c *cfbReader) lookupStream(name string) (*cfbStreamMeta, bool) {
 func (c *cfbReader) openStreamReaderAt(name string) (io.ReaderAt, int64, error) {
 	meta, ok := c.lookupStream(name)
 	if !ok {
-		return nil, 0, fmt.Errorf("ooxgo: cfb stream %q not found", name)
+		return nil, 0, fmt.Errorf("cfb stream %q not found", name)
 	}
 	if meta.size == 0 {
 		return bytes.NewReader(nil), 0, nil
 	}
 	if meta.size > uint64(math.MaxInt64) || meta.size > uint64(c.size) {
-		return nil, 0, fmt.Errorf("ooxgo: cfb stream %q size overflow", name)
+		return nil, 0, fmt.Errorf("cfb stream %q size overflow", name)
 	}
 	if meta.size < c.miniCutoff {
 		if meta.size > c.miniStreamSize {
-			return nil, 0, fmt.Errorf("ooxgo: truncated cfb mini stream %q", name)
+			return nil, 0, fmt.Errorf("truncated cfb mini stream %q", name)
 		}
 		miniSectors, err := cfbFollowChain(c.miniFAT, meta.startSector)
 		if err != nil {
@@ -899,7 +899,7 @@ func (c *cfbReader) openStreamReaderAt(name string) (io.ReaderAt, int64, error) 
 		}
 		needMini := (meta.size-1)/uint64(c.miniSectorSize) + 1
 		if uint64(len(miniSectors)) < needMini {
-			return nil, 0, fmt.Errorf("ooxgo: truncated cfb mini stream %q", name)
+			return nil, 0, fmt.Errorf("truncated cfb mini stream %q", name)
 		}
 		return &cfbMiniReaderAt{
 			r:                 c.r,
@@ -916,7 +916,7 @@ func (c *cfbReader) openStreamReaderAt(name string) (io.ReaderAt, int64, error) 
 	}
 	needSec := (meta.size-1)/uint64(c.sectorSize) + 1
 	if uint64(len(sectors)) < needSec {
-		return nil, 0, fmt.Errorf("ooxgo: truncated cfb stream %q", name)
+		return nil, 0, fmt.Errorf("truncated cfb stream %q", name)
 	}
 	return &cfbSectorReaderAt{
 		r:          c.r,
@@ -953,7 +953,7 @@ func (c *cfbReader) readStream(name string) ([]byte, error) {
 // 返回: int 实际读取字节数, error 读取或EOF错误
 func (s *cfbSectorReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	if off < 0 {
-		return 0, fmt.Errorf("ooxgo: negative offset")
+		return 0, fmt.Errorf("negative offset")
 	}
 	if len(p) == 0 {
 		return 0, nil
@@ -1001,7 +1001,7 @@ func (s *cfbSectorReaderAt) ReadAt(p []byte, off int64) (int, error) {
 // 返回: int 实际读取字节数, error 读取或EOF错误
 func (m *cfbMiniReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	if off < 0 {
-		return 0, fmt.Errorf("ooxgo: negative offset")
+		return 0, fmt.Errorf("negative offset")
 	}
 	if len(p) == 0 {
 		return 0, nil

@@ -1429,33 +1429,6 @@ func arabicJoinFormForIndex(runes []rune, idx int) string {
 	}
 }
 
-// detectOpenTypeScript 根据字符序列中的主导书写系统返回4字节OpenType脚本标签
-// 入参: runes 待检测码点切片
-// 返回: string 4字节OpenType脚本标签
-func detectOpenTypeScript(runes []rune) string {
-	for _, r := range runes {
-		if isArabicRune(r) {
-			return "arab"
-		}
-		if isHebrewRune(r) {
-			return "hebr"
-		}
-		if isDevanagariRune(r) {
-			return "dev2"
-		}
-		if isThaiRune(r) {
-			return "thai"
-		}
-		if isCJKRune(r) {
-			return "hani"
-		}
-		if unicode.IsLetter(r) {
-			return "latn"
-		}
-	}
-	return "DFLT"
-}
-
 // shapeArabicPresentationForms 将逻辑顺序阿拉伯/波斯/乌尔都字母按连写语境与ZWNJ/ZWJ规则转换为呈现形式并执行Lam+Alef强制连字
 // 入参: s 逻辑顺序文本字符串
 // 返回: string 转换为呈现形式后的文本字符串
@@ -2865,9 +2838,9 @@ func reverseRTLGlyphClusters(glyphs []positionedGlyph) ([]positionedGlyph, float
 		markX := x + baseG.Advance
 		for k := cl.start + 1; k < cl.end; k++ {
 			mg := glyphs[k]
-			relX := (mg.X + mg.XOffset) - cl.baseX
+			relX := (mg.X + mg.XOffset) - (cl.baseX + baseG.XOffset)
 			mg.X = markX
-			mg.XOffset = (x + relX) - markX
+			mg.XOffset = (x + baseG.XOffset + relX) - markX
 			out = append(out, mg)
 			markX += mg.Advance
 		}
@@ -3029,7 +3002,7 @@ func resolveVerticalGlyphMetrics(face *basefont.Face, gid uint16, r rune, sizePt
 	if !res.UsedVertSub {
 		res.PunctKind = verticalPunctStyle(r)
 	}
-	if res.PunctKind == vertPunctNormal && mode == "eaVert" && !isCJKRune(r) {
+	if res.PunctKind == vertPunctNormal && (mode == "eaVert" || mode == "mongolianVert") && !isCJKRune(r) {
 		res.RotateLatin = true
 		res.Step = math.Max(horzAdv, sizePt*0.6)
 	}
@@ -3098,7 +3071,7 @@ func buildOpenTypeGSUBFeatures(script string, ot *OpenTypeFeatures) []string {
 			if strings.Contains(lig, "contextual") {
 				feats = append(feats, "clig")
 			}
-			if strings.Contains(lig, "discretionary") {
+			if strings.Contains(lig, "discretional") || strings.Contains(lig, "discretionary") {
 				feats = append(feats, "dlig")
 			}
 			if strings.Contains(lig, "historical") {
@@ -3129,6 +3102,188 @@ func buildOpenTypeGSUBFeatures(script string, ot *OpenTypeFeatures) []string {
 		}
 	}
 	return feats
+}
+
+// classifyComplexOpenTypeScript 判断码点所属强复杂OpenType脚本标签（阿拉伯/希伯来/天城文/泰文）
+// 入参: r Unicode码点
+// 返回: string 复杂脚本标签，非复杂脚本返回空串
+func classifyComplexOpenTypeScript(r rune) string {
+	if isArabicRune(r) {
+		return "arab"
+	}
+	if isHebrewRune(r) {
+		return "hebr"
+	}
+	if isDevanagariRune(r) {
+		return "dev2"
+	}
+	if isThaiRune(r) {
+		return "thai"
+	}
+	return ""
+}
+
+// complexMarkVerticalDir 返回阿拉伯文、泰文与天城文非间隔附标的堆叠方向（+1上方、-1下方、0非目标附标）
+// 入参: r 附标Unicode码点
+// 返回: int 垂直堆叠方向
+func complexMarkVerticalDir(r rune) int {
+	switch {
+	case (r >= 0x0610 && r <= 0x061A) || (r >= 0x064B && r <= 0x065F) || r == 0x0670 || (r >= 0x06D6 && r <= 0x06ED):
+		switch r {
+		case 0x064D, 0x0650, 0x0655, 0x0656, 0x065C, 0x06EA, 0x06ED:
+			return -1
+		default:
+			return 1
+		}
+	case r == 0x0E31 || (r >= 0x0E34 && r <= 0x0E3A) || (r >= 0x0E47 && r <= 0x0E4E):
+		if r >= 0x0E38 && r <= 0x0E3A {
+			return -1
+		}
+		return 1
+	case (r >= 0x0900 && r <= 0x0902) || r == 0x093A || r == 0x093C || (r >= 0x0941 && r <= 0x0948) || r == 0x094D || (r >= 0x0951 && r <= 0x0957) || r == 0x0962 || r == 0x0963:
+		switch r {
+		case 0x093C, 0x0941, 0x0942, 0x0943, 0x0944, 0x094D, 0x0952, 0x0956, 0x0957, 0x0962, 0x0963:
+			return -1
+		default:
+			return 1
+		}
+	}
+	return 0
+}
+
+// isDevanagariConsonant 判断码点是否为天城文辅音字母
+// 入参: r Unicode码点
+// 返回: bool 是否为天城文辅音
+func isDevanagariConsonant(r rune) bool {
+	return (r >= 0x0915 && r <= 0x0939) || (r >= 0x0958 && r <= 0x095F)
+}
+
+// reorderDevanagariIndices 对天城文短元音i-matra(U+093F)执行左置重排至所属辅音集群之前
+// 入参: runes 天城文片段码点切片
+// 返回: []int 重排后的原始索引顺序切片
+func reorderDevanagariIndices(runes []rune) []int {
+	n := len(runes)
+	order := make([]int, n)
+	for i := 0; i < n; i++ {
+		order[i] = i
+	}
+	for pos := 1; pos < n; pos++ {
+		if runes[order[pos]] != 0x093F {
+			continue
+		}
+		target := pos - 1
+		for target > 0 && runes[order[target]] == 0x093C {
+			target--
+		}
+		if !isDevanagariConsonant(runes[order[target]]) {
+			continue
+		}
+		for target >= 2 {
+			prev := target - 1
+			if runes[order[prev]] == 0x094D {
+				cIdx := prev - 1
+				for cIdx > 0 && runes[order[cIdx]] == 0x093C {
+					cIdx--
+				}
+				if isDevanagariConsonant(runes[order[cIdx]]) {
+					target = cIdx
+					continue
+				}
+			}
+			break
+		}
+		matraIdx := order[pos]
+		copy(order[target+1:pos+1], order[target:pos])
+		order[target] = matraIdx
+	}
+	return order
+}
+
+// adjustUnattachedComplexMarks 对阿拉伯文、泰文与天城文缺失GPOS锚点或跨字体回退的附标执行基字居中与防重叠垂直堆叠定位
+// 入参: glyphs 已定位字形切片, gposPos 与字形等长的GPOS定位标记切片, sizePt 字号pt, totalW 当前总排版宽度pt
+// 返回: float64 调整后的总排版宽度pt
+func adjustUnattachedComplexMarks(glyphs []positionedGlyph, gposPos []bool, sizePt, totalW float64) float64 {
+	if len(glyphs) == 0 || sizePt <= 0 {
+		return totalW
+	}
+	lastBaseIdx := -1
+	aboveCount := 0
+	belowCount := 0
+	lastAboveY := 0.0
+	lastBelowY := 0.0
+	xShift := 0.0
+	stackStep := sizePt * 0.24
+	for i := range glyphs {
+		glyphs[i].X += xShift
+		g := &glyphs[i]
+		isMk := (g.Face != nil && g.GID != 0 && g.Face.IsMarkGlyph(g.GID)) || (g.Rune >= 0x0300 && (unicode.Is(unicode.Mn, g.Rune) || unicode.Is(unicode.Me, g.Rune)))
+		if !isMk {
+			lastBaseIdx = i
+			aboveCount = 0
+			belowCount = 0
+			lastAboveY = 0
+			lastBelowY = 0
+			continue
+		}
+		dir := complexMarkVerticalDir(g.Rune)
+		if dir == 0 {
+			continue
+		}
+		if i < len(gposPos) && gposPos[i] {
+			if dir > 0 {
+				if aboveCount == 0 || g.YOffset > lastAboveY {
+					lastAboveY = g.YOffset
+				}
+				aboveCount++
+			} else {
+				if belowCount == 0 || g.YOffset < lastBelowY {
+					lastBelowY = g.YOffset
+				}
+				belowCount++
+			}
+			continue
+		}
+		if g.Advance > 0 {
+			xShift -= g.Advance
+			g.Advance = 0
+		}
+		if lastBaseIdx >= 0 {
+			base := &glyphs[lastBaseIdx]
+			baseCenterX := base.X + base.XOffset + base.Advance*0.5
+			if base.Face != nil && base.GID != 0 {
+				if op, ok, err := base.Face.Outline(base.GID); err == nil && ok && !op.Empty() {
+					baseCenterX = base.X + base.XOffset + op.Bounds().Center().X*sizePt
+				}
+			}
+			markCenterLocal := 0.0
+			if g.Face != nil && g.GID != 0 {
+				if mp, ok, err := g.Face.Outline(g.GID); err == nil && ok && !mp.Empty() {
+					markCenterLocal = mp.Bounds().Center().X * sizePt
+				}
+			}
+			g.XOffset = (baseCenterX - markCenterLocal) - g.X
+			if dir > 0 {
+				if aboveCount > 0 {
+					g.YOffset = lastAboveY + stackStep
+				}
+				lastAboveY = g.YOffset
+				aboveCount++
+			} else {
+				if belowCount > 0 {
+					g.YOffset = lastBelowY - stackStep
+				}
+				lastBelowY = g.YOffset
+				belowCount++
+			}
+		}
+	}
+	if xShift != 0 {
+		totalW += xShift
+		if totalW < 0 {
+			totalW = 0
+		}
+	}
+	return totalW
 }
 
 // cloneWithOptions 克隆当前内嵌字体表并应用新的FontOptions与诊断回调
@@ -4020,37 +4175,35 @@ func (c *fontCatalog) measureRunesWithOpenType(family string, weight int, bold, 
 			continue
 		}
 		f := it.face
+		firstComplex := classifyComplexOpenTypeScript(it.r)
 		e := s + 1
 		for e < len(raw) && !raw[e].zero && raw[e].face == f && raw[e].gid != 0 {
+			nextComplex := classifyComplexOpenTypeScript(raw[e].r)
+			if firstComplex == "" && nextComplex != "" {
+				break
+			}
+			if firstComplex != "" && nextComplex != "" && nextComplex != firstComplex {
+				break
+			}
+			if firstComplex != "" && nextComplex == "" && (unicode.IsLetter(raw[e].r) || isCJKRune(raw[e].r)) {
+				break
+			}
 			e++
 		}
 		seg := raw[s:e]
-		segScript := "DFLT"
-		for k := range seg {
-			r := seg[k].r
-			if isArabicRune(r) {
-				segScript = "arab"
-				break
-			}
-			if isHebrewRune(r) {
-				segScript = "hebr"
-				break
-			}
-			if isDevanagariRune(r) {
-				segScript = "dev2"
-				break
-			}
-			if isThaiRune(r) {
-				segScript = "thai"
-				break
-			}
-			if isCJKRune(r) {
-				segScript = "hani"
-				break
-			}
-			if unicode.IsLetter(r) {
-				segScript = "latn"
-				break
+		segScript := firstComplex
+		if segScript == "" {
+			segScript = "DFLT"
+			for k := range seg {
+				r := seg[k].r
+				if isCJKRune(r) {
+					segScript = "hani"
+					break
+				}
+				if unicode.IsLetter(r) {
+					segScript = "latn"
+					break
+				}
 			}
 		}
 		switch {
@@ -4112,6 +4265,54 @@ func (c *fontCatalog) measureRunesWithOpenType(family string, weight int, bold, 
 					})
 				}
 			}
+		case segScript == "dev2":
+			workSeg := seg
+			hasPreBase := false
+			for k := range seg {
+				if seg[k].r == 0x093F {
+					hasPreBase = true
+					break
+				}
+			}
+			if hasPreBase {
+				segRunes := make([]rune, len(seg))
+				for k := range seg {
+					segRunes[k] = seg[k].r
+				}
+				order := reorderDevanagariIndices(segRunes)
+				reordered := make([]rawItem, len(seg))
+				for k, oi := range order {
+					reordered[k] = seg[oi]
+				}
+				workSeg = reordered
+			}
+			feats := buildOpenTypeGSUBFeatures("dev2", ot)
+			if !f.HasActiveGSUB("dev2", feats...) {
+				for k := range workSeg {
+					cl := text[workSeg[k].byteStart:workSeg[k].byteEnd]
+					if hasMirrored {
+						cl = string(workSeg[k].r)
+					}
+					shaped = append(shaped, shapedItem{
+						r:       workSeg[k].r,
+						cluster: cl,
+						face:    f,
+						gid:     workSeg[k].gid,
+						script:  "dev2",
+						isMark:  workSeg[k].isMark,
+						compIdx: -1,
+					})
+				}
+			} else {
+				gids := make([]uint16, len(workSeg))
+				for k := range workSeg {
+					gids[k] = workSeg[k].gid
+				}
+				out := f.ApplyGSUBFeaturesWithInfo("dev2", gids, feats...)
+				emitMapped(f, workSeg, "dev2", out, func(idx int) (int, int) {
+					return idx, idx + 1
+				})
+			}
 		default:
 			feats := buildOpenTypeGSUBFeatures(segScript, ot)
 			if !f.HasActiveGSUB(segScript, feats...) {
@@ -4149,6 +4350,17 @@ func (c *fontCatalog) measureRunesWithOpenType(family string, weight int, bold, 
 		}
 		s = e
 	}
+	hasComplexMark := false
+	for i := range shaped {
+		if shaped[i].isMark && complexMarkVerticalDir(shaped[i].r) != 0 {
+			hasComplexMark = true
+			break
+		}
+	}
+	var gposPositioned []bool
+	if hasComplexMark {
+		gposPositioned = make([]bool, 0, len(shaped))
+	}
 	glyphs := make([]positionedGlyph, 0, len(shaped))
 	x := 0.0
 	isSym := isSymbolFontFamily(family)
@@ -4157,6 +4369,9 @@ func (c *fontCatalog) measureRunesWithOpenType(family string, weight int, bold, 
 		it := shaped[s]
 		if it.zero {
 			glyphs = append(glyphs, positionedGlyph{X: x, Rune: it.r, Cluster: it.cluster})
+			if hasComplexMark {
+				gposPositioned = append(gposPositioned, false)
+			}
 			s++
 			continue
 		}
@@ -4177,6 +4392,9 @@ func (c *fontCatalog) measureRunesWithOpenType(family string, weight int, bold, 
 				Rune:    it.r,
 				Cluster: it.cluster,
 			})
+			if hasComplexMark {
+				gposPositioned = append(gposPositioned, false)
+			}
 			x += adv
 			s++
 			continue
@@ -4224,6 +4442,9 @@ func (c *fontCatalog) measureRunesWithOpenType(family string, weight int, bold, 
 					BitmapFormat:  bmpFmt,
 					BitmapMetrics: bmpMetrics,
 				})
+				if hasComplexMark {
+					gposPositioned = append(gposPositioned, false)
+				}
 				x += adv
 			}
 			s = e
@@ -4287,11 +4508,17 @@ func (c *fontCatalog) measureRunesWithOpenType(family string, weight int, bold, 
 				BitmapFormat:  bmpFmt,
 				BitmapMetrics: bmpMetrics,
 			})
+			if hasComplexMark {
+				gposPositioned = append(gposPositioned, gp.Attached || gp.XOffset != 0 || gp.YOffset != 0)
+			}
 			x += adv
 		}
 		s = e
 	}
 	totalW := x
+	if hasComplexMark {
+		totalW = adjustUnattachedComplexMarks(glyphs, gposPositioned, sizePt, totalW)
+	}
 	if rtl {
 		glyphs, totalW = reverseRTLGlyphClusters(glyphs)
 	}

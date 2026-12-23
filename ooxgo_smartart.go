@@ -48,6 +48,11 @@ const (
 	smartArtDefaultInsetTB  = 3.6
 	smartArtDefaultFontPt   = 11.0
 	smartArtLineHeightRatio = 1.22
+	smartArtCTData          = "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml"
+	smartArtCTLayout        = "application/vnd.openxmlformats-officedocument.drawingml.diagramLayout+xml"
+	smartArtCTQuickStyle    = "application/vnd.openxmlformats-officedocument.drawingml.diagramStyle+xml"
+	smartArtCTColors        = "application/vnd.openxmlformats-officedocument.drawingml.diagramColors+xml"
+	smartArtCTDrawing       = "application/vnd.ms-office.drawingml.diagramDrawing+xml"
 )
 
 // smartArtAccentSlots 定义SmartArt缺失颜色部件时的默认主题强调色槽位循环序列
@@ -55,6 +60,17 @@ var smartArtAccentSlots = [6]string{"accent1", "accent2", "accent3", "accent4", 
 
 // smartArtLayoutKind 表示SmartArt语义拓扑降级布局模式
 type smartArtLayoutKind uint8
+
+// SmartArtParts 保存自包含SmartArt图示的全部XML部件与内嵌图片资源
+type SmartArtParts struct {
+	DataXML       []byte
+	LayoutXML     []byte
+	QuickStyleXML []byte
+	ColorXML      []byte
+	DrawingXML    []byte
+	Images        map[string][]byte
+	ImageRels     map[string]string
+}
 
 // dmlDiagramRelIDs 保存DrawingML SmartArt图形关联的五类OPC关系标识
 type dmlDiagramRelIDs struct {
@@ -290,6 +306,27 @@ func extractSmartArtDrawingRelID(dataXML []byte) string {
 // 入参: data drawing部件XML字节, pkg OPC文档包, drawingPart drawing部件路径, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, bounds 目标绘制区域
 // 返回: []SceneElement 渲染后的场景元素切片
 func renderSmartArtDrawingXML(data []byte, pkg *opcPackage, drawingPart string, theme *themeData, clrMap map[string]string, fonts *fontCatalog, bounds gfxgo.Rect) []SceneElement {
+	var resolveBlip func(rid string) ([]byte, string, bool)
+	if pkg != nil && drawingPart != "" {
+		resolveBlip = func(rid string) ([]byte, string, bool) {
+			target, rok := pkg.resolveRel(drawingPart, rid)
+			if !rok || target == "" {
+				return nil, "", false
+			}
+			imgData, err := pkg.readPart(target)
+			if err != nil || len(imgData) == 0 {
+				return nil, "", false
+			}
+			return imgData, smartArtImageFormatFromPath(target, imgData), true
+		}
+	}
+	return renderSmartArtDrawingXMLWithResolver(data, resolveBlip, theme, clrMap, fonts, bounds)
+}
+
+// renderSmartArtDrawingXMLWithResolver 使用自定义图片解析回调渲染<dsp:drawing>预计算形状树
+// 入参: data drawing部件XML字节, resolveBlip 图片关系ID解析回调, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, bounds 目标绘制区域
+// 返回: []SceneElement 渲染后的场景元素切片
+func renderSmartArtDrawingXMLWithResolver(data []byte, resolveBlip func(rid string) ([]byte, string, bool), theme *themeData, clrMap map[string]string, fonts *fontCatalog, bounds gfxgo.Rect) []SceneElement {
 	if len(data) == 0 || bounds.Width() <= 0 || bounds.Height() <= 0 {
 		return nil
 	}
@@ -311,23 +348,564 @@ func renderSmartArtDrawingXML(data []byte, pkg *opcPackage, drawingPart string, 
 	tx := bounds.Min.X + (bounds.Width()-srcBounds.Width()*scale)*0.5 - srcBounds.Min.X*scale
 	ty := bounds.Min.Y + (bounds.Height()-srcBounds.Height()*scale)*0.5 - srcBounds.Min.Y*scale
 	fitMat := gfxgo.Translate(tx, ty).Mul(gfxgo.Scale(scale, scale))
-	var resolveBlip func(rid string) ([]byte, string, bool)
-	if pkg != nil && drawingPart != "" {
-		resolveBlip = func(rid string) ([]byte, string, bool) {
-			target, rok := pkg.resolveRel(drawingPart, rid)
-			if !rok || target == "" {
-				return nil, "", false
-			}
-			imgData, err := pkg.readPart(target)
-			if err != nil || len(imgData) == 0 {
-				return nil, "", false
-			}
-			return imgData, smartArtImageFormatFromPath(target, imgData), true
-		}
-	}
 	var out []SceneElement
 	renderSmartArtDrawNodes(nodes, fitMat, th, clrMap, fonts, resolveBlip, &out)
 	return out
+}
+
+// extractSmartArtParts 从OPC包完整提取SmartArt的五类XML部件及drawingN/dataN引用的全部内嵌图片资源
+// 入参: pkg OPC文档包, sourcePart 引用SmartArt的源部件路径, relIDs SmartArt五类关系标识
+// 返回: *SmartArtParts 脱离源包自包含的SmartArt资源包，未找到任何部件时返回nil
+func extractSmartArtParts(pkg *opcPackage, sourcePart string, relIDs dmlDiagramRelIDs) *SmartArtParts {
+	if pkg == nil {
+		return nil
+	}
+	parts := &SmartArtParts{}
+	readByRel := func(rid, fallbackRelType string) (string, []byte) {
+		if rid != "" {
+			if target, ok := pkg.resolveRel(sourcePart, rid); ok && target != "" {
+				if data, err := pkg.readPart(target); err == nil && len(data) > 0 {
+					return target, bytes.Clone(data)
+				}
+			}
+		}
+		if fallbackRelType != "" {
+			if rel, ok := pkg.firstRelByType(sourcePart, fallbackRelType); ok {
+				if target := pkg.resolveTarget(sourcePart, rel.Target); target != "" {
+					if data, err := pkg.readPart(target); err == nil && len(data) > 0 {
+						return target, bytes.Clone(data)
+					}
+				}
+			}
+		}
+		return "", nil
+	}
+	dataPart, dataXML := readByRel(relIDs.DataRID, relTypeDiagramData)
+	_, layoutXML := readByRel(relIDs.LayoutRID, relTypeDiagramLayout)
+	_, styleXML := readByRel(relIDs.QuickStyleRID, relTypeDiagramQuickStyle)
+	_, colorXML := readByRel(relIDs.ColorRID, relTypeDiagramColors)
+	drawingPart := locateSmartArtDrawingPart(pkg, sourcePart, relIDs, dataXML, dataPart)
+	var drawingXML []byte
+	if drawingPart != "" {
+		if raw, err := pkg.readPart(drawingPart); err == nil && len(raw) > 0 {
+			drawingXML = bytes.Clone(raw)
+		}
+	}
+	if len(dataXML) == 0 && len(layoutXML) == 0 && len(styleXML) == 0 && len(colorXML) == 0 && len(drawingXML) == 0 {
+		return nil
+	}
+	parts.DataXML = dataXML
+	parts.LayoutXML = layoutXML
+	parts.QuickStyleXML = styleXML
+	parts.ColorXML = colorXML
+	parts.DrawingXML = drawingXML
+	images := make(map[string][]byte)
+	imageRels := make(map[string]string)
+	targetToKey := make(map[string]string)
+	usedKeys := make(map[string]bool)
+	allocKey := func(target string, data []byte) string {
+		normTarget := normalizeOPCPartName(target)
+		if k, ok := targetToKey[normTarget]; ok {
+			return k
+		}
+		base := path.Base(cleanOPCPartPath(target))
+		if base == "" || base == "." || base == "/" {
+			base = "image.png"
+		}
+		key := base
+		if usedKeys[key] {
+			ext := path.Ext(base)
+			stem := strings.TrimSuffix(base, ext)
+			for n := 2; ; n++ {
+				cand := stem + "_" + strconv.Itoa(n) + ext
+				if !usedKeys[cand] {
+					key = cand
+					break
+				}
+			}
+		}
+		usedKeys[key] = true
+		targetToKey[normTarget] = key
+		images[key] = bytes.Clone(data)
+		return key
+	}
+	collectImages := func(ownerPart string, xmlPtr *[]byte) {
+		if ownerPart == "" {
+			return
+		}
+		rels, err := pkg.partRelsList(ownerPart)
+		if err != nil || len(rels) == 0 {
+			return
+		}
+		remap := make(map[string]string)
+		for _, rel := range rels {
+			if !matchRelType(rel.Type, relTypeImage) || rel.ID == "" || strings.EqualFold(rel.TargetMode, "External") {
+				continue
+			}
+			target := pkg.resolveTarget(ownerPart, rel.Target)
+			if target == "" {
+				continue
+			}
+			imgData, rerr := pkg.readPart(target)
+			if rerr != nil || len(imgData) == 0 {
+				continue
+			}
+			key := allocKey(target, imgData)
+			if existing, exists := imageRels[rel.ID]; !exists || existing == key {
+				imageRels[rel.ID] = key
+			} else {
+				newID := rel.ID
+				for n := 1; ; n++ {
+					cand := "rIdSaImg" + strconv.Itoa(n)
+					if _, clash := imageRels[cand]; !clash {
+						newID = cand
+						break
+					}
+				}
+				imageRels[newID] = key
+				remap[rel.ID] = newID
+			}
+		}
+		if len(remap) > 0 && xmlPtr != nil && len(*xmlPtr) > 0 {
+			*xmlPtr = remapVMLRelIDs(*xmlPtr, remap)
+		}
+	}
+	collectImages(drawingPart, &parts.DrawingXML)
+	collectImages(dataPart, &parts.DataXML)
+	if sourcePart != "" && (len(parts.DataXML) > 0 || len(parts.DrawingXML) > 0) {
+		if rels, err := pkg.partRelsList(sourcePart); err == nil {
+			for _, rel := range rels {
+				if !matchRelType(rel.Type, relTypeImage) || rel.ID == "" || strings.EqualFold(rel.TargetMode, "External") {
+					continue
+				}
+				if _, exists := imageRels[rel.ID]; exists {
+					continue
+				}
+				needle := []byte(`"` + rel.ID + `"`)
+				if !bytes.Contains(parts.DataXML, needle) && !bytes.Contains(parts.DrawingXML, needle) {
+					continue
+				}
+				if target := pkg.resolveTarget(sourcePart, rel.Target); target != "" {
+					if imgData, rerr := pkg.readPart(target); rerr == nil && len(imgData) > 0 {
+						imageRels[rel.ID] = allocKey(target, imgData)
+					}
+				}
+			}
+		}
+	}
+	if len(images) > 0 {
+		parts.Images = images
+	}
+	if len(imageRels) > 0 {
+		parts.ImageRels = imageRels
+	}
+	return parts
+}
+
+// renderSmartArtPartsToSceneElements 脱离源opcPackage独立将自包含SmartArtParts渲染为场景元素序列
+// 入参: parts 自包含SmartArt资源包指针, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, bounds 目标绘制区域
+// 返回: []SceneElement 渲染后的场景元素切片
+func renderSmartArtPartsToSceneElements(parts *SmartArtParts, theme *themeData, clrMap map[string]string, fonts *fontCatalog, bounds gfxgo.Rect) []SceneElement {
+	if parts == nil || bounds.Width() <= 0 || bounds.Height() <= 0 {
+		return nil
+	}
+	th := theme
+	if th == nil {
+		th = builtinDefaultTheme
+	}
+	var resolveBlip func(rid string) ([]byte, string, bool)
+	if len(parts.Images) > 0 {
+		resolveBlip = func(rid string) ([]byte, string, bool) {
+			if rid == "" {
+				return nil, "", false
+			}
+			key := rid
+			if mapped, ok := parts.ImageRels[rid]; ok && mapped != "" {
+				key = mapped
+			}
+			imgData, ok := parts.Images[key]
+			if !ok || len(imgData) == 0 {
+				return nil, "", false
+			}
+			return imgData, smartArtImageFormatFromPath(key, imgData), true
+		}
+	}
+	if len(parts.DrawingXML) > 0 {
+		if elems := renderSmartArtDrawingXMLWithResolver(parts.DrawingXML, resolveBlip, th, clrMap, fonts, bounds); len(elems) > 0 {
+			return elems
+		}
+	}
+	if len(parts.DataXML) > 0 {
+		return renderSmartArtDataFallback(parts.DataXML, parts.LayoutXML, parts.ColorXML, th, clrMap, fonts, bounds, resolveBlip)
+	}
+	return nil
+}
+
+// extractSmartArtText 从自包含SmartArtParts中提取完整可读文本内容
+// 入参: parts 自包含SmartArt资源包指针
+// 返回: string 按节点换行拼接的纯文本内容
+func extractSmartArtText(parts *SmartArtParts) string {
+	if parts == nil {
+		return ""
+	}
+	var lines []string
+	if len(parts.DataXML) > 0 {
+		roots := parseSmartArtDataModel(parts.DataXML)
+		var walk func(nodes []*smartArtDataNode)
+		walk = func(nodes []*smartArtDataNode) {
+			for _, n := range nodes {
+				if n == nil {
+					continue
+				}
+				if t := strings.TrimSpace(n.text); t != "" {
+					lines = append(lines, t)
+				}
+				if len(n.children) > 0 {
+					walk(n.children)
+				}
+			}
+		}
+		walk(roots)
+	}
+	if len(lines) == 0 && len(parts.DrawingXML) > 0 {
+		nodes := parseSmartArtDrawingTree(parts.DrawingXML)
+		var walkDraw func(list []*smartArtDrawNode)
+		walkDraw = func(list []*smartArtDrawNode) {
+			for _, n := range list {
+				if n == nil {
+					continue
+				}
+				if n.txBody != nil {
+					for _, p := range n.txBody.paras {
+						var sb strings.Builder
+						for _, r := range p.runs {
+							sb.WriteString(r.text)
+						}
+						if t := strings.TrimSpace(sb.String()); t != "" {
+							lines = append(lines, t)
+						}
+					}
+				}
+				if len(n.children) > 0 {
+					walkDraw(n.children)
+				}
+			}
+		}
+		walkDraw(nodes)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// smartArtReplaceXMLTextNodes 在保留XML全部标签与格式属性前提下精准替换DrawingML段落内<a:t>文本节点(支持跨Run拆分占位符)
+// 入参: rawXML 原始XML字节, keys 按长度降序排列的待替换键切片, replacements 替换映射表
+// 返回: []byte 替换后的XML字节, int 实际替换次数
+func smartArtReplaceXMLTextNodes(rawXML []byte, keys []string, replacements map[string]string) ([]byte, int) {
+	if len(rawXML) == 0 || len(keys) == 0 {
+		return rawXML, 0
+	}
+	type textSpan struct {
+		innerStart int
+		innerEnd   int
+		text       string
+	}
+	type paraGroup struct {
+		spans []textSpan
+	}
+	sc := newXMLScanner(rawXML)
+	var groups []paraGroup
+	var curPara *paraGroup
+	paraDepth := 0
+	for sc.next() {
+		switch sc.kind {
+		case xmlStart:
+			if sc.isLocal("p") {
+				paraDepth++
+				if paraDepth == 1 {
+					groups = append(groups, paraGroup{})
+					curPara = &groups[len(groups)-1]
+				}
+			} else if paraDepth > 0 && sc.isLocal("t") {
+				innerStart := sc.pos
+				txt := sc.readElementText()
+				innerEnd := sc.tagStart
+				if innerStart >= 0 && innerEnd >= innerStart && innerEnd <= len(rawXML) && curPara != nil {
+					curPara.spans = append(curPara.spans, textSpan{innerStart: innerStart, innerEnd: innerEnd, text: txt})
+				}
+			}
+		case xmlEnd:
+			if sc.isLocal("p") && paraDepth > 0 {
+				paraDepth--
+				if paraDepth == 0 {
+					curPara = nil
+				}
+			}
+		}
+	}
+	if len(groups) == 0 {
+		return rawXML, 0
+	}
+	type editPatch struct {
+		start int
+		end   int
+		val   string
+	}
+	var patches []editPatch
+	totalCount := 0
+	for _, grp := range groups {
+		if len(grp.spans) == 0 {
+			continue
+		}
+		spanModified := false
+		for i := range grp.spans {
+			cur := grp.spans[i].text
+			cnt := 0
+			for _, k := range keys {
+				if n := strings.Count(cur, k); n > 0 {
+					cur = strings.ReplaceAll(cur, k, replacements[k])
+					cnt += n
+				}
+			}
+			if cnt > 0 {
+				grp.spans[i].text = cur
+				patches = append(patches, editPatch{start: grp.spans[i].innerStart, end: grp.spans[i].innerEnd, val: cur})
+				totalCount += cnt
+				spanModified = true
+			}
+		}
+		if len(grp.spans) > 1 {
+			var joined strings.Builder
+			for _, sp := range grp.spans {
+				joined.WriteString(sp.text)
+			}
+			full := joined.String()
+			crossCnt := 0
+			for _, k := range keys {
+				if n := strings.Count(full, k); n > 0 {
+					full = strings.ReplaceAll(full, k, replacements[k])
+					crossCnt += n
+				}
+			}
+			if crossCnt > 0 {
+				if spanModified {
+					keep := patches[:0]
+					firstStart := grp.spans[0].innerStart
+					lastEnd := grp.spans[len(grp.spans)-1].innerEnd
+					for _, pt := range patches {
+						if pt.start < firstStart || pt.end > lastEnd {
+							keep = append(keep, pt)
+						}
+					}
+					patches = keep
+				}
+				patches = append(patches, editPatch{start: grp.spans[0].innerStart, end: grp.spans[0].innerEnd, val: full})
+				for i := 1; i < len(grp.spans); i++ {
+					patches = append(patches, editPatch{start: grp.spans[i].innerStart, end: grp.spans[i].innerEnd, val: ""})
+				}
+				totalCount += crossCnt
+			}
+		}
+	}
+	if len(patches) == 0 {
+		return rawXML, 0
+	}
+	sort.Slice(patches, func(i, j int) bool { return patches[i].start < patches[j].start })
+	out := make([]byte, 0, len(rawXML)+64)
+	cursor := 0
+	for _, pt := range patches {
+		if pt.start < cursor {
+			continue
+		}
+		out = append(out, rawXML[cursor:pt.start]...)
+		out = appendXMLEscaped(out, pt.val)
+		cursor = pt.end
+	}
+	out = append(out, rawXML[cursor:]...)
+	return out, totalCount
+}
+
+// replaceSmartArtText 同时精准替换SmartArtParts的DataXML与DrawingXML中的<a:t>文本节点并返回替换次数
+// 入参: parts 自包含SmartArt资源包指针, replacements 旧文本到新文本的映射表
+// 返回: int 替换发生的逻辑次数
+func replaceSmartArtText(parts *SmartArtParts, replacements map[string]string) int {
+	if parts == nil || len(replacements) == 0 {
+		return 0
+	}
+	keys := make([]string, 0, len(replacements))
+	for k := range replacements {
+		if k != "" {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return 0
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if len(keys[i]) != len(keys[j]) {
+			return len(keys[i]) > len(keys[j])
+		}
+		return keys[i] < keys[j]
+	})
+	var dataCount, drawCount int
+	if len(parts.DataXML) > 0 {
+		parts.DataXML, dataCount = smartArtReplaceXMLTextNodes(parts.DataXML, keys, replacements)
+	}
+	if len(parts.DrawingXML) > 0 {
+		parts.DrawingXML, drawCount = smartArtReplaceXMLTextNodes(parts.DrawingXML, keys, replacements)
+	}
+	if dataCount >= drawCount {
+		return dataCount
+	}
+	return drawCount
+}
+
+// smartArtMediaContentType 按图片扩展名与二进制魔数推断标准MIME内容类型与扩展名
+// 入参: name 文件名, data 图片原始字节
+// 返回: string 扩展名(不含点), string MIME内容类型
+func smartArtMediaContentType(name string, data []byte) (string, string) {
+	ext := strings.TrimPrefix(strings.ToLower(path.Ext(name)), ".")
+	if ext == "" {
+		ext = strings.ToLower(smartArtImageFormatFromPath(name, data))
+	}
+	switch ext {
+	case "jpg", "jpeg":
+		return ext, "image/jpeg"
+	case "gif":
+		return "gif", "image/gif"
+	case "webp":
+		return "webp", "image/webp"
+	case "svg":
+		return "svg", "image/svg+xml"
+	case "emf":
+		return "emf", "image/x-emf"
+	case "wmf":
+		return "wmf", "image/x-wmf"
+	case "bmp":
+		return "bmp", "image/bmp"
+	case "tif", "tiff":
+		return ext, "image/tiff"
+	default:
+		return "png", "image/png"
+	}
+}
+
+// writeSmartArtParts 将自包含SmartArtParts无损写出到OPC容器并自动注册媒体文件与部件关系
+// 入参: ow OPC容器写出器, partPrefix 宿主根路径前缀(如"word"或"ppt"), seq 起始序号, parts 自包含SmartArt资源包指针
+// 返回: string data部件路径, string layout部件路径, string quickStyle部件路径, string colors部件路径, string drawing部件路径
+func writeSmartArtParts(ow *opcWriter, partPrefix string, seq int, parts *SmartArtParts) (dataTarget, layoutTarget, styleTarget, colorTarget, drawingTarget string) {
+	if ow == nil || parts == nil {
+		return "", "", "", "", ""
+	}
+	prefix := strings.Trim(cleanOPCPartPath(partPrefix), "/")
+	joinPart := func(rel string) string {
+		if prefix == "" {
+			return rel
+		}
+		return prefix + "/" + rel
+	}
+	idx := seq
+	if idx <= 0 {
+		idx = 1
+	}
+	for {
+		s := strconv.Itoa(idx)
+		if !ow.hasPart(joinPart("diagrams/data"+s+".xml")) &&
+			!ow.hasPart(joinPart("diagrams/layout"+s+".xml")) &&
+			!ow.hasPart(joinPart("diagrams/quickStyle"+s+".xml")) &&
+			!ow.hasPart(joinPart("diagrams/colors"+s+".xml")) &&
+			!ow.hasPart(joinPart("diagrams/drawing"+s+".xml")) {
+			break
+		}
+		idx++
+	}
+	numStr := strconv.Itoa(idx)
+	if len(parts.DataXML) > 0 {
+		dataTarget = joinPart("diagrams/data" + numStr + ".xml")
+		ow.addPart(dataTarget, smartArtCTData, bytes.Clone(parts.DataXML))
+	}
+	if len(parts.LayoutXML) > 0 {
+		layoutTarget = joinPart("diagrams/layout" + numStr + ".xml")
+		ow.addPart(layoutTarget, smartArtCTLayout, bytes.Clone(parts.LayoutXML))
+	}
+	if len(parts.QuickStyleXML) > 0 {
+		styleTarget = joinPart("diagrams/quickStyle" + numStr + ".xml")
+		ow.addPart(styleTarget, smartArtCTQuickStyle, bytes.Clone(parts.QuickStyleXML))
+	}
+	if len(parts.ColorXML) > 0 {
+		colorTarget = joinPart("diagrams/colors" + numStr + ".xml")
+		ow.addPart(colorTarget, smartArtCTColors, bytes.Clone(parts.ColorXML))
+	}
+	if len(parts.DrawingXML) > 0 {
+		drawingTarget = joinPart("diagrams/drawing" + numStr + ".xml")
+		ow.addPart(drawingTarget, smartArtCTDrawing, bytes.Clone(parts.DrawingXML))
+	}
+	if len(parts.Images) > 0 {
+		imgKeys := make([]string, 0, len(parts.Images))
+		for k := range parts.Images {
+			imgKeys = append(imgKeys, k)
+		}
+		sort.Strings(imgKeys)
+		keyToMediaName := make(map[string]string, len(imgKeys))
+		for _, k := range imgKeys {
+			imgData := parts.Images[k]
+			if len(imgData) == 0 {
+				continue
+			}
+			base := path.Base(cleanOPCPartPath(k))
+			if base == "" || base == "." || base == "/" {
+				base = "image.png"
+			}
+			mediaName := base
+			mediaPath := joinPart("media/" + mediaName)
+			if ow.hasPart(mediaPath) {
+				ext := path.Ext(base)
+				stem := strings.TrimSuffix(base, ext)
+				for n := 1; ; n++ {
+					cand := stem + "_sa" + numStr + "_" + strconv.Itoa(n) + ext
+					candPath := joinPart("media/" + cand)
+					if !ow.hasPart(candPath) {
+						mediaName = cand
+						mediaPath = candPath
+						break
+					}
+				}
+			}
+			ext, mime := smartArtMediaContentType(mediaName, imgData)
+			ow.setDefaultContentType(ext, mime)
+			ow.addPart(mediaPath, mime, bytes.Clone(imgData))
+			keyToMediaName[k] = mediaName
+		}
+		relIDs := make([]string, 0, len(parts.ImageRels))
+		for rid := range parts.ImageRels {
+			relIDs = append(relIDs, rid)
+		}
+		sort.Strings(relIDs)
+		for _, rid := range relIDs {
+			mediaName := keyToMediaName[parts.ImageRels[rid]]
+			if mediaName == "" {
+				continue
+			}
+			relTarget := "../media/" + mediaName
+			needle := []byte(`"` + rid + `"`)
+			bound := false
+			if drawingTarget != "" && bytes.Contains(parts.DrawingXML, needle) {
+				ow.addPartRel(drawingTarget, rid, relTypeImage, relTarget)
+				bound = true
+			}
+			if dataTarget != "" && bytes.Contains(parts.DataXML, needle) {
+				ow.addPartRel(dataTarget, rid, relTypeImage, relTarget)
+				bound = true
+			}
+			if !bound {
+				if drawingTarget != "" {
+					ow.addPartRel(drawingTarget, rid, relTypeImage, relTarget)
+				}
+				if dataTarget != "" {
+					ow.addPartRel(dataTarget, rid, relTypeImage, relTarget)
+				}
+			}
+		}
+	}
+	return dataTarget, layoutTarget, styleTarget, colorTarget, drawingTarget
 }
 
 // parseSmartArtDrawingTree 从<dsp:drawing>XML解析完整的顶级形状节点树
@@ -1834,36 +2412,34 @@ func parseSmartArtDataModel(dataXML []byte) []*smartArtDataNode {
 			if sc.kind == xmlStart {
 				ptDepth := 1
 				var curPara strings.Builder
-				inPara := false
+				paraDepth := 0
 				for ptDepth > 0 && sc.next() {
 					switch sc.kind {
 					case xmlStart, xmlSelfClose:
-						if sc.isLocal("p") {
-							inPara = true
-							curPara.Reset()
+						if sc.isLocal("p") && sc.kind == xmlStart {
+							paraDepth++
+							if paraDepth == 1 {
+								curPara.Reset()
+							}
 						} else if sc.isLocal("blip") {
 							if rid := sc.attrValue("embed"); rid != "" && nd.blipRID == "" {
 								nd.blipRID = rid
 							}
-						} else if sc.isLocal("t") && sc.kind == xmlStart {
-							txt := sc.readElementText()
-							if inPara {
-								curPara.WriteString(txt)
-							} else {
-								nd.lines = append(nd.lines, txt)
-							}
+						} else if paraDepth > 0 && sc.isLocal("t") && sc.kind == xmlStart {
+							curPara.WriteString(sc.readElementText())
 							continue
 						}
 						if sc.kind == xmlStart {
 							ptDepth++
 						}
 					case xmlEnd:
-						if sc.isLocal("p") && inPara {
-							line := strings.TrimSpace(curPara.String())
-							if line != "" {
-								nd.lines = append(nd.lines, line)
+						if sc.isLocal("p") && paraDepth > 0 {
+							paraDepth--
+							if paraDepth == 0 {
+								if line := strings.TrimSpace(curPara.String()); line != "" {
+									nd.lines = append(nd.lines, line)
+								}
 							}
-							inPara = false
 						}
 						ptDepth--
 					}

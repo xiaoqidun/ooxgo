@@ -121,7 +121,7 @@ var dmlPatternBits = map[string][8]uint8{
 }
 
 // errRenderCacheFlightPanicked 表示渲染缓存singleFlight执行者发生panic导致本次并发加载中止
-var errRenderCacheFlightPanicked = errors.New("ooxgo: render cache flight panicked")
+var errRenderCacheFlightPanicked = errors.New("render cache flight panicked")
 
 // vertPunctKind 定义东亚竖排标点修正模式
 type vertPunctKind uint8
@@ -1578,7 +1578,7 @@ func resolvePageBackground(page *PageScene, opts RenderOptions) gfxgo.Color {
 // 返回: int 输出像素宽度, int 输出像素高度, float64 有效像素缩放倍率, gfxgo.Matrix 逻辑到像素视口变换矩阵, error 页面或视口尺寸非法错误
 func computePageViewport(page *PageScene, opts RenderOptions) (pxW, pxH int, scale float64, transform gfxgo.Matrix, err error) {
 	if page == nil || page.Width <= 0 || page.Height <= 0 {
-		return 0, 0, 0, gfxgo.Matrix{}, fmt.Errorf("ooxgo: empty page dimensions")
+		return 0, 0, 0, gfxgo.Matrix{}, fmt.Errorf("empty page dimensions")
 	}
 	dpi := opts.DPI
 	if dpi <= 0 {
@@ -1591,7 +1591,7 @@ func computePageViewport(page *PageScene, opts RenderOptions) (pxW, pxH int, sca
 	scale = (dpi / 72.0) * mul
 	if opts.Region != nil {
 		if opts.Region.Empty() {
-			return 0, 0, 0, gfxgo.Matrix{}, fmt.Errorf("ooxgo: empty render region")
+			return 0, 0, 0, gfxgo.Matrix{}, fmt.Errorf("empty render region")
 		}
 		pxW = opts.Region.Dx()
 		pxH = opts.Region.Dy()
@@ -2097,7 +2097,7 @@ func buildTextRenderDataCore(t *SceneText, fonts *fontCatalog, imgCache *renderI
 	if t.Vertical && vMode == "" {
 		vMode = "eaVert"
 	}
-	isStackVert := t.Vertical && (vMode == "eaVert" || vMode == "wordArtVert")
+	isStackVert := t.Vertical && isVerticalStackMode(vMode)
 	curY := baseY
 	colTop := baseY - ascMetric
 	colBot := colTop
@@ -2385,6 +2385,9 @@ func buildTextRenderDataCore(t *SceneText, fonts *fontCatalog, imgCache *renderI
 		colH := colBot - colTop
 		if uStyle != "" && colH > 0 {
 			ux := t.X + colW + math.Max(size*0.10, 0.8)
+			if vMode == "mongolianVert" {
+				ux = t.X - math.Max(size*0.10, 0.8) - thick
+			}
 			if uStyle == "words" {
 				var lp gfxgo.PathBuilder
 				for _, sl := range vertSlots {
@@ -2560,12 +2563,8 @@ func recordSceneText(rec *gfxgo.Recorder, t *SceneText, rc *renderContext) {
 	if !t.Matrix.IsZero() && !t.Matrix.IsIdentity() {
 		localMat = t.Matrix
 	}
-	if t.Vertical && (t.VerticalMode == "vert" || t.VerticalMode == "vert270") {
-		if t.VerticalMode == "vert" {
-			localMat = localMat.Mul(gfxgo.Translate(t.X+t.Height, t.Y).Mul(gfxgo.Rotate(math.Pi * 0.5)).Mul(gfxgo.Translate(-t.X, -t.Y)))
-		} else {
-			localMat = localMat.Mul(gfxgo.Translate(t.X, t.Y+t.Width).Mul(gfxgo.Rotate(-math.Pi * 0.5)).Mul(gfxgo.Translate(-t.X, -t.Y)))
-		}
+	if t.Vertical && isVerticalRotateMode(t.VerticalMode) {
+		localMat = localMat.Mul(verticalRotateMatrix(t))
 	}
 	hasMat := !localMat.IsZero() && !localMat.IsIdentity()
 	rec.Save()
@@ -3156,7 +3155,7 @@ func renderSceneToSVGCore(ctx context.Context, page *PageScene, w io.Writer, opt
 		return err
 	}
 	if page.Width <= 0 || page.Height <= 0 {
-		return fmt.Errorf("ooxgo: empty page dimensions")
+		return fmt.Errorf("empty page dimensions")
 	}
 	prec := opts.Precision
 	if prec <= 0 {
@@ -3373,6 +3372,34 @@ func svgBoundsNeedsUserSpaceFilter(b gfxgo.Rect) bool {
 	return b.Max.X-b.Min.X <= 1e-4 || b.Max.Y-b.Min.Y <= 1e-4
 }
 
+// isVerticalStackMode 判断竖排模式是否采用逐字垂直堆叠排版（含eaVert/mongolianVert/wordArtVert/wordArtVertRtl）
+// 入参: mode 场景文本VerticalMode字段值
+// 返回: bool 是否为逐字栈式竖排模式
+func isVerticalStackMode(mode string) bool {
+	switch mode {
+	case "", "eaVert", "mongolianVert", "wordArtVert", "wordArtVertRtl":
+		return true
+	}
+	return false
+}
+
+// isVerticalRotateMode 判断竖排模式是否采用整段90度或270度旋转变换（vert/vert270）
+// 入参: mode 场景文本VerticalMode字段值
+// 返回: bool 是否为整段旋转竖排模式
+func isVerticalRotateMode(mode string) bool {
+	return mode == "vert" || mode == "vert270"
+}
+
+// verticalRotateMatrix 构造vert(+90度)或vert270(-90度)整段旋转竖排的局部变换矩阵
+// 入参: t 场景文本图元
+// 返回: gfxgo.Matrix 局部旋转仿射矩阵
+func verticalRotateMatrix(t *SceneText) gfxgo.Matrix {
+	if t.VerticalMode == "vert" {
+		return gfxgo.Translate(t.X+t.Height, t.Y).Mul(gfxgo.Rotate(math.Pi * 0.5)).Mul(gfxgo.Translate(-t.X, -t.Y))
+	}
+	return gfxgo.Translate(t.X, t.Y+t.Width).Mul(gfxgo.Rotate(-math.Pi * 0.5)).Mul(gfxgo.Translate(-t.X, -t.Y))
+}
+
 // estimateTextBounds 估算SceneText在局部空间中的包围盒
 // 入参: t 场景文本图元, fonts 字体目录
 // 返回: gfxgo.Rect 估算局部包围盒
@@ -3384,10 +3411,41 @@ func estimateTextBounds(t *SceneText, fonts *fontCatalog) gfxgo.Rect {
 	if size <= 0 {
 		size = 11
 	}
+	scaleX := t.CharScaleX
+	if scaleX <= 0 {
+		scaleX = 1.0
+	}
+	if t.Vertical && isVerticalStackMode(t.VerticalMode) {
+		w := t.Width
+		if w <= 0 {
+			w = size * scaleX
+		}
+		h := t.Height
+		if h <= 0 {
+			if fonts != nil && t.Text != "" {
+				vMode := t.VerticalMode
+				if vMode == "" {
+					vMode = "eaVert"
+				}
+				_, h = fonts.measureVerticalText(t.FontFamily, t.Weight, t.Bold, t.Italic, size, t.CharSpacing, scaleX, t.Text, vMode, t.Lang)
+			}
+			if h <= 0 {
+				cnt := len(t.Glyphs)
+				if cnt == 0 && t.Text != "" {
+					cnt = len([]rune(t.Text))
+				}
+				if cnt == 0 {
+					cnt = 1
+				}
+				h = float64(cnt) * size * 1.12
+			}
+		}
+		return gfxgo.RectXYWH(t.X, t.Y, w, h)
+	}
 	w := t.Width
 	if w <= 0 {
 		if fonts != nil && t.Text != "" {
-			w = fonts.measureTextWithWeight(t.FontFamily, t.Weight, t.Bold, t.Italic, size, t.Text)
+			w = fonts.measureTextWithWeight(t.FontFamily, t.Weight, t.Bold, t.Italic, size, t.Text) * scaleX
 		} else {
 			w = size
 		}
@@ -3440,13 +3498,8 @@ func estimateElementsBounds(elems []SceneElement, fonts *fontCatalog) gfxgo.Rect
 			if el.Text != nil {
 				b := estimateTextBounds(el.Text, fonts)
 				m := el.Text.Matrix
-				if el.Text.Vertical && (el.Text.VerticalMode == "vert" || el.Text.VerticalMode == "vert270") {
-					var rm gfxgo.Matrix
-					if el.Text.VerticalMode == "vert" {
-						rm = gfxgo.Translate(el.Text.X+el.Text.Height, el.Text.Y).Mul(gfxgo.Rotate(math.Pi * 0.5)).Mul(gfxgo.Translate(-el.Text.X, -el.Text.Y))
-					} else {
-						rm = gfxgo.Translate(el.Text.X, el.Text.Y+el.Text.Width).Mul(gfxgo.Rotate(-math.Pi * 0.5)).Mul(gfxgo.Translate(-el.Text.X, -el.Text.Y))
-					}
+				if el.Text.Vertical && isVerticalRotateMode(el.Text.VerticalMode) {
+					rm := verticalRotateMatrix(el.Text)
 					if m.IsZero() || m.IsIdentity() {
 						m = rm
 					} else {
@@ -5443,13 +5496,8 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 	if hasActiveEffects(t.Effects) && (t.Effects.Reflection != nil || hasScaledOuterShadow(t.Effects)) {
 		b := estimateTextBounds(t, w.fonts)
 		m := t.Matrix
-		if t.Vertical && (t.VerticalMode == "vert" || t.VerticalMode == "vert270") {
-			var rm gfxgo.Matrix
-			if t.VerticalMode == "vert" {
-				rm = gfxgo.Translate(t.X+t.Height, t.Y).Mul(gfxgo.Rotate(math.Pi * 0.5)).Mul(gfxgo.Translate(-t.X, -t.Y))
-			} else {
-				rm = gfxgo.Translate(t.X, t.Y+t.Width).Mul(gfxgo.Rotate(-math.Pi * 0.5)).Mul(gfxgo.Translate(-t.X, -t.Y))
-			}
+		if t.Vertical && isVerticalRotateMode(t.VerticalMode) {
+			rm := verticalRotateMatrix(t)
 			if m.IsZero() || m.IsIdentity() {
 				m = rm
 			} else {
@@ -5531,16 +5579,10 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 		}
 		uStyle := effectiveUnderlineStyle(t)
 		hasCustomDecor := (uStyle != "" && uStyle != "single") || t.UnderlineColor != nil || t.DoubleStrike || (t.EmphasisMark != "" && t.EmphasisMark != "none") || (t.Vertical && (uStyle != "" || t.Strikeout))
-		isVertRot := t.Vertical && (t.VerticalMode == "vert" || t.VerticalMode == "vert270")
+		isVertRot := t.Vertical && isVerticalRotateMode(t.VerticalMode)
 		if isVertRot {
-			var rotMat gfxgo.Matrix
-			if t.VerticalMode == "vert" {
-				rotMat = gfxgo.Translate(t.X+t.Height, t.Y).Mul(gfxgo.Rotate(math.Pi * 0.5)).Mul(gfxgo.Translate(-t.X, -t.Y))
-			} else {
-				rotMat = gfxgo.Translate(t.X, t.Y+t.Width).Mul(gfxgo.Rotate(-math.Pi * 0.5)).Mul(gfxgo.Translate(-t.X, -t.Y))
-			}
 			w.body.WriteString(`<g`)
-			w.writeMatrixAttr(&w.body, rotMat)
+			w.writeMatrixAttr(&w.body, verticalRotateMatrix(t))
 			w.body.WriteByte('>')
 		}
 		w.body.WriteString(`<text x="`)
@@ -5566,9 +5608,14 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 			w.body.WriteString(` font-style="italic"`)
 		}
 		if t.Vertical && !isVertRot {
-			if t.VerticalMode == "wordArtVert" {
+			switch t.VerticalMode {
+			case "wordArtVert":
+				w.body.WriteString(` writing-mode="vertical-lr" text-orientation="upright"`)
+			case "wordArtVertRtl":
 				w.body.WriteString(` writing-mode="vertical-rl" text-orientation="upright"`)
-			} else {
+			case "mongolianVert":
+				w.body.WriteString(` writing-mode="vertical-lr"`)
+			default:
 				w.body.WriteString(` writing-mode="vertical-rl"`)
 			}
 		}
@@ -5670,16 +5717,10 @@ func (w *svgSceneWriter) writeTextAsPaths(t *SceneText, size, _ float64) {
 	if t.Fill != nil && t.Fill.Kind != ScenePaintNone {
 		fillAttr, fillOp = w.resolveSVGPaint(*t.Fill)
 	}
-	rotWrap := t.Vertical && (t.VerticalMode == "vert" || t.VerticalMode == "vert270")
+	rotWrap := t.Vertical && isVerticalRotateMode(t.VerticalMode)
 	if rotWrap {
-		var rotMat gfxgo.Matrix
-		if t.VerticalMode == "vert" {
-			rotMat = gfxgo.Translate(t.X+t.Height, t.Y).Mul(gfxgo.Rotate(math.Pi * 0.5)).Mul(gfxgo.Translate(-t.X, -t.Y))
-		} else {
-			rotMat = gfxgo.Translate(t.X, t.Y+t.Width).Mul(gfxgo.Rotate(-math.Pi * 0.5)).Mul(gfxgo.Translate(-t.X, -t.Y))
-		}
 		w.body.WriteString(`<g`)
-		w.writeMatrixAttr(&w.body, rotMat)
+		w.writeMatrixAttr(&w.body, verticalRotateMatrix(t))
 		w.body.WriteByte('>')
 	}
 	tr := buildTextRenderDataWithDPI(t, w.fonts, w.fallbackDPI)
