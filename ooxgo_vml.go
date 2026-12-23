@@ -1816,7 +1816,7 @@ func renderVMLShapesToScene(shapes []vmlShape, ctx vmlRenderContext) ([]SceneEle
 		return nil, nil
 	}
 	if ctx.fonts == nil {
-		ctx.fonts = defaultMetafileFonts
+		ctx.fonts = getDefaultMetafileFonts()
 	}
 	type indexedShape struct {
 		idx   int

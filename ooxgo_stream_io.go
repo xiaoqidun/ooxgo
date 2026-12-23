@@ -50,30 +50,40 @@ type xmlStreamNSBinding struct {
 	depth  int
 }
 
+// xmlAttrSpan 记录单遍扫描开始标签时单个属性名与属性值相对tokStart的字节偏移区间
+type xmlAttrSpan struct {
+	nameStart int
+	nameEnd   int
+	valStart  int
+	valEnd    int
+}
+
 // xmlStreamScanner 提供面向io.Reader的增量滑动缓冲零反射XML扫描器
 type xmlStreamScanner struct {
-	r             io.Reader
-	buf           []byte
-	pos           int
-	end           int
-	tokStart      int
-	eof           bool
-	readErr       error
-	bomChecked    bool
-	inCDATAStream bool
-	depth         int
-	pendingPop    bool
-	kind          xmlEventKind
-	rawName       []byte
-	local         []byte
-	text          []byte
-	attrs         []xmlAttr
-	attrScratch   [16]xmlAttr
-	nsStack       []xmlStreamNSBinding
-	nsScratch     [16]xmlStreamNSBinding
-	inCDATA       bool
-	capture       *bytes.Buffer
-	capPos        int
+	r               io.Reader
+	buf             []byte
+	pos             int
+	end             int
+	tokStart        int
+	eof             bool
+	readErr         error
+	bomChecked      bool
+	inCDATAStream   bool
+	depth           int
+	pendingPop      bool
+	kind            xmlEventKind
+	rawName         []byte
+	local           []byte
+	text            []byte
+	attrs           []xmlAttr
+	attrScratch     [16]xmlAttr
+	attrSpanScratch [16]xmlAttrSpan
+	nsStack         []xmlStreamNSBinding
+	nsScratch       [16]xmlStreamNSBinding
+	textScratch     []byte
+	inCDATA         bool
+	capture         *bytes.Buffer
+	capPos          int
 }
 
 // opcStreamOverride 记录流式OPC写出器已写入部件的Override内容类型
@@ -634,122 +644,197 @@ func (s *xmlStreamScanner) scanEndTag() bool {
 	return true
 }
 
-// scanStartTag 流式扫描并解析完整XML开始或自闭合标签及属性与命名空间绑定
+// ensureRel 确保相对当前tokStart的rel偏移处至少有一字节可读或已到达流末尾
+// 入参: rel 相对s.tokStart的字节偏移
+// 返回: bool 是否存在可读字节
+func (s *xmlStreamScanner) ensureRel(rel int) bool {
+	for s.tokStart+rel >= s.end {
+		if _, ok := s.fillMore(s.tokStart); !ok {
+			return s.tokStart+rel < s.end
+		}
+	}
+	return true
+}
+
+// scanStartTag 单遍零分配状态机流式扫描并解析XML开始或自闭合标签及属性与命名空间绑定
 // 返回: bool 是否成功解析开始或自闭合标签事件
 func (s *xmlStreamScanner) scanStartTag() bool {
 	s.tokStart = s.pos
-	scanPos := s.pos + 1
-	var quote byte
-	tagEnd := -1
+	rel := 1
+	nameStart := 1
 	for {
-		for scanPos < s.end {
-			b := s.buf[scanPos]
-			if quote != 0 {
-				if b == quote {
-					quote = 0
-				}
-				scanPos++
-				continue
-			}
-			if b == '"' || b == '\'' {
-				quote = b
-				scanPos++
-				continue
-			}
-			if b == '>' {
-				tagEnd = scanPos + 1
+		base := s.tokStart
+		avail := s.end - base
+		data := s.buf
+		for rel < avail {
+			b := data[base+rel]
+			if isXMLSpace(b) || b == '>' || b == '/' {
 				break
 			}
-			scanPos++
+			rel++
 		}
-		if tagEnd >= 0 {
+		if rel < avail {
 			break
 		}
-		if s.eof {
-			tagEnd = s.end
+		if !s.ensureRel(rel) {
 			break
 		}
-		shifted, _ := s.fillMore(s.tokStart)
-		scanPos -= shifted
 	}
+	nameEnd := rel
+	spans := s.attrSpanScratch[:0]
+	selfClose := false
+	for {
+		for {
+			base := s.tokStart
+			avail := s.end - base
+			data := s.buf
+			for rel < avail && isXMLSpace(data[base+rel]) {
+				rel++
+			}
+			if rel < avail || !s.ensureRel(rel) {
+				break
+			}
+		}
+		if s.tokStart+rel >= s.end {
+			break
+		}
+		b := s.buf[s.tokStart+rel]
+		if b == '>' {
+			rel++
+			break
+		}
+		if b == '/' {
+			selfClose = true
+			rel++
+			for {
+				base := s.tokStart
+				avail := s.end - base
+				data := s.buf
+				for rel < avail && isXMLSpace(data[base+rel]) {
+					rel++
+				}
+				if rel < avail || !s.ensureRel(rel) {
+					break
+				}
+			}
+			if s.tokStart+rel < s.end && s.buf[s.tokStart+rel] == '>' {
+				rel++
+			}
+			break
+		}
+		anStart := rel
+		for {
+			base := s.tokStart
+			avail := s.end - base
+			data := s.buf
+			for rel < avail {
+				c := data[base+rel]
+				if isXMLSpace(c) || c == '=' || c == '>' || c == '/' {
+					break
+				}
+				rel++
+			}
+			if rel < avail || !s.ensureRel(rel) {
+				break
+			}
+		}
+		anEnd := rel
+		for {
+			base := s.tokStart
+			avail := s.end - base
+			data := s.buf
+			for rel < avail && isXMLSpace(data[base+rel]) {
+				rel++
+			}
+			if rel < avail || !s.ensureRel(rel) {
+				break
+			}
+		}
+		avStart, avEnd := rel, rel
+		if s.tokStart+rel < s.end && s.buf[s.tokStart+rel] == '=' {
+			rel++
+			for {
+				base := s.tokStart
+				avail := s.end - base
+				data := s.buf
+				for rel < avail && isXMLSpace(data[base+rel]) {
+					rel++
+				}
+				if rel < avail || !s.ensureRel(rel) {
+					break
+				}
+			}
+			if s.tokStart+rel < s.end {
+				q := s.buf[s.tokStart+rel]
+				if q == '"' || q == '\'' {
+					rel++
+					avStart = rel
+					for {
+						base := s.tokStart
+						idx := bytes.IndexByte(s.buf[base+rel:s.end], q)
+						if idx >= 0 {
+							avEnd = rel + idx
+							rel = avEnd + 1
+							break
+						}
+						rel = s.end - base
+						if !s.ensureRel(rel) {
+							avEnd = rel
+							break
+						}
+					}
+				} else {
+					avStart = rel
+					for {
+						base := s.tokStart
+						avail := s.end - base
+						data := s.buf
+						for rel < avail {
+							c := data[base+rel]
+							if isXMLSpace(c) || c == '>' || c == '/' {
+								break
+							}
+							rel++
+						}
+						if rel < avail || !s.ensureRel(rel) {
+							break
+						}
+					}
+					avEnd = rel
+				}
+			}
+		}
+		if anEnd > anStart {
+			spans = append(spans, xmlAttrSpan{
+				nameStart: anStart,
+				nameEnd:   anEnd,
+				valStart:  avStart,
+				valEnd:    avEnd,
+			})
+		}
+	}
+	base := s.tokStart
 	data := s.buf
-	p := s.tokStart + 1
-	nameStart := p
-	for p < tagEnd && !isXMLSpace(data[p]) && data[p] != '>' && data[p] != '/' {
-		p++
-	}
-	s.rawName = data[nameStart:p]
+	s.rawName = data[base+nameStart : base+nameEnd]
 	s.local = xmlLocalNameBytes(s.rawName)
 	s.text = nil
 	s.inCDATA = false
-	s.attrs = s.attrScratch[:0]
 	s.depth++
-	selfClose := false
-	for p < tagEnd {
-		for p < tagEnd && isXMLSpace(data[p]) {
-			p++
-		}
-		if p >= tagEnd {
-			break
-		}
-		if data[p] == '>' {
-			p++
-			break
-		}
-		if data[p] == '/' {
-			selfClose = true
-			p++
-			if p < tagEnd && data[p] == '>' {
-				p++
-			}
-			break
-		}
-		anStart := p
-		for p < tagEnd && !isXMLSpace(data[p]) && data[p] != '=' && data[p] != '>' && data[p] != '/' {
-			p++
-		}
-		an := data[anStart:p]
-		for p < tagEnd && isXMLSpace(data[p]) {
-			p++
-		}
-		var av []byte
-		if p < tagEnd && data[p] == '=' {
-			p++
-			for p < tagEnd && isXMLSpace(data[p]) {
-				p++
-			}
-			if p < tagEnd && (data[p] == '"' || data[p] == '\'') {
-				q := data[p]
-				p++
-				avStart := p
-				end := bytes.IndexByte(data[avStart:tagEnd], q)
-				if end < 0 {
-					av = data[avStart:tagEnd]
-					p = tagEnd
-				} else {
-					av = data[avStart : avStart+end]
-					p = avStart + end + 1
-				}
-			} else {
-				avStart := p
-				for p < tagEnd && !isXMLSpace(data[p]) && data[p] != '>' && data[p] != '/' {
-					p++
-				}
-				av = data[avStart:p]
-			}
-		}
-		if len(an) > 0 {
-			s.attrs = append(s.attrs, xmlAttr{name: an, value: av})
-			if len(an) >= 5 && an[0] == 'x' && an[1] == 'm' && an[2] == 'l' && an[3] == 'n' && an[4] == 's' {
-				if len(an) == 5 {
-					s.nsStack = append(s.nsStack, xmlStreamNSBinding{prefix: "", uri: decodeXMLText(av), depth: s.depth})
-				} else if len(an) > 6 && an[5] == ':' {
-					s.nsStack = append(s.nsStack, xmlStreamNSBinding{prefix: string(an[6:]), uri: decodeXMLText(av), depth: s.depth})
-				}
+	s.attrs = s.attrScratch[:0]
+	for i := range spans {
+		sp := spans[i]
+		an := data[base+sp.nameStart : base+sp.nameEnd]
+		av := data[base+sp.valStart : base+sp.valEnd]
+		s.attrs = append(s.attrs, xmlAttr{name: an, value: av})
+		if len(an) >= 5 && an[0] == 'x' && an[1] == 'm' && an[2] == 'l' && an[3] == 'n' && an[4] == 's' {
+			if len(an) == 5 {
+				s.nsStack = append(s.nsStack, xmlStreamNSBinding{prefix: "", uri: decodeXMLText(av), depth: s.depth})
+			} else if len(an) > 6 && an[5] == ':' {
+				s.nsStack = append(s.nsStack, xmlStreamNSBinding{prefix: string(an[6:]), uri: decodeXMLText(av), depth: s.depth})
 			}
 		}
 	}
-	s.pos = tagEnd
+	s.pos = base + rel
 	if selfClose {
 		s.kind = xmlSelfClose
 		s.pendingPop = true
@@ -1023,12 +1108,43 @@ func (s *xmlStreamScanner) skipElement() error {
 	return s.readErr
 }
 
+// readElementBytes 零分配将当前已进入开始标签内的解码文本收集至内部复用缓冲并消耗至对应结束标签
+// 返回: []byte 复用缓冲中的解码文本切片（下次调用前有效）, error 底层流读取错误
+func (s *xmlStreamScanner) readElementBytes() ([]byte, error) {
+	if s.kind != xmlStart {
+		return nil, s.readErr
+	}
+	dst := s.textScratch[:0]
+	depth := 1
+	for depth > 0 && s.next() {
+		switch s.kind {
+		case xmlStart:
+			depth++
+		case xmlEnd:
+			depth--
+		case xmlText:
+			if len(s.text) == 0 {
+				continue
+			}
+			if s.inCDATA || bytes.IndexByte(s.text, '&') < 0 {
+				dst = append(dst, s.text...)
+			} else {
+				dst = append(dst, decodeXMLText(s.text)...)
+			}
+		}
+	}
+	s.textScratch = dst
+	return dst, s.readErr
+}
+
 // readElementText 流式读取当前已进入开始标签内的全部合并解码文本并消耗至对应结束标签
 // 返回: string 合并解码后的文本内容, error 底层流读取错误
 func (s *xmlStreamScanner) readElementText() (string, error) {
 	if s.kind != xmlStart {
 		return "", s.readErr
 	}
+	var first string
+	hasFirst := false
 	var sb strings.Builder
 	depth := 1
 	for depth > 0 && s.next() {
@@ -1038,10 +1154,25 @@ func (s *xmlStreamScanner) readElementText() (string, error) {
 		case xmlEnd:
 			depth--
 		case xmlText:
-			sb.WriteString(s.textValue())
+			chunk := s.textValue()
+			if chunk == "" {
+				continue
+			}
+			if !hasFirst {
+				first = chunk
+				hasFirst = true
+			} else {
+				if sb.Len() == 0 {
+					sb.WriteString(first)
+				}
+				sb.WriteString(chunk)
+			}
 		}
 	}
-	return sb.String(), s.readErr
+	if sb.Len() > 0 {
+		return sb.String(), s.readErr
+	}
+	return first, s.readErr
 }
 
 // captureElementXML 捕获当前开始或自闭合标签对应的完整原始XML字节片段并消耗至该元素结束
@@ -1104,7 +1235,7 @@ func (w *opcStreamWriter) CreatePart(partPath, contentType string) (io.Writer, e
 	w.partGen++
 	var ew io.Writer
 	var err error
-	if w.compressionLevel == flate.NoCompression {
+	if w.compressionLevel == flate.NoCompression || opcShouldStorePart(cleaned) {
 		ew, err = w.zw.CreateHeader(&zip.FileHeader{Name: cleaned, Method: zip.Store})
 	} else {
 		ew, err = w.zw.Create(cleaned)

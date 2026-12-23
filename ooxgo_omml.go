@@ -1592,7 +1592,7 @@ func measureOMML(node *ommlNode, fonts *fontCatalog, fontSize float64, color gfx
 		return 0, 0, 0
 	}
 	if fonts == nil {
-		fonts = defaultMetafileFonts
+		fonts = getDefaultMetafileFonts()
 	}
 	if fontSize <= 0 {
 		fontSize = ommlDefaultSizePt
@@ -1609,7 +1609,7 @@ func renderOMMLToScene(node *ommlNode, fonts *fontCatalog, x, baselineY, fontSiz
 		return nil, 0, 0, 0
 	}
 	if fonts == nil {
-		fonts = defaultMetafileFonts
+		fonts = getDefaultMetafileFonts()
 	}
 	if fontSize <= 0 {
 		fontSize = ommlDefaultSizePt

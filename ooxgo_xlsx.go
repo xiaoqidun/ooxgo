@@ -452,25 +452,26 @@ type CellImage struct {
 
 // Cell 描述电子表格单个单元格的类型、原始值、格式化文本、富文本、公式、溢出、内嵌图片、复选框、超链接与样式
 type Cell struct {
-	Type             CellValueType
-	Raw              string
-	Text             string
-	RichText         []CellRichRun
-	Formula          string
-	FormulaType      string
-	FormulaRef       string
-	FormulaSharedIdx int
-	DynamicArray     bool
-	SpillRef         string
-	IsSpill          bool
-	Image            *CellImage
-	IsCheckbox       bool
-	LinkURI          string
-	LinkLocation     string
-	LinkTooltip      string
-	Style            *CellStyle
-	NumColor         *gfxgo.Color
-	hasCachedValue   bool
+	Type                 CellValueType
+	Raw                  string
+	Text                 string
+	RichText             []CellRichRun
+	Formula              string
+	FormulaType          string
+	FormulaRef           string
+	FormulaSharedIdx     int
+	DynamicArray         bool
+	SpillRef             string
+	IsSpill              bool
+	Image                *CellImage
+	IsCheckbox           bool
+	LinkURI              string
+	LinkLocation         string
+	LinkTooltip          string
+	Style                *CellStyle
+	NumColor             *gfxgo.Color
+	hasCachedValue       bool
+	sharedShiftedFormula string
 }
 
 // CellRange 描述零基行列坐标的单元格矩形范围（用于合并单元格、打印区域、表格与规则区间等）
@@ -940,7 +941,7 @@ type Sheet struct {
 	DefaultColWidth        float64
 	DefaultRowHeight       float64
 	DefaultRowHeightCustom bool
-	BaseColWidth           float64
+	BaseColWidthChars      float64
 	ZeroHeight             bool
 	Merges                 []CellRange
 	PageSetup              SheetPageSetup
@@ -1474,11 +1475,6 @@ type xlsxProvider struct {
 	sheetStart      map[int]int
 }
 
-// init 向顶层格式分发器注册XLSX文档解析与排版引擎
-func init() {
-	registerFormatProvider(FormatXLSX, newXLSXProvider)
-}
-
 // newXLSXProvider 基于只读OPC容器构造XLSX文档引擎提供者
 // 入参: pkg 只读OPC容器包, cfg 阅读器配置选项
 // 返回: documentProvider XLSX文档提供者实例, error 缺失工作簿或解析错误
@@ -1868,8 +1864,8 @@ func ColumnNameToIndex(name string) (int, error) {
 	return idx, nil
 }
 
-// CoordinatesToCellName 将0基行列坐标(row,col)转换为Excel单元格引用(0,0->"A1")，abs为true时生成绝对引用"$A$1"
-// 入参: row 零基行号, col 零基列号, abs 可选绝对引用标志
+// CoordinatesToCellName 将0基行列坐标(row,col)转换为Excel单元格引用(0,0->"A1")，abs支持单参同时控制行列或双参(absRow,absCol)分别控制行与列绝对引用
+// 入参: row 零基行号, col 零基列号, abs 可选绝对引用标志（1参同时作用于行列，2参依次为absRow、absCol）
 // 返回: string Excel单元格A1引用, error 坐标越界错误
 func CoordinatesToCellName(row, col int, abs ...bool) (string, error) {
 	if row < 0 || row > xlsxMaxRowIdx {
@@ -1878,13 +1874,13 @@ func CoordinatesToCellName(row, col int, abs ...bool) (string, error) {
 	if col < 0 || col > xlsxMaxColIdx {
 		return "", fmt.Errorf("%w: column index %d outside [0,%d]", ErrOutOfRange, col, xlsxMaxColIdx)
 	}
-	absCol, absRow := false, false
+	absRow, absCol := false, false
 	if len(abs) == 1 {
-		absCol = abs[0]
 		absRow = abs[0]
-	} else if len(abs) >= 2 {
 		absCol = abs[0]
-		absRow = abs[1]
+	} else if len(abs) >= 2 {
+		absRow = abs[0]
+		absCol = abs[1]
 	}
 	var sb strings.Builder
 	if absCol {
@@ -3180,20 +3176,30 @@ func xlsxSerialToTimeWithFrac(serial float64, fracDigits int, date1904 bool) (ti
 	return time.Date(y, time.Month(mo), d, h, mi, s, 0, time.UTC), fracInt
 }
 
-// xlsxTimeToSerial 将UTC时间转换为Excel 1900或1904历法日期序列号
+// xlsxTimeBeforeEpoch 判断给定时间墙钟日期是否早于Excel目标历法起点（1900历法为1900-01-01，1904历法为1904-01-01）
+// 入参: t 目标时间值, date1904 是否启用1904日期历法
+// 返回: bool 是否早于目标历法起点
+func xlsxTimeBeforeEpoch(t time.Time, date1904 bool) bool {
+	dayOnly := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+	if date1904 {
+		return dayOnly.Before(time.Date(1904, 1, 1, 0, 0, 0, 0, time.UTC))
+	}
+	return dayOnly.Before(time.Date(1900, 1, 1, 0, 0, 0, 0, time.UTC))
+}
+
+// xlsxTimeToSerial 按墙钟年月日与亚秒时间分量将时间转换为Excel 1900或1904历法日期序列号
 // 入参: t 目标时间值, date1904 是否启用1904日期历法
 // 返回: float64 Excel日期序列号
 func xlsxTimeToSerial(t time.Time, date1904 bool) float64 {
-	u := t.UTC()
-	frac := float64(u.Hour()*3600+u.Minute()*60+u.Second()) / 86400.0
+	dayOnly := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+	frac := (float64(t.Hour()*3600+t.Minute()*60+t.Second()) + float64(t.Nanosecond())/1e9) / 86400.0
 	if date1904 {
 		base := time.Date(1904, 1, 1, 0, 0, 0, 0, time.UTC)
-		d := u.Truncate(24*time.Hour).Sub(base).Hours() / 24.0
-		return math.Round(d) + frac
+		days := float64((dayOnly.Unix() - base.Unix()) / 86400)
+		return days + frac
 	}
 	base := time.Date(1899, 12, 30, 0, 0, 0, 0, time.UTC)
-	dayOnly := time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC)
-	days := math.Round(dayOnly.Sub(base).Hours() / 24.0)
+	days := float64((dayOnly.Unix() - base.Unix()) / 86400)
 	if dayOnly.Before(time.Date(1900, 3, 1, 0, 0, 0, 0, time.UTC)) && days > 0 {
 		days -= 1
 	}
@@ -10443,8 +10449,8 @@ func xlsxComputeSheetLayout(s *Sheet, fonts *fontCatalog, theme *themeData, shee
 	defColW := s.DefaultColWidth
 	if s.defaultColWidthChars > 0 && math.Abs(s.DefaultColWidth-s.loadedDefColWidthPt) < 1e-6 {
 		defColW = xlsxColWidthCharsToPt(s.defaultColWidthChars, mdw)
-	} else if s.BaseColWidth > 0 && math.Abs(s.DefaultColWidth-s.loadedDefColWidthPt) < 1e-6 {
-		defColW = xlsxBaseColWidthToPt(s.BaseColWidth, mdw)
+	} else if s.BaseColWidthChars > 0 && math.Abs(s.DefaultColWidth-s.loadedDefColWidthPt) < 1e-6 {
+		defColW = xlsxBaseColWidthToPt(s.BaseColWidthChars, mdw)
 	}
 	if defColW <= 0 {
 		defColW = xlsxDefaultColWidthPt
@@ -15050,7 +15056,7 @@ func xlsxCloneSheet(s *Sheet) *Sheet {
 		ColOutlineLevels:       make(map[int]int, len(s.ColOutlineLevels)),
 		RowOutlineLevels:       make(map[int]int, len(s.RowOutlineLevels)),
 		DefaultColWidth:        s.DefaultColWidth,
-		BaseColWidth:           s.BaseColWidth,
+		BaseColWidthChars:      s.BaseColWidthChars,
 		DefaultRowHeight:       s.DefaultRowHeight,
 		DefaultRowHeightCustom: s.DefaultRowHeightCustom,
 		ZeroHeight:             s.ZeroHeight,
@@ -16443,14 +16449,14 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 					}
 				case "sheetFormatPr":
 					if bcw, ok := parseFloatBytes(attrOrEmpty(sc, "baseColWidth")); ok && bcw > 0 {
-						sh.BaseColWidth = bcw
+						sh.BaseColWidthChars = bcw
 					}
 					if dcw, ok := parseFloatBytes(attrOrEmpty(sc, "defaultColWidth")); ok && dcw > 0 {
 						sh.defaultColWidthChars = dcw
 						sh.DefaultColWidth = xlsxColWidthCharsToPt(dcw, mdw)
 						sh.loadedDefColWidthPt = sh.DefaultColWidth
-					} else if sh.BaseColWidth > 0 {
-						sh.DefaultColWidth = xlsxBaseColWidthToPt(sh.BaseColWidth, mdw)
+					} else if sh.BaseColWidthChars > 0 {
+						sh.DefaultColWidth = xlsxBaseColWidthToPt(sh.BaseColWidthChars, mdw)
 						sh.loadedDefColWidthPt = sh.DefaultColWidth
 					}
 					if drh, ok := parseFloatBytes(attrOrEmpty(sc, "defaultRowHeight")); ok && drh > 0 {
@@ -16652,6 +16658,11 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 					cell.FormulaRef = fRef
 					cell.FormulaSharedIdx = fSI
 					cell.hasCachedValue = hasVTag
+					if hasFormulaTag && strings.EqualFold(fType, "shared") && fSI >= 0 && formula != "" {
+						if master, ok := sharedMasters[fSI]; ok && (cellRow != master.row || cellCol != master.col) {
+							cell.sharedShiftedFormula = formula
+						}
+					}
 					if cmIdx > 0 && metaInfo != nil && metaInfo.dynamicArrayCM[cmIdx] {
 						cell.DynamicArray = true
 						if fRef != "" {
@@ -17054,7 +17065,9 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 			if master, ok := sharedMasters[psItem.si]; ok {
 				if rowMap := sh.Rows[psItem.row]; rowMap != nil {
 					if c, exists := rowMap[psItem.col]; exists {
-						c.Formula = xlsxShiftFormula(master.formula, psItem.row-master.row, psItem.col-master.col)
+						shifted := xlsxShiftFormula(master.formula, psItem.row-master.row, psItem.col-master.col)
+						c.Formula = shifted
+						c.sharedShiftedFormula = shifted
 						rowMap[psItem.col] = c
 					}
 				}

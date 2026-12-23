@@ -229,6 +229,21 @@ func Decode(data []byte) (*stdimg.RGBA, Info, error) {
 	return toRGBA(src), info, nil
 }
 
+// JPEGOrientation 解析JPEG字节流EXIF元数据中的方向编号(1-8)，缺失或默认时返回1
+// 入参: data JPEG原始字节切片
+// 返回: int EXIF方向编号(1-8)
+func JPEGOrientation(data []byte) int {
+	_, _, orient := parseJPEGMetadata(data)
+	return orient
+}
+
+// ApplyOrientationRGBA 按EXIF/TIFF Orientation(1-8)对*image.RGBA执行旋转或翻转对齐
+// 入参: src 源RGBA图像, orientation EXIF或TIFF方向编号(1-8)
+// 返回: *stdimg.RGBA 方向对齐后的RGBA图像
+func ApplyOrientationRGBA(src *stdimg.RGBA, orientation int) *stdimg.RGBA {
+	return applyOrientationRGBA(src, orientation)
+}
+
 // isSVGData 判断字节切片是否为SVG矢量文档
 // 入参: data 待检测原始字节切片
 // 返回: bool 是否为SVG文档

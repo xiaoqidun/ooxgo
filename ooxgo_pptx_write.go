@@ -2646,7 +2646,7 @@ func pptxBuildPresentationXMLWithSpec(spec pptxPresWriteSpec) []byte {
 	buf = append(buf, `><p:sldMasterIdLst>`...)
 	for i, mrid := range masterRIDs {
 		buf = append(buf, `<p:sldMasterId id="`...)
-		buf = strconv.AppendInt(buf, int64(2147483648+i*1024), 10)
+		buf = strconv.AppendInt(buf, int64(2147483648)+int64(i)*1024, 10)
 		buf = append(buf, `" r:id="`...)
 		buf = appendXMLEscaped(buf, mrid)
 		buf = append(buf, `"/>`...)
@@ -4432,13 +4432,13 @@ func pptxFindElementByNameInSlice(elems []SlideElement, name string) *SlideEleme
 }
 
 // pptxApplyReplaceImage 将指定图片或音视频封面元素的图像字节与格式替换为新图像
-// 入参: el 目标图像或媒体元素指针, imgData 新图像字节数据, ext 图像格式或扩展名
+// 入参: el 目标图像或媒体元素指针, imgData 新图像字节数据, format 图像格式或扩展名
 // 返回: error 参数非法错误
-func pptxApplyReplaceImage(el *SlideElement, imgData []byte, ext string) error {
+func pptxApplyReplaceImage(el *SlideElement, imgData []byte, format string) error {
 	if el == nil || len(imgData) == 0 {
 		return ErrNilArgument
 	}
-	detExt, _ := detectMediaExtAndMIME(imgData, ext)
+	detExt, _ := detectMediaExtAndMIME(imgData, format)
 	if detExt == "" {
 		detExt = "png"
 	}
@@ -5923,10 +5923,17 @@ func (p *Presentation) ReplaceTextRegexp(re *regexp.Regexp, repl string) int {
 	return total
 }
 
-// WriteTo 将Presentation序列化为符合ECMA-376的明文或流式AES/Standard加密PPTX输出
+// WriteTo 将Presentation按默认选项序列化为符合ECMA-376的PPTX输出并实现标准io.WriterTo Interface
+// 入参: w 目标输出流
+// 返回: int64 写入字节数, error 参数或写出错误
+func (p *Presentation) WriteTo(w io.Writer) (int64, error) {
+	return pptxWritePresentation(context.Background(), p, w)
+}
+
+// WriteToWithOptions 将Presentation按自定义选项序列化为符合ECMA-376的明文或流式AES/Standard加密PPTX输出
 // 入参: w 目标输出流, opts 可选写出配置项
 // 返回: int64 写入字节数, error 参数或写出错误
-func (p *Presentation) WriteTo(w io.Writer, opts ...WriteOption) (int64, error) {
+func (p *Presentation) WriteToWithOptions(w io.Writer, opts ...WriteOption) (int64, error) {
 	return pptxWritePresentation(context.Background(), p, w, opts...)
 }
 
@@ -5938,20 +5945,20 @@ func (p *Presentation) WriteToContext(ctx context.Context, w io.Writer, opts ...
 }
 
 // SaveFile 将Presentation保存至指定本地PPTX文件路径（支持明文与加密选项）
-// 入参: filePath 目标文件路径, opts 可选写出配置项
+// 入参: path 目标文件路径, opts 可选写出配置项
 // 返回: error 参数或保存错误
-func (p *Presentation) SaveFile(filePath string, opts ...WriteOption) error {
-	return p.SaveFileContext(context.Background(), filePath, opts...)
+func (p *Presentation) SaveFile(path string, opts ...WriteOption) error {
+	return p.SaveFileContext(context.Background(), path, opts...)
 }
 
 // SaveFileContext 携带Context将Presentation保存至指定本地PPTX文件路径（原地覆写先写临时文件再原子替换；若演示文稿来自Reader且启用增量保真，底层Reader须保持打开直至写出完成）
-// 入参: ctx 取消Context，nil采用Background, filePath 目标文件路径, opts 可选写出配置项
+// 入参: ctx 取消Context，nil采用Background, path 目标文件路径, opts 可选写出配置项
 // 返回: error 参数、取消或保存错误
-func (p *Presentation) SaveFileContext(ctx context.Context, filePath string, opts ...WriteOption) error {
+func (p *Presentation) SaveFileContext(ctx context.Context, path string, opts ...WriteOption) error {
 	if p == nil {
 		return ErrNilArgument
 	}
-	return saveOOXMLFileAtomic(ctx, filePath, func(w io.Writer) (int64, error) {
+	return saveOOXMLFileAtomic(ctx, path, func(w io.Writer) (int64, error) {
 		return p.WriteToContext(ctx, w, opts...)
 	})
 }
@@ -6457,22 +6464,22 @@ func (s *Slide) CloneElement(idx int) (*SlideElement, error) {
 }
 
 // ReplaceImage 替换幻灯片中指定索引处图像或媒体封面的字节数据与格式
-// 入参: idx 目标元素0基索引, imgData 新图像字节数据, ext 图像格式或扩展名
+// 入参: idx 目标元素0基索引, imgData 新图像字节数据, format 图像格式或扩展名
 // 返回: error 参数非法或索引越界错误
-func (s *Slide) ReplaceImage(idx int, imgData []byte, ext string) error {
+func (s *Slide) ReplaceImage(idx int, imgData []byte, format string) error {
 	if s == nil || len(imgData) == 0 {
 		return ErrNilArgument
 	}
 	if idx < 0 || idx >= len(s.Elements) || s.Elements[idx] == nil {
 		return fmt.Errorf("%w: element index %d out of [0,%d)", ErrOutOfRange, idx, len(s.Elements))
 	}
-	return pptxApplyReplaceImage(s.Elements[idx], imgData, ext)
+	return pptxApplyReplaceImage(s.Elements[idx], imgData, format)
 }
 
 // ReplaceImageByName 按名称查找图像或媒体元素并替换其图像字节数据与格式（未找到返回ErrNotFound）
-// 入参: name 目标元素名称, imgData 新图像字节数据, ext 图像格式或扩展名
+// 入参: name 目标元素名称, imgData 新图像字节数据, format 图像格式或扩展名
 // 返回: error 参数非法或元素未找到错误
-func (s *Slide) ReplaceImageByName(name string, imgData []byte, ext string) error {
+func (s *Slide) ReplaceImageByName(name string, imgData []byte, format string) error {
 	if s == nil || len(imgData) == 0 {
 		return ErrNilArgument
 	}
@@ -6480,7 +6487,7 @@ func (s *Slide) ReplaceImageByName(name string, imgData []byte, ext string) erro
 	if el == nil {
 		return fmt.Errorf("%w: element %q", ErrNotFound, name)
 	}
-	return pptxApplyReplaceImage(el, imgData, ext)
+	return pptxApplyReplaceImage(el, imgData, format)
 }
 
 // AddReply 向Office 365现代线程批注追加一条回复并返回回复指针

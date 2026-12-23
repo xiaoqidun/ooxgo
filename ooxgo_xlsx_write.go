@@ -347,11 +347,11 @@ type xlsxDrawImageRIDs struct {
 }
 
 // SheetAutoFitOptions 配置工作表自动列宽计算的最小宽度、最大宽度、留白边距与跨列合并参与开关
-// MinWidth、MaxWidth与Padding单位均为pt，MaxWidth<=0表示不限制最大列宽
+// MinWidthPt、MaxWidthPt与PaddingPt单位均为pt，MaxWidthPt<=0表示不限制最大列宽
 type SheetAutoFitOptions struct {
-	MinWidth      float64
-	MaxWidth      float64
-	Padding       float64
+	MinWidthPt    float64
+	MaxWidthPt    float64
+	PaddingPt     float64
 	IncludeMerged bool
 }
 
@@ -1517,9 +1517,9 @@ func xlsxBuildSheetXML(s *Sheet, sheetIdx, activeSheet int, ss *xlsxSSBuilder, s
 		defRowH = xlsxDefaultRowHeightPt
 	}
 	buf = append(buf, `<sheetFormatPr`...)
-	if s.BaseColWidth > 0 {
+	if s.BaseColWidthChars > 0 {
 		buf = append(buf, ` baseColWidth="`...)
-		buf = append(buf, xlsxFormatFloatTrim(s.BaseColWidth, 2)...)
+		buf = append(buf, xlsxFormatFloatTrim(s.BaseColWidthChars, 2)...)
 		buf = append(buf, '"')
 	}
 	buf = append(buf, ` defaultColWidth="`...)
@@ -1911,14 +1911,26 @@ func xlsxBuildSheetXML(s *Sheet, sheetIdx, activeSheet int, ss *xlsxSSBuilder, s
 						raw = strconv.FormatFloat(fv, 'g', 15, 64)
 					}
 				}
-				buf = append(buf, '>')
-				writeFormula()
+				isBadNum := false
 				if raw != "" {
-					buf = append(buf, `<v>`...)
-					buf = appendXMLEscaped(buf, raw)
-					buf = append(buf, `</v>`...)
+					if fv, err := strconv.ParseFloat(raw, 64); err != nil || math.IsNaN(fv) || math.IsInf(fv, 0) {
+						isBadNum = true
+					}
 				}
-				buf = append(buf, `</c>`...)
+				if isBadNum {
+					buf = append(buf, ` t="e">`...)
+					writeFormula()
+					buf = append(buf, `<v>#NUM!</v></c>`...)
+				} else {
+					buf = append(buf, '>')
+					writeFormula()
+					if raw != "" {
+						buf = append(buf, `<v>`...)
+						buf = appendXMLEscaped(buf, raw)
+						buf = append(buf, `</v>`...)
+					}
+					buf = append(buf, `</c>`...)
+				}
 			case CellBool:
 				bVal := "0"
 				if parseXMLBoolAttr(strings.TrimSpace(cell.Raw)) || strings.EqualFold(strings.TrimSpace(cell.Text), "true") {
@@ -4519,15 +4531,15 @@ func xlsxAppendPageBreaksXML(buf []byte, rowBrks, colBrks []SheetPageBreak) []by
 // 入参: s 目标工作表, opts 自动列宽配置选项
 // 返回: xlsxAutoFitCtx 复用测量上下文
 func xlsxNewAutoFitCtx(s *Sheet, opts SheetAutoFitOptions) xlsxAutoFitCtx {
-	minW := opts.MinWidth
+	minW := opts.MinWidthPt
 	if minW <= 0 {
 		minW = 18.0
 	}
-	maxWLim := opts.MaxWidth
+	maxWLim := opts.MaxWidthPt
 	if maxWLim > 0 && maxWLim < minW {
 		maxWLim = minW
 	}
-	pad := opts.Padding
+	pad := opts.PaddingPt
 	if pad <= 0 {
 		pad = 10.0
 	}
@@ -4729,7 +4741,7 @@ func xlsxAutoFitFinalizeColWidth(s *Sheet, ctx *xlsxAutoFitCtx, col int, maxW fl
 		maxW = ctx.maxWLim
 	}
 	finalW := math.Round(maxW*10) / 10
-	s.SetColWidth(col, finalW)
+	_ = s.SetColWidthPt(col, finalW)
 	return finalW
 }
 
@@ -5907,10 +5919,17 @@ func (wb *Workbook) WriteToContext(ctx context.Context, w io.Writer, opts ...Wri
 	return sink.FinishContext(ctx)
 }
 
-// WriteTo 将工作簿序列化为标准ECMA-376明文或流式AES/Standard加密XLSX流写出
+// WriteTo 将工作簿序列化为标准ECMA-376明文XLSX流写出并满足io.WriterTo Interface
+// 入参: w 目标输出流
+// 返回: int64 写入的字节数, error 参数、编码或写入错误
+func (wb *Workbook) WriteTo(w io.Writer) (int64, error) {
+	return wb.WriteToContext(context.Background(), w)
+}
+
+// WriteToWithOptions 携带写出选项将工作簿序列化为标准ECMA-376明文或流式加密XLSX流写出
 // 入参: w 目标输出流, opts 写出配置选项
 // 返回: int64 写入的字节数, error 参数、编码或写入错误
-func (wb *Workbook) WriteTo(w io.Writer, opts ...WriteOption) (int64, error) {
+func (wb *Workbook) WriteToWithOptions(w io.Writer, opts ...WriteOption) (int64, error) {
 	return wb.WriteToContext(context.Background(), w, opts...)
 }
 
@@ -6044,19 +6063,24 @@ func (s *Sheet) SetCellValue(row, col int, val any) {
 		cell.Text = fv.text
 		cell.NumColor = fv.color
 	}
+	applyStr := func(str string) {
+		cell.Type = CellString
+		cell.Raw = str
+		if numFmt != "" {
+			fv := xlsxFormatTextValue(str, numFmt, nil)
+			cell.Text = fv.text
+			cell.NumColor = fv.color
+		} else {
+			cell.Text = str
+		}
+	}
 	switch v := val.(type) {
 	case nil:
 		cell.Type = CellEmpty
 	case string:
-		cell.Type = CellString
-		cell.Raw = v
-		if numFmt != "" {
-			fv := xlsxFormatTextValue(v, numFmt, nil)
-			cell.Text = fv.text
-			cell.NumColor = fv.color
-		} else {
-			cell.Text = v
-		}
+		applyStr(v)
+	case []byte:
+		applyStr(string(v))
 	case bool:
 		cell.Type = CellBool
 		if v {
@@ -6088,36 +6112,64 @@ func (s *Sheet) SetCellValue(row, col int, val any) {
 		applyNum(float64(v), strconv.FormatUint(v, 10))
 	case float32:
 		f := float64(v)
-		applyNum(f, strconv.FormatFloat(f, 'g', 9, 64))
-	case float64:
-		applyNum(v, strconv.FormatFloat(v, 'g', 15, 64))
-	case time.Time:
-		serial := xlsxTimeToSerial(v, date1904)
-		cell.Type = CellDate
-		cell.Raw = strconv.FormatFloat(serial, 'f', 10, 64)
-		cell.Raw = strings.TrimRight(strings.TrimRight(cell.Raw, "0"), ".")
-		if numFmt == "" && numFmtID == 0 {
-			u := v.UTC()
-			if u.Hour() != 0 || u.Minute() != 0 || u.Second() != 0 {
-				numFmt = "yyyy-mm-dd hh:mm:ss"
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			cell.Type = CellError
+			cell.Raw = xlsxErrNum
+			cell.Text = xlsxErrNum
+		} else {
+			raw := strconv.FormatFloat(f, 'g', -1, 32)
+			if cleanF, err := strconv.ParseFloat(raw, 64); err == nil {
+				applyNum(cleanF, raw)
 			} else {
-				numFmt = "yyyy-mm-dd"
+				applyNum(f, raw)
 			}
-			stCopy := &CellStyle{NumFmt: numFmt}
-			if cell.Style != nil {
-				stCopy = cell.Style.Clone()
-				stCopy.NumFmt = numFmt
-			}
-			cell.Style = stCopy
 		}
-		fv := xlsxFormatNumberFull(serial, numFmtID, numFmt, date1904, nil)
-		cell.Text = fv.text
-		cell.NumColor = fv.color
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			cell.Type = CellError
+			cell.Raw = xlsxErrNum
+			cell.Text = xlsxErrNum
+		} else {
+			applyNum(v, strconv.FormatFloat(v, 'g', 15, 64))
+		}
+	case time.Time:
+		if v.IsZero() {
+			cell.Type = CellEmpty
+		} else {
+			withTime := v.Hour() != 0 || v.Minute() != 0 || v.Second() != 0 || v.Nanosecond() != 0
+			if xlsxTimeBeforeEpoch(v, date1904) {
+				if withTime {
+					applyStr(v.Format("2006-01-02 15:04:05"))
+				} else {
+					applyStr(v.Format("2006-01-02"))
+				}
+			} else {
+				serial := xlsxTimeToSerial(v, date1904)
+				cell.Type = CellDate
+				cell.Raw = strconv.FormatFloat(serial, 'f', 10, 64)
+				cell.Raw = strings.TrimRight(strings.TrimRight(cell.Raw, "0"), ".")
+				if numFmt == "" && numFmtID == 0 {
+					if withTime {
+						numFmt = "yyyy-mm-dd hh:mm:ss"
+					} else {
+						numFmt = "yyyy-mm-dd"
+					}
+					stCopy := &CellStyle{NumFmt: numFmt}
+					if cell.Style != nil {
+						stCopy = cell.Style.Clone()
+						stCopy.NumFmt = numFmt
+					}
+					cell.Style = stCopy
+				}
+				fv := xlsxFormatNumberFull(serial, numFmtID, numFmt, date1904, nil)
+				cell.Text = fv.text
+				cell.NumColor = fv.color
+			}
+		}
+	case fmt.Stringer:
+		applyStr(v.String())
 	default:
-		str := fmt.Sprint(v)
-		cell.Type = CellString
-		cell.Raw = str
-		cell.Text = str
+		applyStr(fmt.Sprint(v))
 	}
 	if cell.Type == CellNumber && (numFmt != "" || numFmtID > 0) && xlsxIsDateFormat(numFmtID, numFmt) {
 		cell.Type = CellDate
@@ -6420,16 +6472,24 @@ func (s *Sheet) MergeCells(startRow, startCol, endRow, endCol int) error {
 	return nil
 }
 
-// SetColWidth 设置指定零基列的宽度（单位pt）
+// SetColWidthPt 设置指定零基列的宽度（单位pt）
 // 入参: col 零基列号, widthPt 列宽磅值
-func (s *Sheet) SetColWidth(col int, widthPt float64) {
-	if s == nil || col < 0 {
-		return
+// 返回: error 空工作表、列号越界或宽度非法错误
+func (s *Sheet) SetColWidthPt(col int, widthPt float64) error {
+	if s == nil {
+		return fmt.Errorf("%w: sheet", ErrNilArgument)
+	}
+	if col < 0 || col > xlsxMaxColIdx {
+		return fmt.Errorf("%w: col %d", ErrOutOfRange, col)
+	}
+	if widthPt < 0 || math.IsNaN(widthPt) || math.IsInf(widthPt, 0) {
+		return fmt.Errorf("ooxgo: invalid column width %v", widthPt)
 	}
 	if s.ColWidths == nil {
 		s.ColWidths = make(map[int]float64)
 	}
 	s.ColWidths[col] = widthPt
+	return nil
 }
 
 // SetRowHeight 设置指定零基行的高度（单位pt）并标记为显式行高
@@ -6649,9 +6709,16 @@ func (s *Sheet) SetCellStyleByRef(ref string, style *CellStyle) error {
 
 // SetColWidthChars 按Excel字符数宽度单位设置指定零基列的宽度
 // 入参: col 零基列号, chars Excel字符单位宽度
-func (s *Sheet) SetColWidthChars(col int, chars float64) {
-	if s == nil || col < 0 {
-		return
+// 返回: error 空工作表、列号越界或宽度非法错误
+func (s *Sheet) SetColWidthChars(col int, chars float64) error {
+	if s == nil {
+		return fmt.Errorf("%w: sheet", ErrNilArgument)
+	}
+	if col < 0 || col > xlsxMaxColIdx {
+		return fmt.Errorf("%w: col %d", ErrOutOfRange, col)
+	}
+	if chars < 0 || math.IsNaN(chars) || math.IsInf(chars, 0) {
+		return fmt.Errorf("ooxgo: invalid column width %v", chars)
 	}
 	fam, sz := s.normalFontFamily, s.normalFontSize
 	if fam == "" && s.wb != nil {
@@ -6661,24 +6728,20 @@ func (s *Sheet) SetColWidthChars(col int, chars float64) {
 		sz = s.wb.NormalFontSize
 	}
 	mdw := xlsxMeasureMDW(nil, fam, sz)
-	s.SetColWidth(col, xlsxColWidthCharsToPt(chars, mdw))
+	return s.SetColWidthPt(col, xlsxColWidthCharsToPt(chars, mdw))
 }
 
-// Range 批量读取指定起止单元格引用矩形内的Go原生值二维切片
-// 入参: startRef 起始单元格A1引用, endRef 结束单元格A1引用
-// 返回: [][]any 二维Go原生值切片, error 空工作表或引用非法错误
-func (s *Sheet) Range(startRef, endRef string) ([][]any, error) {
+// Range 按0基起止行列坐标批量读取矩形区域内的Go原生值二维切片
+// 入参: startRow 起始零基行号, startCol 起始零基列号, endRow 结束零基行号, endCol 结束零基列号
+// 返回: [][]any 二维Go原生值切片, error 空工作表或坐标越界错误
+func (s *Sheet) Range(startRow, startCol, endRow, endCol int) ([][]any, error) {
 	if s == nil {
 		return nil, fmt.Errorf("%w: sheet", ErrNilArgument)
 	}
-	r0, c0, err := CellNameToCoordinates(startRef)
-	if err != nil {
-		return nil, err
+	if startRow < 0 || startRow > xlsxMaxRowIdx || endRow < 0 || endRow > xlsxMaxRowIdx || startCol < 0 || startCol > xlsxMaxColIdx || endCol < 0 || endCol > xlsxMaxColIdx {
+		return nil, fmt.Errorf("%w: range (%d,%d)-(%d,%d)", ErrOutOfRange, startRow, startCol, endRow, endCol)
 	}
-	r1, c1, err := CellNameToCoordinates(endRef)
-	if err != nil {
-		return nil, err
-	}
+	r0, c0, r1, c1 := startRow, startCol, endRow, endCol
 	if r0 > r1 {
 		r0, r1 = r1, r0
 	}
@@ -6731,10 +6794,55 @@ func (s *Sheet) Range(startRef, endRef string) ([][]any, error) {
 	return out, nil
 }
 
-// SetRange 从指定起始单元格引用开始批量写入二维Go原生值数据
+// RangeByRef 批量读取指定起止单元格引用矩形内的Go原生值二维切片
+// 入参: startRef 起始单元格A1引用, endRef 结束单元格A1引用
+// 返回: [][]any 二维Go原生值切片, error 空工作表或引用非法错误
+func (s *Sheet) RangeByRef(startRef, endRef string) ([][]any, error) {
+	if s == nil {
+		return nil, fmt.Errorf("%w: sheet", ErrNilArgument)
+	}
+	r0, c0, err := CellNameToCoordinates(startRef)
+	if err != nil {
+		return nil, err
+	}
+	r1, c1, err := CellNameToCoordinates(endRef)
+	if err != nil {
+		return nil, err
+	}
+	return s.Range(r0, c0, r1, c1)
+}
+
+// SetRange 从指定0基起始行列坐标开始批量写入二维Go原生值数据
+// 入参: startRow 起始零基行号, startCol 起始零基列号, rows 待写入的二维Go原生值切片
+// 返回: error 空工作表或写入越界错误
+func (s *Sheet) SetRange(startRow, startCol int, rows [][]any) error {
+	if s == nil {
+		return fmt.Errorf("%w: sheet", ErrNilArgument)
+	}
+	if startRow < 0 || startRow > xlsxMaxRowIdx || startCol < 0 || startCol > xlsxMaxColIdx {
+		return fmt.Errorf("%w: start coords (%d,%d)", ErrOutOfRange, startRow, startCol)
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	if startRow+len(rows)-1 > xlsxMaxRowIdx {
+		return fmt.Errorf("%w: target row %d", ErrOutOfRange, startRow+len(rows)-1)
+	}
+	for dr, rowVals := range rows {
+		if len(rowVals) > 0 && startCol+len(rowVals)-1 > xlsxMaxColIdx {
+			return fmt.Errorf("%w: target col %d", ErrOutOfRange, startCol+len(rowVals)-1)
+		}
+		for dc, v := range rowVals {
+			s.SetCellValue(startRow+dr, startCol+dc, v)
+		}
+	}
+	return nil
+}
+
+// SetRangeByRef 从指定起始单元格引用开始批量写入二维Go原生值数据
 // 入参: startRef 左上角起始单元格A1引用, rows 待写入的二维Go原生值切片
 // 返回: error 空工作表、引用非法或写入越界错误
-func (s *Sheet) SetRange(startRef string, rows [][]any) error {
+func (s *Sheet) SetRangeByRef(startRef string, rows [][]any) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
 	}
@@ -6742,53 +6850,38 @@ func (s *Sheet) SetRange(startRef string, rows [][]any) error {
 	if err != nil {
 		return err
 	}
-	if len(rows) == 0 {
-		return nil
-	}
-	if r0+len(rows)-1 > xlsxMaxRowIdx {
-		return fmt.Errorf("%w: target row %d", ErrOutOfRange, r0+len(rows)-1)
-	}
-	for dr, rowVals := range rows {
-		if len(rowVals) > 0 && c0+len(rowVals)-1 > xlsxMaxColIdx {
-			return fmt.Errorf("%w: target col %d", ErrOutOfRange, c0+len(rowVals)-1)
-		}
-		for dc, v := range rowVals {
-			s.SetCellValue(r0+dr, c0+dc, v)
-		}
-	}
-	return nil
+	return s.SetRange(r0, c0, rows)
 }
 
-// ClearCellValue 清空指定引用单元格的值、公式、富文本、内嵌图片与复选框，保留样式与超链接
-// 入参: ref A1格式单元格坐标引用
-// 返回: error 空工作表或引用格式非法错误
-func (s *Sheet) ClearCellValue(ref string) error {
+// ClearCellValue 清空指定零基行列单元格的值、公式、富文本、内嵌图片与复选框，保留样式与超链接
+// 入参: row 零基行号, col 零基列号
+// 返回: error 空工作表或坐标越界错误
+func (s *Sheet) ClearCellValue(row, col int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
 	}
-	r, c, err := CellNameToCoordinates(ref)
-	if err != nil {
-		return err
+	if row < 0 || row > xlsxMaxRowIdx || col < 0 || col > xlsxMaxColIdx {
+		return fmt.Errorf("%w: cell (%d,%d)", ErrOutOfRange, row, col)
 	}
 	if s.Rows == nil {
 		return nil
 	}
-	cols, ok := s.Rows[r]
+	cols, ok := s.Rows[row]
 	if !ok {
 		return nil
 	}
-	existing, ok := cols[c]
+	existing, ok := cols[col]
 	if !ok {
 		return nil
 	}
 	if existing.Style == nil && existing.LinkURI == "" && existing.LinkLocation == "" && existing.LinkTooltip == "" {
-		delete(cols, c)
+		delete(cols, col)
 		if len(cols) == 0 {
-			delete(s.Rows, r)
+			delete(s.Rows, row)
 		}
 		return nil
 	}
-	cols[c] = Cell{
+	cols[col] = Cell{
 		Type:             CellEmpty,
 		FormulaSharedIdx: -1,
 		Style:            existing.Style,
@@ -6799,10 +6892,10 @@ func (s *Sheet) ClearCellValue(ref string) error {
 	return nil
 }
 
-// ClearCellStyle 清空指定引用单元格的样式与条件色并刷新显示文本，保留单元格值、公式与超链接
+// ClearCellValueByRef 清空指定引用单元格的值、公式、富文本、内嵌图片与复选框，保留样式与超链接
 // 入参: ref A1格式单元格坐标引用
 // 返回: error 空工作表或引用格式非法错误
-func (s *Sheet) ClearCellStyle(ref string) error {
+func (s *Sheet) ClearCellValueByRef(ref string) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
 	}
@@ -6810,14 +6903,27 @@ func (s *Sheet) ClearCellStyle(ref string) error {
 	if err != nil {
 		return err
 	}
+	return s.ClearCellValue(r, c)
+}
+
+// ClearCellStyle 清空指定零基行列单元格的样式与条件色并刷新显示文本，保留单元格值、公式与超链接
+// 入参: row 零基行号, col 零基列号
+// 返回: error 空工作表或坐标越界错误
+func (s *Sheet) ClearCellStyle(row, col int) error {
+	if s == nil {
+		return fmt.Errorf("%w: sheet", ErrNilArgument)
+	}
+	if row < 0 || row > xlsxMaxRowIdx || col < 0 || col > xlsxMaxColIdx {
+		return fmt.Errorf("%w: cell (%d,%d)", ErrOutOfRange, row, col)
+	}
 	if s.Rows == nil {
 		return nil
 	}
-	cols, ok := s.Rows[r]
+	cols, ok := s.Rows[row]
 	if !ok {
 		return nil
 	}
-	cell, ok := cols[c]
+	cell, ok := cols[col]
 	if !ok {
 		return nil
 	}
@@ -6832,8 +6938,22 @@ func (s *Sheet) ClearCellStyle(ref string) error {
 	} else if cell.Type == CellString && len(cell.RichText) == 0 && cell.Raw != "" {
 		cell.Text = cell.Raw
 	}
-	cols[c] = cell
+	cols[col] = cell
 	return nil
+}
+
+// ClearCellStyleByRef 清空指定引用单元格的样式与条件色并刷新显示文本，保留单元格值、公式与超链接
+// 入参: ref A1格式单元格坐标引用
+// 返回: error 空工作表或引用格式非法错误
+func (s *Sheet) ClearCellStyleByRef(ref string) error {
+	if s == nil {
+		return fmt.Errorf("%w: sheet", ErrNilArgument)
+	}
+	r, c, err := CellNameToCoordinates(ref)
+	if err != nil {
+		return err
+	}
+	return s.ClearCellStyle(r, c)
 }
 
 // GroupRows 将指定零基行区间设为大纲分组（层级递增封顶7级），collapsed为true时折叠隐藏
@@ -7273,18 +7393,40 @@ func (s *Sheet) AutoFitRowHeight(row int) error {
 
 // ClearCell 清除指定零基行列单元格的内容与样式并在行变空时回收行映射
 // 入参: row 零基行号, col 零基列号
-func (s *Sheet) ClearCell(row, col int) {
-	if s == nil || s.Rows == nil {
-		return
+// 返回: error 空工作表或坐标越界错误
+func (s *Sheet) ClearCell(row, col int) error {
+	if s == nil {
+		return fmt.Errorf("%w: sheet", ErrNilArgument)
+	}
+	if row < 0 || row > xlsxMaxRowIdx || col < 0 || col > xlsxMaxColIdx {
+		return fmt.Errorf("%w: cell (%d,%d)", ErrOutOfRange, row, col)
+	}
+	if s.Rows == nil {
+		return nil
 	}
 	cols, ok := s.Rows[row]
 	if !ok {
-		return
+		return nil
 	}
 	delete(cols, col)
 	if len(cols) == 0 {
 		delete(s.Rows, row)
 	}
+	return nil
+}
+
+// ClearCellByRef 清除指定引用单元格的内容与样式并在行变空时回收行映射
+// 入参: ref A1格式单元格坐标引用
+// 返回: error 空工作表或引用格式非法错误
+func (s *Sheet) ClearCellByRef(ref string) error {
+	if s == nil {
+		return fmt.Errorf("%w: sheet", ErrNilArgument)
+	}
+	r, c, err := CellNameToCoordinates(ref)
+	if err != nil {
+		return err
+	}
+	return s.ClearCell(r, c)
 }
 
 // UnmergeCells 取消与指定零基起止行列矩形完全匹配或相交的合并单元格（越界返回ErrOutOfRange）

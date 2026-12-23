@@ -196,33 +196,54 @@ func docxWriteInt(b *bytes.Buffer, v int64) {
 	b.Write(strconv.AppendInt(tmp[:0], v, 10))
 }
 
-// writeXMLEscaped 将字符串按XML转义规则直接写入目标字节缓冲区
+// writeXMLEscaped 将字符串按XML转义规则直接写入目标字节缓冲区并单遍过滤XML 1.0非法控制字符
 // 入参: b 目标字节缓冲区, s 待转义字符串
 func writeXMLEscaped(b *bytes.Buffer, s string) {
 	last := 0
-	for i := 0; i < len(s); i++ {
-		var esc string
-		switch s[i] {
-		case '&':
-			esc = "&amp;"
-		case '<':
-			esc = "&lt;"
-		case '>':
-			esc = "&gt;"
-		case '"':
-			esc = "&quot;"
-		case '\'':
-			esc = "&apos;"
-		default:
+	n := len(s)
+	for i := 0; i < n; i++ {
+		ch := s[i]
+		if ch >= 0x20 && ch != '&' && ch != '<' && ch != '>' && ch != '"' && ch != '\'' && ch != 0xEF {
+			continue
+		}
+		if ch == 0xEF {
+			if i+2 < n && s[i+1] == 0xBF && (s[i+2] == 0xBE || s[i+2] == 0xBF) {
+				if i > last {
+					b.WriteString(s[last:i])
+				}
+				i += 2
+				last = i + 1
+			}
+			continue
+		}
+		if ch < 0x20 {
+			if ch == '\t' || ch == '\n' || ch == '\r' {
+				continue
+			}
+			if i > last {
+				b.WriteString(s[last:i])
+			}
+			last = i + 1
 			continue
 		}
 		if i > last {
 			b.WriteString(s[last:i])
 		}
-		b.WriteString(esc)
+		switch ch {
+		case '&':
+			b.WriteString("&amp;")
+		case '<':
+			b.WriteString("&lt;")
+		case '>':
+			b.WriteString("&gt;")
+		case '"':
+			b.WriteString("&quot;")
+		case '\'':
+			b.WriteString("&apos;")
+		}
 		last = i + 1
 	}
-	if last < len(s) {
+	if last < n {
 		b.WriteString(s[last:])
 	}
 }
@@ -3213,9 +3234,9 @@ func (d *WordDocument) AddField(instr, display string) *WordParagraph {
 	})
 }
 
-// SetHeader 设置当前节常规页眉纯文本内容（设置"default"/"first"/"even"富块页眉请使用SetSectionHeader或WordSection.SetHeader）
+// SetHeaderText 设置当前节常规页眉纯文本内容（设置"default"/"first"/"even"富块页眉请使用SetSectionHeader或WordSection.SetHeader）
 // 入参: text 页眉纯文本
-func (d *WordDocument) SetHeader(text string) {
+func (d *WordDocument) SetHeaderText(text string) {
 	if d == nil {
 		return
 	}
@@ -3233,9 +3254,9 @@ func (d *WordDocument) SetHeader(text string) {
 	}
 }
 
-// SetFooter 设置当前节常规页脚纯文本内容（设置"default"/"first"/"even"富块页脚请使用SetSectionFooter或WordSection.SetFooter）
+// SetFooterText 设置当前节常规页脚纯文本内容（设置"default"/"first"/"even"富块页脚请使用SetSectionFooter或WordSection.SetFooter）
 // 入参: text 页脚纯文本
-func (d *WordDocument) SetFooter(text string) {
+func (d *WordDocument) SetFooterText(text string) {
 	if d == nil {
 		return
 	}
@@ -3452,29 +3473,36 @@ func (d *WordDocument) WriteToContext(ctx context.Context, w io.Writer, opts ...
 }
 
 // SaveFileContext 携带Context将WordDocument写出并保存为本地DOCX文件（原地覆写先写临时文件再原子替换；若文档来自Reader且启用增量保真，底层Reader须保持打开直至写出完成）
-// 入参: ctx 取消Context，nil采用Background, filePath 目标文件路径, opts 写出选项列表
+// 入参: ctx 取消Context，nil采用Background, path 目标文件路径, opts 写出选项列表
 // 返回: error 保存或取消错误
-func (d *WordDocument) SaveFileContext(ctx context.Context, filePath string, opts ...WriteOption) error {
+func (d *WordDocument) SaveFileContext(ctx context.Context, path string, opts ...WriteOption) error {
 	if d == nil {
 		return ErrNilArgument
 	}
-	return saveOOXMLFileAtomic(ctx, filePath, func(w io.Writer) (int64, error) {
+	return saveOOXMLFileAtomic(ctx, path, func(w io.Writer) (int64, error) {
 		return d.WriteToContext(ctx, w, opts...)
 	})
 }
 
-// WriteTo 将WordDocument按ECMA-376标准打包并通过流式加密Sink、OPC增量保真与额外部件透传写出至目标流
+// WriteTo 将WordDocument按ECMA-376标准明文写出至目标流并满足io.WriterTo Interface
+// 入参: w 目标输出流
+// 返回: int64 写入字节总数, error 写出错误
+func (d *WordDocument) WriteTo(w io.Writer) (int64, error) {
+	return d.writeToContext(context.Background(), w)
+}
+
+// WriteToWithOptions 携带写出选项将WordDocument按ECMA-376标准打包并通过流式加密Sink、OPC增量保真与额外部件透传写出至目标流
 // 入参: w 目标输出流, opts 写出选项列表
 // 返回: int64 写入字节总数, error 写出或加密错误
-func (d *WordDocument) WriteTo(w io.Writer, opts ...WriteOption) (int64, error) {
+func (d *WordDocument) WriteToWithOptions(w io.Writer, opts ...WriteOption) (int64, error) {
 	return d.writeToContext(context.Background(), w, opts...)
 }
 
 // SaveFile 将WordDocument写出并保存为本地DOCX文件（支持加密、增量保真与元数据选项）
-// 入参: filePath 目标文件路径, opts 写出选项列表
+// 入参: path 目标文件路径, opts 写出选项列表
 // 返回: error 保存错误
-func (d *WordDocument) SaveFile(filePath string, opts ...WriteOption) error {
-	return d.SaveFileContext(context.Background(), filePath, opts...)
+func (d *WordDocument) SaveFile(path string, opts ...WriteOption) error {
+	return d.SaveFileContext(context.Background(), path, opts...)
 }
 
 // writeToContext 执行带Context取消检查与OPC源包增量保真的核心DOCX写出流程

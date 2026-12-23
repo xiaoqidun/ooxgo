@@ -103,6 +103,16 @@ func (a *pptxOPCStreamAdapter) addPartRel(part, id, relType, target, targetMode 
 	a.sw.AddPartRel(part, id, relType, target, targetMode)
 }
 
+// fail 记录流式演示文稿写出期间的首个致命或校验错误以阻断后续写出与封口
+// 入参: err 首个错误
+// 返回: error 首个记录的粘滞错误
+func (w *PresentationStreamWriter) fail(err error) error {
+	if err != nil && w.stickyErr == nil {
+		w.stickyErr = err
+	}
+	return w.stickyErr
+}
+
 // SetSize 设置流式演示文稿幻灯片逻辑宽高（单位pt，必须在写入首张幻灯片前调用）
 // 入参: wPt 幻灯片宽度(pt), hPt 幻灯片高度(pt)
 // 返回: error 状态或尺寸非法错误
@@ -110,11 +120,14 @@ func (w *PresentationStreamWriter) SetSize(wPt, hPt float64) error {
 	if w == nil || w.closed {
 		return os.ErrClosed
 	}
+	if w.stickyErr != nil {
+		return w.stickyErr
+	}
 	if w.slideCount > 0 {
-		return fmt.Errorf("ooxgo: cannot set slide size after %d slide(s) written", w.slideCount)
+		return w.fail(fmt.Errorf("ooxgo: cannot set slide size after %d slide(s) written", w.slideCount))
 	}
 	if wPt <= 0 || hPt <= 0 {
-		return fmt.Errorf("ooxgo: invalid slide size %.2fx%.2f", wPt, hPt)
+		return w.fail(fmt.Errorf("ooxgo: invalid slide size %.2fx%.2f", wPt, hPt))
 	}
 	w.width = wPt
 	w.height = hPt
@@ -156,10 +169,26 @@ func (w *PresentationStreamWriter) WriteSlide(slide Slide) error {
 	w.slideCount++
 	pageBounds := gfxgo.RectXYWH(0, 0, w.width, w.height)
 	if err := pptxWriteSlidePartExt(w.ctx, slide, w.slideCount, "ppt/presentation.xml", "rId"+strconv.Itoa(6+w.slideCount-1), "../slideLayouts/slideLayout1.xml", pageBounds); err != nil {
-		w.stickyErr = err
-		return err
+		return w.fail(err)
 	}
 	return nil
+}
+
+// Abort 中止流式演示文稿写出并释放底层输出与临时文件资源，绝不封口且已Close后为空操作
+func (w *PresentationStreamWriter) Abort() {
+	if w == nil || w.closed {
+		return
+	}
+	w.closed = true
+	if w.stickyErr == nil {
+		w.stickyErr = os.ErrClosed
+	}
+	if w.sw != nil {
+		w.sw.closed = true
+	}
+	if w.sink != nil {
+		w.sink.Abort()
+	}
 }
 
 // Close 写出presentation.xml、母版主题、关系表并封闭ZIP与可选加密流（发生写错时不再封口残缺包）

@@ -20,7 +20,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
-	"sync"
+	"sync/atomic"
 
 	"github.com/xiaoqidun/gfxgo"
 )
@@ -78,8 +78,12 @@ type Face struct {
 	cff            *cffProgram
 	shaping        *sfntShaping
 	color          *sfntColor
-	mu             sync.RWMutex
-	outlines       map[uint16]cachedOutline
+	outlinePages   [256]atomic.Pointer[outlinePage]
+}
+
+// outlinePage 保存256个字形编号对应的无锁轮廓缓存槽位
+type outlinePage struct {
+	slots [256]atomic.Pointer[cachedOutline]
 }
 
 // cachedOutline 缓存单字形归一化轮廓结果
@@ -374,6 +378,51 @@ func (f *Face) ArabicFormGlyph(gid uint16, form string) (uint16, bool) {
 	return f.shaping.arabicFormGlyph(gid, form)
 }
 
+// HasColorTable 判断字体是否包含COLR/CPAL、CBDT/sbix或SVG彩色字形表
+// 返回: bool 是否包含彩色字形表
+func (f *Face) HasColorTable() bool {
+	return f != nil && f.color != nil
+}
+
+// HasActiveGSUB 判断字体在指定脚本与特性集合下是否存在有效GSUB查找表
+// 入参: script OpenType脚本标签, featureTags 特性标签列表
+// 返回: bool 是否存在可触发的GSUB查找表
+func (f *Face) HasActiveGSUB(script string, featureTags ...string) bool {
+	if f == nil || f.shaping == nil || len(f.shaping.gsubLookups) == 0 {
+		return false
+	}
+	sd := f.shaping.gsubForScript(script)
+	if sd == nil || len(sd.features) == 0 {
+		return false
+	}
+	for _, tag := range featureTags {
+		if len(sd.features[tag]) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// HasActiveGPOS 判断字体在指定脚本与字偶距开关下是否存在有效GPOS或传统kern定位表
+// 入参: script OpenType脚本标签, enableKern 是否启用字偶距定位
+// 返回: bool 是否存在可触发的GPOS或kern定位表
+func (f *Face) HasActiveGPOS(script string, enableKern bool) bool {
+	if f == nil || f.shaping == nil {
+		return false
+	}
+	sd := f.shaping.gposForScript(script)
+	if sd != nil && len(sd.baseLookups) > 0 {
+		return true
+	}
+	if enableKern && sd != nil && len(sd.kernLookups) > 0 {
+		return true
+	}
+	if enableKern && len(f.shaping.kernTables) > 0 {
+		return true
+	}
+	return false
+}
+
 // HasArabicGSUB 判断字体是否包含阿拉伯语脚本GSUB连写或必需连字特征
 // 返回: bool 是否具备阿拉伯语GSUB特征
 func (f *Face) HasArabicGSUB() bool {
@@ -557,12 +606,13 @@ func (f *Face) Advance(gid uint16) float64 {
 // 入参: gid 字形编号
 // 返回: gfxgo.Path 归一化矢量轮廓路径, bool 轮廓是否非空, error 解码错误
 func (f *Face) Outline(gid uint16) (gfxgo.Path, bool, error) {
-	f.mu.RLock()
-	if cached, ok := f.outlines[gid]; ok {
-		f.mu.RUnlock()
-		return cached.path, cached.ok, nil
+	hi := gid >> 8
+	lo := gid & 0xFF
+	if page := f.outlinePages[hi].Load(); page != nil {
+		if cached := page.slots[lo].Load(); cached != nil {
+			return cached.path, cached.ok, nil
+		}
 	}
-	f.mu.RUnlock()
 	var path gfxgo.Path
 	var err error
 	switch f.Kind {
@@ -579,11 +629,20 @@ func (f *Face) Outline(gid uint16) (gfxgo.Path, bool, error) {
 		return gfxgo.Path{}, false, err
 	}
 	ok := !path.Empty()
-	f.mu.Lock()
-	if f.outlines == nil {
-		f.outlines = make(map[uint16]cachedOutline)
+	entry := &cachedOutline{path: path, ok: ok}
+	page := f.outlinePages[hi].Load()
+	if page == nil {
+		np := &outlinePage{}
+		if f.outlinePages[hi].CompareAndSwap(nil, np) {
+			page = np
+		} else {
+			page = f.outlinePages[hi].Load()
+		}
 	}
-	f.outlines[gid] = cachedOutline{path: path, ok: ok}
-	f.mu.Unlock()
+	if !page.slots[lo].CompareAndSwap(nil, entry) {
+		if existing := page.slots[lo].Load(); existing != nil {
+			return existing.path, existing.ok, nil
+		}
+	}
 	return path, ok, nil
 }

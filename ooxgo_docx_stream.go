@@ -517,7 +517,7 @@ func (w *WordStreamWriter) WriteChart(chart *Chart, widthPt, heightPt float64) e
 		return w.stickyErr
 	}
 	if chart == nil {
-		return ErrNilArgument
+		return w.failWrite(ErrNilArgument)
 	}
 	if widthPt <= 0 {
 		widthPt = 360.0
@@ -586,6 +586,36 @@ func (w *WordStreamWriter) WriteSectionBreak(next WordSection) error {
 	}
 	w.curSec = norm
 	return nil
+}
+
+// Abort 中止流式DOCX写出并释放临时正文缓冲文件与加密临时文件，绝不封口且已Close后为空操作
+func (w *WordStreamWriter) Abort() {
+	if w == nil || w.closed {
+		return
+	}
+	w.closed = true
+	if w.stickyErr == nil {
+		w.stickyErr = os.ErrClosed
+	}
+	if w.abortW != nil {
+		w.abortW.aborted = true
+	}
+	if w.osw != nil {
+		w.osw.closed = true
+	}
+	if w.bodyFile != nil {
+		tmpName := w.bodyFile.Name()
+		_ = w.bodyFile.Close()
+		w.bodyFile = nil
+		if tmpName != "" {
+			_ = os.Remove(tmpName)
+		}
+	}
+	w.bodyMem = nil
+	w.bodyBuf = nil
+	if w.sink != nil {
+		w.sink.Abort()
+	}
 }
 
 // Close 结束正文流、写出样式/设置/编号部件、流式拷贝document.xml并封闭OPC与加密流

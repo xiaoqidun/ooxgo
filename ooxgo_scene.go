@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/xiaoqidun/gfxgo"
+	basefont "github.com/xiaoqidun/ooxgo/internal/base/font"
 )
 
 // ScenePaintNone 等常量表示场景着色画刷类型枚举
@@ -59,9 +60,6 @@ const (
 	// SceneElementGroupPop 表示弹出最近压入的透明合成组
 	SceneElementGroupPop
 )
-
-// expandMetafileElements 将EMF+/EMF/WMF矢量字节展开为统一场景元素列表，供独立图元引擎注入替换
-var expandMetafileElements = defaultExpandMetafileElements
 
 // ScenePaintKind 定义场景填充或描边画刷类型
 type ScenePaintKind uint8
@@ -225,6 +223,7 @@ type SceneGlyph struct {
 	BitmapFormat    string
 	BitmapMetrics   SceneColorGlyphMetrics
 	RotatedVertical bool
+	face            *basefont.Face
 }
 
 // OpenTypeFeatures 描述Run级OpenType高级排版特性与字偶距阈值配置
@@ -493,17 +492,6 @@ func ImageScenePaint(data []byte, format string, bounds gfxgo.Rect) ScenePaint {
 		ImageFormat: format,
 		Bounds:      bounds,
 	}
-}
-
-// defaultExpandMetafileElements 使用基础EMF/WMF矢量解析器展开图元为场景元素切片
-// 入参: data EMF或WMF原始字节, w 目标宽度pt, h 目标高度pt, _ 保留字体目录参数
-// 返回: []SceneElement 展开后的场景元素切片, bool 是否解析成功
-func defaultExpandMetafileElements(data []byte, w, h float64, _ *fontCatalog) ([]SceneElement, bool) {
-	ops, ok := parseEMFWmfToPaths(data, w, h)
-	if !ok {
-		return nil, false
-	}
-	return dmlVectorOpsToSceneElements(ops, gfxgo.RectXYWH(0, 0, w, h), gfxgo.Identity(), 1), true
 }
 
 // dmlTransformMatrix 将DrawingML二维变换属性转换为局部[0,W]x[0,H]到父坐标系的仿射矩阵
@@ -1210,55 +1198,6 @@ func pathEndTangents(p gfxgo.Path) (headTip, headDir, tailTip, tailDir gfxgo.Poi
 	return headTip, headDir, tailTip, tailDir, true
 }
 
-// dmlVectorOpsToSceneElements 将EMF/WMF解析得到的矢量指令列表转换为统一场景元素切片
-// 入参: ops 矢量绘制指令切片, dst 目标绘制矩形, m 附加仿射变换矩阵, opacity 整体不透明度
-// 返回: []SceneElement 转换得到的场景元素切片
-func dmlVectorOpsToSceneElements(ops []dmlVectorOp, dst gfxgo.Rect, m gfxgo.Matrix, opacity float64) []SceneElement {
-	if len(ops) == 0 {
-		return nil
-	}
-	if opacity <= 0 {
-		opacity = 1
-	}
-	baseMat := gfxgo.Translate(dst.Min.X, dst.Min.Y)
-	if !m.IsZero() && !m.IsIdentity() {
-		baseMat = m.Mul(baseMat)
-	}
-	out := make([]SceneElement, 0, len(ops))
-	for _, op := range ops {
-		if op.Path.Empty() || (!op.HasFill && !op.HasStroke) {
-			continue
-		}
-		var fill ScenePaint
-		if op.HasFill {
-			fill = SolidScenePaint(op.FillColor)
-		}
-		var st *SceneStroke
-		if op.HasStroke {
-			st = &SceneStroke{
-				Paint:      SolidScenePaint(op.StrokeColor),
-				Width:      op.StrokeWidth,
-				Cap:        op.StrokeCap,
-				Join:       op.StrokeJoin,
-				MiterLimit: 8.0,
-				Dash:       op.Dashes,
-			}
-		}
-		out = append(out, SceneElement{
-			Kind: SceneElementPath,
-			Path: &ScenePath{
-				Path:     op.Path,
-				Fill:     fill,
-				FillRule: op.FillRule,
-				Stroke:   st,
-				Matrix:   baseMat,
-				Opacity:  opacity,
-			},
-		})
-	}
-	return out
-}
-
 // cloneSceneImageEffectsPtr 深拷贝SceneImageEffects指针及其内部颜色指针字段
 // 入参: e 源图像特效指针
 // 返回: *SceneImageEffects 深拷贝后的图像特效指针
@@ -1398,6 +1337,7 @@ func buildSceneGlyphWithWeight(fonts *fontCatalog, pg positionedGlyph, xOffset f
 		BitmapMetrics: pg.BitmapMetrics,
 	}
 	if pg.Face != nil && (pg.GID != 0 || pg.Rune == ' ') {
+		sg.face = pg.Face
 		sg.FontData = pg.Face.RawData()
 		sg.FontIndex = pg.Face.FaceIndex()
 		if pg.Face.Info.Family != "" {

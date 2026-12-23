@@ -22,6 +22,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"unicode/utf16"
 
 	"github.com/xiaoqidun/gfxgo"
@@ -174,10 +175,11 @@ const (
 	emfpDriverStringRealizedAdvance uint32 = 0x0004
 )
 
-// GDI影线、GDI+影线与默认图元字体目录映射表
+// GDI影线、GDI+影线与默认图元字体目录惰性缓存变量
 var (
-	defaultMetafileFonts = newFontCatalogWithOptions(FontOptions{DisableSystem: true}, nil)
-	gdiHatchPatternNames = map[uint32]string{
+	defaultMetafileFontsOnce sync.Once
+	defaultMetafileFontsInst *fontCatalog
+	gdiHatchPatternNames     = map[uint32]string{
 		0: "horz",
 		1: "vert",
 		2: "dnDiag",
@@ -398,16 +400,20 @@ type emfpParser struct {
 	hasContent bool
 }
 
-// init 注册高保真EMF+/EMF/WMF图元展开器以替换默认矢量解析钩子
-func init() {
-	expandMetafileElements = parseMetafileToSceneElements
+// getDefaultMetafileFonts 惰性初始化并返回禁用系统扫描的默认图元与公式字体目录
+// 返回: *fontCatalog 默认图元字体目录指针
+func getDefaultMetafileFonts() *fontCatalog {
+	defaultMetafileFontsOnce.Do(func() {
+		defaultMetafileFontsInst = newFontCatalogWithOptions(FontOptions{DisableSystem: true}, nil)
+	})
+	return defaultMetafileFontsInst
 }
 
 // ExpandMetafile 将EMF+/EMF/WMF矢量字节流无损展开为指定尺寸的统一SceneElement切片
 // 入参: data 图元原始字节流, width 目标绘制宽度, height 目标绘制高度
 // 返回: []SceneElement 展开后的场景元素切片, bool 是否识别并展开成功
 func ExpandMetafile(data []byte, width, height float64) ([]SceneElement, bool) {
-	return parseMetafileToSceneElements(data, width, height, defaultMetafileFonts)
+	return parseMetafileToSceneElements(data, width, height, getDefaultMetafileFonts())
 }
 
 // parseMetafileToSceneElements 统一识别EMF+双流、经典EMF与WMF并展开为高保真SceneElement切片
@@ -415,7 +421,7 @@ func ExpandMetafile(data []byte, width, height float64) ([]SceneElement, bool) {
 // 返回: []SceneElement 展开后的场景元素切片, bool 是否识别并展开成功
 func parseMetafileToSceneElements(data []byte, targetW, targetH float64, fonts *fontCatalog) ([]SceneElement, bool) {
 	if fonts == nil {
-		fonts = defaultMetafileFonts
+		fonts = getDefaultMetafileFonts()
 	}
 	if len(data) >= 88 && binary.LittleEndian.Uint32(data[0:4]) == emrHeader && binary.LittleEndian.Uint32(data[40:44]) == emfSignature {
 		return parseEMFOrEMFPlusToScene(data, targetW, targetH, fonts)
@@ -4973,6 +4979,7 @@ func (p *emfpParser) emitDriverString(flags uint16, brushID, optFlags uint32, ra
 				Italic:     f.Italic,
 			}
 			if face != nil {
+				sg.face = face
 				sg.FontData = face.RawData()
 				sg.FontIndex = face.FaceIndex()
 				if face.Info.Family != "" {

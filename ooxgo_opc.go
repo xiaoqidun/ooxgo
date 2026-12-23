@@ -284,6 +284,18 @@ func isValidCompressionLevel(level int) bool {
 	return level == flate.DefaultCompression || (level >= flate.NoCompression && level <= flate.BestCompression)
 }
 
+// opcShouldStorePart 判断OPC部件是否属于已高熵压缩的媒体或归档格式，应以ZIP Store直存避免无效二次压缩
+// 入参: name OPC部件路径
+// 返回: bool 是否应直接Store存储
+func opcShouldStorePart(name string) bool {
+	ext := strings.ToLower(path.Ext(name))
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".jxl", ".jp2", ".jpx", ".jxr", ".wdp", ".hdp", ".mp3", ".mp4", ".m4a", ".m4v", ".ogg", ".opus", ".webm", ".zip", ".gz", ".woff", ".woff2":
+		return true
+	}
+	return false
+}
+
 // newOPCWriter 创建新的OPC容器写出器
 // 返回: *opcWriter OPC容器写出器实例
 func newOPCWriter() *opcWriter {
@@ -661,12 +673,41 @@ func decodeXMLEntity(ent []byte) (rune, bool) {
 	return 0, false
 }
 
-// appendXMLEscaped 将字符串按XML转义规则追加至目标字节缓冲
+// appendXMLEscaped 将字符串按XML转义规则追加至目标字节缓冲并单遍过滤XML 1.0非法控制字符
 // 入参: dst 目标字节缓冲, s 待转义字符串
 // 返回: []byte 追加后的字节缓冲
 func appendXMLEscaped(dst []byte, s string) []byte {
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
+	last := 0
+	n := len(s)
+	for i := 0; i < n; i++ {
+		b := s[i]
+		if b >= 0x20 && b != '&' && b != '<' && b != '>' && b != '"' && b != '\'' && b != 0xEF {
+			continue
+		}
+		if b == 0xEF {
+			if i+2 < n && s[i+1] == 0xBF && (s[i+2] == 0xBE || s[i+2] == 0xBF) {
+				if last < i {
+					dst = append(dst, s[last:i]...)
+				}
+				i += 2
+				last = i + 1
+			}
+			continue
+		}
+		if b < 0x20 {
+			if b == '\t' || b == '\n' || b == '\r' {
+				continue
+			}
+			if last < i {
+				dst = append(dst, s[last:i]...)
+			}
+			last = i + 1
+			continue
+		}
+		if last < i {
+			dst = append(dst, s[last:i]...)
+		}
+		switch b {
 		case '&':
 			dst = append(dst, "&amp;"...)
 		case '<':
@@ -677,9 +718,11 @@ func appendXMLEscaped(dst []byte, s string) []byte {
 			dst = append(dst, "&quot;"...)
 		case '\'':
 			dst = append(dst, "&apos;"...)
-		default:
-			dst = append(dst, s[i])
 		}
+		last = i + 1
+	}
+	if last < n {
+		dst = append(dst, s[last:]...)
 	}
 	return dst
 }
@@ -2178,7 +2221,7 @@ func (w *opcWriter) writeTo(out io.Writer) error {
 	writeEntry := func(name string, payload []byte) error {
 		var ew io.Writer
 		var err error
-		if level == flate.NoCompression {
+		if level == flate.NoCompression || opcShouldStorePart(name) {
 			ew, err = zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store})
 		} else {
 			ew, err = zw.Create(name)

@@ -31,10 +31,12 @@ import (
 	"github.com/xiaoqidun/gfxgo"
 )
 
-// XLSX流式读写引擎缓冲尺寸与初始容量常量
+// XLSX流式读写引擎缓冲尺寸、初始容量与磁盘SST有界LRU上限常量
 const (
-	xlsxStreamBufSize    = 64 * 1024
-	xlsxStreamRowInitCap = 4096
+	xlsxStreamBufSize          = 64 * 1024
+	xlsxStreamRowInitCap       = 4096
+	xlsxStreamSSTCacheMaxItems = 4096
+	xlsxStreamSSTCacheMaxBytes = 4 * 1024 * 1024
 )
 
 // 流式读取sharedStrings内存上限阈值（超出后自动切换至临时磁盘索引文件并在Close时清理）
@@ -115,18 +117,32 @@ type xlsxStreamColStyleRange struct {
 	styleID int
 }
 
-// xlsxStreamSST 实现带自动磁盘临时文件回落的常数内存共享字符串随机索引表
+// xlsxSSTCacheNode 记录磁盘模式共享字符串有界LRU缓存链表节点
+type xlsxSSTCacheNode struct {
+	idx   int
+	item  xlsxSharedStringItem
+	bytes int64
+	prev  *xlsxSSTCacheNode
+	next  *xlsxSSTCacheNode
+}
+
+// xlsxStreamSST 实现带自动磁盘临时文件回落与有界LRU缓存的常数内存共享字符串随机索引表
 type xlsxStreamSST struct {
-	items     []xlsxSharedStringItem
-	memBytes  int64
-	diskMode  bool
-	spillFail bool
-	diskFile  *os.File
-	diskPath  string
-	diskBuf   *bufio.Writer
-	diskOff   int64
-	offsets   []int64
-	lengths   []uint32
+	items      []xlsxSharedStringItem
+	memBytes   int64
+	diskMode   bool
+	spillFail  bool
+	diskFile   *os.File
+	diskPath   string
+	diskBuf    *bufio.Writer
+	diskOff    int64
+	offsets    []int64
+	lengths    []uint32
+	readBuf    []byte
+	cache      map[int]*xlsxSSTCacheNode
+	cacheHead  *xlsxSSTCacheNode
+	cacheTail  *xlsxSSTCacheNode
+	cacheBytes int64
 }
 
 // WorkbookStreamWriter 提供O(1)常数内存的多工作表真流式XLSX写出器（支持流式AES/Standard加密）
@@ -747,6 +763,95 @@ func xlsxStreamBuildColsXML(buf []byte, specs []xlsxStreamColSpec, defColWChars 
 	return append(buf, `</cols>`...)
 }
 
+// xlsxParseCellRefBytes 零分配将原始字节切片中的Excel单元格A1引用解析为零基行列坐标
+// 入参: ref Excel单元格A1引用字节切片
+// 返回: int 零基行号, int 零基列号, bool 是否解析成功
+func xlsxParseCellRefBytes(ref []byte) (int, int, bool) {
+	start, end := 0, len(ref)
+	for start < end && isXMLSpace(ref[start]) {
+		start++
+	}
+	for end > start && isXMLSpace(ref[end-1]) {
+		end--
+	}
+	if start >= end {
+		return 0, 0, false
+	}
+	col := 0
+	hasCol := false
+	row := 0
+	hasRow := false
+	inRow := false
+	for i := start; i < end; i++ {
+		c := ref[i]
+		if c == '$' {
+			continue
+		}
+		if !inRow && ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+			if c >= 'a' && c <= 'z' {
+				c -= 'a' - 'A'
+			}
+			col = col*26 + int(c-'A'+1)
+			hasCol = true
+			continue
+		}
+		if c >= '0' && c <= '9' {
+			inRow = true
+			row = row*10 + int(c-'0')
+			hasRow = true
+			continue
+		}
+		return 0, 0, false
+	}
+	if !hasCol || !hasRow || row <= 0 || col <= 0 {
+		return 0, 0, false
+	}
+	return row - 1, col - 1, true
+}
+
+// xlsxParseBoolBytes 零分配解析原始XML布尔字节切片
+// 入参: b XML布尔属性值字节切片
+// 返回: bool 解析后的布尔值
+func xlsxParseBoolBytes(b []byte) bool {
+	start, end := 0, len(b)
+	for start < end && isXMLSpace(b[start]) {
+		start++
+	}
+	for end > start && isXMLSpace(b[end-1]) {
+		end--
+	}
+	n := end - start
+	if n == 1 {
+		return b[start] == '1'
+	}
+	if n == 4 {
+		return (b[start]|0x20) == 't' && (b[start+1]|0x20) == 'r' && (b[start+2]|0x20) == 'u' && (b[start+3]|0x20) == 'e'
+	}
+	if n == 2 {
+		return (b[start]|0x20) == 'o' && (b[start+1]|0x20) == 'n'
+	}
+	if n == 3 {
+		return (b[start]|0x20) == 'y' && (b[start+1]|0x20) == 'e' && (b[start+2]|0x20) == 's'
+	}
+	return false
+}
+
+// xlsxStreamCellHasContent 判断流式单元格是否包含需要写出的数据、公式、样式、富文本或超链接
+// 入参: c 待判定流式单元格指针
+// 返回: bool 是否需要写出该单元格
+func xlsxStreamCellHasContent(c *SheetStreamCell) bool {
+	if c.Formula != "" || c.StyleID > 0 || len(c.RichText) > 0 || c.LinkURI != "" || c.LinkLocation != "" {
+		return true
+	}
+	if c.Value == nil {
+		return false
+	}
+	if tv, ok := c.Value.(time.Time); ok && tv.IsZero() {
+		return false
+	}
+	return true
+}
+
 // xlsxStreamAttrBytes 读取流式XML扫描器当前元素的指定属性原始字节切片，缺失返回nil
 // 入参: sc 流式XML扫描器, name 属性名
 // 返回: []byte 属性值原始字节切片
@@ -1076,7 +1181,72 @@ func (s *xlsxStreamSST) seal() error {
 	return err
 }
 
-// get 按零基索引随机读取共享字符串条目（自动适配内存与临时磁盘索引模式）
+// moveCacheFront 将已命中的LRU节点移至缓存链表头部
+// 入参: node 缓存节点指针
+func (s *xlsxStreamSST) moveCacheFront(node *xlsxSSTCacheNode) {
+	if node == s.cacheHead {
+		return
+	}
+	if node.prev != nil {
+		node.prev.next = node.next
+	}
+	if node.next != nil {
+		node.next.prev = node.prev
+	} else {
+		s.cacheTail = node.prev
+	}
+	node.prev = nil
+	node.next = s.cacheHead
+	if s.cacheHead != nil {
+		s.cacheHead.prev = node
+	}
+	s.cacheHead = node
+	if s.cacheTail == nil {
+		s.cacheTail = node
+	}
+}
+
+// putCache 将磁盘解码得到的共享字符串条目写入有界LRU缓存并在超预算时淘汰尾节点
+// 入参: idx 共享字符串零基索引, it 解码得到的共享字符串条目
+func (s *xlsxStreamSST) putCache(idx int, it xlsxSharedStringItem) {
+	est := xlsxEstimateSSTItemBytes(it)
+	if est > xlsxStreamSSTCacheMaxBytes/2 {
+		return
+	}
+	if s.cache == nil {
+		s.cache = make(map[int]*xlsxSSTCacheNode, 256)
+	}
+	node := &xlsxSSTCacheNode{
+		idx:   idx,
+		item:  it,
+		bytes: est,
+		next:  s.cacheHead,
+	}
+	if s.cacheHead != nil {
+		s.cacheHead.prev = node
+	}
+	s.cacheHead = node
+	if s.cacheTail == nil {
+		s.cacheTail = node
+	}
+	s.cache[idx] = node
+	s.cacheBytes += est
+	for (len(s.cache) > xlsxStreamSSTCacheMaxItems || s.cacheBytes > xlsxStreamSSTCacheMaxBytes) && s.cacheTail != nil {
+		ev := s.cacheTail
+		s.cacheTail = ev.prev
+		if s.cacheTail != nil {
+			s.cacheTail.next = nil
+		} else {
+			s.cacheHead = nil
+		}
+		ev.prev = nil
+		ev.next = nil
+		delete(s.cache, ev.idx)
+		s.cacheBytes -= ev.bytes
+	}
+}
+
+// get 按零基索引随机读取共享字符串条目（内存模式直取，磁盘模式走有界LRU缓存与复用读缓冲）
 // 入参: idx 零基共享字符串索引
 // 返回: xlsxSharedStringItem 共享字符串条目, bool 是否读取成功
 func (s *xlsxStreamSST) get(idx int) (xlsxSharedStringItem, bool) {
@@ -1092,15 +1262,27 @@ func (s *xlsxStreamSST) get(idx int) (xlsxSharedStringItem, bool) {
 	if idx >= len(s.offsets) || s.diskFile == nil {
 		return xlsxSharedStringItem{}, false
 	}
+	if node, ok := s.cache[idx]; ok {
+		s.moveCacheFront(node)
+		return node.item, true
+	}
 	n := int(s.lengths[idx])
-	buf := make([]byte, n)
+	if cap(s.readBuf) < n {
+		s.readBuf = make([]byte, n)
+	}
+	buf := s.readBuf[:n]
 	if _, err := s.diskFile.ReadAt(buf, s.offsets[idx]); err != nil {
 		return xlsxSharedStringItem{}, false
 	}
-	return xlsxDecodeSSTItem(buf)
+	it, ok := xlsxDecodeSSTItem(buf)
+	if !ok {
+		return xlsxSharedStringItem{}, false
+	}
+	s.putCache(idx, it)
+	return it, true
 }
 
-// close 关闭并自动删除共享字符串临时磁盘索引文件
+// close 关闭并自动删除共享字符串临时磁盘索引文件及有界LRU缓存
 // 返回: error 关闭或删除临时文件错误
 func (s *xlsxStreamSST) close() error {
 	if s == nil {
@@ -1110,6 +1292,11 @@ func (s *xlsxStreamSST) close() error {
 	s.offsets = nil
 	s.lengths = nil
 	s.diskBuf = nil
+	s.readBuf = nil
+	s.cache = nil
+	s.cacheHead = nil
+	s.cacheTail = nil
+	s.cacheBytes = 0
 	var firstErr error
 	if s.diskFile != nil {
 		if err := s.diskFile.Close(); err != nil {
@@ -1447,6 +1634,32 @@ func (w *WorkbookStreamWriter) CloseContext(ctx context.Context) error {
 	return nil
 }
 
+// Abort 中止流式工作簿写出并释放临时加密文件与内部缓冲，绝不封口且已Close后为空操作
+func (w *WorkbookStreamWriter) Abort() {
+	if w == nil || w.closed {
+		return
+	}
+	w.closed = true
+	if w.curSheet != nil {
+		w.curSheet.closed = true
+		w.curSheet.flushed = true
+		w.curSheet.rowBuf = nil
+		w.curSheet.bw = nil
+		w.curSheet = nil
+	}
+	if w.err == nil {
+		w.err = os.ErrClosed
+	}
+	if w.opc != nil {
+		w.opc.closed = true
+	}
+	if w.sink != nil {
+		w.sink.Abort()
+	}
+	w.ss = nil
+	w.sb = nil
+}
+
 // BytesWritten 返回流式工作簿Close完成后实际写入底层目标流的精确字节数
 // 返回: int64 已写入底层目标流的字节数
 func (w *WorkbookStreamWriter) BytesWritten() int64 {
@@ -1454,6 +1667,22 @@ func (w *WorkbookStreamWriter) BytesWritten() int64 {
 		return 0
 	}
 	return w.bytesWritten
+}
+
+// fail 记录首次流式工作表错误并同步粘性传播至所属WorkbookStreamWriter以阻断封口残缺包
+// 入参: err 校验或IO错误
+// 返回: error 原错误对象
+func (s *SheetStreamWriter) fail(err error) error {
+	if err == nil {
+		return nil
+	}
+	if s.err == nil {
+		s.err = err
+	}
+	if s.wb != nil && s.wb.err == nil {
+		s.wb.err = err
+	}
+	return err
 }
 
 // checkColRange 校验列配置区间有效性并确认尚未写出任何数据行
@@ -1467,10 +1696,10 @@ func (s *SheetStreamWriter) checkColRange(startCol, endCol int) error {
 		return s.err
 	}
 	if s.headerWritten {
-		return fmt.Errorf("ooxgo: cannot configure columns after writing rows")
+		return s.fail(fmt.Errorf("ooxgo: cannot configure columns after writing rows"))
 	}
 	if startCol < 0 || endCol < startCol || endCol > xlsxMaxColIdx {
-		return fmt.Errorf("ooxgo: invalid column range %d..%d", startCol, endCol)
+		return s.fail(fmt.Errorf("ooxgo: invalid column range %d..%d", startCol, endCol))
 	}
 	return nil
 }
@@ -1483,7 +1712,7 @@ func (s *SheetStreamWriter) SetColWidthChars(startCol, endCol int, widthChars fl
 		return err
 	}
 	if widthChars < 0 {
-		return fmt.Errorf("ooxgo: negative column width %v", widthChars)
+		return s.fail(fmt.Errorf("ooxgo: negative column width %v", widthChars))
 	}
 	spec := xlsxStreamColSpec{
 		minCol:     startCol,
@@ -1499,15 +1728,15 @@ func (s *SheetStreamWriter) SetColWidthChars(startCol, endCol int, widthChars fl
 	return nil
 }
 
-// SetColWidth 按磅值单位为0基闭区间[startCol,endCol]设置列宽，必须在写入首行前调用
+// SetColWidthPt 按磅值单位为0基闭区间[startCol,endCol]设置列宽，必须在写入首行前调用
 // 入参: startCol 起始0基列号, endCol 结束0基列号, widthPt 磅值单位列宽
 // 返回: error 状态、列区间或宽度非法错误
-func (s *SheetStreamWriter) SetColWidth(startCol, endCol int, widthPt float64) error {
+func (s *SheetStreamWriter) SetColWidthPt(startCol, endCol int, widthPt float64) error {
 	if err := s.checkColRange(startCol, endCol); err != nil {
 		return err
 	}
 	if widthPt < 0 {
-		return fmt.Errorf("ooxgo: negative column width %v", widthPt)
+		return s.fail(fmt.Errorf("ooxgo: negative column width %v", widthPt))
 	}
 	chars := 0.0
 	if widthPt > 0 {
@@ -1535,7 +1764,7 @@ func (s *SheetStreamWriter) SetColStyle(startCol, endCol, styleID int) error {
 		return err
 	}
 	if styleID < 0 {
-		return fmt.Errorf("ooxgo: negative style id %d", styleID)
+		return s.fail(fmt.Errorf("ooxgo: negative style id %d", styleID))
 	}
 	s.cols = append(s.cols, xlsxStreamColSpec{
 		minCol:   startCol,
@@ -1570,7 +1799,7 @@ func (s *SheetStreamWriter) SetColOutlineLevel(startCol, endCol, level int) erro
 		return err
 	}
 	if level < 0 || level > 7 {
-		return fmt.Errorf("%w: outline level %d", ErrOutOfRange, level)
+		return s.fail(fmt.Errorf("%w: outline level %d", ErrOutOfRange, level))
 	}
 	s.cols = append(s.cols, xlsxStreamColSpec{
 		minCol:       startCol,
@@ -1592,7 +1821,7 @@ func (s *SheetStreamWriter) SetDimension(ref string) error {
 		return s.err
 	}
 	if s.headerWritten {
-		return fmt.Errorf("ooxgo: cannot set dimension after writing rows")
+		return s.fail(fmt.Errorf("ooxgo: cannot set dimension after writing rows"))
 	}
 	s.dimension = strings.TrimSpace(ref)
 	return nil
@@ -1661,13 +1890,7 @@ func (s *SheetStreamWriter) writeHeader() error {
 	s.cols = nil
 	s.rowBuf = buf
 	_, err := s.bw.Write(buf)
-	if err != nil {
-		s.err = err
-		if s.wb != nil {
-			s.wb.err = err
-		}
-	}
-	return err
+	return s.fail(err)
 }
 
 // appendStreamCellXML 将单个流式单元格序列化为<c>节点并追加至行缓冲区
@@ -1697,18 +1920,30 @@ func (s *SheetStreamWriter) appendStreamCellXML(buf []byte, row, col int, cell *
 	if styleID < 0 || styleID > *maxStyleID {
 		styleID = 0
 	}
-	if cell.Value == nil && formula == "" && len(cell.RichText) == 0 && styleID == 0 && cell.LinkURI == "" && cell.LinkLocation == "" {
-		return buf
-	}
+	val := cell.Value
 	var dateSerial float64
 	isDateVal := false
-	if tv, ok := cell.Value.(time.Time); ok {
-		isDateVal = true
-		dateSerial = xlsxTimeToSerial(tv, s.wb.date1904)
-		u := tv.UTC()
-		withTime := u.Hour() != 0 || u.Minute() != 0 || u.Second() != 0
-		styleID = s.wb.ensureDateStyleID(styleID, withTime)
-		*maxStyleID = len(s.wb.sb.xfs) - 1
+	if tv, ok := val.(time.Time); ok {
+		if tv.IsZero() {
+			val = nil
+		} else {
+			withTime := tv.Hour() != 0 || tv.Minute() != 0 || tv.Second() != 0 || tv.Nanosecond() != 0
+			if xlsxTimeBeforeEpoch(tv, s.wb.date1904) {
+				if withTime {
+					val = tv.Format("2006-01-02 15:04:05")
+				} else {
+					val = tv.Format("2006-01-02")
+				}
+			} else {
+				isDateVal = true
+				dateSerial = xlsxTimeToSerial(tv, s.wb.date1904)
+				styleID = s.wb.ensureDateStyleID(styleID, withTime)
+				*maxStyleID = len(s.wb.sb.xfs) - 1
+			}
+		}
+	}
+	if val == nil && formula == "" && len(cell.RichText) == 0 && styleID == 0 && cell.LinkURI == "" && cell.LinkLocation == "" {
+		return buf
 	}
 	buf = append(buf, `<c r="`...)
 	buf = xlsxAppendCellRef(buf, row, col)
@@ -1766,7 +2001,7 @@ func (s *SheetStreamWriter) appendStreamCellXML(buf []byte, row, col int, cell *
 		buf = append(buf, `</v></c>`...)
 		return buf
 	}
-	switch v := cell.Value.(type) {
+	switch v := val.(type) {
 	case nil:
 		if formula != "" {
 			buf = append(buf, '>')
@@ -1857,7 +2092,7 @@ func (s *SheetStreamWriter) appendStreamCellXML(buf []byte, row, col int, cell *
 			buf = append(buf, '>')
 			appendFormula()
 			buf = append(buf, `<v>`...)
-			buf = strconv.AppendFloat(buf, fv, 'g', 9, 64)
+			buf = strconv.AppendFloat(buf, fv, 'g', -1, 32)
 			buf = append(buf, `</v></c>`...)
 		}
 	case float64:
@@ -1891,10 +2126,10 @@ func (s *SheetStreamWriter) WriteRow(row int, cells []SheetStreamCell, opts ...S
 		return s.err
 	}
 	if row < 0 || row > xlsxMaxRowIdx {
-		return fmt.Errorf("%w: row index %d", ErrOutOfRange, row)
+		return s.fail(fmt.Errorf("%w: row index %d", ErrOutOfRange, row))
 	}
 	if row <= s.lastRow {
-		return fmt.Errorf("ooxgo: stream row %d must be strictly greater than previous row %d", row, s.lastRow)
+		return s.fail(fmt.Errorf("ooxgo: stream row %d must be strictly greater than previous row %d", row, s.lastRow))
 	}
 	var ro SheetStreamRowOptions
 	for _, opt := range opts {
@@ -1917,8 +2152,7 @@ func (s *SheetStreamWriter) WriteRow(row int, cells []SheetStreamCell, opts ...S
 	hasRowOpt := ro.HeightPt > 0 || ro.CustomHeight || ro.Hidden || ro.StyleID > 0 || ro.OutlineLevel > 0
 	hasAnyCell := false
 	for i := range cells {
-		c := &cells[i]
-		if c.Value != nil || c.Formula != "" || c.StyleID > 0 || len(c.RichText) > 0 || c.LinkURI != "" || c.LinkLocation != "" {
+		if xlsxStreamCellHasContent(&cells[i]) {
 			hasAnyCell = true
 			break
 		}
@@ -1963,13 +2197,7 @@ func (s *SheetStreamWriter) WriteRow(row int, cells []SheetStreamCell, opts ...S
 		buf = append(buf, `/>`...)
 		s.rowBuf = buf
 		_, err := s.bw.Write(buf)
-		if err != nil {
-			s.err = err
-			if s.wb != nil {
-				s.wb.err = err
-			}
-		}
-		return err
+		return s.fail(err)
 	}
 	buf = append(buf, '>')
 	for col := range cells {
@@ -1981,13 +2209,7 @@ func (s *SheetStreamWriter) WriteRow(row int, cells []SheetStreamCell, opts ...S
 	buf = append(buf, `</row>`...)
 	s.rowBuf = buf
 	_, err := s.bw.Write(buf)
-	if err != nil {
-		s.err = err
-		if s.wb != nil {
-			s.wb.err = err
-		}
-	}
-	return err
+	return s.fail(err)
 }
 
 // WriteSparseRow 按严格递增的0基行号流式写入稀疏列映射（自动按列号升序跳空写出，零空隙分配）
@@ -2001,10 +2223,10 @@ func (s *SheetStreamWriter) WriteSparseRow(row int, cells map[int]SheetStreamCel
 		return s.err
 	}
 	if row < 0 || row > xlsxMaxRowIdx {
-		return fmt.Errorf("%w: row index %d", ErrOutOfRange, row)
+		return s.fail(fmt.Errorf("%w: row index %d", ErrOutOfRange, row))
 	}
 	if row <= s.lastRow {
-		return fmt.Errorf("ooxgo: stream row %d must be strictly greater than previous row %d", row, s.lastRow)
+		return s.fail(fmt.Errorf("ooxgo: stream row %d must be strictly greater than previous row %d", row, s.lastRow))
 	}
 	var ro SheetStreamRowOptions
 	for _, opt := range opts {
@@ -2027,9 +2249,9 @@ func (s *SheetStreamWriter) WriteSparseRow(row int, cells map[int]SheetStreamCel
 	colKeys := make([]int, 0, len(cells))
 	for col, c := range cells {
 		if col < 0 || col > xlsxMaxColIdx {
-			return fmt.Errorf("%w: col index %d", ErrOutOfRange, col)
+			return s.fail(fmt.Errorf("%w: col index %d", ErrOutOfRange, col))
 		}
-		if c.Value != nil || c.Formula != "" || c.StyleID > 0 || len(c.RichText) > 0 || c.LinkURI != "" || c.LinkLocation != "" {
+		if xlsxStreamCellHasContent(&c) {
 			colKeys = append(colKeys, col)
 		}
 	}
@@ -2075,13 +2297,7 @@ func (s *SheetStreamWriter) WriteSparseRow(row int, cells map[int]SheetStreamCel
 		buf = append(buf, `/>`...)
 		s.rowBuf = buf
 		_, err := s.bw.Write(buf)
-		if err != nil {
-			s.err = err
-			if s.wb != nil {
-				s.wb.err = err
-			}
-		}
-		return err
+		return s.fail(err)
 	}
 	buf = append(buf, '>')
 	for _, col := range colKeys {
@@ -2091,13 +2307,7 @@ func (s *SheetStreamWriter) WriteSparseRow(row int, cells map[int]SheetStreamCel
 	buf = append(buf, `</row>`...)
 	s.rowBuf = buf
 	_, err := s.bw.Write(buf)
-	if err != nil {
-		s.err = err
-		if s.wb != nil {
-			s.wb.err = err
-		}
-	}
-	return err
+	return s.fail(err)
 }
 
 // AddImage 登记流式工作表锚定图片，将在工作表Flush时自动写出drawing与媒体部件
@@ -2111,7 +2321,7 @@ func (s *SheetStreamWriter) AddImage(img SheetImage) error {
 		return s.err
 	}
 	if len(img.Data) == 0 {
-		return fmt.Errorf("%w: image data", ErrNilArgument)
+		return s.fail(fmt.Errorf("%w: image data", ErrNilArgument))
 	}
 	cp := img
 	cp.Data = append([]byte(nil), img.Data...)
@@ -2130,7 +2340,7 @@ func (s *SheetStreamWriter) AddComment(c SheetComment) error {
 		return s.err
 	}
 	if c.Row < 0 || c.Col < 0 || c.Row > xlsxMaxRowIdx || c.Col > xlsxMaxColIdx {
-		return fmt.Errorf("%w: comment coords (%d,%d)", ErrOutOfRange, c.Row, c.Col)
+		return s.fail(fmt.Errorf("%w: comment coords (%d,%d)", ErrOutOfRange, c.Row, c.Col))
 	}
 	c.RichText = xlsxCloneRichRuns(c.RichText)
 	for i := range s.comments {
@@ -2164,7 +2374,7 @@ func (s *SheetStreamWriter) MergeCells(startRow, startCol, endRow, endCol int) e
 		return s.err
 	}
 	if startRow < 0 || startCol < 0 || endRow < 0 || endCol < 0 || startRow > xlsxMaxRowIdx || endRow > xlsxMaxRowIdx || startCol > xlsxMaxColIdx || endCol > xlsxMaxColIdx {
-		return fmt.Errorf("%w: merge cell coordinates", ErrOutOfRange)
+		return s.fail(fmt.Errorf("%w: merge cell coordinates", ErrOutOfRange))
 	}
 	if startRow > endRow {
 		startRow, endRow = endRow, startRow
@@ -2178,7 +2388,7 @@ func (s *SheetStreamWriter) MergeCells(startRow, startCol, endRow, endCol int) e
 			return nil
 		}
 		if xlsxRangesOverlap(ex, m) {
-			return fmt.Errorf("ooxgo: merge range %s overlaps existing merge range %s", xlsxFormatRangeRef(m), xlsxFormatRangeRef(ex))
+			return s.fail(fmt.Errorf("ooxgo: merge range %s overlaps existing merge range %s", xlsxFormatRangeRef(m), xlsxFormatRangeRef(ex)))
 		}
 	}
 	s.merges = append(s.merges, m)
@@ -2197,7 +2407,7 @@ func (s *SheetStreamWriter) AddDataValidation(dv DataValidation) error {
 	}
 	sq := strings.TrimSpace(dv.SqRef)
 	if sq == "" && len(dv.Ranges) == 0 {
-		return fmt.Errorf("%w: data validation sqref", ErrNilArgument)
+		return s.fail(fmt.Errorf("%w: data validation sqref", ErrNilArgument))
 	}
 	cp := dv
 	if len(dv.Ranges) > 0 {
@@ -2220,7 +2430,7 @@ func (s *SheetStreamWriter) AddConditionalFormatting(cf ConditionalFormatting) e
 		return s.err
 	}
 	if len(cf.Rules) == 0 || (strings.TrimSpace(cf.SqRef) == "" && len(cf.Ranges) == 0) {
-		return fmt.Errorf("%w: conditional formatting", ErrNilArgument)
+		return s.fail(fmt.Errorf("%w: conditional formatting", ErrNilArgument))
 	}
 	cp := cf
 	if len(cf.Ranges) > 0 {
@@ -2244,7 +2454,7 @@ func (s *SheetStreamWriter) AddTable(tbl SheetTable) error {
 		return s.err
 	}
 	if tbl.Ref.StartRow < 0 || tbl.Ref.StartCol < 0 || tbl.Ref.EndRow < 0 || tbl.Ref.EndCol < 0 || tbl.Ref.StartRow > xlsxMaxRowIdx || tbl.Ref.EndRow > xlsxMaxRowIdx || tbl.Ref.StartCol > xlsxMaxColIdx || tbl.Ref.EndCol > xlsxMaxColIdx {
-		return fmt.Errorf("%w: table range", ErrOutOfRange)
+		return s.fail(fmt.Errorf("%w: table range", ErrOutOfRange))
 	}
 	if tbl.Ref.StartRow > tbl.Ref.EndRow {
 		tbl.Ref.StartRow, tbl.Ref.EndRow = tbl.Ref.EndRow, tbl.Ref.StartRow
@@ -2271,10 +2481,10 @@ func (s *SheetStreamWriter) AddChart(sc SheetChart) error {
 		return s.err
 	}
 	if sc.Chart == nil || (len(sc.Chart.Series) == 0 && len(sc.Chart.RawXML) == 0) {
-		return fmt.Errorf("%w: chart", ErrNilArgument)
+		return s.fail(fmt.Errorf("%w: chart", ErrNilArgument))
 	}
 	if sc.FromCol < 0 || sc.FromRow < 0 || sc.ToCol < 0 || sc.ToRow < 0 || sc.FromCol > xlsxMaxColIdx || sc.ToCol > xlsxMaxColIdx || sc.FromRow > xlsxMaxRowIdx || sc.ToRow > xlsxMaxRowIdx {
-		return fmt.Errorf("%w: chart anchor", ErrOutOfRange)
+		return s.fail(fmt.Errorf("%w: chart anchor", ErrOutOfRange))
 	}
 	cp := xlsxCloneChart(sc.Chart)
 	entry := sc
@@ -2312,7 +2522,7 @@ func (s *SheetStreamWriter) AddRowBreak(row int) error {
 		return s.err
 	}
 	if row < 1 || row > xlsxMaxRowIdx {
-		return fmt.Errorf("%w: row break %d", ErrOutOfRange, row)
+		return s.fail(fmt.Errorf("%w: row break %d", ErrOutOfRange, row))
 	}
 	for _, b := range s.rowBreaks {
 		if b.ID == row {
@@ -2334,7 +2544,7 @@ func (s *SheetStreamWriter) AddColBreak(col int) error {
 		return s.err
 	}
 	if col < 1 || col > xlsxMaxColIdx {
-		return fmt.Errorf("%w: col break %d", ErrOutOfRange, col)
+		return s.fail(fmt.Errorf("%w: col break %d", ErrOutOfRange, col))
 	}
 	for _, b := range s.colBreaks {
 		if b.ID == col {
@@ -2475,14 +2685,10 @@ func (s *SheetStreamWriter) Flush() error {
 	s.images = nil
 	s.comments = nil
 	if werr != nil {
-		s.err = werr
-		s.wb.err = werr
-		return werr
+		return s.fail(werr)
 	}
 	if ferr != nil {
-		s.err = ferr
-		s.wb.err = ferr
-		return ferr
+		return s.fail(ferr)
 	}
 	if len(images) > 0 || len(charts) > 0 {
 		drawID := s.wb.nextDrawingID
@@ -2499,9 +2705,7 @@ func (s *SheetStreamWriter) Flush() error {
 				fbPath := fmt.Sprintf("xl/media/image%d.png", fbID)
 				s.wb.opc.SetDefaultContentType("png", mediaMIMETypeByExt("png"))
 				if err := s.wb.opc.AddPart(fbPath, "", xlsxFallbackPNG); err != nil {
-					s.err = err
-					s.wb.err = err
-					return err
+					return s.fail(err)
 				}
 				mainRID := "rId" + strconv.Itoa(dRelSeq)
 				dRelSeq++
@@ -2511,9 +2715,7 @@ func (s *SheetStreamWriter) Flush() error {
 				svgPath := fmt.Sprintf("xl/media/image%d.svg", svgID)
 				s.wb.opc.SetDefaultContentType("svg", mime)
 				if err := s.wb.opc.AddPart(svgPath, "", img.Data); err != nil {
-					s.err = err
-					s.wb.err = err
-					return err
+					return s.fail(err)
 				}
 				svgRID := "rId" + strconv.Itoa(dRelSeq)
 				dRelSeq++
@@ -2525,9 +2727,7 @@ func (s *SheetStreamWriter) Flush() error {
 				mPath := fmt.Sprintf("xl/media/image%d.%s", mID, ext)
 				s.wb.opc.SetDefaultContentType(ext, mime)
 				if err := s.wb.opc.AddPart(mPath, "", img.Data); err != nil {
-					s.err = err
-					s.wb.err = err
-					return err
+					return s.fail(err)
 				}
 				mRID := "rId" + strconv.Itoa(dRelSeq)
 				dRelSeq++
@@ -2550,9 +2750,7 @@ func (s *SheetStreamWriter) Flush() error {
 			}
 			chartPart := fmt.Sprintf("xl/charts/%s%d.xml", prefix, seq)
 			if err := s.wb.opc.AddPart(chartPart, ct, buildChartSpaceXML(sc.Chart)); err != nil {
-				s.err = err
-				s.wb.err = err
-				return err
+				return s.fail(err)
 			}
 			if stXML, csXML := chartResolveAuxStyleParts(sc.Chart, isEx); len(stXML) > 0 || len(csXML) > 0 {
 				styleSeq := s.wb.nextChartStyleID
@@ -2561,9 +2759,7 @@ func (s *SheetStreamWriter) Flush() error {
 				if len(stXML) > 0 {
 					sf := fmt.Sprintf("style%d.xml", styleSeq)
 					if err := s.wb.opc.AddPart("xl/charts/"+sf, chartStyleContentType, stXML); err != nil {
-						s.err = err
-						s.wb.err = err
-						return err
+						return s.fail(err)
 					}
 					s.wb.opc.AddPartRel(chartPart, "rId"+strconv.Itoa(nextCRel), chartRelTypeStyle, sf, "")
 					nextCRel++
@@ -2571,9 +2767,7 @@ func (s *SheetStreamWriter) Flush() error {
 				if len(csXML) > 0 {
 					cf := fmt.Sprintf("colors%d.xml", styleSeq)
 					if err := s.wb.opc.AddPart("xl/charts/"+cf, chartColorStyleContentType, csXML); err != nil {
-						s.err = err
-						s.wb.err = err
-						return err
+						return s.fail(err)
 					}
 					s.wb.opc.AddPartRel(chartPart, "rId"+strconv.Itoa(nextCRel), chartRelTypeColorStyle, cf, "")
 				}
@@ -2584,9 +2778,7 @@ func (s *SheetStreamWriter) Flush() error {
 			s.wb.opc.AddPartRel(drawPath, cRID, relType, fmt.Sprintf("../charts/%s%d.xml", prefix, seq), "")
 		}
 		if err := s.wb.opc.AddPart(drawPath, xlsxCTDrawing, xlsxBuildDrawingXML(images, imgRIDs, nil, charts, chartRIDs, chartIsEx)); err != nil {
-			s.err = err
-			s.wb.err = err
-			return err
+			return s.fail(err)
 		}
 	}
 	for i, tbl := range tables {
@@ -2595,9 +2787,7 @@ func (s *SheetStreamWriter) Flush() error {
 		tblPart := fmt.Sprintf("xl/tables/table%d.xml", tID)
 		s.wb.opc.AddPartRel(s.sheetPart, tableRIDs[i], relTypeTable, fmt.Sprintf("../tables/table%d.xml", tID), "")
 		if err := s.wb.opc.AddPart(tblPart, xlsxCTTable, xlsxBuildTableXML(tbl, tID)); err != nil {
-			s.err = err
-			s.wb.err = err
-			return err
+			return s.fail(err)
 		}
 	}
 	if len(comments) > 0 {
@@ -2611,14 +2801,10 @@ func (s *SheetStreamWriter) Flush() error {
 		s.wb.opc.AddPartRel(s.sheetPart, vmlRID, relTypeVMLDrawing, fmt.Sprintf("../drawings/vmlDrawing%d.vml", vmlID), "")
 		s.wb.opc.SetDefaultContentType("vml", "application/vnd.openxmlformats-officedocument.vmlDrawing")
 		if err := s.wb.opc.AddPart(cmPath, xlsxCTComments, xlsxBuildCommentsXML(comments)); err != nil {
-			s.err = err
-			s.wb.err = err
-			return err
+			return s.fail(err)
 		}
 		if err := s.wb.opc.AddPart(vmlPath, "", xlsxBuildCommentVML(comments)); err != nil {
-			s.err = err
-			s.wb.err = err
-			return err
+			return s.fail(err)
 		}
 	}
 	return nil
@@ -2761,6 +2947,7 @@ func (sr *SheetRows) lookupColStyle(col int) int {
 // 入参: rowIdx 当前行0基行号, rowStyleIdx 当前行默认样式索引
 // 返回: error 读取共享字符串或扫描XML错误
 func (sr *SheetRows) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
+	clear(sr.curCells)
 	sr.curCells = sr.curCells[:0]
 	curCol := -1
 	var pendingShared []int
@@ -2771,13 +2958,21 @@ func (sr *SheetRows) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 		case xmlStart, xmlSelfClose:
 			if depth == 1 && sr.sc.isLocal("c") {
 				cellRow, cellCol := rowIdx, curCol+1
-				if ref, ok := sr.sc.attrString("r"); ok && ref != "" {
-					if pr, pc, pok := xlsxParseCellRef(ref); pok {
+				if refBytes, ok := sr.sc.attr("r"); ok && len(refBytes) > 0 {
+					if pr, pc, pok := xlsxParseCellRefBytes(refBytes); pok {
 						cellRow, cellCol = pr, pc
 					}
 				}
 				curCol = cellCol
-				cType := sr.sc.attrValue("t")
+				cTypeBytes, _ := sr.sc.attr("t")
+				cTypeCode := byte(0)
+				if len(cTypeBytes) == 1 {
+					cTypeCode = cTypeBytes[0]
+				} else if len(cTypeBytes) == 3 && cTypeBytes[0] == 's' && cTypeBytes[1] == 't' && cTypeBytes[2] == 'r' {
+					cTypeCode = 'S'
+				} else if len(cTypeBytes) == 9 && string(cTypeBytes) == "inlineStr" {
+					cTypeCode = 'I'
+				}
 				styleIdx := 0
 				if sv, ok := parseIntBytes(xlsxStreamAttrBytes(sr.sc, "s")); ok && sv >= 0 {
 					styleIdx = int(sv)
@@ -2787,6 +2982,11 @@ func (sr *SheetRows) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 					styleIdx = cs
 				}
 				var rawVal, formula, fType, fRef, inlineStr string
+				var rawInt int64
+				var rawFloat float64
+				hasRawInt := false
+				hasRawFloat := false
+				rawBool := false
 				var inlineRuns []CellRichRun
 				fSI := -1
 				hasFormulaTag := false
@@ -2802,7 +3002,35 @@ func (sr *SheetRows) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 								if cDepth == 1 {
 									hasCachedVal = true
 									if cev == xmlStart {
-										rawVal, _ = sr.sc.readElementText()
+										vb, _ := sr.sc.readElementBytes()
+										if len(vb) > 0 {
+											switch cTypeCode {
+											case 's':
+												if si, ok := parseIntBytes(vb); ok {
+													rawInt = si
+													hasRawInt = true
+												} else {
+													rawVal = string(vb)
+												}
+											case 'b':
+												rawBool = xlsxParseBoolBytes(vb)
+												if len(vb) == 1 && vb[0] == '1' {
+													rawVal = "1"
+												} else if len(vb) == 1 && vb[0] == '0' {
+													rawVal = "0"
+												} else {
+													rawVal = string(vb)
+												}
+											case 0, 'n':
+												rawVal = string(vb)
+												if fv, ok := parseFloatBytes(vb); ok {
+													rawFloat = fv
+													hasRawFloat = true
+												}
+											default:
+												rawVal = string(vb)
+											}
+										}
 									}
 									continue
 								}
@@ -2869,14 +3097,22 @@ func (sr *SheetRows) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 				if st != nil {
 					numFmtCode = st.NumFmt
 				}
-				switch cType {
-				case "s":
-					if rawVal != "" {
+				switch cTypeCode {
+				case 's':
+					if hasRawInt || rawVal != "" {
 						if err := sr.ensureSharedStrings(); err != nil {
 							return err
 						}
 						cell.Type = CellString
-						if si, err := strconv.Atoi(strings.TrimSpace(rawVal)); err == nil && sr.sst != nil {
+						si := int(rawInt)
+						okSI := hasRawInt
+						if !okSI {
+							if parsed, err := strconv.Atoi(strings.TrimSpace(rawVal)); err == nil {
+								si = parsed
+								okSI = true
+							}
+						}
+						if okSI && sr.sst != nil {
 							if item, ok := sr.sst.get(si); ok {
 								cell.Raw = item.text
 								cell.Text = item.text
@@ -2890,7 +3126,7 @@ func (sr *SheetRows) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 							}
 						}
 					}
-				case "inlineStr":
+				case 'I':
 					cell.Type = CellString
 					cell.Raw = inlineStr
 					cell.Text = inlineStr
@@ -2901,7 +3137,7 @@ func (sr *SheetRows) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 						cell.Text = fv.text
 						cell.NumColor = fv.color
 					}
-				case "str":
+				case 'S':
 					decoded := decodeXString(rawVal)
 					cell.Type = CellString
 					cell.Raw = decoded
@@ -2912,19 +3148,19 @@ func (sr *SheetRows) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 					} else {
 						cell.Text = decoded
 					}
-				case "b":
+				case 'b':
 					cell.Type = CellBool
 					cell.Raw = rawVal
-					if parseXMLBoolAttr(strings.TrimSpace(rawVal)) {
+					if rawBool {
 						cell.Text = "TRUE"
 					} else {
 						cell.Text = "FALSE"
 					}
-				case "e":
+				case 'e':
 					cell.Type = CellError
 					cell.Raw = rawVal
 					cell.Text = rawVal
-				case "d":
+				case 'd':
 					cell.Type = CellDate
 					if ser, ok := xlsxParseISODate(rawVal, sr.xp.date1904); ok {
 						cell.Raw = strconv.FormatFloat(ser, 'g', 15, 64)
@@ -2948,7 +3184,15 @@ func (sr *SheetRows) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 				default:
 					if rawVal != "" {
 						cell.Raw = rawVal
-						if fv, err := strconv.ParseFloat(strings.TrimSpace(rawVal), 64); err == nil {
+						fv := rawFloat
+						isNum := hasRawFloat
+						if !isNum {
+							if parsed, err := strconv.ParseFloat(strings.TrimSpace(rawVal), 64); err == nil {
+								fv = parsed
+								isNum = true
+							}
+						}
+						if isNum {
 							if xlsxIsDateFormat(numFmtID, numFmtCode) {
 								cell.Type = CellDate
 							} else {
@@ -2976,10 +3220,24 @@ func (sr *SheetRows) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 					}
 				}
 				if cellCol >= 0 && cellCol <= xlsxMaxColIdx {
-					if cellCol >= len(sr.curCells) {
-						grown := make([]Cell, cellCol+1)
-						copy(grown, sr.curCells)
-						sr.curCells = grown
+					need := cellCol + 1
+					if need > len(sr.curCells) {
+						if need <= cap(sr.curCells) {
+							oldLen := len(sr.curCells)
+							sr.curCells = sr.curCells[:need]
+							clear(sr.curCells[oldLen:need])
+						} else {
+							newCap := cap(sr.curCells) * 2
+							if newCap < need {
+								newCap = need
+							}
+							if newCap < 16 {
+								newCap = 16
+							}
+							grown := make([]Cell, need, newCap)
+							copy(grown, sr.curCells)
+							sr.curCells = grown
+						}
 					}
 					if !(cell.Type == CellEmpty && cell.Formula == "" && cell.Style == nil && !hasFormulaTag && (sr.curCells[cellCol].Type != CellEmpty || sr.curCells[cellCol].Formula != "" || sr.curCells[cellCol].FormulaType != "")) {
 						sr.curCells[cellCol] = cell
@@ -3056,8 +3314,8 @@ func (sr *SheetRows) Next() bool {
 				sr.curRowIdx++
 			}
 			rowStyleIdx := 0
-			cfVal, hasCF := sr.sc.attrString("customFormat")
-			if !hasCF || parseXMLBoolAttr(cfVal) {
+			cfBytes, hasCF := sr.sc.attr("customFormat")
+			if !hasCF || xlsxParseBoolBytes(cfBytes) {
 				if rs, ok := parseIntBytes(xlsxStreamAttrBytes(sr.sc, "s")); ok && rs > 0 {
 					rowStyleIdx = int(rs)
 				}

@@ -206,19 +206,21 @@ type xlsxCellRange struct {
 
 // xlsxFormulaValue 表示公式引擎运行时值（空、数值、文本、布尔、错误、引用、并集、二维数组或Lambda闭包）
 type xlsxFormulaValue struct {
-	kind         xlsxFormulaValKind
-	num          float64
-	str          string
-	bval         bool
-	ref          xlsxCellRange
-	refs         []xlsxCellRange
-	rows         int
-	cols         int
-	items        []xlsxFormulaValue
-	lambdaParams []string
-	lambdaBody   *xlsxExpr
-	lambdaEnv    map[string]xlsxFormulaValue
-	omitted      bool
+	kind           xlsxFormulaValKind
+	num            float64
+	str            string
+	bval           bool
+	ref            xlsxCellRange
+	refs           []xlsxCellRange
+	rows           int
+	cols           int
+	items          []xlsxFormulaValue
+	lambdaParams   []string
+	lambdaBody     *xlsxExpr
+	lambdaEnv      map[string]xlsxFormulaValue
+	lambdaRowDelta int
+	lambdaColDelta int
+	omitted        bool
 }
 
 // xlsxToken 表示公式词法分析出的单个词法单元
@@ -231,6 +233,19 @@ type xlsxToken struct {
 	spaceBefore bool
 }
 
+// xlsxParsedRef 保存预解析的可偏移Excel单元格、区域、整列或整行引用元信息
+type xlsxParsedRef struct {
+	kind  uint8
+	r0    int
+	c0    int
+	r1    int
+	c1    int
+	absR0 bool
+	absC0 bool
+	absR1 bool
+	absC1 bool
+}
+
 // xlsxExpr 表示Excel公式抽象语法树节点
 type xlsxExpr struct {
 	kind     xlsxExprKind
@@ -239,11 +254,80 @@ type xlsxExpr struct {
 	name     string
 	sheetRef string
 	refText  string
+	parsed   xlsxParsedRef
 	left     *xlsxExpr
 	right    *xlsxExpr
 	args     []*xlsxExpr
 	arrRows  int
 	arrCols  int
+}
+
+// xlsxSharedKey 唯一标识工作表内的共享公式分组编号
+type xlsxSharedKey struct {
+	sheet int
+	si    int
+}
+
+// xlsxSharedTemplate 保存共享公式主单元格的坐标与已编译抽象语法树模板
+type xlsxSharedTemplate struct {
+	masterRow     int
+	masterCol     int
+	masterFormula string
+	ast           *xlsxExpr
+}
+
+// xlsxVecKey 唯一标识单次求值会话中的一维单列或单行向量索引键
+type xlsxVecKey struct {
+	sheet      int
+	extLinkIdx int
+	vertical   bool
+	fixed      int
+	start      int
+	end        int
+}
+
+// xlsxNumIdx 记录数值与在向量中的0基下标供有序二分与容差区间查询使用
+type xlsxNumIdx struct {
+	val float64
+	pos int
+}
+
+// xlsxStrIdx 记录小写规范化文本与在向量中的0基下标供有序二分查找使用
+type xlsxStrIdx struct {
+	low string
+	pos int
+}
+
+// xlsxVecIndex 保存单次公式求值会话中惰性构建的一维行列向量哈希与有序索引
+type xlsxVecIndex struct {
+	vals          []xlsxFormulaValue
+	numPos        []int
+	strPos        []int
+	boolPos       []int
+	emptyPos      []int
+	numFirst      map[float64]int
+	numLast       map[float64]int
+	strFirst      map[string]int
+	strLast       map[string]int
+	firstEmpty    int
+	lastEmpty     int
+	firstFalse    int
+	lastFalse     int
+	firstTrue     int
+	lastTrue      int
+	sortedReady   bool
+	hasNearDupNum bool
+	sortedNums    []xlsxNumIdx
+	sortedStrs    []xlsxStrIdx
+	critReady     bool
+	strAll        map[string][]int
+	critNumAll    map[float64][]int
+	critNumSorted []xlsxNumIdx
+	hasNearCrit   bool
+	emptyOrBlank  []int
+	trueAll       []int
+	falseAll      []int
+	errAll        map[string][]int
 }
 
 // xlsxFormulaParser 实现Excel公式递归下降语法解析器
@@ -252,22 +336,27 @@ type xlsxFormulaParser struct {
 	pos    int
 }
 
-// xlsxFormulaEval 实现带循环引用防护、依赖求值、动态数组溢出与词法作用域的工作簿级Excel公式求值器
+// xlsxFormulaEval 实现带循环引用防护、依赖求值、动态数组溢出、惰性行列索引、共享公式模板与词法作用域的工作簿级Excel公式求值器
 type xlsxFormulaEval struct {
-	sheets        []*Sheet
-	sheetIndex    map[string]int
-	definedNames  []DefinedName
-	externalLinks []WorkbookExternalLink
-	date1904      bool
-	cache         map[xlsxCellCoord]xlsxFormulaValue
-	rawCache      map[xlsxCellCoord]xlsxFormulaValue
-	spillRanges   map[xlsxCellCoord]xlsxCellRange
-	visiting      map[xlsxCellCoord]bool
-	astCache      map[string]*xlsxExpr
-	regexCache    map[string]*regexp.Regexp
-	envStack      []map[string]xlsxFormulaValue
-	depth         int
-	preferCached  bool
+	sheets          []*Sheet
+	sheetIndex      map[string]int
+	definedNames    []DefinedName
+	externalLinks   []WorkbookExternalLink
+	date1904        bool
+	cache           map[xlsxCellCoord]xlsxFormulaValue
+	rawCache        map[xlsxCellCoord]xlsxFormulaValue
+	spillRanges     map[xlsxCellCoord]xlsxCellRange
+	visiting        map[xlsxCellCoord]bool
+	astCache        map[string]*xlsxExpr
+	regexCache      map[string]*regexp.Regexp
+	vecIndices      map[xlsxVecKey]*xlsxVecIndex
+	sharedTemplates map[xlsxSharedKey]*xlsxSharedTemplate
+	sharedScanned   map[int]bool
+	envStack        []map[string]xlsxFormulaValue
+	depth           int
+	refRowDelta     int
+	refColDelta     int
+	preferCached    bool
 }
 
 // xlsxFormulaErrVal 构造指定错误码的公式错误值
@@ -1130,6 +1219,52 @@ func xlsxParseFormulaAST(formula string) *xlsxExpr {
 	return p.parseCompare()
 }
 
+// xlsxParseShiftableRef 预解析A1单格、区域、整列或整行引用文本及其绝对锁定标志以支持零分配求值与共享公式偏移
+// 入参: ref 本地引用文本
+// 返回: xlsxParsedRef 预解析引用结构
+func xlsxParseShiftableRef(ref string) xlsxParsedRef {
+	s := strings.TrimSpace(ref)
+	if s == "" {
+		return xlsxParsedRef{}
+	}
+	colon := strings.IndexByte(s, ':')
+	if colon < 0 {
+		a, next, ok := xlsxParseSingleA1At(s, 0)
+		if !ok || next != len(s) {
+			return xlsxParsedRef{}
+		}
+		return xlsxParsedRef{kind: 1, r0: a[0], c0: a[1], absR0: a[2] != 0, absC0: a[3] != 0}
+	}
+	p0 := strings.TrimSpace(s[:colon])
+	p1 := strings.TrimSpace(s[colon+1:])
+	if a0, n0, ok0 := xlsxParseSingleA1At(p0, 0); ok0 && n0 == len(p0) {
+		if a1, n1, ok1 := xlsxParseSingleA1At(p1, 0); ok1 && n1 == len(p1) {
+			return xlsxParsedRef{
+				kind:  2,
+				r0:    a0[0],
+				c0:    a0[1],
+				r1:    a1[0],
+				c1:    a1[1],
+				absR0: a0[2] != 0,
+				absC0: a0[3] != 0,
+				absR1: a1[2] != 0,
+				absC1: a1[3] != 0,
+			}
+		}
+	}
+	if col0, abs0, n0, ok0 := xlsxParseColOnlyAt(p0, 0); ok0 && n0 == len(p0) {
+		if col1, abs1, n1, ok1 := xlsxParseColOnlyAt(p1, 0); ok1 && n1 == len(p1) {
+			return xlsxParsedRef{kind: 3, c0: col0, c1: col1, absC0: abs0, absC1: abs1}
+		}
+	}
+	if row0, abs0, n0, ok0 := xlsxParseRowOnlyAt(p0, 0); ok0 && n0 == len(p0) {
+		if row1, abs1, n1, ok1 := xlsxParseRowOnlyAt(p1, 0); ok1 && n1 == len(p1) {
+			return xlsxParsedRef{kind: 4, r0: row0, r1: row1, absR0: abs0, absR1: abs1}
+		}
+	}
+	return xlsxParsedRef{}
+}
+
 // xlsxNewFormulaEvalWithLinks 构造含外部工作簿缓存链接的公式求值器
 // 入参: sheets 工作表指针切片, definedNames 命名常量与命名区域切片, externalLinks 外部工作簿缓存链接切片, date1904 是否启用1904日期历法
 // 返回: *xlsxFormulaEval 公式求值器实例
@@ -1141,17 +1276,20 @@ func xlsxNewFormulaEvalWithLinks(sheets []*Sheet, definedNames []DefinedName, ex
 		}
 	}
 	return &xlsxFormulaEval{
-		sheets:        sheets,
-		sheetIndex:    idx,
-		definedNames:  definedNames,
-		externalLinks: externalLinks,
-		date1904:      date1904,
-		cache:         make(map[xlsxCellCoord]xlsxFormulaValue),
-		rawCache:      make(map[xlsxCellCoord]xlsxFormulaValue),
-		spillRanges:   make(map[xlsxCellCoord]xlsxCellRange),
-		visiting:      make(map[xlsxCellCoord]bool),
-		astCache:      make(map[string]*xlsxExpr),
-		regexCache:    make(map[string]*regexp.Regexp),
+		sheets:          sheets,
+		sheetIndex:      idx,
+		definedNames:    definedNames,
+		externalLinks:   externalLinks,
+		date1904:        date1904,
+		cache:           make(map[xlsxCellCoord]xlsxFormulaValue),
+		rawCache:        make(map[xlsxCellCoord]xlsxFormulaValue),
+		spillRanges:     make(map[xlsxCellCoord]xlsxCellRange),
+		visiting:        make(map[xlsxCellCoord]bool),
+		astCache:        make(map[string]*xlsxExpr),
+		regexCache:      make(map[string]*regexp.Regexp),
+		vecIndices:      make(map[xlsxVecKey]*xlsxVecIndex),
+		sharedTemplates: make(map[xlsxSharedKey]*xlsxSharedTemplate),
+		sharedScanned:   make(map[int]bool),
 	}
 }
 
@@ -1172,7 +1310,8 @@ func xlsxEvalWorkbookContext(ctx context.Context, sheets []*Sheet, definedNames 
 		}
 		for _, cols := range s.Rows {
 			for _, cell := range cols {
-				if cell.Formula != "" && (forceAll || (!cell.hasCachedValue && cell.Raw == "" && cell.Text == "")) {
+				hasFormula := cell.Formula != "" || (strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0)
+				if hasFormula && (forceAll || (!cell.hasCachedValue && cell.Raw == "" && cell.Text == "")) {
 					hasAny = true
 					break
 				}
@@ -1265,7 +1404,8 @@ func xlsxEvalWorkbookContext(ctx context.Context, sheets []*Sheet, definedNames 
 			sort.Ints(colKeys)
 			for _, c := range colKeys {
 				cell, ok := s.Rows[r][c]
-				if !ok || cell.Formula == "" {
+				hasFormula := ok && (cell.Formula != "" || (strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0))
+				if !hasFormula {
 					continue
 				}
 				if !forceAll && (cell.hasCachedValue || cell.Raw != "" || cell.Text != "") {
@@ -1294,6 +1434,7 @@ func xlsxEvalWorkbookContext(ctx context.Context, sheets []*Sheet, definedNames 
 // xlsxApplyLegacyCSEArray 将传统CSE固定区域数组公式结果写入FormulaRef指定矩形而不触发动态溢出或#SPILL!
 // 入参: ev 公式求值器, s 目标工作表, si 工作表0基索引, r 主格0基行号, c 主格0基列号, refStr 固定数组区域引用, val 公式求值结果, date1904 是否启用1904日期历法
 func xlsxApplyLegacyCSEArray(ev *xlsxFormulaEval, s *Sheet, si, r, c int, refStr string, val xlsxFormulaValue, date1904 bool) {
+	defer ev.invalidateVecIndices(si)
 	rng, ok := xlsxParseRangeRef(refStr)
 	if !ok {
 		cell := s.Cell(r, c)
@@ -1340,6 +1481,7 @@ func xlsxApplyLegacyCSEArray(ev *xlsxFormulaEval, s *Sheet, si, r, c int, refStr
 // xlsxApplyDynamicSpill 将动态数组公式结果写入主格并自动向邻格溢出（受阻时写入#SPILL!）
 // 入参: ev 公式求值器, s 目标工作表, si 工作表0基索引, r 主格0基行号, c 主格0基列号, arr 动态数组求值结果, date1904 是否启用1904日期历法
 func xlsxApplyDynamicSpill(ev *xlsxFormulaEval, s *Sheet, si, r, c int, arr xlsxFormulaValue, date1904 bool) {
+	defer ev.invalidateVecIndices(si)
 	if arr.rows <= 0 || arr.cols <= 0 || r+arr.rows-1 > xlsxMaxRowIdx || c+arr.cols-1 > xlsxMaxColIdx {
 		cell := s.Cell(r, c)
 		cell.DynamicArray = true
@@ -4207,7 +4349,7 @@ func (p *xlsxFormulaParser) parsePrimary() *xlsxExpr {
 		return &xlsxExpr{kind: xlsxExprLit, lit: xlsxFormulaErrVal(tok.text)}
 	case xlsxTokRef:
 		p.next()
-		return &xlsxExpr{kind: xlsxExprRef, sheetRef: tok.sheet, refText: tok.text}
+		return &xlsxExpr{kind: xlsxExprRef, sheetRef: tok.sheet, refText: tok.text, parsed: xlsxParseShiftableRef(tok.text)}
 	case xlsxTokIdent:
 		p.next()
 		if p.peek().kind == xlsxTokLParen {
@@ -4507,56 +4649,399 @@ func (e *xlsxFormulaEval) evalRangeCell(rng xlsxCellRange, sheetOff, row, col in
 	return e.evalCell(rng.sheet+sheetOff, row, col)
 }
 
-// evalCellRaw 求值单个单元格并保留可能的动态数组原始结果（供溢出与#引用消费）
+// ensureSharedTemplates 惰性扫描工作表中的共享公式分组并登记主公式AST模板以复用偏移求值
+// 入参: sheetIdx 工作表0基索引
+func (e *xlsxFormulaEval) ensureSharedTemplates(sheetIdx int) {
+	if e.sharedScanned[sheetIdx] {
+		return
+	}
+	e.sharedScanned[sheetIdx] = true
+	if sheetIdx < 0 || sheetIdx >= len(e.sheets) || e.sheets[sheetIdx] == nil {
+		return
+	}
+	sh := e.sheets[sheetIdx]
+	for r, cols := range sh.Rows {
+		for c, cell := range cols {
+			if !strings.EqualFold(cell.FormulaType, "shared") || cell.FormulaSharedIdx < 0 || cell.Formula == "" {
+				continue
+			}
+			sk := xlsxSharedKey{sheet: sheetIdx, si: cell.FormulaSharedIdx}
+			isMaster := cell.FormulaRef != ""
+			if isMaster {
+				if rng, ok := xlsxParseRangeRef(cell.FormulaRef); ok && (rng.StartRow != r || rng.StartCol != c) {
+					isMaster = false
+				}
+			}
+			cur := e.sharedTemplates[sk]
+			if isMaster {
+				e.sharedTemplates[sk] = &xlsxSharedTemplate{masterRow: r, masterCol: c, masterFormula: cell.Formula}
+			} else if cur == nil && cell.sharedShiftedFormula == "" {
+				e.sharedTemplates[sk] = &xlsxSharedTemplate{masterRow: r, masterCol: c, masterFormula: cell.Formula}
+			} else if cur != nil && cell.sharedShiftedFormula == "" && (r < cur.masterRow || (r == cur.masterRow && c < cur.masterCol)) {
+				if curCell := sh.Cell(cur.masterRow, cur.masterCol); curCell.FormulaRef == "" {
+					e.sharedTemplates[sk] = &xlsxSharedTemplate{masterRow: r, masterCol: c, masterFormula: cell.Formula}
+				}
+			}
+		}
+	}
+}
+
+// resolveSharedTemplate 为共享公式单元格匹配可复用的主公式AST模板及相对偏移增量
+// 入参: sheetIdx 工作表0基索引, row 零基行号, col 零基列号, cell 目标单元格结构
+// 返回: *xlsxExpr 可复用的主公式AST, int 行偏移增量, int 列偏移增量, bool 是否命中共享模板
+func (e *xlsxFormulaEval) resolveSharedTemplate(sheetIdx, row, col int, cell Cell) (*xlsxExpr, int, int, bool) {
+	if !strings.EqualFold(cell.FormulaType, "shared") || cell.FormulaSharedIdx < 0 {
+		return nil, 0, 0, false
+	}
+	e.ensureSharedTemplates(sheetIdx)
+	tmpl := e.sharedTemplates[xlsxSharedKey{sheet: sheetIdx, si: cell.FormulaSharedIdx}]
+	if tmpl == nil || tmpl.masterFormula == "" {
+		return nil, 0, 0, false
+	}
+	isMaster := row == tmpl.masterRow && col == tmpl.masterCol && cell.Formula == tmpl.masterFormula
+	isUnmodifiedSlave := cell.Formula == "" || (cell.sharedShiftedFormula != "" && cell.Formula == cell.sharedShiftedFormula)
+	if !isMaster && !isUnmodifiedSlave {
+		return nil, 0, 0, false
+	}
+	if tmpl.ast == nil {
+		tmpl.ast = e.parseCached(tmpl.masterFormula)
+	}
+	return tmpl.ast, row - tmpl.masterRow, col - tmpl.masterCol, true
+}
+
+// applyParsedRef 根据预解析引用元信息与行列偏移增量构造目标单元格区域
+// 入参: sheetIdx 目标工作表0基索引, pr 预解析引用元信息, dr 行偏移增量, dc 列偏移增量
+// 返回: xlsxCellRange 偏移后的单元格区域, bool 是否合法未越界
+func (e *xlsxFormulaEval) applyParsedRef(sheetIdx int, pr xlsxParsedRef, dr, dc int) (xlsxCellRange, bool) {
+	switch pr.kind {
+	case 1:
+		r, c := pr.r0, pr.c0
+		if !pr.absR0 {
+			r += dr
+		}
+		if !pr.absC0 {
+			c += dc
+		}
+		if r < 0 || r > xlsxMaxRowIdx || c < 0 || c > xlsxMaxColIdx {
+			return xlsxCellRange{}, false
+		}
+		return xlsxCellRange{sheet: sheetIdx, startRow: r, startCol: c, endRow: r, endCol: c}, true
+	case 2:
+		r0, c0, r1, c1 := pr.r0, pr.c0, pr.r1, pr.c1
+		if !pr.absR0 {
+			r0 += dr
+		}
+		if !pr.absC0 {
+			c0 += dc
+		}
+		if !pr.absR1 {
+			r1 += dr
+		}
+		if !pr.absC1 {
+			c1 += dc
+		}
+		if r0 < 0 || r0 > xlsxMaxRowIdx || c0 < 0 || c0 > xlsxMaxColIdx || r1 < 0 || r1 > xlsxMaxRowIdx || c1 < 0 || c1 > xlsxMaxColIdx {
+			return xlsxCellRange{}, false
+		}
+		if r0 > r1 {
+			r0, r1 = r1, r0
+		}
+		if c0 > c1 {
+			c0, c1 = c1, c0
+		}
+		return xlsxCellRange{sheet: sheetIdx, startRow: r0, startCol: c0, endRow: r1, endCol: c1}, true
+	case 3:
+		c0, c1 := pr.c0, pr.c1
+		if !pr.absC0 {
+			c0 += dc
+		}
+		if !pr.absC1 {
+			c1 += dc
+		}
+		if c0 < 0 || c0 > xlsxMaxColIdx || c1 < 0 || c1 > xlsxMaxColIdx {
+			return xlsxCellRange{}, false
+		}
+		if c0 > c1 {
+			c0, c1 = c1, c0
+		}
+		return xlsxCellRange{sheet: sheetIdx, startRow: 0, startCol: c0, endRow: xlsxMaxRowIdx, endCol: c1}, true
+	case 4:
+		r0, r1 := pr.r0, pr.r1
+		if !pr.absR0 {
+			r0 += dr
+		}
+		if !pr.absR1 {
+			r1 += dr
+		}
+		if r0 < 0 || r0 > xlsxMaxRowIdx || r1 < 0 || r1 > xlsxMaxRowIdx {
+			return xlsxCellRange{}, false
+		}
+		if r0 > r1 {
+			r0, r1 = r1, r0
+		}
+		return xlsxCellRange{sheet: sheetIdx, startRow: r0, startCol: 0, endRow: r1, endCol: xlsxMaxColIdx}, true
+	}
+	return xlsxCellRange{}, false
+}
+
+// resolveExprRef 结合当前共享公式偏移增量快速解析xlsxExprRef节点对应的单元格区域
+// 入参: curSheet 当前工作表0基索引, node 引用AST节点
+// 返回: xlsxCellRange 解析后的单元格区域, bool 是否解析成功
+func (e *xlsxFormulaEval) resolveExprRef(curSheet int, node *xlsxExpr) (xlsxCellRange, bool) {
+	if node.parsed.kind == 0 {
+		if e.refRowDelta != 0 || e.refColDelta != 0 {
+			shifted := xlsxShiftFormula(node.refText, e.refRowDelta, e.refColDelta)
+			if shifted == xlsxErrRef {
+				return xlsxCellRange{}, false
+			}
+			return e.resolveRefNode(curSheet, node.sheetRef, shifted)
+		}
+		return e.resolveRefNode(curSheet, node.sheetRef, node.refText)
+	}
+	if node.sheetRef == "" {
+		return e.applyParsedRef(curSheet, node.parsed, e.refRowDelta, e.refColDelta)
+	}
+	sh := strings.TrimSpace(xlsxUnquoteSheetName(node.sheetRef))
+	if sh == "" {
+		return e.applyParsedRef(curSheet, node.parsed, e.refRowDelta, e.refColDelta)
+	}
+	if strings.HasPrefix(sh, "[") {
+		rb := strings.IndexByte(sh, ']')
+		if rb > 1 {
+			extIdx, err := strconv.Atoi(sh[1:rb])
+			extSheetName := sh[rb+1:]
+			if err == nil && extIdx >= 1 {
+				for _, el := range e.externalLinks {
+					if el.Index == extIdx {
+						targetES := -1
+						for esi, es := range el.Sheets {
+							if strings.EqualFold(es.Name, extSheetName) {
+								targetES = esi
+								break
+							}
+						}
+						if targetES < 0 && len(el.Sheets) > 0 && extSheetName == "" {
+							targetES = 0
+						}
+						if targetES >= 0 {
+							rng, ok := e.applyParsedRef(targetES, node.parsed, e.refRowDelta, e.refColDelta)
+							if ok {
+								rng.extLinkIdx = extIdx
+								return rng, true
+							}
+						}
+						break
+					}
+				}
+			}
+		}
+		return xlsxCellRange{}, false
+	}
+	if colon := strings.IndexByte(sh, ':'); colon > 0 && colon < len(sh)-1 {
+		i1, ok1 := e.findSheet(sh[:colon])
+		i2, ok2 := e.findSheet(sh[colon+1:])
+		if ok1 && ok2 {
+			if i1 > i2 {
+				i1, i2 = i2, i1
+			}
+			rng, ok := e.applyParsedRef(i1, node.parsed, e.refRowDelta, e.refColDelta)
+			if ok {
+				rng.sheetSpan = i2 - i1
+				return rng, true
+			}
+		}
+		return xlsxCellRange{}, false
+	}
+	idx, ok := e.findSheet(sh)
+	if !ok {
+		return xlsxCellRange{}, false
+	}
+	return e.applyParsedRef(idx, node.parsed, e.refRowDelta, e.refColDelta)
+}
+
+// invalidateVecIndices 清除指定工作表在当前求值会话中缓存的一维向量索引快照
+// 入参: sheetIdx 工作表0基索引
+func (e *xlsxFormulaEval) invalidateVecIndices(sheetIdx int) {
+	for k := range e.vecIndices {
+		if k.extLinkIdx == 0 && k.sheet == sheetIdx {
+			delete(e.vecIndices, k)
+		}
+	}
+}
+
+// getVecIndex 在单次求值会话内惰性构建并缓存一维单列或单行向量索引（含自引用污染隔离防护）
+// 入参: key 向量索引定位键
+// 返回: *xlsxVecIndex 一维向量索引实例
+func (e *xlsxFormulaEval) getVecIndex(key xlsxVecKey) *xlsxVecIndex {
+	if cached, ok := e.vecIndices[key]; ok {
+		return cached
+	}
+	n := key.end - key.start + 1
+	if n < 0 {
+		n = 0
+	}
+	idx := &xlsxVecIndex{
+		vals:       make([]xlsxFormulaValue, n),
+		firstEmpty: -1,
+		lastEmpty:  -1,
+		firstFalse: -1,
+		lastFalse:  -1,
+		firstTrue:  -1,
+		lastTrue:   -1,
+	}
+	tainted := false
+	if key.extLinkIdx == 0 && key.sheet >= 0 && key.sheet < len(e.sheets) && e.sheets[key.sheet] != nil {
+		sh := e.sheets[key.sheet]
+		if key.vertical {
+			col := key.fixed
+			for i := 0; i < n; i++ {
+				r := key.start + i
+				var v xlsxFormulaValue
+				if rowMap := sh.Rows[r]; rowMap != nil {
+					if cell, exists := rowMap[col]; exists {
+						hasShared := strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0
+						if cell.Formula == "" && !hasShared {
+							v = e.cellToValue(cell)
+						} else {
+							coord := xlsxCellCoord{sheet: key.sheet, row: r, col: col}
+							if e.visiting[coord] {
+								tainted = true
+								v = xlsxFormulaErrVal(xlsxErrRef)
+							} else {
+								v = e.evalCell(key.sheet, r, col)
+							}
+						}
+					}
+				}
+				idx.appendVal(i, v)
+			}
+		} else {
+			row := key.fixed
+			rowMap := sh.Rows[row]
+			for i := 0; i < n; i++ {
+				c := key.start + i
+				var v xlsxFormulaValue
+				if rowMap != nil {
+					if cell, exists := rowMap[c]; exists {
+						hasShared := strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0
+						if cell.Formula == "" && !hasShared {
+							v = e.cellToValue(cell)
+						} else {
+							coord := xlsxCellCoord{sheet: key.sheet, row: row, col: c}
+							if e.visiting[coord] {
+								tainted = true
+								v = xlsxFormulaErrVal(xlsxErrRef)
+							} else {
+								v = e.evalCell(key.sheet, row, c)
+							}
+						}
+					}
+				}
+				idx.appendVal(i, v)
+			}
+		}
+	} else {
+		rng := xlsxCellRange{sheet: key.sheet, extLinkIdx: key.extLinkIdx}
+		for i := 0; i < n; i++ {
+			var v xlsxFormulaValue
+			if key.vertical {
+				v = e.evalRangeCell(rng, 0, key.start+i, key.fixed)
+			} else {
+				v = e.evalRangeCell(rng, 0, key.fixed, key.start+i)
+			}
+			idx.appendVal(i, v)
+		}
+	}
+	if !tainted {
+		e.vecIndices[key] = idx
+	}
+	return idx
+}
+
+// evalCellRaw 求值单个单元格并保留可能的动态数组原始结果（静态常量与空单元格直出免写缓存，支持共享公式模板AST偏移复用）
 // 入参: sheetIdx 工作表0基索引, row 零基行号, col 零基列号
 // 返回: xlsxFormulaValue 保留动态数组结构的原始求值结果
 func (e *xlsxFormulaEval) evalCellRaw(sheetIdx, row, col int) xlsxFormulaValue {
 	if sheetIdx < 0 || sheetIdx >= len(e.sheets) || e.sheets[sheetIdx] == nil {
 		return xlsxFormulaErrVal(xlsxErrRef)
 	}
+	sh := e.sheets[sheetIdx]
+	rowMap := sh.Rows[row]
+	if rowMap == nil {
+		return xlsxFormulaValue{kind: xlsxValEmpty}
+	}
+	cell, exists := rowMap[col]
+	if !exists {
+		return xlsxFormulaValue{kind: xlsxValEmpty}
+	}
+	hasShared := strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0
+	if cell.Formula == "" && !hasShared {
+		return e.cellToValue(cell)
+	}
 	key := xlsxCellCoord{sheet: sheetIdx, row: row, col: col}
 	if cached, ok := e.rawCache[key]; ok {
 		return cached
 	}
-	sh := e.sheets[sheetIdx]
-	cell := sh.Cell(row, col)
-	if cell.Formula != "" {
-		if e.preferCached && (cell.hasCachedValue || cell.Raw != "" || cell.Text != "") {
-			val := e.cellToValue(cell)
-			e.rawCache[key] = val
-			e.cache[key] = val
-			return val
-		}
-		if e.visiting[key] || e.depth >= xlsxMaxEvalDepth {
-			return xlsxFormulaErrVal(xlsxErrRef)
-		}
-		e.visiting[key] = true
-		e.depth++
-		ast := e.parseCached(cell.Formula)
-		rawVal := e.evalExpr(ast, sheetIdx, row, col)
-		if rawVal.kind == xlsxValRef && (rawVal.ref.endRow > rawVal.ref.startRow || rawVal.ref.endCol > rawVal.ref.startCol) {
-			if mat, ec := e.expandToMatrix(rawVal); ec == "" && len(mat) > 0 {
-				rawVal = xlsxMatrixToArrayValue(mat)
-			}
-		}
-		e.depth--
-		delete(e.visiting, key)
-		e.rawCache[key] = rawVal
-		e.cache[key] = e.derefScalar(rawVal)
-		return rawVal
+	if e.preferCached && (cell.hasCachedValue || cell.Raw != "" || cell.Text != "") {
+		val := e.cellToValue(cell)
+		e.rawCache[key] = val
+		e.cache[key] = val
+		return val
 	}
-	val := e.cellToValue(cell)
-	e.rawCache[key] = val
-	e.cache[key] = val
-	return val
+	if e.visiting[key] || e.depth >= xlsxMaxEvalDepth {
+		return xlsxFormulaErrVal(xlsxErrRef)
+	}
+	var ast *xlsxExpr
+	newDR, newDC := 0, 0
+	if hasShared {
+		if sAST, dr, dc, ok := e.resolveSharedTemplate(sheetIdx, row, col, cell); ok {
+			ast = sAST
+			newDR = dr
+			newDC = dc
+		}
+	}
+	if ast == nil {
+		if cell.Formula == "" {
+			return e.cellToValue(cell)
+		}
+		ast = e.parseCached(cell.Formula)
+	}
+	e.visiting[key] = true
+	e.depth++
+	prevDR, prevDC := e.refRowDelta, e.refColDelta
+	e.refRowDelta, e.refColDelta = newDR, newDC
+	rawVal := e.evalExpr(ast, sheetIdx, row, col)
+	if rawVal.kind == xlsxValRef && (rawVal.ref.endRow > rawVal.ref.startRow || rawVal.ref.endCol > rawVal.ref.startCol) {
+		if mat, ec := e.expandToMatrix(rawVal); ec == "" && len(mat) > 0 {
+			rawVal = xlsxMatrixToArrayValue(mat)
+		}
+	}
+	e.refRowDelta, e.refColDelta = prevDR, prevDC
+	e.depth--
+	delete(e.visiting, key)
+	e.rawCache[key] = rawVal
+	e.cache[key] = e.derefScalar(rawVal)
+	return rawVal
 }
 
-// evalCell 读取或递归求值单个单元格（带循环引用检测与结果记忆化缓存）
+// evalCell 读取或递归求值单个单元格（静态常量与空单元格零缓存直出，公式单元格带循环检测与记忆化）
 // 入参: sheetIdx 工作表0基索引, row 零基行号, col 零基列号
 // 返回: xlsxFormulaValue 单元格标量求值结果
 func (e *xlsxFormulaEval) evalCell(sheetIdx, row, col int) xlsxFormulaValue {
 	if sheetIdx < 0 || sheetIdx >= len(e.sheets) || e.sheets[sheetIdx] == nil {
 		return xlsxFormulaErrVal(xlsxErrRef)
+	}
+	sh := e.sheets[sheetIdx]
+	rowMap := sh.Rows[row]
+	if rowMap == nil {
+		return xlsxFormulaValue{kind: xlsxValEmpty}
+	}
+	cell, exists := rowMap[col]
+	if !exists {
+		return xlsxFormulaValue{kind: xlsxValEmpty}
+	}
+	if cell.Formula == "" && !(strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0) {
+		return e.cellToValue(cell)
 	}
 	key := xlsxCellCoord{sheet: sheetIdx, row: row, col: col}
 	if cached, ok := e.cache[key]; ok {
@@ -4726,7 +5211,7 @@ func (e *xlsxFormulaEval) evalExpr(node *xlsxExpr, sheetIdx, curRow, curCol int)
 	case xlsxExprLit:
 		return node.lit
 	case xlsxExprRef:
-		rng, ok := e.resolveRefNode(sheetIdx, node.sheetRef, node.refText)
+		rng, ok := e.resolveExprRef(sheetIdx, node)
 		if !ok {
 			return xlsxFormulaErrVal(xlsxErrRef)
 		}
@@ -4753,7 +5238,17 @@ func (e *xlsxFormulaEval) evalExpr(node *xlsxExpr, sheetIdx, curRow, curCol int)
 			return xlsxFormulaValue{kind: xlsxValRef, ref: xlsxCellRange{sheet: lv.ref.sheet, sheetSpan: lv.ref.sheetSpan, extLinkIdx: lv.ref.extLinkIdx, startRow: r0, startCol: c0, endRow: r1, endCol: c1}}
 		}
 		if node.left != nil && node.right != nil && node.left.kind == xlsxExprName && node.right.kind == xlsxExprName {
-			if rng, ok := e.resolveLocalRef(sheetIdx, node.left.name+":"+node.right.name); ok {
+			rawRange := node.left.name + ":" + node.right.name
+			if e.refRowDelta != 0 || e.refColDelta != 0 {
+				pr := xlsxParseShiftableRef(rawRange)
+				if pr.kind != 0 {
+					if rng, ok := e.applyParsedRef(sheetIdx, pr, e.refRowDelta, e.refColDelta); ok {
+						return xlsxFormulaValue{kind: xlsxValRef, ref: rng}
+					}
+					return xlsxFormulaErrVal(xlsxErrRef)
+				}
+			}
+			if rng, ok := e.resolveLocalRef(sheetIdx, rawRange); ok {
 				return xlsxFormulaValue{kind: xlsxValRef, ref: rng}
 			}
 		}
@@ -5084,8 +5579,11 @@ func (e *xlsxFormulaEval) evalDefinedName(name string, sheetIdx, curRow, curCol 
 		return xlsxFormulaErrVal(xlsxErrName)
 	}
 	e.depth++
+	prevDR, prevDC := e.refRowDelta, e.refColDelta
+	e.refRowDelta, e.refColDelta = 0, 0
 	ast := e.parseCached(match.Formula)
 	res := e.evalExpr(ast, sheetIdx, curRow, curCol)
+	e.refRowDelta, e.refColDelta = prevDR, prevDC
 	e.depth--
 	return res
 }
@@ -5144,12 +5642,11 @@ func (e *xlsxFormulaEval) evalBinaryOp(op string, lv, rv xlsxFormulaValue) xlsxF
 	return xlsxFormulaErrVal(xlsxErrValue)
 }
 
-// collectNumbersOpt 展开参数列表收集参与聚合计算的数值，支持3D跨表、逗号并集、外部链接、过滤隐藏行与忽略错误值
-// 入参: args 函数参数AST切片, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号, skipHidden 是否跳过隐藏行, skipErrors 是否忽略错误值
-// 返回: []float64 收集到的数值切片, string 未忽略的Excel错误码
-func (e *xlsxFormulaEval) collectNumbersOpt(args []*xlsxExpr, sheetIdx, curRow, curCol int, skipHidden, skipErrors bool) ([]float64, string) {
-	var nums []float64
-	collectRef := func(rng xlsxCellRange) string {
+// visitNumbersOpt 流式遍历参数列表中的所有参与聚合数值，跳过稀疏空行空列且不物化中间切片
+// 入参: args 函数参数AST切片, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号, skipHidden 是否跳过隐藏行, skipErrors 是否忽略错误值, visit 每个数值的流式处理回调
+// 返回: string 未忽略的Excel错误码
+func (e *xlsxFormulaEval) visitNumbersOpt(args []*xlsxExpr, sheetIdx, curRow, curCol int, skipHidden, skipErrors bool, visit func(float64)) string {
+	visitRef := func(rng xlsxCellRange) string {
 		if rng.extLinkIdx > 0 {
 			r0, c0, r1, c1 := rng.startRow, rng.startCol, rng.endRow, rng.endCol
 			if r0 > r1 {
@@ -5168,7 +5665,7 @@ func (e *xlsxFormulaEval) collectNumbersOpt(args []*xlsxExpr, sheetIdx, curRow, 
 						return cv.str
 					}
 					if cv.kind == xlsxValNum {
-						nums = append(nums, cv.num)
+						visit(cv.num)
 					}
 				}
 			}
@@ -5188,8 +5685,21 @@ func (e *xlsxFormulaEval) collectNumbersOpt(args []*xlsxExpr, sheetIdx, curRow, 
 				if skipHidden && sh.HiddenRows[r] {
 					continue
 				}
+				rowMap := sh.Rows[r]
+				if rowMap == nil {
+					continue
+				}
 				for c := c0; c <= c1; c++ {
-					cv := e.evalCell(si, r, c)
+					cell, exists := rowMap[c]
+					if !exists {
+						continue
+					}
+					var cv xlsxFormulaValue
+					if cell.Formula == "" && !(strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0) {
+						cv = e.cellToValue(cell)
+					} else {
+						cv = e.evalCell(si, r, c)
+					}
 					if cv.kind == xlsxValErr {
 						if skipErrors {
 							continue
@@ -5197,7 +5707,7 @@ func (e *xlsxFormulaEval) collectNumbersOpt(args []*xlsxExpr, sheetIdx, curRow, 
 						return cv.str
 					}
 					if cv.kind == xlsxValNum {
-						nums = append(nums, cv.num)
+						visit(cv.num)
 					}
 				}
 			}
@@ -5211,15 +5721,15 @@ func (e *xlsxFormulaEval) collectNumbersOpt(args []*xlsxExpr, sheetIdx, curRow, 
 			if skipErrors {
 				continue
 			}
-			return nil, v.str
+			return v.str
 		case xlsxValRef:
-			if ec := collectRef(v.ref); ec != "" {
-				return nil, ec
+			if ec := visitRef(v.ref); ec != "" {
+				return ec
 			}
 		case xlsxValRefList:
 			for _, rng := range v.refs {
-				if ec := collectRef(rng); ec != "" {
-					return nil, ec
+				if ec := visitRef(rng); ec != "" {
+					return ec
 				}
 			}
 		case xlsxValArray:
@@ -5228,10 +5738,10 @@ func (e *xlsxFormulaEval) collectNumbersOpt(args []*xlsxExpr, sheetIdx, curRow, 
 					if skipErrors {
 						continue
 					}
-					return nil, it.str
+					return it.str
 				}
 				if it.kind == xlsxValNum {
-					nums = append(nums, it.num)
+					visit(it.num)
 				}
 			}
 		case xlsxValEmpty:
@@ -5241,10 +5751,24 @@ func (e *xlsxFormulaEval) collectNumbersOpt(args []*xlsxExpr, sheetIdx, curRow, 
 				if skipErrors {
 					continue
 				}
-				return nil, ec
+				return ec
 			}
-			nums = append(nums, n)
+			visit(n)
 		}
+	}
+	return ""
+}
+
+// collectNumbersOpt 展开参数列表收集参与聚合计算的数值，支持3D跨表、逗号并集、外部链接、过滤隐藏行与忽略错误值
+// 入参: args 函数参数AST切片, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号, skipHidden 是否跳过隐藏行, skipErrors 是否忽略错误值
+// 返回: []float64 收集到的数值切片, string 未忽略的Excel错误码
+func (e *xlsxFormulaEval) collectNumbersOpt(args []*xlsxExpr, sheetIdx, curRow, curCol int, skipHidden, skipErrors bool) ([]float64, string) {
+	var nums []float64
+	ec := e.visitNumbersOpt(args, sheetIdx, curRow, curCol, skipHidden, skipErrors, func(v float64) {
+		nums = append(nums, v)
+	})
+	if ec != "" {
+		return nil, ec
 	}
 	return nums, ""
 }
@@ -5439,66 +5963,71 @@ func (e *xlsxFormulaEval) evalFunction(rawName string, args []*xlsxExpr, sheetId
 		}
 		return xlsxFormulaBoolVal(!b)
 	case "SUM":
-		nums, ec := e.collectNumbers(args, sheetIdx, curRow, curCol, false)
+		sum := 0.0
+		ec := e.visitNumbersOpt(args, sheetIdx, curRow, curCol, false, false, func(n float64) {
+			sum += n
+		})
 		if ec != "" {
 			return xlsxFormulaErrVal(ec)
-		}
-		sum := 0.0
-		for _, n := range nums {
-			sum += n
 		}
 		return xlsxFormulaNumVal(sum)
 	case "AVERAGE":
-		nums, ec := e.collectNumbers(args, sheetIdx, curRow, curCol, false)
+		sum := 0.0
+		cnt := 0
+		ec := e.visitNumbersOpt(args, sheetIdx, curRow, curCol, false, false, func(n float64) {
+			sum += n
+			cnt++
+		})
 		if ec != "" {
 			return xlsxFormulaErrVal(ec)
 		}
-		if len(nums) == 0 {
+		if cnt == 0 {
 			return xlsxFormulaErrVal(xlsxErrDiv0)
 		}
-		sum := 0.0
-		for _, n := range nums {
-			sum += n
-		}
-		return xlsxFormulaNumVal(sum / float64(len(nums)))
+		return xlsxFormulaNumVal(sum / float64(cnt))
 	case "COUNT":
-		nums, ec := e.collectNumbers(args, sheetIdx, curRow, curCol, false)
+		cnt := 0
+		ec := e.visitNumbersOpt(args, sheetIdx, curRow, curCol, false, false, func(_ float64) {
+			cnt++
+		})
 		if ec != "" {
 			return xlsxFormulaErrVal(ec)
 		}
-		return xlsxFormulaNumVal(float64(len(nums)))
+		return xlsxFormulaNumVal(float64(cnt))
 	case "COUNTA":
 		return e.fnCountA(args, sheetIdx, curRow, curCol, false)
 	case "COUNTBLANK":
 		return e.fnCountBlank(args, sheetIdx, curRow, curCol)
 	case "MIN":
-		nums, ec := e.collectNumbers(args, sheetIdx, curRow, curCol, false)
+		m := 0.0
+		has := false
+		ec := e.visitNumbersOpt(args, sheetIdx, curRow, curCol, false, false, func(n float64) {
+			if !has || n < m {
+				m = n
+				has = true
+			}
+		})
 		if ec != "" {
 			return xlsxFormulaErrVal(ec)
 		}
-		if len(nums) == 0 {
+		if !has {
 			return xlsxFormulaNumVal(0)
-		}
-		m := nums[0]
-		for _, n := range nums[1:] {
-			if n < m {
-				m = n
-			}
 		}
 		return xlsxFormulaNumVal(m)
 	case "MAX":
-		nums, ec := e.collectNumbers(args, sheetIdx, curRow, curCol, false)
+		m := 0.0
+		has := false
+		ec := e.visitNumbersOpt(args, sheetIdx, curRow, curCol, false, false, func(n float64) {
+			if !has || n > m {
+				m = n
+				has = true
+			}
+		})
 		if ec != "" {
 			return xlsxFormulaErrVal(ec)
 		}
-		if len(nums) == 0 {
+		if !has {
 			return xlsxFormulaNumVal(0)
-		}
-		m := nums[0]
-		for _, n := range nums[1:] {
-			if n > m {
-				m = n
-			}
 		}
 		return xlsxFormulaNumVal(m)
 	case "MEDIAN":
@@ -5516,16 +6045,17 @@ func (e *xlsxFormulaEval) evalFunction(rawName string, args []*xlsxExpr, sheetId
 		}
 		return xlsxFormulaNumVal((nums[mid-1] + nums[mid]) * 0.5)
 	case "PRODUCT":
-		nums, ec := e.collectNumbers(args, sheetIdx, curRow, curCol, false)
+		prod := 1.0
+		has := false
+		ec := e.visitNumbersOpt(args, sheetIdx, curRow, curCol, false, false, func(n float64) {
+			prod *= n
+			has = true
+		})
 		if ec != "" {
 			return xlsxFormulaErrVal(ec)
 		}
-		if len(nums) == 0 {
+		if !has {
 			return xlsxFormulaNumVal(0)
-		}
-		prod := 1.0
-		for _, n := range nums {
-			prod *= n
 		}
 		return xlsxFormulaNumVal(prod)
 	case "SUMPRODUCT":
@@ -5801,8 +6331,21 @@ func (e *xlsxFormulaEval) fnCountAOpt(args []*xlsxExpr, sheetIdx, curRow, curCol
 				if skipHidden && sh.HiddenRows[r] {
 					continue
 				}
+				rowMap := sh.Rows[r]
+				if rowMap == nil {
+					continue
+				}
 				for c := c0; c <= c1; c++ {
-					cv := e.evalCell(si, r, c)
+					cell, exists := rowMap[c]
+					if !exists {
+						continue
+					}
+					var cv xlsxFormulaValue
+					if cell.Formula == "" && !(strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0) {
+						cv = e.cellToValue(cell)
+					} else {
+						cv = e.evalCell(si, r, c)
+					}
 					if cv.kind == xlsxValEmpty {
 						continue
 					}
@@ -5868,9 +6411,25 @@ func (e *xlsxFormulaEval) fnCountBlank(args []*xlsxExpr, sheetIdx, curRow, curCo
 	sh := e.sheets[v.ref.sheet]
 	r0, c0, r1, c1 := e.clampRange(sh, v.ref)
 	cnt := 0
+	width := c1 - c0 + 1
 	for r := r0; r <= r1; r++ {
+		rowMap := sh.Rows[r]
+		if rowMap == nil {
+			cnt += width
+			continue
+		}
 		for c := c0; c <= c1; c++ {
-			cv := e.evalCell(v.ref.sheet, r, c)
+			cell, exists := rowMap[c]
+			if !exists {
+				cnt++
+				continue
+			}
+			var cv xlsxFormulaValue
+			if cell.Formula == "" && !(strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0) {
+				cv = e.cellToValue(cell)
+			} else {
+				cv = e.evalCell(v.ref.sheet, r, c)
+			}
 			if cv.kind == xlsxValEmpty || (cv.kind == xlsxValStr && cv.str == "") {
 				cnt++
 			}
@@ -6032,7 +6591,7 @@ func (e *xlsxFormulaEval) fnSubtotal(args []*xlsxExpr, sheetIdx, curRow, curCol 
 	return xlsxFormulaErrVal(xlsxErrValue)
 }
 
-// fnSingleCondAgg 实现SUMIF、AVERAGEIF与COUNTIF单条件聚合函数
+// fnSingleCondAgg 实现SUMIF、AVERAGEIF与COUNTIF单条件聚合函数（单维区域走会话级惰性索引免全表线性扫描）
 // 入参: fn 规范化大写函数名, args 参数AST切片, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号
 // 返回: xlsxFormulaValue 单条件聚合结果
 func (e *xlsxFormulaEval) fnSingleCondAgg(fn string, args []*xlsxExpr, sheetIdx, curRow, curCol int) xlsxFormulaValue {
@@ -6059,6 +6618,88 @@ func (e *xlsxFormulaEval) fnSingleCondAgg(fn string, args []*xlsxExpr, sheetIdx,
 		return xlsxFormulaErrVal(xlsxErrRef)
 	}
 	r0, c0, r1, c1 := e.clampRange(e.sheets[rngVal.ref.sheet], rngVal.ref)
+	if r1 < r0 || c1 < c0 {
+		if fn == "AVERAGEIF" {
+			return xlsxFormulaErrVal(xlsxErrDiv0)
+		}
+		return xlsxFormulaNumVal(0)
+	}
+	if rngVal.ref.extLinkIdx == 0 && rngVal.ref.sheetSpan == 0 && (c0 == c1 || r0 == r1) {
+		vertical := c0 == c1
+		var cKey xlsxVecKey
+		if vertical {
+			cKey = xlsxVecKey{sheet: rngVal.ref.sheet, vertical: true, fixed: c0, start: r0, end: r1}
+		} else {
+			cKey = xlsxVecKey{sheet: rngVal.ref.sheet, vertical: false, fixed: r0, start: c0, end: c1}
+		}
+		cIdx := e.getVecIndex(cKey)
+		positions, indexed := cIdx.matchCriteriaPositions(critVal, fn != "COUNTIF")
+		if fn == "COUNTIF" {
+			if indexed {
+				return xlsxFormulaNumVal(float64(len(positions)))
+			}
+			cnt := 0
+			for _, cv := range cIdx.vals {
+				if xlsxMatchCriteria(cv, critVal) {
+					cnt++
+				}
+			}
+			return xlsxFormulaNumVal(float64(cnt))
+		}
+		var sumVals []xlsxFormulaValue
+		if sumRef.extLinkIdx == 0 && sumRef.sheetSpan == 0 && sumRef.sheet >= 0 && sumRef.sheet < len(e.sheets) && e.sheets[sumRef.sheet] != nil {
+			var sKey xlsxVecKey
+			if vertical {
+				sKey = xlsxVecKey{sheet: sumRef.sheet, vertical: true, fixed: sumRef.startCol, start: sumRef.startRow, end: sumRef.startRow + (r1 - r0)}
+			} else {
+				sKey = xlsxVecKey{sheet: sumRef.sheet, vertical: false, fixed: sumRef.startRow, start: sumRef.startCol, end: sumRef.startCol + (c1 - c0)}
+			}
+			sumVals = e.getVecIndex(sKey).vals
+		}
+		sum := 0.0
+		cnt := 0
+		if indexed {
+			for _, pos := range positions {
+				var sv xlsxFormulaValue
+				if sumVals != nil {
+					sv = sumVals[pos]
+				} else if vertical {
+					sv = e.evalCell(sumRef.sheet, sumRef.startRow+pos, sumRef.startCol)
+				} else {
+					sv = e.evalCell(sumRef.sheet, sumRef.startRow, sumRef.startCol+pos)
+				}
+				if sv.kind == xlsxValNum {
+					sum += sv.num
+					cnt++
+				}
+			}
+		} else {
+			for pos, cv := range cIdx.vals {
+				if !xlsxMatchCriteria(cv, critVal) {
+					continue
+				}
+				var sv xlsxFormulaValue
+				if sumVals != nil {
+					sv = sumVals[pos]
+				} else if vertical {
+					sv = e.evalCell(sumRef.sheet, sumRef.startRow+pos, sumRef.startCol)
+				} else {
+					sv = e.evalCell(sumRef.sheet, sumRef.startRow, sumRef.startCol+pos)
+				}
+				if sv.kind == xlsxValNum {
+					sum += sv.num
+					cnt++
+				}
+			}
+		}
+		if fn == "AVERAGEIF" {
+			if cnt == 0 {
+				return xlsxFormulaErrVal(xlsxErrDiv0)
+			}
+			return xlsxFormulaNumVal(sum / float64(cnt))
+		}
+		return xlsxFormulaNumVal(sum)
+	}
 	sum := 0.0
 	cnt := 0
 	for r := r0; r <= r1; r++ {
@@ -6090,7 +6731,7 @@ func (e *xlsxFormulaEval) fnSingleCondAgg(fn string, args []*xlsxExpr, sheetIdx,
 	return xlsxFormulaNumVal(sum)
 }
 
-// fnMultiCondAgg 实现SUMIFS、AVERAGEIFS、COUNTIFS、MAXIFS与MINIFS多条件聚合函数（严格校验区域维度一致）
+// fnMultiCondAgg 实现SUMIFS、AVERAGEIFS、COUNTIFS、MAXIFS与MINIFS多条件聚合函数（单维区域走最小候选集交集索引加速）
 // 入参: fn 规范化大写函数名, args 参数AST切片, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号
 // 返回: xlsxFormulaValue 多条件聚合结果
 func (e *xlsxFormulaEval) fnMultiCondAgg(fn string, args []*xlsxExpr, sheetIdx, curRow, curCol int) xlsxFormulaValue {
@@ -6141,6 +6782,120 @@ func (e *xlsxFormulaEval) fnMultiCondAgg(fn string, args []*xlsxExpr, sheetIdx, 
 		}
 	}
 	r0, c0, r1, c1 := e.clampRange(e.sheets[targetRef.sheet], targetRef)
+	if r1 < r0 || c1 < c0 {
+		if fn == "AVERAGEIFS" {
+			return xlsxFormulaErrVal(xlsxErrDiv0)
+		}
+		return xlsxFormulaNumVal(0)
+	}
+	canIndex := targetRef.extLinkIdx == 0 && targetRef.sheetSpan == 0 && (c0 == c1 || r0 == r1)
+	if canIndex {
+		for i := 0; i < nPairs; i++ {
+			if critRefs[i].extLinkIdx != 0 || critRefs[i].sheetSpan != 0 || critRefs[i].sheet < 0 || critRefs[i].sheet >= len(e.sheets) || e.sheets[critRefs[i].sheet] == nil {
+				canIndex = false
+				break
+			}
+		}
+	}
+	if canIndex {
+		vertical := c0 == c1
+		nLen := r1 - r0 + 1
+		if !vertical {
+			nLen = c1 - c0 + 1
+		}
+		critIndices := make([]*xlsxVecIndex, nPairs)
+		driverIdx := -1
+		var driverPos []int
+		needOrder := fn == "SUMIFS" || fn == "AVERAGEIFS"
+		for i := 0; i < nPairs; i++ {
+			var ck xlsxVecKey
+			if vertical {
+				ck = xlsxVecKey{sheet: critRefs[i].sheet, vertical: true, fixed: critRefs[i].startCol, start: critRefs[i].startRow, end: critRefs[i].startRow + nLen - 1}
+			} else {
+				ck = xlsxVecKey{sheet: critRefs[i].sheet, vertical: false, fixed: critRefs[i].startRow, start: critRefs[i].startCol, end: critRefs[i].startCol + nLen - 1}
+			}
+			ci := e.getVecIndex(ck)
+			critIndices[i] = ci
+			if posList, ok := ci.matchCriteriaPositions(critVals[i], needOrder); ok {
+				if driverIdx < 0 || len(posList) < len(driverPos) {
+					driverIdx = i
+					driverPos = posList
+				}
+			}
+		}
+		if driverIdx >= 0 && len(driverPos) == 0 {
+			if fn == "AVERAGEIFS" {
+				return xlsxFormulaErrVal(xlsxErrDiv0)
+			}
+			return xlsxFormulaNumVal(0)
+		}
+		var targetVals []xlsxFormulaValue
+		if fn != "COUNTIFS" {
+			var tk xlsxVecKey
+			if vertical {
+				tk = xlsxVecKey{sheet: targetRef.sheet, vertical: true, fixed: c0, start: r0, end: r1}
+			} else {
+				tk = xlsxVecKey{sheet: targetRef.sheet, vertical: false, fixed: r0, start: c0, end: c1}
+			}
+			targetVals = e.getVecIndex(tk).vals
+		}
+		sum := 0.0
+		cnt := 0
+		best := 0.0
+		hasBest := false
+		processPos := func(pos int) {
+			for i := 0; i < nPairs; i++ {
+				if i == driverIdx {
+					continue
+				}
+				if !xlsxMatchCriteria(critIndices[i].vals[pos], critVals[i]) {
+					return
+				}
+			}
+			if fn == "COUNTIFS" {
+				cnt++
+				return
+			}
+			tv := targetVals[pos]
+			if tv.kind == xlsxValNum {
+				sum += tv.num
+				cnt++
+				if !hasBest {
+					best = tv.num
+					hasBest = true
+				} else if fn == "MAXIFS" && tv.num > best {
+					best = tv.num
+				} else if fn == "MINIFS" && tv.num < best {
+					best = tv.num
+				}
+			}
+		}
+		if driverIdx >= 0 {
+			for _, pos := range driverPos {
+				processPos(pos)
+			}
+		} else {
+			for pos := 0; pos < nLen; pos++ {
+				processPos(pos)
+			}
+		}
+		switch fn {
+		case "COUNTIFS":
+			return xlsxFormulaNumVal(float64(cnt))
+		case "AVERAGEIFS":
+			if cnt == 0 {
+				return xlsxFormulaErrVal(xlsxErrDiv0)
+			}
+			return xlsxFormulaNumVal(sum / float64(cnt))
+		case "MAXIFS", "MINIFS":
+			if !hasBest {
+				return xlsxFormulaNumVal(0)
+			}
+			return xlsxFormulaNumVal(best)
+		default:
+			return xlsxFormulaNumVal(sum)
+		}
+	}
 	sum := 0.0
 	cnt := 0
 	best := 0.0
@@ -6196,7 +6951,7 @@ func (e *xlsxFormulaEval) fnMultiCondAgg(fn string, args []*xlsxExpr, sheetIdx, 
 	}
 }
 
-// fnVLookup 实现VLOOKUP精确与有序近似纵向查找函数
+// fnVLookup 实现VLOOKUP精确与有序近似纵向查找函数（单元格引用走首列惰性索引免全表物化）
 // 入参: args 参数AST切片, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号
 // 返回: xlsxFormulaValue 查找命中的公式值或错误值
 func (e *xlsxFormulaEval) fnVLookup(args []*xlsxExpr, sheetIdx, curRow, curCol int) xlsxFormulaValue {
@@ -6207,9 +6962,9 @@ func (e *xlsxFormulaEval) fnVLookup(args []*xlsxExpr, sheetIdx, curRow, curCol i
 	if needle.kind == xlsxValErr {
 		return needle
 	}
-	mat, ec := e.expandToMatrix(e.evalExpr(args[1], sheetIdx, curRow, curCol))
-	if ec != "" {
-		return xlsxFormulaErrVal(ec)
+	tableVal := e.evalExpr(args[1], sheetIdx, curRow, curCol)
+	if tableVal.kind == xlsxValErr {
+		return tableVal
 	}
 	colIdxF, ec2 := xlsxValToNumber(e.derefScalar(e.evalExpr(args[2], sheetIdx, curRow, curCol)))
 	if ec2 != "" {
@@ -6219,9 +6974,6 @@ func (e *xlsxFormulaEval) fnVLookup(args []*xlsxExpr, sheetIdx, curRow, curCol i
 	if colIdx < 1 {
 		return xlsxFormulaErrVal(xlsxErrValue)
 	}
-	if len(mat) == 0 || colIdx > len(mat[0]) {
-		return xlsxFormulaErrVal(xlsxErrRef)
-	}
 	approx := true
 	if len(args) >= 4 {
 		b, bec := xlsxValToBool(e.derefScalar(e.evalExpr(args[3], sheetIdx, curRow, curCol)))
@@ -6229,6 +6981,49 @@ func (e *xlsxFormulaEval) fnVLookup(args []*xlsxExpr, sheetIdx, curRow, curCol i
 			return xlsxFormulaErrVal(bec)
 		}
 		approx = b
+	}
+	if tableVal.kind == xlsxValRef && tableVal.ref.sheetSpan == 0 {
+		rng := tableVal.ref
+		var r0, c0, r1, c1 int
+		if rng.extLinkIdx > 0 {
+			r0, c0, r1, c1 = rng.startRow, rng.startCol, rng.endRow, rng.endCol
+			if r0 > r1 {
+				r0, r1 = r1, r0
+			}
+			if c0 > c1 {
+				c0, c1 = c1, c0
+			}
+		} else {
+			if rng.sheet < 0 || rng.sheet >= len(e.sheets) || e.sheets[rng.sheet] == nil {
+				return xlsxFormulaErrVal(xlsxErrRef)
+			}
+			r0, c0, r1, c1 = e.clampRange(e.sheets[rng.sheet], rng)
+		}
+		if r1 < r0 || c1 < c0 || colIdx > c1-c0+1 {
+			return xlsxFormulaErrVal(xlsxErrRef)
+		}
+		idx := e.getVecIndex(xlsxVecKey{sheet: rng.sheet, extLinkIdx: rng.extLinkIdx, vertical: true, fixed: c0, start: r0, end: r1})
+		hitRow := -1
+		if !approx {
+			if needle.kind == xlsxValStr && strings.ContainsAny(needle.str, "*?~") {
+				hitRow = idx.wildcardLookup(needle.str, false)
+			} else {
+				hitRow = idx.exactLookup(needle, false)
+			}
+		} else {
+			hitRow = idx.approxLookupOrdered(needle, true)
+		}
+		if hitRow < 0 {
+			return xlsxFormulaErrVal(xlsxErrNA)
+		}
+		return e.evalRangeCell(rng, 0, r0+hitRow, c0+colIdx-1)
+	}
+	mat, ec := e.expandToMatrix(tableVal)
+	if ec != "" {
+		return xlsxFormulaErrVal(ec)
+	}
+	if len(mat) == 0 || colIdx > len(mat[0]) {
+		return xlsxFormulaErrVal(xlsxErrRef)
 	}
 	if !approx {
 		for r := 0; r < len(mat); r++ {
@@ -6253,7 +7048,7 @@ func (e *xlsxFormulaEval) fnVLookup(args []*xlsxExpr, sheetIdx, curRow, curCol i
 	return xlsxFormulaErrVal(xlsxErrNA)
 }
 
-// fnHLookup 实现HLOOKUP精确与有序近似横向查找函数
+// fnHLookup 实现HLOOKUP精确与有序近似横向查找函数（单元格引用走首行惰性索引免全表物化）
 // 入参: args 参数AST切片, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号
 // 返回: xlsxFormulaValue 查找命中的公式值或错误值
 func (e *xlsxFormulaEval) fnHLookup(args []*xlsxExpr, sheetIdx, curRow, curCol int) xlsxFormulaValue {
@@ -6264,9 +7059,9 @@ func (e *xlsxFormulaEval) fnHLookup(args []*xlsxExpr, sheetIdx, curRow, curCol i
 	if needle.kind == xlsxValErr {
 		return needle
 	}
-	mat, ec := e.expandToMatrix(e.evalExpr(args[1], sheetIdx, curRow, curCol))
-	if ec != "" {
-		return xlsxFormulaErrVal(ec)
+	tableVal := e.evalExpr(args[1], sheetIdx, curRow, curCol)
+	if tableVal.kind == xlsxValErr {
+		return tableVal
 	}
 	rowIdxF, ec2 := xlsxValToNumber(e.derefScalar(e.evalExpr(args[2], sheetIdx, curRow, curCol)))
 	if ec2 != "" {
@@ -6276,9 +7071,6 @@ func (e *xlsxFormulaEval) fnHLookup(args []*xlsxExpr, sheetIdx, curRow, curCol i
 	if rowIdx < 1 {
 		return xlsxFormulaErrVal(xlsxErrValue)
 	}
-	if rowIdx > len(mat) || len(mat[0]) == 0 {
-		return xlsxFormulaErrVal(xlsxErrRef)
-	}
 	approx := true
 	if len(args) >= 4 {
 		b, bec := xlsxValToBool(e.derefScalar(e.evalExpr(args[3], sheetIdx, curRow, curCol)))
@@ -6286,6 +7078,49 @@ func (e *xlsxFormulaEval) fnHLookup(args []*xlsxExpr, sheetIdx, curRow, curCol i
 			return xlsxFormulaErrVal(bec)
 		}
 		approx = b
+	}
+	if tableVal.kind == xlsxValRef && tableVal.ref.sheetSpan == 0 {
+		rng := tableVal.ref
+		var r0, c0, r1, c1 int
+		if rng.extLinkIdx > 0 {
+			r0, c0, r1, c1 = rng.startRow, rng.startCol, rng.endRow, rng.endCol
+			if r0 > r1 {
+				r0, r1 = r1, r0
+			}
+			if c0 > c1 {
+				c0, c1 = c1, c0
+			}
+		} else {
+			if rng.sheet < 0 || rng.sheet >= len(e.sheets) || e.sheets[rng.sheet] == nil {
+				return xlsxFormulaErrVal(xlsxErrRef)
+			}
+			r0, c0, r1, c1 = e.clampRange(e.sheets[rng.sheet], rng)
+		}
+		if r1 < r0 || c1 < c0 || rowIdx > r1-r0+1 {
+			return xlsxFormulaErrVal(xlsxErrRef)
+		}
+		idx := e.getVecIndex(xlsxVecKey{sheet: rng.sheet, extLinkIdx: rng.extLinkIdx, vertical: false, fixed: r0, start: c0, end: c1})
+		hitCol := -1
+		if !approx {
+			if needle.kind == xlsxValStr && strings.ContainsAny(needle.str, "*?~") {
+				hitCol = idx.wildcardLookup(needle.str, false)
+			} else {
+				hitCol = idx.exactLookup(needle, false)
+			}
+		} else {
+			hitCol = idx.approxLookupOrdered(needle, true)
+		}
+		if hitCol < 0 {
+			return xlsxFormulaErrVal(xlsxErrNA)
+		}
+		return e.evalRangeCell(rng, 0, r0+rowIdx-1, c0+hitCol)
+	}
+	mat, ec := e.expandToMatrix(tableVal)
+	if ec != "" {
+		return xlsxFormulaErrVal(ec)
+	}
+	if rowIdx > len(mat) || len(mat[0]) == 0 {
+		return xlsxFormulaErrVal(xlsxErrRef)
 	}
 	if !approx {
 		for c := 0; c < len(mat[0]); c++ {
@@ -6306,7 +7141,7 @@ func (e *xlsxFormulaEval) fnHLookup(args []*xlsxExpr, sheetIdx, curRow, curCol i
 	return xlsxFormulaErrVal(xlsxErrNA)
 }
 
-// fnXLookup 实现XLOOKUP双向查找、2D多列/多行数组溢出返回与二分查找(search_mode=2/-2)
+// fnXLookup 实现XLOOKUP双向查找、2D多列/多行数组溢出返回与二分查找（单元格引用走惰性向量索引免全表物化）
 // 入参: args 参数AST切片, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号
 // 返回: xlsxFormulaValue 查找命中的标量、数组或错误值
 func (e *xlsxFormulaEval) fnXLookup(args []*xlsxExpr, sheetIdx, curRow, curCol int) xlsxFormulaValue {
@@ -6317,11 +7152,117 @@ func (e *xlsxFormulaEval) fnXLookup(args []*xlsxExpr, sheetIdx, curRow, curCol i
 	if needle.kind == xlsxValErr {
 		return needle
 	}
-	lMat, ec1 := e.expandToMatrix(e.evalExpr(args[1], sheetIdx, curRow, curCol))
+	lArgVal := e.evalExpr(args[1], sheetIdx, curRow, curCol)
+	if lArgVal.kind == xlsxValErr {
+		return lArgVal
+	}
+	rArgVal := e.evalExpr(args[2], sheetIdx, curRow, curCol)
+	if rArgVal.kind == xlsxValErr {
+		return rArgVal
+	}
+	matchMode := 0
+	if len(args) >= 5 {
+		mv := e.derefScalar(e.evalExpr(args[4], sheetIdx, curRow, curCol))
+		if mv.kind != xlsxValEmpty {
+			mf, mec := xlsxValToNumber(mv)
+			if mec != "" {
+				return xlsxFormulaErrVal(mec)
+			}
+			matchMode = int(mf)
+		}
+	}
+	searchMode := 1
+	if len(args) >= 6 {
+		sv := e.derefScalar(e.evalExpr(args[5], sheetIdx, curRow, curCol))
+		if sv.kind != xlsxValEmpty {
+			sf, sec := xlsxValToNumber(sv)
+			if sec != "" {
+				return xlsxFormulaErrVal(sec)
+			}
+			searchMode = int(sf)
+		}
+	}
+	if lArgVal.kind == xlsxValRef && rArgVal.kind == xlsxValRef && lArgVal.ref.sheetSpan == 0 && rArgVal.ref.sheetSpan == 0 && lArgVal.ref.extLinkIdx == 0 && rArgVal.ref.extLinkIdx == 0 {
+		lRng, rRng := lArgVal.ref, rArgVal.ref
+		if lRng.sheet < 0 || lRng.sheet >= len(e.sheets) || e.sheets[lRng.sheet] == nil || rRng.sheet < 0 || rRng.sheet >= len(e.sheets) || e.sheets[rRng.sheet] == nil {
+			return xlsxFormulaErrVal(xlsxErrRef)
+		}
+		lr0, lc0, lr1, lc1 := e.clampRange(e.sheets[lRng.sheet], lRng)
+		rr0, rc0, rr1, rc1 := e.clampRange(e.sheets[rRng.sheet], rRng)
+		lRows, lCols := lr1-lr0+1, lc1-lc0+1
+		rRows, rCols := rr1-rr0+1, rc1-rc0+1
+		if lRows <= 0 || lCols <= 0 || rRows <= 0 || rCols <= 0 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		if lRows > 1 && lCols > 1 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		vertical := lCols == 1 && (lRows > 1 || rRows == 1)
+		var lKey xlsxVecKey
+		if vertical {
+			if rRows != lRows {
+				return xlsxFormulaErrVal(xlsxErrValue)
+			}
+			lKey = xlsxVecKey{sheet: lRng.sheet, vertical: true, fixed: lc0, start: lr0, end: lr1}
+		} else {
+			if rCols != lCols {
+				return xlsxFormulaErrVal(xlsxErrValue)
+			}
+			lKey = xlsxVecKey{sheet: lRng.sheet, vertical: false, fixed: lr0, start: lc0, end: lc1}
+		}
+		idx := e.getVecIndex(lKey)
+		hitIdx := -1
+		if searchMode == 2 || searchMode == -2 {
+			if matchMode == 2 {
+				return xlsxFormulaErrVal(xlsxErrValue)
+			}
+			hitIdx = xlsxBinarySearchVec(idx.vals, needle, matchMode, searchMode == 2)
+		} else {
+			fromLast := searchMode == -1
+			if matchMode == 2 && needle.kind == xlsxValStr {
+				hitIdx = idx.wildcardLookup(needle.str, fromLast)
+			} else {
+				hitIdx = idx.exactLookup(needle, fromLast)
+				if hitIdx < 0 && (matchMode == -1 || matchMode == 1) {
+					hitIdx = idx.approxUnorderedLookup(needle, matchMode, fromLast)
+				}
+			}
+		}
+		if hitIdx >= 0 {
+			if vertical {
+				row := rr0 + hitIdx
+				if rCols == 1 {
+					return e.evalCell(rRng.sheet, row, rc0)
+				}
+				items := make([]xlsxFormulaValue, rCols)
+				for c := 0; c < rCols; c++ {
+					items[c] = e.evalCell(rRng.sheet, row, rc0+c)
+				}
+				return xlsxFormulaValue{kind: xlsxValArray, rows: 1, cols: rCols, items: items}
+			}
+			col := rc0 + hitIdx
+			if rRows == 1 {
+				return e.evalCell(rRng.sheet, rr0, col)
+			}
+			items := make([]xlsxFormulaValue, rRows)
+			for r := 0; r < rRows; r++ {
+				items[r] = e.evalCell(rRng.sheet, rr0+r, col)
+			}
+			return xlsxFormulaValue{kind: xlsxValArray, rows: rRows, cols: 1, items: items}
+		}
+		if len(args) >= 4 {
+			nf := e.evalExpr(args[3], sheetIdx, curRow, curCol)
+			if nf.kind != xlsxValEmpty {
+				return nf
+			}
+		}
+		return xlsxFormulaErrVal(xlsxErrNA)
+	}
+	lMat, ec1 := e.expandToMatrix(lArgVal)
 	if ec1 != "" {
 		return xlsxFormulaErrVal(ec1)
 	}
-	rMat, ec2 := e.expandToMatrix(e.evalExpr(args[2], sheetIdx, curRow, curCol))
+	rMat, ec2 := e.expandToMatrix(rArgVal)
 	if ec2 != "" {
 		return xlsxFormulaErrVal(ec2)
 	}
@@ -6346,28 +7287,6 @@ func (e *xlsxFormulaEval) fnXLookup(args []*xlsxExpr, sheetIdx, curRow, curCol i
 			return xlsxFormulaErrVal(xlsxErrValue)
 		}
 		lVec = lMat[0]
-	}
-	matchMode := 0
-	if len(args) >= 5 {
-		mv := e.derefScalar(e.evalExpr(args[4], sheetIdx, curRow, curCol))
-		if mv.kind != xlsxValEmpty {
-			mf, mec := xlsxValToNumber(mv)
-			if mec != "" {
-				return xlsxFormulaErrVal(mec)
-			}
-			matchMode = int(mf)
-		}
-	}
-	searchMode := 1
-	if len(args) >= 6 {
-		sv := e.derefScalar(e.evalExpr(args[5], sheetIdx, curRow, curCol))
-		if sv.kind != xlsxValEmpty {
-			sf, sec := xlsxValToNumber(sv)
-			if sec != "" {
-				return xlsxFormulaErrVal(sec)
-			}
-			searchMode = int(sf)
-		}
 	}
 	returnAt := func(idx int) xlsxFormulaValue {
 		if vertical {
@@ -6548,7 +7467,7 @@ func (e *xlsxFormulaEval) fnIndex(args []*xlsxExpr, sheetIdx, curRow, curCol int
 	return mat[rNum-1][cNum-1]
 }
 
-// fnMatch 实现MATCH精确(0)、有序升序(1)与有序降序(-1)一维位置查找函数
+// fnMatch 实现MATCH精确(0)、有序升序(1)与有序降序(-1)一维位置查找函数（单元格引用走惰性向量索引免全表物化）
 // 入参: args 参数AST切片, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号
 // 返回: xlsxFormulaValue 1基匹配位置或#N/A错误值
 func (e *xlsxFormulaEval) fnMatch(args []*xlsxExpr, sheetIdx, curRow, curCol int) xlsxFormulaValue {
@@ -6559,7 +7478,63 @@ func (e *xlsxFormulaEval) fnMatch(args []*xlsxExpr, sheetIdx, curRow, curCol int
 	if needle.kind == xlsxValErr {
 		return needle
 	}
-	mat, ec := e.expandToMatrix(e.evalExpr(args[1], sheetIdx, curRow, curCol))
+	arrVal := e.evalExpr(args[1], sheetIdx, curRow, curCol)
+	if arrVal.kind == xlsxValErr {
+		return arrVal
+	}
+	matchType := 1
+	if len(args) >= 3 {
+		mf, mec := xlsxValToNumber(e.derefScalar(e.evalExpr(args[2], sheetIdx, curRow, curCol)))
+		if mec != "" {
+			return xlsxFormulaErrVal(mec)
+		}
+		matchType = int(mf)
+	}
+	if arrVal.kind == xlsxValRef && arrVal.ref.sheetSpan == 0 {
+		rng := arrVal.ref
+		var r0, c0, r1, c1 int
+		if rng.extLinkIdx > 0 {
+			r0, c0, r1, c1 = rng.startRow, rng.startCol, rng.endRow, rng.endCol
+			if r0 > r1 {
+				r0, r1 = r1, r0
+			}
+			if c0 > c1 {
+				c0, c1 = c1, c0
+			}
+		} else {
+			if rng.sheet < 0 || rng.sheet >= len(e.sheets) || e.sheets[rng.sheet] == nil {
+				return xlsxFormulaErrVal(xlsxErrRef)
+			}
+			r0, c0, r1, c1 = e.clampRange(e.sheets[rng.sheet], rng)
+		}
+		if r1 < r0 || c1 < c0 {
+			return xlsxFormulaErrVal(xlsxErrNA)
+		}
+		var vk xlsxVecKey
+		if r0 == r1 {
+			vk = xlsxVecKey{sheet: rng.sheet, extLinkIdx: rng.extLinkIdx, vertical: false, fixed: r0, start: c0, end: c1}
+		} else {
+			vk = xlsxVecKey{sheet: rng.sheet, extLinkIdx: rng.extLinkIdx, vertical: true, fixed: c0, start: r0, end: r1}
+		}
+		idx := e.getVecIndex(vk)
+		if matchType == 0 {
+			hit := -1
+			if needle.kind == xlsxValStr && strings.ContainsAny(needle.str, "*?~") {
+				hit = idx.wildcardLookup(needle.str, false)
+			} else {
+				hit = idx.exactLookup(needle, false)
+			}
+			if hit >= 0 {
+				return xlsxFormulaNumVal(float64(hit + 1))
+			}
+			return xlsxFormulaErrVal(xlsxErrNA)
+		}
+		if hit := idx.approxLookupOrdered(needle, matchType > 0); hit >= 0 {
+			return xlsxFormulaNumVal(float64(hit + 1))
+		}
+		return xlsxFormulaErrVal(xlsxErrNA)
+	}
+	mat, ec := e.expandToMatrix(arrVal)
 	if ec != "" {
 		return xlsxFormulaErrVal(ec)
 	}
@@ -6572,14 +7547,6 @@ func (e *xlsxFormulaEval) fnMatch(args []*xlsxExpr, sheetIdx, curRow, curCol int
 				vec = append(vec, r[0])
 			}
 		}
-	}
-	matchType := 1
-	if len(args) >= 3 {
-		mf, mec := xlsxValToNumber(e.derefScalar(e.evalExpr(args[2], sheetIdx, curRow, curCol)))
-		if mec != "" {
-			return xlsxFormulaErrVal(mec)
-		}
-		matchType = int(mf)
 	}
 	if matchType == 0 {
 		for i, cand := range vec {
@@ -11207,10 +12174,12 @@ func (e *xlsxFormulaEval) fnLambda(args []*xlsxExpr) xlsxFormulaValue {
 		}
 	}
 	return xlsxFormulaValue{
-		kind:         xlsxValLambda,
-		lambdaParams: params,
-		lambdaBody:   args[len(args)-1],
-		lambdaEnv:    captured,
+		kind:           xlsxValLambda,
+		lambdaParams:   params,
+		lambdaBody:     args[len(args)-1],
+		lambdaEnv:      captured,
+		lambdaRowDelta: e.refRowDelta,
+		lambdaColDelta: e.refColDelta,
 	}
 }
 
@@ -11236,9 +12205,12 @@ func (e *xlsxFormulaEval) invokeLambda(fnVal xlsxFormulaValue, argExprs []*xlsxE
 		}
 	}
 	e.depth++
+	prevDR, prevDC := e.refRowDelta, e.refColDelta
+	e.refRowDelta, e.refColDelta = fnVal.lambdaRowDelta, fnVal.lambdaColDelta
 	e.envStack = append(e.envStack, frame)
 	res := e.evalExpr(fnVal.lambdaBody, sheetIdx, curRow, curCol)
 	e.envStack = e.envStack[:len(e.envStack)-1]
+	e.refRowDelta, e.refColDelta = prevDR, prevDC
 	e.depth--
 	return res
 }
@@ -11271,9 +12243,12 @@ func (e *xlsxFormulaEval) invokeLambdaValues(fnVal xlsxFormulaValue, frame map[s
 		frame[pName] = vals[i]
 	}
 	e.depth++
+	prevDR, prevDC := e.refRowDelta, e.refColDelta
+	e.refRowDelta, e.refColDelta = fnVal.lambdaRowDelta, fnVal.lambdaColDelta
 	e.envStack = append(e.envStack, frame)
 	res := e.evalExpr(fnVal.lambdaBody, sheetIdx, curRow, curCol)
 	e.envStack = e.envStack[:len(e.envStack)-1]
+	e.refRowDelta, e.refColDelta = prevDR, prevDC
 	e.depth--
 	return res
 }
@@ -13977,4 +14952,644 @@ func (e *xlsxFormulaEval) fnGroupPivot(fn string, args []*xlsxExpr, sheetIdx, cu
 		return xlsxMatrixToArrayValue(out)
 	}
 	return xlsxFormulaErrVal(xlsxErrName)
+}
+
+// appendVal 向一维向量索引追加第i个标量值并同步更新精确查找哈希表与类型下标切片
+// 入参: i 元素在向量中的0基下标, v 标量公式值
+func (idx *xlsxVecIndex) appendVal(i int, v xlsxFormulaValue) {
+	idx.vals[i] = v
+	switch v.kind {
+	case xlsxValNum:
+		nv := v.num
+		if nv == 0 {
+			nv = 0
+		}
+		idx.numPos = append(idx.numPos, i)
+		if idx.numFirst == nil {
+			idx.numFirst = make(map[float64]int, 64)
+			idx.numLast = make(map[float64]int, 64)
+		}
+		if _, exists := idx.numFirst[nv]; !exists {
+			idx.numFirst[nv] = i
+		}
+		idx.numLast[nv] = i
+	case xlsxValStr:
+		low := strings.ToLower(v.str)
+		idx.strPos = append(idx.strPos, i)
+		if idx.strFirst == nil {
+			idx.strFirst = make(map[string]int, 64)
+			idx.strLast = make(map[string]int, 64)
+		}
+		if _, exists := idx.strFirst[low]; !exists {
+			idx.strFirst[low] = i
+		}
+		idx.strLast[low] = i
+	case xlsxValBool:
+		idx.boolPos = append(idx.boolPos, i)
+		if v.bval {
+			if idx.firstTrue < 0 {
+				idx.firstTrue = i
+			}
+			idx.lastTrue = i
+		} else {
+			if idx.firstFalse < 0 {
+				idx.firstFalse = i
+			}
+			idx.lastFalse = i
+		}
+	case xlsxValEmpty:
+		idx.emptyPos = append(idx.emptyPos, i)
+		if idx.firstEmpty < 0 {
+			idx.firstEmpty = i
+		}
+		idx.lastEmpty = i
+	}
+}
+
+// ensureSorted 惰性构建按值排序的数值与文本辅助索引以支持容差精确匹配、范围比较与无序近似二分查找
+func (idx *xlsxVecIndex) ensureSorted() {
+	if idx.sortedReady {
+		return
+	}
+	idx.sortedReady = true
+	if len(idx.numPos) > 0 {
+		sn := make([]xlsxNumIdx, len(idx.numPos))
+		for k, p := range idx.numPos {
+			nv := idx.vals[p].num
+			if nv == 0 {
+				nv = 0
+			}
+			sn[k] = xlsxNumIdx{val: nv, pos: p}
+		}
+		sort.Slice(sn, func(i, j int) bool {
+			if sn[i].val != sn[j].val {
+				return sn[i].val < sn[j].val
+			}
+			return sn[i].pos < sn[j].pos
+		})
+		for i := 1; i < len(sn); i++ {
+			if sn[i].val != sn[i-1].val && xlsxCompareFloatExcel(sn[i].val, sn[i-1].val) == 0 {
+				idx.hasNearDupNum = true
+				break
+			}
+		}
+		idx.sortedNums = sn
+	}
+	if len(idx.strPos) > 0 {
+		ss := make([]xlsxStrIdx, len(idx.strPos))
+		for k, p := range idx.strPos {
+			ss[k] = xlsxStrIdx{low: strings.ToLower(idx.vals[p].str), pos: p}
+		}
+		sort.Slice(ss, func(i, j int) bool {
+			if ss[i].low != ss[j].low {
+				return ss[i].low < ss[j].low
+			}
+			return ss[i].pos < ss[j].pos
+		})
+		idx.sortedStrs = ss
+	}
+}
+
+// ensureCrit 惰性构建条件聚合倒排索引以支持SUMIF/COUNTIF/SUMIFS/COUNTIFS等O(1)匹配
+func (idx *xlsxVecIndex) ensureCrit() {
+	if idx.critReady {
+		return
+	}
+	idx.critReady = true
+	for i, v := range idx.vals {
+		switch v.kind {
+		case xlsxValEmpty:
+			idx.emptyOrBlank = append(idx.emptyOrBlank, i)
+		case xlsxValNum:
+			nv := v.num
+			if nv == 0 {
+				nv = 0
+			}
+			if idx.critNumAll == nil {
+				idx.critNumAll = make(map[float64][]int, 64)
+			}
+			idx.critNumAll[nv] = append(idx.critNumAll[nv], i)
+			idx.critNumSorted = append(idx.critNumSorted, xlsxNumIdx{val: nv, pos: i})
+		case xlsxValStr:
+			if v.str == "" {
+				idx.emptyOrBlank = append(idx.emptyOrBlank, i)
+			}
+			low := strings.ToLower(v.str)
+			if idx.strAll == nil {
+				idx.strAll = make(map[string][]int, 64)
+			}
+			idx.strAll[low] = append(idx.strAll[low], i)
+			if fv, err := strconv.ParseFloat(strings.TrimSpace(v.str), 64); err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0) {
+				if fv == 0 {
+					fv = 0
+				}
+				if idx.critNumAll == nil {
+					idx.critNumAll = make(map[float64][]int, 64)
+				}
+				idx.critNumAll[fv] = append(idx.critNumAll[fv], i)
+				idx.critNumSorted = append(idx.critNumSorted, xlsxNumIdx{val: fv, pos: i})
+			}
+		case xlsxValBool:
+			if v.bval {
+				idx.trueAll = append(idx.trueAll, i)
+			} else {
+				idx.falseAll = append(idx.falseAll, i)
+			}
+		case xlsxValErr:
+			low := strings.ToLower(v.str)
+			if idx.errAll == nil {
+				idx.errAll = make(map[string][]int, 8)
+			}
+			idx.errAll[low] = append(idx.errAll[low], i)
+		}
+	}
+	if len(idx.critNumSorted) > 0 {
+		sort.Slice(idx.critNumSorted, func(i, j int) bool {
+			if idx.critNumSorted[i].val != idx.critNumSorted[j].val {
+				return idx.critNumSorted[i].val < idx.critNumSorted[j].val
+			}
+			return idx.critNumSorted[i].pos < idx.critNumSorted[j].pos
+		})
+		for i := 1; i < len(idx.critNumSorted); i++ {
+			if idx.critNumSorted[i].val != idx.critNumSorted[i-1].val && xlsxCompareFloatExcel(idx.critNumSorted[i].val, idx.critNumSorted[i-1].val) == 0 {
+				idx.hasNearCrit = true
+				break
+			}
+		}
+	}
+}
+
+// exactNum 按Excel浮点15位有效数字容差语义在向量中精确查找数值位置
+// 入参: target 目标浮点值, fromLast 是否返回最后一次出现的位置
+// 返回: int 命中的0基位置，未命中返回-1
+func (idx *xlsxVecIndex) exactNum(target float64, fromLast bool) int {
+	if len(idx.numPos) == 0 {
+		return -1
+	}
+	if target == 0 {
+		target = 0
+	}
+	idx.ensureSorted()
+	if !idx.hasNearDupNum {
+		if fromLast {
+			if p, ok := idx.numLast[target]; ok {
+				return p
+			}
+		} else if p, ok := idx.numFirst[target]; ok {
+			return p
+		}
+	}
+	sn := idx.sortedNums
+	tol := math.Abs(target) * 2e-14
+	lo := sort.Search(len(sn), func(i int) bool {
+		return sn[i].val >= target-tol
+	})
+	best := -1
+	hiVal := target + tol
+	for i := lo; i < len(sn) && sn[i].val <= hiVal; i++ {
+		if xlsxCompareFloatExcel(sn[i].val, target) == 0 {
+			if best < 0 || (fromLast && sn[i].pos > best) || (!fromLast && sn[i].pos < best) {
+				best = sn[i].pos
+			}
+		}
+	}
+	return best
+}
+
+// exactLookup 按Excel标量相等语义在向量索引中执行O(1)或O(logN)精确查找
+// 入参: needle 待查找目标标量值, fromLast 是否从尾部反向查找
+// 返回: int 命中的0基下标，未命中返回-1
+func (idx *xlsxVecIndex) exactLookup(needle xlsxFormulaValue, fromLast bool) int {
+	pick := func(a, b int) int {
+		if a < 0 {
+			return b
+		}
+		if b < 0 {
+			return a
+		}
+		if fromLast {
+			if b > a {
+				return b
+			}
+			return a
+		}
+		if b < a {
+			return b
+		}
+		return a
+	}
+	emptyHit := idx.firstEmpty
+	if fromLast {
+		emptyHit = idx.lastEmpty
+	}
+	switch needle.kind {
+	case xlsxValErr:
+		return -1
+	case xlsxValEmpty:
+		hit := emptyHit
+		hit = pick(hit, idx.exactNum(0, fromLast))
+		if idx.strFirst != nil {
+			if fromLast {
+				if p, ok := idx.strLast[""]; ok {
+					hit = pick(hit, p)
+				}
+			} else if p, ok := idx.strFirst[""]; ok {
+				hit = pick(hit, p)
+			}
+		}
+		if fromLast {
+			hit = pick(hit, idx.lastFalse)
+		} else {
+			hit = pick(hit, idx.firstFalse)
+		}
+		return hit
+	case xlsxValNum:
+		hit := idx.exactNum(needle.num, fromLast)
+		if needle.num == 0 {
+			hit = pick(hit, emptyHit)
+		}
+		return hit
+	case xlsxValStr:
+		low := strings.ToLower(needle.str)
+		hit := -1
+		if idx.strFirst != nil {
+			if fromLast {
+				if p, ok := idx.strLast[low]; ok {
+					hit = p
+				}
+			} else if p, ok := idx.strFirst[low]; ok {
+				hit = p
+			}
+		}
+		if low == "" {
+			hit = pick(hit, emptyHit)
+		}
+		return hit
+	case xlsxValBool:
+		var hit int
+		if needle.bval {
+			if fromLast {
+				hit = idx.lastTrue
+			} else {
+				hit = idx.firstTrue
+			}
+		} else {
+			if fromLast {
+				hit = idx.lastFalse
+			} else {
+				hit = idx.firstFalse
+			}
+			hit = pick(hit, emptyHit)
+		}
+		return hit
+	default:
+		return -1
+	}
+}
+
+// wildcardLookup 仅遍历向量中的字符串项执行Excel通配符查找
+// 入参: pattern 含通配符的匹配模式, fromLast 是否逆序查找
+// 返回: int 命中的0基下标，未命中返回-1
+func (idx *xlsxVecIndex) wildcardLookup(pattern string, fromLast bool) int {
+	if len(idx.strPos) == 0 {
+		return -1
+	}
+	pRunes := []rune(strings.ToLower(pattern))
+	if fromLast {
+		for k := len(idx.strPos) - 1; k >= 0; k-- {
+			pos := idx.strPos[k]
+			if xlsxWildcardMatchRunes(pRunes, []rune(strings.ToLower(idx.vals[pos].str))) {
+				return pos
+			}
+		}
+		return -1
+	}
+	for _, pos := range idx.strPos {
+		if xlsxWildcardMatchRunes(pRunes, []rune(strings.ToLower(idx.vals[pos].str))) {
+			return pos
+		}
+	}
+	return -1
+}
+
+// approxLookupOrdered 按Excel有序近似语义在同类型下标切片上执行零分配O(logN)二分查找
+// 入参: needle 待查找目标标量值, asc 是否按升序查找最大<=needle（false为降序查找最小>=needle）
+// 返回: int 命中的0基下标，未命中返回-1
+func (idx *xlsxVecIndex) approxLookupOrdered(needle xlsxFormulaValue, asc bool) int {
+	var sameIdx []int
+	switch needle.kind {
+	case xlsxValNum:
+		sameIdx = idx.numPos
+	case xlsxValStr:
+		sameIdx = idx.strPos
+	case xlsxValBool:
+		sameIdx = idx.boolPos
+	case xlsxValEmpty:
+		sameIdx = idx.emptyPos
+	default:
+		return -1
+	}
+	if len(sameIdx) == 0 {
+		return -1
+	}
+	lo, hi := 0, len(sameIdx)-1
+	best := -1
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		cmp, ec := xlsxCompareScalar(idx.vals[sameIdx[mid]], needle)
+		if ec != "" {
+			hi = mid - 1
+			continue
+		}
+		if asc {
+			if cmp <= 0 {
+				best = sameIdx[mid]
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		} else {
+			if cmp >= 0 {
+				best = sameIdx[mid]
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+	}
+	return best
+}
+
+// approxUnorderedLookup 在无序向量中执行XLOOKUP下一较小(-1)或下一较大(1)O(logN)二分查找
+// 入参: needle 待查找目标标量值, matchMode 匹配模式（-1下一较小、1下一较大）, fromLast 重复最值时是否优先最后出现位置
+// 返回: int 命中的0基下标，未命中返回-1
+func (idx *xlsxVecIndex) approxUnorderedLookup(needle xlsxFormulaValue, matchMode int, fromLast bool) int {
+	switch needle.kind {
+	case xlsxValNum:
+		if len(idx.numPos) == 0 {
+			return -1
+		}
+		idx.ensureSorted()
+		sn := idx.sortedNums
+		if matchMode == -1 {
+			pos := sort.Search(len(sn), func(i int) bool {
+				return xlsxCompareFloatExcel(sn[i].val, needle.num) >= 0
+			}) - 1
+			if pos < 0 {
+				return -1
+			}
+			bestVal := sn[pos].val
+			bestPos := sn[pos].pos
+			for i := pos - 1; i >= 0 && xlsxCompareFloatExcel(sn[i].val, bestVal) == 0; i-- {
+				if (fromLast && sn[i].pos > bestPos) || (!fromLast && sn[i].pos < bestPos) {
+					bestPos = sn[i].pos
+				}
+			}
+			return bestPos
+		}
+		pos := sort.Search(len(sn), func(i int) bool {
+			return xlsxCompareFloatExcel(sn[i].val, needle.num) > 0
+		})
+		if pos >= len(sn) {
+			return -1
+		}
+		bestVal := sn[pos].val
+		bestPos := sn[pos].pos
+		for i := pos + 1; i < len(sn) && xlsxCompareFloatExcel(sn[i].val, bestVal) == 0; i++ {
+			if (fromLast && sn[i].pos > bestPos) || (!fromLast && sn[i].pos < bestPos) {
+				bestPos = sn[i].pos
+			}
+		}
+		return bestPos
+	case xlsxValStr:
+		if len(idx.strPos) == 0 {
+			return -1
+		}
+		idx.ensureSorted()
+		ss := idx.sortedStrs
+		low := strings.ToLower(needle.str)
+		if matchMode == -1 {
+			pos := sort.Search(len(ss), func(i int) bool {
+				return ss[i].low >= low
+			}) - 1
+			if pos < 0 {
+				return -1
+			}
+			bestLow := ss[pos].low
+			bestPos := ss[pos].pos
+			for i := pos - 1; i >= 0 && ss[i].low == bestLow; i-- {
+				if (fromLast && ss[i].pos > bestPos) || (!fromLast && ss[i].pos < bestPos) {
+					bestPos = ss[i].pos
+				}
+			}
+			return bestPos
+		}
+		pos := sort.Search(len(ss), func(i int) bool {
+			return ss[i].low > low
+		})
+		if pos >= len(ss) {
+			return -1
+		}
+		bestLow := ss[pos].low
+		bestPos := ss[pos].pos
+		for i := pos + 1; i < len(ss) && ss[i].low == bestLow; i++ {
+			if (fromLast && ss[i].pos > bestPos) || (!fromLast && ss[i].pos < bestPos) {
+				bestPos = ss[i].pos
+			}
+		}
+		return bestPos
+	case xlsxValBool:
+		if matchMode == -1 && needle.bval {
+			if fromLast {
+				return idx.lastFalse
+			}
+			return idx.firstFalse
+		}
+		if matchMode == 1 && !needle.bval {
+			if fromLast {
+				return idx.lastTrue
+			}
+			return idx.firstTrue
+		}
+		return -1
+	default:
+		return -1
+	}
+}
+
+// matchCritNum 按SUMIF/COUNTIF数值等价语义（含数字字符串与1e-14容差）返回所有匹配下标
+// 入参: target 目标浮点值, needOrder 是否要求返回下标按原始表升序排列
+// 返回: []int 匹配的元素0基下标切片
+func (idx *xlsxVecIndex) matchCritNum(target float64, needOrder bool) []int {
+	if len(idx.critNumSorted) == 0 {
+		return nil
+	}
+	if target == 0 {
+		target = 0
+	}
+	if !idx.hasNearCrit {
+		if list, ok := idx.critNumAll[target]; ok {
+			return list
+		}
+	}
+	sn := idx.critNumSorted
+	tol := math.Abs(target) * 2e-14
+	lo := sort.Search(len(sn), func(i int) bool {
+		return sn[i].val >= target-tol
+	})
+	var out []int
+	hiVal := target + tol
+	for i := lo; i < len(sn) && sn[i].val <= hiVal; i++ {
+		if xlsxCompareFloatExcel(sn[i].val, target) == 0 {
+			out = append(out, sn[i].pos)
+		}
+	}
+	if needOrder && len(out) > 1 {
+		sort.Ints(out)
+	}
+	return out
+}
+
+// matchPureNumRange 在纯数值有序索引上按比较运算符检索满足条件的所有下标
+// 入参: op 比较运算符（=、>、>=、<、<=）, target 比较目标数值, needOrder 是否要求返回下标按原始表升序排列
+// 返回: []int 匹配的元素0基下标切片
+func (idx *xlsxVecIndex) matchPureNumRange(op string, target float64, needOrder bool) []int {
+	if len(idx.numPos) == 0 {
+		return nil
+	}
+	if target == 0 {
+		target = 0
+	}
+	idx.ensureSorted()
+	sn := idx.sortedNums
+	var out []int
+	switch op {
+	case "=":
+		tol := math.Abs(target) * 2e-14
+		lo := sort.Search(len(sn), func(i int) bool {
+			return sn[i].val >= target-tol
+		})
+		hiVal := target + tol
+		for i := lo; i < len(sn) && sn[i].val <= hiVal; i++ {
+			if xlsxCompareFloatExcel(sn[i].val, target) == 0 {
+				out = append(out, sn[i].pos)
+			}
+		}
+	case ">":
+		lo := sort.Search(len(sn), func(i int) bool {
+			return xlsxCompareFloatExcel(sn[i].val, target) > 0
+		})
+		out = make([]int, len(sn)-lo)
+		for i := lo; i < len(sn); i++ {
+			out[i-lo] = sn[i].pos
+		}
+	case ">=":
+		lo := sort.Search(len(sn), func(i int) bool {
+			return xlsxCompareFloatExcel(sn[i].val, target) >= 0
+		})
+		out = make([]int, len(sn)-lo)
+		for i := lo; i < len(sn); i++ {
+			out[i-lo] = sn[i].pos
+		}
+	case "<":
+		hi := sort.Search(len(sn), func(i int) bool {
+			return xlsxCompareFloatExcel(sn[i].val, target) >= 0
+		})
+		out = make([]int, hi)
+		for i := 0; i < hi; i++ {
+			out[i] = sn[i].pos
+		}
+	case "<=":
+		hi := sort.Search(len(sn), func(i int) bool {
+			return xlsxCompareFloatExcel(sn[i].val, target) > 0
+		})
+		out = make([]int, hi)
+		for i := 0; i < hi; i++ {
+			out[i] = sn[i].pos
+		}
+	}
+	if needOrder && len(out) > 1 {
+		sort.Ints(out)
+	}
+	return out
+}
+
+// matchCriteriaPositions 使用条件倒排或有序索引快速返回满足Excel条件表达式的全部0基下标
+// 入参: crit 条件表达式标量值, needOrder 是否要求返回下标保持原表升序
+// 返回: []int 匹配下标切片, bool 是否命中索引加速路径（false时回退线性扫描）
+func (idx *xlsxVecIndex) matchCriteriaPositions(crit xlsxFormulaValue, needOrder bool) ([]int, bool) {
+	idx.ensureCrit()
+	switch crit.kind {
+	case xlsxValEmpty:
+		return idx.emptyOrBlank, true
+	case xlsxValNum:
+		return idx.matchCritNum(crit.num, needOrder), true
+	case xlsxValBool:
+		if crit.bval {
+			return idx.trueAll, true
+		}
+		return idx.falseAll, true
+	case xlsxValErr:
+		return idx.errAll[strings.ToLower(crit.str)], true
+	}
+	cs := crit.str
+	op := ""
+	rest := cs
+	switch {
+	case strings.HasPrefix(cs, "<>"):
+		op, rest = "<>", cs[2:]
+	case strings.HasPrefix(cs, ">="):
+		op, rest = ">=", cs[2:]
+	case strings.HasPrefix(cs, "<="):
+		op, rest = "<=", cs[2:]
+	case strings.HasPrefix(cs, ">"):
+		op, rest = ">", cs[1:]
+	case strings.HasPrefix(cs, "<"):
+		op, rest = "<", cs[1:]
+	case strings.HasPrefix(cs, "="):
+		op, rest = "=", cs[1:]
+	}
+	if op == "" {
+		if cs == "" {
+			return idx.emptyOrBlank, true
+		}
+		if fv, err := strconv.ParseFloat(strings.TrimSpace(cs), 64); err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0) {
+			return idx.matchCritNum(fv, needOrder), true
+		}
+		if strings.ContainsAny(cs, "*?~") {
+			return nil, false
+		}
+		if strings.EqualFold(cs, "TRUE") || strings.EqualFold(cs, "FALSE") {
+			return nil, false
+		}
+		return idx.strAll[strings.ToLower(cs)], true
+	}
+	if op == "<>" {
+		return nil, false
+	}
+	if rest == "" {
+		if op == "=" {
+			return idx.emptyPos, true
+		}
+		return nil, true
+	}
+	if rv, err := strconv.ParseFloat(strings.TrimSpace(rest), 64); err == nil && !math.IsNaN(rv) && !math.IsInf(rv, 0) {
+		return idx.matchPureNumRange(op, rv, needOrder), true
+	}
+	if strings.ContainsAny(rest, "*?~") {
+		return nil, false
+	}
+	if strings.EqualFold(rest, "TRUE") || strings.EqualFold(rest, "FALSE") {
+		if op == "=" {
+			if strings.EqualFold(rest, "TRUE") {
+				return idx.trueAll, true
+			}
+			return idx.falseAll, true
+		}
+		return nil, false
+	}
+	if op == "=" {
+		return idx.strAll[strings.ToLower(rest)], true
+	}
+	return nil, false
 }

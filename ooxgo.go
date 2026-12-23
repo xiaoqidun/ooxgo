@@ -75,11 +75,15 @@ var (
 	ErrNilArgument = errors.New("ooxgo: nil argument")
 )
 
-// formatProviders 保存已注册的OOXML格式提供者构建工厂映射
-var formatProviders = map[string]providerFactory{}
-
 // openReaderSpillLimit 定义OpenReader内存缓冲自动切换至临时文件的字节阈值
 var openReaderSpillLimit int64 = openReaderMemLimit
+
+// 编译期校验WordDocument、Workbook与Presentation均实现io.WriterTo
+var (
+	_ io.WriterTo = (*WordDocument)(nil)
+	_ io.WriterTo = (*Workbook)(nil)
+	_ io.WriterTo = (*Presentation)(nil)
+)
 
 // Diagnostic 表示OOXML解析、字体回退、布局或渲染过程中的非致命诊断信息
 type Diagnostic struct {
@@ -169,9 +173,6 @@ type documentProvider interface {
 	outlines(ctx context.Context) ([]OutlineItem, error)
 	close() error
 }
-
-// providerFactory 按已打开的OPC容器与配置构建具体格式documentProvider
-type providerFactory func(pkg *opcPackage, cfg *readerConfig) (documentProvider, error)
 
 // Reader 表示已打开的统一OOXML文档只读阅读器（支持DOCX/XLSX/PPTX与透明解密）
 type Reader struct {
@@ -350,14 +351,6 @@ func applyWriteOptions(opts []WriteOption) writeConfig {
 	return cfg
 }
 
-// registerFormatProvider 注册指定格式的documentProvider构建工厂
-// 入参: format 文档格式标识, fn 格式引擎构建工厂
-func registerFormatProvider(format string, fn providerFactory) {
-	if format != "" && fn != nil {
-		formatProviders[format] = fn
-	}
-}
-
 // DetectFormat 探测输入流是否为MS-OFFCRYPTO加密包或DOCX/XLSX/PPTX未加密OPC文档
 // 入参: r 随机读取器, size 输入字节总长度
 // 返回: string 识别到的文档格式标识, bool 是否为加密文档, error 探测或格式错误
@@ -449,11 +442,17 @@ func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReaderO
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	factory, ok := formatProviders[format]
-	if !ok {
+	var provider documentProvider
+	switch format {
+	case FormatDOCX:
+		provider, err = newDOCXProvider(pkg, &cfg)
+	case FormatXLSX:
+		provider, err = newXLSXProvider(pkg, &cfg)
+	case FormatPPTX:
+		provider, err = newPPTXProvider(pkg, &cfg)
+	default:
 		return nil, ErrUnsupportedFormat
 	}
-	provider, err := factory(pkg, &cfg)
 	if err != nil {
 		return nil, err
 	}
