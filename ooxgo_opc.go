@@ -376,7 +376,7 @@ type c14nContext struct {
 	xmlBases []string
 }
 
-// c14nURI 保存按RFC 3986第3节拆解的URI五段原始组件
+// c14nURI 保存按RFC 3986第3节拆解且剥离片段后的URI原始组件
 type c14nURI struct {
 	scheme    string
 	hasScheme bool
@@ -385,8 +385,6 @@ type c14nURI struct {
 	path      string
 	query     string
 	hasQuery  bool
-	fragment  string
-	hasFrag   bool
 }
 
 // c14nNode 表示用于XML-DSig C14N规范化的轻量文档树节点
@@ -2016,15 +2014,56 @@ func findMainDocumentPartFromRootRels(rootRels []opcRel) string {
 	return ""
 }
 
-// normalizeC14NLineEndings 按XML 1.0规范将CRLF与独立CR统一规范化为LF
-// 入参: s 原始文本字符串
-// 返回: string 换行规范化后的字符串
-func normalizeC14NLineEndings(s string) string {
-	if !strings.ContainsRune(s, '\r') {
-		return s
+// normalizeC14NLineEndingsBytes 按XML 1.0第2.11节在实体解码前将字面CRLF与独立CR规范化为LF
+// 入参: raw 原始XML字节切片
+// 返回: []byte 换行规范化后的字节切片
+func normalizeC14NLineEndingsBytes(raw []byte) []byte {
+	if bytes.IndexByte(raw, '\r') < 0 {
+		return raw
 	}
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	return strings.ReplaceAll(s, "\r", "\n")
+	out := make([]byte, 0, len(raw))
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\r' {
+			if i+1 < len(raw) && raw[i+1] == '\n' {
+				i++
+			}
+			out = append(out, '\n')
+			continue
+		}
+		out = append(out, raw[i])
+	}
+	return out
+}
+
+// normalizeC14NAttrBytes 按XML 1.0第2.11节与第3.3.3节在实体解码前将属性字面换行与制表符规范化为空格
+// 入参: raw 属性值原始字节切片
+// 返回: []byte 空白规范化后的字节切片
+func normalizeC14NAttrBytes(raw []byte) []byte {
+	needsNorm := false
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\r' || raw[i] == '\n' || raw[i] == '\t' {
+			needsNorm = true
+			break
+		}
+	}
+	if !needsNorm {
+		return raw
+	}
+	out := make([]byte, 0, len(raw))
+	for i := 0; i < len(raw); i++ {
+		switch raw[i] {
+		case '\r':
+			if i+1 < len(raw) && raw[i+1] == '\n' {
+				i++
+			}
+			out = append(out, ' ')
+		case '\n', '\t':
+			out = append(out, ' ')
+		default:
+			out = append(out, raw[i])
+		}
+	}
+	return out
 }
 
 // parseC14NTree 使用零反射xmlScanner解析XML字节为用于C14N规范化的完整节点树
@@ -2046,7 +2085,7 @@ func parseC14NTree(data []byte) (*c14nNode, error) {
 			}
 			for i := range sc.attrs {
 				an := sc.attrs[i].name
-				val := normalizeC14NLineEndings(decodeXMLText(sc.attrs[i].value))
+				val := decodeXMLText(normalizeC14NAttrBytes(sc.attrs[i].value))
 				if len(an) == 5 && string(an) == "xmlns" {
 					node.nsDecls = append(node.nsDecls, c14nNS{prefix: "", uri: val})
 					continue
@@ -2083,13 +2122,19 @@ func parseC14NTree(data []byte) (*c14nNode, error) {
 			}
 		case xmlText:
 			if len(stack) > 0 {
-				txt := normalizeC14NLineEndings(sc.textValue())
+				norm := normalizeC14NLineEndingsBytes(sc.text)
+				var txt string
+				if sc.inCDATA {
+					txt = string(norm)
+				} else {
+					txt = decodeXMLText(norm)
+				}
 				parent := stack[len(stack)-1]
 				parent.children = append(parent.children, &c14nNode{isText: true, text: txt})
 			}
 		case xmlComment:
 			if len(stack) > 0 {
-				txt := normalizeC14NLineEndings(string(sc.text))
+				txt := string(normalizeC14NLineEndingsBytes(sc.text))
 				parent := stack[len(stack)-1]
 				parent.children = append(parent.children, &c14nNode{isComment: true, text: txt})
 			}
@@ -2277,15 +2322,13 @@ func xmlDSigC14NAlgorithm(algURI string) (c14nSpec, bool) {
 	}
 }
 
-// c14nSplitURI 按RFC 3986第3节将URI字符串拆分为五段原始组件且不做字符重编码
+// c14nSplitURI 按RFC 3986第3节拆解URI组件、忽略片段分量且不做字符重编码
 // 入参: raw URI字符串
 // 返回: c14nURI 拆解后的URI组件结构
 func c14nSplitURI(raw string) c14nURI {
 	var u c14nURI
 	s := raw
 	if idx := strings.IndexByte(s, '#'); idx >= 0 {
-		u.hasFrag = true
-		u.fragment = s[idx+1:]
 		s = s[:idx]
 	}
 	if idx := strings.IndexByte(s, '?'); idx >= 0 {
@@ -2322,7 +2365,7 @@ func c14nSplitURI(raw string) c14nURI {
 	return u
 }
 
-// c14nFormatURI 按RFC 3986第5.3节重组URI五段组件为规范字符串
+// c14nFormatURI 按RFC 3986第5.3节重组URI组件为规范字符串（不含片段分量）
 // 入参: u URI组件结构
 // 返回: string 重组后的URI字符串
 func c14nFormatURI(u c14nURI) string {
@@ -2339,10 +2382,6 @@ func c14nFormatURI(u c14nURI) string {
 	if u.hasQuery {
 		sb.WriteByte('?')
 		sb.WriteString(u.query)
-	}
-	if u.hasFrag {
-		sb.WriteByte('#')
-		sb.WriteString(u.fragment)
 	}
 	return sb.String()
 }
@@ -2462,8 +2501,6 @@ func c14n11JoinURI(baseStr, relStr string) string {
 			t.hasQuery = r.hasQuery
 		}
 	}
-	t.fragment = r.fragment
-	t.hasFrag = r.hasFrag
 	return c14nFormatURI(t)
 }
 
@@ -2481,7 +2518,7 @@ func applyC14NInheritedXMLAttrs(attrs []c14nAttr, inherited *c14nContext, v11 bo
 		}
 	}
 	for _, xa := range inherited.xmlAttrs {
-		if v11 && xa.local == "id" {
+		if v11 && xa.local != "lang" && xa.local != "space" {
 			continue
 		}
 		if _, exists := present[xa.local]; !exists {
