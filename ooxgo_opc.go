@@ -110,6 +110,7 @@ const (
 	ctExcelMacroTemplate        = "application/vnd.ms-excel.template.macroEnabled.main+xml"
 	ctPPTMain                   = "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
 	opcRelTransformURI          = "http://schemas.openxmlformats.org/package/2006/RelationshipTransform"
+	xmlNSURI                    = "http://www.w3.org/XML/1998/namespace"
 	xmlDSigNS                   = "http://www.w3.org/2000/09/xmldsig#"
 	xmlEnvelopedSigURI          = "http://www.w3.org/2000/09/xmldsig#enveloped-signature"
 )
@@ -359,6 +360,33 @@ type c14nAttr struct {
 type c14nNS struct {
 	prefix string
 	uri    string
+}
+
+// c14nSpec 表示已解析的W3C XML规范化算法模式配置
+type c14nSpec struct {
+	exclusive    bool
+	v11          bool
+	withComments bool
+}
+
+// c14nContext 保存文档子集根节点从已省略祖先继承的命名空间与xml:*属性链
+type c14nContext struct {
+	ns       map[string]string
+	xmlAttrs []c14nAttr
+	xmlBases []string
+}
+
+// c14nURI 保存按RFC 3986第3节拆解的URI五段原始组件
+type c14nURI struct {
+	scheme    string
+	hasScheme bool
+	authority string
+	hasAuth   bool
+	path      string
+	query     string
+	hasQuery  bool
+	fragment  string
+	hasFrag   bool
 }
 
 // c14nNode 表示用于XML-DSig C14N规范化的轻量文档树节点
@@ -2084,44 +2112,102 @@ func cloneNSMap(src map[string]string) map[string]string {
 	return dst
 }
 
-// findC14NDirectChildByLocal 在指定父节点的直接子元素中查找首个指定本地名节点并返回父级继承命名空间映射
+// cloneC14NContext 复制文档子集祖先继承上下文
+// 入参: src 源祖先上下文
+// 返回: *c14nContext 复制后的祖先上下文
+func cloneC14NContext(src *c14nContext) *c14nContext {
+	if src == nil {
+		return nil
+	}
+	dst := &c14nContext{
+		ns: cloneNSMap(src.ns),
+	}
+	if len(src.xmlAttrs) > 0 {
+		dst.xmlAttrs = append([]c14nAttr(nil), src.xmlAttrs...)
+	}
+	if len(src.xmlBases) > 0 {
+		dst.xmlBases = append([]string(nil), src.xmlBases...)
+	}
+	return dst
+}
+
+// extendC14NContext 将当前祖先元素的命名空间声明与xml:*属性合入继承上下文供后代子集使用
+// 入参: parent 外层祖先继承上下文, node 当前被省略的祖先元素节点
+// 返回: *c14nContext 更新后的祖先继承上下文
+func extendC14NContext(parent *c14nContext, node *c14nNode) *c14nContext {
+	ctx := &c14nContext{}
+	if parent != nil {
+		ctx.ns = cloneNSMap(parent.ns)
+		if len(parent.xmlAttrs) > 0 {
+			ctx.xmlAttrs = append([]c14nAttr(nil), parent.xmlAttrs...)
+		}
+		if len(parent.xmlBases) > 0 {
+			ctx.xmlBases = append([]string(nil), parent.xmlBases...)
+		}
+	} else {
+		ctx.ns = make(map[string]string, len(node.nsDecls)+4)
+	}
+	for _, ns := range node.nsDecls {
+		if ns.prefix == "xml" && ns.uri == xmlNSURI {
+			continue
+		}
+		ctx.ns[ns.prefix] = ns.uri
+	}
+	for _, a := range node.attrs {
+		if a.nsURI != xmlNSURI && a.prefix != "xml" {
+			continue
+		}
+		if a.local == "base" {
+			ctx.xmlBases = append(ctx.xmlBases, a.value)
+			continue
+		}
+		updated := false
+		for i := range ctx.xmlAttrs {
+			if ctx.xmlAttrs[i].local == a.local {
+				ctx.xmlAttrs[i] = a
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			ctx.xmlAttrs = append(ctx.xmlAttrs, a)
+		}
+	}
+	return ctx
+}
+
+// findC14NDirectChildByLocal 在指定父节点的直接子元素中查找首个指定本地名节点并返回父级继承上下文
 // 入参: parent 父节点, local 目标本地名
-// 返回: *c14nNode 命中的直接子元素节点, map[string]string 父级继承命名空间映射
-func findC14NDirectChildByLocal(parent *c14nNode, local string) (*c14nNode, map[string]string) {
+// 返回: *c14nNode 命中的直接子元素节点, *c14nContext 父级继承上下文
+func findC14NDirectChildByLocal(parent *c14nNode, local string) (*c14nNode, *c14nContext) {
 	if parent == nil || parent.isText || parent.isComment {
 		return nil, nil
 	}
-	inherited := make(map[string]string, len(parent.nsDecls))
-	for _, ns := range parent.nsDecls {
-		inherited[ns.prefix] = ns.uri
-	}
+	ctx := extendC14NContext(nil, parent)
 	for _, ch := range parent.children {
 		if ch != nil && !ch.isText && !ch.isComment && ch.local == local {
-			return ch, inherited
+			return ch, ctx
 		}
 	}
 	return nil, nil
 }
 
 // findC14NNodeByID 在C14N树中按Id/ID/id属性查找元素节点并避免进入嵌套Signature子树
-// 入参: node 当前节点, inherited 祖先命名空间映射, id 目标元素ID
-// 返回: *c14nNode 命中的元素节点, map[string]string 祖先继承命名空间映射
-func findC14NNodeByID(node *c14nNode, inherited map[string]string, id string) (*c14nNode, map[string]string) {
+// 入参: node 当前节点, inherited 祖先继承上下文, id 目标元素ID
+// 返回: *c14nNode 命中的元素节点, *c14nContext 祖先继承上下文
+func findC14NNodeByID(node *c14nNode, inherited *c14nContext, id string) (*c14nNode, *c14nContext) {
 	if node == nil || node.isText || node.isComment {
 		return nil, nil
 	}
 	for _, a := range node.attrs {
 		if (a.local == "Id" || a.local == "ID" || a.local == "id") && a.value == id {
-			return node, cloneNSMap(inherited)
+			return node, cloneC14NContext(inherited)
 		}
 	}
 	if inherited != nil && node.local == "Signature" {
 		return nil, nil
 	}
-	cur := cloneNSMap(inherited)
-	for _, ns := range node.nsDecls {
-		cur[ns.prefix] = ns.uri
-	}
+	cur := extendC14NContext(inherited, node)
 	for _, ch := range node.children {
 		if found, ins := findC14NNodeByID(ch, cur, id); found != nil {
 			return found, ins
@@ -2169,27 +2255,281 @@ func cloneC14NNodeSkippingSignature(n, skipSig *c14nNode) *c14nNode {
 	return cp
 }
 
-// xmlDSigC14NAlgorithm 严格校验W3C XML-C14N算法URI并区分Exclusive模式与注释保留标志
+// xmlDSigC14NAlgorithm 严格校验W3C XML-C14N 1.0/1.1与Exclusive C14N算法URI
 // 入参: algURI C14N算法URI
-// 返回: bool 是否Exclusive模式, bool 是否保留XML注释, bool 算法是否受支持
-func xmlDSigC14NAlgorithm(algURI string) (bool, bool, bool) {
+// 返回: c14nSpec 规范化模式配置, bool 算法是否受支持
+func xmlDSigC14NAlgorithm(algURI string) (c14nSpec, bool) {
 	switch strings.TrimSpace(algURI) {
-	case "http://www.w3.org/TR/2001/REC-xml-c14n-20010315",
-		"http://www.w3.org/2006/12/xml-c14n11":
-		return false, false, true
-	case "http://www.w3.org/TR/2001/REC-xml-c14n-20010315#WithComments",
-		"http://www.w3.org/2006/12/xml-c14n11#WithComments":
-		return false, true, true
+	case "http://www.w3.org/TR/2001/REC-xml-c14n-20010315":
+		return c14nSpec{}, true
+	case "http://www.w3.org/TR/2001/REC-xml-c14n-20010315#WithComments":
+		return c14nSpec{withComments: true}, true
+	case "http://www.w3.org/2006/12/xml-c14n11":
+		return c14nSpec{v11: true}, true
+	case "http://www.w3.org/2006/12/xml-c14n11#WithComments":
+		return c14nSpec{v11: true, withComments: true}, true
 	case "http://www.w3.org/2001/10/xml-exc-c14n#":
-		return true, false, true
+		return c14nSpec{exclusive: true}, true
 	case "http://www.w3.org/2001/10/xml-exc-c14n#WithComments":
-		return true, true, true
+		return c14nSpec{exclusive: true, withComments: true}, true
 	default:
-		return false, false, false
+		return c14nSpec{}, false
 	}
 }
 
-// appendC14NAttrEscaped 按W3C XML-C14N 1.0规则转义属性值并追加至缓冲
+// c14nSplitURI 按RFC 3986第3节将URI字符串拆分为五段原始组件且不做字符重编码
+// 入参: raw URI字符串
+// 返回: c14nURI 拆解后的URI组件结构
+func c14nSplitURI(raw string) c14nURI {
+	var u c14nURI
+	s := raw
+	if idx := strings.IndexByte(s, '#'); idx >= 0 {
+		u.hasFrag = true
+		u.fragment = s[idx+1:]
+		s = s[:idx]
+	}
+	if idx := strings.IndexByte(s, '?'); idx >= 0 {
+		u.hasQuery = true
+		u.query = s[idx+1:]
+		s = s[:idx]
+	}
+	if len(s) > 0 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) {
+		for i := 1; i < len(s); i++ {
+			c := s[i]
+			if c == ':' {
+				u.hasScheme = true
+				u.scheme = s[:i]
+				s = s[i+1:]
+				break
+			}
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') {
+				break
+			}
+		}
+	}
+	if strings.HasPrefix(s, "//") {
+		u.hasAuth = true
+		rest := s[2:]
+		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+			u.authority = rest[:slash]
+			u.path = rest[slash:]
+		} else {
+			u.authority = rest
+		}
+		return u
+	}
+	u.path = s
+	return u
+}
+
+// c14nFormatURI 按RFC 3986第5.3节重组URI五段组件为规范字符串
+// 入参: u URI组件结构
+// 返回: string 重组后的URI字符串
+func c14nFormatURI(u c14nURI) string {
+	var sb strings.Builder
+	if u.hasScheme {
+		sb.WriteString(u.scheme)
+		sb.WriteByte(':')
+	}
+	if u.hasAuth {
+		sb.WriteString("//")
+		sb.WriteString(u.authority)
+	}
+	sb.WriteString(u.path)
+	if u.hasQuery {
+		sb.WriteByte('?')
+		sb.WriteString(u.query)
+	}
+	if u.hasFrag {
+		sb.WriteByte('#')
+		sb.WriteString(u.fragment)
+	}
+	return sb.String()
+}
+
+// c14n11RemoveDotSegments 按W3C Canonical XML 1.1第2.4节与附录A规则化简路径点段、折叠重复斜杠并保留相对上级路径
+// 入参: rawPath 原始URI路径
+// 返回: string 规范化后的URI路径
+func c14n11RemoveDotSegments(rawPath string) string {
+	if rawPath == "" {
+		return ""
+	}
+	var collapsed strings.Builder
+	collapsed.Grow(len(rawPath))
+	prevSlash := false
+	for i := 0; i < len(rawPath); i++ {
+		if rawPath[i] == '/' {
+			if !prevSlash {
+				collapsed.WriteByte('/')
+				prevSlash = true
+			}
+			continue
+		}
+		prevSlash = false
+		collapsed.WriteByte(rawPath[i])
+	}
+	p := collapsed.String()
+	abs := strings.HasPrefix(p, "/")
+	if p == ".." || strings.HasSuffix(p, "/..") {
+		p += "/"
+	}
+	trailingSlash := strings.HasSuffix(p, "/") || p == "." || strings.HasSuffix(p, "/.")
+	parts := strings.Split(p, "/")
+	segs := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		switch seg {
+		case "", ".":
+		case "..":
+			if len(segs) > 0 && segs[len(segs)-1] != ".." {
+				segs = segs[:len(segs)-1]
+			} else if !abs {
+				segs = append(segs, "..")
+			}
+		default:
+			segs = append(segs, seg)
+		}
+	}
+	if abs {
+		if len(segs) == 0 {
+			return "/"
+		}
+		res := "/" + strings.Join(segs, "/")
+		if trailingSlash {
+			res += "/"
+		}
+		return res
+	}
+	if len(segs) == 0 {
+		return ""
+	}
+	res := strings.Join(segs, "/")
+	if trailingSlash {
+		res += "/"
+	}
+	return res
+}
+
+// c14n11JoinURI 按W3C Canonical XML 1.1第2.4节修改后的RFC 3986第5.2.2节规则合并基准与相对URI引用
+// 入参: baseStr 祖先基准URI字符串, relStr 子级相对或绝对URI字符串
+// 返回: string 合并并完成点段化简后的URI字符串
+func c14n11JoinURI(baseStr, relStr string) string {
+	b := c14nSplitURI(baseStr)
+	if b.path == ".." || strings.HasSuffix(b.path, "/..") {
+		b.path += "/"
+	}
+	r := c14nSplitURI(relStr)
+	var t c14nURI
+	if r.hasScheme {
+		t = r
+		t.path = c14n11RemoveDotSegments(r.path)
+		return c14nFormatURI(t)
+	}
+	t.scheme = b.scheme
+	t.hasScheme = b.hasScheme
+	if r.hasAuth {
+		t.authority = r.authority
+		t.hasAuth = true
+		t.path = c14n11RemoveDotSegments(r.path)
+		t.query = r.query
+		t.hasQuery = r.hasQuery
+	} else {
+		t.authority = b.authority
+		t.hasAuth = b.hasAuth
+		if r.path == "" {
+			t.path = c14n11RemoveDotSegments(b.path)
+			if r.hasQuery {
+				t.query = r.query
+				t.hasQuery = true
+			} else {
+				t.query = b.query
+				t.hasQuery = b.hasQuery
+			}
+		} else {
+			if strings.HasPrefix(r.path, "/") {
+				t.path = c14n11RemoveDotSegments(r.path)
+			} else {
+				var merged string
+				if b.hasAuth && b.path == "" {
+					merged = "/" + r.path
+				} else if idx := strings.LastIndexByte(b.path, '/'); idx >= 0 {
+					merged = b.path[:idx+1] + r.path
+				} else {
+					merged = r.path
+				}
+				t.path = c14n11RemoveDotSegments(merged)
+			}
+			t.query = r.query
+			t.hasQuery = r.hasQuery
+		}
+	}
+	t.fragment = r.fragment
+	t.hasFrag = r.hasFrag
+	return c14nFormatURI(t)
+}
+
+// applyC14NInheritedXMLAttrs 按W3C C14N 1.0/1.1第2.4节对子集根节点应用祖先xml:*属性继承与xml:base路径合并
+// 入参: attrs 当前节点属性副本切片, inherited 被省略祖先上下文, v11 是否按C14N 1.1规则处理
+// 返回: []c14nAttr 应用祖先xml:*继承与修正后的属性切片
+func applyC14NInheritedXMLAttrs(attrs []c14nAttr, inherited *c14nContext, v11 bool) []c14nAttr {
+	if inherited == nil {
+		return attrs
+	}
+	present := make(map[string]int, len(attrs))
+	for i, a := range attrs {
+		if a.nsURI == xmlNSURI || a.prefix == "xml" {
+			present[a.local] = i
+		}
+	}
+	for _, xa := range inherited.xmlAttrs {
+		if v11 && xa.local == "id" {
+			continue
+		}
+		if _, exists := present[xa.local]; !exists {
+			present[xa.local] = len(attrs)
+			attrs = append(attrs, xa)
+		}
+	}
+	if len(inherited.xmlBases) == 0 {
+		return attrs
+	}
+	baseIdx, hasOwnBase := present["base"]
+	if !v11 {
+		if !hasOwnBase {
+			attrs = append(attrs, c14nAttr{
+				rawName: "xml:base",
+				prefix:  "xml",
+				local:   "base",
+				nsURI:   xmlNSURI,
+				value:   inherited.xmlBases[len(inherited.xmlBases)-1],
+			})
+		}
+		return attrs
+	}
+	merged := c14n11JoinURI(inherited.xmlBases[0], "")
+	for i := 1; i < len(inherited.xmlBases); i++ {
+		merged = c14n11JoinURI(merged, inherited.xmlBases[i])
+	}
+	if hasOwnBase {
+		merged = c14n11JoinURI(merged, attrs[baseIdx].value)
+		if merged == "" {
+			return append(attrs[:baseIdx], attrs[baseIdx+1:]...)
+		}
+		attrs[baseIdx].value = merged
+		return attrs
+	}
+	if merged != "" {
+		attrs = append(attrs, c14nAttr{
+			rawName: "xml:base",
+			prefix:  "xml",
+			local:   "base",
+			nsURI:   xmlNSURI,
+			value:   merged,
+		})
+	}
+	return attrs
+}
+
+// appendC14NAttrEscaped 按W3C XML-C14N规则转义属性值并追加至缓冲
 // 入参: dst 目标字节缓冲, s 属性值字符串
 // 返回: []byte 追加后的字节缓冲
 func appendC14NAttrEscaped(dst []byte, s string) []byte {
@@ -2214,7 +2554,7 @@ func appendC14NAttrEscaped(dst []byte, s string) []byte {
 	return dst
 }
 
-// appendC14NTextEscaped 按W3C XML-C14N 1.0规则转义文本内容并追加至缓冲
+// appendC14NTextEscaped 按W3C XML-C14N规则转义文本内容并追加至缓冲
 // 入参: dst 目标字节缓冲, s 文本内容字符串
 // 返回: []byte 追加后的字节缓冲
 func appendC14NTextEscaped(dst []byte, s string) []byte {
@@ -2235,17 +2575,10 @@ func appendC14NTextEscaped(dst []byte, s string) []byte {
 	return dst
 }
 
-// canonicalizeC14NNode 对目标节点子树执行W3C Inclusive或Exclusive C14N规范化序列化（不含注释）
-// 入参: root 目标子树根节点, inherited 祖先继承命名空间映射, exclusive 是否启用Exclusive C14N, inclusivePrefixes Exclusive模式强制保留的前缀列表
+// canonicalizeC14NNode 对目标节点子树执行W3C C14N 1.0/1.1或Exclusive C14N规范化序列化
+// 入参: root 目标子树根节点, inherited 祖先继承上下文, spec 规范化模式配置, inclusivePrefixes Exclusive模式强制保留的前缀列表
 // 返回: []byte 规范化后的UTF-8 XML字节切片
-func canonicalizeC14NNode(root *c14nNode, inherited map[string]string, exclusive bool, inclusivePrefixes []string) []byte {
-	return canonicalizeC14NNodeWithOptions(root, inherited, exclusive, false, inclusivePrefixes)
-}
-
-// canonicalizeC14NNodeWithOptions 对目标节点子树执行W3C Inclusive或Exclusive C14N规范化序列化并控制注释保留
-// 入参: root 目标子树根节点, inherited 祖先继承命名空间映射, exclusive 是否启用Exclusive C14N, withComments 是否保留XML注释, inclusivePrefixes Exclusive模式强制保留的前缀列表
-// 返回: []byte 规范化后的UTF-8 XML字节切片
-func canonicalizeC14NNodeWithOptions(root *c14nNode, inherited map[string]string, exclusive, withComments bool, inclusivePrefixes []string) []byte {
+func canonicalizeC14NNode(root *c14nNode, inherited *c14nContext, spec c14nSpec, inclusivePrefixes []string) []byte {
 	if root == nil {
 		return nil
 	}
@@ -2257,6 +2590,10 @@ func canonicalizeC14NNodeWithOptions(root *c14nNode, inherited map[string]string
 			incSet[p] = true
 		}
 	}
+	var inheritedNS map[string]string
+	if inherited != nil {
+		inheritedNS = inherited.ns
+	}
 	buf := make([]byte, 0, 1024)
 	var walk func(n *c14nNode, inScope map[string]string, rendered map[string]string, isSubRoot bool)
 	walk = func(n *c14nNode, inScope map[string]string, rendered map[string]string, isSubRoot bool) {
@@ -2265,7 +2602,7 @@ func canonicalizeC14NNodeWithOptions(root *c14nNode, inherited map[string]string
 			return
 		}
 		if n.isComment {
-			if withComments {
+			if spec.withComments {
 				buf = append(buf, "<!--"...)
 				buf = append(buf, n.text...)
 				buf = append(buf, "-->"...)
@@ -2274,11 +2611,14 @@ func canonicalizeC14NNodeWithOptions(root *c14nNode, inherited map[string]string
 		}
 		curScope := cloneNSMap(inScope)
 		for _, d := range n.nsDecls {
+			if d.prefix == "xml" && d.uri == xmlNSURI {
+				continue
+			}
 			curScope[d.prefix] = d.uri
 		}
 		curRendered := cloneNSMap(rendered)
 		var toEmit []c14nNS
-		if exclusive {
+		if spec.exclusive {
 			vis := make(map[string]bool)
 			vis[n.prefix] = true
 			for _, a := range n.attrs {
@@ -2292,6 +2632,9 @@ func canonicalizeC14NNodeWithOptions(root *c14nNode, inherited map[string]string
 				}
 			}
 			for p := range vis {
+				if p == "xml" {
+					continue
+				}
 				uri := curScope[p]
 				prev, hasPrev := curRendered[p]
 				if p == "" {
@@ -2312,30 +2655,26 @@ func canonicalizeC14NNodeWithOptions(root *c14nNode, inherited map[string]string
 		} else {
 			if isSubRoot {
 				for p, uri := range curScope {
-					if p == "" {
-						if uri != "" {
-							toEmit = append(toEmit, c14nNS{prefix: "", uri: uri})
-							curRendered[""] = uri
-						}
-					} else if uri != "" {
+					if p == "xml" && uri == xmlNSURI {
+						continue
+					}
+					if uri != "" {
 						toEmit = append(toEmit, c14nNS{prefix: p, uri: uri})
 						curRendered[p] = uri
 					}
 				}
 			} else {
 				for _, d := range n.nsDecls {
+					if d.prefix == "xml" && d.uri == xmlNSURI {
+						continue
+					}
 					prev, hasPrev := curRendered[d.prefix]
-					if d.prefix == "" {
-						if d.uri == "" {
-							if hasPrev && prev != "" {
-								toEmit = append(toEmit, c14nNS{prefix: "", uri: ""})
-								curRendered[""] = ""
-							}
-						} else if !hasPrev || prev != d.uri {
-							toEmit = append(toEmit, c14nNS{prefix: "", uri: d.uri})
-							curRendered[""] = d.uri
+					if d.uri == "" {
+						if (d.prefix == "" || spec.v11) && hasPrev && prev != "" {
+							toEmit = append(toEmit, c14nNS{prefix: d.prefix, uri: ""})
+							curRendered[d.prefix] = ""
 						}
-					} else if d.uri != "" && (!hasPrev || prev != d.uri) {
+					} else if !hasPrev || prev != d.uri {
 						toEmit = append(toEmit, c14nNS{prefix: d.prefix, uri: d.uri})
 						curRendered[d.prefix] = d.uri
 					}
@@ -2353,6 +2692,9 @@ func canonicalizeC14NNodeWithOptions(root *c14nNode, inherited map[string]string
 		})
 		attrs := make([]c14nAttr, len(n.attrs))
 		copy(attrs, n.attrs)
+		if isSubRoot && !spec.exclusive && inherited != nil {
+			attrs = applyC14NInheritedXMLAttrs(attrs, inherited, spec.v11)
+		}
 		sort.Slice(attrs, func(i, j int) bool {
 			if attrs[i].nsURI != attrs[j].nsURI {
 				return attrs[i].nsURI < attrs[j].nsURI
@@ -2387,22 +2729,22 @@ func canonicalizeC14NNodeWithOptions(root *c14nNode, inherited map[string]string
 		buf = append(buf, n.rawName...)
 		buf = append(buf, '>')
 	}
-	walk(root, inherited, map[string]string{}, true)
+	walk(root, inheritedNS, map[string]string{}, true)
 	return buf
 }
 
-// canonicalizeC14NBytes 对完整XML文档执行Inclusive或Exclusive C14N规范化
-// 入参: data XML原始字节切片, exclusive 是否启用Exclusive C14N, inclusivePrefixes Exclusive模式强制保留的前缀列表
+// canonicalizeC14NBytes 对完整XML文档执行W3C C14N 1.0/1.1或Exclusive C14N规范化
+// 入参: data XML原始字节切片, spec 规范化模式配置, inclusivePrefixes Exclusive模式强制保留的前缀列表
 // 返回: []byte 规范化后的XML字节切片, error 解析错误
-func canonicalizeC14NBytes(data []byte, exclusive bool, inclusivePrefixes []string) ([]byte, error) {
+func canonicalizeC14NBytes(data []byte, spec c14nSpec, inclusivePrefixes []string) ([]byte, error) {
 	root, err := parseC14NTree(data)
 	if err != nil {
 		return nil, err
 	}
-	return canonicalizeC14NNode(root, nil, exclusive, inclusivePrefixes), nil
+	return canonicalizeC14NNode(root, nil, spec, inclusivePrefixes), nil
 }
 
-// applyOPCRelationshipTransform 按ECMA-376 Part 2 §13.2.4.24对关系部件执行过滤、补齐TargetMode与排序C14N
+// applyOPCRelationshipTransform 按ECMA-376 Part 2第13.2.4.24节对关系部件执行过滤、补齐TargetMode与排序C14N
 // 入参: relsData 原始.rels字节切片, sourceIDs 待保留关系ID集合, sourceTypes 待保留关系类型集合
 // 返回: []byte 规范化后的关系XML字节切片
 func applyOPCRelationshipTransform(relsData []byte, sourceIDs, sourceTypes map[string]bool) []byte {
@@ -3691,7 +4033,7 @@ func (p *opcPackage) verifyDigitalSignaturePart(partPath string) DigitalSignatur
 		info.Error = "missing valid X.509 certificate"
 		return info
 	}
-	siExclusive, siWithComments, c14nOK := xmlDSigC14NAlgorithm(c14nAlg)
+	siSpec, c14nOK := xmlDSigC14NAlgorithm(c14nAlg)
 	if !c14nOK {
 		info.Error = fmt.Sprintf("unsupported canonicalization algorithm %q", c14nAlg)
 		return info
@@ -3701,12 +4043,12 @@ func (p *opcPackage) verifyDigitalSignaturePart(partPath string) DigitalSignatur
 		info.Error = fmt.Sprintf("invalid SignatureValue base64: %v", err)
 		return info
 	}
-	siNode, siInherited := findC14NDirectChildByLocal(rootNode, "SignedInfo")
+	siNode, siCtx := findC14NDirectChildByLocal(rootNode, "SignedInfo")
 	if siNode == nil {
 		info.Error = "missing SignedInfo element"
 		return info
 	}
-	siC14N := canonicalizeC14NNodeWithOptions(siNode, siInherited, siExclusive, siWithComments, c14nIncPrefixes)
+	siC14N := canonicalizeC14NNode(siNode, siCtx, siSpec, c14nIncPrefixes)
 	sigErr := verifyXMLDSigSignatureBytes(leafCert, sigAlg, siC14N, sigBytes)
 	if sigErr != nil && len(certs) > 1 {
 		for _, cand := range certs {
@@ -3749,7 +4091,7 @@ func (p *opcPackage) verifyDigitalSignaturePart(partPath string) DigitalSignatur
 			return fmt.Errorf("invalid digest value for %q", ref.uri)
 		}
 		var curNode *c14nNode
-		var curInherited map[string]string
+		var curCtx *c14nContext
 		var payload []byte
 		var skipSigTarget *c14nNode
 		uri := strings.TrimSpace(ref.uri)
@@ -3759,12 +4101,12 @@ func (p *opcPackage) verifyDigitalSignaturePart(partPath string) DigitalSignatur
 			skipSigTarget = rootNode
 		case strings.HasPrefix(uri, "#"):
 			targetID := strings.TrimPrefix(uri, "#")
-			targetNode, targetInherited := findC14NNodeByID(rootNode, nil, targetID)
+			targetNode, targetCtx := findC14NNodeByID(rootNode, nil, targetID)
 			if targetNode == nil {
 				return fmt.Errorf("missing referenced xml object %q", ref.uri)
 			}
 			curNode = targetNode
-			curInherited = targetInherited
+			curCtx = targetCtx
 			skipSigTarget = rootNode
 		default:
 			pp := extractOPCSignedPartPath(uri)
@@ -3781,9 +4123,9 @@ func (p *opcPackage) verifyDigitalSignaturePart(partPath string) DigitalSignatur
 			alg := strings.TrimSpace(tr.algorithm)
 			if strings.EqualFold(alg, opcRelTransformURI) {
 				if curNode != nil {
-					payload = canonicalizeC14NNodeWithOptions(curNode, curInherited, false, false, nil)
+					payload = canonicalizeC14NNode(curNode, curCtx, c14nSpec{}, nil)
 					curNode = nil
-					curInherited = nil
+					curCtx = nil
 				}
 				payload = applyOPCRelationshipTransform(payload, tr.sourceIDs, tr.sourceTypes)
 				continue
@@ -3795,33 +4137,33 @@ func (p *opcPackage) verifyDigitalSignaturePart(partPath string) DigitalSignatur
 						return fmt.Errorf("parse enveloped signature xml %q: %v", ref.uri, perr)
 					}
 					curNode = parsed
-					curInherited = nil
+					curCtx = nil
 				}
 				curNode = cloneC14NNodeSkippingSignature(curNode, skipSigTarget)
 				if curNode == nil {
 					payload = nil
-					curInherited = nil
+					curCtx = nil
 				}
 				continue
 			}
-			if exc, wc, cOK := xmlDSigC14NAlgorithm(alg); cOK {
+			if trSpec, cOK := xmlDSigC14NAlgorithm(alg); cOK {
 				if curNode == nil {
 					parsed, perr := parseC14NTree(payload)
 					if perr != nil {
 						return fmt.Errorf("canonicalize part %q: %v", ref.uri, perr)
 					}
 					curNode = parsed
-					curInherited = nil
+					curCtx = nil
 				}
-				payload = canonicalizeC14NNodeWithOptions(curNode, curInherited, exc, wc, tr.inclusivePrefixes)
+				payload = canonicalizeC14NNode(curNode, curCtx, trSpec, tr.inclusivePrefixes)
 				curNode = nil
-				curInherited = nil
+				curCtx = nil
 				continue
 			}
 			return fmt.Errorf("unsupported transform algorithm %q", tr.algorithm)
 		}
 		if curNode != nil {
-			payload = canonicalizeC14NNodeWithOptions(curNode, curInherited, false, false, nil)
+			payload = canonicalizeC14NNode(curNode, curCtx, c14nSpec{}, nil)
 		}
 		h := hashNew()
 		h.Write(payload)

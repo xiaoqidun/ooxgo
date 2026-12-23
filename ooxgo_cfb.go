@@ -309,7 +309,7 @@ func cfbUpperUTF16Unit(u uint16) uint16 {
 	return u
 }
 
-// cfbCompareName 按MS-CFB §2.6.4规则比较目录名（先比UTF-16长度，再逐码元1对1大写折叠比较）
+// cfbCompareName 按MS-CFB第2.6.4节规则比较目录名（先比UTF-16长度，再逐码元1对1大写折叠比较）
 // 入参: a 首个目录名, b 对比目录名
 // 返回: int 比较结果（-1小于，0相等，1大于）
 func cfbCompareName(a, b string) int {

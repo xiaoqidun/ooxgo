@@ -1176,7 +1176,7 @@ func decryptStandardOOXML(ctx context.Context, encInfo []byte, pkgRA io.ReaderAt
 	}, plainSize, info, nil
 }
 
-// decryptRC4CryptoAPIOOXML 解析MS-OFFCRYPTO §2.3.5 RC4 CryptoAPI(algID=0x6801)并构造512B分块随机解密读取器
+// decryptRC4CryptoAPIOOXML 解析MS-OFFCRYPTO第2.3.5节RC4 CryptoAPI(algID=0x6801)并构造512B分块随机解密读取器
 // 入参: ctx 取消Context, encInfo EncryptionInfo流字节切片, pkgRA EncryptedPackage随机读取器, pkgSize 密文包字节长度, password 解密口令字节切片
 // 返回: io.ReaderAt 明文随机解密读取器, int64 明文总字节数, *EncryptionInfo 加密元数据, error 解密或取消错误
 func decryptRC4CryptoAPIOOXML(ctx context.Context, encInfo []byte, pkgRA io.ReaderAt, pkgSize int64, password []byte) (io.ReaderAt, int64, *EncryptionInfo, error) {
@@ -1264,7 +1264,7 @@ func decryptRC4CryptoAPIOOXML(ctx context.Context, encInfo []byte, pkgRA io.Read
 	}, plainSize, info, nil
 }
 
-// decryptBinaryRC4OOXML 解析MS-OFFCRYPTO §2.3.6 Office Binary Document RC4(v1.1)并构造1024B分块随机解密读取器
+// decryptBinaryRC4OOXML 解析MS-OFFCRYPTO第2.3.6节Office Binary Document RC4(v1.1)并构造1024B分块随机解密读取器
 // 入参: encInfo EncryptionInfo流字节切片, pkgRA EncryptedPackage随机读取器, pkgSize 密文包字节长度, password 解密口令字节切片
 // 返回: io.ReaderAt 明文随机解密读取器, int64 明文总字节数, *EncryptionInfo 加密元数据, error 解密错误
 func decryptBinaryRC4OOXML(encInfo []byte, pkgRA io.ReaderAt, pkgSize int64, password []byte) (io.ReaderAt, int64, *EncryptionInfo, error) {
@@ -1379,7 +1379,7 @@ func verifyProtectionPassword(password []byte, ph ProtectionHash) bool {
 	return false
 }
 
-// legacyXORPasswordHash 按MS-OFFCRYPTO §2.3.7.1计算经典16位Excel/Word XOR口令哈希（截断至15字符）
+// legacyXORPasswordHash 按MS-OFFCRYPTO第2.3.7.1节计算经典16位Excel/Word XOR口令哈希（截断至15字符）
 // 入参: password 口令字节切片
 // 返回: uint16 经典16位XOR哈希值
 func legacyXORPasswordHash(password []byte) uint16 {
@@ -1499,7 +1499,7 @@ func parseAgileHash(hashName string) (string, func() hash.Hash, int, error) {
 	}
 }
 
-// rc4CryptoAPIDeriveBaseContext 携带Context按MS-OFFCRYPTO §2.3.5.2执行SHA-1加盐与50000轮迭代生成基础摘要
+// rc4CryptoAPIDeriveBaseContext 携带Context按MS-OFFCRYPTO第2.3.5.2节执行SHA-1加盐与50000轮迭代生成基础摘要
 // 入参: ctx 取消Context, salt 16字节随机盐, pwUTF16 UTF-16LE口令字节切片
 // 返回: []byte 迭代后的基础摘要字节切片, error 取消错误
 func rc4CryptoAPIDeriveBaseContext(ctx context.Context, salt, pwUTF16 []byte) ([]byte, error) {
@@ -1529,7 +1529,7 @@ func rc4CryptoAPIDeriveBaseContext(ctx context.Context, salt, pwUTF16 []byte) ([
 	return digest, nil
 }
 
-// rc4CryptoAPIDeriveKey 按MS-OFFCRYPTO §2.3.5.2派生指定512B块号的RC4密钥（含40位补零至16字节规则）
+// rc4CryptoAPIDeriveKey 按MS-OFFCRYPTO第2.3.5.2节派生指定512B块号的RC4密钥（含40位补零至16字节规则）
 // 入参: hFinal 基础迭代摘要, blockIdx 512字节分块编号, keyBits 密钥位宽
 // 返回: []byte 派生出的RC4块密钥
 func rc4CryptoAPIDeriveKey(hFinal []byte, blockIdx uint32, keyBits int) []byte {
@@ -1551,7 +1551,7 @@ func rc4CryptoAPIDeriveKey(hFinal []byte, blockIdx uint32, keyBits int) []byte {
 	return out
 }
 
-// binaryRC4DeriveBase 按MS-OFFCRYPTO §2.3.6.2从UTF-16LE口令与16B盐值派生5字节基础密钥
+// binaryRC4DeriveBase 按MS-OFFCRYPTO第2.3.6.2节从UTF-16LE口令与16B盐值派生5字节基础密钥
 // 入参: salt 16字节随机盐, pwUTF16 UTF-16LE口令字节切片
 // 返回: []byte 5字节基础密钥
 func binaryRC4DeriveBase(salt, pwUTF16 []byte) []byte {
@@ -1574,7 +1574,7 @@ func binaryRC4DeriveBase(salt, pwUTF16 []byte) []byte {
 	return out
 }
 
-// binaryRC4DeriveKey 按MS-OFFCRYPTO §2.3.6.2派生指定1024B块号的16字节RC4密钥
+// binaryRC4DeriveKey 按MS-OFFCRYPTO第2.3.6.2节派生指定1024B块号的16字节RC4密钥
 // 入参: keyBase 5字节基础密钥, blockIdx 1024字节分块编号
 // 返回: []byte 16字节RC4块密钥
 func binaryRC4DeriveKey(keyBase []byte, blockIdx uint32) []byte {
@@ -1806,7 +1806,7 @@ func newAgileCipherBlock(alg string, key []byte, keyBits int) (cipher.Block, err
 	}
 }
 
-// agileSpinHash 按MS-OFFCRYPTO §2.3.4.11执行口令加盐及spinCount轮迭代哈希并每4096轮响应Context取消
+// agileSpinHash 按MS-OFFCRYPTO第2.3.4.11节执行口令加盐及spinCount轮迭代哈希并每4096轮响应Context取消
 // 入参: ctx 取消Context, hashNew 哈希构造器, salt 随机盐字节切片, pwUTF16 UTF-16LE口令字节切片, spinCount 迭代轮数
 // 返回: []byte 最终迭代摘要字节切片, error 取消错误
 func agileSpinHash(ctx context.Context, hashNew func() hash.Hash, salt, pwUTF16 []byte, spinCount int64) ([]byte, error) {
@@ -1836,7 +1836,7 @@ func agileSpinHash(ctx context.Context, hashNew func() hash.Hash, salt, pwUTF16 
 	return digest, nil
 }
 
-// agileDeriveKey 按§2.3.4.11将迭代摘要与blockKey混合并填充0x36或截断至目标密钥长度
+// agileDeriveKey 按MS-OFFCRYPTO第2.3.4.11节将迭代摘要与blockKey混合并填充0x36或截断至目标密钥长度
 // 入参: hashNew 哈希构造器, hSpin 迭代口令摘要, blockKey 派生块密钥, keyLen 目标密钥字节长度
 // 返回: []byte 派生后的对称密钥
 func agileDeriveKey(hashNew func() hash.Hash, hSpin, blockKey []byte, keyLen int) []byte {
@@ -1848,7 +1848,7 @@ func agileDeriveKey(hashNew func() hash.Hash, hSpin, blockKey []byte, keyLen int
 	return padOrTruncate(raw, keyLen, 0x36)
 }
 
-// agileDeriveIV 按§2.3.4.12派生段或完整性校验初始化向量
+// agileDeriveIV 按MS-OFFCRYPTO第2.3.4.12节派生段或完整性校验初始化向量
 // 入参: hashNew 哈希构造器, salt 盐值字节切片, blockKey 段编号或块密钥字节切片, blockSize 分组字节大小
 // 返回: []byte 派生后的初始化向量
 func agileDeriveIV(hashNew func() hash.Hash, salt, blockKey []byte, blockSize int) []byte {
@@ -1859,7 +1859,7 @@ func agileDeriveIV(hashNew func() hash.Hash, salt, blockKey []byte, blockSize in
 	return padOrTruncate(raw, blockSize, 0x36)
 }
 
-// standardDeriveKeyContext 携带Context按MS-OFFCRYPTO §2.3.4.7执行Standard Encryption密钥派生
+// standardDeriveKeyContext 携带Context按MS-OFFCRYPTO第2.3.4.7节执行Standard Encryption密钥派生
 // 入参: ctx 取消Context, salt 16字节随机盐, pwUTF16 UTF-16LE口令字节切片, keyLen 目标密钥字节长度
 // 返回: []byte 派生后的AES密钥, error 取消错误
 func standardDeriveKeyContext(ctx context.Context, salt, pwUTF16 []byte, keyLen int) ([]byte, error) {

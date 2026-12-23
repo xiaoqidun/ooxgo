@@ -119,7 +119,7 @@ func Parse(data []byte, faceIndex int) (*Face, error) {
 	return nil, fmt.Errorf("unsupported font program format")
 }
 
-// DeobfuscateODTTF 按ECMA-376 Part 2 §14.2.1将ODTTF字体前32字节与16字节GUID逆序异或去混淆
+// DeobfuscateODTTF 按ECMA-376 Part 2第14.2.1节将ODTTF字体前32字节与16字节GUID逆序异或去混淆
 // 入参: data 混淆后的ODTTF原始字节切片, guid 混淆密钥GUID字符串
 // 返回: []byte 去混淆后的字体字节切片, error 长度或GUID格式错误
 func DeobfuscateODTTF(data []byte, guid string) ([]byte, error) {

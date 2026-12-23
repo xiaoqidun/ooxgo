@@ -12,7 +12,7 @@
 - 字体特性：OpenType（GDEF、GSUB、GPOS）、Variable Fonts（fvar、avar、HVAR、gvar）
 - 彩色字体：OpenType（COLR v0/v1、CPAL、CBDT/CBLC、sbix、SVG）
 - 加密标准：MS-OFFCRYPTO（Agile、Standard 加解密；RC4 解密、X.509 证书解密）
-- 数字签名：XML-DSig 验证（C14N 1.0、Exclusive C14N、OPC Relationship Transform）
+- 数字签名：XML-DSig 验证（C14N 1.0/1.1、Exclusive C14N、OPC Relationship Transform）
 
 # 授权协议
 本项目使用 [Apache License 2.0](https://github.com/xiaoqidun/ooxgo/blob/main/LICENSE) 授权协议

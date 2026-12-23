@@ -855,7 +855,7 @@ func xlsxAppendProtectionHashAttrs(buf []byte, ph ProtectionHash, algAttr, hashA
 	return buf
 }
 
-// xlsxAppendSheetProtectionXML 按ECMA-376§18.3.1.85规范将SheetProtection序列化为标准<sheetProtection/>标签
+// xlsxAppendSheetProtectionXML 按ECMA-376第18.3.1.85节规范将SheetProtection序列化为标准<sheetProtection/>标签
 // 入参: buf 目标字节缓冲, prot 工作表保护配置指针
 // 返回: []byte 追加保护标签后的字节切片
 func xlsxAppendSheetProtectionXML(buf []byte, prot *SheetProtection) []byte {
@@ -1994,7 +1994,7 @@ func xlsxBuildWorkbookXML(sheets []*Sheet, names []string, definedNames []Define
 	return buf
 }
 
-// xlsxBuildTableXML 生成符合ECMA-376§18.5.1.2规范的xl/tables/tableN.xml超级表定义（含表内AutoFilter、完整列定义与SortState）
+// xlsxBuildTableXML 生成符合ECMA-376第18.5.1.2节规范的xl/tables/tableN.xml超级表定义（含表内AutoFilter、完整列定义与SortState）
 // 入参: tbl 超级表定义, id 超级表1基编号
 // 返回: []byte 超级表XML字节切片
 func xlsxBuildTableXML(tbl SheetTable, id int) []byte {
@@ -2139,7 +2139,7 @@ func xlsxBuildTableXML(tbl SheetTable, id int) []byte {
 	return buf
 }
 
-// xlsxBuildCommentsXML 生成符合ECMA-376§18.7规范的xl/commentsN.xml批注部件
+// xlsxBuildCommentsXML 生成符合ECMA-376第18.7节规范的xl/commentsN.xml批注部件
 // 入参: comments 工作表传统批注切片
 // 返回: []byte 批注部件XML字节切片
 func xlsxBuildCommentsXML(comments []SheetComment) []byte {
@@ -2643,7 +2643,7 @@ func xlsxNormalizeExcelFormulaForWrite(formula string) string {
 	return xlsxPrefixFutureFunctions(xlsxPrefixLetLambdaParams(formula))
 }
 
-// xlsxBuildSheetXML 严格按ECMA-376§18.3.1.99子元素顺序生成单个xl/worksheets/sheetN.xml
+// xlsxBuildSheetXML 严格按ECMA-376第18.3.1.99节子元素顺序生成单个xl/worksheets/sheetN.xml
 // 入参: s 工作表对象, sheetIdx 工作表零基索引, activeSheet 默认激活工作表零基索引, ss 共享字符串构建器, sb 样式表构建器, rels 工作表关系与元数据索引集合, date1904 是否启用1904历法, mdw Normal字体最大数字宽度
 // 返回: []byte 工作表XML字节切片
 func xlsxBuildSheetXML(s *Sheet, sheetIdx, activeSheet int, ss *xlsxSSBuilder, sb *xlsxStyleBuilder, rels xlsxSheetRelBuild, date1904 bool, mdw float64) []byte {
@@ -3622,7 +3622,7 @@ func xlsxBuildSheetXML(s *Sheet, sheetIdx, activeSheet int, ss *xlsxSSBuilder, s
 	return buf
 }
 
-// xlsxBuildChartSheetXML 生成符合ECMA-376§18.3.1.12规范的独立图表工作表xl/chartsheets/sheetN.xml
+// xlsxBuildChartSheetXML 生成符合ECMA-376第18.3.1.12节规范的独立图表工作表xl/chartsheets/sheetN.xml
 // 入参: s 图表工作表对象, sheetIdx 工作表零基索引, activeSheet 默认激活工作表零基索引, drawingRID 关联绘图部件关系ID, legacyHFRID 页眉页脚VML关系ID
 // 返回: []byte 图表工作表XML字节切片
 func xlsxBuildChartSheetXML(s *Sheet, sheetIdx, activeSheet int, drawingRID, legacyHFRID string) []byte {
@@ -10675,7 +10675,7 @@ func (b *xlsxStyleBuilder) addStyleWithCheckbox(st *CellStyle, isCheckbox bool) 
 	return idx
 }
 
-// buildXML 严格按ECMA-376§18.8元素顺序生成包含主题色、渐变、图案、对角边框、命名样式、自定义表样式、dxfs与调色板的xl/styles.xml
+// buildXML 严格按ECMA-376第18.8节元素顺序生成包含主题色、渐变、图案、对角边框、命名样式、自定义表样式、dxfs与调色板的xl/styles.xml
 // 返回: []byte styles.xml字节切片
 func (b *xlsxStyleBuilder) buildXML() []byte {
 	type tableStyleElemRef struct {

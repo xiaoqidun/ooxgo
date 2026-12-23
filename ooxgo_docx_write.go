@@ -1141,7 +1141,7 @@ func docxNormalizeODTTFGUID(raw string, seed []byte) (string, [16]byte, bool) {
 	return formatted, key, true
 }
 
-// docxObfuscateODTTF 按ECMA-376 Part 2 §14.2.1将明文SFNT字体前32字节与16字节GUID逆序异或生成标准ODTTF字节
+// docxObfuscateODTTF 按ECMA-376 Part 2第14.2.1节将明文SFNT字体前32字节与16字节GUID逆序异或生成标准ODTTF字节
 // 入参: data 明文SFNT字体字节切片, guid 可选GUID字符串（为空时确定性生成）
 // 返回: []byte 混淆后ODTTF字节切片, string 规范化GUID字符串, bool 是否完成混淆
 func docxObfuscateODTTF(data []byte, guid string) ([]byte, string, bool) {

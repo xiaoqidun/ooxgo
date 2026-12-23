@@ -82,7 +82,7 @@ type mtxByteReader struct {
 	pos  int
 }
 
-// ObfuscateODTTF 按ECMA-376 Part 2 §14.2.1将SFNT字体前32字节与16字节GUID逆序循环异或混淆
+// ObfuscateODTTF 按ECMA-376 Part 2第14.2.1节将SFNT字体前32字节与16字节GUID逆序循环异或混淆
 // 入参: sfnt 原始SFNT字体字节切片, guid 混淆密钥GUID字符串
 // 返回: []byte 混淆后的ODTTF字节切片, error 长度或GUID格式错误
 func ObfuscateODTTF(sfnt []byte, guid string) ([]byte, error) {

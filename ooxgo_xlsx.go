@@ -2647,7 +2647,7 @@ func xlsxParsePrintTitles(formula string) (repRows, repCols string) {
 	return repRows, repCols
 }
 
-// xlsxApplyTint 按ECMA-376§18.8.19规范对颜色亮度施加Excel tint深浅修饰
+// xlsxApplyTint 按ECMA-376第18.8.19节规范对颜色亮度施加Excel tint深浅修饰
 // 入参: c 原始RGBA颜色, tint 明暗修饰系数(-1..1)
 // 返回: gfxgo.Color 施加tint修饰后的颜色
 func xlsxApplyTint(c gfxgo.Color, tint float64) gfxgo.Color {
