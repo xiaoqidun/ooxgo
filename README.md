@@ -15,4 +15,4 @@
 - 数字签名：XML-DSig 验证（C14N 1.0/1.1、Exclusive C14N、OPC Relationship Transform）
 
 # 授权协议
-本项目使用 [Apache License 2.0](https://github.com/xiaoqidun/ooxgo/blob/main/LICENSE) 授权协议
+本项目基于 [Apache License 2.0](https://github.com/xiaoqidun/ooxgo/blob/main/LICENSE) 协议开源，版权与署名声明详见 [NOTICE](https://github.com/xiaoqidun/ooxgo/blob/main/NOTICE) 文件
