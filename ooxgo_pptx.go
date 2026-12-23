@@ -189,15 +189,30 @@ type SlideTextStyle struct {
 
 // SlideAnimation 表示幻灯片中单个对象的结构化动画效果配置
 type SlideAnimation struct {
-	TargetShapeID uint32
-	EffectClass   string
-	PresetID      int
-	PresetSubtype int
-	Trigger       string
-	DurationMs    int
-	DelayMs       int
-	PathData      string
-	RepeatCount   string
+	TargetShapeID  uint32
+	EffectClass    string
+	PresetID       int
+	PresetSubtype  int
+	Subtype        int
+	Direction      string
+	Trigger        string
+	TriggerShapeID uint32
+	BuildLevel     string
+	DurationMs     int
+	DelayMs        int
+	PathData       string
+	RepeatCount    string
+	SoundData      []byte
+	SoundName      string
+	Accel          float64
+	Decel          float64
+	AutoReverse    bool
+	AfterEffect    string
+	DimColor       *gfxgo.Color
+	ByX            float64
+	ByY            float64
+	Angle          float64
+	TargetColor    *gfxgo.Color
 }
 
 // SlideSection 表示演示文稿中的幻灯片分节定义（对应p14:sectionLst）
@@ -290,6 +305,7 @@ type PresentationEmbeddedFont struct {
 	Family string
 	Style  string
 	Data   []byte
+	Subset bool
 }
 
 // SlideLayout 表示母版下的单个幻灯片版式定义、背景画刷、颜色与主题覆盖、页眉页脚、非占位符装饰元素与占位符模板
@@ -3064,9 +3080,19 @@ func pptxScanTimingMedia(sc *xmlScanner) (map[string]pptxMediaTiming, []SlideAni
 		inStCond    bool
 		stCondDepth int
 		inChild     bool
+		inAnimScale bool
+		inAnimClrTo bool
+	}
+	type interSeqFrame struct {
+		depth       int
+		triggerID   uint32
+		inStCond    bool
+		stCondDepth int
 	}
 	var stack []mediaFrame
 	var aStack []animFrame
+	var interStack []interSeqFrame
+	buildBySpid := make(map[uint32]string)
 	mapPresetClass := func(pc string) string {
 		switch strings.ToLower(pc) {
 		case "entr", "entrance":
@@ -3133,23 +3159,54 @@ func pptxScanTimingMedia(sc *xmlScanner) (map[string]pptxMediaTiming, []SlideAni
 					if spid := sc.attrValue("spid"); spid != "" {
 						top.spid = spid
 					}
+				case "sndTgt":
+					if len(aStack) > 0 {
+						if n := sc.attrValue("name"); n != "" && aStack[len(aStack)-1].anim.SoundName == "" {
+							aStack[len(aStack)-1].anim.SoundName = n
+						}
+					}
 				}
 			} else {
-				if loc == "cTn" {
+				if loc == "seq" && sc.kind == xmlStart {
+					interStack = append(interStack, interSeqFrame{depth: depth})
+				} else if loc == "bldP" {
+					if spid := pptxParseShapeID(sc.attrValue("spid")); spid > 0 {
+						if b := sc.attrValue("build"); b != "" {
+							buildBySpid[spid] = b
+						}
+					}
+				} else if loc == "cTn" {
+					if len(interStack) > 0 && sc.attrValue("nodeType") == "interactiveSeq" {
+						interStack[len(interStack)-1].inStCond = true
+						interStack[len(interStack)-1].stCondDepth = depth
+					}
 					if cls := mapPresetClass(sc.attrValue("presetClass")); cls != "" && sc.kind == xmlStart {
 						pid, _ := parseIntBytes(attrOrEmpty(sc, "presetID"))
 						psub, _ := parseIntBytes(attrOrEmpty(sc, "presetSubtype"))
 						dur, _ := parseIntBytes(attrOrEmpty(sc, "dur"))
+						var trigID uint32
+						if len(interStack) > 0 {
+							trigID = interStack[len(interStack)-1].triggerID
+						}
 						af := animFrame{
 							depth: depth,
 							anim: SlideAnimation{
-								EffectClass:   cls,
-								PresetID:      int(pid),
-								PresetSubtype: int(psub),
-								Trigger:       mapTrigger(sc.attrValue("nodeType")),
-								DurationMs:    int(dur),
-								RepeatCount:   sc.attrValue("repeatCount"),
+								EffectClass:    cls,
+								PresetID:       int(pid),
+								PresetSubtype:  int(psub),
+								Subtype:        int(psub),
+								Trigger:        mapTrigger(sc.attrValue("nodeType")),
+								TriggerShapeID: trigID,
+								DurationMs:     int(dur),
+								RepeatCount:    sc.attrValue("repeatCount"),
+								AutoReverse:    parseXMLBoolAttr(sc.attrValue("autoRev")),
 							},
+						}
+						if acc, ok := parseFloatBytes(attrOrEmpty(sc, "accel")); ok && acc > 0 {
+							af.anim.Accel = acc / 100000.0
+						}
+						if dec, ok := parseFloatBytes(attrOrEmpty(sc, "decel")); ok && dec > 0 {
+							af.anim.Decel = dec / 100000.0
 						}
 						aStack = append(aStack, af)
 					} else if len(aStack) > 0 {
@@ -3159,6 +3216,23 @@ func pptxScanTimingMedia(sc *xmlScanner) (map[string]pptxMediaTiming, []SlideAni
 								top.anim.DurationMs = int(dur)
 							}
 						}
+						if top.anim.Accel == 0 {
+							if acc, ok := parseFloatBytes(attrOrEmpty(sc, "accel")); ok && acc > 0 {
+								top.anim.Accel = acc / 100000.0
+							}
+						}
+						if top.anim.Decel == 0 {
+							if dec, ok := parseFloatBytes(attrOrEmpty(sc, "decel")); ok && dec > 0 {
+								top.anim.Decel = dec / 100000.0
+							}
+						}
+						if !top.anim.AutoReverse && parseXMLBoolAttr(sc.attrValue("autoRev")) {
+							top.anim.AutoReverse = true
+						}
+					}
+				} else if len(aStack) == 0 && len(interStack) > 0 && interStack[len(interStack)-1].inStCond && loc == "spTgt" {
+					if spid := pptxParseShapeID(sc.attrValue("spid")); spid > 0 && interStack[len(interStack)-1].triggerID == 0 {
+						interStack[len(interStack)-1].triggerID = spid
 					}
 				} else if len(aStack) > 0 {
 					top := &aStack[len(aStack)-1]
@@ -3187,6 +3261,38 @@ func pptxScanTimingMedia(sc *xmlScanner) (map[string]pptxMediaTiming, []SlideAni
 					case "animMotion":
 						if p := sc.attrValue("path"); p != "" {
 							top.anim.PathData = p
+						}
+					case "animScale":
+						if sc.kind == xmlStart {
+							top.inAnimScale = true
+						}
+					case "by":
+						if top.inAnimScale {
+							if bx, ok := parseFloatBytes(attrOrEmpty(sc, "x")); ok && bx != 0 {
+								top.anim.ByX = bx / 100000.0
+							}
+							if by, ok := parseFloatBytes(attrOrEmpty(sc, "y")); ok && by != 0 {
+								top.anim.ByY = by / 100000.0
+							}
+						}
+					case "animRot":
+						if by, ok := parseFloatBytes(attrOrEmpty(sc, "by")); ok && by != 0 {
+							top.anim.Angle = by / 60000.0
+						}
+					case "to":
+						if sc.kind == xmlStart {
+							top.inAnimClrTo = true
+						}
+					case "srgbClr":
+						if top.inAnimClrTo && top.anim.TargetColor == nil {
+							if c, ok := parseHexRGB(sc.attrValue("val")); ok {
+								cc := c
+								top.anim.TargetColor = &cc
+							}
+						}
+					case "snd", "sndTgt":
+						if n := sc.attrValue("name"); n != "" && top.anim.SoundName == "" {
+							top.anim.SoundName = n
 						}
 					}
 				}
@@ -3220,6 +3326,12 @@ func pptxScanTimingMedia(sc *xmlScanner) (map[string]pptxMediaTiming, []SlideAni
 			}
 			if len(aStack) > 0 {
 				top := &aStack[len(aStack)-1]
+				if sc.isLocal("animScale") {
+					top.inAnimScale = false
+				}
+				if sc.isLocal("to") {
+					top.inAnimClrTo = false
+				}
 				if top.inStCond && depth == top.stCondDepth {
 					top.inStCond = false
 				}
@@ -3231,6 +3343,20 @@ func pptxScanTimingMedia(sc *xmlScanner) (map[string]pptxMediaTiming, []SlideAni
 					}
 				}
 			}
+			if len(interStack) > 0 {
+				itop := &interStack[len(interStack)-1]
+				if itop.inStCond && depth == itop.stCondDepth {
+					itop.inStCond = false
+				}
+				if itop.depth == depth {
+					interStack = interStack[:len(interStack)-1]
+				}
+			}
+		}
+	}
+	for i := range anims {
+		if b, ok := buildBySpid[anims[i].TargetShapeID]; ok && anims[i].BuildLevel == "" {
+			anims[i].BuildLevel = b
 		}
 	}
 	var rawXML []byte
@@ -3248,6 +3374,13 @@ func pptxAnimationsSignature(anims []SlideAnimation) string {
 		return ""
 	}
 	var sb strings.Builder
+	writeClr := func(c *gfxgo.Color) {
+		if c == nil {
+			sb.WriteByte('-')
+			return
+		}
+		sb.WriteString(formatHexRGB(*c))
+	}
 	for _, a := range anims {
 		sb.WriteString(strconv.FormatUint(uint64(a.TargetShapeID), 10))
 		sb.WriteByte('|')
@@ -3257,7 +3390,15 @@ func pptxAnimationsSignature(anims []SlideAnimation) string {
 		sb.WriteByte('|')
 		sb.WriteString(strconv.Itoa(a.PresetSubtype))
 		sb.WriteByte('|')
+		sb.WriteString(strconv.Itoa(a.Subtype))
+		sb.WriteByte('|')
+		sb.WriteString(a.Direction)
+		sb.WriteByte('|')
 		sb.WriteString(a.Trigger)
+		sb.WriteByte('|')
+		sb.WriteString(strconv.FormatUint(uint64(a.TriggerShapeID), 10))
+		sb.WriteByte('|')
+		sb.WriteString(a.BuildLevel)
 		sb.WriteByte('|')
 		sb.WriteString(strconv.Itoa(a.DurationMs))
 		sb.WriteByte('|')
@@ -3266,6 +3407,35 @@ func pptxAnimationsSignature(anims []SlideAnimation) string {
 		sb.WriteString(a.PathData)
 		sb.WriteByte('|')
 		sb.WriteString(a.RepeatCount)
+		sb.WriteByte('|')
+		sb.WriteString(a.SoundName)
+		sb.WriteByte('|')
+		if len(a.SoundData) > 0 {
+			sum := sha256.Sum256(a.SoundData)
+			sb.WriteString(fmt.Sprintf("%x", sum[:8]))
+		}
+		sb.WriteByte('|')
+		sb.WriteString(strconv.FormatFloat(a.Accel, 'f', 4, 64))
+		sb.WriteByte('|')
+		sb.WriteString(strconv.FormatFloat(a.Decel, 'f', 4, 64))
+		sb.WriteByte('|')
+		if a.AutoReverse {
+			sb.WriteByte('1')
+		} else {
+			sb.WriteByte('0')
+		}
+		sb.WriteByte('|')
+		sb.WriteString(a.AfterEffect)
+		sb.WriteByte('|')
+		writeClr(a.DimColor)
+		sb.WriteByte('|')
+		sb.WriteString(strconv.FormatFloat(a.ByX, 'f', 4, 64))
+		sb.WriteByte('|')
+		sb.WriteString(strconv.FormatFloat(a.ByY, 'f', 4, 64))
+		sb.WriteByte('|')
+		sb.WriteString(strconv.FormatFloat(a.Angle, 'f', 4, 64))
+		sb.WriteByte('|')
+		writeClr(a.TargetColor)
 		sb.WriteByte(';')
 	}
 	return sb.String()
@@ -10075,6 +10245,7 @@ func pptxRenderTextBoxVerticalEA(scene *PageScene, fonts *fontCatalog, innerX, i
 			if hasVert3D {
 				if el.Kind == SceneElementPath && el.Path != nil && !el.Path.Path.Empty() {
 					back3D, front3D := dmlBuild3DExtrusionElements(el.Path.Path, el.Path.Fill, opts.bodyShape3D, opts.bodyScene3D, shapeMat, opts.theme, opts.clrMap, nil)
+					el.Path.Path = dmlProject3DFrontPath(el.Path.Path, opts.bodyScene3D, el.Path.Path.Bounds())
 					scene.Elements = append(scene.Elements, back3D...)
 					prefixSceneElementMatrix(&el, shapeMat)
 					scene.Elements = append(scene.Elements, el)
@@ -10090,8 +10261,21 @@ func pptxRenderTextBoxVerticalEA(scene *PageScene, fonts *fontCatalog, innerX, i
 						}
 						back3D, front3D := dmlBuild3DExtrusionElements(tr.glyphPath, fill, opts.bodyShape3D, opts.bodyScene3D, shapeMat, opts.theme, opts.clrMap, nil)
 						scene.Elements = append(scene.Elements, back3D...)
-						prefixSceneElementMatrix(&el, shapeMat)
-						scene.Elements = append(scene.Elements, el)
+						if dmlScene3DHasProj(opts.bodyScene3D) {
+							projPath := dmlProject3DFrontPath(tr.glyphPath, opts.bodyScene3D, tr.glyphPath.Bounds())
+							scene.AddPath(&ScenePath{
+								Path:     projPath,
+								Fill:     fill,
+								FillRule: gfxgo.FillNonZero,
+								Stroke:   cloneSceneStrokePtr(el.Text.Stroke),
+								Matrix:   shapeMat,
+								Opacity:  1,
+								Effects:  cloneSceneEffectsPtr(el.Text.Effects),
+							})
+						} else {
+							prefixSceneElementMatrix(&el, shapeMat)
+							scene.Elements = append(scene.Elements, el)
+						}
 						scene.Elements = append(scene.Elements, front3D...)
 						continue
 					}
@@ -10261,12 +10445,14 @@ func pptxRenderWarpedTextBox(scene *PageScene, fonts *fontCatalog, lines []pptxV
 				wp := dmlWarpPathWithBoxes(it.tr.glyphPath, srcBox, dstBox, opts.textWarp, opts.textWarpAdj)
 				if !wp.Empty() {
 					var back3D, front3D []SceneElement
+					drawWP := wp
 					if dmlHas3D(opts.bodyShape3D) {
 						back3D, front3D = dmlBuild3DExtrusionElements(wp, fill, opts.bodyShape3D, opts.bodyScene3D, warpMat, opts.theme, opts.clrMap, nil)
+						drawWP = dmlProject3DFrontPath(wp, opts.bodyScene3D, wp.Bounds())
 					}
 					scene.Elements = append(scene.Elements, back3D...)
 					scene.AddPath(&ScenePath{
-						Path:     wp,
+						Path:     drawWP,
 						Fill:     fill,
 						FillRule: gfxgo.FillNonZero,
 						Stroke:   cloneSceneStrokePtr(st.Stroke),
@@ -10750,8 +10936,21 @@ func pptxRenderTextBoxWithPreLayout(scene *PageScene, fonts *fontCatalog, boxW, 
 					}
 					back3D, front3D := dmlBuild3DExtrusionElements(gp, fill, opts.bodyShape3D, opts.bodyScene3D, effShapeMat, opts.theme, opts.clrMap, nil)
 					scene.Elements = append(scene.Elements, back3D...)
-					el.Text.Matrix = effShapeMat
-					scene.Elements = append(scene.Elements, el)
+					if dmlScene3DHasProj(opts.bodyScene3D) {
+						projPath := dmlProject3DFrontPath(gp, opts.bodyScene3D, gp.Bounds())
+						scene.AddPath(&ScenePath{
+							Path:     projPath,
+							Fill:     fill,
+							FillRule: gfxgo.FillNonZero,
+							Stroke:   cloneSceneStrokePtr(el.Text.Stroke),
+							Matrix:   effShapeMat,
+							Opacity:  1,
+							Effects:  cloneSceneEffectsPtr(el.Text.Effects),
+						})
+					} else {
+						el.Text.Matrix = effShapeMat
+						scene.Elements = append(scene.Elements, el)
+					}
 					scene.Elements = append(scene.Elements, front3D...)
 					continue
 				}
@@ -11741,6 +11940,12 @@ func pptxCloneChartPtr(c *Chart) *Chart {
 			if len(s.Categories) > 0 {
 				cs.Categories = append([]string(nil), s.Categories...)
 			}
+			if len(s.CategoryLevels) > 0 {
+				cs.CategoryLevels = make([][]string, len(s.CategoryLevels))
+				for li, lv := range s.CategoryLevels {
+					cs.CategoryLevels[li] = append([]string(nil), lv...)
+				}
+			}
 			if len(s.Values) > 0 {
 				cs.Values = append([]float64(nil), s.Values...)
 			}
@@ -11753,6 +11958,34 @@ func pptxCloneChartPtr(c *Chart) *Chart {
 			cs.Fill = cloneScenePaintPtr(s.Fill)
 			cs.Stroke = cloneSceneStrokePtr(s.Stroke)
 			cs.DataLabels = pptxCloneChartDataLabels(s.DataLabels)
+			if s.Trendline != nil {
+				t := *s.Trendline
+				t.Stroke = cloneSceneStrokePtr(t.Stroke)
+				cs.Trendline = &t
+			}
+			if len(s.Trendlines) > 0 {
+				cs.Trendlines = make([]ChartTrendline, len(s.Trendlines))
+				for ti, tr := range s.Trendlines {
+					tr.Stroke = cloneSceneStrokePtr(tr.Stroke)
+					cs.Trendlines[ti] = tr
+				}
+			}
+			if s.ErrorBars != nil {
+				e := *s.ErrorBars
+				e.Plus = append([]float64(nil), e.Plus...)
+				e.Minus = append([]float64(nil), e.Minus...)
+				e.Stroke = cloneSceneStrokePtr(e.Stroke)
+				cs.ErrorBars = &e
+			}
+			if len(s.ErrorBarsList) > 0 {
+				cs.ErrorBarsList = make([]ChartErrorBars, len(s.ErrorBarsList))
+				for ei, eb := range s.ErrorBarsList {
+					eb.Plus = append([]float64(nil), eb.Plus...)
+					eb.Minus = append([]float64(nil), eb.Minus...)
+					eb.Stroke = cloneSceneStrokePtr(eb.Stroke)
+					cs.ErrorBarsList[ei] = eb
+				}
+			}
 			cp.Series[i] = cs
 		}
 	}
@@ -12233,7 +12466,19 @@ func pptxCloneAnimations(src []SlideAnimation) []SlideAnimation {
 		return nil
 	}
 	dst := make([]SlideAnimation, len(src))
-	copy(dst, src)
+	for i, a := range src {
+		cp := a
+		cp.SoundData = bytes.Clone(a.SoundData)
+		if a.DimColor != nil {
+			c := *a.DimColor
+			cp.DimColor = &c
+		}
+		if a.TargetColor != nil {
+			c := *a.TargetColor
+			cp.TargetColor = &c
+		}
+		dst[i] = cp
+	}
 	return dst
 }
 
@@ -13311,6 +13556,36 @@ func pptxSlideFingerprint(s *Slide) [32]byte {
 				wStr(ser.ErrorBars.PlusFormula)
 				wStr(ser.ErrorBars.MinusFormula)
 				wStroke(ser.ErrorBars.Stroke)
+			}
+			wInt(len(ser.Trendlines))
+			for _, tr := range ser.Trendlines {
+				wStr(tr.Type)
+				wInt(tr.Order)
+				wInt(tr.Period)
+				wFloat(tr.Forward)
+				wFloat(tr.Backward)
+				wBool(tr.DispEq)
+				wBool(tr.DispRSqr)
+				wStroke(tr.Stroke)
+			}
+			wInt(len(ser.ErrorBarsList))
+			for _, eb := range ser.ErrorBarsList {
+				wStr(eb.Dir)
+				wStr(eb.BarType)
+				wStr(eb.ValType)
+				wFloat(eb.Val)
+				wBool(eb.NoEndCap)
+				wInt(len(eb.Plus))
+				for _, v := range eb.Plus {
+					wFloat(v)
+				}
+				wInt(len(eb.Minus))
+				for _, v := range eb.Minus {
+					wFloat(v)
+				}
+				wStr(eb.PlusFormula)
+				wStr(eb.MinusFormula)
+				wStroke(eb.Stroke)
 			}
 			wInt(len(ser.DataPoints))
 			for _, dp := range ser.DataPoints {
@@ -14664,6 +14939,8 @@ func pptxRenderDirectElement(scene *PageScene, fonts *fontCatalog, el SlideEleme
 					baseFill = *el.Fill
 				}
 				var back3D, front3D []SceneElement
+				use3DFrontProj := dmlHas3D(sp.Shape3D) && dmlScene3DHasProj(sp.Scene3D)
+				mergedBounds := mergedPath.Bounds()
 				if dmlHas3D(sp.Shape3D) {
 					back3D, front3D = dmlBuild3DExtrusionElements(mergedPath, baseFill, sp.Shape3D, sp.Scene3D, mat, th, clrMap, nil)
 				}
@@ -14711,6 +14988,9 @@ func pptxRenderDirectElement(scene *PageScene, fonts *fontCatalog, el SlideEleme
 						if headTrim > 0 || tailTrim > 0 {
 							drawPath = trimOpenPathEnds(drawPath, headTrim, tailTrim)
 						}
+					}
+					if use3DFrontProj {
+						drawPath = dmlProject3DFrontPath(drawPath, sp.Scene3D, mergedBounds)
 					}
 					var partEff *SceneEffects
 					if el.Effects != nil && len(parts) == 1 && idx == 0 && !hasHead && !hasTail {

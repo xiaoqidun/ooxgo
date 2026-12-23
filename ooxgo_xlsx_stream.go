@@ -239,6 +239,7 @@ type WorkbookStreamWriter struct {
 	checkboxStyleCache     map[int]int
 	hasDynamicArray        bool
 	richItems              []xlsxRichImageWriteItem
+	richItemIdx            map[string]int
 	wpsItems               []xlsxWPSCellImageWriteItem
 	wpsHashByID            map[string][32]byte
 	wpsAnonByHash          map[[32]byte]string
@@ -246,7 +247,7 @@ type WorkbookStreamWriter struct {
 	allPersons             []WorkbookCommentPerson
 	personIDByAuthor       map[string]string
 	personSeenID           map[string]bool
-	nextMediaID            int
+	mediaPool              *xlsxMediaPool
 	nextDrawingID          int
 	nextCommentID          int
 	nextThreadedCommentID  int
@@ -592,12 +593,13 @@ func NewWorkbookStreamWriter(w io.Writer, opts ...WriteOption) (*WorkbookStreamW
 		dateTimeStyleID:       -1,
 		dateCustomStyleCache:  make(map[int64]int),
 		checkboxStyleCache:    make(map[int]int),
+		richItemIdx:           make(map[string]int),
 		wpsHashByID:           make(map[string][32]byte),
 		wpsAnonByHash:         make(map[[32]byte]string),
 		wpsPairID:             make(map[string]string),
 		personIDByAuthor:      make(map[string]string),
 		personSeenID:          make(map[string]bool),
-		nextMediaID:           1,
+		mediaPool:             xlsxNewMediaPool(nil),
 		nextDrawingID:         1,
 		nextCommentID:         1,
 		nextThreadedCommentID: 1,
@@ -610,16 +612,16 @@ func NewWorkbookStreamWriter(w io.Writer, opts ...WriteOption) (*WorkbookStreamW
 }
 
 // NewWorkbookStreamWriterFromReader 以已有打开的XLSX模板Reader为底本创建流式写出器，原样流式保留封面、公式表、图表、宏、样式与主题，仅对通过ReplaceSheet/NewSheet指定的目标工作表执行常数内存流式写出
-// 入参: r 已打开的模板XLSX读取器（须在Close前保持打开）, w 目标输出流, opts 写出配置选项
+// 入参: w 目标输出流, src 已打开的模板XLSX读取器（须在Close前保持打开）, opts 写出配置选项
 // 返回: *WorkbookStreamWriter 模板流式写出器, error 参数、格式或初始化错误
-func NewWorkbookStreamWriterFromReader(r *Reader, w io.Writer, opts ...WriteOption) (*WorkbookStreamWriter, error) {
-	if r == nil || w == nil {
-		return nil, fmt.Errorf("%w: reader or writer", ErrNilArgument)
+func NewWorkbookStreamWriterFromReader(w io.Writer, src *Reader, opts ...WriteOption) (*WorkbookStreamWriter, error) {
+	if w == nil || src == nil {
+		return nil, fmt.Errorf("%w: writer or reader", ErrNilArgument)
 	}
-	if r.isClosed() {
+	if src.isClosed() {
 		return nil, os.ErrClosed
 	}
-	xp, ok := r.provider.(*xlsxProvider)
+	xp, ok := src.provider.(*xlsxProvider)
 	if !ok || xp == nil || xp.pkg == nil {
 		return nil, ErrUnsupportedFormat
 	}
@@ -651,6 +653,7 @@ func NewWorkbookStreamWriterFromReader(r *Reader, w io.Writer, opts ...WriteOpti
 	sw.tplNextSheetID = 1
 	sw.tplNextWBRID = 1
 	sw.tplOrigRichImgStruct = -1
+	sw.mediaPool = xlsxNewMediaPool(xp.pkg)
 	if origStyles, serr := xp.pkg.readPart("xl/styles.xml"); serr == nil && len(origStyles) > 0 {
 		sw.tplOrigStylesXML = origStyles
 		sw.tplStyles = xp.loadStyles()
@@ -846,14 +849,6 @@ func NewWorkbookStreamWriterFromReader(r *Reader, w io.Writer, opts ...WriteOpti
 		}
 		if n := extractNum(p, "xl/charts/style", ".xml"); n >= sw.nextChartStyleID {
 			sw.nextChartStyleID = n + 1
-		}
-		if strings.HasPrefix(strings.ToLower(p), "xl/media/image") {
-			rest := p[len("xl/media/image"):]
-			if dot := strings.IndexByte(rest, '.'); dot > 0 {
-				if n, nerr := strconv.Atoi(rest[:dot]); nerr == nil && n >= sw.nextMediaID {
-					sw.nextMediaID = n + 1
-				}
-			}
 		}
 	}
 	for i, sm := range xp.sheets {
@@ -3343,38 +3338,44 @@ func (w *WorkbookStreamWriter) registerCellImage(ci *CellImage) (int, string, xl
 		if !needWrite {
 			return 0, imgID, xlsxStreamPendingCellImage{}
 		}
-		mID := w.nextMediaID
-		w.nextMediaID++
-		ext, mime := normalizeImageExtAndCT(ci.Data, ci.Format)
-		mPath := fmt.Sprintf("xl/media/image%d.%s", mID, ext)
-		pending := xlsxStreamPendingCellImage{
+		mPath, relXL, _, ext, mime, isNew := w.mediaPool.alloc(ci.Data, ci.Format)
+		var pending xlsxStreamPendingCellImage
+		if isNew {
+			pending = xlsxStreamPendingCellImage{
+				path: mPath,
+				ext:  ext,
+				mime: mime,
+				data: append([]byte(nil), ci.Data...),
+			}
+		}
+		w.wpsItems = append(w.wpsItems, xlsxWPSCellImageWriteItem{
+			id:          imgID,
+			mediaTarget: relXL,
+			alt:         ci.Alt,
+		})
+		return 0, imgID, pending
+	}
+	mPath, _, relSub, ext, mime, isNew := w.mediaPool.alloc(ci.Data, ci.Format)
+	var pending xlsxStreamPendingCellImage
+	if isNew {
+		pending = xlsxStreamPendingCellImage{
 			path: mPath,
 			ext:  ext,
 			mime: mime,
 			data: append([]byte(nil), ci.Data...),
 		}
-		w.wpsItems = append(w.wpsItems, xlsxWPSCellImageWriteItem{
-			id:          imgID,
-			mediaTarget: fmt.Sprintf("media/image%d.%s", mID, ext),
-			alt:         ci.Alt,
-		})
-		return 0, imgID, pending
 	}
-	mID := w.nextMediaID
-	w.nextMediaID++
-	ext, mime := normalizeImageExtAndCT(ci.Data, ci.Format)
-	mPath := fmt.Sprintf("xl/media/image%d.%s", mID, ext)
-	pending := xlsxStreamPendingCellImage{
-		path: mPath,
-		ext:  ext,
-		mime: mime,
-		data: append([]byte(nil), ci.Data...),
+	richKey := relSub + "\x00" + ci.Alt
+	if vm, ok := w.richItemIdx[richKey]; ok {
+		return vm, "", pending
 	}
 	w.richItems = append(w.richItems, xlsxRichImageWriteItem{
-		mediaTarget: fmt.Sprintf("../media/image%d.%s", mID, ext),
+		mediaTarget: relSub,
 		alt:         ci.Alt,
 	})
-	return w.tplOrigVMCount + len(w.richItems), "", pending
+	vm := w.tplOrigVMCount + len(w.richItems)
+	w.richItemIdx[richKey] = vm
+	return vm, "", pending
 }
 
 // SetDate1904 设置流式工作簿是否启用1904日期历法
@@ -5748,45 +5749,46 @@ func (s *SheetStreamWriter) Flush() error {
 		imgRIDs := make([]xlsxDrawImageRIDs, len(images))
 		dRelSeq := 1
 		for i, img := range images {
-			ext, mime := detectMediaExtAndMIME(img.Data, img.Format)
+			ext, _ := normalizeImageExtAndCT(img.Data, img.Format)
 			if ext == "svg" {
-				fbID := s.wb.nextMediaID
-				s.wb.nextMediaID++
-				fbPath := fmt.Sprintf("xl/media/image%d.png", fbID)
-				s.wb.opc.SetDefaultContentType("png", mediaMIMETypeByExt("png"))
-				if err := s.wb.opc.AddPart(fbPath, "", xlsxFallbackPNG); err != nil {
-					return s.fail(err)
+				fbPath, _, fbRel, fbExt, fbMime, fbNew := s.wb.mediaPool.alloc(xlsxFallbackPNG, "png")
+				if fbNew {
+					s.wb.opc.SetDefaultContentType(fbExt, fbMime)
+					if err := s.wb.opc.AddPart(fbPath, "", xlsxFallbackPNG); err != nil {
+						return s.fail(err)
+					}
 				}
 				mainRID := "rId" + strconv.Itoa(dRelSeq)
 				dRelSeq++
-				s.wb.opc.AddPartRel(drawPath, mainRID, relTypeImage, fmt.Sprintf("../media/image%d.png", fbID), "")
-				svgID := s.wb.nextMediaID
-				s.wb.nextMediaID++
-				svgPath := fmt.Sprintf("xl/media/image%d.svg", svgID)
-				s.wb.opc.SetDefaultContentType("svg", mime)
-				if err := s.wb.opc.AddPart(svgPath, "", img.Data); err != nil {
-					return s.fail(err)
+				s.wb.opc.AddPartRel(drawPath, mainRID, relTypeImage, fbRel, "")
+				svgPath, _, svgRel, svgExt, svgMime, svgNew := s.wb.mediaPool.alloc(img.Data, "svg")
+				if svgNew {
+					s.wb.opc.SetDefaultContentType(svgExt, svgMime)
+					if err := s.wb.opc.AddPart(svgPath, "", img.Data); err != nil {
+						return s.fail(err)
+					}
 				}
 				svgRID := "rId" + strconv.Itoa(dRelSeq)
 				dRelSeq++
-				s.wb.opc.AddPartRel(drawPath, svgRID, relTypeImage, fmt.Sprintf("../media/image%d.svg", svgID), "")
+				s.wb.opc.AddPartRel(drawPath, svgRID, relTypeImage, svgRel, "")
 				imgRIDs[i] = xlsxDrawImageRIDs{mainRID: mainRID, svgRID: svgRID}
 			} else {
-				mID := s.wb.nextMediaID
-				s.wb.nextMediaID++
-				mPath := fmt.Sprintf("xl/media/image%d.%s", mID, ext)
-				s.wb.opc.SetDefaultContentType(ext, mime)
-				if err := s.wb.opc.AddPart(mPath, "", img.Data); err != nil {
-					return s.fail(err)
+				mPath, _, relSub, mExt, mMime, isNew := s.wb.mediaPool.alloc(img.Data, img.Format)
+				if isNew {
+					s.wb.opc.SetDefaultContentType(mExt, mMime)
+					if err := s.wb.opc.AddPart(mPath, "", img.Data); err != nil {
+						return s.fail(err)
+					}
 				}
 				mRID := "rId" + strconv.Itoa(dRelSeq)
 				dRelSeq++
-				s.wb.opc.AddPartRel(drawPath, mRID, relTypeImage, fmt.Sprintf("../media/image%d.%s", mID, ext), "")
+				s.wb.opc.AddPartRel(drawPath, mRID, relTypeImage, relSub, "")
 				imgRIDs[i] = xlsxDrawImageRIDs{mainRID: mRID}
 			}
 		}
 		chartRIDs := make([]string, len(charts))
 		chartIsEx := make([]bool, len(charts))
+		chartFallbackRIDs := make([]string, len(charts))
 		for i, sc := range charts {
 			ct, relType, prefix, isEx := chartPartMeta(sc.Chart)
 			chartIsEx[i] = isEx
@@ -5826,21 +5828,34 @@ func (s *SheetStreamWriter) Flush() error {
 			dRelSeq++
 			chartRIDs[i] = cRID
 			s.wb.opc.AddPartRel(drawPath, cRID, relType, fmt.Sprintf("../charts/%s%d.xml", prefix, seq), "")
+			if isEx {
+				if fbChart := chartBuildExFallbackChart(sc.Chart); fbChart != nil {
+					fbSeq := s.wb.nextChartID
+					s.wb.nextChartID++
+					fbPart := fmt.Sprintf("xl/charts/chart%d.xml", fbSeq)
+					if err := s.wb.opc.AddPart(fbPart, chartContentType, buildChartSpaceXML(fbChart)); err != nil {
+						return s.fail(err)
+					}
+					fbRID := "rId" + strconv.Itoa(dRelSeq)
+					dRelSeq++
+					chartFallbackRIDs[i] = fbRID
+					s.wb.opc.AddPartRel(drawPath, fbRID, relTypeChart, fmt.Sprintf("../charts/chart%d.xml", fbSeq), "")
+				}
+			}
 		}
-		if err := s.wb.opc.AddPart(drawPath, xlsxCTDrawing, xlsxBuildDrawingXML(images, imgRIDs, shapes, charts, chartRIDs, chartIsEx, nil)); err != nil {
+		if err := s.wb.opc.AddPart(drawPath, xlsxCTDrawing, xlsxBuildDrawingXML(images, imgRIDs, shapes, charts, chartRIDs, chartIsEx, chartFallbackRIDs, nil, nil)); err != nil {
 			return s.fail(err)
 		}
 	}
 	if len(bgImage) > 0 {
-		mID := s.wb.nextMediaID
-		s.wb.nextMediaID++
-		ext, mime := normalizeImageExtAndCT(bgImage, bgFormat)
-		s.wb.opc.SetDefaultContentType(ext, mime)
-		mPath := fmt.Sprintf("xl/media/image%d.%s", mID, ext)
-		if err := s.wb.opc.AddPart(mPath, "", bgImage); err != nil {
-			return s.fail(err)
+		mPath, _, relSub, ext, mime, isNew := s.wb.mediaPool.alloc(bgImage, bgFormat)
+		if isNew {
+			s.wb.opc.SetDefaultContentType(ext, mime)
+			if err := s.wb.opc.AddPart(mPath, "", bgImage); err != nil {
+				return s.fail(err)
+			}
 		}
-		s.wb.opc.AddPartRel(s.sheetPart, bgPicRID, relTypeImage, fmt.Sprintf("../media/image%d.%s", mID, ext), "")
+		s.wb.opc.AddPartRel(s.sheetPart, bgPicRID, relTypeImage, relSub, "")
 	}
 	if len(hfImages) > 0 {
 		hfVMLID := s.wb.nextVMLID
@@ -5855,17 +5870,16 @@ func (s *SheetStreamWriter) Flush() error {
 		hfRIDs := make(map[string]string, len(hfKeys))
 		for idxK, k := range hfKeys {
 			img := hfImages[k]
-			mID := s.wb.nextMediaID
-			s.wb.nextMediaID++
-			ext, mime := normalizeImageExtAndCT(img.Data, img.Format)
-			s.wb.opc.SetDefaultContentType(ext, mime)
-			mPath := fmt.Sprintf("xl/media/image%d.%s", mID, ext)
-			if err := s.wb.opc.AddPart(mPath, "", img.Data); err != nil {
-				return s.fail(err)
+			mPath, _, relSub, ext, mime, isNew := s.wb.mediaPool.alloc(img.Data, img.Format)
+			if isNew {
+				s.wb.opc.SetDefaultContentType(ext, mime)
+				if err := s.wb.opc.AddPart(mPath, "", img.Data); err != nil {
+					return s.fail(err)
+				}
 			}
 			rid := "rId" + strconv.Itoa(idxK+1)
 			hfRIDs[k] = rid
-			s.wb.opc.AddPartRel(hfVMLPath, rid, relTypeImage, fmt.Sprintf("../media/image%d.%s", mID, ext), "")
+			s.wb.opc.AddPartRel(hfVMLPath, rid, relTypeImage, relSub, "")
 		}
 		if err := s.wb.opc.AddPart(hfVMLPath, "", xlsxBuildHeaderFooterVML(hfImages, hfRIDs)); err != nil {
 			return s.fail(err)

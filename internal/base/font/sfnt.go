@@ -433,6 +433,7 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 	info := extractFaceInfo(tables, index)
 	shaping := parseSFNTShaping(tables, numGlyphs)
 	colorTbl := parseSFNTColor(tables, numGlyphs, unitsPerEm, ascent, descent)
+	variation := parseSFNTVariation(tables, numGlyphs)
 	if cffData := tables["CFF "]; len(cffData) >= 4 {
 		prog, err := parseCFFProgram(cffData)
 		if err != nil {
@@ -468,6 +469,7 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 			cff:            prog,
 			shaping:        shaping,
 			color:          colorTbl,
+			variation:      variation,
 		}, nil
 	}
 	glyf := tables["glyf"]
@@ -496,6 +498,7 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 				sfnt:           sf,
 				shaping:        shaping,
 				color:          colorTbl,
+				variation:      variation,
 			}, nil
 		}
 		return nil, fmt.Errorf("SFNT font lacks glyf/loca or CFF table")
@@ -534,6 +537,7 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 		sfnt:           sf,
 		shaping:        shaping,
 		color:          colorTbl,
+		variation:      variation,
 	}, nil
 }
 
@@ -1025,18 +1029,25 @@ func (s *sfntFace) advance(gid uint16) (float64, bool) {
 // 入参: gid 字形编号, mat 2x3字体归一化矩阵
 // 返回: gfxgo.Path 归一化矢量轮廓路径, error 解码错误
 func (s *sfntFace) outline(gid uint16, mat [6]float64) (gfxgo.Path, error) {
+	return s.outlineWithVariation(gid, mat, nil, nil)
+}
+
+// outlineWithVariation 解码TrueType字形轮廓并在提供可变字体坐标时应用gvar增量插值
+// 入参: gid 字形编号, mat 2x3字体归一化矩阵, v 可变字体表聚合结构, coords 当前归一化轴坐标
+// 返回: gfxgo.Path 归一化矢量轮廓路径, error 解码错误
+func (s *sfntFace) outlineWithVariation(gid uint16, mat [6]float64, v *sfntVariation, coords []float64) (gfxgo.Path, error) {
 	var pb gfxgo.PathBuilder
 	var budget ttBudget
-	if err := s.appendGlyph(&pb, gid, [6]float64{1, 0, 0, 1, 0, 0}, mat, 0, &budget); err != nil {
+	if err := s.appendGlyph(&pb, gid, [6]float64{1, 0, 0, 1, 0, 0}, mat, 0, &budget, v, coords); err != nil {
 		return gfxgo.Path{}, err
 	}
 	return pb.Build(), nil
 }
 
-// appendGlyph 递归展开简单或复合TrueType字形到PathBuilder
-// 入参: pb 目标路径构建器, gid 字形编号, compMat 组件累积仿射矩阵, fontMat 字体归一化矩阵, depth 当前递归深度, budget 递归与点数预算
+// appendGlyph 递归展开简单或复合TrueType字形到PathBuilder（支持gvar轮廓与组件增量插值）
+// 入参: pb 目标路径构建器, gid 字形编号, compMat 组件累积仿射矩阵, fontMat 字体归一化矩阵, depth 当前递归深度, budget 递归与点数预算, v 可变字体表, coords 当前归一化轴坐标
 // 返回: error 解码或超限错误
-func (s *sfntFace) appendGlyph(pb *gfxgo.PathBuilder, gid uint16, compMat, fontMat [6]float64, depth int, budget *ttBudget) error {
+func (s *sfntFace) appendGlyph(pb *gfxgo.PathBuilder, gid uint16, compMat, fontMat [6]float64, depth int, budget *ttBudget, v *sfntVariation, coords []float64) error {
 	if depth >= ttMaxDepth || budget.hasActive(gid) {
 		return nil
 	}
@@ -1058,20 +1069,31 @@ func (s *sfntFace) appendGlyph(pb *gfxgo.PathBuilder, gid uint16, compMat, fontM
 		if err != nil {
 			return err
 		}
+		if v != nil && v.gvar != nil && len(coords) > 0 {
+			v.gvar.applySimpleDeltas(gid, pts, endPts, coords)
+		}
 		emitTrueTypeContours(pb, pts, endPts, compMat, fontMat)
 		return nil
 	}
 	budget.active[budget.activeLen] = gid
 	budget.activeLen++
 	defer func() { budget.activeLen-- }()
-	return s.decodeCompositeGlyph(pb, raw[10:], compMat, fontMat, depth, budget)
+	return s.decodeCompositeGlyph(pb, gid, raw[10:], compMat, fontMat, depth, budget, v, coords)
 }
 
-// decodeCompositeGlyph 解码TrueType复合字形并递归绘制子组件
-// 入参: pb 目标路径构建器, raw 复合字形组件字节流, parentMat 父组件累积仿射矩阵, fontMat 字体归一化矩阵, depth 当前递归深度, budget 递归与点数预算
+// decodeCompositeGlyph 解码TrueType复合字形并递归绘制子组件（支持gvar组件平移增量）
+// 入参: pb 目标路径构建器, gid 当前复合字形编号, raw 复合字形组件字节流, parentMat 父组件累积仿射矩阵, fontMat 字体归一化矩阵, depth 当前递归深度, budget 递归与点数预算, v 可变字体表, coords 当前归一化轴坐标
 // 返回: error 解码或超限错误
-func (s *sfntFace) decodeCompositeGlyph(pb *gfxgo.PathBuilder, raw []byte, parentMat, fontMat [6]float64, depth int, budget *ttBudget) error {
+func (s *sfntFace) decodeCompositeGlyph(pb *gfxgo.PathBuilder, gid uint16, raw []byte, parentMat, fontMat [6]float64, depth int, budget *ttBudget, v *sfntVariation, coords []float64) error {
+	var compDeltas [][2]float64
+	if v != nil && v.gvar != nil && len(coords) > 0 {
+		compCnt := len(collectCompositeComponentGIDs(s.glyf, s.loca, gid))
+		if d, _, ok := v.gvar.compositeDeltas(gid, compCnt, coords); ok {
+			compDeltas = d
+		}
+	}
 	pos := 0
+	compIdx := 0
 	for {
 		if pos+4 > len(raw) {
 			return nil
@@ -1108,6 +1130,10 @@ func (s *sfntFace) decodeCompositeGlyph(pb *gfxgo.PathBuilder, raw []byte, paren
 		if flags&0x0002 != 0 {
 			m[4] = float64(arg1)
 			m[5] = float64(arg2)
+			if compIdx < len(compDeltas) {
+				m[4] += compDeltas[compIdx][0]
+				m[5] += compDeltas[compIdx][1]
+			}
 		}
 		switch {
 		case flags&0x0008 != 0:
@@ -1140,9 +1166,10 @@ func (s *sfntFace) decodeCompositeGlyph(pb *gfxgo.PathBuilder, raw []byte, paren
 			m[5] = m[1]*tx + m[3]*ty
 		}
 		combined := mulAffine(parentMat, m)
-		if err := s.appendGlyph(pb, subGID, combined, fontMat, depth+1, budget); err != nil {
+		if err := s.appendGlyph(pb, subGID, combined, fontMat, depth+1, budget, v, coords); err != nil {
 			return err
 		}
+		compIdx++
 		if flags&0x0020 == 0 {
 			break
 		}

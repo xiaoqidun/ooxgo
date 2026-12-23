@@ -304,6 +304,67 @@ var xlsxConvertBinPrefixes = map[string]float64{
 	"Pi": 1125899906842624.0, "Ti": 1099511627776.0, "Gi": 1073741824.0, "Mi": 1048576.0, "Ki": 1024.0, "ki": 1024.0,
 }
 
+// xlsxEtaBuiltinFuncs 定义允许作为Eta-reduced Lambda直接传入高阶函数的内置工作表函数名集合
+var xlsxEtaBuiltinFuncs = map[string]bool{
+	"SUM": true, "AVERAGE": true, "AVERAGEA": true, "COUNT": true, "COUNTA": true, "COUNTBLANK": true,
+	"MAX": true, "MAXA": true, "MIN": true, "MINA": true, "PRODUCT": true, "MEDIAN": true,
+	"MODE": true, "MODE.SNGL": true, "STDEV": true, "STDEV.S": true, "STDEV.P": true, "STDEVP": true,
+	"STDEVA": true, "STDEVPA": true, "VAR": true, "VAR.S": true, "VAR.P": true, "VARP": true,
+	"VARA": true, "VARPA": true, "GEOMEAN": true, "HARMEAN": true, "AVEDEV": true, "DEVSQ": true,
+	"SKEW": true, "SKEW.P": true, "KURT": true, "SUMSQ": true,
+	"AND": true, "OR": true, "XOR": true, "NOT": true,
+	"CONCAT": true, "CONCATENATE": true, "ARRAYTOTEXT": true, "VALUETOTEXT": true,
+	"VSTACK": true, "HSTACK": true, "PERCENTOF": true, "EXACT": true,
+	"ABS": true, "SIGN": true, "SQRT": true, "SQRTPI": true, "EXP": true, "LN": true, "LOG": true, "LOG10": true,
+	"SIN": true, "COS": true, "TAN": true, "ASIN": true, "ACOS": true, "ATAN": true, "ATAN2": true,
+	"SINH": true, "COSH": true, "TANH": true, "ASINH": true, "ACOSH": true, "ATANH": true,
+	"DEGREES": true, "RADIANS": true, "COT": true, "CSC": true, "SEC": true, "COTH": true, "CSCH": true, "SECH": true, "ACOT": true, "ACOTH": true,
+	"INT": true, "TRUNC": true, "EVEN": true, "ODD": true, "FACT": true, "FACTDOUBLE": true,
+	"ROUND": true, "ROUNDUP": true, "ROUNDDOWN": true, "MROUND": true, "MOD": true, "POWER": true, "QUOTIENT": true,
+	"GCD": true, "LCM": true, "COMBIN": true, "COMBINA": true, "PERMUT": true,
+	"CEILING": true, "CEILING.MATH": true, "CEILING.PRECISE": true, "ISO.CEILING": true,
+	"FLOOR": true, "FLOOR.MATH": true, "FLOOR.PRECISE": true,
+	"LEN": true, "LENB": true, "TRIM": true, "CLEAN": true, "UPPER": true, "LOWER": true, "PROPER": true,
+	"CODE": true, "UNICODE": true, "CHAR": true, "UNICHAR": true, "VALUE": true, "T": true, "N": true,
+	"ASC": true, "DBCS": true, "JIS": true, "LEFT": true, "RIGHT": true, "REPT": true, "FIND": true, "SEARCH": true,
+	"ISBLANK": true, "ISNUMBER": true, "ISTEXT": true, "ISERROR": true, "ISERR": true, "ISNA": true,
+	"ISLOGICAL": true, "ISODD": true, "ISEVEN": true, "ISNONTEXT": true, "ISREF": true, "TYPE": true, "ERROR.TYPE": true,
+	"YEAR": true, "MONTH": true, "DAY": true, "HOUR": true, "MINUTE": true, "SECOND": true, "WEEKDAY": true,
+	"DATEVALUE": true, "TIMEVALUE": true, "IFERROR": true, "IFNA": true,
+	"BITAND": true, "BITOR": true, "BITXOR": true, "BITLSHIFT": true, "BITRSHIFT": true,
+	"DELTA": true, "GESTEP": true, "ERF": true, "ERF.PRECISE": true, "ERFC": true, "ERFC.PRECISE": true,
+	"GAMMA": true, "GAMMALN": true, "GAMMALN.PRECISE": true, "PHI": true, "GAUSS": true, "FISHER": true, "FISHERINV": true,
+	"ENCODEURL": true, "BAHTTEXT": true, "WEBSERVICE": true, "SINGLE": true,
+}
+
+// StockHistoryRequest 描述Excel STOCKHISTORY外部行情查询函数的只读请求参数
+type StockHistoryRequest struct {
+	Stock      string
+	StartDate  time.Time
+	EndDate    time.Time
+	HasEndDate bool
+	Interval   int
+	Headers    int
+	Properties []int
+}
+
+// FormulaResolver 定义公式引擎外部数据函数(WEBSERVICE/STOCKHISTORY)与扩展函数的纯只读回调Interface
+type FormulaResolver interface {
+	ResolveWebService(ctx context.Context, rawURL string) (string, error)
+	ResolveStockHistory(ctx context.Context, req StockHistoryRequest) ([][]any, error)
+	ResolveFunction(ctx context.Context, name string, args []any) (any, bool, error)
+}
+
+// FormulaResolverFuncs 通过可选函数字段按需实现FormulaResolver Interface
+type FormulaResolverFuncs struct {
+	WebService   func(ctx context.Context, rawURL string) (string, error)
+	StockHistory func(ctx context.Context, req StockHistoryRequest) ([][]any, error)
+	Function     func(ctx context.Context, name string, args []any) (any, bool, error)
+}
+
+// formulaResolverCtxKey 作为在Context中携带FormulaResolver的私有键类型
+type formulaResolverCtxKey struct{}
+
 // xlsxFormulaValKind 表示公式求值结果的运行时类型
 type xlsxFormulaValKind uint8
 
@@ -488,6 +549,9 @@ type xlsxXMLNode struct {
 
 // xlsxFormulaEval 实现带循环引用防护、依赖求值、动态数组溢出、惰性行列索引、共享公式模板、词法作用域与迭代收敛的工作簿级Excel公式求值器
 type xlsxFormulaEval struct {
+	ctx             context.Context
+	abortErr        error
+	resolver        FormulaResolver
 	sheets          []*Sheet
 	sheetIndex      map[string]int
 	definedNames    []DefinedName
@@ -512,6 +576,117 @@ type xlsxFormulaEval struct {
 	tokScratch      []xlsxToken
 	exprChunk       []xlsxExpr
 	argChunk        []*xlsxExpr
+}
+
+// WithFormulaResolver 将纯只读外部数据公式回调FormulaResolver绑定到Context中
+// 入参: ctx 基础Context（nil时自动使用context.Background）, resolver 外部数据公式回调Interface
+// 返回: context.Context 携带FormulaResolver的新Context
+func WithFormulaResolver(ctx context.Context, resolver FormulaResolver) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, formulaResolverCtxKey{}, resolver)
+}
+
+// FormulaResolverFromContext 从Context中提取已绑定的FormulaResolver回调Interface
+// 入参: ctx 目标Context
+// 返回: FormulaResolver 绑定回调，未设置返回nil
+func FormulaResolverFromContext(ctx context.Context) FormulaResolver {
+	if ctx == nil {
+		return nil
+	}
+	r, _ := ctx.Value(formulaResolverCtxKey{}).(FormulaResolver)
+	return r
+}
+
+// xlsxAnyToFormulaValue 将外部只读回调返回的Go标量、时间或一维/二维切片转换为公式运行时值
+// 入参: v 回调返回的任意Go值, date1904 是否启用1904日期历法
+// 返回: xlsxFormulaValue 转换后的公式运行时值
+func xlsxAnyToFormulaValue(v any, date1904 bool) xlsxFormulaValue {
+	switch x := v.(type) {
+	case nil:
+		return xlsxFormulaValue{kind: xlsxValEmpty}
+	case bool:
+		return xlsxFormulaBoolVal(x)
+	case string:
+		if _, isErr := xlsxErrorCodes[x]; isErr {
+			return xlsxFormulaErrVal(x)
+		}
+		return xlsxFormulaStrVal(x)
+	case float64:
+		return xlsxFormulaNumVal(x)
+	case float32:
+		return xlsxFormulaNumVal(float64(x))
+	case int:
+		return xlsxFormulaNumVal(float64(x))
+	case int64:
+		return xlsxFormulaNumVal(float64(x))
+	case int32:
+		return xlsxFormulaNumVal(float64(x))
+	case uint:
+		return xlsxFormulaNumVal(float64(x))
+	case uint64:
+		return xlsxFormulaNumVal(float64(x))
+	case uint32:
+		return xlsxFormulaNumVal(float64(x))
+	case time.Time:
+		return xlsxFormulaNumVal(xlsxTimeToSerial(x, date1904))
+	case []any:
+		if len(x) == 0 {
+			return xlsxFormulaValue{kind: xlsxValEmpty}
+		}
+		items := make([]xlsxFormulaValue, len(x))
+		for i, elem := range x {
+			items[i] = xlsxAnyToFormulaValue(elem, date1904)
+		}
+		return xlsxFormulaValue{kind: xlsxValArray, rows: 1, cols: len(items), items: items}
+	case [][]any:
+		if len(x) == 0 {
+			return xlsxFormulaValue{kind: xlsxValEmpty}
+		}
+		maxCols := 0
+		for _, row := range x {
+			if len(row) > maxCols {
+				maxCols = len(row)
+			}
+		}
+		if maxCols == 0 {
+			return xlsxFormulaValue{kind: xlsxValEmpty}
+		}
+		mat := make([][]xlsxFormulaValue, len(x))
+		for r, row := range x {
+			outRow := make([]xlsxFormulaValue, maxCols)
+			for c := 0; c < maxCols; c++ {
+				if c < len(row) {
+					outRow[c] = xlsxAnyToFormulaValue(row[c], date1904)
+				} else {
+					outRow[c] = xlsxFormulaValue{kind: xlsxValEmpty}
+				}
+			}
+			mat[r] = outRow
+		}
+		return xlsxMatrixToArrayValue(mat)
+	default:
+		return xlsxFormulaStrVal(fmt.Sprint(v))
+	}
+}
+
+// xlsxMakeEtaLambda 为Eta-reduced内置函数名合成等价指定元数的LAMBDA闭包值
+// 入参: fn 规范化大写函数名, arity 闭包参数个数
+// 返回: xlsxFormulaValue 合成的LAMBDA闭包值
+func xlsxMakeEtaLambda(fn string, arity int) xlsxFormulaValue {
+	params := make([]string, arity)
+	callArgs := make([]*xlsxExpr, arity)
+	for i := 0; i < arity; i++ {
+		pName := "__ETA_" + strconv.Itoa(i)
+		params[i] = pName
+		callArgs[i] = &xlsxExpr{kind: xlsxExprName, name: pName}
+	}
+	return xlsxFormulaValue{
+		kind:         xlsxValLambda,
+		lambdaParams: params,
+		lambdaBody:   &xlsxExpr{kind: xlsxExprCall, name: fn, args: callArgs},
+	}
 }
 
 // xlsxFormulaErrVal 构造指定错误码的公式错误值
@@ -1761,6 +1936,8 @@ func xlsxEvalWorkbookContextWithCalc(ctx context.Context, sheets []*Sheet, defin
 		}
 	}
 	ev := xlsxNewFormulaEvalWithLinks(sheets, definedNames, externalLinks, date1904)
+	ev.ctx = ctx
+	ev.resolver = FormulaResolverFromContext(ctx)
 	ev.preferCached = !forceAll
 	maxIter := 1
 	iterDelta := 0.001
@@ -1818,6 +1995,9 @@ func xlsxEvalWorkbookContextWithCalc(ctx context.Context, sheets []*Sheet, defin
 						continue
 					}
 					val := ev.evalCellRaw(si, r, c)
+					if ev.abortErr != nil {
+						return ev.abortErr
+					}
 					if ev.iterMode {
 						scNow := ev.derefScalar(val)
 						key := xlsxCellCoord{sheet: si, row: r, col: c}
@@ -5512,6 +5692,8 @@ func (wb *Workbook) CalcCellValueContext(ctx context.Context, sheetName, ref str
 		return targetCell.Text, nil
 	}
 	ev := xlsxNewFormulaEvalWithLinks(wb.Sheets, wb.DefinedNames, wb.ExternalLinks, wb.Date1904)
+	ev.ctx = ctx
+	ev.resolver = FormulaResolverFromContext(ctx)
 	target := xlsxCellCoord{sheet: si, row: r, col: c}
 	color := make(map[xlsxCellCoord]uint8)
 	cyclic := make(map[xlsxCellCoord]bool)
@@ -5604,6 +5786,9 @@ func (wb *Workbook) CalcCellValueContext(ctx context.Context, sheetName, ref str
 			continue
 		}
 		val := ev.evalCellRaw(u.sheet, u.row, u.col)
+		if ev.abortErr != nil {
+			return "", ev.abortErr
+		}
 		isLegacyCSE := strings.EqualFold(uCell.FormulaType, "array") && uCell.FormulaRef != "" && !uCell.DynamicArray
 		if isLegacyCSE {
 			xlsxApplyLegacyCSEArray(ev, uSh, u.sheet, u.row, u.col, uCell.FormulaRef, val, wb.Date1904)
@@ -5633,6 +5818,20 @@ func (wb *Workbook) CalcCellValueContext(ctx context.Context, sheetName, ref str
 		ev.invalidateVecIndices(u.sheet)
 	}
 	return sh.Cell(r, c).Text, nil
+}
+
+// EvaluateFormulasWithResolver 注入纯只读FormulaResolver回调并重新求值工作簿中全部公式单元格
+// 入参: ctx 取消Context（nil不检查取消）, resolver 外部数据公式回调Interface
+// 返回: error 空工作簿或Context取消错误
+func (wb *Workbook) EvaluateFormulasWithResolver(ctx context.Context, resolver FormulaResolver) error {
+	return wb.EvaluateFormulasContext(WithFormulaResolver(ctx, resolver))
+}
+
+// CalcCellValueWithResolver 注入纯只读FormulaResolver回调并按需重算目标单元格及其上游依赖子树
+// 入参: ctx 取消Context（nil不检查取消）, sheetName 目标工作表名称, ref 目标单元格A1引用, resolver 外部数据公式回调Interface
+// 返回: string 重算后的格式化显示文本, error 参数、取消、未找到或引用非法错误
+func (wb *Workbook) CalcCellValueWithResolver(ctx context.Context, sheetName, ref string, resolver FormulaResolver) (string, error) {
+	return wb.CalcCellValueContext(WithFormulaResolver(ctx, resolver), sheetName, ref)
 }
 
 // literalValue 将字面量AST节点还原为运行时xlsxFormulaValue
@@ -6629,6 +6828,9 @@ func (e *xlsxFormulaEval) evalCellRaw(sheetIdx, row, col int) xlsxFormulaValue {
 	e.refRowDelta, e.refColDelta = prevDR, prevDC
 	e.depth--
 	delete(e.visiting, key)
+	if e.abortErr != nil {
+		return rawVal
+	}
 	if rawVal.kind >= xlsxValRef {
 		e.rawCache[key] = rawVal
 		e.cache[key] = e.derefScalar(rawVal)
@@ -6642,6 +6844,9 @@ func (e *xlsxFormulaEval) evalCellRaw(sheetIdx, row, col int) xlsxFormulaValue {
 // 入参: sheetIdx 工作表0基索引, row 零基行号, col 零基列号
 // 返回: xlsxFormulaValue 单元格标量求值结果
 func (e *xlsxFormulaEval) evalCell(sheetIdx, row, col int) xlsxFormulaValue {
+	if e.abortErr != nil {
+		return xlsxFormulaErrVal(xlsxErrValue)
+	}
 	if sheetIdx < 0 || sheetIdx >= len(e.sheets) || e.sheets[sheetIdx] == nil {
 		return xlsxFormulaErrVal(xlsxErrRef)
 	}
@@ -6662,6 +6867,9 @@ func (e *xlsxFormulaEval) evalCell(sheetIdx, row, col int) xlsxFormulaValue {
 		return cached
 	}
 	raw := e.evalCellRaw(sheetIdx, row, col)
+	if e.abortErr != nil {
+		return raw
+	}
 	sc := e.derefScalar(raw)
 	e.cache[key] = sc
 	return sc
@@ -6703,6 +6911,119 @@ func (e *xlsxFormulaEval) cellToValue(cell Cell) xlsxFormulaValue {
 	default:
 		return xlsxFormulaValue{kind: xlsxValEmpty}
 	}
+}
+
+// evalCtx 返回当前求值器的有效Context
+// 返回: context.Context 非空Context实例
+func (e *xlsxFormulaEval) evalCtx() context.Context {
+	if e != nil && e.ctx != nil {
+		return e.ctx
+	}
+	return context.Background()
+}
+
+// checkAbort 检测回调返回的取消/超时错误或Context取消状态，命中时记录粘滞中止错误并指示短路退出
+// 入参: err 回调返回的错误
+// 返回: bool 是否应中止求值并透传取消或超时错误
+func (e *xlsxFormulaEval) checkAbort(err error) bool {
+	if e == nil {
+		return false
+	}
+	if e.abortErr != nil {
+		return true
+	}
+	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		e.abortErr = err
+		return true
+	}
+	if e.ctx != nil {
+		if cerr := e.ctx.Err(); cerr != nil {
+			e.abortErr = cerr
+			return true
+		}
+	}
+	return false
+}
+
+// derefReduceValue 仅对单单元格引用按需解引用，完整保留动态数组及多单元格区域展开后的数组形态（供REDUCE累加器使用）
+// 入参: v 原始公式值
+// 返回: xlsxFormulaValue 保留数组形态的公式值
+func (e *xlsxFormulaEval) derefReduceValue(v xlsxFormulaValue) xlsxFormulaValue {
+	if v.kind == xlsxValRef {
+		if v.ref.startRow == v.ref.endRow && v.ref.startCol == v.ref.endCol && v.ref.sheetSpan == 0 {
+			return e.evalRangeCell(v.ref, 0, v.ref.startRow, v.ref.startCol)
+		}
+		mat, ec := e.expandToMatrix(v)
+		if ec != "" {
+			return xlsxFormulaErrVal(ec)
+		}
+		if len(mat) == 0 || len(mat[0]) == 0 {
+			return xlsxFormulaValue{kind: xlsxValEmpty}
+		}
+		return xlsxMatrixToArrayValue(mat)
+	}
+	return v
+}
+
+// formulaValueToAny 将运行时公式值转换为面向FormulaResolver回调的纯只读Go值
+// 入参: v 运行时公式值
+// 返回: any 标量或二维切片Go值
+func (e *xlsxFormulaEval) formulaValueToAny(v xlsxFormulaValue) any {
+	if v.kind == xlsxValRef || v.kind == xlsxValArray {
+		if e.isMultiElementValue(v) {
+			mat, ec := e.expandToMatrix(v)
+			if ec != "" {
+				return ec
+			}
+			rows := make([][]any, len(mat))
+			for r := range mat {
+				row := make([]any, len(mat[r]))
+				for c := range mat[r] {
+					row[c] = e.formulaValueToAny(mat[r][c])
+				}
+				rows[r] = row
+			}
+			return rows
+		}
+		v = e.derefScalar(v)
+	}
+	switch v.kind {
+	case xlsxValNum:
+		return v.num
+	case xlsxValStr:
+		return v.str
+	case xlsxValBool:
+		return v.bval
+	case xlsxValErr:
+		return v.str
+	default:
+		return nil
+	}
+}
+
+// resolveLambdaArg 解析高阶函数的Lambda参数，优先匹配词法变量与定义名，否则对合法内置函数标识符合成Eta-reduced闭包
+// 入参: arg Lambda参数AST节点, arity 期望参数元数, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号
+// 返回: xlsxFormulaValue 解析或合成的LAMBDA闭包或错误值
+func (e *xlsxFormulaEval) resolveLambdaArg(arg *xlsxExpr, arity int, sheetIdx, curRow, curCol int) xlsxFormulaValue {
+	if arg == nil {
+		return xlsxFormulaErrVal(xlsxErrValue)
+	}
+	if arg.kind == xlsxExprName {
+		if envVal, ok := e.lookupEnv(arg.name); ok {
+			return envVal
+		}
+		for i := range e.definedNames {
+			if strings.EqualFold(e.definedNames[i].Name, arg.name) {
+				return e.evalDefinedName(arg.name, sheetIdx, curRow, curCol)
+			}
+		}
+		fn := xlsxNormalizeFuncName(arg.name)
+		if xlsxEtaBuiltinFuncs[fn] || (e.resolver != nil && fn != "") {
+			return xlsxMakeEtaLambda(fn, arity)
+		}
+		return xlsxFormulaErrVal(xlsxErrName)
+	}
+	return e.evalExpr(arg, sheetIdx, curRow, curCol)
 }
 
 // derefScalar 将单格引用或单元素数组解引用为标量公式值
@@ -6815,6 +7136,9 @@ func (e *xlsxFormulaEval) lookupEnv(name string) (xlsxFormulaValue, bool) {
 // 入参: node 公式AST节点, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号
 // 返回: xlsxFormulaValue 节点求值结果
 func (e *xlsxFormulaEval) evalExpr(node *xlsxExpr, sheetIdx, curRow, curCol int) xlsxFormulaValue {
+	if e.abortErr != nil {
+		return xlsxFormulaErrVal(xlsxErrValue)
+	}
 	if node == nil {
 		return xlsxFormulaValue{kind: xlsxValEmpty}
 	}
@@ -8463,6 +8787,8 @@ func (e *xlsxFormulaEval) evalFunctionScalar(fn string, args []*xlsxExpr, sheetI
 		return e.fnInfo(fn, args, sheetIdx, curRow, curCol)
 	case "INFO", "PHONETIC", "BAHTTEXT", "ENCODEURL", "FILTERXML":
 		return e.fnInfoExt(fn, args, sheetIdx, curRow, curCol)
+	case "WEBSERVICE", "STOCKHISTORY":
+		return e.fnExternalData(fn, args, sheetIdx, curRow, curCol)
 	case "DATE", "DATEVALUE", "TIMEVALUE", "YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND", "TIME", "TODAY", "NOW", "WEEKDAY", "DATEDIF", "EOMONTH", "EDATE", "DAYS", "NETWORKDAYS", "NETWORKDAYS.INTL", "WORKDAY", "WORKDAY.INTL", "WEEKNUM", "ISOWEEKNUM", "YEARFRAC", "DAYS360":
 		return e.fnDate(fn, args, sheetIdx, curRow, curCol)
 	case "CONVERT", "BITAND", "BITOR", "BITXOR", "BITLSHIFT", "BITRSHIFT", "COMPLEX", "IMREAL", "IMAGINARY", "IMABS", "IMARGUMENT", "IMCONJUGATE", "IMSUM", "IMSUB", "IMPRODUCT", "IMDIV", "IMPOWER", "IMSQRT", "IMEXP", "IMLN", "IMLOG10", "IMLOG2", "IMSIN", "IMCOS", "IMTAN", "IMCSC", "IMSEC", "IMCOT", "IMSINH", "IMCOSH", "ERF", "ERF.PRECISE", "ERFC", "ERFC.PRECISE", "BESSELI", "BESSELJ", "BESSELK", "BESSELY", "DELTA", "GESTEP":
@@ -8490,6 +8816,22 @@ func (e *xlsxFormulaEval) evalFunctionScalar(fn string, args []*xlsxExpr, sheetI
 	case "REGEXTEST", "REGEXEXTRACT", "REGEXREPLACE":
 		return e.fnRegex(fn, args, sheetIdx, curRow, curCol)
 	default:
+		if e.resolver != nil {
+			goArgs := make([]any, len(args))
+			for i, a := range args {
+				goArgs[i] = e.formulaValueToAny(e.evalExpr(a, sheetIdx, curRow, curCol))
+			}
+			res, handled, err := e.resolver.ResolveFunction(e.evalCtx(), fn, goArgs)
+			if e.checkAbort(err) {
+				return xlsxFormulaErrVal(xlsxErrValue)
+			}
+			if handled {
+				if err != nil {
+					return xlsxFormulaErrVal(xlsxErrValue)
+				}
+				return xlsxAnyToFormulaValue(res, e.date1904)
+			}
+		}
 		return xlsxFormulaErrVal(xlsxErrName)
 	}
 }
@@ -14760,7 +15102,7 @@ func (e *xlsxFormulaEval) invokeLambdaValues(fnVal xlsxFormulaValue, frame map[s
 	return res
 }
 
-// fnLambdaHelper 实现Office365高阶函数MAP、REDUCE、SCAN、BYROW、BYCOL与MAKEARRAY
+// fnLambdaHelper 实现Office365高阶函数MAP、REDUCE、SCAN、BYROW、BYCOL与MAKEARRAY（支持Eta-reduced Lambda与REDUCE数组累加）
 // 入参: fn 规范化大写函数名, args 参数AST切片, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号
 // 返回: xlsxFormulaValue 高阶函数求值结果
 func (e *xlsxFormulaEval) fnLambdaHelper(fn string, args []*xlsxExpr, sheetIdx, curRow, curCol int) xlsxFormulaValue {
@@ -14769,7 +15111,7 @@ func (e *xlsxFormulaEval) fnLambdaHelper(fn string, args []*xlsxExpr, sheetIdx, 
 		if len(args) < 2 {
 			return xlsxFormulaErrVal(xlsxErrValue)
 		}
-		lam := e.evalExpr(args[len(args)-1], sheetIdx, curRow, curCol)
+		lam := e.resolveLambdaArg(args[len(args)-1], len(args)-1, sheetIdx, curRow, curCol)
 		if lam.kind == xlsxValErr {
 			return lam
 		}
@@ -14823,12 +15165,18 @@ func (e *xlsxFormulaEval) fnLambdaHelper(fn string, args []*xlsxExpr, sheetIdx, 
 		if len(args) < 3 {
 			return xlsxFormulaErrVal(xlsxErrValue)
 		}
-		acc := e.derefScalar(e.evalExpr(args[0], sheetIdx, curRow, curCol))
+		rawInit := e.evalExpr(args[0], sheetIdx, curRow, curCol)
+		var acc xlsxFormulaValue
+		if fn == "REDUCE" {
+			acc = e.derefReduceValue(rawInit)
+		} else {
+			acc = e.derefScalar(rawInit)
+		}
 		mat, ec := e.expandToMatrix(e.evalExpr(args[1], sheetIdx, curRow, curCol))
 		if ec != "" {
 			return xlsxFormulaErrVal(ec)
 		}
-		lam := e.evalExpr(args[2], sheetIdx, curRow, curCol)
+		lam := e.resolveLambdaArg(args[2], 2, sheetIdx, curRow, curCol)
 		if lam.kind == xlsxValErr {
 			return lam
 		}
@@ -14848,7 +15196,7 @@ func (e *xlsxFormulaEval) fnLambdaHelper(fn string, args []*xlsxExpr, sheetIdx, 
 				for c := range mat[r] {
 					callArgs[0] = acc
 					callArgs[1] = mat[r][c]
-					acc = e.derefScalar(e.invokeLambdaValues(lam, frame, callArgs[:], sheetIdx, curRow, curCol))
+					acc = e.derefReduceValue(e.invokeLambdaValues(lam, frame, callArgs[:], sheetIdx, curRow, curCol))
 				}
 			}
 			return acc
@@ -14873,7 +15221,7 @@ func (e *xlsxFormulaEval) fnLambdaHelper(fn string, args []*xlsxExpr, sheetIdx, 
 		if ec != "" {
 			return xlsxFormulaErrVal(ec)
 		}
-		lam := e.evalExpr(args[1], sheetIdx, curRow, curCol)
+		lam := e.resolveLambdaArg(args[1], 1, sheetIdx, curRow, curCol)
 		if lam.kind == xlsxValErr {
 			return lam
 		}
@@ -14900,7 +15248,7 @@ func (e *xlsxFormulaEval) fnLambdaHelper(fn string, args []*xlsxExpr, sheetIdx, 
 		if ec != "" {
 			return xlsxFormulaErrVal(ec)
 		}
-		lam := e.evalExpr(args[1], sheetIdx, curRow, curCol)
+		lam := e.resolveLambdaArg(args[1], 1, sheetIdx, curRow, curCol)
 		if lam.kind == xlsxValErr {
 			return lam
 		}
@@ -14936,7 +15284,7 @@ func (e *xlsxFormulaEval) fnLambdaHelper(fn string, args []*xlsxExpr, sheetIdx, 
 		if ec2 != "" {
 			return xlsxFormulaErrVal(ec2)
 		}
-		lam := e.evalExpr(args[2], sheetIdx, curRow, curCol)
+		lam := e.resolveLambdaArg(args[2], 2, sheetIdx, curRow, curCol)
 		if lam.kind == xlsxValErr {
 			return lam
 		}
@@ -14957,6 +15305,136 @@ func (e *xlsxFormulaEval) fnLambdaHelper(fn string, args []*xlsxExpr, sheetIdx, 
 			out[r] = row
 		}
 		return xlsxMatrixToArrayValue(out)
+	}
+	return xlsxFormulaErrVal(xlsxErrName)
+}
+
+// fnExternalData 通过纯只读FormulaResolver回调求值WEBSERVICE与STOCKHISTORY外部数据函数（不内置任何网络请求）
+// 入参: fn 规范化大写函数名, args 参数AST切片, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号
+// 返回: xlsxFormulaValue 回调返回结果或标准错误值
+func (e *xlsxFormulaEval) fnExternalData(fn string, args []*xlsxExpr, sheetIdx, curRow, curCol int) xlsxFormulaValue {
+	switch fn {
+	case "WEBSERVICE":
+		if len(args) < 1 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		uv := e.derefScalar(e.evalExpr(args[0], sheetIdx, curRow, curCol))
+		if uv.kind == xlsxValErr {
+			return uv
+		}
+		rawURL := strings.TrimSpace(xlsxValToString(uv))
+		if rawURL == "" || e.resolver == nil {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		resp, err := e.resolver.ResolveWebService(e.evalCtx(), rawURL)
+		if e.checkAbort(err) {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		if err != nil {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		return xlsxFormulaStrVal(resp)
+	case "STOCKHISTORY":
+		if len(args) < 2 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		sv := e.derefScalar(e.evalExpr(args[0], sheetIdx, curRow, curCol))
+		if sv.kind == xlsxValErr {
+			return sv
+		}
+		stock := strings.TrimSpace(xlsxValToString(sv))
+		if stock == "" {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		parseDateVal := func(v xlsxFormulaValue) (time.Time, string) {
+			if v.kind == xlsxValErr {
+				return time.Time{}, v.str
+			}
+			if v.kind == xlsxValNum {
+				return xlsxSerialToTime(math.Floor(v.num), e.date1904), ""
+			}
+			if v.kind == xlsxValStr {
+				if ser, ok := xlsxParseDateText(v.str, e.date1904); ok {
+					return xlsxSerialToTime(math.Floor(ser), e.date1904), ""
+				}
+			}
+			n, ec := xlsxValToNumber(v)
+			if ec != "" {
+				return time.Time{}, ec
+			}
+			return xlsxSerialToTime(math.Floor(n), e.date1904), ""
+		}
+		startTime, ecStart := parseDateVal(e.derefScalar(e.evalExpr(args[1], sheetIdx, curRow, curCol)))
+		if ecStart != "" {
+			return xlsxFormulaErrVal(ecStart)
+		}
+		req := StockHistoryRequest{
+			Stock:     stock,
+			StartDate: startTime,
+			Headers:   1,
+		}
+		if len(args) >= 3 && args[2] != nil && !args[2].isEmptyLit() {
+			ev := e.derefScalar(e.evalExpr(args[2], sheetIdx, curRow, curCol))
+			if ev.kind != xlsxValEmpty {
+				endTime, ecEnd := parseDateVal(ev)
+				if ecEnd != "" {
+					return xlsxFormulaErrVal(ecEnd)
+				}
+				req.EndDate = endTime
+				req.HasEndDate = true
+			}
+		}
+		if len(args) >= 4 && args[3] != nil && !args[3].isEmptyLit() {
+			iv := e.derefScalar(e.evalExpr(args[3], sheetIdx, curRow, curCol))
+			if iv.kind != xlsxValEmpty {
+				n, ec := xlsxValToNumber(iv)
+				if ec != "" {
+					return xlsxFormulaErrVal(ec)
+				}
+				req.Interval = int(math.Trunc(n))
+			}
+		}
+		if len(args) >= 5 && args[4] != nil && !args[4].isEmptyLit() {
+			hv := e.derefScalar(e.evalExpr(args[4], sheetIdx, curRow, curCol))
+			if hv.kind != xlsxValEmpty {
+				n, ec := xlsxValToNumber(hv)
+				if ec != "" {
+					return xlsxFormulaErrVal(ec)
+				}
+				req.Headers = int(math.Trunc(n))
+			}
+		}
+		for i := 5; i < len(args); i++ {
+			if args[i] == nil || args[i].isEmptyLit() {
+				continue
+			}
+			pv := e.derefScalar(e.evalExpr(args[i], sheetIdx, curRow, curCol))
+			if pv.kind == xlsxValEmpty {
+				continue
+			}
+			n, ec := xlsxValToNumber(pv)
+			if ec != "" {
+				return xlsxFormulaErrVal(ec)
+			}
+			req.Properties = append(req.Properties, int(math.Trunc(n)))
+		}
+		if len(req.Properties) == 0 {
+			req.Properties = []int{0, 1}
+		}
+		if e.resolver == nil {
+			return xlsxFormulaErrVal(xlsxErrNA)
+		}
+		rows, err := e.resolver.ResolveStockHistory(e.evalCtx(), req)
+		if e.checkAbort(err) {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		if err != nil {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		if len(rows) == 0 {
+			return xlsxFormulaErrVal(xlsxErrNA)
+		}
+		return xlsxAnyToFormulaValue(rows, e.date1904)
 	}
 	return xlsxFormulaErrVal(xlsxErrName)
 }
@@ -21157,4 +21635,34 @@ func (idx *xlsxVecIndex) matchCriteriaPositions(crit xlsxFormulaValue, needOrder
 		return idx.strAll[strings.ToLower(rest)], true
 	}
 	return nil, false
+}
+
+// ResolveWebService 调用已配置的WebService回调，未配置时返回errors.ErrUnsupported
+// 入参: ctx 取消Context, rawURL 请求URL字符串
+// 返回: string 外部只读文本响应, error 回调或不支持错误
+func (f FormulaResolverFuncs) ResolveWebService(ctx context.Context, rawURL string) (string, error) {
+	if f.WebService == nil {
+		return "", errors.ErrUnsupported
+	}
+	return f.WebService(ctx, rawURL)
+}
+
+// ResolveStockHistory 调用已配置的StockHistory回调，未配置时返回errors.ErrUnsupported
+// 入参: ctx 取消Context, req 行情查询请求参数
+// 返回: [][]any 二维表格结果数据, error 回调或不支持错误
+func (f FormulaResolverFuncs) ResolveStockHistory(ctx context.Context, req StockHistoryRequest) ([][]any, error) {
+	if f.StockHistory == nil {
+		return nil, errors.ErrUnsupported
+	}
+	return f.StockHistory(ctx, req)
+}
+
+// ResolveFunction 调用已配置的通用扩展函数回调，未配置时返回未处理标志
+// 入参: ctx 取消Context, name 规范化大写函数名, args 已求值Go参数切片
+// 返回: any 返回值, bool 是否已处理, error 执行错误
+func (f FormulaResolverFuncs) ResolveFunction(ctx context.Context, name string, args []any) (any, bool, error) {
+	if f.Function == nil {
+		return nil, false, nil
+	}
+	return f.Function(ctx, name, args)
 }

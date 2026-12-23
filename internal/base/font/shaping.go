@@ -63,6 +63,10 @@ var gposTrackedFeatures = map[string]bool{
 	"mkmk": true,
 	"abvm": true,
 	"blwm": true,
+	"chws": true,
+	"vchw": true,
+	"halt": true,
+	"vhal": true,
 }
 
 // gsubVerticalFeatures 定义竖排字形单替换提取的OpenType GSUB特征集合
@@ -71,13 +75,14 @@ var gsubVerticalFeatures = map[string]bool{
 	"vrt2": true,
 }
 
-// gsubTrackedFeatures 定义分脚本提取的全部OpenType GSUB替换特征集合（含Word/PowerPoint高级排版、阿语、天城文、泰语与竖排CJK）
+// gsubTrackedFeatures 定义分脚本提取的全部OpenType GSUB替换特征集合（含Word/PowerPoint高级排版、阿语、USE复杂脚本与CJK标点）
 var gsubTrackedFeatures = map[string]bool{
 	"ccmp": true, "locl": true,
 	"isol": true, "init": true, "medi": true, "fina": true,
 	"vert": true, "vrt2": true,
+	"halt": true, "vhal": true,
 	"rlig": true, "liga": true, "clig": true, "dlig": true, "hlig": true,
-	"calt": true, "smcp": true,
+	"calt": true, "rclt": true, "smcp": true,
 	"lnum": true, "onum": true, "pnum": true, "tnum": true,
 	"ss01": true, "ss02": true, "ss03": true, "ss04": true, "ss05": true,
 	"ss06": true, "ss07": true, "ss08": true, "ss09": true, "ss10": true,
@@ -85,7 +90,7 @@ var gsubTrackedFeatures = map[string]bool{
 	"ss16": true, "ss17": true, "ss18": true, "ss19": true, "ss20": true,
 	"nukt": true, "akhn": true, "rphf": true, "rkrf": true, "pref": true,
 	"blwf": true, "abvf": true, "half": true, "pstf": true, "vatu": true,
-	"cjct": true, "pres": true, "abvs": true, "blws": true, "psts": true, "haln": true,
+	"cjct": true, "cfar": true, "pres": true, "abvs": true, "blws": true, "psts": true, "haln": true,
 }
 
 // PairAdjustment 描述GPOS PairPos在1000-EM空间中的前后双字形4分量定位调整值
@@ -291,10 +296,15 @@ type otGPOSLookup struct {
 	context       []otContextRule
 }
 
-// gposScriptData 保存单个脚本对应的GPOS必需定位查找表、字偶距查找表与快捷定位表集合
+// gposScriptData 保存单个脚本对应的GPOS必需定位查找表、字偶距查找表、CJK标点挤压表与快捷定位表集合
 type gposScriptData struct {
+	features    map[string][]uint16
 	baseLookups []uint16
 	kernLookups []uint16
+	chwsLookups []uint16
+	vchwLookups []uint16
+	haltLookups []uint16
+	vhalLookups []uint16
 	pairs       []gposPairLookup
 	markBase    []gposMarkLookup
 	markLig     []gposMarkLookup
@@ -1105,7 +1115,33 @@ func parseAllGPOSLookups(gpos []byte) []otGPOSLookup {
 	return out
 }
 
-// parseGPOSScriptData 按指定Feature白名单解析单脚本GPOS定位表并分离kern与必需定位查找表
+// fallbackOpenTypeScriptTag 返回OpenType v2与v1复杂脚本标签的配对回退标签
+// 入参: script 原始OpenType脚本标签
+// 返回: string 配对回退脚本标签，无配对返回空串
+func fallbackOpenTypeScriptTag(script string) string {
+	switch script {
+	case "dev2":
+		return "deva"
+	case "deva":
+		return "dev2"
+	case "bng2":
+		return "beng"
+	case "beng":
+		return "bng2"
+	case "tml2":
+		return "taml"
+	case "taml":
+		return "tml2"
+	case "mym2":
+		return "mymr"
+	case "mymr":
+		return "mym2"
+	default:
+		return ""
+	}
+}
+
+// parseGPOSScriptData 按指定Feature白名单解析单脚本GPOS定位表并分离kern、chws/vchw/halt/vhal与必需定位查找表
 // 入参: gpos GPOS表原始字节切片, lookups 全部已解析GPOS查找表切片, allowedFeatures 允许的Feature索引白名单
 // 返回: gposScriptData 单脚本GPOS查找表集合
 func parseGPOSScriptData(gpos []byte, lookups []otGPOSLookup, allowedFeatures map[uint16]bool) gposScriptData {
@@ -1114,7 +1150,12 @@ func parseGPOSScriptData(gpos []byte, lookups []otGPOSLookup, allowedFeatures ma
 	if len(featMap) == 0 {
 		return data
 	}
+	data.features = featMap
 	data.kernLookups = featMap["kern"]
+	data.chwsLookups = featMap["chws"]
+	data.vchwLookups = featMap["vchw"]
+	data.haltLookups = featMap["halt"]
+	data.vhalLookups = featMap["vhal"]
 	data.baseLookups = mergeFeatureLookups(featMap, "dist", "curs", "mark", "mkmk", "abvm", "blwm")
 	if kernIdx := mergeFeatureLookups(featMap, "kern", "dist"); len(kernIdx) > 0 {
 		for _, idx := range kernIdx {
@@ -2159,7 +2200,7 @@ func (d *gposPairDelta) add(other gposPairDelta) {
 // empty 判断脚本GPOS查找表集合是否为空
 // 返回: bool 是否无任何GPOS查找表
 func (g gposScriptData) empty() bool {
-	return len(g.baseLookups) == 0 && len(g.kernLookups) == 0 && len(g.pairs) == 0 && len(g.markBase) == 0 && len(g.markLig) == 0 && len(g.markMark) == 0
+	return len(g.baseLookups) == 0 && len(g.kernLookups) == 0 && len(g.chwsLookups) == 0 && len(g.vchwLookups) == 0 && len(g.haltLookups) == 0 && len(g.vhalLookups) == 0 && len(g.pairs) == 0 && len(g.markBase) == 0 && len(g.markLig) == 0 && len(g.markMark) == 0
 }
 
 // empty 判断脚本GSUB查找表集合是否为空
@@ -2599,7 +2640,7 @@ func (s *sfntShaping) matchContextRule(rule *otContextRule, n int, gidAt func(in
 	return inPos, true
 }
 
-// gposForScript 按脚本名查找对应的GPOS数据（支持dev2/deva双向回退与DFLT默认回退）
+// gposForScript 按脚本名查找对应的GPOS数据（支持dev2/bng2/tml2/mym2双向回退与DFLT默认回退）
 // 入参: script OpenType脚本标签
 // 返回: *gposScriptData 对应脚本的GPOS查找表集合，无数据返回nil
 func (s *sfntShaping) gposForScript(script string) *gposScriptData {
@@ -2610,12 +2651,8 @@ func (s *sfntShaping) gposForScript(script string) *gposScriptData {
 		if sd := s.gposByScript[script]; sd != nil && !sd.empty() {
 			return sd
 		}
-		if script == "dev2" {
-			if sd := s.gposByScript["deva"]; sd != nil && !sd.empty() {
-				return sd
-			}
-		} else if script == "deva" {
-			if sd := s.gposByScript["dev2"]; sd != nil && !sd.empty() {
+		if alt := fallbackOpenTypeScriptTag(script); alt != "" {
+			if sd := s.gposByScript[alt]; sd != nil && !sd.empty() {
 				return sd
 			}
 		}
@@ -2632,7 +2669,7 @@ func (s *sfntShaping) gposForScript(script string) *gposScriptData {
 	return nil
 }
 
-// gsubForScript 按脚本名查找对应的GSUB数据（支持dev2/deva双向回退与DFLT默认回退）
+// gsubForScript 按脚本名查找对应的GSUB数据（支持dev2/bng2/tml2/mym2双向回退与DFLT默认回退）
 // 入参: script OpenType脚本标签
 // 返回: *gsubScriptData 对应脚本的GSUB特征数据，无数据返回nil
 func (s *sfntShaping) gsubForScript(script string) *gsubScriptData {
@@ -2643,12 +2680,8 @@ func (s *sfntShaping) gsubForScript(script string) *gsubScriptData {
 		if sd := s.gsubByScript[script]; sd != nil && !sd.empty() {
 			return sd
 		}
-		if script == "dev2" {
-			if sd := s.gsubByScript["deva"]; sd != nil && !sd.empty() {
-				return sd
-			}
-		} else if script == "deva" {
-			if sd := s.gsubByScript["dev2"]; sd != nil && !sd.empty() {
+		if alt := fallbackOpenTypeScriptTag(script); alt != "" {
+			if sd := s.gsubByScript[alt]; sd != nil && !sd.empty() {
 				return sd
 			}
 		}
@@ -2973,10 +3006,17 @@ func (s *sfntShaping) applyGPOSLookupAt(gids []uint16, compIdxs []int, state []g
 	return 1, false
 }
 
-// applyGPOS 对整段同字体字形序列按脚本执行完整GPOS必需定位与可选kern字偶距定位
+// applyGPOS 对整段同字体字形序列按脚本执行完整GPOS必需定位、上下文标点挤压(chws)与可选kern字偶距定位
 // 入参: script OpenType脚本标签, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引（可为nil）, unitsPerEm 字体每EM设计单位数, enableKern 是否启用GPOS kern与传统kern表字偶距
 // 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
 func (s *sfntShaping) applyGPOS(script string, gids []uint16, advances []float64, compIdxs []int, unitsPerEm float64, enableKern bool) []GlyphPos {
+	return s.applyGPOSWithFeatures(script, gids, advances, compIdxs, unitsPerEm, enableKern, "chws")
+}
+
+// applyGPOSWithFeatures 对整段字形序列执行必需GPOS定位、可选kern与指定额外GPOS特性（如chws/vchw/halt/vhal）
+// 入参: script OpenType脚本标签, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引, unitsPerEm 每EM设计单位数, enableKern 是否启用字偶距, extraFeatures 额外启用的GPOS特性标签列表
+// 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
+func (s *sfntShaping) applyGPOSWithFeatures(script string, gids []uint16, advances []float64, compIdxs []int, unitsPerEm float64, enableKern bool, extraFeatures ...string) []GlyphPos {
 	n := len(gids)
 	out := make([]GlyphPos, n)
 	if s == nil || n == 0 {
@@ -2985,8 +3025,13 @@ func (s *sfntShaping) applyGPOS(script string, gids []uint16, advances []float64
 	sd := s.gposForScript(script)
 	hasBase := sd != nil && len(sd.baseLookups) > 0
 	hasKernGPOS := enableKern && sd != nil && len(sd.kernLookups) > 0
+	var extraLookups []uint16
+	if sd != nil && len(sd.features) > 0 && len(extraFeatures) > 0 {
+		extraLookups = mergeFeatureLookups(sd.features, extraFeatures...)
+	}
+	hasExtra := len(extraLookups) > 0
 	useLegacyKern := enableKern && !hasKernGPOS && len(s.kernTables) > 0
-	if !hasBase && !hasKernGPOS && !useLegacyKern {
+	if !hasBase && !hasKernGPOS && !hasExtra && !useLegacyKern {
 		return out
 	}
 	if unitsPerEm <= 0 {
@@ -3014,29 +3059,45 @@ func (s *sfntShaping) applyGPOS(script string, gids []uint16, advances []float64
 			pos += step
 		}
 	}
-	if hasBase && hasKernGPOS {
-		bi, ki := 0, 0
-		for bi < len(sd.baseLookups) || ki < len(sd.kernLookups) {
-			var lkIdx uint16
-			if ki >= len(sd.kernLookups) || (bi < len(sd.baseLookups) && sd.baseLookups[bi] < sd.kernLookups[ki]) {
-				lkIdx = sd.baseLookups[bi]
-				bi++
-			} else if bi >= len(sd.baseLookups) || sd.kernLookups[ki] < sd.baseLookups[bi] {
-				lkIdx = sd.kernLookups[ki]
-				ki++
-			} else {
-				lkIdx = sd.baseLookups[bi]
-				bi++
-				ki++
+	if !hasExtra {
+		if hasBase && hasKernGPOS {
+			bi, ki := 0, 0
+			for bi < len(sd.baseLookups) || ki < len(sd.kernLookups) {
+				var lkIdx uint16
+				if ki >= len(sd.kernLookups) || (bi < len(sd.baseLookups) && sd.baseLookups[bi] < sd.kernLookups[ki]) {
+					lkIdx = sd.baseLookups[bi]
+					bi++
+				} else if bi >= len(sd.baseLookups) || sd.kernLookups[ki] < sd.baseLookups[bi] {
+					lkIdx = sd.kernLookups[ki]
+					ki++
+				} else {
+					lkIdx = sd.baseLookups[bi]
+					bi++
+					ki++
+				}
+				runLookup(lkIdx)
 			}
-			runLookup(lkIdx)
+		} else if hasBase {
+			for _, lkIdx := range sd.baseLookups {
+				runLookup(lkIdx)
+			}
+		} else if hasKernGPOS {
+			for _, lkIdx := range sd.kernLookups {
+				runLookup(lkIdx)
+			}
 		}
-	} else if hasBase {
-		for _, lkIdx := range sd.baseLookups {
-			runLookup(lkIdx)
+	} else {
+		merged := make([]uint16, 0, len(sd.baseLookups)+len(sd.kernLookups)+len(extraLookups))
+		if hasBase {
+			merged = append(merged, sd.baseLookups...)
 		}
-	} else if hasKernGPOS {
-		for _, lkIdx := range sd.kernLookups {
+		if hasKernGPOS {
+			merged = append(merged, sd.kernLookups...)
+		}
+		merged = append(merged, extraLookups...)
+		slices.Sort(merged)
+		merged = slices.Compact(merged)
+		for _, lkIdx := range merged {
 			runLookup(lkIdx)
 		}
 	}
@@ -3150,6 +3211,58 @@ func (s *sfntShaping) applyGPOS(script string, gids []uint16, advances []float64
 		}
 	}
 	return out
+}
+
+// halfWidthAdjust 查询指定字形在GPOS halt(横排)或vhal(竖排)特性中的半角宽度挤压定位调整（1000-EM）
+// 入参: script OpenType脚本标签, gid 目标字形编号, vertical 是否查询竖排vhal特性, unitsPerEm 字体每EM设计单位数
+// 返回: float64 1000-EM水平或垂直位置偏移, float64 1000-EM前进增量, bool 是否命中halt/vhal调整
+func (s *sfntShaping) halfWidthAdjust(script string, gid uint16, vertical bool, unitsPerEm float64) (float64, float64, bool) {
+	if s == nil {
+		return 0, 0, false
+	}
+	sd := s.gposForScript(script)
+	if sd == nil {
+		return 0, 0, false
+	}
+	lookups := sd.haltLookups
+	if vertical {
+		lookups = sd.vhalLookups
+	}
+	if len(lookups) == 0 {
+		return 0, 0, false
+	}
+	if unitsPerEm <= 0 {
+		unitsPerEm = 1000
+	}
+	toEM := 1000.0 / unitsPerEm
+	var place, adv float64
+	matched := false
+	for _, lkIdx := range lookups {
+		if int(lkIdx) >= len(s.gposLookups) {
+			continue
+		}
+		lk := &s.gposLookups[lkIdx]
+		if lk.lookupType != gposTypeSingle {
+			continue
+		}
+		for i := range lk.single {
+			if d, ok := lk.single[i].lookup(gid); ok {
+				if vertical {
+					place += float64(d.yPlacement)
+					adv += float64(d.yAdvance)
+				} else {
+					place += float64(d.xPlacement)
+					adv += float64(d.xAdvance)
+				}
+				matched = true
+				break
+			}
+		}
+	}
+	if !matched {
+		return 0, 0, false
+	}
+	return place * toEM, adv * toEM, true
 }
 
 // verticalGlyph 查询默认GSUB vrt2/vert竖排字形替换结果

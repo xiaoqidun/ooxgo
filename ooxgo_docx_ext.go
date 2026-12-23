@@ -161,6 +161,19 @@ type docxFieldParsed struct {
 	switches map[string]string
 }
 
+// docxFormulaNode 表示全文档公式依赖图中的单个表格或正文公式求值节点
+type docxFormulaNode struct {
+	tblIdx    int
+	row       int
+	col       int
+	run       *WordRun
+	expr      string
+	numFmt    string
+	bookmarks []string
+	cellDeps  [][2]int
+	varDeps   []string
+}
+
 // docxMCSupports 判断DOCX解析器对mc:Choice所需命名空间URI的支持能力
 // 入参: prefix 命名空间前缀, uri 命名空间URI
 // 返回: bool 是否支持该命名空间
@@ -1273,6 +1286,55 @@ func docxWildcardMatch(str, pattern string) bool {
 	return pi == len(pr)
 }
 
+// docxEvalIfCond 求值Word的IF域条件比较表达式（支持数值、通配符*与?、字符串比较）并返回布尔判定结果
+// 入参: lhs 左值文本, op 比较运算符, rhs 右值文本
+// 返回: bool 条件是否成立, bool 运算符是否合法
+func docxEvalIfCond(lhs, op, rhs string) (bool, bool) {
+	ln, errL := strconv.ParseFloat(strings.TrimSpace(lhs), 64)
+	rn, errR := strconv.ParseFloat(strings.TrimSpace(rhs), 64)
+	numOK := errL == nil && errR == nil
+	hasWild := strings.ContainsAny(rhs, "*?")
+	switch op {
+	case "=", "==":
+		if numOK {
+			return math.Abs(ln-rn) < 1e-9, true
+		}
+		if hasWild {
+			return docxWildcardMatch(lhs, rhs), true
+		}
+		return strings.EqualFold(lhs, rhs), true
+	case "<>", "!=":
+		if numOK {
+			return math.Abs(ln-rn) >= 1e-9, true
+		}
+		if hasWild {
+			return !docxWildcardMatch(lhs, rhs), true
+		}
+		return !strings.EqualFold(lhs, rhs), true
+	case "<":
+		if numOK {
+			return ln < rn, true
+		}
+		return lhs < rhs, true
+	case "<=":
+		if numOK {
+			return ln <= rn, true
+		}
+		return lhs <= rhs, true
+	case ">":
+		if numOK {
+			return ln > rn, true
+		}
+		return lhs > rhs, true
+	case ">=":
+		if numOK {
+			return ln >= rn, true
+		}
+		return lhs >= rhs, true
+	}
+	return false, false
+}
+
 // docxEvalIfField 求值Word的IF域条件比较表达式（支持数值、通配符*与?、字符串比较）并返回命中的真或假分支文本
 // 入参: args 域参数切片，依次为左值、运算符、右值、真分支与可选假分支
 // 返回: string 命中分支文本, bool 是否求值成功
@@ -1285,59 +1347,101 @@ func docxEvalIfField(args []string) (string, bool) {
 	if len(args) >= 5 {
 		falseVal = args[4]
 	}
-	ln, errL := strconv.ParseFloat(strings.TrimSpace(lhs), 64)
-	rn, errR := strconv.ParseFloat(strings.TrimSpace(rhs), 64)
-	numOK := errL == nil && errR == nil
-	hasWild := strings.ContainsAny(rhs, "*?")
-	cond := false
-	switch op {
-	case "=", "==":
-		if numOK {
-			cond = math.Abs(ln-rn) < 1e-9
-		} else if hasWild {
-			cond = docxWildcardMatch(lhs, rhs)
-		} else {
-			cond = strings.EqualFold(lhs, rhs)
-		}
-	case "<>", "!=":
-		if numOK {
-			cond = math.Abs(ln-rn) >= 1e-9
-		} else if hasWild {
-			cond = !docxWildcardMatch(lhs, rhs)
-		} else {
-			cond = !strings.EqualFold(lhs, rhs)
-		}
-	case "<":
-		if numOK {
-			cond = ln < rn
-		} else {
-			cond = lhs < rhs
-		}
-	case "<=":
-		if numOK {
-			cond = ln <= rn
-		} else {
-			cond = lhs <= rhs
-		}
-	case ">":
-		if numOK {
-			cond = ln > rn
-		} else {
-			cond = lhs > rhs
-		}
-	case ">=":
-		if numOK {
-			cond = ln >= rn
-		} else {
-			cond = lhs >= rhs
-		}
-	default:
+	cond, ok := docxEvalIfCond(lhs, op, rhs)
+	if !ok {
 		return "", false
 	}
 	if cond {
 		return trueVal, true
 	}
 	return falseVal, true
+}
+
+// docxParseRichIfBranches 按词法切分IF域指令段的富文本Run切片，提取条件三元组与保留样式/链接/图片的真假分支切片
+// 入参: runs IF域指令段内采集到的原始富文本子项切片
+// 返回: string 左值, string 运算符, string 右值, []docxRawChild 真分支富文本切片, []docxRawChild 假分支富文本切片, bool 是否成功解析
+func docxParseRichIfBranches(runs []docxRawChild) (string, string, string, []docxRawChild, []docxRawChild, bool) {
+	if len(runs) == 0 {
+		return "", "", "", nil, nil, false
+	}
+	var args [][]docxRawChild
+	var cur []docxRawChild
+	inQuote := false
+	hasCur := false
+	flushArg := func() {
+		if hasCur || len(cur) > 0 {
+			args = append(args, cur)
+			cur = nil
+			hasCur = false
+		}
+	}
+	appendTextSeg := func(base docxRawChild, seg string) {
+		if seg == "" {
+			return
+		}
+		cp := base
+		cp.text = seg
+		cp.img = nil
+		cp.shape = nil
+		cp.chart = nil
+		cp.smartArt = nil
+		cp.vml = nil
+		cur = append(cur, cp)
+		hasCur = true
+	}
+	for _, rc := range runs {
+		if rc.img != nil || rc.shape != nil || rc.chart != nil || rc.smartArt != nil || rc.vml != nil || rc.math != nil || rc.ruby != nil {
+			cur = append(cur, rc)
+			hasCur = true
+			continue
+		}
+		s := rc.text
+		segStart := 0
+		for i := 0; i < len(s); i++ {
+			ch := s[i]
+			if ch == '\\' && inQuote && i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\') {
+				appendTextSeg(rc, s[segStart:i])
+				appendTextSeg(rc, s[i+1:i+2])
+				i++
+				segStart = i + 1
+				continue
+			}
+			if ch == '"' {
+				appendTextSeg(rc, s[segStart:i])
+				inQuote = !inQuote
+				hasCur = true
+				segStart = i + 1
+				continue
+			}
+			if !inQuote && (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+				appendTextSeg(rc, s[segStart:i])
+				flushArg()
+				segStart = i + 1
+				continue
+			}
+		}
+		appendTextSeg(rc, s[segStart:])
+	}
+	flushArg()
+	argPlain := func(items []docxRawChild) string {
+		var sb strings.Builder
+		for _, it := range items {
+			sb.WriteString(it.text)
+		}
+		return sb.String()
+	}
+	if len(args) < 5 || !strings.EqualFold(strings.TrimSpace(argPlain(args[0])), "IF") {
+		return "", "", "", nil, nil, false
+	}
+	lhs := argPlain(args[1])
+	op := strings.TrimSpace(argPlain(args[2]))
+	rhs := argPlain(args[3])
+	trueRaw := args[4]
+	var falseRaw []docxRawChild
+	if len(args) >= 6 {
+		falseRaw = args[5]
+	}
+	return lhs, op, rhs, trueRaw, falseRaw, true
 }
 
 // docxSplitEQArgs 将EQ域括号内的逗号或分号分隔参数按嵌套括号安全切分
@@ -2058,12 +2162,30 @@ func docxFormatFormulaNumber(val float64, fmtSwitch string) string {
 	return raw
 }
 
-// docxEvalTableFormulaExpr 递归下降求值支持任意括号嵌套、函数调用、单元格范围与比较四则混合的Word表格公式表达式
-// 入参: expr 公式主体表达式, grid 表格文本二维网格, curR 当前单元格0基行索引, curC 当前单元格0基列索引
+// docxEvalTableFormulaExprWithVars 递归下降求值支持表格单元格范围、书签变量、函数调用与比较四则混合的Word公式表达式
+// 入参: expr 公式主体表达式, grid 表格文本二维网格（正文公式传nil）, curR 当前单元格0基行索引, curC 当前单元格0基列索引, vars 书签与SET变量数值表
 // 返回: float64 数值结果, bool 是否求值成功
-func docxEvalTableFormulaExpr(expr string, grid [][]string, curR, curC int) (float64, bool) {
+func docxEvalTableFormulaExprWithVars(expr string, grid [][]string, curR, curC int, vars map[string]float64) (float64, bool) {
 	s := strings.TrimSpace(expr)
 	if s == "" {
+		return 0, false
+	}
+	lookupVar := func(name string) (float64, bool) {
+		if len(vars) == 0 {
+			return 0, false
+		}
+		if v, ok := vars[name]; ok {
+			return v, true
+		}
+		low := strings.ToLower(name)
+		if v, ok := vars[low]; ok {
+			return v, true
+		}
+		for k, v := range vars {
+			if strings.EqualFold(k, name) {
+				return v, true
+			}
+		}
 		return 0, false
 	}
 	pos := 0
@@ -2087,11 +2209,11 @@ func docxEvalTableFormulaExpr(expr string, grid [][]string, curR, curC int) (flo
 					continue
 				}
 				up := strings.ToUpper(tr)
-				if up == "ABOVE" || up == "BELOW" || up == "LEFT" || up == "RIGHT" || strings.Contains(up, ":") {
+				if len(grid) > 0 && (up == "ABOVE" || up == "BELOW" || up == "LEFT" || up == "RIGHT" || strings.Contains(up, ":")) {
 					vals = append(vals, docxCollectTableRangeVals(grid, curR, curC, tr)...)
 					continue
 				}
-				if v, ok := docxEvalTableFormulaExpr(tr, grid, curR, curC); ok {
+				if v, ok := docxEvalTableFormulaExprWithVars(tr, grid, curR, curC, vars); ok {
 					vals = append(vals, v)
 				}
 			}
@@ -2195,15 +2317,15 @@ func docxEvalTableFormulaExpr(expr string, grid [][]string, curR, curC int) (flo
 			if len(rawArgs) < 2 {
 				return 0, false
 			}
-			cond, ok := docxEvalTableFormulaExpr(rawArgs[0], grid, curR, curC)
+			cond, ok := docxEvalTableFormulaExprWithVars(rawArgs[0], grid, curR, curC, vars)
 			if !ok {
 				return 0, false
 			}
 			if cond != 0 {
-				return docxEvalTableFormulaExpr(rawArgs[1], grid, curR, curC)
+				return docxEvalTableFormulaExprWithVars(rawArgs[1], grid, curR, curC, vars)
 			}
 			if len(rawArgs) >= 3 {
-				return docxEvalTableFormulaExpr(rawArgs[2], grid, curR, curC)
+				return docxEvalTableFormulaExprWithVars(rawArgs[2], grid, curR, curC, vars)
 			}
 			return 0, true
 		case "AND":
@@ -2304,15 +2426,23 @@ func docxEvalTableFormulaExpr(expr string, grid [][]string, curR, curC int) (flo
 			if strings.EqualFold(ident, "FALSE") {
 				return 0, true
 			}
-			if r, c, ok := docxParseTableCellRef(ident); ok {
-				if r < len(grid) && c < len(grid[r]) {
+			if len(grid) > 0 {
+				if r, c, ok := docxParseTableCellRef(ident); ok && r < len(grid) && c < len(grid[r]) {
 					if v, okv := docxExtractCellNumeric(grid[r][c]); okv {
 						return v, true
 					}
+					return 0, true
 				}
-				return 0, true
 			}
-			return 0, true
+			if v, ok := lookupVar(ident); ok {
+				return v, true
+			}
+			if len(grid) > 0 {
+				if _, _, ok := docxParseTableCellRef(ident); ok {
+					return 0, true
+				}
+			}
+			return 0, false
 		}
 		return 0, false
 	}
@@ -2449,15 +2579,448 @@ func docxEvalTableFormulaExpr(expr string, grid [][]string, curR, curC int) (flo
 	return res, ok && pos == len(s)
 }
 
-// docxEvalTableFormula 求值Word表格=公式（支持函数与四则运算混合、括号嵌套与百分比格式开关）
-// 入参: expr 公式主体表达式, fmtSwitch 数字格式开关, grid 表格文本二维网格, curR 当前单元格0基行索引, curC 当前单元格0基列索引
-// 返回: string 格式化后的求值结果, bool 是否求值成功
-func docxEvalTableFormula(expr, fmtSwitch string, grid [][]string, curR, curC int) (string, bool) {
-	val, ok := docxEvalTableFormulaExpr(expr, grid, curR, curC)
-	if !ok {
-		return "", false
+// docxExtractFormulaDeps 静态扫描Word公式表达式中引用的表格单元格坐标集合与书签变量名集合
+// 入参: expr 公式主体表达式, numRows 所属表格行数（正文公式为0）, numCols 所属表格列数, curR 当前行索引, curC 当前列索引
+// 返回: [][2]int 依赖单元格行列坐标切片, []string 依赖书签变量名切片
+func docxExtractFormulaDeps(expr string, numRows, numCols, curR, curC int) ([][2]int, []string) {
+	var cells [][2]int
+	var varNames []string
+	seenCell := make(map[[2]int]bool)
+	seenVar := make(map[string]bool)
+	addCell := func(r, c int) {
+		if r < 0 || c < 0 || r >= numRows || c >= numCols || (r == curR && c == curC) {
+			return
+		}
+		k := [2]int{r, c}
+		if !seenCell[k] {
+			seenCell[k] = true
+			cells = append(cells, k)
+		}
 	}
-	return docxFormatFormulaNumber(val, fmtSwitch), true
+	addVar := func(name string) {
+		low := strings.ToLower(strings.TrimSpace(name))
+		if low == "" || low == "true" || low == "false" || seenVar[low] {
+			return
+		}
+		seenVar[low] = true
+		varNames = append(varNames, low)
+	}
+	s := expr
+	for i := 0; i < len(s); {
+		ch := s[i]
+		if !((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_') {
+			i++
+			continue
+		}
+		st := i
+		for i < len(s) && ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') || (s[i] >= '0' && s[i] <= '9') || s[i] == '_') {
+			i++
+		}
+		ident := s[st:i]
+		j := i
+		for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+			j++
+		}
+		if j < len(s) && s[j] == '(' {
+			continue
+		}
+		if numRows > 0 && j < len(s) && s[j] == ':' {
+			k := j + 1
+			for k < len(s) && (s[k] == ' ' || s[k] == '\t') {
+				k++
+			}
+			st2 := k
+			for k < len(s) && ((s[k] >= 'A' && s[k] <= 'Z') || (s[k] >= 'a' && s[k] <= 'z') || (s[k] >= '0' && s[k] <= '9') || s[k] == '_') {
+				k++
+			}
+			ident2 := s[st2:k]
+			r0, c0, ok0 := docxParseTableCellRef(ident)
+			r1, c1, ok1 := docxParseTableCellRef(ident2)
+			if ok0 && ok1 {
+				if r0 > r1 {
+					r0, r1 = r1, r0
+				}
+				if c0 > c1 {
+					c0, c1 = c1, c0
+				}
+				for r := r0; r <= r1; r++ {
+					for c := c0; c <= c1; c++ {
+						addCell(r, c)
+					}
+				}
+				i = k
+				continue
+			}
+		}
+		up := strings.ToUpper(ident)
+		if numRows > 0 {
+			switch up {
+			case "ABOVE":
+				for r := 0; r < curR; r++ {
+					addCell(r, curC)
+				}
+				continue
+			case "BELOW":
+				for r := curR + 1; r < numRows; r++ {
+					addCell(r, curC)
+				}
+				continue
+			case "LEFT":
+				for c := 0; c < curC; c++ {
+					addCell(curR, c)
+				}
+				continue
+			case "RIGHT":
+				for c := curC + 1; c < numCols; c++ {
+					addCell(curR, c)
+				}
+				continue
+			}
+			if r, c, ok := docxParseTableCellRef(ident); ok && r < numRows && c < numCols {
+				addCell(r, c)
+				continue
+			}
+		}
+		addVar(ident)
+	}
+	return cells, varNames
+}
+
+// docxSplitFormulaExpr 从=开头的公式域指令中拆出核心表达式与\#数字格式开关
+// 入参: raw 原始公式域指令文本
+// 返回: string 公式主体表达式, string 数字格式开关
+func docxSplitFormulaExpr(raw string) (string, string) {
+	s := strings.TrimSpace(raw)
+	if !strings.HasPrefix(s, "=") {
+		return "", ""
+	}
+	fp := docxParseFieldInstruction(s)
+	if len(fp.args) > 0 {
+		return strings.TrimSpace(fp.args[0]), fp.switches[`\#`]
+	}
+	expr := strings.TrimSpace(s[1:])
+	numFmt := ""
+	if idx := strings.Index(expr, `\#`); idx >= 0 {
+		numFmt = strings.TrimSpace(strings.Trim(expr[idx+2:], ` "'`))
+		expr = strings.TrimSpace(expr[:idx])
+	}
+	return expr, numFmt
+}
+
+// docxBuildTableFormulaGrid 为单个表格构建供公式求值使用的文本二维网格与列宽上限（不含未求值公式单元格的陈旧值）
+// 入参: tbl 目标表格指针
+// 返回: [][]string 文本网格, int 最大列数
+func docxBuildTableFormulaGrid(tbl *WordTable) ([][]string, int) {
+	if tbl == nil || len(tbl.Rows) == 0 {
+		return nil, 0
+	}
+	grid := make([][]string, len(tbl.Rows))
+	maxCols := 0
+	for ri, row := range tbl.Rows {
+		col := row.GridBefore
+		for _, cell := range row.Cells {
+			span := max(cell.ColSpan, 1)
+			if col+span > maxCols {
+				maxCols = col + span
+			}
+			for len(grid[ri]) < col+span {
+				grid[ri] = append(grid[ri], "")
+			}
+			hasF := false
+			for _, blk := range cell.Blocks {
+				if blk.Paragraph == nil {
+					continue
+				}
+				for _, run := range blk.Paragraph.Runs {
+					if strings.HasPrefix(strings.TrimSpace(run.FieldInstr), "=") {
+						hasF = true
+						break
+					}
+				}
+				if hasF {
+					break
+				}
+			}
+			if !hasF {
+				grid[ri][col] = strings.TrimSpace(docxBlocksPlainText(cell.Blocks))
+			}
+			col += span
+		}
+	}
+	for ri := range grid {
+		for len(grid[ri]) < maxCols {
+			grid[ri] = append(grid[ri], "")
+		}
+	}
+	return grid, maxCols
+}
+
+// docxEvalFormulaNodesTopo 对给定表格网格与公式节点切片执行Kahn拓扑排序求值并同步更新网格与书签变量表
+// 入参: grids 各表格文本二维网格切片, nodes 待求值公式节点切片, vars 书签数值表, bmTexts 可选书签文本映射表
+func docxEvalFormulaNodesTopo(grids [][][]string, nodes []docxFormulaNode, vars map[string]float64, bmTexts map[string]string) {
+	if len(nodes) == 0 {
+		return
+	}
+	if vars == nil {
+		vars = make(map[string]float64)
+	}
+	type cellKey struct {
+		tbl int
+		r   int
+		c   int
+	}
+	cellProducers := make(map[cellKey][]int, len(nodes))
+	varProducers := make(map[string][]int)
+	for i := range nodes {
+		nd := &nodes[i]
+		if nd.tblIdx >= 0 {
+			ck := cellKey{tbl: nd.tblIdx, r: nd.row, c: nd.col}
+			cellProducers[ck] = append(cellProducers[ck], i)
+		}
+		for _, bm := range nd.bookmarks {
+			low := strings.ToLower(strings.TrimSpace(bm))
+			if low != "" {
+				varProducers[low] = append(varProducers[low], i)
+			}
+		}
+	}
+	adj := make([][]int, len(nodes))
+	inDeg := make([]int, len(nodes))
+	for i := range nodes {
+		seenDep := make(map[int]bool)
+		addEdge := func(dep int) {
+			if dep == i || seenDep[dep] {
+				return
+			}
+			seenDep[dep] = true
+			adj[dep] = append(adj[dep], i)
+			inDeg[i]++
+		}
+		if nodes[i].tblIdx >= 0 {
+			for _, rc := range nodes[i].cellDeps {
+				for _, prod := range cellProducers[cellKey{tbl: nodes[i].tblIdx, r: rc[0], c: rc[1]}] {
+					addEdge(prod)
+				}
+			}
+		}
+		for _, vn := range nodes[i].varDeps {
+			for _, prod := range varProducers[vn] {
+				addEdge(prod)
+			}
+		}
+	}
+	evalOne := func(idx int) {
+		nd := &nodes[idx]
+		var grid [][]string
+		if nd.tblIdx >= 0 && nd.tblIdx < len(grids) {
+			grid = grids[nd.tblIdx]
+		}
+		if val, ok := docxEvalTableFormulaExprWithVars(nd.expr, grid, nd.row, nd.col, vars); ok {
+			formatted := docxFormatFormulaNumber(val, nd.numFmt)
+			nd.run.Text = formatted
+			if nd.tblIdx >= 0 && nd.tblIdx < len(grids) && nd.row >= 0 && nd.row < len(grids[nd.tblIdx]) && nd.col >= 0 && nd.col < len(grids[nd.tblIdx][nd.row]) {
+				grids[nd.tblIdx][nd.row][nd.col] = formatted
+			}
+			for _, bm := range nd.bookmarks {
+				if bm != "" {
+					vars[strings.ToLower(bm)] = val
+					if bmTexts != nil {
+						bmTexts[bm] = formatted
+					}
+				}
+			}
+		}
+	}
+	queue := make([]int, 0, len(nodes))
+	for i := range nodes {
+		if inDeg[i] == 0 {
+			queue = append(queue, i)
+		}
+	}
+	visited := make([]bool, len(nodes))
+	for head := 0; head < len(queue); head++ {
+		u := queue[head]
+		visited[u] = true
+		evalOne(u)
+		for _, v := range adj[u] {
+			inDeg[v]--
+			if inDeg[v] == 0 {
+				queue = append(queue, v)
+			}
+		}
+	}
+	for i := range nodes {
+		if !visited[i] {
+			evalOne(i)
+		}
+	}
+}
+
+// docxEvalTableFormulasTopo 对单张表格内的所有=公式域构建依赖图并按拓扑序求值回填
+// 入参: tbl 目标表格指针, vars 可选书签数值表
+func docxEvalTableFormulasTopo(tbl *WordTable, vars map[string]float64) {
+	if tbl == nil || len(tbl.Rows) == 0 {
+		return
+	}
+	grid, maxCols := docxBuildTableFormulaGrid(tbl)
+	numRows := len(tbl.Rows)
+	var nodes []docxFormulaNode
+	for ri := range tbl.Rows {
+		col := tbl.Rows[ri].GridBefore
+		for ci := range tbl.Rows[ri].Cells {
+			cell := &tbl.Rows[ri].Cells[ci]
+			span := max(cell.ColSpan, 1)
+			for bi := range cell.Blocks {
+				bp := cell.Blocks[bi].Paragraph
+				if bp == nil {
+					continue
+				}
+				for rIdx := range bp.Runs {
+					run := &bp.Runs[rIdx]
+					if strings.HasPrefix(strings.TrimSpace(run.FieldInstr), "=") {
+						expr, numFmt := docxSplitFormulaExpr(run.FieldInstr)
+						if expr == "" {
+							continue
+						}
+						cDeps, vDeps := docxExtractFormulaDeps(expr, numRows, maxCols, ri, col)
+						bms := append([]string(nil), bp.Bookmarks...)
+						bms = append(bms, run.BookmarkNames...)
+						nodes = append(nodes, docxFormulaNode{
+							tblIdx:    0,
+							row:       ri,
+							col:       col,
+							run:       run,
+							expr:      expr,
+							numFmt:    numFmt,
+							bookmarks: bms,
+							cellDeps:  cDeps,
+							varDeps:   vDeps,
+						})
+					}
+				}
+			}
+			col += span
+		}
+	}
+	if len(nodes) == 0 {
+		return
+	}
+	docxEvalFormulaNodesTopo([][][]string{grid}, nodes, vars, nil)
+}
+
+// docxEvalDocumentFormulas 统一构建整份文档的表格单元格与正文书签公式依赖图并按拓扑序求值回填
+// 入参: d 文档对象指针, bmTexts 书签文本映射表（求值后同步写回）
+func docxEvalDocumentFormulas(d *WordDocument, bmTexts map[string]string) {
+	if d == nil {
+		return
+	}
+	vars := make(map[string]float64, len(bmTexts)+len(d.bookmarkTexts))
+	for k, v := range d.bookmarkTexts {
+		if num, ok := docxExtractCellNumeric(v); ok {
+			vars[strings.ToLower(strings.TrimSpace(k))] = num
+		}
+	}
+	for k, v := range bmTexts {
+		if num, ok := docxExtractCellNumeric(v); ok {
+			vars[strings.ToLower(strings.TrimSpace(k))] = num
+		}
+	}
+	var grids [][][]string
+	var nodes []docxFormulaNode
+	var collectBlocks func(blks []WordBlock, tblIdx, curR, curC, numRows, numCols int)
+	collectBlocks = func(blks []WordBlock, tblIdx, curR, curC, numRows, numCols int) {
+		for i := range blks {
+			blk := &blks[i]
+			switch blk.Kind {
+			case "paragraph":
+				if blk.Paragraph == nil {
+					continue
+				}
+				p := blk.Paragraph
+				for ri := range p.Runs {
+					r := &p.Runs[ri]
+					if strings.HasPrefix(strings.TrimSpace(r.FieldInstr), "=") {
+						expr, numFmt := docxSplitFormulaExpr(r.FieldInstr)
+						if expr != "" {
+							cDeps, vDeps := docxExtractFormulaDeps(expr, numRows, numCols, curR, curC)
+							bms := append([]string(nil), p.Bookmarks...)
+							bms = append(bms, r.BookmarkNames...)
+							nodes = append(nodes, docxFormulaNode{
+								tblIdx:    tblIdx,
+								row:       curR,
+								col:       curC,
+								run:       r,
+								expr:      expr,
+								numFmt:    numFmt,
+								bookmarks: bms,
+								cellDeps:  cDeps,
+								varDeps:   vDeps,
+							})
+						}
+					}
+					if r.SDT != nil {
+						for sri := range r.SDT.Runs {
+							sr := &r.SDT.Runs[sri]
+							if strings.HasPrefix(strings.TrimSpace(sr.FieldInstr), "=") {
+								expr, numFmt := docxSplitFormulaExpr(sr.FieldInstr)
+								if expr != "" {
+									cDeps, vDeps := docxExtractFormulaDeps(expr, numRows, numCols, curR, curC)
+									bms := append([]string(nil), p.Bookmarks...)
+									bms = append(bms, sr.BookmarkNames...)
+									nodes = append(nodes, docxFormulaNode{
+										tblIdx:    tblIdx,
+										row:       curR,
+										col:       curC,
+										run:       sr,
+										expr:      expr,
+										numFmt:    numFmt,
+										bookmarks: bms,
+										cellDeps:  cDeps,
+										varDeps:   vDeps,
+									})
+								}
+							}
+						}
+					}
+				}
+			case "table":
+				if blk.Table == nil {
+					continue
+				}
+				tIdx := len(grids)
+				grid, maxCols := docxBuildTableFormulaGrid(blk.Table)
+				grids = append(grids, grid)
+				tRows := len(blk.Table.Rows)
+				for ri := range blk.Table.Rows {
+					col := blk.Table.Rows[ri].GridBefore
+					for ci := range blk.Table.Rows[ri].Cells {
+						cell := &blk.Table.Rows[ri].Cells[ci]
+						span := max(cell.ColSpan, 1)
+						collectBlocks(cell.Blocks, tIdx, ri, col, tRows, maxCols)
+						col += span
+					}
+				}
+			case "sdt":
+				if blk.SDT != nil && !blk.SDT.isTOC {
+					collectBlocks(blk.SDT.Blocks, tblIdx, curR, curC, numRows, numCols)
+				}
+			}
+		}
+	}
+	seenHF := make(map[*WordHeaderFooter]bool)
+	for _, sec := range d.Sections {
+		if sec == nil {
+			continue
+		}
+		collectBlocks(sec.Blocks, -1, -1, -1, 0, 0)
+		for _, hf := range []*WordHeaderFooter{sec.Header, sec.Footer, sec.FirstHeader, sec.FirstFooter, sec.EvenHeader, sec.EvenFooter} {
+			if hf != nil && !seenHF[hf] {
+				seenHF[hf] = true
+				collectBlocks(hf.Blocks, -1, -1, -1, 0, 0)
+			}
+		}
+	}
+	docxEvalFormulaNodesTopo(grids, nodes, vars, bmTexts)
 }
 
 // docxParseDMLStyle 解析<wps:style>中的fillRef、lnRef、fontRef与effectRef主题样式引用
@@ -2658,7 +3221,7 @@ func docxTransformElementsMatrix(elems []SceneElement, m gfxgo.Matrix) []SceneEl
 	return out
 }
 
-// docxResolveAnchorRect 按wp:anchor参照系、对齐方式与百分比偏移计算浮动对象页面坐标矩形
+// docxResolveAnchorRect 按wp:anchor参照系、独立相对尺寸基准、对齐方式与百分比偏移计算浮动对象页面坐标矩形（保留真实出血与负坐标）
 // 入参: anc 锚点定位配置, w 对象宽度, h 对象高度, pageW 页面宽度, pageH 页面高度, minY 正文区顶边Y, maxY 正文区底边Y, pageContentL 页面正文区左边界X, pageContentR 页面正文区右边界X, baseL 当前栏左边界X, baseR 当前栏右边界X, anchorX 锚点字符横坐标X, curY 当前段落纵坐标Y, fallbackX 回退X偏移, fallbackY 回退Y偏移, isEven 是否偶数页, mirrorMargins 是否启用对称页边距
 // 返回: gfxgo.Rect 页面坐标系下的目标矩形
 func docxResolveAnchorRect(anc *WordAnchor, w, h, pageW, pageH, minY, maxY, pageContentL, pageContentR, baseL, baseR, anchorX, curY float64, fallbackX, fallbackY float64, isEven, mirrorMargins bool) gfxgo.Rect {
@@ -2668,8 +3231,12 @@ func docxResolveAnchorRect(anc *WordAnchor, w, h, pageW, pageH, minY, maxY, page
 		return gfxgo.RectXYWH(x, y, w, h)
 	}
 	if anc.PctWidth > 0 {
+		sizeRelH := strings.ToLower(strings.TrimSpace(anc.SizeRelFromH))
+		if sizeRelH == "" {
+			sizeRelH = strings.ToLower(strings.TrimSpace(anc.RelFromH))
+		}
 		refW := baseR - baseL
-		switch strings.ToLower(anc.RelFromH) {
+		switch sizeRelH {
 		case "page":
 			refW = pageW
 		case "margin":
@@ -2696,31 +3263,42 @@ func docxResolveAnchorRect(anc *WordAnchor, w, h, pageW, pageH, minY, maxY, page
 		}
 	}
 	if anc.PctHeight > 0 {
+		sizeRelV := strings.ToLower(strings.TrimSpace(anc.SizeRelFromV))
+		if sizeRelV == "" {
+			sizeRelV = strings.ToLower(strings.TrimSpace(anc.RelFromV))
+		}
 		refH := maxY - minY
-		switch strings.ToLower(anc.RelFromV) {
+		switch sizeRelV {
 		case "page":
 			refH = pageH
+		case "margin":
+			refH = maxY - minY
 		case "topmargin":
 			refH = minY
 		case "bottommargin":
 			refH = pageH - maxY
+		case "insidemargin":
+			if mirrorMargins && isEven {
+				refH = pageH - maxY
+			} else {
+				refH = minY
+			}
+		case "outsidemargin":
+			if mirrorMargins && isEven {
+				refH = minY
+			} else {
+				refH = pageH - maxY
+			}
 		}
 		if nh := refH * anc.PctHeight; nh > 1 {
 			h = nh
 		}
 	}
 	if anc.SimplePos && (anc.HasPosX || anc.HasPosY) {
-		x, y := anc.PosX, anc.PosY
-		if x+w > pageW && pageW > 0 {
-			x = math.Max(0, pageW-w)
-		}
-		if y+h > pageH && pageH > 0 {
-			y = math.Max(0, pageH-h)
-		}
-		return gfxgo.RectXYWH(x, y, w, h)
+		return gfxgo.RectXYWH(anc.PosX, anc.PosY, w, h)
 	}
 	refL, refR := baseL, baseR
-	switch strings.ToLower(anc.RelFromH) {
+	switch strings.ToLower(strings.TrimSpace(anc.RelFromH)) {
 	case "page":
 		refL, refR = 0, pageW
 	case "margin":
@@ -2752,7 +3330,7 @@ func docxResolveAnchorRect(anc *WordAnchor, w, h, pageW, pageH, minY, maxY, page
 	}
 	var x float64
 	if anc.AlignH != "" {
-		al := strings.ToLower(anc.AlignH)
+		al := strings.ToLower(strings.TrimSpace(anc.AlignH))
 		if al == "inside" {
 			if isEven {
 				al = "right"
@@ -2782,7 +3360,7 @@ func docxResolveAnchorRect(anc *WordAnchor, w, h, pageW, pageH, minY, maxY, page
 		x = refL + fallbackX
 	}
 	refT, refB := curY, maxY
-	switch strings.ToLower(anc.RelFromV) {
+	switch strings.ToLower(strings.TrimSpace(anc.RelFromV)) {
 	case "page":
 		refT, refB = 0, pageH
 	case "margin":
@@ -2791,12 +3369,38 @@ func docxResolveAnchorRect(anc *WordAnchor, w, h, pageW, pageH, minY, maxY, page
 		refT, refB = 0, minY
 	case "bottommargin":
 		refT, refB = maxY, pageH
+	case "insidemargin":
+		if mirrorMargins && isEven {
+			refT, refB = maxY, pageH
+		} else {
+			refT, refB = 0, minY
+		}
+	case "outsidemargin":
+		if mirrorMargins && isEven {
+			refT, refB = 0, minY
+		} else {
+			refT, refB = maxY, pageH
+		}
 	case "paragraph", "line":
 		refT, refB = curY, maxY
 	}
 	var y float64
 	if anc.AlignV != "" {
-		switch strings.ToLower(anc.AlignV) {
+		al := strings.ToLower(strings.TrimSpace(anc.AlignV))
+		if al == "inside" {
+			if isEven {
+				al = "bottom"
+			} else {
+				al = "top"
+			}
+		} else if al == "outside" {
+			if isEven {
+				al = "top"
+			} else {
+				al = "bottom"
+			}
+		}
+		switch al {
 		case "center":
 			y = refT + (refB-refT-h)*0.5
 		case "bottom":
@@ -2810,12 +3414,6 @@ func docxResolveAnchorRect(anc *WordAnchor, w, h, pageW, pageH, minY, maxY, page
 		y = refT + anc.PosY
 	} else {
 		y = refT + fallbackY
-	}
-	if x+w > pageW && pageW > 0 {
-		x = math.Max(0, pageW-w)
-	}
-	if y+h > pageH && pageH > 0 {
-		y = math.Max(0, pageH-h)
 	}
 	return gfxgo.RectXYWH(x, y, w, h)
 }
@@ -4256,10 +4854,12 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 					inPosV = true
 				}
 			case "sizeRelH":
+				anc.SizeRelFromH = sc.attrValue("relativeFrom")
 				if sc.kind == xmlStart {
 					inSizeH = true
 				}
 			case "sizeRelV":
+				anc.SizeRelFromV = sc.attrValue("relativeFrom")
 				if sc.kind == xmlStart {
 					inSizeV = true
 				}
@@ -5407,7 +6007,15 @@ func (p *docxParser) evalFieldInstruction(rawInstr, cachedResult string) (text s
 	case "=":
 		numFmt := fp.switches[`\#`]
 		if len(fp.args) > 0 {
-			if val, ok := docxEvalTableFormulaExpr(fp.args[0], nil, 0, 0); ok {
+			vars := make(map[string]float64, len(p.bookmarkTexts))
+			for k, sb := range p.bookmarkTexts {
+				if sb != nil {
+					if nv, ok := docxExtractCellNumeric(sb.String()); ok {
+						vars[strings.ToLower(strings.TrimSpace(k))] = nv
+					}
+				}
+			}
+			if val, ok := docxEvalTableFormulaExprWithVars(fp.args[0], nil, 0, 0, vars); ok {
 				return docxFormatFormulaNumber(val, numFmt), "", true, trimmedRaw, numFmt
 			}
 		}
@@ -5416,86 +6024,24 @@ func (p *docxParser) evalFieldInstruction(rawInstr, cachedResult string) (text s
 	return "", "", false, trimmedRaw, fmtSw
 }
 
-// resolveTableFormulas 对表格中未缓存的=公式域实时求值并回填对应单元格文本
+// resolveTableFormulas 对表格中未缓存的=公式域按依赖拓扑序求值并回填对应单元格文本
 // 入参: tbl 待求值表格对象
 func (p *docxParser) resolveTableFormulas(tbl *WordTable) {
 	if tbl == nil || len(tbl.Rows) == 0 {
 		return
 	}
-	hasFormula := false
-	for ri := range tbl.Rows {
-		for ci := range tbl.Rows[ri].Cells {
-			for bi := range tbl.Rows[ri].Cells[ci].Blocks {
-				bp := tbl.Rows[ri].Cells[ci].Blocks[bi].Paragraph
-				if bp == nil {
-					continue
-				}
-				for _, run := range bp.Runs {
-					if strings.HasPrefix(strings.TrimSpace(run.FieldInstr), "=") {
-						hasFormula = true
-						break
-					}
+	var vars map[string]float64
+	if len(p.bookmarkTexts) > 0 {
+		vars = make(map[string]float64, len(p.bookmarkTexts))
+		for k, sb := range p.bookmarkTexts {
+			if sb != nil {
+				if nv, ok := docxExtractCellNumeric(sb.String()); ok {
+					vars[strings.ToLower(strings.TrimSpace(k))] = nv
 				}
 			}
 		}
 	}
-	if !hasFormula {
-		return
-	}
-	grid := make([][]string, len(tbl.Rows))
-	for ri, row := range tbl.Rows {
-		col := row.GridBefore
-		for _, cell := range row.Cells {
-			span := max(cell.ColSpan, 1)
-			for len(grid[ri]) < col+span {
-				grid[ri] = append(grid[ri], "")
-			}
-			cellHasFormula := false
-			for _, blk := range cell.Blocks {
-				if blk.Paragraph == nil {
-					continue
-				}
-				for _, run := range blk.Paragraph.Runs {
-					if strings.HasPrefix(strings.TrimSpace(run.FieldInstr), "=") {
-						cellHasFormula = true
-						break
-					}
-				}
-			}
-			if !cellHasFormula {
-				grid[ri][col] = docxBlocksPlainText(cell.Blocks)
-			}
-			col += span
-		}
-	}
-	for ri := range tbl.Rows {
-		col := tbl.Rows[ri].GridBefore
-		for ci := range tbl.Rows[ri].Cells {
-			cell := &tbl.Rows[ri].Cells[ci]
-			span := max(cell.ColSpan, 1)
-			for bi := range cell.Blocks {
-				bp := cell.Blocks[bi].Paragraph
-				if bp == nil {
-					continue
-				}
-				for rIdx := range bp.Runs {
-					run := &bp.Runs[rIdx]
-					if strings.HasPrefix(strings.TrimSpace(run.FieldInstr), "=") {
-						fp := docxParseFieldInstruction(run.FieldInstr)
-						if len(fp.args) > 0 {
-							if val, ok := docxEvalTableFormula(fp.args[0], fp.switches[`\#`], grid, ri, col); ok {
-								run.Text = val
-								if col < len(grid[ri]) {
-									grid[ri][col] = val
-								}
-							}
-						}
-					}
-				}
-			}
-			col += span
-		}
-	}
+	docxEvalTableFormulasTopo(tbl, vars)
 }
 
 // buildImageElementsEx 将WordImage（含svgBlip、旋转翻转、预设裁剪、边框与像素/视觉效果）构建为场景元素
@@ -5807,6 +6353,7 @@ func (e *docxLayoutEngine) buildShapeElementsEx(sh *WordShape, x, y float64) ([]
 			fill = *sh.Fill
 		}
 		var under3D, over3D []SceneElement
+		drawPath := path
 		if sh.Shape3D != nil {
 			sp3 := dmlShape3DFromPublic(sh.Shape3D)
 			sc3 := dmlScene3DFromPublic(sh.Scene3D)
@@ -5816,6 +6363,7 @@ func (e *docxLayoutEngine) buildShapeElementsEx(sh *WordShape, x, y float64) ([]
 					th = themeDataFromPublic(e.doc.Theme)
 				}
 				under3D, over3D = dmlBuild3DExtrusionElements(path, fill, sp3, sc3, mat, th, nil, nil)
+				drawPath = dmlProject3DFrontPath(path, sc3, path.Bounds())
 			}
 		}
 		out = append(out, under3D...)
@@ -5823,7 +6371,7 @@ func (e *docxLayoutEngine) buildShapeElementsEx(sh *WordShape, x, y float64) ([]
 			out = append(out, SceneElement{
 				Kind: SceneElementPath,
 				Path: &ScenePath{
-					Path:     path,
+					Path:     drawPath,
 					Fill:     fill,
 					FillRule: gfxgo.FillNonZero,
 					Stroke:   sh.Stroke,
@@ -7198,6 +7746,15 @@ func (e *docxLayoutEngine) resolveFieldInstrDynamic(text, instr string, pb *docx
 func (e *docxLayoutEngine) resolvePageFieldsAndLinks(pb *docxPageBuilder, pageNum, totalPages, secPages int) {
 	var extraBody []SceneElement
 	fixElems := func(elems []SceneElement, isBody bool) {
+		type rowUpdate struct {
+			baseline float64
+			lineL    float64
+			lineR    float64
+			align    string
+		}
+		changedOldW := make(map[int]float64)
+		var pendingRows []rowUpdate
+		seenRow := make(map[string]bool)
 		for i := range elems {
 			if elems[i].Kind != SceneElementText || elems[i].Text == nil {
 				continue
@@ -7262,44 +7819,121 @@ func (e *docxLayoutEngine) resolvePageFieldsAndLinks(pb *docxPageBuilder, pageNu
 				}
 				continue
 			}
-			dw := rebuilt.Width - oldW
-			if math.Abs(dw) > 0.25 {
-				align := pb.lineAlignByY[int(math.Round(t.Baseline*2.0))]
-				switch align {
-				case "right":
-					rebuilt.X -= dw
-					for j := i - 1; j >= 0; j-- {
-						if elems[j].Kind == SceneElementText && elems[j].Text != nil && math.Abs(elems[j].Text.Baseline-t.Baseline) < 1.5 {
-							elems[j].Text.X -= dw
-						} else {
-							break
-						}
+			if math.Abs(rebuilt.Width-oldW) > 0.5 {
+				changedOldW[i] = oldW
+				align := rec.lineAlign
+				if align == "" {
+					align = pb.lineAlignByY[int(math.Round(t.Baseline*2.0))]
+				}
+				lineL, lineR := rec.lineAvailL, rec.lineAvailR
+				if lineR <= lineL {
+					lineL, lineR = e.pageContentX(pb)
+				}
+				rk := fmt.Sprintf("%d:%d:%d", int(math.Round(t.Baseline*2.0)), int(math.Round(lineL*2.0)), int(math.Round(lineR*2.0)))
+				if !seenRow[rk] {
+					seenRow[rk] = true
+					pendingRows = append(pendingRows, rowUpdate{baseline: t.Baseline, lineL: lineL, lineR: lineR, align: align})
+				}
+			}
+		}
+		for _, ru := range pendingRows {
+			type lineEntry struct {
+				idx  int
+				orig float64
+				gap  float64
+			}
+			var rowEntries []lineEntry
+			for j := range elems {
+				if elems[j].Kind != SceneElementText || elems[j].Text == nil {
+					continue
+				}
+				et := elems[j].Text
+				if math.Abs(et.Baseline-ru.baseline) > 1.5 {
+					continue
+				}
+				if et.X+et.Width < ru.lineL-4.0 || et.X > ru.lineR+4.0 {
+					continue
+				}
+				rowEntries = append(rowEntries, lineEntry{idx: j, orig: et.X})
+			}
+			sort.SliceStable(rowEntries, func(a, b int) bool {
+				return rowEntries[a].orig < rowEntries[b].orig
+			})
+			if len(rowEntries) == 0 {
+				continue
+			}
+			for k := 1; k < len(rowEntries); k++ {
+				prevIdx := rowEntries[k-1].idx
+				prevW := elems[prevIdx].Text.Width
+				if ow, ok := changedOldW[prevIdx]; ok {
+					prevW = ow
+				}
+				g := rowEntries[k].orig - (rowEntries[k-1].orig + prevW)
+				if g < 0 {
+					g = 0
+				}
+				rowEntries[k].gap = g
+			}
+			firstOrigX := rowEntries[0].orig
+			curX := firstOrigX
+			for k := range rowEntries {
+				if k > 0 {
+					curX += rowEntries[k].gap
+				}
+				curX += elems[rowEntries[k].idx].Text.Width
+			}
+			newTotalW := curX - firstOrigX
+			availW := ru.lineR - ru.lineL
+			if availW > 8.0 && newTotalW > availW+0.5 {
+				scaleX := availW / newTotalW
+				if scaleX < 0.35 {
+					scaleX = 0.35
+				}
+				for k := range rowEntries {
+					et := elems[rowEntries[k].idx].Text
+					if et.CharScaleX <= 0 {
+						et.CharScaleX = 1.0
 					}
-				case "center":
-					rebuilt.X -= dw * 0.5
-					for j := i - 1; j >= 0; j-- {
-						if elems[j].Kind == SceneElementText && elems[j].Text != nil && math.Abs(elems[j].Text.Baseline-t.Baseline) < 1.5 {
-							elems[j].Text.X -= dw * 0.5
-						} else {
-							break
-						}
+					et.CharScaleX *= scaleX
+					et.Width *= scaleX
+					for gi := range et.Glyphs {
+						et.Glyphs[gi].X *= scaleX
+						et.Glyphs[gi].XOffset *= scaleX
+						et.Glyphs[gi].Advance *= scaleX
 					}
-					for j := i + 1; j < len(elems); j++ {
-						if elems[j].Kind == SceneElementText && elems[j].Text != nil && math.Abs(elems[j].Text.Baseline-t.Baseline) < 1.5 {
-							elems[j].Text.X += dw * 0.5
-						} else {
-							break
-						}
-					}
-				default:
-					for j := i + 1; j < len(elems); j++ {
-						if elems[j].Kind == SceneElementText && elems[j].Text != nil && math.Abs(elems[j].Text.Baseline-t.Baseline) < 1.5 {
-							elems[j].Text.X += dw
-						} else {
-							break
+					rowEntries[k].gap *= scaleX
+				}
+				newTotalW *= scaleX
+			}
+			startX := firstOrigX
+			switch ru.align {
+			case "right":
+				startX = ru.lineR - newTotalW
+			case "center":
+				startX = ru.lineL + (availW-newTotalW)*0.5
+			default:
+				if startX+newTotalW > ru.lineR+0.5 && newTotalW <= availW+0.5 {
+					startX = math.Max(ru.lineL, ru.lineR-newTotalW)
+				}
+			}
+			placeX := startX
+			for k := range rowEntries {
+				if k > 0 {
+					placeX += rowEntries[k].gap
+				}
+				idx := rowEntries[k].idx
+				et := elems[idx].Text
+				oldEX := rowEntries[k].orig
+				et.X = placeX
+				_, wasChanged := changedOldW[idx]
+				if et.LinkURI != "" && (math.Abs(placeX-oldEX) > 0.25 || wasChanged) {
+					for li := range pb.links {
+						if pb.links[li].URI == et.LinkURI && math.Abs(pb.links[li].Bounds.Min.X-oldEX) < 2.5 && math.Abs(pb.links[li].Bounds.Min.Y-et.Y) < 4.0 {
+							pb.links[li].Bounds = gfxgo.RectXYWH(et.X, et.Y, et.Width, et.Height)
 						}
 					}
 				}
+				placeX += et.Width
 			}
 		}
 	}

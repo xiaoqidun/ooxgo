@@ -41,7 +41,7 @@ type docxAbortableWriter struct {
 	aborted bool
 }
 
-// WordStreamWriter 提供常数内存的超大DOCX流式写出器，支持明文零拷贝与全算法流式加密
+// WordStreamWriter 提供常数内存的超大DOCX流式写出器，支持明文零拷贝、模板增量流式追加与全算法流式加密
 type WordStreamWriter struct {
 	abortW             *docxAbortableWriter
 	cfg                writeConfig
@@ -73,8 +73,27 @@ type WordStreamWriter struct {
 	scratch            bytes.Buffer
 	flushedRels        map[string]int
 	flushedDefExt      map[string]bool
+	writtenParts       map[string]bool
+	srcPkg             *opcPackage
+	mainPart           string
+	mainCT             string
+	tplTrailingSectPr  []byte
+	tplSectPrDirty     bool
+	tplSettingsDirty   bool
+	tplDocRels         []opcRel
+	tplMaxFootnoteID   int
+	tplMaxEndnoteID    int
+	tplMaxCommentID    int
 	closed             bool
 	stickyErr          error
+}
+
+// docxStreamHFRef 描述模板sectPr中单个页眉或页脚引用标签
+type docxStreamHFRef struct {
+	isHeader bool
+	kind     string
+	rid      string
+	rawTag   string
 }
 
 // WordBlockReader 提供常数内存的DOCX正文块流式迭代器，逐块产出段落、表格与内容控件并追踪分节属性与跨段批注事件
@@ -163,7 +182,1106 @@ func NewWordStreamWriter(w io.Writer, opts ...WriteOption) (*WordStreamWriter, e
 		estPage:        1,
 		flushedRels:    make(map[string]int),
 		flushedDefExt:  make(map[string]bool),
+		writtenParts:   make(map[string]bool),
+		mainPart:       "word/document.xml",
+		mainCT:         ctWordMain,
 	}, nil
+}
+
+// NewWordStreamWriterFromReader 基于既有DOCX模板Reader创建模板增量流式写出器，原样保留全部未受管部件并以常数内存向正文尾部追加新块
+// 入参: w 目标输出流, src 源DOCX模板Reader（须保持打开直至写出器Close完成）, opts 写出选项列表
+// 返回: *WordStreamWriter 模板增量流式写出器实例, error 创建、格式或流式读取错误
+func NewWordStreamWriterFromReader(w io.Writer, src *Reader, opts ...WriteOption) (*WordStreamWriter, error) {
+	if w == nil || src == nil {
+		return nil, ErrNilArgument
+	}
+	if src.isClosed() {
+		return nil, os.ErrClosed
+	}
+	if src.format != FormatDOCX || src.pkg == nil {
+		return nil, ErrUnsupportedFormat
+	}
+	mainPart := "word/document.xml"
+	if rel, ok := src.pkg.firstRelByType("", relTypeOfficeDocument); ok {
+		if target := src.pkg.resolveTarget("", rel.Target); target != "" {
+			mainPart = cleanOPCPartPath(target)
+		}
+	}
+	mainCT := src.pkg.contentType(mainPart)
+	if mainCT == "" {
+		mainCT = ctWordMain
+	}
+	abortW := &docxAbortableWriter{w: w}
+	cfg := applyWriteOptions(opts)
+	sink, err := newOOXMLStreamSink(abortW, cfg)
+	if err != nil {
+		return nil, err
+	}
+	var bodyFile *os.File
+	var bodyMem *bytes.Buffer
+	var bodyDst io.Writer
+	if tmp, err := createTempFile("", "ooxgo-docx-body-*.xml"); err == nil {
+		bodyFile = tmp
+		bodyDst = tmp
+	} else {
+		bodyMem = &bytes.Buffer{}
+		bodyDst = bodyMem
+	}
+	cleanupFail := func(e error) (*WordStreamWriter, error) {
+		if bodyFile != nil {
+			name := bodyFile.Name()
+			_ = bodyFile.Close()
+			_ = os.Remove(name)
+		}
+		abortW.aborted = true
+		sink.Abort()
+		return nil, e
+	}
+	osw := newOPCStreamWriter(sink)
+	if cfg.hasCompressionLevel {
+		osw.setCompressionLevel(cfg.compressionLevel)
+	}
+	bw := bufio.NewWriterSize(bodyDst, docxStreamBufSize)
+	rc, err := src.pkg.openPart(mainPart)
+	if err != nil {
+		return cleanupFail(fmt.Errorf("open template main part %q: %w", mainPart, err))
+	}
+	trailingSectPr, err := docxStreamCopyTemplateBody(rc, bw)
+	_ = rc.Close()
+	if err != nil {
+		return cleanupFail(err)
+	}
+	curSec := docxDefaultSection()
+	if len(trailingSectPr) > 0 {
+		p := &docxParser{pkg: src.pkg, mainPart: mainPart, theme: builtinDefaultTheme}
+		subSc := newXMLScanner(trailingSectPr)
+		for subSc.next() {
+			if (subSc.kind == xmlStart || subSc.kind == xmlSelfClose) && subSc.isLocal("sectPr") {
+				sp := p.parseSectPr(subSc)
+				curSec = docxNormalizeSection(WordSection{
+					PageWidth:          sp.pageWidth,
+					PageHeight:         sp.pageHeight,
+					Landscape:          sp.landscape,
+					MarginTop:          sp.marginTop,
+					MarginBottom:       sp.marginBottom,
+					MarginLeft:         sp.marginLeft,
+					MarginRight:        sp.marginRight,
+					HeaderDist:         sp.headerDist,
+					FooterDist:         sp.footerDist,
+					DifferentFirst:     sp.differentFirst,
+					SectionType:        sp.sectionType,
+					Gutter:             sp.gutter,
+					GutterTop:          sp.gutterTop,
+					Columns:            sp.columns,
+					PageNumStart:       sp.pageNumStart,
+					HasPageNumStart:    sp.hasPageNumStart,
+					PageNumFormat:      sp.pageNumFormat,
+					PageBorders:        sp.pageBorders,
+					DocGrid:            sp.docGrid,
+					TextDirection:      sp.textDirection,
+					VerticalAlign:      sp.verticalAlign,
+					RTL:                sp.bidi,
+					FootnoteProperties: sp.footnoteProps,
+					EndnoteProperties:  sp.endnoteProps,
+					LineNumbers:        sp.lineNumbers,
+				})
+				break
+			}
+		}
+	}
+	maxAbsID, maxNumID := docxStreamScanTemplateNumberingIDs(src.pkg)
+	st := &docxWriterState{
+		ow:              newOPCWriter(),
+		srcPkg:          src.pkg,
+		nextDocPrID:     100001,
+		nextBookmarkID:  100001,
+		nextRevID:       100001,
+		nextParaID:      0x20000001,
+		baseNumID:       maxNumID,
+		baseAbstractID:  maxAbsID + 1,
+		partRelSeq:      make(map[string]int),
+		partRelCache:    make(map[string]string),
+		mediaCache:      make(map[string]string),
+		copiedSrcParts:  make(map[string]string),
+		numByListID:     make(map[int]int),
+		hfRIDCache:      make(map[*WordHeaderFooter]string),
+		commentReplies:  make(map[int][]int),
+		activeComments:  make(map[int]bool),
+		activeBookmarks: make(map[string]int),
+	}
+	tplDocRels, _ := src.pkg.partRelsList(mainPart)
+	maxRID := 0
+	for _, rel := range tplDocRels {
+		if n := docxStreamParseTrailingInt(rel.ID); n > maxRID {
+			maxRID = n
+		}
+	}
+	st.partRelSeq[cleanOPCPartPath(mainPart)] = maxRID
+	for _, auxPart := range []string{"word/footnotes.xml", "word/endnotes.xml", "word/comments.xml"} {
+		if auxRels, aerr := src.pkg.partRelsList(auxPart); aerr == nil {
+			auxMax := 0
+			for _, rel := range auxRels {
+				if n := docxStreamParseTrailingInt(rel.ID); n > auxMax {
+					auxMax = n
+				}
+			}
+			if auxMax > 0 {
+				st.partRelSeq[auxPart] = auxMax
+			}
+		}
+	}
+	docxStreamScanTemplateMaxIDs(src.pkg, st)
+	tplMaxFN := docxStreamScanTemplateMaxNoteID(src.pkg, "word/footnotes.xml", "footnote")
+	tplMaxEN := docxStreamScanTemplateMaxNoteID(src.pkg, "word/endnotes.xml", "endnote")
+	tplMaxCM := docxStreamScanTemplateMaxNoteID(src.pkg, "word/comments.xml", "comment")
+	return &WordStreamWriter{
+		abortW:            abortW,
+		cfg:               cfg,
+		sink:              sink,
+		osw:               osw,
+		bodyFile:          bodyFile,
+		bodyMem:           bodyMem,
+		bodyBuf:           bw,
+		st:                st,
+		curSec:            curSec,
+		usedBookmarks:     make(map[string]bool),
+		tocBookmarkSeq:    100001,
+		estPage:           1,
+		flushedRels:       make(map[string]int),
+		flushedDefExt:     make(map[string]bool),
+		writtenParts:      make(map[string]bool),
+		srcPkg:            src.pkg,
+		mainPart:          mainPart,
+		mainCT:            mainCT,
+		tplTrailingSectPr: trailingSectPr,
+		tplDocRels:        tplDocRels,
+		tplMaxFootnoteID:  tplMaxFN,
+		tplMaxEndnoteID:   tplMaxEN,
+		tplMaxCommentID:   tplMaxCM,
+	}, nil
+}
+
+// docxStreamParseTrailingInt 提取字符串末尾连续十进制数字（用于扫描既有rId与部件文件名最大序号）
+// 入参: s 目标字符串
+// 返回: int 末尾整数值，无末尾数字返回0
+func docxStreamParseTrailingInt(s string) int {
+	end := len(s)
+	for end > 0 && (s[end-1] < '0' || s[end-1] > '9') {
+		end--
+	}
+	if end == 0 {
+		return 0
+	}
+	start := end
+	for start > 0 && s[start-1] >= '0' && s[start-1] <= '9' {
+		start--
+	}
+	v, err := strconv.Atoi(s[start:end])
+	if err != nil || v < 0 {
+		return 0
+	}
+	return v
+}
+
+// docxStreamScanTemplateMaxIDs 扫描模板OPC包内现有媒体、图表、嵌入、图示、页眉页脚与字体部件最大序号以防追加冲突
+// 入参: pkg 模板OPC包, st 流式写出状态指针
+func docxStreamScanTemplateMaxIDs(pkg *opcPackage, st *docxWriterState) {
+	if pkg == nil || st == nil {
+		return
+	}
+	for _, name := range pkg.partNames() {
+		low := strings.ToLower(cleanOPCPartPath(name))
+		base := low
+		if slash := strings.LastIndexByte(base, '/'); slash >= 0 {
+			base = base[slash+1:]
+		}
+		if dot := strings.LastIndexByte(base, '.'); dot >= 0 {
+			base = base[:dot]
+		}
+		n := docxStreamParseTrailingInt(base)
+		switch {
+		case strings.HasPrefix(low, "word/media/"):
+			if n > st.nextMediaID {
+				st.nextMediaID = n
+			}
+		case strings.HasPrefix(low, "word/charts/"):
+			if n > st.nextChartID {
+				st.nextChartID = n
+			}
+		case strings.HasPrefix(low, "word/embeddings/"):
+			if n > st.nextEmbedID {
+				st.nextEmbedID = n
+			}
+		case strings.HasPrefix(low, "word/diagrams/"):
+			if n > st.nextSmartArtID {
+				st.nextSmartArtID = n
+			}
+		case strings.HasPrefix(low, "word/header"):
+			if n > st.nextHeaderID {
+				st.nextHeaderID = n
+			}
+		case strings.HasPrefix(low, "word/footer"):
+			if n > st.nextFooterID {
+				st.nextFooterID = n
+			}
+		case strings.HasPrefix(low, "word/fonts/"):
+			if n > st.nextFontID {
+				st.nextFontID = n
+			}
+		}
+	}
+}
+
+// docxStreamScanTemplateNumberingIDs 扫描模板word/numbering.xml中已占用的最大abstractNumId与numId
+// 入参: pkg 模板OPC包
+// 返回: int 最大abstractNumId, int 最大numId
+func docxStreamScanTemplateNumberingIDs(pkg *opcPackage) (int, int) {
+	if pkg == nil || !pkg.hasPart("word/numbering.xml") {
+		return 0, 0
+	}
+	data, err := pkg.readPart("word/numbering.xml")
+	if err != nil || len(data) == 0 {
+		return 0, 0
+	}
+	maxAbs, maxNum := 0, 0
+	sc := newXMLScanner(data)
+	for sc.next() {
+		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
+			continue
+		}
+		if sc.isLocal("abstractNum") {
+			if v, ok := parseIntBytes(attrOrEmpty(sc, "abstractNumId")); ok && int(v) > maxAbs {
+				maxAbs = int(v)
+			}
+		} else if sc.isLocal("num") {
+			if v, ok := parseIntBytes(attrOrEmpty(sc, "numId")); ok && int(v) > maxNum {
+				maxNum = int(v)
+			}
+		}
+	}
+	return maxAbs, maxNum
+}
+
+// docxStreamEnsureRootXMLNS 为模板<w:document>开标签补齐追加块所需的标准OOXML命名空间前缀声明
+// 入参: openTag 模板原始<w:document ...>开标签字节
+// 返回: []byte 补齐缺失命名空间后的开标签字节
+func docxStreamEnsureRootXMLNS(openTag []byte) []byte {
+	tagStr := string(openTag)
+	if !strings.HasSuffix(tagStr, ">") {
+		return openTag
+	}
+	reqNS := [][2]string{
+		{"xmlns:w=", docxNSWord},
+		{"xmlns:r=", docxNSRel},
+		{"xmlns:wp=", docxNSWP},
+		{"xmlns:wp14=", docxNSWP14},
+		{"xmlns:a=", docxNSDrawing},
+		{"xmlns:pic=", docxNSPic},
+		{"xmlns:wps=", docxNSWPS},
+		{"xmlns:wpg=", docxNSWPG},
+		{"xmlns:wpc=", docxNSWPC},
+		{"xmlns:c=", docxNSChart},
+		{"xmlns:cx=", docxNSCX},
+		{"xmlns:dgm=", docxNSDiagram},
+		{"xmlns:m=", docxNSMath},
+		{"xmlns:mc=", docxNSMC},
+		{"xmlns:v=", docxNSVML},
+		{"xmlns:o=", docxNSOffice},
+		{"xmlns:w10=", docxNSW10},
+		{"xmlns:w14=", docxNSW14},
+		{"xmlns:w15=", docxNSW15},
+		{"xmlns:w16cex=", docxNSW16CEX},
+	}
+	var add strings.Builder
+	for _, pair := range reqNS {
+		if !strings.Contains(tagStr, pair[0]) {
+			add.WriteByte(' ')
+			add.WriteString(pair[0])
+			add.WriteByte('"')
+			add.WriteString(pair[1])
+			add.WriteByte('"')
+		}
+	}
+	if add.Len() == 0 {
+		return openTag
+	}
+	var out bytes.Buffer
+	out.Grow(len(openTag) + add.Len())
+	out.WriteString(tagStr[:len(tagStr)-1])
+	out.WriteString(add.String())
+	out.WriteByte('>')
+	return out.Bytes()
+}
+
+// docxStreamTagLocalName 提取XML原始标签字节的本地元素名及起止自闭合标记
+// 入参: tag 完整<...>标签字节
+// 返回: string 标签本地名, bool 是否结束标签, bool 是否自闭合标签
+func docxStreamTagLocalName(tag []byte) (string, bool, bool) {
+	if len(tag) < 3 || tag[0] != '<' || tag[len(tag)-1] != '>' {
+		return "", false, false
+	}
+	if tag[1] == '?' || tag[1] == '!' {
+		return "", false, true
+	}
+	isEnd := tag[1] == '/'
+	isSelf := !isEnd && tag[len(tag)-2] == '/'
+	i := 1
+	if isEnd {
+		i = 2
+	}
+	for i < len(tag)-1 && (tag[i] == ' ' || tag[i] == '\t' || tag[i] == '\r' || tag[i] == '\n') {
+		i++
+	}
+	start := i
+	for i < len(tag)-1 && tag[i] != ' ' && tag[i] != '\t' && tag[i] != '\r' && tag[i] != '\n' && tag[i] != '/' && tag[i] != '>' {
+		i++
+	}
+	name := string(tag[start:i])
+	if colon := strings.IndexByte(name, ':'); colon >= 0 {
+		name = name[colon+1:]
+	}
+	return name, isEnd, isSelf
+}
+
+// docxStreamCopyTemplateBody 以常数内存逐标签流式拷贝模板document.xml至</w:body>前，并剥离返回末尾直接子元素<w:sectPr>
+// 入参: src 模板document.xml可读流, dst 目标缓冲写出器
+// 返回: []byte 剥离出的模板末尾<w:sectPr>原始XML字节, error 流读取或写入错误
+func docxStreamCopyTemplateBody(src io.Reader, dst *bufio.Writer) ([]byte, error) {
+	br := bufio.NewReaderSize(src, docxStreamBufSize)
+	if bom, err := br.Peek(3); err == nil && len(bom) == 3 && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF {
+		_, _ = br.Discard(3)
+	}
+	var pendingSectPr bytes.Buffer
+	capturingSectPr := false
+	sectPrDepth := 0
+	inBody := false
+	bodyDepth := 0
+	rootSeen := false
+	writeOut := func(p []byte) error {
+		if len(p) == 0 {
+			return nil
+		}
+		if capturingSectPr {
+			pendingSectPr.Write(p)
+			return nil
+		}
+		_, err := dst.Write(p)
+		return err
+	}
+	flushPendingSectPr := func() error {
+		if pendingSectPr.Len() > 0 {
+			if _, err := dst.Write(pendingSectPr.Bytes()); err != nil {
+				return err
+			}
+			pendingSectPr.Reset()
+		}
+		return nil
+	}
+	var tagBuf bytes.Buffer
+	for {
+		chunk, err := br.ReadSlice('<')
+		if len(chunk) > 0 {
+			hasLT := chunk[len(chunk)-1] == '<'
+			textPart := chunk
+			if hasLT {
+				textPart = chunk[:len(chunk)-1]
+			}
+			if werr := writeOut(textPart); werr != nil {
+				return nil, werr
+			}
+			if !hasLT {
+				if err == bufio.ErrBufferFull {
+					continue
+				}
+				if err == io.EOF {
+					break
+				}
+				return nil, err
+			}
+			tagBuf.Reset()
+			tagBuf.WriteByte('<')
+			inQuote := byte(0)
+			for {
+				b, rerr := br.ReadByte()
+				if rerr != nil {
+					return nil, rerr
+				}
+				tagBuf.WriteByte(b)
+				if tagBuf.Len() == 4 && bytes.Equal(tagBuf.Bytes(), []byte("<!--")) {
+					for {
+						cb, cerr := br.ReadByte()
+						if cerr != nil {
+							return nil, cerr
+						}
+						tagBuf.WriteByte(cb)
+						if tagBuf.Len() >= 7 && bytes.HasSuffix(tagBuf.Bytes(), []byte("-->")) {
+							break
+						}
+					}
+					break
+				}
+				if tagBuf.Len() == 9 && bytes.Equal(tagBuf.Bytes(), []byte("<![CDATA[")) {
+					for {
+						cb, cerr := br.ReadByte()
+						if cerr != nil {
+							return nil, cerr
+						}
+						tagBuf.WriteByte(cb)
+						if tagBuf.Len() >= 12 && bytes.HasSuffix(tagBuf.Bytes(), []byte("]]>")) {
+							break
+						}
+					}
+					break
+				}
+				if inQuote != 0 {
+					if b == inQuote {
+						inQuote = 0
+					}
+					continue
+				}
+				if b == '"' || b == '\'' {
+					inQuote = b
+					continue
+				}
+				if b == '>' {
+					break
+				}
+			}
+			rawTag := tagBuf.Bytes()
+			local, isEnd, isSelf := docxStreamTagLocalName(rawTag)
+			if !rootSeen && local == "document" && !isEnd {
+				rootSeen = true
+				enriched := docxStreamEnsureRootXMLNS(rawTag)
+				if _, werr := dst.Write(enriched); werr != nil {
+					return nil, werr
+				}
+				continue
+			}
+			if !inBody {
+				if local == "body" && !isEnd {
+					inBody = true
+					bodyDepth = 1
+					if isSelf {
+						if _, werr := dst.WriteString(`<w:body>`); werr != nil {
+							return nil, werr
+						}
+						return nil, nil
+					}
+				}
+				if _, werr := dst.Write(rawTag); werr != nil {
+					return nil, werr
+				}
+				continue
+			}
+			if capturingSectPr {
+				pendingSectPr.Write(rawTag)
+				if !isSelf {
+					if isEnd {
+						sectPrDepth--
+					} else if local != "" {
+						sectPrDepth++
+					}
+				}
+				if sectPrDepth <= 0 {
+					capturingSectPr = false
+				}
+				continue
+			}
+			if isEnd {
+				bodyDepth--
+				if bodyDepth <= 0 && local == "body" {
+					return bytes.Clone(pendingSectPr.Bytes()), nil
+				}
+				if _, werr := dst.Write(rawTag); werr != nil {
+					return nil, werr
+				}
+				continue
+			}
+			if bodyDepth == 1 && local == "sectPr" {
+				if werr := flushPendingSectPr(); werr != nil {
+					return nil, werr
+				}
+				pendingSectPr.Write(rawTag)
+				if !isSelf {
+					capturingSectPr = true
+					sectPrDepth = 1
+				}
+				continue
+			}
+			if bodyDepth == 1 && local != "" {
+				if werr := flushPendingSectPr(); werr != nil {
+					return nil, werr
+				}
+			}
+			if !isSelf && local != "" {
+				bodyDepth++
+			}
+			if _, werr := dst.Write(rawTag); werr != nil {
+				return nil, werr
+			}
+		} else {
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if !inBody {
+		return nil, fmt.Errorf("template document missing <w:body>")
+	}
+	return bytes.Clone(pendingSectPr.Bytes()), nil
+}
+
+// docxStreamMergeNumberingXML 按CT_Numbering Schema顺序将新列表定义合并插入模板word/numbering.xml（abstractNum在首个num前，num在结尾前）
+// 入参: orig 模板原始numbering.xml字节, extra 新生成的numbering.xml字节
+// 返回: []byte 合并后的numbering.xml字节
+func docxStreamMergeNumberingXML(orig, extra []byte) []byte {
+	if len(orig) == 0 {
+		return extra
+	}
+	if len(extra) == 0 {
+		return orig
+	}
+	origExpanded := docxStreamExpandSelfClosingRoot(orig, "numbering")
+	closeIdx := docxStreamFindClosingTag(origExpanded, "numbering")
+	if closeIdx < 0 {
+		return orig
+	}
+	picBullets, absNums, nums := docxStreamSplitNumberingParts(extra)
+	if len(picBullets) == 0 && len(absNums) == 0 && len(nums) == 0 {
+		return orig
+	}
+	firstAbs := docxStreamFindTopElement(origExpanded, "abstractNum")
+	firstNum := docxStreamFindTopElement(origExpanded, "num")
+	firstCleanup := docxStreamFindTopElement(origExpanded, "numIdMacAtCleanup")
+	numIns := closeIdx
+	if firstCleanup >= 0 && firstCleanup < numIns {
+		numIns = firstCleanup
+	}
+	absIns := numIns
+	if firstNum >= 0 && firstNum < absIns {
+		absIns = firstNum
+	}
+	picIns := absIns
+	if firstAbs >= 0 && firstAbs < picIns {
+		picIns = firstAbs
+	}
+	var out bytes.Buffer
+	out.Grow(len(origExpanded) + len(picBullets) + len(absNums) + len(nums))
+	out.Write(origExpanded[:picIns])
+	out.Write(picBullets)
+	out.Write(origExpanded[picIns:absIns])
+	out.Write(absNums)
+	out.Write(origExpanded[absIns:numIns])
+	out.Write(nums)
+	out.Write(origExpanded[numIns:])
+	return out.Bytes()
+}
+
+// docxStreamSplitNumberingParts 从numbering.xml中分别提取顶层numPicBullet、abstractNum与num元素片段
+// 入参: data numbering.xml原始字节
+// 返回: []byte numPicBullet片段, []byte abstractNum片段, []byte num片段
+func docxStreamSplitNumberingParts(data []byte) ([]byte, []byte, []byte) {
+	var picBuf, absBuf, numBuf bytes.Buffer
+	depth := 0
+	pos := 0
+	for pos < len(data) {
+		lt := bytes.IndexByte(data[pos:], '<')
+		if lt < 0 {
+			break
+		}
+		tagStart := pos + lt
+		gt := docxStreamFindTagEnd(data, tagStart)
+		if gt < 0 {
+			break
+		}
+		rawTag := data[tagStart : gt+1]
+		local, isEnd, isSelf := docxStreamTagLocalName(rawTag)
+		pos = gt + 1
+		if local == "" {
+			continue
+		}
+		if isEnd {
+			if depth > 0 {
+				depth--
+			}
+			continue
+		}
+		if depth == 1 && (local == "numPicBullet" || local == "abstractNum" || local == "num") {
+			elemEnd := pos
+			if !isSelf {
+				subDepth := 1
+				for pos < len(data) && subDepth > 0 {
+					slt := bytes.IndexByte(data[pos:], '<')
+					if slt < 0 {
+						pos = len(data)
+						break
+					}
+					sStart := pos + slt
+					sEnd := docxStreamFindTagEnd(data, sStart)
+					if sEnd < 0 {
+						pos = len(data)
+						break
+					}
+					sLocal, sIsEnd, sIsSelf := docxStreamTagLocalName(data[sStart : sEnd+1])
+					pos = sEnd + 1
+					if sLocal == "" || sIsSelf {
+						continue
+					}
+					if sIsEnd {
+						subDepth--
+					} else {
+						subDepth++
+					}
+				}
+				elemEnd = pos
+			}
+			elem := data[tagStart:elemEnd]
+			switch local {
+			case "numPicBullet":
+				picBuf.Write(elem)
+			case "abstractNum":
+				absBuf.Write(elem)
+			case "num":
+				numBuf.Write(elem)
+			}
+			continue
+		}
+		if !isSelf {
+			depth++
+		}
+	}
+	return picBuf.Bytes(), absBuf.Bytes(), numBuf.Bytes()
+}
+
+// docxStreamFindTagEnd 查找从tagStart开始的XML标签结束符'>'索引，正确跳过注释、CDATA与引号
+// 入参: data XML字节切片, tagStart '<'所在偏移
+// 返回: int '>'所在偏移，未找到返回-1
+func docxStreamFindTagEnd(data []byte, tagStart int) int {
+	if tagStart < 0 || tagStart >= len(data) || data[tagStart] != '<' {
+		return -1
+	}
+	if tagStart+4 <= len(data) && bytes.Equal(data[tagStart:tagStart+4], []byte("<!--")) {
+		if idx := bytes.Index(data[tagStart+4:], []byte("-->")); idx >= 0 {
+			return tagStart + 4 + idx + 2
+		}
+		return -1
+	}
+	if tagStart+9 <= len(data) && bytes.Equal(data[tagStart:tagStart+9], []byte("<![CDATA[")) {
+		if idx := bytes.Index(data[tagStart+9:], []byte("]]>")); idx >= 0 {
+			return tagStart + 9 + idx + 2
+		}
+		return -1
+	}
+	inQuote := byte(0)
+	for i := tagStart + 1; i < len(data); i++ {
+		b := data[i]
+		if inQuote != 0 {
+			if b == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		if b == '"' || b == '\'' {
+			inQuote = b
+			continue
+		}
+		if b == '>' {
+			return i
+		}
+	}
+	return -1
+}
+
+// docxStreamFindTopElement 在XML字节中查找根元素下首个指定本地名的直接子元素起始偏移
+// 入参: data XML字节切片, targetLocal 目标子元素本地名
+// 返回: int 起始字节偏移，未找到返回-1
+func docxStreamFindTopElement(data []byte, targetLocal string) int {
+	depth := 0
+	pos := 0
+	for pos < len(data) {
+		lt := bytes.IndexByte(data[pos:], '<')
+		if lt < 0 {
+			break
+		}
+		tagStart := pos + lt
+		gt := docxStreamFindTagEnd(data, tagStart)
+		if gt < 0 {
+			break
+		}
+		local, isEnd, isSelf := docxStreamTagLocalName(data[tagStart : gt+1])
+		pos = gt + 1
+		if local == "" {
+			continue
+		}
+		if isEnd {
+			if depth > 0 {
+				depth--
+			}
+			continue
+		}
+		if depth == 1 && local == targetLocal {
+			return tagStart
+		}
+		if !isSelf {
+			depth++
+		}
+	}
+	return -1
+}
+
+// docxStreamFindClosingTag 查找指定本地名的最末结束标签起始偏移
+// 入参: data XML字节切片, rootLocal 根元素本地名
+// 返回: int 结束标签起始偏移，未找到返回-1
+func docxStreamFindClosingTag(data []byte, rootLocal string) int {
+	last := -1
+	pos := 0
+	for pos < len(data) {
+		lt := bytes.IndexByte(data[pos:], '<')
+		if lt < 0 {
+			break
+		}
+		tagStart := pos + lt
+		gt := docxStreamFindTagEnd(data, tagStart)
+		if gt < 0 {
+			break
+		}
+		local, isEnd, _ := docxStreamTagLocalName(data[tagStart : gt+1])
+		pos = gt + 1
+		if isEnd && local == rootLocal {
+			last = tagStart
+		}
+	}
+	return last
+}
+
+// docxStreamExpandSelfClosingRoot 将自闭合根元素（如<w:numbering .../>）展开为成对起止标签
+// 入参: data XML字节切片, rootLocal 根元素本地名
+// 返回: []byte 展开后的XML字节切片
+func docxStreamExpandSelfClosingRoot(data []byte, rootLocal string) []byte {
+	pos := 0
+	for pos < len(data) {
+		lt := bytes.IndexByte(data[pos:], '<')
+		if lt < 0 {
+			break
+		}
+		tagStart := pos + lt
+		gt := docxStreamFindTagEnd(data, tagStart)
+		if gt < 0 {
+			break
+		}
+		rawTag := data[tagStart : gt+1]
+		local, isEnd, isSelf := docxStreamTagLocalName(rawTag)
+		pos = gt + 1
+		if local == "" || isEnd {
+			continue
+		}
+		if local == rootLocal && isSelf && len(rawTag) >= 4 {
+			i := 1
+			for i < len(rawTag)-1 && (rawTag[i] == ' ' || rawTag[i] == '\t' || rawTag[i] == '\r' || rawTag[i] == '\n') {
+				i++
+			}
+			nameStart := i
+			for i < len(rawTag)-1 && rawTag[i] != ' ' && rawTag[i] != '\t' && rawTag[i] != '\r' && rawTag[i] != '\n' && rawTag[i] != '/' && rawTag[i] != '>' {
+				i++
+			}
+			fullName := rawTag[nameStart:i]
+			var out bytes.Buffer
+			out.Grow(len(data) + len(fullName) + 4)
+			out.Write(data[:gt-1])
+			out.WriteByte('>')
+			out.WriteString("</")
+			out.Write(fullName)
+			out.WriteByte('>')
+			out.Write(data[gt+1:])
+			return out.Bytes()
+		}
+		break
+	}
+	return data
+}
+
+// docxStreamScanTemplateMaxNoteID 扫描模板footnotes/endnotes/comments部件中已有条目的最大数字ID
+// 入参: pkg 模板OPC包, partPath 目标部件路径, itemLocal 条目元素本地名
+// 返回: int 最大正整数ID，无部件或无条目返回0
+func docxStreamScanTemplateMaxNoteID(pkg *opcPackage, partPath, itemLocal string) int {
+	if pkg == nil || !pkg.hasPart(partPath) {
+		return 0
+	}
+	data, err := pkg.readPart(partPath)
+	if err != nil || len(data) == 0 {
+		return 0
+	}
+	maxID := 0
+	sc := newXMLScanner(data)
+	for sc.next() {
+		if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal(itemLocal) {
+			if v, ok := parseIntBytes(attrOrEmpty(sc, "id")); ok && int(v) > maxID {
+				maxID = int(v)
+			}
+		}
+	}
+	return maxID
+}
+
+// docxStreamEnsureRootTagXMLNS 为XML文档根开标签补齐缺失的标准OOXML命名空间前缀声明
+// 入参: data XML原始字节切片, rootLocal 根元素本地名
+// 返回: []byte 补齐命名空间后的XML字节切片
+func docxStreamEnsureRootTagXMLNS(data []byte, rootLocal string) []byte {
+	pos := 0
+	for pos < len(data) {
+		lt := bytes.IndexByte(data[pos:], '<')
+		if lt < 0 {
+			break
+		}
+		tagStart := pos + lt
+		gt := docxStreamFindTagEnd(data, tagStart)
+		if gt < 0 {
+			break
+		}
+		rawTag := data[tagStart : gt+1]
+		local, isEnd, _ := docxStreamTagLocalName(rawTag)
+		pos = gt + 1
+		if local == "" || isEnd {
+			continue
+		}
+		if local == rootLocal {
+			enriched := docxStreamEnsureRootXMLNS(rawTag)
+			if len(enriched) == len(rawTag) {
+				return data
+			}
+			var out bytes.Buffer
+			out.Grow(len(data) + len(enriched) - len(rawTag))
+			out.Write(data[:tagStart])
+			out.Write(enriched)
+			out.Write(data[gt+1:])
+			return out.Bytes()
+		}
+		break
+	}
+	return data
+}
+
+// docxStreamMergeNotesXML 将新生成的正ID脚注或尾注条目安全合并入模板已有footnotes.xml或endnotes.xml末尾
+// 入参: orig 模板原始XML字节, extra 新生成的完整XML字节, rootLocal 根元素本地名, itemLocal 条目元素本地名
+// 返回: []byte 合并后的完整XML字节切片
+func docxStreamMergeNotesXML(orig, extra []byte, rootLocal, itemLocal string) []byte {
+	if len(orig) == 0 {
+		return extra
+	}
+	if len(extra) == 0 {
+		return orig
+	}
+	origExp := docxStreamEnsureRootTagXMLNS(docxStreamExpandSelfClosingRoot(orig, rootLocal), rootLocal)
+	closeIdx := docxStreamFindClosingTag(origExp, rootLocal)
+	if closeIdx < 0 {
+		return orig
+	}
+	var addBuf bytes.Buffer
+	depth := 0
+	pos := 0
+	for pos < len(extra) {
+		lt := bytes.IndexByte(extra[pos:], '<')
+		if lt < 0 {
+			break
+		}
+		tagStart := pos + lt
+		gt := docxStreamFindTagEnd(extra, tagStart)
+		if gt < 0 {
+			break
+		}
+		rawTag := extra[tagStart : gt+1]
+		local, isEnd, isSelf := docxStreamTagLocalName(rawTag)
+		pos = gt + 1
+		if local == "" {
+			continue
+		}
+		if isEnd {
+			if depth > 0 {
+				depth--
+			}
+			continue
+		}
+		if depth == 1 && local == itemLocal {
+			elemEnd := pos
+			if !isSelf {
+				subDepth := 1
+				for pos < len(extra) && subDepth > 0 {
+					slt := bytes.IndexByte(extra[pos:], '<')
+					if slt < 0 {
+						pos = len(extra)
+						break
+					}
+					sStart := pos + slt
+					sEnd := docxStreamFindTagEnd(extra, sStart)
+					if sEnd < 0 {
+						pos = len(extra)
+						break
+					}
+					sLocal, sIsEnd, sIsSelf := docxStreamTagLocalName(extra[sStart : sEnd+1])
+					pos = sEnd + 1
+					if sLocal == "" || sIsSelf {
+						continue
+					}
+					if sIsEnd {
+						subDepth--
+					} else {
+						subDepth++
+					}
+				}
+				elemEnd = pos
+			}
+			if !bytes.Contains(rawTag, []byte(`type="separator"`)) && !bytes.Contains(rawTag, []byte(`type="continuationSeparator"`)) && !bytes.Contains(rawTag, []byte(`type="continuationNotice"`)) {
+				addBuf.Write(extra[tagStart:elemEnd])
+			}
+			continue
+		}
+		if !isSelf {
+			depth++
+		}
+	}
+	if addBuf.Len() == 0 {
+		return orig
+	}
+	var out bytes.Buffer
+	out.Grow(len(origExp) + addBuf.Len())
+	out.Write(origExp[:closeIdx])
+	out.Write(addBuf.Bytes())
+	out.Write(origExp[closeIdx:])
+	return out.Bytes()
+}
+
+// docxStreamMergeRootInnerXML 将extra根元素内全部子元素追加合并到模板orig根元素结束标签前
+// 入参: orig 模板原始XML字节, extra 新生成的完整XML字节, rootLocal 根元素本地名, ensureWordNS 是否补齐Word标准命名空间
+// 返回: []byte 合并后的完整XML字节切片
+func docxStreamMergeRootInnerXML(orig, extra []byte, rootLocal string, ensureWordNS bool) []byte {
+	if len(orig) == 0 {
+		return extra
+	}
+	if len(extra) == 0 {
+		return orig
+	}
+	origExp := docxStreamExpandSelfClosingRoot(orig, rootLocal)
+	if ensureWordNS {
+		origExp = docxStreamEnsureRootTagXMLNS(origExp, rootLocal)
+	}
+	closeIdx := docxStreamFindClosingTag(origExp, rootLocal)
+	if closeIdx < 0 {
+		return orig
+	}
+	exClose := docxStreamFindClosingTag(extra, rootLocal)
+	if exClose < 0 {
+		return orig
+	}
+	innerStart := -1
+	pos := 0
+	for pos < exClose {
+		lt := bytes.IndexByte(extra[pos:exClose], '<')
+		if lt < 0 {
+			break
+		}
+		tagStart := pos + lt
+		gt := docxStreamFindTagEnd(extra, tagStart)
+		if gt < 0 || gt >= exClose {
+			break
+		}
+		local, isEnd, isSelf := docxStreamTagLocalName(extra[tagStart : gt+1])
+		pos = gt + 1
+		if local == "" || isEnd {
+			continue
+		}
+		if local == rootLocal && !isSelf {
+			innerStart = gt + 1
+		}
+		break
+	}
+	if innerStart < 0 || innerStart >= exClose {
+		return orig
+	}
+	var out bytes.Buffer
+	out.Grow(len(origExp) + (exClose - innerStart))
+	out.Write(origExp[:closeIdx])
+	out.Write(extra[innerStart:exClose])
+	out.Write(origExp[closeIdx:])
+	return out.Bytes()
+}
+
+// docxStreamExtractSectHFRefs 从sectPr原始XML中提取全部headerReference与footerReference引用标签
+// 入参: sectPr sectPr原始XML字节
+// 返回: []docxStreamHFRef 提取到的页眉页脚引用列表
+func docxStreamExtractSectHFRefs(sectPr []byte) []docxStreamHFRef {
+	if len(sectPr) == 0 {
+		return nil
+	}
+	var refs []docxStreamHFRef
+	pos := 0
+	for pos < len(sectPr) {
+		lt := bytes.IndexByte(sectPr[pos:], '<')
+		if lt < 0 {
+			break
+		}
+		tagStart := pos + lt
+		gt := docxStreamFindTagEnd(sectPr, tagStart)
+		if gt < 0 {
+			break
+		}
+		rawTag := sectPr[tagStart : gt+1]
+		local, isEnd, _ := docxStreamTagLocalName(rawTag)
+		pos = gt + 1
+		if isEnd || (local != "headerReference" && local != "footerReference") {
+			continue
+		}
+		sc := newXMLScanner(rawTag)
+		kind := "default"
+		rid := ""
+		if sc.next() {
+			if tp := strings.ToLower(strings.TrimSpace(sc.attrValue("type"))); tp != "" {
+				kind = tp
+			}
+			rid = strings.TrimSpace(sc.attrValue("id"))
+		}
+		refs = append(refs, docxStreamHFRef{
+			isHeader: local == "headerReference",
+			kind:     kind,
+			rid:      rid,
+			rawTag:   string(rawTag),
+		})
+	}
+	return refs
+}
+
+// docxStreamPreserveSectHFRefs 将模板原sectPr中未被本次新sectPr覆盖的headerReference/footerReference插回新sectPr头部
+// 入参: newSectXML 新生成的sectPr XML字符串, origSectPr 模板原始sectPr字节
+// 返回: string 保留模板未覆写页眉页脚引用后的sectPr XML字符串
+func docxStreamPreserveSectHFRefs(newSectXML string, origSectPr []byte) string {
+	origRefs := docxStreamExtractSectHFRefs(origSectPr)
+	if len(origRefs) == 0 {
+		return newSectXML
+	}
+	type hfKey struct {
+		isHeader bool
+		kind     string
+	}
+	present := make(map[hfKey]bool, 6)
+	for _, r := range docxStreamExtractSectHFRefs([]byte(newSectXML)) {
+		present[hfKey{isHeader: r.isHeader, kind: r.kind}] = true
+	}
+	var inject strings.Builder
+	for _, r := range origRefs {
+		if !present[hfKey{isHeader: r.isHeader, kind: r.kind}] {
+			inject.WriteString(r.rawTag)
+		}
+	}
+	if inject.Len() == 0 {
+		return newSectXML
+	}
+	openEnd := strings.IndexByte(newSectXML, '>')
+	if openEnd < 0 {
+		return newSectXML
+	}
+	return newSectXML[:openEnd+1] + inject.String() + newSectXML[openEnd+1:]
 }
 
 // Write 将字节透传写入底层目标流并累计写入字节数，中止状态下拒绝输出
@@ -191,12 +1309,22 @@ func (w *WordStreamWriter) BytesWritten() int64 {
 	return n
 }
 
+// docPart 返回当前流式写出器目标主文档OPC部件路径
+// 返回: string 主文档部件路径
+func (w *WordStreamWriter) docPart() string {
+	if w != nil && w.mainPart != "" {
+		return w.mainPart
+	}
+	return "word/document.xml"
+}
+
 // SetPageSetup 设置当前活跃节的页面尺寸、边距、方向、多栏、装订线与网格参数
 // 入参: sec 页面与分节配置
 func (w *WordStreamWriter) SetPageSetup(sec WordSection) {
 	if w == nil || w.closed {
 		return
 	}
+	w.tplSectPrDirty = true
 	hdr := w.curSec.Header
 	ftr := w.curSec.Footer
 	fHdr := w.curSec.FirstHeader
@@ -237,6 +1365,7 @@ func (w *WordStreamWriter) SetHeader(kind string, hf *WordHeaderFooter) {
 	if w == nil || w.closed {
 		return
 	}
+	w.tplSectPrDirty = true
 	var ptr *WordHeaderFooter
 	if hf != nil && len(hf.Blocks) > 0 {
 		cp := WordHeaderFooter{Blocks: docxCloneBlocks(hf.Blocks)}
@@ -265,6 +1394,7 @@ func (w *WordStreamWriter) SetFooter(kind string, hf *WordHeaderFooter) {
 	if w == nil || w.closed {
 		return
 	}
+	w.tplSectPrDirty = true
 	var ptr *WordHeaderFooter
 	if hf != nil && len(hf.Blocks) > 0 {
 		cp := WordHeaderFooter{Blocks: docxCloneBlocks(hf.Blocks)}
@@ -335,6 +1465,7 @@ func (w *WordStreamWriter) SetProtection(prot *WordProtection) {
 	if w == nil || w.closed {
 		return
 	}
+	w.tplSettingsDirty = true
 	if prot == nil {
 		w.protection = nil
 		return
@@ -363,6 +1494,7 @@ func (w *WordStreamWriter) SetDocVar(name, val string) {
 	if w == nil || w.closed || name == "" {
 		return
 	}
+	w.tplSettingsDirty = true
 	if w.docVars == nil {
 		w.docVars = make(map[string]string)
 	}
@@ -375,6 +1507,7 @@ func (w *WordStreamWriter) SetDocVars(vars map[string]string) {
 	if w == nil || w.closed {
 		return
 	}
+	w.tplSettingsDirty = true
 	if len(vars) == 0 {
 		w.docVars = nil
 		return
@@ -393,6 +1526,7 @@ func (w *WordStreamWriter) SetEvenAndOddHeaders(enable bool) {
 	if w == nil || w.closed {
 		return
 	}
+	w.tplSettingsDirty = true
 	w.evenOdd = enable
 }
 
@@ -402,6 +1536,7 @@ func (w *WordStreamWriter) SetTrackRevisions(enable bool) {
 	if w == nil || w.closed {
 		return
 	}
+	w.tplSettingsDirty = true
 	w.trackRevisions = enable
 }
 
@@ -425,6 +1560,7 @@ func (w *WordStreamWriter) SetWatermarkWithOptions(opts WordWatermarkOptions) {
 	if w == nil || w.closed {
 		return
 	}
+	w.tplSectPrDirty = true
 	if opts.Image == nil && opts.Text == "" {
 		w.watermarkOpts = nil
 		return
@@ -436,11 +1572,42 @@ func (w *WordStreamWriter) SetWatermarkWithOptions(opts WordWatermarkOptions) {
 	w.watermarkOpts = &cp
 }
 
-// applyWatermarkToSection 将已配置的水印挂载到指定节的页眉背景层（幂等去重，不重复叠加）
+// applyWatermarkToSection 将已配置的水印挂载到指定节的页眉背景层（幂等去重，不重复叠加，模板模式下保留原默认页眉内容）
 // 入参: sec 目标节指针
 func (w *WordStreamWriter) applyWatermarkToSection(sec *WordSection) {
 	if w == nil || w.watermarkOpts == nil || sec == nil {
 		return
+	}
+	if w.srcPkg != nil && sec.Header == nil && len(w.tplTrailingSectPr) > 0 {
+		for _, ref := range docxStreamExtractSectHFRefs(w.tplTrailingSectPr) {
+			if ref.isHeader && ref.kind == "default" && ref.rid != "" {
+				if target, ok := w.srcPkg.resolveRel(w.docPart(), ref.rid); ok && target != "" {
+					p := &docxParser{
+						pkg:             w.srcPkg,
+						mainPart:        w.docPart(),
+						theme:           builtinDefaultTheme,
+						docVars:         make(map[string]string),
+						styles:          make(map[string]*docxStyle),
+						abstractNums:    make(map[int]*docxAbstractNum),
+						nums:            make(map[int]*docxNumDef),
+						picBullets:      make(map[int]*WordImage),
+						numState:        docxNumState{counters: make(map[int][9]int), started: make(map[int][9]bool)},
+						defaultTabStop:  docxDefaultTabStop,
+						hfCache:         make(map[string]*WordHeaderFooter),
+						styleChainCache: make(map[string][]*docxStyle),
+						seqCounters:     make(map[string]int),
+						activeBookmarks: make(map[string]string),
+						boundBookmarks:  make(map[string]bool),
+						bookmarkTexts:   make(map[string]*strings.Builder),
+						styleNumMap:     make(map[string][2]int),
+					}
+					if hf := p.loadHeaderFooter(ref.rid); hf != nil && len(hf.Blocks) > 0 {
+						sec.Header = hf
+					}
+				}
+				break
+			}
+		}
 	}
 	tmpDoc := &WordDocument{Sections: []*WordSection{sec}}
 	tmpDoc.SetWatermarkWithOptions(*w.watermarkOpts)
@@ -453,7 +1620,7 @@ func (w *WordStreamWriter) AddComment(author, text string) int {
 	if w == nil || w.closed {
 		return 0
 	}
-	nextID := 1
+	nextID := w.tplMaxCommentID + 1
 	for _, c := range w.comments {
 		if c.ID >= nextID {
 			nextID = c.ID + 1
@@ -490,7 +1657,7 @@ func (w *WordStreamWriter) ReplyComment(parentID int, author, text string) (int,
 		return 0, w.stickyErr
 	}
 	parentIdx := -1
-	nextID := 1
+	nextID := w.tplMaxCommentID + 1
 	for i := range w.comments {
 		if w.comments[i].ID == parentID {
 			parentIdx = i
@@ -573,7 +1740,7 @@ func (w *WordStreamWriter) AddFootnoteBlocks(blocks []WordBlock) int {
 	if w == nil || w.closed {
 		return 0
 	}
-	nextID := 1
+	nextID := w.tplMaxFootnoteID + 1
 	for _, fn := range w.footnotes {
 		if fn.ID >= nextID {
 			nextID = fn.ID + 1
@@ -602,7 +1769,7 @@ func (w *WordStreamWriter) AddEndnoteBlocks(blocks []WordBlock) int {
 	if w == nil || w.closed {
 		return 0
 	}
-	nextID := 1
+	nextID := w.tplMaxEndnoteID + 1
 	for _, en := range w.endnotes {
 		if en.ID >= nextID {
 			nextID = en.ID + 1
@@ -625,7 +1792,7 @@ func (w *WordStreamWriter) WriteSDT(sdt WordSDT) error {
 	w.st.activeAutoListKey = ""
 	w.st.activeAutoListNumID = 0
 	w.scratch.Reset()
-	w.st.writeBlockSDT(&w.scratch, "word/document.xml", &sdt, "", w.secAvailWidth())
+	w.st.writeBlockSDT(&w.scratch, w.docPart(), &sdt, "", w.secAvailWidth())
 	if _, err := w.bodyBuf.Write(w.scratch.Bytes()); err != nil {
 		return w.failWrite(err)
 	}
@@ -650,6 +1817,7 @@ func (w *WordStreamWriter) WriteTOC(title string, maxLevel int) error {
 		maxLevel = 9
 	}
 	w.updateFieldsOnOpen = true
+	w.tplSettingsDirty = true
 	var filtered []docxTOCHeadingEntry
 	for _, ent := range w.tocHeadings {
 		if ent.level >= 1 && ent.level <= maxLevel {
@@ -702,6 +1870,9 @@ func (w *WordStreamWriter) flushPendingParts() error {
 	for _, pt := range w.st.ow.parts {
 		if err := w.osw.AddPart(pt.name, pt.contentType, pt.data); err != nil {
 			return w.failWrite(err)
+		}
+		if w.writtenParts != nil {
+			w.writtenParts[normalizeOPCPartName(pt.name)] = true
 		}
 	}
 	if len(w.st.ow.parts) > 0 {
@@ -790,7 +1961,7 @@ func (w *WordStreamWriter) WriteParagraph(p WordParagraph) error {
 		}
 	}
 	w.scratch.Reset()
-	w.st.writeParagraph(&w.scratch, "word/document.xml", &p, "", w.secAvailWidth())
+	w.st.writeParagraph(&w.scratch, w.docPart(), &p, "", w.secAvailWidth())
 	if _, err := w.bodyBuf.Write(w.scratch.Bytes()); err != nil {
 		return w.failWrite(err)
 	}
@@ -846,7 +2017,7 @@ func (w *WordStreamWriter) WriteTable(tbl WordTable) error {
 	w.st.activeAutoListKey = ""
 	w.st.activeAutoListNumID = 0
 	w.scratch.Reset()
-	w.st.writeTable(&w.scratch, "word/document.xml", &tbl, w.secAvailWidth())
+	w.st.writeTable(&w.scratch, w.docPart(), &tbl, w.secAvailWidth())
 	if _, err := w.bodyBuf.Write(w.scratch.Bytes()); err != nil {
 		return w.failWrite(err)
 	}
@@ -967,7 +2138,18 @@ func (w *WordStreamWriter) WriteSectionBreak(next WordSection) error {
 		w.gutterTop = true
 	}
 	w.applyWatermarkToSection(&w.curSec)
-	sectXML := w.st.buildSectPrXML("word/document.xml", w.curSec, w.secAvailWidth())
+	var sectXML string
+	if w.srcPkg != nil && !w.tplSectPrDirty && len(w.tplTrailingSectPr) > 0 {
+		sectXML = string(w.tplTrailingSectPr)
+		w.tplTrailingSectPr = nil
+		w.tplSectPrDirty = true
+	} else {
+		sectXML = w.st.buildSectPrXML(w.docPart(), w.curSec, w.secAvailWidth())
+		if w.srcPkg != nil && len(w.tplTrailingSectPr) > 0 {
+			sectXML = docxStreamPreserveSectHFRefs(sectXML, w.tplTrailingSectPr)
+			w.tplTrailingSectPr = nil
+		}
+	}
 	if _, err := w.bodyBuf.WriteString(`<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/><w:szCs w:val="2"/></w:rPr>`); err != nil {
 		return w.failWrite(err)
 	}
@@ -1082,7 +2264,20 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 		w.gutterTop = true
 	}
 	w.applyWatermarkToSection(&w.curSec)
-	sectXML := w.st.buildSectPrXML("word/document.xml", w.curSec, w.secAvailWidth())
+	docPart := w.docPart()
+	mainCT := w.mainCT
+	if mainCT == "" {
+		mainCT = ctWordMain
+	}
+	var sectXML string
+	if w.srcPkg != nil && !w.tplSectPrDirty && len(w.tplTrailingSectPr) > 0 {
+		sectXML = string(w.tplTrailingSectPr)
+	} else {
+		sectXML = w.st.buildSectPrXML(docPart, w.curSec, w.secAvailWidth())
+		if w.srcPkg != nil && len(w.tplTrailingSectPr) > 0 {
+			sectXML = docxStreamPreserveSectHFRefs(sectXML, w.tplTrailingSectPr)
+		}
+	}
 	if _, err := w.bodyBuf.WriteString(sectXML); err != nil {
 		return abortClose(err)
 	}
@@ -1092,12 +2287,31 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 	if err := w.bodyBuf.Flush(); err != nil {
 		return abortClose(err)
 	}
-	docPart := "word/document.xml"
+	replacedDocRelTypes := make(map[string]bool)
 	if w.theme != nil {
 		w.st.writeThemePart(docPart, w.theme)
+		replacedDocRelTypes[relTypeTheme] = true
 	}
-	w.st.ow.addPart("word/styles.xml", docxCTStyles, docxBuildStylesXMLWithCustom(w.styles, nil, nil))
-	w.st.addInternalRel(docPart, docxRelTypeStyles, "styles.xml")
+	if w.srcPkg == nil {
+		w.st.ow.addPart("word/styles.xml", docxCTStyles, docxBuildStylesXMLWithCustom(w.styles, nil, nil))
+		w.st.addInternalRel(docPart, docxRelTypeStyles, "styles.xml")
+	} else if len(w.styles) > 0 || !w.srcPkg.hasPart("word/styles.xml") {
+		var stylesBytes []byte
+		if origStyles, rerr := w.srcPkg.readPart("word/styles.xml"); rerr == nil && len(origStyles) > 0 {
+			mergeIDs := make(map[string]bool, len(w.styles))
+			for _, st := range w.styles {
+				if st.ID != "" {
+					mergeIDs[st.ID] = true
+				}
+			}
+			stylesBytes = docxMergeStylesXML(origStyles, w.styles, mergeIDs, nil, false, nil, false)
+		} else {
+			stylesBytes = docxBuildStylesXMLWithCustom(w.styles, nil, nil)
+		}
+		w.st.ow.addPart("word/styles.xml", docxCTStyles, stylesBytes)
+		w.st.addInternalRel(docPart, docxRelTypeStyles, "styles.xml")
+		replacedDocRelTypes[docxRelTypeStyles] = true
+	}
 	settingsDoc := &WordDocument{
 		Protection:         w.protection,
 		DefaultTabStop:     docxDefaultTabStop,
@@ -1105,13 +2319,44 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 		TrackRevisions:     w.trackRevisions,
 		UpdateFieldsOnOpen: w.updateFieldsOnOpen,
 	}
-	w.st.ow.addPart("word/settings.xml", docxCTSettings, docxBuildSettingsXMLDoc(settingsDoc, w.evenOdd, w.gutterTop))
-	w.st.addInternalRel(docPart, docxRelTypeSettings, "settings.xml")
+	if w.srcPkg == nil {
+		w.st.ow.addPart("word/settings.xml", docxCTSettings, docxBuildSettingsXMLDoc(settingsDoc, w.evenOdd, w.gutterTop))
+		w.st.addInternalRel(docPart, docxRelTypeSettings, "settings.xml")
+	} else if w.tplSettingsDirty || w.evenOdd || w.gutterTop || !w.srcPkg.hasPart("word/settings.xml") {
+		var settingsBytes []byte
+		if origSettings, rerr := w.srcPkg.readPart("word/settings.xml"); rerr == nil && len(origSettings) > 0 {
+			settingsBytes = docxMergeSettingsXML(origSettings, settingsDoc, w.evenOdd, w.gutterTop)
+		} else {
+			settingsBytes = docxBuildSettingsXMLDoc(settingsDoc, w.evenOdd, w.gutterTop)
+		}
+		w.st.ow.addPart("word/settings.xml", docxCTSettings, settingsBytes)
+		w.st.addInternalRel(docPart, docxRelTypeSettings, "settings.xml")
+		replacedDocRelTypes[docxRelTypeSettings] = true
+	}
+	mergedRelParts := make([]string, 0, 4)
 	if len(w.footnotes) > 0 {
 		w.st.writeNotesPart(docPart, true, w.footnotes, nil, nil, nil, w.secAvailWidth())
+		if w.srcPkg != nil && w.srcPkg.hasPart("word/footnotes.xml") {
+			if origFN, rerr := w.srcPkg.readPart("word/footnotes.xml"); rerr == nil && len(origFN) > 0 {
+				if idx, ok := w.st.ow.partIndex["word/footnotes.xml"]; ok && idx >= 0 && idx < len(w.st.ow.parts) {
+					w.st.ow.parts[idx].data = docxStreamMergeNotesXML(origFN, w.st.ow.parts[idx].data, "footnotes", "footnote")
+				}
+			}
+			mergedRelParts = append(mergedRelParts, "word/footnotes.xml")
+		}
+		replacedDocRelTypes[relTypeFootnotes] = true
 	}
 	if len(w.endnotes) > 0 {
 		w.st.writeNotesPart(docPart, false, w.endnotes, nil, nil, nil, w.secAvailWidth())
+		if w.srcPkg != nil && w.srcPkg.hasPart("word/endnotes.xml") {
+			if origEN, rerr := w.srcPkg.readPart("word/endnotes.xml"); rerr == nil && len(origEN) > 0 {
+				if idx, ok := w.st.ow.partIndex["word/endnotes.xml"]; ok && idx >= 0 && idx < len(w.st.ow.parts) {
+					w.st.ow.parts[idx].data = docxStreamMergeNotesXML(origEN, w.st.ow.parts[idx].data, "endnotes", "endnote")
+				}
+			}
+			mergedRelParts = append(mergedRelParts, "word/endnotes.xml")
+		}
+		replacedDocRelTypes[relTypeEndnotes] = true
 	}
 	if len(w.comments) > 0 {
 		idByPara := make(map[string]int, len(w.comments))
@@ -1134,10 +2379,45 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 			}
 		}
 		w.st.writeCommentsPart(docPart, w.comments, w.secAvailWidth())
+		if w.srcPkg != nil {
+			mergeSpecs := [][3]string{
+				{"word/comments.xml", "comments", "1"},
+				{"word/commentsExtended.xml", "commentsEx", "0"},
+				{"word/commentsIds.xml", "commentsIds", "0"},
+				{"word/commentsExtensible.xml", "commentsExtensible", "0"},
+				{"word/people.xml", "people", "0"},
+			}
+			for _, sp := range mergeSpecs {
+				if !w.srcPkg.hasPart(sp[0]) {
+					continue
+				}
+				if origRaw, rerr := w.srcPkg.readPart(sp[0]); rerr == nil && len(origRaw) > 0 {
+					if idx, ok := w.st.ow.partIndex[strings.ToLower(sp[0])]; ok && idx >= 0 && idx < len(w.st.ow.parts) {
+						w.st.ow.parts[idx].data = docxStreamMergeRootInnerXML(origRaw, w.st.ow.parts[idx].data, sp[1], sp[2] == "1")
+					}
+				}
+			}
+			if w.srcPkg.hasPart("word/comments.xml") {
+				mergedRelParts = append(mergedRelParts, "word/comments.xml")
+			}
+		}
+		replacedDocRelTypes[relTypeComments] = true
+		replacedDocRelTypes[docxRelTypeCommentsExtended] = true
+		replacedDocRelTypes[docxRelTypeCommentsExtensible] = true
+		replacedDocRelTypes[docxRelTypeCommentsIds] = true
+		replacedDocRelTypes[docxRelTypePeople] = true
 	}
 	if len(w.st.numDefs) > 0 {
-		w.st.ow.addPart("word/numbering.xml", docxCTNumbering, w.st.buildNumberingXML())
+		numBytes := w.st.buildNumberingXML()
+		if w.srcPkg != nil && w.srcPkg.hasPart("word/numbering.xml") {
+			if origNum, rerr := w.srcPkg.readPart("word/numbering.xml"); rerr == nil && len(origNum) > 0 {
+				numBytes = docxStreamMergeNumberingXML(origNum, numBytes)
+			}
+			mergedRelParts = append(mergedRelParts, "word/numbering.xml")
+		}
+		w.st.ow.addPart("word/numbering.xml", docxCTNumbering, numBytes)
 		w.st.addInternalRel(docPart, docxRelTypeNumbering, "numbering.xml")
+		replacedDocRelTypes[docxRelTypeNumbering] = true
 	}
 	if err := w.flushPendingParts(); err != nil {
 		return abortClose(err)
@@ -1151,9 +2431,43 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 		if props.Application == "" {
 			props.Application = "ooxgo"
 		}
+	} else if w.srcPkg != nil {
+		props = w.srcPkg.properties()
+		if props.Application == "" {
+			props.Application = "ooxgo"
+		}
 	}
 	w.osw.SetProperties(props)
-	w.osw.AddRootRel("rId1", relTypeOfficeDocument, "word/document.xml")
+	w.osw.AddRootRel("rId1", relTypeOfficeDocument, docPart)
+	if w.srcPkg != nil {
+		if err := w.osw.mergePreservedPartRels(w.srcPkg, docPart, replacedDocRelTypes); err != nil {
+			return abortClose(err)
+		}
+		for _, mp := range mergedRelParts {
+			if err := w.osw.mergePreservedPartRels(w.srcPkg, mp, nil); err != nil {
+				return abortClose(err)
+			}
+		}
+		managedParts := map[string]bool{
+			normalizeOPCPartName(docPart): true,
+			"docprops/core.xml":           true,
+			"docprops/app.xml":            true,
+			"docprops/custom.xml":         true,
+		}
+		for wp := range w.writtenParts {
+			managedParts[wp] = true
+		}
+		managedRootRels := map[string]bool{
+			relTypeOfficeDocument:       true,
+			relTypeStrictOfficeDocument: true,
+			relTypeCoreProps:            true,
+			relTypeExtProps:             true,
+			relTypeCustomProps:          true,
+		}
+		if err := w.osw.CopyPreservedParts(w.srcPkg, managedParts, managedRootRels); err != nil {
+			return abortClose(err)
+		}
+	}
 	if err := w.osw.ApplyExtra(w.cfg); err != nil {
 		return abortClose(err)
 	}
@@ -1168,7 +2482,7 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 	} else {
 		bodySrc = bytes.NewReader(nil)
 	}
-	pw, err := w.osw.CreatePart(docPart, ctWordMain)
+	pw, err := w.osw.CreatePart(docPart, mainCT)
 	if err != nil {
 		return abortClose(err)
 	}

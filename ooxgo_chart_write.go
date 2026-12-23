@@ -255,6 +255,7 @@ type ChartDataLabels struct {
 // Type为空时继承所属Chart主类型，SecondaryAxis为true时将该系列挂载到次坐标轴
 type ChartSeries struct {
 	Name            string
+	NameFormula     string
 	Type            ChartType
 	SecondaryAxis   bool
 	Categories      []string
@@ -273,7 +274,9 @@ type ChartSeries struct {
 	Stroke          *SceneStroke
 	DataLabels      *ChartDataLabels
 	Trendline       *ChartTrendline
+	Trendlines      []ChartTrendline
 	ErrorBars       *ChartErrorBars
+	ErrorBarsList   []ChartErrorBars
 	DataPoints      []ChartDataPoint
 	Subtotals       []int
 	BinCount        int
@@ -1441,6 +1444,7 @@ func parsePublicChartXMLWithTheme(data []byte, theme *themeData) (*Chart, error)
 			s := &pl.series[si]
 			ps := ChartSeries{
 				Name:            s.name,
+				NameFormula:     s.nameFormula,
 				Type:            pType,
 				SecondaryAxis:   isSecondaryPlot,
 				CategoryFormula: s.catFormula,
@@ -1478,10 +1482,28 @@ func parsePublicChartXMLWithTheme(data []byte, theme *themeData) (*Chart, error)
 				ps.DataLabels = chartDataLabelsToPublic(s.dLbls)
 			}
 			if len(s.trendlines) > 0 {
-				ps.Trendline = chartTrendlineToPublic(&s.trendlines[0], theme)
+				ps.Trendlines = make([]ChartTrendline, 0, len(s.trendlines))
+				for ti := range s.trendlines {
+					if pt := chartTrendlineToPublic(&s.trendlines[ti], theme); pt != nil {
+						ps.Trendlines = append(ps.Trendlines, *pt)
+					}
+				}
+				if len(ps.Trendlines) > 0 {
+					t0 := ps.Trendlines[0]
+					ps.Trendline = &t0
+				}
 			}
 			if len(s.errBars) > 0 {
-				ps.ErrorBars = chartErrBarsToPublic(&s.errBars[0], theme)
+				ps.ErrorBarsList = make([]ChartErrorBars, 0, len(s.errBars))
+				for ei := range s.errBars {
+					if pe := chartErrBarsToPublic(&s.errBars[ei], theme); pe != nil {
+						ps.ErrorBarsList = append(ps.ErrorBarsList, *pe)
+					}
+				}
+				if len(ps.ErrorBarsList) > 0 {
+					e0 := ps.ErrorBarsList[0]
+					ps.ErrorBars = &e0
+				}
 			}
 			if len(s.dPts) > 0 {
 				ps.DataPoints = chartDataPointsToPublic(s.dPts, theme)
@@ -2548,7 +2570,17 @@ func chartAppendSeriesXML(buf []byte, plotType ChartType, item chartWriteSeriesI
 	buf = append(buf, `"/><c:order val="`...)
 	buf = strconv.AppendInt(buf, int64(item.idx), 10)
 	buf = append(buf, `"/>`...)
-	if s.Name != "" {
+	if s.NameFormula != "" {
+		buf = append(buf, `<c:tx><c:strRef><c:f>`...)
+		buf = appendXMLEscaped(buf, s.NameFormula)
+		buf = append(buf, `</c:f>`...)
+		if s.Name != "" {
+			buf = append(buf, `<c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>`...)
+			buf = appendXMLEscaped(buf, s.Name)
+			buf = append(buf, `</c:v></c:pt></c:strCache>`...)
+		}
+		buf = append(buf, `</c:strRef></c:tx>`...)
+	} else if s.Name != "" {
 		buf = append(buf, `<c:tx><c:v>`...)
 		buf = appendXMLEscaped(buf, s.Name)
 		buf = append(buf, `</c:v></c:tx>`...)
@@ -2565,16 +2597,16 @@ func chartAppendSeriesXML(buf []byte, plotType ChartType, item chartWriteSeriesI
 		buf = append(buf, `<c:invertIfNegative val="0"/>`...)
 		buf = chartAppendDataPointsXML(buf, s.DataPoints, plotType)
 		buf = chartAppendDataLabelsXML(buf, s.DataLabels, plotType)
-		buf = chartAppendTrendlineXML(buf, s.Trendline)
-		buf = chartAppendErrorBarsXML(buf, s.ErrorBars)
+		buf = chartAppendSeriesTrendlinesXML(buf, s)
+		buf = chartAppendSeriesErrorBarsXML(buf, s)
 		buf = chartAppendCategoryXML(buf, catFormula, cats)
 		buf = chartAppendNumericXML(buf, "c:val", s.ValueFormula, s.Values, valNumFmt)
 	case ChartLine, ChartLine3D, ChartStock:
 		buf = chartAppendMarkerXML(buf, s.Marker)
 		buf = chartAppendDataPointsXML(buf, s.DataPoints, plotType)
 		buf = chartAppendDataLabelsXML(buf, s.DataLabels, plotType)
-		buf = chartAppendTrendlineXML(buf, s.Trendline)
-		buf = chartAppendErrorBarsXML(buf, s.ErrorBars)
+		buf = chartAppendSeriesTrendlinesXML(buf, s)
+		buf = chartAppendSeriesErrorBarsXML(buf, s)
 		buf = chartAppendCategoryXML(buf, catFormula, cats)
 		buf = chartAppendNumericXML(buf, "c:val", s.ValueFormula, s.Values, valNumFmt)
 		if plotType != ChartStock {
@@ -2583,8 +2615,8 @@ func chartAppendSeriesXML(buf []byte, plotType ChartType, item chartWriteSeriesI
 	case ChartArea, ChartArea3D:
 		buf = chartAppendDataPointsXML(buf, s.DataPoints, plotType)
 		buf = chartAppendDataLabelsXML(buf, s.DataLabels, plotType)
-		buf = chartAppendTrendlineXML(buf, s.Trendline)
-		buf = chartAppendErrorBarsXML(buf, s.ErrorBars)
+		buf = chartAppendSeriesTrendlinesXML(buf, s)
+		buf = chartAppendSeriesErrorBarsXML(buf, s)
 		buf = chartAppendCategoryXML(buf, catFormula, cats)
 		buf = chartAppendNumericXML(buf, "c:val", s.ValueFormula, s.Values, valNumFmt)
 	case ChartPie, ChartPie3D, ChartDoughnut, ChartOfPie:
@@ -2604,8 +2636,8 @@ func chartAppendSeriesXML(buf []byte, plotType ChartType, item chartWriteSeriesI
 		buf = chartAppendMarkerXML(buf, s.Marker)
 		buf = chartAppendDataPointsXML(buf, s.DataPoints, plotType)
 		buf = chartAppendDataLabelsXML(buf, s.DataLabels, plotType)
-		buf = chartAppendTrendlineXML(buf, s.Trendline)
-		buf = chartAppendErrorBarsXML(buf, s.ErrorBars)
+		buf = chartAppendSeriesTrendlinesXML(buf, s)
+		buf = chartAppendSeriesErrorBarsXML(buf, s)
 		xVals := s.XValues
 		if len(xVals) == 0 && s.XFormula == "" && len(s.Values) > 0 {
 			xVals = make([]float64, len(s.Values))
@@ -2620,8 +2652,8 @@ func chartAppendSeriesXML(buf []byte, plotType ChartType, item chartWriteSeriesI
 		buf = append(buf, `<c:invertIfNegative val="0"/>`...)
 		buf = chartAppendDataPointsXML(buf, s.DataPoints, plotType)
 		buf = chartAppendDataLabelsXML(buf, s.DataLabels, plotType)
-		buf = chartAppendTrendlineXML(buf, s.Trendline)
-		buf = chartAppendErrorBarsXML(buf, s.ErrorBars)
+		buf = chartAppendSeriesTrendlinesXML(buf, s)
+		buf = chartAppendSeriesErrorBarsXML(buf, s)
 		xVals := s.XValues
 		if len(xVals) == 0 && s.XFormula == "" && len(s.Values) > 0 {
 			xVals = make([]float64, len(s.Values))
@@ -3057,6 +3089,100 @@ func chartDMLSPToPublic(sp dmlShapeProps, theme *themeData) (*ScenePaint, *Scene
 		}
 	}
 	return fill, stroke
+}
+
+// chartAppendSeriesTrendlinesXML 写出系列的全部趋势线节点并兼容单趋势线字段
+// 入参: buf 目标XML字节缓冲, s 图表系列配置
+// 返回: []byte 追加完成后的XML字节缓冲
+func chartAppendSeriesTrendlinesXML(buf []byte, s ChartSeries) []byte {
+	if len(s.Trendlines) > 0 {
+		for i := range s.Trendlines {
+			buf = chartAppendTrendlineXML(buf, &s.Trendlines[i])
+		}
+		return buf
+	}
+	return chartAppendTrendlineXML(buf, s.Trendline)
+}
+
+// chartAppendSeriesErrorBarsXML 写出系列的全部误差线节点（含散点/气泡图X+Y双误差线）并兼容单误差线字段
+// 入参: buf 目标XML字节缓冲, s 图表系列配置
+// 返回: []byte 追加完成后的XML字节缓冲
+func chartAppendSeriesErrorBarsXML(buf []byte, s ChartSeries) []byte {
+	if len(s.ErrorBarsList) > 0 {
+		for i := range s.ErrorBarsList {
+			buf = chartAppendErrorBarsXML(buf, &s.ErrorBarsList[i])
+		}
+		return buf
+	}
+	return chartAppendErrorBarsXML(buf, s.ErrorBars)
+}
+
+// chartBuildExFallbackChart 将ChartEx扩展图表模型转换为经典DrawingML回退图表模型以供mc:Fallback引用
+// 入参: c 原始ChartEx图表模型指针
+// 返回: *Chart 等价经典图表模型指针
+func chartBuildExFallbackChart(c *Chart) *Chart {
+	if c == nil {
+		return nil
+	}
+	src := c
+	if len(src.Series) == 0 && len(src.RawXML) > 0 && isChartExXML(src.RawXML) {
+		if parsed, err := parsePublicChartExXML(src.RawXML, nil); err == nil && parsed != nil {
+			src = parsed
+		}
+	}
+	fbType := ChartBar
+	gapW := src.GapWidth
+	switch src.Type {
+	case ChartFunnel:
+		fbType = ChartBarHorizontal
+	case ChartHistogram:
+		fbType = ChartBar
+		if gapW == 0 {
+			gapW = 1
+		}
+	case ChartTreemap:
+		fbType = ChartPie
+	case ChartSunburst:
+		fbType = ChartDoughnut
+	case ChartWaterfall, ChartBoxWhisker, ChartRegionMap:
+		fbType = ChartBar
+	default:
+		if !chartIsExType(src.Type) && src.Type != "" {
+			fbType = src.Type
+		}
+	}
+	fb := &Chart{
+		Type:            fbType,
+		IsChartEx:       false,
+		Date1904:        src.Date1904,
+		Title:           src.Title,
+		Grouping:        "clustered",
+		StyleID:         src.StyleID,
+		Legend:          src.Legend,
+		CategoryAxis:    src.CategoryAxis,
+		ValueAxis:       src.ValueAxis,
+		DataLabels:      src.DataLabels,
+		GapWidth:        gapW,
+		Background:      src.Background,
+		Border:          src.Border,
+		PlotBackground:  src.PlotBackground,
+		PlotBorder:      src.PlotBorder,
+		VaryColors:      src.VaryColors,
+		ShowDataTable:   src.ShowDataTable,
+		HoleSize:        src.HoleSize,
+		FirstSliceAngle: src.FirstSliceAngle,
+	}
+	if len(src.Series) > 0 {
+		fb.Series = make([]ChartSeries, len(src.Series))
+		for i, s := range src.Series {
+			s.Type = fbType
+			s.SecondaryAxis = false
+			fb.Series[i] = s
+		}
+	} else {
+		fb.Series = []ChartSeries{{Name: src.Title, Type: fbType, Categories: []string{"Item 1"}, Values: []float64{0}}}
+	}
+	return fb
 }
 
 // isChartEx 判断当前Chart模型是否应按Office 365 ChartEx部件格式处理

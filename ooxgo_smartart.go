@@ -16,6 +16,8 @@ package ooxgo
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"fmt"
 	"math"
 	"path"
 	"sort"
@@ -70,6 +72,27 @@ type SmartArtParts struct {
 	DrawingXML    []byte
 	Images        map[string][]byte
 	ImageRels     map[string]string
+}
+
+// SmartArtNode 表示结构化SmartArt图示中的单个层次节点（含标题、要点文本、可选图片与子节点）
+type SmartArtNode struct {
+	ID          string
+	Text        string
+	Details     []string
+	ImageData   []byte
+	ImageFormat string
+	IsAssistant bool
+	Children    []*SmartArtNode
+}
+
+// SmartArtModel 提供构建与编辑结构化SmartArt图示的公开数据模型
+type SmartArtModel struct {
+	LayoutID    string
+	ColorScheme []gfxgo.Color
+	Width       float64
+	Height      float64
+	Nodes       []*SmartArtNode
+	nextID      int
 }
 
 // dmlDiagramRelIDs 保存DrawingML SmartArt图形关联的五类OPC关系标识
@@ -3713,4 +3736,512 @@ func smartArtNodeTitleAndBullets(n *smartArtDataNode) (string, []string) {
 		}
 	}
 	return title, bullets
+}
+
+// NewSmartArt 以指定布局标识创建结构化SmartArt图示模型（支持12类标准布局名或完整layoutDef URI）
+// 入参: layoutID 布局标识（如list/process/chevron/hierarchy/cycle/radial/matrix/pyramid/venn/funnel/bullseye/picture）
+// 返回: *SmartArtModel 新建的SmartArt模型指针
+func NewSmartArt(layoutID string) *SmartArtModel {
+	lid := strings.TrimSpace(layoutID)
+	if lid == "" {
+		lid = "list"
+	}
+	return &SmartArtModel{
+		LayoutID: lid,
+		Width:    480,
+		Height:   270,
+	}
+}
+
+// smartArtFindNodeByID 在SmartArt节点树中带环路防护递归查找匹配ID的节点指针
+// 入参: nodes 节点切片, id 目标节点唯一标识, visited 已访问节点集合
+// 返回: *SmartArtNode 命中节点指针，未找到返回nil
+func smartArtFindNodeByID(nodes []*SmartArtNode, id string, visited map[*SmartArtNode]bool) *SmartArtNode {
+	for _, n := range nodes {
+		if n == nil || visited[n] {
+			continue
+		}
+		visited[n] = true
+		if n.ID == id {
+			return n
+		}
+		if found := smartArtFindNodeByID(n.Children, id, visited); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+// smartArtDeleteNodeFromList 从SmartArt节点切片及子树中带环路防护递归删除指定ID节点
+// 入参: nodes 节点切片指针, id 目标节点唯一标识, visited 已访问节点集合
+// 返回: bool 是否找到并删除
+func smartArtDeleteNodeFromList(nodes *[]*SmartArtNode, id string, visited map[*SmartArtNode]bool) bool {
+	list := *nodes
+	for i, n := range list {
+		if n == nil || visited[n] {
+			continue
+		}
+		visited[n] = true
+		if n.ID == id {
+			*nodes = append(list[:i], list[i+1:]...)
+			return true
+		}
+		if smartArtDeleteNodeFromList(&n.Children, id, visited) {
+			return true
+		}
+	}
+	return false
+}
+
+// smartArtBuildDrawingXMLFromScene 将12类布局引擎生成的场景图元序列化为标准<dsp:drawing>XML部件
+// 入参: elems 布局引擎生成的场景图元切片, bounds 目标画布矩形, parts 目标SmartArtParts（用于按SHA-256去重登记图片）, imgRIDByHash 图片摘要到关系ID映射, nextRID 下一个可用关系编号指针
+// 返回: []byte 序列化后的dsp:drawing XML字节切片
+func smartArtBuildDrawingXMLFromScene(elems []SceneElement, bounds gfxgo.Rect, parts *SmartArtParts, imgRIDByHash map[[32]byte]string, nextRID *int) []byte {
+	var buf []byte
+	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`...)
+	buf = append(buf, `<dsp:drawing xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><dsp:spTree><dsp:nvGrpSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvGrpSpPr/></dsp:nvGrpSpPr><dsp:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="`...)
+	buf = strconv.AppendInt(buf, ptToEMU(math.Max(bounds.Width(), 1)), 10)
+	buf = append(buf, `" cy="`...)
+	buf = strconv.AppendInt(buf, ptToEMU(math.Max(bounds.Height(), 1)), 10)
+	buf = append(buf, `"/><a:chOff x="0" y="0"/><a:chExt cx="`...)
+	buf = strconv.AppendInt(buf, ptToEMU(math.Max(bounds.Width(), 1)), 10)
+	buf = append(buf, `" cy="`...)
+	buf = strconv.AppendInt(buf, ptToEMU(math.Max(bounds.Height(), 1)), 10)
+	buf = append(buf, `"/></a:xfrm></dsp:grpSpPr>`...)
+	shapeID := 2
+	appendColor := func(c gfxgo.Color) {
+		buf = append(buf, `<a:srgbClr val="`...)
+		buf = append(buf, formatHexRGB(c)...)
+		if c.A < 0.999 {
+			buf = append(buf, `"><a:alpha val="`...)
+			buf = strconv.AppendInt(buf, int64(math.Round(clamp01(float64(c.A))*100000.0)), 10)
+			buf = append(buf, `"/></a:srgbClr>`...)
+		} else {
+			buf = append(buf, `"/>`...)
+		}
+	}
+	for _, el := range elems {
+		switch el.Kind {
+		case SceneElementPath:
+			if el.Path == nil || el.Path.Path.Empty() {
+				continue
+			}
+			p := el.Path.Path
+			if !el.Path.Matrix.IsIdentity() {
+				p = p.Transform(el.Path.Matrix)
+			}
+			rb := p.Bounds()
+			if rb.Width() <= 0.05 && rb.Height() <= 0.05 {
+				continue
+			}
+			wEMU := ptToEMU(math.Max(rb.Width(), 0.5))
+			hEMU := ptToEMU(math.Max(rb.Height(), 0.5))
+			buf = append(buf, `<dsp:sp modelId="{SA-SP-`...)
+			buf = strconv.AppendInt(buf, int64(shapeID), 10)
+			buf = append(buf, `}"`...)
+			buf = append(buf, `><dsp:nvSpPr><dsp:cNvPr id="`...)
+			buf = strconv.AppendInt(buf, int64(shapeID), 10)
+			buf = append(buf, `" name="Shape `...)
+			buf = strconv.AppendInt(buf, int64(shapeID), 10)
+			buf = append(buf, `"/><dsp:cNvSpPr/></dsp:nvSpPr><dsp:spPr><a:xfrm><a:off x="`...)
+			buf = strconv.AppendInt(buf, ptToEMU(rb.Min.X-bounds.Min.X), 10)
+			buf = append(buf, `" y="`...)
+			buf = strconv.AppendInt(buf, ptToEMU(rb.Min.Y-bounds.Min.Y), 10)
+			buf = append(buf, `"/><a:ext cx="`...)
+			buf = strconv.AppendInt(buf, wEMU, 10)
+			buf = append(buf, `" cy="`...)
+			buf = strconv.AppendInt(buf, hEMU, 10)
+			buf = append(buf, `"/></a:xfrm><a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="l" t="t" r="r" b="b"/><a:pathLst><a:path w="`...)
+			buf = strconv.AppendInt(buf, wEMU, 10)
+			buf = append(buf, `" h="`...)
+			buf = strconv.AppendInt(buf, hEMU, 10)
+			buf = append(buf, `">`...)
+			ptX := func(x float64) int64 { return ptToEMU(x - rb.Min.X) }
+			ptY := func(y float64) int64 { return ptToEMU(y - rb.Min.Y) }
+			for seg := range p.Segments() {
+				switch seg.Verb {
+				case gfxgo.VerbMove:
+					buf = append(buf, `<a:moveTo><a:pt x="`...)
+					buf = strconv.AppendInt(buf, ptX(seg.P0.X), 10)
+					buf = append(buf, `" y="`...)
+					buf = strconv.AppendInt(buf, ptY(seg.P0.Y), 10)
+					buf = append(buf, `"/></a:moveTo>`...)
+				case gfxgo.VerbLine:
+					buf = append(buf, `<a:lnTo><a:pt x="`...)
+					buf = strconv.AppendInt(buf, ptX(seg.P0.X), 10)
+					buf = append(buf, `" y="`...)
+					buf = strconv.AppendInt(buf, ptY(seg.P0.Y), 10)
+					buf = append(buf, `"/></a:lnTo>`...)
+				case gfxgo.VerbQuad:
+					buf = append(buf, `<a:quadBezTo><a:pt x="`...)
+					buf = strconv.AppendInt(buf, ptX(seg.P0.X), 10)
+					buf = append(buf, `" y="`...)
+					buf = strconv.AppendInt(buf, ptY(seg.P0.Y), 10)
+					buf = append(buf, `"/><a:pt x="`...)
+					buf = strconv.AppendInt(buf, ptX(seg.P1.X), 10)
+					buf = append(buf, `" y="`...)
+					buf = strconv.AppendInt(buf, ptY(seg.P1.Y), 10)
+					buf = append(buf, `"/></a:quadBezTo>`...)
+				case gfxgo.VerbCubic:
+					buf = append(buf, `<a:cubicBezTo><a:pt x="`...)
+					buf = strconv.AppendInt(buf, ptX(seg.P0.X), 10)
+					buf = append(buf, `" y="`...)
+					buf = strconv.AppendInt(buf, ptY(seg.P0.Y), 10)
+					buf = append(buf, `"/><a:pt x="`...)
+					buf = strconv.AppendInt(buf, ptX(seg.P1.X), 10)
+					buf = append(buf, `" y="`...)
+					buf = strconv.AppendInt(buf, ptY(seg.P1.Y), 10)
+					buf = append(buf, `"/><a:pt x="`...)
+					buf = strconv.AppendInt(buf, ptX(seg.P2.X), 10)
+					buf = append(buf, `" y="`...)
+					buf = strconv.AppendInt(buf, ptY(seg.P2.Y), 10)
+					buf = append(buf, `"/></a:cubicBezTo>`...)
+				case gfxgo.VerbClose:
+					buf = append(buf, `<a:close/>`...)
+				}
+			}
+			buf = append(buf, `</a:path></a:pathLst></a:custGeom>`...)
+			if el.Path.Fill.Kind == ScenePaintSolid {
+				fc := el.Path.Fill.Color
+				if el.Path.Opacity > 0 && el.Path.Opacity < 1 {
+					fc.A = float32(float64(fc.A) * el.Path.Opacity)
+				}
+				buf = append(buf, `<a:solidFill>`...)
+				appendColor(fc)
+				buf = append(buf, `</a:solidFill>`...)
+			} else if el.Path.Fill.Kind == ScenePaintNone {
+				buf = append(buf, `<a:noFill/>`...)
+			}
+			if el.Path.Stroke != nil && el.Path.Stroke.Paint.Kind == ScenePaintSolid {
+				buf = append(buf, `<a:ln w="`...)
+				buf = strconv.AppendInt(buf, ptToEMU(math.Max(el.Path.Stroke.Width, 0.25)), 10)
+				buf = append(buf, `"><a:solidFill>`...)
+				appendColor(el.Path.Stroke.Paint.Color)
+				buf = append(buf, `</a:solidFill></a:ln>`...)
+			} else {
+				buf = append(buf, `<a:ln><a:noFill/></a:ln>`...)
+			}
+			buf = append(buf, `</dsp:spPr></dsp:sp>`...)
+			shapeID++
+		case SceneElementImage:
+			if el.Image == nil || len(el.Image.Data) == 0 || el.Image.Bounds.Width() <= 0 || el.Image.Bounds.Height() <= 0 {
+				continue
+			}
+			sum := sha256.Sum256(el.Image.Data)
+			rid := imgRIDByHash[sum]
+			if rid == "" {
+				rid = "rId" + strconv.Itoa(*nextRID)
+				*nextRID++
+				ext, _ := smartArtMediaContentType(el.Image.Format, el.Image.Data)
+				imgKey := "image" + strconv.Itoa(*nextRID-1) + "." + ext
+				if parts.Images == nil {
+					parts.Images = make(map[string][]byte)
+				}
+				if parts.ImageRels == nil {
+					parts.ImageRels = make(map[string]string)
+				}
+				parts.Images[imgKey] = bytes.Clone(el.Image.Data)
+				parts.ImageRels[rid] = imgKey
+				imgRIDByHash[sum] = rid
+			}
+			rb := el.Image.Bounds
+			buf = append(buf, `<dsp:sp modelId="{SA-IMG-`...)
+			buf = strconv.AppendInt(buf, int64(shapeID), 10)
+			buf = append(buf, `}"><dsp:nvSpPr><dsp:cNvPr id="`...)
+			buf = strconv.AppendInt(buf, int64(shapeID), 10)
+			buf = append(buf, `" name="Image `...)
+			buf = strconv.AppendInt(buf, int64(shapeID), 10)
+			buf = append(buf, `"/><dsp:cNvSpPr/></dsp:nvSpPr><dsp:spPr><a:xfrm><a:off x="`...)
+			buf = strconv.AppendInt(buf, ptToEMU(rb.Min.X-bounds.Min.X), 10)
+			buf = append(buf, `" y="`...)
+			buf = strconv.AppendInt(buf, ptToEMU(rb.Min.Y-bounds.Min.Y), 10)
+			buf = append(buf, `"/><a:ext cx="`...)
+			buf = strconv.AppendInt(buf, ptToEMU(rb.Width()), 10)
+			buf = append(buf, `" cy="`...)
+			buf = strconv.AppendInt(buf, ptToEMU(rb.Height()), 10)
+			buf = append(buf, `"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:blipFill><a:blip r:embed="`...)
+			buf = appendXMLEscaped(buf, rid)
+			buf = append(buf, `"/><a:stretch><a:fillRect/></a:stretch></a:blipFill></dsp:spPr></dsp:sp>`...)
+			shapeID++
+		case SceneElementText:
+			if el.Text == nil || strings.TrimSpace(el.Text.Text) == "" {
+				continue
+			}
+			tx := el.Text
+			tw := math.Max(tx.Width+4, tx.FontSize*float64(utf8.RuneCountInString(tx.Text))*0.7+4)
+			th := math.Max(tx.Height, tx.FontSize*1.35)
+			buf = append(buf, `<dsp:sp modelId="{SA-TX-`...)
+			buf = strconv.AppendInt(buf, int64(shapeID), 10)
+			buf = append(buf, `}"><dsp:nvSpPr><dsp:cNvPr id="`...)
+			buf = strconv.AppendInt(buf, int64(shapeID), 10)
+			buf = append(buf, `" name="Text `...)
+			buf = strconv.AppendInt(buf, int64(shapeID), 10)
+			buf = append(buf, `"/><dsp:cNvSpPr txBox="1"/></dsp:nvSpPr><dsp:spPr><a:xfrm><a:off x="`...)
+			buf = strconv.AppendInt(buf, ptToEMU(tx.X-bounds.Min.X), 10)
+			buf = append(buf, `" y="`...)
+			buf = strconv.AppendInt(buf, ptToEMU(tx.Y-bounds.Min.Y), 10)
+			buf = append(buf, `"/><a:ext cx="`...)
+			buf = strconv.AppendInt(buf, ptToEMU(tw), 10)
+			buf = append(buf, `" cy="`...)
+			buf = strconv.AppendInt(buf, ptToEMU(th), 10)
+			buf = append(buf, `"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></dsp:spPr><dsp:txBody><a:bodyPr lIns="0" tIns="0" rIns="0" bIns="0" wrap="none" anchor="t"/><a:lstStyle/><a:p><a:r><a:rPr lang="zh-CN" sz="`...)
+			fs := tx.FontSize
+			if fs <= 0 {
+				fs = smartArtDefaultFontPt
+			}
+			buf = strconv.AppendInt(buf, int64(math.Round(fs*100.0)), 10)
+			buf = append(buf, '"')
+			if tx.Bold {
+				buf = append(buf, ` b="1"`...)
+			}
+			if tx.Italic {
+				buf = append(buf, ` i="1"`...)
+			}
+			buf = append(buf, `><a:solidFill>`...)
+			appendColor(tx.Color)
+			buf = append(buf, `</a:solidFill>`...)
+			if tx.FontFamily != "" {
+				buf = append(buf, `<a:latin typeface="`...)
+				buf = appendXMLEscaped(buf, tx.FontFamily)
+				buf = append(buf, `"/><a:ea typeface="`...)
+				buf = appendXMLEscaped(buf, tx.FontFamily)
+				buf = append(buf, `"/>`...)
+			}
+			buf = append(buf, `</a:rPr><a:t>`...)
+			buf = appendXMLEscaped(buf, tx.Text)
+			buf = append(buf, `</a:t></a:r></a:p></dsp:txBody></dsp:sp>`...)
+			shapeID++
+		}
+	}
+	return append(buf, `</dsp:spTree></dsp:drawing>`...)
+}
+
+// AddNode 向SmartArt模型添加新节点（parentID为空时添加为根节点）并返回节点指针
+// 入参: parentID 父节点ID（为空则作为顶级节点）, text 节点标题文本, details 可选要点明细文本列表
+// 返回: *SmartArtNode 新建节点指针
+func (m *SmartArtModel) AddNode(parentID, text string, details ...string) *SmartArtNode {
+	if m == nil {
+		return nil
+	}
+	m.nextID++
+	node := &SmartArtNode{
+		ID:      fmt.Sprintf("{SA-NODE-%d}", m.nextID),
+		Text:    text,
+		Details: append([]string(nil), details...),
+	}
+	if parentID != "" {
+		if parent := smartArtFindNodeByID(m.Nodes, parentID, make(map[*SmartArtNode]bool)); parent != nil {
+			parent.Children = append(parent.Children, node)
+			return node
+		}
+	}
+	m.Nodes = append(m.Nodes, node)
+	return node
+}
+
+// DeleteNode 按节点ID从SmartArt模型中删除对应节点及其子树
+// 入参: id 待删除节点唯一标识
+// 返回: bool 是否找到并删除成功
+func (m *SmartArtModel) DeleteNode(id string) bool {
+	if m == nil || id == "" {
+		return false
+	}
+	return smartArtDeleteNodeFromList(&m.Nodes, id, make(map[*SmartArtNode]bool))
+}
+
+// SetLayout 设置SmartArt图示的布局标识并返回当前模型指针
+// 入参: layoutID 布局标识（支持12类标准布局名或完整layoutDef URI）
+// 返回: *SmartArtModel 当前模型指针
+func (m *SmartArtModel) SetLayout(layoutID string) *SmartArtModel {
+	if m == nil {
+		return nil
+	}
+	if s := strings.TrimSpace(layoutID); s != "" {
+		m.LayoutID = s
+	}
+	return m
+}
+
+// SetColorScheme 设置SmartArt图示配色调色板并返回当前模型指针
+// 入参: colors 顺序配色序列
+// 返回: *SmartArtModel 当前模型指针
+func (m *SmartArtModel) SetColorScheme(colors ...gfxgo.Color) *SmartArtModel {
+	if m == nil {
+		return nil
+	}
+	m.ColorScheme = append([]gfxgo.Color(nil), colors...)
+	return m
+}
+
+// BuildParts 基于当前结构化SmartArt模型生成合规dgm:dataModel、layoutDef、colorsDef、styleDef与复用12类布局几何引擎的dsp:drawing完整部件包
+// 返回: *SmartArtParts 生成的自包含SmartArt部件包, error 模型为空或构建错误
+func (m *SmartArtModel) BuildParts() (*SmartArtParts, error) {
+	if m == nil {
+		return nil, fmt.Errorf("%w: smartart model", ErrNilArgument)
+	}
+	parts := &SmartArtParts{}
+	imgRIDByHash := make(map[[32]byte]string)
+	nextRID := 1
+	registerImg := func(data []byte, format string) string {
+		if len(data) == 0 {
+			return ""
+		}
+		sum := sha256.Sum256(data)
+		if rid, ok := imgRIDByHash[sum]; ok {
+			return rid
+		}
+		rid := "rId" + strconv.Itoa(nextRID)
+		nextRID++
+		ext, _ := smartArtMediaContentType(format, data)
+		imgKey := fmt.Sprintf("image%d.%s", nextRID-1, ext)
+		if parts.Images == nil {
+			parts.Images = make(map[string][]byte)
+		}
+		if parts.ImageRels == nil {
+			parts.ImageRels = make(map[string]string)
+		}
+		parts.Images[imgKey] = bytes.Clone(data)
+		parts.ImageRels[rid] = imgKey
+		imgRIDByHash[sum] = rid
+		return rid
+	}
+	const docID = "{SA-DOC-0}"
+	var ptBuf []byte
+	var cxnBuf []byte
+	cxnID := 1
+	localNextID := m.nextID
+	localIDs := make(map[*SmartArtNode]string)
+	visited := make(map[*SmartArtNode]bool)
+	ptBuf = append(ptBuf, `<dgm:pt modelId="`+docID+`" type="doc"/>`...)
+	var emitNodes func(parentID string, list []*SmartArtNode)
+	emitNodes = func(parentID string, list []*SmartArtNode) {
+		for ord, n := range list {
+			if n == nil || visited[n] {
+				continue
+			}
+			visited[n] = true
+			nid := n.ID
+			if nid == "" {
+				if assigned, ok := localIDs[n]; ok {
+					nid = assigned
+				} else {
+					localNextID++
+					nid = fmt.Sprintf("{SA-NODE-%d}", localNextID)
+					localIDs[n] = nid
+				}
+			}
+			ptType := "node"
+			if n.IsAssistant {
+				ptType = "asst"
+			}
+			imgRID := registerImg(n.ImageData, n.ImageFormat)
+			ptBuf = append(ptBuf, `<dgm:pt modelId="`...)
+			ptBuf = appendXMLEscaped(ptBuf, nid)
+			ptBuf = append(ptBuf, `" type="`+ptType+`"><dgm:prSet/>`...)
+			if imgRID != "" {
+				ptBuf = append(ptBuf, `<dgm:spPr><a:blipFill><a:blip r:embed="`...)
+				ptBuf = appendXMLEscaped(ptBuf, imgRID)
+				ptBuf = append(ptBuf, `"/></a:blipFill></dgm:spPr>`...)
+			} else {
+				ptBuf = append(ptBuf, `<dgm:spPr/>`...)
+			}
+			ptBuf = append(ptBuf, `<dgm:t><a:bodyPr/><a:lstStyle/>`...)
+			lines := make([]string, 0, 1+len(n.Details))
+			if n.Text != "" {
+				lines = append(lines, n.Text)
+			}
+			for _, d := range n.Details {
+				if d != "" {
+					lines = append(lines, d)
+				}
+			}
+			if len(lines) == 0 {
+				lines = append(lines, "")
+			}
+			for _, line := range lines {
+				ptBuf = append(ptBuf, `<a:p><a:r><a:rPr lang="zh-CN"/><a:t>`...)
+				ptBuf = appendXMLEscaped(ptBuf, line)
+				ptBuf = append(ptBuf, `</a:t></a:r></a:p>`...)
+			}
+			ptBuf = append(ptBuf, `</dgm:t></dgm:pt>`...)
+			cxnBuf = append(cxnBuf, `<dgm:cxn modelId="{SA-CXN-`...)
+			cxnBuf = strconv.AppendInt(cxnBuf, int64(cxnID), 10)
+			cxnID++
+			cxnBuf = append(cxnBuf, `}" type="parOf" srcId="`...)
+			cxnBuf = appendXMLEscaped(cxnBuf, parentID)
+			cxnBuf = append(cxnBuf, `" destId="`...)
+			cxnBuf = appendXMLEscaped(cxnBuf, nid)
+			cxnBuf = append(cxnBuf, `" srcOrd="`...)
+			cxnBuf = strconv.AppendInt(cxnBuf, int64(ord), 10)
+			cxnBuf = append(cxnBuf, `" destOrd="0"/>`...)
+			if len(n.Children) > 0 {
+				emitNodes(nid, n.Children)
+			}
+		}
+	}
+	emitNodes(docID, m.Nodes)
+	var dataBuf []byte
+	dataBuf = append(dataBuf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`...)
+	dataBuf = append(dataBuf, `<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><dgm:ptLst>`...)
+	dataBuf = append(dataBuf, ptBuf...)
+	dataBuf = append(dataBuf, `</dgm:ptLst><dgm:cxnLst>`...)
+	dataBuf = append(dataBuf, cxnBuf...)
+	dataBuf = append(dataBuf, `</dgm:cxnLst><dgm:bg/><dgm:whole/><dgm:extLst><a:ext uri="http://schemas.microsoft.com/office/drawing/2008/diagram"><dsp:dataModelExt xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" relId="rId1" minVer="http://schemas.openxmlformats.org/drawingml/2006/diagram"/></a:ext></dgm:extLst></dgm:dataModel>`...)
+	parts.DataXML = dataBuf
+	layoutURI := strings.TrimSpace(m.LayoutID)
+	if layoutURI == "" {
+		layoutURI = "list"
+	}
+	if !strings.HasPrefix(strings.ToLower(layoutURI), "urn:") {
+		layoutURI = "urn:microsoft.com/office/officeart/2005/8/layout/" + layoutURI
+	}
+	var loBuf []byte
+	loBuf = append(loBuf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`...)
+	loBuf = append(loBuf, `<dgm:layoutDef xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" uniqueId="`...)
+	loBuf = appendXMLEscaped(loBuf, layoutURI)
+	loBuf = append(loBuf, `"><dgm:title val="`...)
+	loBuf = appendXMLEscaped(loBuf, m.LayoutID)
+	loBuf = append(loBuf, `"/><dgm:layoutNode name="diagram"/></dgm:layoutDef>`...)
+	parts.LayoutXML = loBuf
+	var clrBuf []byte
+	clrBuf = append(clrBuf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`...)
+	clrBuf = append(clrBuf, `<dgm:colorsDef xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" uniqueId="urn:microsoft.com/office/officeart/2005/8/colors/colorful"><dgm:styleLbl name="node0"><dgm:fillClrLst meth="cycle">`...)
+	if len(m.ColorScheme) > 0 {
+		for _, c := range m.ColorScheme {
+			clrBuf = append(clrBuf, `<a:srgbClr val="`...)
+			clrBuf = append(clrBuf, formatHexRGB(c)...)
+			clrBuf = append(clrBuf, `"/>`...)
+		}
+	} else {
+		for _, slot := range smartArtAccentSlots {
+			clrBuf = append(clrBuf, `<a:schemeClr val="`...)
+			clrBuf = append(clrBuf, slot...)
+			clrBuf = append(clrBuf, `"/>`...)
+		}
+	}
+	clrBuf = append(clrBuf, `</dgm:fillClrLst></dgm:styleLbl></dgm:colorsDef>`...)
+	parts.ColorXML = clrBuf
+	parts.QuickStyleXML = []byte(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><dgm:styleDef xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" uniqueId="urn:microsoft.com/office/officeart/2005/8/quickstyle/simple1"><dgm:styleLbl name="node0"/></dgm:styleDef>`)
+	w, h := m.Width, m.Height
+	if w <= 0 {
+		w = 480
+	}
+	if h <= 0 {
+		h = 270
+	}
+	bounds := gfxgo.RectXYWH(0, 0, w, h)
+	resolveBlip := func(rid string) ([]byte, string, bool) {
+		key := parts.ImageRels[rid]
+		if key == "" {
+			return nil, "", false
+		}
+		raw := parts.Images[key]
+		if len(raw) == 0 {
+			return nil, "", false
+		}
+		return raw, smartArtImageFormatFromPath(key, raw), true
+	}
+	elems := renderSmartArtDataFallback(parts.DataXML, parts.LayoutXML, parts.ColorXML, builtinDefaultTheme, nil, nil, bounds, resolveBlip)
+	parts.DrawingXML = smartArtBuildDrawingXMLFromScene(elems, bounds, parts, imgRIDByHash, &nextRID)
+	return parts, nil
 }

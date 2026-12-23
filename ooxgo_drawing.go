@@ -1703,7 +1703,201 @@ func dmlExtractPaintBaseColor(p ScenePaint) gfxgo.Color {
 	return gfxgo.Color{R: 0.45, G: 0.55, B: 0.72, A: 1}
 }
 
-// dmlBuild3DExtrusionElements 为任意形状或艺术字轮廓合成三维挤出背面侧面及前置高光倒角轮廓元素
+// dmlResolve3DRotAngles 从三维相机旋转角或预设名推导经纬旋角（单位度）及是否存在三维倾斜
+// 入参: scene3d 三维相机配置
+// 返回: lat 俯仰角(度), lon 偏航角(度), rev 滚转角(度), hasTilt 是否存在可见三维倾斜
+func dmlResolve3DRotAngles(scene3d dmlScene3D) (float64, float64, float64, bool) {
+	if scene3d.HasRot {
+		normDeg := func(a float64) float64 {
+			r := math.Mod(a, 360.0)
+			if r < 0 {
+				r += 360.0
+			}
+			if r > 180.0 {
+				r -= 360.0
+			}
+			return r
+		}
+		lat := normDeg(scene3d.Lat)
+		lon := normDeg(scene3d.Lon)
+		rev := normDeg(scene3d.Rev)
+		return lat, lon, rev, math.Abs(lat) > 0.1 || math.Abs(lon) > 0.1 || math.Abs(rev) > 0.1
+	}
+	low := strings.ToLower(strings.TrimSpace(scene3d.Camera))
+	switch {
+	case strings.Contains(low, "isometrictopup"):
+		return 35.0, 35.0, 0, true
+	case strings.Contains(low, "isometricbottomdown"):
+		return -35.0, 35.0, 0, true
+	case strings.Contains(low, "isometricleftdown"):
+		return 24.0, -32.0, 0, true
+	case strings.Contains(low, "isometricrightup"):
+		return -24.0, 32.0, 0, true
+	case strings.Contains(low, "perspectiveheroic") || strings.Contains(low, "perspectivebelow"):
+		return -24.0, 14.0, 0, true
+	case strings.Contains(low, "perspectiveabove") || strings.Contains(low, "perspectiverelaxed"):
+		return 26.0, 12.0, 0, true
+	case strings.Contains(low, "perspectiveleft") || strings.Contains(low, "perspectiveturnedleft"):
+		return 8.0, -28.0, 0, true
+	case strings.Contains(low, "perspectiveright") || strings.Contains(low, "perspectiveturnedright"):
+		return 8.0, 28.0, 0, true
+	case strings.Contains(low, "perspectivefront") || strings.Contains(low, "perspective"):
+		return 12.0, 14.0, 0, true
+	case strings.Contains(low, "obliquetopleft"):
+		return -18.0, -18.0, 0, true
+	case strings.Contains(low, "obliquetopright"):
+		return -18.0, 18.0, 0, true
+	case strings.Contains(low, "obliquebottomleft"):
+		return 18.0, -18.0, 0, true
+	case strings.Contains(low, "obliquebottomright"):
+		return 18.0, 18.0, 0, true
+	default:
+		return 0, 0, 0, false
+	}
+}
+
+// dmlBuild3DRotMatrix 按ECMA-376 lat/lon/rev欧拉角构建3x3行主序三维旋转矩阵
+// 入参: latDeg X轴俯仰角(度), lonDeg Y轴偏航角(度), revDeg Z轴滚转角(度)
+// 返回: [9]float64 3x3行主序旋转矩阵
+func dmlBuild3DRotMatrix(latDeg, lonDeg, revDeg float64) [9]float64 {
+	lx := latDeg * math.Pi / 180.0
+	ly := lonDeg * math.Pi / 180.0
+	lz := revDeg * math.Pi / 180.0
+	cx, sx := math.Cos(lx), math.Sin(lx)
+	cy, sy := math.Cos(ly), math.Sin(ly)
+	cz, sz := math.Cos(lz), math.Sin(lz)
+	m00 := cy
+	m01 := 0.0
+	m02 := sy
+	m10 := sx * sy
+	m11 := cx
+	m12 := -sx * cy
+	m20 := -cx * sy
+	m21 := sx
+	m22 := cx * cy
+	return [9]float64{
+		cz*m00 - sz*m10, cz*m01 - sz*m11, cz*m02 - sz*m12,
+		sz*m00 + cz*m10, sz*m01 + cz*m11, sz*m02 + cz*m12,
+		m20, m21, m22,
+	}
+}
+
+// dmlProject3DPoint 使用3x3相机旋转矩阵与可选透视焦距将三维局部点投影到二维平面
+// 入参: pt 平面坐标, z 深度坐标(前表面0，挤出背面为负), center 旋转中心, rot 3x3旋转矩阵, isPersp 是否启用透视投影, focalLen 透视相机视距
+// 返回: gfxgo.Point 投影后的二维点坐标, float64 旋转后的Z深度值
+func dmlProject3DPoint(pt gfxgo.Point, z float64, center gfxgo.Point, rot [9]float64, isPersp bool, focalLen float64) (gfxgo.Point, float64) {
+	ux := pt.X - center.X
+	uy := pt.Y - center.Y
+	rx := rot[0]*ux + rot[1]*uy + rot[2]*z
+	ry := rot[3]*ux + rot[4]*uy + rot[5]*z
+	rz := rot[6]*ux + rot[7]*uy + rot[8]*z
+	s := 1.0
+	if isPersp && focalLen > 1.0 {
+		denom := focalLen - rz
+		if denom < focalLen*0.25 {
+			denom = focalLen * 0.25
+		}
+		s = focalLen / denom
+	}
+	return gfxgo.Pt(center.X+rx*s, center.Y+ry*s), rz
+}
+
+// dmlProject3DPath 对打平后的二维轮廓路径在指定深度平面执行3x3相机旋转与透视变形投影
+// 入参: flat 打平后的轮廓路径, z 目标深度平面, center 旋转中心, rot 3x3旋转矩阵, isPersp 是否启用透视投影, focalLen 透视相机视距
+// 返回: gfxgo.Path 投影变形后的二维路径
+func dmlProject3DPath(flat gfxgo.Path, z float64, center gfxgo.Point, rot [9]float64, isPersp bool, focalLen float64) gfxgo.Path {
+	var pb gfxgo.PathBuilder
+	for seg := range flat.Segments() {
+		switch seg.Verb {
+		case gfxgo.VerbMove:
+			p, _ := dmlProject3DPoint(seg.P0, z, center, rot, isPersp, focalLen)
+			pb.MoveTo(p)
+		case gfxgo.VerbLine:
+			p, _ := dmlProject3DPoint(seg.P0, z, center, rot, isPersp, focalLen)
+			pb.LineTo(p)
+		case gfxgo.VerbClose:
+			pb.Close()
+		}
+	}
+	return pb.Build()
+}
+
+// dmlShade3DMaterialColor 按表面受光强度、光照倍率与三维材质预设调制表面颜色
+// 入参: base 基准材质色, level 受光层级(-2深阴影/-1暗面/0中面/1亮面/2材质高光), hiMul 高光倍率, shMul 阴影倍率, material 材质预设名
+// 返回: gfxgo.Color 调制后的表面颜色
+func dmlShade3DMaterialColor(base gfxgo.Color, level int, hiMul, shMul float64, material string) gfxgo.Color {
+	specBoost := 1.0
+	shadeDepth := 1.0
+	switch strings.ToLower(strings.TrimSpace(material)) {
+	case "metal", "softmetal":
+		specBoost = 1.38
+		shadeDepth = 1.25
+	case "plastic":
+		specBoost = 1.22
+		shadeDepth = 1.05
+	case "matte", "warmmatte", "powder":
+		specBoost = 0.62
+		shadeDepth = 0.78
+	case "clear", "translucentpowder":
+		specBoost = 1.30
+		shadeDepth = 0.65
+	case "dkedge":
+		specBoost = 0.85
+		shadeDepth = 1.35
+	}
+	r, g, b := float64(base.R), float64(base.G), float64(base.B)
+	switch level {
+	case 2:
+		t := clamp01(0.42 * hiMul * specBoost)
+		r = r + (1.0-r)*t
+		g = g + (1.0-g)*t
+		b = b + (1.0-b)*t
+	case 1:
+		t := clamp01(0.22 * hiMul * specBoost)
+		r = r + (1.0-r)*t
+		g = g + (1.0-g)*t
+		b = b + (1.0-b)*t
+	case -1:
+		s := clamp01(1.0 - 0.24*shMul*shadeDepth)
+		r *= s
+		g *= s
+		b *= s
+	case -2:
+		s := clamp01(1.0 - 0.44*shMul*shadeDepth)
+		r *= s
+		g *= s
+		b *= s
+	}
+	return gfxgo.Color{R: float32(clamp01(r)), G: float32(clamp01(g)), B: float32(clamp01(b)), A: base.A}
+}
+
+// dmlScene3DHasProj 判断三维相机配置是否包含需执行前表面三维投影的有效旋转倾斜
+// 入参: scene3d 三维相机配置
+// 返回: bool 是否启用三维投影
+func dmlScene3DHasProj(scene3d dmlScene3D) bool {
+	latDeg, lonDeg, revDeg, hasTilt := dmlResolve3DRotAngles(scene3d)
+	return hasTilt && (math.Abs(latDeg) > 0.5 || math.Abs(lonDeg) > 0.5 || math.Abs(revDeg) > 0.5)
+}
+
+// dmlProject3DFrontPath 使用与三维挤出完全一致的相机矩阵与透视参数将二维主体前表面路径投影到三维视图平面
+// 入参: path 原始二维路径, scene3d 三维相机配置, refBounds 共享旋转中心与视距参考包围盒
+// 返回: gfxgo.Path 投影后的前表面路径（无三维旋转时原样返回）
+func dmlProject3DFrontPath(path gfxgo.Path, scene3d dmlScene3D, refBounds gfxgo.Rect) gfxgo.Path {
+	if path.Empty() {
+		return path
+	}
+	latDeg, lonDeg, revDeg, hasTilt := dmlResolve3DRotAngles(scene3d)
+	if !hasTilt || (math.Abs(latDeg) <= 0.5 && math.Abs(lonDeg) <= 0.5 && math.Abs(revDeg) <= 0.5) {
+		return path
+	}
+	rot := dmlBuild3DRotMatrix(latDeg, lonDeg, revDeg)
+	isPersp := strings.Contains(strings.ToLower(scene3d.Camera), "perspective")
+	maxDim := math.Max(refBounds.Width(), refBounds.Height())
+	focalLen := math.Max(maxDim*2.4, 240.0)
+	return dmlProject3DPath(path.Flatten(0.75), 0, refBounds.Center(), rot, isPersp, focalLen)
+}
+
+// dmlBuild3DExtrusionElements 为任意形状或艺术字轮廓按scene3d相机旋转3x3投影与材质光照合成三维挤出背面侧面及前置高光倒角轮廓元素
 // 入参: basePath 目标二维矢量轮廓路径, baseFill 主面填充画刷, sp3 三维形状配置, scene3d 三维相机配置, mat 目标仿射变换矩阵, theme 文档主题数据, clrMap 颜色映射表, phColor 占位符基准色
 // 返回: []SceneElement 位于主体之前的立体挤出底层元素, []SceneElement 位于主体之后的高光倒角与轮廓顶层元素
 func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 dmlShape3D, scene3d dmlScene3D, mat gfxgo.Matrix, theme *themeData, clrMap map[string]string, phColor *gfxgo.Color) ([]SceneElement, []SceneElement) {
@@ -1712,23 +1906,43 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 	}
 	bounds := basePath.Bounds()
 	minDim := math.Min(bounds.Width(), bounds.Height())
+	maxDim := math.Max(bounds.Width(), bounds.Height())
 	center := bounds.Center()
-	light := dmlResolve3DLightDir(scene3d.LightDir)
-	if scene3d.HasRot && scene3d.Rev != 0 {
-		revRad := scene3d.Rev * math.Pi / 180.0
+	light2D := dmlResolve3DLightDir(scene3d.LightDir)
+	latDeg, lonDeg, revDeg, hasTilt := dmlResolve3DRotAngles(scene3d)
+	rot := dmlBuild3DRotMatrix(latDeg, lonDeg, revDeg)
+	if scene3d.HasRot && revDeg != 0 {
+		revRad := revDeg * math.Pi / 180.0
 		cs, sn := math.Cos(revRad), math.Sin(revRad)
-		light = gfxgo.Pt(light.X*cs-light.Y*sn, light.X*sn+light.Y*cs)
+		light2D = gfxgo.Pt(light2D.X*cs-light2D.Y*sn, light2D.X*sn+light2D.Y*cs)
 	}
+	lLen := math.Sqrt(light2D.X*light2D.X + light2D.Y*light2D.Y + 0.65*0.65)
+	lx3, ly3, lz3 := light2D.X/lLen, light2D.Y/lLen, 0.65/lLen
 	hiMul, shMul := dml3DLightRigIntensity(scene3d.LightRig)
 	isPersp := strings.Contains(strings.ToLower(scene3d.Camera), "perspective")
+	focalLen := math.Max(maxDim*2.4, 240.0)
+	flat := basePath.Flatten(0.75)
+	use3DProj := hasTilt && (math.Abs(latDeg) > 0.5 || math.Abs(lonDeg) > 0.5 || math.Abs(revDeg) > 0.5)
 	var backElems, frontElems []SceneElement
 	if sp3.ExtrusionH > 0.1 {
-		off := dmlResolve3DExtrusionOffset(scene3d, sp3.ExtrusionH)
+		depth := sp3.ExtrusionH
+		off := dmlResolve3DExtrusionOffset(scene3d, depth)
 		perspScale := 1.0
 		if isPersp {
-			perspScale = math.Max(0.86, 1.0-math.Min(sp3.ExtrusionH, 80.0)*0.0014)
+			perspScale = math.Max(0.86, 1.0-math.Min(depth, 80.0)*0.0014)
+		}
+		projectFront := func(pt gfxgo.Point) gfxgo.Point {
+			if use3DProj {
+				p, _ := dmlProject3DPoint(pt, 0, center, rot, isPersp, focalLen)
+				return p
+			}
+			return pt
 		}
 		projectBack := func(pt gfxgo.Point) gfxgo.Point {
+			if use3DProj {
+				p, _ := dmlProject3DPoint(pt, -depth, center, rot, isPersp, focalLen)
+				return p
+			}
 			if perspScale == 1.0 {
 				return pt.Add(off)
 			}
@@ -1740,19 +1954,26 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 				extCol = c
 			}
 		}
-		litCol := adjustColorForGeomFillMode(extCol, "lightenLess")
-		darkCol := adjustColorForGeomFillMode(extCol, "darkenLess")
-		backMat := gfxgo.Translate(off.X, off.Y)
-		if perspScale != 1.0 {
-			backMat = gfxgo.Translate(center.X+off.X, center.Y+off.Y).Mul(gfxgo.Scale(perspScale, perspScale)).Mul(gfxgo.Translate(-center.X, -center.Y))
+		specCol := dmlShade3DMaterialColor(extCol, 2, hiMul, shMul, sp3.Material)
+		litCol := dmlShade3DMaterialColor(extCol, 1, hiMul, shMul, sp3.Material)
+		midCol := dmlShade3DMaterialColor(extCol, 0, hiMul, shMul, sp3.Material)
+		darkCol := dmlShade3DMaterialColor(extCol, -1, hiMul, shMul, sp3.Material)
+		deepCol := dmlShade3DMaterialColor(extCol, -2, hiMul, shMul, sp3.Material)
+		var backPath gfxgo.Path
+		if use3DProj {
+			backPath = dmlProject3DPath(flat, -depth, center, rot, isPersp, focalLen)
+		} else {
+			backMat := gfxgo.Translate(off.X, off.Y)
+			if perspScale != 1.0 {
+				backMat = gfxgo.Translate(center.X+off.X, center.Y+off.Y).Mul(gfxgo.Scale(perspScale, perspScale)).Mul(gfxgo.Translate(-center.X, -center.Y))
+			}
+			backPath = basePath.Transform(backMat)
 		}
-		backPath := basePath.Transform(backMat)
 		backElems = append(backElems, SceneElement{
 			Kind: SceneElementPath,
-			Path: &ScenePath{Path: backPath, Fill: SolidScenePaint(darkCol), FillRule: gfxgo.FillNonZero, Matrix: mat, Opacity: 1},
+			Path: &ScenePath{Path: backPath, Fill: SolidScenePaint(deepCol), FillRule: gfxgo.FillNonZero, Matrix: mat, Opacity: 1},
 		})
-		flat := basePath.Flatten(0.75)
-		var litPB, midPB, darkPB gfxgo.PathBuilder
+		var specPB, litPB, midPB, darkPB, deepPB gfxgo.PathBuilder
 		var start, cur gfxgo.Point
 		hasCur := false
 		emitQuad := func(a, b gfxgo.Point) {
@@ -1760,16 +1981,25 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 			if edge.LenSq() <= 1e-6 {
 				return
 			}
-			n := gfxgo.Pt(edge.Y, -edge.X).Norm()
-			dot := n.X*light.X + n.Y*light.Y
+			n2 := gfxgo.Pt(edge.Y, -edge.X).Norm()
+			nx := rot[0]*n2.X + rot[1]*n2.Y
+			ny := rot[3]*n2.X + rot[4]*n2.Y
+			nz := rot[6]*n2.X + rot[7]*n2.Y
+			dot := nx*lx3 + ny*ly3 + nz*lz3
 			dst := &midPB
-			if dot > 0.25 {
+			if dot > 0.62 {
+				dst = &specPB
+			} else if dot > 0.22 {
 				dst = &litPB
-			} else if dot < -0.25 {
+			} else if dot < -0.52 {
+				dst = &deepPB
+			} else if dot < -0.18 {
 				dst = &darkPB
 			}
-			dst.MoveTo(a)
-			dst.LineTo(b)
+			pa := projectFront(a)
+			pb := projectFront(b)
+			dst.MoveTo(pa)
+			dst.LineTo(pb)
 			dst.LineTo(projectBack(b))
 			dst.LineTo(projectBack(a))
 			dst.Close()
@@ -1790,14 +2020,20 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 				cur = start
 			}
 		}
+		if p := deepPB.Build(); !p.Empty() {
+			backElems = append(backElems, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: p, Fill: SolidScenePaint(deepCol), FillRule: gfxgo.FillNonZero, Matrix: mat, Opacity: 1}})
+		}
 		if p := darkPB.Build(); !p.Empty() {
 			backElems = append(backElems, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: p, Fill: SolidScenePaint(darkCol), FillRule: gfxgo.FillNonZero, Matrix: mat, Opacity: 1}})
 		}
 		if p := midPB.Build(); !p.Empty() {
-			backElems = append(backElems, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: p, Fill: SolidScenePaint(extCol), FillRule: gfxgo.FillNonZero, Matrix: mat, Opacity: 1}})
+			backElems = append(backElems, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: p, Fill: SolidScenePaint(midCol), FillRule: gfxgo.FillNonZero, Matrix: mat, Opacity: 1}})
 		}
 		if p := litPB.Build(); !p.Empty() {
 			backElems = append(backElems, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: p, Fill: SolidScenePaint(litCol), FillRule: gfxgo.FillNonZero, Matrix: mat, Opacity: 1}})
+		}
+		if p := specPB.Build(); !p.Empty() {
+			backElems = append(backElems, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: p, Fill: SolidScenePaint(specCol), FillRule: gfxgo.FillNonZero, Matrix: mat, Opacity: 1}})
 		}
 		if sp3.BevelB.Has && (sp3.BevelB.W > 0.1 || sp3.BevelB.H > 0.1) {
 			bw := math.Max(1.0, math.Min(math.Max(sp3.BevelB.W, sp3.BevelB.H)*0.5, math.Max(minDim*0.2, 2.0)))
@@ -1815,6 +2051,10 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 				},
 			})
 		}
+	}
+	frontBase := basePath
+	if use3DProj {
+		frontBase = dmlProject3DPath(flat, 0, center, rot, isPersp, focalLen)
 	}
 	if sp3.BevelT.Has && (sp3.BevelT.W > 0.1 || sp3.BevelT.H > 0.1) && minDim > 1.0 {
 		rawB := math.Max(sp3.BevelT.W, sp3.BevelT.H)
@@ -1858,19 +2098,19 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 		}
 		hiCol := gfxgo.Color{R: 1, G: 1, B: 1, A: float32(clamp01(hiAlpha * hiMul))}
 		shCol := gfxgo.Color{R: 0, G: 0, B: 0, A: float32(clamp01(shAlpha * shMul))}
-		lDir := light
+		lDir := light2D
 		if invertLight {
-			lDir = gfxgo.Pt(-light.X, -light.Y)
+			lDir = gfxgo.Pt(-light2D.X, -light2D.Y)
 		}
-		hiPath := basePath.Transform(gfxgo.Translate(-lDir.X*shift, -lDir.Y*shift))
-		shPath := basePath.Transform(gfxgo.Translate(lDir.X*shift, lDir.Y*shift))
+		hiPath := frontBase.Transform(gfxgo.Translate(-lDir.X*shift, -lDir.Y*shift))
+		shPath := frontBase.Transform(gfxgo.Translate(lDir.X*shift, lDir.Y*shift))
 		frontElems = append(frontElems,
-			SceneElement{Kind: SceneElementClipPush, Clip: &SceneClip{Path: basePath, Rule: gfxgo.FillNonZero, Matrix: mat}},
+			SceneElement{Kind: SceneElementClipPush, Clip: &SceneClip{Path: frontBase, Rule: gfxgo.FillNonZero, Matrix: mat}},
 			SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: shPath, Stroke: &SceneStroke{Paint: SolidScenePaint(shCol), Width: bw * 1.4, Cap: gfxgo.CapRound, Join: bevelJoin, MiterLimit: 8}, Matrix: mat, Opacity: 1}},
 			SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: hiPath, Stroke: &SceneStroke{Paint: SolidScenePaint(hiCol), Width: bw * 1.25, Cap: gfxgo.CapRound, Join: bevelJoin, MiterLimit: 8}, Matrix: mat, Opacity: 1}},
 		)
 		if doubleRim && bw > 1.2 {
-			innerHi := basePath.Transform(gfxgo.Translate(-lDir.X*shift*1.65, -lDir.Y*shift*1.65))
+			innerHi := frontBase.Transform(gfxgo.Translate(-lDir.X*shift*1.65, -lDir.Y*shift*1.65))
 			frontElems = append(frontElems,
 				SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: innerHi, Stroke: &SceneStroke{Paint: SolidScenePaint(hiCol), Width: bw * 0.55, Cap: gfxgo.CapRound, Join: bevelJoin, MiterLimit: 8}, Matrix: mat, Opacity: 0.7}},
 			)
@@ -1887,7 +2127,7 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 		frontElems = append(frontElems, SceneElement{
 			Kind: SceneElementPath,
 			Path: &ScenePath{
-				Path:    basePath,
+				Path:    frontBase,
 				Stroke:  &SceneStroke{Paint: SolidScenePaint(cCol), Width: sp3.ContourW, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8},
 				Matrix:  mat,
 				Opacity: 1,

@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -1264,6 +1265,194 @@ func (w *opcStreamWriter) AddPart(partPath, contentType string, data []byte) err
 	}
 	_, err = pw.Write(data)
 	return err
+}
+
+// CopyZipFile 将源ZIP条目写入流式OPC写出器，满足零解压直通条件时直接调用zip.Writer.Copy原样透传压缩流
+// 入参: zf 源ZIP条目指针, partPath 目标OPC部件路径（为空时自动清洗zf.Name）, contentType 部件MIME内容类型
+// 返回: error 拷贝或写入错误
+func (w *opcStreamWriter) CopyZipFile(zf *zip.File, partPath, contentType string) error {
+	if w == nil || w.closed {
+		return os.ErrClosed
+	}
+	if w.stickyErr != nil {
+		return w.stickyErr
+	}
+	if zf == nil {
+		return fmt.Errorf("%w: nil zip file", ErrNilArgument)
+	}
+	if partPath == "" {
+		partPath = zf.Name
+	}
+	cleaned := cleanOPCPartPath(partPath)
+	if cleaned == "" {
+		return fmt.Errorf("empty opc part path")
+	}
+	key := strings.ToLower(cleaned)
+	if w.written[key] {
+		return fmt.Errorf("duplicate opc part %q", cleaned)
+	}
+	if opcCanCopyZipFile(zf, cleaned, w.compressionLevel) {
+		w.partGen++
+		if err := w.zw.Copy(zf); err != nil {
+			w.stickyErr = err
+			return err
+		}
+		w.written[key] = true
+		if contentType != "" {
+			w.overrides = append(w.overrides, opcStreamOverride{name: cleaned, contentType: contentType})
+		}
+		return nil
+	}
+	rc, err := zf.Open()
+	if err != nil {
+		w.stickyErr = err
+		return err
+	}
+	pw, err := w.CreatePart(cleaned, contentType)
+	if err != nil {
+		_ = rc.Close()
+		if w.stickyErr == nil {
+			w.stickyErr = err
+		}
+		return err
+	}
+	_, copyErr := io.Copy(pw, rc)
+	closeErr := rc.Close()
+	if copyErr != nil {
+		w.stickyErr = copyErr
+		return copyErr
+	}
+	if closeErr != nil {
+		w.stickyErr = closeErr
+		return closeErr
+	}
+	return nil
+}
+
+// CopyPreservedParts 从源OPC容器增量零解压透传全部未受管部件、默认内容类型与关系并自动清除数字签名
+// 入参: srcPkg 源OPC容器, managedParts 已受管部件路径集合, managedRootRelTypes 已受管根级关系类型集合
+// 返回: error 透传或读取关系错误
+func (w *opcStreamWriter) CopyPreservedParts(srcPkg *opcPackage, managedParts map[string]bool, managedRootRelTypes map[string]bool) error {
+	if w == nil || w.closed {
+		return os.ErrClosed
+	}
+	if srcPkg == nil {
+		return nil
+	}
+	for ext, ct := range srcPkg.defaultContentTypes() {
+		if _, exists := w.defaults[ext]; !exists && ext != "" && ct != "" {
+			w.defaults[ext] = ct
+		}
+	}
+	managedNorm := make(map[string]bool, len(managedParts))
+	for k, v := range managedParts {
+		if v {
+			if norm := normalizeOPCPartName(k); norm != "" {
+				managedNorm[norm] = true
+			}
+		}
+	}
+	for _, part := range srcPkg.listParts() {
+		norm := normalizeOPCPartName(part)
+		if norm == "" || norm == "[content_types].xml" || strings.HasSuffix(norm, ".rels") || isOPCSignaturePart(norm) {
+			continue
+		}
+		if managedNorm[norm] || w.written[norm] {
+			continue
+		}
+		ct := srcPkg.partOverrideContentType(part)
+		if ct == "" {
+			ext := strings.TrimPrefix(path.Ext(norm), ".")
+			if _, ok := w.defaults[ext]; !ok {
+				ct = srcPkg.contentType(part)
+			}
+		}
+		if zf, ok := srcPkg.files[norm]; ok && zf != nil {
+			if err := w.CopyZipFile(zf, part, ct); err != nil {
+				return err
+			}
+		} else {
+			data, err := srcPkg.readPart(part)
+			if err != nil {
+				return err
+			}
+			if err := w.AddPart(part, ct, data); err != nil {
+				return err
+			}
+		}
+		if err := w.mergePreservedPartRels(srcPkg, part, nil); err != nil {
+			return err
+		}
+	}
+	return w.mergePreservedPartRels(srcPkg, "", managedRootRelTypes)
+}
+
+// mergePreservedPartRels 将源OPC容器中指定部件原有关系（过滤指定类型与数字签名并去重）合并至流式写出器
+// 入参: srcPkg 源OPC容器, partName 源部件路径，空串表示根级关系, skipRelTypes 需过滤的关系类型集合
+// 返回: error 读取源关系错误
+func (w *opcStreamWriter) mergePreservedPartRels(srcPkg *opcPackage, partName string, skipRelTypes map[string]bool) error {
+	if srcPkg == nil {
+		return nil
+	}
+	cleaned := cleanOPCPartPath(partName)
+	srcRels, err := srcPkg.partRelsList(cleaned)
+	if err != nil || len(srcRels) == 0 {
+		return err
+	}
+	var dst []opcRel
+	if cleaned == "" {
+		dst = w.rootRels
+	} else {
+		dst = w.partRels[cleaned]
+	}
+	usedIDs := make(map[string]bool, len(dst)+len(srcRels))
+	seenKeys := make(map[string]bool, len(dst)+len(srcRels))
+	for _, r := range dst {
+		if r.ID != "" {
+			usedIDs[r.ID] = true
+		}
+		seenKeys[opcRelDedupKey(srcPkg, cleaned, r)] = true
+	}
+	nextRID := func() string {
+		for i := 1; ; i++ {
+			id := "rId" + strconv.Itoa(i)
+			if !usedIDs[id] {
+				usedIDs[id] = true
+				return id
+			}
+		}
+	}
+	for _, r := range srcRels {
+		if isOPCSignatureRel(srcPkg, cleaned, r) {
+			continue
+		}
+		if opcRelMatchesSet(r.Type, skipRelTypes) {
+			continue
+		}
+		key := opcRelDedupKey(srcPkg, cleaned, r)
+		if seenKeys[key] {
+			continue
+		}
+		id := r.ID
+		if id == "" || usedIDs[id] {
+			id = nextRID()
+		} else {
+			usedIDs[id] = true
+		}
+		seenKeys[key] = true
+		dst = append(dst, opcRel{
+			ID:         id,
+			Type:       r.Type,
+			Target:     r.Target,
+			TargetMode: r.TargetMode,
+		})
+	}
+	if cleaned == "" {
+		w.rootRels = dst
+	} else {
+		w.partRels[cleaned] = dst
+	}
+	return nil
 }
 
 // SetDefaultContentType 注册或更新扩展名对应的默认MIME内容类型

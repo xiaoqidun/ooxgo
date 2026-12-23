@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"image/color"
@@ -36,6 +37,7 @@ import (
 
 	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/gfxgo/svg"
+	basefont "github.com/xiaoqidun/ooxgo/internal/base/font"
 )
 
 // PPTX标准XML命名空间与静态模板部件定义常量
@@ -100,7 +102,58 @@ var (
 	pptxClrMapAttrOrder   = []string{"bg1", "tx1", "bg2", "tx2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"}
 	pptxDefaultPosterOnce sync.Once
 	pptxDefaultPosterData []byte
+	pptxAnimPresets       = map[string]pptxAnimPresetSpec{
+		"entr:1":  {kind: "appear"},
+		"entr:2":  {kind: "fly", defaultDir: "fromBottom"},
+		"entr:3":  {kind: "filter", filter: "blinds", defaultDir: "horizontal"},
+		"entr:4":  {kind: "filter", filter: "box", defaultDir: "in"},
+		"entr:5":  {kind: "filter", filter: "checkerboard", defaultDir: "across"},
+		"entr:6":  {kind: "filter", filter: "circle", defaultDir: "in"},
+		"entr:9":  {kind: "filter", filter: "dissolve"},
+		"entr:10": {kind: "filter", filter: "fade"},
+		"entr:12": {kind: "filter", filter: "plus", defaultDir: "in"},
+		"entr:14": {kind: "filter", filter: "randombar", defaultDir: "horizontal"},
+		"entr:16": {kind: "filter", filter: "barn", defaultDir: "inVertical"},
+		"entr:18": {kind: "filter", filter: "strips", defaultDir: "downLeft"},
+		"entr:19": {kind: "filter", filter: "wedge"},
+		"entr:21": {kind: "filter", filter: "wheel", defaultDir: "1"},
+		"entr:22": {kind: "filter", filter: "wipe", defaultDir: "up"},
+		"entr:23": {kind: "zoom"},
+		"exit:1":  {kind: "appear"},
+		"exit:2":  {kind: "fly", defaultDir: "fromBottom"},
+		"exit:3":  {kind: "filter", filter: "blinds", defaultDir: "horizontal"},
+		"exit:4":  {kind: "filter", filter: "box", defaultDir: "out"},
+		"exit:5":  {kind: "filter", filter: "checkerboard", defaultDir: "across"},
+		"exit:10": {kind: "filter", filter: "fade"},
+		"exit:16": {kind: "filter", filter: "barn", defaultDir: "outVertical"},
+		"exit:21": {kind: "filter", filter: "wheel", defaultDir: "1"},
+		"exit:22": {kind: "filter", filter: "wipe", defaultDir: "down"},
+		"exit:23": {kind: "zoom"},
+		"emph:6":  {kind: "scale"},
+		"emph:7":  {kind: "color", attr: "stroke.color"},
+		"emph:8":  {kind: "rot"},
+		"emph:9":  {kind: "opacity"},
+		"emph:19": {kind: "color", attr: "fillcolor"},
+		"emph:20": {kind: "color", attr: "style.color"},
+		"emph:26": {kind: "pulse"},
+	}
 )
+
+// pptxAnimPresetSpec 描述单个PowerPoint预设动画的行为类别、滤镜名称、默认方向与目标属性
+type pptxAnimPresetSpec struct {
+	kind       string
+	filter     string
+	defaultDir string
+	attr       string
+}
+
+// pptxConnShapeInfo 保存幻灯片中可被连接符锚定形状的最新绝对包围盒与几何变换
+type pptxConnShapeInfo struct {
+	bounds gfxgo.Rect
+	rot    float64
+	flipH  bool
+	flipV  bool
+}
 
 // pptxOPCSink 抽象内存OPC写出器与流式OPC写出器的统一部件及关系写入Interface
 type pptxOPCSink interface {
@@ -157,8 +210,10 @@ type pptxWriteContext struct {
 	legacyCmtSeq        int
 	modernCmtSeq        int
 	notesMasterTarget   string
+	mediaPool           *opcMediaPool
 	mediaMap            map[[32]byte]string
 	avMap               map[[32]byte]string
+	fontMap             map[[32]byte]string
 	rawPartMap          map[[32]byte]string
 	legacyAuthors       []pptxCommentAuthorEntry
 	legacyAuthorIdx     map[string]int
@@ -1780,6 +1835,7 @@ func newPPTXWriteContext(sink pptxOPCSink) *pptxWriteContext {
 		ow:              ow,
 		mediaMap:        make(map[[32]byte]string),
 		avMap:           make(map[[32]byte]string),
+		fontMap:         make(map[[32]byte]string),
 		rawPartMap:      make(map[[32]byte]string),
 		legacyAuthorIdx: make(map[string]int),
 		modernAuthorIDs: make(map[string]string),
@@ -1901,21 +1957,22 @@ func pptxRasterizeSVGToPNG(svgData []byte, wPt, hPt float64) ([]byte, bool) {
 	return out.Bytes(), true
 }
 
-// pptxWriteSmartArtToSink 将自包含SmartArtParts写入内存或流式OPC容器并返回五类目标路径
-// 入参: ctx PPTX写出状态, parts 自包含SmartArt资源包指针
+// pptxWriteSmartArtToSink 将自包含SmartArtParts写入内存或流式OPC容器并统一复用ctx.pptxAllocMedia媒体去重池
+// 入参: ctx PPTX写出状态, parts 自包含SmartArt资源包指针, drRID 预先分配好的drawing关系ID（可选，用于写入前同步更新dataModelExt/@relId）
 // 返回: string data路径, string layout路径, string quickStyle路径, string colors路径, string drawing路径
-func pptxWriteSmartArtToSink(ctx *pptxWriteContext, parts *SmartArtParts) (dataTarget, layoutTarget, styleTarget, colorTarget, drawingTarget string) {
+func pptxWriteSmartArtToSink(ctx *pptxWriteContext, parts *SmartArtParts, drRID string) (dataTarget, layoutTarget, styleTarget, colorTarget, drawingTarget string) {
 	if ctx == nil || ctx.sink == nil || parts == nil {
 		return "", "", "", "", ""
 	}
 	ctx.diagramSeq++
-	if ctx.ow != nil {
-		return writeSmartArtParts(ctx.ow, "ppt", ctx.diagramSeq, parts)
-	}
 	numStr := strconv.Itoa(ctx.diagramSeq)
-	if len(parts.DataXML) > 0 {
+	dataXML := parts.DataXML
+	if drRID != "" && len(dataXML) > 0 {
+		dataXML = pptxRewriteDataModelDrawingRelID(dataXML, drRID)
+	}
+	if len(dataXML) > 0 {
 		dataTarget = "ppt/diagrams/data" + numStr + ".xml"
-		if err := ctx.sink.addPart(dataTarget, smartArtCTData, bytes.Clone(parts.DataXML)); err != nil {
+		if err := ctx.sink.addPart(dataTarget, smartArtCTData, bytes.Clone(dataXML)); err != nil {
 			ctx.err = err
 			return "", "", "", "", ""
 		}
@@ -1981,7 +2038,7 @@ func pptxWriteSmartArtToSink(ctx *pptxWriteContext, parts *SmartArtParts) (dataT
 				ctx.sink.addPartRel(drawingTarget, rid, relTypeImage, relTarget, "")
 				bound = true
 			}
-			if dataTarget != "" && bytes.Contains(parts.DataXML, needle) {
+			if dataTarget != "" && bytes.Contains(dataXML, needle) {
 				ctx.sink.addPartRel(dataTarget, rid, relTypeImage, relTarget, "")
 				bound = true
 			}
@@ -2028,21 +2085,17 @@ func pptxAppendSmartArtXML(buf []byte, el SlideElement, shapeID int, name string
 		return buf
 	}
 	partsCopy := pptxCloneSmartArtPartsPtr(el.SmartArt)
-	dataTgt, layoutTgt, styleTgt, colorTgt, drawTgt := pptxWriteSmartArtToSink(ctx, partsCopy)
+	drRID := ""
+	if len(partsCopy.DrawingXML) > 0 {
+		nextSeq := ctx.diagramSeq + 1
+		drRelTarget := fmt.Sprintf("../diagrams/drawing%d.xml", nextSeq)
+		drRID = addSlideRel(relTypeDiagramDrawing, drRelTarget)
+	}
+	dataTgt, layoutTgt, styleTgt, colorTgt, _ := pptxWriteSmartArtToSink(ctx, partsCopy, drRID)
 	if dataTgt == "" && layoutTgt == "" && styleTgt == "" && colorTgt == "" {
 		return buf
 	}
 	dmRID, loRID, qsRID, csRID := "", "", "", ""
-	if drawTgt != "" {
-		drRelTarget := "../" + strings.TrimPrefix(cleanOPCPartPath(drawTgt), "ppt/")
-		drRID := addSlideRel(relTypeDiagramDrawing, drRelTarget)
-		if dataTgt != "" && len(partsCopy.DataXML) > 0 {
-			updatedData := pptxRewriteDataModelDrawingRelID(partsCopy.DataXML, drRID)
-			if !bytes.Equal(updatedData, partsCopy.DataXML) && ctx.ow != nil {
-				ctx.ow.addPart(dataTgt, smartArtCTData, updatedData)
-			}
-		}
-	}
 	if dataTgt != "" {
 		dmRID = addSlideRel(relTypeDiagramData, "../"+strings.TrimPrefix(cleanOPCPartPath(dataTgt), "ppt/"))
 	}
@@ -2271,11 +2324,11 @@ func pptxGroupChildrenBounds(children []SlideElement, fallback gfxgo.Rect) gfxgo
 // pptxAppendChartXML 将经典图表或ChartEx扩展图表序列化为标准<p:graphicFrame>节点
 // 入参: buf 目标XML字节缓冲, el 图表元素模型, shapeID 形状唯一编号, name 形状名称, addLink 注册超链接并返回关系ID的回调, addSound 注册动作音效回调, addChart 写入图表部件并返回关系ID与ChartEx标志的回调
 // 返回: []byte 追加后的XML字节切片
-func pptxAppendChartXML(buf []byte, el SlideElement, shapeID int, name string, addLink func(string) string, addSound func([]byte, string) (string, bool), addChart func(*Chart) (string, bool, bool)) []byte {
+func pptxAppendChartXML(buf []byte, el SlideElement, shapeID int, name string, addLink func(string) string, addSound func([]byte, string) (string, bool), addChart func(*Chart) (string, string, bool, bool)) []byte {
 	if el.Chart == nil || addChart == nil {
 		return buf
 	}
-	rid, isEx, ok := addChart(el.Chart)
+	rid, fallbackRID, isEx, ok := addChart(el.Chart)
 	if !ok {
 		return buf
 	}
@@ -2325,7 +2378,25 @@ func pptxAppendChartXML(buf []byte, el SlideElement, shapeID int, name string, a
 		buf = append(buf, pptxNSR...)
 		buf = append(buf, `" r:id="`...)
 		buf = appendXMLEscaped(buf, rid)
-		buf = append(buf, `"/></a:graphicData></a:graphic></p:graphicFrame></mc:Choice><mc:Fallback><p:sp><p:nvSpPr><p:cNvPr id="`...)
+		buf = append(buf, `"/></a:graphicData></a:graphic></p:graphicFrame></mc:Choice><mc:Fallback>`...)
+		if fallbackRID != "" {
+			buf = append(buf, `<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="`...)
+			buf = strconv.AppendInt(buf, int64(shapeID), 10)
+			buf = append(buf, `" name="`...)
+			buf = appendXMLEscaped(buf, name)
+			buf = append(buf, `"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>`...)
+			buf = pptxAppendXfrmXML(buf, "p:xfrm", el.Bounds, el.Rotation, el.FlipH, el.FlipV, false, gfxgo.Rect{})
+			buf = append(buf, `<a:graphic><a:graphicData uri="`...)
+			buf = append(buf, pptxCTChartURI...)
+			buf = append(buf, `"><c:chart xmlns:c="`...)
+			buf = append(buf, pptxNSC...)
+			buf = append(buf, `" xmlns:r="`...)
+			buf = append(buf, pptxNSR...)
+			buf = append(buf, `" r:id="`...)
+			buf = appendXMLEscaped(buf, fallbackRID)
+			return append(buf, `"/></a:graphicData></a:graphic></p:graphicFrame></mc:Fallback></mc:AlternateContent>`...)
+		}
+		buf = append(buf, `<p:sp><p:nvSpPr><p:cNvPr id="`...)
 		buf = strconv.AppendInt(buf, int64(shapeID), 10)
 		buf = append(buf, `" name="`...)
 		buf = appendXMLEscaped(buf, name)
@@ -2596,7 +2667,7 @@ func pptxAppendMediaXML(buf []byte, el SlideElement, shapeID int, name string, a
 // pptxAppendElementXML 递归将SlideElement序列化为PresentationML标准XML节点（保留原ShapeID、Hidden、3D、动作、SmartArt与继承链）
 // 入参: buf 目标XML字节缓冲, el 幻灯片元素模型, ctx PPTX写出状态, idAlloc 稳定形状ID分配器, addLink 注册超链接回调, addSound 注册动作音效回调, addMedia 注册图片媒体回调, addChart 注册图表部件回调, addAVMedia 注册音视频部件回调, addRawRel 注册原始关系回调, addSlideRel 注册幻灯片局部关系回调, timings 媒体时间轴收集切片指针
 // 返回: []byte 追加后的XML字节切片
-func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, idAlloc *pptxShapeIDAllocator, addLink func(string) string, addSound func([]byte, string) (string, bool), addMedia func([]byte, string) (string, bool), addChart func(*Chart) (string, bool, bool), addAVMedia func(*SlideMedia) (string, string, bool), addRawRel func(string, opcRel, map[string]OPCPart) string, addSlideRel func(relType, target string) string, timings *[]pptxWriteMediaTiming) []byte {
+func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, idAlloc *pptxShapeIDAllocator, addLink func(string) string, addSound func([]byte, string) (string, bool), addMedia func([]byte, string) (string, bool), addChart func(*Chart) (string, string, bool, bool), addAVMedia func(*SlideMedia) (string, string, bool), addRawRel func(string, opcRel, map[string]OPCPart) string, addSlideRel func(relType, target string) string, timings *[]pptxWriteMediaTiming) []byte {
 	shapeID := pptxAllocShapeID(idAlloc, el.ShapeID)
 	name := el.Name
 	if name == "" {
@@ -3995,10 +4066,206 @@ func pptxAppendTransitionXML(buf []byte, tr *SlideTransition, addSound func([]by
 	return append(buf, `</p:transition>`...)
 }
 
-// pptxAppendStructuredAnimParXML 将单个结构化SlideAnimation序列化为标准<p:par>动画时间轴节点
-// 入参: buf 目标XML字节缓冲, anim 结构化动画模型, nextID 唯一时间节点ID计数器指针
+// pptxResolveAnimSubtypeAndDir 依据Direction与Subtype/PresetSubtype解析标准PowerPoint presetSubtype位掩码与方向参数名
+// 入参: anim 动画配置, filter 滤镜类型, defDir 默认方向
+// 返回: int presetSubtype整数码, string 规范滤镜/方向标识
+func pptxResolveAnimSubtypeAndDir(anim SlideAnimation, filter, defDir string) (int, string) {
+	sub := anim.Subtype
+	if sub == 0 {
+		sub = anim.PresetSubtype
+	}
+	dir := strings.ToLower(strings.TrimSpace(anim.Direction))
+	if dir != "" {
+		switch dir {
+		case "bottom", "frombottom", "up":
+			if sub == 0 {
+				sub = 4
+			}
+			if filter == "wipe" {
+				return sub, "up"
+			}
+			return sub, "fromBottom"
+		case "top", "fromtop", "down":
+			if sub == 0 {
+				sub = 1
+			}
+			if filter == "wipe" {
+				return sub, "down"
+			}
+			return sub, "fromTop"
+		case "left", "fromleft", "right":
+			if dir == "right" {
+				if sub == 0 {
+					sub = 2
+				}
+				if filter == "wipe" {
+					return sub, "left"
+				}
+				return sub, "fromRight"
+			}
+			if sub == 0 {
+				sub = 8
+			}
+			if filter == "wipe" {
+				return sub, "right"
+			}
+			return sub, "fromLeft"
+		case "fromright":
+			if sub == 0 {
+				sub = 2
+			}
+			if filter == "wipe" {
+				return sub, "left"
+			}
+			return sub, "fromRight"
+		case "horizontal", "inhorizontal", "outhorizontal":
+			if sub == 0 {
+				sub = 10
+			}
+			if filter == "barn" {
+				if strings.HasPrefix(dir, "out") {
+					return 26, "outHorizontal"
+				}
+				return 10, "inHorizontal"
+			}
+			return sub, "horizontal"
+		case "vertical", "invertical", "outvertical":
+			if sub == 0 {
+				sub = 5
+			}
+			if filter == "barn" {
+				if strings.HasPrefix(dir, "out") {
+					return 21, "outVertical"
+				}
+				return 5, "inVertical"
+			}
+			return sub, "vertical"
+		case "in":
+			if sub == 0 {
+				sub = 16
+			}
+			return sub, "in"
+		case "out":
+			if sub == 0 {
+				sub = 32
+			}
+			return sub, "out"
+		case "across":
+			if sub == 0 {
+				sub = 10
+			}
+			return sub, "across"
+		default:
+			return sub, dir
+		}
+	}
+	if sub != 0 {
+		switch filter {
+		case "wipe":
+			switch sub {
+			case 1:
+				return sub, "down"
+			case 2:
+				return sub, "left"
+			case 8:
+				return sub, "right"
+			default:
+				return sub, "up"
+			}
+		case "blinds", "randombar":
+			if sub == 5 || sub == 10 {
+				if sub == 5 {
+					return sub, "vertical"
+				}
+				return sub, "horizontal"
+			}
+		case "box", "circle", "plus":
+			if sub == 32 {
+				return sub, "out"
+			}
+			return sub, "in"
+		case "checkerboard":
+			if sub == 5 {
+				return sub, "down"
+			}
+			return sub, "across"
+		case "barn":
+			switch sub {
+			case 21:
+				return sub, "outVertical"
+			case 10:
+				return sub, "inHorizontal"
+			case 26:
+				return sub, "outHorizontal"
+			default:
+				return sub, "inVertical"
+			}
+		default:
+			switch sub {
+			case 1:
+				return sub, "fromTop"
+			case 2:
+				return sub, "fromRight"
+			case 8:
+				return sub, "fromLeft"
+			case 4:
+				return sub, "fromBottom"
+			}
+		}
+	}
+	return sub, defDir
+}
+
+// pptxAppendAnimCTnTimingAttrs 向内层<p:cBhvr><p:cTn>追加经归一化(accel+decel<=1.0)的accel、decel与autoRev等时间曲线属性
+// 入参: buf 目标XML字节缓冲, anim 动画配置
 // 返回: []byte 追加后的XML字节切片
-func pptxAppendStructuredAnimParXML(buf []byte, anim SlideAnimation, nextID *int) []byte {
+func pptxAppendAnimCTnTimingAttrs(buf []byte, anim SlideAnimation) []byte {
+	acc := clamp01(anim.Accel)
+	dec := clamp01(anim.Decel)
+	if acc+dec > 1.0 {
+		sum := acc + dec
+		acc /= sum
+		dec /= sum
+	}
+	accI := int64(math.Round(acc * 100000.0))
+	decI := int64(math.Round(dec * 100000.0))
+	if accI+decI > 100000 {
+		decI = 100000 - accI
+	}
+	if accI > 0 {
+		buf = append(buf, ` accel="`...)
+		buf = strconv.AppendInt(buf, accI, 10)
+		buf = append(buf, '"')
+	}
+	if decI > 0 {
+		buf = append(buf, ` decel="`...)
+		buf = strconv.AppendInt(buf, decI, 10)
+		buf = append(buf, '"')
+	}
+	if anim.AutoReverse {
+		buf = append(buf, ` autoRev="1"`...)
+	}
+	return buf
+}
+
+// pptxAppendAnimTargetXML 写出动画目标<p:tgtEl><p:spTgt .../></p:tgtEl>并在按段落/按字构建时附带文本目标范围
+// 入参: buf 目标XML字节缓冲, anim 动画配置
+// 返回: []byte 追加后的XML字节切片
+func pptxAppendAnimTargetXML(buf []byte, anim SlideAnimation) []byte {
+	buf = append(buf, `<p:tgtEl><p:spTgt spid="`...)
+	buf = strconv.AppendUint(buf, uint64(anim.TargetShapeID), 10)
+	bl := strings.ToLower(strings.TrimSpace(anim.BuildLevel))
+	if bl == "p" || bl == "byparagraph" || bl == "byword" || bl == "word" || bl == "byletter" || bl == "letter" {
+		buf = append(buf, `"><p:txEl><p:pRg st="0" end="0"/></p:txEl></p:spTgt></p:tgtEl>`...)
+		return buf
+	}
+	return append(buf, `"/></p:tgtEl>`...)
+}
+
+// pptxAppendStructuredAnimParXML 将单个结构化SlideAnimation按预设映射表序列化为真实行为的<p:par>时间轴节点
+// 入参: buf 目标XML字节缓冲, anim 结构化动画配置, nextID 唯一时间节点ID计数器指针, addSound 注册动画音效回调
+// 返回: []byte 追加后的XML字节切片
+func pptxAppendStructuredAnimParXML(buf []byte, anim SlideAnimation, nextID *int, addSound func([]byte, string) (string, bool)) []byte {
 	if anim.TargetShapeID == 0 {
 		return buf
 	}
@@ -4015,13 +4282,38 @@ func pptxAppendStructuredAnimParXML(buf []byte, anim SlideAnimation, nextID *int
 	if presetID <= 0 {
 		switch pClass {
 		case "emph":
-			presetID = 26
+			if anim.ByX != 0 || anim.ByY != 0 {
+				presetID = 6
+			} else if anim.Angle != 0 {
+				presetID = 8
+			} else if anim.TargetColor != nil {
+				presetID = 19
+			} else {
+				presetID = 26
+			}
 		case "path":
 			presetID = 1
 		default:
 			presetID = 10
 		}
 	}
+	spec, hasSpec := pptxAnimPresets[pClass+":"+strconv.Itoa(presetID)]
+	if !hasSpec {
+		if pClass == "emph" {
+			if anim.ByX != 0 || anim.ByY != 0 {
+				spec = pptxAnimPresetSpec{kind: "scale"}
+			} else if anim.Angle != 0 {
+				spec = pptxAnimPresetSpec{kind: "rot"}
+			} else if anim.TargetColor != nil {
+				spec = pptxAnimPresetSpec{kind: "color", attr: "fillcolor"}
+			} else {
+				spec = pptxAnimPresetSpec{kind: "opacity"}
+			}
+		} else {
+			spec = pptxAnimPresetSpec{kind: "filter", filter: "fade"}
+		}
+	}
+	presetSub, dirStr := pptxResolveAnimSubtypeAndDir(anim, spec.filter, spec.defaultDir)
 	nodeType := "clickEffect"
 	outerDelay := "indefinite"
 	switch strings.ToLower(strings.TrimSpace(anim.Trigger)) {
@@ -4043,8 +4335,7 @@ func pptxAppendStructuredAnimParXML(buf []byte, anim SlideAnimation, nextID *int
 	outerID := *nextID
 	midID := outerID + 1
 	effID := outerID + 2
-	behID := outerID + 3
-	*nextID += 4
+	*nextID += 3
 	buf = append(buf, `<p:par><p:cTn id="`...)
 	buf = strconv.AppendInt(buf, int64(outerID), 10)
 	buf = append(buf, `" fill="hold"><p:stCondLst><p:cond delay="`...)
@@ -4058,7 +4349,7 @@ func pptxAppendStructuredAnimParXML(buf []byte, anim SlideAnimation, nextID *int
 	buf = append(buf, `" presetClass="`...)
 	buf = append(buf, pClass...)
 	buf = append(buf, `" presetSubtype="`...)
-	buf = strconv.AppendInt(buf, int64(anim.PresetSubtype), 10)
+	buf = strconv.AppendInt(buf, int64(presetSub), 10)
 	buf = append(buf, `" fill="hold" nodeType="`...)
 	buf = append(buf, nodeType...)
 	buf = append(buf, '"')
@@ -4070,8 +4361,45 @@ func pptxAppendStructuredAnimParXML(buf []byte, anim SlideAnimation, nextID *int
 	buf = append(buf, `><p:stCondLst><p:cond delay="`...)
 	buf = strconv.AppendInt(buf, int64(delay), 10)
 	buf = append(buf, `"/></p:stCondLst><p:childTnLst>`...)
+	appendVisibilitySet := func(vis string, atDelay int) {
+		sid := *nextID
+		*nextID++
+		buf = append(buf, `<p:set><p:cBhvr><p:cTn id="`...)
+		buf = strconv.AppendInt(buf, int64(sid), 10)
+		buf = append(buf, `" dur="1" fill="hold"><p:stCondLst><p:cond delay="`...)
+		buf = strconv.AppendInt(buf, int64(atDelay), 10)
+		buf = append(buf, `"/></p:stCondLst></p:cTn>`...)
+		buf = pptxAppendAnimTargetXML(buf, anim)
+		buf = append(buf, `<p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val="`...)
+		buf = append(buf, vis...)
+		buf = append(buf, `"/></p:to></p:set>`...)
+	}
+	appendAnimFormula := func(attrName, fml0, fml1 string) {
+		aid := *nextID
+		*nextID++
+		buf = append(buf, `<p:anim calcmode="lin" valueType="num"><p:cBhvr additive="base"><p:cTn id="`...)
+		buf = strconv.AppendInt(buf, int64(aid), 10)
+		buf = append(buf, `" dur="`...)
+		buf = strconv.AppendInt(buf, int64(dur), 10)
+		buf = append(buf, `" fill="hold"`...)
+		buf = pptxAppendAnimCTnTimingAttrs(buf, anim)
+		buf = append(buf, `/>`...)
+		buf = pptxAppendAnimTargetXML(buf, anim)
+		buf = append(buf, `<p:attrNameLst><p:attrName>`...)
+		buf = append(buf, attrName...)
+		buf = append(buf, `</p:attrName></p:attrNameLst></p:cBhvr><p:tavLst><p:tav tm="0"><p:val><p:strVal val="`...)
+		buf = append(buf, fml0...)
+		buf = append(buf, `"/></p:val></p:tav><p:tav tm="100000"><p:val><p:strVal val="`...)
+		buf = append(buf, fml1...)
+		buf = append(buf, `"/></p:val></p:tav></p:tavLst></p:anim>`...)
+	}
+	if pClass == "entr" {
+		appendVisibilitySet("visible", 0)
+	}
 	switch pClass {
 	case "path":
+		behID := *nextID
+		*nextID++
 		pathStr := anim.PathData
 		if pathStr == "" {
 			pathStr = "M 0 0 L 0.25 0 E"
@@ -4082,47 +4410,194 @@ func pptxAppendStructuredAnimParXML(buf []byte, anim SlideAnimation, nextID *int
 		buf = strconv.AppendInt(buf, int64(behID), 10)
 		buf = append(buf, `" dur="`...)
 		buf = strconv.AppendInt(buf, int64(dur), 10)
-		buf = append(buf, `" fill="hold"/><p:tgtEl><p:spTgt spid="`...)
-		buf = strconv.AppendUint(buf, uint64(anim.TargetShapeID), 10)
-		buf = append(buf, `"/></p:tgtEl></p:cBhvr></p:animMotion>`...)
-	case "emph":
-		buf = append(buf, `<p:animEffect transition="in" filter="fade"><p:cBhvr><p:cTn id="`...)
-		buf = strconv.AppendInt(buf, int64(behID), 10)
-		buf = append(buf, `" dur="`...)
-		buf = strconv.AppendInt(buf, int64(dur), 10)
-		buf = append(buf, `" fill="hold"/><p:tgtEl><p:spTgt spid="`...)
-		buf = strconv.AppendUint(buf, uint64(anim.TargetShapeID), 10)
-		buf = append(buf, `"/></p:tgtEl></p:cBhvr></p:animEffect>`...)
-	case "exit":
-		setID := *nextID
+		buf = append(buf, `" fill="hold"`...)
+		buf = pptxAppendAnimCTnTimingAttrs(buf, anim)
+		buf = append(buf, `/>`...)
+		buf = pptxAppendAnimTargetXML(buf, anim)
+		buf = append(buf, `</p:cBhvr></p:animMotion>`...)
+	default:
+		switch spec.kind {
+		case "appear":
+		case "fly":
+			xStart, xEnd := "#ppt_x", "#ppt_x"
+			yStart, yEnd := "#ppt_y", "#ppt_y"
+			switch dirStr {
+			case "fromTop":
+				yStart = "0-#ppt_h/2"
+			case "fromLeft":
+				xStart = "0-#ppt_w/2"
+			case "fromRight":
+				xStart = "1+#ppt_w/2"
+			default:
+				yStart = "1+#ppt_h/2"
+			}
+			if pClass == "exit" {
+				xStart, xEnd = xEnd, xStart
+				yStart, yEnd = yEnd, yStart
+			}
+			appendAnimFormula("ppt_x", xStart, xEnd)
+			appendAnimFormula("ppt_y", yStart, yEnd)
+		case "zoom":
+			sid := *nextID
+			*nextID++
+			fromV, toV := "0", "100000"
+			if pClass == "exit" {
+				fromV, toV = "100000", "0"
+			}
+			buf = append(buf, `<p:animScale><p:cBhvr><p:cTn id="`...)
+			buf = strconv.AppendInt(buf, int64(sid), 10)
+			buf = append(buf, `" dur="`...)
+			buf = strconv.AppendInt(buf, int64(dur), 10)
+			buf = append(buf, `" fill="hold"`...)
+			buf = pptxAppendAnimCTnTimingAttrs(buf, anim)
+			buf = append(buf, `/>`...)
+			buf = pptxAppendAnimTargetXML(buf, anim)
+			buf = append(buf, `</p:cBhvr><p:from x="`+fromV+`" y="`+fromV+`"/><p:to x="`+toV+`" y="`+toV+`"/></p:animScale>`...)
+		case "scale":
+			sid := *nextID
+			*nextID++
+			bx := anim.ByX
+			by := anim.ByY
+			if bx == 0 && by == 0 {
+				bx, by = 1.5, 1.5
+			} else if bx == 0 {
+				bx = 1.0
+			} else if by == 0 {
+				by = 1.0
+			}
+			buf = append(buf, `<p:animScale><p:cBhvr><p:cTn id="`...)
+			buf = strconv.AppendInt(buf, int64(sid), 10)
+			buf = append(buf, `" dur="`...)
+			buf = strconv.AppendInt(buf, int64(dur), 10)
+			buf = append(buf, `" fill="hold"`...)
+			buf = pptxAppendAnimCTnTimingAttrs(buf, anim)
+			buf = append(buf, `/>`...)
+			buf = pptxAppendAnimTargetXML(buf, anim)
+			buf = append(buf, `</p:cBhvr><p:by x="`...)
+			buf = strconv.AppendInt(buf, int64(math.Round(bx*100000.0)), 10)
+			buf = append(buf, `" y="`...)
+			buf = strconv.AppendInt(buf, int64(math.Round(by*100000.0)), 10)
+			buf = append(buf, `"/></p:animScale>`...)
+		case "rot":
+			rid := *nextID
+			*nextID++
+			ang := anim.Angle
+			if ang == 0 {
+				ang = 360.0
+			}
+			buf = append(buf, `<p:animRot by="`...)
+			buf = strconv.AppendInt(buf, int64(math.Round(ang*60000.0)), 10)
+			buf = append(buf, `"><p:cBhvr><p:cTn id="`...)
+			buf = strconv.AppendInt(buf, int64(rid), 10)
+			buf = append(buf, `" dur="`...)
+			buf = strconv.AppendInt(buf, int64(dur), 10)
+			buf = append(buf, `" fill="hold"`...)
+			buf = pptxAppendAnimCTnTimingAttrs(buf, anim)
+			buf = append(buf, `/>`...)
+			buf = pptxAppendAnimTargetXML(buf, anim)
+			buf = append(buf, `</p:cBhvr></p:animRot>`...)
+		case "color":
+			cid := *nextID
+			*nextID++
+			attr := spec.attr
+			if attr == "" {
+				attr = "fillcolor"
+			}
+			clr := rgb8Color(0xED, 0x7D, 0x31)
+			if anim.TargetColor != nil {
+				clr = *anim.TargetColor
+			}
+			buf = append(buf, `<p:animClr clrSpc="rgb"><p:cBhvr><p:cTn id="`...)
+			buf = strconv.AppendInt(buf, int64(cid), 10)
+			buf = append(buf, `" dur="`...)
+			buf = strconv.AppendInt(buf, int64(dur), 10)
+			buf = append(buf, `" fill="hold"`...)
+			buf = pptxAppendAnimCTnTimingAttrs(buf, anim)
+			buf = append(buf, `/>`...)
+			buf = pptxAppendAnimTargetXML(buf, anim)
+			buf = append(buf, `<p:attrNameLst><p:attrName>`+attr+`</p:attrName></p:attrNameLst></p:cBhvr><p:to><a:srgbClr val="`...)
+			buf = append(buf, formatHexRGB(clr)...)
+			buf = append(buf, `"/></p:to></p:animClr>`...)
+		case "opacity":
+			appendAnimFormula("style.opacity", "1", "0.5")
+		case "pulse":
+			sid := *nextID
+			*nextID++
+			buf = append(buf, `<p:animScale><p:cBhvr><p:cTn id="`...)
+			buf = strconv.AppendInt(buf, int64(sid), 10)
+			buf = append(buf, `" dur="`...)
+			buf = strconv.AppendInt(buf, int64(dur), 10)
+			buf = append(buf, `" autoRev="1" fill="hold"/>`...)
+			buf = pptxAppendAnimTargetXML(buf, anim)
+			buf = append(buf, `</p:cBhvr><p:by x="115000" y="115000"/></p:animScale>`...)
+		default:
+			behID := *nextID
+			*nextID++
+			trDir := "in"
+			if pClass == "exit" {
+				trDir = "out"
+			}
+			filterAttr := spec.filter
+			if filterAttr == "" {
+				filterAttr = "fade"
+			}
+			if dirStr != "" && filterAttr != "fade" && filterAttr != "dissolve" && filterAttr != "wedge" {
+				filterAttr = filterAttr + "(" + dirStr + ")"
+			}
+			buf = append(buf, `<p:animEffect transition="`+trDir+`" filter="`...)
+			buf = appendXMLEscaped(buf, filterAttr)
+			buf = append(buf, `"><p:cBhvr><p:cTn id="`...)
+			buf = strconv.AppendInt(buf, int64(behID), 10)
+			buf = append(buf, `" dur="`...)
+			buf = strconv.AppendInt(buf, int64(dur), 10)
+			buf = append(buf, `" fill="hold"`...)
+			buf = pptxAppendAnimCTnTimingAttrs(buf, anim)
+			buf = append(buf, `/>`...)
+			buf = pptxAppendAnimTargetXML(buf, anim)
+			buf = append(buf, `</p:cBhvr></p:animEffect>`...)
+		}
+	}
+	if pClass == "exit" {
+		appendVisibilitySet("hidden", dur)
+	}
+	switch strings.ToLower(strings.TrimSpace(anim.AfterEffect)) {
+	case "hide":
+		if pClass != "exit" {
+			appendVisibilitySet("hidden", dur)
+		}
+	case "dim":
+		dimID := *nextID
 		*nextID++
-		buf = append(buf, `<p:animEffect transition="out" filter="fade"><p:cBhvr><p:cTn id="`...)
-		buf = strconv.AppendInt(buf, int64(behID), 10)
-		buf = append(buf, `" dur="`...)
-		buf = strconv.AppendInt(buf, int64(dur), 10)
-		buf = append(buf, `" fill="hold"/><p:tgtEl><p:spTgt spid="`...)
-		buf = strconv.AppendUint(buf, uint64(anim.TargetShapeID), 10)
-		buf = append(buf, `"/></p:tgtEl></p:cBhvr></p:animEffect><p:set><p:cBhvr><p:cTn id="`...)
-		buf = strconv.AppendInt(buf, int64(setID), 10)
+		dc := rgb8Color(0xA6, 0xA6, 0xA6)
+		if anim.DimColor != nil {
+			dc = *anim.DimColor
+		}
+		buf = append(buf, `<p:set><p:cBhvr><p:cTn id="`...)
+		buf = strconv.AppendInt(buf, int64(dimID), 10)
 		buf = append(buf, `" dur="1" fill="hold"><p:stCondLst><p:cond delay="`...)
 		buf = strconv.AppendInt(buf, int64(dur), 10)
-		buf = append(buf, `"/></p:stCondLst></p:cTn><p:tgtEl><p:spTgt spid="`...)
-		buf = strconv.AppendUint(buf, uint64(anim.TargetShapeID), 10)
-		buf = append(buf, `"/></p:tgtEl><p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val="hidden"/></p:to></p:set>`...)
-	default:
-		setID := *nextID
-		*nextID++
-		buf = append(buf, `<p:set><p:cBhvr><p:cTn id="`...)
-		buf = strconv.AppendInt(buf, int64(setID), 10)
-		buf = append(buf, `" dur="1" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst></p:cTn><p:tgtEl><p:spTgt spid="`...)
-		buf = strconv.AppendUint(buf, uint64(anim.TargetShapeID), 10)
-		buf = append(buf, `"/></p:tgtEl><p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val="visible"/></p:to></p:set><p:animEffect transition="in" filter="fade"><p:cBhvr><p:cTn id="`...)
-		buf = strconv.AppendInt(buf, int64(behID), 10)
-		buf = append(buf, `" dur="`...)
-		buf = strconv.AppendInt(buf, int64(dur), 10)
-		buf = append(buf, `" fill="hold"/><p:tgtEl><p:spTgt spid="`...)
-		buf = strconv.AppendUint(buf, uint64(anim.TargetShapeID), 10)
-		buf = append(buf, `"/></p:tgtEl></p:cBhvr></p:animEffect>`...)
+		buf = append(buf, `"/></p:stCondLst></p:cTn>`...)
+		buf = pptxAppendAnimTargetXML(buf, anim)
+		buf = append(buf, `<p:attrNameLst><p:attrName>fillcolor</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:clrVal><a:srgbClr val="`...)
+		buf = append(buf, formatHexRGB(dc)...)
+		buf = append(buf, `"/></p:clrVal></p:to></p:set>`...)
+	}
+	if len(anim.SoundData) > 0 && addSound != nil {
+		if sndRID, ok := addSound(anim.SoundData, path.Ext(anim.SoundName)); ok {
+			sndName := anim.SoundName
+			if sndName == "" {
+				sndName = "sound.wav"
+			}
+			audID := *nextID
+			*nextID++
+			buf = append(buf, `<p:audio><p:cMediaNode><p:cTn id="`...)
+			buf = strconv.AppendInt(buf, int64(audID), 10)
+			buf = append(buf, `"/><p:tgtEl><p:sndTgt r:embed="`...)
+			buf = appendXMLEscaped(buf, sndRID)
+			buf = append(buf, `" name="`...)
+			buf = appendXMLEscaped(buf, sndName)
+			buf = append(buf, `"/></p:tgtEl></p:cMediaNode></p:audio>`...)
+		}
 	}
 	return append(buf, `</p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par>`...)
 }
@@ -4216,28 +4691,101 @@ func pptxAppendMediaNodeXML(buf []byte, it pptxWriteMediaTiming, nextID *int) []
 	return append(buf, '>')
 }
 
-// pptxAppendTimingXML 将结构化对象动画与全部音视频媒体播放配置合并序列化为标准<p:timing>节点
-// 入参: buf 目标XML字节缓冲, anims 结构化对象动画列表, items 媒体时间轴播放配置列表
+// pptxAppendTimingXML 将结构化对象动画（含主时间轴、交互式触发器序列、音效与p:bldLst）与音视频媒体播放配置合并序列化为标准<p:timing>节点
+// 入参: buf 目标XML字节缓冲, anims 结构化对象动画列表, items 媒体时间轴播放配置列表, addSound 注册动画音效回调
 // 返回: []byte 追加后的XML字节切片
-func pptxAppendTimingXML(buf []byte, anims []SlideAnimation, items []pptxWriteMediaTiming) []byte {
+func pptxAppendTimingXML(buf []byte, anims []SlideAnimation, items []pptxWriteMediaTiming, addSound func([]byte, string) (string, bool)) []byte {
 	if len(anims) == 0 && len(items) == 0 {
 		return buf
 	}
+	var mainAnims []SlideAnimation
+	var trigOrder []uint32
+	trigGroups := make(map[uint32][]SlideAnimation)
+	for _, a := range anims {
+		if a.TriggerShapeID > 0 {
+			if _, ok := trigGroups[a.TriggerShapeID]; !ok {
+				trigOrder = append(trigOrder, a.TriggerShapeID)
+			}
+			trigGroups[a.TriggerShapeID] = append(trigGroups[a.TriggerShapeID], a)
+		} else {
+			mainAnims = append(mainAnims, a)
+		}
+	}
 	buf = append(buf, `<p:timing xmlns:p14="`...)
 	buf = append(buf, pptxNSP14...)
-	buf = append(buf, `"><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst><p:seq concurrent="1" nextAc="seek"><p:cTn id="2" dur="indefinite" nodeType="mainSeq"><p:childTnLst>`...)
-	nextID := 3
-	for _, anim := range anims {
-		buf = pptxAppendStructuredAnimParXML(buf, anim, &nextID)
+	buf = append(buf, `"><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst>`...)
+	nextID := 2
+	seqID := nextID
+	nextID++
+	buf = append(buf, `<p:seq concurrent="1" nextAc="seek"><p:cTn id="`...)
+	buf = strconv.AppendInt(buf, int64(seqID), 10)
+	buf = append(buf, `" dur="indefinite" nodeType="mainSeq"`...)
+	if len(mainAnims) > 0 || len(items) > 0 {
+		buf = append(buf, `><p:childTnLst>`...)
+		for _, anim := range mainAnims {
+			buf = pptxAppendStructuredAnimParXML(buf, anim, &nextID, addSound)
+		}
+		for _, it := range items {
+			buf = pptxAppendMediaPlaySeqParXML(buf, it, &nextID)
+		}
+		buf = append(buf, `</p:childTnLst></p:cTn>`...)
+	} else {
+		buf = append(buf, `/>`...)
 	}
-	for _, it := range items {
-		buf = pptxAppendMediaPlaySeqParXML(buf, it, &nextID)
+	buf = append(buf, `<p:prevCondLst><p:cond evt="onPrev" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:prevCondLst><p:nextCondLst><p:cond evt="onNext" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:nextCondLst></p:seq>`...)
+	for _, trigID := range trigOrder {
+		seqID := nextID
+		nextID++
+		buf = append(buf, `<p:seq concurrent="1" nextAc="seek"><p:cTn id="`...)
+		buf = strconv.AppendInt(buf, int64(seqID), 10)
+		buf = append(buf, `" restart="whenNotActive" fill="hold" evtFilter="cancelBubble" nodeType="interactiveSeq"><p:stCondLst><p:cond evt="onClick" delay="0"><p:tgtEl><p:spTgt spid="`...)
+		buf = strconv.AppendUint(buf, uint64(trigID), 10)
+		buf = append(buf, `"/></p:tgtEl></p:cond></p:stCondLst><p:childTnLst>`...)
+		for _, anim := range trigGroups[trigID] {
+			buf = pptxAppendStructuredAnimParXML(buf, anim, &nextID, addSound)
+		}
+		buf = append(buf, `</p:childTnLst></p:cTn><p:nextCondLst><p:cond evt="onClick" delay="0"><p:tgtEl><p:spTgt spid="`...)
+		buf = strconv.AppendUint(buf, uint64(trigID), 10)
+		buf = append(buf, `"/></p:tgtEl></p:cond></p:nextCondLst></p:seq>`...)
 	}
-	buf = append(buf, `</p:childTnLst></p:cTn><p:prevCondLst><p:cond evt="onPrev" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:prevCondLst><p:nextCondLst><p:cond evt="onNext" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:nextCondLst></p:seq>`...)
 	for _, it := range items {
 		buf = pptxAppendMediaNodeXML(buf, it, &nextID)
 	}
-	return append(buf, `</p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>`...)
+	buf = append(buf, `</p:childTnLst></p:cTn></p:par></p:tnLst>`...)
+	var bldItems []SlideAnimation
+	seenBld := make(map[uint32]bool)
+	for _, a := range anims {
+		if a.TargetShapeID == 0 || seenBld[a.TargetShapeID] {
+			continue
+		}
+		if strings.TrimSpace(a.BuildLevel) != "" {
+			seenBld[a.TargetShapeID] = true
+			bldItems = append(bldItems, a)
+		}
+	}
+	if len(bldItems) > 0 {
+		buf = append(buf, `<p:bldLst>`...)
+		for _, a := range bldItems {
+			buildAttr := "p"
+			switch strings.ToLower(strings.TrimSpace(a.BuildLevel)) {
+			case "allatonce":
+				buildAttr = "allAtOnce"
+			case "cust", "custom":
+				buildAttr = "cust"
+			case "whole":
+				buildAttr = "whole"
+			default:
+				buildAttr = "p"
+			}
+			buf = append(buf, `<p:bldP spid="`...)
+			buf = strconv.AppendUint(buf, uint64(a.TargetShapeID), 10)
+			buf = append(buf, `" grpId="0" build="`...)
+			buf = appendXMLEscaped(buf, buildAttr)
+			buf = append(buf, `" animBg="1"/>`...)
+		}
+		buf = append(buf, `</p:bldLst>`...)
+	}
+	return append(buf, `</p:timing>`...)
 }
 
 // pptxRemapTimingRawXML 重映射原始<p:timing>XML片段内引用的音效或外部关系ID以防重写后动画音效断链
@@ -4366,12 +4914,12 @@ func pptxInjectMediaIntoTimingRawXML(raw []byte, items []pptxWriteMediaTiming) (
 }
 
 // pptxBuildMergedTimingXML 合并输出对象动画、保留原始TimingRawXML与音视频媒体播放节点
-// 入参: buf 目标XML字节缓冲, slide 幻灯片模型, mediaTimings 音视频媒体播放列表, addRawRel 注册动画关系回调
+// 入参: buf 目标XML字节缓冲, slide 幻灯片模型, mediaTimings 音视频媒体播放列表, addRawRel 注册动画关系回调, addSound 注册动画音效回调
 // 返回: []byte 追加后的XML字节切片
-func pptxBuildMergedTimingXML(buf []byte, slide Slide, mediaTimings []pptxWriteMediaTiming, addRawRel func(string, opcRel, map[string]OPCPart) string) []byte {
+func pptxBuildMergedTimingXML(buf []byte, slide Slide, mediaTimings []pptxWriteMediaTiming, addRawRel func(string, opcRel, map[string]OPCPart) string, addSound func([]byte, string) (string, bool)) []byte {
 	animsModified := len(slide.Animations) > 0 && (len(slide.TimingRawXML) == 0 || pptxAnimationsSignature(slide.Animations) != slide.origAnimSnap)
 	if animsModified {
-		return pptxAppendTimingXML(buf, slide.Animations, mediaTimings)
+		return pptxAppendTimingXML(buf, slide.Animations, mediaTimings, addSound)
 	}
 	if len(slide.TimingRawXML) > 0 {
 		remapped := pptxRemapTimingRawXML(slide.TimingRawXML, slide.timingRels, slide.srcPartPath, addRawRel)
@@ -4379,12 +4927,12 @@ func pptxBuildMergedTimingXML(buf []byte, slide Slide, mediaTimings []pptxWriteM
 			if merged, ok := pptxInjectMediaIntoTimingRawXML(remapped, mediaTimings); ok {
 				return append(buf, merged...)
 			}
-			return pptxAppendTimingXML(buf, slide.Animations, mediaTimings)
+			return pptxAppendTimingXML(buf, slide.Animations, mediaTimings, addSound)
 		}
 		return append(buf, remapped...)
 	}
 	if len(slide.Animations) > 0 || len(mediaTimings) > 0 {
-		return pptxAppendTimingXML(buf, slide.Animations, mediaTimings)
+		return pptxAppendTimingXML(buf, slide.Animations, mediaTimings, addSound)
 	}
 	return buf
 }
@@ -4681,10 +5229,138 @@ func pptxBuildModernCommentsXML(ctx *pptxWriteContext, slideNum int, comments []
 	return append(buf, `</p188:cmLst>`...)
 }
 
-// pptxWriteEmbeddedFonts 将Presentation.EmbeddedFonts写入ppt/fonts/并返回<p:embeddedFontLst>节点字节
-// 入参: ctx PPTX写出状态, presPart 演示文稿主部件路径, fonts 内嵌字体列表, allocPresRID 分配主部件关系ID的回调
+// pptxIsRawEOT 判断字节流是否已为W3C EOT内嵌字体容器（魔数0x504C且为合法版本号）
+// 入参: data 字体原始字节
+// 返回: bool 是否已为EOT容器
+func pptxIsRawEOT(data []byte) bool {
+	if len(data) < 82 {
+		return false
+	}
+	magic := binary.LittleEndian.Uint16(data[34:36])
+	ver := binary.LittleEndian.Uint32(data[8:12])
+	return magic == eotMagicNumber && (ver == eotVersion1 || ver == eotVersion201 || ver == eotVersion202)
+}
+
+// pptxWrapEOT 自动检测明文TTF/OTF字体并按W3C EOT v2.2规范封装容器头、UTF-16LE族名与XOR 0x50脱敏载荷（已是EOT时原样返回）
+// 入参: fontData 原始字体字节, family 字体族名称
+// 返回: []byte 标准EOT v2.2容器字节切片
+func pptxWrapEOT(fontData []byte, family string) []byte {
+	if len(fontData) == 0 || pptxIsRawEOT(fontData) || !isSFNTHeader(fontData) {
+		return fontData
+	}
+	if eot, err := basefont.EncodeEOTWithOptions(fontData, family, true); err == nil && len(eot) > 0 {
+		return eot
+	}
+	return fontData
+}
+
+// pptxCollectSingleElementRunes 递归收集单个幻灯片元素树（含项目符号、表格、图表与SmartArt）中的全部用字集合
+// 入参: el 幻灯片元素指针, used 已用字符集合
+func pptxCollectSingleElementRunes(el *SlideElement, used map[rune]bool) {
+	if el == nil {
+		return
+	}
+	for pi := range el.Paragraphs {
+		for _, ch := range el.Paragraphs[pi].Bullet {
+			used[ch] = true
+		}
+		for ri := range el.Paragraphs[pi].Runs {
+			for _, ch := range el.Paragraphs[pi].Runs[ri].Text {
+				used[ch] = true
+			}
+		}
+	}
+	if el.Table != nil {
+		for ri := range el.Table.Rows {
+			for ci := range el.Table.Rows[ri] {
+				for pi := range el.Table.Rows[ri][ci].Paragraphs {
+					for _, ch := range el.Table.Rows[ri][ci].Paragraphs[pi].Bullet {
+						used[ch] = true
+					}
+					for rj := range el.Table.Rows[ri][ci].Paragraphs[pi].Runs {
+						for _, ch := range el.Table.Rows[ri][ci].Paragraphs[pi].Runs[rj].Text {
+							used[ch] = true
+						}
+					}
+				}
+			}
+		}
+	}
+	if el.Chart != nil {
+		ooxmlCollectChartRunes(el.Chart, used)
+	}
+	if el.SmartArt != nil {
+		ooxmlCollectSmartArtRunes(el.SmartArt, used)
+	}
+	for i := range el.Children {
+		pptxCollectSingleElementRunes(&el.Children[i], used)
+	}
+}
+
+// pptxCollectPresentationRunes 收集演示文稿全部幻灯片（含备注、批注、图表、SmartArt与项目符号）、母版与版式中的文本用字集合
+// 入参: slides 幻灯片指针列表, masters 母版指针列表
+// 返回: map[rune]bool 用字集合
+func pptxCollectPresentationRunes(slides []*Slide, masters []*SlideMaster) map[rune]bool {
+	used := make(map[rune]bool, 128)
+	var collectComments func(list []SlideComment)
+	collectComments = func(list []SlideComment) {
+		for i := range list {
+			for _, ch := range list[i].Text {
+				used[ch] = true
+			}
+			for _, ch := range list[i].Author {
+				used[ch] = true
+			}
+			if len(list[i].Replies) > 0 {
+				collectComments(list[i].Replies)
+			}
+		}
+	}
+	for _, sl := range slides {
+		if sl == nil {
+			continue
+		}
+		for _, el := range sl.Elements {
+			pptxCollectSingleElementRunes(el, used)
+		}
+		for _, ch := range sl.Notes {
+			used[ch] = true
+		}
+		for pi := range sl.NotesParagraphs {
+			for _, ch := range sl.NotesParagraphs[pi].Bullet {
+				used[ch] = true
+			}
+			for ri := range sl.NotesParagraphs[pi].Runs {
+				for _, ch := range sl.NotesParagraphs[pi].Runs[ri].Text {
+					used[ch] = true
+				}
+			}
+		}
+		collectComments(sl.Comments)
+	}
+	for _, m := range masters {
+		if m == nil {
+			continue
+		}
+		for i := range m.Elements {
+			pptxCollectSingleElementRunes(&m.Elements[i], used)
+		}
+		for _, lay := range m.Layouts {
+			if lay == nil {
+				continue
+			}
+			for i := range lay.Elements {
+				pptxCollectSingleElementRunes(&lay.Elements[i], used)
+			}
+		}
+	}
+	return used
+}
+
+// pptxWriteEmbeddedFonts 将Presentation.EmbeddedFonts按需子集裁剪、封装为EOT v2.2容器并按SHA-256去重写入ppt/fonts/，返回<p:embeddedFontLst>节点字节
+// 入参: ctx PPTX写出状态, presPart 演示文稿主部件路径, fonts 内嵌字体列表, usedRunes 用字集合, allocPresRID 分配主部件关系ID的回调
 // 返回: []byte 内嵌字体列表XML字节切片, error 部件写出错误
-func pptxWriteEmbeddedFonts(ctx *pptxWriteContext, presPart string, fonts []PresentationEmbeddedFont, allocPresRID func() string) ([]byte, error) {
+func pptxWriteEmbeddedFonts(ctx *pptxWriteContext, presPart string, fonts []PresentationEmbeddedFont, usedRunes map[rune]bool, allocPresRID func() string) ([]byte, error) {
 	if len(fonts) == 0 || ctx == nil || ctx.sink == nil {
 		return nil, nil
 	}
@@ -4707,6 +5383,7 @@ func pptxWriteEmbeddedFonts(ctx *pptxWriteContext, presPart string, fonts []Pres
 	styleTags := [4]string{"p:regular", "p:bold", "p:italic", "p:boldItalic"}
 	order := make([]string, 0, len(fonts))
 	entries := make(map[string]*fontEntry, len(fonts))
+	presFontRIDs := make(map[string]string)
 	for _, f := range fonts {
 		if f.Family == "" || len(f.Data) == 0 {
 			continue
@@ -4717,16 +5394,33 @@ func pptxWriteEmbeddedFonts(ctx *pptxWriteContext, presPart string, fonts []Pres
 			entries[f.Family] = ent
 			order = append(order, f.Family)
 		}
-		ctx.fontSeq++
-		fileName := fmt.Sprintf("font%d.fntdata", ctx.fontSeq)
-		partName := "ppt/fonts/" + fileName
-		ctx.sink.setDefaultContentType("fntdata", pptxCTFontData)
-		if err := ctx.sink.addPart(partName, pptxCTFontData, f.Data); err != nil {
-			ctx.err = err
-			return nil, err
+		rawFont := f.Data
+		if f.Subset && len(usedRunes) > 0 && isSFNTHeader(rawFont) {
+			if sub, serr := basefont.SubsetSFNT(rawFont, usedRunes); serr == nil && len(sub) > 0 {
+				rawFont = sub
+			}
 		}
-		rid := allocPresRID()
-		ctx.sink.addPartRel(presPart, rid, pptxRelTypeFont, "fonts/"+fileName, "")
+		payload := pptxWrapEOT(rawFont, f.Family)
+		sum := sha256.Sum256(payload)
+		relTarget, exists := ctx.fontMap[sum]
+		if !exists {
+			ctx.fontSeq++
+			fileName := fmt.Sprintf("font%d.fntdata", ctx.fontSeq)
+			partName := "ppt/fonts/" + fileName
+			ctx.sink.setDefaultContentType("fntdata", pptxCTFontData)
+			if err := ctx.sink.addPart(partName, pptxCTFontData, payload); err != nil {
+				ctx.err = err
+				return nil, err
+			}
+			relTarget = "fonts/" + fileName
+			ctx.fontMap[sum] = relTarget
+		}
+		rid, hasRID := presFontRIDs[relTarget]
+		if !hasRID {
+			rid = allocPresRID()
+			ctx.sink.addPartRel(presPart, rid, pptxRelTypeFont, relTarget, "")
+			presFontRIDs[relTarget] = rid
+		}
 		ent.styles[styleIdx(f.Style)] = rid
 	}
 	if len(order) == 0 {
@@ -4802,17 +5496,26 @@ func pptxAppendPartElementsXML(buf []byte, partPath string, phs []*SlideElement,
 		ctx.sink.addPartRel(partPath, rid, pptxRelTypeAudio, target, "")
 		return rid, true
 	}
-	addChart := func(chart *Chart) (string, bool, bool) {
+	addChart := func(chart *Chart) (string, string, bool, bool) {
 		if ctx == nil || ctx.sink == nil {
-			return "", false, false
+			return "", "", false, false
 		}
 		target, relType, isEx, ok := ctx.pptxAllocChart(chart)
 		if !ok {
-			return "", false, false
+			return "", "", false, false
 		}
 		rid := allocRID()
 		ctx.sink.addPartRel(partPath, rid, relType, target, "")
-		return rid, isEx, true
+		fbRID := ""
+		if isEx {
+			if fbChart := chartBuildExFallbackChart(chart); fbChart != nil {
+				if fbTarget, fbRelType, _, fbOK := ctx.pptxAllocChart(fbChart); fbOK {
+					fbRID = allocRID()
+					ctx.sink.addPartRel(partPath, fbRID, fbRelType, fbTarget, "")
+				}
+			}
+		}
+		return rid, fbRID, isEx, true
 	}
 	addAVMedia := func(m *SlideMedia) (string, string, bool) {
 		if ctx == nil || ctx.sink == nil || m == nil || len(m.Data) == 0 {
@@ -5335,15 +6038,25 @@ func pptxWriteSlidePartAt(ctx *pptxWriteContext, slide Slide, slidePart, notesPa
 		ctx.sink.addPartRel(slidePart, rid, pptxRelTypeAudio, target, "")
 		return rid, true
 	}
-	addChart := func(chart *Chart) (string, bool, bool) {
+	addChart := func(chart *Chart) (string, string, bool, bool) {
 		target, relType, isEx, ok := ctx.pptxAllocChart(chart)
 		if !ok {
-			return "", false, false
+			return "", "", false, false
 		}
 		rid := "rId" + strconv.Itoa(nextRID)
 		nextRID++
 		ctx.sink.addPartRel(slidePart, rid, relType, target, "")
-		return rid, isEx, true
+		fbRID := ""
+		if isEx {
+			if fbChart := chartBuildExFallbackChart(chart); fbChart != nil {
+				if fbTarget, fbRelType, _, fbOK := ctx.pptxAllocChart(fbChart); fbOK {
+					fbRID = "rId" + strconv.Itoa(nextRID)
+					nextRID++
+					ctx.sink.addPartRel(slidePart, fbRID, fbRelType, fbTarget, "")
+				}
+			}
+		}
+		return rid, fbRID, isEx, true
 	}
 	addAVMedia := func(m *SlideMedia) (string, string, bool) {
 		if m == nil || len(m.Data) == 0 {
@@ -5597,7 +6310,7 @@ func pptxWriteSlidePartAt(ctx *pptxWriteContext, slide Slide, slidePart, notesPa
 		buf = append(buf, `<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>`...)
 	}
 	buf = pptxAppendTransitionXML(buf, slide.Transition, addSound)
-	buf = pptxBuildMergedTimingXML(buf, slide, timings, addRawRel)
+	buf = pptxBuildMergedTimingXML(buf, slide, timings, addRawRel, addSound)
 	if modernCmtRID != "" {
 		buf = append(buf, `<p:extLst><p:ext uri="{6950BFC3-D8DA-4A85-94F7-54DA5524770B}"><p188:commentRel xmlns:p188="`...)
 		buf = append(buf, pptxNSP188...)
@@ -5981,7 +6694,7 @@ func pptxWriteScaffoldParts(ctx *pptxWriteContext, spec pptxScaffoldSpec) error 
 	if err := pptxWriteCommentAuthorParts(ctx, presPart, allocPresRID); err != nil {
 		return err
 	}
-	embFontXML, err := pptxWriteEmbeddedFonts(ctx, presPart, spec.embeddedFonts, allocPresRID)
+	embFontXML, err := pptxWriteEmbeddedFonts(ctx, presPart, spec.embeddedFonts, nil, allocPresRID)
 	if err != nil {
 		return err
 	}
@@ -7951,8 +8664,15 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 	}
 	var embeddedFontXML []byte
 	if embFontsDirty || !preserve {
+		var usedRunes map[rune]bool
+		for _, ef := range p.EmbeddedFonts {
+			if ef.Subset {
+				usedRunes = pptxCollectPresentationRunes(p.Slides, p.Masters)
+				break
+			}
+		}
 		var ferr error
-		embeddedFontXML, ferr = pptxWriteEmbeddedFonts(wctx, presPart, p.EmbeddedFonts, allocPresRID)
+		embeddedFontXML, ferr = pptxWriteEmbeddedFonts(wctx, presPart, p.EmbeddedFonts, usedRunes, allocPresRID)
 		if ferr != nil {
 			return 0, ferr
 		}
@@ -8451,6 +9171,223 @@ func pptxClearSlideSrcBindings(sl *Slide) {
 	}
 }
 
+// pptxCollectConnShapes 递归收集幻灯片内全部可被连接符锚定形状的最新坐标与几何变换
+// 入参: elems 元素指针切片, out ShapeID到几何信息的输出映射
+func pptxCollectConnShapes(elems []*SlideElement, out map[string]pptxConnShapeInfo) {
+	var walk func(el *SlideElement, scaleX, scaleY, offX, offY float64)
+	walk = func(el *SlideElement, scaleX, scaleY, offX, offY float64) {
+		if el == nil {
+			return
+		}
+		absB := gfxgo.RectXYWH(
+			offX+el.Bounds.Min.X*scaleX,
+			offY+el.Bounds.Min.Y*scaleY,
+			el.Bounds.Width()*scaleX,
+			el.Bounds.Height()*scaleY,
+		)
+		if el.ShapeID > 0 {
+			out[strconv.FormatUint(uint64(el.ShapeID), 10)] = pptxConnShapeInfo{
+				bounds: absB,
+				rot:    el.Rotation,
+				flipH:  el.FlipH,
+				flipV:  el.FlipV,
+			}
+		}
+		if el.Kind == "group" && len(el.Children) > 0 {
+			chOffX, chOffY := absB.Min.X, absB.Min.Y
+			chSX, chSY := scaleX, scaleY
+			if el.GroupChildBounds != nil && el.GroupChildBounds.Width() > 0 && el.GroupChildBounds.Height() > 0 {
+				chSX = absB.Width() / el.GroupChildBounds.Width()
+				chSY = absB.Height() / el.GroupChildBounds.Height()
+				chOffX = absB.Min.X - el.GroupChildBounds.Min.X*chSX
+				chOffY = absB.Min.Y - el.GroupChildBounds.Min.Y*chSY
+			}
+			for i := range el.Children {
+				walk(&el.Children[i], chSX, chSY, chOffX, chOffY)
+			}
+		}
+	}
+	for _, el := range elems {
+		walk(el, 1, 1, 0, 0)
+	}
+}
+
+// pptxConnSitePointAndDir 按ECMA-376标准连接点站点号与形状旋转翻转计算连接点绝对坐标与出射法向
+// 入参: info 目标形状几何变换信息, siteIdx 连接点站点号(0上/1左/2下/3右/4..7四角)
+// 返回: gfxgo.Point 连接点绝对坐标, gfxgo.Point 归一化外法向单位向量
+func pptxConnSitePointAndDir(info pptxConnShapeInfo, siteIdx int) (gfxgo.Point, gfxgo.Point) {
+	b := info.bounds
+	c := b.Center()
+	hw := b.Width() * 0.5
+	hh := b.Height() * 0.5
+	var lx, ly, dx, dy float64
+	switch siteIdx {
+	case 0:
+		lx, ly, dx, dy = 0, -hh, 0, -1
+	case 1:
+		lx, ly, dx, dy = -hw, 0, -1, 0
+	case 2:
+		lx, ly, dx, dy = 0, hh, 0, 1
+	case 3:
+		lx, ly, dx, dy = hw, 0, 1, 0
+	case 4:
+		lx, ly, dx, dy = -hw, -hh, -math.Sqrt2*0.5, -math.Sqrt2*0.5
+	case 5:
+		lx, ly, dx, dy = -hw, hh, -math.Sqrt2*0.5, math.Sqrt2*0.5
+	case 6:
+		lx, ly, dx, dy = hw, hh, math.Sqrt2*0.5, math.Sqrt2*0.5
+	case 7:
+		lx, ly, dx, dy = hw, -hh, math.Sqrt2*0.5, -math.Sqrt2*0.5
+	default:
+		switch ((siteIdx % 4) + 4) % 4 {
+		case 0:
+			lx, ly, dx, dy = 0, -hh, 0, -1
+		case 1:
+			lx, ly, dx, dy = -hw, 0, -1, 0
+		case 2:
+			lx, ly, dx, dy = 0, hh, 0, 1
+		default:
+			lx, ly, dx, dy = hw, 0, 1, 0
+		}
+	}
+	if info.flipH {
+		lx, dx = -lx, -dx
+	}
+	if info.flipV {
+		ly, dy = -ly, -dy
+	}
+	if info.rot != 0 {
+		rad := info.rot * math.Pi / 180.0
+		cs, sn := math.Cos(rad), math.Sin(rad)
+		lx, ly = lx*cs-ly*sn, lx*sn+ly*cs
+		dx, dy = dx*cs-dy*sn, dx*sn+dy*cs
+	}
+	return gfxgo.Pt(c.X+lx, c.Y+ly), gfxgo.Pt(dx, dy)
+}
+
+// pptxConnectorCurrentEndpoints 获取连接符当前局部几何变换下的起止端点绝对坐标
+// 入参: el 连接符元素指针
+// 返回: gfxgo.Point 起点绝对坐标, gfxgo.Point 终点绝对坐标
+func pptxConnectorCurrentEndpoints(el *SlideElement) (gfxgo.Point, gfxgo.Point) {
+	b := el.Bounds
+	c := b.Center()
+	xf := func(p gfxgo.Point) gfxgo.Point {
+		lx := p.X - c.X
+		ly := p.Y - c.Y
+		if el.FlipH {
+			lx = -lx
+		}
+		if el.FlipV {
+			ly = -ly
+		}
+		if el.Rotation != 0 {
+			rad := el.Rotation * math.Pi / 180.0
+			cs, sn := math.Cos(rad), math.Sin(rad)
+			lx, ly = lx*cs-ly*sn, lx*sn+ly*cs
+		}
+		return gfxgo.Pt(c.X+lx, c.Y+ly)
+	}
+	return xf(b.Min), xf(b.Max)
+}
+
+// pptxRerouteSingleConnector 根据绑定的起止形状最新坐标与连接点重算单个连接符的包围盒、翻转、旋转与肘形/曲线拐点
+// 入参: el 连接符元素指针, shapes ShapeID到最新几何信息的映射表
+func pptxRerouteSingleConnector(el *SlideElement, shapes map[string]pptxConnShapeInfo) {
+	if el == nil || (!el.IsConnector && el.StartConnID == "" && el.EndConnID == "") {
+		return
+	}
+	p0, p1 := pptxConnectorCurrentEndpoints(el)
+	var dir0, dir1 gfxgo.Point
+	hasStart, hasEnd := false, false
+	if el.StartConnID != "" {
+		if info, ok := shapes[el.StartConnID]; ok {
+			p0, dir0 = pptxConnSitePointAndDir(info, el.StartConnIdx)
+			hasStart = true
+		}
+	}
+	if el.EndConnID != "" {
+		if info, ok := shapes[el.EndConnID]; ok {
+			p1, dir1 = pptxConnSitePointAndDir(info, el.EndConnIdx)
+			hasEnd = true
+		}
+	}
+	if !hasStart && !hasEnd {
+		return
+	}
+	dx := p1.X - p0.X
+	dy := p1.Y - p0.Y
+	preset := strings.TrimSpace(el.PresetGeom)
+	if preset == "" {
+		preset = "straightConnector1"
+		el.PresetGeom = preset
+	}
+	isBentOrCurved := strings.HasPrefix(preset, "bentConnector") || strings.HasPrefix(preset, "curvedConnector")
+	startVert := hasStart && math.Abs(dir0.Y) > math.Abs(dir0.X)
+	endVert := hasEnd && math.Abs(dir1.Y) > math.Abs(dir1.X)
+	if isBentOrCurved && startVert && (!hasEnd || endVert || preset == "bentConnector2" || preset == "curvedConnector2") {
+		cx := (p0.X + p1.X) * 0.5
+		cy := (p0.Y + p1.Y) * 0.5
+		w := math.Abs(dy)
+		h := math.Abs(dx)
+		el.Bounds = gfxgo.RectXYWH(cx-w*0.5, cy-h*0.5, w, h)
+		el.Rotation = 90
+		el.FlipH = dy < 0
+		el.FlipV = dx > 0
+	} else {
+		minX := math.Min(p0.X, p1.X)
+		minY := math.Min(p0.Y, p1.Y)
+		el.Bounds = gfxgo.RectXYWH(minX, minY, math.Abs(dx), math.Abs(dy))
+		el.Rotation = 0
+		el.FlipH = dx < 0
+		el.FlipV = dy < 0
+	}
+	if !isBentOrCurved {
+		return
+	}
+	if el.AdjustValues == nil {
+		el.AdjustValues = make(map[string]float64)
+	}
+	switch preset {
+	case "bentConnector3", "curvedConnector3":
+		adj1 := 50000.0
+		if el.Rotation == 0 {
+			span := math.Abs(dx)
+			if span > 1e-3 && hasStart && hasEnd && ((dir0.X > 0.5 && dx < 0) || (dir0.X < -0.5 && dx > 0)) {
+				pad := 18.0
+				adj1 = -pad / span * 100000.0
+			} else if span > 1e-3 && hasStart && hasEnd && dir0.X*dir1.X > 0.5 {
+				pad := 18.0
+				if (dir0.X > 0 && dx >= 0) || (dir0.X < 0 && dx <= 0) {
+					adj1 = 100000.0 + pad/span*100000.0
+				} else {
+					adj1 = -pad / span * 100000.0
+				}
+			}
+		} else {
+			span := math.Abs(dy)
+			if span > 1e-3 && hasStart && hasEnd && ((dir0.Y > 0.5 && dy < 0) || (dir0.Y < -0.5 && dy > 0)) {
+				pad := 18.0
+				adj1 = -pad / span * 100000.0
+			} else if span > 1e-3 && hasStart && hasEnd && dir0.Y*dir1.Y > 0.5 {
+				pad := 18.0
+				if (dir0.Y > 0 && dy >= 0) || (dir0.Y < 0 && dy <= 0) {
+					adj1 = 100000.0 + pad/span*100000.0
+				} else {
+					adj1 = -pad / span * 100000.0
+				}
+			}
+		}
+		el.AdjustValues["adj1"] = adj1
+	case "bentConnector4", "curvedConnector4":
+		el.AdjustValues["adj1"] = 50000.0
+		el.AdjustValues["adj2"] = 50000.0
+	case "bentConnector5", "curvedConnector5":
+		el.AdjustValues["adj1"] = 33333.0
+		el.AdjustValues["adj2"] = 50000.0
+		el.AdjustValues["adj3"] = 66667.0
+	}
+}
+
 // addPart 向内存opcWriter写入部件字节与内容类型
 // 入参: name 部件路径, contentType 内容类型, data 部件字节数据
 // 返回: error 写入错误
@@ -8483,6 +9420,18 @@ func (a *pptxOPCWriterAdapter) addPartRel(part, id, relType, target, targetMode 
 func (ctx *pptxWriteContext) pptxAllocMedia(data []byte, format string) (string, bool) {
 	if len(data) == 0 || ctx.err != nil {
 		return "", false
+	}
+	if ctx.mediaPool != nil {
+		ext, ct := normalizeImageExtAndCT(data, format)
+		partName, isNew := ctx.mediaPool.add(ext, data)
+		if isNew {
+			ctx.sink.setDefaultContentType(ext, ct)
+			if err := ctx.sink.addPart(partName, "", data); err != nil {
+				ctx.err = err
+				return "", false
+			}
+		}
+		return "../media/" + path.Base(partName), true
 	}
 	sum := sha256.Sum256(data)
 	if existing, ok := ctx.mediaMap[sum]; ok {
@@ -9875,6 +10824,63 @@ func (s *Slide) AddConnector(preset string, bounds gfxgo.Rect, stroke *SceneStro
 	}
 	s.Elements = append(s.Elements, el)
 	return el
+}
+
+// RerouteConnectors 根据连接符StartConnID与EndConnID绑定形状的最新坐标及连接点站点号自动重算包围盒、方向翻转与肘形/曲线拐点，组合内连接符自动反算至GroupChildBounds局部坐标系
+func (s *Slide) RerouteConnectors() {
+	if s == nil || len(s.Elements) == 0 {
+		return
+	}
+	shapes := make(map[string]pptxConnShapeInfo, len(s.Elements))
+	pptxCollectConnShapes(s.Elements, shapes)
+	var reroute func(el *SlideElement, scaleX, scaleY, offX, offY float64)
+	reroute = func(el *SlideElement, scaleX, scaleY, offX, offY float64) {
+		if el == nil {
+			return
+		}
+		if el.IsConnector || el.StartConnID != "" || el.EndConnID != "" {
+			inGroup := scaleX != 1 || scaleY != 1 || offX != 0 || offY != 0
+			if inGroup {
+				el.Bounds = gfxgo.RectXYWH(
+					offX+el.Bounds.Min.X*scaleX,
+					offY+el.Bounds.Min.Y*scaleY,
+					el.Bounds.Width()*scaleX,
+					el.Bounds.Height()*scaleY,
+				)
+			}
+			pptxRerouteSingleConnector(el, shapes)
+			if inGroup && scaleX != 0 && scaleY != 0 {
+				el.Bounds = gfxgo.RectXYWH(
+					(el.Bounds.Min.X-offX)/scaleX,
+					(el.Bounds.Min.Y-offY)/scaleY,
+					el.Bounds.Width()/scaleX,
+					el.Bounds.Height()/scaleY,
+				)
+			}
+		}
+		if el.Kind == "group" && len(el.Children) > 0 {
+			absB := gfxgo.RectXYWH(
+				offX+el.Bounds.Min.X*scaleX,
+				offY+el.Bounds.Min.Y*scaleY,
+				el.Bounds.Width()*scaleX,
+				el.Bounds.Height()*scaleY,
+			)
+			chOffX, chOffY := absB.Min.X, absB.Min.Y
+			chSX, chSY := scaleX, scaleY
+			if el.GroupChildBounds != nil && el.GroupChildBounds.Width() > 0 && el.GroupChildBounds.Height() > 0 {
+				chSX = absB.Width() / el.GroupChildBounds.Width()
+				chSY = absB.Height() / el.GroupChildBounds.Height()
+				chOffX = absB.Min.X - el.GroupChildBounds.Min.X*chSX
+				chOffY = absB.Min.Y - el.GroupChildBounds.Min.Y*chSY
+			}
+			for i := range el.Children {
+				reroute(&el.Children[i], chSX, chSY, chOffX, chOffY)
+			}
+		}
+	}
+	for _, el := range s.Elements {
+		reroute(el, 1, 1, 0, 0)
+	}
 }
 
 // Ungroup 取消指定索引处组合元素的组合状态并将全部子元素映射至幻灯片坐标系原地展开

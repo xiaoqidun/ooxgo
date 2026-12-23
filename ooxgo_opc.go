@@ -261,6 +261,30 @@ type opcWriterPart struct {
 	name        string
 	contentType string
 	data        []byte
+	rawFile     *zip.File
+}
+
+// opcMediaKey 表示统一媒体去重池的扩展名与内容SHA-256复合键
+type opcMediaKey struct {
+	ext string
+	sum [32]byte
+}
+
+// opcMediaPending 保存源包中待按需计算哈希的已有媒体部件条目
+type opcMediaPending struct {
+	part string
+	ext  string
+	zf   *zip.File
+}
+
+// opcMediaPool 提供OOXML容器内跨部件复用的媒体路径分配与按内容哈希严格去重池
+type opcMediaPool struct {
+	prefix      string
+	prefixLower string
+	nextIndex   int
+	byHash      map[opcMediaKey]string
+	used        map[string]bool
+	pending     []opcMediaPending
 }
 
 // opcWriter 表示高速流式OPC容器写出器
@@ -406,16 +430,55 @@ func isValidCompressionLevel(level int) bool {
 	return level == flate.DefaultCompression || (level >= flate.NoCompression && level <= flate.BestCompression)
 }
 
-// opcShouldStorePart 判断OPC部件是否属于已高熵压缩的媒体或归档格式，应以ZIP Store直存避免无效二次压缩
+// opcShouldStorePart 判断OPC部件是否属于已高熵压缩的媒体、归档或嵌套OOXML包，应以ZIP Store直存避免无效二次压缩
 // 入参: name OPC部件路径
 // 返回: bool 是否应直接Store存储
 func opcShouldStorePart(name string) bool {
-	ext := strings.ToLower(path.Ext(name))
+	norm := normalizeOPCPartName(name)
+	ext := path.Ext(norm)
 	switch ext {
-	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".jxl", ".jp2", ".jpx", ".jxr", ".wdp", ".hdp", ".mp3", ".mp4", ".m4a", ".m4v", ".ogg", ".opus", ".webm", ".zip", ".gz", ".woff", ".woff2":
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".heic", ".heif", ".jxl", ".jp2", ".jpx", ".jxr", ".wdp", ".hdp",
+		".mp3", ".mp4", ".m4a", ".m4v", ".aac", ".flac", ".ogg", ".opus", ".webm", ".mov", ".mkv", ".wma", ".wmv",
+		".zip", ".gz", ".7z", ".emz", ".wmz", ".pdf", ".woff", ".woff2":
 		return true
+	case ".xlsx", ".xlsm", ".docx", ".docm", ".pptx", ".pptm":
+		return strings.HasPrefix(norm, "embeddings/") || strings.Contains(norm, "/embeddings/")
 	}
 	return false
+}
+
+// opcCanCopyZipFile 判断源ZIP条目是否满足零解压直通条件（路径一致且压缩算法兼容且目标不要求重压）
+// 入参: zf 源ZIP条目, dstName 目标规范化部件路径, targetLevel 目标DEFLATE压缩级别
+// 返回: bool 是否可直接调用zip.Writer.Copy零解压透传
+func opcCanCopyZipFile(zf *zip.File, dstName string, targetLevel int) bool {
+	if zf == nil || zf.Name != dstName {
+		return false
+	}
+	switch zf.Method {
+	case zip.Store:
+		return targetLevel == flate.DefaultCompression || targetLevel == flate.NoCompression || opcShouldStorePart(dstName)
+	case zip.Deflate:
+		return targetLevel == flate.DefaultCompression
+	default:
+		return false
+	}
+}
+
+// newOPCMediaPool 创建指定媒体目录前缀的包内统一媒体去重池
+// 入参: prefix 媒体部件路径前缀（如word/media/、xl/media/、ppt/media/）
+// 返回: *opcMediaPool 统一媒体去重池实例
+func newOPCMediaPool(prefix string) *opcMediaPool {
+	cleaned := cleanOPCPartPath(prefix)
+	if cleaned != "" && !strings.HasSuffix(cleaned, "/") {
+		cleaned += "/"
+	}
+	return &opcMediaPool{
+		prefix:      cleaned,
+		prefixLower: strings.ToLower(cleaned),
+		nextIndex:   1,
+		byHash:      make(map[opcMediaKey]string),
+		used:        make(map[string]bool),
+	}
 }
 
 // newOPCWriter 创建新的OPC容器写出器
@@ -3800,6 +3863,22 @@ func (w *opcWriter) addPart(name, contentType string, data []byte) {
 	w.parts = append(w.parts, opcWriterPart{name: cleaned, contentType: contentType, data: data})
 }
 
+// addRawZipPart 向OPC写出器添加来自源ZIP容器的零解压直通部件条目
+// 入参: name 部件路径, contentType MIME内容类型, zf 源ZIP条目指针
+func (w *opcWriter) addRawZipPart(name, contentType string, zf *zip.File) {
+	cleaned := cleanOPCPartPath(name)
+	if cleaned == "" || zf == nil {
+		return
+	}
+	key := strings.ToLower(cleaned)
+	if idx, exists := w.partIndex[key]; exists {
+		w.parts[idx] = opcWriterPart{name: cleaned, contentType: contentType, rawFile: zf}
+		return
+	}
+	w.partIndex[key] = len(w.parts)
+	w.parts = append(w.parts, opcWriterPart{name: cleaned, contentType: contentType, rawFile: zf})
+}
+
 // addRootRel 向OPC写出器添加根级关系条目
 // 入参: id 关系ID, relType 关系类型URI, target 目标路径
 func (w *opcWriter) addRootRel(id, relType, target string) {
@@ -3916,10 +3995,6 @@ func (w *opcWriter) copyPreservedParts(srcPkg *opcPackage, managedParts map[stri
 		if managedNorm[norm] || w.hasPart(norm) {
 			continue
 		}
-		data, err := srcPkg.readPart(part)
-		if err != nil {
-			return err
-		}
 		ct := srcPkg.partOverrideContentType(part)
 		if ct == "" {
 			ext := strings.TrimPrefix(path.Ext(norm), ".")
@@ -3927,7 +4002,15 @@ func (w *opcWriter) copyPreservedParts(srcPkg *opcPackage, managedParts map[stri
 				ct = srcPkg.contentType(part)
 			}
 		}
-		w.addPart(part, ct, data)
+		if zf, ok := srcPkg.files[norm]; ok && zf != nil {
+			w.addRawZipPart(part, ct, zf)
+		} else {
+			data, err := srcPkg.readPart(part)
+			if err != nil {
+				return err
+			}
+			w.addPart(part, ct, data)
+		}
 		if err := w.mergePreservedPartRels(srcPkg, part, nil); err != nil {
 			return err
 		}
@@ -4148,6 +4231,42 @@ func (w *opcWriter) writeTo(out io.Writer) error {
 		}
 	}
 	for _, pt := range parts {
+		if pt.rawFile != nil {
+			if opcCanCopyZipFile(pt.rawFile, pt.name, level) {
+				if err := zw.Copy(pt.rawFile); err != nil {
+					_ = zw.Close()
+					return err
+				}
+				continue
+			}
+			rc, err := pt.rawFile.Open()
+			if err != nil {
+				_ = zw.Close()
+				return err
+			}
+			var ew io.Writer
+			if level == flate.NoCompression || opcShouldStorePart(pt.name) {
+				ew, err = zw.CreateHeader(&zip.FileHeader{Name: pt.name, Method: zip.Store})
+			} else {
+				ew, err = zw.Create(pt.name)
+			}
+			if err != nil {
+				_ = rc.Close()
+				_ = zw.Close()
+				return err
+			}
+			_, copyErr := io.Copy(ew, rc)
+			closeErr := rc.Close()
+			if copyErr != nil {
+				_ = zw.Close()
+				return copyErr
+			}
+			if closeErr != nil {
+				_ = zw.Close()
+				return closeErr
+			}
+			continue
+		}
 		if err := writeEntry(pt.name, pt.data); err != nil {
 			_ = zw.Close()
 			return err
@@ -4695,4 +4814,96 @@ func (s *xmlScanner) readElementText() string {
 		}
 	}
 	return sb.String()
+}
+
+// warmFromPackage 扫描源OPC包中已有媒体部件记录最大imageN序号防覆盖并登记按需内容哈希索引
+// 入参: pkg 源OPC容器指针
+func (p *opcMediaPool) warmFromPackage(pkg *opcPackage) {
+	if p == nil || pkg == nil {
+		return
+	}
+	for _, part := range pkg.listParts() {
+		norm := normalizeOPCPartName(part)
+		if norm == "" || (p.prefixLower != "" && !strings.HasPrefix(norm, p.prefixLower)) {
+			continue
+		}
+		p.used[norm] = true
+		rest := norm[len(p.prefixLower):]
+		if strings.IndexByte(rest, '/') < 0 {
+			dot := strings.LastIndexByte(rest, '.')
+			if dot > 5 && strings.HasPrefix(rest, "image") {
+				if n, err := strconv.Atoi(rest[5:dot]); err == nil && n >= p.nextIndex {
+					p.nextIndex = n + 1
+				}
+			}
+		}
+		ext := strings.TrimPrefix(path.Ext(norm), ".")
+		if ext != "" {
+			if zf, ok := pkg.files[norm]; ok && zf != nil {
+				p.pending = append(p.pending, opcMediaPending{part: part, ext: ext, zf: zf})
+			}
+		}
+	}
+}
+
+// indexPendingFor 按需仅对同扩展名且未压缩字节数匹配的源包媒体计算SHA-256摘要
+// 入参: ext 规范化小写扩展名, size 目标媒体字节长度
+func (p *opcMediaPool) indexPendingFor(ext string, size uint64) {
+	if len(p.pending) == 0 {
+		return
+	}
+	remain := p.pending[:0]
+	for _, item := range p.pending {
+		if item.ext != ext || item.zf.UncompressedSize64 != size {
+			remain = append(remain, item)
+			continue
+		}
+		rc, err := item.zf.Open()
+		if err != nil {
+			continue
+		}
+		h := sha256.New()
+		_, copyErr := io.Copy(h, rc)
+		closeErr := rc.Close()
+		if copyErr == nil && closeErr == nil {
+			var sum [32]byte
+			h.Sum(sum[:0])
+			k := opcMediaKey{ext: item.ext, sum: sum}
+			if _, exists := p.byHash[k]; !exists {
+				p.byHash[k] = item.part
+			}
+		}
+	}
+	p.pending = remain
+}
+
+// add 按扩展名与SHA-256内容摘要严格去重并分配唯一OPC媒体部件路径
+// 入参: ext 媒体文件扩展名（可带或不带前导点）, data 媒体原始字节内容
+// 返回: string 规范OPC媒体部件路径, bool 是否为首次新增部件
+func (p *opcMediaPool) add(ext string, data []byte) (partPath string, isNew bool) {
+	normExt := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ext), "."))
+	if normExt == "" {
+		normExt = "bin"
+	}
+	sum := sha256.Sum256(data)
+	key := opcMediaKey{ext: normExt, sum: sum}
+	if existing, ok := p.byHash[key]; ok {
+		return existing, false
+	}
+	p.indexPendingFor(normExt, uint64(len(data)))
+	if existing, ok := p.byHash[key]; ok {
+		return existing, false
+	}
+	for {
+		idx := p.nextIndex
+		p.nextIndex++
+		cand := p.prefix + "image" + strconv.Itoa(idx) + "." + normExt
+		normCand := strings.ToLower(cand)
+		if p.used[normCand] {
+			continue
+		}
+		p.used[normCand] = true
+		p.byHash[key] = cand
+		return cand, true
+	}
 }

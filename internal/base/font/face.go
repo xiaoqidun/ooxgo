@@ -15,11 +15,8 @@
 package font
 
 import (
-	"bytes"
-	"encoding/hex"
 	"fmt"
 	"math"
-	"strings"
 	"sync/atomic"
 
 	"github.com/xiaoqidun/gfxgo"
@@ -78,7 +75,11 @@ type Face struct {
 	cff            *cffProgram
 	shaping        *sfntShaping
 	color          *sfntColor
+	variation      *sfntVariation
+	varCoords      []float64
+	baseInfo       *FaceInfo
 	outlinePages   [256]atomic.Pointer[outlinePage]
+	varAdvCache    atomic.Pointer[varAdvanceCache]
 }
 
 // outlinePage 保存256个字形编号对应的无锁轮廓缓存槽位
@@ -90,6 +91,16 @@ type outlinePage struct {
 type cachedOutline struct {
 	path gfxgo.Path
 	ok   bool
+}
+
+// varAdvanceCache 为缺失HVAR表的可变字体实例缓存1000-EM字形前进宽度
+type varAdvanceCache struct {
+	pages [256]atomic.Pointer[varAdvancePage]
+}
+
+// varAdvancePage 保存256个字形编号对应的无锁前进宽度位缓存槽位
+type varAdvancePage struct {
+	vals [256]atomic.Uint64
 }
 
 // Parse 解析TrueType、OpenType、TTC或裸CFF字体数据
@@ -112,26 +123,7 @@ func Parse(data []byte, faceIndex int) (*Face, error) {
 // 入参: data 混淆后的ODTTF原始字节切片, guid 混淆密钥GUID字符串
 // 返回: []byte 去混淆后的字体字节切片, error 长度或GUID格式错误
 func DeobfuscateODTTF(data []byte, guid string) ([]byte, error) {
-	if len(data) < 32 {
-		return nil, fmt.Errorf("odttf data shorter than 32 bytes")
-	}
-	clean := strings.TrimSpace(guid)
-	if len(clean) >= 2 && clean[0] == '{' && clean[len(clean)-1] == '}' {
-		clean = clean[1 : len(clean)-1]
-	}
-	clean = strings.ReplaceAll(clean, "-", "")
-	if len(clean) != 32 {
-		return nil, fmt.Errorf("invalid odttf guid length")
-	}
-	var key [16]byte
-	if _, err := hex.Decode(key[:], []byte(clean)); err != nil {
-		return nil, fmt.Errorf("invalid odttf guid hex: %w", err)
-	}
-	out := bytes.Clone(data)
-	for i := 0; i < 32; i++ {
-		out[i] ^= key[15-(i&15)]
-	}
-	return out, nil
+	return xorODTTF(data, guid)
 }
 
 // isSFNT 判断数据是否为SFNT或TTC容器
@@ -403,7 +395,7 @@ func (f *Face) HasActiveGSUB(script string, featureTags ...string) bool {
 	return false
 }
 
-// HasActiveGPOS 判断字体在指定脚本与字偶距开关下是否存在有效GPOS或传统kern定位表
+// HasActiveGPOS 判断字体在指定脚本与字偶距开关下是否存在有效GPOS(含chws)或传统kern定位表
 // 入参: script OpenType脚本标签, enableKern 是否启用字偶距定位
 // 返回: bool 是否存在可触发的GPOS或kern定位表
 func (f *Face) HasActiveGPOS(script string, enableKern bool) bool {
@@ -411,7 +403,7 @@ func (f *Face) HasActiveGPOS(script string, enableKern bool) bool {
 		return false
 	}
 	sd := f.shaping.gposForScript(script)
-	if sd != nil && len(sd.baseLookups) > 0 {
+	if sd != nil && (len(sd.baseLookups) > 0 || len(sd.chwsLookups) > 0) {
 		return true
 	}
 	if enableKern && sd != nil && len(sd.kernLookups) > 0 {
@@ -421,6 +413,17 @@ func (f *Face) HasActiveGPOS(script string, enableKern bool) bool {
 		return true
 	}
 	return false
+}
+
+// HasGPOSFeature 判断字体在指定脚本下是否包含指定GPOS定位特性（如chws/vchw/halt/vhal）
+// 入参: script OpenType脚本标签, featureTag GPOS特性标签
+// 返回: bool 是否存在该特性查找表
+func (f *Face) HasGPOSFeature(script, featureTag string) bool {
+	if f == nil || f.shaping == nil {
+		return false
+	}
+	sd := f.shaping.gposForScript(script)
+	return sd != nil && len(sd.features[featureTag]) > 0
 }
 
 // HasArabicGSUB 判断字体是否包含阿拉伯语脚本GSUB连写或必需连字特征
@@ -456,7 +459,7 @@ func (f *Face) ApplyGSUBFeaturesWithInfo(script string, gids []uint16, featureTa
 	return f.shaping.applyScriptFeaturesWithInfo(script, gids, featureTags...)
 }
 
-// ApplyGPOS 按脚本对整段同字体字形序列执行完整GPOS必需定位与可选kern字偶距定位并返回1000-EM调整结果
+// ApplyGPOS 按脚本对整段同字体字形序列执行完整GPOS必需定位、chws上下文标点挤压与可选kern字偶距定位并返回1000-EM调整结果
 // 入参: script OpenType脚本标签, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引（可为nil）, enableKern 是否启用GPOS kern与传统kern表字偶距
 // 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
 func (f *Face) ApplyGPOS(script string, gids []uint16, advances []float64, compIdxs []int, enableKern bool) []GlyphPos {
@@ -464,6 +467,26 @@ func (f *Face) ApplyGPOS(script string, gids []uint16, advances []float64, compI
 		return make([]GlyphPos, len(gids))
 	}
 	return f.shaping.applyGPOS(script, gids, advances, compIdxs, f.UnitsPerEm(), enableKern)
+}
+
+// ApplyGPOSWithFeatures 按脚本对字形序列执行必需GPOS定位、可选kern与指定额外GPOS特性（如chws/vchw/halt/vhal）
+// 入参: script OpenType脚本标签, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引, enableKern 是否启用字偶距, extraFeatures 额外启用的GPOS特性标签列表
+// 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
+func (f *Face) ApplyGPOSWithFeatures(script string, gids []uint16, advances []float64, compIdxs []int, enableKern bool, extraFeatures ...string) []GlyphPos {
+	if f == nil || f.shaping == nil || len(gids) == 0 {
+		return make([]GlyphPos, len(gids))
+	}
+	return f.shaping.applyGPOSWithFeatures(script, gids, advances, compIdxs, f.UnitsPerEm(), enableKern, extraFeatures...)
+}
+
+// HalfWidthAdjustment 查询指定字形在GPOS halt(横排)或vhal(竖排)特性中的半角挤压位置偏移与前进增量（1000-EM）
+// 入参: script OpenType脚本标签, gid 字形编号, vertical 是否为竖排模式
+// 返回: float64 1000-EM位置偏移, float64 1000-EM前进宽度增量, bool 是否命中halt/vhal调整
+func (f *Face) HalfWidthAdjustment(script string, gid uint16, vertical bool) (float64, float64, bool) {
+	if f == nil || f.shaping == nil {
+		return 0, 0, false
+	}
+	return f.shaping.halfWidthAdjust(script, gid, vertical, f.UnitsPerEm())
 }
 
 // VerticalAdvance 返回字形在1000-EM空间中的竖排步进高度（来自vhea/vmtx表）
@@ -585,12 +608,30 @@ func (f *Face) GlyphByName(name string) (uint16, bool) {
 	return 0, false
 }
 
-// Advance 返回字形在1000单位文字空间中的水平前进宽度
+// Advance 返回字形在1000单位文字空间中的水平前进宽度（可变字体自动叠加HVAR/gvar轴增量）
 // 入参: gid 字形编号
 // 返回: float64 1000-EM水平前进宽度
 func (f *Face) Advance(gid uint16) float64 {
 	if f.sfnt != nil {
 		if adv, ok := f.sfnt.advance(gid); ok {
+			if f.variation != nil && len(f.varCoords) > 0 {
+				if f.variation.hvar == nil {
+					if cached, hit := f.loadVarAdvance(gid); hit {
+						return cached
+					}
+					adv += f.variation.advanceDelta(f.sfnt, gid, f.varCoords)
+					if adv < 0 {
+						adv = 0
+					}
+					res := adv * 1000.0 / f.UnitsPerEm()
+					f.storeVarAdvance(gid, res)
+					return res
+				}
+				adv += f.variation.advanceDelta(f.sfnt, gid, f.varCoords)
+				if adv < 0 {
+					adv = 0
+				}
+			}
 			return adv * 1000.0 / f.UnitsPerEm()
 		}
 	}
@@ -602,7 +643,7 @@ func (f *Face) Advance(gid uint16) float64 {
 	return 500
 }
 
-// Outline 返回字形在1-EM空间（Y轴向上）的矢量轮廓路径
+// Outline 返回字形在1-EM空间（Y轴向上）的矢量轮廓路径（可变字体自动应用gvar插值）
 // 入参: gid 字形编号
 // 返回: gfxgo.Path 归一化矢量轮廓路径, bool 轮廓是否非空, error 解码错误
 func (f *Face) Outline(gid uint16) (gfxgo.Path, bool, error) {
@@ -617,7 +658,7 @@ func (f *Face) Outline(gid uint16) (gfxgo.Path, bool, error) {
 	var err error
 	switch f.Kind {
 	case KindTrueType:
-		path, err = f.sfnt.outline(gid, f.fontMatrix)
+		path, err = f.sfnt.outlineWithVariation(gid, f.fontMatrix, f.variation, f.varCoords)
 	case KindOpenTypeCFF, KindCFF:
 		path, err = f.cff.outline(gid, f.fontMatrix)
 	case KindColorBitmap:
@@ -645,4 +686,234 @@ func (f *Face) Outline(gid uint16) (gfxgo.Path, bool, error) {
 		}
 	}
 	return path, ok, nil
+}
+
+// IsVariable 判断当前字体面是否包含OpenType fvar可变字体设计轴
+// 返回: bool 是否为可变字体
+func (f *Face) IsVariable() bool {
+	return f != nil && f.variation != nil && len(f.variation.axes) > 0
+}
+
+// VariationAxes 返回可变字体在fvar表中定义的全部设计轴副本
+// 返回: []VariationAxis 设计轴定义切片
+func (f *Face) VariationAxes() []VariationAxis {
+	if !f.IsVariable() {
+		return nil
+	}
+	out := make([]VariationAxis, len(f.variation.axes))
+	copy(out, f.variation.axes)
+	return out
+}
+
+// NamedInstances 返回可变字体在fvar表中定义的全部命名实例副本
+// 返回: []NamedInstance 命名实例切片
+func (f *Face) NamedInstances() []NamedInstance {
+	if !f.IsVariable() || len(f.variation.instances) == 0 {
+		return nil
+	}
+	out := make([]NamedInstance, len(f.variation.instances))
+	for i, inst := range f.variation.instances {
+		coords := make([]float64, len(inst.Coordinates))
+		copy(coords, inst.Coordinates)
+		inst.Coordinates = coords
+		out[i] = inst
+	}
+	return out
+}
+
+// NormalizedCoords 返回当前字体实例的[-1,1]归一化设计轴坐标切片副本
+// 返回: []float64 归一化轴坐标切片
+func (f *Face) NormalizedCoords() []float64 {
+	if f == nil || len(f.varCoords) == 0 {
+		return nil
+	}
+	out := make([]float64, len(f.varCoords))
+	copy(out, f.varCoords)
+	return out
+}
+
+// LeftSideBearingDelta 返回可变字体在当前轴坐标下指定字形的1000-EM左侧边距增量（来自HVAR表）
+// 入参: gid 字形编号
+// 返回: float64 1000-EM左侧边距增量, bool 是否存在增量
+func (f *Face) LeftSideBearingDelta(gid uint16) (float64, bool) {
+	if f == nil || f.variation == nil || len(f.varCoords) == 0 {
+		return 0, false
+	}
+	d, ok := f.variation.lsbDelta(gid, f.varCoords)
+	if !ok {
+		return 0, false
+	}
+	return d * 1000.0 / f.UnitsPerEm(), true
+}
+
+// WithVariation 按指定用户空间设计轴坐标派生共享底层表数据的并发安全可变字体实例
+// 入参: axes 设计轴标签到用户空间坐标值的映射（如wght->700、wdth->75）
+// 返回: *Face 派生后的可变字体实例（非可变字体或无变更时返回原实例）
+func (f *Face) WithVariation(axes map[string]float64) *Face {
+	if !f.IsVariable() {
+		return f
+	}
+	if len(axes) == 0 && len(f.varCoords) == 0 {
+		return f
+	}
+	coords, _ := f.variation.normalizeCoords(axes)
+	basePtr := f.baseInfo
+	if basePtr == nil {
+		cp := f.Info
+		basePtr = &cp
+	}
+	newInfo := *basePtr
+	if w, ok := axes["wght"]; ok {
+		if ax, has := f.variation.hasAxis("wght"); has {
+			if w < ax.MinValue {
+				w = ax.MinValue
+			}
+			if w > ax.MaxValue {
+				w = ax.MaxValue
+			}
+			newInfo.Weight = int(math.Round(w))
+			newInfo.Bold = newInfo.Weight >= 600
+		}
+	}
+	_, hasItalAxis := f.variation.hasAxis("ital")
+	_, hasSlntAxis := f.variation.hasAxis("slnt")
+	if hasItalAxis || hasSlntAxis {
+		it, hasIt := axes["ital"]
+		sl, hasSl := axes["slnt"]
+		switch {
+		case hasItalAxis && hasIt && hasSlntAxis && hasSl:
+			newInfo.Italic = it >= 0.5 || math.Abs(sl) >= 1.0
+		case hasItalAxis && hasIt:
+			newInfo.Italic = it >= 0.5
+		case hasSlntAxis && hasSl:
+			newInfo.Italic = math.Abs(sl) >= 1.0
+		default:
+			newInfo.Italic = basePtr.Italic
+		}
+	}
+	if len(coords) == len(f.varCoords) && newInfo.Weight == f.Info.Weight && newInfo.Bold == f.Info.Bold && newInfo.Italic == f.Info.Italic {
+		same := true
+		for i := range coords {
+			if math.Abs(coords[i]-f.varCoords[i]) > 1e-6 {
+				same = false
+				break
+			}
+		}
+		if same {
+			return f
+		}
+	}
+	return &Face{
+		Kind:           f.Kind,
+		Data:           f.Data,
+		Info:           newInfo,
+		faceIndex:      f.faceIndex,
+		unitsPerEm:     f.unitsPerEm,
+		ascent:         f.ascent,
+		descent:        f.descent,
+		hheaAscent:     f.hheaAscent,
+		hheaDescent:    f.hheaDescent,
+		hheaLineGap:    f.hheaLineGap,
+		winAscent:      f.winAscent,
+		winDescent:     f.winDescent,
+		typoAscent:     f.typoAscent,
+		typoDescent:    f.typoDescent,
+		typoLineGap:    f.typoLineGap,
+		useTypoMetrics: f.useTypoMetrics,
+		fontMatrix:     f.fontMatrix,
+		sfnt:           f.sfnt,
+		cff:            f.cff,
+		shaping:        f.shaping,
+		color:          f.color,
+		variation:      f.variation,
+		varCoords:      coords,
+		baseInfo:       basePtr,
+	}
+}
+
+// WithWeight 按请求的100..900字重与斜体标志自动映射wght/ital/slnt轴派生可变字体实例
+// 入参: weight 目标字重(100..900，0表示回退默认字重), italic 是否请求斜体
+// 返回: *Face 实例化后的可变字体面（非可变字体直接返回原实例）
+func (f *Face) WithWeight(weight int, italic bool) *Face {
+	if !f.IsVariable() {
+		return f
+	}
+	axes := make(map[string]float64, 3)
+	if ax, ok := f.variation.hasAxis("wght"); ok {
+		if weight > 0 {
+			axes["wght"] = float64(weight)
+		} else {
+			axes["wght"] = ax.DefaultValue
+		}
+	}
+	if italic {
+		if ax, ok := f.variation.hasAxis("ital"); ok {
+			axes["ital"] = ax.MaxValue
+		} else if ax, ok := f.variation.hasAxis("slnt"); ok {
+			if ax.MinValue < 0 {
+				if ax.MinValue < -12 {
+					axes["slnt"] = -12
+				} else {
+					axes["slnt"] = ax.MinValue
+				}
+			} else if ax.MaxValue > 0 {
+				axes["slnt"] = ax.MaxValue
+			}
+		}
+	} else {
+		if _, ok := f.variation.hasAxis("ital"); ok {
+			axes["ital"] = 0
+		}
+		if _, ok := f.variation.hasAxis("slnt"); ok {
+			axes["slnt"] = 0
+		}
+	}
+	if len(axes) == 0 && len(f.varCoords) == 0 {
+		return f
+	}
+	return f.WithVariation(axes)
+}
+
+// loadVarAdvance 从无锁分页缓存读取缺失HVAR可变字体字形的1000-EM前进宽度
+// 入参: gid 字形编号
+// 返回: float64 缓存的1000-EM前进宽度, bool 是否命中缓存
+func (f *Face) loadVarAdvance(gid uint16) (float64, bool) {
+	cache := f.varAdvCache.Load()
+	if cache == nil {
+		return 0, false
+	}
+	page := cache.pages[gid>>8].Load()
+	if page == nil {
+		return 0, false
+	}
+	bits := page.vals[gid&0xFF].Load()
+	if bits == 0 {
+		return 0, false
+	}
+	return math.Float64frombits(bits &^ (1 << 63)), true
+}
+
+// storeVarAdvance 向无锁分页缓存写入缺失HVAR可变字体字形的1000-EM前进宽度
+// 入参: gid 字形编号, adv 非负1000-EM前进宽度
+func (f *Face) storeVarAdvance(gid uint16, adv float64) {
+	cache := f.varAdvCache.Load()
+	if cache == nil {
+		nc := &varAdvanceCache{}
+		if f.varAdvCache.CompareAndSwap(nil, nc) {
+			cache = nc
+		} else {
+			cache = f.varAdvCache.Load()
+		}
+	}
+	hi := gid >> 8
+	page := cache.pages[hi].Load()
+	if page == nil {
+		np := &varAdvancePage{}
+		if cache.pages[hi].CompareAndSwap(nil, np) {
+			page = np
+		} else {
+			page = cache.pages[hi].Load()
+		}
+	}
+	page.vals[gid&0xFF].Store(math.Float64bits(adv) | (1 << 63))
 }

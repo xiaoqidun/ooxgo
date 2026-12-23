@@ -8032,7 +8032,13 @@ func drawChartMarker(symbol string, c gfxgo.Point, sizePt float64, fill, stroke 
 // 入参: ser 数据系列指针, eb 误差线配置结构
 // 返回: []float64 正向误差幅度切片, []float64 负向误差幅度切片
 func computeChartErrValues(ser *chartSeries, eb chartErrBars) ([]float64, []float64) {
-	n := len(ser.vals)
+	srcVals := ser.vals
+	srcValid := ser.valValid
+	if eb.dir == "x" && len(ser.xVals) > 0 {
+		srcVals = ser.xVals
+		srcValid = ser.xValid
+	}
+	n := len(srcVals)
 	plus := make([]float64, n)
 	minus := make([]float64, n)
 	if n == 0 {
@@ -8040,15 +8046,15 @@ func computeChartErrValues(ser *chartSeries, eb chartErrBars) ([]float64, []floa
 	}
 	switch eb.valType {
 	case "percentage":
-		for i, v := range ser.vals {
+		for i, v := range srcVals {
 			d := math.Abs(v) * eb.val / 100.0
 			plus[i], minus[i] = d, d
 		}
 	case "stdDev", "stdErr":
 		var validVals []float64
 		sum := 0.0
-		for i, v := range ser.vals {
-			if i < len(ser.valValid) && !ser.valValid[i] {
+		for i, v := range srcVals {
+			if i < len(srcValid) && !srcValid[i] {
 				continue
 			}
 			validVals = append(validVals, v)
@@ -8113,6 +8119,9 @@ func drawChartSeriesErrBars(ser *chartSeries, eb chartErrBars, anchors []gfxgo.P
 	var pb gfxgo.PathBuilder
 	for i := 0; i < len(anchors) && i < len(plus); i++ {
 		if i < len(ser.valValid) && !ser.valValid[i] {
+			continue
+		}
+		if eb.dir == "x" && i < len(ser.xValid) && !ser.xValid[i] {
 			continue
 		}
 		a := anchors[i]

@@ -981,6 +981,12 @@ func dmlShapeToSceneElements(sp dmlShapeProps, theme *themeData, clrMap map[stri
 	if mergedPath.Empty() {
 		return nil
 	}
+	use3DFrontProj := dmlHas3D(sp.Shape3D) && dmlScene3DHasProj(sp.Scene3D)
+	mergedBounds := mergedPath.Bounds()
+	clipMergedPath := mergedPath
+	if use3DFrontProj {
+		clipMergedPath = dmlProject3DFrontPath(mergedPath, sp.Scene3D, mergedBounds)
+	}
 	localBounds := gfxgo.RectXYWH(0, 0, w, h)
 	mat := dmlTransformMatrix(sp.Transform)
 	effects := dmlEffectsToSceneEffects(sp.Effects, theme, clrMap, phColor)
@@ -1018,11 +1024,11 @@ func dmlShapeToSceneElements(sp dmlShapeProps, theme *themeData, clrMap map[stri
 					imgBounds = gfxgo.Rect{Min: gfxgo.Pt(x0, y0), Max: gfxgo.Pt(x1, y1)}
 				}
 			}
-			needClip := noRotImg || sp.CustomGeom != nil || (sp.PresetGeom != "" && sp.PresetGeom != "rect")
+			needClip := noRotImg || use3DFrontProj || sp.CustomGeom != nil || (sp.PresetGeom != "" && sp.PresetGeom != "rect")
 			if needClip {
 				out = append(out, SceneElement{
 					Kind: SceneElementClipPush,
-					Clip: &SceneClip{Path: mergedPath, Rule: gfxgo.FillNonZero, Matrix: mat},
+					Clip: &SceneClip{Path: clipMergedPath, Rule: gfxgo.FillNonZero, Matrix: mat},
 				})
 			}
 			out = append(out, SceneElement{
@@ -1078,6 +1084,9 @@ func dmlShapeToSceneElements(sp dmlShapeProps, theme *themeData, clrMap map[stri
 			if headTrim > 0 || tailTrim > 0 {
 				drawPath = trimOpenPathEnds(drawPath, headTrim, tailTrim)
 			}
+		}
+		if use3DFrontProj {
+			drawPath = dmlProject3DFrontPath(drawPath, sp.Scene3D, mergedBounds)
 		}
 		var partEff *SceneEffects
 		if effects != nil && len(parts) == 1 && idx == 0 && len(out) == 0 && !hasHead && !hasTail {
