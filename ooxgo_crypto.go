@@ -111,13 +111,15 @@ var (
 // Cipher支持""/"AES256"/"AES-256"（默认）、"AES192"/"AES-192"与"AES128"/"AES-128"
 // Chaining用于Agile模式分组链接，支持""/"CBC"/"ChainingModeCBC"（默认）与"CFB"/"ChainingModeCFB"
 // Hash支持Agile下的""/"SHA512"/"SHA-512"（默认）、"SHA384"/"SHA-384"、"SHA256"/"SHA-256"、"SHA1"/"SHA-1"，Standard模式仅支持""/"SHA1"/"SHA-1"
+// Certificates用于Agile模式X.509 RSA证书密钥加密写出，支持纯证书加密、多接收方证书加密及口令与证书并存
 type EncryptionOptions struct {
-	Password  []byte
-	SpinCount int
-	Mode      string
-	Cipher    string
-	Chaining  string
-	Hash      string
+	Password     []byte
+	Certificates []*x509.Certificate
+	SpinCount    int
+	Mode         string
+	Cipher       string
+	Chaining     string
+	Hash         string
 }
 
 // ProtectionHash 表示ECMA-376文档、工作表或修改保护口令的哈希与兼容XOR摘要
@@ -163,20 +165,20 @@ type agileKeyEncXML struct {
 
 // agileEncryptedKeyXML 映射口令型或X.509证书型密钥加密器参数与密文
 type agileEncryptedKeyXML struct {
-	SpinCount                  int64  `xml:"spinCount,attr"`
-	SaltSize                   int    `xml:"saltSize,attr"`
-	BlockSize                  int    `xml:"blockSize,attr"`
-	KeyBits                    int    `xml:"keyBits,attr"`
-	HashSize                   int    `xml:"hashSize,attr"`
-	CipherAlgorithm            string `xml:"cipherAlgorithm,attr"`
-	CipherChaining             string `xml:"cipherChaining,attr"`
-	HashAlgorithm              string `xml:"hashAlgorithm,attr"`
-	SaltValue                  string `xml:"saltValue,attr"`
-	EncryptedVerifierHashInput string `xml:"encryptedVerifierHashInput,attr"`
-	EncryptedVerifierHashValue string `xml:"encryptedVerifierHashValue,attr"`
-	EncryptedKeyValue          string `xml:"encryptedKeyValue,attr"`
-	X509Certificate            string `xml:"X509Certificate,attr"`
-	CertVerifier               string `xml:"certVerifier,attr"`
+	SpinCount                  int64   `xml:"spinCount,attr"`
+	SaltSize                   int     `xml:"saltSize,attr"`
+	BlockSize                  int     `xml:"blockSize,attr"`
+	KeyBits                    int     `xml:"keyBits,attr"`
+	HashSize                   int     `xml:"hashSize,attr"`
+	CipherAlgorithm            string  `xml:"cipherAlgorithm,attr"`
+	CipherChaining             string  `xml:"cipherChaining,attr"`
+	HashAlgorithm              string  `xml:"hashAlgorithm,attr"`
+	SaltValue                  string  `xml:"saltValue,attr"`
+	EncryptedVerifierHashInput string  `xml:"encryptedVerifierHashInput,attr"`
+	EncryptedVerifierHashValue string  `xml:"encryptedVerifierHashValue,attr"`
+	EncryptedKeyValue          string  `xml:"encryptedKeyValue,attr"`
+	X509Certificate            *string `xml:"X509Certificate,attr"`
+	CertVerifier               *string `xml:"certVerifier,attr"`
 }
 
 // segmentCacheSlot 保存单个解密分段缓存槽
@@ -308,8 +310,8 @@ func decryptOOXMLWithKeyContext(ctx context.Context, r io.ReaderAt, size int64, 
 			if flags&offCryptoFlagExternal != 0 {
 				return nil, 0, nil, ErrUnsupportedFormat
 			}
-			hdrSize := int(binary.LittleEndian.Uint32(encInfo[8:12]))
-			if hdrSize < 32 || 12+hdrSize > len(encInfo) {
+			hdrSize := uint64(binary.LittleEndian.Uint32(encInfo[8:12]))
+			if hdrSize < 32 || 12+hdrSize > uint64(len(encInfo)) {
 				return nil, 0, nil, ErrUnsupportedFormat
 			}
 			algID := binary.LittleEndian.Uint32(encInfo[20:24])
@@ -348,7 +350,7 @@ func encryptOOXMLStreamContext(ctx context.Context, w io.Writer, plain io.ReadSe
 		return err
 	}
 	if w == nil || plain == nil || plainSize < 0 {
-		return ErrUnsupportedFormat
+		return ErrInvalidArgument
 	}
 	switch strings.ToLower(strings.TrimSpace(opts.Mode)) {
 	case "", "agile":
@@ -356,7 +358,7 @@ func encryptOOXMLStreamContext(ctx context.Context, w io.Writer, plain io.ReadSe
 	case "standard":
 		return encryptStandardOOXMLStreamContext(ctx, w, plain, plainSize, opts)
 	default:
-		return ErrUnsupportedFormat
+		return ErrInvalidArgument
 	}
 }
 
@@ -368,7 +370,15 @@ func encryptAgileOOXMLStreamContext(ctx context.Context, w io.Writer, plain io.R
 		return err
 	}
 	if opts.SpinCount < 0 {
-		return ErrUnsupportedFormat
+		return ErrInvalidArgument
+	}
+	for _, cert := range opts.Certificates {
+		if cert == nil || len(cert.Raw) == 0 {
+			return ErrInvalidArgument
+		}
+		if _, ok := cert.PublicKey.(*rsa.PublicKey); !ok {
+			return ErrInvalidArgument
+		}
 	}
 	spinCount := opts.SpinCount
 	if spinCount == 0 {
@@ -388,60 +398,98 @@ func encryptAgileOOXMLStreamContext(ctx context.Context, w io.Writer, plain io.R
 	}
 	keyLen := keyBits / 8
 	var keyDataSalt [16]byte
-	var keyEncSalt [16]byte
 	secretKey := make([]byte, keyLen)
-	var verifierInput [16]byte
 	hmacKey := make([]byte, hashSize)
 	defer clear(secretKey)
-	defer clear(verifierInput[:])
 	defer clear(hmacKey)
 	if _, err := rand.Read(keyDataSalt[:]); err != nil {
-		return err
-	}
-	if _, err := rand.Read(keyEncSalt[:]); err != nil {
 		return err
 	}
 	if _, err := rand.Read(secretKey); err != nil {
 		return err
 	}
-	if _, err := rand.Read(verifierInput[:]); err != nil {
-		return err
-	}
 	if _, err := rand.Read(hmacKey); err != nil {
 		return err
 	}
-	pwUTF16 := passwordToUTF16LE(opts.Password)
-	defer clear(pwUTF16)
-	hSpin, err := agileSpinHash(ctx, hashNew, keyEncSalt[:], pwUTF16, int64(spinCount))
-	if err != nil {
-		return err
+	b64 := base64.StdEncoding.EncodeToString
+	var keyEncBuf bytes.Buffer
+	hasPassword := len(opts.Password) > 0 || len(opts.Certificates) == 0
+	if hasPassword {
+		var keyEncSalt [16]byte
+		var verifierInput [16]byte
+		defer clear(verifierInput[:])
+		if _, err := rand.Read(keyEncSalt[:]); err != nil {
+			return err
+		}
+		if _, err := rand.Read(verifierInput[:]); err != nil {
+			return err
+		}
+		pwUTF16 := passwordToUTF16LE(opts.Password)
+		defer clear(pwUTF16)
+		hSpin, err := agileSpinHash(ctx, hashNew, keyEncSalt[:], pwUTF16, int64(spinCount))
+		if err != nil {
+			return err
+		}
+		defer clear(hSpin)
+		keyVHI := agileDeriveKey(hashNew, hSpin, agileBlockKeyVHI[:], keyLen)
+		keyVHV := agileDeriveKey(hashNew, hSpin, agileBlockKeyVHV[:], keyLen)
+		keyEKV := agileDeriveKey(hashNew, hSpin, agileBlockKeyEKV[:], keyLen)
+		defer clear(keyVHI)
+		defer clear(keyVHV)
+		defer clear(keyEKV)
+		encVHI, err := agileEncryptBlock(keyVHI, keyEncSalt[:], chaining, verifierInput[:])
+		if err != nil {
+			return err
+		}
+		vh := hashNew()
+		vh.Write(verifierInput[:])
+		vhvHash := vh.Sum(nil)
+		defer clear(vhvHash)
+		vhvPadded := padToBlock(vhvHash, aes.BlockSize)
+		defer clear(vhvPadded)
+		encVHV, err := agileEncryptBlock(keyVHV, keyEncSalt[:], chaining, vhvPadded)
+		if err != nil {
+			return err
+		}
+		secretKeyPadded := padToBlock(secretKey, aes.BlockSize)
+		defer clear(secretKeyPadded)
+		encKeyVal, err := agileEncryptBlock(keyEKV, keyEncSalt[:], chaining, secretKeyPadded)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(&keyEncBuf,
+			`<keyEncryptor uri="http://schemas.microsoft.com/office/2006/keyEncryptor/password">`+
+				`<p:encryptedKey spinCount="%d" saltSize="16" blockSize="16" keyBits="%d" hashSize="%d" cipherAlgorithm="AES" cipherChaining="%s" hashAlgorithm="%s" saltValue="%s" encryptedVerifierHashInput="%s" encryptedVerifierHashValue="%s" encryptedKeyValue="%s"/>`+
+				`</keyEncryptor>`,
+			spinCount,
+			keyBits,
+			hashSize,
+			chaining,
+			hashAlg,
+			b64(keyEncSalt[:]),
+			b64(encVHI),
+			b64(encVHV),
+			b64(encKeyVal),
+		)
 	}
-	defer clear(hSpin)
-	keyVHI := agileDeriveKey(hashNew, hSpin, agileBlockKeyVHI[:], keyLen)
-	keyVHV := agileDeriveKey(hashNew, hSpin, agileBlockKeyVHV[:], keyLen)
-	keyEKV := agileDeriveKey(hashNew, hSpin, agileBlockKeyEKV[:], keyLen)
-	defer clear(keyVHI)
-	defer clear(keyVHV)
-	defer clear(keyEKV)
-	encVHI, err := agileEncryptBlock(keyVHI, keyEncSalt[:], chaining, verifierInput[:])
-	if err != nil {
-		return err
-	}
-	vh := hashNew()
-	vh.Write(verifierInput[:])
-	vhvHash := vh.Sum(nil)
-	defer clear(vhvHash)
-	vhvPadded := padToBlock(vhvHash, aes.BlockSize)
-	defer clear(vhvPadded)
-	encVHV, err := agileEncryptBlock(keyVHV, keyEncSalt[:], chaining, vhvPadded)
-	if err != nil {
-		return err
-	}
-	secretKeyPadded := padToBlock(secretKey, aes.BlockSize)
-	defer clear(secretKeyPadded)
-	encKeyVal, err := agileEncryptBlock(keyEKV, keyEncSalt[:], chaining, secretKeyPadded)
-	if err != nil {
-		return err
+	for _, cert := range opts.Certificates {
+		rsaPub := cert.PublicKey.(*rsa.PublicKey)
+		encCertKey, err := rsa.EncryptPKCS1v15(rand.Reader, rsaPub, secretKey)
+		if err != nil {
+			return err
+		}
+		cvMac := hmac.New(hashNew, secretKey)
+		cvMac.Write(cert.Raw)
+		certVerifier := cvMac.Sum(nil)
+		fmt.Fprintf(&keyEncBuf,
+			`<keyEncryptor uri="http://schemas.microsoft.com/office/2006/keyEncryptor/certificate">`+
+				`<c:encryptedKey encryptedKeyValue="%s" X509Certificate="%s" certVerifier="%s"/>`+
+				`</keyEncryptor>`,
+			b64(encCertKey),
+			b64(cert.Raw),
+			b64(certVerifier),
+		)
+		clear(certVerifier)
 	}
 	block, err := aes.NewCipher(secretKey)
 	if err != nil {
@@ -534,15 +582,12 @@ func encryptAgileOOXMLStreamContext(ctx context.Context, w io.Writer, plain io.R
 	}
 	var xmlBuf bytes.Buffer
 	xmlBuf.Write([]byte{0x04, 0x00, 0x04, 0x00, 0x40, 0x00, 0x00, 0x00})
-	b64 := base64.StdEncoding.EncodeToString
 	fmt.Fprintf(&xmlBuf,
 		`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`+
 			`<encryption xmlns="http://schemas.microsoft.com/office/2006/encryption" xmlns:p="http://schemas.microsoft.com/office/2006/keyEncryptor/password" xmlns:c="http://schemas.microsoft.com/office/2006/keyEncryptor/certificate">`+
 			`<keyData saltSize="16" blockSize="16" keyBits="%d" hashSize="%d" cipherAlgorithm="AES" cipherChaining="%s" hashAlgorithm="%s" saltValue="%s"/>`+
 			`<dataIntegrity encryptedHmacKey="%s" encryptedHmacValue="%s"/>`+
-			`<keyEncryptors><keyEncryptor uri="http://schemas.microsoft.com/office/2006/keyEncryptor/password">`+
-			`<p:encryptedKey spinCount="%d" saltSize="16" blockSize="16" keyBits="%d" hashSize="%d" cipherAlgorithm="AES" cipherChaining="%s" hashAlgorithm="%s" saltValue="%s" encryptedVerifierHashInput="%s" encryptedVerifierHashValue="%s" encryptedKeyValue="%s"/>`+
-			`</keyEncryptor></keyEncryptors></encryption>`,
+			`<keyEncryptors>%s</keyEncryptors></encryption>`,
 		keyBits,
 		hashSize,
 		chaining,
@@ -550,15 +595,7 @@ func encryptAgileOOXMLStreamContext(ctx context.Context, w io.Writer, plain io.R
 		b64(keyDataSalt[:]),
 		b64(encHmacKey),
 		b64(encHmacVal),
-		spinCount,
-		keyBits,
-		hashSize,
-		chaining,
-		hashAlg,
-		b64(keyEncSalt[:]),
-		b64(encVHI),
-		b64(encVHV),
-		b64(encKeyVal),
+		keyEncBuf.String(),
 	)
 	var pkgSource cfbWriteStreamSource
 	if tmpFile != nil {
@@ -583,6 +620,9 @@ func encryptStandardOOXMLStreamContext(ctx context.Context, w io.Writer, plain i
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if len(opts.Certificates) > 0 {
+		return ErrInvalidArgument
+	}
 	keyBits, algID, err := parseEncryptCipherBits(opts.Cipher)
 	if err != nil {
 		return err
@@ -590,7 +630,7 @@ func encryptStandardOOXMLStreamContext(ctx context.Context, w io.Writer, plain i
 	if opts.Hash != "" {
 		normHash := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(opts.Hash), "-", ""))
 		if normHash != "SHA1" {
-			return ErrUnsupportedFormat
+			return ErrInvalidArgument
 		}
 	}
 	major := uint16(4)
@@ -687,6 +727,7 @@ func decryptAgileOOXMLWithKey(ctx context.Context, xmlRaw []byte, pkgRA io.Reade
 	if err != nil {
 		return nil, 0, nil, err
 	}
+	doc.KeyData.CipherChaining = strings.TrimSpace(doc.KeyData.CipherChaining)
 	if !isSupportedAgileCipher(doc.KeyData.CipherAlgorithm, doc.KeyData.CipherChaining, doc.KeyData.KeyBits, doc.KeyData.BlockSize) {
 		return nil, 0, nil, ErrUnsupportedFormat
 	}
@@ -777,6 +818,7 @@ func decryptAgileOOXMLWithKey(ctx context.Context, xmlRaw []byte, pkgRA io.Reade
 	if err != nil {
 		return nil, 0, nil, err
 	}
+	ke.CipherChaining = strings.TrimSpace(ke.CipherChaining)
 	if !isSupportedAgileCipher(ke.CipherAlgorithm, ke.CipherChaining, ke.KeyBits, ke.BlockSize) {
 		return nil, 0, nil, ErrUnsupportedFormat
 	}
@@ -871,8 +913,8 @@ func decryptAgileCertKey(ctx context.Context, certEncryptors []*agileEncryptedKe
 	}
 	for _, ce := range certEncryptors {
 		matchedPub := false
-		if ce.X509Certificate != "" && pubKey != nil {
-			if der, derr := decodeBase64Flexible(ce.X509Certificate); derr == nil {
+		if ce.X509Certificate != nil && *ce.X509Certificate != "" && pubKey != nil {
+			if der, derr := decodeBase64Flexible(*ce.X509Certificate); derr == nil {
 				if cert, cerr := x509.ParseCertificate(der); cerr == nil {
 					if eq, ok := cert.PublicKey.(pubEqual); ok && eq.Equal(pubKey) {
 						matchedPub = true
@@ -921,6 +963,22 @@ func decryptAgileCertKey(ctx context.Context, certEncryptors []*agileEncryptedKe
 		if err != nil || len(encKeyBytes) == 0 {
 			continue
 		}
+		var certDER []byte
+		if ce.X509Certificate != nil {
+			var cdErr error
+			certDER, cdErr = decodeBase64Flexible(*ce.X509Certificate)
+			if cdErr != nil || len(certDER) == 0 {
+				continue
+			}
+		}
+		var wantCV []byte
+		if ce.CertVerifier != nil {
+			var cvErr error
+			wantCV, cvErr = decodeBase64Flexible(*ce.CertVerifier)
+			if cvErr != nil || len(wantCV) == 0 || len(certDER) == 0 {
+				continue
+			}
+		}
 		for _, opt := range optsList {
 			if ctx != nil {
 				if err := ctx.Err(); err != nil {
@@ -945,6 +1003,17 @@ func decryptAgileCertKey(ctx context.Context, certEncryptors []*agileEncryptedKe
 			}
 			cand := bytes.Clone(plainKey[:kdKeyLen])
 			clear(plainKey)
+			if len(wantCV) > 0 {
+				cvMac := hmac.New(kdHashNew, cand)
+				cvMac.Write(certDER)
+				gotCV := cvMac.Sum(nil)
+				matchedCV := subtle.ConstantTimeCompare(gotCV, wantCV) == 1
+				clear(gotCV)
+				if !matchedCV {
+					clear(cand)
+					continue
+				}
+			}
 			if hasDI {
 				verr := verifyAgileIntegrity(ctx, doc.DataIntegrity, doc.KeyData.CipherAlgorithm, doc.KeyData.KeyBits, cand, kdSalt, doc.KeyData.SaltSize, doc.KeyData.BlockSize, kdHashSize, doc.KeyData.CipherChaining, kdHashNew, pkgRA, pkgSize)
 				if verr == nil {
@@ -974,7 +1043,7 @@ func decryptAgileCertKey(ctx context.Context, certEncryptors []*agileEncryptedKe
 					if n, rerr := pkgRA.ReadAt(hdrBlk, 8); rerr == nil && n == bs {
 						var idx0 [4]byte
 						iv := agileDeriveIV(kdHashNew, kdSalt, idx0[:], bs)
-						if doc.KeyData.CipherChaining == "ChainingModeCFB" {
+						if strings.TrimSpace(doc.KeyData.CipherChaining) == "ChainingModeCFB" {
 							aesCFB8Decrypt(block, iv, hdrBlk, hdrBlk)
 						} else {
 							cipher.NewCBCDecrypter(block, iv).CryptBlocks(hdrBlk, hdrBlk)
@@ -1087,11 +1156,12 @@ func decryptStandardOOXML(ctx context.Context, encInfo []byte, pkgRA io.ReaderAt
 	if flags&offCryptoFlagExternal != 0 {
 		return nil, 0, nil, ErrUnsupportedFormat
 	}
-	hdrSize := int(binary.LittleEndian.Uint32(encInfo[8:12]))
-	verOff := 12 + hdrSize
-	if hdrSize < 32 || verOff+72 > len(encInfo) {
+	hdrSize := uint64(binary.LittleEndian.Uint32(encInfo[8:12]))
+	verOff64 := 12 + hdrSize
+	if hdrSize < 32 || verOff64+72 > uint64(len(encInfo)) {
 		return nil, 0, nil, ErrUnsupportedFormat
 	}
+	verOff := int(verOff64)
 	hdr := encInfo[12:verOff]
 	algID := binary.LittleEndian.Uint32(hdr[8:12])
 	algHash := binary.LittleEndian.Uint32(hdr[12:16])
@@ -1183,11 +1253,12 @@ func decryptRC4CryptoAPIOOXML(ctx context.Context, encInfo []byte, pkgRA io.Read
 	if len(encInfo) < 12 {
 		return nil, 0, nil, ErrUnsupportedFormat
 	}
-	hdrSize := int(binary.LittleEndian.Uint32(encInfo[8:12]))
-	verOff := 12 + hdrSize
-	if hdrSize < 32 || verOff+60 > len(encInfo) {
+	hdrSize := uint64(binary.LittleEndian.Uint32(encInfo[8:12]))
+	verOff64 := 12 + hdrSize
+	if hdrSize < 32 || verOff64+60 > uint64(len(encInfo)) {
 		return nil, 0, nil, ErrUnsupportedFormat
 	}
+	verOff := int(verOff64)
 	hdr := encInfo[12:verOff]
 	algHash := binary.LittleEndian.Uint32(hdr[12:16])
 	keyBits := int(binary.LittleEndian.Uint32(hdr[16:20]))
@@ -1330,7 +1401,7 @@ func decryptBinaryRC4OOXML(encInfo []byte, pkgRA io.ReaderAt, pkgSize int64, pas
 // 返回: ProtectionHash 保护哈希结构, error 参数或随机数生成错误
 func hashProtectionPassword(password []byte, algorithm string, spinCount int) (ProtectionHash, error) {
 	if spinCount < 0 {
-		return ProtectionHash{}, ErrUnsupportedFormat
+		return ProtectionHash{}, ErrInvalidArgument
 	}
 	if spinCount == 0 {
 		spinCount = offCryptoDefaultSpinCount
@@ -1428,7 +1499,7 @@ func protectionHashFunc(name string) (string, func() hash.Hash, error) {
 	case "MD5":
 		return "MD5", md5.New, nil
 	default:
-		return "", nil, ErrUnsupportedFormat
+		return "", nil, ErrInvalidArgument
 	}
 }
 
@@ -1463,7 +1534,7 @@ func parseEncryptCipherBits(cipherName string) (int, uint32, error) {
 	case "AES128":
 		return 128, offCryptoAlgAES128, nil
 	default:
-		return 0, 0, ErrUnsupportedFormat
+		return 0, 0, ErrInvalidArgument
 	}
 }
 
@@ -1477,7 +1548,7 @@ func parseAgileChaining(chaining string) (string, error) {
 	case "CFB", "CHAININGMODECFB":
 		return "ChainingModeCFB", nil
 	default:
-		return "", ErrUnsupportedFormat
+		return "", ErrInvalidArgument
 	}
 }
 
@@ -1495,7 +1566,7 @@ func parseAgileHash(hashName string) (string, func() hash.Hash, int, error) {
 	case "SHA1":
 		return "SHA1", sha1.New, sha1.Size, nil
 	default:
-		return "", nil, 0, ErrUnsupportedFormat
+		return "", nil, 0, ErrInvalidArgument
 	}
 }
 
@@ -1956,7 +2027,7 @@ func agileEncryptBlockWithAlg(alg string, keyBits int, key, iv []byte, chaining 
 		return nil, ErrUnsupportedFormat
 	}
 	dst := make([]byte, len(src))
-	if chaining == "ChainingModeCFB" {
+	if strings.TrimSpace(chaining) == "ChainingModeCFB" {
 		aesCFB8Encrypt(block, iv[:bs], dst, src)
 	} else {
 		cipher.NewCBCEncrypter(block, iv[:bs]).CryptBlocks(dst, src)
@@ -1984,7 +2055,7 @@ func agileDecryptBlockWithAlg(alg string, keyBits int, key, iv []byte, chaining 
 		return nil, ErrUnsupportedFormat
 	}
 	dst := make([]byte, len(src))
-	if chaining == "ChainingModeCFB" {
+	if strings.TrimSpace(chaining) == "ChainingModeCFB" {
 		aesCFB8Decrypt(block, iv[:bs], dst, src)
 	} else {
 		cipher.NewCBCDecrypter(block, iv[:bs]).CryptBlocks(dst, src)
@@ -2320,7 +2391,7 @@ func (r *decryptSegmentReaderAt) copyFromSegment(dst []byte, segIdx uint32, segO
 		var idxLE [4]byte
 		binary.LittleEndian.PutUint32(idxLE[:], segIdx)
 		iv := agileDeriveIV(r.hashNew, r.salt, idxLE[:], bs)
-		if r.chaining == "ChainingModeCFB" {
+		if strings.TrimSpace(r.chaining) == "ChainingModeCFB" {
 			aesCFB8Decrypt(r.block, iv, buf, buf)
 		} else {
 			cipher.NewCBCDecrypter(r.block, iv).CryptBlocks(buf, buf)

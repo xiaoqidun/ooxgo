@@ -176,7 +176,7 @@ func newOPCStreamWriter(w io.Writer) *opcStreamWriter {
 	return sw
 }
 
-// newOOXMLStreamSink 创建明文零拷贝或加密临时文件流式写出目标，无盘环境下自动降级为内存缓冲
+// newOOXMLStreamSink 创建明文零拷贝或签名/加密临时文件流式写出目标，无盘环境下自动降级为内存缓冲
 // 入参: w 目标输出流, cfg 内部写出配置
 // 返回: *ooxmlStreamSink 流式输出目标实例, error 参数或初始化错误
 func newOOXMLStreamSink(w io.Writer, cfg writeConfig) (*ooxmlStreamSink, error) {
@@ -184,7 +184,7 @@ func newOOXMLStreamSink(w io.Writer, cfg writeConfig) (*ooxmlStreamSink, error) 
 		return nil, fmt.Errorf("%w: nil writer", ErrNilArgument)
 	}
 	outCW := &streamCountingWriter{w: w}
-	if !cfg.encrypted {
+	if !cfg.encrypted && len(cfg.signatures) == 0 {
 		return &ooxmlStreamSink{
 			plainCW: outCW,
 			outCW:   outCW,
@@ -1759,9 +1759,9 @@ func (s *ooxmlStreamSink) Finish() (int64, error) {
 	return s.FinishContext(context.Background())
 }
 
-// FinishContext 携带Context完成流式输出目标收尾，加密前与加密过程中取消时立即中止清理临时文件并返回取消错误
+// FinishContext 携带Context完成流式输出目标收尾，按Office标准顺序执行签名与加密写出并清理临时资源
 // 入参: ctx 取消Context
-// 返回: int64 最终写入目标流的字节总数, error 加密、收尾或取消错误
+// 返回: int64 最终写入目标流的字节总数, error 签名、加密、收尾或取消错误
 func (s *ooxmlStreamSink) FinishContext(ctx context.Context) (int64, error) {
 	if s == nil {
 		return 0, fmt.Errorf("%w: nil stream sink", ErrNilArgument)
@@ -1780,29 +1780,99 @@ func (s *ooxmlStreamSink) FinishContext(ctx context.Context) (int64, error) {
 		return s.outCW.n, err
 	}
 	s.finished = true
-	if !s.cfg.encrypted {
+	if !s.cfg.encrypted && len(s.cfg.signatures) == 0 {
 		return s.outCW.n, nil
 	}
-	tmpFile := s.tmpFile
-	tmpPath := s.tmpPath
-	memBuf := s.memBuf
+	curFile := s.tmpFile
+	curPath := s.tmpPath
+	hasSrc := curFile != nil || s.memBuf != nil
+	var curMem []byte
+	var curSize int64
+	if curFile != nil {
+		curSize = s.plainCW.n
+	} else if s.memBuf != nil {
+		curMem = s.memBuf.Bytes()
+		curSize = int64(len(curMem))
+	}
 	s.tmpFile = nil
 	s.tmpPath = ""
 	s.memBuf = nil
-	defer func() {
-		if tmpFile != nil {
-			_ = tmpFile.Close()
+	releaseCur := func() {
+		if curFile != nil {
+			_ = curFile.Close()
+			curFile = nil
 		}
-		if tmpPath != "" {
-			_ = os.Remove(tmpPath)
+		if curPath != "" {
+			_ = os.Remove(curPath)
+			curPath = ""
 		}
-	}()
-	if tmpFile != nil {
-		if _, serr := tmpFile.Seek(0, io.SeekStart); serr != nil {
+		curMem = nil
+		curSize = 0
+	}
+	defer releaseCur()
+	if !hasSrc {
+		s.finishErr = os.ErrClosed
+		return s.outCW.n, s.finishErr
+	}
+	if len(s.cfg.signatures) > 0 {
+		if err := ctx.Err(); err != nil {
+			s.finishErr = err
+			s.Abort()
+			return s.outCW.n, err
+		}
+		var srcRA io.ReaderAt
+		if curFile != nil {
+			srcRA = curFile
+		} else {
+			srcRA = bytes.NewReader(curMem)
+		}
+		if !s.cfg.encrypted {
+			if serr := signOPCPackageMulti(ctx, srcRA, curSize, s.outCW, s.cfg.signatures, s.cfg.compressionLevel, s.cfg.hasCompressionLevel); serr != nil {
+				s.finishErr = serr
+				if ctx.Err() != nil {
+					s.Abort()
+				}
+				return s.outCW.n, serr
+			}
+			return s.outCW.n, nil
+		}
+		nextFile, terr := createTempFile("", "ooxgo-sig-*")
+		if terr == nil {
+			nextPath := nextFile.Name()
+			nextCW := &streamCountingWriter{w: nextFile}
+			if serr := signOPCPackageMulti(ctx, srcRA, curSize, nextCW, s.cfg.signatures, s.cfg.compressionLevel, s.cfg.hasCompressionLevel); serr != nil {
+				_ = nextFile.Close()
+				_ = os.Remove(nextPath)
+				s.finishErr = serr
+				if ctx.Err() != nil {
+					s.Abort()
+				}
+				return s.outCW.n, serr
+			}
+			releaseCur()
+			curFile = nextFile
+			curPath = nextPath
+			curSize = nextCW.n
+		} else {
+			var nextBuf bytes.Buffer
+			if serr := signOPCPackageMulti(ctx, srcRA, curSize, &nextBuf, s.cfg.signatures, s.cfg.compressionLevel, s.cfg.hasCompressionLevel); serr != nil {
+				s.finishErr = serr
+				if ctx.Err() != nil {
+					s.Abort()
+				}
+				return s.outCW.n, serr
+			}
+			releaseCur()
+			curMem = nextBuf.Bytes()
+			curSize = int64(len(curMem))
+		}
+	}
+	if curFile != nil {
+		if _, serr := curFile.Seek(0, io.SeekStart); serr != nil {
 			s.finishErr = serr
 			return s.outCW.n, serr
 		}
-		if eerr := encryptOOXMLStreamContext(ctx, s.outCW, tmpFile, s.plainCW.n, s.cfg.encryption); eerr != nil {
+		if eerr := encryptOOXMLStreamContext(ctx, s.outCW, curFile, curSize, s.cfg.encryption); eerr != nil {
 			s.finishErr = eerr
 			if ctx.Err() != nil {
 				s.Abort()
@@ -1811,12 +1881,7 @@ func (s *ooxmlStreamSink) FinishContext(ctx context.Context) (int64, error) {
 		}
 		return s.outCW.n, nil
 	}
-	if memBuf == nil {
-		s.finishErr = os.ErrClosed
-		return s.outCW.n, s.finishErr
-	}
-	raw := memBuf.Bytes()
-	if eerr := encryptOOXMLStreamContext(ctx, s.outCW, bytes.NewReader(raw), int64(len(raw)), s.cfg.encryption); eerr != nil {
+	if eerr := encryptOOXMLStreamContext(ctx, s.outCW, bytes.NewReader(curMem), curSize, s.cfg.encryption); eerr != nil {
 		s.finishErr = eerr
 		if ctx.Err() != nil {
 			s.Abort()

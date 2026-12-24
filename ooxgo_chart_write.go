@@ -36,6 +36,8 @@ const (
 	ChartBarHorizontal ChartType = "barHorizontal"
 	// ChartBar3D 表示三维柱形图
 	ChartBar3D ChartType = "bar3D"
+	// ChartBar3DHorizontal 表示三维横向条形图
+	ChartBar3DHorizontal ChartType = "bar3DHorizontal"
 	// ChartLine 表示折线图
 	ChartLine ChartType = "line"
 	// ChartLine3D 表示三维折线图
@@ -190,27 +192,33 @@ type ChartErrorBars struct {
 	Stroke       *SceneStroke
 }
 
-// ChartDataPoint 表示单个数据点的独立填充、描边、标记符号与饼图扇区分离度覆写
+// ChartDataPoint 表示单个数据点的独立填充、描边、负值反转、标记符号与饼图扇区分离度覆写
 // Index为从0开始的数据点序号，Explosion表示扇区向外分离百分比
 type ChartDataPoint struct {
-	Index     int
-	Explosion int
-	Marker    string
-	Fill      *ScenePaint
-	Stroke    *SceneStroke
+	Index            int
+	Explosion        int
+	InvertIfNegative bool
+	InvertFill       *ScenePaint
+	Marker           string
+	MarkerSize       float64
+	MarkerFill       *ScenePaint
+	MarkerStroke     *SceneStroke
+	Fill             *ScenePaint
+	Stroke           *SceneStroke
 }
 
-// ChartTrendline 表示数据系列的趋势线拟合模型、多项式阶数、移动平均周期、外推长度与公式显示选项
+// ChartTrendline 表示数据系列的趋势线拟合模型、多项式阶数、移动平均周期、外推长度、强制截距与公式显示选项
 // Type支持"linear"/"exp"/"log"/"poly"/"power"/"movingAvg"，Order范围2至6，Period最小为2
 type ChartTrendline struct {
-	Type     string
-	Order    int
-	Period   int
-	Forward  float64
-	Backward float64
-	DispEq   bool
-	DispRSqr bool
-	Stroke   *SceneStroke
+	Type      string
+	Order     int
+	Period    int
+	Forward   float64
+	Backward  float64
+	Intercept *float64
+	DispEq    bool
+	DispRSqr  bool
+	Stroke    *SceneStroke
 }
 
 // ChartLegend 表示图表图例方位、叠加模式与可选手动定位配置
@@ -221,102 +229,141 @@ type ChartLegend struct {
 	ManualLayout *ChartManualLayout
 }
 
-// ChartAxis 表示分类轴、日期轴、主数值轴或次数值轴的刻度、格式、对数底数与网格线配置
+// ChartAxis 表示分类轴、日期轴、主次数值轴或深度轴的刻度、格式、对数底数、显示单位与网格线配置
 // Crosses支持"autoZero"/"min"/"max"，日期轴BaseTimeUnit支持"days"/"months"/"years"
 type ChartAxis struct {
-	Title              string
-	Hidden             bool
-	Min                *float64
-	Max                *float64
-	MajorUnit          *float64
-	NumFmt             string
-	LogBase            float64
-	Reverse            bool
-	ShowMajorGridlines *bool
-	ShowMinorGridlines bool
-	Crosses            string
-	IsDateAxis         bool
-	BaseTimeUnit       string
+	Title                 string
+	Hidden                bool
+	Min                   *float64
+	Max                   *float64
+	MajorUnit             *float64
+	NumFmt                string
+	LogBase               float64
+	Reverse               bool
+	ShowMajorGridlines    *bool
+	ShowMinorGridlines    bool
+	Crosses               string
+	CrossesAt             *float64
+	MajorTickMark         string
+	MinorTickMark         string
+	TickLabelPos          string
+	DisplayUnits          string
+	CustomDisplayUnit     float64
+	ShowDisplayUnitsLabel *bool
+	IsDateAxis            bool
+	BaseTimeUnit          string
 }
 
-// ChartDataLabels 表示图表级或系列级数据标签的可见字段、位置、引导线与分隔符配置
+// ChartDataLabels 表示图表级或系列级数据标签的可见字段、位置、数字格式、框体样式、引导线与分隔符配置
 // Position随图表类型遵循ECMA-376约束(如"ctr"/"outEnd"/"inEnd"/"inBase"/"bestFit"/"t"/"b"/"l"/"r")
 type ChartDataLabels struct {
-	ShowValue       bool
-	ShowCategory    bool
-	ShowSeries      bool
-	ShowPercent     bool
-	ShowLeaderLines bool
-	Position        string
-	Separator       string
+	ShowValue        bool
+	ShowCategory     bool
+	ShowSeries       bool
+	ShowPercent      bool
+	ShowBubbleSize   bool
+	ShowLeaderLines  bool
+	Position         string
+	NumFmt           string
+	Separator        string
+	Fill             *ScenePaint
+	Stroke           *SceneStroke
+	LeaderLineStroke *SceneStroke
 }
 
 // ChartSeries 表示图表中的单个数据系列及其分类、数值、单元格公式、样式、统计分析与ChartEx扩展配置
 // Type为空时继承所属Chart主类型，SecondaryAxis为true时将该系列挂载到次坐标轴
 type ChartSeries struct {
-	Name            string
-	NameFormula     string
-	Type            ChartType
-	SecondaryAxis   bool
-	Categories      []string
-	CategoryLevels  [][]string
-	CategoryFormula string
-	Values          []float64
-	ValueFormula    string
-	XValues         []float64
-	XFormula        string
-	BubbleSizes     []float64
-	BubbleFormula   string
-	Smooth          bool
-	Marker          string
-	Explosion       int
-	Fill            *ScenePaint
-	Stroke          *SceneStroke
-	DataLabels      *ChartDataLabels
-	Trendline       *ChartTrendline
-	Trendlines      []ChartTrendline
-	ErrorBars       *ChartErrorBars
-	ErrorBarsList   []ChartErrorBars
-	DataPoints      []ChartDataPoint
-	Subtotals       []int
-	BinCount        int
-	BinWidth        float64
-	QuartileMethod  string
+	Name               string
+	NameFormula        string
+	Type               ChartType
+	Grouping           string
+	VaryColors         *bool
+	SecondaryAxis      bool
+	Categories         []string
+	CategoryLevels     [][]string
+	CategoryFormula    string
+	Values             []float64
+	ValueFormula       string
+	XValues            []float64
+	XFormula           string
+	BubbleSizes        []float64
+	BubbleFormula      string
+	Smooth             bool
+	InvertIfNegative   bool
+	InvertFill         *ScenePaint
+	Marker             string
+	MarkerSize         float64
+	MarkerFill         *ScenePaint
+	MarkerStroke       *SceneStroke
+	Explosion          int
+	Fill               *ScenePaint
+	Stroke             *SceneStroke
+	DataLabels         *ChartDataLabels
+	DataLabelsRange    string
+	CustomDataLabels   []string
+	Trendline          *ChartTrendline
+	Trendlines         []ChartTrendline
+	ErrorBars          *ChartErrorBars
+	ErrorBarsList      []ChartErrorBars
+	DataPoints         []ChartDataPoint
+	Subtotals          []int
+	ShowConnectorLines *bool
+	ConnectorStroke    *SceneStroke
+	BinCount           int
+	BinWidth           float64
+	OverflowBin        *float64
+	UnderflowBin       *float64
+	BinByCategory      bool
+	QuartileMethod     string
+	ShowMeanLine       *bool
+	ShowMeanMarker     *bool
+	ShowInnerPoints    *bool
+	ShowOutliers       *bool
+	ParentLabelLayout  string
 }
 
 // Chart 表示DOCX/XLSX/PPTX三格式通用的原生DrawingML与ChartEx图表模型
 // 支持结构化构建序列化以及从原始图表XML无损反序列化往返读写
 type Chart struct {
-	Type               ChartType
-	IsChartEx          bool
-	Date1904           bool
-	Title              string
-	Grouping           string
-	StyleID            int
-	Legend             ChartLegend
-	CategoryAxis       ChartAxis
-	ValueAxis          ChartAxis
-	SecondaryValueAxis *ChartAxis
-	Series             []ChartSeries
-	DataLabels         *ChartDataLabels
-	ShowDataTable      bool
-	VaryColors         *bool
-	GapWidth           int
-	Overlap            int
-	HoleSize           int
-	FirstSliceAngle    int
-	OfPieType          string
-	SplitPos           float64
-	SecondPieSize      int
-	Wireframe          bool
-	Background         *ScenePaint
-	Border             *SceneStroke
-	PlotBackground     *ScenePaint
-	PlotBorder         *SceneStroke
-	View3D             *ChartView3D
-	UpDownBars         *ChartUpDownBars
-	ManualLayout       *ChartManualLayout
-	TitleLayout        *ChartManualLayout
+	Type                  ChartType
+	IsChartEx             bool
+	Date1904              bool
+	DispBlanksAs          string
+	PlotVisOnly           *bool
+	RoundedCorners        *bool
+	Title                 string
+	Grouping              string
+	StyleID               int
+	Legend                ChartLegend
+	CategoryAxis          ChartAxis
+	ValueAxis             ChartAxis
+	SecondaryCategoryAxis *ChartAxis
+	SecondaryValueAxis    *ChartAxis
+	DepthAxis             *ChartAxis
+	Series                []ChartSeries
+	DataLabels            *ChartDataLabels
+	ShowDataTable         bool
+	VaryColors            *bool
+	GapWidth              int
+	Overlap               int
+	Bar3DShape            string
+	HoleSize              int
+	FirstSliceAngle       int
+	OfPieType             string
+	SplitType             string
+	SplitPos              float64
+	SecondPiePoints       []int
+	SecondPieSize         int
+	Wireframe             bool
+	Background            *ScenePaint
+	Border                *SceneStroke
+	PlotBackground        *ScenePaint
+	PlotBorder            *SceneStroke
+	View3D                *ChartView3D
+	UpDownBars            *ChartUpDownBars
+	ManualLayout          *ChartManualLayout
+	TitleLayout           *ChartManualLayout
 	// StyleXML 保存配套chartStyle样式部件XML；非空时写出直接透传，ChartEx缺省时自动补齐Office默认样式
 	StyleXML []byte
 	// ColorStyleXML 保存配套chartColorStyle配色部件XML；非空时写出直接透传，ChartEx缺省时自动补齐Office默认配色
@@ -347,6 +394,14 @@ type chartReadSeriesItem struct {
 	order int
 	idx   int
 	ser   ChartSeries
+}
+
+// chartWBColSpec 描述内嵌工作簿中的单个数据列定义
+type chartWBColSpec struct {
+	header  string
+	isText  bool
+	strVals []string
+	numVals []float64
 }
 
 // chartIsExType 判断图表类型枚举是否属于Office 365 ChartEx扩展图表家族
@@ -495,10 +550,38 @@ func chartSeriesUsesXYColumns(chartType, serType ChartType) bool {
 	return st == ChartScatter || st == ChartBubble
 }
 
-// chartPrepareEmbeddedFormulas 复制系列切片并为缺省公式的系列补齐与内嵌工作簿一致的Sheet1绝对引用公式
+// chartSeriesOwnCats 提取系列自身显式定义的分类标签切片（无Categories时回退CategoryLevels[0]）
+// 入参: s 图表系列配置
+// 返回: []string 分类标签切片
+func chartSeriesOwnCats(s ChartSeries) []string {
+	if len(s.Categories) > 0 {
+		return s.Categories
+	}
+	if len(s.CategoryLevels) > 0 && len(s.CategoryLevels[0]) > 0 {
+		return s.CategoryLevels[0]
+	}
+	return nil
+}
+
+// chartStringsEqual 判断两个字符串切片长度及逐项元素是否完全一致
+// 入参: a 切片A, b 切片B
+// 返回: bool 是否完全相等
+func chartStringsEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// chartBuildEmbeddedPlan 统一规划内嵌工作簿的共享/独立分类列、数值列、公式引用与总行数
 // 入参: c 图表模型指针
-// 返回: []ChartSeries 补齐公式后的系列切片副本, []string 共享分类列数据, int 总数据行数
-func chartPrepareEmbeddedFormulas(c *Chart) ([]ChartSeries, []string, int) {
+// 返回: []ChartSeries 补齐公式后的系列副本, []chartWBColSpec 工作簿列定义切片, int 总数据行数
+func chartBuildEmbeddedPlan(c *Chart) ([]ChartSeries, []chartWBColSpec, int) {
 	if c == nil || len(c.Series) == 0 {
 		return nil, nil, 0
 	}
@@ -509,14 +592,11 @@ func chartPrepareEmbeddedFormulas(c *Chart) ([]ChartSeries, []string, int) {
 	for i := range series {
 		s := &series[i]
 		isXY := chartSeriesUsesXYColumns(c.Type, s.Type)
+		ownCats := chartSeriesOwnCats(*s)
 		if !isXY {
 			hasCatSeries = true
-			if len(sharedCats) == 0 {
-				if len(s.Categories) > 0 {
-					sharedCats = append([]string(nil), s.Categories...)
-				} else if len(s.CategoryLevels) > 0 && len(s.CategoryLevels[0]) > 0 {
-					sharedCats = append([]string(nil), s.CategoryLevels[0]...)
-				}
+			if len(sharedCats) == 0 && len(ownCats) > 0 {
+				sharedCats = append([]string(nil), ownCats...)
 			}
 		}
 		if len(s.Values) > maxRows {
@@ -531,18 +611,46 @@ func chartPrepareEmbeddedFormulas(c *Chart) ([]ChartSeries, []string, int) {
 		if len(s.Categories) > maxRows {
 			maxRows = len(s.Categories)
 		}
+		for _, lv := range s.CategoryLevels {
+			if len(lv) > maxRows {
+				maxRows = len(lv)
+			}
+		}
 	}
-	if hasCatSeries && len(sharedCats) < maxRows {
-		for idx := len(sharedCats); idx < maxRows; idx++ {
+	sharedRows := len(sharedCats)
+	for i := range series {
+		s := &series[i]
+		if chartSeriesUsesXYColumns(c.Type, s.Type) {
+			continue
+		}
+		ownCats := chartSeriesOwnCats(*s)
+		if len(ownCats) == 0 || chartStringsEqual(ownCats, sharedCats) {
+			if len(s.Values) > sharedRows {
+				sharedRows = len(s.Values)
+			}
+		}
+	}
+	if hasCatSeries && len(sharedCats) < sharedRows {
+		for idx := len(sharedCats); idx < sharedRows; idx++ {
 			sharedCats = append(sharedCats, strconv.Itoa(idx+1))
 		}
 	}
+	var cols []chartWBColSpec
 	nextCol := 1
 	if hasCatSeries {
+		catHeader := strings.TrimSpace(c.CategoryAxis.Title)
+		if catHeader == "" {
+			catHeader = "Category"
+		}
+		cols = append(cols, chartWBColSpec{header: catHeader, isText: true, strVals: sharedCats})
 		nextCol = 2
 	}
 	for i := range series {
 		s := &series[i]
+		serName := strings.TrimSpace(s.Name)
+		if serName == "" {
+			serName = "Series " + strconv.Itoa(i+1)
+		}
 		st := s.Type
 		if !chartIsExType(st) && !chartIsExType(c.Type) {
 			st = chartResolveSeriesType(c.Type, s.Type)
@@ -563,27 +671,62 @@ func chartPrepareEmbeddedFormulas(c *Chart) ([]ChartSeries, []string, int) {
 					s.ValueFormula = chartEmbeddedRef(yCol, 2, nPts+1)
 				}
 			}
+			xVals := s.XValues
+			if len(xVals) == 0 && len(s.Values) > 0 {
+				xVals = make([]float64, len(s.Values))
+				for k := range xVals {
+					xVals[k] = float64(k + 1)
+				}
+			}
+			cols = append(cols, chartWBColSpec{header: serName + " X", numVals: xVals})
+			cols = append(cols, chartWBColSpec{header: serName, numVals: s.Values})
 			if st == ChartBubble {
 				bCol := nextCol
 				nextCol++
 				if nPts > 0 && s.BubbleFormula == "" {
 					s.BubbleFormula = chartEmbeddedRef(bCol, 2, nPts+1)
 				}
+				bSizes := s.BubbleSizes
+				if len(bSizes) == 0 && len(s.Values) > 0 {
+					bSizes = make([]float64, len(s.Values))
+					for k := range bSizes {
+						bSizes[k] = 1
+					}
+				}
+				cols = append(cols, chartWBColSpec{header: serName + " Size", numVals: bSizes})
 			}
 			continue
 		}
+		ownCats := chartSeriesOwnCats(*s)
+		catCol := 1
+		nCats := len(sharedCats)
+		if len(ownCats) > 0 && !chartStringsEqual(ownCats, sharedCats) {
+			catCol = nextCol
+			nextCol++
+			nCats = len(ownCats)
+			cols = append(cols, chartWBColSpec{header: serName + " Category", isText: true, strVals: append([]string(nil), ownCats...)})
+		}
 		vCol := nextCol
 		nextCol++
-		nCats := len(sharedCats)
-		if len(s.Categories) > nCats {
-			nCats = len(s.Categories)
-		}
 		if nCats > 0 && s.CategoryFormula == "" {
-			s.CategoryFormula = chartEmbeddedRef(1, 2, nCats+1)
+			s.CategoryFormula = chartEmbeddedRef(catCol, 2, nCats+1)
 		}
 		if len(s.Values) > 0 && s.ValueFormula == "" {
 			s.ValueFormula = chartEmbeddedRef(vCol, 2, len(s.Values)+1)
 		}
+		cols = append(cols, chartWBColSpec{header: serName, numVals: s.Values})
+	}
+	return series, cols, maxRows
+}
+
+// chartPrepareEmbeddedFormulas 复制系列切片并为缺省公式的系列补齐与内嵌工作簿一致的Sheet1绝对引用公式
+// 入参: c 图表模型指针
+// 返回: []ChartSeries 补齐公式后的系列切片副本, []string 共享分类列数据, int 总数据行数
+func chartPrepareEmbeddedFormulas(c *Chart) ([]ChartSeries, []string, int) {
+	series, cols, maxRows := chartBuildEmbeddedPlan(c)
+	var sharedCats []string
+	if len(cols) > 0 && cols[0].isText {
+		sharedCats = cols[0].strVals
 	}
 	return series, sharedCats, maxRows
 }
@@ -598,63 +741,9 @@ func buildChartEmbeddedWorkbook(c *Chart) ([]byte, error) {
 	if len(c.ExternalWorkbook) > 0 {
 		return bytes.Clone(c.ExternalWorkbook), nil
 	}
-	series, sharedCats, maxRows := chartPrepareEmbeddedFormulas(c)
-	type wbColSpec struct {
-		header  string
-		isText  bool
-		strVals []string
-		numVals []float64
-	}
-	var cols []wbColSpec
-	hasCatSeries := false
-	for i := range series {
-		if !chartSeriesUsesXYColumns(c.Type, series[i].Type) {
-			hasCatSeries = true
-			break
-		}
-	}
-	if hasCatSeries {
-		catHeader := strings.TrimSpace(c.CategoryAxis.Title)
-		if catHeader == "" {
-			catHeader = "Category"
-		}
-		cols = append(cols, wbColSpec{header: catHeader, isText: true, strVals: sharedCats})
-	}
-	for i, s := range series {
-		serName := strings.TrimSpace(s.Name)
-		if serName == "" {
-			serName = "Series " + strconv.Itoa(i+1)
-		}
-		st := s.Type
-		if !chartIsExType(st) && !chartIsExType(c.Type) {
-			st = chartResolveSeriesType(c.Type, s.Type)
-		}
-		if st == ChartScatter || st == ChartBubble {
-			xVals := s.XValues
-			if len(xVals) == 0 && len(s.Values) > 0 {
-				xVals = make([]float64, len(s.Values))
-				for k := range xVals {
-					xVals[k] = float64(k + 1)
-				}
-			}
-			cols = append(cols, wbColSpec{header: serName + " X", numVals: xVals})
-			cols = append(cols, wbColSpec{header: serName, numVals: s.Values})
-			if st == ChartBubble {
-				bSizes := s.BubbleSizes
-				if len(bSizes) == 0 && len(s.Values) > 0 {
-					bSizes = make([]float64, len(s.Values))
-					for k := range bSizes {
-						bSizes[k] = 1
-					}
-				}
-				cols = append(cols, wbColSpec{header: serName + " Size", numVals: bSizes})
-			}
-			continue
-		}
-		cols = append(cols, wbColSpec{header: serName, numVals: s.Values})
-	}
+	_, cols, maxRows := chartBuildEmbeddedPlan(c)
 	if len(cols) == 0 {
-		cols = append(cols, wbColSpec{header: "Category", isText: true}, wbColSpec{header: "Series 1"})
+		cols = append(cols, chartWBColSpec{header: "Category", isText: true}, chartWBColSpec{header: "Series 1"})
 	}
 	totalRows := maxRows + 1
 	if totalRows < 1 {
@@ -824,10 +913,12 @@ func buildChartSpaceXMLWithExternalRel(c *Chart, externalRelID string) []byte {
 		styleID = 48
 	}
 	groups, isPieOnly := chartGroupSeriesForWrite(work)
-	defCats, defCatFormula := chartDefaultSeriesCategories(work)
+	defCats, defCatLevels, defCatFormula := chartDefaultSeriesCategories(work)
 	hasPrimary := false
 	hasSecondary := false
 	hasSerAxis := false
+	hasPrimarySerAxis := false
+	hasSecondarySerAxis := false
 	has3DPlot := false
 	primaryIsXY := true
 	primaryIsHBar := true
@@ -840,6 +931,11 @@ func buildChartSpaceXMLWithExternalRel(c *Chart, externalRelID string) []byte {
 		}
 		if chartNeedsSeriesAxis(g.chartType) {
 			hasSerAxis = true
+			if g.secondary {
+				hasSecondarySerAxis = true
+			} else {
+				hasPrimarySerAxis = true
+			}
 			allowDataTable = false
 		}
 		if chartIsPieFamily(g.chartType) {
@@ -854,7 +950,7 @@ func buildChartSpaceXMLWithExternalRel(c *Chart, externalRelID string) []byte {
 			if !chartIsXYType(g.chartType) {
 				secondaryIsXY = false
 			}
-			if g.chartType != ChartBarHorizontal {
+			if g.chartType != ChartBarHorizontal && g.chartType != ChartBar3DHorizontal {
 				secondaryIsHBar = false
 			}
 		} else {
@@ -862,7 +958,7 @@ func buildChartSpaceXMLWithExternalRel(c *Chart, externalRelID string) []byte {
 			if !chartIsXYType(g.chartType) {
 				primaryIsXY = false
 			}
-			if g.chartType != ChartBarHorizontal {
+			if g.chartType != ChartBarHorizontal && g.chartType != ChartBar3DHorizontal {
 				primaryIsHBar = false
 			}
 		}
@@ -872,7 +968,11 @@ func buildChartSpaceXMLWithExternalRel(c *Chart, externalRelID string) []byte {
 	buf = append(buf, `<c:chartSpace xmlns:c="`+chartNSChart+`" xmlns:a="`+chartNSDrawing+`" xmlns:r="`+chartNSRels+`">`...)
 	buf = chartAppendBoolTag(buf, "c:date1904", work.Date1904)
 	buf = append(buf, `<c:lang val="zh-CN"/>`...)
-	buf = append(buf, `<c:roundedCorners val="0"/>`...)
+	rounded := false
+	if work.RoundedCorners != nil {
+		rounded = *work.RoundedCorners
+	}
+	buf = chartAppendBoolTag(buf, "c:roundedCorners", rounded)
 	buf = append(buf, `<c:style val="`...)
 	buf = strconv.AppendInt(buf, int64(styleID), 10)
 	buf = append(buf, `"/><c:chart>`...)
@@ -908,7 +1008,7 @@ func buildChartSpaceXMLWithExternalRel(c *Chart, externalRelID string) []byte {
 				valNumFmt = ""
 			}
 		}
-		buf = chartAppendPlotGroupXML(buf, work, g, catAxID, valAxID, defCats, defCatFormula, valNumFmt)
+		buf = chartAppendPlotGroupXML(buf, work, g, catAxID, valAxID, defCats, defCatLevels, defCatFormula, valNumFmt)
 	}
 	if !isPieOnly {
 		catKind := "catAx"
@@ -928,7 +1028,15 @@ func buildChartSpaceXMLWithExternalRel(c *Chart, externalRelID string) []byte {
 			}
 		}
 		if hasSerAxis {
-			buf = chartAppendAxisXML(buf, "serAx", chartPrimarySerAxID, chartPrimaryValAxID, "b", ChartAxis{}, false, false, "autoZero")
+			depthAx := ChartAxis{}
+			if work.DepthAxis != nil {
+				depthAx = *work.DepthAxis
+			}
+			serCrossAx := chartPrimaryValAxID
+			if (!hasPrimary || !hasPrimarySerAxis) && hasSecondary && hasSecondarySerAxis {
+				serCrossAx = chartSecondValAxID
+			}
+			buf = chartAppendAxisXML(buf, "serAx", chartPrimarySerAxID, serCrossAx, "b", depthAx, false, false, "autoZero")
 		}
 		if hasSecondary {
 			secValAx := ChartAxis{}
@@ -936,14 +1044,23 @@ func buildChartSpaceXMLWithExternalRel(c *Chart, externalRelID string) []byte {
 				secValAx = *work.SecondaryValueAxis
 			}
 			secCatAx := ChartAxis{Hidden: true, Crosses: "max"}
+			forceHideSecCat := true
+			if work.SecondaryCategoryAxis != nil {
+				secCatAx = *work.SecondaryCategoryAxis
+				forceHideSecCat = false
+			}
+			secCatKind := "catAx"
+			if secCatAx.IsDateAxis {
+				secCatKind = "dateAx"
+			}
 			if secondaryIsHBar {
-				buf = chartAppendAxisXML(buf, "catAx", chartSecondCatAxID, chartSecondValAxID, "r", secCatAx, false, true, "max")
+				buf = chartAppendAxisXML(buf, secCatKind, chartSecondCatAxID, chartSecondValAxID, "r", secCatAx, false, forceHideSecCat, "max")
 				buf = chartAppendAxisXML(buf, "valAx", chartSecondValAxID, chartSecondCatAxID, "t", secValAx, false, false, "max")
 			} else if secondaryIsXY {
-				buf = chartAppendAxisXML(buf, "valAx", chartSecondCatAxID, chartSecondValAxID, "t", secCatAx, false, true, "max")
+				buf = chartAppendAxisXML(buf, "valAx", chartSecondCatAxID, chartSecondValAxID, "t", secCatAx, false, forceHideSecCat, "max")
 				buf = chartAppendAxisXML(buf, "valAx", chartSecondValAxID, chartSecondCatAxID, "r", secValAx, false, false, "max")
 			} else {
-				buf = chartAppendAxisXML(buf, "catAx", chartSecondCatAxID, chartSecondValAxID, "t", secCatAx, false, true, "max")
+				buf = chartAppendAxisXML(buf, secCatKind, chartSecondCatAxID, chartSecondValAxID, "t", secCatAx, false, forceHideSecCat, "max")
 				buf = chartAppendAxisXML(buf, "valAx", chartSecondValAxID, chartSecondCatAxID, "r", secValAx, false, false, "max")
 			}
 		}
@@ -964,7 +1081,18 @@ func buildChartSpaceXMLWithExternalRel(c *Chart, externalRelID string) []byte {
 		buf = chartAppendBoolTag(buf, "c:overlay", work.Legend.Overlay)
 		buf = append(buf, `</c:legend>`...)
 	}
-	buf = append(buf, `<c:plotVisOnly val="1"/><c:dispBlanksAs val="gap"/></c:chart>`...)
+	plotVisOnly := true
+	if work.PlotVisOnly != nil {
+		plotVisOnly = *work.PlotVisOnly
+	}
+	buf = chartAppendBoolTag(buf, "c:plotVisOnly", plotVisOnly)
+	dispBlanks := strings.TrimSpace(work.DispBlanksAs)
+	if dispBlanks != "gap" && dispBlanks != "zero" && dispBlanks != "span" {
+		dispBlanks = "gap"
+	}
+	buf = append(buf, `<c:dispBlanksAs val="`...)
+	buf = append(buf, dispBlanks...)
+	buf = append(buf, `"/></c:chart>`...)
 	buf = chartAppendSPPrXML(buf, work.Background, work.Border)
 	if externalRelID != "" {
 		buf = append(buf, `<c:externalData r:id="`...)
@@ -1097,6 +1225,20 @@ func buildChartExSpaceXMLWithExternalRel(c *Chart, externalRelID string) []byte 
 			buf = append(buf, `</cx:v></cx:txData></cx:tx>`...)
 		}
 		buf = chartAppendSPPrTagXML(buf, "cx:spPr", s.Fill, s.Stroke)
+		if len(s.DataPoints) > 0 {
+			ordered := append([]ChartDataPoint(nil), s.DataPoints...)
+			sort.SliceStable(ordered, func(a, b int) bool { return ordered[a].Index < ordered[b].Index })
+			for _, dp := range ordered {
+				if dp.Index < 0 || (dp.Fill == nil && dp.Stroke == nil) {
+					continue
+				}
+				buf = append(buf, `<cx:dataPt idx="`...)
+				buf = strconv.AppendInt(buf, int64(dp.Index), 10)
+				buf = append(buf, `">`...)
+				buf = chartAppendSPPrTagXML(buf, "cx:spPr", dp.Fill, dp.Stroke)
+				buf = append(buf, `</cx:dataPt>`...)
+			}
+		}
 		dl := s.DataLabels
 		if dl == nil {
 			dl = c.DataLabels
@@ -1129,7 +1271,7 @@ func buildChartExSpaceXMLWithExternalRel(c *Chart, externalRelID string) []byte 
 	}
 	buf = chartAppendSPPrTagXML(buf, "cx:spPr", c.PlotBackground, c.PlotBorder)
 	buf = append(buf, `</cx:plotArea>`...)
-	if !strings.EqualFold(strings.TrimSpace(c.Legend.Position), "none") && strings.TrimSpace(c.Legend.Position) != "" {
+	if !strings.EqualFold(strings.TrimSpace(c.Legend.Position), "none") {
 		lgPos := chartNormalizeLegendPos(c.Legend.Position)
 		buf = append(buf, `<cx:legend pos="`...)
 		buf = append(buf, lgPos...)
@@ -1152,13 +1294,23 @@ func chartBoolDigit(v bool) string {
 	return "0"
 }
 
-// chartAppendExLayoutPrXML 按ChartEx图表类型写出瀑布小计、直方分箱或箱线四分位法布局属性
+// chartAppendExLayoutPrXML 按ChartEx图表类型写出瀑布小计与连接线、直方溢箱分箱、箱线统计开关与树状图分组标签布局
 // 入参: buf 目标XML字节缓冲, st ChartEx图表类型, s 当前图表系列
 // 返回: []byte 追加完成后的XML字节缓冲
 func chartAppendExLayoutPrXML(buf []byte, st ChartType, s ChartSeries) []byte {
 	var body []byte
 	switch st {
 	case ChartWaterfall:
+		if s.ShowConnectorLines != nil {
+			body = append(body, `<cx:visibility connectorLines="`...)
+			body = append(body, chartBoolDigit(*s.ShowConnectorLines)...)
+			body = append(body, `"/>`...)
+		}
+		if s.ConnectorStroke != nil {
+			body = append(body, `<cx:connectorLines>`...)
+			body = chartAppendSPPrTagXML(body, "cx:spPr", nil, s.ConnectorStroke)
+			body = append(body, `</cx:connectorLines>`...)
+		}
 		if len(s.Subtotals) > 0 {
 			body = append(body, `<cx:subtotals>`...)
 			for _, idx := range s.Subtotals {
@@ -1171,20 +1323,72 @@ func chartAppendExLayoutPrXML(buf []byte, st ChartType, s ChartSeries) []byte {
 			body = append(body, `</cx:subtotals>`...)
 		}
 	case ChartHistogram:
-		if s.BinWidth > 0 && !math.IsNaN(s.BinWidth) && !math.IsInf(s.BinWidth, 0) {
-			body = append(body, `<cx:binning intervalClosed="r"><cx:binSize val="`...)
-			body = chartAppendFloat(body, s.BinWidth)
-			body = append(body, `"/></cx:binning>`...)
-		} else if s.BinCount > 0 {
-			body = append(body, `<cx:binning intervalClosed="r"><cx:binCount val="`...)
-			body = strconv.AppendInt(body, int64(s.BinCount), 10)
-			body = append(body, `"/></cx:binning>`...)
+		hasBinWidth := s.BinWidth > 0 && !math.IsNaN(s.BinWidth) && !math.IsInf(s.BinWidth, 0)
+		hasBinCount := s.BinCount > 0
+		hasOver := s.OverflowBin != nil && !math.IsNaN(*s.OverflowBin) && !math.IsInf(*s.OverflowBin, 0)
+		hasUnder := s.UnderflowBin != nil && !math.IsNaN(*s.UnderflowBin) && !math.IsInf(*s.UnderflowBin, 0)
+		if hasBinWidth || hasBinCount || hasOver || hasUnder || s.BinByCategory {
+			body = append(body, `<cx:binning intervalClosed="r"`...)
+			if hasUnder {
+				body = append(body, ` underflow="`...)
+				body = chartAppendFloat(body, *s.UnderflowBin)
+				body = append(body, `"`...)
+			}
+			if hasOver {
+				body = append(body, ` overflow="`...)
+				body = chartAppendFloat(body, *s.OverflowBin)
+				body = append(body, `"`...)
+			}
+			body = append(body, `>`...)
+			if s.BinByCategory {
+				body = append(body, `<cx:binByCategory/>`...)
+			} else if hasBinWidth {
+				body = append(body, `<cx:binSize val="`...)
+				body = chartAppendFloat(body, s.BinWidth)
+				body = append(body, `"/>`...)
+			} else if hasBinCount {
+				body = append(body, `<cx:binCount val="`...)
+				body = strconv.AppendInt(body, int64(s.BinCount), 10)
+				body = append(body, `"/>`...)
+			}
+			body = append(body, `</cx:binning>`...)
 		}
 	case ChartBoxWhisker:
+		if s.ShowMeanLine != nil || s.ShowMeanMarker != nil || s.ShowInnerPoints != nil || s.ShowOutliers != nil {
+			body = append(body, `<cx:visibility`...)
+			if s.ShowMeanLine != nil {
+				body = append(body, ` meanLine="`...)
+				body = append(body, chartBoolDigit(*s.ShowMeanLine)...)
+				body = append(body, `"`...)
+			}
+			if s.ShowMeanMarker != nil {
+				body = append(body, ` meanMarker="`...)
+				body = append(body, chartBoolDigit(*s.ShowMeanMarker)...)
+				body = append(body, `"`...)
+			}
+			if s.ShowInnerPoints != nil {
+				body = append(body, ` nonoutliers="`...)
+				body = append(body, chartBoolDigit(*s.ShowInnerPoints)...)
+				body = append(body, `"`...)
+			}
+			if s.ShowOutliers != nil {
+				body = append(body, ` outliers="`...)
+				body = append(body, chartBoolDigit(*s.ShowOutliers)...)
+				body = append(body, `"`...)
+			}
+			body = append(body, `/>`...)
+		}
 		qm := strings.TrimSpace(s.QuartileMethod)
 		if qm == "inclusive" || qm == "exclusive" {
 			body = append(body, `<cx:statistics quartileMethod="`...)
 			body = append(body, qm...)
+			body = append(body, `"/>`...)
+		}
+	case ChartTreemap:
+		pl := strings.TrimSpace(s.ParentLabelLayout)
+		if pl == "banner" || pl == "overlapping" || pl == "none" {
+			body = append(body, `<cx:parentLabelLayout val="`...)
+			body = append(body, pl...)
 			body = append(body, `"/>`...)
 		}
 	}
@@ -1294,9 +1498,18 @@ func parsePublicChartXMLWithTheme(data []byte, theme *themeData) (*Chart, error)
 	}
 	out := &Chart{
 		Date1904:      cs.date1904,
+		DispBlanksAs:  cs.dispBlanksAs,
 		StyleID:       cs.styleID,
 		ShowDataTable: cs.dTable != nil,
 		RawXML:        bytes.Clone(data),
+	}
+	if cs.hasPlotVisOnly {
+		pv := cs.plotVisOnly
+		out.PlotVisOnly = &pv
+	}
+	if cs.roundedCorners {
+		rc := true
+		out.RoundedCorners = &rc
 	}
 	if cs.title != nil {
 		out.Title = cs.title.text
@@ -1367,6 +1580,13 @@ func parsePublicChartXMLWithTheme(data []byte, theme *themeData) (*Chart, error)
 			out.ValueAxis = chartAxisToPublic(primaryValAx)
 		}
 	}
+	for _, id := range cs.axisOrder {
+		if ax := cs.axes[id]; ax != nil && ax.kind == "serAx" {
+			dax := chartAxisToPublic(ax)
+			out.DepthAxis = &dax
+			break
+		}
+	}
 	for i := range cs.charts {
 		pl := &cs.charts[i]
 		pType := chartPlotKindToPublicType(pl)
@@ -1374,18 +1594,59 @@ func parsePublicChartXMLWithTheme(data []byte, theme *themeData) (*Chart, error)
 			continue
 		}
 		px, py := findPlotAxisPair(cs, pl)
-		valAx := py
+		catAx, valAx := px, py
 		if isChartHorizontalBar(pl) {
-			valAx = px
+			catAx, valAx = py, px
 		}
 		if valAx != nil && valAx.id >= 0 && (primaryValAx == nil || valAx.id != primaryValAx.id) {
 			secondaryValAx = valAx
 			axPub := chartAxisToPublic(valAx)
 			out.SecondaryValueAxis = &axPub
+			if catAx != nil && catAx.id >= 0 && (primaryCatAx == nil || catAx.id != primaryCatAx.id) {
+				scPub := chartAxisToPublic(catAx)
+				out.SecondaryCategoryAxis = &scPub
+			}
 			break
 		}
 	}
-	hasGrouping := false
+	isMultiPlot := len(cs.charts) > 1
+	allSameVary := isMultiPlot && cs.charts[0].hasVaryColors
+	firstVary := false
+	if len(cs.charts) > 0 {
+		firstVary = cs.charts[0].varyColors
+	}
+	if allSameVary {
+		for i := 1; i < len(cs.charts); i++ {
+			if !cs.charts[i].hasVaryColors || cs.charts[i].varyColors != firstVary {
+				allSameVary = false
+				break
+			}
+		}
+	}
+	if !isMultiPlot && len(cs.charts) == 1 && cs.charts[0].hasVaryColors {
+		vc := cs.charts[0].varyColors
+		out.VaryColors = &vc
+	} else if allSameVary {
+		vc := firstVary
+		out.VaryColors = &vc
+	}
+	allSameGrouping := true
+	commonGrouping := ""
+	hasGroupingPlot := false
+	for i := range cs.charts {
+		pType := chartPlotKindToPublicType(&cs.charts[i])
+		if pType == ChartBar || pType == ChartBarHorizontal || pType == ChartBar3D || pType == ChartBar3DHorizontal || pType == ChartLine || pType == ChartLine3D || pType == ChartArea || pType == ChartArea3D {
+			if !hasGroupingPlot {
+				commonGrouping = cs.charts[i].grouping
+				hasGroupingPlot = true
+			} else if cs.charts[i].grouping != commonGrouping {
+				allSameGrouping = false
+			}
+		}
+	}
+	if hasGroupingPlot && (!isMultiPlot || allSameGrouping) {
+		out.Grouping = commonGrouping
+	}
 	hasBarProps := false
 	hasPieProps := false
 	var items []chartReadSeriesItem
@@ -1393,24 +1654,19 @@ func parsePublicChartXMLWithTheme(data []byte, theme *themeData) (*Chart, error)
 	for i := range cs.charts {
 		pl := &cs.charts[i]
 		pType := chartPlotKindToPublicType(pl)
-		if i == 0 && pl.hasVaryColors {
-			vc := pl.varyColors
-			out.VaryColors = &vc
-		}
-		if out.DataLabels == nil && pl.dLbls != nil {
-			out.DataLabels = chartDataLabelsToPublic(pl.dLbls)
+		if !isMultiPlot && out.DataLabels == nil && pl.dLbls != nil {
+			out.DataLabels = chartDataLabelsToPublic(pl.dLbls, theme)
 		}
 		if out.UpDownBars == nil && pl.upDownBars != nil {
 			out.UpDownBars = chartUpDownBarsToPublic(pl.upDownBars, theme)
 		}
-		if !hasGrouping && (pType == ChartBar || pType == ChartBarHorizontal || pType == ChartBar3D || pType == ChartLine || pType == ChartLine3D || pType == ChartArea || pType == ChartArea3D) {
-			out.Grouping = pl.grouping
-			hasGrouping = true
-		}
-		if !hasBarProps && (pType == ChartBar || pType == ChartBarHorizontal || pType == ChartBar3D) {
+		if !hasBarProps && (pType == ChartBar || pType == ChartBarHorizontal || pType == ChartBar3D || pType == ChartBar3DHorizontal) {
 			out.GapWidth = int(math.Round(pl.gapWidth))
 			if pl.hasOverlap {
 				out.Overlap = int(math.Round(pl.overlap))
+			}
+			if pl.shape3D != "" {
+				out.Bar3DShape = pl.shape3D
 			}
 			hasBarProps = true
 		}
@@ -1421,7 +1677,11 @@ func parsePublicChartXMLWithTheme(data []byte, theme *themeData) (*Chart, error)
 			}
 			if pType == ChartOfPie {
 				out.OfPieType = pl.ofPieType
+				out.SplitType = pl.splitType
 				out.SplitPos = pl.splitPos
+				if len(pl.custSplit) > 0 {
+					out.SecondPiePoints = append([]int(nil), pl.custSplit...)
+				}
 				out.SecondPieSize = int(math.Round(pl.secondPieSize))
 			}
 			hasPieProps = true
@@ -1440,6 +1700,7 @@ func parsePublicChartXMLWithTheme(data []byte, theme *themeData) (*Chart, error)
 				isSecondaryPlot = true
 			}
 		}
+		supportsGrouping := pType == ChartBar || pType == ChartBarHorizontal || pType == ChartBar3D || pType == ChartBar3DHorizontal || pType == ChartLine || pType == ChartLine3D || pType == ChartArea || pType == ChartArea3D
 		for si := range pl.series {
 			s := &pl.series[si]
 			ps := ChartSeries{
@@ -1452,8 +1713,21 @@ func parsePublicChartXMLWithTheme(data []byte, theme *themeData) (*Chart, error)
 				XFormula:        s.xFormula,
 				BubbleFormula:   s.bubbleFormula,
 			}
+			if isMultiPlot && supportsGrouping && pl.grouping != "" {
+				ps.Grouping = pl.grouping
+			}
+			if isMultiPlot && pl.hasVaryColors {
+				vc := pl.varyColors
+				ps.VaryColors = &vc
+			}
 			if len(s.cats) > 0 {
 				ps.Categories = append([]string(nil), s.cats...)
+			}
+			if len(s.catLevels) > 1 {
+				ps.CategoryLevels = make([][]string, len(s.catLevels))
+				for li, lv := range s.catLevels {
+					ps.CategoryLevels[li] = append([]string(nil), lv...)
+				}
 			}
 			if len(s.vals) > 0 {
 				ps.Values = append([]float64(nil), s.vals...)
@@ -1471,6 +1745,19 @@ func parsePublicChartXMLWithTheme(data []byte, theme *themeData) (*Chart, error)
 			}
 			if s.marker != nil {
 				ps.Marker = s.marker.symbol
+				if s.marker.size > 0 && s.marker.size != chartDefaultMarkerPt {
+					ps.MarkerSize = s.marker.size
+				}
+				if s.marker.hasSP {
+					ps.MarkerFill, ps.MarkerStroke = chartDMLSPToPublic(s.marker.spPr, theme)
+				}
+			}
+			if s.invertIfNegative {
+				ps.InvertIfNegative = true
+			}
+			if s.hasInvertFill {
+				f, _ := chartDMLSPToPublic(dmlShapeProps{Fill: s.invertFill}, theme)
+				ps.InvertFill = f
 			}
 			if s.hasExplosion {
 				ps.Explosion = int(math.Round(s.explosion))
@@ -1478,8 +1765,33 @@ func parsePublicChartXMLWithTheme(data []byte, theme *themeData) (*Chart, error)
 			if s.hasSP {
 				ps.Fill, ps.Stroke = chartDMLSPToPublic(s.spPr, theme)
 			}
-			if s.dLbls != nil {
-				ps.DataLabels = chartDataLabelsToPublic(s.dLbls)
+			if isMultiPlot && pl.dLbls != nil {
+				mergedDL := chartMergeInternalDataLabels(pl.dLbls, s.dLbls)
+				ps.DataLabels = chartDataLabelsToPublic(mergedDL, theme)
+				if s.dLbls != nil && s.dLbls.extRangeFormula != "" {
+					ps.DataLabelsRange = s.dLbls.extRangeFormula
+				} else if pl.dLbls.extRangeFormula != "" {
+					ps.DataLabelsRange = pl.dLbls.extRangeFormula
+				}
+				if s.dLbls != nil && len(s.dLbls.extRangeVals) > 0 {
+					ps.CustomDataLabels = append([]string(nil), s.dLbls.extRangeVals...)
+				} else if len(pl.dLbls.extRangeVals) > 0 {
+					ps.CustomDataLabels = append([]string(nil), pl.dLbls.extRangeVals...)
+				}
+			} else if s.dLbls != nil {
+				ps.DataLabels = chartDataLabelsToPublic(s.dLbls, theme)
+				if s.dLbls.extRangeFormula != "" {
+					ps.DataLabelsRange = s.dLbls.extRangeFormula
+				}
+				if len(s.dLbls.extRangeVals) > 0 {
+					ps.CustomDataLabels = append([]string(nil), s.dLbls.extRangeVals...)
+				}
+			}
+			if s.extLabelRangeFormula != "" {
+				ps.DataLabelsRange = s.extLabelRangeFormula
+			}
+			if len(s.extLabelRangeVals) > 0 {
+				ps.CustomDataLabels = append([]string(nil), s.extLabelRangeVals...)
 			}
 			if len(s.trendlines) > 0 {
 				ps.Trendlines = make([]ChartTrendline, 0, len(s.trendlines))
@@ -1489,8 +1801,7 @@ func parsePublicChartXMLWithTheme(data []byte, theme *themeData) (*Chart, error)
 					}
 				}
 				if len(ps.Trendlines) > 0 {
-					t0 := ps.Trendlines[0]
-					ps.Trendline = &t0
+					ps.Trendline = &ps.Trendlines[0]
 				}
 			}
 			if len(s.errBars) > 0 {
@@ -1501,16 +1812,19 @@ func parsePublicChartXMLWithTheme(data []byte, theme *themeData) (*Chart, error)
 					}
 				}
 				if len(ps.ErrorBarsList) > 0 {
-					e0 := ps.ErrorBarsList[0]
-					ps.ErrorBars = &e0
+					ps.ErrorBars = &ps.ErrorBarsList[0]
 				}
 			}
 			if len(s.dPts) > 0 {
 				ps.DataPoints = chartDataPointsToPublic(s.dPts, theme)
 			}
 			ord := s.order
-			if ord == 0 && seq > 0 && s.idx > 0 {
-				ord = s.idx
+			if !s.hasOrder {
+				if s.idx > 0 {
+					ord = s.idx
+				} else {
+					ord = seq
+				}
 			}
 			items = append(items, chartReadSeriesItem{order: ord, idx: seq, ser: ps})
 			seq++
@@ -1579,11 +1893,59 @@ func parsePublicChartExXML(data []byte, theme *themeData) (*Chart, error) {
 			dt = cx.data[cx.dataOrder[i]]
 		}
 		ps := ChartSeries{
-			Name:           s.name,
-			Type:           st,
-			BinCount:       s.binCount,
-			BinWidth:       s.binWidth,
-			QuartileMethod: s.quartileMethod,
+			Name:              s.name,
+			Type:              st,
+			BinCount:          s.binCount,
+			BinWidth:          s.binWidth,
+			BinByCategory:     s.binByCategory,
+			QuartileMethod:    s.quartileMethod,
+			ParentLabelLayout: s.parentLabelLayout,
+		}
+		if s.hasConnectorLines {
+			v := s.showConnectorLines
+			ps.ShowConnectorLines = &v
+		}
+		if s.hasConnectorSP {
+			_, ps.ConnectorStroke = chartDMLSPToPublic(s.connectorSP, theme)
+		}
+		if s.hasOverflowBin {
+			v := s.overflowBin
+			ps.OverflowBin = &v
+		}
+		if s.hasUnderflowBin {
+			v := s.underflowBin
+			ps.UnderflowBin = &v
+		}
+		if s.hasShowMeanLine {
+			v := s.showMeanLine
+			ps.ShowMeanLine = &v
+		}
+		if s.hasShowMeanMarker {
+			v := s.showMeanMarker
+			ps.ShowMeanMarker = &v
+		}
+		if s.hasShowInnerPoints {
+			v := s.showInnerPoints
+			ps.ShowInnerPoints = &v
+		}
+		if s.hasShowOutliers {
+			v := s.showOutliers
+			ps.ShowOutliers = &v
+		}
+		if len(s.dataPoints) > 0 {
+			keys := make([]int, 0, len(s.dataPoints))
+			for k := range s.dataPoints {
+				keys = append(keys, k)
+			}
+			sort.Ints(keys)
+			for _, k := range keys {
+				dp := s.dataPoints[k]
+				if dp == nil || !dp.hasSP {
+					continue
+				}
+				f, stDP := chartDMLSPToPublic(dp.spPr, theme)
+				ps.DataPoints = append(ps.DataPoints, ChartDataPoint{Index: dp.idx, Fill: f, Stroke: stDP})
+			}
 		}
 		if dt != nil {
 			ps.CategoryFormula = dt.catFormula
@@ -1630,7 +1992,7 @@ func parsePublicChartExXML(data []byte, theme *themeData) (*Chart, error) {
 // 返回: ChartType 归一化后的基础图表类型
 func chartNormalizePlotType(t ChartType) ChartType {
 	switch t {
-	case ChartBar, ChartBarHorizontal, ChartBar3D, ChartLine, ChartLine3D, ChartArea, ChartArea3D, ChartPie, ChartPie3D, ChartDoughnut, ChartOfPie, ChartScatter, ChartBubble, ChartRadar, ChartStock, ChartSurface, ChartSurface3D:
+	case ChartBar, ChartBarHorizontal, ChartBar3D, ChartBar3DHorizontal, ChartLine, ChartLine3D, ChartArea, ChartArea3D, ChartPie, ChartPie3D, ChartDoughnut, ChartOfPie, ChartScatter, ChartBubble, ChartRadar, ChartStock, ChartSurface, ChartSurface3D:
 		return t
 	default:
 		return ChartBar
@@ -1661,7 +2023,7 @@ func chartIsPieFamily(t ChartType) bool {
 // 入参: t 图表类型枚举
 // 返回: bool 是否为三维图表
 func chartIs3DType(t ChartType) bool {
-	return t == ChartBar3D || t == ChartLine3D || t == ChartArea3D || t == ChartPie3D || t == ChartSurface3D
+	return t == ChartBar3D || t == ChartBar3DHorizontal || t == ChartLine3D || t == ChartArea3D || t == ChartPie3D || t == ChartSurface3D
 }
 
 // chartNeedsSeriesAxis 判断图表类型是否需要第三条系列深度轴(serAx)
@@ -1711,16 +2073,16 @@ func chartGroupSeriesForWrite(c *Chart) ([]chartWritePlotGroup, bool) {
 	return groups, allPie
 }
 
-// chartDefaultSeriesCategories 从系列集合中提取首个非空分类标签与公式供次轴共享回退
+// chartDefaultSeriesCategories 从系列集合中提取首个非空分类标签、多级分类与公式供次轴共享回退
 // 入参: c 图表模型指针
-// 返回: []string 默认分类标签列表, string 默认分类单元格公式
-func chartDefaultSeriesCategories(c *Chart) ([]string, string) {
+// 返回: []string 默认分类标签列表, [][]string 默认多级分类列表, string 默认分类单元格公式
+func chartDefaultSeriesCategories(c *Chart) ([]string, [][]string, string) {
 	for _, s := range c.Series {
-		if len(s.Categories) > 0 || s.CategoryFormula != "" {
-			return s.Categories, s.CategoryFormula
+		if len(s.Categories) > 0 || len(s.CategoryLevels) > 0 || s.CategoryFormula != "" {
+			return s.Categories, s.CategoryLevels, s.CategoryFormula
 		}
 	}
-	return nil, ""
+	return nil, nil, ""
 }
 
 // chartAppendBoolTag 写出ECMA-376标准CT_Boolean自闭合标签
@@ -1922,7 +2284,7 @@ func chartAppendSPPrTagXML(buf []byte, tag string, fill *ScenePaint, stroke *Sce
 // 返回: bool 该位置枚举是否合法
 func chartDataLabelPosAllowed(plotType ChartType, pos string) bool {
 	switch plotType {
-	case ChartBar, ChartBarHorizontal, ChartBar3D:
+	case ChartBar, ChartBarHorizontal, ChartBar3D, ChartBar3DHorizontal:
 		return pos == "ctr" || pos == "inBase" || pos == "inEnd" || pos == "outEnd"
 	case ChartLine, ChartLine3D, ChartStock, ChartScatter, ChartBubble:
 		return pos == "b" || pos == "ctr" || pos == "l" || pos == "r" || pos == "t"
@@ -1933,14 +2295,30 @@ func chartDataLabelPosAllowed(plotType ChartType, pos string) bool {
 	}
 }
 
-// chartAppendDataLabelsXML 按ECMA-376严格子元素顺序写出<c:dLbls>数据标签节点
+// chartAppendDataLabelsXML 按ECMA-376严格子元素顺序写出<c:dLbls>数据标签节点（含数字格式、框体样式、气泡大小、引导线样式及外部范围扩展）
 // 入参: buf 目标XML字节缓冲, dl 数据标签配置指针, plotType 子图基础类型
 // 返回: []byte 追加完成后的XML字节缓冲
 func chartAppendDataLabelsXML(buf []byte, dl *ChartDataLabels, plotType ChartType) []byte {
-	if dl == nil {
+	return chartAppendDataLabelsExtXML(buf, dl, plotType, false)
+}
+
+// chartAppendDataLabelsExtXML 写出<c:dLbls>并在hasExtRange为true时追加c15:showDataLabelsRange扩展标记
+// 入参: buf 目标XML字节缓冲, dl 数据标签配置指针, plotType 子图基础类型, hasExtRange 是否启用外部单元格标签范围
+// 返回: []byte 追加完成后的XML字节缓冲
+func chartAppendDataLabelsExtXML(buf []byte, dl *ChartDataLabels, plotType ChartType, hasExtRange bool) []byte {
+	if dl == nil && !hasExtRange {
 		return buf
 	}
+	if dl == nil {
+		dl = &ChartDataLabels{}
+	}
 	buf = append(buf, `<c:dLbls>`...)
+	if dl.NumFmt != "" {
+		buf = append(buf, `<c:numFmt formatCode="`...)
+		buf = appendXMLEscaped(buf, dl.NumFmt)
+		buf = append(buf, `" sourceLinked="0"/>`...)
+	}
+	buf = chartAppendSPPrXML(buf, dl.Fill, dl.Stroke)
 	if dl.Position != "" && chartDataLabelPosAllowed(plotType, dl.Position) {
 		buf = append(buf, `<c:dLblPos val="`...)
 		buf = appendXMLEscaped(buf, dl.Position)
@@ -1951,19 +2329,27 @@ func chartAppendDataLabelsXML(buf []byte, dl *ChartDataLabels, plotType ChartTyp
 	buf = chartAppendBoolTag(buf, "c:showCatName", dl.ShowCategory)
 	buf = chartAppendBoolTag(buf, "c:showSerName", dl.ShowSeries)
 	buf = chartAppendBoolTag(buf, "c:showPercent", dl.ShowPercent)
-	buf = append(buf, `<c:showBubbleSize val="0"/>`...)
+	buf = chartAppendBoolTag(buf, "c:showBubbleSize", dl.ShowBubbleSize)
 	if dl.Separator != "" {
 		buf = append(buf, `<c:separator>`...)
 		buf = appendXMLEscaped(buf, dl.Separator)
 		buf = append(buf, `</c:separator>`...)
 	}
-	if dl.ShowLeaderLines || chartIsPieFamily(plotType) {
-		buf = chartAppendBoolTag(buf, "c:showLeaderLines", dl.ShowLeaderLines)
+	if dl.ShowLeaderLines || dl.LeaderLineStroke != nil || chartIsPieFamily(plotType) {
+		buf = chartAppendBoolTag(buf, "c:showLeaderLines", dl.ShowLeaderLines || dl.LeaderLineStroke != nil)
+	}
+	if dl.LeaderLineStroke != nil {
+		buf = append(buf, `<c:leaderLines>`...)
+		buf = chartAppendSPPrXML(buf, nil, dl.LeaderLineStroke)
+		buf = append(buf, `</c:leaderLines>`...)
+	}
+	if hasExtRange {
+		buf = append(buf, `<c:extLst><c:ext uri="{CE6537A1-D6FC-4f65-9D91-7224C49458BB}" xmlns:c15="http://schemas.microsoft.com/office/drawing/2012/chart"><c15:showDataLabelsRange val="1"/></c:ext></c:extLst>`...)
 	}
 	return append(buf, `</c:dLbls>`...)
 }
 
-// chartAppendTrendlineXML 按ECMA-376 CT_Trendline严格子元素顺序写出完整<c:trendline>节点
+// chartAppendTrendlineXML 按ECMA-376 CT_Trendline严格子元素顺序写出完整<c:trendline>节点（含强制截距intercept）
 // 入参: buf 目标XML字节缓冲, spec 趋势线配置指针
 // 返回: []byte 追加完成后的XML字节缓冲
 func chartAppendTrendlineXML(buf []byte, spec *ChartTrendline) []byte {
@@ -2011,6 +2397,11 @@ func chartAppendTrendlineXML(buf []byte, spec *ChartTrendline) []byte {
 	if spec.Backward != 0 && !math.IsNaN(spec.Backward) && !math.IsInf(spec.Backward, 0) {
 		buf = append(buf, `<c:backward val="`...)
 		buf = chartAppendFloat(buf, spec.Backward)
+		buf = append(buf, `"/>`...)
+	}
+	if spec.Intercept != nil && !math.IsNaN(*spec.Intercept) && !math.IsInf(*spec.Intercept, 0) {
+		buf = append(buf, `<c:intercept val="`...)
+		buf = chartAppendFloat(buf, *spec.Intercept)
 		buf = append(buf, `"/>`...)
 	}
 	if spec.DispRSqr {
@@ -2067,7 +2458,7 @@ func chartAppendErrorBarsXML(buf []byte, eb *ChartErrorBars) []byte {
 	return append(buf, `</c:errBars>`...)
 }
 
-// chartAppendDataPointsXML 按索引升序写出全部单点<c:dPt>覆写节点
+// chartAppendDataPointsXML 按索引升序写出全部单点<c:dPt>覆写节点（含负值反转填充与自定义标记）
 // 入参: buf 目标XML字节缓冲, dpts 单点覆写配置切片, plotType 子图基础类型
 // 返回: []byte 追加完成后的XML字节缓冲
 func chartAppendDataPointsXML(buf []byte, dpts []ChartDataPoint, plotType ChartType) []byte {
@@ -2083,8 +2474,11 @@ func chartAppendDataPointsXML(buf []byte, dpts []ChartDataPoint, plotType ChartT
 		buf = append(buf, `<c:dPt><c:idx val="`...)
 		buf = strconv.AppendInt(buf, int64(dp.Index), 10)
 		buf = append(buf, `"/>`...)
-		if dp.Marker != "" && (plotType == ChartLine || plotType == ChartLine3D || plotType == ChartStock || plotType == ChartScatter || plotType == ChartRadar) {
-			buf = chartAppendMarkerXML(buf, dp.Marker)
+		if dp.InvertIfNegative {
+			buf = append(buf, `<c:invertIfNegative val="1"/>`...)
+		}
+		if (dp.Marker != "" || dp.MarkerSize > 0 || dp.MarkerFill != nil || dp.MarkerStroke != nil) && (plotType == ChartLine || plotType == ChartLine3D || plotType == ChartStock || plotType == ChartScatter || plotType == ChartRadar) {
+			buf = chartAppendMarkerFullXML(buf, dp.Marker, dp.MarkerSize, dp.MarkerFill, dp.MarkerStroke)
 		}
 		if dp.Explosion > 0 && chartIsPieFamily(plotType) {
 			buf = append(buf, `<c:explosion val="`...)
@@ -2092,18 +2486,26 @@ func chartAppendDataPointsXML(buf []byte, dpts []ChartDataPoint, plotType ChartT
 			buf = append(buf, `"/>`...)
 		}
 		buf = chartAppendSPPrXML(buf, dp.Fill, dp.Stroke)
+		if dp.InvertFill != nil {
+			buf = append(buf, `<c:extLst><c:ext uri="{6F2FD392-5A00-4E33-BA5B-928B9A62715A}" xmlns:c14="http://schemas.microsoft.com/office/drawing/2007/8/2/chart"><c14:invertSolidFillFmt>`...)
+			buf = chartAppendSPPrTagXML(buf, "c14:spPr", dp.InvertFill, nil)
+			buf = append(buf, `</c14:invertSolidFillFmt></c:ext></c:extLst>`...)
+		}
 		buf = append(buf, `</c:dPt>`...)
 	}
 	return buf
 }
 
-// chartAppendMarkerXML 写出折线图、散点图或雷达图数据点<c:marker>标记符号节点
-// 入参: buf 目标XML字节缓冲, symbol 标记符号名称
+// chartAppendMarkerFullXML 写出含符号、尺寸与填充描边样式的完整<c:marker>节点
+// 入参: buf 目标XML字节缓冲, symbol 标记符号名称, size 标记尺寸(pt), fill 标记填充画刷, stroke 标记描边样式
 // 返回: []byte 追加完成后的XML字节缓冲
-func chartAppendMarkerXML(buf []byte, symbol string) []byte {
+func chartAppendMarkerFullXML(buf []byte, symbol string, size float64, fill *ScenePaint, stroke *SceneStroke) []byte {
 	sym := strings.TrimSpace(symbol)
-	if sym == "" {
+	if sym == "" && size <= 0 && fill == nil && stroke == nil {
 		return buf
+	}
+	if sym == "" {
+		sym = "auto"
 	}
 	switch sym {
 	case "auto", "circle", "dash", "diamond", "dot", "none", "plus", "square", "star", "triangle", "x":
@@ -2114,9 +2516,65 @@ func chartAppendMarkerXML(buf []byte, symbol string) []byte {
 	buf = append(buf, sym...)
 	buf = append(buf, `"/>`...)
 	if sym != "none" {
-		buf = append(buf, `<c:size val="5"/>`...)
+		sz := int(math.Round(size))
+		if sz < 2 {
+			sz = 5
+		}
+		if sz > 72 {
+			sz = 72
+		}
+		buf = append(buf, `<c:size val="`...)
+		buf = strconv.AppendInt(buf, int64(sz), 10)
+		buf = append(buf, `"/>`...)
+		buf = chartAppendSPPrXML(buf, fill, stroke)
 	}
 	return append(buf, `</c:marker>`...)
+}
+
+// chartAppendCategoryWithLevelsXML 写出<c:cat>单级或多级分类节点（存在多级CategoryLevels时输出multiLvlStrRef）
+// 入参: buf 目标XML字节缓冲, formula 分类单元格公式, cats 单级分类标签切片, catLevels 多级分类标签切片
+// 返回: []byte 追加完成后的XML字节缓冲
+func chartAppendCategoryWithLevelsXML(buf []byte, formula string, cats []string, catLevels [][]string) []byte {
+	if len(catLevels) > 1 {
+		maxLen := 0
+		for _, lv := range catLevels {
+			if len(lv) > maxLen {
+				maxLen = len(lv)
+			}
+		}
+		if maxLen > 0 {
+			buf = append(buf, `<c:cat><c:multiLvlStrRef>`...)
+			if formula != "" {
+				buf = append(buf, `<c:f>`...)
+				buf = appendXMLEscaped(buf, formula)
+				buf = append(buf, `</c:f>`...)
+			} else {
+				buf = append(buf, `<c:f/>`...)
+			}
+			buf = append(buf, `<c:multiLvlStrCache><c:ptCount val="`...)
+			buf = strconv.AppendInt(buf, int64(maxLen), 10)
+			buf = append(buf, `"/>`...)
+			for _, lv := range catLevels {
+				buf = append(buf, `<c:lvl>`...)
+				for idx, txt := range lv {
+					if txt == "" {
+						continue
+					}
+					buf = append(buf, `<c:pt idx="`...)
+					buf = strconv.AppendInt(buf, int64(idx), 10)
+					buf = append(buf, `"><c:v>`...)
+					buf = appendXMLEscaped(buf, txt)
+					buf = append(buf, `</c:v></c:pt>`...)
+				}
+				buf = append(buf, `</c:lvl>`...)
+			}
+			return append(buf, `</c:multiLvlStrCache></c:multiLvlStrRef></c:cat>`...)
+		}
+	}
+	if len(cats) == 0 && len(catLevels) == 1 && len(catLevels[0]) > 0 {
+		cats = catLevels[0]
+	}
+	return chartAppendCategoryXML(buf, formula, cats)
 }
 
 // chartAppendCategoryXML 写出<c:cat>分类标签节点并同时支持单元格公式引用与离线字符串缓存
@@ -2226,10 +2684,10 @@ func chartAppendNumericXML(buf []byte, tag, formula string, vals []float64, numF
 // 返回: string 规范化后的分组枚举值
 func chartNormalizeGrouping(plotType ChartType, grouping string) string {
 	g := strings.TrimSpace(grouping)
-	if plotType == ChartBar || plotType == ChartBarHorizontal || plotType == ChartBar3D {
+	if plotType == ChartBar || plotType == ChartBarHorizontal || plotType == ChartBar3D || plotType == ChartBar3DHorizontal {
 		switch g {
 		case "clustered", "stacked", "percentStacked", "standard":
-			if plotType != ChartBar3D && g == "standard" {
+			if plotType != ChartBar3D && plotType != ChartBar3DHorizontal && g == "standard" {
 				return "clustered"
 			}
 			return g
@@ -2305,12 +2763,28 @@ func chartResolveRadarStyle(items []chartWriteSeriesItem) string {
 }
 
 // chartAppendPlotGroupXML 按各图表类型严格Schema顺序写出单个子图容器及其系列、数据标签与绑定坐标轴ID
-// 入参: buf 目标XML字节缓冲, c 图表模型指针, grp 归并后的子图组, catAxID 绑定的分类轴ID, valAxID 绑定的数值轴ID, defCats 回退分类标签列表, defCatFormula 回退分类单元格公式, valNumFmt 数值轴数字格式代码
+// 入参: buf 目标XML字节缓冲, c 图表模型指针, grp 归并后的子图组, catAxID 绑定的分类轴ID, valAxID 绑定的数值轴ID, defCats 回退分类标签列表, defCatLevels 回退多级分类列表, defCatFormula 回退分类单元格公式, valNumFmt 数值轴数字格式代码
 // 返回: []byte 追加完成后的XML字节缓冲
-func chartAppendPlotGroupXML(buf []byte, c *Chart, grp chartWritePlotGroup, catAxID, valAxID int64, defCats []string, defCatFormula, valNumFmt string) []byte {
+func chartAppendPlotGroupXML(buf []byte, c *Chart, grp chartWritePlotGroup, catAxID, valAxID int64, defCats []string, defCatLevels [][]string, defCatFormula, valNumFmt string) []byte {
 	varyColors := chartIsPieFamily(grp.chartType)
-	if c.VaryColors != nil {
+	hasSeriesVary := false
+	for _, it := range grp.series {
+		if it.ser.VaryColors != nil {
+			varyColors = *it.ser.VaryColors
+			hasSeriesVary = true
+			break
+		}
+	}
+	if !hasSeriesVary && c.VaryColors != nil {
 		varyColors = *c.VaryColors
+	}
+	resolveGrouping := func() string {
+		for _, it := range grp.series {
+			if g := strings.TrimSpace(it.ser.Grouping); g != "" {
+				return chartNormalizeGrouping(grp.chartType, g)
+			}
+		}
+		return chartNormalizeGrouping(grp.chartType, c.Grouping)
 	}
 	appendAxIDs := func(b []byte) []byte {
 		b = append(b, `<c:axId val="`...)
@@ -2328,24 +2802,27 @@ func chartAppendPlotGroupXML(buf []byte, c *Chart, grp chartWritePlotGroup, catA
 	appendSeries := func(b []byte) []byte {
 		for idxInGrp, it := range grp.series {
 			var fallbackCats []string
+			var fallbackCatLevels [][]string
 			fallbackFormula := ""
 			if grp.secondary && idxInGrp == 0 {
 				fallbackCats = defCats
+				fallbackCatLevels = defCatLevels
 				fallbackFormula = defCatFormula
 			}
-			b = chartAppendSeriesXML(b, grp.chartType, it, fallbackCats, fallbackFormula, valNumFmt)
+			b = chartAppendSeriesXML(b, grp.chartType, it, fallbackCats, fallbackCatLevels, fallbackFormula, valNumFmt)
 		}
 		return b
 	}
 	switch grp.chartType {
-	case ChartBar, ChartBarHorizontal, ChartBar3D:
+	case ChartBar, ChartBarHorizontal, ChartBar3D, ChartBar3DHorizontal:
 		barDir := "col"
-		if grp.chartType == ChartBarHorizontal {
+		if grp.chartType == ChartBarHorizontal || grp.chartType == ChartBar3DHorizontal {
 			barDir = "bar"
 		}
-		grouping := chartNormalizeGrouping(grp.chartType, c.Grouping)
+		grouping := resolveGrouping()
+		is3DBar := grp.chartType == ChartBar3D || grp.chartType == ChartBar3DHorizontal
 		tag := "c:barChart"
-		if grp.chartType == ChartBar3D {
+		if is3DBar {
 			tag = "c:bar3DChart"
 		}
 		buf = append(buf, '<')
@@ -2368,7 +2845,7 @@ func chartAppendPlotGroupXML(buf []byte, c *Chart, grp chartWritePlotGroup, catA
 		buf = append(buf, `<c:gapWidth val="`...)
 		buf = strconv.AppendInt(buf, int64(gap), 10)
 		buf = append(buf, `"/>`...)
-		if grp.chartType != ChartBar3D {
+		if !is3DBar {
 			overlap := c.Overlap
 			writeOverlap := overlap != 0
 			if !writeOverlap && (grouping == "stacked" || grouping == "percentStacked") {
@@ -2386,13 +2863,17 @@ func chartAppendPlotGroupXML(buf []byte, c *Chart, grp chartWritePlotGroup, catA
 				buf = strconv.AppendInt(buf, int64(overlap), 10)
 				buf = append(buf, `"/>`...)
 			}
+		} else if sh := strings.TrimSpace(c.Bar3DShape); sh == "box" || sh == "cylinder" || sh == "cone" || sh == "coneToMax" || sh == "pyramid" || sh == "pyramidToMax" {
+			buf = append(buf, `<c:shape val="`...)
+			buf = append(buf, sh...)
+			buf = append(buf, `"/>`...)
 		}
 		buf = appendAxIDs(buf)
 		buf = append(buf, "</"...)
 		buf = append(buf, tag...)
 		return append(buf, '>')
 	case ChartLine:
-		grouping := chartNormalizeGrouping(grp.chartType, c.Grouping)
+		grouping := resolveGrouping()
 		buf = append(buf, `<c:lineChart><c:grouping val="`...)
 		buf = append(buf, grouping...)
 		buf = append(buf, `"/>`...)
@@ -2406,7 +2887,7 @@ func chartAppendPlotGroupXML(buf []byte, c *Chart, grp chartWritePlotGroup, catA
 		buf = appendAxIDs(buf)
 		return append(buf, `</c:lineChart>`...)
 	case ChartLine3D:
-		grouping := chartNormalizeGrouping(grp.chartType, c.Grouping)
+		grouping := resolveGrouping()
 		buf = append(buf, `<c:line3DChart><c:grouping val="`...)
 		buf = append(buf, grouping...)
 		buf = append(buf, `"/>`...)
@@ -2428,7 +2909,7 @@ func chartAppendPlotGroupXML(buf []byte, c *Chart, grp chartWritePlotGroup, catA
 		buf = appendAxIDs(buf)
 		return append(buf, `</c:stockChart>`...)
 	case ChartArea, ChartArea3D:
-		grouping := chartNormalizeGrouping(grp.chartType, c.Grouping)
+		grouping := resolveGrouping()
 		tag := "c:areaChart"
 		if grp.chartType == ChartArea3D {
 			tag = "c:area3DChart"
@@ -2468,8 +2949,18 @@ func chartAppendPlotGroupXML(buf []byte, c *Chart, grp chartWritePlotGroup, catA
 		if ofType != "bar" {
 			ofType = "pie"
 		}
+		splitType := strings.TrimSpace(c.SplitType)
+		switch splitType {
+		case "auto", "pos", "val", "percent", "cust":
+		default:
+			if len(c.SecondPiePoints) > 0 {
+				splitType = "cust"
+			} else {
+				splitType = "pos"
+			}
+		}
 		splitPos := c.SplitPos
-		if splitPos <= 0 {
+		if splitPos <= 0 && splitType == "pos" {
 			splitPos = 2
 		}
 		secSize := c.SecondPieSize
@@ -2482,9 +2973,34 @@ func chartAppendPlotGroupXML(buf []byte, c *Chart, grp chartWritePlotGroup, catA
 		buf = chartAppendBoolTag(buf, "c:varyColors", varyColors)
 		buf = appendSeries(buf)
 		buf = chartAppendDataLabelsXML(buf, c.DataLabels, grp.chartType)
-		buf = append(buf, `<c:splitType val="pos"/><c:splitPos val="`...)
-		buf = chartAppendFloat(buf, splitPos)
-		buf = append(buf, `"/><c:secondPieSize val="`...)
+		buf = append(buf, `<c:splitType val="`...)
+		buf = append(buf, splitType...)
+		buf = append(buf, `"/>`...)
+		if splitType == "cust" && len(c.SecondPiePoints) > 0 {
+			buf = append(buf, `<c:custSplit>`...)
+			for _, pt := range c.SecondPiePoints {
+				if pt >= 0 {
+					buf = append(buf, `<c:secondPiePt val="`...)
+					buf = strconv.AppendInt(buf, int64(pt), 10)
+					buf = append(buf, `"/>`...)
+				}
+			}
+			buf = append(buf, `</c:custSplit>`...)
+		} else if splitType != "auto" {
+			buf = append(buf, `<c:splitPos val="`...)
+			buf = chartAppendFloat(buf, splitPos)
+			buf = append(buf, `"/>`...)
+		}
+		if c.FirstSliceAngle != 0 {
+			ang := c.FirstSliceAngle % 360
+			if ang < 0 {
+				ang += 360
+			}
+			buf = append(buf, `<c:firstSliceAng val="`...)
+			buf = strconv.AppendInt(buf, int64(ang), 10)
+			buf = append(buf, `"/>`...)
+		}
+		buf = append(buf, `<c:secondPieSize val="`...)
 		buf = strconv.AppendInt(buf, int64(secSize), 10)
 		return append(buf, `"/><c:serLines/></c:ofPieChart>`...)
 	case ChartDoughnut:
@@ -2561,9 +3077,9 @@ func chartAppendPlotGroupXML(buf []byte, c *Chart, grp chartWritePlotGroup, catA
 }
 
 // chartAppendSeriesXML 严格按对应CT_*Ser的Schema顺序写出单个<c:ser>系列节点
-// 入参: buf 目标XML字节缓冲, plotType 子图基础类型, item 带索引的系列条目, fallbackCats 回退分类标签列表, fallbackCatFormula 回退分类单元格公式, valNumFmt 数值数字格式代码
+// 入参: buf 目标XML字节缓冲, plotType 子图基础类型, item 带索引的系列条目, fallbackCats 回退分类标签列表, fallbackCatLevels 回退多级分类列表, fallbackCatFormula 回退分类单元格公式, valNumFmt 数值数字格式代码
 // 返回: []byte 追加完成后的XML字节缓冲
-func chartAppendSeriesXML(buf []byte, plotType ChartType, item chartWriteSeriesItem, fallbackCats []string, fallbackCatFormula, valNumFmt string) []byte {
+func chartAppendSeriesXML(buf []byte, plotType ChartType, item chartWriteSeriesItem, fallbackCats []string, fallbackCatLevels [][]string, fallbackCatFormula, valNumFmt string) []byte {
 	s := item.ser
 	buf = append(buf, `<c:ser><c:idx val="`...)
 	buf = strconv.AppendInt(buf, int64(item.idx), 10)
@@ -2587,38 +3103,78 @@ func chartAppendSeriesXML(buf []byte, plotType ChartType, item chartWriteSeriesI
 	}
 	buf = chartAppendSPPrXML(buf, s.Fill, s.Stroke)
 	cats := s.Categories
+	catLevels := s.CategoryLevels
 	catFormula := s.CategoryFormula
-	if len(cats) == 0 && catFormula == "" && len(fallbackCats) > 0 {
+	if len(cats) == 0 && len(catLevels) == 0 && catFormula == "" && (len(fallbackCats) > 0 || len(fallbackCatLevels) > 0) {
 		cats = fallbackCats
+		catLevels = fallbackCatLevels
 		catFormula = fallbackCatFormula
 	}
+	hasExtLabels := s.DataLabelsRange != "" || len(s.CustomDataLabels) > 0
+	appendSerExtLst := func(b []byte) []byte {
+		if s.InvertFill == nil && !hasExtLabels {
+			return b
+		}
+		b = append(b, `<c:extLst>`...)
+		if s.InvertFill != nil {
+			b = append(b, `<c:ext uri="{6F2FD392-5A00-4E33-BA5B-928B9A62715A}" xmlns:c14="http://schemas.microsoft.com/office/drawing/2007/8/2/chart"><c14:invertSolidFillFmt>`...)
+			b = chartAppendSPPrTagXML(b, "c14:spPr", s.InvertFill, nil)
+			b = append(b, `</c14:invertSolidFillFmt></c:ext>`...)
+		}
+		if hasExtLabels {
+			b = append(b, `<c:ext uri="{02D57815-91ED-43cb-92C2-25804820EDAC}" xmlns:c15="http://schemas.microsoft.com/office/drawing/2012/chart"><c15:datalabelsRange>`...)
+			if s.DataLabelsRange != "" {
+				b = append(b, `<c15:f>`...)
+				b = appendXMLEscaped(b, s.DataLabelsRange)
+				b = append(b, `</c15:f>`...)
+			}
+			if len(s.CustomDataLabels) > 0 {
+				b = append(b, `<c15:dlblRangeCache><c:ptCount val="`...)
+				b = strconv.AppendInt(b, int64(len(s.CustomDataLabels)), 10)
+				b = append(b, `"/>`...)
+				for idx, txt := range s.CustomDataLabels {
+					b = append(b, `<c:pt idx="`...)
+					b = strconv.AppendInt(b, int64(idx), 10)
+					b = append(b, `"><c:v>`...)
+					b = appendXMLEscaped(b, txt)
+					b = append(b, `</c:v></c:pt>`...)
+				}
+				b = append(b, `</c15:dlblRangeCache>`...)
+			}
+			b = append(b, `</c15:datalabelsRange></c:ext>`...)
+		}
+		return append(b, `</c:extLst>`...)
+	}
 	switch plotType {
-	case ChartBar, ChartBarHorizontal, ChartBar3D:
-		buf = append(buf, `<c:invertIfNegative val="0"/>`...)
+	case ChartBar, ChartBarHorizontal, ChartBar3D, ChartBar3DHorizontal:
+		buf = chartAppendBoolTag(buf, "c:invertIfNegative", s.InvertIfNegative || s.InvertFill != nil)
 		buf = chartAppendDataPointsXML(buf, s.DataPoints, plotType)
-		buf = chartAppendDataLabelsXML(buf, s.DataLabels, plotType)
+		buf = chartAppendDataLabelsExtXML(buf, s.DataLabels, plotType, hasExtLabels)
 		buf = chartAppendSeriesTrendlinesXML(buf, s)
 		buf = chartAppendSeriesErrorBarsXML(buf, s)
-		buf = chartAppendCategoryXML(buf, catFormula, cats)
+		buf = chartAppendCategoryWithLevelsXML(buf, catFormula, cats, catLevels)
 		buf = chartAppendNumericXML(buf, "c:val", s.ValueFormula, s.Values, valNumFmt)
+		buf = appendSerExtLst(buf)
 	case ChartLine, ChartLine3D, ChartStock:
-		buf = chartAppendMarkerXML(buf, s.Marker)
+		buf = chartAppendMarkerFullXML(buf, s.Marker, s.MarkerSize, s.MarkerFill, s.MarkerStroke)
 		buf = chartAppendDataPointsXML(buf, s.DataPoints, plotType)
-		buf = chartAppendDataLabelsXML(buf, s.DataLabels, plotType)
+		buf = chartAppendDataLabelsExtXML(buf, s.DataLabels, plotType, hasExtLabels)
 		buf = chartAppendSeriesTrendlinesXML(buf, s)
 		buf = chartAppendSeriesErrorBarsXML(buf, s)
-		buf = chartAppendCategoryXML(buf, catFormula, cats)
+		buf = chartAppendCategoryWithLevelsXML(buf, catFormula, cats, catLevels)
 		buf = chartAppendNumericXML(buf, "c:val", s.ValueFormula, s.Values, valNumFmt)
 		if plotType != ChartStock {
 			buf = chartAppendBoolTag(buf, "c:smooth", s.Smooth)
 		}
+		buf = appendSerExtLst(buf)
 	case ChartArea, ChartArea3D:
 		buf = chartAppendDataPointsXML(buf, s.DataPoints, plotType)
-		buf = chartAppendDataLabelsXML(buf, s.DataLabels, plotType)
+		buf = chartAppendDataLabelsExtXML(buf, s.DataLabels, plotType, hasExtLabels)
 		buf = chartAppendSeriesTrendlinesXML(buf, s)
 		buf = chartAppendSeriesErrorBarsXML(buf, s)
-		buf = chartAppendCategoryXML(buf, catFormula, cats)
+		buf = chartAppendCategoryWithLevelsXML(buf, catFormula, cats, catLevels)
 		buf = chartAppendNumericXML(buf, "c:val", s.ValueFormula, s.Values, valNumFmt)
+		buf = appendSerExtLst(buf)
 	case ChartPie, ChartPie3D, ChartDoughnut, ChartOfPie:
 		if s.Explosion > 0 {
 			buf = append(buf, `<c:explosion val="`...)
@@ -2626,16 +3182,17 @@ func chartAppendSeriesXML(buf []byte, plotType ChartType, item chartWriteSeriesI
 			buf = append(buf, `"/>`...)
 		}
 		buf = chartAppendDataPointsXML(buf, s.DataPoints, plotType)
-		buf = chartAppendDataLabelsXML(buf, s.DataLabels, plotType)
-		buf = chartAppendCategoryXML(buf, catFormula, cats)
+		buf = chartAppendDataLabelsExtXML(buf, s.DataLabels, plotType, hasExtLabels)
+		buf = chartAppendCategoryWithLevelsXML(buf, catFormula, cats, catLevels)
 		buf = chartAppendNumericXML(buf, "c:val", s.ValueFormula, s.Values, valNumFmt)
+		buf = appendSerExtLst(buf)
 	case ChartSurface, ChartSurface3D:
-		buf = chartAppendCategoryXML(buf, catFormula, cats)
+		buf = chartAppendCategoryWithLevelsXML(buf, catFormula, cats, catLevels)
 		buf = chartAppendNumericXML(buf, "c:val", s.ValueFormula, s.Values, valNumFmt)
 	case ChartScatter:
-		buf = chartAppendMarkerXML(buf, s.Marker)
+		buf = chartAppendMarkerFullXML(buf, s.Marker, s.MarkerSize, s.MarkerFill, s.MarkerStroke)
 		buf = chartAppendDataPointsXML(buf, s.DataPoints, plotType)
-		buf = chartAppendDataLabelsXML(buf, s.DataLabels, plotType)
+		buf = chartAppendDataLabelsExtXML(buf, s.DataLabels, plotType, hasExtLabels)
 		buf = chartAppendSeriesTrendlinesXML(buf, s)
 		buf = chartAppendSeriesErrorBarsXML(buf, s)
 		xVals := s.XValues
@@ -2648,10 +3205,11 @@ func chartAppendSeriesXML(buf []byte, plotType ChartType, item chartWriteSeriesI
 		buf = chartAppendNumericXML(buf, "c:xVal", s.XFormula, xVals, "General")
 		buf = chartAppendNumericXML(buf, "c:yVal", s.ValueFormula, s.Values, valNumFmt)
 		buf = chartAppendBoolTag(buf, "c:smooth", s.Smooth)
+		buf = appendSerExtLst(buf)
 	case ChartBubble:
-		buf = append(buf, `<c:invertIfNegative val="0"/>`...)
+		buf = chartAppendBoolTag(buf, "c:invertIfNegative", s.InvertIfNegative || s.InvertFill != nil)
 		buf = chartAppendDataPointsXML(buf, s.DataPoints, plotType)
-		buf = chartAppendDataLabelsXML(buf, s.DataLabels, plotType)
+		buf = chartAppendDataLabelsExtXML(buf, s.DataLabels, plotType, hasExtLabels)
 		buf = chartAppendSeriesTrendlinesXML(buf, s)
 		buf = chartAppendSeriesErrorBarsXML(buf, s)
 		xVals := s.XValues
@@ -2672,12 +3230,14 @@ func chartAppendSeriesXML(buf []byte, plotType ChartType, item chartWriteSeriesI
 		buf = chartAppendNumericXML(buf, "c:yVal", s.ValueFormula, s.Values, valNumFmt)
 		buf = chartAppendNumericXML(buf, "c:bubbleSize", s.BubbleFormula, bSizes, "General")
 		buf = append(buf, `<c:bubble3D val="0"/>`...)
+		buf = appendSerExtLst(buf)
 	case ChartRadar:
-		buf = chartAppendMarkerXML(buf, s.Marker)
+		buf = chartAppendMarkerFullXML(buf, s.Marker, s.MarkerSize, s.MarkerFill, s.MarkerStroke)
 		buf = chartAppendDataPointsXML(buf, s.DataPoints, plotType)
-		buf = chartAppendDataLabelsXML(buf, s.DataLabels, plotType)
-		buf = chartAppendCategoryXML(buf, catFormula, cats)
+		buf = chartAppendDataLabelsExtXML(buf, s.DataLabels, plotType, hasExtLabels)
+		buf = chartAppendCategoryWithLevelsXML(buf, catFormula, cats, catLevels)
 		buf = chartAppendNumericXML(buf, "c:val", s.ValueFormula, s.Values, valNumFmt)
+		buf = appendSerExtLst(buf)
 	}
 	return append(buf, `</c:ser>`...)
 }
@@ -2735,23 +3295,45 @@ func chartAppendAxisXML(buf []byte, kind string, id, crossAx int64, pos string, 
 		buf = appendXMLEscaped(buf, ax.NumFmt)
 		buf = append(buf, `" sourceLinked="0"/>`...)
 	}
-	buf = append(buf, `<c:majorTickMark val="out"/><c:minorTickMark val="none"/>`...)
-	if hidden {
-		buf = append(buf, `<c:tickLblPos val="none"/>`...)
-	} else {
-		buf = append(buf, `<c:tickLblPos val="nextTo"/>`...)
+	majorTM := strings.TrimSpace(ax.MajorTickMark)
+	if majorTM != "in" && majorTM != "out" && majorTM != "cross" && majorTM != "none" {
+		majorTM = "out"
 	}
+	minorTM := strings.TrimSpace(ax.MinorTickMark)
+	if minorTM != "in" && minorTM != "out" && minorTM != "cross" && minorTM != "none" {
+		minorTM = "none"
+	}
+	buf = append(buf, `<c:majorTickMark val="`...)
+	buf = append(buf, majorTM...)
+	buf = append(buf, `"/><c:minorTickMark val="`...)
+	buf = append(buf, minorTM...)
+	buf = append(buf, `"/>`...)
+	tickLbl := strings.TrimSpace(ax.TickLabelPos)
+	if hidden {
+		tickLbl = "none"
+	} else if tickLbl != "nextTo" && tickLbl != "low" && tickLbl != "high" && tickLbl != "none" {
+		tickLbl = "nextTo"
+	}
+	buf = append(buf, `<c:tickLblPos val="`...)
+	buf = append(buf, tickLbl...)
+	buf = append(buf, `"/>`...)
 	buf = append(buf, `<c:crossAx val="`...)
 	buf = strconv.AppendInt(buf, crossAx, 10)
 	buf = append(buf, `"/>`...)
-	crosses := strings.TrimSpace(ax.Crosses)
-	if crosses != "autoZero" && crosses != "min" && crosses != "max" {
-		crosses = defaultCrosses
-	}
-	if crosses != "" {
-		buf = append(buf, `<c:crosses val="`...)
-		buf = append(buf, crosses...)
+	if ax.CrossesAt != nil && !math.IsNaN(*ax.CrossesAt) && !math.IsInf(*ax.CrossesAt, 0) {
+		buf = append(buf, `<c:crossesAt val="`...)
+		buf = chartAppendFloat(buf, *ax.CrossesAt)
 		buf = append(buf, `"/>`...)
+	} else {
+		crosses := strings.TrimSpace(ax.Crosses)
+		if crosses != "autoZero" && crosses != "min" && crosses != "max" {
+			crosses = defaultCrosses
+		}
+		if crosses != "" {
+			buf = append(buf, `<c:crosses val="`...)
+			buf = append(buf, crosses...)
+			buf = append(buf, `"/>`...)
+		}
 	}
 	if kind == "catAx" {
 		buf = append(buf, `<c:auto val="1"/><c:lblAlgn val="ctr"/><c:lblOffset val="100"/><c:noMultiLvlLbl val="0"/>`...)
@@ -2776,6 +3358,24 @@ func chartAppendAxisXML(buf []byte, kind string, id, crossAx int64, pos string, 
 			buf = append(buf, `<c:majorUnit val="`...)
 			buf = chartAppendFloat(buf, *ax.MajorUnit)
 			buf = append(buf, `"/>`...)
+		}
+		du := strings.TrimSpace(ax.DisplayUnits)
+		hasCustUnit := ax.CustomDisplayUnit > 0 && !math.IsNaN(ax.CustomDisplayUnit) && !math.IsInf(ax.CustomDisplayUnit, 0)
+		if du != "" || hasCustUnit {
+			buf = append(buf, `<c:dispUnits>`...)
+			if hasCustUnit {
+				buf = append(buf, `<c:custUnit val="`...)
+				buf = chartAppendFloat(buf, ax.CustomDisplayUnit)
+				buf = append(buf, `"/>`...)
+			} else {
+				buf = append(buf, `<c:builtInUnit val="`...)
+				buf = appendXMLEscaped(buf, du)
+				buf = append(buf, `"/>`...)
+			}
+			if ax.ShowDisplayUnitsLabel == nil || *ax.ShowDisplayUnitsLabel {
+				buf = append(buf, `<c:dispUnitsLbl/>`...)
+			}
+			buf = append(buf, `</c:dispUnits>`...)
 		}
 	}
 	buf = append(buf, `</c:`...)
@@ -2810,6 +3410,9 @@ func chartPlotKindToPublicType(pl *chartPlot) ChartType {
 		}
 		return ChartBar
 	case "bar3DChart":
+		if pl.barDir == "bar" {
+			return ChartBar3DHorizontal
+		}
 		return ChartBar3D
 	case "lineChart":
 		return ChartLine
@@ -2860,8 +3463,21 @@ func chartAxisToPublic(ax *chartAxis) ChartAxis {
 		ShowMajorGridlines: &grid,
 		ShowMinorGridlines: ax.hasMinorGrid,
 		Crosses:            ax.crosses,
+		MajorTickMark:      ax.majorTickMark,
+		MinorTickMark:      ax.minorTickMark,
+		TickLabelPos:       ax.tickLblPos,
+		DisplayUnits:       ax.dispUnit,
+		CustomDisplayUnit:  ax.custDispUnit,
 		IsDateAxis:         ax.kind == "dateAx",
 		BaseTimeUnit:       ax.baseTimeUnit,
+	}
+	if ax.hasCrossesAt {
+		v := ax.crossesAt
+		out.CrossesAt = &v
+	}
+	if ax.hasShowDispUnitLbl {
+		v := ax.showDispUnitLbl
+		out.ShowDisplayUnitsLabel = &v
 	}
 	if ax.title != nil {
 		out.Title = ax.title.text
@@ -2977,6 +3593,10 @@ func chartTrendlineToPublic(tr *chartTrendline, theme *themeData) *ChartTrendlin
 		DispEq:   tr.dispEq,
 		DispRSqr: tr.dispRSqr,
 	}
+	if tr.hasIntercept {
+		v := tr.intercept
+		out.Intercept = &v
+	}
 	if tr.hasSP {
 		_, out.Stroke = chartDMLSPToPublic(tr.spPr, theme)
 	}
@@ -3033,8 +3653,21 @@ func chartDataPointsToPublic(dpts map[int]*chartDataPoint, theme *themeData) []C
 		if dp.hasExplosion {
 			item.Explosion = int(math.Round(dp.explosion))
 		}
+		if dp.invertIfNegative {
+			item.InvertIfNegative = true
+		}
+		if dp.hasInvertFill {
+			f, _ := chartDMLSPToPublic(dmlShapeProps{Fill: dp.invertFill}, theme)
+			item.InvertFill = f
+		}
 		if dp.marker != nil {
 			item.Marker = dp.marker.symbol
+			if dp.marker.size > 0 && dp.marker.size != chartDefaultMarkerPt {
+				item.MarkerSize = dp.marker.size
+			}
+			if dp.marker.hasSP {
+				item.MarkerFill, item.MarkerStroke = chartDMLSPToPublic(dp.marker.spPr, theme)
+			}
 		}
 		if dp.hasSP {
 			item.Fill, item.Stroke = chartDMLSPToPublic(dp.spPr, theme)
@@ -3045,21 +3678,30 @@ func chartDataPointsToPublic(dpts map[int]*chartDataPoint, theme *themeData) []C
 }
 
 // chartDataLabelsToPublic 将内部chartDataLabels转换为公开ChartDataLabels模型
-// 入参: dl 内部数据标签指针
+// 入参: dl 内部数据标签指针, theme 文档主题数据
 // 返回: *ChartDataLabels 公开数据标签指针，已删除或为空时返回nil
-func chartDataLabelsToPublic(dl *chartDataLabels) *ChartDataLabels {
+func chartDataLabelsToPublic(dl *chartDataLabels, theme *themeData) *ChartDataLabels {
 	if dl == nil || dl.deleted {
 		return nil
 	}
-	return &ChartDataLabels{
+	out := &ChartDataLabels{
 		ShowValue:       dl.showVal,
 		ShowCategory:    dl.showCatName,
 		ShowSeries:      dl.showSerName,
 		ShowPercent:     dl.showPercent,
+		ShowBubbleSize:  dl.showBubbleSize,
 		ShowLeaderLines: dl.showLeaderLines,
 		Position:        dl.pos,
+		NumFmt:          dl.numFmt,
 		Separator:       dl.separator,
 	}
+	if dl.hasSP {
+		out.Fill, out.Stroke = chartDMLSPToPublic(dl.spPr, theme)
+	}
+	if dl.hasLeaderLineSP {
+		_, out.LeaderLineStroke = chartDMLSPToPublic(dl.leaderLineSP, theme)
+	}
+	return out
 }
 
 // chartDMLSPToPublic 使用指定文档主题将解析后的DrawingML形状属性转换为公开ScenePaint与SceneStroke指针
@@ -3091,30 +3733,240 @@ func chartDMLSPToPublic(sp dmlShapeProps, theme *themeData) (*ScenePaint, *Scene
 	return fill, stroke
 }
 
-// chartAppendSeriesTrendlinesXML 写出系列的全部趋势线节点并兼容单趋势线字段
+// chartMergeInternalDataLabels 合并子图级与系列级内部数据标签配置以在组合图往返中避免跨子图串扰
+// 入参: plotDL 子图级内部数据标签指针, serDL 系列级内部数据标签指针
+// 返回: *chartDataLabels 合并后的内部数据标签副本
+func chartMergeInternalDataLabels(plotDL, serDL *chartDataLabels) *chartDataLabels {
+	if plotDL == nil {
+		return serDL
+	}
+	if serDL == nil {
+		return plotDL
+	}
+	cp := *plotDL
+	if serDL.deleted {
+		cp.deleted = true
+		return &cp
+	}
+	cp.deleted = false
+	if serDL.hasShowVal {
+		cp.hasShowVal = true
+		cp.showVal = serDL.showVal
+	} else if serDL.showVal {
+		cp.showVal = true
+	}
+	if serDL.hasShowCat {
+		cp.hasShowCat = true
+		cp.showCatName = serDL.showCatName
+	} else if serDL.showCatName {
+		cp.showCatName = true
+	}
+	if serDL.hasShowSer {
+		cp.hasShowSer = true
+		cp.showSerName = serDL.showSerName
+	} else if serDL.showSerName {
+		cp.showSerName = true
+	}
+	if serDL.hasShowPct {
+		cp.hasShowPct = true
+		cp.showPercent = serDL.showPercent
+	} else if serDL.showPercent {
+		cp.showPercent = true
+	}
+	if serDL.hasShowBubble {
+		cp.hasShowBubble = true
+		cp.showBubbleSize = serDL.showBubbleSize
+	} else if serDL.showBubbleSize {
+		cp.showBubbleSize = true
+	}
+	if serDL.hasLeaderLines {
+		cp.hasLeaderLines = true
+		cp.showLeaderLines = serDL.showLeaderLines
+	} else if serDL.showLeaderLines {
+		cp.showLeaderLines = true
+	}
+	if serDL.hasLeaderLineSP {
+		cp.hasLeaderLineSP = true
+		cp.leaderLineSP = serDL.leaderLineSP
+	}
+	if serDL.hasSP {
+		cp.hasSP = true
+		cp.spPr = serDL.spPr
+	}
+	if serDL.pos != "" {
+		cp.pos = serDL.pos
+	}
+	if serDL.numFmt != "" {
+		cp.numFmt = serDL.numFmt
+	}
+	if serDL.separator != "" {
+		cp.separator = serDL.separator
+	}
+	return &cp
+}
+
+// chartFloatPtrEqual 比较两个浮点指针是否等价
+// 入参: a 浮点指针A, b 浮点指针B
+// 返回: bool 是否等价
+func chartFloatPtrEqual(a, b *float64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// chartFloatsEqual 比较两个浮点切片是否完全相等
+// 入参: a 切片A, b 切片B
+// 返回: bool 是否完全相等
+func chartFloatsEqual(a, b []float64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// chartStrokeEqual 比较两个描边样式指针是否视觉等价
+// 入参: a 描边样式A, b 描边样式B
+// 返回: bool 是否等价
+func chartStrokeEqual(a, b *SceneStroke) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Width == b.Width && a.Paint.Kind == b.Paint.Kind && a.Paint.Color == b.Paint.Color && chartFloatsEqual(a.Dash, b.Dash)
+}
+
+// chartTrendlineEqual 比较两个趋势线配置是否语义等价
+// 入参: a 趋势线A, b 趋势线B
+// 返回: bool 是否等价
+func chartTrendlineEqual(a, b ChartTrendline) bool {
+	return a.Type == b.Type && a.Order == b.Order && a.Period == b.Period && a.Forward == b.Forward && a.Backward == b.Backward && chartFloatPtrEqual(a.Intercept, b.Intercept) && a.DispEq == b.DispEq && a.DispRSqr == b.DispRSqr && chartStrokeEqual(a.Stroke, b.Stroke)
+}
+
+// chartErrorBarsEqual 比较两个误差线配置是否语义等价
+// 入参: a 误差线A, b 误差线B
+// 返回: bool 是否等价
+func chartErrorBarsEqual(a, b ChartErrorBars) bool {
+	return a.Dir == b.Dir && a.BarType == b.BarType && a.ValType == b.ValType && a.Val == b.Val && a.NoEndCap == b.NoEndCap && a.PlusFormula == b.PlusFormula && a.MinusFormula == b.MinusFormula && chartFloatsEqual(a.Plus, b.Plus) && chartFloatsEqual(a.Minus, b.Minus) && chartStrokeEqual(a.Stroke, b.Stroke)
+}
+
+// chartFlattenCategoryLevels 将多级分类切片展平为经典图表可读的单级分类标签切片
+// 入参: levels 多级分类切片
+// 返回: []string 展平后的单级分类标签切片
+func chartFlattenCategoryLevels(levels [][]string) []string {
+	if len(levels) == 0 {
+		return nil
+	}
+	if len(levels) == 1 {
+		return append([]string(nil), levels[0]...)
+	}
+	maxLen := 0
+	for _, lv := range levels {
+		if len(lv) > maxLen {
+			maxLen = len(lv)
+		}
+	}
+	if maxLen == 0 {
+		return nil
+	}
+	norm := cxNormalizeCategoryLevels(levels, maxLen)
+	out := make([]string, maxLen)
+	for i := 0; i < maxLen; i++ {
+		var parts []string
+		for lv := len(norm) - 1; lv >= 0; lv-- {
+			if s := strings.TrimSpace(norm[lv][i]); s != "" {
+				parts = append(parts, s)
+			}
+		}
+		out[i] = strings.Join(parts, " ")
+	}
+	return out
+}
+
+// chartAppendSeriesTrendlinesXML 写出系列的全部趋势线节点并协调单数指针原地修改与复数切片避免重复输出
 // 入参: buf 目标XML字节缓冲, s 图表系列配置
 // 返回: []byte 追加完成后的XML字节缓冲
 func chartAppendSeriesTrendlinesXML(buf []byte, s ChartSeries) []byte {
-	if len(s.Trendlines) > 0 {
-		for i := range s.Trendlines {
-			buf = chartAppendTrendlineXML(buf, &s.Trendlines[i])
-		}
-		return buf
+	if len(s.Trendlines) == 0 {
+		return chartAppendTrendlineXML(buf, s.Trendline)
 	}
-	return chartAppendTrendlineXML(buf, s.Trendline)
+	if s.Trendline != nil && s.Trendline != &s.Trendlines[0] {
+		matched := false
+		for i := range s.Trendlines {
+			if chartTrendlineEqual(*s.Trendline, s.Trendlines[i]) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			buf = chartAppendTrendlineXML(buf, s.Trendline)
+			for i := 1; i < len(s.Trendlines); i++ {
+				buf = chartAppendTrendlineXML(buf, &s.Trendlines[i])
+			}
+			return buf
+		}
+	}
+	for i := range s.Trendlines {
+		buf = chartAppendTrendlineXML(buf, &s.Trendlines[i])
+	}
+	return buf
 }
 
-// chartAppendSeriesErrorBarsXML 写出系列的全部误差线节点（含散点/气泡图X+Y双误差线）并兼容单误差线字段
+// chartAppendSeriesErrorBarsXML 写出系列的全部误差线节点并协调单数指针原地修改与复数切片避免重复输出
 // 入参: buf 目标XML字节缓冲, s 图表系列配置
 // 返回: []byte 追加完成后的XML字节缓冲
 func chartAppendSeriesErrorBarsXML(buf []byte, s ChartSeries) []byte {
-	if len(s.ErrorBarsList) > 0 {
-		for i := range s.ErrorBarsList {
-			buf = chartAppendErrorBarsXML(buf, &s.ErrorBarsList[i])
-		}
-		return buf
+	if len(s.ErrorBarsList) == 0 {
+		return chartAppendErrorBarsXML(buf, s.ErrorBars)
 	}
-	return chartAppendErrorBarsXML(buf, s.ErrorBars)
+	if s.ErrorBars != nil && s.ErrorBars != &s.ErrorBarsList[0] {
+		matched := false
+		for i := range s.ErrorBarsList {
+			if chartErrorBarsEqual(*s.ErrorBars, s.ErrorBarsList[i]) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			normDir := func(d string) string {
+				if strings.TrimSpace(d) == "x" {
+					return "x"
+				}
+				return "y"
+			}
+			singleDir := normDir(s.ErrorBars.Dir)
+			replaceIdx := -1
+			for i := range s.ErrorBarsList {
+				if normDir(s.ErrorBarsList[i].Dir) == singleDir {
+					replaceIdx = i
+					break
+				}
+			}
+			if replaceIdx >= 0 {
+				for i := range s.ErrorBarsList {
+					if i == replaceIdx {
+						buf = chartAppendErrorBarsXML(buf, s.ErrorBars)
+					} else {
+						buf = chartAppendErrorBarsXML(buf, &s.ErrorBarsList[i])
+					}
+				}
+				return buf
+			}
+			buf = chartAppendErrorBarsXML(buf, s.ErrorBars)
+			for i := range s.ErrorBarsList {
+				buf = chartAppendErrorBarsXML(buf, &s.ErrorBarsList[i])
+			}
+			return buf
+		}
+	}
+	for i := range s.ErrorBarsList {
+		buf = chartAppendErrorBarsXML(buf, &s.ErrorBarsList[i])
+	}
+	return buf
 }
 
 // chartBuildExFallbackChart 将ChartEx扩展图表模型转换为经典DrawingML回退图表模型以供mc:Fallback引用
@@ -3177,6 +4029,9 @@ func chartBuildExFallbackChart(c *Chart) *Chart {
 		for i, s := range src.Series {
 			s.Type = fbType
 			s.SecondaryAxis = false
+			if len(s.Categories) == 0 && len(s.CategoryLevels) > 0 {
+				s.Categories = chartFlattenCategoryLevels(s.CategoryLevels)
+			}
 			fb.Series[i] = s
 		}
 	} else {

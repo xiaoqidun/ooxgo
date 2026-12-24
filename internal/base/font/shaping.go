@@ -42,10 +42,12 @@ const (
 	gposTypeExtension                   = 9
 	gsubTypeSingle                      = 1
 	gsubTypeMultiple                    = 2
+	gsubTypeAlternate                   = 3
 	gsubTypeLigature                    = 4
 	gsubTypeContext                     = 5
 	gsubTypeChaining                    = 6
 	gsubTypeExtension                   = 7
+	gsubTypeReverseChain                = 8
 	otMatchCoverage               uint8 = iota
 	otMatchGlyph
 	otMatchClass
@@ -57,6 +59,8 @@ var cjkVerticalLangTags = [4]string{"ZHS ", "ZHT ", "JAN ", "KOR "}
 // gposTrackedFeatures 定义分脚本提取的OpenType GPOS定位特征集合
 var gposTrackedFeatures = map[string]bool{
 	"kern": true,
+	"vkrn": true,
+	"vpal": true,
 	"dist": true,
 	"curs": true,
 	"mark": true,
@@ -308,11 +312,13 @@ type otGPOSLookup struct {
 	ctxIndex      *otContextIndex
 }
 
-// gposScriptData 保存单个脚本对应的GPOS必需定位查找表、字偶距查找表、CJK标点挤压表与预合并查找列表
+// gposScriptData 保存单个脚本对应的GPOS必需定位查找表、字偶距查找表、CJK标点挤压表、按语言覆盖表与预合并查找列表
 type gposScriptData struct {
 	features            map[string][]uint16
 	baseLookups         []uint16
 	kernLookups         []uint16
+	vkrnLookups         []uint16
+	vpalLookups         []uint16
 	chwsLookups         []uint16
 	vchwLookups         []uint16
 	haltLookups         []uint16
@@ -324,6 +330,7 @@ type gposScriptData struct {
 	markBase            []gposMarkLookup
 	markLig             []gposMarkLookup
 	markMark            []gposMarkLookup
+	byLang              map[string]*gposScriptData
 }
 
 // gposRunState 保存GPOS定位执行期间单个字形的设计空间偏移、附着关系与连笔链状态
@@ -347,6 +354,14 @@ type otLigatureRule struct {
 	ligGID     uint16
 }
 
+// otReverseChainRule 保存GSUB Type 8逆向链式上下文单替换子表规则
+type otReverseChainRule struct {
+	inputCov     otCoverage
+	backtrackCov []otCoverage
+	lookaheadCov []otCoverage
+	substitutes  []uint16
+}
+
 // otGSUBLookup 保存单个已解析的GSUB查找表（供直接执行及上下文规则嵌套调用）
 type otGSUBLookup struct {
 	lookupType    uint16
@@ -354,12 +369,14 @@ type otGSUBLookup struct {
 	markFilterSet uint16
 	single        map[uint16]uint16
 	multiple      map[uint16][]uint16
+	alternate     map[uint16][]uint16
 	ligatures     map[uint16][]otLigatureRule
 	context       []otContextRule
 	ctxIndex      *otContextIndex
+	reverseChain  []otReverseChainRule
 }
 
-// gsubScriptData 保存单个脚本对应的GSUB特征查找表集合
+// gsubScriptData 保存单个脚本对应的GSUB特征查找表集合及按语言覆盖表
 type gsubScriptData struct {
 	ligatures map[uint16][]otLigatureRule
 	features  map[string][]uint16
@@ -367,6 +384,7 @@ type gsubScriptData struct {
 	init      map[uint16]uint16
 	medi      map[uint16]uint16
 	fina      map[uint16]uint16
+	byLang    map[string]*gsubScriptData
 }
 
 // otVorgEntry 保存VORG表单个字形的竖排原点Y坐标
@@ -639,7 +657,11 @@ func parseKernTable(kern []byte) []kernSubtable {
 			return nil
 		}
 		apple = true
-		nTables = int(binary.BigEndian.Uint32(kern[4:8]))
+		nTablesRaw := binary.BigEndian.Uint32(kern[4:8])
+		if nTablesRaw == 0 || nTablesRaw > 128 {
+			return nil
+		}
+		nTables = int(nTablesRaw)
 		pos = 8
 	} else if binary.BigEndian.Uint16(kern[0:2]) == 0 {
 		nTables = int(binary.BigEndian.Uint16(kern[2:4]))
@@ -653,14 +675,15 @@ func parseKernTable(kern []byte) []kernSubtable {
 	var subs []kernSubtable
 	for i := 0; i < nTables; i++ {
 		if apple {
-			if pos+8 > len(kern) {
+			if pos > len(kern)-8 {
 				break
 			}
-			length := int(binary.BigEndian.Uint32(kern[pos : pos+4]))
+			lengthU32 := binary.BigEndian.Uint32(kern[pos : pos+4])
 			cov := binary.BigEndian.Uint16(kern[pos+4 : pos+6])
-			if length < 8 || pos+length > len(kern) {
+			if lengthU32 < 8 || uint64(lengthU32) > uint64(len(kern)-pos) {
 				break
 			}
+			length := int(lengthU32)
 			sub := kern[pos+8 : pos+length]
 			pos += length
 			format := cov & 0xFF
@@ -673,12 +696,12 @@ func parseKernTable(kern []byte) []kernSubtable {
 				}
 			}
 		} else {
-			if pos+6 > len(kern) {
+			if pos > len(kern)-6 {
 				break
 			}
 			length := int(binary.BigEndian.Uint16(kern[pos+2 : pos+4]))
 			cov := binary.BigEndian.Uint16(kern[pos+4 : pos+6])
-			if length < 6 || pos+length > len(kern) {
+			if length < 6 || length > len(kern)-pos {
 				if nTables == 1 && len(kern)-pos >= 14 {
 					length = len(kern) - pos
 				} else {
@@ -816,35 +839,108 @@ func selectScriptLangFeatureSet(scripts map[string]otScriptEntry, langTag string
 	return nil, false
 }
 
-// normalizeOpenTypeLangTag 将BCP47语言码或短标签规范化为4字节OpenType LangSys标签
+// normalizeOpenTypeLangTag 将BCP47/OOXML语言码或短标签规范化为4字节OpenType LangSys标签
 // 入参: lang 语言标签或BCP47语言码
 // 返回: string 4字节OpenType LangSys标签，未识别返回空串
 func normalizeOpenTypeLangTag(lang string) string {
-	s := strings.ToUpper(strings.TrimSpace(lang))
+	s := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(lang), "_", "-"))
 	if s == "" {
 		return ""
 	}
 	switch s {
-	case "ZHS", "ZH-CN", "ZH-SG", "ZH-HANS", "ZH_CN", "ZH_HANS", "CHS", "CHN":
+	case "ZHS", "ZH-CN", "ZH-SG", "ZH-HANS", "CHS", "CHN":
 		return "ZHS "
-	case "ZHT", "ZH-TW", "ZH-HK", "ZH-MO", "ZH-HANT", "ZH_TW", "ZH_HK", "ZH_HANT", "CHT":
+	case "ZHT", "ZH-TW", "ZH-HK", "ZH-MO", "ZH-HANT", "CHT":
 		return "ZHT "
-	case "JAN", "JA", "JA-JP", "JA_JP", "JPN":
+	case "JAN", "JA", "JA-JP", "JPN":
 		return "JAN "
-	case "KOR", "KO", "KO-KR", "KO_KR":
+	case "KOR", "KO", "KO-KR":
 		return "KOR "
+	case "TRK", "TR", "TR-TR":
+		return "TRK "
+	case "AZE", "AZ", "AZ-AZ", "AZ-LATN", "AZ-CYRL":
+		return "AZE "
+	case "ROM", "RO", "RO-RO", "MOL", "MO":
+		return "ROM "
+	case "PLK", "PL", "PL-PL":
+		return "PLK "
+	case "SRB", "SR", "SR-RS", "SR-CYRL", "SR-LATN":
+		return "SRB "
+	case "BGR", "BG", "BG-BG":
+		return "BGR "
+	case "MKD", "MK", "MK-MK":
+		return "MKD "
+	case "RUS", "RU", "RU-RU":
+		return "RUS "
+	case "UKR", "UK", "UK-UA":
+		return "UKR "
+	case "VIT", "VI", "VI-VN":
+		return "VIT "
+	case "ARA", "AR":
+		return "ARA "
+	case "FAR", "FA", "FA-IR":
+		return "FAR "
+	case "URD", "UR", "UR-PK", "UR-IN":
+		return "URD "
+	case "IWR", "HE", "HE-IL", "IW":
+		return "IWR "
+	case "HIN", "HI", "HI-IN":
+		return "HIN "
+	case "MAR", "MR", "MR-IN":
+		return "MAR "
+	case "NEP", "NE", "NE-NP":
+		return "NEP "
+	case "BEN", "BN", "BN-BD", "BN-IN":
+		return "BEN "
+	case "TAM", "TA", "TA-IN":
+		return "TAM "
+	case "ORI", "OR", "OR-IN":
+		return "ORI "
+	case "MLR", "ML", "ML-IN":
+		return "MLR "
+	case "THA", "TH", "TH-TH":
+		return "THA "
+	case "BRM", "MY", "MY-MM":
+		return "BRM "
+	case "KHM", "KM", "KM-KH":
+		return "KHM "
+	case "TIB", "BO", "BO-CN":
+		return "TIB "
+	case "NLD", "NL", "NL-NL", "NL-BE":
+		return "NLD "
+	case "DEU", "DE", "DE-DE", "DE-AT", "DE-CH":
+		return "DEU "
+	case "FRA", "FR", "FR-FR", "FR-CA":
+		return "FRA "
+	case "ESP", "ES", "ES-ES":
+		return "ESP "
+	case "PTG", "PT", "PT-PT", "PT-BR":
+		return "PTG "
+	case "ITA", "IT", "IT-IT":
+		return "ITA "
+	case "ENG", "EN", "EN-US", "EN-GB":
+		return "ENG "
+	case "ELL", "EL", "EL-GR":
+		return "ELL "
+	case "CSY", "CS", "CS-CZ":
+		return "CSY "
+	case "HUN", "HU", "HU-HU":
+		return "HUN "
+	case "SKY", "SK", "SK-SK":
+		return "SKY "
+	case "CAT", "CA", "CA-ES":
+		return "CAT "
 	}
-	if strings.HasPrefix(s, "ZH-HANS") || strings.HasPrefix(s, "ZH-CN") {
+	if strings.HasPrefix(s, "ZH-HANS") || strings.HasPrefix(s, "ZH-CN") || strings.HasPrefix(s, "ZH-SG") {
 		return "ZHS "
 	}
-	if strings.HasPrefix(s, "ZH-HANT") || strings.HasPrefix(s, "ZH-TW") || strings.HasPrefix(s, "ZH-HK") {
+	if strings.HasPrefix(s, "ZH-HANT") || strings.HasPrefix(s, "ZH-TW") || strings.HasPrefix(s, "ZH-HK") || strings.HasPrefix(s, "ZH-MO") {
 		return "ZHT "
 	}
-	if strings.HasPrefix(s, "JA") {
-		return "JAN "
-	}
-	if strings.HasPrefix(s, "KO") {
-		return "KOR "
+	if idx := strings.IndexByte(s, '-'); idx > 0 {
+		if base := normalizeOpenTypeLangTag(s[:idx]); base != "" {
+			return base
+		}
 	}
 	if len(s) == 3 {
 		return s + " "
@@ -1321,6 +1417,14 @@ func fallbackOpenTypeScriptTag(script string) string {
 		return "taml"
 	case "taml":
 		return "tml2"
+	case "ory2":
+		return "orya"
+	case "orya":
+		return "ory2"
+	case "mlm2":
+		return "mlym"
+	case "mlym":
+		return "mlm2"
 	case "mym2":
 		return "mymr"
 	case "mymr":
@@ -1341,6 +1445,8 @@ func parseGPOSScriptData(gpos []byte, lookups []otGPOSLookup, allowedFeatures ma
 	}
 	data.features = featMap
 	data.kernLookups = featMap["kern"]
+	data.vkrnLookups = featMap["vkrn"]
+	data.vpalLookups = featMap["vpal"]
 	data.chwsLookups = featMap["chws"]
 	data.vchwLookups = featMap["vchw"]
 	data.haltLookups = featMap["halt"]
@@ -1393,25 +1499,40 @@ func parseGPOSTable(gpos []byte) ([]otGPOSLookup, gposScriptData, map[string]*gp
 	byScript := make(map[string]*gposScriptData, len(scripts))
 	hasAny := false
 	for _, tag := range order {
-		sd := parseGPOSScriptData(gpos, lookups, scripts[tag].def)
-		if !sd.empty() {
+		entry := scripts[tag]
+		sd := parseGPOSScriptData(gpos, lookups, entry.def)
+		if len(entry.langSys) > 0 {
+			for lTag, lSet := range entry.langSys {
+				lsd := parseGPOSScriptData(gpos, lookups, lSet)
+				if !lsd.empty() {
+					if sd.byLang == nil {
+						sd.byLang = make(map[string]*gposScriptData, len(entry.langSys))
+					}
+					sd.byLang[lTag] = &lsd
+				}
+			}
+		}
+		if !sd.empty() || len(sd.byLang) > 0 {
 			byScript[tag] = &sd
 			hasAny = true
 		}
 	}
 	var def gposScriptData
-	if set, ok := selectScriptFeatureSet(scripts, order, "DFLT", "dflt", "latn"); ok {
-		def = parseGPOSScriptData(gpos, lookups, set)
+	for _, cand := range []string{"DFLT", "dflt", "latn"} {
+		if sd := byScript[cand]; sd != nil && (!sd.empty() || len(sd.byLang) > 0) {
+			def = *sd
+			break
+		}
 	}
-	if def.empty() && len(order) > 0 {
+	if def.empty() && len(def.byLang) == 0 && len(order) > 0 {
 		for _, tag := range order {
-			if sd := byScript[tag]; sd != nil && !sd.empty() {
+			if sd := byScript[tag]; sd != nil && (!sd.empty() || len(sd.byLang) > 0) {
 				def = *sd
 				break
 			}
 		}
 	}
-	if !def.empty() {
+	if !def.empty() || len(def.byLang) > 0 {
 		hasAny = true
 	}
 	return lookups, def, byScript, hasAny
@@ -1562,7 +1683,7 @@ func parseGPOSMarkAttachSubtable(sub []byte, lookupType uint16) (gposMarkAttachS
 			}
 			ligAttach := baseArr[laOff:]
 			compCount := int(binary.BigEndian.Uint16(ligAttach[0:2]))
-			if compCount <= 0 || 2+compCount*classCount*2 > len(ligAttach) {
+			if compCount <= 0 || uint64(2)+uint64(compCount)*uint64(classCount)*2 > uint64(len(ligAttach)) {
 				continue
 			}
 			comps := make([][]gposAnchor, compCount)
@@ -1584,7 +1705,7 @@ func parseGPOSMarkAttachSubtable(sub []byte, lookupType uint16) (gposMarkAttachS
 			ligAnchors: ligAnchors,
 		}, true
 	}
-	if 2+baseCount*classCount*2 > len(baseArr) {
+	if uint64(2)+uint64(baseCount)*uint64(classCount)*2 > uint64(len(baseArr)) {
 		return gposMarkAttachSubtable{}, false
 	}
 	baseAnchors := make([][]gposAnchor, baseCount)
@@ -1641,6 +1762,14 @@ func parseAllGSUBLookups(gsub []byte) []otGSUBLookup {
 			if len(m) > 0 {
 				lk.multiple = m
 			}
+		case gsubTypeAlternate:
+			m := make(map[uint16][]uint16)
+			for _, sub := range subs {
+				parseGSUBAlternateSubst(sub, m)
+			}
+			if len(m) > 0 {
+				lk.alternate = m
+			}
 		case gsubTypeLigature:
 			m := make(map[uint16][]otLigatureRule)
 			for _, sub := range subs {
@@ -1665,6 +1794,12 @@ func parseAllGSUBLookups(gsub []byte) []otGSUBLookup {
 				lk.context = append(lk.context, parseChainingContextRules(sub)...)
 			}
 			lk.ctxIndex = buildContextIndex(lk.context)
+		case gsubTypeReverseChain:
+			for _, sub := range subs {
+				if r, ok := parseGSUBReverseChainSubst(sub); ok {
+					lk.reverseChain = append(lk.reverseChain, r)
+				}
+			}
 		}
 		out[idx] = lk
 	}
@@ -1810,25 +1945,40 @@ func parseGSUBTable(gsub []byte) ([]otGSUBLookup, map[uint16]uint16, map[string]
 	byScript := make(map[string]*gsubScriptData, len(scripts))
 	hasAny := len(vertMap) > 0 || len(vertByLang) > 0
 	for _, tag := range order {
-		sd := parseGSUBScriptData(gsub, lookups, scripts[tag].def)
-		if !sd.empty() {
+		entry := scripts[tag]
+		sd := parseGSUBScriptData(gsub, lookups, entry.def)
+		if len(entry.langSys) > 0 {
+			for lTag, lSet := range entry.langSys {
+				lsd := parseGSUBScriptData(gsub, lookups, lSet)
+				if !lsd.empty() {
+					if sd.byLang == nil {
+						sd.byLang = make(map[string]*gsubScriptData, len(entry.langSys))
+					}
+					sd.byLang[lTag] = &lsd
+				}
+			}
+		}
+		if !sd.empty() || len(sd.byLang) > 0 {
 			byScript[tag] = &sd
 			hasAny = true
 		}
 	}
 	var def gsubScriptData
-	if set, ok := selectScriptFeatureSet(scripts, order, "DFLT", "dflt", "latn"); ok {
-		def = parseGSUBScriptData(gsub, lookups, set)
+	for _, cand := range []string{"DFLT", "dflt", "latn"} {
+		if sd := byScript[cand]; sd != nil && (!sd.empty() || len(sd.byLang) > 0) {
+			def = *sd
+			break
+		}
 	}
-	if def.empty() {
+	if def.empty() && len(def.byLang) == 0 {
 		for _, tag := range order {
-			if sd := byScript[tag]; sd != nil && !sd.empty() {
+			if sd := byScript[tag]; sd != nil && (!sd.empty() || len(sd.byLang) > 0) {
 				def = *sd
 				break
 			}
 		}
 	}
-	if !def.empty() {
+	if !def.empty() || len(def.byLang) > 0 {
 		hasAny = true
 	}
 	return lookups, vertMap, vertByLang, def, byScript, hasAny
@@ -1911,6 +2061,113 @@ func parseGSUBMultipleSubst(sub []byte, dst map[uint16][]uint16) {
 		}
 		dst[gid] = seq
 	})
+}
+
+// parseGSUBAlternateSubst 解析GSUB Type 3 AlternateSubst Format 1候选替代字形表
+// 入参: sub AlternateSubst子表原始字节切片, dst 目标候选替代映射表
+func parseGSUBAlternateSubst(sub []byte, dst map[uint16][]uint16) {
+	if len(sub) < 6 || binary.BigEndian.Uint16(sub[0:2]) != 1 {
+		return
+	}
+	covOff := int(binary.BigEndian.Uint16(sub[2:4]))
+	setCount := int(binary.BigEndian.Uint16(sub[4:6]))
+	if covOff >= len(sub) || 6+setCount*2 > len(sub) {
+		return
+	}
+	cov, ok := parseCoverage(sub[covOff:])
+	if !ok {
+		return
+	}
+	cov.forEach(func(gid uint16, covIdx int) {
+		if covIdx >= setCount {
+			return
+		}
+		if _, exists := dst[gid]; exists {
+			return
+		}
+		aOff := int(binary.BigEndian.Uint16(sub[6+covIdx*2:]))
+		if aOff+2 > len(sub) {
+			return
+		}
+		cnt := int(binary.BigEndian.Uint16(sub[aOff : aOff+2]))
+		if cnt <= 0 || aOff+2+cnt*2 > len(sub) {
+			return
+		}
+		alts := make([]uint16, cnt)
+		for i := 0; i < cnt; i++ {
+			alts[i] = binary.BigEndian.Uint16(sub[aOff+2+i*2:])
+		}
+		dst[gid] = alts
+	})
+}
+
+// parseGSUBReverseChainSubst 解析GSUB Type 8 ReverseChainingContextSingle Format 1逆向链式单替换子表
+// 入参: sub ReverseChainingContextSingle子表原始字节切片
+// 返回: otReverseChainRule 解析后的逆向链式规则, bool 是否解析成功
+func parseGSUBReverseChainSubst(sub []byte) (otReverseChainRule, bool) {
+	if len(sub) < 10 || binary.BigEndian.Uint16(sub[0:2]) != 1 {
+		return otReverseChainRule{}, false
+	}
+	covOff := int(binary.BigEndian.Uint16(sub[2:4]))
+	if covOff >= len(sub) {
+		return otReverseChainRule{}, false
+	}
+	inCov, ok := parseCoverage(sub[covOff:])
+	if !ok {
+		return otReverseChainRule{}, false
+	}
+	pos := 4
+	btCnt := int(binary.BigEndian.Uint16(sub[pos : pos+2]))
+	pos += 2
+	if pos+btCnt*2+2 > len(sub) {
+		return otReverseChainRule{}, false
+	}
+	btCovs := make([]otCoverage, btCnt)
+	for i := 0; i < btCnt; i++ {
+		off := int(binary.BigEndian.Uint16(sub[pos+i*2:]))
+		if off >= len(sub) {
+			return otReverseChainRule{}, false
+		}
+		c, cok := parseCoverage(sub[off:])
+		if !cok {
+			return otReverseChainRule{}, false
+		}
+		btCovs[i] = c
+	}
+	pos += btCnt * 2
+	laCnt := int(binary.BigEndian.Uint16(sub[pos : pos+2]))
+	pos += 2
+	if pos+laCnt*2+2 > len(sub) {
+		return otReverseChainRule{}, false
+	}
+	laCovs := make([]otCoverage, laCnt)
+	for i := 0; i < laCnt; i++ {
+		off := int(binary.BigEndian.Uint16(sub[pos+i*2:]))
+		if off >= len(sub) {
+			return otReverseChainRule{}, false
+		}
+		c, cok := parseCoverage(sub[off:])
+		if !cok {
+			return otReverseChainRule{}, false
+		}
+		laCovs[i] = c
+	}
+	pos += laCnt * 2
+	glyphCnt := int(binary.BigEndian.Uint16(sub[pos : pos+2]))
+	pos += 2
+	if glyphCnt <= 0 || pos+glyphCnt*2 > len(sub) {
+		return otReverseChainRule{}, false
+	}
+	substs := make([]uint16, glyphCnt)
+	for i := 0; i < glyphCnt; i++ {
+		substs[i] = binary.BigEndian.Uint16(sub[pos+i*2:])
+	}
+	return otReverseChainRule{
+		inputCov:     inCov,
+		backtrackCov: btCovs,
+		lookaheadCov: laCovs,
+		substitutes:  substs,
+	}, true
 }
 
 // parseGSUBLigatureSubst 解析GSUB LigatureSubst Format 1并追加连字规则
@@ -2394,7 +2651,7 @@ func (d *gposPairDelta) add(other gposPairDelta) {
 // empty 判断脚本GPOS查找表集合是否为空
 // 返回: bool 是否无任何GPOS查找表
 func (g gposScriptData) empty() bool {
-	return len(g.baseLookups) == 0 && len(g.kernLookups) == 0 && len(g.chwsLookups) == 0 && len(g.vchwLookups) == 0 && len(g.haltLookups) == 0 && len(g.vhalLookups) == 0 && len(g.pairs) == 0 && len(g.markBase) == 0 && len(g.markLig) == 0 && len(g.markMark) == 0
+	return len(g.features) == 0 && len(g.baseLookups) == 0 && len(g.kernLookups) == 0 && len(g.vkrnLookups) == 0 && len(g.vpalLookups) == 0 && len(g.chwsLookups) == 0 && len(g.vchwLookups) == 0 && len(g.haltLookups) == 0 && len(g.vhalLookups) == 0 && len(g.pairs) == 0 && len(g.markBase) == 0 && len(g.markLig) == 0 && len(g.markMark) == 0
 }
 
 // empty 判断脚本GSUB查找表集合是否为空
@@ -2861,62 +3118,100 @@ func (s *sfntShaping) matchContextRule(rule *otContextRule, n int, gidAt func(in
 	return inPos, true
 }
 
-// gposForScript 按脚本名查找对应的GPOS数据（支持dev2/bng2/tml2/mym2双向回退与DFLT默认回退）
+// gposForScript 按脚本名查找对应的GPOS数据（支持v2/v1双向回退与DFLT默认回退）
 // 入参: script OpenType脚本标签
 // 返回: *gposScriptData 对应脚本的GPOS查找表集合，无数据返回nil
 func (s *sfntShaping) gposForScript(script string) *gposScriptData {
+	return s.gposForScriptLang(script, "")
+}
+
+// gposForScriptLang 按脚本名与BCP47/OpenType语言系统标签查找对应的GPOS数据
+// 入参: script OpenType脚本标签, lang 语言标签或BCP47语言码
+// 返回: *gposScriptData 对应脚本与语言的GPOS查找表集合，无数据返回nil
+func (s *sfntShaping) gposForScriptLang(script, lang string) *gposScriptData {
 	if s == nil {
+		return nil
+	}
+	langTag := normalizeOpenTypeLangTag(lang)
+	pickLang := func(sd *gposScriptData) *gposScriptData {
+		if sd == nil {
+			return nil
+		}
+		if langTag != "" && len(sd.byLang) > 0 {
+			if lsd := sd.byLang[langTag]; lsd != nil && !lsd.empty() {
+				return lsd
+			}
+		}
+		if !sd.empty() {
+			return sd
+		}
 		return nil
 	}
 	if script != "" && len(s.gposByScript) > 0 {
-		if sd := s.gposByScript[script]; sd != nil && !sd.empty() {
+		if sd := pickLang(s.gposByScript[script]); sd != nil {
 			return sd
 		}
 		if alt := fallbackOpenTypeScriptTag(script); alt != "" {
-			if sd := s.gposByScript[alt]; sd != nil && !sd.empty() {
+			if sd := pickLang(s.gposByScript[alt]); sd != nil {
 				return sd
 			}
 		}
-		if sd := s.gposByScript["DFLT"]; sd != nil && !sd.empty() {
+		if sd := pickLang(s.gposByScript["DFLT"]); sd != nil {
 			return sd
 		}
-		if sd := s.gposByScript["dflt"]; sd != nil && !sd.empty() {
+		if sd := pickLang(s.gposByScript["dflt"]); sd != nil {
 			return sd
 		}
 	}
-	if !s.gposDefault.empty() {
-		return &s.gposDefault
-	}
-	return nil
+	return pickLang(&s.gposDefault)
 }
 
-// gsubForScript 按脚本名查找对应的GSUB数据（支持dev2/bng2/tml2/mym2双向回退与DFLT默认回退）
+// gsubForScript 按脚本名查找对应的GSUB数据（支持v2/v1双向回退与DFLT默认回退）
 // 入参: script OpenType脚本标签
 // 返回: *gsubScriptData 对应脚本的GSUB特征数据，无数据返回nil
 func (s *sfntShaping) gsubForScript(script string) *gsubScriptData {
+	return s.gsubForScriptLang(script, "")
+}
+
+// gsubForScriptLang 按脚本名与BCP47/OpenType语言系统标签查找对应的GSUB数据
+// 入参: script OpenType脚本标签, lang 语言标签或BCP47语言码
+// 返回: *gsubScriptData 对应脚本与语言的GSUB特征数据，无数据返回nil
+func (s *sfntShaping) gsubForScriptLang(script, lang string) *gsubScriptData {
 	if s == nil {
 		return nil
 	}
+	langTag := normalizeOpenTypeLangTag(lang)
+	pickLang := func(sd *gsubScriptData) *gsubScriptData {
+		if sd == nil {
+			return nil
+		}
+		if langTag != "" && len(sd.byLang) > 0 {
+			if lsd := sd.byLang[langTag]; lsd != nil && !lsd.empty() {
+				return lsd
+			}
+		}
+		if !sd.empty() {
+			return sd
+		}
+		return nil
+	}
 	if script != "" && len(s.gsubByScript) > 0 {
-		if sd := s.gsubByScript[script]; sd != nil && !sd.empty() {
+		if sd := pickLang(s.gsubByScript[script]); sd != nil {
 			return sd
 		}
 		if alt := fallbackOpenTypeScriptTag(script); alt != "" {
-			if sd := s.gsubByScript[alt]; sd != nil && !sd.empty() {
+			if sd := pickLang(s.gsubByScript[alt]); sd != nil {
 				return sd
 			}
 		}
-		if sd := s.gsubByScript["DFLT"]; sd != nil && !sd.empty() {
+		if sd := pickLang(s.gsubByScript["DFLT"]); sd != nil {
 			return sd
 		}
-		if sd := s.gsubByScript["dflt"]; sd != nil && !sd.empty() {
+		if sd := pickLang(s.gsubByScript["dflt"]); sd != nil {
 			return sd
 		}
 	}
-	if !s.gsubDefault.empty() {
-		return &s.gsubDefault
-	}
-	return nil
+	return pickLang(&s.gsubDefault)
 }
 
 // pairDelta 查询指定脚本及字偶在GPOS PairPos或kern表中的全部8个定位分量调整值（设计单位）
@@ -3262,24 +3557,10 @@ func (s *sfntShaping) applyGPOSLookupAt(gids []uint16, compIdxs []int, state []g
 	return 1, false
 }
 
-// applyGPOS 对整段同字体字形序列按脚本执行完整GPOS必需定位、上下文标点挤压(chws)与可选kern字偶距定位
-// 入参: script OpenType脚本标签, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引（可为nil）, unitsPerEm 字体每EM设计单位数, enableKern 是否启用GPOS kern与传统kern表字偶距
+// applyGPOSWithFeaturesForLangInto 按脚本与语言系统标签执行GPOS定位并优先复用调用方缓冲与128槽栈状态数组消除堆分配
+// 入参: dst 可复用输出缓冲, script OpenType脚本标签, lang 语言标签或BCP47语言码, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引, unitsPerEm 每EM设计单位数, enableKern 是否启用字偶距, extraFeatures 额外启用的GPOS特性标签列表
 // 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
-func (s *sfntShaping) applyGPOS(script string, gids []uint16, advances []float64, compIdxs []int, unitsPerEm float64, enableKern bool) []GlyphPos {
-	return s.applyGPOSWithFeaturesInto(nil, script, gids, advances, compIdxs, unitsPerEm, enableKern, "chws")
-}
-
-// applyGPOSWithFeatures 对整段字形序列执行必需GPOS定位、可选kern与指定额外GPOS特性（如chws/vchw/halt/vhal）
-// 入参: script OpenType脚本标签, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引, unitsPerEm 每EM设计单位数, enableKern 是否启用字偶距, extraFeatures 额外启用的GPOS特性标签列表
-// 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
-func (s *sfntShaping) applyGPOSWithFeatures(script string, gids []uint16, advances []float64, compIdxs []int, unitsPerEm float64, enableKern bool, extraFeatures ...string) []GlyphPos {
-	return s.applyGPOSWithFeaturesInto(nil, script, gids, advances, compIdxs, unitsPerEm, enableKern, extraFeatures...)
-}
-
-// applyGPOSWithFeaturesInto 对整段字形序列执行GPOS定位并优先复用调用方缓冲与128槽栈状态数组消除堆分配
-// 入参: dst 可复用输出缓冲, script OpenType脚本标签, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引, unitsPerEm 每EM设计单位数, enableKern 是否启用字偶距, extraFeatures 额外启用的GPOS特性标签列表
-// 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
-func (s *sfntShaping) applyGPOSWithFeaturesInto(dst []GlyphPos, script string, gids []uint16, advances []float64, compIdxs []int, unitsPerEm float64, enableKern bool, extraFeatures ...string) []GlyphPos {
+func (s *sfntShaping) applyGPOSWithFeaturesForLangInto(dst []GlyphPos, script, lang string, gids []uint16, advances []float64, compIdxs []int, unitsPerEm float64, enableKern bool, extraFeatures ...string) []GlyphPos {
 	n := len(gids)
 	var out []GlyphPos
 	if cap(dst) >= n {
@@ -3291,7 +3572,7 @@ func (s *sfntShaping) applyGPOSWithFeaturesInto(dst []GlyphPos, script string, g
 	if s == nil || n == 0 {
 		return out
 	}
-	sd := s.gposForScript(script)
+	sd := s.gposForScriptLang(script, lang)
 	var lookups []uint16
 	hasKernGPOS := enableKern && sd != nil && len(sd.kernLookups) > 0
 	if sd != nil {
@@ -3553,11 +3834,11 @@ func (s *sfntShaping) verticalGlyphForLang(gid uint16, lang string) (uint16, boo
 	return s.verticalGlyph(gid)
 }
 
-// arabicFormGlyph 查询指定阿拉伯语呈现形式特征(isol/init/medi/fina)的GSUB单替换字形
-// 入参: gid 原始字形编号, form 呈现形式特征名（isol/init/medi/fina）
+// arabicFormGlyphForLang 按语言系统标签查询指定阿拉伯语呈现形式特征(isol/init/medi/fina)的GSUB单替换字形
+// 入参: gid 原始字形编号, form 呈现形式特征名（isol/init/medi/fina）, lang 语言标签或BCP47语言码
 // 返回: uint16 替换字形编号, bool 是否存在替换
-func (s *sfntShaping) arabicFormGlyph(gid uint16, form string) (uint16, bool) {
-	sd := s.gsubForScript("arab")
+func (s *sfntShaping) arabicFormGlyphForLang(gid uint16, form, lang string) (uint16, bool) {
+	sd := s.gsubForScriptLang("arab", lang)
 	if sd == nil {
 		return 0, false
 	}
@@ -3587,8 +3868,18 @@ func (s *sfntShaping) hasArabicGSUB() bool {
 	if s == nil {
 		return false
 	}
-	if sd := s.gsubByScript["arab"]; sd != nil {
+	hasFeat := func(sd *gsubScriptData) bool {
 		return len(sd.isol) > 0 || len(sd.init) > 0 || len(sd.medi) > 0 || len(sd.fina) > 0 || len(sd.features["rlig"]) > 0 || len(sd.features["calt"]) > 0 || len(sd.features["ccmp"]) > 0
+	}
+	if sd := s.gsubByScript["arab"]; sd != nil {
+		if hasFeat(sd) {
+			return true
+		}
+		for _, lsd := range sd.byLang {
+			if lsd != nil && hasFeat(lsd) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -3654,6 +3945,11 @@ func (s *sfntShaping) applyLookupAtInfo(items []ShapedGlyph, pos int, lkIdx uint
 			}
 			out = append(out, items[pos+1:]...)
 			return out, len(seq), true
+		}
+	case gsubTypeAlternate:
+		if alts, ok := lk.alternate[items[pos].GID]; ok && len(alts) > 0 {
+			items[pos].GID = alts[0]
+			return items, 1, true
 		}
 	case gsubTypeLigature:
 		rules := lk.ligatures[items[pos].GID]
@@ -3789,21 +4085,57 @@ func (s *sfntShaping) applyLookupAtInfo(items []ShapedGlyph, pos int, lkIdx uint
 				}
 			}
 		}
+	case gsubTypeReverseChain:
+		for i := range lk.reverseChain {
+			r := &lk.reverseChain[i]
+			covIdx, ok := r.inputCov.lookup(items[pos].GID)
+			if !ok || covIdx >= len(r.substitutes) {
+				continue
+			}
+			matched := true
+			btCur := pos
+			for j := 0; j < len(r.backtrackCov); j++ {
+				prev := s.prevActiveIndex(gidAt, btCur, lk.lookupFlag, lk.markFilterSet)
+				if prev < 0 {
+					matched = false
+					break
+				}
+				if _, cok := r.backtrackCov[j].lookup(items[prev].GID); !cok {
+					matched = false
+					break
+				}
+				btCur = prev
+			}
+			if !matched {
+				continue
+			}
+			laCur := pos
+			for j := 0; j < len(r.lookaheadCov); j++ {
+				next := s.nextActiveIndex(len(items), gidAt, laCur, lk.lookupFlag, lk.markFilterSet)
+				if next < 0 {
+					matched = false
+					break
+				}
+				if _, cok := r.lookaheadCov[j].lookup(items[next].GID); !cok {
+					matched = false
+					break
+				}
+				laCur = next
+			}
+			if !matched {
+				continue
+			}
+			items[pos].GID = r.substitutes[covIdx]
+			return items, 1, true
+		}
 	}
 	return items, 1, false
 }
 
-// applyScriptFeaturesWithInfo 按指定脚本顺序执行GSUB特征集合并返回带来源索引与连字分量的字形序列
-// 入参: script OpenType脚本标签, gids 输入字形编号序列, featureTags 特征标签列表
+// applyScriptFeaturesForLangWithInfoInto 按指定脚本与语言系统标签顺序执行GSUB特征集合并优先复用调用方缓冲
+// 入参: dst 可复用输出缓冲, script OpenType脚本标签, lang 语言标签或BCP47语言码, gids 输入字形编号序列, featureTags 特征标签列表
 // 返回: []ShapedGlyph 替换后的带元数据字形序列
-func (s *sfntShaping) applyScriptFeaturesWithInfo(script string, gids []uint16, featureTags ...string) []ShapedGlyph {
-	return s.applyScriptFeaturesWithInfoInto(nil, script, gids, featureTags...)
-}
-
-// applyScriptFeaturesWithInfoInto 按指定脚本顺序执行GSUB特征集合并优先复用调用方缓冲返回带元数据字形序列
-// 入参: dst 可复用输出缓冲, script OpenType脚本标签, gids 输入字形编号序列, featureTags 特征标签列表
-// 返回: []ShapedGlyph 替换后的带元数据字形序列
-func (s *sfntShaping) applyScriptFeaturesWithInfoInto(dst []ShapedGlyph, script string, gids []uint16, featureTags ...string) []ShapedGlyph {
+func (s *sfntShaping) applyScriptFeaturesForLangWithInfoInto(dst []ShapedGlyph, script, lang string, gids []uint16, featureTags ...string) []ShapedGlyph {
 	var cur []ShapedGlyph
 	if cap(dst) >= len(gids) {
 		cur = dst[:len(gids)]
@@ -3816,7 +4148,7 @@ func (s *sfntShaping) applyScriptFeaturesWithInfoInto(dst []ShapedGlyph, script 
 	if s == nil || len(gids) == 0 || len(s.gsubLookups) == 0 {
 		return cur
 	}
-	sd := s.gsubForScript(script)
+	sd := s.gsubForScriptLang(script, lang)
 	if sd == nil || len(sd.features) == 0 {
 		return cur
 	}
@@ -3844,6 +4176,13 @@ func (s *sfntShaping) applyScriptFeaturesWithInfoInto(dst []ShapedGlyph, script 
 		idxs = slices.Compact(idxs)
 	}
 	for _, idx := range idxs {
+		if int(idx) < len(s.gsubLookups) && s.gsubLookups[idx].lookupType == gsubTypeReverseChain {
+			for pos := len(cur) - 1; pos >= 0; pos-- {
+				next, _, _ := s.applyLookupAtInfo(cur, pos, idx, 0)
+				cur = next
+			}
+			continue
+		}
 		for pos := 0; pos < len(cur); {
 			next, step, _ := s.applyLookupAtInfo(cur, pos, idx, 0)
 			cur = next
@@ -3854,18 +4193,6 @@ func (s *sfntShaping) applyScriptFeaturesWithInfoInto(dst []ShapedGlyph, script 
 		}
 	}
 	return cur
-}
-
-// applyScriptFeatures 按指定脚本顺序执行GSUB特征查找表并返回替换后的字形编号序列
-// 入参: script OpenType脚本标签, gids 输入字形编号序列, featureTags 特征标签列表
-// 返回: []uint16 替换后的字形编号序列
-func (s *sfntShaping) applyScriptFeatures(script string, gids []uint16, featureTags ...string) []uint16 {
-	shaped := s.applyScriptFeaturesWithInfo(script, gids, featureTags...)
-	out := make([]uint16, len(shaped))
-	for i, it := range shaped {
-		out[i] = it.GID
-	}
-	return out
 }
 
 // verticalAdvance 查询vmtx表中的竖排步进高度（设计单位）

@@ -74,43 +74,87 @@ type SceneGradientStop struct {
 	Color  gfxgo.Color
 }
 
-// SceneImageEffects 描述图片的颜色调节、透明色替换、双色调与平铺参数
+// SceneImageEffects 描述图片的颜色调节、透明色替换、双色调、现代调色、艺术滤镜与平铺参数
 type SceneImageEffects struct {
-	AlphaModFix  float64
-	HasAlphaMod  bool
-	Luminance    float64
-	Contrast     float64
-	Grayscale    bool
-	BiLevel      float64
-	HasBiLevel   bool
-	ColorFrom    *gfxgo.Color
-	ColorTo      *gfxgo.Color
-	Duotone      [2]gfxgo.Color
-	HasDuotone   bool
-	ColorReplace *gfxgo.Color
-	Tile         bool
-	TileScaleX   float64
-	TileScaleY   float64
-	TileOffsetX  float64
-	TileOffsetY  float64
-	TileFlip     string
-	TileAlign    string
+	AlphaModFix        float64
+	HasAlphaMod        bool
+	Luminance          float64
+	Contrast           float64
+	Grayscale          bool
+	BiLevel            float64
+	HasBiLevel         bool
+	ColorFrom          *gfxgo.Color
+	ColorTo            *gfxgo.Color
+	ColorKeyHigh       *gfxgo.Color
+	Duotone            [2]gfxgo.Color
+	HasDuotone         bool
+	ColorReplace       *gfxgo.Color
+	ColorMatrix        *[20]float64
+	HasTint            bool
+	TintHue            float64
+	TintAmt            float64
+	HasHSL             bool
+	HSLHue             float64
+	HSLSat             float64
+	HSLLum             float64
+	BlurRadius         float64
+	BlurGrow           *bool
+	FillOverlayBlend   string
+	FillOverlayColor   *gfxgo.Color
+	HasAlphaBiLevel    bool
+	AlphaBiLevel       float64
+	AlphaInv           bool
+	HasAlphaRepl       bool
+	AlphaRepl          float64
+	AlphaCeiling       bool
+	AlphaFloor         bool
+	Brightness         float64
+	ImgContrast        float64
+	HasBrightContrast  bool
+	HasSaturation      bool
+	Saturation         float64
+	HasColorTemp       bool
+	ColorTemp          float64
+	HasSharpenSoften   bool
+	SharpenSoften      float64
+	HasBgRemoval       bool
+	BgRemovalRect      gfxgo.Rect
+	ArtisticEffect     string
+	ArtisticTrans      float64
+	ArtisticRadius     float64
+	ArtisticAmount     float64
+	ArtisticScale      float64
+	ArtisticCrackSpace float64
+	Tile               bool
+	TileScaleX         float64
+	TileScaleY         float64
+	TileOffsetX        float64
+	TileOffsetY        float64
+	TileFlip           string
+	TileAlign          string
 }
 
 // SceneEffect 描述单个阴影、发光、柔边、倒影或模糊视觉效果参数
 type SceneEffect struct {
-	Blur       float64
-	Dist       float64
-	Dir        float64
-	Radius     float64
-	Color      gfxgo.Color
-	ScaleX     float64
-	ScaleY     float64
-	Align      string
-	Preset     string
-	StartAlpha float64
-	EndAlpha   float64
-	FadeDir    float64
+	Blur         float64
+	Dist         float64
+	Dir          float64
+	Radius       float64
+	Color        gfxgo.Color
+	ScaleX       float64
+	ScaleY       float64
+	SkewX        float64
+	SkewY        float64
+	Align        string
+	Preset       string
+	StartAlpha   float64
+	EndAlpha     float64
+	StartPos     float64
+	EndPos       float64
+	HasEndPos    bool
+	FadeDir      float64
+	RotWithShape *bool
+	Grow         *bool
 }
 
 // SceneEffects 描述图元或合成组挂载的视觉效果集合
@@ -309,6 +353,8 @@ type SceneImage struct {
 	Alt          string
 	ImageEffects *SceneImageEffects
 	Effects      *SceneEffects
+	Scene3D      *Drawing3DScene
+	Shape3D      *Drawing3DShape
 	bitmap       *scenePredecodedBitmap
 }
 
@@ -742,25 +788,67 @@ func dmlStrokeToSceneStroke(st dmlStroke, bounds gfxgo.Rect, theme *themeData, c
 // 返回: *SceneImageEffects 场景图像特效配置，无特效且不平铺时返回nil
 func dmlBlipEffectsToSceneImageEffects(fill dmlFill, theme *themeData, clrMap map[string]string, phColor *gfxgo.Color) *SceneImageEffects {
 	be := fill.BlipEffects
-	has := be.HasAlphaMod || be.LumBright != 0 || be.LumContrast != 0 || be.Grayscale || be.HasBiLevel || be.HasClrChange || be.HasDuotone || be.HasClrRepl || fill.Tile
+	has := be.HasAlphaMod || be.LumBright != 0 || be.LumContrast != 0 || be.Grayscale || be.HasBiLevel || be.HasClrChange || be.HasDuotone || be.HasClrRepl || be.HasTint || be.HasHSL || be.BlurRad > 0 || be.HasFillOverlay || be.HasAlphaBiLevel || be.AlphaInv || be.HasAlphaRepl || be.AlphaCeiling || be.AlphaFloor || be.HasBrightContrast || be.HasSaturation || be.HasColorTemp || be.HasSharpenSoften || be.HasBgRemoval || be.ArtisticEffect != "" || fill.Tile
 	if !has {
 		return nil
 	}
 	eff := &SceneImageEffects{
-		AlphaModFix: be.AlphaModFix,
-		HasAlphaMod: be.HasAlphaMod,
-		Luminance:   be.LumBright,
-		Contrast:    be.LumContrast,
-		Grayscale:   be.Grayscale,
-		BiLevel:     be.BiLevel,
-		HasBiLevel:  be.HasBiLevel,
-		Tile:        fill.Tile,
-		TileScaleX:  fill.TileSpec.SX,
-		TileScaleY:  fill.TileSpec.SY,
-		TileOffsetX: fill.TileSpec.TX,
-		TileOffsetY: fill.TileSpec.TY,
-		TileFlip:    fill.TileSpec.Flip,
-		TileAlign:   fill.TileSpec.Align,
+		AlphaModFix:        be.AlphaModFix,
+		HasAlphaMod:        be.HasAlphaMod,
+		Luminance:          be.LumBright,
+		Contrast:           be.LumContrast,
+		Grayscale:          be.Grayscale,
+		BiLevel:            be.BiLevel,
+		HasBiLevel:         be.HasBiLevel,
+		HasTint:            be.HasTint,
+		TintHue:            be.TintHue,
+		TintAmt:            be.TintAmt,
+		HasHSL:             be.HasHSL,
+		HSLHue:             be.HSLHue,
+		HSLSat:             be.HSLSat,
+		HSLLum:             be.HSLLum,
+		BlurRadius:         be.BlurRad,
+		HasAlphaBiLevel:    be.HasAlphaBiLevel,
+		AlphaBiLevel:       be.AlphaBiLevel,
+		AlphaInv:           be.AlphaInv,
+		HasAlphaRepl:       be.HasAlphaRepl,
+		AlphaRepl:          be.AlphaRepl,
+		AlphaCeiling:       be.AlphaCeiling,
+		AlphaFloor:         be.AlphaFloor,
+		Brightness:         be.BrightContrastB,
+		ImgContrast:        be.BrightContrastC,
+		HasBrightContrast:  be.HasBrightContrast,
+		HasSaturation:      be.HasSaturation,
+		Saturation:         be.Saturation,
+		HasColorTemp:       be.HasColorTemp,
+		ColorTemp:          be.ColorTemp,
+		HasSharpenSoften:   be.HasSharpenSoften,
+		SharpenSoften:      be.SharpenSoften,
+		HasBgRemoval:       be.HasBgRemoval,
+		BgRemovalRect:      dmlSrcRectToCrop(be.BgRemovalRect),
+		ArtisticEffect:     be.ArtisticEffect,
+		ArtisticTrans:      be.ArtisticTrans,
+		ArtisticRadius:     be.ArtisticRadius,
+		ArtisticAmount:     be.ArtisticAmount,
+		ArtisticScale:      be.ArtisticScale,
+		ArtisticCrackSpace: be.ArtisticCrackSpace,
+		Tile:               fill.Tile,
+		TileScaleX:         fill.TileSpec.SX,
+		TileScaleY:         fill.TileSpec.SY,
+		TileOffsetX:        fill.TileSpec.TX,
+		TileOffsetY:        fill.TileSpec.TY,
+		TileFlip:           fill.TileSpec.Flip,
+		TileAlign:          fill.TileSpec.Align,
+	}
+	if be.HasBlurGrow {
+		bg := be.BlurGrow
+		eff.BlurGrow = &bg
+	}
+	if be.HasFillOverlay {
+		if fc, ok := theme.resolveColor(be.FillOverlayColor, clrMap, phColor); ok {
+			eff.FillOverlayBlend = be.FillOverlayBlend
+			eff.FillOverlayColor = &fc
+		}
 	}
 	if be.HasClrChange {
 		cf, okF := theme.resolveColor(be.ClrFrom, clrMap, phColor)
@@ -806,15 +894,22 @@ func dmlEffectsToSceneEffects(eff dmlEffects, theme *themeData, clrMap map[strin
 		if sy == 0 {
 			sy = 1
 		}
-		out.OuterShadow = &SceneEffect{
+		sh := &SceneEffect{
 			Blur:   eff.OuterShadow.BlurRad,
 			Dist:   eff.OuterShadow.Dist,
 			Dir:    eff.OuterShadow.Dir,
 			Color:  c,
 			ScaleX: sx,
 			ScaleY: sy,
+			SkewX:  eff.OuterShadow.KX,
+			SkewY:  eff.OuterShadow.KY,
 			Align:  eff.OuterShadow.Align,
 		}
+		if eff.OuterShadow.HasRotWithShape {
+			rw := eff.OuterShadow.RotWithShape
+			sh.RotWithShape = &rw
+		}
+		out.OuterShadow = sh
 	} else if eff.PrstShadow.Has {
 		c, ok := theme.resolveColor(eff.PrstShadow.Color, clrMap, phColor)
 		if !ok {
@@ -860,27 +955,90 @@ func dmlEffectsToSceneEffects(eff dmlEffects, theme *themeData, clrMap map[strin
 		out.SoftEdge = &SceneEffect{Radius: eff.SoftEdge.Rad}
 	}
 	if eff.Reflection.Has {
+		sx := eff.Reflection.SX
+		if sx == 0 {
+			sx = 1
+		}
 		sy := eff.Reflection.SY
 		if sy == 0 {
 			sy = -1
 		}
-		out.Reflection = &SceneEffect{
+		endPos := eff.Reflection.EndPos
+		if !eff.Reflection.HasEndPos && endPos == 0 {
+			endPos = 1
+		}
+		rf := &SceneEffect{
 			Blur:       eff.Reflection.BlurRad,
 			Dist:       eff.Reflection.Dist,
 			Dir:        eff.Reflection.Dir,
 			StartAlpha: eff.Reflection.StA,
 			EndAlpha:   eff.Reflection.EndA,
+			StartPos:   eff.Reflection.StPos,
+			EndPos:     endPos,
+			HasEndPos:  eff.Reflection.HasEndPos,
 			FadeDir:    eff.Reflection.FadeDir,
+			ScaleX:     sx,
 			ScaleY:     sy,
+			SkewX:      eff.Reflection.KX,
+			SkewY:      eff.Reflection.KY,
+			Align:      eff.Reflection.Align,
 		}
+		if eff.Reflection.HasRotWithShape {
+			rw := eff.Reflection.RotWithShape
+			rf.RotWithShape = &rw
+		}
+		out.Reflection = rf
 	}
 	if eff.Blur.Has && eff.Blur.Rad > 0 {
-		out.Blur = &SceneEffect{Radius: eff.Blur.Rad}
+		bl := &SceneEffect{Radius: eff.Blur.Rad}
+		if eff.Blur.HasGrow {
+			gw := eff.Blur.Grow
+			bl.Grow = &gw
+		}
+		out.Blur = bl
 	}
 	if out.OuterShadow == nil && out.InnerShadow == nil && out.Glow == nil && out.SoftEdge == nil && out.Reflection == nil && out.Blur == nil {
 		return nil
 	}
 	return out
+}
+
+// dmlGroupFillToScenePaint 将父组合图形填充从组坐标空间精准映射到子图形局部坐标空间
+// 入参: grpFill 父组合图形填充样式, childLocalBounds 子图形局部包围盒, childToGroupMat 子图形局部到组坐标空间的仿射矩阵, groupBounds 父组坐标空间包围盒, theme 文档主题数据, clrMap 颜色槽位映射表, phColor 占位符基准色
+// 返回: ScenePaint 映射至子图形局部坐标空间的场景画刷
+func dmlGroupFillToScenePaint(grpFill dmlFill, childLocalBounds gfxgo.Rect, childToGroupMat gfxgo.Matrix, groupBounds gfxgo.Rect, theme *themeData, clrMap map[string]string, phColor *gfxgo.Color) ScenePaint {
+	if grpFill.Kind == dmlFillNone || grpFill.Kind == dmlFillInherit || grpFill.Kind == dmlFillGroup {
+		return ScenePaint{Kind: ScenePaintNone}
+	}
+	if groupBounds.Empty() {
+		return dmlFillToScenePaint(grpFill, childLocalBounds, theme, clrMap, phColor)
+	}
+	p := dmlFillToScenePaint(grpFill, groupBounds, theme, clrMap, phColor)
+	if p.Kind == ScenePaintNone || p.Kind == ScenePaintSolid || p.Kind == ScenePaintPattern {
+		return p
+	}
+	inv, ok := childToGroupMat.Invert()
+	if !ok {
+		return dmlFillToScenePaint(grpFill, childLocalBounds, theme, clrMap, phColor)
+	}
+	switch p.Kind {
+	case ScenePaintLinear:
+		p.Start = inv.TransformPoint(p.Start)
+		p.End = inv.TransformPoint(p.End)
+	case ScenePaintRadial:
+		p.Start = inv.TransformPoint(p.Start)
+		p.End = inv.TransformPoint(p.End)
+		a := inv.AffineParams()
+		sc := 0.5 * (math.Hypot(a[0], a[1]) + math.Hypot(a[2], a[3]))
+		if sc > 1e-6 {
+			p.Radius *= sc
+			p.StartRadius *= sc
+		}
+		p.Bounds = groupBounds.Transform(inv)
+	case ScenePaintPathGradient, ScenePaintImage:
+		p.Bounds = groupBounds.Transform(inv)
+	}
+	return p
 }
 
 // adjustColorForGeomFillMode 按DrawingML子路径明暗模式调整单色亮度
@@ -973,6 +1131,13 @@ func mergeGeomPartsPath(parts []dmlGeomPathPart) gfxgo.Path {
 // 入参: sp DrawingML图形属性, theme 文档主题数据, clrMap 颜色槽位映射表, phColor 占位符基准色, resolveBlip 按关系ID解析图像字节的回调函数
 // 返回: []SceneElement 转换得到的场景元素切片
 func dmlShapeToSceneElements(sp dmlShapeProps, theme *themeData, clrMap map[string]string, phColor *gfxgo.Color, resolveBlip func(rid string) (data []byte, format string, ok bool)) []SceneElement {
+	return dmlShapeToSceneElementsWithGroup(sp, dmlFill{}, gfxgo.Identity(), gfxgo.Rect{}, theme, clrMap, phColor, resolveBlip)
+}
+
+// dmlShapeToSceneElementsWithGroup 将DrawingML图形属性按可选父组填充与组坐标空间转换为一个或多个统一场景元素
+// 入参: sp DrawingML图形属性, grpFill 父组合图形填充样式, childToGroupMat 子图形局部到组坐标空间的仿射矩阵, groupBounds 父组坐标空间包围盒, theme 文档主题数据, clrMap 颜色槽位映射表, phColor 占位符基准色, resolveBlip 按关系ID解析图像字节的回调函数
+// 返回: []SceneElement 转换得到的场景元素切片
+func dmlShapeToSceneElementsWithGroup(sp dmlShapeProps, grpFill dmlFill, childToGroupMat gfxgo.Matrix, groupBounds gfxgo.Rect, theme *themeData, clrMap map[string]string, phColor *gfxgo.Color, resolveBlip func(rid string) (data []byte, format string, ok bool)) []SceneElement {
 	w, h := sp.Transform.W, sp.Transform.H
 	if w <= 0 && h <= 0 {
 		return nil
@@ -990,50 +1155,71 @@ func dmlShapeToSceneElements(sp dmlShapeProps, theme *themeData, clrMap map[stri
 	if mergedPath.Empty() {
 		return nil
 	}
-	use3DFrontProj := dmlHas3D(sp.Shape3D) && dmlScene3DHasProj(sp.Scene3D)
+	use3DFrontProj := dmlScene3DHasProj(sp.Scene3D)
 	mergedBounds := mergedPath.Bounds()
 	clipMergedPath := mergedPath
 	if use3DFrontProj {
-		clipMergedPath = dmlProject3DFrontPath(mergedPath, sp.Scene3D, mergedBounds)
+		clipMergedPath = dmlProject3DFrontPathWithZ(mergedPath, sp.Scene3D, sp.Shape3D.Z, mergedBounds)
 	}
 	localBounds := gfxgo.RectXYWH(0, 0, w, h)
 	mat := dmlTransformMatrix(sp.Transform)
 	effects := dmlEffectsToSceneEffects(sp.Effects, theme, clrMap, phColor)
+	useGroupFill := sp.Fill.Kind == dmlFillGroup
+	effFill := dmlResolveGroupFill(sp.Fill, grpFill)
 	var out []SceneElement
-	if sp.Fill.Kind == dmlFillBlip && resolveBlip != nil {
+	if effFill.Kind == dmlFillBlip && resolveBlip != nil {
 		var data []byte
 		var format string
 		var ok bool
-		svgRID := sp.Fill.BlipSVGRID
+		svgRID := effFill.BlipSVGRID
 		if svgRID == "" {
 			svgRID = sp.BlipSVGRID
 		}
 		if svgRID != "" {
 			data, format, ok = resolveBlip(svgRID)
 		}
-		if (!ok || len(data) == 0) && sp.Fill.BlipRID != "" {
-			data, format, ok = resolveBlip(sp.Fill.BlipRID)
+		if (!ok || len(data) == 0) && effFill.BlipRID != "" {
+			data, format, ok = resolveBlip(effFill.BlipRID)
 		}
 		if ok && len(data) > 0 {
-			imgEff := dmlBlipEffectsToSceneImageEffects(sp.Fill, theme, clrMap, phColor)
-			noRotImg := sp.Fill.HasRotWithShape && !sp.Fill.RotWithShape && (sp.Transform.Rot != 0 || sp.Transform.FlipH || sp.Transform.FlipV)
+			imgEff := dmlBlipEffectsToSceneImageEffects(effFill, theme, clrMap, phColor)
+			noRotImg := effFill.HasRotWithShape && !effFill.RotWithShape && (sp.Transform.Rot != 0 || sp.Transform.FlipH || sp.Transform.FlipV)
 			imgBounds := localBounds
 			imgMat := mat
 			if noRotImg {
 				imgBounds = mergedPath.Transform(mat).Bounds()
 				imgMat = gfxgo.Identity()
 			}
-			if sp.Fill.Stretch && (sp.Fill.FillRect.L != 0 || sp.Fill.FillRect.T != 0 || sp.Fill.FillRect.R != 0 || sp.Fill.FillRect.B != 0) {
+			if effFill.Stretch && (effFill.FillRect.L != 0 || effFill.FillRect.T != 0 || effFill.FillRect.R != 0 || effFill.FillRect.B != 0) {
 				bw, bh := imgBounds.Width(), imgBounds.Height()
-				x0 := imgBounds.Min.X + bw*sp.Fill.FillRect.L
-				y0 := imgBounds.Min.Y + bh*sp.Fill.FillRect.T
-				x1 := imgBounds.Max.X - bw*sp.Fill.FillRect.R
-				y1 := imgBounds.Max.Y - bh*sp.Fill.FillRect.B
+				x0 := imgBounds.Min.X + bw*effFill.FillRect.L
+				y0 := imgBounds.Min.Y + bh*effFill.FillRect.T
+				x1 := imgBounds.Max.X - bw*effFill.FillRect.R
+				y1 := imgBounds.Max.Y - bh*effFill.FillRect.B
 				if x1 > x0 && y1 > y0 {
 					imgBounds = gfxgo.Rect{Min: gfxgo.Pt(x0, y0), Max: gfxgo.Pt(x1, y1)}
 				}
 			}
-			needClip := noRotImg || use3DFrontProj || sp.CustomGeom != nil || (sp.PresetGeom != "" && sp.PresetGeom != "rect")
+			needClip := noRotImg || sp.CustomGeom != nil || (sp.PresetGeom != "" && sp.PresetGeom != "rect")
+			has3D := dmlHas3DSceneOrShape(sp.Scene3D, sp.Shape3D)
+			has3DExtrude := dmlHas3D(sp.Shape3D)
+			var imgSc3 *Drawing3DScene
+			var imgSp3 *Drawing3DShape
+			var back3D, front3D []SceneElement
+			if has3D {
+				imgSc3 = dmlScene3DToPublic(sp.Scene3D)
+				if needClip && has3DExtrude {
+					back3D, front3D = dmlBuild3DExtrusionElements(mergedPath, SolidScenePaint(gfxgo.RGBA8(110, 120, 135, 255)), sp.Shape3D, sp.Scene3D, mat, theme, clrMap, phColor)
+					if sp.Shape3D.Z != 0 {
+						imgSp3 = &Drawing3DShape{Z: sp.Shape3D.Z}
+					}
+				} else {
+					imgSp3 = dmlShape3DToPublic(sp.Shape3D, theme, clrMap)
+				}
+			}
+			if len(back3D) > 0 {
+				out = append(out, back3D...)
+			}
 			if needClip {
 				out = append(out, SceneElement{
 					Kind: SceneElementClipPush,
@@ -1046,22 +1232,35 @@ func dmlShapeToSceneElements(sp dmlShapeProps, theme *themeData, clrMap map[stri
 					Data:         data,
 					Format:       format,
 					Bounds:       imgBounds,
-					Crop:         dmlSrcRectToCrop(sp.Fill.SrcRect),
+					Crop:         dmlSrcRectToCrop(effFill.SrcRect),
 					Matrix:       imgMat,
 					Opacity:      1,
 					ImageEffects: imgEff,
+					Scene3D:      imgSc3,
+					Shape3D:      imgSp3,
 				},
 			})
 			if needClip {
 				out = append(out, SceneElement{Kind: SceneElementClipPop})
 			}
+			if len(front3D) > 0 {
+				out = append(out, front3D...)
+			}
 		}
 	}
 	baseFill := ScenePaint{Kind: ScenePaintNone}
-	if sp.Fill.Kind != dmlFillBlip {
-		baseFill = dmlFillToScenePaint(sp.Fill, localBounds, theme, clrMap, phColor)
+	if effFill.Kind != dmlFillBlip {
+		if useGroupFill {
+			baseFill = dmlGroupFillToScenePaint(effFill, localBounds, childToGroupMat, groupBounds, theme, clrMap, phColor)
+		} else {
+			baseFill = dmlFillToScenePaint(effFill, localBounds, theme, clrMap, phColor)
+		}
 	}
-	stroke := dmlStrokeToSceneStroke(sp.Stroke, localBounds, theme, clrMap, phColor)
+	effStroke := sp.Stroke
+	if effStroke.Fill.Kind == dmlFillGroup {
+		effStroke.Fill = dmlResolveGroupFill(effStroke.Fill, grpFill)
+	}
+	stroke := dmlStrokeToSceneStroke(effStroke, localBounds, theme, clrMap, phColor)
 	hasHead := stroke != nil && isArrowLineEnd(sp.Stroke.HeadEnd)
 	hasTail := stroke != nil && isArrowLineEnd(sp.Stroke.TailEnd)
 	var headTip, headDir, tailTip, tailDir gfxgo.Point
@@ -1095,7 +1294,7 @@ func dmlShapeToSceneElements(sp dmlShapeProps, theme *themeData, clrMap map[stri
 			}
 		}
 		if use3DFrontProj {
-			drawPath = dmlProject3DFrontPath(drawPath, sp.Scene3D, mergedBounds)
+			drawPath = dmlProject3DFrontPathWithZ(drawPath, sp.Scene3D, sp.Shape3D.Z, mergedBounds)
 		}
 		var partEff *SceneEffects
 		if effects != nil && len(parts) == 1 && idx == 0 && len(out) == 0 && !hasHead && !hasTail {
@@ -1216,7 +1415,7 @@ func pathEndTangents(p gfxgo.Path) (headTip, headDir, tailTip, tailDir gfxgo.Poi
 	return headTip, headDir, tailTip, tailDir, true
 }
 
-// cloneSceneImageEffectsPtr 深拷贝SceneImageEffects指针及其内部颜色指针字段
+// cloneSceneImageEffectsPtr 深拷贝SceneImageEffects指针及其内部指针字段
 // 入参: e 源图像特效指针
 // 返回: *SceneImageEffects 深拷贝后的图像特效指针
 func cloneSceneImageEffectsPtr(e *SceneImageEffects) *SceneImageEffects {
@@ -1232,9 +1431,25 @@ func cloneSceneImageEffectsPtr(e *SceneImageEffects) *SceneImageEffects {
 		c := *e.ColorTo
 		cp.ColorTo = &c
 	}
+	if e.ColorKeyHigh != nil {
+		c := *e.ColorKeyHigh
+		cp.ColorKeyHigh = &c
+	}
 	if e.ColorReplace != nil {
 		c := *e.ColorReplace
 		cp.ColorReplace = &c
+	}
+	if e.ColorMatrix != nil {
+		m := *e.ColorMatrix
+		cp.ColorMatrix = &m
+	}
+	if e.BlurGrow != nil {
+		v := *e.BlurGrow
+		cp.BlurGrow = &v
+	}
+	if e.FillOverlayColor != nil {
+		c := *e.FillOverlayColor
+		cp.FillOverlayColor = &c
 	}
 	return &cp
 }
@@ -1258,6 +1473,14 @@ func cloneSceneEffectPtr(e *SceneEffect) *SceneEffect {
 		return nil
 	}
 	cp := *e
+	if e.RotWithShape != nil {
+		v := *e.RotWithShape
+		cp.RotWithShape = &v
+	}
+	if e.Grow != nil {
+		v := *e.Grow
+		cp.Grow = &v
+	}
 	return &cp
 }
 
@@ -1482,29 +1705,43 @@ func buildBiDiSceneText(fonts *fontCatalog, x, y, fontSize float64, family strin
 	}
 }
 
-// materializeSceneElementsOutlines 原地惰性物化场景元素切片中缺失的字形1-EM矢量轮廓
+// materializeSceneElementsOutlines 原地惰性物化场景元素切片中缺失的字形1-EM矢量轮廓与预解码位图字节
 // 入参: elems 待物化的场景元素切片
 func materializeSceneElementsOutlines(elems []SceneElement) {
 	for i := range elems {
-		if elems[i].Kind != SceneElementText || elems[i].Text == nil {
-			continue
-		}
-		glyphs := elems[i].Text.Glyphs
-		for j := range glyphs {
-			g := &glyphs[j]
-			if !g.Outline.Empty() || g.face == nil || g.GID == 0 {
+		switch elems[i].Kind {
+		case SceneElementText:
+			if elems[i].Text == nil {
 				continue
 			}
-			if p, ok, err := g.face.Outline(g.GID); err == nil && ok {
-				g.Outline = p
+			glyphs := elems[i].Text.Glyphs
+			for j := range glyphs {
+				g := &glyphs[j]
+				if !g.Outline.Empty() || g.face == nil || g.GID == 0 {
+					continue
+				}
+				if p, ok, err := g.face.Outline(g.GID); err == nil && ok {
+					g.Outline = p
+				}
+			}
+		case SceneElementImage:
+			img := elems[i].Image
+			if img == nil || len(img.Data) > 0 || img.bitmap == nil || img.bitmap.surf == nil {
+				continue
+			}
+			if data := img.bitmap.encodePNG(nil); len(data) > 0 {
+				img.Data = data
+				if img.Format == "" {
+					img.Format = "png"
+				}
 			}
 		}
 	}
 }
 
-// materializePageSceneOutlines 为公开返回的PageScene惰性物化全部字形1-EM矢量轮廓，并在共享缓存场景下按需写时复制避免并发数据竞争
+// materializePageSceneOutlines 为公开返回的PageScene惰性物化全部字形1-EM矢量轮廓与预解码位图字节，并在共享缓存场景下按需写时复制避免并发数据竞争
 // 入参: scene 目标页面场景, shared 是否来自共享缓存只读场景
-// 返回: *PageScene 字形轮廓物化完成的页面场景
+// 返回: *PageScene 字形轮廓与位图数据物化完成的页面场景
 func materializePageSceneOutlines(scene *PageScene, shared bool) *PageScene {
 	if scene == nil {
 		return nil
@@ -1516,14 +1753,21 @@ func materializePageSceneOutlines(scene *PageScene, shared bool) *PageScene {
 	needClone := false
 	for i := range scene.Elements {
 		el := &scene.Elements[i]
-		if el.Kind != SceneElementText || el.Text == nil {
-			continue
-		}
-		for j := range el.Text.Glyphs {
-			g := &el.Text.Glyphs[j]
-			if g.Outline.Empty() && g.face != nil && g.GID != 0 {
+		switch el.Kind {
+		case SceneElementText:
+			if el.Text == nil {
+				continue
+			}
+			for j := range el.Text.Glyphs {
+				g := &el.Text.Glyphs[j]
+				if g.Outline.Empty() && g.face != nil && g.GID != 0 {
+					needClone = true
+					break
+				}
+			}
+		case SceneElementImage:
+			if el.Image != nil && len(el.Image.Data) == 0 && el.Image.bitmap != nil && el.Image.bitmap.surf != nil {
 				needClone = true
-				break
 			}
 		}
 		if needClone {
@@ -1538,33 +1782,48 @@ func materializePageSceneOutlines(scene *PageScene, shared bool) *PageScene {
 	copy(cp.Elements, scene.Elements)
 	for i := range cp.Elements {
 		el := &cp.Elements[i]
-		if el.Kind != SceneElementText || el.Text == nil {
-			continue
-		}
-		hasMissing := false
-		for j := range el.Text.Glyphs {
-			g := &el.Text.Glyphs[j]
-			if g.Outline.Empty() && g.face != nil && g.GID != 0 {
-				hasMissing = true
-				break
-			}
-		}
-		if !hasMissing {
-			continue
-		}
-		tCopy := *el.Text
-		tCopy.Glyphs = make([]SceneGlyph, len(el.Text.Glyphs))
-		copy(tCopy.Glyphs, el.Text.Glyphs)
-		for j := range tCopy.Glyphs {
-			g := &tCopy.Glyphs[j]
-			if !g.Outline.Empty() || g.face == nil || g.GID == 0 {
+		switch el.Kind {
+		case SceneElementText:
+			if el.Text == nil {
 				continue
 			}
-			if p, ok, err := g.face.Outline(g.GID); err == nil && ok {
-				g.Outline = p
+			hasMissing := false
+			for j := range el.Text.Glyphs {
+				g := &el.Text.Glyphs[j]
+				if g.Outline.Empty() && g.face != nil && g.GID != 0 {
+					hasMissing = true
+					break
+				}
 			}
+			if !hasMissing {
+				continue
+			}
+			tCopy := *el.Text
+			tCopy.Glyphs = make([]SceneGlyph, len(el.Text.Glyphs))
+			copy(tCopy.Glyphs, el.Text.Glyphs)
+			for j := range tCopy.Glyphs {
+				g := &tCopy.Glyphs[j]
+				if !g.Outline.Empty() || g.face == nil || g.GID == 0 {
+					continue
+				}
+				if p, ok, err := g.face.Outline(g.GID); err == nil && ok {
+					g.Outline = p
+				}
+			}
+			el.Text = &tCopy
+		case SceneElementImage:
+			if el.Image == nil || len(el.Image.Data) > 0 || el.Image.bitmap == nil || el.Image.bitmap.surf == nil {
+				continue
+			}
+			imgCopy := *el.Image
+			if data := imgCopy.bitmap.encodePNG(nil); len(data) > 0 {
+				imgCopy.Data = data
+				if imgCopy.Format == "" {
+					imgCopy.Format = "png"
+				}
+			}
+			el.Image = &imgCopy
 		}
-		el.Text = &tCopy
 	}
 	return &cp
 }
@@ -1659,7 +1918,7 @@ func (g SceneGlyph) GlyphOutline() (gfxgo.Path, bool) {
 	return gfxgo.Path{}, false
 }
 
-// ExtractPageText 从页面场景中提取完整文本与逐段定位信息
+// ExtractPageText 从页面场景中提取完整文本与复合组变换后的世界坐标定位信息
 // 返回: *PageText 页面结构化文本与定位片段集合
 func (s *PageScene) ExtractPageText() *PageText {
 	if s == nil {
@@ -1673,33 +1932,62 @@ func (s *PageScene) ExtractPageText() *PageText {
 	var sb strings.Builder
 	var lastY float64
 	hasLast := false
+	matStack := make([]gfxgo.Matrix, 0, 8)
+	curMat := gfxgo.Identity()
 	for _, el := range s.Elements {
-		if el.Kind != SceneElementText || el.Text == nil || el.Text.Text == "" {
-			continue
-		}
-		t := el.Text
-		bounds := gfxgo.RectXYWH(t.X, t.Y, t.Width, t.Height)
-		if !t.Matrix.IsZero() && !t.Matrix.IsIdentity() {
-			bounds = bounds.Transform(t.Matrix)
-		}
-		pt.Runs = append(pt.Runs, PageTextRun{
-			Text:       t.Text,
-			Bounds:     bounds,
-			FontFamily: t.FontFamily,
-			FontSize:   t.FontSize,
-			Bold:       t.Bold,
-			Italic:     t.Italic,
-			LinkURI:    t.LinkURI,
-		})
-		if hasLast {
-			lineTol := math.Max(t.FontSize*0.5, 4.0)
-			if math.Abs(bounds.Min.Y-lastY) > lineTol {
-				sb.WriteByte('\n')
+		switch el.Kind {
+		case SceneElementGroupPush:
+			matStack = append(matStack, curMat)
+			if el.Group != nil && !el.Group.Matrix.IsZero() && !el.Group.Matrix.IsIdentity() {
+				curMat = curMat.Mul(el.Group.Matrix)
 			}
+		case SceneElementGroupPop:
+			if len(matStack) > 0 {
+				curMat = matStack[len(matStack)-1]
+				matStack = matStack[:len(matStack)-1]
+			}
+		case SceneElementText:
+			if el.Text == nil || el.Text.Text == "" {
+				continue
+			}
+			t := el.Text
+			effMat := curMat
+			if !t.Matrix.IsZero() && !t.Matrix.IsIdentity() {
+				effMat = effMat.Mul(t.Matrix)
+			}
+			if t.Vertical && isVerticalRotateMode(t.VerticalMode) {
+				effMat = effMat.Mul(verticalRotateMatrix(t))
+			}
+			bounds := gfxgo.RectXYWH(t.X, t.Y, t.Width, t.Height)
+			if !effMat.IsZero() && !effMat.IsIdentity() {
+				bounds = bounds.Transform(effMat)
+			}
+			pt.Runs = append(pt.Runs, PageTextRun{
+				Text:       t.Text,
+				Bounds:     bounds,
+				FontFamily: t.FontFamily,
+				FontSize:   t.FontSize,
+				Bold:       t.Bold,
+				Italic:     t.Italic,
+				LinkURI:    t.LinkURI,
+			})
+			effSize := t.FontSize
+			if !effMat.IsZero() && !effMat.IsIdentity() {
+				ap := effMat.AffineParams()
+				if sy := math.Hypot(ap[2], ap[3]); sy > 1e-6 {
+					effSize *= sy
+				}
+			}
+			if hasLast {
+				lineTol := math.Max(effSize*0.5, 4.0)
+				if math.Abs(bounds.Min.Y-lastY) > lineTol {
+					sb.WriteByte('\n')
+				}
+			}
+			sb.WriteString(t.Text)
+			lastY = bounds.Min.Y
+			hasLast = true
 		}
-		sb.WriteString(t.Text)
-		lastY = bounds.Min.Y
-		hasLast = true
 	}
 	pt.Text = sb.String()
 	return pt

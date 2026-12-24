@@ -17,6 +17,7 @@ package ooxgo
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"sort"
 	"strings"
@@ -29,82 +30,108 @@ import (
 
 // EMF扩展记录类型、文本对齐与裁剪模式常量
 const (
-	emrSetBkMode              uint32 = 18
-	emrSetTextAlign           uint32 = 22
-	emrSetTextColor           uint32 = 24
-	emrSetBkColor             uint32 = 25
-	emrOffsetClipRgn          uint32 = 26
-	emrExcludeClipRect        uint32 = 29
-	emrIntersectClipRect      uint32 = 30
-	emrScaleViewportExtEx     uint32 = 31
-	emrScaleWindowExtEx       uint32 = 32
-	emrAngleArc               uint32 = 41
-	emrArc                    uint32 = 45
-	emrChord                  uint32 = 46
-	emrPie                    uint32 = 47
-	emrArcTo                  uint32 = 55
-	emrPolyDraw               uint32 = 56
-	emrSetArcDirection        uint32 = 57
-	emrSetMiterLimit          uint32 = 58
-	emrSelectClipPath         uint32 = 67
-	emrComment                uint32 = 70
-	emrExtSelectClipRgn       uint32 = 75
-	emrBitBlt                 uint32 = 76
-	emrStretchBlt             uint32 = 77
-	emrSetDIBitsToDevice      uint32 = 80
-	emrStretchDIBits          uint32 = 81
-	emrExtCreateFontIndirectW uint32 = 82
-	emrExtTextOutA            uint32 = 83
-	emrExtTextOutW            uint32 = 84
-	emrPolyDraw16             uint32 = 92
-	emrAlphaBlend             uint32 = 114
-	emfPlusCommentSig         uint32 = 0x2B464D45
-	emfBrushHatched           uint32 = 2
-	emfBkOpaque               uint32 = 2
-	emfClipAnd                uint32 = 1
-	emfClipOr                 uint32 = 2
-	emfClipXor                uint32 = 3
-	emfClipDiff               uint32 = 4
-	emfClipCopy               uint32 = 5
-	emfEtoOpaque              uint32 = 0x0002
-	emfEtoClipped             uint32 = 0x0004
-	emfEtoGlyphIndex          uint32 = 0x0010
-	emfTextAlignRight         uint32 = 0x0002
-	emfTextAlignCenter        uint32 = 0x0006
-	emfTextAlignBottom        uint32 = 0x0008
-	emfTextAlignBaseline      uint32 = 0x0018
-	emfTextAlignUpdateCP      uint32 = 0x0001
-	emfPtCloseFigure          byte   = 0x01
-	emfPtLineTo               byte   = 0x02
-	emfPtBezierTo             byte   = 0x04
-	emfPtMoveTo               byte   = 0x06
+	emrSetMapMode              uint32 = 17
+	emrSetBkMode               uint32 = 18
+	emrSetTextAlign            uint32 = 22
+	emrSetTextColor            uint32 = 24
+	emrSetBkColor              uint32 = 25
+	emrOffsetClipRgn           uint32 = 26
+	emrExcludeClipRect         uint32 = 29
+	emrIntersectClipRect       uint32 = 30
+	emrScaleViewportExtEx      uint32 = 31
+	emrScaleWindowExtEx        uint32 = 32
+	emrAngleArc                uint32 = 41
+	emrArc                     uint32 = 45
+	emrChord                   uint32 = 46
+	emrPie                     uint32 = 47
+	emrArcTo                   uint32 = 55
+	emrPolyDraw                uint32 = 56
+	emrSetArcDirection         uint32 = 57
+	emrSetMiterLimit           uint32 = 58
+	emrSelectClipPath          uint32 = 67
+	emrComment                 uint32 = 70
+	emrFillRgn                 uint32 = 71
+	emrFrameRgn                uint32 = 72
+	emrPaintRgn                uint32 = 74
+	emrExtSelectClipRgn        uint32 = 75
+	emrBitBlt                  uint32 = 76
+	emrStretchBlt              uint32 = 77
+	emrSetDIBitsToDevice       uint32 = 80
+	emrStretchDIBits           uint32 = 81
+	emrExtCreateFontIndirectW  uint32 = 82
+	emrExtTextOutA             uint32 = 83
+	emrExtTextOutW             uint32 = 84
+	emrPolyDraw16              uint32 = 92
+	emrCreateDIBPatternBrushPt uint32 = 94
+	emrSmallTextOut            uint32 = 108
+	emrAlphaBlend              uint32 = 114
+	emrSetLayout               uint32 = 115
+	emrTransparentBlt          uint32 = 116
+	emrGradientFill            uint32 = 118
+	emfPlusCommentSig          uint32 = 0x2B464D45
+	emfBrushHatched            uint32 = 2
+	emfBkOpaque                uint32 = 2
+	emfClipAnd                 uint32 = 1
+	emfClipOr                  uint32 = 2
+	emfClipXor                 uint32 = 3
+	emfClipDiff                uint32 = 4
+	emfClipCopy                uint32 = 5
+	emfEtoOpaque               uint32 = 0x0002
+	emfEtoClipped              uint32 = 0x0004
+	emfEtoGlyphIndex           uint32 = 0x0010
+	emfEtoSmallChars           uint32 = 0x0100
+	emfEtoNoRect               uint32 = 0x0200
+	emfLayoutRTL               uint32 = 0x0001
+	emfTextAlignRight          uint32 = 0x0002
+	emfTextAlignCenter         uint32 = 0x0006
+	emfTextAlignBottom         uint32 = 0x0008
+	emfTextAlignBaseline       uint32 = 0x0018
+	emfTextAlignUpdateCP       uint32 = 0x0001
+	emfPtCloseFigure           byte   = 0x01
+	emfPtLineTo                byte   = 0x02
+	emfPtBezierTo              byte   = 0x04
+	emfPtMoveTo                byte   = 0x06
+	gdiMapModeText             uint32 = 1
+	gdiMapModeLoMetric         uint32 = 2
+	gdiMapModeHiMetric         uint32 = 3
+	gdiMapModeLoEnglish        uint32 = 4
+	gdiMapModeHiEnglish        uint32 = 5
+	gdiMapModeTwips            uint32 = 6
+	gdiMapModeIsotropic        uint32 = 7
+	gdiMapModeAnisotropic      uint32 = 8
 )
 
 // WMF扩展记录类型常量
 const (
-	wmrSetBkColor         uint16 = 0x0201
-	wmrSetBkMode          uint16 = 0x0102
-	wmrSetTextColor       uint16 = 0x0209
-	wmrSetViewportOrg     uint16 = 0x020D
-	wmrSetViewportExt     uint16 = 0x020E
-	wmrOffsetWindowOrg    uint16 = 0x020F
-	wmrScaleWindowExt     uint16 = 0x0410
-	wmrOffsetViewportOrg  uint16 = 0x0211
-	wmrScaleViewportExt   uint16 = 0x0412
-	wmrExcludeClipRect    uint16 = 0x0415
-	wmrIntersectClipRect  uint16 = 0x0416
-	wmrOffsetClipRgn      uint16 = 0x0220
-	wmrSetTextAlign       uint16 = 0x012E
-	wmrCreateFontIndirect uint16 = 0x02FB
-	wmrTextOut            uint16 = 0x0521
-	wmrArc                uint16 = 0x0817
-	wmrPie                uint16 = 0x081A
-	wmrChord              uint16 = 0x0830
-	wmrDIBBitBlt          uint16 = 0x0940
-	wmrExtTextOut         uint16 = 0x0A32
-	wmrDIBStretchBlt      uint16 = 0x0B41
-	wmrSetDIBToDev        uint16 = 0x0D33
-	wmrStretchDIB         uint16 = 0x0F43
+	wmrSetBkMode             uint16 = 0x0102
+	wmrSetMapMode            uint16 = 0x0103
+	wmrSelectClipRegion      uint16 = 0x012C
+	wmrSetTextAlign          uint16 = 0x012E
+	wmrDIBCreatePatternBrush uint16 = 0x0142
+	wmrSetBkColor            uint16 = 0x0201
+	wmrSetTextColor          uint16 = 0x0209
+	wmrSetViewportOrg        uint16 = 0x020D
+	wmrSetViewportExt        uint16 = 0x020E
+	wmrOffsetWindowOrg       uint16 = 0x020F
+	wmrOffsetViewportOrg     uint16 = 0x0211
+	wmrOffsetClipRgn         uint16 = 0x0220
+	wmrFillRegion            uint16 = 0x0228
+	wmrCreateFontIndirect    uint16 = 0x02FB
+	wmrScaleWindowExt        uint16 = 0x0410
+	wmrScaleViewportExt      uint16 = 0x0412
+	wmrExcludeClipRect       uint16 = 0x0415
+	wmrIntersectClipRect     uint16 = 0x0416
+	wmrTextOut               uint16 = 0x0521
+	wmrPatBlt                uint16 = 0x061D
+	wmrCreateRegion          uint16 = 0x06FF
+	wmrArc                   uint16 = 0x0817
+	wmrPie                   uint16 = 0x081A
+	wmrChord                 uint16 = 0x0830
+	wmrDIBBitBlt             uint16 = 0x0940
+	wmrExtTextOut            uint16 = 0x0A32
+	wmrDIBStretchBlt         uint16 = 0x0B41
+	wmrSetDIBToDev           uint16 = 0x0D33
+	wmrStretchDIB            uint16 = 0x0F43
 )
 
 // EMF+记录类型、对象类型与画刷/像素格式常量
@@ -157,6 +184,7 @@ const (
 	emfpObjImage                    uint8  = 5
 	emfpObjFont                     uint8  = 6
 	emfpObjStringFormat             uint8  = 7
+	emfpObjImageAttributes          uint8  = 8
 	emfpBrushSolid                  uint32 = 0
 	emfpBrushHatch                  uint32 = 1
 	emfpBrushTexture                uint32 = 2
@@ -221,48 +249,54 @@ type mfPen struct {
 
 // mfBrush 描述经典EMF/WMF增强画刷对象
 type mfBrush struct {
-	Null    bool
-	Color   gfxgo.Color
-	Hatched bool
-	Hatch   uint32
+	Null       bool
+	Color      gfxgo.Color
+	Hatched    bool
+	Hatch      uint32
+	PatternImg []byte
+	PatternFmt string
 }
 
 // mfObject 描述经典EMF/WMF句柄对象槽位
 type mfObject struct {
-	Kind  uint8
-	Pen   mfPen
-	Brush mfBrush
-	Font  mfFont
+	Kind   uint8
+	Pen    mfPen
+	Brush  mfBrush
+	Font   mfFont
+	Region gfxgo.Path
 }
 
 // mfDC 描述增强EMF/WMF可压栈恢复的设备上下文状态
 type mfDC struct {
-	winOrgX      float64
-	winOrgY      float64
-	winExtX      float64
-	winExtY      float64
-	vpOrgX       float64
-	vpOrgY       float64
-	vpExtX       float64
-	vpExtY       float64
-	hasWinExt    bool
-	hasVpExt     bool
-	world        gfxgo.Matrix
-	curX         float64
-	curY         float64
-	polyFillMode gfxgo.FillRule
-	arcDirCW     bool
-	miterLimit   float64
-	textColor    gfxgo.Color
-	bkColor      gfxgo.Color
-	bkMode       uint32
-	textAlign    uint32
-	pen          mfPen
-	brush        mfBrush
-	font         mfFont
-	clipDepth    int
-	clipPath     gfxgo.Path
-	hasClip      bool
+	winOrgX       float64
+	winOrgY       float64
+	winExtX       float64
+	winExtY       float64
+	vpOrgX        float64
+	vpOrgY        float64
+	vpExtX        float64
+	vpExtY        float64
+	hasWinExt     bool
+	hasVpExt      bool
+	mapMode       uint32
+	layoutRTL     bool
+	layoutMirrorX float64
+	world         gfxgo.Matrix
+	curX          float64
+	curY          float64
+	polyFillMode  gfxgo.FillRule
+	arcDirCW      bool
+	miterLimit    float64
+	textColor     gfxgo.Color
+	bkColor       gfxgo.Color
+	bkMode        uint32
+	textAlign     uint32
+	pen           mfPen
+	brush         mfBrush
+	font          mfFont
+	clipDepth     int
+	clipPath      gfxgo.Path
+	hasClip       bool
 }
 
 // emfpBrush 描述EMF+对象表中的画刷定义
@@ -285,23 +319,38 @@ type emfpBrush struct {
 	Image          *emfpImage
 }
 
+// emfpCustomCap 描述EMF+画笔自定义箭头或路径端帽
+type emfpCustomCap struct {
+	IsArrow     bool
+	Width       float64
+	Height      float64
+	MiddleInset float64
+	Filled      bool
+	WidthScale  float64
+	BaseInset   float64
+	FillPath    gfxgo.Path
+	LinePath    gfxgo.Path
+}
+
 // emfpPen 描述EMF+对象表中的画笔定义
 type emfpPen struct {
-	Brush      emfpBrush
-	Width      float64
-	Cosmetic   bool
-	Unit       uint32
-	Transform  gfxgo.Matrix
-	HasMat     bool
-	Cap        gfxgo.LineCap
-	Join       gfxgo.LineJoin
-	MiterLimit float64
-	Dashes     []float64
-	DashOffset float64
-	Align      string
-	Compound   string
-	StartCap   uint32
-	EndCap     uint32
+	Brush          emfpBrush
+	Width          float64
+	Cosmetic       bool
+	Unit           uint32
+	Transform      gfxgo.Matrix
+	HasMat         bool
+	Cap            gfxgo.LineCap
+	Join           gfxgo.LineJoin
+	MiterLimit     float64
+	Dashes         []float64
+	DashOffset     float64
+	Align          string
+	Compound       string
+	StartCap       uint32
+	EndCap         uint32
+	CustomStartCap *emfpCustomCap
+	CustomEndCap   *emfpCustomCap
 }
 
 // emfpPath 描述EMF+对象表中的矢量路径
@@ -310,11 +359,12 @@ type emfpPath struct {
 	FillRule gfxgo.FillRule
 }
 
-// emfpRegion 描述EMF+对象表中的区域路径
+// emfpRegion 描述EMF+对象表中的区域路径与补集代数状态
 type emfpRegion struct {
-	Path       gfxgo.Path
-	IsEmpty    bool
-	IsInfinite bool
+	Path         gfxgo.Path
+	IsEmpty      bool
+	IsInfinite   bool
+	IsComplement bool
 }
 
 // emfpImage 描述EMF+对象表中的位图或内嵌图元对象
@@ -338,11 +388,24 @@ type emfpFont struct {
 	Strikeout bool
 }
 
-// emfpStringFormat 描述EMF+对象表中的文本对齐与排版标志
+// emfpStringFormat 描述EMF+对象表中的文本对齐、排版与截断标志
 type emfpStringFormat struct {
 	Flags     uint32
 	Align     uint32
 	LineAlign uint32
+	Trimming  uint32
+}
+
+// emfpImageAttributes 描述EMF+对象表中的图像色彩矩阵、透明色键与包裹属性
+type emfpImageAttributes struct {
+	WrapMode       uint32
+	ClampColor     gfxgo.Color
+	ObjectClamp    int32
+	HasColorMatrix bool
+	ColorMatrix    [20]float64
+	HasColorKey    bool
+	ColorKeyLow    gfxgo.Color
+	ColorKeyHigh   gfxgo.Color
 }
 
 // emfpObject 描述EMF+的64槽位对象表中的单个对象
@@ -355,19 +418,21 @@ type emfpObject struct {
 	Image        emfpImage
 	Font         emfpFont
 	StringFormat emfpStringFormat
+	ImageAttrs   emfpImageAttributes
 }
 
 // emfpState 描述EMF+可保存恢复的图形状态与容器帧
 type emfpState struct {
-	stackID     uint32
-	isContainer bool
-	world       gfxgo.Matrix
-	pageUnit    uint32
-	pageScale   float64
-	container   gfxgo.Matrix
-	clipPath    gfxgo.Path
-	hasClip     bool
-	clipEmpty   bool
+	stackID        uint32
+	isContainer    bool
+	world          gfxgo.Matrix
+	pageUnit       uint32
+	pageScale      float64
+	container      gfxgo.Matrix
+	clipPath       gfxgo.Path
+	hasClip        bool
+	clipEmpty      bool
+	clipComplement bool
 }
 
 // emfpContinueBuf 保存跨记录续传的EMF+对象拼装缓冲
@@ -380,22 +445,23 @@ type emfpContinueBuf struct {
 
 // emfpParser 保存EMF+流式解码器的完整运行时状态
 type emfpParser struct {
-	fonts      *fontCatalog
-	dpiX       float64
-	dpiY       float64
-	pageUnit   uint32
-	pageScale  float64
-	world      gfxgo.Matrix
-	container  gfxgo.Matrix
-	objects    [64]emfpObject
-	states     []emfpState
-	cont       emfpContinueBuf
-	clipDepth  int
-	clipPath   gfxgo.Path
-	hasClip    bool
-	clipEmpty  bool
-	elems      []SceneElement
-	hasContent bool
+	fonts          *fontCatalog
+	dpiX           float64
+	dpiY           float64
+	pageUnit       uint32
+	pageScale      float64
+	world          gfxgo.Matrix
+	container      gfxgo.Matrix
+	objects        [64]emfpObject
+	states         []emfpState
+	cont           emfpContinueBuf
+	clipDepth      int
+	clipPath       gfxgo.Path
+	hasClip        bool
+	clipEmpty      bool
+	clipComplement bool
+	elems          []SceneElement
+	hasContent     bool
 }
 
 // getDefaultMetafileFonts 惰性初始化并返回禁用系统扫描的默认图元与公式字体目录
@@ -407,11 +473,11 @@ func getDefaultMetafileFonts() *fontCatalog {
 	return defaultMetafileFontsInst
 }
 
-// ExpandMetafile 将EMF+/EMF/WMF矢量字节流无损展开为指定尺寸的统一SceneElement切片
-// 入参: data 图元原始字节流, width 目标绘制宽度, height 目标绘制高度
+// expandMetafileCore 使用指定字体目录将EMF+/EMF/WMF矢量字节流展开为指定尺寸的统一SceneElement切片并物化轮廓
+// 入参: data 图元原始字节流, width 目标绘制宽度pt, height 目标绘制高度pt, fonts 生效字体目录
 // 返回: []SceneElement 展开后的场景元素切片, bool 是否识别并展开成功
-func ExpandMetafile(data []byte, width, height float64) ([]SceneElement, bool) {
-	elems, ok := parseMetafileToSceneElements(data, width, height, getDefaultMetafileFonts())
+func expandMetafileCore(data []byte, width, height float64, fonts *fontCatalog) ([]SceneElement, bool) {
+	elems, ok := parseMetafileToSceneElements(data, width, height, fonts)
 	if !ok {
 		return nil, false
 	}
@@ -425,6 +491,28 @@ func ExpandMetafile(data []byte, width, height float64) ([]SceneElement, bool) {
 	}
 	materializeSceneElementsOutlines(elems)
 	return elems, true
+}
+
+// ExpandMetafile 将EMF+/EMF/WMF矢量字节流无损展开为指定尺寸的统一SceneElement切片
+// 入参: data 图元原始字节流, width 目标绘制宽度pt, height 目标绘制高度pt
+// 返回: []SceneElement 展开后的场景元素切片, bool 是否识别并展开成功
+func ExpandMetafile(data []byte, width, height float64) ([]SceneElement, bool) {
+	return expandMetafileCore(data, width, height, getDefaultMetafileFonts())
+}
+
+// ExpandMetafileWithOptions 使用自定义FontOptions字体目录将EMF+/EMF/WMF矢量字节流无损展开为指定尺寸的SceneElement切片
+// 入参: data 图元原始字节流, widthPt 目标绘制宽度pt, heightPt 目标绘制高度pt, opts 外部字体查找配置
+// 返回: []SceneElement 展开后的场景元素切片, error 格式不支持或展开失败错误
+func ExpandMetafileWithOptions(data []byte, widthPt, heightPt float64, opts FontOptions) ([]SceneElement, error) {
+	if len(data) == 0 {
+		return nil, fmt.Errorf("%w: empty metafile data", ErrUnsupportedFormat)
+	}
+	fonts := newFontCatalogWithOptions(opts, nil)
+	elems, ok := expandMetafileCore(data, widthPt, heightPt, fonts)
+	if !ok {
+		return nil, fmt.Errorf("%w: unsupported or invalid metafile", ErrUnsupportedFormat)
+	}
+	return elems, nil
 }
 
 // parseMetafileToSceneElements 统一识别EMF+双流、经典EMF与WMF并展开为高保真SceneElement切片
@@ -1155,11 +1243,23 @@ func emfpParsePenObject(b []byte) (emfpPen, bool) {
 	}
 	if pFlags&0x0800 != 0 && off+4 <= len(b) {
 		sz := int(binary.LittleEndian.Uint32(b[off : off+4]))
-		off += 4 + sz
+		off += 4
+		if sz > 0 && off+sz <= len(b) {
+			if cc, ok := emfpParseCustomLineCap(b[off : off+sz]); ok {
+				pen.CustomStartCap = cc
+			}
+			off += sz
+		}
 	}
 	if pFlags&0x1000 != 0 && off+4 <= len(b) {
 		sz := int(binary.LittleEndian.Uint32(b[off : off+4]))
-		off += 4 + sz
+		off += 4
+		if sz > 0 && off+sz <= len(b) {
+			if cc, ok := emfpParseCustomLineCap(b[off : off+sz]); ok {
+				pen.CustomEndCap = cc
+			}
+			off += sz
+		}
 	}
 	if len(pen.Dashes) == 0 && lineStyle >= 1 && lineStyle <= 4 {
 		pen.Dashes = gdiPenDashes(lineStyle, pen.Width)
@@ -1174,6 +1274,84 @@ func emfpParsePenObject(b []byte) (emfpPen, bool) {
 		pen.Brush = emfpBrush{Kind: emfpBrushSolid, Color: gfxgo.Black}
 	}
 	return pen, true
+}
+
+// emfpParseCustomLineCap 解析EmfPlusCustomLineCapData（支持AdjustableArrow可调箭头与自定义路径端帽）
+// 入参: b 自定义端帽原始字节
+// 返回: *emfpCustomCap 解码后的自定义端帽指针, bool 是否解码成功
+func emfpParseCustomLineCap(b []byte) (*emfpCustomCap, bool) {
+	if len(b) < 12 {
+		return nil, false
+	}
+	capType := binary.LittleEndian.Uint32(b[4:8])
+	if capType == 1 {
+		if len(b) < 24 {
+			return nil, false
+		}
+		w := readF32LE(b[8:12])
+		h := readF32LE(b[12:16])
+		midInset := readF32LE(b[16:20])
+		filled := binary.LittleEndian.Uint32(b[20:24]) != 0
+		wScale := 1.0
+		if len(b) >= 44 {
+			if ws := readF32LE(b[40:44]); ws > 0 {
+				wScale = ws
+			}
+		}
+		if w <= 0 {
+			w = 3.0
+		}
+		if h <= 0 {
+			h = 3.0
+		}
+		return &emfpCustomCap{
+			IsArrow:     true,
+			Width:       w,
+			Height:      h,
+			MiddleInset: midInset,
+			Filled:      filled,
+			WidthScale:  wScale,
+		}, true
+	}
+	if len(b) < 56 {
+		return nil, false
+	}
+	cFlags := binary.LittleEndian.Uint32(b[8:12])
+	baseInset := readF32LE(b[16:20])
+	wScale := readF32LE(b[36:40])
+	if wScale <= 0 {
+		wScale = 1.0
+	}
+	cc := &emfpCustomCap{
+		WidthScale: wScale,
+		BaseInset:  baseInset,
+	}
+	off := 56
+	if cFlags&0x0001 != 0 && off+4 <= len(b) {
+		sz := int(binary.LittleEndian.Uint32(b[off : off+4]))
+		off += 4
+		if sz > 0 && off+sz <= len(b) {
+			if po, ok := emfpParsePathObject(b[off : off+sz]); ok {
+				cc.FillPath = po.Path
+				cc.Filled = true
+			}
+			off += sz
+		}
+	}
+	if cFlags&0x0002 != 0 && off+4 <= len(b) {
+		sz := int(binary.LittleEndian.Uint32(b[off : off+4]))
+		off += 4
+		if sz > 0 && off+sz <= len(b) {
+			if po, ok := emfpParsePathObject(b[off : off+sz]); ok {
+				cc.LinePath = po.Path
+			}
+			off += sz
+		}
+	}
+	if cc.FillPath.Empty() && cc.LinePath.Empty() {
+		return nil, false
+	}
+	return cc, true
 }
 
 // emfpLineCapFromGDIPlus 将GDI+线帽常量映射为gfxgo.LineCap
@@ -1201,6 +1379,137 @@ func emfpParseRegionObject(b []byte) (emfpRegion, bool) {
 	return reg, ok
 }
 
+// emfpNormalizeRegion 规范化EMF+区域对象的空集、无限集与补集一致状态
+// 入参: r 原始区域对象
+// 返回: emfpRegion 规范化后的区域对象
+func emfpNormalizeRegion(r emfpRegion) emfpRegion {
+	if r.IsInfinite {
+		return emfpRegion{IsInfinite: true, IsComplement: true}
+	}
+	if r.IsEmpty {
+		return emfpRegion{IsEmpty: true}
+	}
+	if r.IsComplement {
+		if r.Path.Empty() {
+			return emfpRegion{IsInfinite: true, IsComplement: true}
+		}
+		return emfpRegion{Path: r.Path, IsComplement: true}
+	}
+	if r.Path.Empty() {
+		return emfpRegion{IsEmpty: true}
+	}
+	return emfpRegion{Path: r.Path}
+}
+
+// emfpInvertRegion 对EMF+区域对象执行全平面求补运算
+// 入参: r 原始区域对象
+// 返回: emfpRegion 求补后的区域对象
+func emfpInvertRegion(r emfpRegion) emfpRegion {
+	n := emfpNormalizeRegion(r)
+	if n.IsInfinite {
+		return emfpRegion{IsEmpty: true}
+	}
+	if n.IsEmpty {
+		return emfpRegion{IsInfinite: true, IsComplement: true}
+	}
+	return emfpNormalizeRegion(emfpRegion{Path: n.Path, IsComplement: !n.IsComplement})
+}
+
+// emfpPathBoolOp 对两条有限矢量路径执行布尔运算并处理空路径快捷情况
+// 入参: a 左操作数路径, b 右操作数路径, op 布尔运算类型
+// 返回: gfxgo.Path 组合结果路径
+func emfpPathBoolOp(a, b gfxgo.Path, op gfxgo.BoolOp) gfxgo.Path {
+	switch op {
+	case gfxgo.BoolIntersect:
+		if a.Empty() || b.Empty() {
+			return gfxgo.Path{}
+		}
+	case gfxgo.BoolUnion, gfxgo.BoolXor:
+		if a.Empty() {
+			return b
+		}
+		if b.Empty() {
+			return a
+		}
+	case gfxgo.BoolSubtract:
+		if a.Empty() {
+			return gfxgo.Path{}
+		}
+		if b.Empty() {
+			return a
+		}
+	}
+	if comb, err := gfxgo.Combine(a, b, op, 0.25); err == nil {
+		return comb
+	}
+	var pb gfxgo.PathBuilder
+	pb.AddPath(a, gfxgo.Identity())
+	if op == gfxgo.BoolUnion || op == gfxgo.BoolXor {
+		pb.AddPath(b, gfxgo.Identity())
+	}
+	return pb.Build()
+}
+
+// emfpCombineRegions 按EMF+ RegionNode与CombineMode统一语义对两个区域执行封闭布尔组合（0=Replace,1=Intersect,2=Union,3=Xor,4=Exclude,5=Complement）
+// 入参: left 原区域或左子节点, right 新区域或右子节点, mode 组合模式枚举
+// 返回: emfpRegion 组合并规范化后的区域对象
+func emfpCombineRegions(left, right emfpRegion, mode uint8) emfpRegion {
+	l := emfpNormalizeRegion(left)
+	r := emfpNormalizeRegion(right)
+	switch mode {
+	case 0:
+		return r
+	case 4:
+		return emfpCombineRegions(l, emfpInvertRegion(r), 1)
+	case 5:
+		return emfpCombineRegions(r, emfpInvertRegion(l), 1)
+	case 1:
+		switch {
+		case !l.IsComplement && !r.IsComplement:
+			return emfpNormalizeRegion(emfpRegion{Path: emfpPathBoolOp(l.Path, r.Path, gfxgo.BoolIntersect)})
+		case l.IsComplement && !r.IsComplement:
+			return emfpNormalizeRegion(emfpRegion{Path: emfpPathBoolOp(r.Path, l.Path, gfxgo.BoolSubtract)})
+		case !l.IsComplement && r.IsComplement:
+			return emfpNormalizeRegion(emfpRegion{Path: emfpPathBoolOp(l.Path, r.Path, gfxgo.BoolSubtract)})
+		default:
+			return emfpNormalizeRegion(emfpRegion{Path: emfpPathBoolOp(l.Path, r.Path, gfxgo.BoolUnion), IsComplement: true})
+		}
+	case 2:
+		switch {
+		case !l.IsComplement && !r.IsComplement:
+			return emfpNormalizeRegion(emfpRegion{Path: emfpPathBoolOp(l.Path, r.Path, gfxgo.BoolUnion)})
+		case l.IsComplement && !r.IsComplement:
+			return emfpNormalizeRegion(emfpRegion{Path: emfpPathBoolOp(l.Path, r.Path, gfxgo.BoolSubtract), IsComplement: true})
+		case !l.IsComplement && r.IsComplement:
+			return emfpNormalizeRegion(emfpRegion{Path: emfpPathBoolOp(r.Path, l.Path, gfxgo.BoolSubtract), IsComplement: true})
+		default:
+			return emfpNormalizeRegion(emfpRegion{Path: emfpPathBoolOp(l.Path, r.Path, gfxgo.BoolIntersect), IsComplement: true})
+		}
+	case 3:
+		return emfpNormalizeRegion(emfpRegion{
+			Path:         emfpPathBoolOp(l.Path, r.Path, gfxgo.BoolXor),
+			IsComplement: l.IsComplement != r.IsComplement,
+		})
+	default:
+		return l
+	}
+}
+
+// emfpComplementClipPath 将补集区域挖空路径转换为带外框的大包围盒减法矢量路径
+// 入参: hole 被排除的有限区域路径
+// 返回: gfxgo.Path 外框减去被排除区域后的有效矢量路径
+func emfpComplementClipPath(hole gfxgo.Path) gfxgo.Path {
+	if hole.Empty() {
+		return gfxgo.Path{}
+	}
+	b := hole.Bounds()
+	span := math.Max(math.Abs(b.Min.X), math.Abs(b.Max.X)) + math.Max(math.Abs(b.Min.Y), math.Abs(b.Max.Y))
+	pad := math.Max(1e6, span+1e5)
+	var outerPB gfxgo.PathBuilder
+	outerPB.AddRect(gfxgo.Rect{Min: gfxgo.Pt(-pad, -pad), Max: gfxgo.Pt(pad, pad)})
+	return emfpPathBoolOp(outerPB.Build(), hole, gfxgo.BoolSubtract)
+}
+
 // emfpParseRegionNode 解码单个EmfPlusRegionNode及其左右子节点
 // 入参: b 区域对象字节切片, off 当前节点起始偏移
 // 返回: emfpRegion 解码后的区域节点, int 节点结束后的字节偏移, bool 是否解码成功
@@ -1221,7 +1530,7 @@ func emfpParseRegionNode(b []byte, off int) (emfpRegion, int, bool) {
 		h := readF32LE(b[off+12 : off+16])
 		var pb gfxgo.PathBuilder
 		pb.AddRect(normalizeRectBounds(x, y, x+w, y+h))
-		return emfpRegion{Path: pb.Build()}, off + 16, true
+		return emfpNormalizeRegion(emfpRegion{Path: pb.Build()}), off + 16, true
 	case 0x10000002:
 		if off+4 > len(b) {
 			return emfpRegion{}, off, false
@@ -1235,11 +1544,11 @@ func emfpParseRegionNode(b []byte, off int) (emfpRegion, int, bool) {
 		if !ok {
 			return emfpRegion{IsEmpty: true}, off + sz, true
 		}
-		return emfpRegion{Path: po.Path}, off + sz, true
+		return emfpNormalizeRegion(emfpRegion{Path: po.Path}), off + sz, true
 	case 0x10000003:
 		return emfpRegion{IsEmpty: true}, off, true
 	case 0x10000004:
-		return emfpRegion{IsInfinite: true}, off, true
+		return emfpRegion{IsInfinite: true, IsComplement: true}, off, true
 	case 1, 2, 3, 4, 5:
 		left, nextOff, ok1 := emfpParseRegionNode(b, off)
 		if !ok1 {
@@ -1249,47 +1558,7 @@ func emfpParseRegionNode(b []byte, off int) (emfpRegion, int, bool) {
 		if !ok2 {
 			return emfpRegion{}, nextOff, false
 		}
-		if left.IsInfinite {
-			return right, endOff, true
-		}
-		if right.IsInfinite {
-			return left, endOff, true
-		}
-		if left.IsEmpty && (nodeType == 1 || nodeType == 4) {
-			return emfpRegion{IsEmpty: true}, endOff, true
-		}
-		if left.IsEmpty {
-			return right, endOff, true
-		}
-		if right.IsEmpty {
-			if nodeType == 1 || nodeType == 5 {
-				return emfpRegion{IsEmpty: true}, endOff, true
-			}
-			return left, endOff, true
-		}
-		var op gfxgo.BoolOp
-		switch nodeType {
-		case 1:
-			op = gfxgo.BoolIntersect
-		case 2:
-			op = gfxgo.BoolUnion
-		case 3:
-			op = gfxgo.BoolXor
-		case 4:
-			op = gfxgo.BoolSubtract
-		case 5:
-			left, right = right, left
-			op = gfxgo.BoolSubtract
-		}
-		if combined, err := gfxgo.Combine(left.Path, right.Path, op, 0.25); err == nil {
-			return emfpRegion{Path: combined, IsEmpty: combined.Empty()}, endOff, true
-		}
-		var pb gfxgo.PathBuilder
-		pb.AddPath(left.Path, gfxgo.Identity())
-		if nodeType == 2 || nodeType == 3 {
-			pb.AddPath(right.Path, gfxgo.Identity())
-		}
-		return emfpRegion{Path: pb.Build()}, endOff, true
+		return emfpCombineRegions(left, right, uint8(nodeType)), endOff, true
 	}
 	return emfpRegion{IsEmpty: true}, off, false
 }
@@ -1559,18 +1828,343 @@ func emfpParseFontObject(b []byte) (emfpFont, bool) {
 	}, true
 }
 
-// emfpParseStringFormatObject 解码EmfPlusStringFormat对象
+// emfpParseStringFormatObject 解码EmfPlusStringFormat对象（含对齐与StringTrimming截断模式）
 // 入参: b EmfPlusStringFormat对象原始字节
 // 返回: emfpStringFormat 解码后的文本格式对象, bool 是否解码成功
 func emfpParseStringFormatObject(b []byte) (emfpStringFormat, bool) {
 	if len(b) < 20 {
 		return emfpStringFormat{}, false
 	}
-	return emfpStringFormat{
+	sf := emfpStringFormat{
 		Flags:     binary.LittleEndian.Uint32(b[4:8]),
 		Align:     binary.LittleEndian.Uint32(b[12:16]),
 		LineAlign: binary.LittleEndian.Uint32(b[16:20]),
-	}, true
+	}
+	if len(b) >= 52 {
+		sf.Trimming = binary.LittleEndian.Uint32(b[48:52])
+	}
+	return sf, true
+}
+
+// emfpParseImageAttributesObject 解码EmfPlusImageAttributes对象（含WrapMode、ColorMatrix与ColorKey）
+// 入参: b EmfPlusImageAttributes对象原始字节
+// 返回: emfpImageAttributes 解码后的图像属性对象, bool 是否解码成功
+func emfpParseImageAttributesObject(b []byte) (emfpImageAttributes, bool) {
+	if len(b) < 24 {
+		return emfpImageAttributes{}, false
+	}
+	ia := emfpImageAttributes{
+		WrapMode:    binary.LittleEndian.Uint32(b[8:12]),
+		ClampColor:  emfpARGBToColor(binary.LittleEndian.Uint32(b[12:16])),
+		ObjectClamp: int32(binary.LittleEndian.Uint32(b[16:20])),
+	}
+	if len(b) >= 28 {
+		extFlags := binary.LittleEndian.Uint32(b[24:28])
+		off := 28
+		if extFlags&0x01 != 0 && off+100 <= len(b) {
+			var gdiMat [5][5]float64
+			for r := 0; r < 5; r++ {
+				for c := 0; c < 5; c++ {
+					gdiMat[r][c] = readF32LE(b[off : off+4])
+					off += 4
+				}
+			}
+			for r := 0; r < 4; r++ {
+				for c := 0; c < 4; c++ {
+					ia.ColorMatrix[r*5+c] = gdiMat[c][r]
+				}
+				ia.ColorMatrix[r*5+4] = gdiMat[4][r]
+			}
+			ia.HasColorMatrix = true
+		}
+		if extFlags&0x02 != 0 && off+8 <= len(b) {
+			ia.ColorKeyLow = emfpARGBToColor(binary.LittleEndian.Uint32(b[off : off+4]))
+			ia.ColorKeyHigh = emfpARGBToColor(binary.LittleEndian.Uint32(b[off+4 : off+8]))
+			ia.HasColorKey = true
+		}
+	}
+	return ia, true
+}
+
+// emfpImageAttributesToSceneEffects 将EMF+图像属性对象转换为SceneImageEffects配置
+// 入参: ia EMF+图像属性对象
+// 返回: *SceneImageEffects 转换后的图像特效指针，无有效调色或色键时返回nil
+func emfpImageAttributesToSceneEffects(ia emfpImageAttributes) *SceneImageEffects {
+	if !ia.HasColorMatrix && !ia.HasColorKey {
+		return nil
+	}
+	eff := &SceneImageEffects{}
+	if ia.HasColorMatrix {
+		cm := ia.ColorMatrix
+		eff.ColorMatrix = &cm
+	}
+	if ia.HasColorKey {
+		lo := ia.ColorKeyLow
+		hi := ia.ColorKeyHigh
+		trans := gfxgo.Transparent
+		eff.ColorFrom = &lo
+		eff.ColorKeyHigh = &hi
+		eff.ColorTo = &trans
+	}
+	return eff
+}
+
+// parseEMFRgnDataPath 将GDI RGNDATA结构中的矩形列表解码为联合矢量路径
+// 入参: rgn RGNDATA原始字节切片
+// 返回: gfxgo.Path 区域联合路径
+func parseEMFRgnDataPath(rgn []byte) gfxgo.Path {
+	if len(rgn) < 32 {
+		return gfxgo.Path{}
+	}
+	rCount := int(binary.LittleEndian.Uint32(rgn[8:12]))
+	var pb gfxgo.PathBuilder
+	for i := 0; i < rCount && 32+(i+1)*16 <= len(rgn); i++ {
+		ro := 32 + i*16
+		x0 := float64(int32(binary.LittleEndian.Uint32(rgn[ro : ro+4])))
+		y0 := float64(int32(binary.LittleEndian.Uint32(rgn[ro+4 : ro+8])))
+		x1 := float64(int32(binary.LittleEndian.Uint32(rgn[ro+8 : ro+12])))
+		y1 := float64(int32(binary.LittleEndian.Uint32(rgn[ro+12 : ro+16])))
+		pb.AddRect(normalizeRectBounds(x0, y0, x1, y1))
+	}
+	return pb.Build()
+}
+
+// emfpOpenSubpathEnds 提取开放子路径的起止端点及其朝外切向向量供自定义端帽与箭头使用
+// 入参: p 设备坐标系下的矢量路径
+// 返回: [][4]gfxgo.Point 每个开放子路径的[headTip, headDir, tailTip, tailDir]集合
+func emfpOpenSubpathEnds(p gfxgo.Path) [][4]gfxgo.Point {
+	var out [][4]gfxgo.Point
+	var pts []gfxgo.Point
+	flush := func(closed bool) {
+		if closed || len(pts) < 2 {
+			pts = pts[:0]
+			return
+		}
+		headTip := pts[0]
+		var headDir gfxgo.Point
+		for i := 1; i < len(pts); i++ {
+			d := headTip.Sub(pts[i])
+			if d.LenSq() > 1e-10 {
+				headDir = d
+				break
+			}
+		}
+		tailTip := pts[len(pts)-1]
+		var tailDir gfxgo.Point
+		for i := len(pts) - 2; i >= 0; i-- {
+			d := tailTip.Sub(pts[i])
+			if d.LenSq() > 1e-10 {
+				tailDir = d
+				break
+			}
+		}
+		if headDir.LenSq() > 1e-10 && tailDir.LenSq() > 1e-10 {
+			out = append(out, [4]gfxgo.Point{headTip, headDir, tailTip, tailDir})
+		}
+		pts = pts[:0]
+	}
+	for seg := range p.Segments() {
+		switch seg.Verb {
+		case gfxgo.VerbMove:
+			flush(false)
+			pts = append(pts, seg.P0)
+		case gfxgo.VerbLine:
+			pts = append(pts, seg.P0)
+		case gfxgo.VerbQuad, gfxgo.VerbConic:
+			pts = append(pts, seg.P0, seg.P1)
+		case gfxgo.VerbCubic:
+			pts = append(pts, seg.P0, seg.P1, seg.P2)
+		case gfxgo.VerbClose:
+			flush(true)
+		}
+	}
+	flush(false)
+	return out
+}
+
+// buildEMFPCapElements 为单条路径端点生成EMF+自定义端帽或标准锚点端帽场景元素
+// 入参: tip 端点坐标, dir 朝外切向向量, stdCap 标准线帽常量, custom 可选自定义端帽指针, strokeW 描边线宽, paint 描边画刷
+// 返回: []SceneElement 端帽场景元素切片
+func buildEMFPCapElements(tip, dir gfxgo.Point, stdCap uint32, custom *emfpCustomCap, strokeW float64, paint ScenePaint) []SceneElement {
+	if strokeW <= 0 || dir.LenSq() <= 1e-10 {
+		return nil
+	}
+	u := dir.Norm()
+	perp := gfxgo.Pt(-u.Y, u.X)
+	if custom != nil {
+		sc := math.Max(strokeW*custom.WidthScale, 0.5)
+		if custom.IsArrow {
+			halfW := custom.Width * sc * 0.5
+			h := custom.Height * sc
+			inset := math.Max(0, math.Min(custom.MiddleInset*sc, h*0.9))
+			back := tip.Sub(u.Scale(h))
+			var pb gfxgo.PathBuilder
+			pb.MoveTo(tip)
+			pb.LineTo(back.Add(perp.Scale(halfW)))
+			if inset > 1e-4 {
+				pb.LineTo(tip.Sub(u.Scale(h - inset)))
+			}
+			pb.LineTo(back.Sub(perp.Scale(halfW)))
+			pb.Close()
+			p := pb.Build()
+			if custom.Filled {
+				return []SceneElement{{Kind: SceneElementPath, Path: &ScenePath{Path: p, Fill: paint, FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1}}}
+			}
+			return []SceneElement{{Kind: SceneElementPath, Path: &ScenePath{Path: p, Stroke: &SceneStroke{Paint: paint, Width: math.Max(strokeW*0.75, 0.5), Cap: gfxgo.CapRound, Join: gfxgo.JoinMiter, MiterLimit: 8}, Matrix: gfxgo.Identity(), Opacity: 1}}}
+		}
+		ang := math.Atan2(u.Y, u.X) - math.Pi*0.5
+		cm := gfxgo.Translate(tip.X, tip.Y).Mul(gfxgo.Rotate(ang)).Mul(gfxgo.Scale(sc, sc))
+		var out []SceneElement
+		if !custom.FillPath.Empty() {
+			out = append(out, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: custom.FillPath.Transform(cm), Fill: paint, FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1}})
+		}
+		if !custom.LinePath.Empty() {
+			out = append(out, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: custom.LinePath.Transform(cm), Stroke: &SceneStroke{Paint: paint, Width: math.Max(strokeW*0.75, 0.5), Cap: gfxgo.CapRound, Join: gfxgo.JoinMiter, MiterLimit: 8}, Matrix: gfxgo.Identity(), Opacity: 1}})
+		}
+		return out
+	}
+	var endType string
+	switch stdCap & 0xFF {
+	case 0x11:
+		var pb gfxgo.PathBuilder
+		r := strokeW * 1.25
+		pb.MoveTo(tip.Add(u.Scale(r)).Add(perp.Scale(r)))
+		pb.LineTo(tip.Add(u.Scale(r)).Sub(perp.Scale(r)))
+		pb.LineTo(tip.Sub(u.Scale(r)).Sub(perp.Scale(r)))
+		pb.LineTo(tip.Sub(u.Scale(r)).Add(perp.Scale(r)))
+		pb.Close()
+		return []SceneElement{{Kind: SceneElementPath, Path: &ScenePath{Path: pb.Build(), Fill: paint, FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1}}}
+	case 0x12:
+		endType = "oval"
+	case 0x13:
+		endType = "diamond"
+	case 0x14:
+		endType = "triangle"
+	default:
+		return nil
+	}
+	arrow, strokeOnly := buildLineArrowHeadEx(tip, dir, dmlLineEnd{Type: endType, Width: "med", Length: "med"}, strokeW)
+	if arrow.Empty() {
+		return nil
+	}
+	if strokeOnly {
+		return []SceneElement{{Kind: SceneElementPath, Path: &ScenePath{Path: arrow, Stroke: &SceneStroke{Paint: paint, Width: strokeW, Cap: gfxgo.CapRound, Join: gfxgo.JoinMiter, MiterLimit: 8}, Matrix: gfxgo.Identity(), Opacity: 1}}}
+	}
+	return []SceneElement{{Kind: SceneElementPath, Path: &ScenePath{Path: arrow, Fill: paint, FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1}}}
+}
+
+// wrapEMFPTextLines 在有界宽度内对单段文本执行自动换行
+// 入参: fonts 字体目录, fam 字体族名, bold 是否粗体, italic 是否斜体, fontSize 字号pt, para 段落文本, maxW 最大行宽
+// 返回: []string 折行后的文本行切片
+func wrapEMFPTextLines(fonts *fontCatalog, fam string, bold, italic bool, fontSize float64, para string, maxW float64) []string {
+	if para == "" || maxW <= 0 || fonts.measureText(fam, bold, italic, fontSize, para) <= maxW {
+		return []string{para}
+	}
+	runes := []rune(para)
+	var out []string
+	start := 0
+	for start < len(runes) {
+		end := start
+		lastBreak := -1
+		for end < len(runes) {
+			cand := string(runes[start : end+1])
+			if fonts.measureText(fam, bold, italic, fontSize, cand) > maxW {
+				break
+			}
+			r := runes[end]
+			if r == ' ' || r == '\t' || r == '-' || isCJKRune(r) {
+				lastBreak = end + 1
+			}
+			end++
+		}
+		if end == start {
+			end = start + 1
+		} else if end < len(runes) && lastBreak > start {
+			end = lastBreak
+		}
+		line := strings.TrimRight(string(runes[start:end]), " \t")
+		if line == "" {
+			line = string(runes[start:end])
+		}
+		out = append(out, line)
+		start = end
+		for start < len(runes) && (runes[start] == ' ' || runes[start] == '\t') {
+			start++
+		}
+	}
+	return out
+}
+
+// trimEMFPTextLine 按GDI+ StringTrimming模式对超出宽度的单行文本执行字符、词或省略号截断
+// 入参: fonts 字体目录, fam 字体族名, bold 是否粗体, italic 是否斜体, fontSize 字号pt, line 原文本行, maxW 最大可用宽度, trimming GDI+截断模式(1..5), forceEllipsis 是否强制追加省略号
+// 返回: string 截断后的文本行
+func trimEMFPTextLine(fonts *fontCatalog, fam string, bold, italic bool, fontSize float64, line string, maxW float64, trimming uint32, forceEllipsis bool) string {
+	if line == "" || maxW <= 0 || trimming == 0 {
+		return line
+	}
+	if !forceEllipsis && fonts.measureText(fam, bold, italic, fontSize, line) <= maxW {
+		return line
+	}
+	runes := []rune(line)
+	const ell = "\u2026"
+	fitPrefix := func(rs []rune, suffix string) string {
+		lo, hi := 0, len(rs)
+		for lo < hi {
+			mid := (lo + hi + 1) / 2
+			if fonts.measureText(fam, bold, italic, fontSize, string(rs[:mid])+suffix) <= maxW {
+				lo = mid
+			} else {
+				hi = mid - 1
+			}
+		}
+		return string(rs[:lo])
+	}
+	trimWord := func(s string) string {
+		s = strings.TrimRight(s, " \t")
+		if idx := strings.LastIndexAny(s, " \t"); idx > 0 {
+			return strings.TrimRight(s[:idx], " \t")
+		}
+		return s
+	}
+	switch trimming {
+	case 1:
+		return fitPrefix(runes, "")
+	case 2:
+		pre := fitPrefix(runes, "")
+		if len(pre) < len(line) {
+			return trimWord(pre)
+		}
+		return pre
+	case 3:
+		pre := strings.TrimRight(fitPrefix(runes, ell), " \t")
+		return pre + ell
+	case 4:
+		pre := fitPrefix(runes, ell)
+		if len(pre) < len(line) {
+			pre = trimWord(pre)
+		}
+		return pre + ell
+	case 5:
+		if fonts.measureText(fam, bold, italic, fontSize, ell) > maxW {
+			return ell
+		}
+		head, tail := 0, 0
+		for head+tail < len(runes) {
+			nh, nt := head, tail
+			if head <= tail {
+				nh++
+			} else {
+				nt++
+			}
+			cand := string(runes[:nh]) + ell + string(runes[len(runes)-nt:])
+			if fonts.measureText(fam, bold, italic, fontSize, cand) > maxW {
+				break
+			}
+			head, tail = nh, nt
+		}
+		return string(runes[:head]) + ell + string(runes[len(runes)-tail:])
+	}
+	return line
 }
 
 // lerpColor 按归一化插值系数在两个gfxgo.Color之间线性插值
@@ -1848,6 +2442,7 @@ func extractDIBCropRect(bmi []byte, srcX, srcY, srcW, srcH float64) gfxgo.Rect {
 // 返回: mfDC 初始化后的默认设备上下文
 func mfDefaultDC() mfDC {
 	return mfDC{
+		mapMode:      gdiMapModeText,
 		world:        gfxgo.Identity(),
 		polyFillMode: gfxgo.FillEvenOdd,
 		miterLimit:   10.0,
@@ -1896,12 +2491,28 @@ func mfStockObject(idx uint32) (mfObject, bool) {
 // 返回: []SceneElement 归一化后的场景元素切片, bool 是否解析出有效元素
 func parseClassicEMFToScene(data []byte, headerBounds gfxgo.Rect, targetW, targetH float64, fonts *fontCatalog) ([]SceneElement, bool) {
 	dc := mfDefaultDC()
+	if !headerBounds.Empty() {
+		dc.layoutMirrorX = headerBounds.Min.X + headerBounds.Max.X
+	}
 	var dcStack []mfDC
 	objects := make(map[uint32]mfObject)
 	var elems []SceneElement
 	var pathBuilder gfxgo.PathBuilder
 	inPath := false
 	pathHasPt := false
+	resolveEMFBrush := func(ih uint32) (mfBrush, bool) {
+		var obj mfObject
+		var ok bool
+		if (ih & emfStockMask) != 0 {
+			obj, ok = mfStockObject(ih & ^emfStockMask)
+		} else {
+			obj, ok = objects[ih]
+		}
+		if !ok || obj.Kind != 2 {
+			return mfBrush{}, false
+		}
+		return obj.Brush, true
+	}
 	popClipsTo := func(target int) {
 		for dc.clipDepth > target {
 			elems = append(elems, SceneElement{Kind: SceneElementClipPop})
@@ -2030,6 +2641,14 @@ func parseClassicEMFToScene(data []byte, headerBounds gfxgo.Rect, targetW, targe
 		switch recType {
 		case emrEOF:
 			pos = len(data)
+		case emrSetMapMode:
+			if len(rec) >= 12 {
+				dc.applyMapMode(binary.LittleEndian.Uint32(rec[8:12]))
+			}
+		case emrSetLayout:
+			if len(rec) >= 12 {
+				dc.layoutRTL = (binary.LittleEndian.Uint32(rec[8:12]) & emfLayoutRTL) != 0
+			}
 		case emrSetBkMode:
 			if len(rec) >= 12 {
 				dc.bkMode = binary.LittleEndian.Uint32(rec[8:12])
@@ -2190,18 +2809,79 @@ func parseClassicEMFToScene(data []byte, headerBounds gfxgo.Rect, targetW, targe
 				if rgnSize == 0 && mode == emfClipCopy {
 					applyClip(gfxgo.Path{}, emfClipCopy)
 				} else if rgnSize >= 32 && 16+rgnSize <= len(rec) {
-					rgn := rec[16 : 16+rgnSize]
-					rCount := int(binary.LittleEndian.Uint32(rgn[8:12]))
-					var pb gfxgo.PathBuilder
-					for i := 0; i < rCount && 32+(i+1)*16 <= len(rgn); i++ {
-						ro := 32 + i*16
-						x0 := float64(int32(binary.LittleEndian.Uint32(rgn[ro : ro+4])))
-						y0 := float64(int32(binary.LittleEndian.Uint32(rgn[ro+4 : ro+8])))
-						x1 := float64(int32(binary.LittleEndian.Uint32(rgn[ro+8 : ro+12])))
-						y1 := float64(int32(binary.LittleEndian.Uint32(rgn[ro+12 : ro+16])))
-						pb.AddRect(normalizeRectBounds(x0, y0, x1, y1))
+					applyClip(parseEMFRgnDataPath(rec[16:16+rgnSize]), mode)
+				}
+			}
+		case emrFillRgn:
+			if len(rec) >= 32 {
+				rgnSize := int(binary.LittleEndian.Uint32(rec[24:28]))
+				ihBrush := binary.LittleEndian.Uint32(rec[28:32])
+				if rgnSize >= 32 && 32+rgnSize <= len(rec) {
+					if rPath := parseEMFRgnDataPath(rec[32 : 32+rgnSize]); !rPath.Empty() {
+						if br, ok := resolveEMFBrush(ihBrush); ok && !br.Null {
+							tmpDC := dc
+							tmpDC.brush = br
+							if paint := tmpDC.brushPaint(); paint.Kind != ScenePaintNone {
+								elems = append(elems, SceneElement{
+									Kind: SceneElementPath,
+									Path: &ScenePath{Path: rPath, Fill: paint, FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1},
+								})
+							}
+						}
 					}
-					applyClip(pb.Build(), mode)
+				}
+			}
+		case emrFrameRgn:
+			if len(rec) >= 40 {
+				rgnSize := int(binary.LittleEndian.Uint32(rec[24:28]))
+				ihBrush := binary.LittleEndian.Uint32(rec[28:32])
+				swX := math.Abs(float64(int32(binary.LittleEndian.Uint32(rec[32:36]))))
+				swY := math.Abs(float64(int32(binary.LittleEndian.Uint32(rec[36:40]))))
+				if rgnSize >= 32 && 40+rgnSize <= len(rec) {
+					if rPath := parseEMFRgnDataPath(rec[40 : 40+rgnSize]); !rPath.Empty() {
+						if br, ok := resolveEMFBrush(ihBrush); ok && !br.Null {
+							tmpDC := dc
+							tmpDC.brush = br
+							if paint := tmpDC.brushPaint(); paint.Kind != ScenePaintNone {
+								w := math.Max(0.5*(swX+swY), 1.0)
+								elems = append(elems, SceneElement{
+									Kind: SceneElementPath,
+									Path: &ScenePath{
+										Path:     rPath,
+										FillRule: gfxgo.FillNonZero,
+										Stroke:   &SceneStroke{Paint: paint, Width: w, Cap: gfxgo.CapSquare, Join: gfxgo.JoinMiter, MiterLimit: dc.miterLimit},
+										Matrix:   gfxgo.Identity(),
+										Opacity:  1,
+									},
+								})
+							}
+						}
+					}
+				}
+			}
+		case emrPaintRgn:
+			if len(rec) >= 28 {
+				rgnSize := int(binary.LittleEndian.Uint32(rec[24:28]))
+				if rgnSize >= 32 && 28+rgnSize <= len(rec) {
+					if rPath := parseEMFRgnDataPath(rec[28 : 28+rgnSize]); !rPath.Empty() {
+						emitShape(rPath, true, false)
+					}
+				}
+			}
+		case emrCreateDIBPatternBrushPt:
+			if len(rec) >= 32 {
+				ih := binary.LittleEndian.Uint32(rec[8:12])
+				offBmi := int(binary.LittleEndian.Uint32(rec[16:20]))
+				cbBmi := int(binary.LittleEndian.Uint32(rec[20:24]))
+				offBits := int(binary.LittleEndian.Uint32(rec[24:28]))
+				cbBits := int(binary.LittleEndian.Uint32(rec[28:32]))
+				if offBmi > 0 && cbBmi > 0 && offBmi+cbBmi <= len(rec) && offBits > 0 && cbBits > 0 && offBits+cbBits <= len(rec) {
+					if bmp, ok := dibToBMPBytes(rec[offBmi:offBmi+cbBmi], rec[offBits:offBits+cbBits]); ok {
+						objects[ih] = mfObject{
+							Kind:  2,
+							Brush: mfBrush{PatternImg: bmp, PatternFmt: "bmp"},
+						}
+					}
 				}
 			}
 		case emrCreatePen:
@@ -2745,34 +3425,114 @@ func parseClassicEMFToScene(data []byte, headerBounds gfxgo.Rect, targetW, targe
 						Path: &ScenePath{Path: pb.Build(), Fill: SolidScenePaint(dc.bkColor), FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1},
 					})
 				}
-				var text string
-				if nChars > 0 && offStr > 0 && offStr < len(rec) && (fOpts&emfEtoGlyphIndex == 0) {
-					if recType == emrExtTextOutW && offStr+nChars*2 <= len(rec) {
-						text = decodeUTF16LEExact(rec[offStr:offStr+nChars*2], nChars)
-					} else if recType == emrExtTextOutA && offStr+nChars <= len(rec) {
-						text = decodeANSIString(rec[offStr : offStr+nChars])
+				var st *SceneText
+				sx, sy := dc.scaleFactors()
+				var dxArr []float64
+				if offDx > 0 && nChars > 0 && offDx+nChars*4 <= len(rec) {
+					dxArr = make([]float64, nChars)
+					for i := 0; i < nChars; i++ {
+						dxArr[i] = float64(int32(binary.LittleEndian.Uint32(rec[offDx+i*4:offDx+i*4+4]))) * sx
 					}
 				}
-				if text != "" {
-					var dxArr []float64
-					sx, sy := dc.scaleFactors()
-					if offDx > 0 && offDx+nChars*4 <= len(rec) {
-						dxArr = make([]float64, nChars)
-						for i := 0; i < nChars; i++ {
-							dxArr[i] = float64(int32(binary.LittleEndian.Uint32(rec[offDx+i*4:offDx+i*4+4]))) * sx
+				if nChars > 0 && offStr > 0 && offStr < len(rec) {
+					if fOpts&emfEtoGlyphIndex != 0 {
+						if recType == emrExtTextOutW && offStr+nChars*2 <= len(rec) {
+							gids := make([]uint16, nChars)
+							for i := 0; i < nChars; i++ {
+								gids[i] = binary.LittleEndian.Uint16(rec[offStr+i*2 : offStr+i*2+2])
+							}
+							st = dc.buildGDIGlyphIndexText(fonts, dc.mapPoint(refX, refY), sy, gids, dxArr)
+						}
+					} else {
+						var text string
+						if recType == emrExtTextOutW && offStr+nChars*2 <= len(rec) {
+							text = decodeUTF16LEExact(rec[offStr:offStr+nChars*2], nChars)
+						} else if recType == emrExtTextOutA && offStr+nChars <= len(rec) {
+							text = decodeANSIString(rec[offStr : offStr+nChars])
+						}
+						if text != "" {
+							st = dc.buildGDITextElement(fonts, refX, refY, sy, text, dxArr)
 						}
 					}
-					st := dc.buildGDITextElement(fonts, refX, refY, sy, text, dxArr)
-					if st != nil {
-						if fOpts&emfEtoClipped != 0 && hasRcl {
-							var cpb gfxgo.PathBuilder
-							cpb.AddRect(clipRect)
-							elems = append(elems, SceneElement{Kind: SceneElementClipPush, Clip: &SceneClip{Path: cpb.Build(), Rule: gfxgo.FillNonZero, Matrix: gfxgo.Identity()}})
-							elems = append(elems, SceneElement{Kind: SceneElementText, Text: st})
-							elems = append(elems, SceneElement{Kind: SceneElementClipPop})
+				}
+				if st != nil {
+					if fOpts&emfEtoClipped != 0 && hasRcl {
+						var cpb gfxgo.PathBuilder
+						cpb.AddRect(clipRect)
+						elems = append(elems, SceneElement{Kind: SceneElementClipPush, Clip: &SceneClip{Path: cpb.Build(), Rule: gfxgo.FillNonZero, Matrix: gfxgo.Identity()}})
+						elems = append(elems, SceneElement{Kind: SceneElementText, Text: st})
+						elems = append(elems, SceneElement{Kind: SceneElementClipPop})
+					} else {
+						elems = append(elems, SceneElement{Kind: SceneElementText, Text: st})
+					}
+				}
+			}
+		case emrSmallTextOut:
+			if len(rec) >= 36 {
+				refX := float64(int32(binary.LittleEndian.Uint32(rec[8:12])))
+				refY := float64(int32(binary.LittleEndian.Uint32(rec[12:16])))
+				nChars := int(binary.LittleEndian.Uint32(rec[16:20]))
+				fOpts := binary.LittleEndian.Uint32(rec[20:24])
+				if dc.textAlign&emfTextAlignUpdateCP != 0 {
+					refX, refY = dc.curX, dc.curY
+				}
+				strOff := 36
+				var clipRect gfxgo.Rect
+				hasRcl := false
+				if fOpts&emfEtoNoRect == 0 && len(rec) >= 52 {
+					rclX0 := float64(int32(binary.LittleEndian.Uint32(rec[36:40])))
+					rclY0 := float64(int32(binary.LittleEndian.Uint32(rec[40:44])))
+					rclX1 := float64(int32(binary.LittleEndian.Uint32(rec[44:48])))
+					rclY1 := float64(int32(binary.LittleEndian.Uint32(rec[48:52])))
+					if rclX1 > rclX0 && rclY1 > rclY0 {
+						cp0, cp1 := dc.mapPoint(rclX0, rclY0), dc.mapPoint(rclX1, rclY1)
+						clipRect = normalizeRectBounds(cp0.X, cp0.Y, cp1.X, cp1.Y)
+						hasRcl = true
+					}
+					strOff = 52
+				}
+				if fOpts&emfEtoOpaque != 0 && hasRcl {
+					var pb gfxgo.PathBuilder
+					pb.AddRect(clipRect)
+					elems = append(elems, SceneElement{
+						Kind: SceneElementPath,
+						Path: &ScenePath{Path: pb.Build(), Fill: SolidScenePaint(dc.bkColor), FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1},
+					})
+				}
+				_, sy := dc.scaleFactors()
+				var st *SceneText
+				if nChars > 0 && strOff < len(rec) {
+					if fOpts&emfEtoSmallChars != 0 && strOff+nChars <= len(rec) {
+						if fOpts&emfEtoGlyphIndex != 0 {
+							gids := make([]uint16, nChars)
+							for i := 0; i < nChars; i++ {
+								gids[i] = uint16(rec[strOff+i])
+							}
+							st = dc.buildGDIGlyphIndexText(fonts, dc.mapPoint(refX, refY), sy, gids, nil)
 						} else {
-							elems = append(elems, SceneElement{Kind: SceneElementText, Text: st})
+							st = dc.buildGDITextElement(fonts, refX, refY, sy, decodeANSIString(rec[strOff:strOff+nChars]), nil)
 						}
+					} else if strOff+nChars*2 <= len(rec) {
+						if fOpts&emfEtoGlyphIndex != 0 {
+							gids := make([]uint16, nChars)
+							for i := 0; i < nChars; i++ {
+								gids[i] = binary.LittleEndian.Uint16(rec[strOff+i*2 : strOff+i*2+2])
+							}
+							st = dc.buildGDIGlyphIndexText(fonts, dc.mapPoint(refX, refY), sy, gids, nil)
+						} else {
+							st = dc.buildGDITextElement(fonts, refX, refY, sy, decodeUTF16LEExact(rec[strOff:strOff+nChars*2], nChars), nil)
+						}
+					}
+				}
+				if st != nil {
+					if fOpts&emfEtoClipped != 0 && hasRcl {
+						var cpb gfxgo.PathBuilder
+						cpb.AddRect(clipRect)
+						elems = append(elems, SceneElement{Kind: SceneElementClipPush, Clip: &SceneClip{Path: cpb.Build(), Rule: gfxgo.FillNonZero, Matrix: gfxgo.Identity()}})
+						elems = append(elems, SceneElement{Kind: SceneElementText, Text: st})
+						elems = append(elems, SceneElement{Kind: SceneElementClipPop})
+					} else {
+						elems = append(elems, SceneElement{Kind: SceneElementText, Text: st})
 					}
 				}
 			}
@@ -2874,13 +3634,13 @@ func parseClassicEMFToScene(data []byte, headerBounds gfxgo.Rect, targetW, targe
 					}
 				}
 			}
-		case emrStretchBlt, emrAlphaBlend:
+		case emrStretchBlt, emrAlphaBlend, emrTransparentBlt:
 			if len(rec) >= 108 {
 				dstX := float64(int32(binary.LittleEndian.Uint32(rec[24:28])))
 				dstY := float64(int32(binary.LittleEndian.Uint32(rec[28:32])))
 				dstW := float64(int32(binary.LittleEndian.Uint32(rec[32:36])))
 				dstH := float64(int32(binary.LittleEndian.Uint32(rec[36:40])))
-				blendOp := binary.LittleEndian.Uint32(rec[40:44])
+				blendOrKey := binary.LittleEndian.Uint32(rec[40:44])
 				srcX := float64(int32(binary.LittleEndian.Uint32(rec[44:48])))
 				srcY := float64(int32(binary.LittleEndian.Uint32(rec[48:52])))
 				offBmi := int(binary.LittleEndian.Uint32(rec[84:88]))
@@ -2890,11 +3650,16 @@ func parseClassicEMFToScene(data []byte, headerBounds gfxgo.Rect, targetW, targe
 				srcW := float64(int32(binary.LittleEndian.Uint32(rec[100:104])))
 				srcH := float64(int32(binary.LittleEndian.Uint32(rec[104:108])))
 				opacity := 1.0
+				var imgEff *SceneImageEffects
 				if recType == emrAlphaBlend {
-					constAlpha := float64((blendOp>>16)&0xFF) / 255.0
+					constAlpha := float64((blendOrKey>>16)&0xFF) / 255.0
 					if constAlpha > 0 && constAlpha < 1 {
 						opacity = constAlpha
 					}
+				} else if recType == emrTransparentBlt {
+					keyCol := gdiColorRef(blendOrKey)
+					trans := gfxgo.Transparent
+					imgEff = &SceneImageEffects{ColorFrom: &keyCol, ColorTo: &trans}
 				}
 				if offBmi > 0 && cbBmi > 0 && offBmi+cbBmi <= len(rec) && offBits > 0 && cbBits > 0 && offBits+cbBits <= len(rec) {
 					bmi := rec[offBmi : offBmi+cbBmi]
@@ -2905,14 +3670,112 @@ func parseClassicEMFToScene(data []byte, headerBounds gfxgo.Rect, targetW, targe
 						elems = append(elems, SceneElement{
 							Kind: SceneElementImage,
 							Image: &SceneImage{
-								Data:    bmp,
-								Format:  "bmp",
-								Bounds:  normalizeRectBounds(p0.X, p0.Y, p1.X, p1.Y),
-								Crop:    extractDIBCropRect(bmi, srcX, srcY, srcW, srcH),
-								Matrix:  gfxgo.Identity(),
-								Opacity: opacity,
+								Data:         bmp,
+								Format:       "bmp",
+								Bounds:       normalizeRectBounds(p0.X, p0.Y, p1.X, p1.Y),
+								Crop:         extractDIBCropRect(bmi, srcX, srcY, srcW, srcH),
+								Matrix:       gfxgo.Identity(),
+								Opacity:      opacity,
+								ImageEffects: imgEff,
 							},
 						})
+					}
+				}
+			}
+		case emrGradientFill:
+			if len(rec) >= 36 {
+				nVer := int(binary.LittleEndian.Uint32(rec[24:28]))
+				nTri := int(binary.LittleEndian.Uint32(rec[28:32]))
+				ulMode := binary.LittleEndian.Uint32(rec[32:36])
+				verEnd := 36 + nVer*16
+				if nVer >= 2 && nTri > 0 && verEnd <= len(rec) {
+					type triVert struct {
+						pt  gfxgo.Point
+						col gfxgo.Color
+					}
+					verts := make([]triVert, nVer)
+					anyAlpha := false
+					for i := 0; i < nVer; i++ {
+						vo := 36 + i*16
+						vx := float64(int32(binary.LittleEndian.Uint32(rec[vo : vo+4])))
+						vy := float64(int32(binary.LittleEndian.Uint32(rec[vo+4 : vo+8])))
+						r := uint8(binary.LittleEndian.Uint16(rec[vo+8:vo+10]) >> 8)
+						g := uint8(binary.LittleEndian.Uint16(rec[vo+10:vo+12]) >> 8)
+						b := uint8(binary.LittleEndian.Uint16(rec[vo+12:vo+14]) >> 8)
+						a := uint8(binary.LittleEndian.Uint16(rec[vo+14:vo+16]) >> 8)
+						if a > 0 {
+							anyAlpha = true
+						}
+						verts[i] = triVert{pt: dc.mapPoint(vx, vy), col: gfxgo.RGBA8(r, g, b, a)}
+					}
+					if !anyAlpha {
+						for i := range verts {
+							verts[i].col.A = 1
+						}
+					}
+					if ulMode == 0 || ulMode == 1 {
+						for i := 0; i < nTri && verEnd+(i+1)*8 <= len(rec); i++ {
+							mo := verEnd + i*8
+							i0 := int(binary.LittleEndian.Uint32(rec[mo : mo+4]))
+							i1 := int(binary.LittleEndian.Uint32(rec[mo+4 : mo+8]))
+							if i0 < nVer && i1 < nVer {
+								v0, v1 := verts[i0], verts[i1]
+								r := normalizeRectBounds(v0.pt.X, v0.pt.Y, v1.pt.X, v1.pt.Y)
+								var pStart, pEnd gfxgo.Point
+								if ulMode == 0 {
+									pStart = gfxgo.Pt(v0.pt.X, r.Center().Y)
+									pEnd = gfxgo.Pt(v1.pt.X, r.Center().Y)
+								} else {
+									pStart = gfxgo.Pt(r.Center().X, v0.pt.Y)
+									pEnd = gfxgo.Pt(r.Center().X, v1.pt.Y)
+								}
+								var pb gfxgo.PathBuilder
+								pb.AddRect(r)
+								elems = append(elems, SceneElement{
+									Kind: SceneElementPath,
+									Path: &ScenePath{
+										Path: pb.Build(),
+										Fill: LinearScenePaint(pStart, pEnd, []SceneGradientStop{
+											{Offset: 0, Color: v0.col},
+											{Offset: 1, Color: v1.col},
+										}),
+										FillRule: gfxgo.FillNonZero,
+										Matrix:   gfxgo.Identity(),
+										Opacity:  1,
+									},
+								})
+							}
+						}
+					} else if ulMode == 2 {
+						for i := 0; i < nTri && verEnd+(i+1)*12 <= len(rec); i++ {
+							mo := verEnd + i*12
+							i0 := int(binary.LittleEndian.Uint32(rec[mo : mo+4]))
+							i1 := int(binary.LittleEndian.Uint32(rec[mo+4 : mo+8]))
+							i2 := int(binary.LittleEndian.Uint32(rec[mo+8 : mo+12]))
+							if i0 < nVer && i1 < nVer && i2 < nVer {
+								v0, v1, v2 := verts[i0], verts[i1], verts[i2]
+								var pb gfxgo.PathBuilder
+								pb.MoveTo(v0.pt)
+								pb.LineTo(v1.pt)
+								pb.LineTo(v2.pt)
+								pb.Close()
+								midPt := gfxgo.Pt(0.5*(v1.pt.X+v2.pt.X), 0.5*(v1.pt.Y+v2.pt.Y))
+								midCol := lerpColor(v1.col, v2.col, 0.5)
+								elems = append(elems, SceneElement{
+									Kind: SceneElementPath,
+									Path: &ScenePath{
+										Path: pb.Build(),
+										Fill: LinearScenePaint(v0.pt, midPt, []SceneGradientStop{
+											{Offset: 0, Color: v0.col},
+											{Offset: 1, Color: midCol},
+										}),
+										FillRule: gfxgo.FillNonZero,
+										Matrix:   gfxgo.Identity(),
+										Opacity:  1,
+									},
+								})
+							}
+						}
 					}
 				}
 			}
@@ -2970,9 +3833,24 @@ func parseWMFToScene(data []byte, targetW, targetH float64, fonts *fontCatalog) 
 	}
 	mapWMFPt := func(x, y float64) gfxgo.Point {
 		if dc.hasWinExt && dc.hasVpExt {
+			rx := dc.vpExtX / dc.winExtX
+			ry := dc.vpExtY / dc.winExtY
+			if dc.mapMode == gdiMapModeIsotropic {
+				iso := math.Min(math.Abs(rx), math.Abs(ry))
+				if rx < 0 {
+					rx = -iso
+				} else {
+					rx = iso
+				}
+				if ry < 0 {
+					ry = -iso
+				} else {
+					ry = iso
+				}
+			}
 			return gfxgo.Pt(
-				(x-dc.winOrgX)*dc.vpExtX/dc.winExtX+dc.vpOrgX,
-				(y-dc.winOrgY)*dc.vpExtY/dc.winExtY+dc.vpOrgY,
+				(x-dc.winOrgX)*rx+dc.vpOrgX,
+				(y-dc.winOrgY)*ry+dc.vpOrgY,
 			)
 		}
 		if dc.hasWinExt && !hasAldus {
@@ -3001,7 +3879,12 @@ func parseWMFToScene(data []byte, targetW, targetH float64, fonts *fontCatalog) 
 	}
 	wmfScale := func() (float64, float64) {
 		if dc.hasWinExt && dc.hasVpExt {
-			return math.Abs(dc.vpExtX / dc.winExtX), math.Abs(dc.vpExtY / dc.winExtY)
+			sx, sy := math.Abs(dc.vpExtX/dc.winExtX), math.Abs(dc.vpExtY/dc.winExtY)
+			if dc.mapMode == gdiMapModeIsotropic {
+				iso := math.Min(sx, sy)
+				return iso, iso
+			}
+			return sx, sy
 		}
 		return 1, 1
 	}
@@ -3060,6 +3943,10 @@ func parseWMFToScene(data []byte, targetW, targetH float64, fonts *fontCatalog) 
 		case wmrSetBkMode:
 			if len(rec) >= 8 {
 				dc.bkMode = uint32(binary.LittleEndian.Uint16(rec[6:8]))
+			}
+		case wmrSetMapMode:
+			if len(rec) >= 8 {
+				dc.applyMapMode(uint32(binary.LittleEndian.Uint16(rec[6:8])))
 			}
 		case wmrSetBkColor:
 			if len(rec) >= 10 {
@@ -3249,6 +4136,102 @@ func parseWMFToScene(data []byte, targetW, targetH float64, fonts *fontCatalog) 
 					},
 				})
 			}
+		case wmrDIBCreatePatternBrush:
+			if len(rec) >= 10 {
+				var br mfBrush
+				if bmp, _, ok := splitWMFDIBToBMP(rec[10:]); ok {
+					br = mfBrush{PatternImg: bmp, PatternFmt: "bmp"}
+				} else {
+					br = mfBrush{Null: true}
+				}
+				allocObj(mfObject{Kind: 2, Brush: br})
+			}
+		case wmrCreateRegion:
+			var rgnPB gfxgo.PathBuilder
+			if len(rec) >= 28 {
+				scanCnt := int(binary.LittleEndian.Uint16(rec[16:18]))
+				bx0 := float64(int16(binary.LittleEndian.Uint16(rec[20:22])))
+				by0 := float64(int16(binary.LittleEndian.Uint16(rec[22:24])))
+				bx1 := float64(int16(binary.LittleEndian.Uint16(rec[24:26])))
+				by1 := float64(int16(binary.LittleEndian.Uint16(rec[26:28])))
+				off := 28
+				added := false
+				for s := 0; s < scanCnt && off+6 <= len(rec); s++ {
+					cnt := int(binary.LittleEndian.Uint16(rec[off : off+2]))
+					top := float64(int16(binary.LittleEndian.Uint16(rec[off+2 : off+4])))
+					bot := float64(int16(binary.LittleEndian.Uint16(rec[off+4 : off+6])))
+					off += 6
+					pairs := cnt / 2
+					for k := 0; k < pairs && off+4 <= len(rec); k++ {
+						xl := float64(int16(binary.LittleEndian.Uint16(rec[off : off+2])))
+						xr := float64(int16(binary.LittleEndian.Uint16(rec[off+2 : off+4])))
+						off += 4
+						p0, p1 := mapWMFPt(xl, top), mapWMFPt(xr, bot)
+						rgnPB.AddRect(normalizeRectBounds(p0.X, p0.Y, p1.X, p1.Y))
+						added = true
+					}
+					if off+2 <= len(rec) {
+						off += 2
+					}
+				}
+				if !added && bx1 > bx0 && by1 > by0 {
+					p0, p1 := mapWMFPt(bx0, by0), mapWMFPt(bx1, by1)
+					rgnPB.AddRect(normalizeRectBounds(p0.X, p0.Y, p1.X, p1.Y))
+				}
+			}
+			allocObj(mfObject{Kind: 4, Region: rgnPB.Build()})
+		case wmrFillRegion:
+			if len(rec) >= 10 {
+				rgnIdx := int(binary.LittleEndian.Uint16(rec[6:8]))
+				brIdx := int(binary.LittleEndian.Uint16(rec[8:10]))
+				if rgnIdx >= 0 && rgnIdx < len(objects) && occupied[rgnIdx] && objects[rgnIdx].Kind == 4 && brIdx >= 0 && brIdx < len(objects) && occupied[brIdx] && objects[brIdx].Kind == 2 {
+					rPath := objects[rgnIdx].Region
+					br := objects[brIdx].Brush
+					if !rPath.Empty() && !br.Null {
+						tmpDC := dc
+						tmpDC.brush = br
+						if paint := tmpDC.brushPaint(); paint.Kind != ScenePaintNone {
+							elems = append(elems, SceneElement{
+								Kind: SceneElementPath,
+								Path: &ScenePath{Path: rPath, Fill: paint, FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1},
+							})
+						}
+					}
+				}
+			}
+		case wmrSelectClipRegion:
+			if len(rec) >= 8 {
+				rgnIdx := int(binary.LittleEndian.Uint16(rec[6:8]))
+				popClipsTo(0)
+				dc.hasClip = false
+				dc.clipPath = gfxgo.Path{}
+				if rgnIdx >= 0 && rgnIdx < len(objects) && occupied[rgnIdx] && objects[rgnIdx].Kind == 4 && !objects[rgnIdx].Region.Empty() {
+					cp := objects[rgnIdx].Region
+					elems = append(elems, SceneElement{Kind: SceneElementClipPush, Clip: &SceneClip{Path: cp, Rule: gfxgo.FillNonZero, Matrix: gfxgo.Identity()}})
+					dc.clipDepth++
+					dc.clipPath = cp
+					dc.hasClip = true
+				}
+			}
+		case wmrPatBlt:
+			if len(rec) >= 18 {
+				rop := binary.LittleEndian.Uint32(rec[6:10])
+				h := float64(int16(binary.LittleEndian.Uint16(rec[10:12])))
+				w := float64(int16(binary.LittleEndian.Uint16(rec[12:14])))
+				yl := float64(int16(binary.LittleEndian.Uint16(rec[14:16])))
+				xl := float64(int16(binary.LittleEndian.Uint16(rec[16:18])))
+				p0, p1 := mapWMFPt(xl, yl), mapWMFPt(xl+w, yl+h)
+				var pb gfxgo.PathBuilder
+				pb.AddRect(normalizeRectBounds(p0.X, p0.Y, p1.X, p1.Y))
+				switch rop {
+				case 0x00000042:
+					elems = append(elems, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: pb.Build(), Fill: SolidScenePaint(gfxgo.Black), FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1}})
+				case 0x00FF0062:
+					elems = append(elems, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: pb.Build(), Fill: SolidScenePaint(gfxgo.White), FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1}})
+				default:
+					emitShape(pb.Build(), true, false)
+				}
+			}
 		case wmrCreateFontIndirect:
 			if len(rec) >= 24 {
 				lf := rec[6:]
@@ -3289,6 +4272,17 @@ func parseWMFToScene(data []byte, targetW, targetH float64, fonts *fontCatalog) 
 						dc.brush = objects[idx].Brush
 					case 3:
 						dc.font = objects[idx].Font
+					case 4:
+						popClipsTo(0)
+						dc.hasClip = false
+						dc.clipPath = gfxgo.Path{}
+						if !objects[idx].Region.Empty() {
+							cp := objects[idx].Region
+							elems = append(elems, SceneElement{Kind: SceneElementClipPush, Clip: &SceneClip{Path: cp, Rule: gfxgo.FillNonZero, Matrix: gfxgo.Identity()}})
+							dc.clipDepth++
+							dc.clipPath = cp
+							dc.hasClip = true
+						}
 					}
 				}
 			}
@@ -3908,14 +4902,67 @@ func emfpMatrixAvgScale(m gfxgo.Matrix) float64 {
 	return s
 }
 
-// mapPoint 将经典EMF逻辑坐标经世界矩阵与窗口视口映射为设备坐标
+// applyMapMode 按GDI映射模式(MM_TEXT..MM_ANISOTROPIC)更新设备上下文窗口与视口比例配置
+// 入参: mode GDI映射模式枚举值(1..8)
+func (dc *mfDC) applyMapMode(mode uint32) {
+	dc.mapMode = mode
+	switch mode {
+	case gdiMapModeText:
+		dc.hasWinExt = false
+		dc.hasVpExt = false
+	case gdiMapModeLoMetric:
+		dc.winExtX, dc.winExtY = 254, -254
+		dc.vpExtX, dc.vpExtY = 96, 96
+		dc.hasWinExt, dc.hasVpExt = true, true
+	case gdiMapModeHiMetric:
+		dc.winExtX, dc.winExtY = 2540, -2540
+		dc.vpExtX, dc.vpExtY = 96, 96
+		dc.hasWinExt, dc.hasVpExt = true, true
+	case gdiMapModeLoEnglish:
+		dc.winExtX, dc.winExtY = 100, -100
+		dc.vpExtX, dc.vpExtY = 96, 96
+		dc.hasWinExt, dc.hasVpExt = true, true
+	case gdiMapModeHiEnglish:
+		dc.winExtX, dc.winExtY = 1000, -1000
+		dc.vpExtX, dc.vpExtY = 96, 96
+		dc.hasWinExt, dc.hasVpExt = true, true
+	case gdiMapModeTwips:
+		dc.winExtX, dc.winExtY = 1440, -1440
+		dc.vpExtX, dc.vpExtY = 96, 96
+		dc.hasWinExt, dc.hasVpExt = true, true
+	}
+}
+
+// mapPoint 将经典EMF逻辑坐标经世界矩阵、窗口视口映射模式与可选RTL镜像映射为设备坐标
 // 入参: x 逻辑横坐标, y 逻辑纵坐标
 // 返回: gfxgo.Point 映射后的设备坐标点
 func (dc *mfDC) mapPoint(x, y float64) gfxgo.Point {
 	pt := dc.world.TransformPoint(gfxgo.Pt(x, y))
 	if dc.hasWinExt && dc.hasVpExt {
-		pt.X = (pt.X-dc.winOrgX)*dc.vpExtX/dc.winExtX + dc.vpOrgX
-		pt.Y = (pt.Y-dc.winOrgY)*dc.vpExtY/dc.winExtY + dc.vpOrgY
+		rx := dc.vpExtX / dc.winExtX
+		ry := dc.vpExtY / dc.winExtY
+		if dc.mapMode == gdiMapModeIsotropic {
+			iso := math.Min(math.Abs(rx), math.Abs(ry))
+			if rx < 0 {
+				rx = -iso
+			} else {
+				rx = iso
+			}
+			if ry < 0 {
+				ry = -iso
+			} else {
+				ry = iso
+			}
+		}
+		pt.X = (pt.X-dc.winOrgX)*rx + dc.vpOrgX
+		pt.Y = (pt.Y-dc.winOrgY)*ry + dc.vpOrgY
+	}
+	if dc.layoutRTL {
+		mirror := dc.layoutMirrorX
+		if mirror == 0 && dc.hasVpExt {
+			mirror = 2*dc.vpOrgX + dc.vpExtX
+		}
+		pt.X = mirror - pt.X
 	}
 	return pt
 }
@@ -3937,11 +4984,22 @@ func (dc *mfDC) scaleFactors() (float64, float64) {
 	return sx, sy
 }
 
-// brushPaint 将经典GDI画刷转换为纯色或影线图案ScenePaint
+// brushPaint 将经典GDI画刷转换为纯色、影线图案或DIB位图平铺ScenePaint
 // 返回: ScenePaint 转换后的场景画刷
 func (dc *mfDC) brushPaint() ScenePaint {
 	if dc.brush.Null {
 		return ScenePaint{Kind: ScenePaintNone}
+	}
+	if len(dc.brush.PatternImg) > 0 {
+		fmtName := dc.brush.PatternFmt
+		if fmtName == "" {
+			fmtName = "bmp"
+		}
+		p := ImageScenePaint(dc.brush.PatternImg, fmtName, gfxgo.Rect{})
+		p.Tile = true
+		p.TileScaleX = 1
+		p.TileScaleY = 1
+		return p
 	}
 	if dc.brush.Hatched {
 		pat := gdiHatchPatternNames[dc.brush.Hatch]
@@ -4050,6 +5108,91 @@ func (dc *mfDC) buildGDITextAtPoint(fonts *fontCatalog, pt gfxgo.Point, scaleY f
 	return st
 }
 
+// buildGDIGlyphIndexText 按ETO_GLYPH_INDEX字形编号调用底层字体Face提取轮廓与步进构造SceneText图元
+// 入参: fonts 字体目录, pt 参考点设备坐标, scaleY 垂直缩放系数, gids 字形索引切片, dxArr 可选逐字间距数组
+// 返回: *SceneText 构造的字形索引场景文本元素
+func (dc *mfDC) buildGDIGlyphIndexText(fonts *fontCatalog, pt gfxgo.Point, scaleY float64, gids []uint16, dxArr []float64) *SceneText {
+	if len(gids) == 0 {
+		return nil
+	}
+	fSize := math.Max(dc.font.Height*scaleY, 1.0)
+	asc, desc, _ := fonts.lineMetrics(dc.font.Family, dc.font.Bold, dc.font.Italic, fSize)
+	face := fonts.resolveFace(dc.font.Family, dc.font.Bold, dc.font.Italic)
+	glyphs := make([]SceneGlyph, 0, len(gids))
+	curX := 0.0
+	for i, gid := range gids {
+		adv := fSize * 0.6
+		if i < len(dxArr) && dxArr[i] > 0 {
+			adv = dxArr[i]
+		} else if face != nil {
+			adv = face.Advance(gid) * fSize / 1000.0
+		}
+		sg := SceneGlyph{
+			GID:        gid,
+			X:          curX,
+			Advance:    adv,
+			FontFamily: dc.font.Family,
+			Bold:       dc.font.Bold,
+			Italic:     dc.font.Italic,
+		}
+		if face != nil {
+			sg.face = face
+			sg.FontData = face.RawData()
+			sg.FontIndex = face.FaceIndex()
+			if face.Info.Family != "" {
+				sg.FontFamily = face.Info.Family
+			}
+			if outline, ok := fonts.glyphOutline(face, gid); ok && !outline.Empty() {
+				sg.Outline = outline
+			}
+		}
+		glyphs = append(glyphs, sg)
+		curX += adv
+	}
+	st := &SceneText{
+		X:          pt.X,
+		Y:          pt.Y,
+		Width:      curX,
+		Height:     asc + desc,
+		FontSize:   fSize,
+		Baseline:   pt.Y + asc,
+		FontFamily: dc.font.Family,
+		Bold:       dc.font.Bold,
+		Italic:     dc.font.Italic,
+		Underline:  dc.font.Underline,
+		Strikeout:  dc.font.Strikeout,
+		Color:      dc.textColor,
+		Glyphs:     glyphs,
+		Matrix:     gfxgo.Identity(),
+	}
+	if dc.bkMode == emfBkOpaque {
+		bg := dc.bkColor
+		st.Background = &bg
+	}
+	dx := 0.0
+	switch dc.textAlign & 0x0006 {
+	case emfTextAlignCenter:
+		dx = -st.Width * 0.5
+	case emfTextAlignRight:
+		dx = -st.Width
+	}
+	dy := 0.0
+	switch dc.textAlign & 0x0018 {
+	case emfTextAlignBaseline:
+		dy = -asc
+	case emfTextAlignBottom:
+		dy = -st.Height
+	}
+	st.X = pt.X + dx
+	st.Y = pt.Y + dy
+	st.Baseline = st.Y + asc
+	if math.Abs(dc.font.Escapement) > 1e-4 {
+		rad := -dc.font.Escapement * math.Pi / 180.0
+		st.Matrix = gfxgo.Translate(pt.X, pt.Y).Mul(gfxgo.Rotate(rad)).Mul(gfxgo.Translate(-pt.X, -pt.Y))
+	}
+	return st
+}
+
 // totalTransform 计算EMF+当前容器、页面缩放与世界矩阵合成的最终设备变换矩阵
 // 返回: gfxgo.Matrix 合成后的设备仿射变换矩阵
 func (p *emfpParser) totalTransform() gfxgo.Matrix {
@@ -4068,97 +5211,77 @@ func (p *emfpParser) popClipsTo(target int) {
 	}
 }
 
+// currentClipRegion 返回当前逻辑裁剪状态对应的规范化emfpRegion对象
+// 返回: emfpRegion 当前逻辑裁剪区域
+func (p *emfpParser) currentClipRegion() emfpRegion {
+	if !p.hasClip {
+		return emfpRegion{IsInfinite: true, IsComplement: true}
+	}
+	if p.clipEmpty {
+		return emfpRegion{IsEmpty: true}
+	}
+	return emfpNormalizeRegion(emfpRegion{Path: p.clipPath, IsComplement: p.clipComplement})
+}
+
+// setClipRegionState 按规范化emfpRegion更新逻辑裁剪状态并同步到场景流
+// 入参: reg 目标逻辑裁剪区域
+func (p *emfpParser) setClipRegionState(reg emfpRegion) {
+	n := emfpNormalizeRegion(reg)
+	switch {
+	case n.IsInfinite:
+		p.hasClip = false
+		p.clipEmpty = false
+		p.clipComplement = false
+		p.clipPath = gfxgo.Path{}
+	case n.IsEmpty:
+		p.hasClip = true
+		p.clipEmpty = true
+		p.clipComplement = false
+		p.clipPath = gfxgo.Path{}
+	default:
+		p.hasClip = true
+		p.clipEmpty = false
+		p.clipComplement = n.IsComplement
+		p.clipPath = n.Path
+	}
+	p.syncClip()
+}
+
 // syncClip 将当前逻辑有效裁剪状态原子同步到场景流（始终维持0或1层绝对裁剪确保嵌套Save/Restore无损恢复）
 func (p *emfpParser) syncClip() {
 	p.popClipsTo(0)
 	if p.hasClip && !p.clipEmpty && !p.clipPath.Empty() {
-		p.elems = append(p.elems, SceneElement{
-			Kind: SceneElementClipPush,
-			Clip: &SceneClip{Path: p.clipPath, Rule: gfxgo.FillNonZero, Matrix: gfxgo.Identity()},
-		})
-		p.clipDepth = 1
+		cp := p.clipPath
+		if p.clipComplement {
+			cp = emfpComplementClipPath(cp)
+		}
+		if !cp.Empty() {
+			p.elems = append(p.elems, SceneElement{
+				Kind: SceneElementClipPush,
+				Clip: &SceneClip{Path: cp, Rule: gfxgo.FillNonZero, Matrix: gfxgo.Identity()},
+			})
+			p.clipDepth = 1
+		}
 	}
+}
+
+// applyClipRegion 按EMF+ CombineMode将局部坐标系区域对象合并到当前逻辑裁剪状态并同步到场景流
+// 入参: reg 局部坐标系下的区域对象, mode GDI+裁剪合并模式枚举
+func (p *emfpParser) applyClipRegion(reg emfpRegion, mode uint8) {
+	devReg := emfpNormalizeRegion(reg)
+	if !devReg.IsInfinite && !devReg.IsEmpty {
+		devReg = emfpNormalizeRegion(emfpRegion{
+			Path:         devReg.Path.Transform(p.totalTransform()),
+			IsComplement: devReg.IsComplement,
+		})
+	}
+	p.setClipRegionState(emfpCombineRegions(p.currentClipRegion(), devReg, mode))
 }
 
 // applyClipPath 按EMF+ CombineMode更新逻辑有效裁剪路径并同步到场景流
 // 入参: raw 局部坐标系下的裁剪路径, mode GDI+裁剪合并模式枚举
 func (p *emfpParser) applyClipPath(raw gfxgo.Path, mode uint8) {
-	devPath := raw.Transform(p.totalTransform())
-	switch mode {
-	case 0:
-		if devPath.Empty() {
-			p.hasClip = true
-			p.clipEmpty = true
-			p.clipPath = gfxgo.Path{}
-		} else {
-			p.hasClip = true
-			p.clipEmpty = false
-			p.clipPath = devPath
-		}
-		p.syncClip()
-	case 1:
-		if devPath.Empty() || p.clipEmpty {
-			p.hasClip = true
-			p.clipEmpty = true
-			p.clipPath = gfxgo.Path{}
-			p.syncClip()
-			return
-		}
-		if p.hasClip {
-			if comb, err := gfxgo.Combine(p.clipPath, devPath, gfxgo.BoolIntersect, 0.25); err == nil {
-				if comb.Empty() {
-					p.clipEmpty = true
-					p.clipPath = gfxgo.Path{}
-				} else {
-					p.clipPath = comb
-				}
-			} else {
-				p.clipPath = devPath
-			}
-		} else {
-			p.clipPath = devPath
-			p.hasClip = true
-			p.clipEmpty = false
-		}
-		p.syncClip()
-	case 2, 3, 4, 5:
-		if devPath.Empty() {
-			return
-		}
-		if !p.hasClip || p.clipEmpty {
-			if mode == 2 || mode == 3 {
-				p.clipPath = devPath
-				p.hasClip = true
-				p.clipEmpty = false
-				p.syncClip()
-			}
-			return
-		}
-		var op gfxgo.BoolOp
-		left, right := p.clipPath, devPath
-		switch mode {
-		case 2:
-			op = gfxgo.BoolUnion
-		case 3:
-			op = gfxgo.BoolXor
-		case 4:
-			op = gfxgo.BoolSubtract
-		case 5:
-			left, right = devPath, p.clipPath
-			op = gfxgo.BoolSubtract
-		}
-		if comb, err := gfxgo.Combine(left, right, op, 0.25); err == nil {
-			if comb.Empty() {
-				p.clipEmpty = true
-				p.clipPath = gfxgo.Path{}
-			} else {
-				p.clipPath = comb
-				p.clipEmpty = false
-			}
-			p.hasClip = true
-			p.syncClip()
-		}
-	}
+	p.applyClipRegion(emfpNormalizeRegion(emfpRegion{Path: raw}), mode)
 }
 
 // resolveBrush 按记录Flags与BrushID解析EMF+纯色或对象表画刷
@@ -4198,19 +5321,21 @@ func (p *emfpParser) brushToScenePaint(br emfpBrush, devBounds gfxgo.Rect, mat g
 		if len(br.Stops) == 1 {
 			return SolidScenePaint(br.Stops[0].Color)
 		}
-		r := br.Rect
-		if r.Empty() {
-			r = devBounds
+		var start, end gfxgo.Point
+		if br.Rect.Empty() {
+			start = gfxgo.Pt(devBounds.Min.X, devBounds.Center().Y)
+			end = gfxgo.Pt(devBounds.Max.X, devBounds.Center().Y)
+		} else {
+			start = gfxgo.Pt(br.Rect.Min.X, br.Rect.Center().Y)
+			end = gfxgo.Pt(br.Rect.Max.X, br.Rect.Center().Y)
+			if br.HasMatrix {
+				bm := br.Matrix
+				start = bm.TransformPoint(start)
+				end = bm.TransformPoint(end)
+			}
+			start = mat.TransformPoint(start)
+			end = mat.TransformPoint(end)
 		}
-		start := gfxgo.Pt(r.Min.X, r.Center().Y)
-		end := gfxgo.Pt(r.Max.X, r.Center().Y)
-		if br.HasMatrix {
-			bm := br.Matrix
-			start = bm.TransformPoint(start)
-			end = bm.TransformPoint(end)
-		}
-		start = mat.TransformPoint(start)
-		end = mat.TransformPoint(end)
 		if start.Dist(end) <= 1e-6 {
 			start = devBounds.Min
 			end = gfxgo.Pt(devBounds.Max.X, devBounds.Min.Y)
@@ -4341,7 +5466,7 @@ func (p *emfpParser) emitFillPath(local gfxgo.Path, rule gfxgo.FillRule, flags u
 	p.hasContent = true
 }
 
-// emitStrokePath 将局部坐标系路径经当前总变换描边为ScenePath
+// emitStrokePath 将局部坐标系路径经当前总变换描边为ScenePath并附加自定义端帽或锚点箭头
 // 入参: local 局部坐标系矢量路径, penID 画笔对象表槽位ID
 func (p *emfpParser) emitStrokePath(local gfxgo.Path, penID uint8) {
 	if local.Empty() || p.clipEmpty {
@@ -4367,6 +5492,18 @@ func (p *emfpParser) emitStrokePath(local gfxgo.Path, penID uint8) {
 			Opacity:  1,
 		},
 	})
+	hasStartCap := obj.Pen.CustomStartCap != nil || ((obj.Pen.StartCap&0xFF) >= 0x11 && (obj.Pen.StartCap&0xFF) <= 0x14)
+	hasEndCap := obj.Pen.CustomEndCap != nil || ((obj.Pen.EndCap&0xFF) >= 0x11 && (obj.Pen.EndCap&0xFF) <= 0x14)
+	if hasStartCap || hasEndCap {
+		for _, ends := range emfpOpenSubpathEnds(devPath) {
+			if hasStartCap {
+				p.elems = append(p.elems, buildEMFPCapElements(ends[0], ends[1], obj.Pen.StartCap, obj.Pen.CustomStartCap, st.Width, st.Paint)...)
+			}
+			if hasEndCap {
+				p.elems = append(p.elems, buildEMFPCapElements(ends[2], ends[3], obj.Pen.EndCap, obj.Pen.CustomEndCap, st.Width, st.Paint)...)
+			}
+		}
+	}
 	p.hasContent = true
 }
 
@@ -4402,6 +5539,10 @@ func (p *emfpParser) finishObject(objID, objType uint8, data []byte) {
 	case emfpObjStringFormat:
 		if sf, ok := emfpParseStringFormatObject(data); ok {
 			p.objects[idx] = emfpObject{Kind: emfpObjStringFormat, StringFormat: sf}
+		}
+	case emfpObjImageAttributes:
+		if ia, ok := emfpParseImageAttributesObject(data); ok {
+			p.objects[idx] = emfpObject{Kind: emfpObjImageAttributes, ImageAttrs: ia}
 		}
 	}
 }
@@ -4457,12 +5598,18 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 	case emfpRecClear:
 		if len(data) >= 4 {
 			col := emfpARGBToColor(binary.LittleEndian.Uint32(data[0:4]))
-			if col.A > 0 && p.hasClip && !p.clipPath.Empty() {
-				p.elems = append(p.elems, SceneElement{
-					Kind: SceneElementPath,
-					Path: &ScenePath{Path: p.clipPath, Fill: SolidScenePaint(col), FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1},
-				})
-				p.hasContent = true
+			if col.A > 0 && p.hasClip && !p.clipEmpty && !p.clipPath.Empty() {
+				clearPath := p.clipPath
+				if p.clipComplement {
+					clearPath = emfpComplementClipPath(clearPath)
+				}
+				if !clearPath.Empty() {
+					p.elems = append(p.elems, SceneElement{
+						Kind: SceneElementPath,
+						Path: &ScenePath{Path: clearPath, Fill: SolidScenePaint(col), FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1},
+					})
+					p.hasContent = true
+				}
 			}
 		}
 	case emfpRecFillRects:
@@ -4544,7 +5691,13 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 			brushID := binary.LittleEndian.Uint32(data[0:4])
 			reg := p.objects[flags&0x3F]
 			if reg.Kind == emfpObjRegion && !reg.Region.IsEmpty && !reg.Region.Path.Empty() {
-				p.emitFillPath(reg.Region.Path, gfxgo.FillNonZero, flags, brushID)
+				fillPath := reg.Region.Path
+				if reg.Region.IsComplement {
+					fillPath = emfpComplementClipPath(fillPath)
+				}
+				if !fillPath.Empty() {
+					p.emitFillPath(fillPath, gfxgo.FillNonZero, flags, brushID)
+				}
 			}
 		}
 	case emfpRecFillPath:
@@ -4603,12 +5756,17 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 		if len(data) >= 32 {
 			imgObj := p.objects[flags&0x3F]
 			if imgObj.Kind == emfpObjImage && emfpImageHasPayload(imgObj.Image) {
+				attrID := binary.LittleEndian.Uint32(data[0:4])
+				var imgEff *SceneImageEffects
+				if attrID < 64 && p.objects[attrID].Kind == emfpObjImageAttributes {
+					imgEff = emfpImageAttributesToSceneEffects(p.objects[attrID].ImageAttrs)
+				}
 				sx := readF32LE(data[8:12])
 				sy := readF32LE(data[12:16])
 				sw := readF32LE(data[16:20])
 				sh := readF32LE(data[20:24])
 				if dst, ok := emfpReadSingleRect(data[24:], flags&0x4000 != 0); ok && !dst.Empty() {
-					p.emitImageRect(imgObj.Image, gfxgo.RectXYWH(sx, sy, sw, sh), dst, p.totalTransform())
+					p.emitImageRect(imgObj.Image, gfxgo.RectXYWH(sx, sy, sw, sh), dst, p.totalTransform(), imgEff)
 				}
 			}
 		}
@@ -4616,6 +5774,11 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 		if len(data) >= 28 {
 			imgObj := p.objects[flags&0x3F]
 			if imgObj.Kind == emfpObjImage && emfpImageHasPayload(imgObj.Image) {
+				attrID := binary.LittleEndian.Uint32(data[0:4])
+				var imgEff *SceneImageEffects
+				if attrID < 64 && p.objects[attrID].Kind == emfpObjImageAttributes {
+					imgEff = emfpImageAttributesToSceneEffects(p.objects[attrID].ImageAttrs)
+				}
 				sx := readF32LE(data[8:12])
 				sy := readF32LE(data[12:16])
 				sw := readF32LE(data[16:20])
@@ -4628,7 +5791,7 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 					vx := pts[2].X - pts[0].X
 					vy := pts[2].Y - pts[0].Y
 					paraMat := gfxgo.Affine(ux, uy, vx, vy, pts[0].X, pts[0].Y)
-					p.emitImageRect(imgObj.Image, gfxgo.RectXYWH(sx, sy, sw, sh), gfxgo.RectXYWH(0, 0, 1, 1), p.totalTransform().Mul(paraMat))
+					p.emitImageRect(imgObj.Image, gfxgo.RectXYWH(sx, sy, sw, sh), gfxgo.RectXYWH(0, 0, 1, 1), p.totalTransform().Mul(paraMat), imgEff)
 				}
 			}
 		}
@@ -4731,14 +5894,15 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 	case emfpRecSave:
 		if len(data) >= 4 {
 			p.states = append(p.states, emfpState{
-				stackID:   binary.LittleEndian.Uint32(data[0:4]),
-				world:     p.world,
-				pageUnit:  p.pageUnit,
-				pageScale: p.pageScale,
-				container: p.container,
-				clipPath:  p.clipPath,
-				hasClip:   p.hasClip,
-				clipEmpty: p.clipEmpty,
+				stackID:        binary.LittleEndian.Uint32(data[0:4]),
+				world:          p.world,
+				pageUnit:       p.pageUnit,
+				pageScale:      p.pageScale,
+				container:      p.container,
+				clipPath:       p.clipPath,
+				hasClip:        p.hasClip,
+				clipEmpty:      p.clipEmpty,
+				clipComplement: p.clipComplement,
 			})
 		}
 	case emfpRecRestore:
@@ -4752,15 +5916,16 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 			sx, sy, sw, sh := readF32LE(data[16:20]), readF32LE(data[20:24]), readF32LE(data[24:28]), readF32LE(data[28:32])
 			id := binary.LittleEndian.Uint32(data[32:36])
 			p.states = append(p.states, emfpState{
-				stackID:     id,
-				isContainer: true,
-				world:       p.world,
-				pageUnit:    p.pageUnit,
-				pageScale:   p.pageScale,
-				container:   p.container,
-				clipPath:    p.clipPath,
-				hasClip:     p.hasClip,
-				clipEmpty:   p.clipEmpty,
+				stackID:        id,
+				isContainer:    true,
+				world:          p.world,
+				pageUnit:       p.pageUnit,
+				pageScale:      p.pageScale,
+				container:      p.container,
+				clipPath:       p.clipPath,
+				hasClip:        p.hasClip,
+				clipEmpty:      p.clipEmpty,
+				clipComplement: p.clipComplement,
 			})
 			curTotal := p.totalTransform()
 			if math.Abs(sw) > 1e-6 && math.Abs(sh) > 1e-6 {
@@ -4778,15 +5943,16 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 		if len(data) >= 4 {
 			id := binary.LittleEndian.Uint32(data[0:4])
 			p.states = append(p.states, emfpState{
-				stackID:     id,
-				isContainer: true,
-				world:       p.world,
-				pageUnit:    p.pageUnit,
-				pageScale:   p.pageScale,
-				container:   p.container,
-				clipPath:    p.clipPath,
-				hasClip:     p.hasClip,
-				clipEmpty:   p.clipEmpty,
+				stackID:        id,
+				isContainer:    true,
+				world:          p.world,
+				pageUnit:       p.pageUnit,
+				pageScale:      p.pageScale,
+				container:      p.container,
+				clipPath:       p.clipPath,
+				hasClip:        p.hasClip,
+				clipEmpty:      p.clipEmpty,
+				clipComplement: p.clipComplement,
 			})
 		}
 	case emfpRecEndContainer:
@@ -4795,10 +5961,7 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 			p.restoreState(id, true)
 		}
 	case emfpRecResetClip:
-		p.hasClip = false
-		p.clipEmpty = false
-		p.clipPath = gfxgo.Path{}
-		p.syncClip()
+		p.setClipRegionState(emfpRegion{IsInfinite: true, IsComplement: true})
 	case emfpRecSetClipRect:
 		if len(data) >= 16 {
 			r := normalizeRectBounds(readF32LE(data[0:4]), readF32LE(data[4:8]), readF32LE(data[0:4])+readF32LE(data[8:12]), readF32LE(data[4:8])+readF32LE(data[12:16]))
@@ -4814,19 +5977,7 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 	case emfpRecSetClipRegion:
 		reg := p.objects[flags&0x3F]
 		if reg.Kind == emfpObjRegion {
-			if reg.Region.IsInfinite {
-				p.hasClip = false
-				p.clipEmpty = false
-				p.clipPath = gfxgo.Path{}
-				p.syncClip()
-			} else if reg.Region.IsEmpty {
-				p.hasClip = true
-				p.clipEmpty = true
-				p.clipPath = gfxgo.Path{}
-				p.syncClip()
-			} else {
-				p.applyClipPath(reg.Region.Path, uint8((flags>>8)&0x0F))
-			}
+			p.applyClipRegion(reg.Region, uint8((flags>>8)&0x0F))
 		}
 	case emfpRecOffsetClip:
 		if len(data) >= 8 && p.hasClip && !p.clipEmpty {
@@ -4862,13 +6013,14 @@ func (p *emfpParser) restoreState(stackID uint32, container bool) {
 	p.clipPath = st.clipPath
 	p.hasClip = st.hasClip
 	p.clipEmpty = st.clipEmpty
+	p.clipComplement = st.clipComplement
 	p.states = p.states[:idx]
 	p.syncClip()
 }
 
-// emitImageRect 将EMF+位图或内嵌Metafile按源裁切与目标变换输出到场景元素列表
-// 入参: img EMF+图像或图元对象, srcRect 源图像采样矩形, dstRect 目标绘制矩形, mat 设备仿射变换矩阵
-func (p *emfpParser) emitImageRect(img emfpImage, srcRect, dstRect gfxgo.Rect, mat gfxgo.Matrix) {
+// emitImageRect 将EMF+位图或内嵌Metafile按源裁切、图像属性特效与目标变换输出到场景元素列表
+// 入参: img EMF+图像或图元对象, srcRect 源图像采样矩形, dstRect 目标绘制矩形, mat 设备仿射变换矩阵, imgEff 可选图像属性特效
+func (p *emfpParser) emitImageRect(img emfpImage, srcRect, dstRect gfxgo.Rect, mat gfxgo.Matrix, imgEff *SceneImageEffects) {
 	if p.clipEmpty {
 		return
 	}
@@ -4899,19 +6051,20 @@ func (p *emfpParser) emitImageRect(img emfpImage, srcRect, dstRect gfxgo.Rect, m
 	p.elems = append(p.elems, SceneElement{
 		Kind: SceneElementImage,
 		Image: &SceneImage{
-			Data:    img.Data,
-			Format:  img.Format,
-			Bounds:  dstRect,
-			Crop:    crop,
-			Matrix:  mat,
-			Opacity: 1,
-			bitmap:  img.Bitmap,
+			Data:         img.Data,
+			Format:       img.Format,
+			Bounds:       dstRect,
+			Crop:         crop,
+			Matrix:       mat,
+			Opacity:      1,
+			ImageEffects: imgEff,
+			bitmap:       img.Bitmap,
 		},
 	})
 	p.hasContent = true
 }
 
-// emitDrawString 排版并输出EMF+ DrawString文本图元
+// emitDrawString 排版并输出EMF+ DrawString文本图元（支持有界宽自动换行与StringTrimming截断）
 // 入参: flags 记录标志位, brushID 纯色值或画刷对象ID, fmtID StringFormat对象ID, layout 文本布局矩形, text 待绘制UTF-8字符串
 func (p *emfpParser) emitDrawString(flags uint16, brushID, fmtID uint32, layout gfxgo.Rect, text string) {
 	if text == "" || p.clipEmpty {
@@ -4942,9 +6095,32 @@ func (p *emfpParser) emitDrawString(flags uint16, brushID, fmtID uint32, layout 
 	if fontSize <= 0 {
 		fontSize = 12
 	}
-	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	rawParas := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	var lines []string
+	noWrap := sf.Flags&0x1000 != 0
+	if layout.Width() > 0 && !noWrap {
+		for _, para := range rawParas {
+			lines = append(lines, wrapEMFPTextLines(p.fonts, f.Family, f.Bold, f.Italic, fontSize, para, layout.Width())...)
+		}
+	} else {
+		lines = rawParas
+	}
 	asc, desc, gap := p.fonts.lineMetrics(f.Family, f.Bold, f.Italic, fontSize)
 	lineH := math.Max(asc+desc+gap, fontSize*1.15)
+	clippedVert := false
+	if layout.Height() > 0 && len(lines) > 1 {
+		maxLines := max(1, int(math.Floor(layout.Height()/lineH)))
+		if len(lines) > maxLines {
+			lines = lines[:maxLines]
+			clippedVert = true
+		}
+	}
+	if layout.Width() > 0 && sf.Trimming > 0 {
+		for i := range lines {
+			forceEll := clippedVert && i == len(lines)-1 && sf.Trimming >= 3
+			lines[i] = trimEMFPTextLine(p.fonts, f.Family, f.Bold, f.Italic, fontSize, lines[i], layout.Width(), sf.Trimming, forceEll)
+		}
+	}
 	totalH := lineH * float64(len(lines))
 	startY := layout.Min.Y
 	if layout.Height() > 0 {
@@ -4978,7 +6154,7 @@ func (p *emfpParser) emitDrawString(flags uint16, brushID, fmtID uint32, layout 
 			}
 		}
 		if br.Kind != emfpBrushSolid {
-			fp := p.brushToScenePaint(br, gfxgo.RectXYWH(st.X, st.Y, st.Width, st.Height).Transform(mat), mat)
+			fp := p.brushToScenePaint(br, gfxgo.RectXYWH(st.X, st.Y, st.Width, st.Height), gfxgo.Identity())
 			if fp.Kind != ScenePaintNone {
 				st.Fill = &fp
 			}
@@ -5005,6 +6181,12 @@ func (p *emfpParser) emitDriverString(flags uint16, brushID, optFlags uint32, ra
 		f = fontObj.Font
 	}
 	mat := p.totalTransform().Mul(extraMat)
+	brushMat := gfxgo.Identity()
+	if !extraMat.IsZero() && !extraMat.IsIdentity() {
+		if inv, invOK := extraMat.Invert(); invOK {
+			brushMat = inv
+		}
+	}
 	fontSize := f.EmSize
 	if f.Unit != emfpUnitWorld {
 		fontSize *= emfpUnitScaleFactor(f.Unit, p.dpiY)
@@ -5121,7 +6303,7 @@ func (p *emfpParser) emitDriverString(flags uint16, brushID, optFlags uint32, ra
 			Matrix:     mat,
 		}
 		if br.Kind != emfpBrushSolid {
-			fp := p.brushToScenePaint(br, gfxgo.RectXYWH(minX, minY, math.Max(maxX-minX, fontSize), math.Max(maxY-minY, fontSize)).Transform(mat), mat)
+			fp := p.brushToScenePaint(br, gfxgo.RectXYWH(minX, minY, math.Max(maxX-minX, fontSize), math.Max(maxY-minY, fontSize)), brushMat)
 			if fp.Kind != ScenePaintNone {
 				st.Fill = &fp
 			}
@@ -5151,7 +6333,7 @@ func (p *emfpParser) emitDriverString(flags uint16, brushID, optFlags uint32, ra
 			st.Height = math.Max(st.Height, float64(len(st.Glyphs))*fontSize*1.12)
 		}
 		if br.Kind != emfpBrushSolid {
-			fp := p.brushToScenePaint(br, gfxgo.RectXYWH(st.X, st.Y, st.Width, st.Height).Transform(mat), mat)
+			fp := p.brushToScenePaint(br, gfxgo.RectXYWH(st.X, st.Y, st.Width, st.Height), brushMat)
 			if fp.Kind != ScenePaintNone {
 				st.Fill = &fp
 			}
@@ -5181,7 +6363,7 @@ func (p *emfpParser) emitDriverString(flags uint16, brushID, optFlags uint32, ra
 			st.Width = st.Glyphs[last].X + st.Glyphs[last].Advance
 		}
 		if br.Kind != emfpBrushSolid {
-			fp := p.brushToScenePaint(br, gfxgo.RectXYWH(st.X, st.Y, st.Width, st.Height).Transform(mat), mat)
+			fp := p.brushToScenePaint(br, gfxgo.RectXYWH(st.X, st.Y, st.Width, st.Height), brushMat)
 			if fp.Kind != ScenePaintNone {
 				st.Fill = &fp
 			}
@@ -5205,7 +6387,7 @@ func (p *emfpParser) emitDriverString(flags uint16, brushID, optFlags uint32, ra
 			g.VerticalMode = "eaVert"
 		}
 		if br.Kind != emfpBrushSolid {
-			fp := p.brushToScenePaint(br, gfxgo.RectXYWH(g.X, g.Y, g.Width, g.Height).Transform(mat), mat)
+			fp := p.brushToScenePaint(br, gfxgo.RectXYWH(g.X, g.Y, g.Width, g.Height), brushMat)
 			if fp.Kind != ScenePaintNone {
 				g.Fill = &fp
 			}

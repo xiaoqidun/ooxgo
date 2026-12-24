@@ -18,8 +18,10 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/flate"
+	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha1"
@@ -27,6 +29,8 @@ import (
 	"crypto/sha512"
 	"crypto/subtle"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/xml"
@@ -47,6 +51,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/xiaoqidun/gfxgo"
+	baseimg "github.com/xiaoqidun/ooxgo/internal/base/image"
 )
 
 // XML扫描事件类型枚举
@@ -57,6 +62,7 @@ const (
 	xmlSelfClose
 	xmlText
 	xmlComment
+	xmlPI
 )
 
 // OOXML常用关系类型与内容类型常量
@@ -95,11 +101,17 @@ const (
 	relTypeCustomXMLProps       = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps"
 	relTypeDigSigOrigin         = "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/origin"
 	relTypeDigSigSignature      = "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/signature"
+	relTypeVBAProject           = "http://schemas.microsoft.com/office/2006/relationships/vbaProject"
+	relTypeThumbnail            = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail"
 	ctRels                      = "application/vnd.openxmlformats-package.relationships+xml"
 	ctCoreProps                 = "application/vnd.openxmlformats-package.core-properties+xml"
 	ctExtProps                  = "application/vnd.openxmlformats-officedocument.extended-properties+xml"
 	ctCustomProps               = "application/vnd.openxmlformats-officedocument.custom-properties+xml"
 	ctCustomXMLProps            = "application/vnd.openxmlformats-officedocument.customXmlProperties+xml"
+	ctVBAProject                = "application/vnd.ms-office.vbaProject"
+	ctDigSigOrigin              = "application/vnd.openxmlformats-package.digital-signature-origin"
+	ctDigSigXML                 = "application/vnd.openxmlformats-package.digital-signature-xmlsignature+xml"
+	ctDigSigCert                = "application/vnd.openxmlformats-package.digital-signature-certificate"
 	customPropsDefaultFmtID     = "{D5CDD505-2E9C-101B-9397-08002B2CF9AE}"
 	xmlMaxEntityScanLen         = 16
 	ctXML                       = "application/xml"
@@ -112,6 +124,10 @@ const (
 	opcRelTransformURI          = "http://schemas.openxmlformats.org/package/2006/RelationshipTransform"
 	xmlNSURI                    = "http://www.w3.org/XML/1998/namespace"
 	xmlDSigNS                   = "http://www.w3.org/2000/09/xmldsig#"
+	xmlC14N10URI                = "http://www.w3.org/TR/2001/REC-xml-c14n-20010315"
+	xmlDSigObjectTypeURI        = "http://www.w3.org/2000/09/xmldsig#Object"
+	nsOPCXMLDSig                = "http://schemas.openxmlformats.org/package/2006/digital-signature"
+	nsMSDigSig                  = "http://schemas.microsoft.com/office/2006/digsig"
 	xmlEnvelopedSigURI          = "http://www.w3.org/2000/09/xmldsig#enveloped-signature"
 )
 
@@ -123,8 +139,29 @@ const (
 	opcReadPartMaxInitCap = 4 << 20
 )
 
-// OPC容器媒体魔数与标记兼容性默认支持命名空间集合
+// OPC容器媒体魔数、CMS时间戳OID与标记兼容性默认支持命名空间集合
 var (
+	oidCMSSignedData     = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 2}
+	oidTSTInfo           = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 16, 1, 4}
+	oidAttrContentType   = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 3}
+	oidAttrMessageDigest = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 4}
+	oidHashSHA1          = asn1.ObjectIdentifier{1, 3, 14, 3, 2, 26}
+	oidHashSHA256        = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 1}
+	oidHashSHA384        = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 2}
+	oidHashSHA512        = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 3}
+	oidRSAEncryption     = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 1}
+	oidSHA1WithRSA       = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 5}
+	oidMGF1              = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 8}
+	oidRSASSAPSS         = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 10}
+	oidSHA256WithRSA     = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 11}
+	oidSHA384WithRSA     = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 12}
+	oidSHA512WithRSA     = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 13}
+	oidECPublicKey       = asn1.ObjectIdentifier{1, 2, 840, 10045, 2, 1}
+	oidECDSAWithSHA1     = asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 1}
+	oidECDSAWithSHA256   = asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 2}
+	oidECDSAWithSHA384   = asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 3}
+	oidECDSAWithSHA512   = asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 4}
+	oidEd25519           = asn1.ObjectIdentifier{1, 3, 101, 112}
 	asfHeaderGUID        = [16]byte{0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C}
 	asfVideoStreamGUID   = [16]byte{0xC0, 0xEF, 0x19, 0xBC, 0x4D, 0x5B, 0xCF, 0x11, 0xA8, 0xFD, 0x00, 0x80, 0x5F, 0x5C, 0x44, 0x2B}
 	mcKnownSupportedURIs = map[string]bool{
@@ -217,7 +254,7 @@ type CustomXMLPart struct {
 	PropsXML      []byte
 }
 
-// DigitalSignatureInfo 表示OPC包内单个XML-DSig数字签名的元数据与密码学验签结果
+// DigitalSignatureInfo 表示OPC包内单个XML-DSig数字签名的元数据、证书链与密码学验签结果
 type DigitalSignatureInfo struct {
 	PartPath           string
 	Signer             string
@@ -232,6 +269,27 @@ type DigitalSignatureInfo struct {
 	SignedParts        []string
 	Valid              bool
 	Error              string
+	Certificate        *x509.Certificate
+	Certificates       []*x509.Certificate
+	CertChainValid     bool
+	CertVerifyError    string
+	TimestampValid     bool
+	TimestampTime      string
+	SignatureComments  string
+	SignaturePurpose   string
+}
+
+// DigitalSignatureOptions 配置ECMA-376 Part 2 XML-DSig数字签名签发参数
+type DigitalSignatureOptions struct {
+	Signer         crypto.Signer
+	Certificates   []*x509.Certificate
+	Hash           crypto.Hash
+	UsePSS         bool
+	SignTime       time.Time
+	Comments       string
+	CommitmentType string
+	SignatureID    string
+	SignatureImage []byte
 }
 
 // opcRel 表示OPC部件关系条目
@@ -255,6 +313,8 @@ type opcPackage struct {
 	defaultTypes   map[string]string
 	propsOnce      sync.Once
 	props          DocProperties
+	sigPartsOnce   sync.Once
+	sigParts       map[string]bool
 }
 
 // opcWriterPart 表示待写入OPC容器的单个部件
@@ -345,6 +405,7 @@ type xmlScanner struct {
 	nsScratch         [16]xmlNSBinding
 	inCDATA           bool
 	emitComments      bool
+	emitPI            bool
 	strict            bool
 	strictErr         error
 	strictStack       [][]byte
@@ -397,6 +458,7 @@ type c14nURI struct {
 type c14nNode struct {
 	isText    bool
 	isComment bool
+	isPI      bool
 	rawName   string
 	prefix    string
 	local     string
@@ -405,6 +467,8 @@ type c14nNode struct {
 	nsDecls   []c14nNS
 	text      string
 	children  []*c14nNode
+	prolog    []*c14nNode
+	epilog    []*c14nNode
 }
 
 // xmlDSigTransform 表示XML-DSig Reference中的单步转换配置
@@ -428,6 +492,1275 @@ type xmlDSigManifestBlock struct {
 	id          string
 	ancestorIDs []string
 	refs        []xmlDSigReference
+}
+
+// ecdsaASN1Sig 用于将ECDSA ASN.1 DER签名转换为XML-DSig定长拼接格式
+type ecdsaASN1Sig struct {
+	R *big.Int
+	S *big.Int
+}
+
+// rfc3161ContentInfo 映射CMS ContentInfo顶层ASN.1结构
+type rfc3161ContentInfo struct {
+	ContentType asn1.ObjectIdentifier
+	Content     asn1.RawValue `asn1:"explicit,tag:0"`
+}
+
+// rfc3161EncapContentInfo 映射CMS EncapsulatedContentInfo结构
+type rfc3161EncapContentInfo struct {
+	EContentType asn1.ObjectIdentifier
+	EContent     asn1.RawValue `asn1:"optional,explicit,tag:0"`
+}
+
+// rfc3161MessageImprint 映射RFC 3161 TSTInfo中的消息摘要结构
+type rfc3161MessageImprint struct {
+	HashAlgorithm pkix.AlgorithmIdentifier
+	HashedMessage []byte
+}
+
+// cmsAttribute 映射RFC 5652 CMS SignedAttributes中的单个属性结构
+type cmsAttribute struct {
+	Type   asn1.ObjectIdentifier
+	Values asn1.RawValue `asn1:"set"`
+}
+
+// cmsIssuerAndSerialNumber 映射RFC 5652 SignerIdentifier的签发者与序列号结构
+type cmsIssuerAndSerialNumber struct {
+	Issuer       asn1.RawValue
+	SerialNumber *big.Int
+}
+
+// Sign 对指定OPC文档包追加签发一条合规ECMA-376 Part 2 XML-DSig数字签名并写出至目标流
+// 入参: r 源OPC包随机读取器, size 源OPC包字节长度, w 目标输出流, opts 数字签名签发配置
+// 返回: error 签发或写出错误
+func Sign(r io.ReaderAt, size int64, w io.Writer, opts DigitalSignatureOptions) error {
+	return SignContext(context.Background(), r, size, w, opts)
+}
+
+// SignContext 携带Context对指定OPC文档包追加签发一条合规ECMA-376 Part 2 XML-DSig数字签名（支持多签名叠加）
+// 入参: ctx 取消Context, r 源OPC包随机读取器, size 源OPC包字节长度, w 目标输出流, opts 数字签名签发配置
+// 返回: error 签发、写出或取消错误
+func SignContext(ctx context.Context, r io.ReaderAt, size int64, w io.Writer, opts DigitalSignatureOptions) error {
+	return signOPCPackageWithCompressionLevel(ctx, r, size, w, opts, flate.DefaultCompression, false)
+}
+
+// signOPCPackageWithCompressionLevel 携带可选DEFLATE压缩级别对OPC包追加签发单条XML-DSig数字签名
+// 入参: ctx 取消Context, r 源OPC包随机读取器, size 源OPC包字节长度, w 目标输出流, opts 数字签名签发配置, compLevel 目标DEFLATE压缩级别, hasCompLevel 是否显式指定压缩级别
+// 返回: error 签发、写出或取消错误
+func signOPCPackageWithCompressionLevel(ctx context.Context, r io.ReaderAt, size int64, w io.Writer, opts DigitalSignatureOptions, compLevel int, hasCompLevel bool) error {
+	return signOPCPackageMulti(ctx, r, size, w, []DigitalSignatureOptions{opts}, compLevel, hasCompLevel)
+}
+
+// signOPCPackageMulti 单次解包与单次写出完成多条ECMA-376 Part 2 XML-DSig数字签名叠加并透传DEFLATE压缩级别
+// 入参: ctx 取消Context, r 源OPC包随机读取器, size 源OPC包字节长度, w 目标输出流, sigs 待追加签名配置列表, compLevel 目标DEFLATE压缩级别, hasCompLevel 是否显式指定压缩级别
+// 返回: error 签发、写出或取消错误
+func signOPCPackageMulti(ctx context.Context, r io.ReaderAt, size int64, w io.Writer, sigs []DigitalSignatureOptions, compLevel int, hasCompLevel bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r == nil || w == nil {
+		return ErrNilArgument
+	}
+	if size <= 0 || len(sigs) == 0 {
+		return ErrInvalidArgument
+	}
+	type resolvedSigSpec struct {
+		opts          DigitalSignatureOptions
+		hashID        crypto.Hash
+		hashNew       func() hash.Hash
+		digestURI     string
+		sigURI        string
+		isECDSA       bool
+		ecdsaKeyBytes int
+	}
+	specs := make([]resolvedSigSpec, len(sigs))
+	for i, opts := range sigs {
+		hashID, hashNew, digestURI, sigURI, isECDSA, ecdsaKeyBytes, err := resolveXMLDSigSignSpec(opts)
+		if err != nil {
+			return err
+		}
+		specs[i] = resolvedSigSpec{
+			opts:          opts,
+			hashID:        hashID,
+			hashNew:       hashNew,
+			digestURI:     digestURI,
+			sigURI:        sigURI,
+			isECDSA:       isECDSA,
+			ecdsaKeyBytes: ecdsaKeyBytes,
+		}
+	}
+	pkg, err := openOPC(r, size)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnsupportedFormat, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	originPath := "_xmlsignatures/origin.sigs"
+	hasOriginRel := false
+	if originRel, ok := pkg.firstRelByType("", relTypeDigSigOrigin); ok && !strings.EqualFold(originRel.TargetMode, "External") {
+		if target := pkg.resolveTarget("", originRel.Target); target != "" {
+			if f, fok := pkg.files[target]; fok {
+				originPath = cleanOPCPartPath(f.Name)
+			} else {
+				originPath = cleanOPCPartPath(originRel.Target)
+			}
+			hasOriginRel = true
+		}
+	}
+	sigDir := path.Dir(originPath)
+	if sigDir == "." || sigDir == "/" {
+		sigDir = "_xmlsignatures"
+	}
+	ow := newOPCWriter()
+	if hasCompLevel {
+		ow.setCompressionLevel(compLevel)
+	}
+	for ext, ct := range pkg.defaultContentTypes() {
+		ow.setDefaultContentType(ext, ct)
+	}
+	if _, exists := ow.defaults["sigs"]; !exists {
+		ow.setDefaultContentType("sigs", ctDigSigOrigin)
+	}
+	partList := pkg.listParts()
+	for _, part := range partList {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		norm := normalizeOPCPartName(part)
+		ct := pkg.partOverrideContentType(part)
+		if ct == "" {
+			ext := strings.TrimPrefix(path.Ext(norm), ".")
+			if _, ok := ow.defaults[ext]; !ok {
+				ct = pkg.contentType(part)
+			}
+		}
+		if zf, ok := pkg.files[norm]; ok && zf != nil {
+			ow.addRawZipPart(part, ct, zf)
+		} else {
+			data, rerr := pkg.readPart(part)
+			if rerr != nil {
+				return rerr
+			}
+			ow.addPart(part, ct, data)
+		}
+	}
+	if rootRels, rerr := pkg.partRelsList(""); rerr != nil {
+		return rerr
+	} else {
+		ow.rootRels = append(ow.rootRels, rootRels...)
+	}
+	relsSourcePaths := make([]string, 0)
+	for norm, f := range pkg.files {
+		if !strings.HasSuffix(norm, ".rels") || norm == "_rels/.rels" {
+			continue
+		}
+		srcPart, ok := opcSourcePartFromRelsPath(cleanOPCPartPath(f.Name))
+		if !ok || srcPart == "" {
+			continue
+		}
+		if sf, sok := pkg.files[normalizeOPCPartName(srcPart)]; sok {
+			srcPart = cleanOPCPartPath(sf.Name)
+		}
+		relsSourcePaths = append(relsSourcePaths, srcPart)
+	}
+	sort.Strings(relsSourcePaths)
+	for _, sp := range relsSourcePaths {
+		if strings.EqualFold(sp, originPath) {
+			originPath = sp
+		}
+		rels, rerr := pkg.partRelsList(sp)
+		if rerr != nil {
+			return rerr
+		}
+		if len(rels) > 0 {
+			ow.partRels[sp] = append(ow.partRels[sp], rels...)
+		}
+	}
+	if !ow.hasPart(originPath) {
+		originCT := ""
+		if strings.ToLower(strings.TrimPrefix(path.Ext(originPath), ".")) != "sigs" {
+			originCT = ctDigSigOrigin
+		}
+		ow.addPart(originPath, originCT, nil)
+	}
+	if !hasOriginRel {
+		ow.addRootRel(nextAvailableRelID(ow.rootRels), relTypeDigSigOrigin, originPath)
+	}
+	b64 := base64.StdEncoding.EncodeToString
+	manifestCache := make(map[crypto.Hash][]byte, 2)
+	buildManifest := func(hashID crypto.Hash, hashNew func() hash.Hash, digestURI string) ([]byte, error) {
+		if cached, ok := manifestCache[hashID]; ok {
+			return cached, nil
+		}
+		var manifestBuf bytes.Buffer
+		manifestBuf.WriteString(`<Manifest>`)
+		for _, part := range partList {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			norm := normalizeOPCPartName(part)
+			if norm == "" || pkg.isSignaturePart(norm) {
+				continue
+			}
+			data, rerr := pkg.readPart(part)
+			if rerr != nil {
+				return nil, rerr
+			}
+			h := hashNew()
+			h.Write(data)
+			digestB64 := b64(h.Sum(nil))
+			refURI := escapeOPCSigURIPath(part)
+			if ct := pkg.contentType(part); ct != "" {
+				refURI += "?ContentType=" + ct
+			}
+			manifestBuf.WriteString(`<Reference URI="`)
+			manifestBuf.Write(appendXMLEscaped(nil, refURI))
+			manifestBuf.WriteString(`"><DigestMethod Algorithm="`)
+			manifestBuf.WriteString(digestURI)
+			manifestBuf.WriteString(`"/><DigestValue>`)
+			manifestBuf.WriteString(digestB64)
+			manifestBuf.WriteString(`</DigestValue></Reference>`)
+		}
+		addRelsManifestRef := func(srcPart string, rels []opcRel) error {
+			if len(rels) == 0 {
+				return nil
+			}
+			keptIDs := make([]string, 0, len(rels))
+			keptSet := make(map[string]bool, len(rels))
+			for _, rel := range rels {
+				if isOPCSignatureRel(pkg, srcPart, rel) || rel.ID == "" {
+					continue
+				}
+				if !keptSet[rel.ID] {
+					keptSet[rel.ID] = true
+					keptIDs = append(keptIDs, rel.ID)
+				}
+			}
+			if len(keptIDs) == 0 {
+				return nil
+			}
+			sort.Strings(keptIDs)
+			relsXML := buildRelsXML(rels)
+			transformed := applyOPCRelationshipTransform(relsXML, keptSet, nil)
+			c14nBytes, cerr := canonicalizeC14NBytes(transformed, c14nSpec{}, nil)
+			if cerr != nil {
+				return cerr
+			}
+			h := hashNew()
+			h.Write(c14nBytes)
+			digestB64 := b64(h.Sum(nil))
+			relsPath := opcRelsPathFor(srcPart)
+			refURI := escapeOPCSigURIPath(relsPath) + "?ContentType=" + ctRels
+			manifestBuf.WriteString(`<Reference URI="`)
+			manifestBuf.Write(appendXMLEscaped(nil, refURI))
+			manifestBuf.WriteString(`"><Transforms><Transform Algorithm="`)
+			manifestBuf.WriteString(opcRelTransformURI)
+			manifestBuf.WriteString(`">`)
+			for _, rid := range keptIDs {
+				manifestBuf.WriteString(`<mdssi:RelationshipReference xmlns:mdssi="`)
+				manifestBuf.WriteString(nsOPCXMLDSig)
+				manifestBuf.WriteString(`" SourceId="`)
+				manifestBuf.Write(appendXMLEscaped(nil, rid))
+				manifestBuf.WriteString(`"/>`)
+			}
+			manifestBuf.WriteString(`</Transform><Transform Algorithm="`)
+			manifestBuf.WriteString(xmlC14N10URI)
+			manifestBuf.WriteString(`"/></Transforms><DigestMethod Algorithm="`)
+			manifestBuf.WriteString(digestURI)
+			manifestBuf.WriteString(`"/><DigestValue>`)
+			manifestBuf.WriteString(digestB64)
+			manifestBuf.WriteString(`</DigestValue></Reference>`)
+			return nil
+		}
+		if err := addRelsManifestRef("", ow.rootRels); err != nil {
+			return nil, err
+		}
+		for _, sp := range relsSourcePaths {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if pkg.isSignaturePart(sp) {
+				continue
+			}
+			if err := addRelsManifestRef(sp, ow.partRels[sp]); err != nil {
+				return nil, err
+			}
+		}
+		manifestBuf.WriteString(`</Manifest>`)
+		res := manifestBuf.Bytes()
+		manifestCache[hashID] = res
+		return res, nil
+	}
+	nextSigNum := 1
+	for _, spec := range specs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var sigPartPath string
+		for ; ; nextSigNum++ {
+			cand := sigDir + "/sig" + strconv.Itoa(nextSigNum) + ".xml"
+			if !pkg.hasPart(cand) && !ow.hasPart(cand) {
+				sigPartPath = cand
+				nextSigNum++
+				break
+			}
+		}
+		manifestBytes, merr := buildManifest(spec.hashID, spec.hashNew, spec.digestURI)
+		if merr != nil {
+			return merr
+		}
+		opts := spec.opts
+		sigID := strings.TrimSpace(opts.SignatureID)
+		if sigID == "" {
+			sigID = "idPackageSignature"
+		}
+		signTime := opts.SignTime
+		if signTime.IsZero() {
+			signTime = time.Now().UTC()
+		} else {
+			signTime = signTime.UTC()
+		}
+		var pkgObjBuf bytes.Buffer
+		pkgObjBuf.WriteString(`<Object Id="idPackageObject">`)
+		pkgObjBuf.Write(manifestBytes)
+		pkgObjBuf.WriteString(`<SignatureProperties><SignatureProperty Id="idSignatureTime" Target="#`)
+		pkgObjBuf.Write(appendXMLEscaped(nil, sigID))
+		pkgObjBuf.WriteString(`"><mdssi:SignatureTime xmlns:mdssi="`)
+		pkgObjBuf.WriteString(nsOPCXMLDSig)
+		pkgObjBuf.WriteString(`"><mdssi:Format>YYYY-MM-DDThh:mm:ssTZD</mdssi:Format><mdssi:Value>`)
+		pkgObjBuf.WriteString(signTime.Format("2006-01-02T15:04:05Z"))
+		pkgObjBuf.WriteString(`</mdssi:Value></mdssi:SignatureTime></SignatureProperty></SignatureProperties></Object>`)
+		var officeObjBuf bytes.Buffer
+		hasOfficeObj := opts.Comments != "" || opts.CommitmentType != "" || len(opts.SignatureImage) > 0
+		if hasOfficeObj {
+			officeObjBuf.WriteString(`<Object Id="idOfficeObject"><SignatureProperties><SignatureProperty Id="idOfficeV1Details" Target="#`)
+			officeObjBuf.Write(appendXMLEscaped(nil, sigID))
+			officeObjBuf.WriteString(`"><msdigsig:SignatureInfoV1 xmlns:msdigsig="`)
+			officeObjBuf.WriteString(nsMSDigSig)
+			officeObjBuf.WriteString(`">`)
+			if opts.Comments != "" {
+				officeObjBuf.WriteString(`<msdigsig:SignatureComments>`)
+				officeObjBuf.Write(appendXMLEscaped(nil, opts.Comments))
+				officeObjBuf.WriteString(`</msdigsig:SignatureComments>`)
+			}
+			if opts.CommitmentType != "" {
+				officeObjBuf.WriteString(`<msdigsig:SignaturePurpose>`)
+				officeObjBuf.Write(appendXMLEscaped(nil, opts.CommitmentType))
+				officeObjBuf.WriteString(`</msdigsig:SignaturePurpose>`)
+			}
+			if len(opts.SignatureImage) > 0 {
+				officeObjBuf.WriteString(`<msdigsig:SignatureImage>`)
+				officeObjBuf.WriteString(b64(opts.SignatureImage))
+				officeObjBuf.WriteString(`</msdigsig:SignatureImage>`)
+			}
+			officeObjBuf.WriteString(`</msdigsig:SignatureInfoV1></SignatureProperty></SignatureProperties></Object>`)
+		}
+		digestObjInSig := func(objXML []byte, targetID string) (string, error) {
+			var wrap bytes.Buffer
+			wrap.WriteString(`<Signature xmlns="`)
+			wrap.WriteString(xmlDSigNS)
+			wrap.WriteString(`" Id="`)
+			wrap.Write(appendXMLEscaped(nil, sigID))
+			wrap.WriteString(`">`)
+			wrap.Write(objXML)
+			wrap.WriteString(`</Signature>`)
+			tree, perr := parseC14NTree(wrap.Bytes())
+			if perr != nil {
+				return "", perr
+			}
+			nd, nctx := findC14NNodeByID(tree, nil, targetID)
+			if nd == nil {
+				return "", fmt.Errorf("missing object %q", targetID)
+			}
+			c14n := canonicalizeC14NNode(nd, nctx, c14nSpec{}, nil)
+			h := spec.hashNew()
+			h.Write(c14n)
+			return b64(h.Sum(nil)), nil
+		}
+		pkgObjDigest, err := digestObjInSig(pkgObjBuf.Bytes(), "idPackageObject")
+		if err != nil {
+			return err
+		}
+		var officeObjDigest string
+		if hasOfficeObj {
+			officeObjDigest, err = digestObjInSig(officeObjBuf.Bytes(), "idOfficeObject")
+			if err != nil {
+				return err
+			}
+		}
+		var signedInfoBuf bytes.Buffer
+		signedInfoBuf.WriteString(`<SignedInfo><CanonicalizationMethod Algorithm="`)
+		signedInfoBuf.WriteString(xmlC14N10URI)
+		signedInfoBuf.WriteString(`"/><SignatureMethod Algorithm="`)
+		signedInfoBuf.WriteString(spec.sigURI)
+		signedInfoBuf.WriteString(`"/><Reference Type="`)
+		signedInfoBuf.WriteString(xmlDSigObjectTypeURI)
+		signedInfoBuf.WriteString(`" URI="#idPackageObject"><DigestMethod Algorithm="`)
+		signedInfoBuf.WriteString(spec.digestURI)
+		signedInfoBuf.WriteString(`"/><DigestValue>`)
+		signedInfoBuf.WriteString(pkgObjDigest)
+		signedInfoBuf.WriteString(`</DigestValue></Reference>`)
+		if hasOfficeObj {
+			signedInfoBuf.WriteString(`<Reference Type="`)
+			signedInfoBuf.WriteString(xmlDSigObjectTypeURI)
+			signedInfoBuf.WriteString(`" URI="#idOfficeObject"><DigestMethod Algorithm="`)
+			signedInfoBuf.WriteString(spec.digestURI)
+			signedInfoBuf.WriteString(`"/><DigestValue>`)
+			signedInfoBuf.WriteString(officeObjDigest)
+			signedInfoBuf.WriteString(`</DigestValue></Reference>`)
+		}
+		signedInfoBuf.WriteString(`</SignedInfo>`)
+		var siWrap bytes.Buffer
+		siWrap.WriteString(`<Signature xmlns="`)
+		siWrap.WriteString(xmlDSigNS)
+		siWrap.WriteString(`" Id="`)
+		siWrap.Write(appendXMLEscaped(nil, sigID))
+		siWrap.WriteString(`">`)
+		siWrap.Write(signedInfoBuf.Bytes())
+		siWrap.WriteString(`</Signature>`)
+		siTree, err := parseC14NTree(siWrap.Bytes())
+		if err != nil {
+			return err
+		}
+		siNode, siCtx := findC14NDirectChildByLocal(siTree, "SignedInfo")
+		siC14N := canonicalizeC14NNode(siNode, siCtx, c14nSpec{}, nil)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		siHash := spec.hashNew()
+		siHash.Write(siC14N)
+		sigBytes, err := signXMLDSigDigest(opts, spec.hashID, siHash.Sum(nil), spec.isECDSA, spec.ecdsaKeyBytes)
+		if err != nil {
+			return err
+		}
+		var sigXML bytes.Buffer
+		sigXML.WriteString(`<?xml version="1.0" encoding="UTF-8" standalone="no"?>`)
+		sigXML.WriteString(`<Signature xmlns="`)
+		sigXML.WriteString(xmlDSigNS)
+		sigXML.WriteString(`" Id="`)
+		sigXML.Write(appendXMLEscaped(nil, sigID))
+		sigXML.WriteString(`">`)
+		sigXML.Write(signedInfoBuf.Bytes())
+		sigXML.WriteString(`<SignatureValue>`)
+		sigXML.WriteString(b64(sigBytes))
+		sigXML.WriteString(`</SignatureValue><KeyInfo><X509Data>`)
+		for _, cert := range opts.Certificates {
+			sigXML.WriteString(`<X509Certificate>`)
+			sigXML.WriteString(b64(cert.Raw))
+			sigXML.WriteString(`</X509Certificate>`)
+		}
+		sigXML.WriteString(`</X509Data></KeyInfo>`)
+		sigXML.Write(pkgObjBuf.Bytes())
+		if hasOfficeObj {
+			sigXML.Write(officeObjBuf.Bytes())
+		}
+		sigXML.WriteString(`</Signature>`)
+		ow.addPart(sigPartPath, ctDigSigXML, sigXML.Bytes())
+		ow.addPartRel(originPath, nextAvailableRelID(ow.partRels[originPath]), relTypeDigSigSignature, opcRelRelativePath(originPath, sigPartPath))
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return ow.writeTo(w)
+}
+
+// RemoveDigitalSignatures 清除OPC文档包内全部XML-DSig数字签名部件、签名关系与签名内容类型注册
+// 入参: r 源OPC包随机读取器, size 源OPC包字节长度, w 目标输出流
+// 返回: error 读取或写出错误
+func RemoveDigitalSignatures(r io.ReaderAt, size int64, w io.Writer) error {
+	if r == nil || w == nil {
+		return ErrNilArgument
+	}
+	if size <= 0 {
+		return ErrInvalidArgument
+	}
+	pkg, err := openOPC(r, size)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnsupportedFormat, err)
+	}
+	ow := newOPCWriter()
+	for ext, ct := range pkg.defaultContentTypes() {
+		if isOPCSignatureContentType(ct) {
+			continue
+		}
+		ow.setDefaultContentType(ext, ct)
+	}
+	if err := ow.copyPreservedParts(pkg, nil, nil); err != nil {
+		return err
+	}
+	return ow.writeTo(w)
+}
+
+// applyWriteSignaturesWithCompressionLevel 携带可选DEFLATE压缩级别对明文OPC字节单次叠加签发全部XML-DSig数字签名
+// 入参: ctx 取消Context, raw 原始明文OPC字节, sigs 待签发数字签名配置列表, compLevel 目标DEFLATE压缩级别, hasCompLevel 是否显式指定压缩级别
+// 返回: []byte 签发完成后的OPC字节, error 签发或取消错误
+func applyWriteSignaturesWithCompressionLevel(ctx context.Context, raw []byte, sigs []DigitalSignatureOptions, compLevel int, hasCompLevel bool) ([]byte, error) {
+	if len(sigs) == 0 {
+		return raw, nil
+	}
+	var out bytes.Buffer
+	if err := signOPCPackageMulti(ctx, bytes.NewReader(raw), int64(len(raw)), &out, sigs, compLevel, hasCompLevel); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+// finalizeWrittenPackage 对已生成的明文OPC字节按Office标准顺序依次执行XML-DSig签名与MS-OFFCRYPTO加密并透传压缩级别
+// 入参: ctx 取消Context, raw 原始明文OPC字节, cfg 写出配置
+// 返回: []byte 最终写出字节, error 签名、加密或取消错误
+func finalizeWrittenPackage(ctx context.Context, raw []byte, cfg writeConfig) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cur := raw
+	if len(cfg.signatures) > 0 {
+		var err error
+		cur, err = applyWriteSignaturesWithCompressionLevel(ctx, cur, cfg.signatures, cfg.compressionLevel, cfg.hasCompressionLevel)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if cfg.encrypted {
+		var encBuf bytes.Buffer
+		if err := encryptOOXMLStreamContext(ctx, &encBuf, bytes.NewReader(cur), int64(len(cur)), cfg.encryption); err != nil {
+			return nil, err
+		}
+		return encBuf.Bytes(), nil
+	}
+	return cur, nil
+}
+
+// resolveXMLDSigSignSpec 校验签发选项并返回对应的XML-DSig摘要与签名算法配置
+// 入参: opts 数字签名签发配置
+// 返回: crypto.Hash 哈希标识, func() hash.Hash 哈希构造器, string DigestMethod URI, string SignatureMethod URI, bool 是否为ECDSA, int ECDSA分量字节长度, error 参数错误
+func resolveXMLDSigSignSpec(opts DigitalSignatureOptions) (crypto.Hash, func() hash.Hash, string, string, bool, int, error) {
+	if opts.Signer == nil || len(opts.Certificates) == 0 {
+		return 0, nil, "", "", false, 0, ErrInvalidArgument
+	}
+	for _, cert := range opts.Certificates {
+		if cert == nil || len(cert.Raw) == 0 {
+			return 0, nil, "", "", false, 0, ErrInvalidArgument
+		}
+	}
+	signerPub := opts.Signer.Public()
+	if signerPub == nil {
+		return 0, nil, "", "", false, 0, ErrInvalidArgument
+	}
+	type pubEqual interface {
+		Equal(crypto.PublicKey) bool
+	}
+	if eq, ok := opts.Certificates[0].PublicKey.(pubEqual); !ok || !eq.Equal(signerPub) {
+		return 0, nil, "", "", false, 0, ErrInvalidArgument
+	}
+	hashID := opts.Hash
+	if hashID == 0 {
+		hashID = crypto.SHA256
+	}
+	var hashNew func() hash.Hash
+	var digestURI string
+	switch hashID {
+	case crypto.SHA1:
+		hashNew = sha1.New
+		digestURI = "http://www.w3.org/2000/09/xmldsig#sha1"
+	case crypto.SHA256:
+		hashNew = sha256.New
+		digestURI = "http://www.w3.org/2001/04/xmlenc#sha256"
+	case crypto.SHA384:
+		hashNew = sha512.New384
+		digestURI = "http://www.w3.org/2001/04/xmldsig-more#sha384"
+	case crypto.SHA512:
+		hashNew = sha512.New
+		digestURI = "http://www.w3.org/2001/04/xmlenc#sha512"
+	default:
+		return 0, nil, "", "", false, 0, ErrInvalidArgument
+	}
+	switch pub := signerPub.(type) {
+	case *rsa.PublicKey:
+		if opts.UsePSS {
+			switch hashID {
+			case crypto.SHA1:
+				return hashID, hashNew, digestURI, "http://www.w3.org/2007/05/xmldsig-more#sha1-rsa-mgf1", false, 0, nil
+			case crypto.SHA256:
+				return hashID, hashNew, digestURI, "http://www.w3.org/2007/05/xmldsig-more#sha256-rsa-mgf1", false, 0, nil
+			case crypto.SHA384:
+				return hashID, hashNew, digestURI, "http://www.w3.org/2007/05/xmldsig-more#sha384-rsa-mgf1", false, 0, nil
+			case crypto.SHA512:
+				return hashID, hashNew, digestURI, "http://www.w3.org/2007/05/xmldsig-more#sha512-rsa-mgf1", false, 0, nil
+			}
+		}
+		switch hashID {
+		case crypto.SHA1:
+			return hashID, hashNew, digestURI, "http://www.w3.org/2000/09/xmldsig#rsa-sha1", false, 0, nil
+		case crypto.SHA256:
+			return hashID, hashNew, digestURI, "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256", false, 0, nil
+		case crypto.SHA384:
+			return hashID, hashNew, digestURI, "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384", false, 0, nil
+		case crypto.SHA512:
+			return hashID, hashNew, digestURI, "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512", false, 0, nil
+		}
+	case *ecdsa.PublicKey:
+		if opts.UsePSS {
+			return 0, nil, "", "", false, 0, ErrInvalidArgument
+		}
+		keyBytes := (pub.Curve.Params().BitSize + 7) / 8
+		switch hashID {
+		case crypto.SHA1:
+			return hashID, hashNew, digestURI, "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha1", true, keyBytes, nil
+		case crypto.SHA256:
+			return hashID, hashNew, digestURI, "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256", true, keyBytes, nil
+		case crypto.SHA384:
+			return hashID, hashNew, digestURI, "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384", true, keyBytes, nil
+		case crypto.SHA512:
+			return hashID, hashNew, digestURI, "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512", true, keyBytes, nil
+		}
+	}
+	return 0, nil, "", "", false, 0, ErrInvalidArgument
+}
+
+// signXMLDSigDigest 使用crypto.Signer对SignedInfo摘要执行签名并将ECDSA转换为XML-DSig定长拼接格式
+// 入参: opts 数字签名签发配置, hashID 哈希标识, digest SignedInfo摘要字节, isECDSA 是否为ECDSA密钥, ecdsaKeyBytes ECDSA分量字节宽度
+// 返回: []byte 签名字节, error 签名错误
+func signXMLDSigDigest(opts DigitalSignatureOptions, hashID crypto.Hash, digest []byte, isECDSA bool, ecdsaKeyBytes int) ([]byte, error) {
+	var signOpts crypto.SignerOpts = hashID
+	if opts.UsePSS {
+		signOpts = &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: hashID}
+	}
+	sig, err := opts.Signer.Sign(rand.Reader, digest, signOpts)
+	if err != nil {
+		return nil, err
+	}
+	if !isECDSA {
+		return sig, nil
+	}
+	var asn1Sig ecdsaASN1Sig
+	if _, err := asn1.Unmarshal(sig, &asn1Sig); err != nil || asn1Sig.R == nil || asn1Sig.S == nil {
+		return nil, fmt.Errorf("decode ecdsa signature: %v", err)
+	}
+	out := make([]byte, ecdsaKeyBytes*2)
+	asn1Sig.R.FillBytes(out[:ecdsaKeyBytes])
+	asn1Sig.S.FillBytes(out[ecdsaKeyBytes:])
+	return out, nil
+}
+
+// escapeOPCSigURIPath 将OPC部件路径逐段百分号转义为带前导斜杠的XML-DSig Reference URI路径
+// 入参: partPath OPC部件路径
+// 返回: string 带前导斜杠的转义URI路径
+func escapeOPCSigURIPath(partPath string) string {
+	cleaned := cleanOPCPartPath(partPath)
+	if cleaned == "" {
+		return "/"
+	}
+	segs := strings.Split(cleaned, "/")
+	for i, seg := range segs {
+		segs[i] = url.PathEscape(seg)
+	}
+	return "/" + strings.Join(segs, "/")
+}
+
+// rfc3161HashSpec 根据RFC 3161/5652哈希算法OID返回对应的crypto.Hash与hash.Hash构造器
+// 入参: oid 哈希算法ASN.1对象标识
+// 返回: crypto.Hash 哈希标识, func() hash.Hash 哈希构造器, bool 是否受支持
+func rfc3161HashSpec(oid asn1.ObjectIdentifier) (crypto.Hash, func() hash.Hash, bool) {
+	switch {
+	case oid.Equal(oidHashSHA1):
+		return crypto.SHA1, sha1.New, true
+	case oid.Equal(oidHashSHA256):
+		return crypto.SHA256, sha256.New, true
+	case oid.Equal(oidHashSHA384):
+		return crypto.SHA384, sha512.New384, true
+	case oid.Equal(oidHashSHA512):
+		return crypto.SHA512, sha512.New, true
+	default:
+		return 0, nil, false
+	}
+}
+
+// encodeDERASN1Set 将若干已编码ASN.1元素封装为确定长度DER SET字节串并按需执行字典序排序
+// 入参: items 原始元素FullBytes切片, sortItems 是否按DER规范字典序排序
+// 返回: []byte DER编码的SET字节切片
+func encodeDERASN1Set(items [][]byte, sortItems bool) []byte {
+	ordered := items
+	if sortItems && len(items) > 1 {
+		ordered = append([][]byte(nil), items...)
+		sort.Slice(ordered, func(i, j int) bool {
+			return bytes.Compare(ordered[i], ordered[j]) < 0
+		})
+	}
+	total := 0
+	for _, it := range ordered {
+		total += len(it)
+	}
+	var lenBuf [9]byte
+	lenCount := 0
+	if total < 128 {
+		lenBuf[0] = byte(total)
+		lenCount = 1
+	} else {
+		var tmp [8]byte
+		n := 0
+		for v := total; v > 0; v >>= 8 {
+			tmp[len(tmp)-1-n] = byte(v & 0xFF)
+			n++
+		}
+		lenBuf[0] = byte(0x80 | n)
+		copy(lenBuf[1:], tmp[len(tmp)-n:])
+		lenCount = 1 + n
+	}
+	out := make([]byte, 0, 1+lenCount+total)
+	out = append(out, 0x31)
+	out = append(out, lenBuf[:lenCount]...)
+	for _, it := range ordered {
+		out = append(out, it...)
+	}
+	return out
+}
+
+// parseCMSRSAPSSParams 解析CMS RSASSA-PSS-params结构并校验MGF1与尾部字段合法性
+// 入参: raw RSASSA-PSS算法参数原始ASN.1值
+// 返回: crypto.Hash 哈希标识, int 盐字节长度, bool 参数是否合法有效
+func parseCMSRSAPSSParams(raw asn1.RawValue) (crypto.Hash, int, bool) {
+	hashID := crypto.SHA1
+	mgfHashID := crypto.SHA1
+	saltLen := 20
+	if len(raw.FullBytes) == 0 || (raw.Class == asn1.ClassUniversal && raw.Tag == asn1.TagNull) {
+		return hashID, saltLen, true
+	}
+	if raw.Class != asn1.ClassUniversal || raw.Tag != asn1.TagSequence {
+		return 0, 0, false
+	}
+	rest := raw.Bytes
+	for len(rest) > 0 {
+		var field asn1.RawValue
+		var err error
+		rest, err = asn1.Unmarshal(rest, &field)
+		if err != nil {
+			return 0, 0, false
+		}
+		if field.Class != asn1.ClassContextSpecific {
+			return 0, 0, false
+		}
+		switch field.Tag {
+		case 0:
+			var hAlg pkix.AlgorithmIdentifier
+			if _, err := asn1.Unmarshal(field.Bytes, &hAlg); err != nil {
+				return 0, 0, false
+			}
+			hid, _, ok := rfc3161HashSpec(hAlg.Algorithm)
+			if !ok {
+				return 0, 0, false
+			}
+			hashID = hid
+		case 1:
+			var mgf pkix.AlgorithmIdentifier
+			if _, err := asn1.Unmarshal(field.Bytes, &mgf); err != nil || !mgf.Algorithm.Equal(oidMGF1) {
+				return 0, 0, false
+			}
+			var inner pkix.AlgorithmIdentifier
+			if _, err := asn1.Unmarshal(mgf.Parameters.FullBytes, &inner); err != nil {
+				return 0, 0, false
+			}
+			mhid, _, ok := rfc3161HashSpec(inner.Algorithm)
+			if !ok {
+				return 0, 0, false
+			}
+			mgfHashID = mhid
+		case 2:
+			var sl int
+			if _, err := asn1.Unmarshal(field.Bytes, &sl); err != nil || sl < 0 {
+				return 0, 0, false
+			}
+			saltLen = sl
+		case 3:
+			var tr int
+			if _, err := asn1.Unmarshal(field.Bytes, &tr); err != nil || tr != 1 {
+				return 0, 0, false
+			}
+		default:
+			return 0, 0, false
+		}
+	}
+	if mgfHashID != hashID {
+		return 0, 0, false
+	}
+	return hashID, saltLen, true
+}
+
+// findCMSSignerCerts 根据SignerIdentifier从证书集合中查找所有匹配的TSA签名者证书
+// 入参: sid SignerInfo中的SignerIdentifier原始值, certs SignedData携带的X.509证书列表
+// 返回: []*x509.Certificate 匹配的候选证书列表
+func findCMSSignerCerts(sid asn1.RawValue, certs []*x509.Certificate) []*x509.Certificate {
+	if len(certs) == 0 {
+		return nil
+	}
+	var out []*x509.Certificate
+	if sid.Class == asn1.ClassUniversal && sid.Tag == asn1.TagSequence {
+		var ias cmsIssuerAndSerialNumber
+		if _, err := asn1.Unmarshal(sid.FullBytes, &ias); err != nil || ias.SerialNumber == nil {
+			return nil
+		}
+		for _, c := range certs {
+			if c != nil && c.SerialNumber != nil && c.SerialNumber.Cmp(ias.SerialNumber) == 0 && bytes.Equal(c.RawIssuer, ias.Issuer.FullBytes) {
+				out = append(out, c)
+			}
+		}
+		return out
+	}
+	if sid.Class == asn1.ClassContextSpecific && sid.Tag == 0 {
+		ski := sid.Bytes
+		if sid.IsCompound {
+			if unpacked, err := extractASN1OctetBytes(sid); err == nil {
+				ski = unpacked
+			}
+		}
+		if len(ski) == 0 {
+			return nil
+		}
+		for _, c := range certs {
+			if c != nil && bytes.Equal(c.SubjectKeyId, ski) {
+				out = append(out, c)
+			}
+		}
+	}
+	return out
+}
+
+// verifyCMSSignature 使用签名者证书公钥校验CMS SignerInfo对目标消息字节的密码学签名（支持RSA/RSA-PSS/ECDSA/Ed25519）
+// 入参: cert 签名者X.509证书, digAlg SignerInfo摘要算法, sigAlg SignerInfo签名算法, signedData 待验签原始字节, sigBytes 原始签名字节
+// 返回: bool 密码学验签是否通过
+func verifyCMSSignature(cert *x509.Certificate, digAlg, sigAlg pkix.AlgorithmIdentifier, signedData, sigBytes []byte) bool {
+	if cert == nil || len(sigBytes) == 0 {
+		return false
+	}
+	if sigAlg.Algorithm.Equal(oidEd25519) {
+		pub, ok := cert.PublicKey.(ed25519.PublicKey)
+		return ok && ed25519.Verify(pub, signedData, sigBytes)
+	}
+	digHashID, digHashNew, digOK := rfc3161HashSpec(digAlg.Algorithm)
+	if !digOK {
+		return false
+	}
+	h := digHashNew()
+	h.Write(signedData)
+	digest := h.Sum(nil)
+	switch {
+	case sigAlg.Algorithm.Equal(oidRSAEncryption):
+		pub, ok := cert.PublicKey.(*rsa.PublicKey)
+		return ok && rsa.VerifyPKCS1v15(pub, digHashID, digest, sigBytes) == nil
+	case sigAlg.Algorithm.Equal(oidSHA1WithRSA):
+		pub, ok := cert.PublicKey.(*rsa.PublicKey)
+		return ok && digHashID == crypto.SHA1 && rsa.VerifyPKCS1v15(pub, crypto.SHA1, digest, sigBytes) == nil
+	case sigAlg.Algorithm.Equal(oidSHA256WithRSA):
+		pub, ok := cert.PublicKey.(*rsa.PublicKey)
+		return ok && digHashID == crypto.SHA256 && rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest, sigBytes) == nil
+	case sigAlg.Algorithm.Equal(oidSHA384WithRSA):
+		pub, ok := cert.PublicKey.(*rsa.PublicKey)
+		return ok && digHashID == crypto.SHA384 && rsa.VerifyPKCS1v15(pub, crypto.SHA384, digest, sigBytes) == nil
+	case sigAlg.Algorithm.Equal(oidSHA512WithRSA):
+		pub, ok := cert.PublicKey.(*rsa.PublicKey)
+		return ok && digHashID == crypto.SHA512 && rsa.VerifyPKCS1v15(pub, crypto.SHA512, digest, sigBytes) == nil
+	case sigAlg.Algorithm.Equal(oidRSASSAPSS):
+		pub, ok := cert.PublicKey.(*rsa.PublicKey)
+		if !ok {
+			return false
+		}
+		pssHashID, saltLen, pok := parseCMSRSAPSSParams(sigAlg.Parameters)
+		if !pok || pssHashID != digHashID {
+			return false
+		}
+		return rsa.VerifyPSS(pub, pssHashID, digest, sigBytes, &rsa.PSSOptions{SaltLength: saltLen, Hash: pssHashID}) == nil
+	case sigAlg.Algorithm.Equal(oidECPublicKey):
+		pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+		return ok && ecdsa.VerifyASN1(pub, digest, sigBytes)
+	case sigAlg.Algorithm.Equal(oidECDSAWithSHA1):
+		pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+		return ok && digHashID == crypto.SHA1 && ecdsa.VerifyASN1(pub, digest, sigBytes)
+	case sigAlg.Algorithm.Equal(oidECDSAWithSHA256):
+		pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+		return ok && digHashID == crypto.SHA256 && ecdsa.VerifyASN1(pub, digest, sigBytes)
+	case sigAlg.Algorithm.Equal(oidECDSAWithSHA384):
+		pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+		return ok && digHashID == crypto.SHA384 && ecdsa.VerifyASN1(pub, digest, sigBytes)
+	case sigAlg.Algorithm.Equal(oidECDSAWithSHA512):
+		pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+		return ok && digHashID == crypto.SHA512 && ecdsa.VerifyASN1(pub, digest, sigBytes)
+	default:
+		return false
+	}
+}
+
+// verifyCMSTSACert 校验TSA签名证书的时间合法性、扩展密钥用法及可选可信根证书链
+// 入参: tsaCert TSA签名者证书, embeddedCerts CMS SignedData携带的全部证书, genTime 时间戳签发时间, opts 可选X.509验证选项
+// 返回: bool TSA证书是否合法可信
+func verifyCMSTSACert(tsaCert *x509.Certificate, embeddedCerts []*x509.Certificate, genTime time.Time, opts *x509.VerifyOptions) bool {
+	if tsaCert == nil || genTime.IsZero() {
+		return false
+	}
+	if genTime.Before(tsaCert.NotBefore) || genTime.After(tsaCert.NotAfter) {
+		return false
+	}
+	if len(tsaCert.ExtKeyUsage) > 0 {
+		hasTS := false
+		for _, eku := range tsaCert.ExtKeyUsage {
+			if eku == x509.ExtKeyUsageTimeStamping || eku == x509.ExtKeyUsageAny {
+				hasTS = true
+				break
+			}
+		}
+		if !hasTS {
+			return false
+		}
+	}
+	if opts == nil {
+		return true
+	}
+	vOpts := *opts
+	vOpts.DNSName = ""
+	if vOpts.CurrentTime.IsZero() {
+		vOpts.CurrentTime = genTime
+	}
+	if vOpts.Intermediates != nil {
+		vOpts.Intermediates = vOpts.Intermediates.Clone()
+	} else {
+		vOpts.Intermediates = x509.NewCertPool()
+	}
+	for _, c := range embeddedCerts {
+		if c != nil && c != tsaCert {
+			vOpts.Intermediates.AddCert(c)
+		}
+	}
+	vOpts.KeyUsages = []x509.ExtKeyUsage{x509.ExtKeyUsageTimeStamping}
+	_, err := tsaCert.Verify(vOpts)
+	return err == nil
+}
+
+// verifyCMSSignerInfo 校验单条RFC 5652 SignerInfo对TSTInfo的摘要、密码学签名及TSA证书合法性
+// 入参: siBytes SignerInfo SEQUENCE内部字节, tstInfoDER 原始TSTInfo DER字节, tsaCerts SignedData证书列表, genTime 时间戳签发时间, opts 可选X.509验证选项
+// 返回: bool 该条SignerInfo是否完整校验通过
+func verifyCMSSignerInfo(siBytes, tstInfoDER []byte, tsaCerts []*x509.Certificate, genTime time.Time, opts *x509.VerifyOptions) bool {
+	var siVer int
+	rest, err := asn1.Unmarshal(siBytes, &siVer)
+	if err != nil {
+		return false
+	}
+	var sid asn1.RawValue
+	if rest, err = asn1.Unmarshal(rest, &sid); err != nil {
+		return false
+	}
+	var digAlg pkix.AlgorithmIdentifier
+	if rest, err = asn1.Unmarshal(rest, &digAlg); err != nil {
+		return false
+	}
+	var nextRaw asn1.RawValue
+	if rest, err = asn1.Unmarshal(rest, &nextRaw); err != nil {
+		return false
+	}
+	hasSignedAttrs := false
+	var signedAttrsRaw asn1.RawValue
+	var sigAlgRaw asn1.RawValue
+	if nextRaw.Class == asn1.ClassContextSpecific && nextRaw.Tag == 0 {
+		hasSignedAttrs = true
+		signedAttrsRaw = nextRaw
+		if rest, err = asn1.Unmarshal(rest, &sigAlgRaw); err != nil {
+			return false
+		}
+	} else {
+		sigAlgRaw = nextRaw
+	}
+	var sigAlg pkix.AlgorithmIdentifier
+	if _, err := asn1.Unmarshal(sigAlgRaw.FullBytes, &sigAlg); err != nil {
+		return false
+	}
+	var sigOctet asn1.RawValue
+	if _, err = asn1.Unmarshal(rest, &sigOctet); err != nil {
+		return false
+	}
+	sigBytes, err := extractASN1OctetBytes(sigOctet)
+	if err != nil || len(sigBytes) == 0 {
+		return false
+	}
+	candidates := findCMSSignerCerts(sid, tsaCerts)
+	if len(candidates) == 0 {
+		return false
+	}
+	var msgCandidates [][]byte
+	if hasSignedAttrs {
+		_, digHashNew, ok := rfc3161HashSpec(digAlg.Algorithm)
+		if !ok {
+			return false
+		}
+		var attrItems [][]byte
+		aRest := signedAttrsRaw.Bytes
+		ctCount := 0
+		mdCount := 0
+		var msgDigest []byte
+		for len(aRest) > 0 {
+			var aRaw asn1.RawValue
+			var aErr error
+			aRest, aErr = asn1.Unmarshal(aRest, &aRaw)
+			if aErr != nil {
+				return false
+			}
+			attrItems = append(attrItems, aRaw.FullBytes)
+			var attr cmsAttribute
+			if _, aErr = asn1.Unmarshal(aRaw.FullBytes, &attr); aErr != nil {
+				return false
+			}
+			switch {
+			case attr.Type.Equal(oidAttrContentType):
+				ctCount++
+				var ctOID asn1.ObjectIdentifier
+				vRest, vErr := asn1.Unmarshal(attr.Values.Bytes, &ctOID)
+				if vErr != nil || len(vRest) != 0 || !ctOID.Equal(oidTSTInfo) {
+					return false
+				}
+			case attr.Type.Equal(oidAttrMessageDigest):
+				mdCount++
+				var mdRaw asn1.RawValue
+				vRest, vErr := asn1.Unmarshal(attr.Values.Bytes, &mdRaw)
+				if vErr != nil || len(vRest) != 0 {
+					return false
+				}
+				mdVal, mErr := extractASN1OctetBytes(mdRaw)
+				if mErr != nil || len(mdVal) == 0 {
+					return false
+				}
+				msgDigest = mdVal
+			}
+		}
+		if ctCount != 1 || mdCount != 1 || len(msgDigest) == 0 {
+			return false
+		}
+		h := digHashNew()
+		h.Write(tstInfoDER)
+		if subtle.ConstantTimeCompare(h.Sum(nil), msgDigest) != 1 {
+			return false
+		}
+		rawSet := encodeDERASN1Set(attrItems, false)
+		msgCandidates = append(msgCandidates, rawSet)
+		if len(attrItems) > 1 {
+			sortedSet := encodeDERASN1Set(attrItems, true)
+			if !bytes.Equal(sortedSet, rawSet) {
+				msgCandidates = append(msgCandidates, sortedSet)
+			}
+		}
+	} else {
+		msgCandidates = [][]byte{tstInfoDER}
+	}
+	for _, cert := range candidates {
+		sigOK := false
+		for _, msg := range msgCandidates {
+			if verifyCMSSignature(cert, digAlg, sigAlg, msg, sigBytes) {
+				sigOK = true
+				break
+			}
+		}
+		if sigOK && verifyCMSTSACert(cert, tsaCerts, genTime, opts) {
+			return true
+		}
+	}
+	return false
+}
+
+// extractASN1OctetBytes 从ASN.1原始值中解包基础或构造型OCTET STRING字节内容
+// 入参: raw ASN.1原始值
+// 返回: []byte 提取出的八位字节串, error 解析错误
+func extractASN1OctetBytes(raw asn1.RawValue) ([]byte, error) {
+	cur := raw
+	if cur.Class == asn1.ClassContextSpecific && cur.Tag == 0 {
+		var inner asn1.RawValue
+		if _, err := asn1.Unmarshal(cur.Bytes, &inner); err != nil {
+			return nil, err
+		}
+		cur = inner
+	}
+	if cur.Class == asn1.ClassUniversal && cur.Tag == asn1.TagOctetString {
+		if !cur.IsCompound {
+			return cur.Bytes, nil
+		}
+		var out []byte
+		rest := cur.Bytes
+		for len(rest) > 0 {
+			var chunk asn1.RawValue
+			var err error
+			rest, err = asn1.Unmarshal(rest, &chunk)
+			if err != nil {
+				return nil, err
+			}
+			part, perr := extractASN1OctetBytes(chunk)
+			if perr != nil {
+				return nil, perr
+			}
+			out = append(out, part...)
+		}
+		return out, nil
+	}
+	if cur.Class == asn1.ClassUniversal && cur.Tag == asn1.TagSequence {
+		return cur.FullBytes, nil
+	}
+	return nil, fmt.Errorf("unexpected asn1 tag %d", cur.Tag)
+}
+
+// verifyXAdESTimestamp 解析XAdES EncapsulatedTimeStamp中的RFC 3161 CMS SignedData、TSTInfo、certificates与signerInfos并执行完整密码学与证书链校验
+// 入参: tsB64 Base64编码时间戳令牌, tsC14NAlg 时间戳内声明的C14N算法URI, tsIncPrefixes Exclusive C14N前缀列表, sigValNode SignatureValue规范化节点, sigValCtx SignatureValue祖先上下文, sigBytes 解码后的原始签名字节, opts 可选X.509验证选项
+// 返回: bool 时间戳密码学签名、摘要与TSA链是否全部有效, string 提取出的UTC RFC3339时间戳
+func verifyXAdESTimestamp(tsB64, tsC14NAlg string, tsIncPrefixes []string, sigValNode *c14nNode, sigValCtx *c14nContext, sigBytes []byte, opts *x509.VerifyOptions) (bool, string) {
+	der, err := decodeBase64Flexible(tsB64)
+	if err != nil || len(der) == 0 {
+		return false, ""
+	}
+	var ci rfc3161ContentInfo
+	if _, err := asn1.Unmarshal(der, &ci); err != nil || !ci.ContentType.Equal(oidCMSSignedData) {
+		var respSeq asn1.RawValue
+		if _, rerr := asn1.Unmarshal(der, &respSeq); rerr != nil || respSeq.Class != asn1.ClassUniversal || respSeq.Tag != asn1.TagSequence {
+			return false, ""
+		}
+		var statusRaw asn1.RawValue
+		rest, rerr := asn1.Unmarshal(respSeq.Bytes, &statusRaw)
+		if rerr != nil || len(rest) == 0 {
+			return false, ""
+		}
+		if _, rerr := asn1.Unmarshal(rest, &ci); rerr != nil || !ci.ContentType.Equal(oidCMSSignedData) {
+			return false, ""
+		}
+	}
+	var rest []byte
+	if ci.Content.Class == asn1.ClassUniversal && ci.Content.Tag == asn1.TagSequence {
+		rest = ci.Content.Bytes
+	} else {
+		var sdSeq asn1.RawValue
+		if _, err := asn1.Unmarshal(ci.Content.Bytes, &sdSeq); err != nil || sdSeq.Class != asn1.ClassUniversal || sdSeq.Tag != asn1.TagSequence {
+			return false, ""
+		}
+		rest = sdSeq.Bytes
+	}
+	var sdVer int
+	if rest, err = asn1.Unmarshal(rest, &sdVer); err != nil {
+		return false, ""
+	}
+	var digAlgs asn1.RawValue
+	if rest, err = asn1.Unmarshal(rest, &digAlgs); err != nil {
+		return false, ""
+	}
+	var eci rfc3161EncapContentInfo
+	if rest, err = asn1.Unmarshal(rest, &eci); err != nil || !eci.EContentType.Equal(oidTSTInfo) {
+		return false, ""
+	}
+	tstInfoDER, err := extractASN1OctetBytes(eci.EContent)
+	if err != nil || len(tstInfoDER) == 0 {
+		return false, ""
+	}
+	var tstSeq asn1.RawValue
+	if _, err := asn1.Unmarshal(tstInfoDER, &tstSeq); err != nil || tstSeq.Class != asn1.ClassUniversal || tstSeq.Tag != asn1.TagSequence {
+		return false, ""
+	}
+	tRest := tstSeq.Bytes
+	var tstVer int
+	if tRest, err = asn1.Unmarshal(tRest, &tstVer); err != nil {
+		return false, ""
+	}
+	var policy asn1.ObjectIdentifier
+	if tRest, err = asn1.Unmarshal(tRest, &policy); err != nil {
+		return false, ""
+	}
+	var imprint rfc3161MessageImprint
+	if tRest, err = asn1.Unmarshal(tRest, &imprint); err != nil || len(imprint.HashedMessage) == 0 {
+		return false, ""
+	}
+	var serial *big.Int
+	if tRest, err = asn1.Unmarshal(tRest, &serial); err != nil {
+		return false, ""
+	}
+	var genTime time.Time
+	if _, err = asn1.Unmarshal(tRest, &genTime); err != nil || genTime.IsZero() {
+		return false, ""
+	}
+	tsTime := genTime.UTC().Format(time.RFC3339)
+	_, hashNew, ok := rfc3161HashSpec(imprint.HashAlgorithm.Algorithm)
+	if !ok {
+		return false, tsTime
+	}
+	tsSpec := c14nSpec{}
+	c14nOK := true
+	if tsC14NAlg != "" {
+		tsSpec, c14nOK = xmlDSigC14NAlgorithm(tsC14NAlg)
+	}
+	imprintOK := false
+	if c14nOK && sigValNode != nil {
+		sigValC14N := canonicalizeC14NNode(sigValNode, sigValCtx, tsSpec, tsIncPrefixes)
+		h := hashNew()
+		h.Write(sigValC14N)
+		if subtle.ConstantTimeCompare(h.Sum(nil), imprint.HashedMessage) == 1 {
+			imprintOK = true
+		}
+	}
+	if !imprintOK && c14nOK && len(sigBytes) > 0 {
+		h := hashNew()
+		h.Write(sigBytes)
+		if subtle.ConstantTimeCompare(h.Sum(nil), imprint.HashedMessage) == 1 {
+			imprintOK = true
+		}
+	}
+	if !imprintOK {
+		return false, tsTime
+	}
+	var tsaCerts []*x509.Certificate
+	var signerInfosRaw asn1.RawValue
+	hasSignerInfos := false
+	for len(rest) > 0 {
+		var field asn1.RawValue
+		rest, err = asn1.Unmarshal(rest, &field)
+		if err != nil {
+			return false, tsTime
+		}
+		if field.Class == asn1.ClassContextSpecific && field.Tag == 0 {
+			cRest := field.Bytes
+			for len(cRest) > 0 {
+				var certRaw asn1.RawValue
+				cRest, err = asn1.Unmarshal(cRest, &certRaw)
+				if err != nil {
+					break
+				}
+				if certRaw.Class == asn1.ClassUniversal && certRaw.Tag == asn1.TagSequence {
+					if c, cerr := x509.ParseCertificate(certRaw.FullBytes); cerr == nil {
+						tsaCerts = append(tsaCerts, c)
+					}
+				}
+			}
+			continue
+		}
+		if field.Class == asn1.ClassContextSpecific && field.Tag == 1 {
+			continue
+		}
+		if field.Class == asn1.ClassUniversal && field.Tag == asn1.TagSet {
+			signerInfosRaw = field
+			hasSignerInfos = true
+			break
+		}
+	}
+	if !hasSignerInfos || len(signerInfosRaw.Bytes) == 0 {
+		return false, tsTime
+	}
+	siRest := signerInfosRaw.Bytes
+	for len(siRest) > 0 {
+		var siRaw asn1.RawValue
+		siRest, err = asn1.Unmarshal(siRest, &siRaw)
+		if err != nil {
+			return false, tsTime
+		}
+		if siRaw.Class == asn1.ClassUniversal && siRaw.Tag == asn1.TagSequence {
+			if verifyCMSSignerInfo(siRaw.Bytes, tstInfoDER, tsaCerts, genTime, opts) {
+				return true, tsTime
+			}
+		}
+	}
+	return false, tsTime
 }
 
 // openOPC 打开只读OPC ZIP容器并注册池化高速DEFLATE解压器
@@ -1561,14 +2894,21 @@ func buildCustomPropsXML(custom []DocCustomProperty) []byte {
 	return buf
 }
 
-// isOPCSignaturePart 判断规范化OPC部件路径是否属于数字签名目录
+// isOPCSignatureContentType 判断内容类型是否属于OPC数字签名起源、XML签名或签名证书类型
+// 入参: ct MIME内容类型字符串
+// 返回: bool 是否为数字签名相关内容类型
+func isOPCSignatureContentType(ct string) bool {
+	return strings.EqualFold(ct, ctDigSigOrigin) || strings.EqualFold(ct, ctDigSigXML) || strings.EqualFold(ct, ctDigSigCert)
+}
+
+// isOPCSignaturePart 判断规范化OPC部件路径是否属于默认数字签名目录
 // 入参: norm 归一化后的小写部件路径
-// 返回: bool 是否为数字签名部件
+// 返回: bool 是否为默认数字签名目录部件
 func isOPCSignaturePart(norm string) bool {
 	return strings.HasPrefix(norm, "_xmlsignatures/")
 }
 
-// isOPCSignatureRel 判断OPC关系条目是否为数字签名关系或指向数字签名部件
+// isOPCSignatureRel 判断OPC关系条目是否为数字签名关系或指向数字签名部件（支持自定义签名目录）
 // 入参: srcPkg 源OPC容器, sourcePart 源部件路径, r 关系条目
 // 返回: bool 是否为数字签名相关关系
 func isOPCSignatureRel(srcPkg *opcPackage, sourcePart string, r opcRel) bool {
@@ -1576,7 +2916,7 @@ func isOPCSignatureRel(srcPkg *opcPackage, sourcePart string, r opcRel) bool {
 		return true
 	}
 	if !strings.EqualFold(r.TargetMode, "External") && srcPkg != nil {
-		return isOPCSignaturePart(srcPkg.resolveTarget(sourcePart, r.Target))
+		return srcPkg.isSignaturePart(srcPkg.resolveTarget(sourcePart, r.Target))
 	}
 	return false
 }
@@ -2234,13 +3574,15 @@ func normalizeC14NAttrBytes(raw []byte) []byte {
 	return out
 }
 
-// parseC14NTree 使用零反射xmlScanner解析XML字节为用于C14N规范化的完整节点树
+// parseC14NTree 使用零反射xmlScanner解析XML字节为用于C14N规范化的完整节点树（含PI与根元素外注释）
 // 入参: data XML原始字节切片
 // 返回: *c14nNode 根元素节点, error 解析错误
 func parseC14NTree(data []byte) (*c14nNode, error) {
 	sc := newXMLScanner(data)
 	sc.emitComments = true
+	sc.emitPI = true
 	var root *c14nNode
+	var prolog []*c14nNode
 	var stack []*c14nNode
 	for sc.next() {
 		switch sc.kind {
@@ -2277,6 +3619,10 @@ func parseC14NTree(data []byte) (*c14nNode, error) {
 			}
 			if len(stack) == 0 {
 				root = node
+				if len(prolog) > 0 {
+					root.prolog = prolog
+					prolog = nil
+				}
 			} else {
 				parent := stack[len(stack)-1]
 				parent.children = append(parent.children, node)
@@ -2301,10 +3647,26 @@ func parseC14NTree(data []byte) (*c14nNode, error) {
 				parent.children = append(parent.children, &c14nNode{isText: true, text: txt})
 			}
 		case xmlComment:
+			txt := string(normalizeC14NLineEndingsBytes(sc.text))
+			cn := &c14nNode{isComment: true, text: txt}
 			if len(stack) > 0 {
-				txt := string(normalizeC14NLineEndingsBytes(sc.text))
 				parent := stack[len(stack)-1]
-				parent.children = append(parent.children, &c14nNode{isComment: true, text: txt})
+				parent.children = append(parent.children, cn)
+			} else if root == nil {
+				prolog = append(prolog, cn)
+			} else {
+				root.epilog = append(root.epilog, cn)
+			}
+		case xmlPI:
+			txt := string(normalizeC14NLineEndingsBytes(sc.text))
+			pn := &c14nNode{isPI: true, rawName: string(sc.rawName), text: txt}
+			if len(stack) > 0 {
+				parent := stack[len(stack)-1]
+				parent.children = append(parent.children, pn)
+			} else if root == nil {
+				prolog = append(prolog, pn)
+			} else {
+				root.epilog = append(root.epilog, pn)
 			}
 		}
 	}
@@ -2393,12 +3755,12 @@ func extendC14NContext(parent *c14nContext, node *c14nNode) *c14nContext {
 // 入参: parent 父节点, local 目标本地名
 // 返回: *c14nNode 命中的直接子元素节点, *c14nContext 父级继承上下文
 func findC14NDirectChildByLocal(parent *c14nNode, local string) (*c14nNode, *c14nContext) {
-	if parent == nil || parent.isText || parent.isComment {
+	if parent == nil || parent.isText || parent.isComment || parent.isPI {
 		return nil, nil
 	}
 	ctx := extendC14NContext(nil, parent)
 	for _, ch := range parent.children {
-		if ch != nil && !ch.isText && !ch.isComment && ch.local == local {
+		if ch != nil && !ch.isText && !ch.isComment && !ch.isPI && ch.local == local {
 			return ch, ctx
 		}
 	}
@@ -2409,7 +3771,7 @@ func findC14NDirectChildByLocal(parent *c14nNode, local string) (*c14nNode, *c14
 // 入参: node 当前节点, inherited 祖先继承上下文, id 目标元素ID
 // 返回: *c14nNode 命中的元素节点, *c14nContext 祖先继承上下文
 func findC14NNodeByID(node *c14nNode, inherited *c14nContext, id string) (*c14nNode, *c14nContext) {
-	if node == nil || node.isText || node.isComment {
+	if node == nil || node.isText || node.isComment || node.isPI {
 		return nil, nil
 	}
 	for _, a := range node.attrs {
@@ -2439,12 +3801,13 @@ func cloneC14NNodeSkippingSignature(n, skipSig *c14nNode) *c14nNode {
 	if skipSig != nil && n == skipSig {
 		return nil
 	}
-	if !n.isText && !n.isComment && n.local == "Signature" && (skipSig == nil && (n.nsURI == "" || n.nsURI == xmlDSigNS)) {
+	if !n.isText && !n.isComment && !n.isPI && n.local == "Signature" && (skipSig == nil && (n.nsURI == "" || n.nsURI == xmlDSigNS)) {
 		return nil
 	}
 	cp := &c14nNode{
 		isText:    n.isText,
 		isComment: n.isComment,
+		isPI:      n.isPI,
 		rawName:   n.rawName,
 		prefix:    n.prefix,
 		local:     n.local,
@@ -2456,6 +3819,22 @@ func cloneC14NNodeSkippingSignature(n, skipSig *c14nNode) *c14nNode {
 	}
 	if len(n.nsDecls) > 0 {
 		cp.nsDecls = append([]c14nNS(nil), n.nsDecls...)
+	}
+	if len(n.prolog) > 0 {
+		cp.prolog = make([]*c14nNode, 0, len(n.prolog))
+		for _, pn := range n.prolog {
+			if cpn := cloneC14NNodeSkippingSignature(pn, skipSig); cpn != nil {
+				cp.prolog = append(cp.prolog, cpn)
+			}
+		}
+	}
+	if len(n.epilog) > 0 {
+		cp.epilog = make([]*c14nNode, 0, len(n.epilog))
+		for _, en := range n.epilog {
+			if cen := cloneC14NNodeSkippingSignature(en, skipSig); cen != nil {
+				cp.epilog = append(cp.epilog, cen)
+			}
+		}
 	}
 	if len(n.children) > 0 {
 		cp.children = make([]*c14nNode, 0, len(n.children))
@@ -2554,66 +3933,89 @@ func c14nFormatURI(u c14nURI) string {
 	return sb.String()
 }
 
-// c14n11RemoveDotSegments 按W3C Canonical XML 1.1第2.4节与附录A规则化简路径点段、折叠重复斜杠并保留相对上级路径
+// c14n11RemoveDotSegments 严格按RFC 3986第5.2.4节与W3C Canonical XML 1.1附录A规则化简路径点段（不预先折叠连续斜杠并保留相对上级路径）
 // 入参: rawPath 原始URI路径
 // 返回: string 规范化后的URI路径
 func c14n11RemoveDotSegments(rawPath string) string {
 	if rawPath == "" {
 		return ""
 	}
-	var collapsed strings.Builder
-	collapsed.Grow(len(rawPath))
-	prevSlash := false
-	for i := 0; i < len(rawPath); i++ {
-		if rawPath[i] == '/' {
-			if !prevSlash {
-				collapsed.WriteByte('/')
-				prevSlash = true
+	abs := strings.HasPrefix(rawPath, "/")
+	in := rawPath
+	out := ""
+	for len(in) > 0 {
+		switch {
+		case strings.HasPrefix(in, "./"):
+			in = in[2:]
+		case strings.HasPrefix(in, "../"):
+			if !abs {
+				out += "../"
 			}
-			continue
-		}
-		prevSlash = false
-		collapsed.WriteByte(rawPath[i])
-	}
-	p := collapsed.String()
-	abs := strings.HasPrefix(p, "/")
-	if p == ".." || strings.HasSuffix(p, "/..") {
-		p += "/"
-	}
-	trailingSlash := strings.HasSuffix(p, "/") || p == "." || strings.HasSuffix(p, "/.")
-	parts := strings.Split(p, "/")
-	segs := make([]string, 0, len(parts))
-	for _, seg := range parts {
-		switch seg {
-		case "", ".":
-		case "..":
-			if len(segs) > 0 && segs[len(segs)-1] != ".." {
-				segs = segs[:len(segs)-1]
-			} else if !abs {
-				segs = append(segs, "..")
+			in = in[3:]
+		case strings.HasPrefix(in, "/./"):
+			in = in[2:]
+		case in == "/.":
+			in = "/"
+		case strings.HasPrefix(in, "/../"):
+			if out == "" {
+				if !abs {
+					out = ".."
+				}
+				in = in[3:]
+			} else if out == ".." || strings.HasSuffix(out, "/..") {
+				out += "/.."
+				in = in[3:]
+			} else if lastSlash := strings.LastIndexByte(out, '/'); lastSlash >= 0 {
+				out = out[:lastSlash]
+				in = in[3:]
+			} else {
+				out = ""
+				in = in[4:]
 			}
+		case in == "/..":
+			if out == "" {
+				if abs {
+					in = "/"
+				} else {
+					out = ".."
+					in = ""
+				}
+			} else if out == ".." || strings.HasSuffix(out, "/..") {
+				out += "/.."
+				in = ""
+			} else if lastSlash := strings.LastIndexByte(out, '/'); lastSlash >= 0 {
+				out = out[:lastSlash]
+				in = "/"
+			} else {
+				out = ""
+				in = ""
+			}
+		case in == ".":
+			in = ""
+		case in == "..":
+			if !abs {
+				out += ".."
+			}
+			in = ""
 		default:
-			segs = append(segs, seg)
+			start := 0
+			if in[0] == '/' {
+				start = 1
+			}
+			if idx := strings.IndexByte(in[start:], '/'); idx >= 0 {
+				segEnd := start + idx
+				out += in[:segEnd]
+				in = in[segEnd:]
+			} else {
+				out += in
+				in = ""
+			}
 		}
 	}
-	if abs {
-		if len(segs) == 0 {
-			return "/"
-		}
-		res := "/" + strings.Join(segs, "/")
-		if trailingSlash {
-			res += "/"
-		}
-		return res
+	if !abs && (out == ".." || strings.HasSuffix(out, "/..")) {
+		out += "/"
 	}
-	if len(segs) == 0 {
-		return ""
-	}
-	res := strings.Join(segs, "/")
-	if trailingSlash {
-		res += "/"
-	}
-	return res
+	return out
 }
 
 // c14n11JoinURI 按W3C Canonical XML 1.1第2.4节修改后的RFC 3986第5.2.2节规则合并基准与相对URI引用
@@ -2814,6 +4216,16 @@ func canonicalizeC14NNode(root *c14nNode, inherited *c14nContext, spec c14nSpec,
 			}
 			return
 		}
+		if n.isPI {
+			buf = append(buf, "<?"...)
+			buf = append(buf, n.rawName...)
+			if n.text != "" {
+				buf = append(buf, ' ')
+				buf = append(buf, n.text...)
+			}
+			buf = append(buf, "?>"...)
+			return
+		}
 		curScope := cloneNSMap(inScope)
 		for _, d := range n.nsDecls {
 			if d.prefix == "xml" && d.uri == xmlNSURI {
@@ -2934,7 +4346,41 @@ func canonicalizeC14NNode(root *c14nNode, inherited *c14nContext, spec c14nSpec,
 		buf = append(buf, n.rawName...)
 		buf = append(buf, '>')
 	}
+	if inherited == nil && len(root.prolog) > 0 {
+		for _, pn := range root.prolog {
+			if pn.isPI {
+				buf = append(buf, "<?"...)
+				buf = append(buf, pn.rawName...)
+				if pn.text != "" {
+					buf = append(buf, ' ')
+					buf = append(buf, pn.text...)
+				}
+				buf = append(buf, "?>\n"...)
+			} else if pn.isComment && spec.withComments {
+				buf = append(buf, "<!--"...)
+				buf = append(buf, pn.text...)
+				buf = append(buf, "-->\n"...)
+			}
+		}
+	}
 	walk(root, inheritedNS, map[string]string{}, true)
+	if inherited == nil && len(root.epilog) > 0 {
+		for _, en := range root.epilog {
+			if en.isPI {
+				buf = append(buf, "\n<?"...)
+				buf = append(buf, en.rawName...)
+				if en.text != "" {
+					buf = append(buf, ' ')
+					buf = append(buf, en.text...)
+				}
+				buf = append(buf, "?>"...)
+			} else if en.isComment && spec.withComments {
+				buf = append(buf, "\n<!--"...)
+				buf = append(buf, en.text...)
+				buf = append(buf, "-->"...)
+			}
+		}
+	}
 	return buf
 }
 
@@ -2949,13 +4395,15 @@ func canonicalizeC14NBytes(data []byte, spec c14nSpec, inclusivePrefixes []strin
 	return canonicalizeC14NNode(root, nil, spec, inclusivePrefixes), nil
 }
 
-// applyOPCRelationshipTransform 按ECMA-376 Part 2第13.2.4.24节对关系部件执行过滤、补齐TargetMode与排序C14N
+// applyOPCRelationshipTransform 按ECMA-376 Part 2第13.2.4.24节对关系部件执行白名单过滤、补齐TargetMode与排序C14N
 // 入参: relsData 原始.rels字节切片, sourceIDs 待保留关系ID集合, sourceTypes 待保留关系类型集合
 // 返回: []byte 规范化后的关系XML字节切片
 func applyOPCRelationshipTransform(relsData []byte, sourceIDs, sourceTypes map[string]bool) []byte {
+	if len(sourceIDs) == 0 && len(sourceTypes) == 0 {
+		return []byte(`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>`)
+	}
 	sc := newXMLScanner(relsData)
 	var kept []opcRel
-	filterActive := len(sourceIDs) > 0 || len(sourceTypes) > 0
 	for sc.next() {
 		if (sc.kind != xmlStart && sc.kind != xmlSelfClose) || !sc.isLocal("Relationship") {
 			continue
@@ -2966,10 +4414,8 @@ func applyOPCRelationshipTransform(relsData []byte, sourceIDs, sourceTypes map[s
 			Target:     sc.attrValue("Target"),
 			TargetMode: sc.attrValue("TargetMode"),
 		}
-		if filterActive {
-			if !sourceIDs[r.ID] && !sourceTypes[r.Type] {
-				continue
-			}
+		if !sourceIDs[r.ID] && !sourceTypes[r.Type] {
+			continue
 		}
 		if r.TargetMode == "" {
 			r.TargetMode = "Internal"
@@ -3181,21 +4627,139 @@ func parseXMLDSigReference(sc *xmlScanner) xmlDSigReference {
 	return ref
 }
 
-// extractOPCSignedPartPath 从XML-DSig Reference URI提取规范化的OPC部件路径
+// extractOPCSignedPartURI 从XML-DSig Reference URI提取规范化OPC部件路径与声明的ContentType查询参数
 // 入参: rawURI Reference URI属性值
-// 返回: string 规范化OPC部件路径（#片段引用返回空串）
-func extractOPCSignedPartPath(rawURI string) string {
+// 返回: string 规范化OPC部件路径, string 声明的ContentType值, bool URI中是否携带ContentType参数
+func extractOPCSignedPartURI(rawURI string) (string, string, bool) {
 	u := strings.TrimSpace(rawURI)
 	if u == "" || strings.HasPrefix(u, "#") {
-		return ""
+		return "", "", false
 	}
+	var query string
 	if q := strings.IndexByte(u, '?'); q >= 0 {
+		query = u[q+1:]
 		u = u[:q]
 	}
 	if unesc, err := url.PathUnescape(u); err == nil {
 		u = unesc
 	}
-	return cleanOPCPartPath(u)
+	partPath := cleanOPCPartPath(u)
+	if query == "" {
+		return partPath, "", false
+	}
+	for _, pair := range strings.Split(query, "&") {
+		if pair == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(pair, "=")
+		if !ok {
+			continue
+		}
+		if k == "ContentType" {
+			if unesc, err := url.PathUnescape(v); err == nil {
+				v = unesc
+			}
+			return partPath, v, true
+		}
+	}
+	return partPath, "", false
+}
+
+// extractOPCSignedPartPath 从XML-DSig Reference URI提取规范化的OPC部件路径
+// 入参: rawURI Reference URI属性值
+// 返回: string 规范化OPC部件路径（#片段引用返回空串）
+func extractOPCSignedPartPath(rawURI string) string {
+	pp, _, _ := extractOPCSignedPartURI(rawURI)
+	return pp
+}
+
+// c14nNodeText 提取C14N节点子树中全部文本节点的拼接并去除首尾空白
+// 入参: n 目标C14N节点
+// 返回: string 提取后的文本内容
+func c14nNodeText(n *c14nNode) string {
+	if n == nil {
+		return ""
+	}
+	var sb strings.Builder
+	var walk func(cur *c14nNode)
+	walk = func(cur *c14nNode) {
+		if cur == nil {
+			return
+		}
+		if cur.isText {
+			sb.WriteString(cur.text)
+			return
+		}
+		for _, ch := range cur.children {
+			walk(ch)
+		}
+	}
+	walk(n)
+	return strings.TrimSpace(sb.String())
+}
+
+// extractSignedObjectMetadata 仅从已通过SignedInfo摘要覆盖的目标节点子树提取签名时间、注释、用途与承诺类型元数据
+// 入参: node 受SignedInfo引用覆盖的目标C14N节点, info 目标数字签名信息结构指针, commitmentDesc XAdES承诺描述指针, commitmentID XAdES承诺标识指针
+func extractSignedObjectMetadata(node *c14nNode, info *DigitalSignatureInfo, commitmentDesc, commitmentID *string) {
+	if node == nil || info == nil {
+		return
+	}
+	var walk func(cur *c14nNode, isRoot, inSigTime, inSigInfoV1, inCommit bool)
+	walk = func(cur *c14nNode, isRoot, inSigTime, inSigInfoV1, inCommit bool) {
+		if cur == nil || cur.isText || cur.isComment || cur.isPI {
+			return
+		}
+		if !isRoot && (cur.local == "Signature" || cur.local == "SignedInfo" || cur.local == "KeyInfo") {
+			return
+		}
+		switch cur.local {
+		case "SignatureTime":
+			inSigTime = true
+		case "Value":
+			if inSigTime && info.SignedAt == "" {
+				if val := c14nNodeText(cur); val != "" {
+					info.SignedAt = val
+				}
+			}
+			return
+		case "SignatureInfoV1":
+			inSigInfoV1 = true
+		case "SignatureComments":
+			if inSigInfoV1 && info.SignatureComments == "" {
+				if val := c14nNodeText(cur); val != "" {
+					info.SignatureComments = val
+				}
+			}
+			return
+		case "SignaturePurpose", "CommitmentType":
+			if inSigInfoV1 && info.SignaturePurpose == "" {
+				if val := c14nNodeText(cur); val != "" {
+					info.SignaturePurpose = val
+				}
+			}
+			return
+		case "CommitmentTypeIndication":
+			inCommit = true
+		case "Description":
+			if inCommit && *commitmentDesc == "" {
+				if val := c14nNodeText(cur); val != "" {
+					*commitmentDesc = val
+				}
+			}
+			return
+		case "Identifier":
+			if inCommit && *commitmentID == "" {
+				if val := c14nNodeText(cur); val != "" {
+					*commitmentID = val
+				}
+			}
+			return
+		}
+		for _, ch := range cur.children {
+			walk(ch, false, inSigTime, inSigInfoV1, inCommit)
+		}
+	}
+	walk(node, true, false, false, false)
 }
 
 // decodeBase64Flexible 去除空白后解码Base64编码字符串
@@ -3937,9 +5501,340 @@ func (p *opcPackage) customXMLParts() ([]CustomXMLPart, error) {
 	return out, nil
 }
 
+// vbaProjectPartPath 定位OPC容器中的VBA宏工程部件路径，未找到返回空串
+// 返回: string 命中的VBA工程部件路径
+func (p *opcPackage) vbaProjectPartPath() string {
+	if p == nil {
+		return ""
+	}
+	if rootRels, err := p.relsFor(""); err == nil {
+		for _, r := range rootRels {
+			if matchRelType(r.Type, relTypeOfficeDocument) && !strings.EqualFold(r.TargetMode, "External") {
+				mainPart := p.resolveTarget("", r.Target)
+				if mainRels, merr := p.relsFor(mainPart); merr == nil {
+					for _, mr := range mainRels {
+						if !strings.EqualFold(mr.TargetMode, "External") && (matchRelType(mr.Type, relTypeVBAProject) || strings.Contains(strings.ToLower(mr.Type), "vbaproject")) {
+							if target := p.resolveTarget(mainPart, mr.Target); p.hasPart(target) {
+								return target
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, stdPath := range []string{"word/vbaProject.bin", "xl/vbaProject.bin", "ppt/vbaProject.bin"} {
+		if p.hasPart(stdPath) {
+			return stdPath
+		}
+	}
+	relsNames := make([]string, 0)
+	for norm, f := range p.files {
+		if strings.HasSuffix(norm, ".rels") {
+			relsNames = append(relsNames, cleanOPCPartPath(f.Name))
+		}
+	}
+	sort.Strings(relsNames)
+	for _, rp := range relsNames {
+		srcPart, ok := opcSourcePartFromRelsPath(rp)
+		if !ok {
+			continue
+		}
+		rels, err := p.partRelsList(srcPart)
+		if err != nil {
+			continue
+		}
+		for _, r := range rels {
+			if !strings.EqualFold(r.TargetMode, "External") && (matchRelType(r.Type, relTypeVBAProject) || strings.Contains(strings.ToLower(r.Type), "vbaproject")) {
+				if target := p.resolveTarget(srcPart, r.Target); p.hasPart(target) {
+					return target
+				}
+			}
+		}
+	}
+	for _, part := range p.listParts() {
+		if strings.EqualFold(path.Base(part), "vbaProject.bin") || strings.Contains(strings.ToLower(p.contentType(part)), "ms-office.vbaproject") {
+			return part
+		}
+	}
+	return ""
+}
+
+// hasMacros 检测OPC容器是否包含VBA宏工程部件或启用宏的主文档内容类型
+// 返回: bool 是否包含宏
+func (p *opcPackage) hasMacros() bool {
+	if p == nil {
+		return false
+	}
+	if p.vbaProjectPartPath() != "" {
+		return true
+	}
+	p.ensureContentTypes()
+	for _, ct := range p.contentTypes {
+		low := strings.ToLower(ct)
+		if strings.Contains(low, "macroenabled") || strings.Contains(low, "ms-office.vbaproject") {
+			return true
+		}
+	}
+	for _, ct := range p.defaultTypes {
+		low := strings.ToLower(ct)
+		if strings.Contains(low, "macroenabled") || strings.Contains(low, "ms-office.vbaproject") {
+			return true
+		}
+	}
+	return false
+}
+
+// vbaProject 提取OPC容器中的VBA宏工程二进制字节，不存在时返回ErrNotFound
+// 返回: []byte VBA工程二进制字节, error 查找或读取错误
+func (p *opcPackage) vbaProject() ([]byte, error) {
+	partPath := p.vbaProjectPartPath()
+	if partPath == "" {
+		return nil, ErrNotFound
+	}
+	return p.readPart(partPath)
+}
+
+// extractImages 遍历OPC容器提取全部图像媒体部件、探测格式与像素尺寸并反查关系引用来源
+// 入参: ctx 取消Context
+// 返回: []ExtractedImage 图像媒体资源列表, error 读取或取消错误
+func (p *opcPackage) extractImages(ctx context.Context) ([]ExtractedImage, error) {
+	if p == nil {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	usedBySets := make(map[string]map[string]bool)
+	imageRelTargets := make(map[string]bool)
+	relsNames := make([]string, 0)
+	for norm, f := range p.files {
+		if strings.HasSuffix(norm, ".rels") {
+			relsNames = append(relsNames, cleanOPCPartPath(f.Name))
+		}
+	}
+	sort.Strings(relsNames)
+	for _, rp := range relsNames {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		srcPart, ok := opcSourcePartFromRelsPath(rp)
+		if !ok {
+			continue
+		}
+		srcDisplay := "_rels/.rels"
+		if srcPart != "" {
+			if sf, sok := p.files[normalizeOPCPartName(srcPart)]; sok {
+				srcDisplay = cleanOPCPartPath(sf.Name)
+			} else {
+				srcDisplay = srcPart
+			}
+		}
+		rels, err := p.partRelsList(srcPart)
+		if err != nil {
+			continue
+		}
+		for _, r := range rels {
+			if strings.EqualFold(r.TargetMode, "External") {
+				continue
+			}
+			target := p.resolveTarget(srcPart, r.Target)
+			if target == "" {
+				continue
+			}
+			if usedBySets[target] == nil {
+				usedBySets[target] = make(map[string]bool)
+			}
+			usedBySets[target][srcDisplay] = true
+			lowType := strings.ToLower(r.Type)
+			if matchRelType(r.Type, relTypeImage) || matchRelType(r.Type, relTypeThumbnail) || strings.HasSuffix(lowType, "/image") || strings.Contains(lowType, "/thumbnail") {
+				imageRelTargets[target] = true
+			}
+		}
+	}
+	var out []ExtractedImage
+	for _, part := range p.listParts() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		norm := normalizeOPCPartName(part)
+		if norm == "" || p.isSignaturePart(norm) {
+			continue
+		}
+		ct := p.contentType(part)
+		lowCT := strings.ToLower(ct)
+		isImageCT := strings.HasPrefix(lowCT, "image/")
+		ext := strings.TrimPrefix(path.Ext(norm), ".")
+		extMIME := mediaMIMETypeByExt(ext)
+		if strings.HasPrefix(extMIME, "audio/") || strings.HasPrefix(extMIME, "video/") {
+			continue
+		}
+		isMediaDir := strings.HasPrefix(norm, "media/") || strings.Contains(norm, "/media/")
+		isImageExt := strings.HasPrefix(extMIME, "image/")
+		if !isImageCT && !imageRelTargets[norm] && !(isMediaDir && (isImageExt || extMIME == "")) {
+			continue
+		}
+		data, err := p.readPart(part)
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var format string
+		var width, height int
+		if info, perr := baseimg.Probe(data); perr == nil && info.Format != "" {
+			format = info.Format
+			width = info.Width
+			height = info.Height
+		} else {
+			detExt, detMIME := detectMediaExtAndMIME(data, ext)
+			if !isImageCT && !strings.HasPrefix(detMIME, "image/") {
+				continue
+			}
+			format = detExt
+			if ct == "" || !isImageCT {
+				ct = detMIME
+			}
+		}
+		if ct == "" || !strings.HasPrefix(strings.ToLower(ct), "image/") {
+			if m := mediaMIMETypeByExt(format); m != "" {
+				ct = m
+			} else if extMIME != "" {
+				ct = extMIME
+			}
+		}
+		var usedBy []string
+		if srcSet := usedBySets[norm]; len(srcSet) > 0 {
+			usedBy = make([]string, 0, len(srcSet))
+			for s := range srcSet {
+				usedBy = append(usedBy, s)
+			}
+			sort.Strings(usedBy)
+		}
+		out = append(out, ExtractedImage{
+			Path:        part,
+			Format:      format,
+			ContentType: ct,
+			Data:        data,
+			Width:       width,
+			Height:      height,
+			UsedBy:      usedBy,
+		})
+	}
+	return out, nil
+}
+
+// signaturePartSet 基于包根数字签名起源关系、下游签名关系链与签名内容类型动态收集全部签名部件路径集合
+// 返回: map[string]bool 规范化小写签名部件路径集合
+func (p *opcPackage) signaturePartSet() map[string]bool {
+	if p == nil {
+		return nil
+	}
+	p.sigPartsOnce.Do(func() {
+		set := make(map[string]bool)
+		origins := make(map[string]bool)
+		visited := make(map[string]bool)
+		queue := make([]string, 0, 4)
+		enqueue := func(part string, isOrigin bool) {
+			norm := normalizeOPCPartName(part)
+			if norm == "" {
+				return
+			}
+			set[norm] = true
+			if isOrigin {
+				origins[norm] = true
+			}
+			if relsPath := normalizeOPCPartName(opcRelsPathFor(norm)); relsPath != "" {
+				set[relsPath] = true
+			}
+			if !visited[norm] {
+				visited[norm] = true
+				queue = append(queue, norm)
+			}
+		}
+		if rootRels, err := p.partRelsList(""); err == nil {
+			for _, r := range rootRels {
+				if !strings.EqualFold(r.TargetMode, "External") && strings.Contains(strings.ToLower(r.Type), "digital-signature") {
+					enqueue(p.resolveTarget("", r.Target), matchRelType(r.Type, relTypeDigSigOrigin))
+				}
+			}
+		}
+		for norm := range p.files {
+			if strings.HasPrefix(norm, "_xmlsignatures/") {
+				set[norm] = true
+				if !strings.HasSuffix(norm, ".rels") {
+					enqueue(norm, strings.EqualFold(p.contentType(norm), ctDigSigOrigin))
+				}
+				continue
+			}
+			if !strings.HasSuffix(norm, ".rels") {
+				ct := p.contentType(norm)
+				if isOPCSignatureContentType(ct) {
+					enqueue(norm, strings.EqualFold(ct, ctDigSigOrigin))
+				}
+			}
+		}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			rels, err := p.partRelsList(cur)
+			if err != nil {
+				continue
+			}
+			curIsOrigin := origins[cur]
+			for _, r := range rels {
+				if strings.EqualFold(r.TargetMode, "External") {
+					continue
+				}
+				target := p.resolveTarget(cur, r.Target)
+				if target == "" {
+					continue
+				}
+				if curIsOrigin || strings.Contains(strings.ToLower(r.Type), "digital-signature") || isOPCSignatureContentType(p.contentType(target)) {
+					enqueue(target, matchRelType(r.Type, relTypeDigSigOrigin))
+				}
+			}
+		}
+		for norm, f := range p.files {
+			if strings.HasSuffix(norm, ".rels") && norm != "_rels/.rels" {
+				if src, ok := opcSourcePartFromRelsPath(cleanOPCPartPath(f.Name)); ok && set[normalizeOPCPartName(src)] {
+					set[norm] = true
+				}
+			}
+		}
+		p.sigParts = set
+	})
+	return p.sigParts
+}
+
+// isSignaturePart 判断指定OPC部件是否属于当前包的数字签名起源、签名文档、签名证书或其关系部件
+// 入参: part OPC部件路径
+// 返回: bool 是否为数字签名相关部件
+func (p *opcPackage) isSignaturePart(part string) bool {
+	norm := normalizeOPCPartName(part)
+	if norm == "" {
+		return false
+	}
+	if isOPCSignaturePart(norm) {
+		return true
+	}
+	if p == nil {
+		return false
+	}
+	return p.signaturePartSet()[norm]
+}
+
 // digitalSignatures 扫描OPC包内全部XML-DSig数字签名部件并执行完整密码学与摘要校验
 // 返回: []DigitalSignatureInfo 数字签名信息与验签结果列表, error 读取错误
 func (p *opcPackage) digitalSignatures() ([]DigitalSignatureInfo, error) {
+	return p.verifyDigitalSignatures(nil)
+}
+
+// verifyDigitalSignatures 扫描OPC包内全部XML-DSig数字签名部件并按需执行X.509证书链与XAdES时间戳校验
+// 入参: opts 可选X.509证书链校验选项
+// 返回: []DigitalSignatureInfo 数字签名信息与验签结果列表, error 读取错误
+func (p *opcPackage) verifyDigitalSignatures(opts *x509.VerifyOptions) ([]DigitalSignatureInfo, error) {
 	sigSet := make(map[string]string)
 	addSig := func(sigPath string) {
 		norm := normalizeOPCPartName(sigPath)
@@ -3954,12 +5849,17 @@ func (p *opcPackage) digitalSignatures() ([]DigitalSignatureInfo, error) {
 			}
 		}
 	}
-	if originRel, ok := p.firstRelByType("", relTypeDigSigOrigin); ok && !strings.EqualFold(originRel.TargetMode, "External") {
-		originPath := p.resolveTarget("", originRel.Target)
-		if sigRels, err := p.relsByType(originPath, relTypeDigSigSignature); err == nil {
-			for _, sr := range sigRels {
-				if !strings.EqualFold(sr.TargetMode, "External") {
-					addSig(p.resolveTarget(originPath, sr.Target))
+	if originRels, err := p.relsByType("", relTypeDigSigOrigin); err == nil {
+		for _, originRel := range originRels {
+			if strings.EqualFold(originRel.TargetMode, "External") {
+				continue
+			}
+			originPath := p.resolveTarget("", originRel.Target)
+			if sigRels, rerr := p.relsByType(originPath, relTypeDigSigSignature); rerr == nil {
+				for _, sr := range sigRels {
+					if !strings.EqualFold(sr.TargetMode, "External") {
+						addSig(p.resolveTarget(originPath, sr.Target))
+					}
 				}
 			}
 		}
@@ -3974,7 +5874,10 @@ func (p *opcPackage) digitalSignatures() ([]DigitalSignatureInfo, error) {
 		}
 	}
 	for norm, f := range p.files {
-		if strings.HasPrefix(norm, "_xmlsignatures/") && strings.HasSuffix(norm, ".xml") && !strings.HasSuffix(norm, ".rels") {
+		if strings.HasSuffix(norm, ".rels") {
+			continue
+		}
+		if (strings.HasPrefix(norm, "_xmlsignatures/") && strings.HasSuffix(norm, ".xml")) || strings.EqualFold(p.contentType(norm), ctDigSigXML) {
 			addSig(f.Name)
 		}
 	}
@@ -3988,7 +5891,7 @@ func (p *opcPackage) digitalSignatures() ([]DigitalSignatureInfo, error) {
 	sort.Strings(sigPaths)
 	out := make([]DigitalSignatureInfo, 0, len(sigPaths))
 	for _, sp := range sigPaths {
-		info := p.verifyDigitalSignaturePart(sp)
+		info := p.verifyDigitalSignaturePartWithOptions(sp, opts)
 		out = append(out, info)
 	}
 	return out, nil
@@ -3998,6 +5901,13 @@ func (p *opcPackage) digitalSignatures() ([]DigitalSignatureInfo, error) {
 // 入参: partPath 签名XML部件路径
 // 返回: DigitalSignatureInfo 单个数字签名的元数据与验签结果
 func (p *opcPackage) verifyDigitalSignaturePart(partPath string) DigitalSignatureInfo {
+	return p.verifyDigitalSignaturePartWithOptions(partPath, nil)
+}
+
+// verifyDigitalSignaturePartWithOptions 解析单个XML-DSig签名部件并验证签名、证书链、SignatureInfoV1与XAdES时间戳
+// 入参: partPath 签名XML部件路径, opts 可选X.509证书链校验选项
+// 返回: DigitalSignatureInfo 单个数字签名的元数据与验签结果
+func (p *opcPackage) verifyDigitalSignaturePartWithOptions(partPath string, opts *x509.VerifyOptions) DigitalSignatureInfo {
 	info := DigitalSignatureInfo{PartPath: partPath}
 	data, err := p.readPart(partPath)
 	if err != nil {
@@ -4021,11 +5931,15 @@ func (p *opcPackage) verifyDigitalSignaturePart(partPath string) DigitalSignatur
 	var signedInfoRefs []xmlDSigReference
 	var manifestBlocks []xmlDSigManifestBlock
 	var elemIDStack []string
+	var tsC14NAlg string
+	var tsC14NIncPrefixes []string
+	var tsB64 string
 	signedInfoCount := 0
 	sigValueCount := 0
 	inSignedInfo := false
 	inKeyInfo := false
-	inSigTime := false
+	inSigTimeStamp := false
+	sigTimeStampDepth := 0
 	activeManifestIdx := -1
 	activeManifestDepth := 0
 	elemDepth := 0
@@ -4122,14 +6036,38 @@ func (p *opcPackage) verifyDigitalSignaturePart(partPath string) DigitalSignatur
 			case activeManifestIdx >= 0 && curDepth == activeManifestDepth+1 && sc.isLocal("Reference"):
 				manifestBlocks[activeManifestIdx].refs = append(manifestBlocks[activeManifestIdx].refs, parseXMLDSigReference(sc))
 				continue
-			case !inSignedInfo && !inKeyInfo && sc.isLocal("SignatureTime"):
+			case !inSignedInfo && !inKeyInfo && !inSigTimeStamp && sc.isLocal("SignatureTimeStamp"):
 				if sc.kind == xmlStart {
-					inSigTime = true
+					inSigTimeStamp = true
+					sigTimeStampDepth = curDepth
 				}
-			case inSigTime && sc.isLocal("Value"):
+			case inSigTimeStamp && sc.isLocal("CanonicalizationMethod"):
+				if tsC14NAlg == "" {
+					tsC14NAlg = sc.attrValue("Algorithm")
+				}
 				if sc.kind == xmlStart {
-					if val := strings.TrimSpace(sc.readElementText()); val != "" && info.SignedAt == "" {
-						info.SignedAt = val
+					cmDepth := 1
+					for cmDepth > 0 && sc.next() {
+						switch sc.kind {
+						case xmlStart, xmlSelfClose:
+							if sc.isLocal("InclusiveNamespaces") {
+								if pl := sc.attrValue("PrefixList"); pl != "" {
+									tsC14NIncPrefixes = strings.Fields(pl)
+								}
+							}
+							if sc.kind == xmlStart {
+								cmDepth++
+							}
+						case xmlEnd:
+							cmDepth--
+						}
+					}
+					continue
+				}
+			case inSigTimeStamp && sc.isLocal("EncapsulatedTimeStamp"):
+				if sc.kind == xmlStart {
+					if val := strings.TrimSpace(sc.readElementText()); val != "" && tsB64 == "" {
+						tsB64 = val
 					}
 					continue
 				}
@@ -4150,8 +6088,9 @@ func (p *opcPackage) verifyDigitalSignaturePart(partPath string) DigitalSignatur
 				activeManifestIdx = -1
 				activeManifestDepth = 0
 			}
-			if inSigTime && sc.isLocal("SignatureTime") {
-				inSigTime = false
+			if inSigTimeStamp && elemDepth == sigTimeStampDepth && sc.isLocal("SignatureTimeStamp") {
+				inSigTimeStamp = false
+				sigTimeStampDepth = 0
 			}
 			if elemDepth > 0 {
 				elemDepth--
@@ -4226,6 +6165,7 @@ func (p *opcPackage) verifyDigitalSignaturePart(partPath string) DigitalSignatur
 			certs = append(certs, cert)
 		}
 	}
+	info.Certificates = certs
 	var leafCert *x509.Certificate
 	for _, c := range certs {
 		if !c.IsCA {
@@ -4236,20 +6176,62 @@ func (p *opcPackage) verifyDigitalSignaturePart(partPath string) DigitalSignatur
 	if leafCert == nil && len(certs) > 0 {
 		leafCert = certs[0]
 	}
-	if leafCert != nil {
-		info.Subject = leafCert.Subject.String()
-		info.Signer = leafCert.Subject.CommonName
+	setLeafMeta := func(cert *x509.Certificate) {
+		info.Certificate = cert
+		if cert == nil {
+			return
+		}
+		info.Subject = cert.Subject.String()
+		info.Signer = cert.Subject.CommonName
 		if info.Signer == "" {
 			info.Signer = info.Subject
 		}
-		info.Issuer = leafCert.Issuer.String()
-		if leafCert.SerialNumber != nil {
-			info.SerialNumber = strings.ToUpper(leafCert.SerialNumber.Text(16))
+		info.Issuer = cert.Issuer.String()
+		if cert.SerialNumber != nil {
+			info.SerialNumber = strings.ToUpper(cert.SerialNumber.Text(16))
 		}
-		info.NotBefore = leafCert.NotBefore.UTC().Format(time.RFC3339)
-		info.NotAfter = leafCert.NotAfter.UTC().Format(time.RFC3339)
+		info.NotBefore = cert.NotBefore.UTC().Format(time.RFC3339)
+		info.NotAfter = cert.NotAfter.UTC().Format(time.RFC3339)
+	}
+	setLeafMeta(leafCert)
+	verifyCertChain := func() {
+		if opts == nil {
+			return
+		}
+		if leafCert == nil {
+			info.CertChainValid = false
+			info.CertVerifyError = "missing signer certificate"
+			return
+		}
+		vOpts := *opts
+		if vOpts.Intermediates != nil {
+			vOpts.Intermediates = vOpts.Intermediates.Clone()
+		} else {
+			vOpts.Intermediates = x509.NewCertPool()
+		}
+		for _, c := range certs {
+			if c != leafCert {
+				vOpts.Intermediates.AddCert(c)
+			}
+		}
+		if len(vOpts.KeyUsages) == 0 {
+			vOpts.KeyUsages = []x509.ExtKeyUsage{x509.ExtKeyUsageAny}
+		}
+		if _, verr := leafCert.Verify(vOpts); verr != nil {
+			info.CertChainValid = false
+			info.CertVerifyError = verr.Error()
+		} else {
+			info.CertChainValid = true
+			info.CertVerifyError = ""
+		}
+	}
+	var sigBytes []byte
+	var sigValErr error
+	if sigValB64 != "" {
+		sigBytes, sigValErr = decodeBase64Flexible(sigValB64)
 	}
 	if signedInfoCount != 1 {
+		verifyCertChain()
 		if signedInfoCount == 0 {
 			info.Error = "missing SignedInfo element"
 		} else {
@@ -4258,6 +6240,7 @@ func (p *opcPackage) verifyDigitalSignaturePart(partPath string) DigitalSignatur
 		return info
 	}
 	if sigValueCount != 1 || sigValB64 == "" {
+		verifyCertChain()
 		if sigValueCount > 1 {
 			info.Error = "multiple SignatureValue elements"
 		} else {
@@ -4266,21 +6249,24 @@ func (p *opcPackage) verifyDigitalSignaturePart(partPath string) DigitalSignatur
 		return info
 	}
 	if leafCert == nil {
+		verifyCertChain()
 		info.Error = "missing valid X.509 certificate"
 		return info
 	}
 	siSpec, c14nOK := xmlDSigC14NAlgorithm(c14nAlg)
 	if !c14nOK {
+		verifyCertChain()
 		info.Error = fmt.Sprintf("unsupported canonicalization algorithm %q", c14nAlg)
 		return info
 	}
-	sigBytes, err := decodeBase64Flexible(sigValB64)
-	if err != nil {
-		info.Error = fmt.Sprintf("invalid SignatureValue base64: %v", err)
+	if sigValErr != nil {
+		verifyCertChain()
+		info.Error = fmt.Sprintf("invalid SignatureValue base64: %v", sigValErr)
 		return info
 	}
 	siNode, siCtx := findC14NDirectChildByLocal(rootNode, "SignedInfo")
 	if siNode == nil {
+		verifyCertChain()
 		info.Error = "missing SignedInfo element"
 		return info
 	}
@@ -4294,21 +6280,12 @@ func (p *opcPackage) verifyDigitalSignaturePart(partPath string) DigitalSignatur
 			if verr := verifyXMLDSigSignatureBytes(cand, sigAlg, siC14N, sigBytes); verr == nil {
 				leafCert = cand
 				sigErr = nil
-				info.Subject = cand.Subject.String()
-				info.Signer = cand.Subject.CommonName
-				if info.Signer == "" {
-					info.Signer = info.Subject
-				}
-				info.Issuer = cand.Issuer.String()
-				if cand.SerialNumber != nil {
-					info.SerialNumber = strings.ToUpper(cand.SerialNumber.Text(16))
-				}
-				info.NotBefore = cand.NotBefore.UTC().Format(time.RFC3339)
-				info.NotAfter = cand.NotAfter.UTC().Format(time.RFC3339)
+				setLeafMeta(cand)
 				break
 			}
 		}
 	}
+	verifyCertChain()
 	if sigErr != nil {
 		info.Error = fmt.Sprintf("signature verification failed: %v", sigErr)
 		return info
@@ -4345,13 +6322,19 @@ func (p *opcPackage) verifyDigitalSignaturePart(partPath string) DigitalSignatur
 			curCtx = targetCtx
 			skipSigTarget = rootNode
 		default:
-			pp := extractOPCSignedPartPath(uri)
+			pp, declaredCT, hasCT := extractOPCSignedPartURI(uri)
 			if pp == "" {
 				return fmt.Errorf("empty reference uri")
 			}
 			raw, rerr := p.readPart(pp)
 			if rerr != nil {
 				return fmt.Errorf("missing signed part %q", pp)
+			}
+			if hasCT {
+				actualCT := strings.TrimSpace(p.contentType(pp))
+				if actualCT == "" || !strings.EqualFold(actualCT, strings.TrimSpace(declaredCT)) {
+					return fmt.Errorf("content type mismatch for %q: declared %q actual %q", pp, declaredCT, actualCT)
+				}
 			}
 			payload = raw
 		}
@@ -4409,10 +6392,27 @@ func (p *opcPackage) verifyDigitalSignaturePart(partPath string) DigitalSignatur
 		}
 		return nil
 	}
+	var commitmentDesc string
+	var commitmentID string
 	for _, ref := range signedInfoRefs {
 		if verr := verifyRef(ref); verr != nil {
 			info.Error = verr.Error()
 			return info
+		}
+		uri := strings.TrimSpace(ref.uri)
+		if uri == "" {
+			extractSignedObjectMetadata(rootNode, &info, &commitmentDesc, &commitmentID)
+		} else if strings.HasPrefix(uri, "#") {
+			if targetNode, _ := findC14NNodeByID(rootNode, nil, strings.TrimPrefix(uri, "#")); targetNode != nil {
+				extractSignedObjectMetadata(targetNode, &info, &commitmentDesc, &commitmentID)
+			}
+		}
+	}
+	if info.SignaturePurpose == "" {
+		if commitmentDesc != "" {
+			info.SignaturePurpose = commitmentDesc
+		} else if commitmentID != "" {
+			info.SignaturePurpose = commitmentID
 		}
 	}
 	for _, ref := range activeManifestRefs {
@@ -4422,6 +6422,10 @@ func (p *opcPackage) verifyDigitalSignaturePart(partPath string) DigitalSignatur
 		}
 	}
 	info.Valid = true
+	if tsB64 != "" {
+		sigValNode, sigValCtx := findC14NDirectChildByLocal(rootNode, "SignatureValue")
+		info.TimestampValid, info.TimestampTime = verifyXAdESTimestamp(tsB64, tsC14NAlg, tsC14NIncPrefixes, sigValNode, sigValCtx, sigBytes, opts)
+	}
 	return info
 }
 
@@ -4553,6 +6557,9 @@ func (w *opcWriter) copyPreservedParts(srcPkg *opcPackage, managedParts map[stri
 		return nil
 	}
 	for ext, ct := range srcPkg.defaultContentTypes() {
+		if isOPCSignatureContentType(ct) {
+			continue
+		}
 		if _, exists := w.defaults[ext]; !exists && ext != "" && ct != "" {
 			w.defaults[ext] = ct
 		}
@@ -4567,7 +6574,7 @@ func (w *opcWriter) copyPreservedParts(srcPkg *opcPackage, managedParts map[stri
 	}
 	for _, part := range srcPkg.listParts() {
 		norm := normalizeOPCPartName(part)
-		if norm == "" || norm == "[content_types].xml" || strings.HasSuffix(norm, ".rels") || isOPCSignaturePart(norm) {
+		if norm == "" || norm == "[content_types].xml" || strings.HasSuffix(norm, ".rels") || srcPkg.isSignaturePart(norm) {
 			continue
 		}
 		if managedNorm[norm] || w.hasPart(norm) {
@@ -5017,6 +7024,7 @@ func (s *xmlScanner) next() bool {
 			return true
 		}
 		if s.pos+1 < n && data[s.pos+1] == '?' {
+			start := s.pos
 			end := bytes.Index(data[s.pos+2:], []byte("?>"))
 			if end < 0 {
 				if s.strict {
@@ -5025,24 +7033,25 @@ func (s *xmlScanner) next() bool {
 				s.pos = n
 				break
 			}
+			piBody := data[s.pos+2 : s.pos+2+end]
+			tEnd := 0
+			for tEnd < len(piBody) && !isXMLSpace(piBody[tEnd]) {
+				tEnd++
+			}
+			target := piBody[:tEnd]
+			isXMLDecl := len(target) == 3 && (target[0] == 'x' || target[0] == 'X') && (target[1] == 'm' || target[1] == 'M') && (target[2] == 'l' || target[2] == 'L')
 			if s.strict {
-				piBody := data[s.pos+2 : s.pos+2+end]
 				if len(piBody) == 0 || isXMLSpace(piBody[0]) {
 					s.strictErr = fmt.Errorf("invalid xml processing instruction target")
 					s.kind = xmlEOF
 					return false
 				}
-				tEnd := 0
-				for tEnd < len(piBody) && !isXMLSpace(piBody[tEnd]) {
-					tEnd++
-				}
-				target := piBody[:tEnd]
 				if !isStrictXMLNameValid(target) || bytes.IndexByte(target, ':') >= 0 {
 					s.strictErr = fmt.Errorf("invalid xml processing instruction target %q", string(target))
 					s.kind = xmlEOF
 					return false
 				}
-				if len(target) == 3 && (target[0] == 'x' || target[0] == 'X') && (target[1] == 'm' || target[1] == 'M') && (target[2] == 'l' || target[2] == 'L') {
+				if isXMLDecl {
 					if s.pos != 0 || target[0] != 'x' || target[1] != 'm' || target[2] != 'l' || tEnd == len(piBody) {
 						s.strictErr = fmt.Errorf("invalid xml declaration position or syntax")
 						s.kind = xmlEOF
@@ -5051,6 +7060,20 @@ func (s *xmlScanner) next() bool {
 				}
 			}
 			s.pos += 2 + end + 2
+			if s.emitPI && len(target) > 0 && !isXMLDecl {
+				dStart := tEnd
+				for dStart < len(piBody) && isXMLSpace(piBody[dStart]) {
+					dStart++
+				}
+				s.tagStart = start
+				s.kind = xmlPI
+				s.rawName = target
+				s.local = target
+				s.text = piBody[dStart:]
+				s.attrs = s.attrScratch[:0]
+				s.inCDATA = false
+				return true
+			}
 			continue
 		}
 		if s.pos+1 < n && data[s.pos+1] == '!' {

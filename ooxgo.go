@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -74,6 +75,8 @@ var (
 	ErrInvalidReference = errors.New("invalid reference")
 	// ErrNilArgument 表示传入的必要参数为nil
 	ErrNilArgument = errors.New("nil argument")
+	// ErrInvalidArgument 表示传入的参数取值非法
+	ErrInvalidArgument = errors.New("invalid argument")
 )
 
 // openReaderSpillLimit 定义OpenReader内存缓冲自动切换至临时文件的字节阈值
@@ -129,6 +132,25 @@ type OPCPart struct {
 	Data        []byte
 }
 
+// ExtractedImage 表示从OOXML文档OPC容器中提取的图像媒体资源与引用关系
+type ExtractedImage struct {
+	Path        string   `json:"path"`
+	Format      string   `json:"format"`
+	ContentType string   `json:"contentType"`
+	Data        []byte   `json:"-"`
+	Width       int      `json:"width,omitempty"`
+	Height      int      `json:"height,omitempty"`
+	UsedBy      []string `json:"usedBy,omitempty"`
+}
+
+// ExtractedTable 表示从OOXML文档中提取的结构化表格数据
+type ExtractedTable struct {
+	Location    string     `json:"location"`
+	SheetOrPage string     `json:"sheetOrPage"`
+	Headers     []string   `json:"headers,omitempty"`
+	Rows        [][]string `json:"rows,omitempty"`
+}
+
 // extraOPCRel 保存通过WriteOption挂载的自定义关系来源与条目
 type extraOPCRel struct {
 	sourcePart string
@@ -143,20 +165,25 @@ type extraOPCContentType struct {
 
 // readerConfig 保存打开OOXML阅读器时的内部配置项
 type readerConfig struct {
-	password         []byte
-	fontOpts         FontOptions
-	warning          WarningFunc
-	sharedFonts      *fontCatalog
-	strict           bool
-	skipIntegrity    bool
-	skipHiddenSlides bool
-	decryptionKey    crypto.Decrypter
+	password           []byte
+	fontOpts           FontOptions
+	warning            WarningFunc
+	sharedFonts        *fontCatalog
+	strict             bool
+	skipIntegrity      bool
+	skipHiddenSlides   bool
+	decryptionKey      crypto.Decrypter
+	excelFitToWidth    int
+	excelAutoLandscape bool
+	excelShowGridLines *bool
+	sheetFilter        []string
 }
 
 // writeConfig 保存写出OOXML文档时的内部配置项
 type writeConfig struct {
 	encrypted           bool
 	encryption          EncryptionOptions
+	signatures          []DigitalSignatureOptions
 	hasProps            bool
 	props               DocProperties
 	extraParts          []OPCPart
@@ -177,6 +204,11 @@ type documentProvider interface {
 	extractText(ctx context.Context) (string, error)
 	outlines(ctx context.Context) ([]OutlineItem, error)
 	close() error
+}
+
+// tableExtractor 定义可选的文档结构化表格提取内部Interface
+type tableExtractor interface {
+	extractTables(ctx context.Context) ([]ExtractedTable, error)
 }
 
 // Reader 表示已打开的统一OOXML文档只读阅读器（支持DOCX/XLSX/PPTX与透明解密）
@@ -260,21 +292,78 @@ func WithDecryptionKey(key crypto.Decrypter) ReaderOption {
 	}
 }
 
+// WithSheetFitToWidth 配置电子表格分页渲染时按列自适应缩放的页宽页数
+// 入参: cols 横向缩放目标页数
+// 返回: ReaderOption 阅读器配置项
+func WithSheetFitToWidth(cols int) ReaderOption {
+	return func(c *readerConfig) {
+		c.excelFitToWidth = cols
+	}
+}
+
+// WithSheetAutoLandscape 配置电子表格分页渲染时是否根据宽表自动切换横向页面
+// 入参: enable 是否启用自动横向切换
+// 返回: ReaderOption 阅读器配置项
+func WithSheetAutoLandscape(enable bool) ReaderOption {
+	return func(c *readerConfig) {
+		c.excelAutoLandscape = enable
+	}
+}
+
+// WithSheetShowGridLines 配置电子表格分页渲染时是否强制显示或隐藏网格线
+// 入参: show 是否显示网格线
+// 返回: ReaderOption 阅读器配置项
+func WithSheetShowGridLines(show bool) ReaderOption {
+	return func(c *readerConfig) {
+		v := show
+		c.excelShowGridLines = &v
+	}
+}
+
+// WithSheetFilter 配置打开Excel工作簿时仅保留解析与渲染的指定工作表名称列表
+// 入参: names 目标工作表名称列表
+// 返回: ReaderOption 阅读器配置项
+func WithSheetFilter(names ...string) ReaderOption {
+	cloned := append([]string(nil), names...)
+	return func(c *readerConfig) {
+		c.sheetFilter = append([]string(nil), cloned...)
+	}
+}
+
 // WithEncryption 配置写出OOXML文档时启用的MS-OFFCRYPTO加密参数
 // 入参: opts 加密写出参数配置
 // 返回: WriteOption 写出配置项
 func WithEncryption(opts EncryptionOptions) WriteOption {
+	var certs []*x509.Certificate
+	if len(opts.Certificates) > 0 {
+		certs = append([]*x509.Certificate(nil), opts.Certificates...)
+	}
 	cp := EncryptionOptions{
-		Password:  bytes.Clone(opts.Password),
-		SpinCount: opts.SpinCount,
-		Mode:      opts.Mode,
-		Cipher:    opts.Cipher,
-		Chaining:  opts.Chaining,
-		Hash:      opts.Hash,
+		Password:     bytes.Clone(opts.Password),
+		Certificates: certs,
+		SpinCount:    opts.SpinCount,
+		Mode:         opts.Mode,
+		Cipher:       opts.Cipher,
+		Chaining:     opts.Chaining,
+		Hash:         opts.Hash,
 	}
 	return func(c *writeConfig) {
 		c.encrypted = true
 		c.encryption = cp
+	}
+}
+
+// WithDigitalSignature 配置写出OOXML文档时签发的XML-DSig数字签名参数，可多次传入叠加多签名
+// 入参: opts 数字签名签发参数配置
+// 返回: WriteOption 写出配置项
+func WithDigitalSignature(opts DigitalSignatureOptions) WriteOption {
+	cp := opts
+	if len(opts.Certificates) > 0 {
+		cp.Certificates = append([]*x509.Certificate(nil), opts.Certificates...)
+	}
+	cp.SignatureImage = bytes.Clone(opts.SignatureImage)
+	return func(c *writeConfig) {
+		c.signatures = append(c.signatures, cp)
 	}
 }
 
@@ -814,10 +903,70 @@ func (r *Reader) CustomXMLParts() ([]CustomXMLPart, error) {
 // DigitalSignatures 解析并验证OPC容器内的全部XML-DSig数字签名与部件摘要
 // 返回: []DigitalSignatureInfo 数字签名信息与验签结果列表, error 读取或关闭错误
 func (r *Reader) DigitalSignatures() ([]DigitalSignatureInfo, error) {
+	return r.VerifyDigitalSignatures(nil)
+}
+
+// VerifyDigitalSignatures 解析并验证OPC容器内全部XML-DSig数字签名，传入非nil选项时同步校验X.509证书链
+// 入参: opts 可选X.509证书链校验选项
+// 返回: []DigitalSignatureInfo 数字签名信息与验签结果列表, error 读取或关闭错误
+func (r *Reader) VerifyDigitalSignatures(opts *x509.VerifyOptions) ([]DigitalSignatureInfo, error) {
 	if r.isClosed() {
 		return nil, os.ErrClosed
 	}
-	return r.pkg.digitalSignatures()
+	return r.pkg.verifyDigitalSignatures(opts)
+}
+
+// HasMacros 检测当前OOXML文档是否包含VBA宏工程或启用宏的主文档内容类型
+// 返回: bool 是否包含宏
+func (r *Reader) HasMacros() bool {
+	if r.isClosed() {
+		return false
+	}
+	return r.pkg.hasMacros()
+}
+
+// VBAProject 提取当前OOXML文档中的VBA宏工程二进制数据，不存在时返回ErrNotFound
+// 返回: []byte VBA宏工程原始字节, error 查找、读取或关闭错误
+func (r *Reader) VBAProject() ([]byte, error) {
+	if r.isClosed() {
+		return nil, os.ErrClosed
+	}
+	return r.pkg.vbaProject()
+}
+
+// ExtractImages 遍历OPC容器提取全部图像媒体部件、探测格式尺寸并反查关系引用来源
+// 入参: ctx 取消Context
+// 返回: []ExtractedImage 提取的图像媒体资源列表, error 提取或取消错误
+func (r *Reader) ExtractImages(ctx context.Context) ([]ExtractedImage, error) {
+	if r.isClosed() {
+		return nil, os.ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return r.pkg.extractImages(ctx)
+}
+
+// ExtractTables 提取当前OOXML文档中的结构化表格数据，未实现表格提取的格式返回nil
+// 入参: ctx 取消Context
+// 返回: []ExtractedTable 提取的结构化表格列表, error 提取或取消错误
+func (r *Reader) ExtractTables(ctx context.Context) ([]ExtractedTable, error) {
+	if r.isClosed() {
+		return nil, os.ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if te, ok := r.provider.(tableExtractor); ok {
+		return te.extractTables(ctx)
+	}
+	return nil, nil
 }
 
 // PageCount 返回文档逻辑总页数

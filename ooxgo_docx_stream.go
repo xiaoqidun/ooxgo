@@ -22,6 +22,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -41,51 +42,90 @@ type docxAbortableWriter struct {
 	aborted bool
 }
 
+// docxStreamTOCPlaceholder 记录流式写出的TOC占位注释标记与回填规格
+type docxStreamTOCPlaceholder struct {
+	marker   string
+	title    string
+	maxLevel int
+	availW   float64
+}
+
 // WordStreamWriter 提供常数内存的超大DOCX流式写出器，支持明文零拷贝、模板增量流式追加与全算法流式加密
 type WordStreamWriter struct {
-	abortW             *docxAbortableWriter
-	cfg                writeConfig
-	sink               *ooxmlStreamSink
-	osw                *opcStreamWriter
-	bodyFile           *os.File
-	bodyMem            *bytes.Buffer
-	bodyBuf            *bufio.Writer
-	st                 *docxWriterState
-	curSec             WordSection
-	styles             []WordStyleDef
-	protection         *WordProtection
-	theme              *Theme
-	docVars            map[string]string
-	comments           []WordComment
-	footnotes          []WordNote
-	endnotes           []WordNote
-	watermarkOpts      *WordWatermarkOptions
-	tocHeadings        []docxTOCHeadingEntry
-	usedBookmarks      map[string]bool
-	tocBookmarkSeq     int
-	estPage            int
-	estY               float64
-	evenOdd            bool
-	gutterTop          bool
-	trackRevisions     bool
-	updateFieldsOnOpen bool
-	bytesWritten       int64
-	scratch            bytes.Buffer
-	flushedRels        map[string]int
-	flushedDefExt      map[string]bool
-	writtenParts       map[string]bool
-	srcPkg             *opcPackage
-	mainPart           string
-	mainCT             string
-	tplTrailingSectPr  []byte
-	tplSectPrDirty     bool
-	tplSettingsDirty   bool
-	tplDocRels         []opcRel
-	tplMaxFootnoteID   int
-	tplMaxEndnoteID    int
-	tplMaxCommentID    int
-	closed             bool
-	stickyErr          error
+	abortW                  *docxAbortableWriter
+	cfg                     writeConfig
+	sink                    *ooxmlStreamSink
+	osw                     *opcStreamWriter
+	bodyFile                *os.File
+	bodyMem                 *bytes.Buffer
+	bodyBuf                 *bufio.Writer
+	st                      *docxWriterState
+	curSec                  WordSection
+	prevSec                 *WordSection
+	pendingPara             *WordParagraph
+	styles                  []WordStyleDef
+	docDefaults             *WordDocDefaults
+	latentStyles            *WordLatentStyles
+	pageBackground          *ScenePaint
+	footnoteProps           *WordNoteProperties
+	endnoteProps            *WordNoteProperties
+	embeddedFonts           []WordEmbeddedFont
+	customXML               []CustomXMLPart
+	protection              *WordProtection
+	theme                   *Theme
+	docVars                 map[string]string
+	comments                []WordComment
+	footnotes               []WordNote
+	endnotes                []WordNote
+	watermarkOpts           *WordWatermarkOptions
+	tocHeadings             []docxTOCHeadingEntry
+	tocPlaceholders         []docxStreamTOCPlaceholder
+	usedBookmarks           map[string]bool
+	tocBookmarkSeq          int
+	estPage                 int
+	estY                    float64
+	evenOdd                 bool
+	gutterTop               bool
+	mirrorMargins           bool
+	autoHyphenation         bool
+	hyphenationZone         float64
+	consecutiveHyphenLimit  int
+	doNotHyphenateCaps      bool
+	characterSpacingControl string
+	defaultTabStop          float64
+	trackRevisions          bool
+	updateFieldsOnOpen      bool
+	bytesWritten            int64
+	scratch                 bytes.Buffer
+	flushedRels             map[string]int
+	flushedDefExt           map[string]bool
+	writtenParts            map[string]bool
+	srcPkg                  *opcPackage
+	mainPart                string
+	mainCT                  string
+	tplTrailingSectPr       []byte
+	tplSectPrDirty          bool
+	tplSettingsDirty        bool
+	tplDocRels              []opcRel
+	tplMaxFootnoteID        int
+	tplMaxEndnoteID         int
+	tplMaxCommentID         int
+	protectionSet           bool
+	docVarsReplace          bool
+	evenOddSet              bool
+	gutterTopSet            bool
+	trackRevisionsSet       bool
+	pageBackgroundSet       bool
+	footnotePropsSet        bool
+	endnotePropsSet         bool
+	mirrorMarginsSet        bool
+	autoHyphenationSet      bool
+	charSpacingSet          bool
+	defaultTabStopSet       bool
+	updateFieldsSet         bool
+	usedRunes               map[rune]bool
+	closed                  bool
+	stickyErr               error
 }
 
 // docxStreamHFRef 描述模板sectPr中单个页眉或页脚引用标签
@@ -96,13 +136,16 @@ type docxStreamHFRef struct {
 	rawTag   string
 }
 
-// WordBlockReader 提供常数内存的DOCX正文块流式迭代器，逐块产出段落、表格与内容控件并追踪分节属性与跨段批注事件
+// WordBlockReader 提供常数内存的DOCX正文块流式迭代器，逐块产出段落、表格与内容控件并追踪分节属性、书签与跨段批注事件
 type WordBlockReader struct {
 	rc                io.ReadCloser
 	sc                *xmlStreamScanner
 	parser            *docxParser
 	mainPart          string
 	cur               WordBlock
+	sections          []*WordSection
+	secIdx            int
+	advanceSecOnNext  bool
 	curSec            *WordSection
 	secChanged        bool
 	pendingSecChanged bool
@@ -113,6 +156,21 @@ type WordBlockReader struct {
 	inBody            bool
 	depth             int
 	pending           []WordBlock
+	prescanBookmarks  []WordBookmark
+	stylesLoaded      bool
+	stylesCache       []WordStyleDef
+	listsLoaded       bool
+	listsCache        []WordListDef
+	themeLoaded       bool
+	themeCache        *Theme
+	commentsLoaded    bool
+	commentsCache     []WordComment
+	footnotesLoaded   bool
+	footnotesCache    []WordNote
+	endnotesLoaded    bool
+	endnotesCache     []WordNote
+	customXMLLoaded   bool
+	customXMLCache    []CustomXMLPart
 }
 
 // NewWordStreamWriter 创建面向任意目标流的DOCX常数内存流式写出器（支持加密、元数据与额外部件选项）
@@ -317,7 +375,7 @@ func NewWordStreamWriterFromReader(w io.Writer, src *Reader, opts ...WriteOption
 		}
 	}
 	st.partRelSeq[cleanOPCPartPath(mainPart)] = maxRID
-	for _, auxPart := range []string{"word/footnotes.xml", "word/endnotes.xml", "word/comments.xml"} {
+	for _, auxPart := range []string{"word/footnotes.xml", "word/endnotes.xml", "word/comments.xml", "word/fontTable.xml", "word/numbering.xml"} {
 		if auxRels, aerr := src.pkg.partRelsList(auxPart); aerr == nil {
 			auxMax := 0
 			for _, rel := range auxRels {
@@ -507,9 +565,136 @@ func docxStreamEnsureRootXMLNS(openTag []byte) []byte {
 	}
 	var out bytes.Buffer
 	out.Grow(len(openTag) + add.Len())
-	out.WriteString(tagStr[:len(tagStr)-1])
-	out.WriteString(add.String())
-	out.WriteByte('>')
+	if strings.HasSuffix(tagStr, "/>") {
+		out.WriteString(tagStr[:len(tagStr)-2])
+		out.WriteString(add.String())
+		out.WriteString("/>")
+	} else {
+		out.WriteString(tagStr[:len(tagStr)-1])
+		out.WriteString(add.String())
+		out.WriteByte('>')
+	}
+	return out.Bytes()
+}
+
+// docxStreamMergeFontTableXML 将新生成的<w:font>节点按名称去重替换或追加合并入模板word/fontTable.xml
+// 入参: orig 模板原始fontTable.xml字节, extra 新生成的fontTable.xml字节
+// 返回: []byte 合并后的fontTable.xml字节
+func docxStreamMergeFontTableXML(orig, extra []byte) []byte {
+	if len(orig) == 0 {
+		return extra
+	}
+	if len(extra) == 0 {
+		return orig
+	}
+	extraFonts := make(map[string]bool)
+	var extraBody bytes.Buffer
+	esc := newXMLScanner(extra)
+	depth := 0
+	for esc.next() {
+		switch esc.kind {
+		case xmlStart:
+			if depth == 1 && esc.isLocal("font") {
+				nm := strings.ToLower(strings.TrimSpace(esc.attrValue("name")))
+				if nm != "" {
+					extraFonts[nm] = true
+				}
+				raw := esc.captureElementXML()
+				extraBody.Write(raw)
+				continue
+			}
+			depth++
+		case xmlSelfClose:
+			if depth == 1 && esc.isLocal("font") {
+				nm := strings.ToLower(strings.TrimSpace(esc.attrValue("name")))
+				if nm != "" {
+					extraFonts[nm] = true
+				}
+				extraBody.Write(extra[esc.tagStart:esc.pos])
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	if extraBody.Len() == 0 {
+		return orig
+	}
+	origExpanded := docxStreamExpandSelfClosingRoot(orig, "fonts")
+	type byteSpan struct {
+		start int
+		end   int
+	}
+	var removeSpans []byteSpan
+	osc := newXMLScanner(origExpanded)
+	depth = 0
+	for osc.next() {
+		switch osc.kind {
+		case xmlStart:
+			if depth == 1 && osc.isLocal("font") {
+				nm := strings.ToLower(strings.TrimSpace(osc.attrValue("name")))
+				spStart := osc.tagStart
+				osc.skipElement()
+				if extraFonts[nm] {
+					removeSpans = append(removeSpans, byteSpan{start: spStart, end: osc.pos})
+				}
+				continue
+			}
+			depth++
+		case xmlSelfClose:
+			if depth == 1 && osc.isLocal("font") {
+				nm := strings.ToLower(strings.TrimSpace(osc.attrValue("name")))
+				if extraFonts[nm] {
+					removeSpans = append(removeSpans, byteSpan{start: osc.tagStart, end: osc.pos})
+				}
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	var cleaned bytes.Buffer
+	cleaned.Grow(len(origExpanded) + extraBody.Len() + 64)
+	cursor := 0
+	for _, sp := range removeSpans {
+		if sp.start > cursor && sp.start <= len(origExpanded) {
+			cleaned.Write(origExpanded[cursor:sp.start])
+		}
+		if sp.end > cursor {
+			cursor = sp.end
+		}
+	}
+	if cursor < len(origExpanded) {
+		cleaned.Write(origExpanded[cursor:])
+	}
+	base := cleaned.Bytes()
+	closeIdx := docxStreamFindClosingTag(base, "fonts")
+	if closeIdx < 0 {
+		return orig
+	}
+	head := base[:closeIdx]
+	if !bytes.Contains(head, []byte("xmlns:r=")) {
+		rsc := newXMLScanner(head)
+		for rsc.next() {
+			if rsc.kind == xmlStart {
+				openEnd := rsc.pos - 1
+				if openEnd > 0 && openEnd < len(head) && head[openEnd] == '>' {
+					var inj bytes.Buffer
+					inj.Grow(len(head) + 64)
+					inj.Write(head[:openEnd])
+					inj.WriteString(` xmlns:r="`)
+					inj.WriteString(docxNSRel)
+					inj.WriteByte('"')
+					inj.Write(head[openEnd:])
+					head = inj.Bytes()
+				}
+				break
+			}
+		}
+	}
+	var out bytes.Buffer
+	out.Grow(len(head) + extraBody.Len() + len(base) - closeIdx)
+	out.Write(head)
+	out.Write(extraBody.Bytes())
+	out.Write(base[closeIdx:])
 	return out.Bytes()
 }
 
@@ -1284,6 +1469,84 @@ func docxStreamPreserveSectHFRefs(newSectXML string, origSectPr []byte) string {
 	return newSectXML[:openEnd+1] + inject.String() + newSectXML[openEnd+1:]
 }
 
+// docxStreamPrescanSections 轻量流式预扫document.xml内所有分节sectPr与书签表，使流式首块即可准确读取每节与末节配置
+// 入参: pkg OPC容器包, parser DOC解析器, mainPart 主文档部件路径
+// 返回: []*WordSection 按节顺序排列的分节配置切片, []WordBookmark 文档书签表
+func docxStreamPrescanSections(pkg *opcPackage, parser *docxParser, mainPart string) ([]*WordSection, []WordBookmark) {
+	if pkg == nil || parser == nil {
+		return nil, nil
+	}
+	rc, err := pkg.openPart(mainPart)
+	if err != nil {
+		return nil, nil
+	}
+	defer rc.Close()
+	sc := newXMLStreamScanner(rc)
+	var secs []*WordSection
+	var bms []WordBookmark
+	var prev *WordSection
+	inBody := false
+	bodyDepth := 0
+	for sc.next() {
+		ev := sc.event()
+		switch ev {
+		case xmlStart, xmlSelfClose:
+			local := string(sc.localName())
+			if !inBody {
+				if local == "body" && ev == xmlStart {
+					inBody = true
+					bodyDepth = 1
+				}
+				continue
+			}
+			if local == "bookmarkStart" {
+				id := sc.attrValue("id")
+				name := sc.attrValue("name")
+				if name != "" && name != "_GoBack" {
+					bms = append(bms, WordBookmark{ID: id, Name: name})
+				}
+				if ev == xmlStart {
+					bodyDepth++
+				}
+				continue
+			}
+			if local == "sectPr" {
+				if ev == xmlSelfClose {
+					spec := parser.parseSectPr(newXMLScanner([]byte("<w:sectPr/>")))
+					sec := parser.buildSection(spec, nil, prev)
+					secs = append(secs, sec)
+					prev = sec
+					continue
+				}
+				if raw, rerr := sc.captureElementXML(); rerr == nil {
+					sub := newXMLScanner(raw)
+					for sub.next() {
+						if sub.kind == xmlStart && sub.isLocal("sectPr") {
+							spec := parser.parseSectPr(sub)
+							sec := parser.buildSection(spec, nil, prev)
+							secs = append(secs, sec)
+							prev = sec
+							break
+						}
+					}
+				}
+				continue
+			}
+			if ev == xmlStart {
+				bodyDepth++
+			}
+		case xmlEnd:
+			if inBody {
+				bodyDepth--
+				if bodyDepth <= 0 {
+					return secs, bms
+				}
+			}
+		}
+	}
+	return secs, bms
+}
+
 // Write 将字节透传写入底层目标流并累计写入字节数，中止状态下拒绝输出
 // 入参: p 待写入字节切片
 // 返回: int 实际写入字节数, error 写入或中止错误
@@ -1318,11 +1581,27 @@ func (w *WordStreamWriter) docPart() string {
 	return "word/document.xml"
 }
 
+// checkWritable 校验流式写出器是否处于可写状态并返回关闭或粘性错误
+// 返回: error 关闭错误或历史粘性错误
+func (w *WordStreamWriter) checkWritable() error {
+	if w == nil || w.closed {
+		return os.ErrClosed
+	}
+	if w.stickyErr != nil {
+		return w.stickyErr
+	}
+	return nil
+}
+
 // SetPageSetup 设置当前活跃节的页面尺寸、边距、方向、多栏、装订线与网格参数
 // 入参: sec 页面与分节配置
-func (w *WordStreamWriter) SetPageSetup(sec WordSection) {
-	if w == nil || w.closed {
-		return
+// 返回: error 关闭、非法参数或粘性错误
+func (w *WordStreamWriter) SetPageSetup(sec WordSection) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	if sec.PageWidth < 0 || sec.PageHeight < 0 || sec.MarginTop < 0 || sec.MarginBottom < 0 || sec.MarginLeft < 0 || sec.MarginRight < 0 || sec.Gutter < 0 {
+		return w.failWrite(fmt.Errorf("%w: negative page dimension or margin", ErrInvalidArgument))
 	}
 	w.tplSectPrDirty = true
 	hdr := w.curSec.Header
@@ -1352,18 +1631,147 @@ func (w *WordStreamWriter) SetPageSetup(sec WordSection) {
 	}
 	if norm.DifferentOddEven || norm.EvenHeader != nil || norm.EvenFooter != nil {
 		w.evenOdd = true
+		w.evenOddSet = true
 	}
 	if norm.GutterTop {
 		w.gutterTop = true
+		w.gutterTopSet = true
 	}
 	w.curSec = norm
+	for _, hf := range []*WordHeaderFooter{norm.Header, norm.Footer, norm.FirstHeader, norm.FirstFooter, norm.EvenHeader, norm.EvenFooter} {
+		if hf != nil {
+			w.collectBlocksRunes(hf.Blocks)
+		}
+	}
+	return nil
 }
 
-// SetHeader 设置当前活跃节富块页眉，kind支持""/"default"（常规页）、"first"（首页）与"even"（偶数页），缺省或未知值按"default"处理
-// 入参: kind 页眉类型标识, hf 页眉内容指针，nil或空块清空
-func (w *WordStreamWriter) SetHeader(kind string, hf *WordHeaderFooter) {
-	if w == nil || w.closed {
+// collectStringRunes 将字符串内非空字符登记到流式用字集合以支持内嵌字体子集化
+// 入参: s 待采样字符串
+func (w *WordStreamWriter) collectStringRunes(s string) {
+	if s == "" {
 		return
+	}
+	if w.usedRunes == nil {
+		w.usedRunes = make(map[rune]bool, 128)
+	}
+	for _, r := range s {
+		w.usedRunes[r] = true
+	}
+}
+
+// collectRunsRunes 递归采集Run切片及其内嵌SDT/形状/拼音/公式中的全部用字
+// 入参: runs Run切片
+func (w *WordStreamWriter) collectRunsRunes(runs []WordRun) {
+	for i := range runs {
+		r := &runs[i]
+		w.collectStringRunes(r.Text)
+		if r.SDT != nil {
+			w.collectRunsRunes(r.SDT.Runs)
+			w.collectBlocksRunes(r.SDT.Blocks)
+		}
+		if r.Ruby != nil {
+			w.collectRunsRunes(r.Ruby.Base)
+			w.collectRunsRunes(r.Ruby.RT)
+		}
+		if r.Math != nil {
+			w.collectStringRunes(r.Math.PlainText)
+		}
+		if r.Shape != nil {
+			w.collectBlocksRunes(r.Shape.Blocks)
+			for pi := range r.Shape.Paragraphs {
+				w.collectRunsRunes(r.Shape.Paragraphs[pi].Runs)
+			}
+			for _, ch := range r.Shape.Children {
+				if ch != nil {
+					w.collectBlocksRunes(ch.Blocks)
+					for pi := range ch.Paragraphs {
+						w.collectRunsRunes(ch.Paragraphs[pi].Runs)
+					}
+				}
+			}
+		}
+		if r.VML != nil {
+			for _, blks := range r.VML.textBoxes {
+				w.collectBlocksRunes(blks)
+			}
+		}
+	}
+}
+
+// collectBlocksRunes 递归采集块切片中段落、表格与内容控件的全部实际用字
+// 入参: blocks 块切片
+func (w *WordStreamWriter) collectBlocksRunes(blocks []WordBlock) {
+	for i := range blocks {
+		blk := &blocks[i]
+		if blk.Paragraph != nil {
+			w.collectStringRunes(blk.Paragraph.ListLabel)
+			if blk.Paragraph.MathPara != nil {
+				w.collectStringRunes(blk.Paragraph.MathPara.PlainText)
+			}
+			w.collectRunsRunes(blk.Paragraph.Runs)
+		}
+		if blk.Table != nil {
+			for ri := range blk.Table.Rows {
+				for ci := range blk.Table.Rows[ri].Cells {
+					w.collectBlocksRunes(blk.Table.Rows[ri].Cells[ci].Blocks)
+				}
+			}
+		}
+		if blk.SDT != nil {
+			w.collectBlocksRunes(blk.SDT.Blocks)
+			w.collectRunsRunes(blk.SDT.Runs)
+		}
+	}
+}
+
+// SetPageSize 设置当前活跃节的页面宽高尺寸（单位pt）
+// 入参: widthPt 页面宽度pt, heightPt 页面高度pt
+// 返回: error 关闭、非法参数或粘性错误
+func (w *WordStreamWriter) SetPageSize(widthPt, heightPt float64) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	if widthPt <= 0 || heightPt <= 0 {
+		return w.failWrite(fmt.Errorf("%w: page size must be positive", ErrInvalidArgument))
+	}
+	w.tplSectPrDirty = true
+	w.curSec.PageWidth = widthPt
+	w.curSec.PageHeight = heightPt
+	w.curSec.Landscape = widthPt > heightPt
+	return nil
+}
+
+// SetMargins 设置当前活跃节的四周边距（单位pt）
+// 入参: top 上边距pt, bottom 下边距pt, left 左边距pt, right 右边距pt
+// 返回: error 关闭、非法参数或粘性错误
+func (w *WordStreamWriter) SetMargins(top, bottom, left, right float64) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	if top < 0 || bottom < 0 || left < 0 || right < 0 {
+		return w.failWrite(fmt.Errorf("%w: margin must be non-negative", ErrInvalidArgument))
+	}
+	w.tplSectPrDirty = true
+	w.curSec.MarginTop = top
+	w.curSec.MarginBottom = bottom
+	w.curSec.MarginLeft = left
+	w.curSec.MarginRight = right
+	return nil
+}
+
+// SetHeader 设置当前活跃节富块页眉，kind支持""/"default"（常规页）、"first"（首页）与"even"（偶数页）
+// 入参: kind 页眉类型标识, hf 页眉内容指针，nil或空块清空
+// 返回: error 关闭、非法类型或粘性错误
+func (w *WordStreamWriter) SetHeader(kind string, hf *WordHeaderFooter) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	k := strings.ToLower(strings.TrimSpace(kind))
+	switch k {
+	case "", "default", "first", "even":
+	default:
+		return w.failWrite(fmt.Errorf("%w: invalid header kind %q", ErrInvalidArgument, kind))
 	}
 	w.tplSectPrDirty = true
 	var ptr *WordHeaderFooter
@@ -1371,7 +1779,7 @@ func (w *WordStreamWriter) SetHeader(kind string, hf *WordHeaderFooter) {
 		cp := WordHeaderFooter{Blocks: docxCloneBlocks(hf.Blocks)}
 		ptr = &cp
 	}
-	switch strings.ToLower(strings.TrimSpace(kind)) {
+	switch k {
 	case "first":
 		w.curSec.FirstHeader = ptr
 		if ptr != nil {
@@ -1382,17 +1790,29 @@ func (w *WordStreamWriter) SetHeader(kind string, hf *WordHeaderFooter) {
 		if ptr != nil {
 			w.curSec.DifferentOddEven = true
 			w.evenOdd = true
+			w.evenOddSet = true
 		}
 	default:
 		w.curSec.Header = ptr
 	}
+	if ptr != nil {
+		w.collectBlocksRunes(ptr.Blocks)
+	}
+	return nil
 }
 
-// SetFooter 设置当前活跃节富块页脚，kind支持""/"default"（常规页）、"first"（首页）与"even"（偶数页），缺省或未知值按"default"处理
+// SetFooter 设置当前活跃节富块页脚，kind支持""/"default"（常规页）、"first"（首页）与"even"（偶数页）
 // 入参: kind 页脚类型标识, hf 页脚内容指针，nil或空块清空
-func (w *WordStreamWriter) SetFooter(kind string, hf *WordHeaderFooter) {
-	if w == nil || w.closed {
-		return
+// 返回: error 关闭、非法类型或粘性错误
+func (w *WordStreamWriter) SetFooter(kind string, hf *WordHeaderFooter) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	k := strings.ToLower(strings.TrimSpace(kind))
+	switch k {
+	case "", "default", "first", "even":
+	default:
+		return w.failWrite(fmt.Errorf("%w: invalid footer kind %q", ErrInvalidArgument, kind))
 	}
 	w.tplSectPrDirty = true
 	var ptr *WordHeaderFooter
@@ -1400,7 +1820,7 @@ func (w *WordStreamWriter) SetFooter(kind string, hf *WordHeaderFooter) {
 		cp := WordHeaderFooter{Blocks: docxCloneBlocks(hf.Blocks)}
 		ptr = &cp
 	}
-	switch strings.ToLower(strings.TrimSpace(kind)) {
+	switch k {
 	case "first":
 		w.curSec.FirstFooter = ptr
 		if ptr != nil {
@@ -1411,106 +1831,134 @@ func (w *WordStreamWriter) SetFooter(kind string, hf *WordHeaderFooter) {
 		if ptr != nil {
 			w.curSec.DifferentOddEven = true
 			w.evenOdd = true
+			w.evenOddSet = true
 		}
 	default:
 		w.curSec.Footer = ptr
 	}
+	if ptr != nil {
+		w.collectBlocksRunes(ptr.Blocks)
+	}
+	return nil
 }
 
 // SetStyles 批量设置自定义Word样式定义以在关闭流时写出至word/styles.xml
 // 入参: styles 自定义样式定义切片
-func (w *WordStreamWriter) SetStyles(styles []WordStyleDef) {
-	if w == nil || w.closed {
-		return
+// 返回: error 关闭或粘性错误
+func (w *WordStreamWriter) SetStyles(styles []WordStyleDef) error {
+	if err := w.checkWritable(); err != nil {
+		return err
 	}
 	w.styles = append([]WordStyleDef(nil), styles...)
+	return nil
 }
 
 // AddStyle 注册或覆盖单个自定义Word样式定义
 // 入参: def 单个自定义样式定义
-func (w *WordStreamWriter) AddStyle(def WordStyleDef) {
-	if w == nil || w.closed || def.ID == "" {
-		return
+// 返回: error 关闭、空样式ID或粘性错误
+func (w *WordStreamWriter) AddStyle(def WordStyleDef) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(def.ID) == "" {
+		return w.failWrite(fmt.Errorf("%w: empty style id", ErrInvalidArgument))
 	}
 	for i := range w.styles {
 		if w.styles[i].ID == def.ID {
 			w.styles[i] = def
-			return
+			return nil
 		}
 	}
 	w.styles = append(w.styles, def)
+	return nil
 }
 
 // SetLists 批量注册多级自动编号列表定义以在word/numbering.xml中写出
 // 入参: lists 多级自动编号列表定义切片
-func (w *WordStreamWriter) SetLists(lists []WordListDef) {
-	if w == nil || w.closed || w.st == nil {
-		return
+// 返回: error 关闭或粘性错误
+func (w *WordStreamWriter) SetLists(lists []WordListDef) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	if w.st == nil {
+		return w.failWrite(os.ErrClosed)
 	}
 	w.st.registerWordLists(lists)
+	return nil
 }
 
 // AddList 注册单个多级自动编号列表定义以供后续段落通过ListID引用
 // 入参: def 单个多级自动编号列表定义
-func (w *WordStreamWriter) AddList(def WordListDef) {
-	if w == nil || w.closed || w.st == nil {
-		return
+// 返回: error 关闭或粘性错误
+func (w *WordStreamWriter) AddList(def WordListDef) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	if w.st == nil {
+		return w.failWrite(os.ErrClosed)
 	}
 	w.st.registerWordLists([]WordListDef{def})
+	return nil
 }
 
-// SetProtection 设置流式DOCX的文档编辑保护与写保护配置
-// 入参: prot 文档保护配置，nil表示清除保护
-func (w *WordStreamWriter) SetProtection(prot *WordProtection) {
-	if w == nil || w.closed {
-		return
+// SetProtection 设置流式DOCX的文档编辑保护与写保护配置（与WordDocument.SetProtection完全对称）
+// 入参: prot 文档保护配置
+// 返回: error 关闭、非法保护模式、口令哈希或粘性错误
+func (w *WordStreamWriter) SetProtection(prot WordProtection) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	norm, err := docxNormalizeWordProtection(prot)
+	if err != nil {
+		return w.failWrite(err)
 	}
 	w.tplSettingsDirty = true
-	if prot == nil {
-		w.protection = nil
-		return
-	}
-	cp := *prot
-	cp.Password = bytes.Clone(prot.Password)
-	cp.Hash.Hash = bytes.Clone(prot.Hash.Hash)
-	cp.Hash.Salt = bytes.Clone(prot.Hash.Salt)
-	cp.WriteHash.Hash = bytes.Clone(prot.WriteHash.Hash)
-	cp.WriteHash.Salt = bytes.Clone(prot.WriteHash.Salt)
-	w.protection = &cp
+	w.protectionSet = true
+	w.protection = norm
+	return nil
 }
 
 // SetTheme 设置流式DOCX的主题定义，关闭流时写出word/theme/theme1.xml并建立主题关系
 // 入参: t 文档主题指针，nil表示不写出主题部件
-func (w *WordStreamWriter) SetTheme(t *Theme) {
-	if w == nil || w.closed {
-		return
+// 返回: error 关闭或粘性错误
+func (w *WordStreamWriter) SetTheme(t *Theme) error {
+	if err := w.checkWritable(); err != nil {
+		return err
 	}
 	w.theme = docxCloneTheme(t)
+	return nil
 }
 
 // SetDocVar 设置单个DOCVARIABLE文档变量并在关闭流时写入word/settings.xml的<w:docVars>
 // 入参: name 变量名, val 变量值
-func (w *WordStreamWriter) SetDocVar(name, val string) {
-	if w == nil || w.closed || name == "" {
-		return
+// 返回: error 关闭、空变量名或粘性错误
+func (w *WordStreamWriter) SetDocVar(name, val string) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	if name == "" {
+		return w.failWrite(fmt.Errorf("%w: empty docVar name", ErrInvalidArgument))
 	}
 	w.tplSettingsDirty = true
 	if w.docVars == nil {
 		w.docVars = make(map[string]string)
 	}
 	w.docVars[name] = val
+	return nil
 }
 
 // SetDocVars 批量设置DOCVARIABLE文档变量映射表
 // 入参: vars 变量名至变量值映射
-func (w *WordStreamWriter) SetDocVars(vars map[string]string) {
-	if w == nil || w.closed {
-		return
+// 返回: error 关闭或粘性错误
+func (w *WordStreamWriter) SetDocVars(vars map[string]string) error {
+	if err := w.checkWritable(); err != nil {
+		return err
 	}
 	w.tplSettingsDirty = true
+	w.docVarsReplace = true
 	if len(vars) == 0 {
 		w.docVars = nil
-		return
+		return nil
 	}
 	w.docVars = make(map[string]string, len(vars))
 	for k, v := range vars {
@@ -1518,35 +1966,256 @@ func (w *WordStreamWriter) SetDocVars(vars map[string]string) {
 			w.docVars[k] = v
 		}
 	}
+	return nil
 }
 
 // SetEvenAndOddHeaders 显式设置word/settings.xml中的<w:evenAndOddHeaders/>奇偶页不同页眉页脚开关
 // 入参: enable 是否启用奇偶页不同页眉页脚
-func (w *WordStreamWriter) SetEvenAndOddHeaders(enable bool) {
-	if w == nil || w.closed {
-		return
+// 返回: error 关闭或粘性错误
+func (w *WordStreamWriter) SetEvenAndOddHeaders(enable bool) error {
+	if err := w.checkWritable(); err != nil {
+		return err
 	}
 	w.tplSettingsDirty = true
+	w.evenOddSet = true
 	w.evenOdd = enable
+	return nil
 }
 
 // SetTrackRevisions 显式设置word/settings.xml中的<w:trackRevisions/>修订追踪开关
 // 入参: enable 是否开启修订追踪
-func (w *WordStreamWriter) SetTrackRevisions(enable bool) {
-	if w == nil || w.closed {
-		return
+// 返回: error 关闭或粘性错误
+func (w *WordStreamWriter) SetTrackRevisions(enable bool) error {
+	if err := w.checkWritable(); err != nil {
+		return err
 	}
 	w.tplSettingsDirty = true
+	w.trackRevisionsSet = true
 	w.trackRevisions = enable
+	return nil
+}
+
+// SetDocDefaults 设置流式DOCX的文档级默认字符与段落属性<w:docDefaults>
+// 入参: defaults 文档默认属性指针，nil表示清空
+// 返回: error 关闭或粘性错误
+func (w *WordStreamWriter) SetDocDefaults(defaults *WordDocDefaults) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	if defaults == nil {
+		w.docDefaults = nil
+		return nil
+	}
+	cp := &WordDocDefaults{}
+	if defaults.Paragraph != nil {
+		cp.Paragraph = docxCloneParagraph(defaults.Paragraph)
+	}
+	if defaults.Run != nil {
+		r := docxCloneRun(*defaults.Run)
+		cp.Run = &r
+	}
+	w.docDefaults = cp
+	return nil
+}
+
+// SetLatentStyles 设置流式DOCX的<w:latentStyles>潜在样式配置
+// 入参: ls 潜在样式指针，nil表示清空
+// 返回: error 关闭或粘性错误
+func (w *WordStreamWriter) SetLatentStyles(ls *WordLatentStyles) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	if ls == nil {
+		w.latentStyles = nil
+		return nil
+	}
+	cp := *ls
+	cp.RawXML = bytes.Clone(ls.RawXML)
+	if len(ls.Exceptions) > 0 {
+		cp.Exceptions = make([]WordLatentStyleException, len(ls.Exceptions))
+		for i, ex := range ls.Exceptions {
+			ec := ex
+			ec.Locked = docxCloneBoolPtr(ex.Locked)
+			ec.SemiHidden = docxCloneBoolPtr(ex.SemiHidden)
+			ec.UnhideWhenUsed = docxCloneBoolPtr(ex.UnhideWhenUsed)
+			ec.QFormat = docxCloneBoolPtr(ex.QFormat)
+			if ex.UIPriority != nil {
+				v := *ex.UIPriority
+				ec.UIPriority = &v
+			}
+			cp.Exceptions[i] = ec
+		}
+	}
+	w.latentStyles = &cp
+	return nil
+}
+
+// SetPageBackground 设置流式DOCX的文档级页面背景填充（纯色、渐变或图片）
+// 入参: paint 背景填充画刷指针，nil表示清空
+// 返回: error 关闭或粘性错误
+func (w *WordStreamWriter) SetPageBackground(paint *ScenePaint) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	w.pageBackground = cloneScenePaintPtr(paint)
+	w.tplSettingsDirty = true
+	w.pageBackgroundSet = true
+	return nil
+}
+
+// SetFootnoteProperties 设置流式DOCX的文档级脚注编号与位置配置
+// 入参: props 脚注属性指针，nil表示清空
+// 返回: error 关闭或粘性错误
+func (w *WordStreamWriter) SetFootnoteProperties(props *WordNoteProperties) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	w.tplSettingsDirty = true
+	w.footnotePropsSet = true
+	if props == nil {
+		w.footnoteProps = nil
+		return nil
+	}
+	cp := *props
+	w.footnoteProps = &cp
+	return nil
+}
+
+// SetEndnoteProperties 设置流式DOCX的文档级尾注编号与位置配置
+// 入参: props 尾注属性指针，nil表示清空
+// 返回: error 关闭或粘性错误
+func (w *WordStreamWriter) SetEndnoteProperties(props *WordNoteProperties) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	w.tplSettingsDirty = true
+	w.endnotePropsSet = true
+	if props == nil {
+		w.endnoteProps = nil
+		return nil
+	}
+	cp := *props
+	w.endnoteProps = &cp
+	return nil
+}
+
+// AddEmbeddedFont 向流式DOCX注册需要内嵌的字体文件数据（关闭时自动ODTTF混淆写入word/fontTable.xml）
+// 入参: font 内嵌字体定义
+// 返回: error 关闭、空字体名/数据或粘性错误
+func (w *WordStreamWriter) AddEmbeddedFont(font WordEmbeddedFont) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(font.Family) == "" || len(font.Data) == 0 {
+		return w.failWrite(fmt.Errorf("%w: embedded font requires non-empty family and data", ErrInvalidArgument))
+	}
+	cp := font
+	cp.Data = bytes.Clone(font.Data)
+	w.embeddedFonts = append(w.embeddedFonts, cp)
+	return nil
+}
+
+// AddCustomXML 向流式DOCX注册自定义XML数据部件（关闭时写入customXml/部件与关系）
+// 入参: part 自定义XML部件定义
+// 返回: error 关闭、空数据或粘性错误
+func (w *WordStreamWriter) AddCustomXML(part CustomXMLPart) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	if len(part.Data) == 0 {
+		return w.failWrite(fmt.Errorf("%w: custom xml data is empty", ErrInvalidArgument))
+	}
+	cp := part
+	cp.Data = bytes.Clone(part.Data)
+	cp.PropsXML = bytes.Clone(part.PropsXML)
+	if len(part.SchemaURIs) > 0 {
+		cp.SchemaURIs = append([]string(nil), part.SchemaURIs...)
+	}
+	w.customXML = append(w.customXML, cp)
+	return nil
+}
+
+// SetMirrorMargins 设置流式DOCX的奇偶页镜像页边距开关<w:mirrorMargins/>
+// 入参: enable 是否启用镜像页边距
+// 返回: error 关闭或粘性错误
+func (w *WordStreamWriter) SetMirrorMargins(enable bool) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	w.tplSettingsDirty = true
+	w.mirrorMarginsSet = true
+	w.mirrorMargins = enable
+	return nil
+}
+
+// SetAutoHyphenation 设置流式DOCX的自动断字参数（断字区宽度pt、连续断字上限与是否跳过全大写词）
+// 入参: enable 是否开启自动断字, zonePt 断字区宽度pt, limit 连续断字行上限, noCaps 是否不对全大写词断字
+// 返回: error 关闭、负数参数或粘性错误
+func (w *WordStreamWriter) SetAutoHyphenation(enable bool, zonePt float64, limit int, noCaps bool) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	if zonePt < 0 || limit < 0 {
+		return w.failWrite(fmt.Errorf("%w: hyphenation zone and limit must be non-negative", ErrInvalidArgument))
+	}
+	w.tplSettingsDirty = true
+	w.autoHyphenationSet = true
+	w.autoHyphenation = enable
+	w.hyphenationZone = zonePt
+	w.consecutiveHyphenLimit = limit
+	w.doNotHyphenateCaps = noCaps
+	return nil
+}
+
+// SetCharacterSpacingControl 设置流式DOCX的东亚标点压缩模式（""/"doNotCompress"/"compressPunctuation"/"compressPunctuationAndJapaneseKana"）
+// 入参: mode 标点压缩模式字符串
+// 返回: error 关闭、非法模式或粘性错误
+func (w *WordStreamWriter) SetCharacterSpacingControl(mode string) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	m := strings.TrimSpace(mode)
+	switch m {
+	case "", "doNotCompress", "compressPunctuation", "compressPunctuationAndJapaneseKana":
+	default:
+		return w.failWrite(fmt.Errorf("%w: invalid characterSpacingControl %q", ErrInvalidArgument, mode))
+	}
+	w.tplSettingsDirty = true
+	w.charSpacingSet = true
+	w.characterSpacingControl = m
+	return nil
+}
+
+// SetDefaultTabStop 设置流式DOCX的默认制表位间距（单位pt，必须大于0）
+// 入参: pt 默认制表位宽度pt
+// 返回: error 关闭、非正数参数或粘性错误
+func (w *WordStreamWriter) SetDefaultTabStop(pt float64) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	if pt <= 0 {
+		return w.failWrite(fmt.Errorf("%w: defaultTabStop must be positive", ErrInvalidArgument))
+	}
+	w.tplSettingsDirty = true
+	w.defaultTabStopSet = true
+	w.defaultTabStop = pt
+	return nil
 }
 
 // SetWatermark 为当前节及后续所有节页眉背景层设置标准斜向半透明文字水印
 // 入参: text 水印文字, color 水印颜色, fontSize 水印字号pt
-func (w *WordStreamWriter) SetWatermark(text string, color gfxgo.Color, fontSize float64) {
-	if w == nil || w.closed || text == "" {
-		return
+// 返回: error 关闭、非法参数或粘性错误
+func (w *WordStreamWriter) SetWatermark(text string, color gfxgo.Color, fontSize float64) error {
+	if err := w.checkWritable(); err != nil {
+		return err
 	}
-	w.SetWatermarkWithOptions(WordWatermarkOptions{
+	if text == "" {
+		return w.failWrite(fmt.Errorf("%w: empty watermark text", ErrInvalidArgument))
+	}
+	if fontSize < 0 {
+		return w.failWrite(fmt.Errorf("%w: negative watermark fontSize", ErrInvalidArgument))
+	}
+	return w.SetWatermarkWithOptions(WordWatermarkOptions{
 		Text:       text,
 		Color:      color,
 		FontSize:   fontSize,
@@ -1556,20 +2225,25 @@ func (w *WordStreamWriter) SetWatermark(text string, color gfxgo.Color, fontSize
 
 // SetWatermarkWithOptions 为当前节及后续所有节页眉背景层设置文字（斜向或水平）或图片水印
 // 入参: opts 水印配置项
-func (w *WordStreamWriter) SetWatermarkWithOptions(opts WordWatermarkOptions) {
-	if w == nil || w.closed {
-		return
+// 返回: error 关闭、非法参数或粘性错误
+func (w *WordStreamWriter) SetWatermarkWithOptions(opts WordWatermarkOptions) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	if opts.FontSize < 0 || opts.Scale < 0 {
+		return w.failWrite(fmt.Errorf("%w: negative watermark fontSize or scale", ErrInvalidArgument))
 	}
 	w.tplSectPrDirty = true
 	if opts.Image == nil && opts.Text == "" {
 		w.watermarkOpts = nil
-		return
+		return nil
 	}
 	cp := opts
 	if opts.Image != nil {
 		cp.Image = docxCloneImage(opts.Image)
 	}
 	w.watermarkOpts = &cp
+	return nil
 }
 
 // applyWatermarkToSection 将已配置的水印挂载到指定节的页眉背景层（幂等去重，不重复叠加，模板模式下保留原默认页眉内容）
@@ -1601,6 +2275,10 @@ func (w *WordStreamWriter) applyWatermarkToSection(sec *WordSection) {
 						bookmarkTexts:   make(map[string]*strings.Builder),
 						styleNumMap:     make(map[string][2]int),
 					}
+					p.loadTheme()
+					p.loadSettings()
+					p.loadStyles()
+					p.loadNumbering()
 					if hf := p.loadHeaderFooter(ref.rid); hf != nil && len(hf.Blocks) > 0 {
 						sec.Header = hf
 					}
@@ -1779,16 +2457,123 @@ func (w *WordStreamWriter) AddEndnoteBlocks(blocks []WordBlock) int {
 	return nextID
 }
 
+// flushPendingPara 将单段write-behind缓冲中的上一段落连同可选sectPr一起刷入bodyBuf并即时刷写挂起部件
+// 入参: sectXML 可选内嵌至该段pPr的分节属性XML
+// 返回: error 写入错误
+func (w *WordStreamWriter) flushPendingPara(sectXML string) error {
+	if w.pendingPara == nil {
+		return nil
+	}
+	p := w.pendingPara
+	w.pendingPara = nil
+	w.scratch.Reset()
+	w.st.writeParagraph(&w.scratch, w.docPart(), p, sectXML, w.secAvailWidth())
+	if _, err := w.bodyBuf.Write(w.scratch.Bytes()); err != nil {
+		return w.failWrite(err)
+	}
+	w.scratch.Reset()
+	return w.flushPendingParts()
+}
+
+// WriteBlock 按WordBlock.Kind统一流式写出段落、表格或内容控件块
+// 入参: blk 待写出的正文块
+// 返回: error 写入或非法块参数错误
+func (w *WordStreamWriter) WriteBlock(blk WordBlock) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	switch blk.Kind {
+	case "paragraph":
+		if blk.Paragraph == nil {
+			return w.failWrite(ErrNilArgument)
+		}
+		return w.WriteParagraph(*blk.Paragraph)
+	case "table":
+		if blk.Table == nil {
+			return w.failWrite(ErrNilArgument)
+		}
+		return w.WriteTable(*blk.Table)
+	case "sdt":
+		if blk.SDT == nil {
+			return w.failWrite(ErrNilArgument)
+		}
+		return w.WriteSDT(*blk.SDT)
+	case "altChunk":
+		if blk.AltChunk == nil {
+			return w.failWrite(ErrNilArgument)
+		}
+		if err := w.flushPendingPara(""); err != nil {
+			return err
+		}
+		w.scratch.Reset()
+		w.st.writeAltChunkBlock(&w.scratch, w.docPart(), blk.AltChunk)
+		if _, err := w.bodyBuf.Write(w.scratch.Bytes()); err != nil {
+			return w.failWrite(err)
+		}
+		w.scratch.Reset()
+		return w.flushPendingParts()
+	default:
+		return w.failWrite(fmt.Errorf("%w: unsupported block kind %q", ErrInvalidArgument, blk.Kind))
+	}
+}
+
+// WriteHyperlink 流式写出带标准超链接样式的外部或书签链接段落
+// 入参: text 显示文本, uri 目标URL或#书签锚点
+// 返回: error 写入或非法参数错误
+func (w *WordStreamWriter) WriteHyperlink(text, uri string) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(uri) == "" {
+		return w.failWrite(fmt.Errorf("%w: empty hyperlink uri", ErrInvalidArgument))
+	}
+	if text == "" {
+		text = uri
+	}
+	return w.WriteParagraph(WordParagraph{
+		Runs: []WordRun{
+			{
+				Text:      text,
+				LinkURI:   uri,
+				Underline: true,
+				Color:     rgb8Color(0x05, 0x63, 0xC1),
+			},
+		},
+	})
+}
+
+// WriteField 流式写出包含指定Word域指令与显示文本的段落
+// 入参: instr 域指令字符串, display 初始缓存显示文本
+// 返回: error 写入或非法参数错误
+func (w *WordStreamWriter) WriteField(instr, display string) error {
+	if err := w.checkWritable(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(instr) == "" {
+		return w.failWrite(fmt.Errorf("%w: empty field instruction", ErrInvalidArgument))
+	}
+	return w.WriteParagraph(WordParagraph{
+		Runs: []WordRun{
+			{
+				Text:       display,
+				FieldInstr: strings.TrimSpace(instr),
+			},
+		},
+	})
+}
+
 // WriteSDT 流式序列化并写出单个块级<w:sdt>内容控件，内部媒体即时刷入ZIP流
 // 入参: sdt 内容控件定义
 // 返回: error 写入错误
 func (w *WordStreamWriter) WriteSDT(sdt WordSDT) error {
-	if w == nil || w.closed {
-		return os.ErrClosed
+	if err := w.checkWritable(); err != nil {
+		return err
 	}
-	if w.stickyErr != nil {
-		return w.stickyErr
+	if err := w.flushPendingPara(""); err != nil {
+		return err
 	}
+	w.collectBlocksRunes(sdt.Blocks)
+	w.collectRunsRunes(sdt.Runs)
 	w.st.activeAutoListKey = ""
 	w.st.activeAutoListNumID = 0
 	w.scratch.Reset()
@@ -1800,15 +2585,15 @@ func (w *WordStreamWriter) WriteSDT(sdt WordSDT) error {
 	return w.flushPendingParts()
 }
 
-// WriteTOC 流式写出带完整TOC域包裹的目录内容控件并开启打开时域更新（收录此前流式写入的标题条目）
+// WriteTOC 流式写出支持置顶与任意位置占位回填的TOC目录内容控件并开启打开时域更新（关闭流时自动回填全文档全部标题与页码）
 // 入参: title 目录标题文本, maxLevel 最大收录标题级别，非正数默认3
 // 返回: error 写入错误
 func (w *WordStreamWriter) WriteTOC(title string, maxLevel int) error {
-	if w == nil || w.closed {
-		return os.ErrClosed
+	if err := w.checkWritable(); err != nil {
+		return err
 	}
-	if w.stickyErr != nil {
-		return w.stickyErr
+	if err := w.flushPendingPara(""); err != nil {
+		return err
 	}
 	if maxLevel <= 0 {
 		maxLevel = 3
@@ -1817,26 +2602,21 @@ func (w *WordStreamWriter) WriteTOC(title string, maxLevel int) error {
 		maxLevel = 9
 	}
 	w.updateFieldsOnOpen = true
+	w.updateFieldsSet = true
 	w.tplSettingsDirty = true
-	var filtered []docxTOCHeadingEntry
-	for _, ent := range w.tocHeadings {
-		if ent.level >= 1 && ent.level <= maxLevel {
-			filtered = append(filtered, ent)
-		}
-	}
-	instr := `TOC \o "1-` + strconv.Itoa(maxLevel) + `" \h \z \u`
-	spec := docxParseTOCSwitches(instr, maxLevel)
-	tocBlocks := docxBuildTOCCacheBlocksWithSpec(filtered, title, spec, w.secAvailWidth())
-	return w.WriteSDT(WordSDT{
-		Tag:       "TOC",
-		Alias:     "Table of Contents",
-		Type:      "richText",
-		Blocks:    tocBlocks,
-		isTOC:     true,
-		tocTitle:  title,
-		tocMaxLvl: maxLevel,
-		tocInstr:  instr,
+	w.collectStringRunes(title)
+	marker := fmt.Sprintf("<!--OOXGO_TOC_PLACEHOLDER_%d-->", len(w.tocPlaceholders)+1)
+	w.tocPlaceholders = append(w.tocPlaceholders, docxStreamTOCPlaceholder{
+		marker:   marker,
+		title:    title,
+		maxLevel: maxLevel,
+		availW:   w.secAvailWidth(),
 	})
+	w.estY += 54.0
+	if _, err := w.bodyBuf.WriteString(marker); err != nil {
+		return w.failWrite(err)
+	}
+	return nil
 }
 
 // secAvailWidth 返回当前活跃节正文区可用宽度（单位pt）
@@ -1894,11 +2674,11 @@ func (w *WordStreamWriter) flushPendingParts() error {
 // 入参: p 段落定义
 // 返回: error 写入错误
 func (w *WordStreamWriter) WriteParagraph(p WordParagraph) error {
-	if w == nil || w.closed {
-		return os.ErrClosed
+	if err := w.checkWritable(); err != nil {
+		return err
 	}
-	if w.stickyErr != nil {
-		return w.stickyErr
+	if err := w.flushPendingPara(""); err != nil {
+		return err
 	}
 	if p.ListID <= 0 && p.ListLabel == "" {
 		w.st.activeAutoListKey = ""
@@ -1960,13 +2740,10 @@ func (w *WordStreamWriter) WriteParagraph(p WordParagraph) error {
 			w.estY = 0
 		}
 	}
-	w.scratch.Reset()
-	w.st.writeParagraph(&w.scratch, w.docPart(), &p, "", w.secAvailWidth())
-	if _, err := w.bodyBuf.Write(w.scratch.Bytes()); err != nil {
-		return w.failWrite(err)
-	}
-	w.scratch.Reset()
-	return w.flushPendingParts()
+	cp := docxCloneParagraph(&p)
+	w.collectBlocksRunes([]WordBlock{{Kind: "paragraph", Paragraph: cp}})
+	w.pendingPara = cp
+	return nil
 }
 
 // WriteHeading 流式写出1至6级标准大纲标题段落
@@ -2004,16 +2781,37 @@ func (w *WordStreamWriter) WriteHeading(level int, text string) error {
 	})
 }
 
-// WriteTable 流式序列化并写出单个表格，单元格内媒体即时刷入ZIP释放内存
+// WriteTable 流式序列化并写出单个表格，计入表格估算高度推进页码并将单元格内媒体即时刷入ZIP释放内存
 // 入参: tbl 表格定义
 // 返回: error 写入错误
 func (w *WordStreamWriter) WriteTable(tbl WordTable) error {
-	if w == nil || w.closed {
-		return os.ErrClosed
+	if err := w.checkWritable(); err != nil {
+		return err
 	}
-	if w.stickyErr != nil {
-		return w.stickyErr
+	if err := w.flushPendingPara(""); err != nil {
+		return err
 	}
+	pageH := math.Max(144.0, w.curSec.PageHeight-w.curSec.MarginTop-w.curSec.MarginBottom)
+	for _, row := range tbl.Rows {
+		rowH := math.Max(row.Height, 22.0)
+		for _, cell := range row.Cells {
+			cH := float64(max(len(cell.Blocks), 1)) * 18.0
+			if cH > rowH {
+				rowH = cH
+			}
+		}
+		if w.estY > 0 && w.estY+rowH > pageH {
+			w.estPage++
+			w.estY = rowH
+		} else {
+			w.estY += rowH
+		}
+		for w.estY > pageH {
+			w.estPage++
+			w.estY -= pageH
+		}
+	}
+	w.collectBlocksRunes([]WordBlock{{Kind: "table", Table: &tbl}})
 	w.st.activeAutoListKey = ""
 	w.st.activeAutoListNumID = 0
 	w.scratch.Reset()
@@ -2121,15 +2919,12 @@ func (w *WordStreamWriter) WritePageBreak() error {
 	})
 }
 
-// WriteSectionBreak 结束当前节并写出分节符后切换至下一节页面配置
+// WriteSectionBreak 结束当前节并写出分节符后切换至下一节页面配置（保留LinkToPrevious且优先把sectPr内嵌至上一段pPr，不强插多余空段）
 // 入参: next 下一节页面配置
 // 返回: error 写入错误
 func (w *WordStreamWriter) WriteSectionBreak(next WordSection) error {
-	if w == nil || w.closed {
-		return os.ErrClosed
-	}
-	if w.stickyErr != nil {
-		return w.stickyErr
+	if err := w.checkWritable(); err != nil {
+		return err
 	}
 	if w.curSec.DifferentOddEven || w.curSec.EvenHeader != nil || w.curSec.EvenFooter != nil {
 		w.evenOdd = true
@@ -2138,30 +2933,42 @@ func (w *WordStreamWriter) WriteSectionBreak(next WordSection) error {
 		w.gutterTop = true
 	}
 	w.applyWatermarkToSection(&w.curSec)
+	for _, hf := range []*WordHeaderFooter{w.curSec.Header, w.curSec.Footer, w.curSec.FirstHeader, w.curSec.FirstFooter, w.curSec.EvenHeader, w.curSec.EvenFooter} {
+		if hf != nil {
+			w.collectBlocksRunes(hf.Blocks)
+		}
+	}
 	var sectXML string
 	if w.srcPkg != nil && !w.tplSectPrDirty && len(w.tplTrailingSectPr) > 0 {
 		sectXML = string(w.tplTrailingSectPr)
 		w.tplTrailingSectPr = nil
 		w.tplSectPrDirty = true
 	} else {
-		sectXML = w.st.buildSectPrXML(w.docPart(), w.curSec, w.secAvailWidth())
+		sectXML = w.st.buildSectPrXMLWithPrev(w.docPart(), w.curSec, w.prevSec, w.secAvailWidth())
 		if w.srcPkg != nil && len(w.tplTrailingSectPr) > 0 {
 			sectXML = docxStreamPreserveSectHFRefs(sectXML, w.tplTrailingSectPr)
 			w.tplTrailingSectPr = nil
 		}
 	}
-	if _, err := w.bodyBuf.WriteString(`<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/><w:szCs w:val="2"/></w:rPr>`); err != nil {
-		return w.failWrite(err)
+	if w.pendingPara != nil {
+		if err := w.flushPendingPara(sectXML); err != nil {
+			return err
+		}
+	} else {
+		if _, err := w.bodyBuf.WriteString(`<w:p><w:pPr>`); err != nil {
+			return w.failWrite(err)
+		}
+		if _, err := w.bodyBuf.WriteString(sectXML); err != nil {
+			return w.failWrite(err)
+		}
+		if _, err := w.bodyBuf.WriteString(`</w:pPr></w:p>`); err != nil {
+			return w.failWrite(err)
+		}
+		if err := w.flushPendingParts(); err != nil {
+			return err
+		}
 	}
-	if _, err := w.bodyBuf.WriteString(sectXML); err != nil {
-		return w.failWrite(err)
-	}
-	if _, err := w.bodyBuf.WriteString(`</w:pPr></w:p>`); err != nil {
-		return w.failWrite(err)
-	}
-	if err := w.flushPendingParts(); err != nil {
-		return err
-	}
+	w.prevSec = docxCloneSection(&w.curSec)
 	norm := docxNormalizeSection(next)
 	if norm.DifferentOddEven || norm.EvenHeader != nil || norm.EvenFooter != nil {
 		w.evenOdd = true
@@ -2257,6 +3064,9 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return abortClose(err)
 	}
+	if err := w.flushPendingPara(""); err != nil {
+		return abortClose(err)
+	}
 	if w.curSec.DifferentOddEven || w.curSec.EvenHeader != nil || w.curSec.EvenFooter != nil {
 		w.evenOdd = true
 	}
@@ -2273,7 +3083,7 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 	if w.srcPkg != nil && !w.tplSectPrDirty && len(w.tplTrailingSectPr) > 0 {
 		sectXML = string(w.tplTrailingSectPr)
 	} else {
-		sectXML = w.st.buildSectPrXML(docPart, w.curSec, w.secAvailWidth())
+		sectXML = w.st.buildSectPrXMLWithPrev(docPart, w.curSec, w.prevSec, w.secAvailWidth())
 		if w.srcPkg != nil && len(w.tplTrailingSectPr) > 0 {
 			sectXML = docxStreamPreserveSectHFRefs(sectXML, w.tplTrailingSectPr)
 		}
@@ -2288,14 +3098,96 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 		return abortClose(err)
 	}
 	replacedDocRelTypes := make(map[string]bool)
+	var bgXMLBytes []byte
+	if w.pageBackground != nil {
+		var bgBuf bytes.Buffer
+		w.st.writePageBackground(&bgBuf, docPart, w.pageBackground)
+		bgXMLBytes = bgBuf.Bytes()
+	}
+	tocReplaceMap := make(map[string][]byte, len(w.tocPlaceholders))
+	for _, ph := range w.tocPlaceholders {
+		var filtered []docxTOCHeadingEntry
+		for _, ent := range w.tocHeadings {
+			if ent.level >= 1 && ent.level <= ph.maxLevel {
+				filtered = append(filtered, ent)
+			}
+		}
+		instr := `TOC \o "1-` + strconv.Itoa(ph.maxLevel) + `" \h \z \u`
+		spec := docxParseTOCSwitches(instr, ph.maxLevel)
+		tocBlocks := docxBuildTOCCacheBlocksWithStyles(filtered, ph.title, spec, ph.availW, w.styles)
+		w.collectBlocksRunes(tocBlocks)
+		sdt := WordSDT{
+			Tag:       "TOC",
+			Alias:     "Table of Contents",
+			Type:      "richText",
+			Blocks:    tocBlocks,
+			isTOC:     true,
+			tocTitle:  ph.title,
+			tocMaxLvl: ph.maxLevel,
+			tocInstr:  instr,
+		}
+		var sb bytes.Buffer
+		w.st.writeBlockSDT(&sb, docPart, &sdt, "", ph.availW)
+		tocReplaceMap[ph.marker] = sb.Bytes()
+	}
+	mergedRelParts := make([]string, 0, 6)
 	if w.theme != nil {
 		w.st.writeThemePart(docPart, w.theme)
 		replacedDocRelTypes[relTypeTheme] = true
 	}
+	if len(w.embeddedFonts) > 0 {
+		var usedRunes map[rune]bool
+		needSubset := false
+		for _, ef := range w.embeddedFonts {
+			if ef.Subset {
+				needSubset = true
+				break
+			}
+		}
+		if needSubset {
+			for _, hf := range []*WordHeaderFooter{w.curSec.Header, w.curSec.Footer, w.curSec.FirstHeader, w.curSec.FirstFooter, w.curSec.EvenHeader, w.curSec.EvenFooter} {
+				if hf != nil {
+					w.collectBlocksRunes(hf.Blocks)
+				}
+			}
+			for _, fn := range w.footnotes {
+				w.collectBlocksRunes(fn.Blocks)
+			}
+			for _, en := range w.endnotes {
+				w.collectBlocksRunes(en.Blocks)
+			}
+			for _, cm := range w.comments {
+				w.collectBlocksRunes(cm.Blocks)
+			}
+			for _, hd := range w.tocHeadings {
+				w.collectStringRunes(hd.title)
+			}
+			if w.watermarkOpts != nil {
+				w.collectStringRunes(w.watermarkOpts.Text)
+			}
+			usedRunes = w.usedRunes
+		}
+		w.st.writeFontTablePart(docPart, w.embeddedFonts, usedRunes)
+		if w.srcPkg != nil && w.srcPkg.hasPart("word/fontTable.xml") {
+			if origFT, rerr := w.srcPkg.readPart("word/fontTable.xml"); rerr == nil && len(origFT) > 0 {
+				if idx, ok := w.st.ow.partIndex["word/fonttable.xml"]; ok && idx >= 0 && idx < len(w.st.ow.parts) {
+					w.st.ow.parts[idx].data = docxStreamMergeFontTableXML(origFT, w.st.ow.parts[idx].data)
+				}
+			}
+			mergedRelParts = append(mergedRelParts, "word/fontTable.xml")
+		}
+		replacedDocRelTypes[docxRelTypeFontTable] = true
+	}
+	if len(w.customXML) > 0 {
+		w.st.writeCustomXMLParts(docPart, w.customXML)
+		if w.srcPkg == nil {
+			replacedDocRelTypes[relTypeCustomXML] = true
+		}
+	}
 	if w.srcPkg == nil {
-		w.st.ow.addPart("word/styles.xml", docxCTStyles, docxBuildStylesXMLWithCustom(w.styles, nil, nil))
+		w.st.ow.addPart("word/styles.xml", docxCTStyles, docxBuildStylesXMLWithCustom(w.styles, w.docDefaults, w.latentStyles))
 		w.st.addInternalRel(docPart, docxRelTypeStyles, "styles.xml")
-	} else if len(w.styles) > 0 || !w.srcPkg.hasPart("word/styles.xml") {
+	} else if len(w.styles) > 0 || w.docDefaults != nil || w.latentStyles != nil || !w.srcPkg.hasPart("word/styles.xml") {
 		var stylesBytes []byte
 		if origStyles, rerr := w.srcPkg.readPart("word/styles.xml"); rerr == nil && len(origStyles) > 0 {
 			mergeIDs := make(map[string]bool, len(w.styles))
@@ -2304,28 +3196,135 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 					mergeIDs[st.ID] = true
 				}
 			}
-			stylesBytes = docxMergeStylesXML(origStyles, w.styles, mergeIDs, nil, false, nil, false)
+			stylesBytes = docxMergeStylesXML(origStyles, w.styles, mergeIDs, w.docDefaults, w.docDefaults != nil, w.latentStyles, w.latentStyles != nil)
 		} else {
-			stylesBytes = docxBuildStylesXMLWithCustom(w.styles, nil, nil)
+			stylesBytes = docxBuildStylesXMLWithCustom(w.styles, w.docDefaults, w.latentStyles)
 		}
 		w.st.ow.addPart("word/styles.xml", docxCTStyles, stylesBytes)
 		w.st.addInternalRel(docPart, docxRelTypeStyles, "styles.xml")
 		replacedDocRelTypes[docxRelTypeStyles] = true
 	}
+	defTab := w.defaultTabStop
+	if defTab <= 0 {
+		defTab = docxDefaultTabStop
+	}
+	var dispBG *bool
+	if w.pageBackground != nil {
+		t := true
+		dispBG = &t
+	}
 	settingsDoc := &WordDocument{
-		Protection:         w.protection,
-		DefaultTabStop:     docxDefaultTabStop,
-		DocVars:            w.docVars,
-		TrackRevisions:     w.trackRevisions,
-		UpdateFieldsOnOpen: w.updateFieldsOnOpen,
+		Protection:              w.protection,
+		DefaultTabStop:          defTab,
+		MirrorMargins:           w.mirrorMargins,
+		PageBackground:          w.pageBackground,
+		DisplayBackgroundShape:  dispBG,
+		FootnoteProperties:      w.footnoteProps,
+		EndnoteProperties:       w.endnoteProps,
+		AutoHyphenation:         w.autoHyphenation,
+		HyphenationZone:         w.hyphenationZone,
+		ConsecutiveHyphenLimit:  w.consecutiveHyphenLimit,
+		DoNotHyphenateCaps:      w.doNotHyphenateCaps,
+		CharacterSpacingControl: w.characterSpacingControl,
+		DocVars:                 w.docVars,
+		TrackRevisions:          w.trackRevisions,
+		UpdateFieldsOnOpen:      w.updateFieldsOnOpen,
+		EmbeddedFonts:           w.embeddedFonts,
 	}
 	if w.srcPkg == nil {
 		w.st.ow.addPart("word/settings.xml", docxCTSettings, docxBuildSettingsXMLDoc(settingsDoc, w.evenOdd, w.gutterTop))
 		w.st.addInternalRel(docPart, docxRelTypeSettings, "settings.xml")
-	} else if w.tplSettingsDirty || w.evenOdd || w.gutterTop || !w.srcPkg.hasPart("word/settings.xml") {
+	} else if w.tplSettingsDirty || w.evenOdd || w.gutterTop || len(w.embeddedFonts) > 0 || !w.srcPkg.hasPart("word/settings.xml") {
 		var settingsBytes []byte
 		if origSettings, rerr := w.srcPkg.readPart("word/settings.xml"); rerr == nil && len(origSettings) > 0 {
-			settingsBytes = docxMergeSettingsXML(origSettings, settingsDoc, w.evenOdd, w.gutterTop)
+			tplP := &docxParser{
+				pkg:            w.srcPkg,
+				mainPart:       docPart,
+				docVars:        make(map[string]string),
+				defaultTabStop: docxDefaultTabStop,
+			}
+			tplP.loadSettings()
+			mergedDoc := &WordDocument{
+				Protection:              tplP.protection,
+				DefaultTabStop:          tplP.defaultTabStop,
+				MirrorMargins:           tplP.mirrorMargins,
+				DisplayBackgroundShape:  docxCloneBoolPtr(tplP.displayBgShape),
+				FootnoteProperties:      tplP.footnoteProps,
+				EndnoteProperties:       tplP.endnoteProps,
+				AutoHyphenation:         tplP.autoHyphenation,
+				HyphenationZone:         tplP.hyphenationZone,
+				ConsecutiveHyphenLimit:  tplP.consecutiveHyphenLimit,
+				DoNotHyphenateCaps:      tplP.doNotHyphenateCaps,
+				CharacterSpacingControl: tplP.characterSpacingControl,
+				NoLineBreaksBefore:      tplP.noLineBreaksBefore,
+				NoLineBreaksAfter:       tplP.noLineBreaksAfter,
+				ThemeFontLang:           tplP.themeFontLangVal,
+				ThemeFontLangEastAsia:   tplP.themeFontLangEA,
+				ThemeFontLangBidi:       tplP.themeFontLangBidi,
+				DocVars:                 tplP.docVars,
+				MailMerge:               tplP.mailMerge,
+				MathProperties:          tplP.mathProps,
+				TrackRevisions:          tplP.trackRevisions,
+				UpdateFieldsOnOpen:      tplP.updateFields,
+				EmbeddedFonts:           w.embeddedFonts,
+			}
+			effEvenOdd := tplP.evenOddHeaders
+			effGutterTop := tplP.gutterAtTop
+			if w.protectionSet {
+				mergedDoc.Protection = w.protection
+			}
+			if w.defaultTabStopSet {
+				mergedDoc.DefaultTabStop = defTab
+			}
+			if w.mirrorMarginsSet {
+				mergedDoc.MirrorMargins = w.mirrorMargins
+			}
+			if w.pageBackgroundSet {
+				mergedDoc.PageBackground = w.pageBackground
+				mergedDoc.DisplayBackgroundShape = dispBG
+			}
+			if w.footnotePropsSet {
+				mergedDoc.FootnoteProperties = w.footnoteProps
+			}
+			if w.endnotePropsSet {
+				mergedDoc.EndnoteProperties = w.endnoteProps
+			}
+			if w.autoHyphenationSet {
+				mergedDoc.AutoHyphenation = w.autoHyphenation
+				mergedDoc.HyphenationZone = w.hyphenationZone
+				mergedDoc.ConsecutiveHyphenLimit = w.consecutiveHyphenLimit
+				mergedDoc.DoNotHyphenateCaps = w.doNotHyphenateCaps
+			}
+			if w.charSpacingSet {
+				mergedDoc.CharacterSpacingControl = w.characterSpacingControl
+			}
+			if w.trackRevisionsSet {
+				mergedDoc.TrackRevisions = w.trackRevisions
+			}
+			if w.updateFieldsSet {
+				mergedDoc.UpdateFieldsOnOpen = w.updateFieldsOnOpen
+			}
+			if w.evenOddSet {
+				effEvenOdd = w.evenOdd
+			} else if w.evenOdd {
+				effEvenOdd = true
+			}
+			if w.gutterTopSet {
+				effGutterTop = w.gutterTop
+			} else if w.gutterTop {
+				effGutterTop = true
+			}
+			if w.docVarsReplace {
+				mergedDoc.DocVars = w.docVars
+			} else if len(w.docVars) > 0 {
+				if mergedDoc.DocVars == nil {
+					mergedDoc.DocVars = make(map[string]string, len(w.docVars))
+				}
+				for k, v := range w.docVars {
+					mergedDoc.DocVars[k] = v
+				}
+			}
+			settingsBytes = docxMergeSettingsXML(origSettings, mergedDoc, effEvenOdd, effGutterTop)
 		} else {
 			settingsBytes = docxBuildSettingsXMLDoc(settingsDoc, w.evenOdd, w.gutterTop)
 		}
@@ -2333,7 +3332,6 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 		w.st.addInternalRel(docPart, docxRelTypeSettings, "settings.xml")
 		replacedDocRelTypes[docxRelTypeSettings] = true
 	}
-	mergedRelParts := make([]string, 0, 4)
 	if len(w.footnotes) > 0 {
 		w.st.writeNotesPart(docPart, true, w.footnotes, nil, nil, nil, w.secAvailWidth())
 		if w.srcPkg != nil && w.srcPkg.hasPart("word/footnotes.xml") {
@@ -2486,18 +3484,84 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 	if err != nil {
 		return abortClose(err)
 	}
+	needPatch := len(bgXMLBytes) > 0 || len(tocReplaceMap) > 0
+	bgInserted := len(bgXMLBytes) == 0
 	buf := make([]byte, docxStreamBufSize)
+	var carry []byte
+	maxTokLen := len("<w:body>")
+	for mk := range tocReplaceMap {
+		if len(mk) > maxTokLen {
+			maxTokLen = len(mk)
+		}
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return abortClose(err)
 		}
 		nr, rerr := bodySrc.Read(buf)
 		if nr > 0 {
-			if _, werr := pw.Write(buf[:nr]); werr != nil {
-				return abortClose(werr)
+			if !needPatch {
+				if _, werr := pw.Write(buf[:nr]); werr != nil {
+					return abortClose(werr)
+				}
+			} else {
+				chunk := append(carry, buf[:nr]...)
+				if !bgInserted {
+					if bi := bytes.Index(chunk, []byte("<w:body>")); bi >= 0 {
+						var patched bytes.Buffer
+						patched.Grow(len(chunk) + len(bgXMLBytes))
+						patched.Write(chunk[:bi])
+						patched.Write(bgXMLBytes)
+						patched.Write(chunk[bi:])
+						chunk = patched.Bytes()
+						bgInserted = true
+					}
+				}
+				for mk, rep := range tocReplaceMap {
+					if bytes.Contains(chunk, []byte(mk)) {
+						chunk = bytes.ReplaceAll(chunk, []byte(mk), rep)
+					}
+				}
+				if rerr == io.EOF {
+					if _, werr := pw.Write(chunk); werr != nil {
+						return abortClose(werr)
+					}
+					carry = nil
+				} else {
+					keep := maxTokLen - 1
+					if keep > len(chunk) {
+						keep = len(chunk)
+					}
+					emitLen := len(chunk) - keep
+					if emitLen > 0 {
+						if _, werr := pw.Write(chunk[:emitLen]); werr != nil {
+							return abortClose(werr)
+						}
+					}
+					carry = append(carry[:0], chunk[emitLen:]...)
+				}
 			}
 		}
 		if rerr == io.EOF {
+			if len(carry) > 0 {
+				if !bgInserted {
+					if bi := bytes.Index(carry, []byte("<w:body>")); bi >= 0 {
+						var patched bytes.Buffer
+						patched.Write(carry[:bi])
+						patched.Write(bgXMLBytes)
+						patched.Write(carry[bi:])
+						carry = patched.Bytes()
+					}
+				}
+				for mk, rep := range tocReplaceMap {
+					if bytes.Contains(carry, []byte(mk)) {
+						carry = bytes.ReplaceAll(carry, []byte(mk), rep)
+					}
+				}
+				if _, werr := pw.Write(carry); werr != nil {
+					return abortClose(werr)
+				}
+			}
 			break
 		}
 		if rerr != nil {
@@ -2556,19 +3620,26 @@ func (r *Reader) OpenWordBlocks() (*WordBlockReader, error) {
 		styleNumMap:     make(map[string][2]int),
 	}
 	parser.loadTheme()
+	parser.loadExtendedDocProps()
 	parser.loadSettings()
 	parser.loadStyles()
 	parser.loadNumbering()
+	prescanSecs, prescanBMs := docxStreamPrescanSections(r.pkg, parser, mainPart)
 	rc, err := r.pkg.openPart(mainPart)
 	if err != nil {
 		return nil, fmt.Errorf("open word main part %q: %w", mainPart, err)
 	}
 	sc := newXMLStreamScanner(rc)
 	br := &WordBlockReader{
-		rc:       rc,
-		sc:       sc,
-		parser:   parser,
-		mainPart: mainPart,
+		rc:               rc,
+		sc:               sc,
+		parser:           parser,
+		mainPart:         mainPart,
+		sections:         prescanSecs,
+		prescanBookmarks: prescanBMs,
+	}
+	if len(prescanSecs) > 0 {
+		br.curSec = prescanSecs[0]
 	}
 	for sc.next() {
 		if sc.event() == xmlStart && sc.isLocal("body") {
@@ -2590,11 +3661,33 @@ func (r *Reader) OpenWordBlocks() (*WordBlockReader, error) {
 // Next 流式推进至下一个正文段落、表格或内容控件块，并同步追踪分节属性变更与跨段批注事件
 // 返回: bool 是否成功读取到下一个正文块
 func (r *WordBlockReader) Next() bool {
+	return r.NextContext(context.Background())
+}
+
+// NextContext 携带Context流式推进至下一个正文段落、表格或内容控件块，并支持取消中断
+// 入参: ctx 取消Context，nil采用Background
+// 返回: bool 是否成功读取到下一个正文块
+func (r *WordBlockReader) NextContext(ctx context.Context) bool {
 	if r == nil || r.closed || r.done || r.err != nil {
 		return false
 	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			r.err = err
+			r.done = true
+			return false
+		}
+	}
 	r.secChanged = r.pendingSecChanged
 	r.pendingSecChanged = false
+	if r.advanceSecOnNext {
+		r.advanceSecOnNext = false
+		if r.secIdx+1 < len(r.sections) {
+			r.secIdx++
+			r.curSec = r.sections[r.secIdx]
+			r.secChanged = true
+		}
+	}
 	if len(r.pending) > 0 {
 		r.cur = r.pending[0]
 		r.pending = r.pending[1:]
@@ -2602,6 +3695,13 @@ func (r *WordBlockReader) Next() bool {
 		return true
 	}
 	for r.depth > 0 && r.sc.next() {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				r.err = err
+				r.done = true
+				return false
+			}
+		}
 		ev := r.sc.event()
 		switch ev {
 		case xmlStart, xmlSelfClose:
@@ -2627,16 +3727,31 @@ func (r *WordBlockReader) Next() bool {
 					}
 				}
 				if sectBreak != nil {
-					r.curSec = r.parser.buildSection(*sectBreak, nil, r.curSec)
-					r.secChanged = true
+					if r.secIdx < len(r.sections) {
+						r.curSec = r.sections[r.secIdx]
+						r.advanceSecOnNext = true
+					} else {
+						r.curSec = r.parser.buildSection(*sectBreak, nil, r.curSec)
+						r.secChanged = true
+					}
 				}
 				if para == nil {
 					if sectBreak != nil {
+						if r.advanceSecOnNext && r.secIdx+1 < len(r.sections) {
+							r.secIdx++
+							r.curSec = r.sections[r.secIdx]
+							r.advanceSecOnNext = false
+						}
 						r.pendingSecChanged = true
 					}
 					continue
 				}
 				if sectBreak != nil && len(para.Runs) == 0 && para.ListLabel == "" && para.MathPara == nil && para.LineRule == "exact" && para.LineSpacing <= 1.5 {
+					if r.advanceSecOnNext && r.secIdx+1 < len(r.sections) {
+						r.secIdx++
+						r.curSec = r.sections[r.secIdx]
+						r.advanceSecOnNext = false
+					}
 					r.pendingSecChanged = true
 					continue
 				}
@@ -2687,13 +3802,7 @@ func (r *WordBlockReader) Next() bool {
 					}
 				}
 				continue
-			case "sectPr":
-				if ev == xmlSelfClose {
-					spec := r.parser.parseSectPr(newXMLScanner([]byte("<w:sectPr/>")))
-					r.curSec = r.parser.buildSection(spec, nil, r.curSec)
-					r.secChanged = true
-					continue
-				}
+			case "altChunk":
 				raw, err := r.sc.captureElementXML()
 				if err != nil {
 					r.err = err
@@ -2701,11 +3810,37 @@ func (r *WordBlockReader) Next() bool {
 				}
 				subSc := newXMLScanner(raw)
 				for subSc.next() {
-					if subSc.kind == xmlStart && subSc.isLocal("sectPr") {
-						spec := r.parser.parseSectPr(subSc)
-						r.curSec = r.parser.buildSection(spec, nil, r.curSec)
-						r.secChanged = true
+					if (subSc.kind == xmlStart || subSc.kind == xmlSelfClose) && subSc.isLocal("altChunk") {
+						if ac := r.parser.parseAltChunkElement(subSc, r.mainPart); ac != nil {
+							r.cur = WordBlock{Kind: "altChunk", AltChunk: ac}
+							r.hasCur = true
+							return true
+						}
 						break
+					}
+				}
+				continue
+			case "sectPr":
+				if ev == xmlSelfClose {
+					if r.curSec == nil && len(r.sections) == 0 {
+						spec := r.parser.parseSectPr(newXMLScanner([]byte("<w:sectPr/>")))
+						r.curSec = r.parser.buildSection(spec, nil, r.curSec)
+					}
+					continue
+				}
+				raw, err := r.sc.captureElementXML()
+				if err != nil {
+					r.err = err
+					return false
+				}
+				if r.curSec == nil && len(r.sections) == 0 {
+					subSc := newXMLScanner(raw)
+					for subSc.next() {
+						if subSc.kind == xmlStart && subSc.isLocal("sectPr") {
+							spec := r.parser.parseSectPr(subSc)
+							r.curSec = r.parser.buildSection(spec, nil, r.curSec)
+							break
+						}
 					}
 				}
 				continue
@@ -2751,12 +3886,39 @@ func (r *WordBlockReader) Next() bool {
 					}
 				}
 				continue
-			case "sdtContent", "smartTag", "customXml", "ins", "moveTo":
+			case "sdtContent", "smartTag", "customXml":
 				if ev == xmlStart {
 					r.depth++
 				}
 				continue
-			case "del", "moveFrom", "sdtPr", "sdtEndPr":
+			case "ins", "del", "moveTo", "moveFrom":
+				if ev == xmlStart {
+					revType := local
+					raw, err := r.sc.captureElementXML()
+					if err != nil {
+						r.err = err
+						return false
+					}
+					subSc := newXMLScanner(raw)
+					for subSc.next() {
+						if subSc.kind == xmlStart && subSc.isLocal(revType) {
+							rev := docxParseRevisionAttr(subSc, revType)
+							blks := r.parser.parseContainerBlocks(subSc, r.mainPart, nil)
+							docxApplyBlockRevision(blks, rev)
+							if len(blks) > 0 {
+								r.cur = blks[0]
+								if len(blks) > 1 {
+									r.pending = append(r.pending, blks[1:]...)
+								}
+								r.hasCur = true
+								return true
+							}
+							break
+						}
+					}
+				}
+				continue
+			case "sdtPr", "sdtEndPr":
 				if ev == xmlStart {
 					if err := r.sc.skipElement(); err != nil {
 						r.err = err
@@ -2867,6 +4029,174 @@ func (r *WordBlockReader) ActiveCommentIDs() []int {
 		return nil
 	}
 	return append([]int(nil), r.parser.activeComments...)
+}
+
+// ActiveBookmarks 返回流式扫描当前位置仍处于开启状态的跨段落书签名有序去重切片副本
+// 返回: []string 活跃书签名切片
+func (r *WordBlockReader) ActiveBookmarks() []string {
+	if r == nil || r.parser == nil || len(r.parser.activeBookmarks) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(r.parser.activeBookmarks))
+	out := make([]string, 0, len(r.parser.activeBookmarks))
+	for _, nm := range r.parser.activeBookmarks {
+		if nm != "" && !seen[nm] {
+			seen[nm] = true
+			out = append(out, nm)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Styles 懒加载并返回文档样式定义切片只读副本
+// 返回: []WordStyleDef 样式定义切片
+func (r *WordBlockReader) Styles() []WordStyleDef {
+	if r == nil || r.parser == nil {
+		return nil
+	}
+	if !r.stylesLoaded {
+		r.stylesCache = r.parser.exportStyleDefs()
+		r.stylesLoaded = true
+	}
+	return append([]WordStyleDef(nil), r.stylesCache...)
+}
+
+// Lists 懒加载并返回文档编号列表定义切片只读副本
+// 返回: []WordListDef 编号列表定义切片
+func (r *WordBlockReader) Lists() []WordListDef {
+	if r == nil || r.parser == nil {
+		return nil
+	}
+	if !r.listsLoaded {
+		r.listsCache = r.parser.exportListDefs()
+		r.listsLoaded = true
+	}
+	return append([]WordListDef(nil), r.listsCache...)
+}
+
+// Theme 懒加载并返回文档主题定义只读副本
+// 返回: *Theme 主题指针
+func (r *WordBlockReader) Theme() *Theme {
+	if r == nil || r.parser == nil {
+		return nil
+	}
+	if !r.themeLoaded {
+		if len(r.parser.themeRawXML) > 0 {
+			if parsed, err := ParseThemeXML(r.parser.themeRawXML); err == nil {
+				r.themeCache = parsed
+			} else {
+				r.themeCache = publicThemeFromData(r.parser.theme)
+			}
+		} else if r.parser.theme != nil {
+			r.themeCache = publicThemeFromData(r.parser.theme)
+		}
+		r.themeLoaded = true
+	}
+	return docxCloneTheme(r.themeCache)
+}
+
+// Properties 返回文档核心、扩展与自定义元数据属性只读副本
+// 返回: DocProperties 文档属性
+func (r *WordBlockReader) Properties() DocProperties {
+	if r == nil || r.parser == nil {
+		return DocProperties{}
+	}
+	return docxCloneDocProperties(r.parser.props)
+}
+
+// DocVars 返回文档DOCVARIABLE变量映射表只读副本
+// 返回: map[string]string 文档变量映射表
+func (r *WordBlockReader) DocVars() map[string]string {
+	if r == nil || r.parser == nil || len(r.parser.docVars) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(r.parser.docVars))
+	for k, v := range r.parser.docVars {
+		out[k] = v
+	}
+	return out
+}
+
+// Protection 返回文档保护与写保护配置只读副本
+// 返回: *WordProtection 保护配置指针
+func (r *WordBlockReader) Protection() *WordProtection {
+	if r == nil || r.parser == nil || r.parser.protection == nil {
+		return nil
+	}
+	cp := *r.parser.protection
+	cp.Password = bytes.Clone(r.parser.protection.Password)
+	cp.WritePassword = bytes.Clone(r.parser.protection.WritePassword)
+	return &cp
+}
+
+// Comments 懒加载并返回文档全部批注条目只读副本
+// 返回: []WordComment 批注切片
+func (r *WordBlockReader) Comments() []WordComment {
+	if r == nil || r.parser == nil {
+		return nil
+	}
+	if !r.commentsLoaded {
+		r.commentsCache = r.parser.loadComments()
+		r.commentsLoaded = true
+	}
+	return append([]WordComment(nil), r.commentsCache...)
+}
+
+// Footnotes 懒加载并返回文档全部脚注条目只读副本
+// 返回: []WordNote 脚注切片
+func (r *WordBlockReader) Footnotes() []WordNote {
+	if r == nil || r.parser == nil {
+		return nil
+	}
+	if !r.footnotesLoaded {
+		r.footnotesCache = r.parser.loadFootnotes()
+		r.footnotesLoaded = true
+	}
+	return append([]WordNote(nil), r.footnotesCache...)
+}
+
+// Endnotes 懒加载并返回文档全部尾注条目只读副本
+// 返回: []WordNote 尾注切片
+func (r *WordBlockReader) Endnotes() []WordNote {
+	if r == nil || r.parser == nil {
+		return nil
+	}
+	if !r.endnotesLoaded {
+		r.endnotesCache = r.parser.loadEndnotes()
+		r.endnotesLoaded = true
+	}
+	return append([]WordNote(nil), r.endnotesCache...)
+}
+
+// Bookmarks 返回文档书签表只读副本（来自轻量预扫与流式扫描结果）
+// 返回: []WordBookmark 书签切片
+func (r *WordBlockReader) Bookmarks() []WordBookmark {
+	if r == nil {
+		return nil
+	}
+	if len(r.prescanBookmarks) > 0 {
+		return append([]WordBookmark(nil), r.prescanBookmarks...)
+	}
+	if r.parser == nil || len(r.parser.bookmarks) == 0 {
+		return nil
+	}
+	return append([]WordBookmark(nil), r.parser.bookmarks...)
+}
+
+// CustomXML 懒加载并返回文档自定义XML部件切片只读副本
+// 返回: []CustomXMLPart 自定义XML部件切片
+func (r *WordBlockReader) CustomXML() []CustomXMLPart {
+	if r == nil || r.parser == nil || r.parser.pkg == nil {
+		return nil
+	}
+	if !r.customXMLLoaded {
+		if parts, err := r.parser.pkg.customXMLParts(); err == nil {
+			r.customXMLCache = parts
+		}
+		r.customXMLLoaded = true
+	}
+	return append([]CustomXMLPart(nil), r.customXMLCache...)
 }
 
 // Err 返回流式读取期间遇到的首个底层IO或XML错误

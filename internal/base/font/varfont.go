@@ -100,6 +100,20 @@ type hvarTable struct {
 	lsbMap *deltaSetIndexMap
 }
 
+// vvarTable 保存解析后的VVAR垂直度量变化表
+type vvarTable struct {
+	store   *itemVariationStore
+	advMap  *deltaSetIndexMap
+	tsbMap  *deltaSetIndexMap
+	vOrgMap *deltaSetIndexMap
+}
+
+// mvarTable 保存解析后的MVAR字体全局度量变化表
+type mvarTable struct {
+	store   *itemVariationStore
+	records map[string][2]uint16
+}
+
 // gvarTable 保存解析后的gvar字形轮廓变化表
 type gvarTable struct {
 	axisCount    int
@@ -119,16 +133,18 @@ type gvarTupleHeader struct {
 	data          []byte
 }
 
-// sfntVariation 聚合可变字体的fvar、avar、HVAR与gvar只读表数据
+// sfntVariation 聚合可变字体的fvar、avar、HVAR、VVAR、MVAR与gvar只读表数据
 type sfntVariation struct {
 	axes      []VariationAxis
 	instances []NamedInstance
 	avar      [][]avarSegment
 	hvar      *hvarTable
+	vvar      *vvarTable
+	mvar      *mvarTable
 	gvar      *gvarTable
 }
 
-// parseSFNTVariation 解析SFNT字体中的fvar、avar、HVAR与gvar可变字体表集合
+// parseSFNTVariation 解析SFNT字体中的fvar、avar、HVAR、VVAR、MVAR与gvar可变字体表集合
 // 入参: tables SFNT表映射, numGlyphs 字体总字形数
 // 返回: *sfntVariation 可变字体表聚合结构，非可变字体返回nil
 func parseSFNTVariation(tables map[string][]byte, numGlyphs int) *sfntVariation {
@@ -149,6 +165,12 @@ func parseSFNTVariation(tables map[string][]byte, numGlyphs int) *sfntVariation 
 	}
 	if hvarRaw := tables["HVAR"]; len(hvarRaw) >= 20 {
 		v.hvar = parseHvarTable(hvarRaw)
+	}
+	if vvarRaw := tables["VVAR"]; len(vvarRaw) >= 24 {
+		v.vvar = parseVvarTable(vvarRaw)
+	}
+	if mvarRaw := tables["MVAR"]; len(mvarRaw) >= 12 {
+		v.mvar = parseMvarTable(mvarRaw)
 	}
 	if gvarRaw := tables["gvar"]; len(gvarRaw) >= 20 {
 		v.gvar = parseGvarTable(gvarRaw, numGlyphs)
@@ -278,6 +300,68 @@ func parseHvarTable(data []byte) *hvarTable {
 		tbl.lsbMap = parseDeltaSetIndexMap(data[lsbMapOff:])
 	}
 	return tbl
+}
+
+// parseVvarTable 解析OpenType VVAR垂直度量变化表
+// 入参: data VVAR表原始字节切片
+// 返回: *vvarTable 解析后的VVAR结构，格式无效返回nil
+func parseVvarTable(data []byte) *vvarTable {
+	if len(data) < 24 || binary.BigEndian.Uint16(data[0:2]) != 1 {
+		return nil
+	}
+	ivsOff := uint64(binary.BigEndian.Uint32(data[4:8]))
+	advMapOff := uint64(binary.BigEndian.Uint32(data[8:12]))
+	tsbMapOff := uint64(binary.BigEndian.Uint32(data[12:16]))
+	vOrgMapOff := uint64(binary.BigEndian.Uint32(data[20:24]))
+	if ivsOff == 0 || ivsOff >= uint64(len(data)) {
+		return nil
+	}
+	store := parseItemVariationStore(data[ivsOff:])
+	if store == nil {
+		return nil
+	}
+	tbl := &vvarTable{store: store}
+	if advMapOff > 0 && advMapOff < uint64(len(data)) {
+		tbl.advMap = parseDeltaSetIndexMap(data[advMapOff:])
+	}
+	if tsbMapOff > 0 && tsbMapOff < uint64(len(data)) {
+		tbl.tsbMap = parseDeltaSetIndexMap(data[tsbMapOff:])
+	}
+	if vOrgMapOff > 0 && vOrgMapOff < uint64(len(data)) {
+		tbl.vOrgMap = parseDeltaSetIndexMap(data[vOrgMapOff:])
+	}
+	return tbl
+}
+
+// parseMvarTable 解析OpenType MVAR字体全局度量变化表
+// 入参: data MVAR表原始字节切片
+// 返回: *mvarTable 解析后的MVAR结构，格式无效返回nil
+func parseMvarTable(data []byte) *mvarTable {
+	if len(data) < 12 || binary.BigEndian.Uint16(data[0:2]) != 1 {
+		return nil
+	}
+	recSize := int(binary.BigEndian.Uint16(data[6:8]))
+	recCount := int(binary.BigEndian.Uint16(data[8:10]))
+	ivsOff := uint64(binary.BigEndian.Uint16(data[10:12]))
+	if recSize < 8 || recCount <= 0 || ivsOff == 0 || ivsOff >= uint64(len(data)) {
+		return nil
+	}
+	if uint64(12)+uint64(recCount)*uint64(recSize) > uint64(len(data)) {
+		return nil
+	}
+	store := parseItemVariationStore(data[ivsOff:])
+	if store == nil {
+		return nil
+	}
+	records := make(map[string][2]uint16, recCount)
+	for i := 0; i < recCount; i++ {
+		off := 12 + i*recSize
+		tag := string(data[off : off+4])
+		outer := binary.BigEndian.Uint16(data[off+4 : off+6])
+		inner := binary.BigEndian.Uint16(data[off+6 : off+8])
+		records[tag] = [2]uint16{outer, inner}
+	}
+	return &mvarTable{store: store, records: records}
 }
 
 // parseItemVariationStore 解析OpenType公共ItemVariationStore变体增量存储表
@@ -671,6 +755,17 @@ func iupContourAxis(orig, deltas []float64, touched []bool) {
 			d1, d2 = d2, d1
 		}
 		i := (p1 + 1) % n
+		if c1 == c2 {
+			d := 0.0
+			if d1 == d2 {
+				d = d1
+			}
+			for i != p2 {
+				deltas[i] = d
+				i = (i + 1) % n
+			}
+			return
+		}
 		for i != p2 {
 			c := orig[i]
 			switch {
@@ -678,8 +773,6 @@ func iupContourAxis(orig, deltas []float64, touched []bool) {
 				deltas[i] = d1
 			case c >= c2:
 				deltas[i] = d2
-			case c1 == c2:
-				deltas[i] = d1
 			default:
 				deltas[i] = d1 + (c-c1)*(d2-d1)/(c2-c1)
 			}
@@ -1013,7 +1106,7 @@ func (g *gvarTable) applySimpleDeltas(gid uint16, pts []ttPoint, endPts []int, c
 		}
 	}
 	for i := 0; i < n; i++ {
-		pts[i].x += math.Round(accX[i])
+		pts[i].x += math.Round(accX[i] - accX[n])
 		pts[i].y += math.Round(accY[i])
 	}
 	if hasPhantom {
@@ -1196,4 +1289,80 @@ func (v *sfntVariation) hasAxis(tag string) (VariationAxis, bool) {
 		}
 	}
 	return VariationAxis{}, false
+}
+
+// metricDelta 查询MVAR表中指定4字节度量标签在当前归一化坐标下的变化增量（设计单位）
+// 入参: tag MVAR度量标签（如hasc/hdsc/hlgp/hcla/hcld/undo/unds/stro/strs）
+// 返回: float64 设计单位变化增量, bool 是否存在该标签变体记录
+func (v *sfntVariation) metricDelta(tag string, coords []float64) (float64, bool) {
+	if v == nil || v.mvar == nil || v.mvar.store == nil || len(coords) == 0 {
+		return 0, false
+	}
+	pair, ok := v.mvar.records[tag]
+	if !ok {
+		return 0, false
+	}
+	d, hit := v.mvar.store.delta(int(pair[0]), int(pair[1]), coords)
+	if !hit {
+		return 0, false
+	}
+	return math.Round(d), true
+}
+
+// verticalAdvanceDelta 查询VVAR表中指定字形在当前归一化坐标下的竖排步进高度增量（设计单位）
+// 入参: gid 目标字形编号, coords 当前归一化轴坐标切片
+// 返回: float64 设计单位竖排步进增量, bool 是否命中VVAR表
+func (v *sfntVariation) verticalAdvanceDelta(gid uint16, coords []float64) (float64, bool) {
+	if v == nil || v.vvar == nil || v.vvar.store == nil || len(coords) == 0 {
+		return 0, false
+	}
+	outer, inner := 0, int(gid)
+	if v.vvar.advMap != nil {
+		var ok bool
+		outer, inner, ok = v.vvar.advMap.lookup(int(gid))
+		if !ok {
+			return 0, false
+		}
+	}
+	d, hit := v.vvar.store.delta(outer, inner, coords)
+	if !hit {
+		return 0, false
+	}
+	return math.Round(d), true
+}
+
+// verticalTSBDelta 查询VVAR表中指定字形在当前归一化坐标下的上侧边距TSB增量（设计单位）
+// 入参: gid 目标字形编号, coords 当前归一化轴坐标切片
+// 返回: float64 设计单位上侧边距增量, bool 是否命中VVAR表
+func (v *sfntVariation) verticalTSBDelta(gid uint16, coords []float64) (float64, bool) {
+	if v == nil || v.vvar == nil || v.vvar.store == nil || v.vvar.tsbMap == nil || len(coords) == 0 {
+		return 0, false
+	}
+	outer, inner, ok := v.vvar.tsbMap.lookup(int(gid))
+	if !ok {
+		return 0, false
+	}
+	d, hit := v.vvar.store.delta(outer, inner, coords)
+	if !hit {
+		return 0, false
+	}
+	return math.Round(d), true
+}
+
+// verticalOriginDelta 查询VVAR表中指定字形在当前归一化坐标下的竖排原点Y增量（设计单位）
+// 入参: gid 目标字形编号, coords 当前归一化轴坐标切片
+// 返回: float64 设计单位竖排原点增量, bool 是否命中VVAR表
+func (v *sfntVariation) verticalOriginDelta(gid uint16, coords []float64) (float64, bool) {
+	if v == nil || v.vvar == nil || v.vvar.store == nil || v.vvar.vOrgMap == nil || len(coords) == 0 {
+		return 0, false
+	}
+	outer, inner, ok := v.vvar.vOrgMap.lookup(int(gid))
+	if !ok {
+		return 0, false
+	}
+	d, hit := v.vvar.store.delta(outer, inner, coords)
+	if !hit {
+		return 0, false
+	}
+	return math.Round(d), true
 }

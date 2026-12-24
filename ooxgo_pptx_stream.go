@@ -34,6 +34,22 @@ type pptxOPCStreamAdapter struct {
 	sw *opcStreamWriter
 }
 
+// pptxStreamSlideSlot 描述模板流式模式下单张幻灯片的逻辑顺序、sldId、关系ID及源部件信息
+type pptxStreamSlideSlot struct {
+	id       int64
+	rid      string
+	origPart string
+	origRel  opcRel
+	isOrig   bool
+}
+
+// pptxStreamEmbFontEntry 描述presentation.xml中单个<p:embeddedFont>家族及其四字形槽位关系ID
+type pptxStreamEmbFontEntry struct {
+	family    string
+	fontTag   []byte
+	styleRIDs [4]string
+}
+
 // PresentationStreamWriter 提供逐页即时压缩落盘的O(1)常数内存PPTX流式写出器
 type PresentationStreamWriter struct {
 	cfg                  writeConfig
@@ -58,6 +74,7 @@ type PresentationStreamWriter struct {
 	sections             []SlideSection
 	customShows          []CustomShow
 	embeddedFonts        []PresentationEmbeddedFont
+	usedRunes            map[rune]bool
 	protection           *PresentationProtection
 	slideCount           int
 	slideRelIDs          []string
@@ -72,9 +89,26 @@ type PresentationStreamWriter struct {
 	tplNextSlideID       int64
 	tplDefaultLayout     string
 	tplLayoutByName      map[string]string
-	tplAddedSlides       []pptxPresSlideEntry
+	tplSlides            []pptxStreamSlideSlot
+	tplRemovedOrigSlides []string
+	tplDefaultMaster     string
+	tplPresThemePath     string
+	tplMasterThemePath   string
+	tplOtherThemeParts   map[string]bool
+	tplPresPropsPath     string
+	tplViewPropsPath     string
 	tplLegacyAuthorsPath string
 	tplModernAuthorsPath string
+	tplSlidesDirty       bool
+	tplSizeDirty         bool
+	tplNotesSizeDirty    bool
+	tplFirstNumDirty     bool
+	tplThemeDirty        bool
+	tplPresPropsDirty    bool
+	tplViewPropsDirty    bool
+	tplSectionsDirty     bool
+	tplCustShowsDirty    bool
+	tplProtDirty         bool
 	bytesWritten         int64
 	closed               bool
 	stickyErr            error
@@ -106,10 +140,11 @@ func NewPresentationStreamWriter(w io.Writer, opts ...WriteOption) (*Presentatio
 		notesWidth:    pptxDefaultNotesWidthPt,
 		notesHeight:   pptxDefaultNotesHeightPt,
 		firstSlideNum: 1,
+		usedRunes:     make(map[rune]bool, 128),
 	}, nil
 }
 
-// NewPresentationStreamWriterFromReader 以已打开的PPTX模板Reader为底本创建模板增量流式写出器，零解压保留原母版、版式、主题、已有幻灯片与媒体并以常数内存流式追加新幻灯片
+// NewPresentationStreamWriterFromReader 以已打开的PPTX模板Reader为底本创建模板增量流式写出器，支持零解压保真追加、插入、替换、删除幻灯片及修改主题、分节、自定义放映、保护、尺寸与视图/演示属性
 // 入参: w 目标输出流, src 已打开的模板PPTX读取器（须在Close前保持打开）, opts 可选写出配置项
 // 返回: *PresentationStreamWriter 模板流式写出器实例, error 参数、格式或初始化错误
 func NewPresentationStreamWriterFromReader(w io.Writer, src *Reader, opts ...WriteOption) (*PresentationStreamWriter, error) {
@@ -216,11 +251,61 @@ func NewPresentationStreamWriterFromReader(w io.Writer, src *Reader, opts ...Wri
 			}
 		}
 	}
-	if presRels, rerr := prov.pkg.relsFor(presPath); rerr == nil {
-		for rid := range presRels {
-			if strings.HasPrefix(rid, "rId") {
-				if n, nerr := strconv.Atoi(rid[3:]); nerr == nil && n >= nextPresRID {
+	presRelByID := make(map[string]opcRel)
+	if relList, rerr := prov.pkg.partRelsList(presPath); rerr == nil {
+		for _, r := range relList {
+			presRelByID[r.ID] = r
+			if strings.HasPrefix(r.ID, "rId") {
+				if n, nerr := strconv.Atoi(r.ID[3:]); nerr == nil && n >= nextPresRID {
 					nextPresRID = n + 1
+				}
+			}
+		}
+	}
+	var tplSlides []pptxStreamSlideSlot
+	inSldIdLst := false
+	inSectionLst := false
+	psc := newXMLScanner(origPresXML)
+	for psc.next() {
+		switch psc.kind {
+		case xmlStart, xmlSelfClose:
+			switch string(psc.local) {
+			case "sectionLst":
+				if psc.kind == xmlStart {
+					inSectionLst = true
+				}
+			case "sldIdLst":
+				if psc.kind == xmlStart && !inSectionLst {
+					inSldIdLst = true
+				}
+			case "sldId":
+				if inSldIdLst && !inSectionLst {
+					sid, _ := parseIntBytes(attrOrEmpty(psc, "id"))
+					rid := pptxAttrRID(psc)
+					if sid >= nextSlideID {
+						nextSlideID = sid + 1
+					}
+					rel := presRelByID[rid]
+					origPart := ""
+					if rel.Target != "" && !strings.EqualFold(rel.TargetMode, "External") {
+						origPart = cleanOPCPartPath(prov.pkg.resolveTarget(presPath, rel.Target))
+					}
+					tplSlides = append(tplSlides, pptxStreamSlideSlot{
+						id:       sid,
+						rid:      rid,
+						origPart: origPart,
+						origRel:  rel,
+						isOrig:   true,
+					})
+				}
+			}
+		case xmlEnd:
+			switch string(psc.local) {
+			case "sectionLst":
+				inSectionLst = false
+			case "sldIdLst":
+				if !inSectionLst {
+					inSldIdLst = false
 				}
 			}
 		}
@@ -230,12 +315,30 @@ func NewPresentationStreamWriterFromReader(w io.Writer, src *Reader, opts ...Wri
 			nextSlideID = sid + 1
 		}
 	}
-	psc := newXMLScanner(origPresXML)
-	for psc.next() {
-		if (psc.kind == xmlStart || psc.kind == xmlSelfClose) && psc.isLocal("sldId") {
-			if sid, ok := parseIntBytes(attrOrEmpty(psc, "id")); ok && sid >= nextSlideID {
-				nextSlideID = sid + 1
-			}
+	defaultMaster := cleanOPCPartPath(prov.defaultMaster)
+	presThemePath := cleanOPCPartPath(pptxFindRelBySuffix(prov.pkg, presPath, relTypeTheme, "/theme"))
+	masterThemePath := ""
+	if defaultMaster != "" {
+		masterThemePath = cleanOPCPartPath(pptxFindRelBySuffix(prov.pkg, defaultMaster, relTypeTheme, "/theme"))
+	}
+	otherThemeParts := make(map[string]bool)
+	defaultMasterNorm := normalizeOPCPartName(defaultMaster)
+	for _, mp := range prov.masterPaths {
+		if normalizeOPCPartName(mp) == defaultMasterNorm {
+			continue
+		}
+		if tp := pptxFindRelBySuffix(prov.pkg, mp, relTypeTheme, "/theme"); tp != "" {
+			otherThemeParts[normalizeOPCPartName(tp)] = true
+		}
+	}
+	if prov.notesMasterPath != "" {
+		if tp := pptxFindRelBySuffix(prov.pkg, prov.notesMasterPath, relTypeTheme, "/theme"); tp != "" {
+			otherThemeParts[normalizeOPCPartName(tp)] = true
+		}
+	}
+	if prov.handoutMasterPath != "" {
+		if tp := pptxFindRelBySuffix(prov.pkg, prov.handoutMasterPath, relTypeTheme, "/theme"); tp != "" {
+			otherThemeParts[normalizeOPCPartName(tp)] = true
 		}
 	}
 	wPt := prov.width
@@ -269,6 +372,9 @@ func NewPresentationStreamWriterFromReader(w io.Writer, src *Reader, opts ...Wri
 		notesWidth:           nwPt,
 		notesHeight:          nhPt,
 		firstSlideNum:        firstNum,
+		sections:             pptxCloneSections(prov.sections),
+		customShows:          pptxCloneCustomShows(prov.customShows),
+		usedRunes:            make(map[rune]bool, 128),
 		tplMode:              true,
 		tplPkg:               prov.pkg,
 		tplPresPath:          presPath,
@@ -280,223 +386,484 @@ func NewPresentationStreamWriterFromReader(w io.Writer, src *Reader, opts ...Wri
 		tplNextSlideID:       nextSlideID,
 		tplDefaultLayout:     defaultLayout,
 		tplLayoutByName:      layoutByName,
+		tplSlides:            tplSlides,
+		tplDefaultMaster:     defaultMaster,
+		tplPresThemePath:     presThemePath,
+		tplMasterThemePath:   masterThemePath,
+		tplOtherThemeParts:   otherThemeParts,
+		tplPresPropsPath:     cleanOPCPartPath(prov.presPropsPath),
+		tplViewPropsPath:     cleanOPCPartPath(prov.viewPropsPath),
 		tplLegacyAuthorsPath: origLegacyAuthors,
 		tplModernAuthorsPath: origModernAuthors,
 	}, nil
 }
 
-// pptxStreamDetectPresPrefix 检测presentation.xml根元素的PresentationML命名空间前缀（如"p:"或默认无前缀""）
-// 入参: raw presentation.xml原始字节
-// 返回: string 前缀字符串（含冒号或空串）
-func pptxStreamDetectPresPrefix(raw []byte) string {
-	pos := 0
-	for pos < len(raw) {
-		lt := bytes.IndexByte(raw[pos:], '<')
-		if lt < 0 {
-			break
-		}
-		start := pos + lt
-		gt := docxStreamFindTagEnd(raw, start)
-		if gt < 0 {
-			break
-		}
-		tag := raw[start : gt+1]
-		local, isEnd, _ := docxStreamTagLocalName(tag)
-		pos = gt + 1
-		if local == "" || isEnd {
-			continue
-		}
-		if local == "presentation" {
-			i := 1
-			for i < len(tag)-1 && (tag[i] == ' ' || tag[i] == '\t' || tag[i] == '\r' || tag[i] == '\n') {
-				i++
-			}
-			ns := i
-			for i < len(tag)-1 && tag[i] != ' ' && tag[i] != '\t' && tag[i] != '\r' && tag[i] != '\n' && tag[i] != '/' && tag[i] != '>' {
-				i++
-			}
-			name := string(tag[ns:i])
-			if colon := strings.IndexByte(name, ':'); colon >= 0 {
-				return name[:colon+1]
-			}
-			return ""
-		}
-		break
+// pptxStreamCollectSlideRunes 将单张幻灯片的全部文本字符（含表格、图表、SmartArt、备注元素与批注富文本）汇入用字集合以支持流式字体真子集化
+// 入参: slide 幻灯片模型, used 目标用字集合
+func pptxStreamCollectSlideRunes(slide *Slide, used map[rune]bool) {
+	if slide == nil || used == nil {
+		return
 	}
-	return "p:"
+	for _, el := range slide.Elements {
+		pptxCollectSingleElementRunes(el, used)
+	}
+	for _, ch := range slide.Notes {
+		used[ch] = true
+	}
+	for pi := range slide.NotesParagraphs {
+		for _, ch := range slide.NotesParagraphs[pi].Bullet {
+			used[ch] = true
+		}
+		for ri := range slide.NotesParagraphs[pi].Runs {
+			for _, ch := range slide.NotesParagraphs[pi].Runs[ri].Text {
+				used[ch] = true
+			}
+		}
+	}
+	for _, nel := range slide.NotesElements {
+		pptxCollectSingleElementRunes(nel, used)
+	}
+	var walkCmts func(list []SlideComment)
+	walkCmts = func(list []SlideComment) {
+		for i := range list {
+			for _, ch := range list[i].Text {
+				used[ch] = true
+			}
+			for _, ch := range list[i].Author {
+				used[ch] = true
+			}
+			for pi := range list[i].Paragraphs {
+				for _, ch := range list[i].Paragraphs[pi].Bullet {
+					used[ch] = true
+				}
+				for ri := range list[i].Paragraphs[pi].Runs {
+					for _, ch := range list[i].Paragraphs[pi].Runs[ri].Text {
+						used[ch] = true
+					}
+				}
+			}
+			for mi := range list[i].Mentions {
+				used['@'] = true
+				for _, ch := range list[i].Mentions[mi].Name {
+					used[ch] = true
+				}
+			}
+			if len(list[i].Replies) > 0 {
+				walkCmts(list[i].Replies)
+			}
+		}
+	}
+	walkCmts(slide.Comments)
 }
 
-// pptxStreamExpandSelfClosingChild 展开presentation.xml根下指定本地名的自闭合子元素（如<p:sldIdLst/>）为成对标签
-// 入参: raw presentation.xml字节, targetLocal 目标子元素本地名
-// 返回: []byte 展开后的字节切片
-func pptxStreamExpandSelfClosingChild(raw []byte, targetLocal string) []byte {
+// pptxStreamScanXMLPartRunes 从单个PPTX关联XML部件中提取文本节点及项目符号字符并汇入用字集合
+// 入参: data XML部件字节, isChart 是否为图表部件, used 目标用字集合
+func pptxStreamScanXMLPartRunes(data []byte, isChart bool, used map[rune]bool) {
+	if len(data) == 0 || used == nil {
+		return
+	}
+	sc := newXMLScanner(data)
+	textDepth := 0
+	for sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			loc := string(sc.local)
+			if loc == "buChar" {
+				for _, ch := range sc.attrValue("char") {
+					used[ch] = true
+				}
+			}
+			isTextTag := loc == "t" || loc == "text" || (isChart && (loc == "v" || loc == "pt"))
+			if isTextTag && sc.kind == xmlStart {
+				textDepth++
+			}
+		case xmlEnd:
+			loc := string(sc.local)
+			isTextTag := loc == "t" || loc == "text" || (isChart && (loc == "v" || loc == "pt"))
+			if isTextTag && textDepth > 0 {
+				textDepth--
+			}
+		case xmlText:
+			if textDepth > 0 {
+				for _, ch := range decodeXMLText(sc.text) {
+					used[ch] = true
+				}
+			}
+		}
+	}
+}
+
+// pptxStreamCollectTemplateRunes 从模板保留的幻灯片、母版、版式、备注、图表、SmartArt与批注部件提取全部用字以防止流式子集化漏字
+// 入参: pkg 模板OPC包, presPath 演示文稿主部件路径, slots 当前逻辑幻灯片槽位列表, orphans 被排除的孤儿部件集合, used 目标用字集合
+func pptxStreamCollectTemplateRunes(pkg *opcPackage, presPath string, slots []pptxStreamSlideSlot, orphans map[string]bool, used map[rune]bool) {
+	if pkg == nil || used == nil {
+		return
+	}
+	var queue []string
+	for _, sl := range slots {
+		if sl.isOrig && sl.origPart != "" {
+			queue = append(queue, sl.origPart)
+		}
+	}
+	if presRels, err := pkg.partRelsList(presPath); err == nil {
+		for _, r := range presRels {
+			if r.Target == "" || strings.EqualFold(r.TargetMode, "External") {
+				continue
+			}
+			if pptxRelMatches(r.Type, pptxRelTypeSlide, "/slide") {
+				continue
+			}
+			tgt := cleanOPCPartPath(pkg.resolveTarget(presPath, r.Target))
+			if tgt != "" {
+				queue = append(queue, tgt)
+			}
+		}
+	}
+	visited := make(map[string]bool, len(queue)*2)
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		norm := normalizeOPCPartName(cur)
+		if norm == "" || visited[norm] || orphans[norm] {
+			continue
+		}
+		visited[norm] = true
+		if strings.HasSuffix(norm, ".xml") {
+			isChart := strings.HasPrefix(norm, "ppt/charts/")
+			isTextPart := isChart ||
+				strings.HasPrefix(norm, "ppt/slides/") ||
+				strings.HasPrefix(norm, "ppt/slidemasters/") ||
+				strings.HasPrefix(norm, "ppt/slidelayouts/") ||
+				strings.HasPrefix(norm, "ppt/notesmasters/") ||
+				strings.HasPrefix(norm, "ppt/handoutmasters/") ||
+				strings.HasPrefix(norm, "ppt/notesslides/") ||
+				strings.HasPrefix(norm, "ppt/diagrams/") ||
+				strings.HasPrefix(norm, "ppt/comments/")
+			if isTextPart {
+				if data, err := pkg.readPart(cur); err == nil && len(data) > 0 {
+					pptxStreamScanXMLPartRunes(data, isChart, used)
+				}
+			}
+		}
+		if rels, err := pkg.partRelsList(cur); err == nil {
+			for _, r := range rels {
+				if r.Target == "" || strings.EqualFold(r.TargetMode, "External") {
+					continue
+				}
+				tgt := cleanOPCPartPath(pkg.resolveTarget(cur, r.Target))
+				tnorm := normalizeOPCPartName(tgt)
+				if tnorm == "" || visited[tnorm] || orphans[tnorm] {
+					continue
+				}
+				queue = append(queue, tgt)
+			}
+		}
+	}
+}
+
+// pptxStreamCollectOrphanParts 计算被删除或被替换模板幻灯片独占的孤儿部件集合（不误删被存活幻灯片、母版或版式共享引用的部件）
+// 入参: pkg 模板OPC包, presPath 演示文稿主部件路径, liveSlots 最终存活幻灯片槽位列表, removedSlides 被删或被替换的原始幻灯片规范路径列表
+// 返回: map[string]bool 应排除拷贝的规范化小写孤儿部件集合
+func pptxStreamCollectOrphanParts(pkg *opcPackage, presPath string, liveSlots []pptxStreamSlideSlot, removedSlides []string) map[string]bool {
+	orphans := make(map[string]bool)
+	if pkg == nil || len(removedSlides) == 0 {
+		return orphans
+	}
+	removedSet := make(map[string]bool, len(removedSlides))
+	for _, rp := range removedSlides {
+		if norm := normalizeOPCPartName(rp); norm != "" {
+			removedSet[norm] = true
+			orphans[norm] = true
+		}
+	}
+	liveSlideParts := make(map[string]bool, len(liveSlots))
+	for _, sl := range liveSlots {
+		if sl.isOrig && sl.origPart != "" {
+			liveSlideParts[normalizeOPCPartName(sl.origPart)] = true
+		}
+	}
+	liveReach := make(map[string]bool)
+	walk := func(startParts []string, dst map[string]bool) {
+		queue := append([]string(nil), startParts...)
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			norm := normalizeOPCPartName(cur)
+			if norm == "" || dst[norm] {
+				continue
+			}
+			dst[norm] = true
+			rels, err := pkg.partRelsList(cur)
+			if err != nil {
+				continue
+			}
+			for _, r := range rels {
+				if r.Target == "" || strings.EqualFold(r.TargetMode, "External") {
+					continue
+				}
+				tgt := cleanOPCPartPath(pkg.resolveTarget(cur, r.Target))
+				tnorm := normalizeOPCPartName(tgt)
+				if tnorm == "" || dst[tnorm] {
+					continue
+				}
+				if removedSet[tnorm] {
+					continue
+				}
+				queue = append(queue, tgt)
+			}
+		}
+	}
+	var liveRoots []string
+	if presRels, err := pkg.partRelsList(presPath); err == nil {
+		for _, r := range presRels {
+			if r.Target == "" || strings.EqualFold(r.TargetMode, "External") {
+				continue
+			}
+			tgt := cleanOPCPartPath(pkg.resolveTarget(presPath, r.Target))
+			tnorm := normalizeOPCPartName(tgt)
+			if tnorm == "" {
+				continue
+			}
+			if pptxRelMatches(r.Type, pptxRelTypeSlide, "/slide") {
+				if liveSlideParts[tnorm] && !removedSet[tnorm] {
+					liveRoots = append(liveRoots, tgt)
+				}
+				continue
+			}
+			liveRoots = append(liveRoots, tgt)
+		}
+	}
+	walk(liveRoots, liveReach)
+	deadReach := make(map[string]bool)
+	walk(removedSlides, deadReach)
+	for p := range deadReach {
+		if !liveReach[p] {
+			orphans[p] = true
+		}
+	}
+	return orphans
+}
+
+// pptxStreamParseEmbeddedFontLst 解析XML片段中的<embeddedFontLst>全部字体家族与四字形关系ID列表
+// 入参: data 包含embeddedFontLst的XML字节
+// 返回: []pptxStreamEmbFontEntry 解析后的内嵌字体条目列表
+func pptxStreamParseEmbeddedFontLst(data []byte) []pptxStreamEmbFontEntry {
+	if len(data) == 0 {
+		return nil
+	}
+	var out []pptxStreamEmbFontEntry
+	sc := newXMLScanner(data)
+	inList := false
+	listDepth := 0
+	inFont := false
+	fontDepth := 0
 	depth := 0
-	pos := 0
-	for pos < len(raw) {
-		lt := bytes.IndexByte(raw[pos:], '<')
-		if lt < 0 {
-			break
-		}
-		start := pos + lt
-		gt := docxStreamFindTagEnd(raw, start)
-		if gt < 0 {
-			break
-		}
-		tag := raw[start : gt+1]
-		local, isEnd, isSelf := docxStreamTagLocalName(tag)
-		pos = gt + 1
-		if local == "" {
-			continue
-		}
-		if isEnd {
-			if depth > 0 {
-				depth--
+	var cur pptxStreamEmbFontEntry
+	for sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			loc := string(sc.local)
+			if !inList && loc == "embeddedFontLst" {
+				if sc.kind == xmlStart {
+					inList = true
+					listDepth = depth
+				}
+			} else if inList && !inFont && loc == "embeddedFont" {
+				if sc.kind == xmlStart {
+					inFont = true
+					fontDepth = depth
+					cur = pptxStreamEmbFontEntry{}
+				}
+			} else if inFont {
+				switch loc {
+				case "font":
+					cur.family = sc.attrValue("typeface")
+					if sc.tagStart >= 0 && sc.pos > sc.tagStart && sc.pos <= len(sc.data) {
+						tag := bytes.Clone(sc.data[sc.tagStart:sc.pos])
+						if !bytes.HasSuffix(tag, []byte("/>")) {
+							tag = append(bytes.TrimSuffix(tag, []byte(">")), '/', '>')
+						}
+						if idx := bytes.IndexByte(tag, ':'); idx > 1 && bytes.HasPrefix(tag, []byte("<")) {
+							spaceIdx := bytes.IndexAny(tag, " \t\r\n/>")
+							if spaceIdx < 0 || idx < spaceIdx {
+								tag = append([]byte("<p:"), tag[idx+1:]...)
+							}
+						} else if bytes.HasPrefix(tag, []byte("<font")) {
+							tag = append([]byte("<p:font"), tag[5:]...)
+						}
+						cur.fontTag = tag
+					}
+				case "regular":
+					if rid := pptxAttrRID(sc); rid != "" {
+						cur.styleRIDs[0] = rid
+					}
+				case "bold":
+					if rid := pptxAttrRID(sc); rid != "" {
+						cur.styleRIDs[1] = rid
+					}
+				case "italic":
+					if rid := pptxAttrRID(sc); rid != "" {
+						cur.styleRIDs[2] = rid
+					}
+				case "boldItalic":
+					if rid := pptxAttrRID(sc); rid != "" {
+						cur.styleRIDs[3] = rid
+					}
+				}
 			}
-			continue
-		}
-		if depth == 1 && local == targetLocal && isSelf && len(tag) >= 4 {
-			i := 1
-			for i < len(tag)-1 && (tag[i] == ' ' || tag[i] == '\t' || tag[i] == '\r' || tag[i] == '\n') {
-				i++
+			if sc.kind == xmlStart {
+				depth++
 			}
-			ns := i
-			for i < len(tag)-1 && tag[i] != ' ' && tag[i] != '\t' && tag[i] != '\r' && tag[i] != '\n' && tag[i] != '/' && tag[i] != '>' {
-				i++
+		case xmlEnd:
+			depth--
+			if inFont && depth == fontDepth {
+				if cur.family != "" {
+					out = append(out, cur)
+				}
+				inFont = false
+			} else if inList && depth == listDepth {
+				inList = false
 			}
-			fullName := tag[ns:i]
-			out := make([]byte, 0, len(raw)+len(fullName)+4)
-			out = append(out, raw[:gt-1]...)
-			out = append(out, '>')
-			out = append(out, "</"...)
-			out = append(out, fullName...)
-			out = append(out, '>')
-			out = append(out, raw[gt+1:]...)
-			return out
-		}
-		if !isSelf {
-			depth++
-		}
-	}
-	return raw
-}
-
-// pptxStreamFindInsertOffset 按CT_Presentation Schema顺序查找应插在哪些后续兄弟元素之前的字节偏移
-// 入参: raw presentation.xml字节, afterLocals 合法后续兄弟元素本地名列表
-// 返回: int 首个匹配后续元素或</presentation>的偏移，未找到返回-1
-func pptxStreamFindInsertOffset(raw []byte, afterLocals []string) int {
-	want := make(map[string]bool, len(afterLocals))
-	for _, s := range afterLocals {
-		want[s] = true
-	}
-	depth := 0
-	pos := 0
-	for pos < len(raw) {
-		lt := bytes.IndexByte(raw[pos:], '<')
-		if lt < 0 {
-			break
-		}
-		start := pos + lt
-		gt := docxStreamFindTagEnd(raw, start)
-		if gt < 0 {
-			break
-		}
-		local, isEnd, isSelf := docxStreamTagLocalName(raw[start : gt+1])
-		pos = gt + 1
-		if local == "" {
-			continue
-		}
-		if isEnd {
-			if depth == 1 && local == "presentation" {
-				return start
-			}
-			if depth > 0 {
-				depth--
-			}
-			continue
-		}
-		if depth == 1 && want[local] {
-			return start
-		}
-		if !isSelf {
-			depth++
-		}
-	}
-	return docxStreamFindClosingTag(raw, "presentation")
-}
-
-// pptxStreamAdaptPrefix 将带p:前缀的PresentationML XML片段转换为目标前缀（如默认无前缀命名空间）
-// 入参: xmlBytes 带p:前缀的XML片段, pfx 目标前缀（含冒号或空串）
-// 返回: []byte 前缀适配后的XML片段
-func pptxStreamAdaptPrefix(xmlBytes []byte, pfx string) []byte {
-	if pfx == "p:" {
-		return xmlBytes
-	}
-	out := bytes.ReplaceAll(xmlBytes, []byte("<p:"), []byte("<"+pfx))
-	return bytes.ReplaceAll(out, []byte("</p:"), []byte("</"+pfx))
-}
-
-// pptxStreamPatchTemplatePresXML 将流式追加的幻灯片与新增内嵌字体按CT_Presentation Schema顺序无损合入模板presentation.xml
-// 入参: origXML 模板原始presentation.xml字节, addedSlides 追加的幻灯片ID与关系ID切片, embFontXML 可选新增<p:embeddedFontLst>XML片段
-// 返回: []byte 修补后的presentation.xml字节切片
-func pptxStreamPatchTemplatePresXML(origXML []byte, addedSlides []pptxPresSlideEntry, embFontXML []byte) []byte {
-	out := docxStreamExpandSelfClosingRoot(origXML, "presentation")
-	pfx := pptxStreamDetectPresPrefix(out)
-	if len(addedSlides) > 0 {
-		out = pptxStreamExpandSelfClosingChild(out, "sldIdLst")
-		var addBuf []byte
-		for _, ent := range addedSlides {
-			addBuf = append(addBuf, '<')
-			addBuf = append(addBuf, pfx...)
-			addBuf = append(addBuf, `sldId id="`...)
-			addBuf = strconv.AppendInt(addBuf, ent.id, 10)
-			addBuf = append(addBuf, `" r:id="`...)
-			addBuf = appendXMLEscaped(addBuf, ent.rid)
-			addBuf = append(addBuf, `"/>`...)
-		}
-		if idx := docxStreamFindClosingTag(out, "sldIdLst"); idx >= 0 {
-			next := make([]byte, 0, len(out)+len(addBuf))
-			next = append(next, out[:idx]...)
-			next = append(next, addBuf...)
-			next = append(next, out[idx:]...)
-			out = next
-		} else if ins := pptxStreamFindInsertOffset(out, []string{"sldSz", "notesSz", "smartTags", "embeddedFontLst", "custShowLst", "photoAlbum", "custDataLst", "kinsoku", "defaultTextStyle", "modifyVerifier", "extLst"}); ins >= 0 {
-			block := make([]byte, 0, len(addBuf)+len(pfx)*2+24)
-			block = append(block, '<')
-			block = append(block, pfx...)
-			block = append(block, `sldIdLst>`...)
-			block = append(block, addBuf...)
-			block = append(block, "</"...)
-			block = append(block, pfx...)
-			block = append(block, `sldIdLst>`...)
-			next := make([]byte, 0, len(out)+len(block))
-			next = append(next, out[:ins]...)
-			next = append(next, block...)
-			next = append(next, out[ins:]...)
-			out = next
-		}
-	}
-	if len(embFontXML) > 0 {
-		out = pptxStreamExpandSelfClosingChild(out, "embeddedFontLst")
-		adapted := pptxStreamAdaptPrefix(embFontXML, pfx)
-		if idx := docxStreamFindClosingTag(out, "embeddedFontLst"); idx >= 0 {
-			openTag := []byte("<" + pfx + "embeddedFontLst>")
-			closeTag := []byte("</" + pfx + "embeddedFontLst>")
-			inner := bytes.TrimPrefix(adapted, openTag)
-			inner = bytes.TrimSuffix(inner, closeTag)
-			next := make([]byte, 0, len(out)+len(inner))
-			next = append(next, out[:idx]...)
-			next = append(next, inner...)
-			next = append(next, out[idx:]...)
-			out = next
-		} else if ins := pptxStreamFindInsertOffset(out, []string{"custShowLst", "photoAlbum", "custDataLst", "kinsoku", "defaultTextStyle", "modifyVerifier", "extLst"}); ins >= 0 {
-			next := make([]byte, 0, len(out)+len(adapted))
-			next = append(next, out[:ins]...)
-			next = append(next, adapted...)
-			next = append(next, out[ins:]...)
-			out = next
 		}
 	}
 	return out
+}
+
+// pptxStreamMergeEmbeddedFontsXML 将模板原有<embeddedFontLst>与本会话新增内嵌字体按家族样式增量合并并计算被取代的旧字体关系与孤儿部件
+// 入参: tplPkg 模板OPC包, presPart 演示文稿主部件路径, origPresXML 原presentation.xml字节, newEmbFontXML 本会话新写出的embeddedFontLst字节
+// 返回: []byte 合并后的embeddedFontLst字节, map[string]bool 应从presentation.xml.rels剔除的旧字体rId集合, []string 可安全清理的旧孤儿字体规范化路径列表
+func pptxStreamMergeEmbeddedFontsXML(tplPkg *opcPackage, presPart string, origPresXML, newEmbFontXML []byte) ([]byte, map[string]bool, []string) {
+	if len(newEmbFontXML) == 0 {
+		return nil, nil, nil
+	}
+	origEntries := pptxStreamParseEmbeddedFontLst(origPresXML)
+	if len(origEntries) == 0 {
+		return newEmbFontXML, nil, nil
+	}
+	newEntries := pptxStreamParseEmbeddedFontLst(newEmbFontXML)
+	if len(newEntries) == 0 {
+		return newEmbFontXML, nil, nil
+	}
+	merged := make([]pptxStreamEmbFontEntry, len(origEntries))
+	copy(merged, origEntries)
+	byFamily := make(map[string]int, len(merged))
+	for i, e := range merged {
+		byFamily[strings.ToLower(e.family)] = i
+	}
+	replacedRIDs := make(map[string]bool)
+	for _, ne := range newEntries {
+		key := strings.ToLower(ne.family)
+		if idx, exists := byFamily[key]; exists {
+			for si := 0; si < 4; si++ {
+				if ne.styleRIDs[si] != "" {
+					if oldRID := merged[idx].styleRIDs[si]; oldRID != "" && oldRID != ne.styleRIDs[si] {
+						replacedRIDs[oldRID] = true
+					}
+					merged[idx].styleRIDs[si] = ne.styleRIDs[si]
+				}
+			}
+		} else {
+			byFamily[key] = len(merged)
+			merged = append(merged, ne)
+		}
+	}
+	keptRIDs := make(map[string]bool)
+	for _, e := range merged {
+		for si := 0; si < 4; si++ {
+			if e.styleRIDs[si] != "" {
+				keptRIDs[e.styleRIDs[si]] = true
+			}
+		}
+	}
+	deadRIDs := make(map[string]bool)
+	for rid := range replacedRIDs {
+		if !keptRIDs[rid] {
+			deadRIDs[rid] = true
+		}
+	}
+	var orphanParts []string
+	if len(deadRIDs) > 0 && tplPkg != nil {
+		if presRels, err := tplPkg.partRelsList(presPart); err == nil {
+			liveTargets := make(map[string]bool)
+			deadTargets := make(map[string]bool)
+			for _, r := range presRels {
+				if r.Target == "" || strings.EqualFold(r.TargetMode, "External") {
+					continue
+				}
+				tgtNorm := normalizeOPCPartName(tplPkg.resolveTarget(presPart, r.Target))
+				if tgtNorm == "" {
+					continue
+				}
+				if deadRIDs[r.ID] {
+					deadTargets[tgtNorm] = true
+				} else {
+					liveTargets[tgtNorm] = true
+				}
+			}
+			for tgt := range deadTargets {
+				if !liveTargets[tgt] {
+					orphanParts = append(orphanParts, tgt)
+				}
+			}
+		}
+	}
+	styleTags := [4]string{"p:regular", "p:bold", "p:italic", "p:boldItalic"}
+	buf := make([]byte, 0, 128+len(merged)*128)
+	buf = append(buf, `<p:embeddedFontLst>`...)
+	for _, e := range merged {
+		buf = append(buf, `<p:embeddedFont>`...)
+		if len(e.fontTag) > 0 {
+			buf = append(buf, e.fontTag...)
+		} else {
+			buf = append(buf, `<p:font typeface="`...)
+			buf = appendXMLEscaped(buf, e.family)
+			buf = append(buf, `"/>`...)
+		}
+		for si, rid := range e.styleRIDs {
+			if rid == "" {
+				continue
+			}
+			buf = append(buf, '<')
+			buf = append(buf, styleTags[si]...)
+			buf = append(buf, ` r:id="`...)
+			buf = appendXMLEscaped(buf, rid)
+			buf = append(buf, `"/>`...)
+		}
+		buf = append(buf, `</p:embeddedFont>`...)
+	}
+	buf = append(buf, `</p:embeddedFontLst>`...)
+	return buf, deadRIDs, orphanParts
+}
+
+// pptxStreamAllocNextPartRID 扫描源包指定部件的已有关系表并分配不冲突的下一关系ID
+// 入参: pkg 源OPC包, partPath 源部件路径
+// 返回: string 新的无冲突关系ID
+func pptxStreamAllocNextPartRID(pkg *opcPackage, partPath string) string {
+	maxID := 0
+	if pkg != nil && partPath != "" {
+		if rels, err := pkg.partRelsList(partPath); err == nil {
+			for _, r := range rels {
+				if strings.HasPrefix(r.ID, "rId") {
+					if n, nerr := strconv.Atoi(r.ID[3:]); nerr == nil && n > maxID {
+						maxID = n
+					}
+				}
+			}
+		}
+	}
+	return "rId" + strconv.Itoa(maxID+1)
+}
+
+// pptxStreamAllocFreshThemePart 为无主题或冲突双主题模板分配不与源包现有部件碰撞的新主题路径
+// 入参: pkg 源OPC包
+// 返回: string 新主题部件规范路径
+func pptxStreamAllocFreshThemePart(pkg *opcPackage) string {
+	for i := 1; ; i++ {
+		cand := fmt.Sprintf("ppt/theme/theme%d.xml", i)
+		if pkg == nil || !pkg.hasPart(cand) {
+			return cand
+		}
+	}
 }
 
 // pptxStreamResolveLayoutTarget 根据当前注册的多母版版式列表与原始指针映射表解析指定幻灯片对应的相对版式目标路径
@@ -592,9 +959,9 @@ func (w *PresentationStreamWriter) fail(err error) error {
 	return w.stickyErr
 }
 
-// SetSize 设置流式演示文稿幻灯片逻辑宽高（单位pt，必须在写入首张幻灯片前调用）
+// SetSize 设置流式演示文稿幻灯片逻辑宽高（单位pt，新建模式须在写入首张幻灯片前调用，模板模式可随时修补presentation.xml尺寸）
 // 入参: wPt 幻灯片宽度(pt), hPt 幻灯片高度(pt)
-// 返回: error 状态、模板模式不支持或尺寸非法错误
+// 返回: error 状态或尺寸非法错误
 func (w *PresentationStreamWriter) SetSize(wPt, hPt float64) error {
 	if w == nil || w.closed {
 		return os.ErrClosed
@@ -602,23 +969,24 @@ func (w *PresentationStreamWriter) SetSize(wPt, hPt float64) error {
 	if w.stickyErr != nil {
 		return w.stickyErr
 	}
-	if w.tplMode {
-		return w.fail(fmt.Errorf("%w: SetSize in template stream mode", errors.ErrUnsupported))
-	}
-	if w.slideCount > 0 {
+	if !w.tplMode && w.slideCount > 0 {
 		return w.fail(fmt.Errorf("cannot set slide size after %d slide(s) written", w.slideCount))
 	}
 	if wPt <= 0 || hPt <= 0 {
-		return w.fail(fmt.Errorf("invalid slide size %.2fx%.2f", wPt, hPt))
+		return w.fail(fmt.Errorf("%w: invalid slide size %.2fx%.2f", ErrInvalidArgument, wPt, hPt))
 	}
 	w.width = wPt
 	w.height = hPt
+	w.sizeType = ""
+	if w.tplMode {
+		w.tplSizeDirty = true
+	}
 	return nil
 }
 
-// SetNotesSize 设置流式演示文稿备注页与讲义页逻辑宽高（单位pt）
+// SetNotesSize 设置流式演示文稿备注页与讲义页逻辑宽高（单位pt，新建与模板模式均支持）
 // 入参: wPt 备注页宽度(pt), hPt 备注页高度(pt)
-// 返回: error 状态、模板模式不支持或尺寸非法错误
+// 返回: error 状态或尺寸非法错误
 func (w *PresentationStreamWriter) SetNotesSize(wPt, hPt float64) error {
 	if w == nil || w.closed {
 		return os.ErrClosed
@@ -626,20 +994,20 @@ func (w *PresentationStreamWriter) SetNotesSize(wPt, hPt float64) error {
 	if w.stickyErr != nil {
 		return w.stickyErr
 	}
-	if w.tplMode {
-		return w.fail(fmt.Errorf("%w: SetNotesSize in template stream mode", errors.ErrUnsupported))
-	}
 	if wPt <= 0 || hPt <= 0 {
-		return w.fail(fmt.Errorf("invalid notes size %.2fx%.2f", wPt, hPt))
+		return w.fail(fmt.Errorf("%w: invalid notes size %.2fx%.2f", ErrInvalidArgument, wPt, hPt))
 	}
 	w.notesWidth = wPt
 	w.notesHeight = hPt
+	if w.tplMode {
+		w.tplNotesSizeDirty = true
+	}
 	return nil
 }
 
-// SetFirstSlideNum 设置流式演示文稿起始幻灯片页码
+// SetFirstSlideNum 设置流式演示文稿起始幻灯片页码（新建与模板模式均支持）
 // 入参: num 起始页码（必须大于0）
-// 返回: error 状态、模板模式不支持或参数非法错误
+// 返回: error 状态或参数非法错误
 func (w *PresentationStreamWriter) SetFirstSlideNum(num int) error {
 	if w == nil || w.closed {
 		return os.ErrClosed
@@ -647,19 +1015,19 @@ func (w *PresentationStreamWriter) SetFirstSlideNum(num int) error {
 	if w.stickyErr != nil {
 		return w.stickyErr
 	}
-	if w.tplMode {
-		return w.fail(fmt.Errorf("%w: SetFirstSlideNum in template stream mode", errors.ErrUnsupported))
-	}
 	if num <= 0 {
 		return w.fail(fmt.Errorf("%w: invalid first slide number %d", ErrOutOfRange, num))
 	}
 	w.firstSlideNum = num
+	if w.tplMode {
+		w.tplFirstNumDirty = true
+	}
 	return nil
 }
 
-// SetTheme 设置流式演示文稿的共享DrawingML文档主题
+// SetTheme 设置流式演示文稿的共享DrawingML文档主题（新建与模板模式均支持写回）
 // 入参: theme 文档主题配置
-// 返回: error 状态或模板模式不支持错误
+// 返回: error 状态错误
 func (w *PresentationStreamWriter) SetTheme(theme *Theme) error {
 	if w == nil || w.closed {
 		return os.ErrClosed
@@ -667,10 +1035,10 @@ func (w *PresentationStreamWriter) SetTheme(theme *Theme) error {
 	if w.stickyErr != nil {
 		return w.stickyErr
 	}
-	if w.tplMode {
-		return w.fail(fmt.Errorf("%w: SetTheme in template stream mode", errors.ErrUnsupported))
-	}
 	w.theme = pptxCloneThemePublicPtr(theme)
+	if w.tplMode {
+		w.tplThemeDirty = true
+	}
 	return nil
 }
 
@@ -813,9 +1181,9 @@ func (w *PresentationStreamWriter) SetHandoutMaster(hm *HandoutMaster) error {
 	return nil
 }
 
-// SetPresentationProperties 设置流式演示文稿放映属性(ppt/presProps.xml)
+// SetPresentationProperties 设置流式演示文稿放映属性(ppt/presProps.xml，新建与模板模式均支持)
 // 入参: pp 演示属性模型指针
-// 返回: error 状态或模板模式不支持错误
+// 返回: error 状态错误
 func (w *PresentationStreamWriter) SetPresentationProperties(pp *PresentationProperties) error {
 	if w == nil || w.closed {
 		return os.ErrClosed
@@ -823,16 +1191,16 @@ func (w *PresentationStreamWriter) SetPresentationProperties(pp *PresentationPro
 	if w.stickyErr != nil {
 		return w.stickyErr
 	}
-	if w.tplMode {
-		return w.fail(fmt.Errorf("%w: SetPresentationProperties in template stream mode", errors.ErrUnsupported))
-	}
 	w.presProps = pptxClonePresPropsPtr(pp)
+	if w.tplMode {
+		w.tplPresPropsDirty = true
+	}
 	return nil
 }
 
-// SetViewProperties 设置流式演示文稿视图属性(ppt/viewProps.xml)
+// SetViewProperties 设置流式演示文稿视图属性(ppt/viewProps.xml，新建与模板模式均支持)
 // 入参: vp 视图属性模型指针
-// 返回: error 状态或模板模式不支持错误
+// 返回: error 状态错误
 func (w *PresentationStreamWriter) SetViewProperties(vp *ViewProperties) error {
 	if w == nil || w.closed {
 		return os.ErrClosed
@@ -840,10 +1208,10 @@ func (w *PresentationStreamWriter) SetViewProperties(vp *ViewProperties) error {
 	if w.stickyErr != nil {
 		return w.stickyErr
 	}
-	if w.tplMode {
-		return w.fail(fmt.Errorf("%w: SetViewProperties in template stream mode", errors.ErrUnsupported))
-	}
 	w.viewProps = pptxCloneViewPropsPtr(vp)
+	if w.tplMode {
+		w.tplViewPropsDirty = true
+	}
 	return nil
 }
 
@@ -865,7 +1233,7 @@ func (w *PresentationStreamWriter) SetTableStyles(styles []TableStyleDef, defaul
 	return nil
 }
 
-// AddEmbeddedFont 向流式演示文稿注册一个内嵌字体资源
+// AddEmbeddedFont 向流式演示文稿注册一个内嵌字体资源（支持Subset真子集化标记）
 // 入参: font 内嵌字体资源
 // 返回: error 状态或参数非法错误
 func (w *PresentationStreamWriter) AddEmbeddedFont(font PresentationEmbeddedFont) error {
@@ -882,13 +1250,14 @@ func (w *PresentationStreamWriter) AddEmbeddedFont(font PresentationEmbeddedFont
 		Family: font.Family,
 		Style:  font.Style,
 		Data:   bytes.Clone(font.Data),
+		Subset: font.Subset,
 	})
 	return nil
 }
 
-// AddSection 向流式演示文稿追加一个幻灯片分节定义
+// AddSection 向流式演示文稿追加一个幻灯片分节定义（新建与模板模式均支持）
 // 入参: name 分节名称, slideIndices 归属该分节的0基幻灯片索引列表
-// 返回: error 状态或模板模式不支持错误
+// 返回: error 状态错误
 func (w *PresentationStreamWriter) AddSection(name string, slideIndices ...int) error {
 	if w == nil || w.closed {
 		return os.ErrClosed
@@ -896,22 +1265,44 @@ func (w *PresentationStreamWriter) AddSection(name string, slideIndices ...int) 
 	if w.stickyErr != nil {
 		return w.stickyErr
 	}
-	if w.tplMode {
-		return w.fail(fmt.Errorf("%w: AddSection in template stream mode", errors.ErrUnsupported))
+	usedIDs := make(map[string]bool, len(w.sections))
+	var maxSeq uint64
+	for _, sec := range w.sections {
+		up := strings.ToUpper(strings.TrimSpace(sec.ID))
+		if up != "" {
+			usedIDs[up] = true
+			if len(up) == 38 && up[0] == '{' && up[37] == '}' && up[9:25] == "-5E00-4000-8000-" {
+				if v, err := strconv.ParseUint(up[1:9], 16, 64); err == nil && v > maxSeq {
+					maxSeq = v
+				}
+			}
+		}
+	}
+	seq := maxSeq + 1
+	if seq == 0 {
+		seq = 1
+	}
+	secID := fmt.Sprintf("{%08X-5E00-4000-8000-%012X}", seq, seq)
+	for usedIDs[secID] {
+		seq++
+		secID = fmt.Sprintf("{%08X-5E00-4000-8000-%012X}", seq, seq)
 	}
 	idxCopy := make([]int, len(slideIndices))
 	copy(idxCopy, slideIndices)
 	w.sections = append(w.sections, SlideSection{
-		ID:           fmt.Sprintf("{%08X-5E00-4000-8000-%012X}", len(w.sections)+1, len(w.sections)+1),
+		ID:           secID,
 		Name:         name,
 		SlideIndices: idxCopy,
 	})
+	if w.tplMode {
+		w.tplSectionsDirty = true
+	}
 	return nil
 }
 
-// AddCustomShow 向流式演示文稿追加一个自定义放映方案
+// AddCustomShow 向流式演示文稿追加一个自定义放映方案（新建与模板模式均支持）
 // 入参: name 自定义放映名称, slideIndices 放映包含的0基幻灯片索引列表
-// 返回: error 状态或模板模式不支持错误
+// 返回: error 状态错误
 func (w *PresentationStreamWriter) AddCustomShow(name string, slideIndices ...int) error {
 	if w == nil || w.closed {
 		return os.ErrClosed
@@ -919,37 +1310,179 @@ func (w *PresentationStreamWriter) AddCustomShow(name string, slideIndices ...in
 	if w.stickyErr != nil {
 		return w.stickyErr
 	}
-	if w.tplMode {
-		return w.fail(fmt.Errorf("%w: AddCustomShow in template stream mode", errors.ErrUnsupported))
+	var maxID uint32
+	for _, cs := range w.customShows {
+		if cs.ID > maxID {
+			maxID = cs.ID
+		}
 	}
 	idxCopy := make([]int, len(slideIndices))
 	copy(idxCopy, slideIndices)
 	w.customShows = append(w.customShows, CustomShow{
-		ID:           uint32(len(w.customShows) + 1),
+		ID:           maxID + 1,
 		Name:         name,
 		SlideIndices: idxCopy,
 	})
+	if w.tplMode {
+		w.tplCustShowsDirty = true
+	}
 	return nil
 }
 
-// SetModifyProtection 设置流式演示文稿的修改保护口令或哈希配置
-// 入参: p 修改保护配置
-// 返回: error 状态或模板模式不支持错误
-func (w *PresentationStreamWriter) SetModifyProtection(p PresentationProtection) error {
+// SetProtection 设置流式演示文稿的修改保护配置，提供明文口令且未含哈希时自动派生SHA-512哈希，空配置清除保护（新建与模板模式均支持）
+// 入参: prot 修改保护配置结构体
+// 返回: error 状态或哈希计算错误
+func (w *PresentationStreamWriter) SetProtection(prot PresentationProtection) error {
 	if w == nil || w.closed {
 		return os.ErrClosed
 	}
 	if w.stickyErr != nil {
 		return w.stickyErr
 	}
-	if w.tplMode {
-		return w.fail(fmt.Errorf("%w: SetModifyProtection in template stream mode", errors.ErrUnsupported))
-	}
-	if len(p.Password) == 0 && len(p.Hash.Hash) == 0 && p.Hash.LegacyXOR == 0 {
+	if len(prot.Password) == 0 && len(prot.Hash.Hash) == 0 && prot.Hash.LegacyXOR == 0 {
 		w.protection = nil
+		if w.tplMode {
+			w.tplProtDirty = true
+		}
 		return nil
 	}
-	w.protection = pptxCloneProtectionPtr(&p)
+	cp := pptxCloneProtectionPtr(&prot)
+	if len(cp.Hash.Hash) == 0 && cp.Hash.LegacyXOR == 0 && len(cp.Password) > 0 {
+		ph, err := hashProtectionPassword(cp.Password, "SHA-512", offCryptoDefaultSpinCount)
+		if err != nil {
+			return w.fail(err)
+		}
+		cp.Hash = ph
+		cp.Password = nil
+	}
+	w.protection = cp
+	if w.tplMode {
+		w.tplProtDirty = true
+	}
+	return nil
+}
+
+// streamWriteTemplateSlide 内部辅助函数：立即将单张幻灯片流式写出为模板模式下的新幻灯片部件并返回对应槽位
+// 入参: slide 待写出幻灯片模型, layoutName 目标版式名, reuseID 可选复用的原sldId（<=0时自动分配新ID）
+// 返回: pptxStreamSlideSlot 新建幻灯片槽位, error 写出错误
+func (w *PresentationStreamWriter) streamWriteTemplateSlide(slide Slide, layoutName string, reuseID int64) (pptxStreamSlideSlot, error) {
+	sNum := w.tplNextSlideNum
+	w.tplNextSlideNum++
+	nNum := w.tplNextNotesNum
+	w.tplNextNotesNum++
+	slideRID := "rId" + strconv.Itoa(w.tplNextPresRID)
+	w.tplNextPresRID++
+	slideID := reuseID
+	if slideID <= 0 {
+		slideID = w.tplNextSlideID
+		w.tplNextSlideID++
+	}
+	layoutTarget := w.tplDefaultLayout
+	if key := strings.ToLower(strings.TrimSpace(layoutName)); key != "" {
+		if matched, ok := w.tplLayoutByName[key]; ok && matched != "" {
+			layoutTarget = matched
+		}
+	}
+	slidePart := fmt.Sprintf("ppt/slides/slide%d.xml", sNum)
+	notesPart := fmt.Sprintf("ppt/notesSlides/notesSlide%d.xml", nNum)
+	pageBounds := gfxgo.RectXYWH(0, 0, w.width, w.height)
+	pptxStreamCollectSlideRunes(&slide, w.usedRunes)
+	if err := pptxWriteSlidePartAt(w.ctx, slide, slidePart, notesPart, sNum, slideID, w.tplPresPath, slideRID, layoutTarget, pageBounds); err != nil {
+		return pptxStreamSlideSlot{}, w.fail(err)
+	}
+	return pptxStreamSlideSlot{id: slideID, rid: slideRID}, nil
+}
+
+// DeleteSlide 在模板流式模式下按0基逻辑索引删除指定幻灯片并在封包时清理其独占孤儿部件
+// 入参: index 0基逻辑幻灯片索引
+// 返回: error 状态、非模板模式或越界错误
+func (w *PresentationStreamWriter) DeleteSlide(index int) error {
+	if w == nil || w.closed {
+		return os.ErrClosed
+	}
+	if w.stickyErr != nil {
+		return w.stickyErr
+	}
+	if !w.tplMode {
+		return w.fail(fmt.Errorf("%w: DeleteSlide requires template stream mode", errors.ErrUnsupported))
+	}
+	if index < 0 || index >= len(w.tplSlides) {
+		return w.fail(fmt.Errorf("%w: slide index %d out of [0,%d)", ErrOutOfRange, index, len(w.tplSlides)))
+	}
+	slot := w.tplSlides[index]
+	if slot.isOrig && slot.origPart != "" {
+		w.tplRemovedOrigSlides = append(w.tplRemovedOrigSlides, slot.origPart)
+	}
+	w.tplSlides = append(w.tplSlides[:index], w.tplSlides[index+1:]...)
+	for i := range w.sections {
+		w.sections[i].SlideIndices = pptxShiftIndicesOnDelete(w.sections[i].SlideIndices, index)
+	}
+	for i := range w.customShows {
+		w.customShows[i].SlideIndices = pptxShiftIndicesOnDelete(w.customShows[i].SlideIndices, index)
+	}
+	w.tplSlidesDirty = true
+	return nil
+}
+
+// ReplaceSlide 在模板流式模式下将指定0基逻辑索引处的幻灯片替换为新幻灯片并清理旧页独占孤儿部件
+// 入参: index 0基逻辑幻灯片索引, slide 新幻灯片模型
+// 返回: error 状态、非模板模式、越界或写出错误
+func (w *PresentationStreamWriter) ReplaceSlide(index int, slide Slide) error {
+	if w == nil || w.closed {
+		return os.ErrClosed
+	}
+	if w.stickyErr != nil {
+		return w.stickyErr
+	}
+	if !w.tplMode {
+		return w.fail(fmt.Errorf("%w: ReplaceSlide requires template stream mode", errors.ErrUnsupported))
+	}
+	if index < 0 || index >= len(w.tplSlides) {
+		return w.fail(fmt.Errorf("%w: slide index %d out of [0,%d)", ErrOutOfRange, index, len(w.tplSlides)))
+	}
+	oldSlot := w.tplSlides[index]
+	newSlot, err := w.streamWriteTemplateSlide(slide, slide.LayoutName, oldSlot.id)
+	if err != nil {
+		return err
+	}
+	if oldSlot.isOrig && oldSlot.origPart != "" {
+		w.tplRemovedOrigSlides = append(w.tplRemovedOrigSlides, oldSlot.origPart)
+	}
+	w.tplSlides[index] = newSlot
+	w.tplSlidesDirty = true
+	return nil
+}
+
+// InsertSlide 在模板流式模式下将新幻灯片流式写出并插入至指定0基逻辑索引位置（0..当前页数）
+// 入参: index 0基插入位置索引, slide 新幻灯片模型
+// 返回: error 状态、非模板模式、越界或写出错误
+func (w *PresentationStreamWriter) InsertSlide(index int, slide Slide) error {
+	if w == nil || w.closed {
+		return os.ErrClosed
+	}
+	if w.stickyErr != nil {
+		return w.stickyErr
+	}
+	if !w.tplMode {
+		return w.fail(fmt.Errorf("%w: InsertSlide requires template stream mode", errors.ErrUnsupported))
+	}
+	if index < 0 || index > len(w.tplSlides) {
+		return w.fail(fmt.Errorf("%w: slide insert index %d out of [0,%d]", ErrOutOfRange, index, len(w.tplSlides)))
+	}
+	newSlot, err := w.streamWriteTemplateSlide(slide, slide.LayoutName, 0)
+	if err != nil {
+		return err
+	}
+	w.tplSlides = append(w.tplSlides, pptxStreamSlideSlot{})
+	copy(w.tplSlides[index+1:], w.tplSlides[index:])
+	w.tplSlides[index] = newSlot
+	for i := range w.sections {
+		w.sections[i].SlideIndices = pptxShiftIndicesOnInsert(w.sections[i].SlideIndices, index)
+	}
+	for i := range w.customShows {
+		w.customShows[i].SlideIndices = pptxShiftIndicesOnInsert(w.customShows[i].SlideIndices, index)
+	}
+	w.tplSlidesDirty = true
 	return nil
 }
 
@@ -971,34 +1504,22 @@ func (w *PresentationStreamWriter) WriteSlideWithLayout(slide Slide, layoutName 
 		return w.stickyErr
 	}
 	w.slideCount++
-	pageBounds := gfxgo.RectXYWH(0, 0, w.width, w.height)
 	if w.tplMode {
-		sNum := w.tplNextSlideNum
-		w.tplNextSlideNum++
-		nNum := w.tplNextNotesNum
-		w.tplNextNotesNum++
-		slideRID := "rId" + strconv.Itoa(w.tplNextPresRID)
-		w.tplNextPresRID++
-		slideID := w.tplNextSlideID
-		w.tplNextSlideID++
-		layoutTarget := w.tplDefaultLayout
-		if key := strings.ToLower(strings.TrimSpace(layoutName)); key != "" {
-			if matched, ok := w.tplLayoutByName[key]; ok && matched != "" {
-				layoutTarget = matched
-			}
+		slot, err := w.streamWriteTemplateSlide(slide, layoutName, 0)
+		if err != nil {
+			return err
 		}
-		slidePart := fmt.Sprintf("ppt/slides/slide%d.xml", sNum)
-		notesPart := fmt.Sprintf("ppt/notesSlides/notesSlide%d.xml", nNum)
-		if err := pptxWriteSlidePartAt(w.ctx, slide, slidePart, notesPart, sNum, w.tplPresPath, slideRID, layoutTarget, pageBounds); err != nil {
-			return w.fail(err)
-		}
-		w.tplAddedSlides = append(w.tplAddedSlides, pptxPresSlideEntry{id: slideID, rid: slideRID})
+		w.tplSlides = append(w.tplSlides, slot)
+		w.tplSlidesDirty = true
 		return nil
 	}
+	pptxStreamCollectSlideRunes(&slide, w.usedRunes)
+	pageBounds := gfxgo.RectXYWH(0, 0, w.width, w.height)
 	slideRID := "rId" + strconv.Itoa(1000+w.slideCount)
 	w.slideRelIDs = append(w.slideRelIDs, slideRID)
+	realSlideID := int64(256 + w.slideCount - 1)
 	layoutTarget := pptxStreamResolveLayoutTarget(w.masters, w.layoutTargets, slide.layoutRef, layoutName)
-	if err := pptxWriteSlidePartExt(w.ctx, slide, w.slideCount, "ppt/presentation.xml", slideRID, layoutTarget, pageBounds); err != nil {
+	if err := pptxWriteSlidePartExt(w.ctx, slide, w.slideCount, realSlideID, "ppt/presentation.xml", slideRID, layoutTarget, pageBounds); err != nil {
 		return w.fail(err)
 	}
 	return nil
@@ -1017,6 +1538,9 @@ func (w *PresentationStreamWriter) Abort() {
 		w.sw.closed = true
 	}
 	if w.sink != nil {
+		if w.sink.outCW != nil && w.sink.outCW.n > w.bytesWritten {
+			w.bytesWritten = w.sink.outCW.n
+		}
 		w.sink.Abort()
 	}
 }
@@ -1041,6 +1565,9 @@ func (w *PresentationStreamWriter) CloseContext(ctx context.Context) error {
 	abort := func(err error) error {
 		w.stickyErr = err
 		if w.sink != nil {
+			if w.sink.outCW != nil && w.sink.outCW.n > w.bytesWritten {
+				w.bytesWritten = w.sink.outCW.n
+			}
 			w.sink.Abort()
 		}
 		return err
@@ -1057,16 +1584,120 @@ func (w *PresentationStreamWriter) CloseContext(ctx context.Context) error {
 			w.tplNextPresRID++
 			return rid
 		}
-		embFontXML, err := pptxWriteEmbeddedFonts(w.ctx, w.tplPresPath, w.embeddedFonts, nil, allocPresRID)
+		orphans := pptxStreamCollectOrphanParts(w.tplPkg, w.tplPresPath, w.tplSlides, w.tplRemovedOrigSlides)
+		needSubsetRunes := false
+		for _, ef := range w.embeddedFonts {
+			if ef.Subset {
+				needSubsetRunes = true
+				break
+			}
+		}
+		if needSubsetRunes {
+			pptxStreamCollectTemplateRunes(w.tplPkg, w.tplPresPath, w.tplSlides, orphans, w.usedRunes)
+		}
+		newEmbFontXML, err := pptxWriteEmbeddedFonts(w.ctx, w.tplPresPath, w.embeddedFonts, w.usedRunes, allocPresRID)
 		if err != nil {
 			return abort(err)
 		}
+		embFontXML, dropPresRelIDs, orphanFontParts := pptxStreamMergeEmbeddedFontsXML(w.tplPkg, w.tplPresPath, w.tplOrigPresXML, newEmbFontXML)
 		skipPresRelTypes := make(map[string]bool)
 		managedParts := map[string]bool{
 			normalizeOPCPartName(w.tplPresPath): true,
 			"docprops/core.xml":                 true,
 			"docprops/app.xml":                  true,
 			"docprops/custom.xml":               true,
+		}
+		for p := range orphans {
+			managedParts[p] = true
+		}
+		for _, fp := range orphanFontParts {
+			managedParts[normalizeOPCPartName(fp)] = true
+		}
+		if w.tplThemeDirty && w.theme != nil {
+			themeBytes, terr := w.theme.MarshalXMLBytes()
+			if terr != nil {
+				return abort(terr)
+			}
+			presThemeNorm := normalizeOPCPartName(w.tplPresThemePath)
+			masterThemeNorm := normalizeOPCPartName(w.tplMasterThemePath)
+			writeThemePart := func(target string) error {
+				if err := w.ctx.sink.addPart(target, pptxCTTheme, themeBytes); err != nil {
+					return err
+				}
+				managedParts[normalizeOPCPartName(target)] = true
+				return nil
+			}
+			switch {
+			case masterThemeNorm != "":
+				if err := writeThemePart(w.tplMasterThemePath); err != nil {
+					return abort(err)
+				}
+				if presThemeNorm == "" {
+					relTgt := pptxResolveRelativeTarget(w.tplPresPath, "/"+w.tplMasterThemePath, "", w.tplPresPath)
+					w.ctx.sink.addPartRel(w.tplPresPath, allocPresRID(), relTypeTheme, relTgt, "")
+				} else if presThemeNorm != masterThemeNorm {
+					if w.tplOtherThemeParts[presThemeNorm] {
+						relTgt := pptxResolveRelativeTarget(w.tplPresPath, "/"+w.tplMasterThemePath, "", w.tplPresPath)
+						w.ctx.sink.addPartRel(w.tplPresPath, allocPresRID(), relTypeTheme, relTgt, "")
+						skipPresRelTypes[relTypeTheme] = true
+					} else if err := writeThemePart(w.tplPresThemePath); err != nil {
+						return abort(err)
+					}
+				}
+			case presThemeNorm != "":
+				if w.tplOtherThemeParts[presThemeNorm] {
+					freshTheme := pptxStreamAllocFreshThemePart(w.tplPkg)
+					if err := writeThemePart(freshTheme); err != nil {
+						return abort(err)
+					}
+					relTgt := pptxResolveRelativeTarget(w.tplPresPath, "/"+freshTheme, "", w.tplPresPath)
+					w.ctx.sink.addPartRel(w.tplPresPath, allocPresRID(), relTypeTheme, relTgt, "")
+					skipPresRelTypes[relTypeTheme] = true
+					if w.tplDefaultMaster != "" {
+						mRelTgt := pptxResolveRelativeTarget(w.tplDefaultMaster, "/"+freshTheme, "", w.tplDefaultMaster)
+						w.ctx.sink.addPartRel(w.tplDefaultMaster, pptxStreamAllocNextPartRID(w.tplPkg, w.tplDefaultMaster), relTypeTheme, mRelTgt, "")
+					}
+				} else if err := writeThemePart(w.tplPresThemePath); err != nil {
+					return abort(err)
+				}
+			default:
+				freshTheme := pptxStreamAllocFreshThemePart(w.tplPkg)
+				if err := writeThemePart(freshTheme); err != nil {
+					return abort(err)
+				}
+				relTgt := pptxResolveRelativeTarget(w.tplPresPath, "/"+freshTheme, "", w.tplPresPath)
+				w.ctx.sink.addPartRel(w.tplPresPath, allocPresRID(), relTypeTheme, relTgt, "")
+				if w.tplDefaultMaster != "" {
+					mRelTgt := pptxResolveRelativeTarget(w.tplDefaultMaster, "/"+freshTheme, "", w.tplDefaultMaster)
+					w.ctx.sink.addPartRel(w.tplDefaultMaster, pptxStreamAllocNextPartRID(w.tplPkg, w.tplDefaultMaster), relTypeTheme, mRelTgt, "")
+				}
+			}
+		}
+		if w.tplPresPropsDirty {
+			ppPart := w.tplPresPropsPath
+			if ppPart == "" {
+				ppPart = "ppt/presProps.xml"
+			}
+			if err := w.ctx.sink.addPart(ppPart, pptxCTPresProps, pptxBuildPresPropsXML(w.presProps)); err != nil {
+				return abort(err)
+			}
+			relTgt := pptxResolveRelativeTarget(w.tplPresPath, "/"+ppPart, "", w.tplPresPath)
+			w.ctx.sink.addPartRel(w.tplPresPath, allocPresRID(), pptxRelTypePresProps, relTgt, "")
+			managedParts[normalizeOPCPartName(ppPart)] = true
+			skipPresRelTypes[pptxRelTypePresProps] = true
+		}
+		if w.tplViewPropsDirty {
+			vpPart := w.tplViewPropsPath
+			if vpPart == "" {
+				vpPart = "ppt/viewProps.xml"
+			}
+			if err := w.ctx.sink.addPart(vpPart, pptxCTViewProps, pptxBuildViewPropsXML(w.viewProps)); err != nil {
+				return abort(err)
+			}
+			relTgt := pptxResolveRelativeTarget(w.tplPresPath, "/"+vpPart, "", w.tplPresPath)
+			w.ctx.sink.addPartRel(w.tplPresPath, allocPresRID(), pptxRelTypeViewProps, relTgt, "")
+			managedParts[normalizeOPCPartName(vpPart)] = true
+			skipPresRelTypes[pptxRelTypeViewProps] = true
 		}
 		if w.ctx.wroteLegacyComments && len(w.ctx.legacyAuthors) > 0 {
 			if err := w.ctx.sink.addPart("ppt/commentAuthors.xml", pptxCTCommentAuthors, pptxBuildLegacyCommentAuthorsXML(w.ctx.legacyAuthors)); err != nil {
@@ -1090,13 +1721,68 @@ func (w *PresentationStreamWriter) CloseContext(ctx context.Context) error {
 			}
 			skipPresRelTypes[pptxRelTypeModernAuthors] = true
 		}
-		patchedPres := pptxStreamPatchTemplatePresXML(w.tplOrigPresXML, w.tplAddedSlides, embFontXML)
+		if w.tplSlidesDirty {
+			skipPresRelTypes[pptxRelTypeSlide] = true
+			for _, sl := range w.tplSlides {
+				if sl.isOrig && sl.rid != "" && sl.origRel.Target != "" {
+					w.sw.AddPartRel(w.tplPresPath, sl.rid, sl.origRel.Type, sl.origRel.Target, sl.origRel.TargetMode)
+				}
+			}
+		}
+		entries := make([]pptxPresSlideEntry, len(w.tplSlides))
+		for i, sl := range w.tplSlides {
+			entries[i] = pptxPresSlideEntry{id: sl.id, rid: sl.rid}
+		}
+		patchSpec := pptxPresPatchSpec{
+			slideEntries:    entries,
+			updateSections:  w.tplSectionsDirty || (len(w.sections) > 0 && w.tplSlidesDirty),
+			sections:        w.sections,
+			updateCustShows: w.tplCustShowsDirty || (len(w.customShows) > 0 && w.tplSlidesDirty),
+			customShows:     w.customShows,
+			updateSize:      w.tplSizeDirty,
+			width:           w.width,
+			height:          w.height,
+			sizeType:        w.sizeType,
+			updateNotesSize: w.tplNotesSizeDirty,
+			notesWidth:      w.notesWidth,
+			notesHeight:     w.notesHeight,
+			updateFirstNum:  w.tplFirstNumDirty,
+			firstSlideNum:   w.firstSlideNum,
+			updateEmbFonts:  len(embFontXML) > 0,
+			embeddedFontXML: embFontXML,
+			updateProt:      w.tplProtDirty,
+			prot:            w.protection,
+		}
+		patchedPres, ok := pptxPatchPresentationXML(w.tplOrigPresXML, patchSpec)
+		if !ok {
+			patchedPres = w.tplOrigPresXML
+		}
 		if err := w.sw.AddPart(w.tplPresPath, w.tplPresCT, patchedPres); err != nil {
 			return abort(err)
 		}
 		w.sw.AddRootRel("rId1", relTypeOfficeDocument, w.tplPresPath)
 		if err := w.sw.mergePreservedPartRels(w.tplPkg, w.tplPresPath, skipPresRelTypes); err != nil {
 			return abort(err)
+		}
+		liveSlideRIDs := make(map[string]bool, len(w.tplSlides))
+		for _, sl := range w.tplSlides {
+			if sl.rid != "" {
+				liveSlideRIDs[sl.rid] = true
+			}
+		}
+		presRelKey := cleanOPCPartPath(w.tplPresPath)
+		if curRels := w.sw.partRels[presRelKey]; len(curRels) > 0 {
+			filtered := curRels[:0]
+			for _, r := range curRels {
+				if dropPresRelIDs[r.ID] {
+					continue
+				}
+				if pptxRelMatches(r.Type, pptxRelTypeSlide, "/slide") && !liveSlideRIDs[r.ID] {
+					continue
+				}
+				filtered = append(filtered, r)
+			}
+			w.sw.partRels[presRelKey] = filtered
 		}
 		managedRootRels := map[string]bool{
 			relTypeOfficeDocument:       true,
@@ -1109,6 +1795,44 @@ func (w *PresentationStreamWriter) CloseContext(ctx context.Context) error {
 			return abort(err)
 		}
 	} else {
+		for _, m := range w.masters {
+			if m == nil {
+				continue
+			}
+			for _, ph := range m.Placeholders {
+				pptxCollectSingleElementRunes(ph, w.usedRunes)
+			}
+			for i := range m.Elements {
+				pptxCollectSingleElementRunes(&m.Elements[i], w.usedRunes)
+			}
+			for _, lay := range m.Layouts {
+				if lay == nil {
+					continue
+				}
+				for _, ph := range lay.Placeholders {
+					pptxCollectSingleElementRunes(ph, w.usedRunes)
+				}
+				for i := range lay.Elements {
+					pptxCollectSingleElementRunes(&lay.Elements[i], w.usedRunes)
+				}
+			}
+		}
+		if w.notesMaster != nil {
+			for _, ph := range w.notesMaster.Placeholders {
+				pptxCollectSingleElementRunes(ph, w.usedRunes)
+			}
+			for i := range w.notesMaster.Elements {
+				pptxCollectSingleElementRunes(&w.notesMaster.Elements[i], w.usedRunes)
+			}
+		}
+		if w.handoutMaster != nil {
+			for _, ph := range w.handoutMaster.Placeholders {
+				pptxCollectSingleElementRunes(ph, w.usedRunes)
+			}
+			for i := range w.handoutMaster.Elements {
+				pptxCollectSingleElementRunes(&w.handoutMaster.Elements[i], w.usedRunes)
+			}
+		}
 		spec := pptxScaffoldSpec{
 			width:               w.width,
 			height:              w.height,
@@ -1129,6 +1853,7 @@ func (w *PresentationStreamWriter) CloseContext(ctx context.Context) error {
 			sections:            w.sections,
 			customShows:         w.customShows,
 			embeddedFonts:       w.embeddedFonts,
+			usedRunes:           w.usedRunes,
 			prot:                w.protection,
 		}
 		if err := pptxWriteScaffoldParts(w.ctx, spec); err != nil {
@@ -1168,11 +1893,14 @@ func (w *PresentationStreamWriter) CloseContext(ctx context.Context) error {
 	return nil
 }
 
-// BytesWritten 返回关闭完成后实际写入底层目标Writer的总字节数
+// BytesWritten 返回实际已写入底层目标Writer的总字节数（含写错或Abort中止前已落盘字节）
 // 返回: int64 已写入字节数
 func (w *PresentationStreamWriter) BytesWritten() int64 {
 	if w == nil {
 		return 0
+	}
+	if w.sink != nil && w.sink.outCW != nil && w.sink.outCW.n > w.bytesWritten {
+		return w.sink.outCW.n
 	}
 	return w.bytesWritten
 }
@@ -1194,8 +1922,21 @@ func (r *Reader) SlideCount() (int, error) {
 // 入参: index 0基幻灯片索引
 // 返回: *Slide 幻灯片模型, error 状态、格式、越界或解析错误
 func (r *Reader) ReadSlide(index int) (*Slide, error) {
+	return r.ReadSlideContext(context.Background(), index)
+}
+
+// ReadSlideContext 携带Context按需独立解析并返回指定0基索引的单张幻灯片而不永久驻留提供者缓存
+// 入参: ctx 取消Context，nil采用Background, index 0基幻灯片索引
+// 返回: *Slide 幻灯片模型, error 状态、取消、格式、越界或解析错误
+func (r *Reader) ReadSlideContext(ctx context.Context, index int) (*Slide, error) {
 	if r == nil || r.isClosed() {
 		return nil, os.ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	prov, ok := r.provider.(*pptxProvider)
 	if !ok || prov == nil {

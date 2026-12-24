@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 
 	"github.com/xiaoqidun/gfxgo"
@@ -126,10 +127,11 @@ var cffStandardEncoding = func() [256]string {
 	return names
 }()
 
-// cffPrivate 保存CFF私有字典的字宽基准及局部子程序
+// cffPrivate 保存CFF私有字典的字宽基准、默认变体索引及局部子程序
 type cffPrivate struct {
 	defaultWidth float64
 	nominalWidth float64
+	vsIndex      int
 	localSubrs   [][]byte
 }
 
@@ -140,39 +142,50 @@ type cffFontDictEntry struct {
 	private cffPrivate
 }
 
-// cffProgram 保存解析后的CFF 1.0字形程序及映射表
+// cffProgram 保存解析后的CFF 1.0或CFF2字形程序及映射表
 type cffProgram struct {
 	name        string
 	cid         bool
+	isCFF2      bool
 	fontMatrix  [6]float64
 	charStrings [][]byte
 	globalSubrs [][]byte
 	private     cffPrivate
 	fontDicts   []cffFontDictEntry
-	fdSelect    []uint8
+	fdSelect    []uint16
+	vstore      *itemVariationStore
 	nameToGID   map[string]uint16
 	cidToGID    map[uint16]uint16
 }
 
-// type2VM 执行CFF Type2字形字节码并构建gfxgo.Path
+// type2VM 执行CFF Type2或CFF2字形字节码并构建gfxgo.Path
 type type2VM struct {
 	prog        *cffProgram
 	localSubrs  [][]byte
 	globalSubrs [][]byte
+	vstore      *itemVariationStore
+	coords      []float64
 	mat         [6]float64
 	pb          gfxgo.PathBuilder
-	stack       [64]float64
+	stack       [513]float64
 	n           int
 	transient   [32]float64
 	x, y        float64
 	open        bool
 	hasWidth    bool
+	isCFF2      bool
+	vsIndex     int
 	stems       int
 	width       float64
 	nominal     float64
 	widthOnly   bool
 	steps       int
 	seacDepth   int
+	traceOnly   bool
+	usedRandom  bool
+	usedGlobal  []bool
+	usedLocal   []bool
+	onSeacGID   func(uint16)
 }
 
 // parseBareCFFFace 解析裸CFF字体程序并构造Face
@@ -348,6 +361,260 @@ func loadCFFPrivate(data []byte, dict map[int][]float64) cffPrivate {
 		}
 	}
 	return priv
+}
+
+// parseCFF2Program 解析OpenType CFF2可变轮廓表为可执行字形程序
+// 入参: data CFF2表原始字节切片, unitsPerEm 字体每EM设计单位数
+// 返回: *cffProgram 解析后的CFF2字形程序, error 格式或结构错误
+func parseCFF2Program(data []byte, unitsPerEm uint16) (*cffProgram, error) {
+	if len(data) < 5 || data[0] != 2 {
+		return nil, fmt.Errorf("invalid CFF2 header")
+	}
+	hdrSize := int(data[2])
+	topDictLen := int(binary.BigEndian.Uint16(data[3:5]))
+	if hdrSize < 5 || hdrSize+topDictLen > len(data) {
+		return nil, fmt.Errorf("invalid CFF2 header or Top DICT bounds")
+	}
+	topDict, err := parseCFF2Dict(data[hdrSize : hdrSize+topDictLen])
+	if err != nil {
+		return nil, err
+	}
+	globalSubrs, _, err := readCFF2Index(data, hdrSize+topDictLen)
+	if err != nil {
+		return nil, err
+	}
+	csOff, ok := cffDictInt(topDict, 17)
+	if !ok || csOff < 0 || csOff >= len(data) {
+		return nil, fmt.Errorf("missing CFF2 CharStrings")
+	}
+	charStrings, _, err := readCFF2Index(data, csOff)
+	if err != nil {
+		return nil, err
+	}
+	inv := 0.001
+	if unitsPerEm > 0 {
+		inv = 1.0 / float64(unitsPerEm)
+	}
+	prog := &cffProgram{
+		isCFF2:      true,
+		fontMatrix:  [6]float64{inv, 0, 0, inv, 0, 0},
+		charStrings: charStrings,
+		globalSubrs: globalSubrs,
+		nameToGID:   make(map[string]uint16),
+		cidToGID:    make(map[uint16]uint16),
+	}
+	if mat := topDict[1207]; len(mat) == 6 {
+		for i := 0; i < 6; i++ {
+			prog.fontMatrix[i] = mat[i]
+		}
+	}
+	if vsOff, ok := cffDictInt(topDict, 24); ok && vsOff > 0 && len(data) > 2 && vsOff < len(data)-2 {
+		vsLen := int(binary.BigEndian.Uint16(data[vsOff : vsOff+2]))
+		if vsLen >= 8 && vsLen <= len(data)-vsOff-2 {
+			prog.vstore = parseItemVariationStore(data[vsOff+2 : vsOff+2+vsLen])
+		} else {
+			prog.vstore = parseItemVariationStore(data[vsOff+2:])
+		}
+	}
+	if fdArrOff, ok := cffDictInt(topDict, 1236); ok && fdArrOff > 0 && fdArrOff < len(data) {
+		fdRaw, _, err := readCFF2Index(data, fdArrOff)
+		if err == nil && len(fdRaw) > 0 {
+			prog.cid = true
+			prog.fontDicts = make([]cffFontDictEntry, len(fdRaw))
+			for i, entry := range fdRaw {
+				fdDict, derr := parseCFF2Dict(entry)
+				if derr != nil {
+					continue
+				}
+				if m := fdDict[1207]; len(m) == 6 {
+					for k := 0; k < 6; k++ {
+						prog.fontDicts[i].matrix[k] = m[k]
+					}
+					prog.fontDicts[i].hasMat = true
+				}
+				prog.fontDicts[i].private = loadCFF2Private(data, fdDict)
+			}
+		}
+	}
+	if fdSelOff, ok := cffDictInt(topDict, 1237); ok && fdSelOff > 0 && fdSelOff < len(data) {
+		prog.fdSelect = parseCFF2FDSelect(data, fdSelOff, len(charStrings))
+	} else if len(prog.fontDicts) == 1 {
+		prog.private = prog.fontDicts[0].private
+		if prog.fontDicts[0].hasMat {
+			prog.fontMatrix = mulAffine(prog.fontMatrix, prog.fontDicts[0].matrix)
+		}
+		prog.cid = false
+	}
+	return prog, nil
+}
+
+// readCFF2Index 读取CFF2 32位计数INDEX结构并返回条目切片及结束偏移
+// 入参: data CFF2完整字节切片, offset INDEX起始字节偏移
+// 返回: [][]byte INDEX条目字节切片列表, int INDEX结束后的字节偏移, error 截断或越界错误
+func readCFF2Index(data []byte, offset int) ([][]byte, int, error) {
+	if offset < 0 || offset > len(data)-4 {
+		return nil, 0, fmt.Errorf("truncated CFF2 index")
+	}
+	count := uint64(binary.BigEndian.Uint32(data[offset:]))
+	if count == 0 {
+		return nil, offset + 4, nil
+	}
+	if count > 1<<20 || offset > len(data)-5 {
+		return nil, 0, fmt.Errorf("invalid CFF2 index header")
+	}
+	offSize := int(data[offset+4])
+	if offSize < 1 || offSize > 4 {
+		return nil, 0, fmt.Errorf("invalid CFF2 offSize")
+	}
+	offTableEnd := uint64(offset) + 5 + (count+1)*uint64(offSize)
+	if offTableEnd > uint64(len(data)) {
+		return nil, 0, fmt.Errorf("truncated CFF2 index offsets")
+	}
+	readOff := func(i uint64) uint64 {
+		pos := offset + 5 + int(i)*offSize
+		var v uint64
+		for k := 0; k < offSize; k++ {
+			v = (v << 8) | uint64(data[pos+k])
+		}
+		return v
+	}
+	base := int(offTableEnd) - 1
+	avail := uint64(len(data) - base)
+	items := make([][]byte, int(count))
+	prev := readOff(0)
+	for i := uint64(0); i < count; i++ {
+		next := readOff(i + 1)
+		if prev < 1 || next < prev || next > avail {
+			return nil, 0, fmt.Errorf("invalid CFF2 index entry bounds")
+		}
+		items[i] = data[uint64(base)+prev : uint64(base)+next]
+		prev = next
+	}
+	return items, base + int(prev), nil
+}
+
+// parseCFF2Dict 解码CFF2 Top/Font/Private DICT键值对（兼容vsindex/blend/vstore操作符）
+// 入参: data DICT原始字节切片
+// 返回: map[int][]float64 操作码到操作数切片映射, error 截断或非法字节错误
+func parseCFF2Dict(data []byte) (map[int][]float64, error) {
+	dict := make(map[int][]float64)
+	var operands []float64
+	for pos := 0; pos < len(data); {
+		b := data[pos]
+		pos++
+		switch {
+		case b <= 24:
+			op := int(b)
+			if b == 12 {
+				if pos >= len(data) {
+					return nil, fmt.Errorf("truncated CFF2 escaped operator")
+				}
+				op = 1200 + int(data[pos])
+				pos++
+			}
+			cp := make([]float64, len(operands))
+			copy(cp, operands)
+			dict[op] = cp
+			operands = operands[:0]
+		case b == 28:
+			if pos+2 > len(data) {
+				return nil, fmt.Errorf("truncated CFF2 int16")
+			}
+			operands = append(operands, float64(int16(binary.BigEndian.Uint16(data[pos:]))))
+			pos += 2
+		case b == 29:
+			if pos+4 > len(data) {
+				return nil, fmt.Errorf("truncated CFF2 int32")
+			}
+			operands = append(operands, float64(int32(binary.BigEndian.Uint32(data[pos:]))))
+			pos += 4
+		case b == 30:
+			val, next, err := parseCFFReal(data, pos)
+			if err != nil {
+				return nil, err
+			}
+			operands = append(operands, val)
+			pos = next
+		case b >= 32 && b <= 246:
+			operands = append(operands, float64(int(b)-139))
+		case b >= 247 && b <= 250:
+			if pos >= len(data) {
+				return nil, fmt.Errorf("truncated CFF2 pos int")
+			}
+			operands = append(operands, float64((int(b)-247)*256+int(data[pos])+108))
+			pos++
+		case b >= 251 && b <= 254:
+			if pos >= len(data) {
+				return nil, fmt.Errorf("truncated CFF2 neg int")
+			}
+			operands = append(operands, float64(-(int(b)-251)*256-int(data[pos])-108))
+			pos++
+		default:
+			return nil, fmt.Errorf("invalid CFF2 dict byte %d", b)
+		}
+	}
+	return dict, nil
+}
+
+// loadCFF2Private 加载CFF2私有字典的默认vsindex及CFF2格式局部子程序INDEX
+// 入参: data CFF2完整字节切片, dict 已解析的Font DICT映射
+// 返回: cffPrivate 解析后的私有字典结构
+func loadCFF2Private(data []byte, dict map[int][]float64) cffPrivate {
+	var priv cffPrivate
+	vals := dict[18]
+	if len(vals) < 2 {
+		return priv
+	}
+	size := int(vals[0])
+	off := int(vals[1])
+	if size <= 0 || off < 0 || off > len(data) || size > len(data)-off {
+		return priv
+	}
+	pdict, err := parseCFF2Dict(data[off : off+size])
+	if err != nil {
+		return priv
+	}
+	if vsIdx, ok := cffDictInt(pdict, 22); ok && vsIdx >= 0 {
+		priv.vsIndex = vsIdx
+	}
+	if subrOff, ok := cffDictInt(pdict, 19); ok && subrOff > 0 && subrOff < len(data)-off {
+		if subrs, _, err := readCFF2Index(data, off+subrOff); err == nil {
+			priv.localSubrs = subrs
+		}
+	}
+	return priv
+}
+
+// parseCFF2FDSelect 解析CFF2 FDSelect表（支持Format 0、Format 3及32位Format 4）
+// 入参: data CFF2完整字节切片, offset FDSelect表起始偏移, count 字形总数
+// 返回: []uint16 按GID索引的FD数组下标表
+func parseCFF2FDSelect(data []byte, offset, count int) []uint16 {
+	if offset < 0 || offset >= len(data) {
+		return make([]uint16, count)
+	}
+	if data[offset] != 4 {
+		return parseCFFFDSelect(data, offset, count)
+	}
+	res := make([]uint16, count)
+	pos := offset + 1
+	if pos > len(data)-4 {
+		return res
+	}
+	nRanges := uint64(binary.BigEndian.Uint32(data[pos:]))
+	pos += 4
+	if nRanges > uint64(len(data))/6 || uint64(pos)+nRanges*6+4 > uint64(len(data)) {
+		return res
+	}
+	for i := uint64(0); i < nRanges; i++ {
+		first := uint64(binary.BigEndian.Uint32(data[pos:]))
+		fd := binary.BigEndian.Uint16(data[pos+4:])
+		nextFirst := uint64(binary.BigEndian.Uint32(data[pos+6:]))
+		pos += 6
+		for g := first; g < nextFirst && g < uint64(count); g++ {
+			res[g] = fd
+		}
+	}
+	return res
 }
 
 // readCFFIndex 读取CFF INDEX结构并返回条目切片及结束偏移
@@ -565,9 +832,9 @@ func parseCFFCharset(data []byte, offset, count int) []uint16 {
 
 // parseCFFFDSelect 解析CID字体每个字形对应的FD索引
 // 入参: data CFF完整字节切片, offset FDSelect表起始偏移, count 字形总数
-// 返回: []uint8 按GID索引的FD数组下标表
-func parseCFFFDSelect(data []byte, offset, count int) []uint8 {
-	res := make([]uint8, count)
+// 返回: []uint16 按GID索引的FD数组下标表
+func parseCFFFDSelect(data []byte, offset, count int) []uint16 {
+	res := make([]uint16, count)
 	if offset < 0 || offset >= len(data) {
 		return res
 	}
@@ -576,11 +843,11 @@ func parseCFFFDSelect(data []byte, offset, count int) []uint8 {
 	switch format {
 	case 0:
 		for i := 0; i < count && pos < len(data); i++ {
-			res[i] = data[pos]
+			res[i] = uint16(data[pos])
 			pos++
 		}
 	case 3:
-		if pos+2 > len(data) {
+		if pos > len(data)-2 {
 			return res
 		}
 		nRanges := int(binary.BigEndian.Uint16(data[pos:]))
@@ -590,7 +857,7 @@ func parseCFFFDSelect(data []byte, offset, count int) []uint8 {
 		}
 		for i := 0; i < nRanges; i++ {
 			first := int(binary.BigEndian.Uint16(data[pos:]))
-			fd := data[pos+2]
+			fd := uint16(data[pos+2])
 			nextFirst := int(binary.BigEndian.Uint16(data[pos+3:]))
 			pos += 3
 			for g := first; g < nextFirst && g < count; g++ {
@@ -667,10 +934,10 @@ func (p *cffProgram) advance(gid uint16) (float64, bool) {
 	return vm.width, true
 }
 
-// outline 执行Type2 Charstring生成归一化到1-EM空间的矢量轮廓
-// 入参: gid 字形编号, baseMat 基准2x3字体矩阵
+// outlineWithVariation 执行Type2或CFF2 Charstring并在提供轴坐标时对CFF2应用blend变体插值
+// 入参: gid 字形编号, baseMat 基准2x3字体矩阵, coords 当前归一化轴坐标切片
 // 返回: gfxgo.Path 归一化矢量轮廓路径, error 字节码执行错误
-func (p *cffProgram) outline(gid uint16, baseMat [6]float64) (gfxgo.Path, error) {
+func (p *cffProgram) outlineWithVariation(gid uint16, baseMat [6]float64, coords []float64) (gfxgo.Path, error) {
 	if int(gid) >= len(p.charStrings) {
 		return gfxgo.Path{}, nil
 	}
@@ -679,7 +946,12 @@ func (p *cffProgram) outline(gid uint16, baseMat [6]float64) (gfxgo.Path, error)
 		prog:        p,
 		localSubrs:  priv.localSubrs,
 		globalSubrs: p.globalSubrs,
+		vstore:      p.vstore,
+		coords:      coords,
 		mat:         mat,
+		hasWidth:    p.isCFF2,
+		isCFF2:      p.isCFF2,
+		vsIndex:     priv.vsIndex,
 		width:       priv.defaultWidth,
 		nominal:     priv.nominalWidth,
 	}
@@ -697,6 +969,10 @@ func (p *cffProgram) outline(gid uint16, baseMat [6]float64) (gfxgo.Path, error)
 func (vm *type2VM) moveTo(dx, dy float64) {
 	vm.x += dx
 	vm.y += dy
+	if vm.traceOnly {
+		vm.open = true
+		return
+	}
 	if vm.open {
 		vm.pb.Close()
 	}
@@ -709,6 +985,10 @@ func (vm *type2VM) moveTo(dx, dy float64) {
 func (vm *type2VM) lineTo(dx, dy float64) {
 	vm.x += dx
 	vm.y += dy
+	if vm.traceOnly {
+		vm.open = true
+		return
+	}
 	if !vm.open {
 		vm.pb.MoveTo(applyFontMatrix(vm.mat, vm.x-dx, vm.y-dy))
 		vm.open = true
@@ -719,14 +999,18 @@ func (vm *type2VM) lineTo(dx, dy float64) {
 // curveTo 从当前点绘制相对三次贝塞尔曲线
 // 入参: dx1 控制点1相对X位移, dy1 控制点1相对Y位移, dx2 控制点2相对X位移, dy2 控制点2相对Y位移, dx3 终点相对X位移, dy3 终点相对Y位移
 func (vm *type2VM) curveTo(dx1, dy1, dx2, dy2, dx3, dy3 float64) {
-	if !vm.open {
-		vm.pb.MoveTo(applyFontMatrix(vm.mat, vm.x, vm.y))
-		vm.open = true
-	}
 	x1, y1 := vm.x+dx1, vm.y+dy1
 	x2, y2 := x1+dx2, y1+dy2
 	x3, y3 := x2+dx3, y2+dy3
 	vm.x, vm.y = x3, y3
+	if vm.traceOnly {
+		vm.open = true
+		return
+	}
+	if !vm.open {
+		vm.pb.MoveTo(applyFontMatrix(vm.mat, vm.x-dx1-dx2-dx3, vm.y-dy1-dy2-dy3))
+		vm.open = true
+	}
 	vm.pb.CubicTo(
 		applyFontMatrix(vm.mat, x1, y1),
 		applyFontMatrix(vm.mat, x2, y2),
@@ -975,6 +1259,9 @@ func (vm *type2VM) exec(code []byte, depth int) (bool, error) {
 			if idx < 0 || idx >= len(vm.localSubrs) {
 				return false, fmt.Errorf("Type2 local subr index out of range")
 			}
+			if idx < len(vm.usedLocal) {
+				vm.usedLocal[idx] = true
+			}
 			done, err := vm.exec(vm.localSubrs[idx], depth+1)
 			if err != nil || done {
 				return done, err
@@ -987,6 +1274,9 @@ func (vm *type2VM) exec(code []byte, depth int) (bool, error) {
 			idx := int(vm.stack[vm.n]) + subrBias(len(vm.globalSubrs))
 			if idx < 0 || idx >= len(vm.globalSubrs) {
 				return false, fmt.Errorf("Type2 global subr index out of range")
+			}
+			if idx < len(vm.usedGlobal) {
+				vm.usedGlobal[idx] = true
 			}
 			done, err := vm.exec(vm.globalSubrs[idx], depth+1)
 			if err != nil || done {
@@ -1009,6 +1299,62 @@ func (vm *type2VM) exec(code []byte, depth int) (bool, error) {
 			}
 			vm.n = 0
 			return true, nil
+		case 15:
+			if !vm.isCFF2 || vm.n < 1 {
+				return false, fmt.Errorf("unsupported Type2 operator 15")
+			}
+			vm.n--
+			rawIdx := vm.stack[vm.n]
+			if !isFinite(rawIdx) || rawIdx < 0 || rawIdx > math.MaxInt32 {
+				return false, fmt.Errorf("invalid CFF2 vsindex")
+			}
+			vm.vsIndex = int(rawIdx)
+		case 16:
+			if !vm.isCFF2 || vm.n < 1 {
+				return false, fmt.Errorf("unsupported Type2 operator 16")
+			}
+			vm.n--
+			rawBlends := vm.stack[vm.n]
+			if !isFinite(rawBlends) || rawBlends < 1 || rawBlends > float64(vm.n) || vm.vstore == nil || vm.vsIndex < 0 || vm.vsIndex >= len(vm.vstore.datas) {
+				return false, fmt.Errorf("invalid CFF2 blend state")
+			}
+			numBlends := int(rawBlends)
+			d := &vm.vstore.datas[vm.vsIndex]
+			k := len(d.regionIndexes)
+			if numBlends <= 0 || k < 0 || k > vm.n {
+				return false, fmt.Errorf("invalid CFF2 blend state")
+			}
+			if numBlends > vm.n/(k+1) {
+				return false, fmt.Errorf("CFF2 blend stack underflow")
+			}
+			need := numBlends * (k + 1)
+			base := vm.n - need
+			deltaStart := base + numBlends
+			if len(vm.coords) > 0 && k > 0 {
+				var scalarStack [32]float64
+				var scalars []float64
+				if k <= len(scalarStack) {
+					scalars = scalarStack[:k]
+				} else {
+					scalars = make([]float64, k)
+				}
+				for r, regIdx := range d.regionIndexes {
+					if int(regIdx) < len(vm.vstore.regions) {
+						scalars[r] = evalVariationRegionScalar(vm.vstore.regions[regIdx], vm.coords)
+					}
+				}
+				for i := 0; i < numBlends; i++ {
+					sum := 0.0
+					off := deltaStart + i*k
+					for r := 0; r < k; r++ {
+						if scalars[r] != 0 {
+							sum += vm.stack[off+r] * scalars[r]
+						}
+					}
+					vm.stack[base+i] += sum
+				}
+			}
+			vm.n = base + numBlends
 		case 12:
 			if pc >= len(code) {
 				return false, fmt.Errorf("truncated Type2 escape")
@@ -1033,6 +1379,17 @@ func (vm *type2VM) runSeac(adx, ady float64, bchar, achar int) {
 	}
 	bName := cffStandardEncoding[bchar]
 	aName := cffStandardEncoding[achar]
+	if vm.traceOnly {
+		if vm.onSeacGID != nil {
+			if gid, ok := vm.prog.nameToGID[bName]; ok {
+				vm.onSeacGID(gid)
+			}
+			if gid, ok := vm.prog.nameToGID[aName]; ok {
+				vm.onSeacGID(gid)
+			}
+		}
+		return
+	}
 	vm.seacDepth++
 	defer func() { vm.seacDepth-- }()
 	if gid, ok := vm.prog.nameToGID[bName]; ok && int(gid) < len(vm.prog.charStrings) {
@@ -1206,6 +1563,7 @@ func (vm *type2VM) execEscape(esc byte) error {
 			}
 		}
 	case 23:
+		vm.usedRandom = true
 		if vm.n < len(vm.stack) {
 			vm.stack[vm.n] = 0.5
 			vm.n++
@@ -1242,15 +1600,20 @@ func (vm *type2VM) execEscape(esc byte) error {
 		}
 	case 30:
 		if vm.n >= 2 {
-			n := int(vm.stack[vm.n-2])
-			j := int(vm.stack[vm.n-1])
+			rawN := vm.stack[vm.n-2]
+			rawJ := vm.stack[vm.n-1]
 			vm.n -= 2
-			if n > 0 && n <= vm.n {
-				j = ((j % n) + n) % n
-				var tmp [64]float64
-				copy(tmp[:n], vm.stack[vm.n-n:vm.n])
-				for i := 0; i < n; i++ {
-					vm.stack[vm.n-n+(i+j)%n] = tmp[i]
+			if isFinite(rawN) && isFinite(rawJ) && rawN >= 1 && rawN <= float64(vm.n) {
+				n := int(rawN)
+				if n > 0 && n <= vm.n {
+					j := int(math.Mod(rawJ, float64(n)))
+					j = ((j % n) + n) % n
+					if j != 0 {
+						sub := vm.stack[vm.n-n : vm.n]
+						slices.Reverse(sub)
+						slices.Reverse(sub[:j])
+						slices.Reverse(sub[j:])
+					}
 				}
 			}
 		}

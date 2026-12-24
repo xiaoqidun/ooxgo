@@ -409,7 +409,11 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 	typoDescent := descent
 	typoLineGap := lineGap
 	useTypoMetrics := false
+	strikeoutPos := 260.0
+	strikeoutThick := 50.0
 	if os2 := tables["OS/2"]; len(os2) >= 64 {
+		strikeoutThick = float64(int16(binary.BigEndian.Uint16(os2[26:]))) * scale
+		strikeoutPos = float64(int16(binary.BigEndian.Uint16(os2[28:]))) * scale
 		fsSelection := binary.BigEndian.Uint16(os2[62:])
 		useTypoMetrics = fsSelection&0x0080 != 0
 		if len(os2) >= 78 {
@@ -420,6 +424,8 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 			winDescent = float64(binary.BigEndian.Uint16(os2[76:])) * scale
 		}
 	}
+	underlinePos := -100.0
+	underlineThick := 50.0
 	sf := &sfntFace{
 		numHMetrics: numHMetrics,
 		hmtx:        tables["hmtx"],
@@ -428,12 +434,15 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 		sf.cmap, sf.cmapSymbolic = selectCmapSubtable(cmap)
 	}
 	if post := tables["post"]; len(post) >= 32 {
+		underlinePos = float64(int16(binary.BigEndian.Uint16(post[8:]))) * scale
+		underlineThick = float64(int16(binary.BigEndian.Uint16(post[10:]))) * scale
 		sf.postNames = parsePostNames(post, numGlyphs)
 	}
 	info := extractFaceInfo(tables, index)
 	shaping := parseSFNTShaping(tables, numGlyphs)
 	colorTbl := parseSFNTColor(tables, numGlyphs, unitsPerEm, ascent, descent)
 	variation := parseSFNTVariation(tables, numGlyphs)
+	mathTbl := parseSFNTMath(tables["MATH"])
 	if cffData := tables["CFF "]; len(cffData) >= 4 {
 		prog, err := parseCFFProgram(cffData)
 		if err != nil {
@@ -464,12 +473,60 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 			typoDescent:    typoDescent,
 			typoLineGap:    typoLineGap,
 			useTypoMetrics: useTypoMetrics,
+			underlinePos:   underlinePos,
+			underlineThick: underlineThick,
+			strikeoutPos:   strikeoutPos,
+			strikeoutThick: strikeoutThick,
 			fontMatrix:     mat,
 			sfnt:           sf,
 			cff:            prog,
 			shaping:        shaping,
 			color:          colorTbl,
 			variation:      variation,
+			math:           mathTbl,
+		}), nil
+	}
+	if cff2Data := tables["CFF2"]; len(cff2Data) >= 5 {
+		prog, err := parseCFF2Program(cff2Data, unitsPerEm)
+		if err != nil {
+			return nil, err
+		}
+		if numGlyphs == 0 {
+			numGlyphs = len(prog.charStrings)
+		}
+		mat := prog.fontMatrix
+		if mat == ([6]float64{}) {
+			inv := 1.0 / float64(unitsPerEm)
+			mat = [6]float64{inv, 0, 0, inv, 0, 0}
+		}
+		return initFaceRuntime(&Face{
+			Kind:           KindOpenTypeCFF,
+			Data:           data,
+			Info:           info,
+			faceIndex:      index,
+			unitsPerEm:     float64(unitsPerEm),
+			ascent:         ascent,
+			descent:        descent,
+			hheaAscent:     ascent,
+			hheaDescent:    descent,
+			hheaLineGap:    lineGap,
+			winAscent:      winAscent,
+			winDescent:     winDescent,
+			typoAscent:     typoAscent,
+			typoDescent:    typoDescent,
+			typoLineGap:    typoLineGap,
+			useTypoMetrics: useTypoMetrics,
+			underlinePos:   underlinePos,
+			underlineThick: underlineThick,
+			strikeoutPos:   strikeoutPos,
+			strikeoutThick: strikeoutThick,
+			fontMatrix:     mat,
+			sfnt:           sf,
+			cff:            prog,
+			shaping:        shaping,
+			color:          colorTbl,
+			variation:      variation,
+			math:           mathTbl,
 		}), nil
 	}
 	glyf := tables["glyf"]
@@ -494,11 +551,16 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 				typoDescent:    typoDescent,
 				typoLineGap:    typoLineGap,
 				useTypoMetrics: useTypoMetrics,
+				underlinePos:   underlinePos,
+				underlineThick: underlineThick,
+				strikeoutPos:   strikeoutPos,
+				strikeoutThick: strikeoutThick,
 				fontMatrix:     [6]float64{inv, 0, 0, inv, 0, 0},
 				sfnt:           sf,
 				shaping:        shaping,
 				color:          colorTbl,
 				variation:      variation,
+				math:           mathTbl,
 			}), nil
 		}
 		return nil, fmt.Errorf("SFNT font lacks glyf/loca or CFF table")
@@ -533,11 +595,16 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 		typoDescent:    typoDescent,
 		typoLineGap:    typoLineGap,
 		useTypoMetrics: useTypoMetrics,
+		underlinePos:   underlinePos,
+		underlineThick: underlineThick,
+		strikeoutPos:   strikeoutPos,
+		strikeoutThick: strikeoutThick,
 		fontMatrix:     [6]float64{inv, 0, 0, inv, 0, 0},
 		sfnt:           sf,
 		shaping:        shaping,
 		color:          colorTbl,
 		variation:      variation,
+		math:           mathTbl,
 	}), nil
 }
 
@@ -1023,13 +1090,6 @@ func (s *sfntFace) advance(gid uint16) (float64, bool) {
 		return 0, false
 	}
 	return float64(binary.BigEndian.Uint16(s.hmtx[idx*4:])), true
-}
-
-// outline 解码TrueType字形轮廓并按字体矩阵变换到1-EM空间
-// 入参: gid 字形编号, mat 2x3字体归一化矩阵
-// 返回: gfxgo.Path 归一化矢量轮廓路径, error 解码错误
-func (s *sfntFace) outline(gid uint16, mat [6]float64) (gfxgo.Path, error) {
-	return s.outlineWithVariation(gid, mat, nil, nil)
 }
 
 // outlineWithVariation 解码TrueType字形轮廓并在提供可变字体坐标时应用gvar增量插值

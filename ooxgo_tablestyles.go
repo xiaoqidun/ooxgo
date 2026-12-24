@@ -284,7 +284,17 @@ type TableStyleBorderDef struct {
 	NoLine bool
 }
 
-// TableStylePartDef 表示自定义表格样式单个分区的填充、六向边框、文字色、字族与粗斜体定义
+// TableCell3DDef 表示表格样式或单元格<a:cell3D>三维倒角与光照配置
+type TableCell3DDef struct {
+	Material    string
+	BevelPreset string
+	BevelWidth  float64
+	BevelHeight float64
+	LightRig    string
+	LightDir    string
+}
+
+// TableStylePartDef 表示自定义表格样式单个分区的填充、八向边框（含对角斜线）、三维倒角、文字色、字族与粗斜体定义
 type TableStylePartDef struct {
 	Fill      *gfxgo.Color
 	NoFill    bool
@@ -294,6 +304,9 @@ type TableStylePartDef struct {
 	Bottom    *TableStyleBorderDef
 	InsideH   *TableStyleBorderDef
 	InsideV   *TableStyleBorderDef
+	DiagTL2BR *TableStyleBorderDef
+	DiagBL2TR *TableStyleBorderDef
+	Cell3D    *TableCell3DDef
 	TextColor *gfxgo.Color
 	Bold      *bool
 	Italic    *bool
@@ -342,7 +355,7 @@ type pptTableStyleRef struct {
 	Color dmlColorSpec
 }
 
-// pptTablePartStyle 表示PowerPoint表格单个分区的填充、边框与文字样式
+// pptTablePartStyle 表示PowerPoint表格单个分区的填充、边框（含对角斜线）、三维倒角与文字样式
 type pptTablePartStyle struct {
 	Fill            dmlFill
 	FillRef         pptTableStyleRef
@@ -352,7 +365,10 @@ type pptTablePartStyle struct {
 	Bottom          dmlStroke
 	InsideH         dmlStroke
 	InsideV         dmlStroke
-	BorderRefs      [6]pptTableStyleRef
+	DiagTL2BR       dmlStroke
+	DiagBL2TR       dmlStroke
+	BorderRefs      [8]pptTableStyleRef
+	Cell3D          *TableCell3DDef
 	HasTextColor    bool
 	TextColor       dmlColorSpec
 	HasFontRefColor bool
@@ -393,6 +409,9 @@ type pptTableCellResolvedStyle struct {
 	HasFill         bool
 	Fill            ScenePaint
 	Borders         [4]*SceneStroke
+	DiagTL2BR       *SceneStroke
+	DiagBL2TR       *SceneStroke
+	Cell3D          *TableCell3DDef
 	HasTextColor    bool
 	TextColor       gfxgo.Color
 	HasBold         bool
@@ -602,6 +621,9 @@ func tableStylePartDefFromInternal(ps *pptTablePartStyle, th *themeData) *TableS
 		Bottom:    tableStyleBorderDefFromStroke(ps.Bottom, ps.BorderRefs[2], th),
 		InsideH:   tableStyleBorderDefFromStroke(ps.InsideH, ps.BorderRefs[4], th),
 		InsideV:   tableStyleBorderDefFromStroke(ps.InsideV, ps.BorderRefs[5], th),
+		DiagTL2BR: tableStyleBorderDefFromStroke(ps.DiagTL2BR, ps.BorderRefs[6], th),
+		DiagBL2TR: tableStyleBorderDefFromStroke(ps.DiagBL2TR, ps.BorderRefs[7], th),
+		Cell3D:    cloneTableCell3D(ps.Cell3D),
 		FontRef:   ps.FontRef,
 		FontLatin: ps.FontLatin,
 		FontEA:    ps.FontEA,
@@ -734,9 +756,10 @@ func appendTableStylePartXML(dst []byte, tag string, part *TableStylePartDef) []
 		return dst
 	}
 	hasTx := part.TextColor != nil || part.Bold != nil || part.Italic != nil || part.FontRef != "" || part.FontLatin != "" || part.FontEA != "" || part.FontCS != ""
-	hasBdr := part.Left != nil || part.Right != nil || part.Top != nil || part.Bottom != nil || part.InsideH != nil || part.InsideV != nil
+	hasBdr := part.Left != nil || part.Right != nil || part.Top != nil || part.Bottom != nil || part.InsideH != nil || part.InsideV != nil || part.DiagTL2BR != nil || part.DiagBL2TR != nil
 	hasFill := part.NoFill || part.Fill != nil
-	if !hasTx && !hasBdr && !hasFill {
+	has3D := part.Cell3D != nil
+	if !hasTx && !hasBdr && !hasFill && !has3D {
 		return dst
 	}
 	dst = append(dst, `<a:`...)
@@ -787,7 +810,7 @@ func appendTableStylePartXML(dst []byte, tag string, part *TableStylePartDef) []
 		}
 		dst = append(dst, `</a:tcTxStyle>`...)
 	}
-	if hasBdr || hasFill {
+	if hasBdr || hasFill || has3D {
 		dst = append(dst, `<a:tcStyle>`...)
 		if hasBdr {
 			dst = append(dst, `<a:tcBdr>`...)
@@ -797,6 +820,8 @@ func appendTableStylePartXML(dst []byte, tag string, part *TableStylePartDef) []
 			dst = appendTableStyleBorderXML(dst, "bottom", part.Bottom)
 			dst = appendTableStyleBorderXML(dst, "insideH", part.InsideH)
 			dst = appendTableStyleBorderXML(dst, "insideV", part.InsideV)
+			dst = appendTableStyleBorderXML(dst, "tl2br", part.DiagTL2BR)
+			dst = appendTableStyleBorderXML(dst, "bl2tr", part.DiagBL2TR)
 			dst = append(dst, `</a:tcBdr>`...)
 		}
 		if hasFill {
@@ -809,6 +834,9 @@ func appendTableStylePartXML(dst []byte, tag string, part *TableStylePartDef) []
 				dst = append(dst, `</a:solidFill>`...)
 			}
 			dst = append(dst, `</a:fill>`...)
+		}
+		if has3D {
+			dst = appendTableCell3DXML(dst, part.Cell3D)
 		}
 		dst = append(dst, `</a:tcStyle>`...)
 	}
@@ -1077,7 +1105,105 @@ func scanPPTTableCellTextStyle(sc *xmlScanner, ps *pptTablePartStyle) {
 	}
 }
 
-// scanPPTTableCellStyle 扫描<a:tcStyle>内的边框集合与填充定义
+// cloneTableCell3D 深拷贝表格单元格三维倒角配置指针
+// 入参: c3 源三维倒角配置指针
+// 返回: *TableCell3DDef 拷贝后的指针，源为nil返回nil
+func cloneTableCell3D(c3 *TableCell3DDef) *TableCell3DDef {
+	if c3 == nil {
+		return nil
+	}
+	cp := *c3
+	return &cp
+}
+
+// appendTableCell3DXML 序列化DrawingML <a:cell3D>三维倒角与光照配置XML片段
+// 入参: dst 目标字节缓冲, c3 单元格三维倒角配置指针
+// 返回: []byte 追加后的字节缓冲
+func appendTableCell3DXML(dst []byte, c3 *TableCell3DDef) []byte {
+	if c3 == nil {
+		return dst
+	}
+	dst = append(dst, `<a:cell3D`...)
+	if c3.Material != "" {
+		dst = append(dst, ` prstMaterial="`...)
+		dst = appendXMLEscaped(dst, c3.Material)
+		dst = append(dst, '"')
+	}
+	dst = append(dst, `><a:bevel`...)
+	if c3.BevelWidth > 0 {
+		dst = append(dst, ` w="`...)
+		dst = strconv.AppendInt(dst, ptToEMU(c3.BevelWidth), 10)
+		dst = append(dst, '"')
+	}
+	if c3.BevelHeight > 0 {
+		dst = append(dst, ` h="`...)
+		dst = strconv.AppendInt(dst, ptToEMU(c3.BevelHeight), 10)
+		dst = append(dst, '"')
+	}
+	if c3.BevelPreset != "" {
+		dst = append(dst, ` prst="`...)
+		dst = appendXMLEscaped(dst, c3.BevelPreset)
+		dst = append(dst, '"')
+	}
+	dst = append(dst, `/>`...)
+	if c3.LightRig != "" || c3.LightDir != "" {
+		rig := c3.LightRig
+		if rig == "" {
+			rig = "threePt"
+		}
+		dir := c3.LightDir
+		if dir == "" {
+			dir = "t"
+		}
+		dst = append(dst, `<a:lightRig rig="`...)
+		dst = appendXMLEscaped(dst, rig)
+		dst = append(dst, `" dir="`...)
+		dst = appendXMLEscaped(dst, dir)
+		dst = append(dst, `"/>`...)
+	}
+	return append(dst, `</a:cell3D>`...)
+}
+
+// scanPPTTableCell3D 扫描<a:cell3D>内的材质、倒角与光照组配置
+// 入参: sc 处于cell3D事件的XML扫描器
+// 返回: *TableCell3DDef 解析后的三维倒角配置
+func scanPPTTableCell3D(sc *xmlScanner) *TableCell3DDef {
+	c3 := &TableCell3DDef{
+		Material: sc.attrValue("prstMaterial"),
+	}
+	if sc.kind != xmlStart {
+		return c3
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "bevel":
+					c3.BevelPreset = sc.attrValue("prst")
+					if w, ok := parseFloatBytes(attrOrEmpty(sc, "w")); ok && w > 0 {
+						c3.BevelWidth = emuToPt(w)
+					}
+					if h, ok := parseFloatBytes(attrOrEmpty(sc, "h")); ok && h > 0 {
+						c3.BevelHeight = emuToPt(h)
+					}
+				case "lightRig":
+					c3.LightRig = sc.attrValue("rig")
+					c3.LightDir = sc.attrValue("dir")
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return c3
+}
+
+// scanPPTTableCellStyle 扫描<a:tcStyle>内的边框集合、填充定义与三维倒角
 // 入参: sc 处于tcStyle起始标签的XML扫描器, ps 目标表格分区样式
 func scanPPTTableCellStyle(sc *xmlScanner, ps *pptTablePartStyle) {
 	if sc.kind != xmlStart {
@@ -1100,6 +1226,9 @@ func scanPPTTableCellStyle(sc *xmlScanner, ps *pptTablePartStyle) {
 					ps.FillRef = scanPPTTableFillRef(sc)
 					ps.Fill = dmlFill{}
 					continue
+				case "cell3D":
+					ps.Cell3D = scanPPTTableCell3D(sc)
+					continue
 				}
 			}
 			if sc.kind == xmlStart {
@@ -1111,7 +1240,7 @@ func scanPPTTableCellStyle(sc *xmlScanner, ps *pptTablePartStyle) {
 	}
 }
 
-// scanPPTTableBorders 扫描<a:tcBdr>内的四边与内外网格边框描边样式
+// scanPPTTableBorders 扫描<a:tcBdr>内的四边、内外网格与对角斜线边框描边样式
 // 入参: sc 处于tcBdr起始标签的XML扫描器, ps 目标表格分区样式
 func scanPPTTableBorders(sc *xmlScanner, ps *pptTablePartStyle) {
 	if sc.kind != xmlStart {
@@ -1140,6 +1269,12 @@ func scanPPTTableBorders(sc *xmlScanner, ps *pptTablePartStyle) {
 					continue
 				case "insideV":
 					ps.InsideV, ps.BorderRefs[5] = scanPPTTableBorderEdge(sc)
+					continue
+				case "tl2br":
+					ps.DiagTL2BR, ps.BorderRefs[6] = scanPPTTableBorderEdge(sc)
+					continue
+				case "bl2tr":
+					ps.DiagBL2TR, ps.BorderRefs[7] = scanPPTTableBorderEdge(sc)
 					continue
 				}
 			}
@@ -1495,6 +1630,19 @@ func applyPPTTablePartToCell(dst *pptTableCellResolvedStyle, part *pptTablePartS
 		applyEdge(3, part.Left, part.BorderRefs[3])
 	} else {
 		applyEdge(3, part.InsideV, part.BorderRefs[5])
+	}
+	if ss, hasLine, clearLine := resolvePPTTableStroke(part.DiagTL2BR, part.BorderRefs[6], unitRect, theme, clrMap); clearLine {
+		dst.DiagTL2BR = nil
+	} else if hasLine {
+		dst.DiagTL2BR = ss
+	}
+	if ss, hasLine, clearLine := resolvePPTTableStroke(part.DiagBL2TR, part.BorderRefs[7], unitRect, theme, clrMap); clearLine {
+		dst.DiagBL2TR = nil
+	} else if hasLine {
+		dst.DiagBL2TR = ss
+	}
+	if part.Cell3D != nil {
+		dst.Cell3D = cloneTableCell3D(part.Cell3D)
 	}
 	if part.HasFontRefColor {
 		if c, ok := theme.resolveColor(part.FontRefColor, clrMap, nil); ok {

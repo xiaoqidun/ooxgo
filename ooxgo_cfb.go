@@ -179,6 +179,9 @@ func openCFB(r io.ReaderAt, size int64) (*cfbReader, error) {
 		return nil, err
 	}
 	entriesPerSec := int(secSize / 4)
+	if uint64(len(fatSectors)) > uint64(math.MaxInt/4)/uint64(entriesPerSec) {
+		return nil, fmt.Errorf("cfb FAT table too large")
+	}
 	c.fat = make([]uint32, 0, len(fatSectors)*entriesPerSec)
 	secBuf := make([]byte, int(secSize))
 	for _, s := range fatSectors {
@@ -193,7 +196,11 @@ func openCFB(r io.ReaderAt, size int64) (*cfbReader, error) {
 	if err != nil || len(dirSectors) == 0 {
 		return nil, fmt.Errorf("invalid cfb directory chain")
 	}
-	dirEntries := make([]cfbDirEntry, 0, len(dirSectors)*(int(secSize)/cfbDirEntrySize))
+	dirEntriesPerSec := int(secSize) / cfbDirEntrySize
+	if uint64(len(dirSectors)) > uint64(math.MaxInt)/uint64(dirEntriesPerSec) {
+		return nil, fmt.Errorf("cfb directory table too large")
+	}
+	dirEntries := make([]cfbDirEntry, 0, len(dirSectors)*dirEntriesPerSec)
 	for _, s := range dirSectors {
 		if err := c.readSectorInto(s, secBuf); err != nil {
 			return nil, err
@@ -219,8 +226,11 @@ func openCFB(r io.ReaderAt, size int64) (*cfbReader, error) {
 		if err != nil {
 			return nil, err
 		}
-		if uint32(len(mfSectors)) > numMiniFAT {
+		if uint64(len(mfSectors)) > uint64(numMiniFAT) {
 			mfSectors = mfSectors[:numMiniFAT]
+		}
+		if uint64(len(mfSectors)) > uint64(math.MaxInt/4)/uint64(entriesPerSec) {
+			return nil, fmt.Errorf("cfb miniFAT table too large")
 		}
 		c.miniFAT = make([]uint32, 0, len(mfSectors)*entriesPerSec)
 		for _, s := range mfSectors {
@@ -283,7 +293,7 @@ func cfbFollowChain(table []uint32, start uint32) ([]uint32, error) {
 	cur := start
 	limit := len(table)
 	for steps := 0; cur != cfbEndOfChain; steps++ {
-		if cur > cfbMaxRegSect || int(cur) >= len(table) || steps > limit {
+		if cur > cfbMaxRegSect || uint64(cur) >= uint64(len(table)) || steps >= limit {
 			return nil, fmt.Errorf("corrupted cfb sector chain")
 		}
 		chain = append(chain, cur)
@@ -790,6 +800,19 @@ func writePaddedStreamReader(w io.Writer, rs io.ReadSeeker, size, secSize int64,
 	return nil
 }
 
+// maxSectors 按输入总字节长度计算物理上可能存在的最大常规扇区数
+// 返回: uint64 最大常规扇区数
+func (c *cfbReader) maxSectors() uint64 {
+	if c.size <= int64(c.sectorSize) || c.sectorSize <= 0 {
+		return 0
+	}
+	n := uint64(c.size/int64(c.sectorSize)) - 1
+	if n > uint64(cfbMaxRegSect)+1 {
+		return uint64(cfbMaxRegSect) + 1
+	}
+	return n
+}
+
 // readSectorInto 读取指定普通扇区到目标缓冲区
 // 入参: sector 扇区编号, dst 目标接收缓冲区
 // 返回: error 越界或读取错误
@@ -806,30 +829,59 @@ func (c *cfbReader) readSectorInto(sector uint32, dst []byte) error {
 // 入参: hdr 512字节文件头切片, numFAT FAT扇区总数, firstDIFAT 首个外链DIFAT扇区号, numDIFAT 外链DIFAT扇区总数
 // 返回: []uint32 全部有效FAT扇区编号列表, error 读取或结构错误
 func (c *cfbReader) readDIFAT(hdr []byte, numFAT, firstDIFAT, numDIFAT uint32) ([]uint32, error) {
-	if numFAT == 0 {
-		return nil, fmt.Errorf("empty cfb FAT")
+	maxSectors := c.maxSectors()
+	if numFAT == 0 || maxSectors == 0 || uint64(numFAT) > maxSectors {
+		return nil, fmt.Errorf("invalid cfb FAT sector count")
 	}
-	fatSectors := make([]uint32, 0, numFAT)
+	if uint64(numDIFAT) > maxSectors {
+		return nil, fmt.Errorf("invalid cfb DIFAT sector count")
+	}
+	initCap := min(uint64(numFAT), uint64(cfbHeaderDIFATCnt))
+	fatSectors := make([]uint32, 0, int(initCap))
+	seenFAT := make(map[uint32]struct{}, int(initCap))
 	for i := 0; i < cfbHeaderDIFATCnt && uint32(len(fatSectors)) < numFAT; i++ {
 		s := binary.LittleEndian.Uint32(hdr[76+i*4 : 80+i*4])
 		if s > cfbMaxRegSect {
 			continue
 		}
+		if uint64(s) >= maxSectors {
+			return nil, fmt.Errorf("cfb FAT sector %d out of bounds", s)
+		}
+		if _, dup := seenFAT[s]; dup {
+			return nil, fmt.Errorf("duplicate cfb FAT sector %d", s)
+		}
+		seenFAT[s] = struct{}{}
 		fatSectors = append(fatSectors, s)
 	}
 	if numDIFAT > 0 && firstDIFAT <= cfbMaxRegSect && uint32(len(fatSectors)) < numFAT {
 		slotsPerSec := c.sectorSize/4 - 1
 		secBuf := make([]byte, c.sectorSize)
+		visited := make(map[uint32]struct{})
 		cur := firstDIFAT
 		for i := uint32(0); i < numDIFAT && cur <= cfbMaxRegSect && uint32(len(fatSectors)) < numFAT; i++ {
+			if uint64(cur) >= maxSectors {
+				return nil, fmt.Errorf("cfb DIFAT sector %d out of bounds", cur)
+			}
+			if _, seen := visited[cur]; seen {
+				return nil, fmt.Errorf("corrupted cfb DIFAT chain")
+			}
+			visited[cur] = struct{}{}
 			if err := c.readSectorInto(cur, secBuf); err != nil {
 				return nil, err
 			}
 			for j := 0; j < slotsPerSec && uint32(len(fatSectors)) < numFAT; j++ {
 				s := binary.LittleEndian.Uint32(secBuf[j*4 : j*4+4])
-				if s <= cfbMaxRegSect {
-					fatSectors = append(fatSectors, s)
+				if s > cfbMaxRegSect {
+					continue
 				}
+				if uint64(s) >= maxSectors {
+					return nil, fmt.Errorf("cfb FAT sector %d out of bounds", s)
+				}
+				if _, dup := seenFAT[s]; dup {
+					return nil, fmt.Errorf("duplicate cfb FAT sector %d", s)
+				}
+				seenFAT[s] = struct{}{}
+				fatSectors = append(fatSectors, s)
 			}
 			cur = binary.LittleEndian.Uint32(secBuf[slotsPerSec*4 : slotsPerSec*4+4])
 		}
@@ -843,7 +895,7 @@ func (c *cfbReader) readDIFAT(hdr []byte, numFAT, firstDIFAT, numDIFAT uint32) (
 // walkDirTree 中序递归遍历目录红黑树并收集全部流条目
 // 入参: entries 目录项数组, id 当前目录节点编号, prefix 当前存储路径前缀, visited 已访问节点标记切片
 func (c *cfbReader) walkDirTree(entries []cfbDirEntry, id uint32, prefix string, visited []bool) {
-	if id == cfbNoStream || int(id) >= len(entries) || visited[id] {
+	if id == cfbNoStream || uint64(id) >= uint64(len(entries)) || visited[id] {
 		return
 	}
 	visited[id] = true
@@ -1025,11 +1077,12 @@ func (m *cfbMiniReaderAt) ReadAt(p []byte, off int64) (int, error) {
 			chunk = int64(want - done)
 		}
 		msPos := int64(m.miniSectors[miniIdx])*m.miniSectorSize + miniOff
-		secIdx := int(msPos / m.sectorSize)
+		secIdx64 := msPos / m.sectorSize
 		secOff := msPos % m.sectorSize
-		if secIdx >= len(m.miniStreamSectors) {
+		if secIdx64 < 0 || uint64(secIdx64) >= uint64(len(m.miniStreamSectors)) {
 			return done, io.ErrUnexpectedEOF
 		}
+		secIdx := int(secIdx64)
 		if chunk > m.sectorSize-secOff {
 			chunk = m.sectorSize - secOff
 		}

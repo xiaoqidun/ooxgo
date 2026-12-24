@@ -74,18 +74,42 @@ type Face struct {
 	typoDescent    float64
 	typoLineGap    float64
 	useTypoMetrics bool
+	underlinePos   float64
+	underlineThick float64
+	strikeoutPos   float64
+	strikeoutThick float64
 	fontMatrix     [6]float64
 	sfnt           *sfntFace
 	cff            *cffProgram
 	shaping        *sfntShaping
 	color          *sfntColor
 	variation      *sfntVariation
+	math           *sfntMath
 	varCoords      []float64
 	baseInfo       *FaceInfo
+	baseMetrics    *faceBaseMetrics
 	fileAnchor     *cachedFontFile
 	outlineFn      gfxgo.GlyphOutlineFunc
 	outlinePages   [256]atomic.Pointer[outlinePage]
 	varAdvCache    atomic.Pointer[varAdvanceCache]
+}
+
+// faceBaseMetrics 保存可变字体默认轴位置下的1000-EM基准全局度量，供MVAR派生实例复用
+type faceBaseMetrics struct {
+	ascent         float64
+	descent        float64
+	hheaAscent     float64
+	hheaDescent    float64
+	hheaLineGap    float64
+	winAscent      float64
+	winDescent     float64
+	typoAscent     float64
+	typoDescent    float64
+	typoLineGap    float64
+	underlinePos   float64
+	underlineThick float64
+	strikeoutPos   float64
+	strikeoutThick float64
 }
 
 // outlinePage 保存256个字形编号对应的无锁轮廓缓存槽位
@@ -406,10 +430,17 @@ func (f *Face) MatchLigatureForScript(script string, gids []uint16) (ligGID uint
 // 入参: gid 原始字形编号, form 呈现形式特征名（isol/init/medi/fina）
 // 返回: uint16 替换字形编号, bool 是否存在替换
 func (f *Face) ArabicFormGlyph(gid uint16, form string) (uint16, bool) {
+	return f.ArabicFormGlyphForLang(gid, form, "")
+}
+
+// ArabicFormGlyphForLang 按语言系统标签查询阿拉伯语isol/init/medi/fina单替换字形编号
+// 入参: gid 原始字形编号, form 呈现形式特征名（isol/init/medi/fina）, lang 语言标签或BCP47语言码
+// 返回: uint16 替换字形编号, bool 是否存在替换
+func (f *Face) ArabicFormGlyphForLang(gid uint16, form, lang string) (uint16, bool) {
 	if f == nil || f.shaping == nil {
 		return 0, false
 	}
-	return f.shaping.arabicFormGlyph(gid, form)
+	return f.shaping.arabicFormGlyphForLang(gid, form, lang)
 }
 
 // HasColorTable 判断字体是否包含COLR/CPAL、CBDT/sbix或SVG彩色字形表
@@ -422,10 +453,17 @@ func (f *Face) HasColorTable() bool {
 // 入参: script OpenType脚本标签, featureTags 特性标签列表
 // 返回: bool 是否存在可触发的GSUB查找表
 func (f *Face) HasActiveGSUB(script string, featureTags ...string) bool {
+	return f.HasActiveGSUBForLang(script, "", featureTags...)
+}
+
+// HasActiveGSUBForLang 判断字体在指定脚本、语言系统标签与特性集合下是否存在有效GSUB查找表
+// 入参: script OpenType脚本标签, lang 语言标签或BCP47语言码, featureTags 特性标签列表
+// 返回: bool 是否存在可触发的GSUB查找表
+func (f *Face) HasActiveGSUBForLang(script, lang string, featureTags ...string) bool {
 	if f == nil || f.shaping == nil || len(f.shaping.gsubLookups) == 0 {
 		return false
 	}
-	sd := f.shaping.gsubForScript(script)
+	sd := f.shaping.gsubForScriptLang(script, lang)
 	if sd == nil || len(sd.features) == 0 {
 		return false
 	}
@@ -441,10 +479,17 @@ func (f *Face) HasActiveGSUB(script string, featureTags ...string) bool {
 // 入参: script OpenType脚本标签, enableKern 是否启用字偶距定位
 // 返回: bool 是否存在可触发的GPOS或kern定位表
 func (f *Face) HasActiveGPOS(script string, enableKern bool) bool {
+	return f.HasActiveGPOSForLang(script, "", enableKern)
+}
+
+// HasActiveGPOSForLang 判断字体在指定脚本、语言系统标签与字偶距开关下是否存在有效GPOS或传统kern定位表
+// 入参: script OpenType脚本标签, lang 语言标签或BCP47语言码, enableKern 是否启用字偶距定位
+// 返回: bool 是否存在可触发的GPOS或kern定位表
+func (f *Face) HasActiveGPOSForLang(script, lang string, enableKern bool) bool {
 	if f == nil || f.shaping == nil {
 		return false
 	}
-	sd := f.shaping.gposForScript(script)
+	sd := f.shaping.gposForScriptLang(script, lang)
 	if sd != nil && (len(sd.baseLookups) > 0 || len(sd.chwsLookups) > 0) {
 		return true
 	}
@@ -457,14 +502,21 @@ func (f *Face) HasActiveGPOS(script string, enableKern bool) bool {
 	return false
 }
 
-// HasGPOSFeature 判断字体在指定脚本下是否包含指定GPOS定位特性（如chws/vchw/halt/vhal）
+// HasGPOSFeature 判断字体在指定脚本下是否包含指定GPOS定位特性（如chws/vchw/halt/vhal/vkrn/vpal）
 // 入参: script OpenType脚本标签, featureTag GPOS特性标签
 // 返回: bool 是否存在该特性查找表
 func (f *Face) HasGPOSFeature(script, featureTag string) bool {
+	return f.HasGPOSFeatureForLang(script, "", featureTag)
+}
+
+// HasGPOSFeatureForLang 判断字体在指定脚本与语言系统标签下是否包含指定GPOS定位特性
+// 入参: script OpenType脚本标签, lang 语言标签或BCP47语言码, featureTag GPOS特性标签
+// 返回: bool 是否存在该特性查找表
+func (f *Face) HasGPOSFeatureForLang(script, lang, featureTag string) bool {
 	if f == nil || f.shaping == nil {
 		return false
 	}
-	sd := f.shaping.gposForScript(script)
+	sd := f.shaping.gposForScriptLang(script, lang)
 	return sd != nil && len(sd.features[featureTag]) > 0
 }
 
@@ -481,23 +533,42 @@ func (f *Face) HasArabicGSUB() bool {
 // 入参: script OpenType脚本标签, gids 输入字形编号序列, featureTags 特征标签列表
 // 返回: []uint16 替换后的字形编号序列
 func (f *Face) ApplyGSUBFeatures(script string, gids []uint16, featureTags ...string) []uint16 {
+	return f.ApplyGSUBFeaturesForLang(script, "", gids, featureTags...)
+}
+
+// ApplyGSUBFeaturesForLang 按脚本与语言系统标签顺序执行指定GSUB特征集合并返回替换后的字形序列
+// 入参: script OpenType脚本标签, lang 语言标签或BCP47语言码, gids 输入字形编号序列, featureTags 特征标签列表
+// 返回: []uint16 替换后的字形编号序列
+func (f *Face) ApplyGSUBFeaturesForLang(script, lang string, gids []uint16, featureTags ...string) []uint16 {
 	if f == nil || f.shaping == nil {
 		return gids
 	}
-	return f.shaping.applyScriptFeatures(script, gids, featureTags...)
+	shaped := f.shaping.applyScriptFeaturesForLangWithInfoInto(nil, script, lang, gids, featureTags...)
+	out := make([]uint16, len(shaped))
+	for i, it := range shaped {
+		out[i] = it.GID
+	}
+	return out
 }
 
 // ApplyGSUBFeaturesWithInfo 按脚本顺序执行指定GSUB特征集合并返回带来源索引与连字分量的字形序列
 // 入参: script OpenType脚本标签, gids 输入字形编号序列, featureTags 特征标签列表
 // 返回: []ShapedGlyph 替换后的带元数据字形序列
 func (f *Face) ApplyGSUBFeaturesWithInfo(script string, gids []uint16, featureTags ...string) []ShapedGlyph {
-	return f.ApplyGSUBFeaturesInto(nil, script, gids, featureTags...)
+	return f.ApplyGSUBFeaturesForLangInto(nil, script, "", gids, featureTags...)
 }
 
 // ApplyGSUBFeaturesInto 按脚本顺序执行指定GSUB特征集合并优先复用调用方缓冲返回带元数据字形序列
 // 入参: dst 可复用输出缓冲, script OpenType脚本标签, gids 输入字形编号序列, featureTags 特征标签列表
 // 返回: []ShapedGlyph 替换后的带元数据字形序列
 func (f *Face) ApplyGSUBFeaturesInto(dst []ShapedGlyph, script string, gids []uint16, featureTags ...string) []ShapedGlyph {
+	return f.ApplyGSUBFeaturesForLangInto(dst, script, "", gids, featureTags...)
+}
+
+// ApplyGSUBFeaturesForLangInto 按脚本与语言系统标签顺序执行指定GSUB特征集合并优先复用调用方缓冲返回带元数据字形序列
+// 入参: dst 可复用输出缓冲, script OpenType脚本标签, lang 语言标签或BCP47语言码, gids 输入字形编号序列, featureTags 特征标签列表
+// 返回: []ShapedGlyph 替换后的带元数据字形序列
+func (f *Face) ApplyGSUBFeaturesForLangInto(dst []ShapedGlyph, script, lang string, gids []uint16, featureTags ...string) []ShapedGlyph {
 	if f == nil || f.shaping == nil {
 		if cap(dst) >= len(gids) {
 			dst = dst[:len(gids)]
@@ -509,20 +580,48 @@ func (f *Face) ApplyGSUBFeaturesInto(dst []ShapedGlyph, script string, gids []ui
 		}
 		return dst
 	}
-	return f.shaping.applyScriptFeaturesWithInfoInto(dst, script, gids, featureTags...)
+	return f.shaping.applyScriptFeaturesForLangWithInfoInto(dst, script, lang, gids, featureTags...)
 }
 
 // ApplyGPOS 按脚本对整段同字体字形序列执行完整GPOS必需定位、chws上下文标点挤压与可选kern字偶距定位并返回1000-EM调整结果
 // 入参: script OpenType脚本标签, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引（可为nil）, enableKern 是否启用GPOS kern与传统kern表字偶距
 // 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
 func (f *Face) ApplyGPOS(script string, gids []uint16, advances []float64, compIdxs []int, enableKern bool) []GlyphPos {
-	return f.ApplyGPOSInto(nil, script, gids, advances, compIdxs, enableKern)
+	return f.ApplyGPOSForLangInto(nil, script, "", gids, advances, compIdxs, enableKern)
 }
 
 // ApplyGPOSInto 按脚本执行完整GPOS定位并优先复用调用方缓冲以消除短Run堆分配
 // 入参: dst 可复用输出缓冲, script OpenType脚本标签, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引（可为nil）, enableKern 是否启用字偶距
 // 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
 func (f *Face) ApplyGPOSInto(dst []GlyphPos, script string, gids []uint16, advances []float64, compIdxs []int, enableKern bool) []GlyphPos {
+	return f.ApplyGPOSForLangInto(dst, script, "", gids, advances, compIdxs, enableKern)
+}
+
+// ApplyGPOSForLangInto 按脚本与语言系统标签执行完整GPOS定位（含chws）并优先复用调用方缓冲
+// 入参: dst 可复用输出缓冲, script OpenType脚本标签, lang 语言标签或BCP47语言码, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引（可为nil）, enableKern 是否启用字偶距
+// 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
+func (f *Face) ApplyGPOSForLangInto(dst []GlyphPos, script, lang string, gids []uint16, advances []float64, compIdxs []int, enableKern bool) []GlyphPos {
+	return f.ApplyGPOSWithFeaturesForLangInto(dst, script, lang, gids, advances, compIdxs, enableKern, "chws")
+}
+
+// ApplyGPOSWithFeatures 按脚本对字形序列执行必需GPOS定位、可选kern与指定额外GPOS特性（如chws/vchw/halt/vhal/vkrn/vpal）
+// 入参: script OpenType脚本标签, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引, enableKern 是否启用字偶距, extraFeatures 额外启用的GPOS特性标签列表
+// 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
+func (f *Face) ApplyGPOSWithFeatures(script string, gids []uint16, advances []float64, compIdxs []int, enableKern bool, extraFeatures ...string) []GlyphPos {
+	return f.ApplyGPOSWithFeaturesForLangInto(nil, script, "", gids, advances, compIdxs, enableKern, extraFeatures...)
+}
+
+// ApplyGPOSWithFeaturesForLang 按脚本与语言系统标签执行必需GPOS定位、可选kern与指定额外GPOS特性
+// 入参: script OpenType脚本标签, lang 语言标签或BCP47语言码, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引, enableKern 是否启用字偶距, extraFeatures 额外启用的GPOS特性标签列表
+// 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
+func (f *Face) ApplyGPOSWithFeaturesForLang(script, lang string, gids []uint16, advances []float64, compIdxs []int, enableKern bool, extraFeatures ...string) []GlyphPos {
+	return f.ApplyGPOSWithFeaturesForLangInto(nil, script, lang, gids, advances, compIdxs, enableKern, extraFeatures...)
+}
+
+// ApplyGPOSWithFeaturesForLangInto 按脚本与语言系统标签执行必需GPOS定位、可选kern与指定额外GPOS特性并优先复用调用方缓冲
+// 入参: dst 可复用输出缓冲, script OpenType脚本标签, lang 语言标签或BCP47语言码, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引, enableKern 是否启用字偶距, extraFeatures 额外启用的GPOS特性标签列表
+// 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
+func (f *Face) ApplyGPOSWithFeaturesForLangInto(dst []GlyphPos, script, lang string, gids []uint16, advances []float64, compIdxs []int, enableKern bool, extraFeatures ...string) []GlyphPos {
 	if f == nil || f.shaping == nil || len(gids) == 0 {
 		if cap(dst) >= len(gids) {
 			dst = dst[:len(gids)]
@@ -531,17 +630,7 @@ func (f *Face) ApplyGPOSInto(dst []GlyphPos, script string, gids []uint16, advan
 		}
 		return make([]GlyphPos, len(gids))
 	}
-	return f.shaping.applyGPOSWithFeaturesInto(dst, script, gids, advances, compIdxs, f.UnitsPerEm(), enableKern, "chws")
-}
-
-// ApplyGPOSWithFeatures 按脚本对字形序列执行必需GPOS定位、可选kern与指定额外GPOS特性（如chws/vchw/halt/vhal）
-// 入参: script OpenType脚本标签, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引, enableKern 是否启用字偶距, extraFeatures 额外启用的GPOS特性标签列表
-// 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
-func (f *Face) ApplyGPOSWithFeatures(script string, gids []uint16, advances []float64, compIdxs []int, enableKern bool, extraFeatures ...string) []GlyphPos {
-	if f == nil || f.shaping == nil || len(gids) == 0 {
-		return make([]GlyphPos, len(gids))
-	}
-	return f.shaping.applyGPOSWithFeatures(script, gids, advances, compIdxs, f.UnitsPerEm(), enableKern, extraFeatures...)
+	return f.shaping.applyGPOSWithFeaturesForLangInto(dst, script, lang, gids, advances, compIdxs, f.UnitsPerEm(), enableKern, extraFeatures...)
 }
 
 // HalfWidthAdjustment 查询指定字形在GPOS halt(横排)或vhal(竖排)特性中的半角挤压位置偏移与前进增量（1000-EM）
@@ -554,7 +643,7 @@ func (f *Face) HalfWidthAdjustment(script string, gid uint16, vertical bool) (fl
 	return f.shaping.halfWidthAdjust(script, gid, vertical, f.UnitsPerEm())
 }
 
-// VerticalAdvance 返回字形在1000-EM空间中的竖排步进高度（来自vhea/vmtx表）
+// VerticalAdvance 返回字形在1000-EM空间中的竖排步进高度（来自vhea/vmtx表，可变字体自动叠加VVAR增量）
 // 入参: gid 字形编号
 // 返回: float64 1000-EM竖排步进高度, bool 是否存在竖排度量
 func (f *Face) VerticalAdvance(gid uint16) (float64, bool) {
@@ -565,10 +654,18 @@ func (f *Face) VerticalAdvance(gid uint16) (float64, bool) {
 	if !ok {
 		return 0, false
 	}
+	if f.variation != nil && len(f.varCoords) > 0 {
+		if d, hit := f.variation.verticalAdvanceDelta(gid, f.varCoords); hit {
+			v += d
+			if v < 0 {
+				v = 0
+			}
+		}
+	}
 	return v * 1000.0 / f.UnitsPerEm(), true
 }
 
-// VerticalTopSideBearing 返回字形在1000-EM空间中的上侧边距topSideBearing（来自vmtx表）
+// VerticalTopSideBearing 返回字形在1000-EM空间中的上侧边距topSideBearing（来自vmtx表，可变字体自动叠加VVAR增量）
 // 入参: gid 字形编号
 // 返回: float64 1000-EM上侧边距, bool 是否存在该度量
 func (f *Face) VerticalTopSideBearing(gid uint16) (float64, bool) {
@@ -579,10 +676,15 @@ func (f *Face) VerticalTopSideBearing(gid uint16) (float64, bool) {
 	if !ok {
 		return 0, false
 	}
+	if f.variation != nil && len(f.varCoords) > 0 {
+		if d, hit := f.variation.verticalTSBDelta(gid, f.varCoords); hit {
+			v += d
+		}
+	}
 	return v * 1000.0 / f.UnitsPerEm(), true
 }
 
-// VerticalOriginY 返回字形在1000-EM空间中的竖排原点Y坐标（来自VORG表）
+// VerticalOriginY 返回字形在1000-EM空间中的竖排原点Y坐标（来自VORG表，可变字体自动叠加VVAR增量）
 // 入参: gid 字形编号
 // 返回: float64 1000-EM竖排原点Y坐标, bool 是否存在VORG表
 func (f *Face) VerticalOriginY(gid uint16) (float64, bool) {
@@ -593,7 +695,82 @@ func (f *Face) VerticalOriginY(gid uint16) (float64, bool) {
 	if !ok {
 		return 0, false
 	}
+	if f.variation != nil && len(f.varCoords) > 0 {
+		if d, hit := f.variation.verticalOriginDelta(gid, f.varCoords); hit {
+			v += d
+		}
+	}
 	return v * 1000.0 / f.UnitsPerEm(), true
+}
+
+// MathConstants 返回OpenType MATH表解析出的全部数学排版常量（不含MATH表返回nil）
+// 返回: *MathConstants 数学排版常量只读指针
+func (f *Face) MathConstants() *MathConstants {
+	if f == nil || f.math == nil {
+		return nil
+	}
+	return f.math.constants
+}
+
+// MathVariants 返回OpenType MATH表解析出的可拉伸数学符号变体与组装表（不含时返回nil）
+// 返回: *MathVariants 数学可拉伸变体表只读指针
+func (f *Face) MathVariants() *MathVariants {
+	if f == nil || f.math == nil {
+		return nil
+	}
+	return f.math.variants
+}
+
+// MathItalicsCorrection 查询OpenType MATH表中指定字形的斜体校正值（设计单位）
+// 入参: gid 字形编号
+// 返回: int16 斜体校正值, bool 是否存在记录
+func (f *Face) MathItalicsCorrection(gid uint16) (int16, bool) {
+	if f == nil || f.math == nil {
+		return 0, false
+	}
+	return f.math.italicsCorrection(gid)
+}
+
+// MathTopAccentAttachment 查询OpenType MATH表中指定字形的顶部数学重音附着点X坐标（设计单位）
+// 入参: gid 字形编号
+// 返回: int16 顶部重音附着点X坐标, bool 是否存在记录
+func (f *Face) MathTopAccentAttachment(gid uint16) (int16, bool) {
+	if f == nil || f.math == nil {
+		return 0, false
+	}
+	return f.math.topAccentAttachment(gid)
+}
+
+// UnderlineMetrics 返回归一化到1000-EM空间的下划线位置与粗细（可变字体已叠加MVAR增量）
+// 返回: float64 1000-EM下划线位置, float64 1000-EM下划线粗细
+func (f *Face) UnderlineMetrics() (pos, thick float64) {
+	if f == nil {
+		return -100, 50
+	}
+	return f.underlinePos, f.underlineThick
+}
+
+// StrikeoutMetrics 返回归一化到1000-EM空间的删除线位置与粗细（可变字体已叠加MVAR增量）
+// 返回: float64 1000-EM删除线位置, float64 1000-EM删除线粗细
+func (f *Face) StrikeoutMetrics() (pos, thick float64) {
+	if f == nil {
+		return 260, 50
+	}
+	return f.strikeoutPos, f.strikeoutThick
+}
+
+// MetricVariationDelta 查询可变字体MVAR表中指定4字符标签在当前轴坐标下的1000-EM变化增量
+// 入参: tag MVAR 4字符度量标签
+// 返回: float64 1000-EM变化增量, bool 是否存在该标签变体
+func (f *Face) MetricVariationDelta(tag string) (float64, bool) {
+	if f == nil || f.variation == nil || len(f.varCoords) == 0 {
+		return 0, false
+	}
+	d, ok := f.variation.metricDelta(tag, f.varCoords)
+	if !ok {
+		return 0, false
+	}
+	return d * 1000.0 / f.UnitsPerEm(), true
 }
 
 // ColorGlyphLayers 返回COLR/CPAL彩色字形的全部矢量图层及颜色
@@ -725,7 +902,7 @@ func (f *Face) Outline(gid uint16) (gfxgo.Path, bool, error) {
 	case KindTrueType:
 		path, err = f.sfnt.outlineWithVariation(gid, f.fontMatrix, f.variation, f.varCoords)
 	case KindOpenTypeCFF, KindCFF:
-		path, err = f.cff.outline(gid, f.fontMatrix)
+		path, err = f.cff.outlineWithVariation(gid, f.fontMatrix, f.varCoords)
 	case KindColorBitmap:
 		return gfxgo.Path{}, false, nil
 	default:
@@ -868,31 +1045,106 @@ func (f *Face) WithVariation(axes map[string]float64) *Face {
 			return f
 		}
 	}
+	bm := f.baseMetrics
+	if bm == nil {
+		bm = &faceBaseMetrics{
+			ascent:         f.ascent,
+			descent:        f.descent,
+			hheaAscent:     f.hheaAscent,
+			hheaDescent:    f.hheaDescent,
+			hheaLineGap:    f.hheaLineGap,
+			winAscent:      f.winAscent,
+			winDescent:     f.winDescent,
+			typoAscent:     f.typoAscent,
+			typoDescent:    f.typoDescent,
+			typoLineGap:    f.typoLineGap,
+			underlinePos:   f.underlinePos,
+			underlineThick: f.underlineThick,
+			strikeoutPos:   f.strikeoutPos,
+			strikeoutThick: f.strikeoutThick,
+		}
+	}
+	asc, desc := bm.ascent, bm.descent
+	hAsc, hDesc, hGap := bm.hheaAscent, bm.hheaDescent, bm.hheaLineGap
+	wAsc, wDesc := bm.winAscent, bm.winDescent
+	tAsc, tDesc, tGap := bm.typoAscent, bm.typoDescent, bm.typoLineGap
+	uPos, uThick := bm.underlinePos, bm.underlineThick
+	sPos, sThick := bm.strikeoutPos, bm.strikeoutThick
+	if f.variation.mvar != nil && len(coords) > 0 {
+		scale := 1000.0 / f.UnitsPerEm()
+		if d, ok := f.variation.metricDelta("hasc", coords); ok {
+			delta := d * scale
+			asc += delta
+			hAsc += delta
+			tAsc += delta
+		}
+		if d, ok := f.variation.metricDelta("hdsc", coords); ok {
+			delta := d * scale
+			desc += delta
+			hDesc += delta
+			tDesc += delta
+		}
+		if d, ok := f.variation.metricDelta("hlgp", coords); ok {
+			delta := d * scale
+			hGap += delta
+			tGap += delta
+		}
+		if d, ok := f.variation.metricDelta("hcla", coords); ok {
+			wAsc += d * scale
+			if wAsc < 0 {
+				wAsc = 0
+			}
+		}
+		if d, ok := f.variation.metricDelta("hcld", coords); ok {
+			wDesc += d * scale
+			if wDesc < 0 {
+				wDesc = 0
+			}
+		}
+		if d, ok := f.variation.metricDelta("undo", coords); ok {
+			uPos += d * scale
+		}
+		if d, ok := f.variation.metricDelta("unds", coords); ok {
+			uThick += d * scale
+		}
+		if d, ok := f.variation.metricDelta("stro", coords); ok {
+			sPos += d * scale
+		}
+		if d, ok := f.variation.metricDelta("strs", coords); ok {
+			sThick += d * scale
+		}
+	}
 	return initFaceRuntime(&Face{
 		Kind:           f.Kind,
 		Data:           f.Data,
 		Info:           newInfo,
 		faceIndex:      f.faceIndex,
 		unitsPerEm:     f.unitsPerEm,
-		ascent:         f.ascent,
-		descent:        f.descent,
-		hheaAscent:     f.hheaAscent,
-		hheaDescent:    f.hheaDescent,
-		hheaLineGap:    f.hheaLineGap,
-		winAscent:      f.winAscent,
-		winDescent:     f.winDescent,
-		typoAscent:     f.typoAscent,
-		typoDescent:    f.typoDescent,
-		typoLineGap:    f.typoLineGap,
+		ascent:         asc,
+		descent:        desc,
+		hheaAscent:     hAsc,
+		hheaDescent:    hDesc,
+		hheaLineGap:    hGap,
+		winAscent:      wAsc,
+		winDescent:     wDesc,
+		typoAscent:     tAsc,
+		typoDescent:    tDesc,
+		typoLineGap:    tGap,
 		useTypoMetrics: f.useTypoMetrics,
+		underlinePos:   uPos,
+		underlineThick: uThick,
+		strikeoutPos:   sPos,
+		strikeoutThick: sThick,
 		fontMatrix:     f.fontMatrix,
 		sfnt:           f.sfnt,
 		cff:            f.cff,
 		shaping:        f.shaping,
 		color:          f.color,
 		variation:      f.variation,
+		math:           f.math,
 		varCoords:      coords,
 		baseInfo:       basePtr,
+		baseMetrics:    bm,
 		fileAnchor:     f.fileAnchor,
 	})
 }

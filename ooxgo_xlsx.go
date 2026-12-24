@@ -101,6 +101,9 @@ const (
 	xlsxRelQueryTable         = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/queryTable"
 	xlsxRelCtrlProp           = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/ctrlProp"
 	xlsxRelCustomProperty     = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/customProperty"
+	xlsxRelOLEObject          = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject"
+	xlsxRelControl            = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/control"
+	xlsxRelCalcChain          = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain"
 	xlsxCTWorksheet           = "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
 	xlsxCTChartsheet          = "application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml"
 	xlsxCTStyles              = "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"
@@ -126,6 +129,12 @@ const (
 	xlsxCTTimeline            = "application/vnd.ms-excel.timeline+xml"
 	xlsxCTTimelineCache       = "application/vnd.ms-excel.timelineCache+xml"
 	xlsxCTCtrlProp            = "application/vnd.ms-excel.controlproperties+xml"
+	xlsxCTConnections         = "application/vnd.openxmlformats-officedocument.spreadsheetml.connections+xml"
+	xlsxCTQueryTable          = "application/vnd.openxmlformats-officedocument.spreadsheetml.queryTable+xml"
+	xlsxCTCalcChain           = "application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"
+	xlsxCTActiveX             = "application/vnd.ms-office.activeX+xml"
+	xlsxCTActiveXBin          = "application/vnd.ms-office.activeX"
+	xlsxCTOLEObject           = "application/vnd.openxmlformats-officedocument.oleObject"
 	xlsxNSX14                 = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"
 	xlsxNSX15                 = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/main"
 	xlsxNSXM                  = "http://schemas.microsoft.com/office/excel/2006/main"
@@ -499,6 +508,8 @@ type CellStyle struct {
 	DiagonalDown   bool
 	Locked         *bool
 	Hidden         *bool
+	OpenType       *OpenTypeFeatures
+	Lang           string
 	hasExplicitFnt bool
 }
 
@@ -516,6 +527,7 @@ type Cell struct {
 	Type                 CellValueType
 	Raw                  string
 	Text                 string
+	Phonetic             string
 	RichText             []CellRichRun
 	Formula              string
 	FormulaType          string
@@ -949,12 +961,14 @@ type SheetComment struct {
 
 // PivotFieldGrouping 描述数据透视表字段的日期粒度分组或数值区间分组配置
 type PivotFieldGrouping struct {
-	GroupBy  string
-	StartNum float64
-	HasStart bool
-	EndNum   float64
-	HasEnd   bool
-	Interval float64
+	GroupBy   string
+	StartNum  float64
+	HasStart  bool
+	EndNum    float64
+	HasEnd    bool
+	StartDate string
+	EndDate   string
+	Interval  float64
 }
 
 // PivotFilter 描述数据透视表字段的TopN、值条件或标签条件筛选规则
@@ -975,11 +989,42 @@ type PivotCalculatedField struct {
 	NumFmt  string
 }
 
+// PivotCalculatedItem 描述数据透视表缓存中的计算项字段与公式定义
+type PivotCalculatedItem struct {
+	FieldIdx int
+	Field    string
+	Formula  string
+}
+
+// PivotAxisItemMeta 描述数据透视表<rowItems>/<colItems>中的单条行列项语义元数据
+type PivotAxisItemMeta struct {
+	Type      string
+	Repeat    int
+	DataIndex int
+	ItemIDs   []int
+	Collapsed bool
+}
+
+// PivotFormatRule 描述数据透视表<formats>中的局部格式规则与目标区域
+type PivotFormatRule struct {
+	DxfID      int
+	Action     string
+	Type       string
+	DataOnly   bool
+	LabelOnly  bool
+	GrandRow   bool
+	GrandCol   bool
+	Field      int
+	HasField   bool
+	ItemValues []int
+}
+
 // PivotField 描述数据透视表单个字段名称、所在轴位、排序、筛选隐藏项、分组规则与缓存项列表
 type PivotField struct {
 	Name            string
 	Axis            string
 	Items           []string
+	ItemTypes       []string
 	SortType        string
 	SortByDataField *int
 	HiddenItems     []string
@@ -989,6 +1034,7 @@ type PivotField struct {
 	Grouping        *PivotFieldGrouping
 	Filters         []PivotFilter
 	AutoShow        bool
+	itemSharedIdx   []int
 }
 
 // PivotDataField 描述数据透视表值汇总字段名称、源字段索引、聚合方式、显示模式与数字格式
@@ -1004,29 +1050,44 @@ type PivotDataField struct {
 
 // PivotTable 描述工作表数据透视表的布局区域、数据源、行列筛选值字段、计算字段、总计开关与样式定义
 type PivotTable struct {
-	Name             string
-	Location         CellRange
-	SourceSheet      string
-	SourceRef        string
-	SourceTable      string
-	CacheID          int
-	Fields           []PivotField
-	RowFields        []int
-	ColFields        []int
-	PageFields       []int
-	DataFields       []PivotDataField
-	CalculatedFields []PivotCalculatedField
-	RowGrandTotals   *bool
-	ColGrandTotals   *bool
-	ShowRowHeaders   bool
-	ShowColHeaders   bool
-	ShowRowStripes   bool
-	ShowColStripes   bool
-	Compact          bool
-	Outline          bool
-	Layout           string
-	PageFilterValues map[int]string
-	StyleName        string
+	Name                  string
+	Location              CellRange
+	SourceSheet           string
+	SourceRef             string
+	SourceTable           string
+	CacheSourceType       string
+	IsOLAP                bool
+	ConnectionID          int
+	CacheID               int
+	FirstHeaderRow        int
+	FirstDataRow          int
+	FirstDataCol          int
+	Fields                []PivotField
+	RowFields             []int
+	ColFields             []int
+	PageFields            []int
+	DataFields            []PivotDataField
+	CalculatedFields      []PivotCalculatedField
+	CalculatedItems       []PivotCalculatedItem
+	RowItems              []PivotAxisItemMeta
+	ColItems              []PivotAxisItemMeta
+	Formats               []PivotFormatRule
+	RowGrandTotals        *bool
+	ColGrandTotals        *bool
+	ShowRowHeaders        bool
+	ShowColHeaders        bool
+	ShowRowStripes        bool
+	ShowColStripes        bool
+	Compact               bool
+	Outline               bool
+	Layout                string
+	PageFilterValues      map[int]string
+	PageFilterMultiValues map[int][]string
+	StyleName             string
+	origPartPath          string
+	origCachePath         string
+	origCacheRecPath      string
+	origModified          bool
 }
 
 // WorkbookExternalLinkSheet 描述外部链接工作簿内单张工作表的缓存单元格数据
@@ -1087,10 +1148,12 @@ type SheetFilterDynamic struct {
 	MaxISO string
 }
 
-// SheetFilterColor 描述自动筛选按单元格背景色或字体色筛选的差分样式索引
+// SheetFilterColor 描述自动筛选按单元格背景色或字体色筛选的差分样式索引或直接颜色
 type SheetFilterColor struct {
 	DxfID     int
+	HasDxfID  bool
 	CellColor bool
+	Color     *gfxgo.Color
 }
 
 // SheetFilterIcon 描述自动筛选按条件格式图标集与图标索引筛选的条件
@@ -1123,6 +1186,7 @@ type SheetSortCondition struct {
 	CustomList string
 	DxfID      int
 	HasDxfID   bool
+	Color      *gfxgo.Color
 	IconSet    string
 	IconID     int
 }
@@ -1297,6 +1361,114 @@ type SheetCustomProperty struct {
 	Data  []byte
 }
 
+// SheetProtectedRange 描述工作表<protectedRanges>允许编辑区域、口令哈希与安全描述符配置
+type SheetProtectedRange struct {
+	Name               string
+	SqRef              string
+	Ranges             []CellRange
+	SecurityDescriptor string
+	Password           []byte
+	Hash               ProtectionHash
+}
+
+// xlsxPreservedInlineRel 保存透传XML节点附带的预览图或其他OPC关联关系与负载数据
+type xlsxPreservedInlineRel struct {
+	relID       string
+	relType     string
+	targetMode  string
+	target      string
+	contentType string
+	data        []byte
+}
+
+// SheetOLEObject 描述工作表<oleObjects>嵌入式或链接OLE对象节点及其OPC关系与负载数据
+type SheetOLEObject struct {
+	ProgID      string
+	ShapeID     int
+	Link        string
+	DVASpect    string
+	OLEUpdate   string
+	AutoLoad    bool
+	RelID       string
+	Target      string
+	TargetMode  string
+	RelType     string
+	ContentType string
+	Data        []byte
+	RawXML      []byte
+	extraRels   []xlsxPreservedInlineRel
+}
+
+// SheetActiveXControl 描述工作表<controls>中ActiveX控件节点及其关联部件与关系
+type SheetActiveXControl struct {
+	ShapeID     int
+	Name        string
+	RelID       string
+	Target      string
+	RelType     string
+	ContentType string
+	Data        []byte
+	RawXML      []byte
+	extraRels   []xlsxPreservedInlineRel
+}
+
+// WorkbookCustomView 描述工作簿<customWorkbookViews>中的单个自定义视图配置
+type WorkbookCustomView struct {
+	Name                 string
+	GUID                 string
+	AutoUpdate           bool
+	MergeInterval        int
+	ChangesSavedWin      bool
+	OnlySync             bool
+	PersonalView         bool
+	IncludePrintSettings *bool
+	IncludeHiddenRowCol  *bool
+	Maximized            bool
+	Minimized            bool
+	ShowHorizontalScroll *bool
+	ShowVerticalScroll   *bool
+	ShowSheetTabs        *bool
+	XWindow              int
+	YWindow              int
+	WindowWidth          int
+	WindowHeight         int
+	TabRatio             int
+	ActiveSheetID        int
+	ShowFormulaBar       *bool
+	ShowStatusbar        *bool
+	ShowComments         string
+	ShowObjects          string
+}
+
+// SheetScenarioInputCell 描述工作表方案<inputCells>中的单个可变单元格引用与取值
+type SheetScenarioInputCell struct {
+	Ref     string
+	Val     string
+	NumFmt  string
+	Deleted bool
+	Undone  bool
+}
+
+// SheetScenario 描述工作表<scenarios>中的单个假设分析方案定义
+type SheetScenario struct {
+	Name       string
+	Locked     bool
+	Hidden     bool
+	User       string
+	Comment    string
+	InputCells []SheetScenarioInputCell
+}
+
+// WorkbookCalcChainEntry 描述xl/calcChain.xml中的单个公式计算链条目
+type WorkbookCalcChainEntry struct {
+	Ref        string
+	SheetID    int
+	NewLevel   bool
+	Array      bool
+	ChildChain bool
+	NewDep     bool
+}
+
 // ConditionalFormatIcon 描述x14自定义混搭条件格式图标的单个图标集名称与图标索引
 type ConditionalFormatIcon struct {
 	IconSet string
@@ -1410,6 +1582,13 @@ type Sheet struct {
 	Slicers                []SheetSlicer
 	Timelines              []SheetTimeline
 	FormControls           []SheetFormControl
+	OLEObjects             []SheetOLEObject
+	ActiveXControls        []SheetActiveXControl
+	ProtectedRanges        []SheetProtectedRange
+	Scenarios              []SheetScenario
+	ScenariosCurrent       int
+	ScenariosShow          int
+	ScenariosSqRef         string
 	IgnoredErrors          []SheetIgnoredError
 	CustomProperties       []SheetCustomProperty
 	QueryTables            []SheetQueryTable
@@ -1427,8 +1606,11 @@ type Sheet struct {
 	drawings               []xlsxDrawingObject
 	vmlShapes              []vmlShape
 	vmlPartPath            string
+	vmlRaw                 []byte
+	vmlRels                []xlsxPreservedInlineRel
 	srcPartPath            string
 	date1904               bool
+	hasExplicitOrientation bool
 	wb                     *Workbook
 	explicitRowHidden      map[int]bool
 	autoRowHeights         map[int]bool
@@ -1451,6 +1633,8 @@ type Workbook struct {
 	CalcProps         *WorkbookCalcProperties
 	CodeName          string
 	View              *WorkbookView
+	CustomViews       []WorkbookCustomView
+	CalcChain         []WorkbookCalcChainEntry
 	Sheets            []*Sheet
 	DefinedNames      []DefinedName
 	ExternalLinks     []WorkbookExternalLink
@@ -1467,14 +1651,16 @@ type Workbook struct {
 	NormalFontSize    float64
 	normalFontScheme  string
 	srcPkg            *opcPackage
+	srcDxfs           []ConditionalFormatStyle
 	origExternalLinks []WorkbookExternalLink
 	dirtyData         bool
 }
 
-// xlsxSharedStringItem 保存sharedStrings.xml单个<si>的纯文本与可选富文本片段
+// xlsxSharedStringItem 保存sharedStrings.xml单个<si>的纯文本、富文本片段与<rPh>注音读音文本
 type xlsxSharedStringItem struct {
-	text string
-	runs []CellRichRun
+	text     string
+	runs     []CellRichRun
+	phonetic string
 }
 
 // xlsxFontDef 保存styles.xml中的单条字体定义
@@ -1783,14 +1969,29 @@ type xlsxCFCellEffect struct {
 	hideValue    bool
 }
 
-// xlsxTableOverlay 保存Excel超级表叠加于单元格基层的样式属性
+// xlsxTableOverlay 保存Excel超级表与透视表叠加于单元格基层的完整样式属性
 type xlsxTableOverlay struct {
-	hasFill   bool
-	fillColor gfxgo.Color
-	hasText   bool
-	textColor gfxgo.Color
-	bold      bool
-	borders   [4]*CellBorder
+	hasFill        bool
+	fillColor      gfxgo.Color
+	fillBgColor    *gfxgo.Color
+	fillPattern    string
+	gradientFill   *CellGradientFill
+	hasText        bool
+	textColor      gfxgo.Color
+	fontFamily     string
+	fontSize       float64
+	bold           bool
+	hasBold        bool
+	italic         bool
+	hasItalic      bool
+	underline      bool
+	hasUnderline   bool
+	underlineStyle string
+	strikeout      bool
+	hasStrikeout   bool
+	numFmt         string
+	borders        [4]*CellBorder
+	expandIcon     int
 }
 
 // xlsxHeaderFooterSpan 保存页眉页脚单段带独立字号字体颜色样式的文本或&G图片占位片段
@@ -1803,9 +2004,18 @@ type xlsxHeaderFooterSpan struct {
 	underline  bool
 	doubleUnd  bool
 	strikeout  bool
+	outline    bool
+	shadow     bool
 	vertAlign  string
 	color      *gfxgo.Color
 	isImage    bool
+}
+
+// xlsxLayoutOptions 保存从ReaderOption透传的Excel分页渲染全局控制参数
+type xlsxLayoutOptions struct {
+	fitToWidth    int
+	autoLandscape bool
+	showGridLines *bool
 }
 
 // xlsxAxisPage 保存行或列分页切片的正文起止索引与应前置补印的重复标题闭区间
@@ -1938,44 +2148,52 @@ type xlsxLocalMerge struct {
 
 // xlsxProvider 实现面向SpreadsheetML的懒加载documentProvider引擎
 type xlsxProvider struct {
-	pkg            *opcPackage
-	wbPath         string
-	strict         bool
-	codeName       string
-	date1904       bool
-	activeSheet    int
-	calcProps      *WorkbookCalcProperties
-	wbView         *WorkbookView
-	protection     *WorkbookProtection
-	fileSharing    *WorkbookFileSharing
-	theme          *themeData
-	themeStyle     *xlsxThemeStyle
-	defaultFonts   *fontCatalog
-	definedNames   []DefinedName
-	externalLinks  []WorkbookExternalLink
-	connections    []WorkbookConnection
-	persons        map[string]WorkbookCommentPerson
-	personList     []WorkbookCommentPerson
-	sheets         []*xlsxSheetMeta
-	ssOnce         sync.Once
-	ss             []xlsxSharedStringItem
-	stylesOnce     sync.Once
-	styles         *xlsxStyles
-	metadataOnce   sync.Once
-	metadata       *xlsxMetadataInfo
-	richImagesOnce sync.Once
-	richImages     map[int]CellImage
-	wpsImagesOnce  sync.Once
-	wpsImages      map[string]CellImage
-	featureBagOnce sync.Once
-	checkboxBags   map[int]bool
-	evalOnce       sync.Once
-	layoutMu       sync.RWMutex
-	layoutBuilt    bool
-	layoutFonts    *fontCatalog
-	layouts        map[int]*xlsxSheetLayout
-	pageRefs       []xlsxPageRef
-	sheetStart     map[int]int
+	pkg                *opcPackage
+	wbPath             string
+	strict             bool
+	codeName           string
+	date1904           bool
+	activeSheet        int
+	excelFitToWidth    int
+	excelAutoLandscape bool
+	excelShowGridLines *bool
+	sheetFilter        []string
+	forceRecalc        bool
+	calcProps          *WorkbookCalcProperties
+	wbView             *WorkbookView
+	customViews        []WorkbookCustomView
+	calcChain          []WorkbookCalcChainEntry
+	protection         *WorkbookProtection
+	fileSharing        *WorkbookFileSharing
+	theme              *themeData
+	themeStyle         *xlsxThemeStyle
+	defaultFonts       *fontCatalog
+	definedNames       []DefinedName
+	externalLinks      []WorkbookExternalLink
+	connections        []WorkbookConnection
+	persons            map[string]WorkbookCommentPerson
+	personList         []WorkbookCommentPerson
+	sheets             []*xlsxSheetMeta
+	ssOnce             sync.Once
+	ss                 []xlsxSharedStringItem
+	stylesOnce         sync.Once
+	styles             *xlsxStyles
+	metadataOnce       sync.Once
+	metadata           *xlsxMetadataInfo
+	richImagesOnce     sync.Once
+	richImages         map[int]CellImage
+	wpsImagesOnce      sync.Once
+	wpsImages          map[string]CellImage
+	featureBagOnce     sync.Once
+	checkboxBags       map[int]bool
+	evalMu             sync.Mutex
+	evalDone           bool
+	layoutMu           sync.RWMutex
+	layoutBuilt        bool
+	layoutFonts        *fontCatalog
+	layouts            map[int]*xlsxSheetLayout
+	pageRefs           []xlsxPageRef
+	sheetStart         map[int]int
 }
 
 // newXLSXProvider 基于只读OPC容器构造XLSX文档引擎提供者
@@ -1990,6 +2208,10 @@ func newXLSXProvider(pkg *opcPackage, cfg *readerConfig) (documentProvider, erro
 	ts := xlsxLoadThemeStyle(pkg, wbPath)
 	var defFonts *fontCatalog
 	strict := false
+	excelFitToWidth := 0
+	excelAutoLandscape := false
+	var excelShowGridLines *bool
+	var sheetFilter []string
 	if cfg != nil {
 		if cfg.sharedFonts != nil {
 			defFonts = cfg.sharedFonts
@@ -1997,20 +2219,34 @@ func newXLSXProvider(pkg *opcPackage, cfg *readerConfig) (documentProvider, erro
 			defFonts = newFontCatalogWithOptions(cfg.fontOpts, cfg.warning)
 		}
 		strict = cfg.strict
+		excelFitToWidth = cfg.excelFitToWidth
+		excelAutoLandscape = cfg.excelAutoLandscape
+		if cfg.excelShowGridLines != nil {
+			v := *cfg.excelShowGridLines
+			excelShowGridLines = &v
+		}
+		if len(cfg.sheetFilter) > 0 {
+			sheetFilter = append([]string(nil), cfg.sheetFilter...)
+		}
 	}
 	p := &xlsxProvider{
-		pkg:          pkg,
-		wbPath:       wbPath,
-		strict:       strict,
-		theme:        ts.theme,
-		themeStyle:   ts,
-		defaultFonts: defFonts,
-		layouts:      make(map[int]*xlsxSheetLayout),
-		sheetStart:   make(map[int]int),
+		pkg:                pkg,
+		wbPath:             wbPath,
+		strict:             strict,
+		excelFitToWidth:    excelFitToWidth,
+		excelAutoLandscape: excelAutoLandscape,
+		excelShowGridLines: excelShowGridLines,
+		sheetFilter:        sheetFilter,
+		theme:              ts.theme,
+		themeStyle:         ts,
+		defaultFonts:       defFonts,
+		layouts:            make(map[int]*xlsxSheetLayout),
+		sheetStart:         make(map[int]int),
 	}
 	if err := p.parseWorkbookXML(wbData); err != nil {
 		return nil, err
 	}
+	p.loadCalcChain()
 	if strict {
 		if len(p.sheets) == 0 {
 			return nil, fmt.Errorf("%w: workbook has no sheets", ErrUnsupportedFormat)
@@ -2797,18 +3033,20 @@ func xlsxScanRichRunPr(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) Cell
 	return run
 }
 
-// xlsxScanRichStringBlock 扫描<si>、<is>或<text>容器内的纯文本与多段富文本片段并解码ST_Xstring
+// xlsxScanRichStringBlock 扫描<si>、<is>或<text>容器内的纯文本、多段富文本片段与<rPh>注音读音文本并解码ST_Xstring
 // 入参: sc XML扫描器, theme 主题配色数据, pal 64色索引调色板
-// 返回: string 拼接后的纯文本, []CellRichRun 富文本片段切片
-func xlsxScanRichStringBlock(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) (string, []CellRichRun) {
+// 返回: string 拼接后的纯文本, []CellRichRun 富文本片段切片, string 拼接后的拼音读音文本
+func xlsxScanRichStringBlock(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) (string, []CellRichRun, string) {
 	if sc.kind != xmlStart {
-		return "", nil
+		return "", nil, ""
 	}
 	var sb strings.Builder
 	var runText strings.Builder
+	var phText strings.Builder
 	var runs []CellRichRun
 	var curRun CellRichRun
 	inRun := false
+	inRPh := false
 	hasRunTag := false
 	depth := 1
 	for depth > 0 && sc.next() {
@@ -2816,8 +3054,9 @@ func xlsxScanRichStringBlock(sc *xmlScanner, theme *themeData, pal *[64][3]uint8
 		case xmlStart, xmlSelfClose:
 			switch string(sc.local) {
 			case "rPh":
-				if sc.kind == xmlStart {
-					sc.skipElement()
+				if depth == 1 && sc.kind == xmlStart {
+					inRPh = true
+					depth++
 				}
 				continue
 			case "r":
@@ -2839,9 +3078,13 @@ func xlsxScanRichStringBlock(sc *xmlScanner, theme *themeData, pal *[64][3]uint8
 			case "t":
 				if sc.kind == xmlStart {
 					txt := decodeXString(sc.readElementText())
-					sb.WriteString(txt)
-					if inRun {
-						runText.WriteString(txt)
+					if inRPh {
+						phText.WriteString(txt)
+					} else {
+						sb.WriteString(txt)
+						if inRun {
+							runText.WriteString(txt)
+						}
 					}
 					continue
 				}
@@ -2856,15 +3099,18 @@ func xlsxScanRichStringBlock(sc *xmlScanner, theme *themeData, pal *[64][3]uint8
 				runs = append(runs, curRun)
 				inRun = false
 			}
+			if depth == 1 && inRPh {
+				inRPh = false
+			}
 		}
 	}
 	if !hasRunTag {
 		runs = nil
 	}
-	return sb.String(), runs
+	return sb.String(), runs, phText.String()
 }
 
-// xlsxParseSharedStrings 高速流式解析xl/sharedStrings.xml支持多段富文本片段、ST_Xstring解码并跳过rPh注音
+// xlsxParseSharedStrings 高速流式解析xl/sharedStrings.xml支持多段富文本片段、ST_Xstring解码与rPh注音读音提取
 // 入参: data sharedStrings.xml原始字节, theme 主题配色数据, pal 64色索引调色板
 // 返回: []xlsxSharedStringItem 共享字符串条目切片
 func xlsxParseSharedStrings(data []byte, theme *themeData, pal *[64][3]uint8) []xlsxSharedStringItem {
@@ -2886,8 +3132,8 @@ func xlsxParseSharedStrings(data []byte, theme *themeData, pal *[64][3]uint8) []
 			if sc.kind == xmlSelfClose {
 				out = append(out, xlsxSharedStringItem{})
 			} else {
-				txt, runs := xlsxScanRichStringBlock(sc, theme, pal)
-				out = append(out, xlsxSharedStringItem{text: txt, runs: runs})
+				txt, runs, ph := xlsxScanRichStringBlock(sc, theme, pal)
+				out = append(out, xlsxSharedStringItem{text: txt, runs: runs, phonetic: ph})
 			}
 		}
 	}
@@ -5408,6 +5654,7 @@ func xlsxFormatNumberSectionLocale(v float64, sec string, dbNum int, locale stri
 		intStr, fracStr = xlsxRoundDecimalHalfUp(mantissa, fracCount)
 	}
 	intSlots := make(map[int]string, len(intPhIndices))
+	intQPadCount := 0
 	if hasInterleavedLit && len(intPhIndices) > 0 {
 		numPh := len(intPhIndices)
 		digs := intStr
@@ -5445,9 +5692,13 @@ func xlsxFormatNumberSectionLocale(v float64, sec string, dbNum int, locale stri
 		}
 	} else {
 		minIntZeros := 0
+		minIntNonHash := 0
 		for _, idx := range intPhIndices {
 			if tokens[idx].kind == '0' {
 				minIntZeros++
+				minIntNonHash++
+			} else if tokens[idx].kind == '?' {
+				minIntNonHash++
 			}
 		}
 		if intStr == "0" && minIntZeros == 0 && len(intPhIndices) > 0 {
@@ -5457,19 +5708,27 @@ func xlsxFormatNumberSectionLocale(v float64, sec string, dbNum int, locale stri
 				intStr = "0" + intStr
 			}
 		}
-		if useGrouping && len(intStr) > 3 {
-			intStr = xlsxInsertCommas(intStr)
-			if locale == "de" || locale == "es" {
-				intStr = strings.ReplaceAll(intStr, ",", ".")
-			} else if locale == "fr" {
-				intStr = strings.ReplaceAll(intStr, ",", " ")
-			}
+		if minIntNonHash > len(intStr) {
+			intQPadCount = minIntNonHash - len(intStr)
 		}
-		if dbNum > 0 && intStr != "" {
-			intStr = xlsxReplaceDigitsDBNum(intStr, dbNum)
+		if (dbNum == 1 || dbNum == 2) && !hasSci && intStr != "" {
+			intStr = xlsxConvertIntegerDBNum(intStr, dbNum)
+		} else {
+			if useGrouping && len(intStr) > 3 {
+				intStr = xlsxInsertCommas(intStr)
+				if locale == "de" || locale == "es" {
+					intStr = strings.ReplaceAll(intStr, ",", ".")
+				} else if locale == "fr" {
+					intStr = strings.ReplaceAll(intStr, ",", " ")
+				}
+			}
+			if dbNum > 0 && intStr != "" {
+				intStr = xlsxReplaceDigitsDBNum(intStr, dbNum)
+			}
 		}
 	}
 	var fracOut strings.Builder
+	var fracQPadRel []int
 	lastNonZero := len(fracStr) - 1
 	for lastNonZero >= 0 && fracStr[lastNonZero] == '0' {
 		lastNonZero--
@@ -5490,6 +5749,7 @@ func xlsxFormatNumberSectionLocale(v float64, sec string, dbNum int, locale stri
 			if i <= lastNonZero {
 				fracOut.WriteByte(ch)
 			} else {
+				fracQPadRel = append(fracQPadRel, fracOut.Len())
 				fracOut.WriteByte(' ')
 			}
 		}
@@ -5497,6 +5757,12 @@ func xlsxFormatNumberSectionLocale(v float64, sec string, dbNum int, locale stri
 	fracRendered := fracOut.String()
 	if dbNum > 0 && fracRendered != "" {
 		fracRendered = xlsxReplaceDigitsDBNum(fracRendered, dbNum)
+		fracQPadRel = fracQPadRel[:0]
+		for pi := 0; pi < len(fracRendered); pi++ {
+			if fracRendered[pi] == ' ' {
+				fracQPadRel = append(fracQPadRel, pi)
+			}
+		}
 	}
 	var sb strings.Builder
 	var fillChar rune
@@ -5529,24 +5795,36 @@ func xlsxFormatNumberSectionLocale(v float64, sec string, dbNum int, locale stri
 			}
 		case ',':
 		case '.':
-			if len(fracRendered) > 0 {
+			if len(fracRendered) > 0 || len(fracPhIndices) > 0 {
 				sb.WriteByte(decSep)
 			}
 		case '0', '#', '?':
 			if i < intEnd {
 				if hasInterleavedLit {
 					if seg, ok := intSlots[i]; ok {
-						if dbNum > 0 {
+						if seg == " " && tk.kind == '?' {
+							pads = append(pads, xlsxNumPad{pos: sb.Len(), ch: '0'})
+						} else if dbNum > 0 {
 							seg = xlsxReplaceDigitsDBNum(seg, dbNum)
 						}
 						sb.WriteString(seg)
 					}
 				} else if !wroteInt {
+					for qp := 0; qp < intQPadCount; qp++ {
+						pads = append(pads, xlsxNumPad{pos: sb.Len(), ch: '0'})
+						sb.WriteByte(' ')
+					}
 					sb.WriteString(intStr)
 					wroteInt = true
 				}
 			} else if dotIdx >= 0 && i > dotIdx && i < fracEnd {
 				if fracPos < len(fracRendered) {
+					basePos := sb.Len()
+					for _, rel := range fracQPadRel {
+						if rel >= fracPos {
+							pads = append(pads, xlsxNumPad{pos: basePos + rel - fracPos, ch: '0'})
+						}
+					}
 					sb.WriteString(fracRendered[fracPos:])
 					fracPos = len(fracRendered)
 				}
@@ -5993,6 +6271,7 @@ func xlsxConvertIntegerDBNum(digits string, dbNum int) string {
 		}
 		part := s[start:end]
 		groupHasNonZero := false
+		leadingZero := false
 		var gBuf strings.Builder
 		gZero := false
 		for i := 0; i < len(part); i++ {
@@ -6004,6 +6283,8 @@ func xlsxConvertIntegerDBNum(digits string, dbNum int) string {
 			if d == 0 {
 				if groupHasNonZero {
 					gZero = true
+				} else {
+					leadingZero = true
 				}
 				continue
 			}
@@ -6018,7 +6299,7 @@ func xlsxConvertIntegerDBNum(digits string, dbNum int) string {
 			groupHasNonZero = true
 		}
 		if groupHasNonZero {
-			if needZero {
+			if needZero || (out.Len() > len(prefix) && leadingZero) {
 				out.WriteString(zeroStr)
 				needZero = false
 			}
@@ -6235,6 +6516,7 @@ func xlsxScanFilterColumn(sc *xmlScanner) SheetFilterColumn {
 				cf := &SheetFilterColor{CellColor: true}
 				if id, ok := parseIntBytes(attrOrEmpty(sc, "dxfId")); ok {
 					cf.DxfID = int(id)
+					cf.HasDxfID = true
 				}
 				if cc, ok := sc.attrString("cellColor"); ok {
 					cf.CellColor = parseXMLBoolAttr(cc)
@@ -6534,7 +6816,7 @@ func xlsxParseCommentsXML(data []byte, theme *themeData, pal *[64][3]uint8) []Sh
 				}
 			case "text":
 				if inComment && sc.kind == xmlStart {
-					txt, runs := xlsxScanRichStringBlock(sc, theme, pal)
+					txt, runs, _ := xlsxScanRichStringBlock(sc, theme, pal)
 					cur.Text = txt
 					cur.RichText = runs
 				}
@@ -7831,6 +8113,453 @@ func xlsxScanIgnoredErrors(sc *xmlScanner) []SheetIgnoredError {
 	return out
 }
 
+// xlsxScanProtectedRanges 扫描工作表<protectedRanges>允许编辑区域、口令哈希与安全描述符列表
+// 入参: sc XML扫描器
+// 返回: []SheetProtectedRange 允许编辑区域切片
+func xlsxScanProtectedRanges(sc *xmlScanner) []SheetProtectedRange {
+	if sc.kind != xmlStart {
+		return nil
+	}
+	var out []SheetProtectedRange
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 && sc.isLocal("protectedRange") {
+				pr := SheetProtectedRange{
+					Name:               decodeXString(sc.attrValue("name")),
+					SqRef:              strings.TrimSpace(sc.attrValue("sqref")),
+					SecurityDescriptor: sc.attrValue("securityDescriptor"),
+					Hash:               xlsxParseProtectionHashAttrs(sc, "algorithmName", "hashValue", "saltValue", "spinCount", "password"),
+				}
+				if pr.SqRef != "" {
+					pr.Ranges = xlsxParseSqRef(pr.SqRef)
+				}
+				if pr.Name != "" || pr.SqRef != "" {
+					out = append(out, pr)
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return out
+}
+
+// xlsxScanScenarios 扫描工作表<scenarios>假设分析方案集合及其当前与显示方案索引
+// 入参: sc XML扫描器
+// 返回: []SheetScenario 方案切片, int 当前方案索引, int 显示方案索引, string 方案作用区域sqref
+func xlsxScanScenarios(sc *xmlScanner) ([]SheetScenario, int, int, string) {
+	curIdx, showIdx := 0, 0
+	if v, ok := parseIntBytes(attrOrEmpty(sc, "current")); ok {
+		curIdx = int(v)
+	}
+	if v, ok := parseIntBytes(attrOrEmpty(sc, "show")); ok {
+		showIdx = int(v)
+	}
+	sqref := strings.TrimSpace(sc.attrValue("sqref"))
+	if sc.kind != xmlStart {
+		return nil, curIdx, showIdx, sqref
+	}
+	var out []SheetScenario
+	var cur *SheetScenario
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 && sc.isLocal("scenario") {
+				item := SheetScenario{
+					Name:    decodeXString(sc.attrValue("name")),
+					Locked:  parseXMLBoolAttr(sc.attrValue("locked")),
+					Hidden:  parseXMLBoolAttr(sc.attrValue("hidden")),
+					User:    decodeXString(sc.attrValue("user")),
+					Comment: decodeXString(sc.attrValue("comment")),
+				}
+				out = append(out, item)
+				if sc.kind == xmlStart {
+					cur = &out[len(out)-1]
+				}
+			} else if depth == 2 && cur != nil && sc.isLocal("inputCells") {
+				ic := SheetScenarioInputCell{
+					Ref:     strings.TrimSpace(sc.attrValue("r")),
+					Val:     decodeXString(sc.attrValue("val")),
+					NumFmt:  sc.attrValue("numFmtId"),
+					Deleted: parseXMLBoolAttr(sc.attrValue("deleted")),
+					Undone:  parseXMLBoolAttr(sc.attrValue("undone")),
+				}
+				cur.InputCells = append(cur.InputCells, ic)
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			if depth == 2 {
+				cur = nil
+			}
+			depth--
+		}
+	}
+	return out, curIdx, showIdx, sqref
+}
+
+// xlsxScanCustomWorkbookViews 扫描工作簿<customWorkbookViews>自定义视图列表
+// 入参: sc XML扫描器
+// 返回: []WorkbookCustomView 自定义视图切片
+func xlsxScanCustomWorkbookViews(sc *xmlScanner) []WorkbookCustomView {
+	if sc.kind != xmlStart {
+		return nil
+	}
+	var out []WorkbookCustomView
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 && sc.isLocal("customWorkbookView") {
+				cv := WorkbookCustomView{
+					Name:            decodeXString(sc.attrValue("name")),
+					GUID:            sc.attrValue("guid"),
+					AutoUpdate:      parseXMLBoolAttr(sc.attrValue("autoUpdate")),
+					ChangesSavedWin: parseXMLBoolAttr(sc.attrValue("changesSavedWin")),
+					OnlySync:        parseXMLBoolAttr(sc.attrValue("onlySync")),
+					PersonalView:    parseXMLBoolAttr(sc.attrValue("personalView")),
+					Maximized:       parseXMLBoolAttr(sc.attrValue("maximized")),
+					Minimized:       parseXMLBoolAttr(sc.attrValue("minimized")),
+					ShowComments:    sc.attrValue("showComments"),
+					ShowObjects:     sc.attrValue("showObjects"),
+				}
+				if v, ok := parseIntBytes(attrOrEmpty(sc, "mergeInterval")); ok {
+					cv.MergeInterval = int(v)
+				}
+				if v, ok := parseIntBytes(attrOrEmpty(sc, "xWindow")); ok {
+					cv.XWindow = int(v)
+				}
+				if v, ok := parseIntBytes(attrOrEmpty(sc, "yWindow")); ok {
+					cv.YWindow = int(v)
+				}
+				if v, ok := parseIntBytes(attrOrEmpty(sc, "windowWidth")); ok {
+					cv.WindowWidth = int(v)
+				}
+				if v, ok := parseIntBytes(attrOrEmpty(sc, "windowHeight")); ok {
+					cv.WindowHeight = int(v)
+				}
+				if v, ok := parseIntBytes(attrOrEmpty(sc, "tabRatio")); ok {
+					cv.TabRatio = int(v)
+				}
+				if v, ok := parseIntBytes(attrOrEmpty(sc, "activeSheetId")); ok {
+					cv.ActiveSheetID = int(v)
+				}
+				if s, ok := sc.attrString("includePrintSettings"); ok {
+					b := parseXMLBoolAttr(s)
+					cv.IncludePrintSettings = &b
+				}
+				if s, ok := sc.attrString("includeHiddenRowCol"); ok {
+					b := parseXMLBoolAttr(s)
+					cv.IncludeHiddenRowCol = &b
+				}
+				if s, ok := sc.attrString("showHorizontalScroll"); ok {
+					b := parseXMLBoolAttr(s)
+					cv.ShowHorizontalScroll = &b
+				}
+				if s, ok := sc.attrString("showVerticalScroll"); ok {
+					b := parseXMLBoolAttr(s)
+					cv.ShowVerticalScroll = &b
+				}
+				if s, ok := sc.attrString("showSheetTabs"); ok {
+					b := parseXMLBoolAttr(s)
+					cv.ShowSheetTabs = &b
+				}
+				if s, ok := sc.attrString("showFormulaBar"); ok {
+					b := parseXMLBoolAttr(s)
+					cv.ShowFormulaBar = &b
+				}
+				if s, ok := sc.attrString("showStatusbar"); ok {
+					b := parseXMLBoolAttr(s)
+					cv.ShowStatusbar = &b
+				}
+				out = append(out, cv)
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return out
+}
+
+// xlsxParseCalcChainXML 解析xl/calcChain.xml公式计算链条目列表
+// 入参: data calcChain.xml原始字节
+// 返回: []WorkbookCalcChainEntry 计算链条目切片
+func xlsxParseCalcChainXML(data []byte) []WorkbookCalcChainEntry {
+	if len(data) == 0 {
+		return nil
+	}
+	sc := newXMLScanner(data)
+	var out []WorkbookCalcChainEntry
+	lastSheetID := 0
+	for sc.next() {
+		if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("c") {
+			ref := strings.TrimSpace(sc.attrValue("r"))
+			if ref == "" {
+				continue
+			}
+			sid := lastSheetID
+			if v, ok := parseIntBytes(attrOrEmpty(sc, "i")); ok && v > 0 {
+				sid = int(v)
+				lastSheetID = sid
+			}
+			out = append(out, WorkbookCalcChainEntry{
+				Ref:        ref,
+				SheetID:    sid,
+				NewLevel:   parseXMLBoolAttr(sc.attrValue("l")),
+				Array:      parseXMLBoolAttr(sc.attrValue("a")),
+				ChildChain: parseXMLBoolAttr(sc.attrValue("s")),
+				NewDep:     parseXMLBoolAttr(sc.attrValue("t")),
+			})
+		}
+	}
+	return out
+}
+
+// xlsxExtractExtraRelsFromRawXML 提取透传XML节点中除主关系ID外的附加关系及其负载数据
+// 入参: raw 原始XML片段, mainRID 主关系ID, pkg 只读OPC容器包, sheetPath 所属工作表路径, relMap 所属工作表关系表
+// 返回: []xlsxPreservedInlineRel 附加关联关系切片
+func xlsxExtractExtraRelsFromRawXML(raw []byte, mainRID string, pkg *opcPackage, sheetPath string, relMap map[string]opcRel) []xlsxPreservedInlineRel {
+	if len(raw) == 0 || len(relMap) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool)
+	if mainRID != "" {
+		seen[mainRID] = true
+	}
+	var out []xlsxPreservedInlineRel
+	sc := newXMLScanner(raw)
+	for sc.next() {
+		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
+			continue
+		}
+		for _, a := range sc.attrs {
+			loc := string(a.name)
+			if ci := strings.LastIndexByte(loc, ':'); ci >= 0 {
+				loc = loc[ci+1:]
+			}
+			if loc != "id" && loc != "embed" && loc != "link" && loc != "pict" && loc != "relid" {
+				continue
+			}
+			rid := strings.TrimSpace(string(a.value))
+			if rid == "" || seen[rid] {
+				continue
+			}
+			rel, ok := relMap[rid]
+			if !ok {
+				continue
+			}
+			seen[rid] = true
+			item := xlsxPreservedInlineRel{
+				relID:      rid,
+				relType:    rel.Type,
+				targetMode: rel.TargetMode,
+			}
+			if strings.EqualFold(rel.TargetMode, "External") {
+				item.target = rel.Target
+			} else if pkg != nil {
+				target := pkg.resolveTarget(sheetPath, rel.Target)
+				item.target = target
+				item.contentType = pkg.contentType(target)
+				if data, rerr := pkg.readPart(target); rerr == nil && len(data) > 0 {
+					item.data = bytes.Clone(data)
+				}
+			}
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// xlsxScanOLEObjects 扫描工作表<oleObjects>并捕获每个OLE对象元数据、原始XML节点与关联OPC关系负载
+// 入参: sc XML扫描器, pkg 只读OPC容器包, sheetPath 当前工作表部件路径
+// 返回: []SheetOLEObject 解析得到的OLE对象切片
+func xlsxScanOLEObjects(sc *xmlScanner, pkg *opcPackage, sheetPath string) []SheetOLEObject {
+	if sc.kind != xmlStart {
+		return nil
+	}
+	relMap := make(map[string]opcRel)
+	if pkg != nil && sheetPath != "" {
+		if rels, err := pkg.relsFor(sheetPath); err == nil {
+			for _, r := range rels {
+				relMap[r.ID] = r
+			}
+		}
+	}
+	var out []SheetOLEObject
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 && sc.isLocal("AlternateContent") && sc.kind == xmlStart {
+				start := sc.tagStart
+				sc.skipElement()
+				raw := bytes.Clone(sc.data[start:sc.pos])
+				inner := newXMLScanner(raw)
+				for inner.next() {
+					if (inner.kind == xmlStart || inner.kind == xmlSelfClose) && inner.isLocal("oleObject") {
+						item := xlsxBuildOLEObjectMeta(inner, raw, pkg, sheetPath, relMap)
+						item.extraRels = xlsxExtractExtraRelsFromRawXML(raw, item.RelID, pkg, sheetPath, relMap)
+						out = append(out, item)
+						break
+					}
+				}
+				continue
+			}
+			if sc.isLocal("oleObject") {
+				start := sc.tagStart
+				item := xlsxBuildOLEObjectMeta(sc, nil, pkg, sheetPath, relMap)
+				if sc.kind == xmlStart {
+					sc.skipElement()
+				}
+				item.RawXML = bytes.Clone(sc.data[start:sc.pos])
+				item.extraRels = xlsxExtractExtraRelsFromRawXML(item.RawXML, item.RelID, pkg, sheetPath, relMap)
+				out = append(out, item)
+				continue
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return out
+}
+
+// xlsxBuildOLEObjectMeta 从当前<oleObject>节点属性组装SheetOLEObject元数据并读取内嵌部件数据
+// 入参: sc 停留在oleObject节点的XML扫描器, raw 原始节点字节, pkg 只读OPC容器包, sheetPath 当前工作表路径, relMap 工作表关系映射
+// 返回: SheetOLEObject 填充完成的OLE对象模型
+func xlsxBuildOLEObjectMeta(sc *xmlScanner, raw []byte, pkg *opcPackage, sheetPath string, relMap map[string]opcRel) SheetOLEObject {
+	item := SheetOLEObject{
+		ProgID:    decodeXString(sc.attrValue("progId")),
+		Link:      decodeXString(sc.attrValue("link")),
+		DVASpect:  sc.attrValue("dvAspect"),
+		OLEUpdate: sc.attrValue("oleUpdate"),
+		AutoLoad:  parseXMLBoolAttr(sc.attrValue("autoLoad")),
+		RelID:     xlsxAttrRelID(sc, "id"),
+		RawXML:    raw,
+	}
+	if sid, ok := parseIntBytes(attrOrEmpty(sc, "shapeId")); ok && sid > 0 {
+		item.ShapeID = int(sid)
+	}
+	if item.RelID != "" {
+		if rel, ok := relMap[item.RelID]; ok {
+			item.RelType = rel.Type
+			item.TargetMode = rel.TargetMode
+			if strings.EqualFold(rel.TargetMode, "External") {
+				item.Target = rel.Target
+			} else if pkg != nil {
+				target := pkg.resolveTarget(sheetPath, rel.Target)
+				item.Target = target
+				item.ContentType = pkg.contentType(target)
+				if data, rerr := pkg.readPart(target); rerr == nil && len(data) > 0 {
+					item.Data = bytes.Clone(data)
+				}
+			}
+		}
+	}
+	return item
+}
+
+// xlsxScanControls 扫描工作表<controls>区分传统表单控件关系与ActiveX控件节点并无损捕获ActiveX原始XML与关联部件
+// 入参: sc XML扫描器, pkg 只读OPC容器包, sheetPath 当前工作表部件路径, ctrlRIDs 输出传统表单控件shapeId到rId映射
+// 返回: []SheetActiveXControl 解析得到的ActiveX控件切片
+func xlsxScanControls(sc *xmlScanner, pkg *opcPackage, sheetPath string, ctrlRIDs map[int]string) []SheetActiveXControl {
+	if sc.kind != xmlStart {
+		return nil
+	}
+	relMap := make(map[string]opcRel)
+	if pkg != nil && sheetPath != "" {
+		if rels, err := pkg.relsFor(sheetPath); err == nil {
+			for _, r := range rels {
+				relMap[r.ID] = r
+			}
+		}
+	}
+	recordControl := func(ctrlSc *xmlScanner, raw []byte, out *[]SheetActiveXControl) {
+		sid, _ := parseIntBytes(attrOrEmpty(ctrlSc, "shapeId"))
+		rid := xlsxAttrRelID(ctrlSc, "id")
+		name := decodeXString(ctrlSc.attrValue("name"))
+		rel, hasRel := relMap[rid]
+		isActiveX := hasRel && matchRelType(rel.Type, xlsxRelControl)
+		if !isActiveX && hasRel && strings.Contains(strings.ToLower(rel.Target), "activex") {
+			isActiveX = true
+		}
+		if isActiveX {
+			ax := SheetActiveXControl{
+				ShapeID:   int(sid),
+				Name:      name,
+				RelID:     rid,
+				RelType:   rel.Type,
+				RawXML:    raw,
+				extraRels: xlsxExtractExtraRelsFromRawXML(raw, rid, pkg, sheetPath, relMap),
+			}
+			if pkg != nil {
+				target := pkg.resolveTarget(sheetPath, rel.Target)
+				ax.Target = target
+				ax.ContentType = pkg.contentType(target)
+				if data, rerr := pkg.readPart(target); rerr == nil && len(data) > 0 {
+					ax.Data = bytes.Clone(data)
+				}
+			}
+			*out = append(*out, ax)
+		} else if sid > 0 && rid != "" {
+			ctrlRIDs[int(sid)] = rid
+		}
+	}
+	var out []SheetActiveXControl
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 && sc.isLocal("AlternateContent") && sc.kind == xmlStart {
+				start := sc.tagStart
+				sc.skipElement()
+				raw := bytes.Clone(sc.data[start:sc.pos])
+				inner := newXMLScanner(raw)
+				for inner.next() {
+					if (inner.kind == xmlStart || inner.kind == xmlSelfClose) && inner.isLocal("control") {
+						recordControl(inner, raw, &out)
+						break
+					}
+				}
+				continue
+			}
+			if sc.isLocal("control") {
+				start := sc.tagStart
+				if sc.kind == xmlStart {
+					sc.skipElement()
+				}
+				raw := bytes.Clone(sc.data[start:sc.pos])
+				inner := newXMLScanner(raw)
+				for inner.next() {
+					if (inner.kind == xmlStart || inner.kind == xmlSelfClose) && inner.isLocal("control") {
+						recordControl(inner, raw, &out)
+						break
+					}
+				}
+				continue
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return out
+}
+
 // xlsxParsePivotTableXML 解析xl/pivotTables/*.xml及关联pivotCacheDefinition.xml为公开PivotTable模型
 // 入参: pkg 只读OPC容器包, ptPath 数据透视表部件路径, styles 工作簿样式表（可选，用于解析自定义数字格式）
 // 返回: PivotTable 数据透视表模型, bool 是否解析成功
@@ -7842,7 +8571,7 @@ func xlsxParsePivotTableXML(pkg *opcPackage, ptPath string, styles *xlsxStyles) 
 	if err != nil || len(data) == 0 {
 		return PivotTable{}, false
 	}
-	var pt PivotTable
+	pt := PivotTable{origPartPath: ptPath}
 	sc := newXMLScanner(data)
 	found := false
 	section := ""
@@ -7851,10 +8580,31 @@ func xlsxParsePivotTableXML(pkg *opcPackage, ptPath string, styles *xlsxStyles) 
 	inAutoSortScope := false
 	inSortDataRef := false
 	inFilter := false
+	inAxisItem := false
+	inFormat := false
+	inFormatArea := false
+	inFormatRef := false
 	curFilterFld := -1
 	var curFilter PivotFilter
+	var curAxisItem PivotAxisItemMeta
+	var curFormat PivotFormatRule
 	curCustomIdx := 0
 	var fieldHiddenIdx [][]int
+	var fieldCollapsedIdx [][]int
+	var fieldItemSharedIdx [][]int
+	subtotalAttrs := [][2]string{
+		{"sumSubtotal", "sum"},
+		{"countASubtotal", "countA"},
+		{"avgSubtotal", "avg"},
+		{"maxSubtotal", "max"},
+		{"minSubtotal", "min"},
+		{"productSubtotal", "product"},
+		{"countSubtotal", "count"},
+		{"stdDevSubtotal", "stdDev"},
+		{"stdDevPSubtotal", "stdDevP"},
+		{"varSubtotal", "var"},
+		{"varPSubtotal", "varP"},
+	}
 	for sc.next() {
 		switch sc.kind {
 		case xmlStart, xmlSelfClose:
@@ -7875,20 +8625,81 @@ func xlsxParsePivotTableXML(pkg *opcPackage, ptPath string, styles *xlsxStyles) 
 					pt.ColGrandTotals = &v
 				}
 				if s, ok := sc.attrString("compact"); ok {
-					v := parseXMLBoolAttr(s)
-					pt.Compact = v
+					pt.Compact = parseXMLBoolAttr(s)
 				}
 				if s, ok := sc.attrString("outline"); ok {
-					v := parseXMLBoolAttr(s)
-					pt.Outline = v
+					pt.Outline = parseXMLBoolAttr(s)
 				}
 			case "location":
 				if m, ok := xlsxParseRangeRef(sc.attrValue("ref")); ok {
 					pt.Location = m
 				}
-			case "pivotFields", "rowFields", "colFields", "pageFields", "dataFields", "filters":
+				if v, ok := parseIntBytes(attrOrEmpty(sc, "firstHeaderRow")); ok && v >= 0 {
+					pt.FirstHeaderRow = int(v)
+				}
+				if v, ok := parseIntBytes(attrOrEmpty(sc, "firstDataRow")); ok && v >= 0 {
+					pt.FirstDataRow = int(v)
+				}
+				if v, ok := parseIntBytes(attrOrEmpty(sc, "firstDataCol")); ok && v >= 0 {
+					pt.FirstDataCol = int(v)
+				}
+			case "pivotFields", "rowFields", "colFields", "pageFields", "dataFields", "filters", "rowItems", "colItems", "formats":
 				if sc.kind == xmlStart {
 					section = loc
+				}
+			case "i":
+				if section == "rowItems" || section == "colItems" {
+					curAxisItem = PivotAxisItemMeta{Type: sc.attrValue("t")}
+					if rv, ok := parseIntBytes(attrOrEmpty(sc, "r")); ok && rv > 0 {
+						curAxisItem.Repeat = int(rv)
+					}
+					if iv, ok := parseIntBytes(attrOrEmpty(sc, "i")); ok && iv >= 0 {
+						curAxisItem.DataIndex = int(iv)
+					}
+					if sc.kind == xmlStart {
+						inAxisItem = true
+					} else if section == "rowItems" {
+						pt.RowItems = append(pt.RowItems, curAxisItem)
+					} else {
+						pt.ColItems = append(pt.ColItems, curAxisItem)
+					}
+				}
+			case "format":
+				if section == "formats" {
+					curFormat = PivotFormatRule{
+						DxfID:    -1,
+						Action:   sc.attrValue("action"),
+						DataOnly: true,
+					}
+					if did, ok := parseIntBytes(attrOrEmpty(sc, "dxfId")); ok && did >= 0 {
+						curFormat.DxfID = int(did)
+					}
+					if sc.kind == xmlStart {
+						inFormat = true
+						inFormatArea = false
+						inFormatRef = false
+					} else if curFormat.DxfID >= 0 {
+						pt.Formats = append(pt.Formats, curFormat)
+					}
+				}
+			case "pivotArea":
+				if section == "formats" && inFormat {
+					curFormat.Type = sc.attrValue("type")
+					sData, hasDataOnly := sc.attrString("dataOnly")
+					if hasDataOnly {
+						curFormat.DataOnly = parseXMLBoolAttr(sData)
+					}
+					curFormat.LabelOnly = parseXMLBoolAttr(sc.attrValue("labelOnly"))
+					if curFormat.LabelOnly && !hasDataOnly {
+						curFormat.DataOnly = false
+					}
+					curFormat.GrandRow = parseXMLBoolAttr(sc.attrValue("grandRow"))
+					curFormat.GrandCol = parseXMLBoolAttr(sc.attrValue("grandCol"))
+					if fv, ok := parseIntBytes(attrOrEmpty(sc, "field")); ok {
+						curFormat.Field = int(fv)
+						curFormat.HasField = true
+					}
+					inFormatArea = sc.kind == xmlStart
 				}
 			case "pivotField":
 				if section == "pivotFields" {
@@ -7912,6 +8723,11 @@ func xlsxParsePivotTableXML(pkg *opcPackage, ptPath string, styles *xlsxStyles) 
 						SortType: sc.attrValue("sortType"),
 						AutoShow: parseXMLBoolAttr(sc.attrValue("autoShow")),
 					}
+					for _, sa := range subtotalAttrs {
+						if parseXMLBoolAttr(sc.attrValue(sa[0])) {
+							pf.Subtotals = append(pf.Subtotals, sa[1])
+						}
+					}
 					if rb, ok := parseIntBytes(attrOrEmpty(sc, "rankBy")); ok && rb >= 0 {
 						idx := int(rb)
 						pf.SortByDataField = &idx
@@ -7926,6 +8742,8 @@ func xlsxParsePivotTableXML(pkg *opcPackage, ptPath string, styles *xlsxStyles) 
 					}
 					pt.Fields = append(pt.Fields, pf)
 					fieldHiddenIdx = append(fieldHiddenIdx, nil)
+					fieldCollapsedIdx = append(fieldCollapsedIdx, nil)
+					fieldItemSharedIdx = append(fieldItemSharedIdx, nil)
 					curFieldIdx = len(pt.Fields) - 1
 					inFieldItems = false
 					inAutoSortScope = false
@@ -7936,9 +8754,17 @@ func xlsxParsePivotTableXML(pkg *opcPackage, ptPath string, styles *xlsxStyles) 
 					inFieldItems = sc.kind == xmlStart
 				}
 			case "item":
-				if section == "pivotFields" && inFieldItems && curFieldIdx >= 0 && parseXMLBoolAttr(sc.attrValue("h")) {
+				if section == "pivotFields" && inFieldItems && curFieldIdx >= 0 {
 					if x, ok := parseIntBytes(attrOrEmpty(sc, "x")); ok && x >= 0 {
-						fieldHiddenIdx[curFieldIdx] = append(fieldHiddenIdx[curFieldIdx], int(x))
+						fieldItemSharedIdx[curFieldIdx] = append(fieldItemSharedIdx[curFieldIdx], int(x))
+						if parseXMLBoolAttr(sc.attrValue("h")) {
+							fieldHiddenIdx[curFieldIdx] = append(fieldHiddenIdx[curFieldIdx], int(x))
+						}
+						if sd, hasSD := sc.attrString("sd"); hasSD && !parseXMLBoolAttr(sd) {
+							fieldCollapsedIdx[curFieldIdx] = append(fieldCollapsedIdx[curFieldIdx], int(x))
+						}
+					} else {
+						fieldItemSharedIdx[curFieldIdx] = append(fieldItemSharedIdx[curFieldIdx], -1)
 					}
 				}
 			case "autoSortScope":
@@ -7951,9 +8777,29 @@ func xlsxParsePivotTableXML(pkg *opcPackage, ptPath string, styles *xlsxStyles) 
 					if fVal, ok := parseIntBytes(attrOrEmpty(sc, "field")); ok && (fVal == 4294967294 || fVal == -2) {
 						inSortDataRef = sc.kind == xmlStart
 					}
+				} else if section == "formats" && inFormat && inFormatArea {
+					if fVal, ok := parseIntBytes(attrOrEmpty(sc, "field")); ok {
+						if fVal == 4294967294 {
+							curFormat.Field = -2
+						} else {
+							curFormat.Field = int(fVal)
+						}
+						curFormat.HasField = true
+					}
+					inFormatRef = sc.kind == xmlStart
 				}
 			case "x":
-				if section == "pivotFields" && inAutoSortScope && inSortDataRef && curFieldIdx >= 0 && curFieldIdx < len(pt.Fields) {
+				if (section == "rowItems" || section == "colItems") && inAxisItem {
+					v := 0
+					if iv, ok := parseIntBytes(attrOrEmpty(sc, "v")); ok {
+						v = int(iv)
+					}
+					curAxisItem.ItemIDs = append(curAxisItem.ItemIDs, v)
+				} else if section == "formats" && inFormat && inFormatRef {
+					if v, ok := parseIntBytes(attrOrEmpty(sc, "v")); ok {
+						curFormat.ItemValues = append(curFormat.ItemValues, int(v))
+					}
+				} else if section == "pivotFields" && inAutoSortScope && inSortDataRef && curFieldIdx >= 0 && curFieldIdx < len(pt.Fields) {
 					if v, ok := parseIntBytes(attrOrEmpty(sc, "v")); ok && v >= 0 {
 						idx := int(v)
 						pt.Fields[curFieldIdx].SortByDataField = &idx
@@ -7980,6 +8826,8 @@ func xlsxParsePivotTableXML(pkg *opcPackage, ptPath string, styles *xlsxStyles) 
 							for len(pt.Fields) <= curFilterFld {
 								pt.Fields = append(pt.Fields, PivotField{})
 								fieldHiddenIdx = append(fieldHiddenIdx, nil)
+								fieldCollapsedIdx = append(fieldCollapsedIdx, nil)
+								fieldItemSharedIdx = append(fieldItemSharedIdx, nil)
 							}
 							pt.Fields[curFilterFld].Filters = append(pt.Fields[curFilterFld].Filters, curFilter)
 							curFilterFld = -1
@@ -8077,10 +8925,28 @@ func xlsxParsePivotTableXML(pkg *opcPackage, ptPath string, styles *xlsxStyles) 
 			}
 		case xmlEnd:
 			loc := string(sc.local)
-			if loc == "items" {
-				inFieldItems = false
+			if loc == "i" && inAxisItem {
+				if section == "rowItems" {
+					pt.RowItems = append(pt.RowItems, curAxisItem)
+				} else if section == "colItems" {
+					pt.ColItems = append(pt.ColItems, curAxisItem)
+				}
+				inAxisItem = false
 			} else if loc == "reference" {
 				inSortDataRef = false
+				inFormatRef = false
+			} else if loc == "pivotArea" {
+				inFormatArea = false
+				inFormatRef = false
+			} else if loc == "format" && inFormat {
+				if curFormat.DxfID >= 0 {
+					pt.Formats = append(pt.Formats, curFormat)
+				}
+				inFormat = false
+				inFormatArea = false
+				inFormatRef = false
+			} else if loc == "items" {
+				inFieldItems = false
 			} else if loc == "autoSortScope" {
 				inAutoSortScope = false
 				inSortDataRef = false
@@ -8089,6 +8955,8 @@ func xlsxParsePivotTableXML(pkg *opcPackage, ptPath string, styles *xlsxStyles) 
 					for len(pt.Fields) <= curFilterFld {
 						pt.Fields = append(pt.Fields, PivotField{})
 						fieldHiddenIdx = append(fieldHiddenIdx, nil)
+						fieldCollapsedIdx = append(fieldCollapsedIdx, nil)
+						fieldItemSharedIdx = append(fieldItemSharedIdx, nil)
 					}
 					pt.Fields[curFilterFld].Filters = append(pt.Fields[curFilterFld].Filters, curFilter)
 				}
@@ -8109,15 +8977,37 @@ func xlsxParsePivotTableXML(pkg *opcPackage, ptPath string, styles *xlsxStyles) 
 	}
 	if r, ok := pkg.firstRelByType(ptPath, xlsxRelPivotCacheDef); ok {
 		cachePath := pkg.resolveTarget(ptPath, r.Target)
+		pt.origCachePath = cachePath
+		if rr, rok := pkg.firstRelByType(cachePath, xlsxRelPivotCacheRecords); rok {
+			pt.origCacheRecPath = pkg.resolveTarget(cachePath, rr.Target)
+		}
 		if cData, cerr := pkg.readPart(cachePath); cerr == nil && len(cData) > 0 {
 			csc := newXMLScanner(cData)
 			fieldIdx := -1
 			inShared := false
+			inCalcItems := false
+			inCalcItem := false
+			var curCalcItem PivotCalculatedItem
 			for csc.next() {
 				switch csc.kind {
 				case xmlStart, xmlSelfClose:
 					loc := string(csc.local)
 					switch loc {
+					case "pivotCacheDefinition":
+						if parseXMLBoolAttr(csc.attrValue("supportSubquery")) || parseXMLBoolAttr(csc.attrValue("supportAdvancedDrill")) {
+							pt.IsOLAP = true
+						}
+					case "cacheSource":
+						srcType := strings.TrimSpace(csc.attrValue("type"))
+						pt.CacheSourceType = srcType
+						if cid, ok := parseIntBytes(attrOrEmpty(csc, "connectionId")); ok && cid > 0 {
+							pt.ConnectionID = int(cid)
+						}
+						if !strings.EqualFold(srcType, "worksheet") && srcType != "" {
+							pt.IsOLAP = true
+						}
+					case "cacheHierarchies", "kpis", "tupleCache", "olap":
+						pt.IsOLAP = true
 					case "worksheetSource":
 						pt.SourceSheet = decodeXString(csc.attrValue("sheet"))
 						pt.SourceRef = csc.attrValue("ref")
@@ -8147,7 +9037,11 @@ func xlsxParsePivotTableXML(pkg *opcPackage, ptPath string, styles *xlsxStyles) 
 						}
 					case "rangePr":
 						if fieldIdx >= 0 && fieldIdx < len(pt.Fields) {
-							g := &PivotFieldGrouping{GroupBy: csc.attrValue("groupBy")}
+							g := &PivotFieldGrouping{
+								GroupBy:   csc.attrValue("groupBy"),
+								StartDate: csc.attrValue("startDate"),
+								EndDate:   csc.attrValue("endDate"),
+							}
 							if g.GroupBy == "" {
 								g.GroupBy = "range"
 							}
@@ -8176,19 +9070,73 @@ func xlsxParsePivotTableXML(pkg *opcPackage, ptPath string, styles *xlsxStyles) 
 						}
 					case "s", "n", "b", "d", "e":
 						if inShared && fieldIdx >= 0 && fieldIdx < len(pt.Fields) {
-							pt.Fields[fieldIdx].Items = append(pt.Fields[fieldIdx].Items, decodeXString(csc.attrValue("v")))
+							val := decodeXString(csc.attrValue("v"))
+							if loc == "b" {
+								if parseXMLBoolAttr(val) {
+									val = "TRUE"
+								} else {
+									val = "FALSE"
+								}
+							}
+							pt.Fields[fieldIdx].Items = append(pt.Fields[fieldIdx].Items, val)
+							pt.Fields[fieldIdx].ItemTypes = append(pt.Fields[fieldIdx].ItemTypes, loc)
 						}
 					case "m":
 						if inShared && fieldIdx >= 0 && fieldIdx < len(pt.Fields) {
 							pt.Fields[fieldIdx].Items = append(pt.Fields[fieldIdx].Items, "")
+							pt.Fields[fieldIdx].ItemTypes = append(pt.Fields[fieldIdx].ItemTypes, "m")
+						}
+					case "calculatedItems":
+						if csc.kind == xmlStart {
+							inCalcItems = true
+						}
+					case "calculatedItem":
+						if inCalcItems {
+							curCalcItem = PivotCalculatedItem{
+								FieldIdx: -1,
+								Formula:  decodeXString(csc.attrValue("formula")),
+							}
+							if fv, ok := parseIntBytes(attrOrEmpty(csc, "field")); ok && fv >= 0 {
+								curCalcItem.FieldIdx = int(fv)
+							}
+							if csc.kind == xmlStart {
+								inCalcItem = true
+							} else if curCalcItem.Formula != "" {
+								if curCalcItem.FieldIdx >= 0 && curCalcItem.FieldIdx < len(pt.Fields) && curCalcItem.Field == "" {
+									curCalcItem.Field = pt.Fields[curCalcItem.FieldIdx].Name
+								}
+								pt.CalculatedItems = append(pt.CalculatedItems, curCalcItem)
+							}
+						}
+					case "reference":
+						if inCalcItem && curCalcItem.FieldIdx < 0 {
+							if fv, ok := parseIntBytes(attrOrEmpty(csc, "field")); ok && fv >= 0 {
+								curCalcItem.FieldIdx = int(fv)
+							}
 						}
 					}
 				case xmlEnd:
-					if csc.isLocal("sharedItems") {
+					loc := string(csc.local)
+					if loc == "sharedItems" {
 						inShared = false
+					} else if loc == "calculatedItem" && inCalcItem {
+						if curCalcItem.Formula != "" {
+							if curCalcItem.FieldIdx >= 0 && curCalcItem.FieldIdx < len(pt.Fields) && curCalcItem.Field == "" {
+								curCalcItem.Field = pt.Fields[curCalcItem.FieldIdx].Name
+							}
+							pt.CalculatedItems = append(pt.CalculatedItems, curCalcItem)
+						}
+						inCalcItem = false
+					} else if loc == "calculatedItems" {
+						inCalcItems = false
 					}
 				}
 			}
+		}
+	}
+	for fi, sMap := range fieldItemSharedIdx {
+		if fi < len(pt.Fields) && len(sMap) > 0 {
+			pt.Fields[fi].itemSharedIdx = sMap
 		}
 	}
 	for fi, hiddenList := range fieldHiddenIdx {
@@ -8200,11 +9148,74 @@ func xlsxParsePivotTableXML(pkg *opcPackage, ptPath string, styles *xlsxStyles) 
 			}
 		}
 	}
+	if len(pt.RowItems) > 0 && len(pt.RowFields) > 0 {
+		collapsedByField := make(map[int]map[int]bool)
+		for fi, cl := range fieldCollapsedIdx {
+			if len(cl) > 0 {
+				m := make(map[int]bool, len(cl))
+				for _, xi := range cl {
+					m[xi] = true
+				}
+				collapsedByField[fi] = m
+			}
+		}
+		if len(collapsedByField) > 0 {
+			for ri := range pt.RowItems {
+				item := &pt.RowItems[ri]
+				for pos, xi := range item.ItemIDs {
+					rfPos := item.Repeat + pos
+					if rfPos >= 0 && rfPos < len(pt.RowFields) {
+						fIdx := pt.RowFields[rfPos]
+						realIdx := xi
+						if fIdx >= 0 && fIdx < len(fieldItemSharedIdx) && len(fieldItemSharedIdx[fIdx]) > 0 {
+							if xi >= 0 && xi < len(fieldItemSharedIdx[fIdx]) {
+								realIdx = fieldItemSharedIdx[fIdx][xi]
+							} else {
+								realIdx = -1
+							}
+						}
+						if realIdx >= 0 && collapsedByField[fIdx][realIdx] {
+							item.Collapsed = true
+							break
+						}
+					}
+				}
+			}
+		}
+	}
 	for fldIdx, rawIdx := range pt.PageFilterValues {
 		if fldIdx >= 0 && fldIdx < len(pt.Fields) {
 			if xi, err := strconv.Atoi(rawIdx); err == nil && xi >= 0 && xi < len(pt.Fields[fldIdx].Items) {
 				pt.PageFilterValues[fldIdx] = pt.Fields[fldIdx].Items[xi]
 			}
+		}
+	}
+	for _, pfIdx := range pt.PageFields {
+		if pfIdx < 0 || pfIdx >= len(pt.Fields) {
+			continue
+		}
+		if _, hasSingle := pt.PageFilterValues[pfIdx]; hasSingle {
+			continue
+		}
+		pf := pt.Fields[pfIdx]
+		if len(pf.HiddenItems) == 0 || len(pf.Items) == 0 {
+			continue
+		}
+		hiddenSet := make(map[string]bool, len(pf.HiddenItems))
+		for _, h := range pf.HiddenItems {
+			hiddenSet[strings.ToLower(h)] = true
+		}
+		var selected []string
+		for _, it := range pf.Items {
+			if !hiddenSet[strings.ToLower(it)] {
+				selected = append(selected, it)
+			}
+		}
+		if len(selected) > 0 {
+			if pt.PageFilterMultiValues == nil {
+				pt.PageFilterMultiValues = make(map[int][]string)
+			}
+			pt.PageFilterMultiValues[pfIdx] = selected
 		}
 	}
 	return pt, true
@@ -8593,7 +9604,10 @@ func xlsxScanX14CFRule(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) Cond
 				}
 				rule.CustomIcons = append(rule.CustomIcons, ic)
 			case "cfvo":
-				vo := ConditionalFormatValue{Type: sc.attrValue("type")}
+				vo := ConditionalFormatValue{
+					Type:  sc.attrValue("type"),
+					Value: sc.attrValue("val"),
+				}
 				if s, ok := sc.attrString("gte"); ok {
 					bv := parseXMLBoolAttr(s)
 					vo.GTE = &bv
@@ -8651,8 +9665,13 @@ func xlsxMergeX14ConditionalFormats(base []ConditionalFormatting, x14 []Conditio
 					for ri := range base[bi].Rules {
 						br := &base[bi].Rules[ri]
 						if br.x14ID != "" && strings.EqualFold(br.x14ID, xr.x14ID) {
-							if xr.Type == "dataBar" {
+							if xr.Type == "dataBar" && br.Type == "dataBar" {
+								br.DataBarMinLen = xr.DataBarMinLen
+								br.DataBarMaxLen = xr.DataBarMaxLen
 								br.DataBarGradient = xr.DataBarGradient
+								if xr.DataBarShowValue != nil {
+									br.DataBarShowValue = xr.DataBarShowValue
+								}
 								if xr.DataBarBorderColor != nil {
 									br.DataBarBorderColor = xr.DataBarBorderColor
 								}
@@ -8668,12 +9687,34 @@ func xlsxMergeX14ConditionalFormats(base []ConditionalFormatting, x14 []Conditio
 								if xr.DataBarDirection != "" {
 									br.DataBarDirection = xr.DataBarDirection
 								}
-								if len(xr.Colors) > 0 && len(br.Colors) == 0 {
+								if len(xr.Values) > 0 {
+									br.Values = xr.Values
+								}
+								if len(xr.Colors) > 0 {
 									br.Colors = xr.Colors
 								}
+								merged = true
+								break
 							}
-							merged = true
-							break
+							if xr.Type == "iconSet" && br.Type == "iconSet" {
+								if xr.IconSetName != "" {
+									br.IconSetName = xr.IconSetName
+								}
+								if xr.IconSetShowValue != nil {
+									br.IconSetShowValue = xr.IconSetShowValue
+								}
+								if xr.IconSetReverse {
+									br.IconSetReverse = true
+								}
+								if len(xr.CustomIcons) > 0 {
+									br.CustomIcons = xr.CustomIcons
+								}
+								if len(xr.Values) > 0 {
+									br.Values = xr.Values
+								}
+								merged = true
+								break
+							}
 						}
 					}
 					if merged {
@@ -8693,7 +9734,71 @@ func xlsxMergeX14ConditionalFormats(base []ConditionalFormatting, x14 []Conditio
 	return base
 }
 
-// xlsxResolveTableOverlay 计算坐标(row,col)在工作表超级表中应叠加的基层表样式
+// xlsxApplyDxfToOverlay 将单条DXF差分样式的完整字体、填充、边框与数字格式叠加至表格样式覆盖层
+// 入参: ov 目标样式覆盖层指针, d 差分格式样式定义
+func xlsxApplyDxfToOverlay(ov *xlsxTableOverlay, d ConditionalFormatStyle) {
+	if ov == nil {
+		return
+	}
+	if d.GradientFill != nil {
+		g := *d.GradientFill
+		g.Stops = append([]CellGradientStop(nil), d.GradientFill.Stops...)
+		ov.gradientFill = &g
+		ov.hasFill = true
+	}
+	if d.FillPattern != "" {
+		ov.fillPattern = d.FillPattern
+		ov.hasFill = true
+	}
+	if d.FillColor != nil {
+		ov.hasFill = true
+		ov.fillColor = *d.FillColor
+	}
+	if d.FillBgColor != nil {
+		c := *d.FillBgColor
+		ov.fillBgColor = &c
+		ov.hasFill = true
+	}
+	if d.FontFamily != "" {
+		ov.fontFamily = d.FontFamily
+	}
+	if d.FontSize > 0 {
+		ov.fontSize = d.FontSize
+	}
+	if d.FontColor != nil {
+		ov.hasText = true
+		ov.textColor = *d.FontColor
+	}
+	if d.Bold != nil {
+		ov.bold = *d.Bold
+		ov.hasBold = true
+	}
+	if d.Italic != nil {
+		ov.italic = *d.Italic
+		ov.hasItalic = true
+	}
+	if d.Underline != nil {
+		ov.underline = *d.Underline
+		ov.hasUnderline = true
+		if d.UnderlineStyle != "" {
+			ov.underlineStyle = d.UnderlineStyle
+		}
+	}
+	if d.Strikeout != nil {
+		ov.strikeout = *d.Strikeout
+		ov.hasStrikeout = true
+	}
+	if d.NumFmt != "" {
+		ov.numFmt = d.NumFmt
+	}
+	for side := 0; side < 4; side++ {
+		if d.Borders[side] != nil {
+			ov.borders[side] = d.Borders[side]
+		}
+	}
+}
+
+// xlsxResolveTableOverlay 计算坐标(row,col)在工作表超级表中应叠加的完整表级与列级样式
 // 入参: s 目标工作表, row 零基行号, col 零基列号, theme 主题配色数据, styles 工作簿样式表
 // 返回: *xlsxTableOverlay 超级表叠加样式指针
 func xlsxResolveTableOverlay(s *Sheet, row, col int, theme *themeData, styles *xlsxStyles) *xlsxTableOverlay {
@@ -8706,201 +9811,208 @@ func xlsxResolveTableOverlay(s *Sheet, row, col int, theme *themeData, styles *x
 		if row < r0 || row > r1 || col < c0 || col > c1 {
 			continue
 		}
-		if tbl.StyleName == "" {
-			continue
-		}
 		isHeader := tbl.HeaderRowCount > 0 && row < r0+tbl.HeaderRowCount
 		isTotal := tbl.TotalsRowCount > 0 && row > r1-tbl.TotalsRowCount
 		isFirstCol := tbl.ShowFirstColumn && col == c0
 		isLastCol := tbl.ShowLastColumn && col == c1
 		dataRowIdx := row - (r0 + tbl.HeaderRowCount)
 		colIdx := col - c0
-		if styles != nil {
-			if custom, ok := styles.tableStyles[strings.ToLower(tbl.StyleName)]; ok {
-				ov := &xlsxTableOverlay{}
-				applyDxf := func(elem string) {
-					if id, eok := custom.elements[elem]; eok && id >= 0 && id < len(styles.dxfs) {
-						d := styles.dxfs[id]
-						if d.FillColor != nil {
-							ov.hasFill = true
-							ov.fillColor = *d.FillColor
+		var ov *xlsxTableOverlay
+		ensureOv := func() *xlsxTableOverlay {
+			if ov == nil {
+				ov = &xlsxTableOverlay{}
+			}
+			return ov
+		}
+		if tbl.StyleName != "" {
+			matchedCustom := false
+			if styles != nil {
+				if custom, ok := styles.tableStyles[strings.ToLower(tbl.StyleName)]; ok {
+					matchedCustom = true
+					o := ensureOv()
+					applyDxf := func(elem string) {
+						if id, eok := custom.elements[elem]; eok && id >= 0 && id < len(styles.dxfs) {
+							xlsxApplyDxfToOverlay(o, styles.dxfs[id])
 						}
-						if d.FontColor != nil {
-							ov.hasText = true
-							ov.textColor = *d.FontColor
+					}
+					applyDxf("wholetable")
+					if tbl.ShowColumnStripes && !isHeader && !isTotal {
+						if colIdx%2 == 0 {
+							applyDxf("firstcolumnstripe")
+						} else {
+							applyDxf("secondcolumnstripe")
 						}
-						if d.Bold != nil {
-							ov.bold = *d.Bold
+					}
+					if tbl.ShowRowStripes && !isHeader && !isTotal {
+						if dataRowIdx%2 == 0 {
+							applyDxf("firstrowstripe")
+						} else {
+							applyDxf("secondrowstripe")
 						}
-						for side := 0; side < 4; side++ {
-							if d.Borders[side] != nil {
-								ov.borders[side] = d.Borders[side]
+					}
+					if isFirstCol {
+						applyDxf("firstcolumn")
+					}
+					if isLastCol {
+						applyDxf("lastcolumn")
+					}
+					if isHeader {
+						applyDxf("headerrow")
+					}
+					if isTotal {
+						applyDxf("totalrow")
+					}
+				}
+			}
+			if !matchedCustom {
+				if bs := lookupXLSXTableStyle(tbl.StyleName, theme); bs != nil {
+					o := ensureOv()
+					if bs.HasWholeFill {
+						o.hasFill = true
+						o.fillColor = bs.WholeFill
+					}
+					if bs.WholeText.A > 0 {
+						o.hasText = true
+						o.textColor = bs.WholeText
+					}
+					if !isHeader && !isTotal {
+						if tbl.ShowColumnStripes && colIdx%2 == 0 && bs.HasStripeColFill {
+							o.hasFill = true
+							o.fillColor = bs.StripeColFill
+						}
+						if tbl.ShowRowStripes {
+							if dataRowIdx%2 == 0 && bs.HasStripeRowFill {
+								o.hasFill = true
+								o.fillColor = bs.StripeRowFill
+							} else if dataRowIdx%2 == 1 && bs.HasStripeRow2Fill {
+								o.hasFill = true
+								o.fillColor = bs.StripeRow2Fill
+							}
+						}
+						if isFirstCol {
+							if bs.HasFirstColFill {
+								o.hasFill = true
+								o.fillColor = bs.FirstColFill
+							}
+							if bs.FirstColText.A > 0 {
+								o.hasText = true
+								o.textColor = bs.FirstColText
+							}
+							if bs.FirstColBold {
+								o.bold = true
+								o.hasBold = true
+							}
+						}
+						if isLastCol {
+							if bs.HasLastColFill {
+								o.hasFill = true
+								o.fillColor = bs.LastColFill
+							}
+							if bs.LastColText.A > 0 {
+								o.hasText = true
+								o.textColor = bs.LastColText
+							}
+							if bs.LastColBold {
+								o.bold = true
+								o.hasBold = true
 							}
 						}
 					}
-				}
-				applyDxf("wholetable")
-				if tbl.ShowColumnStripes && !isHeader && !isTotal {
-					if colIdx%2 == 0 {
-						applyDxf("firstcolumnstripe")
-					} else {
-						applyDxf("secondcolumnstripe")
+					if isHeader {
+						if bs.HasHeaderFill {
+							o.hasFill = true
+							o.fillColor = bs.HeaderFill
+						}
+						if bs.HeaderText.A > 0 {
+							o.hasText = true
+							o.textColor = bs.HeaderText
+						}
+						if bs.HeaderBold {
+							o.bold = true
+							o.hasBold = true
+						}
+					}
+					if isTotal {
+						if bs.HasTotalFill {
+							o.hasFill = true
+							o.fillColor = bs.TotalFill
+						}
+						if bs.TotalText.A > 0 {
+							o.hasText = true
+							o.textColor = bs.TotalText
+						}
+						if bs.TotalBold {
+							o.bold = true
+							o.hasBold = true
+						}
+					}
+					mkBdr := func(c gfxgo.Color, w float64) *CellBorder {
+						st := "thin"
+						if w >= 1.25 {
+							st = "medium"
+						}
+						cp := c
+						return &CellBorder{Style: st, Color: &cp}
+					}
+					if bs.HasOuterBorder {
+						b := mkBdr(bs.OuterBorder, bs.OuterWidth)
+						if row == r0 {
+							o.borders[0] = b
+						}
+						if col == c1 {
+							o.borders[1] = b
+						}
+						if row == r1 {
+							o.borders[2] = b
+						}
+						if col == c0 {
+							o.borders[3] = b
+						}
+					}
+					if bs.HasInnerHBorder {
+						b := mkBdr(bs.InnerHBorder, bs.InnerHWidth)
+						if row > r0 && o.borders[0] == nil {
+							o.borders[0] = b
+						}
+						if row < r1 && o.borders[2] == nil {
+							o.borders[2] = b
+						}
+					}
+					if bs.HasInnerVBorder {
+						b := mkBdr(bs.InnerVBorder, bs.InnerVWidth)
+						if col > c0 && o.borders[3] == nil {
+							o.borders[3] = b
+						}
+						if col < c1 && o.borders[1] == nil {
+							o.borders[1] = b
+						}
+					}
+					if isHeader && bs.HasHeaderBottomBorder {
+						o.borders[2] = mkBdr(bs.HeaderBottomBorder, bs.HeaderBottomWidth)
+					}
+					if isTotal && bs.HasTotalTopBorder {
+						o.borders[0] = mkBdr(bs.TotalTopBorder, bs.TotalTopWidth)
+					}
+					if isTotal && bs.TotalBottomDouble {
+						cp := bs.TotalBottomBorder
+						o.borders[2] = &CellBorder{Style: "double", Color: &cp}
 					}
 				}
-				if tbl.ShowRowStripes && !isHeader && !isTotal {
-					if dataRowIdx%2 == 0 {
-						applyDxf("firstrowstripe")
-					} else {
-						applyDxf("secondrowstripe")
-					}
-				}
-				if isFirstCol {
-					applyDxf("firstcolumn")
-				}
-				if isLastCol {
-					applyDxf("lastcolumn")
-				}
-				if isHeader {
-					applyDxf("headerrow")
-				}
-				if isTotal {
-					applyDxf("totalrow")
-				}
-				return ov
 			}
 		}
-		bs := lookupXLSXTableStyle(tbl.StyleName, theme)
-		if bs == nil {
-			continue
-		}
-		ov := &xlsxTableOverlay{}
-		if bs.HasWholeFill {
-			ov.hasFill = true
-			ov.fillColor = bs.WholeFill
-		}
-		if bs.WholeText.A > 0 {
-			ov.hasText = true
-			ov.textColor = bs.WholeText
-		}
-		if !isHeader && !isTotal {
-			if tbl.ShowColumnStripes && colIdx%2 == 0 && bs.HasStripeColFill {
-				ov.hasFill = true
-				ov.fillColor = bs.StripeColFill
-			}
-			if tbl.ShowRowStripes {
-				if dataRowIdx%2 == 0 && bs.HasStripeRowFill {
-					ov.hasFill = true
-					ov.fillColor = bs.StripeRowFill
-				} else if dataRowIdx%2 == 1 && bs.HasStripeRow2Fill {
-					ov.hasFill = true
-					ov.fillColor = bs.StripeRow2Fill
-				}
-			}
-			if isFirstCol {
-				if bs.HasFirstColFill {
-					ov.hasFill = true
-					ov.fillColor = bs.FirstColFill
-				}
-				if bs.FirstColText.A > 0 {
-					ov.hasText = true
-					ov.textColor = bs.FirstColText
-				}
-				if bs.FirstColBold {
-					ov.bold = true
-				}
-			}
-			if isLastCol {
-				if bs.HasLastColFill {
-					ov.hasFill = true
-					ov.fillColor = bs.LastColFill
-				}
-				if bs.LastColText.A > 0 {
-					ov.hasText = true
-					ov.textColor = bs.LastColText
-				}
-				if bs.LastColBold {
-					ov.bold = true
-				}
+		if styles != nil && colIdx >= 0 && colIdx < len(tbl.ColumnDefs) {
+			cd := tbl.ColumnDefs[colIdx]
+			if isHeader && cd.HasHeaderRowDxfID && cd.HeaderRowDxfID >= 0 && cd.HeaderRowDxfID < len(styles.dxfs) {
+				xlsxApplyDxfToOverlay(ensureOv(), styles.dxfs[cd.HeaderRowDxfID])
+			} else if isTotal && cd.HasTotalsRowDxfID && cd.TotalsRowDxfID >= 0 && cd.TotalsRowDxfID < len(styles.dxfs) {
+				xlsxApplyDxfToOverlay(ensureOv(), styles.dxfs[cd.TotalsRowDxfID])
+			} else if !isHeader && !isTotal && cd.HasDataDxfID && cd.DataDxfID >= 0 && cd.DataDxfID < len(styles.dxfs) {
+				xlsxApplyDxfToOverlay(ensureOv(), styles.dxfs[cd.DataDxfID])
 			}
 		}
-		if isHeader {
-			if bs.HasHeaderFill {
-				ov.hasFill = true
-				ov.fillColor = bs.HeaderFill
-			}
-			if bs.HeaderText.A > 0 {
-				ov.hasText = true
-				ov.textColor = bs.HeaderText
-			}
-			if bs.HeaderBold {
-				ov.bold = true
-			}
+		if ov != nil {
+			return ov
 		}
-		if isTotal {
-			if bs.HasTotalFill {
-				ov.hasFill = true
-				ov.fillColor = bs.TotalFill
-			}
-			if bs.TotalText.A > 0 {
-				ov.hasText = true
-				ov.textColor = bs.TotalText
-			}
-			if bs.TotalBold {
-				ov.bold = true
-			}
-		}
-		mkBdr := func(c gfxgo.Color, w float64) *CellBorder {
-			st := "thin"
-			if w >= 1.25 {
-				st = "medium"
-			}
-			cp := c
-			return &CellBorder{Style: st, Color: &cp}
-		}
-		if bs.HasOuterBorder {
-			b := mkBdr(bs.OuterBorder, bs.OuterWidth)
-			if row == r0 {
-				ov.borders[0] = b
-			}
-			if col == c1 {
-				ov.borders[1] = b
-			}
-			if row == r1 {
-				ov.borders[2] = b
-			}
-			if col == c0 {
-				ov.borders[3] = b
-			}
-		}
-		if bs.HasInnerHBorder {
-			b := mkBdr(bs.InnerHBorder, bs.InnerHWidth)
-			if row > r0 && ov.borders[0] == nil {
-				ov.borders[0] = b
-			}
-			if row < r1 && ov.borders[2] == nil {
-				ov.borders[2] = b
-			}
-		}
-		if bs.HasInnerVBorder {
-			b := mkBdr(bs.InnerVBorder, bs.InnerVWidth)
-			if col > c0 && ov.borders[3] == nil {
-				ov.borders[3] = b
-			}
-			if col < c1 && ov.borders[1] == nil {
-				ov.borders[1] = b
-			}
-		}
-		if isHeader && bs.HasHeaderBottomBorder {
-			ov.borders[2] = mkBdr(bs.HeaderBottomBorder, bs.HeaderBottomWidth)
-		}
-		if isTotal && bs.HasTotalTopBorder {
-			ov.borders[0] = mkBdr(bs.TotalTopBorder, bs.TotalTopWidth)
-		}
-		if isTotal && bs.TotalBottomDouble {
-			cp := bs.TotalBottomBorder
-			ov.borders[2] = &CellBorder{Style: "double", Color: &cp}
-		}
-		return ov
 	}
 	return nil
 }
@@ -8980,11 +10092,21 @@ func xlsxEvaluateConditionalFormats(s *Sheet, sheetIdx int, allSheets []*Sheet, 
 		}
 		return 0, false
 	}
-	resolveValue := func(vo ConditionalFormatValue, nums []float64, minV, maxV float64, r, c int) float64 {
+	resolveValue := func(vo ConditionalFormatValue, nums []float64, minV, maxV float64, r, c, baseR, baseC int) float64 {
 		switch strings.ToLower(vo.Type) {
-		case "min", "automin":
+		case "min":
 			return minV
-		case "max", "automax":
+		case "automin":
+			if minV > 0 {
+				return 0
+			}
+			return minV
+		case "max":
+			return maxV
+		case "automax":
+			if maxV < 0 {
+				return 0
+			}
 			return maxV
 		case "num":
 			if fv, err := strconv.ParseFloat(strings.TrimSpace(vo.Value), 64); err == nil {
@@ -9008,7 +10130,11 @@ func xlsxEvaluateConditionalFormats(s *Sheet, sheetIdx int, allSheets []*Sheet, 
 			return nums[lo] + (nums[hi]-nums[lo])*(idxF-float64(lo))
 		case "formula":
 			if vo.Value != "" {
-				v := ev.derefScalar(ev.evalExpr(ev.parseCached(vo.Value), sheetIdx, r, c))
+				fExpr := strings.TrimPrefix(strings.TrimSpace(vo.Value), "=")
+				if r != baseR || c != baseC {
+					fExpr = xlsxShiftFormula(fExpr, r-baseR, c-baseC)
+				}
+				v := ev.derefScalar(ev.evalExpr(ev.parseCached(fExpr), sheetIdx, r, c))
 				if n, ec := xlsxValToNumber(v); ec == "" {
 					return n
 				}
@@ -9017,8 +10143,8 @@ func xlsxEvaluateConditionalFormats(s *Sheet, sheetIdx int, allSheets []*Sheet, 
 		}
 		return 0
 	}
-	todayUTC := time.Now().UTC()
-	todaySerial := xlsxTimeToSerial(time.Date(todayUTC.Year(), todayUTC.Month(), todayUTC.Day(), 0, 0, 0, 0, time.UTC), date1904)
+	nowLocal := time.Now()
+	todaySerial := xlsxTimeToSerial(time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, time.UTC), date1904)
 	for _, ent := range entries {
 		rl := ent.rule
 		needFreq := rl.Type == "duplicateValues" || rl.Type == "uniqueValues"
@@ -9068,13 +10194,13 @@ func xlsxEvaluateConditionalFormats(s *Sheet, sheetIdx int, allSheets []*Sheet, 
 					sum += n
 				}
 				meanV = sum / float64(len(allNums))
-				if rl.StdDev > 0 && len(allNums) > 1 {
+				if rl.StdDev > 0 && len(allNums) > 0 {
 					ss := 0.0
 					for _, n := range allNums {
 						d := n - meanV
 						ss += d * d
 					}
-					stdDevV = math.Sqrt(ss / float64(len(allNums)-1))
+					stdDevV = math.Sqrt(ss / float64(len(allNums)))
 				}
 			}
 		}
@@ -9092,15 +10218,15 @@ func xlsxEvaluateConditionalFormats(s *Sheet, sheetIdx int, allSheets []*Sheet, 
 				}
 				var t0, t1, t2 float64
 				if len(rl.Values) >= 2 {
-					t0 = resolveValue(rl.Values[0], sortedNums, minV, maxV, k.row, k.col)
-					t1 = resolveValue(rl.Values[1], sortedNums, minV, maxV, k.row, k.col)
+					t0 = resolveValue(rl.Values[0], sortedNums, minV, maxV, k.row, k.col, ent.baseRow, ent.baseCol)
+					t1 = resolveValue(rl.Values[1], sortedNums, minV, maxV, k.row, k.col, ent.baseRow, ent.baseCol)
 				} else {
 					t0, t1 = minV, maxV
 				}
 				var col gfxgo.Color
 				if len(rl.Colors) >= 3 {
 					if len(rl.Values) >= 3 {
-						t2 = resolveValue(rl.Values[2], sortedNums, minV, maxV, k.row, k.col)
+						t2 = resolveValue(rl.Values[2], sortedNums, minV, maxV, k.row, k.col, ent.baseRow, ent.baseCol)
 					} else {
 						t2 = maxV
 					}
@@ -9133,8 +10259,8 @@ func xlsxEvaluateConditionalFormats(s *Sheet, sheetIdx int, allSheets []*Sheet, 
 				}
 				lo, hi := minV, maxV
 				if len(rl.Values) >= 2 {
-					lo = resolveValue(rl.Values[0], sortedNums, minV, maxV, k.row, k.col)
-					hi = resolveValue(rl.Values[1], sortedNums, minV, maxV, k.row, k.col)
+					lo = resolveValue(rl.Values[0], sortedNums, minV, maxV, k.row, k.col, ent.baseRow, ent.baseCol)
+					hi = resolveValue(rl.Values[1], sortedNums, minV, maxV, k.row, k.col, ent.baseRow, ent.baseCol)
 				}
 				fillClr := rgb8Color(0x63, 0x8E, 0xC6)
 				if len(rl.Colors) > 0 {
@@ -9254,12 +10380,38 @@ func xlsxEvaluateConditionalFormats(s *Sheet, sheetIdx int, allSheets []*Sheet, 
 				} else if strings.HasPrefix(rl.IconSetName, "5") {
 					cnt = 5
 				}
+				iconVals := rl.Values
+				if len(iconVals) == 0 {
+					switch cnt {
+					case 4:
+						iconVals = []ConditionalFormatValue{
+							{Type: "percent", Value: "0"},
+							{Type: "percent", Value: "25"},
+							{Type: "percent", Value: "50"},
+							{Type: "percent", Value: "75"},
+						}
+					case 5:
+						iconVals = []ConditionalFormatValue{
+							{Type: "percent", Value: "0"},
+							{Type: "percent", Value: "20"},
+							{Type: "percent", Value: "40"},
+							{Type: "percent", Value: "60"},
+							{Type: "percent", Value: "80"},
+						}
+					default:
+						iconVals = []ConditionalFormatValue{
+							{Type: "percent", Value: "0"},
+							{Type: "percent", Value: "33"},
+							{Type: "percent", Value: "67"},
+						}
+					}
+				}
 				idx := 0
-				for ti := 1; ti < len(rl.Values) && ti < cnt; ti++ {
-					th := resolveValue(rl.Values[ti], sortedNums, minV, maxV, k.row, k.col)
+				for ti := 1; ti < len(iconVals) && ti < cnt; ti++ {
+					th := resolveValue(iconVals[ti], sortedNums, minV, maxV, k.row, k.col, ent.baseRow, ent.baseCol)
 					gte := true
-					if rl.Values[ti].GTE != nil {
-						gte = *rl.Values[ti].GTE
+					if iconVals[ti].GTE != nil {
+						gte = *iconVals[ti].GTE
 					}
 					if (gte && v >= th-1e-12) || (!gte && v > th+1e-12) {
 						idx = ti
@@ -9574,12 +10726,15 @@ func xlsxDrawCFDataBar(scene *PageScene, rect gfxgo.Rect, db *xlsxCFDataBarEval,
 		fillClr = xlsxToGrayscaleColor(fillClr, false)
 	}
 	var x0, x1 float64
-	if !db.hideAxis && db.zeroRatio > 0 && db.zeroRatio < 1 {
-		axisX := inner.Min.X + inner.Width()*db.zeroRatio
+	growsLeft := db.rtl
+	if !db.hideAxis && ((db.zeroRatio > 0 && db.zeroRatio < 1) || (db.negative && db.zeroRatio >= 1)) {
+		zr := clamp01(db.zeroRatio)
+		axisX := inner.Min.X + inner.Width()*zr
 		if db.rtl {
-			axisX = inner.Max.X - inner.Width()*db.zeroRatio
+			axisX = inner.Max.X - inner.Width()*zr
 		}
-		if (db.negative && !db.rtl) || (!db.negative && db.rtl) {
+		growsLeft = db.negative != db.rtl
+		if growsLeft {
 			w := (axisX - inner.Min.X) * db.ratio
 			x0, x1 = axisX-w, axisX
 		} else {
@@ -9622,7 +10777,7 @@ func xlsxDrawCFDataBar(scene *PageScene, rect gfxgo.Rect, db *xlsxCFDataBarEval,
 	paint := SolidScenePaint(fillClr)
 	if db.gradient {
 		endClr := xlsxLerpColor(fillClr, gfxgo.White, 0.72)
-		if db.negative || db.rtl {
+		if growsLeft {
 			paint = LinearScenePaint(gfxgo.Pt(x1, inner.Min.Y), gfxgo.Pt(x0, inner.Min.Y), []SceneGradientStop{{Offset: 0, Color: fillClr}, {Offset: 1, Color: endClr}})
 		} else {
 			paint = LinearScenePaint(gfxgo.Pt(x0, inner.Min.Y), gfxgo.Pt(x1, inner.Min.Y), []SceneGradientStop{{Offset: 0, Color: fillClr}, {Offset: 1, Color: endClr}})
@@ -11214,15 +12369,115 @@ func xlsxMapSymbolText(family, text string) string {
 	return sb.String()
 }
 
+// xlsxMakeImageEffects 根据黑白打印、灰度与VML亮度对比度参数构造SceneImageEffects（无任何特效时返回nil）
+// 入参: bw 是否黑白打印, grayscale 是否灰度, gain 增益系数, hasGain 是否指定增益, blackLevel 黑电平亮度偏移, hasBlack 是否指定黑电平
+// 返回: *SceneImageEffects 构造的图像色彩特效指针
+func xlsxMakeImageEffects(bw, grayscale bool, gain float64, hasGain bool, blackLevel float64, hasBlack bool) *SceneImageEffects {
+	if !bw && !grayscale && !hasGain && !hasBlack {
+		return nil
+	}
+	eff := &SceneImageEffects{
+		Grayscale: bw || grayscale,
+	}
+	if hasGain {
+		eff.Contrast = gain - 1.0
+	}
+	if hasBlack {
+		eff.Luminance = blackLevel
+	}
+	return eff
+}
+
+// xlsxApplyBWToSceneElements 递归为绘图与图表生成的场景元素施加黑白打印灰度化与图像Grayscale特效
+// 入参: elems 待处理场景元素切片, bw 是否启用黑白打印模式
+// 返回: []SceneElement 处理后的场景元素切片
+func xlsxApplyBWToSceneElements(elems []SceneElement, bw bool) []SceneElement {
+	if !bw || len(elems) == 0 {
+		return elems
+	}
+	grayPaint := func(p ScenePaint, isBg bool) ScenePaint {
+		switch p.Kind {
+		case ScenePaintSolid:
+			p.Color = xlsxToGrayscaleColor(p.Color, isBg)
+		case ScenePaintLinear, ScenePaintRadial, ScenePaintPathGradient, ScenePaintSweep:
+			if len(p.Stops) > 0 {
+				stops := make([]SceneGradientStop, len(p.Stops))
+				for i, st := range p.Stops {
+					st.Color = xlsxToGrayscaleColor(st.Color, isBg)
+					stops[i] = st
+				}
+				p.Stops = stops
+			}
+		case ScenePaintPattern:
+			p.Color = xlsxToGrayscaleColor(p.Color, false)
+			p.BgColor = xlsxToGrayscaleColor(p.BgColor, true)
+		}
+		return p
+	}
+	for i := range elems {
+		el := &elems[i]
+		switch el.Kind {
+		case SceneElementImage:
+			if el.Image != nil {
+				if el.Image.ImageEffects == nil {
+					el.Image.ImageEffects = &SceneImageEffects{Grayscale: true}
+				} else {
+					cp := *el.Image.ImageEffects
+					cp.Grayscale = true
+					el.Image.ImageEffects = &cp
+				}
+			}
+		case SceneElementPath:
+			if el.Path != nil {
+				el.Path.Fill = grayPaint(el.Path.Fill, true)
+				if el.Path.Stroke != nil {
+					stCp := *el.Path.Stroke
+					stCp.Paint = grayPaint(stCp.Paint, false)
+					el.Path.Stroke = &stCp
+				}
+			}
+		case SceneElementText:
+			if el.Text != nil {
+				el.Text.Color = xlsxToGrayscaleColor(el.Text.Color, false)
+				if el.Text.Fill != nil {
+					fp := grayPaint(*el.Text.Fill, false)
+					el.Text.Fill = &fp
+				}
+				if el.Text.Stroke != nil {
+					stCp := *el.Text.Stroke
+					stCp.Paint = grayPaint(stCp.Paint, false)
+					el.Text.Stroke = &stCp
+				}
+			}
+		}
+	}
+	return elems
+}
+
 // xlsxMeasureScriptText 按脚本切分并合并同字族运行后累计计算混排文本总宽度
 // 入参: fonts 字体目录, latin 拉丁字体族名, ea 东亚字体族名, cs 复杂脚本字体族名, bold 是否加粗, italic 是否斜体, fontSize 字号磅值, text 待测量文本
 // 返回: float64 混排文本总宽度（单位pt）
 func xlsxMeasureScriptText(fonts *fontCatalog, latin, ea, cs string, bold, italic bool, fontSize float64, text string) float64 {
+	return xlsxMeasureScriptTextOT(fonts, latin, ea, cs, bold, italic, fontSize, text, nil, "")
+}
+
+// xlsxMeasureScriptTextOT 支持OpenType特性与语言locl标签的多脚本混排文本总宽度测量
+// 入参: fonts 字体目录, latin 拉丁字体族名, ea 东亚字体族名, cs 复杂脚本字体族名, bold 是否加粗, italic 是否斜体, fontSize 字号磅值, text 待测量文本, ot OpenType高级排版特性, lang 语言标签
+// 返回: float64 混排文本总宽度（单位pt）
+func xlsxMeasureScriptTextOT(fonts *fontCatalog, latin, ea, cs string, bold, italic bool, fontSize float64, text string, ot *OpenTypeFeatures, lang string) float64 {
 	if text == "" {
 		return 0
 	}
+	useOT := ot != nil || strings.TrimSpace(lang) != ""
+	measureRun := func(fam, seg string) float64 {
+		mapped := xlsxMapSymbolText(fam, seg)
+		if useOT {
+			return fonts.measureTextWidthWithOpenTypeOpts(fam, 0, bold, italic, fontSize, mapped, ot, lang, false)
+		}
+		return fonts.measureText(fam, bold, italic, fontSize, mapped)
+	}
 	if latin == ea && ea == cs {
-		return fonts.measureText(latin, bold, italic, fontSize, xlsxMapSymbolText(latin, text))
+		return measureRun(latin, text)
 	}
 	runs := splitTextByScript(text, latin, ea, cs)
 	total := 0.0
@@ -11236,24 +12491,63 @@ func xlsxMeasureScriptText(fonts *fontCatalog, latin, ea, cs string, bold, itali
 				sb.WriteString(runs[j].Text)
 				j++
 			}
-			total += fonts.measureText(fam, bold, italic, fontSize, xlsxMapSymbolText(fam, sb.String()))
+			total += measureRun(fam, sb.String())
 		} else {
-			total += fonts.measureText(fam, bold, italic, fontSize, xlsxMapSymbolText(fam, runs[i].Text))
+			total += measureRun(fam, runs[i].Text)
 		}
 		i = j
 	}
 	return total
 }
 
+// xlsxBuildSceneTextOT 构造支持OpenType特性与语言locl塑形的单个SceneText图元
+// 入参: fonts 字体目录, x 起始横坐标, y 顶边纵坐标, fontSize 字号磅值, fam 字体族名, bold 是否加粗, italic 是否斜体, color 文本颜色, text 映射后文本, rtl 是否从右向左, ot OpenType特性, lang 语言标签
+// 返回: *SceneText 构造完成的场景文本图元
+func xlsxBuildSceneTextOT(fonts *fontCatalog, x, y, fontSize float64, fam string, bold, italic bool, color gfxgo.Color, text string, rtl bool, ot *OpenTypeFeatures, lang string) *SceneText {
+	if ot == nil && strings.TrimSpace(lang) == "" && !rtl {
+		return buildSceneText(fonts, x, y, fontSize, fam, bold, italic, color, text)
+	}
+	asc, desc, _ := fonts.lineMetricsWithWeight(fam, 0, bold, italic, fontSize)
+	pgs, totalW := fonts.measureRunesWithOpenTypeOpts(fam, 0, bold, italic, fontSize, text, rtl, ot, lang, false)
+	glyphs := make([]SceneGlyph, len(pgs))
+	for i, pg := range pgs {
+		glyphs[i] = buildSceneGlyphWithWeight(fonts, pg, 0, fam, 0, bold, italic)
+	}
+	return &SceneText{
+		X:          x,
+		Y:          y,
+		Width:      totalW,
+		Height:     asc + desc,
+		FontSize:   fontSize,
+		Baseline:   y + asc,
+		FontFamily: fam,
+		Bold:       bold,
+		Italic:     italic,
+		Color:      color,
+		Text:       text,
+		Lang:       lang,
+		Glyphs:     glyphs,
+		Matrix:     gfxgo.Identity(),
+		OpenType:   cloneOpenTypeFeaturesPtr(ot),
+	}
+}
+
 // xlsxBuildScriptTexts 按脚本切分并合并相邻同字族运行后构造连续水平推进的SceneText列表
 // 入参: fonts 字体目录, x 起始横坐标, y 基线纵坐标, fontSize 字号磅值, latin 拉丁字体族名, ea 东亚字体族名, cs 复杂脚本字体族名, bold 是否加粗, italic 是否斜体, color 文本颜色, text 原始文本
 // 返回: []*SceneText 按水平推进排列的场景文本切片
 func xlsxBuildScriptTexts(fonts *fontCatalog, x, y, fontSize float64, latin, ea, cs string, bold, italic bool, color gfxgo.Color, text string) []*SceneText {
+	return xlsxBuildScriptTextsOT(fonts, x, y, fontSize, latin, ea, cs, bold, italic, color, text, nil, "")
+}
+
+// xlsxBuildScriptTextsOT 支持OpenType特性与语言locl的多脚本混排SceneText列表构造
+// 入参: fonts 字体目录, x 起始横坐标, y 顶边纵坐标, fontSize 字号磅值, latin 拉丁字体族名, ea 东亚字体族名, cs 复杂脚本字体族名, bold 是否加粗, italic 是否斜体, color 文本颜色, text 原始文本, ot OpenType特性, lang 语言标签
+// 返回: []*SceneText 按水平推进排列的场景文本切片
+func xlsxBuildScriptTextsOT(fonts *fontCatalog, x, y, fontSize float64, latin, ea, cs string, bold, italic bool, color gfxgo.Color, text string, ot *OpenTypeFeatures, lang string) []*SceneText {
 	if text == "" {
 		return nil
 	}
 	if latin == ea && ea == cs {
-		st := buildSceneText(fonts, x, y, fontSize, latin, bold, italic, color, xlsxMapSymbolText(latin, text))
+		st := xlsxBuildSceneTextOT(fonts, x, y, fontSize, latin, bold, italic, color, xlsxMapSymbolText(latin, text), false, ot, lang)
 		return []*SceneText{st}
 	}
 	runs := splitTextByScript(text, latin, ea, cs)
@@ -11273,7 +12567,7 @@ func xlsxBuildScriptTexts(fonts *fontCatalog, x, y, fontSize float64, latin, ea,
 			segTxt = sb.String()
 		}
 		mapped := xlsxMapSymbolText(fam, segTxt)
-		st := buildSceneText(fonts, curX, y, fontSize, fam, bold, italic, color, mapped)
+		st := xlsxBuildSceneTextOT(fonts, curX, y, fontSize, fam, bold, italic, color, mapped, false, ot, lang)
 		out = append(out, st)
 		curX += st.Width
 		i = j
@@ -11301,13 +12595,21 @@ func xlsxDetectFirstStrongRTL(text string) (bool, bool) {
 // 入参: fonts 字体目录, latin 拉丁字体族名, ea 东亚字体族名, cs 复杂脚本字体族名, bold 是否加粗, italic 是否斜体, fontSize 字号磅值, text 待测量文本, paragraphRTL 段落是否从右向左排版
 // 返回: float64 双向塑形后的文本总宽度（单位pt）
 func xlsxMeasureBiDiScriptText(fonts *fontCatalog, latin, ea, cs string, bold, italic bool, fontSize float64, text string, paragraphRTL bool) float64 {
+	return xlsxMeasureBiDiScriptTextOT(fonts, latin, ea, cs, bold, italic, fontSize, text, paragraphRTL, nil, "")
+}
+
+// xlsxMeasureBiDiScriptTextOT 支持OpenType特性与语言locl标签的双向混排文本总宽度测量
+// 入参: fonts 字体目录, latin 拉丁字体族名, ea 东亚字体族名, cs 复杂脚本字体族名, bold 是否加粗, italic 是否斜体, fontSize 字号磅值, text 待测量文本, paragraphRTL 段落是否从右向左排版, ot OpenType特性, lang 语言标签
+// 返回: float64 双向塑形后的文本总宽度（单位pt）
+func xlsxMeasureBiDiScriptTextOT(fonts *fontCatalog, latin, ea, cs string, bold, italic bool, fontSize float64, text string, paragraphRTL bool, ot *OpenTypeFeatures, lang string) float64 {
 	if text == "" {
 		return 0
 	}
 	if !paragraphRTL && !containsRTLRune(text) {
-		return xlsxMeasureScriptText(fonts, latin, ea, cs, bold, italic, fontSize, text)
+		return xlsxMeasureScriptTextOT(fonts, latin, ea, cs, bold, italic, fontSize, text, ot, lang)
 	}
-	if latin == ea && ea == cs {
+	useOT := ot != nil || strings.TrimSpace(lang) != ""
+	if latin == ea && ea == cs && !useOT {
 		_, totalW := fonts.shapeBiDiTextRuns(latin, 0, bold, italic, fontSize, xlsxMapSymbolText(latin, text), paragraphRTL)
 		return totalW
 	}
@@ -11319,10 +12621,10 @@ func xlsxMeasureBiDiScriptText(fonts *fontCatalog, latin, ea, cs string, bold, i
 			continue
 		}
 		if sp.rtl {
-			_, w := fonts.measureRunesWithWeight(cs, 0, bold, italic, fontSize, sub, true)
+			_, w := fonts.measureRunesWithOpenTypeOpts(cs, 0, bold, italic, fontSize, sub, true, ot, lang, false)
 			total += w
 		} else {
-			total += xlsxMeasureScriptText(fonts, latin, ea, cs, bold, italic, fontSize, sub)
+			total += xlsxMeasureScriptTextOT(fonts, latin, ea, cs, bold, italic, fontSize, sub, ot, lang)
 		}
 	}
 	return total
@@ -11332,13 +12634,21 @@ func xlsxMeasureBiDiScriptText(fonts *fontCatalog, latin, ea, cs string, bold, i
 // 入参: fonts 字体目录, x 起始横坐标, y 基线纵坐标, fontSize 字号磅值, latin 拉丁字体族名, ea 东亚字体族名, cs 复杂脚本字体族名, bold 是否加粗, italic 是否斜体, color 文本颜色, text 原始逻辑顺序文本, paragraphRTL 段落是否从右向左排版
 // 返回: []*SceneText 视觉顺序排列的场景文本切片
 func xlsxBuildBiDiScriptTexts(fonts *fontCatalog, x, y, fontSize float64, latin, ea, cs string, bold, italic bool, color gfxgo.Color, text string, paragraphRTL bool) []*SceneText {
+	return xlsxBuildBiDiScriptTextsOT(fonts, x, y, fontSize, latin, ea, cs, bold, italic, color, text, paragraphRTL, nil, "")
+}
+
+// xlsxBuildBiDiScriptTextsOT 支持OpenType特性与语言locl标签的双向混排视觉顺序SceneText列表构造
+// 入参: fonts 字体目录, x 起始横坐标, y 顶边纵坐标, fontSize 字号磅值, latin 拉丁字体族名, ea 东亚字体族名, cs 复杂脚本字体族名, bold 是否加粗, italic 是否斜体, color 文本颜色, text 原始逻辑顺序文本, paragraphRTL 段落是否从右向左排版, ot OpenType特性, lang 语言标签
+// 返回: []*SceneText 视觉顺序排列的场景文本切片
+func xlsxBuildBiDiScriptTextsOT(fonts *fontCatalog, x, y, fontSize float64, latin, ea, cs string, bold, italic bool, color gfxgo.Color, text string, paragraphRTL bool, ot *OpenTypeFeatures, lang string) []*SceneText {
 	if text == "" {
 		return nil
 	}
 	if !paragraphRTL && !containsRTLRune(text) {
-		return xlsxBuildScriptTexts(fonts, x, y, fontSize, latin, ea, cs, bold, italic, color, text)
+		return xlsxBuildScriptTextsOT(fonts, x, y, fontSize, latin, ea, cs, bold, italic, color, text, ot, lang)
 	}
-	if latin == ea && ea == cs {
+	useOT := ot != nil || strings.TrimSpace(lang) != ""
+	if latin == ea && ea == cs && !useOT {
 		st := buildBiDiSceneText(fonts, x, y, fontSize, latin, 0, bold, italic, color, xlsxMapSymbolText(latin, text), paragraphRTL)
 		return []*SceneText{st}
 	}
@@ -11351,31 +12661,11 @@ func xlsxBuildBiDiScriptTexts(fonts *fontCatalog, x, y, fontSize float64, latin,
 			continue
 		}
 		if sp.rtl {
-			asc, desc, _ := fonts.lineMetricsWithWeight(cs, 0, bold, italic, fontSize)
-			pgs, totalW := fonts.measureRunesWithWeight(cs, 0, bold, italic, fontSize, sub, true)
-			glyphs := make([]SceneGlyph, len(pgs))
-			for i, pg := range pgs {
-				glyphs[i] = buildSceneGlyphWithWeight(fonts, pg, 0, cs, 0, bold, italic)
-			}
-			st := &SceneText{
-				X:          curX,
-				Y:          y,
-				Width:      totalW,
-				Height:     asc + desc,
-				FontSize:   fontSize,
-				Baseline:   y + asc,
-				FontFamily: cs,
-				Bold:       bold,
-				Italic:     italic,
-				Color:      color,
-				Text:       sub,
-				Glyphs:     glyphs,
-				Matrix:     gfxgo.Identity(),
-			}
+			st := xlsxBuildSceneTextOT(fonts, curX, y, fontSize, cs, bold, italic, color, sub, true, ot, lang)
 			out = append(out, st)
-			curX += totalW
+			curX += st.Width
 		} else {
-			segs := xlsxBuildScriptTexts(fonts, curX, y, fontSize, latin, ea, cs, bold, italic, color, sub)
+			segs := xlsxBuildScriptTextsOT(fonts, curX, y, fontSize, latin, ea, cs, bold, italic, color, sub, ot, lang)
 			for _, st := range segs {
 				out = append(out, st)
 				curX += st.Width
@@ -12033,6 +13323,14 @@ func xlsxParseHeaderFooter(raw string, pageNum, totalPages int, sheetName, docTi
 			flush()
 			curStyle.strikeout = !curStyle.strikeout
 			i += 2
+		case 'O', 'o':
+			flush()
+			curStyle.outline = !curStyle.outline
+			i += 2
+		case 'H', 'h':
+			flush()
+			curStyle.shadow = !curStyle.shadow
+			i += 2
 		case 'X', 'x':
 			flush()
 			if curStyle.vertAlign == "superscript" {
@@ -12058,13 +13356,39 @@ func xlsxParseHeaderFooter(raw string, pageNum, totalPages int, sheetName, docTi
 				if len(parts) > 0 {
 					fn := strings.TrimSpace(parts[0])
 					if fn != "" && fn != "-" {
-						curStyle.fontFamily = fn
+						lowFn := strings.ToLower(fn)
+						if lowFn == "+mn-lt" || lowFn == "+mj-lt" || lowFn == "+mn-ea" || lowFn == "+mj-ea" || lowFn == "+mn-cs" || lowFn == "+mj-cs" {
+							th := theme
+							if th == nil {
+								th = builtinDefaultTheme
+							}
+							langHint := "latin"
+							if strings.HasSuffix(lowFn, "-ea") {
+								langHint = "Hans"
+							} else if strings.HasSuffix(lowFn, "-cs") {
+								langHint = "cs"
+							}
+							if resolved := th.resolveThemeFontForLang(lowFn, langHint); resolved != "" {
+								curStyle.fontFamily = resolved
+							} else {
+								curStyle.fontFamily = fn
+							}
+						} else {
+							curStyle.fontFamily = fn
+						}
 					}
 				}
 				if len(parts) > 1 {
-					st := strings.ToLower(parts[1])
-					curStyle.bold = strings.Contains(st, "bold") || strings.Contains(st, "粗")
-					curStyle.italic = strings.Contains(st, "italic") || strings.Contains(st, "斜")
+					st := strings.ToLower(strings.TrimSpace(parts[1]))
+					if st != "" {
+						if strings.Contains(st, "regular") || strings.Contains(st, "常规") || strings.Contains(st, "标准") {
+							curStyle.bold = false
+							curStyle.italic = false
+						} else {
+							curStyle.bold = strings.Contains(st, "bold") || strings.Contains(st, "粗")
+							curStyle.italic = strings.Contains(st, "italic") || strings.Contains(st, "oblique") || strings.Contains(st, "斜")
+						}
+					}
 				}
 				i += end + 3
 			} else {
@@ -12553,12 +13877,13 @@ func xlsxRenderHeaderFooter(scene *PageScene, raw string, isHeader bool, pageKin
 						op = 0.25
 					}
 					scene.AddImage(&SceneImage{
-						Data:    img.Data,
-						Format:  img.Format,
-						Bounds:  gfxgo.RectXYWH(ix, iy, iw, ih),
-						Crop:    img.Crop,
-						Matrix:  gfxgo.Identity(),
-						Opacity: op,
+						Data:         img.Data,
+						Format:       img.Format,
+						Bounds:       gfxgo.RectXYWH(ix, iy, iw, ih),
+						Crop:         img.Crop,
+						Matrix:       gfxgo.Identity(),
+						Opacity:      op,
+						ImageEffects: xlsxMakeImageEffects(bw, img.Grayscale, img.Gain, img.HasGain, img.BlackLevel, img.HasBlack),
 					})
 				}
 			}
@@ -12580,12 +13905,13 @@ func xlsxRenderHeaderFooter(scene *PageScene, raw string, isHeader bool, pageKin
 						iw, ih := img.Width*hfScale, img.Height*hfScale
 						iy := curY + (ml.height-ih)*0.5
 						scene.AddImage(&SceneImage{
-							Data:    img.Data,
-							Format:  img.Format,
-							Bounds:  gfxgo.RectXYWH(tx, iy, iw, ih),
-							Crop:    img.Crop,
-							Matrix:  gfxgo.Identity(),
-							Opacity: 1,
+							Data:         img.Data,
+							Format:       img.Format,
+							Bounds:       gfxgo.RectXYWH(tx, iy, iw, ih),
+							Crop:         img.Crop,
+							Matrix:       gfxgo.Identity(),
+							Opacity:      1,
+							ImageEffects: xlsxMakeImageEffects(bw, img.Grayscale, img.Gain, img.HasGain, img.BlackLevel, img.HasBlack),
 						})
 						tx += ml.widths[i]
 					}
@@ -12622,6 +13948,21 @@ func xlsxRenderHeaderFooter(scene *PageScene, raw string, isHeader bool, pageKin
 						st.UnderlineStyle = "double"
 					}
 					st.Strikeout = sp.strikeout
+					if sp.outline {
+						fillWhite := SolidScenePaint(gfxgo.White)
+						st.Fill = &fillWhite
+						st.Stroke = &SceneStroke{Paint: SolidScenePaint(clr), Width: math.Max(0.45*hfScale, 0.3)}
+					}
+					if sp.shadow {
+						st.Effects = &SceneEffects{
+							OuterShadow: &SceneEffect{
+								Dist:  math.Max(0.8*hfScale, 0.5),
+								Dir:   45,
+								Blur:  0.5,
+								Color: rgb8Color(0x88, 0x88, 0x88),
+							},
+						}
+					}
 					scene.AddText(st)
 				}
 				tx += ml.widths[i]
@@ -12746,7 +14087,7 @@ func xlsxAnchorRect(fromCol, fromRow int, fromColOff, fromRowOff float64, toCol,
 // xlsxBuildAxisPages 按可用打印长度、手动分页符与重复标题区间（完整支持PrintArea部分重叠）切分行或列分页切片
 // 入参: minIdx 起始0基索引, maxIdx 结束0基索引, sizes 各行或各列尺寸切片, scale 页面缩放比例, avail 单页可用排版长度, breaks 手动分页符位置集合, rep 重复标题闭区间（无重复时为-1）, repSizes 重复标题行列尺寸映射, fitCount 强制适应的页数上限（0不限）
 // 返回: []xlsxAxisPage 切分后的单轴分页切片
-func xlsxBuildAxisPages(minIdx, maxIdx int, sizes []float64, scale, avail float64, breaks map[int]bool, rep [2]int, repSizes map[int]float64, fitCount int) []xlsxAxisPage {
+func xlsxBuildAxisPages(minIdx, maxIdx int, sizes []float64, scale, avail float64, breaks map[int]bool, rep [2]int, repSizes map[int]float64, fitCount int, mergeSpans [][2]int) []xlsxAxisPage {
 	if maxIdx < minIdx {
 		return []xlsxAxisPage{{start: minIdx, end: minIdx - 1, repStart: 0, repEnd: -1}}
 	}
@@ -12786,8 +14127,10 @@ func xlsxBuildAxisPages(minIdx, maxIdx int, sizes []float64, scale, avail float6
 		limit := avail - repSum*scale
 		acc := 0.0
 		curEnd := curStart
+		hitManual := false
 		for curEnd <= maxIdx {
 			if curEnd > curStart && breaks[curEnd] {
+				hitManual = true
 				break
 			}
 			itemSz := sizes[curEnd-minIdx] * scale
@@ -12796,6 +14139,30 @@ func xlsxBuildAxisPages(minIdx, maxIdx int, sizes []float64, scale, avail float6
 			}
 			acc += itemSz
 			curEnd++
+		}
+		if !hitManual && curEnd <= maxIdx && curEnd > curStart && len(mergeSpans) > 0 {
+			candidate := curEnd
+			changed := true
+			for changed {
+				changed = false
+				for _, sp := range mergeSpans {
+					if sp[0] < candidate && sp[1] >= candidate && sp[0] > curStart {
+						spanSz := 0.0
+						for idx := sp[0]; idx <= sp[1] && idx <= maxIdx; idx++ {
+							if idx >= minIdx {
+								spanSz += sizes[idx-minIdx] * scale
+							}
+						}
+						if spanSz <= limit+0.5 {
+							candidate = sp[0]
+							changed = true
+						}
+					}
+				}
+			}
+			if candidate > curStart && candidate < curEnd {
+				curEnd = candidate
+			}
 		}
 		if curEnd <= curStart {
 			curEnd = curStart + 1
@@ -12842,10 +14209,22 @@ func xlsxEffectiveRowHeightPt(s *Sheet, row int, defRowH float64) float64 {
 }
 
 // xlsxComputeSheetLayout 计算工作表的单/多打印区域、页眉页脚动态安全边距、多区统一一致缩放与多页分页方案
-// 入参: s 目标工作表, fonts 字体目录, theme 主题配色数据, sheetIdx 工作表0基索引, allSheets 工作簿全部工作表切片, definedNames 命名定义切片, externalLinks 外部链接切片, date1904 是否启用1904日期历法, pal 64色索引调色板
+// 入参: s 目标工作表, fonts 字体目录, theme 主题配色数据, sheetIdx 工作表0基索引, allSheets 工作簿全部工作表切片, definedNames 命名定义切片, externalLinks 外部链接切片, date1904 是否启用1904日期历法, pal 64色索引调色板, layOpts 全局分页渲染覆盖选项
 // 返回: *xlsxSheetLayout 工作表完整分页排版布局
-func xlsxComputeSheetLayout(s *Sheet, fonts *fontCatalog, theme *themeData, sheetIdx int, allSheets []*Sheet, definedNames []DefinedName, externalLinks []WorkbookExternalLink, date1904 bool, pal *[64][3]uint8) *xlsxSheetLayout {
+func xlsxComputeSheetLayout(s *Sheet, fonts *fontCatalog, theme *themeData, sheetIdx int, allSheets []*Sheet, definedNames []DefinedName, externalLinks []WorkbookExternalLink, date1904 bool, pal *[64][3]uint8, layOpts xlsxLayoutOptions) *xlsxSheetLayout {
 	ps := xlsxNormalizePageSetup(s.PageSetup)
+	if layOpts.showGridLines != nil {
+		ps.PrintGridLines = *layOpts.showGridLines
+	}
+	if layOpts.fitToWidth > 0 && !ps.FitToPage && !ps.hasFitToWidth && (ps.Scale == 0 || ps.Scale == 100) {
+		ps.FitToPage = true
+		ps.FitToWidth = layOpts.fitToWidth
+		ps.hasFitToWidth = true
+		if !ps.hasFitToHeight {
+			ps.FitToHeight = 0
+			ps.hasFitToHeight = true
+		}
+	}
 	pageW, pageH := ps.PaperWidth, ps.PaperHeight
 	if ps.Landscape && pageW < pageH {
 		pageW, pageH = pageH, pageW
@@ -12934,6 +14313,9 @@ func xlsxComputeSheetLayout(s *Sheet, fonts *fontCatalog, theme *themeData, shee
 		minRow, maxRow, minCol, maxCol := 0, -1, 0, -1
 		found := false
 		expand := func(r, c int) {
+			if r < 0 || c < 0 {
+				return
+			}
 			if !found {
 				minRow, maxRow, minCol, maxCol = r, r, c, c
 				found = true
@@ -13078,6 +14460,78 @@ func xlsxComputeSheetLayout(s *Sheet, fonts *fontCatalog, theme *themeData, shee
 		for _, tbl := range s.Tables {
 			expand(tbl.Ref.StartRow, tbl.Ref.StartCol)
 			expand(tbl.Ref.EndRow, tbl.Ref.EndCol)
+		}
+		for _, pt := range s.PivotTables {
+			if pt.Location.EndRow >= pt.Location.StartRow && pt.Location.EndCol >= pt.Location.StartCol {
+				expand(pt.Location.StartRow, pt.Location.StartCol)
+				expand(pt.Location.EndRow, pt.Location.EndCol)
+			}
+		}
+		for _, sl := range s.Slicers {
+			w, h := sl.Width, sl.Height
+			if w <= 0 {
+				w = 144
+			}
+			if h <= 0 {
+				h = 160
+			}
+			if sl.Absolute {
+				expandAbsolute(sl.AbsX, sl.AbsY, w, h)
+			} else if sl.OneCell || (sl.ToCol <= sl.FromCol && sl.ToRow <= sl.FromRow) {
+				expandOneCell(sl.FromRow, sl.FromCol, sl.FromRowOff, sl.FromColOff, w, h)
+			} else {
+				expand(sl.FromRow, sl.FromCol)
+				expand(sl.ToRow, sl.ToCol)
+			}
+		}
+		for _, tl := range s.Timelines {
+			w, h := tl.Width, tl.Height
+			if w <= 0 {
+				w = 240
+			}
+			if h <= 0 {
+				h = 96
+			}
+			if tl.Absolute {
+				expandAbsolute(tl.AbsX, tl.AbsY, w, h)
+			} else if tl.OneCell || (tl.ToCol <= tl.FromCol && tl.ToRow <= tl.FromRow) {
+				expandOneCell(tl.FromRow, tl.FromCol, tl.FromRowOff, tl.FromColOff, w, h)
+			} else {
+				expand(tl.FromRow, tl.FromCol)
+				expand(tl.ToRow, tl.ToCol)
+			}
+		}
+		for _, fc := range s.FormControls {
+			if fc.PrintObject != nil && !*fc.PrintObject {
+				continue
+			}
+			expand(fc.FromRow, fc.FromCol)
+			if fc.ToRow >= fc.FromRow && fc.ToCol >= fc.FromCol {
+				expand(fc.ToRow, fc.ToCol)
+			}
+		}
+		for _, grp := range s.SparklineGroups {
+			for _, sp := range grp.Sparklines {
+				if r, c, ok := xlsxParseCellRef(sp.Location); ok {
+					expand(r, c)
+				}
+			}
+		}
+		if strings.EqualFold(ps.CellComments, "asDisplayed") && !ps.Draft {
+			for _, cm := range s.Comments {
+				if cm.Visible != nil && !*cm.Visible {
+					continue
+				}
+				if cm.HasAnchor {
+					expand(cm.FromRow, cm.FromCol)
+					if cm.ToRow >= cm.FromRow && cm.ToCol >= cm.FromCol {
+						expand(cm.ToRow, cm.ToCol)
+					}
+				} else {
+					expand(cm.Row, cm.Col)
+					expandOneCell(cm.Row, cm.Col+1, 0, 8, 96, 42)
+				}
+			}
 		}
 		for _, img := range s.Images {
 			if img.Absolute {
@@ -13416,18 +14870,20 @@ func xlsxComputeSheetLayout(s *Sheet, fonts *fontCatalog, theme *themeData, shee
 		repColsBounds = [2]int{rc0, rc1}
 	}
 	type preparedArea struct {
-		minRow     int
-		maxRow     int
-		minCol     int
-		maxCol     int
-		colWidths  []float64
-		rowHeights []float64
-		colOff     []float64
-		rowOff     []float64
-		repRowH    map[int]float64
-		repColW    map[int]float64
-		rowBrkMap  map[int]bool
-		colBrkMap  map[int]bool
+		minRow        int
+		maxRow        int
+		minCol        int
+		maxCol        int
+		colWidths     []float64
+		rowHeights    []float64
+		colOff        []float64
+		rowOff        []float64
+		repRowH       map[int]float64
+		repColW       map[int]float64
+		rowBrkMap     map[int]bool
+		colBrkMap     map[int]bool
+		rowMergeSpans [][2]int
+		colMergeSpans [][2]int
 	}
 	prepared := make([]preparedArea, 0, len(printAreas))
 	for _, area := range printAreas {
@@ -13525,27 +14981,73 @@ func xlsxComputeSheetLayout(s *Sheet, fonts *fontCatalog, theme *themeData, shee
 			}
 			colBrkMap[b.ID] = true
 		}
+		var rowMergeSpans [][2]int
+		var colMergeSpans [][2]int
+		for _, m := range s.Merges {
+			if m.EndRow > m.StartRow && m.EndRow >= minRow && m.StartRow <= maxRow && m.EndCol >= minCol && m.StartCol <= maxCol {
+				rowMergeSpans = append(rowMergeSpans, [2]int{max(m.StartRow, minRow), min(m.EndRow, maxRow)})
+			}
+			if m.EndCol > m.StartCol && m.EndRow >= minRow && m.StartRow <= maxRow && m.EndCol >= minCol && m.StartCol <= maxCol {
+				colMergeSpans = append(colMergeSpans, [2]int{max(m.StartCol, minCol), min(m.EndCol, maxCol)})
+			}
+		}
 		prepared = append(prepared, preparedArea{
-			minRow:     minRow,
-			maxRow:     maxRow,
-			minCol:     minCol,
-			maxCol:     maxCol,
-			colWidths:  colWidths,
-			rowHeights: rowHeights,
-			colOff:     colOff,
-			rowOff:     rowOff,
-			repRowH:    repRowH,
-			repColW:    repColW,
-			rowBrkMap:  rowBrkMap,
-			colBrkMap:  colBrkMap,
+			minRow:        minRow,
+			maxRow:        maxRow,
+			minCol:        minCol,
+			maxCol:        maxCol,
+			colWidths:     colWidths,
+			rowHeights:    rowHeights,
+			colOff:        colOff,
+			rowOff:        rowOff,
+			repRowH:       repRowH,
+			repColW:       repColW,
+			rowBrkMap:     rowBrkMap,
+			colBrkMap:     colBrkMap,
+			rowMergeSpans: rowMergeSpans,
+			colMergeSpans: colMergeSpans,
 		})
+	}
+	if layOpts.autoLandscape && !ps.Landscape && !s.hasExplicitOrientation && pageW < pageH && len(prepared) > 0 {
+		maxContentW := 0.0
+		for _, pa := range prepared {
+			if len(pa.colOff) > 0 && pa.colOff[len(pa.colOff)-1] > maxContentW {
+				maxContentW = pa.colOff[len(pa.colOff)-1]
+			}
+		}
+		portraitAvailW := math.Max(36, pageW-ps.MarginLeft-ps.MarginRight)
+		if maxContentW > portraitAvailW+0.5 {
+			pageW, pageH = pageH, pageW
+			effMarginT, effMarginB = computeEffMargins(1.0)
+			availW = math.Max(36, pageW-ps.MarginLeft-ps.MarginRight)
+			availH = math.Max(36, pageH-effMarginT-effMarginB)
+		}
+	}
+	baseHeadingRowW := xlsxHeadingRowWidthPt
+	if ps.PrintHeadings {
+		maxRowNum := 1
+		for _, pa := range prepared {
+			if pa.maxRow+1 > maxRowNum {
+				maxRowNum = pa.maxRow + 1
+			}
+		}
+		lbl := strconv.Itoa(maxRowNum)
+		lblW := 0.0
+		if fonts != nil {
+			lblW = fonts.measureText(defLatin, false, false, 9.0, lbl)
+		} else {
+			lblW = xlsxEstimateTextLineWidthPt(lbl, 9.0, false)
+		}
+		if lblW+8.0 > baseHeadingRowW {
+			baseHeadingRowW = math.Ceil(lblW + 8.0)
+		}
 	}
 	effAvailForScale := func(sc float64) (float64, float64) {
 		mT, mB := computeEffMargins(sc)
 		aw := math.Max(36, pageW-ps.MarginLeft-ps.MarginRight)
 		ah := math.Max(36, pageH-mT-mB)
 		if ps.PrintHeadings {
-			aw = math.Max(24, aw-xlsxHeadingRowWidthPt*sc)
+			aw = math.Max(24, aw-baseHeadingRowW*sc)
 			ah = math.Max(24, ah-xlsxHeadingColHeightPt*sc)
 		}
 		return aw, ah
@@ -13558,13 +15060,27 @@ func xlsxComputeSheetLayout(s *Sheet, fonts *fontCatalog, theme *themeData, shee
 				fitsAt := func(sc float64) bool {
 					aw, ah := effAvailForScale(sc)
 					if fitW > 0 {
-						cp := xlsxBuildAxisPages(pa.minCol, pa.maxCol, pa.colWidths, sc, aw, nil, repColsBounds, pa.repColW, 0)
+						var cSpans [][2]int
+						cFitPass := 0
+						if fitW == 1 {
+							cFitPass = 1
+						} else {
+							cSpans = pa.colMergeSpans
+						}
+						cp := xlsxBuildAxisPages(pa.minCol, pa.maxCol, pa.colWidths, sc, aw, nil, repColsBounds, pa.repColW, cFitPass, cSpans)
 						if len(cp) > fitW {
 							return false
 						}
 					}
 					if fitH > 0 {
-						rp := xlsxBuildAxisPages(pa.minRow, pa.maxRow, pa.rowHeights, sc, ah, nil, repRowsBounds, pa.repRowH, 0)
+						var rSpans [][2]int
+						rFitPass := 0
+						if fitH == 1 {
+							rFitPass = 1
+						} else {
+							rSpans = pa.rowMergeSpans
+						}
+						rp := xlsxBuildAxisPages(pa.minRow, pa.maxRow, pa.rowHeights, sc, ah, nil, repRowsBounds, pa.repRowH, rFitPass, rSpans)
 						if len(rp) > fitH {
 							return false
 						}
@@ -13616,7 +15132,7 @@ func xlsxComputeSheetLayout(s *Sheet, fonts *fontCatalog, theme *themeData, shee
 	}
 	headingW, headingH := 0.0, 0.0
 	if ps.PrintHeadings {
-		headingW = xlsxHeadingRowWidthPt * commonScale
+		headingW = baseHeadingRowW * commonScale
 		headingH = xlsxHeadingColHeightPt * commonScale
 	}
 	var areas []xlsxAreaMetrics
@@ -13629,8 +15145,8 @@ func xlsxComputeSheetLayout(s *Sheet, fonts *fontCatalog, theme *themeData, shee
 		if !(useFit && fitW > 0) {
 			effColBrk = pa.colBrkMap
 		}
-		rowPages := xlsxBuildAxisPages(pa.minRow, pa.maxRow, pa.rowHeights, commonScale, ah, effRowBrk, repRowsBounds, pa.repRowH, rowFitPass)
-		colPages := xlsxBuildAxisPages(pa.minCol, pa.maxCol, pa.colWidths, commonScale, aw, effColBrk, repColsBounds, pa.repColW, colFitPass)
+		rowPages := xlsxBuildAxisPages(pa.minRow, pa.maxRow, pa.rowHeights, commonScale, ah, effRowBrk, repRowsBounds, pa.repRowH, rowFitPass, pa.rowMergeSpans)
+		colPages := xlsxBuildAxisPages(pa.minCol, pa.maxCol, pa.colWidths, commonScale, aw, effColBrk, repColsBounds, pa.repColW, colFitPass, pa.colMergeSpans)
 		areas = append(areas, xlsxAreaMetrics{
 			minRow:      pa.minRow,
 			maxRow:      pa.maxRow,
@@ -13723,8 +15239,20 @@ func xlsxComputeSheetLayout(s *Sheet, fonts *fontCatalog, theme *themeData, shee
 			end := start
 			for end < len(s.Comments) {
 				cm := s.Comments[end]
-				lines := xlsxWrapScriptText(fonts, defLatin, defEA, defCS, false, false, 9.5, strings.TrimSpace(cm.Text), cAvailW, true)
-				itemH := 14.0 + float64(max(1, len(lines)))*13.0 + 6.0
+				bodyH := 13.0
+				if len(cm.RichText) > 0 {
+					rlines := xlsxLayoutRichRuns(fonts, cm.RichText, nil, defLatin, defEA, defCS, 9.5, gfxgo.Black, cAvailW, true)
+					if len(rlines) > 0 {
+						bodyH = 0
+						for _, rl := range rlines {
+							bodyH += rl.height
+						}
+					}
+				} else {
+					lines := xlsxWrapScriptText(fonts, defLatin, defEA, defCS, false, false, 9.5, strings.TrimSpace(cm.Text), cAvailW, true)
+					bodyH = float64(max(1, len(lines))) * 13.0
+				}
+				itemH := 14.0 + bodyH + 6.0
 				if end > start && accH+itemH > cMaxH+0.5 {
 					break
 				}
@@ -13816,44 +15344,76 @@ func xlsxCFIconOffset(cellRect gfxgo.Rect, hasIcon bool, scale float64) (float64
 	return iconSz, iconSz + 2.0*scale
 }
 
-// xlsxAdjustTextXForCF 按对齐方式、图标避让左界与双向正负数据条零轴智能计算文本安全横坐标
-// 入参: layoutRect 单元格排版矩形, hAlign 水平对齐方式, lineW 文本行宽度, padX 水平内边距, iconOffset 图标左侧避让宽度, indentPt 缩进宽度pt, scale 页面缩放因子, db 数据条求值参数
+// xlsxAdjustTextXForCF 按对齐方式、RTL图标避让与双向正负数据条零轴智能计算文本安全横坐标
+// 入参: layoutRect 单元格排版矩形, hAlign 水平对齐方式, lineW 文本行宽度, padX 水平内边距, iconOffset 图标避让宽度, indentPt 缩进宽度pt, scale 页面缩放因子, db 数据条求值参数, sheetRTL 是否右至左工作表
 // 返回: float64 文本起始绘制横坐标
-func xlsxAdjustTextXForCF(layoutRect gfxgo.Rect, hAlign string, lineW, padX, iconOffset, indentPt, scale float64, db *xlsxCFDataBarEval) float64 {
-	textMinX := layoutRect.Min.X + padX + iconOffset + indentPt
-	textMaxX := layoutRect.Max.X - padX - indentPt
+func xlsxAdjustTextXForCF(layoutRect gfxgo.Rect, hAlign string, lineW, padX, iconOffset, indentPt, scale float64, db *xlsxCFDataBarEval, sheetRTL bool) float64 {
+	leftIcon, rightIcon := iconOffset, 0.0
+	if sheetRTL {
+		leftIcon, rightIcon = 0, iconOffset
+	}
+	textMinX := layoutRect.Min.X + padX + leftIcon + indentPt
+	textMaxX := layoutRect.Max.X - padX - rightIcon - indentPt
 	tx := textMinX
 	switch hAlign {
 	case "right":
 		tx = textMaxX - lineW
-		if iconOffset > 0 && tx < textMinX {
+		if leftIcon > 0 && tx < textMinX {
 			tx = textMinX
 		}
 	case "center", "centercontinuous":
-		availCenterW := (layoutRect.Max.X - padX) - textMinX
+		availCenterW := textMaxX - textMinX
 		tx = textMinX + (availCenterW-lineW)*0.5
-		if iconOffset > 0 && tx < textMinX {
+		if leftIcon > 0 && tx < textMinX {
 			tx = textMinX
 		}
 	}
-	if db != nil && db.zeroRatio > 0 && db.zeroRatio < 1 {
-		barMinX := layoutRect.Min.X + iconOffset + 1.5*scale
-		barMaxX := layoutRect.Max.X - 1.5*scale
-		axisX := barMinX + math.Max(barMaxX-barMinX, 1)*db.zeroRatio
+	if db != nil && !db.hideAxis && db.zeroRatio > 0 && db.zeroRatio < 1 {
+		barMinX := layoutRect.Min.X + leftIcon + 1.5*scale
+		barMaxX := layoutRect.Max.X - rightIcon - 1.5*scale
+		barW := math.Max(barMaxX-barMinX, 1)
+		axisX := barMinX + barW*db.zeroRatio
+		if db.rtl {
+			axisX = barMaxX - barW*db.zeroRatio
+		}
 		gap := 2.0 * scale
 		if db.negative {
-			if tx < axisX+gap {
-				if textMaxX-(axisX+gap) >= lineW {
-					tx = math.Max(axisX+gap, textMaxX-lineW)
-				} else if axisX-gap-textMinX >= lineW {
-					tx = axisX - gap - lineW
-				} else if tx < textMinX {
-					tx = textMinX
+			if !db.rtl {
+				if tx < axisX+gap {
+					if textMaxX-(axisX+gap) >= lineW {
+						tx = math.Max(axisX+gap, textMaxX-lineW)
+					} else if axisX-gap-textMinX >= lineW {
+						tx = axisX - gap - lineW
+					} else if tx < textMinX {
+						tx = textMinX
+					}
+				}
+			} else {
+				if tx+lineW > axisX-gap {
+					if axisX-gap-textMinX >= lineW {
+						if hAlign == "right" {
+							tx = axisX - gap - lineW
+						} else {
+							tx = math.Min(tx, axisX-gap-lineW)
+						}
+					} else if textMaxX-(axisX+gap) >= lineW {
+						tx = axisX + gap
+					}
 				}
 			}
-		} else if hAlign == "left" && tx < axisX+gap && textMaxX-(axisX+gap) >= lineW {
-			tx = axisX + gap
+		} else {
+			if !db.rtl && hAlign == "left" && tx < axisX+gap && textMaxX-(axisX+gap) >= lineW {
+				tx = axisX + gap
+			} else if db.rtl && hAlign == "right" && tx+lineW > axisX-gap && axisX-gap-textMinX >= lineW {
+				tx = axisX - gap - lineW
+			}
 		}
+	}
+	if rightIcon > 0 && tx+lineW > textMaxX && textMaxX-textMinX >= lineW {
+		tx = textMaxX - lineW
+	}
+	if leftIcon > 0 && tx < textMinX && textMaxX-textMinX >= lineW {
+		tx = textMinX
 	}
 	return tx
 }
@@ -13861,27 +15421,60 @@ func xlsxAdjustTextXForCF(layoutRect gfxgo.Rect, hAlign string, lineW, padX, ico
 // xlsxCollectSparklineValuesOpts 按迷你图数据源公式提取数值序列并支持过滤隐藏行列单元格
 // 入参: formula 迷你图数据源区域公式, curSheet 当前工作表, allSheets 工作簿全部工作表切片, includeHidden 是否包含隐藏行列数据
 // 返回: []float64 数值序列切片, []bool 对应位置有效数值标志切片
-func xlsxCollectSparklineValuesOpts(formula string, curSheet *Sheet, allSheets []*Sheet, includeHidden bool) ([]float64, []bool) {
-	ref := strings.TrimSpace(formula)
+func xlsxCollectSparklineValuesOpts(formula string, curSheet *Sheet, allSheets []*Sheet, sheetIdx int, definedNames []DefinedName, includeHidden bool) ([]float64, []bool) {
+	ref := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(formula), "="))
 	if ref == "" {
 		return nil, nil
 	}
-	targetSheet := curSheet
-	if bang := strings.LastIndexByte(ref, '!'); bang > 0 {
-		sName := xlsxUnquoteSheetName(ref[:bang])
-		ref = ref[bang+1:]
-		for _, ash := range allSheets {
-			if ash != nil && strings.EqualFold(ash.Name, sName) {
-				targetSheet = ash
-				break
+	resolveNamed := func(name string) string {
+		clean := strings.TrimSpace(name)
+		var fallback string
+		for _, dn := range definedNames {
+			if strings.EqualFold(strings.TrimSpace(dn.Name), clean) && strings.TrimSpace(dn.Formula) != "" {
+				if dn.HasLocalID && dn.LocalSheetID == sheetIdx {
+					return strings.TrimPrefix(strings.TrimSpace(dn.Formula), "=")
+				}
+				if !dn.HasLocalID && fallback == "" {
+					fallback = strings.TrimPrefix(strings.TrimSpace(dn.Formula), "=")
+				}
 			}
 		}
+		return fallback
 	}
-	if targetSheet == nil {
+	targetSheet := curSheet
+	parseRefStr := func(expr string) (*Sheet, CellRange, bool) {
+		ts := curSheet
+		rPart := expr
+		if bang := strings.LastIndexByte(expr, '!'); bang > 0 {
+			sName := xlsxUnquoteSheetName(expr[:bang])
+			rPart = expr[bang+1:]
+			ts = nil
+			for _, ash := range allSheets {
+				if ash != nil && strings.EqualFold(ash.Name, sName) {
+					ts = ash
+					break
+				}
+			}
+			if ts == nil {
+				return nil, CellRange{}, false
+			}
+		}
+		if rng, ok := xlsxParseRangeRef(rPart); ok {
+			return ts, rng, true
+		}
+		return nil, CellRange{}, false
+	}
+	ts, rng, ok := parseRefStr(ref)
+	if !ok {
+		if expanded := resolveNamed(ref); expanded != "" {
+			ts, rng, ok = parseRefStr(expanded)
+		}
+	}
+	if !ok {
 		return nil, nil
 	}
-	rng, ok := xlsxParseRangeRef(ref)
-	if !ok {
+	targetSheet = ts
+	if targetSheet == nil {
 		return nil, nil
 	}
 	var vals []float64
@@ -13916,9 +15509,9 @@ func xlsxCollectSparklineValuesOpts(formula string, curSheet *Sheet, allSheets [
 	return vals, valid
 }
 
-// xlsxRenderSparklines 在当前打印页网格单元格内渲染折线、柱形与盈亏工作表迷你图（支持日期轴、同组统一Y轴刻度与隐藏数据开关）
-// 入参: scene 目标页面场景, s 当前工作表, allSheets 工作簿全部工作表切片, sl 当前分页切片, colX 页内各列坐标边界切片, rowY 页内各行坐标边界切片, scale 页面缩放因子, bw 是否黑白打印模式
-func xlsxRenderSparklines(scene *PageScene, s *Sheet, allSheets []*Sheet, sl xlsxPageSlice, colX, rowY []float64, scale float64, bw bool) {
+// xlsxRenderSparklines 在当前打印页网格单元格内渲染折线、柱形与盈亏工作表迷你图（支持命名区域、合并格宿主、日期轴排序、同组统一Y轴刻度与负柱显示开关）
+// 入参: scene 目标页面场景, s 当前工作表, sheetIdx 当前工作表0基索引, allSheets 工作簿全部工作表切片, definedNames 工作簿命名定义切片, sl 当前分页切片, colX 页内各列坐标边界切片, rowY 页内各行坐标边界切片, scale 页面缩放因子, bw 是否黑白打印模式
+func xlsxRenderSparklines(scene *PageScene, s *Sheet, sheetIdx int, allSheets []*Sheet, definedNames []DefinedName, sl xlsxPageSlice, colX, rowY []float64, scale float64, bw bool) {
 	if len(s.SparklineGroups) == 0 {
 		return
 	}
@@ -13929,6 +15522,47 @@ func xlsxRenderSparklines(scene *PageScene, s *Sheet, allSheets []*Sheet, sl xls
 	colIdx := make(map[int]int, len(sl.cols))
 	for lc, c := range sl.cols {
 		colIdx[c] = lc
+	}
+	mergeRectFor := func(r, c int) (gfxgo.Rect, bool) {
+		for _, m := range s.Merges {
+			if r >= m.StartRow && r <= m.EndRow && c >= m.StartCol && c <= m.EndCol {
+				minLR, maxLR := len(sl.rows), -1
+				for lr, sr := range sl.rows {
+					if sr >= m.StartRow && sr <= m.EndRow {
+						if lr < minLR {
+							minLR = lr
+						}
+						if lr > maxLR {
+							maxLR = lr
+						}
+					}
+				}
+				minLC, maxLC := len(sl.cols), -1
+				for lc, sc := range sl.cols {
+					if sc >= m.StartCol && sc <= m.EndCol {
+						if lc < minLC {
+							minLC = lc
+						}
+						if lc > maxLC {
+							maxLC = lc
+						}
+					}
+				}
+				if maxLR >= minLR && maxLC >= minLC {
+					x0 := math.Min(colX[minLC], colX[maxLC+1])
+					x1 := math.Max(colX[minLC], colX[maxLC+1])
+					return gfxgo.Rect{Min: gfxgo.Pt(x0, rowY[minLR]), Max: gfxgo.Pt(x1, rowY[maxLR+1])}, true
+				}
+				return gfxgo.Rect{}, false
+			}
+		}
+		lr, rok := rowIdx[r]
+		lc, cok := colIdx[c]
+		if !rok || !cok {
+			return gfxgo.Rect{}, false
+		}
+		minX, maxX := math.Min(colX[lc], colX[lc+1]), math.Max(colX[lc], colX[lc+1])
+		return gfxgo.Rect{Min: gfxgo.Pt(minX, rowY[lr]), Max: gfxgo.Pt(maxX, rowY[lr+1])}, true
 	}
 	pickClr := func(c *gfxgo.Color, fallback gfxgo.Color) gfxgo.Color {
 		out := fallback
@@ -13966,7 +15600,7 @@ func xlsxRenderSparklines(scene *PageScene, s *Sheet, allSheets []*Sheet, sl xls
 		var dateVals []float64
 		var dateValid []bool
 		if grp.DateAxis && grp.DateAxisFormula != "" {
-			dateVals, dateValid = xlsxCollectSparklineValuesOpts(grp.DateAxisFormula, s, allSheets, grp.DisplayHidden)
+			dateVals, dateValid = xlsxCollectSparklineValuesOpts(grp.DateAxisFormula, s, allSheets, sheetIdx, definedNames, grp.DisplayHidden)
 		}
 		groupMin, groupMax := 0.0, 0.0
 		hasGroupRange := false
@@ -13974,7 +15608,7 @@ func xlsxRenderSparklines(scene *PageScene, s *Sheet, allSheets []*Sheet, sl xls
 		needGroupMax := strings.EqualFold(grp.MaxAxisType, "group")
 		if needGroupMin || needGroupMax {
 			for _, sp := range grp.Sparklines {
-				vs, vl := xlsxCollectSparklineValuesOpts(sp.Formula, s, allSheets, grp.DisplayHidden)
+				vs, vl := xlsxCollectSparklineValuesOpts(sp.Formula, s, allSheets, sheetIdx, definedNames, grp.DisplayHidden)
 				for i, v := range vs {
 					if !vl[i] {
 						if emptyMode == "zero" {
@@ -14002,13 +15636,10 @@ func xlsxRenderSparklines(scene *PageScene, s *Sheet, allSheets []*Sheet, sl xls
 			if !ok {
 				continue
 			}
-			lr, rok := rowIdx[r]
-			lc, cok := colIdx[c]
-			if !rok || !cok {
+			rect, rok := mergeRectFor(r, c)
+			if !rok {
 				continue
 			}
-			minX, maxX := math.Min(colX[lc], colX[lc+1]), math.Max(colX[lc], colX[lc+1])
-			rect := gfxgo.Rect{Min: gfxgo.Pt(minX, rowY[lr]), Max: gfxgo.Pt(maxX, rowY[lr+1])}
 			padX := math.Min(2.0*scale, rect.Width()*0.1)
 			padY := math.Min(2.0*scale, rect.Height()*0.15)
 			box := gfxgo.Rect{
@@ -14018,7 +15649,7 @@ func xlsxRenderSparklines(scene *PageScene, s *Sheet, allSheets []*Sheet, sl xls
 			if box.Width() <= 2 || box.Height() <= 2 {
 				continue
 			}
-			vals, valid := xlsxCollectSparklineValuesOpts(sp.Formula, s, allSheets, grp.DisplayHidden)
+			vals, valid := xlsxCollectSparklineValuesOpts(sp.Formula, s, allSheets, sheetIdx, definedNames, grp.DisplayHidden)
 			n := len(vals)
 			if n == 0 {
 				continue
@@ -14026,9 +15657,18 @@ func xlsxRenderSparklines(scene *PageScene, s *Sheet, allSheets []*Sheet, sl xls
 			var xCoords []float64
 			hasDateX := false
 			if grp.DateAxis && len(dateVals) >= n {
+				type datePoint struct {
+					dVal  float64
+					dOK   bool
+					val   float64
+					valid bool
+					orig  int
+				}
+				pts := make([]datePoint, n)
 				dMin, dMax := 0.0, 0.0
 				dAny := false
 				for i := 0; i < n; i++ {
+					pts[i] = datePoint{dVal: dateVals[i], dOK: dateValid[i], val: vals[i], valid: valid[i], orig: i}
 					if dateValid[i] {
 						if !dAny {
 							dMin, dMax = dateVals[i], dateVals[i]
@@ -14044,24 +15684,29 @@ func xlsxRenderSparklines(scene *PageScene, s *Sheet, allSheets []*Sheet, sl xls
 					}
 				}
 				if dAny && dMax > dMin {
+					sort.SliceStable(pts, func(i, j int) bool {
+						if pts[i].dOK != pts[j].dOK {
+							return pts[i].dOK
+						}
+						if pts[i].dOK && pts[i].dVal != pts[j].dVal {
+							return pts[i].dVal < pts[j].dVal
+						}
+						return pts[i].orig < pts[j].orig
+					})
 					hasDateX = true
 					xCoords = make([]float64, n)
 					for i := 0; i < n; i++ {
+						vals[i] = pts[i].val
+						valid[i] = pts[i].valid
 						frac := float64(i) / float64(max(1, n-1))
-						if dateValid[i] {
-							frac = (dateVals[i] - dMin) / (dMax - dMin)
+						if pts[i].dOK {
+							frac = (pts[i].dVal - dMin) / (dMax - dMin)
 						}
 						if grp.RTL {
 							frac = 1.0 - frac
 						}
 						xCoords[i] = box.Min.X + box.Width()*frac
 					}
-				}
-			}
-			if grp.RTL && !hasDateX {
-				for l, rt := 0, n-1; l < rt; l, rt = l+1, rt-1 {
-					vals[l], vals[rt] = vals[rt], vals[l]
-					valid[l], valid[rt] = valid[rt], valid[l]
 				}
 			}
 			if emptyMode == "zero" {
@@ -14131,6 +15776,9 @@ func xlsxRenderSparklines(scene *PageScene, s *Sheet, allSheets []*Sheet, sl xls
 				}
 				return base, false
 			}
+			var spClipPB gfxgo.PathBuilder
+			spClipPB.AddRect(rect)
+			scene.PushClip(&SceneClip{Path: spClipPB.Build(), Rule: gfxgo.FillNonZero, Matrix: gfxgo.Identity()})
 			switch kind {
 			case "column", "stacked":
 				loBound, hiBound := minV, maxV
@@ -14149,10 +15797,11 @@ func xlsxRenderSparklines(scene *PageScene, s *Sheet, allSheets []*Sheet, sl xls
 					span = 1
 				}
 				zeroY := box.Max.Y - ((0-loBound)/span)*box.Height()
-				if grp.DisplayXAxis || kind == "stacked" {
+				zeroYClamped := math.Min(math.Max(zeroY, box.Min.Y), box.Max.Y)
+				if (grp.DisplayXAxis || kind == "stacked") && loBound <= 0 && hiBound >= 0 {
 					var apb gfxgo.PathBuilder
-					apb.MoveTo(gfxgo.Pt(box.Min.X, zeroY))
-					apb.LineTo(gfxgo.Pt(box.Max.X, zeroY))
+					apb.MoveTo(gfxgo.Pt(box.Min.X, zeroYClamped))
+					apb.LineTo(gfxgo.Pt(box.Max.X, zeroYClamped))
 					scene.AddPath(&ScenePath{
 						Path:    apb.Build(),
 						Stroke:  &SceneStroke{Paint: SolidScenePaint(axClr), Width: max(0.45*scale, 0.3)},
@@ -14176,13 +15825,25 @@ func xlsxRenderSparklines(scene *PageScene, s *Sheet, allSheets []*Sheet, sl xls
 						}
 					}
 					yVal := box.Max.Y - ((valPlot-loBound)/span)*box.Height()
-					y0, y1 := math.Min(yVal, zeroY), math.Max(yVal, zeroY)
+					if (yVal < box.Min.Y && zeroY < box.Min.Y) || (yVal > box.Max.Y && zeroY > box.Max.Y) {
+						continue
+					}
+					yValClamped := math.Min(math.Max(yVal, box.Min.Y), box.Max.Y)
+					y0, y1 := math.Min(yValClamped, zeroYClamped), math.Max(yValClamped, zeroYClamped)
 					if y1-y0 < 0.6 {
-						y0 = zeroY - 0.6
-						y1 = zeroY
+						if valPlot >= 0 {
+							y0 = math.Max(box.Min.Y, zeroYClamped-0.6)
+							y1 = zeroYClamped
+						} else {
+							y0 = zeroYClamped
+							y1 = math.Min(box.Max.Y, zeroYClamped+0.6)
+						}
+					}
+					if y1 <= y0 {
+						continue
 					}
 					barClr := serClr
-					if v < 0 {
+					if v < 0 && (grp.Negative || kind == "stacked") {
 						barClr = negClr
 					}
 					if cOver, hit := pointColor(i, v, barClr); hit && (grp.High && i == hiIdx || grp.Low && i == loIdx || grp.First && i == firstIdx || grp.Last && i == lastIdx || (grp.Negative && v < 0)) {
@@ -14191,6 +15852,8 @@ func xlsxRenderSparklines(scene *PageScene, s *Sheet, allSheets []*Sheet, sl xls
 					bx0 := box.Min.X + float64(i)*stepW + barOff
 					if hasDateX {
 						bx0 = clamp01((xCoords[i]-box.Min.X)/math.Max(box.Width(), 1))*math.Max(box.Width()-barW, 0) + box.Min.X
+					} else if grp.RTL {
+						bx0 = box.Max.X - float64(i+1)*stepW + barOff
 					}
 					var bpb gfxgo.PathBuilder
 					bpb.AddRect(gfxgo.Rect{Min: gfxgo.Pt(bx0, y0), Max: gfxgo.Pt(bx0+barW, y1)})
@@ -14224,7 +15887,11 @@ func xlsxRenderSparklines(scene *PageScene, s *Sheet, allSheets []*Sheet, sl xls
 					if hasDateX {
 						px = xCoords[i]
 					} else if n > 1 {
-						px = box.Min.X + box.Width()*float64(i)/float64(n-1)
+						frac := float64(i) / float64(n-1)
+						if grp.RTL {
+							frac = 1.0 - frac
+						}
+						px = box.Min.X + box.Width()*frac
 					}
 					py := box.Min.Y + box.Height()*0.5
 					if maxV > minV {
@@ -14250,12 +15917,16 @@ func xlsxRenderSparklines(scene *PageScene, s *Sheet, allSheets []*Sheet, sl xls
 					}
 				}
 				if p := lpb.Build(); !p.Empty() {
+					var lineClipPB gfxgo.PathBuilder
+					lineClipPB.AddRect(box)
+					scene.PushClip(&SceneClip{Path: lineClipPB.Build(), Rule: gfxgo.FillNonZero, Matrix: gfxgo.Identity()})
 					scene.AddPath(&ScenePath{
 						Path:    p,
 						Stroke:  &SceneStroke{Paint: SolidScenePaint(serClr), Width: max(lw, 0.45), Cap: gfxgo.CapRound, Join: gfxgo.JoinRound},
 						Matrix:  gfxgo.Identity(),
 						Opacity: 1,
 					})
+					scene.PopClip()
 				}
 				dotR := math.Max(1.3*scale, 0.9)
 				for i, v := range vals {
@@ -14263,8 +15934,12 @@ func xlsxRenderSparklines(scene *PageScene, s *Sheet, allSheets []*Sheet, sl xls
 						continue
 					}
 					if mClr, show := pointColor(i, v, serClr); show {
+						pt := ptAt(i, v)
+						if pt.Y < box.Min.Y-0.5 || pt.Y > box.Max.Y+0.5 {
+							continue
+						}
 						var mpb gfxgo.PathBuilder
-						mpb.AddCircle(ptAt(i, v), dotR)
+						mpb.AddCircle(pt, dotR)
 						scene.AddPath(&ScenePath{
 							Path:     mpb.Build(),
 							Fill:     SolidScenePaint(mClr),
@@ -14275,14 +15950,15 @@ func xlsxRenderSparklines(scene *PageScene, s *Sheet, allSheets []*Sheet, sl xls
 					}
 				}
 			}
+			scene.PopClip()
 		}
 	}
 }
 
-// xlsxResolvePivotOverlay 计算坐标(row,col)在工作表数据透视表中应叠加的PivotStyleLight/Medium/Dark样式属性
-// 入参: s 目标工作表, row 零基行号, col 零基列号, theme 主题配色数据
+// xlsxResolvePivotOverlay 计算坐标(row,col)在工作表数据透视表中应叠加的自定义/内置PivotStyle样式与展开折叠元数据
+// 入参: s 目标工作表, row 零基行号, col 零基列号, theme 主题配色数据, styles 工作簿样式表
 // 返回: *xlsxTableOverlay 透视表叠加样式指针
-func xlsxResolvePivotOverlay(s *Sheet, row, col int, theme *themeData) *xlsxTableOverlay {
+func xlsxResolvePivotOverlay(s *Sheet, row, col int, theme *themeData, styles *xlsxStyles) *xlsxTableOverlay {
 	if s == nil || len(s.PivotTables) == 0 {
 		return nil
 	}
@@ -14290,121 +15966,431 @@ func xlsxResolvePivotOverlay(s *Sheet, row, col int, theme *themeData) *xlsxTabl
 	if th == nil {
 		th = builtinDefaultTheme
 	}
+	isSubtotalItemType := func(t string) bool {
+		switch strings.ToLower(strings.TrimSpace(t)) {
+		case "default", "sum", "counta", "avg", "max", "min", "product", "count", "stddev", "stddevp", "var", "varp":
+			return true
+		}
+		return false
+	}
 	for pi := range s.PivotTables {
 		pt := &s.PivotTables[pi]
 		r0, c0, r1, c1 := pt.Location.StartRow, pt.Location.StartCol, pt.Location.EndRow, pt.Location.EndCol
 		if r1 < r0 || c1 < c0 || row < r0 || row > r1 || col < c0 || col > c1 {
 			continue
 		}
+		firstDataRow := pt.FirstDataRow
+		if firstDataRow <= 0 {
+			if len(pt.ColFields) > 0 {
+				firstDataRow = 2
+			} else {
+				firstDataRow = 1
+			}
+		}
+		firstDataCol := pt.FirstDataCol
+		if firstDataCol <= 0 {
+			if len(pt.RowFields) > 0 {
+				if pt.Compact || strings.EqualFold(pt.Layout, "compact") {
+					firstDataCol = 1
+				} else {
+					firstDataCol = len(pt.RowFields)
+				}
+			} else {
+				firstDataCol = 1
+			}
+		}
+		firstHdrRow := pt.FirstHeaderRow
+		if firstHdrRow < 0 {
+			firstHdrRow = 0
+		}
+		relR := row - r0
+		relC := col - c0
+		isHeader := relR >= firstHdrRow && relR < firstDataRow
+		if relR < firstHdrRow {
+			isHeader = true
+		}
+		dataRowIdx := relR - firstDataRow
+		dataColIdx := relC - firstDataCol
+		isRowLabelCol := relC < firstDataCol
+		isGrandRow := false
+		isSubtotalRow := false
+		expandIcon := 0
+		if dataRowIdx >= 0 && dataRowIdx < len(pt.RowItems) {
+			ri := pt.RowItems[dataRowIdx]
+			tLow := strings.ToLower(strings.TrimSpace(ri.Type))
+			if tLow == "grand" {
+				isGrandRow = true
+			} else if isSubtotalItemType(tLow) {
+				isSubtotalRow = true
+			}
+			if isRowLabelCol && !isGrandRow && !isSubtotalRow && tLow != "blank" && len(pt.RowFields) > 1 && len(ri.ItemIDs) > 0 {
+				isCompact := (pt.Compact || strings.EqualFold(pt.Layout, "compact") || firstDataCol == 1) && firstDataCol < len(pt.RowFields)
+				if isCompact {
+					if relC == 0 && ri.Repeat >= 0 && ri.Repeat < len(pt.RowFields)-1 {
+						if ri.Collapsed {
+							expandIcon = 2
+						} else {
+							expandIcon = 1
+						}
+					}
+				} else if ri.Repeat == relC && relC < len(pt.RowFields)-1 {
+					if ri.Collapsed {
+						expandIcon = 2
+					} else {
+						expandIcon = 1
+					}
+				}
+			}
+		} else if len(pt.RowItems) == 0 {
+			hasColGrand := pt.ColGrandTotals == nil || *pt.ColGrandTotals
+			if hasColGrand && r1 > r0 && row == r1 {
+				isGrandRow = true
+			}
+		}
+		isGrandCol := false
+		isSubtotalCol := false
+		if dataColIdx >= 0 && dataColIdx < len(pt.ColItems) {
+			ci := pt.ColItems[dataColIdx]
+			tLow := strings.ToLower(strings.TrimSpace(ci.Type))
+			if tLow == "grand" {
+				isGrandCol = true
+			} else if isSubtotalItemType(tLow) {
+				isSubtotalCol = true
+			}
+		} else if len(pt.ColItems) == 0 {
+			hasRowGrand := pt.RowGrandTotals == nil || *pt.RowGrandTotals
+			if hasRowGrand && c1 > c0+firstDataCol && col == c1 {
+				isGrandCol = true
+			}
+		}
 		styleName := strings.TrimSpace(pt.StyleName)
 		if styleName == "" {
 			styleName = "PivotStyleLight16"
 		}
-		low := strings.ToLower(styleName)
-		tier := "light"
-		num := 1
-		if strings.HasPrefix(low, "pivotstylemedium") {
-			tier = "medium"
-			num, _ = strconv.Atoi(strings.TrimPrefix(low, "pivotstylemedium"))
-		} else if strings.HasPrefix(low, "pivotstyledark") {
-			tier = "dark"
-			num, _ = strconv.Atoi(strings.TrimPrefix(low, "pivotstyledark"))
-		} else if strings.HasPrefix(low, "pivotstylelight") {
-			tier = "light"
-			num, _ = strconv.Atoi(strings.TrimPrefix(low, "pivotstylelight"))
-		}
-		accentIdx := (max(1, num) - 1) % 6
-		slot := "accent" + strconv.Itoa(accentIdx+1)
-		accent := rgb8Color(0x44, 0x72, 0xC4)
-		if c, ok := th.Colors[slot]; ok {
-			accent = c
-		}
-		lightBand := xlsxApplyTint(accent, 0.80)
-		midHeader := xlsxApplyTint(accent, 0.60)
-		darkHeader := xlsxApplyTint(accent, -0.25)
-		bdrClr := xlsxApplyTint(accent, 0.40)
-		mkBdr := func(c gfxgo.Color, st string) *CellBorder {
-			cp := c
-			return &CellBorder{Style: st, Color: &cp}
-		}
-		isHeader := row == r0
-		hasColGrand := pt.ColGrandTotals == nil || *pt.ColGrandTotals
-		isGrandRow := hasColGrand && r1 > r0 && row == r1
-		firstTxt := strings.ToLower(strings.TrimSpace(s.Cell(row, c0).Text))
-		isSubtotalRow := !isHeader && !isGrandRow && (strings.Contains(firstTxt, "total") || strings.Contains(firstTxt, "小计") || strings.Contains(firstTxt, "汇总"))
-		ov := &xlsxTableOverlay{}
-		switch tier {
-		case "dark":
-			if isHeader {
-				ov.hasFill = true
-				ov.fillColor = darkHeader
-				ov.hasText = true
-				ov.textColor = gfxgo.White
-				ov.bold = true
-				ov.borders[2] = mkBdr(darkHeader, "medium")
-			} else if isGrandRow {
-				ov.hasFill = true
-				ov.fillColor = accent
-				ov.hasText = true
-				ov.textColor = gfxgo.White
-				ov.bold = true
-				ov.borders[0] = mkBdr(darkHeader, "thin")
-				ov.borders[2] = mkBdr(darkHeader, "double")
-			} else if isSubtotalRow {
-				ov.hasFill = true
-				ov.fillColor = midHeader
-				ov.bold = true
-				ov.borders[0] = mkBdr(accent, "thin")
-			} else if pt.ShowRowStripes && (row-r0)%2 == 1 {
-				ov.hasFill = true
-				ov.fillColor = lightBand
-			}
-		case "medium":
-			if isHeader {
-				ov.hasFill = true
-				ov.fillColor = accent
-				ov.hasText = true
-				ov.textColor = gfxgo.White
-				ov.bold = true
-				ov.borders[2] = mkBdr(accent, "medium")
-			} else if isGrandRow {
-				ov.hasFill = true
-				ov.fillColor = midHeader
-				ov.bold = true
-				ov.borders[0] = mkBdr(accent, "thin")
-				ov.borders[2] = mkBdr(accent, "double")
-			} else if isSubtotalRow {
-				ov.hasFill = true
-				ov.fillColor = lightBand
-				ov.bold = true
-				ov.borders[0] = mkBdr(bdrClr, "thin")
-			} else if pt.ShowRowStripes && (row-r0)%2 == 1 {
-				ov.hasFill = true
-				ov.fillColor = lightBand
-			}
-		default:
-			if isHeader {
-				ov.hasFill = true
-				ov.fillColor = lightBand
-				ov.bold = true
-				ov.borders[0] = mkBdr(accent, "thin")
-				ov.borders[2] = mkBdr(accent, "medium")
-			} else if isGrandRow {
-				ov.hasFill = true
-				ov.fillColor = lightBand
-				ov.bold = true
-				ov.borders[0] = mkBdr(accent, "thin")
-				ov.borders[2] = mkBdr(accent, "double")
-			} else if isSubtotalRow {
-				ov.bold = true
-				ov.borders[0] = mkBdr(bdrClr, "thin")
-			} else if pt.ShowRowStripes && (row-r0)%2 == 1 {
-				ov.hasFill = true
-				ov.fillColor = xlsxApplyTint(accent, 0.90)
+		ov := &xlsxTableOverlay{expandIcon: expandIcon}
+		matchedCustom := false
+		if styles != nil {
+			if custom, ok := styles.tableStyles[strings.ToLower(styleName)]; ok {
+				matchedCustom = true
+				applyElem := func(elem string) {
+					if id, eok := custom.elements[elem]; eok && id >= 0 && id < len(styles.dxfs) {
+						xlsxApplyDxfToOverlay(ov, styles.dxfs[id])
+					}
+				}
+				applyElem("wholetable")
+				if pt.ShowColStripes && !isHeader && !isGrandRow && dataColIdx >= 0 {
+					if dataColIdx%2 == 0 {
+						applyElem("firstcolumnstripe")
+					} else {
+						applyElem("secondcolumnstripe")
+					}
+				}
+				if pt.ShowRowStripes && !isHeader && !isGrandRow && dataRowIdx >= 0 {
+					if dataRowIdx%2 == 0 {
+						applyElem("firstrowstripe")
+					} else {
+						applyElem("secondrowstripe")
+					}
+				}
+				if pt.ShowRowHeaders && isRowLabelCol && !isHeader {
+					applyElem("firstcolumn")
+				}
+				if isGrandCol && !isHeader {
+					applyElem("lastcolumn")
+				}
+				if isSubtotalCol && !isHeader {
+					applyElem("firstsubtotalcolumn")
+				}
+				if isSubtotalRow {
+					applyElem("firstsubtotalrow")
+				}
+				if isHeader {
+					if pt.ShowColHeaders || len(pt.ColFields) > 0 || relR == firstHdrRow {
+						applyElem("headerrow")
+					}
+				}
+				if isGrandRow {
+					applyElem("totalrow")
+				}
 			}
 		}
-		if pt.ShowRowHeaders && col == c0 && !isHeader {
-			ov.bold = true
+		if !matchedCustom {
+			low := strings.ToLower(styleName)
+			tier := "light"
+			num := 1
+			if strings.HasPrefix(low, "pivotstylemedium") {
+				tier = "medium"
+				num, _ = strconv.Atoi(strings.TrimPrefix(low, "pivotstylemedium"))
+			} else if strings.HasPrefix(low, "pivotstyledark") {
+				tier = "dark"
+				num, _ = strconv.Atoi(strings.TrimPrefix(low, "pivotstyledark"))
+			} else if strings.HasPrefix(low, "pivotstylelight") {
+				tier = "light"
+				num, _ = strconv.Atoi(strings.TrimPrefix(low, "pivotstylelight"))
+			}
+			accentIdx := (max(1, num) - 1) % 7
+			accent := rgb8Color(0x44, 0x72, 0xC4)
+			if accentIdx == 0 && (num == 1 || num == 8 || num == 15 || num == 22) {
+				if c, ok := th.Colors["dk1"]; ok {
+					accent = c
+				}
+			} else {
+				slot := "accent" + strconv.Itoa((max(1, num)-1)%6+1)
+				if c, ok := th.Colors[slot]; ok {
+					accent = c
+				}
+			}
+			lightBand := xlsxApplyTint(accent, 0.80)
+			colBand := xlsxApplyTint(accent, 0.86)
+			midHeader := xlsxApplyTint(accent, 0.60)
+			darkHeader := xlsxApplyTint(accent, -0.25)
+			bdrClr := xlsxApplyTint(accent, 0.40)
+			mkBdr := func(c gfxgo.Color, st string) *CellBorder {
+				cp := c
+				return &CellBorder{Style: st, Color: &cp}
+			}
+			switch tier {
+			case "dark":
+				if isHeader {
+					ov.hasFill = true
+					ov.fillColor = darkHeader
+					ov.hasText = true
+					ov.textColor = gfxgo.White
+					ov.bold = true
+					ov.hasBold = true
+					ov.borders[2] = mkBdr(darkHeader, "medium")
+				} else if isGrandRow {
+					ov.hasFill = true
+					ov.fillColor = accent
+					ov.hasText = true
+					ov.textColor = gfxgo.White
+					ov.bold = true
+					ov.hasBold = true
+					ov.borders[0] = mkBdr(darkHeader, "thin")
+					ov.borders[2] = mkBdr(darkHeader, "double")
+				} else if isSubtotalRow {
+					ov.hasFill = true
+					ov.fillColor = midHeader
+					ov.bold = true
+					ov.hasBold = true
+					ov.borders[0] = mkBdr(accent, "thin")
+				} else {
+					if pt.ShowColStripes && dataColIdx >= 0 && dataColIdx%2 == 1 {
+						ov.hasFill = true
+						ov.fillColor = colBand
+					}
+					if pt.ShowRowStripes && dataRowIdx >= 0 && dataRowIdx%2 == 1 {
+						ov.hasFill = true
+						ov.fillColor = lightBand
+					}
+				}
+				if isGrandCol && !isHeader {
+					ov.bold = true
+					ov.hasBold = true
+					if !ov.hasFill {
+						ov.hasFill = true
+						ov.fillColor = midHeader
+					}
+					ov.borders[3] = mkBdr(accent, "thin")
+				} else if isSubtotalCol && !isHeader {
+					ov.bold = true
+					ov.hasBold = true
+					ov.borders[3] = mkBdr(bdrClr, "thin")
+				}
+			case "medium":
+				if isHeader {
+					ov.hasFill = true
+					ov.fillColor = accent
+					ov.hasText = true
+					ov.textColor = gfxgo.White
+					ov.bold = true
+					ov.hasBold = true
+					ov.borders[2] = mkBdr(accent, "medium")
+				} else if isGrandRow {
+					ov.hasFill = true
+					ov.fillColor = midHeader
+					ov.bold = true
+					ov.hasBold = true
+					ov.borders[0] = mkBdr(accent, "thin")
+					ov.borders[2] = mkBdr(accent, "double")
+				} else if isSubtotalRow {
+					ov.hasFill = true
+					ov.fillColor = lightBand
+					ov.bold = true
+					ov.hasBold = true
+					ov.borders[0] = mkBdr(bdrClr, "thin")
+				} else {
+					if pt.ShowColStripes && dataColIdx >= 0 && dataColIdx%2 == 1 {
+						ov.hasFill = true
+						ov.fillColor = colBand
+					}
+					if pt.ShowRowStripes && dataRowIdx >= 0 && dataRowIdx%2 == 1 {
+						ov.hasFill = true
+						ov.fillColor = lightBand
+					}
+				}
+				if isGrandCol && !isHeader {
+					ov.bold = true
+					ov.hasBold = true
+					if !ov.hasFill {
+						ov.hasFill = true
+						ov.fillColor = lightBand
+					}
+					ov.borders[3] = mkBdr(bdrClr, "thin")
+				} else if isSubtotalCol && !isHeader {
+					ov.bold = true
+					ov.hasBold = true
+					ov.borders[3] = mkBdr(bdrClr, "thin")
+				}
+			default:
+				if isHeader {
+					ov.hasFill = true
+					ov.fillColor = lightBand
+					ov.bold = true
+					ov.hasBold = true
+					ov.borders[0] = mkBdr(accent, "thin")
+					ov.borders[2] = mkBdr(accent, "medium")
+				} else if isGrandRow {
+					ov.hasFill = true
+					ov.fillColor = lightBand
+					ov.bold = true
+					ov.hasBold = true
+					ov.borders[0] = mkBdr(accent, "thin")
+					ov.borders[2] = mkBdr(accent, "double")
+				} else if isSubtotalRow {
+					ov.bold = true
+					ov.hasBold = true
+					ov.borders[0] = mkBdr(bdrClr, "thin")
+				} else {
+					if pt.ShowColStripes && dataColIdx >= 0 && dataColIdx%2 == 1 {
+						ov.hasFill = true
+						ov.fillColor = xlsxApplyTint(accent, 0.92)
+					}
+					if pt.ShowRowStripes && dataRowIdx >= 0 && dataRowIdx%2 == 1 {
+						ov.hasFill = true
+						ov.fillColor = xlsxApplyTint(accent, 0.90)
+					}
+				}
+				if isGrandCol && !isHeader {
+					ov.bold = true
+					ov.hasBold = true
+					ov.borders[3] = mkBdr(bdrClr, "thin")
+				} else if isSubtotalCol && !isHeader {
+					ov.bold = true
+					ov.hasBold = true
+					ov.borders[3] = mkBdr(bdrClr, "thin")
+				}
+			}
+			if pt.ShowRowHeaders && isRowLabelCol && !isHeader {
+				ov.bold = true
+				ov.hasBold = true
+			}
+			if pt.ShowColHeaders && isHeader {
+				ov.bold = true
+				ov.hasBold = true
+			}
+		}
+		if styles != nil && len(pt.Formats) > 0 {
+			resolveAxisItemIdx := func(items []PivotAxisItemMeta, fields []int, idx, fPos int) (int, int, bool) {
+				if idx < 0 || idx >= len(items) || fPos < 0 || fPos >= len(fields) {
+					return -1, -1, false
+				}
+				for k := idx; k >= 0; k-- {
+					it := items[k]
+					if fPos >= it.Repeat && fPos < it.Repeat+len(it.ItemIDs) {
+						disp := it.ItemIDs[fPos-it.Repeat]
+						realIdx := disp
+						fIdx := fields[fPos]
+						if fIdx >= 0 && fIdx < len(pt.Fields) && len(pt.Fields[fIdx].itemSharedIdx) > 0 {
+							if disp >= 0 && disp < len(pt.Fields[fIdx].itemSharedIdx) {
+								realIdx = pt.Fields[fIdx].itemSharedIdx[disp]
+							} else {
+								realIdx = -1
+							}
+						}
+						return realIdx, disp, true
+					}
+				}
+				return -1, -1, false
+			}
+			inIntSlice := func(vals []int, target int) bool {
+				for _, v := range vals {
+					if v == target {
+						return true
+					}
+				}
+				return false
+			}
+			isDataCell := !isHeader && !isRowLabelCol
+			isLabelCell := isHeader || isRowLabelCol
+			for _, fr := range pt.Formats {
+				if fr.DxfID < 0 || fr.DxfID >= len(styles.dxfs) {
+					continue
+				}
+				if fr.GrandRow && !isGrandRow {
+					continue
+				}
+				if fr.GrandCol && !isGrandCol {
+					continue
+				}
+				if fr.LabelOnly && !fr.DataOnly && !isLabelCell {
+					continue
+				}
+				if fr.DataOnly && !fr.LabelOnly && !isDataCell {
+					continue
+				}
+				if fr.HasField {
+					fieldMatched := false
+					if int64(fr.Field) == 4294967294 || fr.Field == -2 {
+						if len(fr.ItemValues) == 0 {
+							fieldMatched = true
+						} else {
+							if dataColIdx >= 0 && dataColIdx < len(pt.ColItems) && inIntSlice(fr.ItemValues, pt.ColItems[dataColIdx].DataIndex) {
+								fieldMatched = true
+							} else if dataRowIdx >= 0 && dataRowIdx < len(pt.RowItems) && inIntSlice(fr.ItemValues, pt.RowItems[dataRowIdx].DataIndex) {
+								fieldMatched = true
+							}
+						}
+					} else {
+						for rfPos, rf := range pt.RowFields {
+							if rf != fr.Field {
+								continue
+							}
+							if len(fr.ItemValues) == 0 {
+								if dataRowIdx >= 0 && dataRowIdx < len(pt.RowItems) {
+									fieldMatched = true
+								}
+							} else if realIdx, dispIdx, ok := resolveAxisItemIdx(pt.RowItems, pt.RowFields, dataRowIdx, rfPos); ok {
+								if (realIdx >= 0 && inIntSlice(fr.ItemValues, realIdx)) || inIntSlice(fr.ItemValues, dispIdx) {
+									fieldMatched = true
+								}
+							}
+							break
+						}
+						if !fieldMatched {
+							for cfPos, cf := range pt.ColFields {
+								if cf != fr.Field {
+									continue
+								}
+								if len(fr.ItemValues) == 0 {
+									if dataColIdx >= 0 && dataColIdx < len(pt.ColItems) {
+										fieldMatched = true
+									}
+								} else if realIdx, dispIdx, ok := resolveAxisItemIdx(pt.ColItems, pt.ColFields, dataColIdx, cfPos); ok {
+									if (realIdx >= 0 && inIntSlice(fr.ItemValues, realIdx)) || inIntSlice(fr.ItemValues, dispIdx) {
+										fieldMatched = true
+									}
+								}
+								break
+							}
+						}
+					}
+					if !fieldMatched {
+						continue
+					}
+				}
+				xlsxApplyDxfToOverlay(ov, styles.dxfs[fr.DxfID])
+			}
 		}
 		return ov
 	}
@@ -15085,9 +17071,9 @@ func xlsxRenderFormControls(scene *PageScene, controls []SheetFormControl, resol
 }
 
 // xlsxBuildPageScene 将工作表单个分页切片排版为矢量、样式、条件格式、迷你图、绘图与语义完整的PageScene
-// 入参: pageIdx 全局0基页码, sheetIdx 工作表0基索引, sliceIdx 表内分页0基索引, s 当前工作表, layout 工作表排版布局, fonts 字体目录, ts 主题样式表, pkg 只读OPC容器包, styles 工作簿样式表, allSheets 全部工作表切片, definedNames 命名定义切片, externalLinks 外部链接切片, date1904 是否启用1904日期历法, sheetStart 各工作表首页全局页码映射, docTitle 文档标题
+// 入参: pageIdx 全局0基页码, sheetIdx 工作表0基索引, sliceIdx 表内分页0基索引, s 当前工作表, layout 工作表排版布局, allLayouts 工作簿全部工作表布局映射, fonts 字体目录, ts 主题样式表, pkg 只读OPC容器包, styles 工作簿样式表, allSheets 全部工作表切片, definedNames 命名定义切片, externalLinks 外部链接切片, date1904 是否启用1904日期历法, sheetStart 各工作表首页全局页码映射, docTitle 文档标题, layOpts 全局分页渲染覆盖选项
 // 返回: *PageScene 排版完成的页面场景
-func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxSheetLayout, fonts *fontCatalog, ts *xlsxThemeStyle, pkg *opcPackage, styles *xlsxStyles, allSheets []*Sheet, definedNames []DefinedName, externalLinks []WorkbookExternalLink, date1904 bool, sheetStart map[int]int, docTitle string) *PageScene {
+func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxSheetLayout, allLayouts map[int]*xlsxSheetLayout, fonts *fontCatalog, ts *xlsxThemeStyle, pkg *opcPackage, styles *xlsxStyles, allSheets []*Sheet, definedNames []DefinedName, externalLinks []WorkbookExternalLink, date1904 bool, sheetStart map[int]int, docTitle string, layOpts xlsxLayoutOptions) *PageScene {
 	scene := &PageScene{
 		Index:      pageIdx,
 		Width:      layout.pageW,
@@ -15099,6 +17085,9 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 		theme = ts.theme
 	}
 	ps := xlsxNormalizePageSetup(s.PageSetup)
+	if layOpts.showGridLines != nil {
+		ps.PrintGridLines = *layOpts.showGridLines
+	}
 	bw := ps.BlackAndWhite
 	draft := ps.Draft
 	showZeros := s.View.ShowZeros == nil || *s.View.ShowZeros
@@ -15155,14 +17144,15 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 					Max: gfxgo.Pt(availRect.Min.X+dr.relRect.Max.X*availRect.Width(), availRect.Min.Y+dr.relRect.Max.Y*availRect.Height()),
 				}
 			}
-			scene.Elements = append(scene.Elements, xlsxRenderDrawingObject(dr, dst, gfxgo.Identity(), pkg, ts, fonts, 1.0, chartLookup)...)
+			elems := xlsxRenderDrawingObject(dr, dst, gfxgo.Identity(), pkg, ts, fonts, 1.0, chartLookup)
+			scene.Elements = append(scene.Elements, xlsxApplyBWToSceneElements(elems, bw)...)
 		}
 		return scene
 	}
 	if sl.isCommentPage {
 		defLatin, defEA, defCS := xlsxResolveCellFont("", "minor", theme)
 		curY := layout.marginT
-		titleTxt := s.Name + " - 批注"
+		titleTxt := s.Name + " - Comments"
 		for _, st := range xlsxBuildScriptTexts(fonts, layout.marginL, curY, 12, defLatin, defEA, defCS, true, false, gfxgo.Black, titleTxt) {
 			scene.AddText(st)
 		}
@@ -15170,29 +17160,66 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 		cAvailW := math.Max(layout.pageW-layout.marginL-layout.marginR-12.0, 48.0)
 		for ci := sl.commentStart; ci < sl.commentEnd && ci < len(s.Comments); ci++ {
 			cm := s.Comments[ci]
-			hdr := "单元格: " + xlsxFormatCellRef(cm.Row, cm.Col)
+			hdr := "Cell: " + xlsxFormatCellRef(cm.Row, cm.Col)
 			if cm.ParentID != "" {
-				hdr += " [回复]"
+				hdr += " [Reply]"
+			}
+			if cm.Done {
+				hdr += " [Resolved]"
 			}
 			if cm.Author != "" {
 				hdr += " (" + cm.Author + ")"
+			}
+			if cm.Date != "" {
+				hdr += " " + cm.Date
 			}
 			for _, st := range xlsxBuildScriptTexts(fonts, layout.marginL, curY, 10, defLatin, defEA, defCS, true, false, gfxgo.Black, hdr) {
 				scene.AddText(st)
 			}
 			curY += 14
-			body := strings.TrimSpace(cm.Text)
-			lines := xlsxWrapScriptText(fonts, defLatin, defEA, defCS, false, false, 9.5, body, cAvailW, true)
-			if len(lines) == 0 {
-				curY += 13
-			} else {
-				for _, ln := range lines {
-					if ln != "" {
-						for _, st := range xlsxBuildScriptTexts(fonts, layout.marginL+12, curY, 9.5, defLatin, defEA, defCS, false, false, gfxgo.Black, ln) {
-							scene.AddText(st)
-						}
+			if len(cm.RichText) > 0 {
+				runs := make([]CellRichRun, len(cm.RichText))
+				for ri, rr := range cm.RichText {
+					cp := rr
+					if bw && cp.Color != nil {
+						gc := xlsxToGrayscaleColor(*cp.Color, false)
+						cp.Color = &gc
 					}
+					runs[ri] = cp
+				}
+				rlines := xlsxLayoutRichRuns(fonts, runs, nil, defLatin, defEA, defCS, 9.5, gfxgo.Black, cAvailW, true)
+				if len(rlines) == 0 {
 					curY += 13
+				} else {
+					for _, rl := range rlines {
+						tx := layout.marginL + 12
+						for _, seg := range rl.segs {
+							dy := rl.ascent - seg.ascent
+							for _, stx := range xlsxBuildScriptTexts(fonts, tx, curY+dy, seg.fontSize, seg.latinFamily, seg.eaFamily, seg.csFamily, seg.bold, seg.italic, seg.color, seg.text) {
+								stx.Underline = seg.underline
+								stx.UnderlineStyle = seg.underlineStyle
+								stx.Strikeout = seg.strikeout
+								scene.AddText(stx)
+							}
+							tx += seg.width
+						}
+						curY += rl.height
+					}
+				}
+			} else {
+				body := strings.TrimSpace(cm.Text)
+				lines := xlsxWrapScriptText(fonts, defLatin, defEA, defCS, false, false, 9.5, body, cAvailW, true)
+				if len(lines) == 0 {
+					curY += 13
+				} else {
+					for _, ln := range lines {
+						if ln != "" {
+							for _, st := range xlsxBuildScriptTexts(fonts, layout.marginL+12, curY, 9.5, defLatin, defEA, defCS, false, false, gfxgo.Black, ln) {
+								scene.AddText(st)
+							}
+						}
+						curY += 13
+					}
 				}
 			}
 			curY += 6
@@ -15423,7 +17450,7 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 		}
 		ov := xlsxResolveTableOverlay(s, r, c, theme, styles)
 		if ov == nil && len(s.PivotTables) > 0 {
-			ov = xlsxResolvePivotOverlay(s, r, c, theme)
+			ov = xlsxResolvePivotOverlay(s, r, c, theme, styles)
 		}
 		tblCache[k] = ov
 		return ov
@@ -15483,12 +17510,17 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 			} else if st != nil && xlsxHasAnyFill(st) {
 				fillPaint, hasFill = xlsxMakeCellFillPaint(rect, st.GradientFill, st.FillPattern, st.FillColor, st.FillBgColor, bw)
 			} else if ov != nil && ov.hasFill {
-				cc := ov.fillColor
-				if bw {
-					cc = xlsxToGrayscaleColor(cc, true)
+				if ov.gradientFill != nil || ov.fillPattern != "" || ov.fillBgColor != nil {
+					fg := ov.fillColor
+					fillPaint, hasFill = xlsxMakeCellFillPaint(rect, ov.gradientFill, ov.fillPattern, &fg, ov.fillBgColor, bw)
+				} else {
+					cc := ov.fillColor
+					if bw {
+						cc = xlsxToGrayscaleColor(cc, true)
+					}
+					fillPaint = SolidScenePaint(cc)
+					hasFill = true
 				}
-				fillPaint = SolidScenePaint(cc)
-				hasFill = true
 			}
 			if hasFill && !draft {
 				var pb gfxgo.PathBuilder
@@ -15514,7 +17546,7 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 					}
 				}
 			}
-			if cf != nil && cf.dataBar != nil {
+			if cf != nil && cf.dataBar != nil && !draft {
 				barRect := rect
 				if cf.iconSet != nil {
 					_, icOff := xlsxCFIconOffset(rect, true, scale)
@@ -15965,26 +17997,60 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 		vAlign := ""
 		effNumFmt := ""
 		effNumFmtID := 0
+		var cellOT *OpenTypeFeatures
+		cellLang := ""
 		if ov != nil {
+			if ov.fontFamily != "" {
+				lat, ea, cs = xlsxResolveCellFont(ov.fontFamily, "", theme)
+			}
+			if ov.fontSize > 0 {
+				fontSize = ov.fontSize * scale
+			}
 			if ov.hasText {
 				txtColor = ov.textColor
 			}
-			if ov.bold {
-				bold = true
+			if ov.bold || ov.hasBold {
+				bold = ov.bold
+			}
+			if ov.hasItalic {
+				italic = ov.italic
+			}
+			if ov.hasUnderline {
+				underline = ov.underline
+				if ov.underlineStyle != "" {
+					undStyle = ov.underlineStyle
+				}
+			}
+			if ov.hasStrikeout {
+				strikeout = ov.strikeout
+			}
+			if ov.numFmt != "" {
+				effNumFmt = ov.numFmt
 			}
 		}
 		if st != nil {
-			lat, ea, cs = xlsxResolveCellFont(st.FontFamily, st.FontScheme, theme)
-			if st.FontSize > 0 {
+			hasExpFont := st.hasExplicitFnt
+			stFamOverride := hasExpFont || (st.FontFamily != "" && s.normalFontFamily != "" && !strings.EqualFold(st.FontFamily, s.normalFontFamily))
+			stSizeOverride := hasExpFont || (st.FontSize > 0 && math.Abs(st.FontSize-s.normalFontSize) > 1e-6 && math.Abs(st.FontSize-xlsxDefaultFontSizePt) > 1e-6)
+			if ov == nil || ov.fontFamily == "" || stFamOverride {
+				lat, ea, cs = xlsxResolveCellFont(st.FontFamily, st.FontScheme, theme)
+			}
+			if st.FontSize > 0 && (ov == nil || ov.fontSize <= 0 || stSizeOverride) {
 				fontSize = st.FontSize * scale
 			}
 			if st.Bold {
 				bold = true
 			}
-			italic = st.Italic
-			underline = st.Underline
-			undStyle = st.UnderlineStyle
-			strikeout = st.Strikeout
+			if st.Italic {
+				italic = true
+			}
+			if st.Underline {
+				underline = true
+				undStyle = st.UnderlineStyle
+			}
+			if st.Strikeout {
+				strikeout = true
+			}
 			vertAlign = st.VertAlign
 			wrap = st.WrapText
 			shrink = st.ShrinkToFit
@@ -15993,14 +18059,21 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 			readOrder = st.ReadingOrder
 			hAlign = strings.ToLower(st.HAlign)
 			vAlign = strings.ToLower(st.VAlign)
-			effNumFmt = st.NumFmt
-			effNumFmtID = st.NumFmtID
+			hasCellNumFmt := (st.NumFmt != "" && !strings.EqualFold(strings.TrimSpace(st.NumFmt), "general")) || st.NumFmtID > 0
+			if hasCellNumFmt || effNumFmt == "" {
+				effNumFmt = st.NumFmt
+				effNumFmtID = st.NumFmtID
+			}
+			cellOT = st.OpenType
+			cellLang = st.Lang
 			if st.FontColor != nil && (ov == nil || !ov.hasText || st.hasExplicitFnt || *st.FontColor != gfxgo.Black) {
 				txtColor = *st.FontColor
 			}
 		}
+		showingFormula := showFormulas && cell.Formula != ""
+		hidingZero := false
 		displayText := cell.Text
-		if showFormulas && cell.Formula != "" {
+		if showingFormula {
 			displayText = "=" + cell.Formula
 		} else if cell.Type == CellError {
 			switch errDisplayMode {
@@ -16014,16 +18087,35 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 		} else if !showZeros && cell.Type == CellNumber {
 			if rawF, err := strconv.ParseFloat(strings.TrimSpace(cell.Raw), 64); err == nil && rawF == 0 {
 				displayText = ""
+				hidingZero = true
 			}
 		}
-		if cell.NumColor != nil {
+		if cell.NumColor != nil && !showingFormula && !hidingZero {
 			txtColor = *cell.NumColor
 		}
+		useRich := len(cell.RichText) > 0 && !showingFormula && !hidingZero
+		if !showingFormula && !hidingZero && !useRich && ov != nil && ov.numFmt != "" && effNumFmt == ov.numFmt && effNumFmtID == 0 {
+			if cell.Type == CellNumber || cell.Type == CellDate {
+				if rawF, err := strconv.ParseFloat(strings.TrimSpace(cell.Raw), 64); err == nil {
+					fv := xlsxFormatNumberFull(rawF, 0, effNumFmt, date1904, pal)
+					displayText = fv.text
+					if fv.color != nil {
+						txtColor = *fv.color
+					}
+				}
+			} else if cell.Type == CellString {
+				fv := xlsxFormatTextValue(cell.Raw, effNumFmt, pal)
+				displayText = fv.text
+				if fv.color != nil {
+					txtColor = *fv.color
+				}
+			}
+		}
 		if cf != nil && cf.style != nil {
-			if cf.style.NumFmt != "" {
+			if cf.style.NumFmt != "" && !showingFormula && !hidingZero {
 				effNumFmt = cf.style.NumFmt
 				effNumFmtID = 0
-				if len(cell.RichText) == 0 {
+				if !useRich {
 					if cell.Type == CellNumber || cell.Type == CellDate {
 						if rawF, err := strconv.ParseFloat(strings.TrimSpace(cell.Raw), 64); err == nil {
 							fv := xlsxFormatNumberFull(rawF, 0, effNumFmt, date1904, pal)
@@ -16066,6 +18158,9 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 				txtColor = *cf.style.FontColor
 			}
 		}
+		if hidingZero {
+			return
+		}
 		cellRTL := false
 		switch readOrder {
 		case 2:
@@ -16080,20 +18175,28 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 			}
 		}
 		if hAlign == "" || hAlign == "general" {
-			switch cell.Type {
-			case CellNumber, CellDate:
-				if sheetRTL {
-					hAlign = "left"
-				} else {
-					hAlign = "right"
-				}
-			case CellBool, CellError:
-				hAlign = "center"
-			default:
+			if showingFormula {
 				if cellRTL {
 					hAlign = "right"
 				} else {
 					hAlign = "left"
+				}
+			} else {
+				switch cell.Type {
+				case CellNumber, CellDate:
+					if sheetRTL {
+						hAlign = "left"
+					} else {
+						hAlign = "right"
+					}
+				case CellBool, CellError:
+					hAlign = "center"
+				default:
+					if cellRTL {
+						hAlign = "right"
+					} else {
+						hAlign = "left"
+					}
 				}
 			}
 		}
@@ -16111,6 +18214,10 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 		}
 		padX := xlsxCellPadXPt * scale
 		padY := xlsxCellPadYPt * scale
+		leftIconOff, rightIconOff := iconOffset, 0.0
+		if sheetRTL {
+			leftIconOff, rightIconOff = 0, iconOffset
+		}
 		indentPt := 0.0
 		if indent > 0 && hAlign != "center" && hAlign != "centercontinuous" {
 			indentUnit := math.Max(fontSize*0.85, fonts.measureText(lat, bold, italic, fontSize, "   "))
@@ -16128,7 +18235,7 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 		}
 		var accChunks []xlsxAccountingChunk
 		accTotalW := 0.0
-		if (effNumFmt != "" && strings.ContainsAny(effNumFmt, "*_") || (effNumFmtID >= 41 && effNumFmtID <= 44)) && len(cell.RichText) == 0 && rot == 0 {
+		if !showingFormula && !hidingZero && (effNumFmt != "" && strings.ContainsAny(effNumFmt, "*_?") || (effNumFmtID >= 41 && effNumFmtID <= 44)) && !useRich && rot == 0 {
 			var fv xlsxFormattedValue
 			hasAcc := false
 			if cell.Type == CellNumber || cell.Type == CellDate {
@@ -16190,8 +18297,8 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 			scene.AddText(stx)
 		}
 		allowNumWrap := (wrap || strings.ContainsRune(displayText, '\n')) && xlsxCanWrapFormattedNumber(displayText, effNumFmt)
-		if rot == 0 && len(cell.RichText) == 0 && (cell.Type == CellNumber || cell.Type == CellDate) && hAlign != "fill" && !allowNumWrap {
-			numW := xlsxMeasureBiDiScriptText(fonts, lat, ea, cs, bold, italic, fontSize, displayText, cellRTL)
+		if !showingFormula && !hidingZero && rot == 0 && !useRich && (cell.Type == CellNumber || cell.Type == CellDate) && hAlign != "fill" && !allowNumWrap {
+			numW := xlsxMeasureBiDiScriptTextOT(fonts, lat, ea, cs, bold, italic, fontSize, displayText, cellRTL, cellOT, cellLang)
 			if len(accChunks) > 0 {
 				numW = accTotalW
 			}
@@ -16199,19 +18306,71 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 				minFS := math.Max(4.0*scale, 2.5)
 				fontSize = math.Max(minFS, fontSize*(innerW/numW))
 				accChunks = nil
-				numW = xlsxMeasureBiDiScriptText(fonts, lat, ea, cs, bold, italic, fontSize, displayText, cellRTL)
+				numW = xlsxMeasureBiDiScriptTextOT(fonts, lat, ea, cs, bold, italic, fontSize, displayText, cellRTL, cellOT, cellLang)
 			}
 			if numW > innerW+0.5 {
-				hashW := xlsxMeasureScriptText(fonts, lat, ea, cs, bold, italic, fontSize, "#")
-				cnt := max(1, int(math.Floor(innerW/math.Max(hashW, 1))))
-				displayText = strings.Repeat("#", cnt)
-				accChunks = nil
+				fittedGeneral := false
+				isGeneralNum := cell.Type == CellNumber && (effNumFmt == "" || strings.EqualFold(strings.TrimSpace(effNumFmt), "general")) && effNumFmtID == 0
+				if isGeneralNum {
+					if rawF, err := strconv.ParseFloat(strings.TrimSpace(cell.Raw), 64); err == nil && !math.IsNaN(rawF) && !math.IsInf(rawF, 0) {
+						absV := math.Abs(rawF)
+						if absV >= 1e-4 && absV < 1e11 {
+							for dec := 10; dec >= 0; dec-- {
+								cand := strconv.FormatFloat(rawF, 'f', dec, 64)
+								if dec > 0 {
+									cand = strings.TrimRight(strings.TrimRight(cand, "0"), ".")
+								}
+								if cand == "-0" {
+									cand = "0"
+								}
+								if xlsxMeasureBiDiScriptTextOT(fonts, lat, ea, cs, bold, italic, fontSize, cand, cellRTL, cellOT, cellLang) <= innerW+0.5 {
+									displayText = cand
+									accChunks = nil
+									fittedGeneral = true
+									break
+								}
+							}
+						}
+						if !fittedGeneral {
+							for dec := 5; dec >= 0; dec-- {
+								cand := strconv.FormatFloat(rawF, 'E', dec, 64)
+								if xlsxMeasureBiDiScriptTextOT(fonts, lat, ea, cs, bold, italic, fontSize, cand, cellRTL, cellOT, cellLang) <= innerW+0.5 {
+									displayText = cand
+									accChunks = nil
+									fittedGeneral = true
+									break
+								}
+							}
+						}
+					}
+				}
+				if !fittedGeneral {
+					hashW := xlsxMeasureScriptText(fonts, lat, ea, cs, bold, italic, fontSize, "#")
+					cnt := max(1, int(math.Floor(innerW/math.Max(hashW, 1))))
+					displayText = strings.Repeat("#", cnt)
+					accChunks = nil
+				}
 			}
 			wrap = false
 		}
+		if !wrap && rot == 0 && hAlign != "fill" && shrink && !useRich && strings.ContainsRune(displayText, '\n') {
+			rawLns := strings.Split(strings.ReplaceAll(strings.ReplaceAll(displayText, "\r\n", "\n"), "\r", "\n"), "\n")
+			maxLW := 0.0
+			for _, ln := range rawLns {
+				lw := xlsxMeasureBiDiScriptTextOT(fonts, lat, ea, cs, bold, italic, fontSize, ln, cellRTL, cellOT, cellLang)
+				if lw > maxLW {
+					maxLW = lw
+				}
+			}
+			if maxLW > innerW && maxLW > 0 {
+				minFS := math.Max(4.0*scale, 2.5)
+				fontSize = math.Max(minFS, fontSize*(innerW/maxLW))
+				accChunks = nil
+			}
+		}
 		if !wrap && rot == 0 && hAlign != "fill" && !strings.ContainsRune(displayText, '\n') {
 			textW := 0.0
-			if len(cell.RichText) > 0 {
+			if useRich {
 				tmpRuns := make([]CellRichRun, len(cell.RichText))
 				for ri, rr := range cell.RichText {
 					cp := rr
@@ -16225,7 +18384,7 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 					textW = tmpLines[0].width
 				}
 			} else {
-				textW = xlsxMeasureBiDiScriptText(fonts, lat, ea, cs, bold, italic, fontSize, displayText, cellRTL)
+				textW = xlsxMeasureBiDiScriptTextOT(fonts, lat, ea, cs, bold, italic, fontSize, displayText, cellRTL, cellOT, cellLang)
 				if len(accChunks) > 0 {
 					textW = accTotalW
 				}
@@ -16233,10 +18392,10 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 					minFS := math.Max(4.0*scale, 2.5)
 					fontSize = math.Max(minFS, fontSize*(innerW/textW))
 					accChunks = nil
-					textW = xlsxMeasureBiDiScriptText(fonts, lat, ea, cs, bold, italic, fontSize, displayText, cellRTL)
+					textW = xlsxMeasureBiDiScriptTextOT(fonts, lat, ea, cs, bold, italic, fontSize, displayText, cellRTL, cellOT, cellLang)
 				}
 			}
-			if recordSemantic && hAlign != "centercontinuous" && textW > innerW+0.5 && !(len(cell.RichText) == 0 && (cell.Type == CellNumber || cell.Type == CellDate)) {
+			if recordSemantic && hAlign != "centercontinuous" && textW > innerW+0.5 && !(!useRich && !showingFormula && (cell.Type == CellNumber || cell.Type == CellDate)) {
 				endLC := lc
 				if lm, ok := localMerges[xlsxMergeKey{row: lr, col: lc}]; ok {
 					endLC = lm.endLC
@@ -16288,15 +18447,42 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 				}
 				switch hAlign {
 				case "left":
-					expandVisualRight(layoutRect.Min.X + padX + iconOffset + indentPt + textW + padX)
+					expandVisualRight(layoutRect.Min.X + padX + leftIconOff + indentPt + textW + padX)
 				case "right":
-					expandVisualLeft(layoutRect.Max.X - padX - indentPt - textW - padX)
+					expandVisualLeft(layoutRect.Max.X - padX - rightIconOff - indentPt - textW - padX)
 				case "center":
 					needEach := (textW - innerW) * 0.5
 					if needEach > 0 {
 						expandVisualRight(layoutRect.Max.X + needEach)
 						expandVisualLeft(layoutRect.Min.X - needEach)
 					}
+				}
+			}
+		}
+		hasBgImg := len(s.BackgroundImage) > 0 && !bw && !draft
+		if ps.PrintGridLines && !draft && !hasBgImg && (effectiveClip.Min.X < clipRect.Min.X-0.5 || effectiveClip.Max.X > clipRect.Max.X+0.5) {
+			var maskPB gfxgo.PathBuilder
+			maskY0 := clipRect.Min.Y + math.Max(0.5*scale, 0.35)
+			maskY1 := clipRect.Max.Y - math.Max(0.5*scale, 0.35)
+			if maskY1 > maskY0 {
+				for gCol := 1; gCol < nC; gCol++ {
+					gx := colX[gCol]
+					if gx > effectiveClip.Min.X+0.5 && gx < effectiveClip.Max.X-0.5 && vBorders[lr*(nC+1)+gCol] == nil && !cellFilled[lr*nC+gCol-1] && !cellFilled[lr*nC+gCol] {
+						maskPB.MoveTo(gfxgo.Pt(gx, maskY0))
+						maskPB.LineTo(gfxgo.Pt(gx, maskY1))
+					}
+				}
+				if mp := maskPB.Build(); !mp.Empty() {
+					scene.AddPath(&ScenePath{
+						Path: mp,
+						Stroke: &SceneStroke{
+							Paint: SolidScenePaint(gfxgo.White),
+							Width: math.Max(0.9*scale, 0.6),
+							Cap:   gfxgo.CapButt,
+						},
+						Matrix:  gfxgo.Identity(),
+						Opacity: 1,
+					})
 				}
 			}
 		}
@@ -16320,7 +18506,7 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 			buildVertCols := func(fsScale float64) ([][]vertGlyph, []float64, []float64, float64, float64) {
 				var cols [][]vertGlyph
 				var cur []vertGlyph
-				if len(cell.RichText) > 0 {
+				if useRich {
 					for _, rr := range cell.RichText {
 						rFS := fontSize * fsScale
 						if rr.FontSize > 0 {
@@ -16412,9 +18598,9 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 			startX := layoutRect.Min.X + (layoutRect.Width()-totW)*0.5
 			switch hAlign {
 			case "left":
-				startX = layoutRect.Min.X + padX + iconOffset + indentPt
+				startX = layoutRect.Min.X + padX + leftIconOff + indentPt
 			case "right":
-				startX = layoutRect.Max.X - padX - indentPt - totW
+				startX = layoutRect.Max.X - padX - rightIconOff - indentPt - totW
 			}
 			curX := startX
 			for ci, col := range vCols {
@@ -16506,14 +18692,14 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 						ay = layoutRect.Max.Y - padY - bboxH*0.5
 					}
 					if hAlign == "left" {
-						ax = layoutRect.Min.X + padX + iconOffset + indentPt + bboxW*0.5
+						ax = layoutRect.Min.X + padX + leftIconOff + indentPt + bboxW*0.5
 					} else if hAlign == "right" {
-						ax = layoutRect.Max.X - padX - indentPt - bboxW*0.5
+						ax = layoutRect.Max.X - padX - rightIconOff - indentPt - bboxW*0.5
 					}
 				}
 				return ax, ay
 			}
-			if len(cell.RichText) > 0 {
+			if useRich {
 				buildRotRich := func(fsScale float64) ([]xlsxRichLine, float64, float64) {
 					scaledRuns := make([]CellRichRun, len(cell.RichText))
 					for ri, rr := range cell.RichText {
@@ -16617,7 +18803,7 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 			scene.PopClip()
 			return
 		}
-		if len(cell.RichText) > 0 {
+		if useRich {
 			buildRichLines := func(fsScale float64) []xlsxRichLine {
 				scaledRuns := make([]CellRichRun, len(cell.RichText))
 				for ri, rr := range cell.RichText {
@@ -16654,9 +18840,17 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 					}
 				}
 			}
-			if shrink && !wrap && hAlign != "fill" && len(rlines) == 1 && rlines[0].width > innerW && rlines[0].width > 0 {
-				minRatio := math.Max(4.0*scale/math.Max(fontSize, 1), 0.25)
-				rlines = buildRichLines(math.Max(innerW/rlines[0].width, minRatio))
+			if shrink && !wrap && hAlign != "fill" && len(rlines) > 0 {
+				maxRichW := 0.0
+				for _, rl := range rlines {
+					if rl.width > maxRichW {
+						maxRichW = rl.width
+					}
+				}
+				if maxRichW > innerW && maxRichW > 0 {
+					minRatio := math.Max(4.0*scale/math.Max(fontSize, 1), 0.25)
+					rlines = buildRichLines(math.Max(innerW/maxRichW, minRatio))
+				}
 			}
 			totalTextH := 0.0
 			for _, rl := range rlines {
@@ -16685,7 +18879,7 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 			}
 			curY := startY
 			for li, rl := range rlines {
-				tx := xlsxAdjustTextXForCF(layoutRect, hAlign, rl.width, padX, iconOffset, indentPt, scale, db)
+				tx := xlsxAdjustTextXForCF(layoutRect, hAlign, rl.width, padX, iconOffset, indentPt, scale, db, sheetRTL)
 				doStretch := (hAlign == "distributed" || (hAlign == "justify" && li < len(rlines)-1)) && innerW > rl.width+0.5
 				spaceCount := 0
 				runeCount := 0
@@ -16703,7 +18897,7 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 					} else if runeCount > 1 {
 						charSpacing = (innerW - rl.width) / float64(runeCount-1)
 					} else if hAlign == "distributed" {
-						tx = layoutRect.Min.X + padX + iconOffset + indentPt + (innerW-rl.width)*0.5
+						tx = layoutRect.Min.X + padX + leftIconOff + indentPt + (innerW-rl.width)*0.5
 					}
 				}
 				for _, seg := range rl.segs {
@@ -16768,9 +18962,9 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 			if startY < layoutRect.Min.Y+padY*0.5 {
 				startY = layoutRect.Min.Y + padY*0.5
 			}
-			baseX := xlsxAdjustTextXForCF(layoutRect, hAlign, accTotalW, padX, iconOffset, indentPt, scale, db)
+			baseX := xlsxAdjustTextXForCF(layoutRect, hAlign, accTotalW, padX, iconOffset, indentPt, scale, db, sheetRTL)
 			for _, ck := range accChunks {
-				for _, stx := range xlsxBuildBiDiScriptTexts(fonts, baseX+ck.xOff, startY+vaDy, drawFS, lat, ea, cs, bold, italic, txtColor, ck.text, cellRTL) {
+				for _, stx := range xlsxBuildBiDiScriptTextsOT(fonts, baseX+ck.xOff, startY+vaDy, drawFS, lat, ea, cs, bold, italic, txtColor, ck.text, cellRTL, cellOT, cellLang) {
 					stx.Underline = underline
 					stx.UnderlineStyle = undStyle
 					stx.Strikeout = strikeout
@@ -16813,8 +19007,8 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 			if ln == "" {
 				continue
 			}
-			lineW := xlsxMeasureBiDiScriptText(fonts, lat, ea, cs, bold, italic, drawFS, ln, cellRTL)
-			tx := xlsxAdjustTextXForCF(layoutRect, hAlign, lineW, padX, iconOffset, indentPt, scale, db)
+			lineW := xlsxMeasureBiDiScriptTextOT(fonts, lat, ea, cs, bold, italic, drawFS, ln, cellRTL, cellOT, cellLang)
+			tx := xlsxAdjustTextXForCF(layoutRect, hAlign, lineW, padX, iconOffset, indentPt, scale, db, sheetRTL)
 			ty := startY + float64(li)*(lineH+extraLineGap) + vaDy
 			doStretch := (hAlign == "distributed" || (hAlign == "justify" && li < len(lines)-1)) && innerW > lineW+0.5
 			if doStretch && strings.ContainsRune(strings.TrimSpace(ln), ' ') {
@@ -16823,14 +19017,14 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 					wordWs := make([]float64, len(words))
 					sumW := 0.0
 					for wi, wd := range words {
-						wordWs[wi] = xlsxMeasureBiDiScriptText(fonts, lat, ea, cs, bold, italic, drawFS, wd, cellRTL)
+						wordWs[wi] = xlsxMeasureBiDiScriptTextOT(fonts, lat, ea, cs, bold, italic, drawFS, wd, cellRTL, cellOT, cellLang)
 						sumW += wordWs[wi]
 					}
 					if innerW > sumW {
 						gapW := (innerW - sumW) / float64(len(words)-1)
-						wx := layoutRect.Min.X + padX + iconOffset + indentPt
+						wx := layoutRect.Min.X + padX + leftIconOff + indentPt
 						for wi, wd := range words {
-							for _, stx := range xlsxBuildBiDiScriptTexts(fonts, wx, ty, drawFS, lat, ea, cs, bold, italic, txtColor, wd, cellRTL) {
+							for _, stx := range xlsxBuildBiDiScriptTextsOT(fonts, wx, ty, drawFS, lat, ea, cs, bold, italic, txtColor, wd, cellRTL, cellOT, cellLang) {
 								stx.Underline = underline
 								stx.UnderlineStyle = undStyle
 								stx.Strikeout = strikeout
@@ -16848,10 +19042,10 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 				if nRunes > 1 {
 					charSpacing = (innerW - lineW) / float64(nRunes-1)
 				} else if hAlign == "distributed" {
-					tx = layoutRect.Min.X + padX + iconOffset + indentPt + (innerW-lineW)*0.5
+					tx = layoutRect.Min.X + padX + leftIconOff + indentPt + (innerW-lineW)*0.5
 				}
 			}
-			for _, stx := range xlsxBuildBiDiScriptTexts(fonts, tx, ty, drawFS, lat, ea, cs, bold, italic, txtColor, ln, cellRTL) {
+			for _, stx := range xlsxBuildBiDiScriptTextsOT(fonts, tx, ty, drawFS, lat, ea, cs, bold, italic, txtColor, ln, cellRTL, cellOT, cellLang) {
 				stx.Underline = underline
 				stx.UnderlineStyle = undStyle
 				stx.Strikeout = strikeout
@@ -16955,14 +19149,60 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 			if cell.LinkURI != "" || cell.LinkLocation != "" {
 				slk := SceneLink{Bounds: cellRect, URI: cell.LinkURI, TargetPage: -1}
 				if cell.LinkLocation != "" {
-					if bang := strings.IndexByte(cell.LinkLocation, '!'); bang > 0 {
-						targetName := xlsxUnquoteSheetName(cell.LinkLocation[:bang])
+					locStr := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(cell.LinkLocation), "#"))
+					targetSI := sheetIdx
+					cellRefPart := locStr
+					if bang := strings.LastIndexByte(locStr, '!'); bang > 0 {
+						targetName := xlsxUnquoteSheetName(locStr[:bang])
+						cellRefPart = locStr[bang+1:]
+						targetSI = -1
 						for si, ash := range allSheets {
 							if ash != nil && strings.EqualFold(ash.Name, targetName) {
-								if spg, ok := sheetStart[si]; ok {
-									slk.TargetPage = spg
-								}
+								targetSI = si
 								break
+							}
+						}
+					} else if _, _, okC := xlsxParseCellRef(locStr); !okC {
+						if _, okR := xlsxParseRangeRef(locStr); !okR {
+							for _, dn := range definedNames {
+								if strings.EqualFold(strings.TrimSpace(dn.Name), locStr) && dn.Formula != "" {
+									df := strings.TrimPrefix(strings.TrimSpace(dn.Formula), "=")
+									if b := strings.LastIndexByte(df, '!'); b > 0 {
+										tn := xlsxUnquoteSheetName(df[:b])
+										cellRefPart = df[b+1:]
+										for si, ash := range allSheets {
+											if ash != nil && strings.EqualFold(ash.Name, tn) {
+												targetSI = si
+												break
+											}
+										}
+									}
+									break
+								}
+							}
+						}
+					}
+					if targetSI >= 0 {
+						if spg, ok := sheetStart[targetSI]; ok {
+							slk.TargetPage = spg
+							tr, tc, hasCoord := xlsxParseCellRef(cellRefPart)
+							if !hasCoord {
+								if rng, rok := xlsxParseRangeRef(cellRefPart); rok {
+									tr, tc, hasCoord = rng.StartRow, rng.StartCol, true
+								}
+							}
+							if hasCoord && allLayouts != nil {
+								if tLay := allLayouts[targetSI]; tLay != nil {
+									for sIdx, tsl := range tLay.slices {
+										if tsl.isChartPage || tsl.isCommentPage {
+											continue
+										}
+										if tr >= tsl.bodyStartR && tr <= tsl.bodyEndR && tc >= tsl.bodyStartC && tc <= tsl.bodyEndC {
+											slk.TargetPage = spg + sIdx
+											break
+										}
+									}
+								}
 							}
 						}
 					}
@@ -16989,21 +19229,65 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 				scene.AddPath(&ScenePath{Path: tpb.Build(), Fill: SolidScenePaint(mClr), FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1})
 			}
 			iconOffset := 0.0
-			if cf != nil && cf.iconSet != nil && !isMergeContinuation {
+			expandIndentPt := 0.0
+			if ov != nil && ov.expandIcon != 0 && !isMergeContinuation && !draft {
+				if st != nil && st.Indent > 0 && hAlign != "center" && hAlign != "centercontinuous" {
+					eLat, _, _ := xlsxResolveCellFont(st.FontFamily, st.FontScheme, theme)
+					eFS := xlsxDefaultFontSizePt * scale
+					if st.FontSize > 0 {
+						eFS = st.FontSize * scale
+					}
+					eUnit := math.Max(eFS*0.85, fonts.measureText(eLat, st.Bold, st.Italic, eFS, "   "))
+					expandIndentPt = float64(st.Indent) * eUnit
+				}
+				boxSz := math.Min(math.Max(6.5*scale, 4.5), math.Min(cellRect.Height()-3*scale, 8.5*scale))
+				if boxSz >= 3.5 {
+					bx := cellRect.Min.X + xlsxCellPadXPt*scale + expandIndentPt
+					if sheetRTL {
+						bx = cellRect.Max.X - xlsxCellPadXPt*scale - expandIndentPt - boxSz
+					}
+					by := cellRect.Min.Y + (cellRect.Height()-boxSz)*0.5
+					var epb gfxgo.PathBuilder
+					epb.AddRect(gfxgo.RectXYWH(bx, by, boxSz, boxSz))
+					scene.AddPath(&ScenePath{
+						Path:     epb.Build(),
+						Fill:     SolidScenePaint(gfxgo.White),
+						Stroke:   &SceneStroke{Paint: SolidScenePaint(rgb8Color(0x59, 0x59, 0x59)), Width: math.Max(0.55*scale, 0.35)},
+						FillRule: gfxgo.FillNonZero,
+						Matrix:   gfxgo.Identity(),
+						Opacity:  1,
+					})
+					var spb gfxgo.PathBuilder
+					spb.MoveTo(gfxgo.Pt(bx+boxSz*0.22, by+boxSz*0.5))
+					spb.LineTo(gfxgo.Pt(bx+boxSz*0.78, by+boxSz*0.5))
+					if ov.expandIcon == 2 {
+						spb.MoveTo(gfxgo.Pt(bx+boxSz*0.5, by+boxSz*0.22))
+						spb.LineTo(gfxgo.Pt(bx+boxSz*0.5, by+boxSz*0.78))
+					}
+					scene.AddPath(&ScenePath{
+						Path:    spb.Build(),
+						Stroke:  &SceneStroke{Paint: SolidScenePaint(gfxgo.Black), Width: math.Max(0.75*scale, 0.45)},
+						Matrix:  gfxgo.Identity(),
+						Opacity: 1,
+					})
+					iconOffset += boxSz + 3.0*scale
+				}
+			}
+			if cf != nil && cf.iconSet != nil && !isMergeContinuation && !draft {
 				iconSz, icOff := xlsxCFIconOffset(cellRect, true, scale)
-				iconX := cellRect.Min.X + xlsxCellPadXPt*scale
+				iconX := cellRect.Min.X + xlsxCellPadXPt*scale + expandIndentPt + iconOffset
 				if sheetRTL {
-					iconX = cellRect.Max.X - xlsxCellPadXPt*scale - iconSz
+					iconX = cellRect.Max.X - xlsxCellPadXPt*scale - expandIndentPt - iconOffset - iconSz
 				}
 				iconRect := gfxgo.RectXYWH(iconX, cellRect.Min.Y+(cellRect.Height()-iconSz)*0.5, iconSz, iconSz)
 				xlsxDrawCFIcon(scene, iconRect, cf.iconSet, bw)
-				iconOffset = icOff
+				iconOffset += icOff
 			}
 			if cf != nil && cf.hideValue {
 				continue
 			}
 			if cell.Image != nil && len(cell.Image.Data) > 0 {
-				if isMergeContinuation {
+				if isMergeContinuation || draft {
 					continue
 				}
 				imgPad := 2.0 * scale
@@ -17022,7 +19306,14 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 					var cpb gfxgo.PathBuilder
 					cpb.AddRect(cellRect)
 					scene.PushClip(&SceneClip{Path: cpb.Build(), Rule: gfxgo.FillNonZero, Matrix: gfxgo.Identity()})
-					scene.AddImage(&SceneImage{Data: cell.Image.Data, Format: cell.Image.Format, Bounds: dst, Matrix: gfxgo.Identity(), Opacity: 1})
+					scene.AddImage(&SceneImage{
+						Data:         cell.Image.Data,
+						Format:       cell.Image.Format,
+						Bounds:       dst,
+						Matrix:       gfxgo.Identity(),
+						Opacity:      1,
+						ImageEffects: xlsxMakeImageEffects(bw, false, 0, false, 0, false),
+					})
 					scene.PopClip()
 				}
 				continue
@@ -17301,7 +19592,9 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 			}
 		}
 	}
-	xlsxRenderSparklines(scene, s, allSheets, sl, colX, rowY, scale, bw)
+	if !draft {
+		xlsxRenderSparklines(scene, s, sheetIdx, allSheets, definedNames, sl, colX, rowY, scale, bw)
+	}
 	scene.Tables = append(scene.Tables, SceneTable{
 		ID:         tableID,
 		Bounds:     gfxgo.Rect{Min: gfxgo.Pt(gridMinX, rowY[0]), Max: gfxgo.Pt(gridMaxX, rowY[nR])},
@@ -17344,57 +19637,90 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 		x0 := bodyRight - (r.Max.X-origX0)*scale
 		return gfxgo.Rect{Min: gfxgo.Pt(x0, y0), Max: gfxgo.Pt(x1, y1)}
 	}
-	if strings.EqualFold(ps.CellComments, "asDisplayed") && len(s.Comments) > 0 {
-		for lr := 0; lr < nR; lr++ {
-			for lc := 0; lc < nC; lc++ {
-				list, ok := commentsByCell[xlsxMergeKey{row: sl.rows[lr], col: sl.cols[lc]}]
-				if !ok || len(list) == 0 {
+	if !draft && strings.EqualFold(ps.CellComments, "asDisplayed") && len(s.Comments) > 0 {
+		rowToLocal := make(map[int]int, nR)
+		for lr, r := range sl.rows {
+			rowToLocal[r] = lr
+		}
+		colToLocal := make(map[int]int, nC)
+		for lc, c := range sl.cols {
+			colToLocal[c] = lc
+		}
+		var commentKeys []xlsxMergeKey
+		seenKey := make(map[xlsxMergeKey]bool, len(commentsByCell))
+		for _, cm := range s.Comments {
+			k := xlsxMergeKey{row: cm.Row, col: cm.Col}
+			if !seenKey[k] {
+				seenKey[k] = true
+				commentKeys = append(commentKeys, k)
+			}
+		}
+		for _, k := range commentKeys {
+			list := commentsByCell[k]
+			if len(list) == 0 {
+				continue
+			}
+			cm := list[0]
+			if cm.Visible != nil && !*cm.Visible {
+				continue
+			}
+			hasContent := cm.Text != "" || len(cm.RichText) > 0 || len(list) > 1
+			if !hasContent {
+				continue
+			}
+			lr, hasLR := rowToLocal[cm.Row]
+			lc, hasLC := colToLocal[cm.Col]
+			var noteRect gfxgo.Rect
+			needSliceClip := false
+			if cm.HasAnchor {
+				cOrig := xlsxAnchorRect(cm.FromCol, cm.FromRow, cm.FromColOff, cm.FromRowOff, cm.ToCol, cm.ToRow, cm.ToColOff, cm.ToRowOff, 0, 0, false, am.colOffsets, am.rowOffsets, am.minCol, am.minRow, colWLookup, rowHLookup)
+				if cOrig.Max.X <= pageOrigRect.Min.X || cOrig.Min.X >= pageOrigRect.Max.X || cOrig.Max.Y <= pageOrigRect.Min.Y || cOrig.Min.Y >= pageOrigRect.Max.Y {
 					continue
 				}
-				cm := list[0]
-				if cm.Visible != nil && !*cm.Visible {
-					continue
+				noteRect = mapBodyRect(cOrig)
+				if noteRect.Width() < 24*scale {
+					noteRect.Max.X = noteRect.Min.X + 96*scale
 				}
-				hasContent := cm.Text != "" || len(cm.RichText) > 0 || len(list) > 1
-				if !hasContent {
+				if noteRect.Height() < 16*scale {
+					noteRect.Max.Y = noteRect.Min.Y + 42*scale
+				}
+				needSliceClip = cOrig.Min.X < pageOrigRect.Min.X || cOrig.Max.X > pageOrigRect.Max.X || cOrig.Min.Y < pageOrigRect.Min.Y || cOrig.Max.Y > pageOrigRect.Max.Y
+			} else {
+				if !hasLR || !hasLC {
 					continue
 				}
 				cx0, cx1 := colBoundsX(lc, lc)
-				var noteRect gfxgo.Rect
-				if cm.HasAnchor {
-					cOrig := xlsxAnchorRect(cm.FromCol, cm.FromRow, cm.FromColOff, cm.FromRowOff, cm.ToCol, cm.ToRow, cm.ToColOff, cm.ToRowOff, 0, 0, false, am.colOffsets, am.rowOffsets, am.minCol, am.minRow, colWLookup, rowHLookup)
-					noteRect = mapBodyRect(cOrig)
-					if noteRect.Width() < 24*scale {
-						noteRect.Max.X = noteRect.Min.X + 96*scale
-					}
-					if noteRect.Height() < 16*scale {
-						noteRect.Max.Y = noteRect.Min.Y + 42*scale
-					}
+				var bx float64
+				if sheetRTL {
+					bx = math.Max(layout.marginL, cx0-104*scale)
 				} else {
-					var bx float64
-					if sheetRTL {
-						bx = math.Max(layout.marginL, cx0-104*scale)
-					} else {
-						bx = math.Min(cx1+8*scale, layout.pageW-layout.marginR-96*scale)
-					}
-					by := math.Max(layout.marginT, rowY[lr]-6*scale)
-					noteH := math.Max(42*scale, float64(len(list))*24*scale)
-					noteRect = gfxgo.RectXYWH(bx, by, 96*scale, noteH)
+					bx = math.Min(cx1+8*scale, layout.pageW-layout.marginR-96*scale)
 				}
-				var npb gfxgo.PathBuilder
-				npb.AddRect(noteRect)
-				bgC, bdC := xlsxCommentNoteBg, xlsxCommentNoteBorder
-				if bw {
-					bgC, bdC = gfxgo.White, gfxgo.Black
-				}
-				scene.AddPath(&ScenePath{
-					Path:     npb.Build(),
-					Fill:     SolidScenePaint(bgC),
-					FillRule: gfxgo.FillNonZero,
-					Stroke:   &SceneStroke{Paint: SolidScenePaint(bdC), Width: max(0.6*scale, 0.4)},
-					Matrix:   gfxgo.Identity(),
-					Opacity:  1,
-				})
+				by := math.Max(layout.marginT, rowY[lr]-6*scale)
+				noteH := math.Max(42*scale, float64(len(list))*24*scale)
+				noteRect = gfxgo.RectXYWH(bx, by, 96*scale, noteH)
+			}
+			if needSliceClip {
+				var sClipPB gfxgo.PathBuilder
+				sClipPB.AddRect(bodyPageRect)
+				scene.PushClip(&SceneClip{Path: sClipPB.Build(), Rule: gfxgo.FillNonZero, Matrix: gfxgo.Identity()})
+			}
+			var npb gfxgo.PathBuilder
+			npb.AddRect(noteRect)
+			bgC, bdC := xlsxCommentNoteBg, xlsxCommentNoteBorder
+			if bw {
+				bgC, bdC = gfxgo.White, gfxgo.Black
+			}
+			scene.AddPath(&ScenePath{
+				Path:     npb.Build(),
+				Fill:     SolidScenePaint(bgC),
+				FillRule: gfxgo.FillNonZero,
+				Stroke:   &SceneStroke{Paint: SolidScenePaint(bdC), Width: max(0.6*scale, 0.4)},
+				Matrix:   gfxgo.Identity(),
+				Opacity:  1,
+			})
+			if hasLR && hasLC {
+				cx0, cx1 := colBoundsX(lc, lc)
 				var lpb gfxgo.PathBuilder
 				if sheetRTL {
 					lpb.MoveTo(gfxgo.Pt(cx0, rowY[lr]))
@@ -17404,78 +19730,81 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 					lpb.LineTo(gfxgo.Pt(noteRect.Min.X, noteRect.Min.Y+4*scale))
 				}
 				scene.AddPath(&ScenePath{Path: lpb.Build(), Stroke: &SceneStroke{Paint: SolidScenePaint(bdC), Width: max(0.5*scale, 0.35)}, Matrix: gfxgo.Identity(), Opacity: 1})
-				cfs := math.Max(8.0*scale, 5.0)
-				noteInnerW := math.Max(noteRect.Width()-6*scale, cfs)
-				var cClipPB gfxgo.PathBuilder
-				cClipPB.AddRect(noteRect)
-				scene.PushClip(&SceneClip{Path: cClipPB.Build(), Rule: gfxgo.FillNonZero, Matrix: gfxgo.Identity()})
-				if len(list) == 1 && len(cm.RichText) > 0 {
-					scaledRuns := make([]CellRichRun, len(cm.RichText))
-					for ri, rr := range cm.RichText {
-						cp := rr
-						if cp.FontSize > 0 {
-							cp.FontSize *= scale
-						}
-						if bw && cp.Color != nil {
-							gc := xlsxToGrayscaleColor(*cp.Color, false)
-							cp.Color = &gc
-						}
-						scaledRuns[ri] = cp
+			}
+			cfs := math.Max(8.0*scale, 5.0)
+			noteInnerW := math.Max(noteRect.Width()-6*scale, cfs)
+			var cClipPB gfxgo.PathBuilder
+			cClipPB.AddRect(noteRect)
+			scene.PushClip(&SceneClip{Path: cClipPB.Build(), Rule: gfxgo.FillNonZero, Matrix: gfxgo.Identity()})
+			if len(list) == 1 && len(cm.RichText) > 0 {
+				scaledRuns := make([]CellRichRun, len(cm.RichText))
+				for ri, rr := range cm.RichText {
+					cp := rr
+					if cp.FontSize > 0 {
+						cp.FontSize *= scale
 					}
-					rlines := xlsxLayoutRichRuns(fonts, scaledRuns, nil, defLatin, defEA, defCS, cfs, gfxgo.Black, noteInnerW, true)
-					curY := noteRect.Min.Y + 3*scale
-					for _, rl := range rlines {
-						if curY > noteRect.Max.Y {
-							break
-						}
-						tx := noteRect.Min.X + 3*scale
-						for _, seg := range rl.segs {
-							dy := rl.ascent - seg.ascent
-							for _, stx := range xlsxBuildScriptTexts(fonts, tx, curY+dy, seg.fontSize, seg.latinFamily, seg.eaFamily, seg.csFamily, seg.bold, seg.italic, seg.color, seg.text) {
-								stx.Underline = seg.underline
-								stx.UnderlineStyle = seg.underlineStyle
-								stx.Strikeout = seg.strikeout
-								scene.AddText(stx)
-							}
-							tx += seg.width
-						}
-						curY += rl.height
+					if bw && cp.Color != nil {
+						gc := xlsxToGrayscaleColor(*cp.Color, false)
+						cp.Color = &gc
 					}
-				} else {
-					var combined strings.Builder
-					if len(list) == 1 {
-						combined.WriteString(cm.Text)
-					} else {
-						for li, item := range list {
-							if li > 0 {
-								combined.WriteByte('\n')
-							}
-							if item.Author != "" {
-								combined.WriteString(item.Author)
-								combined.WriteString(": ")
-							}
-							combined.WriteString(item.Text)
-						}
+					scaledRuns[ri] = cp
+				}
+				rlines := xlsxLayoutRichRuns(fonts, scaledRuns, nil, defLatin, defEA, defCS, cfs, gfxgo.Black, noteInnerW, true)
+				curY := noteRect.Min.Y + 3*scale
+				for _, rl := range rlines {
+					if curY > noteRect.Max.Y {
+						break
 					}
-					clines := xlsxWrapScriptText(fonts, defLatin, defEA, defCS, false, false, cfs, combined.String(), noteInnerW, true)
-					for cli, cln := range clines {
-						if cln == "" {
-							continue
-						}
-						lineY := noteRect.Min.Y + 3*scale + float64(cli)*cfs*1.2
-						if lineY > noteRect.Max.Y {
-							break
-						}
-						for _, stx := range xlsxBuildScriptTexts(fonts, noteRect.Min.X+3*scale, lineY, cfs, defLatin, defEA, defCS, false, false, gfxgo.Black, cln) {
+					tx := noteRect.Min.X + 3*scale
+					for _, seg := range rl.segs {
+						dy := rl.ascent - seg.ascent
+						for _, stx := range xlsxBuildScriptTexts(fonts, tx, curY+dy, seg.fontSize, seg.latinFamily, seg.eaFamily, seg.csFamily, seg.bold, seg.italic, seg.color, seg.text) {
+							stx.Underline = seg.underline
+							stx.UnderlineStyle = seg.underlineStyle
+							stx.Strikeout = seg.strikeout
 							scene.AddText(stx)
 						}
+						tx += seg.width
+					}
+					curY += rl.height
+				}
+			} else {
+				var combined strings.Builder
+				if len(list) == 1 {
+					combined.WriteString(cm.Text)
+				} else {
+					for li, item := range list {
+						if li > 0 {
+							combined.WriteByte('\n')
+						}
+						if item.Author != "" {
+							combined.WriteString(item.Author)
+							combined.WriteString(": ")
+						}
+						combined.WriteString(item.Text)
 					}
 				}
+				clines := xlsxWrapScriptText(fonts, defLatin, defEA, defCS, false, false, cfs, combined.String(), noteInnerW, true)
+				for cli, cln := range clines {
+					if cln == "" {
+						continue
+					}
+					lineY := noteRect.Min.Y + 3*scale + float64(cli)*cfs*1.2
+					if lineY > noteRect.Max.Y {
+						break
+					}
+					for _, stx := range xlsxBuildScriptTexts(fonts, noteRect.Min.X+3*scale, lineY, cfs, defLatin, defEA, defCS, false, false, gfxgo.Black, cln) {
+						scene.AddText(stx)
+					}
+				}
+			}
+			scene.PopClip()
+			if needSliceClip {
 				scene.PopClip()
 			}
 		}
 	}
-	if !draft && (len(s.drawings) > 0 || len(s.Images) > 0 || len(s.Shapes) > 0 || len(s.Charts) > 0 || len(s.vmlShapes) > 0 || len(s.Slicers) > 0 || len(s.FormControls) > 0) {
+	if !draft && (len(s.drawings) > 0 || len(s.Images) > 0 || len(s.Shapes) > 0 || len(s.Charts) > 0 || len(s.vmlShapes) > 0 || len(s.Slicers) > 0 || len(s.Timelines) > 0 || len(s.FormControls) > 0) {
 		chartLookup := xlsxMakeChartFormulaLookup(allSheets, definedNames, date1904)
 		areaOriginX := 0.0
 		for cc := 0; cc < am.minCol; cc++ {
@@ -17584,7 +19913,8 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 				var clipPB gfxgo.PathBuilder
 				clipPB.AddRect(fullGridRect)
 				scene.PushClip(&SceneClip{Path: clipPB.Build(), Rule: gfxgo.FillNonZero, Matrix: gfxgo.Identity()})
-				scene.Elements = append(scene.Elements, xlsxRenderDrawingObject(dr, repDst, gfxgo.Identity(), pkg, ts, fonts, scale, chartLookup)...)
+				elems := xlsxRenderDrawingObject(dr, repDst, gfxgo.Identity(), pkg, ts, fonts, scale, chartLookup)
+				scene.Elements = append(scene.Elements, xlsxApplyBWToSceneElements(elems, bw)...)
 				scene.PopClip()
 				continue
 			}
@@ -17596,7 +19926,8 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 			var clipPB gfxgo.PathBuilder
 			clipPB.AddRect(bodyPageRect)
 			scene.PushClip(&SceneClip{Path: clipPB.Build(), Rule: gfxgo.FillNonZero, Matrix: gfxgo.Identity()})
-			scene.Elements = append(scene.Elements, xlsxRenderDrawingObject(dr, dst, gfxgo.Identity(), pkg, ts, fonts, scale, chartLookup)...)
+			elems := xlsxRenderDrawingObject(dr, dst, gfxgo.Identity(), pkg, ts, fonts, scale, chartLookup)
+			scene.Elements = append(scene.Elements, xlsxApplyBWToSceneElements(elems, bw)...)
 			scene.PopClip()
 		}
 		renderSheetImg := func(img SheetImage, dst, clipBounds gfxgo.Rect, needClip bool) {
@@ -17615,7 +19946,15 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 					geomClip = true
 				}
 			}
-			scene.AddImage(&SceneImage{Data: img.Data, Format: img.Format, Bounds: localRect, Crop: img.Crop, Matrix: mat, Opacity: 1})
+			scene.AddImage(&SceneImage{
+				Data:         img.Data,
+				Format:       img.Format,
+				Bounds:       localRect,
+				Crop:         img.Crop,
+				Matrix:       mat,
+				Opacity:      1,
+				ImageEffects: xlsxMakeImageEffects(bw, false, 0, false, 0, false),
+			})
 			if geomClip {
 				scene.PopClip()
 			}
@@ -17808,19 +20147,26 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 			var clipPB gfxgo.PathBuilder
 			clipPB.AddRect(clipBounds)
 			scene.PushClip(&SceneClip{Path: clipPB.Build(), Rule: gfxgo.FillNonZero, Matrix: gfxgo.Identity()})
-			scene.Elements = append(scene.Elements, renderChartXMLWithStylesToSceneElements(xmlBytes, stXML, csXML, theme, nil, fonts, dst, chartLookup)...)
+			chartElems := renderChartXMLWithStylesToSceneElements(xmlBytes, stXML, csXML, theme, nil, fonts, dst, chartLookup)
+			scene.Elements = append(scene.Elements, xlsxApplyBWToSceneElements(chartElems, bw)...)
 			scene.PopClip()
 		}
-		if len(s.Slicers) > 0 {
-			xlsxRenderSlicers(scene, s.Slicers, theme, resolveObjRect, pageOrigRect, mapBodyRect, fonts, defLatin, defEA, defCS, scale, bw)
+		if len(s.Slicers) > 0 || len(s.Timelines) > 0 || len(s.FormControls) > 0 {
+			var ctlClipPB gfxgo.PathBuilder
+			ctlClipPB.AddRect(bodyPageRect)
+			scene.PushClip(&SceneClip{Path: ctlClipPB.Build(), Rule: gfxgo.FillNonZero, Matrix: gfxgo.Identity()})
+			if len(s.Slicers) > 0 {
+				xlsxRenderSlicers(scene, s.Slicers, theme, resolveObjRect, pageOrigRect, mapBodyRect, fonts, defLatin, defEA, defCS, scale, bw)
+			}
+			if len(s.Timelines) > 0 {
+				xlsxRenderTimelines(scene, s.Timelines, theme, resolveObjRect, pageOrigRect, mapBodyRect, fonts, defLatin, defEA, defCS, scale, bw)
+			}
+			if len(s.FormControls) > 0 {
+				xlsxRenderFormControls(scene, s.FormControls, resolveObjRect, pageOrigRect, mapBodyRect, fonts, defLatin, defEA, defCS, scale, bw)
+			}
+			scene.PopClip()
 		}
-		if len(s.Timelines) > 0 {
-			xlsxRenderTimelines(scene, s.Timelines, theme, resolveObjRect, pageOrigRect, mapBodyRect, fonts, defLatin, defEA, defCS, scale, bw)
-		}
-		if len(s.FormControls) > 0 {
-			xlsxRenderFormControls(scene, s.FormControls, resolveObjRect, pageOrigRect, mapBodyRect, fonts, defLatin, defEA, defCS, scale, bw)
-		}
-		if len(s.vmlShapes) > 0 && sliceIdx == 0 && pkg != nil {
+		if len(s.vmlShapes) > 0 && pkg != nil {
 			vctx := vmlRenderContext{
 				fonts: fonts,
 				pageW: layout.pageW,
@@ -17840,8 +20186,161 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 					return target, raw, baseimg.Detect(raw)
 				},
 			}
-			vElems, _ := renderVMLShapesToScene(s.vmlShapes, vctx)
-			scene.Elements = append(scene.Elements, vElems...)
+			mapBodyPt := func(x, y float64) (float64, float64) {
+				py := gridY0 + bodyRowOffY + (y-areaOriginY-origY0)*scale
+				if !sheetRTL {
+					px := gridX0 + bodyColOffX + (x-areaOriginX-origX0)*scale
+					return px, py
+				}
+				px := colX[sl.repColCount] - (x-areaOriginX-origX0)*scale
+				return px, py
+			}
+			fmtVMLPt := func(x, y float64) string {
+				return fmt.Sprintf("%.2fpt,%.2fpt", x, y)
+			}
+			var sliceVML []vmlShape
+			for _, vs := range s.vmlShapes {
+				isLineKind := vs.Kind == vmlKindLine || vs.Kind == vmlKindCurve || vs.Kind == vmlKindPolyline
+				var rOrig gfxgo.Rect
+				hasGeomBounds := false
+				if isLineKind {
+					var pts []gfxgo.Point
+					mOffX, mOffY := 0.0, 0.0
+					if vs.Kind == vmlKindLine {
+						if vs.Style.HasMarginLeft {
+							mOffX = vs.Style.MarginLeft
+						}
+						if vs.Style.HasMarginTop {
+							mOffY = vs.Style.MarginTop
+						}
+					}
+					if x, y, ok := parseVMLPair(vs.From); ok {
+						pts = append(pts, gfxgo.Pt(x+mOffX, y+mOffY))
+					}
+					if x, y, ok := parseVMLPair(vs.To); ok {
+						pts = append(pts, gfxgo.Pt(x+mOffX, y+mOffY))
+					}
+					if x, y, ok := parseVMLPair(vs.Control1); ok {
+						pts = append(pts, gfxgo.Pt(x, y))
+					}
+					if x, y, ok := parseVMLPair(vs.Control2); ok {
+						pts = append(pts, gfxgo.Pt(x, y))
+					}
+					if pl := parseVMLPointsList(vs.Points); len(pl) > 0 {
+						pts = append(pts, pl...)
+					}
+					if len(pts) > 0 {
+						r := gfxgo.Rect{Min: pts[0], Max: pts[0]}
+						for _, pt := range pts[1:] {
+							r = r.UnionPoint(pt)
+						}
+						rOrig = gfxgo.Rect{
+							Min: gfxgo.Pt(r.Min.X-areaOriginX, r.Min.Y-areaOriginY),
+							Max: gfxgo.Pt(r.Max.X-areaOriginX, r.Max.Y-areaOriginY),
+						}
+						hasGeomBounds = true
+					}
+				}
+				if !hasGeomBounds {
+					vx := 0.0
+					if vs.Style.HasLeft {
+						vx = vs.Style.Left
+					} else if vs.Style.HasMarginLeft {
+						vx = vs.Style.MarginLeft
+					}
+					vy := 0.0
+					if vs.Style.HasTop {
+						vy = vs.Style.Top
+					} else if vs.Style.HasMarginTop {
+						vy = vs.Style.MarginTop
+					}
+					vw := vs.Style.Width
+					if vw <= 0 {
+						vw = 72
+					}
+					vh := vs.Style.Height
+					if vh <= 0 {
+						vh = 36
+					}
+					rOrig = gfxgo.RectXYWH(vx-areaOriginX, vy-areaOriginY, vw, vh)
+				}
+				if hasGeomBounds {
+					if rOrig.Max.X < pageOrigRect.Min.X || rOrig.Min.X > pageOrigRect.Max.X || rOrig.Max.Y < pageOrigRect.Min.Y || rOrig.Min.Y > pageOrigRect.Max.Y {
+						continue
+					}
+				} else if rOrig.Max.X <= pageOrigRect.Min.X || rOrig.Min.X >= pageOrigRect.Max.X || rOrig.Max.Y <= pageOrigRect.Min.Y || rOrig.Min.Y >= pageOrigRect.Max.Y {
+					continue
+				}
+				dst := mapBodyRect(rOrig)
+				cp := vs
+				mOffX, mOffY := 0.0, 0.0
+				if vs.Kind == vmlKindLine {
+					if vs.Style.HasMarginLeft {
+						mOffX = vs.Style.MarginLeft
+					}
+					if vs.Style.HasMarginTop {
+						mOffY = vs.Style.MarginTop
+					}
+				}
+				if cp.From != "" {
+					if x, y, ok := parseVMLPair(cp.From); ok {
+						nx, ny := mapBodyPt(x+mOffX, y+mOffY)
+						cp.From = fmtVMLPt(nx, ny)
+					}
+				}
+				if cp.To != "" {
+					if x, y, ok := parseVMLPair(cp.To); ok {
+						nx, ny := mapBodyPt(x+mOffX, y+mOffY)
+						cp.To = fmtVMLPt(nx, ny)
+					}
+				}
+				if cp.Control1 != "" {
+					if x, y, ok := parseVMLPair(cp.Control1); ok {
+						nx, ny := mapBodyPt(x, y)
+						cp.Control1 = fmtVMLPt(nx, ny)
+					}
+				}
+				if cp.Control2 != "" {
+					if x, y, ok := parseVMLPair(cp.Control2); ok {
+						nx, ny := mapBodyPt(x, y)
+						cp.Control2 = fmtVMLPt(nx, ny)
+					}
+				}
+				if cp.Points != "" {
+					if pl := parseVMLPointsList(cp.Points); len(pl) > 0 {
+						var psb strings.Builder
+						for pi, pt := range pl {
+							if pi > 0 {
+								psb.WriteByte(',')
+							}
+							nx, ny := mapBodyPt(pt.X, pt.Y)
+							psb.WriteString(fmtVMLPt(nx, ny))
+						}
+						cp.Points = psb.String()
+					}
+				}
+				cp.Style.HasMarginLeft = false
+				cp.Style.HasMarginTop = false
+				if !hasGeomBounds || vs.Style.HasWidth || vs.Style.HasHeight {
+					cp.Style.HasLeft = true
+					cp.Style.Left = dst.Min.X
+					cp.Style.HasTop = true
+					cp.Style.Top = dst.Min.Y
+					cp.Style.HasWidth = true
+					cp.Style.Width = dst.Width()
+					cp.Style.HasHeight = true
+					cp.Style.Height = dst.Height()
+				}
+				sliceVML = append(sliceVML, cp)
+			}
+			if len(sliceVML) > 0 {
+				var vClipPB gfxgo.PathBuilder
+				vClipPB.AddRect(bodyPageRect)
+				scene.PushClip(&SceneClip{Path: vClipPB.Build(), Rule: gfxgo.FillNonZero, Matrix: gfxgo.Identity()})
+				vElems, _ := renderVMLShapesToScene(sliceVML, vctx)
+				scene.Elements = append(scene.Elements, xlsxApplyBWToSceneElements(vElems, bw)...)
+				scene.PopClip()
+			}
 		}
 	}
 	return scene
@@ -18037,6 +20536,14 @@ func xlsxCloneSparklineGroup(sg SparklineGroup) SparklineGroup {
 		}
 		v := *c
 		return &v
+	}
+	if sg.ManualMin != nil {
+		v := *sg.ManualMin
+		sg.ManualMin = &v
+	}
+	if sg.ManualMax != nil {
+		v := *sg.ManualMax
+		sg.ManualMax = &v
 	}
 	sg.SeriesColor = cloneClr(sg.SeriesColor)
 	sg.NegativeColor = cloneClr(sg.NegativeColor)
@@ -18559,7 +21066,16 @@ func xlsxCloneSortState(ss *SheetSortState) *SheetSortState {
 		return nil
 	}
 	cp := *ss
-	cp.Conditions = append([]SheetSortCondition(nil), ss.Conditions...)
+	if len(ss.Conditions) > 0 {
+		cp.Conditions = make([]SheetSortCondition, len(ss.Conditions))
+		for i, c := range ss.Conditions {
+			if c.Color != nil {
+				clr := *c.Color
+				c.Color = &clr
+			}
+			cp.Conditions[i] = c
+		}
+	}
 	return &cp
 }
 
@@ -18595,6 +21111,10 @@ func xlsxCloneAutoFilter(af *SheetAutoFilter) *SheetAutoFilter {
 			}
 			if fc.ColorFilter != nil {
 				c := *fc.ColorFilter
+				if fc.ColorFilter.Color != nil {
+					clr := *fc.ColorFilter.Color
+					c.Color = &clr
+				}
 				fcCopy.ColorFilter = &c
 			}
 			if fc.IconFilter != nil {
@@ -18651,6 +21171,13 @@ func xlsxCloneSheet(s *Sheet) *Sheet {
 		Slicers:                make([]SheetSlicer, len(s.Slicers)),
 		Timelines:              make([]SheetTimeline, len(s.Timelines)),
 		FormControls:           make([]SheetFormControl, len(s.FormControls)),
+		OLEObjects:             make([]SheetOLEObject, len(s.OLEObjects)),
+		ActiveXControls:        make([]SheetActiveXControl, len(s.ActiveXControls)),
+		ProtectedRanges:        make([]SheetProtectedRange, len(s.ProtectedRanges)),
+		Scenarios:              make([]SheetScenario, len(s.Scenarios)),
+		ScenariosCurrent:       s.ScenariosCurrent,
+		ScenariosShow:          s.ScenariosShow,
+		ScenariosSqRef:         s.ScenariosSqRef,
 		IgnoredErrors:          append([]SheetIgnoredError(nil), s.IgnoredErrors...),
 		CustomProperties:       make([]SheetCustomProperty, len(s.CustomProperties)),
 		QueryTables:            append([]SheetQueryTable(nil), s.QueryTables...),
@@ -18664,8 +21191,10 @@ func xlsxCloneSheet(s *Sheet) *Sheet {
 		drawings:               append([]xlsxDrawingObject(nil), s.drawings...),
 		vmlShapes:              append([]vmlShape(nil), s.vmlShapes...),
 		vmlPartPath:            s.vmlPartPath,
+		vmlRaw:                 bytes.Clone(s.vmlRaw),
 		srcPartPath:            s.srcPartPath,
 		date1904:               s.date1904,
+		hasExplicitOrientation: s.hasExplicitOrientation,
 		explicitRowHidden:      make(map[int]bool, len(s.explicitRowHidden)),
 		autoRowHeights:         make(map[int]bool, len(s.autoRowHeights)),
 		colWidthChars:          make(map[int]float64, len(s.colWidthChars)),
@@ -18879,6 +21408,51 @@ func xlsxCloneSheet(s *Sheet) *Sheet {
 		}
 		out.FormControls[i] = cp
 	}
+	for i, ole := range s.OLEObjects {
+		cp := ole
+		cp.Data = bytes.Clone(ole.Data)
+		cp.RawXML = bytes.Clone(ole.RawXML)
+		if len(ole.extraRels) > 0 {
+			cp.extraRels = make([]xlsxPreservedInlineRel, len(ole.extraRels))
+			for j, er := range ole.extraRels {
+				er.data = bytes.Clone(er.data)
+				cp.extraRels[j] = er
+			}
+		}
+		out.OLEObjects[i] = cp
+	}
+	for i, ax := range s.ActiveXControls {
+		cp := ax
+		cp.Data = bytes.Clone(ax.Data)
+		cp.RawXML = bytes.Clone(ax.RawXML)
+		if len(ax.extraRels) > 0 {
+			cp.extraRels = make([]xlsxPreservedInlineRel, len(ax.extraRels))
+			for j, er := range ax.extraRels {
+				er.data = bytes.Clone(er.data)
+				cp.extraRels[j] = er
+			}
+		}
+		out.ActiveXControls[i] = cp
+	}
+	if len(s.vmlRels) > 0 {
+		out.vmlRels = make([]xlsxPreservedInlineRel, len(s.vmlRels))
+		for i, vr := range s.vmlRels {
+			vr.data = bytes.Clone(vr.data)
+			out.vmlRels[i] = vr
+		}
+	}
+	for i, pr := range s.ProtectedRanges {
+		cp := pr
+		cp.Ranges = append([]CellRange(nil), pr.Ranges...)
+		cp.Password = bytes.Clone(pr.Password)
+		cp.Hash = xlsxCloneProtectionHash(pr.Hash)
+		out.ProtectedRanges[i] = cp
+	}
+	for i, scItem := range s.Scenarios {
+		cp := scItem
+		cp.InputCells = append([]SheetScenarioInputCell(nil), scItem.InputCells...)
+		out.Scenarios[i] = cp
+	}
 	for i, cpProp := range s.CustomProperties {
 		cp := cpProp
 		cp.Data = bytes.Clone(cpProp.Data)
@@ -18890,6 +21464,7 @@ func xlsxCloneSheet(s *Sheet) *Sheet {
 		for fi, f := range pt.Fields {
 			fc := f
 			fc.Items = append([]string(nil), f.Items...)
+			fc.ItemTypes = append([]string(nil), f.ItemTypes...)
 			fc.HiddenItems = append([]string(nil), f.HiddenItems...)
 			fc.Subtotals = append([]string(nil), f.Subtotals...)
 			if f.SortByDataField != nil {
@@ -18909,9 +21484,35 @@ func xlsxCloneSheet(s *Sheet) *Sheet {
 				fc.Grouping = &g
 			}
 			fc.Filters = append([]PivotFilter(nil), f.Filters...)
+			fc.itemSharedIdx = append([]int(nil), f.itemSharedIdx...)
 			cp.Fields[fi] = fc
 		}
 		cp.CalculatedFields = append([]PivotCalculatedField(nil), pt.CalculatedFields...)
+		cp.CalculatedItems = append([]PivotCalculatedItem(nil), pt.CalculatedItems...)
+		if len(pt.RowItems) > 0 {
+			cp.RowItems = make([]PivotAxisItemMeta, len(pt.RowItems))
+			for ri, item := range pt.RowItems {
+				ic := item
+				ic.ItemIDs = append([]int(nil), item.ItemIDs...)
+				cp.RowItems[ri] = ic
+			}
+		}
+		if len(pt.ColItems) > 0 {
+			cp.ColItems = make([]PivotAxisItemMeta, len(pt.ColItems))
+			for ci, item := range pt.ColItems {
+				ic := item
+				ic.ItemIDs = append([]int(nil), item.ItemIDs...)
+				cp.ColItems[ci] = ic
+			}
+		}
+		if len(pt.Formats) > 0 {
+			cp.Formats = make([]PivotFormatRule, len(pt.Formats))
+			for fi, fr := range pt.Formats {
+				fc := fr
+				fc.ItemValues = append([]int(nil), fr.ItemValues...)
+				cp.Formats[fi] = fc
+			}
+		}
 		cp.RowFields = append([]int(nil), pt.RowFields...)
 		cp.ColFields = append([]int(nil), pt.ColFields...)
 		cp.PageFields = append([]int(nil), pt.PageFields...)
@@ -18928,6 +21529,12 @@ func xlsxCloneSheet(s *Sheet) *Sheet {
 			cp.PageFilterValues = make(map[int]string, len(pt.PageFilterValues))
 			for k, v := range pt.PageFilterValues {
 				cp.PageFilterValues[k] = v
+			}
+		}
+		if len(pt.PageFilterMultiValues) > 0 {
+			cp.PageFilterMultiValues = make(map[int][]string, len(pt.PageFilterMultiValues))
+			for k, v := range pt.PageFilterMultiValues {
+				cp.PageFilterMultiValues[k] = append([]string(nil), v...)
 			}
 		}
 		out.PivotTables[i] = cp
@@ -19177,9 +21784,17 @@ func (st *CellStyle) Clone() *CellStyle {
 		c := *st.FontColor
 		cp.FontColor = &c
 	}
+	if st.FontThemeColor != nil {
+		tc := *st.FontThemeColor
+		cp.FontThemeColor = &tc
+	}
 	if st.FillColor != nil {
 		c := *st.FillColor
 		cp.FillColor = &c
+	}
+	if st.FillThemeColor != nil {
+		tc := *st.FillThemeColor
+		cp.FillThemeColor = &tc
 	}
 	if st.FillBgColor != nil {
 		c := *st.FillBgColor
@@ -19202,6 +21817,7 @@ func (st *CellStyle) Clone() *CellStyle {
 		v := *st.Hidden
 		cp.Hidden = &v
 	}
+	cp.OpenType = cloneOpenTypeFeaturesPtr(st.OpenType)
 	return &cp
 }
 
@@ -19330,6 +21946,12 @@ func (st *CellStyle) Merge(override *CellStyle) *CellStyle {
 		v := *override.Hidden
 		out.Hidden = &v
 	}
+	if override.OpenType != nil {
+		out.OpenType = cloneOpenTypeFeaturesPtr(override.OpenType)
+	}
+	if override.Lang != "" {
+		out.Lang = override.Lang
+	}
 	if override.hasExplicitFnt {
 		out.hasExplicitFnt = true
 	}
@@ -19369,8 +21991,21 @@ func (p *SheetProtection) VerifyPassword(password []byte) bool {
 // Workbook 解析并返回XLSX工作簿的完整结构化数据模型
 // 返回: *Workbook 完整工作簿模型, error 关闭、格式错误或解析错误
 func (r *Reader) Workbook() (*Workbook, error) {
+	return r.WorkbookContext(context.Background())
+}
+
+// WorkbookContext 携带Context解析并返回XLSX工作簿的完整结构化数据模型
+// 入参: ctx 取消Context
+// 返回: *Workbook 完整工作簿模型, error 取消、关闭、格式错误或解析错误
+func (r *Reader) WorkbookContext(ctx context.Context) (*Workbook, error) {
 	if r == nil || r.isClosed() {
 		return nil, os.ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	xp, ok := r.provider.(*xlsxProvider)
 	if !ok {
@@ -19380,11 +22015,11 @@ func (r *Reader) Workbook() (*Workbook, error) {
 	if err != nil {
 		return nil, err
 	}
-	return xp.buildWorkbook(props)
+	return xp.buildWorkbookContext(ctx, props)
 }
 
-// Layout 对内存中的Workbook执行完整打印分页排版并返回所有可见工作表的PageScene（支持WithFonts/WithWarning）
-// 入参: ctx 取消Context，nil采用Background, opts 字体与诊断相关阅读选项
+// Layout 对内存中的Workbook执行完整打印分页排版并返回所有可见工作表的PageScene（支持WithFonts/WithWarning/WithSheet*选项）
+// 入参: ctx 取消Context，nil采用Background, opts 字体、分页与诊断相关阅读选项
 // 返回: []*PageScene 全部可见工作表分页场景切片, error 参数、取消、序列化或排版错误
 func (wb *Workbook) Layout(ctx context.Context, opts ...ReaderOption) ([]*PageScene, error) {
 	if wb == nil {
@@ -19412,6 +22047,9 @@ func (wb *Workbook) Layout(ctx context.Context, opts ...ReaderOption) ([]*PageSc
 	}
 	xp := prov.(*xlsxProvider)
 	defer xp.close()
+	if wb.dirtyData || (wb.CalcProps != nil && wb.CalcProps.FullCalcOnLoad) {
+		xp.forceRecalc = true
+	}
 	fonts := xp.defaultFonts
 	if fonts == nil {
 		fonts = newFontCatalogWithOptions(cfg.fontOpts, cfg.warning)
@@ -19840,6 +22478,10 @@ func (p *xlsxProvider) parseWorkbookXML(data []byte) error {
 				Hash:                xlsxParseProtectionHashAttrs(sc, "algorithmName", "hashValue", "saltValue", "spinCount", "reservationPassword"),
 			}
 			p.fileSharing = fs
+		case "customWorkbookViews":
+			if sc.kind == xmlStart {
+				p.customViews = append(p.customViews, xlsxScanCustomWorkbookViews(sc)...)
+			}
 		case "sheet":
 			name := decodeXString(sc.attrValue("name"))
 			state := sc.attrValue("state")
@@ -19972,6 +22614,17 @@ func (p *xlsxProvider) loadConnections() {
 	}
 	if data, err := p.pkg.readPart(connPath); err == nil && len(data) > 0 {
 		p.connections = xlsxParseConnectionsXML(data)
+	}
+}
+
+// loadCalcChain 解析工作簿级xl/calcChain.xml公式计算链元数据
+func (p *xlsxProvider) loadCalcChain() {
+	ccPath := "xl/calcChain.xml"
+	if r, ok := p.pkg.firstRelByType(p.wbPath, xlsxRelCalcChain); ok {
+		ccPath = p.pkg.resolveTarget(p.wbPath, r.Target)
+	}
+	if data, err := p.pkg.readPart(ccPath); err == nil && len(data) > 0 {
+		p.calcChain = xlsxParseCalcChainXML(data)
 	}
 }
 
@@ -20119,6 +22772,9 @@ func (p *xlsxProvider) loadChartSheet(sm *xlsxSheetMeta, data []byte) *Sheet {
 				}
 				if ori := sc.attrValue("orientation"); ori != "" {
 					sh.PageSetup.Landscape = strings.EqualFold(ori, "landscape")
+					if !strings.EqualFold(ori, "default") {
+						sh.hasExplicitOrientation = true
+					}
 				}
 				if s, ok := sc.attrString("blackAndWhite"); ok {
 					sh.PageSetup.BlackAndWhite = parseXMLBoolAttr(s)
@@ -20542,7 +23198,7 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 							}
 						}
 					}
-					var rawVal, formula, fType, fRef, inlineStr string
+					var rawVal, formula, fType, fRef, inlineStr, inlinePhonetic string
 					var inlineRuns []CellRichRun
 					fSI := -1
 					hasFormulaTag := false
@@ -20576,12 +23232,23 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 									}
 								case "is":
 									if cDepth == 1 && sc.kind == xmlStart {
-										inlineStr, inlineRuns = xlsxScanRichStringBlock(sc, p.theme, pal)
+										inlineStr, inlineRuns, inlinePhonetic = xlsxScanRichStringBlock(sc, p.theme, pal)
 										continue
 									}
 								case "rPh":
 									if sc.kind == xmlStart {
-										sc.skipElement()
+										rphDepth := 1
+										for rphDepth > 0 && sc.next() {
+											if sc.kind == xmlStart {
+												if sc.isLocal("t") {
+													inlinePhonetic += decodeXString(sc.readElementText())
+													continue
+												}
+												rphDepth++
+											} else if sc.kind == xmlEnd {
+												rphDepth--
+											}
+										}
 									}
 									continue
 								case "t":
@@ -20662,6 +23329,7 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 							item := ss[si]
 							cell.Raw = item.text
 							cell.Text = item.text
+							cell.Phonetic = item.phonetic
 							if len(item.runs) > 0 {
 								cell.RichText = xlsxCloneRichRuns(item.runs)
 							} else if numFmtCode != "" {
@@ -20676,6 +23344,7 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 						cell.Type = CellString
 						cell.Raw = inlineStr
 						cell.Text = inlineStr
+						cell.Phonetic = inlinePhonetic
 						if len(inlineRuns) > 0 {
 							cell.RichText = inlineRuns
 						} else if numFmtCode != "" {
@@ -20809,6 +23478,26 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 					if cp.Name != "" {
 						sh.CustomProperties = append(sh.CustomProperties, cp)
 					}
+				case "protectedRanges":
+					if sc.kind == xmlStart {
+						sh.ProtectedRanges = append(sh.ProtectedRanges, xlsxScanProtectedRanges(sc)...)
+					}
+				case "scenarios":
+					scList, curIdx, showIdx, sqref := xlsxScanScenarios(sc)
+					if len(scList) > 0 {
+						sh.Scenarios = append(sh.Scenarios, scList...)
+						sh.ScenariosCurrent = curIdx
+						sh.ScenariosShow = showIdx
+						sh.ScenariosSqRef = sqref
+					}
+				case "oleObjects":
+					if sc.kind == xmlStart {
+						sh.OLEObjects = append(sh.OLEObjects, xlsxScanOLEObjects(sc, p.pkg, sm.partPath)...)
+					}
+				case "controls":
+					if sc.kind == xmlStart {
+						sh.ActiveXControls = append(sh.ActiveXControls, xlsxScanControls(sc, p.pkg, sm.partPath, ctrlRIDs)...)
+					}
 				case "control":
 					if sid, ok := parseIntBytes(attrOrEmpty(sc, "shapeId")); ok && sid > 0 {
 						if rid := xlsxAttrRelID(sc, "id"); rid != "" {
@@ -20933,6 +23622,9 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 					}
 					if ori := sc.attrValue("orientation"); ori != "" {
 						sh.PageSetup.Landscape = strings.EqualFold(ori, "landscape")
+						if !strings.EqualFold(ori, "default") {
+							sh.hasExplicitOrientation = true
+						}
 					}
 					if v, ok := parseIntBytes(attrOrEmpty(sc, "scale")); ok && v > 0 {
 						sh.PageSetup.Scale = int(v)
@@ -21252,6 +23944,18 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 						sh.FormControls = append(sh.FormControls, ctrls...)
 					}
 					if filteredVML := xlsxFilterVMLNonNoteShapes(raw); len(filteredVML) > 0 {
+						if len(sh.vmlRaw) == 0 {
+							sh.vmlRaw = bytes.Clone(filteredVML)
+							if vRels, vrErr := p.pkg.partRelsList(target); vrErr == nil && len(vRels) > 0 {
+								vRelMap := make(map[string]opcRel, len(vRels))
+								for _, vr := range vRels {
+									if !isOPCSignatureRel(p.pkg, target, vr) {
+										vRelMap[vr.ID] = vr
+									}
+								}
+								sh.vmlRels = xlsxExtractExtraRelsFromRawXML(filteredVML, "", p.pkg, target, vRelMap)
+							}
+						}
 						if node := parseVMLDocument(filteredVML); node != nil && len(node.Shapes) > 0 {
 							sh.vmlShapes = append(sh.vmlShapes, node.Shapes...)
 							sh.vmlPartPath = target
@@ -21347,27 +24051,74 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 	return sm.sheet, nil
 }
 
-// ensureFormulasEvaluated 加载全部工作表并对缺失缓存值的公式单元格执行一次性求值回填
-// 返回: []*Sheet 已加载的全部工作表指针切片
-func (p *xlsxProvider) ensureFormulasEvaluated() []*Sheet {
+// sheetAllowed 判断指定工作表名称是否满足ReaderOption配置的sheetFilter过滤条件
+// 入参: name 工作表名称
+// 返回: bool 是否纳入解析、渲染与提取
+func (p *xlsxProvider) sheetAllowed(name string) bool {
+	if len(p.sheetFilter) == 0 {
+		return true
+	}
+	for _, want := range p.sheetFilter {
+		if strings.EqualFold(strings.TrimSpace(want), name) {
+			return true
+		}
+	}
+	return false
+}
+
+// layoutOptions 返回当前提供者生效的全局Excel分页渲染覆盖选项
+// 返回: xlsxLayoutOptions 全局分页渲染覆盖选项
+func (p *xlsxProvider) layoutOptions() xlsxLayoutOptions {
+	return xlsxLayoutOptions{
+		fitToWidth:    p.excelFitToWidth,
+		autoLandscape: p.excelAutoLandscape,
+		showGridLines: p.excelShowGridLines,
+	}
+}
+
+// ensureFormulasEvaluated 加载全部工作表并对缺失缓存值或需要全量重算的公式单元格执行求值回填
+// 入参: ctx 取消Context，nil采用Background
+// 返回: []*Sheet 已加载的全部工作表指针切片, error 取消错误
+func (p *xlsxProvider) ensureFormulasEvaluated(ctx context.Context) ([]*Sheet, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	all := make([]*Sheet, len(p.sheets))
 	for i := range p.sheets {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		sh, err := p.loadSheet(i)
 		if err == nil {
 			all[i] = sh
 		}
 	}
-	p.evalOnce.Do(func() {
-		_ = xlsxEvalWorkbookContextWithCalc(context.Background(), all, p.definedNames, p.externalLinks, p.date1904, p.calcProps, false)
-	})
-	return all
+	p.evalMu.Lock()
+	defer p.evalMu.Unlock()
+	if !p.evalDone {
+		forceAll := p.forceRecalc || (p.calcProps != nil && p.calcProps.FullCalcOnLoad)
+		var pal *[64][3]uint8
+		if st := p.loadStyles(); st != nil {
+			pal = &st.palette
+		}
+		if err := xlsxEvalWorkbookContextWithCalcPal(ctx, all, p.definedNames, p.externalLinks, p.date1904, p.calcProps, forceAll, pal); err != nil {
+			return nil, err
+		}
+		p.evalDone = true
+	}
+	return all, nil
 }
 
-// buildWorkbook 组装包含所有工作表深拷贝、定义名称、外部链接、作者档案与源包引用的导出Workbook结构
-// 入参: props 文档核心与扩展属性
-// 返回: *Workbook 导出工作簿实例, error 加载工作表错误
-func (p *xlsxProvider) buildWorkbook(props DocProperties) (*Workbook, error) {
-	p.ensureFormulasEvaluated()
+// buildWorkbookContext 携带Context组装包含匹配工作表深拷贝、定义名称、外部链接、自定义视图、计算链、作者档案与源包引用的导出Workbook结构
+// 入参: ctx 取消Context, props 文档核心与扩展属性
+// 返回: *Workbook 导出工作簿实例, error 取消或加载工作表错误
+func (p *xlsxProvider) buildWorkbookContext(ctx context.Context, props DocProperties) (*Workbook, error) {
+	if _, err := p.ensureFormulasEvaluated(ctx); err != nil {
+		return nil, err
+	}
 	wb := &Workbook{
 		Properties:   props,
 		Theme:        publicThemeFromData(p.theme),
@@ -21375,10 +24126,44 @@ func (p *xlsxProvider) buildWorkbook(props DocProperties) (*Workbook, error) {
 		Sheets:       make([]*Sheet, 0, len(p.sheets)),
 		DefinedNames: append([]DefinedName(nil), p.definedNames...),
 		Connections:  append([]WorkbookConnection(nil), p.connections...),
+		CustomViews:  make([]WorkbookCustomView, len(p.customViews)),
+		CalcChain:    append([]WorkbookCalcChainEntry(nil), p.calcChain...),
 		Persons:      append([]WorkbookCommentPerson(nil), p.personList...),
 		ActiveSheet:  p.activeSheet,
 		Date1904:     p.date1904,
 		srcPkg:       p.pkg,
+	}
+	for i, cv := range p.customViews {
+		cp := cv
+		if cv.IncludePrintSettings != nil {
+			v := *cv.IncludePrintSettings
+			cp.IncludePrintSettings = &v
+		}
+		if cv.IncludeHiddenRowCol != nil {
+			v := *cv.IncludeHiddenRowCol
+			cp.IncludeHiddenRowCol = &v
+		}
+		if cv.ShowHorizontalScroll != nil {
+			v := *cv.ShowHorizontalScroll
+			cp.ShowHorizontalScroll = &v
+		}
+		if cv.ShowVerticalScroll != nil {
+			v := *cv.ShowVerticalScroll
+			cp.ShowVerticalScroll = &v
+		}
+		if cv.ShowSheetTabs != nil {
+			v := *cv.ShowSheetTabs
+			cp.ShowSheetTabs = &v
+		}
+		if cv.ShowFormulaBar != nil {
+			v := *cv.ShowFormulaBar
+			cp.ShowFormulaBar = &v
+		}
+		if cv.ShowStatusbar != nil {
+			v := *cv.ShowStatusbar
+			cp.ShowStatusbar = &v
+		}
+		wb.CustomViews[i] = cp
 	}
 	if p.calcProps != nil {
 		cp := *p.calcProps
@@ -21421,6 +24206,12 @@ func (p *xlsxProvider) buildWorkbook(props DocProperties) (*Workbook, error) {
 					Hidden:       ns.hidden,
 					Style:        st.materializeStyleXf(ns.xfID, p.theme),
 				})
+			}
+		}
+		if len(st.dxfs) > 0 {
+			wb.srcDxfs = make([]ConditionalFormatStyle, len(st.dxfs))
+			for i := range st.dxfs {
+				wb.srcDxfs[i] = *xlsxCloneConditionalFormatStyle(&st.dxfs[i])
 			}
 		}
 		if len(st.tableStyles) > 0 {
@@ -21481,14 +24272,68 @@ func (p *xlsxProvider) buildWorkbook(props DocProperties) (*Workbook, error) {
 		fs.Hash = xlsxCloneProtectionHash(p.fileSharing.Hash)
 		wb.FileSharing = &fs
 	}
-	for i := range p.sheets {
+	origToNew := make(map[int]int, len(p.sheets))
+	for i, sm := range p.sheets {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if !p.sheetAllowed(sm.name) {
+			continue
+		}
 		sh, err := p.loadSheet(i)
 		if err != nil {
 			return nil, err
 		}
 		cloned := xlsxCloneSheet(sh)
 		cloned.wb = wb
+		origToNew[i] = len(wb.Sheets)
 		wb.Sheets = append(wb.Sheets, cloned)
+	}
+	if len(p.sheetFilter) > 0 {
+		if mapped, ok := origToNew[p.activeSheet]; ok {
+			wb.ActiveSheet = mapped
+		} else {
+			wb.ActiveSheet = 0
+		}
+		if wb.View != nil {
+			if mapped, ok := origToNew[wb.View.ActiveTab]; ok {
+				wb.View.ActiveTab = mapped
+			} else {
+				wb.View.ActiveTab = wb.ActiveSheet
+			}
+			if wb.View.FirstSheet > 0 {
+				if mapped, ok := origToNew[wb.View.FirstSheet]; ok {
+					wb.View.FirstSheet = mapped
+				} else {
+					newFirst := 0
+					for origIdx := wb.View.FirstSheet; origIdx < len(p.sheets); origIdx++ {
+						if mapped, ok := origToNew[origIdx]; ok {
+							newFirst = mapped
+							break
+						}
+					}
+					wb.View.FirstSheet = newFirst
+				}
+			}
+		}
+		if len(wb.DefinedNames) > 0 {
+			filteredNames := make([]DefinedName, 0, len(wb.DefinedNames))
+			for _, dn := range wb.DefinedNames {
+				if dn.HasLocalID {
+					mapped, ok := origToNew[dn.LocalSheetID]
+					if !ok {
+						continue
+					}
+					dn.LocalSheetID = mapped
+				}
+				filteredNames = append(filteredNames, dn)
+			}
+			wb.DefinedNames = filteredNames
+		}
+	} else if wb.ActiveSheet >= len(wb.Sheets) {
+		wb.ActiveSheet = 0
 	}
 	return wb, nil
 }
@@ -21518,7 +24363,10 @@ func (p *xlsxProvider) ensureLayout(ctx context.Context, fonts *fontCatalog) err
 			useFonts = newFontCatalogWithOptions(FontOptions{DisableSystem: true}, nil)
 		}
 	}
-	allSheets := p.ensureFormulasEvaluated()
+	allSheets, err := p.ensureFormulasEvaluated(ctx)
+	if err != nil {
+		return err
+	}
 	st := p.loadStyles()
 	var pal *[64][3]uint8
 	if st != nil {
@@ -21526,13 +24374,17 @@ func (p *xlsxProvider) ensureLayout(ctx context.Context, fonts *fontCatalog) err
 	}
 	var visibleIndices []int
 	for i, sm := range p.sheets {
+		if !p.sheetAllowed(sm.name) {
+			continue
+		}
 		if !sm.hidden {
 			visibleIndices = append(visibleIndices, i)
 		}
 	}
-	if len(visibleIndices) == 0 && len(p.sheets) > 0 {
+	if len(visibleIndices) == 0 && len(p.sheets) > 0 && len(p.sheetFilter) == 0 {
 		visibleIndices = append(visibleIndices, 0)
 	}
+	layOpts := p.layoutOptions()
 	newLayouts := make(map[int]*xlsxSheetLayout, len(visibleIndices))
 	newSheetStart := make(map[int]int, len(visibleIndices))
 	var newPageRefs []xlsxPageRef
@@ -21546,7 +24398,7 @@ func (p *xlsxProvider) ensureLayout(ctx context.Context, fonts *fontCatalog) err
 		if err != nil {
 			return err
 		}
-		layout := xlsxComputeSheetLayout(sh, useFonts, p.theme, si, allSheets, p.definedNames, p.externalLinks, p.date1904, pal)
+		layout := xlsxComputeSheetLayout(sh, useFonts, p.theme, si, allSheets, p.definedNames, p.externalLinks, p.date1904, pal, layOpts)
 		newLayouts[si] = layout
 		newSheetStart[si] = len(newPageRefs)
 		for pi := range layout.slices {
@@ -21605,12 +24457,19 @@ func (p *xlsxProvider) pageScene(ctx context.Context, index int, fonts *fontCata
 	}
 	ref := p.pageRefs[index]
 	lay := p.layouts[ref.sheetIdx]
+	layoutsCopy := make(map[int]*xlsxSheetLayout, len(p.layouts))
+	for k, v := range p.layouts {
+		layoutsCopy[k] = v
+	}
 	sheetStartCopy := make(map[int]int, len(p.sheetStart))
 	for k, v := range p.sheetStart {
 		sheetStartCopy[k] = v
 	}
 	p.layoutMu.RUnlock()
-	allSheets := p.ensureFormulasEvaluated()
+	allSheets, err := p.ensureFormulasEvaluated(ctx)
+	if err != nil {
+		return nil, err
+	}
 	sh, err := p.loadSheet(ref.sheetIdx)
 	if err != nil {
 		return nil, err
@@ -21623,28 +24482,246 @@ func (p *xlsxProvider) pageScene(ctx context.Context, index int, fonts *fontCata
 		}
 	}
 	docTitle := p.pkg.properties().Title
-	return xlsxBuildPageScene(index, ref.sheetIdx, ref.sliceIdx, sh, lay, fonts, p.themeStyle, p.pkg, p.loadStyles(), allSheets, p.definedNames, p.externalLinks, p.date1904, sheetStartCopy, docTitle), nil
+	return xlsxBuildPageScene(index, ref.sheetIdx, ref.sliceIdx, sh, lay, layoutsCopy, fonts, p.themeStyle, p.pkg, p.loadStyles(), allSheets, p.definedNames, p.externalLinks, p.date1904, sheetStartCopy, docTitle, p.layoutOptions()), nil
+}
+
+// extractTables 提取工作簿全部结构化表格（优先输出工作表超级表，无超级表时输出非空有效数据矩形）
+// 入参: ctx 取消Context，nil采用Background
+// 返回: []ExtractedTable 提取的结构化表格列表, error 取消或加载错误
+func (p *xlsxProvider) extractTables(ctx context.Context) ([]ExtractedTable, error) {
+	if _, err := p.ensureFormulasEvaluated(ctx); err != nil {
+		return nil, err
+	}
+	hasCellData := func(cell Cell) bool {
+		return !(cell.Type == CellEmpty && cell.Text == "" && cell.Raw == "" && len(cell.RichText) == 0)
+	}
+	var out []ExtractedTable
+	for si, sm := range p.sheets {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if !p.sheetAllowed(sm.name) {
+			continue
+		}
+		sh, err := p.loadSheet(si)
+		if err != nil {
+			return nil, err
+		}
+		if sh == nil || sh.IsChartSheet {
+			continue
+		}
+		if len(sh.Tables) > 0 {
+			for _, tbl := range sh.Tables {
+				if ctx != nil {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				r0, c0, r1, c1 := tbl.Ref.StartRow, tbl.Ref.StartCol, tbl.Ref.EndRow, tbl.Ref.EndCol
+				if r1 < r0 || c1 < c0 {
+					continue
+				}
+				loc := tbl.Name
+				if loc == "" {
+					loc = tbl.DisplayName
+				}
+				if loc == "" {
+					loc = xlsxFormatRangeRef(tbl.Ref)
+				}
+				et := ExtractedTable{
+					Location:    loc,
+					SheetOrPage: sh.Name,
+				}
+				dataStart := r0
+				if tbl.HeaderRowCount > 0 {
+					dataStart = r0 + tbl.HeaderRowCount
+				}
+				var dataRows []int
+				usedColSet := make(map[int]bool)
+				maxDataCol := c0
+				for r, cols := range sh.Rows {
+					if r < r0 || r > r1 {
+						continue
+					}
+					rowNonEmpty := false
+					for c, cell := range cols {
+						if c < c0 || c > c1 || !hasCellData(cell) {
+							continue
+						}
+						rowNonEmpty = true
+						usedColSet[c] = true
+						if c > maxDataCol {
+							maxDataCol = c
+						}
+					}
+					if rowNonEmpty && r >= dataStart {
+						dataRows = append(dataRows, r)
+					}
+				}
+				sort.Ints(dataRows)
+				var colList []int
+				if c1-c0+1 <= 256 {
+					colList = make([]int, c1-c0+1)
+					for i := range colList {
+						colList[i] = c0 + i
+					}
+				} else if len(usedColSet) > 0 {
+					if maxDataCol-c0+1 <= 256 {
+						colList = make([]int, maxDataCol-c0+1)
+						for i := range colList {
+							colList[i] = c0 + i
+						}
+					} else {
+						colList = make([]int, 0, len(usedColSet))
+						for c := range usedColSet {
+							colList = append(colList, c)
+						}
+						sort.Ints(colList)
+					}
+				} else {
+					colCnt := min(256, max(1, min(c1-c0+1, max(len(tbl.Columns), len(tbl.ColumnDefs)))))
+					colList = make([]int, colCnt)
+					for i := range colList {
+						colList[i] = c0 + i
+					}
+				}
+				if tbl.HeaderRowCount > 0 {
+					hdrs := make([]string, len(colList))
+					for i, c := range colList {
+						txt := sh.Cell(r0, c).Text
+						if txt == "" && c-c0 < len(tbl.Columns) {
+							txt = tbl.Columns[c-c0]
+						}
+						hdrs[i] = txt
+					}
+					et.Headers = hdrs
+				} else if len(tbl.Columns) > 0 {
+					hdrs := make([]string, len(colList))
+					for i, c := range colList {
+						if c-c0 < len(tbl.Columns) {
+							hdrs[i] = tbl.Columns[c-c0]
+						}
+					}
+					et.Headers = hdrs
+				}
+				for idx, r := range dataRows {
+					if idx&255 == 0 && ctx != nil {
+						if err := ctx.Err(); err != nil {
+							return nil, err
+						}
+					}
+					rowVals := make([]string, len(colList))
+					rowMap := sh.Rows[r]
+					for i, c := range colList {
+						rowVals[i] = rowMap[c].Text
+					}
+					et.Rows = append(et.Rows, rowVals)
+				}
+				out = append(out, et)
+			}
+			continue
+		}
+		minR, maxR, minC, maxC := -1, -1, -1, -1
+		var usedRows []int
+		usedColSet := make(map[int]bool)
+		for r, cols := range sh.Rows {
+			rowHas := false
+			for c, cell := range cols {
+				if !hasCellData(cell) {
+					continue
+				}
+				rowHas = true
+				usedColSet[c] = true
+				if minR < 0 || r < minR {
+					minR = r
+				}
+				if r > maxR {
+					maxR = r
+				}
+				if minC < 0 || c < minC {
+					minC = c
+				}
+				if c > maxC {
+					maxC = c
+				}
+			}
+			if rowHas {
+				usedRows = append(usedRows, r)
+			}
+		}
+		if len(usedRows) == 0 || minR < 0 || maxR < minR || minC < 0 || maxC < minC {
+			continue
+		}
+		sort.Ints(usedRows)
+		var colList []int
+		if maxC-minC+1 <= 256 {
+			colList = make([]int, maxC-minC+1)
+			for i := range colList {
+				colList[i] = minC + i
+			}
+		} else {
+			colList = make([]int, 0, len(usedColSet))
+			for c := range usedColSet {
+				colList = append(colList, c)
+			}
+			sort.Ints(colList)
+		}
+		et := ExtractedTable{
+			Location:    xlsxFormatRangeRef(CellRange{StartRow: minR, StartCol: minC, EndRow: maxR, EndCol: maxC}),
+			SheetOrPage: sh.Name,
+		}
+		hdrRow := sh.Rows[usedRows[0]]
+		hdrs := make([]string, len(colList))
+		for i, c := range colList {
+			hdrs[i] = hdrRow[c].Text
+		}
+		et.Headers = hdrs
+		for idx, r := range usedRows[1:] {
+			if idx&255 == 0 && ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			rowMap := sh.Rows[r]
+			rowVals := make([]string, len(colList))
+			for i, c := range colList {
+				rowVals[i] = rowMap[c].Text
+			}
+			et.Rows = append(et.Rows, rowVals)
+		}
+		out = append(out, et)
+	}
+	return out, nil
 }
 
 // extractText 按工作表及行列顺序提取工作簿全部格式化纯文本
 // 入参: ctx 取消Context，nil不检查取消
 // 返回: string 提取的完整纯文本, error 取消或加载错误
 func (p *xlsxProvider) extractText(ctx context.Context) (string, error) {
-	p.ensureFormulasEvaluated()
+	if _, err := p.ensureFormulasEvaluated(ctx); err != nil {
+		return "", err
+	}
 	var sb strings.Builder
-	for si := range p.sheets {
+	wroteSheet := false
+	for si, sm := range p.sheets {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return "", err
 			}
 		}
+		if !p.sheetAllowed(sm.name) {
+			continue
+		}
 		sh, err := p.loadSheet(si)
 		if err != nil {
 			return "", err
 		}
-		if si > 0 {
+		if wroteSheet {
 			sb.WriteByte('\n')
 		}
+		wroteSheet = true
 		sb.WriteString(sh.Name)
 		sb.WriteByte('\n')
 		rowKeys := make([]int, 0, len(sh.Rows))

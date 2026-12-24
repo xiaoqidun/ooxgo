@@ -275,13 +275,15 @@ type vmlTextPath struct {
 	Align      string
 }
 
-// vmlTextBox 表示<v:textbox>文本框边距与内部原始XML片段
+// vmlTextBox 表示<v:textbox>文本框边距、标识、链式后继与内部原始XML片段
 type vmlTextBox struct {
-	InsetL float64
-	InsetT float64
-	InsetR float64
-	InsetB float64
-	RawXML []byte
+	ID          string
+	NextTextBox string
+	InsetL      float64
+	InsetT      float64
+	InsetR      float64
+	InsetB      float64
+	RawXML      []byte
 }
 
 // vmlWrap 表示<w10:wrap>浮动文字绕排属性
@@ -339,11 +341,12 @@ type vmlNode struct {
 
 // vmlRenderContext 提供VML渲染所需的关系资源、文本框排版回调、字体目录与页面尺寸
 type vmlRenderContext struct {
-	resolveRel     func(rid string) (part string, data []byte, format string)
-	resolveTextBox func(rawXML []byte, bounds gfxgo.Rect) []SceneElement
-	fonts          *fontCatalog
-	pageW          float64
-	pageH          float64
+	resolveRel           func(rid string) (part string, data []byte, format string)
+	resolveTextBox       func(rawXML []byte, bounds gfxgo.Rect) []SceneElement
+	resolveLinkedTextBox func(shapeID string, tb *vmlTextBox, bounds gfxgo.Rect, mat gfxgo.Matrix) ([]SceneElement, bool)
+	fonts                *fontCatalog
+	pageW                float64
+	pageH                float64
 }
 
 // vmlFloatHint 描述VML图形的定位、层级、绕排与水印语义提示供上层浮动布局消费
@@ -938,10 +941,23 @@ func scanVMLTextPathAttrs(sc *xmlScanner) vmlTextPath {
 // 返回: vmlTextBox 解析出的文本框边距与内部XML片段
 func scanVMLTextBox(sc *xmlScanner) vmlTextBox {
 	tb := vmlTextBox{
+		ID:     strings.TrimSpace(sc.attrValue("id")),
 		InsetL: vmlDefaultInsetHorzPt,
 		InsetT: vmlDefaultInsetVertPt,
 		InsetR: vmlDefaultInsetHorzPt,
 		InsetB: vmlDefaultInsetVertPt,
+	}
+	if styleStr := sc.attrValue("style"); styleStr != "" {
+		for _, kv := range strings.Split(styleStr, ";") {
+			colon := strings.IndexByte(kv, ':')
+			if colon <= 0 {
+				continue
+			}
+			k := strings.ToLower(strings.TrimSpace(kv[:colon]))
+			if k == "mso-next-textbox" {
+				tb.NextTextBox = strings.TrimPrefix(strings.TrimSpace(kv[colon+1:]), "#")
+			}
+		}
 	}
 	if inset := sc.attrValue("inset"); inset != "" {
 		parts := strings.Split(inset, ",")
@@ -1782,6 +1798,8 @@ func parseVMLPathString(pathStr string, fVals []float64, coordOrigX, coordOrigY,
 							pb.QuadTo(seg.P0, seg.P1)
 						case gfxgo.VerbCubic:
 							pb.CubicTo(seg.P0, seg.P1, seg.P2)
+						case gfxgo.VerbConic:
+							pb.ConicTo(seg.P0, seg.P1, seg.Weight)
 						case gfxgo.VerbClose:
 							pb.Close()
 						}
@@ -2131,7 +2149,7 @@ func renderVMLShapeRecursive(sh vmlShape, bounds gfxgo.Rect, parentMat gfxgo.Mat
 			}
 		}
 	}
-	if sh.TextBox != nil && len(sh.TextBox.RawXML) > 0 && ctx.resolveTextBox != nil {
+	if sh.TextBox != nil && (ctx.resolveLinkedTextBox != nil || (len(sh.TextBox.RawXML) > 0 && ctx.resolveTextBox != nil)) {
 		inner := gfxgo.Rect{
 			Min: gfxgo.Pt(bounds.Min.X+sh.TextBox.InsetL, bounds.Min.Y+sh.TextBox.InsetT),
 			Max: gfxgo.Pt(bounds.Max.X-sh.TextBox.InsetR, bounds.Max.Y-sh.TextBox.InsetB),
@@ -2139,7 +2157,14 @@ func renderVMLShapeRecursive(sh vmlShape, bounds gfxgo.Rect, parentMat gfxgo.Mat
 		if inner.Width() <= 0 || inner.Height() <= 0 {
 			inner = bounds
 		}
-		tbElems := ctx.resolveTextBox(sh.TextBox.RawXML, inner)
+		var tbElems []SceneElement
+		handled := false
+		if ctx.resolveLinkedTextBox != nil {
+			tbElems, handled = ctx.resolveLinkedTextBox(sh.ID, sh.TextBox, inner, localMat)
+		}
+		if !handled && len(sh.TextBox.RawXML) > 0 && ctx.resolveTextBox != nil {
+			tbElems = ctx.resolveTextBox(sh.TextBox.RawXML, inner)
+		}
 		if len(tbElems) > 0 {
 			if !localMat.IsZero() && !localMat.IsIdentity() {
 				out = append(out, SceneElement{Kind: SceneElementGroupPush, Group: &SceneGroup{Opacity: 1, Matrix: localMat}})
@@ -2732,7 +2757,7 @@ func renderVMLTextPath(sh vmlShape, bounds gfxgo.Rect, mat gfxgo.Matrix, ctx vml
 func isVMLRelIDAttr(name []byte) bool {
 	s := strings.ToLower(string(name))
 	switch s {
-	case "r:id", "o:relid", "r:embed", "r:pict", "r:link", "r:blip", "relid":
+	case "r:id", "o:relid", "r:embed", "r:href", "r:pict", "r:link", "r:blip", "relid":
 		return true
 	}
 	return false
