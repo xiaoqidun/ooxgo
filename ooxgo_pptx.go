@@ -10924,9 +10924,15 @@ func pptxRenderTextBoxWithPreLayout(scene *PageScene, fonts *fontCatalog, boxW, 
 			if el.Kind == SceneElementText && el.Text != nil && len(el.Text.Glyphs) > 0 {
 				var gpb gfxgo.PathBuilder
 				for _, g := range el.Text.Glyphs {
-					if !g.Outline.Empty() {
+					ol := g.Outline
+					if ol.Empty() && g.face != nil && g.GID != 0 {
+						if p, ok, err := g.face.Outline(g.GID); err == nil && ok {
+							ol = p
+						}
+					}
+					if !ol.Empty() {
 						gm := gfxgo.Translate(el.Text.X+g.X+g.XOffset, el.Text.Baseline+g.YOffset).Mul(gfxgo.Scale(el.Text.FontSize, el.Text.FontSize))
-						gpb.AddPath(g.Outline, gm)
+						gpb.AddPath(ol, gm)
 					}
 				}
 				if gp := gpb.Build(); !gp.Empty() {
@@ -15511,7 +15517,11 @@ func (p *Presentation) PageScene(ctx context.Context, index int, opts ...ReaderO
 	cfg := applyReaderOptions(opts)
 	fonts := p.directFontCatalog(cfg)
 	tblStyles := pptxBuildDirectTableStyleMap(p.TableStyles)
-	return pptxRenderDirectSlide(ctx, p, index, fonts, tblStyles)
+	sc, err := pptxRenderDirectSlide(ctx, p, index, fonts, tblStyles)
+	if err != nil {
+		return nil, err
+	}
+	return materializePageSceneOutlines(sc, false), nil
 }
 
 // Layout 直接从内存Presentation执行零ZIP往返矢量排版并返回全部幻灯片的PageScene（支持WithFonts/WithWarning/WithSkipHiddenSlides）
@@ -15543,6 +15553,7 @@ func (p *Presentation) Layout(ctx context.Context, opts ...ReaderOption) ([]*Pag
 			return nil, err
 		}
 		sc.Index = len(scenes)
+		materializePageSceneOutlines(sc, false)
 		scenes = append(scenes, sc)
 	}
 	return scenes, nil
@@ -15672,7 +15683,7 @@ func (p *Presentation) NotesPageScene(ctx context.Context, slideIdx int, opts ..
 	numText := strconv.Itoa(firstNum + slideIdx)
 	numST := buildSceneText(fonts, nw-48, nh-28, 10, "Calibri", false, false, rgb8Color(0x64, 0x74, 0x8B), numText)
 	scene.AddText(numST)
-	return scene, nil
+	return materializePageSceneOutlines(scene, false), nil
 }
 
 // HandoutPageScene 将指定幻灯片索引列表按2/3/4/6/9格拼版渲染为单张讲义PageScene（3格自动生成右侧笔记横线区）
@@ -15778,13 +15789,13 @@ func (p *Presentation) HandoutPageScene(ctx context.Context, slideIndices []int,
 			}
 		}
 	}
-	return scene, nil
+	return materializePageSceneOutlines(scene, false), nil
 }
 
 // pageCount 返回演示文稿总幻灯片页数
-// 入参: ctx 取消Context
+// 入参: ctx 取消Context, fonts 字体目录
 // 返回: int 幻灯片总数, error 取消错误
-func (p *pptxProvider) pageCount(ctx context.Context) (int, error) {
+func (p *pptxProvider) pageCount(ctx context.Context, fonts *fontCatalog) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -15792,9 +15803,9 @@ func (p *pptxProvider) pageCount(ctx context.Context) (int, error) {
 }
 
 // pageSize 返回指定0基页码幻灯片的逻辑宽高（单位pt）
-// 入参: ctx 取消Context, index 0基幻灯片索引
+// 入参: ctx 取消Context, index 0基幻灯片索引, fonts 字体目录
 // 返回: float64 幻灯片宽度(pt), float64 幻灯片高度(pt), error 取消或越界错误
-func (p *pptxProvider) pageSize(ctx context.Context, index int) (float64, float64, error) {
+func (p *pptxProvider) pageSize(ctx context.Context, index int, fonts *fontCatalog) (float64, float64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
 	}

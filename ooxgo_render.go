@@ -28,11 +28,12 @@ import (
 	"io"
 	"math"
 	"os"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"unicode"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/xiaoqidun/gfxgo"
@@ -41,18 +42,19 @@ import (
 	baseimg "github.com/xiaoqidun/ooxgo/internal/base/image"
 )
 
-// 默认光栅DPI、SVG浮点精度、JPEG压缩质量与渲染图像缓存预算常量
+// 默认光栅DPI、SVG浮点精度、JPEG压缩质量、图像特效并行阈值与渲染图像缓存预算常量
 const (
-	defaultRenderDPI            = 96.0
-	defaultSVGPrecision         = 3
-	defaultJPEGQuality          = 90
-	syntheticItalicSkew         = 0.22
-	syntheticBoldRatio          = 0.032
-	renderImageCacheMaxBytes    = 128 << 20
-	renderImageCacheMaxBitmaps  = 512
-	renderImageCacheMaxPatterns = 256
-	renderImageCacheMaxSVGs     = 128
-	renderImageCacheMaxFaces    = 128
+	defaultRenderDPI             = 96.0
+	defaultSVGPrecision          = 3
+	defaultJPEGQuality           = 90
+	syntheticItalicSkew          = 0.22
+	syntheticBoldRatio           = 0.032
+	imageEffectParallelMinPixels = 32768
+	renderImageCacheMaxBytes     = 128 << 20
+	renderImageCacheMaxBitmaps   = 512
+	renderImageCacheMaxPatterns  = 256
+	renderImageCacheMaxSVGs      = 128
+	renderImageCacheMaxFaces     = 128
 )
 
 // 东亚竖排标点旋转与定位修正模式枚举
@@ -122,6 +124,15 @@ var dmlPatternBits = map[string][8]uint8{
 
 // errRenderCacheFlightPanicked 表示渲染缓存singleFlight执行者发生panic导致本次并发加载中止
 var errRenderCacheFlightPanicked = errors.New("render cache flight panicked")
+
+// renderInvAlpha255LUT 预计算0..255预乘Alpha倒数表以消除逐像素解预乘浮点除法
+var renderInvAlpha255LUT = func() [256]float64 {
+	var t [256]float64
+	for i := 1; i < 256; i++ {
+		t[i] = 1.0 / float64(i)
+	}
+	return t
+}()
 
 // vertPunctKind 定义东亚竖排标点修正模式
 type vertPunctKind uint8
@@ -287,8 +298,9 @@ type textBitmapGlyph struct {
 	format string
 }
 
-// textBuildResult 汇总SceneText展开后的单色轮廓、彩色图层、位图字形、装饰线与总边界框
+// textBuildResult 汇总SceneText展开后的字形运行、单色轮廓、彩色图层、位图字形、装饰线与总边界框
 type textBuildResult struct {
+	glyphRuns    []gfxgo.GlyphRun
 	glyphPath    gfxgo.Path
 	synBoldPath  gfxgo.Path
 	fillDecor    gfxgo.Path
@@ -546,13 +558,237 @@ func hasPixelImageEffects(eff *SceneImageEffects) bool {
 	return eff.HasAlphaMod || eff.AlphaModFix > 0 || eff.Luminance != 0 || eff.Contrast != 0 || eff.Grayscale || eff.HasBiLevel || (eff.ColorFrom != nil && eff.ColorTo != nil) || eff.HasDuotone || eff.ColorReplace != nil
 }
 
-// applyImageColorEffects 对源*image.RGBA执行解预乘色彩特效处理并输出新的预乘*image.RGBA
-// 入参: src 源预乘RGBA图像, eff 图像色彩特效配置
-// 返回: *image.RGBA 处理后的预乘RGBA图像
-func applyImageColorEffects(src *image.RGBA, eff *SceneImageEffects) *image.RGBA {
-	if src == nil || !hasPixelImageEffects(eff) {
-		return src
+// mulColorMatrix5x4 将两个非预乘归一化5x4色彩矩阵按先后顺序复合为单个5x4色彩矩阵(b作用于a的输出)
+// 入参: b 后置5x4色彩矩阵, a 前置5x4色彩矩阵
+// 返回: [20]float64 复合后的5x4色彩矩阵
+func mulColorMatrix5x4(b, a [20]float64) [20]float64 {
+	var out [20]float64
+	for row := 0; row < 4; row++ {
+		rb := row * 5
+		for col := 0; col < 4; col++ {
+			out[rb+col] = b[rb]*a[col] + b[rb+1]*a[5+col] + b[rb+2]*a[10+col] + b[rb+3]*a[15+col]
+		}
+		out[rb+4] = b[rb]*a[4] + b[rb+1]*a[9] + b[rb+2]*a[14] + b[rb+3]*a[19] + b[rb+4]
 	}
+	return out
+}
+
+// compileImageEffectsColorMatrix 将无非线性与无中间截断耦合的图像色彩特效精确编译为单个5x4色彩矩阵
+// 入参: eff 图像色彩特效配置
+// 返回: [20]float64 编译后的5x4色彩矩阵, bool 是否可无损编译为单一ColorMatrixFilter
+func compileImageEffectsColorMatrix(eff *SceneImageEffects) ([20]float64, bool) {
+	if eff == nil || (eff.ColorFrom != nil && eff.ColorTo != nil) || eff.ColorReplace != nil || eff.HasBiLevel {
+		return [20]float64{}, false
+	}
+	if eff.HasDuotone && (eff.Contrast != 0 || eff.Luminance != 0) {
+		return [20]float64{}, false
+	}
+	if eff.Contrast != 0 && eff.Luminance != 0 {
+		return [20]float64{}, false
+	}
+	m := [20]float64{
+		1, 0, 0, 0, 0,
+		0, 1, 0, 0, 0,
+		0, 0, 1, 0, 0,
+		0, 0, 0, 1, 0,
+	}
+	if eff.Grayscale {
+		m = mulColorMatrix5x4([20]float64{
+			0.2126, 0.7152, 0.0722, 0, 0,
+			0.2126, 0.7152, 0.0722, 0, 0,
+			0.2126, 0.7152, 0.0722, 0, 0,
+			0, 0, 0, 1, 0,
+		}, m)
+	}
+	if eff.Contrast != 0 {
+		c := math.Max(-0.99, math.Min(0.99, eff.Contrast))
+		cf := (1.0 + c) / (1.0 - c)
+		off := 0.5 - 0.5*cf
+		m = mulColorMatrix5x4([20]float64{
+			cf, 0, 0, 0, off,
+			0, cf, 0, 0, off,
+			0, 0, cf, 0, off,
+			0, 0, 0, 1, 0,
+		}, m)
+	}
+	if eff.Luminance != 0 {
+		m = mulColorMatrix5x4([20]float64{
+			1, 0, 0, 0, eff.Luminance,
+			0, 1, 0, 0, eff.Luminance,
+			0, 0, 1, 0, eff.Luminance,
+			0, 0, 0, 1, 0,
+		}, m)
+	}
+	if eff.HasDuotone {
+		c0, c1 := eff.Duotone[0], eff.Duotone[1]
+		dr, dg, db := float64(c1.R-c0.R), float64(c1.G-c0.G), float64(c1.B-c0.B)
+		m = mulColorMatrix5x4([20]float64{
+			0.2126 * dr, 0.7152 * dr, 0.0722 * dr, 0, float64(c0.R),
+			0.2126 * dg, 0.7152 * dg, 0.0722 * dg, 0, float64(c0.G),
+			0.2126 * db, 0.7152 * db, 0.0722 * db, 0, float64(c0.B),
+			0, 0, 0, 1, 0,
+		}, m)
+	}
+	if eff.HasAlphaMod || eff.AlphaModFix > 0 {
+		am := clamp01(eff.AlphaModFix)
+		m[15] *= am
+		m[16] *= am
+		m[17] *= am
+		m[18] *= am
+		m[19] *= am
+	}
+	return m, true
+}
+
+// runImageEffectRows 按行条带多核并发执行逐像素图像特效处理并响应Context取消
+// 入参: ctx 取消Context, w 图像宽度, h 图像高度, fn 行区间[y0,y1)处理回调
+// 返回: error 首个执行或取消错误
+func runImageEffectRows(ctx context.Context, w, h int, fn func(y0, y1 int) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	workers := 1
+	if w*h >= imageEffectParallelMinPixels && h >= 16 {
+		workers = min(runtime.GOMAXPROCS(0), h/8)
+	}
+	if workers <= 1 {
+		return fn(0, h)
+	}
+	step := (h + workers - 1) / workers
+	firstEnd := min(step, h)
+	if firstEnd >= h {
+		return fn(0, h)
+	}
+	var wg sync.WaitGroup
+	var errMu sync.Mutex
+	var firstErr error
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+	}
+	for y := firstEnd; y < h; y += step {
+		y0 := y
+		y1 := min(y+step, h)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := fn(y0, y1); err != nil {
+				recordErr(err)
+			}
+		}()
+	}
+	if err := fn(0, firstEnd); err != nil {
+		recordErr(err)
+	}
+	wg.Wait()
+	return firstErr
+}
+
+// applyImageColorEffectsLUT 使用256级查表LUT与行条带并行执行纯亮度、对比度与AlphaMod调节
+// 入参: ctx 取消Context, src 源预乘RGBA图像, eff 仅含亮度/对比度/AlphaMod的图像特效配置
+// 返回: *image.RGBA 处理后的预乘RGBA图像, error 取消错误
+func applyImageColorEffectsLUT(ctx context.Context, src *image.RGBA, eff *SceneImageEffects) (*image.RGBA, error) {
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	contrastFactor := 1.0
+	if eff.Contrast != 0 {
+		c := math.Max(-0.99, math.Min(0.99, eff.Contrast))
+		contrastFactor = (1.0 + c) / (1.0 - c)
+	}
+	useAlphaMod := eff.HasAlphaMod || eff.AlphaModFix > 0
+	alphaMod := 1.0
+	if useAlphaMod {
+		alphaMod = clamp01(eff.AlphaModFix)
+	}
+	var opaquePremulLUT [256]uint8
+	var alphaByteLUT [256]uint8
+	var alphaFloatLUT [256]float64
+	for i := 0; i < 256; i++ {
+		v := float64(i) / 255.0
+		if eff.Contrast != 0 {
+			v = clamp01((v-0.5)*contrastFactor + 0.5)
+		}
+		if eff.Luminance != 0 {
+			v = clamp01(v + eff.Luminance)
+		}
+		a := float64(i) / 255.0
+		if useAlphaMod {
+			a = clamp01(a * alphaMod)
+		}
+		alphaFloatLUT[i] = a
+		alphaByteLUT[i] = uint8(math.Round(a * 255.0))
+		opaquePremulLUT[i] = uint8(math.Round(v * alphaMod * 255.0))
+	}
+	opaqueAlpha := alphaByteLUT[255]
+	sPix := src.Pix
+	dPix := dst.Pix
+	err := runImageEffectRows(ctx, w, h, func(y0, y1 int) error {
+		for y := y0; y < y1; y++ {
+			if (y-y0)&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
+			dOff := y * dst.Stride
+			for x := 0; x < w; x++ {
+				so := sOff + x*4
+				do := dOff + x*4
+				sa := sPix[so+3]
+				if sa == 255 {
+					dPix[do] = opaquePremulLUT[sPix[so]]
+					dPix[do+1] = opaquePremulLUT[sPix[so+1]]
+					dPix[do+2] = opaquePremulLUT[sPix[so+2]]
+					dPix[do+3] = opaqueAlpha
+					continue
+				}
+				if sa == 0 {
+					dPix[do] = 0
+					dPix[do+1] = 0
+					dPix[do+2] = 0
+					dPix[do+3] = 0
+					continue
+				}
+				invA := renderInvAlpha255LUT[sa]
+				r := clamp01(float64(sPix[so]) * invA)
+				g := clamp01(float64(sPix[so+1]) * invA)
+				bl := clamp01(float64(sPix[so+2]) * invA)
+				if eff.Contrast != 0 {
+					r = clamp01((r-0.5)*contrastFactor + 0.5)
+					g = clamp01((g-0.5)*contrastFactor + 0.5)
+					bl = clamp01((bl-0.5)*contrastFactor + 0.5)
+				}
+				if eff.Luminance != 0 {
+					r = clamp01(r + eff.Luminance)
+					g = clamp01(g + eff.Luminance)
+					bl = clamp01(bl + eff.Luminance)
+				}
+				aScale := alphaFloatLUT[sa] * 255.0
+				dPix[do] = uint8(math.Round(r * aScale))
+				dPix[do+1] = uint8(math.Round(g * aScale))
+				dPix[do+2] = uint8(math.Round(bl * aScale))
+				dPix[do+3] = alphaByteLUT[sa]
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return dst, nil
+}
+
+// applyImageColorEffectsGeneral 按行条带并发执行含非线性色替、二值化或复合截断的通用图像色彩特效
+// 入参: ctx 取消Context, src 源预乘RGBA图像, eff 图像色彩特效配置
+// 返回: *image.RGBA 处理后的预乘RGBA图像, error 取消错误
+func applyImageColorEffectsGeneral(ctx context.Context, src *image.RGBA, eff *SceneImageEffects) (*image.RGBA, error) {
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
@@ -566,76 +802,167 @@ func applyImageColorEffects(src *image.RGBA, eff *SceneImageEffects) *image.RGBA
 	if useAlphaMod {
 		alphaMod = clamp01(alphaMod)
 	}
-	for y := 0; y < h; y++ {
-		sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
-		dOff := y * dst.Stride
-		for x := 0; x < w; x++ {
-			so := sOff + x*4
-			do := dOff + x*4
-			pa := float64(src.Pix[so+3]) / 255.0
-			var r, g, bl float64
-			if pa > 1e-6 {
-				invA := 1.0 / (pa * 255.0)
-				r = clamp01(float64(src.Pix[so]) * invA)
-				g = clamp01(float64(src.Pix[so+1]) * invA)
-				bl = clamp01(float64(src.Pix[so+2]) * invA)
-			}
-			a := pa
-			if eff.ColorFrom != nil && eff.ColorTo != nil {
-				dr := math.Abs(r - float64(eff.ColorFrom.R))
-				dg := math.Abs(g - float64(eff.ColorFrom.G))
-				db := math.Abs(bl - float64(eff.ColorFrom.B))
-				if dr <= 0.08 && dg <= 0.08 && db <= 0.08 {
-					r = float64(eff.ColorTo.R)
-					g = float64(eff.ColorTo.G)
-					bl = float64(eff.ColorTo.B)
-					a *= float64(eff.ColorTo.A)
+	sPix := src.Pix
+	dPix := dst.Pix
+	err := runImageEffectRows(ctx, w, h, func(y0, y1 int) error {
+		for y := y0; y < y1; y++ {
+			if (y-y0)&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
 				}
 			}
-			if eff.ColorReplace != nil && a > 1e-6 {
-				r = float64(eff.ColorReplace.R)
-				g = float64(eff.ColorReplace.G)
-				bl = float64(eff.ColorReplace.B)
-			}
-			if eff.Grayscale {
-				l := clamp01(0.2126*r + 0.7152*g + 0.0722*bl)
-				r, g, bl = l, l, l
-			}
-			if eff.HasBiLevel {
-				l := 0.2126*r + 0.7152*g + 0.0722*bl
-				if l >= eff.BiLevel {
-					r, g, bl = 1, 1, 1
-				} else {
-					r, g, bl = 0, 0, 0
+			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
+			dOff := y * dst.Stride
+			for x := 0; x < w; x++ {
+				so := sOff + x*4
+				do := dOff + x*4
+				sa := sPix[so+3]
+				pa := float64(sa) / 255.0
+				var r, g, bl float64
+				if sa > 0 {
+					invA := renderInvAlpha255LUT[sa]
+					r = clamp01(float64(sPix[so]) * invA)
+					g = clamp01(float64(sPix[so+1]) * invA)
+					bl = clamp01(float64(sPix[so+2]) * invA)
 				}
+				a := pa
+				if eff.ColorFrom != nil && eff.ColorTo != nil {
+					dr := math.Abs(r - float64(eff.ColorFrom.R))
+					dg := math.Abs(g - float64(eff.ColorFrom.G))
+					db := math.Abs(bl - float64(eff.ColorFrom.B))
+					if dr <= 0.08 && dg <= 0.08 && db <= 0.08 {
+						r = float64(eff.ColorTo.R)
+						g = float64(eff.ColorTo.G)
+						bl = float64(eff.ColorTo.B)
+						a *= float64(eff.ColorTo.A)
+					}
+				}
+				if eff.ColorReplace != nil && a > 1e-6 {
+					r = float64(eff.ColorReplace.R)
+					g = float64(eff.ColorReplace.G)
+					bl = float64(eff.ColorReplace.B)
+				}
+				if eff.Grayscale {
+					l := clamp01(0.2126*r + 0.7152*g + 0.0722*bl)
+					r, g, bl = l, l, l
+				}
+				if eff.HasBiLevel {
+					l := 0.2126*r + 0.7152*g + 0.0722*bl
+					if l >= eff.BiLevel {
+						r, g, bl = 1, 1, 1
+					} else {
+						r, g, bl = 0, 0, 0
+					}
+				}
+				if eff.Contrast != 0 {
+					r = clamp01((r-0.5)*contrastFactor + 0.5)
+					g = clamp01((g-0.5)*contrastFactor + 0.5)
+					bl = clamp01((bl-0.5)*contrastFactor + 0.5)
+				}
+				if eff.Luminance != 0 {
+					r = clamp01(r + eff.Luminance)
+					g = clamp01(g + eff.Luminance)
+					bl = clamp01(bl + eff.Luminance)
+				}
+				if eff.HasDuotone {
+					l := clamp01(0.2126*r + 0.7152*g + 0.0722*bl)
+					c0, c1 := eff.Duotone[0], eff.Duotone[1]
+					r = clamp01(float64(c0.R)*(1-l) + float64(c1.R)*l)
+					g = clamp01(float64(c0.G)*(1-l) + float64(c1.G)*l)
+					bl = clamp01(float64(c0.B)*(1-l) + float64(c1.B)*l)
+				}
+				if useAlphaMod {
+					a = clamp01(a * alphaMod)
+				}
+				dPix[do] = uint8(math.Round(r * a * 255.0))
+				dPix[do+1] = uint8(math.Round(g * a * 255.0))
+				dPix[do+2] = uint8(math.Round(bl * a * 255.0))
+				dPix[do+3] = uint8(math.Round(a * 255.0))
 			}
-			if eff.Contrast != 0 {
-				r = clamp01((r-0.5)*contrastFactor + 0.5)
-				g = clamp01((g-0.5)*contrastFactor + 0.5)
-				bl = clamp01((bl-0.5)*contrastFactor + 0.5)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return dst, nil
+}
+
+// applyImageColorEffectsSurface 对gfxgo.Surface优先经256级查表LUT或gfxgo.ColorMatrixFilter多核并行执行色彩特效
+// 入参: ctx 取消Context, src 源gfxgo像素表面, eff 图像色彩特效配置
+// 返回: *gfxgo.Surface 处理后的像素表面, *image.RGBA 零拷贝RGBA视图（若可用）, error 取消或滤镜错误
+func applyImageColorEffectsSurface(ctx context.Context, src *gfxgo.Surface, eff *SceneImageEffects) (*gfxgo.Surface, *image.RGBA, error) {
+	if src == nil || !hasPixelImageEffects(eff) {
+		if src == nil {
+			return nil, nil, nil
+		}
+		return src, src.AsRGBA(), nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	isPureLUT := (eff.ColorFrom == nil || eff.ColorTo == nil) && eff.ColorReplace == nil && !eff.Grayscale && !eff.HasBiLevel && !eff.HasDuotone
+	if isPureLUT {
+		rgbaSrc := surfaceToRGBA(src)
+		if rgbaSrc != nil {
+			out, err := applyImageColorEffectsLUT(ctx, rgbaSrc, eff)
+			if err != nil {
+				return nil, nil, err
 			}
-			if eff.Luminance != 0 {
-				r = clamp01(r + eff.Luminance)
-				g = clamp01(g + eff.Luminance)
-				bl = clamp01(bl + eff.Luminance)
+			surf, serr := gfxgo.SurfaceFromRGBA(out, gfxgo.SRGB())
+			if serr == nil && surf != nil {
+				return surf, out, nil
 			}
-			if eff.HasDuotone {
-				l := clamp01(0.2126*r + 0.7152*g + 0.0722*bl)
-				c0, c1 := eff.Duotone[0], eff.Duotone[1]
-				r = clamp01(float64(c0.R)*(1-l) + float64(c1.R)*l)
-				g = clamp01(float64(c0.G)*(1-l) + float64(c1.G)*l)
-				bl = clamp01(float64(c0.B)*(1-l) + float64(c1.B)*l)
-			}
-			if useAlphaMod {
-				a = clamp01(a * alphaMod)
-			}
-			dst.Pix[do] = uint8(math.Round(r * a * 255.0))
-			dst.Pix[do+1] = uint8(math.Round(g * a * 255.0))
-			dst.Pix[do+2] = uint8(math.Round(bl * a * 255.0))
-			dst.Pix[do+3] = uint8(math.Round(a * 255.0))
 		}
 	}
-	return dst
+	if mat, ok := compileImageEffectsColorMatrix(eff); ok {
+		outSurf, err := (gfxgo.ColorMatrixFilter{Matrix: mat}).Apply(ctx, src)
+		if err != nil {
+			return nil, nil, err
+		}
+		return outSurf, outSurf.AsRGBA(), nil
+	}
+	rgbaSrc := surfaceToRGBA(src)
+	if rgbaSrc == nil {
+		return src, nil, nil
+	}
+	out, err := applyImageColorEffectsGeneral(ctx, rgbaSrc, eff)
+	if err != nil {
+		return nil, nil, err
+	}
+	surf, serr := gfxgo.SurfaceFromRGBA(out, gfxgo.SRGB())
+	if serr != nil {
+		return src, rgbaSrc, serr
+	}
+	return surf, out, nil
+}
+
+// applyImageColorEffects 对源*image.RGBA执行解预乘色彩特效处理并输出新的预乘*image.RGBA（优先走256级LUT或gfxgo.ColorMatrixFilter并行管线）
+// 入参: src 源预乘RGBA图像, eff 图像色彩特效配置
+// 返回: *image.RGBA 处理后的预乘RGBA图像
+func applyImageColorEffects(src *image.RGBA, eff *SceneImageEffects) *image.RGBA {
+	if src == nil || !hasPixelImageEffects(eff) {
+		return src
+	}
+	isPureLUT := (eff.ColorFrom == nil || eff.ColorTo == nil) && eff.ColorReplace == nil && !eff.Grayscale && !eff.HasBiLevel && !eff.HasDuotone
+	if isPureLUT {
+		if out, err := applyImageColorEffectsLUT(context.Background(), src, eff); err == nil && out != nil {
+			return out
+		}
+	}
+	if mat, ok := compileImageEffectsColorMatrix(eff); ok {
+		if srcSurf, err := gfxgo.SurfaceFromRGBA(src, gfxgo.SRGB()); err == nil && srcSurf != nil {
+			if outSurf, ferr := (gfxgo.ColorMatrixFilter{Matrix: mat}).Apply(context.Background(), srcSurf); ferr == nil && outSurf != nil {
+				if rgba := surfaceToRGBA(outSurf); rgba != nil {
+					return rgba
+				}
+			}
+		}
+	}
+	if out, err := applyImageColorEffectsGeneral(context.Background(), src, eff); err == nil && out != nil {
+		return out
+	}
+	return src
 }
 
 // buildFlippedTileRGBA 根据DrawingML平铺镜像模式构造单轴或双轴镜像无缝瓦片
@@ -1616,6 +1943,7 @@ func buildGFXRenderOptions(bg gfxgo.Color, transform gfxgo.Matrix, opts RenderOp
 		Transform:  transform,
 		Background: &bg,
 		Workers:    opts.Workers,
+		GlyphCache: gfxgo.DefaultGlyphCache(),
 		Limits:     limits,
 	}
 }
@@ -2067,6 +2395,13 @@ func buildTextRenderDataWithDPI(t *SceneText, fonts *fontCatalog, fallbackDPI fl
 // 入参: t 场景文本图元, fonts 字体目录, imgCache 共享渲染缓存（fonts为空时提供字体切片去重缓存）, fallbackDPI 回退DPI
 // 返回: textBuildResult 展开后的文本渲染数据汇总
 func buildTextRenderDataCore(t *SceneText, fonts *fontCatalog, imgCache *renderImageCache, fallbackDPI float64) textBuildResult {
+	return buildTextRenderDataEx(t, fonts, imgCache, fallbackDPI, false)
+}
+
+// buildTextRenderDataEx 按目标字体目录、共享渲染缓存、回退DPI与GlyphRun开关展开SceneText渲染数据
+// 入参: t 场景文本图元, fonts 字体目录, imgCache 共享渲染缓存, fallbackDPI 回退DPI, allowGlyphRuns 是否将常规单色字形打包为gfxgo.GlyphRun
+// 返回: textBuildResult 展开后的文本渲染数据汇总
+func buildTextRenderDataEx(t *SceneText, fonts *fontCatalog, imgCache *renderImageCache, fallbackDPI float64, allowGlyphRuns bool) textBuildResult {
 	var res textBuildResult
 	size := t.FontSize
 	if size <= 0 {
@@ -2098,6 +2433,9 @@ func buildTextRenderDataCore(t *SceneText, fonts *fontCatalog, imgCache *renderI
 		vMode = "eaVert"
 	}
 	isStackVert := t.Vertical && isVerticalStackMode(vMode)
+	if isStackVert {
+		allowGlyphRuns = false
+	}
 	curY := baseY
 	colTop := baseY - ascMetric
 	colBot := colTop
@@ -2108,6 +2446,13 @@ func buildTextRenderDataCore(t *SceneText, fonts *fontCatalog, imgCache *renderI
 		centerY float64
 	}
 	var vertSlots []vertGlyphSlot
+	type glyphRunKey struct {
+		face  *basefont.Face
+		synIt bool
+		idx   int
+	}
+	var runKeyStack [4]glyphRunKey
+	runKeys := runKeyStack[:0]
 	ppem := max(16, int(math.Round(size*2.0)))
 	if fallbackDPI > 0 {
 		ppem = max(16, int(math.Round(size*fallbackDPI/72.0)))
@@ -2117,13 +2462,22 @@ func buildTextRenderDataCore(t *SceneText, fonts *fontCatalog, imgCache *renderI
 	lastVertBaseY := curY
 	lastVertSlotTop := colTop
 	lastVertStep := size * 1.12
-	isMarkFlags := make([]bool, len(glyphs))
-	glyphVisualX := make([]float64, len(glyphs))
+	var isMarkStack [64]bool
+	var glyphVisualXStack [64]float64
+	var isMarkFlags []bool
+	var glyphVisualX []float64
+	if len(glyphs) <= len(isMarkStack) {
+		isMarkFlags = isMarkStack[:len(glyphs)]
+		glyphVisualX = glyphVisualXStack[:len(glyphs)]
+	} else {
+		isMarkFlags = make([]bool, len(glyphs))
+		glyphVisualX = make([]float64, len(glyphs))
+	}
 	gfr := glyphFaceResolver{fonts: fonts, imgCache: imgCache}
 	for i := range glyphs {
 		g := &glyphs[i]
 		face, gid := resolveSceneGlyphFaceAndGIDFast(g, t, &gfr)
-		isMark := (face != nil && gid != 0 && face.IsMarkGlyph(gid)) || unicode.Is(unicode.Mn, g.Rune) || unicode.Is(unicode.Me, g.Rune)
+		isMark := (face != nil && gid != 0 && face.IsMarkGlyph(gid)) || isCombiningMarkRune(g.Rune)
 		isMarkFlags[i] = isMark
 		if !isMark {
 			if seenBase {
@@ -2141,29 +2495,18 @@ func buildTextRenderDataCore(t *SceneText, fonts *fontCatalog, imgCache *renderI
 			}
 		}
 		colorLayers, bmpData, bmpFmt, bmpMetrics := resolveSceneGlyphColorPayload(*g, face, gid, fonts, ppem)
-		outline := g.Outline
-		if outline.Empty() && len(colorLayers) == 0 && len(bmpData) == 0 {
-			if face != nil {
-				if p, ok, err := face.Outline(gid); err == nil && ok {
-					outline = p
-				}
+		if (face == nil || gid == 0) && g.Outline.Empty() && len(colorLayers) == 0 && len(bmpData) == 0 && fonts != nil && g.Rune != 0 {
+			fam := g.FontFamily
+			if fam == "" {
+				fam = t.FontFamily
 			}
-			if outline.Empty() && fonts != nil && g.Rune != 0 && (face == nil || gid == 0) {
-				fam := g.FontFamily
-				if fam == "" {
-					fam = t.FontFamily
-				}
-				w := g.Weight
-				if w <= 0 {
-					w = t.Weight
-				}
-				if rf, rgid := fonts.resolveGlyphWithWeight(fam, w, t.Bold || g.Bold, t.Italic || g.Italic, g.Rune); rf != nil {
-					if p, ok := fonts.glyphOutline(rf, rgid); ok {
-						outline = p
-						face = rf
-						gid = rgid
-					}
-				}
+			w := g.Weight
+			if w <= 0 {
+				w = t.Weight
+			}
+			if rf, rgid := fonts.resolveGlyphWithWeight(fam, w, t.Bold || g.Bold, t.Italic || g.Italic, g.Rune); rf != nil && rgid != 0 {
+				face = rf
+				gid = rgid
 			}
 		}
 		glyphWeight := g.Weight
@@ -2177,6 +2520,51 @@ func buildTextRenderDataCore(t *SceneText, fonts *fontCatalog, imgCache *renderI
 		skew := 0.0
 		if synItalic {
 			skew = syntheticItalicSkew * size
+		}
+		if allowGlyphRuns && len(colorLayers) == 0 && len(bmpData) == 0 && !synBold && face != nil && gid != 0 && face.ID() != 0 && (g.Outline.Empty() || g.face == face) {
+			runIdx := -1
+			for ki := range runKeys {
+				if runKeys[ki].face == face && runKeys[ki].synIt == synItalic {
+					runIdx = runKeys[ki].idx
+					break
+				}
+			}
+			if runIdx < 0 {
+				runIdx = len(res.glyphRuns)
+				initCap := len(glyphs) - i
+				if initCap > 64 && runIdx > 0 {
+					initCap = 16
+				}
+				res.glyphRuns = append(res.glyphRuns, gfxgo.GlyphRun{
+					FontID:     face.ID(),
+					Glyphs:     make([]gfxgo.GlyphItem, 0, initCap),
+					FontMatrix: gfxgo.Affine(size*scaleX, 0, skew, -size, 0, 0),
+					Rule:       gfxgo.FillNonZero,
+					Outline:    face.GlyphOutlineFunc(),
+				})
+				runKeys = append(runKeys, glyphRunKey{face: face, synIt: synItalic, idx: runIdx})
+			}
+			gxPos := t.X + gx + effXOff
+			gyPos := baseY - g.YOffset
+			run := &res.glyphRuns[runIdx]
+			run.Glyphs = append(run.Glyphs, gfxgo.GlyphItem{GID: uint32(gid), X: gxPos, Y: gyPos})
+			padX := size*scaleX*0.35 + math.Abs(skew) + 1.0
+			gRect := gfxgo.Rect{
+				Min: gfxgo.Pt(gxPos-padX, gyPos-ascMetric-size*0.35),
+				Max: gfxgo.Pt(gxPos+math.Max(adv, size*scaleX)+padX, gyPos+descMetric+size*0.35),
+			}
+			if run.Bounds.Empty() {
+				run.Bounds = gRect
+			} else {
+				run.Bounds = run.Bounds.Union(gRect)
+			}
+			continue
+		}
+		outline := g.Outline
+		if outline.Empty() && len(colorLayers) == 0 && len(bmpData) == 0 && face != nil {
+			if p, ok, err := face.Outline(gid); err == nil && ok {
+				outline = p
+			}
 		}
 		var gm gfxgo.Matrix
 		var slotTop, slotBot, slotCenter float64
@@ -2496,7 +2884,7 @@ func buildTextRenderDataCore(t *SceneText, fonts *fontCatalog, imgCache *renderI
 			empSpacingAcc := 0.0
 			empSeenBase := false
 			for _, g := range glyphs {
-				if unicode.Is(unicode.Mn, g.Rune) || unicode.Is(unicode.Me, g.Rune) {
+				if isCombiningMarkRune(g.Rune) {
 					continue
 				}
 				if empSeenBase {
@@ -2531,6 +2919,11 @@ func buildTextRenderDataCore(t *SceneText, fonts *fontCatalog, imgCache *renderI
 	}
 	if !res.glyphPath.Empty() {
 		res.bounds = res.bounds.Union(res.glyphPath.Bounds())
+	}
+	for i := range res.glyphRuns {
+		if !res.glyphRuns[i].Bounds.Empty() {
+			res.bounds = res.bounds.Union(res.glyphRuns[i].Bounds)
+		}
 	}
 	if !res.fillDecor.Empty() {
 		res.bounds = res.bounds.Union(res.fillDecor.Bounds())
@@ -2586,8 +2979,21 @@ func recordSceneText(rec *gfxgo.Recorder, t *SceneText, rc *renderContext) {
 	if t.Fill != nil && t.Fill.Kind != ScenePaintNone {
 		fillPaint = scenePaintToGFX(rc.ctx, *t.Fill, rc.imgCache)
 	}
-	tr := buildTextRenderDataCore(t, rc.fonts, rc.imgCache, 0)
+	vMode := t.VerticalMode
+	if t.Vertical && vMode == "" {
+		vMode = "eaVert"
+	}
+	allowGlyphRuns := !t.Emboss && !t.Imprint &&
+		!hasActiveEffects(t.Effects) &&
+		(t.Stroke == nil || t.Stroke.Paint.Kind == ScenePaintNone || t.Stroke.Width <= 0) &&
+		fillPaint.Kind == gfxgo.PaintSolid &&
+		!(t.Vertical && isVerticalStackMode(vMode)) &&
+		fillPaint.Color.A >= 1.0-1e-6
+	tr := buildTextRenderDataEx(t, rc.fonts, rc.imgCache, 0, allowGlyphRuns)
 	drawCore := func(r *gfxgo.Recorder) {
+		for i := range tr.glyphRuns {
+			r.DrawGlyphRunOwned(tr.glyphRuns[i], fillPaint)
+		}
 		if !tr.glyphPath.Empty() {
 			if t.Emboss || t.Imprint {
 				off := math.Max(size*0.045, 0.45)
@@ -2931,7 +3337,8 @@ func makeSVGTextResolver(fonts *fontCatalog) func(context.Context, svg.TextSpan)
 // recordSceneImage 将位图、SVG或EMF/WMF图元（含裁剪、平铺、色彩特效与视觉效果）录制到gfxgo.Recorder
 // 入参: rec gfxgo命令录制器, img 场景图像图元, rc 场景编译状态
 func recordSceneImage(rec *gfxgo.Recorder, img *SceneImage, rc *renderContext) {
-	if img == nil || len(img.Data) == 0 || img.Bounds.Empty() {
+	hasPredecoded := img != nil && img.bitmap != nil && img.bitmap.surf != nil
+	if img == nil || (len(img.Data) == 0 && !hasPredecoded) || img.Bounds.Empty() {
 		return
 	}
 	opacity := img.Opacity
@@ -2942,7 +3349,7 @@ func recordSceneImage(rec *gfxgo.Recorder, img *SceneImage, rc *renderContext) {
 		opacity = 1
 	}
 	format := strings.ToLower(strings.TrimSpace(img.Format))
-	if format == "" {
+	if format == "" && len(img.Data) > 0 {
 		format = baseimg.Detect(img.Data)
 	}
 	hasMat := !img.Matrix.IsZero() && !img.Matrix.IsIdentity()
@@ -2993,7 +3400,31 @@ func recordSceneImage(rec *gfxgo.Recorder, img *SceneImage, rc *renderContext) {
 				}
 			}
 		default:
-			if bm, err := rc.imgCache.loadBitmapWithEffects(rc.ctx, img.Data, img.ImageEffects); err == nil && bm.surf != nil {
+			var bm *cachedBitmap
+			var err error
+			if hasPredecoded {
+				surf := img.bitmap.surf
+				rgba := surf.AsRGBA()
+				if hasPixelImageEffects(img.ImageEffects) {
+					if effSurf, effRGBA, eerr := applyImageColorEffectsSurface(rc.ctx, surf, img.ImageEffects); eerr == nil && effSurf != nil {
+						surf = effSurf
+						rgba = effRGBA
+					} else if eerr != nil {
+						err = eerr
+					}
+				}
+				if err == nil {
+					bm = &cachedBitmap{
+						surf:   surf,
+						rgba:   rgba,
+						format: format,
+						bytes:  max(int64(len(surf.Data)), 64),
+					}
+				}
+			} else {
+				bm, err = rc.imgCache.loadBitmapWithEffects(rc.ctx, img.Data, img.ImageEffects)
+			}
+			if err == nil && bm != nil && bm.surf != nil {
 				if img.ImageEffects != nil && img.ImageEffects.Tile {
 					surf := bm.surf
 					imgW, imgH := surf.Width, surf.Height
@@ -3525,6 +3956,124 @@ func estimateElementsBounds(elems []SceneElement, fonts *fontCatalog) gfxgo.Rect
 	return out
 }
 
+// renderRendererPages 复用Fork与共享缓存多核并发渲染指定页码并按r.fonts校验页数、串行安全回调结果
+// 入参: r 渲染器实例, ctx 取消Context, pages 目标0基页码列表（空切片表示全部页）, workers 页面并发Worker数（<=0时自动按CPU核数选择）, renderOne 单页渲染函数, fn 串行安全结果回调函数
+// 返回: error 参数、关闭、越界、取消或首个渲染/回调错误
+func renderRendererPages[T any](r *Renderer, ctx context.Context, pages []int, workers int, renderOne func(context.Context, *Renderer, int) (T, error), fn func(int, T) error) error {
+	if fn == nil {
+		return fmt.Errorf("%w: nil callback", ErrNilArgument)
+	}
+	rd, fonts, _, err := r.state()
+	if err != nil {
+		return err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	totalPages, err := rd.provider.pageCount(ctx, fonts)
+	if err != nil {
+		return err
+	}
+	targets := pages
+	if len(targets) == 0 {
+		targets = make([]int, totalPages)
+		for i := range totalPages {
+			targets[i] = i
+		}
+	} else {
+		for _, p := range targets {
+			if p < 0 || p >= totalPages {
+				return fmt.Errorf("%w: page index %d out of range [0,%d)", ErrOutOfRange, p, totalPages)
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	if workers <= 0 {
+		workers = runtime.GOMAXPROCS(0)
+	}
+	if workers > len(targets) {
+		workers = len(targets)
+	}
+	if workers <= 1 {
+		for _, p := range targets {
+			res, err := renderOne(ctx, r, p)
+			if err != nil {
+				return err
+			}
+			if err := fn(p, res); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var nextIdx atomic.Int64
+	var cbMu sync.Mutex
+	var errMu sync.Mutex
+	var firstErr error
+	recordErr := func(e error) {
+		if e == nil {
+			return
+		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = e
+			cancel()
+		}
+		errMu.Unlock()
+	}
+	invokeCallback := func(page int, res T) error {
+		cbMu.Lock()
+		defer cbMu.Unlock()
+		if err := runCtx.Err(); err != nil {
+			return err
+		}
+		return fn(page, res)
+	}
+	var wg sync.WaitGroup
+	for range workers {
+		workerRen, ferr := r.Fork(runCtx)
+		if ferr != nil {
+			recordErr(ferr)
+			break
+		}
+		workerRen.opts.Workers = 1
+		wg.Add(1)
+		go func(wr *Renderer) {
+			defer wg.Done()
+			defer wr.Close()
+			for {
+				i := int(nextIdx.Add(1) - 1)
+				if i >= len(targets) {
+					return
+				}
+				if err := runCtx.Err(); err != nil {
+					recordErr(err)
+					return
+				}
+				p := targets[i]
+				res, err := renderOne(runCtx, wr, p)
+				if err != nil {
+					recordErr(err)
+					return
+				}
+				if cbErr := invokeCallback(p, res); cbErr != nil {
+					recordErr(cbErr)
+					return
+				}
+			}
+		}(workerRen)
+	}
+	wg.Wait()
+	return firstErr
+}
+
 // Close 释放当前渲染器实例自身编码器状态，不关闭外部传入的只读Reader
 // 返回: error 关闭错误（始终为nil）
 func (r *Renderer) Close() error {
@@ -3574,18 +4123,24 @@ func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
 // 入参: ctx 取消Context
 // 返回: int 文档总页数, error 关闭、取消或解析错误
 func (r *Renderer) PageCount(ctx context.Context) (int, error) {
-	rd, _, _, err := r.state()
+	rd, fonts, _, err := r.state()
 	if err != nil {
 		return 0, err
 	}
-	return rd.PageCount(ctx)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return rd.provider.pageCount(ctx, fonts)
 }
 
 // PageSize 返回指定0基页码的逻辑页面宽高（单位pt）
 // 入参: ctx 取消Context, index 0基页码索引
 // 返回: float64 页面宽度pt, float64 页面高度pt, error 关闭、越界或取消错误
 func (r *Renderer) PageSize(ctx context.Context, index int) (float64, float64, error) {
-	rd, _, _, err := r.state()
+	rd, fonts, _, err := r.state()
 	if err != nil {
 		return 0, 0, err
 	}
@@ -3595,13 +4150,13 @@ func (r *Renderer) PageSize(ctx context.Context, index int) (float64, float64, e
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
 	}
-	return rd.provider.pageSize(ctx, index)
+	return rd.provider.pageSize(ctx, index, fonts)
 }
 
-// PageScene 构建并返回指定0基页码的统一矢量语义场景
-// 入参: ctx 取消Context, index 0基页码索引
+// pageSceneCore 内部构建指定0基页码的矢量语义场景并按需惰性物化字形轮廓
+// 入参: ctx 取消Context, index 0基页码索引, materializeOutlines 是否物化公开SceneGlyph.Outline
 // 返回: *PageScene 单页统一矢量语义场景, error 关闭、越界、取消或构建错误
-func (r *Renderer) PageScene(ctx context.Context, index int) (*PageScene, error) {
+func (r *Renderer) pageSceneCore(ctx context.Context, index int, materializeOutlines bool) (*PageScene, error) {
 	rd, fonts, _, err := r.state()
 	if err != nil {
 		return nil, err
@@ -3612,14 +4167,29 @@ func (r *Renderer) PageScene(ctx context.Context, index int) (*PageScene, error)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return rd.provider.pageScene(ctx, index, fonts)
+	scene, err := rd.provider.pageScene(ctx, index, fonts)
+	if err != nil {
+		return nil, err
+	}
+	if materializeOutlines {
+		_, shared := rd.provider.(*docxProvider)
+		scene = materializePageSceneOutlines(scene, shared)
+	}
+	return scene, nil
+}
+
+// PageScene 构建并返回指定0基页码的统一矢量语义场景
+// 入参: ctx 取消Context, index 0基页码索引
+// 返回: *PageScene 单页统一矢量语义场景, error 关闭、越界、取消或构建错误
+func (r *Renderer) PageScene(ctx context.Context, index int) (*PageScene, error) {
+	return r.pageSceneCore(ctx, index, true)
 }
 
 // PageText 提取并返回指定0基页码的结构化页面文本与定位片段
 // 入参: ctx 取消Context, index 0基页码索引
 // 返回: *PageText 结构化页面文本, error 关闭、越界、取消或提取错误
 func (r *Renderer) PageText(ctx context.Context, index int) (*PageText, error) {
-	scene, err := r.PageScene(ctx, index)
+	scene, err := r.pageSceneCore(ctx, index, false)
 	if err != nil {
 		return nil, err
 	}
@@ -3725,6 +4295,28 @@ func (r *Renderer) RenderPagePNGWithOptions(ctx context.Context, index int, w io
 	enc := r.pngEncoder
 	r.mu.Unlock()
 	return renderSceneToPNGCore(ctx, page, w, effOpts, fonts, warn, imgCache, enc)
+}
+
+// RenderPagesPNG 复用Fork与共享缓存多核并发渲染指定页码（pages为空时渲染全部页）并串行回调输出PNG字节
+// 入参: ctx 取消Context, pages 目标0基页码列表（空切片表示全部页）, workers 页面并发Worker数（<=0时自动按CPU核数选择）, fn 串行安全的结果回调函数
+// 返回: error 参数、关闭、越界、取消或首个渲染/回调错误
+func (r *Renderer) RenderPagesPNG(ctx context.Context, pages []int, workers int, fn func(page int, pngData []byte) error) error {
+	return renderRendererPages(r, ctx, pages, workers, func(c context.Context, wr *Renderer, p int) ([]byte, error) {
+		var buf bytes.Buffer
+		if err := wr.RenderPagePNG(c, p, &buf); err != nil {
+			return nil, err
+		}
+		return buf.Bytes(), nil
+	}, fn)
+}
+
+// RenderPages 复用Fork与共享缓存多核并发光栅化指定页码（pages为空时渲染全部页）并串行回调输出*image.RGBA
+// 入参: ctx 取消Context, pages 目标0基页码列表（空切片表示全部页）, workers 页面并发Worker数（<=0时自动按CPU核数选择）, fn 串行安全的结果回调函数
+// 返回: error 参数、关闭、越界、取消或首个渲染/回调错误
+func (r *Renderer) RenderPages(ctx context.Context, pages []int, workers int, fn func(page int, img *image.RGBA) error) error {
+	return renderRendererPages(r, ctx, pages, workers, func(c context.Context, wr *Renderer, p int) (*image.RGBA, error) {
+		return wr.RenderPage(c, p)
+	}, fn)
 }
 
 // RenderPageJPEG 将指定页码分带流式渲染并直连白底JPEG编码器写入输出流
@@ -4168,10 +4760,9 @@ func (c *renderImageCache) loadBitmapWithEffects(ctx context.Context, data []byt
 			close(call.done)
 			c.mu.Unlock()
 		}()
-		processed := applyImageColorEffects(base.ensureRGBA(), eff)
-		surf, serr := gfxgo.SurfaceFromRGBA(processed, gfxgo.SRGB())
+		surf, processed, ferr := applyImageColorEffectsSurface(context.WithoutCancel(ctx), base.surf, eff)
 		entry = base
-		if serr == nil && surf != nil {
+		if ferr == nil && surf != nil {
 			entry = &cachedBitmap{
 				surf:   surf,
 				rgba:   processed,
@@ -5856,7 +6447,7 @@ func (w *svgSceneWriter) writeTextAsPaths(t *SceneText, size, _ float64) {
 // writeImage 将位图按流式data URI嵌入或将EMF/WMF展开为SVG矢量元素（同步支持裁剪、倒影、特效与滤镜）
 // 入参: img 场景图像图元
 func (w *svgSceneWriter) writeImage(img *SceneImage) {
-	if img == nil || len(img.Data) == 0 || img.Bounds.Empty() {
+	if img == nil || (len(img.Data) == 0 && (img.bitmap == nil || img.bitmap.surf == nil)) || img.Bounds.Empty() {
 		return
 	}
 	if hasActiveEffects(img.Effects) && (img.Effects.Reflection != nil || hasScaledOuterShadow(img.Effects)) {
@@ -5868,9 +6459,19 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 		})
 		return
 	}
+	imgData := img.Data
+	if len(imgData) == 0 && img.bitmap != nil && img.bitmap.surf != nil {
+		if !w.opts.EmbedImages {
+			return
+		}
+		imgData = img.bitmap.encodePNG(w.pngEnc)
+		if len(imgData) == 0 {
+			return
+		}
+	}
 	format := strings.ToLower(strings.TrimSpace(img.Format))
 	if format == "" {
-		format = baseimg.Detect(img.Data)
+		format = baseimg.Detect(imgData)
 	}
 	fid := w.addEffectFilterDef(img.Effects, img.Bounds, 0)
 	if format == "emf" || format == "wmf" {
@@ -5919,7 +6520,7 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 		return
 	}
 	if img.ImageEffects != nil && img.ImageEffects.Tile {
-		if bm, err := decodeBitmapDirect(w.ctx, img.Data); err == nil {
+		if bm, err := decodeBitmapDirect(w.ctx, imgData); err == nil {
 			tileRGBA := applyImageColorEffects(bm.ensureRGBA(), img.ImageEffects)
 			if img.ImageEffects.TileFlip == "x" || img.ImageEffects.TileFlip == "y" || img.ImageEffects.TileFlip == "xy" {
 				tileRGBA = buildFlippedTileRGBA(tileRGBA, img.ImageEffects.TileFlip)
@@ -5980,7 +6581,7 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 			w.defs.Truncate(mark)
 		}
 	}
-	rawBytes, rgbaImg, mime := w.prepareImagePayload(img.Data, format, img.ImageEffects)
+	rawBytes, rgbaImg, mime := w.prepareImagePayload(imgData, format, img.ImageEffects)
 	if mime == "" {
 		return
 	}

@@ -16,9 +16,7 @@ package ooxgo
 
 import (
 	"bytes"
-	"encoding/xml"
 	"fmt"
-	"io"
 	"math"
 	"strconv"
 	"strings"
@@ -246,24 +244,25 @@ type ommlBoxLayout struct {
 	Elems []SceneElement
 }
 
-// ParseOMML 解析OMML XML字节(<m:oMath>或<m:oMathPara>)并返回公开MathFormula模型
+// ParseOMML 单遍严格校验并解析OMML XML字节(<m:oMath>或<m:oMathPara>)返回公开MathFormula模型
 // 入参: data OMML公式XML原始字节
 // 返回: *MathFormula 解析出的公式模型, error 解析失败错误
 func ParseOMML(data []byte) (*MathFormula, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, fmt.Errorf("%w: empty omml xml", ErrUnsupportedFormat)
 	}
-	dec := xml.NewDecoder(bytes.NewReader(data))
-	for {
-		_, err := dec.Token()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrUnsupportedFormat, err)
+	sc := newStrictXMLScanner(data)
+	var n *ommlNode
+	for sc.next() {
+		if n == nil && (sc.kind == xmlStart || sc.kind == xmlSelfClose) {
+			if sc.isLocal("oMathPara") || sc.isLocal("oMath") {
+				n = parseOMMLMath(sc)
+			}
 		}
 	}
-	n := parseOMMLBytes(data)
+	if sc.strictErr != nil {
+		return nil, fmt.Errorf("%w: %w", ErrUnsupportedFormat, sc.strictErr)
+	}
 	if n == nil {
 		return nil, fmt.Errorf("%w: missing oMath or oMathPara element", ErrUnsupportedFormat)
 	}

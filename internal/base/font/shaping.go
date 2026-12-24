@@ -284,7 +284,18 @@ type otContextRule struct {
 	records           []otSeqLookupRecord
 }
 
-// otGPOSLookup 保存单个已解析的GPOS查找表及其LookupFlag与MarkFilteringSet
+// otContextIndex 为上下文查找表构建首字形位图过滤与保序分桶索引
+type otContextIndex struct {
+	mask       [8]uint64
+	minGID     uint16
+	maxGID     uint16
+	allPass    bool
+	hasBuckets bool
+	byGlyph    map[uint16][]int
+	general    []int
+}
+
+// otGPOSLookup 保存单个已解析的GPOS查找表及其LookupFlag、MarkFilteringSet与上下文索引
 type otGPOSLookup struct {
 	lookupType    uint16
 	lookupFlag    uint16
@@ -294,21 +305,25 @@ type otGPOSLookup struct {
 	cursive       []gposCursiveSubtable
 	marks         []gposMarkAttachSubtable
 	context       []otContextRule
+	ctxIndex      *otContextIndex
 }
 
-// gposScriptData 保存单个脚本对应的GPOS必需定位查找表、字偶距查找表、CJK标点挤压表与快捷定位表集合
+// gposScriptData 保存单个脚本对应的GPOS必需定位查找表、字偶距查找表、CJK标点挤压表与预合并查找列表
 type gposScriptData struct {
-	features    map[string][]uint16
-	baseLookups []uint16
-	kernLookups []uint16
-	chwsLookups []uint16
-	vchwLookups []uint16
-	haltLookups []uint16
-	vhalLookups []uint16
-	pairs       []gposPairLookup
-	markBase    []gposMarkLookup
-	markLig     []gposMarkLookup
-	markMark    []gposMarkLookup
+	features            map[string][]uint16
+	baseLookups         []uint16
+	kernLookups         []uint16
+	chwsLookups         []uint16
+	vchwLookups         []uint16
+	haltLookups         []uint16
+	vhalLookups         []uint16
+	baseKernLookups     []uint16
+	baseChwsLookups     []uint16
+	baseKernChwsLookups []uint16
+	pairs               []gposPairLookup
+	markBase            []gposMarkLookup
+	markLig             []gposMarkLookup
+	markMark            []gposMarkLookup
 }
 
 // gposRunState 保存GPOS定位执行期间单个字形的设计空间偏移、附着关系与连笔链状态
@@ -341,6 +356,7 @@ type otGSUBLookup struct {
 	multiple      map[uint16][]uint16
 	ligatures     map[uint16][]otLigatureRule
 	context       []otContextRule
+	ctxIndex      *otContextIndex
 }
 
 // gsubScriptData 保存单个脚本对应的GSUB特征查找表集合
@@ -362,6 +378,10 @@ type otVorgEntry struct {
 // sfntShaping 聚合SFNT字体全部OpenType整形、定位、替换与竖排度量解析结果
 type sfntShaping struct {
 	hasGDEF            bool
+	hasMarks           bool
+	markMinGID         uint16
+	markMaxGID         uint16
+	markMask           [8]uint64
 	glyphClassDef      otClassDef
 	hasMarkAttachClass bool
 	markAttachClassDef otClassDef
@@ -535,6 +555,40 @@ func parseGDEFTable(gdef []byte, sh *sfntShaping) bool {
 		if cd, ok := parseClassDef(gdef[off:]); ok {
 			sh.hasGDEF = true
 			sh.glyphClassDef = cd
+			sh.markMinGID = 0xFFFF
+			switch cd.format {
+			case 1:
+				for i, cls := range cd.classes {
+					if cls == gdefClassMark {
+						g := cd.startGlyph + uint16(i)
+						sh.hasMarks = true
+						if g < sh.markMinGID {
+							sh.markMinGID = g
+						}
+						if g > sh.markMaxGID {
+							sh.markMaxGID = g
+						}
+						sh.markMask[(g>>6)&7] |= uint64(1) << (g & 63)
+					}
+				}
+			case 2:
+				for _, rg := range cd.ranges {
+					if rg.value != gdefClassMark {
+						continue
+					}
+					sh.hasMarks = true
+					if rg.start < sh.markMinGID {
+						sh.markMinGID = rg.start
+					}
+					if rg.end > sh.markMaxGID {
+						sh.markMaxGID = rg.end
+					}
+					for g := uint32(rg.start); g <= uint32(rg.end); g++ {
+						u := uint16(g)
+						sh.markMask[(u>>6)&7] |= uint64(1) << (u & 63)
+					}
+				}
+			}
 			okAny = true
 		}
 	}
@@ -1105,14 +1159,149 @@ func parseAllGPOSLookups(gpos []byte) []otGPOSLookup {
 			for _, sub := range subs {
 				lk.context = append(lk.context, parseContextRules(sub)...)
 			}
+			lk.ctxIndex = buildContextIndex(lk.context)
 		case gposTypeChaining:
 			for _, sub := range subs {
 				lk.context = append(lk.context, parseChainingContextRules(sub)...)
 			}
+			lk.ctxIndex = buildContextIndex(lk.context)
 		}
 		out[idx] = lk
 	}
 	return out
+}
+
+// buildContextIndex 为上下文或链式上下文规则切片构建首字形512位快速拒绝位图与保序分桶索引
+// 入参: rules 规则切片
+// 返回: *otContextIndex 规则首字形索引，空规则返回nil
+func buildContextIndex(rules []otContextRule) *otContextIndex {
+	if len(rules) == 0 {
+		return nil
+	}
+	idx := &otContextIndex{minGID: 0xFFFF}
+	useBuckets := len(rules) >= 8
+	var byGlyph map[uint16][]int
+	var general []int
+	if useBuckets {
+		byGlyph = make(map[uint16][]int, len(rules))
+	}
+	addBit := func(g uint16) {
+		if g < idx.minGID {
+			idx.minGID = g
+		}
+		if g > idx.maxGID {
+			idx.maxGID = g
+		}
+		idx.mask[(g>>6)&7] |= uint64(1) << (g & 63)
+	}
+	covCount := func(cov *otCoverage) int {
+		if cov.format == 1 {
+			return len(cov.glyphs)
+		}
+		if cov.format == 2 {
+			tot := 0
+			for _, rg := range cov.ranges {
+				if rg.end >= rg.start {
+					tot += int(rg.end-rg.start) + 1
+				}
+			}
+			return tot
+		}
+		return 0
+	}
+	addCovBits := func(cov *otCoverage, ruleIdx int, bucket bool) {
+		cnt := covCount(cov)
+		if cnt == 0 {
+			return
+		}
+		if cnt > 4096 {
+			idx.allPass = true
+			if bucket {
+				general = append(general, ruleIdx)
+			}
+			return
+		}
+		expandBucket := bucket && cnt <= 16
+		if bucket && !expandBucket {
+			general = append(general, ruleIdx)
+		}
+		if cov.format == 1 {
+			for _, g := range cov.glyphs {
+				addBit(g)
+				if expandBucket {
+					byGlyph[g] = append(byGlyph[g], ruleIdx)
+				}
+			}
+			return
+		}
+		for _, rg := range cov.ranges {
+			for g := uint32(rg.start); g <= uint32(rg.end); g++ {
+				u := uint16(g)
+				addBit(u)
+				if expandBucket {
+					byGlyph[u] = append(byGlyph[u], ruleIdx)
+				}
+			}
+		}
+	}
+	for i := range rules {
+		r := &rules[i]
+		switch r.mode {
+		case otMatchGlyph:
+			if len(r.inputIDs) > 0 {
+				g0 := r.inputIDs[0]
+				addBit(g0)
+				if useBuckets {
+					byGlyph[g0] = append(byGlyph[g0], i)
+				}
+			}
+		case otMatchCoverage:
+			if len(r.inputCov) > 0 {
+				addCovBits(&r.inputCov[0], i, useBuckets)
+			}
+		case otMatchClass:
+			addCovBits(&r.firstCov, i, useBuckets)
+		default:
+			idx.allPass = true
+			if useBuckets {
+				general = append(general, i)
+			}
+		}
+	}
+	if useBuckets {
+		idx.hasBuckets = true
+		idx.byGlyph = byGlyph
+		idx.general = general
+	}
+	return idx
+}
+
+// mergeSortedLookups 将多个已排序查找表索引切片合并去重为升序只读切片
+// 入参: lists 待合并的有序查找表索引切片列表
+// 返回: []uint16 合并排序去重后的查找表索引切片
+func mergeSortedLookups(lists ...[]uint16) []uint16 {
+	total := 0
+	nonEmpty := 0
+	var single []uint16
+	for _, l := range lists {
+		if len(l) > 0 {
+			total += len(l)
+			nonEmpty++
+			single = l
+		}
+	}
+	if nonEmpty == 0 {
+		return nil
+	}
+	if nonEmpty == 1 {
+		return single
+	}
+	out := make([]uint16, 0, total)
+	for _, l := range lists {
+		out = append(out, l...)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // fallbackOpenTypeScriptTag 返回OpenType v2与v1复杂脚本标签的配对回退标签
@@ -1157,6 +1346,9 @@ func parseGPOSScriptData(gpos []byte, lookups []otGPOSLookup, allowedFeatures ma
 	data.haltLookups = featMap["halt"]
 	data.vhalLookups = featMap["vhal"]
 	data.baseLookups = mergeFeatureLookups(featMap, "dist", "curs", "mark", "mkmk", "abvm", "blwm")
+	data.baseKernLookups = mergeSortedLookups(data.baseLookups, data.kernLookups)
+	data.baseChwsLookups = mergeSortedLookups(data.baseLookups, data.chwsLookups)
+	data.baseKernChwsLookups = mergeSortedLookups(data.baseLookups, data.kernLookups, data.chwsLookups)
 	if kernIdx := mergeFeatureLookups(featMap, "kern", "dist"); len(kernIdx) > 0 {
 		for _, idx := range kernIdx {
 			if lookups[idx].lookupType != gposTypePair || len(lookups[idx].pairs) == 0 {
@@ -1467,10 +1659,12 @@ func parseAllGSUBLookups(gsub []byte) []otGSUBLookup {
 			for _, sub := range subs {
 				lk.context = append(lk.context, parseContextRules(sub)...)
 			}
+			lk.ctxIndex = buildContextIndex(lk.context)
 		case gsubTypeChaining:
 			for _, sub := range subs {
 				lk.context = append(lk.context, parseChainingContextRules(sub)...)
 			}
+			lk.ctxIndex = buildContextIndex(lk.context)
 		}
 		out[idx] = lk
 	}
@@ -2533,10 +2727,32 @@ func (s *sfntShaping) prevActiveIndex(gidAt func(int) uint16, pos int, lookupFla
 	return -1
 }
 
-// matchContextRule 按LookupFlag在指定位置校验单条Format 1/2/3上下文或链式上下文规则并返回匹配的输入位置数组
-// 入参: rule 待匹配上下文规则, n 序列长度, gidAt 按下标取GID的回调, pos 当前位置, lookupFlag LookupFlag标志位, markFilterSet MarkFilteringSet索引
+// candidates 根据首字形编号执行512位快速拒绝并返回按原顺序排列的分桶与通用候选规则下标切片
+// 入参: g0 当前位置的首字形编号
+// 返回: []int 精确分桶候选下标, []int 通用候选下标, bool 是否可能存在匹配规则
+func (ci *otContextIndex) candidates(g0 uint16) ([]int, []int, bool) {
+	if ci == nil {
+		return nil, nil, true
+	}
+	if !ci.allPass {
+		if g0 < ci.minGID || g0 > ci.maxGID || ci.mask[(g0>>6)&7]&(uint64(1)<<(g0&63)) == 0 {
+			return nil, nil, false
+		}
+	}
+	if !ci.hasBuckets {
+		return nil, nil, true
+	}
+	b := ci.byGlyph[g0]
+	if len(b) == 0 && len(ci.general) == 0 {
+		return nil, nil, false
+	}
+	return b, ci.general, true
+}
+
+// matchContextRule 按LookupFlag在指定位置校验单条Format 1/2/3上下文或链式上下文规则并优先复用栈缓冲返回匹配下标
+// 入参: rule 待匹配上下文规则, n 序列长度, gidAt 按下标取GID的回调, pos 当前位置, lookupFlag LookupFlag标志位, markFilterSet MarkFilteringSet索引, buf 可复用输入位置缓冲
 // 返回: []int 匹配到的输入序列下标列表, bool 是否匹配成功
-func (s *sfntShaping) matchContextRule(rule *otContextRule, n int, gidAt func(int) uint16, pos int, lookupFlag, markFilterSet uint16) ([]int, bool) {
+func (s *sfntShaping) matchContextRule(rule *otContextRule, n int, gidAt func(int) uint16, pos int, lookupFlag, markFilterSet uint16, buf []int) ([]int, bool) {
 	var inLen, btLen, laLen int
 	switch rule.mode {
 	case otMatchCoverage:
@@ -2565,7 +2781,12 @@ func (s *sfntShaping) matchContextRule(rule *otContextRule, n int, gidAt func(in
 			return nil, false
 		}
 	}
-	inPos := make([]int, inLen)
+	var inPos []int
+	if inLen <= cap(buf) {
+		inPos = buf[:inLen]
+	} else {
+		inPos = make([]int, inLen)
+	}
 	inPos[0] = pos
 	cur := pos
 	for j := 1; j < inLen; j++ {
@@ -2749,11 +2970,14 @@ func (s *sfntShaping) kerningForScript(script string, leftGID, rightGID uint16) 
 	return float64(int(d.xAdvance1) + int(d.xPlacement2))
 }
 
-// isMarkGlyph 按GDEF GlyphClassDef判断字形是否属于组合附标类
+// isMarkGlyph 按GDEF GlyphClassDef与512位附标过滤位图判断字形是否属于组合附标类
 // 入参: gid 字形编号
 // 返回: bool 是否为组合附标字形
 func (s *sfntShaping) isMarkGlyph(gid uint16) bool {
-	if s == nil || !s.hasGDEF {
+	if s == nil || !s.hasMarks {
+		return false
+	}
+	if gid < s.markMinGID || gid > s.markMaxGID || s.markMask[(gid>>6)&7]&(uint64(1)<<(gid&63)) == 0 {
 		return false
 	}
 	return s.glyphClassDef.lookup(gid) == gdefClassMark
@@ -2985,10 +3209,15 @@ func (s *sfntShaping) applyGPOSLookupAt(gids []uint16, compIdxs []int, state []g
 			}
 		}
 	case gposTypeContext, gposTypeChaining:
-		for i := range lk.context {
-			inPos, ok := s.matchContextRule(&lk.context[i], len(gids), gidAt, pos, lk.lookupFlag, lk.markFilterSet)
+		bIdxs, gIdxs, mayHit := lk.ctxIndex.candidates(gids[pos])
+		if !mayHit {
+			return 1, false
+		}
+		var posBuf [16]int
+		tryRule := func(i int) (int, bool) {
+			inPos, ok := s.matchContextRule(&lk.context[i], len(gids), gidAt, pos, lk.lookupFlag, lk.markFilterSet, posBuf[:0])
 			if !ok {
-				continue
+				return 1, false
 			}
 			applied := false
 			for _, rec := range lk.context[i].records {
@@ -3001,6 +3230,33 @@ func (s *sfntShaping) applyGPOSLookupAt(gids []uint16, compIdxs []int, state []g
 			if applied {
 				return inPos[len(inPos)-1] - pos + 1, true
 			}
+			return 1, false
+		}
+		if lk.ctxIndex == nil || !lk.ctxIndex.hasBuckets {
+			for i := range lk.context {
+				if step, hit := tryRule(i); hit {
+					return step, true
+				}
+			}
+		} else {
+			bi, gi := 0, 0
+			for bi < len(bIdxs) || gi < len(gIdxs) {
+				var i int
+				if gi >= len(gIdxs) || (bi < len(bIdxs) && bIdxs[bi] < gIdxs[gi]) {
+					i = bIdxs[bi]
+					bi++
+				} else if bi >= len(bIdxs) || gIdxs[gi] < bIdxs[bi] {
+					i = gIdxs[gi]
+					gi++
+				} else {
+					i = bIdxs[bi]
+					bi++
+					gi++
+				}
+				if step, hit := tryRule(i); hit {
+					return step, true
+				}
+			}
 		}
 	}
 	return 1, false
@@ -3010,28 +3266,68 @@ func (s *sfntShaping) applyGPOSLookupAt(gids []uint16, compIdxs []int, state []g
 // 入参: script OpenType脚本标签, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引（可为nil）, unitsPerEm 字体每EM设计单位数, enableKern 是否启用GPOS kern与传统kern表字偶距
 // 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
 func (s *sfntShaping) applyGPOS(script string, gids []uint16, advances []float64, compIdxs []int, unitsPerEm float64, enableKern bool) []GlyphPos {
-	return s.applyGPOSWithFeatures(script, gids, advances, compIdxs, unitsPerEm, enableKern, "chws")
+	return s.applyGPOSWithFeaturesInto(nil, script, gids, advances, compIdxs, unitsPerEm, enableKern, "chws")
 }
 
 // applyGPOSWithFeatures 对整段字形序列执行必需GPOS定位、可选kern与指定额外GPOS特性（如chws/vchw/halt/vhal）
 // 入参: script OpenType脚本标签, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引, unitsPerEm 每EM设计单位数, enableKern 是否启用字偶距, extraFeatures 额外启用的GPOS特性标签列表
 // 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
 func (s *sfntShaping) applyGPOSWithFeatures(script string, gids []uint16, advances []float64, compIdxs []int, unitsPerEm float64, enableKern bool, extraFeatures ...string) []GlyphPos {
+	return s.applyGPOSWithFeaturesInto(nil, script, gids, advances, compIdxs, unitsPerEm, enableKern, extraFeatures...)
+}
+
+// applyGPOSWithFeaturesInto 对整段字形序列执行GPOS定位并优先复用调用方缓冲与128槽栈状态数组消除堆分配
+// 入参: dst 可复用输出缓冲, script OpenType脚本标签, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引, unitsPerEm 每EM设计单位数, enableKern 是否启用字偶距, extraFeatures 额外启用的GPOS特性标签列表
+// 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
+func (s *sfntShaping) applyGPOSWithFeaturesInto(dst []GlyphPos, script string, gids []uint16, advances []float64, compIdxs []int, unitsPerEm float64, enableKern bool, extraFeatures ...string) []GlyphPos {
 	n := len(gids)
-	out := make([]GlyphPos, n)
+	var out []GlyphPos
+	if cap(dst) >= n {
+		out = dst[:n]
+		clear(out)
+	} else {
+		out = make([]GlyphPos, n)
+	}
 	if s == nil || n == 0 {
 		return out
 	}
 	sd := s.gposForScript(script)
-	hasBase := sd != nil && len(sd.baseLookups) > 0
+	var lookups []uint16
 	hasKernGPOS := enableKern && sd != nil && len(sd.kernLookups) > 0
-	var extraLookups []uint16
-	if sd != nil && len(sd.features) > 0 && len(extraFeatures) > 0 {
-		extraLookups = mergeFeatureLookups(sd.features, extraFeatures...)
+	if sd != nil {
+		switch {
+		case len(extraFeatures) == 0:
+			if enableKern {
+				lookups = sd.baseKernLookups
+			} else {
+				lookups = sd.baseLookups
+			}
+		case len(extraFeatures) == 1 && extraFeatures[0] == "chws":
+			if enableKern {
+				lookups = sd.baseKernChwsLookups
+			} else {
+				lookups = sd.baseChwsLookups
+			}
+		default:
+			var extraLookups []uint16
+			if len(sd.features) > 0 {
+				extraLookups = mergeFeatureLookups(sd.features, extraFeatures...)
+			}
+			if len(extraLookups) == 0 {
+				if enableKern {
+					lookups = sd.baseKernLookups
+				} else {
+					lookups = sd.baseLookups
+				}
+			} else if enableKern {
+				lookups = mergeSortedLookups(sd.baseKernLookups, extraLookups)
+			} else {
+				lookups = mergeSortedLookups(sd.baseLookups, extraLookups)
+			}
+		}
 	}
-	hasExtra := len(extraLookups) > 0
 	useLegacyKern := enableKern && !hasKernGPOS && len(s.kernTables) > 0
-	if !hasBase && !hasKernGPOS && !hasExtra && !useLegacyKern {
+	if len(lookups) == 0 && !useLegacyKern {
 		return out
 	}
 	if unitsPerEm <= 0 {
@@ -3039,7 +3335,13 @@ func (s *sfntShaping) applyGPOSWithFeatures(script string, gids []uint16, advanc
 	}
 	toDesign := unitsPerEm / 1000.0
 	toEM := 1000.0 / unitsPerEm
-	state := make([]gposRunState, n)
+	var stateStack [128]gposRunState
+	var state []gposRunState
+	if n <= len(stateStack) {
+		state = stateStack[:n]
+	} else {
+		state = make([]gposRunState, n)
+	}
 	for i := 0; i < n; i++ {
 		adv := 0.0
 		if i < len(advances) {
@@ -3047,9 +3349,9 @@ func (s *sfntShaping) applyGPOSWithFeatures(script string, gids []uint16, advanc
 		}
 		state[i] = gposRunState{origAdv: adv, attachParent: -1, cursiveNext: -1}
 	}
-	runLookup := func(lkIdx uint16) {
+	for _, lkIdx := range lookups {
 		if int(lkIdx) >= len(s.gposLookups) {
-			return
+			continue
 		}
 		for pos := 0; pos < n; {
 			step, _ := s.applyGPOSLookupAt(gids, compIdxs, state, pos, lkIdx, 0)
@@ -3057,48 +3359,6 @@ func (s *sfntShaping) applyGPOSWithFeatures(script string, gids []uint16, advanc
 				step = 1
 			}
 			pos += step
-		}
-	}
-	if !hasExtra {
-		if hasBase && hasKernGPOS {
-			bi, ki := 0, 0
-			for bi < len(sd.baseLookups) || ki < len(sd.kernLookups) {
-				var lkIdx uint16
-				if ki >= len(sd.kernLookups) || (bi < len(sd.baseLookups) && sd.baseLookups[bi] < sd.kernLookups[ki]) {
-					lkIdx = sd.baseLookups[bi]
-					bi++
-				} else if bi >= len(sd.baseLookups) || sd.kernLookups[ki] < sd.baseLookups[bi] {
-					lkIdx = sd.kernLookups[ki]
-					ki++
-				} else {
-					lkIdx = sd.baseLookups[bi]
-					bi++
-					ki++
-				}
-				runLookup(lkIdx)
-			}
-		} else if hasBase {
-			for _, lkIdx := range sd.baseLookups {
-				runLookup(lkIdx)
-			}
-		} else if hasKernGPOS {
-			for _, lkIdx := range sd.kernLookups {
-				runLookup(lkIdx)
-			}
-		}
-	} else {
-		merged := make([]uint16, 0, len(sd.baseLookups)+len(sd.kernLookups)+len(extraLookups))
-		if hasBase {
-			merged = append(merged, sd.baseLookups...)
-		}
-		if hasKernGPOS {
-			merged = append(merged, sd.kernLookups...)
-		}
-		merged = append(merged, extraLookups...)
-		slices.Sort(merged)
-		merged = slices.Compact(merged)
-		for _, lkIdx := range merged {
-			runLookup(lkIdx)
 		}
 	}
 	if useLegacyKern {
@@ -3458,10 +3718,15 @@ func (s *sfntShaping) applyLookupAtInfo(items []ShapedGlyph, pos int, lkIdx uint
 			return out, 1 + emittedMarks, true
 		}
 	case gsubTypeContext, gsubTypeChaining:
-		for i := range lk.context {
-			inPos, ok := s.matchContextRule(&lk.context[i], len(items), gidAt, pos, lk.lookupFlag, lk.markFilterSet)
+		bIdxs, gIdxs, mayHit := lk.ctxIndex.candidates(items[pos].GID)
+		if !mayHit {
+			return items, 1, false
+		}
+		var posBuf [16]int
+		tryRule := func(i int) ([]ShapedGlyph, int, bool) {
+			inPos, ok := s.matchContextRule(&lk.context[i], len(items), gidAt, pos, lk.lookupFlag, lk.markFilterSet, posBuf[:0])
 			if !ok {
-				continue
+				return items, 1, false
 			}
 			cur := items
 			applied := false
@@ -3496,6 +3761,33 @@ func (s *sfntShaping) applyLookupAtInfo(items []ShapedGlyph, pos int, lkIdx uint
 				}
 				return cur, step, true
 			}
+			return items, 1, false
+		}
+		if lk.ctxIndex == nil || !lk.ctxIndex.hasBuckets {
+			for i := range lk.context {
+				if out, step, hit := tryRule(i); hit {
+					return out, step, true
+				}
+			}
+		} else {
+			bi, gi := 0, 0
+			for bi < len(bIdxs) || gi < len(gIdxs) {
+				var i int
+				if gi >= len(gIdxs) || (bi < len(bIdxs) && bIdxs[bi] < gIdxs[gi]) {
+					i = bIdxs[bi]
+					bi++
+				} else if bi >= len(bIdxs) || gIdxs[gi] < bIdxs[bi] {
+					i = gIdxs[gi]
+					gi++
+				} else {
+					i = bIdxs[bi]
+					bi++
+					gi++
+				}
+				if out, step, hit := tryRule(i); hit {
+					return out, step, true
+				}
+			}
 		}
 	}
 	return items, 1, false
@@ -3505,7 +3797,19 @@ func (s *sfntShaping) applyLookupAtInfo(items []ShapedGlyph, pos int, lkIdx uint
 // 入参: script OpenType脚本标签, gids 输入字形编号序列, featureTags 特征标签列表
 // 返回: []ShapedGlyph 替换后的带元数据字形序列
 func (s *sfntShaping) applyScriptFeaturesWithInfo(script string, gids []uint16, featureTags ...string) []ShapedGlyph {
-	cur := make([]ShapedGlyph, len(gids))
+	return s.applyScriptFeaturesWithInfoInto(nil, script, gids, featureTags...)
+}
+
+// applyScriptFeaturesWithInfoInto 按指定脚本顺序执行GSUB特征集合并优先复用调用方缓冲返回带元数据字形序列
+// 入参: dst 可复用输出缓冲, script OpenType脚本标签, gids 输入字形编号序列, featureTags 特征标签列表
+// 返回: []ShapedGlyph 替换后的带元数据字形序列
+func (s *sfntShaping) applyScriptFeaturesWithInfoInto(dst []ShapedGlyph, script string, gids []uint16, featureTags ...string) []ShapedGlyph {
+	var cur []ShapedGlyph
+	if cap(dst) >= len(gids) {
+		cur = dst[:len(gids)]
+	} else {
+		cur = make([]ShapedGlyph, len(gids))
+	}
 	for i, g := range gids {
 		cur[i] = ShapedGlyph{GID: g, SourceIndex: i, SourceEnd: i + 1, CompIndex: -1}
 	}

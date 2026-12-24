@@ -146,6 +146,7 @@ type readerConfig struct {
 	password         []byte
 	fontOpts         FontOptions
 	warning          WarningFunc
+	sharedFonts      *fontCatalog
 	strict           bool
 	skipIntegrity    bool
 	skipHiddenSlides bool
@@ -170,8 +171,8 @@ type writeConfig struct {
 
 // documentProvider 定义DOCX/XLSX/PPTX具体文档引擎与顶层Reader解耦的内部Interface
 type documentProvider interface {
-	pageCount(ctx context.Context) (int, error)
-	pageSize(ctx context.Context, index int) (float64, float64, error)
+	pageCount(ctx context.Context, fonts *fontCatalog) (int, error)
+	pageSize(ctx context.Context, index int, fonts *fontCatalog) (float64, float64, error)
 	pageScene(ctx context.Context, index int, fonts *fontCatalog) (*PageScene, error)
 	extractText(ctx context.Context) (string, error)
 	outlines(ctx context.Context) ([]OutlineItem, error)
@@ -492,6 +493,8 @@ func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReaderO
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	fonts := newFontCatalogWithOptions(cfg.fontOpts, cfg.warning)
+	cfg.sharedFonts = fonts
 	var provider documentProvider
 	switch format {
 	case FormatDOCX:
@@ -506,7 +509,6 @@ func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReaderO
 	if err != nil {
 		return nil, err
 	}
-	fonts := newFontCatalogWithOptions(cfg.fontOpts, cfg.warning)
 	return &Reader{
 		pkg:       pkg,
 		format:    format,
@@ -831,7 +833,7 @@ func (r *Reader) PageCount(ctx context.Context) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	return r.provider.pageCount(ctx)
+	return r.provider.pageCount(ctx, r.fonts)
 }
 
 // PageSize 返回指定索引页面的宽高尺寸（磅）并在关闭后返回os.ErrClosed
@@ -847,7 +849,7 @@ func (r *Reader) PageSize(ctx context.Context, index int) (float64, float64, err
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
 	}
-	return r.provider.pageSize(ctx, index)
+	return r.provider.pageSize(ctx, index, r.fonts)
 }
 
 // PageScene 返回指定索引页面的矢量场景树并在关闭后返回os.ErrClosed
@@ -863,7 +865,12 @@ func (r *Reader) PageScene(ctx context.Context, index int) (*PageScene, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return r.provider.pageScene(ctx, index, r.fonts)
+	scene, err := r.provider.pageScene(ctx, index, r.fonts)
+	if err != nil {
+		return nil, err
+	}
+	_, shared := r.provider.(*docxProvider)
+	return materializePageSceneOutlines(scene, shared), nil
 }
 
 // ExtractText 提取文档全部纯文本内容

@@ -845,20 +845,25 @@ type FontOptions struct {
 	DisableSystem bool
 }
 
-// positionedGlyph 表示完成字符映射、连字、字偶距、附标定位与彩色信息提取后的单个字形结果
-type positionedGlyph struct {
-	Face          *basefont.Face
-	GID           uint16
-	X             float64
-	XOffset       float64
-	YOffset       float64
-	Advance       float64
-	Rune          rune
-	Cluster       string
+// positionedGlyphColor 保存彩色字形（COLR/CBDT/sbix/SVG）的可选冷载荷以保持常规单色positionedGlyph紧凑
+type positionedGlyphColor struct {
 	ColorLayers   []basefont.ColorGlyphLayer
 	BitmapData    []byte
 	BitmapFormat  string
 	BitmapMetrics SceneColorGlyphMetrics
+}
+
+// positionedGlyph 表示完成字符映射、连字、字偶距、附标定位与可选彩色信息提取后的单个字形结果
+type positionedGlyph struct {
+	Face    *basefont.Face
+	Cluster string
+	Color   *positionedGlyphColor
+	X       float64
+	XOffset float64
+	YOffset float64
+	Advance float64
+	Rune    rune
+	GID     uint16
 }
 
 // verticalGlyphMetrics 描述单个字形在竖排模式下的替换字形、竖直步进、标点模式与定位参数
@@ -922,23 +927,49 @@ type embeddedFontEntry struct {
 	face     *basefont.Face
 }
 
+// fontLineMetricsKey 按原始族名、字重与粗斜体标识1000-EM行度量缓存键
+type fontLineMetricsKey struct {
+	family string
+	weight int
+	bold   bool
+	italic bool
+}
+
+// fontLineMetricsVal 保存归一化到1000-EM空间的上升高度、下降深度与外行距缓存值
+type fontLineMetricsVal struct {
+	asc1000  float64
+	desc1000 float64
+	gap1000  float64
+}
+
+// resolvedFontStyle 缓存原始族名与样式解析后的规范化族名及有效字重粗斜体结果
+type resolvedFontStyle struct {
+	fam       string
+	norm      string
+	effWeight int
+	effBold   bool
+	effItalic bool
+}
+
 // fontCatalog 提供并发安全的文档内嵌、用户回调、文件系统、目录与系统字体目录
 type fontCatalog struct {
-	id             uint64
-	opts           FontOptions
-	lookup         FontLookupFunc
-	disableSystem  bool
-	warning        WarningFunc
-	fsResolver     *basefont.Resolver
-	dirResolver    *basefont.Resolver
-	resolver       *basefont.Resolver
-	mu             sync.RWMutex
-	embedded       map[fontStyleKey]*basefont.Face
-	embeddedList   []embeddedFontEntry
-	parsedByHash   map[fontBlobKey]*basefont.Face
-	resolveCache   map[fontStyleKey]*basefont.Face
-	runeCache      map[fontRuneKey]resolvedGlyph
-	warnedFallback map[string]bool
+	id               uint64
+	opts             FontOptions
+	lookup           FontLookupFunc
+	disableSystem    bool
+	warning          WarningFunc
+	fsResolver       *basefont.Resolver
+	dirResolver      *basefont.Resolver
+	resolver         *basefont.Resolver
+	mu               sync.RWMutex
+	embedded         map[fontStyleKey]*basefont.Face
+	embeddedList     []embeddedFontEntry
+	parsedByHash     map[fontBlobKey]*basefont.Face
+	resolveCache     map[fontStyleKey]*basefont.Face
+	runeCache        map[fontRuneKey]resolvedGlyph
+	lineMetricsCache map[fontLineMetricsKey]fontLineMetricsVal
+	styleCache       map[fontLineMetricsKey]resolvedFontStyle
+	warnedFallback   map[string]bool
 }
 
 // cloneFontOptions 深拷贝FontOptions中的切片字段以避免调用方后续修改引发数据竞争
@@ -970,21 +1001,23 @@ func newFontCatalogWithOptions(opts FontOptions, warn WarningFunc) *fontCatalog 
 	}
 	var sysRes *basefont.Resolver
 	if !cp.DisableSystem {
-		sysRes = basefont.NewResolver(basefont.Options{DisableSystem: false})
+		sysRes = basefont.DefaultSystemResolver()
 	}
 	return &fontCatalog{
-		id:            nextFontCatalogID.Add(1),
-		opts:          cp,
-		lookup:        cp.Lookup,
-		disableSystem: cp.DisableSystem,
-		warning:       warn,
-		fsResolver:    fsRes,
-		dirResolver:   dirRes,
-		resolver:      sysRes,
-		embedded:      make(map[fontStyleKey]*basefont.Face),
-		parsedByHash:  make(map[fontBlobKey]*basefont.Face),
-		resolveCache:  make(map[fontStyleKey]*basefont.Face),
-		runeCache:     make(map[fontRuneKey]resolvedGlyph),
+		id:               nextFontCatalogID.Add(1),
+		opts:             cp,
+		lookup:           cp.Lookup,
+		disableSystem:    cp.DisableSystem,
+		warning:          warn,
+		fsResolver:       fsRes,
+		dirResolver:      dirRes,
+		resolver:         sysRes,
+		embedded:         make(map[fontStyleKey]*basefont.Face),
+		parsedByHash:     make(map[fontBlobKey]*basefont.Face),
+		resolveCache:     make(map[fontStyleKey]*basefont.Face),
+		runeCache:        make(map[fontRuneKey]resolvedGlyph),
+		lineMetricsCache: make(map[fontLineMetricsKey]fontLineMetricsVal),
+		styleCache:       make(map[fontLineMetricsKey]resolvedFontStyle),
 	}
 }
 
@@ -993,6 +1026,18 @@ func newFontCatalogWithOptions(opts FontOptions, warn WarningFunc) *fontCatalog 
 // 返回: string 规范化后的字体查找键
 func normalizeFontFamily(family string) string {
 	cleaned := basefont.StripSubsetPrefix(strings.TrimSpace(family))
+	cleanASCII := true
+	for i := 0; i < len(cleaned); i++ {
+		b := cleaned[i]
+		if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+			continue
+		}
+		cleanASCII = false
+		break
+	}
+	if cleanASCII {
+		return cleaned
+	}
 	return strings.ToLower(fontFamilyReplacer.Replace(cleaned))
 }
 
@@ -1037,6 +1082,16 @@ func officeAliasCandidates(family string) []string {
 // 返回: string 对应的默认东亚字体族名
 func cjkFamilyForLatinFont(family string) string {
 	return latinOnlyOfficeCJKFallback[normalizeFontFamily(family)]
+}
+
+// isCombiningMarkRune 快速判断码点是否为非占位组合附标(Mn/Me)，对ASCII与CJK常用汉字零查表直接拒绝
+// 入参: r 待判断Unicode码点
+// 返回: bool 是否属于组合附标类别
+func isCombiningMarkRune(r rune) bool {
+	if r < 0x0300 || (r >= 0x4E00 && r <= 0x9FFF) || (r >= 0x3400 && r <= 0x4DBF) {
+		return false
+	}
+	return unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r)
 }
 
 // isCJKRune 判断Unicode码点是否属于中日韩表意文字、部首、注音、兼容汉字或全角/竖排标点区间
@@ -2565,6 +2620,64 @@ func isBreakableWordRune(r rune) bool {
 	return r == '\'' || r == 0x2019 || r == '_'
 }
 
+// appendLineBreakTokens 按UAX #14、UAX #29字形簇与连字符/不间断空格规则将文本拆分为可折行片段追加至dst，零中间切片直切原串
+// 入参: dst 可复用输出切片, s 输入文本字符串
+// 返回: []string 追加后的可折行词元切片
+func appendLineBreakTokens(dst []string, s string) []string {
+	if s == "" {
+		return dst
+	}
+	wordStart := -1
+	pos := 0
+	for pos < len(s) {
+		cl, _ := nextGraphemeCluster(s[pos:])
+		nextPos := pos + len(cl)
+		r0, _ := utf8.DecodeRuneInString(cl)
+		if r0 == '\r' || r0 == '\n' {
+			if wordStart >= 0 {
+				dst = append(dst, s[wordStart:pos])
+				wordStart = -1
+			}
+			dst = append(dst, cl)
+			pos = nextPos
+			continue
+		}
+		if r0 == 0x00A0 || r0 == 0x2011 || r0 == 0x2060 {
+			if wordStart < 0 {
+				wordStart = pos
+			}
+			pos = nextPos
+			continue
+		}
+		if r0 == '-' || r0 == 0x2010 {
+			if wordStart < 0 {
+				wordStart = pos
+			}
+			dst = append(dst, s[wordStart:nextPos])
+			wordStart = -1
+			pos = nextPos
+			continue
+		}
+		if isBreakableWordRune(r0) {
+			if wordStart < 0 {
+				wordStart = pos
+			}
+			pos = nextPos
+			continue
+		}
+		if wordStart >= 0 {
+			dst = append(dst, s[wordStart:pos])
+			wordStart = -1
+		}
+		dst = append(dst, cl)
+		pos = nextPos
+	}
+	if wordStart >= 0 {
+		dst = append(dst, s[wordStart:])
+	}
+	return dst
+}
+
 // splitLineBreakTokens 按UAX #14、UAX #29字形簇与连字符/不间断空格规则将文本拆分为可折行片段列表
 // 入参: s 输入文本字符串
 // 返回: []string 可折行词元切片
@@ -2572,47 +2685,7 @@ func splitLineBreakTokens(s string) []string {
 	if s == "" {
 		return nil
 	}
-	clusters := splitGraphemeClusters(s)
-	var out []string
-	var cur strings.Builder
-	inWord := false
-	flush := func() {
-		if cur.Len() > 0 {
-			out = append(out, cur.String())
-			cur.Reset()
-		}
-		inWord = false
-	}
-	for _, cl := range clusters {
-		r0, _ := utf8.DecodeRuneInString(cl)
-		if r0 == '\r' || r0 == '\n' {
-			flush()
-			out = append(out, cl)
-			continue
-		}
-		if r0 == 0x00A0 || r0 == 0x2011 || r0 == 0x2060 {
-			cur.WriteString(cl)
-			inWord = true
-			continue
-		}
-		if r0 == '-' || r0 == 0x2010 {
-			cur.WriteString(cl)
-			flush()
-			continue
-		}
-		if isBreakableWordRune(r0) {
-			if !inWord && cur.Len() > 0 {
-				flush()
-			}
-			cur.WriteString(cl)
-			inWord = true
-			continue
-		}
-		flush()
-		out = append(out, cl)
-	}
-	flush()
-	return out
+	return appendLineBreakTokens(make([]string, 0, min(len(s), 64)), s)
 }
 
 // isSFNTHeader 判断字节切片是否以SFNT/TTC或裸CFF字体头开始
@@ -3693,6 +3766,7 @@ func (c *fontCatalog) registerEmbedded(family, style string, data []byte, odttfG
 	})
 	clear(c.resolveCache)
 	clear(c.runeCache)
+	clear(c.lineMetricsCache)
 	c.mu.Unlock()
 	return nil
 }
@@ -4204,6 +4278,42 @@ func (c *fontCatalog) measureRunesWithWeight(family string, weight int, bold, it
 	return c.measureRunesWithOpenType(family, weight, bold, italic, sizePt, text, rtl, nil)
 }
 
+// resolveCachedStyle 查询或缓存原始族名与样式对应的规范化键及有效字重粗斜体
+// 入参: family 原始字体族名, weight 显式字重, bold 是否粗体, italic 是否斜体
+// 返回: resolvedFontStyle 解析并缓存的字体样式
+func (c *fontCatalog) resolveCachedStyle(family string, weight int, bold, italic bool) resolvedFontStyle {
+	if c != nil {
+		key := fontLineMetricsKey{family: family, weight: weight, bold: bold, italic: italic}
+		c.mu.RLock()
+		if st, ok := c.styleCache[key]; ok {
+			c.mu.RUnlock()
+			return st
+		}
+		c.mu.RUnlock()
+		fam := strings.TrimSpace(family)
+		if fam == "" {
+			fam = "Calibri"
+		}
+		norm := normalizeFontFamily(fam)
+		ew, eb, ei := resolveEffectiveStyle(fam, weight, bold, italic)
+		st := resolvedFontStyle{fam: fam, norm: norm, effWeight: ew, effBold: eb, effItalic: ei}
+		c.mu.Lock()
+		if c.styleCache == nil {
+			c.styleCache = make(map[fontLineMetricsKey]resolvedFontStyle, 16)
+		}
+		c.styleCache[key] = st
+		c.mu.Unlock()
+		return st
+	}
+	fam := strings.TrimSpace(family)
+	if fam == "" {
+		fam = "Calibri"
+	}
+	norm := normalizeFontFamily(fam)
+	ew, eb, ei := resolveEffectiveStyle(fam, weight, bold, italic)
+	return resolvedFontStyle{fam: fam, norm: norm, effWeight: ew, effBold: eb, effItalic: ei}
+}
+
 // measureRunesWithOpenType 按字重、脚本感知GSUB可选特性与kern阈值控制完成完整OpenType文本塑形
 // 入参: family 字体族名, weight 显式100..900字重（0按bold与族名推断）, bold 是否粗体, italic 是否斜体, sizePt 字号pt, text 待整形文本, rtl 是否按从右到左方向整形, ot Run级OpenType高级排版特性（可为nil）
 // 返回: []positionedGlyph 视觉定位字形切片, float64 文本总排版宽度pt
@@ -4211,12 +4321,8 @@ func (c *fontCatalog) measureRunesWithOpenType(family string, weight int, bold, 
 	if text == "" || sizePt <= 0 {
 		return nil, 0
 	}
-	fam := strings.TrimSpace(family)
-	if fam == "" {
-		fam = "Calibri"
-	}
-	norm := normalizeFontFamily(fam)
-	effWeight, effBold, effItalic := resolveEffectiveStyle(fam, weight, bold, italic)
+	st := c.resolveCachedStyle(family, weight, bold, italic)
+	fam, norm, effWeight, effBold, effItalic := st.fam, st.norm, st.effWeight, st.effBold, st.effItalic
 	type rawItem struct {
 		r         rune
 		byteStart int
@@ -4228,7 +4334,7 @@ func (c *fontCatalog) measureRunesWithOpenType(family string, weight int, bold, 
 		isMark    bool
 		cached    bool
 	}
-	var rawStack [64]rawItem
+	var rawStack [128]rawItem
 	var raw []rawItem
 	if len(text) <= len(rawStack) {
 		raw = rawStack[:0]
@@ -4300,6 +4406,7 @@ func (c *fontCatalog) measureRunesWithOpenType(family string, weight int, bold, 
 			sameFace := true
 			hasMark := false
 			hasAdjCJKPunct := false
+			hasComplex := false
 			prevCJKPunct := uint8(0)
 			script := "DFLT"
 			for i := range raw {
@@ -4308,7 +4415,7 @@ func (c *fontCatalog) measureRunesWithOpenType(family string, weight int, bold, 
 					sameFace = false
 					break
 				}
-				if firstFace.IsMarkGlyph(it.gid) || (it.r >= 0x0300 && (unicode.Is(unicode.Mn, it.r) || unicode.Is(unicode.Me, it.r))) {
+				if firstFace.IsMarkGlyph(it.gid) || isCombiningMarkRune(it.r) {
 					hasMark = true
 					break
 				}
@@ -4318,28 +4425,12 @@ func (c *fontCatalog) measureRunesWithOpenType(family string, weight int, bold, 
 					break
 				}
 				prevCJKPunct = curPunct
+				r := it.r
+				if r >= 0x0590 && classifyComplexOpenTypeScript(r) != "" {
+					hasComplex = true
+					break
+				}
 				if script == "DFLT" {
-					r := it.r
-					if isArabicRune(r) {
-						script = "arab"
-						break
-					}
-					if isHebrewRune(r) {
-						script = "hebr"
-						break
-					}
-					if isDevanagariRune(r) {
-						script = "dev2"
-						break
-					}
-					if isUSEScriptRune(r) {
-						script = classifyComplexOpenTypeScript(r)
-						break
-					}
-					if isThaiRune(r) {
-						script = "thai"
-						break
-					}
 					if isCJKRune(r) {
 						script = "hani"
 					} else if unicode.IsLetter(r) {
@@ -4347,7 +4438,7 @@ func (c *fontCatalog) measureRunesWithOpenType(family string, weight int, bold, 
 					}
 				}
 			}
-			if sameFace && !hasMark && !hasAdjCJKPunct && script != "arab" && script != "dev2" && script != "bng2" && script != "tml2" && script != "mym2" && script != "khmr" && script != "tibt" && script != "thai" && script != "hebr" {
+			if sameFace && !hasMark && !hasAdjCJKPunct && !hasComplex {
 				if !firstFace.HasActiveGSUB(script, "ccmp", "rlig") && !firstFace.HasActiveGPOS(script, enableKern) {
 					glyphs := make([]positionedGlyph, len(raw))
 					needSynBold := effBold && !firstFace.Info.Bold && basefont.EffectiveWeight(firstFace.Info.Weight, firstFace.Info.Bold) < 600
@@ -4393,7 +4484,7 @@ func (c *fontCatalog) measureRunesWithOpenType(family string, weight int, bold, 
 		if raw[i].zero {
 			continue
 		}
-		raw[i].isMark = (raw[i].face != nil && raw[i].gid != 0 && raw[i].face.IsMarkGlyph(raw[i].gid)) || (raw[i].r >= 0x0300 && (unicode.Is(unicode.Mn, raw[i].r) || unicode.Is(unicode.Me, raw[i].r)))
+		raw[i].isMark = (raw[i].face != nil && raw[i].gid != 0 && raw[i].face.IsMarkGlyph(raw[i].gid)) || isCombiningMarkRune(raw[i].r)
 	}
 	type shapedItem struct {
 		r       rune
@@ -4405,7 +4496,7 @@ func (c *fontCatalog) measureRunesWithOpenType(family string, weight int, bold, 
 		isMark  bool
 		compIdx int
 	}
-	var shapedStack [64]shapedItem
+	var shapedStack [128]shapedItem
 	var shaped []shapedItem
 	if len(raw) <= len(shapedStack) {
 		shaped = shapedStack[:0]
@@ -4714,7 +4805,8 @@ func (c *fontCatalog) measureRunesWithOpenType(family string, weight int, bold, 
 					})
 				}
 			} else {
-				var gidStack [64]uint16
+				var gidStack [128]uint16
+				var gsubStack [128]basefont.ShapedGlyph
 				var gids []uint16
 				if len(seg) <= len(gidStack) {
 					gids = gidStack[:len(seg)]
@@ -4724,7 +4816,7 @@ func (c *fontCatalog) measureRunesWithOpenType(family string, weight int, bold, 
 				for k := range seg {
 					gids[k] = seg[k].gid
 				}
-				out := f.ApplyGSUBFeaturesWithInfo(segScript, gids, feats...)
+				out := f.ApplyGSUBFeaturesInto(gsubStack[:0], segScript, gids, feats...)
 				emitMapped(f, seg, segScript, out, func(idx int) (int, int) {
 					return idx, idx + 1
 				})
@@ -4805,30 +4897,26 @@ func (c *fontCatalog) measureRunesWithOpenType(family string, weight int, bold, 
 					advEM += synBoldEM
 				}
 				adv := advEM * scale
-				var colorLayers []basefont.ColorGlyphLayer
-				var bmpData []byte
-				var bmpFmt string
-				var bmpMetrics SceneColorGlyphMetrics
+				var colorInfo *positionedGlyphColor
 				if hasColor && si.gid != 0 {
 					if layers, ok := f.ColorGlyphLayers(si.gid); ok && len(layers) > 0 {
-						colorLayers = layers
+						colorInfo = &positionedGlyphColor{ColorLayers: layers}
 					} else if data, format, metrics, ok := f.ColorGlyphBitmapWithMetrics(si.gid, ppem); ok && len(data) > 0 {
-						bmpData = data
-						bmpFmt = format
-						bmpMetrics = toSceneColorGlyphMetrics(metrics)
+						colorInfo = &positionedGlyphColor{
+							BitmapData:    data,
+							BitmapFormat:  format,
+							BitmapMetrics: toSceneColorGlyphMetrics(metrics),
+						}
 					}
 				}
 				glyphs = append(glyphs, positionedGlyph{
-					Face:          f,
-					GID:           si.gid,
-					X:             x,
-					Advance:       adv,
-					Rune:          si.r,
-					Cluster:       si.cluster,
-					ColorLayers:   colorLayers,
-					BitmapData:    bmpData,
-					BitmapFormat:  bmpFmt,
-					BitmapMetrics: bmpMetrics,
+					Face:    f,
+					GID:     si.gid,
+					X:       x,
+					Advance: adv,
+					Rune:    si.r,
+					Cluster: si.cluster,
+					Color:   colorInfo,
 				})
 				if hasComplexMark || hasAdjPunct {
 					gposPositioned = append(gposPositioned, false)
@@ -4838,9 +4926,10 @@ func (c *fontCatalog) measureRunesWithOpenType(family string, weight int, bold, 
 			s = e
 			continue
 		}
-		var gidStack [64]uint16
-		var advStack [64]float64
-		var compStack [64]int
+		var gidStack [128]uint16
+		var advStack [128]float64
+		var compStack [128]int
+		var posStack [128]basefont.GlyphPos
 		var gids []uint16
 		var origAdvs []float64
 		var compIdxs []int
@@ -4862,39 +4951,35 @@ func (c *fontCatalog) measureRunesWithOpenType(family string, weight int, bold, 
 			}
 			origAdvs[k] = advEM
 		}
-		posList := f.ApplyGPOS(segScript, gids, origAdvs, compIdxs, enableKern)
+		posList := f.ApplyGPOSInto(posStack[:0], segScript, gids, origAdvs, compIdxs, enableKern)
 		for k, si := range seg {
 			gp := posList[k]
 			adv := (origAdvs[k] + gp.XAdvance) * scale
 			if gp.Attached {
 				adv = 0
 			}
-			var colorLayers []basefont.ColorGlyphLayer
-			var bmpData []byte
-			var bmpFmt string
-			var bmpMetrics SceneColorGlyphMetrics
+			var colorInfo *positionedGlyphColor
 			if hasColor && si.gid != 0 {
 				if layers, ok := f.ColorGlyphLayers(si.gid); ok && len(layers) > 0 {
-					colorLayers = layers
+					colorInfo = &positionedGlyphColor{ColorLayers: layers}
 				} else if data, format, metrics, ok := f.ColorGlyphBitmapWithMetrics(si.gid, ppem); ok && len(data) > 0 {
-					bmpData = data
-					bmpFmt = format
-					bmpMetrics = toSceneColorGlyphMetrics(metrics)
+					colorInfo = &positionedGlyphColor{
+						BitmapData:    data,
+						BitmapFormat:  format,
+						BitmapMetrics: toSceneColorGlyphMetrics(metrics),
+					}
 				}
 			}
 			glyphs = append(glyphs, positionedGlyph{
-				Face:          f,
-				GID:           si.gid,
-				X:             x,
-				XOffset:       gp.XOffset * scale,
-				YOffset:       gp.YOffset * scale,
-				Advance:       adv,
-				Rune:          si.r,
-				Cluster:       si.cluster,
-				ColorLayers:   colorLayers,
-				BitmapData:    bmpData,
-				BitmapFormat:  bmpFmt,
-				BitmapMetrics: bmpMetrics,
+				Face:    f,
+				GID:     si.gid,
+				X:       x,
+				XOffset: gp.XOffset * scale,
+				YOffset: gp.YOffset * scale,
+				Advance: adv,
+				Rune:    si.r,
+				Cluster: si.cluster,
+				Color:   colorInfo,
 			})
 			if hasComplexMark || hasAdjPunct {
 				gposPositioned = append(gposPositioned, gp.Attached || gp.XOffset != 0 || gp.YOffset != 0 || gp.XAdvance != 0)
@@ -5076,11 +5161,11 @@ func (c *fontCatalog) measureTextWidthWithOpenType(family string, weight int, bo
 				fastOK = false
 				break
 			}
+			if r >= 0x0590 && classifyComplexOpenTypeScript(r) != "" {
+				fastOK = false
+				break
+			}
 			if script == "DFLT" {
-				if isArabicRune(r) || isHebrewRune(r) || isDevanagariRune(r) || isThaiRune(r) || isUSEScriptRune(r) {
-					fastOK = false
-					break
-				}
 				if isCJKRune(r) {
 					script = "hani"
 				} else if unicode.IsLetter(r) {
@@ -5150,12 +5235,22 @@ func (c *fontCatalog) lineMetricsWithWeight(family string, weight int, bold, ita
 	if sizePt <= 0 || math.IsNaN(sizePt) || math.IsInf(sizePt, 0) {
 		return 0, 0, 0
 	}
-	face := c.resolveFaceWithWeight(family, weight, bold, italic)
-	if face == nil {
-		return sizePt * 0.85, sizePt * 0.20, sizePt * 0.15
+	scale := sizePt / 1000.0
+	var key fontLineMetricsKey
+	if c != nil {
+		key = fontLineMetricsKey{family: family, weight: weight, bold: bold, italic: italic}
+		c.mu.RLock()
+		if mv, ok := c.lineMetricsCache[key]; ok {
+			c.mu.RUnlock()
+			return mv.asc1000 * scale, mv.desc1000 * scale, mv.gap1000 * scale
+		}
+		c.mu.RUnlock()
 	}
+	face := c.resolveFaceWithWeight(family, weight, bold, italic)
 	var asc, desc, gap float64
-	if face.UseTypoMetrics() {
+	if face == nil {
+		asc, desc, gap = 850, 200, 150
+	} else if face.UseTypoMetrics() {
 		asc = face.TypoAscent()
 		desc = -face.TypoDescent()
 		gap = face.TypoLineGap()
@@ -5202,7 +5297,14 @@ func (c *fontCatalog) lineMetricsWithWeight(family string, weight int, bold, ita
 	if gap < 0 || math.IsNaN(gap) || math.IsInf(gap, 0) {
 		gap = 0
 	}
-	scale := sizePt / 1000.0
+	if c != nil {
+		c.mu.Lock()
+		if c.lineMetricsCache == nil {
+			c.lineMetricsCache = make(map[fontLineMetricsKey]fontLineMetricsVal, 16)
+		}
+		c.lineMetricsCache[key] = fontLineMetricsVal{asc1000: asc, desc1000: desc, gap1000: gap}
+		c.mu.Unlock()
+	}
 	return asc * scale, desc * scale, gap * scale
 }
 

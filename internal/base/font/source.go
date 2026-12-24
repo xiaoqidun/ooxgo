@@ -24,6 +24,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unsafe"
+	"weak"
+)
+
+// 全局本地字体文件弱缓存单文件上限、系统共享解析器强LRU驻留上限与负缓存容量上限常量
+const (
+	maxCachedFontFileBytes      = 64 << 20
+	defaultSystemPinMaxBytes    = 48 << 20
+	maxBoundedNegQueryEntries   = 1024
+	maxBoundedNegScriptEntries  = 256
+	maxBoundedNegGlyphFBEntries = 2048
 )
 
 // nameReplacer 移除字体名称匹配时忽略的分隔符与括号
@@ -34,6 +45,21 @@ var indexedPathCache sync.Map
 
 // fileCmapCache 仅用于缓存系统字体路径的轻量cmap子表列表以加速全量缺字回退扫描
 var fileCmapCache sync.Map
+
+// localFontFileCache 按路径弱引用缓存本地只读字体字节，消除TTC多面与并发加载重复读盘且不阻挡GC回收
+var localFontFileCache sync.Map
+
+// defaultSystemResolver 进程级共享的有界强LRU加弱引用系统字体解析器，避免重复读盘与内存无限膨胀
+var defaultSystemResolver = sync.OnceValue(func() *Resolver {
+	r := NewResolver(Options{DisableSystem: false})
+	r.bounded = true
+	r.pinMaxBytes = defaultSystemPinMaxBytes
+	r.faceWeak = make(map[string]weak.Pointer[Face])
+	r.queryWeak = make(map[Query]weakFaceEntry)
+	r.scriptFBWeak = make(map[string]weakFaceEntry)
+	r.glyphFBWeak = make(map[glyphFallbackKey]weakGlyphFBEntry)
+	return r
+})
 
 // getSystemEntries 按需惰性构建全局只读系统字体元数据索引
 var getSystemEntries = sync.OnceValue(func() []candidateEntry {
@@ -298,18 +324,193 @@ type glyphFallbackResult struct {
 	gid  uint16
 }
 
+// cachedFontFile 保存已读取本地字体文件的元信息快照与只读字节切片
+type cachedFontFile struct {
+	size    int64
+	modTime int64
+	data    []byte
+}
+
+// weakFaceEntry 保存弱引用字体缓存命中状态，区分负缓存与GC回收失效
+type weakFaceEntry struct {
+	wp    weak.Pointer[Face]
+	isNil bool
+}
+
+// weakGlyphFBEntry 保存弱引用缺字回退扫描命中状态
+type weakGlyphFBEntry struct {
+	wp    weak.Pointer[Face]
+	gid   uint16
+	isNil bool
+}
+
+// localFontFileCleanupArg 携带本地字体文件弱缓存GC回收后的自清理参数
+type localFontFileCleanupArg struct {
+	path string
+	wp   weak.Pointer[cachedFontFile]
+}
+
+// weakFaceCacheCleanupArg 携带字体面弱引用缓存GC回收后的自清理参数
+type weakFaceCacheCleanupArg struct {
+	r   weak.Pointer[Resolver]
+	key string
+	wp  weak.Pointer[Face]
+}
+
+// weakQueryCleanupArg 携带查询弱引用缓存GC回收后的自清理参数
+type weakQueryCleanupArg struct {
+	r   weak.Pointer[Resolver]
+	key Query
+	wp  weak.Pointer[Face]
+}
+
+// weakScriptFBCleanupArg 携带脚本回退弱引用缓存GC回收后的自清理参数
+type weakScriptFBCleanupArg struct {
+	r   weak.Pointer[Resolver]
+	key string
+	wp  weak.Pointer[Face]
+}
+
+// weakGlyphFBCleanupArg 携带缺字回退弱引用缓存GC回收后的自清理参数
+type weakGlyphFBCleanupArg struct {
+	r   weak.Pointer[Resolver]
+	key glyphFallbackKey
+	wp  weak.Pointer[Face]
+}
+
+// pinnedFaceNode 保存系统共享解析器有界强LRU链表中的活跃字体面节点
+type pinnedFaceNode struct {
+	face    *Face
+	dataPtr uintptr
+	bytes   int64
+}
+
 // Resolver 提供并发安全的外部目录、fs.FS、回调与系统字体三级查找及缓存
 type Resolver struct {
-	opts         Options
-	extOnce      sync.Once
-	extEntries   []candidateEntry
-	mu           sync.RWMutex
-	faceCache    map[string]*Face
-	queryCache   map[Query]*Face
-	scriptFB     map[string]*Face
-	glyphFBCache map[glyphFallbackKey]glyphFallbackResult
-	fallback     *Face
-	fbChecked    bool
+	opts           Options
+	bounded        bool
+	pinMaxBytes    int64
+	extOnce        sync.Once
+	extEntries     []candidateEntry
+	mu             sync.RWMutex
+	faceCache      map[string]*Face
+	faceWeak       map[string]weak.Pointer[Face]
+	pinNodes       []pinnedFaceNode
+	pinBytes       int64
+	queryCache     map[Query]*Face
+	queryWeak      map[Query]weakFaceEntry
+	negQueryKeys   []Query
+	scriptFB       map[string]*Face
+	scriptFBWeak   map[string]weakFaceEntry
+	negScriptKeys  []string
+	glyphFBCache   map[glyphFallbackKey]glyphFallbackResult
+	glyphFBWeak    map[glyphFallbackKey]weakGlyphFBEntry
+	negGlyphFBKeys []glyphFallbackKey
+	fallback       *Face
+	fallbackWeak   weakFaceEntry
+	fbChecked      bool
+}
+
+// DefaultSystemResolver 返回进程级共享的只读系统字体解析器
+// 返回: *Resolver 全局只读系统字体解析器实例
+func DefaultSystemResolver() *Resolver {
+	return defaultSystemResolver()
+}
+
+// cleanupLocalFontFile 在cachedFontFile被GC回收后安全移除localFontFileCache中已失效的弱键
+// 入参: arg 包含路径与弱指针快照的清理参数
+func cleanupLocalFontFile(arg localFontFileCleanupArg) {
+	localFontFileCache.CompareAndDelete(arg.path, arg.wp)
+}
+
+// cleanupFaceWeak 在Face被GC回收后安全移除Resolver.faceWeak中已失效的弱键
+// 入参: arg 包含解析器弱引用、缓存键与字体面弱指针快照的清理参数
+func cleanupFaceWeak(arg weakFaceCacheCleanupArg) {
+	r := arg.r.Value()
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	if cur, ok := r.faceWeak[arg.key]; ok && cur == arg.wp {
+		delete(r.faceWeak, arg.key)
+	}
+	r.mu.Unlock()
+}
+
+// cleanupQueryWeak 在Face被GC回收后安全移除Resolver.queryWeak中已失效的弱键
+// 入参: arg 包含解析器弱引用、查询键与字体面弱指针快照的清理参数
+func cleanupQueryWeak(arg weakQueryCleanupArg) {
+	r := arg.r.Value()
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	if cur, ok := r.queryWeak[arg.key]; ok && !cur.isNil && cur.wp == arg.wp {
+		delete(r.queryWeak, arg.key)
+	}
+	r.mu.Unlock()
+}
+
+// cleanupScriptFBWeak 在Face被GC回收后安全移除Resolver.scriptFBWeak中已失效的弱键
+// 入参: arg 包含解析器弱引用、脚本键与字体面弱指针快照的清理参数
+func cleanupScriptFBWeak(arg weakScriptFBCleanupArg) {
+	r := arg.r.Value()
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	if cur, ok := r.scriptFBWeak[arg.key]; ok && !cur.isNil && cur.wp == arg.wp {
+		delete(r.scriptFBWeak, arg.key)
+	}
+	r.mu.Unlock()
+}
+
+// cleanupGlyphFBWeak 在Face被GC回收后安全移除Resolver.glyphFBWeak中已失效的弱键
+// 入参: arg 包含解析器弱引用、缺字键与字体面弱指针快照的清理参数
+func cleanupGlyphFBWeak(arg weakGlyphFBCleanupArg) {
+	r := arg.r.Value()
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	if cur, ok := r.glyphFBWeak[arg.key]; ok && !cur.isNil && cur.wp == arg.wp {
+		delete(r.glyphFBWeak, arg.key)
+	}
+	r.mu.Unlock()
+}
+
+// readLocalFontFileCached 通过单次打开句柄Stat与ReadAll消除TOCTOU，并通过弱缓存与保活锚点复用本地只读字体字节
+// 入参: path 本地字体文件路径
+// 返回: []byte 只读字体字节切片, *cachedFontFile 供Face强引用的保活锚点, error 读取错误
+func readLocalFontFileCached(path string) ([]byte, *cachedFontFile, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	sz := fi.Size()
+	mt := fi.ModTime().UnixNano()
+	if cached, ok := localFontFileCache.Load(path); ok {
+		if cf := cached.(weak.Pointer[cachedFontFile]).Value(); cf != nil && cf.size == sz && cf.modTime == mt {
+			return cf.data, cf, nil
+		}
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, nil, err
+	}
+	if int64(len(data)) <= maxCachedFontFileBytes && int64(len(data)) == sz {
+		entry := &cachedFontFile{size: sz, modTime: mt, data: data}
+		wp := weak.Make(entry)
+		localFontFileCache.Store(path, wp)
+		runtime.AddCleanup(entry, cleanupLocalFontFile, localFontFileCleanupArg{path: path, wp: wp})
+		return data, entry, nil
+	}
+	return data, nil, nil
 }
 
 // NewResolver 构造字体解析器
@@ -1034,7 +1235,22 @@ func isSymbolOnlyPath(baseLower string) bool {
 func (r *Resolver) Resolve(q Query) *Face {
 	q = resolveQueryStyle(q)
 	r.mu.RLock()
-	if face, ok := r.queryCache[q]; ok {
+	if r.bounded {
+		if ent, ok := r.queryWeak[q]; ok {
+			if ent.isNil {
+				r.mu.RUnlock()
+				return nil
+			}
+			if f := ent.wp.Value(); f != nil {
+				needPin := r.needsPinRLocked(f)
+				r.mu.RUnlock()
+				if needPin {
+					r.ensurePinned(f)
+				}
+				return f
+			}
+		}
+	} else if face, ok := r.queryCache[q]; ok {
 		r.mu.RUnlock()
 		return face
 	}
@@ -1061,9 +1277,28 @@ func (r *Resolver) Resolve(q Query) *Face {
 			}
 		}
 	}
+	var addCleanup bool
+	var cleanupWP weak.Pointer[Face]
 	r.mu.Lock()
-	r.queryCache[q] = face
+	if r.bounded {
+		if face == nil {
+			r.storeNegQueryLocked(q)
+		} else {
+			wp := weak.Make(face)
+			if prev, ok := r.queryWeak[q]; !ok || prev.isNil || prev.wp != wp {
+				r.queryWeak[q] = weakFaceEntry{wp: wp}
+				addCleanup = true
+				cleanupWP = wp
+			}
+			r.pinFaceLocked(face)
+		}
+	} else {
+		r.queryCache[q] = face
+	}
 	r.mu.Unlock()
+	if addCleanup {
+		runtime.AddCleanup(face, cleanupQueryWeak, weakQueryCleanupArg{r: weak.Make(r), key: q, wp: cleanupWP})
+	}
 	return face
 }
 
@@ -1072,9 +1307,24 @@ func (r *Resolver) Resolve(q Query) *Face {
 func (r *Resolver) Fallback() *Face {
 	r.mu.RLock()
 	if r.fbChecked {
-		f := r.fallback
-		r.mu.RUnlock()
-		return f
+		if r.bounded {
+			if r.fallbackWeak.isNil {
+				r.mu.RUnlock()
+				return nil
+			}
+			if f := r.fallbackWeak.wp.Value(); f != nil {
+				needPin := r.needsPinRLocked(f)
+				r.mu.RUnlock()
+				if needPin {
+					r.ensurePinned(f)
+				}
+				return f
+			}
+		} else {
+			f := r.fallback
+			r.mu.RUnlock()
+			return f
+		}
 	}
 	r.mu.RUnlock()
 	picked := r.resolveFromPool(sansLatinFallbackPool, 400, false, false)
@@ -1093,7 +1343,16 @@ func (r *Resolver) Fallback() *Face {
 		}
 	}
 	r.mu.Lock()
-	r.fallback = picked
+	if r.bounded {
+		if picked == nil {
+			r.fallbackWeak = weakFaceEntry{isNil: true}
+		} else {
+			r.fallbackWeak = weakFaceEntry{wp: weak.Make(picked)}
+			r.pinFaceLocked(picked)
+		}
+	} else {
+		r.fallback = picked
+	}
 	r.fbChecked = true
 	r.mu.Unlock()
 	return picked
@@ -1122,7 +1381,22 @@ func (r *Resolver) FallbackForScriptWithWeight(script string, weight int, bold, 
 		cacheKey += ":i"
 	}
 	r.mu.RLock()
-	if f, ok := r.scriptFB[cacheKey]; ok {
+	if r.bounded {
+		if ent, ok := r.scriptFBWeak[cacheKey]; ok {
+			if ent.isNil {
+				r.mu.RUnlock()
+				return nil
+			}
+			if f := ent.wp.Value(); f != nil {
+				needPin := r.needsPinRLocked(f)
+				r.mu.RUnlock()
+				if needPin {
+					r.ensurePinned(f)
+				}
+				return f
+			}
+		}
+	} else if f, ok := r.scriptFB[cacheKey]; ok {
 		r.mu.RUnlock()
 		return f
 	}
@@ -1138,9 +1412,28 @@ func (r *Resolver) FallbackForScriptWithWeight(script string, weight int, bold, 
 	if picked == nil {
 		picked = r.Fallback()
 	}
+	var addCleanup bool
+	var cleanupWP weak.Pointer[Face]
 	r.mu.Lock()
-	r.scriptFB[cacheKey] = picked
+	if r.bounded {
+		if picked == nil {
+			r.storeNegScriptLocked(cacheKey)
+		} else {
+			wp := weak.Make(picked)
+			if prev, ok := r.scriptFBWeak[cacheKey]; !ok || prev.isNil || prev.wp != wp {
+				r.scriptFBWeak[cacheKey] = weakFaceEntry{wp: wp}
+				addCleanup = true
+				cleanupWP = wp
+			}
+			r.pinFaceLocked(picked)
+		}
+	} else {
+		r.scriptFB[cacheKey] = picked
+	}
 	r.mu.Unlock()
+	if addCleanup {
+		runtime.AddCleanup(picked, cleanupScriptFBWeak, weakScriptFBCleanupArg{r: weak.Make(r), key: cacheKey, wp: cleanupWP})
+	}
 	return picked
 }
 
@@ -1154,14 +1447,38 @@ func (r *Resolver) FindGlyphFallback(ch rune, weight int, bold, italic bool) (*F
 	effW := EffectiveWeight(weight, bold)
 	key := glyphFallbackKey{r: ch, weight: effW, italic: italic}
 	r.mu.RLock()
-	if res, ok := r.glyphFBCache[key]; ok {
-		r.mu.RUnlock()
-		return res.face, res.gid
-	}
-	loaded := make([]*Face, 0, len(r.faceCache))
-	for _, f := range r.faceCache {
-		if f != nil {
-			loaded = append(loaded, f)
+	var loaded []*Face
+	if r.bounded {
+		if ent, ok := r.glyphFBWeak[key]; ok {
+			if ent.isNil {
+				r.mu.RUnlock()
+				return nil, 0
+			}
+			if f := ent.wp.Value(); f != nil {
+				needPin := r.needsPinRLocked(f)
+				r.mu.RUnlock()
+				if needPin {
+					r.ensurePinned(f)
+				}
+				return f, ent.gid
+			}
+		}
+		loaded = make([]*Face, 0, len(r.faceWeak))
+		for _, wp := range r.faceWeak {
+			if f := wp.Value(); f != nil {
+				loaded = append(loaded, f)
+			}
+		}
+	} else {
+		if res, ok := r.glyphFBCache[key]; ok {
+			r.mu.RUnlock()
+			return res.face, res.gid
+		}
+		loaded = make([]*Face, 0, len(r.faceCache))
+		for _, f := range r.faceCache {
+			if f != nil {
+				loaded = append(loaded, f)
+			}
 		}
 	}
 	r.mu.RUnlock()
@@ -1239,9 +1556,28 @@ func (r *Resolver) FindGlyphFallback(ch rune, weight int, bold, italic bool) (*F
 			}
 		}
 	}
+	var addCleanup bool
+	var cleanupWP weak.Pointer[Face]
 	r.mu.Lock()
-	r.glyphFBCache[key] = glyphFallbackResult{face: bestFace, gid: bestGID}
+	if r.bounded {
+		if bestFace == nil {
+			r.storeNegGlyphFBLocked(key)
+		} else {
+			wp := weak.Make(bestFace)
+			if prev, ok := r.glyphFBWeak[key]; !ok || prev.isNil || prev.wp != wp {
+				r.glyphFBWeak[key] = weakGlyphFBEntry{wp: wp, gid: bestGID}
+				addCleanup = true
+				cleanupWP = wp
+			}
+			r.pinFaceLocked(bestFace)
+		}
+	} else {
+		r.glyphFBCache[key] = glyphFallbackResult{face: bestFace, gid: bestGID}
+	}
 	r.mu.Unlock()
+	if addCleanup {
+		runtime.AddCleanup(bestFace, cleanupGlyphFBWeak, weakGlyphFBCleanupArg{r: weak.Make(r), key: key, wp: cleanupWP})
+	}
 	return bestFace, bestGID
 }
 
@@ -1287,6 +1623,137 @@ func (r *Resolver) buildExternalIndex() {
 	}
 }
 
+// storeNegQueryLocked 在持有r.mu写锁时以有界FIFO方式写入查询负缓存，防止长期运行内存单调增长
+// 入参: q 未命中的字体查询键
+func (r *Resolver) storeNegQueryLocked(q Query) {
+	if prev, ok := r.queryWeak[q]; ok && prev.isNil {
+		return
+	}
+	r.queryWeak[q] = weakFaceEntry{isNil: true}
+	r.negQueryKeys = append(r.negQueryKeys, q)
+	if len(r.negQueryKeys) > maxBoundedNegQueryEntries {
+		ev := r.negQueryKeys[0]
+		copy(r.negQueryKeys, r.negQueryKeys[1:])
+		r.negQueryKeys[len(r.negQueryKeys)-1] = Query{}
+		r.negQueryKeys = r.negQueryKeys[:len(r.negQueryKeys)-1]
+		if cur, ok := r.queryWeak[ev]; ok && cur.isNil {
+			delete(r.queryWeak, ev)
+		}
+	}
+}
+
+// storeNegScriptLocked 在持有r.mu写锁时以有界FIFO方式写入脚本回退负缓存
+// 入参: cacheKey 未命中的脚本回退缓存键
+func (r *Resolver) storeNegScriptLocked(cacheKey string) {
+	if prev, ok := r.scriptFBWeak[cacheKey]; ok && prev.isNil {
+		return
+	}
+	r.scriptFBWeak[cacheKey] = weakFaceEntry{isNil: true}
+	r.negScriptKeys = append(r.negScriptKeys, cacheKey)
+	if len(r.negScriptKeys) > maxBoundedNegScriptEntries {
+		ev := r.negScriptKeys[0]
+		copy(r.negScriptKeys, r.negScriptKeys[1:])
+		r.negScriptKeys[len(r.negScriptKeys)-1] = ""
+		r.negScriptKeys = r.negScriptKeys[:len(r.negScriptKeys)-1]
+		if cur, ok := r.scriptFBWeak[ev]; ok && cur.isNil {
+			delete(r.scriptFBWeak, ev)
+		}
+	}
+}
+
+// storeNegGlyphFBLocked 在持有r.mu写锁时以有界FIFO方式写入缺字回退负缓存
+// 入参: key 未命中的缺字回退缓存键
+func (r *Resolver) storeNegGlyphFBLocked(key glyphFallbackKey) {
+	if prev, ok := r.glyphFBWeak[key]; ok && prev.isNil {
+		return
+	}
+	r.glyphFBWeak[key] = weakGlyphFBEntry{isNil: true}
+	r.negGlyphFBKeys = append(r.negGlyphFBKeys, key)
+	if len(r.negGlyphFBKeys) > maxBoundedNegGlyphFBEntries {
+		ev := r.negGlyphFBKeys[0]
+		copy(r.negGlyphFBKeys, r.negGlyphFBKeys[1:])
+		r.negGlyphFBKeys[len(r.negGlyphFBKeys)-1] = glyphFallbackKey{}
+		r.negGlyphFBKeys = r.negGlyphFBKeys[:len(r.negGlyphFBKeys)-1]
+		if cur, ok := r.glyphFBWeak[ev]; ok && cur.isNil {
+			delete(r.glyphFBWeak, ev)
+		}
+	}
+}
+
+// needsPinRLocked 在持有r.mu读锁时判断存活弱引用字体是否未驻留或滑落至LRU旧半段需重pin
+// 入参: face 命中的存活字体面
+// 返回: bool 是否需要升级写锁执行重pin或LRU提升
+func (r *Resolver) needsPinRLocked(face *Face) bool {
+	if !r.bounded || face == nil || r.pinMaxBytes <= 0 || int64(len(face.Data)) > r.pinMaxBytes {
+		return false
+	}
+	n := len(r.pinNodes)
+	for i := n - 1; i >= 0; i-- {
+		if r.pinNodes[i].face == face {
+			return n > 1 && i < n/2
+		}
+	}
+	return true
+}
+
+// ensurePinned 对读命中未pin或滑落旧区的存活字体面加写锁重pin以维持有效LRU
+// 入参: face 命中的存活字体面
+func (r *Resolver) ensurePinned(face *Face) {
+	r.mu.Lock()
+	r.pinFaceLocked(face)
+	r.mu.Unlock()
+}
+
+// pinFaceLocked 在持有r.mu写锁时维护有界强LRU驻留列表并按原始数据指针去重计费
+// 入参: face 已解析的字体面
+func (r *Resolver) pinFaceLocked(face *Face) {
+	if !r.bounded || face == nil || r.pinMaxBytes <= 0 {
+		return
+	}
+	var ptr uintptr
+	if len(face.Data) > 0 {
+		ptr = uintptr(unsafe.Pointer(unsafe.SliceData(face.Data)))
+	}
+	for i := range r.pinNodes {
+		if r.pinNodes[i].face == face {
+			n := r.pinNodes[i]
+			copy(r.pinNodes[i:], r.pinNodes[i+1:])
+			r.pinNodes[len(r.pinNodes)-1] = n
+			return
+		}
+	}
+	cost := int64(len(face.Data))
+	if cost > r.pinMaxBytes {
+		return
+	}
+	if ptr != 0 {
+		for i := range r.pinNodes {
+			if r.pinNodes[i].dataPtr == ptr {
+				cost = 0
+				break
+			}
+		}
+	}
+	for len(r.pinNodes) > 0 && r.pinBytes+cost > r.pinMaxBytes {
+		ev := r.pinNodes[0]
+		copy(r.pinNodes, r.pinNodes[1:])
+		r.pinNodes[len(r.pinNodes)-1] = pinnedFaceNode{}
+		r.pinNodes = r.pinNodes[:len(r.pinNodes)-1]
+		r.pinBytes -= ev.bytes
+		if ev.bytes > 0 && ev.dataPtr != 0 {
+			for i := range r.pinNodes {
+				if r.pinNodes[i].dataPtr == ev.dataPtr && r.pinNodes[i].bytes == 0 {
+					r.pinNodes[i].bytes = ev.bytes
+					r.pinBytes += ev.bytes
+					break
+				}
+			}
+		}
+	}
+	r.pinNodes = append(r.pinNodes, pinnedFaceNode{face: face, dataPtr: ptr, bytes: cost})
+	r.pinBytes += cost
+}
+
 // loadCandidate 加载并缓存命中候选对应的完整字体面
 // 入参: entry 命中的候选字体条目
 // 返回: *Face 解析后的只读字体面，加载或解析失败返回nil
@@ -1296,17 +1763,29 @@ func (r *Resolver) loadCandidate(entry candidateEntry) *Face {
 		cacheKey = "fs:" + strconv.Itoa(entry.fsIndex) + ":" + cacheKey
 	}
 	r.mu.RLock()
-	if face, ok := r.faceCache[cacheKey]; ok {
+	if r.bounded {
+		if wp, ok := r.faceWeak[cacheKey]; ok {
+			if face := wp.Value(); face != nil {
+				needPin := r.needsPinRLocked(face)
+				r.mu.RUnlock()
+				if needPin {
+					r.ensurePinned(face)
+				}
+				return face
+			}
+		}
+	} else if face, ok := r.faceCache[cacheKey]; ok {
 		r.mu.RUnlock()
 		return face
 	}
 	r.mu.RUnlock()
 	var data []byte
+	var anchor *cachedFontFile
 	var err error
 	if entry.fsys != nil {
 		data, err = fs.ReadFile(entry.fsys, entry.path)
 	} else {
-		data, err = os.ReadFile(entry.path)
+		data, anchor, err = readLocalFontFileCached(entry.path)
 	}
 	if err != nil {
 		return nil
@@ -1315,8 +1794,29 @@ func (r *Resolver) loadCandidate(entry candidateEntry) *Face {
 	if err != nil {
 		return nil
 	}
+	face.fileAnchor = anchor
+	var addCleanup bool
+	var cleanupWP weak.Pointer[Face]
 	r.mu.Lock()
-	r.faceCache[cacheKey] = face
+	if r.bounded {
+		if wp, ok := r.faceWeak[cacheKey]; ok {
+			if old := wp.Value(); old != nil {
+				r.pinFaceLocked(old)
+				r.mu.Unlock()
+				return old
+			}
+		}
+		wp := weak.Make(face)
+		r.faceWeak[cacheKey] = wp
+		r.pinFaceLocked(face)
+		addCleanup = true
+		cleanupWP = wp
+	} else {
+		r.faceCache[cacheKey] = face
+	}
 	r.mu.Unlock()
+	if addCleanup {
+		runtime.AddCleanup(face, cleanupFaceWeak, weakFaceCacheCleanupArg{r: weak.Make(r), key: cacheKey, wp: cleanupWP})
+	}
 	return face
 }

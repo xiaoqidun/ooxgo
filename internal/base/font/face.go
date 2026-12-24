@@ -34,6 +34,9 @@ const (
 	KindColorBitmap
 )
 
+// nextFaceID 为每个新建字体面分配进程内唯一非零递增标识
+var nextFaceID atomic.Uint64
+
 // FaceKind 表示字体程序底层格式类型
 type FaceKind uint8
 
@@ -57,6 +60,7 @@ type Face struct {
 	Kind           FaceKind
 	Data           []byte
 	Info           FaceInfo
+	id             uint64
 	faceIndex      int
 	unitsPerEm     float64
 	ascent         float64
@@ -78,6 +82,8 @@ type Face struct {
 	variation      *sfntVariation
 	varCoords      []float64
 	baseInfo       *FaceInfo
+	fileAnchor     *cachedFontFile
+	outlineFn      gfxgo.GlyphOutlineFunc
 	outlinePages   [256]atomic.Pointer[outlinePage]
 	varAdvCache    atomic.Pointer[varAdvanceCache]
 }
@@ -162,6 +168,42 @@ func applyFontMatrix(m [6]float64, x, y float64) gfxgo.Point {
 // 返回: bool 是否为非NaN且非无穷大的有限值
 func isFinite(v float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+// initFaceRuntime 为新建字体面分配唯一ID并预绑定零分配字形轮廓回调
+// 入参: f 新建字体面指针
+// 返回: *Face 初始化完成的字体面指针
+func initFaceRuntime(f *Face) *Face {
+	f.id = nextFaceID.Add(1)
+	f.outlineFn = func(gid uint32) (gfxgo.Path, bool) {
+		if gid > math.MaxUint16 {
+			return gfxgo.Path{}, false
+		}
+		p, ok, err := f.Outline(uint16(gid))
+		if err != nil || !ok {
+			return gfxgo.Path{}, false
+		}
+		return p, true
+	}
+	return f
+}
+
+// ID 返回字体面在当前进程内的全局唯一标识，用于gfxgo字形缓存键隔离
+// 返回: uint64 字体面唯一标识
+func (f *Face) ID() uint64 {
+	if f == nil {
+		return 0
+	}
+	return f.id
+}
+
+// GlyphOutlineFunc 返回预绑定的gfxgo字形轮廓回调函数，复用调用无额外闭包分配
+// 返回: gfxgo.GlyphOutlineFunc 字形轮廓回调函数
+func (f *Face) GlyphOutlineFunc() gfxgo.GlyphOutlineFunc {
+	if f == nil {
+		return nil
+	}
+	return f.outlineFn
 }
 
 // UnitsPerEm 返回字体每EM设计单位数
@@ -449,24 +491,47 @@ func (f *Face) ApplyGSUBFeatures(script string, gids []uint16, featureTags ...st
 // 入参: script OpenType脚本标签, gids 输入字形编号序列, featureTags 特征标签列表
 // 返回: []ShapedGlyph 替换后的带元数据字形序列
 func (f *Face) ApplyGSUBFeaturesWithInfo(script string, gids []uint16, featureTags ...string) []ShapedGlyph {
+	return f.ApplyGSUBFeaturesInto(nil, script, gids, featureTags...)
+}
+
+// ApplyGSUBFeaturesInto 按脚本顺序执行指定GSUB特征集合并优先复用调用方缓冲返回带元数据字形序列
+// 入参: dst 可复用输出缓冲, script OpenType脚本标签, gids 输入字形编号序列, featureTags 特征标签列表
+// 返回: []ShapedGlyph 替换后的带元数据字形序列
+func (f *Face) ApplyGSUBFeaturesInto(dst []ShapedGlyph, script string, gids []uint16, featureTags ...string) []ShapedGlyph {
 	if f == nil || f.shaping == nil {
-		out := make([]ShapedGlyph, len(gids))
-		for i, g := range gids {
-			out[i] = ShapedGlyph{GID: g, SourceIndex: i, SourceEnd: i + 1, CompIndex: -1}
+		if cap(dst) >= len(gids) {
+			dst = dst[:len(gids)]
+		} else {
+			dst = make([]ShapedGlyph, len(gids))
 		}
-		return out
+		for i, g := range gids {
+			dst[i] = ShapedGlyph{GID: g, SourceIndex: i, SourceEnd: i + 1, CompIndex: -1}
+		}
+		return dst
 	}
-	return f.shaping.applyScriptFeaturesWithInfo(script, gids, featureTags...)
+	return f.shaping.applyScriptFeaturesWithInfoInto(dst, script, gids, featureTags...)
 }
 
 // ApplyGPOS 按脚本对整段同字体字形序列执行完整GPOS必需定位、chws上下文标点挤压与可选kern字偶距定位并返回1000-EM调整结果
 // 入参: script OpenType脚本标签, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引（可为nil）, enableKern 是否启用GPOS kern与传统kern表字偶距
 // 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
 func (f *Face) ApplyGPOS(script string, gids []uint16, advances []float64, compIdxs []int, enableKern bool) []GlyphPos {
+	return f.ApplyGPOSInto(nil, script, gids, advances, compIdxs, enableKern)
+}
+
+// ApplyGPOSInto 按脚本执行完整GPOS定位并优先复用调用方缓冲以消除短Run堆分配
+// 入参: dst 可复用输出缓冲, script OpenType脚本标签, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引（可为nil）, enableKern 是否启用字偶距
+// 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
+func (f *Face) ApplyGPOSInto(dst []GlyphPos, script string, gids []uint16, advances []float64, compIdxs []int, enableKern bool) []GlyphPos {
 	if f == nil || f.shaping == nil || len(gids) == 0 {
+		if cap(dst) >= len(gids) {
+			dst = dst[:len(gids)]
+			clear(dst)
+			return dst
+		}
 		return make([]GlyphPos, len(gids))
 	}
-	return f.shaping.applyGPOS(script, gids, advances, compIdxs, f.UnitsPerEm(), enableKern)
+	return f.shaping.applyGPOSWithFeaturesInto(dst, script, gids, advances, compIdxs, f.UnitsPerEm(), enableKern, "chws")
 }
 
 // ApplyGPOSWithFeatures 按脚本对字形序列执行必需GPOS定位、可选kern与指定额外GPOS特性（如chws/vchw/halt/vhal）
@@ -803,7 +868,7 @@ func (f *Face) WithVariation(axes map[string]float64) *Face {
 			return f
 		}
 	}
-	return &Face{
+	return initFaceRuntime(&Face{
 		Kind:           f.Kind,
 		Data:           f.Data,
 		Info:           newInfo,
@@ -828,7 +893,8 @@ func (f *Face) WithVariation(axes map[string]float64) *Face {
 		variation:      f.variation,
 		varCoords:      coords,
 		baseInfo:       basePtr,
-	}
+		fileAnchor:     f.fileAnchor,
+	})
 }
 
 // WithWeight 按请求的100..900字重与斜体标志自动映射wght/ital/slnt轴派生可变字体实例

@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"math"
 	"strings"
+	"sync"
 
 	"github.com/xiaoqidun/gfxgo"
 	basefont "github.com/xiaoqidun/ooxgo/internal/base/font"
@@ -205,25 +206,25 @@ type SceneColorGlyphMetrics struct {
 
 // SceneGlyph 描述文本片段中单个定位字形的语义码点、字体引用、偏移、彩色图层与1-EM矢量轮廓
 type SceneGlyph struct {
-	Rune            rune
-	GID             uint16
-	X               float64
-	XOffset         float64
-	YOffset         float64
-	Advance         float64
-	FontData        []byte
-	FontIndex       int
+	face            *basefont.Face
 	FontFamily      string
-	Weight          int
-	Bold            bool
-	Italic          bool
+	FontData        []byte
 	Outline         gfxgo.Path
 	ColorLayers     []SceneColorGlyphLayer
 	BitmapData      []byte
 	BitmapFormat    string
-	BitmapMetrics   SceneColorGlyphMetrics
+	X               float64
+	XOffset         float64
+	YOffset         float64
+	Advance         float64
+	FontIndex       int
+	Weight          int
+	Rune            rune
+	GID             uint16
+	Bold            bool
+	Italic          bool
 	RotatedVertical bool
-	face            *basefont.Face
+	BitmapMetrics   SceneColorGlyphMetrics
 }
 
 // OpenTypeFeatures 描述Run级OpenType高级排版特性与字偶距阈值配置
@@ -290,7 +291,14 @@ type ScenePath struct {
 	Effects  *SceneEffects
 }
 
-// SceneImage 描述保留原始编码字节的图像或嵌入式矢量图元（Crop为归一化可见区域）
+// scenePredecodedBitmap 持有EMF+原始位图零编解码直通表面并在导出SVG等需要字节流时并发安全惰性编码PNG
+type scenePredecodedBitmap struct {
+	surf    *gfxgo.Surface
+	pngOnce sync.Once
+	pngData []byte
+}
+
+// SceneImage 描述保留原始编码字节或预解码表面的图像与嵌入式矢量图元（Crop为归一化可见区域）
 type SceneImage struct {
 	Data         []byte
 	Format       string
@@ -301,6 +309,7 @@ type SceneImage struct {
 	Alt          string
 	ImageEffects *SceneImageEffects
 	Effects      *SceneEffects
+	bitmap       *scenePredecodedBitmap
 }
 
 // SceneClip 描述矢量裁剪区域的路径、绕数规则与局部变换
@@ -1326,24 +1335,26 @@ func buildSceneGlyph(fonts *fontCatalog, pg positionedGlyph, xOffset float64, fa
 	return buildSceneGlyphWithWeight(fonts, pg, xOffset, family, 0, bold, italic)
 }
 
-// buildSceneGlyphWithWeight 按定位字形、100..900字重与字体目录构造SceneGlyph并提取轮廓或彩色图层
+// buildSceneGlyphWithWeight 按定位字形、100..900字重与字体目录构造SceneGlyph并按需提取彩色图层
 // 入参: fonts 字体目录, pg 定位后的字形信息, xOffset 相对文本段起点的水平偏移, family 目标字体族名, weight 显式100..900字重, bold 是否粗体, italic 是否斜体
 // 返回: SceneGlyph 构造完成的场景字形
 func buildSceneGlyphWithWeight(fonts *fontCatalog, pg positionedGlyph, xOffset float64, family string, weight int, bold, italic bool) SceneGlyph {
 	sg := SceneGlyph{
-		Rune:          pg.Rune,
-		GID:           pg.GID,
-		X:             xOffset + pg.X,
-		XOffset:       pg.XOffset,
-		YOffset:       pg.YOffset,
-		Advance:       pg.Advance,
-		FontFamily:    family,
-		Weight:        weight,
-		Bold:          bold,
-		Italic:        italic,
-		BitmapData:    pg.BitmapData,
-		BitmapFormat:  pg.BitmapFormat,
-		BitmapMetrics: pg.BitmapMetrics,
+		Rune:       pg.Rune,
+		GID:        pg.GID,
+		X:          xOffset + pg.X,
+		XOffset:    pg.XOffset,
+		YOffset:    pg.YOffset,
+		Advance:    pg.Advance,
+		FontFamily: family,
+		Weight:     weight,
+		Bold:       bold,
+		Italic:     italic,
+	}
+	if pg.Color != nil {
+		sg.BitmapData = pg.Color.BitmapData
+		sg.BitmapFormat = pg.Color.BitmapFormat
+		sg.BitmapMetrics = pg.Color.BitmapMetrics
 	}
 	if pg.Face != nil && (pg.GID != 0 || pg.Rune == ' ') {
 		sg.face = pg.Face
@@ -1352,18 +1363,14 @@ func buildSceneGlyphWithWeight(fonts *fontCatalog, pg positionedGlyph, xOffset f
 		if pg.Face.Info.Family != "" {
 			sg.FontFamily = pg.Face.Info.Family
 		}
-		if len(pg.ColorLayers) > 0 {
-			layers := make([]SceneColorGlyphLayer, 0, len(pg.ColorLayers))
-			for _, cl := range pg.ColorLayers {
+		if pg.Color != nil && len(pg.Color.ColorLayers) > 0 {
+			layers := make([]SceneColorGlyphLayer, 0, len(pg.Color.ColorLayers))
+			for _, cl := range pg.Color.ColorLayers {
 				if sl, ok := convertBaseColorLayer(fonts, pg.Face, cl); ok {
 					layers = append(layers, sl)
 				}
 			}
 			sg.ColorLayers = layers
-		} else if len(pg.BitmapData) == 0 {
-			if outline, ok := fonts.glyphOutline(pg.Face, pg.GID); ok {
-				sg.Outline = outline
-			}
 		}
 	} else if isCJKRune(pg.Rune) {
 		if cjk := cjkFamilyForLatinFont(family); cjk != "" {
@@ -1475,6 +1482,93 @@ func buildBiDiSceneText(fonts *fontCatalog, x, y, fontSize float64, family strin
 	}
 }
 
+// materializeSceneElementsOutlines 原地惰性物化场景元素切片中缺失的字形1-EM矢量轮廓
+// 入参: elems 待物化的场景元素切片
+func materializeSceneElementsOutlines(elems []SceneElement) {
+	for i := range elems {
+		if elems[i].Kind != SceneElementText || elems[i].Text == nil {
+			continue
+		}
+		glyphs := elems[i].Text.Glyphs
+		for j := range glyphs {
+			g := &glyphs[j]
+			if !g.Outline.Empty() || g.face == nil || g.GID == 0 {
+				continue
+			}
+			if p, ok, err := g.face.Outline(g.GID); err == nil && ok {
+				g.Outline = p
+			}
+		}
+	}
+}
+
+// materializePageSceneOutlines 为公开返回的PageScene惰性物化全部字形1-EM矢量轮廓，并在共享缓存场景下按需写时复制避免并发数据竞争
+// 入参: scene 目标页面场景, shared 是否来自共享缓存只读场景
+// 返回: *PageScene 字形轮廓物化完成的页面场景
+func materializePageSceneOutlines(scene *PageScene, shared bool) *PageScene {
+	if scene == nil {
+		return nil
+	}
+	if !shared {
+		materializeSceneElementsOutlines(scene.Elements)
+		return scene
+	}
+	needClone := false
+	for i := range scene.Elements {
+		el := &scene.Elements[i]
+		if el.Kind != SceneElementText || el.Text == nil {
+			continue
+		}
+		for j := range el.Text.Glyphs {
+			g := &el.Text.Glyphs[j]
+			if g.Outline.Empty() && g.face != nil && g.GID != 0 {
+				needClone = true
+				break
+			}
+		}
+		if needClone {
+			break
+		}
+	}
+	if !needClone {
+		return scene
+	}
+	cp := *scene
+	cp.Elements = make([]SceneElement, len(scene.Elements))
+	copy(cp.Elements, scene.Elements)
+	for i := range cp.Elements {
+		el := &cp.Elements[i]
+		if el.Kind != SceneElementText || el.Text == nil {
+			continue
+		}
+		hasMissing := false
+		for j := range el.Text.Glyphs {
+			g := &el.Text.Glyphs[j]
+			if g.Outline.Empty() && g.face != nil && g.GID != 0 {
+				hasMissing = true
+				break
+			}
+		}
+		if !hasMissing {
+			continue
+		}
+		tCopy := *el.Text
+		tCopy.Glyphs = make([]SceneGlyph, len(el.Text.Glyphs))
+		copy(tCopy.Glyphs, el.Text.Glyphs)
+		for j := range tCopy.Glyphs {
+			g := &tCopy.Glyphs[j]
+			if !g.Outline.Empty() || g.face == nil || g.GID == 0 {
+				continue
+			}
+			if p, ok, err := g.face.Outline(g.GID); err == nil && ok {
+				g.Outline = p
+			}
+		}
+		el.Text = &tCopy
+	}
+	return &cp
+}
+
 // AddPath 向页面场景追加矢量路径元素
 // 入参: p 待追加的矢量路径图元
 func (s *PageScene) AddPath(p *ScenePath) {
@@ -1536,6 +1630,35 @@ func (s *PageScene) PopGroup() {
 	s.Elements = append(s.Elements, SceneElement{Kind: SceneElementGroupPop})
 }
 
+// GlyphOutline 返回当前字形的1-EM空间矢量轮廓路径，优先使用已物化轮廓否则按内置字体面或FontData惰性提取
+// 返回: gfxgo.Path 1-EM矢量轮廓路径, bool 是否存在有效轮廓
+func (g SceneGlyph) GlyphOutline() (gfxgo.Path, bool) {
+	if !g.Outline.Empty() {
+		return g.Outline, true
+	}
+	if g.face != nil && g.GID != 0 {
+		if p, ok, err := g.face.Outline(g.GID); err == nil && ok {
+			return p, true
+		}
+	}
+	if len(g.FontData) > 0 {
+		if face, err := basefont.Parse(g.FontData, g.FontIndex); err == nil {
+			gid := g.GID
+			if gid == 0 && g.Rune != 0 {
+				if mapped, ok := face.GlyphID(g.Rune); ok {
+					gid = mapped
+				}
+			}
+			if gid != 0 {
+				if p, ok, err := face.Outline(gid); err == nil && ok {
+					return p, true
+				}
+			}
+		}
+	}
+	return gfxgo.Path{}, false
+}
+
 // ExtractPageText 从页面场景中提取完整文本与逐段定位信息
 // 返回: *PageText 页面结构化文本与定位片段集合
 func (s *PageScene) ExtractPageText() *PageText {
@@ -1580,4 +1703,27 @@ func (s *PageScene) ExtractPageText() *PageText {
 	}
 	pt.Text = sb.String()
 	return pt
+}
+
+// encodePNG 在需要字节流时并发安全地惰性将预解码表面编码为无损PNG并缓存结果
+// 入参: enc 可复用PNG编码器（允许为nil）
+// 返回: []byte 编码后的PNG字节切片
+func (b *scenePredecodedBitmap) encodePNG(enc *gfxgo.PNGEncoder) []byte {
+	if b == nil || b.surf == nil {
+		return nil
+	}
+	b.pngOnce.Do(func() {
+		rgba := b.surf.AsRGBA()
+		if rgba == nil {
+			rgba = surfaceToRGBA(b.surf)
+		}
+		if rgba == nil {
+			return
+		}
+		var buf bytes.Buffer
+		if err := gfxgo.EncodePNG(&buf, rgba, gfxgo.PNGEncodeOptions{CompressionLevel: 5, Encoder: enc}); err == nil {
+			b.pngData = buf.Bytes()
+		}
+	})
+	return b.pngData
 }

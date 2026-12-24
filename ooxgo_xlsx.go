@@ -1938,44 +1938,44 @@ type xlsxLocalMerge struct {
 
 // xlsxProvider 实现面向SpreadsheetML的懒加载documentProvider引擎
 type xlsxProvider struct {
-	pkg             *opcPackage
-	wbPath          string
-	strict          bool
-	codeName        string
-	date1904        bool
-	activeSheet     int
-	calcProps       *WorkbookCalcProperties
-	wbView          *WorkbookView
-	protection      *WorkbookProtection
-	fileSharing     *WorkbookFileSharing
-	theme           *themeData
-	themeStyle      *xlsxThemeStyle
-	defaultFonts    *fontCatalog
-	definedNames    []DefinedName
-	externalLinks   []WorkbookExternalLink
-	connections     []WorkbookConnection
-	persons         map[string]WorkbookCommentPerson
-	personList      []WorkbookCommentPerson
-	sheets          []*xlsxSheetMeta
-	ssOnce          sync.Once
-	ss              []xlsxSharedStringItem
-	stylesOnce      sync.Once
-	styles          *xlsxStyles
-	metadataOnce    sync.Once
-	metadata        *xlsxMetadataInfo
-	richImagesOnce  sync.Once
-	richImages      map[int]CellImage
-	wpsImagesOnce   sync.Once
-	wpsImages       map[string]CellImage
-	featureBagOnce  sync.Once
-	checkboxBags    map[int]bool
-	evalOnce        sync.Once
-	layoutMu        sync.RWMutex
-	layoutBuilt     bool
-	layoutWithFonts bool
-	layouts         map[int]*xlsxSheetLayout
-	pageRefs        []xlsxPageRef
-	sheetStart      map[int]int
+	pkg            *opcPackage
+	wbPath         string
+	strict         bool
+	codeName       string
+	date1904       bool
+	activeSheet    int
+	calcProps      *WorkbookCalcProperties
+	wbView         *WorkbookView
+	protection     *WorkbookProtection
+	fileSharing    *WorkbookFileSharing
+	theme          *themeData
+	themeStyle     *xlsxThemeStyle
+	defaultFonts   *fontCatalog
+	definedNames   []DefinedName
+	externalLinks  []WorkbookExternalLink
+	connections    []WorkbookConnection
+	persons        map[string]WorkbookCommentPerson
+	personList     []WorkbookCommentPerson
+	sheets         []*xlsxSheetMeta
+	ssOnce         sync.Once
+	ss             []xlsxSharedStringItem
+	stylesOnce     sync.Once
+	styles         *xlsxStyles
+	metadataOnce   sync.Once
+	metadata       *xlsxMetadataInfo
+	richImagesOnce sync.Once
+	richImages     map[int]CellImage
+	wpsImagesOnce  sync.Once
+	wpsImages      map[string]CellImage
+	featureBagOnce sync.Once
+	checkboxBags   map[int]bool
+	evalOnce       sync.Once
+	layoutMu       sync.RWMutex
+	layoutBuilt    bool
+	layoutFonts    *fontCatalog
+	layouts        map[int]*xlsxSheetLayout
+	pageRefs       []xlsxPageRef
+	sheetStart     map[int]int
 }
 
 // newXLSXProvider 基于只读OPC容器构造XLSX文档引擎提供者
@@ -1991,7 +1991,11 @@ func newXLSXProvider(pkg *opcPackage, cfg *readerConfig) (documentProvider, erro
 	var defFonts *fontCatalog
 	strict := false
 	if cfg != nil {
-		defFonts = newFontCatalogWithOptions(cfg.fontOpts, cfg.warning)
+		if cfg.sharedFonts != nil {
+			defFonts = cfg.sharedFonts
+		} else {
+			defFonts = newFontCatalogWithOptions(cfg.fontOpts, cfg.warning)
+		}
 		strict = cfg.strict
 	}
 	p := &xlsxProvider{
@@ -19427,6 +19431,7 @@ func (wb *Workbook) Layout(ctx context.Context, opts ...ReaderOption) ([]*PageSc
 		if err != nil {
 			return nil, err
 		}
+		materializePageSceneOutlines(sc, false)
 		scenes = append(scenes, sc)
 	}
 	return scenes, nil
@@ -21492,24 +21497,23 @@ func (p *xlsxProvider) buildWorkbook(props DocProperties) (*Workbook, error) {
 // 入参: ctx 取消Context，nil不检查取消, fonts 字体目录
 // 返回: error 取消或加载工作表错误
 func (p *xlsxProvider) ensureLayout(ctx context.Context, fonts *fontCatalog) error {
-	needFonts := fonts != nil
 	p.layoutMu.RLock()
-	if p.layoutBuilt && (!needFonts || p.layoutWithFonts) {
+	if p.layoutBuilt && (fonts == nil || p.layoutFonts == fonts) {
 		p.layoutMu.RUnlock()
 		return nil
 	}
 	p.layoutMu.RUnlock()
 	p.layoutMu.Lock()
 	defer p.layoutMu.Unlock()
-	if p.layoutBuilt && (!needFonts || p.layoutWithFonts) {
+	if p.layoutBuilt && (fonts == nil || p.layoutFonts == fonts) {
 		return nil
 	}
 	useFonts := fonts
-	hasRealFonts := fonts != nil
+	layoutFonts := fonts
 	if useFonts == nil {
 		if p.defaultFonts != nil {
 			useFonts = p.defaultFonts
-			hasRealFonts = true
+			layoutFonts = p.defaultFonts
 		} else {
 			useFonts = newFontCatalogWithOptions(FontOptions{DisableSystem: true}, nil)
 		}
@@ -21553,15 +21557,15 @@ func (p *xlsxProvider) ensureLayout(ctx context.Context, fonts *fontCatalog) err
 	p.sheetStart = newSheetStart
 	p.pageRefs = newPageRefs
 	p.layoutBuilt = true
-	p.layoutWithFonts = hasRealFonts
+	p.layoutFonts = layoutFonts
 	return nil
 }
 
 // pageCount 返回全部可见工作表串联分页后的逻辑总页数
-// 入参: ctx 取消Context，nil不检查取消
+// 入参: ctx 取消Context，nil不检查取消, fonts 字体目录
 // 返回: int 逻辑总页数, error 取消或排版错误
-func (p *xlsxProvider) pageCount(ctx context.Context) (int, error) {
-	if err := p.ensureLayout(ctx, nil); err != nil {
+func (p *xlsxProvider) pageCount(ctx context.Context, fonts *fontCatalog) (int, error) {
+	if err := p.ensureLayout(ctx, fonts); err != nil {
 		return 0, err
 	}
 	p.layoutMu.RLock()
@@ -21571,10 +21575,10 @@ func (p *xlsxProvider) pageCount(ctx context.Context) (int, error) {
 }
 
 // pageSize 返回指定全局页码对应的逻辑页面宽高（单位pt）
-// 入参: ctx 取消Context，nil不检查取消, index 全局0基页码
+// 入参: ctx 取消Context，nil不检查取消, index 全局0基页码, fonts 字体目录
 // 返回: float64 页面宽度pt, float64 页面高度pt, error 取消、越界或排版错误
-func (p *xlsxProvider) pageSize(ctx context.Context, index int) (float64, float64, error) {
-	if err := p.ensureLayout(ctx, nil); err != nil {
+func (p *xlsxProvider) pageSize(ctx context.Context, index int, fonts *fontCatalog) (float64, float64, error) {
+	if err := p.ensureLayout(ctx, fonts); err != nil {
 		return 0, 0, err
 	}
 	p.layoutMu.RLock()
@@ -21706,7 +21710,7 @@ func (p *xlsxProvider) close() error {
 	p.pageRefs = nil
 	p.sheetStart = nil
 	p.layoutBuilt = false
-	p.layoutWithFonts = false
+	p.layoutFonts = nil
 	p.layoutMu.Unlock()
 	return nil
 }

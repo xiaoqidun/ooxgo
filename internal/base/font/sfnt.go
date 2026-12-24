@@ -447,7 +447,7 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 			inv := 1.0 / float64(unitsPerEm)
 			mat = [6]float64{inv, 0, 0, inv, 0, 0}
 		}
-		return &Face{
+		return initFaceRuntime(&Face{
 			Kind:           KindOpenTypeCFF,
 			Data:           data,
 			Info:           info,
@@ -470,14 +470,14 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 			shaping:        shaping,
 			color:          colorTbl,
 			variation:      variation,
-		}, nil
+		}), nil
 	}
 	glyf := tables["glyf"]
 	locaRaw := tables["loca"]
 	if len(glyf) == 0 || len(locaRaw) == 0 {
 		if colorTbl != nil && colorTbl.hasGlyphPayload() {
 			inv := 1.0 / float64(unitsPerEm)
-			return &Face{
+			return initFaceRuntime(&Face{
 				Kind:           KindColorBitmap,
 				Data:           data,
 				Info:           info,
@@ -499,7 +499,7 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 				shaping:        shaping,
 				color:          colorTbl,
 				variation:      variation,
-			}, nil
+			}), nil
 		}
 		return nil, fmt.Errorf("SFNT font lacks glyf/loca or CFF table")
 	}
@@ -516,7 +516,7 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 	sf.glyf = glyf
 	sf.loca = parseLoca(locaRaw, numGlyphs, indexToLocFmt, len(glyf))
 	inv := 1.0 / float64(unitsPerEm)
-	return &Face{
+	return initFaceRuntime(&Face{
 		Kind:           KindTrueType,
 		Data:           data,
 		Info:           info,
@@ -538,7 +538,7 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 		shaping:        shaping,
 		color:          colorTbl,
 		variation:      variation,
-	}, nil
+	}), nil
 }
 
 // parseLoca 解析TrueType loca偏移表并钳制到glyf长度边界内

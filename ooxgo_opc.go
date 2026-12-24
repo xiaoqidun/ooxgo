@@ -328,23 +328,29 @@ type xmlNSBinding struct {
 	depth  int
 }
 
-// xmlScanner 提供面向OOXML热路径的零反射字节流XML扫描器
+// xmlScanner 提供面向OOXML热路径的零反射字节流XML扫描器（支持可选单遍严格XML 1.0良构性校验）
 type xmlScanner struct {
-	data         []byte
-	pos          int
-	tagStart     int
-	depth        int
-	pendingPop   bool
-	kind         xmlEventKind
-	rawName      []byte
-	local        []byte
-	text         []byte
-	attrs        []xmlAttr
-	attrScratch  [16]xmlAttr
-	nsStack      []xmlNSBinding
-	nsScratch    [16]xmlNSBinding
-	inCDATA      bool
-	emitComments bool
+	data              []byte
+	pos               int
+	tagStart          int
+	depth             int
+	pendingPop        bool
+	kind              xmlEventKind
+	rawName           []byte
+	local             []byte
+	text              []byte
+	attrs             []xmlAttr
+	attrScratch       [16]xmlAttr
+	nsStack           []xmlNSBinding
+	nsScratch         [16]xmlNSBinding
+	inCDATA           bool
+	emitComments      bool
+	strict            bool
+	strictErr         error
+	strictStack       [][]byte
+	strictSeenRoot    bool
+	strictRootDone    bool
+	strictSeenDoctype bool
 }
 
 // c14nAttr 表示用于XML规范化的已解码属性项
@@ -528,6 +534,168 @@ func newXMLScanner(data []byte) *xmlScanner {
 	s := &xmlScanner{}
 	s.reset(data)
 	return s
+}
+
+// newStrictXMLScanner 创建启用单遍XML 1.0严格良构性校验的零反射字节流XML扫描器
+// 入参: data XML原始字节切片
+// 返回: *xmlScanner 严格模式XML扫描器实例
+func newStrictXMLScanner(data []byte) *xmlScanner {
+	s := &xmlScanner{strict: true}
+	s.reset(data)
+	return s
+}
+
+// isXMLNameStartRune 判断Unicode码点是否符合XML 1.0第五版NameStartChar（不含冒号）
+// 入参: r Unicode码点
+// 返回: bool 是否为合法XML名称起始字符
+func isXMLNameStartRune(r rune) bool {
+	if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || r == '_' {
+		return true
+	}
+	return (r >= 0xC0 && r <= 0xD6) ||
+		(r >= 0xD8 && r <= 0xF6) ||
+		(r >= 0xF8 && r <= 0x2FF) ||
+		(r >= 0x370 && r <= 0x37D) ||
+		(r >= 0x37F && r <= 0x1FFF) ||
+		(r >= 0x200C && r <= 0x200D) ||
+		(r >= 0x2070 && r <= 0x218F) ||
+		(r >= 0x2C00 && r <= 0x2FEF) ||
+		(r >= 0x3001 && r <= 0xD7FF) ||
+		(r >= 0xF900 && r <= 0xFDCF) ||
+		(r >= 0xFDF0 && r <= 0xFFFD) ||
+		(r >= 0x10000 && r <= 0xEFFFF)
+}
+
+// isXMLNameCharRune 判断Unicode码点是否符合XML 1.0第五版NameChar（不含冒号）
+// 入参: r Unicode码点
+// 返回: bool 是否为合法XML名称续接字符
+func isXMLNameCharRune(r rune) bool {
+	if isXMLNameStartRune(r) || (r >= '0' && r <= '9') || r == '-' || r == '.' {
+		return true
+	}
+	return r == 0xB7 || (r >= 0x0300 && r <= 0x036F) || (r >= 0x203F && r <= 0x2040)
+}
+
+// isValidXML10Char 判断Unicode码点是否属于XML 1.0合法Char字符范围
+// 入参: r Unicode码点
+// 返回: bool 是否为合法XML 1.0字符
+func isValidXML10Char(r rune) bool {
+	return r == 0x09 || r == 0x0A || r == 0x0D ||
+		(r >= 0x20 && r <= 0xD7FF) ||
+		(r >= 0xE000 && r <= 0xFFFD) ||
+		(r >= 0x10000 && r <= 0x10FFFF)
+}
+
+// isStrictXMLNameValid 按XML 1.0与XML Namespaces 1.0严格校验元素名、属性名或PI目标名
+// 入参: name 原始XML名称字节切片
+// 返回: bool 名称是否符合严格XML名称语法规范
+func isStrictXMLNameValid(name []byte) bool {
+	if len(name) == 0 {
+		return false
+	}
+	colonSeen := false
+	needStart := true
+	for i := 0; i < len(name); {
+		b := name[i]
+		if b == ':' {
+			if needStart || colonSeen || i == len(name)-1 {
+				return false
+			}
+			colonSeen = true
+			needStart = true
+			i++
+			continue
+		}
+		if b < 0x80 {
+			if needStart {
+				if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_') {
+					return false
+				}
+				needStart = false
+			} else if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_') {
+				return false
+			}
+			i++
+			continue
+		}
+		r, sz := utf8.DecodeRune(name[i:])
+		if r == utf8.RuneError && sz == 1 {
+			return false
+		}
+		if needStart {
+			if !isXMLNameStartRune(r) {
+				return false
+			}
+			needStart = false
+		} else if !isXMLNameCharRune(r) {
+			return false
+		}
+		i += sz
+	}
+	return !needStart
+}
+
+// validateStrictXMLEntities 单遍严格校验XML 1.0文本或属性值中的预定义与数字字符引用（拒绝大写&#X与非法Char码点）
+// 入参: raw 待校验文本或属性值字节切片
+// 返回: error 首个未知或非法实体语法错误
+func validateStrictXMLEntities(raw []byte) error {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '&' {
+			continue
+		}
+		semi := bytes.IndexByte(raw[i+1:], ';')
+		if semi <= 0 || semi > xmlMaxEntityScanLen {
+			return fmt.Errorf("malformed xml entity")
+		}
+		ent := raw[i+1 : i+1+semi]
+		if ent[0] == '#' {
+			if len(ent) < 2 {
+				return fmt.Errorf("malformed xml character reference")
+			}
+			var v uint64
+			if ent[1] == 'x' {
+				if len(ent) < 3 {
+					return fmt.Errorf("malformed xml hex character reference")
+				}
+				for _, c := range ent[2:] {
+					var d uint64
+					switch {
+					case c >= '0' && c <= '9':
+						d = uint64(c - '0')
+					case c >= 'a' && c <= 'f':
+						d = uint64(c-'a') + 10
+					case c >= 'A' && c <= 'F':
+						d = uint64(c-'A') + 10
+					default:
+						return fmt.Errorf("malformed xml hex character reference")
+					}
+					v = (v << 4) | d
+					if v > utf8.MaxRune {
+						return fmt.Errorf("xml character reference out of range")
+					}
+				}
+			} else if ent[1] == 'X' {
+				return fmt.Errorf("uppercase hex prefix in xml character reference")
+			} else {
+				for _, c := range ent[1:] {
+					if c < '0' || c > '9' {
+						return fmt.Errorf("malformed xml decimal character reference")
+					}
+					v = v*10 + uint64(c-'0')
+					if v > utf8.MaxRune {
+						return fmt.Errorf("xml character reference out of range")
+					}
+				}
+			}
+			if !isValidXML10Char(rune(v)) {
+				return fmt.Errorf("invalid xml 1.0 character reference U+%04X", v)
+			}
+		} else if _, ok := decodeXMLEntity(ent); !ok {
+			return fmt.Errorf("unknown or malformed xml entity")
+		}
+		i += semi + 1
+	}
+	return nil
 }
 
 // normalizeOPCPartName 将OPC部件路径归一化为小写正斜杠且无前导斜杠格式
@@ -3121,11 +3289,42 @@ func (p *opcPackage) warn(stage, code, part, msg string) {
 	})
 }
 
-// hasPart 判断OPC容器是否包含指定路径部件
+// resolvePartKey 按字面归一化、剥离#fragment与百分号解码顺序匹配包内真实部件规范键
+// 入参: name 原始或相对解析后的部件路径
+// 返回: string 命中的p.files规范键, bool 是否存在于包内
+func (p *opcPackage) resolvePartKey(name string) (string, bool) {
+	if p == nil || name == "" {
+		return "", false
+	}
+	if norm := normalizeOPCPartName(name); norm != "" {
+		if _, ok := p.files[norm]; ok {
+			return norm, true
+		}
+	}
+	rawBase := name
+	if idx := strings.IndexByte(rawBase, '#'); idx >= 0 {
+		rawBase = rawBase[:idx]
+		if baseNorm := normalizeOPCPartName(rawBase); baseNorm != "" {
+			if _, ok := p.files[baseNorm]; ok {
+				return baseNorm, true
+			}
+		}
+	}
+	if unesc, err := url.PathUnescape(rawBase); err == nil && unesc != rawBase {
+		if uNorm := normalizeOPCPartName(unesc); uNorm != "" {
+			if _, ok := p.files[uNorm]; ok {
+				return uNorm, true
+			}
+		}
+	}
+	return "", false
+}
+
+// hasPart 判断OPC容器是否包含指定路径部件（兼容#fragment剥离与%XX百分号解码）
 // 入参: name 部件路径
 // 返回: bool 是否存在该部件
 func (p *opcPackage) hasPart(name string) bool {
-	_, ok := p.files[normalizeOPCPartName(name)]
+	_, ok := p.resolvePartKey(name)
 	return ok
 }
 
@@ -3161,15 +3360,15 @@ func (p *opcPackage) listParts() []string {
 	return names
 }
 
-// openPart 打开指定路径部件的流式只读解压流
+// openPart 打开指定路径部件的流式只读解压流（兼容#fragment剥离与%XX百分号解码）
 // 入参: name 部件路径
 // 返回: io.ReadCloser 部件只读解压流, error 查找或解压打开错误
 func (p *opcPackage) openPart(name string) (io.ReadCloser, error) {
-	f, ok := p.files[normalizeOPCPartName(name)]
+	key, ok := p.resolvePartKey(name)
 	if !ok {
 		return nil, ErrPartNotFound
 	}
-	return f.Open()
+	return p.files[key].Open()
 }
 
 // partOverrideContentType 查询指定部件在原包[Content_Types].xml中的显式Override内容类型
@@ -3177,6 +3376,11 @@ func (p *opcPackage) openPart(name string) (io.ReadCloser, error) {
 // 返回: string 显式Override内容类型，未声明返回空串
 func (p *opcPackage) partOverrideContentType(name string) string {
 	p.ensureContentTypes()
+	if key, ok := p.resolvePartKey(name); ok {
+		if ct, exists := p.contentTypes[key]; exists {
+			return ct
+		}
+	}
 	return p.contentTypes[normalizeOPCPartName(name)]
 }
 
@@ -3210,14 +3414,15 @@ func (p *opcPackage) partRelsList(part string) ([]opcRel, error) {
 	return out, nil
 }
 
-// readPart 读取指定路径部件的完整字节内容，初始预分配上限封顶为4MB以防恶意ZIP头诱发OOM
+// readPart 读取指定路径部件的完整字节内容（兼容#fragment剥离与%XX百分号解码），初始预分配上限封顶为4MB以防恶意ZIP头诱发OOM
 // 入参: name 部件路径
 // 返回: []byte 部件完整字节内容, error 查找或读取错误
 func (p *opcPackage) readPart(name string) ([]byte, error) {
-	f, ok := p.files[normalizeOPCPartName(name)]
+	key, ok := p.resolvePartKey(name)
 	if !ok {
 		return nil, ErrPartNotFound
 	}
+	f := p.files[key]
 	rc, err := f.Open()
 	if err != nil {
 		return nil, err
@@ -3259,7 +3464,11 @@ func (p *opcPackage) ensureContentTypes() {
 				continue
 			}
 			if sc.isLocal("Override") {
-				pn := normalizeOPCPartName(sc.attrValue("PartName"))
+				rawPN := sc.attrValue("PartName")
+				pn := normalizeOPCPartName(rawPN)
+				if key, ok := p.resolvePartKey(rawPN); ok {
+					pn = key
+				}
 				ct := sc.attrValue("ContentType")
 				if pn != "" && ct != "" {
 					p.contentTypes[pn] = ct
@@ -3281,6 +3490,9 @@ func (p *opcPackage) ensureContentTypes() {
 func (p *opcPackage) contentType(part string) string {
 	p.ensureContentTypes()
 	norm := normalizeOPCPartName(part)
+	if key, ok := p.resolvePartKey(part); ok {
+		norm = key
+	}
 	if ct, ok := p.contentTypes[norm]; ok {
 		return ct
 	}
@@ -3443,7 +3655,7 @@ func (p *opcPackage) firstRelByType(part, relType string) (opcRel, bool) {
 	return opcRel{}, false
 }
 
-// resolveTarget 相对源部件路径解析目标路径并规范化处理上级目录引用
+// resolveTarget 相对源部件路径解析目标路径并在匹配包内部件时统一剥离#fragment与解码%XX
 // 入参: part 源部件路径, target 相对或绝对目标路径
 // 返回: string 归一化后的目标部件路径
 func (p *opcPackage) resolveTarget(part, target string) string {
@@ -3453,18 +3665,20 @@ func (p *opcPackage) resolveTarget(part, target string) string {
 	if strings.ContainsRune(target, '\\') {
 		target = strings.ReplaceAll(target, "\\", "/")
 	}
-	if target[0] == '/' {
-		return normalizeOPCPartName(target)
+	joined := target
+	if target[0] != '/' {
+		normPart := normalizeOPCPartName(part)
+		if normPart != "" {
+			dir := path.Dir(normPart)
+			if dir != "." && dir != "/" {
+				joined = dir + "/" + target
+			}
+		}
 	}
-	normPart := normalizeOPCPartName(part)
-	if normPart == "" {
-		return normalizeOPCPartName(target)
+	if key, ok := p.resolvePartKey(joined); ok {
+		return key
 	}
-	dir := path.Dir(normPart)
-	if dir == "." || dir == "/" {
-		return normalizeOPCPartName(target)
-	}
-	return normalizeOPCPartName(dir + "/" + target)
+	return normalizeOPCPartName(joined)
 }
 
 // resolveRel 按源部件与关系ID解析目标路径或外部链接
@@ -3536,23 +3750,8 @@ func (p *opcPackage) properties() DocProperties {
 // 入参: target 解析后的目标部件路径
 // 返回: bool 目标部件是否存在于包内
 func (p *opcPackage) hasPartResolved(target string) bool {
-	if target == "" {
-		return false
-	}
-	if p.hasPart(target) {
-		return true
-	}
-	base := target
-	if idx := strings.IndexByte(base, '#'); idx >= 0 {
-		base = base[:idx]
-		if base != "" && p.hasPart(base) {
-			return true
-		}
-	}
-	if unesc, err := url.PathUnescape(base); err == nil && unesc != base && p.hasPart(unesc) {
-		return true
-	}
-	return false
+	_, ok := p.resolvePartKey(target)
+	return ok
 }
 
 // validateStrict 按WithStrict(true)严格校验[Content_Types].xml、根主部件及全部内部关系目标完整性
@@ -4687,6 +4886,11 @@ func (s *xmlScanner) reset(data []byte) {
 	s.attrs = s.attrScratch[:0]
 	s.nsStack = s.nsScratch[:0]
 	s.inCDATA = false
+	s.strictErr = nil
+	s.strictStack = s.strictStack[:0]
+	s.strictSeenRoot = false
+	s.strictRootDone = false
+	s.strictSeenDoctype = false
 }
 
 // popNSScope 弹出当前结束元素深度的全部命名空间绑定
@@ -4705,6 +4909,10 @@ func (s *xmlScanner) popNSScope() {
 // next 推进扫描器到下一个XML事件节点
 // 返回: bool 是否读取到下一个事件
 func (s *xmlScanner) next() bool {
+	if s.strict && s.strictErr != nil {
+		s.kind = xmlEOF
+		return false
+	}
 	if s.pendingPop {
 		s.popNSScope()
 	}
@@ -4726,16 +4934,46 @@ func (s *xmlScanner) next() bool {
 			s.text = data[start:s.pos]
 			s.attrs = s.attrScratch[:0]
 			s.inCDATA = false
+			if s.strict {
+				if len(s.strictStack) == 0 {
+					for _, b := range s.text {
+						if !isXMLSpace(b) {
+							s.strictErr = fmt.Errorf("unexpected text outside xml root")
+							s.kind = xmlEOF
+							return false
+						}
+					}
+				} else {
+					if bytes.Contains(s.text, []byte("]]>")) {
+						s.strictErr = fmt.Errorf("invalid cdata end sequence in text")
+						s.kind = xmlEOF
+						return false
+					}
+					if err := validateStrictXMLEntities(s.text); err != nil {
+						s.strictErr = err
+						s.kind = xmlEOF
+						return false
+					}
+				}
+			}
 			return true
 		}
 		if s.pos+3 < n && data[s.pos+1] == '!' && data[s.pos+2] == '-' && data[s.pos+3] == '-' {
 			start := s.pos
 			end := bytes.Index(data[s.pos+4:], []byte("-->"))
 			if end < 0 {
+				if s.strict {
+					s.strictErr = fmt.Errorf("unterminated xml comment")
+				}
 				s.pos = n
 				break
 			}
 			commentBody := data[s.pos+4 : s.pos+4+end]
+			if s.strict && (bytes.Contains(commentBody, []byte("--")) || (len(commentBody) > 0 && commentBody[len(commentBody)-1] == '-')) {
+				s.strictErr = fmt.Errorf("invalid double-hyphen in xml comment")
+				s.kind = xmlEOF
+				return false
+			}
 			s.pos += 4 + end + 3
 			if s.emitComments {
 				s.tagStart = start
@@ -4754,9 +4992,20 @@ func (s *xmlScanner) next() bool {
 			contentStart := s.pos + 9
 			end := bytes.Index(data[contentStart:], []byte("]]>"))
 			if end < 0 {
+				if s.strict {
+					s.strictErr = fmt.Errorf("unterminated xml cdata section")
+					s.pos = n
+					s.kind = xmlEOF
+					return false
+				}
 				s.text = data[contentStart:]
 				s.pos = n
 			} else {
+				if s.strict && len(s.strictStack) == 0 {
+					s.strictErr = fmt.Errorf("cdata section outside xml root")
+					s.kind = xmlEOF
+					return false
+				}
 				s.text = data[contentStart : contentStart+end]
 				s.pos = contentStart + end + 3
 			}
@@ -4770,13 +5019,50 @@ func (s *xmlScanner) next() bool {
 		if s.pos+1 < n && data[s.pos+1] == '?' {
 			end := bytes.Index(data[s.pos+2:], []byte("?>"))
 			if end < 0 {
+				if s.strict {
+					s.strictErr = fmt.Errorf("unterminated xml processing instruction")
+				}
 				s.pos = n
 				break
+			}
+			if s.strict {
+				piBody := data[s.pos+2 : s.pos+2+end]
+				if len(piBody) == 0 || isXMLSpace(piBody[0]) {
+					s.strictErr = fmt.Errorf("invalid xml processing instruction target")
+					s.kind = xmlEOF
+					return false
+				}
+				tEnd := 0
+				for tEnd < len(piBody) && !isXMLSpace(piBody[tEnd]) {
+					tEnd++
+				}
+				target := piBody[:tEnd]
+				if !isStrictXMLNameValid(target) || bytes.IndexByte(target, ':') >= 0 {
+					s.strictErr = fmt.Errorf("invalid xml processing instruction target %q", string(target))
+					s.kind = xmlEOF
+					return false
+				}
+				if len(target) == 3 && (target[0] == 'x' || target[0] == 'X') && (target[1] == 'm' || target[1] == 'M') && (target[2] == 'l' || target[2] == 'L') {
+					if s.pos != 0 || target[0] != 'x' || target[1] != 'm' || target[2] != 'l' || tEnd == len(piBody) {
+						s.strictErr = fmt.Errorf("invalid xml declaration position or syntax")
+						s.kind = xmlEOF
+						return false
+					}
+				}
 			}
 			s.pos += 2 + end + 2
 			continue
 		}
 		if s.pos+1 < n && data[s.pos+1] == '!' {
+			if s.strict {
+				rem := data[s.pos+2:]
+				if s.strictSeenRoot || len(s.strictStack) > 0 || s.strictSeenDoctype || len(rem) < 8 || !bytes.HasPrefix(rem, []byte("DOCTYPE")) || !isXMLSpace(rem[7]) {
+					s.strictErr = fmt.Errorf("invalid xml declaration")
+					s.kind = xmlEOF
+					return false
+				}
+				s.strictSeenDoctype = true
+			}
 			s.pos += 2
 			depth := 1
 			for s.pos < n && depth > 0 {
@@ -4818,11 +5104,21 @@ func (s *xmlScanner) next() bool {
 					s.pos++
 				}
 			}
+			if s.strict && depth != 0 {
+				s.strictErr = fmt.Errorf("unterminated xml declaration")
+				s.kind = xmlEOF
+				return false
+			}
 			continue
 		}
 		if s.pos+1 < n && data[s.pos+1] == '/' {
 			s.tagStart = s.pos
 			s.pos += 2
+			if s.strict && (s.pos >= n || isXMLSpace(data[s.pos])) {
+				s.strictErr = fmt.Errorf("malformed xml end tag")
+				s.kind = xmlEOF
+				return false
+			}
 			for s.pos < n && isXMLSpace(data[s.pos]) {
 				s.pos++
 			}
@@ -4834,9 +5130,35 @@ func (s *xmlScanner) next() bool {
 			s.local = xmlLocalNameBytes(s.rawName)
 			gt := bytes.IndexByte(data[s.pos:], '>')
 			if gt < 0 {
+				if s.strict {
+					s.strictErr = fmt.Errorf("unterminated xml end tag")
+					s.pos = n
+					s.kind = xmlEOF
+					return false
+				}
 				s.pos = n
 			} else {
+				if s.strict {
+					for _, b := range data[s.pos : s.pos+gt] {
+						if !isXMLSpace(b) {
+							s.strictErr = fmt.Errorf("unexpected character in xml end tag")
+							s.kind = xmlEOF
+							return false
+						}
+					}
+				}
 				s.pos += gt + 1
+			}
+			if s.strict {
+				if !isStrictXMLNameValid(s.rawName) || len(s.strictStack) == 0 || !bytes.Equal(s.strictStack[len(s.strictStack)-1], s.rawName) {
+					s.strictErr = fmt.Errorf("mismatched xml end tag %q", string(s.rawName))
+					s.kind = xmlEOF
+					return false
+				}
+				s.strictStack = s.strictStack[:len(s.strictStack)-1]
+				if len(s.strictStack) == 0 {
+					s.strictRootDone = true
+				}
 			}
 			s.kind = xmlEnd
 			s.pendingPop = true
@@ -4853,12 +5175,26 @@ func (s *xmlScanner) next() bool {
 		}
 		s.rawName = data[nameStart:s.pos]
 		s.local = xmlLocalNameBytes(s.rawName)
+		if s.strict {
+			if s.strictRootDone {
+				s.strictErr = fmt.Errorf("multiple xml root elements")
+				s.kind = xmlEOF
+				return false
+			}
+			if !isStrictXMLNameValid(s.rawName) {
+				s.strictErr = fmt.Errorf("invalid xml element name %q", string(s.rawName))
+				s.kind = xmlEOF
+				return false
+			}
+		}
 		s.text = nil
 		s.inCDATA = false
 		s.attrs = s.attrScratch[:0]
 		s.depth++
 		selfClose := false
+		tagClosed := false
 		for s.pos < n {
+			wsBefore := s.pos
 			for s.pos < n && isXMLSpace(data[s.pos]) {
 				s.pos++
 			}
@@ -4867,6 +5203,7 @@ func (s *xmlScanner) next() bool {
 			}
 			if data[s.pos] == '>' {
 				s.pos++
+				tagClosed = true
 				break
 			}
 			if data[s.pos] == '/' {
@@ -4874,8 +5211,14 @@ func (s *xmlScanner) next() bool {
 				s.pos++
 				if s.pos < n && data[s.pos] == '>' {
 					s.pos++
+					tagClosed = true
 				}
 				break
+			}
+			if s.strict && s.pos == wsBefore {
+				s.strictErr = fmt.Errorf("missing whitespace before xml attribute")
+				s.kind = xmlEOF
+				return false
 			}
 			anStart := s.pos
 			for s.pos < n && !isXMLSpace(data[s.pos]) && data[s.pos] != '=' && data[s.pos] != '>' && data[s.pos] != '/' {
@@ -4897,6 +5240,11 @@ func (s *xmlScanner) next() bool {
 					avStart := s.pos
 					end := bytes.IndexByte(data[avStart:], q)
 					if end < 0 {
+						if s.strict {
+							s.strictErr = fmt.Errorf("unterminated xml attribute quote")
+							s.kind = xmlEOF
+							return false
+						}
 						av = data[avStart:]
 						s.pos = n
 					} else {
@@ -4904,11 +5252,44 @@ func (s *xmlScanner) next() bool {
 						s.pos = avStart + end + 1
 					}
 				} else {
+					if s.strict {
+						s.strictErr = fmt.Errorf("unquoted xml attribute value")
+						s.kind = xmlEOF
+						return false
+					}
 					avStart := s.pos
 					for s.pos < n && !isXMLSpace(data[s.pos]) && data[s.pos] != '>' && data[s.pos] != '/' {
 						s.pos++
 					}
 					av = data[avStart:s.pos]
+				}
+			} else if s.strict {
+				s.strictErr = fmt.Errorf("missing '=' after xml attribute name")
+				s.kind = xmlEOF
+				return false
+			}
+			if s.strict {
+				if !isStrictXMLNameValid(an) {
+					s.strictErr = fmt.Errorf("invalid xml attribute name %q", string(an))
+					s.kind = xmlEOF
+					return false
+				}
+				if bytes.IndexByte(av, '<') >= 0 {
+					s.strictErr = fmt.Errorf("unescaped '<' in xml attribute value")
+					s.kind = xmlEOF
+					return false
+				}
+				if err := validateStrictXMLEntities(av); err != nil {
+					s.strictErr = err
+					s.kind = xmlEOF
+					return false
+				}
+				for _, prev := range s.attrs {
+					if bytes.Equal(prev.name, an) {
+						s.strictErr = fmt.Errorf("duplicate xml attribute %q", string(an))
+						s.kind = xmlEOF
+						return false
+					}
 				}
 			}
 			if len(an) > 0 {
@@ -4922,6 +5303,21 @@ func (s *xmlScanner) next() bool {
 				}
 			}
 		}
+		if s.strict {
+			if !tagClosed {
+				s.strictErr = fmt.Errorf("unterminated xml start tag %q", string(s.rawName))
+				s.kind = xmlEOF
+				return false
+			}
+			s.strictSeenRoot = true
+			if selfClose {
+				if len(s.strictStack) == 0 {
+					s.strictRootDone = true
+				}
+			} else {
+				s.strictStack = append(s.strictStack, s.rawName)
+			}
+		}
 		if selfClose {
 			s.kind = xmlSelfClose
 			s.pendingPop = true
@@ -4929,6 +5325,13 @@ func (s *xmlScanner) next() bool {
 			s.kind = xmlStart
 		}
 		return true
+	}
+	if s.strict && s.strictErr == nil {
+		if len(s.strictStack) > 0 {
+			s.strictErr = fmt.Errorf("unclosed xml element %q", string(s.strictStack[len(s.strictStack)-1]))
+		} else if !s.strictSeenRoot {
+			s.strictErr = fmt.Errorf("missing xml root element")
+		}
 	}
 	s.kind = xmlEOF
 	s.rawName = nil

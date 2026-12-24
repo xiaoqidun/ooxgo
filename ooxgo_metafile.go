@@ -17,8 +17,6 @@ package ooxgo
 import (
 	"bytes"
 	"encoding/binary"
-	"image"
-	"image/png"
 	"math"
 	"sort"
 	"strings"
@@ -323,6 +321,7 @@ type emfpRegion struct {
 type emfpImage struct {
 	IsMetafile bool
 	Data       []byte
+	Bitmap     *scenePredecodedBitmap
 	Format     string
 	Width      int
 	Height     int
@@ -412,7 +411,20 @@ func getDefaultMetafileFonts() *fontCatalog {
 // 入参: data 图元原始字节流, width 目标绘制宽度, height 目标绘制高度
 // 返回: []SceneElement 展开后的场景元素切片, bool 是否识别并展开成功
 func ExpandMetafile(data []byte, width, height float64) ([]SceneElement, bool) {
-	return parseMetafileToSceneElements(data, width, height, getDefaultMetafileFonts())
+	elems, ok := parseMetafileToSceneElements(data, width, height, getDefaultMetafileFonts())
+	if !ok {
+		return nil, false
+	}
+	for i := range elems {
+		if elems[i].Image != nil && len(elems[i].Image.Data) == 0 && elems[i].Image.bitmap != nil {
+			elems[i].Image.Data = elems[i].Image.bitmap.encodePNG(nil)
+			if elems[i].Image.Format == "" {
+				elems[i].Image.Format = "png"
+			}
+		}
+	}
+	materializeSceneElementsOutlines(elems)
+	return elems, true
 }
 
 // parseMetafileToSceneElements 统一识别EMF+双流、经典EMF与WMF并展开为高保真SceneElement切片
@@ -1309,8 +1321,8 @@ func emfpParseImageObject(b []byte) (emfpImage, bool) {
 			return emfpImage{Data: bytes.Clone(payload), Format: fmtName, Width: w, Height: h}, true
 		}
 		if bmType == 1 && w > 0 && h > 0 {
-			if pngData, ok := emfpRawBitmapToPNG(w, h, stride, pixFmt, payload); ok {
-				return emfpImage{Data: pngData, Format: "png", Width: w, Height: h}, true
+			if surf, ok := emfpRawBitmapToSurface(w, h, stride, pixFmt, payload); ok {
+				return emfpImage{Bitmap: &scenePredecodedBitmap{surf: surf}, Format: "png", Width: w, Height: h}, true
 			}
 		}
 	case 2:
@@ -1328,10 +1340,17 @@ func emfpParseImageObject(b []byte) (emfpImage, bool) {
 	return emfpImage{}, false
 }
 
-// emfpRawBitmapToPNG 将EMF+原始像素格式位图转换为无损PNG字节
+// emfpImageHasPayload 判断EMF+图像对象是否持有有效编码字节或预解码位图表面
+// 入参: im EMF+图像对象
+// 返回: bool 是否持有有效图像载荷
+func emfpImageHasPayload(im emfpImage) bool {
+	return len(im.Data) > 0 || (im.Bitmap != nil && im.Bitmap.surf != nil)
+}
+
+// emfpRawBitmapToSurface 将EMF+原始像素格式位图直接解码为预乘RGBA8表面，消除PNG编码与再解码往返
 // 入参: w 图像像素宽度, h 图像像素高度, stride 每行扫描字节跨度(负值表示自底向上), pixFmt GDI+像素格式标识, data 原始调色板与像素负载
-// 返回: []byte 编码后的PNG字节切片, bool 是否转换成功
-func emfpRawBitmapToPNG(w, h, stride int, pixFmt uint32, data []byte) ([]byte, bool) {
+// 返回: *gfxgo.Surface 解码后的预乘RGBA8表面, bool 是否解码成功
+func emfpRawBitmapToSurface(w, h, stride int, pixFmt uint32, data []byte) (*gfxgo.Surface, bool) {
 	if w <= 0 || h <= 0 || w > 16384 || h > 16384 {
 		return nil, false
 	}
@@ -1348,7 +1367,16 @@ func emfpRawBitmapToPNG(w, h, stride int, pixFmt uint32, data []byte) ([]byte, b
 			palette = make([][4]uint8, cnt)
 			for i := 0; i < cnt; i++ {
 				c := binary.LittleEndian.Uint32(data[off : off+4])
-				palette[i] = [4]uint8{uint8((c >> 16) & 0xFF), uint8((c >> 8) & 0xFF), uint8(c & 0xFF), uint8((c >> 24) & 0xFF)}
+				r := uint8((c >> 16) & 0xFF)
+				g := uint8((c >> 8) & 0xFF)
+				bl := uint8(c & 0xFF)
+				a := uint8((c >> 24) & 0xFF)
+				if a < 255 {
+					r = uint8((uint32(r)*uint32(a) + 127) / 255)
+					g = uint8((uint32(g)*uint32(a) + 127) / 255)
+					bl = uint8((uint32(bl)*uint32(a) + 127) / 255)
+				}
+				palette[i] = [4]uint8{r, g, bl, a}
 				off += 4
 			}
 		}
@@ -1357,39 +1385,91 @@ func emfpRawBitmapToPNG(w, h, stride int, pixFmt uint32, data []byte) ([]byte, b
 	absStride := stride
 	topDown := true
 	if absStride < 0 {
+		if absStride == math.MinInt {
+			return nil, false
+		}
 		absStride = -absStride
 		topDown = false
 	}
 	if absStride == 0 {
 		absStride = ((w*bpp + 31) / 32) * 4
 	}
-	if absStride*h > len(pix) {
+	minRowBytes := (w*bpp + 7) / 8
+	if minRowBytes <= 0 || absStride < minRowBytes || absStride > len(pix)/h {
 		return nil, false
 	}
-	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	surf, err := gfxgo.NewSurface(w, h, gfxgo.PixelRGBA8Premul, gfxgo.SRGB())
+	if err != nil {
+		return nil, false
+	}
 	isPremul := (pixFmt & 0x00080000) != 0
 	hasAlpha := (pixFmt & 0x00040000) != 0
+	dstPix := surf.Data
+	dstStride := surf.Stride
+	if bpp == 32 && absStride >= w*4 && !hasAlpha && !isPremul {
+		for y := 0; y < h; y++ {
+			srcY := y
+			if !topDown {
+				srcY = h - 1 - y
+			}
+			row := pix[srcY*absStride : srcY*absStride+absStride]
+			dRow := dstPix[y*dstStride : y*dstStride+w*4]
+			for x := 0; x < w; x++ {
+				so := x * 4
+				dRow[so] = row[so+2]
+				dRow[so+1] = row[so+1]
+				dRow[so+2] = row[so]
+				dRow[so+3] = 255
+			}
+		}
+		return surf, true
+	}
+	if bpp == 32 && absStride >= w*4 && isPremul {
+		for y := 0; y < h; y++ {
+			srcY := y
+			if !topDown {
+				srcY = h - 1 - y
+			}
+			row := pix[srcY*absStride : srcY*absStride+absStride]
+			dRow := dstPix[y*dstStride : y*dstStride+w*4]
+			for x := 0; x < w; x++ {
+				so := x * 4
+				bl, g, r, a := row[so], row[so+1], row[so+2], row[so+3]
+				if r > a {
+					r = a
+				}
+				if g > a {
+					g = a
+				}
+				if bl > a {
+					bl = a
+				}
+				dRow[so] = r
+				dRow[so+1] = g
+				dRow[so+2] = bl
+				dRow[so+3] = a
+			}
+		}
+		return surf, true
+	}
 	for y := 0; y < h; y++ {
 		srcY := y
 		if !topDown {
 			srcY = h - 1 - y
 		}
 		row := pix[srcY*absStride : srcY*absStride+absStride]
-		dOff := y * img.Stride
+		dRow := dstPix[y*dstStride : y*dstStride+w*4]
 		for x := 0; x < w; x++ {
 			var r, g, bl, a uint8
 			a = 255
 			switch bpp {
 			case 32:
 				if x*4+3 < len(row) {
-					bl, g, r = row[x*4], row[x*4+1], row[x*4+2]
-					if hasAlpha || isPremul {
-						a = row[x*4+3]
-						if isPremul && a > 0 && a < 255 {
-							r = uint8(min(255, int(r)*255/int(a)))
-							g = uint8(min(255, int(g)*255/int(a)))
-							bl = uint8(min(255, int(bl)*255/int(a)))
-						}
+					bl, g, r, a = row[x*4], row[x*4+1], row[x*4+2], row[x*4+3]
+					if a < 255 {
+						r = uint8((uint32(r)*uint32(a) + 127) / 255)
+						g = uint8((uint32(g)*uint32(a) + 127) / 255)
+						bl = uint8((uint32(bl)*uint32(a) + 127) / 255)
 					}
 				}
 			case 24:
@@ -1440,17 +1520,14 @@ func emfpRawBitmapToPNG(w, h, stride int, pixFmt uint32, data []byte) ([]byte, b
 					}
 				}
 			}
-			img.Pix[dOff+x*4] = r
-			img.Pix[dOff+x*4+1] = g
-			img.Pix[dOff+x*4+2] = bl
-			img.Pix[dOff+x*4+3] = a
+			do := x * 4
+			dRow[do] = r
+			dRow[do+1] = g
+			dRow[do+2] = bl
+			dRow[do+3] = a
 		}
 	}
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
-		return nil, false
-	}
-	return buf.Bytes(), true
+	return surf, true
 }
 
 // emfpParseFontObject 解码EmfPlusFont对象
@@ -4166,8 +4243,15 @@ func (p *emfpParser) brushToScenePaint(br emfpBrush, devBounds gfxgo.Rect, mat g
 		paint.Bounds = b
 		return paint
 	case emfpBrushTexture:
-		if br.Image != nil && len(br.Image.Data) > 0 && !br.Image.IsMetafile {
-			paint := ImageScenePaint(br.Image.Data, br.Image.Format, devBounds)
+		if br.Image != nil && emfpImageHasPayload(*br.Image) && !br.Image.IsMetafile {
+			imgData := br.Image.Data
+			if len(imgData) == 0 && br.Image.Bitmap != nil {
+				imgData = br.Image.Bitmap.encodePNG(nil)
+			}
+			if len(imgData) == 0 {
+				return ScenePaint{Kind: ScenePaintNone}
+			}
+			paint := ImageScenePaint(imgData, br.Image.Format, devBounds)
 			paint.Tile = br.WrapMode != 4
 			paint.TileScaleX = 1
 			paint.TileScaleY = 1
@@ -4518,7 +4602,7 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 	case emfpRecDrawImage:
 		if len(data) >= 32 {
 			imgObj := p.objects[flags&0x3F]
-			if imgObj.Kind == emfpObjImage && len(imgObj.Image.Data) > 0 {
+			if imgObj.Kind == emfpObjImage && emfpImageHasPayload(imgObj.Image) {
 				sx := readF32LE(data[8:12])
 				sy := readF32LE(data[12:16])
 				sw := readF32LE(data[16:20])
@@ -4531,7 +4615,7 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 	case emfpRecDrawImagePoints:
 		if len(data) >= 28 {
 			imgObj := p.objects[flags&0x3F]
-			if imgObj.Kind == emfpObjImage && len(imgObj.Image.Data) > 0 {
+			if imgObj.Kind == emfpObjImage && emfpImageHasPayload(imgObj.Image) {
 				sx := readF32LE(data[8:12])
 				sy := readF32LE(data[12:16])
 				sw := readF32LE(data[16:20])
@@ -4821,6 +4905,7 @@ func (p *emfpParser) emitImageRect(img emfpImage, srcRect, dstRect gfxgo.Rect, m
 			Crop:    crop,
 			Matrix:  mat,
 			Opacity: 1,
+			bitmap:  img.Bitmap,
 		},
 	})
 	p.hasContent = true

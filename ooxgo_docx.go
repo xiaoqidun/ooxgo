@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -1654,6 +1655,14 @@ type docxParser struct {
 	tableDepth              int
 }
 
+// docxLayoutFlight 协调多Goroutine并发触发同一字体目录DOCX排版时的singleFlight去重状态
+type docxLayoutFlight struct {
+	done     chan struct{}
+	pages    []*PageScene
+	outlines []OutlineItem
+	err      error
+}
+
 // docxProvider 实现面向Reader的DOCX文档引擎documentProvider
 type docxProvider struct {
 	pkg             *opcPackage
@@ -1664,9 +1673,11 @@ type docxProvider struct {
 	doc             *WordDocument
 	embeddedFonts   []docxEmbeddedFont
 	registeredFonts map[*fontCatalog]bool
+	fontRegFlights  map[*fontCatalog]chan struct{}
 	cachedFonts     *fontCatalog
 	pages           []*PageScene
 	outlinesCache   []OutlineItem
+	layoutFlights   map[*fontCatalog]*docxLayoutFlight
 	closed          bool
 }
 
@@ -1675,10 +1686,11 @@ type docxInlineKind uint8
 
 // docxInlineItem 表示段落分词断行阶段的最小排版原子
 type docxInlineItem struct {
-	kind          docxInlineKind
-	text          string
 	run           *WordRun
-	runIdx        int
+	glyphs        []positionedGlyph
+	text          string
+	tabAlign      string
+	tabLeader     string
 	fontSize      float64
 	ascent        float64
 	descent       float64
@@ -1686,18 +1698,17 @@ type docxInlineItem struct {
 	width         float64
 	height        float64
 	yShift        float64
+	runIdx        int
+	bidiLevel     int
+	fitGroup      int
+	kind          docxInlineKind
 	isSpace       bool
 	isCJK         bool
 	isRTL         bool
-	bidiLevel     int
 	noStart       bool
 	noEnd         bool
 	noBreakBefore bool
 	softHyphen    bool
-	tabAlign      string
-	tabLeader     string
-	fitGroup      int
-	glyphs        []positionedGlyph
 }
 
 // docxHorizSpan 表示绕排排除后单行可用的水平区间[L,R]
@@ -2002,6 +2013,7 @@ type docxLayoutEngine struct {
 	hfHeightCache      map[docxHFHeightKey]float64
 	cellAutoFitCache   map[*WordTableCell][2]float64
 	tableColWidthCache map[docxTableWidthKey][]float64
+	tokScratch         []string
 }
 
 // docxDeferredCellFloat 保存单元格预测量阶段暂缓至最终落页时放置的非LayoutInCell浮动对象
@@ -2069,7 +2081,11 @@ func newDOCXProvider(pkg *opcPackage, cfg *readerConfig) (documentProvider, erro
 	var defFonts *fontCatalog
 	strict := false
 	if cfg != nil {
-		defFonts = newFontCatalogWithOptions(cfg.fontOpts, cfg.warning)
+		if cfg.sharedFonts != nil {
+			defFonts = cfg.sharedFonts
+		} else {
+			defFonts = newFontCatalogWithOptions(cfg.fontOpts, cfg.warning)
+		}
 		strict = cfg.strict
 	} else {
 		defFonts = newFontCatalogWithOptions(FontOptions{}, nil)
@@ -8963,7 +8979,13 @@ func (d *WordDocument) Layout(ctx context.Context, opts ...ReaderOption) ([]*Pag
 		}
 	}
 	scenes, _, err := d.layout(ctx, fonts)
-	return scenes, err
+	if err != nil {
+		return nil, err
+	}
+	for _, sc := range scenes {
+		materializePageSceneOutlines(sc, false)
+	}
+	return scenes, nil
 }
 
 // layout 对内存中的WordDocument执行内部流式分页排版并输出所有页面场景与大纲树
@@ -9599,22 +9621,50 @@ func (p *docxProvider) ensureParsed() (*WordDocument, error) {
 	return p.doc, nil
 }
 
-// ensureFontsRegistered 将DOCX内嵌ODTTF与EOT字体一次性去混淆并注册到指定fontCatalog
+// ensureFontsRegistered 将DOCX内嵌ODTTF与EOT字体一次性去混淆并注册到指定fontCatalog，并发调用经singleFlight屏障等待全部注册完成
 // 入参: fonts 目标字体目录
 func (p *docxProvider) ensureFontsRegistered(fonts *fontCatalog) {
 	if fonts == nil {
 		return
 	}
-	p.mu.Lock()
-	if p.registeredFonts[fonts] {
+	for {
+		p.mu.Lock()
+		if p.registeredFonts[fonts] {
+			p.mu.Unlock()
+			return
+		}
+		if done, waiting := p.fontRegFlights[fonts]; waiting {
+			p.mu.Unlock()
+			<-done
+			continue
+		}
+		if p.fontRegFlights == nil {
+			p.fontRegFlights = make(map[*fontCatalog]chan struct{}, 2)
+		}
+		done := make(chan struct{})
+		p.fontRegFlights[fonts] = done
+		emb := p.embeddedFonts
 		p.mu.Unlock()
+		completed := false
+		func() {
+			defer func() {
+				p.mu.Lock()
+				if completed {
+					if p.registeredFonts == nil {
+						p.registeredFonts = make(map[*fontCatalog]bool, 2)
+					}
+					p.registeredFonts[fonts] = true
+				}
+				delete(p.fontRegFlights, fonts)
+				close(done)
+				p.mu.Unlock()
+			}()
+			for _, ef := range emb {
+				_ = fonts.registerEmbedded(ef.family, ef.style, ef.data, ef.guid)
+			}
+			completed = true
+		}()
 		return
-	}
-	emb := p.embeddedFonts
-	p.registeredFonts[fonts] = true
-	p.mu.Unlock()
-	for _, ef := range emb {
-		_ = fonts.registerEmbedded(ef.family, ef.style, ef.data, ef.guid)
 	}
 }
 
@@ -9630,30 +9680,83 @@ func (p *docxProvider) ensureLayout(ctx context.Context, fonts *fontCatalog) ([]
 		fonts = p.defaultFonts
 	}
 	p.ensureFontsRegistered(fonts)
-	p.mu.Lock()
-	if p.pages != nil && p.cachedFonts == fonts {
-		pages, outlines := p.pages, p.outlinesCache
+	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
+		}
+		p.mu.Lock()
+		if p.pages != nil && p.cachedFonts == fonts {
+			pages, outlines := p.pages, p.outlinesCache
+			p.mu.Unlock()
+			return pages, outlines, nil
+		}
+		if call, waiting := p.layoutFlights[fonts]; waiting {
+			p.mu.Unlock()
+			if ctx != nil {
+				select {
+				case <-call.done:
+				case <-ctx.Done():
+					return nil, nil, ctx.Err()
+				}
+			} else {
+				<-call.done
+			}
+			if call.err == nil && call.pages != nil {
+				return call.pages, call.outlines, nil
+			}
+			if call.err != nil && !errors.Is(call.err, context.Canceled) && !errors.Is(call.err, context.DeadlineExceeded) {
+				return nil, nil, call.err
+			}
+			continue
+		}
+		if p.layoutFlights == nil {
+			p.layoutFlights = make(map[*fontCatalog]*docxLayoutFlight, 2)
+		}
+		call := &docxLayoutFlight{done: make(chan struct{})}
+		p.layoutFlights[fonts] = call
 		p.mu.Unlock()
+		var pages []*PageScene
+		var outlines []OutlineItem
+		var lerr error
+		completed := false
+		func() {
+			defer func() {
+				p.mu.Lock()
+				if completed && lerr == nil {
+					p.cachedFonts = fonts
+					p.pages = pages
+					p.outlinesCache = outlines
+					call.pages = pages
+					call.outlines = outlines
+				} else if completed {
+					call.err = lerr
+				} else {
+					call.err = errRenderCacheFlightPanicked
+				}
+				delete(p.layoutFlights, fonts)
+				close(call.done)
+				p.mu.Unlock()
+			}()
+			pages, outlines, lerr = doc.layout(ctx, fonts)
+			completed = true
+		}()
+		if lerr != nil {
+			return nil, nil, lerr
+		}
 		return pages, outlines, nil
 	}
-	p.mu.Unlock()
-	pages, outlines, err := doc.layout(ctx, fonts)
-	if err != nil {
-		return nil, nil, err
-	}
-	p.mu.Lock()
-	p.cachedFonts = fonts
-	p.pages = pages
-	p.outlinesCache = outlines
-	p.mu.Unlock()
-	return pages, outlines, nil
 }
 
 // pageCount 返回DOCX流式分页后的逻辑总页数
-// 入参: ctx 取消Context
+// 入参: ctx 取消Context, fonts 字体目录
 // 返回: int 逻辑总页数, error 错误信息
-func (p *docxProvider) pageCount(ctx context.Context) (int, error) {
-	pages, _, err := p.ensureLayout(ctx, p.defaultFonts)
+func (p *docxProvider) pageCount(ctx context.Context, fonts *fontCatalog) (int, error) {
+	if fonts == nil {
+		fonts = p.defaultFonts
+	}
+	pages, _, err := p.ensureLayout(ctx, fonts)
 	if err != nil {
 		return 0, err
 	}
@@ -9661,10 +9764,13 @@ func (p *docxProvider) pageCount(ctx context.Context) (int, error) {
 }
 
 // pageSize 返回指定0基页码的逻辑页面宽高（单位pt）
-// 入参: ctx 取消Context, index 页码索引（0起始）
+// 入参: ctx 取消Context, index 页码索引（0起始）, fonts 字体目录
 // 返回: float64 页面宽度, float64 页面高度, error 错误信息
-func (p *docxProvider) pageSize(ctx context.Context, index int) (float64, float64, error) {
-	pages, _, err := p.ensureLayout(ctx, p.defaultFonts)
+func (p *docxProvider) pageSize(ctx context.Context, index int, fonts *fontCatalog) (float64, float64, error) {
+	if fonts == nil {
+		fonts = p.defaultFonts
+	}
+	pages, _, err := p.ensureLayout(ctx, fonts)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -19572,7 +19678,19 @@ func (e *docxLayoutEngine) measureRunTokenRTL(r *WordRun, effSize float64, tok s
 // 入参: p 段落指针
 // 返回: []docxInlineItem 内联原子切片
 func (e *docxLayoutEngine) tokenizeParagraph(p *WordParagraph) []docxInlineItem {
-	var items []docxInlineItem
+	estCap := len(p.Runs)
+	for ri := range p.Runs {
+		estCap += len(p.Runs[ri].Text) / 3
+	}
+	if estCap < 8 {
+		estCap = 8
+	}
+	items := make([]docxInlineItem, 0, estCap)
+	tokBuf := e.tokScratch[:0]
+	defer func() {
+		clear(tokBuf[:cap(tokBuf)])
+		e.tokScratch = tokBuf[:0]
+	}()
 	kinsokuOn := p.Kinsoku == nil || *p.Kinsoku
 	revMode := ""
 	customNoStart := ""
@@ -19751,7 +19869,8 @@ func (e *docxLayoutEngine) tokenizeParagraph(p *WordParagraph) []docxInlineItem 
 				yShift: yShift, isRTL: isRTL, noStart: isNoStart(fR), noEnd: isNoEnd(lR), glyphs: gl,
 			})
 		}
-		tokens := splitLineBreakTokens(text)
+		tokens := appendLineBreakTokens(tokBuf[:0], text)
+		tokBuf = tokens[:0]
 		var batchGlyphs []positionedGlyph
 		batchOK := false
 		scaleX := r.CharScaleX
@@ -19802,7 +19921,7 @@ func (e *docxLayoutEngine) tokenizeParagraph(p *WordParagraph) []docxInlineItem 
 					if g.Rune == 0 || g.Rune == ' ' || g.Rune == '\t' || g.Rune == '\r' || g.Rune == '\n' {
 						continue
 					}
-					isMk := (g.Face != nil && g.GID != 0 && g.Face.IsMarkGlyph(g.GID)) || unicode.Is(unicode.Mn, g.Rune) || unicode.Is(unicode.Me, g.Rune)
+					isMk := (g.Face != nil && g.GID != 0 && g.Face.IsMarkGlyph(g.GID)) || isCombiningMarkRune(g.Rune)
 					if isMk {
 						continue
 					}
@@ -19941,60 +20060,76 @@ func (e *docxLayoutEngine) tokenizeParagraph(p *WordParagraph) []docxInlineItem 
 			items = append(items, docxInlineItem{kind: docxInlineTab, run: lblPtr, runIdx: -1, fontSize: sz, ascent: asc, descent: desc, lineGap: lg})
 		}
 	}
-	var flatRuns []*WordRun
-	var flatRunIndices []int
-	var expandRuns func(runs []WordRun, origIdx int)
-	expandRuns = func(runs []WordRun, origIdx int) {
-		for ri := range runs {
-			r := &runs[ri]
-			useIdx := ri
-			if origIdx >= 0 {
-				useIdx = origIdx
-			}
-			if !docxRunVisible(*r, revMode) {
-				continue
-			}
-			if r.SDT != nil {
-				expandRuns(r.SDT.Runs, useIdx)
-				continue
-			}
-			flatRuns = append(flatRuns, r)
-			flatRunIndices = append(flatRunIndices, useIdx)
+	needFlatten := false
+	hasEALayout := false
+	for ri := range p.Runs {
+		r := &p.Runs[ri]
+		if r.SDT != nil {
+			needFlatten = true
+			break
+		}
+		if r.EastAsianLayoutID != 0 && (r.EastAsianCombine || r.EastAsianVert) && r.Text != "" {
+			hasEALayout = true
 		}
 	}
-	expandRuns(p.Runs, -1)
-	if len(flatRuns) > 1 {
-		mergedRuns := make([]*WordRun, 0, len(flatRuns))
-		mergedIdx := make([]int, 0, len(flatRunIndices))
-		for fi := 0; fi < len(flatRuns); {
-			cur := flatRuns[fi]
-			if cur.EastAsianLayoutID != 0 && (cur.EastAsianCombine || cur.EastAsianVert) && cur.Text != "" {
-				j := fi + 1
-				var sb strings.Builder
-				sb.WriteString(cur.Text)
-				for j < len(flatRuns) && flatRuns[j].EastAsianLayoutID == cur.EastAsianLayoutID && flatRuns[j].EastAsianCombine == cur.EastAsianCombine && flatRuns[j].EastAsianVert == cur.EastAsianVert && flatRuns[j].Text != "" {
-					sb.WriteString(flatRuns[j].Text)
-					j++
+	var flatRuns []*WordRun
+	var flatRunIndices []int
+	if needFlatten || (hasEALayout && len(p.Runs) > 1) {
+		flatRuns = make([]*WordRun, 0, len(p.Runs))
+		flatRunIndices = make([]int, 0, len(p.Runs))
+		var expandRuns func(runs []WordRun, origIdx int)
+		expandRuns = func(runs []WordRun, origIdx int) {
+			for ri := range runs {
+				r := &runs[ri]
+				useIdx := ri
+				if origIdx >= 0 {
+					useIdx = origIdx
 				}
-				if j > fi+1 {
-					cp := *cur
-					cp.Text = sb.String()
-					mergedRuns = append(mergedRuns, &cp)
-					mergedIdx = append(mergedIdx, flatRunIndices[fi])
-					fi = j
+				if !docxRunVisible(*r, revMode) {
 					continue
 				}
+				if r.SDT != nil {
+					expandRuns(r.SDT.Runs, useIdx)
+					continue
+				}
+				flatRuns = append(flatRuns, r)
+				flatRunIndices = append(flatRunIndices, useIdx)
 			}
-			mergedRuns = append(mergedRuns, cur)
-			mergedIdx = append(mergedIdx, flatRunIndices[fi])
-			fi++
 		}
-		flatRuns = mergedRuns
-		flatRunIndices = mergedIdx
+		expandRuns(p.Runs, -1)
+		if len(flatRuns) > 1 {
+			mergedRuns := make([]*WordRun, 0, len(flatRuns))
+			mergedIdx := make([]int, 0, len(flatRunIndices))
+			for fi := 0; fi < len(flatRuns); {
+				cur := flatRuns[fi]
+				if cur.EastAsianLayoutID != 0 && (cur.EastAsianCombine || cur.EastAsianVert) && cur.Text != "" {
+					j := fi + 1
+					var sb strings.Builder
+					sb.WriteString(cur.Text)
+					for j < len(flatRuns) && flatRuns[j].EastAsianLayoutID == cur.EastAsianLayoutID && flatRuns[j].EastAsianCombine == cur.EastAsianCombine && flatRuns[j].EastAsianVert == cur.EastAsianVert && flatRuns[j].Text != "" {
+						sb.WriteString(flatRuns[j].Text)
+						j++
+					}
+					if j > fi+1 {
+						cp := *cur
+						cp.Text = sb.String()
+						mergedRuns = append(mergedRuns, &cp)
+						mergedIdx = append(mergedIdx, flatRunIndices[fi])
+						fi = j
+						continue
+					}
+				}
+				mergedRuns = append(mergedRuns, cur)
+				mergedIdx = append(mergedIdx, flatRunIndices[fi])
+				fi++
+			}
+			flatRuns = mergedRuns
+			flatRunIndices = mergedIdx
+		}
 	}
 	localFnOffset := 0
 	localEnOffset := 0
-	localEnSeen := make(map[int]int)
+	var localEnSeen map[int]int
 	var curSec *WordSection
 	if e.curPage != nil {
 		curSec = e.curPage.sec
@@ -20003,20 +20138,46 @@ func (e *docxLayoutEngine) tokenizeParagraph(p *WordParagraph) []docxInlineItem 
 		return r.FitText > 0 && r.Text != "" && r.FootnoteID == 0 && r.EndnoteID == 0 && !r.Tab && r.PTab == nil && r.Math == nil && r.Ruby == nil && r.Image == nil && r.Shape == nil && r.Chart == nil && r.SmartArt == nil && r.VML == nil && !r.Break && !r.PageBreak && !r.ColumnBreak
 	}
 	fitGroupSeq := 0
-	for fi := 0; fi < len(flatRuns); {
-		r := flatRuns[fi]
-		ri := flatRunIndices[fi]
+	runCount := len(p.Runs)
+	useFlat := flatRuns != nil
+	if useFlat {
+		runCount = len(flatRuns)
+	}
+	runAt := func(idx int) (*WordRun, int) {
+		if useFlat {
+			return flatRuns[idx], flatRunIndices[idx]
+		}
+		return &p.Runs[idx], idx
+	}
+	for fi := 0; fi < runCount; {
+		r, ri := runAt(fi)
+		if !useFlat && !docxRunVisible(*r, revMode) {
+			fi++
+			continue
+		}
 		if isFitTextRun(r) {
 			endFi := fi + 1
 			if r.FitTextID != 0 {
-				for endFi < len(flatRuns) && isFitTextRun(flatRuns[endFi]) && flatRuns[endFi].FitTextID == r.FitTextID {
+				for endFi < runCount {
+					nr, _ := runAt(endFi)
+					if !useFlat && !docxRunVisible(*nr, revMode) {
+						endFi++
+						continue
+					}
+					if !isFitTextRun(nr) || nr.FitTextID != r.FitTextID {
+						break
+					}
 					endFi++
 				}
 			}
 			fitGroupSeq++
 			gStart := len(items)
 			for k := fi; k < endFi; k++ {
-				appendTextRun(flatRuns[k], flatRuns[k].Text, flatRunIndices[k])
+				kr, kri := runAt(k)
+				if !useFlat && !docxRunVisible(*kr, revMode) {
+					continue
+				}
+				appendTextRun(kr, kr.Text, kri)
 			}
 			e.applyFitTextGroup(items[gStart:], r.FitText, fitGroupSeq)
 			fi = endFi
@@ -20041,6 +20202,9 @@ func (e *docxLayoutEngine) tokenizeParagraph(p *WordParagraph) []docxInlineItem 
 				} else {
 					localEnOffset++
 					seq = e.endnoteSeq + localEnOffset
+					if localEnSeen == nil {
+						localEnSeen = make(map[int]int, 4)
+					}
 					localEnSeen[r.EndnoteID] = seq
 				}
 			}
@@ -20303,7 +20467,15 @@ func (e *docxLayoutEngine) breakParagraphItems(p *WordParagraph, origItems []doc
 	if len(origItems) == 0 {
 		return nil, 0
 	}
-	items := append([]docxInlineItem(nil), origItems...)
+	items := origItems
+	itemsCloned := false
+	setItem := func(idx int, v docxInlineItem) {
+		if !itemsCloned {
+			items = append([]docxInlineItem(nil), origItems...)
+			itemsCloned = true
+		}
+		items[idx] = v
+	}
 	autoDE := p.AutoSpaceDE == nil || *p.AutoSpaceDE
 	autoDN := p.AutoSpaceDN == nil || *p.AutoSpaceDN
 	hangPunct := p.HangingPunct == nil || *p.HangingPunct
@@ -20360,6 +20532,7 @@ func (e *docxLayoutEngine) breakParagraphItems(p *WordParagraph, origItems []doc
 		return math.Max(best, 8.0)
 	}
 	curMinSpanW := estLineFontSizeAt(0)
+	var singleSpanBuf [1]docxHorizSpan
 	lineSpans := func(li int, estH, minSpanW float64) []docxHorizSpan {
 		if minSpanW < 8.0 {
 			minSpanW = 8.0
@@ -20390,7 +20563,8 @@ func (e *docxLayoutEngine) breakParagraphItems(p *WordParagraph, origItems []doc
 			curY = ny
 			return sp
 		}
-		return []docxHorizSpan{{L: l, R: r}}
+		singleSpanBuf[0] = docxHorizSpan{L: l, R: r}
+		return singleSpanBuf[:]
 	}
 	type segChunk struct {
 		span  docxHorizSpan
@@ -20399,8 +20573,10 @@ func (e *docxLayoutEngine) breakParagraphItems(p *WordParagraph, origItems []doc
 	curSpans := lineSpans(0, estLineHeightAt(0), curMinSpanW)
 	spanIdx := 0
 	var rowChunks []segChunk
-	var cur []docxInlineItem
-	var curOrig []int
+	var curStack [64]docxInlineItem
+	var curOrigStack [64]int
+	cur := curStack[:0]
+	curOrig := curOrigStack[:0]
 	curX := 0.0
 	curLineStartItem := 0
 	curSpan := func() docxHorizSpan {
@@ -20511,9 +20687,10 @@ func (e *docxLayoutEngine) breakParagraphItems(p *WordParagraph, origItems []doc
 			curY += box.height
 		}
 		lineIdx++
-		cur = nil
-		curOrig = nil
-		rowChunks = nil
+		clear(cur)
+		cur = cur[:0]
+		curOrig = curOrig[:0]
+		rowChunks = rowChunks[:0]
 		curX = 0
 		curLineStartItem = endIdx
 		curMinSpanW = estLineFontSizeAt(endIdx)
@@ -20524,8 +20701,9 @@ func (e *docxLayoutEngine) breakParagraphItems(p *WordParagraph, origItems []doc
 		if spanIdx+1 < len(curSpans) {
 			trimmed := trimTrailingSpaces(cur, false)
 			rowChunks = append(rowChunks, segChunk{span: curSpan(), items: append([]docxInlineItem(nil), trimmed...)})
-			cur = nil
-			curOrig = nil
+			clear(cur)
+			cur = cur[:0]
+			curOrig = curOrig[:0]
 			curX = 0
 			spanIdx++
 			return
@@ -20728,7 +20906,7 @@ func (e *docxLayoutEngine) breakParagraphItems(p *WordParagraph, origItems []doc
 						cur = append(cur, head)
 						curOrig = append(curOrig, idx)
 						curX += kern + head.width
-						items[idx] = tail
+						setItem(idx, tail)
 						consecutiveHyphens = 0
 						advanceSpanOrFlush(idx)
 						continue
@@ -20769,7 +20947,7 @@ func (e *docxLayoutEngine) breakParagraphItems(p *WordParagraph, origItems []doc
 							cur = append(cur, head)
 							curOrig = append(curOrig, idx)
 							curX += kern + head.width
-							items[idx] = tail
+							setItem(idx, tail)
 							consecutiveHyphens++
 							advanceSpanOrFlush(idx)
 							continue
@@ -20866,7 +21044,7 @@ func (e *docxLayoutEngine) breakParagraphItems(p *WordParagraph, origItems []doc
 				cur = append(cur, head)
 				curOrig = append(curOrig, idx)
 				curX = head.width
-				items[idx] = tail
+				setItem(idx, tail)
 				consecutiveHyphens = 0
 				advanceSpanOrFlush(idx)
 				continue
@@ -21064,7 +21242,13 @@ func (e *docxLayoutEngine) finalizeLineBox(p *WordParagraph, items []docxInlineI
 	if e.doc != nil {
 		charSpaceCtrl = e.doc.CharacterSpacingControl
 	}
-	kerns := make([]float64, len(items))
+	var kernsStack [64]float64
+	var kerns []float64
+	if len(items) <= len(kernsStack) {
+		kerns = kernsStack[:len(items)]
+	} else {
+		kerns = make([]float64, len(items))
+	}
 	maxAsc := 0.0
 	maxDesc := 0.0
 	maxGap := 0.0
@@ -21518,8 +21702,15 @@ func (e *docxLayoutEngine) emitLineElements(p *WordParagraph, ln docxLineBox, ba
 			if scaleX <= 0 {
 				scaleX = 1.0
 			}
+			totalBytes := 0
+			totalGlyphs := 0
+			for k := i; k < j; k++ {
+				totalBytes += len(ln.items[k].item.text)
+				totalGlyphs += len(ln.items[k].item.glyphs)
+			}
 			var sb strings.Builder
-			var glyphs []SceneGlyph
+			sb.Grow(totalBytes)
+			glyphs := make([]SceneGlyph, 0, totalGlyphs)
 			startX := cur.x
 			endX := ln.items[j-1].x + ln.items[j-1].width
 			stSpacingAcc := 0.0
@@ -21531,7 +21722,7 @@ func (e *docxLayoutEngine) emitLineElements(p *WordParagraph, ln docxLineBox, ba
 				tokSpacingAcc := 0.0
 				tokSeenBase := false
 				for gi, pg := range itPos.item.glyphs {
-					isMark := pg.Advance == 0 && unicode.Is(unicode.Mn, pg.Rune)
+					isMark := pg.Advance == 0 && isCombiningMarkRune(pg.Rune)
 					if !isMark {
 						if tokSeenBase {
 							tokSpacingAcc += r.CharSpacing

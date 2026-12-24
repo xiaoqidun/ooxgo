@@ -198,7 +198,7 @@ func parseBareCFFFace(data []byte) (*Face, error) {
 	if w == 0 {
 		w = 400
 	}
-	return &Face{
+	return initFaceRuntime(&Face{
 		Kind:        KindCFF,
 		Data:        data,
 		Info:        FaceInfo{FullName: prog.name, PostScriptName: prog.name, Weight: w, Bold: bold, Italic: italic},
@@ -215,7 +215,7 @@ func parseBareCFFFace(data []byte) (*Face, error) {
 		typoLineGap: 0,
 		fontMatrix:  mat,
 		cff:         prog,
-	}, nil
+	}), nil
 }
 
 // parseCFFProgram 解析CFF 1.0字节流为可执行字形程序
