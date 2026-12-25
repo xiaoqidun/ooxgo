@@ -158,6 +158,13 @@ type cffProgram struct {
 	cidToGID    map[uint16]uint16
 }
 
+// cffOutlineRecorder 记录CFF2执行产生的原始设计空间轮廓并直接编码为静态CFF2 CharString字节流
+type cffOutlineRecorder struct {
+	curX float64
+	curY float64
+	buf  []byte
+}
+
 // type2VM 执行CFF Type2或CFF2字形字节码并构建gfxgo.Path
 type type2VM struct {
 	prog        *cffProgram
@@ -167,6 +174,7 @@ type type2VM struct {
 	coords      []float64
 	mat         [6]float64
 	pb          gfxgo.PathBuilder
+	recorder    *cffOutlineRecorder
 	stack       [513]float64
 	n           int
 	transient   [32]float64
@@ -589,6 +597,9 @@ func loadCFF2Private(data []byte, dict map[int][]float64) cffPrivate {
 // 入参: data CFF2完整字节切片, offset FDSelect表起始偏移, count 字形总数
 // 返回: []uint16 按GID索引的FD数组下标表
 func parseCFF2FDSelect(data []byte, offset, count int) []uint16 {
+	if count <= 0 {
+		return nil
+	}
 	if offset < 0 || offset >= len(data) {
 		return make([]uint16, count)
 	}
@@ -602,15 +613,24 @@ func parseCFF2FDSelect(data []byte, offset, count int) []uint16 {
 	}
 	nRanges := uint64(binary.BigEndian.Uint32(data[pos:]))
 	pos += 4
-	if nRanges > uint64(len(data))/6 || uint64(pos)+nRanges*6+4 > uint64(len(data)) {
+	if nRanges == 0 || nRanges > uint64(count) || nRanges > uint64(len(data))/6 || uint64(pos)+nRanges*6+4 > uint64(len(data)) {
 		return res
 	}
+	sentinel := uint64(binary.BigEndian.Uint32(data[uint64(pos)+nRanges*6:]))
+	if sentinel == 0 || sentinel > uint64(count) {
+		return res
+	}
+	var prevFirst uint64
 	for i := uint64(0); i < nRanges; i++ {
 		first := uint64(binary.BigEndian.Uint32(data[pos:]))
 		fd := binary.BigEndian.Uint16(data[pos+4:])
 		nextFirst := uint64(binary.BigEndian.Uint32(data[pos+6:]))
 		pos += 6
-		for g := first; g < nextFirst && g < uint64(count); g++ {
+		if (i > 0 && first <= prevFirst) || first >= sentinel || nextFirst <= first || nextFirst > sentinel {
+			return make([]uint16, count)
+		}
+		prevFirst = first
+		for g := first; g < nextFirst; g++ {
 			res[g] = fd
 		}
 	}
@@ -834,6 +854,9 @@ func parseCFFCharset(data []byte, offset, count int) []uint16 {
 // 入参: data CFF完整字节切片, offset FDSelect表起始偏移, count 字形总数
 // 返回: []uint16 按GID索引的FD数组下标表
 func parseCFFFDSelect(data []byte, offset, count int) []uint16 {
+	if count <= 0 {
+		return nil
+	}
 	res := make([]uint16, count)
 	if offset < 0 || offset >= len(data) {
 		return res
@@ -852,15 +875,24 @@ func parseCFFFDSelect(data []byte, offset, count int) []uint16 {
 		}
 		nRanges := int(binary.BigEndian.Uint16(data[pos:]))
 		pos += 2
-		if pos+nRanges*3+2 > len(data) {
+		if nRanges <= 0 || nRanges > count || pos+nRanges*3+2 > len(data) {
 			return res
 		}
+		sentinel := int(binary.BigEndian.Uint16(data[pos+nRanges*3:]))
+		if sentinel <= 0 || sentinel > count {
+			return res
+		}
+		prevFirst := 0
 		for i := 0; i < nRanges; i++ {
 			first := int(binary.BigEndian.Uint16(data[pos:]))
 			fd := uint16(data[pos+2])
 			nextFirst := int(binary.BigEndian.Uint16(data[pos+3:]))
 			pos += 3
-			for g := first; g < nextFirst && g < count; g++ {
+			if (i > 0 && first <= prevFirst) || first >= sentinel || nextFirst <= first || nextFirst > sentinel {
+				return make([]uint16, count)
+			}
+			prevFirst = first
+			for g := first; g < nextFirst; g++ {
 				res[g] = fd
 			}
 		}
@@ -893,6 +925,41 @@ func subrBias(count int) int {
 		return 1131
 	}
 	return 32768
+}
+
+// encodeCFF2CharStringNum 将浮点坐标差编码为紧凑CFF2 CharString数字字节并返回实际解码后的精确值
+// 入参: dst 目标字节切片, v 浮点坐标差值
+// 返回: []byte 追加编码后的字节切片, float64 解码后的精确坐标差值
+func encodeCFF2CharStringNum(dst []byte, v float64) ([]byte, float64) {
+	if !isFinite(v) {
+		v = 0
+	}
+	rounded := math.Round(v)
+	if math.Abs(v-rounded) < 1e-6 && rounded >= -32768 && rounded <= 32767 {
+		n := int(rounded)
+		switch {
+		case n >= -107 && n <= 107:
+			return append(dst, byte(n+139)), float64(n)
+		case n >= 108 && n <= 1131:
+			d := n - 108
+			return append(dst, byte(247+d/256), byte(d%256)), float64(n)
+		case n >= -1131 && n <= -108:
+			d := -n - 108
+			return append(dst, byte(251+d/256), byte(d%256)), float64(n)
+		default:
+			u := uint16(int16(n))
+			return append(dst, 28, byte(u>>8), byte(u)), float64(n)
+		}
+	}
+	scaled := math.Round(v * 65536.0)
+	if scaled > math.MaxInt32 {
+		scaled = math.MaxInt32
+	} else if scaled < math.MinInt32 {
+		scaled = math.MinInt32
+	}
+	fx := uint32(int32(scaled))
+	dst = append(dst, 255, byte(fx>>24), byte(fx>>16), byte(fx>>8), byte(fx))
+	return dst, float64(int32(fx)) / 65536.0
 }
 
 // privateForGID 返回指定字形所属私有字典与有效字体矩阵
@@ -964,12 +1031,107 @@ func (p *cffProgram) outlineWithVariation(gid uint16, baseMat [6]float64, coords
 	return vm.pb.Build(), nil
 }
 
+// moveTo 向静态CFF2 CharString记录器追加相对移动指令并按量化值同步当前点
+// 入参: x 目标绝对X坐标, y 目标绝对Y坐标
+func (r *cffOutlineRecorder) moveTo(x, y float64) {
+	dx := x - r.curX
+	dy := y - r.curY
+	if math.Abs(dx) < 1e-6 {
+		var qy float64
+		r.buf, qy = encodeCFF2CharStringNum(r.buf, dy)
+		r.buf = append(r.buf, 4)
+		r.curY += qy
+		return
+	}
+	if math.Abs(dy) < 1e-6 {
+		var qx float64
+		r.buf, qx = encodeCFF2CharStringNum(r.buf, dx)
+		r.buf = append(r.buf, 22)
+		r.curX += qx
+		return
+	}
+	var qx, qy float64
+	r.buf, qx = encodeCFF2CharStringNum(r.buf, dx)
+	r.buf, qy = encodeCFF2CharStringNum(r.buf, dy)
+	r.buf = append(r.buf, 21)
+	r.curX += qx
+	r.curY += qy
+}
+
+// lineTo 向静态CFF2 CharString记录器追加相对直线指令并按量化值同步当前点
+// 入参: x 目标绝对X坐标, y 目标绝对Y坐标
+func (r *cffOutlineRecorder) lineTo(x, y float64) {
+	dx := x - r.curX
+	dy := y - r.curY
+	var qx, qy float64
+	r.buf, qx = encodeCFF2CharStringNum(r.buf, dx)
+	r.buf, qy = encodeCFF2CharStringNum(r.buf, dy)
+	r.buf = append(r.buf, 5)
+	r.curX += qx
+	r.curY += qy
+}
+
+// cubicTo 向静态CFF2 CharString记录器追加相对三次贝塞尔曲线指令并按量化值同步当前点
+// 入参: x1 控制点1绝对X, y1 控制点1绝对Y, x2 控制点2绝对X, y2 控制点2绝对Y, x3 终点绝对X, y3 终点绝对Y
+func (r *cffOutlineRecorder) cubicTo(x1, y1, x2, y2, x3, y3 float64) {
+	var qx1, qy1, qx2, qy2, qx3, qy3 float64
+	r.buf, qx1 = encodeCFF2CharStringNum(r.buf, x1-r.curX)
+	r.buf, qy1 = encodeCFF2CharStringNum(r.buf, y1-r.curY)
+	p1x := r.curX + qx1
+	p1y := r.curY + qy1
+	r.buf, qx2 = encodeCFF2CharStringNum(r.buf, x2-p1x)
+	r.buf, qy2 = encodeCFF2CharStringNum(r.buf, y2-p1y)
+	p2x := p1x + qx2
+	p2y := p1y + qy2
+	r.buf, qx3 = encodeCFF2CharStringNum(r.buf, x3-p2x)
+	r.buf, qy3 = encodeCFF2CharStringNum(r.buf, y3-p2y)
+	r.buf = append(r.buf, 8)
+	r.curX = p2x + qx3
+	r.curY = p2y + qy3
+}
+
+// bakeCFF2CharString 在给定归一化可变轴坐标处展开子程序与blend并将单个CFF2字形静态烘焙为无变体CharString字节码
+// 入参: gid 字形编号, coords 归一化可变轴坐标切片
+// 返回: []byte 静态烘焙后的CFF2 CharString字节切片, error 字节码执行错误
+func (p *cffProgram) bakeCFF2CharString(gid uint16, coords []float64) ([]byte, error) {
+	if int(gid) >= len(p.charStrings) {
+		return nil, nil
+	}
+	cs := p.charStrings[gid]
+	if len(cs) == 0 {
+		return nil, nil
+	}
+	priv, _ := p.privateForGID(gid, [6]float64{1, 0, 0, 1, 0, 0})
+	rec := &cffOutlineRecorder{}
+	vm := type2VM{
+		prog:        p,
+		localSubrs:  priv.localSubrs,
+		globalSubrs: p.globalSubrs,
+		vstore:      p.vstore,
+		coords:      coords,
+		mat:         [6]float64{1, 0, 0, 1, 0, 0},
+		recorder:    rec,
+		hasWidth:    true,
+		isCFF2:      true,
+		vsIndex:     priv.vsIndex,
+	}
+	if _, err := vm.exec(cs, 0); err != nil {
+		return nil, err
+	}
+	return rec.buf, nil
+}
+
 // moveTo 闭合先前子路径并移动到相对偏移坐标
 // 入参: dx X方向相对位移, dy Y方向相对位移
 func (vm *type2VM) moveTo(dx, dy float64) {
 	vm.x += dx
 	vm.y += dy
 	if vm.traceOnly {
+		vm.open = true
+		return
+	}
+	if vm.recorder != nil {
+		vm.recorder.moveTo(vm.x, vm.y)
 		vm.open = true
 		return
 	}
@@ -989,6 +1151,14 @@ func (vm *type2VM) lineTo(dx, dy float64) {
 		vm.open = true
 		return
 	}
+	if vm.recorder != nil {
+		if !vm.open {
+			vm.recorder.moveTo(vm.x-dx, vm.y-dy)
+			vm.open = true
+		}
+		vm.recorder.lineTo(vm.x, vm.y)
+		return
+	}
 	if !vm.open {
 		vm.pb.MoveTo(applyFontMatrix(vm.mat, vm.x-dx, vm.y-dy))
 		vm.open = true
@@ -1005,6 +1175,14 @@ func (vm *type2VM) curveTo(dx1, dy1, dx2, dy2, dx3, dy3 float64) {
 	vm.x, vm.y = x3, y3
 	if vm.traceOnly {
 		vm.open = true
+		return
+	}
+	if vm.recorder != nil {
+		if !vm.open {
+			vm.recorder.moveTo(vm.x-dx1-dx2-dx3, vm.y-dy1-dy2-dy3)
+			vm.open = true
+		}
+		vm.recorder.cubicTo(x1, y1, x2, y2, x3, y3)
 		return
 	}
 	if !vm.open {

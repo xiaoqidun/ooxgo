@@ -17,6 +17,7 @@ package ooxgo
 import (
 	"fmt"
 	"math"
+	"math/bits"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,19 +26,24 @@ import (
 	"github.com/xiaoqidun/gfxgo"
 )
 
-// 图表布局与绘制默认基准常量
+// 图表布局、绘制基准与数据解析安全预算常量
 const (
-	chartOuterPadPt       = 8.0
-	chartDefaultTitlePt   = 13.0
-	chartDefaultAxisPt    = 8.5
-	chartDefaultLegendPt  = 8.5
-	chartDefaultLabelPt   = 8.0
-	chartDefaultGapWidth  = 150.0
-	chartDefaultHoleSize  = 50.0
-	chartDefaultMarkerPt  = 5.0
-	chartDefaultLineWidth = 1.8
-	chartDefaultAxisWidth = 0.75
-	chartDefaultGridWidth = 0.5
+	chartOuterPadPt             = 8.0
+	chartDefaultTitlePt         = 13.0
+	chartDefaultAxisPt          = 8.5
+	chartDefaultLegendPt        = 8.5
+	chartDefaultLabelPt         = 8.0
+	chartDefaultGapWidth        = 150.0
+	chartDefaultHoleSize        = 50.0
+	chartDefaultMarkerPt        = 5.0
+	chartDefaultLineWidth       = 1.8
+	chartDefaultAxisWidth       = 0.75
+	chartDefaultGridWidth       = 0.5
+	chartMaxPointIndex          = 100000
+	chartMaxTotalPoints         = 500000
+	chartMaxSurfaceCells        = 250000
+	chartMaxCategoryLevels      = 64
+	chartMaxCategoryMatrixCells = 1 << 20
 )
 
 // 图表默认主题调色板槽位与自动数据点标记序列
@@ -77,6 +83,14 @@ var cxWorldGeoRegions = []cxGeoRegion{
 	{aliases: []string{"north america", "北美", "北美洲"}, center: [2]float64{-102, 44}, rings: [][][2]float64{{{-164, 66}, {-95, 70}, {-56, 51}, {-81, 25}, {-92, 15}, {-117, 32}, {-133, 55}}}},
 	{aliases: []string{"south america", "南美", "南美洲"}, center: [2]float64{-60, -18}, rings: [][][2]float64{{{-78, 9}, {-60, 8}, {-35, -6}, {-48, -28}, {-68, -55}, {-74, -40}, {-80, -4}}}},
 	{aliases: []string{"oceania", "大洋洲"}, center: [2]float64{136, -24}, rings: [][][2]float64{{{114, -22}, {136, -11}, {153, -27}, {147, -38}, {115, -34}}}},
+}
+
+// cxRobinsonTable 定义Robinson伪圆柱地图投影每5度纬度的水平宽度因子(PLEN)与纵轴距离因子(PDFE)
+var cxRobinsonTable = [19][2]float64{
+	{1.0000, 0.0000}, {0.9986, 0.0620}, {0.9954, 0.1240}, {0.9900, 0.1860}, {0.9822, 0.2480},
+	{0.9730, 0.3100}, {0.9600, 0.3720}, {0.9427, 0.4340}, {0.9216, 0.4958}, {0.8962, 0.5571},
+	{0.8679, 0.6176}, {0.8350, 0.6769}, {0.7986, 0.7346}, {0.7597, 0.7903}, {0.7186, 0.8435},
+	{0.6732, 0.8936}, {0.6213, 0.9394}, {0.5722, 0.9761}, {0.5322, 1.0000},
 }
 
 // chartFormulaLookup 定义图表缓存缺失时按公式引用实时拉取分类与数值的回调函数签名
@@ -268,6 +282,22 @@ type chartErrBars struct {
 	spPr         dmlShapeProps
 }
 
+// chartSurface 表示三维图表floor、sideWall或backWall的厚度与图形样式配置
+type chartSurface struct {
+	thickness int
+	hasSP     bool
+	spPr      dmlShapeProps
+}
+
+// chartTrendlineLabel 表示趋势线公式与R²标签的位置、数字格式、填充边框与文本样式
+type chartTrendlineLabel struct {
+	layout chartManualLayout
+	numFmt string
+	hasSP  bool
+	spPr   dmlShapeProps
+	txPr   chartTextStyle
+}
+
 // chartTrendline 表示系列的趋势线拟合模型与显示选项
 type chartTrendline struct {
 	kind         string
@@ -281,6 +311,7 @@ type chartTrendline struct {
 	dispRSqr     bool
 	hasSP        bool
 	spPr         dmlShapeProps
+	label        *chartTrendlineLabel
 }
 
 // chartUpDownBars 表示折线图的涨跌柱样式与间隙宽度
@@ -400,6 +431,7 @@ type chartPlot struct {
 	bandFmts      []chartBandFmt
 	varyColors    bool
 	hasVaryColors bool
+	hasGapWidth   bool
 	gapWidth      float64
 	hasOverlap    bool
 	overlap       float64
@@ -434,6 +466,7 @@ type chartAxis struct {
 	minorUnit          float64
 	baseTimeUnit       string
 	majorTimeUnit      string
+	minorTimeUnit      string
 	crossAx            int64
 	crosses            string
 	hasCrossesAt       bool
@@ -485,6 +518,9 @@ type chartSpace struct {
 	hasAutoTitleDel  bool
 	title            *chartTitle
 	view3D           *chartView3D
+	floor            *chartSurface
+	sideWall         *chartSurface
+	backWall         *chartSurface
 	legend           *chartLegend
 	plotHasSP        bool
 	plotSP           dmlShapeProps
@@ -502,6 +538,7 @@ type chartAxisScale struct {
 	min          float64
 	max          float64
 	minorStep    float64
+	minorTicks   []float64
 	logBase      float64
 	reversed     bool
 	ticks        []float64
@@ -525,6 +562,7 @@ type chartLegendEntry struct {
 // cxDataTable 表示Office 2016+扩展图表cx:chartData中的单个数据表
 type cxDataTable struct {
 	id         string
+	isGeo      bool
 	catFormula string
 	cats       []string
 	catLevels  [][]string
@@ -535,9 +573,15 @@ type cxDataTable struct {
 
 // cxAxis 表示Office 2016+扩展图表cx:plotArea内的坐标轴配置
 type cxAxis struct {
+	id           int64
+	hasID        bool
 	isVal        bool
+	isDate       bool
+	baseTimeUnit string
 	hidden       bool
 	title        string
+	titleTxPr    chartTextStyle
+	logBase      float64
 	hasMin       bool
 	min          float64
 	hasMax       bool
@@ -551,6 +595,7 @@ type cxAxis struct {
 	minorGridSP  dmlShapeProps
 	hasSP        bool
 	spPr         dmlShapeProps
+	txPr         chartTextStyle
 }
 
 // cxDataPoint 表示ChartEx系列中单个数据点的图形属性覆写
@@ -564,6 +609,7 @@ type cxDataPoint struct {
 type cxSeries struct {
 	layoutID           string
 	dataID             string
+	axisIDs            []int64
 	name               string
 	hasSP              bool
 	spPr               dmlShapeProps
@@ -578,6 +624,13 @@ type cxSeries struct {
 	showVal            bool
 	showCat            bool
 	showSer            bool
+	showPercent        bool
+	showLeaderLines    bool
+	dataLabelNumFmt    string
+	dataLabelSeparator string
+	hasDataLabelSP     bool
+	dataLabelSP        dmlShapeProps
+	dataLabelTxPr      chartTextStyle
 	binCount           int
 	binWidth           float64
 	hasOverflowBin     bool
@@ -595,6 +648,19 @@ type cxSeries struct {
 	hasShowOutliers    bool
 	showOutliers       bool
 	parentLabelLayout  string
+	geoProjection      string
+	geoViewedRegion    string
+	geoCultureLang     string
+	geoCultureRegion   string
+	hasGeoCache        bool
+	geoCacheRaw        string
+	colorMapMode       string
+	hasMinColor        bool
+	minColor           dmlColorSpec
+	hasMidColor        bool
+	midColor           dmlColorSpec
+	hasMaxColor        bool
+	maxColor           dmlColorSpec
 }
 
 // cxChartSpace 表示Office 2016+扩展图表cx:chartSpace解析模型
@@ -608,8 +674,10 @@ type cxChartSpace struct {
 	data       map[string]*cxDataTable
 	dataOrder  []string
 	series     []cxSeries
+	axes       []*cxAxis
 	catAxis    *cxAxis
 	valAxis    *cxAxis
+	secValAxis *cxAxis
 	style      *chartStyle
 	colorStyle *chartColorStyle
 }
@@ -679,7 +747,231 @@ func renderChartPartToSceneElements(pkg *opcPackage, chartPart string, theme *th
 	return renderChartXMLToSceneElements(data, pkg, chartPart, theme, clrMap, fonts, bounds, lookup)
 }
 
-// renderChartXMLToSceneElements 从原始Chart或ChartEx XML字节渲染统一场景元素序列并在存在OPC包时自动加载关联chartStyle与chartColorStyle部件
+// chartFindEmbeddedWorkbookPart 按图表externalData关系、图表级package/oleObject关系及包内embeddings/*.xlsx顺序定位内嵌工作簿部件路径
+// 入参: pkg OPC文档包, chartPart 图表部件路径, chartXML 图表原始XML字节
+// 返回: string 内嵌工作簿部件路径（未找到返回空串）
+func chartFindEmbeddedWorkbookPart(pkg *opcPackage, chartPart string, chartXML []byte) string {
+	if pkg == nil || chartPart == "" {
+		return ""
+	}
+	isXLSXPath := func(p string) bool {
+		low := strings.ToLower(p)
+		return strings.HasSuffix(low, ".xlsx") || strings.HasSuffix(low, ".xlsm") || strings.HasSuffix(low, ".xltx") || strings.HasSuffix(low, ".xltm")
+	}
+	sc := newXMLScanner(chartXML)
+	for sc.next() {
+		if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("externalData") {
+			if rid := strings.TrimSpace(sc.attrValue("id")); rid != "" {
+				if target, ok := pkg.resolveRel(chartPart, rid); ok && target != "" && pkg.hasPart(target) {
+					return target
+				}
+			}
+		}
+	}
+	if rels, err := pkg.partRelsList(chartPart); err == nil {
+		for _, rel := range rels {
+			if strings.EqualFold(rel.TargetMode, "External") {
+				continue
+			}
+			if matchRelType(rel.Type, chartRelTypePackage) || matchRelType(rel.Type, relTypeOLEObject) || isXLSXPath(rel.Target) {
+				if target := pkg.resolveTarget(chartPart, rel.Target); target != "" && pkg.hasPart(target) {
+					return target
+				}
+			}
+		}
+	}
+	var candidates []string
+	for _, name := range pkg.partNames() {
+		low := strings.ToLower(name)
+		if strings.Contains(low, "embeddings/") && isXLSXPath(low) {
+			candidates = append(candidates, name)
+		}
+	}
+	if len(candidates) == 1 {
+		return candidates[0]
+	}
+	return ""
+}
+
+// chartParseA1CellCoord 将单格A1坐标（如$B$2）解析为零基行列索引
+// 入参: ref 单格A1引用字符串
+// 返回: int 零基行号, int 零基列号, bool 是否解析成功
+func chartParseA1CellCoord(ref string) (int, int, bool) {
+	s := strings.TrimSpace(strings.ReplaceAll(ref, "$", ""))
+	if s == "" {
+		return 0, 0, false
+	}
+	i := 0
+	col := 0
+	for i < len(s) {
+		ch := s[i]
+		if ch >= 'a' && ch <= 'z' {
+			ch -= 'a' - 'A'
+		}
+		if ch < 'A' || ch > 'Z' {
+			break
+		}
+		col = col*26 + int(ch-'A'+1)
+		if col > 16384 {
+			return 0, 0, false
+		}
+		i++
+	}
+	if i == 0 || i >= len(s) {
+		return 0, 0, false
+	}
+	row, err := strconv.Atoi(s[i:])
+	if err != nil || row <= 0 || row > 1048576 {
+		return 0, 0, false
+	}
+	return row - 1, col - 1, true
+}
+
+// chartParseFormulaCellRef 解析图表公式单元格区域引用（支持Sheet1!$A$2:$A$5、'My Sheet'!$B$1与单格引用）
+// 入参: ref 图表公式引用字符串
+// 返回: string 工作表名称, int 起始零基行, int 起始零基列, int 结束零基行, int 结束零基列, bool 是否解析成功
+func chartParseFormulaCellRef(ref string) (sheetName string, r0, c0, r1, c1 int, ok bool) {
+	s := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ref), "="))
+	if s == "" {
+		return "", 0, 0, 0, 0, false
+	}
+	if idx := strings.LastIndexByte(s, '!'); idx >= 0 {
+		rawSheet := strings.TrimSpace(s[:idx])
+		if len(rawSheet) >= 2 && rawSheet[0] == '\'' && rawSheet[len(rawSheet)-1] == '\'' {
+			rawSheet = strings.ReplaceAll(rawSheet[1:len(rawSheet)-1], "''", "'")
+		}
+		sheetName = rawSheet
+		s = strings.TrimSpace(s[idx+1:])
+	}
+	if s == "" {
+		return "", 0, 0, 0, 0, false
+	}
+	parts := strings.Split(s, ":")
+	if len(parts) > 2 {
+		return "", 0, 0, 0, 0, false
+	}
+	sr, sc, sok := chartParseA1CellCoord(parts[0])
+	if !sok {
+		return "", 0, 0, 0, 0, false
+	}
+	er, ec := sr, sc
+	if len(parts) == 2 {
+		var eok bool
+		er, ec, eok = chartParseA1CellCoord(parts[1])
+		if !eok {
+			return "", 0, 0, 0, 0, false
+		}
+	}
+	if sr > er {
+		sr, er = er, sr
+	}
+	if sc > ec {
+		sc, ec = ec, sc
+	}
+	return sheetName, sr, sc, er, ec, true
+}
+
+// buildChartEmbeddedWorkbookLookup 为缺失预缓存numCache或strCache的图表构造惰性读取内嵌.xlsx工作簿的公式回退查询回调
+// 入参: pkg OPC文档包, chartPart 图表部件路径, chartXML 图表原始XML字节
+// 返回: chartFormulaLookup 惰性公式回退查询回调（无内嵌工作簿时返回nil）
+func buildChartEmbeddedWorkbookLookup(pkg *opcPackage, chartPart string, chartXML []byte) chartFormulaLookup {
+	embPart := chartFindEmbeddedWorkbookPart(pkg, chartPart, chartXML)
+	if embPart == "" {
+		return nil
+	}
+	loaded := false
+	var wb *Workbook
+	ensureLoaded := func() *Workbook {
+		if loaded {
+			return wb
+		}
+		loaded = true
+		raw, err := pkg.readPart(embPart)
+		if err != nil || len(raw) == 0 {
+			return nil
+		}
+		rd, err := OpenBytes(raw)
+		if err != nil {
+			return nil
+		}
+		defer rd.Close()
+		w, err := rd.Workbook()
+		if err != nil {
+			return nil
+		}
+		wb = w
+		return wb
+	}
+	return func(ref string) ([]string, []float64, bool) {
+		sheetName, r0, c0, r1, c1, ok := chartParseFormulaCellRef(ref)
+		if !ok {
+			return nil, nil, false
+		}
+		w := ensureLoaded()
+		if w == nil || len(w.Sheets) == 0 {
+			return nil, nil, false
+		}
+		var sheet *Sheet
+		if sheetName != "" {
+			for _, s := range w.Sheets {
+				if s != nil && strings.EqualFold(s.Name, sheetName) {
+					sheet = s
+					break
+				}
+			}
+		}
+		if sheet == nil {
+			sheet = w.Sheets[0]
+		}
+		if sheet == nil {
+			return nil, nil, false
+		}
+		nRows := r1 - r0 + 1
+		nCols := c1 - c0 + 1
+		if nRows <= 0 || nCols <= 0 || nRows*nCols > chartMaxTotalPoints {
+			return nil, nil, false
+		}
+		total := nRows * nCols
+		cats := make([]string, 0, total)
+		vals := make([]float64, 0, total)
+		hasNum := false
+		hasStr := false
+		for r := r0; r <= r1; r++ {
+			for c := c0; c <= c1; c++ {
+				cell := sheet.Cell(r, c)
+				txt := cell.Text
+				if txt == "" {
+					txt = cell.Raw
+				}
+				cats = append(cats, txt)
+				if txt != "" {
+					hasStr = true
+				}
+				numStr := strings.TrimSpace(cell.Raw)
+				if numStr == "" {
+					numStr = strings.TrimSpace(cell.Text)
+				}
+				if numStr != "" && (cell.Type == CellNumber || cell.Type == CellDate || cell.Type == CellEmpty || cell.Formula != "") {
+					if v, err := strconv.ParseFloat(numStr, 64); err == nil && isFiniteFloat(v) {
+						vals = append(vals, v)
+						hasNum = true
+						continue
+					}
+				}
+				vals = append(vals, math.NaN())
+			}
+		}
+		if !hasNum && !hasStr {
+			return nil, nil, false
+		}
+		if !hasNum {
+			return cats, nil, true
+		}
+		return cats, vals, true
+	}
+}
+
+// renderChartXMLToSceneElements 从原始Chart或ChartEx XML字节渲染统一场景元素序列并在存在OPC包时自动加载关联chartStyle、chartColorStyle与内嵌工作簿回退数据源
 // 入参: data 图表XML原始字节, pkg OPC文档包, chartPart 图表部件路径, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, bounds 目标绘制区域, lookup 公式回退查询回调
 // 返回: []SceneElement 渲染后的场景元素切片
 func renderChartXMLToSceneElements(data []byte, pkg *opcPackage, chartPart string, theme *themeData, clrMap map[string]string, fonts *fontCatalog, bounds gfxgo.Rect, lookup chartFormulaLookup) []SceneElement {
@@ -694,6 +986,9 @@ func renderChartXMLToSceneElements(data []byte, pkg *opcPackage, chartPart strin
 			if target := pkg.resolveTarget(chartPart, rel.Target); target != "" {
 				colorStyleXML, _ = pkg.readPart(target)
 			}
+		}
+		if lookup == nil {
+			lookup = buildChartEmbeddedWorkbookLookup(pkg, chartPart, data)
 		}
 	}
 	return renderChartXMLWithStylesToSceneElements(data, styleXML, colorStyleXML, theme, clrMap, fonts, bounds, lookup)
@@ -1150,6 +1445,7 @@ func parseChartSpace(data []byte, lookup chartFormulaLookup) *chartSpace {
 		styleID: 2,
 		axes:    make(map[int64]*chartAxis),
 	}
+	pointBudget := chartMaxTotalPoints
 	sc := newXMLScanner(data)
 	for sc.next() {
 		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
@@ -1191,7 +1487,7 @@ func parseChartSpace(data []byte, lookup chartFormulaLookup) *chartSpace {
 			}
 		case "chart":
 			if sc.kind == xmlStart {
-				scanChartElement(sc, cs)
+				scanChartElement(sc, cs, &pointBudget)
 			}
 		}
 	}
@@ -1214,8 +1510,8 @@ func parseChartSpace(data []byte, lookup chartFormulaLookup) *chartSpace {
 }
 
 // scanChartElement 扫描<c:chart>内的标题、绘图区、图例及自动标题设置
-// 入参: sc XML流式扫描器, cs 目标图表空间模型指针
-func scanChartElement(sc *xmlScanner, cs *chartSpace) {
+// 入参: sc XML流式扫描器, cs 目标图表空间模型指针, budget 单图剩余数据点预算指针
+func scanChartElement(sc *xmlScanner, cs *chartSpace, budget *int) {
 	depth := 1
 	for depth > 0 && sc.next() {
 		switch sc.kind {
@@ -1223,7 +1519,7 @@ func scanChartElement(sc *xmlScanner, cs *chartSpace) {
 			if depth == 1 {
 				switch string(sc.local) {
 				case "title":
-					cs.title = scanChartTitle(sc)
+					cs.title = scanChartTitle(sc, budget)
 					continue
 				case "autoTitleDeleted":
 					cs.hasAutoTitleDel = true
@@ -1231,9 +1527,18 @@ func scanChartElement(sc *xmlScanner, cs *chartSpace) {
 				case "view3D":
 					cs.view3D = scanChartView3D(sc)
 					continue
+				case "floor":
+					cs.floor = scanChartSurface(sc)
+					continue
+				case "sideWall":
+					cs.sideWall = scanChartSurface(sc)
+					continue
+				case "backWall":
+					cs.backWall = scanChartSurface(sc)
+					continue
 				case "plotArea":
 					if sc.kind == xmlStart {
-						scanChartPlotArea(sc, cs)
+						scanChartPlotArea(sc, cs, budget)
 					}
 					continue
 				case "legend":
@@ -1308,10 +1613,44 @@ func scanChartView3D(sc *xmlScanner) *chartView3D {
 	return v3
 }
 
-// scanChartTitle 扫描<c:title>内的富文本、字符串引用、手动布局、覆盖标志及图形与文字样式
+// scanChartSurface 扫描<c:floor>、<c:sideWall>或<c:backWall>三维墙面厚度与图形样式配置
 // 入参: sc XML流式扫描器
+// 返回: *chartSurface 解析出的三维表面样式配置
+func scanChartSurface(sc *xmlScanner) *chartSurface {
+	sf := &chartSurface{}
+	if sc.kind != xmlStart {
+		return sf
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "thickness":
+					if v, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok && v >= 0 {
+						sf.thickness = int(v)
+					}
+				case "spPr":
+					sf.hasSP = true
+					sf.spPr = scanDMLShapeProps(sc)
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return sf
+}
+
+// scanChartTitle 扫描<c:title>内的富文本、字符串引用、手动布局、覆盖标志及图形与文字样式
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
 // 返回: *chartTitle 解析出的图表标题结构
-func scanChartTitle(sc *xmlScanner) *chartTitle {
+func scanChartTitle(sc *xmlScanner, budget *int) *chartTitle {
 	t := &chartTitle{}
 	if sc.kind != xmlStart {
 		return t
@@ -1324,7 +1663,7 @@ func scanChartTitle(sc *xmlScanner) *chartTitle {
 				switch string(sc.local) {
 				case "tx":
 					if sc.kind == xmlStart {
-						t.text, t.formula, t.txPr = scanChartTx(sc, t.txPr)
+						t.text, t.formula, t.txPr = scanChartTx(sc, t.txPr, budget)
 					}
 					continue
 				case "layout":
@@ -1352,9 +1691,9 @@ func scanChartTitle(sc *xmlScanner) *chartTitle {
 }
 
 // scanChartTx 扫描<c:tx>内的<c:rich>富文本、<c:strRef>或<c:v>文本内容
-// 入参: sc XML流式扫描器, base 基础图表文本样式
+// 入参: sc XML流式扫描器, base 基础图表文本样式, budget 单图剩余数据点预算指针
 // 返回: string 提取出的文本内容, string 关联公式引用, chartTextStyle 合并后的文本样式
-func scanChartTx(sc *xmlScanner, base chartTextStyle) (string, string, chartTextStyle) {
+func scanChartTx(sc *xmlScanner, base chartTextStyle, budget *int) (string, string, chartTextStyle) {
 	var text, formula string
 	st := base
 	depth := 1
@@ -1373,7 +1712,7 @@ func scanChartTx(sc *xmlScanner, base chartTextStyle) (string, string, chartText
 				}
 			case "strRef":
 				if sc.kind == xmlStart {
-					f, vals := scanChartStrRef(sc)
+					f, vals := scanChartStrRef(sc, budget)
 					formula = f
 					if len(vals) > 0 {
 						text = strings.Join(vals, " ")
@@ -1585,8 +1924,8 @@ func scanChartManualLayout(sc *xmlScanner) chartManualLayout {
 }
 
 // scanChartPlotArea 扫描<c:plotArea>内全部子图表、四类坐标轴、数据表及区域样式
-// 入参: sc XML流式扫描器, cs 目标图表空间模型指针
-func scanChartPlotArea(sc *xmlScanner, cs *chartSpace) {
+// 入参: sc XML流式扫描器, cs 目标图表空间模型指针, budget 单图剩余数据点预算指针
+func scanChartPlotArea(sc *xmlScanner, cs *chartSpace, budget *int) {
 	depth := 1
 	for depth > 0 && sc.next() {
 		switch sc.kind {
@@ -1605,7 +1944,7 @@ func scanChartPlotArea(sc *xmlScanner, cs *chartSpace) {
 					cs.dTable = scanChartDataTable(sc)
 					continue
 				case "catAx", "valAx", "dateAx", "serAx":
-					ax := scanChartAxis(sc, loc)
+					ax := scanChartAxis(sc, loc, budget)
 					if ax != nil {
 						cs.axes[ax.id] = ax
 						cs.axisOrder = append(cs.axisOrder, ax.id)
@@ -1615,7 +1954,7 @@ func scanChartPlotArea(sc *xmlScanner, cs *chartSpace) {
 					"areaChart", "area3DChart", "pieChart", "pie3DChart",
 					"doughnutChart", "ofPieChart", "scatterChart", "bubbleChart",
 					"radarChart", "stockChart", "surfaceChart", "surface3DChart":
-					plot := scanChartPlot(sc, loc)
+					plot := scanChartPlot(sc, loc, budget)
 					cs.charts = append(cs.charts, plot)
 					continue
 				}
@@ -1630,9 +1969,9 @@ func scanChartPlotArea(sc *xmlScanner, cs *chartSpace) {
 }
 
 // scanChartPlot 扫描单个图表类型节点内的属性、系列集合、数据标签与绑定坐标轴ID
-// 入参: sc XML流式扫描器, kind 子图表XML标签名
+// 入参: sc XML流式扫描器, kind 子图表XML标签名, budget 单图剩余数据点预算指针
 // 返回: chartPlot 解析出的子图表结构
-func scanChartPlot(sc *xmlScanner, kind string) chartPlot {
+func scanChartPlot(sc *xmlScanner, kind string, budget *int) chartPlot {
 	pl := chartPlot{
 		kind:          kind,
 		barDir:        "col",
@@ -1735,6 +2074,7 @@ func scanChartPlot(sc *xmlScanner, kind string) chartPlot {
 					pl.varyColors = chartBoolAttr(sc)
 				case "gapWidth":
 					if v, ok := chartParseFiniteFloatBytes(attrOrEmpty(sc, "val")); ok && v >= 0 {
+						pl.hasGapWidth = true
 						pl.gapWidth = v
 					}
 				case "overlap":
@@ -1756,7 +2096,7 @@ func scanChartPlot(sc *xmlScanner, kind string) chartPlot {
 				case "marker":
 					pl.markerDefault = chartBoolAttr(sc)
 				case "dLbls":
-					pl.dLbls = scanChartDataLabels(sc)
+					pl.dLbls = scanChartDataLabels(sc, budget)
 					continue
 				case "hiLowLines":
 					pl.hasHiLow = true
@@ -1772,7 +2112,7 @@ func scanChartPlot(sc *xmlScanner, kind string) chartPlot {
 						pl.axIDs = append(pl.axIDs, id)
 					}
 				case "ser":
-					pl.series = append(pl.series, scanChartSeries(sc))
+					pl.series = append(pl.series, scanChartSeries(sc, budget))
 					continue
 				}
 			}
@@ -1901,9 +2241,9 @@ func scanChartUpDownBars(sc *xmlScanner) *chartUpDownBars {
 }
 
 // scanChartSeries 扫描单个<c:ser>系列的名称、数据缓存、单点样式、标记、误差线与趋势线
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
 // 返回: chartSeries 解析出的数据系列结构
-func scanChartSeries(sc *xmlScanner) chartSeries {
+func scanChartSeries(sc *xmlScanner, budget *int) chartSeries {
 	ser := chartSeries{
 		dPts: make(map[int]*chartDataPoint),
 	}
@@ -1927,7 +2267,7 @@ func scanChartSeries(sc *xmlScanner) chartSeries {
 					}
 				case "tx":
 					if sc.kind == xmlStart {
-						ser.name, ser.nameFormula, _ = scanChartTx(sc, chartTextStyle{})
+						ser.name, ser.nameFormula, _ = scanChartTx(sc, chartTextStyle{}, budget)
 					}
 					continue
 				case "spPr":
@@ -1939,7 +2279,7 @@ func scanChartSeries(sc *xmlScanner) chartSeries {
 					ser.invertIfNegative = chartBoolAttr(sc)
 				case "extLst":
 					if sc.kind == xmlStart {
-						scanChartSeriesExtLst(sc, &ser)
+						scanChartSeriesExtLst(sc, &ser, budget)
 					}
 					continue
 				case "smooth":
@@ -1960,32 +2300,32 @@ func scanChartSeries(sc *xmlScanner) chartSeries {
 					}
 					continue
 				case "dLbls":
-					ser.dLbls = scanChartDataLabels(sc)
+					ser.dLbls = scanChartDataLabels(sc, budget)
 					continue
 				case "errBars":
-					ser.errBars = append(ser.errBars, scanChartErrBars(sc))
+					ser.errBars = append(ser.errBars, scanChartErrBars(sc, budget))
 					continue
 				case "trendline":
 					ser.trendlines = append(ser.trendlines, scanChartTrendline(sc))
 					continue
 				case "cat":
 					if sc.kind == xmlStart {
-						ser.catFormula, ser.cats, ser.catLevels, ser.catVals, ser.catValValid, ser.catNumFmt = scanChartCategoryData(sc)
+						ser.catFormula, ser.cats, ser.catLevels, ser.catVals, ser.catValValid, ser.catNumFmt = scanChartCategoryData(sc, budget)
 					}
 					continue
 				case "val", "yVal":
 					if sc.kind == xmlStart {
-						ser.valFormula, ser.vals, ser.valValid, ser.valNumFmt = scanChartNumericDataWithFmt(sc)
+						ser.valFormula, ser.vals, ser.valValid, ser.valNumFmt = scanChartNumericDataWithFmt(sc, budget)
 					}
 					continue
 				case "xVal":
 					if sc.kind == xmlStart {
-						ser.xFormula, ser.xVals, ser.xValid = scanChartNumericData(sc)
+						ser.xFormula, ser.xVals, ser.xValid = scanChartNumericData(sc, budget)
 					}
 					continue
 				case "bubbleSize":
 					if sc.kind == xmlStart {
-						ser.bubbleFormula, ser.bubbleSizes, _ = scanChartNumericData(sc)
+						ser.bubbleFormula, ser.bubbleSizes, _ = scanChartNumericData(sc, budget)
 					}
 					continue
 				}
@@ -2001,8 +2341,8 @@ func scanChartSeries(sc *xmlScanner) chartSeries {
 }
 
 // scanChartSeriesExtLst 扫描系列<c:extLst>中的c14负值反转填充与c15外部数据标签范围
-// 入参: sc XML流式扫描器, ser 目标系列结构指针
-func scanChartSeriesExtLst(sc *xmlScanner, ser *chartSeries) {
+// 入参: sc XML流式扫描器, ser 目标系列结构指针, budget 单图剩余数据点预算指针
+func scanChartSeriesExtLst(sc *xmlScanner, ser *chartSeries, budget *int) {
 	depth := 1
 	for depth > 0 && sc.next() {
 		switch sc.kind {
@@ -2019,7 +2359,7 @@ func scanChartSeriesExtLst(sc *xmlScanner, ser *chartSeries) {
 				continue
 			case "datalabelsRange":
 				if sc.kind == xmlStart {
-					f, vals := scanChartDataLabelsRange(sc)
+					f, vals := scanChartDataLabelsRange(sc, budget)
 					ser.extLabelRangeFormula = f
 					ser.extLabelRangeVals = vals
 				}
@@ -2035,9 +2375,9 @@ func scanChartSeriesExtLst(sc *xmlScanner, ser *chartSeries) {
 }
 
 // scanChartDataLabelsRange 扫描<c15:datalabelsRange>内的单元格公式与标签文本缓存
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
 // 返回: string 外部标签公式, []string 外部标签文本切片
-func scanChartDataLabelsRange(sc *xmlScanner) (string, []string) {
+func scanChartDataLabelsRange(sc *xmlScanner, budget *int) (string, []string) {
 	var formula string
 	var vals []string
 	depth := 1
@@ -2053,7 +2393,7 @@ func scanChartDataLabelsRange(sc *xmlScanner) (string, []string) {
 					continue
 				case "dlblRangeCache", "strCache":
 					if sc.kind == xmlStart {
-						vals = scanChartStrPoints(sc)
+						vals = scanChartStrPoints(sc, budget)
 					}
 					continue
 				}
@@ -2175,9 +2515,9 @@ func scanChartDataPoint(sc *xmlScanner) *chartDataPoint {
 }
 
 // scanChartDataLabels 扫描<c:dLbls>数据标签开关、分隔符、定位与单点<c:dLbl>覆写
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
 // 返回: *chartDataLabels 解析出的数据标签配置
-func scanChartDataLabels(sc *xmlScanner) *chartDataLabels {
+func scanChartDataLabels(sc *xmlScanner, budget *int) *chartDataLabels {
 	dl := &chartDataLabels{
 		points: make(map[int]*chartDataLabelItem),
 	}
@@ -2236,7 +2576,7 @@ func scanChartDataLabels(sc *xmlScanner) *chartDataLabels {
 					dl.txPr = scanChartTextProps(sc)
 					continue
 				case "dLbl":
-					item := scanChartDataLabelItem(sc)
+					item := scanChartDataLabelItem(sc, budget)
 					if item != nil {
 						dl.points[item.idx] = item
 					}
@@ -2252,7 +2592,7 @@ func scanChartDataLabels(sc *xmlScanner) *chartDataLabels {
 									dl.showCellRange = chartBoolAttr(sc)
 								case "datalabelsRange":
 									if sc.kind == xmlStart {
-										dl.extRangeFormula, dl.extRangeVals = scanChartDataLabelsRange(sc)
+										dl.extRangeFormula, dl.extRangeVals = scanChartDataLabelsRange(sc, budget)
 										continue
 									}
 								case "leaderLines":
@@ -2290,9 +2630,9 @@ func scanChartDataLabels(sc *xmlScanner) *chartDataLabels {
 }
 
 // scanChartDataLabelItem 扫描单个<c:dLbl>单点数据标签覆写定义
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
 // 返回: *chartDataLabelItem 解析出的单点标签覆写结构
-func scanChartDataLabelItem(sc *xmlScanner) *chartDataLabelItem {
+func scanChartDataLabelItem(sc *xmlScanner, budget *int) *chartDataLabelItem {
 	it := &chartDataLabelItem{}
 	if sc.kind != xmlStart {
 		return it
@@ -2345,7 +2685,7 @@ func scanChartDataLabelItem(sc *xmlScanner) *chartDataLabelItem {
 					}
 				case "tx":
 					if sc.kind == xmlStart {
-						txt, _, st := scanChartTx(sc, it.txPr)
+						txt, _, st := scanChartTx(sc, it.txPr, budget)
 						it.customText = txt
 						it.txPr = st
 					}
@@ -2366,9 +2706,9 @@ func scanChartDataLabelItem(sc *xmlScanner) *chartDataLabelItem {
 }
 
 // scanChartErrBars 扫描<c:errBars>误差线方向、计算方式、自定义数组与样式
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
 // 返回: chartErrBars 解析出的误差线配置
-func scanChartErrBars(sc *xmlScanner) chartErrBars {
+func scanChartErrBars(sc *xmlScanner, budget *int) chartErrBars {
 	eb := chartErrBars{dir: "y", barType: "both", valType: "fixedVal"}
 	if sc.kind != xmlStart {
 		return eb
@@ -2399,12 +2739,12 @@ func scanChartErrBars(sc *xmlScanner) chartErrBars {
 					}
 				case "plus":
 					if sc.kind == xmlStart {
-						eb.plusFormula, eb.plusVals, _ = scanChartNumericData(sc)
+						eb.plusFormula, eb.plusVals, _ = scanChartNumericData(sc, budget)
 					}
 					continue
 				case "minus":
 					if sc.kind == xmlStart {
-						eb.minusFormula, eb.minusVals, _ = scanChartNumericData(sc)
+						eb.minusFormula, eb.minusVals, _ = scanChartNumericData(sc, budget)
 					}
 					continue
 				case "spPr":
@@ -2470,6 +2810,9 @@ func scanChartTrendline(sc *xmlScanner) chartTrendline {
 					tr.hasSP = true
 					tr.spPr = scanDMLShapeProps(sc)
 					continue
+				case "trendlineLbl":
+					tr.label = scanChartTrendlineLabel(sc)
+					continue
 				}
 			}
 			if sc.kind == xmlStart {
@@ -2482,10 +2825,50 @@ func scanChartTrendline(sc *xmlScanner) chartTrendline {
 	return tr
 }
 
-// scanChartCategoryData 扫描<c:cat>中的strRef、multiLvlStrRef、numRef、strLit或numLit分类标签与数值缓存
+// scanChartTrendlineLabel 扫描<c:trendlineLbl>趋势线公式标签布局、数字格式、框体与文字样式
 // 入参: sc XML流式扫描器
+// 返回: *chartTrendlineLabel 解析出的趋势线标签配置
+func scanChartTrendlineLabel(sc *xmlScanner) *chartTrendlineLabel {
+	lbl := &chartTrendlineLabel{}
+	if sc.kind != xmlStart {
+		return lbl
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "layout":
+					lbl.layout = scanChartManualLayout(sc)
+					continue
+				case "numFmt":
+					if fc := sc.attrValue("formatCode"); fc != "" {
+						lbl.numFmt = fc
+					}
+				case "spPr":
+					lbl.hasSP = true
+					lbl.spPr = scanDMLShapeProps(sc)
+					continue
+				case "txPr":
+					lbl.txPr = scanChartTextProps(sc)
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return lbl
+}
+
+// scanChartCategoryData 扫描<c:cat>中的strRef、multiLvlStrRef、numRef、strLit或numLit分类标签与数值缓存
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
 // 返回: string 分类单元格公式, []string 分类标签切片, [][]string 多级分类标签层级切片, []float64 数值型分类缓存, []bool 数值有效掩码, string 数字格式代码
-func scanChartCategoryData(sc *xmlScanner) (string, []string, [][]string, []float64, []bool, string) {
+func scanChartCategoryData(sc *xmlScanner, budget *int) (string, []string, [][]string, []float64, []bool, string) {
 	var formula string
 	var cats []string
 	var catLevels [][]string
@@ -2500,17 +2883,17 @@ func scanChartCategoryData(sc *xmlScanner) (string, []string, [][]string, []floa
 				switch string(sc.local) {
 				case "strRef":
 					if sc.kind == xmlStart {
-						formula, cats = scanChartStrRef(sc)
+						formula, cats = scanChartStrRef(sc, budget)
 					}
 					continue
 				case "multiLvlStrRef":
 					if sc.kind == xmlStart {
-						formula, cats, catLevels = scanChartMultiLvlStrRef(sc)
+						formula, cats, catLevels = scanChartMultiLvlStrRef(sc, budget)
 					}
 					continue
 				case "numRef":
 					if sc.kind == xmlStart {
-						f, vals, valid, fc := scanChartNumRefWithFmt(sc)
+						f, vals, valid, fc := scanChartNumRefWithFmt(sc, budget)
 						formula = f
 						numVals = vals
 						numValid = valid
@@ -2525,12 +2908,12 @@ func scanChartCategoryData(sc *xmlScanner) (string, []string, [][]string, []floa
 					continue
 				case "strLit":
 					if sc.kind == xmlStart {
-						cats = scanChartStrPoints(sc)
+						cats = scanChartStrPoints(sc, budget)
 					}
 					continue
 				case "numLit":
 					if sc.kind == xmlStart {
-						vals, valid, fc := scanChartNumPointsWithFmt(sc)
+						vals, valid, fc := scanChartNumPointsWithFmt(sc, budget)
 						numVals = vals
 						numValid = valid
 						numFmt = fc
@@ -2555,17 +2938,17 @@ func scanChartCategoryData(sc *xmlScanner) (string, []string, [][]string, []floa
 }
 
 // scanChartNumericData 扫描<c:val>/<c:xVal>/<c:yVal>/<c:bubbleSize>中的numRef或numLit数值数组
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
 // 返回: string 数值单元格公式, []float64 数值切片, []bool 有效数值掩码
-func scanChartNumericData(sc *xmlScanner) (string, []float64, []bool) {
-	f, vals, valid, _ := scanChartNumericDataWithFmt(sc)
+func scanChartNumericData(sc *xmlScanner, budget *int) (string, []float64, []bool) {
+	f, vals, valid, _ := scanChartNumericDataWithFmt(sc, budget)
 	return f, vals, valid
 }
 
 // scanChartNumericDataWithFmt 扫描数值引用或字面量数组并提取其formatCode数字格式串
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
 // 返回: string 数值单元格公式, []float64 数值切片, []bool 有效数值掩码, string 数字格式代码
-func scanChartNumericDataWithFmt(sc *xmlScanner) (string, []float64, []bool, string) {
+func scanChartNumericDataWithFmt(sc *xmlScanner, budget *int) (string, []float64, []bool, string) {
 	var formula string
 	var vals []float64
 	var valid []bool
@@ -2578,24 +2961,24 @@ func scanChartNumericDataWithFmt(sc *xmlScanner) (string, []float64, []bool, str
 				switch string(sc.local) {
 				case "numRef":
 					if sc.kind == xmlStart {
-						formula, vals, valid, numFmt = scanChartNumRefWithFmt(sc)
+						formula, vals, valid, numFmt = scanChartNumRefWithFmt(sc, budget)
 					}
 					continue
 				case "numLit":
 					if sc.kind == xmlStart {
-						vals, valid, numFmt = scanChartNumPointsWithFmt(sc)
+						vals, valid, numFmt = scanChartNumPointsWithFmt(sc, budget)
 					}
 					continue
 				case "strRef":
 					if sc.kind == xmlStart {
-						f, strs := scanChartStrRef(sc)
+						f, strs := scanChartStrRef(sc, budget)
 						formula = f
 						vals, valid = chartStringsToFloats(strs)
 					}
 					continue
 				case "strLit":
 					if sc.kind == xmlStart {
-						strs := scanChartStrPoints(sc)
+						strs := scanChartStrPoints(sc, budget)
 						vals, valid = chartStringsToFloats(strs)
 					}
 					continue
@@ -2627,9 +3010,9 @@ func chartStringsToFloats(strs []string) ([]float64, []bool) {
 }
 
 // scanChartStrRef 扫描<c:strRef>内的公式<c:f>与<c:strCache>字符串缓存
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
 // 返回: string 单元格公式, []string 字符串缓存切片
-func scanChartStrRef(sc *xmlScanner) (string, []string) {
+func scanChartStrRef(sc *xmlScanner, budget *int) (string, []string) {
 	var formula string
 	var out []string
 	depth := 1
@@ -2645,7 +3028,7 @@ func scanChartStrRef(sc *xmlScanner) (string, []string) {
 					continue
 				case "strCache":
 					if sc.kind == xmlStart {
-						out = scanChartStrPoints(sc)
+						out = scanChartStrPoints(sc, budget)
 					}
 					continue
 				}
@@ -2661,9 +3044,9 @@ func scanChartStrRef(sc *xmlScanner) (string, []string) {
 }
 
 // scanChartMultiLvlStrRef 扫描<c:multiLvlStrRef>内的公式与多级分类标签，同时保留各层级原始数组与展平展示标签
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
 // 返回: string 单元格公式, []string 拼接后的单级分类标签切片, [][]string 保留原始层级的多级分类切片
-func scanChartMultiLvlStrRef(sc *xmlScanner) (string, []string, [][]string) {
+func scanChartMultiLvlStrRef(sc *xmlScanner, budget *int) (string, []string, [][]string) {
 	var formula string
 	var levels [][]string
 	depth := 1
@@ -2678,7 +3061,7 @@ func scanChartMultiLvlStrRef(sc *xmlScanner) (string, []string, [][]string) {
 				}
 			case "lvl":
 				if sc.kind == xmlStart {
-					levels = append(levels, scanChartStrPoints(sc))
+					levels = append(levels, scanChartStrPoints(sc, budget))
 					continue
 				}
 			}
@@ -2696,6 +3079,15 @@ func scanChartMultiLvlStrRef(sc *xmlScanner) (string, []string, [][]string) {
 		}
 	}
 	if maxLen == 0 {
+		return formula, nil, nil
+	}
+	extra := 0
+	for _, lv := range levels {
+		if maxLen > len(lv) {
+			extra += maxLen - len(lv)
+		}
+	}
+	if !chartReservePointBudget(budget, extra) {
 		return formula, nil, nil
 	}
 	normLevels := make([][]string, len(levels))
@@ -2718,9 +3110,9 @@ func scanChartMultiLvlStrRef(sc *xmlScanner) (string, []string, [][]string) {
 }
 
 // scanChartNumRefWithFmt 扫描<c:numRef>内的公式、数值缓存及formatCode格式串
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
 // 返回: string 单元格公式, []float64 浮点数值切片, []bool 有效掩码切片, string 数字格式代码
-func scanChartNumRefWithFmt(sc *xmlScanner) (string, []float64, []bool, string) {
+func scanChartNumRefWithFmt(sc *xmlScanner, budget *int) (string, []float64, []bool, string) {
 	var formula string
 	var vals []float64
 	var valid []bool
@@ -2738,7 +3130,7 @@ func scanChartNumRefWithFmt(sc *xmlScanner) (string, []float64, []bool, string) 
 					continue
 				case "numCache":
 					if sc.kind == xmlStart {
-						vals, valid, numFmt = scanChartNumPointsWithFmt(sc)
+						vals, valid, numFmt = scanChartNumPointsWithFmt(sc, budget)
 					}
 					continue
 				}
@@ -2753,10 +3145,76 @@ func scanChartNumRefWithFmt(sc *xmlScanner) (string, []float64, []bool, string) 
 	return formula, vals, valid, numFmt
 }
 
+// chartReservePointBudget 校验并扣减单图累计数据点预算
+// 入参: budget 剩余数据点预算指针, add 本次待增数据点槽位数
+// 返回: bool 是否在预算允许范围内
+func chartReservePointBudget(budget *int, add int) bool {
+	if add <= 0 || budget == nil {
+		return true
+	}
+	if add > *budget {
+		return false
+	}
+	*budget -= add
+	return true
+}
+
+// chartGrowStringSlice 按指数扩容策略扩展字符串切片并扣减单图数据点预算
+// 入参: out 原字符串切片, need 目标长度, budget 剩余数据点预算指针
+// 返回: []string 扩容后的字符串切片, bool 是否成功扩容
+func chartGrowStringSlice(out []string, need int, budget *int) ([]string, bool) {
+	if need <= len(out) {
+		return out, true
+	}
+	if !chartReservePointBudget(budget, need-len(out)) {
+		return out, false
+	}
+	if need <= cap(out) {
+		return out[:need], true
+	}
+	newCap := cap(out) * 2
+	if newCap < need {
+		newCap = need
+	}
+	if newCap > chartMaxPointIndex {
+		newCap = chartMaxPointIndex
+	}
+	next := make([]string, need, newCap)
+	copy(next, out)
+	return next, true
+}
+
+// chartGrowNumSlices 按指数扩容策略同步扩展浮点数值与有效掩码切片并扣减单图数据点预算
+// 入参: vals 原浮点切片, valid 原有效掩码切片, need 目标长度, budget 剩余数据点预算指针
+// 返回: []float64 扩容后的浮点切片, []bool 扩容后的有效掩码切片, bool 是否成功扩容
+func chartGrowNumSlices(vals []float64, valid []bool, need int, budget *int) ([]float64, []bool, bool) {
+	if need <= len(vals) {
+		return vals, valid, true
+	}
+	if !chartReservePointBudget(budget, need-len(vals)) {
+		return vals, valid, false
+	}
+	if need <= cap(vals) && need <= cap(valid) {
+		return vals[:need], valid[:need], true
+	}
+	newCap := cap(vals) * 2
+	if newCap < need {
+		newCap = need
+	}
+	if newCap > chartMaxPointIndex {
+		newCap = chartMaxPointIndex
+	}
+	nv := make([]float64, need, newCap)
+	nm := make([]bool, need, newCap)
+	copy(nv, vals)
+	copy(nm, valid)
+	return nv, nm, true
+}
+
 // scanChartStrPoints 扫描strCache/strLit/lvl中按idx索引的<c:pt><c:v>字符串数组
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
 // 返回: []string 按索引对齐的字符串切片
-func scanChartStrPoints(sc *xmlScanner) []string {
+func scanChartStrPoints(sc *xmlScanner, budget *int) []string {
 	var out []string
 	depth := 1
 	for depth > 0 && sc.next() {
@@ -2764,10 +3222,10 @@ func scanChartStrPoints(sc *xmlScanner) []string {
 		case xmlStart, xmlSelfClose:
 			if depth == 1 {
 				if sc.isLocal("ptCount") {
-					if cnt, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok && cnt > 0 && cnt <= 100000 && int(cnt) > len(out) {
-						next := make([]string, int(cnt))
-						copy(next, out)
-						out = next
+					if cnt, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok && cnt > 0 && cnt <= chartMaxPointIndex && int(cnt) > len(out) {
+						if next, grown := chartGrowStringSlice(out, int(cnt), budget); grown {
+							out = next
+						}
 					}
 				} else if sc.isLocal("pt") {
 					idx, _ := parseIntBytes(attrOrEmpty(sc, "idx"))
@@ -2787,13 +3245,11 @@ func scanChartStrPoints(sc *xmlScanner) []string {
 							}
 						}
 					}
-					if idx >= 0 && idx < 100000 {
-						if int(idx) >= len(out) {
-							next := make([]string, int(idx)+1)
-							copy(next, out)
+					if idx >= 0 && idx < chartMaxPointIndex {
+						if next, grown := chartGrowStringSlice(out, int(idx)+1, budget); grown {
 							out = next
+							out[int(idx)] = val
 						}
-						out[int(idx)] = val
 					}
 					continue
 				}
@@ -2809,9 +3265,9 @@ func scanChartStrPoints(sc *xmlScanner) []string {
 }
 
 // scanChartNumPointsWithFmt 扫描numCache/numLit中的浮点数组、有效掩码与formatCode格式串
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
 // 返回: []float64 浮点数值切片, []bool 有效掩码切片, string 数字格式代码
-func scanChartNumPointsWithFmt(sc *xmlScanner) ([]float64, []bool, string) {
+func scanChartNumPointsWithFmt(sc *xmlScanner, budget *int) ([]float64, []bool, string) {
 	var vals []float64
 	var valid []bool
 	var numFmt string
@@ -2824,12 +3280,10 @@ func scanChartNumPointsWithFmt(sc *xmlScanner) ([]float64, []bool, string) {
 					numFmt = strings.TrimSpace(sc.readElementText())
 					continue
 				} else if sc.isLocal("ptCount") {
-					if cnt, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok && cnt > 0 && cnt <= 100000 && int(cnt) > len(vals) {
-						nv := make([]float64, int(cnt))
-						nm := make([]bool, int(cnt))
-						copy(nv, vals)
-						copy(nm, valid)
-						vals, valid = nv, nm
+					if cnt, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok && cnt > 0 && cnt <= chartMaxPointIndex && int(cnt) > len(vals) {
+						if nv, nm, grown := chartGrowNumSlices(vals, valid, int(cnt), budget); grown {
+							vals, valid = nv, nm
+						}
 					}
 				} else if sc.isLocal("pt") {
 					idx, _ := parseIntBytes(attrOrEmpty(sc, "idx"))
@@ -2849,17 +3303,13 @@ func scanChartNumPointsWithFmt(sc *xmlScanner) ([]float64, []bool, string) {
 							}
 						}
 					}
-					if idx >= 0 && idx < 100000 {
-						if int(idx) >= len(vals) {
-							nv := make([]float64, int(idx)+1)
-							nm := make([]bool, int(idx)+1)
-							copy(nv, vals)
-							copy(nm, valid)
+					if idx >= 0 && idx < chartMaxPointIndex {
+						if nv, nm, grown := chartGrowNumSlices(vals, valid, int(idx)+1, budget); grown {
 							vals, valid = nv, nm
-						}
-						if fv, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0) {
-							vals[int(idx)] = fv
-							valid[int(idx)] = true
+							if fv, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0) {
+								vals[int(idx)] = fv
+								valid[int(idx)] = true
+							}
 						}
 					}
 					continue
@@ -2876,9 +3326,9 @@ func scanChartNumPointsWithFmt(sc *xmlScanner) ([]float64, []bool, string) {
 }
 
 // scanChartAxis 扫描catAx、valAx、dateAx或serAx的刻度、位置、格式、网格线与标题
-// 入参: sc XML流式扫描器, kind 坐标轴XML标签名
+// 入参: sc XML流式扫描器, kind 坐标轴XML标签名, budget 单图剩余数据点预算指针
 // 返回: *chartAxis 解析出的坐标轴配置
-func scanChartAxis(sc *xmlScanner, kind string) *chartAxis {
+func scanChartAxis(sc *xmlScanner, kind string, budget *int) *chartAxis {
 	ax := &chartAxis{
 		kind:          kind,
 		pos:           "b",
@@ -2960,7 +3410,7 @@ func scanChartAxis(sc *xmlScanner, kind string) *chartAxis {
 					}
 					continue
 				case "title":
-					ax.title = scanChartTitle(sc)
+					ax.title = scanChartTitle(sc, budget)
 					continue
 				case "numFmt":
 					ax.numFmt = sc.attrValue("formatCode")
@@ -3022,6 +3472,10 @@ func scanChartAxis(sc *xmlScanner, kind string) *chartAxis {
 					if v := sc.attrValue("val"); v != "" {
 						ax.majorTimeUnit = v
 					}
+				case "minorTimeUnit":
+					if v := sc.attrValue("val"); v != "" {
+						ax.minorTimeUnit = v
+					}
 				case "dispUnits":
 					if sc.kind == xmlStart {
 						uDepth := 1
@@ -3042,7 +3496,7 @@ func scanChartAxis(sc *xmlScanner, kind string) *chartAxis {
 										ax.hasShowDispUnitLbl = true
 										ax.showDispUnitLbl = true
 										if sc.kind == xmlStart {
-											ax.dispUnitTitle = scanChartTitle(sc)
+											ax.dispUnitTitle = scanChartTitle(sc, budget)
 											continue
 										}
 									}
@@ -4295,8 +4749,14 @@ func computeNiceAxisScale(dataMin, dataMax float64, includeZero bool, ax *chartA
 		} else {
 			eMax := math.Ceil(math.Log(hi) / math.Log(base))
 			candMax := math.Pow(base, eMax)
-			if candMax <= sc.min {
-				candMax = sc.min * base
+			if !isFiniteFloat(candMax) || candMax <= sc.min {
+				candMax = hi
+				if candMax <= sc.min {
+					candMax = sc.min * base
+				}
+				if !isFiniteFloat(candMax) {
+					candMax = math.MaxFloat64 * 0.5
+				}
 			}
 			sc.max = candMax
 		}
@@ -4305,8 +4765,12 @@ func computeNiceAxisScale(dataMin, dataMax float64, includeZero bool, ax *chartA
 			expStep = math.Round(ax.majorUnit)
 		}
 		for k := 0; k < 64; k++ {
-			tv := sc.min * math.Pow(base, float64(k)*expStep)
-			if math.IsNaN(tv) || math.IsInf(tv, 0) || tv > sc.max*(1+1e-9) {
+			mul := math.Pow(base, float64(k)*expStep)
+			if !isFiniteFloat(mul) {
+				break
+			}
+			tv := sc.min * mul
+			if !isFiniteFloat(tv) || tv > sc.max && tv-sc.max > sc.max*1e-9 {
 				break
 			}
 			sc.ticks = append(sc.ticks, tv)
@@ -4316,10 +4780,10 @@ func computeNiceAxisScale(dataMin, dataMax float64, includeZero bool, ax *chartA
 		}
 		return sc
 	}
-	if math.IsNaN(dataMin) || math.IsInf(dataMin, 0) {
+	if !isFiniteFloat(dataMin) {
 		dataMin = 0
 	}
-	if math.IsNaN(dataMax) || math.IsInf(dataMax, 0) {
+	if !isFiniteFloat(dataMax) {
 		dataMax = 1
 	}
 	if includeZero {
@@ -4335,12 +4799,18 @@ func computeNiceAxisScale(dataMin, dataMax float64, includeZero bool, ax *chartA
 			dataMax = 1
 		} else {
 			d := math.Abs(dataMin) * 0.2
-			dataMin -= d
-			dataMax += d
+			loCand, hiCand := dataMin-d, dataMax+d
+			if isFiniteFloat(loCand) && isFiniteFloat(hiCand) && hiCand > loCand {
+				dataMin, dataMax = loCand, hiCand
+			} else if dataMin > 0 {
+				dataMin = dataMax * 0.8
+			} else {
+				dataMax = dataMin * 0.8
+			}
 		}
 	}
-	hasAxMin := ax != nil && ax.hasMin && !math.IsNaN(ax.min) && !math.IsInf(ax.min, 0)
-	hasAxMax := ax != nil && ax.hasMax && !math.IsNaN(ax.max) && !math.IsInf(ax.max, 0)
+	hasAxMin := ax != nil && ax.hasMin && isFiniteFloat(ax.min)
+	hasAxMax := ax != nil && ax.hasMax && isFiniteFloat(ax.max)
 	if hasAxMin {
 		dataMin = ax.min
 	}
@@ -4348,14 +4818,21 @@ func computeNiceAxisScale(dataMin, dataMax float64, includeZero bool, ax *chartA
 		dataMax = ax.max
 	}
 	if dataMax <= dataMin {
-		dataMax = dataMin + 1
+		if cand := dataMin + 1; isFiniteFloat(cand) && cand > dataMin {
+			dataMax = cand
+		} else {
+			dataMin, dataMax = 0, 1
+		}
 	}
-	span := dataMax - dataMin
+	halfSpan := dataMax*0.5 - dataMin*0.5
 	var step float64
-	if ax != nil && ax.hasMajorUnit && ax.majorUnit > 0 && !math.IsNaN(ax.majorUnit) && !math.IsInf(ax.majorUnit, 0) {
+	if ax != nil && ax.hasMajorUnit && ax.majorUnit > 0 && isFiniteFloat(ax.majorUnit) {
 		step = ax.majorUnit
 	} else {
-		rawStep := span / 5.0
+		rawStep := halfSpan * 0.4
+		if !isFiniteFloat(rawStep) || rawStep <= 0 {
+			rawStep = 1
+		}
 		mag := math.Pow(10, math.Floor(math.Log10(rawStep)))
 		norm := rawStep / mag
 		switch {
@@ -4371,11 +4848,17 @@ func computeNiceAxisScale(dataMin, dataMax float64, includeZero bool, ax *chartA
 			step = 10.0 * mag
 		}
 	}
-	if step <= 1e-12 || math.IsNaN(step) || math.IsInf(step, 0) {
+	if step <= 1e-12 || !isFiniteFloat(step) {
 		step = 1
 	}
 	minVal := math.Floor(dataMin/step+1e-9) * step
+	if !isFiniteFloat(minVal) {
+		minVal = dataMin
+	}
 	maxVal := math.Ceil(dataMax/step-1e-9) * step
+	if !isFiniteFloat(maxVal) {
+		maxVal = dataMax
+	}
 	if hasAxMin {
 		minVal = ax.min
 	}
@@ -4383,26 +4866,52 @@ func computeNiceAxisScale(dataMin, dataMax float64, includeZero bool, ax *chartA
 		maxVal = ax.max
 	}
 	if maxVal <= minVal {
-		maxVal = minVal + step
+		if cand := minVal + step; isFiniteFloat(cand) && cand > minVal {
+			maxVal = cand
+		} else {
+			minVal, maxVal, step = 0, 1, 0.2
+		}
 	}
 	sc.min = minVal
 	sc.max = maxVal
-	if ax != nil && ax.hasMinorUnit && ax.minorUnit > 0 && !math.IsNaN(ax.minorUnit) && !math.IsInf(ax.minorUnit, 0) {
+	if ax != nil && ax.hasMinorUnit && ax.minorUnit > 0 && isFiniteFloat(ax.minorUnit) {
 		sc.minorStep = ax.minorUnit
 	} else {
 		sc.minorStep = step * 0.5
 	}
-	count := int(math.Floor((maxVal-minVal)/step+1e-7)) + 1
-	if count > 40 {
-		step = (maxVal - minVal) / 8.0
+	valHalfSpan := maxVal*0.5 - minVal*0.5
+	cntF := math.Floor(valHalfSpan/(step*0.5)+1e-7) + 1
+	var count int
+	if !isFiniteFloat(cntF) || cntF > 40 || cntF < 1 {
+		step = valHalfSpan / 4.0
+		if !isFiniteFloat(step) || step <= 0 {
+			step = 1
+		}
+		if ax == nil || !ax.hasMinorUnit {
+			sc.minorStep = step * 0.5
+		}
 		count = 9
+	} else {
+		count = int(cntF)
 	}
+	halfStep := step * 0.5
 	for i := 0; i < count; i++ {
-		tv := minVal + float64(i)*step
+		inc := float64(i) * halfStep
+		tv := minVal + inc + inc
+		if !isFiniteFloat(tv) {
+			if i == count-1 {
+				tv = maxVal
+			} else {
+				continue
+			}
+		}
 		if math.Abs(tv) < step*1e-9 {
 			tv = 0
 		}
-		if tv <= maxVal+step*1e-6 {
+		if tv <= maxVal || tv-maxVal <= step*1e-6 {
+			if tv > maxVal {
+				tv = maxVal
+			}
 			sc.ticks = append(sc.ticks, tv)
 		}
 	}
@@ -4416,20 +4925,38 @@ func computeNiceAxisScale(dataMin, dataMax float64, includeZero bool, ax *chartA
 // 入参: v 待映射数据值, sc 坐标轴刻度结构
 // 返回: float64 归一化坐标比例
 func mapChartAxisNorm(v float64, sc chartAxisScale) float64 {
+	if !isFiniteFloat(v) || !isFiniteFloat(sc.min) || !isFiniteFloat(sc.max) {
+		return 0
+	}
 	var t float64
 	if sc.logBase >= 2 {
 		if v <= 0 || sc.min <= 0 || sc.max <= sc.min {
 			t = 0
 		} else {
-			t = (math.Log(v) - math.Log(sc.min)) / (math.Log(sc.max) - math.Log(sc.min))
+			denom := math.Log(sc.max) - math.Log(sc.min)
+			if !isFiniteFloat(denom) || math.Abs(denom) <= 1e-12 {
+				t = 0
+			} else {
+				t = (math.Log(v) - math.Log(sc.min)) / denom
+			}
 		}
 	} else {
 		span := sc.max - sc.min
-		if math.Abs(span) <= 1e-12 {
+		if !isFiniteFloat(span) {
+			halfSpan := sc.max*0.5 - sc.min*0.5
+			if !isFiniteFloat(halfSpan) || math.Abs(halfSpan) <= 1e-12 {
+				t = 0
+			} else {
+				t = (v*0.5 - sc.min*0.5) / halfSpan
+			}
+		} else if math.Abs(span) <= 1e-12 {
 			t = 0
 		} else {
 			t = (v - sc.min) / span
 		}
+	}
+	if !isFiniteFloat(t) {
+		return 0
 	}
 	if sc.reversed {
 		t = 1.0 - t
@@ -5392,16 +5919,344 @@ func findPlotAxisPair(cs *chartSpace, pl *chartPlot) (*chartAxis, *chartAxis) {
 
 // renderCartesianCharts 完成组合图、双坐标轴、四方位刻度、网格线、数据表与全部直角坐标系图表绘制
 // 入参: cs 图表空间模型指针, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, chartBounds 图表外框矩形, avail 剩余可用区域, out 场景元素输出切片指针
+// chartAggregateDatePlot 当日期轴显式设置months或years基本时间单位时按同一周期自动聚合多条数据记录并同步映射点样式、数据标签与误差线
+// 入参: pl 原始子图表结构指针, ax 日期坐标轴指针, date1904 是否使用1904日期系统
+// 返回: *chartPlot 聚合后的子图副本（无需聚合时直接返回原指针）
+func chartAggregateDatePlot(pl *chartPlot, ax *chartAxis, date1904 bool) *chartPlot {
+	if pl == nil || ax == nil || ax.kind != "dateAx" {
+		return pl
+	}
+	unit := strings.ToLower(strings.TrimSpace(ax.baseTimeUnit))
+	if unit != "months" && unit != "years" {
+		return pl
+	}
+	nCat := chartPlotCategoryCount(pl)
+	if nCat <= 1 {
+		return pl
+	}
+	type bucketEntry struct {
+		ci     int
+		serial float64
+	}
+	type bucket struct {
+		key     int64
+		serial  float64
+		label   string
+		entries []bucketEntry
+	}
+	byKey := make(map[int64]*bucket)
+	var list []*bucket
+	hasDup := false
+	for ci := 0; ci < nCat; ci++ {
+		dv, ok := chartSeriesDateSerialAt(nil, pl, ci, date1904)
+		if !ok {
+			return pl
+		}
+		y, m, _, _, _, _, _ := chartExcelSerialToDateTime(dv, date1904)
+		var key int64
+		var bSerial float64
+		var bLbl string
+		if unit == "years" {
+			key = int64(y)
+			bSerial = chartDateTimeToExcelSerial(y, 1, 1, date1904)
+			bLbl = strconv.Itoa(y)
+		} else {
+			key = int64(y)*12 + int64(m-1)
+			bSerial = chartDateTimeToExcelSerial(y, m, 1, date1904)
+			bLbl = fmt.Sprintf("%04d-%02d", y, m)
+		}
+		b := byKey[key]
+		if b == nil {
+			b = &bucket{key: key, serial: bSerial, label: bLbl}
+			byKey[key] = b
+			list = append(list, b)
+		} else {
+			hasDup = true
+		}
+		b.entries = append(b.entries, bucketEntry{ci: ci, serial: dv})
+	}
+	if !hasDup {
+		return pl
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].key < list[j].key })
+	for _, b := range list {
+		sort.SliceStable(b.entries, func(i, j int) bool { return b.entries[i].serial < b.entries[j].serial })
+	}
+	cp := *pl
+	cp.series = make([]chartSeries, len(pl.series))
+	newCats := make([]string, len(list))
+	newCatVals := make([]float64, len(list))
+	newCatValid := make([]bool, len(list))
+	defaultRep := make([]int, len(list))
+	for bi, b := range list {
+		newCats[bi] = b.label
+		newCatVals[bi] = b.serial
+		newCatValid[bi] = true
+		defaultRep[bi] = b.entries[0].ci
+	}
+	remapDataLabels := func(src *chartDataLabels, repIdxs []int) *chartDataLabels {
+		if src == nil {
+			return nil
+		}
+		dst := *src
+		if len(src.points) > 0 {
+			dst.points = make(map[int]*chartDataLabelItem)
+			for bi, b := range list {
+				var picked *chartDataLabelItem
+				if bi < len(repIdxs) {
+					if it, ok := src.points[repIdxs[bi]]; ok && it != nil {
+						picked = it
+					}
+				}
+				if picked == nil {
+					for _, ent := range b.entries {
+						if it, ok := src.points[ent.ci]; ok && it != nil {
+							picked = it
+							break
+						}
+					}
+				}
+				if picked != nil {
+					itemCopy := *picked
+					itemCopy.idx = bi
+					dst.points[bi] = &itemCopy
+				}
+			}
+		}
+		if len(src.extRangeVals) > 0 {
+			vals := make([]string, len(list))
+			for bi, b := range list {
+				if bi < len(repIdxs) && repIdxs[bi] >= 0 && repIdxs[bi] < len(src.extRangeVals) && src.extRangeVals[repIdxs[bi]] != "" {
+					vals[bi] = src.extRangeVals[repIdxs[bi]]
+					continue
+				}
+				for _, ent := range b.entries {
+					if ent.ci >= 0 && ent.ci < len(src.extRangeVals) && src.extRangeVals[ent.ci] != "" {
+						vals[bi] = src.extRangeVals[ent.ci]
+						break
+					}
+				}
+			}
+			dst.extRangeVals = vals
+		}
+		return &dst
+	}
+	cp.dLbls = remapDataLabels(pl.dLbls, defaultRep)
+	isStock := pl.kind == "stockChart"
+	volIdx := chartStockVolumeIndex(pl)
+	priceStart := 0
+	if volIdx == 0 {
+		priceStart = 1
+	}
+	priceCount := len(pl.series) - priceStart
+	for si, ser := range pl.series {
+		aggMode := "sum"
+		if isStock && si != volIdx {
+			off := si - priceStart
+			if priceCount >= 4 {
+				switch off {
+				case 0:
+					aggMode = "first"
+				case 1:
+					aggMode = "max"
+				case 2:
+					aggMode = "min"
+				default:
+					if off == priceCount-1 {
+						aggMode = "last"
+					}
+				}
+			} else if priceCount == 3 {
+				switch off {
+				case 0:
+					aggMode = "max"
+				case 1:
+					aggMode = "min"
+				case 2:
+					aggMode = "last"
+				}
+			} else if priceCount == 2 {
+				nm := strings.ToLower(strings.TrimSpace(ser.name))
+				if off == 0 {
+					if strings.Contains(nm, "open") || strings.Contains(nm, "开") {
+						aggMode = "first"
+					} else {
+						aggMode = "max"
+					}
+				} else {
+					if strings.Contains(nm, "close") || strings.Contains(nm, "收") {
+						aggMode = "last"
+					} else {
+						aggMode = "min"
+					}
+				}
+			}
+		}
+		ns := ser
+		ns.cats = append([]string(nil), newCats...)
+		ns.catLevels = nil
+		ns.catVals = append([]float64(nil), newCatVals...)
+		ns.catValValid = append([]bool(nil), newCatValid...)
+		ns.vals = make([]float64, len(list))
+		ns.valValid = make([]bool, len(list))
+		repIdxs := make([]int, len(list))
+		for bi, b := range list {
+			aggVal := 0.0
+			anyValid := false
+			repCI := b.entries[0].ci
+			for _, ent := range b.entries {
+				ci := ent.ci
+				if ci < len(ser.vals) && (ci >= len(ser.valValid) || ser.valValid[ci]) {
+					v := ser.vals[ci]
+					if math.IsNaN(v) || math.IsInf(v, 0) {
+						continue
+					}
+					if !anyValid {
+						aggVal = v
+						repCI = ci
+						anyValid = true
+						continue
+					}
+					switch aggMode {
+					case "first":
+					case "last":
+						aggVal = v
+						repCI = ci
+					case "max":
+						if v > aggVal {
+							aggVal = v
+							repCI = ci
+						}
+					case "min":
+						if v < aggVal {
+							aggVal = v
+							repCI = ci
+						}
+					default:
+						aggVal += v
+					}
+				}
+			}
+			ns.vals[bi] = aggVal
+			ns.valValid[bi] = anyValid
+			repIdxs[bi] = repCI
+		}
+		if len(ser.dPts) > 0 {
+			newDPts := make(map[int]*chartDataPoint)
+			for bi, b := range list {
+				var picked *chartDataPoint
+				if dp, ok := ser.dPts[repIdxs[bi]]; ok && dp != nil {
+					picked = dp
+				}
+				if picked == nil {
+					for _, ent := range b.entries {
+						if dp, ok := ser.dPts[ent.ci]; ok && dp != nil {
+							picked = dp
+							break
+						}
+					}
+				}
+				if picked != nil {
+					dpCopy := *picked
+					dpCopy.idx = bi
+					newDPts[bi] = &dpCopy
+				}
+			}
+			ns.dPts = newDPts
+		}
+		ns.dLbls = remapDataLabels(ser.dLbls, repIdxs)
+		if len(ser.extLabelRangeVals) > 0 {
+			newExt := make([]string, len(list))
+			for bi, b := range list {
+				if repIdxs[bi] >= 0 && repIdxs[bi] < len(ser.extLabelRangeVals) && ser.extLabelRangeVals[repIdxs[bi]] != "" {
+					newExt[bi] = ser.extLabelRangeVals[repIdxs[bi]]
+					continue
+				}
+				for _, ent := range b.entries {
+					if ent.ci >= 0 && ent.ci < len(ser.extLabelRangeVals) && ser.extLabelRangeVals[ent.ci] != "" {
+						newExt[bi] = ser.extLabelRangeVals[ent.ci]
+						break
+					}
+				}
+			}
+			ns.extLabelRangeVals = newExt
+		}
+		if len(ser.errBars) > 0 {
+			ns.errBars = make([]chartErrBars, len(ser.errBars))
+			for ei, eb := range ser.errBars {
+				ebCopy := eb
+				if len(eb.plusVals) > 0 {
+					np := make([]float64, len(list))
+					for bi, b := range list {
+						if aggMode == "sum" {
+							sVal := 0.0
+							for _, ent := range b.entries {
+								if ent.ci >= 0 && ent.ci < len(eb.plusVals) {
+									sVal += eb.plusVals[ent.ci]
+								}
+							}
+							np[bi] = sVal
+						} else if repIdxs[bi] >= 0 && repIdxs[bi] < len(eb.plusVals) {
+							np[bi] = eb.plusVals[repIdxs[bi]]
+						}
+					}
+					ebCopy.plusVals = np
+				}
+				if len(eb.minusVals) > 0 {
+					nm := make([]float64, len(list))
+					for bi, b := range list {
+						if aggMode == "sum" {
+							sVal := 0.0
+							for _, ent := range b.entries {
+								if ent.ci >= 0 && ent.ci < len(eb.minusVals) {
+									sVal += eb.minusVals[ent.ci]
+								}
+							}
+							nm[bi] = sVal
+						} else if repIdxs[bi] >= 0 && repIdxs[bi] < len(eb.minusVals) {
+							nm[bi] = eb.minusVals[repIdxs[bi]]
+						}
+					}
+					ebCopy.minusVals = nm
+				}
+				ns.errBars[ei] = ebCopy
+			}
+		}
+		cp.series[si] = ns
+	}
+	return &cp
+}
+
+// renderCartesianCharts 统一排布并渲染笛卡尔坐标轴组下的二维与三维图表及坐标轴元素
+// 入参: cs 图表空间定义, theme 主题数据, clrMap 颜色映射, fonts 字体目录, chartBounds 图表整体边界, avail 绘图可用区域, out 场景元素输出切片指针
 func renderCartesianCharts(cs *chartSpace, theme *themeData, clrMap map[string]string, fonts *fontCatalog, chartBounds, avail gfxgo.Rect, out *[]SceneElement) {
+	workPlots := make([]*chartPlot, len(cs.charts))
 	plotPairs := make([][2]*chartAxis, len(cs.charts))
 	axisPlots := make(map[*chartAxis][]*chartPlot)
 	var allAxes []*chartAxis
 	seenAx := make(map[*chartAxis]bool)
+	all3D := len(cs.charts) > 0
+	has3D := false
+	first3DIdx := -1
 	for i := range cs.charts {
 		xAx, yAx := findPlotAxisPair(cs, &cs.charts[i])
 		plotPairs[i] = [2]*chartAxis{xAx, yAx}
-		axisPlots[xAx] = append(axisPlots[xAx], &cs.charts[i])
-		axisPlots[yAx] = append(axisPlots[yAx], &cs.charts[i])
+		catAx := xAx
+		if isChartHorizontalBar(&cs.charts[i]) {
+			catAx = yAx
+		}
+		wp := chartAggregateDatePlot(&cs.charts[i], catAx, cs.date1904)
+		workPlots[i] = wp
+		if wp.kind == "bar3DChart" || wp.kind == "line3DChart" || wp.kind == "area3DChart" {
+			has3D = true
+			if first3DIdx < 0 {
+				first3DIdx = i
+			}
+		} else {
+			all3D = false
+		}
+		axisPlots[xAx] = append(axisPlots[xAx], wp)
+		axisPlots[yAx] = append(axisPlots[yAx], wp)
 		if !seenAx[xAx] {
 			seenAx[xAx] = true
 			allAxes = append(allAxes, xAx)
@@ -5434,6 +6289,18 @@ func renderCartesianCharts(cs *chartSpace, theme *themeData, clrMap map[string]s
 			rightPad = math.Max(rightPad, maxLblW+8.0+titleExtra)
 		}
 	}
+	if all3D {
+		var serAx *chartAxis
+		for _, id := range cs.axisOrder {
+			if ax := cs.axes[id]; ax != nil && ax.kind == "serAx" {
+				serAx = ax
+				break
+			}
+		}
+		if serAx == nil || (!serAx.deleted && serAx.tickLblPos != "none") {
+			rightPad = math.Max(rightPad, 34.0)
+		}
+	}
 	dTableH := 0.0
 	var dtCats []string
 	var dtSeries []chartSeries
@@ -5441,20 +6308,20 @@ func renderCartesianCharts(cs *chartSpace, theme *themeData, clrMap map[string]s
 	var dtValFmts []string
 	if cs.dTable != nil {
 		gIdx := 0
-		for pi := range cs.charts {
+		for pi, wp := range workPlots {
 			if len(dtCats) == 0 {
-				dtCats = chartPlotCategories(&cs.charts[pi])
+				dtCats = chartPlotCategories(wp)
 			}
 			valAx := plotPairs[pi][1]
-			if isChartHorizontalBar(&cs.charts[pi]) {
+			if isChartHorizontalBar(wp) {
 				valAx = plotPairs[pi][0]
 			}
 			valFmt := ""
 			if valAx != nil {
 				valFmt = valAx.numFmt
 			}
-			for si := range cs.charts[pi].series {
-				ser := cs.charts[pi].series[si]
+			for si := range wp.series {
+				ser := wp.series[si]
 				col := chartPaletteColorStyled(gIdx, cs.colorStyle, theme, clrMap, cs.styleID)
 				if c, has := chartResolveFillColor(ser.hasSP, ser.spPr, col, theme, clrMap); has {
 					col = c
@@ -5552,8 +6419,21 @@ func renderCartesianCharts(cs *chartSpace, theme *themeData, clrMap map[string]s
 		}
 	}
 	chartDrawRectBox(plotRect, 0, cs.plotHasSP, cs.plotSP, nil, nil, 0, theme, clrMap, out)
-	for _, ax := range allAxes {
-		drawChartAxisGridlines(ax, scales[ax], plotRect, theme, clrMap, out)
+	if !all3D {
+		for _, ax := range allAxes {
+			drawChartAxisGridlines(ax, scales[ax], plotRect, theme, clrMap, out)
+		}
+	}
+	var proj3D chart3DProjector
+	if has3D && first3DIdx >= 0 {
+		proj3D = newChart3DProjector(cs.view3D, plotRect)
+		wallPlot := workPlots[first3DIdx]
+		wallIsHBar := wallPlot.kind == "bar3DChart" && isChartHorizontalBar(wallPlot)
+		wallValSc := scales[plotPairs[first3DIdx][1]]
+		if wallIsHBar {
+			wallValSc = scales[plotPairs[first3DIdx][0]]
+		}
+		proj3D.drawWallsForAxis(cs, wallValSc, wallIsHBar, theme, clrMap, out)
 	}
 	seriesOffset := 0
 	type drawPass struct {
@@ -5562,9 +6442,9 @@ func renderCartesianCharts(cs *chartSpace, theme *themeData, clrMap map[string]s
 		order        int
 	}
 	var passes []drawPass
-	for i := range cs.charts {
+	for i, wp := range workPlots {
 		ord := 1
-		switch cs.charts[i].kind {
+		switch wp.kind {
 		case "areaChart", "area3DChart":
 			ord = 0
 		case "barChart", "bar3DChart":
@@ -5575,7 +6455,7 @@ func renderCartesianCharts(cs *chartSpace, theme *themeData, clrMap map[string]s
 			ord = 3
 		}
 		passes = append(passes, drawPass{plotIdx: i, seriesOffset: seriesOffset, order: ord})
-		seriesOffset += len(cs.charts[i].series)
+		seriesOffset += len(wp.series)
 	}
 	sort.SliceStable(passes, func(i, j int) bool { return passes[i].order < passes[j].order })
 	type barGroupKey struct {
@@ -5584,9 +6464,9 @@ func renderCartesianCharts(cs *chartSpace, theme *themeData, clrMap map[string]s
 	}
 	barGroupTotals := make(map[barGroupKey]int)
 	barGroupPlots := make(map[barGroupKey]int)
-	barSlots := make([]chartBarGroupSlot, len(cs.charts))
+	barSlots := make([]chartBarGroupSlot, len(workPlots))
 	for _, ps := range passes {
-		pl := &cs.charts[ps.plotIdx]
+		pl := workPlots[ps.plotIdx]
 		if pl.kind != "barChart" && pl.kind != "bar3DChart" {
 			continue
 		}
@@ -5605,7 +6485,7 @@ func renderCartesianCharts(cs *chartSpace, theme *themeData, clrMap map[string]s
 		barGroupPlots[key]++
 	}
 	for _, ps := range passes {
-		pl := &cs.charts[ps.plotIdx]
+		pl := workPlots[ps.plotIdx]
 		if pl.kind != "barChart" && pl.kind != "bar3DChart" {
 			continue
 		}
@@ -5620,23 +6500,45 @@ func renderCartesianCharts(cs *chartSpace, theme *themeData, clrMap map[string]s
 		}
 	}
 	labelPlacer := &chartLabelPlacer{bounds: chartBounds}
+	hasDepthSeries3D := false
 	for _, ps := range passes {
-		pl := &cs.charts[ps.plotIdx]
+		pl := workPlots[ps.plotIdx]
 		xAx, yAx := plotPairs[ps.plotIdx][0], plotPairs[ps.plotIdx][1]
 		xSc, ySc := scales[xAx], scales[yAx]
 		switch pl.kind {
-		case "barChart", "bar3DChart":
+		case "barChart":
 			renderBarPlot(cs, pl, ps.seriesOffset, barSlots[ps.plotIdx], xAx, yAx, xSc, ySc, plotRect, labelPlacer, theme, clrMap, fonts, out)
-		case "areaChart", "area3DChart":
+		case "bar3DChart":
+			if pl.grouping == "standard" {
+				hasDepthSeries3D = true
+			}
+			renderBar3DPlotEx(cs, pl, ps.seriesOffset, xAx, yAx, xSc, ySc, plotRect, labelPlacer, false, false, theme, clrMap, fonts, out)
+		case "areaChart":
 			renderAreaPlot(cs, pl, ps.seriesOffset, xAx, yAx, xSc, ySc, plotRect, labelPlacer, theme, clrMap, fonts, out)
-		case "lineChart", "line3DChart", "stockChart":
+		case "area3DChart":
+			if pl.grouping != "stacked" && pl.grouping != "percentStacked" {
+				hasDepthSeries3D = true
+			}
+			renderArea3DPlotEx(cs, pl, ps.seriesOffset, xAx, yAx, xSc, ySc, plotRect, labelPlacer, false, false, theme, clrMap, fonts, out)
+		case "lineChart", "stockChart":
 			renderLinePlot(cs, pl, ps.seriesOffset, xAx, yAx, xSc, ySc, plotRect, labelPlacer, theme, clrMap, fonts, out)
+		case "line3DChart":
+			hasDepthSeries3D = true
+			renderLine3DPlotEx(cs, pl, ps.seriesOffset, xAx, yAx, xSc, ySc, plotRect, labelPlacer, false, false, theme, clrMap, fonts, out)
 		case "scatterChart", "bubbleChart":
 			renderScatterBubblePlot(cs, pl, ps.seriesOffset, xAx, yAx, xSc, ySc, plotRect, labelPlacer, theme, clrMap, fonts, out)
 		}
 	}
-	for _, ax := range allAxes {
-		drawChartAxis(cs, ax, scales, plotRect, theme, clrMap, fonts, out)
+	if all3D && first3DIdx >= 0 {
+		wp0 := workPlots[first3DIdx]
+		xAx0, yAx0 := plotPairs[first3DIdx][0], plotPairs[first3DIdx][1]
+		isH0 := wp0.kind == "bar3DChart" && isChartHorizontalBar(wp0)
+		drawChart3DAxisLabels(cs, proj3D, wp0, xAx0, yAx0, scales[xAx0], scales[yAx0], isH0, hasDepthSeries3D, theme, clrMap, fonts, out)
+	}
+	if !all3D {
+		for _, ax := range allAxes {
+			drawChartAxis(cs, ax, scales, plotRect, theme, clrMap, fonts, out)
+		}
 	}
 	if cs.dTable != nil && dTableH > 0 {
 		dtTop := math.Max(plotRect.Max.Y+2.0, avail.Max.Y-dTableH)
@@ -5815,6 +6717,61 @@ func computeDateAxisScale(ax *chartAxis, plots []*chartPlot, date1904 bool) (cha
 		dateFmt:      dateFmt,
 	}
 	hasMajor := ax.hasMajorUnit && ax.majorUnit >= 1 && !math.IsNaN(ax.majorUnit) && !math.IsInf(ax.majorUnit, 0)
+	hasMinor := ax.hasMinorUnit && ax.minorUnit >= 1 && !math.IsNaN(ax.minorUnit) && !math.IsInf(ax.minorUnit, 0)
+	mUnit := strings.ToLower(strings.TrimSpace(ax.minorTimeUnit))
+	appendMinorMonths := func(startY, startM, stepMM int) {
+		if stepMM < 1 {
+			stepMM = 1
+		}
+		cy, cm := startY, startM
+		prev := math.Inf(-1)
+		for iter := 0; len(sc.minorTicks) < 96 && iter < 128; iter++ {
+			sv := chartDateTimeToExcelSerial(cy, cm, 1, date1904)
+			if sv > sc.max+1e-6 || sv <= prev {
+				break
+			}
+			prev = sv
+			if sv > sc.min+1e-6 && sv < sc.max-1e-6 {
+				sc.minorTicks = append(sc.minorTicks, sv)
+			}
+			tot := (cm - 1) + stepMM
+			cy += tot / 12
+			cm = tot%12 + 1
+		}
+	}
+	appendMinorYears := func(startY, endY, stepMY int) {
+		if stepMY < 1 {
+			stepMY = 1
+		}
+		prev := math.Inf(-1)
+		for y, iter := startY, 0; y <= endY && len(sc.minorTicks) < 96 && iter < 128; iter++ {
+			sv := chartDateTimeToExcelSerial(y, 1, 1, date1904)
+			if sv <= prev {
+				break
+			}
+			prev = sv
+			if sv > sc.min+1e-6 && sv < sc.max-1e-6 {
+				sc.minorTicks = append(sc.minorTicks, sv)
+			}
+			if y > endY-stepMY {
+				break
+			}
+			y += stepMY
+		}
+	}
+	appendMinorDays := func(stepMD float64) {
+		if stepMD < 1 {
+			stepMD = 1
+		}
+		for tv, iter := sc.min+stepMD, 0; tv < sc.max-1e-6 && len(sc.minorTicks) < 96 && iter < 128; iter++ {
+			sc.minorTicks = append(sc.minorTicks, tv)
+			nextTV := tv + stepMD
+			if nextTV <= tv {
+				break
+			}
+			tv = nextTV
+		}
+	}
 	switch unit {
 	case "years":
 		y0, _, _, _, _, _, _ := chartExcelSerialToDateTime(dMin, date1904)
@@ -5854,6 +6811,40 @@ func computeDateAxisScale(ax *chartAxis, plots []*chartPlot, date1904 bool) (cha
 				break
 			}
 			y += stepY
+		}
+		effMUnit := mUnit
+		if effMUnit == "" {
+			if stepY > 1 {
+				effMUnit = "years"
+			} else {
+				effMUnit = "months"
+			}
+		}
+		switch effMUnit {
+		case "days":
+			stepMD := math.Max(1, math.Round(float64(stepY)*365.0/4.0))
+			if hasMinor {
+				stepMD = math.Round(ax.minorUnit)
+			}
+			sc.minorStep = stepMD
+			appendMinorDays(stepMD)
+		case "years":
+			stepMY := max(1, stepY/2)
+			if hasMinor {
+				stepMY = max(1, int(math.Round(ax.minorUnit)))
+			}
+			sc.minorStep = float64(stepMY) * 365.0
+			appendMinorYears(y0, y1, stepMY)
+		default:
+			stepMM := 3
+			if stepY > 1 {
+				stepMM = 6
+			}
+			if hasMinor {
+				stepMM = max(1, int(math.Round(ax.minorUnit)))
+			}
+			sc.minorStep = float64(stepMM) * 30.0
+			appendMinorMonths(y0, 1, stepMM)
 		}
 	case "months":
 		y0, m0, _, _, _, _, _ := chartExcelSerialToDateTime(dMin, date1904)
@@ -5909,6 +6900,37 @@ func computeDateAxisScale(ax *chartAxis, plots []*chartPlot, date1904 bool) (cha
 			cy += totalMonths / 12
 			cm = totalMonths%12 + 1
 		}
+		effMUnit := mUnit
+		if effMUnit == "" {
+			if stepM > 1 {
+				effMUnit = "months"
+			} else {
+				effMUnit = "days"
+			}
+		}
+		switch effMUnit {
+		case "years":
+			stepMY := 1
+			if hasMinor {
+				stepMY = max(1, int(math.Round(ax.minorUnit)))
+			}
+			sc.minorStep = float64(stepMY) * 365.0
+			appendMinorYears(y0, endY, stepMY)
+		case "months":
+			stepMM := max(1, stepM/2)
+			if hasMinor {
+				stepMM = max(1, int(math.Round(ax.minorUnit)))
+			}
+			sc.minorStep = float64(stepMM) * 30.0
+			appendMinorMonths(y0, m0, stepMM)
+		default:
+			stepMD := 15.0
+			if hasMinor {
+				stepMD = math.Max(1, math.Round(ax.minorUnit))
+			}
+			sc.minorStep = stepMD
+			appendMinorDays(stepMD)
+		}
 	default:
 		stepD := 1.0
 		if hasMajor {
@@ -5928,7 +6950,29 @@ func computeDateAxisScale(ax *chartAxis, plots []*chartPlot, date1904 bool) (cha
 		if stepD < 1 || math.IsNaN(stepD) || math.IsInf(stepD, 0) {
 			stepD = math.Max(1, math.Ceil(spanDays/8.0))
 		}
-		sc.minorStep = math.Max(1, math.Floor(stepD*0.5))
+		if hasMinor {
+			sc.minorStep = math.Max(1, math.Round(ax.minorUnit))
+		} else {
+			sc.minorStep = math.Max(1, math.Floor(stepD*0.5))
+		}
+		if mUnit == "months" {
+			y0, m0, _, _, _, _, _ := chartExcelSerialToDateTime(sc.min, date1904)
+			stepMM := 1
+			if hasMinor {
+				stepMM = max(1, int(math.Round(ax.minorUnit)))
+			}
+			sc.minorStep = float64(stepMM) * 30.0
+			appendMinorMonths(y0, m0, stepMM)
+		} else if mUnit == "years" {
+			y0, _, _, _, _, _, _ := chartExcelSerialToDateTime(sc.min, date1904)
+			y1, _, _, _, _, _, _ := chartExcelSerialToDateTime(sc.max, date1904)
+			stepMY := 1
+			if hasMinor {
+				stepMY = max(1, int(math.Round(ax.minorUnit)))
+			}
+			sc.minorStep = float64(stepMY) * 365.0
+			appendMinorYears(y0, y1, stepMY)
+		}
 		for tv, iter := sc.min, 0; tv <= sc.max+1e-6 && len(sc.ticks) < 32 && iter < 64; iter++ {
 			sc.ticks = append(sc.ticks, tv)
 			nextTV := tv + stepD
@@ -6480,8 +7524,11 @@ func drawChartAxisGridlines(ax *chartAxis, sc chartAxisScale, plotRect gfxgo.Rec
 				}
 			} else {
 				for _, tv := range sc.ticks {
+					if !isFiniteFloat(tv) {
+						continue
+					}
 					t := mapChartAxisNorm(tv, sc)
-					if t < -1e-6 || t > 1+1e-6 {
+					if !isFiniteFloat(t) || t < -1e-6 || t > 1+1e-6 {
 						continue
 					}
 					if isHorizontalAx {
@@ -6549,15 +7596,44 @@ func drawChartAxisGridlines(ax *chartAxis, sc chartAxisScale, plotRect gfxgo.Rec
 						}
 					}
 				}
-			} else if sc.minorStep > 0 {
-				steps := int(math.Floor((sc.max - sc.min) / sc.minorStep))
-				if steps > 100 {
-					steps = 100
-				}
-				for i := 1; i < steps; i++ {
-					tv := sc.min + float64(i)*sc.minorStep
+			} else if len(sc.minorTicks) > 0 {
+				for _, tv := range sc.minorTicks {
+					if !isFiniteFloat(tv) {
+						continue
+					}
 					t := mapChartAxisNorm(tv, sc)
-					if t <= 0 || t >= 1 {
+					if !isFiniteFloat(t) || t <= 1e-6 || t >= 1-1e-6 {
+						continue
+					}
+					if isHorizontalAx {
+						x := plotRect.Min.X + plotRect.Width()*t
+						pb.MoveTo(gfxgo.Pt(x, plotRect.Min.Y))
+						pb.LineTo(gfxgo.Pt(x, plotRect.Max.Y))
+					} else {
+						y := plotRect.Max.Y - plotRect.Height()*t
+						pb.MoveTo(gfxgo.Pt(plotRect.Min.X, y))
+						pb.LineTo(gfxgo.Pt(plotRect.Max.X, y))
+					}
+				}
+			} else if isFiniteFloat(sc.minorStep) && sc.minorStep > 0 && isFiniteFloat(sc.min) && isFiniteFloat(sc.max) {
+				stepsF := math.Floor((sc.max*0.5 - sc.min*0.5) / (sc.minorStep * 0.5))
+				steps := 0
+				if isFiniteFloat(stepsF) && stepsF > 1 {
+					if stepsF > 100 {
+						steps = 100
+					} else {
+						steps = int(stepsF)
+					}
+				}
+				halfStep := sc.minorStep * 0.5
+				for i := 1; i < steps; i++ {
+					inc := float64(i) * halfStep
+					tv := sc.min + inc + inc
+					if !isFiniteFloat(tv) {
+						continue
+					}
+					t := mapChartAxisNorm(tv, sc)
+					if !isFiniteFloat(t) || t <= 0 || t >= 1 {
 						continue
 					}
 					if isHorizontalAx {
@@ -6697,8 +7773,11 @@ func drawChartAxis(cs *chartSpace, ax *chartAxis, scales map[*chartAxis]chartAxi
 			}
 		} else {
 			for _, tv := range sc.ticks {
+				if !isFiniteFloat(tv) {
+					continue
+				}
 				t := mapChartAxisNorm(tv, sc)
-				if t < -1e-6 || t > 1+1e-6 {
+				if !isFiniteFloat(t) || t < -1e-6 || t > 1+1e-6 {
 					continue
 				}
 				if isHoriz {
@@ -6707,16 +7786,60 @@ func drawChartAxis(cs *chartSpace, ax *chartAxis, scales map[*chartAxis]chartAxi
 					addTick(plotRect.Max.Y-plotRect.Height()*t, ax.majorTickMark, tickLen)
 				}
 			}
-			if ax.minorTickMark != "" && ax.minorTickMark != "none" && sc.logBase >= 2 && sc.min > 0 && sc.max > sc.min {
-				base := sc.logBase
-				eStart := math.Floor(math.Log(sc.min) / math.Log(base))
-				eEnd := math.Ceil(math.Log(sc.max) / math.Log(base))
-				subMax := int(math.Round(base))
-				for e := eStart; e <= eEnd && e-eStart < 32; e += 1.0 {
-					decade := math.Pow(base, e)
-					for m := 2; m < subMax && m < 12; m++ {
-						t := mapChartAxisNorm(decade*float64(m), sc)
-						if t <= 1e-6 || t >= 1-1e-6 {
+			if ax.minorTickMark != "" && ax.minorTickMark != "none" {
+				if sc.logBase >= 2 && sc.min > 0 && sc.max > sc.min {
+					base := sc.logBase
+					eStart := math.Floor(math.Log(sc.min) / math.Log(base))
+					eEnd := math.Ceil(math.Log(sc.max) / math.Log(base))
+					subMax := int(math.Round(base))
+					for e := eStart; e <= eEnd && e-eStart < 32; e += 1.0 {
+						decade := math.Pow(base, e)
+						for m := 2; m < subMax && m < 12; m++ {
+							t := mapChartAxisNorm(decade*float64(m), sc)
+							if !isFiniteFloat(t) || t <= 1e-6 || t >= 1-1e-6 {
+								continue
+							}
+							if isHoriz {
+								addTick(plotRect.Min.X+plotRect.Width()*t, ax.minorTickMark, tickLen*0.6)
+							} else {
+								addTick(plotRect.Max.Y-plotRect.Height()*t, ax.minorTickMark, tickLen*0.6)
+							}
+						}
+					}
+				} else if len(sc.minorTicks) > 0 {
+					for _, tv := range sc.minorTicks {
+						if !isFiniteFloat(tv) {
+							continue
+						}
+						t := mapChartAxisNorm(tv, sc)
+						if !isFiniteFloat(t) || t <= 1e-6 || t >= 1-1e-6 {
+							continue
+						}
+						if isHoriz {
+							addTick(plotRect.Min.X+plotRect.Width()*t, ax.minorTickMark, tickLen*0.6)
+						} else {
+							addTick(plotRect.Max.Y-plotRect.Height()*t, ax.minorTickMark, tickLen*0.6)
+						}
+					}
+				} else if isFiniteFloat(sc.minorStep) && sc.minorStep > 0 && isFiniteFloat(sc.min) && isFiniteFloat(sc.max) {
+					stepsF := math.Floor((sc.max*0.5 - sc.min*0.5) / (sc.minorStep * 0.5))
+					steps := 0
+					if isFiniteFloat(stepsF) && stepsF > 1 {
+						if stepsF > 100 {
+							steps = 100
+						} else {
+							steps = int(stepsF)
+						}
+					}
+					halfStep := sc.minorStep * 0.5
+					for i := 1; i < steps; i++ {
+						inc := float64(i) * halfStep
+						tv := sc.min + inc + inc
+						if !isFiniteFloat(tv) {
+							continue
+						}
+						t := mapChartAxisNorm(tv, sc)
+						if !isFiniteFloat(t) || t <= 1e-6 || t >= 1-1e-6 {
 							continue
 						}
 						if isHoriz {
@@ -6913,8 +8036,11 @@ func drawChartAxis(cs *chartSpace, ax *chartAxis, scales map[*chartAxis]chartAxi
 			}
 			dispDiv, dispLbl := chartAxisDispUnitDivisorAndLabel(ax)
 			for _, tv := range sc.ticks {
+				if !isFiniteFloat(tv) {
+					continue
+				}
 				t := mapChartAxisNorm(tv, sc)
-				if t < -1e-6 || t > 1+1e-6 {
+				if !isFiniteFloat(t) || t < -1e-6 || t > 1+1e-6 {
 					continue
 				}
 				lbl := formatChartNumberWithDate1904(tv/dispDiv, fmtCode, sc.date1904)
@@ -7350,7 +8476,10 @@ func renderBarPlot(cs *chartSpace, pl *chartPlot, serOffset int, barSlot chartBa
 		return
 	}
 	isHBar := isChartHorizontalBar(pl)
-	is3D := pl.kind == "bar3DChart"
+	if pl.kind == "bar3DChart" {
+		renderBar3DPlot(cs, pl, serOffset, xAx, yAx, xSc, ySc, plotRect, labelPlacer, theme, clrMap, fonts, out)
+		return
+	}
 	isStacked := pl.grouping == "stacked" || pl.grouping == "percentStacked"
 	isPct := pl.grouping == "percentStacked"
 	catSc := xSc
@@ -7362,21 +8491,6 @@ func renderBarPlot(cs *chartSpace, pl *chartPlot, serOffset int, barSlot chartBa
 		valAx = xAx
 	}
 	cats := chartPlotCategories(pl)
-	var proj3D chart3DProjector
-	var depthDX, depthDY float64
-	if is3D {
-		proj3D = newChart3DProjector(cs.view3D, plotRect)
-		proj3D.drawWalls(valSc, out)
-		scaleD := 0.28 / math.Max(float64(nSer), 1.0)
-		if isStacked {
-			scaleD = 0.24
-		}
-		depthDX = proj3D.depthVec.X * scaleD
-		depthDY = proj3D.depthVec.Y * scaleD
-		if math.Abs(depthDX) < 2.0 && math.Abs(depthDY) < 2.0 {
-			depthDX, depthDY = 5.0, -4.0
-		}
-	}
 	gapRatio := pl.gapWidth / 100.0
 	if gapRatio < 0 {
 		gapRatio = 0
@@ -7553,11 +8667,7 @@ func renderBarPlot(cs *chartSpace, pl *chartPlot, serOffset int, barSlot chartBa
 			if hasFill {
 				defF = &fillCol
 			}
-			if is3D && hasFill && barRect.Width() > 1.5 && barRect.Height() > 1.5 {
-				drawChartBar3DShape(barRect, fillCol, hasSP, sp, pl.shape3D, isHBar, rawVal < 0, depthDX, depthDY, theme, clrMap, out)
-			} else {
-				chartDrawRectBox(barRect, 0, hasSP, sp, defF, nil, 0, theme, clrMap, out)
-			}
+			chartDrawRectBox(barRect, 0, hasSP, sp, defF, nil, 0, theme, clrMap, out)
 			txVal := float64(ci + 1)
 			if catSc.isDate {
 				if dv, ok := chartSeriesDateSerialAt(ser, pl, ci, catSc.date1904); ok {
@@ -7626,149 +8736,846 @@ func renderBarPlot(cs *chartSpace, pl *chartPlot, serOffset int, barSlot chartBa
 	}
 }
 
-// drawChartBar3DShape 按view3D投影偏移与shape3D(box/cylinder/cone/coneToMax/pyramid/pyramidToMax)绘制三维立体柱体
-// 入参: r 柱体正面矩形, base 柱体主填充色, hasSP 是否存在图形属性, sp 图形属性, shape3D 三维形状枚举, isHBar 是否水平条形, isNeg 是否负值方向, dx 深度水平偏移, dy 深度垂直偏移, theme 文档主题数据, clrMap 颜色映射表, out 场景元素输出切片指针
-func drawChartBar3DShape(r gfxgo.Rect, base gfxgo.Color, hasSP bool, sp dmlShapeProps, shape3D string, isHBar, isNeg bool, dx, dy float64, theme *themeData, clrMap map[string]string, out *[]SceneElement) {
-	topCol := adjustColorForGeomFillMode(base, "lightenLess")
-	sideCol := adjustColorForGeomFillMode(base, "darkenLess")
+// drawChart3DQuadProjection 绘制三维空间四个归一化顶点构成的投影四边形
+// 入参: proj 三维投影器, p0,p1,p2,p3 四个归一化三维坐标点, fillP 填充画刷, stroke 描边样式, out 场景元素输出切片指针
+func drawChart3DQuadProjection(proj chart3DProjector, p0, p1, p2, p3 [3]float64, fillP ScenePaint, stroke *SceneStroke, out *[]SceneElement) {
+	q0, _ := proj.project(p0[0], p0[1], p0[2])
+	q1, _ := proj.project(p1[0], p1[1], p1[2])
+	q2, _ := proj.project(p2[0], p2[1], p2[2])
+	q3, _ := proj.project(p3[0], p3[1], p3[2])
+	var pb gfxgo.PathBuilder
+	pb.MoveTo(q0)
+	pb.LineTo(q1)
+	pb.LineTo(q2)
+	pb.LineTo(q3)
+	pb.Close()
+	*out = append(*out, SceneElement{
+		Kind: SceneElementPath,
+		Path: &ScenePath{Path: pb.Build(), Fill: fillP, FillRule: gfxgo.FillNonZero, Stroke: stroke, Matrix: gfxgo.Identity(), Opacity: 1},
+	})
+}
+
+// drawProjectedBar3D 在chart3DProjector真实三维透视空间中绘制box/cylinder/cone/pyramid立方或锥柱体
+// 入参: proj 三维投影器, nx0,nx1,ny0,ny1,nz0,nz1 归一化三维包围盒区间, baseCol 主填充色, hasFill 是否绘制面填充, hasSP 是否存在形状属性, sp 形状属性, shape3D 柱体形状类型, isHBar 是否水平条形, isNeg 是否负值方向, theme 文档主题数据, clrMap 颜色映射表, out 场景元素输出切片指针
+func drawProjectedBar3D(proj chart3DProjector, nx0, nx1, ny0, ny1, nz0, nz1 float64, baseCol gfxgo.Color, hasFill, hasSP bool, sp dmlShapeProps, shape3D string, isHBar, isNeg bool, theme *themeData, clrMap map[string]string, out *[]SceneElement) {
+	topCol := adjustColorForGeomFillMode(baseCol, "lightenLess")
+	sideCol := adjustColorForGeomFillMode(baseCol, "darkenLess")
+	botCol := adjustColorForGeomFillMode(baseCol, "darken")
+	var edgeStroke *SceneStroke
+	if hasSP && sp.Stroke.HasLine {
+		edgeStroke = chartResolveStroke(true, sp, sideCol, 0.5, theme, clrMap)
+	} else if hasFill {
+		edgeStroke = &SceneStroke{Paint: SolidScenePaint(adjustColorForGeomFillMode(sideCol, "darkenLess")), Width: 0.35, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8}
+	}
+	if !hasFill && edgeStroke == nil {
+		return
+	}
+	facePaint := func(fp ScenePaint) ScenePaint {
+		if !hasFill {
+			return ScenePaint{}
+		}
+		return fp
+	}
+	quadFrontFacing := func(a, b, c, d gfxgo.Point) bool {
+		area := (b.X-a.X)*(c.Y-a.Y) - (b.Y-a.Y)*(c.X-a.X) + (c.X-a.X)*(d.Y-a.Y) - (c.Y-a.Y)*(d.X-a.X)
+		return area < -1e-5
+	}
+	p000, _ := proj.project(nx0, ny0, nz0)
+	p100, _ := proj.project(nx1, ny0, nz0)
+	p110, _ := proj.project(nx1, ny1, nz0)
+	p010, _ := proj.project(nx0, ny1, nz0)
+	p001, _ := proj.project(nx0, ny0, nz1)
+	p101, _ := proj.project(nx1, ny0, nz1)
+	p111, _ := proj.project(nx1, ny1, nz1)
+	p011, _ := proj.project(nx0, ny1, nz1)
+	topVis := quadFrontFacing(p010, p110, p111, p011)
+	botVis := quadFrontFacing(p001, p101, p100, p000)
+	rightVis := quadFrontFacing(p100, p101, p111, p110)
+	leftVis := quadFrontFacing(p001, p000, p010, p011)
+	frontVis := quadFrontFacing(p000, p100, p110, p010)
+	backVis := quadFrontFacing(p101, p001, p011, p111)
 	sh := strings.TrimSpace(shape3D)
 	if sh == "" || sh == "box" {
-		defF := base
-		chartDrawRectBox(r, 0, hasSP, sp, &defF, nil, 0, theme, clrMap, out)
-		if math.Abs(dx) < 1.0 && math.Abs(dy) < 1.0 {
-			return
+		frontBounds := gfxgo.Rect{
+			Min: gfxgo.Pt(math.Min(math.Min(p000.X, p100.X), math.Min(p110.X, p010.X)), math.Min(math.Min(p000.Y, p100.Y), math.Min(p110.Y, p010.Y))),
+			Max: gfxgo.Pt(math.Max(math.Max(p000.X, p100.X), math.Max(p110.X, p010.X)), math.Max(math.Max(p000.Y, p100.Y), math.Max(p110.Y, p010.Y))),
 		}
-		var topPB gfxgo.PathBuilder
-		topPB.MoveTo(gfxgo.Pt(r.Min.X, r.Min.Y))
-		topPB.LineTo(gfxgo.Pt(r.Min.X+dx, r.Min.Y+dy))
-		topPB.LineTo(gfxgo.Pt(r.Max.X+dx, r.Min.Y+dy))
-		topPB.LineTo(gfxgo.Pt(r.Max.X, r.Min.Y))
-		topPB.Close()
-		*out = append(*out, SceneElement{
-			Kind: SceneElementPath,
-			Path: &ScenePath{Path: topPB.Build(), Fill: SolidScenePaint(topCol), FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1},
-		})
-		var sidePB gfxgo.PathBuilder
-		if dx >= 0 {
-			sidePB.MoveTo(gfxgo.Pt(r.Max.X, r.Min.Y))
-			sidePB.LineTo(gfxgo.Pt(r.Max.X+dx, r.Min.Y+dy))
-			sidePB.LineTo(gfxgo.Pt(r.Max.X+dx, r.Max.Y+dy))
-			sidePB.LineTo(gfxgo.Pt(r.Max.X, r.Max.Y))
-		} else {
-			sidePB.MoveTo(gfxgo.Pt(r.Min.X, r.Min.Y))
-			sidePB.LineTo(gfxgo.Pt(r.Min.X+dx, r.Min.Y+dy))
-			sidePB.LineTo(gfxgo.Pt(r.Min.X+dx, r.Max.Y+dy))
-			sidePB.LineTo(gfxgo.Pt(r.Min.X, r.Max.Y))
+		frontFill := SolidScenePaint(baseCol)
+		if hasFill && hasSP && (sp.Fill.Kind == dmlFillLinearGrad || sp.Fill.Kind == dmlFillPathGrad || sp.Fill.Kind == dmlFillPattern) {
+			frontFill = dmlFillToScenePaint(sp.Fill, frontBounds, theme, clrMap, nil)
 		}
-		sidePB.Close()
-		*out = append(*out, SceneElement{
-			Kind: SceneElementPath,
-			Path: &ScenePath{Path: sidePB.Build(), Fill: SolidScenePaint(sideCol), FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1},
-		})
+		emitFace := func(a, b, c, d gfxgo.Point, fp ScenePaint) {
+			var pb gfxgo.PathBuilder
+			pb.MoveTo(a)
+			pb.LineTo(b)
+			pb.LineTo(c)
+			pb.LineTo(d)
+			pb.Close()
+			*out = append(*out, SceneElement{
+				Kind: SceneElementPath,
+				Path: &ScenePath{Path: pb.Build(), Fill: fp, FillRule: gfxgo.FillNonZero, Stroke: edgeStroke, Matrix: gfxgo.Identity(), Opacity: 1},
+			})
+		}
+		if backVis {
+			emitFace(p101, p001, p011, p111, facePaint(frontFill))
+		}
+		if leftVis {
+			emitFace(p001, p000, p010, p011, facePaint(SolidScenePaint(sideCol)))
+		}
+		if rightVis {
+			emitFace(p100, p101, p111, p110, facePaint(SolidScenePaint(sideCol)))
+		}
+		if botVis {
+			emitFace(p001, p101, p100, p000, facePaint(SolidScenePaint(botCol)))
+		}
+		if topVis {
+			emitFace(p010, p110, p111, p011, facePaint(SolidScenePaint(topCol)))
+		}
+		if frontVis {
+			emitFace(p000, p100, p110, p010, facePaint(frontFill))
+		}
 		return
 	}
 	if sh == "cylinder" {
-		var bodyPB gfxgo.PathBuilder
+		const segs = 14
+		baseRing := make([]gfxgo.Point, segs)
+		topRing := make([]gfxgo.Point, segs)
+		baseDepth := make([]float64, segs)
+		topDepth := make([]float64, segs)
 		if isHBar {
-			ry := r.Height() * 0.5
-			rx := math.Min(math.Abs(dx)*0.6+2.0, r.Width()*0.25)
-			bodyPB.AddRect(r)
-			grad := LinearScenePaint(gfxgo.Pt(r.Min.X, r.Min.Y), gfxgo.Pt(r.Min.X, r.Max.Y), []SceneGradientStop{{Offset: 0, Color: topCol}, {Offset: 0.45, Color: base}, {Offset: 1, Color: sideCol}})
-			*out = append(*out, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: bodyPB.Build(), Fill: grad, FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1}})
-			var capPB gfxgo.PathBuilder
-			capX := r.Max.X
+			cy := (ny0 + ny1) * 0.5
+			cz := (nz0 + nz1) * 0.5
+			ry := (ny1 - ny0) * 0.5
+			rz := (nz1 - nz0) * 0.5
+			bx0, bx1 := nx0, nx1
 			if isNeg {
-				capX = r.Min.X
+				bx0, bx1 = nx1, nx0
 			}
-			addEllipseArcRad(&capPB, capX, r.Center().Y, rx, ry, 0, 2*math.Pi, true)
-			capPB.Close()
-			*out = append(*out, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: capPB.Build(), Fill: SolidScenePaint(topCol), FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1}})
+			for k := 0; k < segs; k++ {
+				ang := 2 * math.Pi * float64(k) / float64(segs)
+				y := cy + ry*math.Cos(ang)
+				z := cz + rz*math.Sin(ang)
+				baseRing[k], baseDepth[k] = proj.project(bx0, y, z)
+				topRing[k], topDepth[k] = proj.project(bx1, y, z)
+			}
 		} else {
-			rx := r.Width() * 0.5
-			ry := math.Min(math.Abs(dy)*0.6+2.0, r.Height()*0.25)
-			bodyPB.AddRect(r)
-			grad := LinearScenePaint(gfxgo.Pt(r.Min.X, r.Min.Y), gfxgo.Pt(r.Max.X, r.Min.Y), []SceneGradientStop{{Offset: 0, Color: sideCol}, {Offset: 0.35, Color: topCol}, {Offset: 0.65, Color: base}, {Offset: 1, Color: sideCol}})
-			*out = append(*out, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: bodyPB.Build(), Fill: grad, FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1}})
-			var capPB gfxgo.PathBuilder
-			capY := r.Min.Y
+			cx := (nx0 + nx1) * 0.5
+			cz := (nz0 + nz1) * 0.5
+			rx := (nx1 - nx0) * 0.5
+			rz := (nz1 - nz0) * 0.5
+			by0, by1 := ny0, ny1
 			if isNeg {
-				capY = r.Max.Y
+				by0, by1 = ny1, ny0
 			}
-			addEllipseArcRad(&capPB, r.Center().X, capY, rx, ry, 0, 2*math.Pi, true)
+			for k := 0; k < segs; k++ {
+				ang := 2 * math.Pi * float64(k) / float64(segs)
+				x := cx + rx*math.Cos(ang)
+				z := cz + rz*math.Sin(ang)
+				baseRing[k], baseDepth[k] = proj.project(x, by0, z)
+				topRing[k], topDepth[k] = proj.project(x, by1, z)
+			}
+		}
+		type cylStrip struct {
+			k     int
+			depth float64
+		}
+		strips := make([]cylStrip, segs)
+		for k := 0; k < segs; k++ {
+			nk := (k + 1) % segs
+			strips[k] = cylStrip{k: k, depth: (baseDepth[k] + baseDepth[nk] + topDepth[k] + topDepth[nk]) * 0.25}
+		}
+		sort.SliceStable(strips, func(i, j int) bool { return strips[i].depth > strips[j].depth })
+		for _, stp := range strips {
+			k := stp.k
+			nk := (k + 1) % segs
+			var pb gfxgo.PathBuilder
+			pb.MoveTo(baseRing[k])
+			pb.LineTo(baseRing[nk])
+			pb.LineTo(topRing[nk])
+			pb.LineTo(topRing[k])
+			pb.Close()
+			col := baseCol
+			if k < segs/3 {
+				col = topCol
+			} else if k > segs*2/3 {
+				col = sideCol
+			}
+			var stripStroke *SceneStroke
+			if !hasFill {
+				stripStroke = edgeStroke
+			}
+			*out = append(*out, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: pb.Build(), Fill: facePaint(SolidScenePaint(col)), FillRule: gfxgo.FillNonZero, Stroke: stripStroke, Matrix: gfxgo.Identity(), Opacity: 1}})
+		}
+		var topCapVis, baseCapVis bool
+		if isHBar {
+			if isNeg {
+				topCapVis = leftVis
+				baseCapVis = rightVis
+			} else {
+				topCapVis = rightVis
+				baseCapVis = leftVis
+			}
+		} else {
+			if isNeg {
+				topCapVis = botVis
+				baseCapVis = topVis
+			} else {
+				topCapVis = topVis
+				baseCapVis = botVis
+			}
+		}
+		emitRing := func(ring []gfxgo.Point, col gfxgo.Color) {
+			var capPB gfxgo.PathBuilder
+			capPB.MoveTo(ring[0])
+			for k := 1; k < segs; k++ {
+				capPB.LineTo(ring[k])
+			}
 			capPB.Close()
-			*out = append(*out, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: capPB.Build(), Fill: SolidScenePaint(topCol), FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1}})
+			*out = append(*out, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: capPB.Build(), Fill: facePaint(SolidScenePaint(col)), FillRule: gfxgo.FillNonZero, Stroke: edgeStroke, Matrix: gfxgo.Identity(), Opacity: 1}})
+		}
+		if baseCapVis {
+			emitRing(baseRing, botCol)
+		}
+		if topCapVis {
+			emitRing(topRing, topCol)
 		}
 		return
 	}
 	isTrunc := sh == "coneToMax" || sh == "pyramidToMax"
-	isCone := sh == "cone" || sh == "coneToMax"
 	truncRatio := 0.0
 	if isTrunc {
 		truncRatio = 0.32
 	}
-	var frontPB gfxgo.PathBuilder
-	var sidePB gfxgo.PathBuilder
 	if isHBar {
-		tipX, baseX := r.Max.X, r.Min.X
+		bx0, bx1 := nx0, nx1
 		if isNeg {
-			tipX, baseX = r.Min.X, r.Max.X
+			bx0, bx1 = nx1, nx0
 		}
-		halfH := r.Height() * 0.5 * truncRatio
-		cy := r.Center().Y
-		frontPB.MoveTo(gfxgo.Pt(baseX, r.Min.Y))
-		frontPB.LineTo(gfxgo.Pt(tipX, cy-halfH))
-		frontPB.LineTo(gfxgo.Pt(tipX, cy+halfH))
-		frontPB.LineTo(gfxgo.Pt(baseX, r.Max.Y))
-		frontPB.Close()
-		sidePB.MoveTo(gfxgo.Pt(baseX, r.Min.Y))
-		sidePB.LineTo(gfxgo.Pt(baseX+dx, r.Min.Y+dy))
-		sidePB.LineTo(gfxgo.Pt(tipX+dx*0.5, cy-halfH+dy*0.5))
-		sidePB.LineTo(gfxgo.Pt(tipX, cy-halfH))
-		sidePB.Close()
-	} else {
-		tipY, baseY := r.Min.Y, r.Max.Y
-		if isNeg {
-			tipY, baseY = r.Max.Y, r.Min.Y
+		cy, cz := (ny0+ny1)*0.5, (nz0+nz1)*0.5
+		hy, hz := (ny1-ny0)*0.5*truncRatio, (nz1-nz0)*0.5*truncRatio
+		b0 := [3]float64{bx0, ny0, nz0}
+		b1 := [3]float64{bx0, ny1, nz0}
+		b2 := [3]float64{bx0, ny1, nz1}
+		b3 := [3]float64{bx0, ny0, nz1}
+		t0 := [3]float64{bx1, cy - hy, cz - hz}
+		t1 := [3]float64{bx1, cy + hy, cz - hz}
+		t2 := [3]float64{bx1, cy + hy, cz + hz}
+		t3 := [3]float64{bx1, cy - hy, cz + hz}
+		drawChart3DQuadProjection(proj, b3, b0, t0, t3, facePaint(SolidScenePaint(sideCol)), edgeStroke, out)
+		drawChart3DQuadProjection(proj, b1, b2, t2, t1, facePaint(SolidScenePaint(topCol)), edgeStroke, out)
+		drawChart3DQuadProjection(proj, b0, b1, t1, t0, facePaint(SolidScenePaint(baseCol)), edgeStroke, out)
+		if isTrunc && ((!isNeg && rightVis) || (isNeg && leftVis)) {
+			drawChart3DQuadProjection(proj, t0, t1, t2, t3, facePaint(SolidScenePaint(sideCol)), edgeStroke, out)
 		}
-		halfW := r.Width() * 0.5 * truncRatio
-		cx := r.Center().X
-		frontPB.MoveTo(gfxgo.Pt(r.Min.X, baseY))
-		frontPB.LineTo(gfxgo.Pt(cx-halfW, tipY))
-		frontPB.LineTo(gfxgo.Pt(cx+halfW, tipY))
-		frontPB.LineTo(gfxgo.Pt(r.Max.X, baseY))
-		frontPB.Close()
-		sidePB.MoveTo(gfxgo.Pt(r.Max.X, baseY))
-		sidePB.LineTo(gfxgo.Pt(r.Max.X+dx, baseY+dy))
-		sidePB.LineTo(gfxgo.Pt(cx+halfW+dx*0.5, tipY+dy*0.5))
-		sidePB.LineTo(gfxgo.Pt(cx+halfW, tipY))
-		sidePB.Close()
+		return
 	}
-	fillP := SolidScenePaint(base)
-	if isCone {
-		fillP = LinearScenePaint(gfxgo.Pt(r.Min.X, r.Min.Y), gfxgo.Pt(r.Max.X, r.Min.Y), []SceneGradientStop{{Offset: 0, Color: sideCol}, {Offset: 0.4, Color: topCol}, {Offset: 1, Color: sideCol}})
+	by0, by1 := ny0, ny1
+	if isNeg {
+		by0, by1 = ny1, ny0
 	}
-	*out = append(*out, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: frontPB.Build(), Fill: fillP, FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1}})
-	if !isCone {
-		*out = append(*out, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: sidePB.Build(), Fill: SolidScenePaint(sideCol), FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1}})
+	cx, cz := (nx0+nx1)*0.5, (nz0+nz1)*0.5
+	hx, hz := (nx1-nx0)*0.5*truncRatio, (nz1-nz0)*0.5*truncRatio
+	b0 := [3]float64{nx0, by0, nz0}
+	b1 := [3]float64{nx1, by0, nz0}
+	b2 := [3]float64{nx1, by0, nz1}
+	b3 := [3]float64{nx0, by0, nz1}
+	t0 := [3]float64{cx - hx, by1, cz - hz}
+	t1 := [3]float64{cx + hx, by1, cz - hz}
+	t2 := [3]float64{cx + hx, by1, cz + hz}
+	t3 := [3]float64{cx - hx, by1, cz + hz}
+	if rightVis {
+		drawChart3DQuadProjection(proj, b1, b2, t2, t1, facePaint(SolidScenePaint(sideCol)), edgeStroke, out)
+	} else if leftVis {
+		drawChart3DQuadProjection(proj, b3, b0, t0, t3, facePaint(SolidScenePaint(sideCol)), edgeStroke, out)
+	}
+	drawChart3DQuadProjection(proj, b0, b1, t1, t0, facePaint(SolidScenePaint(baseCol)), edgeStroke, out)
+	if isTrunc && ((!isNeg && topVis) || (isNeg && botVis)) {
+		drawChart3DQuadProjection(proj, t0, t1, t2, t3, facePaint(SolidScenePaint(topCol)), edgeStroke, out)
 	}
 }
 
-// renderLine3DPlot 使用view3D三维透视投影将line3DChart多系列沿Z深度轴分层绘制为立体折线彩带并支持堆叠与百分比堆叠
-// 入参: cs 图表空间模型指针, pl 子图表结构指针, serOffset 全局系列配色起始偏移, ySc Y轴刻度结构, plotRect 绘图区矩形, theme 文档主题数据, clrMap 颜色映射表, out 场景元素输出切片指针
-func renderLine3DPlot(cs *chartSpace, pl *chartPlot, serOffset int, ySc chartAxisScale, plotRect gfxgo.Rect, theme *themeData, clrMap map[string]string, out *[]SceneElement) {
+// findChartSeriesAxis 查找图表空间中绑定的深度系列轴(serAx)
+// 入参: cs 图表空间模型指针, pl 当前子图指针
+// 返回: *chartAxis 找到的serAx指针，未找到返回nil
+func findChartSeriesAxis(cs *chartSpace, pl *chartPlot) *chartAxis {
+	if cs == nil {
+		return nil
+	}
+	if pl != nil {
+		for _, id := range pl.axIDs {
+			if ax := cs.axes[id]; ax != nil && ax.kind == "serAx" {
+				return ax
+			}
+		}
+	}
+	for _, id := range cs.axisOrder {
+		if ax := cs.axes[id]; ax != nil && ax.kind == "serAx" {
+			return ax
+		}
+	}
+	return nil
+}
+
+// drawChart3DAxisLabels 沿三维透视墙体边缘绘制数值轴、分类轴及深度系列轴(serAx)的刻度线、刻度标签与轴标题
+// 入参: cs 图表空间模型指针, proj 三维投影器, pl 子图结构指针, xAx X轴配置指针, yAx Y轴配置指针, xSc X轴刻度, ySc Y轴刻度, isHBar 是否水平条形图, hasDepthSeries 是否按Z深度分排系列, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
+func drawChart3DAxisLabels(cs *chartSpace, proj chart3DProjector, pl *chartPlot, xAx, yAx *chartAxis, xSc, ySc chartAxisScale, isHBar, hasDepthSeries bool, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
+	if xAx == nil && yAx == nil {
+		return
+	}
+	valAx := yAx
+	valSc := ySc
+	catAx := xAx
+	catSc := xSc
+	if isHBar {
+		valAx = xAx
+		valSc = xSc
+		catAx = yAx
+		catSc = ySc
+	}
+	cats := chartPlotCategories(pl)
+	nCat := len(cats)
+	defCol := rgb8Color(0x59, 0x59, 0x59)
+	sideX, frontX, _, backZ, frontZ, _ := proj.wallSides()
+	fl00, _ := proj.project(sideX, 0, frontZ)
+	fl10, _ := proj.project(frontX, 0, frontZ)
+	fl01, _ := proj.project(sideX, 0, backZ)
+	vertRight := fl00.X > fl10.X+1e-6 || (math.Abs(fl00.X-fl10.X) <= 1e-6 && fl00.X > fl01.X)
+	vertHAl := "r"
+	vertOffX := -5.0
+	vertTitleOffX := -24.0
+	vertTitleRot := -90.0
+	if vertRight {
+		vertHAl = "l"
+		vertOffX = 5.0
+		vertTitleOffX = 24.0
+		vertTitleRot = 90.0
+	}
+	if valAx != nil && !valAx.deleted && valAx.tickLblPos != "none" {
+		fams, sz, bold, italic, col, rot := chartResolveTextStyle(cs.txPr, valAx.txPr, chartDefaultAxisPt, false, defCol, theme, clrMap)
+		dispDiv, dispLbl := chartAxisDispUnitDivisorAndLabel(valAx)
+		for _, tv := range valSc.ticks {
+			if !isFiniteFloat(tv) {
+				continue
+			}
+			t := mapChartAxisNorm(tv, valSc)
+			if !isFiniteFloat(t) || t < -1e-6 || t > 1+1e-6 {
+				continue
+			}
+			lbl := formatChartNumberWithDate1904(tv/dispDiv, valAx.numFmt, cs.date1904)
+			if isHBar {
+				p, _ := proj.project(t, 0, frontZ)
+				chartDrawTextAligned(lbl, p.X, p.Y+5.0, "ctr", "top", rot, fams, sz, bold, italic, col, fonts, out)
+			} else {
+				p, _ := proj.project(sideX, t, frontZ)
+				chartDrawTextAligned(lbl, p.X+vertOffX, p.Y, vertHAl, "mid", rot, fams, sz, bold, italic, col, fonts, out)
+			}
+		}
+		if dispLbl != "" && !isHBar {
+			pTop, _ := proj.project(sideX, 1, frontZ)
+			chartDrawTextAligned(dispLbl, pTop.X+vertOffX, pTop.Y-4.0, vertHAl, "bot", 0, fams, sz*0.9, bold, italic, col, fonts, out)
+		}
+		if valAx.title != nil && strings.TrimSpace(valAx.title.text) != "" {
+			tf, tsz, tb, ti, tc, _ := chartResolveTextStyle(cs.txPr, valAx.title.txPr, chartDefaultAxisPt+0.8, true, rgb8Color(0x40, 0x40, 0x40), theme, clrMap)
+			if isHBar {
+				pMid, _ := proj.project(0.5, 0, frontZ)
+				chartDrawTextAligned(valAx.title.text, pMid.X, pMid.Y+sz*1.8+8.0, "ctr", "top", 0, tf, tsz, tb, ti, tc, fonts, out)
+			} else {
+				pMid, _ := proj.project(sideX, 0.5, frontZ)
+				chartDrawTextAligned(valAx.title.text, pMid.X+vertTitleOffX, pMid.Y, "ctr", "mid", vertTitleRot, tf, tsz, tb, ti, tc, fonts, out)
+			}
+		}
+	}
+	if catAx != nil && !catAx.deleted && catAx.tickLblPos != "none" {
+		fams, sz, bold, italic, col, rot := chartResolveTextStyle(cs.txPr, catAx.txPr, chartDefaultAxisPt, false, defCol, theme, clrMap)
+		if catSc.isDate {
+			fmtCode := catAx.numFmt
+			if catSc.dateFmt != "" {
+				fmtCode = catSc.dateFmt
+			}
+			for _, tv := range catSc.ticks {
+				if !isFiniteFloat(tv) {
+					continue
+				}
+				t := mapChartAxisNorm(tv, catSc)
+				if !isFiniteFloat(t) || t < -1e-6 || t > 1+1e-6 {
+					continue
+				}
+				lbl := formatChartNumberWithDate1904(tv, fmtCode, catSc.date1904)
+				if isHBar {
+					p, _ := proj.project(sideX, t, frontZ)
+					chartDrawTextAligned(lbl, p.X+vertOffX, p.Y, vertHAl, "mid", rot, fams, sz, bold, italic, col, fonts, out)
+				} else {
+					p, _ := proj.project(t, 0, frontZ)
+					chartDrawTextAligned(lbl, p.X, p.Y+5.0, "ctr", "top", rot, fams, sz, bold, italic, col, fonts, out)
+				}
+			}
+		} else if nCat > 0 {
+			step := 1
+			if catAx.tickLblSkip > 1 {
+				step = catAx.tickLblSkip
+			}
+			for ci := 0; ci < nCat; ci += step {
+				t := (float64(ci) + 0.5) / float64(nCat)
+				if pl.kind == "area3DChart" && nCat > 1 {
+					t = float64(ci) / float64(nCat-1)
+				}
+				if catSc.reversed {
+					t = 1.0 - t
+				}
+				lbl := cats[ci]
+				if isHBar {
+					p, _ := proj.project(sideX, t, frontZ)
+					chartDrawTextAligned(lbl, p.X+vertOffX, p.Y, vertHAl, "mid", rot, fams, sz, bold, italic, col, fonts, out)
+				} else {
+					p, _ := proj.project(t, 0, frontZ)
+					chartDrawTextAligned(lbl, p.X, p.Y+5.0, "ctr", "top", rot, fams, sz, bold, italic, col, fonts, out)
+				}
+			}
+		}
+		if catAx.title != nil && strings.TrimSpace(catAx.title.text) != "" {
+			tf, tsz, tb, ti, tc, _ := chartResolveTextStyle(cs.txPr, catAx.title.txPr, chartDefaultAxisPt+0.8, true, rgb8Color(0x40, 0x40, 0x40), theme, clrMap)
+			if isHBar {
+				pMid, _ := proj.project(sideX, 0.5, frontZ)
+				chartDrawTextAligned(catAx.title.text, pMid.X+vertTitleOffX, pMid.Y, "ctr", "mid", vertTitleRot, tf, tsz, tb, ti, tc, fonts, out)
+			} else {
+				pMid, _ := proj.project(0.5, 0, frontZ)
+				chartDrawTextAligned(catAx.title.text, pMid.X, pMid.Y+sz*1.8+8.0, "ctr", "top", 0, tf, tsz, tb, ti, tc, fonts, out)
+			}
+		}
+	}
+	serAx := findChartSeriesAxis(cs, pl)
+	if hasDepthSeries && len(pl.series) > 0 && (serAx == nil || (!serAx.deleted && serAx.tickLblPos != "none")) {
+		var sTx chartTextStyle
+		step := 1
+		if serAx != nil {
+			sTx = serAx.txPr
+			if serAx.tickLblSkip > 1 {
+				step = serAx.tickLblSkip
+			}
+		}
+		fams, sz, bold, italic, col, rot := chartResolveTextStyle(cs.txPr, sTx, chartDefaultAxisPt*0.92, false, defCol, theme, clrMap)
+		nSer := len(pl.series)
+		edgeX := frontX
+		hAl := "l"
+		offX := 5.0
+		if fl10.X < fl00.X-1e-6 || (math.Abs(fl10.X-fl00.X) <= 1e-6 && proj.sinY < 0) {
+			hAl = "r"
+			offX = -5.0
+		}
+		for si := 0; si < nSer; si += step {
+			lbl := pl.series[si].name
+			if lbl == "" {
+				lbl = fmt.Sprintf("S%d", si+1)
+			}
+			nz := (float64(si) + 0.5) / float64(nSer)
+			if serAx != nil && serAx.orientation == "maxMin" {
+				nz = 1.0 - nz
+			}
+			p, _ := proj.project(edgeX, 0, nz)
+			chartDrawTextAligned(lbl, p.X+offX, p.Y+2.0, hAl, "mid", rot, fams, sz, bold, italic, col, fonts, out)
+		}
+		if serAx != nil && serAx.title != nil && strings.TrimSpace(serAx.title.text) != "" {
+			tf, tsz, tb, ti, tc, _ := chartResolveTextStyle(cs.txPr, serAx.title.txPr, chartDefaultAxisPt+0.5, true, rgb8Color(0x40, 0x40, 0x40), theme, clrMap)
+			pMid, _ := proj.project(edgeX, 0, 0.5)
+			chartDrawTextAligned(serAx.title.text, pMid.X+offX*3.0, pMid.Y+sz*1.6, hAl, "top", 0, tf, tsz, tb, ti, tc, fonts, out)
+		}
+	}
+}
+
+// drawChart3DErrBars 在三维投影空间沿指定Z深度平面绘制系列的误差线与端帽
+// 入参: proj 三维投影器, ser 数据系列指针, eb 误差线配置, nxVals 归一化X数组, validMask 有效掩码, baseVals 基准数值数组, errDivisors 百分比堆叠除数, valSc 数值轴刻度, nz 深度平面坐标, isHBar 是否水平条形图, theme 文档主题数据, clrMap 颜色映射表, out 场景元素输出切片指针
+func drawChart3DErrBars(proj chart3DProjector, ser *chartSeries, eb chartErrBars, nxVals []float64, validMask []bool, baseVals []float64, errDivisors []float64, valSc chartAxisScale, nz float64, isHBar bool, theme *themeData, clrMap map[string]string, out *[]SceneElement) {
+	st := chartResolveStroke(eb.hasSP, eb.spPr, rgb8Color(0x40, 0x40, 0x40), 0.85, theme, clrMap)
+	if st == nil {
+		return
+	}
+	plus, minus := computeChartErrValues(ser, eb)
+	const capLen = 3.0
+	var pb gfxgo.PathBuilder
+	for i := 0; i < len(nxVals) && i < len(baseVals); i++ {
+		if i < len(validMask) && !validMask[i] {
+			continue
+		}
+		bv := baseVals[i]
+		pDelta, mDelta := 0.0, 0.0
+		if i < len(plus) {
+			pDelta = plus[i]
+		}
+		if i < len(minus) {
+			mDelta = minus[i]
+		}
+		if len(errDivisors) > i && errDivisors[i] > 1e-12 {
+			pDelta /= errDivisors[i]
+			mDelta /= errDivisors[i]
+		}
+		vLo := bv
+		vHi := bv
+		if eb.barType != "plus" {
+			vLo = bv - mDelta
+		}
+		if eb.barType != "minus" {
+			vHi = bv + pDelta
+		}
+		tLo := clamp01(mapChartAxisNorm(vLo, valSc))
+		tHi := clamp01(mapChartAxisNorm(vHi, valSc))
+		var pt0, pt1 gfxgo.Point
+		if isHBar {
+			pt0, _ = proj.project(tLo, nxVals[i], nz)
+			pt1, _ = proj.project(tHi, nxVals[i], nz)
+		} else {
+			pt0, _ = proj.project(nxVals[i], tLo, nz)
+			pt1, _ = proj.project(nxVals[i], tHi, nz)
+		}
+		pb.MoveTo(pt0)
+		pb.LineTo(pt1)
+		if !eb.noEndCap {
+			dx, dy := pt1.X-pt0.X, pt1.Y-pt0.Y
+			dist := math.Hypot(dx, dy)
+			if dist > 1e-4 {
+				px, py := -dy/dist*capLen, dx/dist*capLen
+				if eb.barType != "plus" {
+					pb.MoveTo(gfxgo.Pt(pt0.X-px, pt0.Y-py))
+					pb.LineTo(gfxgo.Pt(pt0.X+px, pt0.Y+py))
+				}
+				if eb.barType != "minus" {
+					pb.MoveTo(gfxgo.Pt(pt1.X-px, pt1.Y-py))
+					pb.LineTo(gfxgo.Pt(pt1.X+px, pt1.Y+py))
+				}
+			}
+		}
+	}
+	if gp := pb.Build(); !gp.Empty() {
+		*out = append(*out, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: gp, Stroke: st, Matrix: gfxgo.Identity(), Opacity: 1}})
+	}
+}
+
+// drawChartTrendline3D 在三维投影空间沿指定Z深度平面拟合绘制趋势线曲线与自定义标签
+// 入参: cs 图表空间模型指针, proj 三维投影器, tr 趋势线配置, pts 样本点切片, nCat 分类总数, catSc 分类轴刻度, valSc 数值轴刻度, nz 深度平面坐标, isCatX 自变量轴是否为离散分类轴, isHBar 是否水平条形图, isArea 是否按面积图边界对齐, plotRect 绘图区矩形, baseCol 默认线条颜色, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
+func drawChartTrendline3D(cs *chartSpace, proj chart3DProjector, tr chartTrendline, pts []chartPoint2D, nCat int, catSc, valSc chartAxisScale, nz float64, isCatX, isHBar, isArea bool, plotRect gfxgo.Rect, baseCol gfxgo.Color, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
+	mapPt := func(xv, yv float64) gfxgo.Point {
+		var tx float64
+		if isCatX {
+			if isArea {
+				if nCat <= 1 {
+					tx = 0.5
+				} else {
+					tx = (xv - 1.0) / float64(nCat-1)
+				}
+			} else {
+				tx = (xv - 0.5) / float64(nCat)
+			}
+			if catSc.reversed {
+				tx = 1.0 - tx
+			}
+			tx = clamp01(tx)
+		} else {
+			tx = clamp01(mapChartAxisNorm(xv, catSc))
+		}
+		ty := clamp01(mapChartAxisNorm(yv, valSc))
+		if isHBar {
+			p, _ := proj.project(ty, tx, nz)
+			return p
+		}
+		p, _ := proj.project(tx, ty, nz)
+		return p
+	}
+	drawChartTrendlineMapped(cs, tr, pts, mapPt, plotRect, baseCol, theme, clrMap, fonts, out)
+}
+
+// renderBar3DPlot 接入chart3DProjector以真实三维透视投影与画家算法排序渲染3D柱形/条形图并支持standard沿Z轴分排模式
+// 入参: cs 图表空间模型指针, pl 子图表结构指针, serOffset 全局系列配色起始偏移, xAx X轴配置指针, yAx Y轴配置指针, xSc X轴刻度结构, ySc Y轴刻度结构, plotRect 绘图区矩形, labelPlacer 数据标签避让器, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
+func renderBar3DPlot(cs *chartSpace, pl *chartPlot, serOffset int, xAx, yAx *chartAxis, xSc, ySc chartAxisScale, plotRect gfxgo.Rect, labelPlacer *chartLabelPlacer, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
+	renderBar3DPlotEx(cs, pl, serOffset, xAx, yAx, xSc, ySc, plotRect, labelPlacer, true, true, theme, clrMap, fonts, out)
+}
+
+// renderBar3DPlotEx 按需控制墙体与轴标签绘制开关以真实三维透视投影渲染3D柱形/条形图
+// 入参: cs 图表空间模型指针, pl 子图表结构指针, serOffset 全局系列配色起始偏移, xAx X轴配置指针, yAx Y轴配置指针, xSc X轴刻度结构, ySc Y轴刻度结构, plotRect 绘图区矩形, labelPlacer 数据标签避让器, drawWalls 是否绘制墙体, drawAxisLabels 是否绘制三维轴标签, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
+func renderBar3DPlotEx(cs *chartSpace, pl *chartPlot, serOffset int, xAx, yAx *chartAxis, xSc, ySc chartAxisScale, plotRect gfxgo.Rect, labelPlacer *chartLabelPlacer, drawWalls, drawAxisLabels bool, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
+	nSer := len(pl.series)
+	nCat := chartPlotCategoryCount(pl)
+	if nSer == 0 || nCat == 0 {
+		return
+	}
+	isHBar := isChartHorizontalBar(pl)
+	isStandard := pl.grouping == "standard"
+	isStacked := pl.grouping == "stacked" || pl.grouping == "percentStacked"
+	isPct := pl.grouping == "percentStacked"
+	catSc := xSc
+	valSc := ySc
+	valAx := yAx
+	if isHBar {
+		catSc = ySc
+		valSc = xSc
+		valAx = xAx
+	}
+	cats := chartPlotCategories(pl)
+	proj := newChart3DProjector(cs.view3D, plotRect)
+	if drawWalls {
+		proj.drawWallsForAxis(cs, valSc, isHBar, theme, clrMap, out)
+	}
+	serAx := findChartSeriesAxis(cs, pl)
+	serReversed := serAx != nil && serAx.orientation == "maxMin"
+	gapRatio := pl.gapWidth / 100.0
+	if gapRatio < 0 {
+		gapRatio = 0
+	}
+	catTotals := make([]float64, nCat)
+	if isPct {
+		for ci := 0; ci < nCat; ci++ {
+			sum := 0.0
+			for si := range pl.series {
+				if ci < len(pl.series[si].vals) && (ci >= len(pl.series[si].valValid) || pl.series[si].valValid[ci]) {
+					sum += math.Abs(pl.series[si].vals[ci])
+				}
+			}
+			catTotals[ci] = sum
+		}
+	}
+	type bar3DCell struct {
+		si, ci                       int
+		nx0, nx1, ny0, ny1, nz0, nz1 float64
+		depth                        float64
+		rawVal, v1                   float64
+		fillCol                      gfxgo.Color
+		hasFill                      bool
+		hasSP                        bool
+		sp                           dmlShapeProps
+		rlbl                         chartResolvedDataLabel
+	}
+	posBase := make([]float64, nCat)
+	negBase := make([]float64, nCat)
+	cells := make([]bar3DCell, 0, nSer*nCat)
+	trendPtsBySer := make([][]chartPoint2D, nSer)
+	errNXBySer := make([][]float64, nSer)
+	errValidBySer := make([][]bool, nSer)
+	errBaseBySer := make([][]float64, nSer)
+	serZMid := make([]float64, nSer)
+	catSlot := 1.0 / float64(nCat)
+	for si := range pl.series {
+		ser := &pl.series[si]
+		baseCol := chartPaletteColorStyled(serOffset+si, cs.colorStyle, theme, clrMap, cs.styleID)
+		errNXBySer[si] = make([]float64, nCat)
+		errValidBySer[si] = make([]bool, nCat)
+		errBaseBySer[si] = make([]float64, nCat)
+		z0, z1 := 0.22, 0.78
+		if isStandard {
+			zStep := 1.0 / float64(nSer)
+			zW := zStep * 0.62
+			zMid := (float64(si) + 0.5) * zStep
+			if serReversed {
+				zMid = 1.0 - zMid
+			}
+			z0 = math.Max(0.02, zMid-zW*0.5)
+			z1 = math.Min(0.98, zMid+zW*0.5)
+		}
+		serZMid[si] = (z0 + z1) * 0.5
+		for ci := 0; ci < nCat; ci++ {
+			if ci >= len(ser.vals) || (ci < len(ser.valValid) && !ser.valValid[ci]) {
+				continue
+			}
+			rawVal := ser.vals[ci]
+			v := rawVal
+			if isPct {
+				if catTotals[ci] > 0 {
+					v = rawVal / catTotals[ci]
+				} else {
+					v = 0
+				}
+			}
+			v0, v1 := 0.0, v
+			if isStacked {
+				if v >= 0 {
+					v0 = posBase[ci]
+					v1 = v0 + v
+					posBase[ci] = v1
+				} else {
+					v0 = negBase[ci]
+					v1 = v0 + v
+					negBase[ci] = v1
+				}
+			}
+			catT := chartCategoryPointNorm(ser, pl, ci, nCat, catSc, false)
+			var c0, c1 float64
+			if isStandard || isStacked {
+				bw := catSlot / (1.0 + gapRatio)
+				c0 = clamp01(catT - bw*0.5)
+				c1 = clamp01(catT + bw*0.5)
+			} else {
+				bw := catSlot / (float64(nSer) + gapRatio)
+				span := bw * float64(nSer)
+				start := catT - span*0.5 + float64(si)*bw
+				c0 = clamp01(start)
+				c1 = clamp01(start + bw)
+			}
+			t0 := clamp01(mapChartAxisNorm(v0, valSc))
+			t1 := clamp01(mapChartAxisNorm(v1, valSc))
+			var nx0, nx1, ny0, ny1 float64
+			if isHBar {
+				nx0, nx1 = math.Min(t0, t1), math.Max(t0, t1)
+				ny0, ny1 = c0, c1
+			} else {
+				nx0, nx1 = c0, c1
+				ny0, ny1 = math.Min(t0, t1), math.Max(t0, t1)
+			}
+			errNXBySer[si][ci] = (c0 + c1) * 0.5
+			errValidBySer[si][ci] = true
+			errBaseBySer[si][ci] = v1
+			ptCol := baseCol
+			if pl.varyColors && nSer == 1 {
+				ptCol = chartPaletteColorStyled(ci, cs.colorStyle, theme, clrMap, cs.styleID)
+			}
+			hasSP := ser.hasSP
+			sp := ser.spPr
+			if dp, ok := ser.dPts[ci]; ok && dp.hasSP {
+				hasSP = true
+				sp = dp.spPr
+			}
+			hasSP, sp, ptCol, _ = chartResolveNegativeInvertSP(ser, ci, rawVal, hasSP, sp, ptCol)
+			fillCol, hasFill := chartResolveFillColor(hasSP, sp, ptCol, theme, clrMap)
+			_, depth := proj.project((nx0+nx1)*0.5, (ny0+ny1)*0.5, (z0+z1)*0.5)
+			txVal := float64(ci + 1)
+			if catSc.isDate {
+				if dv, ok := chartSeriesDateSerialAt(ser, pl, ci, catSc.date1904); ok {
+					txVal = dv
+				}
+			}
+			trendPtsBySer[si] = append(trendPtsBySer[si], chartPoint2D{x: txVal, y: v1})
+			pct := 0.0
+			if catTotals[ci] > 0 {
+				pct = math.Abs(rawVal) / catTotals[ci]
+			}
+			valFmt := ""
+			if valAx != nil {
+				valFmt = valAx.numFmt
+			}
+			rlbl := chartResolveDataLabel(pl.dLbls, ser.dLbls, ser, ci, cats[ci], rawVal, pct, 0, false, valFmt, cs.date1904)
+			cells = append(cells, bar3DCell{
+				si: si, ci: ci,
+				nx0: nx0, nx1: nx1, ny0: ny0, ny1: ny1, nz0: z0, nz1: z1,
+				depth: depth, rawVal: rawVal, v1: v1,
+				fillCol: fillCol, hasFill: hasFill, hasSP: hasSP, sp: sp, rlbl: rlbl,
+			})
+		}
+	}
+	sort.SliceStable(cells, func(i, j int) bool {
+		if math.Abs(cells[i].depth-cells[j].depth) > 1e-6 {
+			return cells[i].depth > cells[j].depth
+		}
+		if cells[i].si != cells[j].si {
+			if serReversed {
+				return cells[i].si < cells[j].si
+			}
+			return cells[i].si > cells[j].si
+		}
+		if catSc.reversed {
+			return cells[i].ci > cells[j].ci
+		}
+		return cells[i].ci < cells[j].ci
+	})
+	for _, cell := range cells {
+		hasStroke := cell.hasSP && cell.sp.Stroke.HasLine && !cell.sp.Stroke.NoFill
+		if cell.hasFill || hasStroke {
+			drawProjectedBar3D(proj, cell.nx0, cell.nx1, cell.ny0, cell.ny1, cell.nz0, cell.nz1, cell.fillCol, cell.hasFill, cell.hasSP, cell.sp, pl.shape3D, isHBar, (cell.rawVal < 0) != valSc.reversed, theme, clrMap, out)
+		}
+		if cell.rlbl.text != "" {
+			var anc gfxgo.Point
+			hAl, vAl := "ctr", "bot"
+			if isHBar {
+				isLeft := (cell.rawVal < 0) != valSc.reversed
+				tx := cell.nx1
+				if isLeft {
+					tx = cell.nx0
+				}
+				pFront, _ := proj.project(tx, (cell.ny0+cell.ny1)*0.5, cell.nz0)
+				pBack, _ := proj.project(tx, (cell.ny0+cell.ny1)*0.5, cell.nz1)
+				vAl = "mid"
+				if isLeft {
+					anc = pFront
+					if pBack.X < anc.X {
+						anc = pBack
+					}
+					hAl = "r"
+					anc.X -= 4.0
+				} else {
+					anc = pFront
+					if pBack.X > anc.X {
+						anc = pBack
+					}
+					hAl = "l"
+					anc.X += 4.0
+				}
+			} else {
+				isDown := (cell.rawVal < 0) != valSc.reversed
+				ty := cell.ny1
+				if isDown {
+					ty = cell.ny0
+					vAl = "top"
+				}
+				pFront, _ := proj.project((cell.nx0+cell.nx1)*0.5, ty, cell.nz0)
+				pBack, _ := proj.project((cell.nx0+cell.nx1)*0.5, ty, cell.nz1)
+				if !isDown {
+					anc = pFront
+					if pBack.Y < anc.Y {
+						anc = pBack
+					}
+					anc.Y -= 3.0
+				} else {
+					anc = pFront
+					if pBack.Y > anc.Y {
+						anc = pBack
+					}
+					anc.Y += 3.0
+				}
+			}
+			drawChartPointDataLabelResolved(cs, labelPlacer, cell.rlbl, cell.fillCol, anc, anc.X, anc.Y, hAl, vAl, theme, clrMap, fonts, out)
+		}
+	}
+	var errDivs []float64
+	if isPct {
+		errDivs = catTotals
+	}
+	for si := range pl.series {
+		ser := &pl.series[si]
+		baseCol := chartPaletteColorStyled(serOffset+si, cs.colorStyle, theme, clrMap, cs.styleID)
+		for _, eb := range ser.errBars {
+			drawChart3DErrBars(proj, ser, eb, errNXBySer[si], errValidBySer[si], errBaseBySer[si], errDivs, valSc, serZMid[si], isHBar, theme, clrMap, out)
+		}
+		for _, tr := range ser.trendlines {
+			drawChartTrendline3D(cs, proj, tr, trendPtsBySer[si], nCat, catSc, valSc, serZMid[si], !catSc.isDate, isHBar, false, plotRect, baseCol, theme, clrMap, fonts, out)
+		}
+	}
+	if drawAxisLabels {
+		drawChart3DAxisLabels(cs, proj, pl, xAx, yAx, xSc, ySc, isHBar, isStandard, theme, clrMap, fonts, out)
+	}
+}
+
+// renderLine3DPlot 完整渲染line3DChart立体折线彩带、Marker、数据标签、误差线、趋势线及三维墙体透视坐标轴与深度系列轴
+// 入参: cs 图表空间模型指针, pl 子图表结构指针, serOffset 全局系列配色起始偏移, xAx X轴配置指针, yAx Y轴配置指针, xSc X轴刻度结构, ySc Y轴刻度结构, plotRect 绘图区矩形, labelPlacer 数据标签避让器, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
+func renderLine3DPlot(cs *chartSpace, pl *chartPlot, serOffset int, xAx, yAx *chartAxis, xSc, ySc chartAxisScale, plotRect gfxgo.Rect, labelPlacer *chartLabelPlacer, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
+	renderLine3DPlotEx(cs, pl, serOffset, xAx, yAx, xSc, ySc, plotRect, labelPlacer, true, true, theme, clrMap, fonts, out)
+}
+
+// renderLine3DPlotEx 按需控制墙体与轴标签绘制开关完整渲染line3DChart立体折线彩带与分析元素
+// 入参: cs 图表空间模型指针, pl 子图表结构指针, serOffset 全局系列配色起始偏移, xAx X轴配置指针, yAx Y轴配置指针, xSc X轴刻度结构, ySc Y轴刻度结构, plotRect 绘图区矩形, labelPlacer 数据标签避让器, drawWalls 是否绘制墙体, drawAxisLabels 是否绘制三维轴标签, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
+func renderLine3DPlotEx(cs *chartSpace, pl *chartPlot, serOffset int, xAx, yAx *chartAxis, xSc, ySc chartAxisScale, plotRect gfxgo.Rect, labelPlacer *chartLabelPlacer, drawWalls, drawAxisLabels bool, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
 	nSer := len(pl.series)
 	nCat := chartPlotCategoryCount(pl)
 	if nSer == 0 || nCat == 0 {
 		return
 	}
 	proj := newChart3DProjector(cs.view3D, plotRect)
-	proj.drawWalls(ySc, out)
+	if drawWalls {
+		proj.drawWalls(cs, ySc, theme, clrMap, out)
+	}
+	serAx := findChartSeriesAxis(cs, pl)
+	serReversed := serAx != nil && serAx.orientation == "maxMin"
 	blanks := strings.TrimSpace(cs.dispBlanksAs)
 	if blanks == "" {
 		blanks = "gap"
 	}
 	isStacked := pl.grouping == "stacked" || pl.grouping == "percentStacked"
 	isPct := pl.grouping == "percentStacked"
+	cats := chartPlotCategories(pl)
 	catTotals := make([]float64, nCat)
 	if isPct {
 		for ci := 0; ci < nCat; ci++ {
@@ -7813,18 +9620,47 @@ func renderLine3DPlot(cs *chartSpace, pl *chartPlot, serOffset int, ySc chartAxi
 			plotValid[si][ci] = true
 		}
 	}
+	var errDivs []float64
+	if isPct {
+		errDivs = catTotals
+	}
+	valFmt := ""
+	if yAx != nil {
+		valFmt = yAx.numFmt
+	}
 	zStep := 1.0 / float64(nSer)
 	ribbonDepth := zStep * 0.42
-	for si := nSer - 1; si >= 0; si-- {
+	for zSlot := nSer - 1; zSlot >= 0; zSlot-- {
+		si := zSlot
+		if serReversed {
+			si = nSer - 1 - zSlot
+		}
 		ser := &pl.series[si]
 		baseCol := chartPaletteColorStyled(serOffset+si, cs.colorStyle, theme, clrMap, cs.styleID)
-		fillCol, _ := chartResolveFillColor(ser.hasSP, ser.spPr, baseCol, theme, clrMap)
+		fillCol := baseCol
+		hasExplicitFill := ser.hasSP && ser.spPr.Fill.Kind != dmlFillInherit && ser.spPr.Fill.Kind != dmlFillNone
+		if hasExplicitFill {
+			fillCol, _ = chartResolveFillColor(true, ser.spPr, baseCol, theme, clrMap)
+		}
+		var serStroke *SceneStroke
+		if ser.hasSP && ser.spPr.Stroke.HasLine && !ser.spPr.Stroke.NoFill {
+			serStroke = chartResolveStroke(true, ser.spPr, fillCol, 0.75, theme, clrMap)
+			if !hasExplicitFill && serStroke != nil && serStroke.Paint.Kind == ScenePaintSolid {
+				fillCol = serStroke.Paint.Color
+			}
+		}
 		topCol := adjustColorForGeomFillMode(fillCol, "lightenLess")
-		z0 := float64(si)*zStep + zStep*0.25
+		edgeStroke := &SceneStroke{Paint: SolidScenePaint(fillCol), Width: 0.75, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8}
+		if serStroke != nil {
+			edgeStroke = serStroke
+		}
+		z0 := float64(zSlot)*zStep + zStep*0.25
 		z1 := math.Min(z0+ribbonDepth, 1.0)
+		zMid := (z0 + z1) * 0.5
 		type ptPair struct {
 			front gfxgo.Point
 			back  gfxgo.Point
+			depth float64
 		}
 		var seg []ptPair
 		flush := func() {
@@ -7832,7 +9668,17 @@ func renderLine3DPlot(cs *chartSpace, pl *chartPlot, serOffset int, ySc chartAxi
 				seg = seg[:0]
 				return
 			}
+			type ribbonQuad struct {
+				i     int
+				depth float64
+			}
+			quads := make([]ribbonQuad, len(seg)-1)
 			for i := 0; i+1 < len(seg); i++ {
+				quads[i] = ribbonQuad{i: i, depth: (seg[i].depth + seg[i+1].depth) * 0.5}
+			}
+			sort.SliceStable(quads, func(a, b int) bool { return quads[a].depth > quads[b].depth })
+			for _, q := range quads {
+				i := q.i
 				var qpb gfxgo.PathBuilder
 				qpb.MoveTo(seg[i].front)
 				qpb.LineTo(seg[i+1].front)
@@ -7845,7 +9691,7 @@ func renderLine3DPlot(cs *chartSpace, pl *chartPlot, serOffset int, ySc chartAxi
 						Path:     qpb.Build(),
 						Fill:     SolidScenePaint(topCol),
 						FillRule: gfxgo.FillNonZero,
-						Stroke:   &SceneStroke{Paint: SolidScenePaint(fillCol), Width: 0.75, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8},
+						Stroke:   edgeStroke,
 						Matrix:   gfxgo.Identity(),
 						Opacity:  1,
 					},
@@ -7853,6 +9699,9 @@ func renderLine3DPlot(cs *chartSpace, pl *chartPlot, serOffset int, ySc chartAxi
 			}
 			seg = seg[:0]
 		}
+		nxArr := make([]float64, nCat)
+		frontPts := make([]gfxgo.Point, nCat)
+		var trendPts []chartPoint2D
 		for ci := 0; ci < nCat; ci++ {
 			if !plotValid[si][ci] {
 				if blanks != "span" {
@@ -7860,31 +9709,122 @@ func renderLine3DPlot(cs *chartSpace, pl *chartPlot, serOffset int, ySc chartAxi
 				}
 				continue
 			}
-			nx := (float64(ci) + 0.5) / float64(nCat)
-			if nCat > 1 {
-				nx = float64(ci) / float64(nCat-1)
-			}
+			nx := chartCategoryPointNorm(ser, pl, ci, nCat, xSc, false)
+			nxArr[ci] = nx
 			ny := clamp01(mapChartAxisNorm(plotVals[si][ci], ySc))
-			pf, _ := proj.project(nx, ny, z0)
-			pb, _ := proj.project(nx, ny, z1)
-			seg = append(seg, ptPair{front: pf, back: pb})
+			pf, df := proj.project(nx, ny, z0)
+			pb, db := proj.project(nx, ny, z1)
+			frontPts[ci] = pf
+			seg = append(seg, ptPair{front: pf, back: pb, depth: (df + db) * 0.5})
+			txVal := float64(ci + 1)
+			if xSc.isDate {
+				if dv, ok := chartSeriesDateSerialAt(ser, pl, ci, xSc.date1904); ok {
+					txVal = dv
+				}
+			}
+			trendPts = append(trendPts, chartPoint2D{x: txVal, y: plotVals[si][ci]})
 		}
 		flush()
+		mkSym := "none"
+		mkSize := chartDefaultMarkerPt
+		if ser.marker != nil {
+			mkSym = ser.marker.symbol
+			if ser.marker.size > 0 {
+				mkSize = ser.marker.size
+			}
+		} else if pl.markerDefault {
+			mkSym = "auto"
+		}
+		if mkSym == "auto" {
+			mkSym = chartAutoMarkers[(serOffset+si)%len(chartAutoMarkers)]
+		}
+		for ci := 0; ci < nCat; ci++ {
+			if !plotValid[si][ci] {
+				continue
+			}
+			pt := frontPts[ci]
+			ptSym := mkSym
+			ptSize := mkSize
+			mkCol := fillCol
+			mkStroke := gfxgo.White
+			mkStrokeW := 0.6
+			if ser.marker != nil && ser.marker.hasSP {
+				if c, has := chartResolveFillColor(true, ser.marker.spPr, mkCol, theme, clrMap); has {
+					mkCol = c
+				}
+				if mst := chartResolveStroke(true, ser.marker.spPr, mkStroke, 0, theme, clrMap); mst != nil && mst.Paint.Kind == ScenePaintSolid {
+					mkStroke = mst.Paint.Color
+					mkStrokeW = mst.Width
+				}
+			}
+			if dp, ok := ser.dPts[ci]; ok {
+				if dp.marker != nil {
+					ptSym = dp.marker.symbol
+					if dp.marker.size > 0 {
+						ptSize = dp.marker.size
+					}
+				}
+				if dp.hasSP {
+					if c, has := chartResolveFillColor(true, dp.spPr, mkCol, theme, clrMap); has {
+						mkCol = c
+					}
+				}
+			}
+			if ptSym != "" && ptSym != "none" {
+				drawChartMarker(ptSym, pt, ptSize, mkCol, mkStroke, mkStrokeW, out)
+			}
+			rawVal := 0.0
+			if ci < len(ser.vals) && (ci >= len(ser.valValid) || ser.valValid[ci]) {
+				rawVal = ser.vals[ci]
+			}
+			pct := 0.0
+			if catTotals[ci] > 0 {
+				pct = math.Abs(rawVal) / catTotals[ci]
+			}
+			catName := ""
+			if ci < len(cats) {
+				catName = cats[ci]
+			}
+			rlbl := chartResolveDataLabel(pl.dLbls, ser.dLbls, ser, ci, catName, rawVal, pct, 0, false, valFmt, cs.date1904)
+			if rlbl.text != "" {
+				drawChartPointDataLabelResolved(cs, labelPlacer, rlbl, mkCol, pt, pt.X, pt.Y-ptSize*0.6-3.0, "ctr", "bot", theme, clrMap, fonts, out)
+			}
+		}
+		for _, eb := range ser.errBars {
+			drawChart3DErrBars(proj, ser, eb, nxArr, plotValid[si], plotVals[si], errDivs, ySc, zMid, false, theme, clrMap, out)
+		}
+		for _, tr := range ser.trendlines {
+			drawChartTrendline3D(cs, proj, tr, trendPts, nCat, xSc, ySc, zMid, !xSc.isDate, false, false, plotRect, baseCol, theme, clrMap, fonts, out)
+		}
+	}
+	if drawAxisLabels {
+		drawChart3DAxisLabels(cs, proj, pl, xAx, yAx, xSc, ySc, false, true, theme, clrMap, fonts, out)
 	}
 }
 
-// renderArea3DPlot 使用view3D三维透视投影将area3DChart多系列绘制为立体面积块并支持堆叠与百分比堆叠
-// 入参: cs 图表空间模型指针, pl 子图表结构指针, serOffset 全局系列配色起始偏移, ySc Y轴刻度结构, plotRect 绘图区矩形, theme 文档主题数据, clrMap 颜色映射表, out 场景元素输出切片指针
-func renderArea3DPlot(cs *chartSpace, pl *chartPlot, serOffset int, ySc chartAxisScale, plotRect gfxgo.Rect, theme *themeData, clrMap map[string]string, out *[]SceneElement) {
+// renderArea3DPlot 完整渲染area3DChart立体面积块、数据标签、Marker、误差线、趋势线及三维墙体透视坐标轴与深度系列轴
+// 入参: cs 图表空间模型指针, pl 子图表结构指针, serOffset 全局系列配色起始偏移, xAx X轴配置指针, yAx Y轴配置指针, xSc X轴刻度结构, ySc Y轴刻度结构, plotRect 绘图区矩形, labelPlacer 数据标签避让器, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
+func renderArea3DPlot(cs *chartSpace, pl *chartPlot, serOffset int, xAx, yAx *chartAxis, xSc, ySc chartAxisScale, plotRect gfxgo.Rect, labelPlacer *chartLabelPlacer, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
+	renderArea3DPlotEx(cs, pl, serOffset, xAx, yAx, xSc, ySc, plotRect, labelPlacer, true, true, theme, clrMap, fonts, out)
+}
+
+// renderArea3DPlotEx 按需控制墙体与轴标签绘制开关完整渲染area3DChart立体面积块与分析元素
+// 入参: cs 图表空间模型指针, pl 子图表结构指针, serOffset 全局系列配色起始偏移, xAx X轴配置指针, yAx Y轴配置指针, xSc X轴刻度结构, ySc Y轴刻度结构, plotRect 绘图区矩形, labelPlacer 数据标签避让器, drawWalls 是否绘制墙体, drawAxisLabels 是否绘制三维轴标签, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
+func renderArea3DPlotEx(cs *chartSpace, pl *chartPlot, serOffset int, xAx, yAx *chartAxis, xSc, ySc chartAxisScale, plotRect gfxgo.Rect, labelPlacer *chartLabelPlacer, drawWalls, drawAxisLabels bool, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
 	nSer := len(pl.series)
 	nCat := chartPlotCategoryCount(pl)
 	if nSer == 0 || nCat < 2 {
 		return
 	}
 	proj := newChart3DProjector(cs.view3D, plotRect)
-	proj.drawWalls(ySc, out)
+	if drawWalls {
+		proj.drawWalls(cs, ySc, theme, clrMap, out)
+	}
+	serAx := findChartSeriesAxis(cs, pl)
+	serReversed := serAx != nil && serAx.orientation == "maxMin"
 	isStacked := pl.grouping == "stacked" || pl.grouping == "percentStacked"
 	isPct := pl.grouping == "percentStacked"
+	cats := chartPlotCategories(pl)
 	catTotals := make([]float64, nCat)
 	if isPct {
 		for ci := 0; ci < nCat; ci++ {
@@ -7899,15 +9839,18 @@ func renderArea3DPlot(cs *chartSpace, pl *chartPlot, serOffset int, ySc chartAxi
 	}
 	topVals := make([][]float64, nSer)
 	botVals := make([][]float64, nSer)
+	validMask := make([][]bool, nSer)
 	prevTop := make([]float64, nCat)
 	for si := range pl.series {
 		ser := &pl.series[si]
 		topVals[si] = make([]float64, nCat)
 		botVals[si] = make([]float64, nCat)
+		validMask[si] = make([]bool, nCat)
 		for ci := 0; ci < nCat; ci++ {
 			v := 0.0
 			if ci < len(ser.vals) && (ci >= len(ser.valValid) || ser.valValid[ci]) {
 				v = ser.vals[ci]
+				validMask[si][ci] = true
 			}
 			if isPct {
 				if catTotals[ci] > 0 {
@@ -7926,6 +9869,14 @@ func renderArea3DPlot(cs *chartSpace, pl *chartPlot, serOffset int, ySc chartAxi
 			}
 		}
 	}
+	var errDivs []float64
+	if isPct {
+		errDivs = catTotals
+	}
+	valFmt := ""
+	if yAx != nil {
+		valFmt = yAx.numFmt
+	}
 	zStep := 1.0 / float64(nSer)
 	depth := zStep * 0.6
 	drawSeries := func(si int, z0, z1 float64) {
@@ -7941,16 +9892,41 @@ func renderArea3DPlot(cs *chartSpace, pl *chartPlot, serOffset int, ySc chartAxi
 		backTop := make([]gfxgo.Point, nCat)
 		frontBot := make([]gfxgo.Point, nCat)
 		backBot := make([]gfxgo.Point, nCat)
+		topDepths := make([]float64, nCat)
+		nxArr := make([]float64, nCat)
+		var trendPts []chartPoint2D
 		for ci := 0; ci < nCat; ci++ {
-			nx := float64(ci) / float64(nCat-1)
+			nx := chartCategoryPointNorm(ser, pl, ci, nCat, xSc, true)
+			nxArr[ci] = nx
 			nyTop := clamp01(mapChartAxisNorm(topVals[si][ci], ySc))
 			nyBot := clamp01(mapChartAxisNorm(botVals[si][ci], ySc))
-			frontTop[ci], _ = proj.project(nx, nyTop, z0)
-			backTop[ci], _ = proj.project(nx, nyTop, z1)
+			var df, db float64
+			frontTop[ci], df = proj.project(nx, nyTop, z0)
+			backTop[ci], db = proj.project(nx, nyTop, z1)
+			topDepths[ci] = (df + db) * 0.5
 			frontBot[ci], _ = proj.project(nx, nyBot, z0)
 			backBot[ci], _ = proj.project(nx, nyBot, z1)
+			if validMask[si][ci] {
+				txVal := float64(ci + 1)
+				if xSc.isDate {
+					if dv, ok := chartSeriesDateSerialAt(ser, pl, ci, xSc.date1904); ok {
+						txVal = dv
+					}
+				}
+				trendPts = append(trendPts, chartPoint2D{x: txVal, y: topVals[si][ci]})
+			}
 		}
+		type topStrip struct {
+			i     int
+			depth float64
+		}
+		strips := make([]topStrip, nCat-1)
 		for i := 0; i+1 < nCat; i++ {
+			strips[i] = topStrip{i: i, depth: (topDepths[i] + topDepths[i+1]) * 0.5}
+		}
+		sort.SliceStable(strips, func(a, b int) bool { return strips[a].depth > strips[b].depth })
+		for _, stp := range strips {
+			i := stp.i
 			var tpb gfxgo.PathBuilder
 			tpb.MoveTo(frontTop[i])
 			tpb.LineTo(frontTop[i+1])
@@ -7959,11 +9935,15 @@ func renderArea3DPlot(cs *chartSpace, pl *chartPlot, serOffset int, ySc chartAxi
 			tpb.Close()
 			*out = append(*out, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: tpb.Build(), Fill: SolidScenePaint(topCol), FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1}})
 		}
+		sideIdx := nCat - 1
+		if (proj.sinY >= 0 && xSc.reversed) || (proj.sinY < 0 && !xSc.reversed) {
+			sideIdx = 0
+		}
 		var spb gfxgo.PathBuilder
-		spb.MoveTo(frontTop[nCat-1])
-		spb.LineTo(backTop[nCat-1])
-		spb.LineTo(backBot[nCat-1])
-		spb.LineTo(frontBot[nCat-1])
+		spb.MoveTo(frontTop[sideIdx])
+		spb.LineTo(backTop[sideIdx])
+		spb.LineTo(backBot[sideIdx])
+		spb.LineTo(frontBot[sideIdx])
 		spb.Close()
 		*out = append(*out, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: spb.Build(), Fill: SolidScenePaint(sideCol), FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1}})
 		var fpb gfxgo.PathBuilder
@@ -7980,17 +9960,64 @@ func renderArea3DPlot(cs *chartSpace, pl *chartPlot, serOffset int, ySc chartAxi
 			frontPaint = dmlFillToScenePaint(ser.spPr.Fill, plotRect, theme, clrMap, nil)
 		}
 		*out = append(*out, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: fpb.Build(), Fill: frontPaint, FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1}})
+		mkSym := "none"
+		mkSize := chartDefaultMarkerPt
+		if ser.marker != nil && ser.marker.symbol != "" && ser.marker.symbol != "none" {
+			mkSym = ser.marker.symbol
+			if ser.marker.size > 0 {
+				mkSize = ser.marker.size
+			}
+			if mkSym == "auto" {
+				mkSym = chartAutoMarkers[(serOffset+si)%len(chartAutoMarkers)]
+			}
+		}
+		for ci := 0; ci < nCat; ci++ {
+			if !validMask[si][ci] {
+				continue
+			}
+			pt := frontTop[ci]
+			if mkSym != "none" {
+				drawChartMarker(mkSym, pt, mkSize, fillCol, gfxgo.White, 0.6, out)
+			}
+			rawVal := ser.vals[ci]
+			pct := 0.0
+			if catTotals[ci] > 0 {
+				pct = math.Abs(rawVal) / catTotals[ci]
+			}
+			catName := ""
+			if ci < len(cats) {
+				catName = cats[ci]
+			}
+			rlbl := chartResolveDataLabel(pl.dLbls, ser.dLbls, ser, ci, catName, rawVal, pct, 0, false, valFmt, cs.date1904)
+			if rlbl.text != "" {
+				drawChartPointDataLabelResolved(cs, labelPlacer, rlbl, fillCol, pt, pt.X, pt.Y-4.0, "ctr", "bot", theme, clrMap, fonts, out)
+			}
+		}
+		zMid := (z0 + z1) * 0.5
+		for _, eb := range ser.errBars {
+			drawChart3DErrBars(proj, ser, eb, nxArr, validMask[si], topVals[si], errDivs, ySc, zMid, false, theme, clrMap, out)
+		}
+		for _, tr := range ser.trendlines {
+			drawChartTrendline3D(cs, proj, tr, trendPts, nCat, xSc, ySc, zMid, !xSc.isDate, false, true, plotRect, baseCol, theme, clrMap, fonts, out)
+		}
 	}
 	if isStacked {
 		for si := 0; si < nSer; si++ {
 			drawSeries(si, 0.22, 0.78)
 		}
-		return
+	} else {
+		for zSlot := nSer - 1; zSlot >= 0; zSlot-- {
+			si := zSlot
+			if serReversed {
+				si = nSer - 1 - zSlot
+			}
+			z0 := float64(zSlot)*zStep + zStep*0.18
+			z1 := math.Min(z0+depth, 1.0)
+			drawSeries(si, z0, z1)
+		}
 	}
-	for si := nSer - 1; si >= 0; si-- {
-		z0 := float64(si)*zStep + zStep*0.18
-		z1 := math.Min(z0+depth, 1.0)
-		drawSeries(si, z0, z1)
+	if drawAxisLabels {
+		drawChart3DAxisLabels(cs, proj, pl, xAx, yAx, xSc, ySc, false, !isStacked, theme, clrMap, fonts, out)
 	}
 }
 
@@ -8003,7 +10030,7 @@ func renderLinePlot(cs *chartSpace, pl *chartPlot, serOffset int, xAx, yAx *char
 		return
 	}
 	if pl.kind == "line3DChart" {
-		renderLine3DPlot(cs, pl, serOffset, ySc, plotRect, theme, clrMap, out)
+		renderLine3DPlot(cs, pl, serOffset, xAx, yAx, xSc, ySc, plotRect, labelPlacer, theme, clrMap, fonts, out)
 		return
 	}
 	isStacked := pl.grouping == "stacked" || pl.grouping == "percentStacked"
@@ -8333,7 +10360,7 @@ func renderAreaPlot(cs *chartSpace, pl *chartPlot, serOffset int, xAx, yAx *char
 		return
 	}
 	if pl.kind == "area3DChart" {
-		renderArea3DPlot(cs, pl, serOffset, ySc, plotRect, theme, clrMap, out)
+		renderArea3DPlot(cs, pl, serOffset, xAx, yAx, xSc, ySc, plotRect, labelPlacer, theme, clrMap, fonts, out)
 		return
 	}
 	isStacked := pl.grouping == "stacked" || pl.grouping == "percentStacked"
@@ -8511,7 +10538,7 @@ func renderScatterBubblePlot(cs *chartSpace, pl *chartPlot, serOffset int, xAx, 
 	if isBubble {
 		for si := range pl.series {
 			for _, sz := range pl.series[si].bubbleSizes {
-				if math.Abs(sz) > maxBubble {
+				if isFiniteFloat(sz) && math.Abs(sz) > maxBubble {
 					maxBubble = math.Abs(sz)
 				}
 			}
@@ -8535,11 +10562,11 @@ func renderScatterBubblePlot(cs *chartSpace, pl *chartPlot, serOffset int, xAx, 
 		allAnchors := make([]gfxgo.Point, n)
 		allValid := make([]bool, n)
 		for i := 0; i < n; i++ {
-			yOk := i < len(ser.vals) && (i >= len(ser.valValid) || ser.valValid[i])
+			yOk := i < len(ser.vals) && (i >= len(ser.valValid) || ser.valValid[i]) && isFiniteFloat(ser.vals[i])
 			xOk := true
 			xv := float64(i + 1)
 			if i < len(ser.xVals) {
-				if i < len(ser.xValid) && !ser.xValid[i] {
+				if (i < len(ser.xValid) && !ser.xValid[i]) || !isFiniteFloat(ser.xVals[i]) {
 					xOk = false
 				} else {
 					xv = ser.xVals[i]
@@ -8552,6 +10579,9 @@ func renderScatterBubblePlot(cs *chartSpace, pl *chartPlot, serOffset int, xAx, 
 				yOk = true
 			}
 			if !xOk || !yOk {
+				continue
+			}
+			if isBubble && i < len(ser.bubbleSizes) && !isFiniteFloat(ser.bubbleSizes[i]) {
 				continue
 			}
 			px := plotRect.Min.X + plotRect.Width()*clamp01(mapChartAxisNorm(xv, xSc))
@@ -9404,15 +11434,28 @@ func buildPieSlicePath(cx, cy, rx, ry, innerRatio, stRad, swRad float64) gfxgo.P
 // drawPie3DSkirt 为3D饼图朝向前方的扇区绘制立体暗色底边厚度裙边并将跨越背面的不连续前景弧分段独立绘制
 // 入参: cx 圆心横坐标, cy 圆心纵坐标, rx 水平外半径, ry 垂直外半径, depth 3D厚度高度, stRad 起始弧度, swRad 扫掠弧度, col 裙边填充色, out 场景元素输出切片指针
 func drawPie3DSkirt(cx, cy, rx, ry, depth, stRad, swRad float64, col gfxgo.Color, out *[]SceneElement) {
-	aStart := stRad
-	aEnd := stRad + swRad
-	if aStart > aEnd {
-		aStart, aEnd = aEnd, aStart
-	}
-	if aEnd-aStart <= 1e-4 {
+	if !isFiniteFloat(cx) || !isFiniteFloat(cy) || !isFiniteFloat(rx) || !isFiniteFloat(ry) || !isFiniteFloat(depth) || !isFiniteFloat(stRad) || !isFiniteFloat(swRad) {
 		return
 	}
 	twoPi := 2 * math.Pi
+	if swRad > twoPi {
+		swRad = twoPi
+	} else if swRad < -twoPi {
+		swRad = -twoPi
+	}
+	span := math.Abs(swRad)
+	if !isFiniteFloat(span) || span <= 1e-4 {
+		return
+	}
+	aStart := math.Mod(stRad, twoPi)
+	if swRad < 0 {
+		aStart += swRad
+	}
+	aStart = math.Mod(aStart, twoPi)
+	if aStart < 0 {
+		aStart += twoPi
+	}
+	aEnd := aStart + span
 	kMin := int(math.Floor(aStart / twoPi))
 	kMax := int(math.Floor(aEnd / twoPi))
 	for k := kMin; k <= kMax; k++ {
@@ -9548,8 +11591,11 @@ func renderRadarChart(cs *chartSpace, pl *chartPlot, theme *themeData, clrMap ma
 	gridCol := rgb8Color(0xD9, 0xD9, 0xD9)
 	var webPB gfxgo.PathBuilder
 	for _, tv := range sc.ticks {
+		if !isFiniteFloat(tv) {
+			continue
+		}
 		t := clamp01(mapChartAxisNorm(tv, sc))
-		if t <= 1e-4 {
+		if !isFiniteFloat(t) || t <= 1e-4 {
 			continue
 		}
 		rr := r * t
@@ -9592,7 +11638,13 @@ func renderRadarChart(cs *chartSpace, pl *chartPlot, theme *themeData, clrMap ma
 		chartDrawTextAligned(cats[ci], lx, ly, hAl, "mid", 0, fam, sz, bold, italic, col, fonts, out)
 	}
 	for _, tv := range sc.ticks {
+		if !isFiniteFloat(tv) {
+			continue
+		}
 		t := clamp01(mapChartAxisNorm(tv, sc))
+		if !isFiniteFloat(t) {
+			continue
+		}
 		nf := ""
 		if valAx != nil {
 			nf = valAx.numFmt
@@ -10142,13 +12194,19 @@ func fitChartPolynomialWithIntercept(pts []chartPoint2D, deg int, intercept floa
 	return out, true
 }
 
-// formatChartPolyEquation 按降幂拼接2至6次完整多项式拟合方程展示文本
-// 入参: coeff 按升幂排列的多项式系数切片
+// formatChartPolyEquation 按指定数字格式代码降幂拼接线性或2至6次多项式拟合方程展示文本
+// 入参: coeff 按升幂排列的多项式系数切片, numFmt 可选趋势线标签数字格式代码
 // 返回: string 格式化后的方程字符串
-func formatChartPolyEquation(coeff []float64) string {
+func formatChartPolyEquation(coeff []float64, numFmt string) string {
 	var sb strings.Builder
 	sb.WriteString("y = ")
 	first := true
+	fmtNum := func(v float64) string {
+		if strings.TrimSpace(numFmt) != "" && !strings.EqualFold(strings.TrimSpace(numFmt), "general") {
+			return formatChartNumber(v, numFmt)
+		}
+		return fmt.Sprintf("%.4g", v)
+	}
 	for p := len(coeff) - 1; p >= 0; p-- {
 		c := coeff[p]
 		if math.Abs(c) < 1e-12 && !(first && p == 0) {
@@ -10165,7 +12223,7 @@ func formatChartPolyEquation(coeff []float64) string {
 				sb.WriteString(" + ")
 			}
 		}
-		sb.WriteString(fmt.Sprintf("%.4g", math.Abs(c)))
+		sb.WriteString(fmtNum(math.Abs(c)))
 		if p == 1 {
 			sb.WriteString("x")
 		} else if p > 1 {
@@ -10177,19 +12235,9 @@ func formatChartPolyEquation(coeff []float64) string {
 	return sb.String()
 }
 
-// drawChartTrendline 拟合线性、对数、指数、幂、2至6次多项式或移动平均趋势线（支持强制截距、面积图坐标对齐与水平条形图）并绘制曲线与方程
+// drawChartTrendline 拟合线性、对数、指数、幂、2至6次多项式或移动平均趋势线（支持强制截距、面积图坐标对齐、水平条形图与trendlineLbl自定义标签）并绘制曲线与方程
 // 入参: cs 图表空间模型指针, tr 趋势线配置结构, pts 二维样本点切片, nCat 分类总数, catSc 分类/自变量轴刻度, valSc 数值/因变量轴刻度, isCatX 自变量轴是否为离散分类轴, isHBar 是否为水平条形图坐标系, isArea 是否按面积图分类边缘对齐, plotRect 绘图区矩形, baseCol 默认线条颜色, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
 func drawChartTrendline(cs *chartSpace, tr chartTrendline, pts []chartPoint2D, nCat int, catSc, valSc chartAxisScale, isCatX, isHBar, isArea bool, plotRect gfxgo.Rect, baseCol gfxgo.Color, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
-	if len(pts) < 2 {
-		return
-	}
-	st := chartResolveStroke(tr.hasSP, tr.spPr, baseCol, 1.25, theme, clrMap)
-	if st == nil {
-		return
-	}
-	if !tr.hasSP || !tr.spPr.Stroke.HasLine || tr.spPr.Stroke.PrstDash == "" {
-		st.Dash = []float64{3.0, 2.0}
-	}
 	mapPt := func(xv, yv float64) gfxgo.Point {
 		var tx float64
 		if isCatX {
@@ -10214,6 +12262,22 @@ func drawChartTrendline(cs *chartSpace, tr chartTrendline, pts []chartPoint2D, n
 			return gfxgo.Pt(plotRect.Min.X+plotRect.Width()*ty, plotRect.Max.Y-plotRect.Height()*tx)
 		}
 		return gfxgo.Pt(plotRect.Min.X+plotRect.Width()*tx, plotRect.Max.Y-plotRect.Height()*ty)
+	}
+	drawChartTrendlineMapped(cs, tr, pts, mapPt, plotRect, baseCol, theme, clrMap, fonts, out)
+}
+
+// drawChartTrendlineMapped 使用自定义坐标映射回调执行趋势线拟合、曲线绘制与trendlineLbl样式化渲染
+// 入参: cs 图表空间模型指针, tr 趋势线配置结构, pts 二维样本点切片, mapPt 数据坐标到画布坐标映射回调, plotRect 绘图区矩形, baseCol 默认线条颜色, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
+func drawChartTrendlineMapped(cs *chartSpace, tr chartTrendline, pts []chartPoint2D, mapPt func(xv, yv float64) gfxgo.Point, plotRect gfxgo.Rect, baseCol gfxgo.Color, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
+	if len(pts) < 2 {
+		return
+	}
+	st := chartResolveStroke(tr.hasSP, tr.spPr, baseCol, 1.25, theme, clrMap)
+	if st == nil {
+		return
+	}
+	if !tr.hasSP || !tr.spPr.Stroke.HasLine || tr.spPr.Stroke.PrstDash == "" {
+		st.Dash = []float64{3.0, 2.0}
 	}
 	if tr.kind == "movingAvg" {
 		period := tr.period
@@ -10244,6 +12308,16 @@ func drawChartTrendline(cs *chartSpace, tr chartTrendline, pts []chartPoint2D, n
 		})
 		return
 	}
+	lblNumFmt := ""
+	if tr.label != nil {
+		lblNumFmt = strings.TrimSpace(tr.label.numFmt)
+	}
+	fmtCoeff := func(v float64) string {
+		if lblNumFmt != "" && !strings.EqualFold(lblNumFmt, "general") {
+			return formatChartNumber(v, lblNumFmt)
+		}
+		return fmt.Sprintf("%.4g", v)
+	}
 	var eval func(x float64) (float64, bool)
 	var r2Pts []chartPoint2D
 	eqLabel := ""
@@ -10266,7 +12340,7 @@ func drawChartTrendline(cs *chartSpace, tr chartTrendline, pts []chartPoint2D, n
 			}
 			return coeff[0] + coeff[1]*math.Log(x), true
 		}
-		eqLabel = fmt.Sprintf("y = %.4gln(x) + %.4g", coeff[1], coeff[0])
+		eqLabel = "y = " + fmtCoeff(coeff[1]) + "ln(x) + " + fmtCoeff(coeff[0])
 	case "exp":
 		var tPts []chartPoint2D
 		for _, p := range pts {
@@ -10290,7 +12364,7 @@ func drawChartTrendline(cs *chartSpace, tr chartTrendline, pts []chartPoint2D, n
 		eval = func(x float64) (float64, bool) {
 			return a * math.Exp(b*x), true
 		}
-		eqLabel = fmt.Sprintf("y = %.4ge^(%.4gx)", a, b)
+		eqLabel = "y = " + fmtCoeff(a) + "e^(" + fmtCoeff(b) + "x)"
 	case "power":
 		var tPts []chartPoint2D
 		for _, p := range pts {
@@ -10311,7 +12385,7 @@ func drawChartTrendline(cs *chartSpace, tr chartTrendline, pts []chartPoint2D, n
 			}
 			return a * math.Pow(x, b), true
 		}
-		eqLabel = fmt.Sprintf("y = %.4gx^%.4g", a, b)
+		eqLabel = "y = " + fmtCoeff(a) + "x^" + fmtCoeff(b)
 	case "poly":
 		r2Pts = pts
 		deg := tr.order
@@ -10350,7 +12424,7 @@ func drawChartTrendline(cs *chartSpace, tr chartTrendline, pts []chartPoint2D, n
 			}
 			return y, true
 		}
-		eqLabel = formatChartPolyEquation(coeff)
+		eqLabel = formatChartPolyEquation(coeff, lblNumFmt)
 	default:
 		r2Pts = pts
 		var coeff []float64
@@ -10366,7 +12440,7 @@ func drawChartTrendline(cs *chartSpace, tr chartTrendline, pts []chartPoint2D, n
 		eval = func(x float64) (float64, bool) {
 			return coeff[0] + coeff[1]*x, true
 		}
-		eqLabel = formatChartPolyEquation(coeff)
+		eqLabel = formatChartPolyEquation(coeff, lblNumFmt)
 	}
 	if len(r2Pts) == 0 {
 		return
@@ -10445,10 +12519,44 @@ func drawChartTrendline(cs *chartSpace, tr chartTrendline, pts []chartPoint2D, n
 			if ssTot > 1e-12 {
 				r2 = math.Max(0, 1.0-ssRes/ssTot)
 			}
-			labelParts = append(labelParts, fmt.Sprintf("R² = %.4f", r2))
+			r2Text := fmt.Sprintf("%.4f", r2)
+			if lblNumFmt != "" && !strings.EqualFold(lblNumFmt, "general") {
+				r2Text = formatChartNumber(r2, lblNumFmt)
+			}
+			labelParts = append(labelParts, "R² = "+r2Text)
 		}
-		fam, sz, bold, italic, col, _ := chartResolveTextStyle(cs.txPr, chartTextStyle{}, chartDefaultLabelPt, false, rgb8Color(0x40, 0x40, 0x40), theme, clrMap)
-		chartDrawTextAligned(strings.Join(labelParts, "\n"), lastPt.X-4.0, math.Max(plotRect.Min.Y+8, lastPt.Y-10.0), "r", "bot", 0, fam, sz, bold, italic, col, fonts, out)
+		fullText := strings.Join(labelParts, "\n")
+		var localTx chartTextStyle
+		if tr.label != nil {
+			localTx = tr.label.txPr
+		}
+		fam, sz, bold, italic, col, rot := chartResolveTextStyle(cs.txPr, localTx, chartDefaultLabelPt, false, rgb8Color(0x40, 0x40, 0x40), theme, clrMap)
+		tw, th := chartMeasureTextBox(fonts, fam, bold, italic, sz, fullText)
+		lx := lastPt.X - 4.0
+		ly := math.Max(plotRect.Min.Y+8, lastPt.Y-10.0)
+		hAl, vAl := "r", "bot"
+		var boxRect gfxgo.Rect
+		hasManualBox := false
+		if tr.label != nil && tr.label.layout.has {
+			if mr, ok := resolveChartManualRect(tr.label.layout, plotRect); ok {
+				boxRect = mr
+				lx, ly = mr.Center().X, mr.Center().Y
+				hAl, vAl = "ctr", "mid"
+				hasManualBox = true
+			} else if tr.label.layout.hasX || tr.label.layout.hasY {
+				lx = plotRect.Min.X + plotRect.Width()*clamp01(tr.label.layout.x)
+				ly = plotRect.Min.Y + plotRect.Height()*clamp01(tr.label.layout.y)
+				hAl, vAl = "l", "top"
+			}
+		}
+		if tr.label != nil && tr.label.hasSP {
+			if !hasManualBox {
+				bb := chartLabelBBox(lx, ly, tw, th, hAl, vAl)
+				boxRect = gfxgo.RectXYWH(bb.Min.X-3.0, bb.Min.Y-2.0, bb.Width()+6.0, bb.Height()+4.0)
+			}
+			chartDrawRectBox(boxRect, 2.0, true, tr.label.spPr, nil, nil, 0, theme, clrMap, out)
+		}
+		chartDrawTextAligned(fullText, lx, ly, hAl, vAl, rot, fam, sz, bold, italic, col, fonts, out)
 	}
 }
 
@@ -10465,6 +12573,11 @@ func drawChartDataTable(cs *chartSpace, dt *chartDataTable, cats []string, serie
 	colW := dtRect.Width() / float64(nCat)
 	labelW := math.Max(leftPad-4.0, 44.0)
 	labelX := dtRect.Min.X - labelW
+	if dt.hasSP && dt.spPr.Fill.Kind != dmlFillInherit && dt.spPr.Fill.Kind != dmlFillNone {
+		bgSP := dmlShapeProps{Fill: dt.spPr.Fill}
+		chartDrawRectBox(dtRect, 0, true, bgSP, nil, nil, 0, theme, clrMap, out)
+		chartDrawRectBox(gfxgo.RectXYWH(labelX, dtRect.Min.Y+rowH, labelW, dtRect.Height()-rowH), 0, true, bgSP, nil, nil, 0, theme, clrMap, out)
+	}
 	borderCol := rgb8Color(0xBF, 0xBF, 0xBF)
 	bStroke := chartResolveStroke(dt.hasSP, dt.spPr, borderCol, 0.5, theme, clrMap)
 	var gridPB gfxgo.PathBuilder
@@ -10543,6 +12656,7 @@ func parseCXChartSpace(data []byte, lookup chartFormulaLookup) *cxChartSpace {
 	cx := &cxChartSpace{
 		data: make(map[string]*cxDataTable),
 	}
+	pointBudget := chartMaxTotalPoints
 	sc := newXMLScanner(data)
 	for sc.next() {
 		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
@@ -10556,7 +12670,7 @@ func parseCXChartSpace(data []byte, lookup chartFormulaLookup) *cxChartSpace {
 			}
 		case "data":
 			if sc.kind == xmlStart {
-				dt := scanCXDataTable(sc, lookup)
+				dt := scanCXDataTable(sc, lookup, &pointBudget)
 				if dt != nil {
 					cx.data[dt.id] = dt
 					cx.dataOrder = append(cx.dataOrder, dt.id)
@@ -10564,7 +12678,7 @@ func parseCXChartSpace(data []byte, lookup chartFormulaLookup) *cxChartSpace {
 			}
 		case "chart":
 			if sc.kind == xmlStart {
-				scanCXChartBody(sc, cx)
+				scanCXChartBody(sc, cx, &pointBudget)
 			}
 		}
 	}
@@ -10572,9 +12686,9 @@ func parseCXChartSpace(data []byte, lookup chartFormulaLookup) *cxChartSpace {
 }
 
 // scanCXDataTable 扫描<cx:data>内的分类字符串维度与数值维度缓存
-// 入参: sc XML流式扫描器, lookup 公式回退查询回调
+// 入参: sc XML流式扫描器, lookup 公式回退查询回调, budget 单图剩余数据点预算指针
 // 返回: *cxDataTable 解析出的扩展数据表指针
-func scanCXDataTable(sc *xmlScanner, lookup chartFormulaLookup) *cxDataTable {
+func scanCXDataTable(sc *xmlScanner, lookup chartFormulaLookup, budget *int) *cxDataTable {
 	dt := &cxDataTable{id: sc.attrValue("id")}
 	depth := 1
 	for depth > 0 && sc.next() {
@@ -10585,13 +12699,16 @@ func scanCXDataTable(sc *xmlScanner, lookup chartFormulaLookup) *cxDataTable {
 				case "strDim":
 					dimType := sc.attrValue("type")
 					if sc.kind == xmlStart {
-						f, levels := scanCXStrDim(sc)
+						f, levels := scanCXStrDim(sc, budget)
 						if len(levels) == 0 && f != "" && lookup != nil {
 							if cats, _, ok := lookup(f); ok && len(cats) > 0 {
 								levels = [][]string{cats}
 							}
 						}
-						if dimType == "" || dimType == "cat" {
+						if dimType == "" || dimType == "cat" || dimType == "geo" {
+							if dimType == "geo" {
+								dt.isGeo = true
+							}
 							dt.catFormula = f
 							dt.catLevels = levels
 							if len(levels) > 0 {
@@ -10607,7 +12724,7 @@ func scanCXDataTable(sc *xmlScanner, lookup chartFormulaLookup) *cxDataTable {
 							sc.skipElement()
 							continue
 						}
-						f, vals, valid := scanCXNumDim(sc)
+						f, vals, valid := scanCXNumDim(sc, budget)
 						if len(vals) == 0 && f != "" && lookup != nil {
 							if _, lv, ok := lookup(f); ok && len(lv) > 0 {
 								vals = lv
@@ -10635,9 +12752,9 @@ func scanCXDataTable(sc *xmlScanner, lookup chartFormulaLookup) *cxDataTable {
 }
 
 // scanCXStrDim 扫描<cx:strDim>公式与全部<cx:lvl>分类字符串层级
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
 // 返回: string 分类单元格公式, [][]string 多层级分类字符串切片
-func scanCXStrDim(sc *xmlScanner) (string, [][]string) {
+func scanCXStrDim(sc *xmlScanner, budget *int) (string, [][]string) {
 	var formula string
 	var levels [][]string
 	depth := 1
@@ -10652,8 +12769,14 @@ func scanCXStrDim(sc *xmlScanner) (string, [][]string) {
 				}
 			case "lvl":
 				if sc.kind == xmlStart {
-					levels = append(levels, scanCXLevelStrings(sc))
-					continue
+					if len(levels) < chartMaxCategoryLevels && *budget > 0 {
+						*budget--
+						levels = append(levels, scanCXLevelStrings(sc, budget))
+						continue
+					}
+				} else if len(levels) < chartMaxCategoryLevels && *budget > 0 {
+					*budget--
+					levels = append(levels, nil)
 				}
 			}
 			if sc.kind == xmlStart {
@@ -10667,9 +12790,9 @@ func scanCXStrDim(sc *xmlScanner) (string, [][]string) {
 }
 
 // scanCXLevelStrings 扫描<cx:lvl>中按idx索引的<cx:pt>文本数组
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
 // 返回: []string 按索引对齐的字符串切片
-func scanCXLevelStrings(sc *xmlScanner) []string {
+func scanCXLevelStrings(sc *xmlScanner, budget *int) []string {
 	var out []string
 	depth := 1
 	for depth > 0 && sc.next() {
@@ -10681,13 +12804,11 @@ func scanCXLevelStrings(sc *xmlScanner) []string {
 				if sc.kind == xmlStart {
 					txt = sc.readElementText()
 				}
-				if idx >= 0 && idx < 100000 {
-					if int(idx) >= len(out) {
-						next := make([]string, int(idx)+1)
-						copy(next, out)
+				if idx >= 0 && idx < chartMaxPointIndex {
+					if next, grown := chartGrowStringSlice(out, int(idx)+1, budget); grown {
 						out = next
+						out[int(idx)] = strings.TrimSpace(txt)
 					}
-					out[int(idx)] = strings.TrimSpace(txt)
 				}
 				continue
 			}
@@ -10702,9 +12823,9 @@ func scanCXLevelStrings(sc *xmlScanner) []string {
 }
 
 // scanCXNumDim 扫描<cx:numDim>公式与<cx:pt>浮点数值数组
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
 // 返回: string 数值单元格公式, []float64 浮点数值切片, []bool 有效数值掩码
-func scanCXNumDim(sc *xmlScanner) (string, []float64, []bool) {
+func scanCXNumDim(sc *xmlScanner, budget *int) (string, []float64, []bool) {
 	var formula string
 	var vals []float64
 	var valid []bool
@@ -10724,17 +12845,13 @@ func scanCXNumDim(sc *xmlScanner) (string, []float64, []bool) {
 				if sc.kind == xmlStart {
 					raw = sc.readElementText()
 				}
-				if idx >= 0 && idx < 100000 {
-					if int(idx) >= len(vals) {
-						nv := make([]float64, int(idx)+1)
-						nm := make([]bool, int(idx)+1)
-						copy(nv, vals)
-						copy(nm, valid)
+				if idx >= 0 && idx < chartMaxPointIndex {
+					if nv, nm, grown := chartGrowNumSlices(vals, valid, int(idx)+1, budget); grown {
 						vals, valid = nv, nm
-					}
-					if fv, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0) {
-						vals[int(idx)] = fv
-						valid[int(idx)] = true
+						if fv, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0) {
+							vals[int(idx)] = fv
+							valid[int(idx)] = true
+						}
 					}
 				}
 				continue
@@ -10750,8 +12867,8 @@ func scanCXNumDim(sc *xmlScanner) (string, []float64, []bool) {
 }
 
 // scanCXChartBody 扫描<cx:chart>标题、图例与<cx:plotArea>系列和坐标轴集合
-// 入参: sc XML流式扫描器, cx 目标扩展图表空间模型指针
-func scanCXChartBody(sc *xmlScanner, cx *cxChartSpace) {
+// 入参: sc XML流式扫描器, cx 目标扩展图表空间模型指针, budget 单图剩余数据点预算指针
+func scanCXChartBody(sc *xmlScanner, cx *cxChartSpace, budget *int) {
 	depth := 1
 	for depth > 0 && sc.next() {
 		switch sc.kind {
@@ -10772,22 +12889,38 @@ func scanCXChartBody(sc *xmlScanner, cx *cxChartSpace) {
 						lg.overlay = parseXMLBoolAttr(ov)
 					}
 					if sc.kind == xmlStart {
-						sc.skipElement()
+						lDepth := 1
+						for lDepth > 0 && sc.next() {
+							switch sc.kind {
+							case xmlStart, xmlSelfClose:
+								if lDepth == 1 {
+									switch string(sc.local) {
+									case "spPr":
+										lg.hasSP = true
+										lg.spPr = scanDMLShapeProps(sc)
+										continue
+									case "txPr":
+										lg.txPr = scanChartTextProps(sc)
+										continue
+									}
+								}
+								if sc.kind == xmlStart {
+									lDepth++
+								}
+							case xmlEnd:
+								lDepth--
+							}
+						}
 					}
 					cx.legend = lg
 					continue
 				}
 			case "series":
-				cx.series = append(cx.series, scanCXSeries(sc))
+				cx.series = append(cx.series, scanCXSeries(sc, budget))
 				continue
 			case "axis":
-				ax := scanCXAxis(sc)
-				if ax != nil {
-					if ax.isVal {
-						cx.valAxis = ax
-					} else {
-						cx.catAxis = ax
-					}
+				if ax := scanCXAxis(sc); ax != nil {
+					cx.axes = append(cx.axes, ax)
 				}
 				continue
 			case "spPr":
@@ -10804,6 +12937,77 @@ func scanCXChartBody(sc *xmlScanner, cx *cxChartSpace) {
 			depth--
 		}
 	}
+	cxBindAxes(cx)
+}
+
+// cxBindAxes 依据各系列cx:axisId绑定关系精确分配主分类轴、主数值轴与次数值轴并在缺省时按轴列表顺序回退
+// 入参: cx 扩展图表空间模型指针
+func cxBindAxes(cx *cxChartSpace) {
+	if cx == nil || len(cx.axes) == 0 {
+		return
+	}
+	axByID := make(map[int64]*cxAxis, len(cx.axes))
+	for _, ax := range cx.axes {
+		if ax != nil && ax.hasID {
+			axByID[ax.id] = ax
+		}
+	}
+	for _, s := range cx.series {
+		if strings.EqualFold(s.layoutID, "paretoLine") {
+			continue
+		}
+		for _, id := range s.axisIDs {
+			ax := axByID[id]
+			if ax == nil {
+				continue
+			}
+			if ax.isVal {
+				if cx.valAxis == nil {
+					cx.valAxis = ax
+				}
+			} else if cx.catAxis == nil {
+				cx.catAxis = ax
+			}
+		}
+	}
+	for _, s := range cx.series {
+		isSec := strings.EqualFold(s.layoutID, "paretoLine")
+		for _, id := range s.axisIDs {
+			ax := axByID[id]
+			if ax == nil {
+				continue
+			}
+			if !ax.isVal {
+				if cx.catAxis == nil {
+					cx.catAxis = ax
+				}
+				continue
+			}
+			if isSec {
+				if cx.secValAxis == nil && ax != cx.valAxis {
+					cx.secValAxis = ax
+				}
+			} else if cx.valAxis != nil && ax != cx.valAxis && cx.secValAxis == nil {
+				cx.secValAxis = ax
+			}
+		}
+	}
+	for _, ax := range cx.axes {
+		if ax == nil {
+			continue
+		}
+		if !ax.isVal {
+			if cx.catAxis == nil {
+				cx.catAxis = ax
+			}
+		} else {
+			if cx.valAxis == nil && ax != cx.secValAxis {
+				cx.valAxis = ax
+			} else if cx.secValAxis == nil && ax != cx.valAxis {
+				cx.secValAxis = ax
+			}
+		}
+	}
 }
 
 // scanCXAxis 扫描<cx:axis>扩展图表坐标轴的类型、标题、刻度极值、格式、线条样式与网格线配置
@@ -10811,6 +13015,10 @@ func scanCXChartBody(sc *xmlScanner, cx *cxChartSpace) {
 // 返回: *cxAxis 解析出的扩展坐标轴结构
 func scanCXAxis(sc *xmlScanner) *cxAxis {
 	ax := &cxAxis{}
+	if id, ok := parseIntBytes(attrOrEmpty(sc, "id")); ok {
+		ax.id = id
+		ax.hasID = true
+	}
 	if h, ok := sc.attrString("hidden"); ok {
 		ax.hidden = parseXMLBoolAttr(h)
 	}
@@ -10837,11 +13045,40 @@ func scanCXAxis(sc *xmlScanner) *cxAxis {
 						ax.hasMajorUnit = true
 						ax.majorUnit = v
 					}
+					if v, ok := chartParseFiniteFloatBytes(attrOrEmpty(sc, "logBase")); ok && v >= 2 {
+						ax.logBase = v
+					}
 				case "catScaling":
 					ax.isVal = false
+					if d, ok := sc.attrString("date"); ok && parseXMLBoolAttr(d) {
+						ax.isDate = true
+					}
+					if u := sc.attrValue("baseTimeUnit"); u != "" {
+						ax.isDate = true
+						ax.baseTimeUnit = u
+					}
+				case "dateScaling":
+					ax.isVal = false
+					ax.isDate = true
+					if u := sc.attrValue("baseTimeUnit"); u != "" {
+						ax.baseTimeUnit = u
+					}
+					if v, ok := chartParseFiniteFloatBytes(attrOrEmpty(sc, "min")); ok {
+						ax.hasMin = true
+						ax.min = v
+					}
+					if v, ok := chartParseFiniteFloatBytes(attrOrEmpty(sc, "max")); ok {
+						ax.hasMax = true
+						ax.max = v
+					}
+					if v, ok := chartParseFiniteFloatBytes(attrOrEmpty(sc, "majorUnit")); ok && v > 0 {
+						ax.hasMajorUnit = true
+						ax.majorUnit = v
+					}
 				case "title":
 					if t := scanCXTitle(sc); t != nil {
 						ax.title = t.text
+						ax.titleTxPr = t.txPr
 					}
 					continue
 				case "majorGridlines":
@@ -10860,6 +13097,9 @@ func scanCXAxis(sc *xmlScanner) *cxAxis {
 					ax.hasSP = true
 					ax.spPr = scanDMLShapeProps(sc)
 					continue
+				case "txPr":
+					ax.txPr = scanChartTextProps(sc)
+					continue
 				case "numFmt":
 					if fc := sc.attrValue("formatCode"); fc != "" {
 						ax.numFmt = fc
@@ -10876,7 +13116,7 @@ func scanCXAxis(sc *xmlScanner) *cxAxis {
 	return ax
 }
 
-// scanCXTitle 扫描<cx:title>扩展图表标题文本
+// scanCXTitle 扫描<cx:title>扩展图表标题文本、图形属性与文字样式
 // 入参: sc XML流式扫描器
 // 返回: *chartTitle 解析出的图表标题结构
 func scanCXTitle(sc *xmlScanner) *chartTitle {
@@ -10896,12 +13136,23 @@ func scanCXTitle(sc *xmlScanner) *chartTitle {
 				if sc.kind == xmlStart {
 					txt, st := scanChartRichText(sc)
 					t.text = txt
-					t.txPr = st
+					t.txPr = mergeChartTextStyle(t.txPr, st)
 					continue
 				}
 			case "v":
 				if sc.kind == xmlStart {
 					t.text = strings.TrimSpace(sc.readElementText())
+					continue
+				}
+			case "spPr":
+				if depth == 1 {
+					t.hasSP = true
+					t.spPr = scanDMLShapeProps(sc)
+					continue
+				}
+			case "txPr":
+				if depth == 1 {
+					t.txPr = mergeChartTextStyle(t.txPr, scanChartTextProps(sc))
 					continue
 				}
 			}
@@ -10946,9 +13197,9 @@ func scanCXDataPoint(sc *xmlScanner) *cxDataPoint {
 }
 
 // scanCXSeries 扫描单个<cx:series>的全部布局属性、数据点样式、瀑布连接线、直方溢箱、箱线可见性与标签配置
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
 // 返回: cxSeries 解析出的扩展图表系列结构
-func scanCXSeries(sc *xmlScanner) cxSeries {
+func scanCXSeries(sc *xmlScanner, budget *int) cxSeries {
 	ser := cxSeries{
 		layoutID:   sc.attrValue("layoutId"),
 		dataPoints: make(map[int]*cxDataPoint),
@@ -10965,7 +13216,7 @@ func scanCXSeries(sc *xmlScanner) cxSeries {
 			switch string(sc.local) {
 			case "tx":
 				if sc.kind == xmlStart {
-					ser.name, _, _ = scanChartTx(sc, chartTextStyle{})
+					ser.name, _, _ = scanChartTx(sc, chartTextStyle{}, budget)
 					continue
 				}
 			case "spPr":
@@ -10985,11 +13236,158 @@ func scanCXSeries(sc *xmlScanner) cxSeries {
 			case "dataLabels":
 				ser.hasDataLabels = true
 				ser.dataLabelPos = sc.attrValue("pos")
+				if sc.kind == xmlStart {
+					dlDepth := 1
+					for dlDepth > 0 && sc.next() {
+						switch sc.kind {
+						case xmlStart, xmlSelfClose:
+							if dlDepth == 1 {
+								switch string(sc.local) {
+								case "numFmt":
+									if fc := sc.attrValue("formatCode"); fc != "" {
+										ser.dataLabelNumFmt = fc
+									}
+								case "spPr":
+									ser.hasDataLabelSP = true
+									ser.dataLabelSP = scanDMLShapeProps(sc)
+									continue
+								case "txPr":
+									ser.dataLabelTxPr = scanChartTextProps(sc)
+									continue
+								case "separator":
+									if sc.kind == xmlStart {
+										ser.dataLabelSeparator = sc.readElementText()
+										continue
+									}
+								case "visibility":
+									if v, ok := sc.attrString("value"); ok {
+										ser.showVal = parseXMLBoolAttr(v)
+									}
+									if v, ok := sc.attrString("categoryName"); ok {
+										ser.showCat = parseXMLBoolAttr(v)
+									}
+									if v, ok := sc.attrString("seriesName"); ok {
+										ser.showSer = parseXMLBoolAttr(v)
+									}
+									if v, ok := sc.attrString("percentage"); ok {
+										ser.showPercent = parseXMLBoolAttr(v)
+									}
+									if v, ok := sc.attrString("leaderLines"); ok {
+										ser.showLeaderLines = parseXMLBoolAttr(v)
+									}
+								}
+							}
+							if sc.kind == xmlStart {
+								dlDepth++
+							}
+						case xmlEnd:
+							dlDepth--
+						}
+					}
+					continue
+				}
+			case "geography":
+				if v := sc.attrValue("projectionType"); v != "" {
+					ser.geoProjection = v
+				}
+				if v := sc.attrValue("viewedRegionType"); v != "" {
+					ser.geoViewedRegion = v
+				}
+				if v := sc.attrValue("cultureLanguage"); v != "" {
+					ser.geoCultureLang = v
+				}
+				if v := sc.attrValue("cultureRegion"); v != "" {
+					ser.geoCultureRegion = v
+				}
+			case "geoCache":
+				ser.hasGeoCache = true
+				if sc.kind == xmlStart {
+					ser.geoCacheRaw = strings.TrimSpace(chartReadInnerXML(sc))
+					continue
+				}
+			case "colorMappingType":
+				if v := sc.attrValue("val"); v != "" {
+					ser.colorMapMode = v
+				} else if v := sc.attrValue("type"); v != "" {
+					ser.colorMapMode = v
+				}
+			case "valueColorPositions":
+				if c, ok := parseIntBytes(attrOrEmpty(sc, "count")); ok {
+					if c == 3 && ser.colorMapMode == "" {
+						ser.colorMapMode = "diverging"
+					} else if c == 2 && ser.colorMapMode == "" {
+						ser.colorMapMode = "sequential"
+					}
+				}
+			case "valueColors":
+				if sc.kind == xmlStart {
+					vcDepth := 1
+					for vcDepth > 0 && sc.next() {
+						switch sc.kind {
+						case xmlStart, xmlSelfClose:
+							if vcDepth == 1 {
+								var targetClr *dmlColorSpec
+								var targetHas *bool
+								switch string(sc.local) {
+								case "minColor":
+									targetClr = &ser.minColor
+									targetHas = &ser.hasMinColor
+								case "midColor":
+									targetClr = &ser.midColor
+									targetHas = &ser.hasMidColor
+								case "maxColor":
+									targetClr = &ser.maxColor
+									targetHas = &ser.hasMaxColor
+								}
+								if targetClr != nil && sc.kind == xmlStart {
+									cDepth := 1
+									for cDepth > 0 && sc.next() {
+										switch sc.kind {
+										case xmlStart, xmlSelfClose:
+											if cDepth == 1 && isDMLColorTag(sc.local) {
+												*targetClr = scanDMLColorElement(sc)
+												if targetClr.Kind != dmlColorNone {
+													*targetHas = true
+												}
+												continue
+											}
+											if sc.kind == xmlStart {
+												cDepth++
+											}
+										case xmlEnd:
+											cDepth--
+										}
+									}
+									continue
+								}
+							}
+							if sc.kind == xmlStart {
+								vcDepth++
+							}
+						case xmlEnd:
+							vcDepth--
+						}
+					}
+					continue
+				}
 			case "dataId":
 				ser.dataID = sc.attrValue("val")
+			case "axisId":
+				if id, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok {
+					ser.axisIDs = append(ser.axisIDs, id)
+				} else if sc.kind == xmlStart {
+					if id, err := strconv.ParseInt(strings.TrimSpace(sc.readElementText()), 10, 64); err == nil {
+						ser.axisIDs = append(ser.axisIDs, id)
+					}
+					continue
+				}
+			case "aggregation":
+				ser.binByCategory = true
 			case "connectorLines":
-				ser.hasConnectorLines = true
-				ser.showConnectorLines = true
+				if !ser.hasConnectorLines {
+					ser.hasConnectorLines = true
+					ser.showConnectorLines = true
+				}
 				if sc.kind == xmlStart {
 					ser.hasConnectorSP = true
 					ser.connectorSP = scanChartContainerSP(sc)
@@ -11171,15 +13569,23 @@ func cxResolvePointStyle(ser cxSeries, ptIdx int, fallbackCol gfxgo.Color, rect 
 	return fillP, fillCol, st, eff
 }
 
-// cxFormatDataLabel 按系列数据标签可见性开关拼接展示文本
-// 入参: ser 扩展系列结构, cat 分类名称, val 数值, numFmt 数字格式代码
+// cxFormatDataLabel 按系列数据标签可见性开关、数字格式、占比与分隔符拼接展示文本
+// 入参: ser 扩展系列结构, cat 分类名称, val 数值, pct 占比(0至1), hasPct 是否存在有效占比, numFmt 回退数字格式代码
 // 返回: string 拼装后的数据标签文本
-func cxFormatDataLabel(ser cxSeries, cat string, val float64, numFmt string) string {
-	if !ser.showVal && !ser.showCat && !ser.showSer {
+func cxFormatDataLabel(ser cxSeries, cat string, val, pct float64, hasPct bool, numFmt string) string {
+	if !ser.hasDataLabels || (!ser.showVal && !ser.showCat && !ser.showSer && !ser.showPercent) {
 		return ""
 	}
-	if numFmt == "" {
-		numFmt = "General"
+	effFmt := strings.TrimSpace(ser.dataLabelNumFmt)
+	if effFmt == "" {
+		effFmt = numFmt
+	}
+	if effFmt == "" {
+		effFmt = "General"
+	}
+	sep := ser.dataLabelSeparator
+	if sep == "" {
+		sep = ", "
 	}
 	var parts []string
 	if ser.showSer && ser.name != "" {
@@ -11189,12 +13595,49 @@ func cxFormatDataLabel(ser cxSeries, cat string, val float64, numFmt string) str
 		parts = append(parts, cat)
 	}
 	if ser.showVal {
-		parts = append(parts, formatChartNumber(val, numFmt))
+		parts = append(parts, formatChartNumber(val, effFmt))
 	}
-	return strings.Join(parts, ", ")
+	if ser.showPercent && hasPct {
+		pctFmt := "0%"
+		if strings.Contains(effFmt, "%") {
+			pctFmt = effFmt
+		}
+		parts = append(parts, formatChartNumber(pct, pctFmt))
+	}
+	return strings.Join(parts, sep)
 }
 
-// cxBuildScaleFromAxis 使用cx.valAxis的min/max/majorUnit求解数值轴刻度结构
+// cxDrawStyledDataLabel 按系列cx:dataLabels的txPr、spPr与引线配置绘制单个ChartEx数据标签
+// 入参: ser 扩展系列结构, lbl 文本内容, anchorPt 数据点锚点, lx,ly 标签坐标, hAl,vAl 对齐方式, defCol 默认文字色, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
+func cxDrawStyledDataLabel(ser cxSeries, lbl string, anchorPt gfxgo.Point, lx, ly float64, hAl, vAl string, defCol gfxgo.Color, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
+	if lbl == "" {
+		return
+	}
+	fam, sz, bold, italic, col, rot := chartResolveTextStyle(chartTextStyle{}, ser.dataLabelTxPr, chartDefaultLabelPt, false, defCol, theme, clrMap)
+	if ser.showLeaderLines && math.Hypot(lx-anchorPt.X, ly-anchorPt.Y) > 6.0 {
+		var lpb gfxgo.PathBuilder
+		lpb.MoveTo(anchorPt)
+		lpb.LineTo(gfxgo.Pt(lx, ly))
+		*out = append(*out, SceneElement{
+			Kind: SceneElementPath,
+			Path: &ScenePath{
+				Path:    lpb.Build(),
+				Stroke:  &SceneStroke{Paint: SolidScenePaint(rgb8Color(0xA6, 0xA6, 0xA6)), Width: 0.65, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8},
+				Matrix:  gfxgo.Identity(),
+				Opacity: 1,
+			},
+		})
+	}
+	if ser.hasDataLabelSP {
+		tw, th := chartMeasureTextBox(fonts, fam, bold, italic, sz, lbl)
+		bb := chartLabelBBox(lx, ly, tw, th, hAl, vAl)
+		box := gfxgo.RectXYWH(bb.Min.X-2.5, bb.Min.Y-1.5, bb.Width()+5.0, bb.Height()+3.0)
+		chartDrawRectBox(box, 2.0, true, ser.dataLabelSP, nil, nil, 0, theme, clrMap, out)
+	}
+	chartDrawTextAligned(lbl, lx, ly, hAl, vAl, rot, fam, sz, bold, italic, col, fonts, out)
+}
+
+// cxBuildScaleFromAxis 使用cx.valAxis的min/max/majorUnit/logBase求解数值轴刻度结构
 // 入参: dMin 数据最小值, dMax 数据最大值, includeZero 是否强制包含零点, valAx 扩展数值轴配置指针
 // 返回: chartAxisScale 求解后的数值轴刻度结构
 func cxBuildScaleFromAxis(dMin, dMax float64, includeZero bool, valAx *cxAxis) chartAxisScale {
@@ -11208,45 +13651,100 @@ func cxBuildScaleFromAxis(dMin, dMax float64, includeZero bool, valAx *cxAxis) c
 		max:          valAx.max,
 		hasMajorUnit: valAx.hasMajorUnit,
 		majorUnit:    valAx.majorUnit,
+		logBase:      valAx.logBase,
 		numFmt:       valAx.numFmt,
+	}
+	if ax.logBase >= 2 {
+		includeZero = false
+		if dMin <= 0 {
+			dMin = 1
+		}
+		if dMax <= dMin {
+			dMax = dMin * ax.logBase
+		}
 	}
 	return computeNiceAxisScale(dMin, dMax, includeZero, ax)
 }
 
-// cxComputePlotRect 根据valAxis与catAxis显隐、标题与刻度标签宽度计算精确绘图矩形
+// chartReadInnerXML 读取当前已进入开始标签内的原始内部XML字符串并消耗至对应结束标签
+// 入参: sc XML流式扫描器
+// 返回: string 原始内部XML内容
+func chartReadInnerXML(sc *xmlScanner) string {
+	if sc.kind != xmlStart {
+		return ""
+	}
+	start := sc.pos
+	end := start
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart:
+			depth++
+		case xmlEnd:
+			depth--
+			if depth == 0 {
+				end = sc.tagStart
+			}
+		}
+	}
+	if start < 0 || end < start || end > len(sc.data) {
+		return ""
+	}
+	return string(sc.data[start:end])
+}
+
+// cxComputePlotRect 根据valAxis与catAxis显隐、字体样式、标题样式与刻度标签宽度计算精确绘图矩形
 // 入参: avail 可用矩形区域, ySc Y轴刻度结构, valAx 扩展数值轴指针, catAx 扩展分类轴指针, rightExtra 右侧额外留白(如帕累托副轴), theme 文档主题数据, fonts 字体目录
 // 返回: gfxgo.Rect 计算后的内部绘图区矩形
 func cxComputePlotRect(avail gfxgo.Rect, ySc chartAxisScale, valAx, catAx *cxAxis, rightExtra float64, theme *themeData, fonts *fontCatalog) gfxgo.Rect {
-	fam := chartResolveDefaultFonts(theme)
+	defCol := rgb8Color(0x59, 0x59, 0x59)
 	leftPad := 12.0
 	if valAx == nil || !valAx.hidden {
 		nf := "General"
-		if valAx != nil && valAx.numFmt != "" {
-			nf = valAx.numFmt
+		var valTx chartTextStyle
+		if valAx != nil {
+			if valAx.numFmt != "" {
+				nf = valAx.numFmt
+			}
+			valTx = valAx.txPr
 		}
+		vFam, vSz, vBold, vItalic, _, _ := chartResolveTextStyle(chartTextStyle{}, valTx, chartDefaultAxisPt, false, defCol, theme, nil)
 		maxLblW := 24.0
 		for _, tv := range ySc.ticks {
-			w := chartMeasureLine(fonts, fam, false, false, chartDefaultAxisPt, formatChartNumber(tv, nf))
+			w := chartMeasureLine(fonts, vFam, vBold, vItalic, vSz, formatChartNumber(tv, nf))
 			if w > maxLblW {
 				maxLblW = w
 			}
 		}
 		leftPad = maxLblW + 10.0
 		if valAx != nil && strings.TrimSpace(valAx.title) != "" {
-			leftPad += chartDefaultAxisPt*1.4 + 6.0
+			_, vtSz, _, _, _, _ := chartResolveTextStyle(chartTextStyle{}, valAx.titleTxPr, chartDefaultAxisPt+0.8, true, rgb8Color(0x40, 0x40, 0x40), theme, nil)
+			leftPad += vtSz*1.4 + 8.0
 		}
 	}
-	if leftPad > avail.Width()*0.34 {
-		leftPad = avail.Width() * 0.34
+	if leftPad > avail.Width()*0.40 {
+		leftPad = avail.Width() * 0.40
 	}
 	botPad := 8.0
 	if catAx == nil || !catAx.hidden {
-		botPad = 24.0
+		var catTx chartTextStyle
+		if catAx != nil {
+			catTx = catAx.txPr
+		}
+		_, cSz, _, _, _, _ := chartResolveTextStyle(chartTextStyle{}, catTx, chartDefaultAxisPt, false, defCol, theme, nil)
+		botPad = math.Max(24.0, cSz*1.6+8.0)
 		if catAx != nil && strings.TrimSpace(catAx.title) != "" {
-			botPad += chartDefaultAxisPt*1.4 + 4.0
+			_, ctSz, _, _, _, _ := chartResolveTextStyle(chartTextStyle{}, catAx.titleTxPr, chartDefaultAxisPt+0.8, true, rgb8Color(0x40, 0x40, 0x40), theme, nil)
+			botPad += ctSz*1.4 + 6.0
 		}
 	}
+	if botPad > avail.Height()*0.42 {
+		botPad = avail.Height() * 0.42
+	}
 	rightPad := math.Max(10.0, rightExtra)
+	if rightPad > avail.Width()*0.38 {
+		rightPad = avail.Width() * 0.38
+	}
 	topPad := 10.0
 	return gfxgo.RectXYWH(
 		avail.Min.X+leftPad,
@@ -11276,6 +13774,11 @@ func renderCXChartSpace(cx *cxChartSpace, theme *themeData, clrMap map[string]st
 	if cx.title != nil && strings.TrimSpace(cx.title.text) != "" {
 		fam, sz, bold, italic, col, rot := chartResolveTextStyle(chartTextStyle{}, cx.title.txPr, chartDefaultTitlePt, true, rgb8Color(0x40, 0x40, 0x40), theme, clrMap)
 		th := sz*1.3 + 6.0
+		if cx.title.hasSP {
+			tw, thBox := chartMeasureTextBox(fonts, fam, bold, italic, sz, cx.title.text)
+			box := gfxgo.RectXYWH(avail.Center().X-tw*0.5-6.0, avail.Min.Y+(th-thBox)*0.5-2.0, tw+12.0, thBox+4.0)
+			chartDrawRectBox(box, 2.0, true, cx.title.spPr, nil, nil, 0, theme, clrMap, &out)
+		}
 		chartDrawTextAligned(cx.title.text, avail.Center().X, avail.Min.Y+th*0.5, "ctr", "mid", rot, fam, sz, bold, italic, col, fonts, &out)
 		if !cx.title.overlay {
 			avail.Min.Y += th + 2.0
@@ -11388,7 +13891,6 @@ func renderCXWaterfall(cx *cxChartSpace, theme *themeData, clrMap map[string]str
 	sc := cxBuildScaleFromAxis(dMin, dMax, true, cx.valAxis)
 	plotRect := cxComputePlotRect(avail, sc, cx.valAxis, cx.catAxis, 10.0, theme, fonts)
 	drawCXAxisFrame(plotRect, sc, cats, maxN, cx.valAxis, cx.catAxis, theme, clrMap, fonts, out)
-	fam := chartResolveDefaultFonts(theme)
 	numFmt := "General"
 	if cx.valAxis != nil && cx.valAxis.numFmt != "" {
 		numFmt = cx.valAxis.numFmt
@@ -11440,8 +13942,22 @@ func renderCXWaterfall(cx *cxChartSpace, theme *themeData, clrMap map[string]str
 			if i < len(dt.cats) {
 				catName = dt.cats[i]
 			}
-			if lbl := cxFormatDataLabel(ser, catName, v, numFmt); lbl != "" {
-				chartDrawTextAligned(lbl, cxPos, rect.Min.Y-2.0, "ctr", "bot", 0, fam, chartDefaultLabelPt, false, false, rgb8Color(0x40, 0x40, 0x40), fonts, out)
+			wfTot := 0.0
+			for _, wv := range dt.vals {
+				wfTot += math.Abs(wv)
+			}
+			pct := 0.0
+			if wfTot > 1e-12 {
+				pct = math.Abs(v) / wfTot
+			}
+			if ser.hasDataLabels {
+				if lbl := cxFormatDataLabel(ser, catName, v, pct, wfTot > 1e-12, numFmt); lbl != "" {
+					ly := rect.Min.Y - 2.0
+					if ser.showLeaderLines {
+						ly = rect.Min.Y - 10.0
+					}
+					cxDrawStyledDataLabel(ser, lbl, gfxgo.Pt(cxPos, rect.Min.Y), cxPos, ly, "ctr", "bot", rgb8Color(0x40, 0x40, 0x40), theme, clrMap, fonts, out)
+				}
 			}
 		}
 		if showConn {
@@ -11477,14 +13993,31 @@ func renderCXFunnel(cx *cxChartSpace, theme *themeData, clrMap map[string]string
 		if dt == nil || len(dt.vals) == 0 {
 			continue
 		}
-		n := len(dt.vals)
-		maxVal := 0.0
-		for _, v := range dt.vals {
-			if math.Abs(v) > maxVal {
-				maxVal = math.Abs(v)
-			}
+		type funnelItem struct {
+			origIdx int
+			val     float64
+			cat     string
 		}
-		if maxVal <= 1e-12 {
+		items := make([]funnelItem, 0, len(dt.vals))
+		maxVal := 0.0
+		funnelTot := 0.0
+		for i, v := range dt.vals {
+			if (i < len(dt.valValid) && !dt.valValid[i]) || !isFiniteFloat(v) {
+				continue
+			}
+			catName := ""
+			if i < len(dt.cats) {
+				catName = dt.cats[i]
+			}
+			items = append(items, funnelItem{origIdx: i, val: v, cat: catName})
+			av := math.Abs(v)
+			if av > maxVal {
+				maxVal = av
+			}
+			funnelTot += av
+		}
+		n := len(items)
+		if n == 0 || maxVal <= 1e-12 || !isFiniteFloat(maxVal) {
 			continue
 		}
 		segAvail := gfxgo.RectXYWH(avail.Min.X+float64(si)*subW, avail.Min.Y, subW, avail.Height())
@@ -11505,11 +14038,12 @@ func renderCXFunnel(cx *cxChartSpace, theme *themeData, clrMap map[string]string
 			rowH = 0
 		}
 		cxPos := barArea.Center().X
-		for i, v := range dt.vals {
+		for i, item := range items {
+			v := item.val
 			topW := barArea.Width() * (math.Abs(v) / maxVal)
 			botW := topW
 			if i+1 < n {
-				botW = barArea.Width() * (math.Abs(dt.vals[i+1]) / maxVal)
+				botW = barArea.Width() * (math.Abs(items[i+1].val) / maxVal)
 			}
 			y0 := barArea.Min.Y + float64(i)*(rowH+gap)
 			y1 := y0 + rowH
@@ -11521,25 +14055,29 @@ func renderCXFunnel(cx *cxChartSpace, theme *themeData, clrMap map[string]string
 			pb.LineTo(gfxgo.Pt(cxPos+botW*0.5, y1))
 			pb.LineTo(gfxgo.Pt(cxPos-botW*0.5, y1))
 			pb.Close()
-			col := chartPaletteColorStyled(si*n+i, cx.colorStyle, theme, clrMap, 2)
-			fillP, fillCol, st, eff := cxResolvePointStyle(ser, i, col, trapRect, nil, theme, clrMap)
+			col := chartPaletteColorStyled(si*n+item.origIdx, cx.colorStyle, theme, clrMap, 2)
+			fillP, fillCol, st, eff := cxResolvePointStyle(ser, item.origIdx, col, trapRect, nil, theme, clrMap)
 			*out = append(*out, SceneElement{
 				Kind: SceneElementPath,
 				Path: &ScenePath{Path: pb.Build(), Fill: fillP, FillRule: gfxgo.FillNonZero, Stroke: st, Matrix: gfxgo.Identity(), Opacity: 1, Effects: eff},
 			})
-			catName := ""
-			if i < len(dt.cats) {
-				catName = dt.cats[i]
-			}
+			catName := item.cat
 			if showCatAxis && catName != "" {
 				chartDrawTextAligned(catName, barArea.Min.X-6.0, (y0+y1)*0.5, "r", "mid", 0, fam, chartDefaultAxisPt, false, false, rgb8Color(0x40, 0x40, 0x40), fonts, out)
 			}
-			if lbl := cxFormatDataLabel(ser, catName, v, numFmt); lbl != "" {
-				tc := gfxgo.White
-				if colorLuminance(fillCol) >= 0.62 {
-					tc = rgb8Color(0x1F, 0x1F, 0x1F)
+			pct := 0.0
+			if isFiniteFloat(funnelTot) && funnelTot > 1e-12 {
+				pct = math.Abs(v) / funnelTot
+			}
+			if ser.hasDataLabels {
+				if lbl := cxFormatDataLabel(ser, catName, v, pct, isFiniteFloat(funnelTot) && funnelTot > 1e-12, numFmt); lbl != "" {
+					tc := gfxgo.White
+					if colorLuminance(fillCol) >= 0.62 {
+						tc = rgb8Color(0x1F, 0x1F, 0x1F)
+					}
+					midPt := gfxgo.Pt(cxPos, (y0+y1)*0.5)
+					cxDrawStyledDataLabel(ser, lbl, midPt, midPt.X, midPt.Y, "ctr", "mid", tc, theme, clrMap, fonts, out)
 				}
-				chartDrawTextAligned(lbl, cxPos, (y0+y1)*0.5, "ctr", "mid", 0, fam, chartDefaultLabelPt, true, false, tc, fonts, out)
 			}
 		}
 	}
@@ -11862,12 +14400,24 @@ func cxSquarifyLayout(vals []float64, rect gfxgo.Rect) []gfxgo.Rect {
 	return out
 }
 
-// cxNormalizeCategoryLevels 对ChartEx多级分类的上层稀疏<cx:lvl>执行同父分组向前继承补齐
+// cxNormalizeCategoryLevels 对ChartEx多级分类的上层稀疏<cx:lvl>执行防OOM预算约束与O(numLv*n)线性同父分组向前继承补齐
 // 入参: rawLevels 原始多级分类切片(0为最底层,末层为最顶层), n 数据点总数
 // 返回: [][]string 补齐后的多级分类切片副本
 func cxNormalizeCategoryLevels(rawLevels [][]string, n int) [][]string {
 	numLv := len(rawLevels)
 	if numLv == 0 || n <= 0 {
+		return nil
+	}
+	if numLv > chartMaxCategoryLevels {
+		numLv = chartMaxCategoryLevels
+	}
+	if uint64(n) > chartMaxCategoryMatrixCells {
+		return nil
+	}
+	if maxLv := int(chartMaxCategoryMatrixCells / uint64(n)); numLv > maxLv {
+		numLv = maxLv
+	}
+	if numLv <= 0 {
 		return nil
 	}
 	norm := make([][]string, numLv)
@@ -11878,20 +14428,21 @@ func cxNormalizeCategoryLevels(rawLevels [][]string, n int) [][]string {
 		}
 		norm[lv] = row
 	}
+	if numLv <= 1 || n <= 1 {
+		return norm
+	}
+	sameParent := make([]bool, n)
+	for i := 1; i < n; i++ {
+		sameParent[i] = true
+	}
 	for lv := numLv - 1; lv >= 1; lv-- {
+		row := norm[lv]
 		for i := 1; i < n; i++ {
-			if norm[lv][i] != "" || norm[lv][i-1] == "" {
-				continue
+			if row[i] == "" && row[i-1] != "" && sameParent[i] {
+				row[i] = row[i-1]
 			}
-			sameOuter := true
-			for outer := lv + 1; outer < numLv; outer++ {
-				if norm[outer][i] != norm[outer][i-1] {
-					sameOuter = false
-					break
-				}
-			}
-			if sameOuter {
-				norm[lv][i] = norm[lv][i-1]
+			if sameParent[i] && row[i] != row[i-1] {
+				sameParent[i] = false
 			}
 		}
 	}
@@ -12133,6 +14684,9 @@ func renderCXSunburst(cx *cxChartSpace, theme *themeData, clrMap map[string]stri
 	}
 	levels = cxNormalizeCategoryLevels(levels, n)
 	numRings := len(levels)
+	if numRings == 0 {
+		return
+	}
 	ringStart := maxR * 0.20
 	if numRings > 5 {
 		ringStart = maxR * 0.14
@@ -12279,7 +14833,7 @@ func cxComputeHistogramBins(ser cxSeries, dt *cxDataTable) ([]float64, []string)
 	var validVals []float64
 	var validCats []string
 	for i, v := range dt.vals {
-		if i < len(dt.valValid) && !dt.valValid[i] {
+		if (i < len(dt.valValid) && !dt.valValid[i]) || !isFiniteFloat(v) {
 			continue
 		}
 		validVals = append(validVals, v)
@@ -12311,6 +14865,12 @@ func cxComputeHistogramBins(ser cxSeries, dt *cxDataTable) ([]float64, []string)
 		}
 		return outV, order
 	}
+	hasUnder := ser.hasUnderflowBin && isFiniteFloat(ser.underflowBin)
+	hasOver := ser.hasOverflowBin && isFiniteFloat(ser.overflowBin)
+	bw := ser.binWidth
+	if !isFiniteFloat(bw) || bw <= 0 {
+		bw = 0
+	}
 	hasNonEmptyCats := false
 	for _, c := range validCats {
 		if strings.TrimSpace(c) != "" {
@@ -12318,7 +14878,7 @@ func cxComputeHistogramBins(ser cxSeries, dt *cxDataTable) ([]float64, []string)
 			break
 		}
 	}
-	if hasNonEmptyCats && !ser.hasOverflowBin && !ser.hasUnderflowBin && ser.binCount <= 0 && ser.binWidth <= 0 {
+	if hasNonEmptyCats && !hasOver && !hasUnder && ser.binCount <= 0 && bw <= 0 {
 		cats := make([]string, len(validVals))
 		for i := range validVals {
 			if validCats[i] != "" {
@@ -12339,45 +14899,67 @@ func cxComputeHistogramBins(ser cxSeries, dt *cxDataTable) ([]float64, []string)
 		}
 	}
 	loBound, hiBound := minV, maxV
-	if ser.hasUnderflowBin && ser.underflowBin > loBound {
+	if hasUnder {
 		loBound = ser.underflowBin
 	}
-	if ser.hasOverflowBin && ser.overflowBin < hiBound {
+	if hasOver {
 		hiBound = ser.overflowBin
 	}
-	if hiBound < loBound {
-		hiBound = loBound + 1
+	degenerateMid := hasUnder && hasOver && ser.overflowBin <= ser.underflowBin
+	if !degenerateMid {
+		halfDiff := hiBound*0.5 - loBound*0.5
+		if halfDiff <= 0.5e-12 {
+			step := 1.0
+			if bw > 0 {
+				step = bw
+			}
+			if hasOver && !hasUnder {
+				if cand := hiBound - step; isFiniteFloat(cand) && cand < hiBound {
+					loBound = cand
+				}
+			} else if cand := loBound + step; isFiniteFloat(cand) && cand > loBound {
+				hiBound = cand
+			} else if cand := hiBound - step; isFiniteFloat(cand) && cand < hiBound {
+				loBound = cand
+			}
+		}
 	}
-	span := hiBound - loBound
-	if span <= 1e-12 {
-		span = 1
+	halfSpan := hiBound*0.5 - loBound*0.5
+	if !isFiniteFloat(halfSpan) || halfSpan <= 0.5e-12 {
+		halfSpan = 0.5
 	}
 	midBins := ser.binCount
-	bw := ser.binWidth
-	if ser.hasUnderflowBin && midBins > 1 {
+	if hasUnder && midBins > 1 {
 		midBins--
 	}
-	if ser.hasOverflowBin && midBins > 1 {
+	if hasOver && midBins > 1 {
 		midBins--
 	}
-	if bw > 0 {
-		if hiBound-loBound <= 1e-12 {
+	var halfBW float64
+	if degenerateMid {
+		midBins = 0
+	} else if bw > 0 {
+		if hiBound*0.5-loBound*0.5 <= 0.5e-12 {
 			midBins = 1
+			halfBW = bw * 0.5
 		} else {
-			midBins = int(math.Ceil((hiBound - loBound) / bw))
-		}
-		if midBins < 1 {
-			midBins = 1
-		}
-		if midBins > 10000 {
-			midBins = 10000
-			bw = span / float64(midBins)
+			rawBins := math.Ceil(halfSpan/(bw*0.5) - 1e-12)
+			if !isFiniteFloat(rawBins) || rawBins > 10000 {
+				midBins = 10000
+				halfBW = halfSpan / float64(midBins)
+			} else if rawBins < 1 {
+				midBins = 1
+				halfBW = bw * 0.5
+			} else {
+				midBins = int(rawBins)
+				halfBW = bw * 0.5
+			}
 		}
 	} else if midBins > 0 {
 		if midBins > 10000 {
 			midBins = 10000
 		}
-		bw = span / float64(midBins)
+		halfBW = halfSpan / float64(midBins)
 	} else {
 		midBins = int(math.Ceil(math.Log2(float64(len(validVals))) + 1.0))
 		if midBins < 1 {
@@ -12386,29 +14968,44 @@ func cxComputeHistogramBins(ser cxSeries, dt *cxDataTable) ([]float64, []string)
 		if midBins > 50 {
 			midBins = 50
 		}
-		bw = span / float64(midBins)
+		halfBW = halfSpan / float64(midBins)
+	}
+	if midBins > 0 && (!isFiniteFloat(halfBW) || halfBW <= 0) {
+		halfBW = 0.5
 	}
 	var outCounts []float64
 	var outCats []string
 	underIdx := -1
-	if ser.hasUnderflowBin {
+	if hasUnder {
 		underIdx = len(outCounts)
 		outCounts = append(outCounts, 0)
 		outCats = append(outCats, "<="+formatChartNumber(ser.underflowBin, "General"))
 	}
 	midStart := len(outCounts)
+	binLo := make([]float64, midBins)
+	binHi := make([]float64, midBins)
 	for b := 0; b < midBins; b++ {
-		lo := loBound + float64(b)*bw
-		hi := lo + bw
+		inc0 := float64(b) * halfBW
+		lo := loBound + inc0 + inc0
+		if !isFiniteFloat(lo) {
+			lo = hiBound
+		}
+		inc1 := float64(b+1) * halfBW
+		hi := loBound + inc1 + inc1
+		if !isFiniteFloat(hi) || (hasOver && b == midBins-1 && hi > hiBound) || (b == midBins-1 && hi > hiBound && bw <= 0) {
+			hi = hiBound
+		}
+		binLo[b] = lo
+		binHi[b] = hi
 		leftBr := "("
-		if b == 0 && !ser.hasUnderflowBin {
+		if b == 0 && !hasUnder {
 			leftBr = "["
 		}
 		outCounts = append(outCounts, 0)
 		outCats = append(outCats, fmt.Sprintf("%s%s, %s]", leftBr, formatChartNumber(lo, "General"), formatChartNumber(hi, "General")))
 	}
 	overIdx := -1
-	if ser.hasOverflowBin {
+	if hasOver {
 		overIdx = len(outCounts)
 		outCounts = append(outCounts, 0)
 		outCats = append(outCats, ">"+formatChartNumber(ser.overflowBin, "General"))
@@ -12422,17 +15019,22 @@ func cxComputeHistogramBins(ser cxSeries, dt *cxDataTable) ([]float64, []string)
 			outCounts[overIdx]++
 			continue
 		}
-		bi := int(math.Floor((v - loBound) / bw))
-		if bi < 0 {
+		if midBins == 0 {
+			continue
+		}
+		biF := math.Floor((v*0.5 - loBound*0.5) / halfBW)
+		var bi int
+		if !isFiniteFloat(biF) || biF <= 0 {
 			bi = 0
-		}
-		if bi >= midBins {
+		} else if biF >= float64(midBins-1) {
 			bi = midBins - 1
+		} else {
+			bi = int(biF)
 		}
-		for bi > 0 && v <= loBound+float64(bi)*bw+1e-12 {
+		for bi > 0 && v <= binLo[bi]+1e-12 {
 			bi--
 		}
-		for bi < midBins-1 && v > loBound+float64(bi+1)*bw+1e-12 {
+		for bi < midBins-1 && v > binHi[bi]+1e-12 {
 			bi++
 		}
 		outCounts[midStart+bi]++
@@ -12470,19 +15072,37 @@ func renderCXHistogramPareto(cx *cxChartSpace, theme *themeData, clrMap map[stri
 			continue
 		}
 		isHist := strings.EqualFold(s.layoutID, "histogram") || (isPareto && strings.EqualFold(s.layoutID, "paretoLine"))
+		hasBinCfg := s.binCount > 0 || s.binWidth > 0 || s.hasOverflowBin || s.hasUnderflowBin || s.binByCategory
 		var vals []float64
 		var cats []string
-		if isHist && !isPareto {
+		if (isHist && !isPareto) || (isPareto && hasBinCfg) {
 			vals, cats = cxComputeHistogramBins(s, dt)
 		} else {
-			vals = append([]float64(nil), dt.vals...)
-			cats = make([]string, len(vals))
-			for k := range vals {
-				if k < len(dt.cats) && dt.cats[k] != "" {
-					cats[k] = dt.cats[k]
-				} else {
-					cats[k] = strconv.Itoa(k + 1)
+			vals = make([]float64, 0, len(dt.vals))
+			cats = make([]string, 0, len(dt.vals))
+			var origIdxMap []int
+			for k, v := range dt.vals {
+				if (k < len(dt.valValid) && !dt.valValid[k]) || !isFiniteFloat(v) {
+					continue
 				}
+				vals = append(vals, v)
+				if k < len(dt.cats) && dt.cats[k] != "" {
+					cats = append(cats, dt.cats[k])
+				} else {
+					cats = append(cats, strconv.Itoa(k+1))
+				}
+				origIdxMap = append(origIdxMap, k)
+			}
+			if len(s.dataPoints) > 0 && len(origIdxMap) != len(dt.vals) {
+				remapped := make(map[int]*cxDataPoint, len(s.dataPoints))
+				for newIdx, origIdx := range origIdxMap {
+					if dp, ok := s.dataPoints[origIdx]; ok && dp != nil {
+						dpCopy := *dp
+						dpCopy.idx = newIdx
+						remapped[newIdx] = &dpCopy
+					}
+				}
+				s.dataPoints = remapped
 			}
 		}
 		if len(vals) > 0 {
@@ -12507,6 +15127,17 @@ func renderCXHistogramPareto(cx *cxChartSpace, theme *themeData, clrMap map[stri
 			sc[i] = primary.cats[idx]
 		}
 		primary.vals, primary.cats = sv, sc
+		if len(primary.ser.dataPoints) > 0 {
+			remapped := make(map[int]*cxDataPoint, len(primary.ser.dataPoints))
+			for newIdx, origIdx := range order {
+				if dp, ok := primary.ser.dataPoints[origIdx]; ok && dp != nil {
+					dpCopy := *dp
+					dpCopy.idx = newIdx
+					remapped[newIdx] = &dpCopy
+				}
+			}
+			primary.ser.dataPoints = remapped
+		}
 	}
 	maxN := 0
 	var cats []string
@@ -12519,6 +15150,9 @@ func renderCXHistogramPareto(cx *cxChartSpace, theme *themeData, clrMap map[stri
 			cats = bs.cats
 		}
 		for _, v := range bs.vals {
+			if !isFiniteFloat(v) {
+				continue
+			}
 			if v < dMin {
 				dMin = v
 			}
@@ -12528,9 +15162,45 @@ func renderCXHistogramPareto(cx *cxChartSpace, theme *themeData, clrMap map[stri
 		}
 	}
 	sc := cxBuildScaleFromAxis(dMin, dMax, true, cx.valAxis)
+	secMin, secMax := 0.0, 1.0
+	if isPareto && cx.secValAxis != nil {
+		if cx.secValAxis.hasMin && !math.IsNaN(cx.secValAxis.min) && !math.IsInf(cx.secValAxis.min, 0) {
+			secMin = cx.secValAxis.min
+		}
+		if cx.secValAxis.hasMax && !math.IsNaN(cx.secValAxis.max) && !math.IsInf(cx.secValAxis.max, 0) {
+			secMax = cx.secValAxis.max
+		}
+		if secMax <= secMin {
+			if !cx.secValAxis.hasMin && cx.secValAxis.hasMax {
+				secMin = secMax - 1.0
+			} else {
+				secMax = secMin + 1.0
+			}
+		}
+	}
 	rightPad := 12.0
-	if isPareto {
-		rightPad = 38.0
+	if isPareto && (cx.secValAxis == nil || !cx.secValAxis.hidden) {
+		secFmt := "0%"
+		var secTx chartTextStyle
+		if cx.secValAxis != nil {
+			if cx.secValAxis.numFmt != "" {
+				secFmt = cx.secValAxis.numFmt
+			}
+			secTx = cx.secValAxis.txPr
+		}
+		sFam, sSz, sBold, sItalic, _, _ := chartResolveTextStyle(chartTextStyle{}, secTx, chartDefaultAxisPt, false, rgb8Color(0x59, 0x59, 0x59), theme, clrMap)
+		maxSecW := 28.0
+		for i := 0; i <= 4; i++ {
+			pv := secMin + (secMax-secMin)*float64(i)*0.25
+			if w := chartMeasureLine(fonts, sFam, sBold, sItalic, sSz, formatChartNumber(pv, secFmt)); w > maxSecW {
+				maxSecW = w
+			}
+		}
+		rightPad = math.Max(40.0, maxSecW+12.0)
+		if cx.secValAxis != nil && strings.TrimSpace(cx.secValAxis.title) != "" {
+			_, stSz, _, _, _, _ := chartResolveTextStyle(chartTextStyle{}, cx.secValAxis.titleTxPr, chartDefaultAxisPt+0.8, true, rgb8Color(0x40, 0x40, 0x40), theme, clrMap)
+			rightPad = math.Max(rightPad, maxSecW+stSz*1.4+18.0)
+		}
 	}
 	plotRect := cxComputePlotRect(avail, sc, cx.valAxis, cx.catAxis, rightPad, theme, fonts)
 	drawCXAxisFrame(plotRect, sc, cats, maxN, cx.valAxis, cx.catAxis, theme, clrMap, fonts, out)
@@ -12547,12 +15217,12 @@ func renderCXHistogramPareto(cx *cxChartSpace, theme *themeData, clrMap map[stri
 		barW = slotW
 	}
 	zeroY := plotRect.Max.Y - plotRect.Height()*clamp01(mapChartAxisNorm(0, sc))
-	fam := chartResolveDefaultFonts(theme)
 	numFmt := "General"
 	if cx.valAxis != nil && cx.valAxis.numFmt != "" {
 		numFmt = cx.valAxis.numFmt
 	}
 	var paretoPts []gfxgo.Point
+	var paretoPcts []float64
 	paretoTotal := 0.0
 	if isPareto {
 		for _, v := range barSeries[0].vals {
@@ -12563,6 +15233,10 @@ func renderCXHistogramPareto(cx *cxChartSpace, theme *themeData, clrMap map[stri
 	for bsi, bs := range barSeries {
 		defCol := chartPaletteColorStyled(bs.serIdx, cx.colorStyle, theme, clrMap, 2)
 		defSt := &SceneStroke{Paint: SolidScenePaint(gfxgo.White), Width: 0.6, Cap: gfxgo.CapButt, Join: gfxgo.JoinMiter, MiterLimit: 8}
+		serTot := 0.0
+		for _, bv := range bs.vals {
+			serTot += math.Abs(bv)
+		}
 		for i, v := range bs.vals {
 			groupLeft := plotRect.Min.X + (float64(i)+0.5)*colW - groupW*0.5
 			cxPos := groupLeft + (float64(bsi)+0.5)*slotW
@@ -12580,7 +15254,11 @@ func renderCXHistogramPareto(cx *cxChartSpace, theme *themeData, clrMap map[stri
 				catName = bs.cats[i]
 			}
 			if bs.ser.hasDataLabels {
-				if lbl := cxFormatDataLabel(bs.ser, catName, v, numFmt); lbl != "" {
+				pct := 0.0
+				if serTot > 1e-12 {
+					pct = math.Abs(v) / serTot
+				}
+				if lbl := cxFormatDataLabel(bs.ser, catName, v, pct, serTot > 1e-12, numFmt); lbl != "" {
 					ly := r.Min.Y - 2.0
 					vAl := "bot"
 					if bs.ser.dataLabelPos == "ctr" {
@@ -12589,22 +15267,28 @@ func renderCXHistogramPareto(cx *cxChartSpace, theme *themeData, clrMap map[stri
 					} else if v < 0 {
 						ly = r.Max.Y + 2.0
 						vAl = "top"
+					} else if bs.ser.showLeaderLines {
+						ly = r.Min.Y - 10.0
 					}
-					chartDrawTextAligned(lbl, cxPos, ly, "ctr", vAl, 0, fam, chartDefaultLabelPt, false, false, rgb8Color(0x40, 0x40, 0x40), fonts, out)
+					cxDrawStyledDataLabel(bs.ser, lbl, gfxgo.Pt(cxPos, r.Min.Y), cxPos, ly, "ctr", vAl, rgb8Color(0x40, 0x40, 0x40), theme, clrMap, fonts, out)
 				}
 			}
 			if isPareto && bsi == 0 && paretoTotal > 1e-12 {
 				cum += math.Abs(v)
-				py := plotRect.Max.Y - plotRect.Height()*clamp01(cum/paretoTotal)
+				frac := cum / paretoTotal
+				normP := clamp01((frac - secMin) / math.Max(secMax-secMin, 1e-9))
+				py := plotRect.Max.Y - plotRect.Height()*normP
 				paretoPts = append(paretoPts, gfxgo.Pt(cxPos, py))
+				paretoPcts = append(paretoPcts, frac)
 			}
 		}
 	}
-	if isPareto && len(paretoPts) >= 2 {
+	if isPareto && len(paretoPts) >= 1 {
 		lineCol := chartPaletteColorStyled(max(paretoSerIdx, 1), cx.colorStyle, theme, clrMap, 2)
 		lineStroke := &SceneStroke{Paint: SolidScenePaint(lineCol), Width: 1.8, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8}
+		var pSer cxSeries
 		if paretoSerIdx >= 0 && paretoSerIdx < len(cx.series) {
-			pSer := cx.series[paretoSerIdx]
+			pSer = cx.series[paretoSerIdx]
 			if st := chartResolveStroke(pSer.hasSP, pSer.spPr, lineCol, 1.8, theme, clrMap); st != nil {
 				lineStroke = st
 				if st.Paint.Kind == ScenePaintSolid {
@@ -12612,19 +15296,104 @@ func renderCXHistogramPareto(cx *cxChartSpace, theme *themeData, clrMap map[stri
 				}
 			}
 		}
-		var lpb gfxgo.PathBuilder
-		lpb.MoveTo(paretoPts[0])
-		for i := 1; i < len(paretoPts); i++ {
-			lpb.LineTo(paretoPts[i])
+		if len(paretoPts) >= 2 {
+			var lpb gfxgo.PathBuilder
+			lpb.MoveTo(paretoPts[0])
+			for i := 1; i < len(paretoPts); i++ {
+				lpb.LineTo(paretoPts[i])
+			}
+			*out = append(*out, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: lpb.Build(), Stroke: lineStroke, Matrix: gfxgo.Identity(), Opacity: 1}})
 		}
-		*out = append(*out, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: lpb.Build(), Stroke: lineStroke, Matrix: gfxgo.Identity(), Opacity: 1}})
-		for _, pt := range paretoPts {
+		secFmt := "0%"
+		if cx.secValAxis != nil && cx.secValAxis.numFmt != "" {
+			secFmt = cx.secValAxis.numFmt
+		}
+		for idx, pt := range paretoPts {
 			drawChartMarker("circle", pt, 4.0, lineCol, gfxgo.White, 0.5, out)
+			if pSer.hasDataLabels && idx < len(paretoPcts) {
+				catName := ""
+				if idx < len(cats) {
+					catName = cats[idx]
+				}
+				lbl := cxFormatDataLabel(pSer, catName, paretoPcts[idx], paretoPcts[idx], true, secFmt)
+				cxDrawStyledDataLabel(pSer, lbl, pt, pt.X, pt.Y-6.0, "ctr", "bot", lineCol, theme, clrMap, fonts, out)
+			}
 		}
-		for _, p := range []float64{0, 0.25, 0.5, 0.75, 1.0} {
-			y := plotRect.Max.Y - plotRect.Height()*p
-			chartDrawTextAligned(formatChartNumber(p, "0%"), plotRect.Max.X+5.0, y, "l", "mid", 0, fam, chartDefaultAxisPt, false, false, rgb8Color(0x59, 0x59, 0x59), fonts, out)
+		if cx.secValAxis == nil || !cx.secValAxis.hidden {
+			var rAxPB gfxgo.PathBuilder
+			rAxPB.MoveTo(gfxgo.Pt(plotRect.Max.X, plotRect.Min.Y))
+			rAxPB.LineTo(gfxgo.Pt(plotRect.Max.X, plotRect.Max.Y))
+			rSt := &SceneStroke{Paint: SolidScenePaint(rgb8Color(0x89, 0x89, 0x89)), Width: 0.75, Cap: gfxgo.CapButt, Join: gfxgo.JoinMiter, MiterLimit: 8}
+			if cx.secValAxis != nil && cx.secValAxis.hasSP && cx.secValAxis.spPr.Stroke.HasLine {
+				rSt = dmlStrokeToSceneStroke(cx.secValAxis.spPr.Stroke, plotRect, theme, clrMap, nil)
+			}
+			if rSt != nil {
+				*out = append(*out, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: rAxPB.Build(), Stroke: rSt, Matrix: gfxgo.Identity(), Opacity: 1}})
+			}
+			var secTx chartTextStyle
+			if cx.secValAxis != nil {
+				secTx = cx.secValAxis.txPr
+			}
+			sFam, sSz, sBold, sItalic, sCol, _ := chartResolveTextStyle(chartTextStyle{}, secTx, chartDefaultAxisPt, false, rgb8Color(0x59, 0x59, 0x59), theme, clrMap)
+			maxSecW := 0.0
+			for i := 0; i <= 4; i++ {
+				t := float64(i) * 0.25
+				pv := secMin + (secMax-secMin)*t
+				y := plotRect.Max.Y - plotRect.Height()*t
+				lbl := formatChartNumber(pv, secFmt)
+				if w := chartMeasureLine(fonts, sFam, sBold, sItalic, sSz, lbl); w > maxSecW {
+					maxSecW = w
+				}
+				chartDrawTextAligned(lbl, plotRect.Max.X+5.0, y, "l", "mid", 0, sFam, sSz, sBold, sItalic, sCol, fonts, out)
+			}
+			if cx.secValAxis != nil && strings.TrimSpace(cx.secValAxis.title) != "" {
+				tf, tsz, tb, ti, tc, _ := chartResolveTextStyle(chartTextStyle{}, cx.secValAxis.titleTxPr, chartDefaultAxisPt+0.8, true, rgb8Color(0x40, 0x40, 0x40), theme, clrMap)
+				chartDrawTextAligned(cx.secValAxis.title, plotRect.Max.X+maxSecW+14.0, plotRect.Center().Y, "ctr", "mid", 90, tf, tsz, tb, ti, tc, fonts, out)
+			}
 		}
+	}
+}
+
+// cxProjectGeoRaw 按Mercator、Miller、Albers或Robinson投影将经纬度转换为投影平面归一化坐标
+// 入参: lon 经度(-180..180), lat 纬度(-90..90), projType 投影名称, centerLon 中心经线(Albers用)
+// 返回: float64 投影横坐标, float64 投影纵坐标(向上为正)
+func cxProjectGeoRaw(lon, lat float64, projType string, centerLon float64) (float64, float64) {
+	p := strings.ToLower(strings.TrimSpace(projType))
+	switch p {
+	case "mercator":
+		clLat := math.Max(-80.0, math.Min(82.0, lat))
+		rad := clLat * math.Pi / 180.0
+		return lon * math.Pi / 180.0, math.Log(math.Tan(math.Pi/4.0 + rad*0.5))
+	case "miller":
+		clLat := math.Max(-85.0, math.Min(85.0, lat))
+		rad := clLat * math.Pi / 180.0
+		return lon * math.Pi / 180.0, 1.25 * math.Log(math.Tan(math.Pi/4.0+0.4*rad))
+	case "albers":
+		phi1 := 20.0 * math.Pi / 180.0
+		phi2 := 50.0 * math.Pi / 180.0
+		phi0 := 35.0 * math.Pi / 180.0
+		n := 0.5 * (math.Sin(phi1) + math.Sin(phi2))
+		c := math.Cos(phi1)*math.Cos(phi1) + 2.0*n*math.Sin(phi1)
+		rho0 := math.Sqrt(math.Max(c-2.0*n*math.Sin(phi0), 1e-9)) / n
+		phi := math.Max(-82.0, math.Min(85.0, lat)) * math.Pi / 180.0
+		rho := math.Sqrt(math.Max(c-2.0*n*math.Sin(phi), 1e-9)) / n
+		theta := n * (lon - centerLon) * math.Pi / 180.0
+		return rho * math.Sin(theta), rho0 - rho*math.Cos(theta)
+	default:
+		absLat := math.Min(90.0, math.Abs(lat))
+		idxF := absLat / 5.0
+		i0 := int(math.Floor(idxF))
+		if i0 >= 18 {
+			i0 = 17
+		}
+		frac := idxF - float64(i0)
+		plen := cxRobinsonTable[i0][0]*(1.0-frac) + cxRobinsonTable[i0+1][0]*frac
+		pdfe := cxRobinsonTable[i0][1]*(1.0-frac) + cxRobinsonTable[i0+1][1]*frac
+		sign := 1.0
+		if lat < 0 {
+			sign = -1.0
+		}
+		return 0.8487 * (lon * math.Pi / 180.0) * plen, 1.3523 * sign * pdfe
 	}
 }
 
@@ -12646,7 +15415,7 @@ func cxMatchGeoRegionIndex(name string) int {
 	return -1
 }
 
-// renderCXRegionMap 渲染低多边形矢量世界/国家级地理轮廓分色区域地图（无法匹配地名时回退热力卡片矩阵）
+// renderCXRegionMap 渲染支持Mercator/Miller/Albers/Robinson投影、2色/3色发散色带与分类离散着色的矢量区域地图
 // 入参: cx 扩展图表空间模型指针, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, avail 可用绘图矩形, out 场景元素输出切片指针
 func renderCXRegionMap(cx *cxChartSpace, theme *themeData, clrMap map[string]string, fonts *fontCatalog, avail gfxgo.Rect, out *[]SceneElement) {
 	if len(cx.series) == 0 {
@@ -12654,21 +15423,24 @@ func renderCXRegionMap(cx *cxChartSpace, theme *themeData, clrMap map[string]str
 	}
 	ser := cx.series[0]
 	dt := cxResolveSeriesData(cx, 0)
-	if dt == nil || len(dt.vals) == 0 {
+	if dt == nil || (len(dt.vals) == 0 && len(dt.cats) == 0) {
 		return
 	}
 	n := len(dt.vals)
+	if len(dt.cats) > n {
+		n = len(dt.cats)
+	}
 	dMin, dMax := math.Inf(1), math.Inf(-1)
 	matched := make(map[int]int)
-	for i, v := range dt.vals {
-		if i < len(dt.valValid) && !dt.valValid[i] {
-			continue
-		}
-		if v < dMin {
-			dMin = v
-		}
-		if v > dMax {
-			dMax = v
+	for i := 0; i < n; i++ {
+		if i < len(dt.vals) && (i >= len(dt.valValid) || dt.valValid[i]) {
+			v := dt.vals[i]
+			if v < dMin {
+				dMin = v
+			}
+			if v > dMax {
+				dMax = v
+			}
 		}
 		if i < len(dt.cats) {
 			if gi := cxMatchGeoRegionIndex(dt.cats[i]); gi >= 0 {
@@ -12676,8 +15448,17 @@ func renderCXRegionMap(cx *cxChartSpace, theme *themeData, clrMap map[string]str
 			}
 		}
 	}
+	hasDataPtFill := false
+	for _, dp := range ser.dataPoints {
+		if dp != nil && dp.hasSP && dp.spPr.Fill.Kind != dmlFillInherit && dp.spPr.Fill.Kind != dmlFillNone {
+			hasDataPtFill = true
+			break
+		}
+	}
+	hasContinuousCfg := strings.EqualFold(ser.colorMapMode, "sequential") || strings.EqualFold(ser.colorMapMode, "diverging") || ser.hasMinColor || ser.hasMidColor || ser.hasMaxColor
+	isCategorical := strings.EqualFold(ser.colorMapMode, "category") || strings.EqualFold(ser.colorMapMode, "categorical") || math.IsInf(dMin, 1) || (!hasContinuousCfg && hasDataPtFill)
 	if math.IsInf(dMin, 1) {
-		return
+		dMin, dMax = 0, 1
 	}
 	span := dMax - dMin
 	if span <= 1e-12 {
@@ -12689,26 +15470,112 @@ func renderCXRegionMap(cx *cxChartSpace, theme *themeData, clrMap map[string]str
 			baseCol = c
 		}
 	}
-	lightCol := applyDMLColorMods(baseCol, []dmlColorMod{{Kind: dmlModTint, Value: 0.22}})
+	minCol := applyDMLColorMods(baseCol, []dmlColorMod{{Kind: dmlModTint, Value: 0.22}})
+	maxCol := baseCol
+	var midCol gfxgo.Color
+	isDiverging := ser.hasMidColor || strings.EqualFold(ser.colorMapMode, "diverging")
+	if ser.hasMinColor {
+		if c, ok := theme.resolveColor(ser.minColor, clrMap, nil); ok {
+			minCol = c
+		}
+	}
+	if ser.hasMaxColor {
+		if c, ok := theme.resolveColor(ser.maxColor, clrMap, nil); ok {
+			maxCol = c
+		}
+	}
+	if isDiverging {
+		midCol = rgb8Color(0xF7, 0xF7, 0xF7)
+		if ser.hasMidColor {
+			if c, ok := theme.resolveColor(ser.midColor, clrMap, nil); ok {
+				midCol = c
+			}
+		}
+	}
+	lerpColor := func(a, b gfxgo.Color, t float64) gfxgo.Color {
+		t = clamp01(t)
+		return gfxgo.Color{
+			R: float32(float64(a.R)*(1-t) + float64(b.R)*t),
+			G: float32(float64(a.G)*(1-t) + float64(b.G)*t),
+			B: float32(float64(a.B)*(1-t) + float64(b.B)*t),
+			A: 1,
+		}
+	}
+	resolvePointColor := func(ptIdx int, v float64) gfxgo.Color {
+		if isCategorical {
+			return chartPaletteColorStyled(ptIdx, cx.colorStyle, theme, clrMap, 2)
+		}
+		t := clamp01((v - dMin) / span)
+		if isDiverging {
+			if t <= 0.5 {
+				return lerpColor(minCol, midCol, t*2.0)
+			}
+			return lerpColor(midCol, maxCol, (t-0.5)*2.0)
+		}
+		return lerpColor(minCol, maxCol, t)
+	}
 	fam := chartResolveDefaultFonts(theme)
 	numFmt := "General"
 	if cx.valAxis != nil && cx.valAxis.numFmt != "" {
 		numFmt = cx.valAxis.numFmt
 	}
-	mapArea := gfxgo.RectXYWH(avail.Min.X+4, avail.Min.Y+4, math.Max(avail.Width()-46, 30), math.Max(avail.Height()-8, 20))
+	rightLegendW := 46.0
+	if isCategorical {
+		rightLegendW = math.Min(92.0, avail.Width()*0.26)
+	}
+	mapArea := gfxgo.RectXYWH(avail.Min.X+4, avail.Min.Y+4, math.Max(avail.Width()-rightLegendW, 30), math.Max(avail.Height()-8, 20))
 	if len(matched) > 0 {
-		targetRatio := 360.0 / 145.0
-		w, h := mapArea.Width(), mapArea.Height()
-		if w/h > targetRatio {
-			w = h * targetRatio
-		} else {
-			h = w / targetRatio
+		projType := strings.ToLower(strings.TrimSpace(ser.geoProjection))
+		centerLon := 0.0
+		if projType == "albers" {
+			lonSum := 0.0
+			for gi := range matched {
+				lonSum += cxWorldGeoRegions[gi].center[0]
+			}
+			centerLon = lonSum / float64(len(matched))
 		}
-		projRect := gfxgo.RectXYWH(mapArea.Min.X+(mapArea.Width()-w)*0.5, mapArea.Min.Y+(mapArea.Height()-h)*0.5, w, h)
+		minX, maxX := math.Inf(1), math.Inf(-1)
+		minY, maxY := math.Inf(1), math.Inf(-1)
+		dataOnly := strings.EqualFold(ser.geoViewedRegion, "dataOnly")
+		expandBounds := func(reg cxGeoRegion) {
+			for _, ring := range reg.rings {
+				for _, pt := range ring {
+					px, py := cxProjectGeoRaw(pt[0], pt[1], projType, centerLon)
+					if px < minX {
+						minX = px
+					}
+					if px > maxX {
+						maxX = px
+					}
+					if py < minY {
+						minY = py
+					}
+					if py > maxY {
+						maxY = py
+					}
+				}
+			}
+		}
+		if dataOnly {
+			for gi := range matched {
+				expandBounds(cxWorldGeoRegions[gi])
+			}
+		} else {
+			for gi := 0; gi < 23 && gi < len(cxWorldGeoRegions); gi++ {
+				expandBounds(cxWorldGeoRegions[gi])
+			}
+			for gi := range matched {
+				expandBounds(cxWorldGeoRegions[gi])
+			}
+		}
+		spanX := math.Max(maxX-minX, 1e-6)
+		spanY := math.Max(maxY-minY, 1e-6)
+		scale := math.Min(mapArea.Width()/spanX, mapArea.Height()/spanY)
+		projW, projH := spanX*scale, spanY*scale
+		projRect := gfxgo.RectXYWH(mapArea.Min.X+(mapArea.Width()-projW)*0.5, mapArea.Min.Y+(mapArea.Height()-projH)*0.5, projW, projH)
 		projGeo := func(lon, lat float64) gfxgo.Point {
-			u := clamp01((lon + 180.0) / 360.0)
-			v := clamp01((85.0 - lat) / 145.0)
-			return gfxgo.Pt(projRect.Min.X+u*projRect.Width(), projRect.Min.Y+v*projRect.Height())
+			px, py := cxProjectGeoRaw(lon, lat, projType, centerLon)
+			return gfxgo.Pt(projRect.Min.X+(px-minX)*scale, projRect.Max.Y-(py-minY)*scale)
 		}
 		var oceanPB gfxgo.PathBuilder
 		oceanPB.AddRect(projRect)
@@ -12742,22 +15609,27 @@ func renderCXRegionMap(cx *cxChartSpace, theme *themeData, clrMap map[string]str
 			})
 		}
 		baseBorder := &SceneStroke{Paint: SolidScenePaint(gfxgo.White), Width: 0.6, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8}
-		for gi := 0; gi < 23 && gi < len(cxWorldGeoRegions); gi++ {
-			if _, ok := matched[gi]; ok {
-				continue
+		if !dataOnly {
+			for gi := 0; gi < 23 && gi < len(cxWorldGeoRegions); gi++ {
+				if _, ok := matched[gi]; ok {
+					continue
+				}
+				drawGeoPoly(cxWorldGeoRegions[gi], SolidScenePaint(rgb8Color(0xE4, 0xE4, 0xE4)), baseBorder, nil)
 			}
-			drawGeoPoly(cxWorldGeoRegions[gi], SolidScenePaint(rgb8Color(0xE4, 0xE4, 0xE4)), baseBorder, nil)
 		}
-		for gi, ptIdx := range matched {
+		matchedOrder := make([]int, 0, len(matched))
+		for gi := range matched {
+			matchedOrder = append(matchedOrder, gi)
+		}
+		sort.Ints(matchedOrder)
+		for _, gi := range matchedOrder {
+			ptIdx := matched[gi]
 			reg := cxWorldGeoRegions[gi]
-			v := dt.vals[ptIdx]
-			t := clamp01((v - dMin) / span)
-			col := gfxgo.Color{
-				R: float32(float64(lightCol.R)*(1-t) + float64(baseCol.R)*t),
-				G: float32(float64(lightCol.G)*(1-t) + float64(baseCol.G)*t),
-				B: float32(float64(lightCol.B)*(1-t) + float64(baseCol.B)*t),
-				A: 1,
+			v := 0.0
+			if ptIdx < len(dt.vals) {
+				v = dt.vals[ptIdx]
 			}
+			col := resolvePointColor(ptIdx, v)
 			fillP := SolidScenePaint(col)
 			st := &SceneStroke{Paint: SolidScenePaint(gfxgo.White), Width: 0.75, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8}
 			var eff *SceneEffects
@@ -12767,22 +15639,18 @@ func renderCXRegionMap(cx *cxChartSpace, theme *themeData, clrMap map[string]str
 				eff = dmlEffectsToSceneEffects(ser.spPr.Effects, theme, clrMap, nil)
 			}
 			drawGeoPoly(reg, fillP, st, eff)
-			if ser.hasDataLabels || len(matched) <= 12 {
+			if ser.hasDataLabels {
 				catName := ""
 				if ptIdx < len(dt.cats) {
 					catName = dt.cats[ptIdx]
 				}
-				lbl := cxFormatDataLabel(ser, catName, v, numFmt)
-				if lbl == "" {
-					lbl = catName
-				}
-				if lbl != "" {
+				if lbl := cxFormatDataLabel(ser, catName, v, 0, false, numFmt); lbl != "" {
 					cp := projGeo(reg.center[0], reg.center[1])
 					tc := gfxgo.White
 					if colorLuminance(col) >= 0.62 {
 						tc = rgb8Color(0x1F, 0x1F, 0x1F)
 					}
-					chartDrawTextAligned(lbl, cp.X, cp.Y, "ctr", "mid", 0, fam, chartDefaultLabelPt*0.85, false, false, tc, fonts, out)
+					cxDrawStyledDataLabel(ser, lbl, cp, cp.X, cp.Y, "ctr", "mid", tc, theme, clrMap, fonts, out)
 				}
 			}
 		}
@@ -12792,14 +15660,12 @@ func renderCXRegionMap(cx *cxChartSpace, theme *themeData, clrMap map[string]str
 		gap := 4.0
 		cw := (mapArea.Width() - gap*float64(cols-1)) / float64(cols)
 		ch := (mapArea.Height() - gap*float64(rows-1)) / float64(rows)
-		for i, v := range dt.vals {
-			t := clamp01((v - dMin) / span)
-			col := gfxgo.Color{
-				R: float32(float64(lightCol.R)*(1-t) + float64(baseCol.R)*t),
-				G: float32(float64(lightCol.G)*(1-t) + float64(baseCol.G)*t),
-				B: float32(float64(lightCol.B)*(1-t) + float64(baseCol.B)*t),
-				A: 1,
+		for i := 0; i < n; i++ {
+			v := 0.0
+			if i < len(dt.vals) {
+				v = dt.vals[i]
 			}
+			col := resolvePointColor(i, v)
 			r := i / cols
 			c := i % cols
 			rect := gfxgo.RectXYWH(mapArea.Min.X+float64(c)*(cw+gap), mapArea.Min.Y+float64(r)*(ch+gap), cw, ch)
@@ -12822,30 +15688,65 @@ func renderCXRegionMap(cx *cxChartSpace, theme *themeData, clrMap map[string]str
 			if i < len(dt.cats) && dt.cats[i] != "" {
 				lbl = dt.cats[i]
 			}
-			chartDrawTextAligned(lbl+"\n"+formatChartNumber(v, numFmt), rect.Center().X, rect.Center().Y, "ctr", "mid", 0, fam, chartDefaultLabelPt, false, false, tc, fonts, out)
+			disp := lbl
+			if !isCategorical && i < len(dt.vals) {
+				disp = lbl + "\n" + formatChartNumber(v, numFmt)
+			}
+			chartDrawTextAligned(disp, rect.Center().X, rect.Center().Y, "ctr", "mid", 0, fam, chartDefaultLabelPt, false, false, tc, fonts, out)
 		}
+	}
+	if isCategorical {
+		legX := mapArea.Max.X + 8.0
+		legY := avail.Min.Y + 12.0
+		rowStep := chartDefaultLabelPt*1.5 + 3.0
+		maxItems := int(math.Max(1, math.Floor((avail.Height()-20.0)/rowStep)))
+		for i := 0; i < n && i < maxItems; i++ {
+			col := resolvePointColor(i, 0)
+			if dp, ok := ser.dataPoints[i]; ok && dp != nil && dp.hasSP {
+				if c, has := chartResolveFillColor(true, dp.spPr, col, theme, clrMap); has {
+					col = c
+				}
+			}
+			sw := gfxgo.RectXYWH(legX, legY+float64(i)*rowStep-3.0, 6.0, 6.0)
+			var spb gfxgo.PathBuilder
+			spb.AddRect(sw)
+			*out = append(*out, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: spb.Build(), Fill: SolidScenePaint(col), FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1}})
+			name := strconv.Itoa(i + 1)
+			if i < len(dt.cats) && dt.cats[i] != "" {
+				name = dt.cats[i]
+			}
+			name = chartTruncateTextToWidth(name, math.Max(avail.Max.X-legX-12.0, chartDefaultLabelPt), fam, false, false, chartDefaultLabelPt*0.85, fonts)
+			chartDrawTextAligned(name, legX+9.0, legY+float64(i)*rowStep, "l", "mid", 0, fam, chartDefaultLabelPt*0.85, false, false, rgb8Color(0x40, 0x40, 0x40), fonts, out)
+		}
+		return
 	}
 	barRect := gfxgo.RectXYWH(avail.Max.X-24, avail.Min.Y+14, 10, math.Max(avail.Height()-28, 20))
 	var bpb gfxgo.PathBuilder
 	bpb.AddRect(barRect)
+	stops := []SceneGradientStop{{Offset: 0, Color: minCol}, {Offset: 1, Color: maxCol}}
+	if isDiverging {
+		stops = []SceneGradientStop{{Offset: 0, Color: minCol}, {Offset: 0.5, Color: midCol}, {Offset: 1, Color: maxCol}}
+	}
 	*out = append(*out, SceneElement{
 		Kind: SceneElementPath,
 		Path: &ScenePath{
 			Path:     bpb.Build(),
-			Fill:     LinearScenePaint(gfxgo.Pt(barRect.Min.X, barRect.Max.Y), gfxgo.Pt(barRect.Min.X, barRect.Min.Y), []SceneGradientStop{{Offset: 0, Color: lightCol}, {Offset: 1, Color: baseCol}}),
+			Fill:     LinearScenePaint(gfxgo.Pt(barRect.Min.X, barRect.Max.Y), gfxgo.Pt(barRect.Min.X, barRect.Min.Y), stops),
 			FillRule: gfxgo.FillNonZero,
 			Matrix:   gfxgo.Identity(),
 			Opacity:  1,
 		},
 	})
 	chartDrawTextAligned(formatChartNumber(dMax, numFmt), barRect.Center().X, barRect.Min.Y-2.0, "ctr", "bot", 0, fam, chartDefaultLabelPt*0.85, false, false, rgb8Color(0x59, 0x59, 0x59), fonts, out)
+	if isDiverging {
+		chartDrawTextAligned(formatChartNumber((dMin+dMax)*0.5, numFmt), barRect.Min.X-2.0, barRect.Center().Y, "r", "mid", 0, fam, chartDefaultLabelPt*0.8, false, false, rgb8Color(0x59, 0x59, 0x59), fonts, out)
+	}
 	chartDrawTextAligned(formatChartNumber(dMin, numFmt), barRect.Center().X, barRect.Max.Y+2.0, "ctr", "top", 0, fam, chartDefaultLabelPt*0.85, false, false, rgb8Color(0x59, 0x59, 0x59), fonts, out)
 }
 
 // drawCXAxisFrame 消费cx.valAxis与cx.catAxis绘制ChartEx坐标轴、主次网格线、格式化刻度标签与轴标题
 // 入参: plotRect 绘图区矩形, ySc Y轴刻度结构, cats 分类标签列表, nCat 分类总数, valAx 扩展数值轴配置, catAx 扩展分类轴配置, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
 func drawCXAxisFrame(plotRect gfxgo.Rect, ySc chartAxisScale, cats []string, nCat int, valAx, catAx *cxAxis, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
-	fam := chartResolveDefaultFonts(theme)
 	txtCol := rgb8Color(0x59, 0x59, 0x59)
 	valVisible := valAx == nil || !valAx.hidden
 	catVisible := catAx == nil || !catAx.hidden
@@ -12853,11 +15754,26 @@ func drawCXAxisFrame(plotRect gfxgo.Rect, ySc chartAxisScale, cats []string, nCa
 	if valAx != nil && valAx.numFmt != "" {
 		valFmt = valAx.numFmt
 	}
+	var valTx, catTx chartTextStyle
+	if valAx != nil {
+		valTx = valAx.txPr
+	}
+	if catAx != nil {
+		catTx = catAx.txPr
+	}
+	vFam, vSz, vBold, vItalic, vCol, _ := chartResolveTextStyle(chartTextStyle{}, valTx, chartDefaultAxisPt, false, txtCol, theme, clrMap)
+	cFam, cSz, cBold, cItalic, cCol, cRot := chartResolveTextStyle(chartTextStyle{}, catTx, chartDefaultAxisPt, false, txtCol, theme, clrMap)
 	showMajorGrid := valAx == nil || valAx.hasMajorGrid || (!valAx.hidden && !valAx.hasMinorGrid)
 	if showMajorGrid {
 		var gridPB gfxgo.PathBuilder
 		for _, tv := range ySc.ticks {
+			if !isFiniteFloat(tv) {
+				continue
+			}
 			t := clamp01(mapChartAxisNorm(tv, ySc))
+			if !isFiniteFloat(t) {
+				continue
+			}
 			y := plotRect.Max.Y - plotRect.Height()*t
 			gridPB.MoveTo(gfxgo.Pt(plotRect.Min.X, y))
 			gridPB.LineTo(gfxgo.Pt(plotRect.Max.X, y))
@@ -12872,17 +15788,63 @@ func drawCXAxisFrame(plotRect gfxgo.Rect, ySc chartAxisScale, cats []string, nCa
 			*out = append(*out, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: gp, Stroke: gSt, Matrix: gfxgo.Identity(), Opacity: 1}})
 		}
 	}
-	if valAx != nil && valAx.hasMinorGrid && ySc.minorStep > 0 {
+	if valAx != nil && valAx.hasMinorGrid && (ySc.minorStep > 0 || (ySc.logBase >= 2 && ySc.min > 0 && ySc.max > ySc.min)) {
 		var mpb gfxgo.PathBuilder
-		steps := int(math.Floor((ySc.max - ySc.min) / ySc.minorStep))
-		if steps > 80 {
-			steps = 80
-		}
-		for i := 1; i < steps; i++ {
-			t := clamp01(mapChartAxisNorm(ySc.min+float64(i)*ySc.minorStep, ySc))
-			y := plotRect.Max.Y - plotRect.Height()*t
-			mpb.MoveTo(gfxgo.Pt(plotRect.Min.X, y))
-			mpb.LineTo(gfxgo.Pt(plotRect.Max.X, y))
+		if ySc.logBase >= 2 && ySc.min > 0 && ySc.max > ySc.min {
+			base := ySc.logBase
+			eStart := math.Floor(math.Log(ySc.min) / math.Log(base))
+			eEnd := math.Ceil(math.Log(ySc.max) / math.Log(base))
+			subMax := int(math.Round(base))
+			for e := eStart; e <= eEnd && e-eStart < 32; e += 1.0 {
+				decade := math.Pow(base, e)
+				if subMax >= 3 {
+					limit := subMax
+					if limit > 12 {
+						limit = 12
+					}
+					for m := 2; m < limit; m++ {
+						t := mapChartAxisNorm(decade*float64(m), ySc)
+						if t <= 1e-6 || t >= 1-1e-6 {
+							continue
+						}
+						y := plotRect.Max.Y - plotRect.Height()*t
+						mpb.MoveTo(gfxgo.Pt(plotRect.Min.X, y))
+						mpb.LineTo(gfxgo.Pt(plotRect.Max.X, y))
+					}
+				} else {
+					t := mapChartAxisNorm(decade*(1.0+(base-1.0)*0.5), ySc)
+					if t > 1e-6 && t < 1-1e-6 {
+						y := plotRect.Max.Y - plotRect.Height()*t
+						mpb.MoveTo(gfxgo.Pt(plotRect.Min.X, y))
+						mpb.LineTo(gfxgo.Pt(plotRect.Max.X, y))
+					}
+				}
+			}
+		} else if isFiniteFloat(ySc.minorStep) && ySc.minorStep > 0 && isFiniteFloat(ySc.min) && isFiniteFloat(ySc.max) {
+			stepsF := math.Floor((ySc.max*0.5 - ySc.min*0.5) / (ySc.minorStep * 0.5))
+			steps := 0
+			if isFiniteFloat(stepsF) && stepsF > 1 {
+				if stepsF > 80 {
+					steps = 80
+				} else {
+					steps = int(stepsF)
+				}
+			}
+			halfStep := ySc.minorStep * 0.5
+			for i := 1; i < steps; i++ {
+				inc := float64(i) * halfStep
+				tv := ySc.min + inc + inc
+				if !isFiniteFloat(tv) {
+					continue
+				}
+				t := clamp01(mapChartAxisNorm(tv, ySc))
+				if !isFiniteFloat(t) {
+					continue
+				}
+				y := plotRect.Max.Y - plotRect.Height()*t
+				mpb.MoveTo(gfxgo.Pt(plotRect.Min.X, y))
+				mpb.LineTo(gfxgo.Pt(plotRect.Max.X, y))
+			}
 		}
 		if mp := mpb.Build(); !mp.Empty() {
 			mSt := &SceneStroke{Paint: SolidScenePaint(rgb8Color(0xEE, 0xEE, 0xEE)), Width: 0.35, Cap: gfxgo.CapButt, Join: gfxgo.JoinMiter, MiterLimit: 8}
@@ -12911,13 +15873,19 @@ func drawCXAxisFrame(plotRect gfxgo.Rect, ySc chartAxisScale, cats []string, nCa
 	if valVisible {
 		maxValW := 0.0
 		for _, tv := range ySc.ticks {
+			if !isFiniteFloat(tv) {
+				continue
+			}
 			t := clamp01(mapChartAxisNorm(tv, ySc))
+			if !isFiniteFloat(t) {
+				continue
+			}
 			y := plotRect.Max.Y - plotRect.Height()*t
 			lbl := formatChartNumber(tv, valFmt)
-			if w := chartMeasureLine(fonts, fam, false, false, chartDefaultAxisPt, lbl); w > maxValW {
+			if w := chartMeasureLine(fonts, vFam, vBold, vItalic, vSz, lbl); w > maxValW {
 				maxValW = w
 			}
-			chartDrawTextAligned(lbl, plotRect.Min.X-4.0, y, "r", "mid", 0, fam, chartDefaultAxisPt, false, false, txtCol, fonts, out)
+			chartDrawTextAligned(lbl, plotRect.Min.X-4.0, y, "r", "mid", 0, vFam, vSz, vBold, vItalic, vCol, fonts, out)
 		}
 		var vAxPB gfxgo.PathBuilder
 		vAxPB.MoveTo(gfxgo.Pt(plotRect.Min.X, plotRect.Min.Y))
@@ -12930,7 +15898,8 @@ func drawCXAxisFrame(plotRect gfxgo.Rect, ySc chartAxisScale, cats []string, nCa
 			*out = append(*out, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: vAxPB.Build(), Stroke: vSt, Matrix: gfxgo.Identity(), Opacity: 1}})
 		}
 		if valAx != nil && strings.TrimSpace(valAx.title) != "" {
-			chartDrawTextAligned(valAx.title, plotRect.Min.X-maxValW-12.0, plotRect.Center().Y, "ctr", "mid", -90, fam, chartDefaultAxisPt+0.8, true, false, rgb8Color(0x40, 0x40, 0x40), fonts, out)
+			tf, tsz, tb, ti, tc, _ := chartResolveTextStyle(chartTextStyle{}, valAx.titleTxPr, chartDefaultAxisPt+0.8, true, rgb8Color(0x40, 0x40, 0x40), theme, clrMap)
+			chartDrawTextAligned(valAx.title, plotRect.Min.X-maxValW-12.0, plotRect.Center().Y, "ctr", "mid", -90, tf, tsz, tb, ti, tc, fonts, out)
 		}
 	}
 	if catVisible {
@@ -12946,17 +15915,37 @@ func drawCXAxisFrame(plotRect gfxgo.Rect, ySc chartAxisScale, cats []string, nCa
 		}
 		if nCat > 0 {
 			colW := plotRect.Width() / float64(nCat)
+			dateFmt := ""
+			if catAx != nil && catAx.isDate {
+				dateFmt = strings.TrimSpace(catAx.numFmt)
+				if dateFmt == "" {
+					switch strings.ToLower(strings.TrimSpace(catAx.baseTimeUnit)) {
+					case "years":
+						dateFmt = "yyyy"
+					case "months":
+						dateFmt = "yyyy-mm"
+					default:
+						dateFmt = "yyyy-mm-dd"
+					}
+				}
+			}
 			for i := 0; i < nCat; i++ {
 				lbl := strconv.Itoa(i + 1)
 				if i < len(cats) && cats[i] != "" {
 					lbl = cats[i]
 				}
-				lbl = chartTruncateTextToWidth(lbl, math.Max(colW-3.0, chartDefaultAxisPt), fam, false, false, chartDefaultAxisPt, fonts)
-				chartDrawTextAligned(lbl, plotRect.Min.X+(float64(i)+0.5)*colW, plotRect.Max.Y+4.0, "ctr", "top", 0, fam, chartDefaultAxisPt, false, false, txtCol, fonts, out)
+				if dateFmt != "" {
+					if dv, ok := parseChartDateSerial(lbl, false); ok {
+						lbl = formatChartNumberWithDate1904(dv, dateFmt, false)
+					}
+				}
+				lbl = chartTruncateTextToWidth(lbl, math.Max(colW-3.0, cSz), cFam, cBold, cItalic, cSz, fonts)
+				chartDrawTextAligned(lbl, plotRect.Min.X+(float64(i)+0.5)*colW, plotRect.Max.Y+4.0, "ctr", "top", cRot, cFam, cSz, cBold, cItalic, cCol, fonts, out)
 			}
 		}
 		if catAx != nil && strings.TrimSpace(catAx.title) != "" {
-			chartDrawTextAligned(catAx.title, plotRect.Center().X, plotRect.Max.Y+chartDefaultAxisPt*1.5+6.0, "ctr", "top", 0, fam, chartDefaultAxisPt+0.8, true, false, rgb8Color(0x40, 0x40, 0x40), fonts, out)
+			tf, tsz, tb, ti, tc, _ := chartResolveTextStyle(chartTextStyle{}, catAx.titleTxPr, chartDefaultAxisPt+0.8, true, rgb8Color(0x40, 0x40, 0x40), theme, clrMap)
+			chartDrawTextAligned(catAx.title, plotRect.Center().X, plotRect.Max.Y+cSz*1.5+6.0, "ctr", "top", 0, tf, tsz, tb, ti, tc, fonts, out)
 		}
 	}
 }
@@ -13050,7 +16039,14 @@ func chartSurfaceBandIndex(v float64, edges []float64) int {
 func renderSurfaceChart(cs *chartSpace, pl *chartPlot, theme *themeData, clrMap map[string]string, fonts *fontCatalog, avail gfxgo.Rect, out *[]SceneElement) {
 	nSer := len(pl.series)
 	nCat := chartPlotCategoryCount(pl)
-	if nSer == 0 || nCat == 0 {
+	if nSer <= 0 || nCat <= 0 {
+		return
+	}
+	hiPts, totalPts := bits.Mul64(uint64(nSer), uint64(nCat))
+	nxCells := max(nCat-1, 1)
+	nyCells := max(nSer-1, 1)
+	hiCells, totalCells := bits.Mul64(uint64(nxCells), uint64(nyCells))
+	if hiPts != 0 || hiCells != 0 || totalPts > chartMaxSurfaceCells || totalCells > chartMaxSurfaceCells || totalCells > uint64(math.MaxInt) {
 		return
 	}
 	cats := chartPlotCategories(pl)
@@ -13109,7 +16105,7 @@ func renderSurfaceChart(cs *chartSpace, pl *chartPlot, theme *themeData, clrMap 
 		renderSurface2DContour(cs, pl, grid, cats, vMin, vMax, edges, colors, fam, axSz, axBold, axItalic, axCol, theme, clrMap, fonts, workAvail, out)
 		return
 	}
-	renderSurface3DMesh(cs, pl, grid, cats, vMin, vMax, edges, colors, numFmt, fam, axSz, axBold, axItalic, axCol, fonts, workAvail, out)
+	renderSurface3DMesh(cs, pl, grid, cats, vMin, vMax, edges, colors, numFmt, fam, axSz, axBold, axItalic, axCol, theme, clrMap, fonts, workAvail, out)
 }
 
 // renderSurface2DContour 渲染二维俯视曲面等高线色带图与线框图
@@ -13130,8 +16126,14 @@ func renderSurface2DContour(cs *chartSpace, pl *chartPlot, grid [][]float64, cat
 	chartDrawRectBox(plotRect, 0, cs.plotHasSP, cs.plotSP, nil, nil, 0, theme, clrMap, out)
 	nxCells := max(nCat-1, 1)
 	nyCells := max(nSer-1, 1)
+	hiCells, totalCells := bits.Mul64(uint64(nxCells), uint64(nyCells))
+	if hiCells != 0 || totalCells > chartMaxSurfaceCells || totalCells > uint64(math.MaxInt) {
+		return
+	}
 	subDiv := 4
-	if nxCells*nyCells > 64 {
+	if totalCells > 4096 {
+		subDiv = 1
+	} else if totalCells > 64 {
 		subDiv = 2
 	}
 	cellW := plotRect.Width() / float64(nxCells)
@@ -13302,8 +16304,8 @@ func renderSurface2DContour(cs *chartSpace, pl *chartPlot, grid [][]float64, cat
 }
 
 // renderSurface3DMesh 渲染三维立体曲面图（支持正交与透视投影、三墙网格、法向光照着色及线框模式）
-// 入参: cs 图表空间模型指针, pl 曲面子图指针, grid 二维高度矩阵, cats 分类标签列表, vMin 最小值, vMax 最大值, edges 色带区间边界, colors 色带颜色列表, numFmt 数值格式, fam 字体三槽, axSz 轴字号, axBold 轴加粗, axItalic 轴斜体, axCol 轴颜色, fonts 字体目录, avail 可用矩形, out 场景元素输出切片指针
-func renderSurface3DMesh(cs *chartSpace, pl *chartPlot, grid [][]float64, cats []string, vMin, vMax float64, edges []float64, colors []gfxgo.Color, numFmt string, fam chartFontTriple, axSz float64, axBold, axItalic bool, axCol gfxgo.Color, fonts *fontCatalog, avail gfxgo.Rect, out *[]SceneElement) {
+// 入参: cs 图表空间模型指针, pl 曲面子图指针, grid 二维高度矩阵, cats 分类标签列表, vMin 最小值, vMax 最大值, edges 色带区间边界, colors 色带颜色列表, numFmt 数值格式, fam 字体三槽, axSz 轴字号, axBold 轴加粗, axItalic 轴斜体, axCol 轴颜色, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, avail 可用矩形, out 场景元素输出切片指针
+func renderSurface3DMesh(cs *chartSpace, pl *chartPlot, grid [][]float64, cats []string, vMin, vMax float64, edges []float64, colors []gfxgo.Color, numFmt string, fam chartFontTriple, axSz float64, axBold, axItalic bool, axCol gfxgo.Color, theme *themeData, clrMap map[string]string, fonts *fontCatalog, avail gfxgo.Rect, out *[]SceneElement) {
 	nSer := len(grid)
 	nCat := len(grid[0])
 	rotXDeg := 18.0
@@ -13338,13 +16340,13 @@ func renderSurface3DMesh(cs *chartSpace, pl *chartPlot, grid [][]float64, cats [
 		z := (nz - 0.5) * dRatio
 		x1 := x*cosY + z*sinY
 		z1 := -x*sinY + z*cosY
-		y2 := y*cosX - z1*sinX
-		z2 := y*sinX + z1*cosX
+		y2 := y*cosX + z1*sinX
+		z2 := -y*sinX + z1*cosX
 		scale := 1.0
 		if persp > 0.01 {
 			camDist := 3.6 - persp*1.4
-			if camDist-z2 > 0.4 {
-				scale = camDist / (camDist - z2)
+			if camDist+z2 > 0.4 {
+				scale = camDist / (camDist + z2)
 			}
 		}
 		return x1 * scale, -y2 * scale, z2
@@ -13393,37 +16395,63 @@ func renderSurface3DMesh(cs *chartSpace, pl *chartPlot, grid [][]float64, cats [
 			},
 		})
 	}
-	b000, _ := project(0, 0, 0)
-	b100, _ := project(1, 0, 0)
-	b101, _ := project(1, 0, 1)
-	b001, _ := project(0, 0, 1)
-	b010, _ := project(0, 1, 0)
-	b011, _ := project(0, 1, 1)
-	b111, _ := project(1, 1, 1)
-	drawWallQuad(b000, b100, b101, b001, rgb8Color(0xF5, 0xF5, 0xF5))
-	drawWallQuad(b001, b101, b111, b011, rgb8Color(0xFA, 0xFA, 0xFA))
-	drawWallQuad(b000, b001, b011, b010, rgb8Color(0xF0, 0xF0, 0xF0))
-	var wallGridPB gfxgo.PathBuilder
-	for _, tv := range edges {
-		ny := clamp01((tv - vMin) / (vMax - vMin))
-		pL0, _ := project(0, ny, 0)
-		pL1, _ := project(0, ny, 1)
-		pR1, _ := project(1, ny, 1)
-		wallGridPB.MoveTo(pL0)
-		wallGridPB.LineTo(pL1)
-		wallGridPB.LineTo(pR1)
-		chartDrawTextAligned(formatChartNumberWithDate1904(tv, numFmt, cs.date1904), pL0.X-4.0, pL0.Y, "r", "mid", 0, fam, axSz*0.9, axBold, axItalic, axCol, fonts, out)
+	surfProj := chart3DProjector{
+		sinX:     sinX,
+		cosX:     cosX,
+		sinY:     sinY,
+		cosY:     cosY,
+		persp:    persp,
+		hRatio:   hRatio,
+		dRatio:   dRatio,
+		fitScale: fitScale,
+		origX:    origX,
+		origY:    origY,
 	}
-	if wgp := wallGridPB.Build(); !wgp.Empty() {
-		*out = append(*out, SceneElement{
-			Kind: SceneElementPath,
-			Path: &ScenePath{
-				Path:    wgp,
-				Stroke:  &SceneStroke{Paint: SolidScenePaint(rgb8Color(0xD9, 0xD9, 0xD9)), Width: 0.45, Cap: gfxgo.CapButt, Join: gfxgo.JoinMiter, MiterLimit: 8},
-				Matrix:  gfxgo.Identity(),
-				Opacity: 1,
-			},
-		})
+	sideX, frontX, _, backZ, frontZ, _ := surfProj.wallSides()
+	fl00, _ := project(sideX, 0, frontZ)
+	fl10, _ := project(frontX, 0, frontZ)
+	fl11, _ := project(frontX, 0, backZ)
+	fl01, _ := project(sideX, 0, backZ)
+	sd10, _ := project(sideX, 1, frontZ)
+	sd11, _ := project(sideX, 1, backZ)
+	bk11, _ := project(frontX, 1, backZ)
+	valLblAlign, valLblOff := "r", -4.0
+	if fl00.X > fl10.X {
+		valLblAlign, valLblOff = "l", 4.0
+	}
+	if cs.floor != nil || cs.sideWall != nil || cs.backWall != nil {
+		surfProj.drawWalls(cs, chartAxisScale{min: vMin, max: vMax, ticks: edges}, theme, clrMap, out)
+		for _, tv := range edges {
+			ny := clamp01((tv - vMin) / (vMax - vMin))
+			pL0, _ := project(sideX, ny, frontZ)
+			chartDrawTextAligned(formatChartNumberWithDate1904(tv, numFmt, cs.date1904), pL0.X+valLblOff, pL0.Y, valLblAlign, "mid", 0, fam, axSz*0.9, axBold, axItalic, axCol, fonts, out)
+		}
+	} else {
+		drawWallQuad(fl00, fl10, fl11, fl01, rgb8Color(0xF5, 0xF5, 0xF5))
+		drawWallQuad(fl01, fl11, bk11, sd11, rgb8Color(0xFA, 0xFA, 0xFA))
+		drawWallQuad(fl00, fl01, sd11, sd10, rgb8Color(0xF0, 0xF0, 0xF0))
+		var wallGridPB gfxgo.PathBuilder
+		for _, tv := range edges {
+			ny := clamp01((tv - vMin) / (vMax - vMin))
+			pL0, _ := project(sideX, ny, frontZ)
+			pL1, _ := project(sideX, ny, backZ)
+			pR1, _ := project(frontX, ny, backZ)
+			wallGridPB.MoveTo(pL0)
+			wallGridPB.LineTo(pL1)
+			wallGridPB.LineTo(pR1)
+			chartDrawTextAligned(formatChartNumberWithDate1904(tv, numFmt, cs.date1904), pL0.X+valLblOff, pL0.Y, valLblAlign, "mid", 0, fam, axSz*0.9, axBold, axItalic, axCol, fonts, out)
+		}
+		if wgp := wallGridPB.Build(); !wgp.Empty() {
+			*out = append(*out, SceneElement{
+				Kind: SceneElementPath,
+				Path: &ScenePath{
+					Path:    wgp,
+					Stroke:  &SceneStroke{Paint: SolidScenePaint(rgb8Color(0xD9, 0xD9, 0xD9)), Width: 0.45, Cap: gfxgo.CapButt, Join: gfxgo.JoinMiter, MiterLimit: 8},
+					Matrix:  gfxgo.Identity(),
+					Opacity: 1,
+				},
+			})
+		}
 	}
 	type surfQuad struct {
 		pts   [4]gfxgo.Point
@@ -13432,7 +16460,11 @@ func renderSurface3DMesh(cs *chartSpace, pl *chartPlot, grid [][]float64, cats [
 	}
 	nxCells := max(nCat-1, 1)
 	nyCells := max(nSer-1, 1)
-	quads := make([]surfQuad, 0, nxCells*nyCells)
+	hiCells, totalCells := bits.Mul64(uint64(nxCells), uint64(nyCells))
+	if hiCells != 0 || totalCells > chartMaxSurfaceCells || totalCells > uint64(math.MaxInt) {
+		return
+	}
+	quads := make([]surfQuad, 0, int(totalCells))
 	for sy := 0; sy < nyCells; sy++ {
 		for sx := 0; sx < nxCells; sx++ {
 			c0 := min(sx, nCat-1)
@@ -13505,8 +16537,12 @@ func renderSurface3DMesh(cs *chartSpace, pl *chartPlot, grid [][]float64, cats [
 		if nCat > 1 {
 			u = float64(ci) / float64(nCat-1)
 		}
-		p, _ := project(u, 0, 0)
+		p, _ := project(u, 0, frontZ)
 		chartDrawTextAligned(lbl, p.X, p.Y+5.0, "ctr", "top", 0, fam, axSz*0.9, axBold, axItalic, axCol, fonts, out)
+	}
+	serLblAlign, serLblOff := "l", 5.0
+	if fl10.X < fl00.X {
+		serLblAlign, serLblOff = "r", -5.0
 	}
 	for si := 0; si < nSer; si++ {
 		lbl := pl.series[si].name
@@ -13517,8 +16553,8 @@ func renderSurface3DMesh(cs *chartSpace, pl *chartPlot, grid [][]float64, cats [
 		if nSer > 1 {
 			w = float64(si) / float64(nSer-1)
 		}
-		p, _ := project(1, 0, w)
-		chartDrawTextAligned(lbl, p.X+5.0, p.Y+2.0, "l", "mid", 0, fam, axSz*0.9, axBold, axItalic, axCol, fonts, out)
+		p, _ := project(frontX, 0, w)
+		chartDrawTextAligned(lbl, p.X+serLblOff, p.Y+2.0, serLblAlign, "mid", 0, fam, axSz*0.9, axBold, axItalic, axCol, fonts, out)
 	}
 }
 
@@ -13531,13 +16567,13 @@ func (p chart3DProjector) projectRaw(nx, ny, nz float64) (float64, float64, floa
 	z := (nz - 0.5) * p.dRatio
 	x1 := x*p.cosY + z*p.sinY
 	z1 := -x*p.sinY + z*p.cosY
-	y2 := y*p.cosX - z1*p.sinX
-	z2 := y*p.sinX + z1*p.cosX
+	y2 := y*p.cosX + z1*p.sinX
+	z2 := -y*p.sinX + z1*p.cosX
 	scale := 1.0
 	if p.persp > 0.01 {
 		camDist := 3.6 - p.persp*1.4
-		if camDist-z2 > 0.4 {
-			scale = camDist / (camDist - z2)
+		if camDist+z2 > 0.4 {
+			scale = camDist / (camDist + z2)
 		}
 	}
 	return x1 * scale, -y2 * scale, z2
@@ -13551,47 +16587,165 @@ func (p chart3DProjector) project(nx, ny, nz float64) (gfxgo.Point, float64) {
 	return gfxgo.Pt(p.origX+px*p.fitScale, p.origY+py*p.fitScale), pz
 }
 
-// drawWalls 绘制三维图表共享的地板、后墙、左侧墙与高度刻度网格线
-// 入参: ySc Y轴刻度结构, out 场景元素输出切片指针
-func (p chart3DProjector) drawWalls(ySc chartAxisScale, out *[]SceneElement) {
-	drawWall := func(p0, p1, p2, p3 gfxgo.Point, col gfxgo.Color) {
+// wallSides 根据当前三维旋转视角深度动态确定远离观察者的侧墙与背墙平面坐标及厚度外扩方向
+// 返回: float64 侧墙X坐标, float64 前景侧X坐标, float64 侧墙外扩符号, float64 背墙Z坐标, float64 前景Z坐标, float64 背墙外扩符号
+func (p chart3DProjector) wallSides() (float64, float64, float64, float64, float64, float64) {
+	_, _, dX0 := p.projectRaw(0, 0.5, 0.5)
+	_, _, dX1 := p.projectRaw(1, 0.5, 0.5)
+	sideX, frontX, sideOut := 0.0, 1.0, -1.0
+	if dX1 > dX0+1e-9 || (math.Abs(dX1-dX0) <= 1e-9 && p.sinY < 0) {
+		sideX, frontX, sideOut = 1.0, 0.0, 1.0
+	}
+	_, _, dZ0 := p.projectRaw(0.5, 0.5, 0)
+	_, _, dZ1 := p.projectRaw(0.5, 0.5, 1)
+	backZ, frontZ, backOut := 1.0, 0.0, 1.0
+	if dZ0 > dZ1+1e-9 || (math.Abs(dZ0-dZ1) <= 1e-9 && p.cosY < 0) {
+		backZ, frontZ, backOut = 0.0, 1.0, -1.0
+	}
+	return sideX, frontX, sideOut, backZ, frontZ, backOut
+}
+
+// drawWalls 按floor、sideWall与backWall的真实厚度与填充描边样式绘制三维墙体与垂直数值轴网格线
+// 入参: cs 图表空间模型指针, ySc Y轴刻度结构, theme 文档主题数据, clrMap 颜色映射表, out 场景元素输出切片指针
+func (p chart3DProjector) drawWalls(cs *chartSpace, ySc chartAxisScale, theme *themeData, clrMap map[string]string, out *[]SceneElement) {
+	p.drawWallsForAxis(cs, ySc, false, theme, clrMap, out)
+}
+
+// drawWallsForAxis 按floor、sideWall与backWall的真实厚度与填充描边样式绘制三维墙体并按数值轴方向绘制网格线
+// 入参: cs 图表空间模型指针, valSc 数值轴刻度结构, horizVal 数值轴是否为水平X方向(用于水平3D条形图), theme 文档主题数据, clrMap 颜色映射表, out 场景元素输出切片指针
+func (p chart3DProjector) drawWallsForAxis(cs *chartSpace, valSc chartAxisScale, horizVal bool, theme *themeData, clrMap map[string]string, out *[]SceneElement) {
+	if theme == nil {
+		theme = builtinDefaultTheme
+	}
+	resolveSurface := func(sf *chartSurface, defFill gfxgo.Color) (ScenePaint, gfxgo.Color, bool, *SceneStroke, float64) {
+		defStroke := &SceneStroke{Paint: SolidScenePaint(rgb8Color(0xC8, 0xC8, 0xC8)), Width: 0.55, Cap: gfxgo.CapButt, Join: gfxgo.JoinMiter, MiterLimit: 8}
+		if sf == nil {
+			return SolidScenePaint(defFill), defFill, true, defStroke, 0
+		}
+		th := 0.0
+		if sf.thickness > 0 {
+			th = clamp01(float64(sf.thickness)/100.0)*0.18 + 0.02
+		}
+		fillCol, hasFill := chartResolveFillColor(sf.hasSP, sf.spPr, defFill, theme, clrMap)
+		fillP := SolidScenePaint(fillCol)
+		st := defStroke
+		if sf.hasSP {
+			if sf.spPr.Stroke.HasLine {
+				st = chartResolveStroke(true, sf.spPr, rgb8Color(0xC8, 0xC8, 0xC8), 0.55, theme, clrMap)
+			}
+		}
+		return fillP, fillCol, hasFill, st, th
+	}
+	emitQuad := func(p0, p1, p2, p3 gfxgo.Point, hasFill bool, fillP ScenePaint, sp *dmlShapeProps, st *SceneStroke) {
 		var pb gfxgo.PathBuilder
 		pb.MoveTo(p0)
 		pb.LineTo(p1)
 		pb.LineTo(p2)
 		pb.LineTo(p3)
 		pb.Close()
+		gp := pb.Build()
+		var fp ScenePaint
+		if hasFill {
+			fp = fillP
+			if sp != nil && (sp.Fill.Kind == dmlFillLinearGrad || sp.Fill.Kind == dmlFillPathGrad || sp.Fill.Kind == dmlFillPattern) {
+				fp = dmlFillToScenePaint(sp.Fill, gp.Bounds(), theme, clrMap, nil)
+			}
+		}
 		*out = append(*out, SceneElement{
 			Kind: SceneElementPath,
 			Path: &ScenePath{
-				Path:     pb.Build(),
-				Fill:     SolidScenePaint(col),
+				Path:     gp,
+				Fill:     fp,
 				FillRule: gfxgo.FillNonZero,
-				Stroke:   &SceneStroke{Paint: SolidScenePaint(rgb8Color(0xC8, 0xC8, 0xC8)), Width: 0.55, Cap: gfxgo.CapButt, Join: gfxgo.JoinMiter, MiterLimit: 8},
+				Stroke:   st,
 				Matrix:   gfxgo.Identity(),
 				Opacity:  1,
 			},
 		})
 	}
-	b000, _ := p.project(0, 0, 0)
-	b100, _ := p.project(1, 0, 0)
-	b101, _ := p.project(1, 0, 1)
-	b001, _ := p.project(0, 0, 1)
-	b010, _ := p.project(0, 1, 0)
-	b011, _ := p.project(0, 1, 1)
-	b111, _ := p.project(1, 1, 1)
-	drawWall(b000, b100, b101, b001, rgb8Color(0xF3, 0xF3, 0xF3))
-	drawWall(b001, b101, b111, b011, rgb8Color(0xFA, 0xFA, 0xFA))
-	drawWall(b000, b001, b011, b010, rgb8Color(0xEE, 0xEE, 0xEE))
+	var floorSF, sideSF, backSF *chartSurface
+	if cs != nil {
+		floorSF = cs.floor
+		sideSF = cs.sideWall
+		backSF = cs.backWall
+	}
+	sideX, frontX, sideOut, backZ, frontZ, backOut := p.wallSides()
+	fl00, _ := p.project(sideX, 0, frontZ)
+	fl10, _ := p.project(frontX, 0, frontZ)
+	fl11, _ := p.project(frontX, 0, backZ)
+	fl01, _ := p.project(sideX, 0, backZ)
+	sd10, _ := p.project(sideX, 1, frontZ)
+	sd11, _ := p.project(sideX, 1, backZ)
+	bk11, _ := p.project(frontX, 1, backZ)
+	backFP, backCol, backHasFill, backSt, backTh := resolveSurface(backSF, rgb8Color(0xFA, 0xFA, 0xFA))
+	var backSP *dmlShapeProps
+	if backSF != nil && backSF.hasSP {
+		backSP = &backSF.spPr
+	}
+	if backTh > 0 && backHasFill {
+		bt01, _ := p.project(sideX, 1, backZ+backOut*backTh)
+		bt11, _ := p.project(frontX, 1, backZ+backOut*backTh)
+		bt10, _ := p.project(frontX, 0, backZ+backOut*backTh)
+		topShade := SolidScenePaint(adjustColorForGeomFillMode(backCol, "lightenLess"))
+		sideShade := SolidScenePaint(adjustColorForGeomFillMode(backCol, "darkenLess"))
+		emitQuad(sd11, bk11, bt11, bt01, true, topShade, nil, backSt)
+		emitQuad(fl11, bt10, bt11, bk11, true, sideShade, nil, backSt)
+	}
+	emitQuad(fl01, fl11, bk11, sd11, backHasFill, backFP, backSP, backSt)
+	sideFP, sideCol, sideHasFill, sideSt, sideTh := resolveSurface(sideSF, rgb8Color(0xEE, 0xEE, 0xEE))
+	var sideSP *dmlShapeProps
+	if sideSF != nil && sideSF.hasSP {
+		sideSP = &sideSF.spPr
+	}
+	if sideTh > 0 && sideHasFill {
+		st00, _ := p.project(sideX+sideOut*sideTh, 0, frontZ)
+		st10, _ := p.project(sideX+sideOut*sideTh, 1, frontZ)
+		st11, _ := p.project(sideX+sideOut*sideTh, 1, backZ)
+		topShade := SolidScenePaint(adjustColorForGeomFillMode(sideCol, "lightenLess"))
+		frontShade := SolidScenePaint(adjustColorForGeomFillMode(sideCol, "darkenLess"))
+		emitQuad(st10, sd10, sd11, st11, true, topShade, nil, sideSt)
+		emitQuad(st00, fl00, sd10, st10, true, frontShade, nil, sideSt)
+	}
+	emitQuad(fl00, fl01, sd11, sd10, sideHasFill, sideFP, sideSP, sideSt)
+	floorFP, floorCol, floorHasFill, floorSt, floorTh := resolveSurface(floorSF, rgb8Color(0xF3, 0xF3, 0xF3))
+	var floorSP *dmlShapeProps
+	if floorSF != nil && floorSF.hasSP {
+		floorSP = &floorSF.spPr
+	}
+	if floorTh > 0 && floorHasFill {
+		fb00, _ := p.project(sideX, -floorTh, frontZ)
+		fb10, _ := p.project(frontX, -floorTh, frontZ)
+		fb11, _ := p.project(frontX, -floorTh, backZ)
+		frontShade := SolidScenePaint(adjustColorForGeomFillMode(floorCol, "darkenLess"))
+		sideShade := SolidScenePaint(adjustColorForGeomFillMode(floorCol, "darken"))
+		emitQuad(fl00, fl10, fb10, fb00, true, frontShade, nil, floorSt)
+		emitQuad(fl10, fl11, fb11, fb10, true, sideShade, nil, floorSt)
+	}
+	emitQuad(fl00, fl10, fl11, fl01, floorHasFill, floorFP, floorSP, floorSt)
 	var gpb gfxgo.PathBuilder
-	for _, tv := range ySc.ticks {
-		ny := clamp01(mapChartAxisNorm(tv, ySc))
-		q0, _ := p.project(0, ny, 0)
-		q1, _ := p.project(0, ny, 1)
-		q2, _ := p.project(1, ny, 1)
-		gpb.MoveTo(q0)
-		gpb.LineTo(q1)
-		gpb.LineTo(q2)
+	for _, tv := range valSc.ticks {
+		if !isFiniteFloat(tv) {
+			continue
+		}
+		t := clamp01(mapChartAxisNorm(tv, valSc))
+		if !isFiniteFloat(t) {
+			continue
+		}
+		if horizVal {
+			q0, _ := p.project(t, 0, frontZ)
+			q1, _ := p.project(t, 0, backZ)
+			q2, _ := p.project(t, 1, backZ)
+			gpb.MoveTo(q0)
+			gpb.LineTo(q1)
+			gpb.LineTo(q2)
+		} else {
+			q0, _ := p.project(sideX, t, frontZ)
+			q1, _ := p.project(sideX, t, backZ)
+			q2, _ := p.project(frontX, t, backZ)
+			gpb.MoveTo(q0)
+			gpb.LineTo(q1)
+			gpb.LineTo(q2)
+		}
 	}
 	if gp := gpb.Build(); !gp.Empty() {
 		*out = append(*out, SceneElement{

@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	stdimg "image"
+	"math"
 	"math/bits"
 )
 
@@ -37,7 +38,7 @@ type bmpHeader struct {
 	topDown     bool
 	bpp         int
 	compression uint32
-	pixelOffset int
+	pixelOffset uint64
 	dibSize     int
 	clrUsed     uint32
 	dpiX        float64
@@ -55,11 +56,12 @@ func parseBMPHeader(data []byte) (bmpHeader, error) {
 	if len(data) < 26 || data[0] != 'B' || data[1] != 'M' {
 		return bmpHeader{}, fmt.Errorf("invalid bmp header")
 	}
-	pixelOffset := int(binary.LittleEndian.Uint32(data[10:14]))
-	dibSize := int(binary.LittleEndian.Uint32(data[14:18]))
-	if dibSize < 12 || 14+dibSize > len(data) {
+	pixelOffset := uint64(binary.LittleEndian.Uint32(data[10:14]))
+	rawDIBSize := binary.LittleEndian.Uint32(data[14:18])
+	if rawDIBSize < 12 || uint64(rawDIBSize) > uint64(len(data)-14) {
 		return bmpHeader{}, fmt.Errorf("invalid bmp dib header size")
 	}
+	dibSize := int(rawDIBSize)
 	hdr := bmpHeader{pixelOffset: pixelOffset, dibSize: dibSize}
 	if dibSize == 12 {
 		hdr.width = int(binary.LittleEndian.Uint16(data[18:20]))
@@ -70,14 +72,20 @@ func parseBMPHeader(data []byte) (bmpHeader, error) {
 		if dibSize < 40 {
 			return bmpHeader{}, fmt.Errorf("unsupported bmp dib header size %d", dibSize)
 		}
-		hdr.width = int(int32(binary.LittleEndian.Uint32(data[18:22])))
-		rawH := int(int32(binary.LittleEndian.Uint32(data[22:26])))
+		rawW := int64(int32(binary.LittleEndian.Uint32(data[18:22])))
+		rawH := int64(int32(binary.LittleEndian.Uint32(data[22:26])))
+		if rawW <= 0 || rawH == 0 || rawH == math.MinInt32 {
+			return bmpHeader{}, fmt.Errorf("invalid bmp dimensions")
+		}
 		if rawH < 0 {
 			hdr.topDown = true
-			hdr.height = -rawH
-		} else {
-			hdr.height = rawH
+			rawH = -rawH
 		}
+		if rawW > int64(math.MaxInt) || rawH > int64(math.MaxInt) {
+			return bmpHeader{}, fmt.Errorf("invalid bmp dimensions")
+		}
+		hdr.width = int(rawW)
+		hdr.height = int(rawH)
 		hdr.bpp = int(binary.LittleEndian.Uint16(data[28:30]))
 		hdr.compression = binary.LittleEndian.Uint32(data[30:34])
 		xPPM := int32(binary.LittleEndian.Uint32(data[38:42]))
@@ -97,12 +105,19 @@ func parseBMPHeader(data []byte) (bmpHeader, error) {
 				hdr.rMask = binary.LittleEndian.Uint32(data[54:58])
 				hdr.gMask = binary.LittleEndian.Uint32(data[58:62])
 				hdr.bMask = binary.LittleEndian.Uint32(data[62:66])
-			} else if 14+dibSize+12 <= len(data) {
+			} else {
 				maskOff := 14 + dibSize
+				needMask := 12
+				if hdr.compression == bmpCompressionAlphaBitfields {
+					needMask = 16
+				}
+				if len(data)-maskOff < needMask {
+					return bmpHeader{}, fmt.Errorf("truncated bmp bitfields")
+				}
 				hdr.rMask = binary.LittleEndian.Uint32(data[maskOff : maskOff+4])
 				hdr.gMask = binary.LittleEndian.Uint32(data[maskOff+4 : maskOff+8])
 				hdr.bMask = binary.LittleEndian.Uint32(data[maskOff+8 : maskOff+12])
-				if (hdr.compression == bmpCompressionAlphaBitfields || maskOff+16 <= pixelOffset) && maskOff+16 <= len(data) {
+				if hdr.compression == bmpCompressionAlphaBitfields {
 					hdr.aMask = binary.LittleEndian.Uint32(data[maskOff+12 : maskOff+16])
 				}
 			}
@@ -126,24 +141,31 @@ func parseBMPPalette(data []byte, hdr bmpHeader) [][4]uint8 {
 	if hdr.dibSize == 12 {
 		entrySize = 3
 	}
-	palOff := 14 + hdr.dibSize
-	palCount := int(hdr.clrUsed)
-	if palCount == 0 {
-		palCount = 1 << hdr.bpp
+	palOff := uint64(14 + hdr.dibSize)
+	maxPalette := 1 << uint(hdr.bpp)
+	palCount := maxPalette
+	if hdr.clrUsed > 0 && uint64(hdr.clrUsed) < uint64(maxPalette) {
+		palCount = int(hdr.clrUsed)
 	}
-	maxAvail := (hdr.pixelOffset - palOff) / entrySize
-	if maxAvail < 0 {
-		maxAvail = 0
+	maxAvail := 0
+	if hdr.pixelOffset > palOff {
+		avail := (hdr.pixelOffset - palOff) / uint64(entrySize)
+		if avail >= uint64(maxPalette) {
+			maxAvail = maxPalette
+		} else {
+			maxAvail = int(avail)
+		}
 	}
 	if palCount > maxAvail {
 		palCount = maxAvail
 	}
-	palette := make([][4]uint8, 1<<hdr.bpp)
-	for i := 0; i < palCount && i < len(palette); i++ {
-		off := palOff + i*entrySize
-		if off+3 > len(data) {
+	palette := make([][4]uint8, maxPalette)
+	for i := 0; i < palCount; i++ {
+		off64 := palOff + uint64(i)*uint64(entrySize)
+		if off64 > uint64(len(data)) || uint64(len(data))-off64 < 3 {
 			break
 		}
+		off := int(off64)
 		palette[i] = [4]uint8{data[off+2], data[off+1], data[off], 255}
 	}
 	return palette
@@ -157,20 +179,38 @@ func decodeBMP(data []byte) (*stdimg.RGBA, error) {
 	if err != nil {
 		return nil, err
 	}
-	if hdr.pixelOffset < 0 || hdr.pixelOffset > len(data) {
+	if err := checkDecodeDimensions(hdr.width, hdr.height); err != nil {
+		return nil, err
+	}
+	if hdr.pixelOffset > uint64(len(data)) {
 		return nil, fmt.Errorf("truncated bmp pixel offset")
 	}
+	pixelOffset := int(hdr.pixelOffset)
 	switch hdr.compression {
 	case bmpCompressionRLE8:
 		if hdr.bpp != 8 {
 			return nil, fmt.Errorf("invalid bmp rle8 bit depth %d", hdr.bpp)
 		}
-		return decodeBMPRLE8(data, hdr, parseBMPPalette(data, hdr))
+		srcLen := len(data) - pixelOffset
+		if srcLen < 2 {
+			return nil, fmt.Errorf("truncated bmp rle data")
+		}
+		if err := checkDecodeAmplification(hdr.width, hdr.height, srcLen, maxAmplifyPixelsPerByte); err != nil {
+			return nil, err
+		}
+		return decodeBMPRLE8(data[pixelOffset:], hdr, parseBMPPalette(data, hdr))
 	case bmpCompressionRLE4:
 		if hdr.bpp != 4 {
 			return nil, fmt.Errorf("invalid bmp rle4 bit depth %d", hdr.bpp)
 		}
-		return decodeBMPRLE4(data, hdr, parseBMPPalette(data, hdr))
+		srcLen := len(data) - pixelOffset
+		if srcLen < 2 {
+			return nil, fmt.Errorf("truncated bmp rle data")
+		}
+		if err := checkDecodeAmplification(hdr.width, hdr.height, srcLen, maxAmplifyPixelsPerByte); err != nil {
+			return nil, err
+		}
+		return decodeBMPRLE4(data[pixelOffset:], hdr, parseBMPPalette(data, hdr))
 	case bmpCompressionRGB:
 	case bmpCompressionBitfields, bmpCompressionAlphaBitfields:
 		if hdr.bpp != 16 && hdr.bpp != 32 {
@@ -184,10 +224,16 @@ func decodeBMP(data []byte) (*stdimg.RGBA, error) {
 	default:
 		return nil, fmt.Errorf("unsupported bmp bit depth %d", hdr.bpp)
 	}
-	rowStride := ((hdr.width*hdr.bpp + 31) / 32) * 4
-	if int64(hdr.pixelOffset)+int64(rowStride)*int64(hdr.height) > int64(len(data)) {
+	rowBits, ok := mulUint64(uint64(hdr.width), uint64(hdr.bpp))
+	if !ok || rowBits > math.MaxUint64-31 {
+		return nil, fmt.Errorf("bmp row stride overflow")
+	}
+	rowStride64 := ((rowBits + 31) / 32) * 4
+	pixBytes, ok := mulUint64(rowStride64, uint64(hdr.height))
+	if !ok || pixBytes > uint64(len(data))-hdr.pixelOffset {
 		return nil, fmt.Errorf("truncated bmp pixel data")
 	}
+	rowStride := int(rowStride64)
 	var palette [][4]uint8
 	if hdr.bpp <= 8 {
 		palette = parseBMPPalette(data, hdr)
@@ -195,7 +241,7 @@ func decodeBMP(data []byte) (*stdimg.RGBA, error) {
 	hasAlpha := false
 	if hdr.bpp == 32 && hdr.compression == bmpCompressionRGB {
 		for y := 0; y < hdr.height && !hasAlpha; y++ {
-			row := data[hdr.pixelOffset+y*rowStride:]
+			row := data[pixelOffset+y*rowStride:]
 			for x := 0; x < hdr.width; x++ {
 				if row[x*4+3] != 0 {
 					hasAlpha = true
@@ -210,7 +256,7 @@ func decodeBMP(data []byte) (*stdimg.RGBA, error) {
 		if hdr.topDown {
 			srcY = y
 		}
-		row := data[hdr.pixelOffset+srcY*rowStride:]
+		row := data[pixelOffset+srcY*rowStride:]
 		dstRow := dst.Pix[y*dst.Stride:]
 		switch hdr.bpp {
 		case 1:
@@ -297,11 +343,10 @@ func decodeBMP(data []byte) (*stdimg.RGBA, error) {
 }
 
 // decodeBMPRLE8 解码8位游程压缩BI_RLE8位图为*image.RGBA
-// 入参: data BMP原始字节切片, hdr 已解析的BMP头结构, palette 索引色调色板
+// 入参: src RLE8像素载荷字节切片, hdr 已解析的BMP头结构, palette 索引色调色板
 // 返回: *stdimg.RGBA 解码后的RGBA图像, error 解码错误
-func decodeBMPRLE8(data []byte, hdr bmpHeader, palette [][4]uint8) (*stdimg.RGBA, error) {
+func decodeBMPRLE8(src []byte, hdr bmpHeader, palette [][4]uint8) (*stdimg.RGBA, error) {
 	dst := stdimg.NewRGBA(stdimg.Rect(0, 0, hdr.width, hdr.height))
-	src := data[hdr.pixelOffset:]
 	pos, x, y := 0, 0, 0
 	put := func(px, py int, idx uint8) {
 		if px < 0 || px >= hdr.width || py < 0 || py >= hdr.height {
@@ -315,14 +360,19 @@ func decodeBMPRLE8(data []byte, hdr bmpHeader, palette [][4]uint8) (*stdimg.RGBA
 		o := dy*dst.Stride + px*4
 		dst.Pix[o], dst.Pix[o+1], dst.Pix[o+2], dst.Pix[o+3] = c[0], c[1], c[2], 255
 	}
-	for pos+2 <= len(src) {
+	for len(src)-pos >= 2 {
+		if y >= hdr.height {
+			break
+		}
 		count := int(src[pos])
 		val := src[pos+1]
 		pos += 2
 		if count > 0 {
 			for i := 0; i < count; i++ {
-				put(x, y, val)
-				x++
+				if x < hdr.width {
+					put(x, y, val)
+					x++
+				}
 			}
 			continue
 		}
@@ -333,20 +383,32 @@ func decodeBMPRLE8(data []byte, hdr bmpHeader, palette [][4]uint8) (*stdimg.RGBA
 		case 1:
 			return dst, nil
 		case 2:
-			if pos+2 > len(src) {
+			if len(src)-pos < 2 {
 				return dst, nil
 			}
-			x += int(src[pos])
-			y += int(src[pos+1])
+			dx := int(src[pos])
+			dy := int(src[pos+1])
 			pos += 2
+			if dx > hdr.width-x {
+				x = hdr.width
+			} else {
+				x += dx
+			}
+			if dy > hdr.height-y {
+				y = hdr.height
+			} else {
+				y += dy
+			}
 		default:
 			n := int(val)
-			if pos+n > len(src) {
+			if n > len(src)-pos {
 				n = len(src) - pos
 			}
 			for i := 0; i < n; i++ {
-				put(x, y, src[pos+i])
-				x++
+				if x < hdr.width {
+					put(x, y, src[pos+i])
+					x++
+				}
 			}
 			pos += n
 			if n&1 != 0 && pos < len(src) {
@@ -358,11 +420,10 @@ func decodeBMPRLE8(data []byte, hdr bmpHeader, palette [][4]uint8) (*stdimg.RGBA
 }
 
 // decodeBMPRLE4 解码4位游程压缩BI_RLE4位图为*image.RGBA
-// 入参: data BMP原始字节切片, hdr 已解析的BMP头结构, palette 索引色调色板
+// 入参: src RLE4像素载荷字节切片, hdr 已解析的BMP头结构, palette 索引色调色板
 // 返回: *stdimg.RGBA 解码后的RGBA图像, error 解码错误
-func decodeBMPRLE4(data []byte, hdr bmpHeader, palette [][4]uint8) (*stdimg.RGBA, error) {
+func decodeBMPRLE4(src []byte, hdr bmpHeader, palette [][4]uint8) (*stdimg.RGBA, error) {
 	dst := stdimg.NewRGBA(stdimg.Rect(0, 0, hdr.width, hdr.height))
-	src := data[hdr.pixelOffset:]
 	pos, x, y := 0, 0, 0
 	put := func(px, py int, idx uint8) {
 		if px < 0 || px >= hdr.width || py < 0 || py >= hdr.height {
@@ -376,19 +437,24 @@ func decodeBMPRLE4(data []byte, hdr bmpHeader, palette [][4]uint8) (*stdimg.RGBA
 		o := dy*dst.Stride + px*4
 		dst.Pix[o], dst.Pix[o+1], dst.Pix[o+2], dst.Pix[o+3] = c[0], c[1], c[2], 255
 	}
-	for pos+2 <= len(src) {
+	for len(src)-pos >= 2 {
+		if y >= hdr.height {
+			break
+		}
 		count := int(src[pos])
 		val := src[pos+1]
 		pos += 2
 		if count > 0 {
 			hi, lo := val>>4, val&0x0F
 			for i := 0; i < count; i++ {
-				if i&1 == 0 {
-					put(x, y, hi)
-				} else {
-					put(x, y, lo)
+				if x < hdr.width {
+					if i&1 == 0 {
+						put(x, y, hi)
+					} else {
+						put(x, y, lo)
+					}
+					x++
 				}
-				x++
 			}
 			continue
 		}
@@ -399,27 +465,39 @@ func decodeBMPRLE4(data []byte, hdr bmpHeader, palette [][4]uint8) (*stdimg.RGBA
 		case 1:
 			return dst, nil
 		case 2:
-			if pos+2 > len(src) {
+			if len(src)-pos < 2 {
 				return dst, nil
 			}
-			x += int(src[pos])
-			y += int(src[pos+1])
+			dx := int(src[pos])
+			dy := int(src[pos+1])
 			pos += 2
+			if dx > hdr.width-x {
+				x = hdr.width
+			} else {
+				x += dx
+			}
+			if dy > hdr.height-y {
+				y = hdr.height
+			} else {
+				y += dy
+			}
 		default:
 			n := int(val)
 			byteLen := (n + 1) / 2
-			if pos+byteLen > len(src) {
+			if byteLen > len(src)-pos {
 				byteLen = len(src) - pos
 				n = byteLen * 2
 			}
 			for i := 0; i < n; i++ {
-				b := src[pos+i/2]
-				if i&1 == 0 {
-					put(x, y, b>>4)
-				} else {
-					put(x, y, b&0x0F)
+				if x < hdr.width {
+					b := src[pos+i/2]
+					if i&1 == 0 {
+						put(x, y, b>>4)
+					} else {
+						put(x, y, b&0x0F)
+					}
+					x++
 				}
-				x++
 			}
 			pos += byteLen
 			if byteLen&1 != 0 && pos < len(src) {

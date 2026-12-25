@@ -312,14 +312,18 @@ func (f *Face) Kerning(leftGID, rightGID uint16) float64 {
 	return f.KerningForScript("", leftGID, rightGID)
 }
 
-// KerningForScript 按脚本返回指定字偶在1000-EM空间中的水平字偶距调整值
+// KerningForScript 按脚本返回指定字偶在1000-EM空间中的水平字偶距调整值（自动叠加可变轴增量）
 // 入参: script OpenType脚本标签, leftGID 左侧字形编号, rightGID 右侧字形编号
 // 返回: float64 1000-EM水平字偶距调整值
 func (f *Face) KerningForScript(script string, leftGID, rightGID uint16) float64 {
 	if f == nil || f.shaping == nil {
 		return 0
 	}
-	v := f.shaping.kerningForScript(script, leftGID, rightGID)
+	d, ok := f.shaping.pairDeltaWithCoords(script, leftGID, rightGID, f.varCoords)
+	if !ok {
+		return 0
+	}
+	v := d.XAdvance1 + d.XPlacement2
 	if v == 0 {
 		return 0
 	}
@@ -333,27 +337,27 @@ func (f *Face) PairAdjustment(leftGID, rightGID uint16) (PairAdjustment, bool) {
 	return f.PairAdjustmentForScript("", leftGID, rightGID)
 }
 
-// PairAdjustmentForScript 按脚本返回指定字偶在1000-EM空间中的全部4分量定位调整值
+// PairAdjustmentForScript 按脚本返回指定字偶在1000-EM空间中的全部4分量定位调整值（自动叠加可变轴增量）
 // 入参: script OpenType脚本标签, leftGID 左侧字形编号, rightGID 右侧字形编号
 // 返回: PairAdjustment 双字形定位调整值, bool 是否存在匹配调整
 func (f *Face) PairAdjustmentForScript(script string, leftGID, rightGID uint16) (PairAdjustment, bool) {
 	if f == nil || f.shaping == nil {
 		return PairAdjustment{}, false
 	}
-	d, ok := f.shaping.pairDelta(script, leftGID, rightGID)
+	d, ok := f.shaping.pairDeltaWithCoords(script, leftGID, rightGID, f.varCoords)
 	if !ok {
 		return PairAdjustment{}, false
 	}
 	scale := 1000.0 / f.UnitsPerEm()
 	return PairAdjustment{
-		XPlacement1: float64(d.xPlacement1) * scale,
-		YPlacement1: float64(d.yPlacement1) * scale,
-		XAdvance1:   float64(d.xAdvance1) * scale,
-		YAdvance1:   float64(d.yAdvance1) * scale,
-		XPlacement2: float64(d.xPlacement2) * scale,
-		YPlacement2: float64(d.yPlacement2) * scale,
-		XAdvance2:   float64(d.xAdvance2) * scale,
-		YAdvance2:   float64(d.yAdvance2) * scale,
+		XPlacement1: d.XPlacement1 * scale,
+		YPlacement1: d.YPlacement1 * scale,
+		XAdvance1:   d.XAdvance1 * scale,
+		YAdvance1:   d.YAdvance1 * scale,
+		XPlacement2: d.XPlacement2 * scale,
+		YPlacement2: d.YPlacement2 * scale,
+		XAdvance2:   d.XAdvance2 * scale,
+		YAdvance2:   d.YAdvance2 * scale,
 	}, true
 }
 
@@ -364,14 +368,14 @@ func (f *Face) MarkOffset(baseGID, markGID uint16) (dx, dy float64, ok bool) {
 	return f.MarkOffsetForScript("", baseGID, markGID, -1)
 }
 
-// MarkOffsetForScript 按脚本与连字分量索引返回GPOS附标对齐位移（1000-EM，Y轴向上）
+// MarkOffsetForScript 按脚本与连字分量索引返回GPOS附标对齐位移（1000-EM，Y轴向上，自动叠加Anchor Format 3可变增量）
 // 入参: script OpenType脚本标签, baseGID 基准字形编号, markGID 组合附标字形编号, compIdx 连字分量索引（负值表示自动匹配）
 // 返回: float64 1000-EM水平位移, float64 1000-EM垂直位移, bool 是否存在锚点对齐
 func (f *Face) MarkOffsetForScript(script string, baseGID, markGID uint16, compIdx int) (dx, dy float64, ok bool) {
 	if f == nil || f.shaping == nil {
 		return 0, 0, false
 	}
-	rx, ry, found := f.shaping.markOffsetForScript(script, baseGID, markGID, compIdx)
+	rx, ry, found := f.shaping.markOffsetForScriptWithCoords(script, baseGID, markGID, compIdx, f.varCoords)
 	if !found {
 		return 0, 0, false
 	}
@@ -456,7 +460,7 @@ func (f *Face) HasActiveGSUB(script string, featureTags ...string) bool {
 	return f.HasActiveGSUBForLang(script, "", featureTags...)
 }
 
-// HasActiveGSUBForLang 判断字体在指定脚本、语言系统标签与特性集合下是否存在有效GSUB查找表
+// HasActiveGSUBForLang 判断字体在指定脚本、语言系统标签与特性集合下是否存在有效GSUB查找表（自动感知FeatureVariations与rvrn）
 // 入参: script OpenType脚本标签, lang 语言标签或BCP47语言码, featureTags 特性标签列表
 // 返回: bool 是否存在可触发的GSUB查找表
 func (f *Face) HasActiveGSUBForLang(script, lang string, featureTags ...string) bool {
@@ -464,11 +468,14 @@ func (f *Face) HasActiveGSUBForLang(script, lang string, featureTags ...string) 
 		return false
 	}
 	sd := f.shaping.gsubForScriptLang(script, lang)
-	if sd == nil || len(sd.features) == 0 {
+	if sd == nil {
 		return false
 	}
+	if len(f.varCoords) > 0 && len(f.shaping.resolveGSUBFeatureLookups(sd, "rvrn", f.varCoords)) > 0 {
+		return true
+	}
 	for _, tag := range featureTags {
-		if len(sd.features[tag]) > 0 {
+		if len(f.shaping.resolveGSUBFeatureLookups(sd, tag, f.varCoords)) > 0 {
 			return true
 		}
 	}
@@ -482,7 +489,7 @@ func (f *Face) HasActiveGPOS(script string, enableKern bool) bool {
 	return f.HasActiveGPOSForLang(script, "", enableKern)
 }
 
-// HasActiveGPOSForLang 判断字体在指定脚本、语言系统标签与字偶距开关下是否存在有效GPOS或传统kern定位表
+// HasActiveGPOSForLang 判断字体在指定脚本、语言系统标签与字偶距开关下是否存在有效GPOS或传统kern定位表（自动感知FeatureVariations）
 // 入参: script OpenType脚本标签, lang 语言标签或BCP47语言码, enableKern 是否启用字偶距定位
 // 返回: bool 是否存在可触发的GPOS或kern定位表
 func (f *Face) HasActiveGPOSForLang(script, lang string, enableKern bool) bool {
@@ -490,11 +497,23 @@ func (f *Face) HasActiveGPOSForLang(script, lang string, enableKern bool) bool {
 		return false
 	}
 	sd := f.shaping.gposForScriptLang(script, lang)
-	if sd != nil && (len(sd.baseLookups) > 0 || len(sd.chwsLookups) > 0) {
-		return true
-	}
-	if enableKern && sd != nil && len(sd.kernLookups) > 0 {
-		return true
+	if sd != nil {
+		if len(sd.baseLookups) > 0 || len(sd.chwsLookups) > 0 {
+			return true
+		}
+		if enableKern && len(sd.kernLookups) > 0 {
+			return true
+		}
+		if len(f.varCoords) > 0 && f.shaping.gposFeatureVars != nil && len(f.shaping.gposFeatureVars.matchSubsts(f.varCoords)) > 0 {
+			for _, tag := range []string{"dist", "curs", "mark", "mkmk", "abvm", "blwm", "chws"} {
+				if len(f.shaping.resolveGPOSFeatureLookups(sd, tag, f.varCoords)) > 0 {
+					return true
+				}
+			}
+			if enableKern && len(f.shaping.resolveGPOSFeatureLookups(sd, "kern", f.varCoords)) > 0 {
+				return true
+			}
+		}
 	}
 	if enableKern && len(f.shaping.kernTables) > 0 {
 		return true
@@ -517,7 +536,7 @@ func (f *Face) HasGPOSFeatureForLang(script, lang, featureTag string) bool {
 		return false
 	}
 	sd := f.shaping.gposForScriptLang(script, lang)
-	return sd != nil && len(sd.features[featureTag]) > 0
+	return sd != nil && len(f.shaping.resolveGPOSFeatureLookups(sd, featureTag, f.varCoords)) > 0
 }
 
 // HasArabicGSUB 判断字体是否包含阿拉伯语脚本GSUB连写或必需连字特征
@@ -543,7 +562,7 @@ func (f *Face) ApplyGSUBFeaturesForLang(script, lang string, gids []uint16, feat
 	if f == nil || f.shaping == nil {
 		return gids
 	}
-	shaped := f.shaping.applyScriptFeaturesForLangWithInfoInto(nil, script, lang, gids, featureTags...)
+	shaped := f.shaping.applyScriptFeaturesForLangWithInfoCoordsInto(nil, script, lang, gids, f.varCoords, featureTags...)
 	out := make([]uint16, len(shaped))
 	for i, it := range shaped {
 		out[i] = it.GID
@@ -580,7 +599,17 @@ func (f *Face) ApplyGSUBFeaturesForLangInto(dst []ShapedGlyph, script, lang stri
 		}
 		return dst
 	}
-	return f.shaping.applyScriptFeaturesForLangWithInfoInto(dst, script, lang, gids, featureTags...)
+	return f.shaping.applyScriptFeaturesForLangWithInfoCoordsInto(dst, script, lang, gids, f.varCoords, featureTags...)
+}
+
+// ApplyGSUBMaskedForLang 按逐字形Feature Mask与音节边界在带元数据字形序列上执行单阶段GSUB特征集合（自动支持FeatureVariations）
+// 入参: script OpenType脚本标签, lang 语言标签或BCP47语言码, items 带逐字形Mask与Syllable的字形序列, specs 本阶段启用的特征掩码规格列表
+// 返回: []ShapedGlyph 执行替换后的字形序列
+func (f *Face) ApplyGSUBMaskedForLang(script, lang string, items []ShapedGlyph, specs ...MaskedFeatureSpec) []ShapedGlyph {
+	if f == nil || f.shaping == nil || len(items) == 0 {
+		return items
+	}
+	return f.shaping.applyMaskedFeaturesForLangCoords(items, script, lang, specs, f.varCoords)
 }
 
 // ApplyGPOS 按脚本对整段同字体字形序列执行完整GPOS必需定位、chws上下文标点挤压与可选kern字偶距定位并返回1000-EM调整结果
@@ -630,7 +659,7 @@ func (f *Face) ApplyGPOSWithFeaturesForLangInto(dst []GlyphPos, script, lang str
 		}
 		return make([]GlyphPos, len(gids))
 	}
-	return f.shaping.applyGPOSWithFeaturesForLangInto(dst, script, lang, gids, advances, compIdxs, f.UnitsPerEm(), enableKern, extraFeatures...)
+	return f.shaping.applyGPOSWithFeaturesForLangCoordsInto(dst, script, lang, gids, advances, compIdxs, f.UnitsPerEm(), enableKern, f.varCoords, extraFeatures...)
 }
 
 // HalfWidthAdjustment 查询指定字形在GPOS halt(横排)或vhal(竖排)特性中的半角挤压位置偏移与前进增量（1000-EM）
@@ -640,7 +669,7 @@ func (f *Face) HalfWidthAdjustment(script string, gid uint16, vertical bool) (fl
 	if f == nil || f.shaping == nil {
 		return 0, 0, false
 	}
-	return f.shaping.halfWidthAdjust(script, gid, vertical, f.UnitsPerEm())
+	return f.shaping.halfWidthAdjustWithCoords(script, gid, vertical, f.UnitsPerEm(), f.varCoords)
 }
 
 // VerticalAdvance 返回字形在1000-EM空间中的竖排步进高度（来自vhea/vmtx表，可变字体自动叠加VVAR增量）
@@ -773,14 +802,33 @@ func (f *Face) MetricVariationDelta(tag string) (float64, bool) {
 	return d * 1000.0 / f.UnitsPerEm(), true
 }
 
-// ColorGlyphLayers 返回COLR/CPAL彩色字形的全部矢量图层及颜色
+// PaletteCount 返回CPAL表包含的可用调色板数量
+// 返回: int 调色板总数
+func (f *Face) PaletteCount() int {
+	if f == nil || f.color == nil {
+		return 0
+	}
+	return f.color.paletteCount()
+}
+
+// ColorGlyphLayers 返回COLR/CPAL彩色字形在默认调色板0与当前可变轴坐标下的全部矢量图层及离屏复合指令
 // 入参: gid 字形编号
 // 返回: []ColorGlyphLayer 彩色矢量图层列表, bool 是否为COLR彩色字形
 func (f *Face) ColorGlyphLayers(gid uint16) ([]ColorGlyphLayer, bool) {
 	if f == nil || f.color == nil {
 		return nil, false
 	}
-	return f.color.layers(gid)
+	return f.color.layersWithOptions(gid, 0, f.varCoords)
+}
+
+// ColorGlyphWithPalette 按指定CPAL调色板索引与当前可变轴坐标返回COLR彩色字形的全部矢量图层及离屏复合指令
+// 入参: gid 字形编号, paletteIndex CPAL调色板索引（越界时回退0）
+// 返回: []ColorGlyphLayer 彩色矢量图层列表, bool 是否为COLR彩色字形
+func (f *Face) ColorGlyphWithPalette(gid uint16, paletteIndex int) ([]ColorGlyphLayer, bool) {
+	if f == nil || f.color == nil {
+		return nil, false
+	}
+	return f.color.layersWithOptions(gid, paletteIndex, f.varCoords)
 }
 
 // ColorGlyphBitmap 按目标像素字号ppem返回CBDT/CBLC、sbix或SVG彩色字形载荷与格式名

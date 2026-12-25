@@ -378,28 +378,42 @@ func parseItemVariationStore(data []byte) *itemVariationStore {
 	}
 	axisCount := int(binary.BigEndian.Uint16(data[regOff : regOff+2]))
 	regCount := int(binary.BigEndian.Uint16(data[regOff+2 : regOff+4]))
+	if axisCount == 0 && regCount > 0 {
+		return nil
+	}
 	regStride := uint64(axisCount) * 6
 	if regOff+4+uint64(regCount)*regStride > uint64(len(data)) {
 		return nil
 	}
-	regions := make([][]varRegionAxis, regCount)
-	for r := 0; r < regCount; r++ {
-		axes := make([]varRegionAxis, axisCount)
-		base := regOff + 4 + uint64(r)*regStride
-		for a := 0; a < axisCount; a++ {
-			off := base + uint64(a)*6
-			axes[a] = varRegionAxis{
-				start: readF2Dot14(data[off : off+2]),
-				peak:  readF2Dot14(data[off+2 : off+4]),
-				end:   readF2Dot14(data[off+4 : off+6]),
+	var regions [][]varRegionAxis
+	if regCount > 0 {
+		regions = make([][]varRegionAxis, regCount)
+		flat := make([]varRegionAxis, regCount*axisCount)
+		for r := 0; r < regCount; r++ {
+			axes := flat[r*axisCount : (r+1)*axisCount]
+			base := regOff + 4 + uint64(r)*regStride
+			for a := 0; a < axisCount; a++ {
+				off := base + uint64(a)*6
+				axes[a] = varRegionAxis{
+					start: readF2Dot14(data[off : off+2]),
+					peak:  readF2Dot14(data[off+2 : off+4]),
+					end:   readF2Dot14(data[off+4 : off+6]),
+				}
 			}
+			regions[r] = axes
 		}
-		regions[r] = axes
 	}
 	datas := make([]varItemData, dataCount)
+	cached := make(map[uint64]varItemData)
+	maxRegBytes := uint64(len(data)) * 2
+	var allocRegBytes uint64
 	for i := 0; i < dataCount; i++ {
 		dOff := uint64(binary.BigEndian.Uint32(data[8+i*4 : 12+i*4]))
 		if dOff == 0 || dOff+6 > uint64(len(data)) {
+			continue
+		}
+		if prev, ok := cached[dOff]; ok {
+			datas[i] = prev
 			continue
 		}
 		itemCount := int(binary.BigEndian.Uint16(data[dOff : dOff+2]))
@@ -407,12 +421,10 @@ func parseItemVariationStore(data []byte) *itemVariationStore {
 		regIdxCount := int(binary.BigEndian.Uint16(data[dOff+4 : dOff+6]))
 		longWords := wordDeltaCount&varItemDataLongWords != 0
 		shortCount := int(wordDeltaCount & varItemDataShortMask)
-		if shortCount > regIdxCount || dOff+6+uint64(regIdxCount)*2 > uint64(len(data)) {
+		deltaOff := dOff + 6 + uint64(regIdxCount)*2
+		if shortCount > regIdxCount || deltaOff > uint64(len(data)) {
+			cached[dOff] = varItemData{}
 			continue
-		}
-		regIdxs := make([]uint16, regIdxCount)
-		for j := 0; j < regIdxCount; j++ {
-			regIdxs[j] = binary.BigEndian.Uint16(data[dOff+6+uint64(j)*2 : dOff+8+uint64(j)*2])
 		}
 		var rowBytes uint64
 		if longWords {
@@ -420,19 +432,37 @@ func parseItemVariationStore(data []byte) *itemVariationStore {
 		} else {
 			rowBytes = uint64(shortCount)*2 + uint64(regIdxCount-shortCount)
 		}
-		deltaOff := dOff + 6 + uint64(regIdxCount)*2
 		totalBytes := uint64(itemCount) * rowBytes
-		if deltaOff+totalBytes > uint64(len(data)) {
+		if totalBytes > uint64(len(data))-deltaOff {
+			cached[dOff] = varItemData{}
 			continue
 		}
-		datas[i] = varItemData{
+		needRegBytes := uint64(regIdxCount) * 2
+		if allocRegBytes+needRegBytes > maxRegBytes {
+			return nil
+		}
+		allocRegBytes += needRegBytes
+		var regIdxs []uint16
+		if regIdxCount > 0 {
+			regIdxs = make([]uint16, regIdxCount)
+			for j := 0; j < regIdxCount; j++ {
+				regIdxs[j] = binary.BigEndian.Uint16(data[dOff+6+uint64(j)*2 : dOff+8+uint64(j)*2])
+			}
+		}
+		var deltaSets []byte
+		if totalBytes > 0 {
+			deltaSets = data[deltaOff : deltaOff+totalBytes]
+		}
+		item := varItemData{
 			itemCount:     itemCount,
 			shortCount:    shortCount,
 			longWords:     longWords,
 			regionIndexes: regIdxs,
-			deltaSets:     data[deltaOff : deltaOff+totalBytes],
+			deltaSets:     deltaSets,
 			rowBytes:      int(rowBytes),
 		}
+		cached[dOff] = item
+		datas[i] = item
 	}
 	return &itemVariationStore{regions: regions, datas: datas}
 }
@@ -617,9 +647,9 @@ func evalGvarTupleScalar(peak, start, end []float64, hasInter bool, coords []flo
 
 // parseGvarPackedPoints 解码gvar压缩点号列表，空返回表示应用于全部轮廓点与4个幽灵点
 // 入参: raw 序列化字节流, maxPoints 允许最大点数上限
-// 返回: []int 显式点号索引切片, bool 是否应用于全部点, int 消费字节数, bool 是否解码成功
-func parseGvarPackedPoints(raw []byte, maxPoints int) ([]int, bool, int, bool) {
-	if len(raw) == 0 {
+// 返回: []uint64 显式点号索引切片, bool 是否应用于全部点, int 消费字节数, bool 是否解码成功
+func parseGvarPackedPoints(raw []byte, maxPoints int) ([]uint64, bool, int, bool) {
+	if len(raw) == 0 || maxPoints < 0 {
 		return nil, false, 0, false
 	}
 	pos := 0
@@ -639,8 +669,8 @@ func parseGvarPackedPoints(raw []byte, maxPoints int) ([]int, bool, int, bool) {
 	if count > maxPoints {
 		return nil, false, 0, false
 	}
-	pts := make([]int, 0, count)
-	cur := 0
+	pts := make([]uint64, 0, count)
+	var cur uint64
 	for len(pts) < count {
 		if pos >= len(raw) {
 			return nil, false, 0, false
@@ -654,13 +684,13 @@ func parseGvarPackedPoints(raw []byte, maxPoints int) ([]int, bool, int, bool) {
 				if pos+2 > len(raw) {
 					return nil, false, 0, false
 				}
-				cur += int(binary.BigEndian.Uint16(raw[pos : pos+2]))
+				cur += uint64(binary.BigEndian.Uint16(raw[pos : pos+2]))
 				pos += 2
 			} else {
 				if pos >= len(raw) {
 					return nil, false, 0, false
 				}
-				cur += int(raw[pos])
+				cur += uint64(raw[pos])
 				pos++
 			}
 			pts = append(pts, cur)
@@ -929,8 +959,8 @@ func (h *hvarTable) lsbDelta(gid uint16, coords []float64) (float64, bool) {
 
 // parseGlyphTuples 解析gvar中单个字形的共享点号与全部TupleVariationHeader记录
 // 入参: gid 目标字形编号
-// 返回: []int 共享点号切片, bool 共享点号是否覆盖全点, []gvarTupleHeader 元组变体记录切片, bool 是否存在变体数据
-func (g *gvarTable) parseGlyphTuples(gid uint16) ([]int, bool, []gvarTupleHeader, bool) {
+// 返回: []uint64 共享点号切片, bool 共享点号是否覆盖全点, []gvarTupleHeader 元组变体记录切片, bool 是否存在变体数据
+func (g *gvarTable) parseGlyphTuples(gid uint16) ([]uint64, bool, []gvarTupleHeader, bool) {
 	if g == nil || int(gid)+1 >= len(g.offsets) {
 		return nil, false, nil, false
 	}
@@ -949,7 +979,7 @@ func (g *gvarTable) parseGlyphTuples(gid uint16) ([]int, bool, []gvarTupleHeader
 	}
 	pos := 4
 	serPos := dataOff
-	var sharedPts []int
+	var sharedPts []uint64
 	sharedAll := true
 	if hasSharedPts {
 		pts, all, consumed, ok := parseGvarPackedPoints(raw[serPos:], gvarMaxPointsPerGlyph)
@@ -1080,11 +1110,12 @@ func (g *gvarTable) applySimpleDeltas(gid uint16, pts []ttPoint, endPts []int, c
 		tDY := make([]float64, totalPts)
 		touched := make([]bool, totalPts)
 		for k, ptIdx := range ptList {
-			if ptIdx >= 0 && ptIdx < totalPts {
-				tDX[ptIdx] = float64(dx[k])
-				tDY[ptIdx] = float64(dy[k])
-				touched[ptIdx] = true
-				if ptIdx >= n {
+			if ptIdx < uint64(totalPts) {
+				idx := int(ptIdx)
+				tDX[idx] = float64(dx[k])
+				tDY[idx] = float64(dy[k])
+				touched[idx] = true
+				if idx >= n {
 					hasPhantom = true
 				}
 			}
@@ -1162,9 +1193,10 @@ func (g *gvarTable) compositeDeltas(gid uint16, compCount int, coords []float64)
 			continue
 		}
 		for k, ptIdx := range ptList {
-			if ptIdx >= 0 && ptIdx < totalPts {
-				acc[ptIdx][0] += sc * float64(dx[k])
-				acc[ptIdx][1] += sc * float64(dy[k])
+			if ptIdx < uint64(totalPts) {
+				idx := int(ptIdx)
+				acc[idx][0] += sc * float64(dx[k])
+				acc[idx][1] += sc * float64(dy[k])
 			}
 		}
 	}

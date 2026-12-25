@@ -535,37 +535,92 @@ func MarshalTableStylesXML(styles []TableStyleDef, defaultStyleID string) ([]byt
 	buf = appendXMLEscaped(buf, defID)
 	buf = append(buf, `">`...)
 	for _, st := range styles {
-		id := normalizeTableStyleGUID(st.ID)
-		if id == "" {
-			id = generateOPCItemUUID()
-		}
-		buf = append(buf, `<a:tblStyle styleId="`...)
-		buf = appendXMLEscaped(buf, id)
-		buf = append(buf, `" styleName="`...)
-		buf = appendXMLEscaped(buf, st.Name)
-		buf = append(buf, `">`...)
-		if st.Background != nil {
-			buf = append(buf, `<a:tblBg><a:solidFill>`...)
-			buf = appendTableStyleColorXML(buf, *st.Background)
-			buf = append(buf, `</a:solidFill></a:tblBg>`...)
-		}
-		buf = appendTableStylePartXML(buf, "wholeTbl", st.WholeTable)
-		buf = appendTableStylePartXML(buf, "band1H", st.Band1H)
-		buf = appendTableStylePartXML(buf, "band2H", st.Band2H)
-		buf = appendTableStylePartXML(buf, "band1V", st.Band1V)
-		buf = appendTableStylePartXML(buf, "band2V", st.Band2V)
-		buf = appendTableStylePartXML(buf, "lastCol", st.LastCol)
-		buf = appendTableStylePartXML(buf, "firstCol", st.FirstCol)
-		buf = appendTableStylePartXML(buf, "lastRow", st.LastRow)
-		buf = appendTableStylePartXML(buf, "seCell", st.SECell)
-		buf = appendTableStylePartXML(buf, "swCell", st.SWCell)
-		buf = appendTableStylePartXML(buf, "firstRow", st.FirstRow)
-		buf = appendTableStylePartXML(buf, "neCell", st.NECell)
-		buf = appendTableStylePartXML(buf, "nwCell", st.NWCell)
-		buf = append(buf, `</a:tblStyle>`...)
+		buf = appendTableStyleXML(buf, st)
 	}
 	buf = append(buf, `</a:tblStyleLst>`...)
 	return buf, nil
+}
+
+// appendTableStyleXMLWithTag 按指定标签名序列化单个TableStyleDef（deterministic为true时不生成随机UUID）
+// 入参: dst 目标字节缓冲, tag 外层XML标签名, st 表格样式定义, deterministic 是否禁止生成随机GUID
+// 返回: []byte 追加后的字节缓冲
+func appendTableStyleXMLWithTag(dst []byte, tag string, st TableStyleDef, deterministic bool) []byte {
+	id := normalizeTableStyleGUID(st.ID)
+	if id == "" && !deterministic {
+		id = generateOPCItemUUID()
+	}
+	dst = append(dst, '<')
+	dst = append(dst, tag...)
+	dst = append(dst, ` styleId="`...)
+	dst = appendXMLEscaped(dst, id)
+	dst = append(dst, `" styleName="`...)
+	dst = appendXMLEscaped(dst, st.Name)
+	dst = append(dst, `">`...)
+	if st.Background != nil {
+		dst = append(dst, `<a:tblBg><a:solidFill>`...)
+		dst = appendTableStyleColorXML(dst, *st.Background)
+		dst = append(dst, `</a:solidFill></a:tblBg>`...)
+	}
+	dst = appendTableStylePartXML(dst, "wholeTbl", st.WholeTable)
+	dst = appendTableStylePartXML(dst, "band1H", st.Band1H)
+	dst = appendTableStylePartXML(dst, "band2H", st.Band2H)
+	dst = appendTableStylePartXML(dst, "band1V", st.Band1V)
+	dst = appendTableStylePartXML(dst, "band2V", st.Band2V)
+	dst = appendTableStylePartXML(dst, "lastCol", st.LastCol)
+	dst = appendTableStylePartXML(dst, "firstCol", st.FirstCol)
+	dst = appendTableStylePartXML(dst, "lastRow", st.LastRow)
+	dst = appendTableStylePartXML(dst, "seCell", st.SECell)
+	dst = appendTableStylePartXML(dst, "swCell", st.SWCell)
+	dst = appendTableStylePartXML(dst, "firstRow", st.FirstRow)
+	dst = appendTableStylePartXML(dst, "neCell", st.NECell)
+	dst = appendTableStylePartXML(dst, "nwCell", st.NWCell)
+	dst = append(dst, `</`...)
+	dst = append(dst, tag...)
+	return append(dst, '>')
+}
+
+// appendTableStyleXML 将单个TableStyleDef序列化为DrawingML <a:tblStyle>节点供tableStyles.xml使用
+// 入参: dst 目标字节缓冲, st 表格样式定义
+// 返回: []byte 追加后的字节缓冲
+func appendTableStyleXML(dst []byte, st TableStyleDef) []byte {
+	return appendTableStyleXMLWithTag(dst, "a:tblStyle", st, false)
+}
+
+// appendInlineTableStyleXML 将单个TableStyleDef序列化为标准ECMA-376 <a:tableStyle>内联表样式节点
+// 入参: dst 目标字节缓冲, st 表格样式定义
+// 返回: []byte 追加后的字节缓冲
+func appendInlineTableStyleXML(dst []byte, st TableStyleDef) []byte {
+	return appendTableStyleXMLWithTag(dst, "a:tableStyle", st, false)
+}
+
+// appendTableStyleFingerprintXML 确定性序列化单个TableStyleDef用于指纹计算（禁止生成随机GUID）
+// 入参: dst 目标字节缓冲, st 表格样式定义
+// 返回: []byte 追加后的字节缓冲
+func appendTableStyleFingerprintXML(dst []byte, st TableStyleDef) []byte {
+	return appendTableStyleXMLWithTag(dst, "a:tableStyle", st, true)
+}
+
+// marshalTableStylesFingerprintBytes 确定性序列化表样式集合与默认样式ID用于指纹计算（禁止生成随机GUID）
+// 入参: styles 自定义表格样式定义切片, defaultStyleID 默认样式GUID
+// 返回: []byte 确定性序列化字节切片
+func marshalTableStylesFingerprintBytes(styles []TableStyleDef, defaultStyleID string) []byte {
+	defID := normalizeTableStyleGUID(defaultStyleID)
+	if defID == "" {
+		for _, st := range styles {
+			if id := normalizeTableStyleGUID(st.ID); id != "" {
+				defID = id
+				break
+			}
+		}
+	}
+	buf := make([]byte, 0, 128+len(styles)*256)
+	buf = append(buf, `<a:tblStyleLst def="`...)
+	buf = appendXMLEscaped(buf, defID)
+	buf = append(buf, `">`...)
+	for _, st := range styles {
+		buf = appendTableStyleXMLWithTag(buf, "a:tblStyle", st, true)
+	}
+	return append(buf, `</a:tblStyleLst>`...)
 }
 
 // tableStyleDefFromInternal 将内部*pptTableStyle转换为公开TableStyleDef结构
@@ -706,9 +761,10 @@ func tableStyleBorderDefFromStroke(st dmlStroke, ref pptTableStyleRef, th *theme
 func appendTableStyleColorXML(dst []byte, c gfxgo.Color) []byte {
 	dst = append(dst, `<a:srgbClr val="`...)
 	dst = append(dst, formatHexRGB(c)...)
-	if c.A > 0 && c.A < 1-1e-4 {
+	a := clamp01(float64(c.A))
+	if a < 1-1e-4 {
 		dst = append(dst, `"><a:alpha val="`...)
-		dst = strconv.AppendInt(dst, int64(math.Round(clamp01(float64(c.A))*100000.0)), 10)
+		dst = strconv.AppendInt(dst, int64(math.Round(a*100000.0)), 10)
 		dst = append(dst, `"/></a:srgbClr>`...)
 		return dst
 	}
@@ -783,23 +839,13 @@ func appendTableStylePartXML(dst []byte, tag string, part *TableStylePartDef) []
 		}
 		dst = append(dst, `>`...)
 		if part.FontLatin != "" || part.FontEA != "" || part.FontCS != "" {
-			dst = append(dst, `<a:font>`...)
-			if part.FontLatin != "" {
-				dst = append(dst, `<a:latin typeface="`...)
-				dst = appendXMLEscaped(dst, part.FontLatin)
-				dst = append(dst, `"/>`...)
-			}
-			if part.FontEA != "" {
-				dst = append(dst, `<a:ea typeface="`...)
-				dst = appendXMLEscaped(dst, part.FontEA)
-				dst = append(dst, `"/>`...)
-			}
-			if part.FontCS != "" {
-				dst = append(dst, `<a:cs typeface="`...)
-				dst = appendXMLEscaped(dst, part.FontCS)
-				dst = append(dst, `"/>`...)
-			}
-			dst = append(dst, `</a:font>`...)
+			dst = append(dst, `<a:font><a:latin typeface="`...)
+			dst = appendXMLEscaped(dst, part.FontLatin)
+			dst = append(dst, `"/><a:ea typeface="`...)
+			dst = appendXMLEscaped(dst, part.FontEA)
+			dst = append(dst, `"/><a:cs typeface="`...)
+			dst = appendXMLEscaped(dst, part.FontCS)
+			dst = append(dst, `"/></a:font>`...)
 		} else if part.FontRef != "" {
 			dst = append(dst, `<a:fontRef idx="`...)
 			dst = appendXMLEscaped(dst, part.FontRef)

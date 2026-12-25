@@ -26,6 +26,7 @@ import (
 	"image/png"
 	"io"
 	"math"
+	"net/url"
 	"path"
 	"regexp"
 	"sort"
@@ -47,6 +48,8 @@ const (
 	pptxNSC                      = "http://schemas.openxmlformats.org/drawingml/2006/chart"
 	pptxCTChartURI               = "http://schemas.openxmlformats.org/drawingml/2006/chart"
 	pptxMediaExtURI              = "{DAA4B4D4-6D71-4841-9C94-3DE7FCFB9230}"
+	pptxNSPC                     = "http://schemas.microsoft.com/office/powerpoint/2013/main/command"
+	pptxMaxSafeFloatInt64        = 9223372036854774784.0
 	pptxThemeMajorScriptsTailXML = `<a:font script="Jpan" typeface="游ゴシック Light"/><a:font script="Hang" typeface="맑은 고딕"/><a:font script="Hant" typeface="新細明體"/><a:font script="Arab" typeface="Arial"/><a:font script="Hebr" typeface="Arial"/><a:font script="Thai" typeface="Cordia New"/><a:font script="Deva" typeface="Mangal"/><a:font script="Viet" typeface="Arial"/>`
 	pptxThemeMinorScriptsTailXML = `<a:font script="Jpan" typeface="游ゴシック"/><a:font script="Hang" typeface="맑은 고딕"/><a:font script="Hant" typeface="新細明體"/><a:font script="Arab" typeface="Arial"/><a:font script="Hebr" typeface="Arial"/><a:font script="Thai" typeface="Cordia New"/><a:font script="Deva" typeface="Mangal"/><a:font script="Viet" typeface="Arial"/>`
 	pptxMasterTitleStyleXML      = `<p:titleStyle>` +
@@ -136,6 +139,30 @@ var (
 		"emph:20": {kind: "color", attr: "style.color"},
 		"emph:26": {kind: "pulse"},
 	}
+	pptxStrictToTransitionalNS = map[string]string{
+		"http://purl.oclc.org/ooxml/wordprocessingml/main":              "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+		"http://purl.oclc.org/ooxml/spreadsheetml/main":                 "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+		"http://purl.oclc.org/ooxml/presentationml/main":                "http://schemas.openxmlformats.org/presentationml/2006/main",
+		"http://purl.oclc.org/ooxml/drawingml/main":                     "http://schemas.openxmlformats.org/drawingml/2006/main",
+		"http://purl.oclc.org/ooxml/drawingml/chart":                    "http://schemas.openxmlformats.org/drawingml/2006/chart",
+		"http://purl.oclc.org/ooxml/drawingml/chartDrawing":             "http://schemas.openxmlformats.org/drawingml/2006/chartDrawing",
+		"http://purl.oclc.org/ooxml/drawingml/diagram":                  "http://schemas.openxmlformats.org/drawingml/2006/diagram",
+		"http://purl.oclc.org/ooxml/drawingml/picture":                  "http://schemas.openxmlformats.org/drawingml/2006/picture",
+		"http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing":    "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
+		"http://purl.oclc.org/ooxml/drawingml/spreadsheetDrawing":       "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing",
+		"http://purl.oclc.org/ooxml/drawingml/lockedCanvas":             "http://schemas.openxmlformats.org/drawingml/2006/lockedCanvas",
+		"http://purl.oclc.org/ooxml/drawingml/compatibility":            "http://schemas.openxmlformats.org/drawingml/2006/compatibility",
+		"http://purl.oclc.org/ooxml/officeDocument/relationships":       "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+		"http://purl.oclc.org/ooxml/officeDocument/math":                "http://schemas.openxmlformats.org/officeDocument/2006/math",
+		"http://purl.oclc.org/ooxml/officeDocument/extended-properties": "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties",
+		"http://purl.oclc.org/ooxml/officeDocument/custom-properties":   "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties",
+		"http://purl.oclc.org/ooxml/officeDocument/docPropsVTypes":      "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes",
+		"http://purl.oclc.org/ooxml/officeDocument/bibliography":        "http://schemas.openxmlformats.org/officeDocument/2006/bibliography",
+		"http://purl.oclc.org/ooxml/officeDocument/customXml":           "http://schemas.openxmlformats.org/officeDocument/2006/customXml",
+		"http://purl.oclc.org/ooxml/officeDocument/sharedTypes":         "http://schemas.openxmlformats.org/officeDocument/2006/sharedTypes",
+		"http://purl.oclc.org/ooxml/officeDocument/characteristics":     "http://schemas.openxmlformats.org/officeDocument/2006/characteristics",
+		"http://purl.oclc.org/ooxml/schemaLibrary/main":                 "http://schemas.openxmlformats.org/schemaLibrary/2006/main",
+	}
 )
 
 // pptxAnimPresetSpec 描述单个PowerPoint预设动画的行为类别、滤镜名称、默认方向与目标属性
@@ -179,51 +206,75 @@ type pptxWriteMediaTiming struct {
 	hideDuringShow   bool
 }
 
-// pptxShapeIDAllocator 为单页、母版或版式分配稳定保真的非冲突ShapeID
+// pptxShapeIDAllocator 为单页、母版或版式分配稳定保真的非冲突ShapeID与OLE spid
 type pptxShapeIDAllocator struct {
-	used map[uint32]bool
-	next uint32
+	used         map[uint32]bool
+	reserved     map[uint32]bool
+	usedOLEspids map[string]bool
+	next         uint32
+	nextOLEspid  uint64
 }
 
 // pptxCommentAuthorEntry 记录批注写出期间汇总的作者元数据
 type pptxCommentAuthorEntry struct {
-	id       string
-	numID    int
-	name     string
-	initials string
+	id         string
+	numID      int
+	name       string
+	initials   string
+	userID     string
+	providerID string
+	lastIdx    uint32
+	clrIdx     int
+	hasClrIdx  bool
 }
 
 // pptxWriteContext 保存PPTX序列化期间的OPC输出目标、图表、媒体、内嵌表、SmartArt、主题覆盖、字体与批注编号及去重表
 type pptxWriteContext struct {
-	sink                pptxOPCSink
-	ow                  *opcWriter
-	mediaSeq            int
-	chartSeq            int
-	chartStyleSeq       int
-	embedSeq            int
-	diagramSeq          int
-	themeOvrSeq         int
-	avSeq               int
-	fontSeq             int
-	rawPartSeq          int
-	legacyCmtSeq        int
-	modernCmtSeq        int
-	notesMasterTarget   string
-	mediaPool           *opcMediaPool
-	mediaMap            map[[32]byte]string
-	avMap               map[[32]byte]string
-	fontMap             map[[32]byte]string
-	rawPartMap          map[[32]byte]string
-	rawPartWritten      map[string]string
-	rawSubRelWritten    map[string]bool
-	legacyAuthors       []pptxCommentAuthorEntry
-	legacyAuthorIdx     map[string]int
-	nextLegacyAuthorID  int
-	modernAuthors       []pptxCommentAuthorEntry
-	modernAuthorIDs     map[string]string
-	wroteLegacyComments bool
-	wroteModernComments bool
-	err                 error
+	sink                 pptxOPCSink
+	ow                   *opcWriter
+	mediaSeq             int
+	chartSeq             int
+	chartStyleSeq        int
+	embedSeq             int
+	diagramSeq           int
+	themeOvrSeq          int
+	avSeq                int
+	fontSeq              int
+	rawPartSeq           uint64
+	legacyCmtSeq         int
+	modernCmtSeq         int
+	notesMasterTarget    string
+	rootDir              string
+	hasRootDir           bool
+	hasPreservedPkg      bool
+	preservedPkg         *opcPackage
+	resolveSlideJump     func(uri string) (string, bool)
+	mediaPool            *opcMediaPool
+	reusedMediaParts     map[string]bool
+	preservedRefParts    map[string]bool
+	mediaMap             map[[32]byte]string
+	avMap                map[[32]byte]string
+	fontMap              map[[32]byte]string
+	rawPartMap           map[[32]byte]string
+	rawPartWritten       map[string]string
+	writtenRawParts      map[string]bool
+	rawSubRelWritten     map[string]bool
+	legacyAuthors        []pptxCommentAuthorEntry
+	legacyAuthorIdx      map[string]int
+	legacyAuthorUsedIdx  map[int]map[uint32]bool
+	nextLegacyAuthorID   int
+	modernAuthors        []pptxCommentAuthorEntry
+	modernAuthorIDs      map[string]string
+	modernAuthorUsedIDs  map[string]bool
+	usedModernCommentIDs map[string]bool
+	modernCommentGUIDSeq uint64
+	wroteLegacyComments  bool
+	wroteModernComments  bool
+	svgFontCat           *fontCatalog
+	svgFontInit          bool
+	embeddedFonts        []PresentationEmbeddedFont
+	layoutMasterClrMap   map[string]map[string]string
+	err                  error
 }
 
 // pptxCellMergeFlags 记录表格单元格展开后的ECMA-376合并属性
@@ -243,14 +294,18 @@ type pptxPresWriteSpec struct {
 	notesHeight        float64
 	firstSlideNum      int
 	masterRelIDs       []string
+	masterIDs          []int64
 	notesMasterRelID   string
 	handoutMasterRelID string
 	slideRelIDs        []string
 	slideIDs           []int64
 	sections           []SlideSection
 	customShows        []CustomShow
+	defaultTextStyle   *SlideTextStyle
+	addPresMedia       func([]byte, string) (string, bool)
 	embeddedFontXML    []byte
 	prot               *PresentationProtection
+	extLstXML          []byte
 }
 
 // pptxPresSlideEntry 表示presentation.xml中<p:sldIdLst>内的单条幻灯片编号与关系引用
@@ -280,34 +335,47 @@ type pptxOrigPresMeta struct {
 
 // pptxPresPatchSpec 定义PreserveOriginal模式下对源presentation.xml执行增量补丁所需的变更项
 type pptxPresPatchSpec struct {
-	slideEntries        []pptxPresSlideEntry
-	updateMasters       bool
-	masterRelIDs        []string
-	updateNotesMaster   bool
-	notesMasterRelID    string
-	updateHandoutMaster bool
-	handoutMasterRelID  string
-	updateSections      bool
-	sections            []SlideSection
-	updateCustShows     bool
-	customShows         []CustomShow
-	updateSize          bool
-	width               float64
-	height              float64
-	sizeType            string
-	updateNotesSize     bool
-	notesWidth          float64
-	notesHeight         float64
-	updateFirstNum      bool
-	firstSlideNum       int
-	updateEmbFonts      bool
-	embeddedFontXML     []byte
-	updateProt          bool
-	prot                *PresentationProtection
+	slideEntries         []pptxPresSlideEntry
+	updateMasters        bool
+	masterRelIDs         []string
+	masterIDs            []int64
+	updateNotesMaster    bool
+	notesMasterRelID     string
+	updateHandoutMaster  bool
+	handoutMasterRelID   string
+	updateSections       bool
+	sections             []SlideSection
+	updateCustShows      bool
+	customShows          []CustomShow
+	updateSize           bool
+	width                float64
+	height               float64
+	sizeType             string
+	updateNotesSize      bool
+	notesWidth           float64
+	notesHeight          float64
+	updateFirstNum       bool
+	firstSlideNum        int
+	updateDefaultTxStyle bool
+	defaultTextStyle     *SlideTextStyle
+	addPresMedia         func([]byte, string) (string, bool)
+	updateEmbFonts       bool
+	embeddedFontXML      []byte
+	updateProt           bool
+	prot                 *PresentationProtection
+}
+
+// pptxNotesHandoutWriteOpts 配置备注母版与讲义母版写出时的目标部件路径与默认主主题路径
+type pptxNotesHandoutWriteOpts struct {
+	notesMasterPart   string
+	handoutMasterPart string
+	defaultThemePart  string
+	reservedThemes    map[string]bool
 }
 
 // pptxScaffoldSpec 汇总流式写出器封口时生成基础结构部件所需的完整规格
 type pptxScaffoldSpec struct {
+	mainCT              string
 	width               float64
 	height              float64
 	sizeType            string
@@ -320,6 +388,7 @@ type pptxScaffoldSpec struct {
 	masters             []*SlideMaster
 	notesMaster         *NotesMaster
 	handoutMaster       *HandoutMaster
+	defaultTextStyle    *SlideTextStyle
 	presProps           *PresentationProperties
 	viewProps           *ViewProperties
 	tableStyles         []TableStyleDef
@@ -340,8 +409,482 @@ func NewPresentation() *Presentation {
 		NotesWidth:    pptxDefaultNotesWidthPt,
 		NotesHeight:   pptxDefaultNotesHeightPt,
 		FirstSlideNum: 1,
+		Properties:    DocProperties{Application: "xiaoqidun/ooxgo"},
 		Slides:        make([]*Slide, 0, 8),
+		directFont:    &pptxDirectFontState{},
 	}
+}
+
+// pptxIsFinite 判断浮点数是否为有限值（过滤NaN与正负无穷）
+// 入参: v 待检测浮点数
+// 返回: bool 是否为有限实数
+func pptxIsFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+// pptxSafeScaledInt64 将浮点数乘以比例因子后安全四舍五入为int64并过滤NaN/Inf与溢出回绕
+// 入参: v 原始浮点数, scale 乘法比例因子
+// 返回: int64 安全饱和后的整数结果
+func pptxSafeScaledInt64(v, scale float64) int64 {
+	if !pptxIsFinite(v) || !pptxIsFinite(scale) {
+		return 0
+	}
+	r := math.Round(v * scale)
+	if !pptxIsFinite(r) {
+		if math.IsInf(r, 1) || (v*scale > 0) {
+			return math.MaxInt64
+		}
+		if math.IsInf(r, -1) || (v*scale < 0) {
+			return math.MinInt64
+		}
+		return 0
+	}
+	if r >= pptxMaxSafeFloatInt64 {
+		return math.MaxInt64
+	}
+	if r <= -pptxMaxSafeFloatInt64 {
+		return math.MinInt64
+	}
+	return int64(r)
+}
+
+// pptxSafePtToEMU 将磅值安全转换为整数EMU并过滤NaN/Inf与溢出回绕
+// 入参: pt 磅值长度
+// 返回: int64 安全EMU整数
+func pptxSafePtToEMU(pt float64) int64 {
+	return pptxSafeScaledInt64(pt, emuPerPt)
+}
+
+// pptxSafeNonNegPtToEMU 将非负磅值安全转换为整数EMU（NaN/Inf与负值返回0）
+// 入参: pt 磅值长度
+// 返回: int64 非负安全EMU整数
+func pptxSafeNonNegPtToEMU(pt float64) int64 {
+	if !pptxIsFinite(pt) || pt <= 0 {
+		return 0
+	}
+	return pptxSafeScaledInt64(pt, emuPerPt)
+}
+
+// pptxSafeAngle60000 将角度值规范到[0,360)并安全转换为DrawingML的1/60000度整数
+// 入参: deg 角度值
+// 返回: int64 安全DrawingML角度整数
+func pptxSafeAngle60000(deg float64) int64 {
+	if !pptxIsFinite(deg) {
+		return 0
+	}
+	return pptxSafeScaledInt64(mod360(deg), 60000.0)
+}
+
+// pptxSafeClamp01Pct 将[0,1]归一化比例安全转换为[0,100000]百分比整数并过滤NaN/Inf
+// 入参: v 归一化比例值
+// 返回: int64 [0,100000]范围内的整数百分比
+func pptxSafeClamp01Pct(v float64) int64 {
+	if !pptxIsFinite(v) {
+		return 0
+	}
+	return int64(math.Round(clamp01(v) * 100000.0))
+}
+
+// pptxIsValidXMLNCName 校验字符串是否为严格合法的ASCII XML NCName本地标签名
+// 入参: name 待校验标签本地名
+// 返回: bool 是否合法
+func pptxIsValidXMLNCName(name string) bool {
+	if len(name) == 0 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		if i == 0 {
+			if !isLetter && c != '_' {
+				return false
+			}
+			continue
+		}
+		if !isLetter && !(c >= '0' && c <= '9') && c != '_' && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// pptxPartDirPrefix 提取主部件所在的规范化目录前缀（如"ppt/"、"deck/"或根路径""）
+// 入参: partPath 主部件OPC路径
+// 返回: string 目录前缀（非空时以"/"结尾）
+func pptxPartDirPrefix(partPath string) string {
+	clean := cleanOPCPartPath(partPath)
+	if clean == "" {
+		return "ppt/"
+	}
+	dir := path.Dir(clean)
+	if dir == "." || dir == "/" || dir == "" {
+		return ""
+	}
+	return strings.TrimSuffix(dir, "/") + "/"
+}
+
+// pptxIsZoomGraphicXML 判断原始XML片段是否包含PowerPoint幻灯片/分节/摘要缩放定位(Zoom)节点
+// 入参: raw 原始XML字节片段
+// 返回: bool 是否为Zoom图形节点
+func pptxIsZoomGraphicXML(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	return bytes.Contains(raw, []byte("slideZoom")) ||
+		bytes.Contains(raw, []byte("sectionZoom")) ||
+		bytes.Contains(raw, []byte("summaryZoom"))
+}
+
+// pptxXMLReferencesAnyRID 判断XML片段是否引用了给定集合中的任意关系ID
+// 入参: raw 原始XML字节片段, rids 目标关系ID集合
+// 返回: bool 是否引用了任意目标关系ID
+func pptxXMLReferencesAnyRID(raw []byte, rids map[string]bool) bool {
+	if len(raw) == 0 || len(rids) == 0 {
+		return false
+	}
+	for _, id := range pptxExtractRelIDsFromXML(raw) {
+		if rids[id] {
+			return true
+		}
+	}
+	return false
+}
+
+// pptxStripDeadZoomNodesXML 从原始幻灯片XML中移除引用已删除幻灯片关系ID的Zoom节点（含包裹它的AlternateContent）
+// 入参: raw 原始XML字节切片, deadRIDs 待清理的失效幻灯片关系ID集合
+// 返回: []byte 清理后的XML字节切片, bool 是否发生了修改
+func pptxStripDeadZoomNodesXML(raw []byte, deadRIDs map[string]bool) ([]byte, bool) {
+	if len(raw) == 0 || len(deadRIDs) == 0 || !pptxIsZoomGraphicXML(raw) {
+		return raw, false
+	}
+	type span struct {
+		start int
+		end   int
+	}
+	var drops []span
+	sc := newXMLScanner(raw)
+	for sc.next() {
+		if sc.kind != xmlStart {
+			continue
+		}
+		loc := string(sc.local)
+		if loc == "AlternateContent" || loc == "pic" || loc == "sp" || loc == "graphicFrame" {
+			start := sc.tagStart
+			elem := sc.captureElementXML()
+			end := sc.pos
+			if pptxIsZoomGraphicXML(elem) && pptxXMLReferencesAnyRID(elem, deadRIDs) {
+				drops = append(drops, span{start: start, end: end})
+			}
+		}
+	}
+	if len(drops) == 0 {
+		return raw, false
+	}
+	out := make([]byte, 0, len(raw))
+	cursor := 0
+	for _, sp := range drops {
+		if sp.start < cursor {
+			continue
+		}
+		out = append(out, raw[cursor:sp.start]...)
+		cursor = sp.end
+	}
+	out = append(out, raw[cursor:]...)
+	return out, true
+}
+
+// pptxAllocValidSlideID 在ST_SlideId合法范围[256,2147483647]内安全分配不重复的幻灯片ID并防止整数溢出
+// 入参: prefer 优先复用的目标ID, next 递增游标指针, used 已占用ID集合
+// 返回: int64 合法唯一sldId, error 空间耗尽错误
+func pptxAllocValidSlideID(prefer int64, next *int64, used map[int64]bool) (int64, error) {
+	if prefer >= pptxMinSlideID && prefer <= pptxMaxSlideID && !used[prefer] {
+		used[prefer] = true
+		if next != nil && prefer >= *next {
+			if prefer < pptxMaxSlideID {
+				*next = prefer + 1
+			} else {
+				*next = pptxMinSlideID
+			}
+		}
+		return prefer, nil
+	}
+	start := int64(pptxMinSlideID)
+	if next != nil && *next >= pptxMinSlideID && *next <= pptxMaxSlideID {
+		start = *next
+	}
+	for cand := start; cand <= pptxMaxSlideID; cand++ {
+		if !used[cand] {
+			used[cand] = true
+			if next != nil {
+				if cand < pptxMaxSlideID {
+					*next = cand + 1
+				} else {
+					*next = pptxMinSlideID
+				}
+			}
+			return cand, nil
+		}
+	}
+	for cand := int64(pptxMinSlideID); cand < start; cand++ {
+		if !used[cand] {
+			used[cand] = true
+			if next != nil {
+				if cand < pptxMaxSlideID {
+					*next = cand + 1
+				} else {
+					*next = pptxMinSlideID
+				}
+			}
+			return cand, nil
+		}
+	}
+	return 0, fmt.Errorf("%w: exhausted valid ST_SlideId range", ErrOutOfRange)
+}
+
+// pptxAllocCustomShowID 分配不与已有CustomShow冲突的uint32编号并防止MaxUint32回绕重复
+// 入参: shows 已有自定义放映切片
+// 返回: uint32 新分配的唯一ID, bool 是否分配成功
+func pptxAllocCustomShowID(shows []CustomShow) (uint32, bool) {
+	used := make(map[uint32]bool, len(shows))
+	var maxID uint32
+	for _, cs := range shows {
+		used[cs.ID] = true
+		if cs.ID > maxID {
+			maxID = cs.ID
+		}
+	}
+	if maxID < math.MaxUint32 && !used[maxID+1] {
+		return maxID + 1, true
+	}
+	for cand := uint32(1); cand != 0; cand++ {
+		if !used[cand] {
+			return cand, true
+		}
+	}
+	if !used[0] {
+		return 0, true
+	}
+	return 0, false
+}
+
+// pptxStripDeadHyperlinkActionsXML 从原始XML字节中移除引用已删除关系ID的hlinkClick、hlinkMouseOver与Zoom节点
+// 入参: raw 原始XML字节切片, deadRIDs 待清理的失效关系ID集合
+// 返回: []byte 清理后的XML字节切片, bool 是否发生了修改
+func pptxStripDeadHyperlinkActionsXML(raw []byte, deadRIDs map[string]bool) ([]byte, bool) {
+	if len(raw) == 0 || len(deadRIDs) == 0 {
+		return raw, false
+	}
+	zoomCleaned, zoomChanged := pptxStripDeadZoomNodesXML(raw, deadRIDs)
+	raw = zoomCleaned
+	type span struct {
+		start int
+		end   int
+	}
+	var drops []span
+	sc := newXMLScanner(raw)
+	dropDepth := 0
+	dropStart := -1
+	for sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if dropDepth > 0 {
+				if sc.kind == xmlStart {
+					dropDepth++
+				}
+				continue
+			}
+			loc := string(sc.local)
+			if loc == "hlinkClick" || loc == "hlinkMouseOver" {
+				rid := pptxAttrRID(sc)
+				if rid != "" && deadRIDs[rid] {
+					if sc.kind == xmlSelfClose {
+						drops = append(drops, span{start: sc.tagStart, end: sc.pos})
+					} else {
+						dropDepth = 1
+						dropStart = sc.tagStart
+					}
+				}
+			}
+		case xmlEnd:
+			if dropDepth > 0 {
+				dropDepth--
+				if dropDepth == 0 && dropStart >= 0 {
+					drops = append(drops, span{start: dropStart, end: sc.pos})
+					dropStart = -1
+				}
+			}
+		}
+	}
+	if len(drops) == 0 {
+		return raw, zoomChanged
+	}
+	out := make([]byte, 0, len(raw))
+	cursor := 0
+	for _, sp := range drops {
+		if sp.start < cursor {
+			continue
+		}
+		out = append(out, raw[cursor:sp.start]...)
+		cursor = sp.end
+	}
+	out = append(out, raw[cursor:]...)
+	return out, true
+}
+
+// pptxUpdateSlideActionJumpInPlace 按映射回调原地更新或清理单个动作和回退链接中的内部幻灯片跳转URI
+// 入参: act 动作结构体指针地址, linkURI 回退超链接字符串指针, remap 内部路径重映射回调（返回空串与false表示已删清理）
+func pptxUpdateSlideActionJumpInPlace(act **SlideAction, linkURI *string, remap func(string) (string, bool)) {
+	if act != nil && *act != nil && (*act).URI != "" && pptxIsInternalSlideURI((*act).URI) {
+		if next, ok := remap((*act).URI); ok && next != "" {
+			(*act).URI = next
+		} else {
+			(*act).URI = ""
+			if strings.EqualFold((*act).Action, "ppaction://hlinksldjump") {
+				(*act).Action = ""
+			}
+			if (*act).Action == "" && (*act).Tooltip == "" && (*act).TargetFrame == "" && len((*act).SoundData) == 0 && (*act).SoundName == "" && !(*act).EndSound {
+				*act = nil
+			}
+		}
+	}
+	if linkURI != nil && *linkURI != "" && pptxIsInternalSlideURI(*linkURI) {
+		if next, ok := remap(*linkURI); ok && next != "" {
+			*linkURI = next
+		} else {
+			*linkURI = ""
+		}
+	}
+}
+
+// pptxRewriteZoomRawRels 更新或清理Zoom元素中的/slide内部跳转关系并返回该Zoom元素是否仍应保留
+// 入参: el 待处理的幻灯片元素指针, defaultSrcPart 默认源幻灯片路径, remap 内部路径重映射回调
+// 返回: bool 该元素是否应保留在幻灯片中
+func pptxRewriteZoomRawRels(el *SlideElement, defaultSrcPart string, remap func(string) (string, bool)) bool {
+	if el == nil || !pptxIsZoomGraphicXML(el.RawGraphicXML) || len(el.rawRels) == 0 {
+		return true
+	}
+	srcP := el.srcPartPath
+	if srcP == "" {
+		srcP = defaultSrcPart
+	}
+	if srcP == "" {
+		srcP = "ppt/slides/slide1.xml"
+	}
+	deadRIDs := make(map[string]bool)
+	keptRels := make([]opcRel, 0, len(el.rawRels))
+	hadSlideRel := false
+	keptSlideRel := false
+	for _, r := range el.rawRels {
+		if !strings.EqualFold(r.TargetMode, "External") && pptxRelMatches(r.Type, pptxRelTypeSlide, "/slide") {
+			hadSlideRel = true
+			absTgt := cleanOPCPartPath(pptxResolveOPCTarget(srcP, r.Target))
+			if absTgt == "" {
+				absTgt = cleanOPCPartPath(r.Target)
+			}
+			next, ok := remap(absTgt)
+			if !ok || next == "" {
+				deadRIDs[r.ID] = true
+				continue
+			}
+			keptSlideRel = true
+			if next != absTgt {
+				r.Target = pptxResolveRelativeTarget(srcP, "/"+cleanOPCPartPath(next), "", srcP)
+			}
+		}
+		keptRels = append(keptRels, r)
+	}
+	if !hadSlideRel || len(deadRIDs) == 0 {
+		el.rawRels = keptRels
+		return true
+	}
+	if !keptSlideRel {
+		return false
+	}
+	cleaned, _ := pptxStripDeadZoomNodesXML(el.RawGraphicXML, deadRIDs)
+	if len(bytes.TrimSpace(cleaned)) == 0 {
+		return false
+	}
+	el.RawGraphicXML = cleaned
+	el.rawRels = keptRels
+	return true
+}
+
+// pptxRewriteSlideElementsJumpsInPlace 递归更新元素指针切片中的内部幻灯片跳转并同步清理失效Zoom元素
+// 入参: elems 元素指针切片地址, defaultSrcPart 默认源幻灯片路径, remap 内部路径重映射回调
+func pptxRewriteSlideElementsJumpsInPlace(elems *[]*SlideElement, defaultSrcPart string, remap func(string) (string, bool)) {
+	if elems == nil {
+		return
+	}
+	var walkParas func(paras []SlideParagraph)
+	walkParas = func(paras []SlideParagraph) {
+		for pi := range paras {
+			for ri := range paras[pi].Runs {
+				r := &paras[pi].Runs[ri]
+				pptxUpdateSlideActionJumpInPlace(&r.Action, &r.LinkURI, remap)
+				pptxUpdateSlideActionJumpInPlace(&r.HoverAction, nil, remap)
+			}
+		}
+	}
+	var walkElem func(el *SlideElement) bool
+	walkElem = func(el *SlideElement) bool {
+		if el == nil {
+			return true
+		}
+		if !pptxRewriteZoomRawRels(el, defaultSrcPart, remap) {
+			return false
+		}
+		pptxUpdateSlideActionJumpInPlace(&el.Action, &el.LinkURI, remap)
+		pptxUpdateSlideActionJumpInPlace(&el.HoverAction, nil, remap)
+		walkParas(el.Paragraphs)
+		if el.Table != nil {
+			for ri := range el.Table.Rows {
+				for ci := range el.Table.Rows[ri] {
+					walkParas(el.Table.Rows[ri][ci].Paragraphs)
+				}
+			}
+		}
+		if len(el.Children) > 0 {
+			kept := el.Children[:0]
+			for i := range el.Children {
+				if walkElem(&el.Children[i]) {
+					kept = append(kept, el.Children[i])
+				}
+			}
+			el.Children = kept
+		}
+		return true
+	}
+	s := *elems
+	kept := s[:0]
+	for _, el := range s {
+		if walkElem(el) {
+			kept = append(kept, el)
+		}
+	}
+	for i := len(kept); i < len(s); i++ {
+		s[i] = nil
+	}
+	*elems = kept
+}
+
+// pptxParseSlideIndexFromURI 从内部幻灯片路径提取1基幻灯片序号（如"ppt/slides/slide3.xml"->3）
+// 入参: uri 内部幻灯片路径
+// 返回: int 1基序号, bool 是否成功提取
+func pptxParseSlideIndexFromURI(uri string) (int, bool) {
+	clean := cleanOPCPartPath(uri)
+	low := strings.ToLower(clean)
+	if !pptxIsInternalSlideURI(clean) {
+		return 0, false
+	}
+	base := strings.TrimSuffix(path.Base(low), ".xml")
+	if !strings.HasPrefix(base, "slide") {
+		return 0, false
+	}
+	n, err := strconv.Atoi(base[5:])
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 // pptxAppendColorXML 将gfxgo.Color序列化为DrawingML<a:srgbClr>节点
@@ -350,10 +893,14 @@ func NewPresentation() *Presentation {
 func pptxAppendColorXML(buf []byte, c gfxgo.Color) []byte {
 	buf = append(buf, `<a:srgbClr val="`...)
 	buf = append(buf, formatHexRGB(c)...)
-	if c.A < 1.0-1e-4 {
-		alpha := int(math.Round(clamp01(float64(c.A)) * 100000.0))
+	a := float64(c.A)
+	if !pptxIsFinite(a) {
+		a = 1.0
+	}
+	if a < 1.0-1e-4 {
+		alpha := pptxSafeClamp01Pct(a)
 		buf = append(buf, `"><a:alpha val="`...)
-		buf = strconv.AppendInt(buf, int64(alpha), 10)
+		buf = strconv.AppendInt(buf, alpha, 10)
 		buf = append(buf, `"/></a:srgbClr>`...)
 		return buf
 	}
@@ -368,9 +915,9 @@ func pptxAppendEffectsXML(buf []byte, eff *SceneEffects) []byte {
 		return buf
 	}
 	buf = append(buf, `<a:effectLst>`...)
-	if eff.Blur != nil && eff.Blur.Radius > 0 {
+	if eff.Blur != nil && pptxIsFinite(eff.Blur.Radius) && eff.Blur.Radius > 0 {
 		buf = append(buf, `<a:blur rad="`...)
-		buf = strconv.AppendInt(buf, ptToEMU(eff.Blur.Radius), 10)
+		buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(eff.Blur.Radius), 10)
 		if eff.Blur.Grow != nil {
 			if *eff.Blur.Grow {
 				buf = append(buf, `" grow="1`...)
@@ -380,20 +927,20 @@ func pptxAppendEffectsXML(buf []byte, eff *SceneEffects) []byte {
 		}
 		buf = append(buf, `"/>`...)
 	}
-	if eff.Glow != nil && eff.Glow.Radius > 0 {
+	if eff.Glow != nil && pptxIsFinite(eff.Glow.Radius) && eff.Glow.Radius > 0 {
 		buf = append(buf, `<a:glow rad="`...)
-		buf = strconv.AppendInt(buf, ptToEMU(eff.Glow.Radius), 10)
+		buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(eff.Glow.Radius), 10)
 		buf = append(buf, `">`...)
 		buf = pptxAppendColorXML(buf, eff.Glow.Color)
 		buf = append(buf, `</a:glow>`...)
 	}
 	if eff.InnerShadow != nil {
 		buf = append(buf, `<a:innerShdw blurRad="`...)
-		buf = strconv.AppendInt(buf, ptToEMU(math.Max(eff.InnerShadow.Blur, 0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(eff.InnerShadow.Blur), 10)
 		buf = append(buf, `" dist="`...)
-		buf = strconv.AppendInt(buf, ptToEMU(math.Max(eff.InnerShadow.Dist, 0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(eff.InnerShadow.Dist), 10)
 		buf = append(buf, `" dir="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(mod360(eff.InnerShadow.Dir)*60000.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeAngle60000(eff.InnerShadow.Dir), 10)
 		buf = append(buf, `">`...)
 		buf = pptxAppendColorXML(buf, eff.InnerShadow.Color)
 		buf = append(buf, `</a:innerShdw>`...)
@@ -403,34 +950,34 @@ func pptxAppendEffectsXML(buf []byte, eff *SceneEffects) []byte {
 			buf = append(buf, `<a:prstShdw prst="`...)
 			buf = appendXMLEscaped(buf, eff.OuterShadow.Preset)
 			buf = append(buf, `" dist="`...)
-			buf = strconv.AppendInt(buf, ptToEMU(math.Max(eff.OuterShadow.Dist, 0)), 10)
+			buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(eff.OuterShadow.Dist), 10)
 			buf = append(buf, `" dir="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(mod360(eff.OuterShadow.Dir)*60000.0)), 10)
+			buf = strconv.AppendInt(buf, pptxSafeAngle60000(eff.OuterShadow.Dir), 10)
 			buf = append(buf, `">`...)
 			buf = pptxAppendColorXML(buf, eff.OuterShadow.Color)
 			buf = append(buf, `</a:prstShdw>`...)
 		} else {
 			buf = append(buf, `<a:outerShdw blurRad="`...)
-			buf = strconv.AppendInt(buf, ptToEMU(math.Max(eff.OuterShadow.Blur, 0)), 10)
+			buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(eff.OuterShadow.Blur), 10)
 			buf = append(buf, `" dist="`...)
-			buf = strconv.AppendInt(buf, ptToEMU(math.Max(eff.OuterShadow.Dist, 0)), 10)
+			buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(eff.OuterShadow.Dist), 10)
 			buf = append(buf, `" dir="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(mod360(eff.OuterShadow.Dir)*60000.0)), 10)
-			if eff.OuterShadow.ScaleX != 0 && eff.OuterShadow.ScaleX != 1 {
+			buf = strconv.AppendInt(buf, pptxSafeAngle60000(eff.OuterShadow.Dir), 10)
+			if pptxIsFinite(eff.OuterShadow.ScaleX) && eff.OuterShadow.ScaleX != 0 && eff.OuterShadow.ScaleX != 1 {
 				buf = append(buf, `" sx="`...)
-				buf = strconv.AppendInt(buf, int64(math.Round(eff.OuterShadow.ScaleX*100000.0)), 10)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(eff.OuterShadow.ScaleX, 100000.0), 10)
 			}
-			if eff.OuterShadow.ScaleY != 0 && eff.OuterShadow.ScaleY != 1 {
+			if pptxIsFinite(eff.OuterShadow.ScaleY) && eff.OuterShadow.ScaleY != 0 && eff.OuterShadow.ScaleY != 1 {
 				buf = append(buf, `" sy="`...)
-				buf = strconv.AppendInt(buf, int64(math.Round(eff.OuterShadow.ScaleY*100000.0)), 10)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(eff.OuterShadow.ScaleY, 100000.0), 10)
 			}
-			if eff.OuterShadow.SkewX != 0 {
+			if pptxIsFinite(eff.OuterShadow.SkewX) && eff.OuterShadow.SkewX != 0 {
 				buf = append(buf, `" kx="`...)
-				buf = strconv.AppendInt(buf, int64(math.Round(eff.OuterShadow.SkewX*60000.0)), 10)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(eff.OuterShadow.SkewX, 60000.0), 10)
 			}
-			if eff.OuterShadow.SkewY != 0 {
+			if pptxIsFinite(eff.OuterShadow.SkewY) && eff.OuterShadow.SkewY != 0 {
 				buf = append(buf, `" ky="`...)
-				buf = strconv.AppendInt(buf, int64(math.Round(eff.OuterShadow.SkewY*60000.0)), 10)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(eff.OuterShadow.SkewY, 60000.0), 10)
 			}
 			if eff.OuterShadow.Align != "" {
 				buf = append(buf, `" algn="`...)
@@ -450,40 +997,40 @@ func pptxAppendEffectsXML(buf []byte, eff *SceneEffects) []byte {
 	}
 	if eff.Reflection != nil {
 		buf = append(buf, `<a:reflection blurRad="`...)
-		buf = strconv.AppendInt(buf, ptToEMU(math.Max(eff.Reflection.Blur, 0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(eff.Reflection.Blur), 10)
 		buf = append(buf, `" stA="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(clamp01(eff.Reflection.StartAlpha)*100000.0)), 10)
-		if eff.Reflection.StartPos != 0 {
+		buf = strconv.AppendInt(buf, pptxSafeClamp01Pct(eff.Reflection.StartAlpha), 10)
+		if pptxIsFinite(eff.Reflection.StartPos) && eff.Reflection.StartPos != 0 {
 			buf = append(buf, `" stPos="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(clamp01(eff.Reflection.StartPos)*100000.0)), 10)
+			buf = strconv.AppendInt(buf, pptxSafeClamp01Pct(eff.Reflection.StartPos), 10)
 		}
 		buf = append(buf, `" endA="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(clamp01(eff.Reflection.EndAlpha)*100000.0)), 10)
-		if eff.Reflection.HasEndPos || eff.Reflection.EndPos != 0 {
+		buf = strconv.AppendInt(buf, pptxSafeClamp01Pct(eff.Reflection.EndAlpha), 10)
+		if eff.Reflection.HasEndPos || (pptxIsFinite(eff.Reflection.EndPos) && eff.Reflection.EndPos != 0) {
 			buf = append(buf, `" endPos="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(clamp01(eff.Reflection.EndPos)*100000.0)), 10)
+			buf = strconv.AppendInt(buf, pptxSafeClamp01Pct(eff.Reflection.EndPos), 10)
 		}
 		buf = append(buf, `" dist="`...)
-		buf = strconv.AppendInt(buf, ptToEMU(math.Max(eff.Reflection.Dist, 0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(eff.Reflection.Dist), 10)
 		buf = append(buf, `" dir="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(mod360(eff.Reflection.Dir)*60000.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeAngle60000(eff.Reflection.Dir), 10)
 		buf = append(buf, `" fadeDir="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(mod360(eff.Reflection.FadeDir)*60000.0)), 10)
-		if eff.Reflection.ScaleX != 0 && eff.Reflection.ScaleX != 1 {
+		buf = strconv.AppendInt(buf, pptxSafeAngle60000(eff.Reflection.FadeDir), 10)
+		if pptxIsFinite(eff.Reflection.ScaleX) && eff.Reflection.ScaleX != 0 && eff.Reflection.ScaleX != 1 {
 			buf = append(buf, `" sx="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(eff.Reflection.ScaleX*100000.0)), 10)
+			buf = strconv.AppendInt(buf, pptxSafeScaledInt64(eff.Reflection.ScaleX, 100000.0), 10)
 		}
-		if eff.Reflection.ScaleY != 0 {
+		if pptxIsFinite(eff.Reflection.ScaleY) && eff.Reflection.ScaleY != 0 {
 			buf = append(buf, `" sy="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(eff.Reflection.ScaleY*100000.0)), 10)
+			buf = strconv.AppendInt(buf, pptxSafeScaledInt64(eff.Reflection.ScaleY, 100000.0), 10)
 		}
-		if eff.Reflection.SkewX != 0 {
+		if pptxIsFinite(eff.Reflection.SkewX) && eff.Reflection.SkewX != 0 {
 			buf = append(buf, `" kx="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(eff.Reflection.SkewX*60000.0)), 10)
+			buf = strconv.AppendInt(buf, pptxSafeScaledInt64(eff.Reflection.SkewX, 60000.0), 10)
 		}
-		if eff.Reflection.SkewY != 0 {
+		if pptxIsFinite(eff.Reflection.SkewY) && eff.Reflection.SkewY != 0 {
 			buf = append(buf, `" ky="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(eff.Reflection.SkewY*60000.0)), 10)
+			buf = strconv.AppendInt(buf, pptxSafeScaledInt64(eff.Reflection.SkewY, 60000.0), 10)
 		}
 		if eff.Reflection.Align != "" {
 			buf = append(buf, `" algn="`...)
@@ -498,9 +1045,9 @@ func pptxAppendEffectsXML(buf []byte, eff *SceneEffects) []byte {
 		}
 		buf = append(buf, `"/>`...)
 	}
-	if eff.SoftEdge != nil && eff.SoftEdge.Radius > 0 {
+	if eff.SoftEdge != nil && pptxIsFinite(eff.SoftEdge.Radius) && eff.SoftEdge.Radius > 0 {
 		buf = append(buf, `<a:softEdge rad="`...)
-		buf = strconv.AppendInt(buf, ptToEMU(eff.SoftEdge.Radius), 10)
+		buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(eff.SoftEdge.Radius), 10)
 		buf = append(buf, `"/>`...)
 	}
 	return append(buf, `</a:effectLst>`...)
@@ -510,7 +1057,7 @@ func pptxAppendEffectsXML(buf []byte, eff *SceneEffects) []byte {
 // 入参: name 艺术滤镜名称
 // 返回: bool 是否为合法artistic*元素名
 func pptxIsValidArtisticEffectName(name string) bool {
-	if !strings.HasPrefix(name, "artistic") || len(name) <= len("artistic") {
+	if !strings.HasPrefix(name, "artistic") || len(name) <= len("artistic") || !pptxIsValidXMLNCName(name) {
 		return false
 	}
 	for i := 0; i < len(name); i++ {
@@ -531,7 +1078,7 @@ func pptxAppendImageEffectsCoreXML(buf []byte, eff *SceneImageEffects) []byte {
 	}
 	if eff.HasAlphaBiLevel {
 		buf = append(buf, `<a:alphaBiLevel thresh="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(clamp01(eff.AlphaBiLevel)*100000.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeClamp01Pct(eff.AlphaBiLevel), 10)
 		buf = append(buf, `"/>`...)
 	}
 	if eff.AlphaCeiling {
@@ -545,22 +1092,22 @@ func pptxAppendImageEffectsCoreXML(buf []byte, eff *SceneImageEffects) []byte {
 	}
 	if eff.HasAlphaMod {
 		buf = append(buf, `<a:alphaModFix amt="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(clamp01(eff.AlphaModFix)*100000.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeClamp01Pct(eff.AlphaModFix), 10)
 		buf = append(buf, `"/>`...)
 	}
 	if eff.HasAlphaRepl {
 		buf = append(buf, `<a:alphaRepl a="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(clamp01(eff.AlphaRepl)*100000.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeClamp01Pct(eff.AlphaRepl), 10)
 		buf = append(buf, `"/>`...)
 	}
 	if eff.HasBiLevel {
 		buf = append(buf, `<a:biLevel thresh="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(clamp01(eff.BiLevel)*100000.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeClamp01Pct(eff.BiLevel), 10)
 		buf = append(buf, `"/>`...)
 	}
-	if eff.BlurRadius > 0 {
+	if pptxIsFinite(eff.BlurRadius) && eff.BlurRadius > 0 {
 		buf = append(buf, `<a:blur rad="`...)
-		buf = strconv.AppendInt(buf, ptToEMU(eff.BlurRadius), 10)
+		buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(eff.BlurRadius), 10)
 		buf = append(buf, '"')
 		if eff.BlurGrow != nil {
 			if *eff.BlurGrow {
@@ -605,25 +1152,25 @@ func pptxAppendImageEffectsCoreXML(buf []byte, eff *SceneImageEffects) []byte {
 	}
 	if eff.HasHSL {
 		buf = append(buf, `<a:hsl hue="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(eff.HSLHue*60000.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(eff.HSLHue, 60000.0), 10)
 		buf = append(buf, `" sat="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(eff.HSLSat*100000.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(eff.HSLSat, 100000.0), 10)
 		buf = append(buf, `" lum="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(eff.HSLLum*100000.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(eff.HSLLum, 100000.0), 10)
 		buf = append(buf, `"/>`...)
 	}
-	if eff.Luminance != 0 || eff.Contrast != 0 {
+	if (pptxIsFinite(eff.Luminance) && eff.Luminance != 0) || (pptxIsFinite(eff.Contrast) && eff.Contrast != 0) {
 		buf = append(buf, `<a:lum bright="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(eff.Luminance*100000.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(eff.Luminance, 100000.0), 10)
 		buf = append(buf, `" contrast="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(eff.Contrast*100000.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(eff.Contrast, 100000.0), 10)
 		buf = append(buf, `"/>`...)
 	}
 	if eff.HasTint {
 		buf = append(buf, `<a:tint hue="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(eff.TintHue*60000.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(eff.TintHue, 60000.0), 10)
 		buf = append(buf, `" amt="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(eff.TintAmt*100000.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(eff.TintAmt, 100000.0), 10)
 		buf = append(buf, `"/>`...)
 	}
 	return buf
@@ -637,7 +1184,7 @@ func pptxAppendImageEffectsExtXML(buf []byte, eff *SceneImageEffects) []byte {
 		return buf
 	}
 	hasArt := pptxIsValidArtisticEffectName(eff.ArtisticEffect)
-	hasCT := eff.HasColorTemp && eff.ColorTemp > 0
+	hasCT := eff.HasColorTemp && pptxIsFinite(eff.ColorTemp) && eff.ColorTemp > 0
 	if !eff.HasBrightContrast && !eff.HasSaturation && !hasCT && !eff.HasSharpenSoften && !eff.HasBgRemoval && !hasArt {
 		return buf
 	}
@@ -646,14 +1193,18 @@ func pptxAppendImageEffectsExtXML(buf []byte, eff *SceneImageEffects) []byte {
 	buf = append(buf, `"><a14:imgLayer>`...)
 	if eff.HasBrightContrast {
 		buf = append(buf, `<a14:imgEffect><a14:brightnessContrast bright="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(eff.Brightness*100000.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(eff.Brightness, 100000.0), 10)
 		buf = append(buf, `" contrast="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(eff.ImgContrast*100000.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(eff.ImgContrast, 100000.0), 10)
 		buf = append(buf, `"/></a14:imgEffect>`...)
 	}
 	if eff.HasSaturation {
+		sat := eff.Saturation
+		if !pptxIsFinite(sat) || sat < 0 {
+			sat = 0
+		}
 		buf = append(buf, `<a14:imgEffect><a14:saturation sat="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(math.Max(0, eff.Saturation)*100000.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(sat, 100000.0), 10)
 		buf = append(buf, `"/></a14:imgEffect>`...)
 	}
 	if hasCT {
@@ -663,16 +1214,16 @@ func pptxAppendImageEffectsExtXML(buf []byte, eff *SceneImageEffects) []byte {
 	}
 	if eff.HasSharpenSoften {
 		buf = append(buf, `<a14:imgEffect><a14:sharpenSoften amount="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(eff.SharpenSoften*100000.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(eff.SharpenSoften, 100000.0), 10)
 		buf = append(buf, `"/></a14:imgEffect>`...)
 	}
 	if eff.HasBgRemoval {
 		buf = append(buf, `<a14:imgEffect><a14:backgroundRemoval`...)
 		if !eff.BgRemovalRect.Empty() {
-			l := int64(math.Round(eff.BgRemovalRect.Min.X * 100000.0))
-			t := int64(math.Round(eff.BgRemovalRect.Min.Y * 100000.0))
-			r := int64(math.Round((1.0 - eff.BgRemovalRect.Max.X) * 100000.0))
-			b := int64(math.Round((1.0 - eff.BgRemovalRect.Max.Y) * 100000.0))
+			l := pptxSafeScaledInt64(eff.BgRemovalRect.Min.X, 100000.0)
+			t := pptxSafeScaledInt64(eff.BgRemovalRect.Min.Y, 100000.0)
+			r := pptxSafeScaledInt64(1.0-eff.BgRemovalRect.Max.X, 100000.0)
+			b := pptxSafeScaledInt64(1.0-eff.BgRemovalRect.Max.Y, 100000.0)
 			buf = append(buf, ` l="`...)
 			buf = strconv.AppendInt(buf, l, 10)
 			buf = append(buf, `" t="`...)
@@ -688,27 +1239,27 @@ func pptxAppendImageEffectsExtXML(buf []byte, eff *SceneImageEffects) []byte {
 	if hasArt {
 		buf = append(buf, `<a14:imgEffect><a14:`...)
 		buf = append(buf, eff.ArtisticEffect...)
-		if eff.ArtisticTrans > 0 {
+		if pptxIsFinite(eff.ArtisticTrans) && eff.ArtisticTrans > 0 {
 			buf = append(buf, ` trans="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(clamp01(eff.ArtisticTrans)*100000.0)), 10)
+			buf = strconv.AppendInt(buf, pptxSafeClamp01Pct(eff.ArtisticTrans), 10)
 			buf = append(buf, '"')
 		}
-		if eff.ArtisticRadius > 0 {
+		if pptxIsFinite(eff.ArtisticRadius) && eff.ArtisticRadius > 0 {
 			buf = append(buf, ` radius="`...)
 			buf = strconv.AppendFloat(buf, eff.ArtisticRadius, 'f', -1, 64)
 			buf = append(buf, '"')
 		}
-		if eff.ArtisticAmount != 0 {
+		if pptxIsFinite(eff.ArtisticAmount) && eff.ArtisticAmount != 0 {
 			buf = append(buf, ` detail="`...)
 			buf = strconv.AppendFloat(buf, eff.ArtisticAmount, 'f', -1, 64)
 			buf = append(buf, '"')
 		}
-		if eff.ArtisticScale > 0 {
+		if pptxIsFinite(eff.ArtisticScale) && eff.ArtisticScale > 0 {
 			buf = append(buf, ` scaling="`...)
 			buf = strconv.AppendFloat(buf, eff.ArtisticScale, 'f', -1, 64)
 			buf = append(buf, '"')
 		}
-		if eff.ArtisticCrackSpace > 0 {
+		if pptxIsFinite(eff.ArtisticCrackSpace) && eff.ArtisticCrackSpace > 0 {
 			buf = append(buf, ` crackSpacing="`...)
 			buf = strconv.AppendFloat(buf, eff.ArtisticCrackSpace, 'f', -1, 64)
 			buf = append(buf, '"')
@@ -738,7 +1289,7 @@ func pptxAppendImageEffectsXML(buf []byte, eff *SceneImageEffects) []byte {
 // 入参: buf 目标XML字节缓冲, crop 归一化裁剪区域
 // 返回: []byte 追加后的XML字节切片
 func pptxAppendSrcRectXML(buf []byte, crop gfxgo.Rect) []byte {
-	if crop.Empty() {
+	if crop.Empty() || !pptxIsFinite(crop.Min.X) || !pptxIsFinite(crop.Min.Y) || !pptxIsFinite(crop.Max.X) || !pptxIsFinite(crop.Max.Y) {
 		return buf
 	}
 	l := crop.Min.X
@@ -749,13 +1300,13 @@ func pptxAppendSrcRectXML(buf []byte, crop gfxgo.Rect) []byte {
 		return buf
 	}
 	buf = append(buf, `<a:srcRect l="`...)
-	buf = strconv.AppendInt(buf, int64(math.Round(l*100000.0)), 10)
+	buf = strconv.AppendInt(buf, pptxSafeScaledInt64(l, 100000.0), 10)
 	buf = append(buf, `" t="`...)
-	buf = strconv.AppendInt(buf, int64(math.Round(t*100000.0)), 10)
+	buf = strconv.AppendInt(buf, pptxSafeScaledInt64(t, 100000.0), 10)
 	buf = append(buf, `" r="`...)
-	buf = strconv.AppendInt(buf, int64(math.Round(r*100000.0)), 10)
+	buf = strconv.AppendInt(buf, pptxSafeScaledInt64(r, 100000.0), 10)
 	buf = append(buf, `" b="`...)
-	buf = strconv.AppendInt(buf, int64(math.Round(b*100000.0)), 10)
+	buf = strconv.AppendInt(buf, pptxSafeScaledInt64(b, 100000.0), 10)
 	return append(buf, `"/>`...)
 }
 
@@ -782,7 +1333,13 @@ func pptxAppendPaintXMLWithMedia(buf []byte, paint *ScenePaint, bounds gfxgo.Rec
 		if len(paint.Stops) == 0 {
 			return append(buf, `<a:noFill/>`...)
 		}
+		flipMode := strings.ToLower(strings.TrimSpace(paint.GradFlip))
 		buf = append(buf, `<a:gradFill`...)
+		if flipMode == "x" || flipMode == "y" || flipMode == "xy" {
+			buf = append(buf, ` flip="`...)
+			buf = append(buf, flipMode...)
+			buf = append(buf, '"')
+		}
 		if paint.RotWithShape != nil {
 			if *paint.RotWithShape {
 				buf = append(buf, ` rotWithShape="1"`...)
@@ -792,19 +1349,42 @@ func pptxAppendPaintXMLWithMedia(buf []byte, paint *ScenePaint, bounds gfxgo.Rec
 		}
 		buf = append(buf, `><a:gsLst>`...)
 		for _, s := range paint.Stops {
-			pos := int64(math.Round(clamp01(s.Offset) * 100000.0))
+			pos := pptxSafeClamp01Pct(s.Offset)
 			buf = append(buf, `<a:gs pos="`...)
 			buf = strconv.AppendInt(buf, pos, 10)
 			buf = append(buf, `">`...)
 			buf = pptxAppendColorXML(buf, s.Color)
 			buf = append(buf, `</a:gs>`...)
 		}
-		angDeg := mod360(math.Atan2(paint.End.Y-paint.Start.Y, paint.End.X-paint.Start.X) * 180.0 / math.Pi)
-		angVal := int64(math.Round(angDeg * 60000.0))
+		angDeg := 0.0
+		if pptxIsFinite(paint.Start.X) && pptxIsFinite(paint.Start.Y) && pptxIsFinite(paint.End.X) && pptxIsFinite(paint.End.Y) {
+			angDeg = math.Atan2(paint.End.Y-paint.Start.Y, paint.End.X-paint.Start.X) * 180.0 / math.Pi
+		}
+		angVal := pptxSafeAngle60000(angDeg)
 		buf = append(buf, `</a:gsLst><a:lin ang="`...)
 		buf = strconv.AppendInt(buf, angVal, 10)
 		buf = append(buf, `" scaled="1"/>`...)
-		if bounds.Width() > 1e-6 && bounds.Height() > 1e-6 {
+		refBounds := bounds
+		if refBounds.Width() <= 1e-6 || refBounds.Height() <= 1e-6 {
+			refBounds = paint.Bounds
+		}
+		if !paint.TileRect.Empty() && pptxIsFinite(refBounds.Width()) && pptxIsFinite(refBounds.Height()) && refBounds.Width() > 1e-6 && refBounds.Height() > 1e-6 {
+			tl := (paint.TileRect.Min.X - refBounds.Min.X) / refBounds.Width()
+			tt := (paint.TileRect.Min.Y - refBounds.Min.Y) / refBounds.Height()
+			tr := (refBounds.Max.X - paint.TileRect.Max.X) / refBounds.Width()
+			tb := (refBounds.Max.Y - paint.TileRect.Max.Y) / refBounds.Height()
+			if pptxIsFinite(tl) && pptxIsFinite(tt) && pptxIsFinite(tr) && pptxIsFinite(tb) && (math.Abs(tl) > 1e-4 || math.Abs(tt) > 1e-4 || math.Abs(tr) > 1e-4 || math.Abs(tb) > 1e-4) {
+				buf = append(buf, `<a:tileRect l="`...)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(tl, 100000.0), 10)
+				buf = append(buf, `" t="`...)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(tt, 100000.0), 10)
+				buf = append(buf, `" r="`...)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(tr, 100000.0), 10)
+				buf = append(buf, `" b="`...)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(tb, 100000.0), 10)
+				buf = append(buf, `"/>`...)
+			}
+		} else if flipMode != "x" && flipMode != "y" && flipMode != "xy" && pptxIsFinite(bounds.Width()) && pptxIsFinite(bounds.Height()) && bounds.Width() > 1e-6 && bounds.Height() > 1e-6 {
 			minX := math.Min(paint.Start.X, paint.End.X)
 			maxX := math.Max(paint.Start.X, paint.End.X)
 			minY := math.Min(paint.Start.Y, paint.End.Y)
@@ -819,15 +1399,15 @@ func pptxAppendPaintXMLWithMedia(buf []byte, paint *ScenePaint, bounds gfxgo.Rec
 			if math.Abs(paint.End.Y-paint.Start.Y) < 1e-3 {
 				tt, tb = 0, 0
 			}
-			if (tl > 0.01 || tr > 0.01 || tt > 0.01 || tb > 0.01) && tl+tr < 0.99 && tt+tb < 0.99 {
+			if pptxIsFinite(tl) && pptxIsFinite(tr) && pptxIsFinite(tt) && pptxIsFinite(tb) && (tl > 0.01 || tr > 0.01 || tt > 0.01 || tb > 0.01) && tl+tr < 0.99 && tt+tb < 0.99 {
 				buf = append(buf, `<a:tileRect l="`...)
-				buf = strconv.AppendInt(buf, int64(math.Round(tl*100000.0)), 10)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(tl, 100000.0), 10)
 				buf = append(buf, `" t="`...)
-				buf = strconv.AppendInt(buf, int64(math.Round(tt*100000.0)), 10)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(tt, 100000.0), 10)
 				buf = append(buf, `" r="`...)
-				buf = strconv.AppendInt(buf, int64(math.Round(tr*100000.0)), 10)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(tr, 100000.0), 10)
 				buf = append(buf, `" b="`...)
-				buf = strconv.AppendInt(buf, int64(math.Round(tb*100000.0)), 10)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(tb, 100000.0), 10)
 				buf = append(buf, `"/>`...)
 			}
 		}
@@ -836,7 +1416,13 @@ func pptxAppendPaintXMLWithMedia(buf []byte, paint *ScenePaint, bounds gfxgo.Rec
 		if len(paint.Stops) == 0 {
 			return append(buf, `<a:noFill/>`...)
 		}
+		flipMode := strings.ToLower(strings.TrimSpace(paint.GradFlip))
 		buf = append(buf, `<a:gradFill`...)
+		if flipMode == "x" || flipMode == "y" || flipMode == "xy" {
+			buf = append(buf, ` flip="`...)
+			buf = append(buf, flipMode...)
+			buf = append(buf, '"')
+		}
 		if paint.RotWithShape != nil {
 			if *paint.RotWithShape {
 				buf = append(buf, ` rotWithShape="1"`...)
@@ -846,7 +1432,7 @@ func pptxAppendPaintXMLWithMedia(buf []byte, paint *ScenePaint, bounds gfxgo.Rec
 		}
 		buf = append(buf, `><a:gsLst>`...)
 		for _, s := range paint.Stops {
-			pos := int64(math.Round(clamp01(s.Offset) * 100000.0))
+			pos := pptxSafeClamp01Pct(s.Offset)
 			buf = append(buf, `<a:gs pos="`...)
 			buf = strconv.AppendInt(buf, pos, 10)
 			buf = append(buf, `">`...)
@@ -861,24 +1447,28 @@ func pptxAppendPaintXMLWithMedia(buf []byte, paint *ScenePaint, bounds gfxgo.Rec
 				pathType = "circle"
 			}
 		}
+		refBounds := bounds
+		if refBounds.Width() <= 1e-6 || refBounds.Height() <= 1e-6 {
+			refBounds = paint.Bounds
+		}
 		var l, t, r, b int64
 		if paint.FillToRect != [4]float64{} {
-			l = int64(math.Round(clamp01(paint.FillToRect[0]) * 100000.0))
-			t = int64(math.Round(clamp01(paint.FillToRect[1]) * 100000.0))
-			r = int64(math.Round(clamp01(paint.FillToRect[2]) * 100000.0))
-			b = int64(math.Round(clamp01(paint.FillToRect[3]) * 100000.0))
+			l = pptxSafeClamp01Pct(paint.FillToRect[0])
+			t = pptxSafeClamp01Pct(paint.FillToRect[1])
+			r = pptxSafeClamp01Pct(paint.FillToRect[2])
+			b = pptxSafeClamp01Pct(paint.FillToRect[3])
 		} else {
 			fx, fy := 0.5, 0.5
-			if bounds.Width() > 0 {
-				fx = clamp01((paint.Start.X - bounds.Min.X) / bounds.Width())
+			if pptxIsFinite(refBounds.Width()) && refBounds.Width() > 0 && pptxIsFinite(paint.Start.X) && pptxIsFinite(refBounds.Min.X) {
+				fx = clamp01((paint.Start.X - refBounds.Min.X) / refBounds.Width())
 			}
-			if bounds.Height() > 0 {
-				fy = clamp01((paint.Start.Y - bounds.Min.Y) / bounds.Height())
+			if pptxIsFinite(refBounds.Height()) && refBounds.Height() > 0 && pptxIsFinite(paint.Start.Y) && pptxIsFinite(refBounds.Min.Y) {
+				fy = clamp01((paint.Start.Y - refBounds.Min.Y) / refBounds.Height())
 			}
-			l = int64(math.Round(fx * 100000.0))
-			t = int64(math.Round(fy * 100000.0))
-			r = int64(math.Round((1.0 - fx) * 100000.0))
-			b = int64(math.Round((1.0 - fy) * 100000.0))
+			l = pptxSafeClamp01Pct(fx)
+			t = pptxSafeClamp01Pct(fy)
+			r = pptxSafeClamp01Pct(1.0 - fx)
+			b = pptxSafeClamp01Pct(1.0 - fy)
 		}
 		buf = append(buf, `</a:gsLst><a:path path="`...)
 		buf = appendXMLEscaped(buf, pathType)
@@ -890,7 +1480,25 @@ func pptxAppendPaintXMLWithMedia(buf []byte, paint *ScenePaint, bounds gfxgo.Rec
 		buf = strconv.AppendInt(buf, r, 10)
 		buf = append(buf, `" b="`...)
 		buf = strconv.AppendInt(buf, b, 10)
-		return append(buf, `"/></a:path></a:gradFill>`...)
+		buf = append(buf, `"/></a:path>`...)
+		if !paint.TileRect.Empty() && pptxIsFinite(refBounds.Width()) && pptxIsFinite(refBounds.Height()) && refBounds.Width() > 1e-6 && refBounds.Height() > 1e-6 {
+			tl := (paint.TileRect.Min.X - refBounds.Min.X) / refBounds.Width()
+			tt := (paint.TileRect.Min.Y - refBounds.Min.Y) / refBounds.Height()
+			tr := (refBounds.Max.X - paint.TileRect.Max.X) / refBounds.Width()
+			tb := (refBounds.Max.Y - paint.TileRect.Max.Y) / refBounds.Height()
+			if pptxIsFinite(tl) && pptxIsFinite(tt) && pptxIsFinite(tr) && pptxIsFinite(tb) && (math.Abs(tl) > 1e-4 || math.Abs(tt) > 1e-4 || math.Abs(tr) > 1e-4 || math.Abs(tb) > 1e-4) {
+				buf = append(buf, `<a:tileRect l="`...)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(tl, 100000.0), 10)
+				buf = append(buf, `" t="`...)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(tt, 100000.0), 10)
+				buf = append(buf, `" r="`...)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(tr, 100000.0), 10)
+				buf = append(buf, `" b="`...)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(tb, 100000.0), 10)
+				buf = append(buf, `"/>`...)
+			}
+		}
+		return append(buf, `</a:gradFill>`...)
 	case ScenePaintPattern:
 		pat := paint.Pattern
 		if pat == "" {
@@ -931,24 +1539,24 @@ func pptxAppendPaintXMLWithMedia(buf []byte, paint *ScenePaint, bounds gfxgo.Rec
 		buf = pptxAppendSrcRectXML(buf, paint.Crop)
 		if paint.Tile {
 			buf = append(buf, `<a:tile`...)
-			if paint.TileOffsetX != 0 {
+			if pptxIsFinite(paint.TileOffsetX) && paint.TileOffsetX != 0 {
 				buf = append(buf, ` tx="`...)
-				buf = strconv.AppendInt(buf, ptToEMU(paint.TileOffsetX), 10)
+				buf = strconv.AppendInt(buf, pptxSafePtToEMU(paint.TileOffsetX), 10)
 				buf = append(buf, '"')
 			}
-			if paint.TileOffsetY != 0 {
+			if pptxIsFinite(paint.TileOffsetY) && paint.TileOffsetY != 0 {
 				buf = append(buf, ` ty="`...)
-				buf = strconv.AppendInt(buf, ptToEMU(paint.TileOffsetY), 10)
+				buf = strconv.AppendInt(buf, pptxSafePtToEMU(paint.TileOffsetY), 10)
 				buf = append(buf, '"')
 			}
-			if paint.TileScaleX > 0 && paint.TileScaleX != 1 {
+			if pptxIsFinite(paint.TileScaleX) && paint.TileScaleX > 0 && paint.TileScaleX != 1 {
 				buf = append(buf, ` sx="`...)
-				buf = strconv.AppendInt(buf, int64(math.Round(paint.TileScaleX*100000.0)), 10)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(paint.TileScaleX, 100000.0), 10)
 				buf = append(buf, '"')
 			}
-			if paint.TileScaleY > 0 && paint.TileScaleY != 1 {
+			if pptxIsFinite(paint.TileScaleY) && paint.TileScaleY > 0 && paint.TileScaleY != 1 {
 				buf = append(buf, ` sy="`...)
-				buf = strconv.AppendInt(buf, int64(math.Round(paint.TileScaleY*100000.0)), 10)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(paint.TileScaleY, 100000.0), 10)
 				buf = append(buf, '"')
 			}
 			if paint.TileFlip != "" {
@@ -1015,13 +1623,13 @@ func pptxAppendStrokeXMLWithMedia(buf []byte, tag string, st *SceneStroke, bound
 		return append(buf, '>')
 	}
 	w := st.Width
-	if w <= 0 {
+	if !pptxIsFinite(w) || w <= 0 {
 		w = 0.75
 	}
 	buf = append(buf, '<')
 	buf = append(buf, tag...)
 	buf = append(buf, ` w="`...)
-	buf = strconv.AppendInt(buf, ptToEMU(w), 10)
+	buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(w), 10)
 	buf = append(buf, '"')
 	switch st.Cap {
 	case gfxgo.CapRound:
@@ -1046,8 +1654,8 @@ func pptxAppendStrokeXMLWithMedia(buf []byte, tag string, st *SceneStroke, bound
 	if len(st.Dash) >= 2 {
 		buf = append(buf, `<a:custDash>`...)
 		for i := 0; i+1 < len(st.Dash); i += 2 {
-			d := int64(math.Round(st.Dash[i] / w * 100000.0))
-			sp := int64(math.Round(st.Dash[i+1] / w * 100000.0))
+			d := pptxSafeScaledInt64(st.Dash[i]/w, 100000.0)
+			sp := pptxSafeScaledInt64(st.Dash[i+1]/w, 100000.0)
 			if d < 1000 {
 				d = 1000
 			}
@@ -1071,8 +1679,8 @@ func pptxAppendStrokeXMLWithMedia(buf []byte, tag string, st *SceneStroke, bound
 		buf = append(buf, `<a:bevel/>`...)
 	default:
 		lim := int64(800000)
-		if st.MiterLimit > 0 {
-			lim = int64(math.Round(st.MiterLimit * 100000.0))
+		if pptxIsFinite(st.MiterLimit) && st.MiterLimit > 0 {
+			lim = pptxSafeScaledInt64(st.MiterLimit, 100000.0)
 		}
 		buf = append(buf, `<a:miter lim="`...)
 		buf = strconv.AppendInt(buf, lim, 10)
@@ -1119,7 +1727,108 @@ func pptxAppendCustomGeometryXML(buf []byte, cg *CustomGeometry, wPt, hPt float6
 		}
 		buf = append(buf, `</a:gdLst>`...)
 	}
-	buf = append(buf, `<a:ahLst/><a:cxnLst/>`...)
+	if len(cg.AdjustHandles) == 0 {
+		buf = append(buf, `<a:ahLst/>`...)
+	} else {
+		buf = append(buf, `<a:ahLst>`...)
+		for _, ah := range cg.AdjustHandles {
+			if strings.EqualFold(strings.TrimSpace(ah.Kind), "polar") {
+				buf = append(buf, `<a:ahPolar`...)
+				if ah.GdRefR != "" {
+					buf = append(buf, ` gdRefR="`...)
+					buf = appendXMLEscaped(buf, ah.GdRefR)
+					buf = append(buf, '"')
+				}
+				if ah.MinR != "" {
+					buf = append(buf, ` minR="`...)
+					buf = appendXMLEscaped(buf, ah.MinR)
+					buf = append(buf, '"')
+				}
+				if ah.MaxR != "" {
+					buf = append(buf, ` maxR="`...)
+					buf = appendXMLEscaped(buf, ah.MaxR)
+					buf = append(buf, '"')
+				}
+				if ah.GdRefAng != "" {
+					buf = append(buf, ` gdRefAng="`...)
+					buf = appendXMLEscaped(buf, ah.GdRefAng)
+					buf = append(buf, '"')
+				}
+				if ah.MinAng != "" {
+					buf = append(buf, ` minAng="`...)
+					buf = appendXMLEscaped(buf, ah.MinAng)
+					buf = append(buf, '"')
+				}
+				if ah.MaxAng != "" {
+					buf = append(buf, ` maxAng="`...)
+					buf = appendXMLEscaped(buf, ah.MaxAng)
+					buf = append(buf, '"')
+				}
+				buf = append(buf, `><a:pos x="`...)
+				buf = appendXMLEscaped(buf, ah.PosX)
+				buf = append(buf, `" y="`...)
+				buf = appendXMLEscaped(buf, ah.PosY)
+				buf = append(buf, `"/></a:ahPolar>`...)
+			} else {
+				buf = append(buf, `<a:ahXY`...)
+				if ah.GdRefX != "" {
+					buf = append(buf, ` gdRefX="`...)
+					buf = appendXMLEscaped(buf, ah.GdRefX)
+					buf = append(buf, '"')
+				}
+				if ah.MinX != "" {
+					buf = append(buf, ` minX="`...)
+					buf = appendXMLEscaped(buf, ah.MinX)
+					buf = append(buf, '"')
+				}
+				if ah.MaxX != "" {
+					buf = append(buf, ` maxX="`...)
+					buf = appendXMLEscaped(buf, ah.MaxX)
+					buf = append(buf, '"')
+				}
+				if ah.GdRefY != "" {
+					buf = append(buf, ` gdRefY="`...)
+					buf = appendXMLEscaped(buf, ah.GdRefY)
+					buf = append(buf, '"')
+				}
+				if ah.MinY != "" {
+					buf = append(buf, ` minY="`...)
+					buf = appendXMLEscaped(buf, ah.MinY)
+					buf = append(buf, '"')
+				}
+				if ah.MaxY != "" {
+					buf = append(buf, ` maxY="`...)
+					buf = appendXMLEscaped(buf, ah.MaxY)
+					buf = append(buf, '"')
+				}
+				buf = append(buf, `><a:pos x="`...)
+				buf = appendXMLEscaped(buf, ah.PosX)
+				buf = append(buf, `" y="`...)
+				buf = appendXMLEscaped(buf, ah.PosY)
+				buf = append(buf, `"/></a:ahXY>`...)
+			}
+		}
+		buf = append(buf, `</a:ahLst>`...)
+	}
+	if len(cg.ConnectionSites) == 0 {
+		buf = append(buf, `<a:cxnLst/>`...)
+	} else {
+		buf = append(buf, `<a:cxnLst>`...)
+		for _, cxn := range cg.ConnectionSites {
+			buf = append(buf, `<a:cxn ang="`...)
+			ang := cxn.Ang
+			if ang == "" {
+				ang = "0"
+			}
+			buf = appendXMLEscaped(buf, ang)
+			buf = append(buf, `"><a:pos x="`...)
+			buf = appendXMLEscaped(buf, cxn.PosX)
+			buf = append(buf, `" y="`...)
+			buf = appendXMLEscaped(buf, cxn.PosY)
+			buf = append(buf, `"/></a:cxn>`...)
+		}
+		buf = append(buf, `</a:cxnLst>`...)
+	}
 	if cg.TextRect != nil {
 		l, t, r, b := cg.TextRect.Left, cg.TextRect.Top, cg.TextRect.Right, cg.TextRect.Bottom
 		if l == "" {
@@ -1149,22 +1858,22 @@ func pptxAppendCustomGeometryXML(buf []byte, cg *CustomGeometry, wPt, hPt float6
 	buf = append(buf, `<a:pathLst>`...)
 	for _, p := range cg.Paths {
 		buf = append(buf, `<a:path`...)
-		if p.Width > 0 {
+		if pptxIsFinite(p.Width) && p.Width > 0 {
 			buf = append(buf, ` w="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(p.Width)), 10)
+			buf = strconv.AppendInt(buf, pptxSafeScaledInt64(p.Width, 1.0), 10)
 			buf = append(buf, '"')
-		} else if wPt > 0 {
+		} else if pptxIsFinite(wPt) && wPt > 0 {
 			buf = append(buf, ` w="`...)
-			buf = strconv.AppendInt(buf, ptToEMU(wPt), 10)
+			buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(wPt), 10)
 			buf = append(buf, '"')
 		}
-		if p.Height > 0 {
+		if pptxIsFinite(p.Height) && p.Height > 0 {
 			buf = append(buf, ` h="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(p.Height)), 10)
+			buf = strconv.AppendInt(buf, pptxSafeScaledInt64(p.Height, 1.0), 10)
 			buf = append(buf, '"')
-		} else if hPt > 0 {
+		} else if pptxIsFinite(hPt) && hPt > 0 {
 			buf = append(buf, ` h="`...)
-			buf = strconv.AppendInt(buf, ptToEMU(hPt), 10)
+			buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(hPt), 10)
 			buf = append(buf, '"')
 		}
 		if p.Fill != "" && p.Fill != "norm" {
@@ -1229,13 +1938,13 @@ func pptxAppendCustomGeometryXML(buf []byte, cg *CustomGeometry, wPt, hPt float6
 // 入参: buf 目标XML字节缓冲, p 自定义矢量路径, wPt 形状宽度(pt), hPt 形状高度(pt)
 // 返回: []byte 追加后的XML字节切片
 func pptxAppendCustomGeomXML(buf []byte, p gfxgo.Path, wPt, hPt float64) []byte {
-	wEMU := ptToEMU(wPt)
-	hEMU := ptToEMU(hPt)
+	wEMU := pptxSafeNonNegPtToEMU(wPt)
+	hEMU := pptxSafeNonNegPtToEMU(hPt)
 	if wEMU <= 0 {
-		wEMU = max(ptToEMU(p.Bounds().Width()), 1)
+		wEMU = max(pptxSafeNonNegPtToEMU(p.Bounds().Width()), 1)
 	}
 	if hEMU <= 0 {
-		hEMU = max(ptToEMU(p.Bounds().Height()), 1)
+		hEMU = max(pptxSafeNonNegPtToEMU(p.Bounds().Height()), 1)
 	}
 	curves := p.ToCurves(0.05)
 	buf = append(buf, `<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="l" t="t" r="r" b="b"/><a:pathLst><a:path w="`...)
@@ -1245,9 +1954,9 @@ func pptxAppendCustomGeomXML(buf []byte, p gfxgo.Path, wPt, hPt float64) []byte 
 	buf = append(buf, `">`...)
 	appendPt := func(pt gfxgo.Point) {
 		buf = append(buf, `<a:pt x="`...)
-		buf = strconv.AppendInt(buf, ptToEMU(pt.X), 10)
+		buf = strconv.AppendInt(buf, pptxSafePtToEMU(pt.X), 10)
 		buf = append(buf, `" y="`...)
-		buf = strconv.AppendInt(buf, ptToEMU(pt.Y), 10)
+		buf = strconv.AppendInt(buf, pptxSafePtToEMU(pt.Y), 10)
 		buf = append(buf, `"/>`...)
 	}
 	for seg := range curves.Segments() {
@@ -1300,7 +2009,7 @@ func pptxAppendPresetGeomXML(buf []byte, preset string, adjusts map[string]float
 		buf = append(buf, `<a:gd name="`...)
 		buf = appendXMLEscaped(buf, k)
 		buf = append(buf, `" fmla="val `...)
-		buf = strconv.AppendInt(buf, int64(math.Round(adjusts[k])), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(adjusts[k], 1.0), 10)
 		buf = append(buf, `"/>`...)
 	}
 	return append(buf, `</a:avLst></a:prstGeom>`...)
@@ -1312,9 +2021,9 @@ func pptxAppendPresetGeomXML(buf []byte, preset string, adjusts map[string]float
 func pptxAppendXfrmXML(buf []byte, tag string, bounds gfxgo.Rect, rot float64, flipH, flipV, hasCh bool, chBounds gfxgo.Rect) []byte {
 	buf = append(buf, '<')
 	buf = append(buf, tag...)
-	if math.Abs(rot) > 1e-6 {
+	if pptxIsFinite(rot) && math.Abs(rot) > 1e-6 {
 		buf = append(buf, ` rot="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(rot*60000.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(rot, 60000.0), 10)
 		buf = append(buf, '"')
 	}
 	if flipH {
@@ -1324,23 +2033,23 @@ func pptxAppendXfrmXML(buf []byte, tag string, bounds gfxgo.Rect, rot float64, f
 		buf = append(buf, ` flipV="1"`...)
 	}
 	buf = append(buf, `><a:off x="`...)
-	buf = strconv.AppendInt(buf, ptToEMU(bounds.Min.X), 10)
+	buf = strconv.AppendInt(buf, pptxSafePtToEMU(bounds.Min.X), 10)
 	buf = append(buf, `" y="`...)
-	buf = strconv.AppendInt(buf, ptToEMU(bounds.Min.Y), 10)
+	buf = strconv.AppendInt(buf, pptxSafePtToEMU(bounds.Min.Y), 10)
 	buf = append(buf, `"/><a:ext cx="`...)
-	buf = strconv.AppendInt(buf, ptToEMU(math.Max(bounds.Width(), 0)), 10)
+	buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(bounds.Width()), 10)
 	buf = append(buf, `" cy="`...)
-	buf = strconv.AppendInt(buf, ptToEMU(math.Max(bounds.Height(), 0)), 10)
+	buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(bounds.Height()), 10)
 	buf = append(buf, `"/>`...)
 	if hasCh {
 		buf = append(buf, `<a:chOff x="`...)
-		buf = strconv.AppendInt(buf, ptToEMU(chBounds.Min.X), 10)
+		buf = strconv.AppendInt(buf, pptxSafePtToEMU(chBounds.Min.X), 10)
 		buf = append(buf, `" y="`...)
-		buf = strconv.AppendInt(buf, ptToEMU(chBounds.Min.Y), 10)
+		buf = strconv.AppendInt(buf, pptxSafePtToEMU(chBounds.Min.Y), 10)
 		buf = append(buf, `"/><a:chExt cx="`...)
-		buf = strconv.AppendInt(buf, ptToEMU(math.Max(chBounds.Width(), 0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(chBounds.Width()), 10)
 		buf = append(buf, `" cy="`...)
-		buf = strconv.AppendInt(buf, ptToEMU(math.Max(chBounds.Height(), 0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(chBounds.Height()), 10)
 		buf = append(buf, `"/>`...)
 	}
 	buf = append(buf, "</"...)
@@ -1441,7 +2150,7 @@ func pptxAppendWarpXML(buf []byte, warp string, adjusts map[string]float64) []by
 		buf = append(buf, `<a:gd name="`...)
 		buf = appendXMLEscaped(buf, k)
 		buf = append(buf, `" fmla="val `...)
-		buf = strconv.AppendInt(buf, int64(math.Round(adjusts[k])), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(adjusts[k], 1.0), 10)
 		buf = append(buf, `"/>`...)
 	}
 	return append(buf, `</a:avLst></a:prstTxWarp>`...)
@@ -1451,20 +2160,24 @@ func pptxAppendWarpXML(buf []byte, warp string, adjusts map[string]float64) []by
 // 入参: buf 目标XML字节缓冲, el 幻灯片元素模型
 // 返回: []byte 追加后的XML字节切片
 func pptxAppendBodyPrXML(buf []byte, el SlideElement) []byte {
-	buf = append(buf, `<a:bodyPr wrap="`...)
-	if el.TextWrap {
-		buf = append(buf, "square"...)
-	} else {
-		buf = append(buf, "none"...)
+	buf = append(buf, `<a:bodyPr`...)
+	if el.TextWrap != nil {
+		if *el.TextWrap {
+			buf = append(buf, ` wrap="square"`...)
+		} else {
+			buf = append(buf, ` wrap="none"`...)
+		}
+	} else if el.Placeholder == "" && el.PlaceholderIdx == "" {
+		buf = append(buf, ` wrap="square"`...)
 	}
-	buf = append(buf, `" lIns="`...)
-	buf = strconv.AppendInt(buf, ptToEMU(el.TextPadding[3]), 10)
+	buf = append(buf, ` lIns="`...)
+	buf = strconv.AppendInt(buf, pptxSafePtToEMU(el.TextPadding[3]), 10)
 	buf = append(buf, `" tIns="`...)
-	buf = strconv.AppendInt(buf, ptToEMU(el.TextPadding[0]), 10)
+	buf = strconv.AppendInt(buf, pptxSafePtToEMU(el.TextPadding[0]), 10)
 	buf = append(buf, `" rIns="`...)
-	buf = strconv.AppendInt(buf, ptToEMU(el.TextPadding[1]), 10)
+	buf = strconv.AppendInt(buf, pptxSafePtToEMU(el.TextPadding[1]), 10)
 	buf = append(buf, `" bIns="`...)
-	buf = strconv.AppendInt(buf, ptToEMU(el.TextPadding[2]), 10)
+	buf = strconv.AppendInt(buf, pptxSafePtToEMU(el.TextPadding[2]), 10)
 	buf = append(buf, `" anchor="`...)
 	buf = append(buf, pptxVAlignToDML(el.TextVAlign)...)
 	buf = append(buf, '"')
@@ -1473,9 +2186,9 @@ func pptxAppendBodyPrXML(buf []byte, el SlideElement) []byte {
 		buf = appendXMLEscaped(buf, el.TextVert)
 		buf = append(buf, '"')
 	}
-	if math.Abs(el.TextRot) > 1e-6 {
+	if pptxIsFinite(el.TextRot) && math.Abs(el.TextRot) > 1e-6 {
 		buf = append(buf, ` rot="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(el.TextRot*60000.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(el.TextRot, 60000.0), 10)
 		buf = append(buf, '"')
 	}
 	if el.TextUpright {
@@ -1508,9 +2221,9 @@ func pptxAppendBodyPrXML(buf []byte, el SlideElement) []byte {
 		buf = append(buf, ` numCol="`...)
 		buf = strconv.AppendInt(buf, int64(el.TextNumCol), 10)
 		buf = append(buf, '"')
-		if el.TextSpcCol > 0 {
+		if pptxIsFinite(el.TextSpcCol) && el.TextSpcCol > 0 {
 			buf = append(buf, ` spcCol="`...)
-			buf = strconv.AppendInt(buf, ptToEMU(el.TextSpcCol), 10)
+			buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(el.TextSpcCol), 10)
 			buf = append(buf, '"')
 		}
 	}
@@ -1529,14 +2242,20 @@ func pptxAppendBodyPrXML(buf []byte, el SlideElement) []byte {
 		buf = append(buf, `<a:noAutofit/>`...)
 	case "norm":
 		buf = append(buf, `<a:normAutofit`...)
-		if el.TextFontScale > 0 && math.Abs(el.TextFontScale-1.0) > 1e-4 {
+		if pptxIsFinite(el.TextFontScale) && el.TextFontScale > 0 && math.Abs(el.TextFontScale-1.0) > 1e-4 {
+			fs := pptxSafeScaledInt64(el.TextFontScale, 100000.0)
+			if fs < 1000 {
+				fs = 1000
+			} else if fs > 100000 {
+				fs = 100000
+			}
 			buf = append(buf, ` fontScale="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(el.TextFontScale*100000.0)), 10)
+			buf = strconv.AppendInt(buf, fs, 10)
 			buf = append(buf, '"')
 		}
-		if el.TextLnSpcReduction > 0 {
+		if pptxIsFinite(el.TextLnSpcReduction) && el.TextLnSpcReduction > 0 {
 			buf = append(buf, ` lnSpcReduction="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(el.TextLnSpcReduction*100000.0)), 10)
+			buf = strconv.AppendInt(buf, pptxSafeScaledInt64(el.TextLnSpcReduction, 100000.0), 10)
 			buf = append(buf, '"')
 		}
 		buf = append(buf, `/>`...)
@@ -1559,9 +2278,9 @@ func pptxAppendCellBodyPrXML(buf []byte, cell SlideTableCell) []byte {
 			buf = append(buf, ` wrap="none"`...)
 		}
 	}
-	if math.Abs(cell.TextRot) > 1e-6 {
+	if pptxIsFinite(cell.TextRot) && math.Abs(cell.TextRot) > 1e-6 {
 		buf = append(buf, ` rot="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(cell.TextRot*60000.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(cell.TextRot, 60000.0), 10)
 		buf = append(buf, '"')
 	}
 	if cell.TextUpright {
@@ -1576,9 +2295,9 @@ func pptxAppendCellBodyPrXML(buf []byte, cell SlideTableCell) []byte {
 		buf = append(buf, ` numCol="`...)
 		buf = strconv.AppendInt(buf, int64(cell.TextNumCol), 10)
 		buf = append(buf, '"')
-		if cell.TextSpcCol > 0 {
+		if pptxIsFinite(cell.TextSpcCol) && cell.TextSpcCol > 0 {
 			buf = append(buf, ` spcCol="`...)
-			buf = strconv.AppendInt(buf, ptToEMU(cell.TextSpcCol), 10)
+			buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(cell.TextSpcCol), 10)
 			buf = append(buf, '"')
 		}
 	}
@@ -1587,14 +2306,20 @@ func pptxAppendCellBodyPrXML(buf []byte, cell SlideTableCell) []byte {
 		return append(buf, `><a:noAutofit/></a:bodyPr>`...)
 	case "norm":
 		buf = append(buf, `><a:normAutofit`...)
-		if cell.TextFontScale > 0 && math.Abs(cell.TextFontScale-1.0) > 1e-4 {
+		if pptxIsFinite(cell.TextFontScale) && cell.TextFontScale > 0 && math.Abs(cell.TextFontScale-1.0) > 1e-4 {
+			fs := pptxSafeScaledInt64(cell.TextFontScale, 100000.0)
+			if fs < 1000 {
+				fs = 1000
+			} else if fs > 100000 {
+				fs = 100000
+			}
 			buf = append(buf, ` fontScale="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(cell.TextFontScale*100000.0)), 10)
+			buf = strconv.AppendInt(buf, fs, 10)
 			buf = append(buf, '"')
 		}
-		if cell.TextLnSpcReduction > 0 {
+		if pptxIsFinite(cell.TextLnSpcReduction) && cell.TextLnSpcReduction > 0 {
 			buf = append(buf, ` lnSpcReduction="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(cell.TextLnSpcReduction*100000.0)), 10)
+			buf = strconv.AppendInt(buf, pptxSafeScaledInt64(cell.TextLnSpcReduction, 100000.0), 10)
 			buf = append(buf, '"')
 		}
 		return append(buf, `/></a:bodyPr>`...)
@@ -1605,15 +2330,31 @@ func pptxAppendCellBodyPrXML(buf []byte, cell SlideTableCell) []byte {
 	}
 }
 
-// pptxIsInternalSlideURI 判断目标URI是否指向演示文稿内部幻灯片部件路径
+// pptxIsInternalSlideURI 判断目标URI是否指向演示文稿内部幻灯片部件路径（兼容非ppt/主路径及同目录相对slideN.xml）
 // 入参: uri 目标链接URI或路径
 // 返回: bool 是否为内部幻灯片路径
 func pptxIsInternalSlideURI(uri string) bool {
-	low := strings.ToLower(cleanOPCPartPath(uri))
-	return strings.HasPrefix(low, "ppt/slides/") && strings.HasSuffix(low, ".xml")
+	trimmed := strings.TrimSpace(uri)
+	if trimmed == "" || strings.Contains(trimmed, "://") || strings.HasPrefix(strings.ToLower(trimmed), "mailto:") {
+		return false
+	}
+	low := strings.ToLower(cleanOPCPartPath(trimmed))
+	if !strings.HasSuffix(low, ".xml") {
+		return false
+	}
+	if strings.HasPrefix(low, "slides/") || strings.Contains(low, "/slides/") {
+		return true
+	}
+	if !strings.Contains(low, "/") && strings.HasPrefix(low, "slide") {
+		numStr := strings.TrimSuffix(strings.TrimPrefix(low, "slide"), ".xml")
+		if n, err := strconv.Atoi(numStr); err == nil && n > 0 {
+			return true
+		}
+	}
+	return false
 }
 
-// pptxAppendActionXML 将SlideAction或回退LinkURI序列化为<a:hlinkClick>或<a:hlinkMouseOver>（自动补齐ppaction://hlinksldjump并支持无r:id放映导航与音效）
+// pptxAppendActionXML 将SlideAction或回退LinkURI序列化为<a:hlinkClick>或<a:hlinkMouseOver>（自动补齐ppaction://hlinksldjump并在内部跳转失效时安全清理）
 // 入参: buf 目标XML字节缓冲, tag 标签名(a:hlinkClick或a:hlinkMouseOver), act 结构化动作指针, fallbackURI 回退超链接URI, addLink 注册链接关系回调, addSound 注册音效媒体回调
 // 返回: []byte 追加后的XML字节切片
 func pptxAppendActionXML(buf []byte, tag string, act *SlideAction, fallbackURI string, addLink func(string) string, addSound func([]byte, string) (string, bool)) []byte {
@@ -1633,14 +2374,22 @@ func pptxAppendActionXML(buf []byte, tag string, act *SlideAction, fallbackURI s
 	}
 	rid := ""
 	if eff.URI != "" && !strings.HasPrefix(strings.ToLower(eff.URI), "ppaction://") {
+		isInternalSlide := pptxIsInternalSlideURI(eff.URI)
 		if addLink != nil {
 			rid = addLink(eff.URI)
 		}
-		if eff.Action == "" && pptxIsInternalSlideURI(eff.URI) {
+		if isInternalSlide && rid == "" {
+			if strings.EqualFold(eff.Action, "ppaction://hlinksldjump") || eff.Action == "" {
+				eff.Action = ""
+			}
+		} else if eff.Action == "" && isInternalSlide {
 			eff.Action = "ppaction://hlinksldjump"
 		}
 	} else if eff.Action == "" && strings.HasPrefix(strings.ToLower(eff.URI), "ppaction://") {
 		eff.Action = eff.URI
+	}
+	if rid == "" && eff.Action == "" && eff.Tooltip == "" && eff.TargetFrame == "" && len(eff.SoundData) == 0 && eff.SoundName == "" && !eff.EndSound {
+		return buf
 	}
 	buf = append(buf, '<')
 	buf = append(buf, tag...)
@@ -1726,9 +2475,9 @@ func pptxAppendRunPrXML(buf []byte, r SlideRun, addLink func(string) string, add
 		buf = appendXMLEscaped(buf, r.Lang)
 		buf = append(buf, '"')
 	}
-	if r.FontSize > 0 {
+	if pptxIsFinite(r.FontSize) && r.FontSize > 0 {
 		buf = append(buf, ` sz="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(r.FontSize*100.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(r.FontSize, 100.0), 10)
 		buf = append(buf, '"')
 	}
 	if r.Bold {
@@ -1751,19 +2500,19 @@ func pptxAppendRunPrXML(buf []byte, r SlideRun, addLink func(string) string, add
 	} else if r.Strikeout {
 		buf = append(buf, ` strike="sngStrike"`...)
 	}
-	if math.Abs(r.Baseline) > 1e-5 {
+	if pptxIsFinite(r.Baseline) && math.Abs(r.Baseline) > 1e-5 {
 		buf = append(buf, ` baseline="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(r.Baseline*100000.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(r.Baseline, 100000.0), 10)
 		buf = append(buf, '"')
 	}
-	if math.Abs(r.CharSpacing) > 1e-5 {
+	if pptxIsFinite(r.CharSpacing) && math.Abs(r.CharSpacing) > 1e-5 {
 		buf = append(buf, ` spc="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(r.CharSpacing*100.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(r.CharSpacing, 100.0), 10)
 		buf = append(buf, '"')
 	}
-	if r.Kern > 0 {
+	if pptxIsFinite(r.Kern) && r.Kern > 0 {
 		buf = append(buf, ` kern="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(r.Kern*100.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(r.Kern, 100.0), 10)
 		buf = append(buf, '"')
 	} else if r.hasExplicitKrn {
 		buf = append(buf, ` kern="0"`...)
@@ -1917,24 +2666,24 @@ func pptxAppendParagraphsXML(buf []byte, paras []SlideParagraph, addLink func(ur
 			buf = appendXMLEscaped(buf, p.FontAlign)
 			buf = append(buf, '"')
 		}
-		if p.IndentLeft != 0 {
+		if pptxIsFinite(p.IndentLeft) && p.IndentLeft != 0 {
 			buf = append(buf, ` marL="`...)
-			buf = strconv.AppendInt(buf, ptToEMU(p.IndentLeft), 10)
+			buf = strconv.AppendInt(buf, pptxSafePtToEMU(p.IndentLeft), 10)
 			buf = append(buf, '"')
 		}
-		if p.IndentRight != 0 {
+		if pptxIsFinite(p.IndentRight) && p.IndentRight != 0 {
 			buf = append(buf, ` marR="`...)
-			buf = strconv.AppendInt(buf, ptToEMU(p.IndentRight), 10)
+			buf = strconv.AppendInt(buf, pptxSafePtToEMU(p.IndentRight), 10)
 			buf = append(buf, '"')
 		}
-		if p.FirstLine != 0 {
+		if pptxIsFinite(p.FirstLine) && p.FirstLine != 0 {
 			buf = append(buf, ` indent="`...)
-			buf = strconv.AppendInt(buf, ptToEMU(p.FirstLine), 10)
+			buf = strconv.AppendInt(buf, pptxSafePtToEMU(p.FirstLine), 10)
 			buf = append(buf, '"')
 		}
-		if p.DefTabSize > 0 {
+		if pptxIsFinite(p.DefTabSize) && p.DefTabSize > 0 {
 			buf = append(buf, ` defTabSz="`...)
-			buf = strconv.AppendInt(buf, ptToEMU(p.DefTabSize), 10)
+			buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(p.DefTabSize), 10)
 			buf = append(buf, '"')
 		}
 		if p.RTL {
@@ -1954,31 +2703,31 @@ func pptxAppendParagraphsXML(buf []byte, paras []SlideParagraph, addLink func(ur
 			buf = append(buf, ` hangingPunct="1"`...)
 		}
 		buf = append(buf, '>')
-		if p.LineSpacingPts > 0 {
+		if pptxIsFinite(p.LineSpacingPts) && p.LineSpacingPts > 0 {
 			buf = append(buf, `<a:lnSpc><a:spcPts val="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(p.LineSpacingPts*100.0)), 10)
+			buf = strconv.AppendInt(buf, pptxSafeScaledInt64(p.LineSpacingPts, 100.0), 10)
 			buf = append(buf, `"/></a:lnSpc>`...)
-		} else if p.LineSpacing > 0 {
+		} else if pptxIsFinite(p.LineSpacing) && p.LineSpacing > 0 {
 			buf = append(buf, `<a:lnSpc><a:spcPct val="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(p.LineSpacing*100000.0)), 10)
+			buf = strconv.AppendInt(buf, pptxSafeScaledInt64(p.LineSpacing, 100000.0), 10)
 			buf = append(buf, `"/></a:lnSpc>`...)
 		}
-		if p.spaceBeforePct > 0 && math.Abs(p.SpaceBefore-p.spaceBeforeSnap) < 1e-4 {
+		if pptxIsFinite(p.SpaceBeforePct) && p.SpaceBeforePct > 0 && (p.SpaceBefore == 0 || math.Abs(p.SpaceBefore-p.spaceBeforeSnap) < 1e-4) {
 			buf = append(buf, `<a:spcBef><a:spcPct val="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(p.spaceBeforePct*100000.0)), 10)
+			buf = strconv.AppendInt(buf, pptxSafeScaledInt64(p.SpaceBeforePct, 100000.0), 10)
 			buf = append(buf, `"/></a:spcBef>`...)
-		} else if p.SpaceBefore > 0 {
+		} else if pptxIsFinite(p.SpaceBefore) && p.SpaceBefore > 0 {
 			buf = append(buf, `<a:spcBef><a:spcPts val="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(p.SpaceBefore*100.0)), 10)
+			buf = strconv.AppendInt(buf, pptxSafeScaledInt64(p.SpaceBefore, 100.0), 10)
 			buf = append(buf, `"/></a:spcBef>`...)
 		}
-		if p.spaceAfterPct > 0 && math.Abs(p.SpaceAfter-p.spaceAfterSnap) < 1e-4 {
+		if pptxIsFinite(p.SpaceAfterPct) && p.SpaceAfterPct > 0 && (p.SpaceAfter == 0 || math.Abs(p.SpaceAfter-p.spaceAfterSnap) < 1e-4) {
 			buf = append(buf, `<a:spcAft><a:spcPct val="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(p.spaceAfterPct*100000.0)), 10)
+			buf = strconv.AppendInt(buf, pptxSafeScaledInt64(p.SpaceAfterPct, 100000.0), 10)
 			buf = append(buf, `"/></a:spcAft>`...)
-		} else if p.SpaceAfter > 0 {
+		} else if pptxIsFinite(p.SpaceAfter) && p.SpaceAfter > 0 {
 			buf = append(buf, `<a:spcAft><a:spcPts val="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(p.SpaceAfter*100.0)), 10)
+			buf = strconv.AppendInt(buf, pptxSafeScaledInt64(p.SpaceAfter, 100.0), 10)
 			buf = append(buf, `"/></a:spcAft>`...)
 		}
 		hasBullet := !p.BulletNone && (p.BulletAutoType != "" || p.Bullet != "" || len(p.BulletImage) > 0)
@@ -1988,13 +2737,13 @@ func pptxAppendParagraphsXML(buf []byte, paras []SlideParagraph, addLink func(ur
 				buf = pptxAppendColorXML(buf, *p.BulletColor)
 				buf = append(buf, `</a:buClr>`...)
 			}
-			if p.BulletSizePts > 0 {
+			if pptxIsFinite(p.BulletSizePts) && p.BulletSizePts > 0 {
 				buf = append(buf, `<a:buSzPts val="`...)
-				buf = strconv.AppendInt(buf, int64(math.Round(p.BulletSizePts*100.0)), 10)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(p.BulletSizePts, 100.0), 10)
 				buf = append(buf, `"/>`...)
-			} else if p.BulletSizePct > 0 {
+			} else if pptxIsFinite(p.BulletSizePct) && p.BulletSizePct > 0 {
 				buf = append(buf, `<a:buSzPct val="`...)
-				buf = strconv.AppendInt(buf, int64(math.Round(p.BulletSizePct*100000.0)), 10)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(p.BulletSizePct, 100000.0), 10)
 				buf = append(buf, `"/>`...)
 			}
 			if p.BulletFont != "" {
@@ -2050,7 +2799,7 @@ func pptxAppendParagraphsXML(buf []byte, paras []SlideParagraph, addLink func(ur
 					al = "l"
 				}
 				buf = append(buf, `<a:tab pos="`...)
-				buf = strconv.AppendInt(buf, ptToEMU(ts.Pos), 10)
+				buf = strconv.AppendInt(buf, pptxSafePtToEMU(ts.Pos), 10)
 				buf = append(buf, `" algn="`...)
 				buf = appendXMLEscaped(buf, al)
 				buf = append(buf, `"/>`...)
@@ -2130,11 +2879,11 @@ func pptxAppendParagraphsXML(buf []byte, paras []SlideParagraph, addLink func(ur
 				buf = append(buf, `</a:t></a:r>`...)
 			}
 		}
-		if p.EndParaFontSize > 0 || p.EndParaFontFamily != "" {
+		if (pptxIsFinite(p.EndParaFontSize) && p.EndParaFontSize > 0) || p.EndParaFontFamily != "" {
 			buf = append(buf, `<a:endParaRPr`...)
-			if p.EndParaFontSize > 0 {
+			if pptxIsFinite(p.EndParaFontSize) && p.EndParaFontSize > 0 {
 				buf = append(buf, ` sz="`...)
-				buf = strconv.AppendInt(buf, int64(math.Round(p.EndParaFontSize*100.0)), 10)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(p.EndParaFontSize, 100.0), 10)
 				buf = append(buf, '"')
 			}
 			if p.EndParaFontFamily != "" {
@@ -2218,30 +2967,36 @@ func newPPTXWriteContext(sink pptxOPCSink) *pptxWriteContext {
 		ow = ad.ow
 	}
 	return &pptxWriteContext{
-		sink:             sink,
-		ow:               ow,
-		mediaMap:         make(map[[32]byte]string),
-		avMap:            make(map[[32]byte]string),
-		fontMap:          make(map[[32]byte]string),
-		rawPartMap:       make(map[[32]byte]string),
-		rawSubRelWritten: make(map[string]bool),
-		legacyAuthorIdx:  make(map[string]int),
-		modernAuthorIDs:  make(map[string]string),
+		sink:                sink,
+		ow:                  ow,
+		reusedMediaParts:    make(map[string]bool),
+		mediaMap:            make(map[[32]byte]string),
+		avMap:               make(map[[32]byte]string),
+		fontMap:             make(map[[32]byte]string),
+		rawPartMap:          make(map[[32]byte]string),
+		rawSubRelWritten:    make(map[string]bool),
+		legacyAuthorIdx:     make(map[string]int),
+		modernAuthorIDs:     make(map[string]string),
+		modernAuthorUsedIDs: make(map[string]bool),
 	}
 }
 
-// newPPTXShapeIDAllocator 预扫描单页元素树初始化稳定保真的ShapeID分配器（优先沿用原非零无冲突ID）
+// newPPTXShapeIDAllocator 预扫描单页元素树初始化稳定保真的ShapeID分配器（安全处理MaxUint32边界并防冲突）
 // 入参: elems 元素指针切片, extra 附加值元素切片
 // 返回: *pptxShapeIDAllocator 初始化后的ShapeID分配器
 func newPPTXShapeIDAllocator(elems []*SlideElement, extra []SlideElement) *pptxShapeIDAllocator {
 	alloc := &pptxShapeIDAllocator{
-		used: map[uint32]bool{1: true},
-		next: 2,
+		used:         map[uint32]bool{1: true},
+		reserved:     map[uint32]bool{1: true},
+		usedOLEspids: make(map[string]bool),
+		next:         2,
+		nextOLEspid:  1026,
 	}
 	var scan func(el SlideElement)
 	scan = func(el SlideElement) {
 		if el.ShapeID >= 2 {
-			if el.ShapeID >= alloc.next {
+			alloc.reserved[el.ShapeID] = true
+			if el.ShapeID < math.MaxUint32 && el.ShapeID+1 > alloc.next {
 				alloc.next = el.ShapeID + 1
 			}
 		}
@@ -2260,7 +3015,7 @@ func newPPTXShapeIDAllocator(elems []*SlideElement, extra []SlideElement) *pptxS
 	return alloc
 }
 
-// pptxAllocShapeID 优先沿用元素原非零无冲突ShapeID并在新增或冲突时分配新ID
+// pptxAllocShapeID 优先沿用元素原非零无冲突ShapeID并在新增或冲突时安全防回绕分配新ID
 // 入参: alloc 形状ID分配器, prefer 原有ShapeID
 // 返回: uint32 最终分配的形状编号
 func pptxAllocShapeID(alloc *pptxShapeIDAllocator, prefer uint32) uint32 {
@@ -2272,18 +3027,46 @@ func pptxAllocShapeID(alloc *pptxShapeIDAllocator, prefer uint32) uint32 {
 	}
 	if prefer >= 2 && !alloc.used[prefer] {
 		alloc.used[prefer] = true
-		if prefer >= alloc.next && prefer < math.MaxUint32 {
+		if prefer < math.MaxUint32 && prefer+1 > alloc.next {
 			alloc.next = prefer + 1
 		}
 		return prefer
 	}
-	for alloc.used[alloc.next] || alloc.next < 2 {
-		alloc.next++
+	cand := alloc.next
+	if cand < 2 {
+		cand = 2
 	}
-	id := alloc.next
-	alloc.used[id] = true
-	alloc.next++
-	return id
+	for i := 0; i < 1<<20; i++ {
+		if cand >= 2 && !alloc.used[cand] && !alloc.reserved[cand] {
+			alloc.used[cand] = true
+			if cand < math.MaxUint32 {
+				alloc.next = cand + 1
+			} else {
+				alloc.next = 2
+			}
+			return cand
+		}
+		if cand == math.MaxUint32 {
+			cand = 2
+		} else {
+			cand++
+		}
+	}
+	for cand = 2; ; cand++ {
+		if !alloc.used[cand] {
+			alloc.used[cand] = true
+			if cand < math.MaxUint32 {
+				alloc.next = cand + 1
+			} else {
+				alloc.next = 2
+			}
+			return cand
+		}
+		if cand == math.MaxUint32 {
+			break
+		}
+	}
+	return 2
 }
 
 // pptxWriteSmartArtToSink 将自包含SmartArtParts写入内存或流式OPC容器并统一复用ctx.pptxAllocMedia媒体去重池
@@ -2293,6 +3076,7 @@ func pptxWriteSmartArtToSink(ctx *pptxWriteContext, parts *SmartArtParts, drRID 
 	if ctx == nil || ctx.sink == nil || parts == nil {
 		return "", "", "", "", ""
 	}
+	baseDir := ctx.baseDir()
 	ctx.diagramSeq++
 	numStr := strconv.Itoa(ctx.diagramSeq)
 	dataXML := parts.DataXML
@@ -2300,35 +3084,35 @@ func pptxWriteSmartArtToSink(ctx *pptxWriteContext, parts *SmartArtParts, drRID 
 		dataXML = pptxRewriteDataModelDrawingRelID(dataXML, drRID)
 	}
 	if len(dataXML) > 0 {
-		dataTarget = "ppt/diagrams/data" + numStr + ".xml"
+		dataTarget = baseDir + "diagrams/data" + numStr + ".xml"
 		if err := ctx.sink.addPart(dataTarget, smartArtCTData, bytes.Clone(dataXML)); err != nil {
 			ctx.err = err
 			return "", "", "", "", ""
 		}
 	}
 	if len(parts.LayoutXML) > 0 {
-		layoutTarget = "ppt/diagrams/layout" + numStr + ".xml"
+		layoutTarget = baseDir + "diagrams/layout" + numStr + ".xml"
 		if err := ctx.sink.addPart(layoutTarget, smartArtCTLayout, bytes.Clone(parts.LayoutXML)); err != nil {
 			ctx.err = err
 			return "", "", "", "", ""
 		}
 	}
 	if len(parts.QuickStyleXML) > 0 {
-		styleTarget = "ppt/diagrams/quickStyle" + numStr + ".xml"
+		styleTarget = baseDir + "diagrams/quickStyle" + numStr + ".xml"
 		if err := ctx.sink.addPart(styleTarget, smartArtCTQuickStyle, bytes.Clone(parts.QuickStyleXML)); err != nil {
 			ctx.err = err
 			return "", "", "", "", ""
 		}
 	}
 	if len(parts.ColorXML) > 0 {
-		colorTarget = "ppt/diagrams/colors" + numStr + ".xml"
+		colorTarget = baseDir + "diagrams/colors" + numStr + ".xml"
 		if err := ctx.sink.addPart(colorTarget, smartArtCTColors, bytes.Clone(parts.ColorXML)); err != nil {
 			ctx.err = err
 			return "", "", "", "", ""
 		}
 	}
 	if len(parts.DrawingXML) > 0 {
-		drawingTarget = "ppt/diagrams/drawing" + numStr + ".xml"
+		drawingTarget = baseDir + "diagrams/drawing" + numStr + ".xml"
 		if err := ctx.sink.addPart(drawingTarget, smartArtCTDrawing, bytes.Clone(parts.DrawingXML)); err != nil {
 			ctx.err = err
 			return "", "", "", "", ""
@@ -2340,15 +3124,15 @@ func pptxWriteSmartArtToSink(ctx *pptxWriteContext, parts *SmartArtParts, drRID 
 			imgKeys = append(imgKeys, k)
 		}
 		sort.Strings(imgKeys)
-		keyToTarget := make(map[string]string, len(imgKeys))
+		keyToPart := make(map[string]string, len(imgKeys))
 		for _, k := range imgKeys {
 			imgData := parts.Images[k]
 			if len(imgData) == 0 {
 				continue
 			}
 			ext, _ := smartArtMediaContentType(k, imgData)
-			if relTgt, ok := ctx.pptxAllocMedia(imgData, ext); ok {
-				keyToTarget[k] = relTgt
+			if mp, ok := ctx.pptxAllocMediaPart(imgData, ext); ok {
+				keyToPart[k] = mp
 			}
 		}
 		relIDs := make([]string, 0, len(parts.ImageRels))
@@ -2357,25 +3141,29 @@ func pptxWriteSmartArtToSink(ctx *pptxWriteContext, parts *SmartArtParts, drRID 
 		}
 		sort.Strings(relIDs)
 		for _, rid := range relIDs {
-			relTarget := keyToTarget[parts.ImageRels[rid]]
-			if relTarget == "" {
+			mediaPart := keyToPart[parts.ImageRels[rid]]
+			if mediaPart == "" {
 				continue
 			}
 			needle := []byte(`"` + rid + `"`)
 			bound := false
 			if drawingTarget != "" && bytes.Contains(parts.DrawingXML, needle) {
+				relTarget := pptxResolveRelativeTarget(drawingTarget, "/"+mediaPart, "", drawingTarget)
 				ctx.sink.addPartRel(drawingTarget, rid, relTypeImage, relTarget, "")
 				bound = true
 			}
 			if dataTarget != "" && bytes.Contains(dataXML, needle) {
+				relTarget := pptxResolveRelativeTarget(dataTarget, "/"+mediaPart, "", dataTarget)
 				ctx.sink.addPartRel(dataTarget, rid, relTypeImage, relTarget, "")
 				bound = true
 			}
 			if !bound {
 				if drawingTarget != "" {
+					relTarget := pptxResolveRelativeTarget(drawingTarget, "/"+mediaPart, "", drawingTarget)
 					ctx.sink.addPartRel(drawingTarget, rid, relTypeImage, relTarget, "")
 				}
 				if dataTarget != "" {
+					relTarget := pptxResolveRelativeTarget(dataTarget, "/"+mediaPart, "", dataTarget)
 					ctx.sink.addPartRel(dataTarget, rid, relTypeImage, relTarget, "")
 				}
 			}
@@ -2414,10 +3202,13 @@ func pptxAppendSmartArtXML(buf []byte, el SlideElement, shapeID uint32, name str
 		return buf
 	}
 	partsCopy := pptxCloneSmartArtPartsPtr(el.SmartArt)
+	baseDir := ctx.baseDir()
+	slideRef := baseDir + "slides/slide1.xml"
 	drRID := ""
 	if len(partsCopy.DrawingXML) > 0 {
 		nextSeq := ctx.diagramSeq + 1
-		drRelTarget := fmt.Sprintf("../diagrams/drawing%d.xml", nextSeq)
+		drPart := fmt.Sprintf("%sdiagrams/drawing%d.xml", baseDir, nextSeq)
+		drRelTarget := pptxResolveRelativeTarget(slideRef, "/"+drPart, "", slideRef)
 		drRID = addSlideRel(relTypeDiagramDrawing, drRelTarget)
 	}
 	dataTgt, layoutTgt, styleTgt, colorTgt, _ := pptxWriteSmartArtToSink(ctx, partsCopy, drRID)
@@ -2426,16 +3217,16 @@ func pptxAppendSmartArtXML(buf []byte, el SlideElement, shapeID uint32, name str
 	}
 	dmRID, loRID, qsRID, csRID := "", "", "", ""
 	if dataTgt != "" {
-		dmRID = addSlideRel(relTypeDiagramData, "../"+strings.TrimPrefix(cleanOPCPartPath(dataTgt), "ppt/"))
+		dmRID = addSlideRel(relTypeDiagramData, pptxResolveRelativeTarget(slideRef, "/"+cleanOPCPartPath(dataTgt), "", slideRef))
 	}
 	if layoutTgt != "" {
-		loRID = addSlideRel(relTypeDiagramLayout, "../"+strings.TrimPrefix(cleanOPCPartPath(layoutTgt), "ppt/"))
+		loRID = addSlideRel(relTypeDiagramLayout, pptxResolveRelativeTarget(slideRef, "/"+cleanOPCPartPath(layoutTgt), "", slideRef))
 	}
 	if styleTgt != "" {
-		qsRID = addSlideRel(relTypeDiagramQuickStyle, "../"+strings.TrimPrefix(cleanOPCPartPath(styleTgt), "ppt/"))
+		qsRID = addSlideRel(relTypeDiagramQuickStyle, pptxResolveRelativeTarget(slideRef, "/"+cleanOPCPartPath(styleTgt), "", slideRef))
 	}
 	if colorTgt != "" {
-		csRID = addSlideRel(relTypeDiagramColors, "../"+strings.TrimPrefix(cleanOPCPartPath(colorTgt), "ppt/"))
+		csRID = addSlideRel(relTypeDiagramColors, pptxResolveRelativeTarget(slideRef, "/"+cleanOPCPartPath(colorTgt), "", slideRef))
 	}
 	buf = append(buf, `<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="`...)
 	buf = strconv.AppendUint(buf, uint64(shapeID), 10)
@@ -2519,7 +3310,25 @@ func pptxSeedWriteContextFromPkg(ctx *pptxWriteContext, srcPkg *opcPackage) {
 		}
 		return v
 	}
-	extractTrailingNum := func(base string) int {
+	extractSuffixUint := func(base, prefix string) uint64 {
+		if !strings.HasPrefix(base, prefix) {
+			return 0
+		}
+		rest := base[len(prefix):]
+		end := 0
+		for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+			end++
+		}
+		if end == 0 {
+			return 0
+		}
+		v, err := strconv.ParseUint(rest[:end], 10, 64)
+		if err != nil {
+			return 0
+		}
+		return v
+	}
+	extractTrailingUint := func(base string) uint64 {
 		end := len(base)
 		start := end
 		for start > 0 && base[start-1] >= '0' && base[start-1] <= '9' {
@@ -2528,71 +3337,98 @@ func pptxSeedWriteContextFromPkg(ctx *pptxWriteContext, srcPkg *opcPackage) {
 		if start == end {
 			return 0
 		}
-		v, err := strconv.Atoi(base[start:end])
+		v, err := strconv.ParseUint(base[start:end], 10, 64)
 		if err != nil {
 			return 0
 		}
 		return v
 	}
+	baseDirLow := strings.ToLower(ctx.baseDir())
+	relSub := func(low string) string {
+		if baseDirLow != "" && strings.HasPrefix(low, baseDirLow) {
+			return low[len(baseDirLow):]
+		}
+		if strings.HasPrefix(low, "ppt/") {
+			return low[4:]
+		}
+		return low
+	}
 	for _, p := range srcPkg.listParts() {
 		low := strings.ToLower(cleanOPCPartPath(p))
+		sub := relSub(low)
 		base := strings.TrimSuffix(path.Base(low), path.Ext(low))
 		if strings.HasPrefix(base, "rawpart") {
-			if n := extractSuffixNum(base, "rawpart"); n > ctx.rawPartSeq {
+			if n := extractSuffixUint(base, "rawpart"); n > ctx.rawPartSeq && n < math.MaxUint64-1024 {
 				ctx.rawPartSeq = n
 			}
 		}
-		if strings.HasPrefix(low, "ppt/embeddings/") || strings.HasPrefix(low, "ppt/activex/") || strings.HasPrefix(low, "ppt/controlprops/") || strings.HasPrefix(low, "ppt/model3d/") {
-			if n := extractTrailingNum(base); n > ctx.rawPartSeq {
+		if strings.HasPrefix(sub, "embeddings/") || strings.HasPrefix(sub, "activex/") || strings.HasPrefix(sub, "controlprops/") || strings.HasPrefix(sub, "model3d/") {
+			if n := extractTrailingUint(base); n > ctx.rawPartSeq && n < math.MaxUint64-1024 {
 				ctx.rawPartSeq = n
 			}
 		}
 		switch {
-		case strings.HasPrefix(low, "ppt/media/image"):
+		case strings.HasPrefix(sub, "media/image"):
 			if n := extractSuffixNum(base, "image"); n > ctx.mediaSeq {
 				ctx.mediaSeq = n
 			}
-		case strings.HasPrefix(low, "ppt/media/media"):
+		case strings.HasPrefix(sub, "media/media"):
 			if n := extractSuffixNum(base, "media"); n > ctx.avSeq {
 				ctx.avSeq = n
 			}
-		case strings.HasPrefix(low, "ppt/charts/chartex"):
+		case strings.HasPrefix(sub, "charts/chartex"):
 			if n := extractSuffixNum(base, "chartex"); n > ctx.chartSeq {
 				ctx.chartSeq = n
 			}
-		case strings.HasPrefix(low, "ppt/charts/chart"):
+		case strings.HasPrefix(sub, "charts/chart"):
 			if n := extractSuffixNum(base, "chart"); n > ctx.chartSeq {
 				ctx.chartSeq = n
 			}
-		case strings.HasPrefix(low, "ppt/charts/style"):
+		case strings.HasPrefix(sub, "charts/style"):
 			if n := extractSuffixNum(base, "style"); n > ctx.chartStyleSeq {
 				ctx.chartStyleSeq = n
 			}
-		case strings.HasPrefix(low, "ppt/charts/colors"):
+		case strings.HasPrefix(sub, "charts/colors"):
 			if n := extractSuffixNum(base, "colors"); n > ctx.chartStyleSeq {
 				ctx.chartStyleSeq = n
 			}
-		case strings.HasPrefix(low, "ppt/embeddings/microsoft_excel_worksheet"):
+		case strings.HasPrefix(sub, "embeddings/microsoft_excel_worksheet"):
 			if n := extractSuffixNum(base, "microsoft_excel_worksheet"); n > ctx.embedSeq {
 				ctx.embedSeq = n
 			}
-		case strings.HasPrefix(low, "ppt/diagrams/data"):
+		case strings.HasPrefix(sub, "diagrams/data"):
 			if n := extractSuffixNum(base, "data"); n > ctx.diagramSeq {
 				ctx.diagramSeq = n
 			}
-		case strings.HasPrefix(low, "ppt/theme/themeoverride"):
+		case strings.HasPrefix(sub, "diagrams/layout"):
+			if n := extractSuffixNum(base, "layout"); n > ctx.diagramSeq {
+				ctx.diagramSeq = n
+			}
+		case strings.HasPrefix(sub, "diagrams/drawing"):
+			if n := extractSuffixNum(base, "drawing"); n > ctx.diagramSeq {
+				ctx.diagramSeq = n
+			}
+		case strings.HasPrefix(sub, "diagrams/quickstyle"):
+			if n := extractSuffixNum(base, "quickstyle"); n > ctx.diagramSeq {
+				ctx.diagramSeq = n
+			}
+		case strings.HasPrefix(sub, "diagrams/colors"):
+			if n := extractSuffixNum(base, "colors"); n > ctx.diagramSeq {
+				ctx.diagramSeq = n
+			}
+		case strings.HasPrefix(sub, "theme/themeoverride"):
 			if n := extractSuffixNum(base, "themeoverride"); n > ctx.themeOvrSeq {
 				ctx.themeOvrSeq = n
 			}
-		case strings.HasPrefix(low, "ppt/fonts/font"):
+		case strings.HasPrefix(sub, "fonts/font"):
 			if n := extractSuffixNum(base, "font"); n > ctx.fontSeq {
 				ctx.fontSeq = n
 			}
-		case strings.HasPrefix(low, "ppt/comments/comment"):
+		case strings.HasPrefix(sub, "comments/comment"):
 			if n := extractSuffixNum(base, "comment"); n > ctx.legacyCmtSeq {
 				ctx.legacyCmtSeq = n
 			}
-		case strings.HasPrefix(low, "ppt/comments/moderncomment"):
+		case strings.HasPrefix(sub, "comments/moderncomment"):
 			if n := extractSuffixNum(base, "moderncomment"); n > ctx.modernCmtSeq {
 				ctx.modernCmtSeq = n
 			}
@@ -2769,16 +3605,63 @@ func pptxAppendChartXML(buf []byte, el SlideElement, shapeID uint32, name string
 	return append(buf, `"/></a:graphicData></a:graphic></p:graphicFrame>`...)
 }
 
-// pptxRewriteRawGraphicXML 重写保留的SmartArt或OLE原始<p:graphicFrame>中的形状ID与重映射rId引用
+// pptxRewriteRawGraphicXML 重写保留的SmartArt或OLE原始<p:graphicFrame>中的形状ID与重映射rId引用（支持任意关系前缀与单双引号）
 // 入参: raw 原始图形框架XML字节, shapeID 新分配的形状编号（为0时保留原始有效ID）, ridMap 旧关系ID到新关系ID的映射表
 // 返回: []byte 重写后的XML字节切片
 func pptxRewriteRawGraphicXML(raw []byte, shapeID uint32, ridMap map[string]string) []byte {
+	return pptxRewriteRawGraphicXMLWithAlloc(raw, shapeID, nil, ridMap)
+}
+
+// pptxRewriteRawGraphicXMLWithAlloc 重写保留的SmartArt或OLE原始XML中的外层与内嵌形状ID、去重OLE spid及任意前缀单双引号关系ID
+// 入参: raw 原始XML字节, shapeID 新分配的外层形状编号（为0时保留原始有效ID）, idAlloc 可选形状ID与OLE spid去重分配器, ridMap 旧关系ID到新关系ID的映射表
+// 返回: []byte 重写后的XML字节切片
+func pptxRewriteRawGraphicXMLWithAlloc(raw []byte, shapeID uint32, idAlloc *pptxShapeIDAllocator, ridMap map[string]string) []byte {
 	if len(raw) == 0 {
 		return nil
 	}
 	out := make([]byte, 0, len(raw)+32)
 	pos := 0
 	replacedShapeID := false
+	var nsStack []map[string]string
+	lookupNS := func(pfx string) (string, bool) {
+		for i := len(nsStack) - 1; i >= 0; i-- {
+			if uri, ok := nsStack[i][pfx]; ok {
+				return uri, true
+			}
+		}
+		return "", false
+	}
+	isRelLocal := func(local string) bool {
+		switch local {
+		case "id", "embed", "link", "dm", "lo", "qs", "cs", "pict", "blip", "href":
+			return true
+		default:
+			return false
+		}
+	}
+	allocUniqueOLEspid := func(cur string) string {
+		if idAlloc == nil {
+			return cur
+		}
+		if idAlloc.usedOLEspids == nil {
+			idAlloc.usedOLEspids = make(map[string]bool)
+		}
+		if cur != "" && !idAlloc.usedOLEspids[cur] {
+			idAlloc.usedOLEspids[cur] = true
+			return cur
+		}
+		if idAlloc.nextOLEspid < 1026 {
+			idAlloc.nextOLEspid = 1026
+		}
+		for {
+			cand := "_x0000_s" + strconv.FormatUint(idAlloc.nextOLEspid, 10)
+			idAlloc.nextOLEspid++
+			if !idAlloc.usedOLEspids[cand] {
+				idAlloc.usedOLEspids[cand] = true
+				return cand
+			}
+		}
+	}
 	for pos < len(raw) {
 		lt := bytes.IndexByte(raw[pos:], '<')
 		if lt < 0 {
@@ -2787,67 +3670,201 @@ func pptxRewriteRawGraphicXML(raw []byte, shapeID uint32, ridMap map[string]stri
 		}
 		out = append(out, raw[pos:pos+lt]...)
 		tagStart := pos + lt
-		gt := bytes.IndexByte(raw[tagStart:], '>')
+		if tagStart+4 <= len(raw) && bytes.Equal(raw[tagStart:tagStart+4], []byte("<!--")) {
+			end := bytes.Index(raw[tagStart+4:], []byte("-->"))
+			if end < 0 {
+				out = append(out, raw[tagStart:]...)
+				break
+			}
+			out = append(out, raw[tagStart:tagStart+4+end+3]...)
+			pos = tagStart + 4 + end + 3
+			continue
+		}
+		if tagStart+9 <= len(raw) && bytes.Equal(raw[tagStart:tagStart+9], []byte("<![CDATA[")) {
+			end := bytes.Index(raw[tagStart+9:], []byte("]]>"))
+			if end < 0 {
+				out = append(out, raw[tagStart:]...)
+				break
+			}
+			out = append(out, raw[tagStart:tagStart+9+end+3]...)
+			pos = tagStart + 9 + end + 3
+			continue
+		}
+		if tagStart+2 <= len(raw) && raw[tagStart+1] == '?' {
+			end := bytes.Index(raw[tagStart+2:], []byte("?>"))
+			if end < 0 {
+				out = append(out, raw[tagStart:]...)
+				break
+			}
+			out = append(out, raw[tagStart:tagStart+2+end+2]...)
+			pos = tagStart + 2 + end + 2
+			continue
+		}
+		gt := -1
+		var inQuote byte
+		for scan := tagStart + 1; scan < len(raw); scan++ {
+			b := raw[scan]
+			if inQuote != 0 {
+				if b == inQuote {
+					inQuote = 0
+				}
+				continue
+			}
+			if b == '"' || b == '\'' {
+				inQuote = b
+			} else if b == '>' {
+				gt = scan - tagStart
+				break
+			}
+		}
 		if gt < 0 {
 			out = append(out, raw[tagStart:]...)
 			break
 		}
 		tag := raw[tagStart : tagStart+gt+1]
 		pos = tagStart + gt + 1
-		if len(tag) < 3 || tag[1] == '/' || tag[1] == '!' || tag[1] == '?' {
+		if len(tag) < 3 || tag[1] == '!' || tag[1] == '?' {
 			out = append(out, tag...)
 			continue
 		}
-		tagStr := string(tag)
-		if shapeID > 0 && !replacedShapeID && (strings.HasPrefix(tagStr, "<p:cNvPr ") || strings.HasPrefix(tagStr, "<cNvPr ")) {
-			if idx := strings.Index(tagStr, ` id="`); idx >= 0 {
-				valStart := idx + 5
-				if valEnd := strings.IndexByte(tagStr[valStart:], '"'); valEnd >= 0 {
-					tagStr = tagStr[:valStart] + strconv.FormatUint(uint64(shapeID), 10) + tagStr[valStart+valEnd:]
+		if tag[1] == '/' {
+			if len(nsStack) > 0 {
+				nsStack = nsStack[:len(nsStack)-1]
+			}
+			out = append(out, tag...)
+			continue
+		}
+		selfClose := len(tag) >= 2 && tag[len(tag)-2] == '/'
+		p := 1
+		for p < len(tag)-1 && !isXMLSpace(tag[p]) && tag[p] != '/' && tag[p] != '>' {
+			p++
+		}
+		localTag := string(xmlLocalNameBytes(tag[1:p]))
+		type attrEdit struct {
+			valStart int
+			valEnd   int
+			repl     string
+		}
+		var scope map[string]string
+		type parsedAttr struct {
+			name     string
+			valStart int
+			valEnd   int
+		}
+		var attrs []parsedAttr
+		for p < len(tag)-1 {
+			for p < len(tag)-1 && isXMLSpace(tag[p]) {
+				p++
+			}
+			if p >= len(tag)-1 || tag[p] == '/' || tag[p] == '>' {
+				break
+			}
+			anStart := p
+			for p < len(tag)-1 && !isXMLSpace(tag[p]) && tag[p] != '=' && tag[p] != '/' && tag[p] != '>' {
+				p++
+			}
+			anEnd := p
+			for p < len(tag)-1 && isXMLSpace(tag[p]) {
+				p++
+			}
+			if p >= len(tag)-1 || tag[p] != '=' {
+				continue
+			}
+			p++
+			for p < len(tag)-1 && isXMLSpace(tag[p]) {
+				p++
+			}
+			if p >= len(tag)-1 || (tag[p] != '"' && tag[p] != '\'') {
+				continue
+			}
+			q := tag[p]
+			p++
+			valStart := p
+			qRel := bytes.IndexByte(tag[p:], q)
+			if qRel < 0 {
+				break
+			}
+			valEnd := valStart + qRel
+			p = valEnd + 1
+			name := string(tag[anStart:anEnd])
+			if strings.HasPrefix(name, "xmlns:") {
+				pfx := name[6:]
+				if pfx != "" {
+					if scope == nil {
+						scope = make(map[string]string)
+					}
+					scope[pfx] = decodeXMLText(tag[valStart:valEnd])
+				}
+			}
+			attrs = append(attrs, parsedAttr{name: name, valStart: valStart, valEnd: valEnd})
+		}
+		nsStack = append(nsStack, scope)
+		var edits []attrEdit
+		for _, a := range attrs {
+			if localTag == "cNvPr" && a.name == "id" {
+				if shapeID > 0 && !replacedShapeID {
+					edits = append(edits, attrEdit{valStart: a.valStart, valEnd: a.valEnd, repl: strconv.FormatUint(uint64(shapeID), 10)})
 					replacedShapeID = true
+					continue
+				}
+				if idAlloc != nil {
+					curVal := strings.TrimSpace(string(tag[a.valStart:a.valEnd]))
+					parsedID, perr := strconv.ParseUint(curVal, 10, 32)
+					if perr != nil || parsedID < 2 || idAlloc.used[uint32(parsedID)] {
+						newInnerID := pptxAllocShapeID(idAlloc, 0)
+						edits = append(edits, attrEdit{valStart: a.valStart, valEnd: a.valEnd, repl: strconv.FormatUint(uint64(newInnerID), 10)})
+					} else {
+						idAlloc.used[uint32(parsedID)] = true
+					}
+				}
+				continue
+			}
+			if localTag == "oleObj" && a.name == "spid" && idAlloc != nil {
+				curSpid := decodeXMLText(tag[a.valStart:a.valEnd])
+				newSpid := allocUniqueOLEspid(curSpid)
+				if newSpid != curSpid {
+					edits = append(edits, attrEdit{valStart: a.valStart, valEnd: a.valEnd, repl: newSpid})
+				}
+				continue
+			}
+			if len(ridMap) > 0 {
+				if ci := strings.IndexByte(a.name, ':'); ci > 0 {
+					pfx := a.name[:ci]
+					loc := a.name[ci+1:]
+					if pfx != "xmlns" && pfx != "xml" {
+						isRel := false
+						if uri, bound := lookupNS(pfx); bound {
+							isRel = uri == pptxNSR || uri == pptxNSRStrict
+						} else if pfx == "r" || isRelLocal(loc) {
+							isRel = true
+						}
+						if isRel {
+							oldRID := decodeXMLText(tag[a.valStart:a.valEnd])
+							if newRID, ok := ridMap[oldRID]; ok {
+								edits = append(edits, attrEdit{valStart: a.valStart, valEnd: a.valEnd, repl: newRID})
+							}
+						}
+					}
 				}
 			}
 		}
-		if len(ridMap) > 0 && strings.Contains(tagStr, "r:") {
-			var sb strings.Builder
-			sb.Grow(len(tagStr) + 16)
-			i := 0
-			for i < len(tagStr) {
-				ri := strings.Index(tagStr[i:], "r:")
-				if ri < 0 {
-					sb.WriteString(tagStr[i:])
-					break
-				}
-				ri += i
-				if ri > 0 && tagStr[ri-1] != ' ' && tagStr[ri-1] != '\t' && tagStr[ri-1] != '\n' && tagStr[ri-1] != '\r' {
-					sb.WriteString(tagStr[i : ri+2])
-					i = ri + 2
-					continue
-				}
-				eq := strings.Index(tagStr[ri:], `="`)
-				if eq < 0 || eq > 24 {
-					sb.WriteString(tagStr[i : ri+2])
-					i = ri + 2
-					continue
-				}
-				valStart := ri + eq + 2
-				valEndRel := strings.IndexByte(tagStr[valStart:], '"')
-				if valEndRel < 0 {
-					sb.WriteString(tagStr[i:])
-					break
-				}
-				oldRID := tagStr[valStart : valStart+valEndRel]
-				sb.WriteString(tagStr[i:valStart])
-				if newRID, ok := ridMap[oldRID]; ok {
-					sb.WriteString(newRID)
-				} else {
-					sb.WriteString(oldRID)
-				}
-				i = valStart + valEndRel
-			}
-			tagStr = sb.String()
+		if selfClose && len(nsStack) > 0 {
+			nsStack = nsStack[:len(nsStack)-1]
 		}
-		out = append(out, tagStr...)
+		if len(edits) == 0 {
+			out = append(out, tag...)
+			continue
+		}
+		cur := 0
+		for _, ed := range edits {
+			if ed.valStart < cur {
+				continue
+			}
+			out = append(out, tag[cur:ed.valStart]...)
+			out = appendXMLEscaped(out, ed.repl)
+			cur = ed.valEnd
+		}
+		out = append(out, tag[cur:]...)
 	}
 	return out
 }
@@ -2894,13 +3911,14 @@ func pptxResolveRelativeTarget(srcPart, target, targetMode, dstPart string) stri
 // 入参: buf 目标XML字节缓冲, el 媒体元素模型, shapeID 形状唯一编号, name 形状名称, addLink 注册超链接并返回关系ID的回调, addSound 注册动作音效回调, addMedia 注册封面图片并返回关系ID的回调, addAVMedia 注册音视频部件并返回链接与嵌入关系ID的回调, timings 收集媒体时间轴播放配置的切片指针
 // 返回: []byte 追加后的XML字节切片
 func pptxAppendMediaXML(buf []byte, el SlideElement, shapeID uint32, name string, addLink func(string) string, addSound func([]byte, string) (string, bool), addMedia func([]byte, string) (string, bool), addAVMedia func(*SlideMedia) (string, string, bool), timings *[]pptxWriteMediaTiming) []byte {
-	if el.Media == nil || len(el.Media.Data) == 0 || addAVMedia == nil {
+	if el.Media == nil || (len(el.Media.Data) == 0 && strings.TrimSpace(el.Media.ExternalURI) == "") || addAVMedia == nil {
 		return buf
 	}
 	linkRID, embedRID, ok := addAVMedia(el.Media)
 	if !ok {
 		return buf
 	}
+	isExternal := len(el.Media.Data) == 0 && strings.TrimSpace(el.Media.ExternalURI) != ""
 	posterData := el.Media.PosterData
 	posterFmt := el.Media.PosterFormat
 	if len(posterData) == 0 {
@@ -2943,7 +3961,11 @@ func pptxAppendMediaXML(buf []byte, el SlideElement, shapeID uint32, name string
 	buf = append(buf, pptxMediaExtURI...)
 	buf = append(buf, `"><p14:media xmlns:p14="`...)
 	buf = append(buf, pptxNSP14...)
-	buf = append(buf, `" r:embed="`...)
+	if isExternal {
+		buf = append(buf, `" r:link="`...)
+	} else {
+		buf = append(buf, `" r:embed="`...)
+	}
 	buf = appendXMLEscaped(buf, embedRID)
 	hasTrim := el.Media.TrimStartMs > 0 || el.Media.TrimEndMs > 0
 	hasFade := el.Media.FadeInMs > 0 || el.Media.FadeOutMs > 0
@@ -3029,6 +4051,86 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, id
 	if name == "" {
 		name = fmt.Sprintf("Element %d", shapeID)
 	}
+	if len(el.RawGraphicXML) > 0 && pptxIsModernACGraphic(el.RawGraphicXML) && el.Kind != "smartart" {
+		rawXML := el.RawGraphicXML
+		rels := el.rawRels
+		if pptxIsZoomGraphicXML(rawXML) && ctx != nil && ctx.resolveSlideJump != nil && len(rels) > 0 {
+			deadZoomRIDs := make(map[string]bool)
+			keptZoomRels := make([]opcRel, 0, len(rels))
+			hadSlideRel := false
+			keptSlideRel := false
+			srcP := el.srcPartPath
+			if srcP == "" {
+				srcP = ctx.baseDir() + "slides/slide1.xml"
+			}
+			for _, r := range rels {
+				if !strings.EqualFold(r.TargetMode, "External") && pptxRelMatches(r.Type, pptxRelTypeSlide, "/slide") {
+					hadSlideRel = true
+					absTgt := cleanOPCPartPath(pptxResolveOPCTarget(srcP, r.Target))
+					if absTgt == "" {
+						absTgt = cleanOPCPartPath(r.Target)
+					}
+					if mapped, ok := ctx.resolveSlideJump(absTgt); !ok || mapped == "" {
+						deadZoomRIDs[r.ID] = true
+						continue
+					}
+					keptSlideRel = true
+				}
+				keptZoomRels = append(keptZoomRels, r)
+			}
+			if hadSlideRel && len(deadZoomRIDs) > 0 {
+				if !keptSlideRel {
+					return buf
+				}
+				rawXML, _ = pptxStripDeadZoomNodesXML(rawXML, deadZoomRIDs)
+				if len(bytes.TrimSpace(rawXML)) == 0 {
+					return buf
+				}
+				rels = keptZoomRels
+			}
+		}
+		ridMap := make(map[string]string, len(rels))
+		if addRawRel != nil {
+			for _, r := range rels {
+				if r.ID != "" {
+					newRID := addRawRel(el.srcPartPath, r, el.rawParts)
+					if newRID == "" {
+						if ctx != nil && ctx.err == nil {
+							ctx.err = fmt.Errorf("%w: failed to resolve raw relationship %q (%s)", ErrInvalidReference, r.Target, r.ID)
+						}
+						return buf
+					}
+					ridMap[r.ID] = newRID
+				}
+			}
+		}
+		return append(buf, pptxRewriteRawGraphicXMLWithAlloc(rawXML, shapeID, idAlloc, ridMap)...)
+	}
+	appendElemExt := func(dst []byte) []byte {
+		if len(el.extLstXML) == 0 {
+			return dst
+		}
+		rawExt := el.extLstXML
+		if addRawRel != nil && len(el.rawRels) > 0 {
+			ridMap := make(map[string]string, len(el.rawRels))
+			for _, r := range el.rawRels {
+				if r.ID != "" {
+					newRID := addRawRel(el.srcPartPath, r, el.rawParts)
+					if newRID == "" {
+						if ctx != nil && ctx.err == nil {
+							ctx.err = fmt.Errorf("%w: failed to resolve element ext relationship %q (%s)", ErrInvalidReference, r.Target, r.ID)
+						}
+						return dst
+					}
+					ridMap[r.ID] = newRID
+				}
+			}
+			rawExt = pptxRewriteRawGraphicXML(rawExt, 0, ridMap)
+		}
+		dst = append(dst, `<p:extLst>`...)
+		dst = append(dst, rawExt...)
+		return append(dst, `</p:extLst>`...)
+	}
 	switch el.Kind {
 	case "group":
 		buf = append(buf, `<p:grpSp><p:nvGrpSpPr><p:cNvPr id="`...)
@@ -3056,11 +4158,12 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, id
 			buf = pptxAppendPaintXMLWithMedia(buf, el.Fill, gfxgo.RectXYWH(0, 0, grpBounds.Width(), grpBounds.Height()), addMedia)
 		}
 		buf = pptxAppendEffectsXML(buf, el.Effects)
-		buf = appendDML3DXML(buf, el.Scene3D, el.Shape3D)
+		buf = appendDML3DXML(buf, el.Scene3D, nil)
 		buf = append(buf, `</p:grpSpPr>`...)
 		for _, ch := range el.Children {
 			buf = pptxAppendElementXML(buf, ch, ctx, idAlloc, addLink, addSound, addMedia, addChart, addAVMedia, addRawRel, addSlideRel, timings)
 		}
+		buf = appendElemExt(buf)
 		return append(buf, `</p:grpSp>`...)
 	case "chart":
 		return pptxAppendChartXML(buf, el, shapeID, name, addLink, addSound, addChart)
@@ -3075,11 +4178,18 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, id
 			if addRawRel != nil {
 				for _, r := range el.rawRels {
 					if r.ID != "" {
-						ridMap[r.ID] = addRawRel(el.srcPartPath, r, el.rawParts)
+						newRID := addRawRel(el.srcPartPath, r, el.rawParts)
+						if newRID == "" {
+							if ctx != nil && ctx.err == nil {
+								ctx.err = fmt.Errorf("%w: failed to resolve smartart relationship %q (%s)", ErrInvalidReference, r.Target, r.ID)
+							}
+							return buf
+						}
+						ridMap[r.ID] = newRID
 					}
 				}
 			}
-			return append(buf, pptxRewriteRawGraphicXML(el.RawGraphicXML, shapeID, ridMap)...)
+			return append(buf, pptxRewriteRawGraphicXMLWithAlloc(el.RawGraphicXML, shapeID, idAlloc, ridMap)...)
 		}
 		return buf
 	case "ole", "graphicFrame":
@@ -3088,11 +4198,18 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, id
 			if addRawRel != nil {
 				for _, r := range el.rawRels {
 					if r.ID != "" {
-						ridMap[r.ID] = addRawRel(el.srcPartPath, r, el.rawParts)
+						newRID := addRawRel(el.srcPartPath, r, el.rawParts)
+						if newRID == "" {
+							if ctx != nil && ctx.err == nil {
+								ctx.err = fmt.Errorf("%w: failed to resolve graphicFrame relationship %q (%s)", ErrInvalidReference, r.Target, r.ID)
+							}
+							return buf
+						}
+						ridMap[r.ID] = newRID
 					}
 				}
 			}
-			return append(buf, pptxRewriteRawGraphicXML(el.RawGraphicXML, shapeID, ridMap)...)
+			return append(buf, pptxRewriteRawGraphicXMLWithAlloc(el.RawGraphicXML, shapeID, idAlloc, ridMap)...)
 		}
 		if len(el.ImageData) > 0 {
 			elCopy := el
@@ -3110,7 +4227,7 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, id
 			if len(el.ImageData) > 0 && detExt != "svg" {
 				rasterData = el.ImageData
 				rasterFmt = el.ImageFormat
-			} else if pngBytes, ok := rasterizeSVGToFallbackPNG(svgData, el.Bounds.Width(), el.Bounds.Height(), nil); ok {
+			} else if pngBytes, ok := rasterizeSVGToFallbackPNG(svgData, el.Bounds.Width(), el.Bounds.Height(), ctx.ensureSVGFonts()); ok {
 				rasterData = pngBytes
 				rasterFmt = "png"
 			} else {
@@ -3121,7 +4238,7 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, id
 			detExt, _ := detectMediaExtAndMIME(el.ImageData, el.ImageFormat)
 			if detExt == "svg" {
 				svgData = el.ImageData
-				if pngBytes, ok := rasterizeSVGToFallbackPNG(svgData, el.Bounds.Width(), el.Bounds.Height(), nil); ok {
+				if pngBytes, ok := rasterizeSVGToFallbackPNG(svgData, el.Bounds.Width(), el.Bounds.Height(), ctx.ensureSVGFonts()); ok {
 					rasterData = pngBytes
 					rasterFmt = "png"
 				} else {
@@ -3203,24 +4320,24 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, id
 		buf = pptxAppendSrcRectXML(buf, el.Crop)
 		if el.ImageTile {
 			buf = append(buf, `<a:tile`...)
-			if el.ImageTileOffsetX != 0 {
+			if pptxIsFinite(el.ImageTileOffsetX) && el.ImageTileOffsetX != 0 {
 				buf = append(buf, ` tx="`...)
-				buf = strconv.AppendInt(buf, ptToEMU(el.ImageTileOffsetX), 10)
+				buf = strconv.AppendInt(buf, pptxSafePtToEMU(el.ImageTileOffsetX), 10)
 				buf = append(buf, '"')
 			}
-			if el.ImageTileOffsetY != 0 {
+			if pptxIsFinite(el.ImageTileOffsetY) && el.ImageTileOffsetY != 0 {
 				buf = append(buf, ` ty="`...)
-				buf = strconv.AppendInt(buf, ptToEMU(el.ImageTileOffsetY), 10)
+				buf = strconv.AppendInt(buf, pptxSafePtToEMU(el.ImageTileOffsetY), 10)
 				buf = append(buf, '"')
 			}
-			if el.ImageTileScaleX > 0 && el.ImageTileScaleX != 1 {
+			if pptxIsFinite(el.ImageTileScaleX) && el.ImageTileScaleX > 0 && el.ImageTileScaleX != 1 {
 				buf = append(buf, ` sx="`...)
-				buf = strconv.AppendInt(buf, int64(math.Round(el.ImageTileScaleX*100000.0)), 10)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(el.ImageTileScaleX, 100000.0), 10)
 				buf = append(buf, '"')
 			}
-			if el.ImageTileScaleY > 0 && el.ImageTileScaleY != 1 {
+			if pptxIsFinite(el.ImageTileScaleY) && el.ImageTileScaleY > 0 && el.ImageTileScaleY != 1 {
 				buf = append(buf, ` sy="`...)
-				buf = strconv.AppendInt(buf, int64(math.Round(el.ImageTileScaleY*100000.0)), 10)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(el.ImageTileScaleY, 100000.0), 10)
 				buf = append(buf, '"')
 			}
 			if el.ImageTileFlip != "" {
@@ -3234,11 +4351,11 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, id
 				buf = append(buf, '"')
 			}
 			buf = append(buf, `/></p:blipFill><p:spPr>`...)
-		} else if !el.ImageFillRect.Empty() {
-			l := int64(math.Round(el.ImageFillRect.Min.X * 100000.0))
-			t := int64(math.Round(el.ImageFillRect.Min.Y * 100000.0))
-			r := int64(math.Round((1.0 - el.ImageFillRect.Max.X) * 100000.0))
-			b := int64(math.Round((1.0 - el.ImageFillRect.Max.Y) * 100000.0))
+		} else if !el.ImageFillRect.Empty() && pptxIsFinite(el.ImageFillRect.Min.X) && pptxIsFinite(el.ImageFillRect.Min.Y) && pptxIsFinite(el.ImageFillRect.Max.X) && pptxIsFinite(el.ImageFillRect.Max.Y) {
+			l := pptxSafeScaledInt64(el.ImageFillRect.Min.X, 100000.0)
+			t := pptxSafeScaledInt64(el.ImageFillRect.Min.Y, 100000.0)
+			r := pptxSafeScaledInt64(1.0-el.ImageFillRect.Max.X, 100000.0)
+			b := pptxSafeScaledInt64(1.0-el.ImageFillRect.Max.Y, 100000.0)
 			buf = append(buf, `<a:stretch><a:fillRect l="`...)
 			buf = strconv.AppendInt(buf, l, 10)
 			buf = append(buf, `" t="`...)
@@ -3270,7 +4387,9 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, id
 		}
 		buf = pptxAppendEffectsXML(buf, el.Effects)
 		buf = appendDML3DXML(buf, el.Scene3D, el.Shape3D)
-		return append(buf, `</p:spPr></p:pic>`...)
+		buf = append(buf, `</p:spPr>`...)
+		buf = appendElemExt(buf)
+		return append(buf, `</p:pic>`...)
 	case "table":
 		if el.Table == nil || len(el.Table.Rows) == 0 {
 			return buf
@@ -3291,18 +4410,18 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, id
 			}
 			buf = append(buf, `"`...)
 			buf = pptxAppendCNvPrActionsXML(buf, el, addLink, addSound)
-			if el.StartConnID != "" || el.EndConnID != "" {
+			if el.StartConnID != 0 || el.EndConnID != 0 {
 				buf = append(buf, `<p:cNvCxnSpPr>`...)
-				if el.StartConnID != "" {
+				if el.StartConnID != 0 {
 					buf = append(buf, `<a:stCxn id="`...)
-					buf = appendXMLEscaped(buf, el.StartConnID)
+					buf = strconv.AppendUint(buf, uint64(el.StartConnID), 10)
 					buf = append(buf, `" idx="`...)
 					buf = strconv.AppendInt(buf, int64(el.StartConnIdx), 10)
 					buf = append(buf, `"/>`...)
 				}
-				if el.EndConnID != "" {
+				if el.EndConnID != 0 {
 					buf = append(buf, `<a:endCxn id="`...)
-					buf = appendXMLEscaped(buf, el.EndConnID)
+					buf = strconv.AppendUint(buf, uint64(el.EndConnID), 10)
 					buf = append(buf, `" idx="`...)
 					buf = strconv.AppendInt(buf, int64(el.EndConnIdx), 10)
 					buf = append(buf, `"/>`...)
@@ -3329,7 +4448,9 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, id
 			}
 			buf = pptxAppendEffectsXML(buf, el.Effects)
 			buf = appendDML3DXML(buf, el.Scene3D, el.Shape3D)
-			return append(buf, `</p:spPr></p:cxnSp>`...)
+			buf = append(buf, `</p:spPr>`...)
+			buf = appendElemExt(buf)
+			return append(buf, `</p:cxnSp>`...)
 		}
 		buf = append(buf, `<p:sp><p:nvSpPr><p:cNvPr id="`...)
 		buf = strconv.AppendUint(buf, uint64(shapeID), 10)
@@ -3390,9 +4511,15 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, id
 		buf = appendDML3DXML(buf, el.Scene3D, el.Shape3D)
 		buf = append(buf, `</p:spPr><p:txBody>`...)
 		buf = pptxAppendBodyPrXML(buf, el)
-		buf = append(buf, `<a:lstStyle/>`...)
+		if el.ListStyle != nil {
+			buf = pptxAppendTextStyleXMLWithMedia(buf, "a:lstStyle", el.ListStyle, `<a:lstStyle/>`, addMedia)
+		} else {
+			buf = append(buf, `<a:lstStyle/>`...)
+		}
 		buf = pptxAppendParagraphsXML(buf, el.Paragraphs, addLink, addMedia, addSound)
-		return append(buf, `</p:txBody></p:sp>`...)
+		buf = append(buf, `</p:txBody>`...)
+		buf = appendElemExt(buf)
+		return append(buf, `</p:sp>`...)
 	}
 }
 
@@ -3507,7 +4634,7 @@ func pptxAppendTableXML(buf []byte, el SlideElement, shapeID uint32, name string
 		buf = append(buf, ` rtl="1"`...)
 	}
 	hasTblBg := tbl.Background != nil && tbl.Background.Kind != ScenePaintNone
-	hasTblPrChild := hasTblBg || tbl.Effects != nil || tbl.StyleID != ""
+	hasTblPrChild := hasTblBg || tbl.Effects != nil || tbl.InlineStyle != nil || tbl.StyleID != ""
 	if hasTblPrChild {
 		buf = append(buf, '>')
 		if hasTblBg {
@@ -3523,7 +4650,9 @@ func pptxAppendTableXML(buf []byte, el SlideElement, shapeID uint32, name string
 		if tbl.Effects != nil {
 			buf = pptxAppendEffectsXML(buf, tbl.Effects)
 		}
-		if tbl.StyleID != "" {
+		if tbl.InlineStyle != nil {
+			buf = appendInlineTableStyleXML(buf, *tbl.InlineStyle)
+		} else if tbl.StyleID != "" {
 			buf = append(buf, `<a:tableStyleId>`...)
 			buf = appendXMLEscaped(buf, tbl.StyleID)
 			buf = append(buf, `</a:tableStyleId>`...)
@@ -3534,14 +4663,14 @@ func pptxAppendTableXML(buf []byte, el SlideElement, shapeID uint32, name string
 	}
 	for c := 0; c < nCols; c++ {
 		buf = append(buf, `<a:gridCol w="`...)
-		buf = strconv.AppendInt(buf, ptToEMU(colWidths[c]), 10)
+		buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(colWidths[c]), 10)
 		buf = append(buf, `"/>`...)
 	}
 	buf = append(buf, `</a:tblGrid>`...)
-	hasStyle := tbl.StyleID != ""
+	hasStyle := tbl.StyleID != "" || tbl.InlineStyle != nil
 	for r := 0; r < nRows; r++ {
 		buf = append(buf, `<a:tr h="`...)
-		buf = strconv.AppendInt(buf, ptToEMU(rowHeights[r]), 10)
+		buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(rowHeights[r]), 10)
 		buf = append(buf, `">`...)
 		for c := 0; c < nCols; c++ {
 			mf := mergeGrid[r][c]
@@ -3589,13 +4718,13 @@ func pptxAppendTableXML(buf []byte, el SlideElement, shapeID uint32, name string
 			buf = append(buf, `</a:txBody><a:tcPr`...)
 			pad := cell.Padding
 			buf = append(buf, ` marL="`...)
-			buf = strconv.AppendInt(buf, ptToEMU(pad[3]), 10)
+			buf = strconv.AppendInt(buf, pptxSafePtToEMU(pad[3]), 10)
 			buf = append(buf, `" marR="`...)
-			buf = strconv.AppendInt(buf, ptToEMU(pad[1]), 10)
+			buf = strconv.AppendInt(buf, pptxSafePtToEMU(pad[1]), 10)
 			buf = append(buf, `" marT="`...)
-			buf = strconv.AppendInt(buf, ptToEMU(pad[0]), 10)
+			buf = strconv.AppendInt(buf, pptxSafePtToEMU(pad[0]), 10)
 			buf = append(buf, `" marB="`...)
-			buf = strconv.AppendInt(buf, ptToEMU(pad[2]), 10)
+			buf = strconv.AppendInt(buf, pptxSafePtToEMU(pad[2]), 10)
 			buf = append(buf, `" anchor="`...)
 			buf = append(buf, pptxVAlignToDML(cell.VAlign)...)
 			buf = append(buf, '"')
@@ -3637,9 +4766,20 @@ func pptxAppendTableXML(buf []byte, el SlideElement, shapeID uint32, name string
 			if cell.Cell3D != nil {
 				buf = appendTableCell3DXML(buf, cell.Cell3D)
 			}
-			skipFill := hasStyle && cell.fillFromStyle && pptxScenePaintSame(cell.FillPaint, cell.fillFromStyleSnap) && (cell.Fill == nil || (cell.fillFromStyleSnap != nil && cell.fillFromStyleSnap.Kind == ScenePaintSolid && *cell.Fill == cell.fillFromStyleSnap.Color))
-			if !skipFill {
-				if cell.FillPaint != nil && cell.FillPaint.Kind != ScenePaintNone {
+			fillModified := cell.Fill != nil && cell.Fill.A > 0 && !pptxColorPtrEqual(cell.Fill, cell.fillSnap)
+			paintUnchanged := cell.fillPaintSnap != nil && pptxScenePaintSame(cell.FillPaint, cell.fillPaintSnap)
+			hasConcreteFill := (cell.FillPaint != nil && cell.FillPaint.Kind != ScenePaintNone) || (cell.Fill != nil && cell.Fill.A > 0)
+			explicitNoFill := (cell.NoFill && !fillModified && (!hasConcreteFill || (cell.fillFromStyle && pptxScenePaintSame(cell.FillPaint, cell.fillFromStyleSnap)))) || (!hasConcreteFill && cell.FillPaint != nil && cell.FillPaint.Kind == ScenePaintNone)
+			skipFill := !explicitNoFill && !fillModified && hasStyle && cell.fillFromStyle && pptxScenePaintSame(cell.FillPaint, cell.fillFromStyleSnap) && (cell.Fill == nil || (cell.fillFromStyleSnap != nil && cell.fillFromStyleSnap.Kind == ScenePaintSolid && *cell.Fill == cell.fillFromStyleSnap.Color))
+			if explicitNoFill {
+				buf = append(buf, `<a:noFill/>`...)
+			} else if !skipFill {
+				preferSolidFill := cell.Fill != nil && cell.Fill.A > 0 && (cell.FillPaint == nil || cell.FillPaint.Kind == ScenePaintNone || (fillModified && paintUnchanged) || (cell.fillPaintSnap == nil && cell.FillPaint.Kind == ScenePaintSolid && cell.FillPaint.Color != *cell.Fill))
+				if preferSolidFill {
+					buf = append(buf, `<a:solidFill>`...)
+					buf = pptxAppendColorXML(buf, *cell.Fill)
+					buf = append(buf, `</a:solidFill>`...)
+				} else if cell.FillPaint != nil && cell.FillPaint.Kind != ScenePaintNone {
 					buf = pptxAppendPaintXMLWithMedia(buf, cell.FillPaint, cellBounds, addMedia)
 				} else if cell.Fill != nil && cell.Fill.A > 0 {
 					buf = append(buf, `<a:solidFill>`...)
@@ -3672,33 +4812,36 @@ func pptxModifyVerifierAlgInfo(alg string) (string, int) {
 	}
 }
 
-// pptxResolveProtectionHash 从PresentationProtection解析或现算标准ECMA-376修改保护哈希
+// pptxResolveProtectionHash 从PresentationProtection解析或现算标准ECMA-376修改保护哈希且绝不吞错
 // 入参: prot 演示文稿修改保护配置
-// 返回: ProtectionHash 保护哈希结构体, bool 是否成功获取有效哈希
-func pptxResolveProtectionHash(prot *PresentationProtection) (ProtectionHash, bool) {
+// 返回: ProtectionHash 保护哈希结构体, bool 是否包含有效修改保护, error 哈希计算错误
+func pptxResolveProtectionHash(prot *PresentationProtection) (ProtectionHash, bool, error) {
 	if prot == nil {
-		return ProtectionHash{}, false
+		return ProtectionHash{}, false, nil
 	}
 	if len(prot.Hash.Hash) > 0 {
-		return prot.Hash, true
+		return prot.Hash, true, nil
 	}
 	if len(prot.Password) == 0 {
-		return ProtectionHash{}, false
+		return ProtectionHash{}, false, nil
 	}
 	ph, err := hashProtectionPassword(prot.Password, prot.Hash.Algorithm, prot.Hash.SpinCount)
 	if err != nil {
-		return ProtectionHash{}, false
+		return ProtectionHash{}, false, err
 	}
-	return ph, true
+	return ph, true, nil
 }
 
-// pptxAppendModifyVerifierXML 将修改保护哈希序列化为<p:modifyVerifier>节点
+// pptxAppendModifyVerifierXMLChecked 将修改保护哈希序列化为<p:modifyVerifier>节点并返回哈希计算错误
 // 入参: buf 目标XML字节缓冲, prot 演示文稿修改保护配置
-// 返回: []byte 追加后的XML字节切片
-func pptxAppendModifyVerifierXML(buf []byte, prot *PresentationProtection) []byte {
-	ph, ok := pptxResolveProtectionHash(prot)
+// 返回: []byte 追加后的XML字节切片, error 哈希计算错误
+func pptxAppendModifyVerifierXMLChecked(buf []byte, prot *PresentationProtection) ([]byte, error) {
+	ph, ok, err := pptxResolveProtectionHash(prot)
+	if err != nil {
+		return buf, err
+	}
 	if !ok || len(ph.Hash) == 0 {
-		return buf
+		return buf, nil
 	}
 	provType, sid := pptxModifyVerifierAlgInfo(ph.Algorithm)
 	spin := ph.SpinCount
@@ -3715,7 +4858,7 @@ func pptxAppendModifyVerifierXML(buf []byte, prot *PresentationProtection) []byt
 	buf = append(buf, base64.StdEncoding.EncodeToString(ph.Salt)...)
 	buf = append(buf, `" hashData="`...)
 	buf = append(buf, base64.StdEncoding.EncodeToString(ph.Hash)...)
-	return append(buf, `"/>`...)
+	return append(buf, `"/>`...), nil
 }
 
 // pptxBuildCustShowLstXML 按自定义放映列表与幻灯片关系ID切片构造<p:custShowLst>节点
@@ -3820,24 +4963,24 @@ func pptxBuildSectionLstExtXML(pfx string, sections []SlideSection, slideIDs []i
 	return append(buf, "ext>"...)
 }
 
-// pptxBuildPresentationXMLWithSpec 按完整多母版、备注/讲义母版、幻灯片关系、自定义放映、分节、内嵌字体与修改保护规格构造ppt/presentation.xml字节
+// pptxBuildPresentationXMLWithSpecChecked 按完整规格构造ppt/presentation.xml字节并向上返回修改保护哈希计算错误
 // 入参: spec 演示文稿主部件写出规格
-// 返回: []byte presentation.xml字节切片
-func pptxBuildPresentationXMLWithSpec(spec pptxPresWriteSpec) []byte {
+// 返回: []byte presentation.xml字节切片, error 修改保护哈希错误
+func pptxBuildPresentationXMLWithSpecChecked(spec pptxPresWriteSpec) ([]byte, error) {
 	wPt := spec.width
-	if wPt <= 0 {
+	if !pptxIsFinite(wPt) || wPt <= 0 {
 		wPt = pptxDefaultWidthPt
 	}
 	hPt := spec.height
-	if hPt <= 0 {
+	if !pptxIsFinite(hPt) || hPt <= 0 {
 		hPt = pptxDefaultHeightPt
 	}
 	notesW := spec.notesWidth
-	if notesW <= 0 {
+	if !pptxIsFinite(notesW) || notesW <= 0 {
 		notesW = pptxDefaultNotesWidthPt
 	}
 	notesH := spec.notesHeight
-	if notesH <= 0 {
+	if !pptxIsFinite(notesH) || notesH <= 0 {
 		notesH = pptxDefaultNotesHeightPt
 	}
 	masterRIDs := spec.masterRelIDs
@@ -3860,19 +5003,25 @@ func pptxBuildPresentationXMLWithSpec(spec pptxPresWriteSpec) []byte {
 	buf = append(buf, pptxNSR...)
 	buf = append(buf, `" xmlns:p="`...)
 	buf = append(buf, pptxNSP...)
-	buf = append(buf, `" saveSubsetFonts="1"`...)
+	buf = append(buf, '"')
+	buf = pptxAppendNeededElemsNSXML(buf, nil, nil, spec.extLstXML)
+	buf = append(buf, ` saveSubsetFonts="1"`...)
 	if len(spec.embeddedFontXML) > 0 {
 		buf = append(buf, ` embedTrueTypeFonts="1"`...)
 	}
-	if spec.firstSlideNum > 1 {
+	if spec.firstSlideNum >= 0 && spec.firstSlideNum != 1 {
 		buf = append(buf, ` firstSlideNum="`...)
 		buf = strconv.AppendInt(buf, int64(spec.firstSlideNum), 10)
 		buf = append(buf, '"')
 	}
 	buf = append(buf, `><p:sldMasterIdLst>`...)
 	for i, mrid := range masterRIDs {
+		mid := int64(2147483648) + int64(i)*1024
+		if i < len(spec.masterIDs) && spec.masterIDs[i] >= 2147483648 {
+			mid = spec.masterIDs[i]
+		}
 		buf = append(buf, `<p:sldMasterId id="`...)
-		buf = strconv.AppendInt(buf, int64(2147483648)+int64(i)*1024, 10)
+		buf = strconv.AppendInt(buf, mid, 10)
 		buf = append(buf, `" r:id="`...)
 		buf = appendXMLEscaped(buf, mrid)
 		buf = append(buf, `"/>`...)
@@ -3900,17 +5049,17 @@ func pptxBuildPresentationXMLWithSpec(spec pptxPresWriteSpec) []byte {
 		buf = append(buf, `</p:sldIdLst>`...)
 	}
 	buf = append(buf, `<p:sldSz cx="`...)
-	buf = strconv.AppendInt(buf, ptToEMU(wPt), 10)
+	buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(wPt), 10)
 	buf = append(buf, `" cy="`...)
-	buf = strconv.AppendInt(buf, ptToEMU(hPt), 10)
+	buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(hPt), 10)
 	if spec.sizeType != "" {
 		buf = append(buf, `" type="`...)
 		buf = appendXMLEscaped(buf, spec.sizeType)
 	}
 	buf = append(buf, `"/><p:notesSz cx="`...)
-	buf = strconv.AppendInt(buf, ptToEMU(notesW), 10)
+	buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(notesW), 10)
 	buf = append(buf, `" cy="`...)
-	buf = strconv.AppendInt(buf, ptToEMU(notesH), 10)
+	buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(notesH), 10)
 	buf = append(buf, `"/>`...)
 	if len(spec.embeddedFontXML) > 0 {
 		buf = append(buf, spec.embeddedFontXML...)
@@ -3918,14 +5067,20 @@ func pptxBuildPresentationXMLWithSpec(spec pptxPresWriteSpec) []byte {
 	if csXML := pptxBuildCustShowLstXML("p:", spec.customShows, spec.slideRelIDs); len(csXML) > 0 {
 		buf = append(buf, csXML...)
 	}
-	buf = append(buf, pptxDefaultTextStyleXML...)
-	buf = pptxAppendModifyVerifierXML(buf, spec.prot)
-	if secExt := pptxBuildSectionLstExtXML("p:", spec.sections, slideIDs); len(secExt) > 0 {
+	buf = pptxAppendTextStyleXMLWithMedia(buf, "p:defaultTextStyle", spec.defaultTextStyle, pptxDefaultTextStyleXML, spec.addPresMedia)
+	var perr error
+	buf, perr = pptxAppendModifyVerifierXMLChecked(buf, spec.prot)
+	if perr != nil {
+		return nil, perr
+	}
+	secExt := pptxBuildSectionLstExtXML("p:", spec.sections, slideIDs)
+	if len(secExt) > 0 || len(spec.extLstXML) > 0 {
 		buf = append(buf, `<p:extLst>`...)
 		buf = append(buf, secExt...)
+		buf = append(buf, spec.extLstXML...)
 		buf = append(buf, `</p:extLst>`...)
 	}
-	return append(buf, `</p:presentation>`...)
+	return append(buf, `</p:presentation>`...), nil
 }
 
 // pptxFillThemeDefaults 为用户构造的共享Theme补齐未设置的零值色彩槽与默认多语种脚本回退字体
@@ -4025,11 +5180,34 @@ func pptxMarshalThemeBytes(theme *Theme) []byte {
 	return b
 }
 
-// pptxBuildThemeOverrideXML 将版式或幻灯片级主题覆盖模型序列化为标准<a:themeOverride>部件字节
+// pptxHasThemeColorOverride 判断主题覆盖模型是否显式设置了任意配色槽或配色方案名
+// 入参: c 主题配色方案
+// 返回: bool 是否包含配色覆盖
+func pptxHasThemeColorOverride(c ThemeColorScheme) bool {
+	return c.Name != "" || c.Dark1.A > 0 || c.Light1.A > 0 || c.Dark2.A > 0 || c.Light2.A > 0 ||
+		c.Accent1.A > 0 || c.Accent2.A > 0 || c.Accent3.A > 0 || c.Accent4.A > 0 || c.Accent5.A > 0 || c.Accent6.A > 0 ||
+		c.Hyperlink.A > 0 || c.FollowedHyperlink.A > 0
+}
+
+// pptxHasThemeFontOverride 判断主题覆盖模型是否显式设置了任意字体槽或字体方案名
+// 入参: f 主题字体方案
+// 返回: bool 是否包含字体覆盖
+func pptxHasThemeFontOverride(f ThemeFontScheme) bool {
+	return f.Name != "" || f.Major.Latin != "" || f.Major.EastAsia != "" || f.Major.ComplexScript != "" || len(f.Major.Scripts) > 0 ||
+		f.Minor.Latin != "" || f.Minor.EastAsia != "" || f.Minor.ComplexScript != "" || len(f.Minor.Scripts) > 0
+}
+
+// pptxBuildThemeOverrideXML 将版式或幻灯片级主题覆盖模型按需序列化为标准<a:themeOverride>部件字节（单侧覆盖时不强行写入未覆盖的节以保持继承）
 // 入参: theme 主题覆盖模型
 // 返回: []byte themeOverrideK.xml字节切片
 func pptxBuildThemeOverrideXML(theme *Theme) []byte {
 	if theme == nil {
+		return nil
+	}
+	hasColors := pptxHasThemeColorOverride(theme.Colors)
+	hasFonts := pptxHasThemeFontOverride(theme.Fonts)
+	hasFmt := theme.FormatScheme != nil
+	if !hasColors && !hasFonts && !hasFmt {
 		return nil
 	}
 	cp := pptxFillThemeDefaults(theme)
@@ -4037,8 +5215,15 @@ func pptxBuildThemeOverrideXML(theme *Theme) []byte {
 	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><a:themeOverride xmlns:a="`...)
 	buf = append(buf, pptxNSA...)
 	buf = append(buf, `">`...)
-	buf = append(buf, buildThemeColorSchemeXML("a", cp.Colors)...)
-	buf = append(buf, buildThemeFontSchemeXML("a", cp.Fonts)...)
+	if hasColors {
+		buf = append(buf, buildThemeColorSchemeXML("a", cp.Colors)...)
+	}
+	if hasFonts {
+		buf = append(buf, buildThemeFontSchemeXML("a", cp.Fonts)...)
+	}
+	if hasFmt && cp.FormatScheme != nil {
+		buf = append(buf, buildThemeFmtSchemeXML("a", cp.FormatScheme)...)
+	}
 	return append(buf, `</a:themeOverride>`...)
 }
 
@@ -4111,12 +5296,22 @@ func pptxAppendHFXML(buf []byte, hf *SlideHeadersFooters) []byte {
 // 入参: buf 目标XML字节缓冲, tag 节点标签名, clrMap 颜色槽位映射表
 // 返回: []byte 追加后的XML字节切片
 func pptxAppendClrMapXML(buf []byte, tag string, clrMap map[string]string) []byte {
+	return pptxAppendClrMapXMLWithBase(buf, tag, clrMap, nil)
+}
+
+// pptxAppendClrMapXMLWithBase 按母版基准色表继承缺省槽位并将颜色映射表序列化为<p:clrMap>或<a:overrideClrMapping>节点
+// 入参: buf 目标XML字节缓冲, tag 节点标签名, clrMap 覆盖或目标颜色槽位映射表, baseClrMap 母版基准颜色槽位映射表
+// 返回: []byte 追加后的XML字节切片
+func pptxAppendClrMapXMLWithBase(buf []byte, tag string, clrMap, baseClrMap map[string]string) []byte {
 	buf = append(buf, '<')
 	buf = append(buf, tag...)
 	for _, k := range pptxClrMapAttrOrder {
 		v := ""
 		if clrMap != nil {
 			v = clrMap[k]
+		}
+		if v == "" && baseClrMap != nil {
+			v = baseClrMap[k]
 		}
 		if v == "" {
 			v = pptxDefaultClrMap[k]
@@ -4130,34 +5325,41 @@ func pptxAppendClrMapXML(buf []byte, tag string, clrMap map[string]string) []byt
 	return append(buf, `/>`...)
 }
 
-// pptxAppendTextLevelStyleXML 将单个大纲层级样式序列化为<a:defPPr>或<a:lvlKpPr>节点
-// 入参: buf 目标XML字节缓冲, tag 层级标签名, ls 层级样式配置
+// pptxAppendTextLevelStyleXMLWithMedia 将完整大纲层级样式（含百分比段距、固定行距、项目符号尺寸/起始号/图片、制表位、RTL与字符描边/效果）序列化为XML节点
+// 入参: buf 目标XML字节缓冲, tag 层级标签名, ls 层级样式配置, addMedia 可选注册图片项目符号回调
 // 返回: []byte 追加后的XML字节切片
-func pptxAppendTextLevelStyleXML(buf []byte, tag string, ls *SlideTextLevelStyle) []byte {
+func pptxAppendTextLevelStyleXMLWithMedia(buf []byte, tag string, ls *SlideTextLevelStyle, addMedia func([]byte, string) (string, bool)) []byte {
 	if ls == nil {
 		return buf
 	}
 	buf = append(buf, '<')
 	buf = append(buf, tag...)
-	if ls.IndentLeft != 0 {
+	if pptxIsFinite(ls.IndentLeft) && ls.IndentLeft != 0 {
 		buf = append(buf, ` marL="`...)
-		buf = strconv.AppendInt(buf, ptToEMU(ls.IndentLeft), 10)
+		buf = strconv.AppendInt(buf, pptxSafePtToEMU(ls.IndentLeft), 10)
 		buf = append(buf, '"')
 	}
-	if ls.IndentRight != 0 {
+	if pptxIsFinite(ls.IndentRight) && ls.IndentRight != 0 {
 		buf = append(buf, ` marR="`...)
-		buf = strconv.AppendInt(buf, ptToEMU(ls.IndentRight), 10)
+		buf = strconv.AppendInt(buf, pptxSafePtToEMU(ls.IndentRight), 10)
 		buf = append(buf, '"')
 	}
-	if ls.FirstLine != 0 {
+	if pptxIsFinite(ls.FirstLine) && ls.FirstLine != 0 {
 		buf = append(buf, ` indent="`...)
-		buf = strconv.AppendInt(buf, ptToEMU(ls.FirstLine), 10)
+		buf = strconv.AppendInt(buf, pptxSafePtToEMU(ls.FirstLine), 10)
 		buf = append(buf, '"')
 	}
-	if ls.Align != "" {
+	if al := pptxAlignToDML(ls.Align); al != "" {
 		buf = append(buf, ` algn="`...)
-		buf = append(buf, pptxAlignToDML(ls.Align)...)
+		buf = append(buf, al...)
 		buf = append(buf, '"')
+	}
+	if ls.RTL != nil {
+		if *ls.RTL {
+			buf = append(buf, ` rtl="1"`...)
+		} else {
+			buf = append(buf, ` rtl="0"`...)
+		}
 	}
 	if ls.FontAlign != "" {
 		buf = append(buf, ` fontAlgn="`...)
@@ -4165,25 +5367,46 @@ func pptxAppendTextLevelStyleXML(buf []byte, tag string, ls *SlideTextLevelStyle
 		buf = append(buf, '"')
 	}
 	buf = append(buf, `>`...)
-	if ls.LineSpacing > 0 {
+	if pptxIsFinite(ls.LineSpacingPts) && ls.LineSpacingPts > 0 {
+		buf = append(buf, `<a:lnSpc><a:spcPts val="`...)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(ls.LineSpacingPts, 100.0), 10)
+		buf = append(buf, `"/></a:lnSpc>`...)
+	} else if pptxIsFinite(ls.LineSpacing) && ls.LineSpacing > 0 {
 		buf = append(buf, `<a:lnSpc><a:spcPct val="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(ls.LineSpacing*100000.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(ls.LineSpacing, 100000.0), 10)
 		buf = append(buf, `"/></a:lnSpc>`...)
 	}
-	if ls.SpaceBefore > 0 {
+	if pptxIsFinite(ls.SpaceBeforePct) && ls.SpaceBeforePct > 0 {
+		buf = append(buf, `<a:spcBef><a:spcPct val="`...)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(ls.SpaceBeforePct, 100000.0), 10)
+		buf = append(buf, `"/></a:spcBef>`...)
+	} else if pptxIsFinite(ls.SpaceBefore) && ls.SpaceBefore > 0 {
 		buf = append(buf, `<a:spcBef><a:spcPts val="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(ls.SpaceBefore*100.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(ls.SpaceBefore, 100.0), 10)
 		buf = append(buf, `"/></a:spcBef>`...)
 	}
-	if ls.SpaceAfter > 0 {
+	if pptxIsFinite(ls.SpaceAfterPct) && ls.SpaceAfterPct > 0 {
+		buf = append(buf, `<a:spcAft><a:spcPct val="`...)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(ls.SpaceAfterPct, 100000.0), 10)
+		buf = append(buf, `"/></a:spcAft>`...)
+	} else if pptxIsFinite(ls.SpaceAfter) && ls.SpaceAfter > 0 {
 		buf = append(buf, `<a:spcAft><a:spcPts val="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(ls.SpaceAfter*100.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(ls.SpaceAfter, 100.0), 10)
 		buf = append(buf, `"/></a:spcAft>`...)
 	}
 	if ls.BulletColor != nil {
 		buf = append(buf, `<a:buClr>`...)
 		buf = pptxAppendColorXML(buf, *ls.BulletColor)
 		buf = append(buf, `</a:buClr>`...)
+	}
+	if pptxIsFinite(ls.BulletSizePts) && ls.BulletSizePts > 0 {
+		buf = append(buf, `<a:buSzPts val="`...)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(ls.BulletSizePts, 100.0), 10)
+		buf = append(buf, `"/>`...)
+	} else if pptxIsFinite(ls.BulletSizePct) && ls.BulletSizePct > 0 {
+		buf = append(buf, `<a:buSzPct val="`...)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(ls.BulletSizePct, 100000.0), 10)
+		buf = append(buf, `"/>`...)
 	}
 	if ls.BulletFont != "" {
 		buf = append(buf, `<a:buFont typeface="`...)
@@ -4192,19 +5415,44 @@ func pptxAppendTextLevelStyleXML(buf []byte, tag string, ls *SlideTextLevelStyle
 	}
 	if ls.BulletNone {
 		buf = append(buf, `<a:buNone/>`...)
+	} else if len(ls.BulletImage) > 0 && addMedia != nil {
+		if rid, ok := addMedia(ls.BulletImage, ls.BulletImageFormat); ok && rid != "" {
+			buf = append(buf, `<a:buBlip><a:blip r:embed="`...)
+			buf = appendXMLEscaped(buf, rid)
+			buf = append(buf, `"/></a:buBlip>`...)
+		}
 	} else if ls.BulletAutoType != "" {
 		buf = append(buf, `<a:buAutoNum type="`...)
 		buf = appendXMLEscaped(buf, ls.BulletAutoType)
-		buf = append(buf, `"/>`...)
+		buf = append(buf, '"')
+		if ls.BulletStartAt > 1 {
+			buf = append(buf, ` startAt="`...)
+			buf = strconv.AppendInt(buf, int64(ls.BulletStartAt), 10)
+			buf = append(buf, '"')
+		}
+		buf = append(buf, `/>`...)
 	} else if ls.Bullet != "" {
 		buf = append(buf, `<a:buChar char="`...)
 		buf = appendXMLEscaped(buf, ls.Bullet)
 		buf = append(buf, `"/>`...)
 	}
+	if len(ls.TabStops) > 0 {
+		buf = append(buf, `<a:tabLst>`...)
+		for _, ts := range ls.TabStops {
+			buf = append(buf, `<a:tab pos="`...)
+			buf = strconv.AppendInt(buf, pptxSafePtToEMU(ts.Pos), 10)
+			if ts.Align != "" {
+				buf = append(buf, `" algn="`...)
+				buf = appendXMLEscaped(buf, ts.Align)
+			}
+			buf = append(buf, `"/>`...)
+		}
+		buf = append(buf, `</a:tabLst>`...)
+	}
 	buf = append(buf, `<a:defRPr`...)
-	if ls.FontSize > 0 {
+	if pptxIsFinite(ls.FontSize) && ls.FontSize > 0 {
 		buf = append(buf, ` sz="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(ls.FontSize*100.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(ls.FontSize, 100.0), 10)
 		buf = append(buf, '"')
 	}
 	if ls.Bold != nil {
@@ -4221,7 +5469,40 @@ func pptxAppendTextLevelStyleXML(buf []byte, tag string, ls *SlideTextLevelStyle
 			buf = append(buf, ` i="0"`...)
 		}
 	}
+	if ls.UnderlineStyle != "" {
+		buf = append(buf, ` u="`...)
+		buf = appendXMLEscaped(buf, ls.UnderlineStyle)
+		buf = append(buf, '"')
+	} else if ls.Underline != nil {
+		if *ls.Underline {
+			buf = append(buf, ` u="sng"`...)
+		} else {
+			buf = append(buf, ` u="none"`...)
+		}
+	}
+	if ls.DoubleStrike != nil && *ls.DoubleStrike {
+		buf = append(buf, ` strike="dblStrike"`...)
+	} else if ls.Strikeout != nil {
+		if *ls.Strikeout {
+			buf = append(buf, ` strike="sngStrike"`...)
+		} else {
+			buf = append(buf, ` strike="noStrike"`...)
+		}
+	}
+	if ls.Cap != "" {
+		buf = append(buf, ` cap="`...)
+		buf = appendXMLEscaped(buf, ls.Cap)
+		buf = append(buf, '"')
+	}
+	if pptxIsFinite(ls.CharSpacing) && ls.CharSpacing != 0 {
+		buf = append(buf, ` spc="`...)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(ls.CharSpacing, 100.0), 10)
+		buf = append(buf, '"')
+	}
 	buf = append(buf, `>`...)
+	if ls.Stroke != nil {
+		buf = pptxAppendStrokeXMLWithMedia(buf, "a:ln", ls.Stroke, gfxgo.RectXYWH(0, 0, 100, 100), addMedia)
+	}
 	if ls.SchemeColor != "" {
 		buf = append(buf, `<a:solidFill><a:schemeClr val="`...)
 		buf = appendXMLEscaped(buf, ls.SchemeColor)
@@ -4230,6 +5511,14 @@ func pptxAppendTextLevelStyleXML(buf []byte, tag string, ls *SlideTextLevelStyle
 		buf = append(buf, `<a:solidFill>`...)
 		buf = pptxAppendColorXML(buf, *ls.Color)
 		buf = append(buf, `</a:solidFill>`...)
+	}
+	if ls.Effects != nil {
+		buf = pptxAppendEffectsXML(buf, ls.Effects)
+	}
+	if ls.UnderlineColor != nil {
+		buf = append(buf, `<a:uFill><a:solidFill>`...)
+		buf = pptxAppendColorXML(buf, *ls.UnderlineColor)
+		buf = append(buf, `</a:solidFill></a:uFill>`...)
 	}
 	if ls.FontFamily != "" {
 		buf = append(buf, `<a:latin typeface="`...)
@@ -4251,10 +5540,10 @@ func pptxAppendTextLevelStyleXML(buf []byte, tag string, ls *SlideTextLevelStyle
 	return append(buf, '>')
 }
 
-// pptxAppendTextStyleXML 将SlideTextStyle序列化为<p:titleStyle>/<p:bodyStyle>/<p:otherStyle>/<p:notesStyle>节点
-// 入参: buf 目标XML字节缓冲, tag 样式容器标签名, ts 文本样式链配置, fallback 默认回退XML片段
+// pptxAppendTextStyleXMLWithMedia 将SlideTextStyle（支持图片项目符号媒体注册）序列化为指定标签的文本样式容器节点
+// 入参: buf 目标XML字节缓冲, tag 样式容器标签名, ts 文本样式链配置, fallback 默认回退XML片段, addMedia 可选注册图片项目符号回调
 // 返回: []byte 追加后的XML字节切片
-func pptxAppendTextStyleXML(buf []byte, tag string, ts *SlideTextStyle, fallback string) []byte {
+func pptxAppendTextStyleXMLWithMedia(buf []byte, tag string, ts *SlideTextStyle, fallback string, addMedia func([]byte, string) (string, bool)) []byte {
 	if ts == nil {
 		return append(buf, fallback...)
 	}
@@ -4272,11 +5561,11 @@ func pptxAppendTextStyleXML(buf []byte, tag string, ts *SlideTextStyle, fallback
 	buf = append(buf, tag...)
 	buf = append(buf, '>')
 	if ts.Default != nil {
-		buf = pptxAppendTextLevelStyleXML(buf, "a:defPPr", ts.Default)
+		buf = pptxAppendTextLevelStyleXMLWithMedia(buf, "a:defPPr", ts.Default, addMedia)
 	}
 	for i, lv := range ts.Levels {
 		if lv != nil {
-			buf = pptxAppendTextLevelStyleXML(buf, "a:lvl"+strconv.Itoa(i+1)+"pPr", lv)
+			buf = pptxAppendTextLevelStyleXMLWithMedia(buf, "a:lvl"+strconv.Itoa(i+1)+"pPr", lv, addMedia)
 		}
 	}
 	buf = append(buf, `</`...)
@@ -4317,9 +5606,9 @@ func pptxAppendTransitionAttrs(buf []byte, tr *SlideTransition, includeDur bool)
 			buf = append(buf, ` advClick="0"`...)
 		}
 	}
-	if tr.AdvanceAfter > 0 {
+	if tr.AdvanceAfterMs > 0 || (tr.HasAdvanceAfter && tr.AdvanceAfterMs == 0) {
 		buf = append(buf, ` advTm="`...)
-		buf = strconv.AppendInt(buf, int64(tr.AdvanceAfter), 10)
+		buf = strconv.AppendInt(buf, int64(tr.AdvanceAfterMs), 10)
 		buf = append(buf, '"')
 	}
 	return buf
@@ -4351,18 +5640,52 @@ func pptxAppendTransitionSoundXML(buf []byte, tr *SlideTransition, addSound func
 	return append(buf, `"/></p:stSnd></p:sndAc>`...)
 }
 
-// pptxAppendTransitionXML 将SlideTransition序列化为标准<p:transition>或含p14/p159平滑Morph及切换音效的mc:AlternateContent节点
+// pptxAppendTransitionXML 将SlideTransition序列化为标准<p:transition>或含p14/p15/p159平滑Morph及切换音效的mc:AlternateContent节点
 // 入参: buf 目标XML字节缓冲, tr 幻灯片切换配置, addSound 注册切换音效回调
 // 返回: []byte 追加后的XML字节切片
 func pptxAppendTransitionXML(buf []byte, tr *SlideTransition, addSound func([]byte, string) (string, bool)) []byte {
 	if tr == nil {
 		return buf
 	}
-	if len(tr.RawXML) > 0 && tr.rawSnap != "" && len(tr.SoundData) == 0 && pptxTransitionSignature(tr) == tr.rawSnap {
+	if len(tr.RawXML) > 0 && tr.rawSnap != "" && len(tr.SoundData) == 0 && tr.soundRID == "" && len(pptxExtractRelIDsFromXML(tr.RawXML)) == 0 && pptxTransitionSignature(tr) == tr.rawSnap {
 		return append(buf, tr.RawXML...)
 	}
 	sndXML := pptxAppendTransitionSoundXML(nil, tr, addSound)
 	typ := strings.TrimSpace(tr.Type)
+	if strings.EqualFold(typ, "prstTrans") || strings.EqualFold(typ, "p15:prstTrans") {
+		prst := strings.TrimSpace(tr.Preset)
+		if prst == "" {
+			prst = strings.TrimSpace(tr.Direction)
+		}
+		if prst == "" {
+			prst = "pageCurlDouble"
+		}
+		buf = append(buf, `<mc:AlternateContent xmlns:mc="`...)
+		buf = append(buf, pptxNSMC...)
+		buf = append(buf, `"><mc:Choice xmlns:p15="`...)
+		buf = append(buf, pptxNSP15...)
+		buf = append(buf, `" Requires="p15"><p:transition`...)
+		if tr.DurationMs > 0 {
+			buf = append(buf, ` xmlns:p14="`...)
+			buf = append(buf, pptxNSP14...)
+			buf = append(buf, '"')
+		}
+		buf = pptxAppendTransitionAttrs(buf, tr, true)
+		buf = append(buf, `><p15:prstTrans prst="`...)
+		buf = appendXMLEscaped(buf, prst)
+		buf = append(buf, `"/>`...)
+		buf = append(buf, sndXML...)
+		buf = append(buf, `</p:transition></mc:Choice><mc:Fallback><p:transition`...)
+		if tr.DurationMs > 0 {
+			buf = append(buf, ` xmlns:p14="`...)
+			buf = append(buf, pptxNSP14...)
+			buf = append(buf, '"')
+		}
+		buf = pptxAppendTransitionAttrs(buf, tr, true)
+		buf = append(buf, `><p:fade/>`...)
+		buf = append(buf, sndXML...)
+		return append(buf, `</p:transition></mc:Fallback></mc:AlternateContent>`...)
+	}
 	if strings.EqualFold(typ, "morph") {
 		opt := tr.MorphOption
 		if opt == "" {
@@ -4450,6 +5773,9 @@ func pptxAppendTransitionXML(buf []byte, tr *SlideTransition, addSound func([]by
 		buf = append(buf, sndXML...)
 		return append(buf, `</p:transition></mc:Fallback></mc:AlternateContent>`...)
 	}
+	if typ != "" && !pptxIsValidXMLNCName(typ) {
+		typ = ""
+	}
 	buf = append(buf, `<p:transition`...)
 	if tr.DurationMs > 0 {
 		buf = append(buf, ` xmlns:p14="`...)
@@ -4463,7 +5789,7 @@ func pptxAppendTransitionXML(buf []byte, tr *SlideTransition, addSound func([]by
 	buf = append(buf, '>')
 	if typ != "" {
 		buf = append(buf, `<p:`...)
-		buf = appendXMLEscaped(buf, typ)
+		buf = append(buf, typ...)
 		switch typ {
 		case "wheel":
 			if tr.WheelSpokes > 0 {
@@ -4518,14 +5844,11 @@ func pptxAppendTransitionXML(buf []byte, tr *SlideTransition, addSound func([]by
 	return append(buf, `</p:transition>`...)
 }
 
-// pptxResolveAnimSubtypeAndDir 依据Direction与Subtype/PresetSubtype解析标准PowerPoint presetSubtype位掩码与方向参数名
+// pptxResolveAnimSubtypeAndDir 依据Direction与PresetSubtype解析标准PowerPoint presetSubtype位掩码与方向参数名
 // 入参: anim 动画配置, filter 滤镜类型, defDir 默认方向
 // 返回: int presetSubtype整数码, string 规范滤镜/方向标识
 func pptxResolveAnimSubtypeAndDir(anim SlideAnimation, filter, defDir string) (int, string) {
-	sub := anim.Subtype
-	if sub == 0 {
-		sub = anim.PresetSubtype
-	}
+	sub := anim.PresetSubtype
 	dir := strings.ToLower(strings.TrimSpace(anim.Direction))
 	if dir != "" {
 		switch dir {
@@ -4672,15 +5995,21 @@ func pptxResolveAnimSubtypeAndDir(anim SlideAnimation, filter, defDir string) (i
 // 入参: buf 目标XML字节缓冲, anim 动画配置
 // 返回: []byte 追加后的XML字节切片
 func pptxAppendAnimCTnTimingAttrs(buf []byte, anim SlideAnimation) []byte {
-	acc := clamp01(anim.Accel)
-	dec := clamp01(anim.Decel)
+	acc := 0.0
+	if pptxIsFinite(anim.Accel) {
+		acc = clamp01(anim.Accel)
+	}
+	dec := 0.0
+	if pptxIsFinite(anim.Decel) {
+		dec = clamp01(anim.Decel)
+	}
 	if acc+dec > 1.0 {
 		sum := acc + dec
 		acc /= sum
 		dec /= sum
 	}
-	accI := int64(math.Round(acc * 100000.0))
-	decI := int64(math.Round(dec * 100000.0))
+	accI := pptxSafeClamp01Pct(acc)
+	decI := pptxSafeClamp01Pct(dec)
 	if accI+decI > 100000 {
 		decI = 100000 - accI
 	}
@@ -4700,12 +6029,67 @@ func pptxAppendAnimCTnTimingAttrs(buf []byte, anim SlideAnimation) []byte {
 	return buf
 }
 
-// pptxAppendAnimTargetXML 写出动画目标<p:tgtEl><p:spTgt .../></p:tgtEl>并在按段落/按词/按字构建时附带完整或自定义文本段落范围
+// pptxAppendAnimTargetXML 写出动画目标<p:tgtEl><p:spTgt .../></p:tgtEl>并支持图表/SmartArt子目标与文本段落范围
 // 入参: buf 目标XML字节缓冲, anim 动画配置
 // 返回: []byte 追加后的XML字节切片
 func pptxAppendAnimTargetXML(buf []byte, anim SlideAnimation) []byte {
 	buf = append(buf, `<p:tgtEl><p:spTgt spid="`...)
 	buf = strconv.AppendUint(buf, uint64(anim.TargetShapeID), 10)
+	subType := strings.ToLower(strings.TrimSpace(anim.SubTargetType))
+	switch subType {
+	case "olechartel":
+		bld := strings.TrimSpace(anim.SubTargetBuild)
+		if bld == "" {
+			bld = "allAtOnce"
+		}
+		buf = append(buf, `"><p:oleChartEl type="`...)
+		buf = appendXMLEscaped(buf, bld)
+		buf = append(buf, '"')
+		if anim.SubTargetLevel > 0 {
+			buf = append(buf, ` lvl="`...)
+			buf = strconv.AppendInt(buf, int64(anim.SubTargetLevel), 10)
+			buf = append(buf, '"')
+		}
+		return append(buf, `/></p:spTgt></p:tgtEl>`...)
+	case "dgm":
+		buf = append(buf, `"><p:graphicEl><a:dgm`...)
+		if anim.SubTargetID != "" {
+			buf = append(buf, ` id="`...)
+			buf = appendXMLEscaped(buf, anim.SubTargetID)
+			buf = append(buf, '"')
+		}
+		if anim.SubTargetBuild != "" {
+			buf = append(buf, ` type="`...)
+			buf = appendXMLEscaped(buf, anim.SubTargetBuild)
+			buf = append(buf, '"')
+		}
+		return append(buf, `/></p:graphicEl></p:spTgt></p:tgtEl>`...)
+	case "graphicel", "chart":
+		bld := strings.TrimSpace(anim.SubTargetBuild)
+		if bld == "" {
+			bld = "allPts"
+		}
+		buf = append(buf, `"><p:graphicEl><a:chart`...)
+		if anim.SubTargetSeriesIdx != nil {
+			buf = append(buf, ` seriesIdx="`...)
+			buf = strconv.AppendInt(buf, int64(*anim.SubTargetSeriesIdx), 10)
+			buf = append(buf, '"')
+		}
+		if anim.SubTargetCategoryIdx != nil {
+			buf = append(buf, ` categoryIdx="`...)
+			buf = strconv.AppendInt(buf, int64(*anim.SubTargetCategoryIdx), 10)
+			buf = append(buf, '"')
+		} else if anim.SubTargetSeriesIdx == nil && anim.SubTargetLevel != 0 {
+			buf = append(buf, ` categoryIdx="`...)
+			buf = strconv.AppendInt(buf, int64(anim.SubTargetLevel), 10)
+			buf = append(buf, '"')
+		}
+		buf = append(buf, ` bldStep="`...)
+		buf = appendXMLEscaped(buf, bld)
+		return append(buf, `"/></p:graphicEl></p:spTgt></p:tgtEl>`...)
+	case "bg":
+		return append(buf, `"><p:bg/></p:spTgt></p:tgtEl>`...)
+	}
 	bl := strings.ToLower(strings.TrimSpace(anim.BuildLevel))
 	if anim.HasParagraphRange || bl == "p" || bl == "byparagraph" || bl == "byword" || bl == "word" || bl == "byletter" || bl == "letter" {
 		st := uint32(0)
@@ -4724,10 +6108,199 @@ func pptxAppendAnimTargetXML(buf []byte, anim SlideAnimation) []byte {
 	return append(buf, `"/></p:tgtEl>`...)
 }
 
-// pptxAppendStructuredAnimParXML 将单个结构化SlideAnimation按预设映射表序列化为真实行为的<p:par>时间轴节点
+// pptxFindXMLTagAttrValueRange 在单个XML起始或自闭合标签字节内查找指定属性值的精确起止偏移（兼容单双引号与空白）
+// 入参: tag 单个XML标签完整字节切片, attrName 目标属性名
+// 返回: int 值起始偏移, int 值结束偏移, bool 是否命中该属性
+func pptxFindXMLTagAttrValueRange(tag []byte, attrName string) (int, int, bool) {
+	n := len(tag)
+	i := 0
+	if i < n && tag[i] == '<' {
+		i++
+	}
+	for i < n && tag[i] != ' ' && tag[i] != '\t' && tag[i] != '\r' && tag[i] != '\n' && tag[i] != '/' && tag[i] != '>' {
+		i++
+	}
+	for i < n {
+		for i < n && (tag[i] == ' ' || tag[i] == '\t' || tag[i] == '\r' || tag[i] == '\n') {
+			i++
+		}
+		if i >= n || tag[i] == '/' || tag[i] == '>' {
+			break
+		}
+		nameStart := i
+		for i < n && tag[i] != ' ' && tag[i] != '\t' && tag[i] != '\r' && tag[i] != '\n' && tag[i] != '=' && tag[i] != '/' && tag[i] != '>' {
+			i++
+		}
+		nameEnd := i
+		for i < n && (tag[i] == ' ' || tag[i] == '\t' || tag[i] == '\r' || tag[i] == '\n') {
+			i++
+		}
+		if i >= n || tag[i] != '=' {
+			continue
+		}
+		i++
+		for i < n && (tag[i] == ' ' || tag[i] == '\t' || tag[i] == '\r' || tag[i] == '\n') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		if tag[i] == '"' || tag[i] == '\'' {
+			quote := tag[i]
+			valStart := i + 1
+			i++
+			for i < n && tag[i] != quote {
+				i++
+			}
+			if i >= n {
+				break
+			}
+			valEnd := i
+			i++
+			if string(tag[nameStart:nameEnd]) == attrName {
+				return valStart, valEnd, true
+			}
+			continue
+		}
+		for i < n && tag[i] != ' ' && tag[i] != '\t' && tag[i] != '\r' && tag[i] != '\n' && tag[i] != '/' && tag[i] != '>' {
+			i++
+		}
+	}
+	return 0, 0, false
+}
+
+// pptxScanTimingParCTnIDs 为保留的原始<p:par>XML片段内的全部<p:cTn id="...">预分配唯一新ID并记录到共享映射表
+// 入参: raw 原始<p:par>XML字节, nextID 唯一时间节点ID计数器指针, sharedMap 跨节点共享旧ID到新ID映射表
+func pptxScanTimingParCTnIDs(raw []byte, nextID *int, sharedMap map[string]string) {
+	if len(raw) == 0 || nextID == nil || sharedMap == nil {
+		return
+	}
+	sc := newXMLScanner(raw)
+	for sc.next() {
+		if (sc.kind != xmlStart && sc.kind != xmlSelfClose) || !sc.isLocal("cTn") {
+			continue
+		}
+		vs, ve, ok := pptxFindXMLTagAttrValueRange(raw[sc.tagStart:sc.pos], "id")
+		if !ok {
+			continue
+		}
+		oldID := string(raw[sc.tagStart+vs : sc.tagStart+ve])
+		if oldID != "" {
+			if _, exists := sharedMap[oldID]; !exists {
+				sharedMap[oldID] = strconv.Itoa(*nextID)
+				*nextID++
+			}
+		}
+	}
+}
+
+// pptxReindexTimingParIDsWithMap 结合可选跨节点共享ID映射表重编<p:cTn id="...">并同步重映射所有<p:tn val="...">引用
+// 入参: raw 原始<p:par>XML字节, nextID 唯一时间节点ID计数器指针, sharedMap 可选跨节点旧ID到新ID映射表
+// 返回: []byte 重编ID与引用后的XML字节
+func pptxReindexTimingParIDsWithMap(raw []byte, nextID *int, sharedMap map[string]string) []byte {
+	if len(raw) == 0 || nextID == nil {
+		return raw
+	}
+	type attrRep struct {
+		start int
+		end   int
+		val   string
+	}
+	var reps []attrRep
+	idMap := make(map[string]string, len(sharedMap)+8)
+	for k, v := range sharedMap {
+		idMap[k] = v
+	}
+	usedShared := make(map[string]bool)
+	sc := newXMLScanner(raw)
+	for sc.next() {
+		if (sc.kind != xmlStart && sc.kind != xmlSelfClose) || !sc.isLocal("cTn") {
+			continue
+		}
+		vs, ve, ok := pptxFindXMLTagAttrValueRange(raw[sc.tagStart:sc.pos], "id")
+		if !ok {
+			continue
+		}
+		absStart := sc.tagStart + vs
+		absEnd := sc.tagStart + ve
+		oldID := string(raw[absStart:absEnd])
+		var newID string
+		if oldID != "" && sharedMap != nil {
+			if mapped, exists := sharedMap[oldID]; exists && !usedShared[oldID] {
+				newID = mapped
+				usedShared[oldID] = true
+			}
+		}
+		if newID == "" {
+			newID = strconv.Itoa(*nextID)
+			*nextID++
+			if oldID != "" {
+				idMap[oldID] = newID
+			}
+		}
+		reps = append(reps, attrRep{start: absStart, end: absEnd, val: newID})
+	}
+	if len(reps) == 0 && len(idMap) == 0 {
+		return raw
+	}
+	if len(idMap) > 0 {
+		sc2 := newXMLScanner(raw)
+		for sc2.next() {
+			if (sc2.kind != xmlStart && sc2.kind != xmlSelfClose) || !sc2.isLocal("tn") {
+				continue
+			}
+			vs, ve, ok := pptxFindXMLTagAttrValueRange(raw[sc2.tagStart:sc2.pos], "val")
+			if !ok {
+				continue
+			}
+			absStart := sc2.tagStart + vs
+			absEnd := sc2.tagStart + ve
+			oldRef := string(raw[absStart:absEnd])
+			if newID, exists := idMap[oldRef]; exists {
+				reps = append(reps, attrRep{start: absStart, end: absEnd, val: newID})
+			}
+		}
+	}
+	if len(reps) == 0 {
+		return raw
+	}
+	sort.Slice(reps, func(i, j int) bool {
+		return reps[i].start < reps[j].start
+	})
+	out := make([]byte, 0, len(raw)+32)
+	cursor := 0
+	for _, r := range reps {
+		if r.start < cursor || r.end > len(raw) {
+			continue
+		}
+		out = append(out, raw[cursor:r.start]...)
+		out = append(out, r.val...)
+		cursor = r.end
+	}
+	return append(out, raw[cursor:]...)
+}
+
+// pptxTimingParIsInnerEffect 判断捕获的原始<p:par>XML是否属于内层效果节点（需由外层与中层<p:par>包裹）
+// 入参: raw 原始<p:par>XML字节
+// 返回: bool 是否为内层效果<p:par>
+func pptxTimingParIsInnerEffect(raw []byte) bool {
+	sc := newXMLScanner(raw)
+	for sc.next() {
+		if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("cTn") {
+			if sc.attrValue("presetClass") != "" || sc.attrValue("presetID") != "" {
+				return true
+			}
+			nt := sc.attrValue("nodeType")
+			return nt == "clickEffect" || nt == "withEffect" || nt == "afterEffect"
+		}
+	}
+	return false
+}
+
+// pptxAppendStructuredAnimInnerParXML 将单个结构化SlideAnimation序列化为内层效果<p:par>节点供并发与顺序时间组复用
 // 入参: buf 目标XML字节缓冲, anim 结构化动画配置, nextID 唯一时间节点ID计数器指针, addSound 注册动画音效回调
 // 返回: []byte 追加后的XML字节切片
-func pptxAppendStructuredAnimParXML(buf []byte, anim SlideAnimation, nextID *int, addSound func([]byte, string) (string, bool)) []byte {
+func pptxAppendStructuredAnimInnerParXML(buf []byte, anim SlideAnimation, nextID *int, addSound func([]byte, string) (string, bool)) []byte {
 	if anim.TargetShapeID == 0 {
 		return buf
 	}
@@ -4740,6 +6313,9 @@ func pptxAppendStructuredAnimParXML(buf []byte, anim SlideAnimation, nextID *int
 	case "path":
 		pClass = "path"
 	}
+	clrSpc := strings.TrimSpace(anim.ColorSpace)
+	clrDir := strings.TrimSpace(anim.ColorDirection)
+	hasColorAnim := anim.TargetColor != nil || anim.TargetSchemeColor != "" || anim.FromColor != nil || anim.FromSchemeColor != "" || anim.ByColor != nil || clrSpc != "" || clrDir != ""
 	presetID := anim.PresetID
 	if presetID <= 0 {
 		switch pClass {
@@ -4748,7 +6324,7 @@ func pptxAppendStructuredAnimParXML(buf []byte, anim SlideAnimation, nextID *int
 				presetID = 6
 			} else if anim.Angle != 0 {
 				presetID = 8
-			} else if anim.TargetColor != nil {
+			} else if hasColorAnim {
 				presetID = 19
 			} else {
 				presetID = 26
@@ -4766,7 +6342,7 @@ func pptxAppendStructuredAnimParXML(buf []byte, anim SlideAnimation, nextID *int
 				spec = pptxAnimPresetSpec{kind: "scale"}
 			} else if anim.Angle != 0 {
 				spec = pptxAnimPresetSpec{kind: "rot"}
-			} else if anim.TargetColor != nil {
+			} else if hasColorAnim {
 				spec = pptxAnimPresetSpec{kind: "color", attr: "fillcolor"}
 			} else {
 				spec = pptxAnimPresetSpec{kind: "opacity"}
@@ -4777,14 +6353,11 @@ func pptxAppendStructuredAnimParXML(buf []byte, anim SlideAnimation, nextID *int
 	}
 	presetSub, dirStr := pptxResolveAnimSubtypeAndDir(anim, spec.filter, spec.defaultDir)
 	nodeType := "clickEffect"
-	outerDelay := "indefinite"
 	switch strings.ToLower(strings.TrimSpace(anim.Trigger)) {
 	case "withprev", "witheffect":
 		nodeType = "withEffect"
-		outerDelay = "0"
 	case "afterprev", "aftereffect":
 		nodeType = "afterEffect"
-		outerDelay = "0"
 	}
 	dur := anim.DurationMs
 	if dur <= 0 {
@@ -4794,17 +6367,9 @@ func pptxAppendStructuredAnimParXML(buf []byte, anim SlideAnimation, nextID *int
 	if delay < 0 {
 		delay = 0
 	}
-	outerID := *nextID
-	midID := outerID + 1
-	effID := outerID + 2
-	*nextID += 3
+	effID := *nextID
+	*nextID++
 	buf = append(buf, `<p:par><p:cTn id="`...)
-	buf = strconv.AppendInt(buf, int64(outerID), 10)
-	buf = append(buf, `" fill="hold"><p:stCondLst><p:cond delay="`...)
-	buf = append(buf, outerDelay...)
-	buf = append(buf, `"/></p:stCondLst><p:childTnLst><p:par><p:cTn id="`...)
-	buf = strconv.AppendInt(buf, int64(midID), 10)
-	buf = append(buf, `" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst><p:par><p:cTn id="`...)
 	buf = strconv.AppendInt(buf, int64(effID), 10)
 	buf = append(buf, `" presetID="`...)
 	buf = strconv.AppendInt(buf, int64(presetID), 10)
@@ -4830,13 +6395,13 @@ func pptxAppendStructuredAnimParXML(buf []byte, anim SlideAnimation, nextID *int
 			itType = "lt"
 		}
 		pct := anim.IterateDelayPct
-		if pct <= 0 {
+		if !pptxIsFinite(pct) || pct <= 0 {
 			pct = 10.0
 		}
 		buf = append(buf, `<p:iterate type="`...)
 		buf = append(buf, itType...)
 		buf = append(buf, `"><p:tmPct val="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(pct*1000.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(pct, 1000.0), 10)
 		buf = append(buf, `"/></p:iterate>`...)
 	}
 	buf = append(buf, `<p:childTnLst>`...)
@@ -4872,20 +6437,100 @@ func pptxAppendStructuredAnimParXML(buf []byte, anim SlideAnimation, nextID *int
 		buf = append(buf, fml1...)
 		buf = append(buf, `"/></p:val></p:tav></p:tavLst></p:anim>`...)
 	}
+	appendAnimColorVal := func(tag string, clr *gfxgo.Color, scheme string) {
+		if clr == nil && scheme == "" {
+			return
+		}
+		buf = append(buf, '<')
+		buf = append(buf, tag...)
+		buf = append(buf, '>')
+		if scheme != "" {
+			buf = append(buf, `<a:schemeClr val="`...)
+			buf = appendXMLEscaped(buf, scheme)
+			buf = append(buf, `"/>`...)
+		} else if clr != nil {
+			buf = pptxAppendColorXML(buf, *clr)
+		}
+		buf = append(buf, `</`...)
+		buf = append(buf, tag...)
+		buf = append(buf, '>')
+	}
 	if pClass == "entr" {
 		appendVisibilitySet("visible", 0)
 	}
-	switch pClass {
-	case "path":
+	topTrack := SlideAnimTrack{
+		AttrName:  anim.AttrName,
+		CalcMode:  anim.CalcMode,
+		ValueType: anim.ValueType,
+		Keyframes: anim.Keyframes,
+	}
+	var effTracks []SlideAnimTrack
+	if len(anim.Tracks) > 0 {
+		effTracks = append([]SlideAnimTrack(nil), anim.Tracks...)
+		if anim.origTracksSig != "" && pptxAnimTracksSignature(anim.Tracks) == anim.origTracksSig && pptxAnimTrackSignature(topTrack) != anim.origTopTrackSig {
+			if len(topTrack.Keyframes) == 0 && len(effTracks) == 1 {
+				effTracks = nil
+			} else {
+				effTracks[0] = topTrack
+			}
+		}
+	} else if len(anim.Keyframes) > 0 {
+		effTracks = []SlideAnimTrack{topTrack}
+	}
+	hasExplicitPath := pClass == "path" || strings.TrimSpace(anim.PathData) != ""
+	dirChanged := anim.origDirKey != "" && pptxAnimDirectionKey(anim) != anim.origDirKey
+	tracksChanged := anim.origTracksSig == "" || pptxAnimTracksSignature(effTracks) != anim.origTracksSig
+	preferPresetDir := dirChanged && !tracksChanged && (spec.kind == "fly" || spec.kind == "filter" || spec.kind == "wheel")
+	if anim.CmdType != "" || anim.Command != "" {
+		cmdID := *nextID
+		*nextID++
+		ct := anim.CmdType
+		if ct == "" {
+			ct = "call"
+		}
+		buf = append(buf, `<p:cmd type="`...)
+		buf = appendXMLEscaped(buf, ct)
+		if anim.Command != "" {
+			buf = append(buf, `" cmd="`...)
+			buf = appendXMLEscaped(buf, anim.Command)
+		}
+		buf = append(buf, `"><p:cBhvr><p:cTn id="`...)
+		buf = strconv.AppendInt(buf, int64(cmdID), 10)
+		buf = append(buf, `" dur="`...)
+		buf = strconv.AppendInt(buf, int64(dur), 10)
+		buf = append(buf, `" fill="hold"`...)
+		buf = pptxAppendAnimCTnTimingAttrs(buf, anim)
+		buf = append(buf, `/>`...)
+		buf = pptxAppendAnimTargetXML(buf, anim)
+		buf = append(buf, `</p:cBhvr></p:cmd>`...)
+	} else if hasExplicitPath {
 		behID := *nextID
 		*nextID++
 		pathStr := anim.PathData
 		if pathStr == "" {
 			pathStr = "M 0 0 L 0.25 0 E"
 		}
-		buf = append(buf, `<p:animMotion origin="layout" path="`...)
+		origin := anim.MotionOrigin
+		if origin == "" {
+			origin = "layout"
+		}
+		editMode := anim.MotionPathEditMode
+		if editMode == "" {
+			editMode = "relative"
+		}
+		buf = append(buf, `<p:animMotion origin="`...)
+		buf = appendXMLEscaped(buf, origin)
+		buf = append(buf, `" path="`...)
 		buf = appendXMLEscaped(buf, pathStr)
-		buf = append(buf, `" pathEditMode="relative"><p:cBhvr><p:cTn id="`...)
+		buf = append(buf, `" pathEditMode="`...)
+		buf = appendXMLEscaped(buf, editMode)
+		buf = append(buf, '"')
+		if pptxIsFinite(anim.MotionRelAngle) && math.Abs(anim.MotionRelAngle) > 1e-6 {
+			buf = append(buf, ` rAng="`...)
+			buf = strconv.AppendInt(buf, pptxSafeScaledInt64(anim.MotionRelAngle, 60000.0), 10)
+			buf = append(buf, '"')
+		}
+		buf = append(buf, `><p:cBhvr><p:cTn id="`...)
 		buf = strconv.AppendInt(buf, int64(behID), 10)
 		buf = append(buf, `" dur="`...)
 		buf = strconv.AppendInt(buf, int64(dur), 10)
@@ -4894,7 +6539,174 @@ func pptxAppendStructuredAnimParXML(buf []byte, anim SlideAnimation, nextID *int
 		buf = append(buf, `/>`...)
 		buf = pptxAppendAnimTargetXML(buf, anim)
 		buf = append(buf, `</p:cBhvr></p:animMotion>`...)
-	default:
+	} else if len(effTracks) > 0 && !preferPresetDir {
+		for _, tr := range effTracks {
+			if len(tr.Keyframes) == 0 && tr.AttrName == "" {
+				continue
+			}
+			aid := *nextID
+			*nextID++
+			cm := tr.CalcMode
+			if cm == "" {
+				cm = "lin"
+			}
+			vt := tr.ValueType
+			if vt == "" {
+				vt = "num"
+			}
+			attr := tr.AttrName
+			if attr == "" {
+				attr = "style.opacity"
+			}
+			buf = append(buf, `<p:anim calcmode="`...)
+			buf = appendXMLEscaped(buf, cm)
+			buf = append(buf, `" valueType="`...)
+			buf = appendXMLEscaped(buf, vt)
+			buf = append(buf, `"><p:cBhvr additive="base"><p:cTn id="`...)
+			buf = strconv.AppendInt(buf, int64(aid), 10)
+			buf = append(buf, `" dur="`...)
+			buf = strconv.AppendInt(buf, int64(dur), 10)
+			buf = append(buf, `" fill="hold"`...)
+			buf = pptxAppendAnimCTnTimingAttrs(buf, anim)
+			buf = append(buf, `/>`...)
+			buf = pptxAppendAnimTargetXML(buf, anim)
+			buf = append(buf, `<p:attrNameLst><p:attrName>`...)
+			buf = appendXMLEscaped(buf, attr)
+			buf = append(buf, `</p:attrName></p:attrNameLst></p:cBhvr><p:tavLst>`...)
+			for _, kf := range tr.Keyframes {
+				tm := kf.Time
+				if tm == "" {
+					tm = "0"
+				}
+				buf = append(buf, `<p:tav tm="`...)
+				buf = appendXMLEscaped(buf, tm)
+				buf = append(buf, '"')
+				if kf.Formula != "" {
+					buf = append(buf, ` fmla="`...)
+					buf = appendXMLEscaped(buf, kf.Formula)
+					buf = append(buf, '"')
+				}
+				buf = append(buf, `><p:val>`...)
+				switch strings.ToLower(strings.TrimSpace(kf.ValueType)) {
+				case "flt":
+					buf = append(buf, `<p:fltVal val="`...)
+					buf = appendXMLEscaped(buf, kf.Value)
+					buf = append(buf, `"/>`...)
+				case "int":
+					buf = append(buf, `<p:intVal val="`...)
+					buf = appendXMLEscaped(buf, kf.Value)
+					buf = append(buf, `"/>`...)
+				case "bool":
+					buf = append(buf, `<p:boolVal val="`...)
+					buf = appendXMLEscaped(buf, kf.Value)
+					buf = append(buf, `"/>`...)
+				case "clr":
+					if kf.SchemeColor != "" {
+						buf = append(buf, `<p:clrVal><a:schemeClr val="`...)
+						buf = appendXMLEscaped(buf, kf.SchemeColor)
+						buf = append(buf, `"/></p:clrVal>`...)
+					} else {
+						hexVal := strings.TrimPrefix(strings.TrimSpace(kf.Value), "#")
+						if hexVal == "" {
+							hexVal = "000000"
+						}
+						buf = append(buf, `<p:clrVal><a:srgbClr val="`...)
+						buf = appendXMLEscaped(buf, hexVal)
+						buf = append(buf, `"/></p:clrVal>`...)
+					}
+				default:
+					buf = append(buf, `<p:strVal val="`...)
+					buf = appendXMLEscaped(buf, kf.Value)
+					buf = append(buf, `"/>`...)
+				}
+				buf = append(buf, `</p:val></p:tav>`...)
+			}
+			buf = append(buf, `</p:tavLst></p:anim>`...)
+		}
+	} else if anim.Filter != "" && !preferPresetDir && spec.kind != "color" && !hasColorAnim {
+		behID := *nextID
+		*nextID++
+		trDir := anim.Transition
+		if trDir == "" {
+			trDir = "in"
+			if pClass == "exit" {
+				trDir = "out"
+			}
+		}
+		buf = append(buf, `<p:animEffect transition="`...)
+		buf = appendXMLEscaped(buf, trDir)
+		buf = append(buf, `" filter="`...)
+		buf = appendXMLEscaped(buf, anim.Filter)
+		buf = append(buf, `"><p:cBhvr><p:cTn id="`...)
+		buf = strconv.AppendInt(buf, int64(behID), 10)
+		buf = append(buf, `" dur="`...)
+		buf = strconv.AppendInt(buf, int64(dur), 10)
+		buf = append(buf, `" fill="hold"`...)
+		buf = pptxAppendAnimCTnTimingAttrs(buf, anim)
+		buf = append(buf, `/>`...)
+		buf = pptxAppendAnimTargetXML(buf, anim)
+		buf = append(buf, `</p:cBhvr></p:animEffect>`...)
+	} else if spec.kind == "color" || hasColorAnim {
+		cid := *nextID
+		*nextID++
+		attr := anim.AttrName
+		if attr == "" {
+			attr = spec.attr
+		}
+		if attr == "" {
+			attr = "fillcolor"
+		}
+		effClrSpc := clrSpc
+		if effClrSpc == "" {
+			effClrSpc = "rgb"
+		}
+		buf = append(buf, `<p:animClr clrSpc="`...)
+		buf = appendXMLEscaped(buf, effClrSpc)
+		buf = append(buf, '"')
+		if clrDir != "" {
+			buf = append(buf, ` dir="`...)
+			buf = appendXMLEscaped(buf, clrDir)
+			buf = append(buf, '"')
+		}
+		buf = append(buf, `><p:cBhvr><p:cTn id="`...)
+		buf = strconv.AppendInt(buf, int64(cid), 10)
+		buf = append(buf, `" dur="`...)
+		buf = strconv.AppendInt(buf, int64(dur), 10)
+		buf = append(buf, `" fill="hold"`...)
+		buf = pptxAppendAnimCTnTimingAttrs(buf, anim)
+		buf = append(buf, `/>`...)
+		buf = pptxAppendAnimTargetXML(buf, anim)
+		buf = append(buf, `<p:attrNameLst><p:attrName>`...)
+		buf = appendXMLEscaped(buf, attr)
+		buf = append(buf, `</p:attrName></p:attrNameLst></p:cBhvr>`...)
+		if anim.ByColor != nil {
+			if strings.EqualFold(effClrSpc, "hsl") {
+				buf = append(buf, `<p:by><p:hsl h="`...)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(anim.ByColor[0], 60000.0), 10)
+				buf = append(buf, `" s="`...)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(anim.ByColor[1], 100000.0), 10)
+				buf = append(buf, `" l="`...)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(anim.ByColor[2], 100000.0), 10)
+				buf = append(buf, `"/></p:by>`...)
+			} else {
+				buf = append(buf, `<p:by><p:rgb r="`...)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(anim.ByColor[0], 100000.0), 10)
+				buf = append(buf, `" g="`...)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(anim.ByColor[1], 100000.0), 10)
+				buf = append(buf, `" b="`...)
+				buf = strconv.AppendInt(buf, pptxSafeScaledInt64(anim.ByColor[2], 100000.0), 10)
+				buf = append(buf, `"/></p:by>`...)
+			}
+		}
+		appendAnimColorVal("p:from", anim.FromColor, anim.FromSchemeColor)
+		if anim.TargetColor != nil || anim.TargetSchemeColor != "" {
+			appendAnimColorVal("p:to", anim.TargetColor, anim.TargetSchemeColor)
+		} else if anim.ByColor == nil {
+			defClr := rgb8Color(0xED, 0x7D, 0x31)
+			appendAnimColorVal("p:to", &defClr, "")
+		}
+		buf = append(buf, `</p:animClr>`...)
+	} else {
 		switch spec.kind {
 		case "appear":
 		case "fly":
@@ -4937,6 +6749,12 @@ func pptxAppendStructuredAnimParXML(buf []byte, anim SlideAnimation, nextID *int
 			*nextID++
 			bx := anim.ByX
 			by := anim.ByY
+			if !pptxIsFinite(bx) {
+				bx = 0
+			}
+			if !pptxIsFinite(by) {
+				by = 0
+			}
 			if bx == 0 && by == 0 {
 				bx, by = 1.5, 1.5
 			} else if bx == 0 {
@@ -4953,19 +6771,19 @@ func pptxAppendStructuredAnimParXML(buf []byte, anim SlideAnimation, nextID *int
 			buf = append(buf, `/>`...)
 			buf = pptxAppendAnimTargetXML(buf, anim)
 			buf = append(buf, `</p:cBhvr><p:by x="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(bx*100000.0)), 10)
+			buf = strconv.AppendInt(buf, pptxSafeScaledInt64(bx, 100000.0), 10)
 			buf = append(buf, `" y="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(by*100000.0)), 10)
+			buf = strconv.AppendInt(buf, pptxSafeScaledInt64(by, 100000.0), 10)
 			buf = append(buf, `"/></p:animScale>`...)
 		case "rot":
 			rid := *nextID
 			*nextID++
 			ang := anim.Angle
-			if ang == 0 {
+			if !pptxIsFinite(ang) || ang == 0 {
 				ang = 360.0
 			}
 			buf = append(buf, `<p:animRot by="`...)
-			buf = strconv.AppendInt(buf, int64(math.Round(ang*60000.0)), 10)
+			buf = strconv.AppendInt(buf, pptxSafeScaledInt64(ang, 60000.0), 10)
 			buf = append(buf, `"><p:cBhvr><p:cTn id="`...)
 			buf = strconv.AppendInt(buf, int64(rid), 10)
 			buf = append(buf, `" dur="`...)
@@ -4975,28 +6793,6 @@ func pptxAppendStructuredAnimParXML(buf []byte, anim SlideAnimation, nextID *int
 			buf = append(buf, `/>`...)
 			buf = pptxAppendAnimTargetXML(buf, anim)
 			buf = append(buf, `</p:cBhvr></p:animRot>`...)
-		case "color":
-			cid := *nextID
-			*nextID++
-			attr := spec.attr
-			if attr == "" {
-				attr = "fillcolor"
-			}
-			clr := rgb8Color(0xED, 0x7D, 0x31)
-			if anim.TargetColor != nil {
-				clr = *anim.TargetColor
-			}
-			buf = append(buf, `<p:animClr clrSpc="rgb"><p:cBhvr><p:cTn id="`...)
-			buf = strconv.AppendInt(buf, int64(cid), 10)
-			buf = append(buf, `" dur="`...)
-			buf = strconv.AppendInt(buf, int64(dur), 10)
-			buf = append(buf, `" fill="hold"`...)
-			buf = pptxAppendAnimCTnTimingAttrs(buf, anim)
-			buf = append(buf, `/>`...)
-			buf = pptxAppendAnimTargetXML(buf, anim)
-			buf = append(buf, `<p:attrNameLst><p:attrName>`+attr+`</p:attrName></p:attrNameLst></p:cBhvr><p:to><a:srgbClr val="`...)
-			buf = append(buf, formatHexRGB(clr)...)
-			buf = append(buf, `"/></p:to></p:animClr>`...)
 		case "opacity":
 			appendAnimFormula("style.opacity", "1", "0.5")
 		case "pulse":
@@ -5047,22 +6843,27 @@ func pptxAppendStructuredAnimParXML(buf []byte, anim SlideAnimation, nextID *int
 	case "dim":
 		dimID := *nextID
 		*nextID++
-		dc := rgb8Color(0xA6, 0xA6, 0xA6)
-		if anim.DimColor != nil {
-			dc = *anim.DimColor
-		}
 		buf = append(buf, `<p:set><p:cBhvr><p:cTn id="`...)
 		buf = strconv.AppendInt(buf, int64(dimID), 10)
 		buf = append(buf, `" dur="1" fill="hold"><p:stCondLst><p:cond delay="`...)
 		buf = strconv.AppendInt(buf, int64(dur), 10)
 		buf = append(buf, `"/></p:stCondLst></p:cTn>`...)
 		buf = pptxAppendAnimTargetXML(buf, anim)
-		buf = append(buf, `<p:attrNameLst><p:attrName>fillcolor</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:clrVal><a:srgbClr val="`...)
-		buf = append(buf, formatHexRGB(dc)...)
-		buf = append(buf, `"/></p:clrVal></p:to></p:set>`...)
+		buf = append(buf, `<p:attrNameLst><p:attrName>fillcolor</p:attrName></p:attrNameLst></p:cBhvr><p:to>`...)
+		if anim.DimSchemeColor != "" {
+			appendAnimColorVal("p:clrVal", nil, anim.DimSchemeColor)
+		} else {
+			dc := rgb8Color(0xA6, 0xA6, 0xA6)
+			if anim.DimColor != nil {
+				dc = *anim.DimColor
+			}
+			appendAnimColorVal("p:clrVal", &dc, "")
+		}
+		buf = append(buf, `</p:to></p:set>`...)
 	}
 	if len(anim.SoundData) > 0 && addSound != nil {
-		if sndRID, ok := addSound(anim.SoundData, path.Ext(anim.SoundName)); ok {
+		sndFmt := strings.TrimPrefix(path.Ext(anim.SoundName), ".")
+		if sndRID, ok := addSound(anim.SoundData, sndFmt); ok {
 			sndName := anim.SoundName
 			if sndName == "" {
 				sndName = "sound.wav"
@@ -5078,7 +6879,7 @@ func pptxAppendStructuredAnimParXML(buf []byte, anim SlideAnimation, nextID *int
 			buf = append(buf, `"/></p:tgtEl></p:cMediaNode></p:audio>`...)
 		}
 	}
-	return append(buf, `</p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par>`...)
+	return append(buf, `</p:childTnLst></p:cTn></p:par>`...)
 }
 
 // pptxAppendMediaPlaySeqParXML 将单个音视频媒体播放命令序列化为<p:par>序列节点
@@ -5125,14 +6926,14 @@ func pptxAppendMediaNodeXML(buf []byte, it pptxWriteMediaTiming, nextID *int) []
 	}
 	mediaID := *nextID
 	*nextID++
-	vol := 80000
+	vol := int64(80000)
 	if it.hasVolume {
-		vol = int(math.Round(clamp01(it.volume) * 100000.0))
+		vol = pptxSafeClamp01Pct(it.volume)
 	}
 	buf = append(buf, '<')
 	buf = append(buf, tag...)
 	buf = append(buf, `><p:cMediaNode vol="`...)
-	buf = strconv.AppendInt(buf, int64(vol), 10)
+	buf = strconv.AppendInt(buf, vol, 10)
 	buf = append(buf, '"')
 	if it.hideDuringShow {
 		buf = append(buf, ` showWhenStopped="0"`...)
@@ -5170,10 +6971,10 @@ func pptxAppendMediaNodeXML(buf []byte, it pptxWriteMediaTiming, nextID *int) []
 	return append(buf, '>')
 }
 
-// pptxAppendTimingXML 将结构化对象动画（含主时间轴、交互式触发器序列、音效与p:bldLst）与音视频媒体播放配置合并序列化为标准<p:timing>节点
-// 入参: buf 目标XML字节缓冲, anims 结构化对象动画列表, items 媒体时间轴播放配置列表, addSound 注册动画音效回调
+// pptxAppendTimingXMLWithRaw 合并序列化结构化对象动画与未修改动画的原始<p:par>XML以实现部分修改无损保留
+// 入参: buf 目标XML字节缓冲, anims 结构化对象动画列表, items 媒体时间轴播放配置列表, timingRels 源时间轴关系列表, timingParts 源时间轴自包含部件映射, srcPart 源幻灯片路径, addRawRel 注册关系回调, addSound 注册动画音效回调
 // 返回: []byte 追加后的XML字节切片
-func pptxAppendTimingXML(buf []byte, anims []SlideAnimation, items []pptxWriteMediaTiming, addSound func([]byte, string) (string, bool)) []byte {
+func pptxAppendTimingXMLWithRaw(buf []byte, anims []SlideAnimation, items []pptxWriteMediaTiming, timingRels []opcRel, timingParts map[string]OPCPart, srcPart string, addRawRel func(string, opcRel, map[string]OPCPart) string, addSound func([]byte, string) (string, bool)) []byte {
 	if len(anims) == 0 && len(items) == 0 {
 		return buf
 	}
@@ -5190,20 +6991,130 @@ func pptxAppendTimingXML(buf []byte, anims []SlideAnimation, items []pptxWriteMe
 			mainAnims = append(mainAnims, a)
 		}
 	}
-	buf = append(buf, `<p:timing xmlns:p14="`...)
-	buf = append(buf, pptxNSP14...)
-	buf = append(buf, `"><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst>`...)
+	type preparedAnim struct {
+		anim        SlideAnimation
+		rawRemapped []byte
+		rawIsInner  bool
+		hasRaw      bool
+	}
+	prepareList := func(list []SlideAnimation) []preparedAnim {
+		res := make([]preparedAnim, len(list))
+		for i, a := range list {
+			item := preparedAnim{anim: a}
+			if len(a.rawParXML) > 0 && a.origSnap != "" && pptxSingleAnimationSignature(a) == a.origSnap {
+				if remapped, ok := pptxRemapTimingRawXMLChecked(a.rawParXML, timingRels, timingParts, srcPart, addRawRel); ok {
+					item.rawRemapped = remapped
+					item.rawIsInner = pptxTimingParIsInnerEffect(remapped)
+					item.hasRaw = true
+				}
+			}
+			res[i] = item
+		}
+		return res
+	}
+	mainPrep := prepareList(mainAnims)
+	trigPreps := make(map[uint32][]preparedAnim, len(trigOrder))
+	for _, tid := range trigOrder {
+		trigPreps[tid] = prepareList(trigGroups[tid])
+	}
+	sharedRawIDMap := make(map[string]string)
 	nextID := 2
 	seqID := nextID
 	nextID++
+	prescanNext := 1000000 + len(anims)*64
+	for _, it := range mainPrep {
+		if it.hasRaw {
+			pptxScanTimingParCTnIDs(it.rawRemapped, &prescanNext, sharedRawIDMap)
+		}
+	}
+	for _, tid := range trigOrder {
+		for _, it := range trigPreps[tid] {
+			if it.hasRaw {
+				pptxScanTimingParCTnIDs(it.rawRemapped, &prescanNext, sharedRawIDMap)
+			}
+		}
+	}
+	appendGroupedAnims := func(dst []byte, items []preparedAnim, idPtr *int) []byte {
+		outerOpen := false
+		midOpen := false
+		closeMid := func() {
+			if midOpen {
+				dst = append(dst, `</p:childTnLst></p:cTn></p:par>`...)
+				midOpen = false
+			}
+		}
+		closeOuter := func() {
+			closeMid()
+			if outerOpen {
+				dst = append(dst, `</p:childTnLst></p:cTn></p:par>`...)
+				outerOpen = false
+			}
+		}
+		openOuter := func(delay string) {
+			oid := *idPtr
+			*idPtr++
+			dst = append(dst, `<p:par><p:cTn id="`...)
+			dst = strconv.AppendInt(dst, int64(oid), 10)
+			dst = append(dst, `" fill="hold"><p:stCondLst><p:cond delay="`...)
+			dst = append(dst, delay...)
+			dst = append(dst, `"/></p:stCondLst><p:childTnLst>`...)
+			outerOpen = true
+		}
+		openMid := func() {
+			mid := *idPtr
+			*idPtr++
+			dst = append(dst, `<p:par><p:cTn id="`...)
+			dst = strconv.AppendInt(dst, int64(mid), 10)
+			dst = append(dst, `" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst>`...)
+			midOpen = true
+		}
+		for _, it := range items {
+			if it.hasRaw && !it.rawIsInner {
+				closeOuter()
+				dst = append(dst, pptxReindexTimingParIDsWithMap(it.rawRemapped, idPtr, sharedRawIDMap)...)
+				continue
+			}
+			if !it.hasRaw && it.anim.TargetShapeID == 0 {
+				continue
+			}
+			trig := strings.ToLower(strings.TrimSpace(it.anim.Trigger))
+			switch trig {
+			case "withprev", "witheffect":
+				if !outerOpen {
+					openOuter("0")
+				}
+				if !midOpen {
+					openMid()
+				}
+			case "afterprev", "aftereffect":
+				if !outerOpen {
+					openOuter("0")
+				}
+				closeMid()
+				openMid()
+			default:
+				closeOuter()
+				openOuter("indefinite")
+				openMid()
+			}
+			if it.hasRaw {
+				dst = append(dst, pptxReindexTimingParIDsWithMap(it.rawRemapped, idPtr, sharedRawIDMap)...)
+			} else {
+				dst = pptxAppendStructuredAnimInnerParXML(dst, it.anim, idPtr, addSound)
+			}
+		}
+		closeOuter()
+		return dst
+	}
+	buf = append(buf, `<p:timing xmlns:p14="`...)
+	buf = append(buf, pptxNSP14...)
+	buf = append(buf, `"><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst>`...)
 	buf = append(buf, `<p:seq concurrent="1" nextAc="seek"><p:cTn id="`...)
 	buf = strconv.AppendInt(buf, int64(seqID), 10)
 	buf = append(buf, `" dur="indefinite" nodeType="mainSeq"`...)
-	if len(mainAnims) > 0 || len(items) > 0 {
+	if len(mainPrep) > 0 || len(items) > 0 {
 		buf = append(buf, `><p:childTnLst>`...)
-		for _, anim := range mainAnims {
-			buf = pptxAppendStructuredAnimParXML(buf, anim, &nextID, addSound)
-		}
+		buf = appendGroupedAnims(buf, mainPrep, &nextID)
 		for _, it := range items {
 			buf = pptxAppendMediaPlaySeqParXML(buf, it, &nextID)
 		}
@@ -5220,12 +7131,13 @@ func pptxAppendTimingXML(buf []byte, anims []SlideAnimation, items []pptxWriteMe
 		buf = append(buf, `" restart="whenNotActive" fill="hold" evtFilter="cancelBubble" nodeType="interactiveSeq"><p:stCondLst><p:cond evt="onClick" delay="0"><p:tgtEl><p:spTgt spid="`...)
 		buf = strconv.AppendUint(buf, uint64(trigID), 10)
 		buf = append(buf, `"/></p:tgtEl></p:cond></p:stCondLst><p:childTnLst>`...)
-		for _, anim := range trigGroups[trigID] {
-			buf = pptxAppendStructuredAnimParXML(buf, anim, &nextID, addSound)
-		}
+		buf = appendGroupedAnims(buf, trigPreps[trigID], &nextID)
 		buf = append(buf, `</p:childTnLst></p:cTn><p:nextCondLst><p:cond evt="onClick" delay="0"><p:tgtEl><p:spTgt spid="`...)
 		buf = strconv.AppendUint(buf, uint64(trigID), 10)
 		buf = append(buf, `"/></p:tgtEl></p:cond></p:nextCondLst></p:seq>`...)
+	}
+	if nextID < prescanNext {
+		nextID = prescanNext
 	}
 	for _, it := range items {
 		buf = pptxAppendMediaNodeXML(buf, it, &nextID)
@@ -5267,102 +7179,407 @@ func pptxAppendTimingXML(buf []byte, anims []SlideAnimation, items []pptxWriteMe
 	return append(buf, `</p:timing>`...)
 }
 
-// pptxRemapTimingRawXML 重映射原始<p:timing>XML片段内引用的音效或外部关系ID以防重写后动画音效断链
-// 入参: raw 原始<p:timing>XML字节, rels 关联的原始关系列表, srcPart 源幻灯片部件路径, addRawRel 注册关系回调
-// 返回: []byte 关系重映射后的<p:timing>XML字节
-func pptxRemapTimingRawXML(raw []byte, rels []opcRel, srcPart string, addRawRel func(string, opcRel, map[string]OPCPart) string) []byte {
-	if len(raw) == 0 || len(rels) == 0 || addRawRel == nil {
-		return raw
-	}
-	ridMap := make(map[string]string, len(rels))
-	for _, r := range rels {
-		if r.ID != "" {
-			ridMap[r.ID] = addRawRel(srcPart, r, nil)
-		}
-	}
-	if len(ridMap) == 0 {
-		return raw
-	}
-	return pptxRewriteRawGraphicXML(raw, 0, ridMap)
-}
-
-// pptxInjectMediaIntoTimingRawXML 在保留原始<p:timing>对象动画的基础上无损注入新增音视频媒体节点
-// 入参: raw 原始<p:timing>XML字节, items 当前幻灯片全部音视频时间轴配置
-// 返回: []byte 合并注入后的<p:timing>XML字节, bool 是否成功注入
-func pptxInjectMediaIntoTimingRawXML(raw []byte, items []pptxWriteMediaTiming) ([]byte, bool) {
-	if len(raw) == 0 || len(items) == 0 {
+// pptxRemapTimingRawXMLChecked 重映射原始<p:timing>XML片段内引用的音效或外部关系ID，若存在无法解析的悬空关系则返回false
+// 入参: raw 原始<p:timing>XML字节, rels 关联的原始关系列表, parts 关联的自包含部件映射, srcPart 源幻灯片部件路径, addRawRel 注册关系回调
+// 返回: []byte 关系重映射后的<p:timing>XML字节, bool 全部关系ID是否均已成功解析
+func pptxRemapTimingRawXMLChecked(raw []byte, rels []opcRel, parts map[string]OPCPart, srcPart string, addRawRel func(string, opcRel, map[string]OPCPart) string) ([]byte, bool) {
+	if len(raw) == 0 {
 		return raw, true
 	}
+	referenced := pptxExtractRelIDsFromXML(raw)
+	if len(referenced) == 0 {
+		return raw, true
+	}
+	if len(rels) == 0 || addRawRel == nil {
+		return nil, false
+	}
+	byID := make(map[string]opcRel, len(rels))
+	for _, r := range rels {
+		if r.ID != "" {
+			byID[r.ID] = r
+		}
+	}
+	ridMap := make(map[string]string, len(referenced))
+	for _, oldID := range referenced {
+		r, exists := byID[oldID]
+		if !exists {
+			return nil, false
+		}
+		newID := addRawRel(srcPart, r, parts)
+		if newID == "" {
+			return nil, false
+		}
+		ridMap[oldID] = newID
+	}
+	return pptxRewriteRawGraphicXML(raw, 0, ridMap), true
+}
+
+// pptxInjectMediaIntoTimingRawXML 在保留原始<p:timing>对象动画的基础上同步新增、修改与删除的音视频媒体节点
+// 入参: raw 原始<p:timing>XML字节, items 当前幻灯片全部音视频时间轴配置
+// 返回: []byte 同步后的<p:timing>XML字节（全为空时返回nil）, bool 是否成功同步
+func pptxInjectMediaIntoTimingRawXML(raw []byte, items []pptxWriteMediaTiming) ([]byte, bool) {
+	if len(raw) == 0 {
+		return raw, true
+	}
+	type rawSpan struct {
+		start int
+		end   int
+	}
+	type rawMediaNode struct {
+		start            int
+		end              int
+		depth            int
+		stCondDepth      int
+		kind             string
+		spid             uint32
+		autoPlay         bool
+		loop             bool
+		hasVolume        bool
+		volume           float64
+		playAcrossSlides bool
+		hideDuringShow   bool
+	}
+	type rawMainPar struct {
+		start       int
+		end         int
+		depth       int
+		isMediaCall bool
+		spids       map[uint32]bool
+	}
 	maxID := 2
-	existingMedia := make(map[uint32]bool)
+	var mediaNodes []rawMediaNode
+	var mediaStack []rawMediaNode
+	var mainPars []rawMainPar
+	var curPar *rawMainPar
+	depth := 0
+	mainSeqDepth := -1
+	mainSeqChildDepth := -1
+	hasInteractiveSeq := false
 	sc := newXMLScanner(raw)
-	inMedia := 0
 	for sc.next() {
 		switch sc.kind {
 		case xmlStart, xmlSelfClose:
-			if sc.isLocal("cTn") {
+			loc := string(sc.local)
+			if loc == "cTn" {
 				if id, ok := parseIntBytes(attrOrEmpty(sc, "id")); ok && int(id) > maxID {
 					maxID = int(id)
 				}
+				nt := sc.attrValue("nodeType")
+				if nt == "mainSeq" && mainSeqDepth < 0 && sc.kind == xmlStart {
+					mainSeqDepth = depth + 1
+				} else if nt == "interactiveSeq" {
+					hasInteractiveSeq = true
+				}
 			}
-			if sc.isLocal("audio") || sc.isLocal("video") {
+			if loc == "childTnLst" && sc.kind == xmlStart && mainSeqDepth > 0 && depth == mainSeqDepth && mainSeqChildDepth < 0 {
+				mainSeqChildDepth = depth + 1
+			}
+			if loc == "par" && sc.kind == xmlStart && mainSeqChildDepth > 0 && depth == mainSeqChildDepth && curPar == nil {
+				mainPars = append(mainPars, rawMainPar{
+					start: sc.tagStart,
+					depth: depth + 1,
+					spids: make(map[uint32]bool),
+				})
+				curPar = &mainPars[len(mainPars)-1]
+			}
+			if curPar != nil {
+				if loc == "cTn" && strings.EqualFold(sc.attrValue("presetClass"), "mediacall") {
+					curPar.isMediaCall = true
+				} else if loc == "cmd" {
+					cmdStr := strings.ToLower(strings.TrimSpace(sc.attrValue("cmd")))
+					if strings.HasPrefix(cmdStr, "play") || strings.HasPrefix(cmdStr, "pause") || strings.HasPrefix(cmdStr, "stop") || strings.HasPrefix(cmdStr, "togglepause") {
+						curPar.isMediaCall = true
+					}
+				} else if loc == "spTgt" {
+					if spid := pptxParseShapeID(sc.attrValue("spid")); spid > 0 {
+						curPar.spids[spid] = true
+					}
+				}
+			}
+			if loc == "audio" || loc == "video" {
 				if sc.kind == xmlStart {
-					inMedia++
+					mediaStack = append(mediaStack, rawMediaNode{
+						start: sc.tagStart,
+						depth: depth + 1,
+						kind:  loc,
+					})
+				}
+			} else if len(mediaStack) > 0 {
+				top := &mediaStack[len(mediaStack)-1]
+				switch loc {
+				case "cMediaNode":
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "vol")); ok {
+						top.hasVolume = true
+						top.volume = clamp01(v / 100000.0)
+					}
+					if sws, ok := sc.attrString("showWhenStopped"); ok && !parseXMLBoolAttr(sws) {
+						top.hideDuringShow = true
+					}
+					if ns, ok := parseIntBytes(attrOrEmpty(sc, "numSld")); ok && ns > 1 {
+						top.playAcrossSlides = true
+					}
+				case "stCondLst":
+					if sc.kind == xmlStart && top.stCondDepth == 0 {
+						top.stCondDepth = depth + 1
+					}
+				case "cTn":
+					if rc := sc.attrValue("repeatCount"); strings.EqualFold(rc, "indefinite") {
+						top.loop = true
+					}
+					if nt := sc.attrValue("nodeType"); nt == "withEffect" || nt == "afterEffect" {
+						top.autoPlay = true
+					}
+				case "cond":
+					if top.stCondDepth > 0 && sc.attrValue("evt") == "" && sc.attrValue("delay") == "0" {
+						top.autoPlay = true
+					}
+				case "spTgt":
+					if spid := pptxParseShapeID(sc.attrValue("spid")); spid > 0 {
+						top.spid = spid
+					}
 				}
 			}
-			if inMedia > 0 && sc.isLocal("spTgt") {
-				if spid := pptxParseShapeID(sc.attrValue("spid")); spid > 0 {
-					existingMedia[spid] = true
-				}
+			if sc.kind == xmlStart {
+				depth++
 			}
 		case xmlEnd:
-			if (sc.isLocal("audio") || sc.isLocal("video")) && inMedia > 0 {
-				inMedia--
+			if len(mediaStack) > 0 {
+				top := &mediaStack[len(mediaStack)-1]
+				if top.stCondDepth > 0 && depth == top.stCondDepth {
+					top.stCondDepth = 0
+				}
+				if top.depth == depth && (sc.isLocal("audio") || sc.isLocal("video")) {
+					top.end = sc.pos
+					if top.spid > 0 {
+						mediaNodes = append(mediaNodes, *top)
+					}
+					mediaStack = mediaStack[:len(mediaStack)-1]
+				}
 			}
+			if curPar != nil && depth == curPar.depth && sc.isLocal("par") {
+				curPar.end = sc.pos
+				curPar = nil
+			}
+			if depth == mainSeqChildDepth && sc.isLocal("childTnLst") {
+				mainSeqChildDepth = -1
+			}
+			if depth == mainSeqDepth && sc.isLocal("cTn") {
+				mainSeqDepth = -1
+			}
+			depth--
 		}
 	}
-	var missing []pptxWriteMediaTiming
+	rawBySpid := make(map[uint32]rawMediaNode, len(mediaNodes))
+	for _, mn := range mediaNodes {
+		rawBySpid[mn.spid] = mn
+	}
+	curBySpid := make(map[uint32]pptxWriteMediaTiming, len(items))
 	for _, it := range items {
-		if !existingMedia[it.shapeID] {
-			missing = append(missing, it)
+		curBySpid[it.shapeID] = it
+	}
+	effVol := func(hasVol bool, vol float64) float64 {
+		if hasVol {
+			return clamp01(vol)
+		}
+		return 0.8
+	}
+	removeSpids := make(map[uint32]bool)
+	for spid := range rawBySpid {
+		if _, ok := curBySpid[spid]; !ok {
+			removeSpids[spid] = true
 		}
 	}
-	if len(missing) == 0 {
+	var toAdd []pptxWriteMediaTiming
+	for _, it := range items {
+		rm, exists := rawBySpid[it.shapeID]
+		if !exists {
+			toAdd = append(toAdd, it)
+			continue
+		}
+		same := rm.kind == it.kind &&
+			rm.autoPlay == it.autoPlay &&
+			rm.loop == it.loop &&
+			rm.playAcrossSlides == it.playAcrossSlides &&
+			rm.hideDuringShow == it.hideDuringShow &&
+			math.Abs(effVol(rm.hasVolume, rm.volume)-effVol(it.hasVolume, it.volume)) <= 1e-4
+		if !same {
+			removeSpids[it.shapeID] = true
+			toAdd = append(toAdd, it)
+		}
+	}
+	if len(removeSpids) == 0 && len(toAdd) == 0 {
 		return raw, true
 	}
+	baseRaw := raw
+	keptMainPars := 0
+	keptMediaNodes := 0
+	if len(removeSpids) > 0 {
+		var delSpans []rawSpan
+		for _, mn := range mediaNodes {
+			if removeSpids[mn.spid] && mn.end > mn.start {
+				delSpans = append(delSpans, rawSpan{start: mn.start, end: mn.end})
+			} else {
+				keptMediaNodes++
+			}
+		}
+		for _, mp := range mainPars {
+			shouldDrop := false
+			if mp.isMediaCall && len(mp.spids) > 0 && mp.end > mp.start {
+				allRemoved := true
+				for spid := range mp.spids {
+					if !removeSpids[spid] {
+						allRemoved = false
+						break
+					}
+				}
+				shouldDrop = allRemoved
+			}
+			if shouldDrop {
+				delSpans = append(delSpans, rawSpan{start: mp.start, end: mp.end})
+			} else {
+				keptMainPars++
+			}
+		}
+		if len(delSpans) > 0 {
+			sort.Slice(delSpans, func(i, j int) bool {
+				if delSpans[i].start != delSpans[j].start {
+					return delSpans[i].start < delSpans[j].start
+				}
+				return delSpans[i].end < delSpans[j].end
+			})
+			cleaned := make([]byte, 0, len(raw))
+			cursor := 0
+			for _, sp := range delSpans {
+				if sp.start < cursor {
+					if sp.end > cursor {
+						cursor = sp.end
+					}
+					continue
+				}
+				cleaned = append(cleaned, raw[cursor:sp.start]...)
+				cursor = sp.end
+			}
+			cleaned = append(cleaned, raw[cursor:]...)
+			type emptyLstFrame struct {
+				start    int
+				hasChild bool
+			}
+			var emptyFrames []emptyLstFrame
+			var emptySpans []rawSpan
+			scEmpty := newXMLScanner(cleaned)
+			for scEmpty.next() {
+				switch scEmpty.kind {
+				case xmlStart:
+					if len(emptyFrames) > 0 {
+						emptyFrames[len(emptyFrames)-1].hasChild = true
+					}
+					if scEmpty.isLocal("childTnLst") {
+						emptyFrames = append(emptyFrames, emptyLstFrame{start: scEmpty.tagStart})
+					}
+				case xmlSelfClose:
+					if scEmpty.isLocal("childTnLst") {
+						emptySpans = append(emptySpans, rawSpan{start: scEmpty.tagStart, end: scEmpty.pos})
+					} else if len(emptyFrames) > 0 {
+						emptyFrames[len(emptyFrames)-1].hasChild = true
+					}
+				case xmlEnd:
+					if scEmpty.isLocal("childTnLst") && len(emptyFrames) > 0 {
+						top := emptyFrames[len(emptyFrames)-1]
+						emptyFrames = emptyFrames[:len(emptyFrames)-1]
+						if !top.hasChild {
+							emptySpans = append(emptySpans, rawSpan{start: top.start, end: scEmpty.pos})
+						}
+					}
+				}
+			}
+			if len(emptySpans) > 0 {
+				sort.Slice(emptySpans, func(i, j int) bool {
+					if emptySpans[i].start != emptySpans[j].start {
+						return emptySpans[i].start < emptySpans[j].start
+					}
+					return emptySpans[i].end < emptySpans[j].end
+				})
+				pruned := make([]byte, 0, len(cleaned))
+				pCur := 0
+				for _, sp := range emptySpans {
+					if sp.start < pCur {
+						if sp.end > pCur {
+							pCur = sp.end
+						}
+						continue
+					}
+					pruned = append(pruned, cleaned[pCur:sp.start]...)
+					pCur = sp.end
+				}
+				pruned = append(pruned, cleaned[pCur:]...)
+				cleaned = pruned
+			}
+			baseRaw = cleaned
+		}
+	} else {
+		keptMainPars = len(mainPars)
+		keptMediaNodes = len(mediaNodes)
+	}
+	if len(toAdd) == 0 {
+		if keptMainPars == 0 && keptMediaNodes == 0 && !hasInteractiveSeq {
+			return nil, true
+		}
+		return baseRaw, true
+	}
 	mainSeqClose := -1
+	mainSeqSelfStart := -1
+	mainSeqSelfEnd := -1
+	mainSeqSelfTag := ""
+	mainSeqOpenTag := ""
+	mainSeqCTnClose := -1
+	mainSeqSubTnStart := -1
+	mainSeqFound := false
 	tmRootClose := -1
-	sc2 := newXMLScanner(raw)
-	depth := 0
+	sc2 := newXMLScanner(baseRaw)
+	depth2 := 0
 	tmRootDepth := -1
-	mainSeqDepth := -1
+	mainSeqDepth2 := -1
 	for sc2.next() {
 		switch sc2.kind {
 		case xmlStart:
-			depth++
+			depth2++
 			if sc2.isLocal("cTn") {
 				nt := sc2.attrValue("nodeType")
 				if nt == "tmRoot" && tmRootDepth < 0 {
-					tmRootDepth = depth
-				} else if nt == "mainSeq" && mainSeqDepth < 0 {
-					mainSeqDepth = depth
+					tmRootDepth = depth2
+				} else if nt == "mainSeq" && !mainSeqFound {
+					mainSeqFound = true
+					mainSeqDepth2 = depth2
+					mainSeqOpenTag = string(sc2.rawName)
 				}
+			} else if mainSeqDepth2 > 0 && depth2 == mainSeqDepth2+1 && sc2.isLocal("subTnLst") && mainSeqSubTnStart < 0 {
+				mainSeqSubTnStart = sc2.tagStart
+			}
+		case xmlSelfClose:
+			if sc2.isLocal("cTn") && !mainSeqFound && sc2.attrValue("nodeType") == "mainSeq" {
+				mainSeqFound = true
+				mainSeqSelfStart = sc2.tagStart
+				mainSeqSelfEnd = sc2.pos
+				mainSeqSelfTag = string(sc2.rawName)
+			} else if mainSeqDepth2 > 0 && depth2 == mainSeqDepth2 && sc2.isLocal("subTnLst") && mainSeqSubTnStart < 0 {
+				mainSeqSubTnStart = sc2.tagStart
 			}
 		case xmlEnd:
 			if sc2.isLocal("childTnLst") {
-				if mainSeqDepth > 0 && depth == mainSeqDepth+1 && mainSeqClose < 0 {
+				if mainSeqDepth2 > 0 && depth2 == mainSeqDepth2+1 && mainSeqClose < 0 {
 					mainSeqClose = sc2.tagStart
-				} else if tmRootDepth > 0 && depth == tmRootDepth+1 {
+				} else if tmRootDepth > 0 && depth2 == tmRootDepth+1 {
 					tmRootClose = sc2.tagStart
 				}
 			}
-			if depth == mainSeqDepth {
-				mainSeqDepth = -1
+			if depth2 == mainSeqDepth2 {
+				mainSeqCTnClose = sc2.tagStart
+				mainSeqDepth2 = -1
 			}
-			if depth == tmRootDepth {
+			if depth2 == tmRootDepth {
 				tmRootDepth = -1
 			}
-			depth--
+			depth2--
 		}
 	}
 	if tmRootClose < 0 {
@@ -5370,25 +7587,75 @@ func pptxInjectMediaIntoTimingRawXML(raw []byte, items []pptxWriteMediaTiming) (
 	}
 	nextID := maxID + 1
 	var seqAdd []byte
-	for _, it := range missing {
+	for _, it := range toAdd {
 		seqAdd = pptxAppendMediaPlaySeqParXML(seqAdd, it, &nextID)
 	}
 	var mediaAdd []byte
-	for _, it := range missing {
+	for _, it := range toAdd {
 		mediaAdd = pptxAppendMediaNodeXML(mediaAdd, it, &nextID)
 	}
-	out := make([]byte, 0, len(raw)+len(seqAdd)+len(mediaAdd))
+	tagPrefix := func(rawTag string) string {
+		if idx := strings.IndexByte(rawTag, ':'); idx >= 0 {
+			return rawTag[:idx+1]
+		}
+		return ""
+	}
+	mainPatchStart := -1
+	mainPatchEnd := -1
+	var mainPatchRepl []byte
 	if mainSeqClose >= 0 && mainSeqClose < tmRootClose {
-		out = append(out, raw[:mainSeqClose]...)
-		out = append(out, seqAdd...)
-		out = append(out, raw[mainSeqClose:tmRootClose]...)
+		mainPatchStart = mainSeqClose
+		mainPatchEnd = mainSeqClose
+		mainPatchRepl = seqAdd
+	} else if mainSeqSelfStart >= 0 && mainSeqSelfEnd <= tmRootClose {
+		slashPos := mainSeqSelfEnd - 1
+		for slashPos > mainSeqSelfStart && baseRaw[slashPos] != '/' {
+			slashPos--
+		}
+		if slashPos > mainSeqSelfStart {
+			pfx := tagPrefix(mainSeqSelfTag)
+			mainPatchStart = slashPos
+			mainPatchEnd = mainSeqSelfEnd
+			mainPatchRepl = make([]byte, 0, len(seqAdd)+len(pfx)*2+len(mainSeqSelfTag)+32)
+			mainPatchRepl = append(mainPatchRepl, '>', '<')
+			mainPatchRepl = append(mainPatchRepl, pfx...)
+			mainPatchRepl = append(mainPatchRepl, "childTnLst>"...)
+			mainPatchRepl = append(mainPatchRepl, seqAdd...)
+			mainPatchRepl = append(mainPatchRepl, "</"...)
+			mainPatchRepl = append(mainPatchRepl, pfx...)
+			mainPatchRepl = append(mainPatchRepl, "childTnLst></"...)
+			mainPatchRepl = append(mainPatchRepl, mainSeqSelfTag...)
+			mainPatchRepl = append(mainPatchRepl, '>')
+		}
+	} else if mainSeqCTnClose >= 0 && mainSeqCTnClose < tmRootClose {
+		insPos := mainSeqCTnClose
+		if mainSeqSubTnStart >= 0 && mainSeqSubTnStart < mainSeqCTnClose {
+			insPos = mainSeqSubTnStart
+		}
+		pfx := tagPrefix(mainSeqOpenTag)
+		mainPatchStart = insPos
+		mainPatchEnd = insPos
+		mainPatchRepl = make([]byte, 0, len(seqAdd)+len(pfx)*2+28)
+		mainPatchRepl = append(mainPatchRepl, '<')
+		mainPatchRepl = append(mainPatchRepl, pfx...)
+		mainPatchRepl = append(mainPatchRepl, "childTnLst>"...)
+		mainPatchRepl = append(mainPatchRepl, seqAdd...)
+		mainPatchRepl = append(mainPatchRepl, "</"...)
+		mainPatchRepl = append(mainPatchRepl, pfx...)
+		mainPatchRepl = append(mainPatchRepl, "childTnLst>"...)
+	}
+	out := make([]byte, 0, len(baseRaw)+len(mainPatchRepl)+len(mediaAdd))
+	if mainPatchStart >= 0 && mainPatchEnd <= tmRootClose {
+		out = append(out, baseRaw[:mainPatchStart]...)
+		out = append(out, mainPatchRepl...)
+		out = append(out, baseRaw[mainPatchEnd:tmRootClose]...)
 		out = append(out, mediaAdd...)
-		out = append(out, raw[tmRootClose:]...)
+		out = append(out, baseRaw[tmRootClose:]...)
 		return out, true
 	}
-	out = append(out, raw[:tmRootClose]...)
+	out = append(out, baseRaw[:tmRootClose]...)
 	out = append(out, mediaAdd...)
-	out = append(out, raw[tmRootClose:]...)
+	out = append(out, baseRaw[tmRootClose:]...)
 	return out, true
 }
 
@@ -5399,29 +7666,95 @@ func pptxBuildMergedTimingXML(buf []byte, slide Slide, mediaTimings []pptxWriteM
 	animSig := pptxAnimationsSignature(slide.Animations)
 	animsModified := (len(slide.Animations) > 0 && len(slide.TimingRawXML) == 0) || animSig != slide.origAnimSnap
 	if animsModified {
-		return pptxAppendTimingXML(buf, slide.Animations, mediaTimings, addSound)
+		return pptxAppendTimingXMLWithRaw(buf, slide.Animations, mediaTimings, slide.timingRels, slide.timingParts, slide.srcPartPath, addRawRel, addSound)
 	}
 	if len(slide.TimingRawXML) > 0 {
-		remapped := pptxRemapTimingRawXML(slide.TimingRawXML, slide.timingRels, slide.srcPartPath, addRawRel)
-		if len(mediaTimings) > 0 {
+		if remapped, rok := pptxRemapTimingRawXMLChecked(slide.TimingRawXML, slide.timingRels, slide.timingParts, slide.srcPartPath, addRawRel); rok {
 			if merged, ok := pptxInjectMediaIntoTimingRawXML(remapped, mediaTimings); ok {
+				if len(merged) == 0 {
+					return buf
+				}
 				return append(buf, merged...)
 			}
-			return pptxAppendTimingXML(buf, slide.Animations, mediaTimings, addSound)
 		}
-		return append(buf, remapped...)
+		return pptxAppendTimingXMLWithRaw(buf, slide.Animations, mediaTimings, slide.timingRels, slide.timingParts, slide.srcPartPath, addRawRel, addSound)
 	}
 	if len(slide.Animations) > 0 || len(mediaTimings) > 0 {
-		return pptxAppendTimingXML(buf, slide.Animations, mediaTimings, addSound)
+		return pptxAppendTimingXMLWithRaw(buf, slide.Animations, mediaTimings, slide.timingRels, slide.timingParts, slide.srcPartPath, addRawRel, addSound)
 	}
 	return buf
 }
 
-// pptxMediaExtAndCT 依据显式格式或音视频字节魔数返回标准扩展名与MIME内容类型
-// 入参: kind 媒体类别(audio或video), format 显式声明格式, data 媒体原始字节
-// 返回: string 文件扩展名, string MIME内容类型
+// pptxMediaExtAndCT 依据显式格式（支持MIME与扩展名规范化）或音视频字节魔数返回合法文件扩展名与MIME内容类型
+// 入参: kind 媒体类别(audio或video), format 显式声明格式或MIME类型, data 媒体原始字节
+// 返回: string 合法纯净文件扩展名, string MIME内容类型
 func pptxMediaExtAndCT(kind, format string, data []byte) (string, string) {
-	f := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(format), "."))
+	raw := strings.ToLower(strings.TrimSpace(format))
+	if semi := strings.IndexByte(raw, ';'); semi >= 0 {
+		raw = strings.TrimSpace(raw[:semi])
+	}
+	f := ""
+	explicitMIME := ""
+	switch raw {
+	case "audio/mpeg", "audio/mp3":
+		f = "mp3"
+	case "audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave":
+		f = "wav"
+	case "audio/mp4", "audio/x-m4a", "audio/m4a":
+		f = "m4a"
+	case "audio/aac", "audio/x-aac":
+		f = "aac"
+	case "audio/ogg", "application/ogg":
+		f = "ogg"
+	case "audio/flac", "audio/x-flac":
+		f = "flac"
+	case "audio/x-ms-wma", "audio/wma":
+		f = "wma"
+	case "audio/webm":
+		return "webm", "audio/webm"
+	case "video/mp4":
+		f = "mp4"
+	case "video/webm":
+		f = "webm"
+	case "video/quicktime":
+		f = "mov"
+	case "video/x-msvideo", "video/avi":
+		f = "avi"
+	case "video/x-ms-wmv", "video/wmv":
+		f = "wmv"
+	case "video/x-matroska":
+		f = "mkv"
+	case "video/mpeg":
+		f = "mpg"
+	case "video/ogg":
+		return "ogv", "video/ogg"
+	default:
+		if strings.HasPrefix(raw, "audio/") || strings.HasPrefix(raw, "video/") {
+			explicitMIME = raw
+			sub := raw[6:]
+			sub = strings.TrimPrefix(sub, "x-")
+			var clean strings.Builder
+			for i := 0; i < len(sub); i++ {
+				ch := sub[i]
+				if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+					clean.WriteByte(ch)
+				}
+			}
+			f = clean.String()
+		} else {
+			cand := strings.TrimPrefix(raw, ".")
+			if !strings.ContainsAny(cand, `/\`) && !strings.Contains(cand, "..") {
+				var clean strings.Builder
+				for i := 0; i < len(cand); i++ {
+					ch := cand[i]
+					if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+						clean.WriteByte(ch)
+					}
+				}
+				f = clean.String()
+			}
+		}
+	}
 	if f == "" {
 		if len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "WAVE" {
 			f = "wav"
@@ -5465,6 +7798,9 @@ func pptxMediaExtAndCT(kind, format string, data []byte) (string, string) {
 	case "mp4", "m4v":
 		return "mp4", "video/mp4"
 	case "webm":
+		if strings.EqualFold(kind, "audio") {
+			return "webm", "audio/webm"
+		}
 		return "webm", "video/webm"
 	case "mov", "qt":
 		return "mov", "video/quicktime"
@@ -5477,6 +7813,9 @@ func pptxMediaExtAndCT(kind, format string, data []byte) (string, string) {
 	case "mpeg", "mpg":
 		return "mpg", "video/mpeg"
 	default:
+		if explicitMIME != "" {
+			return f, explicitMIME
+		}
 		if strings.EqualFold(kind, "audio") {
 			return f, "audio/" + f
 		}
@@ -5508,7 +7847,7 @@ func pptxAuthorInitials(name string) string {
 	return sb.String()
 }
 
-// pptxBuildLegacyCommentAuthorsXML 构造ppt/commentAuthors.xml传统批注作者表XML
+// pptxBuildLegacyCommentAuthorsXML 构造ppt/commentAuthors.xml传统批注作者表XML并输出准确的lastIdx
 // 入参: authors 传统批注作者元数据列表
 // 返回: []byte commentAuthors.xml字节切片
 func pptxBuildLegacyCommentAuthorsXML(authors []pptxCommentAuthorEntry) []byte {
@@ -5517,14 +7856,20 @@ func pptxBuildLegacyCommentAuthorsXML(authors []pptxCommentAuthorEntry) []byte {
 	buf = append(buf, pptxNSP...)
 	buf = append(buf, `">`...)
 	for i, a := range authors {
+		clrIdx := i % 8
+		if a.hasClrIdx {
+			clrIdx = a.clrIdx
+		}
 		buf = append(buf, `<p:cmAuthor id="`...)
 		buf = strconv.AppendInt(buf, int64(a.numID), 10)
 		buf = append(buf, `" name="`...)
 		buf = appendXMLEscaped(buf, a.name)
 		buf = append(buf, `" initials="`...)
 		buf = appendXMLEscaped(buf, a.initials)
-		buf = append(buf, `" lastIdx="1" clrIdx="`...)
-		buf = strconv.AppendInt(buf, int64(i%8), 10)
+		buf = append(buf, `" lastIdx="`...)
+		buf = strconv.AppendUint(buf, uint64(a.lastIdx), 10)
+		buf = append(buf, `" clrIdx="`...)
+		buf = strconv.AppendInt(buf, int64(clrIdx), 10)
 		buf = append(buf, `"/>`...)
 	}
 	return append(buf, `</p:cmAuthorLst>`...)
@@ -5590,7 +7935,27 @@ func pptxNormalizeCommentDateTime(raw string) string {
 	return time.Now().UTC().Format("2006-01-02T15:04:05.000")
 }
 
-// pptxBuildLegacyCommentsXML 构造单页ppt/comments/commentK.xml传统批注XML
+// pptxParseLegacyCommentIdx 校验传统批注idx是否为合法无符号非负整数
+// 入参: raw 原始批注ID字符串
+// 返回: uint32 解析出的非负整数, bool 是否合法
+func pptxParseLegacyCommentIdx(raw string) (uint32, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	v, err := strconv.ParseUint(s, 10, 32)
+	if err != nil {
+		return 0, false
+	}
+	return uint32(v), true
+}
+
+// pptxBuildLegacyCommentsXML 构造单页ppt/comments/commentK.xml传统批注XML并校验idx与同步维护作者lastIdx
 // 入参: ctx PPTX写出状态, comments 传统批注列表
 // 返回: []byte 传统批注XML字节切片
 func pptxBuildLegacyCommentsXML(ctx *pptxWriteContext, comments []SlideComment) []byte {
@@ -5598,23 +7963,20 @@ func pptxBuildLegacyCommentsXML(ctx *pptxWriteContext, comments []SlideComment) 
 	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:cmLst xmlns:p="`...)
 	buf = append(buf, pptxNSP...)
 	buf = append(buf, `">`...)
-	for i, c := range comments {
+	for _, c := range comments {
 		aid := ctx.pptxRegisterLegacyAuthor(c.Author, c.Initials)
 		dt := pptxNormalizeCommentDateTime(c.Date)
-		idx := c.ID
-		if idx == "" {
-			idx = strconv.Itoa(i + 1)
-		}
+		idxVal := ctx.pptxAllocLegacyCommentIdx(aid, c.ID)
 		buf = append(buf, `<p:cm authorId="`...)
 		buf = strconv.AppendInt(buf, int64(aid), 10)
 		buf = append(buf, `" dt="`...)
 		buf = appendXMLEscaped(buf, dt)
 		buf = append(buf, `" idx="`...)
-		buf = appendXMLEscaped(buf, idx)
+		buf = strconv.AppendUint(buf, uint64(idxVal), 10)
 		buf = append(buf, `"><p:pos x="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(c.Position.X*8.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(c.Position.X, 8.0), 10)
 		buf = append(buf, `" y="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(c.Position.Y*8.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(c.Position.Y, 8.0), 10)
 		buf = append(buf, `"/><p:text>`...)
 		buf = appendXMLEscaped(buf, c.Text)
 		buf = append(buf, `</p:text></p:cm>`...)
@@ -5657,6 +8019,14 @@ func pptxBuildModernAuthorsXML(authors []pptxCommentAuthorEntry) []byte {
 	buf = append(buf, pptxNSP188...)
 	buf = append(buf, `">`...)
 	for _, a := range authors {
+		uid := a.userID
+		if uid == "" {
+			uid = a.name
+		}
+		pid := a.providerID
+		if pid == "" {
+			pid = "None"
+		}
 		buf = append(buf, `<p188:author id="`...)
 		buf = appendXMLEscaped(buf, a.id)
 		buf = append(buf, `" name="`...)
@@ -5664,8 +8034,10 @@ func pptxBuildModernAuthorsXML(authors []pptxCommentAuthorEntry) []byte {
 		buf = append(buf, `" initials="`...)
 		buf = appendXMLEscaped(buf, a.initials)
 		buf = append(buf, `" userId="`...)
-		buf = appendXMLEscaped(buf, a.name)
-		buf = append(buf, `" providerId="None"/>`...)
+		buf = appendXMLEscaped(buf, uid)
+		buf = append(buf, `" providerId="`...)
+		buf = appendXMLEscaped(buf, pid)
+		buf = append(buf, `"/>`...)
 	}
 	return append(buf, `</p188:authorLst>`...)
 }
@@ -5675,9 +8047,9 @@ func pptxBuildModernAuthorsXML(authors []pptxCommentAuthorEntry) []byte {
 // 返回: []byte 追加后的XML字节切片
 func pptxAppendCommentRunPrXML(buf []byte, r SlideRun) []byte {
 	buf = append(buf, `<a:rPr`...)
-	if r.FontSize > 0 {
+	if pptxIsFinite(r.FontSize) && r.FontSize > 0 {
 		buf = append(buf, ` sz="`...)
-		buf = strconv.AppendInt(buf, int64(math.Round(r.FontSize*100.0)), 10)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(r.FontSize, 100.0), 10)
 		buf = append(buf, '"')
 	}
 	if r.Bold {
@@ -5715,8 +8087,8 @@ func pptxAppendCommentRunPrXML(buf []byte, r SlideRun) []byte {
 // 返回: []byte 追加后的XML字节切片
 func pptxAppendModernCommentRichTxBody(buf []byte, c SlideComment) []byte {
 	buf = append(buf, `<p188:txBody><a:bodyPr/><a:lstStyle/>`...)
-	mentionByToken := make(map[string]CommentMention, len(c.Mentions))
-	mentionByName := make(map[string]CommentMention, len(c.Mentions))
+	mentionByToken := make(map[string]SlideCommentMention, len(c.Mentions))
+	mentionByName := make(map[string]SlideCommentMention, len(c.Mentions))
 	for _, m := range c.Mentions {
 		if m.Name != "" {
 			mentionByToken["@"+m.Name] = m
@@ -5891,10 +8263,59 @@ func pptxAppendModernCommentRichTxBody(buf []byte, c SlideComment) []byte {
 	return append(buf, `</p188:txBody>`...)
 }
 
-// pptxBuildModernCommentsXML 构造符合MS-PPTX规范的单页Office 365现代线程批注(p188:cmLst)XML并绑定真实分配的sldId
-// 入参: ctx PPTX写出状态, slideNum 1基幻灯片序号, realSlideID 真实分配的p:sldId/@id（<=0时回退256+slideNum-1）, comments 现代线程批注列表
+// pptxPatchRawCommentAnchorSldID 更新原始现代批注锚点XML中的sldId与cId以保障幻灯片重排后锚点有效
+// 入参: raw 原始pc:*MkLst字节, sldID 目标真实sldId, cID 目标CreationID字符串
+// 返回: []byte 更新后的锚点XML字节
+func pptxPatchRawCommentAnchorSldID(raw []byte, sldID int64, cID string) []byte {
+	out := bytes.Clone(raw)
+	if idx := bytes.Index(out, []byte(`sldId="`)); idx >= 0 {
+		valStart := idx + 7
+		if valEnd := bytes.IndexByte(out[valStart:], '"'); valEnd >= 0 {
+			var next []byte
+			next = append(next, out[:valStart]...)
+			next = strconv.AppendInt(next, sldID, 10)
+			next = append(next, out[valStart+valEnd:]...)
+			out = next
+		}
+	}
+	if cID != "" {
+		if idx := bytes.Index(out, []byte(`cId="`)); idx >= 0 {
+			valStart := idx + 5
+			if valEnd := bytes.IndexByte(out[valStart:], '"'); valEnd >= 0 {
+				var next []byte
+				next = append(next, out[:valStart]...)
+				next = appendXMLEscaped(next, cID)
+				next = append(next, out[valStart+valEnd:]...)
+				out = next
+			}
+		}
+	}
+	return out
+}
+
+// pptxResolveSlideCreationID 计算单张幻灯片与其现代批注共享的合法uint32格式creationId确保两者严格一致
+// 入参: slide 幻灯片模型, slideNum 1基幻灯片序号, modernCmts 本页现代批注列表
+// 返回: string 统一的uint32 creationId字符串
+func pptxResolveSlideCreationID(slide Slide, slideNum int, modernCmts []SlideComment) string {
+	for _, c := range modernCmts {
+		if cid := strings.TrimSpace(c.CreationID); cid != "" {
+			if _, err := strconv.ParseUint(cid, 10, 32); err == nil {
+				return cid
+			}
+		}
+	}
+	if cid := strings.TrimSpace(slide.creationID); cid != "" {
+		if _, err := strconv.ParseUint(cid, 10, 32); err == nil {
+			return cid
+		}
+	}
+	return strconv.FormatUint(uint64(387212800+max(slideNum, 1)), 10)
+}
+
+// pptxBuildModernCommentsXML 构造符合MS-PPTX规范的单页Office 365现代线程批注(p188:cmLst)XML并完整保留作者元数据、统一CreationID、全局唯一GUID、顶层ParentID、回复Status与锚点命名空间
+// 入参: ctx PPTX写出状态, slideNum 1基幻灯片序号, realSlideID 真实分配的p:sldId/@id（<=0时回退256+slideNum-1）, slideCreationID 与slide.xml共享的creationId, comments 现代线程批注列表
 // 返回: []byte 现代批注XML字节切片
-func pptxBuildModernCommentsXML(ctx *pptxWriteContext, slideNum int, realSlideID int64, comments []SlideComment) []byte {
+func pptxBuildModernCommentsXML(ctx *pptxWriteContext, slideNum int, realSlideID int64, slideCreationID string, comments []SlideComment) []byte {
 	buf := make([]byte, 0, 512+len(comments)*256)
 	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p188:cmLst xmlns:a="`...)
 	buf = append(buf, pptxNSA...)
@@ -5902,22 +8323,51 @@ func pptxBuildModernCommentsXML(ctx *pptxWriteContext, slideNum int, realSlideID
 	buf = append(buf, pptxNSR...)
 	buf = append(buf, `" xmlns:p188="`...)
 	buf = append(buf, pptxNSP188...)
-	buf = append(buf, `">`...)
-	sldID := realSlideID
-	if sldID <= 0 {
-		sldID = int64(256 + slideNum - 1)
-	}
-	cID := 387212800 + slideNum
-	for i, c := range comments {
-		aid := ctx.pptxRegisterModernAuthor(c.Author, c.Initials, c.AuthorID)
-		cid := c.ID
-		if !pptxIsValidGUID(cid) {
-			cid = fmt.Sprintf("{C000%04X-0000-4000-8000-%012X}", slideNum&0xFFFF, i+1)
+	buf = append(buf, `" xmlns:pc="`...)
+	buf = append(buf, pptxNSPC...)
+	buf = append(buf, '"')
+	extraAnchorNS := make(map[string]bool)
+	for _, c := range comments {
+		if len(c.rawAnchorXML) > 0 {
+			pptxScanUndeclaredNSPrefixes(c.rawAnchorXML, extraAnchorNS)
 		}
+	}
+	delete(extraAnchorNS, "p188")
+	delete(extraAnchorNS, "pc")
+	if len(extraAnchorNS) > 0 {
+		buf = pptxAppendKnownNSPrefixesXML(buf, extraAnchorNS, nil)
+	}
+	buf = append(buf, '>')
+	sldID := realSlideID
+	if sldID < pptxMinSlideID {
+		sldID = int64(pptxMinSlideID + max(slideNum-1, 0))
+	}
+	cIDStr := strings.TrimSpace(slideCreationID)
+	if cIDStr == "" {
+		cIDStr = strconv.FormatUint(uint64(387212800+max(slideNum, 1)), 10)
+	}
+	idRemap := make(map[string]string, len(comments))
+	assignedIDs := make([]string, len(comments))
+	for i, c := range comments {
+		cid := ctx.pptxAllocUniqueModernCommentID(c.ID, false)
+		assignedIDs[i] = cid
+		if orig := strings.TrimSpace(c.ID); orig != "" {
+			idRemap[strings.ToUpper(orig)] = cid
+		}
+	}
+	for i, c := range comments {
+		aid := ctx.pptxRegisterModernAuthorWithMeta(c.Author, c.Initials, c.AuthorID, c.UserID, c.ProviderID)
+		cid := assignedIDs[i]
 		dt := pptxNormalizeCommentDateTime(c.Date)
 		status := c.Status
 		if status == "" {
 			status = "active"
+		}
+		parentID := strings.TrimSpace(c.ParentID)
+		if parentID != "" {
+			if mapped, ok := idRemap[strings.ToUpper(parentID)]; ok {
+				parentID = mapped
+			}
 		}
 		buf = append(buf, `<p188:cm id="`...)
 		buf = appendXMLEscaped(buf, cid)
@@ -5927,27 +8377,86 @@ func pptxBuildModernCommentsXML(ctx *pptxWriteContext, slideNum int, realSlideID
 		buf = appendXMLEscaped(buf, dt)
 		buf = append(buf, `" status="`...)
 		buf = appendXMLEscaped(buf, status)
-		buf = append(buf, `"><pc:sldMkLst xmlns:pc="http://schemas.microsoft.com/office/powerpoint/2013/main/command"><pc:docMk/><pc:sldMk cId="`...)
-		buf = strconv.AppendInt(buf, int64(cID), 10)
-		buf = append(buf, `" sldId="`...)
-		buf = strconv.AppendInt(buf, sldID, 10)
-		if c.AnchorShapeID > 0 {
+		if parentID != "" {
+			buf = append(buf, `" parentCmId="`...)
+			buf = appendXMLEscaped(buf, parentID)
+		}
+		buf = append(buf, `">`...)
+		if len(c.rawAnchorXML) > 0 && (c.origAnchorSnap == "" || pptxCommentAnchorSignature(c) == c.origAnchorSnap) {
+			buf = append(buf, pptxPatchRawCommentAnchorSldID(c.rawAnchorXML, sldID, cIDStr)...)
+		} else if c.HasTableAnchor {
+			buf = append(buf, `<pc:tcMkLst xmlns:pc="`...)
+			buf = append(buf, pptxNSPC...)
+			buf = append(buf, `"><pc:docMk/><pc:sldMk cId="`...)
+			buf = appendXMLEscaped(buf, cIDStr)
+			buf = append(buf, `" sldId="`...)
+			buf = strconv.AppendInt(buf, sldID, 10)
+			buf = append(buf, `"/>`...)
+			if c.AnchorShapeID >= 2 {
+				buf = append(buf, `<pc:spMk id="`...)
+				buf = strconv.AppendUint(buf, uint64(c.AnchorShapeID), 10)
+				buf = append(buf, `"/>`...)
+			}
+			buf = append(buf, `<pc:tcMk row="`...)
+			buf = strconv.AppendInt(buf, int64(max(c.AnchorTableRow, 0)), 10)
+			buf = append(buf, `" col="`...)
+			buf = strconv.AppendInt(buf, int64(max(c.AnchorTableCol, 0)), 10)
+			buf = append(buf, `"/>`...)
+			if c.HasTextAnchor {
+				buf = append(buf, `<pc:txMk cp="`...)
+				buf = strconv.AppendInt(buf, int64(max(c.AnchorTextStart, 0)), 10)
+				buf = append(buf, `" len="`...)
+				buf = strconv.AppendInt(buf, int64(max(c.AnchorTextLen, 0)), 10)
+				buf = append(buf, `"/>`...)
+			}
+			buf = append(buf, `</pc:tcMkLst>`...)
+		} else if c.HasTextAnchor {
+			buf = append(buf, `<pc:txMkLst xmlns:pc="`...)
+			buf = append(buf, pptxNSPC...)
+			buf = append(buf, `"><pc:docMk/><pc:sldMk cId="`...)
+			buf = appendXMLEscaped(buf, cIDStr)
+			buf = append(buf, `" sldId="`...)
+			buf = strconv.AppendInt(buf, sldID, 10)
+			buf = append(buf, `"/>`...)
+			if c.AnchorShapeID >= 2 {
+				buf = append(buf, `<pc:spMk id="`...)
+				buf = strconv.AppendUint(buf, uint64(c.AnchorShapeID), 10)
+				buf = append(buf, `"/>`...)
+			}
+			buf = append(buf, `<pc:txMk cp="`...)
+			buf = strconv.AppendInt(buf, int64(max(c.AnchorTextStart, 0)), 10)
+			buf = append(buf, `" len="`...)
+			buf = strconv.AppendInt(buf, int64(max(c.AnchorTextLen, 0)), 10)
+			buf = append(buf, `"/></pc:txMkLst>`...)
+		} else if c.AnchorShapeID >= 2 {
+			buf = append(buf, `<pc:spMkLst xmlns:pc="`...)
+			buf = append(buf, pptxNSPC...)
+			buf = append(buf, `"><pc:docMk/><pc:sldMk cId="`...)
+			buf = appendXMLEscaped(buf, cIDStr)
+			buf = append(buf, `" sldId="`...)
+			buf = strconv.AppendInt(buf, sldID, 10)
 			buf = append(buf, `"/><pc:spMk id="`...)
 			buf = strconv.AppendUint(buf, uint64(c.AnchorShapeID), 10)
+			buf = append(buf, `"/></pc:spMkLst>`...)
+		} else {
+			buf = append(buf, `<pc:sldMkLst xmlns:pc="`...)
+			buf = append(buf, pptxNSPC...)
+			buf = append(buf, `"><pc:docMk/><pc:sldMk cId="`...)
+			buf = appendXMLEscaped(buf, cIDStr)
+			buf = append(buf, `" sldId="`...)
+			buf = strconv.AppendInt(buf, sldID, 10)
+			buf = append(buf, `"/></pc:sldMkLst>`...)
 		}
-		buf = append(buf, `"/></pc:sldMkLst><p188:pos x="`...)
-		buf = strconv.AppendInt(buf, ptToEMU(c.Position.X), 10)
+		buf = append(buf, `<p188:pos x="`...)
+		buf = strconv.AppendInt(buf, pptxSafePtToEMU(c.Position.X), 10)
 		buf = append(buf, `" y="`...)
-		buf = strconv.AppendInt(buf, ptToEMU(c.Position.Y), 10)
+		buf = strconv.AppendInt(buf, pptxSafePtToEMU(c.Position.Y), 10)
 		buf = append(buf, `"/>`...)
 		if len(c.Replies) > 0 {
 			buf = append(buf, `<p188:replyLst>`...)
-			for ri, rep := range c.Replies {
-				raid := ctx.pptxRegisterModernAuthor(rep.Author, rep.Initials, rep.AuthorID)
-				rcid := rep.ID
-				if !pptxIsValidGUID(rcid) {
-					rcid = fmt.Sprintf("{E000%04X-%04X-4000-8000-%012X}", slideNum&0xFFFF, (i+1)&0xFFFF, ri+1)
-				}
+			for _, rep := range c.Replies {
+				raid := ctx.pptxRegisterModernAuthorWithMeta(rep.Author, rep.Initials, rep.AuthorID, rep.UserID, rep.ProviderID)
+				rcid := ctx.pptxAllocUniqueModernCommentID(rep.ID, true)
 				rdt := dt
 				if strings.TrimSpace(rep.Date) != "" {
 					rdt = pptxNormalizeCommentDateTime(rep.Date)
@@ -5958,6 +8467,10 @@ func pptxBuildModernCommentsXML(ctx *pptxWriteContext, slideNum int, realSlideID
 				buf = appendXMLEscaped(buf, raid)
 				buf = append(buf, `" created="`...)
 				buf = appendXMLEscaped(buf, rdt)
+				if rep.Status != "" {
+					buf = append(buf, `" status="`...)
+					buf = appendXMLEscaped(buf, rep.Status)
+				}
 				buf = append(buf, `">`...)
 				buf = pptxAppendModernCommentRichTxBody(buf, rep)
 				buf = append(buf, `</p188:reply>`...)
@@ -6038,10 +8551,10 @@ func pptxCollectSingleElementRunes(el *SlideElement, used map[rune]bool) {
 	}
 }
 
-// pptxCollectPresentationRunes 收集演示文稿全部幻灯片（含备注、批注、图表、SmartArt与项目符号）、母版与版式中的文本用字集合
-// 入参: slides 幻灯片指针列表, masters 母版指针列表
+// pptxCollectPresentationRunes 收集演示文稿全部幻灯片（含备注、批注、图表、SmartArt与项目符号）、母版、版式及备注/讲义母版中的文本用字集合
+// 入参: slides 幻灯片指针列表, masters 母版指针列表, notesMaster 备注母版指针, handoutMaster 讲义母版指针
 // 返回: map[rune]bool 用字集合
-func pptxCollectPresentationRunes(slides []*Slide, masters []*SlideMaster) map[rune]bool {
+func pptxCollectPresentationRunes(slides []*Slide, masters []*SlideMaster, notesMaster *NotesMaster, handoutMaster *HandoutMaster) map[rune]bool {
 	used := make(map[rune]bool, 128)
 	var collectComments func(list []SlideComment)
 	collectComments = func(list []SlideComment) {
@@ -6102,6 +8615,9 @@ func pptxCollectPresentationRunes(slides []*Slide, masters []*SlideMaster) map[r
 		if m == nil {
 			continue
 		}
+		for _, ph := range m.Placeholders {
+			pptxCollectSingleElementRunes(ph, used)
+		}
 		for i := range m.Elements {
 			pptxCollectSingleElementRunes(&m.Elements[i], used)
 		}
@@ -6109,9 +8625,28 @@ func pptxCollectPresentationRunes(slides []*Slide, masters []*SlideMaster) map[r
 			if lay == nil {
 				continue
 			}
+			for _, ph := range lay.Placeholders {
+				pptxCollectSingleElementRunes(ph, used)
+			}
 			for i := range lay.Elements {
 				pptxCollectSingleElementRunes(&lay.Elements[i], used)
 			}
+		}
+	}
+	if notesMaster != nil {
+		for _, ph := range notesMaster.Placeholders {
+			pptxCollectSingleElementRunes(ph, used)
+		}
+		for i := range notesMaster.Elements {
+			pptxCollectSingleElementRunes(&notesMaster.Elements[i], used)
+		}
+	}
+	if handoutMaster != nil {
+		for _, ph := range handoutMaster.Placeholders {
+			pptxCollectSingleElementRunes(ph, used)
+		}
+		for i := range handoutMaster.Elements {
+			pptxCollectSingleElementRunes(&handoutMaster.Elements[i], used)
 		}
 	}
 	return used
@@ -6166,13 +8701,13 @@ func pptxWriteEmbeddedFonts(ctx *pptxWriteContext, presPart string, fonts []Pres
 		if !exists {
 			ctx.fontSeq++
 			fileName := fmt.Sprintf("font%d.fntdata", ctx.fontSeq)
-			partName := "ppt/fonts/" + fileName
+			partName := ctx.baseDir() + "fonts/" + fileName
 			ctx.sink.setDefaultContentType("fntdata", pptxCTFontData)
 			if err := ctx.sink.addPart(partName, pptxCTFontData, payload); err != nil {
 				ctx.err = err
 				return nil, err
 			}
-			relTarget = "fonts/" + fileName
+			relTarget = pptxResolveRelativeTarget(presPart, "/"+partName, "", presPart)
 			ctx.fontMap[sum] = relTarget
 		}
 		rid, hasRID := presFontRIDs[relTarget]
@@ -6226,28 +8761,41 @@ func pptxAppendPartElementsXML(buf []byte, partPath string, phs []*SlideElement,
 		if ctx == nil || ctx.sink == nil || uri == "" {
 			return ""
 		}
+		if pptxIsInternalSlideURI(uri) {
+			resolvedURI := cleanOPCPartPath(uri)
+			if ctx.resolveSlideJump != nil {
+				nextURI, ok := ctx.resolveSlideJump(uri)
+				if !ok || nextURI == "" {
+					return ""
+				}
+				resolvedURI = cleanOPCPartPath(nextURI)
+			}
+			if rid, ok := linkRels[resolvedURI]; ok {
+				return rid
+			}
+			rid := allocRID()
+			linkRels[resolvedURI] = rid
+			relTarget := pptxResolveRelativeTarget(partPath, "/"+resolvedURI, "", partPath)
+			ctx.sink.addPartRel(partPath, rid, pptxRelTypeSlide, relTarget, "")
+			return rid
+		}
 		if rid, ok := linkRels[uri]; ok {
 			return rid
 		}
 		rid := allocRID()
 		linkRels[uri] = rid
-		lowURI := strings.ToLower(cleanOPCPartPath(uri))
-		if strings.HasPrefix(lowURI, "ppt/slides/") && strings.HasSuffix(lowURI, ".xml") {
-			relTarget := pptxResolveRelativeTarget(partPath, "/"+cleanOPCPartPath(uri), "", partPath)
-			ctx.sink.addPartRel(partPath, rid, pptxRelTypeSlide, relTarget, "")
-		} else {
-			ctx.sink.addPartRel(partPath, rid, relTypeHyperlink, uri, "External")
-		}
+		ctx.sink.addPartRel(partPath, rid, relTypeHyperlink, uri, "External")
 		return rid
 	}
 	addSound := func(data []byte, format string) (string, bool) {
 		if ctx == nil || ctx.sink == nil || len(data) == 0 {
 			return "", false
 		}
-		target, ok := ctx.pptxAllocAVMedia("audio", data, format)
+		partName, ok := ctx.pptxAllocAVMediaPart("audio", data, format)
 		if !ok {
 			return "", false
 		}
+		target := pptxResolveRelativeTarget(partPath, "/"+partName, "", partPath)
 		if rid, exists := soundRels[target]; exists {
 			return rid, true
 		}
@@ -6260,16 +8808,18 @@ func pptxAppendPartElementsXML(buf []byte, partPath string, phs []*SlideElement,
 		if ctx == nil || ctx.sink == nil {
 			return "", "", false, false
 		}
-		target, relType, isEx, ok := ctx.pptxAllocChart(chart)
+		partName, relType, isEx, ok := ctx.pptxAllocChartPart(chart)
 		if !ok {
 			return "", "", false, false
 		}
+		target := pptxResolveRelativeTarget(partPath, "/"+partName, "", partPath)
 		rid := allocRID()
 		ctx.sink.addPartRel(partPath, rid, relType, target, "")
 		fbRID := ""
 		if isEx {
 			if fbChart := chartBuildExFallbackChart(chart); fbChart != nil {
-				if fbTarget, fbRelType, _, fbOK := ctx.pptxAllocChart(fbChart); fbOK {
+				if fbPart, fbRelType, _, fbOK := ctx.pptxAllocChartPart(fbChart); fbOK {
+					fbTarget := pptxResolveRelativeTarget(partPath, "/"+fbPart, "", partPath)
 					fbRID = allocRID()
 					ctx.sink.addPartRel(partPath, fbRID, fbRelType, fbTarget, "")
 				}
@@ -6278,17 +8828,38 @@ func pptxAppendPartElementsXML(buf []byte, partPath string, phs []*SlideElement,
 		return rid, fbRID, isEx, true
 	}
 	addAVMedia := func(m *SlideMedia) (string, string, bool) {
-		if ctx == nil || ctx.sink == nil || m == nil || len(m.Data) == 0 {
+		if ctx == nil || ctx.sink == nil || m == nil {
 			return "", "", false
 		}
 		kind := strings.ToLower(strings.TrimSpace(m.Kind))
 		if kind != "audio" {
 			kind = "video"
 		}
-		target, ok := ctx.pptxAllocAVMedia(kind, m.Data, m.Format)
+		extURI := strings.TrimSpace(m.ExternalURI)
+		if len(m.Data) == 0 {
+			if extURI == "" {
+				return "", "", false
+			}
+			cacheKey := "ext|" + kind + "|" + extURI
+			if pair, exists := avRels[cacheKey]; exists {
+				return pair[0], pair[1], true
+			}
+			linkRID := allocRID()
+			embedRID := allocRID()
+			relType := pptxRelTypeVideo
+			if kind == "audio" {
+				relType = pptxRelTypeAudio
+			}
+			ctx.sink.addPartRel(partPath, linkRID, relType, extURI, "External")
+			ctx.sink.addPartRel(partPath, embedRID, pptxRelTypeMedia, extURI, "External")
+			avRels[cacheKey] = [2]string{linkRID, embedRID}
+			return linkRID, embedRID, true
+		}
+		partName, ok := ctx.pptxAllocAVMediaPart(kind, m.Data, m.Format)
 		if !ok {
 			return "", "", false
 		}
+		target := pptxResolveRelativeTarget(partPath, "/"+partName, "", partPath)
 		cacheKey := kind + "|" + target
 		if pair, exists := avRels[cacheKey]; exists {
 			return pair[0], pair[1], true
@@ -6312,7 +8883,21 @@ func pptxAppendPartElementsXML(buf []byte, partPath string, phs []*SlideElement,
 			srcPart = partPath
 		}
 		var relTarget string
-		if len(rawParts) > 0 && !strings.EqualFold(rel.TargetMode, "External") {
+		if !strings.EqualFold(rel.TargetMode, "External") && pptxRelMatches(rel.Type, pptxRelTypeSlide, "/slide") {
+			absOrig := cleanOPCPartPath(pptxResolveOPCTarget(srcPart, rel.Target))
+			if absOrig == "" {
+				absOrig = cleanOPCPartPath(rel.Target)
+			}
+			if ctx.resolveSlideJump != nil {
+				mapped, ok := ctx.resolveSlideJump(absOrig)
+				if !ok || mapped == "" {
+					return ""
+				}
+				relTarget = pptxResolveRelativeTarget(partPath, "/"+cleanOPCPartPath(mapped), "", partPath)
+			} else if absOrig != "" {
+				relTarget = pptxResolveRelativeTarget(partPath, "/"+absOrig, "", partPath)
+			}
+		} else if len(rawParts) > 0 && !strings.EqualFold(rel.TargetMode, "External") {
 			absOrig := cleanOPCPartPath(pptxResolveOPCTarget(srcPart, rel.Target))
 			if partData, ok := pptxLookupRawPart(rawParts, absOrig, rel.ID); ok && len(partData.Data) > 0 {
 				origKey := absOrig
@@ -6321,11 +8906,23 @@ func pptxAppendPartElementsXML(buf []byte, partPath string, phs []*SlideElement,
 				}
 				if written, wok := ctx.pptxAllocRawPart(origKey, partData.ContentType, partData.Data); wok {
 					relTarget = pptxResolveRelativeTarget(partPath, "/"+written, "", partPath)
+				} else {
+					return ""
 				}
 			}
 		}
 		if relTarget == "" {
-			relTarget = pptxResolveRelativeTarget(srcPart, rel.Target, rel.TargetMode, partPath)
+			if !strings.EqualFold(rel.TargetMode, "External") {
+				absOrig := cleanOPCPartPath(pptxResolveOPCTarget(srcPart, rel.Target))
+				if ctx.hasPreservedPkg && ctx.preservedPkg != nil && absOrig != "" && ctx.preservedPkg.hasPart(absOrig) {
+					ctx.recordPreservedRef(absOrig)
+					relTarget = pptxResolveRelativeTarget(partPath, "/"+absOrig, "", partPath)
+				} else {
+					return ""
+				}
+			} else {
+				relTarget = rel.Target
+			}
 		}
 		key := rel.Type + "|" + relTarget + "|" + rel.TargetMode
 		if existing, ok := rawRelMap[key]; ok {
@@ -6356,12 +8953,316 @@ func pptxAppendPartElementsXML(buf []byte, partPath string, phs []*SlideElement,
 	return buf
 }
 
-// pptxBuildCustomSlideMasterXML 按SlideMaster完整模型构造ppt/slideMasters/slideMasterM.xml（含背景、装饰元素、占位符、颜色映射、页眉页脚与文本样式链）
+// pptxAppendGuidesExtXML 将SlideGuide切片序列化为PowerPoint 2013+彩色参考线<p:ext>扩展节点
+// 入参: buf 目标XML字节缓冲, guides 参考线列表
+// 返回: []byte 追加后的XML字节切片
+func pptxAppendGuidesExtXML(buf []byte, guides []SlideGuide) []byte {
+	if len(guides) == 0 {
+		return buf
+	}
+	buf = append(buf, `<p:ext uri="`...)
+	buf = append(buf, pptxGuideExtURI...)
+	buf = append(buf, `"><p15:sldGuideLst xmlns:p15="`...)
+	buf = append(buf, pptxNSP15...)
+	buf = append(buf, `">`...)
+	for i, g := range guides {
+		id := g.ID
+		if id == 0 {
+			id = uint32(i + 1)
+		}
+		buf = append(buf, `<p15:guide id="`...)
+		buf = strconv.AppendUint(buf, uint64(id), 10)
+		if strings.EqualFold(g.Orientation, "horz") {
+			buf = append(buf, `" orient="horz`...)
+		}
+		buf = append(buf, `" pos="`...)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(g.Position, 8.0), 10)
+		if g.Color != nil {
+			buf = append(buf, `"><p15:clr>`...)
+			buf = pptxAppendColorXML(buf, *g.Color)
+			buf = append(buf, `</p15:clr></p15:guide>`...)
+		} else {
+			buf = append(buf, `"/>`...)
+		}
+	}
+	return append(buf, `</p15:sldGuideLst></p:ext>`...)
+}
+
+// pptxAppendGuideLstXML 将SlideGuide切片序列化为ECMA-376标准<p:guideLst>参考线节点
+// 入参: buf 目标XML字节缓冲, guides 参考线列表
+// 返回: []byte 追加后的XML字节切片
+func pptxAppendGuideLstXML(buf []byte, guides []SlideGuide) []byte {
+	if len(guides) == 0 {
+		return buf
+	}
+	buf = append(buf, `<p:guideLst>`...)
+	for _, g := range guides {
+		buf = append(buf, `<p:guide`...)
+		if strings.EqualFold(g.Orientation, "horz") {
+			buf = append(buf, ` orient="horz"`...)
+		}
+		buf = append(buf, ` pos="`...)
+		buf = strconv.AppendInt(buf, pptxSafeScaledInt64(g.Position, 8.0), 10)
+		buf = append(buf, `"/>`...)
+	}
+	return append(buf, `</p:guideLst>`...)
+}
+
+// pptxRewritePartExtXML 对未知扩展XML片段执行源部件关系重映射与依赖部件转存
+// 入参: rawExt 原始<p:ext>扩展片段切片, srcPart 源OPC部件路径, extRels 扩展片段关联关系列表, extParts 扩展片段关联原始部件表, addRawRel 注册原始关系回调
+// 返回: []byte 关系重映射后的扩展片段字节切片
+func pptxRewritePartExtXML(rawExt []byte, srcPart string, extRels []opcRel, extParts map[string]OPCPart, addRawRel func(string, opcRel, map[string]OPCPart) string) []byte {
+	if len(rawExt) == 0 || len(extRels) == 0 || addRawRel == nil {
+		return rawExt
+	}
+	referenced := pptxExtractRelIDsFromXML(rawExt)
+	if len(referenced) == 0 {
+		return rawExt
+	}
+	byID := make(map[string]opcRel, len(extRels))
+	for _, r := range extRels {
+		if r.ID != "" {
+			byID[r.ID] = r
+		}
+	}
+	ridMap := make(map[string]string, len(referenced))
+	for _, id := range referenced {
+		if r, ok := byID[id]; ok {
+			if newRID := addRawRel(srcPart, r, extParts); newRID != "" {
+				ridMap[id] = newRID
+			}
+		}
+	}
+	if len(ridMap) == 0 {
+		return rawExt
+	}
+	return pptxRewriteRawGraphicXML(rawExt, 0, ridMap)
+}
+
+// pptxAppendKnownNSPrefixesXML 按需向XML根元素补齐标准Office与PowerPoint扩展命名空间声明（优先使用源文档保留的URI）
+// 入参: buf 目标XML字节缓冲, needed 需要声明的前缀集合, origRootNS 可选源文档根命名空间映射
+// 返回: []byte 追加命名空间声明后的XML字节切片
+func pptxAppendKnownNSPrefixesXML(buf []byte, needed map[string]bool, origRootNS map[string]string) []byte {
+	if len(needed) == 0 {
+		return buf
+	}
+	knownNS := [][2]string{
+		{"mc", pptxNSMC},
+		{"v", "urn:schemas-microsoft-com:vml"},
+		{"o", "urn:schemas-microsoft-com:office:office"},
+		{"a14", pptxNSA14},
+		{"a15", "http://schemas.microsoft.com/office/drawing/2012/main"},
+		{"a16", "http://schemas.microsoft.com/office/drawing/2014/main"},
+		{"a1611", "http://schemas.microsoft.com/office/drawing/2016/11/main"},
+		{"a18", "http://schemas.microsoft.com/office/drawing/2018/main"},
+		{"asvg", pptxNSASVG},
+		{"am3d", pptxNSAM3D},
+		{"aanim", "http://schemas.microsoft.com/office/drawing/2018/animation"},
+		{"a3danim", "http://schemas.microsoft.com/office/drawing/2018/animation/model3d"},
+		{"aink", "http://schemas.microsoft.com/office/drawing/2016/ink"},
+		{"inkml", "http://www.w3.org/2003/InkML"},
+		{"msink", "http://schemas.microsoft.com/ink/2010/main"},
+		{"adec", "http://schemas.microsoft.com/office/drawing/2017/decorative"},
+		{"aclsh", "http://schemas.microsoft.com/office/drawing/2016/clash"},
+		{"ahyp", "http://schemas.microsoft.com/office/drawing/2018/hyperlinkcolor"},
+		{"ask", "http://schemas.microsoft.com/office/drawing/2018/sketchyshapes"},
+		{"p14", pptxNSP14},
+		{"p15", pptxNSP15},
+		{"p159", pptxNSP159},
+		{"p16", pptxNSP16},
+		{"p173", "http://schemas.microsoft.com/office/powerpoint/2017/3/main"},
+		{"p1710", "http://schemas.microsoft.com/office/powerpoint/2017/10/main"},
+		{"p184", "http://schemas.microsoft.com/office/powerpoint/2018/4/main"},
+		{"p188", pptxNSP188},
+		{"p1912", "http://schemas.microsoft.com/office/powerpoint/2019/12/main"},
+		{"p202", "http://schemas.microsoft.com/office/powerpoint/2020/02/main"},
+		{"p216", "http://schemas.microsoft.com/office/powerpoint/2021/06/main"},
+		{"p223", "http://schemas.microsoft.com/office/powerpoint/2022/03/main"},
+		{"p228", "http://schemas.microsoft.com/office/powerpoint/2022/08/main"},
+		{"p232", "http://schemas.microsoft.com/office/powerpoint/2023/02/main"},
+		{"pc", pptxNSPC},
+		{"c", pptxNSC},
+		{"c14", "http://schemas.microsoft.com/office/drawing/2007/8/2/chart"},
+		{"c15", "http://schemas.microsoft.com/office/drawing/2012/chart"},
+		{"c16", "http://schemas.microsoft.com/office/drawing/2014/chart"},
+		{"cx", "http://schemas.microsoft.com/office/drawing/2014/chartex"},
+		{"cx1", "http://schemas.microsoft.com/office/drawing/2015/9/8/chartex"},
+		{"cx2", "http://schemas.microsoft.com/office/drawing/2015/10/21/chartex"},
+		{"cx3", "http://schemas.microsoft.com/office/drawing/2016/5/9/chartex"},
+		{"cx4", "http://schemas.microsoft.com/office/drawing/2016/5/10/chartex"},
+		{"cx5", "http://schemas.microsoft.com/office/drawing/2016/5/11/chartex"},
+		{"cx6", "http://schemas.microsoft.com/office/drawing/2016/5/12/chartex"},
+		{"cx7", "http://schemas.microsoft.com/office/drawing/2016/5/13/chartex"},
+		{"cx8", "http://schemas.microsoft.com/office/drawing/2016/5/14/chartex"},
+		{"dgm", "http://schemas.openxmlformats.org/drawingml/2006/diagram"},
+		{"dsp", "http://schemas.microsoft.com/office/drawing/2008/diagram"},
+		{"m", "http://schemas.openxmlformats.org/officeDocument/2006/math"},
+	}
+	emitted := make(map[string]bool, len(needed))
+	for _, kv := range knownNS {
+		if needed[kv[0]] {
+			uri := kv[1]
+			if origRootNS != nil && origRootNS[kv[0]] != "" {
+				uri = origRootNS[kv[0]]
+			}
+			buf = append(buf, ` xmlns:`...)
+			buf = append(buf, kv[0]...)
+			buf = append(buf, `="`...)
+			buf = appendXMLEscaped(buf, uri)
+			buf = append(buf, '"')
+			emitted[kv[0]] = true
+		}
+	}
+	if len(origRootNS) > 0 {
+		var extraKeys []string
+		for pfx := range needed {
+			if !emitted[pfx] && origRootNS[pfx] != "" {
+				extraKeys = append(extraKeys, pfx)
+			}
+		}
+		sort.Strings(extraKeys)
+		for _, pfx := range extraKeys {
+			buf = append(buf, ` xmlns:`...)
+			buf = append(buf, pfx...)
+			buf = append(buf, `="`...)
+			buf = appendXMLEscaped(buf, origRootNS[pfx])
+			buf = append(buf, '"')
+		}
+	}
+	return buf
+}
+
+// pptxAppendNeededElemsNSXML 扫描元素树与附加原始XML片段并向根元素补齐所需的全部外部命名空间声明
+// 入参: buf 目标XML字节缓冲, phs 指针元素切片, elems 值元素切片, extras 附加原始XML片段切片
+// 返回: []byte 追加命名空间声明后的XML字节切片
+func pptxAppendNeededElemsNSXML(buf []byte, phs []*SlideElement, elems []SlideElement, extras ...[]byte) []byte {
+	return pptxAppendNeededElemsNSXMLWithRoot(buf, phs, elems, nil, extras...)
+}
+
+// pptxAppendNeededElemsNSXMLWithRoot 携带源文档根命名空间表向根元素补齐所需的全部外部命名空间声明
+// 入参: buf 目标XML字节缓冲, phs 指针元素切片, elems 值元素切片, origRootNS 源文档根命名空间映射, extras 附加原始XML片段切片
+// 返回: []byte 追加命名空间声明后的XML字节切片
+func pptxAppendNeededElemsNSXMLWithRoot(buf []byte, phs []*SlideElement, elems []SlideElement, origRootNS map[string]string, extras ...[]byte) []byte {
+	needed := make(map[string]bool)
+	for _, ex := range extras {
+		if len(ex) > 0 {
+			pptxScanUndeclaredNSPrefixes(ex, needed)
+		}
+	}
+	var scanElems func(pList []*SlideElement, vList []SlideElement)
+	scanElems = func(pList []*SlideElement, vList []SlideElement) {
+		for _, el := range pList {
+			if el == nil {
+				continue
+			}
+			if len(el.RawGraphicXML) > 0 {
+				pptxScanUndeclaredNSPrefixes(el.RawGraphicXML, needed)
+			}
+			if len(el.extLstXML) > 0 {
+				pptxScanUndeclaredNSPrefixes(el.extLstXML, needed)
+			}
+			if len(el.Children) > 0 {
+				scanElems(nil, el.Children)
+			}
+		}
+		for i := range vList {
+			if len(vList[i].RawGraphicXML) > 0 {
+				pptxScanUndeclaredNSPrefixes(vList[i].RawGraphicXML, needed)
+			}
+			if len(vList[i].extLstXML) > 0 {
+				pptxScanUndeclaredNSPrefixes(vList[i].extLstXML, needed)
+			}
+			if len(vList[i].Children) > 0 {
+				scanElems(nil, vList[i].Children)
+			}
+		}
+	}
+	scanElems(phs, elems)
+	return pptxAppendKnownNSPrefixesXML(buf, needed, origRootNS)
+}
+
+// pptxMakePartRawRelAdder 为母版或版式部件构造带去重的原始关系重映射回调
+// 入参: ctx PPTX写出状态, partPath 目标部件路径, nextRID 局部关系计数器指针
+// 返回: 注册原始关系并返回新关系ID的回调函数
+func pptxMakePartRawRelAdder(ctx *pptxWriteContext, partPath string, nextRID *int) func(string, opcRel, map[string]OPCPart) string {
+	rawRelMap := make(map[string]string)
+	return func(srcPart string, rel opcRel, rawParts map[string]OPCPart) string {
+		if ctx == nil || ctx.sink == nil {
+			return rel.ID
+		}
+		if srcPart == "" {
+			srcPart = partPath
+		}
+		var relTarget string
+		if !strings.EqualFold(rel.TargetMode, "External") && pptxRelMatches(rel.Type, pptxRelTypeSlide, "/slide") {
+			absOrig := cleanOPCPartPath(pptxResolveOPCTarget(srcPart, rel.Target))
+			if absOrig == "" {
+				absOrig = cleanOPCPartPath(rel.Target)
+			}
+			if ctx.resolveSlideJump != nil {
+				mapped, ok := ctx.resolveSlideJump(absOrig)
+				if !ok || mapped == "" {
+					return ""
+				}
+				relTarget = pptxResolveRelativeTarget(partPath, "/"+cleanOPCPartPath(mapped), "", partPath)
+			} else if absOrig != "" {
+				relTarget = pptxResolveRelativeTarget(partPath, "/"+absOrig, "", partPath)
+			}
+		} else if len(rawParts) > 0 && !strings.EqualFold(rel.TargetMode, "External") {
+			absOrig := cleanOPCPartPath(pptxResolveOPCTarget(srcPart, rel.Target))
+			if partData, ok := pptxLookupRawPart(rawParts, absOrig, rel.ID); ok && len(partData.Data) > 0 {
+				origKey := absOrig
+				if origKey == "" {
+					origKey = cleanOPCPartPath(partData.Path)
+				}
+				if written, wok := ctx.pptxAllocRawPart(origKey, partData.ContentType, partData.Data); wok {
+					relTarget = pptxResolveRelativeTarget(partPath, "/"+written, "", partPath)
+				} else {
+					return ""
+				}
+			}
+		}
+		if relTarget == "" {
+			if !strings.EqualFold(rel.TargetMode, "External") {
+				absOrig := cleanOPCPartPath(pptxResolveOPCTarget(srcPart, rel.Target))
+				if ctx.hasPreservedPkg && ctx.preservedPkg != nil && absOrig != "" && ctx.preservedPkg.hasPart(absOrig) {
+					ctx.recordPreservedRef(absOrig)
+					relTarget = pptxResolveRelativeTarget(partPath, "/"+absOrig, "", partPath)
+				} else {
+					return ""
+				}
+			} else {
+				relTarget = rel.Target
+			}
+		}
+		key := rel.Type + "|" + relTarget + "|" + rel.TargetMode
+		if existing, ok := rawRelMap[key]; ok {
+			return existing
+		}
+		rid := "rId" + strconv.Itoa(*nextRID)
+		*nextRID++
+		rawRelMap[key] = rid
+		ctx.sink.addPartRel(partPath, rid, rel.Type, relTarget, rel.TargetMode)
+		return rid
+	}
+}
+
+// pptxBuildCustomSlideMasterXML 按SlideMaster完整模型构造ppt/slideMasters/slideMasterM.xml（含背景、装饰元素、占位符、颜色映射、页眉页脚、参考线、未知扩展与文本样式链）
 // 入参: m 幻灯片母版模型, masterPart 目标母版OPC部件路径, ctx PPTX写出状态, nextRID 母版关系编号计数器指针, layoutRIDs 关联版式关系ID列表, layoutIDBase 起始版式ID基数, pageBounds 幻灯片页面包围盒(pt), addMasterMedia 注册母版图片回调
 // 返回: []byte slideMasterM.xml字节切片
 func pptxBuildCustomSlideMasterXML(m *SlideMaster, masterPart string, ctx *pptxWriteContext, nextRID *int, layoutRIDs []string, layoutIDBase int64, pageBounds gfxgo.Rect, addMasterMedia func([]byte, string) (string, bool)) []byte {
 	if layoutIDBase < 2147483649 {
 		layoutIDBase = 2147483649
+	}
+	var cSldExt, rootExt []byte
+	if m != nil {
+		addRawRel := pptxMakePartRawRelAdder(ctx, masterPart, nextRID)
+		if len(m.cSldExtLstXML) > 0 {
+			cSldExt = pptxRewritePartExtXML(m.cSldExtLstXML, m.partPath, m.extRels, m.extParts, addRawRel)
+		}
+		if len(m.extLstXML) > 0 {
+			rootExt = pptxRewritePartExtXML(m.extLstXML, m.partPath, m.extRels, m.extParts, addRawRel)
+		}
 	}
 	buf := make([]byte, 0, len(pptxSlideMaster1XML)+512)
 	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sldMaster xmlns:a="`...)
@@ -6370,7 +9271,11 @@ func pptxBuildCustomSlideMasterXML(m *SlideMaster, masterPart string, ctx *pptxW
 	buf = append(buf, pptxNSR...)
 	buf = append(buf, `" xmlns:p="`...)
 	buf = append(buf, pptxNSP...)
-	buf = append(buf, `"><p:cSld`...)
+	buf = append(buf, '"')
+	if m != nil {
+		buf = pptxAppendNeededElemsNSXML(buf, m.Placeholders, m.Elements, cSldExt, rootExt)
+	}
+	buf = append(buf, `><p:cSld`...)
 	if m != nil && m.Name != "" {
 		buf = append(buf, ` name="`...)
 		buf = appendXMLEscaped(buf, m.Name)
@@ -6390,7 +9295,14 @@ func pptxBuildCustomSlideMasterXML(m *SlideMaster, masterPart string, ctx *pptxW
 	if m != nil && (len(m.Placeholders) > 0 || len(m.Elements) > 0) {
 		buf = pptxAppendPartElementsXML(buf, masterPart, m.Placeholders, m.Elements, ctx, nextRID, addMasterMedia)
 	}
-	buf = append(buf, `</p:spTree></p:cSld>`...)
+	buf = append(buf, `</p:spTree>`...)
+	if m != nil && (len(m.Guides) > 0 || len(cSldExt) > 0) {
+		buf = append(buf, `<p:extLst>`...)
+		buf = pptxAppendGuidesExtXML(buf, m.Guides)
+		buf = append(buf, cSldExt...)
+		buf = append(buf, `</p:extLst>`...)
+	}
+	buf = append(buf, `</p:cSld>`...)
 	if m != nil && len(m.ColorMap) > 0 {
 		buf = pptxAppendClrMapXML(buf, "p:clrMap", m.ColorMap)
 	} else {
@@ -6410,21 +9322,27 @@ func pptxBuildCustomSlideMasterXML(m *SlideMaster, masterPart string, ctx *pptxW
 	}
 	buf = append(buf, `<p:txStyles>`...)
 	if m != nil {
-		buf = pptxAppendTextStyleXML(buf, "p:titleStyle", m.TitleStyle, pptxMasterTitleStyleXML)
-		buf = pptxAppendTextStyleXML(buf, "p:bodyStyle", m.BodyStyle, pptxMasterBodyStyleXML)
-		buf = pptxAppendTextStyleXML(buf, "p:otherStyle", m.OtherStyle, pptxMasterOtherStyleXML)
+		buf = pptxAppendTextStyleXMLWithMedia(buf, "p:titleStyle", m.TitleStyle, pptxMasterTitleStyleXML, addMasterMedia)
+		buf = pptxAppendTextStyleXMLWithMedia(buf, "p:bodyStyle", m.BodyStyle, pptxMasterBodyStyleXML, addMasterMedia)
+		buf = pptxAppendTextStyleXMLWithMedia(buf, "p:otherStyle", m.OtherStyle, pptxMasterOtherStyleXML, addMasterMedia)
 	} else {
 		buf = append(buf, pptxMasterTitleStyleXML...)
 		buf = append(buf, pptxMasterBodyStyleXML...)
 		buf = append(buf, pptxMasterOtherStyleXML...)
 	}
-	return append(buf, `</p:txStyles></p:sldMaster>`...)
+	buf = append(buf, `</p:txStyles>`...)
+	if len(rootExt) > 0 {
+		buf = append(buf, `<p:extLst>`...)
+		buf = append(buf, rootExt...)
+		buf = append(buf, `</p:extLst>`...)
+	}
+	return append(buf, `</p:sldMaster>`...)
 }
 
-// pptxBuildCustomSlideLayoutXML 按SlideLayout完整模型构造ppt/slideLayouts/slideLayoutL.xml（不无条件切断颜色映射继承链）
-// 入参: ly 幻灯片版式模型, layoutPart 目标版式OPC部件路径, ctx PPTX写出状态, nextRID 版式关系编号计数器指针, pageBounds 幻灯片页面包围盒(pt), addLayoutMedia 注册版式图片回调
+// pptxBuildCustomSlideLayoutXML 按SlideLayout完整模型构造ppt/slideLayouts/slideLayoutL.xml（不无条件切断颜色映射继承链并保留参考线与未知扩展）
+// 入参: ly 幻灯片版式模型, layoutPart 目标版式OPC部件路径, ctx PPTX写出状态, nextRID 版式关系编号计数器指针, pageBounds 幻灯片页面包围盒(pt), addLayoutMedia 注册版式图片回调, masterClrMap 所属母版颜色映射表
 // 返回: []byte slideLayoutL.xml字节切片
-func pptxBuildCustomSlideLayoutXML(ly *SlideLayout, layoutPart string, ctx *pptxWriteContext, nextRID *int, pageBounds gfxgo.Rect, addLayoutMedia func([]byte, string) (string, bool)) []byte {
+func pptxBuildCustomSlideLayoutXML(ly *SlideLayout, layoutPart string, ctx *pptxWriteContext, nextRID *int, pageBounds gfxgo.Rect, addLayoutMedia func([]byte, string) (string, bool), masterClrMap map[string]string) []byte {
 	if ly == nil {
 		return []byte(pptxSlideLayout1XML)
 	}
@@ -6436,6 +9354,14 @@ func pptxBuildCustomSlideLayoutXML(ly *SlideLayout, layoutPart string, ctx *pptx
 	if lName == "" {
 		lName = "Blank"
 	}
+	addRawRel := pptxMakePartRawRelAdder(ctx, layoutPart, nextRID)
+	var cSldExt, rootExt []byte
+	if len(ly.cSldExtLstXML) > 0 {
+		cSldExt = pptxRewritePartExtXML(ly.cSldExtLstXML, ly.partPath, ly.extRels, ly.extParts, addRawRel)
+	}
+	if len(ly.extLstXML) > 0 {
+		rootExt = pptxRewritePartExtXML(ly.extLstXML, ly.partPath, ly.extRels, ly.extParts, addRawRel)
+	}
 	buf := make([]byte, 0, len(pptxSlideLayout1XML)+512)
 	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sldLayout xmlns:a="`...)
 	buf = append(buf, pptxNSA...)
@@ -6443,14 +9369,34 @@ func pptxBuildCustomSlideLayoutXML(ly *SlideLayout, layoutPart string, ctx *pptx
 	buf = append(buf, pptxNSR...)
 	buf = append(buf, `" xmlns:p="`...)
 	buf = append(buf, pptxNSP...)
-	buf = append(buf, `" type="`...)
+	buf = append(buf, '"')
+	buf = pptxAppendNeededElemsNSXML(buf, ly.Placeholders, ly.Elements, cSldExt, rootExt)
+	buf = append(buf, ` type="`...)
 	buf = appendXMLEscaped(buf, lType)
+	if ly.MatchingName != "" {
+		buf = append(buf, `" matchingName="`...)
+		buf = appendXMLEscaped(buf, ly.MatchingName)
+	}
 	buf = append(buf, `" preserve="1"`...)
 	if ly.ShowMasterShapes != nil {
 		if *ly.ShowMasterShapes {
 			buf = append(buf, ` showMasterSp="1"`...)
 		} else {
 			buf = append(buf, ` showMasterSp="0"`...)
+		}
+	}
+	if ly.ShowMasterPhAnim != nil {
+		if *ly.ShowMasterPhAnim {
+			buf = append(buf, ` showMasterPhAnim="1"`...)
+		} else {
+			buf = append(buf, ` showMasterPhAnim="0"`...)
+		}
+	}
+	if ly.UserDrawn != nil {
+		if *ly.UserDrawn {
+			buf = append(buf, ` userDrawn="1"`...)
+		} else {
+			buf = append(buf, ` userDrawn="0"`...)
 		}
 	}
 	buf = append(buf, `><p:cSld name="`...)
@@ -6467,13 +9413,27 @@ func pptxBuildCustomSlideLayoutXML(ly *SlideLayout, layoutPart string, ctx *pptx
 	if len(ly.Placeholders) > 0 || len(ly.Elements) > 0 {
 		buf = pptxAppendPartElementsXML(buf, layoutPart, ly.Placeholders, ly.Elements, ctx, nextRID, addLayoutMedia)
 	}
-	buf = append(buf, `</p:spTree></p:cSld>`...)
+	buf = append(buf, `</p:spTree>`...)
+	if len(ly.Guides) > 0 || len(cSldExt) > 0 {
+		buf = append(buf, `<p:extLst>`...)
+		buf = pptxAppendGuidesExtXML(buf, ly.Guides)
+		buf = append(buf, cSldExt...)
+		buf = append(buf, `</p:extLst>`...)
+	}
+	buf = append(buf, `</p:cSld>`...)
 	if len(ly.ColorMapOverride) > 0 {
 		buf = append(buf, `<p:clrMapOvr>`...)
-		buf = pptxAppendClrMapXML(buf, "a:overrideClrMapping", ly.ColorMapOverride)
+		buf = pptxAppendClrMapXMLWithBase(buf, "a:overrideClrMapping", ly.ColorMapOverride, masterClrMap)
 		buf = append(buf, `</p:clrMapOvr>`...)
+	} else if ly.ResetColorMap {
+		buf = append(buf, `<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>`...)
 	}
 	buf = pptxAppendHFXML(buf, ly.HeadersFooters)
+	if len(rootExt) > 0 {
+		buf = append(buf, `<p:extLst>`...)
+		buf = append(buf, rootExt...)
+		buf = append(buf, `</p:extLst>`...)
+	}
 	return append(buf, `</p:sldLayout>`...)
 }
 
@@ -6481,6 +9441,16 @@ func pptxBuildCustomSlideLayoutXML(ly *SlideLayout, layoutPart string, ctx *pptx
 // 入参: nm 备注母版模型, partPath 目标部件路径, ctx PPTX写出状态, nextRID 局部关系计数器指针, notesBounds 备注页包围盒(pt), addMedia 注册图片回调
 // 返回: []byte notesMaster1.xml字节切片
 func pptxBuildNotesMasterXML(nm *NotesMaster, partPath string, ctx *pptxWriteContext, nextRID *int, notesBounds gfxgo.Rect, addMedia func([]byte, string) (string, bool)) []byte {
+	var cSldExt, rootExt []byte
+	if nm != nil {
+		addRawRel := pptxMakePartRawRelAdder(ctx, partPath, nextRID)
+		if len(nm.cSldExtLstXML) > 0 {
+			cSldExt = pptxRewritePartExtXML(nm.cSldExtLstXML, nm.partPath, nm.extRels, nm.extParts, addRawRel)
+		}
+		if len(nm.extLstXML) > 0 {
+			rootExt = pptxRewritePartExtXML(nm.extLstXML, nm.partPath, nm.extRels, nm.extParts, addRawRel)
+		}
+	}
 	buf := make([]byte, 0, 1024)
 	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:notesMaster xmlns:a="`...)
 	buf = append(buf, pptxNSA...)
@@ -6488,7 +9458,11 @@ func pptxBuildNotesMasterXML(nm *NotesMaster, partPath string, ctx *pptxWriteCon
 	buf = append(buf, pptxNSR...)
 	buf = append(buf, `" xmlns:p="`...)
 	buf = append(buf, pptxNSP...)
-	buf = append(buf, `"><p:cSld>`...)
+	buf = append(buf, '"')
+	if nm != nil {
+		buf = pptxAppendNeededElemsNSXML(buf, nm.Placeholders, nm.Elements, cSldExt, rootExt)
+	}
+	buf = append(buf, `><p:cSld>`...)
 	if nm != nil && nm.Background != nil && nm.Background.Kind != ScenePaintNone {
 		buf = append(buf, `<p:bg><p:bgPr>`...)
 		buf = pptxAppendPaintXMLWithMedia(buf, nm.Background, notesBounds, addMedia)
@@ -6504,7 +9478,13 @@ func pptxBuildNotesMasterXML(nm *NotesMaster, partPath string, ctx *pptxWriteCon
 	} else {
 		buf = append(buf, `<p:sp><p:nvSpPr><p:cNvPr id="2" name="Slide Image Placeholder 1"/><p:cNvSpPr><a:spLocks noGrp="1" noRot="1" noChangeAspect="1"/></p:cNvSpPr><p:nvPr><p:ph type="sldImg"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="685800" y="1143000"/><a:ext cx="5486400" cy="3086100"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Notes Placeholder 2"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="685800" y="4457700"/><a:ext cx="5486400" cy="4114800"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr/></a:p></p:txBody></p:sp>`...)
 	}
-	buf = append(buf, `</p:spTree></p:cSld>`...)
+	buf = append(buf, `</p:spTree>`...)
+	if len(cSldExt) > 0 {
+		buf = append(buf, `<p:extLst>`...)
+		buf = append(buf, cSldExt...)
+		buf = append(buf, `</p:extLst>`...)
+	}
+	buf = append(buf, `</p:cSld>`...)
 	if nm != nil && len(nm.ColorMap) > 0 {
 		buf = pptxAppendClrMapXML(buf, "p:clrMap", nm.ColorMap)
 	} else {
@@ -6513,8 +9493,13 @@ func pptxBuildNotesMasterXML(nm *NotesMaster, partPath string, ctx *pptxWriteCon
 	if nm != nil {
 		buf = pptxAppendHFXML(buf, nm.HeadersFooters)
 		if nm.NotesStyle != nil {
-			buf = pptxAppendTextStyleXML(buf, "p:notesStyle", nm.NotesStyle, "")
+			buf = pptxAppendTextStyleXMLWithMedia(buf, "p:notesStyle", nm.NotesStyle, "", addMedia)
 		}
+	}
+	if len(rootExt) > 0 {
+		buf = append(buf, `<p:extLst>`...)
+		buf = append(buf, rootExt...)
+		buf = append(buf, `</p:extLst>`...)
 	}
 	return append(buf, `</p:notesMaster>`...)
 }
@@ -6523,6 +9508,16 @@ func pptxBuildNotesMasterXML(nm *NotesMaster, partPath string, ctx *pptxWriteCon
 // 入参: hm 讲义母版模型, partPath 目标部件路径, ctx PPTX写出状态, nextRID 局部关系计数器指针, notesBounds 讲义页包围盒(pt), addMedia 注册图片回调
 // 返回: []byte handoutMaster1.xml字节切片
 func pptxBuildHandoutMasterXML(hm *HandoutMaster, partPath string, ctx *pptxWriteContext, nextRID *int, notesBounds gfxgo.Rect, addMedia func([]byte, string) (string, bool)) []byte {
+	var cSldExt, rootExt []byte
+	if hm != nil {
+		addRawRel := pptxMakePartRawRelAdder(ctx, partPath, nextRID)
+		if len(hm.cSldExtLstXML) > 0 {
+			cSldExt = pptxRewritePartExtXML(hm.cSldExtLstXML, hm.partPath, hm.extRels, hm.extParts, addRawRel)
+		}
+		if len(hm.extLstXML) > 0 {
+			rootExt = pptxRewritePartExtXML(hm.extLstXML, hm.partPath, hm.extRels, hm.extParts, addRawRel)
+		}
+	}
 	buf := make([]byte, 0, 1024)
 	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:handoutMaster xmlns:a="`...)
 	buf = append(buf, pptxNSA...)
@@ -6530,7 +9525,11 @@ func pptxBuildHandoutMasterXML(hm *HandoutMaster, partPath string, ctx *pptxWrit
 	buf = append(buf, pptxNSR...)
 	buf = append(buf, `" xmlns:p="`...)
 	buf = append(buf, pptxNSP...)
-	buf = append(buf, `"><p:cSld>`...)
+	buf = append(buf, '"')
+	if hm != nil {
+		buf = pptxAppendNeededElemsNSXML(buf, hm.Placeholders, hm.Elements, cSldExt, rootExt)
+	}
+	buf = append(buf, `><p:cSld>`...)
 	if hm != nil && hm.Background != nil && hm.Background.Kind != ScenePaintNone {
 		buf = append(buf, `<p:bg><p:bgPr>`...)
 		buf = pptxAppendPaintXMLWithMedia(buf, hm.Background, notesBounds, addMedia)
@@ -6544,7 +9543,13 @@ func pptxBuildHandoutMasterXML(hm *HandoutMaster, partPath string, ctx *pptxWrit
 	if hm != nil && (len(hm.Placeholders) > 0 || len(hm.Elements) > 0) {
 		buf = pptxAppendPartElementsXML(buf, partPath, hm.Placeholders, hm.Elements, ctx, nextRID, addMedia)
 	}
-	buf = append(buf, `</p:spTree></p:cSld>`...)
+	buf = append(buf, `</p:spTree>`...)
+	if len(cSldExt) > 0 {
+		buf = append(buf, `<p:extLst>`...)
+		buf = append(buf, cSldExt...)
+		buf = append(buf, `</p:extLst>`...)
+	}
+	buf = append(buf, `</p:cSld>`...)
 	if hm != nil && len(hm.ColorMap) > 0 {
 		buf = pptxAppendClrMapXML(buf, "p:clrMap", hm.ColorMap)
 	} else {
@@ -6552,6 +9557,11 @@ func pptxBuildHandoutMasterXML(hm *HandoutMaster, partPath string, ctx *pptxWrit
 	}
 	if hm != nil {
 		buf = pptxAppendHFXML(buf, hm.HeadersFooters)
+	}
+	if len(rootExt) > 0 {
+		buf = append(buf, `<p:extLst>`...)
+		buf = append(buf, rootExt...)
+		buf = append(buf, `</p:extLst>`...)
 	}
 	return append(buf, `</p:handoutMaster>`...)
 }
@@ -6646,12 +9656,20 @@ func pptxBuildPresPropsXML(pp *PresentationProperties) []byte {
 	return append(buf, `</p:showPr></p:presentationPr>`...)
 }
 
-// pptxBuildViewPropsXML 按ViewProperties模型构造ppt/viewProps.xml字节切片
+// pptxBuildViewPropsXML 按ViewProperties模型构造ppt/viewProps.xml字节切片（含普通参考线、彩色参考线与未知扩展）
 // 入参: vp 视图属性模型
 // 返回: []byte viewProps.xml字节切片
 func pptxBuildViewPropsXML(vp *ViewProperties) []byte {
 	if vp == nil {
 		return []byte(pptxViewPropsXML)
+	}
+	var stdGuides, extGuides []SlideGuide
+	for _, g := range vp.Guides {
+		if g.Color != nil || g.ID > 0 {
+			extGuides = append(extGuides, g)
+		} else {
+			stdGuides = append(stdGuides, g)
+		}
 	}
 	buf := make([]byte, 0, 512)
 	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:viewPr xmlns:a="`...)
@@ -6661,6 +9679,7 @@ func pptxBuildViewPropsXML(vp *ViewProperties) []byte {
 	buf = append(buf, `" xmlns:p="`...)
 	buf = append(buf, pptxNSP...)
 	buf = append(buf, '"')
+	buf = pptxAppendNeededElemsNSXML(buf, nil, nil, vp.extLstXML)
 	if vp.LastView != "" {
 		buf = append(buf, ` lastView="`...)
 		buf = appendXMLEscaped(buf, vp.LastView)
@@ -6681,7 +9700,9 @@ func pptxBuildViewPropsXML(vp *ViewProperties) []byte {
 	buf = strconv.AppendInt(buf, int64(slideScale), 10)
 	buf = append(buf, `" d="100"/><a:sy n="`...)
 	buf = strconv.AppendInt(buf, int64(slideScale), 10)
-	buf = append(buf, `" d="100"/></p:scale><p:origin x="0" y="0"/></p:cViewPr></p:cSldViewPr></p:slideViewPr>`...)
+	buf = append(buf, `" d="100"/></p:scale><p:origin x="0" y="0"/></p:cViewPr>`...)
+	buf = pptxAppendGuideLstXML(buf, stdGuides)
+	buf = append(buf, `</p:cSldViewPr></p:slideViewPr>`...)
 	if vp.NotesViewScale > 0 {
 		buf = append(buf, `<p:notesViewPr><p:cSldViewPr><p:cViewPr varScale="1"><p:scale><a:sx n="`...)
 		buf = strconv.AppendInt(buf, int64(vp.NotesViewScale), 10)
@@ -6691,17 +9712,24 @@ func pptxBuildViewPropsXML(vp *ViewProperties) []byte {
 	}
 	gx := int64(72008)
 	gy := int64(72008)
-	if vp.GridSpacingX > 0 {
-		gx = ptToEMU(vp.GridSpacingX)
+	if pptxIsFinite(vp.GridSpacingX) && vp.GridSpacingX > 0 {
+		gx = pptxSafeNonNegPtToEMU(vp.GridSpacingX)
 	}
-	if vp.GridSpacingY > 0 {
-		gy = ptToEMU(vp.GridSpacingY)
+	if pptxIsFinite(vp.GridSpacingY) && vp.GridSpacingY > 0 {
+		gy = pptxSafeNonNegPtToEMU(vp.GridSpacingY)
 	}
 	buf = append(buf, `<p:gridSpacing cx="`...)
 	buf = strconv.AppendInt(buf, gx, 10)
 	buf = append(buf, `" cy="`...)
 	buf = strconv.AppendInt(buf, gy, 10)
-	return append(buf, `"/></p:viewPr>`...)
+	buf = append(buf, `"/>`...)
+	if len(extGuides) > 0 || len(vp.extLstXML) > 0 {
+		buf = append(buf, `<p:extLst>`...)
+		buf = pptxAppendGuidesExtXML(buf, extGuides)
+		buf = append(buf, vp.extLstXML...)
+		buf = append(buf, `</p:extLst>`...)
+	}
+	return append(buf, `</p:viewPr>`...)
 }
 
 // pptxBuildTableStylesBytes 按自定义表样式切片与默认GUID构造ppt/tableStyles.xml字节切片
@@ -6816,78 +9844,94 @@ func pptxScanUndeclaredNSPrefixes(raw []byte, needed map[string]bool) {
 	}
 }
 
-// pptxAppendNeededSlideNSXML 依据幻灯片透传的ControlsXML、Transition.RawXML、TimingRawXML及元素RawGraphicXML向<p:sld>根元素补齐所需命名空间声明
+// pptxAppendNeededSlideNSXML 依据幻灯片透传的ControlsXML、Transition.RawXML、TimingRawXML、未知扩展及元素RawGraphicXML向<p:sld>根元素补齐所需命名空间声明
 // 入参: buf 目标XML字节缓冲, slide 幻灯片模型
 // 返回: []byte 追加命名空间声明后的XML字节切片
 func pptxAppendNeededSlideNSXML(buf []byte, slide Slide) []byte {
-	needed := make(map[string]bool)
-	if len(slide.ControlsXML) > 0 {
-		pptxScanUndeclaredNSPrefixes(slide.ControlsXML, needed)
+	var transRaw []byte
+	if slide.Transition != nil {
+		transRaw = slide.Transition.RawXML
 	}
-	if slide.Transition != nil && len(slide.Transition.RawXML) > 0 {
-		pptxScanUndeclaredNSPrefixes(slide.Transition.RawXML, needed)
+	return pptxAppendNeededElemsNSXMLWithRoot(buf, slide.Elements, nil, slide.rootNS, slide.ControlsXML, transRaw, slide.TimingRawXML, slide.cSldExtLstXML, slide.extLstXML)
+}
+
+// pptxControlsSubTreeFingerprint 计算ActiveX等控件部件的递归子关系与次级二进制部件内容指纹，避免内容相同但子.bin不同的控件错误去重
+// 入参: origPartPath 源控件部件路径, subRels 控件子关系映射表, parts 控件自包含部件表
+// 返回: string 子关系树内容指纹字符串
+func pptxControlsSubTreeFingerprint(origPartPath string, subRels map[string][]opcRel, parts map[string]OPCPart) string {
+	if len(subRels) == 0 {
+		return ""
 	}
-	if len(slide.TimingRawXML) > 0 {
-		pptxScanUndeclaredNSPrefixes(slide.TimingRawXML, needed)
+	lookupSub := func(partPath string) []opcRel {
+		norm := normalizeOPCPartName(partPath)
+		if rels, ok := subRels[norm]; ok {
+			return rels
+		}
+		for k, rels := range subRels {
+			if normalizeOPCPartName(k) == norm {
+				return rels
+			}
+		}
+		return nil
 	}
-	var scanElems func(elems []*SlideElement, valElems []SlideElement)
-	scanElems = func(elems []*SlideElement, valElems []SlideElement) {
-		for _, el := range elems {
-			if el == nil {
+	visited := make(map[string]bool)
+	var sb strings.Builder
+	var walk func(cur string)
+	walk = func(cur string) {
+		norm := normalizeOPCPartName(cur)
+		if norm == "" || visited[norm] {
+			return
+		}
+		visited[norm] = true
+		rels := lookupSub(cur)
+		if len(rels) == 0 {
+			return
+		}
+		sorted := append([]opcRel(nil), rels...)
+		sort.Slice(sorted, func(i, j int) bool {
+			return sorted[i].ID < sorted[j].ID
+		})
+		for _, r := range sorted {
+			sb.WriteString(r.ID)
+			sb.WriteByte('|')
+			sb.WriteString(r.Type)
+			sb.WriteByte('|')
+			sb.WriteString(r.TargetMode)
+			sb.WriteByte('|')
+			if strings.EqualFold(r.TargetMode, "External") {
+				sb.WriteString(r.Target)
+				sb.WriteByte(';')
 				continue
 			}
-			if len(el.RawGraphicXML) > 0 {
-				pptxScanUndeclaredNSPrefixes(el.RawGraphicXML, needed)
+			absChild := cleanOPCPartPath(pptxResolveOPCTarget(cur, r.Target))
+			if partData, ok := pptxLookupRawPart(parts, absChild, r.ID); ok && len(partData.Data) > 0 {
+				sum := sha256.Sum256(partData.Data)
+				sb.WriteString(partData.ContentType)
+				sb.WriteByte(':')
+				sb.WriteString(fmt.Sprintf("%x", sum[:8]))
+				sb.WriteByte('(')
+				walk(absChild)
+				sb.WriteByte(')')
+			} else {
+				sb.WriteString(absChild)
 			}
-			if len(el.Children) > 0 {
-				scanElems(nil, el.Children)
-			}
-		}
-		for i := range valElems {
-			if len(valElems[i].RawGraphicXML) > 0 {
-				pptxScanUndeclaredNSPrefixes(valElems[i].RawGraphicXML, needed)
-			}
-			if len(valElems[i].Children) > 0 {
-				scanElems(nil, valElems[i].Children)
-			}
-		}
-	}
-	scanElems(slide.Elements, nil)
-	if len(needed) == 0 {
-		return buf
-	}
-	knownNS := [][2]string{
-		{"mc", pptxNSMC},
-		{"v", "urn:schemas-microsoft-com:vml"},
-		{"o", "urn:schemas-microsoft-com:office:office"},
-		{"a14", pptxNSA14},
-		{"a16", "http://schemas.microsoft.com/office/drawing/2014/main"},
-		{"asvg", pptxNSASVG},
-		{"p14", pptxNSP14},
-		{"p15", "http://schemas.microsoft.com/office/powerpoint/2012/main"},
-		{"p159", pptxNSP159},
-		{"p188", pptxNSP188},
-		{"c", pptxNSC},
-		{"dgm", "http://schemas.openxmlformats.org/drawingml/2006/diagram"},
-	}
-	for _, kv := range knownNS {
-		if needed[kv[0]] {
-			buf = append(buf, ` xmlns:`...)
-			buf = append(buf, kv[0]...)
-			buf = append(buf, `="`...)
-			buf = append(buf, kv[1]...)
-			buf = append(buf, '"')
+			sb.WriteByte(';')
 		}
 	}
-	return buf
+	walk(origPartPath)
+	return sb.String()
 }
 
 // pptxWriteSlidePartExt 按默认幻灯片路径、presentation关系ID与目标版式路径将单张幻灯片写入目标OPC输出目标
 // 入参: ctx PPTX写出状态, slide 待写出的幻灯片模型, slideNum 1基幻灯片序号, realSlideID 真实分配的sldId, presPart 演示文稿主部件路径, slideRID 幻灯片关系ID, layoutTarget 相对版式目标路径, pageBounds 幻灯片页面包围盒(pt)
 // 返回: error 参数或部件写出错误
 func pptxWriteSlidePartExt(ctx *pptxWriteContext, slide Slide, slideNum int, realSlideID int64, presPart, slideRID, layoutTarget string, pageBounds gfxgo.Rect) error {
-	slidePart := fmt.Sprintf("ppt/slides/slide%d.xml", slideNum)
-	notesPart := fmt.Sprintf("ppt/notesSlides/notesSlide%d.xml", slideNum)
+	baseDir := "ppt/"
+	if ctx != nil {
+		baseDir = ctx.baseDir()
+	}
+	slidePart := fmt.Sprintf("%sslides/slide%d.xml", baseDir, slideNum)
+	notesPart := fmt.Sprintf("%snotesSlides/notesSlide%d.xml", baseDir, slideNum)
 	return pptxWriteSlidePartAt(ctx, slide, slidePart, notesPart, slideNum, realSlideID, presPart, slideRID, layoutTarget, pageBounds)
 }
 
@@ -6901,14 +9945,15 @@ func pptxWriteSlidePartAt(ctx *pptxWriteContext, slide Slide, slidePart, notesPa
 	if ctx.err != nil {
 		return ctx.err
 	}
+	baseDir := ctx.baseDir()
 	if slidePart == "" {
-		slidePart = fmt.Sprintf("ppt/slides/slide%d.xml", slideNum)
+		slidePart = fmt.Sprintf("%sslides/slide%d.xml", baseDir, slideNum)
 	}
 	if notesPart == "" {
-		notesPart = fmt.Sprintf("ppt/notesSlides/notesSlide%d.xml", slideNum)
+		notesPart = fmt.Sprintf("%snotesSlides/notesSlide%d.xml", baseDir, slideNum)
 	}
 	if layoutTarget == "" {
-		layoutTarget = "../slideLayouts/slideLayout1.xml"
+		layoutTarget = pptxResolveRelativeTarget(slidePart, "/"+baseDir+"slideLayouts/slideLayout1.xml", "", slidePart)
 	}
 	relSlideTarget := pptxResolveRelativeTarget(presPart, "/"+cleanOPCPartPath(slidePart), "", presPart)
 	ctx.sink.addPartRel(presPart, slideRID, pptxRelTypeSlide, relSlideTarget, "")
@@ -6920,26 +9965,40 @@ func pptxWriteSlidePartAt(ctx *pptxWriteContext, slide Slide, slidePart, notesPa
 	avRels := make(map[string][2]string)
 	rawRelMap := make(map[string]string)
 	addLink := func(uri string) string {
+		if pptxIsInternalSlideURI(uri) {
+			resolvedURI := cleanOPCPartPath(uri)
+			if ctx.resolveSlideJump != nil {
+				nextURI, ok := ctx.resolveSlideJump(uri)
+				if !ok || nextURI == "" {
+					return ""
+				}
+				resolvedURI = cleanOPCPartPath(nextURI)
+			}
+			if rid, ok := linkRels[resolvedURI]; ok {
+				return rid
+			}
+			rid := "rId" + strconv.Itoa(nextRID)
+			nextRID++
+			linkRels[resolvedURI] = rid
+			relTarget := pptxResolveRelativeTarget(slidePart, "/"+resolvedURI, "", slidePart)
+			ctx.sink.addPartRel(slidePart, rid, pptxRelTypeSlide, relTarget, "")
+			return rid
+		}
 		if rid, ok := linkRels[uri]; ok {
 			return rid
 		}
 		rid := "rId" + strconv.Itoa(nextRID)
 		nextRID++
 		linkRels[uri] = rid
-		lowURI := strings.ToLower(cleanOPCPartPath(uri))
-		if strings.HasPrefix(lowURI, "ppt/slides/") && strings.HasSuffix(lowURI, ".xml") {
-			relTarget := pptxResolveRelativeTarget(slidePart, "/"+cleanOPCPartPath(uri), "", slidePart)
-			ctx.sink.addPartRel(slidePart, rid, pptxRelTypeSlide, relTarget, "")
-		} else {
-			ctx.sink.addPartRel(slidePart, rid, relTypeHyperlink, uri, "External")
-		}
+		ctx.sink.addPartRel(slidePart, rid, relTypeHyperlink, uri, "External")
 		return rid
 	}
 	addMedia := func(data []byte, format string) (string, bool) {
-		target, ok := ctx.pptxAllocMedia(data, format)
+		partName, ok := ctx.pptxAllocMediaPart(data, format)
 		if !ok {
 			return "", false
 		}
+		target := pptxResolveRelativeTarget(slidePart, "/"+partName, "", slidePart)
 		if rid, exists := mediaRels[target]; exists {
 			return rid, true
 		}
@@ -6953,10 +10012,11 @@ func pptxWriteSlidePartAt(ctx *pptxWriteContext, slide Slide, slidePart, notesPa
 		if len(data) == 0 {
 			return "", false
 		}
-		target, ok := ctx.pptxAllocAVMedia("audio", data, format)
+		partName, ok := ctx.pptxAllocAVMediaPart("audio", data, format)
 		if !ok {
 			return "", false
 		}
+		target := pptxResolveRelativeTarget(slidePart, "/"+partName, "", slidePart)
 		if rid, exists := soundRels[target]; exists {
 			return rid, true
 		}
@@ -6967,17 +10027,19 @@ func pptxWriteSlidePartAt(ctx *pptxWriteContext, slide Slide, slidePart, notesPa
 		return rid, true
 	}
 	addChart := func(chart *Chart) (string, string, bool, bool) {
-		target, relType, isEx, ok := ctx.pptxAllocChart(chart)
+		partName, relType, isEx, ok := ctx.pptxAllocChartPart(chart)
 		if !ok {
 			return "", "", false, false
 		}
+		target := pptxResolveRelativeTarget(slidePart, "/"+partName, "", slidePart)
 		rid := "rId" + strconv.Itoa(nextRID)
 		nextRID++
 		ctx.sink.addPartRel(slidePart, rid, relType, target, "")
 		fbRID := ""
 		if isEx {
 			if fbChart := chartBuildExFallbackChart(chart); fbChart != nil {
-				if fbTarget, fbRelType, _, fbOK := ctx.pptxAllocChart(fbChart); fbOK {
+				if fbPart, fbRelType, _, fbOK := ctx.pptxAllocChartPart(fbChart); fbOK {
+					fbTarget := pptxResolveRelativeTarget(slidePart, "/"+fbPart, "", slidePart)
 					fbRID = "rId" + strconv.Itoa(nextRID)
 					nextRID++
 					ctx.sink.addPartRel(slidePart, fbRID, fbRelType, fbTarget, "")
@@ -6987,17 +10049,40 @@ func pptxWriteSlidePartAt(ctx *pptxWriteContext, slide Slide, slidePart, notesPa
 		return rid, fbRID, isEx, true
 	}
 	addAVMedia := func(m *SlideMedia) (string, string, bool) {
-		if m == nil || len(m.Data) == 0 {
+		if m == nil {
 			return "", "", false
 		}
 		kind := strings.ToLower(strings.TrimSpace(m.Kind))
 		if kind != "audio" {
 			kind = "video"
 		}
-		target, ok := ctx.pptxAllocAVMedia(kind, m.Data, m.Format)
+		extURI := strings.TrimSpace(m.ExternalURI)
+		if len(m.Data) == 0 {
+			if extURI == "" {
+				return "", "", false
+			}
+			cacheKey := "ext|" + kind + "|" + extURI
+			if pair, exists := avRels[cacheKey]; exists {
+				return pair[0], pair[1], true
+			}
+			linkRID := "rId" + strconv.Itoa(nextRID)
+			nextRID++
+			embedRID := "rId" + strconv.Itoa(nextRID)
+			nextRID++
+			relType := pptxRelTypeVideo
+			if kind == "audio" {
+				relType = pptxRelTypeAudio
+			}
+			ctx.sink.addPartRel(slidePart, linkRID, relType, extURI, "External")
+			ctx.sink.addPartRel(slidePart, embedRID, pptxRelTypeMedia, extURI, "External")
+			avRels[cacheKey] = [2]string{linkRID, embedRID}
+			return linkRID, embedRID, true
+		}
+		partName, ok := ctx.pptxAllocAVMediaPart(kind, m.Data, m.Format)
 		if !ok {
 			return "", "", false
 		}
+		target := pptxResolveRelativeTarget(slidePart, "/"+partName, "", slidePart)
 		cacheKey := kind + "|" + target
 		if pair, exists := avRels[cacheKey]; exists {
 			return pair[0], pair[1], true
@@ -7015,7 +10100,7 @@ func pptxWriteSlidePartAt(ctx *pptxWriteContext, slide Slide, slidePart, notesPa
 		avRels[cacheKey] = [2]string{linkRID, embedRID}
 		return linkRID, embedRID, true
 	}
-	addRawRel := func(srcPart string, rel opcRel, rawParts map[string]OPCPart) string {
+	addRawRelWithSig := func(srcPart string, rel opcRel, rawParts map[string]OPCPart, subRelSig string) string {
 		if srcPart == "" {
 			srcPart = slide.srcPartPath
 		}
@@ -7023,20 +10108,46 @@ func pptxWriteSlidePartAt(ctx *pptxWriteContext, slide Slide, slidePart, notesPa
 			srcPart = slidePart
 		}
 		var relTarget string
-		if len(rawParts) > 0 && !strings.EqualFold(rel.TargetMode, "External") {
+		if !strings.EqualFold(rel.TargetMode, "External") && pptxRelMatches(rel.Type, pptxRelTypeSlide, "/slide") {
+			absOrig := cleanOPCPartPath(pptxResolveOPCTarget(srcPart, rel.Target))
+			if absOrig == "" {
+				absOrig = cleanOPCPartPath(rel.Target)
+			}
+			if ctx.resolveSlideJump != nil {
+				mapped, ok := ctx.resolveSlideJump(absOrig)
+				if !ok || mapped == "" {
+					return ""
+				}
+				relTarget = pptxResolveRelativeTarget(slidePart, "/"+cleanOPCPartPath(mapped), "", slidePart)
+			} else if absOrig != "" {
+				relTarget = pptxResolveRelativeTarget(slidePart, "/"+absOrig, "", slidePart)
+			}
+		} else if len(rawParts) > 0 && !strings.EqualFold(rel.TargetMode, "External") {
 			absOrig := cleanOPCPartPath(pptxResolveOPCTarget(srcPart, rel.Target))
 			if partData, ok := pptxLookupRawPart(rawParts, absOrig, rel.ID); ok && len(partData.Data) > 0 {
 				origKey := absOrig
 				if origKey == "" {
 					origKey = cleanOPCPartPath(partData.Path)
 				}
-				if written, wok := ctx.pptxAllocRawPart(origKey, partData.ContentType, partData.Data); wok {
+				if written, wok := ctx.pptxAllocRawPartWithSig(origKey, partData.ContentType, partData.Data, subRelSig); wok {
 					relTarget = pptxResolveRelativeTarget(slidePart, "/"+written, "", slidePart)
+				} else {
+					return ""
 				}
 			}
 		}
 		if relTarget == "" {
-			relTarget = pptxResolveRelativeTarget(srcPart, rel.Target, rel.TargetMode, slidePart)
+			if !strings.EqualFold(rel.TargetMode, "External") {
+				absOrig := cleanOPCPartPath(pptxResolveOPCTarget(srcPart, rel.Target))
+				if ctx.hasPreservedPkg && ctx.preservedPkg != nil && absOrig != "" && ctx.preservedPkg.hasPart(absOrig) {
+					ctx.recordPreservedRef(absOrig)
+					relTarget = pptxResolveRelativeTarget(slidePart, "/"+absOrig, "", slidePart)
+				} else {
+					return ""
+				}
+			} else {
+				relTarget = rel.Target
+			}
 		}
 		key := rel.Type + "|" + relTarget + "|" + rel.TargetMode
 		if existing, ok := rawRelMap[key]; ok {
@@ -7048,6 +10159,9 @@ func pptxWriteSlidePartAt(ctx *pptxWriteContext, slide Slide, slidePart, notesPa
 		ctx.sink.addPartRel(slidePart, rid, rel.Type, relTarget, rel.TargetMode)
 		return rid
 	}
+	addRawRel := func(srcPart string, rel opcRel, rawParts map[string]OPCPart) string {
+		return addRawRelWithSig(srcPart, rel, rawParts, "")
+	}
 	addSlideRel := func(relType, target string) string {
 		rid := "rId" + strconv.Itoa(nextRID)
 		nextRID++
@@ -7057,7 +10171,7 @@ func pptxWriteSlidePartAt(ctx *pptxWriteContext, slide Slide, slidePart, notesPa
 	if slide.ThemeOverride != nil {
 		if ovrXML := pptxBuildThemeOverrideXML(slide.ThemeOverride); len(ovrXML) > 0 {
 			ctx.themeOvrSeq++
-			ovrPart := fmt.Sprintf("ppt/theme/themeOverride%d.xml", ctx.themeOvrSeq)
+			ovrPart := fmt.Sprintf("%stheme/themeOverride%d.xml", baseDir, ctx.themeOvrSeq)
 			if err := ctx.sink.addPart(ovrPart, pptxCTThemeOverride, ovrXML); err != nil {
 				ctx.err = err
 				return err
@@ -7066,23 +10180,51 @@ func pptxWriteSlidePartAt(ctx *pptxWriteContext, slide Slide, slidePart, notesPa
 			addSlideRel(relTypeThemeOverride, relOvr)
 		}
 	}
-	if slide.Notes != "" || len(slide.NotesParagraphs) > 0 || len(slide.notesRawXML) > 0 {
+	if slide.Notes != "" || len(slide.NotesParagraphs) > 0 || len(slide.NotesElements) > 0 || (slide.NotesBackground != nil && slide.NotesBackground.Kind != ScenePaintNone) || len(slide.notesRawXML) > 0 {
 		nrid := "rId" + strconv.Itoa(nextRID)
 		nextRID++
 		relNotesTarget := pptxResolveRelativeTarget(slidePart, "/"+cleanOPCPartPath(notesPart), "", slidePart)
 		ctx.sink.addPartRel(slidePart, nrid, relTypeNotesSlide, relNotesTarget, "")
-		relBackSlide := pptxResolveRelativeTarget(notesPart, "/"+cleanOPCPartPath(slidePart), "", notesPart)
-		ctx.sink.addPartRel(notesPart, "rId1", pptxRelTypeSlide, relBackSlide, "")
-		notesNextRID := 2
-		if ctx.notesMasterTarget != "" {
-			relNM := pptxResolveRelativeTarget(notesPart, "/"+cleanOPCPartPath(ctx.notesMasterTarget), "", notesPart)
-			ctx.sink.addPartRel(notesPart, "rId"+strconv.Itoa(notesNextRID), pptxRelTypeNotesMaster, relNM, "")
+		notesNextRID := 1
+		allocNotesRID := func() string {
+			rid := "rId" + strconv.Itoa(notesNextRID)
 			notesNextRID++
+			return rid
+		}
+		notesSlideRID := allocNotesRID()
+		relBackSlide := pptxResolveRelativeTarget(notesPart, "/"+cleanOPCPartPath(slidePart), "", notesPart)
+		ctx.sink.addPartRel(notesPart, notesSlideRID, pptxRelTypeSlide, relBackSlide, "")
+		notesMasterRID := ""
+		if ctx.notesMasterTarget != "" {
+			notesMasterRID = allocNotesRID()
+			relNM := pptxResolveRelativeTarget(notesPart, "/"+cleanOPCPartPath(ctx.notesMasterTarget), "", notesPart)
+			ctx.sink.addPartRel(notesPart, notesMasterRID, pptxRelTypeNotesMaster, relNM, "")
 		}
 		notesLinkRels := make(map[string]string)
 		notesSoundRels := make(map[string]string)
+		notesMediaRels := make(map[string]string)
+		notesAVRels := make(map[string][2]string)
 		notesRawRelMap := make(map[string]string)
 		addNotesLink := func(uri string) string {
+			if pptxIsInternalSlideURI(uri) {
+				resolvedURI := cleanOPCPartPath(uri)
+				if ctx.resolveSlideJump != nil {
+					nextURI, ok := ctx.resolveSlideJump(uri)
+					if !ok || nextURI == "" {
+						return ""
+					}
+					resolvedURI = cleanOPCPartPath(nextURI)
+				}
+				if rid, ok := notesLinkRels[resolvedURI]; ok {
+					return rid
+				}
+				rid := "rId" + strconv.Itoa(notesNextRID)
+				notesNextRID++
+				notesLinkRels[resolvedURI] = rid
+				relTarget := pptxResolveRelativeTarget(notesPart, "/"+resolvedURI, "", notesPart)
+				ctx.sink.addPartRel(notesPart, rid, pptxRelTypeSlide, relTarget, "")
+				return rid
+			}
 			if rid, ok := notesLinkRels[uri]; ok {
 				return rid
 			}
@@ -7096,10 +10238,11 @@ func pptxWriteSlidePartAt(ctx *pptxWriteContext, slide Slide, slidePart, notesPa
 			if len(data) == 0 {
 				return "", false
 			}
-			target, ok := ctx.pptxAllocAVMedia("audio", data, format)
+			partName, ok := ctx.pptxAllocAVMediaPart("audio", data, format)
 			if !ok {
 				return "", false
 			}
+			target := pptxResolveRelativeTarget(notesPart, "/"+partName, "", notesPart)
 			if rid, exists := notesSoundRels[target]; exists {
 				return rid, true
 			}
@@ -7109,14 +10252,128 @@ func pptxWriteSlidePartAt(ctx *pptxWriteContext, slide Slide, slidePart, notesPa
 			ctx.sink.addPartRel(notesPart, rid, pptxRelTypeAudio, target, "")
 			return rid, true
 		}
-		addNotesRawRel := func(srcPart string, rel opcRel) string {
+		addNotesMedia := func(data []byte, format string) (string, bool) {
+			partName, ok := ctx.pptxAllocMediaPart(data, format)
+			if !ok {
+				return "", false
+			}
+			target := pptxResolveRelativeTarget(notesPart, "/"+partName, "", notesPart)
+			if rid, exists := notesMediaRels[target]; exists {
+				return rid, true
+			}
+			rid := "rId" + strconv.Itoa(notesNextRID)
+			notesNextRID++
+			notesMediaRels[target] = rid
+			ctx.sink.addPartRel(notesPart, rid, relTypeImage, target, "")
+			return rid, true
+		}
+		addNotesChart := func(chart *Chart) (string, string, bool, bool) {
+			partName, relType, isEx, ok := ctx.pptxAllocChartPart(chart)
+			if !ok {
+				return "", "", false, false
+			}
+			target := pptxResolveRelativeTarget(notesPart, "/"+partName, "", notesPart)
+			rid := "rId" + strconv.Itoa(notesNextRID)
+			notesNextRID++
+			ctx.sink.addPartRel(notesPart, rid, relType, target, "")
+			fbRID := ""
+			if isEx {
+				if fbChart := chartBuildExFallbackChart(chart); fbChart != nil {
+					if fbPart, fbRelType, _, fbOK := ctx.pptxAllocChartPart(fbChart); fbOK {
+						fbTarget := pptxResolveRelativeTarget(notesPart, "/"+fbPart, "", notesPart)
+						fbRID = "rId" + strconv.Itoa(notesNextRID)
+						notesNextRID++
+						ctx.sink.addPartRel(notesPart, fbRID, fbRelType, fbTarget, "")
+					}
+				}
+			}
+			return rid, fbRID, isEx, true
+		}
+		addNotesAVMedia := func(m *SlideMedia) (string, string, bool) {
+			if m == nil {
+				return "", "", false
+			}
+			kind := strings.ToLower(strings.TrimSpace(m.Kind))
+			if kind != "audio" {
+				kind = "video"
+			}
+			extURI := strings.TrimSpace(m.ExternalURI)
+			if len(m.Data) == 0 {
+				if extURI == "" {
+					return "", "", false
+				}
+				cacheKey := "ext|" + kind + "|" + extURI
+				if pair, exists := notesAVRels[cacheKey]; exists {
+					return pair[0], pair[1], true
+				}
+				linkRID := "rId" + strconv.Itoa(notesNextRID)
+				notesNextRID++
+				embedRID := "rId" + strconv.Itoa(notesNextRID)
+				notesNextRID++
+				relType := pptxRelTypeVideo
+				if kind == "audio" {
+					relType = pptxRelTypeAudio
+				}
+				ctx.sink.addPartRel(notesPart, linkRID, relType, extURI, "External")
+				ctx.sink.addPartRel(notesPart, embedRID, pptxRelTypeMedia, extURI, "External")
+				notesAVRels[cacheKey] = [2]string{linkRID, embedRID}
+				return linkRID, embedRID, true
+			}
+			partName, ok := ctx.pptxAllocAVMediaPart(kind, m.Data, m.Format)
+			if !ok {
+				return "", "", false
+			}
+			target := pptxResolveRelativeTarget(notesPart, "/"+partName, "", notesPart)
+			cacheKey := kind + "|" + target
+			if pair, exists := notesAVRels[cacheKey]; exists {
+				return pair[0], pair[1], true
+			}
+			linkRID := "rId" + strconv.Itoa(notesNextRID)
+			notesNextRID++
+			embedRID := "rId" + strconv.Itoa(notesNextRID)
+			notesNextRID++
+			relType := pptxRelTypeVideo
+			if kind == "audio" {
+				relType = pptxRelTypeAudio
+			}
+			ctx.sink.addPartRel(notesPart, linkRID, relType, target, "")
+			ctx.sink.addPartRel(notesPart, embedRID, pptxRelTypeMedia, target, "")
+			notesAVRels[cacheKey] = [2]string{linkRID, embedRID}
+			return linkRID, embedRID, true
+		}
+		addNotesRawRel := func(srcPart string, rel opcRel, rawParts map[string]OPCPart) string {
 			if srcPart == "" {
 				srcPart = slide.notesPartPath
 			}
 			if srcPart == "" {
 				srcPart = notesPart
 			}
-			relTarget := pptxResolveRelativeTarget(srcPart, rel.Target, rel.TargetMode, notesPart)
+			var relTarget string
+			if len(rawParts) > 0 && !strings.EqualFold(rel.TargetMode, "External") {
+				absOrig := cleanOPCPartPath(pptxResolveOPCTarget(srcPart, rel.Target))
+				if partData, ok := pptxLookupRawPart(rawParts, absOrig, rel.ID); ok && len(partData.Data) > 0 {
+					origKey := absOrig
+					if origKey == "" {
+						origKey = cleanOPCPartPath(partData.Path)
+					}
+					if written, wok := ctx.pptxAllocRawPart(origKey, partData.ContentType, partData.Data); wok {
+						relTarget = pptxResolveRelativeTarget(notesPart, "/"+written, "", notesPart)
+					}
+				}
+			}
+			if relTarget == "" {
+				if !strings.EqualFold(rel.TargetMode, "External") {
+					absOrig := cleanOPCPartPath(pptxResolveOPCTarget(srcPart, rel.Target))
+					if ctx.hasPreservedPkg && ctx.preservedPkg != nil && absOrig != "" && ctx.preservedPkg.hasPart(absOrig) {
+						ctx.recordPreservedRef(absOrig)
+						relTarget = pptxResolveRelativeTarget(notesPart, "/"+absOrig, "", notesPart)
+					} else {
+						return ""
+					}
+				} else {
+					relTarget = rel.Target
+				}
+			}
 			key := rel.Type + "|" + relTarget + "|" + rel.TargetMode
 			if existing, ok := notesRawRelMap[key]; ok {
 				return existing
@@ -7127,18 +10384,26 @@ func pptxWriteSlidePartAt(ctx *pptxWriteContext, slide Slide, slidePart, notesPa
 			ctx.sink.addPartRel(notesPart, rid, rel.Type, relTarget, rel.TargetMode)
 			return rid
 		}
-		notesData := pptxBuildNotesSlideXMLRich(slide.Notes, slide.NotesParagraphs, slide.notesSnap, slide.notesRawXML, slide.notesRawRels, slide.notesPartPath, addNotesLink, addNotesSound, addNotesRawRel)
+		addNotesSlideRel := func(relType, target string) string {
+			rid := "rId" + strconv.Itoa(notesNextRID)
+			notesNextRID++
+			ctx.sink.addPartRel(notesPart, rid, relType, target, "")
+			return rid
+		}
+		notesBounds := gfxgo.RectXYWH(0, 0, pptxDefaultNotesWidthPt, pptxDefaultNotesHeightPt)
+		notesData := pptxBuildNotesSlideXMLFullWithRIDs(slide, ctx, notesBounds, notesSlideRID, notesMasterRID, addNotesLink, addNotesSound, addNotesMedia, addNotesChart, addNotesAVMedia, addNotesRawRel, addNotesSlideRel)
 		if err := ctx.sink.addPart(notesPart, pptxCTNotesSlide, notesData); err != nil {
 			ctx.err = err
 			return err
 		}
 	}
 	modernCmtRID := ""
+	slideCreationID := ""
 	if len(slide.Comments) > 0 {
 		var legacyCmts []SlideComment
 		var modernCmts []SlideComment
 		for _, c := range slide.Comments {
-			if c.Threaded || len(c.Replies) > 0 || c.Status != "" || c.ParentID != "" || c.AnchorShapeID > 0 || len(c.Paragraphs) > 0 || len(c.Mentions) > 0 {
+			if c.Threaded || len(c.Replies) > 0 || c.Status != "" || c.ParentID != "" || c.AnchorShapeID > 0 || c.HasTextAnchor || c.HasTableAnchor || c.UserID != "" || c.ProviderID != "" || c.CreationID != "" || len(c.Paragraphs) > 0 || len(c.Mentions) > 0 {
 				modernCmts = append(modernCmts, c)
 			} else {
 				legacyCmts = append(legacyCmts, c)
@@ -7148,10 +10413,10 @@ func pptxWriteSlidePartAt(ctx *pptxWriteContext, slide Slide, slidePart, notesPa
 			ctx.wroteLegacyComments = true
 			ctx.legacyCmtSeq++
 			cmtFile := fmt.Sprintf("comment%d.xml", ctx.legacyCmtSeq)
-			cmtPart := "ppt/comments/" + cmtFile
+			cmtPart := baseDir + "comments/" + cmtFile
 			crid := "rId" + strconv.Itoa(nextRID)
 			nextRID++
-			ctx.sink.addPartRel(slidePart, crid, pptxRelTypeComments, "../comments/"+cmtFile, "")
+			ctx.sink.addPartRel(slidePart, crid, pptxRelTypeComments, pptxResolveRelativeTarget(slidePart, "/"+cmtPart, "", slidePart), "")
 			if err := ctx.sink.addPart(cmtPart, pptxCTComments, pptxBuildLegacyCommentsXML(ctx, legacyCmts)); err != nil {
 				ctx.err = err
 				return err
@@ -7161,12 +10426,13 @@ func pptxWriteSlidePartAt(ctx *pptxWriteContext, slide Slide, slidePart, notesPa
 			ctx.wroteModernComments = true
 			ctx.modernCmtSeq++
 			cmtFile := fmt.Sprintf("modernComment%d.xml", ctx.modernCmtSeq)
-			cmtPart := "ppt/comments/" + cmtFile
+			cmtPart := baseDir + "comments/" + cmtFile
 			crid := "rId" + strconv.Itoa(nextRID)
 			nextRID++
 			modernCmtRID = crid
-			ctx.sink.addPartRel(slidePart, crid, pptxRelTypeModernComments, "../comments/"+cmtFile, "")
-			if err := ctx.sink.addPart(cmtPart, pptxCTModernComments, pptxBuildModernCommentsXML(ctx, slideNum, realSlideID, modernCmts)); err != nil {
+			slideCreationID = pptxResolveSlideCreationID(slide, slideNum, modernCmts)
+			ctx.sink.addPartRel(slidePart, crid, pptxRelTypeModernComments, pptxResolveRelativeTarget(slidePart, "/"+cmtPart, "", slidePart), "")
+			if err := ctx.sink.addPart(cmtPart, pptxCTModernComments, pptxBuildModernCommentsXML(ctx, slideNum, realSlideID, slideCreationID, modernCmts)); err != nil {
 				ctx.err = err
 				return err
 			}
@@ -7233,22 +10499,48 @@ func pptxWriteSlidePartAt(ctx *pptxWriteContext, slide Slide, slidePart, notesPa
 		if ctx.rawSubRelWritten == nil {
 			ctx.rawSubRelWritten = make(map[string]bool)
 		}
-		var writeCtrlSubTree func(origPartPath, writtenPartPath string)
-		writeCtrlSubTree = func(origPartPath, writtenPartPath string) {
-			visitKey := origPartPath + "\x00" + writtenPartPath
+		lookupCtrlSubRels := func(partPath string) []opcRel {
+			norm := normalizeOPCPartName(partPath)
+			if rels, ok := slide.controlsSubRels[norm]; ok {
+				return rels
+			}
+			for k, rels := range slide.controlsSubRels {
+				if normalizeOPCPartName(k) == norm {
+					return rels
+				}
+			}
+			return nil
+		}
+		var writeCtrlSubTree func(origPartPath, writtenPartPath string) error
+		writeCtrlSubTree = func(origPartPath, writtenPartPath string) error {
+			normOrig := normalizeOPCPartName(origPartPath)
+			visitKey := normOrig + "\x00" + normalizeOPCPartName(writtenPartPath)
 			if writtenCtrlSub[visitKey] {
-				return
+				return nil
 			}
 			writtenCtrlSub[visitKey] = true
-			for _, sr := range slide.controlsSubRels[origPartPath] {
+			for _, sr := range lookupCtrlSubRels(origPartPath) {
 				targetRel := sr.Target
 				if !strings.EqualFold(sr.TargetMode, "External") {
 					absChild := cleanOPCPartPath(pptxResolveOPCTarget(origPartPath, sr.Target))
+					childSig := pptxControlsSubTreeFingerprint(absChild, slide.controlsSubRels, slide.controlsParts)
 					if childPart, ok := pptxLookupRawPart(slide.controlsParts, absChild, sr.ID); ok && len(childPart.Data) > 0 {
-						if writtenChild, wok := ctx.pptxAllocRawPart(absChild, childPart.ContentType, childPart.Data); wok {
-							targetRel = pptxResolveRelativeTarget(writtenPartPath, "/"+writtenChild, "", writtenPartPath)
-							writeCtrlSubTree(absChild, writtenChild)
+						writtenChild, wok := ctx.pptxAllocRawPartWithSig(absChild, childPart.ContentType, childPart.Data, childSig)
+						if !wok {
+							if ctx.err != nil {
+								return ctx.err
+							}
+							return fmt.Errorf("%w: failed to write control sub-part %q", ErrInvalidReference, absChild)
 						}
+						targetRel = pptxResolveRelativeTarget(writtenPartPath, "/"+writtenChild, "", writtenPartPath)
+						if err := writeCtrlSubTree(absChild, writtenChild); err != nil {
+							return err
+						}
+					} else if ctx.hasPreservedPkg && ctx.preservedPkg != nil && absChild != "" && ctx.preservedPkg.hasPart(absChild) {
+						ctx.recordPreservedRef(absChild)
+						targetRel = pptxResolveRelativeTarget(writtenPartPath, "/"+absChild, "", writtenPartPath)
+					} else {
+						return fmt.Errorf("%w: missing control sub-part %q (%s)", ErrInvalidReference, sr.Target, sr.ID)
 					}
 				}
 				subRelKey := normalizeOPCPartName(writtenPartPath) + "\x00" + sr.ID
@@ -7257,49 +10549,82 @@ func pptxWriteSlidePartAt(ctx *pptxWriteContext, slide Slide, slidePart, notesPa
 					ctx.sink.addPartRel(writtenPartPath, sr.ID, sr.Type, targetRel, sr.TargetMode)
 				}
 			}
+			return nil
 		}
 		for _, r := range slide.controlsRels {
 			if r.ID == "" {
 				continue
 			}
-			newRID := addRawRel(slide.srcPartPath, r, slide.controlsParts)
-			ctrlRIDMap[r.ID] = newRID
+			srcP := slide.srcPartPath
+			if srcP == "" {
+				srcP = slidePart
+			}
+			absOrig := ""
+			subSig := ""
 			if !strings.EqualFold(r.TargetMode, "External") {
-				srcP := slide.srcPartPath
-				if srcP == "" {
-					srcP = slidePart
+				absOrig = cleanOPCPartPath(pptxResolveOPCTarget(srcP, r.Target))
+				subSig = pptxControlsSubTreeFingerprint(absOrig, slide.controlsSubRels, slide.controlsParts)
+			}
+			newRID := addRawRelWithSig(slide.srcPartPath, r, slide.controlsParts, subSig)
+			if newRID == "" {
+				if ctx.err == nil {
+					ctx.err = fmt.Errorf("%w: failed to resolve control relationship %q (%s)", ErrInvalidReference, r.Target, r.ID)
 				}
-				absOrig := cleanOPCPartPath(pptxResolveOPCTarget(srcP, r.Target))
-				if writtenPath, ok := ctx.rawPartWritten[absOrig]; ok && writtenPath != "" {
-					writeCtrlSubTree(absOrig, writtenPath)
+				return ctx.err
+			}
+			ctrlRIDMap[r.ID] = newRID
+			if absOrig != "" {
+				if writtenPath, ok := ctx.rawPartWritten[normalizeOPCPartName(absOrig)]; ok && writtenPath != "" {
+					if err := writeCtrlSubTree(absOrig, writtenPath); err != nil {
+						ctx.err = err
+						return err
+					}
 				}
 			}
 		}
 		buf = append(buf, pptxRewriteRawGraphicXML(slide.ControlsXML, 0, ctrlRIDMap)...)
 	}
-	if modernCmtRID != "" {
-		buf = append(buf, `<p:extLst><p:ext uri="{BB962C8B-B14F-4D97-AF65-F5344CB8AC3E}"><p14:creationId xmlns:p14="`...)
-		buf = append(buf, pptxNSP14...)
-		buf = append(buf, `" val="`...)
-		buf = strconv.AppendInt(buf, int64(387212800+slideNum), 10)
-		buf = append(buf, `"/></p:ext></p:extLst>`...)
+	cSldExt := pptxRewritePartExtXML(slide.cSldExtLstXML, slide.srcPartPath, slide.extRels, slide.extParts, addRawRel)
+	if modernCmtRID != "" || len(slide.Guides) > 0 || len(cSldExt) > 0 {
+		buf = append(buf, `<p:extLst>`...)
+		if modernCmtRID != "" {
+			buf = append(buf, `<p:ext uri="{BB962C8B-B14F-4D97-AF65-F5344CB8AC3E}"><p14:creationId xmlns:p14="`...)
+			buf = append(buf, pptxNSP14...)
+			buf = append(buf, `" val="`...)
+			buf = appendXMLEscaped(buf, slideCreationID)
+			buf = append(buf, `"/></p:ext>`...)
+		}
+		buf = pptxAppendGuidesExtXML(buf, slide.Guides)
+		buf = append(buf, cSldExt...)
+		buf = append(buf, `</p:extLst>`...)
 	}
 	buf = append(buf, `</p:cSld>`...)
 	if len(slide.ColorMapOverride) > 0 {
+		var masterClrMap map[string]string
+		if ctx != nil && len(ctx.layoutMasterClrMap) > 0 && layoutTarget != "" {
+			layoutAbs := normalizeOPCPartName(pptxResolveOPCTarget(slidePart, layoutTarget))
+			masterClrMap = ctx.layoutMasterClrMap[layoutAbs]
+		}
 		buf = append(buf, `<p:clrMapOvr>`...)
-		buf = pptxAppendClrMapXML(buf, "a:overrideClrMapping", slide.ColorMapOverride)
+		buf = pptxAppendClrMapXMLWithBase(buf, "a:overrideClrMapping", slide.ColorMapOverride, masterClrMap)
 		buf = append(buf, `</p:clrMapOvr>`...)
 	} else if slide.ResetColorMap {
 		buf = append(buf, `<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>`...)
 	}
 	buf = pptxAppendTransitionXML(buf, slide.Transition, addSound)
 	buf = pptxBuildMergedTimingXML(buf, slide, timings, addRawRel, addSound)
-	if modernCmtRID != "" {
-		buf = append(buf, `<p:extLst><p:ext uri="{6950BFC3-D8DA-4A85-94F7-54DA5524770B}"><p188:commentRel xmlns:p188="`...)
-		buf = append(buf, pptxNSP188...)
-		buf = append(buf, `" r:id="`...)
-		buf = appendXMLEscaped(buf, modernCmtRID)
-		buf = append(buf, `"/></p:ext></p:extLst>`...)
+	rootExt := pptxRewritePartExtXML(slide.extLstXML, slide.srcPartPath, slide.extRels, slide.extParts, addRawRel)
+	if modernCmtRID != "" || len(rootExt) > 0 {
+		buf = append(buf, `<p:extLst>`...)
+		if modernCmtRID != "" {
+			buf = append(buf, `<p:ext uri="{6950BFC3-D8DA-4A85-94F7-54DA5524770B}"><p188:commentRel xmlns:p188="`...)
+			buf = append(buf, pptxNSP188...)
+			buf = append(buf, `" r:id="`...)
+			buf = appendXMLEscaped(buf, modernCmtRID)
+			buf = append(buf, `"/></p:ext>`...)
+		}
+		buf = append(buf, rootExt...)
+		buf = append(buf, `</p:extLst>`...)
 	}
 	buf = append(buf, `</p:sld>`...)
 	if ctx.err != nil {
@@ -7319,81 +10644,110 @@ func pptxWriteCommentAuthorParts(ctx *pptxWriteContext, presPart string, allocPr
 	if ctx == nil || ctx.sink == nil {
 		return nil
 	}
+	baseDir := ctx.baseDir()
 	if len(ctx.legacyAuthors) > 0 {
-		if err := ctx.sink.addPart("ppt/commentAuthors.xml", pptxCTCommentAuthors, pptxBuildLegacyCommentAuthorsXML(ctx.legacyAuthors)); err != nil {
+		part := baseDir + "commentAuthors.xml"
+		if err := ctx.sink.addPart(part, pptxCTCommentAuthors, pptxBuildLegacyCommentAuthorsXML(ctx.legacyAuthors)); err != nil {
 			ctx.err = err
 			return err
 		}
-		ctx.sink.addPartRel(presPart, allocPresRID(), pptxRelTypeCommentAuthors, "commentAuthors.xml", "")
+		ctx.sink.addPartRel(presPart, allocPresRID(), pptxRelTypeCommentAuthors, pptxResolveRelativeTarget(presPart, "/"+part, "", presPart), "")
 	}
 	if len(ctx.modernAuthors) > 0 {
-		if err := ctx.sink.addPart("ppt/authors.xml", pptxCTModernAuthors, pptxBuildModernAuthorsXML(ctx.modernAuthors)); err != nil {
+		part := baseDir + "authors.xml"
+		if err := ctx.sink.addPart(part, pptxCTModernAuthors, pptxBuildModernAuthorsXML(ctx.modernAuthors)); err != nil {
 			ctx.err = err
 			return err
 		}
-		ctx.sink.addPartRel(presPart, allocPresRID(), pptxRelTypeModernAuthors, "authors.xml", "")
+		ctx.sink.addPartRel(presPart, allocPresRID(), pptxRelTypeModernAuthors, pptxResolveRelativeTarget(presPart, "/"+part, "", presPart), "")
 	}
 	return nil
 }
 
-// pptxWriteMastersAndLayoutsToSink 将多母版、各母版独立主题、各版式及版式主题覆盖写入OPC输出目标并返回母版关系ID与版式路径映射
-// 入参: ctx PPTX写出状态, presPart 主部件路径, masters 母版列表, defaultTheme 默认主题, pageBounds 页面包围盒(pt), allocPresRID 分配主部件关系ID回调
-// 返回: []string 母版关系ID列表, map[*SlideLayout]string 版式指针到部件路径映射, map[string]string 版式名/旧路径到部件路径映射, string 默认首个版式路径, int 已分配主题序号, error 写出错误
-func pptxWriteMastersAndLayoutsToSink(ctx *pptxWriteContext, presPart string, masters []*SlideMaster, defaultTheme *Theme, pageBounds gfxgo.Rect, allocPresRID func() string) ([]string, map[*SlideLayout]string, map[string]string, string, int, error) {
+// pptxWriteMastersAndLayoutsToSink 将多母版、各母版独立主题、各版式及版式主题覆盖写入OPC输出目标并返回母版关系ID、无碰撞母版ID、版式路径映射与主主题路径
+// 入参: ctx PPTX写出状态, presPart 主部件路径, masters 母版列表, defaultTheme 默认主题, pageBounds 页面包围盒(pt), allocPresRID 分配主部件关系ID回调, reservedThemes 需避让的保留主题规范路径集合
+// 返回: []string 母版关系ID列表, []int64 母版全局唯一ID列表, map[*SlideLayout]string 版式指针到部件路径映射, map[string]string 版式名/旧路径到部件路径映射, string 默认首个版式路径, string 实际写出的主主题部件路径, int 已分配最大主题序号, error 写出错误
+func pptxWriteMastersAndLayoutsToSink(ctx *pptxWriteContext, presPart string, masters []*SlideMaster, defaultTheme *Theme, pageBounds gfxgo.Rect, allocPresRID func() string, reservedThemes map[string]bool) ([]string, []int64, map[*SlideLayout]string, map[string]string, string, string, int, error) {
+	baseDir := ctx.baseDir()
 	layoutPathByPtr := make(map[*SlideLayout]string)
 	layoutPathByName := make(map[string]string)
-	defaultLayoutPath := "ppt/slideLayouts/slideLayout1.xml"
-	themeSeq := 1
-	mainTheme := defaultTheme
-	if mainTheme == nil && len(masters) > 0 && masters[0] != nil && masters[0].Theme != nil {
-		mainTheme = masters[0].Theme
+	defaultLayoutPath := baseDir + "slideLayouts/slideLayout1.xml"
+	themeSeq := 0
+	allocThemePart := func() string {
+		for {
+			themeSeq++
+			cand := fmt.Sprintf("%stheme/theme%d.xml", baseDir, themeSeq)
+			if len(reservedThemes) == 0 || !reservedThemes[normalizeOPCPartName(cand)] {
+				return cand
+			}
+		}
 	}
-	if err := ctx.sink.addPart("ppt/theme/theme1.xml", pptxCTTheme, pptxMarshalThemeBytes(mainTheme)); err != nil {
+	validMasters := make([]*SlideMaster, 0, len(masters))
+	for _, m := range masters {
+		if m != nil {
+			validMasters = append(validMasters, m)
+		}
+	}
+	mainThemePart := allocThemePart()
+	mainTheme := defaultTheme
+	if mainTheme == nil && len(validMasters) > 0 && validMasters[0].Theme != nil {
+		mainTheme = validMasters[0].Theme
+	}
+	if err := ctx.sink.addPart(mainThemePart, pptxCTTheme, pptxMarshalThemeBytes(mainTheme)); err != nil {
 		ctx.err = err
-		return nil, nil, nil, "", themeSeq, err
+		return nil, nil, nil, nil, "", mainThemePart, themeSeq, err
 	}
 	themeRID := allocPresRID()
-	ctx.sink.addPartRel(presPart, themeRID, relTypeTheme, "theme/theme1.xml", "")
+	ctx.sink.addPartRel(presPart, themeRID, relTypeTheme, pptxResolveRelativeTarget(presPart, "/"+mainThemePart, "", presPart), "")
 	var masterRelIDs []string
-	if len(masters) == 0 {
+	var masterIDs []int64
+	if len(validMasters) == 0 {
+		mPart := baseDir + "slideMasters/slideMaster1.xml"
+		lPart := baseDir + "slideLayouts/slideLayout1.xml"
 		mrid := allocPresRID()
 		masterRelIDs = append(masterRelIDs, mrid)
-		ctx.sink.addPartRel(presPart, mrid, pptxRelTypeSlideMaster, "slideMasters/slideMaster1.xml", "")
-		if err := ctx.sink.addPart("ppt/slideMasters/slideMaster1.xml", pptxCTSlideMaster, []byte(pptxSlideMaster1XML)); err != nil {
+		masterIDs = append(masterIDs, 2147483648)
+		ctx.sink.addPartRel(presPart, mrid, pptxRelTypeSlideMaster, pptxResolveRelativeTarget(presPart, "/"+mPart, "", presPart), "")
+		if err := ctx.sink.addPart(mPart, pptxCTSlideMaster, []byte(pptxSlideMaster1XML)); err != nil {
 			ctx.err = err
-			return nil, nil, nil, "", themeSeq, err
+			return nil, nil, nil, nil, "", mainThemePart, themeSeq, err
 		}
-		ctx.sink.addPartRel("ppt/slideMasters/slideMaster1.xml", "rId1", pptxRelTypeSlideLayout, "../slideLayouts/slideLayout1.xml", "")
-		ctx.sink.addPartRel("ppt/slideMasters/slideMaster1.xml", "rId2", relTypeTheme, "../theme/theme1.xml", "")
-		if err := ctx.sink.addPart("ppt/slideLayouts/slideLayout1.xml", pptxCTSlideLayout, []byte(pptxSlideLayout1XML)); err != nil {
+		ctx.sink.addPartRel(mPart, "rId1", pptxRelTypeSlideLayout, pptxResolveRelativeTarget(mPart, "/"+lPart, "", mPart), "")
+		ctx.sink.addPartRel(mPart, "rId2", relTypeTheme, pptxResolveRelativeTarget(mPart, "/"+mainThemePart, "", mPart), "")
+		if err := ctx.sink.addPart(lPart, pptxCTSlideLayout, []byte(pptxSlideLayout1XML)); err != nil {
 			ctx.err = err
-			return nil, nil, nil, "", themeSeq, err
+			return nil, nil, nil, nil, "", mainThemePart, themeSeq, err
 		}
-		ctx.sink.addPartRel("ppt/slideLayouts/slideLayout1.xml", "rId1", pptxRelTypeSlideMaster, "../slideMasters/slideMaster1.xml", "")
-		return masterRelIDs, layoutPathByPtr, layoutPathByName, defaultLayoutPath, themeSeq, nil
+		ctx.sink.addPartRel(lPart, "rId1", pptxRelTypeSlideMaster, pptxResolveRelativeTarget(lPart, "/"+mPart, "", lPart), "")
+		return masterRelIDs, masterIDs, layoutPathByPtr, layoutPathByName, defaultLayoutPath, mainThemePart, themeSeq, nil
 	}
 	layoutSeq := 0
-	for mi, m := range masters {
-		if m == nil {
-			continue
-		}
+	nextMasterLayoutID := int64(2147483648)
+	for _, m := range validMasters {
 		masterNum := len(masterRelIDs) + 1
-		masterPart := fmt.Sprintf("ppt/slideMasters/slideMaster%d.xml", masterNum)
+		masterPart := fmt.Sprintf("%sslideMasters/slideMaster%d.xml", baseDir, masterNum)
 		mrid := allocPresRID()
 		masterRelIDs = append(masterRelIDs, mrid)
-		ctx.sink.addPartRel(presPart, mrid, pptxRelTypeSlideMaster, fmt.Sprintf("slideMasters/slideMaster%d.xml", masterNum), "")
+		masterID := nextMasterLayoutID
+		nextMasterLayoutID++
+		masterIDs = append(masterIDs, masterID)
+		ctx.sink.addPartRel(presPart, mrid, pptxRelTypeSlideMaster, pptxResolveRelativeTarget(presPart, "/"+masterPart, "", presPart), "")
 		mNextRID := 1
-		layouts := m.Layouts
-		if len(layouts) == 0 {
-			layouts = []*SlideLayout{{Name: "Blank", Type: "blank"}}
-		}
-		layoutRIDs := make([]string, 0, len(layouts))
-		for _, ly := range layouts {
-			if ly == nil {
-				continue
+		validLayouts := make([]*SlideLayout, 0, len(m.Layouts))
+		for _, ly := range m.Layouts {
+			if ly != nil {
+				validLayouts = append(validLayouts, ly)
 			}
+		}
+		if len(validLayouts) == 0 {
+			validLayouts = []*SlideLayout{{Name: "Blank", Type: "blank"}}
+		}
+		layoutIDBase := nextMasterLayoutID
+		nextMasterLayoutID += int64(len(validLayouts))
+		layoutRIDs := make([]string, 0, len(validLayouts))
+		for _, ly := range validLayouts {
 			layoutSeq++
-			lyPart := fmt.Sprintf("ppt/slideLayouts/slideLayout%d.xml", layoutSeq)
+			lyPart := fmt.Sprintf("%sslideLayouts/slideLayout%d.xml", baseDir, layoutSeq)
 			if layoutSeq == 1 {
 				defaultLayoutPath = lyPart
 			}
@@ -7416,27 +10770,28 @@ func pptxWriteMastersAndLayoutsToSink(ctx *pptxWriteContext, presPart string, ma
 			lrid := "rId" + strconv.Itoa(mNextRID)
 			mNextRID++
 			layoutRIDs = append(layoutRIDs, lrid)
-			ctx.sink.addPartRel(masterPart, lrid, pptxRelTypeSlideLayout, fmt.Sprintf("../slideLayouts/slideLayout%d.xml", layoutSeq), "")
-			ctx.sink.addPartRel(lyPart, "rId1", pptxRelTypeSlideMaster, fmt.Sprintf("../slideMasters/slideMaster%d.xml", masterNum), "")
+			ctx.sink.addPartRel(masterPart, lrid, pptxRelTypeSlideLayout, pptxResolveRelativeTarget(masterPart, "/"+lyPart, "", masterPart), "")
+			ctx.sink.addPartRel(lyPart, "rId1", pptxRelTypeSlideMaster, pptxResolveRelativeTarget(lyPart, "/"+masterPart, "", lyPart), "")
 			lyNextRID := 2
 			if ly.ThemeOverride != nil {
 				if ovrXML := pptxBuildThemeOverrideXML(ly.ThemeOverride); len(ovrXML) > 0 {
 					ctx.themeOvrSeq++
-					ovrPart := fmt.Sprintf("ppt/theme/themeOverride%d.xml", ctx.themeOvrSeq)
+					ovrPart := fmt.Sprintf("%stheme/themeOverride%d.xml", baseDir, ctx.themeOvrSeq)
 					if err := ctx.sink.addPart(ovrPart, pptxCTThemeOverride, ovrXML); err != nil {
 						ctx.err = err
-						return nil, nil, nil, "", themeSeq, err
+						return nil, nil, nil, nil, "", mainThemePart, themeSeq, err
 					}
-					ctx.sink.addPartRel(lyPart, "rId"+strconv.Itoa(lyNextRID), relTypeThemeOverride, fmt.Sprintf("../theme/themeOverride%d.xml", ctx.themeOvrSeq), "")
+					ctx.sink.addPartRel(lyPart, "rId"+strconv.Itoa(lyNextRID), relTypeThemeOverride, pptxResolveRelativeTarget(lyPart, "/"+ovrPart, "", lyPart), "")
 					lyNextRID++
 				}
 			}
 			lyMediaRels := make(map[string]string)
 			addLyMedia := func(data []byte, format string) (string, bool) {
-				target, ok := ctx.pptxAllocMedia(data, format)
+				partName, ok := ctx.pptxAllocMediaPart(data, format)
 				if !ok {
 					return "", false
 				}
+				target := pptxResolveRelativeTarget(lyPart, "/"+partName, "", lyPart)
 				if rid, exists := lyMediaRels[target]; exists {
 					return rid, true
 				}
@@ -7446,46 +10801,49 @@ func pptxWriteMastersAndLayoutsToSink(ctx *pptxWriteContext, presPart string, ma
 				ctx.sink.addPartRel(lyPart, rid, relTypeImage, target, "")
 				return rid, true
 			}
-			lyXML := pptxBuildCustomSlideLayoutXML(ly, lyPart, ctx, &lyNextRID, pageBounds, addLyMedia)
+			if ctx.layoutMasterClrMap == nil {
+				ctx.layoutMasterClrMap = make(map[string]map[string]string)
+			}
+			ctx.layoutMasterClrMap[normalizeOPCPartName(lyPart)] = m.ColorMap
+			lyXML := pptxBuildCustomSlideLayoutXML(ly, lyPart, ctx, &lyNextRID, pageBounds, addLyMedia, m.ColorMap)
 			if ctx.err != nil {
-				return nil, nil, nil, "", themeSeq, ctx.err
+				return nil, nil, nil, nil, "", mainThemePart, themeSeq, ctx.err
 			}
 			if err := ctx.sink.addPart(lyPart, pptxCTSlideLayout, lyXML); err != nil {
 				ctx.err = err
-				return nil, nil, nil, "", themeSeq, err
+				return nil, nil, nil, nil, "", mainThemePart, themeSeq, err
 			}
 		}
-		themeTarget := "../theme/theme1.xml"
+		themeTarget := pptxResolveRelativeTarget(masterPart, "/"+mainThemePart, "", masterPart)
 		if masterNum == 1 && m.Theme != nil && defaultTheme != nil && pptxThemeFingerprint(m.Theme) != pptxThemeFingerprint(defaultTheme) {
-			themeSeq++
-			themePart := fmt.Sprintf("ppt/theme/theme%d.xml", themeSeq)
+			themePart := allocThemePart()
 			if err := ctx.sink.addPart(themePart, pptxCTTheme, pptxMarshalThemeBytes(m.Theme)); err != nil {
 				ctx.err = err
-				return nil, nil, nil, "", themeSeq, err
+				return nil, nil, nil, nil, "", mainThemePart, themeSeq, err
 			}
-			themeTarget = fmt.Sprintf("../theme/theme%d.xml", themeSeq)
+			themeTarget = pptxResolveRelativeTarget(masterPart, "/"+themePart, "", masterPart)
 		} else if masterNum > 1 {
 			mTheme := m.Theme
 			if mTheme == nil {
 				mTheme = mainTheme
 			}
-			themeSeq++
-			themePart := fmt.Sprintf("ppt/theme/theme%d.xml", themeSeq)
+			themePart := allocThemePart()
 			if err := ctx.sink.addPart(themePart, pptxCTTheme, pptxMarshalThemeBytes(mTheme)); err != nil {
 				ctx.err = err
-				return nil, nil, nil, "", themeSeq, err
+				return nil, nil, nil, nil, "", mainThemePart, themeSeq, err
 			}
-			themeTarget = fmt.Sprintf("../theme/theme%d.xml", themeSeq)
+			themeTarget = pptxResolveRelativeTarget(masterPart, "/"+themePart, "", masterPart)
 		}
 		themeMasterRID := "rId" + strconv.Itoa(mNextRID)
 		mNextRID++
 		ctx.sink.addPartRel(masterPart, themeMasterRID, relTypeTheme, themeTarget, "")
 		mMediaRels := make(map[string]string)
 		addMMedia := func(data []byte, format string) (string, bool) {
-			target, ok := ctx.pptxAllocMedia(data, format)
+			partName, ok := ctx.pptxAllocMediaPart(data, format)
 			if !ok {
 				return "", false
 			}
+			target := pptxResolveRelativeTarget(masterPart, "/"+partName, "", masterPart)
 			if rid, exists := mMediaRels[target]; exists {
 				return rid, true
 			}
@@ -7495,48 +10853,65 @@ func pptxWriteMastersAndLayoutsToSink(ctx *pptxWriteContext, presPart string, ma
 			ctx.sink.addPartRel(masterPart, rid, relTypeImage, target, "")
 			return rid, true
 		}
-		mXML := pptxBuildCustomSlideMasterXML(m, masterPart, ctx, &mNextRID, layoutRIDs, 2147483648+int64(mi)*1024+1, pageBounds, addMMedia)
+		mXML := pptxBuildCustomSlideMasterXML(m, masterPart, ctx, &mNextRID, layoutRIDs, layoutIDBase, pageBounds, addMMedia)
 		if ctx.err != nil {
-			return nil, nil, nil, "", themeSeq, ctx.err
+			return nil, nil, nil, nil, "", mainThemePart, themeSeq, ctx.err
 		}
 		if err := ctx.sink.addPart(masterPart, pptxCTSlideMaster, mXML); err != nil {
 			ctx.err = err
-			return nil, nil, nil, "", themeSeq, err
+			return nil, nil, nil, nil, "", mainThemePart, themeSeq, err
 		}
 	}
-	return masterRelIDs, layoutPathByPtr, layoutPathByName, defaultLayoutPath, themeSeq, nil
+	return masterRelIDs, masterIDs, layoutPathByPtr, layoutPathByName, defaultLayoutPath, mainThemePart, themeSeq, nil
 }
 
 // pptxWriteNotesAndHandoutMastersToSink 将备注母版与讲义母版及其独立主题写入OPC输出目标
-// 入参: ctx PPTX写出状态, presPart 主部件路径, nm 备注母版模型, hm 讲义母版模型, notesBounds 备注/讲义页面包围盒(pt), themeSeq 主题序号指针, allocPresRID 分配主部件关系ID回调
+// 入参: ctx PPTX写出状态, presPart 主部件路径, nm 备注母版模型, hm 讲义母版模型, notesBounds 备注/讲义页面包围盒(pt), themeSeq 主题序号指针, allocPresRID 分配主部件关系ID回调, opts 目标部件与默认主主题路径选项
 // 返回: string 备注母版关系ID, string 讲义母版关系ID, error 写出错误
-func pptxWriteNotesAndHandoutMastersToSink(ctx *pptxWriteContext, presPart string, nm *NotesMaster, hm *HandoutMaster, notesBounds gfxgo.Rect, themeSeq *int, allocPresRID func() string) (string, string, error) {
+func pptxWriteNotesAndHandoutMastersToSink(ctx *pptxWriteContext, presPart string, nm *NotesMaster, hm *HandoutMaster, notesBounds gfxgo.Rect, themeSeq *int, allocPresRID func() string, opts pptxNotesHandoutWriteOpts) (string, string, error) {
+	baseDir := ctx.baseDir()
 	nmRID := ""
 	hmRID := ""
+	defThemePart := cleanOPCPartPath(opts.defaultThemePart)
+	if defThemePart == "" {
+		defThemePart = baseDir + "theme/theme1.xml"
+	}
+	allocNHThemePart := func() string {
+		for {
+			*themeSeq++
+			cand := fmt.Sprintf("%stheme/theme%d.xml", baseDir, *themeSeq)
+			if len(opts.reservedThemes) == 0 || !opts.reservedThemes[normalizeOPCPartName(cand)] {
+				return cand
+			}
+		}
+	}
 	if nm != nil {
-		nmPart := "ppt/notesMasters/notesMaster1.xml"
+		nmPart := cleanOPCPartPath(opts.notesMasterPart)
+		if nmPart == "" {
+			nmPart = baseDir + "notesMasters/notesMaster1.xml"
+		}
 		nmRID = allocPresRID()
-		ctx.sink.addPartRel(presPart, nmRID, pptxRelTypeNotesMaster, "notesMasters/notesMaster1.xml", "")
+		ctx.sink.addPartRel(presPart, nmRID, pptxRelTypeNotesMaster, pptxResolveRelativeTarget(presPart, "/"+nmPart, "", presPart), "")
 		ctx.notesMasterTarget = nmPart
 		nmNextRID := 1
-		themeTarget := "../theme/theme1.xml"
+		themeTarget := pptxResolveRelativeTarget(nmPart, "/"+defThemePart, "", nmPart)
 		if nm.Theme != nil {
-			*themeSeq++
-			tp := fmt.Sprintf("ppt/theme/theme%d.xml", *themeSeq)
+			tp := allocNHThemePart()
 			if err := ctx.sink.addPart(tp, pptxCTTheme, pptxMarshalThemeBytes(nm.Theme)); err != nil {
 				ctx.err = err
 				return "", "", err
 			}
-			themeTarget = fmt.Sprintf("../theme/theme%d.xml", *themeSeq)
+			themeTarget = pptxResolveRelativeTarget(nmPart, "/"+tp, "", nmPart)
 		}
 		ctx.sink.addPartRel(nmPart, "rId"+strconv.Itoa(nmNextRID), relTypeTheme, themeTarget, "")
 		nmNextRID++
 		nmMediaRels := make(map[string]string)
 		addNMMedia := func(data []byte, format string) (string, bool) {
-			target, ok := ctx.pptxAllocMedia(data, format)
+			partName, ok := ctx.pptxAllocMediaPart(data, format)
 			if !ok {
 				return "", false
 			}
+			target := pptxResolveRelativeTarget(nmPart, "/"+partName, "", nmPart)
 			if rid, exists := nmMediaRels[target]; exists {
 				return rid, true
 			}
@@ -7556,28 +10931,31 @@ func pptxWriteNotesAndHandoutMastersToSink(ctx *pptxWriteContext, presPart strin
 		}
 	}
 	if hm != nil {
-		hmPart := "ppt/handoutMasters/handoutMaster1.xml"
+		hmPart := cleanOPCPartPath(opts.handoutMasterPart)
+		if hmPart == "" {
+			hmPart = baseDir + "handoutMasters/handoutMaster1.xml"
+		}
 		hmRID = allocPresRID()
-		ctx.sink.addPartRel(presPart, hmRID, pptxRelTypeHandoutMaster, "handoutMasters/handoutMaster1.xml", "")
+		ctx.sink.addPartRel(presPart, hmRID, pptxRelTypeHandoutMaster, pptxResolveRelativeTarget(presPart, "/"+hmPart, "", presPart), "")
 		hmNextRID := 1
-		themeTarget := "../theme/theme1.xml"
+		themeTarget := pptxResolveRelativeTarget(hmPart, "/"+defThemePart, "", hmPart)
 		if hm.Theme != nil {
-			*themeSeq++
-			tp := fmt.Sprintf("ppt/theme/theme%d.xml", *themeSeq)
+			tp := allocNHThemePart()
 			if err := ctx.sink.addPart(tp, pptxCTTheme, pptxMarshalThemeBytes(hm.Theme)); err != nil {
 				ctx.err = err
 				return "", "", err
 			}
-			themeTarget = fmt.Sprintf("../theme/theme%d.xml", *themeSeq)
+			themeTarget = pptxResolveRelativeTarget(hmPart, "/"+tp, "", hmPart)
 		}
 		ctx.sink.addPartRel(hmPart, "rId"+strconv.Itoa(hmNextRID), relTypeTheme, themeTarget, "")
 		hmNextRID++
 		hmMediaRels := make(map[string]string)
 		addHMMedia := func(data []byte, format string) (string, bool) {
-			target, ok := ctx.pptxAllocMedia(data, format)
+			partName, ok := ctx.pptxAllocMediaPart(data, format)
 			if !ok {
 				return "", false
 			}
+			target := pptxResolveRelativeTarget(hmPart, "/"+partName, "", hmPart)
 			if rid, exists := hmMediaRels[target]; exists {
 				return rid, true
 			}
@@ -7610,24 +10988,25 @@ func pptxWriteScaffoldParts(ctx *pptxWriteContext, spec pptxScaffoldSpec) error 
 		return ctx.err
 	}
 	wPt := spec.width
-	if wPt <= 0 {
+	if !pptxIsFinite(wPt) || wPt <= 0 {
 		wPt = pptxDefaultWidthPt
 	}
 	hPt := spec.height
-	if hPt <= 0 {
+	if !pptxIsFinite(hPt) || hPt <= 0 {
 		hPt = pptxDefaultHeightPt
 	}
 	notesW := spec.notesWidth
-	if notesW <= 0 {
+	if !pptxIsFinite(notesW) || notesW <= 0 {
 		notesW = pptxDefaultNotesWidthPt
 	}
 	notesH := spec.notesHeight
-	if notesH <= 0 {
+	if !pptxIsFinite(notesH) || notesH <= 0 {
 		notesH = pptxDefaultNotesHeightPt
 	}
 	pageBounds := gfxgo.RectXYWH(0, 0, wPt, hPt)
 	notesBounds := gfxgo.RectXYWH(0, 0, notesW, notesH)
-	presPart := "ppt/presentation.xml"
+	baseDir := ctx.baseDir()
+	presPart := baseDir + "presentation.xml"
 	ctx.sink.addRootRel("rId1", relTypeOfficeDocument, presPart)
 	usedRIDs := make(map[string]bool, len(spec.slideRelIDs)+16)
 	slideRelIDs := spec.slideRelIDs
@@ -7651,26 +11030,26 @@ func pptxWriteScaffoldParts(ctx *pptxWriteContext, spec pptxScaffoldSpec) error 
 			}
 		}
 	}
-	masterRelIDs, _, _, _, themeSeq, err := pptxWriteMastersAndLayoutsToSink(ctx, presPart, spec.masters, spec.theme, pageBounds, allocPresRID)
+	masterRelIDs, masterIDs, _, _, _, mainThemePart, themeSeq, err := pptxWriteMastersAndLayoutsToSink(ctx, presPart, spec.masters, spec.theme, pageBounds, allocPresRID, nil)
 	if err != nil {
 		return err
 	}
-	nmRID, hmRID, err := pptxWriteNotesAndHandoutMastersToSink(ctx, presPart, spec.notesMaster, spec.handoutMaster, notesBounds, &themeSeq, allocPresRID)
+	nmRID, hmRID, err := pptxWriteNotesAndHandoutMastersToSink(ctx, presPart, spec.notesMaster, spec.handoutMaster, notesBounds, &themeSeq, allocPresRID, pptxNotesHandoutWriteOpts{defaultThemePart: mainThemePart})
 	if err != nil {
 		return err
 	}
 	ctx.sink.addPartRel(presPart, allocPresRID(), pptxRelTypePresProps, "presProps.xml", "")
 	ctx.sink.addPartRel(presPart, allocPresRID(), pptxRelTypeViewProps, "viewProps.xml", "")
 	ctx.sink.addPartRel(presPart, allocPresRID(), pptxRelTypeTableStyles, "tableStyles.xml", "")
-	if err := ctx.sink.addPart("ppt/presProps.xml", pptxCTPresProps, pptxBuildPresPropsXML(spec.presProps)); err != nil {
+	if err := ctx.sink.addPart(baseDir+"presProps.xml", pptxCTPresProps, pptxBuildPresPropsXML(spec.presProps)); err != nil {
 		ctx.err = err
 		return err
 	}
-	if err := ctx.sink.addPart("ppt/viewProps.xml", pptxCTViewProps, pptxBuildViewPropsXML(spec.viewProps)); err != nil {
+	if err := ctx.sink.addPart(baseDir+"viewProps.xml", pptxCTViewProps, pptxBuildViewPropsXML(spec.viewProps)); err != nil {
 		ctx.err = err
 		return err
 	}
-	if err := ctx.sink.addPart("ppt/tableStyles.xml", pptxCTTableStyles, pptxBuildTableStylesBytes(spec.tableStyles, spec.defaultTableStyleID)); err != nil {
+	if err := ctx.sink.addPart(baseDir+"tableStyles.xml", pptxCTTableStyles, pptxBuildTableStylesBytes(spec.tableStyles, spec.defaultTableStyleID)); err != nil {
 		ctx.err = err
 		return err
 	}
@@ -7681,7 +11060,22 @@ func pptxWriteScaffoldParts(ctx *pptxWriteContext, spec pptxScaffoldSpec) error 
 	if err != nil {
 		return err
 	}
-	presXML := pptxBuildPresentationXMLWithSpec(pptxPresWriteSpec{
+	presMediaRels := make(map[string]string)
+	addPresMedia := func(data []byte, format string) (string, bool) {
+		partName, ok := ctx.pptxAllocMediaPart(data, format)
+		if !ok {
+			return "", false
+		}
+		relTarget := pptxResolveRelativeTarget(presPart, "/"+partName, "", presPart)
+		if rid, exists := presMediaRels[relTarget]; exists {
+			return rid, true
+		}
+		rid := allocPresRID()
+		presMediaRels[relTarget] = rid
+		ctx.sink.addPartRel(presPart, rid, relTypeImage, relTarget, "")
+		return rid, true
+	}
+	presXML, err := pptxBuildPresentationXMLWithSpecChecked(pptxPresWriteSpec{
 		width:              wPt,
 		height:             hPt,
 		sizeType:           spec.sizeType,
@@ -7689,15 +11083,26 @@ func pptxWriteScaffoldParts(ctx *pptxWriteContext, spec pptxScaffoldSpec) error 
 		notesHeight:        notesH,
 		firstSlideNum:      spec.firstSlideNum,
 		masterRelIDs:       masterRelIDs,
+		masterIDs:          masterIDs,
 		notesMasterRelID:   nmRID,
 		handoutMasterRelID: hmRID,
 		slideRelIDs:        slideRelIDs,
 		sections:           spec.sections,
 		customShows:        spec.customShows,
+		defaultTextStyle:   spec.defaultTextStyle,
+		addPresMedia:       addPresMedia,
 		embeddedFontXML:    embFontXML,
 		prot:               spec.prot,
 	})
-	if err := ctx.sink.addPart(presPart, ctPPTMain, presXML); err != nil {
+	if err != nil {
+		ctx.err = err
+		return err
+	}
+	mainCT := spec.mainCT
+	if mainCT == "" {
+		mainCT = ctPPTMain
+	}
+	if err := ctx.sink.addPart(presPart, mainCT, presXML); err != nil {
 		ctx.err = err
 		return err
 	}
@@ -7766,7 +11171,7 @@ func pptxReplacePlainText(text string, keys []string, replacements map[string]st
 	return sb.String(), count
 }
 
-// pptxReplaceParagraphRuns 对段落内多个Run执行跨Run边界精确替换并保留首Run字符格式
+// pptxReplaceParagraphRuns 对段落内多个Run执行跨Run边界精确替换并保留首Run字符格式、零字节Math/域Run及清除命中Math旧RawXML
 // 入参: runs 段落原始文本片段切片, keys 有序替换键切片, replacements 替换键值映射表
 // 返回: []SlideRun 替换后的文本片段切片, int 替换命中次数
 func pptxReplaceParagraphRuns(runs []SlideRun, keys []string, replacements map[string]string) ([]SlideRun, int) {
@@ -7789,29 +11194,41 @@ func pptxReplaceParagraphRuns(runs []SlideRun, keys []string, replacements map[s
 	if full == "" {
 		return runs, 0
 	}
+	isZeroSpecial := func(i int) bool {
+		return spans[i].start == spans[i].end && (runs[i].Math != nil || runs[i].FieldType != "")
+	}
 	findRunIdx := func(bytePos int) int {
-		lo, hi := 0, len(spans)-1
-		for lo <= hi {
-			mid := (lo + hi) / 2
-			if bytePos < spans[mid].start {
-				hi = mid - 1
-			} else if bytePos >= spans[mid].end {
-				lo = mid + 1
-			} else {
-				return spans[mid].idx
+		for _, sp := range spans {
+			if bytePos >= sp.start && bytePos < sp.end {
+				return sp.idx
 			}
 		}
 		return 0
 	}
 	type piece struct {
-		runIdx int
-		text   string
+		runIdx      int
+		text        string
+		replaced    bool
+		keepSpecial bool
 	}
 	var pieces []piece
+	nextSpecial := 0
+	emitSpecialsUpTo := func(bytePos int, inclusive bool) {
+		for nextSpecial < len(spans) {
+			if spans[nextSpecial].start > bytePos || (!inclusive && spans[nextSpecial].start >= bytePos) {
+				break
+			}
+			if isZeroSpecial(nextSpecial) {
+				pieces = append(pieces, piece{runIdx: nextSpecial, keepSpecial: true})
+			}
+			nextSpecial++
+		}
+	}
 	count := 0
 	pos := 0
 	appendSliceRange := func(a, b int) {
 		for a < b {
+			emitSpecialsUpTo(a, true)
 			ri := findRunIdx(a)
 			end := spans[ri].end
 			if end > b {
@@ -7838,11 +11255,13 @@ func pptxReplaceParagraphRuns(runs []SlideRun, keys []string, replacements map[s
 			if pos > lastCopy {
 				appendSliceRange(lastCopy, pos)
 			}
+			emitSpecialsUpTo(pos, true)
 			ri := findRunIdx(pos)
 			if rep := replacements[matchedKey]; rep != "" {
-				pieces = append(pieces, piece{runIdx: ri, text: rep})
+				pieces = append(pieces, piece{runIdx: ri, text: rep, replaced: true})
 			}
 			pos += len(matchedKey)
+			emitSpecialsUpTo(pos, false)
 			lastCopy = pos
 			count++
 			continue
@@ -7859,21 +11278,39 @@ func pptxReplaceParagraphRuns(runs []SlideRun, keys []string, replacements map[s
 	if lastCopy < len(full) {
 		appendSliceRange(lastCopy, len(full))
 	}
+	emitSpecialsUpTo(len(full), true)
 	merged := make([]SlideRun, 0, len(pieces))
 	mergedSrc := make([]int, 0, len(pieces))
+	mergedSpecial := make([]bool, 0, len(pieces))
 	for _, pc := range pieces {
-		if len(merged) > 0 && mergedSrc[len(mergedSrc)-1] == pc.runIdx {
+		if pc.keepSpecial {
+			merged = append(merged, runs[pc.runIdx])
+			mergedSrc = append(mergedSrc, pc.runIdx)
+			mergedSpecial = append(mergedSpecial, true)
+			continue
+		}
+		if len(merged) > 0 && !mergedSpecial[len(mergedSpecial)-1] && mergedSrc[len(mergedSrc)-1] == pc.runIdx {
 			merged[len(merged)-1].Text += pc.text
+			if pc.replaced && merged[len(merged)-1].Math != nil {
+				merged[len(merged)-1].Math = &MathFormula{Display: merged[len(merged)-1].Math.Display, Align: merged[len(merged)-1].Math.Align}
+			}
 			continue
 		}
 		r := runs[pc.runIdx]
 		r.Text = pc.text
+		if pc.replaced && r.Math != nil {
+			r.Math = &MathFormula{Display: r.Math.Display, Align: r.Math.Align}
+		}
 		merged = append(merged, r)
 		mergedSrc = append(mergedSrc, pc.runIdx)
+		mergedSpecial = append(mergedSpecial, false)
 	}
 	if len(merged) == 0 && len(runs) > 0 {
 		empty := runs[0]
 		empty.Text = ""
+		if empty.Math != nil {
+			empty.Math = &MathFormula{Display: empty.Math.Display, Align: empty.Math.Align}
+		}
 		merged = append(merged, empty)
 	}
 	return merged, count
@@ -7894,12 +11331,26 @@ func pptxReplaceParagraphsText(paras []SlideParagraph, keys []string, replacemen
 	return total
 }
 
-// pptxResolveOPCTarget 将源部件路径与相对或绝对OPC目标解析为规范化包内路径
+// pptxResolveOPCTarget 将源部件路径与相对或绝对OPC目标解析为规范化包内路径（支持%XX URL解码与#fragment剥离）
 // 入参: srcPart 源OPC部件路径, target 相对或绝对目标路径
 // 返回: string 规范化后的包内路径
 func pptxResolveOPCTarget(srcPart, target string) string {
 	if target == "" {
 		return ""
+	}
+	if frag := strings.IndexByte(target, '#'); frag >= 0 {
+		target = target[:frag]
+	}
+	if target == "" {
+		return ""
+	}
+	if strings.ContainsRune(target, '\\') {
+		target = strings.ReplaceAll(target, "\\", "/")
+	}
+	if strings.ContainsRune(target, '%') {
+		if unesc, err := url.PathUnescape(target); err == nil {
+			target = unesc
+		}
 	}
 	if strings.HasPrefix(target, "/") {
 		return cleanOPCPartPath(target)
@@ -8180,48 +11631,36 @@ func pptxFindSlideText(s *Slide, slideIdx int, query string, out *[]SlideTextMat
 	}
 }
 
-// pptxReplacePlainTextRegexp 在普通字符串中按正则执行非重叠替换并支持捕获组展开
+// pptxReplacePlainTextRegexp 在原完整字符串上按正则执行非重叠替换并支持捕获组展开与^/\A/\b锚点语义
 // 入参: text 待替换原始文本, re 编译后的正则表达式, repl 支持捕获组展开的替换模板
 // 返回: string 替换后的文本, int 替换命中次数
 func pptxReplacePlainTextRegexp(text string, re *regexp.Regexp, repl string) (string, int) {
 	if text == "" || re == nil {
 		return text, 0
 	}
+	all := re.FindAllStringSubmatchIndex(text, -1)
+	if len(all) == 0 {
+		return text, 0
+	}
 	var sb strings.Builder
 	count := 0
 	lastCopy := 0
-	searchFrom := 0
-	for searchFrom <= len(text) {
-		sub := re.FindStringSubmatchIndex(text[searchFrom:])
+	for _, sub := range all {
 		if len(sub) < 2 {
-			break
+			continue
 		}
-		shifted := make([]int, len(sub))
-		for i, v := range sub {
-			if v >= 0 {
-				shifted[i] = v + searchFrom
-			} else {
-				shifted[i] = -1
-			}
-		}
-		matchStart := shifted[0]
-		matchEnd := shifted[1]
-		if matchEnd == matchStart {
-			if searchFrom >= len(text) {
-				break
-			}
-			_, sz := utf8.DecodeRuneInString(text[searchFrom:])
-			searchFrom += max(sz, 1)
+		matchStart := sub[0]
+		matchEnd := sub[1]
+		if matchEnd <= matchStart || matchStart < lastCopy {
 			continue
 		}
 		if count == 0 {
 			sb.Grow(len(text))
 		}
 		sb.WriteString(text[lastCopy:matchStart])
-		sb.Write(re.ExpandString(nil, repl, text, shifted))
+		sb.Write(re.ExpandString(nil, repl, text, sub))
 		count++
 		lastCopy = matchEnd
-		searchFrom = matchEnd
 	}
 	if count == 0 {
 		return text, 0
@@ -8230,7 +11669,7 @@ func pptxReplacePlainTextRegexp(text string, re *regexp.Regexp, repl string) (st
 	return sb.String(), count
 }
 
-// pptxReplaceParagraphRunsRegexp 对段落内多个Run执行跨Run边界正则替换并保留首Run字符格式
+// pptxReplaceParagraphRunsRegexp 对段落内多个Run执行跨Run边界正则替换并保留首Run字符格式、零字节Math/域Run、锚点语义与清除命中Math旧RawXML
 // 入参: runs 段落原始文本片段切片, re 编译后的正则表达式, repl 支持捕获组展开的替换模板
 // 返回: []SlideRun 替换后的文本片段切片, int 替换命中次数
 func pptxReplaceParagraphRunsRegexp(runs []SlideRun, re *regexp.Regexp, repl string) ([]SlideRun, int) {
@@ -8253,27 +11692,43 @@ func pptxReplaceParagraphRunsRegexp(runs []SlideRun, re *regexp.Regexp, repl str
 	if full == "" {
 		return runs, 0
 	}
+	all := re.FindAllStringSubmatchIndex(full, -1)
+	if len(all) == 0 {
+		return runs, 0
+	}
+	isZeroSpecial := func(i int) bool {
+		return spans[i].start == spans[i].end && (runs[i].Math != nil || runs[i].FieldType != "")
+	}
 	findRunIdx := func(bytePos int) int {
-		lo, hi := 0, len(spans)-1
-		for lo <= hi {
-			mid := (lo + hi) / 2
-			if bytePos < spans[mid].start {
-				hi = mid - 1
-			} else if bytePos >= spans[mid].end {
-				lo = mid + 1
-			} else {
-				return spans[mid].idx
+		for _, sp := range spans {
+			if bytePos >= sp.start && bytePos < sp.end {
+				return sp.idx
 			}
 		}
 		return 0
 	}
 	type piece struct {
-		runIdx int
-		text   string
+		runIdx      int
+		text        string
+		replaced    bool
+		keepSpecial bool
 	}
 	var pieces []piece
+	nextSpecial := 0
+	emitSpecialsUpTo := func(bytePos int, inclusive bool) {
+		for nextSpecial < len(spans) {
+			if spans[nextSpecial].start > bytePos || (!inclusive && spans[nextSpecial].start >= bytePos) {
+				break
+			}
+			if isZeroSpecial(nextSpecial) {
+				pieces = append(pieces, piece{runIdx: nextSpecial, keepSpecial: true})
+			}
+			nextSpecial++
+		}
+	}
 	appendSliceRange := func(a, b int) {
 		for a < b {
+			emitSpecialsUpTo(a, true)
 			ri := findRunIdx(a)
 			end := spans[ri].end
 			if end > b {
@@ -8289,40 +11744,26 @@ func pptxReplaceParagraphRunsRegexp(runs []SlideRun, re *regexp.Regexp, repl str
 	}
 	count := 0
 	lastCopy := 0
-	searchFrom := 0
-	for searchFrom <= len(full) {
-		sub := re.FindStringSubmatchIndex(full[searchFrom:])
+	for _, sub := range all {
 		if len(sub) < 2 {
-			break
+			continue
 		}
-		shifted := make([]int, len(sub))
-		for i, v := range sub {
-			if v >= 0 {
-				shifted[i] = v + searchFrom
-			} else {
-				shifted[i] = -1
-			}
-		}
-		matchStart := shifted[0]
-		matchEnd := shifted[1]
-		if matchEnd == matchStart {
-			if searchFrom >= len(full) {
-				break
-			}
-			_, sz := utf8.DecodeRuneInString(full[searchFrom:])
-			searchFrom += max(sz, 1)
+		matchStart := sub[0]
+		matchEnd := sub[1]
+		if matchEnd <= matchStart || matchStart < lastCopy {
 			continue
 		}
 		if matchStart > lastCopy {
 			appendSliceRange(lastCopy, matchStart)
 		}
+		emitSpecialsUpTo(matchStart, true)
 		ri := findRunIdx(matchStart)
-		if val := string(re.ExpandString(nil, repl, full, shifted)); val != "" {
-			pieces = append(pieces, piece{runIdx: ri, text: val})
+		if val := string(re.ExpandString(nil, repl, full, sub)); val != "" {
+			pieces = append(pieces, piece{runIdx: ri, text: val, replaced: true})
 		}
 		count++
+		emitSpecialsUpTo(matchEnd, false)
 		lastCopy = matchEnd
-		searchFrom = matchEnd
 	}
 	if count == 0 {
 		return runs, 0
@@ -8330,21 +11771,39 @@ func pptxReplaceParagraphRunsRegexp(runs []SlideRun, re *regexp.Regexp, repl str
 	if lastCopy < len(full) {
 		appendSliceRange(lastCopy, len(full))
 	}
+	emitSpecialsUpTo(len(full), true)
 	merged := make([]SlideRun, 0, len(pieces))
 	mergedSrc := make([]int, 0, len(pieces))
+	mergedSpecial := make([]bool, 0, len(pieces))
 	for _, pc := range pieces {
-		if len(merged) > 0 && mergedSrc[len(mergedSrc)-1] == pc.runIdx {
+		if pc.keepSpecial {
+			merged = append(merged, runs[pc.runIdx])
+			mergedSrc = append(mergedSrc, pc.runIdx)
+			mergedSpecial = append(mergedSpecial, true)
+			continue
+		}
+		if len(merged) > 0 && !mergedSpecial[len(mergedSpecial)-1] && mergedSrc[len(mergedSrc)-1] == pc.runIdx {
 			merged[len(merged)-1].Text += pc.text
+			if pc.replaced && merged[len(merged)-1].Math != nil {
+				merged[len(merged)-1].Math = &MathFormula{Display: merged[len(merged)-1].Math.Display, Align: merged[len(merged)-1].Math.Align}
+			}
 			continue
 		}
 		r := runs[pc.runIdx]
 		r.Text = pc.text
+		if pc.replaced && r.Math != nil {
+			r.Math = &MathFormula{Display: r.Math.Display, Align: r.Math.Align}
+		}
 		merged = append(merged, r)
 		mergedSrc = append(mergedSrc, pc.runIdx)
+		mergedSpecial = append(mergedSpecial, false)
 	}
 	if len(merged) == 0 && len(runs) > 0 {
 		empty := runs[0]
 		empty.Text = ""
+		if empty.Math != nil {
+			empty.Math = &MathFormula{Display: empty.Math.Display, Align: empty.Math.Align}
+		}
 		merged = append(merged, empty)
 	}
 	return merged, count
@@ -8377,22 +11836,7 @@ func pptxReplaceElementRegexp(el *SlideElement, re *regexp.Regexp, repl string) 
 		total += pptxReplaceParagraphsRegexp(el.Paragraphs, re, repl)
 	}
 	if el.SmartArt != nil {
-		saText := extractSmartArtText(el.SmartArt)
-		if saText != "" {
-			repMap := make(map[string]string)
-			for _, line := range strings.Split(saText, "\n") {
-				if line == "" {
-					continue
-				}
-				repLine, n := pptxReplacePlainTextRegexp(line, re, repl)
-				if n > 0 && repLine != line {
-					repMap[line] = repLine
-				}
-			}
-			if len(repMap) > 0 {
-				total += replaceSmartArtText(el.SmartArt, repMap)
-			}
-		}
+		total += replaceSmartArtTextRegexp(el.SmartArt, re, repl)
 	}
 	if el.Chart != nil {
 		total += pptxReplaceChartRegexp(el.Chart, re, repl)
@@ -8512,10 +11956,10 @@ func pptxPatchNotesBodyInRawXML(rawXML, parasXML []byte) ([]byte, bool) {
 	return nil, false
 }
 
-// pptxBuildNotesSlideXMLRich 构造支持原版式保真、富文本段落与超链接的ppt/notesSlides/notesSlideN.xml备注部件字节切片
-// 入参: notes 演讲者备注纯文本, paras 演讲者备注富文本段落列表, notesSnap 解析时备注纯文本快照, notesRawXML 源备注页原始XML, notesRawRels 源备注页原始关系列表, notesSrcPart 源备注页部件路径, addLink 注册备注超链接回调, addSound 注册备注动作音效回调, addNotesRawRel 重映射原备注图形关系回调
+// pptxBuildNotesSlideXMLRichWithPartsAndRIDs 使用统一rId分配隔离外围原图与正文段落并重映射slide/notesMaster关系构造notesSlideN.xml
+// 入参: notes 演讲者备注纯文本, paras 演讲者备注富文本段落列表, notesSnap 解析时备注纯文本快照, notesRawXML 源备注页原始XML, notesRawRels 源备注页原始关系列表, notesRawParts 源备注页自包含内部部件映射, notesSrcPart 源备注页部件路径, slideRID 本次分配的slide关系ID, notesMasterRID 本次分配的notesMaster关系ID, addLink 注册备注超链接回调, addSound 注册备注动作音效回调, addNotesRawRel 重映射原备注图形关系回调
 // 返回: []byte notesSlideN.xml字节切片
-func pptxBuildNotesSlideXMLRich(notes string, paras []SlideParagraph, notesSnap string, notesRawXML []byte, notesRawRels []opcRel, notesSrcPart string, addLink func(string) string, addSound func([]byte, string) (string, bool), addNotesRawRel func(string, opcRel) string) []byte {
+func pptxBuildNotesSlideXMLRichWithPartsAndRIDs(notes string, paras []SlideParagraph, notesSnap string, notesRawXML []byte, notesRawRels []opcRel, notesRawParts map[string]OPCPart, notesSrcPart, slideRID, notesMasterRID string, addLink func(string) string, addSound func([]byte, string) (string, bool), addNotesRawRel func(string, opcRel, map[string]OPCPart) string) []byte {
 	useRich := len(paras) > 0 && (notes == "" || notes == notesSnap || pptxParagraphsPlainText(paras) == notes)
 	parasBuf := make([]byte, 0, 128+len(notes)*2+len(paras)*128)
 	if useRich {
@@ -8533,24 +11977,54 @@ func pptxBuildNotesSlideXMLRich(notes string, paras []SlideParagraph, notesSnap 
 		}
 	}
 	if len(notesRawXML) > 0 {
-		raw := bytes.Clone(notesRawXML)
-		if len(notesRawRels) > 0 && addNotesRawRel != nil {
-			ridMap := make(map[string]string)
+		sentinel := []byte("<!--OOXGO_NOTES_BODY_SENTINEL-->")
+		if skeleton, ok := pptxPatchNotesBodyInRawXML(bytes.Clone(notesRawXML), sentinel); ok {
+			relByID := make(map[string]opcRel, len(notesRawRels))
 			for _, r := range notesRawRels {
-				if r.ID == "" {
+				if r.ID != "" {
+					relByID[r.ID] = r
+				}
+			}
+			outerRIDs := pptxExtractRelIDsFromXML(skeleton)
+			ridMap := make(map[string]string, len(outerRIDs))
+			validRaw := true
+			for _, oldID := range outerRIDs {
+				r, exists := relByID[oldID]
+				if !exists {
+					validRaw = false
+					break
+				}
+				if pptxRelMatches(r.Type, pptxRelTypeSlide, "/slide") {
+					if slideRID != "" {
+						ridMap[oldID] = slideRID
+					}
 					continue
 				}
-				if pptxRelMatches(r.Type, pptxRelTypeSlide, "/slide") || pptxRelMatches(r.Type, pptxRelTypeNotesMaster, "/notesMaster") || pptxRelMatches(r.Type, relTypeHyperlink, "/hyperlink") {
+				if pptxRelMatches(r.Type, pptxRelTypeNotesMaster, "/notesMaster") {
+					if notesMasterRID == "" {
+						validRaw = false
+						break
+					}
+					ridMap[oldID] = notesMasterRID
 					continue
 				}
-				ridMap[r.ID] = addNotesRawRel(notesSrcPart, r)
+				if addNotesRawRel == nil {
+					validRaw = false
+					break
+				}
+				newID := addNotesRawRel(notesSrcPart, r, notesRawParts)
+				if newID == "" {
+					validRaw = false
+					break
+				}
+				ridMap[oldID] = newID
 			}
-			if len(ridMap) > 0 {
-				raw = pptxRewriteRawGraphicXML(raw, 0, ridMap)
+			if validRaw {
+				if len(ridMap) > 0 {
+					skeleton = pptxRewriteRawGraphicXML(skeleton, 0, ridMap)
+				}
+				return bytes.Replace(skeleton, sentinel, parasBuf, 1)
 			}
-		}
-		if patched, ok := pptxPatchNotesBodyInRawXML(raw, parasBuf); ok {
-			return patched
 		}
 	}
 	buf := make([]byte, 0, 768+len(parasBuf))
@@ -8563,6 +12037,114 @@ func pptxBuildNotesSlideXMLRich(notes string, paras []SlideParagraph, notesSnap 
 	buf = append(buf, `"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id="2" name="Slide Image Placeholder 1"/><p:cNvSpPr><a:spLocks noGrp="1" noRot="1" noChangeAspect="1"/></p:cNvSpPr><p:nvPr><p:ph type="sldImg"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Notes Placeholder 2"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>`...)
 	buf = append(buf, parasBuf...)
 	return append(buf, `</p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="Slide Number Placeholder 3"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="sldNum" sz="quarter" idx="10"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:fld id="{00000000-0000-0000-0000-000000000001}" type="slidenum"><a:rPr smtClean="0"/><a:t>‹#›</a:t></a:fld><a:endParaRPr/></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>`...)
+}
+
+// pptxBuildNotesSlideXMLFullWithRIDs 携带真实slide与notesMaster关系ID构造支持NotesElements与原版式保真的notesSlideN.xml
+// 入参: slide 幻灯片模型, ctx PPTX写出状态, notesBounds 备注页包围盒(pt), slideRID 本次分配的slide关系ID, notesMasterRID 本次分配的notesMaster关系ID, addLink 注册超链接回调, addSound 注册动作音效回调, addMedia 注册图片回调, addChart 注册图表回调, addAVMedia 注册音视频回调, addNotesRawRel 重映射原备注图形关系回调, addSlideRel 注册部件关系回调
+// 返回: []byte notesSlideN.xml字节切片
+func pptxBuildNotesSlideXMLFullWithRIDs(slide Slide, ctx *pptxWriteContext, notesBounds gfxgo.Rect, slideRID, notesMasterRID string, addLink func(string) string, addSound func([]byte, string) (string, bool), addMedia func([]byte, string) (string, bool), addChart func(*Chart) (string, string, bool, bool), addAVMedia func(*SlideMedia) (string, string, bool), addNotesRawRel func(string, opcRel, map[string]OPCPart) string, addSlideRel func(string, string) string) []byte {
+	customModified := false
+	if slide.hasNotesCustomSnap {
+		curElemsSnap, curBgSnap := pptxNotesCustomSnapshot(slide.NotesElements, slide.NotesBackground)
+		customModified = curElemsSnap != slide.notesElemsSnap || curBgSnap != slide.notesBgSnap
+	} else {
+		customModified = len(slide.NotesElements) > 0 || (slide.NotesBackground != nil && slide.NotesBackground.Kind != ScenePaintNone)
+	}
+	if !customModified && len(slide.notesRawXML) > 0 {
+		return pptxBuildNotesSlideXMLRichWithPartsAndRIDs(slide.Notes, slide.NotesParagraphs, slide.notesSnap, slide.notesRawXML, slide.notesRawRels, slide.notesRawParts, slide.notesPartPath, slideRID, notesMasterRID, addLink, addSound, addNotesRawRel)
+	}
+	if len(slide.NotesElements) == 0 && (slide.NotesBackground == nil || slide.NotesBackground.Kind == ScenePaintNone) {
+		return pptxBuildNotesSlideXMLRichWithPartsAndRIDs(slide.Notes, slide.NotesParagraphs, slide.notesSnap, nil, nil, nil, slide.notesPartPath, slideRID, notesMasterRID, addLink, addSound, addNotesRawRel)
+	}
+	useRich := len(slide.NotesParagraphs) > 0 && (slide.Notes == "" || slide.Notes == slide.notesSnap || pptxParagraphsPlainText(slide.NotesParagraphs) == slide.Notes)
+	var bodyParas []SlideParagraph
+	if useRich {
+		bodyParas = slide.NotesParagraphs
+	} else if slide.Notes != "" {
+		lines := strings.Split(slide.Notes, "\n")
+		bodyParas = make([]SlideParagraph, len(lines))
+		for i, line := range lines {
+			if line != "" {
+				bodyParas[i] = SlideParagraph{Runs: []SlideRun{{Text: line}}}
+			}
+		}
+	}
+	hasSldImg := false
+	hasBody := false
+	hasSldNum := false
+	for _, nel := range slide.NotesElements {
+		if nel == nil {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(nel.Placeholder)) {
+		case "sldimg":
+			hasSldImg = true
+		case "body":
+			hasBody = true
+		case "sldnum":
+			hasSldNum = true
+		}
+	}
+	buf := make([]byte, 0, 1024+len(slide.NotesElements)*512)
+	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:notes xmlns:a="`...)
+	buf = append(buf, pptxNSA...)
+	buf = append(buf, `" xmlns:r="`...)
+	buf = append(buf, pptxNSR...)
+	buf = append(buf, `" xmlns:p="`...)
+	buf = append(buf, pptxNSP...)
+	buf = append(buf, '"')
+	buf = pptxAppendNeededElemsNSXML(buf, slide.NotesElements, nil)
+	buf = append(buf, `><p:cSld>`...)
+	if slide.NotesBackground != nil && slide.NotesBackground.Kind != ScenePaintNone {
+		buf = append(buf, `<p:bg><p:bgPr>`...)
+		buf = pptxAppendPaintXMLWithMedia(buf, slide.NotesBackground, notesBounds, addMedia)
+		buf = append(buf, `<a:effectLst/></p:bgPr></p:bg>`...)
+	}
+	buf = append(buf, `<p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>`...)
+	idAlloc := newPPTXShapeIDAllocator(slide.NotesElements, nil)
+	if !hasSldImg {
+		sid := pptxAllocShapeID(idAlloc, 2)
+		buf = append(buf, `<p:sp><p:nvSpPr><p:cNvPr id="`...)
+		buf = strconv.AppendUint(buf, uint64(sid), 10)
+		buf = append(buf, `" name="Slide Image Placeholder 1"/><p:cNvSpPr><a:spLocks noGrp="1" noRot="1" noChangeAspect="1"/></p:cNvSpPr><p:nvPr><p:ph type="sldImg"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp>`...)
+	}
+	if !hasBody {
+		bid := pptxAllocShapeID(idAlloc, 3)
+		buf = append(buf, `<p:sp><p:nvSpPr><p:cNvPr id="`...)
+		buf = strconv.AppendUint(buf, uint64(bid), 10)
+		buf = append(buf, `" name="Notes Placeholder 2"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>`...)
+		if len(bodyParas) > 0 {
+			buf = pptxAppendParagraphsXML(buf, bodyParas, addLink, nil, addSound)
+		} else {
+			buf = append(buf, `<a:p><a:endParaRPr/></a:p>`...)
+		}
+		buf = append(buf, `</p:txBody></p:sp>`...)
+	}
+	bodySynced := false
+	for _, nel := range slide.NotesElements {
+		if nel == nil {
+			continue
+		}
+		elCopy := *nel
+		if !bodySynced && strings.EqualFold(strings.TrimSpace(elCopy.Placeholder), "body") {
+			if slide.Notes != "" || len(slide.NotesParagraphs) > 0 {
+				if len(bodyParas) > 0 {
+					elCopy.Paragraphs = bodyParas
+				}
+			} else if len(elCopy.Paragraphs) == 0 {
+				elCopy.Paragraphs = nil
+			}
+			bodySynced = true
+		}
+		buf = pptxAppendElementXML(buf, elCopy, ctx, idAlloc, addLink, addSound, addMedia, addChart, addAVMedia, addNotesRawRel, addSlideRel, nil)
+	}
+	if !hasSldNum {
+		nid := pptxAllocShapeID(idAlloc, 4)
+		buf = append(buf, `<p:sp><p:nvSpPr><p:cNvPr id="`...)
+		buf = strconv.AppendUint(buf, uint64(nid), 10)
+		buf = append(buf, `" name="Slide Number Placeholder 3"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="sldNum" sz="quarter" idx="10"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:fld id="{00000000-0000-0000-0000-000000000001}" type="slidenum"><a:rPr smtClean="0"/><a:t>‹#›</a:t></a:fld><a:endParaRPr/></a:p></p:txBody></p:sp>`...)
+	}
+	return append(buf, `</p:spTree></p:cSld></p:notes>`...)
 }
 
 // pptxFindElementByNameInSlice 在元素值切片中递归按名称查找匹配元素指针
@@ -8686,11 +12268,19 @@ func pptxSeedCommentAuthorsFromPkg(ctx *pptxWriteContext, srcPkg *opcPackage, pr
 							ctx.legacyAuthorIdx[name] = numID
 						}
 					}
-					ctx.legacyAuthors = append(ctx.legacyAuthors, pptxCommentAuthorEntry{
+					entry := pptxCommentAuthorEntry{
 						numID:    numID,
 						name:     name,
 						initials: initials,
-					})
+					}
+					if li, lok := pptxParseLegacyCommentIdx(sc.attrValue("lastIdx")); lok {
+						entry.lastIdx = li
+					}
+					if ci, cok := parseIntBytes(attrOrEmpty(sc, "clrIdx")); cok && ci >= 0 {
+						entry.clrIdx = int(ci)
+						entry.hasClrIdx = true
+					}
+					ctx.legacyAuthors = append(ctx.legacyAuthors, entry)
 					if numID+1 > ctx.nextLegacyAuthorID {
 						ctx.nextLegacyAuthorID = numID + 1
 					}
@@ -8710,6 +12300,8 @@ func pptxSeedCommentAuthorsFromPkg(ctx *pptxWriteContext, srcPkg *opcPackage, pr
 					aid := sc.attrValue("id")
 					name := sc.attrValue("name")
 					initials := sc.attrValue("initials")
+					uid := sc.attrValue("userId")
+					pid := sc.attrValue("providerId")
 					if aid == "" {
 						continue
 					}
@@ -8721,10 +12313,16 @@ func pptxSeedCommentAuthorsFromPkg(ctx *pptxWriteContext, srcPkg *opcPackage, pr
 							ctx.modernAuthorIDs[name] = aid
 						}
 					}
+					if ctx.modernAuthorUsedIDs == nil {
+						ctx.modernAuthorUsedIDs = make(map[string]bool)
+					}
+					ctx.modernAuthorUsedIDs[strings.ToUpper(strings.TrimSpace(aid))] = true
 					ctx.modernAuthors = append(ctx.modernAuthors, pptxCommentAuthorEntry{
-						id:       aid,
-						name:     name,
-						initials: initials,
+						id:         aid,
+						name:       name,
+						initials:   initials,
+						userID:     uid,
+						providerID: pid,
 					})
 				}
 			}
@@ -8780,7 +12378,7 @@ func pptxScanOrigPresentationMeta(srcPkg *opcPackage, presPart string) pptxOrigP
 			}
 		case "sldId":
 			sid, _ := parseIntBytes(attrOrEmpty(sc, "id"))
-			if sid > meta.maxSlideID {
+			if sid >= pptxMinSlideID && sid <= pptxMaxSlideID && sid > meta.maxSlideID {
 				meta.maxSlideID = sid
 			}
 			if rid := pptxAttrRID(sc); rid != "" {
@@ -8863,7 +12461,7 @@ func pptxEmbeddedFontsMatchOrig(srcPkg *opcPackage, presPart string, cur []Prese
 		return false
 	}
 	for i := range orig {
-		if orig[i].Family != cur[i].Family || !strings.EqualFold(orig[i].Style, cur[i].Style) || !bytes.Equal(orig[i].Data, cur[i].Data) {
+		if cur[i].Subset || orig[i].Family != cur[i].Family || !strings.EqualFold(orig[i].Style, cur[i].Style) || !bytes.Equal(orig[i].Data, cur[i].Data) {
 			return false
 		}
 	}
@@ -8938,8 +12536,8 @@ func pptxPatchRootTagAttrs(openTag []byte, setAttrs map[string]string, delAttrs 
 	return append(buf, '>')
 }
 
-// pptxPatchExtLstSection 在<p:extLst>内部精确替换、插入或删除p14:sectionLst扩展并完整保留其他无关扩展节点
-// 入参: extLstBytes 原始<p:extLst>...</p:extLst>字节切片, pfx 主命名空间前缀, secExtXML 新分节扩展节点（空则删除）
+// pptxPatchExtLstSection 在<p:extLst>内部精确替换、插入或删除p14:sectionLst扩展并正确展开自闭合<p:extLst/>同时保留其他无关扩展节点
+// 入参: extLstBytes 原始<p:extLst>...</p:extLst>或<p:extLst/>字节切片, pfx 主命名空间前缀, secExtXML 新分节扩展节点（空则删除）
 // 返回: []byte 更新后的<p:extLst>字节切片（若为空则返回nil）
 func pptxPatchExtLstSection(extLstBytes []byte, pfx string, secExtXML []byte) []byte {
 	if len(extLstBytes) == 0 {
@@ -8958,6 +12556,8 @@ func pptxPatchExtLstSection(extLstBytes []byte, pfx string, secExtXML []byte) []
 	sc := newXMLScanner(extLstBytes)
 	depth := 0
 	extLstClose := -1
+	selfStart, selfEnd := -1, -1
+	selfRawName := ""
 	secStart, secEnd := -1, -1
 	inSecExt := false
 	otherExtCount := 0
@@ -8974,7 +12574,11 @@ func pptxPatchExtLstSection(extLstBytes []byte, pfx string, secExtXML []byte) []
 				}
 			}
 		case xmlSelfClose:
-			if depth == 1 && sc.isLocal("ext") {
+			if depth == 0 && sc.isLocal("extLst") {
+				selfStart = sc.tagStart
+				selfEnd = sc.pos
+				selfRawName = string(sc.rawName)
+			} else if depth == 1 && sc.isLocal("ext") {
 				if strings.EqualFold(sc.attrValue("uri"), pptxSectionLstExtURI) {
 					secStart = sc.tagStart
 					secEnd = sc.pos
@@ -9005,6 +12609,27 @@ func pptxPatchExtLstSection(extLstBytes []byte, pfx string, secExtXML []byte) []
 	if len(secExtXML) == 0 {
 		return extLstBytes
 	}
+	if selfStart >= 0 && selfEnd > selfStart {
+		slashPos := selfEnd - 1
+		for slashPos > selfStart && extLstBytes[slashPos] != '/' {
+			slashPos--
+		}
+		if slashPos > selfStart {
+			closeTag := selfRawName
+			if closeTag == "" {
+				closeTag = pfx + "extLst"
+			}
+			out := make([]byte, 0, len(extLstBytes)+len(secExtXML)+len(closeTag)+8)
+			out = append(out, extLstBytes[:slashPos]...)
+			out = append(out, '>')
+			out = append(out, secExtXML...)
+			out = append(out, "</"...)
+			out = append(out, closeTag...)
+			out = append(out, '>')
+			out = append(out, extLstBytes[selfEnd:]...)
+			return out
+		}
+	}
 	if extLstClose < 0 {
 		return extLstBytes
 	}
@@ -9015,12 +12640,12 @@ func pptxPatchExtLstSection(extLstBytes []byte, pfx string, secExtXML []byte) []
 	return out
 }
 
-// pptxPatchPresentationXML 基于xmlScanner对源ppt/presentation.xml执行增量补丁并同步更新母版列表、备注/讲义母版、分节、自定义放映、尺寸、内嵌字体与修改保护
+// pptxPatchPresentationXMLChecked 基于xmlScanner对源presentation.xml执行增量补丁并向上返回修改保护哈希错误
 // 入参: orig 源presentation.xml原始字节, spec 增量补丁规格
-// 返回: []byte 增量补丁后的presentation.xml字节, bool 是否成功完成补丁
-func pptxPatchPresentationXML(orig []byte, spec pptxPresPatchSpec) ([]byte, bool) {
+// 返回: []byte 增量补丁后的presentation.xml字节, bool 是否成功完成补丁, error 修改保护哈希错误
+func pptxPatchPresentationXMLChecked(orig []byte, spec pptxPresPatchSpec) ([]byte, bool, error) {
 	if len(orig) == 0 {
-		return nil, false
+		return nil, false, nil
 	}
 	type xmlSpan struct {
 		start int
@@ -9053,7 +12678,7 @@ func pptxPatchPresentationXML(orig []byte, spec pptxPresPatchSpec) ([]byte, bool
 			depth++
 		case xmlSelfClose:
 			if depth == 0 && sc.isLocal("presentation") {
-				return nil, false
+				return nil, false, nil
 			}
 			if depth == 1 && rootStart >= 0 {
 				nm := string(sc.local)
@@ -9075,7 +12700,7 @@ func pptxPatchPresentationXML(orig []byte, spec pptxPresPatchSpec) ([]byte, bool
 		}
 	}
 	if rootStart < 0 || rootEnd < 0 || rootCloseStart < rootEnd {
-		return nil, false
+		return nil, false, nil
 	}
 	type patchOp struct {
 		start int
@@ -9090,7 +12715,7 @@ func pptxPatchPresentationXML(orig []byte, spec pptxPresPatchSpec) ([]byte, bool
 	setAttrs := make(map[string]string)
 	delAttrs := make(map[string]bool)
 	if spec.updateFirstNum {
-		if spec.firstSlideNum > 1 {
+		if spec.firstSlideNum >= 0 && spec.firstSlideNum != 1 {
 			setAttrs["firstSlideNum"] = strconv.Itoa(spec.firstSlideNum)
 		} else {
 			delAttrs["firstSlideNum"] = true
@@ -9128,10 +12753,14 @@ func pptxPatchPresentationXML(orig []byte, spec pptxPresPatchSpec) ([]byte, bool
 		b = append(b, pfx...)
 		b = append(b, "sldMasterIdLst>"...)
 		for i, mrid := range spec.masterRelIDs {
+			mid := int64(2147483648) + int64(i)*1024
+			if i < len(spec.masterIDs) && spec.masterIDs[i] >= 2147483648 {
+				mid = spec.masterIDs[i]
+			}
 			b = append(b, '<')
 			b = append(b, pfx...)
 			b = append(b, `sldMasterId id="`...)
-			b = strconv.AppendInt(b, int64(2147483648)+int64(i)*1024, 10)
+			b = strconv.AppendInt(b, mid, 10)
 			b = append(b, `" r:id="`...)
 			b = appendXMLEscaped(b, mrid)
 			b = append(b, `"/>`...)
@@ -9223,9 +12852,9 @@ func pptxPatchPresentationXML(orig []byte, spec pptxPresPatchSpec) ([]byte, bool
 		b = append(b, '<')
 		b = append(b, pfx...)
 		b = append(b, `sldSz cx="`...)
-		b = strconv.AppendInt(b, ptToEMU(spec.width), 10)
+		b = strconv.AppendInt(b, pptxSafeNonNegPtToEMU(spec.width), 10)
 		b = append(b, `" cy="`...)
-		b = strconv.AppendInt(b, ptToEMU(spec.height), 10)
+		b = strconv.AppendInt(b, pptxSafeNonNegPtToEMU(spec.height), 10)
 		if spec.sizeType != "" {
 			b = append(b, `" type="`...)
 			b = appendXMLEscaped(b, spec.sizeType)
@@ -9243,9 +12872,9 @@ func pptxPatchPresentationXML(orig []byte, spec pptxPresPatchSpec) ([]byte, bool
 		b = append(b, '<')
 		b = append(b, pfx...)
 		b = append(b, `notesSz cx="`...)
-		b = strconv.AppendInt(b, ptToEMU(spec.notesWidth), 10)
+		b = strconv.AppendInt(b, pptxSafeNonNegPtToEMU(spec.notesWidth), 10)
 		b = append(b, `" cy="`...)
-		b = strconv.AppendInt(b, ptToEMU(spec.notesHeight), 10)
+		b = strconv.AppendInt(b, pptxSafeNonNegPtToEMU(spec.notesHeight), 10)
 		b = append(b, `"/>`...)
 		if sp, ok := spans["notesSz"]; ok && sp.found {
 			addPatch(sp.start, sp.end, 6, b)
@@ -9279,23 +12908,36 @@ func pptxPatchPresentationXML(orig []byte, spec pptxPresPatchSpec) ([]byte, bool
 			addPatch(pos, pos, 8, csXML)
 		}
 	}
+	if spec.updateDefaultTxStyle {
+		defXML := rePrefix(pptxAppendTextStyleXMLWithMedia(nil, "p:defaultTextStyle", spec.defaultTextStyle, pptxDefaultTextStyleXML, spec.addPresMedia))
+		if sp, ok := spans["defaultTextStyle"]; ok && sp.found {
+			addPatch(sp.start, sp.end, 9, defXML)
+		} else if len(defXML) > 0 {
+			pos := insertBeforeAny("modifyVerifier", "extLst")
+			addPatch(pos, pos, 9, defXML)
+		}
+	}
 	if spec.updateProt {
-		protXML := rePrefix(pptxAppendModifyVerifierXML(nil, spec.prot))
+		rawProtXML, perr := pptxAppendModifyVerifierXMLChecked(nil, spec.prot)
+		if perr != nil {
+			return nil, false, perr
+		}
+		protXML := rePrefix(rawProtXML)
 		if sp, ok := spans["modifyVerifier"]; ok && sp.found {
-			addPatch(sp.start, sp.end, 9, protXML)
+			addPatch(sp.start, sp.end, 10, protXML)
 		} else if len(protXML) > 0 {
 			pos := insertBeforeAny("extLst")
-			addPatch(pos, pos, 9, protXML)
+			addPatch(pos, pos, 10, protXML)
 		}
 	}
 	if spec.updateSections {
 		secExt := pptxBuildSectionLstExtXML(pfx, spec.sections, slideIDs)
 		if sp, ok := spans["extLst"]; ok && sp.found {
 			newExtLst := pptxPatchExtLstSection(orig[sp.start:sp.end], pfx, secExt)
-			addPatch(sp.start, sp.end, 10, newExtLst)
+			addPatch(sp.start, sp.end, 11, newExtLst)
 		} else if len(secExt) > 0 {
 			newExtLst := pptxPatchExtLstSection(nil, pfx, secExt)
-			addPatch(rootCloseStart, rootCloseStart, 10, newExtLst)
+			addPatch(rootCloseStart, rootCloseStart, 11, newExtLst)
 		}
 	}
 	sort.Slice(patches, func(i, j int) bool {
@@ -9315,7 +12957,298 @@ func pptxPatchPresentationXML(orig []byte, spec pptxPresPatchSpec) ([]byte, bool
 		cursor = pt.end
 	}
 	out = append(out, orig[cursor:]...)
-	return out, true
+	return out, true, nil
+}
+
+// pptxDetectRootOfficeDocRelType 检测源OPC包根关系是否使用Strict OOXML主文档URI并返回应保留的根关系类型
+// 入参: pkg 源OPC容器指针
+// 返回: string 检测到的Strict或Transitional主文档根关系URI
+func pptxDetectRootOfficeDocRelType(pkg *opcPackage) string {
+	if pkg == nil {
+		return relTypeOfficeDocument
+	}
+	rels, err := pkg.partRelsList("")
+	if err != nil {
+		return relTypeOfficeDocument
+	}
+	for _, r := range rels {
+		if matchRelType(r.Type, relTypeOfficeDocument) {
+			low := strings.ToLower(strings.TrimSpace(r.Type))
+			if strings.HasPrefix(low, relPrefixStrict) || strings.Contains(low, "purl.oclc.org/ooxml/") {
+				return r.Type
+			}
+		}
+	}
+	return relTypeOfficeDocument
+}
+
+// pptxExplicitStrictDisabled 检测WriteOption列表是否显式调用WithStrictConformance(false)关闭Strict模式
+// 入参: opts 写出配置选项切片
+// 返回: bool 是否显式关闭Strict模式
+func pptxExplicitStrictDisabled(opts []WriteOption) bool {
+	probe := writeConfig{strictConformance: true}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&probe)
+		}
+	}
+	return !probe.strictConformance
+}
+
+// pptxIsStandaloneSlidePkg 判断源OPC容器与主部件路径是否属于独立幻灯片(.sldx/.sldm)而非完整演示文稿
+// 入参: pkg 源OPC容器指针, presPath 记录的演示文稿主部件路径
+// 返回: bool 是否为独立幻灯片包
+func pptxIsStandaloneSlidePkg(pkg *opcPackage, presPath string) bool {
+	if pkg == nil {
+		return false
+	}
+	cleaned := cleanOPCPartPath(presPath)
+	if cleaned == "" {
+		return true
+	}
+	ct := strings.ToLower(strings.TrimSpace(pkg.contentType(cleaned)))
+	return ct == strings.ToLower(ctPPTSlide) || ct == strings.ToLower(ctPPTMacroSlide)
+}
+
+// pptxIsPresentationRootXML 检查原始XML字节的根元素本地名是否为presentation
+// 入参: data XML原始字节切片
+// 返回: bool 根元素是否为presentation
+func pptxIsPresentationRootXML(data []byte) bool {
+	sc := newXMLScanner(data)
+	for sc.next() {
+		if sc.kind == xmlStart || sc.kind == xmlSelfClose {
+			return sc.isLocal("presentation")
+		}
+	}
+	return false
+}
+
+// pptxDowngradeStrictRelType 将ISO/IEC 29500 Strict OOXML关系类型URI降级为Transitional关系类型URI
+// 入参: relType 原始关系类型URI
+// 返回: string 降级后的关系类型URI
+func pptxDowngradeStrictRelType(relType string) string {
+	if len(relType) > len(relPrefixStrict) && strings.EqualFold(relType[:len(relPrefixStrict)], relPrefixStrict) {
+		return relPrefixTransitional + relType[len(relPrefixStrict):]
+	}
+	return relType
+}
+
+// pptxDowngradeStrictRels 将关系列表中的全部Strict关系类型URI降级为Transitional URI
+// 入参: rels 关系列表
+// 返回: []opcRel 降级后的关系列表, bool 是否发生修改
+func pptxDowngradeStrictRels(rels []opcRel) ([]opcRel, bool) {
+	changed := false
+	for i := range rels {
+		downgraded := pptxDowngradeStrictRelType(rels[i].Type)
+		if downgraded != rels[i].Type {
+			rels[i].Type = downgraded
+			changed = true
+		}
+	}
+	return rels, changed
+}
+
+// pptxConvertXMLPartToTransitional 将单个XML部件开始标签中的ISO/IEC 29500 Strict命名空间与graphicData URI降级为Transitional URI并移除主文档根元素的conformance属性
+// 入参: data 原始XML字节切片, isMainPart 是否为主文档部件
+// 返回: []byte 降级后的XML字节切片, bool 是否发生变更
+func pptxConvertXMLPartToTransitional(data []byte, isMainPart bool) ([]byte, bool) {
+	if len(data) == 0 {
+		return data, false
+	}
+	type editSpan struct {
+		start int
+		end   int
+		repl  string
+	}
+	var edits []editSpan
+	seenRoot := false
+	n := len(data)
+	for i := 0; i < n; {
+		lt := bytes.IndexByte(data[i:], '<')
+		if lt < 0 {
+			break
+		}
+		i += lt
+		if i+1 >= n {
+			break
+		}
+		if data[i+1] == '!' {
+			if i+4 <= n && bytes.Equal(data[i:i+4], []byte("<!--")) {
+				end := bytes.Index(data[i+4:], []byte("-->"))
+				if end < 0 {
+					break
+				}
+				i += 4 + end + 3
+				continue
+			}
+			if i+9 <= n && bytes.Equal(data[i:i+9], []byte("<![CDATA[")) {
+				end := bytes.Index(data[i+9:], []byte("]]>"))
+				if end < 0 {
+					break
+				}
+				i += 9 + end + 3
+				continue
+			}
+			gt := bytes.IndexByte(data[i+2:], '>')
+			if gt < 0 {
+				break
+			}
+			i += 2 + gt + 1
+			continue
+		}
+		if data[i+1] == '?' {
+			end := bytes.Index(data[i+2:], []byte("?>"))
+			if end < 0 {
+				break
+			}
+			i += 2 + end + 2
+			continue
+		}
+		if data[i+1] == '/' {
+			gt := bytes.IndexByte(data[i+2:], '>')
+			if gt < 0 {
+				break
+			}
+			i += 2 + gt + 1
+			continue
+		}
+		p := i + 1
+		nameStart := p
+		for p < n && !isXMLSpace(data[p]) && data[p] != '>' && data[p] != '/' {
+			p++
+		}
+		rawTagName := data[nameStart:p]
+		localTag := string(xmlLocalNameBytes(rawTagName))
+		isRoot := !seenRoot
+		if len(rawTagName) > 0 {
+			seenRoot = true
+		}
+		dropConf := isMainPart && isRoot && (localTag == "document" || localTag == "workbook" || localTag == "presentation")
+		for p < n {
+			wsStart := p
+			for p < n && isXMLSpace(data[p]) {
+				p++
+			}
+			if p >= n {
+				break
+			}
+			if data[p] == '>' {
+				p++
+				break
+			}
+			if data[p] == '/' {
+				p++
+				for p < n && isXMLSpace(data[p]) {
+					p++
+				}
+				if p < n && data[p] == '>' {
+					p++
+				}
+				break
+			}
+			anStart := p
+			for p < n && !isXMLSpace(data[p]) && data[p] != '=' && data[p] != '>' && data[p] != '/' {
+				p++
+			}
+			anEnd := p
+			for p < n && isXMLSpace(data[p]) {
+				p++
+			}
+			if p < n && data[p] == '=' {
+				p++
+				for p < n && isXMLSpace(data[p]) {
+					p++
+				}
+				if p < n && (data[p] == '"' || data[p] == '\'') {
+					q := data[p]
+					p++
+					valStart := p
+					qEnd := bytes.IndexByte(data[p:], q)
+					if qEnd < 0 {
+						p = n
+						break
+					}
+					valEnd := valStart + qEnd
+					p = valEnd + 1
+					attrName := string(data[anStart:anEnd])
+					if attrName == "xmlns" || strings.HasPrefix(attrName, "xmlns:") {
+						decoded := decodeXMLText(data[valStart:valEnd])
+						if transURI, ok := pptxStrictToTransitionalNS[decoded]; ok {
+							edits = append(edits, editSpan{start: valStart, end: valEnd, repl: transURI})
+						}
+					} else if localTag == "graphicData" && attrName == "uri" {
+						decoded := decodeXMLText(data[valStart:valEnd])
+						if transURI, ok := pptxStrictToTransitionalNS[decoded]; ok {
+							edits = append(edits, editSpan{start: valStart, end: valEnd, repl: transURI})
+						}
+					} else if dropConf && string(xmlLocalNameBytes(data[anStart:anEnd])) == "conformance" {
+						edits = append(edits, editSpan{start: wsStart, end: p, repl: ""})
+					}
+				}
+			}
+		}
+		i = p
+	}
+	if len(edits) == 0 {
+		return data, false
+	}
+	var out bytes.Buffer
+	out.Grow(len(data) + len(edits)*16)
+	last := 0
+	for _, ed := range edits {
+		if ed.start < last {
+			continue
+		}
+		out.Write(data[last:ed.start])
+		out.WriteString(ed.repl)
+		last = ed.end
+	}
+	out.Write(data[last:])
+	return out.Bytes(), true
+}
+
+// pptxDowngradeOPCWriterToTransitional 将opcWriter内全部根关系、部件关系、XML部件命名空间与主文档conformance属性统一降级为Transitional OOXML
+// 入参: ow 目标OPC内存写出器指针
+// 返回: error 读取透传ZIP条目错误
+func pptxDowngradeOPCWriterToTransitional(ow *opcWriter) error {
+	if ow == nil {
+		return nil
+	}
+	mainNorm := normalizeOPCPartName(findMainDocumentPartFromRootRels(ow.rootRels))
+	ow.rootRels, _ = pptxDowngradeStrictRels(ow.rootRels)
+	for rp, rels := range ow.partRels {
+		ow.partRels[rp], _ = pptxDowngradeStrictRels(rels)
+	}
+	var totalTracker *opcDecompTracker
+	if ow.srcMaxTotalBytes >= 0 {
+		lim := opcMaxTotalBytes
+		if ow.srcMaxTotalBytes > 0 {
+			lim = ow.srcMaxTotalBytes
+		}
+		totalTracker = &opcDecompTracker{
+			limit:     lim,
+			errPrefix: "opc total decompressed size",
+		}
+	}
+	for i := range ow.parts {
+		pt := &ow.parts[i]
+		if !isOPCXMLPart(pt.name, pt.contentType) {
+			continue
+		}
+		raw := pt.data
+		if pt.rawFile != nil {
+			var readErr error
+			raw, readErr = readOPCZipFileBounded(pt.rawFile, normalizeOPCPartName(pt.name), opcMaxPartBytes, totalTracker, nil)
+			if readErr != nil {
+				return readErr
+			}
+		}
+		if converted, changed := pptxConvertXMLPartToTransitional(raw, normalizeOPCPartName(pt.name) == mainNorm); changed {
+			pt.data = converted
+			pt.rawFile = nil
+		}
+	}
+	return nil
 }
 
 // pptxWritePresentation 按Context取消信号、OPC增量保真与全特性写出规则将Presentation序列化至目标Writer
@@ -9332,20 +13265,21 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 		return 0, err
 	}
 	cfg := applyWriteOptions(opts)
+	defer clear(cfg.encryption.Password)
 	wPt := p.Width
-	if wPt <= 0 {
+	if !pptxIsFinite(wPt) || wPt <= 0 {
 		wPt = pptxDefaultWidthPt
 	}
 	hPt := p.Height
-	if hPt <= 0 {
+	if !pptxIsFinite(hPt) || hPt <= 0 {
 		hPt = pptxDefaultHeightPt
 	}
 	notesW := p.NotesWidth
-	if notesW <= 0 {
+	if !pptxIsFinite(notesW) || notesW <= 0 {
 		notesW = pptxDefaultNotesWidthPt
 	}
 	notesH := p.NotesHeight
-	if notesH <= 0 {
+	if !pptxIsFinite(notesH) || notesH <= 0 {
 		notesH = pptxDefaultNotesHeightPt
 	}
 	pageBounds := gfxgo.RectXYWH(0, 0, wPt, hPt)
@@ -9356,17 +13290,35 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 	}
 	props := p.Properties
 	if cfg.hasProps {
-		props = cfg.props
-	}
-	if props.Application == "" {
-		props.Application = "ooxgo"
+		props = opcMergeCustomPropsFromPkg(p.srcPkg, cfg.hasProps, cfg.props)
 	}
 	ow.setProperties(props)
 	wctx := newPPTXWriteContext(&pptxOPCWriterAdapter{ow: ow})
-	preserve := p.srcPkg != nil && cfg.shouldPreserveOriginal()
+	wctx.embeddedFonts = p.EmbeddedFonts
+	standaloneSrc := p.srcPkg != nil && pptxIsStandaloneSlidePkg(p.srcPkg, p.srcPresPath)
+	preserve := p.srcPkg != nil && !standaloneSrc && cfg.shouldPreserveOriginal()
 	presPart := "ppt/presentation.xml"
 	if preserve && p.srcPresPath != "" {
 		presPart = cleanOPCPartPath(p.srcPresPath)
+	}
+	presDir := pptxPartDirPrefix(presPart)
+	presDirLow := strings.ToLower(presDir)
+	wctx.setRootDir(presDir)
+	wctx.hasPreservedPkg = preserve
+	if preserve {
+		wctx.preservedPkg = p.srcPkg
+	}
+	subPathOf := func(low string) (string, bool) {
+		if presDirLow != "" && strings.HasPrefix(low, presDirLow) {
+			return low[len(presDirLow):], true
+		}
+		if presDirLow == "" {
+			return low, true
+		}
+		if strings.HasPrefix(low, "ppt/") {
+			return low[4:], true
+		}
+		return "", false
 	}
 	mainCT := ctPPTMain
 	var origMeta pptxOrigPresMeta
@@ -9381,7 +13333,7 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 	origHandoutMasterPart := ""
 	maxSlidePartNum := 0
 	maxNotesPartNum := 0
-	maxThemeNum := 1
+	maxThemeNum := 0
 	themeDirty := !preserve || !p.hasOrigMetaSnap || pptxThemeFingerprint(p.Theme) != p.origThemeSnap
 	mastersDirty := !preserve || !p.hasOrigMetaSnap || pptxMastersFingerprint(p.Masters) != p.origMastersSnap
 	tableStylesDirty := !preserve || !p.hasOrigMetaSnap || pptxTableStylesFingerprint(p.TableStyles, p.DefaultTableStyleID) != p.origTableStylesSnap
@@ -9391,6 +13343,7 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 	custShowsDirty := !preserve || !p.hasOrigMetaSnap || pptxCustomShowsFingerprint(p.CustomShows) != p.origCustShowsSnap
 	notesMasterDirty := !preserve || !p.hasOrigMetaSnap || pptxNotesMasterFingerprint(p.NotesMaster) != p.origNotesMasterSnap
 	handoutMasterDirty := !preserve || !p.hasOrigMetaSnap || pptxHandoutMasterFingerprint(p.HandoutMaster) != p.origHandoutMasterSnap
+	defTxStyleDirty := !preserve || !p.hasOrigMetaSnap || pptxDefaultTextStyleFingerprint(p.DefaultTextStyle) != p.origDefTxStyleSnap
 	if preserve {
 		if srcCT := p.srcPkg.contentType(presPart); srcCT != "" {
 			mainCT = srcCT
@@ -9410,23 +13363,40 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 		}
 		for _, pt := range p.srcPkg.listParts() {
 			low := strings.ToLower(cleanOPCPartPath(pt))
+			sub, okSub := subPathOf(low)
+			if !okSub {
+				continue
+			}
 			base := strings.TrimSuffix(path.Base(low), path.Ext(low))
-			if strings.HasPrefix(low, "ppt/slides/slide") {
+			if strings.HasPrefix(sub, "slides/slide") {
 				if v, err := strconv.Atoi(strings.TrimPrefix(base, "slide")); err == nil && v > maxSlidePartNum {
 					maxSlidePartNum = v
 				}
-			} else if strings.HasPrefix(low, "ppt/notesslides/notesslide") {
+			} else if strings.HasPrefix(sub, "notesslides/notesslide") {
 				if v, err := strconv.Atoi(strings.TrimPrefix(base, "notesslide")); err == nil && v > maxNotesPartNum {
 					maxNotesPartNum = v
 				}
-			} else if strings.HasPrefix(low, "ppt/theme/theme") && !strings.HasPrefix(low, "ppt/theme/themeoverride") {
+			} else if strings.HasPrefix(sub, "theme/theme") && !strings.HasPrefix(sub, "theme/themeoverride") {
 				if v, err := strconv.Atoi(strings.TrimPrefix(base, "theme")); err == nil && v > maxThemeNum {
 					maxThemeNum = v
 				}
 			}
 		}
 	}
-	ow.addRootRel("rId1", relTypeOfficeDocument, presPart)
+	srcStrict := p.srcPkg != nil && p.srcPkg.isStrictOOXML()
+	strictDisabled := pptxExplicitStrictDisabled(opts)
+	wantStrict := cfg.strictConformance || (srcStrict && !strictDisabled)
+	downgradeStrict := srcStrict && strictDisabled && !cfg.strictConformance
+	rootOfficeRelType := relTypeOfficeDocument
+	if wantStrict {
+		rootOfficeRelType = relTypeStrictOfficeDocument
+		if p.srcPkg != nil {
+			if det := pptxDetectRootOfficeDocRelType(p.srcPkg); det != relTypeOfficeDocument {
+				rootOfficeRelType = det
+			}
+		}
+	}
+	ow.addRootRel("rId1", rootOfficeRelType, presPart)
 	usedPresRIDs := make(map[string]bool)
 	nextPresRIDNum := 1
 	allocPresRID := func() string {
@@ -9440,14 +13410,28 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 		}
 	}
 	var masterRelIDs []string
+	var masterIDs []int64
 	var layoutPathByPtr map[*SlideLayout]string
 	layoutPathByName := make(map[string]string)
-	defaultLayoutPath := "ppt/slideLayouts/slideLayout1.xml"
+	defaultLayoutPath := presDir + "slideLayouts/slideLayout1.xml"
 	usePreservedMasters := false
 	writtenManagedParts := make(map[string]bool)
 	notesMasterRelID := ""
 	handoutMasterRelID := ""
 	themeSeq := maxThemeNum
+	preservedNHThemes := make(map[string]bool)
+	if preserve {
+		if !notesMasterDirty && origNotesMasterPart != "" {
+			if tp := pptxFindRelBySuffix(p.srcPkg, origNotesMasterPart, relTypeTheme, "/theme"); tp != "" {
+				preservedNHThemes[normalizeOPCPartName(tp)] = true
+			}
+		}
+		if !handoutMasterDirty && origHandoutMasterPart != "" {
+			if tp := pptxFindRelBySuffix(p.srcPkg, origHandoutMasterPart, relTypeTheme, "/theme"); tp != "" {
+				preservedNHThemes[normalizeOPCPartName(tp)] = true
+			}
+		}
+	}
 	if preserve {
 		skipPresRels := map[string]bool{
 			pptxRelTypeSlide: true,
@@ -9491,12 +13475,25 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 		}
 		if !mastersDirty && len(masterRelIDs) > 0 {
 			usePreservedMasters = true
+			for _, m := range p.Masters {
+				if m == nil {
+					continue
+				}
+				for _, ly := range m.Layouts {
+					if ly != nil && ly.partPath != "" {
+						if wctx.layoutMasterClrMap == nil {
+							wctx.layoutMasterClrMap = make(map[string]map[string]string)
+						}
+						wctx.layoutMasterClrMap[normalizeOPCPartName(ly.partPath)] = m.ColorMap
+					}
+				}
+			}
 			if fp := pptxFirstLayoutPartPath(p.Masters); fp != "" && p.srcPkg.hasPart(fp) {
 				defaultLayoutPath = fp
 			} else {
 				for _, pt := range p.srcPkg.listParts() {
 					low := strings.ToLower(cleanOPCPartPath(pt))
-					if strings.HasPrefix(low, "ppt/slidelayouts/") && strings.HasSuffix(low, ".xml") {
+					if sub, okSub := subPathOf(low); okSub && strings.HasPrefix(sub, "slidelayouts/") && strings.HasSuffix(low, ".xml") {
 						defaultLayoutPath = cleanOPCPartPath(pt)
 						break
 					}
@@ -9504,42 +13501,196 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 			}
 		}
 	}
-	if usePreservedMasters && themeDirty {
-		themeBytes := pptxMarshalThemeBytes(p.Theme)
-		targetTheme := origThemePart
-		if targetTheme == "" && len(p.Masters) > 0 && p.Masters[0] != nil && p.Masters[0].themePath != "" {
-			targetTheme = p.Masters[0].themePath
-		}
-		if targetTheme == "" {
-			targetTheme = "ppt/theme/theme1.xml"
-		}
-		exactTheme := pptxExactPartPath(p.srcPkg, targetTheme)
-		ow.addPart(exactTheme, pptxCTTheme, themeBytes)
-		writtenManagedParts[exactTheme] = true
-		hasThemeRel := false
-		for _, r := range ow.partRels[cleanOPCPartPath(presPart)] {
-			if pptxRelMatches(r.Type, relTypeTheme, "/theme") {
-				hasThemeRel = true
-				break
+	activeThemePart := ""
+	if usePreservedMasters {
+		if origThemePart != "" && p.srcPkg.hasPart(origThemePart) {
+			activeThemePart = pptxExactPartPath(p.srcPkg, origThemePart)
+		} else if len(p.Masters) > 0 && p.Masters[0] != nil && p.Masters[0].themePath != "" && p.srcPkg.hasPart(p.Masters[0].themePath) {
+			activeThemePart = pptxExactPartPath(p.srcPkg, p.Masters[0].themePath)
+		} else if p.srcPkg != nil {
+			for _, pt := range p.srcPkg.listParts() {
+				low := strings.ToLower(cleanOPCPartPath(pt))
+				if sub, okSub := subPathOf(low); okSub && strings.HasPrefix(sub, "theme/theme") && !strings.HasPrefix(sub, "theme/themeoverride") && strings.HasSuffix(low, ".xml") {
+					activeThemePart = cleanOPCPartPath(pt)
+					break
+				}
 			}
 		}
-		if !hasThemeRel {
-			ow.addPartRel(presPart, allocPresRID(), relTypeTheme, pptxResolveRelativeTarget(presPart, "/"+exactTheme, "", presPart))
+	}
+	allocFreshPreservedTheme := func() string {
+		for {
+			themeSeq++
+			cand := fmt.Sprintf("%stheme/theme%d.xml", presDir, themeSeq)
+			if !writtenManagedParts[cand] && (p.srcPkg == nil || !p.srcPkg.hasPart(cand)) && !preservedNHThemes[normalizeOPCPartName(cand)] {
+				return cand
+			}
 		}
+	}
+	if usePreservedMasters && themeDirty {
+		themeBytes := pptxMarshalThemeBytes(p.Theme)
+		defaultMasterPart := ""
+		if len(p.Masters) > 0 && p.Masters[0] != nil && p.Masters[0].partPath != "" && p.srcPkg.hasPart(p.Masters[0].partPath) {
+			defaultMasterPart = pptxExactPartPath(p.srcPkg, p.Masters[0].partPath)
+		}
+		var srcMasterParts []string
+		for _, r := range ow.partRels[cleanOPCPartPath(presPart)] {
+			if pptxRelMatches(r.Type, pptxRelTypeSlideMaster, "/slideMaster") && r.Target != "" && !strings.EqualFold(r.TargetMode, "External") {
+				if mp := p.srcPkg.resolveTarget(presPart, r.Target); mp != "" {
+					exactMP := pptxExactPartPath(p.srcPkg, mp)
+					srcMasterParts = append(srcMasterParts, exactMP)
+					if defaultMasterPart == "" {
+						defaultMasterPart = exactMP
+					}
+				}
+			}
+		}
+		otherThemeParts := make(map[string]bool, len(preservedNHThemes)+len(srcMasterParts))
+		for tp := range preservedNHThemes {
+			otherThemeParts[tp] = true
+		}
+		defMasterNorm := normalizeOPCPartName(defaultMasterPart)
+		for _, mp := range srcMasterParts {
+			if normalizeOPCPartName(mp) == defMasterNorm {
+				continue
+			}
+			if tp := pptxFindRelBySuffix(p.srcPkg, mp, relTypeTheme, "/theme"); tp != "" {
+				otherThemeParts[normalizeOPCPartName(tp)] = true
+			}
+		}
+		masterThemePart := ""
 		if len(p.Masters) > 0 && p.Masters[0] != nil && p.Masters[0].themePath != "" {
-			mt := pptxExactPartPath(p.srcPkg, p.Masters[0].themePath)
-			if normalizeOPCPartName(mt) != normalizeOPCPartName(exactTheme) {
-				ow.addPart(mt, pptxCTTheme, themeBytes)
-				writtenManagedParts[mt] = true
+			masterThemePart = pptxExactPartPath(p.srcPkg, p.Masters[0].themePath)
+		} else if defaultMasterPart != "" {
+			if tp := pptxFindRelBySuffix(p.srcPkg, defaultMasterPart, relTypeTheme, "/theme"); tp != "" {
+				masterThemePart = pptxExactPartPath(p.srcPkg, tp)
+			}
+		}
+		presThemePart := ""
+		if origThemePart != "" {
+			presThemePart = pptxExactPartPath(p.srcPkg, origThemePart)
+		}
+		rebindPresTheme := func(newTheme string) {
+			cleanPres := cleanOPCPartPath(presPart)
+			cur := ow.partRels[cleanPres]
+			reusedRID := ""
+			kept := cur[:0]
+			for _, r := range cur {
+				if pptxRelMatches(r.Type, relTypeTheme, "/theme") {
+					if reusedRID == "" {
+						reusedRID = r.ID
+					}
+					continue
+				}
+				kept = append(kept, r)
+			}
+			ow.partRels[cleanPres] = kept
+			if reusedRID == "" {
+				reusedRID = allocPresRID()
+			}
+			ow.addPartRel(presPart, reusedRID, relTypeTheme, pptxResolveRelativeTarget(presPart, "/"+newTheme, "", presPart))
+		}
+		rebindDefaultMasterTheme := func(newTheme string) error {
+			if defaultMasterPart == "" || !p.srcPkg.hasPart(defaultMasterPart) {
+				return nil
+			}
+			mRaw, mErr := p.srcPkg.readPart(defaultMasterPart)
+			if mErr != nil {
+				return mErr
+			}
+			mCT := p.srcPkg.contentType(defaultMasterPart)
+			if mCT == "" {
+				mCT = pptxCTSlideMaster
+			}
+			ow.addPart(defaultMasterPart, mCT, mRaw)
+			writtenManagedParts[defaultMasterPart] = true
+			if err := ow.mergePreservedPartRels(p.srcPkg, defaultMasterPart, map[string]bool{relTypeTheme: true}); err != nil {
+				return err
+			}
+			themeRID := ""
+			usedMIDs := make(map[string]bool)
+			for _, r := range ow.partRels[cleanOPCPartPath(defaultMasterPart)] {
+				usedMIDs[r.ID] = true
+			}
+			if srcMRels, rerr := p.srcPkg.partRelsList(defaultMasterPart); rerr == nil {
+				for _, r := range srcMRels {
+					if pptxRelMatches(r.Type, relTypeTheme, "/theme") && r.ID != "" && !usedMIDs[r.ID] {
+						themeRID = r.ID
+						break
+					}
+				}
+			}
+			if themeRID == "" {
+				themeRID = nextAvailableRelID(ow.partRels[cleanOPCPartPath(defaultMasterPart)])
+			}
+			ow.addPartRel(defaultMasterPart, themeRID, relTypeTheme, pptxResolveRelativeTarget(defaultMasterPart, "/"+newTheme, "", defaultMasterPart))
+			return nil
+		}
+		masterThemeNorm := normalizeOPCPartName(masterThemePart)
+		presThemeNorm := normalizeOPCPartName(presThemePart)
+		switch {
+		case masterThemeNorm != "":
+			if otherThemeParts[masterThemeNorm] {
+				freshTheme := allocFreshPreservedTheme()
+				ow.addPart(freshTheme, pptxCTTheme, themeBytes)
+				writtenManagedParts[freshTheme] = true
+				activeThemePart = freshTheme
+				if err := rebindDefaultMasterTheme(freshTheme); err != nil {
+					return 0, err
+				}
+				rebindPresTheme(freshTheme)
+			} else {
+				ow.addPart(masterThemePart, pptxCTTheme, themeBytes)
+				writtenManagedParts[masterThemePart] = true
+				activeThemePart = masterThemePart
+				if presThemeNorm == "" {
+					rebindPresTheme(masterThemePart)
+				} else if presThemeNorm != masterThemeNorm {
+					if otherThemeParts[presThemeNorm] {
+						rebindPresTheme(masterThemePart)
+					} else {
+						ow.addPart(presThemePart, pptxCTTheme, themeBytes)
+						writtenManagedParts[presThemePart] = true
+					}
+				}
+			}
+		case presThemeNorm != "":
+			if otherThemeParts[presThemeNorm] {
+				freshTheme := allocFreshPreservedTheme()
+				ow.addPart(freshTheme, pptxCTTheme, themeBytes)
+				writtenManagedParts[freshTheme] = true
+				activeThemePart = freshTheme
+				rebindPresTheme(freshTheme)
+				if err := rebindDefaultMasterTheme(freshTheme); err != nil {
+					return 0, err
+				}
+			} else {
+				ow.addPart(presThemePart, pptxCTTheme, themeBytes)
+				writtenManagedParts[presThemePart] = true
+				activeThemePart = presThemePart
+			}
+		default:
+			freshTheme := allocFreshPreservedTheme()
+			ow.addPart(freshTheme, pptxCTTheme, themeBytes)
+			writtenManagedParts[freshTheme] = true
+			activeThemePart = freshTheme
+			rebindPresTheme(freshTheme)
+			if err := rebindDefaultMasterTheme(freshTheme); err != nil {
+				return 0, err
 			}
 		}
 	}
 	if !usePreservedMasters {
 		wctx.themeOvrSeq = 0
+		var mainThemePart string
+		var wroteThemeSeq int
 		var merr error
-		masterRelIDs, layoutPathByPtr, layoutPathByName, defaultLayoutPath, themeSeq, merr = pptxWriteMastersAndLayoutsToSink(wctx, presPart, p.Masters, p.Theme, pageBounds, allocPresRID)
+		masterRelIDs, masterIDs, layoutPathByPtr, layoutPathByName, defaultLayoutPath, mainThemePart, wroteThemeSeq, merr = pptxWriteMastersAndLayoutsToSink(wctx, presPart, p.Masters, p.Theme, pageBounds, allocPresRID, preservedNHThemes)
 		if merr != nil {
 			return 0, merr
+		}
+		activeThemePart = mainThemePart
+		if wroteThemeSeq > themeSeq {
+			themeSeq = wroteThemeSeq
 		}
 	}
 	if notesMasterDirty || handoutMasterDirty {
@@ -9551,19 +13702,49 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 		if handoutMasterDirty {
 			hmArg = p.HandoutMaster
 		}
-		nmRID, hmRID, nhErr := pptxWriteNotesAndHandoutMastersToSink(wctx, presPart, nmArg, hmArg, notesBounds, &themeSeq, allocPresRID)
+		if activeThemePart == "" && ((nmArg != nil && nmArg.Theme == nil) || (hmArg != nil && hmArg.Theme == nil)) {
+			fallbackTheme := allocFreshPreservedTheme()
+			ow.addPart(fallbackTheme, pptxCTTheme, pptxMarshalThemeBytes(nil))
+			writtenManagedParts[fallbackTheme] = true
+			activeThemePart = fallbackTheme
+		}
+		nhOpts := pptxNotesHandoutWriteOpts{
+			defaultThemePart: activeThemePart,
+			reservedThemes:   preservedNHThemes,
+		}
+		if preserve && origNotesMasterPart != "" {
+			nhOpts.notesMasterPart = pptxExactPartPath(p.srcPkg, origNotesMasterPart)
+		}
+		if preserve && origHandoutMasterPart != "" {
+			nhOpts.handoutMasterPart = pptxExactPartPath(p.srcPkg, origHandoutMasterPart)
+		}
+		nmRID, hmRID, nhErr := pptxWriteNotesAndHandoutMastersToSink(wctx, presPart, nmArg, hmArg, notesBounds, &themeSeq, allocPresRID, nhOpts)
 		if nhErr != nil {
 			return 0, nhErr
 		}
 		if notesMasterDirty {
 			notesMasterRelID = nmRID
+			if nmArg != nil {
+				writtenNM := nhOpts.notesMasterPart
+				if writtenNM == "" {
+					writtenNM = presDir + "notesMasters/notesMaster1.xml"
+				}
+				writtenManagedParts[writtenNM] = true
+			}
 		}
 		if handoutMasterDirty {
 			handoutMasterRelID = hmRID
+			if hmArg != nil {
+				writtenHM := nhOpts.handoutMasterPart
+				if writtenHM == "" {
+					writtenHM = presDir + "handoutMasters/handoutMaster1.xml"
+				}
+				writtenManagedParts[writtenHM] = true
+			}
 		}
 	}
 	if presPropsDirty {
-		ppPart := "ppt/presProps.xml"
+		ppPart := presDir + "presProps.xml"
 		if preserve && origPresPropsPart != "" {
 			ppPart = pptxExactPartPath(p.srcPkg, origPresPropsPart)
 		}
@@ -9572,7 +13753,7 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 		writtenManagedParts[ppPart] = true
 	}
 	if viewPropsDirty {
-		vpPart := "ppt/viewProps.xml"
+		vpPart := presDir + "viewProps.xml"
 		if preserve && origViewPropsPart != "" {
 			vpPart = pptxExactPartPath(p.srcPkg, origViewPropsPart)
 		}
@@ -9581,7 +13762,7 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 		writtenManagedParts[vpPart] = true
 	}
 	if tableStylesDirty {
-		tsPart := "ppt/tableStyles.xml"
+		tsPart := presDir + "tableStyles.xml"
 		if preserve && origTableStylesPart != "" {
 			tsPart = pptxExactPartPath(p.srcPkg, origTableStylesPart)
 		}
@@ -9589,26 +13770,13 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 		ow.addPartRel(presPart, allocPresRID(), pptxRelTypeTableStyles, pptxResolveRelativeTarget(presPart, "/"+tsPart, "", presPart))
 		writtenManagedParts[tsPart] = true
 	}
-	nextSlideID := origMeta.maxSlideID + 1
-	if nextSlideID < 256 {
-		nextSlideID = 256
+	nextSlideID := int64(pptxMinSlideID)
+	if origMeta.maxSlideID >= pptxMinSlideID && origMeta.maxSlideID < pptxMaxSlideID {
+		nextSlideID = origMeta.maxSlideID + 1
 	}
 	usedSlideIDs := make(map[int64]bool, len(p.Slides))
-	allocSlideID := func(prefer int64) int64 {
-		if prefer >= 256 && !usedSlideIDs[prefer] {
-			usedSlideIDs[prefer] = true
-			if prefer >= nextSlideID {
-				nextSlideID = prefer + 1
-			}
-			return prefer
-		}
-		for usedSlideIDs[nextSlideID] {
-			nextSlideID++
-		}
-		id := nextSlideID
-		nextSlideID++
-		usedSlideIDs[id] = true
-		return id
+	allocSlideID := func(prefer int64) (int64, error) {
+		return pptxAllocValidSlideID(prefer, &nextSlideID, usedSlideIDs)
 	}
 	allocSlideRID := func(prefer string) string {
 		if prefer != "" && !usedPresRIDs[prefer] {
@@ -9617,16 +13785,26 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 		}
 		return allocPresRID()
 	}
+	type plannedSlide struct {
+		sl             *Slide
+		slideNum       int
+		normSrc        string
+		canPassthrough bool
+		slidePart      string
+		notesPart      string
+		sid            int64
+		srid           string
+	}
+	plans := make([]plannedSlide, 0, len(p.Slides))
 	slideEntries := make([]pptxPresSlideEntry, 0, len(p.Slides))
 	slideRelIDs := make([]string, 0, len(p.Slides))
 	slideIDs := make([]int64, 0, len(p.Slides))
 	usedOrigSlideParts := make(map[string]bool)
 	keptOrigSlideParts := make(map[string]bool)
+	origNormToFinalPart := make(map[string]string, len(p.Slides))
+	finalSlideParts := make(map[string]bool, len(p.Slides))
 	slideNum := 0
 	for _, sl := range p.Slides {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
 		if sl == nil {
 			continue
 		}
@@ -9636,30 +13814,19 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 		canPassthrough := preserve && usePreservedMasters && !notesMasterDirty && sl.hasOrigSnap && normSrc != "" &&
 			p.srcPkg.hasPart(sl.srcPartPath) && !usedOrigSlideParts[normSrc] &&
 			pptxSlideFingerprint(sl) == sl.origSnap
-		if canPassthrough {
-			usedOrigSlideParts[normSrc] = true
-			keptOrigSlideParts[normSrc] = true
-			exactPart := pptxExactPartPath(p.srcPkg, sl.srcPartPath)
-			var prefID int64
-			prefRID := ""
-			if hasOrigSlide {
-				prefID = origSlide.id
-				prefRID = origSlide.rid
-			}
-			sid := allocSlideID(prefID)
-			srid := allocSlideRID(prefRID)
-			relTarget := pptxResolveRelativeTarget(presPart, "/"+exactPart, "", presPart)
-			ow.addPartRel(presPart, srid, pptxRelTypeSlide, relTarget)
-			slideEntries = append(slideEntries, pptxPresSlideEntry{id: sid, rid: srid})
-			slideRelIDs = append(slideRelIDs, srid)
-			slideIDs = append(slideIDs, sid)
-			continue
-		}
 		var slidePart string
 		var notesPart string
 		var prefID int64
 		prefRID := ""
-		if preserve && normSrc != "" && p.srcPkg.hasPart(sl.srcPartPath) && !usedOrigSlideParts[normSrc] {
+		if canPassthrough {
+			usedOrigSlideParts[normSrc] = true
+			keptOrigSlideParts[normSrc] = true
+			slidePart = pptxExactPartPath(p.srcPkg, sl.srcPartPath)
+			if hasOrigSlide {
+				prefID = origSlide.id
+				prefRID = origSlide.rid
+			}
+		} else if preserve && normSrc != "" && p.srcPkg.hasPart(sl.srcPartPath) && !usedOrigSlideParts[normSrc] {
 			usedOrigSlideParts[normSrc] = true
 			slidePart = pptxExactPartPath(p.srcPkg, sl.srcPartPath)
 			if hasOrigSlide {
@@ -9667,24 +13834,153 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 				prefRID = origSlide.rid
 			}
 			maxNotesPartNum++
-			notesPart = fmt.Sprintf("ppt/notesSlides/notesSlide%d.xml", maxNotesPartNum)
+			notesPart = fmt.Sprintf("%snotesSlides/notesSlide%d.xml", presDir, maxNotesPartNum)
 		} else if preserve {
 			maxSlidePartNum++
-			slidePart = fmt.Sprintf("ppt/slides/slide%d.xml", maxSlidePartNum)
+			slidePart = fmt.Sprintf("%sslides/slide%d.xml", presDir, maxSlidePartNum)
 			maxNotesPartNum++
-			notesPart = fmt.Sprintf("ppt/notesSlides/notesSlide%d.xml", maxNotesPartNum)
+			notesPart = fmt.Sprintf("%snotesSlides/notesSlide%d.xml", presDir, maxNotesPartNum)
 		} else {
-			slidePart = fmt.Sprintf("ppt/slides/slide%d.xml", slideNum)
-			notesPart = fmt.Sprintf("ppt/notesSlides/notesSlide%d.xml", slideNum)
+			slidePart = fmt.Sprintf("%sslides/slide%d.xml", presDir, slideNum)
+			notesPart = fmt.Sprintf("%snotesSlides/notesSlide%d.xml", presDir, slideNum)
 		}
-		sid := allocSlideID(prefID)
+		sid, sidErr := allocSlideID(prefID)
+		if sidErr != nil {
+			return 0, sidErr
+		}
 		srid := allocSlideRID(prefRID)
 		slideEntries = append(slideEntries, pptxPresSlideEntry{id: sid, rid: srid})
 		slideRelIDs = append(slideRelIDs, srid)
 		slideIDs = append(slideIDs, sid)
+		if normSrc != "" {
+			if _, exists := origNormToFinalPart[normSrc]; !exists {
+				origNormToFinalPart[normSrc] = slidePart
+			}
+		}
+		finalSlideParts[normalizeOPCPartName(slidePart)] = true
+		plans = append(plans, plannedSlide{
+			sl:             sl,
+			slideNum:       slideNum,
+			normSrc:        normSrc,
+			canPassthrough: canPassthrough,
+			slidePart:      slidePart,
+			notesPart:      notesPart,
+			sid:            sid,
+			srid:           srid,
+		})
+	}
+	wctx.resolveSlideJump = func(uri string) (string, bool) {
+		norm := normalizeOPCPartName(uri)
+		if norm == "" {
+			return "", false
+		}
+		if mapped, ok := origNormToFinalPart[norm]; ok && finalSlideParts[normalizeOPCPartName(mapped)] {
+			return mapped, true
+		}
+		if preserve {
+			if _, wasOrig := origMeta.slidesByNorm[norm]; wasOrig {
+				return "", false
+			}
+			if !strings.Contains(norm, "/") {
+				candNorm := normalizeOPCPartName(presDir + "slides/" + norm)
+				if mapped, ok := origNormToFinalPart[candNorm]; ok && finalSlideParts[normalizeOPCPartName(mapped)] {
+					return mapped, true
+				}
+				if _, wasOrig := origMeta.slidesByNorm[candNorm]; wasOrig {
+					return "", false
+				}
+				if finalSlideParts[candNorm] {
+					return presDir + "slides/" + cleanOPCPartPath(uri), true
+				}
+			}
+		}
+		if finalSlideParts[norm] {
+			return cleanOPCPartPath(uri), true
+		}
+		if n, ok := pptxParseSlideIndexFromURI(uri); ok && n >= 1 && n <= len(plans) {
+			return plans[n-1].slidePart, true
+		}
+		return "", false
+	}
+	for _, pl := range plans {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if pl.canPassthrough {
+			relTarget := pptxResolveRelativeTarget(presPart, "/"+pl.slidePart, "", presPart)
+			ow.addPartRel(presPart, pl.srid, pptxRelTypeSlide, relTarget)
+			if srcRels, rerr := p.srcPkg.partRelsList(pl.slidePart); rerr == nil && len(srcRels) > 0 {
+				deadRIDs := make(map[string]bool)
+				remapTargets := make(map[string]string)
+				for _, r := range srcRels {
+					if r.Target == "" || strings.EqualFold(r.TargetMode, "External") {
+						continue
+					}
+					if !pptxRelMatches(r.Type, pptxRelTypeSlide, "/slide") {
+						continue
+					}
+					absTgt := cleanOPCPartPath(p.srcPkg.resolveTarget(pl.slidePart, r.Target))
+					normTgt := normalizeOPCPartName(absTgt)
+					if mapped, ok := origNormToFinalPart[normTgt]; ok && finalSlideParts[normalizeOPCPartName(mapped)] {
+						newRel := pptxResolveRelativeTarget(pl.slidePart, "/"+mapped, "", pl.slidePart)
+						if newRel != r.Target {
+							remapTargets[r.ID] = newRel
+						}
+					} else if !finalSlideParts[normTgt] {
+						deadRIDs[r.ID] = true
+					}
+				}
+				if len(deadRIDs) > 0 || len(remapTargets) > 0 {
+					rawSlide, rerr := p.srcPkg.readPart(pl.slidePart)
+					if rerr != nil {
+						return 0, rerr
+					}
+					if len(deadRIDs) > 0 {
+						rawSlide, _ = pptxStripDeadHyperlinkActionsXML(rawSlide, deadRIDs)
+					}
+					sCT := p.srcPkg.contentType(pl.slidePart)
+					if sCT == "" {
+						sCT = pptxCTSlide
+					}
+					ow.addPart(pl.slidePart, sCT, rawSlide)
+					writtenManagedParts[pl.slidePart] = true
+					for _, r := range srcRels {
+						if deadRIDs[r.ID] {
+							continue
+						}
+						tgt := r.Target
+						if nt, ok := remapTargets[r.ID]; ok {
+							tgt = nt
+						}
+						ow.addPartRelWithMode(pl.slidePart, r.ID, r.Type, tgt, r.TargetMode)
+					}
+				}
+			}
+			continue
+		}
+		sl := pl.sl
 		targetLayout := defaultLayoutPath
 		if usePreservedMasters {
-			if sl.layoutRef != nil && sl.layoutRef.partPath != "" && p.srcPkg.hasPart(sl.layoutRef.partPath) {
+			refValid := false
+			if sl.layoutRef != nil && len(p.Masters) > 0 {
+				for _, m := range p.Masters {
+					if m == nil {
+						continue
+					}
+					for _, ly := range m.Layouts {
+						if ly == sl.layoutRef {
+							refValid = true
+							break
+						}
+					}
+					if refValid {
+						break
+					}
+				}
+			} else if sl.layoutRef != nil && len(p.Masters) == 0 {
+				refValid = true
+			}
+			if refValid && sl.layoutRef.partPath != "" && p.srcPkg.hasPart(sl.layoutRef.partPath) {
 				targetLayout = pptxExactPartPath(p.srcPkg, sl.layoutRef.partPath)
 			} else if sl.layoutPath != "" && p.srcPkg.hasPart(sl.layoutPath) {
 				targetLayout = pptxExactPartPath(p.srcPkg, sl.layoutPath)
@@ -9718,8 +14014,8 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 				}
 			}
 		}
-		relLayoutTarget := pptxResolveRelativeTarget(slidePart, "/"+cleanOPCPartPath(targetLayout), "", slidePart)
-		if err := pptxWriteSlidePartAt(wctx, *sl, slidePart, notesPart, slideNum, sid, presPart, srid, relLayoutTarget, pageBounds); err != nil {
+		relLayoutTarget := pptxResolveRelativeTarget(pl.slidePart, "/"+cleanOPCPartPath(targetLayout), "", pl.slidePart)
+		if err := pptxWriteSlidePartAt(wctx, *sl, pl.slidePart, pl.notesPart, pl.slideNum, pl.sid, presPart, pl.srid, relLayoutTarget, pageBounds); err != nil {
 			return 0, err
 		}
 	}
@@ -9729,7 +14025,7 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 	wroteLegacyAuthorsPart := ""
 	wroteModernAuthorsPart := ""
 	if wctx.wroteLegacyComments && len(wctx.legacyAuthors) > 0 {
-		targetPart := "ppt/commentAuthors.xml"
+		targetPart := presDir + "commentAuthors.xml"
 		if origLegacyAuthorsPath != "" {
 			targetPart = pptxExactPartPath(p.srcPkg, origLegacyAuthorsPath)
 		}
@@ -9748,7 +14044,7 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 		}
 	}
 	if wctx.wroteModernComments && len(wctx.modernAuthors) > 0 {
-		targetPart := "ppt/authors.xml"
+		targetPart := presDir + "authors.xml"
 		if origModernAuthorsPath != "" {
 			targetPart = pptxExactPartPath(p.srcPkg, origModernAuthorsPath)
 		}
@@ -9771,7 +14067,7 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 		var usedRunes map[rune]bool
 		for _, ef := range p.EmbeddedFonts {
 			if ef.Subset {
-				usedRunes = pptxCollectPresentationRunes(p.Slides, p.Masters)
+				usedRunes = pptxCollectPresentationRunes(p.Slides, p.Masters, p.NotesMaster, p.HandoutMaster)
 				break
 			}
 		}
@@ -9781,19 +14077,34 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 			return 0, ferr
 		}
 	}
+	presMediaRels := make(map[string]string)
+	addPresMedia := func(data []byte, format string) (string, bool) {
+		partName, ok := wctx.pptxAllocMediaPart(data, format)
+		if !ok {
+			return "", false
+		}
+		relTarget := pptxResolveRelativeTarget(presPart, "/"+partName, "", presPart)
+		if rid, exists := presMediaRels[relTarget]; exists {
+			return rid, true
+		}
+		rid := allocPresRID()
+		presMediaRels[relTarget] = rid
+		ow.addPartRel(presPart, rid, relTypeImage, relTarget)
+		return rid, true
+	}
 	var presXML []byte
 	if preserve {
 		if origPresBytes, rerr := p.srcPkg.readPart(presPart); rerr == nil && len(origPresBytes) > 0 {
 			patchNotesW := p.NotesWidth
-			if patchNotesW <= 0 {
+			if !pptxIsFinite(patchNotesW) || patchNotesW <= 0 {
 				patchNotesW = origMeta.notesWidth
 			}
 			patchNotesH := p.NotesHeight
-			if patchNotesH <= 0 {
+			if !pptxIsFinite(patchNotesH) || patchNotesH <= 0 {
 				patchNotesH = origMeta.notesHeight
 			}
 			firstNum := p.FirstSlideNum
-			if firstNum <= 0 {
+			if firstNum < 0 {
 				firstNum = 1
 			}
 			slidesChanged := len(slideEntries) != len(origMeta.slidesByNorm)
@@ -9805,39 +14116,94 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 					}
 				}
 			}
-			patched, ok := pptxPatchPresentationXML(origPresBytes, pptxPresPatchSpec{
-				slideEntries:        slideEntries,
-				updateMasters:       !usePreservedMasters,
-				masterRelIDs:        masterRelIDs,
-				updateNotesMaster:   notesMasterDirty,
-				notesMasterRelID:    notesMasterRelID,
-				updateHandoutMaster: handoutMasterDirty,
-				handoutMasterRelID:  handoutMasterRelID,
-				updateSections:      sectionsDirty || (slidesChanged && (len(p.Sections) > 0 || bytes.Contains(origPresBytes, []byte("sectionLst")))),
-				sections:            p.Sections,
-				updateCustShows:     custShowsDirty || (slidesChanged && (len(p.CustomShows) > 0 || bytes.Contains(origPresBytes, []byte("custShowLst")))),
-				customShows:         p.CustomShows,
-				updateSize:          math.Abs(wPt-origMeta.width) > 0.01 || math.Abs(hPt-origMeta.height) > 0.01 || p.SlideSizeType != origMeta.sizeType,
-				width:               wPt,
-				height:              hPt,
-				sizeType:            p.SlideSizeType,
-				updateNotesSize:     math.Abs(patchNotesW-origMeta.notesWidth) > 0.01 || math.Abs(patchNotesH-origMeta.notesHeight) > 0.01,
-				notesWidth:          patchNotesW,
-				notesHeight:         patchNotesH,
-				updateFirstNum:      firstNum != origMeta.firstSlideNum,
-				firstSlideNum:       firstNum,
-				updateEmbFonts:      embFontsDirty,
-				embeddedFontXML:     embeddedFontXML,
-				updateProt:          !pptxProtectionEqual(origMeta.prot, p.Protection),
-				prot:                p.Protection,
+			patched, ok, perr := pptxPatchPresentationXMLChecked(origPresBytes, pptxPresPatchSpec{
+				slideEntries:         slideEntries,
+				updateMasters:        !usePreservedMasters,
+				masterRelIDs:         masterRelIDs,
+				masterIDs:            masterIDs,
+				updateNotesMaster:    notesMasterDirty,
+				notesMasterRelID:     notesMasterRelID,
+				updateHandoutMaster:  handoutMasterDirty,
+				handoutMasterRelID:   handoutMasterRelID,
+				updateSections:       sectionsDirty || (slidesChanged && (len(p.Sections) > 0 || bytes.Contains(origPresBytes, []byte("sectionLst")))),
+				sections:             p.Sections,
+				updateCustShows:      custShowsDirty || (slidesChanged && (len(p.CustomShows) > 0 || bytes.Contains(origPresBytes, []byte("custShowLst")))),
+				customShows:          p.CustomShows,
+				updateSize:           math.Abs(wPt-origMeta.width) > 0.01 || math.Abs(hPt-origMeta.height) > 0.01 || p.SlideSizeType != origMeta.sizeType,
+				width:                wPt,
+				height:               hPt,
+				sizeType:             p.SlideSizeType,
+				updateNotesSize:      math.Abs(patchNotesW-origMeta.notesWidth) > 0.01 || math.Abs(patchNotesH-origMeta.notesHeight) > 0.01,
+				notesWidth:           patchNotesW,
+				notesHeight:          patchNotesH,
+				updateFirstNum:       firstNum != origMeta.firstSlideNum,
+				firstSlideNum:        firstNum,
+				updateDefaultTxStyle: defTxStyleDirty,
+				defaultTextStyle:     p.DefaultTextStyle,
+				addPresMedia:         addPresMedia,
+				updateEmbFonts:       embFontsDirty,
+				embeddedFontXML:      embeddedFontXML,
+				updateProt:           !pptxProtectionEqual(origMeta.prot, p.Protection),
+				prot:                 p.Protection,
 			})
+			if perr != nil {
+				return 0, perr
+			}
 			if ok {
 				presXML = patched
 			}
 		}
 	}
 	if len(presXML) == 0 {
-		presXML = pptxBuildPresentationXMLWithSpec(pptxPresWriteSpec{
+		presExtXML := p.extLstXML
+		if len(presExtXML) > 0 && len(p.extRels) > 0 {
+			addPresRawRel := func(srcPart string, rel opcRel, rawParts map[string]OPCPart) string {
+				if srcPart == "" {
+					srcPart = p.srcPresPath
+				}
+				if srcPart == "" {
+					srcPart = presPart
+				}
+				var relTarget string
+				if len(rawParts) > 0 && !strings.EqualFold(rel.TargetMode, "External") {
+					absOrig := cleanOPCPartPath(pptxResolveOPCTarget(srcPart, rel.Target))
+					if partData, ok := pptxLookupRawPart(rawParts, absOrig, rel.ID); ok && len(partData.Data) > 0 {
+						origKey := absOrig
+						if origKey == "" {
+							origKey = cleanOPCPartPath(partData.Path)
+						}
+						if written, wok := wctx.pptxAllocRawPart(origKey, partData.ContentType, partData.Data); wok {
+							relTarget = pptxResolveRelativeTarget(presPart, "/"+written, "", presPart)
+						}
+					}
+				}
+				if relTarget == "" {
+					if !strings.EqualFold(rel.TargetMode, "External") {
+						absOrig := cleanOPCPartPath(pptxResolveOPCTarget(srcPart, rel.Target))
+						if wctx.hasPreservedPkg && wctx.preservedPkg != nil && absOrig != "" && wctx.preservedPkg.hasPart(absOrig) {
+							wctx.recordPreservedRef(absOrig)
+							relTarget = pptxResolveRelativeTarget(presPart, "/"+absOrig, "", presPart)
+						} else {
+							if wctx.err == nil {
+								wctx.err = fmt.Errorf("%w: failed to resolve presentation ext relationship %q (%s)", ErrInvalidReference, rel.Target, rel.ID)
+							}
+							return ""
+						}
+					} else {
+						relTarget = rel.Target
+					}
+				}
+				rid := allocPresRID()
+				ow.addPartRelWithMode(presPart, rid, rel.Type, relTarget, rel.TargetMode)
+				return rid
+			}
+			presExtXML = pptxRewritePartExtXML(presExtXML, p.srcPresPath, p.extRels, p.extParts, addPresRawRel)
+			if wctx.err != nil {
+				return 0, wctx.err
+			}
+		}
+		var berr error
+		presXML, berr = pptxBuildPresentationXMLWithSpecChecked(pptxPresWriteSpec{
 			width:              wPt,
 			height:             hPt,
 			sizeType:           p.SlideSizeType,
@@ -9845,15 +14211,22 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 			notesHeight:        notesH,
 			firstSlideNum:      p.FirstSlideNum,
 			masterRelIDs:       masterRelIDs,
+			masterIDs:          masterIDs,
 			notesMasterRelID:   notesMasterRelID,
 			handoutMasterRelID: handoutMasterRelID,
 			slideRelIDs:        slideRelIDs,
 			slideIDs:           slideIDs,
 			sections:           p.Sections,
 			customShows:        p.CustomShows,
+			defaultTextStyle:   p.DefaultTextStyle,
+			addPresMedia:       addPresMedia,
 			embeddedFontXML:    embeddedFontXML,
 			prot:               p.Protection,
+			extLstXML:          presExtXML,
 		})
+		if berr != nil {
+			return 0, berr
+		}
 	}
 	ow.addPart(presPart, mainCT, presXML)
 	if preserve {
@@ -9873,11 +14246,20 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 			managedParts[wroteModernAuthorsPart] = true
 		}
 		keptAuxParts := make(map[string]bool)
+		keptHasLegacyComments := false
+		keptHasModernComments := false
 		for normSlide := range keptOrigSlideParts {
 			if rels, rerr := p.srcPkg.partRelsList(normSlide); rerr == nil {
 				for _, rel := range rels {
 					if rel.Target == "" || strings.EqualFold(rel.TargetMode, "External") {
 						continue
+					}
+					if pptxRelMatches(rel.Type, pptxRelTypeComments, "/comments") {
+						if strings.Contains(strings.ToLower(rel.Type), "2018/10/relationships/comments") {
+							keptHasModernComments = true
+						} else {
+							keptHasLegacyComments = true
+						}
 					}
 					if tgt := p.srcPkg.resolveTarget(normSlide, rel.Target); tgt != "" {
 						keptAuxParts[normalizeOPCPartName(tgt)] = true
@@ -9885,44 +14267,68 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 				}
 			}
 		}
-		preservedNHThemes := make(map[string]bool)
-		if !notesMasterDirty && origNotesMasterPart != "" {
-			if tp := pptxFindRelBySuffix(p.srcPkg, origNotesMasterPart, relTypeTheme, "/theme"); tp != "" {
-				preservedNHThemes[normalizeOPCPartName(tp)] = true
+		dropLegacyAuthors := !wctx.wroteLegacyComments && !keptHasLegacyComments
+		dropModernAuthors := !wctx.wroteModernComments && !keptHasModernComments
+		if dropLegacyAuthors {
+			if origLegacyAuthorsPath != "" {
+				managedParts[pptxExactPartPath(p.srcPkg, origLegacyAuthorsPath)] = true
 			}
+			managedParts[presDir+"commentAuthors.xml"] = true
+			managedParts["ppt/commentAuthors.xml"] = true
 		}
-		if !handoutMasterDirty && origHandoutMasterPart != "" {
-			if tp := pptxFindRelBySuffix(p.srcPkg, origHandoutMasterPart, relTypeTheme, "/theme"); tp != "" {
-				preservedNHThemes[normalizeOPCPartName(tp)] = true
+		if dropModernAuthors {
+			if origModernAuthorsPath != "" {
+				managedParts[pptxExactPartPath(p.srcPkg, origModernAuthorsPath)] = true
 			}
+			managedParts[presDir+"authors.xml"] = true
+			managedParts["ppt/authors.xml"] = true
+		}
+		if dropLegacyAuthors || dropModernAuthors {
+			cleanPres := cleanOPCPartPath(presPart)
+			curRels := ow.partRels[cleanPres]
+			keptRels := curRels[:0]
+			for _, r := range curRels {
+				if dropLegacyAuthors && pptxRelMatches(r.Type, pptxRelTypeCommentAuthors, "/commentAuthors") {
+					continue
+				}
+				if dropModernAuthors && pptxRelMatches(r.Type, pptxRelTypeModernAuthors, "/authors") {
+					continue
+				}
+				keptRels = append(keptRels, r)
+			}
+			ow.partRels[cleanPres] = keptRels
 		}
 		for _, pt := range p.srcPkg.listParts() {
 			cleanPt := cleanOPCPartPath(pt)
 			normPt := normalizeOPCPartName(cleanPt)
 			low := strings.ToLower(cleanPt)
-			if strings.HasPrefix(low, "ppt/slides/slide") {
+			sub, okSub := subPathOf(low)
+			if !okSub {
+				continue
+			}
+			if strings.HasPrefix(sub, "slides/slide") {
 				if !keptOrigSlideParts[normPt] {
 					managedParts[cleanPt] = true
 				}
-			} else if strings.HasPrefix(low, "ppt/notesslides/notesslide") || strings.HasPrefix(low, "ppt/comments/") {
+			} else if strings.HasPrefix(sub, "notesslides/notesslide") || strings.HasPrefix(sub, "comments/") {
 				if !keptAuxParts[normPt] {
 					managedParts[cleanPt] = true
 				}
 			}
 			if !usePreservedMasters {
-				if strings.HasPrefix(low, "ppt/slidemasters/") || strings.HasPrefix(low, "ppt/slidelayouts/") {
+				if strings.HasPrefix(sub, "slidemasters/") || strings.HasPrefix(sub, "slidelayouts/") {
 					managedParts[cleanPt] = true
-				} else if strings.HasPrefix(low, "ppt/theme/") && !preservedNHThemes[normPt] && !keptAuxParts[normPt] {
+				} else if strings.HasPrefix(sub, "theme/") && !preservedNHThemes[normPt] && !keptAuxParts[normPt] {
 					managedParts[cleanPt] = true
 				}
 			}
-			if notesMasterDirty && strings.HasPrefix(low, "ppt/notesmasters/") {
+			if notesMasterDirty && strings.HasPrefix(sub, "notesmasters/") {
 				managedParts[cleanPt] = true
 			}
-			if handoutMasterDirty && strings.HasPrefix(low, "ppt/handoutmasters/") {
+			if handoutMasterDirty && strings.HasPrefix(sub, "handoutmasters/") {
 				managedParts[cleanPt] = true
 			}
-			if embFontsDirty && strings.HasPrefix(low, "ppt/fonts/") {
+			if embFontsDirty && strings.HasPrefix(sub, "fonts/") {
 				managedParts[cleanPt] = true
 			}
 		}
@@ -9933,21 +14339,52 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 			relTypeExtProps:             true,
 			relTypeCustomProps:          true,
 		}
+		if cfg.hasThumbnail {
+			managedRootRels[relTypeThumbnail] = true
+			for _, tp := range opcCollectThumbnailParts(p.srcPkg) {
+				managedParts[tp] = true
+			}
+		}
 		if err := ow.copyPreservedParts(p.srcPkg, managedParts, managedRootRels); err != nil {
 			return 0, err
 		}
 	}
-	ow.applyExtra(cfg)
+	effectiveCfg := cfg
+	if wantStrict {
+		effectiveCfg.strictConformance = true
+	}
+	ow.applyExtra(effectiveCfg)
+	if downgradeStrict {
+		if err := pptxDowngradeOPCWriterToTransitional(ow); err != nil {
+			return 0, err
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	sink, err := newOOXMLStreamSink(w, cfg)
+	sinkCfg := cfg
+	sinkCfg.stripMacros = false
+	sinkCfg.stripPrinterSettings = false
+	sinkCfg.stripExternalLinks = false
+	sinkCfg.documentVariant = ""
+	sinkCfg.vbaProject = nil
+	sinkCfg.hasThumbnail = false
+	sinkCfg.sensitivityLabels = nil
+	sinkCfg.strictConformance = false
+	sinkCfg.deterministic = false
+	sinkCfg.deterministicModTime = time.Time{}
+	sinkCfg.hasProps = false
+	sinkCfg.extraParts = nil
+	sinkCfg.extraRels = nil
+	sinkCfg.extraContentTypes = nil
+	sinkCfg.customXMLParts = nil
+	sink, err := newOOXMLStreamSink(w, sinkCfg)
 	if err != nil {
 		return 0, err
 	}
 	if err := ow.writeTo(sink); err != nil {
 		sink.Abort()
-		return 0, err
+		return sink.bytesWritten(), err
 	}
 	return sink.FinishContext(ctx)
 }
@@ -10247,23 +14684,143 @@ func pptxMergeUniqueTableStyles(dst *Presentation, srcStyles []TableStyleDef) {
 	}
 }
 
-// pptxClearSlideSrcBindings 清除跨演示文稿导入幻灯片的源包路径与快照绑定使其归属目标演示文稿
+// pptxClearSlideSrcBindings 清除跨演示文稿导入幻灯片的源包路径与快照绑定，保留自包含内部部件关系并清理无法解析的悬空原始XML
 // 入参: sl 目标幻灯片指针
 func pptxClearSlideSrcBindings(sl *Slide) {
 	if sl == nil {
 		return
 	}
+	origSlidePart := sl.srcPartPath
+	origNotesPart := sl.notesPartPath
+	if len(sl.TimingRawXML) > 0 {
+		referenced := pptxExtractRelIDsFromXML(sl.TimingRawXML)
+		if len(referenced) > 0 {
+			byID := make(map[string]opcRel, len(sl.timingRels))
+			for _, r := range sl.timingRels {
+				if r.ID != "" {
+					byID[r.ID] = r
+				}
+			}
+			keptRels := make([]opcRel, 0, len(referenced))
+			okAll := true
+			for _, id := range referenced {
+				r, ok := byID[id]
+				if !ok {
+					okAll = false
+					break
+				}
+				if !strings.EqualFold(r.TargetMode, "External") {
+					absOrig := cleanOPCPartPath(pptxResolveOPCTarget(origSlidePart, r.Target))
+					if _, hasPart := pptxLookupRawPart(sl.timingParts, absOrig, r.ID); !hasPart {
+						okAll = false
+						break
+					}
+					if absOrig != "" {
+						r.Target = "/" + absOrig
+					}
+				}
+				keptRels = append(keptRels, r)
+			}
+			if okAll {
+				sl.timingRels = keptRels
+			} else {
+				sl.TimingRawXML = nil
+				sl.timingRels = nil
+				sl.timingParts = nil
+			}
+		} else {
+			sl.timingRels = nil
+			sl.timingParts = nil
+		}
+	} else {
+		sl.timingRels = nil
+		sl.timingParts = nil
+	}
+	if len(sl.notesRawXML) > 0 {
+		referenced := pptxExtractRelIDsFromXML(sl.notesRawXML)
+		if len(referenced) > 0 {
+			byID := make(map[string]opcRel, len(sl.notesRawRels))
+			for _, r := range sl.notesRawRels {
+				if r.ID != "" {
+					byID[r.ID] = r
+				}
+			}
+			keptRels := make([]opcRel, 0, len(referenced))
+			okAll := true
+			for _, id := range referenced {
+				r, ok := byID[id]
+				if !ok {
+					okAll = false
+					break
+				}
+				if pptxRelMatches(r.Type, pptxRelTypeSlide, "/slide") || pptxRelMatches(r.Type, pptxRelTypeNotesMaster, "/notesMaster") {
+					keptRels = append(keptRels, r)
+					continue
+				}
+				if !strings.EqualFold(r.TargetMode, "External") {
+					absOrig := cleanOPCPartPath(pptxResolveOPCTarget(origNotesPart, r.Target))
+					if _, hasPart := pptxLookupRawPart(sl.notesRawParts, absOrig, r.ID); !hasPart {
+						okAll = false
+						break
+					}
+					if absOrig != "" {
+						r.Target = "/" + absOrig
+					}
+				}
+				keptRels = append(keptRels, r)
+			}
+			if okAll {
+				sl.notesRawRels = keptRels
+			} else {
+				sl.notesRawXML = nil
+				sl.notesRawRels = nil
+				sl.notesRawParts = nil
+			}
+		} else {
+			sl.notesRawRels = nil
+			sl.notesRawParts = nil
+		}
+	} else {
+		sl.notesRawRels = nil
+		sl.notesRawParts = nil
+	}
+	if len(sl.controlsRels) > 0 && origSlidePart != "" {
+		for i := range sl.controlsRels {
+			if !strings.EqualFold(sl.controlsRels[i].TargetMode, "External") && !strings.HasPrefix(sl.controlsRels[i].Target, "/") {
+				if absOrig := cleanOPCPartPath(pptxResolveOPCTarget(origSlidePart, sl.controlsRels[i].Target)); absOrig != "" {
+					sl.controlsRels[i].Target = "/" + absOrig
+				}
+			}
+		}
+	}
+	if len(sl.extRels) > 0 && origSlidePart != "" {
+		for i := range sl.extRels {
+			if !strings.EqualFold(sl.extRels[i].TargetMode, "External") && !strings.HasPrefix(sl.extRels[i].Target, "/") {
+				if absOrig := cleanOPCPartPath(pptxResolveOPCTarget(origSlidePart, sl.extRels[i].Target)); absOrig != "" {
+					sl.extRels[i].Target = "/" + absOrig
+				}
+			}
+		}
+	}
 	sl.srcPartPath = ""
 	sl.notesPartPath = ""
 	sl.layoutPath = ""
+	sl.creationID = ""
 	sl.hasOrigSnap = false
 	sl.origSnap = [32]byte{}
-	sl.timingRels = nil
-	sl.notesRawRels = nil
 	var clearEl func(*SlideElement)
 	clearEl = func(el *SlideElement) {
 		if el == nil {
 			return
+		}
+		if len(el.rawRels) > 0 && el.srcPartPath != "" {
+			for i := range el.rawRels {
+				if !strings.EqualFold(el.rawRels[i].TargetMode, "External") && !strings.HasPrefix(el.rawRels[i].Target, "/") {
+					if absOrig := cleanOPCPartPath(pptxResolveOPCTarget(el.srcPartPath, el.rawRels[i].Target)); absOrig != "" {
+						el.rawRels[i].Target = "/" + absOrig
+					}
+				}
+			}
 		}
 		el.srcPartPath = ""
 		for i := range el.Children {
@@ -10275,9 +14832,320 @@ func pptxClearSlideSrcBindings(sl *Slide) {
 	}
 }
 
+// pptxRewriteSlideJumps 递归更新单张幻灯片全部元素（含Zoom）、备注元素与备注段落中的内部幻灯片跳转引用
+// 入参: sl 目标幻灯片指针, remap 内部路径重映射回调
+func pptxRewriteSlideJumps(sl *Slide, remap func(string) (string, bool)) {
+	if sl == nil || remap == nil {
+		return
+	}
+	pptxRewriteSlideElementsJumpsInPlace(&sl.Elements, sl.srcPartPath, remap)
+	if len(sl.NotesElements) > 0 {
+		pptxRewriteSlideElementsJumpsInPlace(&sl.NotesElements, sl.notesPartPath, remap)
+	}
+	for pi := range sl.NotesParagraphs {
+		for ri := range sl.NotesParagraphs[pi].Runs {
+			r := &sl.NotesParagraphs[pi].Runs[ri]
+			pptxUpdateSlideActionJumpInPlace(&r.Action, &r.LinkURI, remap)
+			pptxUpdateSlideActionJumpInPlace(&r.HoverAction, nil, remap)
+		}
+	}
+}
+
+// pptxReplaceCommentsText 递归替换批注与回复中的富文本段落或纯文本内容并返回累计替换次数
+// 入参: cmts 批注切片, keys 有序替换键切片, replacements 替换键值映射表
+// 返回: int 累计替换次数
+func pptxReplaceCommentsText(cmts []SlideComment, keys []string, replacements map[string]string) int {
+	total := 0
+	for i := range cmts {
+		c := &cmts[i]
+		if len(c.Paragraphs) > 0 {
+			n := pptxReplaceParagraphsText(c.Paragraphs, keys, replacements)
+			if n > 0 {
+				c.Text = pptxParagraphsPlainText(c.Paragraphs)
+				c.origTextSnap = c.Text
+				c.origParasSnap = c.Text
+				total += n
+			}
+		} else if c.Text != "" {
+			rep, n := pptxReplacePlainText(c.Text, keys, replacements)
+			if n > 0 {
+				c.Text = rep
+				total += n
+			}
+		}
+		if len(c.Replies) > 0 {
+			total += pptxReplaceCommentsText(c.Replies, keys, replacements)
+		}
+	}
+	return total
+}
+
+// pptxReplaceCommentsRegexp 递归按正则表达式替换批注与回复中的富文本段落或纯文本内容并返回累计替换次数
+// 入参: cmts 批注切片, re 编译后的正则表达式, repl 替换模板
+// 返回: int 累计替换次数
+func pptxReplaceCommentsRegexp(cmts []SlideComment, re *regexp.Regexp, repl string) int {
+	total := 0
+	for i := range cmts {
+		c := &cmts[i]
+		if len(c.Paragraphs) > 0 {
+			n := pptxReplaceParagraphsRegexp(c.Paragraphs, re, repl)
+			if n > 0 {
+				c.Text = pptxParagraphsPlainText(c.Paragraphs)
+				c.origTextSnap = c.Text
+				c.origParasSnap = c.Text
+				total += n
+			}
+		} else if c.Text != "" {
+			rep, n := pptxReplacePlainTextRegexp(c.Text, re, repl)
+			if n > 0 {
+				c.Text = rep
+				total += n
+			}
+		}
+		if len(c.Replies) > 0 {
+			total += pptxReplaceCommentsRegexp(c.Replies, re, repl)
+		}
+	}
+	return total
+}
+
+// pptxFindElementByIDInSlice 在元素值切片中递归按ShapeID查找匹配元素指针
+// 入参: elems 元素值切片, id 目标ShapeID
+// 返回: *SlideElement 匹配元素指针，未找到返回nil
+func pptxFindElementByIDInSlice(elems []SlideElement, id uint32) *SlideElement {
+	for i := range elems {
+		if elems[i].ShapeID == id {
+			return &elems[i]
+		}
+		if len(elems[i].Children) > 0 {
+			if found := pptxFindElementByIDInSlice(elems[i].Children, id); found != nil {
+				return found
+			}
+		}
+	}
+	return nil
+}
+
+// pptxCollectElementShapeIDs 递归收集幻灯片元素及其所有组合子元素的非零ShapeID集合
+// 入参: el 幻灯片元素指针, dst 目标ShapeID集合
+func pptxCollectElementShapeIDs(el *SlideElement, dst map[uint32]bool) {
+	if el == nil || dst == nil {
+		return
+	}
+	if el.ShapeID > 0 {
+		dst[el.ShapeID] = true
+	}
+	for i := range el.Children {
+		pptxCollectElementShapeIDs(&el.Children[i], dst)
+	}
+}
+
+// pptxPruneAnimationsForDeletedShapes 清理指向已删除形状ShapeID的动画与触发器动画并作废过期原始时间轴XML
+// 入参: s 目标幻灯片指针, deletedIDs 已删除元素的ShapeID集合
+func pptxPruneAnimationsForDeletedShapes(s *Slide, deletedIDs map[uint32]bool) {
+	if s == nil || len(deletedIDs) == 0 {
+		return
+	}
+	changed := false
+	if len(s.Animations) > 0 {
+		kept := s.Animations[:0]
+		for _, a := range s.Animations {
+			if deletedIDs[a.TargetShapeID] || (a.TriggerShapeID > 0 && deletedIDs[a.TriggerShapeID]) {
+				changed = true
+				continue
+			}
+			kept = append(kept, a)
+		}
+		s.Animations = kept
+	}
+	if changed || len(s.TimingRawXML) > 0 {
+		s.TimingRawXML = nil
+		s.timingRels = nil
+		s.timingParts = nil
+	}
+}
+
+// pptxSyncNotesBodyElements 同步幻灯片NotesElements中的body占位符段落并决定是否保留原始备注版式快照
+// 入参: s 目标幻灯片指针, paras 最新备注段落列表, clearEmpty 是否按清空备注规则清理过期原始备注
+func pptxSyncNotesBodyElements(s *Slide, paras []SlideParagraph, clearEmpty bool) {
+	if s == nil {
+		return
+	}
+	hasCustomNonBody := s.NotesBackground != nil && s.NotesBackground.Kind != ScenePaintNone
+	for _, nel := range s.NotesElements {
+		if nel == nil {
+			continue
+		}
+		ph := strings.ToLower(strings.TrimSpace(nel.Placeholder))
+		if ph == "body" {
+			if len(paras) > 0 {
+				nel.Paragraphs = pptxCloneParagraphs(paras)
+			} else {
+				nel.Paragraphs = nil
+			}
+		} else if ph != "sldimg" && ph != "sldnum" {
+			hasCustomNonBody = true
+		}
+	}
+	if clearEmpty {
+		s.notesRawXML = nil
+		s.notesRawRels = nil
+		s.notesRawParts = nil
+		s.notesPartPath = ""
+		if !hasCustomNonBody {
+			s.NotesElements = nil
+			s.hasNotesCustomSnap = false
+			s.notesElemsSnap = [32]byte{}
+			s.notesBgSnap = [32]byte{}
+		} else {
+			s.hasNotesCustomSnap = false
+		}
+	} else if s.hasNotesCustomSnap {
+		s.notesElemsSnap, s.notesBgSnap = pptxNotesCustomSnapshot(s.NotesElements, s.NotesBackground)
+	}
+}
+
+// pptxDeleteElementByIDInSlice 在元素值切片中递归按ShapeID删除首个匹配元素并收集被删元素树全部ShapeID
+// 入参: elems 元素值切片指针, id 目标ShapeID, deletedIDs 可选被删ShapeID集合
+// 返回: bool 是否成功找到并删除
+func pptxDeleteElementByIDInSlice(elems *[]SlideElement, id uint32, deletedIDs map[uint32]bool) bool {
+	if elems == nil {
+		return false
+	}
+	s := *elems
+	for i := range s {
+		if s[i].ShapeID == id {
+			pptxCollectElementShapeIDs(&s[i], deletedIDs)
+			copy(s[i:], s[i+1:])
+			s[len(s)-1] = SlideElement{}
+			*elems = s[:len(s)-1]
+			return true
+		}
+		if len(s[i].Children) > 0 && pptxDeleteElementByIDInSlice(&s[i].Children, id, deletedIDs) {
+			return true
+		}
+	}
+	return false
+}
+
+// pptxClonePresentationPtr 生成Presentation的完全独立深拷贝（隔离源包句柄、重建母版版式指针并分配独立直连字体缓存）
+// 入参: src 源演示文稿指针
+// 返回: *Presentation 深拷贝演示文稿指针
+func pptxClonePresentationPtr(src *Presentation) *Presentation {
+	if src == nil {
+		return nil
+	}
+	cp := &Presentation{
+		Width:               src.Width,
+		Height:              src.Height,
+		SlideSizeType:       src.SlideSizeType,
+		NotesWidth:          src.NotesWidth,
+		NotesHeight:         src.NotesHeight,
+		FirstSlideNum:       src.FirstSlideNum,
+		Properties:          cloneDocProperties(src.Properties),
+		Theme:               pptxCloneThemePublicPtr(src.Theme),
+		DefaultTextStyle:    pptxCloneTextStylePtr(src.DefaultTextStyle),
+		Protection:          pptxCloneProtectionPtr(src.Protection),
+		NotesMaster:         pptxCloneNotesMasterPtr(src.NotesMaster),
+		HandoutMaster:       pptxCloneHandoutMasterPtr(src.HandoutMaster),
+		PresProps:           pptxClonePresPropsPtr(src.PresProps),
+		ViewProps:           pptxCloneViewPropsPtr(src.ViewProps),
+		TableStyles:         pptxCloneTableStyles(src.TableStyles),
+		DefaultTableStyleID: src.DefaultTableStyleID,
+		directFont:          &pptxDirectFontState{},
+		extLstXML:           bytes.Clone(src.extLstXML),
+		extRels:             append([]opcRel(nil), src.extRels...),
+		extParts:            pptxCloneRawParts(src.extParts),
+	}
+	layoutMap := make(map[*SlideLayout]*SlideLayout)
+	if len(src.Masters) > 0 {
+		cp.Masters = make([]*SlideMaster, len(src.Masters))
+		for i, m := range src.Masters {
+			cm := pptxCloneSlideMasterPtr(m)
+			if cm != nil {
+				cm.owner = cp
+				cm.partPath = ""
+				cm.themePath = ""
+				cm.rawXML = nil
+				for li := range cm.Layouts {
+					if cm.Layouts[li] != nil {
+						cm.Layouts[li].partPath = ""
+						cm.Layouts[li].themeOvrPath = ""
+						cm.Layouts[li].rawXML = nil
+					}
+					if m != nil && li < len(m.Layouts) && m.Layouts[li] != nil && cm.Layouts[li] != nil {
+						layoutMap[m.Layouts[li]] = cm.Layouts[li]
+					}
+				}
+			}
+			cp.Masters[i] = cm
+		}
+	}
+	if cp.NotesMaster != nil {
+		cp.NotesMaster.partPath = ""
+		cp.NotesMaster.themePath = ""
+		cp.NotesMaster.rawXML = nil
+	}
+	if cp.HandoutMaster != nil {
+		cp.HandoutMaster.partPath = ""
+		cp.HandoutMaster.themePath = ""
+		cp.HandoutMaster.rawXML = nil
+	}
+	if len(src.Sections) > 0 {
+		cp.Sections = make([]SlideSection, len(src.Sections))
+		for i, sec := range src.Sections {
+			cp.Sections[i] = SlideSection{
+				ID:           sec.ID,
+				Name:         sec.Name,
+				SlideIndices: append([]int(nil), sec.SlideIndices...),
+			}
+		}
+	}
+	if len(src.CustomShows) > 0 {
+		cp.CustomShows = make([]CustomShow, len(src.CustomShows))
+		for i, cs := range src.CustomShows {
+			cp.CustomShows[i] = CustomShow{
+				ID:           cs.ID,
+				Name:         cs.Name,
+				SlideIndices: append([]int(nil), cs.SlideIndices...),
+			}
+		}
+	}
+	if len(src.EmbeddedFonts) > 0 {
+		cp.EmbeddedFonts = make([]PresentationEmbeddedFont, len(src.EmbeddedFonts))
+		for i, ef := range src.EmbeddedFonts {
+			cp.EmbeddedFonts[i] = PresentationEmbeddedFont{
+				Family: ef.Family,
+				Style:  ef.Style,
+				Data:   bytes.Clone(ef.Data),
+				Subset: ef.Subset,
+			}
+		}
+	}
+	if len(src.Slides) > 0 {
+		cp.Slides = make([]*Slide, len(src.Slides))
+		for i, sl := range src.Slides {
+			if sl == nil {
+				continue
+			}
+			csl := pptxCloneSlidePtr(sl)
+			pptxClearSlideSrcBindings(csl)
+			if sl.layoutRef != nil {
+				if mapped, ok := layoutMap[sl.layoutRef]; ok {
+					csl.layoutRef = mapped
+				} else {
+					csl.layoutRef = nil
+				}
+			}
+			cp.Slides[i] = csl
+		}
+	}
+	return cp
+}
+
 // pptxCollectConnShapes 递归收集幻灯片内全部可被连接符锚定形状的最新坐标与几何变换
 // 入参: elems 元素指针切片, out ShapeID到几何信息的输出映射
-func pptxCollectConnShapes(elems []*SlideElement, out map[string]pptxConnShapeInfo) {
+func pptxCollectConnShapes(elems []*SlideElement, out map[uint32]pptxConnShapeInfo) {
 	var walk func(el *SlideElement, scaleX, scaleY, offX, offY float64)
 	walk = func(el *SlideElement, scaleX, scaleY, offX, offY float64) {
 		if el == nil {
@@ -10290,7 +15158,7 @@ func pptxCollectConnShapes(elems []*SlideElement, out map[string]pptxConnShapeIn
 			el.Bounds.Height()*scaleY,
 		)
 		if el.ShapeID > 0 {
-			out[strconv.FormatUint(uint64(el.ShapeID), 10)] = pptxConnShapeInfo{
+			out[el.ShapeID] = pptxConnShapeInfo{
 				bounds: absB,
 				rot:    el.Rotation,
 				flipH:  el.FlipH,
@@ -10396,20 +15264,20 @@ func pptxConnectorCurrentEndpoints(el *SlideElement) (gfxgo.Point, gfxgo.Point) 
 
 // pptxRerouteSingleConnector 根据绑定的起止形状最新坐标与连接点重算单个连接符的包围盒、翻转、旋转与肘形/曲线拐点
 // 入参: el 连接符元素指针, shapes ShapeID到最新几何信息的映射表
-func pptxRerouteSingleConnector(el *SlideElement, shapes map[string]pptxConnShapeInfo) {
-	if el == nil || (!el.IsConnector && el.StartConnID == "" && el.EndConnID == "") {
+func pptxRerouteSingleConnector(el *SlideElement, shapes map[uint32]pptxConnShapeInfo) {
+	if el == nil || (!el.IsConnector && el.StartConnID == 0 && el.EndConnID == 0) {
 		return
 	}
 	p0, p1 := pptxConnectorCurrentEndpoints(el)
 	var dir0, dir1 gfxgo.Point
 	hasStart, hasEnd := false, false
-	if el.StartConnID != "" {
+	if el.StartConnID != 0 {
 		if info, ok := shapes[el.StartConnID]; ok {
 			p0, dir0 = pptxConnSitePointAndDir(info, el.StartConnIdx)
 			hasStart = true
 		}
 	}
-	if el.EndConnID != "" {
+	if el.EndConnID != 0 {
 		if info, ok := shapes[el.EndConnID]; ok {
 			p1, dir1 = pptxConnSitePointAndDir(info, el.EndConnIdx)
 			hasEnd = true
@@ -10518,24 +15386,53 @@ func (a *pptxOPCWriterAdapter) addPartRel(part, id, relType, target, targetMode 
 	a.ow.addPartRelWithMode(part, id, relType, target, targetMode)
 }
 
-// pptxAllocMedia 按内容哈希去重写入ppt/media/imageK.ext并返回相对slide的Target路径
+// baseDir 返回当前PPTX写出上下文的主部件目录前缀（未显式设置时默认"ppt/"）
+// 返回: string 目录前缀（非空时以"/"结尾）
+func (ctx *pptxWriteContext) baseDir() string {
+	if ctx != nil && ctx.hasRootDir {
+		return ctx.rootDir
+	}
+	return "ppt/"
+}
+
+// setRootDir 显式设置当前PPTX写出上下文的主部件目录前缀以兼容非ppt/主路径
+// 入参: dir 主部件目录前缀（可为空串表示根路径）
+func (ctx *pptxWriteContext) setRootDir(dir string) {
+	if ctx == nil {
+		return
+	}
+	clean := cleanOPCPartPath(dir)
+	if clean != "" {
+		clean = strings.TrimSuffix(clean, "/") + "/"
+	}
+	ctx.rootDir = clean
+	ctx.hasRootDir = true
+}
+
+// pptxAllocMediaPart 按内容哈希去重写入媒体部件并返回规范化OPC部件路径同时登记源包复用媒体防孤儿误删
 // 入参: data 图像原始字节, format 显式声明格式
-// 返回: string 相对幻灯片部件的媒体目标路径, bool 是否分配并写入成功
-func (ctx *pptxWriteContext) pptxAllocMedia(data []byte, format string) (string, bool) {
+// 返回: string 规范化OPC媒体部件路径, bool 是否分配并写入成功
+func (ctx *pptxWriteContext) pptxAllocMediaPart(data []byte, format string) (string, bool) {
 	if len(data) == 0 || ctx.err != nil {
 		return "", false
 	}
 	if ctx.mediaPool != nil {
 		ext, ct := normalizeImageExtAndCT(data, format)
 		partName, isNew := ctx.mediaPool.add(ext, data)
+		cleanPart := cleanOPCPartPath(partName)
 		if isNew {
 			ctx.sink.setDefaultContentType(ext, ct)
-			if err := ctx.sink.addPart(partName, "", data); err != nil {
+			if err := ctx.sink.addPart(cleanPart, "", data); err != nil {
 				ctx.err = err
 				return "", false
 			}
+		} else if norm := normalizeOPCPartName(cleanPart); norm != "" {
+			if ctx.reusedMediaParts == nil {
+				ctx.reusedMediaParts = make(map[string]bool)
+			}
+			ctx.reusedMediaParts[norm] = true
 		}
-		return "../media/" + path.Base(partName), true
+		return cleanPart, true
 	}
 	sum := sha256.Sum256(data)
 	if existing, ok := ctx.mediaMap[sum]; ok {
@@ -10544,15 +15441,14 @@ func (ctx *pptxWriteContext) pptxAllocMedia(data []byte, format string) (string,
 	ext, ct := normalizeImageExtAndCT(data, format)
 	ctx.mediaSeq++
 	fileName := fmt.Sprintf("image%d.%s", ctx.mediaSeq, ext)
-	partName := "ppt/media/" + fileName
+	partName := ctx.baseDir() + "media/" + fileName
 	ctx.sink.setDefaultContentType(ext, ct)
 	if err := ctx.sink.addPart(partName, "", data); err != nil {
 		ctx.err = err
 		return "", false
 	}
-	target := "../media/" + fileName
-	ctx.mediaMap[sum] = target
-	return target, true
+	ctx.mediaMap[sum] = partName
+	return partName, true
 }
 
 // pptxRegisterLegacyAuthor 按名称去重注册传统批注作者并返回0基数字authorId
@@ -10579,43 +15475,185 @@ func (ctx *pptxWriteContext) pptxRegisterLegacyAuthor(name, initials string) int
 	return id
 }
 
-// pptxRegisterModernAuthor 按名称或ID去重注册Office 365现代批注作者并返回GUID格式authorId
-// 入参: name 作者姓名, initials 作者首字母缩写, preferredID 优先使用的作者GUID
-// 返回: string 现代批注作者GUID
-func (ctx *pptxWriteContext) pptxRegisterModernAuthor(name, initials, preferredID string) string {
+// ensureSVGFonts 懒初始化SVG回退PNG光栅化所需的真实字体目录（含内嵌字体）
+// 返回: *fontCatalog 可用于SVG文本渲染的字体目录指针
+func (ctx *pptxWriteContext) ensureSVGFonts() *fontCatalog {
+	if ctx == nil {
+		return nil
+	}
+	if ctx.svgFontInit {
+		return ctx.svgFontCat
+	}
+	ctx.svgFontInit = true
+	cat := newFontCatalogWithOptions(FontOptions{}, nil)
+	for _, ef := range ctx.embeddedFonts {
+		if len(ef.Data) > 0 {
+			_ = cat.registerEmbedded(ef.Family, ef.Style, ef.Data, "")
+		}
+	}
+	ctx.svgFontCat = cat
+	return cat
+}
+
+// recordPreservedRef 将经由addRawRel直接引用的源包部件纳入受保护集合以防模板流式孤儿清理误删
+// 入参: partPath 源OPC部件路径
+func (ctx *pptxWriteContext) recordPreservedRef(partPath string) {
+	if ctx == nil || partPath == "" {
+		return
+	}
+	norm := normalizeOPCPartName(partPath)
+	if norm == "" {
+		return
+	}
+	if ctx.preservedRefParts == nil {
+		ctx.preservedRefParts = make(map[string]bool)
+	}
+	ctx.preservedRefParts[norm] = true
+}
+
+// pptxAllocLegacyCommentIdx 校验或分配合法无符号非负整数传统批注idx并同步更新所属作者的lastIdx最大值
+// 入参: authorNumID 传统批注作者数字ID, rawID 待校验的原始批注ID
+// 返回: uint32 合法且不与同作者冲突的非负整数idx
+func (ctx *pptxWriteContext) pptxAllocLegacyCommentIdx(authorNumID int, rawID string) uint32 {
+	if ctx.legacyAuthorUsedIdx == nil {
+		ctx.legacyAuthorUsedIdx = make(map[int]map[uint32]bool)
+	}
+	used := ctx.legacyAuthorUsedIdx[authorNumID]
+	if used == nil {
+		used = make(map[uint32]bool)
+		ctx.legacyAuthorUsedIdx[authorNumID] = used
+	}
+	authorIdx := -1
+	for i := range ctx.legacyAuthors {
+		if ctx.legacyAuthors[i].numID == authorNumID {
+			authorIdx = i
+			break
+		}
+	}
+	var curLast uint32
+	if authorIdx >= 0 {
+		curLast = ctx.legacyAuthors[authorIdx].lastIdx
+	}
+	val, ok := pptxParseLegacyCommentIdx(rawID)
+	if !ok || used[val] {
+		cand := curLast + 1
+		if cand == 0 {
+			cand = 1
+		}
+		for used[cand] {
+			cand++
+			if cand == 0 {
+				cand = 1
+			}
+		}
+		val = cand
+	}
+	used[val] = true
+	if authorIdx >= 0 && val > ctx.legacyAuthors[authorIdx].lastIdx {
+		ctx.legacyAuthors[authorIdx].lastIdx = val
+	}
+	return val
+}
+
+// pptxAllocUniqueModernCommentID 在演示文稿级写出上下文内跨页与同页严格去重并生成合法现代批注或回复GUID
+// 入参: rawID 原始批注或回复ID, isReply 是否为回复节点
+// 返回: string 全局唯一且格式合法的花括号GUID
+func (ctx *pptxWriteContext) pptxAllocUniqueModernCommentID(rawID string, isReply bool) string {
+	if ctx.usedModernCommentIDs == nil {
+		ctx.usedModernCommentIDs = make(map[string]bool)
+	}
+	cand := strings.TrimSpace(rawID)
+	if pptxIsValidGUID(cand) {
+		up := strings.ToUpper(cand)
+		if !ctx.usedModernCommentIDs[up] {
+			ctx.usedModernCommentIDs[up] = true
+			return cand
+		}
+	}
+	prefix := uint32(0xC0000000)
+	if isReply {
+		prefix = 0xE0000000
+	}
+	for {
+		ctx.modernCommentGUIDSeq++
+		seq := ctx.modernCommentGUIDSeq
+		gen := fmt.Sprintf("{%08X-%04X-4000-8000-%012X}", prefix|uint32((seq>>48)&0x0FFFFFFF), uint16((seq>>32)&0xFFFF), seq&0xFFFFFFFFFFFF)
+		up := strings.ToUpper(gen)
+		if !ctx.usedModernCommentIDs[up] {
+			ctx.usedModernCommentIDs[up] = true
+			return gen
+		}
+	}
+}
+
+// pptxRegisterModernAuthorWithMeta 按名称或唯一ID去重注册Office 365现代批注作者并保留UserID/ProviderID，严格校验GUID格式防范旧版数字ID与重复作者GUID
+// 入参: name 作者姓名, initials 作者首字母缩写, preferredID 优先使用的作者GUID, userID 用户AAD/邮箱标识, providerID 身份提供方标识
+// 返回: string 唯一合法现代批注作者GUID
+func (ctx *pptxWriteContext) pptxRegisterModernAuthorWithMeta(name, initials, preferredID, userID, providerID string) string {
 	if name == "" {
 		name = "Author"
 	}
 	if id, ok := ctx.modernAuthorIDs[name]; ok {
+		for i := range ctx.modernAuthors {
+			if ctx.modernAuthors[i].id == id {
+				if ctx.modernAuthors[i].userID == "" && userID != "" {
+					ctx.modernAuthors[i].userID = userID
+				}
+				if ctx.modernAuthors[i].providerID == "" && providerID != "" {
+					ctx.modernAuthors[i].providerID = providerID
+				}
+				break
+			}
+		}
 		return id
 	}
-	id := preferredID
-	if id == "" {
-		id = fmt.Sprintf("{A0000000-0000-4000-8000-%012X}", len(ctx.modernAuthors)+1)
+	if ctx.modernAuthorUsedIDs == nil {
+		ctx.modernAuthorUsedIDs = make(map[string]bool, len(ctx.modernAuthors)+4)
+		for _, a := range ctx.modernAuthors {
+			if a.id != "" {
+				ctx.modernAuthorUsedIDs[strings.ToUpper(strings.TrimSpace(a.id))] = true
+			}
+		}
 	}
+	id := strings.TrimSpace(preferredID)
+	if !pptxIsValidGUID(id) || ctx.modernAuthorUsedIDs[strings.ToUpper(id)] {
+		seq := uint64(len(ctx.modernAuthors)) + 1
+		for {
+			cand := fmt.Sprintf("{A0000000-0000-4000-8000-%012X}", seq)
+			if !ctx.modernAuthorUsedIDs[cand] {
+				id = cand
+				break
+			}
+			seq++
+		}
+	}
+	ctx.modernAuthorUsedIDs[strings.ToUpper(id)] = true
 	if initials == "" {
 		initials = pptxAuthorInitials(name)
 	}
 	ctx.modernAuthorIDs[name] = id
 	ctx.modernAuthors = append(ctx.modernAuthors, pptxCommentAuthorEntry{
-		id:       id,
-		name:     name,
-		initials: initials,
+		id:         id,
+		name:       name,
+		initials:   initials,
+		userID:     userID,
+		providerID: providerID,
 	})
 	return id
 }
 
-// pptxAllocChart 生成经典DrawingML图表或ChartEx扩展图表XML、配套内嵌Excel工作簿及附属样式部件写入OPC输出目标
+// pptxAllocChartPart 生成经典DrawingML图表或ChartEx扩展图表XML及附属部件写入OPC输出目标并返回规范化图表部件路径
 // 入参: chart 图表数据模型
-// 返回: string 相对幻灯片的图表目标路径, string 图表关系类型URI, bool 是否为ChartEx扩展图表, bool 是否分配并写入成功
-func (ctx *pptxWriteContext) pptxAllocChart(chart *Chart) (string, string, bool, bool) {
+// 返回: string 规范化图表部件路径, string 图表关系类型URI, bool 是否为ChartEx扩展图表, bool 是否分配并写入成功
+func (ctx *pptxWriteContext) pptxAllocChartPart(chart *Chart) (string, string, bool, bool) {
 	if chart == nil || ctx.err != nil {
 		return "", "", false, false
 	}
+	baseDir := ctx.baseDir()
 	ct, relType, extPrefix, isEx := chartPartMeta(chart)
 	ctx.chartSeq++
 	fileName := fmt.Sprintf("%s%d.xml", extPrefix, ctx.chartSeq)
-	partName := "ppt/charts/" + fileName
+	partName := baseDir + "charts/" + fileName
 	nextRel := 1
 	extRID := ""
 	if !isEx && chartShouldEmbedWorkbook(chart) {
@@ -10628,7 +15666,7 @@ func (ctx *pptxWriteContext) pptxAllocChart(chart *Chart) (string, string, bool,
 		if len(wbBytes) > 0 {
 			ctx.embedSeq++
 			embedFile := fmt.Sprintf("Microsoft_Excel_Worksheet%d.xlsx", ctx.embedSeq)
-			embedPart := "ppt/embeddings/" + embedFile
+			embedPart := baseDir + "embeddings/" + embedFile
 			ctx.sink.setDefaultContentType("xlsx", pptxCTExcelPackage)
 			if err := ctx.sink.addPart(embedPart, pptxCTExcelPackage, wbBytes); err != nil {
 				ctx.err = err
@@ -10636,7 +15674,7 @@ func (ctx *pptxWriteContext) pptxAllocChart(chart *Chart) (string, string, bool,
 			}
 			extRID = "rId" + strconv.Itoa(nextRel)
 			nextRel++
-			ctx.sink.addPartRel(partName, extRID, pptxRelTypePackage, "../embeddings/"+embedFile, "")
+			ctx.sink.addPartRel(partName, extRID, pptxRelTypePackage, pptxResolveRelativeTarget(partName, "/"+embedPart, "", partName), "")
 		}
 	}
 	var data []byte
@@ -10653,7 +15691,7 @@ func (ctx *pptxWriteContext) pptxAllocChart(chart *Chart) (string, string, bool,
 	if len(styleXML) > 0 {
 		ctx.chartStyleSeq++
 		sf := fmt.Sprintf("style%d.xml", ctx.chartStyleSeq)
-		if err := ctx.sink.addPart("ppt/charts/"+sf, pptxCTChartStyle, styleXML); err != nil {
+		if err := ctx.sink.addPart(baseDir+"charts/"+sf, pptxCTChartStyle, styleXML); err != nil {
 			ctx.err = err
 			return "", "", false, false
 		}
@@ -10663,66 +15701,113 @@ func (ctx *pptxWriteContext) pptxAllocChart(chart *Chart) (string, string, bool,
 	if len(colorXML) > 0 {
 		ctx.chartStyleSeq++
 		cf := fmt.Sprintf("colors%d.xml", ctx.chartStyleSeq)
-		if err := ctx.sink.addPart("ppt/charts/"+cf, pptxCTChartColorStyle, colorXML); err != nil {
+		if err := ctx.sink.addPart(baseDir+"charts/"+cf, pptxCTChartColorStyle, colorXML); err != nil {
 			ctx.err = err
 			return "", "", false, false
 		}
 		ctx.sink.addPartRel(partName, "rId"+strconv.Itoa(nextRel), pptxRelTypeChartColorStyle, cf, "")
 	}
-	return "../charts/" + fileName, relType, isEx, true
+	return partName, relType, isEx, true
 }
 
-// pptxAllocRawPart 按内容哈希去重写入OLE对象、3D模型或现代扩展图形依赖的原始二进制/XML部件
+// pptxAllocRawPart 按内容、扩展名、内容类型与目录去重写入OLE对象、3D模型或现代扩展图形依赖的原始二进制/XML部件
 // 入参: origPath 源OPC部件路径, ct 部件内容类型, data 部件字节数据
 // 返回: string 目标包内规范化路径, bool 是否分配并写入成功
 func (ctx *pptxWriteContext) pptxAllocRawPart(origPath, ct string, data []byte) (string, bool) {
+	return ctx.pptxAllocRawPartWithSig(origPath, ct, data, "")
+}
+
+// pptxAllocRawPartWithSig 按内容、扩展名、内容类型、目标目录与子关系指纹去重写入原始二进制/XML部件并防止序号溢出碰撞
+// 入参: origPath 源OPC部件路径, ct 部件内容类型, data 部件字节数据, subRelSig 子关系树内容指纹
+// 返回: string 目标包内规范化路径, bool 是否分配并写入成功
+func (ctx *pptxWriteContext) pptxAllocRawPartWithSig(origPath, ct string, data []byte, subRelSig string) (string, bool) {
 	if len(data) == 0 || ctx.err != nil {
 		return "", false
 	}
-	sum := sha256.Sum256(data)
-	if existing, ok := ctx.rawPartMap[sum]; ok {
-		cleanOrig := cleanOPCPartPath(origPath)
-		if cleanOrig != "" {
-			if ctx.rawPartWritten == nil {
-				ctx.rawPartWritten = make(map[string]string)
-			}
-			ctx.rawPartWritten[cleanOrig] = existing
-		}
-		return existing, true
-	}
 	cleanOrig := cleanOPCPartPath(origPath)
+	normOrig := normalizeOPCPartName(cleanOrig)
 	ext := strings.TrimPrefix(strings.ToLower(path.Ext(cleanOrig)), ".")
 	if ext == "" {
 		ext = "bin"
 	}
-	dir := "ppt/embeddings"
-	if origDir := path.Dir(cleanOrig); strings.HasPrefix(strings.ToLower(origDir), "ppt/") {
-		dir = origDir
+	baseDir := ctx.baseDir()
+	dir := baseDir + "embeddings"
+	if origDir := path.Dir(cleanOrig); origDir != "" && origDir != "." {
+		lowDir := strings.ToLower(origDir)
+		baseLow := strings.ToLower(baseDir)
+		if (baseLow != "" && strings.HasPrefix(lowDir+"/", baseLow)) || strings.HasPrefix(lowDir, "ppt/") {
+			dir = origDir
+		}
 	}
-	ctx.rawPartSeq++
-	partName := fmt.Sprintf("%s/rawPart%d.%s", dir, ctx.rawPartSeq, ext)
 	if ct == "" {
-		ct = "application/octet-stream"
+		if ext == "xml" {
+			ct = ctXML
+		} else {
+			ct = "application/octet-stream"
+		}
 	}
-	ctx.sink.setDefaultContentType(ext, ct)
+	h := sha256.New()
+	h.Write([]byte(strings.ToLower(dir)))
+	h.Write([]byte{0})
+	h.Write([]byte(ext))
+	h.Write([]byte{0})
+	h.Write([]byte(strings.ToLower(ct)))
+	h.Write([]byte{0})
+	h.Write([]byte(subRelSig))
+	h.Write([]byte{0})
+	h.Write(data)
+	var sum [32]byte
+	h.Sum(sum[:0])
+	if existing, ok := ctx.rawPartMap[sum]; ok {
+		if normOrig != "" {
+			if ctx.rawPartWritten == nil {
+				ctx.rawPartWritten = make(map[string]string)
+			}
+			ctx.rawPartWritten[normOrig] = existing
+		}
+		return existing, true
+	}
+	if ctx.writtenRawParts == nil {
+		ctx.writtenRawParts = make(map[string]bool)
+	}
+	trimmedDir := strings.TrimSuffix(dir, "/")
+	var partName string
+	for {
+		if ctx.rawPartSeq == math.MaxUint64 {
+			ctx.rawPartSeq = 1
+		} else {
+			ctx.rawPartSeq++
+		}
+		cand := fmt.Sprintf("%s/rawPart%d.%s", trimmedDir, ctx.rawPartSeq, ext)
+		candNorm := normalizeOPCPartName(cand)
+		if ctx.writtenRawParts[candNorm] {
+			continue
+		}
+		if ctx.hasPreservedPkg && ctx.preservedPkg != nil && ctx.preservedPkg.hasPart(cand) {
+			continue
+		}
+		partName = cand
+		ctx.writtenRawParts[candNorm] = true
+		break
+	}
 	if err := ctx.sink.addPart(partName, ct, data); err != nil {
 		ctx.err = err
 		return "", false
 	}
 	ctx.rawPartMap[sum] = partName
-	if cleanOrig != "" {
+	if normOrig != "" {
 		if ctx.rawPartWritten == nil {
 			ctx.rawPartWritten = make(map[string]string)
 		}
-		ctx.rawPartWritten[cleanOrig] = partName
+		ctx.rawPartWritten[normOrig] = partName
 	}
 	return partName, true
 }
 
-// pptxAllocAVMedia 按内容哈希去重写入ppt/media/mediaK.ext并返回相对slide的Target路径
+// pptxAllocAVMediaPart 按内容哈希去重写入音视频媒体部件并返回规范化OPC部件路径
 // 入参: kind 媒体类别(audio或video), data 媒体原始字节, format 显式声明格式
-// 返回: string 相对幻灯片部件的音视频目标路径, bool 是否分配并写入成功
-func (ctx *pptxWriteContext) pptxAllocAVMedia(kind string, data []byte, format string) (string, bool) {
+// 返回: string 规范化OPC音视频部件路径, bool 是否分配并写入成功
+func (ctx *pptxWriteContext) pptxAllocAVMediaPart(kind string, data []byte, format string) (string, bool) {
 	if len(data) == 0 || ctx.err != nil {
 		return "", false
 	}
@@ -10733,32 +15818,37 @@ func (ctx *pptxWriteContext) pptxAllocAVMedia(kind string, data []byte, format s
 	ext, ct := pptxMediaExtAndCT(kind, format, data)
 	ctx.avSeq++
 	fileName := fmt.Sprintf("media%d.%s", ctx.avSeq, ext)
-	partName := "ppt/media/" + fileName
+	partName := ctx.baseDir() + "media/" + fileName
 	ctx.sink.setDefaultContentType(ext, ct)
 	if err := ctx.sink.addPart(partName, "", data); err != nil {
 		ctx.err = err
 		return "", false
 	}
-	target := "../media/" + fileName
-	ctx.avMap[sum] = target
-	return target, true
+	ctx.avMap[sum] = partName
+	return partName, true
 }
 
-// SetSize 设置演示文稿幻灯片逻辑宽高（单位pt）
+// Clone 返回当前Presentation的完全独立深拷贝，无副作用且不修改原演示文稿
+// 返回: *Presentation 深拷贝后的演示文稿指针
+func (p *Presentation) Clone() *Presentation {
+	return pptxClonePresentationPtr(p)
+}
+
+// SetSize 设置演示文稿幻灯片逻辑宽高（单位pt，过滤NaN与无穷大）
 // 入参: wPt 幻灯片宽度(pt), hPt 幻灯片高度(pt)
 func (p *Presentation) SetSize(wPt, hPt float64) {
 	if p == nil {
 		return
 	}
-	if wPt > 0 {
+	if pptxIsFinite(wPt) && wPt > 0 {
 		p.Width = wPt
 	}
-	if hPt > 0 {
+	if pptxIsFinite(hPt) && hPt > 0 {
 		p.Height = hPt
 	}
 }
 
-// SetProtection 设置演示文稿的只读修改保护配置，提供明文口令且未含哈希时自动派生SHA-512哈希，空配置清除保护
+// SetProtection 设置演示文稿的只读修改保护配置，提供明文口令且未含哈希时自动派生标准保护哈希，空配置清除保护
 // 入参: prot 修改保护配置结构体
 // 返回: error 参数或哈希计算错误
 func (p *Presentation) SetProtection(prot PresentationProtection) error {
@@ -10771,7 +15861,15 @@ func (p *Presentation) SetProtection(prot PresentationProtection) error {
 	}
 	cp := pptxCloneProtectionPtr(&prot)
 	if len(cp.Hash.Hash) == 0 && cp.Hash.LegacyXOR == 0 && len(cp.Password) > 0 {
-		ph, err := hashProtectionPassword(cp.Password, "SHA-512", offCryptoDefaultSpinCount)
+		alg := cp.Hash.Algorithm
+		if alg == "" {
+			alg = "SHA-512"
+		}
+		spin := cp.Hash.SpinCount
+		if spin == 0 {
+			spin = offCryptoDefaultSpinCount
+		}
+		ph, err := hashProtectionPassword(cp.Password, alg, spin)
 		if err != nil {
 			return err
 		}
@@ -10786,10 +15884,24 @@ func (p *Presentation) SetProtection(prot PresentationProtection) error {
 // 入参: pw 待校验口令字节
 // 返回: bool 口令是否匹配
 func (p *Presentation) VerifyProtectionPassword(pw []byte) bool {
-	if p == nil {
-		return false
+	ok, err := p.VerifyProtectionPasswordContext(context.Background(), pw)
+	return err == nil && ok
+}
+
+// VerifyProtectionPasswordContext 携带Context校验给定口令是否匹配当前演示文稿的修改保护配置
+// 入参: ctx 取消Context，nil采用Background, pw 待校验口令字节
+// 返回: bool 口令是否匹配, error 取消或非法哈希参数错误
+func (p *Presentation) VerifyProtectionPasswordContext(ctx context.Context, pw []byte) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return p.Protection.VerifyPassword(pw)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if p == nil {
+		return false, nil
+	}
+	return p.Protection.VerifyPasswordContext(ctx, pw)
 }
 
 // AddMaster 向演示文稿追加一个新幻灯片母版并返回其稳定指针
@@ -10803,12 +15915,13 @@ func (p *Presentation) AddMaster(name string) *SlideMaster {
 		Name:     name,
 		ColorMap: pptxCloneStringMap(pptxDefaultClrMap),
 		Layouts:  []*SlideLayout{{Name: "Blank", Type: "blank"}},
+		owner:    p,
 	}
 	p.Masters = append(p.Masters, m)
 	return m
 }
 
-// DeleteMaster 删除指定索引处的幻灯片母版
+// DeleteMaster 删除指定索引处的幻灯片母版并同步清理幻灯片对被删母版版式的悬空引用
 // 入参: idx 待删除母版0基索引
 // 返回: error 参数非法或索引越界错误
 func (p *Presentation) DeleteMaster(idx int) error {
@@ -10817,6 +15930,31 @@ func (p *Presentation) DeleteMaster(idx int) error {
 	}
 	if idx < 0 || idx >= len(p.Masters) {
 		return fmt.Errorf("%w: master index %d out of [0,%d)", ErrOutOfRange, idx, len(p.Masters))
+	}
+	removed := p.Masters[idx]
+	if removed != nil {
+		deadLayouts := make(map[*SlideLayout]bool, len(removed.Layouts))
+		deadPaths := make(map[string]bool, len(removed.Layouts))
+		for _, ly := range removed.Layouts {
+			if ly != nil {
+				deadLayouts[ly] = true
+				if ly.partPath != "" {
+					deadPaths[normalizeOPCPartName(ly.partPath)] = true
+				}
+			}
+		}
+		for _, sl := range p.Slides {
+			if sl == nil {
+				continue
+			}
+			if sl.layoutRef != nil && deadLayouts[sl.layoutRef] {
+				sl.layoutRef = nil
+				sl.layoutPath = ""
+			} else if sl.layoutPath != "" && deadPaths[normalizeOPCPartName(sl.layoutPath)] {
+				sl.layoutPath = ""
+			}
+		}
+		removed.owner = nil
 	}
 	copy(p.Masters[idx:], p.Masters[idx+1:])
 	p.Masters[len(p.Masters)-1] = nil
@@ -10949,23 +16087,21 @@ func (p *Presentation) DeleteSection(idx int) error {
 	return nil
 }
 
-// AddCustomShow 向演示文稿追加自定义放映方案并返回其指针
+// AddCustomShow 向演示文稿追加自定义放映方案并返回其指针（防uint32回绕重复ID）
 // 入参: name 自定义放映名称, slideIndices 放映包含的0基幻灯片索引列表
 // 返回: *CustomShow 新增自定义放映指针
 func (p *Presentation) AddCustomShow(name string, slideIndices ...int) *CustomShow {
 	if p == nil {
 		return nil
 	}
-	maxID := uint32(0)
-	for _, cs := range p.CustomShows {
-		if cs.ID > maxID {
-			maxID = cs.ID
-		}
+	nextID, ok := pptxAllocCustomShowID(p.CustomShows)
+	if !ok {
+		return nil
 	}
 	idxCopy := make([]int, len(slideIndices))
 	copy(idxCopy, slideIndices)
 	p.CustomShows = append(p.CustomShows, CustomShow{
-		ID:           maxID + 1,
+		ID:           nextID,
 		Name:         name,
 		SlideIndices: idxCopy,
 	})
@@ -10987,7 +16123,7 @@ func (p *Presentation) DeleteCustomShow(idx int) error {
 	return nil
 }
 
-// InsertSlide 在指定位置插入给定幻灯片指针并同步维护分节与自定义放映索引
+// InsertSlide 在指定位置插入给定幻灯片指针并同步维护分节、自定义放映及内部幻灯片跳转偏移
 // 入参: idx 插入目标0基索引, slide 待插入幻灯片指针
 // 返回: error 参数非法或索引越界错误
 func (p *Presentation) InsertSlide(idx int, slide *Slide) error {
@@ -10996,6 +16132,18 @@ func (p *Presentation) InsertSlide(idx int, slide *Slide) error {
 	}
 	if idx < 0 || idx > len(p.Slides) {
 		return fmt.Errorf("%w: slide insert index %d out of [0,%d]", ErrOutOfRange, idx, len(p.Slides))
+	}
+	origPartSet := make(map[string]bool, len(p.Slides))
+	presDir := pptxPartDirPrefix(cleanOPCPartPath(p.srcPresPath))
+	if presDir == "" {
+		presDir = "ppt/"
+	}
+	if p.srcPkg != nil {
+		for _, sl := range p.Slides {
+			if sl != nil && sl.srcPartPath != "" {
+				origPartSet[normalizeOPCPartName(sl.srcPartPath)] = true
+			}
+		}
 	}
 	p.Slides = append(p.Slides, nil)
 	copy(p.Slides[idx+1:], p.Slides[idx:])
@@ -11006,10 +16154,34 @@ func (p *Presentation) InsertSlide(idx int, slide *Slide) error {
 	for i := range p.CustomShows {
 		p.CustomShows[i].SlideIndices = pptxShiftIndicesOnInsert(p.CustomShows[i].SlideIndices, idx)
 	}
+	remap := func(uri string) (string, bool) {
+		norm := normalizeOPCPartName(uri)
+		if p.srcPkg != nil {
+			if origPartSet[norm] {
+				return uri, true
+			}
+			if !strings.Contains(norm, "/") && origPartSet[normalizeOPCPartName(presDir+"slides/"+norm)] {
+				return uri, true
+			}
+		}
+		if n, ok := pptxParseSlideIndexFromURI(uri); ok && n >= idx+1 {
+			dir := path.Dir(cleanOPCPartPath(uri))
+			if dir != "" && dir != "." {
+				return fmt.Sprintf("%s/slide%d.xml", dir, n+1), true
+			}
+			return fmt.Sprintf("slide%d.xml", n+1), true
+		}
+		return uri, true
+	}
+	for _, sl := range p.Slides {
+		if sl != nil {
+			pptxRewriteSlideJumps(sl, remap)
+		}
+	}
 	return nil
 }
 
-// DeleteSlide 删除指定索引处的幻灯片并同步清理分节与自定义放映中的悬空引用
+// DeleteSlide 删除指定索引处的幻灯片并同步清理分节、自定义放映及内部幻灯片跳转与Zoom中的悬空引用
 // 入参: idx 待删除幻灯片0基索引
 // 返回: error 参数非法或索引越界错误
 func (p *Presentation) DeleteSlide(idx int) error {
@@ -11018,6 +16190,13 @@ func (p *Presentation) DeleteSlide(idx int) error {
 	}
 	if idx < 0 || idx >= len(p.Slides) {
 		return fmt.Errorf("%w: slide index %d out of [0,%d)", ErrOutOfRange, idx, len(p.Slides))
+	}
+	deleted := p.Slides[idx]
+	deletedNorm := ""
+	deletedBaseNorm := ""
+	if deleted != nil && deleted.srcPartPath != "" {
+		deletedNorm = normalizeOPCPartName(deleted.srcPartPath)
+		deletedBaseNorm = strings.ToLower(path.Base(deletedNorm))
 	}
 	copy(p.Slides[idx:], p.Slides[idx+1:])
 	p.Slides[len(p.Slides)-1] = nil
@@ -11028,20 +16207,142 @@ func (p *Presentation) DeleteSlide(idx int) error {
 	for i := range p.CustomShows {
 		p.CustomShows[i].SlideIndices = pptxShiftIndicesOnDelete(p.CustomShows[i].SlideIndices, idx)
 	}
+	survivingOrig := make(map[string]bool, len(p.Slides))
+	presDir := pptxPartDirPrefix(cleanOPCPartPath(p.srcPresPath))
+	if presDir == "" {
+		presDir = "ppt/"
+	}
+	if p.srcPkg != nil {
+		for _, sl := range p.Slides {
+			if sl != nil && sl.srcPartPath != "" {
+				survivingOrig[normalizeOPCPartName(sl.srcPartPath)] = true
+			}
+		}
+	}
+	remap := func(uri string) (string, bool) {
+		norm := normalizeOPCPartName(uri)
+		if deletedNorm != "" {
+			if norm == deletedNorm {
+				return "", false
+			}
+			if !strings.Contains(norm, "/") && norm == deletedBaseNorm {
+				return "", false
+			}
+		}
+		if p.srcPkg != nil {
+			if survivingOrig[norm] {
+				return uri, true
+			}
+			if !strings.Contains(norm, "/") && survivingOrig[normalizeOPCPartName(presDir+"slides/"+norm)] {
+				return uri, true
+			}
+		}
+		if n, ok := pptxParseSlideIndexFromURI(uri); ok {
+			if n == idx+1 {
+				return "", false
+			}
+			if n > idx+1 {
+				dir := path.Dir(cleanOPCPartPath(uri))
+				if dir == "." {
+					dir = ""
+				}
+				if dir != "" {
+					return fmt.Sprintf("%s/slide%d.xml", dir, n-1), true
+				}
+				return fmt.Sprintf("slide%d.xml", n-1), true
+			}
+		}
+		return uri, true
+	}
+	for _, sl := range p.Slides {
+		if sl != nil {
+			pptxRewriteSlideJumps(sl, remap)
+		}
+	}
 	return nil
 }
 
-// CloneSlide 深拷贝指定索引处的幻灯片并插入到其后方同时同步分节与自定义放映索引
+// DuplicateSlide 深拷贝指定索引处的幻灯片并原地插入到其后方，同时严格重分配唯一现代批注GUID并同步更新分节、自定义放映及内部跳页偏移
 // 入参: idx 源幻灯片0基索引
-// 返回: *Slide 克隆后的幻灯片指针, error 参数非法或索引越界错误
-func (p *Presentation) CloneSlide(idx int) (*Slide, error) {
+// 返回: *Slide 复制并插入后的幻灯片指针, error 参数非法或索引越界错误
+func (p *Presentation) DuplicateSlide(idx int) (*Slide, error) {
 	if p == nil {
 		return nil, ErrNilArgument
 	}
 	if idx < 0 || idx >= len(p.Slides) || p.Slides[idx] == nil {
 		return nil, fmt.Errorf("%w: slide index %d out of [0,%d)", ErrOutOfRange, idx, len(p.Slides))
 	}
+	origPartSet := make(map[string]bool, len(p.Slides))
+	usedCommentIDs := make(map[string]bool)
+	presDir := pptxPartDirPrefix(cleanOPCPartPath(p.srcPresPath))
+	if presDir == "" {
+		presDir = "ppt/"
+	}
+	var collectCommentIDs func(list []SlideComment)
+	collectCommentIDs = func(list []SlideComment) {
+		for _, cm := range list {
+			if id := strings.TrimSpace(cm.ID); id != "" {
+				usedCommentIDs[strings.ToUpper(id)] = true
+			}
+			if len(cm.Replies) > 0 {
+				collectCommentIDs(cm.Replies)
+			}
+		}
+	}
+	for _, sl := range p.Slides {
+		if sl == nil {
+			continue
+		}
+		if p.srcPkg != nil && sl.srcPartPath != "" {
+			origPartSet[normalizeOPCPartName(sl.srcPartPath)] = true
+		}
+		collectCommentIDs(sl.Comments)
+	}
+	allocUniqueGUID := func() string {
+		for {
+			cand := generateOPCItemUUID()
+			up := strings.ToUpper(cand)
+			if !usedCommentIDs[up] {
+				usedCommentIDs[up] = true
+				return cand
+			}
+		}
+	}
 	cloned := pptxCloneSlidePtr(p.Slides[idx])
+	pptxClearSlideSrcBindings(cloned)
+	if len(cloned.Comments) > 0 {
+		idMap := make(map[string]string, len(cloned.Comments))
+		for i := range cloned.Comments {
+			c := &cloned.Comments[i]
+			c.CreationID = ""
+			c.rawAnchorXML = nil
+			c.origAnchorSnap = ""
+			isModern := c.Threaded || len(c.Replies) > 0 || c.Status != "" || c.ParentID != "" || c.AnchorShapeID > 0 || c.HasTextAnchor || c.HasTableAnchor || c.UserID != "" || c.ProviderID != "" || len(c.Paragraphs) > 0 || len(c.Mentions) > 0 || pptxIsValidGUID(c.ID)
+			if isModern {
+				oldID := strings.TrimSpace(c.ID)
+				newID := allocUniqueGUID()
+				c.ID = newID
+				if oldID != "" {
+					idMap[strings.ToUpper(oldID)] = newID
+				}
+			}
+		}
+		for i := range cloned.Comments {
+			c := &cloned.Comments[i]
+			if pid := strings.TrimSpace(c.ParentID); pid != "" {
+				if mapped, ok := idMap[strings.ToUpper(pid)]; ok {
+					c.ParentID = mapped
+				}
+			}
+			for ri := range c.Replies {
+				c.Replies[ri].ID = allocUniqueGUID()
+				c.Replies[ri].ParentID = c.ID
+				c.Replies[ri].CreationID = ""
+				c.Replies[ri].rawAnchorXML = nil
+				c.Replies[ri].origAnchorSnap = ""
+			}
+		}
+	}
 	dstIdx := idx + 1
 	p.Slides = append(p.Slides, nil)
 	copy(p.Slides[dstIdx+1:], p.Slides[dstIdx:])
@@ -11052,10 +16353,34 @@ func (p *Presentation) CloneSlide(idx int) (*Slide, error) {
 	for i := range p.CustomShows {
 		p.CustomShows[i].SlideIndices = pptxShiftIndicesOnInsert(p.CustomShows[i].SlideIndices, dstIdx)
 	}
+	remap := func(uri string) (string, bool) {
+		norm := normalizeOPCPartName(uri)
+		if p.srcPkg != nil {
+			if origPartSet[norm] {
+				return uri, true
+			}
+			if !strings.Contains(norm, "/") && origPartSet[normalizeOPCPartName(presDir+"slides/"+norm)] {
+				return uri, true
+			}
+		}
+		if n, ok := pptxParseSlideIndexFromURI(uri); ok && n >= dstIdx+1 {
+			dir := path.Dir(cleanOPCPartPath(uri))
+			if dir != "" && dir != "." {
+				return fmt.Sprintf("%s/slide%d.xml", dir, n+1), true
+			}
+			return fmt.Sprintf("slide%d.xml", n+1), true
+		}
+		return uri, true
+	}
+	for _, sl := range p.Slides {
+		if sl != nil {
+			pptxRewriteSlideJumps(sl, remap)
+		}
+	}
 	return cloned, nil
 }
 
-// MoveSlide 将指定索引处的幻灯片移动至目标索引位置并同步更新分节与自定义放映索引
+// MoveSlide 将指定索引处的幻灯片移动至目标索引位置并同步更新分节、自定义放映及内部幻灯片跳转引用
 // 入参: from 源幻灯片0基索引, to 目标0基索引
 // 返回: error 参数非法或索引越界错误
 func (p *Presentation) MoveSlide(from, to int) error {
@@ -11067,6 +16392,18 @@ func (p *Presentation) MoveSlide(from, to int) error {
 	}
 	if from == to {
 		return nil
+	}
+	origPartSet := make(map[string]bool, len(p.Slides))
+	presDir := pptxPartDirPrefix(cleanOPCPartPath(p.srcPresPath))
+	if presDir == "" {
+		presDir = "ppt/"
+	}
+	if p.srcPkg != nil {
+		for _, s := range p.Slides {
+			if s != nil && s.srcPartPath != "" {
+				origPartSet[normalizeOPCPartName(s.srcPartPath)] = true
+			}
+		}
 	}
 	sl := p.Slides[from]
 	if from < to {
@@ -11081,10 +16418,45 @@ func (p *Presentation) MoveSlide(from, to int) error {
 	for i := range p.CustomShows {
 		p.CustomShows[i].SlideIndices = pptxShiftIndicesOnMove(p.CustomShows[i].SlideIndices, from, to)
 	}
+	remap := func(uri string) (string, bool) {
+		norm := normalizeOPCPartName(uri)
+		if p.srcPkg != nil {
+			if origPartSet[norm] {
+				return uri, true
+			}
+			if !strings.Contains(norm, "/") && origPartSet[normalizeOPCPartName(presDir+"slides/"+norm)] {
+				return uri, true
+			}
+		}
+		if n, ok := pptxParseSlideIndexFromURI(uri); ok {
+			oldIdx := n - 1
+			newIdx := oldIdx
+			if oldIdx == from {
+				newIdx = to
+			} else if from < to && oldIdx > from && oldIdx <= to {
+				newIdx = oldIdx - 1
+			} else if from > to && oldIdx >= to && oldIdx < from {
+				newIdx = oldIdx + 1
+			}
+			if newIdx != oldIdx {
+				dir := path.Dir(cleanOPCPartPath(uri))
+				if dir != "" && dir != "." {
+					return fmt.Sprintf("%s/slide%d.xml", dir, newIdx+1), true
+				}
+				return fmt.Sprintf("slide%d.xml", newIdx+1), true
+			}
+		}
+		return uri, true
+	}
+	for _, s := range p.Slides {
+		if s != nil {
+			pptxRewriteSlideJumps(s, remap)
+		}
+	}
 	return nil
 }
 
-// ReorderSlides 按指定0基排列切片重新排序全部幻灯片并同步重映射分节与自定义放映索引
+// ReorderSlides 按指定0基排列切片重新排序全部幻灯片并同步重映射分节、自定义放映与内部跳转索引
 // 入参: order 新的0基源索引排列切片
 // 返回: error 参数非法或排列无效错误
 func (p *Presentation) ReorderSlides(order []int) error {
@@ -11094,6 +16466,18 @@ func (p *Presentation) ReorderSlides(order []int) error {
 	n := len(p.Slides)
 	if len(order) != n {
 		return fmt.Errorf("%w: reorder length %d does not match slide count %d", ErrOutOfRange, len(order), n)
+	}
+	origPartSet := make(map[string]bool, n)
+	presDir := pptxPartDirPrefix(cleanOPCPartPath(p.srcPresPath))
+	if presDir == "" {
+		presDir = "ppt/"
+	}
+	if p.srcPkg != nil {
+		for _, s := range p.Slides {
+			if s != nil && s.srcPartPath != "" {
+				origPartSet[normalizeOPCPartName(s.srcPartPath)] = true
+			}
+		}
 	}
 	seen := make([]bool, n)
 	next := make([]*Slide, n)
@@ -11112,6 +16496,33 @@ func (p *Presentation) ReorderSlides(order []int) error {
 	}
 	for i := range p.CustomShows {
 		p.CustomShows[i].SlideIndices = pptxRemapIndicesOnReorder(p.CustomShows[i].SlideIndices, oldToNew)
+	}
+	remap := func(uri string) (string, bool) {
+		norm := normalizeOPCPartName(uri)
+		if p.srcPkg != nil {
+			if origPartSet[norm] {
+				return uri, true
+			}
+			if !strings.Contains(norm, "/") && origPartSet[normalizeOPCPartName(presDir+"slides/"+norm)] {
+				return uri, true
+			}
+		}
+		if num, ok := pptxParseSlideIndexFromURI(uri); ok && num >= 1 && num <= n {
+			newIdx := oldToNew[num-1]
+			if newIdx != num-1 {
+				dir := path.Dir(cleanOPCPartPath(uri))
+				if dir != "" && dir != "." {
+					return fmt.Sprintf("%s/slide%d.xml", dir, newIdx+1), true
+				}
+				return fmt.Sprintf("slide%d.xml", newIdx+1), true
+			}
+		}
+		return uri, true
+	}
+	for _, s := range p.Slides {
+		if s != nil {
+			pptxRewriteSlideJumps(s, remap)
+		}
 	}
 	return nil
 }
@@ -11184,7 +16595,7 @@ func (p *Presentation) ImportSlide(src *Presentation, slideIdx int) (*Slide, err
 	return clonedSlide, nil
 }
 
-// MergePresentation 将源演示文稿的全部幻灯片、母版版式、资源、分节与自定义放映深度合并至当前演示文稿末尾
+// MergePresentation 将源演示文稿的全部幻灯片、母版版式、资源、分节、自定义放映深度合并至当前演示文稿末尾并重映射源内部跳页
 // 入参: src 源演示文稿指针
 // 返回: error 参数非法或导入错误
 func (p *Presentation) MergePresentation(src *Presentation) error {
@@ -11192,15 +16603,47 @@ func (p *Presentation) MergePresentation(src *Presentation) error {
 		return ErrNilArgument
 	}
 	baseOffset := len(p.Slides)
+	srcPartToOldIdx := make(map[string]int, len(src.Slides))
+	for i, sl := range src.Slides {
+		if sl != nil && sl.srcPartPath != "" {
+			srcPartToOldIdx[normalizeOPCPartName(sl.srcPartPath)] = i
+		}
+	}
 	indexMap := make(map[int]int, len(src.Slides))
+	imported := make([]*Slide, 0, len(src.Slides))
 	for i := range src.Slides {
 		if src.Slides[i] == nil {
 			continue
 		}
-		if _, err := p.ImportSlide(src, i); err != nil {
+		sl, err := p.ImportSlide(src, i)
+		if err != nil {
 			return err
 		}
 		indexMap[i] = len(p.Slides) - 1
+		imported = append(imported, sl)
+	}
+	remapMerged := func(uri string) (string, bool) {
+		oldIdx := -1
+		if idx, ok := srcPartToOldIdx[normalizeOPCPartName(uri)]; ok {
+			oldIdx = idx
+		} else if n, ok := pptxParseSlideIndexFromURI(uri); ok && n >= 1 && n <= len(src.Slides) {
+			oldIdx = n - 1
+		}
+		if oldIdx < 0 {
+			return uri, true
+		}
+		newIdx, ok := indexMap[oldIdx]
+		if !ok {
+			return "", false
+		}
+		dir := path.Dir(cleanOPCPartPath(uri))
+		if dir != "" && dir != "." {
+			return fmt.Sprintf("%s/slide%d.xml", dir, newIdx+1), true
+		}
+		return fmt.Sprintf("slide%d.xml", newIdx+1), true
+	}
+	for _, sl := range imported {
+		pptxRewriteSlideJumps(sl, remapMerged)
 	}
 	for _, sec := range src.Sections {
 		var mapped []int
@@ -11427,7 +16870,7 @@ func (m *SlideMaster) AddLayout(name, layoutType string) *SlideLayout {
 	return ly
 }
 
-// DeleteLayout 删除当前幻灯片母版中指定索引处的版式
+// DeleteLayout 删除当前幻灯片母版中指定索引处的版式并同步清理幻灯片悬空layoutRef引用
 // 入参: idx 待删除版式0基索引
 // 返回: error 参数非法或索引越界错误
 func (m *SlideMaster) DeleteLayout(idx int) error {
@@ -11436,6 +16879,21 @@ func (m *SlideMaster) DeleteLayout(idx int) error {
 	}
 	if idx < 0 || idx >= len(m.Layouts) {
 		return fmt.Errorf("%w: layout index %d out of [0,%d)", ErrOutOfRange, idx, len(m.Layouts))
+	}
+	removed := m.Layouts[idx]
+	if removed != nil && m.owner != nil {
+		deadPath := normalizeOPCPartName(removed.partPath)
+		for _, sl := range m.owner.Slides {
+			if sl == nil {
+				continue
+			}
+			if sl.layoutRef == removed {
+				sl.layoutRef = nil
+				sl.layoutPath = ""
+			} else if deadPath != "" && normalizeOPCPartName(sl.layoutPath) == deadPath {
+				sl.layoutPath = ""
+			}
+		}
 	}
 	copy(m.Layouts[idx:], m.Layouts[idx+1:])
 	m.Layouts[len(m.Layouts)-1] = nil
@@ -11463,7 +16921,18 @@ func (m *SlideMaster) FindLayout(nameOrType string) *SlideLayout {
 	return nil
 }
 
-// ReplaceText 对单张幻灯片中的文本框、形状、表格、组合子元素及演讲者备注（含富文本备注）执行跨Run文本替换
+// Clone 返回当前Slide的完全独立深拷贝，无副作用且不修改原幻灯片
+// 返回: *Slide 深拷贝后的幻灯片指针
+func (s *Slide) Clone() *Slide {
+	if s == nil {
+		return nil
+	}
+	cp := pptxCloneSlidePtr(s)
+	pptxClearSlideSrcBindings(cp)
+	return cp
+}
+
+// ReplaceText 对单张幻灯片中的文本框、形状、表格、组合子元素、演讲者备注（含备注元素）与批注执行跨Run文本替换
 // 入参: replacements 待替换文本键值映射表
 // 返回: int 累计替换次数
 func (s *Slide) ReplaceText(replacements map[string]string) int {
@@ -11480,19 +16949,55 @@ func (s *Slide) ReplaceText(replacements map[string]string) int {
 			total += pptxReplaceElementText(el, keys, replacements)
 		}
 	}
+	var bodyNoteEl *SlideElement
+	for _, nel := range s.NotesElements {
+		if nel == nil {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(nel.Placeholder), "body") {
+			if bodyNoteEl == nil {
+				bodyNoteEl = nel
+			}
+			continue
+		}
+		total += pptxReplaceElementText(nel, keys, replacements)
+	}
 	if len(s.NotesParagraphs) > 0 {
 		n := pptxReplaceParagraphsText(s.NotesParagraphs, keys, replacements)
 		if n > 0 {
 			s.Notes = pptxParagraphsPlainText(s.NotesParagraphs)
 			s.notesSnap = s.Notes
+			pptxSyncNotesBodyElements(s, s.NotesParagraphs, false)
 			total += n
 		}
 	} else if s.Notes != "" {
 		rep, n := pptxReplacePlainText(s.Notes, keys, replacements)
 		if n > 0 {
 			s.Notes = rep
+			lines := strings.Split(rep, "\n")
+			syncParas := make([]SlideParagraph, len(lines))
+			for i, line := range lines {
+				if line != "" {
+					syncParas[i] = SlideParagraph{Runs: []SlideRun{{Text: line}}}
+				}
+			}
+			pptxSyncNotesBodyElements(s, syncParas, false)
 			total += n
 		}
+	} else if bodyNoteEl != nil {
+		n := pptxReplaceElementText(bodyNoteEl, keys, replacements)
+		if n > 0 {
+			s.NotesParagraphs = pptxCloneParagraphs(bodyNoteEl.Paragraphs)
+			s.Notes = pptxParagraphsPlainText(s.NotesParagraphs)
+			s.notesSnap = s.Notes
+			if s.hasNotesCustomSnap {
+				s.notesElemsSnap, s.notesBgSnap = pptxNotesCustomSnapshot(s.NotesElements, s.NotesBackground)
+			}
+			total += n
+		}
+	}
+	if len(s.Comments) > 0 {
+		total += pptxReplaceCommentsText(s.Comments, keys, replacements)
 	}
 	return total
 }
@@ -11509,7 +17014,7 @@ func (s *Slide) FindText(query string) []SlideTextMatch {
 	return matches
 }
 
-// ReplaceTextRegexp 跨Run使用正则表达式替换单张幻灯片中的匹配文本（含文本框、形状、表格、组合元素与备注）并返回替换总次数
+// ReplaceTextRegexp 跨Run使用正则表达式替换单张幻灯片中的匹配文本（含文本框、形状、表格、组合元素、备注与批注）并返回替换总次数
 // 入参: re 编译后的正则表达式, repl 支持捕获组展开的替换模板
 // 返回: int 累计替换次数
 func (s *Slide) ReplaceTextRegexp(re *regexp.Regexp, repl string) int {
@@ -11522,24 +17027,60 @@ func (s *Slide) ReplaceTextRegexp(re *regexp.Regexp, repl string) int {
 			total += pptxReplaceElementRegexp(el, re, repl)
 		}
 	}
+	var bodyNoteEl *SlideElement
+	for _, nel := range s.NotesElements {
+		if nel == nil {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(nel.Placeholder), "body") {
+			if bodyNoteEl == nil {
+				bodyNoteEl = nel
+			}
+			continue
+		}
+		total += pptxReplaceElementRegexp(nel, re, repl)
+	}
 	if len(s.NotesParagraphs) > 0 {
 		n := pptxReplaceParagraphsRegexp(s.NotesParagraphs, re, repl)
 		if n > 0 {
 			s.Notes = pptxParagraphsPlainText(s.NotesParagraphs)
 			s.notesSnap = s.Notes
+			pptxSyncNotesBodyElements(s, s.NotesParagraphs, false)
 			total += n
 		}
 	} else if s.Notes != "" {
 		rep, n := pptxReplacePlainTextRegexp(s.Notes, re, repl)
 		if n > 0 {
 			s.Notes = rep
+			lines := strings.Split(rep, "\n")
+			syncParas := make([]SlideParagraph, len(lines))
+			for i, line := range lines {
+				if line != "" {
+					syncParas[i] = SlideParagraph{Runs: []SlideRun{{Text: line}}}
+				}
+			}
+			pptxSyncNotesBodyElements(s, syncParas, false)
 			total += n
 		}
+	} else if bodyNoteEl != nil {
+		n := pptxReplaceElementRegexp(bodyNoteEl, re, repl)
+		if n > 0 {
+			s.NotesParagraphs = pptxCloneParagraphs(bodyNoteEl.Paragraphs)
+			s.Notes = pptxParagraphsPlainText(s.NotesParagraphs)
+			s.notesSnap = s.Notes
+			if s.hasNotesCustomSnap {
+				s.notesElemsSnap, s.notesBgSnap = pptxNotesCustomSnapshot(s.NotesElements, s.NotesBackground)
+			}
+			total += n
+		}
+	}
+	if len(s.Comments) > 0 {
+		total += pptxReplaceCommentsRegexp(s.Comments, re, repl)
 	}
 	return total
 }
 
-// SetNotes 设置单张幻灯片演讲者备注纯文本并同步联动NotesParagraphs
+// SetNotes 设置单张幻灯片演讲者备注纯文本并同步联动NotesParagraphs与NotesElements（清空时清除过期备注防止复活）
 // 入参: text 演讲者备注纯文本
 // 返回: error 参数非法错误
 func (s *Slide) SetNotes(text string) error {
@@ -11550,6 +17091,7 @@ func (s *Slide) SetNotes(text string) error {
 	if text == "" {
 		s.NotesParagraphs = nil
 		s.notesSnap = ""
+		pptxSyncNotesBodyElements(s, nil, true)
 		return nil
 	}
 	lines := strings.Split(text, "\n")
@@ -11562,10 +17104,11 @@ func (s *Slide) SetNotes(text string) error {
 	}
 	s.NotesParagraphs = paras
 	s.notesSnap = text
+	pptxSyncNotesBodyElements(s, paras, false)
 	return nil
 }
 
-// SetNotesParagraphs 设置单张幻灯片演讲者备注富文本段落并同步更新纯文本Notes
+// SetNotesParagraphs 设置单张幻灯片演讲者备注富文本段落并同步更新纯文本Notes与NotesElements（清空时清除过期备注防止复活）
 // 入参: paras 演讲者备注富文本段落列表
 // 返回: error 参数非法错误
 func (s *Slide) SetNotesParagraphs(paras []SlideParagraph) error {
@@ -11575,6 +17118,8 @@ func (s *Slide) SetNotesParagraphs(paras []SlideParagraph) error {
 	s.NotesParagraphs = pptxCloneParagraphs(paras)
 	s.Notes = pptxParagraphsPlainText(s.NotesParagraphs)
 	s.notesSnap = s.Notes
+	clearEmpty := len(s.NotesParagraphs) == 0 && s.Notes == ""
+	pptxSyncNotesBodyElements(s, s.NotesParagraphs, clearEmpty)
 	return nil
 }
 
@@ -11614,7 +17159,7 @@ func (s *Slide) AddComment(author, text string, pos gfxgo.Point) *SlideComment {
 	return &s.Comments[len(s.Comments)-1]
 }
 
-// AddThreadedComment 向幻灯片追加一条Office 365现代线程批注并返回批注指针
+// AddThreadedComment 向幻灯片追加一条Office 365现代线程批注并生成跨页同页全局唯一GUID返回批注指针
 // 入参: author 批注作者姓名, text 批注正文内容, pos 批注锚点坐标(pt)
 // 返回: *SlideComment 新增线程批注指针
 func (s *Slide) AddThreadedComment(author, text string, pos gfxgo.Point) *SlideComment {
@@ -11632,15 +17177,13 @@ func (s *Slide) AddThreadedComment(author, text string, pos gfxgo.Point) *SlideC
 			}
 		}
 	}
-	seq := len(s.Comments) + 1
 	id := ""
 	for {
-		cand := fmt.Sprintf("{C0000000-0000-4000-8000-%012X}", seq)
-		if !used[cand] {
+		cand := generateOPCItemUUID()
+		if !used[strings.ToUpper(cand)] {
 			id = cand
 			break
 		}
-		seq++
 	}
 	s.Comments = append(s.Comments, SlideComment{
 		ID:       id,
@@ -11730,17 +17273,21 @@ func (s *Slide) DeleteAnimation(idx int) error {
 	return nil
 }
 
-// nextShapeID 扫描当前幻灯片及组合子树中的最大ShapeID并返回下一个唯一非零编号（最小为2）
+// nextShapeID 扫描当前幻灯片及组合子树中的ShapeID并返回下一个唯一非零编号（安全处理MaxUint32边界防回绕冲突）
 // 返回: uint32 新分配的唯一非零ShapeID
 func (s *Slide) nextShapeID() uint32 {
 	maxID := uint32(1)
+	used := map[uint32]bool{1: true}
 	var scan func(el *SlideElement)
 	scan = func(el *SlideElement) {
 		if el == nil {
 			return
 		}
-		if el.ShapeID > maxID {
-			maxID = el.ShapeID
+		if el.ShapeID >= 2 {
+			used[el.ShapeID] = true
+			if el.ShapeID > maxID {
+				maxID = el.ShapeID
+			}
 		}
 		for i := range el.Children {
 			scan(&el.Children[i])
@@ -11751,7 +17298,18 @@ func (s *Slide) nextShapeID() uint32 {
 			scan(el)
 		}
 	}
-	return maxID + 1
+	if maxID < math.MaxUint32 {
+		return maxID + 1
+	}
+	for cand := uint32(2); ; cand++ {
+		if !used[cand] {
+			return cand
+		}
+		if cand == math.MaxUint32 {
+			break
+		}
+	}
+	return 2
 }
 
 // AddTextBox 向幻灯片追加自动折行文本框并返回元素稳定指针
@@ -11783,7 +17341,6 @@ func (s *Slide) AddTextBox(bounds gfxgo.Rect, text string) *SlideElement {
 		Paragraphs:  paras,
 		TextPadding: [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
 		TextVAlign:  "top",
-		TextWrap:    true,
 	}
 	s.Elements = append(s.Elements, el)
 	return el
@@ -11809,7 +17366,6 @@ func (s *Slide) AddShape(preset string, bounds gfxgo.Rect, fill *ScenePaint, str
 		PresetGeom:  preset,
 		TextPadding: [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
 		TextVAlign:  "middle",
-		TextWrap:    true,
 	}
 	s.Elements = append(s.Elements, el)
 	return el
@@ -11833,7 +17389,6 @@ func (s *Slide) AddCustomShape(customPath gfxgo.Path, bounds gfxgo.Rect, fill *S
 		CustomPath:  &cp,
 		TextPadding: [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
 		TextVAlign:  "middle",
-		TextWrap:    true,
 	}
 	s.Elements = append(s.Elements, el)
 	return el
@@ -12020,11 +17575,11 @@ func (s *Slide) AddConnector(preset string, bounds gfxgo.Rect, stroke *SceneStro
 		PresetGeom:  preset,
 	}
 	if startShapeID > 0 {
-		el.StartConnID = strconv.FormatUint(uint64(startShapeID), 10)
+		el.StartConnID = startShapeID
 		el.StartConnIdx = startSiteIdx
 	}
 	if endShapeID > 0 {
-		el.EndConnID = strconv.FormatUint(uint64(endShapeID), 10)
+		el.EndConnID = endShapeID
 		el.EndConnIdx = endSiteIdx
 	}
 	s.Elements = append(s.Elements, el)
@@ -12036,14 +17591,14 @@ func (s *Slide) RerouteConnectors() {
 	if s == nil || len(s.Elements) == 0 {
 		return
 	}
-	shapes := make(map[string]pptxConnShapeInfo, len(s.Elements))
+	shapes := make(map[uint32]pptxConnShapeInfo, len(s.Elements))
 	pptxCollectConnShapes(s.Elements, shapes)
 	var reroute func(el *SlideElement, scaleX, scaleY, offX, offY float64)
 	reroute = func(el *SlideElement, scaleX, scaleY, offX, offY float64) {
 		if el == nil {
 			return
 		}
-		if el.IsConnector || el.StartConnID != "" || el.EndConnID != "" {
+		if el.IsConnector || el.StartConnID != 0 || el.EndConnID != 0 {
 			inGroup := scaleX != 1 || scaleY != 1 || offX != 0 || offY != 0
 			if inGroup {
 				el.Bounds = gfxgo.RectXYWH(
@@ -12124,6 +17679,7 @@ func (s *Slide) AddMedia(bounds gfxgo.Rect, media SlideMedia) *SlideElement {
 		Kind:             kind,
 		Data:             bytes.Clone(media.Data),
 		Format:           media.Format,
+		ExternalURI:      media.ExternalURI,
 		PosterData:       bytes.Clone(media.PosterData),
 		PosterFormat:     media.PosterFormat,
 		AutoPlay:         media.AutoPlay,
@@ -12153,7 +17709,7 @@ func (s *Slide) AddMedia(bounds gfxgo.Rect, media SlideMedia) *SlideElement {
 	return el
 }
 
-// ReplyComment 向指定ID的幻灯片批注追加一条回复并自动启用线程批注模式
+// ReplyComment 向指定ID的幻灯片批注追加一条回复并自动启用线程批注模式（跨同页与跨页全局唯一GUID）
 // 入参: commentID 目标父批注ID, author 回复作者姓名, text 回复正文内容
 // 返回: *SlideComment 新增回复指针, error 参数非法或未找到目标批注错误
 func (s *Slide) ReplyComment(commentID, author, text string) (*SlideComment, error) {
@@ -12163,9 +17719,23 @@ func (s *Slide) ReplyComment(commentID, author, text string) (*SlideComment, err
 	if strings.TrimSpace(commentID) == "" {
 		return nil, fmt.Errorf("%w: empty comment id", ErrInvalidArgument)
 	}
+	used := make(map[string]bool, len(s.Comments)*2)
+	for _, c := range s.Comments {
+		if c.ID != "" {
+			used[strings.ToUpper(strings.TrimSpace(c.ID))] = true
+		}
+		for _, rp := range c.Replies {
+			if rp.ID != "" {
+				used[strings.ToUpper(strings.TrimSpace(rp.ID))] = true
+			}
+		}
+	}
 	for i := range s.Comments {
 		if s.Comments[i].ID == commentID {
 			rep := s.Comments[i].AddReply(author, text)
+			for used[strings.ToUpper(rep.ID)] {
+				rep.ID = generateOPCItemUUID()
+			}
 			return rep, nil
 		}
 	}
@@ -12209,10 +17779,26 @@ func (s *Slide) AddOLE(bounds gfxgo.Rect, progID string, objData []byte, objExt 
 		ext = "bin"
 	}
 	objCT := "application/vnd.openxmlformats-officedocument.oleObject"
-	if ext == "xlsx" {
+	objRelType := pptxRelTypeOLEObject
+	switch ext {
+	case "xlsx":
 		objCT = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-	} else if ext == "docx" {
+		objRelType = pptxRelTypePackage
+	case "xlsm":
+		objCT = "application/vnd.ms-excel.sheet.macroEnabled.12"
+		objRelType = pptxRelTypePackage
+	case "docx":
 		objCT = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+		objRelType = pptxRelTypePackage
+	case "docm":
+		objCT = "application/vnd.ms-word.document.macroEnabled.12"
+		objRelType = pptxRelTypePackage
+	case "pptx":
+		objCT = ctPPTMain
+		objRelType = pptxRelTypePackage
+	case "pptm":
+		objCT = "application/vnd.ms-powerpoint.presentation.macroEnabled.12"
+		objRelType = pptxRelTypePackage
 	}
 	imgBytes := bytes.Clone(previewImg)
 	imgFmt := previewFmt
@@ -12228,6 +17814,12 @@ func (s *Slide) AddOLE(bounds gfxgo.Rect, progID string, objData []byte, objExt 
 		imgCT = "image/png"
 	}
 	shapeID := s.nextShapeID()
+	picID := uint32(2)
+	if shapeID < math.MaxUint32 {
+		picID = shapeID + 1
+	} else if shapeID == 2 {
+		picID = 3
+	}
 	name := fmt.Sprintf("Object %d", len(s.Elements)+1)
 	objPart := fmt.Sprintf("ppt/embeddings/oleObject%d.%s", shapeID, ext)
 	imgPart := fmt.Sprintf("ppt/media/olePreview%d.%s", shapeID, imgExt)
@@ -12239,16 +17831,28 @@ func (s *Slide) AddOLE(bounds gfxgo.Rect, progID string, objData []byte, objExt 
 	gf = append(gf, `"/><p:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr>`...)
 	gf = pptxAppendXfrmXML(gf, "p:xfrm", bounds, 0, false, false, false, gfxgo.Rect{})
 	gf = append(gf, `<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/presentationml/2006/ole"><p:oleObj spid="_x0000_s`...)
-	gf = strconv.AppendUint(gf, uint64(1024+shapeID), 10)
+	gf = strconv.AppendUint(gf, uint64(1024)+uint64(shapeID), 10)
 	gf = append(gf, `" name="`...)
 	gf = appendXMLEscaped(gf, name)
 	gf = append(gf, `" r:id="rIdOleObj" imgW="`...)
-	gf = strconv.AppendInt(gf, ptToEMU(math.Max(bounds.Width(), 1)), 10)
+	imgW := bounds.Width()
+	if !pptxIsFinite(imgW) || imgW < 1 {
+		imgW = 1
+	}
+	imgH := bounds.Height()
+	if !pptxIsFinite(imgH) || imgH < 1 {
+		imgH = 1
+	}
+	gf = strconv.AppendInt(gf, pptxSafeNonNegPtToEMU(imgW), 10)
 	gf = append(gf, `" imgH="`...)
-	gf = strconv.AppendInt(gf, ptToEMU(math.Max(bounds.Height(), 1)), 10)
+	gf = strconv.AppendInt(gf, pptxSafeNonNegPtToEMU(imgH), 10)
 	gf = append(gf, `" progId="`...)
 	gf = appendXMLEscaped(gf, progID)
-	gf = append(gf, `"><p:embed/><p:pic><p:nvPicPr><p:cNvPr id="0" name=""/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rIdOleImg"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>`...)
+	gf = append(gf, `"><p:embed/><p:pic><p:nvPicPr><p:cNvPr id="`...)
+	gf = strconv.AppendUint(gf, uint64(picID), 10)
+	gf = append(gf, `" name="`...)
+	gf = appendXMLEscaped(gf, name+" Preview")
+	gf = append(gf, `"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rIdOleImg"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>`...)
 	gf = pptxAppendXfrmXML(gf, "a:xfrm", bounds, 0, false, false, false, gfxgo.Rect{})
 	gf = append(gf, `<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic></p:oleObj></a:graphicData></a:graphic></p:graphicFrame>`...)
 	el := &SlideElement{
@@ -12261,7 +17865,7 @@ func (s *Slide) AddOLE(bounds gfxgo.Rect, progID string, objData []byte, objExt 
 		RawGraphicXML: gf,
 		srcPartPath:   "ppt/slides/slide1.xml",
 		rawRels: []opcRel{
-			{ID: "rIdOleObj", Type: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject", Target: "../embeddings/" + path.Base(objPart)},
+			{ID: "rIdOleObj", Type: objRelType, Target: "../embeddings/" + path.Base(objPart)},
 			{ID: "rIdOleImg", Type: relTypeImage, Target: "../media/" + path.Base(imgPart)},
 		},
 		rawParts: map[string]OPCPart{
@@ -12287,7 +17891,6 @@ func (s *Slide) AddMathFormula(bounds gfxgo.Rect, formula *MathFormula) *SlideEl
 		Name:        fmt.Sprintf("Equation %d", len(s.Elements)+1),
 		Bounds:      bounds,
 		PresetGeom:  "rect",
-		TextWrap:    true,
 		TextVAlign:  "middle",
 		TextPadding: [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
 		Paragraphs: []SlideParagraph{{
@@ -12304,7 +17907,7 @@ func (s *Slide) AddMathFormula(bounds gfxgo.Rect, formula *MathFormula) *SlideEl
 	return el
 }
 
-// DeleteElement 删除幻灯片中指定索引处的元素
+// DeleteElement 删除幻灯片中指定索引处的元素并同步清理指向已删元素的动画与触发器
 // 入参: idx 待删除元素0基索引
 // 返回: error 参数非法或索引越界错误
 func (s *Slide) DeleteElement(idx int) error {
@@ -12314,10 +17917,67 @@ func (s *Slide) DeleteElement(idx int) error {
 	if idx < 0 || idx >= len(s.Elements) {
 		return fmt.Errorf("%w: element index %d out of [0,%d)", ErrOutOfRange, idx, len(s.Elements))
 	}
+	deletedIDs := make(map[uint32]bool)
+	pptxCollectElementShapeIDs(s.Elements[idx], deletedIDs)
 	copy(s.Elements[idx:], s.Elements[idx+1:])
 	s.Elements[len(s.Elements)-1] = nil
 	s.Elements = s.Elements[:len(s.Elements)-1]
+	pptxPruneAnimationsForDeletedShapes(s, deletedIDs)
 	return nil
+}
+
+// ElementByID 按稳定ShapeID在幻灯片及其组合子元素中查找匹配元素指针
+// 入参: id 目标形状ShapeID
+// 返回: *SlideElement 匹配元素指针，未找到返回nil
+func (s *Slide) ElementByID(id uint32) *SlideElement {
+	if s == nil || id == 0 {
+		return nil
+	}
+	for _, el := range s.Elements {
+		if el == nil {
+			continue
+		}
+		if el.ShapeID == id {
+			return el
+		}
+		if len(el.Children) > 0 {
+			if found := pptxFindElementByIDInSlice(el.Children, id); found != nil {
+				return found
+			}
+		}
+	}
+	return nil
+}
+
+// DeleteElementByID 按稳定ShapeID在幻灯片及其组合子元素中删除首个匹配元素并同步清理指向已删元素的动画与触发器
+// 入参: id 待删除形状ShapeID
+// 返回: error 参数非法或元素未找到错误
+func (s *Slide) DeleteElementByID(id uint32) error {
+	if s == nil {
+		return ErrNilArgument
+	}
+	if id == 0 {
+		return fmt.Errorf("%w: shape id 0", ErrNotFound)
+	}
+	deletedIDs := make(map[uint32]bool)
+	for i, el := range s.Elements {
+		if el == nil {
+			continue
+		}
+		if el.ShapeID == id {
+			pptxCollectElementShapeIDs(el, deletedIDs)
+			copy(s.Elements[i:], s.Elements[i+1:])
+			s.Elements[len(s.Elements)-1] = nil
+			s.Elements = s.Elements[:len(s.Elements)-1]
+			pptxPruneAnimationsForDeletedShapes(s, deletedIDs)
+			return nil
+		}
+		if len(el.Children) > 0 && pptxDeleteElementByIDInSlice(&el.Children, id, deletedIDs) {
+			pptxPruneAnimationsForDeletedShapes(s, deletedIDs)
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: shape id %d", ErrNotFound, id)
 }
 
 // FindElementByName 按元素名称在幻灯片及其组合子元素中查找首个匹配的元素指针
@@ -12418,10 +18078,10 @@ func (s *Slide) SendToBack(idx int) error {
 	return s.MoveElement(idx, 0)
 }
 
-// CloneElement 深拷贝幻灯片中指定索引处的元素并赋予唯一非零ShapeID插入到其后方返回稳定指针
+// DuplicateElement 深拷贝幻灯片中指定索引处的元素并赋予唯一非零ShapeID原地插入到其后方返回稳定指针
 // 入参: idx 源元素0基索引
-// 返回: *SlideElement 克隆后的元素指针, error 参数非法或索引越界错误
-func (s *Slide) CloneElement(idx int) (*SlideElement, error) {
+// 返回: *SlideElement 复制并插入后的元素指针, error 参数非法或索引越界错误
+func (s *Slide) DuplicateElement(idx int) (*SlideElement, error) {
 	if s == nil {
 		return nil, ErrNilArgument
 	}
@@ -12477,7 +18137,7 @@ func (s *Slide) ReplaceImageByName(name string, imgData []byte, format string) e
 	return pptxApplyReplaceImage(el, imgData, format)
 }
 
-// AddReply 向Office 365现代线程批注追加一条回复并返回回复指针
+// AddReply 向Office 365现代线程批注追加一条回复并生成跨页同页全局唯一GUID返回回复指针
 // 入参: author 回复作者姓名, text 回复正文内容
 // 返回: *SlideComment 新增回复批注指针
 func (c *SlideComment) AddReply(author, text string) *SlideComment {
@@ -12488,21 +18148,22 @@ func (c *SlideComment) AddReply(author, text string) *SlideComment {
 	if c.Status == "" {
 		c.Status = "active"
 	}
-	used := make(map[string]bool, len(c.Replies))
+	used := make(map[string]bool, len(c.Replies)+1)
+	if c.ID != "" {
+		used[strings.ToUpper(strings.TrimSpace(c.ID))] = true
+	}
 	for _, rp := range c.Replies {
 		if rp.ID != "" {
 			used[strings.ToUpper(strings.TrimSpace(rp.ID))] = true
 		}
 	}
-	seq := len(c.Replies) + 1
 	id := ""
 	for {
-		cand := fmt.Sprintf("{E0000000-0000-4000-8000-%012X}", seq)
-		if !used[cand] {
+		cand := generateOPCItemUUID()
+		if !used[strings.ToUpper(cand)] {
 			id = cand
 			break
 		}
-		seq++
 	}
 	c.Replies = append(c.Replies, SlideComment{
 		ID:       id,
@@ -12827,7 +18488,10 @@ func (t *SlideTable) UnmergeCells(row, col int) error {
 	if t.Rows[row][col].Merged {
 		found := false
 		for r := row; r >= 0 && !found; r-- {
-			for c := col; c >= 0 && c < len(t.Rows[r]); c-- {
+			for c := col; c >= 0; c-- {
+				if c >= len(t.Rows[r]) {
+					continue
+				}
 				cand := t.Rows[r][c]
 				if cand.Merged {
 					continue

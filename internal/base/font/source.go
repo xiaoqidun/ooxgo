@@ -15,12 +15,14 @@
 package font
 
 import (
+	"cmp"
 	"encoding/binary"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,37 +51,14 @@ var fileCmapCache sync.Map
 // localFontFileCache 按路径弱引用缓存本地只读字体字节，消除TTC多面与并发加载重复读盘且不阻挡GC回收
 var localFontFileCache sync.Map
 
-// defaultSystemResolver 进程级共享的有界强LRU加弱引用系统字体解析器，避免重复读盘与内存无限膨胀
-var defaultSystemResolver = sync.OnceValue(func() *Resolver {
-	r := NewResolver(Options{DisableSystem: false})
-	r.bounded = true
-	r.pinMaxBytes = defaultSystemPinMaxBytes
-	r.faceWeak = make(map[string]weak.Pointer[Face])
-	r.queryWeak = make(map[Query]weakFaceEntry)
-	r.scriptFBWeak = make(map[string]weakFaceEntry)
-	r.glyphFBWeak = make(map[glyphFallbackKey]weakGlyphFBEntry)
-	return r
-})
-
-// getSystemEntries 按需惰性构建全局只读系统字体元数据索引
-var getSystemEntries = sync.OnceValue(func() []candidateEntry {
-	if !CanLoadSystemFonts() {
-		return nil
-	}
-	var entries []candidateEntry
-	seen := make(map[string]bool)
-	for _, dir := range systemFontDirs() {
-		_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() || !isFontFileName(p) || seen[p] {
-				return nil
-			}
-			seen[p] = true
-			entries = append(entries, indexFilePathCached(p)...)
-			return nil
-		})
-	}
-	return entries
-})
+// defaultSystemResolverMu 保护进程级共享系统字体解析器的惰性构造与缓存重置
+var (
+	defaultSystemResolverMu   sync.Mutex
+	defaultSystemResolverInst *Resolver
+	systemEntriesMu           sync.RWMutex
+	systemEntriesLoaded       bool
+	systemEntriesCache        []candidateEntry
+)
 
 // styleSuffixList 保存按从长到短排列的字体样式与字重后缀列表
 var styleSuffixList = []string{
@@ -120,29 +99,29 @@ var builtinRules = []matchRule{
 		files: []string{"seguisym.ttf", "wingding.ttf", "d050000l*"},
 	},
 	{
-		keys:  []string{"simsun", "nsimsun", "宋体", "新宋体", "stsong", "华文宋体", "stsonglight", "stzhongsong", "华文中宋", "adobesongstd", "songti", "fzss", "方正书宋", "书宋", "song"},
-		names: []string{"simsun", "nsimsun", "宋体", "新宋体", "stsong", "华文宋体", "stzhongsong", "华文中宋", "songtisc", "notoserifcjksc", "sourcehanserifsc", "arplumingcn"},
-		files: []string{"simsun.ttc", "simsun.ttf", "stsong.ttf", "stzongs.ttf", "notoserifcjk*"},
+		keys:  []string{"simsun", "nsimsun", "宋体", "新宋体", "stsong", "华文宋体", "stsonglight", "stzhongsong", "华文中宋", "adobesongstd", "songti", "fzss", "方正书宋", "书宋", "song", "arplumingcn", "fandolsong"},
+		names: []string{"simsun", "nsimsun", "宋体", "新宋体", "stsong", "华文宋体", "stzhongsong", "华文中宋", "songtisc", "notoserifcjksc", "sourcehanserifsc", "arplumingcn", "fandolsong"},
+		files: []string{"simsun.ttc", "simsun.ttf", "stsong.ttf", "stzongs.ttf", "notoserifcjk*", "uming*", "fandolsong*"},
 	},
 	{
-		keys:  []string{"simhei", "黑体", "stheiti", "华文黑体", "heiti", "adobeheitistd", "fzht", "方正黑体"},
-		names: []string{"simhei", "黑体", "stheiti", "华文黑体", "heitisc", "microsoftyahei", "pingfangsc", "notosanscjksc", "wenquanyizenhei"},
-		files: []string{"simhei.ttf", "stxihei.ttf", "msyh.ttc", "notosanscjk*"},
+		keys:  []string{"simhei", "黑体", "stheiti", "华文黑体", "heiti", "adobeheitistd", "fzht", "方正黑体", "wenquanyizenhei", "wenquanyimicrohei", "fandolhei"},
+		names: []string{"simhei", "黑体", "stheiti", "华文黑体", "heitisc", "microsoftyahei", "pingfangsc", "notosanscjksc", "wenquanyimicrohei", "wenquanyizenhei", "fandolhei"},
+		files: []string{"simhei.ttf", "stxihei.ttf", "msyh.ttc", "notosanscjk*", "wqy-*", "fandolhei*"},
 	},
 	{
-		keys:  []string{"kaiti", "simkai", "楷体", "楷体gb2312", "kaitigb2312", "stkaiti", "华文楷体", "adobekaitistd", "fzkt", "方正楷体"},
-		names: []string{"kaiti", "simkai", "楷体", "楷体gb2312", "kaitigb2312", "stkaiti", "华文楷体", "kaitisc", "arplukaicn"},
-		files: []string{"simkai.ttf", "kaiti.ttf", "stkaiti.ttf"},
+		keys:  []string{"kaiti", "simkai", "楷体", "楷体gb2312", "kaitigb2312", "stkaiti", "华文楷体", "adobekaitistd", "fzkt", "方正楷体", "arplukaicn", "fandolkai"},
+		names: []string{"kaiti", "simkai", "楷体", "楷体gb2312", "kaitigb2312", "stkaiti", "华文楷体", "kaitisc", "arplukaicn", "fandolkai"},
+		files: []string{"simkai.ttf", "kaiti.ttf", "stkaiti.ttf", "ukai*", "fandolkai*"},
 	},
 	{
-		keys:  []string{"fangsong", "simfang", "仿宋", "仿宋gb2312", "fangsonggb2312", "stfangsong", "华文仿宋", "adobefangsongstd", "fzfs", "方正仿宋"},
-		names: []string{"fangsong", "simfang", "仿宋", "仿宋gb2312", "fangsonggb2312", "stfangsong", "华文仿宋"},
-		files: []string{"simfang.ttf", "fangsong.ttf", "stfangso.ttf"},
+		keys:  []string{"fangsong", "simfang", "仿宋", "仿宋gb2312", "fangsonggb2312", "stfangsong", "华文仿宋", "adobefangsongstd", "fzfs", "方正仿宋", "fandolfang"},
+		names: []string{"fangsong", "simfang", "仿宋", "仿宋gb2312", "fangsonggb2312", "stfangsong", "华文仿宋", "fandolfang", "arplumingcn"},
+		files: []string{"simfang.ttf", "fangsong.ttf", "stfangso.ttf", "fandolfang*"},
 	},
 	{
 		keys:  []string{"microsoftyahei", "microsoftyaheiui", "微软雅黑", "yahei", "msyh"},
-		names: []string{"microsoftyahei", "microsoftyaheiui", "微软雅黑", "pingfangsc", "notosanscjksc", "simhei"},
-		files: []string{"msyh.ttc", "msyhbd.ttc", "msyhl.ttc", "msyh.ttf"},
+		names: []string{"microsoftyahei", "microsoftyaheiui", "微软雅黑", "pingfangsc", "notosanscjksc", "wenquanyimicrohei", "wenquanyizenhei", "simhei"},
+		files: []string{"msyh.ttc", "msyhbd.ttc", "msyhl.ttc", "msyh.ttf", "wqy-*"},
 	},
 	{
 		keys:  []string{"思源黑体", "sourcehansanssc", "sourcehansanscn", "notosanscjksc"},
@@ -225,6 +204,11 @@ var builtinRules = []matchRule{
 		files: []string{"leelawui.ttf", "leelawad.ttf", "tahoma.ttf", "cordia.ttf", "angsana.ttf", "notosansthai*"},
 	},
 	{
+		keys:  []string{"dokchampa", "laoui", "phetsarathot", "saysetthaot", "lao", "notosanslao", "notoseriflao"},
+		names: []string{"leelawadeeui", "dokchampa", "laoui", "notosanslao", "notoseriflao", "laomn", "phetsarathot", "saysetthaot"},
+		files: []string{"leelawui.ttf", "dokchamp.ttf", "laoui.ttf", "notosanslao*", "phetsarath*"},
+	},
+	{
 		keys:  []string{"nirmalaui", "mangal", "kokila", "aparajita", "devanagari", "notosansdevanagari"},
 		names: []string{"nirmalaui", "mangal", "kokila", "notosansdevanagari", "kohinoordevanagari", "dejavusans"},
 		files: []string{"nirmala.ttf", "mangal.ttf", "kokila.ttf", "notosansdevanagari*"},
@@ -236,11 +220,12 @@ var (
 	sansLatinFallbackPool  = []string{"Calibri", "Arial", "Segoe UI", "Helvetica", "Liberation Sans", "DejaVu Sans", "Noto Sans"}
 	serifLatinFallbackPool = []string{"Times New Roman", "Cambria", "Georgia", "Liberation Serif", "DejaVu Serif", "Noto Serif"}
 	monoLatinFallbackPool  = []string{"Consolas", "Courier New", "Liberation Mono", "DejaVu Sans Mono", "Menlo"}
-	cjkFallbackPool        = []string{"Microsoft YaHei", "DengXian", "SimSun", "PingFang SC", "Noto Sans CJK SC", "Noto Serif CJK SC", "SimHei"}
+	cjkFallbackPool        = []string{"Microsoft YaHei", "DengXian", "SimSun", "PingFang SC", "Noto Sans CJK SC", "Noto Serif CJK SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "AR PL UMing CN", "AR PL UKai CN", "FandolSong", "FandolHei", "SimHei"}
 	emojiFallbackPool      = []string{"Segoe UI Emoji", "Noto Color Emoji", "Apple Color Emoji", "Segoe UI Symbol"}
 	arabicFallbackPool     = []string{"Segoe UI", "Tahoma", "Arial", "Traditional Arabic", "Simplified Arabic", "Noto Naskh Arabic", "Noto Sans Arabic", "DejaVu Sans"}
 	hebrewFallbackPool     = []string{"Segoe UI", "Arial", "David", "Tahoma", "Times New Roman", "Noto Sans Hebrew", "DejaVu Sans"}
 	thaiFallbackPool       = []string{"Leelawadee UI", "Tahoma", "Cordia New", "Angsana New", "Noto Sans Thai", "Thonburi", "DejaVu Sans"}
+	laoFallbackPool        = []string{"Leelawadee UI", "DokChampa", "Lao UI", "Noto Sans Lao", "Noto Serif Lao", "Lao MN", "Phetsarath OT", "DejaVu Sans"}
 	devanagariFallbackPool = []string{"Nirmala UI", "Mangal", "Kokila", "Noto Sans Devanagari", "Kohinoor Devanagari", "DejaVu Sans"}
 	broadCoveragePool      = []string{
 		"Segoe UI Symbol", "Cambria Math", "Arial Unicode MS", "Segoe UI", "Microsoft YaHei",
@@ -385,6 +370,12 @@ type pinnedFaceNode struct {
 	bytes   int64
 }
 
+// loadedFaceEntry 保存已加载字体缓存键与对应字体面指针以供确定性排序扫描
+type loadedFaceEntry struct {
+	key  string
+	face *Face
+}
+
 // Resolver 提供并发安全的外部目录、fs.FS、回调与系统字体三级查找及缓存
 type Resolver struct {
 	opts           Options
@@ -414,7 +405,147 @@ type Resolver struct {
 // DefaultSystemResolver 返回进程级共享的只读系统字体解析器
 // 返回: *Resolver 全局只读系统字体解析器实例
 func DefaultSystemResolver() *Resolver {
-	return defaultSystemResolver()
+	defaultSystemResolverMu.Lock()
+	defer defaultSystemResolverMu.Unlock()
+	if defaultSystemResolverInst == nil {
+		r := NewResolver(Options{DisableSystem: false})
+		r.bounded = true
+		r.pinMaxBytes = defaultSystemPinMaxBytes
+		r.faceWeak = make(map[string]weak.Pointer[Face])
+		r.queryWeak = make(map[Query]weakFaceEntry)
+		r.scriptFBWeak = make(map[string]weakFaceEntry)
+		r.glyphFBWeak = make(map[glyphFallbackKey]weakGlyphFBEntry)
+		defaultSystemResolverInst = r
+	}
+	return defaultSystemResolverInst
+}
+
+// ResetSystemFontCache 清空全局系统字体目录索引、路径元数据缓存、cmap索引缓存、平台注册表索引及默认系统解析器缓存
+func ResetSystemFontCache() {
+	resetSystemFontRefs()
+	systemEntriesMu.Lock()
+	systemEntriesCache = nil
+	systemEntriesLoaded = false
+	systemEntriesMu.Unlock()
+	indexedPathCache.Range(func(k, _ any) bool {
+		indexedPathCache.Delete(k)
+		return true
+	})
+	fileCmapCache.Range(func(k, _ any) bool {
+		fileCmapCache.Delete(k)
+		return true
+	})
+	localFontFileCache.Range(func(k, _ any) bool {
+		localFontFileCache.Delete(k)
+		return true
+	})
+	defaultSystemResolverMu.Lock()
+	inst := defaultSystemResolverInst
+	defaultSystemResolverMu.Unlock()
+	if inst != nil {
+		inst.ClearCache()
+	}
+}
+
+// getSystemEntries 按需惰性构建全局只读系统字体元数据索引并支持跟随软链接且防环路
+// 返回: []candidateEntry 系统字体候选条目只读切片
+func getSystemEntries() []candidateEntry {
+	if !CanLoadSystemFonts() {
+		return nil
+	}
+	systemEntriesMu.RLock()
+	if systemEntriesLoaded {
+		entries := systemEntriesCache
+		systemEntriesMu.RUnlock()
+		return entries
+	}
+	systemEntriesMu.RUnlock()
+	systemEntriesMu.Lock()
+	defer systemEntriesMu.Unlock()
+	if systemEntriesLoaded {
+		return systemEntriesCache
+	}
+	var entries []candidateEntry
+	visitedDirs := make(map[string]bool)
+	seenFiles := make(map[string]bool)
+	for _, dir := range systemFontDirs() {
+		walkFontDir(dir, visitedDirs, seenFiles, func(p string) {
+			entries = append(entries, indexFilePathCached(p)...)
+		})
+	}
+	systemEntriesCache = entries
+	systemEntriesLoaded = true
+	return entries
+}
+
+// walkFontDir 遍历本地字体目录树并跟随软链接目录与文件，同时通过EvalSymlinks记录真实目录防环路死循环
+// 入参: root 起始目录路径, visitedDirs 已访问真实目录集合, seenFiles 已索引真实文件集合, onFile 命中字体文件的处理回调
+func walkFontDir(root string, visitedDirs, seenFiles map[string]bool, onFile func(string)) {
+	if root == "" {
+		return
+	}
+	queue := []string{root}
+	for len(queue) > 0 {
+		curDir := queue[0]
+		queue = queue[1:]
+		realDir, err := filepath.EvalSymlinks(curDir)
+		if err != nil {
+			continue
+		}
+		if absDir, aerr := filepath.Abs(realDir); aerr == nil {
+			realDir = absDir
+		}
+		st, err := os.Stat(realDir)
+		if err != nil || !st.IsDir() || visitedDirs[realDir] {
+			continue
+		}
+		visitedDirs[realDir] = true
+		items, err := os.ReadDir(curDir)
+		if err != nil {
+			continue
+		}
+		for _, item := range items {
+			p := filepath.Join(curDir, item.Name())
+			if item.IsDir() {
+				queue = append(queue, p)
+				continue
+			}
+			isFont := isFontFileName(p)
+			if item.Type()&fs.ModeSymlink != 0 {
+				fi, serr := os.Stat(p)
+				if serr != nil {
+					continue
+				}
+				if fi.IsDir() {
+					queue = append(queue, p)
+					continue
+				}
+				if !isFont {
+					rp, rerr := filepath.EvalSymlinks(p)
+					if rerr != nil || !isFontFileName(rp) {
+						continue
+					}
+					isFont = true
+				}
+			}
+			if !isFont {
+				continue
+			}
+			fileKey := p
+			if rp, rerr := filepath.EvalSymlinks(p); rerr == nil {
+				if absF, aerr := filepath.Abs(rp); aerr == nil {
+					fileKey = absF
+				} else {
+					fileKey = rp
+				}
+			}
+			if seenFiles[fileKey] {
+				continue
+			}
+			seenFiles[fileKey] = true
+			onFile(p)
+		}
+	}
 }
 
 // cleanupLocalFontFile 在cachedFontFile被GC回收后安全移除localFontFileCache中已失效的弱键
@@ -795,35 +926,65 @@ func resolveSystemOnDemand(spec *matchSpec) (candidateEntry, bool) {
 // systemFontDirs 返回当前操作系统的标准系统字体目录列表
 // 返回: []string 系统字体目录路径列表
 func systemFontDirs() []string {
-	home, _ := os.UserHomeDir()
-	switch runtime.GOOS {
+	home, err := os.UserHomeDir()
+	return systemFontDirsFor(runtime.GOOS, home, err == nil && home != "", os.Getenv)
+}
+
+// appendXDGFontDirs 向类Unix系统字体目录列表追加用户主目录与XDG规范字体路径
+// 入参: dirs 基础系统字体目录列表, home 用户主目录路径, homeOK 用户主目录是否有效可用, getenv 环境变量读取函数
+// 返回: []string 追加用户与XDG目录后的字体目录列表
+func appendXDGFontDirs(dirs []string, home string, homeOK bool, getenv func(string) string) []string {
+	if homeOK {
+		dirs = append(dirs, filepath.Join(home, ".fonts"))
+	}
+	data := getenv("XDG_DATA_HOME")
+	if data == "" && homeOK {
+		data = filepath.Join(home, ".local", "share")
+	}
+	if data != "" {
+		dirs = append(dirs, filepath.Join(data, "fonts"))
+	}
+	for _, dir := range filepath.SplitList(getenv("XDG_DATA_DIRS")) {
+		if dir != "" {
+			dirs = append(dirs, filepath.Join(dir, "fonts"))
+		}
+	}
+	return dirs
+}
+
+// systemFontDirsFor 按指定操作系统类型、主目录状态与环境变量查询函数构造标准系统字体目录列表
+// 入参: goos 目标操作系统标识, home 用户主目录路径, homeOK 用户主目录是否有效可用, getenv 环境变量读取函数
+// 返回: []string 系统字体目录路径列表
+func systemFontDirsFor(goos, home string, homeOK bool, getenv func(string) string) []string {
+	switch goos {
 	case "windows":
-		win := os.Getenv("WINDIR")
+		win := getenv("WINDIR")
 		if win == "" {
 			win = `C:\Windows`
 		}
 		dirs := []string{filepath.Join(win, "Fonts")}
-		if local := os.Getenv("LOCALAPPDATA"); local != "" {
+		if local := getenv("LOCALAPPDATA"); local != "" {
 			dirs = append(dirs, filepath.Join(local, "Microsoft", "Windows", "Fonts"))
 		}
 		return dirs
-	case "darwin":
-		return []string{"/System/Library/Fonts", "/Library/Fonts", filepath.Join(home, "Library", "Fonts")}
+	case "darwin", "ios":
+		dirs := []string{"/System/Library/Fonts", "/Library/Fonts"}
+		if homeOK {
+			dirs = append(dirs, filepath.Join(home, "Library", "Fonts"))
+		}
+		return dirs
 	case "android":
 		return []string{"/product/fonts", "/system/fonts"}
 	case "linux":
-		dirs := []string{"/usr/share/fonts", "/usr/local/share/fonts", filepath.Join(home, ".fonts")}
-		data := os.Getenv("XDG_DATA_HOME")
-		if data == "" {
-			data = filepath.Join(home, ".local", "share")
-		}
-		dirs = append(dirs, filepath.Join(data, "fonts"))
-		for _, dir := range filepath.SplitList(os.Getenv("XDG_DATA_DIRS")) {
-			if dir != "" {
-				dirs = append(dirs, filepath.Join(dir, "fonts"))
-			}
-		}
-		return dirs
+		return appendXDGFontDirs([]string{"/usr/share/fonts", "/usr/local/share/fonts"}, home, homeOK, getenv)
+	case "freebsd":
+		return appendXDGFontDirs([]string{"/usr/local/share/fonts", "/usr/share/fonts"}, home, homeOK, getenv)
+	case "openbsd":
+		return appendXDGFontDirs([]string{"/usr/local/share/fonts", "/usr/X11R6/lib/X11/fonts", "/usr/share/fonts"}, home, homeOK, getenv)
+	case "netbsd":
+		return appendXDGFontDirs([]string{"/usr/pkg/share/fonts", "/usr/X11R7/lib/X11/fonts", "/usr/local/share/fonts", "/usr/share/fonts"}, home, homeOK, getenv)
+	case "solaris", "illumos":
+		return appendXDGFontDirs([]string{"/usr/share/fonts", "/usr/X11/lib/X11/fonts", "/usr/openwin/lib/X11/fonts", "/usr/local/share/fonts"}, home, homeOK, getenv)
 	}
 	return nil
 }
@@ -1171,6 +1332,11 @@ func fallbackScriptForFontName(name string) string {
 			return "thai"
 		}
 	}
+	for _, k := range []string{"lao", "dokchampa", "phetsarath", "saysettha"} {
+		if strings.Contains(norm, k) {
+			return "lao"
+		}
+	}
 	for _, k := range []string{"devanagari", "mangal", "nirmala", "kokila", "aparajita", "utsaah", "kohinoor"} {
 		if strings.Contains(norm, k) {
 			return "devanagari"
@@ -1215,6 +1381,8 @@ func fallbackPoolForScript(script string) []string {
 		return hebrewFallbackPool
 	case "thai":
 		return thaiFallbackPool
+	case "lao":
+		return laoFallbackPool
 	case "devanagari":
 		return devanagariFallbackPool
 	default:
@@ -1227,6 +1395,61 @@ func fallbackPoolForScript(script string) []string {
 // 返回: bool 是否为专有符号字体文件
 func isSymbolOnlyPath(baseLower string) bool {
 	return strings.HasPrefix(baseLower, "wingd") || strings.HasPrefix(baseLower, "webd") || baseLower == "symbol.ttf" || baseLower == "marlett.ttf" || baseLower == "holomdl2.ttf" || baseLower == "segmdl2.ttf"
+}
+
+// isSymbolOnlyFace 判断已解析字体面是否属于符号编码或专有符号字体（常规缺字扫描时跳过）
+// 入参: cacheKey 字体缓存键（可为空）, f 已解析字体面指针
+// 返回: bool 是否为专有符号字体
+func isSymbolOnlyFace(cacheKey string, f *Face) bool {
+	if f == nil {
+		return true
+	}
+	if f.sfnt != nil && f.sfnt.cmapSymbolic {
+		return true
+	}
+	if cacheKey != "" {
+		p := cacheKey
+		if idx := strings.LastIndexByte(p, '#'); idx >= 0 {
+			p = p[:idx]
+		}
+		if isSymbolOnlyPath(strings.ToLower(filepath.Base(p))) {
+			return true
+		}
+	}
+	switch normalizeFontName(f.Info.Family) {
+	case "wingdings", "wingdings2", "wingdings3", "webdings", "symbol", "marlett", "segoemdl2assets", "hololensmdl2assets":
+		return true
+	}
+	return false
+}
+
+// ClearCache 清空解析器内部字体面、查询、脚本回退与缺字回退缓存以释放强引用驻留内存
+func (r *Resolver) ClearCache() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	clear(r.faceCache)
+	clear(r.faceWeak)
+	clear(r.pinNodes)
+	r.pinNodes = nil
+	r.pinBytes = 0
+	clear(r.queryCache)
+	clear(r.queryWeak)
+	clear(r.negQueryKeys)
+	r.negQueryKeys = nil
+	clear(r.scriptFB)
+	clear(r.scriptFBWeak)
+	clear(r.negScriptKeys)
+	r.negScriptKeys = nil
+	clear(r.glyphFBCache)
+	clear(r.glyphFBWeak)
+	clear(r.negGlyphFBKeys)
+	r.negGlyphFBKeys = nil
+	r.fallback = nil
+	r.fallbackWeak = weakFaceEntry{}
+	r.fbChecked = false
+	r.mu.Unlock()
 }
 
 // Resolve 按外部回调、外部目录/fs.FS与系统字体顺序解析字体面
@@ -1447,7 +1670,7 @@ func (r *Resolver) FindGlyphFallback(ch rune, weight int, bold, italic bool) (*F
 	effW := EffectiveWeight(weight, bold)
 	key := glyphFallbackKey{r: ch, weight: effW, italic: italic}
 	r.mu.RLock()
-	var loaded []*Face
+	var loaded []loadedFaceEntry
 	if r.bounded {
 		if ent, ok := r.glyphFBWeak[key]; ok {
 			if ent.isNil {
@@ -1463,10 +1686,10 @@ func (r *Resolver) FindGlyphFallback(ch rune, weight int, bold, italic bool) (*F
 				return f, ent.gid
 			}
 		}
-		loaded = make([]*Face, 0, len(r.faceWeak))
-		for _, wp := range r.faceWeak {
-			if f := wp.Value(); f != nil {
-				loaded = append(loaded, f)
+		loaded = make([]loadedFaceEntry, 0, len(r.faceWeak))
+		for k, wp := range r.faceWeak {
+			if f := wp.Value(); f != nil && !isSymbolOnlyFace(k, f) {
+				loaded = append(loaded, loadedFaceEntry{key: k, face: f})
 			}
 		}
 	} else {
@@ -1474,19 +1697,22 @@ func (r *Resolver) FindGlyphFallback(ch rune, weight int, bold, italic bool) (*F
 			r.mu.RUnlock()
 			return res.face, res.gid
 		}
-		loaded = make([]*Face, 0, len(r.faceCache))
-		for _, f := range r.faceCache {
-			if f != nil {
-				loaded = append(loaded, f)
+		loaded = make([]loadedFaceEntry, 0, len(r.faceCache))
+		for k, f := range r.faceCache {
+			if f != nil && !isSymbolOnlyFace(k, f) {
+				loaded = append(loaded, loadedFaceEntry{key: k, face: f})
 			}
 		}
 	}
 	r.mu.RUnlock()
+	slices.SortFunc(loaded, func(a, b loadedFaceEntry) int {
+		return cmp.Compare(a.key, b.key)
+	})
 	var bestFace *Face
 	var bestGID uint16
 	bestScore := -1 << 30
 	considerFace := func(f *Face) {
-		if f == nil {
+		if isSymbolOnlyFace("", f) {
 			return
 		}
 		if gid, ok := f.GlyphID(ch); ok && gid != 0 {
@@ -1499,8 +1725,8 @@ func (r *Resolver) FindGlyphFallback(ch rune, weight int, bold, italic bool) (*F
 			}
 		}
 	}
-	for _, f := range loaded {
-		considerFace(f)
+	for _, ent := range loaded {
+		considerFace(ent.face)
 	}
 	if bestFace == nil {
 		r.extOnce.Do(r.buildExternalIndex)
@@ -1595,18 +1821,11 @@ func (r *Resolver) resolveFromPool(pool []string, weight int, bold, italic bool)
 
 // buildExternalIndex 扫描用户配置的外部字体目录与fs.FS建立轻量元数据索引
 func (r *Resolver) buildExternalIndex() {
-	seen := make(map[string]bool)
+	visitedDirs := make(map[string]bool)
+	seenFiles := make(map[string]bool)
 	for _, dir := range r.opts.Dirs {
-		if dir == "" {
-			continue
-		}
-		_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() || !isFontFileName(p) || seen[p] {
-				return nil
-			}
-			seen[p] = true
+		walkFontDir(dir, visitedDirs, seenFiles, func(p string) {
 			r.extEntries = append(r.extEntries, indexFilePath(p)...)
-			return nil
 		})
 	}
 	for idx, fsys := range r.opts.FS {

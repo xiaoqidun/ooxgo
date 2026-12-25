@@ -17,8 +17,11 @@ package ooxgo
 import (
 	"bytes"
 	"math"
+	"sort"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/xiaoqidun/gfxgo"
 	basefont "github.com/xiaoqidun/ooxgo/internal/base/font"
@@ -62,16 +65,125 @@ const (
 	SceneElementGroupPop
 )
 
+// ColorGlyphCompositeClear 等常量定义OpenType COLR v1彩色字形标准合成与混合模式枚举
+const (
+	// ColorGlyphCompositeClear 表示清空目标区域
+	ColorGlyphCompositeClear ColorGlyphCompositeMode = 0
+	// ColorGlyphCompositeSrc 表示源覆盖目标
+	ColorGlyphCompositeSrc ColorGlyphCompositeMode = 1
+	// ColorGlyphCompositeDest 表示保留目标忽略源
+	ColorGlyphCompositeDest ColorGlyphCompositeMode = 2
+	// ColorGlyphCompositeSrcOver 表示标准源上叠目标合成
+	ColorGlyphCompositeSrcOver ColorGlyphCompositeMode = 3
+	// ColorGlyphCompositeDestOver 表示目标上叠源合成
+	ColorGlyphCompositeDestOver ColorGlyphCompositeMode = 4
+	// ColorGlyphCompositeSrcIn 表示取源在目标内的交集
+	ColorGlyphCompositeSrcIn ColorGlyphCompositeMode = 5
+	// ColorGlyphCompositeDestIn 表示取目标在源内的交集
+	ColorGlyphCompositeDestIn ColorGlyphCompositeMode = 6
+	// ColorGlyphCompositeSrcOut 表示取源在目标外的差集
+	ColorGlyphCompositeSrcOut ColorGlyphCompositeMode = 7
+	// ColorGlyphCompositeDestOut 表示取目标在源外的差集
+	ColorGlyphCompositeDestOut ColorGlyphCompositeMode = 8
+	// ColorGlyphCompositeSrcAtop 表示源叠加于目标不透明区域
+	ColorGlyphCompositeSrcAtop ColorGlyphCompositeMode = 9
+	// ColorGlyphCompositeDestAtop 表示目标叠加于源不透明区域
+	ColorGlyphCompositeDestAtop ColorGlyphCompositeMode = 10
+	// ColorGlyphCompositeXor 表示源与目标异或合成
+	ColorGlyphCompositeXor ColorGlyphCompositeMode = 11
+	// ColorGlyphCompositePlus 表示线性相加合成
+	ColorGlyphCompositePlus ColorGlyphCompositeMode = 12
+	// ColorGlyphCompositeScreen 表示滤色混合
+	ColorGlyphCompositeScreen ColorGlyphCompositeMode = 13
+	// ColorGlyphCompositeOverlay 表示叠加混合
+	ColorGlyphCompositeOverlay ColorGlyphCompositeMode = 14
+	// ColorGlyphCompositeDarken 表示变暗混合
+	ColorGlyphCompositeDarken ColorGlyphCompositeMode = 15
+	// ColorGlyphCompositeLighten 表示变亮混合
+	ColorGlyphCompositeLighten ColorGlyphCompositeMode = 16
+	// ColorGlyphCompositeColorDodge 表示颜色减淡混合
+	ColorGlyphCompositeColorDodge ColorGlyphCompositeMode = 17
+	// ColorGlyphCompositeColorBurn 表示颜色加深混合
+	ColorGlyphCompositeColorBurn ColorGlyphCompositeMode = 18
+	// ColorGlyphCompositeHardLight 表示强光混合
+	ColorGlyphCompositeHardLight ColorGlyphCompositeMode = 19
+	// ColorGlyphCompositeSoftLight 表示柔光混合
+	ColorGlyphCompositeSoftLight ColorGlyphCompositeMode = 20
+	// ColorGlyphCompositeDifference 表示差值混合
+	ColorGlyphCompositeDifference ColorGlyphCompositeMode = 21
+	// ColorGlyphCompositeExclusion 表示排除混合
+	ColorGlyphCompositeExclusion ColorGlyphCompositeMode = 22
+	// ColorGlyphCompositeMultiply 表示正片叠底混合
+	ColorGlyphCompositeMultiply ColorGlyphCompositeMode = 23
+	// ColorGlyphCompositeHue 表示色相混合
+	ColorGlyphCompositeHue ColorGlyphCompositeMode = 24
+	// ColorGlyphCompositeSaturation 表示饱和度混合
+	ColorGlyphCompositeSaturation ColorGlyphCompositeMode = 25
+	// ColorGlyphCompositeColor 表示颜色混合
+	ColorGlyphCompositeColor ColorGlyphCompositeMode = 26
+	// ColorGlyphCompositeLuminosity 表示明度混合
+	ColorGlyphCompositeLuminosity ColorGlyphCompositeMode = 27
+)
+
+// ColorGlyphLayerOpPaint 等常量表示COLR彩色字形图层绘制、离屏组与裁切栈操作枚举
+const (
+	// ColorGlyphLayerOpPaint 表示绘制单个彩色矢量图层
+	ColorGlyphLayerOpPaint ColorGlyphLayerOp = 0
+	// ColorGlyphLayerOpPushGroup 表示压入离屏合成组
+	ColorGlyphLayerOpPushGroup ColorGlyphLayerOp = 1
+	// ColorGlyphLayerOpPopGroup 表示弹出离屏合成组
+	ColorGlyphLayerOpPopGroup ColorGlyphLayerOp = 2
+	// ColorGlyphLayerOpPushClip 表示压入彩色字形裁切区域
+	ColorGlyphLayerOpPushClip ColorGlyphLayerOp = 3
+	// ColorGlyphLayerOpPopClip 表示弹出彩色字形裁切区域
+	ColorGlyphLayerOpPopClip ColorGlyphLayerOp = 4
+)
+
 // ScenePaintKind 定义场景填充或描边画刷类型
 type ScenePaintKind uint8
 
 // SceneElementKind 定义页面矢量语义场景元素类型
 type SceneElementKind uint8
 
+// ColorGlyphCompositeMode 定义COLR v1彩色字形图层合成与混合模式
+type ColorGlyphCompositeMode uint8
+
+// ColorGlyphLayerOp 定义COLR彩色字形图层的绘制或组/裁切状态栈操作类型
+type ColorGlyphLayerOp uint8
+
 // SceneGradientStop 描述渐变色标的归一化位置与非预乘颜色
 type SceneGradientStop struct {
 	Offset float64
 	Color  gfxgo.Color
+}
+
+// SceneImageEffectOp 表示图片特效管线中按声明顺序执行的单个色彩、透明或艺术滤镜操作
+type SceneImageEffectOp struct {
+	Kind               string
+	Alpha              float64
+	Luminance          float64
+	Contrast           float64
+	Threshold          float64
+	ColorFrom          *gfxgo.Color
+	ColorTo            *gfxgo.Color
+	ColorKeyHigh       *gfxgo.Color
+	Duotone            [2]gfxgo.Color
+	Color              *gfxgo.Color
+	ColorMatrix        *[20]float64
+	Hue                float64
+	Sat                float64
+	Lum                float64
+	Amount             float64
+	Radius             float64
+	Grow               *bool
+	Blend              string
+	Rect               gfxgo.Rect
+	ArtisticEffect     string
+	ArtisticTrans      float64
+	ArtisticRadius     float64
+	ArtisticAmount     float64
+	ArtisticScale      float64
+	ArtisticCrackSpace float64
 }
 
 // SceneImageEffects 描述图片的颜色调节、透明色替换、双色调、现代调色、艺术滤镜与平铺参数
@@ -132,6 +244,7 @@ type SceneImageEffects struct {
 	TileOffsetY        float64
 	TileFlip           string
 	TileAlign          string
+	Ops                []SceneImageEffectOp
 }
 
 // SceneEffect 描述单个阴影、发光、柔边、倒影或模糊视觉效果参数
@@ -178,10 +291,12 @@ type ScenePaint struct {
 	Radius       float64
 	StartAngle   float64
 	EndAngle     float64
-	Spread       uint8
+	Spread       gfxgo.SpreadMode
 	Stops        []SceneGradientStop
 	Bounds       gfxgo.Rect
 	FillToRect   [4]float64
+	TileRect     gfxgo.Rect
+	GradFlip     string
 	PathType     string
 	Pattern      string
 	ImageData    []byte
@@ -196,6 +311,7 @@ type ScenePaint struct {
 	Crop         gfxgo.Rect
 	ImageEffects *SceneImageEffects
 	RotWithShape *bool
+	Homography   *gfxgo.Matrix
 }
 
 // SceneLineEnd 描述矢量描边起止端点的箭头类型与宽高档位
@@ -231,8 +347,9 @@ type SceneColorGlyphLayer struct {
 	HasClipBox    bool
 	ClipBox       gfxgo.Rect
 	ClipOutline   gfxgo.Path
-	CompositeMode uint8
+	CompositeMode ColorGlyphCompositeMode
 	HasComposite  bool
+	LayerOp       ColorGlyphLayerOp
 }
 
 // SceneColorGlyphMetrics 描述位图彩色字形的定位度量信息
@@ -248,7 +365,8 @@ type SceneColorGlyphMetrics struct {
 	IsOriginOnly bool
 }
 
-// SceneGlyph 描述文本片段中单个定位字形的语义码点、字体引用、偏移、彩色图层与1-EM矢量轮廓
+// SceneGlyph 描述文本片段中单个定位字形的语义码点、多码点簇、可变字体坐标、字体引用、偏移、彩色图层与1-EM矢量轮廓
+// FontData为只读不可变原始字体字节切片，跨同文档页面共享，调用方不得原地修改
 type SceneGlyph struct {
 	face            *basefont.Face
 	FontFamily      string
@@ -257,6 +375,8 @@ type SceneGlyph struct {
 	ColorLayers     []SceneColorGlyphLayer
 	BitmapData      []byte
 	BitmapFormat    string
+	Cluster         string
+	VariationCoords []float32
 	X               float64
 	XOffset         float64
 	YOffset         float64
@@ -335,6 +455,12 @@ type ScenePath struct {
 	Effects  *SceneEffects
 }
 
+// sceneBlobRef 按首字节地址与长度唯一标识同页共享的只读字体字节切片
+type sceneBlobRef struct {
+	ptr *byte
+	n   int
+}
+
 // scenePredecodedBitmap 持有EMF+原始位图零编解码直通表面并在导出SVG等需要字节流时并发安全惰性编码PNG
 type scenePredecodedBitmap struct {
 	surf    *gfxgo.Surface
@@ -365,31 +491,36 @@ type SceneClip struct {
 	Matrix gfxgo.Matrix
 }
 
-// SceneGroup 描述带统一不透明度、局部矩阵与视觉效果的合成透明组
+// SceneGroup 描述带统一不透明度、混合模式、隔离标志、局部矩阵与视觉效果的合成透明组
 type SceneGroup struct {
-	Opacity float64
-	Matrix  gfxgo.Matrix
-	Effects *SceneEffects
+	Opacity   float64
+	BlendMode gfxgo.BlendMode
+	Isolated  bool
+	Matrix    gfxgo.Matrix
+	Effects   *SceneEffects
 }
 
 // SceneElement 表示页面场景显示列表中的单个图元或状态栈指令
 type SceneElement struct {
-	Kind  SceneElementKind
-	Path  *ScenePath
-	Text  *SceneText
-	Image *SceneImage
-	Clip  *SceneClip
-	Group *SceneGroup
+	Kind      SceneElementKind
+	SourceRef string
+	BlendMode gfxgo.BlendMode
+	Path      *ScenePath
+	Text      *SceneText
+	Image     *SceneImage
+	Clip      *SceneClip
+	Group     *SceneGroup
 }
 
-// SceneLink 描述页面上的语义超链接热点区域与目标地址或页码
+// SceneLink 描述页面上的语义超链接热点区域与目标地址或页码（TargetPage<0如-1表示外部链接或无目标页，TargetY为可选目标页纵坐标pt）
 type SceneLink struct {
 	Bounds     gfxgo.Rect
 	URI        string
 	TargetPage int
+	TargetY    float64
 }
 
-// SceneTableCell 描述语义表格中单个单元格的行列跨度、边界与文本内容
+// SceneTableCell 描述语义表格中单个单元格的行列跨度、边界、边框、表头标记与文本内容
 type SceneTableCell struct {
 	Row        int
 	Col        int
@@ -400,11 +531,17 @@ type SceneTableCell struct {
 	Align      string
 	VAlign     string
 	Background *gfxgo.Color
+	Borders    [4]*SceneStroke
+	IsHeader   bool
 }
 
-// SceneTable 描述页面上结构化表格的网格尺寸与单元格集合
+// SceneTable 描述页面上结构化表格的网格尺寸、工作表溯源与单元格集合
 type SceneTable struct {
 	ID         string
+	TableID    string
+	SheetName  string
+	StartRow   int
+	StartCol   int
 	Bounds     gfxgo.Rect
 	Rows       int
 	Cols       int
@@ -423,15 +560,16 @@ type OutlineItem struct {
 	Children []OutlineItem `json:"children,omitempty"`
 }
 
-// PageTextRun 描述页面提取文本中带几何边界与样式信息的单个片段
+// PageTextRun 描述页面提取文本中带几何边界、逐字符簇矩形与样式信息的单个片段
 type PageTextRun struct {
-	Text       string     `json:"text"`
-	Bounds     gfxgo.Rect `json:"bounds"`
-	FontFamily string     `json:"fontFamily,omitempty"`
-	FontSize   float64    `json:"fontSize"`
-	Bold       bool       `json:"bold,omitempty"`
-	Italic     bool       `json:"italic,omitempty"`
-	LinkURI    string     `json:"linkUri,omitempty"`
+	Text       string       `json:"text"`
+	Bounds     gfxgo.Rect   `json:"bounds"`
+	CharBounds []gfxgo.Rect `json:"charBounds,omitempty"`
+	FontFamily string       `json:"fontFamily,omitempty"`
+	FontSize   float64      `json:"fontSize"`
+	Bold       bool         `json:"bold,omitempty"`
+	Italic     bool         `json:"italic,omitempty"`
+	LinkURI    string       `json:"linkUri,omitempty"`
 }
 
 // PageText 描述单页结构化文本与定位片段集合
@@ -633,8 +771,9 @@ func dmlFillToScenePaint(fill dmlFill, bounds gfxgo.Rect, theme *themeData, clrM
 		if len(stops) == 1 {
 			return SolidScenePaint(stops[0].Color)
 		}
+		hasTileRect := fill.TileRect.L != 0 || fill.TileRect.T != 0 || fill.TileRect.R != 0 || fill.TileRect.B != 0
 		gb := bounds
-		if fill.TileRect.L != 0 || fill.TileRect.T != 0 || fill.TileRect.R != 0 || fill.TileRect.B != 0 {
+		if hasTileRect {
 			bw, bh := bounds.Width(), bounds.Height()
 			x0 := bounds.Min.X + bw*fill.TileRect.L
 			y0 := bounds.Min.Y + bh*fill.TileRect.T
@@ -654,15 +793,34 @@ func dmlFillToScenePaint(fill dmlFill, bounds gfxgo.Rect, theme *themeData, clrM
 		}
 		rad := fill.GradAngle * math.Pi / 180.0
 		dx, dy := math.Cos(rad), math.Sin(rad)
+		if !fill.HasGradScaled || fill.GradScaled {
+			sx, sy := dx/w, dy/h
+			norm := math.Hypot(sx, sy)
+			if norm > 1e-9 {
+				dx, dy = sx/norm, sy/norm
+			}
+		}
 		halfLen := 0.5 * (math.Abs(w*dx) + math.Abs(h*dy))
 		if halfLen <= 1e-6 {
 			halfLen = 0.5
 		}
-		return applyRotFlag(LinearScenePaint(
+		p := LinearScenePaint(
 			gfxgo.Pt(cx-dx*halfLen, cy-dy*halfLen),
 			gfxgo.Pt(cx+dx*halfLen, cy+dy*halfLen),
 			stops,
-		))
+		)
+		p.Bounds = bounds
+		if hasTileRect {
+			p.TileRect = gb
+		}
+		flipMode := strings.ToLower(strings.TrimSpace(fill.GradFlip))
+		if flipMode == "x" || flipMode == "y" || flipMode == "xy" {
+			p.GradFlip = flipMode
+			p.Spread = gfxgo.SpreadReflect
+		} else if hasTileRect {
+			p.Spread = gfxgo.SpreadRepeat
+		}
+		return applyRotFlag(p)
 	case dmlFillPathGrad:
 		stops := resolveDMLGradStops(fill.GradStops, theme, clrMap, phColor)
 		if len(stops) == 0 {
@@ -671,22 +829,44 @@ func dmlFillToScenePaint(fill dmlFill, bounds gfxgo.Rect, theme *themeData, clrM
 		if len(stops) == 1 {
 			return SolidScenePaint(stops[0].Color)
 		}
+		hasTileRect := fill.TileRect.L != 0 || fill.TileRect.T != 0 || fill.TileRect.R != 0 || fill.TileRect.B != 0
+		gb := bounds
+		if hasTileRect {
+			bw, bh := bounds.Width(), bounds.Height()
+			x0 := bounds.Min.X + bw*fill.TileRect.L
+			y0 := bounds.Min.Y + bh*fill.TileRect.T
+			x1 := bounds.Max.X - bw*fill.TileRect.R
+			y1 := bounds.Max.Y - bh*fill.TileRect.B
+			if x1 > x0 && y1 > y0 {
+				gb = gfxgo.Rect{Min: gfxgo.Pt(x0, y0), Max: gfxgo.Pt(x1, y1)}
+			}
+		}
+		flipMode := strings.ToLower(strings.TrimSpace(fill.GradFlip))
 		ft := fill.FillToRect
 		if fill.PathType == "rect" || fill.PathType == "shape" {
-			return applyRotFlag(PathGradientScenePaint(bounds, [4]float64{ft.L, ft.T, ft.R, ft.B}, fill.PathType, stops))
+			p := PathGradientScenePaint(bounds, [4]float64{ft.L, ft.T, ft.R, ft.B}, fill.PathType, stops)
+			if hasTileRect {
+				p.TileRect = gb
+				p.Spread = gfxgo.SpreadRepeat
+			}
+			if flipMode == "x" || flipMode == "y" || flipMode == "xy" {
+				p.GradFlip = flipMode
+				p.Spread = gfxgo.SpreadReflect
+			}
+			return applyRotFlag(p)
 		}
-		w, h := bounds.Width(), bounds.Height()
-		cx, cy := bounds.Center().X, bounds.Center().Y
+		w, h := gb.Width(), gb.Height()
+		cx, cy := gb.Center().X, gb.Center().Y
 		if ft.L != 0 || ft.T != 0 || ft.R != 0 || ft.B != 0 {
 			fx := clamp01(0.5 * (ft.L + (1.0 - ft.R)))
 			fy := clamp01(0.5 * (ft.T + (1.0 - ft.B)))
-			cx = bounds.Min.X + w*fx
-			cy = bounds.Min.Y + h*fy
+			cx = gb.Min.X + w*fx
+			cy = gb.Min.Y + h*fy
 		}
 		center := gfxgo.Pt(cx, cy)
 		r := math.Max(
-			math.Max(center.Dist(bounds.Min), center.Dist(bounds.Max)),
-			math.Max(center.Dist(gfxgo.Pt(bounds.Max.X, bounds.Min.Y)), center.Dist(gfxgo.Pt(bounds.Min.X, bounds.Max.Y))),
+			math.Max(center.Dist(gb.Min), center.Dist(gb.Max)),
+			math.Max(center.Dist(gfxgo.Pt(gb.Max.X, gb.Min.Y)), center.Dist(gfxgo.Pt(gb.Min.X, gb.Max.Y))),
 		)
 		if r <= 1e-6 {
 			r = 1
@@ -695,6 +875,17 @@ func dmlFillToScenePaint(fill dmlFill, bounds gfxgo.Rect, theme *themeData, clrM
 		p.Bounds = bounds
 		p.FillToRect = [4]float64{ft.L, ft.T, ft.R, ft.B}
 		p.PathType = fill.PathType
+		if p.PathType == "" {
+			p.PathType = "circle"
+		}
+		if hasTileRect {
+			p.TileRect = gb
+			p.Spread = gfxgo.SpreadRepeat
+		}
+		if flipMode == "x" || flipMode == "y" || flipMode == "xy" {
+			p.GradFlip = flipMode
+			p.Spread = gfxgo.SpreadReflect
+		}
 		return applyRotFlag(p)
 	case dmlFillPattern:
 		fg, hasFG := theme.resolveColor(fill.Color, clrMap, phColor)
@@ -788,7 +979,7 @@ func dmlStrokeToSceneStroke(st dmlStroke, bounds gfxgo.Rect, theme *themeData, c
 // 返回: *SceneImageEffects 场景图像特效配置，无特效且不平铺时返回nil
 func dmlBlipEffectsToSceneImageEffects(fill dmlFill, theme *themeData, clrMap map[string]string, phColor *gfxgo.Color) *SceneImageEffects {
 	be := fill.BlipEffects
-	has := be.HasAlphaMod || be.LumBright != 0 || be.LumContrast != 0 || be.Grayscale || be.HasBiLevel || be.HasClrChange || be.HasDuotone || be.HasClrRepl || be.HasTint || be.HasHSL || be.BlurRad > 0 || be.HasFillOverlay || be.HasAlphaBiLevel || be.AlphaInv || be.HasAlphaRepl || be.AlphaCeiling || be.AlphaFloor || be.HasBrightContrast || be.HasSaturation || be.HasColorTemp || be.HasSharpenSoften || be.HasBgRemoval || be.ArtisticEffect != "" || fill.Tile
+	has := len(be.Ops) > 0 || be.HasAlphaMod || be.LumBright != 0 || be.LumContrast != 0 || be.Grayscale || be.HasBiLevel || be.HasClrChange || be.HasDuotone || be.HasClrRepl || be.HasTint || be.HasHSL || be.BlurRad > 0 || be.HasFillOverlay || be.HasAlphaBiLevel || be.AlphaInv || be.HasAlphaRepl || be.AlphaCeiling || be.AlphaFloor || be.HasBrightContrast || be.HasSaturation || be.HasColorTemp || be.HasSharpenSoften || be.HasBgRemoval || be.ArtisticEffect != "" || fill.Tile
 	if !has {
 		return nil
 	}
@@ -869,6 +1060,62 @@ func dmlBlipEffectsToSceneImageEffects(fill dmlFill, theme *themeData, clrMap ma
 	if be.HasClrRepl {
 		if cr, ok := theme.resolveColor(be.ClrRepl, clrMap, phColor); ok {
 			eff.ColorReplace = &cr
+		}
+	}
+	if len(be.Ops) > 0 {
+		ops := make([]SceneImageEffectOp, 0, len(be.Ops))
+		for _, rawOp := range be.Ops {
+			op := SceneImageEffectOp{
+				Kind:               rawOp.Kind,
+				Alpha:              rawOp.Alpha,
+				Luminance:          rawOp.Luminance,
+				Contrast:           rawOp.Contrast,
+				Threshold:          rawOp.Threshold,
+				Hue:                rawOp.Hue,
+				Sat:                rawOp.Sat,
+				Lum:                rawOp.Lum,
+				Amount:             rawOp.Amount,
+				Radius:             rawOp.Radius,
+				Blend:              rawOp.Blend,
+				Rect:               dmlSrcRectToCrop(rawOp.Rect),
+				ArtisticEffect:     rawOp.ArtisticEffect,
+				ArtisticTrans:      rawOp.ArtisticTrans,
+				ArtisticRadius:     rawOp.ArtisticRadius,
+				ArtisticAmount:     rawOp.ArtisticAmount,
+				ArtisticScale:      rawOp.ArtisticScale,
+				ArtisticCrackSpace: rawOp.ArtisticCrackSpace,
+			}
+			if rawOp.HasGrow {
+				gv := rawOp.Grow
+				op.Grow = &gv
+			}
+			switch rawOp.Kind {
+			case "clrChange":
+				cf, okF := theme.resolveColor(rawOp.ColorFrom, clrMap, phColor)
+				ct, okT := theme.resolveColor(rawOp.ColorTo, clrMap, phColor)
+				if !okF || !okT {
+					continue
+				}
+				op.ColorFrom = &cf
+				op.ColorTo = &ct
+			case "duotone":
+				c0, ok0 := theme.resolveColor(rawOp.Duotone[0], clrMap, phColor)
+				c1, ok1 := theme.resolveColor(rawOp.Duotone[1], clrMap, phColor)
+				if !ok0 || !ok1 {
+					continue
+				}
+				op.Duotone = [2]gfxgo.Color{c0, c1}
+			case "clrRepl", "fillOverlay":
+				c, ok := theme.resolveColor(rawOp.Color, clrMap, phColor)
+				if !ok {
+					continue
+				}
+				op.Color = &c
+			}
+			ops = append(ops, op)
+		}
+		if len(ops) > 0 {
+			eff.Ops = ops
 		}
 	}
 	return eff
@@ -1025,6 +1272,7 @@ func dmlGroupFillToScenePaint(grpFill dmlFill, childLocalBounds gfxgo.Rect, chil
 	case ScenePaintLinear:
 		p.Start = inv.TransformPoint(p.Start)
 		p.End = inv.TransformPoint(p.End)
+		p.Bounds = groupBounds.Transform(inv)
 	case ScenePaintRadial:
 		p.Start = inv.TransformPoint(p.Start)
 		p.End = inv.TransformPoint(p.End)
@@ -1035,8 +1283,14 @@ func dmlGroupFillToScenePaint(grpFill dmlFill, childLocalBounds gfxgo.Rect, chil
 			p.StartRadius *= sc
 		}
 		p.Bounds = groupBounds.Transform(inv)
+	case ScenePaintSweep:
+		p.Start = inv.TransformPoint(p.Start)
+		p.Bounds = groupBounds.Transform(inv)
 	case ScenePaintPathGradient, ScenePaintImage:
 		p.Bounds = groupBounds.Transform(inv)
+	}
+	if !p.TileRect.Empty() {
+		p.TileRect = p.TileRect.Transform(inv)
 	}
 	return p
 }
@@ -1267,6 +1521,10 @@ func dmlShapeToSceneElementsWithGroup(sp dmlShapeProps, grpFill dmlFill, childTo
 	hasTangents := false
 	if hasHead || hasTail {
 		headTip, headDir, tailTip, tailDir, hasTangents = pathEndTangents(mergedPath)
+		if hasTangents && stroke != nil {
+			stroke.HeadEnd = nil
+			stroke.TailEnd = nil
+		}
 	}
 	for idx, part := range parts {
 		if part.Path.Empty() {
@@ -1295,6 +1553,12 @@ func dmlShapeToSceneElementsWithGroup(sp dmlShapeProps, grpFill dmlFill, childTo
 		}
 		if use3DFrontProj {
 			drawPath = dmlProject3DFrontPathWithZ(drawPath, sp.Scene3D, sp.Shape3D.Z, mergedBounds)
+			if partFill.Kind != ScenePaintNone && partFill.Kind != ScenePaintSolid {
+				if hm, ok := dmlProject3DQuadMatrix(mergedBounds, sp.Scene3D, sp.Shape3D.Z); ok && !hm.IsIdentity() {
+					hmCopy := hm
+					partFill.Homography = &hmCopy
+				}
+			}
 		}
 		var partEff *SceneEffects
 		if effects != nil && len(parts) == 1 && idx == 0 && len(out) == 0 && !hasHead && !hasTail {
@@ -1451,6 +1715,38 @@ func cloneSceneImageEffectsPtr(e *SceneImageEffects) *SceneImageEffects {
 		c := *e.FillOverlayColor
 		cp.FillOverlayColor = &c
 	}
+	if len(e.Ops) > 0 {
+		ops := make([]SceneImageEffectOp, len(e.Ops))
+		for i, op := range e.Ops {
+			cop := op
+			if op.ColorFrom != nil {
+				c := *op.ColorFrom
+				cop.ColorFrom = &c
+			}
+			if op.ColorTo != nil {
+				c := *op.ColorTo
+				cop.ColorTo = &c
+			}
+			if op.ColorKeyHigh != nil {
+				c := *op.ColorKeyHigh
+				cop.ColorKeyHigh = &c
+			}
+			if op.Color != nil {
+				c := *op.Color
+				cop.Color = &c
+			}
+			if op.ColorMatrix != nil {
+				m := *op.ColorMatrix
+				cop.ColorMatrix = &m
+			}
+			if op.Grow != nil {
+				v := *op.Grow
+				cop.Grow = &v
+			}
+			ops[i] = cop
+		}
+		cp.Ops = ops
+	}
 	return &cp
 }
 
@@ -1501,6 +1797,10 @@ func cloneScenePaint(p ScenePaint) ScenePaint {
 		v := *p.RotWithShape
 		p.RotWithShape = &v
 	}
+	if p.Homography != nil {
+		m := *p.Homography
+		p.Homography = &m
+	}
 	return p
 }
 
@@ -1534,6 +1834,276 @@ func cloneSceneStrokePtr(s *SceneStroke) *SceneStroke {
 	return &cp
 }
 
+// cloneDrawing3DScenePtr 深拷贝Drawing3DScene指针及其可选Backdrop配置
+// 入参: s 源三维场景配置指针
+// 返回: *Drawing3DScene 深拷贝后的三维场景配置指针
+func cloneDrawing3DScenePtr(s *Drawing3DScene) *Drawing3DScene {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	if s.Backdrop != nil {
+		bd := *s.Backdrop
+		cp.Backdrop = &bd
+	}
+	return &cp
+}
+
+// cloneDrawing3DShapePtr 深拷贝Drawing3DShape指针及其颜色指针字段
+// 入参: s 源三维形状配置指针
+// 返回: *Drawing3DShape 深拷贝后的三维形状配置指针
+func cloneDrawing3DShapePtr(s *Drawing3DShape) *Drawing3DShape {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	cp.ExtrusionColor = cloneColorPtr(s.ExtrusionColor)
+	cp.ContourColor = cloneColorPtr(s.ContourColor)
+	return &cp
+}
+
+// cloneSceneColorGlyphLayer 深拷贝单个COLR彩色字形图层及其画刷与前景色标记切片
+// 入参: l 源彩色字形图层
+// 返回: SceneColorGlyphLayer 深拷贝后的彩色字形图层
+func cloneSceneColorGlyphLayer(l SceneColorGlyphLayer) SceneColorGlyphLayer {
+	cp := l
+	cp.Paint = cloneScenePaintPtr(l.Paint)
+	if l.StopUseFg != nil {
+		flags := make([]bool, len(l.StopUseFg))
+		copy(flags, l.StopUseFg)
+		cp.StopUseFg = flags
+	}
+	return cp
+}
+
+// cloneScenePathPtr 深拷贝ScenePath指针及其画刷、描边与视觉效果
+// 入参: p 源矢量路径图元指针
+// 返回: *ScenePath 深拷贝后的矢量路径图元指针
+func cloneScenePathPtr(p *ScenePath) *ScenePath {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.Fill = cloneScenePaint(p.Fill)
+	cp.Stroke = cloneSceneStrokePtr(p.Stroke)
+	cp.Effects = cloneSceneEffectsPtr(p.Effects)
+	return &cp
+}
+
+// applyVariationCoordsToFace 将SceneGlyph中记录的[-1,1]归一化可变字体轴坐标应用至基础字体面，坐标未变时零开销直接返回
+// 入参: face 源字体面指针, coords [-1,1]归一化轴坐标切片
+// 返回: *basefont.Face 应用轴坐标后的字体面指针
+func applyVariationCoordsToFace(face *basefont.Face, coords []float32) *basefont.Face {
+	if face == nil || len(coords) == 0 || !face.IsVariable() {
+		return face
+	}
+	cur := face.NormalizedCoords()
+	if len(cur) == len(coords) {
+		same := true
+		for i, v := range coords {
+			if math.Abs(float64(v)-cur[i]) > 1e-5 {
+				same = false
+				break
+			}
+		}
+		if same {
+			return face
+		}
+	}
+	axes := face.VariationAxes()
+	if len(axes) == 0 {
+		return face
+	}
+	n := min(len(axes), len(coords))
+	axisMap := make(map[string]float64, n)
+	for i := 0; i < n; i++ {
+		ax := axes[i]
+		c := float64(coords[i])
+		if math.IsNaN(c) || math.IsInf(c, 0) {
+			c = 0
+		}
+		if c > 1 {
+			c = 1
+		} else if c < -1 {
+			c = -1
+		}
+		val := ax.DefaultValue
+		if c > 0 {
+			val = ax.DefaultValue + c*(ax.MaxValue-ax.DefaultValue)
+		} else if c < 0 {
+			val = ax.DefaultValue + c*(ax.DefaultValue-ax.MinValue)
+		}
+		axisMap[ax.Tag] = val
+	}
+	return face.WithVariation(axisMap)
+}
+
+// cloneSceneTextPtr 深拷贝SceneText指针及其字形、彩色图层、字体字节、画刷、描边与特性配置
+// 入参: t 源文本图元指针, fontBlobs 同页字体字节去重拷贝缓存, resolveFontBlob 可选跨页只读隔离字体字节解析回调
+// 返回: *SceneText 深拷贝后的文本图元指针
+func cloneSceneTextPtr(t *SceneText, fontBlobs map[sceneBlobRef][]byte, resolveFontBlob func([]byte) []byte) *SceneText {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	cp.Background = cloneColorPtr(t.Background)
+	cp.Fill = cloneScenePaintPtr(t.Fill)
+	cp.Stroke = cloneSceneStrokePtr(t.Stroke)
+	cp.UnderlineColor = cloneColorPtr(t.UnderlineColor)
+	cp.Effects = cloneSceneEffectsPtr(t.Effects)
+	cp.OpenType = cloneOpenTypeFeaturesPtr(t.OpenType)
+	if t.Glyphs != nil {
+		glyphs := make([]SceneGlyph, len(t.Glyphs))
+		for i, g := range t.Glyphs {
+			cg := g
+			if len(g.FontData) > 0 {
+				if resolveFontBlob != nil {
+					cg.FontData = resolveFontBlob(g.FontData)
+				} else {
+					ref := sceneBlobRef{ptr: &g.FontData[0], n: len(g.FontData)}
+					cloned, ok := fontBlobs[ref]
+					if !ok {
+						cloned = bytes.Clone(g.FontData)
+						fontBlobs[ref] = cloned
+					}
+					cg.FontData = cloned
+				}
+			} else if g.FontData != nil {
+				cg.FontData = []byte{}
+			}
+			if g.ColorLayers != nil {
+				layers := make([]SceneColorGlyphLayer, len(g.ColorLayers))
+				for li, cl := range g.ColorLayers {
+					layers[li] = cloneSceneColorGlyphLayer(cl)
+				}
+				cg.ColorLayers = layers
+			}
+			if g.BitmapData != nil {
+				cg.BitmapData = bytes.Clone(g.BitmapData)
+			}
+			if g.VariationCoords != nil {
+				vc := make([]float32, len(g.VariationCoords))
+				copy(vc, g.VariationCoords)
+				cg.VariationCoords = vc
+			}
+			glyphs[i] = cg
+		}
+		cp.Glyphs = glyphs
+	}
+	return &cp
+}
+
+// cloneSceneImagePtr 深拷贝SceneImage指针及其原始字节、特效与三维配置
+// 入参: img 源图像图元指针
+// 返回: *SceneImage 深拷贝后的图像图元指针
+func cloneSceneImagePtr(img *SceneImage) *SceneImage {
+	if img == nil {
+		return nil
+	}
+	cp := *img
+	if img.Data != nil {
+		cp.Data = bytes.Clone(img.Data)
+	}
+	cp.ImageEffects = cloneSceneImageEffectsPtr(img.ImageEffects)
+	cp.Effects = cloneSceneEffectsPtr(img.Effects)
+	cp.Scene3D = cloneDrawing3DScenePtr(img.Scene3D)
+	cp.Shape3D = cloneDrawing3DShapePtr(img.Shape3D)
+	return &cp
+}
+
+// cloneSceneClipPtr 深拷贝SceneClip裁剪配置指针
+// 入参: c 源裁剪配置指针
+// 返回: *SceneClip 深拷贝后的裁剪配置指针
+func cloneSceneClipPtr(c *SceneClip) *SceneClip {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	return &cp
+}
+
+// cloneSceneGroupPtr 深拷贝SceneGroup透明合成组指针及其视觉效果
+// 入参: g 源合成组指针
+// 返回: *SceneGroup 深拷贝后的合成组指针
+func cloneSceneGroupPtr(g *SceneGroup) *SceneGroup {
+	if g == nil {
+		return nil
+	}
+	cp := *g
+	cp.Effects = cloneSceneEffectsPtr(g.Effects)
+	return &cp
+}
+
+// clonePageSceneWithFontBlobs 完整深拷贝PageScene并支持按跨页只读隔离池复用只读原始字体字节以避免多页重复拷贝大字体
+// 入参: scene 源页面矢量语义场景, resolveFontBlob 可选跨页只读隔离字体字节解析回调
+// 返回: *PageScene 独立深拷贝后的页面场景
+func clonePageSceneWithFontBlobs(scene *PageScene, resolveFontBlob func([]byte) []byte) *PageScene {
+	if scene == nil {
+		return nil
+	}
+	cp := *scene
+	if scene.Elements != nil {
+		var fontBlobs map[sceneBlobRef][]byte
+		if resolveFontBlob == nil {
+			fontBlobs = make(map[sceneBlobRef][]byte, 4)
+		}
+		elems := make([]SceneElement, len(scene.Elements))
+		for i, el := range scene.Elements {
+			cel := SceneElement{Kind: el.Kind, SourceRef: el.SourceRef, BlendMode: el.BlendMode}
+			switch el.Kind {
+			case SceneElementPath:
+				cel.Path = cloneScenePathPtr(el.Path)
+			case SceneElementText:
+				cel.Text = cloneSceneTextPtr(el.Text, fontBlobs, resolveFontBlob)
+			case SceneElementImage:
+				cel.Image = cloneSceneImagePtr(el.Image)
+			case SceneElementClipPush:
+				cel.Clip = cloneSceneClipPtr(el.Clip)
+			case SceneElementGroupPush:
+				cel.Group = cloneSceneGroupPtr(el.Group)
+			}
+			elems[i] = cel
+		}
+		cp.Elements = elems
+	}
+	if scene.Links != nil {
+		links := make([]SceneLink, len(scene.Links))
+		copy(links, scene.Links)
+		cp.Links = links
+	}
+	if scene.Tables != nil {
+		tables := make([]SceneTable, len(scene.Tables))
+		for i, tb := range scene.Tables {
+			ctb := tb
+			if tb.ColWidths != nil {
+				cw := make([]float64, len(tb.ColWidths))
+				copy(cw, tb.ColWidths)
+				ctb.ColWidths = cw
+			}
+			if tb.RowHeights != nil {
+				rh := make([]float64, len(tb.RowHeights))
+				copy(rh, tb.RowHeights)
+				ctb.RowHeights = rh
+			}
+			if tb.Cells != nil {
+				cells := make([]SceneTableCell, len(tb.Cells))
+				for ci, cell := range tb.Cells {
+					cc := cell
+					cc.Background = cloneColorPtr(cell.Background)
+					for bi := 0; bi < 4; bi++ {
+						cc.Borders[bi] = cloneSceneStrokePtr(cell.Borders[bi])
+					}
+					cells[ci] = cc
+				}
+				ctb.Cells = cells
+			}
+			tables[i] = ctb
+		}
+		cp.Tables = tables
+	}
+	return &cp
+}
+
 // cloneSceneEffectsPtr 深拷贝SceneEffects指针及其包含的全部阴影、发光、柔边、倒影与模糊效果
 // 入参: e 源场景效果集合指针
 // 返回: *SceneEffects 深拷贝后的场景效果集合指针
@@ -1558,13 +2128,14 @@ func buildSceneGlyph(fonts *fontCatalog, pg positionedGlyph, xOffset float64, fa
 	return buildSceneGlyphWithWeight(fonts, pg, xOffset, family, 0, bold, italic)
 }
 
-// buildSceneGlyphWithWeight 按定位字形、100..900字重与字体目录构造SceneGlyph并按需提取彩色图层
+// buildSceneGlyphWithWeight 按定位字形、100..900字重与字体目录构造SceneGlyph并按需提取彩色图层、多码点簇与可变字体轴坐标
 // 入参: fonts 字体目录, pg 定位后的字形信息, xOffset 相对文本段起点的水平偏移, family 目标字体族名, weight 显式100..900字重, bold 是否粗体, italic 是否斜体
 // 返回: SceneGlyph 构造完成的场景字形
 func buildSceneGlyphWithWeight(fonts *fontCatalog, pg positionedGlyph, xOffset float64, family string, weight int, bold, italic bool) SceneGlyph {
 	sg := SceneGlyph{
 		Rune:       pg.Rune,
 		GID:        pg.GID,
+		Cluster:    pg.Cluster,
 		X:          xOffset + pg.X,
 		XOffset:    pg.XOffset,
 		YOffset:    pg.YOffset,
@@ -1585,6 +2156,13 @@ func buildSceneGlyphWithWeight(fonts *fontCatalog, pg positionedGlyph, xOffset f
 		sg.FontIndex = pg.Face.FaceIndex()
 		if pg.Face.Info.Family != "" {
 			sg.FontFamily = pg.Face.Info.Family
+		}
+		if nc := pg.Face.NormalizedCoords(); len(nc) > 0 {
+			vc := make([]float32, len(nc))
+			for i, v := range nc {
+				vc[i] = float32(v)
+			}
+			sg.VariationCoords = vc
 		}
 		if pg.Color != nil && len(pg.Color.ColorLayers) > 0 {
 			layers := make([]SceneColorGlyphLayer, 0, len(pg.Color.ColorLayers))
@@ -1720,7 +2298,8 @@ func materializeSceneElementsOutlines(elems []SceneElement) {
 				if !g.Outline.Empty() || g.face == nil || g.GID == 0 {
 					continue
 				}
-				if p, ok, err := g.face.Outline(g.GID); err == nil && ok {
+				f := applyVariationCoordsToFace(g.face, g.VariationCoords)
+				if p, ok, err := f.Outline(g.GID); err == nil && ok {
 					g.Outline = p
 				}
 			}
@@ -1730,102 +2309,473 @@ func materializeSceneElementsOutlines(elems []SceneElement) {
 				continue
 			}
 			if data := img.bitmap.encodePNG(nil); len(data) > 0 {
-				img.Data = data
+				img.Data = bytes.Clone(data)
 				if img.Format == "" {
 					img.Format = "png"
 				}
+				img.bitmap = nil
 			}
 		}
 	}
 }
 
-// materializePageSceneOutlines 为公开返回的PageScene惰性物化全部字形1-EM矢量轮廓与预解码位图字节，并在共享缓存场景下按需写时复制避免并发数据竞争
+// materializePageSceneOutlines 为公开返回的PageScene惰性物化全部字形1-EM矢量轮廓与预解码位图字节，并在共享缓存场景下返回完整深拷贝副本避免变更污染与并发数据竞争
 // 入参: scene 目标页面场景, shared 是否来自共享缓存只读场景
-// 返回: *PageScene 字形轮廓与位图数据物化完成的页面场景
+// 返回: *PageScene 字形轮廓与位图数据物化完成的安全隔离页面场景
 func materializePageSceneOutlines(scene *PageScene, shared bool) *PageScene {
+	return materializePageSceneOutlinesWithFontBlobs(scene, shared, nil)
+}
+
+// materializePageSceneOutlinesWithFontBlobs 为公开返回的PageScene惰性物化字形轮廓与位图并在共享缓存场景下经跨页只读字体池隔离深拷贝
+// 入参: scene 目标页面场景, shared 是否来自共享缓存只读场景, resolveFontBlob 可选跨页只读隔离字体字节解析回调
+// 返回: *PageScene 字形轮廓与位图数据物化完成的安全隔离页面场景
+func materializePageSceneOutlinesWithFontBlobs(scene *PageScene, shared bool, resolveFontBlob func([]byte) []byte) *PageScene {
 	if scene == nil {
 		return nil
 	}
-	if !shared {
-		materializeSceneElementsOutlines(scene.Elements)
-		return scene
+	if shared {
+		cp := clonePageSceneWithFontBlobs(scene, resolveFontBlob)
+		materializeSceneElementsOutlines(cp.Elements)
+		return cp
 	}
-	needClone := false
-	for i := range scene.Elements {
-		el := &scene.Elements[i]
-		switch el.Kind {
-		case SceneElementText:
-			if el.Text == nil {
-				continue
-			}
-			for j := range el.Text.Glyphs {
-				g := &el.Text.Glyphs[j]
-				if g.Outline.Empty() && g.face != nil && g.GID != 0 {
-					needClone = true
-					break
-				}
-			}
-		case SceneElementImage:
-			if el.Image != nil && len(el.Image.Data) == 0 && el.Image.bitmap != nil && el.Image.bitmap.surf != nil {
-				needClone = true
-			}
+	materializeSceneElementsOutlines(scene.Elements)
+	return scene
+}
+
+// sceneBidiMirrorRune 返回常用BiDi成对标点的镜像Unicode码点，无镜像映射时返回原码点
+// 入参: r Unicode码点
+// 返回: rune 镜像后的Unicode码点
+func sceneBidiMirrorRune(r rune) rune {
+	switch r {
+	case '(':
+		return ')'
+	case ')':
+		return '('
+	case '[':
+		return ']'
+	case ']':
+		return '['
+	case '{':
+		return '}'
+	case '}':
+		return '{'
+	case '<':
+		return '>'
+	case '>':
+		return '<'
+	case '«':
+		return '»'
+	case '»':
+		return '«'
+	case '‹':
+		return '›'
+	case '›':
+		return '‹'
+	case '（':
+		return '）'
+	case '）':
+		return '（'
+	case '《':
+		return '》'
+	case '》':
+		return '《'
+	case '「':
+		return '」'
+	case '」':
+		return '「'
+	case '【':
+		return '】'
+	case '】':
+		return '【'
+	default:
+		return r
+	}
+}
+
+// sceneClusterRunesMatch 检查逻辑码点切片从指定位置起是否匹配给定簇码点切片（支持RTL镜像标点容错）
+// 入参: runes 完整逻辑码点切片, pos 起始逻辑下标, target 待匹配簇码点切片, allowMirror 是否允许BiDi镜像标点匹配
+// 返回: bool 是否匹配
+func sceneClusterRunesMatch(runes []rune, pos int, target []rune, allowMirror bool) bool {
+	if pos < 0 || pos+len(target) > len(runes) {
+		return false
+	}
+	for i, tr := range target {
+		lr := runes[pos+i]
+		if lr == tr {
+			continue
 		}
-		if needClone {
+		if allowMirror && sceneBidiMirrorRune(lr) == tr {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// alignGlyphClustersToLogicalRunes 结合SceneGlyph.Cluster将可能包含合字、组合附标与BiDi视觉重排的字形水平区间精确映射到逻辑码点区间
+// 入参: runes 逻辑顺序Unicode码点切片, glyphs 定位后的场景字形切片, gStart 各字形水平起点, gEnd 各字形水平终点, fallbackX 默认起点横坐标, fallbackW 默认总宽度
+// 返回: []float64 逐逻辑码点起点横坐标, []float64 逐逻辑码点终点横坐标, bool 是否使用Cluster完成了映射
+func alignGlyphClustersToLogicalRunes(runes []rune, glyphs []SceneGlyph, gStart, gEnd []float64, fallbackX, fallbackW float64) ([]float64, []float64, bool) {
+	if len(runes) == 0 || len(glyphs) == 0 {
+		return nil, nil, false
+	}
+	hasCluster := false
+	for i := range glyphs {
+		if glyphs[i].Cluster != "" {
+			hasCluster = true
 			break
 		}
 	}
-	if !needClone {
-		return scene
+	if !hasCluster {
+		return nil, nil, false
 	}
-	cp := *scene
-	cp.Elements = make([]SceneElement, len(scene.Elements))
-	copy(cp.Elements, scene.Elements)
-	for i := range cp.Elements {
-		el := &cp.Elements[i]
-		switch el.Kind {
-		case SceneElementText:
-			if el.Text == nil {
-				continue
+	type glyphClusterSpan struct {
+		runes []rune
+		x0    float64
+		x1    float64
+	}
+	clusters := make([]glyphClusterSpan, 0, len(glyphs))
+	for i := range glyphs {
+		cl := glyphs[i].Cluster
+		if cl == "" {
+			if len(clusters) > 0 {
+				last := &clusters[len(clusters)-1]
+				if gStart[i] < last.x0 {
+					last.x0 = gStart[i]
+				}
+				if gEnd[i] > last.x1 {
+					last.x1 = gEnd[i]
+				}
 			}
-			hasMissing := false
-			for j := range el.Text.Glyphs {
-				g := &el.Text.Glyphs[j]
-				if g.Outline.Empty() && g.face != nil && g.GID != 0 {
-					hasMissing = true
+			continue
+		}
+		cr := []rune(cl)
+		if len(cr) == 0 {
+			continue
+		}
+		clusters = append(clusters, glyphClusterSpan{
+			runes: cr,
+			x0:    gStart[i],
+			x1:    gEnd[i],
+		})
+	}
+	if len(clusters) == 0 {
+		return nil, nil, false
+	}
+	n := len(runes)
+	rStart := make([]float64, n)
+	rEnd := make([]float64, n)
+	assigned := make([]bool, n)
+	assignCluster := func(rPos int, cs glyphClusterSpan) {
+		cnt := len(cs.runes)
+		if cnt == 1 {
+			rStart[rPos] = cs.x0
+			rEnd[rPos] = cs.x1
+			assigned[rPos] = true
+			return
+		}
+		w := cs.x1 - cs.x0
+		step := w / float64(cnt)
+		for k := 0; k < cnt; k++ {
+			rStart[rPos+k] = cs.x0 + float64(k)*step
+			rEnd[rPos+k] = cs.x0 + float64(k+1)*step
+			assigned[rPos+k] = true
+		}
+	}
+	allUnassigned := func(pos, cnt int) bool {
+		if pos < 0 || pos+cnt > n {
+			return false
+		}
+		for k := 0; k < cnt; k++ {
+			if assigned[pos+k] {
+				return false
+			}
+		}
+		return true
+	}
+	ci := 0
+	ri := 0
+	for ci < len(clusters) && ri < n {
+		if assigned[ri] {
+			ri++
+			continue
+		}
+		cl := clusters[ci]
+		if allUnassigned(ri, len(cl.runes)) && sceneClusterRunesMatch(runes, ri, cl.runes, false) {
+			assignCluster(ri, cl)
+			ri += len(cl.runes)
+			ci++
+			continue
+		}
+		bestEnd := -1
+		for end := ci + 1; end <= len(clusters); end++ {
+			pos := ri
+			ok := true
+			for k := end - 1; k >= ci; k-- {
+				cr := clusters[k].runes
+				if !allUnassigned(pos, len(cr)) || !sceneClusterRunesMatch(runes, pos, cr, true) {
+					ok = false
+					break
+				}
+				pos += len(cr)
+			}
+			if ok {
+				bestEnd = end
+			}
+		}
+		if bestEnd > ci {
+			pos := ri
+			for k := bestEnd - 1; k >= ci; k-- {
+				assignCluster(pos, clusters[k])
+				pos += len(clusters[k].runes)
+			}
+			ri = pos
+			ci = bestEnd
+			continue
+		}
+		found := -1
+		for cand := ri; cand < n; cand++ {
+			if allUnassigned(cand, len(cl.runes)) && sceneClusterRunesMatch(runes, cand, cl.runes, true) {
+				found = cand
+				break
+			}
+		}
+		if found < 0 {
+			for cand := 0; cand < ri; cand++ {
+				if allUnassigned(cand, len(cl.runes)) && sceneClusterRunesMatch(runes, cand, cl.runes, true) {
+					found = cand
 					break
 				}
 			}
-			if !hasMissing {
-				continue
+		}
+		if found >= 0 {
+			assignCluster(found, cl)
+		}
+		ci++
+	}
+	for ci < len(clusters) {
+		cl := clusters[ci]
+		for cand := 0; cand < n; cand++ {
+			if allUnassigned(cand, len(cl.runes)) && sceneClusterRunesMatch(runes, cand, cl.runes, true) {
+				assignCluster(cand, cl)
+				break
 			}
-			tCopy := *el.Text
-			tCopy.Glyphs = make([]SceneGlyph, len(el.Text.Glyphs))
-			copy(tCopy.Glyphs, el.Text.Glyphs)
-			for j := range tCopy.Glyphs {
-				g := &tCopy.Glyphs[j]
-				if !g.Outline.Empty() || g.face == nil || g.GID == 0 {
+		}
+		ci++
+	}
+	for pos := 0; pos < n; {
+		if assigned[pos] {
+			pos++
+			continue
+		}
+		endRun := pos + 1
+		for endRun < n && !assigned[endRun] {
+			endRun++
+		}
+		leftX := fallbackX
+		if pos > 0 {
+			leftX = rEnd[pos-1]
+		}
+		rightX := fallbackX + fallbackW
+		if endRun < n {
+			rightX = rStart[endRun]
+		}
+		if rightX < leftX {
+			leftX, rightX = rightX, leftX
+		}
+		segW := (rightX - leftX) / float64(endRun-pos)
+		for k := pos; k < endRun; k++ {
+			rStart[k] = leftX + float64(k-pos)*segW
+			rEnd[k] = leftX + float64(k-pos+1)*segW
+		}
+		pos = endRun
+	}
+	return rStart, rEnd, true
+}
+
+// computeSceneTextCharBounds 从SceneText的字形定位精确计算每个字符或字形簇在世界坐标系的边界矩形切片
+// 入参: t 场景文本图元, effMat 文本累计世界变换矩阵
+// 返回: []gfxgo.Rect 每个字符或簇的页面空间边界矩形切片
+func computeSceneTextCharBounds(t *SceneText, effMat gfxgo.Matrix) []gfxgo.Rect {
+	if t == nil || t.Text == "" {
+		return nil
+	}
+	hasMat := !effMat.IsZero() && !effMat.IsIdentity()
+	size := t.FontSize
+	if size <= 0 {
+		size = 11
+	}
+	scaleX := t.CharScaleX
+	if scaleX <= 0 {
+		scaleX = 1.0
+	}
+	h := t.Height
+	if h <= 0 {
+		h = size
+	}
+	vMode := t.VerticalMode
+	if t.Vertical && vMode == "" {
+		vMode = "eaVert"
+	}
+	isStackVert := t.Vertical && isVerticalStackMode(vMode) && !t.Kumimoji
+	if len(t.Glyphs) > 0 {
+		if isStackVert {
+			out := make([]gfxgo.Rect, 0, len(t.Glyphs))
+			curY := t.Y
+			colW := size * scaleX
+			for _, g := range t.Glyphs {
+				if isCombiningMarkRune(g.Rune) && len(out) > 0 {
 					continue
 				}
-				if p, ok, err := g.face.Outline(g.GID); err == nil && ok {
-					g.Outline = p
+				adv := g.Advance * scaleX
+				vm := resolveVerticalGlyphMetrics(g.face, g.GID, g.Rune, size, adv, vMode, t.Lang)
+				step := vm.Step
+				if g.RotatedVertical && adv > 0 && !vm.RotateLatin && !vm.UsedVertSub {
+					step = adv
+				}
+				gr := gfxgo.RectXYWH(t.X, curY, colW, step)
+				if hasMat {
+					gr = gr.Transform(effMat)
+				}
+				out = append(out, gr)
+				curY += step + t.CharSpacing
+			}
+			return out
+		}
+		runes := []rune(t.Text)
+		hasCluster := false
+		hasMultiOrReorder := false
+		if len(runes) > 0 {
+			for i, g := range t.Glyphs {
+				if g.Cluster != "" {
+					hasCluster = true
+					if utf8.RuneCountInString(g.Cluster) != 1 || i >= len(runes) || g.Rune != runes[i] {
+						hasMultiOrReorder = true
+					}
 				}
 			}
-			el.Text = &tCopy
-		case SceneElementImage:
-			if el.Image == nil || len(el.Image.Data) > 0 || el.Image.bitmap == nil || el.Image.bitmap.surf == nil {
+			if hasCluster && len(t.Glyphs) != len(runes) {
+				hasMultiOrReorder = true
+			}
+		}
+		if hasCluster && hasMultiOrReorder {
+			gStart := make([]float64, len(t.Glyphs))
+			gEnd := make([]float64, len(t.Glyphs))
+			spacingAcc := 0.0
+			seenBase := false
+			for i := range t.Glyphs {
+				g := &t.Glyphs[i]
+				isMark := isCombiningMarkRune(g.Rune)
+				if !isMark {
+					if seenBase {
+						spacingAcc += t.CharSpacing
+					}
+					seenBase = true
+				}
+				gx := t.X + g.X*scaleX + spacingAcc + g.XOffset*scaleX
+				gw := g.Advance * scaleX
+				if gw < 0 {
+					gw = 0
+				}
+				gStart[i] = gx
+				gEnd[i] = gx + gw
+			}
+			totW := t.Width
+			if totW <= 0 {
+				totW = size * 0.5 * float64(len(runes))
+			}
+			if rStart, rEnd, ok := alignGlyphClustersToLogicalRunes(runes, t.Glyphs, gStart, gEnd, t.X, totW); ok {
+				out := make([]gfxgo.Rect, len(runes))
+				for i := range runes {
+					gw := rEnd[i] - rStart[i]
+					if gw <= 0 {
+						gw = size * 0.5 * scaleX
+					}
+					gr := gfxgo.RectXYWH(rStart[i], t.Y, gw, h)
+					if hasMat {
+						gr = gr.Transform(effMat)
+					}
+					out[i] = gr
+				}
+				return out
+			}
+		}
+		out := make([]gfxgo.Rect, 0, len(t.Glyphs))
+		spacingAcc := 0.0
+		seenBase := false
+		for _, g := range t.Glyphs {
+			isMark := isCombiningMarkRune(g.Rune)
+			if isMark && len(out) > 0 {
 				continue
 			}
-			imgCopy := *el.Image
-			if data := imgCopy.bitmap.encodePNG(nil); len(data) > 0 {
-				imgCopy.Data = data
-				if imgCopy.Format == "" {
-					imgCopy.Format = "png"
+			if !isMark {
+				if seenBase {
+					spacingAcc += t.CharSpacing
 				}
+				seenBase = true
 			}
-			el.Image = &imgCopy
+			gx := t.X + g.X*scaleX + spacingAcc + g.XOffset*scaleX
+			gw := g.Advance * scaleX
+			if gw <= 0 {
+				gw = size * 0.5 * scaleX
+			}
+			gr := gfxgo.RectXYWH(gx, t.Y, gw, h)
+			if hasMat {
+				gr = gr.Transform(effMat)
+			}
+			out = append(out, gr)
+		}
+		if len(out) > 0 {
+			return out
 		}
 	}
-	return &cp
+	runes := []rune(t.Text)
+	if len(runes) == 0 {
+		return nil
+	}
+	out := make([]gfxgo.Rect, 0, len(runes))
+	if isStackVert {
+		colW := t.Width
+		if colW <= 0 {
+			colW = size * scaleX
+		}
+		if t.Height > 0 {
+			step := t.Height / float64(len(runes))
+			for i := range runes {
+				gr := gfxgo.RectXYWH(t.X, t.Y+float64(i)*step, colW, step)
+				if hasMat {
+					gr = gr.Transform(effMat)
+				}
+				out = append(out, gr)
+			}
+			return out
+		}
+		curY := t.Y
+		for _, r := range runes {
+			vm := resolveVerticalGlyphMetrics(nil, 0, r, size, size*0.5*scaleX, vMode, t.Lang)
+			step := vm.Step
+			gr := gfxgo.RectXYWH(t.X, curY, colW, step)
+			if hasMat {
+				gr = gr.Transform(effMat)
+			}
+			out = append(out, gr)
+			curY += step + t.CharSpacing
+		}
+		return out
+	}
+	totW := t.Width
+	if totW <= 0 {
+		totW = size * 0.5 * float64(len(runes))
+	}
+	step := totW / float64(len(runes))
+	for i := range runes {
+		gr := gfxgo.RectXYWH(t.X+float64(i)*step, t.Y, step, h)
+		if hasMat {
+			gr = gr.Transform(effMat)
+		}
+		out = append(out, gr)
+	}
+	return out
 }
 
 // AddPath 向页面场景追加矢量路径元素
@@ -1889,19 +2839,21 @@ func (s *PageScene) PopGroup() {
 	s.Elements = append(s.Elements, SceneElement{Kind: SceneElementGroupPop})
 }
 
-// GlyphOutline 返回当前字形的1-EM空间矢量轮廓路径，优先使用已物化轮廓否则按内置字体面或FontData惰性提取
+// GlyphOutline 返回当前字形的1-EM空间矢量轮廓路径，优先使用已物化轮廓否则按内置字体面或FontData与VariationCoords惰性提取
 // 返回: gfxgo.Path 1-EM矢量轮廓路径, bool 是否存在有效轮廓
 func (g SceneGlyph) GlyphOutline() (gfxgo.Path, bool) {
 	if !g.Outline.Empty() {
 		return g.Outline, true
 	}
 	if g.face != nil && g.GID != 0 {
-		if p, ok, err := g.face.Outline(g.GID); err == nil && ok {
+		f := applyVariationCoordsToFace(g.face, g.VariationCoords)
+		if p, ok, err := f.Outline(g.GID); err == nil && ok {
 			return p, true
 		}
 	}
 	if len(g.FontData) > 0 {
 		if face, err := basefont.Parse(g.FontData, g.FontIndex); err == nil {
+			face = applyVariationCoordsToFace(face, g.VariationCoords)
 			gid := g.GID
 			if gid == 0 && g.Rune != 0 {
 				if mapped, ok := face.GlyphID(g.Rune); ok {
@@ -1918,7 +2870,7 @@ func (g SceneGlyph) GlyphOutline() (gfxgo.Path, bool) {
 	return gfxgo.Path{}, false
 }
 
-// ExtractPageText 从页面场景中提取完整文本与复合组变换后的世界坐标定位信息
+// ExtractPageText 从页面场景按空间阅读顺序提取完整文本、复合组变换后的世界坐标边界与同行合理分隔
 // 返回: *PageText 页面结构化文本与定位片段集合
 func (s *PageScene) ExtractPageText() *PageText {
 	if s == nil {
@@ -1929,9 +2881,20 @@ func (s *PageScene) ExtractPageText() *PageText {
 		Width:  s.Width,
 		Height: s.Height,
 	}
-	var sb strings.Builder
-	var lastY float64
-	hasLast := false
+	type extractedTextItem struct {
+		run      PageTextRun
+		effSize  float64
+		midY     float64
+		minY     float64
+		minX     float64
+		rightX   float64
+		hasRight bool
+		tableID  string
+		tableRow int
+		tableCol int
+		order    int
+	}
+	items := make([]extractedTextItem, 0, 16)
 	matStack := make([]gfxgo.Matrix, 0, 8)
 	curMat := gfxgo.Identity()
 	for _, el := range s.Elements {
@@ -1962,31 +2925,143 @@ func (s *PageScene) ExtractPageText() *PageText {
 			if !effMat.IsZero() && !effMat.IsIdentity() {
 				bounds = bounds.Transform(effMat)
 			}
-			pt.Runs = append(pt.Runs, PageTextRun{
-				Text:       t.Text,
-				Bounds:     bounds,
-				FontFamily: t.FontFamily,
-				FontSize:   t.FontSize,
-				Bold:       t.Bold,
-				Italic:     t.Italic,
-				LinkURI:    t.LinkURI,
-			})
+			charBounds := computeSceneTextCharBounds(t, effMat)
 			effSize := t.FontSize
+			if !isFiniteFloat(effSize) || effSize <= 0 {
+				effSize = 11.0
+			}
 			if !effMat.IsZero() && !effMat.IsIdentity() {
 				ap := effMat.AffineParams()
-				if sy := math.Hypot(ap[2], ap[3]); sy > 1e-6 {
+				if sy := math.Hypot(ap[2], ap[3]); isFiniteFloat(sy) && sy > 1e-6 {
 					effSize *= sy
 				}
 			}
-			if hasLast {
-				lineTol := math.Max(effSize*0.5, 4.0)
-				if math.Abs(bounds.Min.Y-lastY) > lineTol {
-					sb.WriteByte('\n')
+			minY := bounds.Min.Y
+			if !isFiniteFloat(minY) {
+				minY = 0
+			}
+			maxY := bounds.Max.Y
+			if !isFiniteFloat(maxY) {
+				maxY = minY
+			}
+			minX := bounds.Min.X
+			if !isFiniteFloat(minX) {
+				minX = 0
+			}
+			rightX := bounds.Max.X
+			hasRight := isFiniteFloat(rightX) && t.Width > 0
+			if !hasRight && len(charBounds) > 0 {
+				maxCX := math.Inf(-1)
+				for _, cb := range charBounds {
+					if isFiniteFloat(cb.Max.X) && cb.Max.X > maxCX {
+						maxCX = cb.Max.X
+					}
+				}
+				if isFiniteFloat(maxCX) {
+					rightX = maxCX
+					hasRight = true
 				}
 			}
-			sb.WriteString(t.Text)
-			lastY = bounds.Min.Y
-			hasLast = true
+			items = append(items, extractedTextItem{
+				run: PageTextRun{
+					Text:       t.Text,
+					Bounds:     bounds,
+					CharBounds: charBounds,
+					FontFamily: t.FontFamily,
+					FontSize:   t.FontSize,
+					Bold:       t.Bold,
+					Italic:     t.Italic,
+					LinkURI:    t.LinkURI,
+				},
+				effSize:  effSize,
+				midY:     minY + 0.5*(maxY-minY),
+				minY:     minY,
+				minX:     minX,
+				rightX:   rightX,
+				hasRight: hasRight,
+				tableID:  t.TableID,
+				tableRow: t.TableRow,
+				tableCol: t.TableCol,
+				order:    len(items),
+			})
+		}
+	}
+	if len(items) == 0 {
+		return pt
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].midY != items[j].midY {
+			return items[i].midY < items[j].midY
+		}
+		if items[i].minX != items[j].minX {
+			return items[i].minX < items[j].minX
+		}
+		return items[i].order < items[j].order
+	})
+	type visualLine struct {
+		items   []extractedTextItem
+		refMinY float64
+		refMidY float64
+		refSize float64
+	}
+	lines := make([]visualLine, 0, len(items))
+	for _, it := range items {
+		if len(lines) > 0 {
+			last := &lines[len(lines)-1]
+			lineTol := math.Max(math.Min(last.refSize, it.effSize)*0.5, 4.0)
+			if math.Abs(it.minY-last.refMinY) <= lineTol || math.Abs(it.midY-last.refMidY) <= lineTol {
+				last.items = append(last.items, it)
+				if it.effSize > last.refSize {
+					last.refSize = it.effSize
+				}
+				continue
+			}
+		}
+		lines = append(lines, visualLine{
+			items:   []extractedTextItem{it},
+			refMinY: it.minY,
+			refMidY: it.midY,
+			refSize: it.effSize,
+		})
+	}
+	pt.Runs = make([]PageTextRun, 0, len(items))
+	var sb strings.Builder
+	for li := range lines {
+		lineItems := lines[li].items
+		if len(lineItems) > 1 {
+			sort.SliceStable(lineItems, func(i, j int) bool {
+				if lineItems[i].minX != lineItems[j].minX {
+					return lineItems[i].minX < lineItems[j].minX
+				}
+				return lineItems[i].order < lineItems[j].order
+			})
+		}
+		if li > 0 {
+			sb.WriteByte('\n')
+		}
+		for ii, it := range lineItems {
+			pt.Runs = append(pt.Runs, it.run)
+			if ii > 0 {
+				prev := lineItems[ii-1]
+				lastRune, _ := utf8.DecodeLastRuneInString(prev.run.Text)
+				firstRune, _ := utf8.DecodeRuneInString(it.run.Text)
+				if !unicode.IsSpace(lastRune) && !unicode.IsSpace(firstRune) {
+					needSpace := false
+					if prev.tableID != "" && it.tableID == prev.tableID && (prev.tableRow != it.tableRow || prev.tableCol != it.tableCol) {
+						needSpace = true
+					} else if prev.hasRight {
+						gap := it.minX - prev.rightX
+						spaceTol := math.Max(math.Min(prev.effSize, it.effSize)*0.22, 2.0)
+						if gap > spaceTol {
+							needSpace = true
+						}
+					}
+					if needSpace {
+						sb.WriteByte(' ')
+					}
+				}
+			}
+			sb.WriteString(it.run.Text)
 		}
 	}
 	pt.Text = sb.String()

@@ -16,6 +16,7 @@ package image
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -25,11 +26,25 @@ import (
 	"image/gif"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"math"
+	"math/bits"
 	"strings"
 
 	"github.com/xiaoqidun/gfxgo/svg"
 	"github.com/xiaoqidun/jxrgo"
+)
+
+// 解码像素、内部缓冲与压缩放大防护边界常量
+const (
+	maxDecodePixels             = uint64(1) << (25 + (^uint(0)>>63)*3)
+	maxDecodeAllocBytes         = uint64(1) << (27 + (^uint(0)>>63)*3)
+	maxUncheckedAmplifyPixels   = uint64(4) << 20
+	maxUncheckedAllocBytes      = uint64(4) << 20
+	maxAmplifyPixelsPerByte     = uint64(4096)
+	maxVP8LPackedPixelsPerByte  = uint64(8192)
+	maxVP8LAmplifyPixelsPerByte = maxVP8LPackedPixelsPerByte * 8
+	maxGzipMetafileBytes        = 64 << 20
 )
 
 // Info 保存图像格式、像素尺寸与物理DPI分辨率信息
@@ -66,18 +81,12 @@ func Detect(data []byte) string {
 	if (len(data) >= 4 && data[0] == 'I' && data[1] == 'I' && data[2] == 0xBC && (data[3] == 0x01 || data[3] == 0x00)) || (len(data) >= 8 && string(data[:8]) == "WMPHOTO\x00") {
 		return "jxr"
 	}
-	if len(data) >= 44 && binary.LittleEndian.Uint32(data[0:4]) == 1 && string(data[40:44]) == " EMF" {
-		return "emf"
+	if mf := detectRawMetafile(data); mf != "" {
+		return mf
 	}
-	if len(data) >= 22 && binary.LittleEndian.Uint32(data[0:4]) == 0x9AC6CDD7 {
-		return "wmf"
-	}
-	if len(data) >= 18 {
-		wType := binary.LittleEndian.Uint16(data[0:2])
-		wHdr := binary.LittleEndian.Uint16(data[2:4])
-		wVer := binary.LittleEndian.Uint16(data[4:6])
-		if (wType == 1 || wType == 2) && wHdr == 9 && (wVer == 0x0100 || wVer == 0x0300) {
-			return "wmf"
+	if isGzipData(data) {
+		if _, mf, ok := gunzipMetafileHeader(data); ok {
+			return mf
 		}
 	}
 	if isSVGData(data) {
@@ -105,6 +114,16 @@ func DecodeConfig(data []byte) (stdimg.Config, string, error) {
 // 入参: data 图像原始字节切片
 // 返回: Info 图像格式、尺寸与分辨率信息, error 探测或格式错误
 func Probe(data []byte) (Info, error) {
+	if isGzipData(data) {
+		hdr, format, ok := gunzipMetafileHeader(data)
+		if !ok {
+			return Info{}, fmt.Errorf("unsupported image format")
+		}
+		if format == "emf" {
+			return probeEMF(hdr), nil
+		}
+		return probeWMF(hdr), nil
+	}
 	format := Detect(data)
 	switch format {
 	case "png":
@@ -131,7 +150,11 @@ func Probe(data []byte) (Info, error) {
 		if err != nil {
 			return Info{}, err
 		}
-		return Info{Format: "gif", Width: cfg.Width, Height: cfg.Height}, nil
+		w, h, _, _, _, err := scanGIFFrameBounds(data, cfg.Width, cfg.Height)
+		if err != nil {
+			return Info{}, err
+		}
+		return Info{Format: "gif", Width: w, Height: h}, nil
 	case "bmp":
 		hdr, err := parseBMPHeader(data)
 		if err != nil {
@@ -156,17 +179,43 @@ func Probe(data []byte) (Info, error) {
 			return Info{}, err
 		}
 		w, h := doc.Width(), doc.Height()
-		if w <= 0 || h <= 0 {
+		if math.IsInf(w, 1) || math.IsInf(h, 1) {
+			return Info{}, fmt.Errorf("svg dimensions exceed limit")
+		}
+		if math.IsNaN(w) || math.IsInf(w, -1) || w <= 0 {
+			w = 0
+		}
+		if math.IsNaN(h) || math.IsInf(h, -1) || h <= 0 {
+			h = 0
+		}
+		if w == 0 || h == 0 {
 			if vb, ok := doc.ViewBox(); ok {
-				if w <= 0 {
-					w = vb.Max.X - vb.Min.X
+				if w == 0 {
+					vbW := vb.Max.X - vb.Min.X
+					if math.IsInf(vbW, 1) {
+						return Info{}, fmt.Errorf("svg dimensions exceed limit")
+					}
+					if !math.IsNaN(vbW) && !math.IsInf(vbW, -1) && vbW > 0 {
+						w = vbW
+					}
 				}
-				if h <= 0 {
-					h = vb.Max.Y - vb.Min.Y
+				if h == 0 {
+					vbH := vb.Max.Y - vb.Min.Y
+					if math.IsInf(vbH, 1) {
+						return Info{}, fmt.Errorf("svg dimensions exceed limit")
+					}
+					if !math.IsNaN(vbH) && !math.IsInf(vbH, -1) && vbH > 0 {
+						h = vbH
+					}
 				}
 			}
 		}
-		return Info{Format: "svg", Width: int(math.Round(w)), Height: int(math.Round(h))}, nil
+		iw, okW := roundSVGDim(w)
+		ih, okH := roundSVGDim(h)
+		if !okW || !okH {
+			return Info{}, fmt.Errorf("svg dimensions exceed limit")
+		}
+		return Info{Format: "svg", Width: iw, Height: ih}, nil
 	case "emf":
 		return probeEMF(data), nil
 	case "wmf":
@@ -184,6 +233,27 @@ func Decode(data []byte) (*stdimg.RGBA, Info, error) {
 	if err != nil {
 		return nil, Info{}, err
 	}
+	switch info.Format {
+	case "png", "jpeg", "bmp", "tiff", "webp", "jxr":
+		if derr := checkRasterStreamSize(info.Format, info.Width, info.Height, len(data)); derr != nil {
+			return nil, Info{}, derr
+		}
+	case "gif":
+		if derr := checkDecodeDimensions(info.Width, info.Height); derr != nil {
+			return nil, Info{}, derr
+		}
+		_, _, firstW, firstH, hasFrame, ferr := scanGIFFrameBounds(data, info.Width, info.Height)
+		if ferr != nil {
+			return nil, Info{}, ferr
+		}
+		if hasFrame {
+			if derr := checkRasterStreamSize("gif", firstW, firstH, len(data)); derr != nil {
+				return nil, Info{}, derr
+			}
+		}
+	default:
+		return nil, Info{}, fmt.Errorf("cannot raster decode format %q", info.Format)
+	}
 	var src stdimg.Image
 	switch info.Format {
 	case "png":
@@ -192,6 +262,10 @@ func Decode(data []byte) (*stdimg.RGBA, Info, error) {
 		src, err = jpeg.Decode(bytes.NewReader(data))
 		if err != nil {
 			return nil, Info{}, err
+		}
+		b := src.Bounds()
+		if derr := checkDecodeDimensions(b.Dx(), b.Dy()); derr != nil {
+			return nil, Info{}, derr
 		}
 		rgba := toRGBA(src)
 		_, _, orient := parseJPEGMetadata(data)
@@ -220,13 +294,18 @@ func Decode(data []byte) (*stdimg.RGBA, Info, error) {
 		}
 		defer dec.Close()
 		src, err = dec.DecodeDisplay(context.Background())
-	default:
-		return nil, Info{}, fmt.Errorf("cannot raster decode format %q", info.Format)
 	}
 	if err != nil {
 		return nil, Info{}, err
 	}
-	return toRGBA(src), info, nil
+	b := src.Bounds()
+	if derr := checkDecodeDimensions(b.Dx(), b.Dy()); derr != nil {
+		return nil, Info{}, derr
+	}
+	rgba := toRGBA(src)
+	info.Width = rgba.Bounds().Dx()
+	info.Height = rgba.Bounds().Dy()
+	return rgba, info, nil
 }
 
 // JPEGOrientation 解析JPEG字节流EXIF元数据中的方向编号(1-8)，缺失或默认时返回1
@@ -242,6 +321,66 @@ func JPEGOrientation(data []byte) int {
 // 返回: *stdimg.RGBA 方向对齐后的RGBA图像
 func ApplyOrientationRGBA(src *stdimg.RGBA, orientation int) *stdimg.RGBA {
 	return applyOrientationRGBA(src, orientation)
+}
+
+// isGzipData 判断字节切片头部是否具备Gzip魔数
+// 入参: data 待检测原始字节切片
+// 返回: bool 是否具备Gzip魔数
+func isGzipData(data []byte) bool {
+	return len(data) >= 10 && data[0] == 0x1F && data[1] == 0x8B
+}
+
+// detectRawMetafile 按未压缩EMF或WMF头部结构识别元文件格式
+// 入参: data 未压缩原始字节切片
+// 返回: string 识别到的元文件格式名("emf"或"wmf")，非元文件返回空串
+func detectRawMetafile(data []byte) string {
+	if len(data) >= 44 && binary.LittleEndian.Uint32(data[0:4]) == 1 && string(data[40:44]) == " EMF" {
+		return "emf"
+	}
+	if len(data) >= 22 && binary.LittleEndian.Uint32(data[0:4]) == 0x9AC6CDD7 {
+		return "wmf"
+	}
+	if len(data) >= 18 {
+		wType := binary.LittleEndian.Uint16(data[0:2])
+		wHdr := binary.LittleEndian.Uint16(data[2:4])
+		wVer := binary.LittleEndian.Uint16(data[4:6])
+		if (wType == 1 || wType == 2) && wHdr == 9 && (wVer == 0x0100 || wVer == 0x0300) {
+			return "wmf"
+		}
+	}
+	return ""
+}
+
+// gunzipMetafileHeader 受安全解压上限保护地解压Gzip压缩元文件探头并校验完整流不超限
+// 入参: data Gzip压缩字节切片
+// 返回: []byte 解压后的元文件头部探头字节, string 识别到的格式名("emf"或"wmf"), bool 是否为有效压缩元文件
+func gunzipMetafileHeader(data []byte) ([]byte, string, bool) {
+	if !isGzipData(data) {
+		return nil, "", false
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, "", false
+	}
+	defer zr.Close()
+	zr.Multistream(false)
+	var hdr [88]byte
+	n, rerr := io.ReadFull(zr, hdr[:])
+	if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
+		return nil, "", false
+	}
+	format := detectRawMetafile(hdr[:n])
+	if format == "" {
+		return nil, "", false
+	}
+	if rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
+		rem := int64(maxGzipMetafileBytes) - int64(n)
+		copied, cerr := io.CopyN(io.Discard, zr, rem+1)
+		if cerr != io.EOF || copied > rem {
+			return nil, "", false
+		}
+	}
+	return hdr[:n], format, true
 }
 
 // isSVGData 判断字节切片是否为SVG矢量文档
@@ -266,18 +405,219 @@ func isSVGData(data []byte) bool {
 	return false
 }
 
+// roundSVGDim 将非负有限SVG浮点维度安全舍入为平台int并拦截溢出
+// 入参: v 待转换浮点维度值
+// 返回: int 转换后的非负整数维度, bool 未发生溢出为true
+func roundSVGDim(v float64) (int, bool) {
+	if math.IsInf(v, 1) {
+		return 0, false
+	}
+	if math.IsNaN(v) || math.IsInf(v, -1) || v <= 0 {
+		return 0, true
+	}
+	r := math.Round(v)
+	if r >= float64(math.MaxInt) {
+		return 0, false
+	}
+	return int(r), true
+}
+
+// scanGIFFrameBounds 扫描GIF全部图像描述符校验帧宽高越界与单帧像素上限并返回有效画布及首帧尺寸
+// 入参: data GIF原始字节切片, screenW 逻辑屏幕宽度, screenH 逻辑屏幕高度
+// 返回: int 校验后的有效画布宽度, int 校验后的有效画布高度, int 首帧宽度, int 首帧高度, bool 是否存在图像帧, error 截断、非法块或帧越界错误
+func scanGIFFrameBounds(data []byte, screenW, screenH int) (int, int, int, int, bool, error) {
+	if len(data) < 13 {
+		return 0, 0, 0, 0, false, fmt.Errorf("truncated gif header")
+	}
+	pos := 13
+	if data[10]&0x80 != 0 {
+		gctSize := 3 * (1 << ((data[10] & 0x07) + 1))
+		if gctSize > len(data)-pos {
+			return 0, 0, 0, 0, false, fmt.Errorf("truncated gif global color table")
+		}
+		pos += gctSize
+	}
+	effW, effH := screenW, screenH
+	firstW, firstH := 0, 0
+	hasFrame := false
+	for pos < len(data) {
+		block := data[pos]
+		pos++
+		switch block {
+		case 0x3B:
+			return effW, effH, firstW, firstH, hasFrame, nil
+		case 0x21:
+			if pos >= len(data) {
+				return 0, 0, 0, 0, false, fmt.Errorf("truncated gif extension")
+			}
+			pos++
+			for {
+				if pos >= len(data) {
+					return 0, 0, 0, 0, false, fmt.Errorf("truncated gif extension")
+				}
+				sz := int(data[pos])
+				pos++
+				if sz == 0 {
+					break
+				}
+				if sz > len(data)-pos {
+					return 0, 0, 0, 0, false, fmt.Errorf("truncated gif extension")
+				}
+				pos += sz
+			}
+		case 0x2C:
+			if len(data)-pos < 9 {
+				return 0, 0, 0, 0, false, fmt.Errorf("truncated gif image descriptor")
+			}
+			left := int(binary.LittleEndian.Uint16(data[pos : pos+2]))
+			top := int(binary.LittleEndian.Uint16(data[pos+2 : pos+4]))
+			fw := int(binary.LittleEndian.Uint16(data[pos+4 : pos+6]))
+			fh := int(binary.LittleEndian.Uint16(data[pos+6 : pos+8]))
+			fPacked := data[pos+8]
+			pos += 9
+			if fw <= 0 || fh <= 0 {
+				return 0, 0, 0, 0, false, fmt.Errorf("invalid gif frame dimensions")
+			}
+			if err := checkDecodeDimensions(fw, fh); err != nil {
+				return 0, 0, 0, 0, false, err
+			}
+			right := left + fw
+			bottom := top + fh
+			if (screenW > 0 && right > screenW) || (screenH > 0 && bottom > screenH) {
+				return 0, 0, 0, 0, false, fmt.Errorf("gif frame bounds exceed logical screen")
+			}
+			if !hasFrame {
+				firstW, firstH, hasFrame = fw, fh, true
+			}
+			if screenW == 0 && right > effW {
+				effW = right
+			}
+			if screenH == 0 && bottom > effH {
+				effH = bottom
+			}
+			if fPacked&0x80 != 0 {
+				lctSize := 3 * (1 << ((fPacked & 0x07) + 1))
+				if lctSize > len(data)-pos {
+					return 0, 0, 0, 0, false, fmt.Errorf("truncated gif local color table")
+				}
+				pos += lctSize
+			}
+			if pos >= len(data) {
+				return 0, 0, 0, 0, false, fmt.Errorf("truncated gif image data")
+			}
+			pos++
+			for {
+				if pos >= len(data) {
+					return 0, 0, 0, 0, false, fmt.Errorf("truncated gif image data")
+				}
+				sz := int(data[pos])
+				pos++
+				if sz == 0 {
+					break
+				}
+				if sz > len(data)-pos {
+					return 0, 0, 0, 0, false, fmt.Errorf("truncated gif image data")
+				}
+				pos += sz
+			}
+		default:
+			return 0, 0, 0, 0, false, fmt.Errorf("invalid gif block type 0x%02x", block)
+		}
+	}
+	return effW, effH, firstW, firstH, hasFrame, nil
+}
+
+// mulUint64 执行无符号64位安全乘法并返回是否未发生溢出
+// 入参: a 左操作数, b 右操作数
+// 返回: uint64 乘积, bool 未溢出为true
+func mulUint64(a, b uint64) (uint64, bool) {
+	hi, lo := bits.Mul64(a, b)
+	return lo, hi == 0
+}
+
+// checkDecodeDimensions 校验待解码光栅图像尺寸在平台地址空间与像素安全上限内
+// 入参: w 图像像素宽度, h 图像像素高度
+// 返回: error 尺寸非法或超限错误
+func checkDecodeDimensions(w, h int) error {
+	if w <= 0 || h <= 0 {
+		return fmt.Errorf("invalid image dimensions")
+	}
+	pixels, ok := mulUint64(uint64(w), uint64(h))
+	if !ok || pixels > maxDecodePixels || pixels > uint64(math.MaxInt)/4 {
+		return fmt.Errorf("image dimensions %dx%d exceed limit", w, h)
+	}
+	return nil
+}
+
+// checkDecodeAmplification 防御极小输入在支持零比特放大的编码中触发超大缓冲OOM
+// 入参: w 图像像素宽度, h 图像像素高度, inputLen 压缩载荷字节长度, maxPixelsPerByte 每输入字节允许的最大像素数
+// 返回: error 极端放大或截断错误
+func checkDecodeAmplification(w, h, inputLen int, maxPixelsPerByte uint64) error {
+	if err := checkDecodeDimensions(w, h); err != nil {
+		return err
+	}
+	pixels := uint64(w) * uint64(h)
+	if pixels <= maxUncheckedAmplifyPixels {
+		return nil
+	}
+	if inputLen <= 0 {
+		return fmt.Errorf("truncated image data")
+	}
+	maxPx, ok := mulUint64(uint64(inputLen), maxPixelsPerByte)
+	if ok && pixels > maxPx {
+		return fmt.Errorf("image data too small for %dx%d", w, h)
+	}
+	return nil
+}
+
+// checkRasterStreamSize 在调用光栅解码前校验超大图像的理论最小流字节下界
+// 入参: format 图像格式名, w 图像像素宽度, h 图像像素高度, dataLen 输入字节长度
+// 返回: error 截断或超限错误
+func checkRasterStreamSize(format string, w, h, dataLen int) error {
+	if err := checkDecodeDimensions(w, h); err != nil {
+		return err
+	}
+	pixels := uint64(w) * uint64(h)
+	if pixels <= maxUncheckedAmplifyPixels {
+		return nil
+	}
+	n := uint64(dataLen)
+	switch format {
+	case "png":
+		minRow := (uint64(w)+7)/8 + 1
+		minRaw, ok := mulUint64(minRow, uint64(h))
+		maxOut, ok2 := mulUint64(n, 1032)
+		if !ok || (ok2 && minRaw > maxOut) {
+			return fmt.Errorf("truncated png image data")
+		}
+	case "jpeg":
+		maxPx, ok := mulUint64(n, 512)
+		if ok && pixels > maxPx {
+			return fmt.Errorf("truncated jpeg image data")
+		}
+	case "gif":
+		maxPx, ok := mulUint64(n, 4096)
+		if ok && pixels > maxPx {
+			return fmt.Errorf("truncated gif image data")
+		}
+	}
+	return nil
+}
+
 // parsePNGDPI 扫描PNG块并解析pHYs物理像素密度
 // 入参: data PNG原始字节切片
 // 返回: float64 水平DPI, float64 垂直DPI
 func parsePNGDPI(data []byte) (float64, float64) {
-	for pos := 8; pos+12 <= len(data); {
-		chunkLen := int(binary.BigEndian.Uint32(data[pos : pos+4]))
+	for pos := 8; len(data)-pos >= 12; {
+		rawLen := binary.BigEndian.Uint32(data[pos : pos+4])
 		chunkType := string(data[pos+4 : pos+8])
 		dataStart := pos + 8
-		dataEnd := dataStart + chunkLen
-		if chunkLen < 0 || dataEnd+4 > len(data) {
+		rem := uint64(len(data) - dataStart)
+		if uint64(rawLen) > rem || rem-uint64(rawLen) < 4 {
 			break
 		}
+		chunkLen := int(rawLen)
+		dataEnd := dataStart + chunkLen
 		if chunkType == "pHYs" && chunkLen == 9 {
 			ppuX := binary.BigEndian.Uint32(data[dataStart : dataStart+4])
 			ppuY := binary.BigEndian.Uint32(data[dataStart+4 : dataStart+8])
@@ -300,7 +640,8 @@ func parsePNGDPI(data []byte) (float64, float64) {
 func parseJPEGMetadata(data []byte) (float64, float64, int) {
 	var jfifX, jfifY, exifX, exifY float64
 	orientation := 1
-	for pos := 2; pos+2 <= len(data); {
+	hasExifOri := false
+	for pos := 2; len(data)-pos >= 2; {
 		if data[pos] != 0xFF {
 			break
 		}
@@ -318,33 +659,36 @@ func parseJPEGMetadata(data []byte) (float64, float64, int) {
 		if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8) {
 			continue
 		}
-		if pos+2 > len(data) {
+		if len(data)-pos < 2 {
 			break
 		}
 		segLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
-		if segLen < 2 || pos+segLen > len(data) {
+		if segLen < 2 || segLen > len(data)-pos {
 			break
 		}
 		payload := data[pos+2 : pos+segLen]
 		pos += segLen
 		if marker == 0xE0 && len(payload) >= 12 && string(payload[:5]) == "JFIF\x00" {
-			units := payload[7]
-			xd := binary.BigEndian.Uint16(payload[8:10])
-			yd := binary.BigEndian.Uint16(payload[10:12])
-			if xd > 0 && yd > 0 {
-				if units == 1 {
-					jfifX, jfifY = float64(xd), float64(yd)
-				} else if units == 2 {
-					jfifX, jfifY = float64(xd)*2.54, float64(yd)*2.54
+			if jfifX <= 0 || jfifY <= 0 {
+				units := payload[7]
+				xd := binary.BigEndian.Uint16(payload[8:10])
+				yd := binary.BigEndian.Uint16(payload[10:12])
+				if xd > 0 && yd > 0 {
+					if units == 1 {
+						jfifX, jfifY = float64(xd), float64(yd)
+					} else if units == 2 {
+						jfifX, jfifY = float64(xd)*2.54, float64(yd)*2.54
+					}
 				}
 			}
 		} else if marker == 0xE1 && len(payload) >= 14 && string(payload[:6]) == "Exif\x00\x00" {
-			ex, ey, ori := parseExifMeta(payload[6:])
-			if ex > 0 && ey > 0 {
+			ex, ey, ori, hasOri := parseExifMetaDetailed(payload[6:])
+			if (exifX <= 0 || exifY <= 0) && ex > 0 && ey > 0 {
 				exifX, exifY = ex, ey
 			}
-			if ori >= 1 && ori <= 8 {
+			if !hasExifOri && hasOri {
 				orientation = ori
+				hasExifOri = true
 			}
 		}
 	}
@@ -354,12 +698,12 @@ func parseJPEGMetadata(data []byte) (float64, float64, int) {
 	return jfifX, jfifY, orientation
 }
 
-// parseExifMeta 从EXIF TIFF IFD0中提取DPI分辨率及Orientation方向值(1-8)
+// parseExifMetaDetailed 从EXIF TIFF IFD0中提取DPI分辨率、Orientation方向值(1-8)及是否显式包含方向Tag
 // 入参: tiff EXIF载荷中的TIFF字节切片
-// 返回: float64 水平DPI, float64 垂直DPI, int EXIF方向编号(1-8)
-func parseExifMeta(tiff []byte) (float64, float64, int) {
+// 返回: float64 水平DPI, float64 垂直DPI, int EXIF方向编号(1-8), bool 是否显式存在合法Orientation字段
+func parseExifMetaDetailed(tiff []byte) (float64, float64, int, bool) {
 	if len(tiff) < 8 {
-		return 0, 0, 1
+		return 0, 0, 1, false
 	}
 	var bo binary.ByteOrder
 	switch string(tiff[:2]) {
@@ -368,66 +712,75 @@ func parseExifMeta(tiff []byte) (float64, float64, int) {
 	case "MM":
 		bo = binary.BigEndian
 	default:
-		return 0, 0, 1
+		return 0, 0, 1, false
 	}
 	if bo.Uint16(tiff[2:4]) != 42 {
-		return 0, 0, 1
+		return 0, 0, 1, false
 	}
-	ifdOff := int(bo.Uint32(tiff[4:8]))
-	if ifdOff < 8 || ifdOff+2 > len(tiff) {
-		return 0, 0, 1
+	n := uint64(len(tiff))
+	rawIFDOff := uint64(bo.Uint32(tiff[4:8]))
+	if rawIFDOff < 8 || rawIFDOff > n || n-rawIFDOff < 2 {
+		return 0, 0, 1, false
 	}
+	ifdOff := int(rawIFDOff)
 	count := int(bo.Uint16(tiff[ifdOff : ifdOff+2]))
 	var xRes, yRes float64
 	unit := uint16(2)
 	orientation := 1
+	hasOri := false
+	hasUnit := false
 	for i := 0; i < count; i++ {
-		off := ifdOff + 2 + i*12
-		if off+12 > len(tiff) {
+		off64 := rawIFDOff + 2 + uint64(i)*12
+		if off64 > n || n-off64 < 12 {
 			break
 		}
+		off := int(off64)
 		tag := bo.Uint16(tiff[off : off+2])
 		typ := bo.Uint16(tiff[off+2 : off+4])
+		valCount := bo.Uint32(tiff[off+4 : off+8])
 		switch tag {
 		case 0x0112:
-			if typ == 3 {
+			if typ == 3 && valCount == 1 && !hasOri {
 				v := int(bo.Uint16(tiff[off+8 : off+10]))
 				if v >= 1 && v <= 8 {
 					orientation = v
+					hasOri = true
 				}
 			}
 		case 0x011A, 0x011B:
-			if typ == 5 {
-				valOff := int(bo.Uint32(tiff[off+8 : off+12]))
-				if valOff >= 0 && valOff+8 <= len(tiff) {
+			if typ == 5 && valCount == 1 {
+				rawValOff := uint64(bo.Uint32(tiff[off+8 : off+12]))
+				if rawValOff <= n && n-rawValOff >= 8 {
+					valOff := int(rawValOff)
 					num := bo.Uint32(tiff[valOff : valOff+4])
 					den := bo.Uint32(tiff[valOff+4 : valOff+8])
 					if den > 0 {
 						v := float64(num) / float64(den)
-						if tag == 0x011A {
+						if tag == 0x011A && xRes == 0 {
 							xRes = v
-						} else {
+						} else if tag == 0x011B && yRes == 0 {
 							yRes = v
 						}
 					}
 				}
 			}
 		case 0x0128:
-			if typ == 3 {
+			if typ == 3 && valCount == 1 && !hasUnit {
 				unit = bo.Uint16(tiff[off+8 : off+10])
+				hasUnit = true
 			}
 		}
 	}
 	if xRes <= 0 || yRes <= 0 {
-		return 0, 0, orientation
+		return 0, 0, orientation, hasOri
 	}
 	if unit == 2 {
-		return xRes, yRes, orientation
+		return xRes, yRes, orientation, hasOri
 	}
 	if unit == 3 {
-		return xRes * 2.54, yRes * 2.54, orientation
+		return xRes * 2.54, yRes * 2.54, orientation, hasOri
 	}
-	return 0, 0, orientation
+	return 0, 0, orientation, hasOri
 }
 
 // applyOrientationRGBA 按EXIF/TIFF Orientation(1-8)对*image.RGBA执行旋转或翻转对齐
@@ -482,10 +835,10 @@ func probeEMF(data []byte) Info {
 	if len(data) < 88 {
 		return info
 	}
-	bLeft := int(int32(binary.LittleEndian.Uint32(data[8:12])))
-	bTop := int(int32(binary.LittleEndian.Uint32(data[12:16])))
-	bRight := int(int32(binary.LittleEndian.Uint32(data[16:20])))
-	bBottom := int(int32(binary.LittleEndian.Uint32(data[20:24])))
+	bLeft := int64(int32(binary.LittleEndian.Uint32(data[8:12])))
+	bTop := int64(int32(binary.LittleEndian.Uint32(data[12:16])))
+	bRight := int64(int32(binary.LittleEndian.Uint32(data[16:20])))
+	bBottom := int64(int32(binary.LittleEndian.Uint32(data[20:24])))
 	devW := binary.LittleEndian.Uint32(data[72:76])
 	devH := binary.LittleEndian.Uint32(data[76:80])
 	mmW := binary.LittleEndian.Uint32(data[80:84])
@@ -497,14 +850,22 @@ func probeEMF(data []byte) Info {
 		info.DPIY = float64(devH) * 25.4 / float64(mmH)
 	}
 	if bRight > bLeft && bBottom > bTop {
-		info.Width = bRight - bLeft
-		info.Height = bBottom - bTop
+		bw := bRight - bLeft
+		bh := bBottom - bTop
+		if bw > int64(math.MaxInt) {
+			bw = int64(math.MaxInt)
+		}
+		if bh > int64(math.MaxInt) {
+			bh = int64(math.MaxInt)
+		}
+		info.Width = int(bw)
+		info.Height = int(bh)
 		return info
 	}
-	fLeft := int32(binary.LittleEndian.Uint32(data[24:28]))
-	fTop := int32(binary.LittleEndian.Uint32(data[28:32]))
-	fRight := int32(binary.LittleEndian.Uint32(data[32:36]))
-	fBottom := int32(binary.LittleEndian.Uint32(data[36:40]))
+	fLeft := int64(int32(binary.LittleEndian.Uint32(data[24:28])))
+	fTop := int64(int32(binary.LittleEndian.Uint32(data[28:32])))
+	fRight := int64(int32(binary.LittleEndian.Uint32(data[32:36])))
+	fBottom := int64(int32(binary.LittleEndian.Uint32(data[36:40])))
 	if fRight > fLeft && fBottom > fTop {
 		dpiX, dpiY := info.DPIX, info.DPIY
 		if dpiX <= 0 {
@@ -513,8 +874,16 @@ func probeEMF(data []byte) Info {
 		if dpiY <= 0 {
 			dpiY = 96
 		}
-		info.Width = int(math.Round(float64(fRight-fLeft) / 2540.0 * dpiX))
-		info.Height = int(math.Round(float64(fBottom-fTop) / 2540.0 * dpiY))
+		fw := math.Round(float64(fRight-fLeft) / 2540.0 * dpiX)
+		fh := math.Round(float64(fBottom-fTop) / 2540.0 * dpiY)
+		if fw > float64(math.MaxInt) {
+			fw = float64(math.MaxInt)
+		}
+		if fh > float64(math.MaxInt) {
+			fh = float64(math.MaxInt)
+		}
+		info.Width = int(fw)
+		info.Height = int(fh)
 	}
 	return info
 }

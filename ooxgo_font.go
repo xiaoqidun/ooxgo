@@ -29,7 +29,7 @@ import (
 	basefont "github.com/xiaoqidun/ooxgo/internal/base/font"
 )
 
-// EOT内嵌字体格式魔数、版本、标志、合成粗斜体补偿比例及解析缓存上限常量
+// EOT内嵌字体格式魔数、版本、标志、合成粗斜体补偿比例及目录缓存上限常量
 const (
 	eotMagicNumber                   = 0x504C
 	eotVersion1                      = 0x00010000
@@ -41,6 +41,12 @@ const (
 	fontSyntheticBoldAdvanceRatio    = 0.032
 	fontSyntheticItalicOverhangRatio = 0.15
 	fontCatalogMaxParsedFaces        = 128
+	fontCatalogMaxResolveEntries     = 2048
+	fontCatalogMaxRuneEntries        = 4096
+	fontCatalogMaxVarFaceEntries     = 1024
+	fontCatalogMaxLineMetricsEntries = 2048
+	fontCatalogMaxStyleEntries       = 2048
+	fontCatalogMaxWarnedEntries      = 1024
 )
 
 // UAX #9双向算法字符方向类型枚举
@@ -70,96 +76,153 @@ const (
 	bidiPDI
 )
 
+// OpenType复杂脚本逐字形特征位掩码与阿拉伯语连接分类常量
+const (
+	otMaskIsol uint32 = 1 << iota
+	otMaskInit
+	otMaskMedi
+	otMaskFina
+	otMaskMed2
+	otMaskFin2
+	otMaskFin3
+	otMaskStch
+	otMaskJalt
+	otMaskRphf
+	otMaskRkrf
+	otMaskPref
+	otMaskBlwf
+	otMaskAbvf
+	otMaskHalf
+	otMaskPstf
+	otMaskVatu
+	otMaskCjct
+	otMaskCfar
+	arabJoinU uint8 = 0
+	arabJoinR uint8 = 1
+	arabJoinD uint8 = 2
+	arabJoinC uint8 = 3
+	arabJoinT uint8 = 4
+)
+
 // fontFamilyReplacer 移除字体族名规范化时忽略的空白与标点分隔符
 var fontFamilyReplacer = strings.NewReplacer(" ", "", "-", "", "_", "", ",", "", ".", "", "(", "", ")", "", "（", "", "）", "")
 
 // officeFontAliases 保存Office度量等价字体与中英字体族名双向映射表
 var officeFontAliases = map[string][]string{
-	"calibri":               {"Calibri", "Carlito", "DengXian", "Microsoft YaHei", "Liberation Sans", "Arial"},
-	"calibrilight":          {"Calibri Light", "Calibri", "Carlito", "DengXian", "Microsoft YaHei", "Liberation Sans"},
-	"aptos":                 {"Aptos", "Calibri", "Carlito", "DengXian", "Liberation Sans", "Arial"},
-	"aptosdisplay":          {"Aptos Display", "Aptos", "Calibri Light", "Calibri", "Carlito", "Arial"},
+	"calibri":               {"Calibri", "Carlito", "DengXian", "Microsoft YaHei", "Liberation Sans", "DejaVu Sans", "Noto Sans", "Arial"},
+	"calibrilight":          {"Calibri Light", "Calibri", "Carlito", "DengXian", "Microsoft YaHei", "Liberation Sans", "Noto Sans"},
+	"carlito":               {"Carlito", "Calibri", "Liberation Sans", "DejaVu Sans", "Noto Sans", "Arial"},
+	"aptos":                 {"Aptos", "Calibri", "Carlito", "DengXian", "Liberation Sans", "Noto Sans", "Arial"},
+	"aptosdisplay":          {"Aptos Display", "Aptos", "Calibri Light", "Calibri", "Carlito", "Liberation Sans", "Arial"},
 	"aptosnarrow":           {"Aptos Narrow", "Aptos", "Arial Narrow", "Calibri", "Liberation Sans"},
-	"aptosserif":            {"Aptos Serif", "Cambria", "Caladea", "Georgia", "Times New Roman", "Liberation Serif"},
-	"aptosmono":             {"Aptos Mono", "Consolas", "Courier New", "Liberation Mono", "DejaVu Sans Mono"},
-	"cambria":               {"Cambria", "Caladea", "SimSun", "Liberation Serif", "Times New Roman"},
-	"segoeui":               {"Segoe UI", "Segoe UI Variable", "Calibri", "Arial", "Liberation Sans", "DejaVu Sans"},
-	"segoeuivariable":       {"Segoe UI Variable", "Segoe UI", "Calibri", "Arial", "Liberation Sans"},
-	"bahnschrift":           {"Bahnschrift", "Segoe UI", "Arial", "Liberation Sans"},
-	"segoeuilight":          {"Segoe UI Light", "Segoe UI", "Calibri Light", "Arial"},
-	"segoeuisemilight":      {"Segoe UI Semilight", "Segoe UI Light", "Segoe UI", "Calibri"},
-	"segoeuisemibold":       {"Segoe UI Semibold", "Segoe UI", "Calibri", "Arial"},
-	"segoeuibold":           {"Segoe UI Bold", "Segoe UI", "Calibri", "Arial"},
-	"segoeuiblack":          {"Segoe UI Black", "Segoe UI Bold", "Segoe UI", "Arial Black"},
-	"arial":                 {"Arial", "Liberation Sans", "Helvetica", "DejaVu Sans"},
-	"helvetica":             {"Helvetica", "Arial", "Liberation Sans", "DejaVu Sans"},
-	"timesnewroman":         {"Times New Roman", "Liberation Serif", "Times", "DejaVu Serif"},
-	"times":                 {"Times", "Times New Roman", "Liberation Serif", "DejaVu Serif"},
-	"consolas":              {"Consolas", "Courier New", "Liberation Mono", "DejaVu Sans Mono"},
-	"couriernew":            {"Courier New", "Consolas", "Liberation Mono", "DejaVu Sans Mono"},
-	"courier":               {"Courier", "Courier New", "Liberation Mono", "DejaVu Sans Mono"},
-	"宋体":                    {"宋体", "SimSun", "NSimSun", "新宋体", "华文宋体", "STSong", "Noto Serif CJK SC"},
-	"simsun":                {"SimSun", "宋体", "NSimSun", "新宋体", "STSong", "华文宋体", "Noto Serif CJK SC"},
-	"新宋体":                   {"新宋体", "NSimSun", "SimSun", "宋体", "STSong"},
-	"nsimsun":               {"NSimSun", "新宋体", "SimSun", "宋体", "STSong"},
-	"仿宋":                    {"仿宋", "FangSong", "SimFang", "仿宋_GB2312", "FangSong_GB2312", "华文仿宋", "STFangsong"},
-	"fangsong":              {"FangSong", "仿宋", "SimFang", "仿宋_GB2312", "FangSong_GB2312", "STFangsong", "华文仿宋"},
-	"仿宋gb2312":              {"仿宋_GB2312", "FangSong_GB2312", "FangSong", "SimFang", "仿宋", "华文仿宋", "STFangsong"},
-	"fangsonggb2312":        {"FangSong_GB2312", "仿宋_GB2312", "FangSong", "SimFang", "仿宋", "STFangsong", "华文仿宋"},
-	"simfang":               {"SimFang", "FangSong", "仿宋", "仿宋_GB2312", "STFangsong"},
-	"楷体":                    {"楷体", "KaiTi", "SimKai", "楷体_GB2312", "KaiTi_GB2312", "华文楷体", "STKaiti"},
-	"kaiti":                 {"KaiTi", "楷体", "SimKai", "楷体_GB2312", "KaiTi_GB2312", "STKaiti", "华文楷体"},
-	"楷体gb2312":              {"楷体_GB2312", "KaiTi_GB2312", "KaiTi", "SimKai", "楷体", "华文楷体", "STKaiti"},
-	"kaitigb2312":           {"KaiTi_GB2312", "楷体_GB2312", "KaiTi", "SimKai", "楷体", "STKaiti", "华文楷体"},
-	"simkai":                {"SimKai", "KaiTi", "楷体", "楷体_GB2312", "STKaiti"},
-	"黑体":                    {"黑体", "SimHei", "华文黑体", "STHeiti", "Microsoft YaHei", "Noto Sans CJK SC"},
-	"simhei":                {"SimHei", "黑体", "STHeiti", "华文黑体", "Microsoft YaHei", "Noto Sans CJK SC"},
-	"微软雅黑":                  {"微软雅黑", "Microsoft YaHei", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", "SimHei"},
-	"microsoftyahei":        {"Microsoft YaHei", "微软雅黑", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", "SimHei"},
-	"微软雅黑light":             {"微软雅黑 Light", "Microsoft YaHei Light", "Microsoft YaHei UI Light", "微软雅黑", "Microsoft YaHei", "等线 Light"},
-	"microsoftyaheilight":   {"Microsoft YaHei Light", "微软雅黑 Light", "Microsoft YaHei UI Light", "Microsoft YaHei", "微软雅黑", "DengXian Light"},
-	"microsoftyaheiui":      {"Microsoft YaHei UI", "Microsoft YaHei", "微软雅黑", "PingFang SC", "Noto Sans CJK SC"},
-	"microsoftyaheiuilight": {"Microsoft YaHei UI Light", "Microsoft YaHei Light", "微软雅黑 Light", "Microsoft YaHei UI", "Microsoft YaHei"},
-	"等线":                    {"等线", "DengXian", "Microsoft YaHei", "SimHei", "Noto Sans CJK SC"},
-	"dengxian":              {"DengXian", "等线", "Microsoft YaHei", "SimHei", "Noto Sans CJK SC"},
-	"等线light":               {"等线 Light", "DengXian Light", "DengXian", "等线", "Microsoft YaHei"},
-	"dengxianlight":         {"DengXian Light", "等线 Light", "DengXian", "等线", "Microsoft YaHei"},
-	"方正小标宋简体":               {"方正小标宋简体", "FZXiaoBiaoSong-B05S", "方正小标宋_GBK", "小标宋", "SimSun", "宋体", "STSong"},
-	"方正小标宋gbk":              {"方正小标宋_GBK", "方正小标宋简体", "FZXiaoBiaoSong-B05S", "小标宋", "SimSun", "宋体", "STSong"},
-	"小标宋":                   {"方正小标宋简体", "FZXiaoBiaoSong-B05S", "小标宋", "SimSun", "宋体", "STSong"},
-	"fzxiaobiaosongb05s":    {"FZXiaoBiaoSong-B05S", "方正小标宋简体", "小标宋", "SimSun", "宋体", "STSong"},
-	"华文宋体":                  {"华文宋体", "STSong", "SimSun", "宋体", "Noto Serif CJK SC"},
-	"stsong":                {"STSong", "华文宋体", "SimSun", "宋体", "Noto Serif CJK SC"},
-	"华文仿宋":                  {"华文仿宋", "STFangsong", "FangSong", "仿宋", "SimFang"},
-	"stfangsong":            {"STFangsong", "华文仿宋", "FangSong", "仿宋", "SimFang"},
-	"华文楷体":                  {"华文楷体", "STKaiti", "KaiTi", "楷体", "SimKai"},
-	"stkaiti":               {"STKaiti", "华文楷体", "KaiTi", "楷体", "SimKai"},
-	"华文中宋":                  {"华文中宋", "STZhongsong", "STSong", "华文宋体", "SimSun", "宋体", "Noto Serif CJK SC"},
-	"stzhongsong":           {"STZhongsong", "华文中宋", "STSong", "华文宋体", "SimSun", "宋体", "Noto Serif CJK SC"},
-	"华文黑体":                  {"华文黑体", "STHeiti", "SimHei", "黑体", "Microsoft YaHei", "Noto Sans CJK SC"},
-	"stheiti":               {"STHeiti", "华文黑体", "SimHei", "黑体", "Microsoft YaHei", "Noto Sans CJK SC"},
-	"隶书":                    {"隶书", "LiSu", "华文隶书", "STLiti", "KaiTi", "SimSun"},
-	"lisu":                  {"LiSu", "隶书", "STLiti", "华文隶书", "KaiTi", "SimSun"},
-	"幼圆":                    {"幼圆", "YouYuan", "STYuanti", "Microsoft YaHei", "SimHei"},
-	"youyuan":               {"YouYuan", "幼圆", "STYuanti", "Microsoft YaHei", "SimHei"},
-	"思源黑体":                  {"思源黑体", "Source Han Sans SC", "Source Han Sans CN", "Noto Sans CJK SC", "Microsoft YaHei", "微软雅黑", "SimHei"},
-	"sourcehansanssc":       {"Source Han Sans SC", "思源黑体", "Source Han Sans CN", "Noto Sans CJK SC", "Microsoft YaHei", "微软雅黑", "SimHei"},
-	"sourcehansanscn":       {"Source Han Sans CN", "Source Han Sans SC", "思源黑体", "Noto Sans CJK SC", "Microsoft YaHei", "SimHei"},
-	"notosanscjksc":         {"Noto Sans CJK SC", "Source Han Sans SC", "思源黑体", "Microsoft YaHei", "微软雅黑", "SimHei"},
-	"思源宋体":                  {"思源宋体", "Source Han Serif SC", "Source Han Serif CN", "Noto Serif CJK SC", "SimSun", "宋体", "STSong"},
-	"sourcehanserifsc":      {"Source Han Serif SC", "思源宋体", "Source Han Serif CN", "Noto Serif CJK SC", "SimSun", "宋体", "STSong"},
-	"sourcehanserifcn":      {"Source Han Serif CN", "Source Han Serif SC", "思源宋体", "Noto Serif CJK SC", "SimSun", "宋体", "STSong"},
-	"notoserifcjksc":        {"Noto Serif CJK SC", "Source Han Serif SC", "思源宋体", "SimSun", "宋体", "STSong"},
-	"微軟正黑體":                 {"微軟正黑體", "Microsoft JhengHei", "Microsoft JhengHei UI", "PingFang TC", "Noto Sans CJK TC", "Microsoft YaHei"},
-	"微软正黑体":                 {"微軟正黑體", "Microsoft JhengHei", "Microsoft JhengHei UI", "PingFang TC", "Noto Sans CJK TC", "Microsoft YaHei"},
-	"microsoftjhenghei":     {"Microsoft JhengHei", "微軟正黑體", "Microsoft JhengHei UI", "PingFang TC", "Noto Sans CJK TC", "Microsoft YaHei"},
-	"microsoftjhengheiui":   {"Microsoft JhengHei UI", "Microsoft JhengHei", "微軟正黑體", "PingFang TC", "Noto Sans CJK TC"},
-	"新細明體":                  {"新細明體", "PMingLiU", "細明體", "MingLiU", "Noto Serif CJK TC", "SimSun"},
-	"新细明体":                  {"新細明體", "PMingLiU", "細明體", "MingLiU", "Noto Serif CJK TC", "SimSun"},
-	"pmingliu":              {"PMingLiU", "新細明體", "MingLiU", "細明體", "Noto Serif CJK TC", "SimSun"},
-	"細明體":                   {"細明體", "MingLiU", "PMingLiU", "新細明體", "Noto Serif CJK TC", "SimSun"},
-	"细明体":                   {"細明體", "MingLiU", "PMingLiU", "新細明體", "Noto Serif CJK TC", "SimSun"},
-	"mingliu":               {"MingLiU", "細明體", "PMingLiU", "新細明體", "Noto Serif CJK TC", "SimSun"},
+	"aptosserif":            {"Aptos Serif", "Cambria", "Caladea", "Georgia", "Times New Roman", "Liberation Serif", "Noto Serif"},
+	"aptosmono":             {"Aptos Mono", "Consolas", "Courier New", "Liberation Mono", "DejaVu Sans Mono", "Noto Sans Mono"},
+	"cambria":               {"Cambria", "Caladea", "SimSun", "Liberation Serif", "DejaVu Serif", "Noto Serif", "Times New Roman"},
+	"caladea":               {"Caladea", "Cambria", "Liberation Serif", "DejaVu Serif", "Noto Serif", "Times New Roman"},
+	"segoeui":               {"Segoe UI", "Segoe UI Variable", "Calibri", "Arial", "Liberation Sans", "DejaVu Sans", "Noto Sans"},
+	"segoeuivariable":       {"Segoe UI Variable", "Segoe UI", "Calibri", "Arial", "Liberation Sans", "Noto Sans"},
+	"bahnschrift":           {"Bahnschrift", "Segoe UI", "Arial", "Liberation Sans", "Noto Sans"},
+	"segoeuilight":          {"Segoe UI Light", "Segoe UI", "Calibri Light", "Arial", "Liberation Sans"},
+	"segoeuisemilight":      {"Segoe UI Semilight", "Segoe UI Light", "Segoe UI", "Calibri", "Liberation Sans"},
+	"segoeuisemibold":       {"Segoe UI Semibold", "Segoe UI", "Calibri", "Arial", "Liberation Sans"},
+	"segoeuibold":           {"Segoe UI Bold", "Segoe UI", "Calibri", "Arial", "Liberation Sans"},
+	"segoeuiblack":          {"Segoe UI Black", "Segoe UI Bold", "Segoe UI", "Arial Black", "Liberation Sans"},
+	"arial":                 {"Arial", "Liberation Sans", "Nimbus Sans", "FreeSans", "Helvetica", "DejaVu Sans", "Noto Sans"},
+	"helvetica":             {"Helvetica", "Arial", "Liberation Sans", "Nimbus Sans", "FreeSans", "DejaVu Sans", "Noto Sans"},
+	"liberationsans":        {"Liberation Sans", "Arial", "Helvetica", "Nimbus Sans", "FreeSans", "DejaVu Sans", "Noto Sans"},
+	"nimbussans":            {"Nimbus Sans", "Liberation Sans", "Helvetica", "Arial", "FreeSans", "DejaVu Sans"},
+	"freesans":              {"FreeSans", "Liberation Sans", "Nimbus Sans", "Arial", "DejaVu Sans", "Noto Sans"},
+	"dejavusans":            {"DejaVu Sans", "Liberation Sans", "Noto Sans", "Arial", "Helvetica"},
+	"notosans":              {"Noto Sans", "Liberation Sans", "DejaVu Sans", "Arial", "Helvetica"},
+	"verdana":               {"Verdana", "DejaVu Sans", "Liberation Sans", "Noto Sans", "Arial"},
+	"tahoma":                {"Tahoma", "DejaVu Sans", "Liberation Sans", "Noto Sans", "Arial"},
+	"trebuchetms":           {"Trebuchet MS", "Liberation Sans", "DejaVu Sans", "Noto Sans", "Arial"},
+	"timesnewroman":         {"Times New Roman", "Liberation Serif", "Nimbus Roman", "FreeSerif", "Times", "DejaVu Serif", "Noto Serif"},
+	"times":                 {"Times", "Times New Roman", "Liberation Serif", "Nimbus Roman", "FreeSerif", "DejaVu Serif", "Noto Serif"},
+	"georgia":               {"Georgia", "Gelasio", "Caladea", "Liberation Serif", "DejaVu Serif", "Noto Serif", "Times New Roman"},
+	"liberationserif":       {"Liberation Serif", "Times New Roman", "Nimbus Roman", "FreeSerif", "DejaVu Serif", "Noto Serif"},
+	"nimbusroman":           {"Nimbus Roman", "Liberation Serif", "Times New Roman", "FreeSerif", "DejaVu Serif"},
+	"freeserif":             {"FreeSerif", "Liberation Serif", "Nimbus Roman", "Times New Roman", "DejaVu Serif", "Noto Serif"},
+	"dejavuserif":           {"DejaVu Serif", "Liberation Serif", "Noto Serif", "Times New Roman"},
+	"notoserif":             {"Noto Serif", "Liberation Serif", "DejaVu Serif", "Times New Roman"},
+	"consolas":              {"Consolas", "Courier New", "Liberation Mono", "DejaVu Sans Mono", "Noto Sans Mono", "FreeMono"},
+	"couriernew":            {"Courier New", "Consolas", "Liberation Mono", "Nimbus Mono PS", "FreeMono", "DejaVu Sans Mono", "Noto Sans Mono"},
+	"courier":               {"Courier", "Courier New", "Liberation Mono", "Nimbus Mono PS", "FreeMono", "DejaVu Sans Mono"},
+	"liberationmono":        {"Liberation Mono", "Courier New", "Nimbus Mono PS", "FreeMono", "DejaVu Sans Mono", "Noto Sans Mono"},
+	"nimbusmonops":          {"Nimbus Mono PS", "Liberation Mono", "Courier New", "FreeMono", "DejaVu Sans Mono"},
+	"freemono":              {"FreeMono", "Liberation Mono", "Nimbus Mono PS", "Courier New", "DejaVu Sans Mono"},
+	"dejavusansmono":        {"DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono", "Consolas", "Courier New"},
+	"notosansmono":          {"Noto Sans Mono", "Liberation Mono", "DejaVu Sans Mono", "Consolas", "Courier New"},
+	"宋体":                    {"宋体", "SimSun", "NSimSun", "新宋体", "华文宋体", "STSong", "Noto Serif CJK SC", "AR PL UMing CN", "FandolSong"},
+	"simsun":                {"SimSun", "宋体", "NSimSun", "新宋体", "STSong", "华文宋体", "Noto Serif CJK SC", "AR PL UMing CN", "FandolSong"},
+	"新宋体":                   {"新宋体", "NSimSun", "SimSun", "宋体", "STSong", "AR PL UMing CN", "FandolSong"},
+	"nsimsun":               {"NSimSun", "新宋体", "SimSun", "宋体", "STSong", "AR PL UMing CN", "FandolSong"},
+	"arplumingcn":           {"AR PL UMing CN", "FandolSong", "Noto Serif CJK SC", "SimSun", "宋体", "STSong"},
+	"fandolsong":            {"FandolSong", "AR PL UMing CN", "Noto Serif CJK SC", "SimSun", "宋体", "STSong"},
+	"仿宋":                    {"仿宋", "FangSong", "SimFang", "仿宋_GB2312", "FangSong_GB2312", "华文仿宋", "STFangsong", "FandolFang", "AR PL UMing CN"},
+	"fangsong":              {"FangSong", "仿宋", "SimFang", "仿宋_GB2312", "FangSong_GB2312", "STFangsong", "华文仿宋", "FandolFang", "AR PL UMing CN"},
+	"仿宋gb2312":              {"仿宋_GB2312", "FangSong_GB2312", "FangSong", "SimFang", "仿宋", "华文仿宋", "STFangsong", "FandolFang", "AR PL UMing CN"},
+	"fangsonggb2312":        {"FangSong_GB2312", "仿宋_GB2312", "FangSong", "SimFang", "仿宋", "STFangsong", "华文仿宋", "FandolFang", "AR PL UMing CN"},
+	"simfang":               {"SimFang", "FangSong", "仿宋", "仿宋_GB2312", "STFangsong", "FandolFang", "AR PL UMing CN"},
+	"fandolfang":            {"FandolFang", "FangSong", "仿宋", "STFangsong", "AR PL UMing CN", "SimSun"},
+	"楷体":                    {"楷体", "KaiTi", "SimKai", "楷体_GB2312", "KaiTi_GB2312", "华文楷体", "STKaiti", "AR PL UKai CN", "FandolKai"},
+	"kaiti":                 {"KaiTi", "楷体", "SimKai", "楷体_GB2312", "KaiTi_GB2312", "STKaiti", "华文楷体", "AR PL UKai CN", "FandolKai"},
+	"楷体gb2312":              {"楷体_GB2312", "KaiTi_GB2312", "KaiTi", "SimKai", "楷体", "华文楷体", "STKaiti", "AR PL UKai CN", "FandolKai"},
+	"kaitigb2312":           {"KaiTi_GB2312", "楷体_GB2312", "KaiTi", "SimKai", "楷体", "STKaiti", "华文楷体", "AR PL UKai CN", "FandolKai"},
+	"simkai":                {"SimKai", "KaiTi", "楷体", "楷体_GB2312", "STKaiti", "AR PL UKai CN", "FandolKai"},
+	"arplukaicn":            {"AR PL UKai CN", "FandolKai", "KaiTi", "楷体", "STKaiti"},
+	"fandolkai":             {"FandolKai", "AR PL UKai CN", "KaiTi", "楷体", "STKaiti"},
+	"黑体":                    {"黑体", "SimHei", "华文黑体", "STHeiti", "Microsoft YaHei", "Noto Sans CJK SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "FandolHei"},
+	"simhei":                {"SimHei", "黑体", "STHeiti", "华文黑体", "Microsoft YaHei", "Noto Sans CJK SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "FandolHei"},
+	"wenquanyimicrohei":     {"WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "Noto Sans CJK SC", "FandolHei", "Microsoft YaHei", "SimHei"},
+	"wenquanyizenhei":       {"WenQuanYi Zen Hei", "WenQuanYi Micro Hei", "Noto Sans CJK SC", "FandolHei", "Microsoft YaHei", "SimHei"},
+	"fandolhei":             {"FandolHei", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "Noto Sans CJK SC", "SimHei", "Microsoft YaHei"},
+	"微软雅黑":                  {"微软雅黑", "Microsoft YaHei", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "FandolHei", "SimHei"},
+	"microsoftyahei":        {"Microsoft YaHei", "微软雅黑", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "FandolHei", "SimHei"},
+	"微软雅黑light":             {"微软雅黑 Light", "Microsoft YaHei Light", "Microsoft YaHei UI Light", "微软雅黑", "Microsoft YaHei", "等线 Light", "WenQuanYi Micro Hei"},
+	"microsoftyaheilight":   {"Microsoft YaHei Light", "微软雅黑 Light", "Microsoft YaHei UI Light", "Microsoft YaHei", "微软雅黑", "DengXian Light", "WenQuanYi Micro Hei"},
+	"microsoftyaheiui":      {"Microsoft YaHei UI", "Microsoft YaHei", "微软雅黑", "PingFang SC", "Noto Sans CJK SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei"},
+	"microsoftyaheiuilight": {"Microsoft YaHei UI Light", "Microsoft YaHei Light", "微软雅黑 Light", "Microsoft YaHei UI", "Microsoft YaHei", "WenQuanYi Micro Hei"},
+	"等线":                    {"等线", "DengXian", "Microsoft YaHei", "SimHei", "Noto Sans CJK SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "FandolHei"},
+	"dengxian":              {"DengXian", "等线", "Microsoft YaHei", "SimHei", "Noto Sans CJK SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "FandolHei"},
+	"等线light":               {"等线 Light", "DengXian Light", "DengXian", "等线", "Microsoft YaHei", "WenQuanYi Micro Hei"},
+	"dengxianlight":         {"DengXian Light", "等线 Light", "DengXian", "等线", "Microsoft YaHei", "WenQuanYi Micro Hei"},
+	"方正小标宋简体":               {"方正小标宋简体", "FZXiaoBiaoSong-B05S", "方正小标宋_GBK", "小标宋", "SimSun", "宋体", "STSong", "FandolSong", "AR PL UMing CN"},
+	"方正小标宋gbk":              {"方正小标宋_GBK", "方正小标宋简体", "FZXiaoBiaoSong-B05S", "小标宋", "SimSun", "宋体", "STSong", "FandolSong", "AR PL UMing CN"},
+	"小标宋":                   {"方正小标宋简体", "FZXiaoBiaoSong-B05S", "小标宋", "SimSun", "宋体", "STSong", "FandolSong", "AR PL UMing CN"},
+	"fzxiaobiaosongb05s":    {"FZXiaoBiaoSong-B05S", "方正小标宋简体", "小标宋", "SimSun", "宋体", "STSong", "FandolSong", "AR PL UMing CN"},
+	"华文宋体":                  {"华文宋体", "STSong", "SimSun", "宋体", "Noto Serif CJK SC", "AR PL UMing CN", "FandolSong"},
+	"stsong":                {"STSong", "华文宋体", "SimSun", "宋体", "Noto Serif CJK SC", "AR PL UMing CN", "FandolSong"},
+	"华文仿宋":                  {"华文仿宋", "STFangsong", "FangSong", "仿宋", "SimFang", "FandolFang", "AR PL UMing CN"},
+	"stfangsong":            {"STFangsong", "华文仿宋", "FangSong", "仿宋", "SimFang", "FandolFang", "AR PL UMing CN"},
+	"华文楷体":                  {"华文楷体", "STKaiti", "KaiTi", "楷体", "SimKai", "AR PL UKai CN", "FandolKai"},
+	"stkaiti":               {"STKaiti", "华文楷体", "KaiTi", "楷体", "SimKai", "AR PL UKai CN", "FandolKai"},
+	"华文中宋":                  {"华文中宋", "STZhongsong", "STSong", "华文宋体", "SimSun", "宋体", "Noto Serif CJK SC", "AR PL UMing CN", "FandolSong"},
+	"stzhongsong":           {"STZhongsong", "华文中宋", "STSong", "华文宋体", "SimSun", "宋体", "Noto Serif CJK SC", "AR PL UMing CN", "FandolSong"},
+	"华文黑体":                  {"华文黑体", "STHeiti", "SimHei", "黑体", "Microsoft YaHei", "Noto Sans CJK SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "FandolHei"},
+	"stheiti":               {"STHeiti", "华文黑体", "SimHei", "黑体", "Microsoft YaHei", "Noto Sans CJK SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "FandolHei"},
+	"隶书":                    {"隶书", "LiSu", "华文隶书", "STLiti", "KaiTi", "SimSun", "AR PL UKai CN", "FandolKai"},
+	"lisu":                  {"LiSu", "隶书", "STLiti", "华文隶书", "KaiTi", "SimSun", "AR PL UKai CN", "FandolKai"},
+	"幼圆":                    {"幼圆", "YouYuan", "STYuanti", "Microsoft YaHei", "SimHei", "WenQuanYi Micro Hei"},
+	"youyuan":               {"YouYuan", "幼圆", "STYuanti", "Microsoft YaHei", "SimHei", "WenQuanYi Micro Hei"},
+	"思源黑体":                  {"思源黑体", "Source Han Sans SC", "Source Han Sans CN", "Noto Sans CJK SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "FandolHei", "Microsoft YaHei", "微软雅黑", "SimHei"},
+	"sourcehansanssc":       {"Source Han Sans SC", "思源黑体", "Source Han Sans CN", "Noto Sans CJK SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "FandolHei", "Microsoft YaHei", "微软雅黑", "SimHei"},
+	"sourcehansanscn":       {"Source Han Sans CN", "Source Han Sans SC", "思源黑体", "Noto Sans CJK SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "FandolHei", "Microsoft YaHei", "SimHei"},
+	"notosanscjksc":         {"Noto Sans CJK SC", "Source Han Sans SC", "思源黑体", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "FandolHei", "Microsoft YaHei", "微软雅黑", "SimHei"},
+	"思源宋体":                  {"思源宋体", "Source Han Serif SC", "Source Han Serif CN", "Noto Serif CJK SC", "AR PL UMing CN", "FandolSong", "SimSun", "宋体", "STSong"},
+	"sourcehanserifsc":      {"Source Han Serif SC", "思源宋体", "Source Han Serif CN", "Noto Serif CJK SC", "AR PL UMing CN", "FandolSong", "SimSun", "宋体", "STSong"},
+	"sourcehanserifcn":      {"Source Han Serif CN", "Source Han Serif SC", "思源宋体", "Noto Serif CJK SC", "AR PL UMing CN", "FandolSong", "SimSun", "宋体", "STSong"},
+	"notoserifcjksc":        {"Noto Serif CJK SC", "Source Han Serif SC", "思源宋体", "AR PL UMing CN", "FandolSong", "SimSun", "宋体", "STSong"},
+	"微軟正黑體":                 {"微軟正黑體", "Microsoft JhengHei", "Microsoft JhengHei UI", "PingFang TC", "Noto Sans CJK TC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "Microsoft YaHei"},
+	"微软正黑体":                 {"微軟正黑體", "Microsoft JhengHei", "Microsoft JhengHei UI", "PingFang TC", "Noto Sans CJK TC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "Microsoft YaHei"},
+	"microsoftjhenghei":     {"Microsoft JhengHei", "微軟正黑體", "Microsoft JhengHei UI", "PingFang TC", "Noto Sans CJK TC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "Microsoft YaHei"},
+	"microsoftjhengheiui":   {"Microsoft JhengHei UI", "Microsoft JhengHei", "微軟正黑體", "PingFang TC", "Noto Sans CJK TC", "WenQuanYi Micro Hei"},
+	"新細明體":                  {"新細明體", "PMingLiU", "細明體", "MingLiU", "Noto Serif CJK TC", "AR PL UMing CN", "FandolSong", "SimSun"},
+	"新细明体":                  {"新細明體", "PMingLiU", "細明體", "MingLiU", "Noto Serif CJK TC", "AR PL UMing CN", "FandolSong", "SimSun"},
+	"pmingliu":              {"PMingLiU", "新細明體", "MingLiU", "細明體", "Noto Serif CJK TC", "AR PL UMing CN", "FandolSong", "SimSun"},
+	"細明體":                   {"細明體", "MingLiU", "PMingLiU", "新細明體", "Noto Serif CJK TC", "AR PL UMing CN", "FandolSong", "SimSun"},
+	"细明体":                   {"細明體", "MingLiU", "PMingLiU", "新細明體", "Noto Serif CJK TC", "AR PL UMing CN", "FandolSong", "SimSun"},
+	"mingliu":               {"MingLiU", "細明體", "PMingLiU", "新細明體", "Noto Serif CJK TC", "AR PL UMing CN", "FandolSong", "SimSun"},
 }
 
 // cjkFallbackFamilies 保存中日韩缺字回退候选字体族列表
@@ -171,6 +234,14 @@ var cjkFallbackFamilies = []string{
 	"PingFang SC",
 	"Noto Sans CJK SC",
 	"Noto Serif CJK SC",
+	"WenQuanYi Micro Hei",
+	"WenQuanYi Zen Hei",
+	"AR PL UMing CN",
+	"AR PL UKai CN",
+	"FandolSong",
+	"FandolHei",
+	"FandolKai",
+	"FandolFang",
 	"FangSong",
 	"KaiTi",
 }
@@ -185,6 +256,9 @@ var latinFallbackFamilies = []string{
 	"Cambria Math",
 	"Liberation Sans",
 	"DejaVu Sans",
+	"Noto Sans",
+	"Nimbus Sans",
+	"FreeSans",
 	"Microsoft YaHei",
 	"SimSun",
 }
@@ -240,6 +314,20 @@ var thaiFallbackFamilies = []string{
 	"Angsana New",
 	"Noto Sans Thai",
 	"Thonburi",
+	"DejaVu Sans",
+}
+
+// laoFallbackFamilies 保存老挝语优先回退字体族列表
+var laoFallbackFamilies = []string{
+	"Leelawadee UI",
+	"DokChampa",
+	"Lao UI",
+	"Noto Sans Lao",
+	"Noto Serif Lao",
+	"Lao MN",
+	"Lao Sangam MN",
+	"Phetsarath OT",
+	"Saysettha OT",
 	"DejaVu Sans",
 }
 
@@ -317,6 +405,59 @@ var tibetanFallbackFamilies = []string{
 	"Microsoft Himalaya",
 	"Noto Serif Tibetan",
 	"Kailasa",
+	"DejaVu Sans",
+}
+
+// gujaratiFallbackFamilies 保存古吉拉特文优先回退字体族列表
+var gujaratiFallbackFamilies = []string{
+	"Nirmala UI",
+	"Shruti",
+	"Noto Sans Gujarati",
+	"Gujarati Sangam MN",
+	"DejaVu Sans",
+}
+
+// gurmukhiFallbackFamilies 保存果鲁穆奇文优先回退字体族列表
+var gurmukhiFallbackFamilies = []string{
+	"Nirmala UI",
+	"Raavi",
+	"Noto Sans Gurmukhi",
+	"Gurmukhi Sangam MN",
+	"DejaVu Sans",
+}
+
+// teluguFallbackFamilies 保存泰卢固文优先回退字体族列表
+var teluguFallbackFamilies = []string{
+	"Nirmala UI",
+	"Gautami",
+	"Vani",
+	"Noto Sans Telugu",
+	"Telugu Sangam MN",
+	"DejaVu Sans",
+}
+
+// kannadaFallbackFamilies 保存卡纳达文优先回退字体族列表
+var kannadaFallbackFamilies = []string{
+	"Nirmala UI",
+	"Tunga",
+	"Noto Sans Kannada",
+	"Kannada Sangam MN",
+	"DejaVu Sans",
+}
+
+// sinhalaFallbackFamilies 保存僧伽罗文优先回退字体族列表
+var sinhalaFallbackFamilies = []string{
+	"Nirmala UI",
+	"Iskoola Pota",
+	"Noto Sans Sinhala",
+	"Sinhala Sangam MN",
+	"DejaVu Sans",
+}
+
+// mongolianFallbackFamilies 保存传统蒙古文优先回退字体族列表
+var mongolianFallbackFamilies = []string{
+	"Mongolian Baiti",
+	"Noto Sans Mongolian",
 	"DejaVu Sans",
 }
 
@@ -979,6 +1120,41 @@ type resolvedFontStyle struct {
 	effItalic bool
 }
 
+// complexSyllableGlyph 保存Indic/USE音节状态机划分后的单字形角色、特征掩码、音节编号与原索引
+type complexSyllableGlyph struct {
+	origIdx     int
+	r           rune
+	gid         uint16
+	syllable    uint16
+	mask        uint32
+	isReph      bool
+	isPreVowel  bool
+	isPreMedial bool
+	isPreSub    bool
+	isRobat     bool
+	isKinzi     bool
+	isModifier  bool
+	isBase      bool
+	isHalant    bool
+	isNukta     bool
+	isJoinCtrl  bool
+	dupSource   bool
+}
+
+// resolvedFaceEntry 保存字体解析缓存结果及其是否经由替代回退路径命中
+type resolvedFaceEntry struct {
+	face     *basefont.Face
+	fallback bool
+}
+
+// FontCache 提供可跨多次文档打开、渲染与元文件展开复用的并发安全共享字体缓存句柄
+type FontCache struct {
+	mu      sync.RWMutex
+	opts    FontOptions
+	catalog *fontCatalog
+	closed  bool
+}
+
 // fontCatalog 提供并发安全的文档内嵌、用户回调、文件系统、目录与系统字体目录
 type fontCatalog struct {
 	id                uint64
@@ -989,17 +1165,48 @@ type fontCatalog struct {
 	fsResolver        *basefont.Resolver
 	dirResolver       *basefont.Resolver
 	resolver          *basefont.Resolver
+	sharedBase        *fontCatalog
 	mu                sync.RWMutex
 	embedded          map[fontStyleKey]*basefont.Face
 	embeddedList      []embeddedFontEntry
 	parsedByHash      map[fontBlobKey]*basefont.Face
-	resolveCache      map[fontStyleKey]*basefont.Face
+	resolveCache      map[fontStyleKey]resolvedFaceEntry
 	runeCache         map[fontRuneKey]resolvedGlyph
 	varFaceCache      map[fontVarFaceKey]*basefont.Face
 	varFaceCoordCache map[string]*basefont.Face
 	lineMetricsCache  map[fontLineMetricsKey]fontLineMetricsVal
 	styleCache        map[fontLineMetricsKey]resolvedFontStyle
 	warnedFallback    map[string]bool
+}
+
+// NewFontCache 使用指定FontOptions创建可跨多次打开、渲染与元文件展开复用的共享字体缓存句柄
+// 入参: opts 字体查找策略配置
+// 返回: *FontCache 并发安全的共享字体缓存句柄
+func NewFontCache(opts FontOptions) *FontCache {
+	cp := cloneFontOptions(opts)
+	return &FontCache{
+		opts:    cp,
+		catalog: newFontCatalogWithOptions(cp, nil),
+	}
+}
+
+// evictMapBatch 在缓存映射达到容量上限时按批淘汰约四分之一旧项以防止无界增长与抖动
+// 入参: m 待控容的缓存映射, limit 映射允许的最大条目数
+func evictMapBatch[K comparable, V any](m map[K]V, limit int) {
+	if len(m) < limit {
+		return
+	}
+	drop := limit / 4
+	if drop < 1 {
+		drop = 1
+	}
+	for k := range m {
+		delete(m, k)
+		drop--
+		if drop == 0 {
+			break
+		}
+	}
 }
 
 // cloneFontOptions 深拷贝FontOptions中的切片字段以避免调用方后续修改引发数据竞争
@@ -1044,7 +1251,7 @@ func newFontCatalogWithOptions(opts FontOptions, warn WarningFunc) *fontCatalog 
 		resolver:          sysRes,
 		embedded:          make(map[fontStyleKey]*basefont.Face),
 		parsedByHash:      make(map[fontBlobKey]*basefont.Face),
-		resolveCache:      make(map[fontStyleKey]*basefont.Face),
+		resolveCache:      make(map[fontStyleKey]resolvedFaceEntry),
 		runeCache:         make(map[fontRuneKey]resolvedGlyph),
 		varFaceCache:      make(map[fontVarFaceKey]*basefont.Face),
 		varFaceCoordCache: make(map[string]*basefont.Face),
@@ -1388,11 +1595,11 @@ func splitGraphemeClusters(s string) []string {
 	return out
 }
 
-// isArabicRune 判断码点是否属于阿拉伯语书写区间
+// isArabicRune 判断码点是否属于阿拉伯语书写区间（含扩展A/B与补充区）
 // 入参: r 待判断Unicode码点
 // 返回: bool 是否属于阿拉伯语区间
 func isArabicRune(r rune) bool {
-	return (r >= 0x0600 && r <= 0x06FF) || (r >= 0x0750 && r <= 0x077F) || (r >= 0x08A0 && r <= 0x08FF) || (r >= 0xFB50 && r <= 0xFDFF) || (r >= 0xFE70 && r <= 0xFEFF)
+	return (r >= 0x0600 && r <= 0x06FF) || (r >= 0x0750 && r <= 0x077F) || (r >= 0x0870 && r <= 0x08FF) || (r >= 0xFB50 && r <= 0xFDFF) || (r >= 0xFE70 && r <= 0xFEFF)
 }
 
 // isHebrewRune 判断码点是否属于希伯来语书写区间
@@ -1407,6 +1614,13 @@ func isHebrewRune(r rune) bool {
 // 返回: bool 是否属于泰语区间
 func isThaiRune(r rune) bool {
 	return r >= 0x0E00 && r <= 0x0E7F
+}
+
+// isLaoRune 判断码点是否属于老挝语书写区间
+// 入参: r 待判断Unicode码点
+// 返回: bool 是否属于老挝语区间
+func isLaoRune(r rune) bool {
+	return r >= 0x0E80 && r <= 0x0EFF
 }
 
 // isDevanagariRune 判断码点是否属于天城文书写区间
@@ -1463,6 +1677,48 @@ func isKhmerRune(r rune) bool {
 // 返回: bool 是否属于藏文区间
 func isTibetanRune(r rune) bool {
 	return r >= 0x0F00 && r <= 0x0FFF
+}
+
+// isGujaratiRune 判断码点是否属于古吉拉特文书写区间
+// 入参: r 待判断Unicode码点
+// 返回: bool 是否属于古吉拉特文区间
+func isGujaratiRune(r rune) bool {
+	return r >= 0x0A80 && r <= 0x0AFF
+}
+
+// isGurmukhiRune 判断码点是否属于果鲁穆奇文书写区间
+// 入参: r 待判断Unicode码点
+// 返回: bool 是否属于果鲁穆奇文区间
+func isGurmukhiRune(r rune) bool {
+	return r >= 0x0A00 && r <= 0x0A7F
+}
+
+// isTeluguRune 判断码点是否属于泰卢固文书写区间
+// 入参: r 待判断Unicode码点
+// 返回: bool 是否属于泰卢固文区间
+func isTeluguRune(r rune) bool {
+	return r >= 0x0C00 && r <= 0x0C7F
+}
+
+// isKannadaRune 判断码点是否属于卡纳达文书写区间
+// 入参: r 待判断Unicode码点
+// 返回: bool 是否属于卡纳达文区间
+func isKannadaRune(r rune) bool {
+	return r >= 0x0C80 && r <= 0x0CFF
+}
+
+// isSinhalaRune 判断码点是否属于僧伽罗文书写区间
+// 入参: r 待判断Unicode码点
+// 返回: bool 是否属于僧伽罗文区间
+func isSinhalaRune(r rune) bool {
+	return r >= 0x0D80 && r <= 0x0DFF
+}
+
+// isMongolianRune 判断码点是否属于传统蒙古文书写区间
+// 入参: r 待判断Unicode码点
+// 返回: bool 是否属于蒙古文区间
+func isMongolianRune(r rune) bool {
+	return (r >= 0x1800 && r <= 0x18AF) || (r >= 0x11660 && r <= 0x1167F)
 }
 
 // cjkPunctCompressionKind 判断字符是否为可参与上下文标点挤压的CJK全角标点（1开标点、2闭或句读标点、0其他）
@@ -1566,63 +1822,177 @@ func classifyBiDiRune(r rune) bidiType {
 	return bidiON
 }
 
+// isArabicStretchSign 判断码点是否为阿拉伯语经文拉伸符号(stch特性目标字符)
+// 入参: r 待判断Unicode码点
+// 返回: bool 是否为经文拉伸符号
+func isArabicStretchSign(r rune) bool {
+	return (r >= 0x0600 && r <= 0x0605) || r == 0x06DD || r == 0x070F || r == 0x08E2
+}
+
 // isArabicTransparent 判断码点在阿拉伯语连写语境中是否为透明附标（不含ZWNJ与ZWJ）
 // 入参: r 待判断Unicode码点
 // 返回: bool 是否为连写透明附标
 func isArabicTransparent(r rune) bool {
-	return unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || r == 0x00AD || r == 0x034F
+	return unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || r == 0x00AD || r == 0x034F || isArabicStretchSign(r)
 }
 
-// arabicJoinFormForIndex 按逻辑顺序语境返回指定位置阿拉伯/波斯/乌尔都字母对应的GSUB呈现形式标签
-// 入参: runes 逻辑顺序码点切片, idx 目标字母索引
-// 返回: string 呈现形式标签（isol/fina/init/medi），非目标字母返回空串
-func arabicJoinFormForIndex(runes []rune, idx int) string {
-	if idx < 0 || idx >= len(runes) {
-		return ""
+// arabicJoinClass 返回阿拉伯/波斯/乌尔都全Unicode码点的Joining_Type分类（U/R/D/C/T）
+// 入参: r 待分类Unicode码点
+// 返回: uint8 连接类常量（arabJoinU/R/D/C/T）
+func arabicJoinClass(r rune) uint8 {
+	if r == 0x200C {
+		return arabJoinU
 	}
-	spec, ok := arabicFormMap[runes[idx]]
-	if !ok {
-		return ""
+	if r == 0x200D || r == 0x0640 || (r >= 0x0883 && r <= 0x0885) {
+		return arabJoinC
 	}
-	prevJoinLeft := false
-	for j := idx - 1; j >= 0; j-- {
-		if isArabicTransparent(runes[j]) {
-			continue
-		}
-		if runes[j] == 0x200D {
-			prevJoinLeft = true
-		} else if runes[j] != 0x200C {
-			if ps, pok := arabicFormMap[runes[j]]; pok && ps.joinLeft {
-				prevJoinLeft = true
-			}
-		}
-		break
+	if isArabicTransparent(r) {
+		return arabJoinT
 	}
-	nextJoinRight := false
-	for j := idx + 1; j < len(runes); j++ {
-		if isArabicTransparent(runes[j]) {
-			continue
+	if spec, ok := arabicFormMap[r]; ok {
+		if spec.joinLeft && spec.joinRight {
+			return arabJoinD
 		}
-		if runes[j] == 0x200D {
-			nextJoinRight = true
-		} else if runes[j] != 0x200C {
-			if ns, nok := arabicFormMap[runes[j]]; nok && ns.joinRight {
-				nextJoinRight = true
-			}
+		if spec.joinRight {
+			return arabJoinR
 		}
-		break
+		return arabJoinU
 	}
-	canPrev := prevJoinLeft && spec.joinRight
-	canNext := nextJoinRight && spec.joinLeft
 	switch {
-	case canPrev && canNext && (spec.med != 0 || spec.joinLeft):
-		return "medi"
-	case canPrev && (spec.fin != 0 || spec.joinRight):
-		return "fina"
-	case canNext && (spec.ini != 0 || spec.joinLeft):
-		return "init"
+	case (r >= 0x0622 && r <= 0x0625) || r == 0x0627 || r == 0x0629 || (r >= 0x062F && r <= 0x0632) || r == 0x0648 || r == 0x0649:
+		return arabJoinR
+	case (r >= 0x0671 && r <= 0x0673) || (r >= 0x0675 && r <= 0x0677) || (r >= 0x0688 && r <= 0x0699) || r == 0x06C0 || (r >= 0x06C2 && r <= 0x06CB) || r == 0x06CD || r == 0x06CF || r == 0x06D2 || r == 0x06D3 || r == 0x06D5 || r == 0x06EE || r == 0x06EF:
+		return arabJoinR
+	case (r >= 0x0759 && r <= 0x075B) || r == 0x076B || r == 0x076C || r == 0x0771 || r == 0x0773 || r == 0x0774 || r == 0x0778 || r == 0x0779:
+		return arabJoinR
+	case (r >= 0x0870 && r <= 0x0882) || (r >= 0x08AA && r <= 0x08AC) || r == 0x08AE || r == 0x08B1 || r == 0x08B2 || r == 0x08B9 || r == 0x08C8:
+		return arabJoinR
+	case r == 0x0626 || r == 0x0628 || (r >= 0x062A && r <= 0x062E) || (r >= 0x0633 && r <= 0x063F) || (r >= 0x0641 && r <= 0x0647) || r == 0x064A:
+		return arabJoinD
+	case r == 0x066E || r == 0x066F || (r >= 0x0678 && r <= 0x0687) || (r >= 0x069A && r <= 0x06BF) || r == 0x06C1 || r == 0x06CC || r == 0x06CE || r == 0x06D0 || r == 0x06D1 || (r >= 0x06FA && r <= 0x06FC) || r == 0x06FF:
+		return arabJoinD
+	case (r >= 0x0750 && r <= 0x0758) || (r >= 0x075C && r <= 0x076A) || (r >= 0x076D && r <= 0x0770) || r == 0x0772 || (r >= 0x0775 && r <= 0x0777) || (r >= 0x077A && r <= 0x077F):
+		return arabJoinD
+	case r == 0x0886 || (r >= 0x0889 && r <= 0x088E) || (r >= 0x08A0 && r <= 0x08A9) || r == 0x08AF || r == 0x08B0 || (r >= 0x08B3 && r <= 0x08B8) || (r >= 0x08BA && r <= 0x08C7):
+		return arabJoinD
+	}
+	return arabJoinU
+}
+
+// arabicJoinMaskForIndex 按全Unicode连接类与上下文计算单个阿拉伯/波斯/乌尔都字形的逐字形特征位掩码（含med2/fin2/fin3/stch/jalt）
+// 入参: runes 逻辑顺序码点切片, idx 目标字母索引
+// 返回: uint32 逐字形GSUB特征位掩码
+func arabicJoinMaskForIndex(runes []rune, idx int) uint32 {
+	if idx < 0 || idx >= len(runes) {
+		return 0
+	}
+	r := runes[idx]
+	if isArabicStretchSign(r) {
+		return otMaskStch
+	}
+	curCls := arabicJoinClass(r)
+	if curCls == arabJoinT {
+		return 0
+	}
+	if curCls == arabJoinU {
+		if r == 0x0621 {
+			return otMaskIsol
+		}
+		return 0
+	}
+	prevCls := arabJoinU
+	for j := idx - 1; j >= 0; j-- {
+		c := arabicJoinClass(runes[j])
+		if c == arabJoinT {
+			continue
+		}
+		prevCls = c
+		break
+	}
+	nextCls := arabJoinU
+	for j := idx + 1; j < len(runes); j++ {
+		c := arabicJoinClass(runes[j])
+		if c == arabJoinT {
+			continue
+		}
+		nextCls = c
+		break
+	}
+	canPrev := (prevCls == arabJoinD || prevCls == arabJoinC) && (curCls == arabJoinR || curCls == arabJoinD || curCls == arabJoinC)
+	canNext := (nextCls == arabJoinR || nextCls == arabJoinD || nextCls == arabJoinC) && (curCls == arabJoinD || curCls == arabJoinC)
+	switch {
+	case canPrev && canNext:
+		return otMaskMedi | otMaskMed2 | otMaskJalt
+	case canPrev:
+		return otMaskFina | otMaskFin2 | otMaskFin3 | otMaskJalt
+	case canNext:
+		return otMaskInit | otMaskJalt
 	default:
-		return "isol"
+		mask := otMaskIsol | otMaskJalt
+		if prevCls == arabJoinR {
+			mask |= otMaskFin2 | otMaskFin3
+		}
+		return mask
+	}
+}
+
+// mongolianJoinClass 返回传统蒙古文字符的连接类型分类（U/D/C/T）
+// 入参: r 待分类Unicode码点
+// 返回: uint8 连接类常量
+func mongolianJoinClass(r rune) uint8 {
+	if r == 0x200C || r == 0x180E {
+		return arabJoinU
+	}
+	if r == 0x200D || r == 0x180A {
+		return arabJoinC
+	}
+	if (r >= 0x180B && r <= 0x180D) || r == 0x180F || unicode.Is(unicode.Mn, r) {
+		return arabJoinT
+	}
+	if (r >= 0x1820 && r <= 0x1878) || (r >= 0x1887 && r <= 0x18AA) {
+		return arabJoinD
+	}
+	return arabJoinU
+}
+
+// mongolianJoinMaskForIndex 计算传统蒙古文单个字母的逐字形isol/init/medi/fina特征位掩码
+// 入参: runes 逻辑顺序码点切片, idx 目标字母索引
+// 返回: uint32 逐字形特征位掩码
+func mongolianJoinMaskForIndex(runes []rune, idx int) uint32 {
+	if idx < 0 || idx >= len(runes) {
+		return 0
+	}
+	curCls := mongolianJoinClass(runes[idx])
+	if curCls != arabJoinD && curCls != arabJoinC {
+		return 0
+	}
+	prevJoin := false
+	for j := idx - 1; j >= 0; j-- {
+		c := mongolianJoinClass(runes[j])
+		if c == arabJoinT {
+			continue
+		}
+		prevJoin = c == arabJoinD || c == arabJoinC
+		break
+	}
+	nextJoin := false
+	for j := idx + 1; j < len(runes); j++ {
+		c := mongolianJoinClass(runes[j])
+		if c == arabJoinT {
+			continue
+		}
+		nextJoin = c == arabJoinD || c == arabJoinC
+		break
+	}
+	switch {
+	case prevJoin && nextJoin:
+		return otMaskMedi
+	case prevJoin:
+		return otMaskFina
+	case nextJoin:
+		return otMaskInit
+	default:
+		return otMaskIsol
 	}
 }
 
@@ -3010,12 +3380,25 @@ func toSceneColorGlyphMetrics(m basefont.ColorGlyphMetrics) SceneColorGlyphMetri
 	}
 }
 
-// convertBaseColorLayer 将底层COLR v0/v1彩色图层转换为带1-EM轮廓、渐变、裁切框与合成模式的SceneColorGlyphLayer
+// convertBaseColorLayer 将底层COLR v0/v1彩色图层转换为带1-EM轮廓、渐变、裁切框与离屏复合组指令的SceneColorGlyphLayer
 // 入参: fonts 字体目录（可为nil）, face 源字体面, cl 底层彩色字形图层
 // 返回: SceneColorGlyphLayer 转换后的场景彩色图层, bool 是否转换成功
 func convertBaseColorLayer(fonts *fontCatalog, face *basefont.Face, cl basefont.ColorGlyphLayer) (SceneColorGlyphLayer, bool) {
 	if face == nil {
 		return SceneColorGlyphLayer{}, false
+	}
+	if cl.LayerOp != basefont.ColorLayerDraw {
+		layer := SceneColorGlyphLayer{
+			Alpha:         cl.Alpha,
+			CompositeMode: ColorGlyphCompositeMode(cl.CompositeMode),
+			HasComposite:  cl.HasComposite,
+			LayerOp:       ColorGlyphLayerOp(cl.LayerOp),
+		}
+		if cl.HasClipBox {
+			layer.HasClipBox = true
+			layer.ClipBox = gfxgo.Rect{Min: gfxgo.Pt(cl.ClipBox[0], cl.ClipBox[1]), Max: gfxgo.Pt(cl.ClipBox[2], cl.ClipBox[3])}
+		}
+		return layer, true
 	}
 	var p gfxgo.Path
 	var ok bool
@@ -3040,8 +3423,9 @@ func convertBaseColorLayer(fonts *fontCatalog, face *basefont.Face, cl basefont.
 		Color:         gfxgo.RGBA8(cl.Color[0], cl.Color[1], cl.Color[2], cl.Color[3]),
 		UseForeground: cl.UseForeground,
 		Alpha:         alpha,
-		CompositeMode: cl.CompositeMode,
+		CompositeMode: ColorGlyphCompositeMode(cl.CompositeMode),
 		HasComposite:  cl.HasComposite,
+		LayerOp:       ColorGlyphLayerOp(cl.LayerOp),
 	}
 	if cl.HasClipBox {
 		layer.HasClipBox = true
@@ -3077,7 +3461,7 @@ func convertBaseColorLayer(fonts *fontCatalog, face *basefont.Face, cl basefont.
 			useFg[i] = st.UseForeground
 		}
 		sp := &ScenePaint{
-			Spread: cl.Extend,
+			Spread: colrExtendToSpread(cl.Extend),
 			Stops:  stops,
 		}
 		switch cl.PaintKind {
@@ -3138,9 +3522,17 @@ func resolveVerticalGlyphMetrics(face *basefont.Face, gid uint16, r rune, sizePt
 	if !res.UsedVertSub {
 		res.PunctKind = verticalPunctStyle(r)
 	}
-	if res.PunctKind == vertPunctNormal && (mode == "eaVert" || mode == "mongolianVert") && !isCJKRune(r) {
+	if !res.UsedVertSub && res.PunctKind == vertPunctNormal && (mode == "eaVert" || mode == "mongolianVert") && !isCJKRune(r) {
 		res.RotateLatin = true
-		res.Step = math.Max(horzAdv, sizePt*0.6)
+		if mode == "mongolianVert" || isMongolianRune(r) {
+			if horzAdv > 0 {
+				res.Step = horzAdv
+			} else {
+				res.Step = sizePt * 0.5
+			}
+		} else {
+			res.Step = math.Max(horzAdv, sizePt*0.6)
+		}
 	}
 	return res
 }
@@ -3170,13 +3562,6 @@ func hasExtraOpenTypeGSUBFeatures(ot *OpenTypeFeatures) bool {
 	return false
 }
 
-// buildOpenTypeGSUBFeatures 按OpenType脚本必选规则与Run级OpenTypeFeatures构造待执行GSUB特性标签列表
-// 入参: script OpenType脚本标签, ot Run级OpenType高级排版特性（可为nil）
-// 返回: []string 有序GSUB特性标签切片
-func buildOpenTypeGSUBFeatures(script string, ot *OpenTypeFeatures) []string {
-	return buildOpenTypeGSUBFeaturesWithLang(script, ot, "")
-}
-
 // buildOpenTypeGSUBFeaturesWithLang 按脚本、可选语言标签与Run级OpenTypeFeatures构造待执行GSUB特性标签列表
 // 入参: script OpenType脚本标签, ot Run级OpenType高级排版特性（可为nil）, lang BCP47或OpenType语言标签
 // 返回: []string 有序GSUB特性标签切片
@@ -3186,15 +3571,15 @@ func buildOpenTypeGSUBFeaturesWithLang(script string, ot *OpenTypeFeatures, lang
 	hasLang := strings.TrimSpace(lang) != ""
 	switch script {
 	case "arab":
-		feats = append(feats, "rlig")
+		feats = append(feats, "rlig", "rclt", "jalt")
 		defaultCalt = true
 	case "dev2", "deva":
 		if hasLang {
 			feats = append(feats, "locl")
 		}
-		feats = append(feats, "ccmp", "nukt", "akhn", "rphf", "half", "blwf", "abvf", "pstf", "cjct", "pres", "abvs", "blws", "psts")
+		feats = append(feats, "ccmp", "nukt", "akhn", "rphf", "rkrf", "pref", "blwf", "abvf", "half", "pstf", "vatu", "cjct", "pres", "abvs", "blws", "psts", "haln")
 		defaultCalt = true
-	case "bng2", "beng", "tml2", "taml", "ory2", "orya", "mlm2", "mlym":
+	case "bng2", "beng", "tml2", "taml", "ory2", "orya", "mlm2", "mlym", "gjr2", "gujr", "gur2", "guru", "tel2", "telu", "knd2", "knda", "sinh":
 		feats = append(feats, "locl", "ccmp", "nukt", "akhn", "rphf", "rkrf", "pref", "blwf", "abvf", "half", "pstf", "vatu", "cjct", "pres", "abvs", "blws", "psts", "haln")
 		defaultCalt = true
 	case "mym2", "mymr":
@@ -3206,7 +3591,10 @@ func buildOpenTypeGSUBFeaturesWithLang(script string, ot *OpenTypeFeatures, lang
 	case "tibt":
 		feats = append(feats, "locl", "ccmp", "abvs", "blws", "liga")
 		defaultCalt = true
-	case "thai":
+	case "mong":
+		feats = append(feats, "locl", "ccmp", "isol", "init", "medi", "fina", "rlig")
+		defaultCalt = true
+	case "thai", "lao ", "lao":
 		if hasLang {
 			feats = append(feats, "locl")
 		}
@@ -3269,7 +3657,7 @@ func buildOpenTypeGSUBFeaturesWithLang(script string, ot *OpenTypeFeatures, lang
 	return feats
 }
 
-// classifyComplexOpenTypeScript 判断码点所属强复杂OpenType脚本标签（阿语/希伯来/天城文/泰文与USE孟加拉/泰米尔/奥里亚/马拉雅拉姆/缅甸/高棉/藏文）
+// classifyComplexOpenTypeScript 判断码点所属强复杂OpenType脚本标签（阿语/希伯来/泰文/天城文/古吉拉特/果鲁穆奇/泰卢固/卡纳达/僧伽罗/蒙古文与USE脚本）
 // 入参: r Unicode码点
 // 返回: string 复杂脚本标签，非复杂脚本返回空串
 func classifyComplexOpenTypeScript(r rune) string {
@@ -3285,14 +3673,29 @@ func classifyComplexOpenTypeScript(r rune) string {
 	if isBengaliRune(r) {
 		return "bng2"
 	}
-	if isTamilRune(r) {
-		return "tml2"
+	if isGurmukhiRune(r) {
+		return "gur2"
+	}
+	if isGujaratiRune(r) {
+		return "gjr2"
 	}
 	if isOriyaRune(r) {
 		return "ory2"
 	}
+	if isTamilRune(r) {
+		return "tml2"
+	}
+	if isTeluguRune(r) {
+		return "tel2"
+	}
+	if isKannadaRune(r) {
+		return "knd2"
+	}
 	if isMalayalamRune(r) {
 		return "mlm2"
+	}
+	if isSinhalaRune(r) {
+		return "sinh"
 	}
 	if isMyanmarRune(r) {
 		return "mym2"
@@ -3305,6 +3708,12 @@ func classifyComplexOpenTypeScript(r rune) string {
 	}
 	if isThaiRune(r) {
 		return "thai"
+	}
+	if isLaoRune(r) {
+		return "lao "
+	}
+	if isMongolianRune(r) {
+		return "mong"
 	}
 	return ""
 }
@@ -3326,6 +3735,11 @@ func complexMarkVerticalDir(r rune) int {
 			return -1
 		}
 		return 1
+	case r == 0x0EB1 || (r >= 0x0EB4 && r <= 0x0EBC) || (r >= 0x0EC8 && r <= 0x0ECD):
+		if (r >= 0x0EB8 && r <= 0x0EBA) || r == 0x0EBC {
+			return -1
+		}
+		return 1
 	case (r >= 0x0900 && r <= 0x0902) || r == 0x093A || r == 0x093C || (r >= 0x0941 && r <= 0x0948) || r == 0x094D || (r >= 0x0951 && r <= 0x0957) || r == 0x0962 || r == 0x0963:
 		switch r {
 		case 0x093C, 0x0941, 0x0942, 0x0943, 0x0944, 0x094D, 0x0952, 0x0956, 0x0957, 0x0962, 0x0963:
@@ -3338,7 +3752,32 @@ func complexMarkVerticalDir(r rune) int {
 			return 1
 		}
 		return -1
+	case r == 0x0A01 || r == 0x0A02 || r == 0x0A3C || (r >= 0x0A41 && r <= 0x0A4D) || r == 0x0A51 || r == 0x0A70 || r == 0x0A71 || r == 0x0A75:
+		if r == 0x0A3C || r == 0x0A41 || r == 0x0A42 || r == 0x0A4D || r == 0x0A75 {
+			return -1
+		}
+		return 1
+	case r == 0x0A81 || r == 0x0A82 || r == 0x0ABC || (r >= 0x0AC1 && r <= 0x0AC8) || r == 0x0ACD || r == 0x0AE2 || r == 0x0AE3:
+		if r == 0x0ABC || (r >= 0x0AC1 && r <= 0x0AC4) || r == 0x0ACD || r == 0x0AE2 || r == 0x0AE3 {
+			return -1
+		}
+		return 1
 	case r == 0x0B82 || r == 0x0BC0 || r == 0x0BCD:
+		return 1
+	case (r >= 0x0C3E && r <= 0x0C40) || (r >= 0x0C46 && r <= 0x0C4D) || r == 0x0C55 || r == 0x0C56:
+		if r == 0x0C56 || r == 0x0C4D {
+			return -1
+		}
+		return 1
+	case r == 0x0CBC || r == 0x0CBF || r == 0x0CC6 || r == 0x0CCC || r == 0x0CCD:
+		if r == 0x0CBC || r == 0x0CCD {
+			return -1
+		}
+		return 1
+	case r == 0x0DCA || (r >= 0x0DD2 && r <= 0x0DD6):
+		if r == 0x0DD4 || r == 0x0DD6 {
+			return -1
+		}
 		return 1
 	case (r >= 0x102D && r <= 0x1030) || (r >= 0x1032 && r <= 0x1037) || r == 0x1039 || r == 0x103A || r == 0x103D || r == 0x103E:
 		if r == 0x102F || r == 0x1030 || r == 0x1037 || r == 0x103D || r == 0x103E {
@@ -3366,117 +3805,31 @@ func isDevanagariConsonant(r rune) bool {
 	return (r >= 0x0915 && r <= 0x0939) || (r >= 0x0958 && r <= 0x095F)
 }
 
-// isDevanagariMatra 判断码点是否为天城文附着元音符号（含左右上下置matra，不含Chandrabindu/Anusvara/Visarga）
-// 入参: r Unicode码点
-// 返回: bool 是否为天城文元音符号
-func isDevanagariMatra(r rune) bool {
-	return (r >= 0x093A && r <= 0x093B) || (r >= 0x093E && r <= 0x094C) || r == 0x094E || r == 0x094F || r == 0x0955 || r == 0x0956 || r == 0x0957 || r == 0x0962 || r == 0x0963
-}
-
-// reorderDevanagariWithReph 对天城文音节执行Reph(Ra+Halant)右移与短元音i-matra(U+093F)左置重排，并标记Reph最终起始位置
-// 入参: runes 天城文片段码点切片
-// 返回: []int 重排后的原始索引顺序切片, map[int]bool 重排后序列中Reph(Ra+Halant)起始位置集合
-func reorderDevanagariWithReph(runes []rune) ([]int, map[int]bool) {
-	n := len(runes)
-	order := make([]int, n)
-	for i := 0; i < n; i++ {
-		order[i] = i
-	}
-	if n <= 1 {
-		return order, nil
-	}
-	rephRaOrig := make(map[int]bool)
-	for pos := 0; pos+2 < n; {
-		if runes[order[pos]] == 0x0930 && runes[order[pos+1]] == 0x094D {
-			prevIsHalant := pos > 0 && runes[order[pos-1]] == 0x094D
-			nextR := runes[order[pos+2]]
-			if !prevIsHalant && isDevanagariConsonant(nextR) {
-				end := pos + 3
-				if end < n && runes[order[end]] == 0x093C {
-					end++
-				}
-				for end+1 < n && runes[order[end]] == 0x094D {
-					cPos := end + 1
-					if cPos < n && runes[order[cPos]] == 0x200D {
-						cPos++
-					}
-					if cPos < n && isDevanagariConsonant(runes[order[cPos]]) {
-						end = cPos + 1
-						if end < n && runes[order[end]] == 0x093C {
-							end++
-						}
-						continue
-					}
-					break
-				}
-				for end < n && isDevanagariMatra(runes[order[end]]) {
-					end++
-				}
-				raIdx, halIdx := order[pos], order[pos+1]
-				rephRaOrig[raIdx] = true
-				copy(order[pos:end-2], order[pos+2:end])
-				order[end-2] = raIdx
-				order[end-1] = halIdx
-				pos = end
-				continue
-			}
-		}
-		pos++
-	}
-	for pos := 1; pos < n; pos++ {
-		if runes[order[pos]] != 0x093F {
-			continue
-		}
-		target := pos - 1
-		for target > 0 && runes[order[target]] == 0x093C {
-			target--
-		}
-		if !isDevanagariConsonant(runes[order[target]]) {
-			continue
-		}
-		for target >= 2 {
-			prev := target - 1
-			if runes[order[prev]] == 0x094D {
-				cIdx := prev - 1
-				for cIdx > 0 && runes[order[cIdx]] == 0x093C {
-					cIdx--
-				}
-				if isDevanagariConsonant(runes[order[cIdx]]) && !rephRaOrig[order[cIdx]] {
-					target = cIdx
-					continue
-				}
-			}
-			break
-		}
-		matraIdx := order[pos]
-		copy(order[target+1:pos+1], order[target:pos])
-		order[target] = matraIdx
-	}
-	var rephPos map[int]bool
-	if len(rephRaOrig) > 0 {
-		rephPos = make(map[int]bool, len(rephRaOrig))
-		for pos := 0; pos+1 < n; pos++ {
-			if rephRaOrig[order[pos]] && runes[order[pos+1]] == 0x094D {
-				rephPos[pos] = true
-			}
-		}
-	}
-	return order, rephPos
-}
-
-// isUSEBaseConsonant 判断码点是否为指定USE复杂脚本的基辅音字母
+// isUSEBaseConsonant 判断码点是否为指定Indic或USE复杂脚本的基辅音字母
 // 入参: script OpenType脚本标签, r Unicode码点
 // 返回: bool 是否为基辅音
 func isUSEBaseConsonant(script string, r rune) bool {
 	switch script {
+	case "dev2", "deva":
+		return isDevanagariConsonant(r)
 	case "bng2", "beng":
 		return (r >= 0x0995 && r <= 0x09B9) || (r >= 0x09DC && r <= 0x09DF) || r == 0x09F0 || r == 0x09F1
-	case "tml2", "taml":
-		return r >= 0x0B95 && r <= 0x0BB9
+	case "gur2", "guru":
+		return (r >= 0x0A15 && r <= 0x0A39) || (r >= 0x0A59 && r <= 0x0A5E)
+	case "gjr2", "gujr":
+		return r >= 0x0A95 && r <= 0x0AB9
 	case "ory2", "orya":
 		return (r >= 0x0B15 && r <= 0x0B39) || r == 0x0B5C || r == 0x0B5D || r == 0x0B5F || r == 0x0B71
+	case "tml2", "taml":
+		return r >= 0x0B95 && r <= 0x0BB9
+	case "tel2", "telu":
+		return (r >= 0x0C15 && r <= 0x0C39) || (r >= 0x0C58 && r <= 0x0C5A)
+	case "knd2", "knda":
+		return (r >= 0x0C95 && r <= 0x0CB9) || r == 0x0CDE
 	case "mlm2", "mlym":
 		return r >= 0x0D15 && r <= 0x0D3A
+	case "sinh":
+		return r >= 0x0D9A && r <= 0x0DC6
 	case "mym2", "mymr":
 		return (r >= 0x1000 && r <= 0x1021) || r == 0x103F || (r >= 0x1050 && r <= 0x1055) || (r >= 0x105A && r <= 0x105D) || r == 0x1061 || r == 0x1065 || r == 0x1066 || (r >= 0x106E && r <= 0x1070) || (r >= 0x1075 && r <= 0x1081) || r == 0x108E
 	case "khmr":
@@ -3488,7 +3841,81 @@ func isUSEBaseConsonant(script string, r rune) bool {
 	}
 }
 
-// useClusterRole 返回USE复杂脚本字符在音节聚类中的结构角色（1基辅音、2连字符、3Nukta、4左置元音、5左置介音、6藏文下加字、7藏文下元音、8藏文上元音）
+// indicScriptRa 判断码点是否为指定Indic/USE脚本触发Reph或Rakar的Ra辅音
+// 入参: script OpenType脚本标签, r Unicode码点
+// 返回: bool 是否为Ra辅音
+func indicScriptRa(script string, r rune) bool {
+	switch script {
+	case "dev2", "deva":
+		return r == 0x0930
+	case "bng2", "beng":
+		return r == 0x09B0 || r == 0x09F0
+	case "gur2", "guru":
+		return r == 0x0A30
+	case "gjr2", "gujr":
+		return r == 0x0AB0
+	case "ory2", "orya":
+		return r == 0x0B30
+	case "tel2", "telu":
+		return r == 0x0C30
+	case "knd2", "knda":
+		return r == 0x0CB0
+	case "mlm2", "mlym":
+		return r == 0x0D30
+	case "sinh":
+		return r == 0x0DBB
+	default:
+		return false
+	}
+}
+
+// indicSupportsReph 判断指定Indic/USE脚本是否启用音节首Ra+Halant重排Reph
+// 入参: script OpenType脚本标签
+// 返回: bool 是否支持Reph重排
+func indicSupportsReph(script string) bool {
+	switch script {
+	case "dev2", "deva", "bng2", "beng", "gjr2", "gujr", "ory2", "orya", "knd2", "knda", "mlm2", "mlym", "sinh":
+		return true
+	default:
+		return false
+	}
+}
+
+// isIndicSyllableModifier 判断码点是否为Indic/USE音节尾部修饰符（Anusvara/Chandrabindu/Visarga等）
+// 入参: script OpenType脚本标签, r Unicode码点
+// 返回: bool 是否为音节尾部修饰符
+func isIndicSyllableModifier(script string, r rune) bool {
+	switch script {
+	case "dev2", "deva":
+		return r >= 0x0900 && r <= 0x0903
+	case "bng2", "beng":
+		return r >= 0x0981 && r <= 0x0983
+	case "gur2", "guru":
+		return (r >= 0x0A01 && r <= 0x0A03) || r == 0x0A70 || r == 0x0A71
+	case "gjr2", "gujr":
+		return r >= 0x0A81 && r <= 0x0A83
+	case "ory2", "orya":
+		return r >= 0x0B01 && r <= 0x0B03
+	case "tml2", "taml":
+		return r == 0x0B82 || r == 0x0B83
+	case "tel2", "telu":
+		return r >= 0x0C00 && r <= 0x0C04
+	case "knd2", "knda":
+		return r >= 0x0C80 && r <= 0x0C83
+	case "mlm2", "mlym":
+		return r >= 0x0D00 && r <= 0x0D03
+	case "sinh":
+		return r == 0x0D82 || r == 0x0D83
+	case "khmr":
+		return r == 0x17C6 || r == 0x17C7 || r == 0x17C8
+	case "mym2", "mymr":
+		return r == 0x1036 || r == 0x1037 || r == 0x1038
+	default:
+		return false
+	}
+}
+
+// useClusterRole 返回Indic/USE复杂脚本字符在音节聚类中的结构角色（1基辅音、2连字符/Halant、3Nukta、4左置元音、5左置介音、6藏文下加字、7藏文下元音、8藏文上元音）
 // 入参: script OpenType脚本标签, r Unicode码点
 // 返回: uint8 USE结构角色编号
 func useClusterRole(script string, r rune) uint8 {
@@ -3496,6 +3923,15 @@ func useClusterRole(script string, r rune) uint8 {
 		return 1
 	}
 	switch script {
+	case "dev2", "deva":
+		switch r {
+		case 0x094D:
+			return 2
+		case 0x093C:
+			return 3
+		case 0x093F, 0x094E:
+			return 4
+		}
 	case "bng2", "beng":
 		switch r {
 		case 0x09CD:
@@ -3503,6 +3939,24 @@ func useClusterRole(script string, r rune) uint8 {
 		case 0x09BC:
 			return 3
 		case 0x09BF, 0x09C7, 0x09C8:
+			return 4
+		}
+	case "gur2", "guru":
+		switch r {
+		case 0x0A4D:
+			return 2
+		case 0x0A3C:
+			return 3
+		case 0x0A3F:
+			return 4
+		}
+	case "gjr2", "gujr":
+		switch r {
+		case 0x0ACD:
+			return 2
+		case 0x0ABC:
+			return 3
+		case 0x0ABF:
 			return 4
 		}
 	case "tml2", "taml":
@@ -3521,11 +3975,29 @@ func useClusterRole(script string, r rune) uint8 {
 		case 0x0B47:
 			return 4
 		}
+	case "tel2", "telu":
+		if r == 0x0C4D {
+			return 2
+		}
+	case "knd2", "knda":
+		switch r {
+		case 0x0CCD:
+			return 2
+		case 0x0CBC:
+			return 3
+		}
 	case "mlm2", "mlym":
 		switch r {
 		case 0x0D4D:
 			return 2
 		case 0x0D46, 0x0D47, 0x0D48:
+			return 4
+		}
+	case "sinh":
+		switch r {
+		case 0x0DCA:
+			return 2
+		case 0x0DD9, 0x0DDB:
 			return 4
 		}
 	case "mym2", "mymr":
@@ -3557,96 +4029,178 @@ func useClusterRole(script string, r rune) uint8 {
 	return 0
 }
 
-// decomposeUSESplitVowel 将孟加拉/泰米尔/奥里亚/马拉雅拉姆/高棉/缅甸的两段式分裂元音拆分为左置与右置两部分码点
+// decomposeUSESplitVowel 将孟加拉/泰米尔/奥里亚/泰卢固/卡纳达/马拉雅拉姆/僧伽罗/高棉/缅甸的两段或三段式分裂元音拆分为规范组成码点
 // 入参: script OpenType脚本标签, r 待检测元音码点
-// 返回: rune 左半部分码点, rune 右半部分码点, bool 是否为两段式分裂元音
-func decomposeUSESplitVowel(script string, r rune) (rune, rune, bool) {
+// 返回: [3]rune 拆分后的组成码点数组, int 有效码点数量（0表示非分裂元音）
+func decomposeUSESplitVowel(script string, r rune) ([3]rune, int) {
 	switch script {
 	case "bng2", "beng":
 		switch r {
 		case 0x09CB:
-			return 0x09C7, 0x09BE, true
+			return [3]rune{0x09C7, 0x09BE}, 2
 		case 0x09CC:
-			return 0x09C7, 0x09D7, true
+			return [3]rune{0x09C7, 0x09D7}, 2
 		}
 	case "tml2", "taml":
 		switch r {
 		case 0x0BCA:
-			return 0x0BC6, 0x0BBE, true
+			return [3]rune{0x0BC6, 0x0BBE}, 2
 		case 0x0BCB:
-			return 0x0BC7, 0x0BBE, true
+			return [3]rune{0x0BC7, 0x0BBE}, 2
 		case 0x0BCC:
-			return 0x0BC6, 0x0BD7, true
+			return [3]rune{0x0BC6, 0x0BD7}, 2
 		}
 	case "ory2", "orya":
 		switch r {
 		case 0x0B48:
-			return 0x0B47, 0x0B56, true
+			return [3]rune{0x0B47, 0x0B56}, 2
 		case 0x0B4B:
-			return 0x0B47, 0x0B3E, true
+			return [3]rune{0x0B47, 0x0B3E}, 2
 		case 0x0B4C:
-			return 0x0B47, 0x0B57, true
+			return [3]rune{0x0B47, 0x0B57}, 2
+		}
+	case "tel2", "telu":
+		if r == 0x0C48 {
+			return [3]rune{0x0C46, 0x0C56}, 2
+		}
+	case "knd2", "knda":
+		switch r {
+		case 0x0CC0:
+			return [3]rune{0x0CBF, 0x0CD5}, 2
+		case 0x0CC7:
+			return [3]rune{0x0CC6, 0x0CD5}, 2
+		case 0x0CC8:
+			return [3]rune{0x0CC6, 0x0CD6}, 2
+		case 0x0CCA:
+			return [3]rune{0x0CC6, 0x0CC2}, 2
+		case 0x0CCB:
+			return [3]rune{0x0CC6, 0x0CC2, 0x0CD5}, 3
 		}
 	case "mlm2", "mlym":
 		switch r {
 		case 0x0D4A:
-			return 0x0D46, 0x0D3E, true
+			return [3]rune{0x0D46, 0x0D3E}, 2
 		case 0x0D4B:
-			return 0x0D47, 0x0D3E, true
+			return [3]rune{0x0D47, 0x0D3E}, 2
 		case 0x0D4C:
-			return 0x0D46, 0x0D57, true
+			return [3]rune{0x0D46, 0x0D57}, 2
+		}
+	case "sinh":
+		switch r {
+		case 0x0DDA:
+			return [3]rune{0x0DD9, 0x0DCA}, 2
+		case 0x0DDC:
+			return [3]rune{0x0DD9, 0x0DCF}, 2
+		case 0x0DDD:
+			return [3]rune{0x0DD9, 0x0DCF, 0x0DCA}, 3
+		case 0x0DDE:
+			return [3]rune{0x0DD9, 0x0DDF}, 2
 		}
 	case "khmr":
 		switch r {
 		case 0x17BE, 0x17BF, 0x17C0, 0x17C5:
-			return 0x17C1, r, true
+			return [3]rune{0x17C1, r}, 2
 		case 0x17C4:
-			return 0x17C1, 0x17B6, true
+			return [3]rune{0x17C1, 0x17B6}, 2
 		}
 	case "mym2", "mymr":
 		if r == 0x1026 {
-			return 0x1025, 0x102E, true
+			return [3]rune{0x1025, 0x102E}, 2
 		}
 	}
-	return 0, 0, false
+	return [3]rune{}, 0
 }
 
-// expandAndReorderUSESyllablesFiltered 按可选拆分过滤条件拆分USE两段式分裂元音并执行音节聚类与前置元音重排
-// 入参: script OpenType脚本标签, runes 逻辑顺序码点切片, allowSplit 可选分裂元音允许回调（nil表示全部允许）
-// 返回: []rune 拆分并重排后的码点切片, []int 各产出码点回溯至原runes的下标切片
-func expandAndReorderUSESyllablesFiltered(script string, runes []rune, allowSplit func(orig, left, right rune) bool) ([]rune, []int) {
-	expanded := make([]rune, 0, len(runes)+2)
-	origMap := make([]int, 0, len(runes)+2)
+// decomposeAndReorderThaiSaraAm 按OpenType泰文规则将SARA AM(U+0E33)分解为NIKHAHIT(U+0E4D)+SARA AA(U+0E32)并将前置声调重排至两者之间
+// 入参: runes 泰文片段逻辑顺序码点切片, allowSplit 判断字体是否支持拆分目标码点的可选回调（nil表示允许）
+// 返回: []rune 分解并重排后的泰文码点切片, []int 各产出码点回溯至原runes的下标切片
+func decomposeAndReorderThaiSaraAm(runes []rune, allowSplit func(r rune) bool) ([]rune, []int) {
+	canDecompose := allowSplit == nil || (allowSplit(0x0E4D) && allowSplit(0x0E32))
+	if !canDecompose {
+		orig := make([]int, len(runes))
+		for i := range runes {
+			orig[i] = i
+		}
+		return append([]rune(nil), runes...), orig
+	}
+	outRunes := make([]rune, 0, len(runes)+2)
+	outOrig := make([]int, 0, len(runes)+2)
 	for i, r := range runes {
-		if left, right, ok := decomposeUSESplitVowel(script, r); ok && (allowSplit == nil || allowSplit(r, left, right)) {
-			expanded = append(expanded, left, right)
-			origMap = append(origMap, i, i)
+		if r != 0x0E33 {
+			outRunes = append(outRunes, r)
+			outOrig = append(outOrig, i)
 			continue
 		}
-		expanded = append(expanded, r)
-		origMap = append(origMap, i)
-	}
-	order := reorderUSESyllables(script, expanded)
-	outRunes := make([]rune, len(order))
-	outOrig := make([]int, len(order))
-	for i, idx := range order {
-		outRunes[i] = expanded[idx]
-		outOrig[i] = origMap[idx]
+		toneStart := len(outRunes)
+		for toneStart > 0 && outRunes[toneStart-1] >= 0x0E48 && outRunes[toneStart-1] <= 0x0E4B {
+			toneStart--
+		}
+		if toneStart < len(outRunes) {
+			tones := append([]rune(nil), outRunes[toneStart:]...)
+			toneOrig := append([]int(nil), outOrig[toneStart:]...)
+			outRunes = outRunes[:toneStart]
+			outOrig = outOrig[:toneStart]
+			outRunes = append(outRunes, 0x0E4D)
+			outOrig = append(outOrig, i)
+			outRunes = append(outRunes, tones...)
+			outOrig = append(outOrig, toneOrig...)
+			outRunes = append(outRunes, 0x0E32)
+			outOrig = append(outOrig, i)
+		} else {
+			outRunes = append(outRunes, 0x0E4D, 0x0E32)
+			outOrig = append(outOrig, i, i)
+		}
 	}
 	return outRunes, outOrig
 }
 
-// expandAndReorderUSESyllables 先拆分USE两段式分裂元音再执行音节聚类与前置元音左右重排
-// 入参: script OpenType脚本标签, runes 逻辑顺序码点切片
-// 返回: []rune 拆分并重排后的码点切片, []int 各产出码点回溯至原runes的下标切片
-func expandAndReorderUSESyllables(script string, runes []rune) ([]rune, []int) {
-	return expandAndReorderUSESyllablesFiltered(script, runes, nil)
+// decomposeAndReorderLaoAm 按OpenType老挝文规则将AM(U+0EB3)分解为NIGGAHITA(U+0ECD)+AA(U+0EB2)并将前置声调重排至两者之间
+// 入参: runes 老挝文片段逻辑顺序码点切片, allowSplit 判断字体是否支持拆分目标码点的可选回调（nil表示允许）
+// 返回: []rune 分解并重排后的老挝文码点切片, []int 各产出码点回溯至原runes的下标切片
+func decomposeAndReorderLaoAm(runes []rune, allowSplit func(r rune) bool) ([]rune, []int) {
+	canDecompose := allowSplit == nil || (allowSplit(0x0ECD) && allowSplit(0x0EB2))
+	if !canDecompose {
+		orig := make([]int, len(runes))
+		for i := range runes {
+			orig[i] = i
+		}
+		return append([]rune(nil), runes...), orig
+	}
+	outRunes := make([]rune, 0, len(runes)+2)
+	outOrig := make([]int, 0, len(runes)+2)
+	for i, r := range runes {
+		if r != 0x0EB3 {
+			outRunes = append(outRunes, r)
+			outOrig = append(outOrig, i)
+			continue
+		}
+		toneStart := len(outRunes)
+		for toneStart > 0 && outRunes[toneStart-1] >= 0x0EC8 && outRunes[toneStart-1] <= 0x0ECB {
+			toneStart--
+		}
+		if toneStart < len(outRunes) {
+			tones := append([]rune(nil), outRunes[toneStart:]...)
+			toneOrig := append([]int(nil), outOrig[toneStart:]...)
+			outRunes = outRunes[:toneStart]
+			outOrig = outOrig[:toneStart]
+			outRunes = append(outRunes, 0x0ECD)
+			outOrig = append(outOrig, i)
+			outRunes = append(outRunes, tones...)
+			outOrig = append(outOrig, toneOrig...)
+			outRunes = append(outRunes, 0x0EB2)
+			outOrig = append(outOrig, i)
+		} else {
+			outRunes = append(outRunes, 0x0ECD, 0x0EB2)
+			outOrig = append(outOrig, i, i)
+		}
+	}
+	return outRunes, outOrig
 }
 
-// reorderUSESyllables 参照OpenType Universal Shaping Engine对孟加拉/泰米尔/缅甸/高棉/藏文执行音节聚类与前置元音/介音重排
-// 入参: script OpenType脚本标签(bng2/tml2/mym2/khmr/tibt), runes 片段逻辑顺序码点切片
+// reorderTibetanSyllables 参照OpenType藏文整形规范将音节内的下加字、下元音与上元音按结构角色重排
+// 入参: runes 藏文片段逻辑顺序码点切片
 // 返回: []int 重排后的原始索引顺序切片
-func reorderUSESyllables(script string, runes []rune) []int {
+func reorderTibetanSyllables(runes []rune) []int {
 	n := len(runes)
 	order := make([]int, n)
 	for i := 0; i < n; i++ {
@@ -3655,91 +4209,546 @@ func reorderUSESyllables(script string, runes []rune) []int {
 	if n <= 1 {
 		return order
 	}
-	if script == "tibt" {
-		i := 0
-		for i < n {
-			if useClusterRole(script, runes[order[i]]) != 1 {
-				i++
-				continue
-			}
-			j := i + 1
-			for j < n && useClusterRole(script, runes[order[j]]) >= 6 {
-				j++
-			}
-			if j-i > 2 {
-				sub := order[i+1 : j]
-				for a := 1; a < len(sub); a++ {
-					key := sub[a]
-					keyRole := useClusterRole(script, runes[key])
-					b := a - 1
-					for b >= 0 && useClusterRole(script, runes[sub[b]]) > keyRole {
-						sub[b+1] = sub[b]
-						b--
-					}
-					sub[b+1] = key
-				}
-			}
-			i = j
-		}
-		return order
-	}
-	clusterStart := make([]int, n)
-	curStart := 0
-	for i := 0; i < n; i++ {
-		role := useClusterRole(script, runes[i])
-		if role == 1 {
-			if i >= 2 && useClusterRole(script, runes[i-1]) == 2 {
-				clusterStart[i] = curStart
-			} else {
-				curStart = i
-				clusterStart[i] = curStart
-			}
-		} else if role == 0 && !unicode.Is(unicode.Mn, runes[i]) && !unicode.Is(unicode.Mc, runes[i]) {
-			curStart = i + 1
-			clusterStart[i] = i
-		} else {
-			clusterStart[i] = curStart
-		}
-	}
 	for i := 0; i < n; {
-		if useClusterRole(script, runes[i]) != 1 {
+		if useClusterRole("tibt", runes[order[i]]) != 1 {
 			i++
 			continue
 		}
-		cStart := clusterStart[i]
+		j := i + 1
+		for j < n && useClusterRole("tibt", runes[order[j]]) >= 6 {
+			j++
+		}
+		if j-i > 2 {
+			sub := order[i+1 : j]
+			for a := 1; a < len(sub); a++ {
+				key := sub[a]
+				keyRole := useClusterRole("tibt", runes[key])
+				b := a - 1
+				for b >= 0 && useClusterRole("tibt", runes[sub[b]]) > keyRole {
+					sub[b+1] = sub[b]
+					b--
+				}
+				sub[b+1] = key
+			}
+		}
+		i = j
+	}
+	return order
+}
+
+// planComplexSyllables 对Indic/USE脚本执行音节划分状态机并逐字形分配特征位掩码（支持Eyelash Ra、ZWNJ/ZWJ、Reph、Robat、Coeng+Ro/cfar与Kinzi）
+// 入参: script OpenType脚本标签, runes 逻辑顺序码点切片, allowSplit 分裂元音允许回调（nil表示全部允许）
+// 返回: []complexSyllableGlyph 带音节编号、角色标记与逐字形Feature Mask的规划字形切片
+func planComplexSyllables(script string, runes []rune, allowSplit func(orig rune, parts []rune) bool) []complexSyllableGlyph {
+	if len(runes) == 0 {
+		return nil
+	}
+	expanded := make([]complexSyllableGlyph, 0, len(runes)+2)
+	for i, r := range runes {
+		if parts, cnt := decomposeUSESplitVowel(script, r); cnt > 0 && (allowSplit == nil || allowSplit(r, parts[:cnt])) {
+			for j := 0; j < cnt; j++ {
+				expanded = append(expanded, complexSyllableGlyph{origIdx: i, r: parts[j], dupSource: j > 0})
+			}
+			continue
+		}
+		expanded = append(expanded, complexSyllableGlyph{origIdx: i, r: r, isJoinCtrl: r == 0x200C || r == 0x200D})
+	}
+	n := len(expanded)
+	if script == "tibt" {
+		rs := make([]rune, n)
+		for i := range expanded {
+			rs[i] = expanded[i].r
+		}
+		order := reorderTibetanSyllables(rs)
+		out := make([]complexSyllableGlyph, n)
+		syl := uint16(1)
+		for i, idx := range order {
+			g := expanded[idx]
+			if i > 0 && useClusterRole(script, g.r) == 1 {
+				syl++
+			}
+			g.syllable = syl
+			out[i] = g
+		}
+		return out
+	}
+	var sylID uint16
+	for i := 0; i < n; {
+		sylID++
+		role := useClusterRole(script, expanded[i].r)
+		if role != 1 {
+			expanded[i].syllable = sylID
+			i++
+			continue
+		}
+		cStart := i
 		cEnd := i + 1
-		for cEnd < n && clusterStart[cEnd] == cStart {
-			cEnd++
+		for cEnd < n {
+			r := expanded[cEnd].r
+			rr := useClusterRole(script, r)
+			if rr == 1 {
+				if cEnd >= 2 && useClusterRole(script, expanded[cEnd-1].r) == 2 && !expanded[cEnd-1].dupSource {
+					cEnd++
+					continue
+				}
+				if cEnd >= 3 && (expanded[cEnd-1].r == 0x200D || expanded[cEnd-1].r == 0x200C) && useClusterRole(script, expanded[cEnd-2].r) == 2 && !expanded[cEnd-2].dupSource {
+					cEnd++
+					continue
+				}
+				break
+			}
+			if (script == "mym2" || script == "mymr") && r == 0x103A {
+				cEnd++
+				continue
+			}
+			if script == "khmr" && r == 0x17CC {
+				cEnd++
+				continue
+			}
+			if r == 0x200C || r == 0x200D {
+				if (cEnd > cStart && useClusterRole(script, expanded[cEnd-1].r) == 2 && !expanded[cEnd-1].dupSource) || (cEnd+1 < n && useClusterRole(script, expanded[cEnd+1].r) == 1) {
+					cEnd++
+					continue
+				}
+				break
+			}
+			if rr != 0 || unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Mc, r) || isIndicSyllableModifier(script, r) {
+				cEnd++
+				continue
+			}
+			break
 		}
-		var preVowels, preMedials, rest []int
 		for k := cStart; k < cEnd; k++ {
-			switch useClusterRole(script, runes[k]) {
+			expanded[k].syllable = sylID
+			r := expanded[k].r
+			if r == 0x200C || r == 0x200D {
+				expanded[k].isJoinCtrl = true
+			}
+			if isIndicSyllableModifier(script, r) {
+				expanded[k].isModifier = true
+			}
+			switch useClusterRole(script, r) {
+			case 2:
+				expanded[k].isHalant = true
+			case 3:
+				expanded[k].isNukta = true
 			case 4:
-				preVowels = append(preVowels, k)
+				expanded[k].isPreVowel = true
 			case 5:
-				preMedials = append(preMedials, k)
-			default:
-				rest = append(rest, k)
+				expanded[k].isPreMedial = true
+			}
+			if script == "khmr" && r == 0x17CC {
+				expanded[k].isRobat = true
+				expanded[k].mask |= otMaskRphf | otMaskAbvf
 			}
 		}
-		if len(preVowels) > 0 || len(preMedials) > 0 {
-			pos := cStart
-			for _, idx := range preVowels {
-				order[pos] = idx
-				pos++
+		bodyStart := cStart
+		if (script == "mym2" || script == "mymr") && cStart+3 < cEnd && (expanded[cStart].r == 0x1004 || expanded[cStart].r == 0x101B || expanded[cStart].r == 0x105A) && expanded[cStart+1].r == 0x103A && expanded[cStart+2].r == 0x1039 && isUSEBaseConsonant(script, expanded[cStart+3].r) {
+			for j := cStart; j < cStart+3; j++ {
+				expanded[j].isKinzi = true
+				expanded[j].mask |= otMaskRphf
 			}
-			for _, idx := range preMedials {
-				order[pos] = idx
-				pos++
+			bodyStart = cStart + 3
+		} else if indicSupportsReph(script) && cStart+2 < cEnd && indicScriptRa(script, expanded[cStart].r) && expanded[cStart+1].isHalant {
+			if expanded[cStart+2].r == 0x200D {
+				expanded[cStart].mask |= otMaskHalf
+				expanded[cStart+1].mask |= otMaskHalf
+				bodyStart = cStart + 3
+			} else if expanded[cStart+2].r == 0x200C {
+				bodyStart = cStart + 3
+			} else if isUSEBaseConsonant(script, expanded[cStart+2].r) {
+				expanded[cStart].isReph = true
+				expanded[cStart+1].isReph = true
+				expanded[cStart].mask |= otMaskRphf
+				expanded[cStart+1].mask |= otMaskRphf
+				bodyStart = cStart + 2
 			}
-			for _, idx := range rest {
-				order[pos] = idx
-				pos++
+		}
+		basePos := bodyStart
+		if script == "khmr" || script == "mym2" || script == "mymr" {
+			for k := bodyStart; k < cEnd; k++ {
+				if isUSEBaseConsonant(script, expanded[k].r) {
+					basePos = k
+					break
+				}
+			}
+		} else {
+			lastCons := bodyStart
+			for k := bodyStart; k < cEnd; k++ {
+				if isUSEBaseConsonant(script, expanded[k].r) {
+					if k >= bodyStart+2 && expanded[k-1].isHalant && indicScriptRa(script, expanded[k].r) && (script == "dev2" || script == "deva" || script == "gjr2" || script == "gujr" || script == "bng2" || script == "beng" || script == "ory2" || script == "orya") {
+						continue
+					}
+					lastCons = k
+				}
+			}
+			basePos = lastCons
+		}
+		if basePos >= cStart && basePos < cEnd {
+			expanded[basePos].isBase = true
+		}
+		hasKhmerCoengRo := false
+		for k := bodyStart; k < cEnd; k++ {
+			if expanded[k].isJoinCtrl {
+				continue
+			}
+			if script == "khmr" {
+				if expanded[k].r == 0x17D2 && k+1 < cEnd && expanded[k+1].r == 0x179A {
+					expanded[k].isPreSub = true
+					expanded[k+1].isPreSub = true
+					expanded[k].mask |= otMaskPref
+					expanded[k+1].mask |= otMaskPref
+					hasKhmerCoengRo = true
+					k++
+					continue
+				}
+				if expanded[k].r == 0x17D2 && k+1 < cEnd && isUSEBaseConsonant(script, expanded[k+1].r) {
+					expanded[k].mask |= otMaskBlwf | otMaskPstf
+					expanded[k+1].mask |= otMaskBlwf | otMaskPstf
+					k++
+					continue
+				}
+				if hasKhmerCoengRo && k > basePos {
+					expanded[k].mask |= otMaskCfar
+				}
+				continue
+			}
+			if script == "mym2" || script == "mymr" {
+				if expanded[k].isPreMedial {
+					expanded[k].mask |= otMaskPref
+				} else if k > basePos {
+					expanded[k].mask |= otMaskBlwf | otMaskPstf | otMaskAbvf
+				}
+				continue
+			}
+			if k < basePos {
+				zwnjAfter := false
+				zwjAfter := false
+				if k+1 < cEnd && expanded[k+1].isHalant {
+					if k+2 < cEnd && expanded[k+2].r == 0x200C {
+						zwnjAfter = true
+					} else if k+2 < cEnd && expanded[k+2].r == 0x200D {
+						zwjAfter = true
+					}
+				} else if expanded[k].isHalant && k+1 < cEnd {
+					if expanded[k+1].r == 0x200C {
+						zwnjAfter = true
+					} else if expanded[k+1].r == 0x200D {
+						zwjAfter = true
+					}
+				}
+				if !zwnjAfter {
+					expanded[k].mask |= otMaskHalf
+					if !zwjAfter {
+						expanded[k].mask |= otMaskCjct | otMaskRkrf | otMaskVatu
+					}
+				}
+			} else if k > basePos {
+				zwnjAfter := k+1 < cEnd && expanded[k+1].r == 0x200C
+				if !zwnjAfter {
+					expanded[k].mask |= otMaskBlwf | otMaskAbvf | otMaskPstf | otMaskPref | otMaskRkrf | otMaskVatu | otMaskCjct
+				}
+			} else {
+				expanded[k].mask |= otMaskRkrf | otMaskVatu | otMaskCjct
+			}
+		}
+		if script == "khmr" && hasKhmerCoengRo {
+			for k := basePos + 1; k < cEnd; k++ {
+				if !expanded[k].isPreSub {
+					expanded[k].mask |= otMaskCfar
+				}
 			}
 		}
 		i = cEnd
 	}
-	return order
+	return expanded
+}
+
+// shapeComplexSyllablesMasked 对Indic/USE规划音节执行基础形态掩码阶段、音节内最终重排与呈现形态阶段
+// 入参: f 字体面, script OpenType脚本标签, lang 语言标签, plan 音节规划切片, ot Run级OpenType高级特性
+// 返回: []basefont.ShapedGlyph 完成分阶段掩码替换与重排的字形序列, []int 与阶段三视觉顺序对齐的plan原始索引切片
+func shapeComplexSyllablesMasked(f *basefont.Face, script, lang string, plan []complexSyllableGlyph, ot *OpenTypeFeatures) ([]basefont.ShapedGlyph, []int) {
+	if len(plan) == 0 {
+		return nil, nil
+	}
+	items := make([]basefont.ShapedGlyph, 0, len(plan))
+	stage3Bar := make([]uint16, len(plan))
+	barrier := uint16(1)
+	s3Bar := uint16(1)
+	for idx, pg := range plan {
+		if pg.isJoinCtrl {
+			barrier++
+			if pg.r == 0x200C {
+				s3Bar++
+			} else {
+				prevSyl, nextSyl := uint16(0), uint16(0)
+				for p := idx - 1; p >= 0; p-- {
+					if !plan[p].isJoinCtrl {
+						prevSyl = plan[p].syllable
+						break
+					}
+				}
+				for q := idx + 1; q < len(plan); q++ {
+					if !plan[q].isJoinCtrl {
+						nextSyl = plan[q].syllable
+						break
+					}
+				}
+				if prevSyl == 0 || nextSyl == 0 || prevSyl != nextSyl {
+					s3Bar++
+				}
+			}
+			stage3Bar[idx] = s3Bar
+			continue
+		}
+		stage3Bar[idx] = s3Bar
+		items = append(items, basefont.ShapedGlyph{
+			GID:         pg.gid,
+			SourceIndex: idx,
+			SourceEnd:   idx + 1,
+			CompIndex:   -1,
+			Mask:        pg.mask,
+			Syllable:    pg.syllable,
+			Barrier:     barrier,
+		})
+	}
+	if len(items) == 0 {
+		return nil, nil
+	}
+	hasLang := strings.TrimSpace(lang) != ""
+	var basicSpecs []basefont.MaskedFeatureSpec
+	if hasLang {
+		basicSpecs = append(basicSpecs, basefont.MaskedFeatureSpec{Tag: "locl", Mask: 0})
+	}
+	basicSpecs = append(basicSpecs, basefont.MaskedFeatureSpec{Tag: "ccmp", Mask: 0})
+	switch script {
+	case "khmr":
+		basicSpecs = append(basicSpecs,
+			basefont.MaskedFeatureSpec{Tag: "pref", Mask: otMaskPref, SyllableOnly: true},
+			basefont.MaskedFeatureSpec{Tag: "blwf", Mask: otMaskBlwf, SyllableOnly: true},
+			basefont.MaskedFeatureSpec{Tag: "abvf", Mask: otMaskAbvf, SyllableOnly: true},
+			basefont.MaskedFeatureSpec{Tag: "pstf", Mask: otMaskPstf, SyllableOnly: true},
+			basefont.MaskedFeatureSpec{Tag: "cfar", Mask: otMaskCfar, SyllableOnly: true},
+		)
+	case "mym2", "mymr":
+		basicSpecs = append(basicSpecs,
+			basefont.MaskedFeatureSpec{Tag: "rphf", Mask: otMaskRphf, SyllableOnly: true},
+			basefont.MaskedFeatureSpec{Tag: "pref", Mask: otMaskPref, SyllableOnly: true},
+			basefont.MaskedFeatureSpec{Tag: "blwf", Mask: otMaskBlwf, SyllableOnly: true},
+			basefont.MaskedFeatureSpec{Tag: "pstf", Mask: otMaskPstf, SyllableOnly: true},
+		)
+	case "tibt":
+		basicSpecs = append(basicSpecs,
+			basefont.MaskedFeatureSpec{Tag: "abvs", Mask: 0, SyllableOnly: true},
+			basefont.MaskedFeatureSpec{Tag: "blws", Mask: 0, SyllableOnly: true},
+		)
+	default:
+		basicSpecs = append(basicSpecs,
+			basefont.MaskedFeatureSpec{Tag: "nukt", Mask: 0, SyllableOnly: true},
+			basefont.MaskedFeatureSpec{Tag: "akhn", Mask: 0, SyllableOnly: true},
+			basefont.MaskedFeatureSpec{Tag: "rphf", Mask: otMaskRphf, SyllableOnly: true},
+			basefont.MaskedFeatureSpec{Tag: "rkrf", Mask: otMaskRkrf, SyllableOnly: true},
+			basefont.MaskedFeatureSpec{Tag: "pref", Mask: otMaskPref, SyllableOnly: true},
+			basefont.MaskedFeatureSpec{Tag: "blwf", Mask: otMaskBlwf, SyllableOnly: true},
+			basefont.MaskedFeatureSpec{Tag: "abvf", Mask: otMaskAbvf, SyllableOnly: true},
+			basefont.MaskedFeatureSpec{Tag: "half", Mask: otMaskHalf, SyllableOnly: true},
+			basefont.MaskedFeatureSpec{Tag: "pstf", Mask: otMaskPstf, SyllableOnly: true},
+			basefont.MaskedFeatureSpec{Tag: "vatu", Mask: otMaskVatu, SyllableOnly: true},
+			basefont.MaskedFeatureSpec{Tag: "cjct", Mask: otMaskCjct, SyllableOnly: true},
+		)
+	}
+	items = f.ApplyGSUBMaskedForLang(script, lang, items, basicSpecs...)
+	for i := range items {
+		s0 := items[i].SourceIndex
+		if s0 >= 0 && s0 < len(stage3Bar) {
+			items[i].Barrier = stage3Bar[s0]
+		}
+	}
+	if script != "tibt" {
+		for s := 0; s < len(items); {
+			syl := plan[items[s].SourceIndex].syllable
+			e := s + 1
+			for e < len(items) && plan[items[e].SourceIndex].syllable == syl {
+				e++
+			}
+			if e-s > 1 {
+				var preVowels, preMedials, preSubs, kinzi, reph, rest, mods []basefont.ShapedGlyph
+				for k := s; k < e; k++ {
+					it := items[k]
+					pg := plan[it.SourceIndex]
+					switch {
+					case pg.isPreVowel:
+						preVowels = append(preVowels, it)
+					case pg.isPreMedial:
+						preMedials = append(preMedials, it)
+					case pg.isPreSub:
+						preSubs = append(preSubs, it)
+					case pg.isKinzi:
+						kinzi = append(kinzi, it)
+					case pg.isReph:
+						reph = append(reph, it)
+					case pg.isModifier:
+						mods = append(mods, it)
+					default:
+						rest = append(rest, it)
+					}
+				}
+				if len(preVowels) > 0 || len(preMedials) > 0 || len(preSubs) > 0 || len(kinzi) > 0 || len(reph) > 0 {
+					frontBar := items[s].Barrier
+					if len(rest) > 0 {
+						frontBar = rest[0].Barrier
+					} else if len(kinzi) > 0 {
+						frontBar = kinzi[0].Barrier
+					} else if len(reph) > 0 {
+						frontBar = reph[0].Barrier
+					}
+					pos := s
+					for _, g := range preVowels {
+						g.Barrier = frontBar
+						items[pos] = g
+						pos++
+					}
+					for _, g := range preMedials {
+						g.Barrier = frontBar
+						items[pos] = g
+						pos++
+					}
+					for _, g := range preSubs {
+						g.Barrier = frontBar
+						items[pos] = g
+						pos++
+					}
+					if len(kinzi) > 0 && len(rest) > 0 {
+						baseEnd := 1
+						for baseEnd < len(rest) && !plan[rest[baseEnd].SourceIndex].isBase {
+							if plan[rest[baseEnd].SourceIndex].isHalant {
+								baseEnd++
+								if baseEnd < len(rest) {
+									baseEnd++
+								}
+								continue
+							}
+							break
+						}
+						for _, g := range rest[:baseEnd] {
+							items[pos] = g
+							pos++
+						}
+						kinziBar := rest[baseEnd-1].Barrier
+						for _, g := range kinzi {
+							g.Barrier = kinziBar
+							items[pos] = g
+							pos++
+						}
+						for _, g := range rest[baseEnd:] {
+							items[pos] = g
+							pos++
+						}
+					} else {
+						for _, g := range rest {
+							items[pos] = g
+							pos++
+						}
+						kinziBar := frontBar
+						if pos > s {
+							kinziBar = items[pos-1].Barrier
+						}
+						for _, g := range kinzi {
+							g.Barrier = kinziBar
+							items[pos] = g
+							pos++
+						}
+					}
+					rephBar := frontBar
+					if pos > s {
+						rephBar = items[pos-1].Barrier
+					}
+					for _, g := range reph {
+						g.Barrier = rephBar
+						items[pos] = g
+						pos++
+					}
+					modBar := frontBar
+					if pos > s {
+						modBar = items[pos-1].Barrier
+					}
+					for _, g := range mods {
+						g.Barrier = modBar
+						items[pos] = g
+						pos++
+					}
+				}
+			}
+			s = e
+		}
+	}
+	claimedSingle := make([]bool, len(plan))
+	for i := range items {
+		s0 := items[i].SourceIndex
+		e0 := items[i].SourceEnd
+		if s0 >= 0 && s0 < len(plan) && e0 == s0+1 {
+			claimedSingle[s0] = true
+		}
+	}
+	sourceOrder := make([]int, 0, len(plan))
+	for i := range items {
+		s0 := items[i].SourceIndex
+		e0 := items[i].SourceEnd
+		if s0 < 0 {
+			s0 = 0
+		}
+		if s0 >= len(plan) {
+			s0 = len(plan) - 1
+		}
+		if e0 <= s0 {
+			e0 = s0 + 1
+		}
+		if e0 > len(plan) {
+			e0 = len(plan)
+		}
+		newStart := len(sourceOrder)
+		for k := s0; k < e0; k++ {
+			if e0-s0 > 1 && k > s0 && k < e0-1 && claimedSingle[k] {
+				continue
+			}
+			sourceOrder = append(sourceOrder, k)
+		}
+		items[i].SourceIndex = newStart
+		items[i].SourceEnd = len(sourceOrder)
+		if items[i].Syllable == 0 {
+			items[i].Syllable = plan[s0].syllable
+		}
+	}
+	var presSpecs []basefont.MaskedFeatureSpec
+	for _, tag := range []string{"pres", "abvs", "blws", "psts", "haln"} {
+		presSpecs = append(presSpecs, basefont.MaskedFeatureSpec{Tag: tag, Mask: 0, SyllableOnly: true})
+	}
+	if script == "khmr" || script == "mym2" || script == "mymr" {
+		presSpecs = append(presSpecs, basefont.MaskedFeatureSpec{Tag: "clig", Mask: 0})
+	}
+	if script == "tibt" {
+		presSpecs = append(presSpecs, basefont.MaskedFeatureSpec{Tag: "liga", Mask: 0})
+	}
+	enableCalt := true
+	if ot != nil && ot.ContextualAlts != nil {
+		enableCalt = *ot.ContextualAlts
+	}
+	if enableCalt {
+		presSpecs = append(presSpecs, basefont.MaskedFeatureSpec{Tag: "calt", Mask: 0})
+	}
+	if ot != nil {
+		for _, extra := range buildOpenTypeGSUBFeaturesWithLang("DFLT", ot, "") {
+			switch extra {
+			case "liga", "clig", "dlig", "hlig", "lnum", "onum", "pnum", "tnum", "smcp":
+				presSpecs = append(presSpecs, basefont.MaskedFeatureSpec{Tag: extra, Mask: 0})
+			default:
+				if strings.HasPrefix(extra, "ss") {
+					presSpecs = append(presSpecs, basefont.MaskedFeatureSpec{Tag: extra, Mask: 0})
+				}
+			}
+		}
+	}
+	return f.ApplyGSUBMaskedForLang(script, lang, items, presSpecs...), sourceOrder
 }
 
 // applyCJKPunctCompression 对未经chws调整的连续CJK全角标点对按字体GPOS halt特性执行精准宽度与偏移挤压
@@ -3825,7 +4834,11 @@ func adjustUnattachedComplexMarks(glyphs []positionedGlyph, gposPos []bool, size
 		g := &glyphs[i]
 		isMk := (g.Face != nil && g.GID != 0 && g.Face.IsMarkGlyph(g.GID)) || (g.Rune >= 0x0300 && (unicode.Is(unicode.Mn, g.Rune) || unicode.Is(unicode.Me, g.Rune)))
 		if !isMk {
-			lastBaseIdx = i
+			if g.Face == nil && g.GID == 0 && (g.Rune == '\u200C' || g.Rune == '\u200D') {
+				lastBaseIdx = -1
+			} else {
+				lastBaseIdx = i
+			}
 			aboveCount = 0
 			belowCount = 0
 			lastAboveY = 0
@@ -3893,6 +4906,99 @@ func adjustUnattachedComplexMarks(glyphs []positionedGlyph, gposPos []bool, size
 	return totalW
 }
 
+// Clear 清空共享字体缓存句柄中已解析的字体面、码点回退、行度量与外部解析器缓存
+func (c *FontCache) Clear() {
+	if c == nil {
+		return
+	}
+	c.mu.RLock()
+	cat := c.catalog
+	c.mu.RUnlock()
+	if cat != nil {
+		cat.clearCaches()
+	}
+}
+
+// Close 幂等关闭共享字体缓存句柄并立即释放其持有的全部字体面与解析器缓存引用
+// 返回: error 关闭过程中的错误（当前恒为nil）
+func (c *FontCache) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	cat := c.catalog
+	c.catalog = nil
+	c.mu.Unlock()
+	if cat != nil {
+		cat.clearCaches()
+	}
+	return nil
+}
+
+// catalogFor 按给定诊断回调派生复用底层外部与系统解析器且隔离文档内嵌字体的fontCatalog实例
+// 入参: warn 非致命诊断回调函数
+// 返回: *fontCatalog 派生后的字体目录指针，句柄已关闭时返回nil
+func (c *FontCache) catalogFor(warn WarningFunc) *fontCatalog {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	cat := c.catalog
+	closed := c.closed
+	opts := c.opts
+	c.mu.RUnlock()
+	if closed || cat == nil {
+		return nil
+	}
+	return &fontCatalog{
+		id:                nextFontCatalogID.Add(1),
+		opts:              opts,
+		lookup:            cat.lookup,
+		disableSystem:     cat.disableSystem,
+		warning:           warn,
+		fsResolver:        cat.fsResolver,
+		dirResolver:       cat.dirResolver,
+		resolver:          cat.resolver,
+		sharedBase:        cat,
+		embedded:          make(map[fontStyleKey]*basefont.Face),
+		parsedByHash:      make(map[fontBlobKey]*basefont.Face),
+		resolveCache:      make(map[fontStyleKey]resolvedFaceEntry),
+		runeCache:         make(map[fontRuneKey]resolvedGlyph),
+		varFaceCache:      make(map[fontVarFaceKey]*basefont.Face),
+		varFaceCoordCache: make(map[string]*basefont.Face),
+		lineMetricsCache:  make(map[fontLineMetricsKey]fontLineMetricsVal),
+		styleCache:        make(map[fontLineMetricsKey]resolvedFontStyle),
+	}
+}
+
+// clearCaches 清空字体目录内部运行时缓存并同步清空其独占的外部目录与fs.FS解析器缓存
+func (c *fontCatalog) clearCaches() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.parsedByHash)
+	clear(c.resolveCache)
+	clear(c.runeCache)
+	clear(c.varFaceCache)
+	clear(c.varFaceCoordCache)
+	clear(c.lineMetricsCache)
+	clear(c.styleCache)
+	clear(c.warnedFallback)
+	c.mu.Unlock()
+	if c.fsResolver != nil {
+		c.fsResolver.ClearCache()
+	}
+	if c.dirResolver != nil {
+		c.dirResolver.ClearCache()
+	}
+}
+
 // applyFaceVariation 对OpenType可变字体按100..900字重与斜体状态并发安全缓存复用实例化字体面
 // 入参: face 原始字体面指针, effWeight 有效字重(100..900), effItalic 有效斜体标志
 // 返回: *basefont.Face 应用可变字体轴坐标后的稳定复用字体面指针
@@ -3932,10 +5038,13 @@ func (c *fontCatalog) applyFaceVariation(face *basefont.Face, effWeight int, eff
 		return cached
 	}
 	if existing, ok := c.varFaceCoordCache[coordKey]; ok {
+		evictMapBatch(c.varFaceCache, fontCatalogMaxVarFaceEntries)
 		c.varFaceCache[key] = existing
 		c.mu.Unlock()
 		return existing
 	}
+	evictMapBatch(c.varFaceCoordCache, fontCatalogMaxVarFaceEntries)
+	evictMapBatch(c.varFaceCache, fontCatalogMaxVarFaceEntries)
 	c.varFaceCoordCache[coordKey] = inst
 	c.varFaceCache[key] = inst
 	c.mu.Unlock()
@@ -4050,6 +5159,9 @@ func (c *fontCatalog) parseAndCache(data []byte, faceIndex int) (*basefont.Face,
 // 入参: data 字体原始字节, key 字体内容哈希键
 // 返回: *basefont.Face 解析后的字体面, error 解析错误
 func (c *fontCatalog) parseAndCacheByKey(data []byte, key fontBlobKey) (*basefont.Face, error) {
+	if c.sharedBase != nil {
+		return c.sharedBase.parseAndCacheByKey(data, key)
+	}
 	c.mu.RLock()
 	if cached, ok := c.parsedByHash[key]; ok {
 		c.mu.RUnlock()
@@ -4068,9 +5180,7 @@ func (c *fontCatalog) parseAndCacheByKey(data []byte, key fontBlobKey) (*basefon
 		c.mu.Unlock()
 		return cached, nil
 	}
-	if len(c.parsedByHash) >= fontCatalogMaxParsedFaces {
-		clear(c.parsedByHash)
-	}
+	evictMapBatch(c.parsedByHash, fontCatalogMaxParsedFaces)
 	c.parsedByHash[key] = face
 	c.mu.Unlock()
 	return face, nil
@@ -4182,6 +5292,7 @@ func (c *fontCatalog) warnFontFallback(key, requested string, fallback *basefont
 		c.mu.Unlock()
 		return
 	}
+	evictMapBatch(c.warnedFallback, fontCatalogMaxWarnedEntries)
 	c.warnedFallback[key] = true
 	c.mu.Unlock()
 	msg := fmt.Sprintf("font %q not found, fallback to metrics estimation", requested)
@@ -4284,15 +5395,37 @@ func (c *fontCatalog) resolveFaceWithWeight(family string, weight int, bold, ita
 // 入参: fam 去空白后的字体族名, norm 规范化字体族名键, effWeight 有效100..900字重, effBold 有效粗体标志, effItalic 有效斜体标志
 // 返回: *basefont.Face 解析或回退得到的字体面，无可用字体时返回nil
 func (c *fontCatalog) resolveFaceNormalized(fam, norm string, effWeight int, effBold, effItalic bool) *basefont.Face {
+	face, _ := c.resolveFaceNormalizedDetailed(fam, norm, effWeight, effBold, effItalic)
+	return face
+}
+
+// resolveFaceNormalizedDetailed 解析并缓存首选字体面同时返回是否触发了替代字体回退，确保共享FontCache派生目录不丢失回退诊断
+// 入参: fam 去空白后的字体族名, norm 规范化字体族名键, effWeight 有效100..900字重, effBold 有效粗体标志, effItalic 有效斜体标志
+// 返回: *basefont.Face 解析或回退得到的字体面, bool 是否经由替代回退命中
+func (c *fontCatalog) resolveFaceNormalizedDetailed(fam, norm string, effWeight int, effBold, effItalic bool) (*basefont.Face, bool) {
 	key := fontStyleKey{family: norm, weight: effWeight, italic: effItalic}
 	c.mu.RLock()
 	if cached, ok := c.resolveCache[key]; ok {
 		c.mu.RUnlock()
-		return cached
+		return cached.face, cached.fallback
 	}
+	hasEmbedded := len(c.embeddedList) > 0
 	c.mu.RUnlock()
+	if c.sharedBase != nil && !hasEmbedded {
+		face, fallback := c.sharedBase.resolveFaceNormalizedDetailed(fam, norm, effWeight, effBold, effItalic)
+		if c.warning != nil && fallback {
+			c.warnFontFallback("face:"+key.family, fam, face)
+		}
+		c.mu.Lock()
+		evictMapBatch(c.resolveCache, fontCatalogMaxResolveEntries)
+		c.resolveCache[key] = resolvedFaceEntry{face: face, fallback: fallback}
+		c.mu.Unlock()
+		return face, fallback
+	}
 	face := c.lookupDirect(fam, effWeight, effBold, effItalic)
+	fallback := false
 	if face == nil {
+		fallback = true
 		q := basefont.Query{Name: fam, Weight: effWeight, Bold: effBold, Italic: effItalic}
 		if c.fsResolver != nil {
 			face = c.fsResolver.FallbackForQuery(q)
@@ -4309,9 +5442,10 @@ func (c *fontCatalog) resolveFaceNormalized(fam, norm string, effWeight int, eff
 		}
 	}
 	c.mu.Lock()
-	c.resolveCache[key] = face
+	evictMapBatch(c.resolveCache, fontCatalogMaxResolveEntries)
+	c.resolveCache[key] = resolvedFaceEntry{face: face, fallback: fallback}
 	c.mu.Unlock()
-	return face
+	return face, fallback
 }
 
 // resolveGlyph 查找包含指定Unicode码点有效字形的字体面及字形编号，缺字与符号字体自动按脚本多级回退
@@ -4417,22 +5551,36 @@ func (c *fontCatalog) resolveGlyphNormalized(fam, norm string, effWeight int, ef
 		pools = append(pools, hebrewFallbackFamilies)
 	case isThaiRune(targetR):
 		pools = append(pools, thaiFallbackFamilies)
+	case isLaoRune(targetR):
+		pools = append(pools, laoFallbackFamilies)
 	case isDevanagariRune(targetR):
 		pools = append(pools, devanagariFallbackFamilies)
 	case isBengaliRune(targetR):
 		pools = append(pools, bengaliFallbackFamilies)
+	case isGurmukhiRune(targetR):
+		pools = append(pools, gurmukhiFallbackFamilies)
+	case isGujaratiRune(targetR):
+		pools = append(pools, gujaratiFallbackFamilies)
 	case isTamilRune(targetR):
 		pools = append(pools, tamilFallbackFamilies)
 	case isOriyaRune(targetR):
 		pools = append(pools, oriyaFallbackFamilies)
+	case isTeluguRune(targetR):
+		pools = append(pools, teluguFallbackFamilies)
+	case isKannadaRune(targetR):
+		pools = append(pools, kannadaFallbackFamilies)
 	case isMalayalamRune(targetR):
 		pools = append(pools, malayalamFallbackFamilies)
+	case isSinhalaRune(targetR):
+		pools = append(pools, sinhalaFallbackFamilies)
 	case isMyanmarRune(targetR):
 		pools = append(pools, myanmarFallbackFamilies)
 	case isKhmerRune(targetR):
 		pools = append(pools, khmerFallbackFamilies)
 	case isTibetanRune(targetR):
 		pools = append(pools, tibetanFallbackFamilies)
+	case isMongolianRune(targetR):
+		pools = append(pools, mongolianFallbackFamilies)
 	case isKoreanRune(targetR):
 		pools = append(pools, koreanFallbackFamilies, cjkFallbackFamilies)
 	case isJapaneseKanaRune(targetR):
@@ -4535,6 +5683,7 @@ func (c *fontCatalog) resolveGlyphNormalized(fam, norm string, effWeight int, ef
 // 入参: key 字体样式与码点组合缓存键, face 命中的字体面, gid 对应字形编号
 func (c *fontCatalog) storeRuneCache(key fontRuneKey, face *basefont.Face, gid uint16) {
 	c.mu.Lock()
+	evictMapBatch(c.runeCache, fontCatalogMaxRuneEntries)
 	c.runeCache[key] = resolvedGlyph{face: face, gid: gid}
 	c.mu.Unlock()
 }
@@ -4569,6 +5718,7 @@ func (c *fontCatalog) resolveCachedStyle(family string, weight int, bold, italic
 		if c.styleCache == nil {
 			c.styleCache = make(map[fontLineMetricsKey]resolvedFontStyle, 16)
 		}
+		evictMapBatch(c.styleCache, fontCatalogMaxStyleEntries)
 		c.styleCache[key] = st
 		c.mu.Unlock()
 		return st
@@ -4786,7 +5936,7 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 	} else {
 		shaped = make([]shapedItem, 0, len(raw))
 	}
-	sliceCluster := func(seg []rawItem, sIdx, eIdx int, isMk bool) string {
+	sliceCluster := func(seg []rawItem, sIdx, eIdx int, isMk bool, claimedMark []bool) string {
 		if eIdx-sIdx == 1 {
 			it := seg[sIdx]
 			if it.dupSource {
@@ -4805,7 +5955,7 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 		var keepIdxStack [8]int
 		keepIdx := keepIdxStack[:0]
 		for k := sIdx; k < eIdx; k++ {
-			if !isMk && k > sIdx && k < eIdx-1 && seg[k].isMark {
+			if !isMk && k > sIdx && k < eIdx-1 && seg[k].isMark && (claimedMark == nil || claimedMark[k]) {
 				continue
 			}
 			if seg[k].dupSource {
@@ -4863,6 +6013,30 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 		return cb.String()
 	}
 	emitMapped := func(f *basefont.Face, seg []rawItem, segScript string, out []basefont.ShapedGlyph, mapSource func(int) (int, int)) {
+		var claimedStack [128]bool
+		var claimedMark []bool
+		if len(seg) > 2 && len(out) > 1 {
+			if len(seg) <= len(claimedStack) {
+				claimedMark = claimedStack[:len(seg)]
+				clear(claimedMark)
+			} else {
+				claimedMark = make([]bool, len(seg))
+			}
+			for _, sg := range out {
+				s0, e0 := mapSource(sg.SourceIndex)
+				if sg.SourceEnd > sg.SourceIndex {
+					_, e2 := mapSource(sg.SourceEnd - 1)
+					if e2 > e0 {
+						e0 = e2
+					}
+				}
+				if s0 >= 0 && s0 < len(seg) && e0 == s0+1 {
+					if seg[s0].isMark || (f != nil && sg.GID != 0 && f.IsMarkGlyph(sg.GID)) {
+						claimedMark[s0] = true
+					}
+				}
+			}
+		}
 		prevStart, prevEnd := -1, -1
 		for _, sg := range out {
 			sIdx, eIdx := mapSource(sg.SourceIndex)
@@ -4884,10 +6058,20 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 			if eIdx > len(seg) {
 				eIdx = len(seg)
 			}
+			if eIdx-sIdx == 1 && seg[sIdx].zero && sg.GID == 0 {
+				cl := sliceCluster(seg, sIdx, eIdx, false, claimedMark)
+				shaped = append(shaped, shapedItem{
+					r:       seg[sIdx].r,
+					cluster: cl,
+					zero:    true,
+					compIdx: -1,
+				})
+				continue
+			}
 			isMk := (f != nil && sg.GID != 0 && f.IsMarkGlyph(sg.GID)) || (eIdx-sIdx == 1 && seg[sIdx].isMark)
 			cluster := ""
 			if sIdx != prevStart || eIdx != prevEnd || isMk {
-				cluster = sliceCluster(seg, sIdx, eIdx, isMk)
+				cluster = sliceCluster(seg, sIdx, eIdx, isMk, claimedMark)
 			}
 			if !isMk {
 				prevStart, prevEnd = sIdx, eIdx
@@ -4944,7 +6128,17 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 		f := it.face
 		firstComplex := classifyComplexOpenTypeScript(it.r)
 		e := s + 1
-		for e < len(raw) && !raw[e].zero && raw[e].face == f && raw[e].gid != 0 {
+		for e < len(raw) {
+			if raw[e].zero {
+				if firstComplex != "" && firstComplex != "arab" && firstComplex != "hebr" && firstComplex != "mong" && firstComplex != "thai" && firstComplex != "lao " && (raw[e].r == '\u200C' || raw[e].r == '\u200D') {
+					e++
+					continue
+				}
+				break
+			}
+			if raw[e].face != f || raw[e].gid == 0 {
+				break
+			}
 			nextComplex := classifyComplexOpenTypeScript(raw[e].r)
 			if firstComplex == "" && nextComplex != "" {
 				break
@@ -4956,6 +6150,9 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 				break
 			}
 			e++
+		}
+		for e > s+1 && raw[e-1].zero {
+			e--
 		}
 		seg := raw[s:e]
 		segScript := firstComplex
@@ -4982,35 +6179,47 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 						allRunes[k] = raw[k].r
 					}
 				}
-				gids := make([]uint16, len(seg))
+				items := make([]basefont.ShapedGlyph, len(seg))
 				for k := range seg {
-					gids[k] = seg[k].gid
+					items[k] = basefont.ShapedGlyph{
+						GID:         seg[k].gid,
+						SourceIndex: k,
+						SourceEnd:   k + 1,
+						CompIndex:   -1,
+						Mask:        arabicJoinMaskForIndex(allRunes, seg[k].origIdx),
+					}
 				}
-				preFeats := []string{"ccmp"}
+				var stage1 []basefont.MaskedFeatureSpec
 				if hasLang {
-					preFeats = []string{"locl", "ccmp"}
+					stage1 = append(stage1, basefont.MaskedFeatureSpec{Tag: "locl", Mask: 0})
 				}
-				step1 := f.ApplyGSUBFeaturesForLangInto(nil, "arab", lang, gids, preFeats...)
-				gids2 := make([]uint16, len(step1))
-				for k, sg := range step1 {
-					gid := sg.GID
-					srcIdx := sg.SourceIndex
-					if srcIdx >= 0 && srcIdx < len(seg) {
-						if form := arabicJoinFormForIndex(allRunes, seg[srcIdx].origIdx); form != "" {
-							if repl, ok := f.ArabicFormGlyphForLang(gid, form, lang); ok && repl != 0 {
-								gid = repl
-							}
-						}
-					}
-					gids2[k] = gid
+				stage1 = append(stage1,
+					basefont.MaskedFeatureSpec{Tag: "ccmp", Mask: 0},
+					basefont.MaskedFeatureSpec{Tag: "stch", Mask: otMaskStch},
+				)
+				items = f.ApplyGSUBMaskedForLang("arab", lang, items, stage1...)
+				stage2 := []basefont.MaskedFeatureSpec{
+					{Tag: "isol", Mask: otMaskIsol},
+					{Tag: "init", Mask: otMaskInit},
+					{Tag: "medi", Mask: otMaskMedi},
+					{Tag: "med2", Mask: otMaskMed2},
+					{Tag: "fina", Mask: otMaskFina},
+					{Tag: "fin2", Mask: otMaskFin2},
+					{Tag: "fin3", Mask: otMaskFin3},
 				}
+				items = f.ApplyGSUBMaskedForLang("arab", lang, items, stage2...)
 				arabFeats := buildOpenTypeGSUBFeaturesWithLang("arab", ot, lang)
-				step2 := f.ApplyGSUBFeaturesForLangInto(nil, "arab", lang, gids2, arabFeats...)
-				emitMapped(f, seg, "arab", step2, func(idx int) (int, int) {
-					if idx < 0 || idx >= len(step1) {
-						return 0, 1
+				stage3 := make([]basefont.MaskedFeatureSpec, 0, len(arabFeats))
+				for _, ft := range arabFeats {
+					if ft == "jalt" {
+						stage3 = append(stage3, basefont.MaskedFeatureSpec{Tag: ft, Mask: otMaskJalt})
+					} else {
+						stage3 = append(stage3, basefont.MaskedFeatureSpec{Tag: ft, Mask: 0})
 					}
-					return step1[idx].SourceIndex, step1[idx].SourceEnd
+				}
+				items = f.ApplyGSUBMaskedForLang("arab", lang, items, stage3...)
+				emitMapped(f, seg, "arab", items, func(idx int) (int, int) {
+					return idx, idx + 1
 				})
 			} else {
 				segRunes := make([]rune, len(seg))
@@ -5036,144 +6245,84 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 					})
 				}
 			}
-		case segScript == "dev2":
-			workSeg := seg
-			var rephPos map[int]bool
-			hasReorder := false
+		case segScript == "mong":
+			if allRunes == nil {
+				allRunes = make([]rune, len(raw))
+				for k := range raw {
+					allRunes[k] = raw[k].r
+				}
+			}
+			items := make([]basefont.ShapedGlyph, len(seg))
 			for k := range seg {
-				if seg[k].r == 0x093F || seg[k].r == 0x0930 {
-					hasReorder = true
+				items[k] = basefont.ShapedGlyph{
+					GID:         seg[k].gid,
+					SourceIndex: k,
+					SourceEnd:   k + 1,
+					CompIndex:   -1,
+					Mask:        mongolianJoinMaskForIndex(allRunes, seg[k].origIdx),
+					Syllable:    1,
+					Barrier:     1,
+				}
+			}
+			var stage1 []basefont.MaskedFeatureSpec
+			if hasLang {
+				stage1 = append(stage1, basefont.MaskedFeatureSpec{Tag: "locl", Mask: 0})
+			}
+			stage1 = append(stage1, basefont.MaskedFeatureSpec{Tag: "ccmp", Mask: 0})
+			items = f.ApplyGSUBMaskedForLang("mong", lang, items, stage1...)
+			items = f.ApplyGSUBMaskedForLang("mong", lang, items,
+				basefont.MaskedFeatureSpec{Tag: "isol", Mask: otMaskIsol},
+				basefont.MaskedFeatureSpec{Tag: "init", Mask: otMaskInit},
+				basefont.MaskedFeatureSpec{Tag: "medi", Mask: otMaskMedi},
+				basefont.MaskedFeatureSpec{Tag: "fina", Mask: otMaskFina},
+			)
+			items = f.ApplyGSUBMaskedForLang("mong", lang, items,
+				basefont.MaskedFeatureSpec{Tag: "rlig", Mask: 0},
+				basefont.MaskedFeatureSpec{Tag: "calt", Mask: 0},
+			)
+			emitMapped(f, seg, "mong", items, func(idx int) (int, int) {
+				return idx, idx + 1
+			})
+		case segScript == "thai":
+			hasSaraAm := false
+			for k := range seg {
+				if seg[k].r == 0x0E33 {
+					hasSaraAm = true
 					break
 				}
 			}
-			if hasReorder {
+			workSeg := seg
+			if hasSaraAm {
 				segRunes := make([]rune, len(seg))
 				for k := range seg {
 					segRunes[k] = seg[k].r
 				}
-				order, rp := reorderDevanagariWithReph(segRunes)
-				reordered := make([]rawItem, len(seg))
-				for k, oi := range order {
-					reordered[k] = seg[oi]
+				allowThai := func(r rune) bool {
+					gid, ok := f.GlyphID(r)
+					return ok && gid != 0
 				}
-				workSeg = reordered
-				rephPos = rp
-			}
-			feats := buildOpenTypeGSUBFeaturesWithLang("dev2", ot, lang)
-			if !f.HasActiveGSUBForLang("dev2", lang, feats...) {
-				for k := range workSeg {
-					cl := text[workSeg[k].byteStart:workSeg[k].byteEnd]
-					if hasMirrored {
-						cl = string(workSeg[k].r)
-					}
-					shaped = append(shaped, shapedItem{
-						r:       workSeg[k].r,
-						cluster: cl,
-						face:    f,
-						gid:     workSeg[k].gid,
-						script:  "dev2",
-						isMark:  workSeg[k].isMark,
-						compIdx: -1,
-					})
-				}
-			} else {
-				var step1 []basefont.ShapedGlyph
-				var step1GIDs []uint16
-				if len(rephPos) > 0 && f.HasActiveGSUBForLang("dev2", lang, "rphf") {
-					step1 = make([]basefont.ShapedGlyph, 0, len(workSeg))
-					for k := 0; k < len(workSeg); {
-						if rephPos[k] && k+1 < len(workSeg) {
-							pairOut := f.ApplyGSUBFeaturesForLangInto(nil, "dev2", lang, []uint16{workSeg[k].gid, workSeg[k+1].gid}, "rphf")
-							for _, sg := range pairOut {
-								step1 = append(step1, basefont.ShapedGlyph{
-									GID:         sg.GID,
-									SourceIndex: k + sg.SourceIndex,
-									SourceEnd:   k + sg.SourceEnd,
-									CompIndex:   sg.CompIndex,
-								})
-							}
-							k += 2
-							continue
+				expRunes, origIdx := decomposeAndReorderThaiSaraAm(segRunes, allowThai)
+				workSeg = make([]rawItem, len(expRunes))
+				seenSeg := make([]bool, len(seg))
+				for k, si := range origIdx {
+					item := seg[si]
+					if r := expRunes[k]; r != item.r {
+						if gid, ok := f.GlyphID(r); ok && gid != 0 {
+							item.r = r
+							item.gid = gid
+							item.isMark = f.IsMarkGlyph(gid) || isCombiningMarkRune(r)
 						}
-						step1 = append(step1, basefont.ShapedGlyph{GID: workSeg[k].gid, SourceIndex: k, SourceEnd: k + 1, CompIndex: -1})
-						k++
 					}
-					step1GIDs = make([]uint16, len(step1))
-					for k, sg := range step1 {
-						step1GIDs[k] = sg.GID
+					if seenSeg[si] {
+						item.dupSource = true
+					} else {
+						seenSeg[si] = true
 					}
-				} else {
-					step1GIDs = make([]uint16, len(workSeg))
-					for k := range workSeg {
-						step1GIDs[k] = workSeg[k].gid
-					}
-				}
-				remFeats := make([]string, 0, len(feats))
-				for _, ft := range feats {
-					if ft != "rphf" {
-						remFeats = append(remFeats, ft)
-					}
-				}
-				out := f.ApplyGSUBFeaturesForLangInto(nil, "dev2", lang, step1GIDs, remFeats...)
-				if len(step1) > 0 {
-					emitMapped(f, workSeg, "dev2", out, func(idx int) (int, int) {
-						if idx < 0 || idx >= len(step1) {
-							return 0, 1
-						}
-						return step1[idx].SourceIndex, step1[idx].SourceEnd
-					})
-				} else {
-					emitMapped(f, workSeg, "dev2", out, func(idx int) (int, int) {
-						return idx, idx + 1
-					})
+					workSeg[k] = item
 				}
 			}
-		case segScript == "bng2" || segScript == "tml2" || segScript == "ory2" || segScript == "mlm2" || segScript == "mym2" || segScript == "khmr" || segScript == "tibt":
-			allowSelfSplit := segScript != "khmr" || f.HasActiveGSUBForLang(segScript, lang, "abvs", "psts")
-			canSplit := func(origR, leftR, rightR rune) bool {
-				if rightR == origR && !allowSelfSplit {
-					return false
-				}
-				lgid, lok := f.GlyphID(leftR)
-				rgid, rok := f.GlyphID(rightR)
-				return lok && lgid != 0 && rok && rgid != 0
-			}
-			segRunes := make([]rune, len(seg))
-			allDefaultSplit := true
-			for k := range seg {
-				r := seg[k].r
-				segRunes[k] = r
-				if leftR, rightR, ok := decomposeUSESplitVowel(segScript, r); ok && !canSplit(r, leftR, rightR) {
-					allDefaultSplit = false
-				}
-			}
-			var expRunes []rune
-			var origIdx []int
-			if allDefaultSplit {
-				expRunes, origIdx = expandAndReorderUSESyllables(segScript, segRunes)
-			} else {
-				expRunes, origIdx = expandAndReorderUSESyllablesFiltered(segScript, segRunes, canSplit)
-			}
-			workSeg := make([]rawItem, len(expRunes))
-			seenSeg := make([]bool, len(seg))
-			for k, si := range origIdx {
-				item := seg[si]
-				if r := expRunes[k]; r != item.r {
-					if gid, ok := f.GlyphID(r); ok && gid != 0 {
-						item.r = r
-						item.gid = gid
-						item.isMark = f.IsMarkGlyph(gid) || isCombiningMarkRune(r)
-					}
-				}
-				if seenSeg[si] {
-					item.dupSource = true
-				} else {
-					seenSeg[si] = true
-				}
-				workSeg[k] = item
-			}
-			feats := buildOpenTypeGSUBFeaturesWithLang(segScript, ot, lang)
-			if !f.HasActiveGSUBForLang(segScript, lang, feats...) {
+			feats := buildOpenTypeGSUBFeaturesWithLang("thai", ot, lang)
+			if !f.HasActiveGSUBForLang("thai", lang, feats...) {
 				for k := range workSeg {
 					cl := ""
 					if !workSeg[k].dupSource {
@@ -5182,26 +6331,188 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 							cl = string(workSeg[k].r)
 						}
 					}
+					if workSeg[k].zero {
+						shaped = append(shaped, shapedItem{
+							r:       workSeg[k].r,
+							cluster: cl,
+							zero:    true,
+							compIdx: -1,
+						})
+						continue
+					}
 					shaped = append(shaped, shapedItem{
 						r:       workSeg[k].r,
 						cluster: cl,
 						face:    f,
 						gid:     workSeg[k].gid,
-						script:  segScript,
+						script:  "thai",
 						isMark:  workSeg[k].isMark,
 						compIdx: -1,
 					})
 				}
 			} else {
-				gids := make([]uint16, len(workSeg))
+				items := make([]basefont.ShapedGlyph, len(workSeg))
 				for k := range workSeg {
-					gids[k] = workSeg[k].gid
+					items[k] = basefont.ShapedGlyph{
+						GID:         workSeg[k].gid,
+						SourceIndex: k,
+						SourceEnd:   k + 1,
+						CompIndex:   -1,
+						Barrier:     1,
+					}
 				}
-				out := f.ApplyGSUBFeaturesForLangInto(nil, segScript, lang, gids, feats...)
-				emitMapped(f, workSeg, segScript, out, func(idx int) (int, int) {
+				specs := make([]basefont.MaskedFeatureSpec, len(feats))
+				for i, ft := range feats {
+					specs[i] = basefont.MaskedFeatureSpec{Tag: ft}
+				}
+				out := f.ApplyGSUBMaskedForLang("thai", lang, items, specs...)
+				emitMapped(f, workSeg, "thai", out, func(idx int) (int, int) {
 					return idx, idx + 1
 				})
 			}
+		case segScript == "lao ":
+			hasLaoAm := false
+			for k := range seg {
+				if seg[k].r == 0x0EB3 {
+					hasLaoAm = true
+					break
+				}
+			}
+			workSeg := seg
+			if hasLaoAm {
+				segRunes := make([]rune, len(seg))
+				for k := range seg {
+					segRunes[k] = seg[k].r
+				}
+				allowLao := func(r rune) bool {
+					gid, ok := f.GlyphID(r)
+					return ok && gid != 0
+				}
+				expRunes, origIdx := decomposeAndReorderLaoAm(segRunes, allowLao)
+				workSeg = make([]rawItem, len(expRunes))
+				seenSeg := make([]bool, len(seg))
+				for k, si := range origIdx {
+					item := seg[si]
+					if r := expRunes[k]; r != item.r {
+						if gid, ok := f.GlyphID(r); ok && gid != 0 {
+							item.r = r
+							item.gid = gid
+							item.isMark = f.IsMarkGlyph(gid) || isCombiningMarkRune(r)
+						}
+					}
+					if seenSeg[si] {
+						item.dupSource = true
+					} else {
+						seenSeg[si] = true
+					}
+					workSeg[k] = item
+				}
+			}
+			feats := buildOpenTypeGSUBFeaturesWithLang("lao ", ot, lang)
+			if !f.HasActiveGSUBForLang("lao ", lang, feats...) {
+				for k := range workSeg {
+					cl := ""
+					if !workSeg[k].dupSource {
+						cl = text[workSeg[k].byteStart:workSeg[k].byteEnd]
+						if hasMirrored {
+							cl = string(workSeg[k].r)
+						}
+					}
+					if workSeg[k].zero {
+						shaped = append(shaped, shapedItem{
+							r:       workSeg[k].r,
+							cluster: cl,
+							zero:    true,
+							compIdx: -1,
+						})
+						continue
+					}
+					shaped = append(shaped, shapedItem{
+						r:       workSeg[k].r,
+						cluster: cl,
+						face:    f,
+						gid:     workSeg[k].gid,
+						script:  "lao ",
+						isMark:  workSeg[k].isMark,
+						compIdx: -1,
+					})
+				}
+			} else {
+				items := make([]basefont.ShapedGlyph, len(workSeg))
+				for k := range workSeg {
+					items[k] = basefont.ShapedGlyph{
+						GID:         workSeg[k].gid,
+						SourceIndex: k,
+						SourceEnd:   k + 1,
+						CompIndex:   -1,
+						Barrier:     1,
+					}
+				}
+				specs := make([]basefont.MaskedFeatureSpec, len(feats))
+				for i, ft := range feats {
+					specs[i] = basefont.MaskedFeatureSpec{Tag: ft}
+				}
+				out := f.ApplyGSUBMaskedForLang("lao ", lang, items, specs...)
+				emitMapped(f, workSeg, "lao ", out, func(idx int) (int, int) {
+					return idx, idx + 1
+				})
+			}
+		case segScript == "dev2" || segScript == "bng2" || segScript == "gur2" || segScript == "gjr2" || segScript == "tml2" || segScript == "ory2" || segScript == "tel2" || segScript == "knd2" || segScript == "mlm2" || segScript == "sinh" || segScript == "mym2" || segScript == "khmr" || segScript == "tibt":
+			allowSelfSplit := segScript != "khmr" || f.HasActiveGSUBForLang(segScript, lang, "abvs", "psts")
+			canSplit := func(origR rune, parts []rune) bool {
+				for _, pr := range parts {
+					if pr == origR && !allowSelfSplit {
+						return false
+					}
+					gid, ok := f.GlyphID(pr)
+					if !ok || gid == 0 {
+						return false
+					}
+				}
+				return true
+			}
+			segRunes := make([]rune, len(seg))
+			for k := range seg {
+				segRunes[k] = seg[k].r
+			}
+			plan := planComplexSyllables(segScript, segRunes, canSplit)
+			workSeg := make([]rawItem, len(plan))
+			seenSeg := make([]bool, len(seg))
+			for k := range plan {
+				si := plan[k].origIdx
+				item := seg[si]
+				if plan[k].isJoinCtrl {
+					item.zero = true
+				} else if r := plan[k].r; r != item.r {
+					if gid, ok := f.GlyphID(r); ok && gid != 0 {
+						item.r = r
+						item.gid = gid
+						item.isMark = f.IsMarkGlyph(gid) || isCombiningMarkRune(r)
+					}
+				}
+				if seenSeg[si] || plan[k].dupSource {
+					item.dupSource = true
+				} else {
+					seenSeg[si] = true
+				}
+				plan[k].gid = item.gid
+				workSeg[k] = item
+			}
+			out, sourceOrder := shapeComplexSyllablesMasked(f, segScript, lang, plan, ot)
+			visualSeg := make([]rawItem, len(sourceOrder))
+			usedPlan := make([]bool, len(workSeg))
+			for k, pi := range sourceOrder {
+				it := workSeg[pi]
+				if usedPlan[pi] {
+					it.dupSource = true
+				} else {
+					usedPlan[pi] = true
+				}
+				visualSeg[k] = it
+			}
+			emitMapped(f, visualSeg, segScript, out, func(idx int) (int, int) {
+				return idx, idx + 1
+			})
 		default:
 			feats := buildOpenTypeGSUBFeaturesWithLang(segScript, ot, lang)
 			if !f.HasActiveGSUBForLang(segScript, lang, feats...) {
@@ -5209,6 +6520,15 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 					cl := text[seg[k].byteStart:seg[k].byteEnd]
 					if hasMirrored {
 						cl = string(seg[k].r)
+					}
+					if seg[k].zero {
+						shaped = append(shaped, shapedItem{
+							r:       seg[k].r,
+							cluster: cl,
+							zero:    true,
+							compIdx: -1,
+						})
+						continue
 					}
 					shaped = append(shaped, shapedItem{
 						r:       seg[k].r,
@@ -5221,21 +6541,61 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 					})
 				}
 			} else {
-				var gidStack [128]uint16
-				var gsubStack [128]basefont.ShapedGlyph
-				var gids []uint16
-				if len(seg) <= len(gidStack) {
-					gids = gidStack[:len(seg)]
-				} else {
-					gids = make([]uint16, len(seg))
-				}
+				hasSegZero := false
 				for k := range seg {
-					gids[k] = seg[k].gid
+					if seg[k].zero {
+						hasSegZero = true
+						break
+					}
 				}
-				out := f.ApplyGSUBFeaturesForLangInto(gsubStack[:0], segScript, lang, gids, feats...)
-				emitMapped(f, seg, segScript, out, func(idx int) (int, int) {
-					return idx, idx + 1
-				})
+				if !hasSegZero {
+					var gidStack [128]uint16
+					var gsubStack [128]basefont.ShapedGlyph
+					var gids []uint16
+					if len(seg) <= len(gidStack) {
+						gids = gidStack[:len(seg)]
+					} else {
+						gids = make([]uint16, len(seg))
+					}
+					for k := range seg {
+						gids[k] = seg[k].gid
+					}
+					out := f.ApplyGSUBFeaturesForLangInto(gsubStack[:0], segScript, lang, gids, feats...)
+					emitMapped(f, seg, segScript, out, func(idx int) (int, int) {
+						return idx, idx + 1
+					})
+				} else {
+					for subS := 0; subS < len(seg); {
+						if seg[subS].zero {
+							cl := text[seg[subS].byteStart:seg[subS].byteEnd]
+							if hasMirrored {
+								cl = string(seg[subS].r)
+							}
+							shaped = append(shaped, shapedItem{
+								r:       seg[subS].r,
+								cluster: cl,
+								zero:    true,
+								compIdx: -1,
+							})
+							subS++
+							continue
+						}
+						subE := subS + 1
+						for subE < len(seg) && !seg[subE].zero {
+							subE++
+						}
+						subSeg := seg[subS:subE]
+						gids := make([]uint16, len(subSeg))
+						for k := range subSeg {
+							gids[k] = subSeg[k].gid
+						}
+						out := f.ApplyGSUBFeaturesForLangInto(nil, segScript, lang, gids, feats...)
+						emitMapped(f, subSeg, segScript, out, func(idx int) (int, int) {
+							return idx, idx + 1
+						})
+						subS = subE
+					}
+				}
 			}
 		}
 		s = e
@@ -5812,6 +7172,7 @@ func (c *fontCatalog) lineMetricsWithWeight(family string, weight int, bold, ita
 		if c.lineMetricsCache == nil {
 			c.lineMetricsCache = make(map[fontLineMetricsKey]fontLineMetricsVal, 16)
 		}
+		evictMapBatch(c.lineMetricsCache, fontCatalogMaxLineMetricsEntries)
 		c.lineMetricsCache[key] = fontLineMetricsVal{asc1000: asc, desc1000: desc, gap1000: gap}
 		c.mu.Unlock()
 	}

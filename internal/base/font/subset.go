@@ -23,6 +23,17 @@ import (
 	"sort"
 )
 
+// 子集化输出表安全预算与OpenType子表单元上限常量
+const (
+	subsetMaxTableBytes     = uint64(1) << (27 + (^uint(0)>>63)*1)
+	subsetMinTableBudget    = uint64(8) << 20
+	subsetTableBudgetFactor = uint64(8)
+	subsetMaxGPOSPairCount  = 65536
+	subsetMaxGPOSPair2Cells = 32760
+	subsetMaxGPOSMarkCells  = 32766
+	subsetMaxGPOSLigCells   = 65536
+)
+
 // subsetRuneMapping 记录单个Unicode码点到子集化后新字形编号的映射项
 type subsetRuneMapping struct {
 	code uint32
@@ -74,14 +85,28 @@ func SubsetSFNTFaceAtCoords(data []byte, faceIndex int, usedRunes map[rune]bool,
 		if !isTTC {
 			return bytes.Clone(data), nil
 		}
-		return assembleSFNT(tables, sfntTag), nil
+		if hasOverlappingSFNTTables(data, faceIndex) {
+			return nil, fmt.Errorf("overlapping SFNT table ranges")
+		}
+		return assembleSFNTChecked(tables, sfntTag)
 	}
-	if hasProtectedColorOrCFF2(tables) {
+	if len(tables["CFF2"]) >= 5 {
+		out, cerr := subsetCFF2SFNT(tables, sfntTag, usedRunes, varAxes)
+		if cerr == nil && len(out) > 0 {
+			return out, nil
+		}
 		return fallbackOriginal()
 	}
 	if len(tables["CFF "]) >= 4 {
 		out, cerr := subsetCFFSFNT(tables, sfntTag, usedRunes)
 		if cerr == nil && len(out) > 0 {
+			return out, nil
+		}
+		return fallbackOriginal()
+	}
+	if len(tables["glyf"]) == 0 && (len(tables["CBDT"]) > 0 || len(tables["sbix"]) > 0 || len(tables["SVG "]) > 0) {
+		out, berr := subsetColorBitmapSFNT(tables, sfntTag, usedRunes)
+		if berr == nil && len(out) > 0 {
 			return out, nil
 		}
 		return fallbackOriginal()
@@ -93,17 +118,171 @@ func SubsetSFNTFaceAtCoords(data []byte, faceIndex int, usedRunes map[rune]bool,
 	return fallbackOriginal()
 }
 
-// hasProtectedColorOrCFF2 判断字体是否包含CFF2或不可损毁的非COLR v0彩色字形表
-// 入参: tables 字体表映射
-// 返回: bool 是否应保持原单face表集不做破坏性裁剪
-func hasProtectedColorOrCFF2(tables map[string][]byte) bool {
-	if len(tables["CFF2"]) > 0 || len(tables["sbix"]) > 0 || len(tables["CBDT"]) > 0 || len(tables["CBLC"]) > 0 || len(tables["SVG "]) > 0 {
-		return true
+// findFirstColorPayloadGID 在纯彩色位图或SVG源表中查找首个包含有效字形载荷的旧GID（优先.notdef即GID 0）
+// 入参: tables 源字体表映射, numGlyphs 源字体总字形数
+// 返回: uint16 首个有效载荷旧GID, bool 是否存在有效载荷字形
+func findFirstColorPayloadGID(tables map[string][]byte, numGlyphs int) (uint16, bool) {
+	if svgTbl := tables["SVG "]; len(svgTbl) >= 10 {
+		docs := parseSVGTable(svgTbl)
+		for _, rec := range docs {
+			if rec.startGID == 0 && len(rec.data) > 0 {
+				return 0, true
+			}
+		}
+		for _, rec := range docs {
+			if int(rec.startGID) < numGlyphs && len(rec.data) > 0 {
+				return rec.startGID, true
+			}
+		}
 	}
-	if colr := tables["COLR"]; len(colr) >= 2 && binary.BigEndian.Uint16(colr[0:2]) >= 1 {
-		return true
+	if sbix := tables["sbix"]; len(sbix) >= 8 {
+		strikes := parseSBIXTable(sbix, numGlyphs)
+		for _, st := range strikes {
+			for g := 0; g < st.numGlyphs && g < numGlyphs; g++ {
+				if _, _, _, ok := st.lookup(uint16(g), 0); ok {
+					return uint16(g), true
+				}
+			}
+		}
 	}
-	return false
+	if cblc, cbdt := tables["CBLC"], tables["CBDT"]; len(cblc) >= 8 && len(cbdt) >= 4 {
+		strikes := parseCBLCAndCBDT(cblc, cbdt)
+		for _, st := range strikes {
+			for g := 0; g < numGlyphs; g++ {
+				if _, _, ok := extractCBDTRawGlyph(&st, uint16(g)); ok {
+					return uint16(g), true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+// subsetColorBitmapSFNT 对无矢量轮廓的纯彩色位图或SVG字体执行真子集化
+// 入参: tables 源字体表映射, sfntTag SFNT签名, usedRunes 需保留的Unicode码点集合
+// 返回: []byte 紧凑子集SFNT字节切片, error 缺失必需表或无有效彩色字形载荷错误
+func subsetColorBitmapSFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[rune]bool) ([]byte, error) {
+	head := tables["head"]
+	maxp := tables["maxp"]
+	hhea := tables["hhea"]
+	hmtx := tables["hmtx"]
+	cmap := tables["cmap"]
+	if len(head) < 54 || len(maxp) < 6 || len(hhea) < 36 || len(hmtx) < 4 || len(cmap) < 4 {
+		return nil, fmt.Errorf("missing required color bitmap SFNT tables")
+	}
+	numGlyphs := int(binary.BigEndian.Uint16(maxp[4:]))
+	if numGlyphs <= 0 {
+		return nil, fmt.Errorf("invalid maxp numGlyphs")
+	}
+	numHMetrics := int(binary.BigEndian.Uint16(hhea[34:]))
+	if numHMetrics <= 0 {
+		numHMetrics = 1
+	}
+	cmapSub, symbolic := selectCmapSubtable(cmap)
+	if len(cmapSub) < 4 {
+		return nil, fmt.Errorf("missing usable cmap subtable")
+	}
+	keepSet := map[uint16]bool{0: true}
+	runeToOld := make(map[uint32]uint16, len(usedRunes))
+	for r, ok := range usedRunes {
+		if !ok || r < 0 {
+			continue
+		}
+		code := uint32(r)
+		gid, found := lookupCmapSubtable(cmapSub, code)
+		if (!found || gid == 0) && symbolic && code <= 0xFF {
+			gid, found = lookupCmapSubtable(cmapSub, 0xF000+code)
+		}
+		if !found || gid == 0 || int(gid) >= numGlyphs {
+			continue
+		}
+		runeToOld[code] = gid
+		keepSet[gid] = true
+	}
+	buildTables := func() (map[string][]byte, error) {
+		if sbix := tables["sbix"]; len(sbix) >= 8 {
+			collectSBIXDependencies(sbix, keepSet, numGlyphs)
+		}
+		if gsub := tables["GSUB"]; len(gsub) >= 10 {
+			collectSubsetGSUBDependencies(gsub, keepSet, numGlyphs)
+		}
+		if sbix := tables["sbix"]; len(sbix) >= 8 {
+			collectSBIXDependencies(sbix, keepSet, numGlyphs)
+		}
+		oldGIDs := make([]uint16, 0, len(keepSet))
+		for g := range keepSet {
+			oldGIDs = append(oldGIDs, g)
+		}
+		slices.Sort(oldGIDs)
+		oldToNew := make(map[uint16]uint16, len(oldGIDs))
+		for ni, og := range oldGIDs {
+			oldToNew[og] = uint16(ni)
+		}
+		newNum := len(oldGIDs)
+		if newNum <= 0 || newNum > 0xFFFF {
+			return nil, fmt.Errorf("subset glyph count %d exceeds uint16 limit", newNum)
+		}
+		newHmtx := make([]byte, newNum*4)
+		for ni, og := range oldGIDs {
+			adv, lsb := readHmtxMetric(hmtx, numHMetrics, og)
+			binary.BigEndian.PutUint16(newHmtx[ni*4:], adv)
+			binary.BigEndian.PutUint16(newHmtx[ni*4+2:], uint16(lsb))
+		}
+		newHhea := bytes.Clone(hhea)
+		binary.BigEndian.PutUint16(newHhea[34:], uint16(newNum))
+		newMaxp := bytes.Clone(maxp)
+		binary.BigEndian.PutUint16(newMaxp[4:], uint16(newNum))
+		mappings := make([]subsetRuneMapping, 0, len(runeToOld))
+		for code, og := range runeToOld {
+			if ng, ok := oldToNew[og]; ok && ng != 0 {
+				mappings = append(mappings, subsetRuneMapping{code: code, gid: ng})
+			}
+		}
+		sort.Slice(mappings, func(i, j int) bool { return mappings[i].code < mappings[j].code })
+		newCmap := buildSubsetCmap(mappings)
+		if len(newCmap) == 0 {
+			return nil, fmt.Errorf("failed to build subset cmap")
+		}
+		outTables := make(map[string][]byte, 16)
+		outTables["head"] = bytes.Clone(head)
+		outTables["hhea"] = newHhea
+		outTables["maxp"] = newMaxp
+		outTables["hmtx"] = newHmtx
+		outTables["cmap"] = newCmap
+		for _, tag := range []string{"OS/2", "name"} {
+			if raw, ok := tables[tag]; ok && len(raw) > 0 {
+				outTables[tag] = bytes.Clone(raw)
+			}
+		}
+		if post, ok := tables["post"]; ok && len(post) >= 32 {
+			newPost := bytes.Clone(post[:32])
+			binary.BigEndian.PutUint32(newPost[0:4], 0x00030000)
+			outTables["post"] = newPost
+		}
+		subsetVerticalTables(tables, oldGIDs, oldToNew, nil, nil, outTables)
+		subsetOptionalLayoutAndColorTables(tables, numGlyphs, oldGIDs, oldToNew, false, nil, outTables)
+		return outTables, nil
+	}
+	hasPayload := func(out map[string][]byte) bool {
+		return len(out["SVG "]) > 0 || len(out["sbix"]) > 0 || (len(out["CBLC"]) > 0 && len(out["CBDT"]) > 0)
+	}
+	outTables, err := buildTables()
+	if err != nil {
+		return nil, err
+	}
+	if !hasPayload(outTables) {
+		if fbGID, ok := findFirstColorPayloadGID(tables, numGlyphs); ok && !keepSet[fbGID] {
+			keepSet[fbGID] = true
+			outTables, err = buildTables()
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if !hasPayload(outTables) {
+		return nil, fmt.Errorf("color bitmap subset has no glyph payload")
+	}
+	return assembleSFNTChecked(outTables, sfntTag)
 }
 
 // subsetTrueTypeSFNT 对TrueType轮廓字体（含GSUB/GPOS/COLR v0/fvar+gvar静态烘焙）执行真子集化
@@ -165,13 +344,19 @@ func subsetTrueTypeSFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[
 		keepSet[gid] = true
 	}
 	if colr := tables["COLR"]; len(colr) >= 14 {
-		collectCOLRv0Dependencies(colr, keepSet, numGlyphs)
+		collectCOLRDependencies(colr, keepSet, numGlyphs)
+	}
+	if sbix := tables["sbix"]; len(sbix) >= 8 {
+		collectSBIXDependencies(sbix, keepSet, numGlyphs)
 	}
 	if gsub := tables["GSUB"]; len(gsub) >= 10 {
 		collectSubsetGSUBDependencies(gsub, keepSet, numGlyphs)
 	}
 	if colr := tables["COLR"]; len(colr) >= 14 {
-		collectCOLRv0Dependencies(colr, keepSet, numGlyphs)
+		collectCOLRDependencies(colr, keepSet, numGlyphs)
+	}
+	if sbix := tables["sbix"]; len(sbix) >= 8 {
+		collectSBIXDependencies(sbix, keepSet, numGlyphs)
 	}
 	queue := make([]uint16, 0, len(keepSet))
 	for gid := range keepSet {
@@ -196,8 +381,16 @@ func subsetTrueTypeSFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[
 		oldToNew[oldGID] = uint16(newIdx)
 	}
 	newNumGlyphs := len(oldGIDs)
+	if newNumGlyphs <= 0 || newNumGlyphs > 0xFFFF {
+		return nil, fmt.Errorf("subset glyph count %d exceeds uint16 limit", newNumGlyphs)
+	}
 	bakeGvar := variation != nil && variation.gvar != nil && len(varCoords) > 0
-	newGlyf := make([]byte, 0, newNumGlyphs*128+64)
+	glyfBudget := subsetTableByteBudget(len(glyf))
+	initCap := newNumGlyphs*128 + 64
+	if uint64(initCap) > glyfBudget {
+		initCap = int(min(glyfBudget, uint64(1<<20)))
+	}
+	newGlyf := make([]byte, 0, initCap)
 	newLocaOffs := make([]uint32, newNumGlyphs+1)
 	var bakedXMin []int16
 	var hasBakedXMin []bool
@@ -206,6 +399,9 @@ func subsetTrueTypeSFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[
 		hasBakedXMin = make([]bool, newNumGlyphs)
 	}
 	for newIdx, oldGID := range oldGIDs {
+		if uint64(len(newGlyf)) > 0xFFFFFFFF {
+			return nil, fmt.Errorf("subset glyf table exceeds uint32 offset limit")
+		}
 		newLocaOffs[newIdx] = uint32(len(newGlyf))
 		if int(oldGID)+1 >= len(loca) {
 			continue
@@ -232,10 +428,18 @@ func subsetTrueTypeSFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[
 				remapCompositeGlyphGIDs(raw[10:], oldToNew)
 			}
 		}
+		alignedAdd := (uint64(len(raw)) + 3) &^ 3
+		curLen := uint64(len(newGlyf))
+		if alignedAdd > glyfBudget || curLen > glyfBudget-alignedAdd || curLen+alignedAdd > 0xFFFFFFFF || curLen+alignedAdd > uint64(math.MaxInt) {
+			return nil, fmt.Errorf("subset glyf table exceeds size limit")
+		}
 		newGlyf = append(newGlyf, raw...)
 		for len(newGlyf)&3 != 0 {
 			newGlyf = append(newGlyf, 0)
 		}
+	}
+	if uint64(len(newGlyf)) > 0xFFFFFFFF {
+		return nil, fmt.Errorf("subset glyf table exceeds uint32 offset limit")
 	}
 	newLocaOffs[newNumGlyphs] = uint32(len(newGlyf))
 	if len(newGlyf) == 0 {
@@ -329,8 +533,327 @@ func subsetTrueTypeSFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[
 		outTables["post"] = newPost
 	}
 	subsetVerticalTables(tables, oldGIDs, oldToNew, variation, varCoords, outTables)
-	subsetOptionalLayoutAndColorTables(tables, oldGIDs, oldToNew, outTables)
-	return assembleSFNT(outTables, sfntTag), nil
+	bakeStaticVar := isVar && len(varAxes) > 0
+	if isVar && !bakeStaticVar {
+		subsetDynamicVariableTables(tables, numGlyphs, oldGIDs, outTables)
+	}
+	subsetOptionalLayoutAndColorTables(tables, numGlyphs, oldGIDs, oldToNew, bakeStaticVar, varCoords, outTables)
+	return assembleSFNTChecked(outTables, sfntTag)
+}
+
+// encodeSubsetDeltaSetIndexMap 将按新GID排列的(outer,inner)对编码为紧凑OpenType DeltaSetIndexMap Format 0或Format 1
+// 入参: pairs 每个新GID对应的(outerIndex, innerIndex)数组
+// 返回: []byte 编码后的DeltaSetIndexMap字节切片
+func encodeSubsetDeltaSetIndexMap(pairs [][2]uint32) []byte {
+	if len(pairs) == 0 {
+		return nil
+	}
+	maxInner := uint32(0)
+	for _, p := range pairs {
+		if p[1] > maxInner {
+			maxInner = p[1]
+		}
+	}
+	innerBits := uint(1)
+	for innerBits < 16 && (uint32(1)<<innerBits)-1 < maxInner {
+		innerBits++
+	}
+	maxVal := uint32(0)
+	for _, p := range pairs {
+		v := (p[0] << innerBits) | p[1]
+		if v > maxVal {
+			maxVal = v
+		}
+	}
+	entryBytes := 1
+	switch {
+	case maxVal > 0xFFFFFF:
+		entryBytes = 4
+	case maxVal > 0xFFFF:
+		entryBytes = 3
+	case maxVal > 0xFF:
+		entryBytes = 2
+	}
+	entryFmt := byte(((entryBytes - 1) << 4) | int(innerBits-1))
+	format := byte(0)
+	hdrLen := 4
+	if len(pairs) > 0xFFFF {
+		format = 1
+		hdrLen = 6
+	}
+	out := make([]byte, hdrLen+len(pairs)*entryBytes)
+	out[0] = format
+	out[1] = entryFmt
+	if format == 0 {
+		binary.BigEndian.PutUint16(out[2:4], uint16(len(pairs)))
+	} else {
+		binary.BigEndian.PutUint32(out[2:6], uint32(len(pairs)))
+	}
+	pos := hdrLen
+	for _, p := range pairs {
+		v := (p[0] << innerBits) | p[1]
+		for k := entryBytes - 1; k >= 0; k-- {
+			out[pos] = byte(v >> (uint(k) * 8))
+			pos++
+		}
+	}
+	return out
+}
+
+// subsetGvarTable 按保留GID裁剪gvar字形轮廓变体数据并重建紧凑偏移索引（保留共享元组与多轴能力）
+// 入参: gvarRaw 原gvar表原始字节切片, origNumGlyphs 源字体总字形数, oldGIDs 升序保留旧GID列表
+// 返回: []byte 裁剪重建后的gvar表字节切片，格式无效返回nil
+func subsetGvarTable(gvarRaw []byte, origNumGlyphs int, oldGIDs []uint16) []byte {
+	gv := parseGvarTable(gvarRaw, origNumGlyphs)
+	if gv == nil || len(oldGIDs) == 0 || len(oldGIDs) > 0xFFFF {
+		return nil
+	}
+	newNum := len(oldGIDs)
+	sharedCount := int(binary.BigEndian.Uint16(gvarRaw[6:8]))
+	sharedOff := uint64(binary.BigEndian.Uint32(gvarRaw[8:12]))
+	var sharedBytes []byte
+	sharedSize := uint64(sharedCount) * uint64(gv.axisCount) * 2
+	if sharedCount > 0 && sharedOff >= 20 && sharedOff+sharedSize <= uint64(len(gvarRaw)) {
+		sharedBytes = bytes.Clone(gvarRaw[sharedOff : sharedOff+sharedSize])
+	} else {
+		sharedCount = 0
+	}
+	gvarBudget := subsetTableByteBudget(len(gvarRaw))
+	var glyphDataBuf bytes.Buffer
+	offs := make([]uint32, newNum+1)
+	for newIdx, oldG := range oldGIDs {
+		if uint64(glyphDataBuf.Len()) > 0xFFFFFFFF {
+			return nil
+		}
+		offs[newIdx] = uint32(glyphDataBuf.Len())
+		if int(oldG)+1 < len(gv.offsets) {
+			st := uint64(gv.offsets[oldG])
+			ed := uint64(gv.offsets[oldG+1])
+			if ed > st && ed <= uint64(len(gv.data)) {
+				recLen := ed - st
+				if recLen&1 != 0 {
+					recLen++
+				}
+				curLen := uint64(glyphDataBuf.Len())
+				if recLen > gvarBudget || curLen > gvarBudget-recLen || curLen+recLen > 0xFFFFFFFF {
+					return nil
+				}
+				glyphDataBuf.Write(gv.data[st:ed])
+				if glyphDataBuf.Len()&1 != 0 {
+					glyphDataBuf.WriteByte(0)
+				}
+			}
+		}
+	}
+	if uint64(glyphDataBuf.Len()) > 0xFFFFFFFF {
+		return nil
+	}
+	offs[newNum] = uint32(glyphDataBuf.Len())
+	longOffs := glyphDataBuf.Len() > 0x1FFFE
+	offTableLen := (newNum + 1) * 2
+	flags := uint16(0)
+	if longOffs {
+		offTableLen = (newNum + 1) * 4
+		flags = 1
+	}
+	newSharedOff64 := uint64(20) + uint64(offTableLen)
+	newDataArrOff64 := newSharedOff64 + uint64(len(sharedBytes))
+	totalOut64 := newDataArrOff64 + uint64(glyphDataBuf.Len())
+	if newDataArrOff64 > 0xFFFFFFFF || totalOut64 > gvarBudget || totalOut64 > 0xFFFFFFFF || totalOut64 > uint64(math.MaxInt) {
+		return nil
+	}
+	newSharedOff := int(newSharedOff64)
+	newDataArrOff := int(newDataArrOff64)
+	out := make([]byte, int(totalOut64))
+	binary.BigEndian.PutUint16(out[0:2], 1)
+	binary.BigEndian.PutUint16(out[2:4], 0)
+	binary.BigEndian.PutUint16(out[4:6], uint16(gv.axisCount))
+	binary.BigEndian.PutUint16(out[6:8], uint16(sharedCount))
+	binary.BigEndian.PutUint32(out[8:12], uint32(newSharedOff))
+	binary.BigEndian.PutUint16(out[12:14], uint16(newNum))
+	binary.BigEndian.PutUint16(out[14:16], flags)
+	binary.BigEndian.PutUint32(out[16:20], uint32(newDataArrOff))
+	if longOffs {
+		for i, off := range offs {
+			binary.BigEndian.PutUint32(out[20+i*4:], off)
+		}
+	} else {
+		for i, off := range offs {
+			binary.BigEndian.PutUint16(out[20+i*2:], uint16(off/2))
+		}
+	}
+	if len(sharedBytes) > 0 {
+		copy(out[newSharedOff:], sharedBytes)
+	}
+	copy(out[newDataArrOff:], glyphDataBuf.Bytes())
+	return out
+}
+
+// subsetMetricsVarTable 按保留GID裁剪HVAR或VVAR度量变化表并重建紧凑DeltaSetIndexMap（保留ItemVariationStore）
+// 入参: raw 原HVAR或VVAR表字节切片, isVVAR true表示VVAR(24字节头)false表示HVAR(20字节头), oldGIDs 升序保留旧GID列表
+// 返回: []byte 重建后的HVAR或VVAR表字节切片，格式无效返回nil
+func subsetMetricsVarTable(raw []byte, isVVAR bool, oldGIDs []uint16) []byte {
+	hdrLen := 20
+	if isVVAR {
+		hdrLen = 24
+	}
+	if len(raw) < hdrLen || binary.BigEndian.Uint16(raw[0:2]) != 1 || len(oldGIDs) == 0 {
+		return nil
+	}
+	ivsOff := uint64(binary.BigEndian.Uint32(raw[4:8]))
+	if ivsOff == 0 || ivsOff >= uint64(len(raw)) || parseItemVariationStore(raw[ivsOff:]) == nil {
+		return nil
+	}
+	ivsBytes := extractItemVariationStoreSlice(raw[ivsOff:])
+	remapMap := func(mapOff uint64, identityIfNil bool) []byte {
+		var m *deltaSetIndexMap
+		if mapOff > 0 && mapOff < uint64(len(raw)) {
+			m = parseDeltaSetIndexMap(raw[mapOff:])
+		}
+		if m == nil && !identityIfNil {
+			return nil
+		}
+		pairs := make([][2]uint32, len(oldGIDs))
+		for i, og := range oldGIDs {
+			if m != nil {
+				outer, inner, ok := m.lookup(int(og))
+				if ok {
+					pairs[i] = [2]uint32{uint32(outer), uint32(inner)}
+				}
+			} else {
+				pairs[i] = [2]uint32{0, uint32(og)}
+			}
+		}
+		return encodeSubsetDeltaSetIndexMap(pairs)
+	}
+	advMapBytes := remapMap(uint64(binary.BigEndian.Uint32(raw[8:12])), true)
+	sb1MapBytes := remapMap(uint64(binary.BigEndian.Uint32(raw[12:16])), false)
+	sb2MapBytes := remapMap(uint64(binary.BigEndian.Uint32(raw[16:20])), false)
+	var vOrgMapBytes []byte
+	if isVVAR {
+		vOrgMapBytes = remapMap(uint64(binary.BigEndian.Uint32(raw[20:24])), false)
+	}
+	hdr := make([]byte, hdrLen)
+	binary.BigEndian.PutUint16(hdr[0:2], 1)
+	binary.BigEndian.PutUint16(hdr[2:4], 0)
+	var body bytes.Buffer
+	align4 := func() {
+		for (hdrLen+body.Len())&3 != 0 {
+			body.WriteByte(0)
+		}
+	}
+	binary.BigEndian.PutUint32(hdr[4:8], uint32(hdrLen+body.Len()))
+	body.Write(ivsBytes)
+	if len(advMapBytes) > 0 {
+		align4()
+		binary.BigEndian.PutUint32(hdr[8:12], uint32(hdrLen+body.Len()))
+		body.Write(advMapBytes)
+	}
+	if len(sb1MapBytes) > 0 {
+		align4()
+		binary.BigEndian.PutUint32(hdr[12:16], uint32(hdrLen+body.Len()))
+		body.Write(sb1MapBytes)
+	}
+	if len(sb2MapBytes) > 0 {
+		align4()
+		binary.BigEndian.PutUint32(hdr[16:20], uint32(hdrLen+body.Len()))
+		body.Write(sb2MapBytes)
+	}
+	if isVVAR && len(vOrgMapBytes) > 0 {
+		align4()
+		binary.BigEndian.PutUint32(hdr[20:24], uint32(hdrLen+body.Len()))
+		body.Write(vOrgMapBytes)
+	}
+	return append(hdr, body.Bytes()...)
+}
+
+// extractItemVariationStoreSlice 计算ItemVariationStore的实际占用字节长度并返回独立切片副本
+// 入参: data 从ItemVariationStore起始处截取的字节切片
+// 返回: []byte 精确裁剪或全量拷贝的ItemVariationStore字节切片
+func extractItemVariationStoreSlice(data []byte) []byte {
+	if len(data) < 8 || binary.BigEndian.Uint16(data[0:2]) != 1 {
+		return bytes.Clone(data)
+	}
+	regOff := uint64(binary.BigEndian.Uint32(data[2:6]))
+	dataCount := int(binary.BigEndian.Uint16(data[6:8]))
+	maxEnd := uint64(8) + uint64(dataCount)*4
+	if regOff > 0 && regOff+4 <= uint64(len(data)) {
+		axisCount := uint64(binary.BigEndian.Uint16(data[regOff : regOff+2]))
+		regCount := uint64(binary.BigEndian.Uint16(data[regOff+2 : regOff+4]))
+		regStride := axisCount * 6
+		avail := uint64(len(data)) - (regOff + 4)
+		if regStride == 0 || regCount <= avail/regStride {
+			end := regOff + 4 + regCount*regStride
+			if end > maxEnd {
+				maxEnd = end
+			}
+		}
+	}
+	for i := 0; i < dataCount && 8+i*4+4 <= len(data); i++ {
+		dOff := uint64(binary.BigEndian.Uint32(data[8+i*4 : 12+i*4]))
+		if dOff == 0 || dOff+6 > uint64(len(data)) {
+			continue
+		}
+		itemCount := uint64(binary.BigEndian.Uint16(data[dOff : dOff+2]))
+		wordDeltaCount := binary.BigEndian.Uint16(data[dOff+2 : dOff+4])
+		regIdxCount := uint64(binary.BigEndian.Uint16(data[dOff+4 : dOff+6]))
+		shortCount := uint64(wordDeltaCount & varItemDataShortMask)
+		if shortCount > regIdxCount {
+			continue
+		}
+		headerEnd := dOff + 6 + regIdxCount*2
+		if headerEnd < dOff || headerEnd > uint64(len(data)) {
+			continue
+		}
+		var rowBytes uint64
+		if wordDeltaCount&varItemDataLongWords != 0 {
+			rowBytes = shortCount*4 + (regIdxCount-shortCount)*2
+		} else {
+			rowBytes = shortCount*2 + (regIdxCount - shortCount)
+		}
+		avail := uint64(len(data)) - headerEnd
+		if rowBytes > 0 && itemCount > avail/rowBytes {
+			continue
+		}
+		end := headerEnd + itemCount*rowBytes
+		if end > maxEnd {
+			maxEnd = end
+		}
+	}
+	if maxEnd > uint64(len(data)) {
+		maxEnd = uint64(len(data))
+	}
+	return bytes.Clone(data[:maxEnd])
+}
+
+// subsetDynamicVariableTables 在未指定固定烘焙轴坐标时保留fvar/avar/MVAR并按保留GID裁剪gvar/HVAR/VVAR表
+// 入参: tables 源字体表映射, origNumGlyphs 源字体总字形数, oldGIDs 升序保留旧GID列表, outTables 目标输出表映射
+func subsetDynamicVariableTables(tables map[string][]byte, origNumGlyphs int, oldGIDs []uint16, outTables map[string][]byte) {
+	if len(tables["fvar"]) < 16 {
+		return
+	}
+	outTables["fvar"] = bytes.Clone(tables["fvar"])
+	if raw := tables["avar"]; len(raw) >= 8 {
+		outTables["avar"] = bytes.Clone(raw)
+	}
+	if raw := tables["MVAR"]; len(raw) >= 12 {
+		outTables["MVAR"] = bytes.Clone(raw)
+	}
+	if raw := tables["gvar"]; len(raw) >= 20 {
+		if sub := subsetGvarTable(raw, origNumGlyphs, oldGIDs); len(sub) > 0 {
+			outTables["gvar"] = sub
+		}
+	}
+	if raw := tables["HVAR"]; len(raw) >= 20 {
+		if sub := subsetMetricsVarTable(raw, false, oldGIDs); len(sub) > 0 {
+			outTables["HVAR"] = sub
+		}
+	}
+	if raw := tables["VVAR"]; len(raw) >= 24 {
+		if sub := subsetMetricsVarTable(raw, true, oldGIDs); len(sub) > 0 {
+			outTables["VVAR"] = sub
+		}
+	}
 }
 
 // bakeTrueTypeGlyph 对单个TrueType简单或复合字形应用gvar坐标插值并重新编码为静态字形字节（复合字形同步重映射GID）
@@ -597,8 +1120,26 @@ func bakeCompositeGlyph(raw []byte, oldGID uint16, gvar *gvarTable, coords []flo
 		}
 		outFlags := flags &^ 0x0100
 		if outFlags&0x0002 != 0 && compIdx < len(deltas) {
-			arg1 += int(math.Round(deltas[compIdx][0]))
-			arg2 += int(math.Round(deltas[compIdx][1]))
+			if d := deltas[compIdx][0]; !math.IsNaN(d) && !math.IsInf(d, 0) {
+				v := float64(arg1) + math.Round(d)
+				if v < math.MinInt16 {
+					arg1 = math.MinInt16
+				} else if v > math.MaxInt16 {
+					arg1 = math.MaxInt16
+				} else {
+					arg1 = int(v)
+				}
+			}
+			if d := deltas[compIdx][1]; !math.IsNaN(d) && !math.IsInf(d, 0) {
+				v := float64(arg2) + math.Round(d)
+				if v < math.MinInt16 {
+					arg2 = math.MinInt16
+				} else if v > math.MaxInt16 {
+					arg2 = math.MaxInt16
+				} else {
+					arg2 = int(v)
+				}
+			}
 			if arg1 < -128 || arg1 > 127 || arg2 < -128 || arg2 > 127 {
 				outFlags |= 0x0001
 			}
@@ -641,7 +1182,7 @@ func bakeCompositeGlyph(raw []byte, oldGID uint16, gvar *gvarTable, coords []flo
 // 入参: tables 源字体表映射, oldGIDs 升序保留旧GID列表, oldToNew 旧GID到新GID映射, variation 可变字体表聚合结构（可为nil）, varCoords 归一化轴坐标切片, outTables 目标输出表映射
 func subsetVerticalTables(tables map[string][]byte, oldGIDs []uint16, oldToNew map[uint16]uint16, variation *sfntVariation, varCoords []float64, outTables map[string][]byte) {
 	hasVar := variation != nil && len(varCoords) > 0
-	if vhea, vmtx := tables["vhea"], tables["vmtx"]; len(vhea) >= 36 && len(vmtx) >= 4 {
+	if vhea, vmtx := tables["vhea"], tables["vmtx"]; len(vhea) >= 36 && len(vmtx) >= 4 && len(oldGIDs) > 0 && len(oldGIDs) <= 0xFFFF {
 		numVMetrics := int(binary.BigEndian.Uint16(vhea[34:]))
 		if numVMetrics <= 0 {
 			numVMetrics = 1
@@ -716,24 +1257,26 @@ func subsetVerticalTables(tables map[string][]byte, oldGIDs []uint16, oldToNew m
 				}
 			}
 			sort.Slice(kept, func(i, j int) bool { return kept[i].gid < kept[j].gid })
-			out := make([]byte, 8+len(kept)*4)
-			binary.BigEndian.PutUint16(out[0:2], 1)
-			binary.BigEndian.PutUint16(out[2:4], 0)
-			binary.BigEndian.PutUint16(out[4:6], uint16(defY))
-			binary.BigEndian.PutUint16(out[6:8], uint16(len(kept)))
-			for i, e := range kept {
-				off := 8 + i*4
-				binary.BigEndian.PutUint16(out[off:], e.gid)
-				binary.BigEndian.PutUint16(out[off+2:], uint16(e.y))
+			if len(kept) <= 0xFFFF {
+				out := make([]byte, 8+len(kept)*4)
+				binary.BigEndian.PutUint16(out[0:2], 1)
+				binary.BigEndian.PutUint16(out[2:4], 0)
+				binary.BigEndian.PutUint16(out[4:6], uint16(defY))
+				binary.BigEndian.PutUint16(out[6:8], uint16(len(kept)))
+				for i, e := range kept {
+					off := 8 + i*4
+					binary.BigEndian.PutUint16(out[off:], e.gid)
+					binary.BigEndian.PutUint16(out[off+2:], uint16(e.y))
+				}
+				outTables["VORG"] = out
 			}
-			outTables["VORG"] = out
 		}
 	}
 }
 
-// subsetOptionalLayoutAndColorTables 按新GID映射裁剪GDEF/GSUB/GPOS/kern与COLR v0/CPAL表并写入输出表映射
-// 入参: tables 源字体表映射, oldGIDs 升序保留旧GID列表, oldToNew 旧GID到新GID映射, outTables 目标输出表映射
-func subsetOptionalLayoutAndColorTables(tables map[string][]byte, oldGIDs []uint16, oldToNew map[uint16]uint16, outTables map[string][]byte) {
+// subsetOptionalLayoutAndColorTables 按新GID映射裁剪GDEF/GSUB/GPOS/kern及COLR(v0/v1)+CPAL/SVG/sbix/CBDT+CBLC全彩色表并写入输出表映射
+// 入参: tables 源字体表映射, origNumGlyphs 源字体总字形数, oldGIDs 升序保留旧GID列表, oldToNew 旧GID到新GID映射, bakeVar 是否静态烘焙可变COLR v1表, varCoords 归一化可变轴坐标切片, outTables 目标输出表映射
+func subsetOptionalLayoutAndColorTables(tables map[string][]byte, origNumGlyphs int, oldGIDs []uint16, oldToNew map[uint16]uint16, bakeVar bool, varCoords []float64, outTables map[string][]byte) {
 	if gdef := tables["GDEF"]; len(gdef) >= 12 {
 		if sub := subsetGDEFTable(gdef, oldGIDs, oldToNew); len(sub) > 0 {
 			outTables["GDEF"] = sub
@@ -754,10 +1297,26 @@ func subsetOptionalLayoutAndColorTables(tables map[string][]byte, oldGIDs []uint
 			outTables["kern"] = sub
 		}
 	}
-	if colr, cpal := tables["COLR"], tables["CPAL"]; len(colr) >= 14 && len(cpal) >= 12 {
-		if sub := subsetCOLRv0Table(colr, oldToNew); len(sub) > 0 {
-			outTables["COLR"] = sub
-			outTables["CPAL"] = bytes.Clone(cpal)
+	if colr, cpal := tables["COLR"], tables["CPAL"]; len(colr) >= 14 && len(cpal) >= 14 {
+		if subCOLR, subCPAL := subsetCOLRAndCPAL(colr, cpal, oldToNew, bakeVar, varCoords); len(subCOLR) > 0 && len(subCPAL) > 0 {
+			outTables["COLR"] = subCOLR
+			outTables["CPAL"] = subCPAL
+		}
+	}
+	if svgTbl := tables["SVG "]; len(svgTbl) >= 10 {
+		if sub := subsetSVGTable(svgTbl, oldGIDs, oldToNew); len(sub) > 0 {
+			outTables["SVG "] = sub
+		}
+	}
+	if sbix := tables["sbix"]; len(sbix) >= 8 {
+		if sub := subsetSBIXTable(sbix, origNumGlyphs, oldGIDs, oldToNew); len(sub) > 0 {
+			outTables["sbix"] = sub
+		}
+	}
+	if cblc, cbdt := tables["CBLC"], tables["CBDT"]; len(cblc) >= 8 && len(cbdt) >= 4 {
+		if subCBLC, subCBDT := subsetCBLCAndCBDT(cblc, cbdt, oldGIDs, oldToNew); len(subCBLC) > 0 && len(subCBDT) > 0 {
+			outTables["CBLC"] = subCBLC
+			outTables["CBDT"] = subCBDT
 		}
 	}
 }
@@ -1076,10 +1635,95 @@ func sfntTableChecksum(b []byte) uint32 {
 	return sum
 }
 
-// assembleSFNT 按OpenType规范重新打包SFNT表目录、4字节对齐表体及head.checkSumAdjustment
+// subsetTableByteBudget 根据原始表长度计算子集化输出表的防OOM字节预算
+// 入参: origLen 原始表字节长度
+// 返回: uint64 允许的最大子集化输出字节上限
+func subsetTableByteBudget(origLen int) uint64 {
+	if origLen <= 0 {
+		return subsetMinTableBudget
+	}
+	u := uint64(origLen)
+	if u > subsetMaxTableBytes/subsetTableBudgetFactor {
+		return subsetMaxTableBytes
+	}
+	b := u * subsetTableBudgetFactor
+	if b < subsetMinTableBudget {
+		return subsetMinTableBudget
+	}
+	if b > subsetMaxTableBytes {
+		return subsetMaxTableBytes
+	}
+	return b
+}
+
+// hasOverlappingSFNTTables 检测SFNT或TTC指定字面目录内是否存在重叠的非空表字节区间
+// 入参: data SFNT或TTC原始字节切片, faceIndex 零基字体面索引
+// 返回: bool 存在重叠表区间返回true
+func hasOverlappingSFNTTables(data []byte, faceIndex int) bool {
+	if len(data) < 12 {
+		return false
+	}
+	offset := 0
+	if string(data[:4]) == "ttcf" {
+		count, err := FileCount(data)
+		if err != nil || faceIndex < 0 || faceIndex >= count {
+			return false
+		}
+		off := binary.BigEndian.Uint32(data[12+faceIndex*4:])
+		if uint64(off)+12 > uint64(len(data)) {
+			return false
+		}
+		offset = int(off)
+	}
+	numTables := int(binary.BigEndian.Uint16(data[offset+4:]))
+	if numTables <= 1 || numTables > 4096 || uint64(offset)+12+uint64(numTables)*16 > uint64(len(data)) {
+		return false
+	}
+	type tblSpan struct {
+		start uint64
+		end   uint64
+	}
+	spans := make([]tblSpan, 0, numTables)
+	dataLen := uint64(len(data))
+	for i := 0; i < numTables; i++ {
+		rec := offset + 12 + i*16
+		tOff := uint64(binary.BigEndian.Uint32(data[rec+8:]))
+		tLen := uint64(binary.BigEndian.Uint32(data[rec+12:]))
+		if tLen == 0 || tOff > dataLen || tLen > dataLen-tOff {
+			continue
+		}
+		spans = append(spans, tblSpan{start: tOff, end: tOff + tLen})
+	}
+	if len(spans) <= 1 {
+		return false
+	}
+	slices.SortFunc(spans, func(a, b tblSpan) int {
+		if a.start < b.start {
+			return -1
+		}
+		if a.start > b.start {
+			return 1
+		}
+		if a.end < b.end {
+			return -1
+		}
+		if a.end > b.end {
+			return 1
+		}
+		return 0
+	})
+	for i := 1; i < len(spans); i++ {
+		if spans[i].start < spans[i-1].end {
+			return true
+		}
+	}
+	return false
+}
+
+// assembleSFNTChecked 按OpenType规范重新打包SFNT并校验总大小不触发32位或uint32溢出与OOM
 // 入参: tables 4字节表标签到表数据的映射, sfntTag SFNT版本签名（0时默认0x00010000）
-// 返回: []byte 完整规范的单face SFNT字体字节切片
-func assembleSFNT(tables map[string][]byte, sfntTag uint32) []byte {
+// 返回: []byte 完整规范的单face SFNT字体字节切片, error 表数或总大小超限错误
+func assembleSFNTChecked(tables map[string][]byte, sfntTag uint32) ([]byte, error) {
 	if sfntTag == 0 {
 		if len(tables["CFF "]) > 0 || len(tables["CFF2"]) > 0 {
 			sfntTag = 0x4F54544F
@@ -1095,6 +1739,9 @@ func assembleSFNT(tables map[string][]byte, sfntTag uint32) []byte {
 	}
 	sort.Strings(tags)
 	numTables := len(tags)
+	if numTables > 0xFFFF {
+		return nil, fmt.Errorf("SFNT table count exceeds uint16")
+	}
 	searchRange := 0
 	entrySelector := 0
 	rangeShift := 0
@@ -1107,19 +1754,27 @@ func assembleSFNT(tables map[string][]byte, sfntTag uint32) []byte {
 		searchRange *= 16
 		rangeShift = numTables*16 - searchRange
 	}
-	headerLen := 12 + numTables*16
-	totalLen := headerLen
+	headerLen64 := uint64(12) + uint64(numTables)*16
+	totalLen64 := headerLen64
+	maxOut := min(subsetMaxTableBytes, min(uint64(0xFFFFFFFF), uint64(math.MaxInt)))
 	for _, tag := range tags {
-		tLen := len(tables[tag])
-		totalLen += (tLen + 3) &^ 3
+		tLen := uint64(len(tables[tag]))
+		if tLen > 0xFFFFFFFF-3 {
+			return nil, fmt.Errorf("SFNT table length exceeds uint32")
+		}
+		padded := (tLen + 3) &^ 3
+		if padded > maxOut || totalLen64 > maxOut-padded {
+			return nil, fmt.Errorf("SFNT output size exceeds limit")
+		}
+		totalLen64 += padded
 	}
-	out := make([]byte, totalLen)
+	out := make([]byte, int(totalLen64))
 	binary.BigEndian.PutUint32(out[0:4], sfntTag)
 	binary.BigEndian.PutUint16(out[4:6], uint16(numTables))
 	binary.BigEndian.PutUint16(out[6:8], uint16(searchRange))
 	binary.BigEndian.PutUint16(out[8:10], uint16(entrySelector))
 	binary.BigEndian.PutUint16(out[10:12], uint16(rangeShift))
-	dataOff := headerLen
+	dataOff := int(headerLen64)
 	headOff := -1
 	for i, tag := range tags {
 		raw := tables[tag]
@@ -1139,6 +1794,17 @@ func assembleSFNT(tables map[string][]byte, sfntTag uint32) []byte {
 	if headOff >= 0 && headOff+12 <= len(out) {
 		adj := uint32(0xB1B0AFBA) - sfntTableChecksum(out)
 		binary.BigEndian.PutUint32(out[headOff+8:headOff+12], adj)
+	}
+	return out, nil
+}
+
+// assembleSFNT 按OpenType规范重新打包SFNT表目录、4字节对齐表体及head.checkSumAdjustment
+// 入参: tables 4字节表标签到表数据的映射, sfntTag SFNT版本签名（0时默认0x00010000）
+// 返回: []byte 完整规范的单face SFNT字体字节切片，超限时返回nil
+func assembleSFNT(tables map[string][]byte, sfntTag uint32) []byte {
+	out, err := assembleSFNTChecked(tables, sfntTag)
+	if err != nil {
+		return nil
 	}
 	return out
 }

@@ -16,9 +16,12 @@ package font
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"math"
+	"slices"
 	"strings"
 	"unicode/utf16"
 )
@@ -33,14 +36,12 @@ const (
 	eotFlagXOREncrypt  = 0x10000000
 	eotXORMask         = 0x50
 	mtxMaxStreamBytes  = 64 << 20
+	mtxInitBufCap      = 64 << 10
 	mtxDistWidth       = 3
 	mtxLenWidth        = 3
 	mtxLenMin          = 2
 	mtxDistMin         = 1
-	mtxSymDUP2         = 256
-	mtxSymDUP4         = 257
-	mtxSymDUP6         = 258
-	mtxSymCopyBase     = 259
+	mtxSymCopyBase     = 256
 	mtxDistMin3Thresh  = 1 << (3 * mtxDistWidth)
 	mtxHopCode2        = 251
 	mtxHopCode3        = 252
@@ -51,6 +52,12 @@ const (
 	mtxFlipSignCode    = 250
 	mtxLowestShortCode = 250
 )
+
+// sfntTableSpan 表示单个SFNT或CTF表在字节流中的半开区间[start, end)
+type sfntTableSpan struct {
+	start uint64
+	end   uint64
+}
 
 // mtxBitReader 提供MSB优先的比特流顺序读取器
 type mtxBitReader struct {
@@ -71,9 +78,7 @@ type mtxAHuffNode struct {
 
 // mtxAHuffTree 实现W3C MicroType Express规范的自适应哈夫曼解码树
 type mtxAHuffTree struct {
-	nodes       []mtxAHuffNode
-	symbolIndex []int
-	symRange    int
+	nodes []mtxAHuffNode
 }
 
 // mtxByteReader 提供带边界检查的顺序字节流读取器
@@ -87,13 +92,6 @@ type mtxByteReader struct {
 // 返回: []byte 混淆后的ODTTF字节切片, error 长度或GUID格式错误
 func ObfuscateODTTF(sfnt []byte, guid string) ([]byte, error) {
 	return xorODTTF(sfnt, guid)
-}
-
-// EncodeEOT 将SFNT字体封装为标准W3C EOT v2.2容器字节流（含魔数0x504C与UTF-16LE名称表）
-// 入参: sfnt 原始SFNT字体字节切片, family 字体族名（为空时从name表自动提取）
-// 返回: []byte 封装后的EOT v2.2字节切片, error 格式或长度错误
-func EncodeEOT(sfnt []byte, family string) ([]byte, error) {
-	return EncodeEOTWithOptions(sfnt, family, false)
 }
 
 // EncodeEOTWithOptions 将SFNT字体封装为标准W3C EOT v2.2容器并按需启用XOR 0x50脱敏
@@ -113,6 +111,9 @@ func EncodeEOTFaceWithOptions(sfnt []byte, faceIndex int, family string, xorEncr
 	rawSFNT := sfnt
 	var tables map[string][]byte
 	if string(sfnt[:4]) == "ttcf" {
+		if err := validateTTCFaceTables(sfnt, faceIndex); err != nil {
+			return nil, err
+		}
 		var tag uint32
 		var err error
 		tables, tag, err = fileTablesAndTag(sfnt, faceIndex)
@@ -184,21 +185,17 @@ func EncodeEOTFaceWithOptions(sfnt []byte, faceIndex int, family string, xorEncr
 		checkSumAdj = binary.BigEndian.Uint32(head[8:12])
 	}
 	var flags uint32
-	payload := bytes.Clone(rawSFNT)
 	if xorEncrypt {
 		flags |= eotFlagXOREncrypt
-		for i := range payload {
-			payload[i] ^= eotXORMask
-		}
 	}
 	famUTF16 := encodeUTF16LE(famName)
 	styleUTF16 := encodeUTF16LE(styleName)
 	verUTF16 := encodeUTF16LE(versionName)
 	fullUTF16 := encodeUTF16LE(fullName)
-	var buf bytes.Buffer
-	buf.Grow(128 + len(famUTF16) + len(styleUTF16) + len(verUTF16) + len(fullUTF16) + len(payload))
+	var hdrBuf bytes.Buffer
+	hdrBuf.Grow(128 + len(famUTF16) + len(styleUTF16) + len(verUTF16) + len(fullUTF16))
 	var hdr [82]byte
-	binary.LittleEndian.PutUint32(hdr[4:8], uint32(len(payload)))
+	binary.LittleEndian.PutUint32(hdr[4:8], uint32(len(rawSFNT)))
 	binary.LittleEndian.PutUint32(hdr[8:12], eotVersion202)
 	binary.LittleEndian.PutUint32(hdr[12:16], flags)
 	copy(hdr[16:26], panose[:])
@@ -214,24 +211,35 @@ func EncodeEOTFaceWithOptions(sfnt []byte, faceIndex int, family string, xorEncr
 	binary.LittleEndian.PutUint32(hdr[52:56], cpRanges[0])
 	binary.LittleEndian.PutUint32(hdr[56:60], cpRanges[1])
 	binary.LittleEndian.PutUint32(hdr[60:64], checkSumAdj)
-	buf.Write(hdr[:])
-	writeEOTString(&buf, famUTF16)
-	writeEOTUint16(&buf, 0)
-	writeEOTString(&buf, styleUTF16)
-	writeEOTUint16(&buf, 0)
-	writeEOTString(&buf, verUTF16)
-	writeEOTUint16(&buf, 0)
-	writeEOTString(&buf, fullUTF16)
-	writeEOTUint16(&buf, 0)
-	writeEOTString(&buf, nil)
-	writeEOTUint32(&buf, eotMagicNumber)
-	writeEOTUint32(&buf, 1252)
-	writeEOTUint16(&buf, 0)
-	writeEOTString(&buf, nil)
-	writeEOTUint32(&buf, 0)
-	writeEOTUint32(&buf, 0)
-	buf.Write(payload)
-	out := buf.Bytes()
+	hdrBuf.Write(hdr[:])
+	writeEOTString(&hdrBuf, famUTF16)
+	writeEOTUint16(&hdrBuf, 0)
+	writeEOTString(&hdrBuf, styleUTF16)
+	writeEOTUint16(&hdrBuf, 0)
+	writeEOTString(&hdrBuf, verUTF16)
+	writeEOTUint16(&hdrBuf, 0)
+	writeEOTString(&hdrBuf, fullUTF16)
+	writeEOTUint16(&hdrBuf, 0)
+	writeEOTString(&hdrBuf, nil)
+	writeEOTUint32(&hdrBuf, eotMagicNumber)
+	writeEOTUint32(&hdrBuf, 1252)
+	writeEOTUint16(&hdrBuf, 0)
+	writeEOTString(&hdrBuf, nil)
+	writeEOTUint32(&hdrBuf, 0)
+	writeEOTUint32(&hdrBuf, 0)
+	totalLen := uint64(hdrBuf.Len()) + uint64(len(rawSFNT))
+	if totalLen > math.MaxUint32 || totalLen > uint64(math.MaxInt) {
+		return nil, fmt.Errorf("eot output size exceeds limit")
+	}
+	out := make([]byte, int(totalLen))
+	copy(out, hdrBuf.Bytes())
+	payloadDst := out[hdrBuf.Len():]
+	copy(payloadDst, rawSFNT)
+	if xorEncrypt {
+		for i := range payloadDst {
+			payloadDst[i] ^= eotXORMask
+		}
+	}
 	binary.LittleEndian.PutUint32(out[0:4], uint32(len(out)))
 	return out, nil
 }
@@ -403,6 +411,74 @@ func writeEOTString(buf *bytes.Buffer, raw []byte) {
 	}
 }
 
+// hasOverlappingTableSpans 检查一组半开区间是否存在重叠
+// 入参: spans 表字节区间切片（就地排序）
+// 返回: bool 是否存在重叠区间
+func hasOverlappingTableSpans(spans []sfntTableSpan) bool {
+	if len(spans) <= 1 {
+		return false
+	}
+	slices.SortFunc(spans, func(a, b sfntTableSpan) int {
+		if c := cmp.Compare(a.start, b.start); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.end, b.end)
+	})
+	for i := 1; i < len(spans); i++ {
+		if spans[i-1].end > spans[i].start {
+			return true
+		}
+	}
+	return false
+}
+
+// validateTTCFaceTables 校验TTC指定字体面的表目录是否存在重复标签或重叠表区间以防内存放大
+// 入参: data TTC字体字节切片, faceIndex 零基字体面索引
+// 返回: error 头部、索引或表目录重叠错误
+func validateTTCFaceTables(data []byte, faceIndex int) error {
+	count, err := FileCount(data)
+	if err != nil {
+		return err
+	}
+	if faceIndex < 0 || faceIndex >= count {
+		return fmt.Errorf("font collection index out of range")
+	}
+	off := uint64(binary.BigEndian.Uint32(data[12+faceIndex*4:]))
+	if off+12 > uint64(len(data)) {
+		return fmt.Errorf("invalid TTC face offset")
+	}
+	sfntTagStr := string(data[off : off+4])
+	if sfntTagStr != "\x00\x01\x00\x00" && sfntTagStr != "OTTO" && sfntTagStr != "true" {
+		return fmt.Errorf("invalid SFNT signature")
+	}
+	numTables := int(binary.BigEndian.Uint16(data[off+4:]))
+	if numTables == 0 || numTables > 4096 || off+12+uint64(numTables)*16 > uint64(len(data)) {
+		return fmt.Errorf("invalid SFNT table directory")
+	}
+	seen := make(map[string]bool, numTables)
+	spans := make([]sfntTableSpan, 0, numTables)
+	for i := 0; i < numTables; i++ {
+		rec := off + 12 + uint64(i)*16
+		tag := string(data[rec : rec+4])
+		if seen[tag] {
+			return fmt.Errorf("duplicate TTC table %q", tag)
+		}
+		seen[tag] = true
+		tOff := uint64(binary.BigEndian.Uint32(data[rec+8:]))
+		tLen := uint64(binary.BigEndian.Uint32(data[rec+12:]))
+		if tOff > uint64(len(data)) || tLen > uint64(len(data))-tOff {
+			continue
+		}
+		if tLen > 0 {
+			spans = append(spans, sfntTableSpan{start: tOff, end: tOff + tLen})
+		}
+	}
+	if hasOverlappingTableSpans(spans) {
+		return fmt.Errorf("overlapping tables in TTC face")
+	}
+	return nil
+}
+
 // readU24BE 从3字节切片读取24位大端无符号整数
 // 入参: b 至少3字节切片
 // 返回: uint32 24位整数值
@@ -410,14 +486,13 @@ func readU24BE(b []byte) uint32 {
 	return uint32(b[0])<<16 | uint32(b[1])<<8 | uint32(b[2])
 }
 
-// mtxBitCount 返回表示非负整数所需的有效比特位数
-// 入参: v 无符号整数值
-// 返回: int 有效比特位数
-func mtxBitCount(v uint32) int {
-	n := 0
-	for v > 0 {
-		v >>= 1
-		n++
+// mtxNumDistRanges 按W3C MTX SetDistRange规范计算指定输出长度所需的距离区间数量(1..8)
+// 入参: outLen 解压目标字节长度
+// 返回: int 距离区间数量
+func mtxNumDistRanges(outLen uint32) int {
+	n := 1
+	for distMax := uint32(1) << mtxDistWidth; distMax < outLen && n < 8; n++ {
+		distMax <<= mtxDistWidth
 	}
 	return n
 }
@@ -427,11 +502,9 @@ func mtxBitCount(v uint32) int {
 // 返回: *mtxAHuffTree 初始化后的自适应哈夫曼树实例
 func newMTXAHuffTree(symRange int) *mtxAHuffTree {
 	nodes := make([]mtxAHuffNode, symRange*2)
-	symIdx := make([]int, symRange)
 	for i := 0; i < symRange; i++ {
 		idx := symRange + i
 		nodes[idx] = mtxAHuffNode{code: i, weight: 1}
-		symIdx[i] = idx
 	}
 	for i := symRange - 1; i >= 1; i-- {
 		l := i * 2
@@ -445,20 +518,24 @@ func newMTXAHuffTree(symRange int) *mtxAHuffTree {
 		nodes[l].up = i
 		nodes[r].up = i
 	}
-	return &mtxAHuffTree{nodes: nodes, symbolIndex: symIdx, symRange: symRange}
+	return &mtxAHuffTree{nodes: nodes}
 }
 
-// decompressLZCOMP 按W3C MTX LZCOMP规范解压单个自适应哈夫曼+LZ77+可选RLE流
-// 入参: src 压缩后的单个MTX子流字节切片
+// decompressLZCOMPVersion 按W3C MTX LZCOMP规范解压单个自适应哈夫曼+LZ77+可选RLE流（v1无1-bit usingRLE标志，v2+含该标志）
+// 入参: src 压缩后的单个MTX子流字节切片, hasRLEFlag 是否包含头部1-bit usingRLE标志（MTX v2+为true，v1为false）
 // 返回: []byte 解压后的原始子流字节切片, error 流截断或非法回溯错误
-func decompressLZCOMP(src []byte) ([]byte, error) {
+func decompressLZCOMPVersion(src []byte, hasRLEFlag bool) ([]byte, error) {
 	if len(src) == 0 {
 		return nil, nil
 	}
 	br := &mtxBitReader{data: src}
-	usingRLE, err := br.readBit()
-	if err != nil {
-		return nil, err
+	var usingRLE uint32
+	if hasRLEFlag {
+		var err error
+		usingRLE, err = br.readBit()
+		if err != nil {
+			return nil, err
+		}
 	}
 	outLenU, err := br.readBits(24)
 	if err != nil {
@@ -468,21 +545,24 @@ func decompressLZCOMP(src []byte) ([]byte, error) {
 	if outLen == 0 {
 		return nil, nil
 	}
-	bits := mtxBitCount(outLenU)
-	if bits < mtxDistWidth {
-		bits = mtxDistWidth
+	if outLen > mtxMaxStreamBytes {
+		return nil, fmt.Errorf("mtx lzcomp output size exceeds limit")
 	}
-	numDistRanges := (bits + mtxDistWidth - 1) / mtxDistWidth
-	if numDistRanges < 1 {
-		numDistRanges = 1
-	}
-	if numDistRanges > 8 {
-		numDistRanges = 8
-	}
+	numDistRanges := mtxNumDistRanges(outLenU)
+	dup2 := mtxSymCopyBase + numDistRanges*(1<<mtxLenWidth)
+	dup4 := dup2 + 1
+	dup6 := dup2 + 2
 	distTree := newMTXAHuffTree(1 << mtxDistWidth)
 	lenTree := newMTXAHuffTree(1 << mtxLenWidth)
-	symTree := newMTXAHuffTree(mtxSymCopyBase + numDistRanges*(1<<mtxLenWidth))
-	out := make([]byte, 0, outLen)
+	symTree := newMTXAHuffTree(dup6 + 1)
+	initCap := outLen
+	if maxInit := len(src) * 4; initCap > maxInit {
+		initCap = maxInit
+	}
+	if initCap > mtxInitBufCap {
+		initCap = mtxInitBufCap
+	}
+	out := make([]byte, 0, initCap)
 	for len(out) < outLen {
 		sym, serr := symTree.readSymbol(br)
 		if serr != nil {
@@ -491,17 +571,17 @@ func decompressLZCOMP(src []byte) ([]byte, error) {
 		switch {
 		case sym < 256:
 			out = append(out, byte(sym))
-		case sym == mtxSymDUP2:
+		case sym == dup2:
 			if len(out) < 2 {
 				return nil, fmt.Errorf("mtx lzcomp dup2 underflow")
 			}
 			out = append(out, out[len(out)-2])
-		case sym == mtxSymDUP4:
+		case sym == dup4:
 			if len(out) < 4 {
 				return nil, fmt.Errorf("mtx lzcomp dup4 underflow")
 			}
 			out = append(out, out[len(out)-4])
-		case sym == mtxSymDUP6:
+		case sym == dup6:
 			if len(out) < 6 {
 				return nil, fmt.Errorf("mtx lzcomp dup6 underflow")
 			}
@@ -540,13 +620,19 @@ func decompressLZCOMP(src []byte) ([]byte, error) {
 			if dist >= mtxDistMin3Thresh {
 				length++
 			}
-			if dist <= 0 || dist > len(out) || len(out)+length > outLen {
-				return nil, fmt.Errorf("mtx lzcomp invalid back-reference dist=%d len=%d pos=%d total=%d", dist, length, len(out), outLen)
+			pos := len(out)
+			if dist <= 0 || length <= 0 || length > outLen-pos {
+				return nil, fmt.Errorf("mtx lzcomp invalid back-reference dist=%d len=%d pos=%d total=%d", dist, length, pos, outLen)
 			}
-			for i := 0; i < length; i++ {
-				out = append(out, out[len(out)-dist])
+			start := pos - dist - length + 1
+			if start < 0 || start+length > pos {
+				return nil, fmt.Errorf("mtx lzcomp invalid back-reference start=%d dist=%d len=%d pos=%d", start, dist, length, pos)
 			}
+			out = append(out, out[start:start+length]...)
 		}
+	}
+	if len(out) != outLen {
+		return nil, fmt.Errorf("mtx lzcomp decoded length mismatch: got %d want %d", len(out), outLen)
 	}
 	if usingRLE != 0 {
 		return decodeMTXRLE(out)
@@ -562,11 +648,18 @@ func decodeMTXRLE(src []byte) ([]byte, error) {
 		return nil, nil
 	}
 	escape := src[0]
-	out := make([]byte, 0, len(src))
+	initCap := len(src)
+	if initCap > mtxInitBufCap {
+		initCap = mtxInitBufCap
+	}
+	out := make([]byte, 0, initCap)
 	for i := 1; i < len(src); {
 		b := src[i]
 		i++
 		if b != escape {
+			if len(out) >= mtxMaxStreamBytes {
+				return nil, fmt.Errorf("mtx rle output size exceeds limit")
+			}
 			out = append(out, b)
 			continue
 		}
@@ -576,6 +669,9 @@ func decodeMTXRLE(src []byte) ([]byte, error) {
 		cnt := int(src[i])
 		i++
 		if cnt == 0 {
+			if len(out) >= mtxMaxStreamBytes {
+				return nil, fmt.Errorf("mtx rle output size exceeds limit")
+			}
 			out = append(out, escape)
 			continue
 		}
@@ -584,7 +680,7 @@ func decodeMTXRLE(src []byte) ([]byte, error) {
 		}
 		val := src[i]
 		i++
-		if len(out)+cnt > mtxMaxStreamBytes {
+		if cnt > mtxMaxStreamBytes-len(out) {
 			return nil, fmt.Errorf("mtx rle output size exceeds limit")
 		}
 		for k := 0; k < cnt; k++ {
@@ -610,15 +706,16 @@ func decompressMTX(data []byte) ([]byte, error) {
 	if off2 < 10 || off3 < off2 || off3 > len(data) {
 		return nil, fmt.Errorf("invalid mtx stream offsets %d/%d (len=%d)", off2, off3, len(data))
 	}
-	s0, err := decompressLZCOMP(data[10:off2])
+	hasRLEFlag := ver >= 2
+	s0, err := decompressLZCOMPVersion(data[10:off2], hasRLEFlag)
 	if err != nil {
 		return nil, fmt.Errorf("mtx stream 0: %w", err)
 	}
-	s1, err := decompressLZCOMP(data[off2:off3])
+	s1, err := decompressLZCOMPVersion(data[off2:off3], hasRLEFlag)
 	if err != nil {
 		return nil, fmt.Errorf("mtx stream 1: %w", err)
 	}
-	s2, err := decompressLZCOMP(data[off3:])
+	s2, err := decompressLZCOMPVersion(data[off3:], hasRLEFlag)
 	if err != nil {
 		return nil, fmt.Errorf("mtx stream 2: %w", err)
 	}
@@ -634,19 +731,30 @@ func unpackCTFToSFNT(s0, s1, s2 []byte) ([]byte, error) {
 	}
 	sfntTag := binary.BigEndian.Uint32(s0[0:4])
 	numTables := int(binary.BigEndian.Uint16(s0[4:6]))
-	if numTables <= 0 || 12+numTables*16 > len(s0) {
+	dirEnd := uint64(12) + uint64(numTables)*16
+	if numTables <= 0 || dirEnd > uint64(len(s0)) {
 		return nil, fmt.Errorf("invalid ctf table directory")
 	}
 	rawTables := make(map[string][]byte, numTables+1)
+	spans := make([]sfntTableSpan, 0, numTables)
 	for i := 0; i < numTables; i++ {
 		rec := 12 + i*16
 		tag := string(s0[rec : rec+4])
+		if _, dup := rawTables[tag]; dup {
+			return nil, fmt.Errorf("duplicate ctf table %q", tag)
+		}
 		tOff := uint64(binary.BigEndian.Uint32(s0[rec+8 : rec+12]))
 		tLen := uint64(binary.BigEndian.Uint32(s0[rec+12 : rec+16]))
-		if tOff > uint64(len(s0)) || tLen > uint64(len(s0))-tOff {
+		if tOff > uint64(len(s0)) || tLen > uint64(len(s0))-tOff || (tLen > 0 && tOff < dirEnd) {
 			return nil, fmt.Errorf("ctf table %q out of range", tag)
 		}
 		rawTables[tag] = s0[tOff : tOff+tLen]
+		if tLen > 0 {
+			spans = append(spans, sfntTableSpan{start: tOff, end: tOff + tLen})
+		}
+	}
+	if hasOverlappingTableSpans(spans) {
+		return nil, fmt.Errorf("overlapping ctf tables")
 	}
 	outTables := make(map[string][]byte, len(rawTables)+1)
 	for tag, raw := range rawTables {
@@ -654,7 +762,7 @@ func unpackCTFToSFNT(s0, s1, s2 []byte) ([]byte, error) {
 		case "glyf", "loca", "cvt ", "hdmx", "VDMX":
 			continue
 		default:
-			outTables[tag] = bytes.Clone(raw)
+			outTables[tag] = raw
 		}
 	}
 	if cvtRaw, ok := rawTables["cvt "]; ok && len(cvtRaw) >= 2 {
@@ -662,32 +770,51 @@ func unpackCTFToSFNT(s0, s1, s2 []byte) ([]byte, error) {
 			outTables["cvt "] = cvt
 		}
 	}
-	if glyfRaw, ok := rawTables["glyf"]; ok && len(glyfRaw) >= 8 {
-		glyf, loca, idxFmt, err := unpackCTFGlyf(glyfRaw, s1, s2)
+	if glyfRaw, ok := rawTables["glyf"]; ok {
+		maxp, hasMaxp := rawTables["maxp"]
+		if !hasMaxp || len(maxp) < 6 {
+			return nil, fmt.Errorf("missing or truncated ctf maxp table")
+		}
+		numGlyphs := int(binary.BigEndian.Uint16(maxp[4:6]))
+		origIdxFmt := int16(1)
+		if head, hasHead := rawTables["head"]; hasHead && len(head) >= 54 {
+			origIdxFmt = int16(binary.BigEndian.Uint16(head[50:52]))
+		}
+		glyf, loca, idxFmt, err := unpackCTFGlyf(glyfRaw, s1, s2, numGlyphs, origIdxFmt)
 		if err != nil {
 			return nil, err
 		}
 		outTables["glyf"] = glyf
 		outTables["loca"] = loca
 		if head, ok := outTables["head"]; ok && len(head) >= 54 {
-			binary.BigEndian.PutUint16(head[50:52], uint16(idxFmt))
+			headCopy := bytes.Clone(head)
+			binary.BigEndian.PutUint16(headCopy[50:52], uint16(idxFmt))
+			outTables["head"] = headCopy
 		}
 	} else if locaRaw, ok := rawTables["loca"]; ok {
-		outTables["loca"] = bytes.Clone(locaRaw)
+		outTables["loca"] = locaRaw
+	}
+	totalOut := uint64(12) + uint64(len(outTables))*16
+	for _, raw := range outTables {
+		padded := (uint64(len(raw)) + 3) &^ 3
+		if padded > mtxMaxStreamBytes || totalOut > mtxMaxStreamBytes-padded {
+			return nil, fmt.Errorf("ctf reconstructed sfnt exceeds size limit")
+		}
+		totalOut += padded
 	}
 	return assembleSFNT(outTables, sfntTag), nil
 }
 
-// unpackCTFCvt 解码CTF差分压缩的cvt控制值表
+// unpackCTFCvt 解码CTF差分压缩的cvt控制值表（首USHORT为16位FWORD条目总数）
 // 入参: raw CTF压缩后的cvt表字节切片
 // 返回: []byte 还原后的标准cvt表字节切片, error 格式错误
 func unpackCTFCvt(raw []byte) ([]byte, error) {
 	r := &mtxByteReader{data: raw}
-	tableLen, err := r.readU16()
+	numEntries, err := r.readU16()
 	if err != nil {
 		return nil, err
 	}
-	n := int(tableLen) / 2
+	n := int(numEntries)
 	out := make([]byte, n*2)
 	var acc int16
 	for i := 0; i < n; i++ {
@@ -701,29 +828,21 @@ func unpackCTFCvt(raw []byte) ([]byte, error) {
 	return out, nil
 }
 
-// unpackCTFGlyf 将CTF紧凑glyf流与push/code辅助流重建为标准TrueType glyf与loca表
-// 入参: glyfRaw CTF主glyf字节切片, pushRaw Stream 1 push数据流, codeRaw Stream 2指令字节流
+// unpackCTFGlyf 将无头部标准MTX CTF紧凑glyf流与push/code辅助流重建为标准TrueType glyf与loca表
+// 入参: glyfRaw CTF主glyf字节切片, pushRaw Stream 1 push数据流, codeRaw Stream 2指令字节流, numGlyphs 来自maxp表的字形总数, origIdxFmt 来自head表的原始indexToLocFormat值
 // 返回: []byte 重建后的标准glyf表, []byte 重建后的标准loca表, int16 head.indexToLocFormat值, error 格式错误
-func unpackCTFGlyf(glyfRaw, pushRaw, codeRaw []byte) ([]byte, []byte, int16, error) {
+func unpackCTFGlyf(glyfRaw, pushRaw, codeRaw []byte, numGlyphs int, origIdxFmt int16) ([]byte, []byte, int16, error) {
 	gr := &mtxByteReader{data: glyfRaw}
 	pr := &mtxByteReader{data: pushRaw}
 	cr := &mtxByteReader{data: codeRaw}
-	if _, err := gr.readU16(); err != nil {
-		return nil, nil, 0, err
+	if numGlyphs < 0 || uint64(numGlyphs)*2 > uint64(len(glyfRaw)) {
+		return nil, nil, 0, fmt.Errorf("truncated ctf glyf stream")
 	}
-	if _, err := gr.readU16(); err != nil {
-		return nil, nil, 0, err
+	initCap := len(glyfRaw)
+	if initCap > mtxInitBufCap {
+		initCap = mtxInitBufCap
 	}
-	numGlyphsU, err := gr.readU16()
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	idxFmtU, err := gr.readU16()
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	numGlyphs := int(numGlyphsU)
-	glyfOut := make([]byte, 0, len(glyfRaw)*2)
+	glyfOut := make([]byte, 0, initCap)
 	locaOffs := make([]uint32, numGlyphs+1)
 	for g := 0; g < numGlyphs; g++ {
 		locaOffs[g] = uint32(len(glyfOut))
@@ -755,25 +874,34 @@ func unpackCTFGlyf(glyfRaw, pushRaw, codeRaw []byte) ([]byte, []byte, int16, err
 				continue
 			}
 		}
+		var glyphBytes []byte
 		if nc < 0 {
 			compBytes, cerr := unpackCTFCompositeGlyph(gr, pr, cr, hasExplicitBBox, bbox)
 			if cerr != nil {
 				return nil, nil, 0, cerr
 			}
-			glyfOut = append(glyfOut, compBytes...)
+			glyphBytes = compBytes
 		} else {
 			simpleBytes, serr := unpackCTFSimpleGlyph(gr, pr, cr, int(nc), hasExplicitBBox, bbox)
 			if serr != nil {
 				return nil, nil, 0, serr
 			}
-			glyfOut = append(glyfOut, simpleBytes...)
+			glyphBytes = simpleBytes
 		}
+		padded := (uint64(len(glyphBytes)) + 3) &^ 3
+		if padded > mtxMaxStreamBytes || uint64(len(glyfOut)) > mtxMaxStreamBytes-padded {
+			return nil, nil, 0, fmt.Errorf("ctf glyf output size exceeds limit")
+		}
+		glyfOut = append(glyfOut, glyphBytes...)
 		for len(glyfOut)&3 != 0 {
 			glyfOut = append(glyfOut, 0)
 		}
 	}
 	locaOffs[numGlyphs] = uint32(len(glyfOut))
-	idxFmt := int16(idxFmtU)
+	idxFmt := origIdxFmt
+	if idxFmt != 0 && idxFmt != 1 {
+		idxFmt = 1
+	}
 	if len(glyfOut) > 0x1FFFE || len(glyfOut)%2 != 0 {
 		idxFmt = 1
 	}
@@ -806,7 +934,14 @@ func unpackCTFSimpleGlyph(gr, pr, cr *mtxByteReader, numContours int, hasBBox bo
 		if err != nil {
 			return nil, err
 		}
-		totalPts += int(cnt)
+		if i == 0 {
+			totalPts = int(cnt) + 1
+		} else {
+			if cnt == 0 {
+				return nil, fmt.Errorf("invalid ctf contour point delta 0")
+			}
+			totalPts += int(cnt)
+		}
 		if totalPts <= 0 || totalPts > ttMaxPoints {
 			return nil, fmt.Errorf("invalid ctf glyph point count %d", totalPts)
 		}
@@ -1162,8 +1297,8 @@ func decodeMTXTriplet(r *mtxByteReader, idx byte) (int16, int16, error) {
 			return 0, 0, err
 		}
 		k := int(idx - 20)
-		dx := int16(((k>>2)&3)*16 + 1 + int(b>>4))
-		dy := int16((k>>4)*16 + 1 + int(b&0x0F))
+		dx := int16((k>>4)*16 + 1 + int(b>>4))
+		dy := int16(((k>>2)&3)*16 + 1 + int(b&0x0F))
 		if k&1 == 0 {
 			dx = -dx
 		}
@@ -1178,8 +1313,8 @@ func decodeMTXTriplet(r *mtxByteReader, idx byte) (int16, int16, error) {
 		}
 		k := int(idx - 84)
 		m := k >> 2
-		dx := int16((m%3)*256 + 1 + int(raw[0]))
-		dy := int16((m/3)*256 + 1 + int(raw[1]))
+		dx := int16((m/3)*256 + 1 + int(raw[0]))
+		dy := int16((m%3)*256 + 1 + int(raw[1]))
 		if k&1 == 0 {
 			dx = -dx
 		}
@@ -1290,7 +1425,7 @@ func (t *mtxAHuffTree) updateWeight(a int) {
 	t.nodes[1].weight++
 }
 
-// swapNodes 交换树中两个槽位的子树内容并同步更新子节点父指针与符号索引表
+// swapNodes 交换树中两个槽位的子树内容并同步更新子节点父指针
 // 入参: a 节点下标a, b 节点下标b
 func (t *mtxAHuffTree) swapNodes(a, b int) {
 	na := &t.nodes[a]
@@ -1299,15 +1434,11 @@ func (t *mtxAHuffTree) swapNodes(a, b int) {
 	na.weight, nb.weight = nb.weight, na.weight
 	na.left, nb.left = nb.left, na.left
 	na.right, nb.right = nb.right, na.right
-	if na.left == 0 {
-		t.symbolIndex[na.code] = a
-	} else {
+	if na.left != 0 {
 		t.nodes[na.left].up = a
 		t.nodes[na.right].up = a
 	}
-	if nb.left == 0 {
-		t.symbolIndex[nb.code] = b
-	} else {
+	if nb.left != 0 {
 		t.nodes[nb.left].up = b
 		t.nodes[nb.right].up = b
 	}

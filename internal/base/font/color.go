@@ -19,6 +19,7 @@ import (
 	"compress/gzip"
 	"encoding/binary"
 	"encoding/xml"
+	"fmt"
 	"io"
 	"math"
 	"strconv"
@@ -28,9 +29,14 @@ import (
 // 彩色字形解析安全上限与COLR画刷类型常量
 const (
 	colorMaxSVGGzipBytes = 8 << 20
+	svgMaxXMLDepth       = 256
 	sbixMaxDupeDepth     = 4
 	colrV1MaxDepth       = 64
 	colrV1MaxLayers      = 2048
+	colrV1MaxVisited     = 8192
+	svgNamespaceURI      = "http://www.w3.org/2000/svg"
+	svgXLinkNSURI        = "http://www.w3.org/1999/xlink"
+	svgXMLNSURI          = "http://www.w3.org/XML/1998/namespace"
 )
 
 // ColorPaintSolid 等常量表示COLR v1彩色图层画刷种类枚举
@@ -45,6 +51,16 @@ const (
 	ColorPaintSweepGradient
 )
 
+// ColorLayerDraw 等常量表示COLR彩色图层离屏合成组操作类型枚举
+const (
+	// ColorLayerDraw 表示绘制单个彩色矢量图层
+	ColorLayerDraw uint8 = 0
+	// ColorLayerPushGroup 表示压入离屏复合组开始标记
+	ColorLayerPushGroup uint8 = 1
+	// ColorLayerPopGroup 表示弹出离屏复合组结束标记
+	ColorLayerPopGroup uint8 = 2
+)
+
 // ColorPaintKind 定义COLR彩色图层画刷类型
 type ColorPaintKind uint8
 
@@ -56,7 +72,7 @@ type ColorGradientStop struct {
 	Alpha         float64
 }
 
-// ColorGlyphLayer 描述COLR v0/v1彩色字形的单个矢量图层及其颜色、渐变、1-EM变换与裁切信息
+// ColorGlyphLayer 描述COLR v0/v1彩色字形的单个矢量图层及其颜色、渐变、1-EM变换、裁切与离屏复合组指令
 type ColorGlyphLayer struct {
 	GID           uint16
 	Color         [4]uint8
@@ -76,6 +92,7 @@ type ColorGlyphLayer struct {
 	ClipBox       [4]float64
 	CompositeMode uint8
 	HasComposite  bool
+	LayerOp       uint8
 	ClipGID       uint16
 	ClipTransform [6]float64
 	HasClipGID    bool
@@ -126,28 +143,37 @@ type colrV1ClipBox struct {
 	xMin, yMin, xMax, yMax float64
 }
 
-// colrData 保存解析后的COLR v0/v1与CPAL调色板0颜色表
+// colrData 保存解析后的COLR v0/v1、CPAL多调色板与变体增量存储表
 type colrData struct {
 	unitsPerEm  float64
+	raw         []byte
 	baseRecords []colrBaseRecord
 	layers      []colrLayerRecord
-	palette     [][4]uint8
+	palettes    [][][4]uint8
 	hasV1       bool
+	v1BaseOff   uint64
 	v1BaseList  []byte
 	v1Bases     []colrV1BaseRecord
+	v1LayerOff  uint64
 	v1LayerList []byte
 	v1Layers    []uint32
 	v1ClipList  []byte
 	v1Clips     []colrV1ClipRecord
+	v1VarIdxMap *deltaSetIndexMap
+	v1VarStore  *itemVariationStore
 }
 
-// colrV1EvalState 保存COLR v1 Paint树递归求值时的预算、环路检测与裁剪框上下文
+// colrV1EvalState 保存COLR v1 Paint树递归求值时的预算、环路检测、调色板、轴坐标与裁剪框上下文
 type colrV1EvalState struct {
-	colr       *colrData
-	out        []ColorGlyphLayer
-	visited    map[uint16]bool
-	hasClipBox bool
-	clipBox    [4]float64
+	colr         *colrData
+	palette      [][4]uint8
+	varCoords    []float64
+	out          []ColorGlyphLayer
+	visited      map[uint16]bool
+	activePaints map[uint64]bool
+	steps        int
+	hasClipBox   bool
+	clipBox      [4]float64
 }
 
 // cbdtStrike 保存CBLC/CBDT单个字号档位的索引子表元信息
@@ -173,6 +199,15 @@ type svgDocRecord struct {
 	data     []byte
 }
 
+// svgNSScope 保存XML元素解析或序列化时的命名空间前缀作用域链
+type svgNSScope struct {
+	parent      *svgNSScope
+	hasDefault  bool
+	defaultNS   string
+	prefixToURI map[string]string
+	uriToPrefix map[string]string
+}
+
 // svgXMLNode 表示用于OpenType SVG字形隔离与坐标系归一化的轻量XML树节点
 type svgXMLNode struct {
 	isText   bool
@@ -180,6 +215,7 @@ type svgXMLNode struct {
 	name     xml.Name
 	attrs    []xml.Attr
 	children []*svgXMLNode
+	scope    *svgNSScope
 }
 
 // sfntColor 聚合COLR/CPAL、CBDT/CBLC、sbix与SVG彩色字形表数据
@@ -258,9 +294,9 @@ func readFixed1616(b []byte) float64 {
 	return float64(int32(binary.BigEndian.Uint32(b[0:4]))) / 65536.0
 }
 
-// parseCOLRAndCPAL 解析COLR v0/v1表与CPAL调色板0颜色表（支持纯COLR v1无v0记录字体）
+// parseCOLRAndCPAL 解析COLR v0/v1表（含变体增量表）与CPAL全部调色板颜色表
 // 入参: colr COLR表原始字节切片, cpal CPAL表原始字节切片, unitsPerEm 每EM设计单位数
-// 返回: *colrData 解析后的COLR与调色板结构，解析失败返回nil
+// 返回: *colrData 解析后的COLR与多调色板结构，解析失败返回nil
 func parseCOLRAndCPAL(colr, cpal []byte, unitsPerEm float64) *colrData {
 	if len(colr) < 14 || len(cpal) < 14 {
 		return nil
@@ -276,16 +312,30 @@ func parseCOLRAndCPAL(colr, cpal []byte, unitsPerEm float64) *colrData {
 	if numEntries <= 0 || numPalettes <= 0 || numRecords <= 0 || 12+numPalettes*2 > len(cpal) {
 		return nil
 	}
-	firstIdx := int(binary.BigEndian.Uint16(cpal[12:14]))
-	if firstIdx+numEntries > numRecords || recOff+uint64(numRecords)*4 > uint64(len(cpal)) {
+	recBytes := uint64(numRecords) * 4
+	if recBytes > uint64(len(cpal)) || recOff > uint64(len(cpal))-recBytes {
 		return nil
 	}
-	palette := make([][4]uint8, numEntries)
-	for i := 0; i < numEntries; i++ {
-		pos := int(recOff) + (firstIdx+i)*4
-		palette[i] = [4]uint8{cpal[pos+2], cpal[pos+1], cpal[pos], cpal[pos+3]}
+	records := make([][4]uint8, numRecords)
+	for i := 0; i < numRecords; i++ {
+		pos := int(recOff) + i*4
+		records[i] = [4]uint8{cpal[pos+2], cpal[pos+1], cpal[pos], cpal[pos+3]}
 	}
-	cd := &colrData{unitsPerEm: unitsPerEm, palette: palette}
+	palettes := make([][][4]uint8, numPalettes)
+	for p := 0; p < numPalettes; p++ {
+		firstIdx := int(binary.BigEndian.Uint16(cpal[12+p*2 : 14+p*2]))
+		if firstIdx+numEntries > numRecords {
+			if p == 0 {
+				return nil
+			}
+			continue
+		}
+		palettes[p] = records[firstIdx : firstIdx+numEntries : firstIdx+numEntries]
+	}
+	if len(palettes) == 0 || len(palettes[0]) == 0 {
+		return nil
+	}
+	cd := &colrData{unitsPerEm: unitsPerEm, raw: colr, palettes: palettes}
 	numBase := int(binary.BigEndian.Uint16(colr[2:4]))
 	baseOff := uint64(binary.BigEndian.Uint32(colr[4:8]))
 	layerOff := uint64(binary.BigEndian.Uint32(colr[8:12]))
@@ -328,6 +378,7 @@ func parseCOLRAndCPAL(colr, cpal []byte, unitsPerEm float64) *colrData {
 					}
 				}
 				cd.hasV1 = true
+				cd.v1BaseOff = bglOff
 				cd.v1BaseList = bgl
 				cd.v1Bases = recs
 			}
@@ -340,6 +391,7 @@ func parseCOLRAndCPAL(colr, cpal []byte, unitsPerEm float64) *colrData {
 				for i := 0; i < int(cnt); i++ {
 					offs[i] = binary.BigEndian.Uint32(ll[4+i*4:])
 				}
+				cd.v1LayerOff = llOff
 				cd.v1LayerList = ll
 				cd.v1Layers = offs
 			}
@@ -361,6 +413,16 @@ func parseCOLRAndCPAL(colr, cpal []byte, unitsPerEm float64) *colrData {
 					cd.v1ClipList = cl
 					cd.v1Clips = clips
 				}
+			}
+		}
+		if len(colr) >= 34 {
+			vimOff := uint64(binary.BigEndian.Uint32(colr[26:30]))
+			ivsOff := uint64(binary.BigEndian.Uint32(colr[30:34]))
+			if vimOff > 0 && vimOff < uint64(len(colr)) {
+				cd.v1VarIdxMap = parseDeltaSetIndexMap(colr[vimOff:])
+			}
+			if ivsOff > 0 && ivsOff < uint64(len(colr)) {
+				cd.v1VarStore = parseItemVariationStore(colr[ivsOff:])
 			}
 		}
 	}
@@ -414,13 +476,20 @@ func colrScaleAlpha(c [4]uint8, a float64) [4]uint8 {
 	return c
 }
 
-// colrUnwrapPaintTransform 逐层解包包裹纯色或渐变画刷的COLR v1变换节点并合并矩阵
-// 入参: paint 当前Paint节点字节切片, curMat 累积仿射矩阵, depth 当前递归深度
+// colrUnwrapPaintTransform 逐层解包包裹纯色或渐变画刷的COLR v1变换节点并合并矩阵（含可变增量与活动路径防环）
+// 入参: raw COLR原始字节切片, absOff 当前Paint在COLR表中的绝对偏移, curMat 累积仿射矩阵, colr COLR表结构, coords 归一化可变轴坐标, active 活动路径偏移集合, steps 节点访问步数指针, depth 当前递归深度
 // 返回: []byte 解包后的叶节点Paint切片, [6]float64 合并后的仿射矩阵, bool 解包是否有效
-func colrUnwrapPaintTransform(paint []byte, curMat [6]float64, depth int) ([]byte, [6]float64, bool) {
-	for depth < colrV1MaxDepth && len(paint) > 0 {
+func colrUnwrapPaintTransform(raw []byte, absOff uint64, curMat [6]float64, colr *colrData, coords []float64, active map[uint64]bool, steps *int, depth int) ([]byte, [6]float64, bool) {
+	for depth < colrV1MaxDepth && absOff < uint64(len(raw)) {
+		if active[absOff] || (steps != nil && *steps >= colrV1MaxVisited) {
+			return nil, curMat, false
+		}
+		if steps != nil {
+			*steps++
+		}
+		paint := raw[absOff:]
 		fmtID := paint[0]
-		subOff, localMat, isXform := decodeCOLRV1Transform(paint, fmtID)
+		subOff, localMat, isXform := decodeCOLRV1Transform(paint, fmtID, colr, coords)
 		if !isXform {
 			return paint, curMat, true
 		}
@@ -428,16 +497,19 @@ func colrUnwrapPaintTransform(paint []byte, curMat [6]float64, depth int) ([]byt
 			return nil, curMat, false
 		}
 		curMat = mulAffine(curMat, localMat)
-		paint = paint[subOff:]
+		absOff += uint64(subOff)
 		depth++
 	}
-	return paint, curMat, len(paint) > 0
+	if absOff >= uint64(len(raw)) || active[absOff] {
+		return nil, curMat, false
+	}
+	return raw[absOff:], curMat, true
 }
 
-// decodeCOLRV1Transform 解析COLR v1 Format 12..31变换节点的子Paint偏移与局部仿射矩阵
-// 入参: paint Paint节点字节切片, fmtID Paint格式编号
+// decodeCOLRV1Transform 解析COLR v1 Format 12..31变换节点的子Paint偏移与局部仿射矩阵（自动应用PaintVar*变体增量）
+// 入参: paint Paint节点字节切片, fmtID Paint格式编号, colr COLR表结构（用于查询ItemVariationStore）, coords 归一化可变轴坐标
 // 返回: uint32 子Paint相对偏移, [6]float64 局部2x3仿射矩阵, bool 是否为变换节点
-func decodeCOLRV1Transform(paint []byte, fmtID uint8) (uint32, [6]float64, bool) {
+func decodeCOLRV1Transform(paint []byte, fmtID uint8, colr *colrData, coords []float64) (uint32, [6]float64, bool) {
 	switch fmtID {
 	case 12, 13:
 		if len(paint) < 7 {
@@ -445,7 +517,11 @@ func decodeCOLRV1Transform(paint []byte, fmtID uint8) (uint32, [6]float64, bool)
 		}
 		subOff := readUint24BE(paint[1:4])
 		trOff := readUint24BE(paint[4:7])
-		if uint64(trOff)+24 > uint64(len(paint)) {
+		need := uint64(24)
+		if fmtID == 13 {
+			need = 28
+		}
+		if uint64(trOff)+need > uint64(len(paint)) {
 			return 0, [6]float64{}, false
 		}
 		t := paint[trOff:]
@@ -457,25 +533,59 @@ func decodeCOLRV1Transform(paint []byte, fmtID uint8) (uint32, [6]float64, bool)
 			readFixed1616(t[16:20]),
 			readFixed1616(t[20:24]),
 		}
+		if fmtID == 13 && len(coords) > 0 && colr != nil {
+			vb := binary.BigEndian.Uint32(t[24:28])
+			if vb != 0xFFFFFFFF {
+				for i := uint32(0); i < 6; i++ {
+					m[i] += colr.varFixedDelta(vb+i, coords)
+				}
+			}
+		}
 		return subOff, m, true
 	case 14, 15:
-		if len(paint) < 8 {
+		need := 8
+		if fmtID == 15 {
+			need = 12
+		}
+		if len(paint) < need {
 			return 0, [6]float64{}, false
 		}
 		subOff := readUint24BE(paint[1:4])
 		dx := float64(int16(binary.BigEndian.Uint16(paint[4:6])))
 		dy := float64(int16(binary.BigEndian.Uint16(paint[6:8])))
+		if fmtID == 15 && len(coords) > 0 && colr != nil {
+			vb := binary.BigEndian.Uint32(paint[8:12])
+			if vb != 0xFFFFFFFF {
+				dx += colr.varDelta(vb, coords)
+				dy += colr.varDelta(vb+1, coords)
+			}
+		}
 		return subOff, colrTranslateMat(dx, dy), true
 	case 16, 17:
-		if len(paint) < 8 {
+		need := 8
+		if fmtID == 17 {
+			need = 12
+		}
+		if len(paint) < need {
 			return 0, [6]float64{}, false
 		}
 		subOff := readUint24BE(paint[1:4])
 		sx := readF2Dot14(paint[4:6])
 		sy := readF2Dot14(paint[6:8])
+		if fmtID == 17 && len(coords) > 0 && colr != nil {
+			vb := binary.BigEndian.Uint32(paint[8:12])
+			if vb != 0xFFFFFFFF {
+				sx += colr.varF2Dot14Delta(vb, coords)
+				sy += colr.varF2Dot14Delta(vb+1, coords)
+			}
+		}
 		return subOff, [6]float64{sx, 0, 0, sy, 0, 0}, true
 	case 18, 19:
-		if len(paint) < 12 {
+		need := 12
+		if fmtID == 19 {
+			need = 16
+		}
+		if len(paint) < need {
 			return 0, [6]float64{}, false
 		}
 		subOff := readUint24BE(paint[1:4])
@@ -483,58 +593,141 @@ func decodeCOLRV1Transform(paint []byte, fmtID uint8) (uint32, [6]float64, bool)
 		sy := readF2Dot14(paint[6:8])
 		cx := float64(int16(binary.BigEndian.Uint16(paint[8:10])))
 		cy := float64(int16(binary.BigEndian.Uint16(paint[10:12])))
+		if fmtID == 19 && len(coords) > 0 && colr != nil {
+			vb := binary.BigEndian.Uint32(paint[12:16])
+			if vb != 0xFFFFFFFF {
+				sx += colr.varF2Dot14Delta(vb, coords)
+				sy += colr.varF2Dot14Delta(vb+1, coords)
+				cx += colr.varDelta(vb+2, coords)
+				cy += colr.varDelta(vb+3, coords)
+			}
+		}
 		return subOff, colrAroundCenterMat(cx, cy, [6]float64{sx, 0, 0, sy, 0, 0}), true
 	case 20, 21:
-		if len(paint) < 6 {
+		need := 6
+		if fmtID == 21 {
+			need = 10
+		}
+		if len(paint) < need {
 			return 0, [6]float64{}, false
 		}
 		subOff := readUint24BE(paint[1:4])
 		sc := readF2Dot14(paint[4:6])
+		if fmtID == 21 && len(coords) > 0 && colr != nil {
+			vb := binary.BigEndian.Uint32(paint[6:10])
+			if vb != 0xFFFFFFFF {
+				sc += colr.varF2Dot14Delta(vb, coords)
+			}
+		}
 		return subOff, [6]float64{sc, 0, 0, sc, 0, 0}, true
 	case 22, 23:
-		if len(paint) < 10 {
+		need := 10
+		if fmtID == 23 {
+			need = 14
+		}
+		if len(paint) < need {
 			return 0, [6]float64{}, false
 		}
 		subOff := readUint24BE(paint[1:4])
 		sc := readF2Dot14(paint[4:6])
 		cx := float64(int16(binary.BigEndian.Uint16(paint[6:8])))
 		cy := float64(int16(binary.BigEndian.Uint16(paint[8:10])))
+		if fmtID == 23 && len(coords) > 0 && colr != nil {
+			vb := binary.BigEndian.Uint32(paint[10:14])
+			if vb != 0xFFFFFFFF {
+				sc += colr.varF2Dot14Delta(vb, coords)
+				cx += colr.varDelta(vb+1, coords)
+				cy += colr.varDelta(vb+2, coords)
+			}
+		}
 		return subOff, colrAroundCenterMat(cx, cy, [6]float64{sc, 0, 0, sc, 0, 0}), true
 	case 24, 25:
-		if len(paint) < 6 {
+		need := 6
+		if fmtID == 25 {
+			need = 10
+		}
+		if len(paint) < need {
 			return 0, [6]float64{}, false
 		}
 		subOff := readUint24BE(paint[1:4])
-		rad := readF2Dot14(paint[4:6]) * math.Pi
+		ang := readF2Dot14(paint[4:6])
+		if fmtID == 25 && len(coords) > 0 && colr != nil {
+			vb := binary.BigEndian.Uint32(paint[6:10])
+			if vb != 0xFFFFFFFF {
+				ang += colr.varF2Dot14Delta(vb, coords)
+			}
+		}
+		rad := ang * math.Pi
 		cs, sn := math.Cos(rad), math.Sin(rad)
 		return subOff, [6]float64{cs, sn, -sn, cs, 0, 0}, true
 	case 26, 27:
-		if len(paint) < 10 {
+		need := 10
+		if fmtID == 27 {
+			need = 14
+		}
+		if len(paint) < need {
 			return 0, [6]float64{}, false
 		}
 		subOff := readUint24BE(paint[1:4])
-		rad := readF2Dot14(paint[4:6]) * math.Pi
+		ang := readF2Dot14(paint[4:6])
 		cx := float64(int16(binary.BigEndian.Uint16(paint[6:8])))
 		cy := float64(int16(binary.BigEndian.Uint16(paint[8:10])))
+		if fmtID == 27 && len(coords) > 0 && colr != nil {
+			vb := binary.BigEndian.Uint32(paint[10:14])
+			if vb != 0xFFFFFFFF {
+				ang += colr.varF2Dot14Delta(vb, coords)
+				cx += colr.varDelta(vb+1, coords)
+				cy += colr.varDelta(vb+2, coords)
+			}
+		}
+		rad := ang * math.Pi
 		cs, sn := math.Cos(rad), math.Sin(rad)
 		return subOff, colrAroundCenterMat(cx, cy, [6]float64{cs, sn, -sn, cs, 0, 0}), true
 	case 28, 29:
-		if len(paint) < 8 {
+		need := 8
+		if fmtID == 29 {
+			need = 12
+		}
+		if len(paint) < need {
 			return 0, [6]float64{}, false
 		}
 		subOff := readUint24BE(paint[1:4])
-		tx := math.Tan(readF2Dot14(paint[4:6]) * math.Pi)
-		ty := math.Tan(readF2Dot14(paint[6:8]) * math.Pi)
+		xAng := readF2Dot14(paint[4:6])
+		yAng := readF2Dot14(paint[6:8])
+		if fmtID == 29 && len(coords) > 0 && colr != nil {
+			vb := binary.BigEndian.Uint32(paint[8:12])
+			if vb != 0xFFFFFFFF {
+				xAng += colr.varF2Dot14Delta(vb, coords)
+				yAng += colr.varF2Dot14Delta(vb+1, coords)
+			}
+		}
+		tx := math.Tan(xAng * math.Pi)
+		ty := math.Tan(yAng * math.Pi)
 		return subOff, [6]float64{1, ty, -tx, 1, 0, 0}, true
 	case 30, 31:
-		if len(paint) < 12 {
+		need := 12
+		if fmtID == 31 {
+			need = 16
+		}
+		if len(paint) < need {
 			return 0, [6]float64{}, false
 		}
 		subOff := readUint24BE(paint[1:4])
-		tx := math.Tan(readF2Dot14(paint[4:6]) * math.Pi)
-		ty := math.Tan(readF2Dot14(paint[6:8]) * math.Pi)
+		xAng := readF2Dot14(paint[4:6])
+		yAng := readF2Dot14(paint[6:8])
 		cx := float64(int16(binary.BigEndian.Uint16(paint[8:10])))
 		cy := float64(int16(binary.BigEndian.Uint16(paint[10:12])))
+		if fmtID == 31 && len(coords) > 0 && colr != nil {
+			vb := binary.BigEndian.Uint32(paint[12:16])
+			if vb != 0xFFFFFFFF {
+				xAng += colr.varF2Dot14Delta(vb, coords)
+				yAng += colr.varF2Dot14Delta(vb+1, coords)
+				cx += colr.varDelta(vb+2, coords)
+				cy += colr.varDelta(vb+3, coords)
+			}
+		}
+		tx := math.Tan(xAng * math.Pi)
+		ty := math.Tan(yAng * math.Pi)
 		return subOff, colrAroundCenterMat(cx, cy, [6]float64{1, ty, -tx, 1, 0, 0}), true
 	}
 	return 0, [6]float64{}, false
@@ -547,28 +740,29 @@ func parseCBLCAndCBDT(cblc, cbdt []byte) []cbdtStrike {
 	if len(cblc) < 8 || len(cbdt) < 4 {
 		return nil
 	}
-	numSizes := int(binary.BigEndian.Uint32(cblc[4:8]))
-	if numSizes <= 0 || numSizes > 64 || uint64(8)+uint64(numSizes)*48 > uint64(len(cblc)) {
+	numSizesU := binary.BigEndian.Uint32(cblc[4:8])
+	if numSizesU == 0 || numSizesU > 64 || uint64(8)+uint64(numSizesU)*48 > uint64(len(cblc)) {
 		return nil
 	}
+	numSizes := int(numSizesU)
 	strikes := make([]cbdtStrike, 0, numSizes)
 	for i := 0; i < numSizes; i++ {
 		off := 8 + i*48
-		arrOff := int(binary.BigEndian.Uint32(cblc[off : off+4]))
-		numSub := int(binary.BigEndian.Uint32(cblc[off+8 : off+12]))
+		arrOffU := uint64(binary.BigEndian.Uint32(cblc[off : off+4]))
+		numSubU := uint64(binary.BigEndian.Uint32(cblc[off+8 : off+12]))
 		ppem := int(cblc[off+45])
 		if ppem == 0 {
 			ppem = int(cblc[off+44])
 		}
-		if numSub <= 0 || arrOff < 0 || uint64(arrOff)+uint64(numSub)*8 > uint64(len(cblc)) {
+		if numSubU == 0 || arrOffU > uint64(len(cblc)) || numSubU*8 > uint64(len(cblc))-arrOffU {
 			continue
 		}
 		strikes = append(strikes, cbdtStrike{
 			ppem:      ppem,
 			cblc:      cblc,
 			cbdt:      cbdt,
-			arrOff:    arrOff,
-			numSubTbl: numSub,
+			arrOff:    int(arrOffU),
+			numSubTbl: int(numSubU),
 		})
 	}
 	return strikes
@@ -581,14 +775,15 @@ func parseSBIXTable(sbix []byte, numGlyphs int) []sbixStrike {
 	if len(sbix) < 8 {
 		return nil
 	}
-	numStrikes := int(binary.BigEndian.Uint32(sbix[4:8]))
-	if numStrikes <= 0 || numStrikes > 64 || uint64(8)+uint64(numStrikes)*4 > uint64(len(sbix)) {
+	numStrikesU := binary.BigEndian.Uint32(sbix[4:8])
+	if numStrikesU == 0 || numStrikesU > 64 || uint64(8)+uint64(numStrikesU)*4 > uint64(len(sbix)) {
 		return nil
 	}
+	numStrikes := int(numStrikesU)
 	strikes := make([]sbixStrike, 0, numStrikes)
 	for i := 0; i < numStrikes; i++ {
-		sOff := int(binary.BigEndian.Uint32(sbix[8+i*4:]))
-		if sOff < 0 || sOff+4 > len(sbix) {
+		sOff := uint64(binary.BigEndian.Uint32(sbix[8+i*4:]))
+		if sOff > uint64(len(sbix)) || uint64(len(sbix))-sOff < 4 {
 			continue
 		}
 		raw := sbix[sOff:]
@@ -597,7 +792,7 @@ func parseSBIXTable(sbix []byte, numGlyphs int) []sbixStrike {
 		if ng <= 0 {
 			ng = (len(raw)-4)/4 - 1
 		}
-		if ng <= 0 || 4+(ng+1)*4 > len(raw) {
+		if ng <= 0 || uint64(4)+uint64(ng+1)*4 > uint64(len(raw)) {
 			continue
 		}
 		strikes = append(strikes, sbixStrike{ppem: ppem, raw: raw, numGlyphs: ng})
@@ -640,23 +835,32 @@ func parseSVGTable(svgTbl []byte) []svgDocRecord {
 	return docs
 }
 
-// decodeMaybeGzipSVG 解压可选gzip压缩的OpenType SVG文档切片
+// decodeMaybeGzipSVG 解压可选gzip压缩的OpenType SVG文档切片并在超限时明确返回错误
 // 入参: raw 原始或gzip压缩的SVG字节切片
-// 返回: []byte 解压后的SVG字节切片, bool 是否解码有效
-func decodeMaybeGzipSVG(raw []byte) ([]byte, bool) {
+// 返回: []byte 解压后的SVG字节切片, error 解压失败、空文档或超出安全上限错误
+func decodeMaybeGzipSVG(raw []byte) ([]byte, error) {
 	if len(raw) >= 2 && raw[0] == 0x1F && raw[1] == 0x8B {
 		gr, err := gzip.NewReader(bytes.NewReader(raw))
 		if err != nil {
-			return nil, false
+			return nil, err
 		}
 		defer gr.Close()
-		out, err := io.ReadAll(io.LimitReader(gr, colorMaxSVGGzipBytes))
-		if err != nil || len(out) == 0 {
-			return nil, false
+		out, err := io.ReadAll(io.LimitReader(gr, colorMaxSVGGzipBytes+1))
+		if err != nil {
+			return nil, err
 		}
-		return out, true
+		if int64(len(out)) > colorMaxSVGGzipBytes {
+			return nil, fmt.Errorf("gzip SVG exceeds size limit")
+		}
+		if len(out) == 0 {
+			return nil, fmt.Errorf("empty gzip SVG")
+		}
+		return out, nil
 	}
-	return raw, len(raw) > 0
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("empty SVG")
+	}
+	return raw, nil
 }
 
 // parsePNGDimensions 从PNG IHDR头快速提取位图宽高（像素）
@@ -664,32 +868,216 @@ func decodeMaybeGzipSVG(raw []byte) ([]byte, bool) {
 // 返回: int 位图像素宽度, int 位图像素高度, bool 是否解析成功
 func parsePNGDimensions(data []byte) (int, int, bool) {
 	if len(data) >= 24 && string(data[0:8]) == "\x89PNG\r\n\x1a\n" && string(data[12:16]) == "IHDR" {
-		w := int(binary.BigEndian.Uint32(data[16:20]))
-		h := int(binary.BigEndian.Uint32(data[20:24]))
-		if w > 0 && h > 0 {
-			return w, h, true
+		w := binary.BigEndian.Uint32(data[16:20])
+		h := binary.BigEndian.Uint32(data[20:24])
+		if w > 0 && h > 0 && w <= 0x7FFFFFFF && h <= 0x7FFFFFFF {
+			return int(w), int(h), true
 		}
 	}
 	return 0, 0, false
 }
 
-// parseSVGXMLTree 将SVG字节流解析为轻量XML节点树
+// svgScopeWithAttrs 基于父级命名空间作用域与当前元素属性构建生效作用域
+// 入参: parent 父级命名空间作用域, attrs 当前元素属性切片
+// 返回: *svgNSScope 当前元素生效的命名空间作用域
+func svgScopeWithAttrs(parent *svgNSScope, attrs []xml.Attr) *svgNSScope {
+	var sc *svgNSScope
+	for _, a := range attrs {
+		if a.Name.Space == "" && a.Name.Local == "xmlns" {
+			if sc == nil {
+				sc = &svgNSScope{parent: parent}
+			}
+			sc.hasDefault = true
+			sc.defaultNS = a.Value
+		} else if a.Name.Space == "xmlns" && a.Name.Local != "" {
+			if sc == nil {
+				sc = &svgNSScope{parent: parent}
+			}
+			if sc.prefixToURI == nil {
+				sc.prefixToURI = make(map[string]string)
+				sc.uriToPrefix = make(map[string]string)
+			}
+			sc.prefixToURI[a.Name.Local] = a.Value
+			if a.Value != "" {
+				if _, exists := sc.uriToPrefix[a.Value]; !exists {
+					sc.uriToPrefix[a.Value] = a.Name.Local
+				}
+			}
+		}
+	}
+	if sc == nil {
+		return parent
+	}
+	return sc
+}
+
+// svgScopeDefaultNS 查找命名空间作用域链中当前生效的默认命名空间URI
+// 入参: sc 命名空间作用域指针
+// 返回: string 默认命名空间URI，无默认命名空间返回空串
+func svgScopeDefaultNS(sc *svgNSScope) string {
+	for cur := sc; cur != nil; cur = cur.parent {
+		if cur.hasDefault {
+			return cur.defaultNS
+		}
+	}
+	return ""
+}
+
+// svgScopeURIForPrefix 查找命名空间作用域链中指定前缀当前绑定的URI
+// 入参: sc 命名空间作用域指针, prefix 命名空间前缀
+// 返回: string 绑定URI, bool 是否存在绑定
+func svgScopeURIForPrefix(sc *svgNSScope, prefix string) (string, bool) {
+	for cur := sc; cur != nil; cur = cur.parent {
+		if cur.prefixToURI != nil {
+			if uri, ok := cur.prefixToURI[prefix]; ok {
+				return uri, true
+			}
+		}
+	}
+	return "", false
+}
+
+// svgScopePrefixForURI 查找命名空间作用域链中指向目标URI且未被内层遮蔽的有效前缀
+// 入参: sc 命名空间作用域指针, uri 目标命名空间URI
+// 返回: string 有效前缀名, bool 是否找到有效绑定
+func svgScopePrefixForURI(sc *svgNSScope, uri string) (string, bool) {
+	for cur := sc; cur != nil; cur = cur.parent {
+		if cur.uriToPrefix != nil {
+			if p, ok := cur.uriToPrefix[uri]; ok {
+				if bound, bok := svgScopeURIForPrefix(sc, p); bok && bound == uri {
+					return p, true
+				}
+			}
+		}
+		if cur.prefixToURI != nil {
+			best := ""
+			for p, v := range cur.prefixToURI {
+				if v != uri {
+					continue
+				}
+				if bound, bok := svgScopeURIForPrefix(sc, p); bok && bound == uri {
+					if best == "" || p < best {
+						best = p
+					}
+				}
+			}
+			if best != "" {
+				return best, true
+			}
+		}
+	}
+	return "", false
+}
+
+// svgIsBarePrefixName 判断命名空间字符串是否为未声明的无URI前缀名（不含冒号、斜杠与空白）
+// 入参: s 待检测字符串
+// 返回: bool 是否为无URI前缀名
+func svgIsBarePrefixName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b == ':' || b == '/' || b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+			return false
+		}
+	}
+	return true
+}
+
+// svgResolveNSPrefix 为指定命名空间URI解析或按需补齐当前元素作用域内的前缀绑定
+// 入参: uri 命名空间URI, preferScope 节点解析时的原始命名空间作用域, curScope 当前输出作用域指针的指针, ownScope 当前节点是否已独占新作用域标记指针, extraDecls 需补写的xmlns属性列表指针
+// 返回: string 用于序列化的前缀名
+func svgResolveNSPrefix(uri string, preferScope *svgNSScope, curScope **svgNSScope, ownScope *bool, extraDecls *[]xml.Attr) string {
+	if uri == "xml" || uri == svgXMLNSURI {
+		return "xml"
+	}
+	if p, ok := svgScopePrefixForURI(*curScope, uri); ok {
+		return p
+	}
+	origP, hasOrig := svgScopePrefixForURI(preferScope, uri)
+	if !hasOrig && uri != svgNamespaceURI && uri != svgXLinkNSURI && svgIsBarePrefixName(uri) {
+		return uri
+	}
+	prefix := ""
+	if hasOrig && origP != "" && origP != "xml" && origP != "xmlns" {
+		if _, used := svgScopeURIForPrefix(*curScope, origP); !used {
+			prefix = origP
+		}
+	}
+	if prefix == "" && uri == svgXLinkNSURI {
+		if _, used := svgScopeURIForPrefix(*curScope, "xlink"); !used {
+			prefix = "xlink"
+		}
+	}
+	if prefix == "" && uri == svgNamespaceURI {
+		if _, used := svgScopeURIForPrefix(*curScope, "svg"); !used {
+			prefix = "svg"
+		}
+	}
+	if prefix == "" {
+		for idx := 1; ; idx++ {
+			cand := "ns" + strconv.Itoa(idx)
+			if _, used := svgScopeURIForPrefix(*curScope, cand); !used {
+				prefix = cand
+				break
+			}
+		}
+	}
+	if !*ownScope {
+		*curScope = &svgNSScope{parent: *curScope}
+		*ownScope = true
+	}
+	if (*curScope).prefixToURI == nil {
+		(*curScope).prefixToURI = make(map[string]string)
+		(*curScope).uriToPrefix = make(map[string]string)
+	}
+	(*curScope).prefixToURI[prefix] = uri
+	(*curScope).uriToPrefix[uri] = prefix
+	*extraDecls = append(*extraDecls, xml.Attr{Name: xml.Name{Space: "xmlns", Local: prefix}, Value: uri})
+	return prefix
+}
+
+// isSVGResourceTag 判断SVG元素本地标签名是否属于非直接渲染的资源、样式或元数据定义元素
+// 入参: local 元素本地标签名
+// 返回: bool 是否为资源、样式或元数据元素
+func isSVGResourceTag(local string) bool {
+	switch local {
+	case "defs", "style", "linearGradient", "radialGradient", "meshGradient", "meshgradient", "solidColor", "solidcolor", "clipPath", "mask", "pattern", "symbol", "filter", "marker", "hatch", "title", "desc", "metadata":
+		return true
+	}
+	return false
+}
+
+// parseSVGXMLTree 将SVG字节流解析为轻量XML节点树并检测嵌套深度上限与XML语法错误
 // 入参: raw SVG文档原始字节切片
-// 返回: *svgXMLNode 解析后的XML根节点
-func parseSVGXMLTree(raw []byte) *svgXMLNode {
+// 返回: *svgXMLNode 解析后的XML根节点, bool 是否超出安全嵌套深度上限, error XML语法错误
+func parseSVGXMLTree(raw []byte) (*svgXMLNode, bool, error) {
 	dec := xml.NewDecoder(bytes.NewReader(raw))
 	var stack []*svgXMLNode
 	var root *svgXMLNode
 	for {
 		tok, err := dec.Token()
 		if err != nil {
-			break
+			if err == io.EOF {
+				break
+			}
+			return nil, false, err
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
+			if len(stack) >= svgMaxXMLDepth {
+				return nil, true, nil
+			}
+			var parentScope *svgNSScope
+			if len(stack) > 0 {
+				parentScope = stack[len(stack)-1].scope
+			}
+			attrs := append([]xml.Attr(nil), t.Attr...)
 			node := &svgXMLNode{
 				name:  t.Name,
-				attrs: append([]xml.Attr(nil), t.Attr...),
+				attrs: attrs,
+				scope: svgScopeWithAttrs(parentScope, attrs),
 			}
 			if len(stack) == 0 {
 				root = node
@@ -709,15 +1097,18 @@ func parseSVGXMLTree(raw []byte) *svgXMLNode {
 			}
 		}
 	}
-	return root
+	if len(stack) != 0 {
+		return nil, false, io.ErrUnexpectedEOF
+	}
+	return root, false, nil
 }
 
-// svgNodeAttr 查找XML节点指定本地属性名的值
+// svgNodeAttr 查找XML节点指定无命名空间本地属性名的值
 // 入参: n XML节点指针, local 属性本地名称
 // 返回: string 属性值, bool 是否存在该属性
 func svgNodeAttr(n *svgXMLNode, local string) (string, bool) {
 	for _, a := range n.attrs {
-		if a.Name.Local == local {
+		if a.Name.Space == "" && a.Name.Local == local {
 			return a.Value, true
 		}
 	}
@@ -736,7 +1127,7 @@ func parseSVGViewBox(val string) (vx, vy, vw, vh float64, ok bool) {
 	var vals [4]float64
 	for i := 0; i < 4; i++ {
 		v, err := strconv.ParseFloat(fields[i], 64)
-		if err != nil {
+		if err != nil || !isFinite(v) {
 			return 0, 0, 0, 0, false
 		}
 		vals[i] = v
@@ -751,13 +1142,23 @@ func parseSVGViewBox(val string) (vx, vy, vw, vh float64, ok bool) {
 // 入参: n XML节点指针
 // 返回: bool 是否检测到负Y坐标
 func svgSubtreeHasNegativeY(n *svgXMLNode) bool {
-	if n == nil || n.isText {
+	return svgSubtreeHasNegativeYDepth(n, 0)
+}
+
+// svgSubtreeHasNegativeYDepth 按嵌套深度上限检测SVG节点子树中是否存在OpenType基线负Y坐标
+// 入参: n XML节点指针, depth 当前递归深度
+// 返回: bool 是否检测到负Y坐标
+func svgSubtreeHasNegativeYDepth(n *svgXMLNode, depth int) bool {
+	if n == nil || n.isText || depth >= svgMaxXMLDepth {
 		return false
 	}
-	if n.name.Local == "defs" || n.name.Local == "style" {
+	if isSVGResourceTag(n.name.Local) {
 		return false
 	}
 	for _, a := range n.attrs {
+		if a.Name.Space != "" {
+			continue
+		}
 		switch a.Name.Local {
 		case "y", "cy", "y1", "y2":
 			v, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(a.Value, "px")), 64)
@@ -771,7 +1172,7 @@ func svgSubtreeHasNegativeY(n *svgXMLNode) bool {
 		}
 	}
 	for _, ch := range n.children {
-		if svgSubtreeHasNegativeY(ch) {
+		if svgSubtreeHasNegativeYDepth(ch, depth+1) {
 			return true
 		}
 	}
@@ -782,63 +1183,210 @@ func svgSubtreeHasNegativeY(n *svgXMLNode) bool {
 // 入参: n XML节点指针, targetID 目标元素ID
 // 返回: bool 是否包含目标ID节点
 func svgSubtreeContainsID(n *svgXMLNode, targetID string) bool {
-	if n == nil || n.isText {
+	return svgSubtreeContainsIDDepth(n, targetID, 0)
+}
+
+// svgSubtreeContainsIDDepth 按嵌套深度上限判断XML子树中是否包含指定id属性节点
+// 入参: n XML节点指针, targetID 目标元素ID, depth 当前递归深度
+// 返回: bool 是否包含目标ID节点
+func svgSubtreeContainsIDDepth(n *svgXMLNode, targetID string, depth int) bool {
+	if n == nil || n.isText || depth >= svgMaxXMLDepth {
 		return false
 	}
 	if id, ok := svgNodeAttr(n, "id"); ok && id == targetID {
 		return true
 	}
 	for _, ch := range n.children {
-		if svgSubtreeContainsID(ch, targetID) {
+		if svgSubtreeContainsIDDepth(ch, targetID, depth+1) {
 			return true
 		}
 	}
 	return false
 }
 
-// svgFilterTargetSubtree 剪枝XML子树仅保留到达指定id目标节点所需的祖先链与目标完整子树
+// svgFilterTargetSubtree 剪枝XML子树仅保留到达指定id目标节点（或直接引用该id的use节点）所需的祖先链、同级资源定义与目标完整子树
 // 入参: n XML节点指针, targetID 目标元素ID
 // 返回: *svgXMLNode 剪枝后的节点子树，未命中返回nil
 func svgFilterTargetSubtree(n *svgXMLNode, targetID string) *svgXMLNode {
-	if n == nil || n.isText {
+	return svgFilterTargetSubtreeDepth(n, targetID, 0)
+}
+
+// svgFilterTargetSubtreeDepth 按嵌套深度上限剪枝XML子树仅保留目标ID相关路径
+// 入参: n XML节点指针, targetID 目标元素ID, depth 当前递归深度
+// 返回: *svgXMLNode 剪枝后的节点子树，未命中或超深返回nil
+func svgFilterTargetSubtreeDepth(n *svgXMLNode, targetID string, depth int) *svgXMLNode {
+	if n == nil || n.isText || depth >= svgMaxXMLDepth {
 		return nil
 	}
 	if id, ok := svgNodeAttr(n, "id"); ok && id == targetID {
 		return n
 	}
+	if ref := svgUseTargetID(n); ref != "" && ref == targetID {
+		return n
+	}
 	var kept []*svgXMLNode
+	hasTargetHit := false
 	for _, ch := range n.children {
 		if ch.isText {
 			continue
 		}
-		if sub := svgFilterTargetSubtree(ch, targetID); sub != nil {
+		if isSVGResourceTag(ch.name.Local) {
+			kept = append(kept, ch)
+			continue
+		}
+		if sub := svgFilterTargetSubtreeDepth(ch, targetID, depth+1); sub != nil {
 			kept = append(kept, sub)
+			hasTargetHit = true
 		}
 	}
-	if len(kept) == 0 {
+	if !hasTargetHit {
 		return nil
 	}
-	return &svgXMLNode{name: n.name, attrs: n.attrs, children: kept}
+	return &svgXMLNode{name: n.name, attrs: n.attrs, children: kept, scope: n.scope}
 }
 
-// writeSVGXMLNode 将轻量XML节点树序列化为标准无多余命名空间污染的SVG XML字节
-// 入参: buf 目标字节缓冲, n XML节点指针
-func writeSVGXMLNode(buf *bytes.Buffer, n *svgXMLNode) {
-	if n == nil {
+// svgNodeEqualsFiltered 判断XML节点剪枝结果是否保留了原节点全部非文本分支
+// 入参: orig 原XML节点指针, filtered 剪枝后的XML节点指针
+// 返回: bool 是否完全等价（无多余兄弟分支）
+func svgNodeEqualsFiltered(orig, filtered *svgXMLNode) bool {
+	return svgNodeEqualsFilteredDepth(orig, filtered, 0)
+}
+
+// svgNodeEqualsFilteredDepth 按嵌套深度上限判断XML节点剪枝结果是否与原节点等价
+// 入参: orig 原XML节点指针, filtered 剪枝后的XML节点指针, depth 当前递归深度
+// 返回: bool 是否完全等价
+func svgNodeEqualsFilteredDepth(orig, filtered *svgXMLNode, depth int) bool {
+	if orig == nil || filtered == nil {
+		return orig == filtered
+	}
+	if orig == filtered {
+		return true
+	}
+	if depth >= svgMaxXMLDepth {
+		return false
+	}
+	oi := 0
+	for _, ch := range orig.children {
+		if ch.isText {
+			continue
+		}
+		if oi >= len(filtered.children) || !svgNodeEqualsFilteredDepth(ch, filtered.children[oi], depth+1) {
+			return false
+		}
+		oi++
+	}
+	return oi == len(filtered.children)
+}
+
+// svgNeedsTargetIsolation 判断SVG文档渲染指定字形ID时是否存在无关兄弟子树或仅定义于资源容器中而需执行隔离提取
+// 入参: root SVG根节点指针, targetID 目标字形ID
+// 返回: bool 是否需要执行目标子树隔离
+func svgNeedsTargetIsolation(root *svgXMLNode, targetID string) bool {
+	if root == nil {
+		return false
+	}
+	foundInBody := false
+	for _, ch := range root.children {
+		if ch.isText || isSVGResourceTag(ch.name.Local) {
+			continue
+		}
+		kept := svgFilterTargetSubtree(ch, targetID)
+		if kept == nil || !svgNodeEqualsFiltered(ch, kept) {
+			return true
+		}
+		foundInBody = true
+	}
+	return !foundInBody
+}
+
+// svgMarkSubtreeNodes 递归记录XML子树中已保留的节点指针集合
+// 入参: n XML节点指针, seen 已保留节点指针集合
+func svgMarkSubtreeNodes(n *svgXMLNode, seen map[*svgXMLNode]bool) {
+	svgMarkSubtreeNodesDepth(n, seen, 0)
+}
+
+// svgMarkSubtreeNodesDepth 按嵌套深度上限递归记录XML子树中已保留的节点指针集合
+// 入参: n XML节点指针, seen 已保留节点指针集合, depth 当前递归深度
+func svgMarkSubtreeNodesDepth(n *svgXMLNode, seen map[*svgXMLNode]bool, depth int) {
+	if n == nil || n.isText || depth >= svgMaxXMLDepth {
+		return
+	}
+	seen[n] = true
+	for _, ch := range n.children {
+		svgMarkSubtreeNodesDepth(ch, seen, depth+1)
+	}
+}
+
+// svgCollectDetachedStyles 递归提取原XML子树中未被保留集合包含的嵌套style元素节点
+// 入参: n XML节点指针, kept 已保留节点指针集合, out 提取出的style节点切片指针
+func svgCollectDetachedStyles(n *svgXMLNode, kept map[*svgXMLNode]bool, out *[]*svgXMLNode) {
+	svgCollectDetachedStylesDepth(n, kept, out, 0)
+}
+
+// svgCollectDetachedStylesDepth 按嵌套深度上限提取未被保留集合包含的嵌套style元素节点
+// 入参: n XML节点指针, kept 已保留节点指针集合, out 提取出的style节点切片指针, depth 当前递归深度
+func svgCollectDetachedStylesDepth(n *svgXMLNode, kept map[*svgXMLNode]bool, out *[]*svgXMLNode, depth int) {
+	if n == nil || n.isText || depth >= svgMaxXMLDepth {
+		return
+	}
+	if n.name.Local == "style" {
+		if !kept[n] {
+			*out = append(*out, n)
+			kept[n] = true
+		}
+		return
+	}
+	for _, ch := range n.children {
+		svgCollectDetachedStylesDepth(ch, kept, out, depth+1)
+	}
+}
+
+// writeSVGXMLNodeWithScope 按当前命名空间作用域链与深度上限将轻量XML节点树序列化为良构SVG XML字节
+// 入参: buf 目标字节缓冲, n XML节点指针, parentScope 父级命名空间作用域, depth 当前递归深度
+func writeSVGXMLNodeWithScope(buf *bytes.Buffer, n *svgXMLNode, parentScope *svgNSScope, depth int) {
+	if n == nil || depth >= svgMaxXMLDepth {
 		return
 	}
 	if n.isText {
 		_ = xml.EscapeText(buf, []byte(n.text))
 		return
 	}
+	curScope := svgScopeWithAttrs(parentScope, n.attrs)
+	ownScope := curScope != parentScope
+	var extraDecls []xml.Attr
+	tagName := n.name.Local
+	if n.name.Space != "" && n.name.Space != svgScopeDefaultNS(curScope) {
+		p := svgResolveNSPrefix(n.name.Space, n.scope, &curScope, &ownScope, &extraDecls)
+		tagName = p + ":" + n.name.Local
+	}
+	attrNames := make([]string, len(n.attrs))
+	for i, a := range n.attrs {
+		switch {
+		case a.Name.Space == "" && a.Name.Local == "xmlns":
+			attrNames[i] = "xmlns"
+		case a.Name.Space == "xmlns":
+			attrNames[i] = "xmlns:" + a.Name.Local
+		case a.Name.Space == "":
+			attrNames[i] = a.Name.Local
+		case a.Name.Space == "xml" || a.Name.Space == svgXMLNSURI:
+			attrNames[i] = "xml:" + a.Name.Local
+		default:
+			p := svgResolveNSPrefix(a.Name.Space, n.scope, &curScope, &ownScope, &extraDecls)
+			attrNames[i] = p + ":" + a.Name.Local
+		}
+	}
 	buf.WriteByte('<')
-	buf.WriteString(n.name.Local)
-	for _, a := range n.attrs {
+	buf.WriteString(tagName)
+	for i, a := range n.attrs {
 		buf.WriteByte(' ')
-		if a.Name.Space == "http://www.w3.org/1999/xlink" {
-			buf.WriteString("xlink:")
-			buf.WriteString(a.Name.Local)
-		} else if a.Name.Space == "xmlns" {
+		buf.WriteString(attrNames[i])
+		buf.WriteString(`="`)
+		_ = xml.EscapeText(buf, []byte(a.Value))
+		buf.WriteByte('"')
+	}
+	for _, a := range extraDecls {
+		buf.WriteByte(' ')
+		if a.Name.Space == "xmlns" {
 			buf.WriteString("xmlns:")
 			buf.WriteString(a.Name.Local)
 		} else {
@@ -854,18 +1402,27 @@ func writeSVGXMLNode(buf *bytes.Buffer, n *svgXMLNode) {
 	}
 	buf.WriteByte('>')
 	for _, ch := range n.children {
-		writeSVGXMLNode(buf, ch)
+		writeSVGXMLNodeWithScope(buf, ch, curScope, depth+1)
 	}
 	buf.WriteString("</")
-	buf.WriteString(n.name.Local)
+	buf.WriteString(tagName)
 	buf.WriteByte('>')
+}
+
+// writeSVGXMLNode 将轻量XML节点树序列化为保留原命名空间前缀绑定语义的良构SVG XML字节
+// 入参: buf 目标字节缓冲, n XML节点指针
+func writeSVGXMLNode(buf *bytes.Buffer, n *svgXMLNode) {
+	writeSVGXMLNodeWithScope(buf, n, nil, 0)
 }
 
 // isolateAndNormalizeGlyphSVG 对OpenType SVG表字形执行多字形ID隔离与基线负Y坐标系映射
 // 入参: raw 原始SVG字节切片, gid 目标字形编号, multiGlyph 文档是否覆盖多个字形, upm 每EM设计单位数, asc1000 1000-EM上升高度, desc1000 1000-EM下降深度
 // 返回: []byte 隔离并归一化后的独立SVG字节切片
 func isolateAndNormalizeGlyphSVG(raw []byte, gid uint16, multiGlyph bool, upm, asc1000, desc1000 float64) []byte {
-	root := parseSVGXMLTree(raw)
+	root, tooDeep, err := parseSVGXMLTree(raw)
+	if tooDeep || err != nil {
+		return nil
+	}
 	if root == nil || root.name.Local != "svg" {
 		return raw
 	}
@@ -875,25 +1432,27 @@ func isolateAndNormalizeGlyphSVG(raw []byte, gid uint16, multiGlyph bool, upm, a
 	hasNegVB := validVB && (vx < 0 || vy < 0)
 	hasTargetID := svgSubtreeContainsID(root, targetID)
 	hasNegBody := svgSubtreeHasNegativeY(root)
-	needIsolate := multiGlyph && hasTargetID
+	needIsolate := hasTargetID && (multiGlyph || svgNeedsTargetIsolation(root, targetID))
 	needCoordFix := !hasVB || !validVB || hasNegVB || hasNegBody
 	if !needIsolate && !needCoordFix {
 		return raw
 	}
 	var defsNodes []*svgXMLNode
 	var bodyNodes []*svgXMLNode
+	var origBodyNodes []*svgXMLNode
 	targetInDefs := false
 	for _, ch := range root.children {
 		if ch.isText {
 			continue
 		}
-		if ch.name.Local == "defs" || ch.name.Local == "style" {
+		if isSVGResourceTag(ch.name.Local) {
 			defsNodes = append(defsNodes, ch)
 			if needIsolate && svgSubtreeContainsID(ch, targetID) {
 				targetInDefs = true
 			}
 			continue
 		}
+		origBodyNodes = append(origBodyNodes, ch)
 		if needIsolate {
 			if kept := svgFilterTargetSubtree(ch, targetID); kept != nil {
 				bodyNodes = append(bodyNodes, kept)
@@ -902,16 +1461,79 @@ func isolateAndNormalizeGlyphSVG(raw []byte, gid uint16, multiGlyph bool, upm, a
 			bodyNodes = append(bodyNodes, ch)
 		}
 	}
+	outSpace := root.name.Space
+	if outSpace == "" {
+		outSpace = svgNamespaceURI
+	}
 	if needIsolate && len(bodyNodes) == 0 && targetInDefs {
 		bodyNodes = append(bodyNodes, &svgXMLNode{
-			name:  xml.Name{Local: "use"},
+			name:  xml.Name{Space: outSpace, Local: "use"},
 			attrs: []xml.Attr{{Name: xml.Name{Local: "href"}, Value: "#" + targetID}},
 		})
 	}
 	if len(bodyNodes) == 0 {
 		for _, ch := range root.children {
-			if !ch.isText && ch.name.Local != "defs" && ch.name.Local != "style" {
+			if !ch.isText && !isSVGResourceTag(ch.name.Local) {
 				bodyNodes = append(bodyNodes, ch)
+			}
+		}
+	}
+	var extraDefs []*svgXMLNode
+	if needIsolate {
+		keptNodes := make(map[*svgXMLNode]bool)
+		for _, dn := range defsNodes {
+			svgMarkSubtreeNodes(dn, keptNodes)
+		}
+		for _, bn := range bodyNodes {
+			svgMarkSubtreeNodes(bn, keptNodes)
+		}
+		for _, ob := range origBodyNodes {
+			svgCollectDetachedStyles(ob, keptNodes, &defsNodes)
+		}
+		definedIDs := make(map[string]bool)
+		for _, dn := range defsNodes {
+			svgCollectAllIDs(dn, definedIDs)
+		}
+		for _, bn := range bodyNodes {
+			svgCollectAllIDs(bn, definedIDs)
+		}
+		refs := make(map[string]bool)
+		for _, dn := range defsNodes {
+			svgCollectFragmentRefs(dn, refs)
+		}
+		for _, bn := range bodyNodes {
+			svgCollectFragmentRefs(bn, refs)
+		}
+		for len(refs) > 0 {
+			missing := make(map[string]bool)
+			for refID := range refs {
+				if !definedIDs[refID] {
+					missing[refID] = true
+				}
+			}
+			if len(missing) == 0 {
+				break
+			}
+			var found []*svgXMLNode
+			for _, ob := range origBodyNodes {
+				svgFindNodesByIDs(ob, missing, &found)
+			}
+			if len(found) == 0 {
+				break
+			}
+			nextRefs := make(map[string]bool)
+			for _, fn := range found {
+				extraDefs = append(extraDefs, fn)
+				svgCollectAllIDs(fn, definedIDs)
+				svgCollectFragmentRefs(fn, nextRefs)
+			}
+			refs = nextRefs
+		}
+		hasNegBody = false
+		for _, bn := range bodyNodes {
+			if svgSubtreeHasNegativeY(bn) {
+				hasNegBody = true
+				break
 			}
 		}
 	}
@@ -947,34 +1569,62 @@ func isolateAndNormalizeGlyphSVG(raw []byte, gid uint16, multiGlyph bool, upm, a
 	} else {
 		outW, outH = vw, vh
 	}
+	outAttrs := make([]xml.Attr, 0, len(root.attrs)+5)
+	hasSVGNS := false
+	hasXLinkNS := false
+	for _, a := range root.attrs {
+		if a.Name.Space == "" && (a.Name.Local == "width" || a.Name.Local == "height" || a.Name.Local == "viewBox") {
+			continue
+		}
+		if (a.Name.Space == "" && a.Name.Local == "xmlns" && a.Value == svgNamespaceURI) || (a.Name.Space == "xmlns" && a.Value == svgNamespaceURI) {
+			hasSVGNS = true
+		}
+		if a.Name.Space == "xmlns" && a.Value == svgXLinkNSURI {
+			hasXLinkNS = true
+		}
+		outAttrs = append(outAttrs, a)
+	}
+	if !hasSVGNS {
+		outAttrs = append(outAttrs, xml.Attr{Name: xml.Name{Local: "xmlns"}, Value: svgNamespaceURI})
+	}
+	if !hasXLinkNS {
+		outAttrs = append(outAttrs, xml.Attr{Name: xml.Name{Space: "xmlns", Local: "xlink"}, Value: svgXLinkNSURI})
+	}
+	outWStr := strconv.FormatFloat(outW, 'f', -1, 64)
+	outHStr := strconv.FormatFloat(outH, 'f', -1, 64)
+	outAttrs = append(outAttrs,
+		xml.Attr{Name: xml.Name{Local: "width"}, Value: outWStr},
+		xml.Attr{Name: xml.Name{Local: "height"}, Value: outHStr},
+		xml.Attr{Name: xml.Name{Local: "viewBox"}, Value: "0 0 " + outWStr + " " + outHStr},
+	)
+	children := make([]*svgXMLNode, 0, len(defsNodes)+len(bodyNodes)+2)
+	children = append(children, defsNodes...)
+	if len(extraDefs) > 0 {
+		children = append(children, &svgXMLNode{
+			name:     xml.Name{Space: outSpace, Local: "defs"},
+			children: extraDefs,
+		})
+	}
+	if tx != 0 || ty != 0 {
+		children = append(children, &svgXMLNode{
+			name: xml.Name{Space: outSpace, Local: "g"},
+			attrs: []xml.Attr{{
+				Name:  xml.Name{Local: "transform"},
+				Value: "translate(" + strconv.FormatFloat(tx, 'f', -1, 64) + " " + strconv.FormatFloat(ty, 'f', -1, 64) + ")",
+			}},
+			children: bodyNodes,
+		})
+	} else {
+		children = append(children, bodyNodes...)
+	}
+	outRoot := &svgXMLNode{
+		name:     xml.Name{Space: outSpace, Local: "svg"},
+		attrs:    outAttrs,
+		children: children,
+		scope:    root.scope,
+	}
 	var buf bytes.Buffer
-	buf.WriteString(`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="`)
-	buf.WriteString(strconv.FormatFloat(outW, 'f', -1, 64))
-	buf.WriteString(`" height="`)
-	buf.WriteString(strconv.FormatFloat(outH, 'f', -1, 64))
-	buf.WriteString(`" viewBox="0 0 `)
-	buf.WriteString(strconv.FormatFloat(outW, 'f', -1, 64))
-	buf.WriteByte(' ')
-	buf.WriteString(strconv.FormatFloat(outH, 'f', -1, 64))
-	buf.WriteString(`">`)
-	for _, dn := range defsNodes {
-		writeSVGXMLNode(&buf, dn)
-	}
-	wrapG := tx != 0 || ty != 0
-	if wrapG {
-		buf.WriteString(`<g transform="translate(`)
-		buf.WriteString(strconv.FormatFloat(tx, 'f', -1, 64))
-		buf.WriteByte(' ')
-		buf.WriteString(strconv.FormatFloat(ty, 'f', -1, 64))
-		buf.WriteString(`)">`)
-	}
-	for _, bn := range bodyNodes {
-		writeSVGXMLNode(&buf, bn)
-	}
-	if wrapG {
-		buf.WriteString(`</g>`)
-	}
-	buf.WriteString(`</svg>`)
+	writeSVGXMLNode(&buf, outRoot)
 	return buf.Bytes()
 }
 
@@ -1007,10 +1657,59 @@ func pickBestStrikeIndex(count int, ppemAt func(int) int, target int) int {
 	return bestMaxIdx
 }
 
-// parseColorLine 解析COLR v1 ColorLine或VarColorLine并返回扩展模式及有序色标列表
-// 入参: data ColorLine原始字节切片, isVar 是否为VarColorLine变体格式
+// paletteAt 返回指定索引的CPAL调色板颜色表（越界时回退调色板0）
+// 入参: index 目标调色板索引
+// 返回: [][4]uint8 调色板RGBA8颜色列表
+func (c *colrData) paletteAt(index int) [][4]uint8 {
+	if c == nil || len(c.palettes) == 0 {
+		return nil
+	}
+	if index < 0 || index >= len(c.palettes) || len(c.palettes[index]) == 0 {
+		return c.palettes[0]
+	}
+	return c.palettes[index]
+}
+
+// varDelta 根据COLR v1的VarIndexMap与ItemVariationStore求值原始变体增量
+// 入参: varIndex 变体增量索引, coords 归一化可变轴坐标切片
+// 返回: float64 原始设计单位变体增量
+func (c *colrData) varDelta(varIndex uint32, coords []float64) float64 {
+	if c == nil || c.v1VarStore == nil || len(coords) == 0 || varIndex == 0xFFFFFFFF {
+		return 0
+	}
+	outer, inner := int(varIndex>>16), int(varIndex&0xFFFF)
+	if c.v1VarIdxMap != nil {
+		var ok bool
+		outer, inner, ok = c.v1VarIdxMap.lookup(int(varIndex))
+		if !ok {
+			return 0
+		}
+	}
+	d, ok := c.v1VarStore.delta(outer, inner, coords)
+	if !ok {
+		return 0
+	}
+	return d
+}
+
+// varF2Dot14Delta 求值COLR v1 F2DOT14字段的变体增量
+// 入参: varIndex 变体增量索引, coords 归一化可变轴坐标切片
+// 返回: float64 F2DOT14比例增量
+func (c *colrData) varF2Dot14Delta(varIndex uint32, coords []float64) float64 {
+	return c.varDelta(varIndex, coords) / 16384.0
+}
+
+// varFixedDelta 求值COLR v1 Fixed(16.16)字段的变体增量
+// 入参: varIndex 变体增量索引, coords 归一化可变轴坐标切片
+// 返回: float64 Fixed(16.16)比例增量
+func (c *colrData) varFixedDelta(varIndex uint32, coords []float64) float64 {
+	return c.varDelta(varIndex, coords) / 65536.0
+}
+
+// parseColorLine 解析COLR v1 ColorLine或VarColorLine并应用变体增量返回扩展模式及有序色标列表
+// 入参: data ColorLine原始字节切片, isVar 是否为VarColorLine变体格式, palette 选中的调色板, coords 归一化可变轴坐标
 // 返回: uint8 扩展模式, []ColorGradientStop 归一化色标列表, float64 原始最小色标偏移, float64 原始最大色标偏移, bool 是否解析成功
-func (c *colrData) parseColorLine(data []byte, isVar bool) (uint8, []ColorGradientStop, float64, float64, bool) {
+func (c *colrData) parseColorLine(data []byte, isVar bool, palette [][4]uint8, coords []float64) (uint8, []ColorGradientStop, float64, float64, bool) {
 	if len(data) < 3 {
 		return 0, nil, 0, 1, false
 	}
@@ -1031,6 +1730,13 @@ func (c *colrData) parseColorLine(data []byte, isVar bool) (uint8, []ColorGradie
 		t := readF2Dot14(data[off : off+2])
 		palIdx := binary.BigEndian.Uint16(data[off+2 : off+4])
 		alpha := readF2Dot14(data[off+4 : off+6])
+		if isVar && len(coords) > 0 {
+			vb := binary.BigEndian.Uint32(data[off+6 : off+10])
+			if vb != 0xFFFFFFFF {
+				t += c.varF2Dot14Delta(vb, coords)
+				alpha += c.varF2Dot14Delta(vb+1, coords)
+			}
+		}
 		if alpha < 0 {
 			alpha = 0
 		}
@@ -1045,10 +1751,10 @@ func (c *colrData) parseColorLine(data []byte, isVar bool) (uint8, []ColorGradie
 			maxT = t
 		}
 		st := ColorGradientStop{Offset: t, Alpha: alpha}
-		if palIdx == 0xFFFF || int(palIdx) >= len(c.palette) {
+		if palIdx == 0xFFFF || int(palIdx) >= len(palette) {
 			st.UseForeground = true
 		} else {
-			st.Color = colrScaleAlpha(c.palette[palIdx], alpha)
+			st.Color = colrScaleAlpha(palette[palIdx], alpha)
 		}
 		stops[i] = st
 	}
@@ -1066,10 +1772,10 @@ func (c *colrData) parseColorLine(data []byte, isVar bool) (uint8, []ColorGradie
 	return extend, stops, minT, maxT, true
 }
 
-// lookupV1BasePaint 在COLR v1 BaseGlyphList中二分查找指定字形的Paint字节切片
+// lookupV1BasePaint 在COLR v1 BaseGlyphList中二分查找指定字形的Paint绝对偏移
 // 入参: gid 字形编号
-// 返回: []byte 对应Paint子树字节切片, bool 是否命中
-func (c *colrData) lookupV1BasePaint(gid uint16) ([]byte, bool) {
+// 返回: uint64 对应Paint子树在COLR表中的绝对偏移, bool 是否命中
+func (c *colrData) lookupV1BasePaint(gid uint16) (uint64, bool) {
 	lo, hi := 0, len(c.v1Bases)-1
 	for lo <= hi {
 		mid := (lo + hi) >> 1
@@ -1080,18 +1786,22 @@ func (c *colrData) lookupV1BasePaint(gid uint16) ([]byte, bool) {
 			lo = mid + 1
 		} else {
 			if uint64(r.paintOff) >= uint64(len(c.v1BaseList)) {
-				return nil, false
+				return 0, false
 			}
-			return c.v1BaseList[r.paintOff:], true
+			absOff := c.v1BaseOff + uint64(r.paintOff)
+			if absOff >= uint64(len(c.raw)) {
+				return 0, false
+			}
+			return absOff, true
 		}
 	}
-	return nil, false
+	return 0, false
 }
 
-// lookupV1ClipBox 在COLR v1 ClipList中二分查找覆盖指定字形的裁剪框
-// 入参: gid 字形编号
+// lookupV1ClipBox 在COLR v1 ClipList中二分查找覆盖指定字形的裁剪框并应用ClipBoxFormat2变体增量
+// 入参: gid 字形编号, coords 归一化可变轴坐标切片
 // 返回: colrV1ClipBox 设计单位裁剪框, bool 是否存在裁剪框
-func (c *colrData) lookupV1ClipBox(gid uint16) (colrV1ClipBox, bool) {
+func (c *colrData) lookupV1ClipBox(gid uint16, coords []float64) (colrV1ClipBox, bool) {
 	if len(c.v1Clips) == 0 {
 		return colrV1ClipBox{}, false
 	}
@@ -1112,18 +1822,28 @@ func (c *colrData) lookupV1ClipBox(gid uint16) (colrV1ClipBox, bool) {
 			if b[0] != 1 && b[0] != 2 {
 				return colrV1ClipBox{}, false
 			}
-			return colrV1ClipBox{
+			cb := colrV1ClipBox{
 				xMin: float64(int16(binary.BigEndian.Uint16(b[1:3]))),
 				yMin: float64(int16(binary.BigEndian.Uint16(b[3:5]))),
 				xMax: float64(int16(binary.BigEndian.Uint16(b[5:7]))),
 				yMax: float64(int16(binary.BigEndian.Uint16(b[7:9]))),
-			}, true
+			}
+			if b[0] == 2 && len(b) >= 13 && len(coords) > 0 {
+				vb := binary.BigEndian.Uint32(b[9:13])
+				if vb != 0xFFFFFFFF {
+					cb.xMin += c.varDelta(vb, coords)
+					cb.yMin += c.varDelta(vb+1, coords)
+					cb.xMax += c.varDelta(vb+2, coords)
+					cb.yMax += c.varDelta(vb+3, coords)
+				}
+			}
+			return cb, true
 		}
 	}
 	return colrV1ClipBox{}, false
 }
 
-// buildBrushLayer 为指定轮廓字形与纯色/渐变Paint构造归一化到1-EM空间的ColorGlyphLayer
+// buildBrushLayer 为指定轮廓字形与纯色/渐变Paint（含PaintVar*变体增量）构造归一化到1-EM空间的ColorGlyphLayer
 // 入参: glyphID 轮廓字形编号, glyphMat 轮廓累积仿射矩阵, paint 画刷叶节点Paint切片, paintMat 画刷累积仿射矩阵
 // 返回: ColorGlyphLayer 构造后的彩色矢量图层, bool 是否构造成功
 func (st *colrV1EvalState) buildBrushLayer(glyphID uint16, glyphMat [6]float64, paint []byte, paintMat [6]float64) (ColorGlyphLayer, bool) {
@@ -1139,14 +1859,25 @@ func (st *colrV1EvalState) buildBrushLayer(glyphID uint16, glyphMat [6]float64, 
 		HasTransform: hasGlyphMat,
 		HasClipBox:   st.hasClipBox,
 		ClipBox:      st.clipBox,
+		LayerOp:      ColorLayerDraw,
 	}
 	switch paint[0] {
 	case 2, 3:
-		if len(paint) < 5 {
+		need := 5
+		if paint[0] == 3 {
+			need = 9
+		}
+		if len(paint) < need {
 			return ColorGlyphLayer{}, false
 		}
 		palIdx := binary.BigEndian.Uint16(paint[1:3])
 		alpha := readF2Dot14(paint[3:5])
+		if paint[0] == 3 && len(st.varCoords) > 0 {
+			vb := binary.BigEndian.Uint32(paint[5:9])
+			if vb != 0xFFFFFFFF {
+				alpha += st.colr.varF2Dot14Delta(vb, st.varCoords)
+			}
+		}
 		if alpha < 0 {
 			alpha = 0
 		}
@@ -1155,27 +1886,48 @@ func (st *colrV1EvalState) buildBrushLayer(glyphID uint16, glyphMat [6]float64, 
 		}
 		layer.PaintKind = ColorPaintSolid
 		layer.Alpha = alpha
-		if palIdx == 0xFFFF || int(palIdx) >= len(st.colr.palette) {
+		if palIdx == 0xFFFF || int(palIdx) >= len(st.palette) {
 			layer.UseForeground = true
 		} else {
-			layer.Color = colrScaleAlpha(st.colr.palette[palIdx], alpha)
+			layer.Color = colrScaleAlpha(st.palette[palIdx], alpha)
 		}
 		return layer, true
 	case 4, 5:
-		if len(paint) < 16 {
+		need := 16
+		if paint[0] == 5 {
+			need = 20
+		}
+		if len(paint) < need {
 			return ColorGlyphLayer{}, false
 		}
 		clOff := readUint24BE(paint[1:4])
 		if uint64(clOff) >= uint64(len(paint)) {
 			return ColorGlyphLayer{}, false
 		}
-		ext, stops, minT, maxT, ok := st.colr.parseColorLine(paint[clOff:], paint[0] == 5)
+		ext, stops, minT, maxT, ok := st.colr.parseColorLine(paint[clOff:], paint[0] == 5, st.palette, st.varCoords)
 		if !ok {
 			return ColorGlyphLayer{}, false
 		}
-		x0, y0 := colrTransformPt(paintMat, float64(int16(binary.BigEndian.Uint16(paint[4:6]))), float64(int16(binary.BigEndian.Uint16(paint[6:8]))))
-		x1, y1 := colrTransformPt(paintMat, float64(int16(binary.BigEndian.Uint16(paint[8:10]))), float64(int16(binary.BigEndian.Uint16(paint[10:12]))))
-		x2, y2 := colrTransformPt(paintMat, float64(int16(binary.BigEndian.Uint16(paint[12:14]))), float64(int16(binary.BigEndian.Uint16(paint[14:16]))))
+		rx0 := float64(int16(binary.BigEndian.Uint16(paint[4:6])))
+		ry0 := float64(int16(binary.BigEndian.Uint16(paint[6:8])))
+		rx1 := float64(int16(binary.BigEndian.Uint16(paint[8:10])))
+		ry1 := float64(int16(binary.BigEndian.Uint16(paint[10:12])))
+		rx2 := float64(int16(binary.BigEndian.Uint16(paint[12:14])))
+		ry2 := float64(int16(binary.BigEndian.Uint16(paint[14:16])))
+		if paint[0] == 5 && len(st.varCoords) > 0 {
+			vb := binary.BigEndian.Uint32(paint[16:20])
+			if vb != 0xFFFFFFFF {
+				rx0 += st.colr.varDelta(vb, st.varCoords)
+				ry0 += st.colr.varDelta(vb+1, st.varCoords)
+				rx1 += st.colr.varDelta(vb+2, st.varCoords)
+				ry1 += st.colr.varDelta(vb+3, st.varCoords)
+				rx2 += st.colr.varDelta(vb+4, st.varCoords)
+				ry2 += st.colr.varDelta(vb+5, st.varCoords)
+			}
+		}
+		x0, y0 := colrTransformPt(paintMat, rx0, ry0)
+		x1, y1 := colrTransformPt(paintMat, rx1, ry1)
+		x2, y2 := colrTransformPt(paintMat, rx2, ry2)
 		vx, vy := x2-x0, y2-y0
 		vLenSq := vx*vx + vy*vy
 		if vLenSq > 1e-9 {
@@ -1195,14 +1947,18 @@ func (st *colrV1EvalState) buildBrushLayer(glyphID uint16, glyphMat [6]float64, 
 		layer.X1, layer.Y1 = ex*invUPM, ey*invUPM
 		return layer, true
 	case 6, 7:
-		if len(paint) < 16 {
+		need := 16
+		if paint[0] == 7 {
+			need = 20
+		}
+		if len(paint) < need {
 			return ColorGlyphLayer{}, false
 		}
 		clOff := readUint24BE(paint[1:4])
 		if uint64(clOff) >= uint64(len(paint)) {
 			return ColorGlyphLayer{}, false
 		}
-		ext, stops, minT, maxT, ok := st.colr.parseColorLine(paint[clOff:], paint[0] == 7)
+		ext, stops, minT, maxT, ok := st.colr.parseColorLine(paint[clOff:], paint[0] == 7, st.palette, st.varCoords)
 		if !ok {
 			return ColorGlyphLayer{}, false
 		}
@@ -1212,6 +1968,17 @@ func (st *colrV1EvalState) buildBrushLayer(glyphID uint16, glyphMat [6]float64, 
 		x1 := float64(int16(binary.BigEndian.Uint16(paint[10:12])))
 		y1 := float64(int16(binary.BigEndian.Uint16(paint[12:14])))
 		r1 := float64(binary.BigEndian.Uint16(paint[14:16]))
+		if paint[0] == 7 && len(st.varCoords) > 0 {
+			vb := binary.BigEndian.Uint32(paint[16:20])
+			if vb != 0xFFFFFFFF {
+				x0 += st.colr.varDelta(vb, st.varCoords)
+				y0 += st.colr.varDelta(vb+1, st.varCoords)
+				r0 += st.colr.varDelta(vb+2, st.varCoords)
+				x1 += st.colr.varDelta(vb+3, st.varCoords)
+				y1 += st.colr.varDelta(vb+4, st.varCoords)
+				r1 += st.colr.varDelta(vb+5, st.varCoords)
+			}
+		}
 		sx0 := x0 + (x1-x0)*minT
 		sy0 := y0 + (y1-y0)*minT
 		sr0 := math.Max(0, r0+(r1-r0)*minT)
@@ -1232,20 +1999,35 @@ func (st *colrV1EvalState) buildBrushLayer(glyphID uint16, glyphMat [6]float64, 
 		layer.R0, layer.R1 = sr0*matScale*invUPM, sr1*matScale*invUPM
 		return layer, true
 	case 8, 9:
-		if len(paint) < 12 {
+		need := 12
+		if paint[0] == 9 {
+			need = 16
+		}
+		if len(paint) < need {
 			return ColorGlyphLayer{}, false
 		}
 		clOff := readUint24BE(paint[1:4])
 		if uint64(clOff) >= uint64(len(paint)) {
 			return ColorGlyphLayer{}, false
 		}
-		ext, stops, minT, maxT, ok := st.colr.parseColorLine(paint[clOff:], paint[0] == 9)
+		ext, stops, minT, maxT, ok := st.colr.parseColorLine(paint[clOff:], paint[0] == 9, st.palette, st.varCoords)
 		if !ok {
 			return ColorGlyphLayer{}, false
 		}
-		cx, cy := colrTransformPt(paintMat, float64(int16(binary.BigEndian.Uint16(paint[4:6]))), float64(int16(binary.BigEndian.Uint16(paint[6:8]))))
+		rcx := float64(int16(binary.BigEndian.Uint16(paint[4:6])))
+		rcy := float64(int16(binary.BigEndian.Uint16(paint[6:8])))
 		sa := readF2Dot14(paint[8:10]) * 180.0
 		ea := readF2Dot14(paint[10:12]) * 180.0
+		if paint[0] == 9 && len(st.varCoords) > 0 {
+			vb := binary.BigEndian.Uint32(paint[12:16])
+			if vb != 0xFFFFFFFF {
+				rcx += st.colr.varDelta(vb, st.varCoords)
+				rcy += st.colr.varDelta(vb+1, st.varCoords)
+				sa += st.colr.varF2Dot14Delta(vb+2, st.varCoords) * 180.0
+				ea += st.colr.varF2Dot14Delta(vb+3, st.varCoords) * 180.0
+			}
+		}
+		cx, cy := colrTransformPt(paintMat, rcx, rcy)
 		span := ea - sa
 		layer.PaintKind = ColorPaintSweepGradient
 		layer.Extend = ext
@@ -1258,16 +2040,23 @@ func (st *colrV1EvalState) buildBrushLayer(glyphID uint16, glyphMat [6]float64, 
 	return ColorGlyphLayer{}, false
 }
 
-// evalPaint 递归展开COLR v1 Paint节点树为有序ColorGlyphLayer列表
-// 入参: paint 当前Paint节点字节切片, curMat 当前累积仿射矩阵, depth 当前递归深度
-func (st *colrV1EvalState) evalPaint(paint []byte, curMat [6]float64, depth int) {
-	if len(paint) == 0 || depth > colrV1MaxDepth || len(st.out) >= colrV1MaxLayers {
+// evalPaint 递归展开COLR v1 Paint节点树为带嵌套离屏复合组指令的有序ColorGlyphLayer列表
+// 入参: absOff 当前Paint节点在COLR表中的绝对偏移, curMat 当前累积仿射矩阵, depth 当前递归深度
+func (st *colrV1EvalState) evalPaint(absOff uint64, curMat [6]float64, depth int) {
+	if absOff >= uint64(len(st.colr.raw)) || depth > colrV1MaxDepth || len(st.out) >= colrV1MaxLayers || st.steps >= colrV1MaxVisited {
 		return
 	}
+	if st.activePaints[absOff] {
+		return
+	}
+	st.steps++
+	st.activePaints[absOff] = true
+	defer delete(st.activePaints, absOff)
+	paint := st.colr.raw[absOff:]
 	fmtID := paint[0]
-	if subOff, localMat, isXform := decodeCOLRV1Transform(paint, fmtID); isXform {
+	if subOff, localMat, isXform := decodeCOLRV1Transform(paint, fmtID, st.colr, st.varCoords); isXform {
 		if subOff > 0 && uint64(subOff) < uint64(len(paint)) {
-			st.evalPaint(paint[subOff:], mulAffine(curMat, localMat), depth+1)
+			st.evalPaint(absOff+uint64(subOff), mulAffine(curMat, localMat), depth+1)
 		}
 		return
 	}
@@ -1278,7 +2067,7 @@ func (st *colrV1EvalState) evalPaint(paint []byte, curMat [6]float64, depth int)
 		}
 		num := int(paint[1])
 		first := binary.BigEndian.Uint32(paint[2:6])
-		for i := 0; i < num && len(st.out) < colrV1MaxLayers; i++ {
+		for i := 0; i < num && len(st.out) < colrV1MaxLayers && st.steps < colrV1MaxVisited; i++ {
 			idx := uint64(first) + uint64(i)
 			if idx >= uint64(len(st.colr.v1Layers)) {
 				break
@@ -1287,7 +2076,7 @@ func (st *colrV1EvalState) evalPaint(paint []byte, curMat [6]float64, depth int)
 			if lOff >= uint64(len(st.colr.v1LayerList)) {
 				continue
 			}
-			st.evalPaint(st.colr.v1LayerList[lOff:], curMat, depth+1)
+			st.evalPaint(st.colr.v1LayerOff+lOff, curMat, depth+1)
 		}
 	case 10:
 		if len(paint) < 6 {
@@ -1298,8 +2087,8 @@ func (st *colrV1EvalState) evalPaint(paint []byte, curMat [6]float64, depth int)
 		if subOff == 0 || uint64(subOff) >= uint64(len(paint)) {
 			return
 		}
-		subPaint := paint[subOff:]
-		leaf, paintMat, ok := colrUnwrapPaintTransform(subPaint, curMat, depth+1)
+		subAbs := absOff + uint64(subOff)
+		leaf, paintMat, ok := colrUnwrapPaintTransform(st.colr.raw, subAbs, curMat, st.colr, st.varCoords, st.activePaints, &st.steps, depth+1)
 		if ok && len(leaf) > 0 && leaf[0] >= 2 && leaf[0] <= 9 {
 			if layer, bok := st.buildBrushLayer(gid, curMat, leaf, paintMat); bok {
 				st.out = append(st.out, layer)
@@ -1307,11 +2096,11 @@ func (st *colrV1EvalState) evalPaint(paint []byte, curMat [6]float64, depth int)
 			return
 		}
 		startIdx := len(st.out)
-		st.evalPaint(subPaint, curMat, depth+1)
+		st.evalPaint(subAbs, curMat, depth+1)
 		invUPM := 1.0 / st.colr.unitsPerEm
 		normClipMat, _ := colrNormalizeMatrix(curMat, invUPM)
 		for i := startIdx; i < len(st.out); i++ {
-			if !st.out[i].HasClipGID {
+			if st.out[i].LayerOp == ColorLayerDraw && !st.out[i].HasClipGID {
 				st.out[i].HasClipGID = true
 				st.out[i].ClipGID = gid
 				st.out[i].ClipTransform = normClipMat
@@ -1325,9 +2114,9 @@ func (st *colrV1EvalState) evalPaint(paint []byte, curMat [6]float64, depth int)
 		if st.visited[refGID] {
 			return
 		}
-		if refPaint, ok := st.colr.lookupV1BasePaint(refGID); ok {
+		if refOff, ok := st.colr.lookupV1BasePaint(refGID); ok {
 			st.visited[refGID] = true
-			st.evalPaint(refPaint, curMat, depth+1)
+			st.evalPaint(refOff, curMat, depth+1)
 			delete(st.visited, refGID)
 		}
 	case 32:
@@ -1342,48 +2131,66 @@ func (st *colrV1EvalState) evalPaint(paint []byte, curMat [6]float64, depth int)
 		}
 		if mode == 1 {
 			if srcOff > 0 && uint64(srcOff) < uint64(len(paint)) {
-				st.evalPaint(paint[srcOff:], curMat, depth+1)
+				st.evalPaint(absOff+uint64(srcOff), curMat, depth+1)
 			}
 			return
 		}
 		if mode == 2 {
 			if dstOff > 0 && uint64(dstOff) < uint64(len(paint)) {
-				st.evalPaint(paint[dstOff:], curMat, depth+1)
+				st.evalPaint(absOff+uint64(dstOff), curMat, depth+1)
 			}
 			return
 		}
-		if mode == 4 {
-			if srcOff > 0 && uint64(srcOff) < uint64(len(paint)) {
-				st.evalPaint(paint[srcOff:], curMat, depth+1)
-			}
+		if mode == 3 {
 			if dstOff > 0 && uint64(dstOff) < uint64(len(paint)) {
-				st.evalPaint(paint[dstOff:], curMat, depth+1)
+				st.evalPaint(absOff+uint64(dstOff), curMat, depth+1)
+			}
+			if srcOff > 0 && uint64(srcOff) < uint64(len(paint)) {
+				st.evalPaint(absOff+uint64(srcOff), curMat, depth+1)
 			}
 			return
 		}
+		outerStart := len(st.out)
+		st.out = append(st.out, ColorGlyphLayer{
+			LayerOp:       ColorLayerPushGroup,
+			CompositeMode: 3,
+			Alpha:         1,
+			HasClipBox:    st.hasClipBox,
+			ClipBox:       st.clipBox,
+		})
 		dstStart := len(st.out)
 		if dstOff > 0 && uint64(dstOff) < uint64(len(paint)) {
-			st.evalPaint(paint[dstOff:], curMat, depth+1)
+			st.evalPaint(absOff+uint64(dstOff), curMat, depth+1)
 		}
+		dstEnd := len(st.out)
+		st.out = append(st.out, ColorGlyphLayer{
+			LayerOp:       ColorLayerPushGroup,
+			CompositeMode: mode,
+			HasComposite:  true,
+			Alpha:         1,
+			HasClipBox:    st.hasClipBox,
+			ClipBox:       st.clipBox,
+		})
 		srcStart := len(st.out)
 		if srcOff > 0 && uint64(srcOff) < uint64(len(paint)) {
-			st.evalPaint(paint[srcOff:], curMat, depth+1)
+			st.evalPaint(absOff+uint64(srcOff), curMat, depth+1)
 		}
-		if mode != 3 {
-			for i := srcStart; i < len(st.out); i++ {
-				st.out[i].HasComposite = true
-				st.out[i].CompositeMode = mode
-				if (mode == 5 || mode == 9) && dstStart < srcStart && !st.out[i].HasClipGID {
-					st.out[i].HasClipGID = true
-					st.out[i].ClipGID = st.out[dstStart].GID
-					if st.out[dstStart].HasTransform {
-						st.out[i].ClipTransform = st.out[dstStart].Transform
-					} else {
-						st.out[i].ClipTransform = [6]float64{1, 0, 0, 1, 0, 0}
-					}
-				}
-			}
+		srcEnd := len(st.out)
+		if dstEnd == dstStart && srcEnd == srcStart {
+			st.out = st.out[:outerStart]
+			return
 		}
+		st.out = append(st.out, ColorGlyphLayer{
+			LayerOp:       ColorLayerPopGroup,
+			CompositeMode: mode,
+			HasComposite:  true,
+			Alpha:         1,
+		})
+		st.out = append(st.out, ColorGlyphLayer{
+			LayerOp:       ColorLayerPopGroup,
+			CompositeMode: 3,
+			Alpha:         1,
+		})
 	}
 }
 
@@ -1396,25 +2203,38 @@ func (c *sfntColor) hasGlyphPayload() bool {
 	return len(c.cbdtStrikes) > 0 || len(c.sbixStrikes) > 0 || len(c.svgDocs) > 0
 }
 
-// layers 查询COLR v1优先或v0回退的矢量彩色图层列表
-// 入参: gid 字形编号
+// paletteCount 返回CPAL表包含的可用调色板总数
+// 返回: int 调色板数量
+func (c *sfntColor) paletteCount() int {
+	if c == nil || c.colr == nil {
+		return 0
+	}
+	return len(c.colr.palettes)
+}
+
+// layersWithOptions 按指定调色板索引与归一化可变轴坐标查询COLR v1优先或v0回退矢量彩色图层列表
+// 入参: gid 字形编号, paletteIndex CPAL调色板索引（越界自动回退0）, coords 归一化可变轴坐标切片
 // 返回: []ColorGlyphLayer 彩色矢量图层列表, bool 是否命中
-func (c *sfntColor) layers(gid uint16) ([]ColorGlyphLayer, bool) {
+func (c *sfntColor) layersWithOptions(gid uint16, paletteIndex int, coords []float64) ([]ColorGlyphLayer, bool) {
 	if c == nil || c.colr == nil {
 		return nil, false
 	}
+	pal := c.colr.paletteAt(paletteIndex)
 	if c.colr.hasV1 {
-		if paint, ok := c.colr.lookupV1BasePaint(gid); ok {
+		if paintOff, ok := c.colr.lookupV1BasePaint(gid); ok {
 			st := &colrV1EvalState{
-				colr:    c.colr,
-				visited: map[uint16]bool{gid: true},
+				colr:         c.colr,
+				palette:      pal,
+				varCoords:    coords,
+				visited:      map[uint16]bool{gid: true},
+				activePaints: make(map[uint64]bool, 16),
 			}
-			if cb, cok := c.colr.lookupV1ClipBox(gid); cok {
+			if cb, cok := c.colr.lookupV1ClipBox(gid, coords); cok {
 				invUPM := 1.0 / c.colr.unitsPerEm
 				st.hasClipBox = true
 				st.clipBox = [4]float64{cb.xMin * invUPM, cb.yMin * invUPM, cb.xMax * invUPM, cb.yMax * invUPM}
 			}
-			st.evalPaint(paint, [6]float64{1, 0, 0, 1, 0, 0}, 0)
+			st.evalPaint(paintOff, [6]float64{1, 0, 0, 1, 0, 0}, 0)
 			if len(st.out) > 0 {
 				return st.out, true
 			}
@@ -1439,11 +2259,11 @@ func (c *sfntColor) layers(gid uint16) ([]ColorGlyphLayer, bool) {
 			for i := 0; i < cnt; i++ {
 				lr := c.colr.layers[first+i]
 				if lr.paletteIndex == 0xFFFF {
-					out[i] = ColorGlyphLayer{GID: lr.gid, UseForeground: true, Alpha: 1}
-				} else if int(lr.paletteIndex) < len(c.colr.palette) {
-					out[i] = ColorGlyphLayer{GID: lr.gid, Color: c.colr.palette[lr.paletteIndex], Alpha: 1}
+					out[i] = ColorGlyphLayer{GID: lr.gid, UseForeground: true, Alpha: 1, LayerOp: ColorLayerDraw}
+				} else if int(lr.paletteIndex) < len(pal) {
+					out[i] = ColorGlyphLayer{GID: lr.gid, Color: pal[lr.paletteIndex], Alpha: 1, LayerOp: ColorLayerDraw}
 				} else {
-					out[i] = ColorGlyphLayer{GID: lr.gid, UseForeground: true, Alpha: 1}
+					out[i] = ColorGlyphLayer{GID: lr.gid, UseForeground: true, Alpha: 1, LayerOp: ColorLayerDraw}
 				}
 			}
 			return out, true
@@ -1520,11 +2340,14 @@ func (c *sfntColor) lookupSVG(gid uint16) ([]byte, bool) {
 		} else if gid > rec.endGID {
 			lo = mid + 1
 		} else {
-			raw, ok := decodeMaybeGzipSVG(rec.data)
-			if !ok {
+			raw, err := decodeMaybeGzipSVG(rec.data)
+			if err != nil {
 				return nil, false
 			}
 			norm := isolateAndNormalizeGlyphSVG(raw, gid, rec.startGID != rec.endGID, c.unitsPerEm, c.ascent1000, c.descent1000)
+			if len(norm) == 0 {
+				return nil, false
+			}
 			return norm, true
 		}
 	}
@@ -1582,9 +2405,9 @@ func (s *cbdtStrike) lookup(gid uint16) ([]byte, ColorGlyphMetrics, bool) {
 			}
 		case 4:
 			if len(sub) >= 12 {
-				numG := int(binary.BigEndian.Uint32(sub[8:12]))
-				if 12+(numG+1)*4 <= len(sub) {
-					lo, hi := 0, numG-1
+				numGU := uint64(binary.BigEndian.Uint32(sub[8:12]))
+				if numGU > 0 && uint64(12)+(numGU+1)*4 <= uint64(len(sub)) {
+					lo, hi := 0, int(numGU)-1
 					for lo <= hi {
 						mid := (lo + hi) >> 1
 						g := binary.BigEndian.Uint16(sub[12+mid*4:])
@@ -1605,9 +2428,9 @@ func (s *cbdtStrike) lookup(gid uint16) ([]byte, ColorGlyphMetrics, bool) {
 			if len(sub) >= 24 {
 				imgSize := uint64(binary.BigEndian.Uint32(sub[8:12]))
 				cblcMetrics = sub[12:20]
-				numG := int(binary.BigEndian.Uint32(sub[20:24]))
-				if 24+numG*2 <= len(sub) {
-					lo, hi := 0, numG-1
+				numGU := uint64(binary.BigEndian.Uint32(sub[20:24]))
+				if numGU > 0 && uint64(24)+numGU*2 <= uint64(len(sub)) {
+					lo, hi := 0, int(numGU)-1
 					for lo <= hi {
 						mid := (lo + hi) >> 1
 						g := binary.BigEndian.Uint16(sub[24+mid*2:])

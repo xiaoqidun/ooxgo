@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	stdimg "image"
+	"math"
 )
 
 // WebP无损VP8L变换类型、预测模式及有损VP8帧内预测模式常量
@@ -270,6 +271,7 @@ type webpContainer struct {
 	width   int
 	height  int
 	hasVP8X bool
+	hasANMF bool
 	vp8     []byte
 	vp8l    []byte
 	alph    []byte
@@ -314,11 +316,12 @@ type vp8lTransform struct {
 
 // vp8BoolDecoder 实现RFC 6386标准VP8布尔算术解码器
 type vp8BoolDecoder struct {
-	data   []byte
-	pos    int
-	rng    uint32
-	val    uint32
-	bitCnt int
+	data     []byte
+	pos      int
+	rng      uint32
+	val      uint32
+	bitCnt   int
+	eofBytes int
 }
 
 // vp8Quant 保存单个VP8分段的6类系数反量化步长
@@ -338,6 +341,31 @@ func isWebPData(data []byte) bool {
 	return len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "WEBP"
 }
 
+// parseWebPBitstreamDims 从VP8L或VP8关键帧头解析实际编码帧宽高
+// 入参: vp8l VP8L块载荷切片, vp8 VP8块载荷切片
+// 返回: int 帧像素宽度, int 帧像素高度, bool 是否存在编码帧块, error 帧头损坏错误
+func parseWebPBitstreamDims(vp8l, vp8 []byte) (int, int, bool, error) {
+	if len(vp8l) > 0 {
+		if len(vp8l) < 5 || vp8l[0] != 0x2F {
+			return 0, 0, true, fmt.Errorf("invalid vp8l signature")
+		}
+		bits := binary.LittleEndian.Uint32(vp8l[1:5])
+		return int(bits&0x3FFF) + 1, int((bits>>14)&0x3FFF) + 1, true, nil
+	}
+	if len(vp8) > 0 {
+		if len(vp8) < 10 || vp8[0]&1 != 0 || vp8[3] != 0x9D || vp8[4] != 0x01 || vp8[5] != 0x2A {
+			return 0, 0, true, fmt.Errorf("invalid vp8 keyframe header")
+		}
+		w := int(binary.LittleEndian.Uint16(vp8[6:8]) & 0x3FFF)
+		h := int(binary.LittleEndian.Uint16(vp8[8:10]) & 0x3FFF)
+		if w <= 0 || h <= 0 {
+			return 0, 0, true, fmt.Errorf("invalid vp8 dimensions")
+		}
+		return w, h, true, nil
+	}
+	return 0, 0, false, nil
+}
+
 // parseWebPContainer 扫描RIFF WEBP容器块提取VP8X、ALPH、VP8与VP8L载荷
 // 入参: data WebP原始字节切片
 // 返回: *webpContainer 解析后的容器结构, error 容器头或尺寸错误
@@ -347,13 +375,14 @@ func parseWebPContainer(data []byte) (*webpContainer, error) {
 	}
 	c := &webpContainer{}
 	pos := 12
-	for pos+8 <= len(data) {
+	for len(data)-pos >= 8 {
 		tag := string(data[pos : pos+4])
-		size := int(binary.LittleEndian.Uint32(data[pos+4 : pos+8]))
+		rawSize := binary.LittleEndian.Uint32(data[pos+4 : pos+8])
 		pos += 8
-		if size < 0 || pos+size > len(data) {
-			break
+		if uint64(rawSize) > uint64(len(data)-pos) {
+			return nil, fmt.Errorf("truncated webp chunk %q", tag)
 		}
+		size := int(rawSize)
 		payload := data[pos : pos+size]
 		pos += size
 		if size&1 != 0 && pos < len(data) {
@@ -361,11 +390,12 @@ func parseWebPContainer(data []byte) (*webpContainer, error) {
 		}
 		switch tag {
 		case "VP8X":
-			if len(payload) >= 10 {
-				c.hasVP8X = true
-				c.width = 1 + (int(payload[4]) | (int(payload[5]) << 8) | (int(payload[6]) << 16))
-				c.height = 1 + (int(payload[7]) | (int(payload[8]) << 8) | (int(payload[9]) << 16))
+			if len(payload) < 10 {
+				return nil, fmt.Errorf("truncated webp vp8x chunk")
 			}
+			c.hasVP8X = true
+			c.width = 1 + (int(payload[4]) | (int(payload[5]) << 8) | (int(payload[6]) << 16))
+			c.height = 1 + (int(payload[7]) | (int(payload[8]) << 8) | (int(payload[9]) << 16))
 		case "ALPH":
 			if c.alph == nil {
 				c.alph = payload
@@ -379,15 +409,20 @@ func parseWebPContainer(data []byte) (*webpContainer, error) {
 				c.vp8l = payload
 			}
 		case "ANMF":
-			if c.vp8 == nil && c.vp8l == nil && len(payload) > 16 {
+			if len(payload) < 16 {
+				return nil, fmt.Errorf("truncated webp anmf chunk")
+			}
+			if c.vp8 == nil && c.vp8l == nil {
+				c.hasANMF = true
 				sub := payload[16:]
-				for sp := 0; sp+8 <= len(sub); {
+				for sp := 0; len(sub)-sp >= 8; {
 					stag := string(sub[sp : sp+4])
-					ssz := int(binary.LittleEndian.Uint32(sub[sp+4 : sp+8]))
+					rawSubSize := binary.LittleEndian.Uint32(sub[sp+4 : sp+8])
 					sp += 8
-					if ssz < 0 || sp+ssz > len(sub) {
-						break
+					if uint64(rawSubSize) > uint64(len(sub)-sp) {
+						return nil, fmt.Errorf("truncated webp anmf subchunk %q", stag)
 					}
+					ssz := int(rawSubSize)
 					spay := sub[sp : sp+ssz]
 					sp += ssz
 					if ssz&1 != 0 && sp < len(sub) {
@@ -411,15 +446,24 @@ func parseWebPContainer(data []byte) (*webpContainer, error) {
 			}
 		}
 	}
-	if !c.hasVP8X {
-		if len(c.vp8l) >= 5 && c.vp8l[0] == 0x2F {
-			bits := binary.LittleEndian.Uint32(c.vp8l[1:5])
-			c.width = int(bits&0x3FFF) + 1
-			c.height = int((bits>>14)&0x3FFF) + 1
-		} else if len(c.vp8) >= 10 && c.vp8[0]&1 == 0 && c.vp8[3] == 0x9D && c.vp8[4] == 0x01 && c.vp8[5] == 0x2A {
-			c.width = int(binary.LittleEndian.Uint16(c.vp8[6:8]) & 0x3FFF)
-			c.height = int(binary.LittleEndian.Uint16(c.vp8[8:10]) & 0x3FFF)
+	fw, fh, hasFrame, err := parseWebPBitstreamDims(c.vp8l, c.vp8)
+	if err != nil {
+		return nil, err
+	}
+	if !hasFrame {
+		return nil, fmt.Errorf("missing webp image frame")
+	}
+	if c.hasVP8X {
+		if c.hasANMF {
+			if fw > c.width || fh > c.height {
+				return nil, fmt.Errorf("webp frame dimensions exceed canvas")
+			}
+		} else if fw != c.width || fh != c.height {
+			return nil, fmt.Errorf("webp vp8x dimensions mismatch bitstream")
 		}
+	} else {
+		c.width = fw
+		c.height = fh
 	}
 	if c.width <= 0 || c.height <= 0 {
 		return nil, fmt.Errorf("invalid webp dimensions")
@@ -444,6 +488,9 @@ func probeWebP(data []byte) (Info, error) {
 func decodeWebP(data []byte) (*stdimg.RGBA, Info, error) {
 	c, err := parseWebPContainer(data)
 	if err != nil {
+		return nil, Info{}, err
+	}
+	if err := checkDecodeDimensions(c.width, c.height); err != nil {
 		return nil, Info{}, err
 	}
 	var rgba *stdimg.RGBA
@@ -482,6 +529,9 @@ func decodeVP8L(data []byte) (*stdimg.RGBA, error) {
 	if version != 0 {
 		return nil, fmt.Errorf("unsupported vp8l version %d", version)
 	}
+	if err := checkDecodeAmplification(width, height, len(data)-5, maxVP8LAmplifyPixelsPerByte); err != nil {
+		return nil, err
+	}
 	br := &vp8lBitReader{data: data[5:]}
 	pix, err := decodeVP8LStream(br, width, height, true)
 	if err != nil {
@@ -508,17 +558,35 @@ func decodeVP8L(data []byte) (*stdimg.RGBA, error) {
 // 入参: br VP8L位读取器, width 图像像素宽度, height 图像像素高度, topLevel 是否为顶层图像流
 // 返回: []uint32 解码后的ARGB像素数组, error 位流或变换解码错误
 func decodeVP8LStream(br *vp8lBitReader, width, height int, topLevel bool) ([]uint32, error) {
+	if err := checkDecodeDimensions(width, height); err != nil {
+		return nil, err
+	}
 	curW := width
 	var transforms []vp8lTransform
 	if topLevel {
-		for br.readBits(1) == 1 {
+		var seenTransform [4]bool
+		for {
+			hasTransform := br.readBits(1)
 			if br.eof {
 				return nil, fmt.Errorf("truncated vp8l transform header")
 			}
+			if hasTransform == 0 {
+				break
+			}
 			kind := int(br.readBits(2))
+			if br.eof {
+				return nil, fmt.Errorf("truncated vp8l transform header")
+			}
+			if kind < 0 || kind >= len(seenTransform) || seenTransform[kind] {
+				return nil, fmt.Errorf("duplicate or invalid vp8l transform %d", kind)
+			}
+			seenTransform[kind] = true
 			switch kind {
 			case vp8lTransformPredictor, vp8lTransformColor:
 				sizeBits := int(br.readBits(3)) + 2
+				if br.eof {
+					return nil, fmt.Errorf("truncated vp8l transform header")
+				}
 				tw := vp8lSubsampleSize(curW, sizeBits)
 				th := vp8lSubsampleSize(height, sizeBits)
 				tpix, err := decodeVP8LStream(br, tw, th, false)
@@ -540,6 +608,9 @@ func decodeVP8LStream(br *vp8lBitReader, width, height int, topLevel bool) ([]ui
 				})
 			case vp8lTransformPalette:
 				palSize := int(br.readBits(8)) + 1
+				if br.eof {
+					return nil, fmt.Errorf("truncated vp8l palette header")
+				}
 				palPix, err := decodeVP8LStream(br, palSize, 1, false)
 				if err != nil {
 					return nil, err
@@ -563,14 +634,19 @@ func decodeVP8LStream(br *vp8lBitReader, width, height int, topLevel bool) ([]ui
 					pix:      palPix,
 				})
 				curW = vp8lSubsampleSize(curW, widthBits)
-			default:
-				return nil, fmt.Errorf("unsupported vp8l transform %d", kind)
 			}
 		}
 	}
 	colorCacheBits := 0
-	if br.readBits(1) == 1 {
+	hasCache := br.readBits(1)
+	if br.eof {
+		return nil, fmt.Errorf("truncated vp8l color cache header")
+	}
+	if hasCache == 1 {
 		colorCacheBits = int(br.readBits(4))
+		if br.eof {
+			return nil, fmt.Errorf("truncated vp8l color cache header")
+		}
 		if colorCacheBits < 1 || colorCacheBits > 11 {
 			return nil, fmt.Errorf("invalid vp8l color cache bits %d", colorCacheBits)
 		}
@@ -578,23 +654,35 @@ func decodeVP8LStream(br *vp8lBitReader, width, height int, topLevel bool) ([]ui
 	var huffMeta []uint32
 	huffBits := 0
 	numGroups := 1
-	if topLevel && br.readBits(1) == 1 {
-		huffBits = int(br.readBits(3)) + 2
-		mw := vp8lSubsampleSize(curW, huffBits)
-		mh := vp8lSubsampleSize(height, huffBits)
-		var err error
-		huffMeta, err = decodeVP8LStream(br, mw, mh, false)
-		if err != nil {
-			return nil, err
+	if topLevel {
+		hasMeta := br.readBits(1)
+		if br.eof {
+			return nil, fmt.Errorf("truncated vp8l meta huffman header")
 		}
-		maxGroup := 0
-		for _, v := range huffMeta {
-			g := int((v >> 8) & 0xFFFF)
-			if g > maxGroup {
-				maxGroup = g
+		if hasMeta == 1 {
+			huffBits = int(br.readBits(3)) + 2
+			if br.eof {
+				return nil, fmt.Errorf("truncated vp8l meta huffman header")
 			}
+			mw := vp8lSubsampleSize(curW, huffBits)
+			mh := vp8lSubsampleSize(height, huffBits)
+			var err error
+			huffMeta, err = decodeVP8LStream(br, mw, mh, false)
+			if err != nil {
+				return nil, err
+			}
+			maxGroup := 0
+			for _, v := range huffMeta {
+				g := int((v >> 8) & 0xFFFF)
+				if g > maxGroup {
+					maxGroup = g
+				}
+			}
+			numGroups = maxGroup + 1
 		}
-		numGroups = maxGroup + 1
+	}
+	if uint64(numGroups)*20 > br.remBits() {
+		return nil, fmt.Errorf("truncated vp8l huffman groups")
 	}
 	cacheSize := 0
 	if colorCacheBits > 0 {
@@ -617,7 +705,16 @@ func decodeVP8LStream(br *vp8lBitReader, width, height int, topLevel bool) ([]ui
 			groups[g].trees[t] = tree
 		}
 	}
-	totalPixels := curW * height
+	totalPixels64, ok := mulUint64(uint64(curW), uint64(height))
+	if !ok || totalPixels64 > maxDecodePixels || totalPixels64 > maxDecodeAllocBytes/4 || totalPixels64 > uint64(math.MaxInt) {
+		return nil, fmt.Errorf("vp8l pixel buffer exceeds limit")
+	}
+	if topLevel {
+		if err := checkDecodeAmplification(curW, height, len(br.data), maxVP8LPackedPixelsPerByte); err != nil {
+			return nil, err
+		}
+	}
+	totalPixels := int(totalPixels64)
 	pix := make([]uint32, totalPixels)
 	var colorCache []uint32
 	if cacheSize > 0 {
@@ -663,16 +760,22 @@ func decodeVP8LStream(br *vp8lBitReader, width, height int, topLevel bool) ([]ui
 			pos++
 		} else if sym < vp8lNumLiteralCodes+vp8lNumLengthCodes {
 			length := vp8lReadPrefixCode(br, int(sym)-vp8lNumLiteralCodes)
+			if br.eof {
+				return nil, fmt.Errorf("truncated vp8l lz77 length")
+			}
 			distSym, err := grp.trees[4].decode(br)
 			if err != nil {
 				return nil, err
 			}
 			distCode := vp8lReadPrefixCode(br, int(distSym))
+			if br.eof {
+				return nil, fmt.Errorf("truncated vp8l lz77 distance")
+			}
 			dist := vp8lPlaneDistance(curW, distCode)
 			if dist > pos || length <= 0 {
 				return nil, fmt.Errorf("invalid vp8l lz77 back-reference")
 			}
-			if pos+length > totalPixels {
+			if length > totalPixels-pos {
 				length = totalPixels - pos
 			}
 			for i := 0; i < length; i++ {
@@ -734,10 +837,17 @@ func vp8lPlaneDistance(width, distCode int) int {
 // 入参: br VP8L位读取器, alphabetSize 符号表大小
 // 返回: vp8lHuffTree 构建后的Huffman解码树, error 码表读取或构树错误
 func readVP8LHuffTree(br *vp8lBitReader, alphabetSize int) (vp8lHuffTree, error) {
-	if br.readBits(1) == 1 {
+	isSimple := br.readBits(1)
+	if br.eof {
+		return vp8lHuffTree{}, fmt.Errorf("truncated vp8l huffman tree")
+	}
+	if isSimple == 1 {
 		numSyms := int(br.readBits(1)) + 1
 		isFirst8 := br.readBits(1)
 		sym0 := int32(br.readBits(1 + 7*uint(isFirst8)))
+		if br.eof {
+			return vp8lHuffTree{}, fmt.Errorf("truncated vp8l simple huffman tree")
+		}
 		if int(sym0) >= alphabetSize {
 			return vp8lHuffTree{}, fmt.Errorf("vp8l simple huffman symbol out of range")
 		}
@@ -745,6 +855,9 @@ func readVP8LHuffTree(br *vp8lBitReader, alphabetSize int) (vp8lHuffTree, error)
 			return vp8lHuffTree{single: true, symbol: sym0}, nil
 		}
 		sym1 := int32(br.readBits(8))
+		if br.eof {
+			return vp8lHuffTree{}, fmt.Errorf("truncated vp8l simple huffman tree")
+		}
 		if int(sym1) >= alphabetSize {
 			return vp8lHuffTree{}, fmt.Errorf("vp8l simple huffman symbol out of range")
 		}
@@ -756,6 +869,9 @@ func readVP8LHuffTree(br *vp8lBitReader, alphabetSize int) (vp8lHuffTree, error)
 		return vp8lHuffTree{nodes: nodes}, nil
 	}
 	numCodeLengths := int(br.readBits(4)) + 4
+	if br.eof {
+		return vp8lHuffTree{}, fmt.Errorf("truncated vp8l code length header")
+	}
 	if numCodeLengths > len(vp8lCodeLengthOrder) {
 		return vp8lHuffTree{}, fmt.Errorf("invalid vp8l code length count")
 	}
@@ -763,14 +879,24 @@ func readVP8LHuffTree(br *vp8lBitReader, alphabetSize int) (vp8lHuffTree, error)
 	for i := 0; i < numCodeLengths; i++ {
 		clLengths[vp8lCodeLengthOrder[i]] = int(br.readBits(3))
 	}
+	if br.eof {
+		return vp8lHuffTree{}, fmt.Errorf("truncated vp8l code length table")
+	}
 	clTree, err := buildVP8LHuffTree(clLengths)
 	if err != nil {
 		return vp8lHuffTree{}, err
 	}
 	maxSymbol := alphabetSize
-	if br.readBits(1) == 1 {
+	hasMaxSym := br.readBits(1)
+	if br.eof {
+		return vp8lHuffTree{}, fmt.Errorf("truncated vp8l max symbol")
+	}
+	if hasMaxSym == 1 {
 		lenNBits := 2 + 2*uint(br.readBits(3))
 		maxSymbol = 2 + int(br.readBits(lenNBits))
+		if br.eof {
+			return vp8lHuffTree{}, fmt.Errorf("truncated vp8l max symbol")
+		}
 		if maxSymbol > alphabetSize {
 			return vp8lHuffTree{}, fmt.Errorf("invalid vp8l max symbol")
 		}
@@ -806,6 +932,9 @@ func readVP8LHuffTree(br *vp8lBitReader, alphabetSize int) (vp8lHuffTree, error)
 			default:
 				return vp8lHuffTree{}, fmt.Errorf("invalid vp8l code length symbol %d", cl)
 			}
+			if br.eof {
+				return vp8lHuffTree{}, fmt.Errorf("truncated vp8l code length repeat")
+			}
 			if sym+repeat > alphabetSize {
 				return vp8lHuffTree{}, fmt.Errorf("vp8l code length repeat overflow")
 			}
@@ -820,7 +949,7 @@ func readVP8LHuffTree(br *vp8lBitReader, alphabetSize int) (vp8lHuffTree, error)
 
 // buildVP8LHuffTree 由Canonical码长数组构建VP8L Huffman解码二叉树
 // 入参: codeLengths 各符号对应的Huffman码长数组
-// 返回: vp8lHuffTree 构建后的Huffman解码树, error 码长非法错误
+// 返回: vp8lHuffTree 构建后的Huffman解码树, error 码长非法或过订阅错误
 func buildVP8LHuffTree(codeLengths []int) (vp8lHuffTree, error) {
 	var blCount [16]int
 	nonZero := 0
@@ -836,10 +965,18 @@ func buildVP8LHuffTree(codeLengths []int) (vp8lHuffTree, error) {
 		}
 	}
 	if nonZero == 0 {
-		return vp8lHuffTree{single: true, symbol: 0}, nil
+		return vp8lHuffTree{}, fmt.Errorf("empty vp8l huffman code lengths")
 	}
 	if nonZero == 1 {
 		return vp8lHuffTree{single: true, symbol: singleSym}, nil
+	}
+	left := 1
+	for b := 1; b <= 15; b++ {
+		left <<= 1
+		left -= blCount[b]
+		if left < 0 {
+			return vp8lHuffTree{}, fmt.Errorf("oversubscribed vp8l huffman tree")
+		}
 	}
 	var nextCode [16]int
 	code := 0
@@ -1101,6 +1238,9 @@ func decodeWebPAlpha(alph []byte, width, height int) ([]uint8, error) {
 	if len(alph) < 1 {
 		return nil, fmt.Errorf("empty webp alpha chunk")
 	}
+	if err := checkDecodeDimensions(width, height); err != nil {
+		return nil, err
+	}
 	comp := alph[0] & 0x03
 	filter := (alph[0] >> 2) & 0x03
 	total := width * height
@@ -1113,6 +1253,9 @@ func decodeWebPAlpha(alph []byte, width, height int) ([]uint8, error) {
 		plane = make([]uint8, total)
 		copy(plane, alph[1:1+total])
 	case 1:
+		if err := checkDecodeAmplification(width, height, len(alph)-1, maxVP8LAmplifyPixelsPerByte); err != nil {
+			return nil, err
+		}
 		br := &vp8lBitReader{data: alph[1:]}
 		pix, err := decodeVP8LStream(br, width, height, true)
 		if err != nil {
@@ -1127,13 +1270,20 @@ func decodeWebPAlpha(alph []byte, width, height int) ([]uint8, error) {
 	}
 	switch filter {
 	case 1:
-		for y := 0; y < height; y++ {
+		for x := 1; x < width; x++ {
+			plane[x] += plane[x-1]
+		}
+		for y := 1; y < height; y++ {
 			row := plane[y*width:]
+			row[0] += plane[(y-1)*width]
 			for x := 1; x < width; x++ {
 				row[x] += row[x-1]
 			}
 		}
 	case 2:
+		for x := 1; x < width; x++ {
+			plane[x] += plane[x-1]
+		}
 		for y := 1; y < height; y++ {
 			row := plane[y*width:]
 			prev := plane[(y-1)*width:]
@@ -1235,12 +1385,25 @@ func vp8IWHT4x4(in *[16]int32, out *[16]int32) {
 	}
 }
 
+// vp8ClampByte64 将int64像素分量值饱和钳制到0..255
+// 入参: v 原始有符号像素分量值
+// 返回: uint8 钳制后的8位无符号像素分量
+func vp8ClampByte64(v int64) uint8 {
+	if v < 0 {
+		return 0
+	}
+	if v > 255 {
+		return 255
+	}
+	return uint8(v)
+}
+
 // vp8IDCT4x4 执行RFC 6386精确整数4x4逆DCT并将残差叠加至目标平面
 // 入参: in 4x4反量化系数输入数组指针, dst 目标像素平面起始切片, stride 像素平面行步长
 func vp8IDCT4x4(in *[16]int32, dst []uint8, stride int) {
-	var tmp [16]int32
+	var tmp [16]int64
 	for i := 0; i < 4; i++ {
-		ip0, ip1, ip2, ip3 := in[i], in[4+i], in[8+i], in[12+i]
+		ip0, ip1, ip2, ip3 := int64(in[i]), int64(in[4+i]), int64(in[8+i]), int64(in[12+i])
 		a1 := ip0 + ip2
 		b1 := ip0 - ip2
 		t1 := (ip1 * vp8SinPi8Sqrt2) >> 16
@@ -1266,10 +1429,10 @@ func vp8IDCT4x4(in *[16]int32, dst []uint8, stride int) {
 		t2 = (ip3 * vp8SinPi8Sqrt2) >> 16
 		d1 := t1 + t2
 		row := dst[i*stride:]
-		row[0] = vp8ClampByte(int32(row[0]) + ((a1 + d1 + 4) >> 3))
-		row[1] = vp8ClampByte(int32(row[1]) + ((b1 + c1 + 4) >> 3))
-		row[2] = vp8ClampByte(int32(row[2]) + ((b1 - c1 + 4) >> 3))
-		row[3] = vp8ClampByte(int32(row[3]) + ((a1 - d1 + 4) >> 3))
+		row[0] = vp8ClampByte64(int64(row[0]) + ((a1 + d1 + 4) >> 3))
+		row[1] = vp8ClampByte64(int64(row[1]) + ((b1 + c1 + 4) >> 3))
+		row[2] = vp8ClampByte64(int64(row[2]) + ((b1 - c1 + 4) >> 3))
+		row[3] = vp8ClampByte64(int64(row[3]) + ((a1 - d1 + 4) >> 3))
 	}
 }
 
@@ -1666,11 +1829,11 @@ func decodeVP8Keyframe(data, alph []byte) (*stdimg.RGBA, error) {
 	}
 	width := int(binary.LittleEndian.Uint16(data[6:8]) & 0x3FFF)
 	height := int(binary.LittleEndian.Uint16(data[8:10]) & 0x3FFF)
-	if width <= 0 || height <= 0 {
-		return nil, fmt.Errorf("invalid vp8 dimensions")
+	if err := checkDecodeDimensions(width, height); err != nil {
+		return nil, err
 	}
 	firstPartSize := int(tag >> 5)
-	if 10+firstPartSize > len(data) {
+	if firstPartSize <= 0 || firstPartSize > len(data)-10 {
 		return nil, fmt.Errorf("truncated vp8 first partition")
 	}
 	bd := newVP8BoolDecoder(data[10 : 10+firstPartSize])
@@ -1724,14 +1887,14 @@ func decodeVP8Keyframe(data, alph []byte) (*stdimg.RGBA, error) {
 	numPartitions := 1 << bd.readLit(2)
 	partBase := 10 + firstPartSize
 	partHeaderLen := (numPartitions - 1) * 3
-	if partBase+partHeaderLen > len(data) {
+	if partHeaderLen > len(data)-partBase {
 		return nil, fmt.Errorf("truncated vp8 token partitions")
 	}
 	tokenDecs := make([]*vp8BoolDecoder, numPartitions)
 	pOff := partBase + partHeaderLen
 	for i := 0; i < numPartitions-1; i++ {
 		sz := int(data[partBase+i*3]) | (int(data[partBase+i*3+1]) << 8) | (int(data[partBase+i*3+2]) << 16)
-		if pOff+sz > len(data) {
+		if sz > len(data)-pOff {
 			return nil, fmt.Errorf("truncated vp8 token partition %d", i)
 		}
 		tokenDecs[i] = newVP8BoolDecoder(data[pOff : pOff+sz])
@@ -1800,13 +1963,29 @@ func decodeVP8Keyframe(data, alph []byte) (*stdimg.RGBA, error) {
 	if mbNoSkip {
 		probSkipFalse = uint8(bd.readLit(8))
 	}
+	if bd.eof() {
+		return nil, fmt.Errorf("truncated vp8 header")
+	}
 	mbCols := (width + 15) >> 4
 	mbRows := (height + 15) >> 4
+	mbCount64, ok := mulUint64(uint64(mbCols), uint64(mbRows))
+	if !ok {
+		return nil, fmt.Errorf("vp8 macroblock grid overflow")
+	}
+	remFirstPart := len(bd.data) - bd.pos
+	if mbCount64 > (uint64(remFirstPart)+8)*4 {
+		return nil, fmt.Errorf("truncated vp8 first partition")
+	}
+	yBytes64, ok1 := mulUint64(mbCount64, 256)
+	uvBytes64, ok2 := mulUint64(mbCount64, 64)
+	if !ok1 || !ok2 || yBytes64 > maxDecodeAllocBytes || uvBytes64 > maxDecodeAllocBytes/2 || yBytes64+uvBytes64*2 > maxDecodeAllocBytes || yBytes64 > uint64(math.MaxInt) {
+		return nil, fmt.Errorf("vp8 plane buffer exceeds limit")
+	}
 	yStride := mbCols * 16
 	uvStride := mbCols * 8
-	yPlane := make([]uint8, yStride*mbRows*16)
-	uPlane := make([]uint8, uvStride*mbRows*8)
-	vPlane := make([]uint8, uvStride*mbRows*8)
+	yPlane := make([]uint8, int(yBytes64))
+	uPlane := make([]uint8, int(uvBytes64))
+	vPlane := make([]uint8, int(uvBytes64))
 	aboveBMode := make([]int, mbCols*4)
 	aboveY2NZ := make([]int, mbCols)
 	aboveYNZ := make([]int, mbCols*4)
@@ -1902,8 +2081,8 @@ func decodeVP8Keyframe(data, alph []byte) (*stdimg.RGBA, error) {
 					if yMode == vp8BPred {
 						vp8PredictSub4x4(yPlane, yStride, yStride, bx, by, mbY*16, bModes[sy*4+sx])
 					}
-					var coeffs [16]int32
 					if !skipCoeff {
+						var coeffs [16]int32
 						planeType := 0
 						startIdx := 1
 						if yMode == vp8BPred {
@@ -1921,10 +2100,6 @@ func decodeVP8Keyframe(data, alph []byte) (*stdimg.RGBA, error) {
 					} else {
 						aboveYNZ[mbX*4+sx] = 0
 						leftYNZ[sy] = 0
-						if yMode != vp8BPred && y2DCs[sy*4+sx] != 0 {
-							coeffs[0] = y2DCs[sy*4+sx]
-							vp8IDCT4x4(&coeffs, yPlane[by*yStride+bx:], yStride)
-						}
 					}
 				}
 			}
@@ -1966,6 +2141,9 @@ func decodeVP8Keyframe(data, alph []byte) (*stdimg.RGBA, error) {
 					}
 				}
 			}
+			if bd.eof() || td.eof() {
+				return nil, fmt.Errorf("truncated vp8 bitstream")
+			}
 		}
 	}
 	var alphaPlane []uint8
@@ -1973,7 +2151,7 @@ func decodeVP8Keyframe(data, alph []byte) (*stdimg.RGBA, error) {
 		var aerr error
 		alphaPlane, aerr = decodeWebPAlpha(alph, width, height)
 		if aerr != nil {
-			alphaPlane = nil
+			return nil, aerr
 		}
 	}
 	dst := stdimg.NewRGBA(stdimg.Rect(0, 0, width, height))
@@ -2017,20 +2195,30 @@ func (br *vp8lBitReader) readBits(n uint) uint32 {
 		br.pos++
 		br.bitCnt += 8
 	}
-	v := uint32(br.bitBuf & ((uint64(1) << n) - 1))
-	if br.bitCnt >= n {
-		br.bitBuf >>= n
-		br.bitCnt -= n
-	} else {
+	if br.bitCnt < n {
+		br.eof = true
 		br.bitBuf = 0
 		br.bitCnt = 0
+		return 0
 	}
+	v := uint32(br.bitBuf & ((uint64(1) << n) - 1))
+	br.bitBuf >>= n
+	br.bitCnt -= n
 	return v
+}
+
+// remBits 返回VP8L位流中剩余可读的总比特数
+// 返回: uint64 剩余可读比特总数
+func (br *vp8lBitReader) remBits() uint64 {
+	if br.eof {
+		return 0
+	}
+	return uint64(len(br.data)-br.pos)*8 + uint64(br.bitCnt)
 }
 
 // decode 从VP8L位流沿Huffman二叉树解码单个符号
 // 入参: br VP8L位读取器
-// 返回: int32 解码后的符号值, error 空树或损坏位流错误
+// 返回: int32 解码后的符号值, error 空树、截断或损坏位流错误
 func (t *vp8lHuffTree) decode(br *vp8lBitReader) (int32, error) {
 	if t.single {
 		return t.symbol, nil
@@ -2044,7 +2232,11 @@ func (t *vp8lHuffTree) decode(br *vp8lBitReader) (int32, error) {
 		if n.symbol >= 0 {
 			return n.symbol, nil
 		}
-		if br.readBits(1) == 0 {
+		bit := br.readBits(1)
+		if br.eof {
+			return 0, fmt.Errorf("truncated vp8l huffman stream")
+		}
+		if bit == 0 {
 			cur = n.left
 		} else {
 			cur = n.right
@@ -2079,10 +2271,18 @@ func (d *vp8BoolDecoder) readBool(prob uint8) uint32 {
 			if d.pos < len(d.data) {
 				d.val |= uint32(d.data[d.pos])
 				d.pos++
+			} else {
+				d.eofBytes++
 			}
 		}
 	}
 	return bit
+}
+
+// eof 判断VP8布尔算术解码器是否已越过输入末尾持续空读
+// 返回: bool 超尾空读超过容限时返回true
+func (d *vp8BoolDecoder) eof() bool {
+	return d.eofBytes > 2
 }
 
 // readLit 读取n位等概率无符号整数字面量

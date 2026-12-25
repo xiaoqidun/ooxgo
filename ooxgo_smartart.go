@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"path"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -48,12 +49,18 @@ const (
 	smartArtLayoutPicture
 )
 
-// SmartArt默认文本内边距与排版常量
+// SmartArt默认文本内边距、排版与递归预算上限常量
 const (
 	smartArtDefaultInsetLR  = 5.4
 	smartArtDefaultInsetTB  = 3.6
 	smartArtDefaultFontPt   = 11.0
 	smartArtLineHeightRatio = 1.22
+	smartArtMaxDepth        = 128
+	smartArtMaxAutoNum      = 1<<30 - 1
+	smartArtMaxRomanAutoNum = 3999
+	dgmMaxTotalBoxNodes     = 16384
+	dgmMaxAxisSteps         = 64
+	dgmMaxAxisResults       = dgmMaxTotalBoxNodes
 	smartArtCTData          = "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml"
 	smartArtCTLayout        = "application/vnd.openxmlformats-officedocument.drawingml.diagramLayout+xml"
 	smartArtCTQuickStyle    = "application/vnd.openxmlformats-officedocument.drawingml.diagramStyle+xml"
@@ -258,7 +265,11 @@ type smartArtTextPara struct {
 	align         string
 	hasAlign      bool
 	rtl           bool
+	lvl           int
 	bullet        string
+	buAutoNum     string
+	buStartAt     int
+	hasBuNone     bool
 	runs          []smartArtTextRun
 	defFontSize   float64
 	defFontFamily string
@@ -297,22 +308,31 @@ type smartArtDrawNode struct {
 	children  []*smartArtDrawNode
 }
 
-// smartArtDataNode 表示diagrams/dataN.xml数据模型中的逻辑节点树项
+// smartArtDataNode 表示diagrams/dataN.xml数据模型中的逻辑节点树项（保留原始<dgm:t>富文本与图形属性）
 type smartArtDataNode struct {
 	id       string
 	kind     string
 	text     string
 	lines    []string
+	txBody   *smartArtTextBody
 	blipRID  string
+	hasSP    bool
+	spPr     dmlShapeProps
+	parent   *smartArtDataNode
+	ordInSib int
+	transSrc *smartArtDataNode
+	transDst *smartArtDataNode
 	children []*smartArtDataNode
 }
 
-// smartArtCardSpec 描述降级布局同级卡片同步字号计算所需的文本与目标矩形
+// smartArtCardSpec 描述降级布局同级卡片同步字号计算所需的文本、节点富文本与目标矩形
 type smartArtCardSpec struct {
-	title   string
-	details []string
-	rect    gfxgo.Rect
-	center  bool
+	title           string
+	details         []string
+	node            *smartArtDataNode
+	includeChildren bool
+	rect            gfxgo.Rect
+	center          bool
 }
 
 // smartArtConnEdge 表示diagrams/dataN.xml中的父子连接边与兄弟排序序号
@@ -355,6 +375,13 @@ type smartArtQuickStyle struct {
 	labels map[string]*smartArtQuickStyleLabel
 }
 
+// smartArtTextMatch 表示单段落跨Run文本替换中的单次字节区间命中及其替换值
+type smartArtTextMatch struct {
+	start int
+	end   int
+	val   string
+}
+
 // smartArtStyleContext 汇聚配色方案、QuickStyle、文档主题与节点modelId追溯状态供所有降级布局共享
 type smartArtStyleContext struct {
 	colors       *smartArtColorTheme
@@ -363,6 +390,152 @@ type smartArtStyleContext struct {
 	clrMap       map[string]string
 	palette      []gfxgo.Color
 	elemModelIDs map[int]string
+}
+
+// dgmLayoutDef 表示完整解析后的<dgm:layoutDef>通用DiagramML布局定义树
+type dgmLayoutDef struct {
+	uniqueID string
+	title    string
+	root     *dgmLayoutNode
+}
+
+// dgmLayoutNode 表示<dgm:layoutNode>嵌套布局节点及其算法、形状、约束、规则与子控制指令
+type dgmLayoutNode struct {
+	name           string
+	styleLbl       string
+	chOrder        string
+	algType        string
+	algParams      map[string]string
+	shapeType      string
+	shapeHide      bool
+	shapeBlipPhldr bool
+	shapeRot       float64
+	shapeAdjs      map[string]float64
+	vars           map[string]string
+	presOf         *dgmPresOf
+	constrs        []dgmConstr
+	rules          []dgmRule
+	items          []dgmLayoutItem
+}
+
+// dgmLayoutItem 表示layoutNode、forEach或choose分支内部的有序子指令项
+type dgmLayoutItem struct {
+	kind    string
+	node    *dgmLayoutNode
+	forEach *dgmForEach
+	choose  *dgmChoose
+}
+
+// dgmForEach 表示<dgm:forEach>数据轴遍历、过滤与切片指令
+type dgmForEach struct {
+	name          string
+	axis          string
+	ptType        string
+	st            string
+	cnt           string
+	step          string
+	hideLastTrans string
+	items         []dgmLayoutItem
+}
+
+// dgmChoose 表示<dgm:choose>多分支条件选择指令
+type dgmChoose struct {
+	name   string
+	ifs    []*dgmIfBranch
+	elseBr *dgmIfBranch
+}
+
+// dgmIfBranch 表示<dgm:if>条件判断分支或<dgm:else>默认分支
+type dgmIfBranch struct {
+	name          string
+	funcName      string
+	arg           string
+	op            string
+	val           string
+	axis          string
+	ptType        string
+	st            string
+	cnt           string
+	step          string
+	hideLastTrans string
+	items         []dgmLayoutItem
+}
+
+// dgmPresOf 表示<dgm:presOf>数据呈现节点绑定指令
+type dgmPresOf struct {
+	axis   string
+	ptType string
+	st     string
+	cnt    string
+	step   string
+}
+
+// dgmConstr 表示<dgm:constrLst>中的单条线性约束方程项
+type dgmConstr struct {
+	cType      string
+	cFor       string
+	forName    string
+	ptType     string
+	refType    string
+	refFor     string
+	refForName string
+	refPtType  string
+	op         string
+	hasVal     bool
+	val        float64
+	hasFact    bool
+	fact       float64
+}
+
+// dgmRule 表示<dgm:ruleLst>中的单条内容溢出属性降级规则
+type dgmRule struct {
+	rType   string
+	rFor    string
+	forName string
+	ptType  string
+	hasVal  bool
+	val     float64
+	hasFact bool
+	fact    float64
+	hasMax  bool
+	maxVal  float64
+}
+
+// dgmBoxNode 表示DiagramML布局树展开实例化后的单个可求解几何节点
+type dgmBoxNode struct {
+	def        *dgmLayoutNode
+	dataNode   *smartArtDataNode
+	presNodes  []*smartArtDataNode
+	scopeVars  map[string]string
+	rect       gfxgo.Rect
+	textRect   gfxgo.Rect
+	vars       map[string]float64
+	ruleLocked map[string]bool
+	sibIdx     int
+	sibCount   int
+	depth      int
+	isTrans    bool
+	fromBox    *dgmBoxNode
+	toBox      *dgmBoxNode
+	pyraTopW   float64
+	pyraBotW   float64
+	isPyra     bool
+	children   []*dgmBoxNode
+	parent     *dgmBoxNode
+}
+
+// dgmEngineState 维护通用DiagramML布局引擎求解与渲染期间的上下文状态
+type dgmEngineState struct {
+	ctx         *smartArtStyleContext
+	theme       *themeData
+	fonts       *fontCatalog
+	resolveBlip func(string) ([]byte, string, bool)
+	docRoot     *smartArtDataNode
+	bounds      gfxgo.Rect
+	layoutKind  smartArtLayoutKind
+	allBoxes    []*dgmBoxNode
+	connPairs   [][2]*dgmBoxNode
+	boxCount    int
 }
 
 // renderSmartArtToSceneElements 优先按预计算drawingN.xml高保真还原SmartArt，缺失时自动降级为拓扑矢量排版
@@ -934,11 +1107,11 @@ func extractSmartArtText(parts *SmartArtParts) string {
 	return strings.Join(lines, "\n")
 }
 
-// smartArtReplaceXMLTextNodes 在保留XML全部标签与格式属性前提下精准替换DrawingML段落内<a:t>文本节点(支持跨Run拆分占位符)
-// 入参: rawXML 原始XML字节, keys 按长度降序排列的待替换键切片, replacements 替换映射表
+// smartArtReplaceXMLParagraphs 在保留XML全部标签与格式属性前提下按独立DrawingML段落执行跨Run匹配回写
+// 入参: rawXML 原始XML字节, matchFn 对单个段落完整文本执行匹配并返回有序不重叠替换项与命中次数的回调
 // 返回: []byte 替换后的XML字节, int 实际替换次数
-func smartArtReplaceXMLTextNodes(rawXML []byte, keys []string, replacements map[string]string) ([]byte, int) {
-	if len(rawXML) == 0 || len(keys) == 0 {
+func smartArtReplaceXMLParagraphs(rawXML []byte, matchFn func(full string) ([]smartArtTextMatch, int)) ([]byte, int) {
+	if len(rawXML) == 0 || matchFn == nil {
 		return rawXML, 0
 	}
 	type textSpan struct {
@@ -982,26 +1155,6 @@ func smartArtReplaceXMLTextNodes(rawXML []byte, keys []string, replacements map[
 	if len(groups) == 0 {
 		return rawXML, 0
 	}
-	sortedKeys := make([]string, 0, len(keys))
-	for _, k := range keys {
-		if k != "" {
-			sortedKeys = append(sortedKeys, k)
-		}
-	}
-	if len(sortedKeys) == 0 {
-		return rawXML, 0
-	}
-	sort.SliceStable(sortedKeys, func(i, j int) bool {
-		if len(sortedKeys[i]) != len(sortedKeys[j]) {
-			return len(sortedKeys[i]) > len(sortedKeys[j])
-		}
-		return sortedKeys[i] < sortedKeys[j]
-	})
-	type textMatch struct {
-		start int
-		end   int
-		val   string
-	}
 	type editPatch struct {
 		start int
 		end   int
@@ -1022,42 +1175,60 @@ func smartArtReplaceXMLTextNodes(rawXML []byte, keys []string, replacements map[
 			spanEnds[i] = joined.Len()
 		}
 		full := joined.String()
-		if full == "" {
-			continue
-		}
-		var matches []textMatch
-		for pos := 0; pos < len(full); {
-			matched := false
-			for _, k := range sortedKeys {
-				if strings.HasPrefix(full[pos:], k) {
-					matches = append(matches, textMatch{start: pos, end: pos + len(k), val: replacements[k]})
-					pos += len(k)
-					totalCount++
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				_, sz := utf8.DecodeRuneInString(full[pos:])
-				if sz < 1 {
-					sz = 1
-				}
-				pos += sz
-			}
-		}
+		matches, cnt := matchFn(full)
+		totalCount += cnt
 		if len(matches) == 0 {
 			continue
 		}
+		if full == "" {
+			var sb strings.Builder
+			for _, m := range matches {
+				sb.WriteString(m.val)
+			}
+			newText := sb.String()
+			if newText != grp.spans[0].text {
+				patches = append(patches, editPatch{start: grp.spans[0].innerStart, end: grp.spans[0].innerEnd, val: newText})
+			}
+			continue
+		}
 		mi := 0
+		lastIdx := len(grp.spans) - 1
 		for i, sp := range grp.spans {
 			s0, s1 := spanStarts[i], spanEnds[i]
-			for mi < len(matches) && matches[mi].end <= s0 {
+			for mi < len(matches) && (matches[mi].end < s0 || (matches[mi].end == s0 && matches[mi].start < matches[mi].end)) {
 				mi++
 			}
 			var sb strings.Builder
 			cur := s0
-			for j := mi; j < len(matches) && matches[j].start < s1; j++ {
+			for j := mi; j < len(matches); j++ {
 				m := matches[j]
+				if m.start == m.end {
+					if m.start > s1 {
+						break
+					}
+					if m.start < s0 {
+						continue
+					}
+					if m.start == s1 {
+						if i == lastIdx && m.start == len(full) {
+							if m.start > cur {
+								sb.WriteString(full[cur:m.start])
+								cur = m.start
+							}
+							sb.WriteString(m.val)
+						}
+						continue
+					}
+					if m.start > cur {
+						sb.WriteString(full[cur:m.start])
+						cur = m.start
+					}
+					sb.WriteString(m.val)
+					continue
+				}
+				if m.start >= s1 {
+					break
+				}
 				if m.start > cur {
 					sb.WriteString(full[cur:m.start])
 				}
@@ -1082,7 +1253,7 @@ func smartArtReplaceXMLTextNodes(rawXML []byte, keys []string, replacements map[
 		}
 	}
 	if len(patches) == 0 {
-		return rawXML, 0
+		return rawXML, totalCount
 	}
 	sort.Slice(patches, func(i, j int) bool { return patches[i].start < patches[j].start })
 	out := make([]byte, 0, len(rawXML)+64)
@@ -1097,6 +1268,81 @@ func smartArtReplaceXMLTextNodes(rawXML []byte, keys []string, replacements map[
 	}
 	out = append(out, rawXML[cursor:]...)
 	return out, totalCount
+}
+
+// smartArtReplaceXMLTextNodes 在保留XML全部标签与格式属性前提下精准替换DrawingML段落内<a:t>文本节点(支持跨Run拆分占位符)
+// 入参: rawXML 原始XML字节, keys 按长度降序排列的待替换键切片, replacements 替换映射表
+// 返回: []byte 替换后的XML字节, int 实际替换次数
+func smartArtReplaceXMLTextNodes(rawXML []byte, keys []string, replacements map[string]string) ([]byte, int) {
+	if len(rawXML) == 0 || len(keys) == 0 {
+		return rawXML, 0
+	}
+	sortedKeys := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if k != "" {
+			sortedKeys = append(sortedKeys, k)
+		}
+	}
+	if len(sortedKeys) == 0 {
+		return rawXML, 0
+	}
+	sort.SliceStable(sortedKeys, func(i, j int) bool {
+		if len(sortedKeys[i]) != len(sortedKeys[j]) {
+			return len(sortedKeys[i]) > len(sortedKeys[j])
+		}
+		return sortedKeys[i] < sortedKeys[j]
+	})
+	return smartArtReplaceXMLParagraphs(rawXML, func(full string) ([]smartArtTextMatch, int) {
+		if full == "" {
+			return nil, 0
+		}
+		var matches []smartArtTextMatch
+		cnt := 0
+		for pos := 0; pos < len(full); {
+			matched := false
+			for _, k := range sortedKeys {
+				if strings.HasPrefix(full[pos:], k) {
+					matches = append(matches, smartArtTextMatch{start: pos, end: pos + len(k), val: replacements[k]})
+					pos += len(k)
+					cnt++
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				_, sz := utf8.DecodeRuneInString(full[pos:])
+				if sz < 1 {
+					sz = 1
+				}
+				pos += sz
+			}
+		}
+		return matches, cnt
+	})
+}
+
+// smartArtReplaceXMLTextNodesRegexp 在保留XML全部标签与格式属性前提下按独立段落跨Run执行正则替换
+// 入参: rawXML 原始XML字节, re 编译后的正则表达式, repl 支持捕获组展开的替换模板
+// 返回: []byte 替换后的XML字节, int 实际替换次数
+func smartArtReplaceXMLTextNodesRegexp(rawXML []byte, re *regexp.Regexp, repl string) ([]byte, int) {
+	if len(rawXML) == 0 || re == nil {
+		return rawXML, 0
+	}
+	return smartArtReplaceXMLParagraphs(rawXML, func(full string) ([]smartArtTextMatch, int) {
+		locs := re.FindAllStringSubmatchIndex(full, -1)
+		if len(locs) == 0 {
+			return nil, 0
+		}
+		matches := make([]smartArtTextMatch, 0, len(locs))
+		for _, loc := range locs {
+			if len(loc) < 2 {
+				continue
+			}
+			expanded := string(re.ExpandString(nil, repl, full, loc))
+			matches = append(matches, smartArtTextMatch{start: loc[0], end: loc[1], val: expanded})
+		}
+		return matches, len(matches)
+	})
 }
 
 // replaceSmartArtText 同时精准替换SmartArtParts的DataXML与DrawingXML中的<a:t>文本节点并返回替换次数
@@ -1127,6 +1373,26 @@ func replaceSmartArtText(parts *SmartArtParts, replacements map[string]string) i
 	}
 	if len(parts.DrawingXML) > 0 {
 		parts.DrawingXML, drawCount = smartArtReplaceXMLTextNodes(parts.DrawingXML, keys, replacements)
+	}
+	if dataCount >= drawCount {
+		return dataCount
+	}
+	return drawCount
+}
+
+// replaceSmartArtTextRegexp 按独立节点与段落对SmartArtParts的DataXML与DrawingXML执行原生正则替换并返回替换次数
+// 入参: parts 自包含SmartArt资源包指针, re 编译后的正则表达式, repl 支持捕获组展开的替换模板
+// 返回: int 替换发生的逻辑次数
+func replaceSmartArtTextRegexp(parts *SmartArtParts, re *regexp.Regexp, repl string) int {
+	if parts == nil || re == nil {
+		return 0
+	}
+	var dataCount, drawCount int
+	if len(parts.DataXML) > 0 {
+		parts.DataXML, dataCount = smartArtReplaceXMLTextNodesRegexp(parts.DataXML, re, repl)
+	}
+	if len(parts.DrawingXML) > 0 {
+		parts.DrawingXML, drawCount = smartArtReplaceXMLTextNodesRegexp(parts.DrawingXML, re, repl)
 	}
 	if dataCount >= drawCount {
 		return dataCount
@@ -1319,7 +1585,7 @@ func scanSmartArtShapeTree(sc *xmlScanner) []*smartArtDrawNode {
 					}
 					continue
 				case "grpSp":
-					if n := scanSmartArtGroupNode(sc); n != nil {
+					if n := scanSmartArtGroupNode(sc, 0); n != nil {
 						nodes = append(nodes, n)
 					}
 					continue
@@ -1375,9 +1641,15 @@ func scanSmartArtShapeNode(sc *xmlScanner, isCxn bool) *smartArtDrawNode {
 }
 
 // scanSmartArtGroupNode 扫描<dsp:grpSp>组合变换与递归子形状列表
-// 入参: sc XML流式扫描器
+// 入参: sc XML流式扫描器, nestDepth 当前嵌套深度
 // 返回: *smartArtDrawNode 解析出的组合节点
-func scanSmartArtGroupNode(sc *xmlScanner) *smartArtDrawNode {
+func scanSmartArtGroupNode(sc *xmlScanner, nestDepth int) *smartArtDrawNode {
+	if nestDepth >= smartArtMaxDepth {
+		if sc.kind == xmlStart {
+			sc.skipElement()
+		}
+		return nil
+	}
 	n := &smartArtDrawNode{isGroup: true}
 	if sc.kind != xmlStart {
 		return n
@@ -1402,7 +1674,13 @@ func scanSmartArtGroupNode(sc *xmlScanner) *smartArtDrawNode {
 					}
 					continue
 				case "grpSp":
-					if ch := scanSmartArtGroupNode(sc); ch != nil {
+					if nestDepth+1 >= smartArtMaxDepth {
+						if sc.kind == xmlStart {
+							sc.skipElement()
+						}
+						continue
+					}
+					if ch := scanSmartArtGroupNode(sc, nestDepth+1); ch != nil {
 						n.children = append(n.children, ch)
 					}
 					continue
@@ -1550,6 +1828,9 @@ func scanSmartArtTextPara(sc *xmlScanner) smartArtTextPara {
 					if rtlAttr, ok := sc.attrString("rtl"); ok {
 						p.rtl = parseXMLBoolAttr(rtlAttr)
 					}
+					if lvlV, ok := parseIntBytes(attrOrEmpty(sc, "lvl")); ok && lvlV >= 0 {
+						p.lvl = int(lvlV)
+					}
 					if sc.kind == xmlStart {
 						pDepth := 1
 						for pDepth > 0 && sc.next() {
@@ -1559,8 +1840,25 @@ func scanSmartArtTextPara(sc *xmlScanner) smartArtTextPara {
 									switch string(sc.local) {
 									case "buChar":
 										p.bullet = sc.attrValue("char")
+										p.hasBuNone = false
+									case "buAutoNum":
+										p.buAutoNum = sc.attrValue("type")
+										if p.buAutoNum == "" {
+											p.buAutoNum = "arabicPeriod"
+										}
+										p.buStartAt = 0
+										if sv, ok := parseIntBytes(attrOrEmpty(sc, "startAt")); ok && sv > 0 {
+											if sv > smartArtMaxAutoNum {
+												sv = smartArtMaxAutoNum
+											}
+											p.buStartAt = int(sv)
+										}
+										p.hasBuNone = false
 									case "buNone":
 										p.bullet = ""
+										p.buAutoNum = ""
+										p.buStartAt = 0
+										p.hasBuNone = true
 									case "defRPr":
 										var u, st bool
 										applySmartArtRunProps(sc, &p.defFontSize, &p.defFontFamily, &p.defFontEA, &p.defFontCS, &p.defLang, &p.defBold, &p.defItalic, &u, &st, &p.hasDefColor, &p.defColor)
@@ -1710,6 +2008,16 @@ func applySmartArtRunProps(sc *xmlScanner, fontSize *float64, fontFamily, fontEA
 // 入参: nodes 形状节点列表, parentMat 父级仿射变换矩阵
 // 返回: gfxgo.Rect 联合外接矩形, bool 是否存在有效几何边界
 func measureSmartArtTreeBounds(nodes []*smartArtDrawNode, parentMat gfxgo.Matrix) (gfxgo.Rect, bool) {
+	return measureSmartArtTreeBoundsDepth(nodes, parentMat, 0)
+}
+
+// measureSmartArtTreeBoundsDepth 按嵌套深度上限递归计算<dsp:spTree>节点树联合外接矩形
+// 入参: nodes 形状节点列表, parentMat 父级仿射变换矩阵, depth 当前嵌套深度
+// 返回: gfxgo.Rect 联合外接矩形, bool 是否存在有效几何边界
+func measureSmartArtTreeBoundsDepth(nodes []*smartArtDrawNode, parentMat gfxgo.Matrix, depth int) (gfxgo.Rect, bool) {
+	if depth >= smartArtMaxDepth {
+		return gfxgo.Rect{}, false
+	}
 	var union gfxgo.Rect
 	has := false
 	addRect := func(r gfxgo.Rect) {
@@ -1737,7 +2045,7 @@ func measureSmartArtTreeBounds(nodes []*smartArtDrawNode, parentMat gfxgo.Matrix
 			if n.spPr.HasTransform {
 				gm = parentMat.Mul(dmlGroupChildMatrix(n.spPr.Transform))
 			}
-			if cb, ok := measureSmartArtTreeBounds(n.children, gm); ok {
+			if cb, ok := measureSmartArtTreeBoundsDepth(n.children, gm, depth+1); ok {
 				addRect(cb)
 			}
 			continue
@@ -1757,6 +2065,15 @@ func measureSmartArtTreeBounds(nodes []*smartArtDrawNode, parentMat gfxgo.Matrix
 // renderSmartArtDrawNodes 递归将<dsp:spTree>节点树渲染为带坐标变换、同级同步字号缩放与3D倒角挤出的SceneElement列表
 // 入参: nodes 形状节点列表, parentMat 父级仿射变换矩阵, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, resolveBlip 图片关系解析回调, out 场景元素输出切片指针
 func renderSmartArtDrawNodes(nodes []*smartArtDrawNode, parentMat gfxgo.Matrix, theme *themeData, clrMap map[string]string, fonts *fontCatalog, resolveBlip func(string) ([]byte, string, bool), out *[]SceneElement) {
+	renderSmartArtDrawNodesDepth(nodes, parentMat, theme, clrMap, fonts, resolveBlip, out, 0)
+}
+
+// renderSmartArtDrawNodesDepth 按嵌套深度上限递归渲染<dsp:spTree>节点树
+// 入参: nodes 形状节点列表, parentMat 父级仿射变换矩阵, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, resolveBlip 图片关系解析回调, out 场景元素输出切片指针, depth 当前嵌套深度
+func renderSmartArtDrawNodesDepth(nodes []*smartArtDrawNode, parentMat gfxgo.Matrix, theme *themeData, clrMap map[string]string, fonts *fontCatalog, resolveBlip func(string) ([]byte, string, bool), out *[]SceneElement, depth int) {
+	if depth >= smartArtMaxDepth {
+		return
+	}
 	siblingMinScale := 1.0
 	for _, n := range nodes {
 		if n.isGroup || n.isCxn || n.txBody == nil || len(n.txBody.paras) == 0 {
@@ -1784,7 +2101,7 @@ func renderSmartArtDrawNodes(nodes []*smartArtDrawNode, parentMat gfxgo.Matrix, 
 			if n.spPr.HasTransform {
 				gm = parentMat.Mul(dmlGroupChildMatrix(n.spPr.Transform))
 			}
-			renderSmartArtDrawNodes(n.children, gm, theme, clrMap, fonts, resolveBlip, out)
+			renderSmartArtDrawNodesDepth(n.children, gm, theme, clrMap, fonts, resolveBlip, out, depth+1)
 			continue
 		}
 		sp := n.spPr
@@ -1968,12 +2285,57 @@ func smartArtResolveRunFonts(r smartArtTextRun, p smartArtTextPara, theme *theme
 	return lt, ea, cs
 }
 
-// smartArtNormalizeParas 将SmartArt文本框段落按三槽主题字体执行多脚本拆Run与默认样式补全
+// smartArtFormatAutoNum 格式化DrawingML自动编号前缀(支持阿拉伯数字、大小写字母与罗马数字)
+// 入参: numType 编号类型字符串, idx 当前1基编号值
+// 返回: string 格式化后的编号前缀
+func smartArtFormatAutoNum(numType string, idx int) string {
+	if idx < 1 {
+		idx = 1
+	}
+	low := strings.ToLower(strings.TrimSpace(numType))
+	if strings.Contains(low, "alphalc") {
+		return string(rune('a'+(idx-1)%26)) + ". "
+	}
+	if strings.Contains(low, "alphauc") {
+		return string(rune('A'+(idx-1)%26)) + ". "
+	}
+	if strings.Contains(low, "roman") {
+		if idx > smartArtMaxRomanAutoNum {
+			return strconv.Itoa(idx) + ". "
+		}
+		vals := []int{1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1}
+		syms := []string{"M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"}
+		rem := idx
+		var sb strings.Builder
+		for i, v := range vals {
+			for rem >= v {
+				sb.WriteString(syms[i])
+				rem -= v
+			}
+		}
+		res := sb.String()
+		if strings.Contains(low, "lc") {
+			res = strings.ToLower(res)
+		}
+		return res + ". "
+	}
+	return strconv.Itoa(idx) + ". "
+}
+
+// smartArtNormalizeParas 将SmartArt文本框段落按三槽主题字体执行多脚本拆Run、自动编号与默认样式补全
 // 入参: tb 文本框结构, theme 文档主题数据
 // 返回: []smartArtTextPara 完成多脚本拆分与默认字体补全的段落列表
 func smartArtNormalizeParas(tb *smartArtTextBody, theme *themeData) []smartArtTextPara {
 	out := make([]smartArtTextPara, 0, len(tb.paras))
+	autoNumByLvl := make(map[int]int)
+	autoTypeByLvl := make(map[int]string)
 	for _, p := range tb.paras {
+		for k := range autoNumByLvl {
+			if k > p.lvl {
+				delete(autoNumByLvl, k)
+				delete(autoTypeByLvl, k)
+			}
+		}
 		pRuns := make([]smartArtTextRun, 0, len(p.runs)+1)
 		appendSplit := func(base smartArtTextRun) {
 			if base.text == "" {
@@ -2015,10 +2377,41 @@ func smartArtNormalizeParas(tb *smartArtTextBody, theme *themeData) []smartArtTe
 				pRuns = append(pRuns, sr)
 			}
 		}
+		prefix := ""
 		if p.bullet != "" && len(p.runs) > 0 {
+			delete(autoNumByLvl, p.lvl)
+			delete(autoTypeByLvl, p.lvl)
+			prefix = p.bullet + " "
+		} else if p.buAutoNum != "" && len(p.runs) > 0 {
+			if autoNumByLvl[p.lvl] == 0 || autoTypeByLvl[p.lvl] != p.buAutoNum {
+				start := 1
+				if p.buStartAt > 0 {
+					start = p.buStartAt
+				}
+				autoNumByLvl[p.lvl] = start
+				autoTypeByLvl[p.lvl] = p.buAutoNum
+			} else if autoNumByLvl[p.lvl] < smartArtMaxAutoNum {
+				autoNumByLvl[p.lvl]++
+			}
+			prefix = smartArtFormatAutoNum(p.buAutoNum, autoNumByLvl[p.lvl])
+		} else if len(p.runs) > 0 {
+			delete(autoNumByLvl, p.lvl)
+			delete(autoTypeByLvl, p.lvl)
+		}
+		if prefix != "" {
+			prefSize := p.defFontSize
+			if prefSize <= 0 && len(p.runs) > 0 && p.runs[0].fontSize > 0 {
+				prefSize = p.runs[0].fontSize
+			}
+			prefHasClr := p.hasDefColor
+			prefClr := p.defColor
+			if !prefHasClr && len(p.runs) > 0 && p.runs[0].hasColor {
+				prefHasClr = true
+				prefClr = p.runs[0].color
+			}
 			appendSplit(smartArtTextRun{
-				text:       p.bullet + " ",
-				fontSize:   p.defFontSize,
+				text:       prefix,
+				fontSize:   prefSize,
 				fontFamily: p.defFontFamily,
 				fontEA:     p.defFontEA,
 				fontCS:     p.defFontCS,
@@ -2027,8 +2420,8 @@ func smartArtNormalizeParas(tb *smartArtTextBody, theme *themeData) []smartArtTe
 				italic:     p.defItalic,
 				rtl:        p.rtl,
 				hasRTL:     true,
-				hasColor:   p.hasDefColor,
-				color:      p.defColor,
+				hasColor:   prefHasClr,
+				color:      prefClr,
 			})
 		}
 		for _, r := range p.runs {
@@ -2041,7 +2434,7 @@ func smartArtNormalizeParas(tb *smartArtTextBody, theme *themeData) []smartArtTe
 		if !p.hasAlign && p.rtl {
 			al = "r"
 		}
-		out = append(out, smartArtTextPara{align: al, rtl: p.rtl, runs: pRuns})
+		out = append(out, smartArtTextPara{align: al, rtl: p.rtl, lvl: p.lvl, runs: pRuns})
 	}
 	return out
 }
@@ -2189,13 +2582,18 @@ func computeSmartArtTextBodyScaleForParas(tb *smartArtTextBody, normParas []smar
 			wrapW = 1e9
 		}
 		for _, np := range normParas {
+			indent := math.Min(float64(np.lvl)*8.0, math.Max(boxW*0.35, 0))
+			paraWrapW := wrapW
+			if tb.wrap && indent > 0 && paraWrapW-indent > 8.0 {
+				paraWrapW -= indent
+			}
 			scaled := make([]smartArtTextRun, len(np.runs))
 			for i, r := range np.runs {
 				sr := r
 				sr.fontSize = math.Max(sr.fontSize*scale, 1.0)
 				scaled[i] = sr
 			}
-			wrapped := wrapSmartArtParagraphLines(scaled, wrapW, fonts, defFamily, math.Max(smartArtDefaultFontPt*scale, 1.0))
+			wrapped := wrapSmartArtParagraphLines(scaled, paraWrapW, fonts, defFamily, math.Max(smartArtDefaultFontPt*scale, 1.0))
 			for _, wl := range wrapped {
 				maxSz := 0.0
 				lw := 0.0
@@ -2209,8 +2607,8 @@ func computeSmartArtTextBodyScaleForParas(tb *smartArtTextBody, normParas []smar
 					maxSz = math.Max(smartArtDefaultFontPt*scale, 1.0)
 				}
 				sumH += maxSz * smartArtLineHeightRatio
-				if lw > maxW {
-					maxW = lw
+				if lw+indent > maxW {
+					maxW = lw + indent
 				}
 			}
 		}
@@ -2412,6 +2810,7 @@ func renderSmartArtTextBody(tb *smartArtTextBody, xf dmlTransform, parentMat gfx
 	type laidOutLine struct {
 		align  string
 		rtl    bool
+		lvl    int
 		runs   []smartArtTextRun
 		height float64
 	}
@@ -2422,13 +2821,18 @@ func renderSmartArtTextBody(tb *smartArtTextBody, xf dmlTransform, parentMat gfx
 		wrapW = 1e9
 	}
 	for _, np := range normParas {
+		indent := math.Min(float64(np.lvl)*8.0, math.Max(boxW*0.35, 0))
+		paraWrapW := wrapW
+		if tb.wrap && indent > 0 && paraWrapW-indent > 8.0 {
+			paraWrapW -= indent
+		}
 		scaledRuns := make([]smartArtTextRun, len(np.runs))
 		for i, r := range np.runs {
 			sr := r
 			sr.fontSize = math.Max(sr.fontSize*effScale, 1.0)
 			scaledRuns[i] = sr
 		}
-		wrapped := wrapSmartArtParagraphLines(scaledRuns, wrapW, fonts, defFamily, math.Max(smartArtDefaultFontPt*effScale, 1.0))
+		wrapped := wrapSmartArtParagraphLines(scaledRuns, paraWrapW, fonts, defFamily, math.Max(smartArtDefaultFontPt*effScale, 1.0))
 		for _, wl := range wrapped {
 			maxSz := math.Max(smartArtDefaultFontPt*effScale, 1.0)
 			if len(wl) > 0 {
@@ -2440,7 +2844,7 @@ func renderSmartArtTextBody(tb *smartArtTextBody, xf dmlTransform, parentMat gfx
 				}
 			}
 			lh := maxSz * smartArtLineHeightRatio
-			lines = append(lines, laidOutLine{align: np.align, rtl: np.rtl, runs: wl, height: lh})
+			lines = append(lines, laidOutLine{align: np.align, rtl: np.rtl, lvl: np.lvl, runs: wl, height: lh})
 			totalH += lh
 		}
 	}
@@ -2530,11 +2934,12 @@ func renderSmartArtTextBody(tb *smartArtTextBody, xf dmlTransform, parentMat gfx
 			}
 		}
 		curX := boxL
+		indent := math.Min(float64(ln.lvl)*8.0, math.Max(boxW*0.35, 0))
 		switch ln.align {
 		case "r":
-			curX = boxFullW - boxR - lineW
+			curX = boxFullW - boxR - lineW - indent
 		case "l", "just":
-			curX = boxL
+			curX = boxL + indent
 		default:
 			curX = boxL + (boxW-lineW)*0.5
 		}
@@ -2729,13 +3134,6 @@ func smartArtImageFormatFromPath(p string, data []byte) string {
 	return ext
 }
 
-// renderSmartArtDataFallback 在缺失预计算drawing部件时依据data/layout/colors与媒体解析器生成矢量降级布局
-// 入参: dataXML 数据模型XML字节, layoutXML 布局定义XML字节, colorXML 配色定义XML字节, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, bounds 目标绘制区域, resolveBlip 图片关系ID解析回调
-// 返回: []SceneElement 降级排版生成的场景元素切片
-func renderSmartArtDataFallback(dataXML, layoutXML, colorXML []byte, theme *themeData, clrMap map[string]string, fonts *fontCatalog, bounds gfxgo.Rect, resolveBlip func(string) ([]byte, string, bool)) []SceneElement {
-	return renderSmartArtDataFallbackStyled(dataXML, layoutXML, colorXML, nil, theme, clrMap, fonts, bounds, resolveBlip, nil)
-}
-
 // renderSmartArtDataFallbackStyled 综合data/layout/colors/quickStyle四部件与媒体解析器生成完整矢量降级布局并可选记录图元到modelId映射
 // 入参: dataXML 数据模型XML字节, layoutXML 布局定义XML字节, colorXML 配色定义XML字节, quickStyleXML 快速样式XML字节, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, bounds 目标绘制区域, resolveBlip 图片关系ID解析回调, elemModelIDs 可选的场景图元索引到逻辑节点modelId映射输出
 // 返回: []SceneElement 降级排版生成的场景元素切片
@@ -2761,6 +3159,11 @@ func renderSmartArtDataFallbackStyled(dataXML, layoutXML, colorXML, quickStyleXM
 		clrMap:       clrMap,
 		palette:      palette,
 		elemModelIDs: elemModelIDs,
+	}
+	if layoutDef := parseSmartArtLayoutDef(layoutXML); layoutDef != nil && dgmLayoutNodeHasExecutableAlg(layoutDef.root) {
+		if elems := renderSmartArtLayoutDef(layoutDef, roots, ctx, th, fonts, bounds, resolveBlip); len(elems) > 0 {
+			return elems
+		}
 	}
 	kind := detectSmartArtLayoutKind(layoutXML, roots)
 	switch kind {
@@ -2826,36 +3229,46 @@ func parseSmartArtDataModel(dataXML []byte) []*smartArtDataNode {
 			}
 			if sc.kind == xmlStart {
 				ptDepth := 1
-				var curPara strings.Builder
-				paraDepth := 0
 				for ptDepth > 0 && sc.next() {
 					switch sc.kind {
 					case xmlStart, xmlSelfClose:
-						if sc.isLocal("p") && sc.kind == xmlStart {
-							paraDepth++
-							if paraDepth == 1 {
-								curPara.Reset()
+						if ptDepth == 1 {
+							switch string(sc.local) {
+							case "t":
+								if sc.kind == xmlStart {
+									tb := scanSmartArtTextBody(sc)
+									nd.txBody = tb
+									for _, p := range tb.paras {
+										var pb strings.Builder
+										for _, r := range p.runs {
+											pb.WriteString(r.text)
+										}
+										if line := strings.TrimSpace(pb.String()); line != "" {
+											nd.lines = append(nd.lines, line)
+										}
+									}
+									continue
+								}
+							case "spPr":
+								if sc.kind == xmlStart {
+									sp := scanDMLShapeProps(sc)
+									nd.hasSP = true
+									nd.spPr = sp
+									if sp.Fill.Kind == dmlFillBlip && sp.Fill.BlipRID != "" && nd.blipRID == "" {
+										nd.blipRID = sp.Fill.BlipRID
+									}
+									continue
+								}
 							}
 						} else if sc.isLocal("blip") {
 							if rid := sc.attrValue("embed"); rid != "" && nd.blipRID == "" {
 								nd.blipRID = rid
 							}
-						} else if paraDepth > 0 && sc.isLocal("t") && sc.kind == xmlStart {
-							curPara.WriteString(sc.readElementText())
-							continue
 						}
 						if sc.kind == xmlStart {
 							ptDepth++
 						}
 					case xmlEnd:
-						if sc.isLocal("p") && paraDepth > 0 {
-							paraDepth--
-							if paraDepth == 0 {
-								if line := strings.TrimSpace(curPara.String()); line != "" {
-									nd.lines = append(nd.lines, line)
-								}
-							}
-						}
 						ptDepth--
 					}
 				}
@@ -2919,6 +3332,8 @@ func parseSmartArtDataModel(dataXML []byte) []*smartArtDataNode {
 		if isCycle {
 			continue
 		}
+		child.ordInSib = len(parent.children)
+		child.parent = parent
 		parent.children = append(parent.children, child)
 		hasParent[child.id] = true
 		parentOf[child.id] = parent.id
@@ -3211,6 +3626,72 @@ func detectSmartArtLayoutKind(layoutXML []byte, roots []*smartArtDataNode) smart
 	return smartArtLayoutList
 }
 
+// smartArtFitAxisSlots 按总可用空间、槽位数与期望间距动态收缩间距并计算严格为正的单槽尺寸
+// 入参: avail 总可用尺寸, count 槽位数量, desiredGap 期望间距, maxGapRatio 间距总和占可用空间最大比例
+// 返回: float64 严格为正的槽尺寸, float64 动态收缩后的间距
+func smartArtFitAxisSlots(avail float64, count int, desiredGap, maxGapRatio float64) (float64, float64) {
+	if count <= 0 {
+		return 0, 0
+	}
+	if !isFiniteFloat(avail) || avail <= 0 {
+		return 1.0, 0
+	}
+	gap := desiredGap
+	if !isFiniteFloat(gap) || gap < 0 {
+		gap = 0
+	}
+	if count > 1 {
+		if maxGapRatio <= 0 || maxGapRatio >= 1 {
+			maxGapRatio = 0.35
+		}
+		maxGap := (avail * maxGapRatio) / float64(count-1)
+		if gap > maxGap {
+			gap = maxGap
+		}
+	} else {
+		gap = 0
+	}
+	size := (avail - gap*float64(count-1)) / float64(count)
+	if size <= 1e-3 {
+		gap = 0
+		size = math.Max(avail/float64(count), 1e-3)
+	}
+	return size, gap
+}
+
+// smartArtInsetRect 按目标内边距收缩矩形并在空间不足时按比例动态收缩边距以保证正宽高不发生翻转
+// 入参: r 原始矩形, padL 左边距, padT 上边距, padR 右边距, padB 下边距
+// 返回: gfxgo.Rect 严格正向的内缩矩形
+func smartArtInsetRect(r gfxgo.Rect, padL, padT, padR, padB float64) gfxgo.Rect {
+	w, h := r.Width(), r.Height()
+	if !isFiniteFloat(w) || !isFiniteFloat(h) || w <= 0 || h <= 0 {
+		return gfxgo.RectXYWH(r.Min.X, r.Min.Y, math.Max(w, 0), math.Max(h, 0))
+	}
+	if padL < 0 {
+		padL = 0
+	}
+	if padR < 0 {
+		padR = 0
+	}
+	if padT < 0 {
+		padT = 0
+	}
+	if padB < 0 {
+		padB = 0
+	}
+	if padL+padR > w*0.5 {
+		s := (w * 0.5) / math.Max(padL+padR, 1e-9)
+		padL *= s
+		padR *= s
+	}
+	if padT+padB > h*0.5 {
+		s := (h * 0.5) / math.Max(padT+padB, 1e-9)
+		padT *= s
+		padB *= s
+	}
+	return gfxgo.RectXYWH(r.Min.X+padL, r.Min.Y+padT, math.Max(w-padL-padR, 0.5), math.Max(h-padT-padB, 0.5))
+}
+
 // layoutSmartArtProcess 以横向圆角步骤卡片或Chevron箭头序列排版流程型SmartArt并统一同级字号与QuickStyle样式
 // 入参: nodes 顶级逻辑节点列表, chevron 是否采用燕尾箭头样式, ctx 样式配置指针, theme 文档主题数据, fonts 字体目录, bounds 目标绘制区域
 // 返回: []SceneElement 排版生成的场景元素切片
@@ -3220,21 +3701,22 @@ func layoutSmartArtProcess(nodes []*smartArtDataNode, chevron bool, ctx *smartAr
 		return nil
 	}
 	pad := math.Min(bounds.Width(), bounds.Height()) * 0.04
-	area := gfxgo.RectXYWH(bounds.Min.X+pad, bounds.Min.Y+pad, bounds.Width()-2*pad, bounds.Height()-2*pad)
+	area := smartArtInsetRect(bounds, pad, pad, pad, pad)
 	cols := n
 	rows := 1
 	if n > 5 {
 		cols = int(math.Ceil(float64(n) / 2.0))
 		rows = 2
 	}
-	gapX := math.Min(18.0, area.Width()*0.04)
+	wantGapX := math.Min(18.0, area.Width()*0.04)
+	maxGapRatioX := 0.35
 	if chevron {
-		gapX = math.Min(6.0, area.Width()*0.015)
+		wantGapX = math.Min(6.0, area.Width()*0.015)
+		maxGapRatioX = 0.20
 	}
-	gapY := math.Min(16.0, area.Height()*0.08)
-	cardW := (area.Width() - gapX*float64(cols-1)) / float64(cols)
-	cardH := (area.Height() - gapY*float64(rows-1)) / float64(rows)
-	baseSize := math.Min(11.0, cardH*0.22)
+	cardW, gapX := smartArtFitAxisSlots(area.Width(), cols, wantGapX, maxGapRatioX)
+	cardH, gapY := smartArtFitAxisSlots(area.Height(), rows, math.Min(16.0, area.Height()*0.08), 0.30)
+	baseSize := math.Max(math.Min(11.0, cardH*0.22), 1.0)
 	cards := make([]smartArtCardSpec, n)
 	textCols := make([]gfxgo.Color, n)
 	var out []SceneElement
@@ -3247,8 +3729,8 @@ func layoutSmartArtProcess(nodes []*smartArtDataNode, chevron bool, ctx *smartAr
 		cardRect := gfxgo.RectXYWH(x, y, cardW, cardH)
 		fillP, _, st, textCol, eff := ctx.resolveNodeVisual("node0", i, n, cardRect, 1.0)
 		var p gfxgo.Path
+		tip := math.Max(math.Min(cardW*0.22, cardH*0.45), 0)
 		if chevron {
-			tip := math.Min(cardW*0.22, cardH*0.45)
 			var pb gfxgo.PathBuilder
 			pb.MoveTo(gfxgo.Pt(x, y))
 			pb.LineTo(gfxgo.Pt(x+cardW-tip, y))
@@ -3269,24 +3751,24 @@ func layoutSmartArtProcess(nodes []*smartArtDataNode, chevron bool, ctx *smartAr
 			Path: &ScenePath{Path: p, Fill: fillP, FillRule: gfxgo.FillNonZero, Stroke: st, Matrix: gfxgo.Identity(), Opacity: 1, Effects: eff},
 		})
 		ctx.tagElems(startIdx, len(out), nd.id)
-		if !chevron && i+1 < n && (i+1)%cols != 0 {
-			p0 := gfxgo.Pt(x+cardW+2, y+cardH*0.5)
-			p1 := gfxgo.Pt(x+cardW+gapX-2, y+cardH*0.5)
+		if !chevron && i+1 < n && (i+1)%cols != 0 && gapX > 1.0 {
+			arrowPad := math.Min(2.0, gapX*0.2)
+			p0 := gfxgo.Pt(x+cardW+arrowPad, y+cardH*0.5)
+			p1 := gfxgo.Pt(x+cardW+gapX-arrowPad, y+cardH*0.5)
 			smartArtDrawArrow(p0, p1, connCol, connW, &out)
 		}
-		textRect := gfxgo.RectXYWH(x+6, y+5, cardW-12, cardH-10)
+		textRect := smartArtInsetRect(cardRect, 6, 5, 6, 5)
 		if chevron {
-			tip := math.Min(cardW*0.22, cardH*0.45)
-			textRect = gfxgo.RectXYWH(x+tip*0.75, y+5, cardW-tip*1.5, cardH-10)
+			textRect = smartArtInsetRect(cardRect, tip*0.75, 5, tip*0.75, 5)
 		}
 		title, bullets := smartArtNodeTitleAndBullets(nd)
-		cards[i] = smartArtCardSpec{title: title, details: bullets, rect: textRect, center: true}
+		cards[i] = smartArtCardSpec{title: title, details: bullets, node: nd, includeChildren: true, rect: textRect, center: true}
 		textCols[i] = textCol
 	}
 	scale := smartArtSyncCardsScale(cards, baseSize, theme, fonts)
 	for i, card := range cards {
 		sIdx := len(out)
-		smartArtDrawCardTextThemed(card.title, card.details, card.rect, textCols[i], baseSize, card.center, scale, theme, fonts, &out)
+		smartArtDrawCardSpec(card, textCols[i], baseSize, scale, theme, ctx.clrMap, fonts, &out)
 		ctx.tagElems(sIdx, len(out), nodes[i].id)
 	}
 	return out
@@ -3381,13 +3863,13 @@ func layoutSmartArtTimeline(nodes []*smartArtDataNode, ctx *smartArtStyleContext
 		})
 		ctx.tagElems(startIdx, len(out), nd.id)
 		title, bullets := smartArtNodeTitleAndBullets(nd)
-		cards[i] = smartArtCardSpec{title: title, details: bullets, rect: gfxgo.RectXYWH(cardRect.Min.X+5, cardRect.Min.Y+4, math.Max(cardRect.Width()-10, 0), math.Max(cardRect.Height()-8, 0)), center: true}
+		cards[i] = smartArtCardSpec{title: title, details: bullets, node: nd, includeChildren: true, rect: gfxgo.RectXYWH(cardRect.Min.X+5, cardRect.Min.Y+4, math.Max(cardRect.Width()-10, 0), math.Max(cardRect.Height()-8, 0)), center: true}
 		textCols[i] = textCol
 	}
 	scale := smartArtSyncCardsScale(cards, baseSize, theme, fonts)
 	for i, card := range cards {
 		sIdx := len(out)
-		smartArtDrawCardTextThemed(card.title, card.details, card.rect, textCols[i], baseSize, card.center, scale, theme, fonts, &out)
+		smartArtDrawCardSpec(card, textCols[i], baseSize, scale, theme, ctx.clrMap, fonts, &out)
 		ctx.tagElems(sIdx, len(out), nodes[i].id)
 	}
 	return out
@@ -3402,7 +3884,7 @@ func layoutSmartArtSnake(nodes []*smartArtDataNode, ctx *smartArtStyleContext, t
 		return nil
 	}
 	pad := math.Min(bounds.Width(), bounds.Height()) * 0.04
-	area := gfxgo.RectXYWH(bounds.Min.X+pad, bounds.Min.Y+pad, bounds.Width()-2*pad, bounds.Height()-2*pad)
+	area := smartArtInsetRect(bounds, pad, pad, pad, pad)
 	cols := 3
 	if n <= 3 {
 		cols = n
@@ -3410,11 +3892,9 @@ func layoutSmartArtSnake(nodes []*smartArtDataNode, ctx *smartArtStyleContext, t
 		cols = int(math.Ceil(math.Sqrt(float64(n) * 1.35)))
 	}
 	rows := int(math.Ceil(float64(n) / float64(cols)))
-	gapX := math.Min(18.0, area.Width()*0.045)
-	gapY := math.Min(18.0, area.Height()*0.08)
-	cardW := (area.Width() - gapX*float64(cols-1)) / float64(cols)
-	cardH := (area.Height() - gapY*float64(rows-1)) / float64(rows)
-	baseSize := math.Min(11.0, cardH*0.24)
+	cardW, gapX := smartArtFitAxisSlots(area.Width(), cols, math.Min(18.0, area.Width()*0.045), 0.35)
+	cardH, gapY := smartArtFitAxisSlots(area.Height(), rows, math.Min(18.0, area.Height()*0.08), 0.35)
+	baseSize := math.Max(math.Min(11.0, cardH*0.24), 1.0)
 	cards := make([]smartArtCardSpec, n)
 	textCols := make([]gfxgo.Color, n)
 	rects := make([]gfxgo.Rect, n)
@@ -3447,20 +3927,24 @@ func layoutSmartArtSnake(nodes []*smartArtDataNode, ctx *smartArtStyleContext, t
 		})
 		ctx.tagElems(startIdx, len(out), nd.id)
 		title, bullets := smartArtNodeTitleAndBullets(nd)
-		cards[i] = smartArtCardSpec{title: title, details: bullets, rect: gfxgo.RectXYWH(rect.Min.X+6, rect.Min.Y+5, rect.Width()-12, rect.Height()-10), center: true}
+		cards[i] = smartArtCardSpec{title: title, details: bullets, rect: smartArtInsetRect(rect, 6, 5, 6, 5), center: true}
 		textCols[i] = textCol
 	}
 	for i := 0; i+1 < n; i++ {
 		r0, r1 := i/cols, (i+1)/cols
 		a, b := rects[i], rects[i+1]
 		if r0 == r1 {
-			if b.Min.X > a.Min.X {
-				smartArtDrawArrow(gfxgo.Pt(a.Max.X+2, a.Center().Y), gfxgo.Pt(b.Min.X-2, b.Center().Y), connCol, connW, &out)
-			} else {
-				smartArtDrawArrow(gfxgo.Pt(a.Min.X-2, a.Center().Y), gfxgo.Pt(b.Max.X+2, b.Center().Y), connCol, connW, &out)
+			if gapX > 1.0 {
+				arrowPad := math.Min(2.0, gapX*0.2)
+				if b.Min.X > a.Min.X {
+					smartArtDrawArrow(gfxgo.Pt(a.Max.X+arrowPad, a.Center().Y), gfxgo.Pt(b.Min.X-arrowPad, b.Center().Y), connCol, connW, &out)
+				} else {
+					smartArtDrawArrow(gfxgo.Pt(a.Min.X-arrowPad, a.Center().Y), gfxgo.Pt(b.Max.X+arrowPad, b.Center().Y), connCol, connW, &out)
+				}
 			}
-		} else {
-			smartArtDrawArrow(gfxgo.Pt(a.Center().X, a.Max.Y+2), gfxgo.Pt(b.Center().X, b.Min.Y-2), connCol, connW, &out)
+		} else if gapY > 1.0 {
+			arrowPad := math.Min(2.0, gapY*0.2)
+			smartArtDrawArrow(gfxgo.Pt(a.Center().X, a.Max.Y+arrowPad), gfxgo.Pt(b.Center().X, b.Min.Y-arrowPad), connCol, connW, &out)
 		}
 	}
 	scale := smartArtSyncCardsScale(cards, baseSize, theme, fonts)
@@ -3621,7 +4105,7 @@ func layoutSmartArtHierarchy(roots []*smartArtDataNode, ctx *smartArtStyleContex
 			textCol:  tc,
 			spec: smartArtCardSpec{
 				title:  text,
-				rect:   gfxgo.RectXYWH(rect.Min.X+4, rect.Min.Y+3, rect.Width()-8, rect.Height()-6),
+				rect:   smartArtInsetRect(rect, 4, 3, 4, 3),
 				center: true,
 			},
 		})
@@ -3873,7 +4357,7 @@ func layoutSmartArtHorizHierarchy(roots []*smartArtDataNode, ctx *smartArtStyleC
 			depth:   depth,
 			modelID: n.id,
 			textCol: tc,
-			spec:    smartArtCardSpec{title: n.text, rect: gfxgo.RectXYWH(rect.Min.X+4, rect.Min.Y+2, rect.Width()-8, rect.Height()-4), center: true},
+			spec:    smartArtCardSpec{title: n.text, rect: smartArtInsetRect(rect, 4, 2, 4, 2), center: true},
 		})
 		var validCh []*smartArtDataNode
 		for _, ch := range n.children {
@@ -4003,7 +4487,7 @@ func layoutSmartArtHangingOrgChart(roots []*smartArtDataNode, ctx *smartArtStyle
 		}
 	}
 	pad := math.Min(bounds.Width(), bounds.Height()) * 0.04
-	area := gfxgo.RectXYWH(bounds.Min.X+pad, bounds.Min.Y+pad, bounds.Width()-2*pad, bounds.Height()-2*pad)
+	area := smartArtInsetRect(bounds, pad, pad, pad, pad)
 	topRows := 0
 	if root != nil {
 		topRows = 1
@@ -4015,8 +4499,7 @@ func layoutSmartArtHangingOrgChart(roots []*smartArtDataNode, ctx *smartArtStyle
 	if totalRows < 1 {
 		totalRows = 1
 	}
-	rowGap := math.Min(10.0, area.Height()/float64(max(totalRows*4, 1)))
-	boxH := (area.Height() - rowGap*float64(totalRows-1)) / float64(totalRows)
+	boxH, rowGap := smartArtFitAxisSlots(area.Height(), totalRows, math.Min(10.0, area.Height()/float64(max(totalRows*4, 1))), 0.25)
 	type placedHang struct {
 		groupKey int
 		modelID  string
@@ -4032,7 +4515,7 @@ func layoutSmartArtHangingOrgChart(roots []*smartArtDataNode, ctx *smartArtStyle
 		out = append(out, SceneElement{
 			Kind: SceneElementPath,
 			Path: &ScenePath{
-				Path:     smartArtRoundRectPath(rect, math.Min(6.0, boxH*0.18)),
+				Path:     smartArtRoundRectPath(rect, math.Min(6.0, math.Min(rect.Width(), boxH)*0.18)),
 				Fill:     fillP,
 				FillRule: gfxgo.FillNonZero,
 				Stroke:   st,
@@ -4046,7 +4529,7 @@ func layoutSmartArtHangingOrgChart(roots []*smartArtDataNode, ctx *smartArtStyle
 			groupKey: groupKey,
 			modelID:  modelID,
 			textCol:  tc,
-			spec:     smartArtCardSpec{title: text, rect: gfxgo.RectXYWH(rect.Min.X+4, rect.Min.Y+2, rect.Width()-8, rect.Height()-4), center: true},
+			spec:     smartArtCardSpec{title: text, rect: smartArtInsetRect(rect, 4, 2, 4, 2), center: true},
 		})
 	}
 	var trunkPB gfxgo.PathBuilder
@@ -4092,8 +4575,7 @@ func layoutSmartArtHangingOrgChart(roots []*smartArtDataNode, ctx *smartArtStyle
 	}
 	if len(managers) > 0 {
 		nCols := len(managers)
-		colGap := math.Min(12.0, area.Width()*0.03)
-		colW := (area.Width() - colGap*float64(nCols-1)) / float64(nCols)
+		colW, colGap := smartArtFitAxisSlots(area.Width(), nCols, math.Min(12.0, area.Width()*0.03), 0.30)
 		mgrY := area.Min.Y + float64(topRows)*(boxH+rowGap)
 		if root != nil {
 			midY := mgrY - rowGap*0.5
@@ -4135,7 +4617,7 @@ func layoutSmartArtHangingOrgChart(roots []*smartArtDataNode, ctx *smartArtStyle
 					indentX = math.Max(colX, colRight-minChildW)
 					spineX = math.Min(spineX, math.Max(colX, indentX-math.Min(step, 4.0)))
 				}
-				childW := math.Max(colRight-indentX, 0)
+				childW := math.Max(colRight-indentX, math.Min(minChildW, math.Max(colW, 0.5)))
 				lastChildMidY := parentRect.Max.Y
 				drewAny := false
 				for _, ch := range children {
@@ -4320,18 +4802,18 @@ func layoutSmartArtMatrix(nodes []*smartArtDataNode, ctx *smartArtStyleContext, 
 	cols := int(math.Ceil(math.Sqrt(float64(n))))
 	rows := int(math.Ceil(float64(n) / float64(cols)))
 	pad := math.Min(bounds.Width(), bounds.Height()) * 0.04
-	area := gfxgo.RectXYWH(bounds.Min.X+pad, bounds.Min.Y+pad, bounds.Width()-2*pad, bounds.Height()-2*pad)
-	gap := math.Min(10.0, math.Min(area.Width(), area.Height())*0.04)
-	cw := (area.Width() - gap*float64(cols-1)) / float64(cols)
-	ch := (area.Height() - gap*float64(rows-1)) / float64(rows)
-	baseSize := math.Min(11.0, ch*0.22)
+	area := smartArtInsetRect(bounds, pad, pad, pad, pad)
+	baseGap := math.Min(10.0, math.Min(area.Width(), area.Height())*0.04)
+	cw, gapX := smartArtFitAxisSlots(area.Width(), cols, baseGap, 0.30)
+	ch, gapY := smartArtFitAxisSlots(area.Height(), rows, baseGap, 0.30)
+	baseSize := math.Max(math.Min(11.0, ch*0.22), 1.0)
 	cards := make([]smartArtCardSpec, n)
 	textCols := make([]gfxgo.Color, n)
 	var out []SceneElement
 	for i, nd := range nodes {
 		r := i / cols
 		c := i % cols
-		rect := gfxgo.RectXYWH(area.Min.X+float64(c)*(cw+gap), area.Min.Y+float64(r)*(ch+gap), cw, ch)
+		rect := gfxgo.RectXYWH(area.Min.X+float64(c)*(cw+gapX), area.Min.Y+float64(r)*(ch+gapY), cw, ch)
 		fillP, _, st, tc, eff := ctx.resolveNodeVisual("node0", i, n, rect, 1.0)
 		sIdx := len(out)
 		out = append(out, SceneElement{
@@ -4348,7 +4830,7 @@ func layoutSmartArtMatrix(nodes []*smartArtDataNode, ctx *smartArtStyleContext, 
 		})
 		ctx.tagElems(sIdx, len(out), nd.id)
 		title, bullets := smartArtNodeTitleAndBullets(nd)
-		cards[i] = smartArtCardSpec{title: title, details: bullets, rect: gfxgo.RectXYWH(rect.Min.X+8, rect.Min.Y+6, rect.Width()-16, rect.Height()-12), center: true}
+		cards[i] = smartArtCardSpec{title: title, details: bullets, rect: smartArtInsetRect(rect, 8, 6, 8, 6), center: true}
 		textCols[i] = tc
 	}
 	scale := smartArtSyncCardsScale(cards, baseSize, theme, fonts)
@@ -4622,21 +5104,21 @@ func layoutSmartArtPicture(nodes []*smartArtDataNode, ctx *smartArtStyleContext,
 		rows = 2
 	}
 	pad := math.Min(bounds.Width(), bounds.Height()) * 0.04
-	area := gfxgo.RectXYWH(bounds.Min.X+pad, bounds.Min.Y+pad, bounds.Width()-2*pad, bounds.Height()-2*pad)
-	gap := math.Min(12.0, math.Min(area.Width(), area.Height())*0.04)
-	cardW := (area.Width() - gap*float64(cols-1)) / float64(cols)
-	cardH := (area.Height() - gap*float64(rows-1)) / float64(rows)
+	area := smartArtInsetRect(bounds, pad, pad, pad, pad)
+	baseGap := math.Min(12.0, math.Min(area.Width(), area.Height())*0.04)
+	cardW, gapX := smartArtFitAxisSlots(area.Width(), cols, baseGap, 0.30)
+	cardH, gapY := smartArtFitAxisSlots(area.Height(), rows, baseGap, 0.30)
 	imgH := cardH * 0.58
 	txtH := cardH - imgH
-	baseSize := math.Min(10.5, txtH*0.28)
+	baseSize := math.Max(math.Min(10.5, txtH*0.28), 1.0)
 	cards := make([]smartArtCardSpec, n)
 	textCols := make([]gfxgo.Color, n)
 	var out []SceneElement
 	for i, nd := range nodes {
 		r := i / cols
 		c := i % cols
-		x := area.Min.X + float64(c)*(cardW+gap)
-		y := area.Min.Y + float64(r)*(cardH+gap)
+		x := area.Min.X + float64(c)*(cardW+gapX)
+		y := area.Min.Y + float64(r)*(cardH+gapY)
 		cardRect := gfxgo.RectXYWH(x, y, cardW, cardH)
 		rad := math.Min(8.0, math.Min(cardW, cardH)*0.1)
 		fillP, fill, st, tc, eff := ctx.resolveNodeVisual("node0", i, n, cardRect, 1.0)
@@ -4645,8 +5127,8 @@ func layoutSmartArtPicture(nodes []*smartArtDataNode, ctx *smartArtStyleContext,
 			Kind: SceneElementPath,
 			Path: &ScenePath{Path: smartArtRoundRectPath(cardRect, rad), Fill: fillP, FillRule: gfxgo.FillNonZero, Stroke: st, Matrix: gfxgo.Identity(), Opacity: 1, Effects: eff},
 		})
-		imgPad := math.Min(6.0, cardW*0.06)
-		imgRect := gfxgo.RectXYWH(x+imgPad, y+imgPad, cardW-2*imgPad, math.Max(imgH-imgPad*1.5, 10))
+		imgPad := math.Min(6.0, math.Min(cardW*0.06, imgH*0.15))
+		imgRect := smartArtInsetRect(gfxgo.RectXYWH(x, y, cardW, imgH), imgPad, imgPad, imgPad, imgPad*0.5)
 		var imgBytes []byte
 		var imgFmt string
 		if nd.blipRID != "" && resolveBlip != nil {
@@ -4693,7 +5175,7 @@ func layoutSmartArtPicture(nodes []*smartArtDataNode, ctx *smartArtStyleContext,
 		}
 		ctx.tagElems(sIdx, len(out), nd.id)
 		title, bullets := smartArtNodeTitleAndBullets(nd)
-		cards[i] = smartArtCardSpec{title: title, details: bullets, rect: gfxgo.RectXYWH(x+6, y+imgH+2, cardW-12, math.Max(txtH-6, 8)), center: true}
+		cards[i] = smartArtCardSpec{title: title, details: bullets, rect: smartArtInsetRect(gfxgo.RectXYWH(x, y+imgH, cardW, txtH), 6, 2, 6, 4), center: true}
 		textCols[i] = tc
 	}
 	scale := smartArtSyncCardsScale(cards, baseSize, theme, fonts)
@@ -4714,12 +5196,14 @@ func layoutSmartArtList(nodes []*smartArtDataNode, ctx *smartArtStyleContext, th
 		return nil
 	}
 	pad := math.Min(bounds.Width(), bounds.Height()) * 0.04
-	area := gfxgo.RectXYWH(bounds.Min.X+pad, bounds.Min.Y+pad, bounds.Width()-2*pad, bounds.Height()-2*pad)
-	gap := math.Min(8.0, area.Height()*0.04)
-	rowH := (area.Height() - gap*float64(n-1)) / float64(n)
-	badgeW := math.Min(area.Width()*0.18, math.Max(28.0, rowH*0.9))
-	badgeSize := math.Min(12.0, rowH*0.42)
-	bodySize := math.Min(10.5, rowH*0.32)
+	area := smartArtInsetRect(bounds, pad, pad, pad, pad)
+	rowH, gap := smartArtFitAxisSlots(area.Height(), n, math.Min(8.0, area.Height()*0.04), 0.30)
+	badgeW := math.Min(area.Width()*0.18, math.Max(math.Min(28.0, area.Width()*0.18), rowH*0.9))
+	if badgeW <= 0 {
+		badgeW = math.Max(area.Width()*0.12, 1.0)
+	}
+	badgeSize := math.Max(math.Min(12.0, rowH*0.42), 1.0)
+	bodySize := math.Max(math.Min(10.5, rowH*0.32), 1.0)
 	badgeCards := make([]smartArtCardSpec, n)
 	badgeCols := make([]gfxgo.Color, n)
 	bodyCards := make([]smartArtCardSpec, n)
@@ -4757,18 +5241,144 @@ func layoutSmartArtList(nodes []*smartArtDataNode, ctx *smartArtStyleContext, th
 		badgeCards[i] = smartArtCardSpec{title: strconv.Itoa(i + 1), rect: badgeRect, center: true}
 		badgeCols[i] = badgeTC
 		title, bullets := smartArtNodeTitleAndBullets(nd)
-		textRect := gfxgo.RectXYWH(area.Min.X+badgeW+8, y+4, area.Width()-badgeW-14, rowH-8)
-		bodyCards[i] = smartArtCardSpec{title: title, details: bullets, rect: textRect, center: false}
+		textRect := smartArtInsetRect(gfxgo.RectXYWH(area.Min.X+badgeW, y, math.Max(area.Width()-badgeW, 1.0), rowH), 8, 4, 6, 4)
+		bodyCards[i] = smartArtCardSpec{title: title, details: bullets, node: nd, includeChildren: true, rect: textRect, center: false}
 	}
 	badgeScale := smartArtSyncCardsScale(badgeCards, badgeSize, theme, fonts)
 	bodyScale := smartArtSyncCardsScale(bodyCards, bodySize, theme, fonts)
 	for i := 0; i < n; i++ {
 		sIdx := len(out)
 		smartArtDrawCardTextThemed(badgeCards[i].title, nil, badgeCards[i].rect, badgeCols[i], badgeSize, true, badgeScale, theme, fonts, &out)
-		smartArtDrawCardTextThemed(bodyCards[i].title, bodyCards[i].details, bodyCards[i].rect, rgb8Color(0x1F, 0x1F, 0x1F), bodySize, false, bodyScale, theme, fonts, &out)
+		smartArtDrawCardSpec(bodyCards[i], rgb8Color(0x1F, 0x1F, 0x1F), bodySize, bodyScale, theme, ctx.clrMap, fonts, &out)
 		ctx.tagElems(sIdx, len(out), nodes[i].id)
 	}
 	return out
+}
+
+// smartArtCloneRichParas 深拷贝并补齐逻辑节点<dgm:t>的富文本段落样式
+// 入参: nd 逻辑数据节点指针, fallbackSize 缺省字号, defAlign 默认对齐方式, boldIfUnset 缺省时是否自动加粗, forceBullet 无项目符号时是否自动补充项目符号, extraLvl 附加多级缩进级别
+// 返回: []smartArtTextPara 克隆并补齐后的段落切片
+func smartArtCloneRichParas(nd *smartArtDataNode, fallbackSize float64, defAlign string, boldIfUnset, forceBullet bool, extraLvl int) []smartArtTextPara {
+	if nd == nil {
+		return nil
+	}
+	if nd.txBody != nil && len(nd.txBody.paras) > 0 {
+		out := make([]smartArtTextPara, 0, len(nd.txBody.paras))
+		for pi, p := range nd.txBody.paras {
+			cp := p
+			if !cp.hasAlign {
+				cp.align = defAlign
+			}
+			cp.lvl += extraLvl
+			if cp.defFontSize <= 0 {
+				cp.defFontSize = fallbackSize
+			}
+			hasText := false
+			cp.runs = make([]smartArtTextRun, 0, len(p.runs))
+			for _, r := range p.runs {
+				rc := r
+				if rc.fontSize <= 0 {
+					rc.fontSize = cp.defFontSize
+				}
+				if boldIfUnset && pi == 0 && !rc.bold && !rc.italic && !rc.hasColor && r.fontSize <= 0 && !p.defBold {
+					rc.bold = true
+				}
+				if strings.TrimSpace(rc.text) != "" {
+					hasText = true
+				}
+				cp.runs = append(cp.runs, rc)
+			}
+			if !hasText {
+				continue
+			}
+			if forceBullet && cp.bullet == "" && cp.buAutoNum == "" && !cp.hasBuNone {
+				cp.bullet = "•"
+			}
+			out = append(out, cp)
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	if t := strings.TrimSpace(nd.text); t != "" {
+		p := smartArtTextPara{
+			align: defAlign,
+			lvl:   extraLvl,
+			runs:  []smartArtTextRun{{text: t, fontSize: fallbackSize, bold: boldIfUnset}},
+		}
+		if forceBullet {
+			p.bullet = "•"
+		}
+		return []smartArtTextPara{p}
+	}
+	return nil
+}
+
+// smartArtBuildRichNodeTextBody 保留节点原始<dgm:t>局部富文本样式(粗斜体、字号、颜色、对齐、多级项目符号)构建SmartArt文本框
+// 入参: nd 逻辑数据节点指针, baseSize 主基准字号, secSize 次级要点基准字号, alignCenter 是否默认居中对齐, includeChildren 是否附加子节点富文本要点
+// 返回: *smartArtTextBody 构建的富文本框对象，无文本时返回nil
+func smartArtBuildRichNodeTextBody(nd *smartArtDataNode, baseSize, secSize float64, alignCenter, includeChildren bool) *smartArtTextBody {
+	if nd == nil {
+		return nil
+	}
+	if baseSize < 4.5 {
+		baseSize = 4.5
+	}
+	if secSize <= 0 {
+		secSize = math.Max(4.0, baseSize*0.84)
+	}
+	defAlign := "l"
+	if alignCenter {
+		defAlign = "ctr"
+	}
+	paras := smartArtCloneRichParas(nd, baseSize, defAlign, true, false, 0)
+	if includeChildren {
+		var appendChildren func(list []*smartArtDataNode, lvl int)
+		appendChildren = func(list []*smartArtDataNode, lvl int) {
+			for _, ch := range list {
+				if ch == nil {
+					continue
+				}
+				chAlign := defAlign
+				if lvl > 0 && alignCenter {
+					chAlign = "l"
+				}
+				chSize := math.Max(4.0, secSize*math.Pow(0.92, float64(max(lvl-1, 0))))
+				cp := smartArtCloneRichParas(ch, chSize, chAlign, false, true, lvl)
+				paras = append(paras, cp...)
+				if len(ch.children) > 0 && lvl < 3 {
+					appendChildren(ch.children, lvl+1)
+				}
+			}
+		}
+		appendChildren(nd.children, 1)
+	}
+	if len(paras) == 0 {
+		return nil
+	}
+	anchor := "ctr"
+	wrap := true
+	var rot float64
+	vert := ""
+	if nd.txBody != nil {
+		if nd.txBody.anchor != "" {
+			anchor = nd.txBody.anchor
+		}
+		wrap = nd.txBody.wrap
+		rot = nd.txBody.rot
+		vert = nd.txBody.vert
+	}
+	return &smartArtTextBody{
+		lIns:   0,
+		tIns:   0,
+		rIns:   0,
+		bIns:   0,
+		anchor: anchor,
+		wrap:   wrap,
+		rot:    rot,
+		vert:   vert,
+		paras:  paras,
+	}
 }
 
 // smartArtBuildCardTextBody 构建降级卡片的文本框模型（留空显式字体名以自动继承主题多脚本三槽字体）
@@ -4814,6 +5424,18 @@ func smartArtBuildCardTextBody(title string, details []string, baseSize float64,
 	}
 }
 
+// smartArtCardSpecTextBody 优先保留节点原始<dgm:t>富文本并回退纯文本构建卡片文本框
+// 入参: c 卡片排版规格, baseSize 基准字号
+// 返回: *smartArtTextBody 构建的文本框指针
+func smartArtCardSpecTextBody(c smartArtCardSpec, baseSize float64) *smartArtTextBody {
+	if c.node != nil && c.node.txBody != nil && len(c.node.txBody.paras) > 0 {
+		if tb := smartArtBuildRichNodeTextBody(c.node, baseSize, 0, c.center, c.includeChildren); tb != nil {
+			return tb
+		}
+	}
+	return smartArtBuildCardTextBody(c.title, c.details, baseSize, c.center)
+}
+
 // smartArtSyncCardsScale 计算同级卡片组的统一最小字号缩放比例
 // 入参: cards 同级卡片规格切片, baseSize 基准字号, theme 文档主题数据, fonts 字体目录
 // 返回: float64 统一最小缩放比例(0.05..1.0)
@@ -4823,7 +5445,7 @@ func smartArtSyncCardsScale(cards []smartArtCardSpec, baseSize float64, theme *t
 		if c.rect.Width() <= 4 || c.rect.Height() <= 4 {
 			continue
 		}
-		tb := smartArtBuildCardTextBody(c.title, c.details, baseSize, c.center)
+		tb := smartArtCardSpecTextBody(c, baseSize)
 		if tb == nil {
 			continue
 		}
@@ -4838,6 +5460,22 @@ func smartArtSyncCardsScale(cards []smartArtCardSpec, baseSize float64, theme *t
 		}
 	}
 	return minScale
+}
+
+// smartArtDrawCardSpec 按卡片规格保留节点原始<dgm:t>富文本样式并应用同级统一缩放绘制文本
+// 入参: c 卡片规格, textColor 默认文字颜色, baseSize 基准字号, scale 同级缩放上限, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
+func smartArtDrawCardSpec(c smartArtCardSpec, textColor gfxgo.Color, baseSize, scale float64, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
+	if c.rect.Width() <= 4 || c.rect.Height() <= 4 {
+		return
+	}
+	tb := smartArtCardSpecTextBody(c, baseSize)
+	if tb == nil {
+		return
+	}
+	tb.maxScale = scale
+	st := smartArtStyleRef{fontColor: dmlColorSpec{Kind: dmlColorSRGB, RGB: textColor}}
+	xf := dmlTransform{X: c.rect.Min.X, Y: c.rect.Min.Y, W: c.rect.Width(), H: c.rect.Height()}
+	renderSmartArtTextBody(tb, xf, gfxgo.Identity(), st, false, theme, clrMap, fonts, out)
 }
 
 // smartArtDrawCardTextThemed 在指定卡片矩形内按主题三槽字体与同级统一缩放绘制标题和子要点文本
@@ -5205,8 +5843,37 @@ func smartArtBuildDrawingXMLFromScene(elems []SceneElement, bounds gfxgo.Rect, p
 				continue
 			}
 			tx := el.Text
-			tw := math.Max(tx.Width+4, tx.FontSize*float64(utf8.RuneCountInString(tx.Text))*0.7+4)
-			th := math.Max(tx.Height, tx.FontSize*1.35)
+			fs := tx.FontSize
+			if fs <= 0 {
+				fs = smartArtDefaultFontPt
+			}
+			vertAttr := strings.TrimSpace(tx.VerticalMode)
+			if strings.EqualFold(vertAttr, "horz") {
+				vertAttr = ""
+			} else if vertAttr == "" && tx.Vertical {
+				vertAttr = "eaVert"
+			}
+			isStackVert := vertAttr != "" && isVerticalStackMode(vertAttr)
+			isRTLStackVert := vertAttr == "eaVert" || vertAttr == "wordArtVert" || vertAttr == "wordArtVertRtl"
+			var tw, th float64
+			if isStackVert {
+				lines := strings.Split(tx.Text, "\n")
+				colCount := len(lines)
+				maxRunes := 1
+				for _, ln := range lines {
+					if rc := utf8.RuneCountInString(ln); rc > maxRunes {
+						maxRunes = rc
+					}
+				}
+				tw = math.Max(fs*smartArtLineHeightRatio*float64(colCount), fs*1.35)
+				th = math.Max(tx.Height+4, fs*float64(maxRunes)*1.15+4)
+			} else if vertAttr != "" {
+				tw = math.Max(tx.Width+4, fs*1.35)
+				th = math.Max(tx.Height+4, fs*float64(utf8.RuneCountInString(tx.Text))*1.15+4)
+			} else {
+				tw = math.Max(tx.Width+4, fs*float64(utf8.RuneCountInString(tx.Text))*0.7+4)
+				th = math.Max(tx.Height, fs*1.35)
+			}
 			tb := gfxgo.RectXYWH(tx.X, tx.Y, tw, th)
 			txRot := 0.0
 			if !tx.Matrix.IsZero() && !tx.Matrix.IsIdentity() {
@@ -5245,11 +5912,23 @@ func smartArtBuildDrawingXMLFromScene(elems []SceneElement, bounds gfxgo.Rect, p
 			buf = strconv.AppendInt(buf, ptToEMU(math.Max(tb.Width(), 1)), 10)
 			buf = append(buf, `" cy="`...)
 			buf = strconv.AppendInt(buf, ptToEMU(math.Max(tb.Height(), 1)), 10)
-			buf = append(buf, `"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></dsp:spPr><dsp:txBody><a:bodyPr lIns="0" tIns="0" rIns="0" bIns="0" wrap="none" anchor="t"/><a:lstStyle/><a:p><a:r><a:rPr lang="zh-CN" sz="`...)
-			fs := tx.FontSize
-			if fs <= 0 {
-				fs = smartArtDefaultFontPt
+			anchorAttr := "t"
+			if isRTLStackVert {
+				anchorAttr = "b"
 			}
+			buf = append(buf, `"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></dsp:spPr><dsp:txBody><a:bodyPr lIns="0" tIns="0" rIns="0" bIns="0" wrap="none" anchor="`...)
+			buf = append(buf, anchorAttr...)
+			buf = append(buf, '"')
+			if vertAttr != "" {
+				buf = append(buf, ` vert="`...)
+				buf = appendXMLEscaped(buf, vertAttr)
+				buf = append(buf, '"')
+			}
+			buf = append(buf, `/><a:lstStyle/><a:p>`...)
+			if isStackVert {
+				buf = append(buf, `<a:pPr algn="l"/>`...)
+			}
+			buf = append(buf, `<a:r><a:rPr lang="zh-CN" sz="`...)
 			buf = strconv.AppendInt(buf, int64(math.Round(fs*100.0)), 10)
 			buf = append(buf, '"')
 			if tx.Bold {
@@ -5257,6 +5936,12 @@ func smartArtBuildDrawingXMLFromScene(elems []SceneElement, bounds gfxgo.Rect, p
 			}
 			if tx.Italic {
 				buf = append(buf, ` i="1"`...)
+			}
+			if tx.Underline {
+				buf = append(buf, ` u="sng"`...)
+			}
+			if tx.Strikeout {
+				buf = append(buf, ` strike="sngStrike"`...)
 			}
 			buf = append(buf, `><a:solidFill>`...)
 			appendColor(tx.Color)
@@ -5277,7 +5962,2897 @@ func smartArtBuildDrawingXMLFromScene(elems []SceneElement, bounds gfxgo.Rect, p
 	return append(buf, `</dsp:spTree></dsp:drawing>`...)
 }
 
-// smartArtBuildLayoutDefXML 生成符合ECMA-376 DrawingML Diagram规范的完整<dgm:layoutDef>与<dgm:layoutNode>结构
+// parseSmartArtLayoutDef 完整解析diagrams/layoutN.xml中的<dgm:layoutDef>嵌套布局树、控制流、约束方程与溢出规则
+// 入参: layoutXML 布局定义XML字节
+// 返回: *dgmLayoutDef 解析出的布局定义树，无效或缺少layoutNode时返回nil
+func parseSmartArtLayoutDef(layoutXML []byte) *dgmLayoutDef {
+	if len(layoutXML) == 0 {
+		return nil
+	}
+	sc := newXMLScanner(layoutXML)
+	var def *dgmLayoutDef
+	for sc.next() {
+		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
+			continue
+		}
+		if sc.isLocal("layoutDef") {
+			def = &dgmLayoutDef{uniqueID: sc.attrValue("uniqueId")}
+			if sc.kind != xmlStart {
+				return def
+			}
+			depth := 1
+			for depth > 0 && sc.next() {
+				switch sc.kind {
+				case xmlStart, xmlSelfClose:
+					if depth == 1 {
+						switch string(sc.local) {
+						case "title":
+							if v := sc.attrValue("val"); v != "" && def.title == "" {
+								def.title = v
+							}
+						case "layoutNode":
+							if def.root == nil {
+								def.root = scanDGMLayoutNode(sc, 0)
+								continue
+							}
+						}
+					}
+					if sc.kind == xmlStart {
+						depth++
+					}
+				case xmlEnd:
+					depth--
+				}
+			}
+			return def
+		}
+	}
+	return nil
+}
+
+// scanDGMLayoutNode 递归解析<dgm:layoutNode>的算法、参数、形状、变量、呈现绑定、约束、规则与有序子项
+// 入参: sc XML流式扫描器, nestDepth 当前嵌套深度
+// 返回: *dgmLayoutNode 解析出的布局树节点
+func scanDGMLayoutNode(sc *xmlScanner, nestDepth int) *dgmLayoutNode {
+	if nestDepth >= smartArtMaxDepth {
+		if sc.kind == xmlStart {
+			sc.skipElement()
+		}
+		return nil
+	}
+	nd := &dgmLayoutNode{
+		name:     sc.attrValue("name"),
+		styleLbl: sc.attrValue("styleLbl"),
+		chOrder:  sc.attrValue("chOrder"),
+	}
+	if sc.kind != xmlStart {
+		return nd
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "alg":
+					nd.algType = strings.TrimSpace(sc.attrValue("type"))
+					if sc.kind == xmlStart {
+						aDepth := 1
+						for aDepth > 0 && sc.next() {
+							switch sc.kind {
+							case xmlStart, xmlSelfClose:
+								if aDepth == 1 && sc.isLocal("param") {
+									pt := strings.TrimSpace(sc.attrValue("type"))
+									pv := strings.TrimSpace(sc.attrValue("val"))
+									if pt != "" {
+										if nd.algParams == nil {
+											nd.algParams = make(map[string]string)
+										}
+										nd.algParams[strings.ToLower(pt)] = pv
+									}
+								}
+								if sc.kind == xmlStart {
+									aDepth++
+								}
+							case xmlEnd:
+								aDepth--
+							}
+						}
+						continue
+					}
+				case "shape":
+					nd.shapeType = strings.TrimSpace(sc.attrValue("type"))
+					if hg, ok := sc.attrString("hideGeom"); ok {
+						nd.shapeHide = parseXMLBoolAttr(hg)
+					}
+					if bp, ok := sc.attrString("blipPhldr"); ok {
+						nd.shapeBlipPhldr = parseXMLBoolAttr(bp)
+					}
+					if rot, ok := parseFloatBytes(attrOrEmpty(sc, "rot")); ok && !math.IsNaN(rot) && !math.IsInf(rot, 0) {
+						nd.shapeRot = rot
+					}
+					if sc.kind == xmlStart {
+						sDepth := 1
+						for sDepth > 0 && sc.next() {
+							switch sc.kind {
+							case xmlStart, xmlSelfClose:
+								if sc.isLocal("adj") {
+									idx := strings.TrimSpace(sc.attrValue("idx"))
+									if v, ok := parseFloatBytes(attrOrEmpty(sc, "val")); ok && !math.IsNaN(v) && !math.IsInf(v, 0) && idx != "" {
+										if nd.shapeAdjs == nil {
+											nd.shapeAdjs = make(map[string]float64)
+										}
+										nd.shapeAdjs["adj"+idx] = v * 100000.0
+										if idx == "1" {
+											nd.shapeAdjs["adj"] = v * 100000.0
+										}
+									}
+								}
+								if sc.kind == xmlStart {
+									sDepth++
+								}
+							case xmlEnd:
+								sDepth--
+							}
+						}
+						continue
+					}
+				case "varLst":
+					if sc.kind == xmlStart {
+						vDepth := 1
+						for vDepth > 0 && sc.next() {
+							switch sc.kind {
+							case xmlStart, xmlSelfClose:
+								if vDepth == 1 {
+									if nd.vars == nil {
+										nd.vars = make(map[string]string)
+									}
+									nd.vars[strings.ToLower(string(sc.local))] = strings.TrimSpace(sc.attrValue("val"))
+								}
+								if sc.kind == xmlStart {
+									vDepth++
+								}
+							case xmlEnd:
+								vDepth--
+							}
+						}
+						continue
+					}
+				case "presOf":
+					nd.presOf = &dgmPresOf{
+						axis:   strings.TrimSpace(sc.attrValue("axis")),
+						ptType: strings.TrimSpace(sc.attrValue("ptType")),
+						st:     strings.TrimSpace(sc.attrValue("st")),
+						cnt:    strings.TrimSpace(sc.attrValue("cnt")),
+						step:   strings.TrimSpace(sc.attrValue("step")),
+					}
+					if sc.kind == xmlStart {
+						sc.skipElement()
+						continue
+					}
+				case "constrLst":
+					if sc.kind == xmlStart {
+						cDepth := 1
+						for cDepth > 0 && sc.next() {
+							switch sc.kind {
+							case xmlStart, xmlSelfClose:
+								if cDepth == 1 && sc.isLocal("constr") {
+									c := dgmConstr{
+										cType:      strings.TrimSpace(sc.attrValue("type")),
+										cFor:       strings.TrimSpace(sc.attrValue("for")),
+										forName:    strings.TrimSpace(sc.attrValue("forName")),
+										ptType:     strings.TrimSpace(sc.attrValue("ptType")),
+										refType:    strings.TrimSpace(sc.attrValue("refType")),
+										refFor:     strings.TrimSpace(sc.attrValue("refFor")),
+										refForName: strings.TrimSpace(sc.attrValue("refForName")),
+										refPtType:  strings.TrimSpace(sc.attrValue("refPtType")),
+										op:         strings.TrimSpace(sc.attrValue("op")),
+										fact:       1.0,
+									}
+									if v, ok := parseFloatBytes(attrOrEmpty(sc, "val")); ok && !math.IsNaN(v) && !math.IsInf(v, 0) {
+										c.hasVal = true
+										c.val = v
+									}
+									if f, ok := parseFloatBytes(attrOrEmpty(sc, "fact")); ok && !math.IsNaN(f) && !math.IsInf(f, 0) {
+										c.hasFact = true
+										c.fact = f
+									}
+									if c.cType != "" {
+										nd.constrs = append(nd.constrs, c)
+									}
+								}
+								if sc.kind == xmlStart {
+									cDepth++
+								}
+							case xmlEnd:
+								cDepth--
+							}
+						}
+						continue
+					}
+				case "ruleLst":
+					if sc.kind == xmlStart {
+						rDepth := 1
+						for rDepth > 0 && sc.next() {
+							switch sc.kind {
+							case xmlStart, xmlSelfClose:
+								if rDepth == 1 && sc.isLocal("rule") {
+									rl := dgmRule{
+										rType:   strings.TrimSpace(sc.attrValue("type")),
+										rFor:    strings.TrimSpace(sc.attrValue("for")),
+										forName: strings.TrimSpace(sc.attrValue("forName")),
+										ptType:  strings.TrimSpace(sc.attrValue("ptType")),
+										fact:    1.0,
+									}
+									if v, ok := parseFloatBytes(attrOrEmpty(sc, "val")); ok && !math.IsNaN(v) && !math.IsInf(v, 0) {
+										rl.hasVal = true
+										rl.val = v
+									}
+									if f, ok := parseFloatBytes(attrOrEmpty(sc, "fact")); ok && !math.IsNaN(f) && !math.IsInf(f, 0) {
+										rl.hasFact = true
+										rl.fact = f
+									}
+									if mv, ok := parseFloatBytes(attrOrEmpty(sc, "max")); ok && !math.IsNaN(mv) && !math.IsInf(mv, 0) {
+										rl.hasMax = true
+										rl.maxVal = mv
+									}
+									if rl.rType != "" {
+										nd.rules = append(nd.rules, rl)
+									}
+								}
+								if sc.kind == xmlStart {
+									rDepth++
+								}
+							case xmlEnd:
+								rDepth--
+							}
+						}
+						continue
+					}
+				case "layoutNode":
+					if nestDepth+1 >= smartArtMaxDepth {
+						if sc.kind == xmlStart {
+							sc.skipElement()
+						}
+						continue
+					}
+					if ch := scanDGMLayoutNode(sc, nestDepth+1); ch != nil {
+						nd.items = append(nd.items, dgmLayoutItem{kind: "layoutNode", node: ch})
+					}
+					continue
+				case "forEach":
+					if nestDepth+1 >= smartArtMaxDepth {
+						if sc.kind == xmlStart {
+							sc.skipElement()
+						}
+						continue
+					}
+					if ch := scanDGMForEach(sc, nestDepth+1); ch != nil {
+						nd.items = append(nd.items, dgmLayoutItem{kind: "forEach", forEach: ch})
+					}
+					continue
+				case "choose":
+					if nestDepth+1 >= smartArtMaxDepth {
+						if sc.kind == xmlStart {
+							sc.skipElement()
+						}
+						continue
+					}
+					if ch := scanDGMChoose(sc, nestDepth+1); ch != nil {
+						nd.items = append(nd.items, dgmLayoutItem{kind: "choose", choose: ch})
+					}
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return nd
+}
+
+// scanDGMForEach 解析<dgm:forEach>轴遍历属性及其内部有序子指令
+// 入参: sc XML流式扫描器, nestDepth 当前嵌套深度
+// 返回: *dgmForEach 解析出的遍历指令
+func scanDGMForEach(sc *xmlScanner, nestDepth int) *dgmForEach {
+	if nestDepth >= smartArtMaxDepth {
+		if sc.kind == xmlStart {
+			sc.skipElement()
+		}
+		return nil
+	}
+	fe := &dgmForEach{
+		name:          sc.attrValue("name"),
+		axis:          strings.TrimSpace(sc.attrValue("axis")),
+		ptType:        strings.TrimSpace(sc.attrValue("ptType")),
+		st:            strings.TrimSpace(sc.attrValue("st")),
+		cnt:           strings.TrimSpace(sc.attrValue("cnt")),
+		step:          strings.TrimSpace(sc.attrValue("step")),
+		hideLastTrans: strings.TrimSpace(sc.attrValue("hideLastTrans")),
+	}
+	if sc.kind != xmlStart {
+		return fe
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "layoutNode":
+					if nestDepth+1 >= smartArtMaxDepth {
+						if sc.kind == xmlStart {
+							sc.skipElement()
+						}
+						continue
+					}
+					if ch := scanDGMLayoutNode(sc, nestDepth+1); ch != nil {
+						fe.items = append(fe.items, dgmLayoutItem{kind: "layoutNode", node: ch})
+					}
+					continue
+				case "forEach":
+					if nestDepth+1 >= smartArtMaxDepth {
+						if sc.kind == xmlStart {
+							sc.skipElement()
+						}
+						continue
+					}
+					if ch := scanDGMForEach(sc, nestDepth+1); ch != nil {
+						fe.items = append(fe.items, dgmLayoutItem{kind: "forEach", forEach: ch})
+					}
+					continue
+				case "choose":
+					if nestDepth+1 >= smartArtMaxDepth {
+						if sc.kind == xmlStart {
+							sc.skipElement()
+						}
+						continue
+					}
+					if ch := scanDGMChoose(sc, nestDepth+1); ch != nil {
+						fe.items = append(fe.items, dgmLayoutItem{kind: "choose", choose: ch})
+					}
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return fe
+}
+
+// scanDGMChoose 解析<dgm:choose>内的全部<dgm:if>与<dgm:else>条件分支
+// 入参: sc XML流式扫描器, nestDepth 当前嵌套深度
+// 返回: *dgmChoose 解析出的条件选择指令
+func scanDGMChoose(sc *xmlScanner, nestDepth int) *dgmChoose {
+	if nestDepth >= smartArtMaxDepth {
+		if sc.kind == xmlStart {
+			sc.skipElement()
+		}
+		return nil
+	}
+	ch := &dgmChoose{name: sc.attrValue("name")}
+	if sc.kind != xmlStart {
+		return ch
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				if sc.isLocal("if") {
+					if nestDepth+1 >= smartArtMaxDepth {
+						if sc.kind == xmlStart {
+							sc.skipElement()
+						}
+						continue
+					}
+					if br := scanDGMIfBranch(sc, nestDepth+1); br != nil {
+						ch.ifs = append(ch.ifs, br)
+					}
+					continue
+				}
+				if sc.isLocal("else") {
+					if nestDepth+1 >= smartArtMaxDepth {
+						if sc.kind == xmlStart {
+							sc.skipElement()
+						}
+						continue
+					}
+					ch.elseBr = scanDGMIfBranch(sc, nestDepth+1)
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return ch
+}
+
+// scanDGMIfBranch 解析单个<dgm:if>条件表达式或<dgm:else>分支及其有序子指令
+// 入参: sc XML流式扫描器, nestDepth 当前嵌套深度
+// 返回: *dgmIfBranch 解析出的分支结构
+func scanDGMIfBranch(sc *xmlScanner, nestDepth int) *dgmIfBranch {
+	if nestDepth >= smartArtMaxDepth {
+		if sc.kind == xmlStart {
+			sc.skipElement()
+		}
+		return nil
+	}
+	br := &dgmIfBranch{
+		name:          sc.attrValue("name"),
+		funcName:      strings.TrimSpace(sc.attrValue("func")),
+		arg:           strings.TrimSpace(sc.attrValue("arg")),
+		op:            strings.TrimSpace(sc.attrValue("op")),
+		val:           strings.TrimSpace(sc.attrValue("val")),
+		axis:          strings.TrimSpace(sc.attrValue("axis")),
+		ptType:        strings.TrimSpace(sc.attrValue("ptType")),
+		st:            strings.TrimSpace(sc.attrValue("st")),
+		cnt:           strings.TrimSpace(sc.attrValue("cnt")),
+		step:          strings.TrimSpace(sc.attrValue("step")),
+		hideLastTrans: strings.TrimSpace(sc.attrValue("hideLastTrans")),
+	}
+	if sc.kind != xmlStart {
+		return br
+	}
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "layoutNode":
+					if nestDepth+1 >= smartArtMaxDepth {
+						if sc.kind == xmlStart {
+							sc.skipElement()
+						}
+						continue
+					}
+					if ch := scanDGMLayoutNode(sc, nestDepth+1); ch != nil {
+						br.items = append(br.items, dgmLayoutItem{kind: "layoutNode", node: ch})
+					}
+					continue
+				case "forEach":
+					if nestDepth+1 >= smartArtMaxDepth {
+						if sc.kind == xmlStart {
+							sc.skipElement()
+						}
+						continue
+					}
+					if ch := scanDGMForEach(sc, nestDepth+1); ch != nil {
+						br.items = append(br.items, dgmLayoutItem{kind: "forEach", forEach: ch})
+					}
+					continue
+				case "choose":
+					if nestDepth+1 >= smartArtMaxDepth {
+						if sc.kind == xmlStart {
+							sc.skipElement()
+						}
+						continue
+					}
+					if ch := scanDGMChoose(sc, nestDepth+1); ch != nil {
+						br.items = append(br.items, dgmLayoutItem{kind: "choose", choose: ch})
+					}
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return br
+}
+
+// dgmLayoutNodeHasExecutableAlg 判断布局定义树是否包含至少一个可执行布局算法或有效子指令节点
+// 入参: nd 布局根节点指针
+// 返回: bool 是否可交由通用DiagramML引擎执行
+func dgmLayoutNodeHasExecutableAlg(nd *dgmLayoutNode) bool {
+	return dgmLayoutNodeHasExecutableAlgDepth(nd, 0)
+}
+
+// dgmLayoutNodeHasExecutableAlgDepth 按嵌套深度上限判断布局定义树是否包含可执行布局算法或有效子指令节点
+// 入参: nd 布局节点指针, depth 当前嵌套深度
+// 返回: bool 是否可交由通用DiagramML引擎执行
+func dgmLayoutNodeHasExecutableAlgDepth(nd *dgmLayoutNode, depth int) bool {
+	if nd == nil || depth >= smartArtMaxDepth {
+		return false
+	}
+	if nd.algType != "" {
+		return true
+	}
+	for _, it := range nd.items {
+		switch it.kind {
+		case "layoutNode":
+			if dgmLayoutNodeHasExecutableAlgDepth(it.node, depth+1) {
+				return true
+			}
+		case "forEach":
+			if it.forEach != nil && len(it.forEach.items) > 0 {
+				return true
+			}
+		case "choose":
+			if it.choose != nil && (len(it.choose.ifs) > 0 || it.choose.elseBr != nil) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// dgmMatchPtType 判断逻辑数据节点是否匹配DiagramML ptType过滤器
+// 入参: nd 逻辑数据节点指针, filter 单个ptType枚举(all/node/asst/nonAsst/sibTrans/parTrans/doc/pres)
+// 返回: bool 是否匹配
+func dgmMatchPtType(nd *smartArtDataNode, filter string) bool {
+	if nd == nil {
+		return false
+	}
+	f := strings.ToLower(strings.TrimSpace(filter))
+	if f == "" || f == "all" {
+		return true
+	}
+	k := strings.ToLower(strings.TrimSpace(nd.kind))
+	switch f {
+	case "node":
+		return k == "node" || k == "asst"
+	case "nonasst":
+		return k == "node"
+	case "asst":
+		return k == "asst"
+	case "sibtrans":
+		return k == "sibtrans"
+	case "partrans":
+		return k == "partrans"
+	case "doc":
+		return k == "doc"
+	case "pres":
+		return k == "pres"
+	default:
+		return k == f
+	}
+}
+
+// dgmParseIntList 解析DiagramML空格分隔整数列表属性(st/cnt/step)
+// 入参: raw 属性字符串
+// 返回: []int 整数切片
+func dgmParseIntList(raw string) []int {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	fields := strings.Fields(raw)
+	out := make([]int, 0, len(fields))
+	for _, f := range fields {
+		if v, err := strconv.Atoi(f); err == nil {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// dgmSliceAxisResults 按DiagramML 1-based st、cnt、step对轴遍历结果切片
+// 入参: list 候选数据节点切片, st 起始位置(1-based), cnt 最大返回个数(0为全部), step 步进值(>=1)
+// 返回: []*smartArtDataNode 切片后的节点列表
+func dgmSliceAxisResults(list []*smartArtDataNode, st, cnt, step int) []*smartArtDataNode {
+	if len(list) == 0 {
+		return nil
+	}
+	if st <= 0 {
+		st = 1
+	}
+	if step <= 0 {
+		step = 1
+	}
+	startIdx := st - 1
+	if startIdx >= len(list) {
+		return nil
+	}
+	var out []*smartArtDataNode
+	for i := startIdx; i < len(list); {
+		out = append(out, list[i])
+		if cnt > 0 && len(out) >= cnt {
+			break
+		}
+		if step > len(list)-1-i {
+			break
+		}
+		i += step
+	}
+	return out
+}
+
+// dgmEvalAxis 按ECMA-376 DiagramML规则对当前数据节点求值多步axis、ptType、st、cnt、step与hideLastTrans
+// 入参: cur 当前数据节点, docRoot 虚拟文档根节点, axis 轴名称列表, ptType 节点类型过滤列表, stStr 起始偏移列表, cntStr 数量上限列表, stepStr 步长列表, hideLastTrans 是否隐藏末尾转换节点
+// 返回: []*smartArtDataNode 求值结果数据节点切片
+func dgmEvalAxis(cur, docRoot *smartArtDataNode, axis, ptType, stStr, cntStr, stepStr, hideLastTrans string) []*smartArtDataNode {
+	if cur == nil {
+		return nil
+	}
+	axes := strings.Fields(axis)
+	if len(axes) == 0 {
+		axes = []string{"self"}
+	}
+	if len(axes) > dgmMaxAxisSteps {
+		axes = axes[:dgmMaxAxisSteps]
+	}
+	ptTypes := strings.Fields(ptType)
+	sts := dgmParseIntList(stStr)
+	cnts := dgmParseIntList(cntStr)
+	steps := dgmParseIntList(stepStr)
+	hideLastFields := strings.Fields(hideLastTrans)
+	curSet := []*smartArtDataNode{cur}
+	for si, axRaw := range axes {
+		ax := strings.ToLower(strings.TrimSpace(axRaw))
+		ptF := "all"
+		if si < len(ptTypes) {
+			ptF = ptTypes[si]
+		} else if len(ptTypes) > 0 {
+			ptF = ptTypes[len(ptTypes)-1]
+		}
+		hideLast := true
+		if si < len(hideLastFields) {
+			hideLast = parseXMLBoolAttr(hideLastFields[si])
+		} else if len(hideLastFields) > 0 {
+			hideLast = parseXMLBoolAttr(hideLastFields[len(hideLastFields)-1])
+		}
+		stVal, cntVal, stepVal := 1, 0, 1
+		if si < len(sts) {
+			stVal = sts[si]
+		}
+		if si < len(cnts) {
+			cntVal = cnts[si]
+		}
+		if si < len(steps) {
+			stepVal = steps[si]
+		}
+		var next []*smartArtDataNode
+		seenNext := make(map[*smartArtDataNode]struct{})
+		for _, nd := range curSet {
+			if len(next) >= dgmMaxAxisResults {
+				break
+			}
+			if nd == nil {
+				continue
+			}
+			var stepList []*smartArtDataNode
+			switch ax {
+			case "none":
+			case "self":
+				if dgmMatchPtType(nd, ptF) {
+					stepList = append(stepList, nd)
+				}
+			case "root":
+				if docRoot != nil && dgmMatchPtType(docRoot, ptF) {
+					stepList = append(stepList, docRoot)
+				}
+			case "par":
+				if nd.parent != nil && dgmMatchPtType(nd.parent, ptF) {
+					stepList = append(stepList, nd.parent)
+				}
+			case "ancst", "ancstorself":
+				if ax == "ancstorself" && dgmMatchPtType(nd, ptF) {
+					stepList = append(stepList, nd)
+				}
+				seen := map[*smartArtDataNode]bool{nd: true}
+				for p := nd.parent; p != nil && !seen[p] && len(stepList) < dgmMaxAxisResults; p = p.parent {
+					seen[p] = true
+					if dgmMatchPtType(p, ptF) {
+						stepList = append(stepList, p)
+					}
+				}
+			case "ch":
+				if strings.EqualFold(ptF, "parTrans") {
+					for ci, ch := range nd.children {
+						if len(stepList) >= dgmMaxAxisResults {
+							break
+						}
+						stepList = append(stepList, &smartArtDataNode{id: nd.id + ":par:" + strconv.Itoa(ci), kind: "parTrans", parent: nd, ordInSib: ci, transSrc: nd, transDst: ch, children: []*smartArtDataNode{ch}})
+					}
+				} else if strings.EqualFold(ptF, "sibTrans") {
+					limit := len(nd.children)
+					if hideLast && limit > 0 {
+						limit--
+					}
+					for ci := 0; ci < limit && len(stepList) < dgmMaxAxisResults; ci++ {
+						var dst *smartArtDataNode
+						if ci+1 < len(nd.children) {
+							dst = nd.children[ci+1]
+						} else if len(nd.children) > 1 {
+							dst = nd.children[0]
+						}
+						stepList = append(stepList, &smartArtDataNode{id: nd.id + ":sib:" + strconv.Itoa(ci), kind: "sibTrans", parent: nd, ordInSib: ci, transSrc: nd.children[ci], transDst: dst})
+					}
+				} else {
+					for _, ch := range nd.children {
+						if len(stepList) >= dgmMaxAxisResults {
+							break
+						}
+						if dgmMatchPtType(ch, ptF) {
+							stepList = append(stepList, ch)
+						}
+					}
+				}
+			case "des", "desorself":
+				seen := make(map[*smartArtDataNode]bool)
+				var dfs func(x *smartArtDataNode, includeSelf bool)
+				dfs = func(x *smartArtDataNode, includeSelf bool) {
+					if x == nil || seen[x] || len(stepList) >= dgmMaxAxisResults {
+						return
+					}
+					seen[x] = true
+					if includeSelf && dgmMatchPtType(x, ptF) {
+						stepList = append(stepList, x)
+						if len(stepList) >= dgmMaxAxisResults {
+							return
+						}
+					}
+					for _, ch := range x.children {
+						if len(stepList) >= dgmMaxAxisResults {
+							return
+						}
+						dfs(ch, true)
+					}
+				}
+				dfs(nd, ax == "desorself")
+			case "followsib", "follow":
+				if nd.parent != nil {
+					sibs := nd.parent.children
+					pos := -1
+					for k, s := range sibs {
+						if s == nd {
+							pos = k
+							break
+						}
+					}
+					if pos >= 0 {
+						if strings.EqualFold(ptF, "sibTrans") {
+							if pos+1 < len(sibs) {
+								stepList = append(stepList, &smartArtDataNode{id: nd.id + ":sibTrans", kind: "sibTrans", parent: nd.parent, ordInSib: pos, transSrc: nd, transDst: sibs[pos+1]})
+							} else if !hideLast && len(sibs) > 1 {
+								stepList = append(stepList, &smartArtDataNode{id: nd.id + ":sibTransLast", kind: "sibTrans", parent: nd.parent, ordInSib: pos, transSrc: nd, transDst: sibs[0]})
+							}
+						} else if strings.EqualFold(ptF, "parTrans") {
+							stepList = append(stepList, &smartArtDataNode{id: nd.id + ":parTrans", kind: "parTrans", parent: nd.parent, ordInSib: pos, transSrc: nd.parent, transDst: nd})
+						} else {
+							for k := pos + 1; k < len(sibs) && len(stepList) < dgmMaxAxisResults; k++ {
+								if dgmMatchPtType(sibs[k], ptF) {
+									stepList = append(stepList, sibs[k])
+								}
+							}
+						}
+					}
+				}
+			case "precedsib", "preced":
+				if nd.parent != nil {
+					sibs := nd.parent.children
+					pos := -1
+					for k, s := range sibs {
+						if s == nd {
+							pos = k
+							break
+						}
+					}
+					for k := pos - 1; k >= 0 && len(stepList) < dgmMaxAxisResults; k-- {
+						if dgmMatchPtType(sibs[k], ptF) {
+							stepList = append(stepList, sibs[k])
+						}
+					}
+				}
+			}
+			for _, item := range dgmSliceAxisResults(stepList, stVal, cntVal, stepVal) {
+				if item == nil {
+					continue
+				}
+				if _, dup := seenNext[item]; dup {
+					continue
+				}
+				seenNext[item] = struct{}{}
+				next = append(next, item)
+				if len(next) >= dgmMaxAxisResults {
+					break
+				}
+			}
+		}
+		curSet = next
+		if len(curSet) == 0 {
+			break
+		}
+	}
+	return curSet
+}
+
+// dgmNodeDepth 计算逻辑数据节点在数据树中的深度(doc=0, 顶级节点=1)
+// 入参: nd 数据节点指针
+// 返回: int 节点深度值
+func dgmNodeDepth(nd *smartArtDataNode) int {
+	d := 0
+	seen := make(map[*smartArtDataNode]bool)
+	for cur := nd; cur != nil && cur.kind != "doc" && !seen[cur]; cur = cur.parent {
+		seen[cur] = true
+		d++
+	}
+	return d
+}
+
+// dgmSubtreeMaxDepth 计算逻辑数据节点子树的最大相对深度
+// 入参: nd 数据节点指针, seen 防环访问集
+// 返回: int 子树最大深度
+func dgmSubtreeMaxDepth(nd *smartArtDataNode, seen map[*smartArtDataNode]bool) int {
+	if nd == nil || seen[nd] {
+		return 0
+	}
+	seen[nd] = true
+	best := 0
+	for _, ch := range nd.children {
+		if d := dgmSubtreeMaxDepth(ch, seen); d > best {
+			best = d
+		}
+	}
+	if nd.kind == "doc" {
+		return best
+	}
+	return best + 1
+}
+
+// dgmCompareOp 按DiagramML比较操作符(equ/neq/gt/gte/lt/lte)求值数值或布尔字符串比较
+// 入参: leftVal 左侧实际字符串或数值文本, op 比较操作符, rightVal 右侧期望文本
+// 返回: bool 条件是否成立
+func dgmCompareOp(leftVal, op, rightVal string) bool {
+	opL := strings.ToLower(strings.TrimSpace(op))
+	if opL == "" {
+		opL = "equ"
+	}
+	lv, errL := strconv.ParseFloat(strings.TrimSpace(leftVal), 64)
+	rv, errR := strconv.ParseFloat(strings.TrimSpace(rightVal), 64)
+	if errL == nil && errR == nil {
+		switch opL {
+		case "equ":
+			return math.Abs(lv-rv) < 1e-9
+		case "neq":
+			return math.Abs(lv-rv) >= 1e-9
+		case "gt":
+			return lv > rv+1e-9
+		case "gte":
+			return lv >= rv-1e-9
+		case "lt":
+			return lv < rv-1e-9
+		case "lte":
+			return lv <= rv+1e-9
+		}
+	}
+	normBool := func(s string) string {
+		ls := strings.ToLower(strings.TrimSpace(s))
+		if ls == "1" || ls == "true" {
+			return "true"
+		}
+		if ls == "0" || ls == "false" {
+			return "false"
+		}
+		return ls
+	}
+	ls := normBool(leftVal)
+	rs := normBool(rightVal)
+	switch opL {
+	case "neq":
+		return ls != rs
+	case "gt":
+		return ls > rs
+	case "gte":
+		return ls >= rs
+	case "lt":
+		return ls < rs
+	case "lte":
+		return ls <= rs
+	default:
+		return ls == rs
+	}
+}
+
+// dgmEvalCondition 求值<dgm:if>条件分支(支持cnt/depth/maxDepth/pos/revPos/posEven/posOdd/var)
+// 入参: br 条件分支结构指针, cur 当前数据节点, docRoot 虚拟文档根节点, pos 1-based当前迭代位置, total 当前迭代总数, scopeVars 当前作用域变量表
+// 返回: bool 条件是否命中
+func dgmEvalCondition(br *dgmIfBranch, cur, docRoot *smartArtDataNode, pos, total int, scopeVars map[string]string) bool {
+	if br == nil {
+		return false
+	}
+	fn := strings.ToLower(strings.TrimSpace(br.funcName))
+	if fn == "" {
+		return true
+	}
+	var actual string
+	switch fn {
+	case "cnt":
+		ax := br.axis
+		if ax == "" {
+			ax = "ch"
+		}
+		res := dgmEvalAxis(cur, docRoot, ax, br.ptType, br.st, br.cnt, br.step, br.hideLastTrans)
+		actual = strconv.Itoa(len(res))
+	case "depth":
+		actual = strconv.Itoa(dgmNodeDepth(cur))
+	case "maxdepth":
+		actual = strconv.Itoa(dgmSubtreeMaxDepth(cur, make(map[*smartArtDataNode]bool)))
+	case "pos":
+		actual = strconv.Itoa(pos)
+	case "revpos":
+		rp := total - pos + 1
+		if rp < 1 {
+			rp = 1
+		}
+		actual = strconv.Itoa(rp)
+	case "poseven":
+		if pos%2 == 0 {
+			actual = "true"
+		} else {
+			actual = "false"
+		}
+	case "posodd":
+		if pos%2 == 1 {
+			actual = "true"
+		} else {
+			actual = "false"
+		}
+	case "var":
+		if scopeVars != nil {
+			actual = scopeVars[strings.ToLower(strings.TrimSpace(br.arg))]
+		}
+	default:
+		return false
+	}
+	return dgmCompareOp(actual, br.op, br.val)
+}
+
+// dgmMergeVars 合并父作用域与当前节点<dgm:varLst>变量表
+// 入参: parentVars 父作用域变量映射, ownVars 当前节点变量映射
+// 返回: map[string]string 合并后的新变量映射
+func dgmMergeVars(parentVars, ownVars map[string]string) map[string]string {
+	if len(parentVars) == 0 && len(ownVars) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(parentVars)+len(ownVars))
+	for k, v := range parentVars {
+		out[k] = v
+	}
+	for k, v := range ownVars {
+		out[k] = v
+	}
+	return out
+}
+
+// dgmInstantiateItems 递归展开layoutNode/forEach/choose子指令列表并受总盒数预算约束生成实例化布局盒树
+// 入参: items 子指令切片, parentBox 父盒节点, cur 当前数据节点, docRoot 虚拟文档根节点, pos 当前迭代序号, total 迭代总数, scopeVars 作用域变量, recDepth 递归深度, st 引擎状态, boxCount 单图累计盒数指针
+func dgmInstantiateItems(items []dgmLayoutItem, parentBox *dgmBoxNode, cur, docRoot *smartArtDataNode, pos, total int, scopeVars map[string]string, recDepth int, st *dgmEngineState, boxCount *int) {
+	if recDepth > 16 || (boxCount != nil && *boxCount >= dgmMaxTotalBoxNodes) {
+		return
+	}
+	for _, it := range items {
+		if boxCount != nil && *boxCount >= dgmMaxTotalBoxNodes {
+			return
+		}
+		switch it.kind {
+		case "layoutNode":
+			if it.node == nil {
+				continue
+			}
+			child := dgmInstantiateNodeWithCount(it.node, parentBox, cur, docRoot, pos, total, scopeVars, recDepth+1, st, boxCount)
+			if child != nil {
+				parentBox.children = append(parentBox.children, child)
+			}
+		case "forEach":
+			fe := it.forEach
+			if fe == nil {
+				continue
+			}
+			nodes := dgmEvalAxis(cur, docRoot, fe.axis, fe.ptType, fe.st, fe.cnt, fe.step, fe.hideLastTrans)
+			for idx, dn := range nodes {
+				if boxCount != nil && *boxCount >= dgmMaxTotalBoxNodes {
+					return
+				}
+				dgmInstantiateItems(fe.items, parentBox, dn, docRoot, idx+1, len(nodes), scopeVars, recDepth+1, st, boxCount)
+			}
+		case "choose":
+			ch := it.choose
+			if ch == nil {
+				continue
+			}
+			matched := false
+			for _, ifBr := range ch.ifs {
+				if dgmEvalCondition(ifBr, cur, docRoot, pos, total, scopeVars) {
+					dgmInstantiateItems(ifBr.items, parentBox, cur, docRoot, pos, total, scopeVars, recDepth+1, st, boxCount)
+					matched = true
+					break
+				}
+			}
+			if !matched && ch.elseBr != nil {
+				dgmInstantiateItems(ch.elseBr.items, parentBox, cur, docRoot, pos, total, scopeVars, recDepth+1, st, boxCount)
+			}
+		}
+	}
+}
+
+// dgmInstantiateNode 实例化单个<dgm:layoutNode>并绑定呈现数据、子盒关系与连接器端引用
+// 入参: def 布局节点定义, parent 父盒节点, cur 当前数据节点, docRoot 虚拟文档根节点, pos 迭代序号, total 迭代总数, parentVars 父作用域变量, recDepth 递归深度, st 引擎状态
+// 返回: *dgmBoxNode 实例化后的几何盒节点
+func dgmInstantiateNode(def *dgmLayoutNode, parent *dgmBoxNode, cur, docRoot *smartArtDataNode, pos, total int, parentVars map[string]string, recDepth int, st *dgmEngineState) *dgmBoxNode {
+	var boxCount *int
+	if st != nil {
+		if st.boxCount < len(st.allBoxes) {
+			st.boxCount = len(st.allBoxes)
+		}
+		boxCount = &st.boxCount
+	} else {
+		localCount := 0
+		boxCount = &localCount
+	}
+	return dgmInstantiateNodeWithCount(def, parent, cur, docRoot, pos, total, parentVars, recDepth, st, boxCount)
+}
+
+// dgmInstantiateNodeWithCount 受单图总盒数上限保护实例化单个<dgm:layoutNode>
+// 入参: def 布局节点定义, parent 父盒节点, cur 当前数据节点, docRoot 虚拟文档根节点, pos 迭代序号, total 迭代总数, parentVars 父作用域变量, recDepth 递归深度, st 引擎状态, boxCount 单图累计盒数指针
+// 返回: *dgmBoxNode 实例化后的几何盒节点
+func dgmInstantiateNodeWithCount(def *dgmLayoutNode, parent *dgmBoxNode, cur, docRoot *smartArtDataNode, pos, total int, parentVars map[string]string, recDepth int, st *dgmEngineState, boxCount *int) *dgmBoxNode {
+	if def == nil || recDepth > 16 || (boxCount != nil && *boxCount >= dgmMaxTotalBoxNodes) {
+		return nil
+	}
+	if boxCount != nil {
+		*boxCount++
+	}
+	scopeVars := dgmMergeVars(parentVars, def.vars)
+	isTrans := strings.EqualFold(def.algType, "conn") || (cur != nil && (cur.kind == "sibTrans" || cur.kind == "parTrans"))
+	box := &dgmBoxNode{
+		def:       def,
+		dataNode:  cur,
+		scopeVars: scopeVars,
+		vars:      make(map[string]float64),
+		sibIdx:    max(pos-1, 0),
+		sibCount:  max(total, 1),
+		depth:     dgmNodeDepth(cur),
+		isTrans:   isTrans,
+		parent:    parent,
+	}
+	if def.presOf != nil && cur != nil {
+		if def.presOf.axis != "" || def.presOf.ptType != "" {
+			box.presNodes = dgmEvalAxis(cur, docRoot, def.presOf.axis, def.presOf.ptType, def.presOf.st, def.presOf.cnt, def.presOf.step, "")
+		}
+	} else if cur != nil && (cur.kind == "node" || cur.kind == "asst") && strings.EqualFold(def.algType, "tx") {
+		box.presNodes = []*smartArtDataNode{cur}
+	}
+	if st != nil {
+		st.allBoxes = append(st.allBoxes, box)
+	}
+	dgmInstantiateItems(def.items, box, cur, docRoot, pos, total, scopeVars, recDepth+1, st, boxCount)
+	if len(box.children) > 0 {
+		var contentBoxes []*dgmBoxNode
+		boxByData := make(map[*smartArtDataNode]int, len(box.children))
+		for _, ch := range box.children {
+			if !ch.isTrans {
+				if ch.dataNode != nil {
+					if _, exists := boxByData[ch.dataNode]; !exists {
+						boxByData[ch.dataNode] = len(contentBoxes)
+					}
+				}
+				contentBoxes = append(contentBoxes, ch)
+			}
+		}
+		isCycle := strings.EqualFold(def.algType, "cycle")
+		cIdx := 0
+		kept := box.children[:0]
+		for _, ch := range box.children {
+			if !ch.isTrans {
+				ch.sibIdx = cIdx
+				ch.sibCount = len(contentBoxes)
+				cIdx++
+				kept = append(kept, ch)
+				continue
+			}
+			if ch.dataNode != nil && ch.dataNode.kind == "sibTrans" {
+				srcIdx, ok := -1, false
+				if ch.dataNode.transSrc != nil {
+					srcIdx, ok = boxByData[ch.dataNode.transSrc]
+				} else if ch.dataNode.ordInSib >= 0 && ch.dataNode.ordInSib < len(contentBoxes) {
+					srcIdx, ok = ch.dataNode.ordInSib, true
+				}
+				if ok && srcIdx >= 0 && srcIdx < len(contentBoxes) {
+					ch.sibIdx = srcIdx
+					ch.sibCount = len(contentBoxes)
+					ch.fromBox = contentBoxes[srcIdx]
+					if ch.dataNode.transDst != nil {
+						if dstIdx, dstOK := boxByData[ch.dataNode.transDst]; dstOK && dstIdx != srcIdx {
+							ch.toBox = contentBoxes[dstIdx]
+						}
+					}
+					if ch.toBox == nil {
+						if srcIdx+1 < len(contentBoxes) {
+							ch.toBox = contentBoxes[srcIdx+1]
+						} else if isCycle && len(contentBoxes) > 1 {
+							ch.toBox = contentBoxes[0]
+						}
+					}
+				}
+				if ch.fromBox != nil && ch.toBox != nil {
+					kept = append(kept, ch)
+				}
+			} else if ch.dataNode != nil && ch.dataNode.kind == "parTrans" {
+				dstNode := ch.dataNode.transDst
+				if dstNode == nil && len(ch.dataNode.children) > 0 {
+					dstNode = ch.dataNode.children[0]
+				}
+				dstIdx, ok := -1, false
+				if dstNode != nil {
+					dstIdx, ok = boxByData[dstNode]
+				} else if ch.dataNode.ordInSib >= 0 && ch.dataNode.ordInSib < len(contentBoxes) {
+					dstIdx, ok = ch.dataNode.ordInSib, true
+				}
+				if ok && dstIdx >= 0 && dstIdx < len(contentBoxes) {
+					ch.sibIdx = dstIdx
+					ch.sibCount = len(contentBoxes)
+					ch.fromBox = box
+					ch.toBox = contentBoxes[dstIdx]
+					kept = append(kept, ch)
+				}
+			} else {
+				if cIdx > 0 && cIdx <= len(contentBoxes) {
+					ch.fromBox = contentBoxes[cIdx-1]
+				}
+				if cIdx < len(contentBoxes) {
+					ch.toBox = contentBoxes[cIdx]
+				} else if isCycle && len(contentBoxes) > 1 {
+					ch.toBox = contentBoxes[0]
+				}
+				kept = append(kept, ch)
+			}
+		}
+		box.children = kept
+	}
+	return box
+}
+
+// dgmConstrIsFontOrRatio 判断约束属性是否直接以pt或无量纲比值计量(无需mm到pt换算)
+// 入参: cType 约束属性名
+// 返回: bool 是否无需mm到pt转换
+func dgmConstrIsFontOrRatio(cType string) bool {
+	switch strings.ToLower(strings.TrimSpace(cType)) {
+	case "primfontsz", "secfontsz", "ar", "warh", "harh", "alignoff", "ctrshpmap", "spanang", "stang":
+		return true
+	default:
+		return false
+	}
+}
+
+// dgmCollectTargetBoxes 根据for(self/ch/des)、forName与ptType查找约束或规则的目标盒节点集合
+// 入参: owner 约束所在盒节点, cFor 作用范围, forName 节点名过滤, ptType 数据点类型过滤
+// 返回: []*dgmBoxNode 匹配的盒节点列表
+func dgmCollectTargetBoxes(owner *dgmBoxNode, cFor, forName, ptType string) []*dgmBoxNode {
+	if owner == nil {
+		return nil
+	}
+	match := func(b *dgmBoxNode) bool {
+		if b == nil || b.def == nil {
+			return false
+		}
+		if forName != "" && !strings.EqualFold(b.def.name, forName) {
+			return false
+		}
+		if ptType != "" && !strings.EqualFold(ptType, "all") {
+			if b.dataNode != nil && !dgmMatchPtType(b.dataNode, ptType) {
+				return false
+			}
+		}
+		return true
+	}
+	scope := strings.ToLower(strings.TrimSpace(cFor))
+	if scope == "" || scope == "self" {
+		if match(owner) {
+			return []*dgmBoxNode{owner}
+		}
+		return nil
+	}
+	if scope == "ch" {
+		var out []*dgmBoxNode
+		for _, ch := range owner.children {
+			if match(ch) {
+				out = append(out, ch)
+			}
+		}
+		return out
+	}
+	var out []*dgmBoxNode
+	var dfs func(b *dgmBoxNode)
+	dfs = func(b *dgmBoxNode) {
+		for _, ch := range b.children {
+			if match(ch) {
+				out = append(out, ch)
+			}
+			dfs(ch)
+		}
+	}
+	dfs(owner)
+	return out
+}
+
+// dgmSolveConstraints 对指定盒节点子树执行多轮迭代线性约束方程组求解，geomOnly为true时仅刷新依赖容器宽高的几何位置与尺寸约束而不覆盖已降级字号与间距
+// 入参: root 目标子树根盒节点, bounds 目标边界矩形, geomOnly 是否仅重算几何尺寸与偏移约束
+func dgmSolveConstraints(root *dgmBoxNode, bounds gfxgo.Rect, geomOnly bool) {
+	if root == nil {
+		return
+	}
+	root.vars["w"] = bounds.Width()
+	root.vars["h"] = bounds.Height()
+	if !geomOnly {
+		if _, ok := root.vars["primFontSz"]; !ok {
+			root.vars["primFontSz"] = 12.0
+		}
+		if _, ok := root.vars["secFontSz"]; !ok {
+			root.vars["secFontSz"] = 10.0
+		}
+	}
+	type ownedConstr struct {
+		owner *dgmBoxNode
+		c     dgmConstr
+	}
+	var all []ownedConstr
+	var collect func(b *dgmBoxNode)
+	collect = func(b *dgmBoxNode) {
+		if b == nil {
+			return
+		}
+		if b.def != nil {
+			for _, c := range b.def.constrs {
+				if geomOnly && (strings.EqualFold(c.cType, "primFontSz") || strings.EqualFold(c.cType, "secFontSz") || strings.EqualFold(c.cType, "sibSp") || strings.EqualFold(c.cType, "secSibSp")) {
+					continue
+				}
+				all = append(all, ownedConstr{owner: b, c: c})
+			}
+		}
+		for _, ch := range b.children {
+			collect(ch)
+		}
+	}
+	collect(root)
+	if len(all) == 0 {
+		return
+	}
+	const mmToPt = 72.0 / 25.4
+	for iter := 0; iter < 8; iter++ {
+		changed := false
+		for _, oc := range all {
+			c := oc.c
+			targets := dgmCollectTargetBoxes(oc.owner, c.cFor, c.forName, c.ptType)
+			if len(targets) == 0 {
+				continue
+			}
+			var rhs float64
+			hasRHS := false
+			if c.refType != "" {
+				refs := dgmCollectTargetBoxes(oc.owner, c.refFor, c.refForName, c.refPtType)
+				if len(refs) == 0 && oc.owner.parent != nil && (c.refFor == "" || strings.EqualFold(c.refFor, "self")) {
+					refs = []*dgmBoxNode{oc.owner.parent}
+				}
+				for _, rb := range refs {
+					if v, ok := rb.vars[c.refType]; ok {
+						rhs = v * c.fact
+						hasRHS = true
+						break
+					}
+					if c.refType == "w" && rb.rect.Width() > 0 {
+						rhs = rb.rect.Width() * c.fact
+						hasRHS = true
+						break
+					}
+					if c.refType == "h" && rb.rect.Height() > 0 {
+						rhs = rb.rect.Height() * c.fact
+						hasRHS = true
+						break
+					}
+				}
+			} else if c.hasVal {
+				v := c.val
+				if !dgmConstrIsFontOrRatio(c.cType) {
+					v *= mmToPt
+				}
+				rhs = v * c.fact
+				hasRHS = true
+			}
+			if !hasRHS || math.IsNaN(rhs) || math.IsInf(rhs, 0) {
+				continue
+			}
+			op := strings.ToLower(strings.TrimSpace(c.op))
+			lowCType := strings.ToLower(c.cType)
+			for _, tb := range targets {
+				if geomOnly && tb.ruleLocked != nil && tb.ruleLocked[lowCType] {
+					continue
+				}
+				cur, exists := tb.vars[c.cType]
+				nextVal := rhs
+				switch op {
+				case "lte":
+					if exists && cur <= rhs {
+						continue
+					}
+				case "gte":
+					if exists && cur >= rhs {
+						continue
+					}
+				}
+				if !exists || math.Abs(cur-nextVal) > 1e-4 {
+					tb.vars[c.cType] = nextVal
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+}
+
+// dgmBoxVar 读取盒节点或祖先链上已求解的指定约束变量值，缺失时返回默认值
+// 入参: b 目标盒节点, key 变量名, defVal 默认回退值
+// 返回: float64 约束变量值
+func dgmBoxVar(b *dgmBoxNode, key string, defVal float64) float64 {
+	if b != nil {
+		if v, ok := b.vars[key]; ok && !math.IsNaN(v) && !math.IsInf(v, 0) {
+			return v
+		}
+	}
+	return defVal
+}
+
+// dgmBoxFontSize 解析盒节点及其祖先链上的主/次字号约束值
+// 入参: b 目标盒节点, isSecondary 是否查询次级字号(secFontSz), fallback 默认字号
+// 返回: float64 解析出的字号(pt)
+func dgmBoxFontSize(b *dgmBoxNode, isSecondary bool, fallback float64) float64 {
+	key := "primFontSz"
+	if isSecondary {
+		key = "secFontSz"
+	}
+	for cur := b; cur != nil; cur = cur.parent {
+		if v, ok := cur.vars[key]; ok && v > 1.0 {
+			return v
+		}
+	}
+	return fallback
+}
+
+// dgmAlgParam 读取节点<dgm:alg>指定参数值（忽略参数名大小写）
+// 入参: b 盒节点, key 参数名, defVal 默认回退值
+// 返回: string 参数值
+func dgmAlgParam(b *dgmBoxNode, key, defVal string) string {
+	if b != nil && b.def != nil && b.def.algParams != nil {
+		if v, ok := b.def.algParams[strings.ToLower(key)]; ok && v != "" {
+			return v
+		}
+	}
+	return defVal
+}
+
+// dgmBoxInsetRect 按约束变量begMarg/endMarg/tMarg/bMarg收缩容器可用矩形
+// 入参: b 容器盒节点, r 原始矩形
+// 返回: gfxgo.Rect 内边距收缩后的可用矩形
+func dgmBoxInsetRect(b *dgmBoxNode, r gfxgo.Rect) gfxgo.Rect {
+	l := math.Max(dgmBoxVar(b, "begMarg", 0), 0)
+	ri := math.Max(dgmBoxVar(b, "endMarg", 0), 0)
+	t := math.Max(dgmBoxVar(b, "tMarg", 0), 0)
+	bo := math.Max(dgmBoxVar(b, "bMarg", 0), 0)
+	if l+ri > r.Width()*0.6 {
+		s := (r.Width() * 0.6) / math.Max(l+ri, 1e-6)
+		l *= s
+		ri *= s
+	}
+	if t+bo > r.Height()*0.6 {
+		s := (r.Height() * 0.6) / math.Max(t+bo, 1e-6)
+		t *= s
+		bo *= s
+	}
+	return gfxgo.RectXYWH(r.Min.X+l, r.Min.Y+t, math.Max(r.Width()-l-ri, 1), math.Max(r.Height()-t-bo, 1))
+}
+
+// dgmLayoutBox 递归分发执行lin/snake/hierRoot/hierChild/cycle/pyra/composite/sp/conn/tx十大DiagramML算法
+// 入参: box 当前盒节点, rect 分配给当前盒节点的矩形, st 引擎状态
+func dgmLayoutBox(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
+	if box == nil || box.def == nil {
+		return
+	}
+	box.rect = rect
+	if box.parent != nil && len(box.def.constrs) > 0 {
+		dgmSolveConstraints(box, rect, true)
+	}
+	alg := strings.ToLower(strings.TrimSpace(box.def.algType))
+	switch alg {
+	case "lin":
+		dgmLayoutLin(box, rect, st)
+	case "snake":
+		dgmLayoutSnake(box, rect, st)
+	case "hierroot", "hierchild":
+		dgmLayoutHier(box, rect, st)
+	case "cycle":
+		dgmLayoutCycle(box, rect, st)
+	case "pyra":
+		dgmLayoutPyra(box, rect, st)
+	case "composite":
+		dgmLayoutComposite(box, rect, st)
+	case "sp", "tx", "conn":
+		if len(box.children) > 0 {
+			dgmLayoutComposite(box, rect, st)
+		}
+	default:
+		if len(box.children) > 0 {
+			dgmLayoutLin(box, rect, st)
+		}
+	}
+}
+
+// dgmLayoutLin 执行DiagramML lin(线性排列)算法，支持linDir(fromL/fromR/fromT/fromB)、chAlign与子节点约束权重
+// 入参: box 容器盒节点, rect 容器矩形, st 引擎状态
+func dgmLayoutLin(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
+	if len(box.children) == 0 {
+		return
+	}
+	inner := dgmBoxInsetRect(box, rect)
+	dir := strings.ToLower(dgmAlgParam(box, "linDir", "fromL"))
+	chAlign := strings.ToLower(dgmAlgParam(box, "chAlign", "ctr"))
+	isVert := dir == "fromt" || dir == "fromb"
+	rev := dir == "fromr" || dir == "fromb"
+	sibSp := dgmBoxVar(box, "sibSp", 8.0)
+	if sibSp < 0 {
+		sibSp = 0
+	}
+	n := len(box.children)
+	mainAvail := inner.Width()
+	crossAvail := inner.Height()
+	if isVert {
+		mainAvail = inner.Height()
+		crossAvail = inner.Width()
+	}
+	if n > 1 && sibSp*float64(n-1) > mainAvail*0.45 {
+		sibSp = (mainAvail * 0.45) / float64(n-1)
+	}
+	weights := make([]float64, n)
+	totalW := 0.0
+	for i, ch := range box.children {
+		var w float64
+		if isVert {
+			w = dgmBoxVar(ch, "h", 0)
+		} else {
+			w = dgmBoxVar(ch, "w", 0)
+		}
+		if w <= 0 {
+			if ch.isTrans {
+				w = 20.0
+			} else {
+				w = 100.0
+			}
+		}
+		weights[i] = w
+		totalW += w
+	}
+	usableMain := math.Max(mainAvail-sibSp*float64(max(n-1, 0)), 1.0)
+	cursor := 0.0
+	for idx := 0; idx < n; idx++ {
+		i := idx
+		if rev {
+			i = n - 1 - idx
+		}
+		ch := box.children[i]
+		slotMain := usableMain * (weights[i] / math.Max(totalW, 1e-6))
+		slotCross := crossAvail
+		if isVert {
+			if cw := dgmBoxVar(ch, "w", 0); cw > 0 && cw < crossAvail {
+				slotCross = cw
+			}
+		} else {
+			if chH := dgmBoxVar(ch, "h", 0); chH > 0 && chH < crossAvail {
+				slotCross = chH
+			}
+		}
+		if ch.isTrans && slotCross > crossAvail*0.35 {
+			slotCross = math.Min(slotCross, math.Max(crossAvail*0.26, 12.0))
+		}
+		crossOff := (crossAvail - slotCross) * 0.5
+		switch chAlign {
+		case "t", "l":
+			crossOff = 0
+		case "b", "r":
+			crossOff = crossAvail - slotCross
+		}
+		var cr gfxgo.Rect
+		if isVert {
+			cr = gfxgo.RectXYWH(inner.Min.X+crossOff, inner.Min.Y+cursor, slotCross, slotMain)
+		} else {
+			cr = gfxgo.RectXYWH(inner.Min.X+cursor, inner.Min.Y+crossOff, slotMain, slotCross)
+		}
+		dgmLayoutBox(ch, cr, st)
+		cursor += slotMain + sibSp
+	}
+}
+
+// dgmLayoutSnake 执行DiagramML snake(蛇形网格)算法，支持grDir、flowDir、contDir(sameDir/revDir)、bkPt与末行居中
+// 入参: box 容器盒节点, rect 容器矩形, st 引擎状态
+func dgmLayoutSnake(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
+	if len(box.children) == 0 {
+		return
+	}
+	inner := dgmBoxInsetRect(box, rect)
+	grDir := strings.ToLower(dgmAlgParam(box, "grDir", "tL"))
+	flowDir := strings.ToLower(dgmAlgParam(box, "flowDir", "row"))
+	contDir := strings.ToLower(dgmAlgParam(box, "contDir", "revDir"))
+	bkPt := strings.ToLower(dgmAlgParam(box, "bkPt", "bal"))
+	offMode := strings.ToLower(dgmAlgParam(box, "off", "ctr"))
+	var nodes []*dgmBoxNode
+	var conns []*dgmBoxNode
+	for _, ch := range box.children {
+		if ch.isTrans {
+			conns = append(conns, ch)
+		} else {
+			nodes = append(nodes, ch)
+		}
+	}
+	n := len(nodes)
+	if n == 0 {
+		return
+	}
+	perLine := int(math.Ceil(math.Sqrt(float64(n) * math.Max(inner.Width()/math.Max(inner.Height(), 1), 0.5))))
+	if bkPt == "fixed" {
+		if v, err := strconv.Atoi(dgmAlgParam(box, "bkPtFixedVal", "")); err == nil && v > 0 {
+			perLine = v
+		}
+	}
+	if perLine < 1 {
+		perLine = 1
+	}
+	if perLine > n {
+		perLine = n
+	}
+	lines := int(math.Ceil(float64(n) / float64(perLine)))
+	sibSp := math.Max(dgmBoxVar(box, "sibSp", 12.0), 0)
+	secSibSp := math.Max(dgmBoxVar(box, "secSibSp", 12.0), 0)
+	isColFlow := flowDir == "col"
+	startRight := grDir == "tr" || grDir == "br"
+	startBot := grDir == "bl" || grDir == "br"
+	revAlt := contDir == "revdir"
+	cols, rows := perLine, lines
+	if isColFlow {
+		cols, rows = lines, perLine
+	}
+	if cols > 1 && sibSp*float64(cols-1) > inner.Width()*0.4 {
+		sibSp = inner.Width() * 0.4 / float64(cols-1)
+	}
+	if rows > 1 && secSibSp*float64(rows-1) > inner.Height()*0.4 {
+		secSibSp = inner.Height() * 0.4 / float64(rows-1)
+	}
+	cellW := (inner.Width() - sibSp*float64(max(cols-1, 0))) / float64(cols)
+	cellH := (inner.Height() - secSibSp*float64(max(rows-1, 0))) / float64(rows)
+	for i, nd := range nodes {
+		lineIdx := i / perLine
+		posInLine := i % perLine
+		cntInLine := perLine
+		if lineIdx == lines-1 && n%perLine != 0 {
+			cntInLine = n % perLine
+		}
+		revThis := revAlt && lineIdx%2 == 1
+		effPos := posInLine
+		if revThis {
+			effPos = cntInLine - 1 - posInLine
+		}
+		var c, r int
+		var offX, offY float64
+		if isColFlow {
+			c = lineIdx
+			r = effPos
+			if startRight {
+				c = cols - 1 - c
+			}
+			if startBot {
+				r = rows - 1 - r
+			}
+			if (offMode == "ctr" || offMode == "ctrlast") && cntInLine < perLine {
+				offY = float64(perLine-cntInLine) * (cellH + secSibSp) * 0.5
+			}
+		} else {
+			r = lineIdx
+			c = effPos
+			if startRight {
+				c = cols - 1 - c
+			}
+			if startBot {
+				r = rows - 1 - r
+			}
+			if (offMode == "ctr" || offMode == "ctrlast") && cntInLine < perLine {
+				offX = float64(perLine-cntInLine) * (cellW + sibSp) * 0.5
+			}
+		}
+		x := inner.Min.X + offX + float64(c)*(cellW+sibSp)
+		y := inner.Min.Y + offY + float64(r)*(cellH+secSibSp)
+		dgmLayoutBox(nd, gfxgo.RectXYWH(x, y, cellW, cellH), st)
+	}
+	for _, cn := range conns {
+		if cn.fromBox != nil && cn.toBox != nil {
+			fc, tc := cn.fromBox.rect.Center(), cn.toBox.rect.Center()
+			mid := gfxgo.Pt((fc.X+tc.X)*0.5, (fc.Y+tc.Y)*0.5)
+			cn.rect = gfxgo.RectXYWH(mid.X-6, mid.Y-6, 12, 12)
+		}
+	}
+}
+
+// dgmLayoutHier 执行DiagramML hierRoot/hierChild层次组织树布局算法(支持纵向、横向、悬挂、助手子树与内部装饰子盒)
+// 入参: box 容器盒节点, rect 容器矩形, st 引擎状态
+func dgmLayoutHier(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
+	inner := dgmBoxInsetRect(box, rect)
+	hierAlign := strings.ToLower(dgmAlgParam(box, "hierAlign", "tCtrCh"))
+	chDir := strings.ToLower(dgmAlgParam(box, "chDir", "horz"))
+	linDir := strings.ToLower(dgmAlgParam(box, "linDir", "fromT"))
+	grDir := strings.ToLower(dgmAlgParam(box, "grDir", ""))
+	growDir := strings.ToLower(dgmAlgParam(box, "growDir", ""))
+	isHoriz := linDir == "froml" || linDir == "fromr" || growDir == "tr" || growDir == "br" || grDir == "tr" || grDir == "br"
+	isHang := strings.Contains(hierAlign, "hang") || (chDir == "vert" && !isHoriz)
+	splitHierChildren := func(b *dgmBoxNode) (subs []*dgmBoxNode, innerBoxes []*dgmBoxNode) {
+		if b == nil {
+			return nil, nil
+		}
+		for _, ch := range b.children {
+			if ch.isTrans {
+				continue
+			}
+			if ch.dataNode == nil || (b.dataNode != nil && ch.dataNode == b.dataNode) {
+				innerBoxes = append(innerBoxes, ch)
+			} else {
+				subs = append(subs, ch)
+			}
+		}
+		return subs, innerBoxes
+	}
+	layoutNodeInner := func(b *dgmBoxNode, r gfxgo.Rect) {
+		b.rect = r
+		_, innerBoxes := splitHierChildren(b)
+		if len(innerBoxes) == 0 || b.def == nil {
+			return
+		}
+		orig := b.children
+		b.children = innerBoxes
+		alg := strings.ToLower(strings.TrimSpace(b.def.algType))
+		if len(b.def.constrs) > 0 {
+			dgmSolveConstraints(b, r, true)
+		}
+		switch alg {
+		case "lin":
+			dgmLayoutLin(b, r, st)
+		case "snake":
+			dgmLayoutSnake(b, r, st)
+		case "cycle":
+			dgmLayoutCycle(b, r, st)
+		case "pyra":
+			dgmLayoutPyra(b, r, st)
+		default:
+			dgmLayoutComposite(b, r, st)
+		}
+		b.children = orig
+	}
+	var contentKids []*dgmBoxNode
+	for _, ch := range box.children {
+		if !ch.isTrans {
+			contentKids = append(contentKids, ch)
+		}
+	}
+	if len(contentKids) == 0 {
+		return
+	}
+	defHasForEach := func(nd *dgmLayoutNode) bool {
+		if nd == nil {
+			return false
+		}
+		for _, it := range nd.items {
+			if it.kind == "forEach" {
+				return true
+			}
+		}
+		return false
+	}
+	var ensureDataTree func(b *dgmBoxNode, depth int)
+	ensureDataTree = func(b *dgmBoxNode, depth int) {
+		if b == nil || b.dataNode == nil || depth > 8 || len(b.dataNode.children) == 0 {
+			return
+		}
+		subs, innerBoxes := splitHierChildren(b)
+		if len(subs) > 0 {
+			for _, sb := range subs {
+				ensureDataTree(sb, depth+1)
+			}
+			return
+		}
+		canReuseDef := b.def != nil && len(innerBoxes) > 0 && !defHasForEach(b.def) && !strings.EqualFold(b.def.algType, "hierRoot") && !strings.EqualFold(b.def.algType, "hierChild")
+		for idx, chData := range b.dataNode.children {
+			if st.boxCount >= dgmMaxTotalBoxNodes || len(st.allBoxes) >= dgmMaxTotalBoxNodes {
+				return
+			}
+			var chBox *dgmBoxNode
+			if canReuseDef {
+				chBox = dgmInstantiateNode(b.def, b, chData, st.docRoot, idx+1, len(b.dataNode.children), b.scopeVars, depth+1, st)
+			}
+			if chBox == nil {
+				if st.boxCount >= dgmMaxTotalBoxNodes || len(st.allBoxes) >= dgmMaxTotalBoxNodes {
+					return
+				}
+				lbl := "node" + strconv.Itoa(min(depth+1, 2))
+				if chData.kind == "asst" {
+					lbl = "asst"
+				}
+				chDef := &dgmLayoutNode{
+					name:      b.def.name,
+					styleLbl:  lbl,
+					algType:   "tx",
+					shapeType: b.def.shapeType,
+				}
+				if chDef.shapeType == "" || chDef.shapeType == "none" {
+					chDef.shapeType = "roundRect"
+				}
+				chBox = &dgmBoxNode{
+					def:       chDef,
+					dataNode:  chData,
+					presNodes: []*smartArtDataNode{chData},
+					scopeVars: b.scopeVars,
+					vars:      make(map[string]float64),
+					sibIdx:    idx,
+					sibCount:  len(b.dataNode.children),
+					depth:     depth + 1,
+					parent:    b,
+				}
+				st.boxCount++
+				st.allBoxes = append(st.allBoxes, chBox)
+			} else {
+				chBox.depth = depth + 1
+				chBox.sibIdx = idx
+				chBox.sibCount = len(b.dataNode.children)
+			}
+			b.children = append(b.children, chBox)
+			ensureDataTree(chBox, depth+1)
+		}
+	}
+	if strings.EqualFold(box.def.algType, "hierRoot") {
+		for _, ck := range contentKids {
+			ensureDataTree(ck, ck.depth)
+		}
+	}
+	var treeDepth func(b *dgmBoxNode, seen map[*dgmBoxNode]bool) int
+	treeDepth = func(b *dgmBoxNode, seen map[*dgmBoxNode]bool) int {
+		if b == nil || seen[b] {
+			return 0
+		}
+		seen[b] = true
+		subs, _ := splitHierChildren(b)
+		best := 0
+		for _, ch := range subs {
+			if d := treeDepth(ch, seen); d > best {
+				best = d
+			}
+		}
+		return best + 1
+	}
+	var leafWeight func(b *dgmBoxNode, includeAsst bool, seen map[*dgmBoxNode]bool) float64
+	leafWeight = func(b *dgmBoxNode, includeAsst bool, seen map[*dgmBoxNode]bool) float64 {
+		if b == nil || seen[b] {
+			return 1
+		}
+		seen[b] = true
+		subs, _ := splitHierChildren(b)
+		sum := 0.0
+		for _, ch := range subs {
+			if !includeAsst && ch.dataNode != nil && ch.dataNode.kind == "asst" {
+				continue
+			}
+			sum += leafWeight(ch, includeAsst, seen)
+		}
+		if sum <= 0 {
+			return 1
+		}
+		return sum
+	}
+	var hierRowSpan func(b *dgmBoxNode, seen map[*dgmBoxNode]bool) int
+	hierRowSpan = func(b *dgmBoxNode, seen map[*dgmBoxNode]bool) int {
+		if b == nil || seen[b] {
+			return 0
+		}
+		seen[b] = true
+		subs, _ := splitHierChildren(b)
+		asstRows := 0
+		regRows := 0
+		for _, ch := range subs {
+			if ch.dataNode != nil && ch.dataNode.kind == "asst" {
+				if d := hierRowSpan(ch, seen); d > asstRows {
+					asstRows = d
+				}
+			} else {
+				if d := hierRowSpan(ch, seen); d > regRows {
+					regRows = d
+				}
+			}
+		}
+		return 1 + asstRows + regRows
+	}
+	maxD := 1
+	for _, ck := range contentKids {
+		if d := treeDepth(ck, make(map[*dgmBoxNode]bool)); d > maxD {
+			maxD = d
+		}
+	}
+	sibSp := math.Max(dgmBoxVar(box, "sibSp", 10.0), 0)
+	secSibSp := math.Max(dgmBoxVar(box, "secSibSp", 14.0), 0)
+	if isHoriz {
+		fromRight := linDir == "fromr" || (linDir != "froml" && (growDir == "tr" || growDir == "br" || grDir == "tr" || grDir == "br"))
+		fromBottom := growDir == "br" || grDir == "br"
+		colW, gapX := smartArtFitAxisSlots(inner.Width(), maxD, math.Min(secSibSp, inner.Width()*0.08), 0.30)
+		gapY := math.Min(sibSp, inner.Height()*0.06)
+		totW := 0.0
+		for _, ck := range contentKids {
+			totW += leafWeight(ck, true, make(map[*dgmBoxNode]bool))
+		}
+		var placeH func(b *dgmBoxNode, col int, y0, y1 float64)
+		placeH = func(b *dgmBoxNode, col int, y0, y1 float64) {
+			effCol := col
+			if fromRight {
+				effCol = maxD - 1 - col
+			}
+			x := inner.Min.X + float64(effCol)*(colW+gapX)
+			kids, _ := splitHierChildren(b)
+			spanY := math.Max(y1-y0, 1.0)
+			boxH := math.Min(spanY, math.Max(math.Min(22.0, spanY), spanY*0.78))
+			if len(kids) > 0 {
+				boxH = math.Min(boxH, math.Max(math.Min(24.0, spanY), inner.Height()/float64(max(int(totW), 2))*0.85))
+			}
+			boxH = math.Max(boxH, 1.0)
+			cy := (y0 + y1) * 0.5
+			layoutNodeInner(b, gfxgo.RectXYWH(x, cy-boxH*0.5, colW, boxH))
+			if len(kids) == 0 {
+				return
+			}
+			subTot := 0.0
+			for _, k := range kids {
+				subTot += leafWeight(k, true, make(map[*dgmBoxNode]bool))
+			}
+			localGapY := gapY
+			if len(kids) > 1 && localGapY*float64(len(kids)-1) > spanY*0.30 {
+				localGapY = (spanY * 0.30) / float64(len(kids)-1)
+			}
+			usable := math.Max(spanY-localGapY*float64(max(len(kids)-1, 0)), 1.0)
+			if fromBottom {
+				curY := y1
+				for _, k := range kids {
+					w := leafWeight(k, true, make(map[*dgmBoxNode]bool))
+					h := math.Max(usable*(w/math.Max(subTot, 1)), 1.0)
+					placeH(k, col+1, curY-h, curY)
+					st.connPairs = append(st.connPairs, [2]*dgmBoxNode{b, k})
+					curY -= h + localGapY
+				}
+				return
+			}
+			curY := y0
+			for _, k := range kids {
+				w := leafWeight(k, true, make(map[*dgmBoxNode]bool))
+				h := math.Max(usable*(w/math.Max(subTot, 1)), 1.0)
+				placeH(k, col+1, curY, curY+h)
+				st.connPairs = append(st.connPairs, [2]*dgmBoxNode{b, k})
+				curY += h + localGapY
+			}
+		}
+		topGapY := gapY
+		if len(contentKids) > 1 && topGapY*float64(len(contentKids)-1) > inner.Height()*0.30 {
+			topGapY = (inner.Height() * 0.30) / float64(len(contentKids)-1)
+		}
+		usable := math.Max(inner.Height()-topGapY*float64(max(len(contentKids)-1, 0)), 1.0)
+		if fromBottom {
+			curY := inner.Max.Y
+			for _, ck := range contentKids {
+				w := leafWeight(ck, true, make(map[*dgmBoxNode]bool))
+				h := math.Max(usable*(w/math.Max(totW, 1)), 1.0)
+				placeH(ck, 0, curY-h, curY)
+				curY -= h + topGapY
+			}
+			return
+		}
+		curY := inner.Min.Y
+		for _, ck := range contentKids {
+			w := leafWeight(ck, true, make(map[*dgmBoxNode]bool))
+			h := math.Max(usable*(w/math.Max(totW, 1)), 1.0)
+			placeH(ck, 0, curY, curY+h)
+			curY += h + topGapY
+		}
+		return
+	}
+	if isHang {
+		var flat []*dgmBoxNode
+		var collectFlat func(b *dgmBoxNode, d int)
+		collectFlat = func(b *dgmBoxNode, d int) {
+			b.depth = d
+			flat = append(flat, b)
+			subs, _ := splitHierChildren(b)
+			for _, ch := range subs {
+				collectFlat(ch, d+1)
+			}
+		}
+		for _, ck := range contentKids {
+			collectFlat(ck, 0)
+		}
+		rowH, gapY := smartArtFitAxisSlots(inner.Height(), max(len(flat), 1), math.Min(sibSp, inner.Height()*0.05), 0.30)
+		for i, nd := range flat {
+			indent := math.Min(float64(nd.depth)*24.0, inner.Width()*0.45)
+			w := math.Max(inner.Width()-indent, math.Min(24.0, math.Max(inner.Width(), 1.0)))
+			layoutNodeInner(nd, gfxgo.RectXYWH(inner.Min.X+indent, inner.Min.Y+float64(i)*(rowH+gapY), w, rowH))
+			if nd.parent != nil && nd.parent != box {
+				st.connPairs = append(st.connPairs, [2]*dgmBoxNode{nd.parent, nd})
+			}
+		}
+		return
+	}
+	levels := 1
+	for _, ck := range contentKids {
+		if sp := hierRowSpan(ck, make(map[*dgmBoxNode]bool)); sp > levels {
+			levels = sp
+		}
+	}
+	gapX := math.Min(sibSp, inner.Width()*0.05)
+	rowH, gapY := smartArtFitAxisSlots(inner.Height(), max(levels, 1), math.Min(secSibSp, inner.Height()*0.08), 0.30)
+	totW := 0.0
+	for _, ck := range contentKids {
+		totW += leafWeight(ck, false, make(map[*dgmBoxNode]bool))
+	}
+	var placeV func(b *dgmBoxNode, row int, x0, x1 float64)
+	placeV = func(b *dgmBoxNode, row int, x0, x1 float64) {
+		subs, _ := splitHierChildren(b)
+		var regular, assts []*dgmBoxNode
+		for _, ch := range subs {
+			if ch.dataNode != nil && ch.dataNode.kind == "asst" {
+				assts = append(assts, ch)
+			} else {
+				regular = append(regular, ch)
+			}
+		}
+		y := inner.Min.Y + float64(row)*(rowH+gapY)
+		spanX := math.Max(x1-x0, 1.0)
+		bw := math.Min(spanX, math.Max(math.Min(40.0, spanX), spanX*0.86))
+		if len(regular) > 0 {
+			bw = math.Min(bw, inner.Width()/math.Max(math.Min(totW, 3.0), 1.5))
+		}
+		bw = math.Max(bw, 1.0)
+		cx := (x0 + x1) * 0.5
+		layoutNodeInner(b, gfxgo.RectXYWH(cx-bw*0.5, y, bw, rowH))
+		nextRow := row + 1
+		if len(assts) > 0 {
+			asstSpan := 1
+			for _, ab := range assts {
+				if sp := hierRowSpan(ab, make(map[*dgmBoxNode]bool)); sp > asstSpan {
+					asstSpan = sp
+				}
+			}
+			asstY := inner.Min.Y + float64(nextRow)*(rowH+gapY)
+			asstAreaX0 := math.Min(cx+8.0, inner.Max.X-math.Min(30.0, inner.Width()*0.5))
+			asstAreaX1 := math.Max(x1, asstAreaX0+math.Min(30.0, inner.Width()*0.5))
+			if asstAreaX1 > inner.Max.X {
+				asstAreaX1 = inner.Max.X
+			}
+			asstSlotW, asstGapX := smartArtFitAxisSlots(math.Max(asstAreaX1-asstAreaX0, 1.0), len(assts), gapX, 0.30)
+			for ai, ab := range assts {
+				ax0 := asstAreaX0 + float64(ai)*(asstSlotW+asstGapX)
+				ax1 := math.Min(ax0+asstSlotW, inner.Max.X)
+				if ax1 <= ax0+1.0 {
+					ax0 = math.Max(inner.Min.X, inner.Max.X-asstSlotW)
+					ax1 = inner.Max.X
+				}
+				abSubs, _ := splitHierChildren(ab)
+				if len(abSubs) > 0 {
+					placeV(ab, nextRow, ax0, ax1)
+				} else {
+					asstW := math.Max(math.Min(bw*0.92, math.Max(ax1-ax0, 1.0)), 1.0)
+					layoutNodeInner(ab, gfxgo.RectXYWH(ax0, asstY, asstW, math.Max(rowH*0.86, 1.0)))
+				}
+				st.connPairs = append(st.connPairs, [2]*dgmBoxNode{b, ab})
+			}
+			nextRow += asstSpan
+		}
+		if len(regular) == 0 {
+			return
+		}
+		subTot := 0.0
+		for _, k := range regular {
+			subTot += leafWeight(k, false, make(map[*dgmBoxNode]bool))
+		}
+		localGapX := gapX
+		if len(regular) > 1 && localGapX*float64(len(regular)-1) > spanX*0.30 {
+			localGapX = (spanX * 0.30) / float64(len(regular)-1)
+		}
+		curX := x0
+		usable := math.Max(spanX-localGapX*float64(max(len(regular)-1, 0)), 1.0)
+		for _, k := range regular {
+			w := leafWeight(k, false, make(map[*dgmBoxNode]bool))
+			sw := math.Max(usable*(w/math.Max(subTot, 1)), 1.0)
+			placeV(k, nextRow, curX, curX+sw)
+			st.connPairs = append(st.connPairs, [2]*dgmBoxNode{b, k})
+			curX += sw + localGapX
+		}
+	}
+	topGapX := gapX
+	if len(contentKids) > 1 && topGapX*float64(len(contentKids)-1) > inner.Width()*0.30 {
+		topGapX = (inner.Width() * 0.30) / float64(len(contentKids)-1)
+	}
+	curX := inner.Min.X
+	usable := math.Max(inner.Width()-topGapX*float64(max(len(contentKids)-1, 0)), 1.0)
+	for _, ck := range contentKids {
+		w := leafWeight(ck, false, make(map[*dgmBoxNode]bool))
+		sw := math.Max(usable*(w/math.Max(totW, 1)), 1.0)
+		placeV(ck, 0, curX, curX+sw)
+		curX += sw + topGapX
+	}
+}
+
+// dgmLayoutCycle 执行DiagramML cycle(循环/放射)算法，支持stAng、spanAng与ctrShpMap(fNode/none)
+// 入参: box 容器盒节点, rect 容器矩形, st 引擎状态
+func dgmLayoutCycle(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
+	inner := dgmBoxInsetRect(box, rect)
+	stAngDeg := 0.0
+	if v, err := strconv.ParseFloat(dgmAlgParam(box, "stAng", "0"), 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) {
+		stAngDeg = v
+	}
+	spanAngDeg := 360.0
+	if v, err := strconv.ParseFloat(dgmAlgParam(box, "spanAng", "360"), 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && math.Abs(v) > 1 {
+		spanAngDeg = v
+	}
+	ctrMap := strings.ToLower(dgmAlgParam(box, "ctrShpMap", "none"))
+	var nodes, conns []*dgmBoxNode
+	for _, ch := range box.children {
+		if ch.isTrans {
+			conns = append(conns, ch)
+		} else {
+			nodes = append(nodes, ch)
+		}
+	}
+	n := len(nodes)
+	if n == 0 {
+		return
+	}
+	cx, cy := inner.Center().X, inner.Center().Y
+	minDim := math.Min(inner.Width(), inner.Height())
+	if ctrMap == "fnode" && n >= 2 {
+		centerR := minDim * 0.19
+		satCount := n - 1
+		satR := math.Min(minDim*0.145, (minDim*0.33*math.Pi)/math.Max(float64(satCount)*1.2, 1.0))
+		orbitR := minDim*0.5 - satR - 4.0
+		dgmLayoutBox(nodes[0], gfxgo.RectXYWH(cx-centerR, cy-centerR, centerR*2, centerR*2), st)
+		for i := 1; i < n; i++ {
+			ang := (stAngDeg - 90.0 + spanAngDeg*float64(i-1)/float64(satCount)) * math.Pi / 180.0
+			sx := cx + orbitR*math.Cos(ang)
+			sy := cy + orbitR*math.Sin(ang)
+			dgmLayoutBox(nodes[i], gfxgo.RectXYWH(sx-satR, sy-satR, satR*2, satR*2), st)
+			st.connPairs = append(st.connPairs, [2]*dgmBoxNode{nodes[0], nodes[i]})
+		}
+		for _, cn := range conns {
+			if cn.fromBox != nil && cn.toBox != nil {
+				fc, tc := cn.fromBox.rect.Center(), cn.toBox.rect.Center()
+				cn.rect = gfxgo.RectXYWH((fc.X+tc.X)*0.5-5, (fc.Y+tc.Y)*0.5-5, 10, 10)
+			}
+		}
+		return
+	}
+	nodeR := math.Min(minDim*0.17, (minDim*0.32*math.Pi)/math.Max(float64(n)*1.3, 1.0))
+	if w := dgmBoxVar(nodes[0], "w", 0); w > 0 && w*0.5 < nodeR {
+		nodeR = math.Max(w*0.5, 12.0)
+	}
+	orbitR := math.Max(minDim*0.5-nodeR-4.0, nodeR*0.6)
+	denom := float64(n)
+	if math.Abs(spanAngDeg) < 359.0 && n > 1 {
+		denom = float64(n - 1)
+	}
+	for i, nd := range nodes {
+		ang := (stAngDeg - 90.0 + spanAngDeg*float64(i)/denom) * math.Pi / 180.0
+		nx := cx + orbitR*math.Cos(ang)
+		ny := cy + orbitR*math.Sin(ang)
+		dgmLayoutBox(nd, gfxgo.RectXYWH(nx-nodeR, ny-nodeR, nodeR*2, nodeR*2), st)
+	}
+	for _, cn := range conns {
+		if cn.fromBox != nil && cn.toBox != nil {
+			fc, tc := cn.fromBox.rect.Center(), cn.toBox.rect.Center()
+			cn.rect = gfxgo.RectXYWH((fc.X+tc.X)*0.5-6, (fc.Y+tc.Y)*0.5-6, 12, 12)
+		}
+	}
+}
+
+// dgmLayoutPyra 执行DiagramML pyra(金字塔/漏斗梯形)算法，支持linDir(fromT正金字塔/fromB倒金字塔)
+// 入参: box 容器盒节点, rect 容器矩形, st 引擎状态
+func dgmLayoutPyra(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
+	inner := dgmBoxInsetRect(box, rect)
+	dir := strings.ToLower(dgmAlgParam(box, "linDir", "fromT"))
+	inverted := dir == "fromb"
+	var nodes []*dgmBoxNode
+	for _, ch := range box.children {
+		if !ch.isTrans {
+			nodes = append(nodes, ch)
+		}
+	}
+	n := len(nodes)
+	if n == 0 {
+		return
+	}
+	gap := math.Max(dgmBoxVar(box, "sibSp", 3.0), 0)
+	if n > 1 && gap*float64(n-1) > inner.Height()*0.25 {
+		gap = inner.Height() * 0.25 / float64(n-1)
+	}
+	layerH := (inner.Height() - gap*float64(max(n-1, 0))) / float64(n)
+	cx := inner.Center().X
+	for i, nd := range nodes {
+		t0 := float64(i) / float64(n)
+		t1 := float64(i+1) / float64(n)
+		var topW, botW float64
+		if inverted {
+			topW = inner.Width() * (1.0 - t0*0.72)
+			botW = inner.Width() * (1.0 - t1*0.72)
+		} else {
+			topW = inner.Width() * (0.14 + t0*0.86)
+			botW = inner.Width() * (0.14 + t1*0.86)
+		}
+		if !inverted && i == 0 && n > 1 {
+			topW = inner.Width() * 0.08
+		}
+		y0 := inner.Min.Y + float64(i)*(layerH+gap)
+		maxW := math.Max(topW, botW)
+		nd.isPyra = true
+		nd.pyraTopW = topW
+		nd.pyraBotW = botW
+		dgmLayoutBox(nd, gfxgo.RectXYWH(cx-maxW*0.5, y0, maxW, layerH), st)
+	}
+}
+
+// dgmLayoutComposite 执行DiagramML composite(复合自由定位容器)算法，依据lOff/tOff/rOff/bOff/w/h约束精确排布子项
+// 入参: box 容器盒节点, rect 容器矩形, st 引擎状态
+func dgmLayoutComposite(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
+	if len(box.children) == 0 {
+		return
+	}
+	inner := dgmBoxInsetRect(box, rect)
+	var nodes []*dgmBoxNode
+	for _, ch := range box.children {
+		if !ch.isTrans {
+			nodes = append(nodes, ch)
+		}
+	}
+	n := len(nodes)
+	if n == 0 {
+		return
+	}
+	hasExplicit := false
+	for _, ch := range nodes {
+		if _, ok := ch.vars["lOff"]; ok {
+			hasExplicit = true
+		}
+		if _, ok := ch.vars["tOff"]; ok {
+			hasExplicit = true
+		}
+		if _, ok := ch.vars["w"]; ok {
+			hasExplicit = true
+		}
+		if _, ok := ch.vars["h"]; ok {
+			hasExplicit = true
+		}
+	}
+	if !hasExplicit && st.layoutKind == smartArtLayoutVenn {
+		cx, cy := inner.Center().X, inner.Center().Y
+		r := math.Min(inner.Width(), inner.Height()) * 0.30
+		orb := r * 0.52
+		for i, ch := range nodes {
+			ang := -math.Pi/2 + 2*math.Pi*float64(i)/float64(n)
+			px, py := cx+orb*math.Cos(ang), cy+orb*math.Sin(ang)
+			if n == 1 {
+				px, py = cx, cy
+			}
+			dgmLayoutBox(ch, gfxgo.RectXYWH(px-r, py-r, r*2, r*2), st)
+		}
+		return
+	}
+	if !hasExplicit && st.layoutKind == smartArtLayoutBullseye {
+		cx, cy := inner.Center().X, inner.Center().Y
+		outerR := math.Min(inner.Width(), inner.Height()) * 0.48
+		for i, ch := range nodes {
+			r := outerR * float64(n-i) / float64(n)
+			ringCY := cy + (outerR-r)*0.36
+			dgmLayoutBox(ch, gfxgo.RectXYWH(cx-r, ringCY-r, r*2, r*2), st)
+			if i == n-1 {
+				ch.textRect = gfxgo.RectXYWH(cx-r*0.76, ringCY-r*0.64, r*1.52, r*1.28)
+			} else {
+				nextR := outerR * float64(n-i-1) / float64(n)
+				nextTop := cy + (outerR-nextR)*0.36 - nextR
+				curTop := ringCY - r
+				bandH := math.Max(nextTop-curTop-2.0, 8.0)
+				bandMidY := curTop + 1.0 + bandH*0.5
+				dy := math.Abs(bandMidY - ringCY)
+				chordHalf := math.Sqrt(math.Max(r*r-dy*dy, 16.0))
+				ch.textRect = gfxgo.RectXYWH(cx-chordHalf*0.86, curTop+1.0, chordHalf*1.72, bandH)
+			}
+		}
+		return
+	}
+	if !hasExplicit {
+		rowH, gap := smartArtFitAxisSlots(inner.Height(), n, 4.0, 0.30)
+		w := math.Max(inner.Width(), 1.0)
+		for i, ch := range nodes {
+			dgmLayoutBox(ch, gfxgo.RectXYWH(inner.Min.X, inner.Min.Y+float64(i)*(rowH+gap), w, rowH), st)
+		}
+		return
+	}
+	for _, ch := range nodes {
+		lOff, hasL := ch.vars["lOff"]
+		tOff, hasT := ch.vars["tOff"]
+		rOff, hasR := ch.vars["rOff"]
+		bOff, hasB := ch.vars["bOff"]
+		cw, hasW := ch.vars["w"]
+		chH, hasH := ch.vars["h"]
+		if !hasL {
+			lOff = 0
+		}
+		if !hasT {
+			tOff = 0
+		}
+		if !hasW {
+			if hasR {
+				cw = math.Max(inner.Width()-lOff-rOff, 4.0)
+			} else {
+				cw = math.Max(inner.Width()-lOff, 4.0)
+			}
+		}
+		if !hasH {
+			if hasB {
+				chH = math.Max(inner.Height()-tOff-bOff, 4.0)
+			} else {
+				chH = math.Max(inner.Height()-tOff, 4.0)
+			}
+		}
+		if lOff+cw > inner.Width()+1e-3 && cw > 0 {
+			scale := inner.Width() / math.Max(lOff+cw, 1e-6)
+			lOff *= scale
+			cw *= scale
+		}
+		if tOff+chH > inner.Height()+1e-3 && chH > 0 {
+			scale := inner.Height() / math.Max(tOff+chH, 1e-6)
+			tOff *= scale
+			chH *= scale
+		}
+		dgmLayoutBox(ch, gfxgo.RectXYWH(inner.Min.X+lOff, inner.Min.Y+tOff, math.Max(cw, 2.0), math.Max(chH, 2.0)), st)
+	}
+}
+
+// dgmBoxTextRect 返回盒节点用于文本排版与溢出测量的有效矩形(优先使用环形避让textRect)
+// 入参: b 目标盒节点
+// 返回: gfxgo.Rect 文本排版矩形
+func dgmBoxTextRect(b *dgmBoxNode) gfxgo.Rect {
+	if b == nil {
+		return gfxgo.Rect{}
+	}
+	if b.textRect.Width() > 2 && b.textRect.Height() > 2 {
+		return b.textRect
+	}
+	return b.rect
+}
+
+// dgmBoxBuildTextBody 根据盒节点的presNodes、富文本<dgm:t>及约束字号构建待渲染文本框
+// 入参: b 目标盒节点, st 引擎状态
+// 返回: *smartArtTextBody 构建的富文本框指针，无文本返回nil
+func dgmBoxBuildTextBody(b *dgmBoxNode, st *dgmEngineState) *smartArtTextBody {
+	if b == nil || b.def == nil || b.isTrans {
+		return nil
+	}
+	alg := strings.ToLower(strings.TrimSpace(b.def.algType))
+	if alg == "sp" || alg == "conn" {
+		return nil
+	}
+	if alg != "tx" && len(b.presNodes) == 0 {
+		return nil
+	}
+	if alg != "tx" && (b.def.presOf == nil || (b.def.presOf.axis == "" && b.def.presOf.ptType == "")) {
+		return nil
+	}
+	if len(b.children) > 0 && alg != "tx" {
+		return nil
+	}
+	tr := dgmBoxTextRect(b)
+	primSz := dgmBoxFontSize(b, false, math.Min(12.0, math.Max(6.0, tr.Height()*0.26)))
+	secSz := dgmBoxFontSize(b, true, math.Max(4.5, primSz*0.84))
+	txAnchor := strings.ToLower(dgmAlgParam(b, "txAnchorHorz", "ctr"))
+	alignCenter := txAnchor != "l" && txAnchor != "left"
+	if len(b.presNodes) > 0 {
+		primary := b.presNodes[0]
+		includeKids := len(b.presNodes) > 1
+		if len(b.presNodes) == 1 && b.def.presOf != nil && strings.Contains(strings.ToLower(b.def.presOf.axis), "des") {
+			includeKids = true
+		}
+		if includeKids && len(b.presNodes) > 1 {
+			var allParas []smartArtTextPara
+			defAlign := "l"
+			if alignCenter {
+				defAlign = "ctr"
+			}
+			for pi, pn := range b.presNodes {
+				if pi == 0 {
+					allParas = append(allParas, smartArtCloneRichParas(pn, primSz, defAlign, true, false, 0)...)
+				} else {
+					lvl := max(dgmNodeDepth(pn)-dgmNodeDepth(primary), 1)
+					allParas = append(allParas, smartArtCloneRichParas(pn, secSz, "l", false, true, lvl)...)
+				}
+			}
+			if len(allParas) > 0 {
+				return &smartArtTextBody{lIns: 4, tIns: 3, rIns: 4, bIns: 3, anchor: "ctr", wrap: true, paras: allParas}
+			}
+		}
+		tb := smartArtBuildRichNodeTextBody(primary, primSz, secSz, alignCenter, includeKids)
+		if tb != nil {
+			tb.lIns, tb.tIns, tb.rIns, tb.bIns = 4, 3, 4, 3
+		}
+		return tb
+	}
+	if b.dataNode != nil && (b.dataNode.kind == "node" || b.dataNode.kind == "asst") {
+		tb := smartArtBuildRichNodeTextBody(b.dataNode, primSz, secSz, alignCenter, false)
+		if tb != nil {
+			tb.lIns, tb.tIns, tb.rIns, tb.bIns = 4, 3, 4, 3
+		}
+		return tb
+	}
+	return nil
+}
+
+// dgmApplyOverflowRules 检测各文本节点内容是否溢出并按<dgm:ruleLst>规则自动缩减字号与间距并重排布局
+// 入参: root 根盒节点, bounds 画布目标边界矩形, st 引擎状态
+func dgmApplyOverflowRules(root *dgmBoxNode, bounds gfxgo.Rect, st *dgmEngineState) {
+	if root == nil {
+		return
+	}
+	type ownedRule struct {
+		owner *dgmBoxNode
+		r     dgmRule
+	}
+	var rules []ownedRule
+	var collect func(b *dgmBoxNode)
+	collect = func(b *dgmBoxNode) {
+		if b == nil {
+			return
+		}
+		if b.def != nil {
+			for _, rl := range b.def.rules {
+				rules = append(rules, ownedRule{owner: b, r: rl})
+			}
+		}
+		for _, ch := range b.children {
+			collect(ch)
+		}
+	}
+	collect(root)
+	dgmLayoutBox(root, bounds, st)
+	if len(rules) == 0 {
+		return
+	}
+	const mmToPt = 72.0 / 25.4
+	for iter := 0; iter < 4; iter++ {
+		minScale := 1.0
+		for _, b := range st.allBoxes {
+			tr := dgmBoxTextRect(b)
+			if tr.Width() <= 4 || tr.Height() <= 4 {
+				continue
+			}
+			tb := dgmBoxBuildTextBody(b, st)
+			if tb == nil {
+				continue
+			}
+			norm := smartArtNormalizeParas(tb, st.theme)
+			if len(norm) == 0 {
+				continue
+			}
+			xf := dmlTransform{X: tr.Min.X, Y: tr.Min.Y, W: tr.Width(), H: tr.Height()}
+			sc := computeSmartArtTextBodyScaleForParas(tb, norm, xf, st.theme, st.fonts, 1.0)
+			if sc < minScale {
+				minScale = sc
+			}
+		}
+		if minScale >= 0.99 {
+			break
+		}
+		adjusted := false
+		for _, or := range rules {
+			rl := or.r
+			targets := dgmCollectTargetBoxes(or.owner, rl.rFor, rl.forName, rl.ptType)
+			if len(targets) == 0 {
+				targets = []*dgmBoxNode{or.owner}
+			}
+			minLimit := rl.val
+			if rl.hasVal && !dgmConstrIsFontOrRatio(rl.rType) {
+				minLimit *= mmToPt
+			}
+			if !rl.hasVal {
+				if dgmConstrIsFontOrRatio(rl.rType) {
+					minLimit = 5.0
+				} else {
+					minLimit = 1.0
+				}
+			}
+			for _, tb := range targets {
+				varKey := rl.rType
+				if strings.EqualFold(rl.rType, "primFontSz") {
+					varKey = "primFontSz"
+				} else if strings.EqualFold(rl.rType, "secFontSz") {
+					varKey = "secFontSz"
+				}
+				cur, ok := tb.vars[varKey]
+				if !ok {
+					if varKey == "primFontSz" {
+						cur = dgmBoxFontSize(tb, false, 12.0)
+					} else if varKey == "secFontSz" {
+						cur = dgmBoxFontSize(tb, true, 10.0)
+					} else {
+						cur = 8.0
+					}
+				}
+				var nextVal float64
+				if varKey == "primFontSz" || varKey == "secFontSz" {
+					nextVal = cur * math.Max(minScale, 0.72)
+					if rl.hasFact && rl.fact > 0 && rl.fact < 1.0 {
+						nextVal = math.Min(nextVal, cur*rl.fact)
+					}
+				} else {
+					step := 0.65
+					if rl.hasFact && rl.fact > 0 && rl.fact < 1.0 {
+						step = rl.fact
+					}
+					nextVal = cur * step
+				}
+				if nextVal < minLimit {
+					nextVal = minLimit
+				}
+				if rl.hasMax {
+					maxLimit := rl.maxVal
+					if !dgmConstrIsFontOrRatio(rl.rType) {
+						maxLimit *= mmToPt
+					}
+					if nextVal > maxLimit {
+						nextVal = maxLimit
+					}
+				}
+				if nextVal < cur-1e-3 {
+					tb.vars[varKey] = nextVal
+					if tb.ruleLocked == nil {
+						tb.ruleLocked = make(map[string]bool)
+					}
+					tb.ruleLocked[strings.ToLower(varKey)] = true
+					adjusted = true
+				}
+			}
+		}
+		if !adjusted {
+			break
+		}
+		st.connPairs = st.connPairs[:0]
+		dgmLayoutBox(root, bounds, st)
+	}
+}
+
+// dgmBuildShapePath 为DiagramML<dgm:shape>构建精确绝对坐标矢量路径(支持全套DrawingML预设几何与pyra梯形)
+// 入参: b 目标盒节点
+// 返回: gfxgo.Path 绝对坐标闭合路径
+func dgmBuildShapePath(b *dgmBoxNode) gfxgo.Path {
+	r := b.rect
+	if r.Width() <= 0.5 || r.Height() <= 0.5 {
+		return gfxgo.Path{}
+	}
+	if b.isPyra {
+		cx := r.Center().X
+		var pb gfxgo.PathBuilder
+		pb.MoveTo(gfxgo.Pt(cx-b.pyraTopW*0.5, r.Min.Y))
+		pb.LineTo(gfxgo.Pt(cx+b.pyraTopW*0.5, r.Min.Y))
+		pb.LineTo(gfxgo.Pt(cx+b.pyraBotW*0.5, r.Max.Y))
+		pb.LineTo(gfxgo.Pt(cx-b.pyraBotW*0.5, r.Max.Y))
+		pb.Close()
+		return pb.Build()
+	}
+	prst := strings.TrimSpace(b.def.shapeType)
+	if prst == "" {
+		prst = "roundRect"
+	}
+	p := buildPresetGeometry(prst, r.Width(), r.Height(), b.def.shapeAdjs)
+	if p.Empty() {
+		return smartArtRoundRectPath(r, math.Min(6.0, math.Min(r.Width(), r.Height())*0.14))
+	}
+	mat := gfxgo.Translate(r.Min.X, r.Min.Y)
+	if math.Abs(b.def.shapeRot) > 0.1 {
+		rad := b.def.shapeRot * math.Pi / 180.0
+		cx, cy := r.Center().X, r.Center().Y
+		mat = gfxgo.Translate(cx, cy).Mul(gfxgo.Rotate(rad)).Mul(gfxgo.Translate(-r.Width()*0.5, -r.Height()*0.5))
+	}
+	return p.Transform(mat)
+}
+
+// dgmConnAnchor 计算连接器在源/目标盒上的锚点坐标(支持begPts/endPts边点与中心投影)
+// 入参: src 源盒矩形, dst 对端盒矩形, ptMode 锚点模式(mid/bL/bR/tL/tR/radial)
+// 返回: gfxgo.Point 计算出的边缘锚点坐标
+func dgmConnAnchor(src, dst gfxgo.Rect, ptMode string) gfxgo.Point {
+	sc, dc := src.Center(), dst.Center()
+	switch strings.ToLower(strings.TrimSpace(ptMode)) {
+	case "tl":
+		return gfxgo.Pt(src.Min.X, src.Min.Y)
+	case "tr":
+		return gfxgo.Pt(src.Max.X, src.Min.Y)
+	case "bl":
+		return gfxgo.Pt(src.Min.X, src.Max.Y)
+	case "br":
+		return gfxgo.Pt(src.Max.X, src.Max.Y)
+	}
+	dx := dc.X - sc.X
+	dy := dc.Y - sc.Y
+	if math.Abs(dx) >= math.Abs(dy) {
+		if dx >= 0 {
+			return gfxgo.Pt(src.Max.X, sc.Y)
+		}
+		return gfxgo.Pt(src.Min.X, sc.Y)
+	}
+	if dy >= 0 {
+		return gfxgo.Pt(sc.X, src.Max.Y)
+	}
+	return gfxgo.Pt(sc.X, src.Min.Y)
+}
+
+// dgmRenderConnector 按begSty/endSty/begPts/endPts/arw/routing参数渲染DiagramML conn连接器
+// 入参: b 连接器盒节点, st 引擎状态, out 场景元素输出切片指针
+func dgmRenderConnector(b *dgmBoxNode, st *dgmEngineState, out *[]SceneElement) {
+	if b.fromBox == nil || b.toBox == nil {
+		return
+	}
+	begPts := dgmAlgParam(b, "begPts", "mid")
+	endPts := dgmAlgParam(b, "endPts", "mid")
+	begSty := strings.ToLower(dgmAlgParam(b, "begSty", "none"))
+	endSty := strings.ToLower(dgmAlgParam(b, "endSty", "arr"))
+	if arw := strings.ToLower(dgmAlgParam(b, "arw", "")); arw != "" {
+		switch arw {
+		case "none", "noarrow":
+			begSty, endSty = "none", "none"
+		case "rev", "beg":
+			begSty, endSty = "arr", "none"
+		case "both", "2d":
+			begSty, endSty = "arr", "arr"
+		default:
+			endSty = "arr"
+		}
+	}
+	routing := strings.ToLower(dgmAlgParam(b, "routing", "stra"))
+	p0 := dgmConnAnchor(b.fromBox.rect, b.toBox.rect, begPts)
+	p1 := dgmConnAnchor(b.toBox.rect, b.fromBox.rect, endPts)
+	styleLbl := b.def.styleLbl
+	if styleLbl == "" {
+		styleLbl = "sibTrans"
+	}
+	col, w := st.ctx.resolveConnStyle(styleLbl, b.sibIdx, b.sibCount, rgb8Color(0x59, 0x59, 0x59), 1.5)
+	if routing == "bend" && math.Abs(p0.Y-p1.Y) > 1.0 && math.Abs(p0.X-p1.X) > 1.0 {
+		drawHeadOnly := func(from, to gfxgo.Point) gfxgo.Point {
+			dx, dy := to.X-from.X, to.Y-from.Y
+			dist := math.Hypot(dx, dy)
+			if dist <= 1e-4 {
+				return to
+			}
+			ux, uy := dx/dist, dy/dist
+			headLen := math.Min(dist*0.55, math.Max(5.0, w*3.5))
+			headW := headLen * 0.5
+			baseX, baseY := to.X-ux*headLen, to.Y-uy*headLen
+			nx, ny := -uy*headW, ux*headW
+			var headPB gfxgo.PathBuilder
+			headPB.MoveTo(to)
+			headPB.LineTo(gfxgo.Pt(baseX+nx, baseY+ny))
+			headPB.LineTo(gfxgo.Pt(baseX-nx, baseY-ny))
+			headPB.Close()
+			*out = append(*out, SceneElement{
+				Kind: SceneElementPath,
+				Path: &ScenePath{Path: headPB.Build(), Fill: SolidScenePaint(col), FillRule: gfxgo.FillNonZero, Matrix: gfxgo.Identity(), Opacity: 1},
+			})
+			return gfxgo.Pt(to.X-ux*headLen*0.7, to.Y-uy*headLen*0.7)
+		}
+		midY := (p0.Y + p1.Y) * 0.5
+		pts := [4]gfxgo.Point{p0, gfxgo.Pt(p0.X, midY), gfxgo.Pt(p1.X, midY), p1}
+		if endSty == "arr" {
+			pts[3] = drawHeadOnly(pts[2], pts[3])
+		}
+		if begSty == "arr" {
+			pts[0] = drawHeadOnly(pts[1], pts[0])
+		}
+		var pb gfxgo.PathBuilder
+		pb.MoveTo(pts[0])
+		pb.LineTo(pts[1])
+		pb.LineTo(pts[2])
+		pb.LineTo(pts[3])
+		*out = append(*out, SceneElement{
+			Kind: SceneElementPath,
+			Path: &ScenePath{Path: pb.Build(), Stroke: &SceneStroke{Paint: SolidScenePaint(col), Width: w, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8}, Matrix: gfxgo.Identity(), Opacity: 1},
+		})
+		return
+	}
+	if endSty == "arr" && begSty == "arr" {
+		mid := gfxgo.Pt((p0.X+p1.X)*0.5, (p0.Y+p1.Y)*0.5)
+		smartArtDrawArrow(mid, p1, col, w, out)
+		smartArtDrawArrow(mid, p0, col, w, out)
+		return
+	}
+	if endSty == "arr" {
+		smartArtDrawArrow(p0, p1, col, w, out)
+		return
+	}
+	if begSty == "arr" {
+		smartArtDrawArrow(p1, p0, col, w, out)
+		return
+	}
+	var pb gfxgo.PathBuilder
+	pb.MoveTo(p0)
+	pb.LineTo(p1)
+	*out = append(*out, SceneElement{
+		Kind: SceneElementPath,
+		Path: &ScenePath{Path: pb.Build(), Stroke: &SceneStroke{Paint: SolidScenePaint(col), Width: w, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8}, Matrix: gfxgo.Identity(), Opacity: 1},
+	})
+}
+
+// dgmDetectLayoutDefKind 根据layoutDef的uniqueID与title识别对应的标准SmartArt布局类别
+// 入参: layoutDef 解析后的DiagramML布局定义树
+// 返回: smartArtLayoutKind 识别出的布局类别枚举
+func dgmDetectLayoutDefKind(layoutDef *dgmLayoutDef) smartArtLayoutKind {
+	if layoutDef == nil {
+		return smartArtLayoutList
+	}
+	for _, cand := range []string{layoutDef.uniqueID, layoutDef.title} {
+		short := smartArtNormalizeLayoutShortID(cand)
+		if short == "" {
+			continue
+		}
+		if k, ok := smartArtLayoutURIMap[short]; ok {
+			return k
+		}
+		trimmed := strings.TrimRight(short, "0123456789")
+		if k, ok := smartArtLayoutURIMap[trimmed]; ok {
+			return k
+		}
+	}
+	return smartArtLayoutList
+}
+
+// renderSmartArtLayoutDef 以通用DiagramML布局解释器、线性约束求解器与溢出降级引擎渲染任意合法layoutDef
+// 入参: layoutDef 解析后的DiagramML布局定义树, roots 顶级逻辑节点列表, ctx 样式上下文, theme 文档主题数据, fonts 字体目录, bounds 目标绘制区域, resolveBlip 图片关系ID解析回调
+// 返回: []SceneElement 渲染后的场景元素切片
+func renderSmartArtLayoutDef(layoutDef *dgmLayoutDef, roots []*smartArtDataNode, ctx *smartArtStyleContext, theme *themeData, fonts *fontCatalog, bounds gfxgo.Rect, resolveBlip func(string) ([]byte, string, bool)) []SceneElement {
+	if layoutDef == nil || layoutDef.root == nil || len(roots) == 0 {
+		return nil
+	}
+	docRoot := &smartArtDataNode{id: "{DGM-DOC}", kind: "doc", children: roots}
+	for i, r := range roots {
+		r.parent = docRoot
+		r.ordInSib = i
+	}
+	st := &dgmEngineState{
+		ctx:         ctx,
+		theme:       theme,
+		fonts:       fonts,
+		resolveBlip: resolveBlip,
+		docRoot:     docRoot,
+		bounds:      bounds,
+		layoutKind:  dgmDetectLayoutDefKind(layoutDef),
+	}
+	rootBox := dgmInstantiateNode(layoutDef.root, nil, docRoot, docRoot, 1, 1, nil, 0, st)
+	if rootBox == nil {
+		return nil
+	}
+	hasLeaf := false
+	for _, b := range st.allBoxes {
+		if b != rootBox && (b.dataNode != nil && (b.dataNode.kind == "node" || b.dataNode.kind == "asst")) {
+			hasLeaf = true
+			break
+		}
+	}
+	if !hasLeaf {
+		return nil
+	}
+	dgmSolveConstraints(rootBox, bounds, false)
+	dgmApplyOverflowRules(rootBox, bounds, st)
+	groupScales := make(map[string]float64)
+	for _, b := range st.allBoxes {
+		tr := dgmBoxTextRect(b)
+		if tr.Width() <= 4 || tr.Height() <= 4 {
+			continue
+		}
+		tb := dgmBoxBuildTextBody(b, st)
+		if tb == nil {
+			continue
+		}
+		norm := smartArtNormalizeParas(tb, theme)
+		if len(norm) == 0 {
+			continue
+		}
+		key := b.def.name + "|" + b.def.styleLbl
+		curMax, exists := groupScales[key]
+		if !exists {
+			curMax = 1.0
+		}
+		xf := dmlTransform{X: tr.Min.X, Y: tr.Min.Y, W: tr.Width(), H: tr.Height()}
+		sc := computeSmartArtTextBodyScaleForParas(tb, norm, xf, theme, fonts, curMax)
+		if sc < curMax {
+			groupScales[key] = sc
+		}
+	}
+	var out []SceneElement
+	connCol, connW := ctx.resolveConnStyle("parTrans", 0, max(len(st.connPairs), 1), rgb8Color(0x59, 0x59, 0x59), 1.3)
+	for _, pair := range st.connPairs {
+		pBox, cBox := pair[0], pair[1]
+		if pBox == nil || cBox == nil {
+			continue
+		}
+		p0 := dgmConnAnchor(pBox.rect, cBox.rect, "mid")
+		p1 := dgmConnAnchor(cBox.rect, pBox.rect, "mid")
+		var pb gfxgo.PathBuilder
+		if math.Abs(p0.X-p1.X) > 2 && math.Abs(p0.Y-p1.Y) > 2 {
+			if math.Abs(p1.Y-p0.Y) >= math.Abs(p1.X-p0.X) {
+				midY := (p0.Y + p1.Y) * 0.5
+				pb.MoveTo(p0)
+				pb.LineTo(gfxgo.Pt(p0.X, midY))
+				pb.LineTo(gfxgo.Pt(p1.X, midY))
+				pb.LineTo(p1)
+			} else {
+				midX := (p0.X + p1.X) * 0.5
+				pb.MoveTo(p0)
+				pb.LineTo(gfxgo.Pt(midX, p0.Y))
+				pb.LineTo(gfxgo.Pt(midX, p1.Y))
+				pb.LineTo(p1)
+			}
+		} else {
+			pb.MoveTo(p0)
+			pb.LineTo(p1)
+		}
+		out = append(out, SceneElement{
+			Kind: SceneElementPath,
+			Path: &ScenePath{Path: pb.Build(), Stroke: &SceneStroke{Paint: SolidScenePaint(connCol), Width: connW, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8}, Matrix: gfxgo.Identity(), Opacity: 1},
+		})
+	}
+	var renderBox func(b *dgmBoxNode)
+	renderBox = func(b *dgmBoxNode) {
+		if b == nil || b.def == nil {
+			return
+		}
+		if b.isTrans {
+			dgmRenderConnector(b, st, &out)
+			return
+		}
+		shapeT := strings.ToLower(strings.TrimSpace(b.def.shapeType))
+		drawShape := !b.def.shapeHide && shapeT != "" && shapeT != "none" && b.rect.Width() > 1 && b.rect.Height() > 1
+		styleLbl := b.def.styleLbl
+		if styleLbl == "" {
+			styleLbl = "node" + strconv.Itoa(max(b.depth-1, 0))
+		}
+		colorOwner := b
+		for colorOwner.parent != nil && ((b.dataNode != nil && colorOwner.parent.dataNode == b.dataNode) || (b.dataNode == nil && colorOwner.parent.def != nil && strings.EqualFold(colorOwner.parent.def.algType, "composite"))) {
+			colorOwner = colorOwner.parent
+		}
+		idx := colorOwner.sibIdx
+		tot := colorOwner.sibCount
+		fillP, baseCol, stroke, textCol, eff := ctx.resolveNodeVisual(styleLbl, idx, max(tot, 1), b.rect, 1.0)
+		opacity := 1.0
+		if st.layoutKind == smartArtLayoutVenn {
+			opacity = 0.68
+		}
+		if b.dataNode != nil && b.dataNode.hasSP {
+			if b.dataNode.spPr.Fill.Kind == dmlFillNone {
+				fillP = ScenePaint{}
+				textCol = rgb8Color(0x1F, 0x1F, 0x1F)
+			} else if b.dataNode.spPr.Fill.Kind != dmlFillInherit && b.dataNode.spPr.Fill.Kind != dmlFillBlip {
+				if spFill := dmlFillToScenePaint(b.dataNode.spPr.Fill, b.rect, theme, ctx.clrMap, nil); spFill.Kind != ScenePaintNone {
+					fillP = spFill
+					switch spFill.Kind {
+					case ScenePaintSolid:
+						baseCol = spFill.Color
+						if colorLuminance(baseCol) >= 0.62 {
+							textCol = rgb8Color(0x1F, 0x1F, 0x1F)
+						} else {
+							textCol = gfxgo.White
+						}
+					case ScenePaintLinear, ScenePaintRadial, ScenePaintSweep, ScenePaintPathGradient:
+						if len(spFill.Stops) > 0 {
+							c0 := spFill.Stops[0].Color
+							c1 := spFill.Stops[len(spFill.Stops)-1].Color
+							baseCol = gfxgo.Color{R: (c0.R + c1.R) * 0.5, G: (c0.G + c1.G) * 0.5, B: (c0.B + c1.B) * 0.5, A: 1}
+							if colorLuminance(baseCol) >= 0.62 {
+								textCol = rgb8Color(0x1F, 0x1F, 0x1F)
+							} else {
+								textCol = gfxgo.White
+							}
+						}
+					}
+				}
+			}
+			if b.dataNode.spPr.Stroke.HasLine {
+				if b.dataNode.spPr.Stroke.NoFill {
+					stroke = nil
+				} else if spSt := dmlStrokeToSceneStroke(b.dataNode.spPr.Stroke, b.rect, theme, ctx.clrMap, nil); spSt != nil {
+					stroke = spSt
+				}
+			}
+			if spEff := dmlEffectsToSceneEffects(b.dataNode.spPr.Effects, theme, ctx.clrMap, nil); spEff != nil {
+				eff = spEff
+			}
+		}
+		modelID := ""
+		if b.dataNode != nil && (b.dataNode.kind == "node" || b.dataNode.kind == "asst") {
+			modelID = b.dataNode.id
+		}
+		if drawShape {
+			startIdx := len(out)
+			if b.dataNode != nil && b.dataNode.blipRID != "" && resolveBlip != nil && (b.def.shapeBlipPhldr || strings.EqualFold(b.def.name, "image") || strings.EqualFold(b.def.name, "pic") || strings.EqualFold(b.def.name, "picture") || strings.EqualFold(b.def.name, "img")) {
+				if imgBytes, imgFmt, ok := resolveBlip(b.dataNode.blipRID); ok && len(imgBytes) > 0 {
+					out = append(out, SceneElement{
+						Kind: SceneElementImage,
+						Image: &SceneImage{
+							Data:    imgBytes,
+							Format:  imgFmt,
+							Bounds:  b.rect,
+							Matrix:  gfxgo.Identity(),
+							Opacity: 1,
+						},
+					})
+				} else {
+					p := dgmBuildShapePath(b)
+					out = append(out, SceneElement{
+						Kind: SceneElementPath,
+						Path: &ScenePath{Path: p, Fill: fillP, FillRule: gfxgo.FillNonZero, Stroke: stroke, Matrix: gfxgo.Identity(), Opacity: opacity, Effects: eff},
+					})
+				}
+			} else {
+				p := dgmBuildShapePath(b)
+				if !p.Empty() {
+					if strings.EqualFold(b.def.name, "bg") || strings.EqualFold(b.def.name, "cardBg") {
+						if fillP.Kind != ScenePaintNone {
+							tint := applyDMLColorMods(baseCol, []dmlColorMod{{Kind: dmlModTint, Value: 0.16}})
+							fillP = SolidScenePaint(tint)
+							textCol = rgb8Color(0x1F, 0x1F, 0x1F)
+						}
+					}
+					out = append(out, SceneElement{
+						Kind: SceneElementPath,
+						Path: &ScenePath{Path: p, Fill: fillP, FillRule: gfxgo.FillNonZero, Stroke: stroke, Matrix: gfxgo.Identity(), Opacity: opacity, Effects: eff},
+					})
+				}
+			}
+			ctx.tagElems(startIdx, len(out), modelID)
+		}
+		tr := dgmBoxTextRect(b)
+		if tb := dgmBoxBuildTextBody(b, st); tb != nil && tr.Width() > 4 && tr.Height() > 4 {
+			key := b.def.name + "|" + b.def.styleLbl
+			if sc, ok := groupScales[key]; ok {
+				tb.maxScale = sc
+			}
+			if (!drawShape || fillP.Kind == ScenePaintNone) && colorLuminance(textCol) > 0.85 {
+				textCol = rgb8Color(0x1F, 0x1F, 0x1F)
+			}
+			txStart := len(out)
+			txStyle := smartArtStyleRef{fontColor: dmlColorSpec{Kind: dmlColorSRGB, RGB: textCol}}
+			xf := dmlTransform{X: tr.Min.X, Y: tr.Min.Y, W: tr.Width(), H: tr.Height()}
+			renderSmartArtTextBody(tb, xf, gfxgo.Identity(), txStyle, false, theme, ctx.clrMap, fonts, &out)
+			ctx.tagElems(txStart, len(out), modelID)
+		}
+		if strings.EqualFold(b.def.chOrder, "b") {
+			for i := len(b.children) - 1; i >= 0; i-- {
+				renderBox(b.children[i])
+			}
+		} else {
+			for _, ch := range b.children {
+				renderBox(ch)
+			}
+		}
+	}
+	renderBox(rootBox)
+	return out
+}
+
+// smartArtBuildLayoutDefXML 生成包含真实constrLst、ruleLst与标准alg树的规范ECMA-376<dgm:layoutDef>结构
 // 入参: title 布局标题或短名, layoutURI 标准布局URI, kind 对应布局类型枚举
 // 返回: []byte 序列化后的layoutDef XML字节切片
 func smartArtBuildLayoutDefXML(title, layoutURI string, kind smartArtLayoutKind) []byte {
@@ -5286,7 +8861,26 @@ func smartArtBuildLayoutDefXML(title, layoutURI string, kind smartArtLayoutKind)
 	shapeType := "roundRect"
 	varExtra := ""
 	needSibTrans := false
+	useHier := false
+	useCompositeCard := false
+	usePictureCard := false
+	constrs := `<dgm:constrLst>` +
+		`<dgm:constr type="begMarg" for="self" val="4"/>` +
+		`<dgm:constr type="endMarg" for="self" val="4"/>` +
+		`<dgm:constr type="tMarg" for="self" val="4"/>` +
+		`<dgm:constr type="bMarg" for="self" val="4"/>` +
+		`<dgm:constr type="sibSp" for="self" val="3"/>` +
+		`<dgm:constr type="primFontSz" for="des" forName="node" val="12"/>` +
+		`<dgm:constr type="secFontSz" for="des" forName="node" refType="primFontSz" refFor="des" refForName="node" fact="0.84"/>` +
+		`</dgm:constrLst>`
+	rules := `<dgm:ruleLst>` +
+		`<dgm:rule type="primFontSz" for="des" forName="node" val="6" fact="0.85"/>` +
+		`<dgm:rule type="secFontSz" for="des" forName="node" val="5" fact="0.85"/>` +
+		`<dgm:rule type="sibSp" for="self" val="1" fact="0.65"/>` +
+		`</dgm:ruleLst>`
 	switch kind {
+	case smartArtLayoutList:
+		useCompositeCard = true
 	case smartArtLayoutProcess:
 		algType = "lin"
 		algParams = `<dgm:param type="linDir" val="fromL"/>`
@@ -5301,27 +8895,36 @@ func smartArtBuildLayoutDefXML(title, layoutURI string, kind smartArtLayoutKind)
 		needSibTrans = true
 	case smartArtLayoutSnake:
 		algType = "snake"
-		algParams = `<dgm:param type="grDir" val="tL"/><dgm:param type="flowDir" val="row"/><dgm:param type="contDir" val="sameDir"/>`
+		algParams = `<dgm:param type="grDir" val="tL"/><dgm:param type="flowDir" val="row"/><dgm:param type="contDir" val="revDir"/>`
 		needSibTrans = true
+		constrs = `<dgm:constrLst><dgm:constr type="begMarg" for="self" val="4"/><dgm:constr type="endMarg" for="self" val="4"/><dgm:constr type="tMarg" for="self" val="4"/><dgm:constr type="bMarg" for="self" val="4"/><dgm:constr type="sibSp" for="self" val="5"/><dgm:constr type="secSibSp" for="self" val="5"/><dgm:constr type="primFontSz" for="des" forName="node" val="11"/><dgm:constr type="secFontSz" for="des" forName="node" refType="primFontSz" refFor="des" refForName="node" fact="0.84"/></dgm:constrLst>`
 	case smartArtLayoutHierarchy:
 		algType = "hierRoot"
 		algParams = `<dgm:param type="hierAlign" val="tCtrCh"/>`
 		varExtra = `<dgm:orgChart val="1"/>`
+		useHier = true
 	case smartArtLayoutHorizHierarchy:
 		algType = "hierRoot"
 		algParams = `<dgm:param type="growDir" val="tR"/><dgm:param type="linDir" val="fromL"/>`
+		useHier = true
 	case smartArtLayoutHangingOrgChart:
 		algType = "hierRoot"
 		algParams = `<dgm:param type="hierAlign" val="lHang"/>`
 		varExtra = `<dgm:orgChart val="1"/>`
-	case smartArtLayoutCycle, smartArtLayoutRadial:
+		useHier = true
+	case smartArtLayoutCycle:
 		algType = "cycle"
-		algParams = `<dgm:param type="stAng" val="0"/><dgm:param type="spanAng" val="360"/>`
+		algParams = `<dgm:param type="stAng" val="0"/><dgm:param type="spanAng" val="360"/><dgm:param type="ctrShpMap" val="none"/>`
 		shapeType = "ellipse"
 		needSibTrans = true
+	case smartArtLayoutRadial:
+		algType = "cycle"
+		algParams = `<dgm:param type="stAng" val="0"/><dgm:param type="spanAng" val="360"/><dgm:param type="ctrShpMap" val="fNode"/>`
+		shapeType = "ellipse"
 	case smartArtLayoutMatrix:
 		algType = "snake"
-		algParams = `<dgm:param type="grDir" val="tL"/><dgm:param type="flowDir" val="row"/>`
+		algParams = `<dgm:param type="grDir" val="tL"/><dgm:param type="flowDir" val="row"/><dgm:param type="contDir" val="sameDir"/><dgm:param type="bkPt" val="fixed"/><dgm:param type="bkPtFixedVal" val="2"/>`
+		constrs = `<dgm:constrLst><dgm:constr type="begMarg" for="self" val="4"/><dgm:constr type="endMarg" for="self" val="4"/><dgm:constr type="tMarg" for="self" val="4"/><dgm:constr type="bMarg" for="self" val="4"/><dgm:constr type="sibSp" for="self" val="4"/><dgm:constr type="secSibSp" for="self" val="4"/><dgm:constr type="primFontSz" for="des" forName="node" val="11"/></dgm:constrLst>`
 	case smartArtLayoutPyramid:
 		algType = "pyra"
 		algParams = `<dgm:param type="linDir" val="fromT"/>`
@@ -5330,13 +8933,18 @@ func smartArtBuildLayoutDefXML(title, layoutURI string, kind smartArtLayoutKind)
 		algType = "pyra"
 		algParams = `<dgm:param type="linDir" val="fromB"/>`
 		shapeType = "trapezoid"
-	case smartArtLayoutVenn, smartArtLayoutBullseye:
+	case smartArtLayoutVenn:
+		algType = "composite"
+		algParams = ""
+		shapeType = "ellipse"
+	case smartArtLayoutBullseye:
 		algType = "composite"
 		algParams = ""
 		shapeType = "ellipse"
 	case smartArtLayoutPicture:
 		algType = "lin"
 		algParams = `<dgm:param type="linDir" val="fromL"/>`
+		usePictureCard = true
 	}
 	var buf []byte
 	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`...)
@@ -5350,13 +8958,37 @@ func smartArtBuildLayoutDefXML(title, layoutURI string, kind smartArtLayoutKind)
 	buf = append(buf, algType...)
 	buf = append(buf, `">`...)
 	buf = append(buf, algParams...)
-	buf = append(buf, `</dgm:alg><dgm:shape type="none"/><dgm:presOf/><dgm:forEach name="nodes" axis="ch" ptType="node"><dgm:layoutNode name="node" styleLbl="node0"><dgm:varLst><dgm:bulletEnabled val="1"/></dgm:varLst><dgm:alg type="tx"/><dgm:shape type="`...)
-	buf = append(buf, shapeType...)
-	buf = append(buf, `"><dgm:adjLst/></dgm:shape><dgm:presOf axis="desOrSelf" ptType="node"/></dgm:layoutNode>`...)
-	if needSibTrans {
-		buf = append(buf, `<dgm:forEach name="sibTransLoop" axis="followSib" ptType="sibTrans" cnt="1"><dgm:layoutNode name="sibTrans" styleLbl="sibTrans"><dgm:alg type="conn"/><dgm:shape type="rightArrow"/><dgm:presOf/></dgm:layoutNode></dgm:forEach>`...)
+	buf = append(buf, `</dgm:alg><dgm:shape type="none"/><dgm:presOf/>`...)
+	buf = append(buf, constrs...)
+	buf = append(buf, rules...)
+	if useCompositeCard {
+		buf = append(buf, `<dgm:forEach name="nodes" axis="ch" ptType="node"><dgm:layoutNode name="item"><dgm:alg type="composite"/><dgm:shape type="none"/><dgm:presOf/>`...)
+		buf = append(buf, `<dgm:constrLst><dgm:constr type="w" for="ch" forName="accent" refType="w" refFor="self" fact="0.16"/><dgm:constr type="h" for="ch" forName="accent" refType="h" refFor="self" fact="1"/><dgm:constr type="lOff" for="ch" forName="node" refType="w" refFor="self" fact="0.18"/><dgm:constr type="w" for="ch" forName="node" refType="w" refFor="self" fact="0.82"/><dgm:constr type="h" for="ch" forName="node" refType="h" refFor="self" fact="1"/></dgm:constrLst>`...)
+		buf = append(buf, `<dgm:layoutNode name="accent" styleLbl="node0"><dgm:alg type="sp"/><dgm:shape type="roundRect"/><dgm:presOf/></dgm:layoutNode>`...)
+		buf = append(buf, `<dgm:layoutNode name="node" styleLbl="node0"><dgm:varLst><dgm:bulletEnabled val="1"/></dgm:varLst><dgm:alg type="tx"><dgm:param type="txAnchorHorz" val="l"/></dgm:alg><dgm:shape type="roundRect"/><dgm:presOf axis="desOrSelf" ptType="node"/></dgm:layoutNode>`...)
+		buf = append(buf, `</dgm:layoutNode></dgm:forEach>`...)
+	} else if usePictureCard {
+		buf = append(buf, `<dgm:forEach name="nodes" axis="ch" ptType="node"><dgm:layoutNode name="picCard"><dgm:alg type="composite"/><dgm:shape type="none"/><dgm:presOf/>`...)
+		buf = append(buf, `<dgm:constrLst><dgm:constr type="w" for="ch" forName="image" refType="w" refFor="self" fact="1"/><dgm:constr type="h" for="ch" forName="image" refType="h" refFor="self" fact="0.66"/><dgm:constr type="tOff" for="ch" forName="node" refType="h" refFor="self" fact="0.70"/><dgm:constr type="w" for="ch" forName="node" refType="w" refFor="self" fact="1"/><dgm:constr type="h" for="ch" forName="node" refType="h" refFor="self" fact="0.30"/></dgm:constrLst>`...)
+		buf = append(buf, `<dgm:layoutNode name="image" styleLbl="node0"><dgm:alg type="sp"/><dgm:shape type="roundRect" blipPhldr="1"/><dgm:presOf axis="self" ptType="node"/></dgm:layoutNode>`...)
+		buf = append(buf, `<dgm:layoutNode name="node" styleLbl="node0"><dgm:alg type="tx"/><dgm:shape type="roundRect"/><dgm:presOf axis="desOrSelf" ptType="node"/></dgm:layoutNode>`...)
+		buf = append(buf, `</dgm:layoutNode></dgm:forEach>`...)
+	} else if useHier {
+		buf = append(buf, `<dgm:forEach name="nodes" axis="ch" ptType="node"><dgm:layoutNode name="node" styleLbl="node0"><dgm:alg type="tx"/><dgm:shape type="roundRect"><dgm:adjLst/></dgm:shape><dgm:presOf axis="self" ptType="node"/></dgm:layoutNode></dgm:forEach>`...)
+	} else {
+		buf = append(buf, `<dgm:forEach name="nodes" axis="ch" ptType="node"><dgm:layoutNode name="node" styleLbl="node0"><dgm:varLst><dgm:bulletEnabled val="1"/></dgm:varLst><dgm:alg type="tx"/><dgm:shape type="`...)
+		buf = append(buf, shapeType...)
+		buf = append(buf, `"><dgm:adjLst/></dgm:shape><dgm:presOf axis="desOrSelf" ptType="node"/></dgm:layoutNode>`...)
+		if needSibTrans {
+			hideAttr := ` hideLastTrans="true"`
+			if kind == smartArtLayoutCycle {
+				hideAttr = ` hideLastTrans="false"`
+			}
+			buf = append(buf, `<dgm:forEach name="sibTransLoop" axis="followSib" ptType="sibTrans" cnt="1"`+hideAttr+`><dgm:layoutNode name="sibTrans" styleLbl="sibTrans"><dgm:alg type="conn"><dgm:param type="begSty" val="none"/><dgm:param type="endSty" val="arr"/></dgm:alg><dgm:shape type="rightArrow"/><dgm:presOf/></dgm:layoutNode></dgm:forEach>`...)
+		}
+		buf = append(buf, `</dgm:forEach>`...)
 	}
-	buf = append(buf, `</dgm:forEach></dgm:layoutNode></dgm:layoutDef>`...)
+	buf = append(buf, `</dgm:layoutNode></dgm:layoutDef>`...)
 	return buf
 }
 

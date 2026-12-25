@@ -28,27 +28,45 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/xiaoqidun/gfxgo"
 )
 
 // 流式XML扫描器初始缓冲、空读保护与文本分片阈值常量
 const (
-	xmlStreamInitBufSize   = 64 * 1024
-	xmlStreamTextChunkSize = 32 * 1024
-	xmlStreamMinFreeSpace  = 4096
-	xmlStreamMaxEmptyReads = 100
-	xmlStreamMaxEntityLen  = 16
+	xmlStreamInitBufSize     = 64 * 1024
+	xmlStreamTextChunkSize   = 32 * 1024
+	xmlStreamMinFreeSpace    = 4096
+	xmlStreamMaxEmptyReads   = 100
+	xmlStreamMaxEntityLen    = 16
+	xmlStreamMaxTokenBufSize = 16 << 20
+	xmlStreamMaxElemTextSize = 64 << 20
+	xmlStreamMaxCaptureSize  = 128 << 20
+	xmlStreamMaxDepth        = 2048
+	xmlStreamMaxNSStack      = 16384
+	xmlStreamNSLinearLimit   = 16
+	streamMemWarnDefault     = int64(64 << 20)
+	streamMaxMemBytesDefault = int64(256 << 20)
 )
 
 // createTempFile 指向创建临时文件的底层函数，供无盘降级路径复用与测试注入
-var createTempFile = os.CreateTemp
+var (
+	createTempFile             = os.CreateTemp
+	streamMemWarnLimit         = streamMemWarnDefault
+	streamMaxMemBytes          = streamMaxMemBytesDefault
+	errXMLStreamTokenTooLarge  = fmt.Errorf("%w: xml token exceeds size limit", ErrLimitExceeded)
+	errXMLStreamElemTooLarge   = fmt.Errorf("%w: xml element exceeds size limit", ErrLimitExceeded)
+	errXMLStreamDepthTooDeep   = fmt.Errorf("%w: xml element nesting exceeds limit", ErrLimitExceeded)
+	errXMLStreamNSStackTooDeep = fmt.Errorf("%w: xml namespace stack exceeds limit", ErrLimitExceeded)
+)
 
 // xmlStreamNSBinding 保存流式XML扫描器的命名空间作用域绑定（脱离滑动缓冲独立持有）
 type xmlStreamNSBinding struct {
 	prefix string
 	uri    string
 	depth  int
+	prev   int
 }
 
 // xmlAttrSpan 记录单遍扫描开始标签时单个属性名与属性值相对tokStart的字节偏移区间
@@ -81,10 +99,16 @@ type xmlStreamScanner struct {
 	attrSpanScratch [16]xmlAttrSpan
 	nsStack         []xmlStreamNSBinding
 	nsScratch       [16]xmlStreamNSBinding
+	nsIndex         map[string]int
 	textScratch     []byte
 	inCDATA         bool
 	capture         *bytes.Buffer
 	capPos          int
+	maxTokenBuf     int
+	maxElemText     int
+	maxCapture      int
+	maxDepth        int
+	maxNSStack      int
 }
 
 // opcStreamOverride 记录流式OPC写出器已写入部件的Override内容类型
@@ -95,18 +119,37 @@ type opcStreamOverride struct {
 
 // opcStreamWriter 提供O(1)常数内存真流式OPC ZIP写出器
 type opcStreamWriter struct {
-	zw               *zip.Writer
-	compressionLevel int
-	defaults         map[string]string
-	overrides        []opcStreamOverride
-	written          map[string]bool
-	rootRels         []opcRel
-	partRels         map[string][]opcRel
-	hasProps         bool
-	props            DocProperties
-	partGen          uint64
-	stickyErr        error
-	closed           bool
+	zw                   *zip.Writer
+	sink                 *ooxmlStreamSink
+	compressionLevel     int
+	defaults             map[string]string
+	overrides            []opcStreamOverride
+	overrideIdx          map[string]int
+	written              map[string]bool
+	partNames            map[string]string
+	rootRels             []opcRel
+	rootRelIdx           map[string]int
+	rootNextRelSeq       int
+	partRels             map[string][]opcRel
+	partRelIdx           map[string]map[string]int
+	partRelCanon         map[string]string
+	partNextRelSeq       map[string]int
+	hasProps             bool
+	props                DocProperties
+	stripMacros          bool
+	stripPrinterSettings bool
+	stripExternalLinks   bool
+	deterministic        bool
+	deterministicModTime time.Time
+	hasStreamLimits      bool
+	maxStreamPartBytes   int64
+	maxCopyTotalBytes    int64
+	copyTracker          opcDecompTracker
+	overlapTracker       opcDecompTracker
+	overlapDet           opcOverlapTracker
+	partGen              uint64
+	stickyErr            error
+	closed               bool
 }
 
 // opcStreamPartWriter 封装单个流式OPC部件的受控io.Writer以校验部件生命周期与写错误
@@ -122,17 +165,33 @@ type streamCountingWriter struct {
 	n int64
 }
 
-// ooxmlStreamSink 提供明文零拷贝或加密临时文件/无盘内存降级流式写出输出目标，支持安全收尾与错误中止清理
+// limitedMemBuffer 封装无盘降级内存缓冲并在写入期间强制执行内存上限保护与阈值告警
+type limitedMemBuffer struct {
+	buf       bytes.Buffer
+	limit     int64
+	warning   WarningFunc
+	nextWarn  int64
+	warnLabel string
+}
+
+// ooxmlStreamSink 提供明文零拷贝或后处理/签名/加密临时文件与无盘内存降级流式写出输出目标，支持安全收尾、内存阈值诊断与错误中止清理
 type ooxmlStreamSink struct {
-	plainCW   *streamCountingWriter
-	outCW     *streamCountingWriter
-	tmpFile   *os.File
-	tmpPath   string
-	memBuf    *bytes.Buffer
-	cfg       writeConfig
-	finished  bool
-	aborted   bool
-	finishErr error
+	plainCW                    *streamCountingWriter
+	outCW                      *streamCountingWriter
+	tmpFile                    *os.File
+	tmpPath                    string
+	memBuf                     *bytes.Buffer
+	pendingPostBuf             bool
+	cfg                        writeConfig
+	warning                    WarningFunc
+	maxMemBytes                int64
+	nextMemWarn                int64
+	inlineExtraApplied         bool
+	inlineStrictApplied        bool
+	inlineDeterministicApplied bool
+	finished                   bool
+	aborted                    bool
+	finishErr                  error
 }
 
 // newXMLStreamScanner 创建面向io.Reader的增量滑动缓冲零反射XML扫描器
@@ -140,8 +199,13 @@ type ooxmlStreamSink struct {
 // 返回: *xmlStreamScanner 流式XML扫描器实例
 func newXMLStreamScanner(r io.Reader) *xmlStreamScanner {
 	s := &xmlStreamScanner{
-		r:   r,
-		buf: make([]byte, xmlStreamInitBufSize),
+		r:           r,
+		buf:         make([]byte, xmlStreamInitBufSize),
+		maxTokenBuf: xmlStreamMaxTokenBufSize,
+		maxElemText: xmlStreamMaxElemTextSize,
+		maxCapture:  xmlStreamMaxCaptureSize,
+		maxDepth:    xmlStreamMaxDepth,
+		maxNSStack:  xmlStreamMaxNSStack,
 	}
 	s.attrs = s.attrScratch[:0]
 	s.nsStack = s.nsScratch[:0]
@@ -156,15 +220,35 @@ func newXMLStreamScanner(r io.Reader) *xmlStreamScanner {
 // 返回: *opcStreamWriter 流式OPC写出器实例
 func newOPCStreamWriter(w io.Writer) *opcStreamWriter {
 	zw := zip.NewWriter(w)
+	var sink *ooxmlStreamSink
+	if s, ok := w.(*ooxmlStreamSink); ok {
+		sink = s
+	}
 	sw := &opcStreamWriter{
 		zw:               zw,
+		sink:             sink,
 		compressionLevel: gfxgo.FlateDefaultCompression,
 		defaults: map[string]string{
 			"rels": ctRels,
 			"xml":  ctXML,
 		},
-		written:  make(map[string]bool),
-		partRels: make(map[string][]opcRel),
+		overrideIdx:    make(map[string]int),
+		written:        make(map[string]bool),
+		partNames:      make(map[string]string),
+		rootRelIdx:     make(map[string]int),
+		partRels:       make(map[string][]opcRel),
+		partRelIdx:     make(map[string]map[string]int),
+		partRelCanon:   make(map[string]string),
+		partNextRelSeq: make(map[string]int),
+	}
+	if sink != nil {
+		sw.stripMacros = sink.cfg.stripMacros
+		sw.stripPrinterSettings = sink.cfg.stripPrinterSettings
+		sw.stripExternalLinks = sink.cfg.stripExternalLinks
+		if sink.cfg.deterministic {
+			sw.deterministic = true
+			sw.deterministicModTime = sink.cfg.effectiveDeterministicModTime()
+		}
 	}
 	zw.RegisterCompressor(zip.Deflate, func(dst io.Writer) (io.WriteCloser, error) {
 		lvl := sw.compressionLevel
@@ -176,44 +260,98 @@ func newOPCStreamWriter(w io.Writer) *opcStreamWriter {
 	return sw
 }
 
-// newOOXMLStreamSink 创建明文零拷贝或签名/加密临时文件流式写出目标，无盘环境下自动降级为内存缓冲
+// emitStreamWarning 在配置诊断回调时向调用方报告流式缓冲或无盘降级诊断信息
+// 入参: fn 诊断回调函数, code 诊断码, msg 诊断详情
+func emitStreamWarning(fn WarningFunc, code, msg string) {
+	if fn == nil {
+		return
+	}
+	fn(Diagnostic{
+		Stage:   "stream",
+		Code:    code,
+		Message: msg,
+	})
+}
+
+// newOOXMLStreamSink 创建明文零拷贝或后处理/签名/加密临时文件流式写出目标，仅在确实需要暂存时建盘或触发无盘内存降级诊断
 // 入参: w 目标输出流, cfg 内部写出配置
 // 返回: *ooxmlStreamSink 流式输出目标实例, error 参数或初始化错误
 func newOOXMLStreamSink(w io.Writer, cfg writeConfig) (*ooxmlStreamSink, error) {
 	if w == nil {
+		clear(cfg.encryption.Password)
 		return nil, fmt.Errorf("%w: nil writer", ErrNilArgument)
 	}
 	outCW := &streamCountingWriter{w: w}
-	if !cfg.encrypted && len(cfg.signatures) == 0 {
+	maxMem := resolveContainerLimit(cfg.maxMemoryBytes, streamMaxMemBytes)
+	if !cfg.encrypted && len(cfg.signatures) == 0 && !cfg.needsStreamPostProcess() {
 		return &ooxmlStreamSink{
-			plainCW: outCW,
-			outCW:   outCW,
-			cfg:     cfg,
+			plainCW:     outCW,
+			outCW:       outCW,
+			cfg:         cfg,
+			warning:     cfg.warning,
+			maxMemBytes: maxMem,
 		}, nil
 	}
-	tmpFile, err := createTempFile("", "ooxgo-enc-*")
-	if err != nil {
+	if !cfg.encrypted && len(cfg.signatures) == 0 {
+		return &ooxmlStreamSink{
+			outCW:          outCW,
+			pendingPostBuf: true,
+			cfg:            cfg,
+			warning:        cfg.warning,
+			maxMemBytes:    maxMem,
+			nextMemWarn:    streamMemWarnLimit,
+		}, nil
+	}
+	if cfg.disableTempFiles {
+		emitStreamWarning(cfg.warning, "disklessFallback", "temp files disabled by option, buffering stream output in memory")
 		memBuf := &bytes.Buffer{}
 		return &ooxmlStreamSink{
-			plainCW: &streamCountingWriter{w: memBuf},
-			outCW:   outCW,
-			memBuf:  memBuf,
-			cfg:     cfg,
+			plainCW:     &streamCountingWriter{w: memBuf},
+			outCW:       outCW,
+			memBuf:      memBuf,
+			cfg:         cfg,
+			warning:     cfg.warning,
+			maxMemBytes: maxMem,
+			nextMemWarn: streamMemWarnLimit,
+		}, nil
+	}
+	tmpFile, err := createTempFile(cfg.tempDir, "ooxgo-enc-*")
+	if err != nil {
+		emitStreamWarning(cfg.warning, "disklessFallback", fmt.Sprintf("temp file unavailable, falling back to memory buffer: %v", err))
+		memBuf := &bytes.Buffer{}
+		return &ooxmlStreamSink{
+			plainCW:     &streamCountingWriter{w: memBuf},
+			outCW:       outCW,
+			memBuf:      memBuf,
+			cfg:         cfg,
+			warning:     cfg.warning,
+			maxMemBytes: maxMem,
+			nextMemWarn: streamMemWarnLimit,
 		}, nil
 	}
 	return &ooxmlStreamSink{
-		plainCW: &streamCountingWriter{w: tmpFile},
-		outCW:   outCW,
-		tmpFile: tmpFile,
-		tmpPath: tmpFile.Name(),
-		cfg:     cfg,
+		plainCW:     &streamCountingWriter{w: tmpFile},
+		outCW:       outCW,
+		tmpFile:     tmpFile,
+		tmpPath:     tmpFile.Name(),
+		cfg:         cfg,
+		warning:     cfg.warning,
+		maxMemBytes: maxMem,
+		nextMemWarn: streamMemWarnLimit,
 	}, nil
 }
 
-// saveOOXMLFileAtomic 通过同目录临时文件原子落盘OOXML文档，无盘环境下自动降级为内存缓冲写出
+// saveOOXMLFileAtomic 通过同目录临时文件原子落盘OOXML文档，无盘环境下自动降级为受内存上限保护的缓冲写出
 // 入参: ctx 取消Context, filePath 目标文件路径, writeFn 执行实际流式写出的回调函数
-// 返回: error 写出、原子替换或取消错误
+// 返回: error 写出、超限、原子替换或取消错误
 func saveOOXMLFileAtomic(ctx context.Context, filePath string, writeFn func(io.Writer) (int64, error)) error {
+	return saveOOXMLFileAtomicWithConfig(ctx, filePath, writeConfig{}, writeFn)
+}
+
+// saveOOXMLFileAtomicWithConfig 携带可选无盘开关与内存上限配置原子落盘OOXML文档，防无盘回退无界内存缓冲OOM
+// 入参: ctx 取消Context, filePath 目标文件路径, cfg 写出配置（使用disableTempFiles、maxMemoryBytes与warning）, writeFn 执行实际流式写出的回调函数
+// 返回: error 写出、超限、原子替换或取消错误
+func saveOOXMLFileAtomicWithConfig(ctx context.Context, filePath string, cfg writeConfig, writeFn func(io.Writer) (int64, error)) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -231,16 +369,31 @@ func saveOOXMLFileAtomic(ctx context.Context, filePath string, writeFn func(io.W
 		mode = info.Mode().Perm()
 	}
 	dir := filepath.Dir(filePath)
-	tmpFile, err := createTempFile(dir, ".ooxgo-save-*")
-	if err != nil {
-		var buf bytes.Buffer
+	var tmpFile *os.File
+	var err error
+	if !cfg.disableTempFiles {
+		tmpFile, err = createTempFile(dir, ".ooxgo-save-*")
+	}
+	if cfg.disableTempFiles || err != nil {
+		maxMem := resolveContainerLimit(cfg.maxMemoryBytes, streamMaxMemBytes)
+		buf := limitedMemBuffer{
+			limit:     maxMem,
+			warning:   cfg.warning,
+			nextWarn:  streamMemWarnLimit,
+			warnLabel: "in-memory atomic save buffer",
+		}
 		if _, werr := writeFn(&buf); werr != nil {
+			clear(buf.buf.Bytes())
 			return werr
 		}
 		if cerr := ctx.Err(); cerr != nil {
+			clear(buf.buf.Bytes())
 			return cerr
 		}
-		return os.WriteFile(filePath, buf.Bytes(), mode)
+		data := buf.buf.Bytes()
+		werr := os.WriteFile(filePath, data, mode)
+		clear(data)
+		return werr
 	}
 	tmpPath := tmpFile.Name()
 	cleanup := true
@@ -374,6 +527,107 @@ func xmlSafeUTF8Cut(b []byte) int {
 	return cut
 }
 
+// tokenBufLimit 返回流式扫描器单标签缓冲字节上限
+// 返回: int 最大标签缓冲字节数
+func (s *xmlStreamScanner) tokenBufLimit() int {
+	if s.maxTokenBuf > 0 {
+		return s.maxTokenBuf
+	}
+	return xmlStreamMaxTokenBufSize
+}
+
+// elemTextLimit 返回流式扫描器单元素文本收集字节上限
+// 返回: int 最大元素文本字节数
+func (s *xmlStreamScanner) elemTextLimit() int {
+	if s.maxElemText > 0 {
+		return s.maxElemText
+	}
+	return xmlStreamMaxElemTextSize
+}
+
+// captureLimit 返回流式扫描器单元素原始XML子树捕获字节上限
+// 返回: int 最大子树捕获字节数
+func (s *xmlStreamScanner) captureLimit() int {
+	if s.maxCapture > 0 {
+		return s.maxCapture
+	}
+	return xmlStreamMaxCaptureSize
+}
+
+// depthLimit 返回流式扫描器最大元素嵌套深度上限
+// 返回: int 最大嵌套深度
+func (s *xmlStreamScanner) depthLimit() int {
+	if s.maxDepth > 0 {
+		return s.maxDepth
+	}
+	return xmlStreamMaxDepth
+}
+
+// nsStackLimit 返回流式扫描器活跃命名空间栈条目总数上限
+// 返回: int 最大命名空间栈条目数
+func (s *xmlStreamScanner) nsStackLimit() int {
+	if s.maxNSStack > 0 {
+		return s.maxNSStack
+	}
+	return xmlStreamMaxNSStack
+}
+
+// failLimit 记录流式扫描器安全上限错误并立即置为终止态
+// 入参: err 安全上限错误
+// 返回: bool 固定返回false中止事件流
+func (s *xmlStreamScanner) failLimit(err error) bool {
+	if s.readErr == nil {
+		s.readErr = err
+	}
+	s.eof = true
+	s.pos = s.end
+	s.kind = xmlEOF
+	s.rawName = nil
+	s.local = nil
+	s.text = nil
+	s.attrs = s.attrScratch[:0]
+	s.inCDATA = false
+	s.inCDATAStream = false
+	s.pendingPop = false
+	return false
+}
+
+// pushNS 向流式扫描器压入命名空间作用域绑定并在超限时中止，超过线性阈值自动启用O(1)前缀索引
+// 入参: prefix 命名空间前缀, uri 命名空间URI
+// 返回: bool 是否压栈成功
+func (s *xmlStreamScanner) pushNS(prefix, uri string) bool {
+	if len(s.nsStack) >= s.nsStackLimit() {
+		return s.failLimit(errXMLStreamNSStackTooDeep)
+	}
+	if s.nsIndex == nil && len(s.nsStack) >= xmlStreamNSLinearLimit {
+		idxMap := make(map[string]int, len(s.nsStack)+8)
+		for i := range s.nsStack {
+			p := s.nsStack[i].prefix
+			if old, ok := idxMap[p]; ok {
+				s.nsStack[i].prev = old
+			} else {
+				s.nsStack[i].prev = -1
+			}
+			idxMap[p] = i
+		}
+		s.nsIndex = idxMap
+	}
+	prev := -1
+	if s.nsIndex != nil {
+		if old, ok := s.nsIndex[prefix]; ok {
+			prev = old
+		}
+		s.nsIndex[prefix] = len(s.nsStack)
+	}
+	s.nsStack = append(s.nsStack, xmlStreamNSBinding{
+		prefix: prefix,
+		uri:    uri,
+		depth:  s.depth,
+		prev:   prev,
+	})
+	return true
+}
+
 // compact 平移滑动缓冲丢弃drop之前的已消费字节并同步刷新捕获缓冲
 // 入参: drop 待丢弃的前缀字节数
 func (s *xmlStreamScanner) compact(drop int) {
@@ -384,8 +638,19 @@ func (s *xmlStreamScanner) compact(drop int) {
 		drop = s.end
 	}
 	if s.capture != nil && drop > s.capPos {
-		s.capture.Write(s.buf[s.capPos:drop])
-		s.capPos = drop
+		capLimit := s.captureLimit()
+		addLen := drop - s.capPos
+		if s.capture.Len() > capLimit-addLen {
+			if s.readErr == nil {
+				s.readErr = errXMLStreamElemTooLarge
+			}
+			s.eof = true
+			s.capture = nil
+			s.capPos = 0
+		} else {
+			s.capture.Write(s.buf[s.capPos:drop])
+			s.capPos = drop
+		}
 	}
 	copy(s.buf, s.buf[drop:s.end])
 	s.end -= drop
@@ -411,9 +676,24 @@ func (s *xmlStreamScanner) fillMore(keepFrom int) (int, bool) {
 	if keepFrom > 0 && (s.end == len(s.buf) || len(s.buf)-s.end < xmlStreamMinFreeSpace) {
 		s.compact(keepFrom)
 		shifted = keepFrom
+		if s.eof {
+			return shifted, false
+		}
 	}
 	if s.end == len(s.buf) {
-		grown := make([]byte, len(s.buf)*2)
+		maxBuf := s.tokenBufLimit()
+		if len(s.buf) >= maxBuf {
+			if s.readErr == nil {
+				s.readErr = errXMLStreamTokenTooLarge
+			}
+			s.eof = true
+			return shifted, false
+		}
+		newCap := len(s.buf) * 2
+		if newCap > maxBuf || newCap <= len(s.buf) {
+			newCap = maxBuf
+		}
+		grown := make([]byte, newCap)
 		copy(grown, s.buf[:s.end])
 		s.buf = grown
 	}
@@ -452,11 +732,20 @@ func (s *xmlStreamScanner) ensureAvail(need int) bool {
 	return true
 }
 
-// popNSScope 弹出当前结束元素深度的全部命名空间作用域绑定
+// popNSScope 弹出当前结束元素深度的全部命名空间作用域绑定并同步恢复O(1)前缀索引
 func (s *xmlStreamScanner) popNSScope() {
 	n := len(s.nsStack)
 	for n > 0 && s.nsStack[n-1].depth >= s.depth {
 		n--
+		b := s.nsStack[n]
+		if s.nsIndex != nil {
+			if b.prev >= 0 {
+				s.nsIndex[b.prefix] = b.prev
+			} else {
+				delete(s.nsIndex, b.prefix)
+			}
+		}
+		s.nsStack[n] = xmlStreamNSBinding{}
 	}
 	s.nsStack = s.nsStack[:n]
 	if s.depth > 0 {
@@ -568,6 +857,10 @@ func (s *xmlStreamScanner) skipDeclaration() {
 	depth := 1
 	var quote byte
 	for depth > 0 {
+		if s.readErr != nil {
+			s.pos = s.end
+			return
+		}
 		if !s.ensureAvail(1) {
 			return
 		}
@@ -621,6 +914,16 @@ func (s *xmlStreamScanner) scanEndTag() bool {
 		scanPos = s.end
 		shifted, _ := s.fillMore(s.tokStart)
 		scanPos -= shifted
+	}
+	if s.readErr != nil && closePos == s.end {
+		s.pos = s.end
+		s.kind = xmlEOF
+		s.rawName = nil
+		s.local = nil
+		s.text = nil
+		s.attrs = s.attrScratch[:0]
+		s.inCDATA = false
+		return false
 	}
 	p := s.tokStart + 2
 	for p < closePos && isXMLSpace(s.buf[p]) {
@@ -815,7 +1118,20 @@ func (s *xmlStreamScanner) scanStartTag() bool {
 		}
 	}
 	base := s.tokStart
+	if s.readErr != nil && base+rel >= s.end {
+		s.pos = s.end
+		s.kind = xmlEOF
+		s.rawName = nil
+		s.local = nil
+		s.text = nil
+		s.attrs = s.attrScratch[:0]
+		s.inCDATA = false
+		return false
+	}
 	data := s.buf
+	if s.depth >= s.depthLimit() {
+		return s.failLimit(errXMLStreamDepthTooDeep)
+	}
 	s.rawName = data[base+nameStart : base+nameEnd]
 	s.local = xmlLocalNameBytes(s.rawName)
 	s.text = nil
@@ -829,9 +1145,13 @@ func (s *xmlStreamScanner) scanStartTag() bool {
 		s.attrs = append(s.attrs, xmlAttr{name: an, value: av})
 		if len(an) >= 5 && an[0] == 'x' && an[1] == 'm' && an[2] == 'l' && an[3] == 'n' && an[4] == 's' {
 			if len(an) == 5 {
-				s.nsStack = append(s.nsStack, xmlStreamNSBinding{prefix: "", uri: decodeXMLText(av), depth: s.depth})
+				if !s.pushNS("", decodeXMLText(av)) {
+					return false
+				}
 			} else if len(an) > 6 && an[5] == ':' {
-				s.nsStack = append(s.nsStack, xmlStreamNSBinding{prefix: string(an[6:]), uri: decodeXMLText(av), depth: s.depth})
+				if !s.pushNS(string(an[6:]), decodeXMLText(av)) {
+					return false
+				}
 			}
 		}
 	}
@@ -848,6 +1168,15 @@ func (s *xmlStreamScanner) scanStartTag() bool {
 // next 推进流式XML扫描器至下一个事件节点
 // 返回: bool 是否成功读取到下一个事件
 func (s *xmlStreamScanner) next() bool {
+	if s.readErr != nil {
+		s.kind = xmlEOF
+		s.rawName = nil
+		s.local = nil
+		s.text = nil
+		s.attrs = s.attrScratch[:0]
+		s.inCDATA = false
+		return false
+	}
 	if s.pendingPop {
 		s.popNSScope()
 	}
@@ -988,6 +1317,12 @@ func (s *xmlStreamScanner) resolvePrefixBytes(pfx []byte) string {
 	if len(pfx) == 5 && pfx[0] == 'x' && pfx[1] == 'm' && pfx[2] == 'l' && pfx[3] == 'n' && pfx[4] == 's' {
 		return "http://www.w3.org/2000/xmlns/"
 	}
+	if s.nsIndex != nil {
+		if idx, ok := s.nsIndex[string(pfx)]; ok {
+			return s.nsStack[idx].uri
+		}
+		return ""
+	}
 	for i := len(s.nsStack) - 1; i >= 0; i-- {
 		if len(s.nsStack[i].prefix) == len(pfx) && s.nsStack[i].prefix == string(pfx) {
 			return s.nsStack[i].uri
@@ -1005,6 +1340,12 @@ func (s *xmlStreamScanner) resolvePrefix(prefix string) string {
 	}
 	if prefix == "xmlns" {
 		return "http://www.w3.org/2000/xmlns/"
+	}
+	if s.nsIndex != nil {
+		if idx, ok := s.nsIndex[prefix]; ok {
+			return s.nsStack[idx].uri
+		}
+		return ""
 	}
 	for i := len(s.nsStack) - 1; i >= 0; i-- {
 		if s.nsStack[i].prefix == prefix {
@@ -1110,11 +1451,12 @@ func (s *xmlStreamScanner) skipElement() error {
 }
 
 // readElementBytes 零分配将当前已进入开始标签内的解码文本收集至内部复用缓冲并消耗至对应结束标签
-// 返回: []byte 复用缓冲中的解码文本切片（下次调用前有效）, error 底层流读取错误
+// 返回: []byte 复用缓冲中的解码文本切片（下次调用前有效）, error 底层流读取或超限错误
 func (s *xmlStreamScanner) readElementBytes() ([]byte, error) {
 	if s.kind != xmlStart {
 		return nil, s.readErr
 	}
+	limit := s.elemTextLimit()
 	dst := s.textScratch[:0]
 	depth := 1
 	for depth > 0 && s.next() {
@@ -1128,24 +1470,47 @@ func (s *xmlStreamScanner) readElementBytes() ([]byte, error) {
 				continue
 			}
 			if s.inCDATA || bytes.IndexByte(s.text, '&') < 0 {
+				if len(dst) > limit-len(s.text) {
+					if s.readErr == nil {
+						s.readErr = errXMLStreamElemTooLarge
+					}
+					s.eof = true
+					s.textScratch = nil
+					return nil, s.readErr
+				}
 				dst = append(dst, s.text...)
 			} else {
-				dst = append(dst, decodeXMLText(s.text)...)
+				dec := decodeXMLText(s.text)
+				if len(dst) > limit-len(dec) {
+					if s.readErr == nil {
+						s.readErr = errXMLStreamElemTooLarge
+					}
+					s.eof = true
+					s.textScratch = nil
+					return nil, s.readErr
+				}
+				dst = append(dst, dec...)
 			}
 		}
+	}
+	if errors.Is(s.readErr, errXMLStreamElemTooLarge) || errors.Is(s.readErr, errXMLStreamTokenTooLarge) {
+		s.textScratch = nil
+		return nil, s.readErr
 	}
 	s.textScratch = dst
 	return dst, s.readErr
 }
 
 // readElementText 流式读取当前已进入开始标签内的全部合并解码文本并消耗至对应结束标签
-// 返回: string 合并解码后的文本内容, error 底层流读取错误
+// 返回: string 合并解码后的文本内容, error 底层流读取或超限错误
 func (s *xmlStreamScanner) readElementText() (string, error) {
 	if s.kind != xmlStart {
 		return "", s.readErr
 	}
+	limit := s.elemTextLimit()
 	var first string
 	hasFirst := false
+	totalLen := 0
 	var sb strings.Builder
 	depth := 1
 	for depth > 0 && s.next() {
@@ -1159,6 +1524,14 @@ func (s *xmlStreamScanner) readElementText() (string, error) {
 			if chunk == "" {
 				continue
 			}
+			if totalLen > limit-len(chunk) {
+				if s.readErr == nil {
+					s.readErr = errXMLStreamElemTooLarge
+				}
+				s.eof = true
+				return "", s.readErr
+			}
+			totalLen += len(chunk)
 			if !hasFirst {
 				first = chunk
 				hasFirst = true
@@ -1170,6 +1543,9 @@ func (s *xmlStreamScanner) readElementText() (string, error) {
 			}
 		}
 	}
+	if errors.Is(s.readErr, errXMLStreamElemTooLarge) || errors.Is(s.readErr, errXMLStreamTokenTooLarge) {
+		return "", s.readErr
+	}
 	if sb.Len() > 0 {
 		return sb.String(), s.readErr
 	}
@@ -1177,9 +1553,17 @@ func (s *xmlStreamScanner) readElementText() (string, error) {
 }
 
 // captureElementXML 捕获当前开始或自闭合标签对应的完整原始XML字节片段并消耗至该元素结束
-// 返回: []byte 完整元素原始XML字节切片, error 底层流读取错误
+// 返回: []byte 完整元素原始XML字节切片, error 底层流读取或超限错误
 func (s *xmlStreamScanner) captureElementXML() ([]byte, error) {
 	if s.kind != xmlStart && s.kind != xmlSelfClose {
+		return nil, s.readErr
+	}
+	limit := s.captureLimit()
+	if s.pos-s.tokStart > limit {
+		if s.readErr == nil {
+			s.readErr = errXMLStreamElemTooLarge
+		}
+		s.eof = true
 		return nil, s.readErr
 	}
 	if s.kind == xmlSelfClose {
@@ -1191,6 +1575,19 @@ func (s *xmlStreamScanner) captureElementXML() ([]byte, error) {
 	s.capPos = s.pos
 	depth := 1
 	for depth > 0 && s.next() {
+		pending := s.pos - s.capPos
+		if pending < 0 {
+			pending = 0
+		}
+		if s.capture == nil || out.Len() > limit-pending {
+			if s.readErr == nil {
+				s.readErr = errXMLStreamElemTooLarge
+			}
+			s.eof = true
+			s.capture = nil
+			s.capPos = 0
+			return nil, s.readErr
+		}
 		switch s.kind {
 		case xmlStart:
 			depth++
@@ -1198,11 +1595,30 @@ func (s *xmlStreamScanner) captureElementXML() ([]byte, error) {
 			depth--
 		}
 	}
+	if s.capture == nil {
+		if s.readErr == nil {
+			s.readErr = errXMLStreamElemTooLarge
+		}
+		return nil, s.readErr
+	}
 	if s.pos > s.capPos {
+		tailLen := s.pos - s.capPos
+		if out.Len() > limit-tailLen {
+			if s.readErr == nil {
+				s.readErr = errXMLStreamElemTooLarge
+			}
+			s.eof = true
+			s.capture = nil
+			s.capPos = 0
+			return nil, s.readErr
+		}
 		out.Write(s.buf[s.capPos:s.pos])
 	}
 	s.capture = nil
 	s.capPos = 0
+	if errors.Is(s.readErr, errXMLStreamElemTooLarge) || errors.Is(s.readErr, errXMLStreamTokenTooLarge) {
+		return nil, s.readErr
+	}
 	return out.Bytes(), s.readErr
 }
 
@@ -1215,28 +1631,209 @@ func (w *opcStreamWriter) setCompressionLevel(level int) {
 	w.compressionLevel = level
 }
 
+// setOverride 按归一化部件路径以O(1)索引更新或追加Override内容类型注册并防止重复条目
+// 入参: name 规范化部件路径, contentType 部件MIME内容类型
+func (w *opcStreamWriter) setOverride(name, contentType string) {
+	if w == nil || name == "" {
+		return
+	}
+	if w.overrideIdx == nil {
+		w.overrideIdx = make(map[string]int)
+	}
+	key := strings.ToLower(name)
+	if idx, ok := w.overrideIdx[key]; ok {
+		if contentType == "" {
+			last := len(w.overrides) - 1
+			if idx != last {
+				moved := w.overrides[last]
+				w.overrides[idx] = moved
+				w.overrideIdx[strings.ToLower(moved.name)] = idx
+			}
+			w.overrides = w.overrides[:last]
+			delete(w.overrideIdx, key)
+		} else {
+			w.overrides[idx].name = name
+			w.overrides[idx].contentType = contentType
+		}
+		return
+	}
+	if contentType != "" {
+		w.overrideIdx[key] = len(w.overrides)
+		w.overrides = append(w.overrides, opcStreamOverride{name: name, contentType: contentType})
+	}
+}
+
+// rebuildRootRelIdx 重建根级关系的O(1)关系ID索引表
+func (w *opcStreamWriter) rebuildRootRelIdx() {
+	if w.rootRelIdx == nil {
+		w.rootRelIdx = make(map[string]int, len(w.rootRels))
+	} else {
+		clear(w.rootRelIdx)
+	}
+	for i, r := range w.rootRels {
+		w.rootRelIdx[r.ID] = i
+	}
+}
+
+// rebuildPartRelIdx 重建指定源部件局部关系的O(1)关系ID索引表
+// 入参: part 规范化源部件路径
+func (w *opcStreamWriter) rebuildPartRelIdx(part string) {
+	if w.partRelIdx == nil {
+		w.partRelIdx = make(map[string]map[string]int)
+	}
+	if w.partRelCanon == nil {
+		w.partRelCanon = make(map[string]string)
+	}
+	rels := w.partRels[part]
+	if len(rels) == 0 {
+		delete(w.partRelIdx, part)
+		delete(w.partRelCanon, strings.ToLower(part))
+		return
+	}
+	idxMap := w.partRelIdx[part]
+	if idxMap == nil {
+		idxMap = make(map[string]int, len(rels))
+		w.partRelIdx[part] = idxMap
+	} else {
+		clear(idxMap)
+	}
+	for i, r := range rels {
+		idxMap[r.ID] = i
+	}
+	w.partRelCanon[strings.ToLower(part)] = part
+}
+
+// nextRootRelID 以摊还O(1)复杂度分配首个未占用的包级关系ID
+// 返回: string 新分配的唯一关系ID
+func (w *opcStreamWriter) nextRootRelID() string {
+	if len(w.rootRelIdx) != len(w.rootRels) {
+		w.rebuildRootRelIdx()
+	}
+	for {
+		w.rootNextRelSeq++
+		id := "rId" + strconv.Itoa(w.rootNextRelSeq)
+		if _, exists := w.rootRelIdx[id]; !exists {
+			return id
+		}
+	}
+}
+
+// nextPartRelID 以摊还O(1)复杂度为指定源部件分配首个未占用的局部关系ID
+// 入参: part 规范化源部件路径
+// 返回: string 新分配的唯一关系ID
+func (w *opcStreamWriter) nextPartRelID(part string) string {
+	idxMap := w.partRelIdx[part]
+	if len(idxMap) != len(w.partRels[part]) {
+		w.rebuildPartRelIdx(part)
+		idxMap = w.partRelIdx[part]
+	}
+	if w.partNextRelSeq == nil {
+		w.partNextRelSeq = make(map[string]int)
+	}
+	seq := w.partNextRelSeq[part]
+	for {
+		seq++
+		id := "rId" + strconv.Itoa(seq)
+		if _, exists := idxMap[id]; !exists {
+			w.partNextRelSeq[part] = seq
+			return id
+		}
+	}
+}
+
+// resolveRelSourceKey 将流式写出器关系源部件路径按大小写无关规则以O(1)索引归并至规范部件名
+// 入参: part 源部件路径
+// 返回: string 规范化源部件路径（空串表示包级根关系）
+func (w *opcStreamWriter) resolveRelSourceKey(part string) string {
+	cleaned := cleanOPCPartPath(part)
+	if cleaned == "" {
+		return ""
+	}
+	norm := strings.ToLower(cleaned)
+	if w.partRelCanon == nil {
+		w.partRelCanon = make(map[string]string)
+	}
+	if canon, ok := w.partNames[norm]; ok {
+		if oldKey, exists := w.partRelCanon[norm]; exists && oldKey != canon {
+			if oldRels := w.partRels[oldKey]; len(oldRels) > 0 {
+				dst := w.partRels[canon]
+				for _, r := range oldRels {
+					dst = upsertOPCRel(dst, r)
+				}
+				w.partRels[canon] = dst
+				delete(w.partRels, oldKey)
+				delete(w.partRelIdx, oldKey)
+				w.rebuildPartRelIdx(canon)
+			}
+			w.partRelCanon[norm] = canon
+		}
+		return canon
+	}
+	if _, exists := w.partRels[cleaned]; exists {
+		w.partRelCanon[norm] = cleaned
+		return cleaned
+	}
+	if prev, ok := w.partRelCanon[norm]; ok {
+		return prev
+	}
+	return cleaned
+}
+
+// Abort 中止流式OPC写出器并记录关闭粘性错误，防止后续误收尾静默返回nil
+func (w *opcStreamWriter) Abort() {
+	if w == nil {
+		return
+	}
+	w.partGen++
+	if w.stickyErr == nil {
+		w.stickyErr = os.ErrClosed
+	}
+	w.closed = true
+}
+
+// deferPostProcessToSink 判断流式写出器是否应将全部可改写或追加的后处理项唯一交由ooxmlStreamSink后处理阶段执行
+// 返回: bool 是否延迟至sink后处理阶段执行
+func (w *opcStreamWriter) deferPostProcessToSink() bool {
+	return w != nil && w.sink != nil && w.sink.hasPostBuffer() && w.sink.needsPostProcess()
+}
+
 // CreatePart 开启新的流式OPC部件条目并返回受控io.Writer，自动封闭前一个流式部件并记录Override内容类型
 // 入参: partPath OPC部件路径, contentType 部件MIME内容类型
 // 返回: io.Writer 受控部件写入器, error 创建或状态错误
 func (w *opcStreamWriter) CreatePart(partPath, contentType string) (io.Writer, error) {
-	if w == nil || w.closed {
+	if w == nil {
 		return nil, os.ErrClosed
 	}
 	if w.stickyErr != nil {
 		return nil, w.stickyErr
 	}
+	if w.closed {
+		return nil, os.ErrClosed
+	}
+	if isOPCEscapingPath(partPath) {
+		return nil, fmt.Errorf("%w: invalid opc part path %q", ErrInvalidArgument, partPath)
+	}
 	cleaned := cleanOPCPartPath(partPath)
 	if cleaned == "" {
-		return nil, fmt.Errorf("empty opc part path")
+		return nil, fmt.Errorf("%w: empty opc part path", ErrInvalidArgument)
+	}
+	if (w.stripMacros && isOPCMacroPart(cleaned)) || (w.stripPrinterSettings && isOPCPrinterSettingsPart(cleaned)) {
+		return io.Discard, nil
 	}
 	key := strings.ToLower(cleaned)
 	if w.written[key] {
-		return nil, fmt.Errorf("duplicate opc part %q", cleaned)
+		return nil, fmt.Errorf("%w: duplicate opc part %q", ErrInvalidArgument, cleaned)
 	}
 	w.partGen++
 	var ew io.Writer
 	var err error
+	method := zip.Deflate
 	if w.compressionLevel == flate.NoCompression || opcShouldStorePart(cleaned) {
+		method = zip.Store
+	}
+	if w.deterministic {
+		ew, err = w.zw.CreateHeader(&zip.FileHeader{Name: cleaned, Method: method, Modified: w.deterministicModTime})
+	} else if method == zip.Store {
 		ew, err = w.zw.CreateHeader(&zip.FileHeader{Name: cleaned, Method: zip.Store})
 	} else {
 		ew, err = w.zw.Create(cleaned)
@@ -1246,8 +1843,12 @@ func (w *opcStreamWriter) CreatePart(partPath, contentType string) (io.Writer, e
 		return nil, err
 	}
 	w.written[key] = true
+	if w.partNames == nil {
+		w.partNames = make(map[string]string)
+	}
+	w.partNames[key] = cleaned
 	if contentType != "" {
-		w.overrides = append(w.overrides, opcStreamOverride{name: cleaned, contentType: contentType})
+		w.setOverride(cleaned, contentType)
 	}
 	return &opcStreamPartWriter{parent: w, dst: ew, gen: w.partGen}, nil
 }
@@ -1267,15 +1868,36 @@ func (w *opcStreamWriter) AddPart(partPath, contentType string, data []byte) err
 	return err
 }
 
-// CopyZipFile 将源ZIP条目写入流式OPC写出器，满足零解压直通条件时直接调用zip.Writer.Copy原样透传压缩流
+// SetContainerLimits 为流式OPC写出器配置拷贝ZIP条目时生效的解压安全上限
+// 入参: limits 容器安全限额配置
+func (w *opcStreamWriter) SetContainerLimits(limits ContainerLimits) {
+	if w == nil {
+		return
+	}
+	w.hasStreamLimits = true
+	w.maxStreamPartBytes = limits.MaxStreamPartBytes
+	w.maxCopyTotalBytes = limits.MaxTotalBytes
+}
+
+// CopyZipFile 将源ZIP条目写入流式OPC写出器，满足零解压直通条件时直接调用zip.Writer.Copy原样透传压缩流，否则按受限解压流拷贝
 // 入参: zf 源ZIP条目指针, partPath 目标OPC部件路径（为空时自动清洗zf.Name）, contentType 部件MIME内容类型
 // 返回: error 拷贝或写入错误
 func (w *opcStreamWriter) CopyZipFile(zf *zip.File, partPath, contentType string) error {
-	if w == nil || w.closed {
+	return w.copyZipFileBounded(zf, partPath, contentType, nil)
+}
+
+// copyZipFileBounded 携带可选源容器安全限额拷贝源ZIP条目，非重叠Store条目不计入解压放大预算，且不错误继承默认窄内存上限误杀合法大模板
+// 入参: zf 源ZIP条目指针, partPath 目标OPC部件路径, contentType 部件MIME内容类型, srcPkg 可选源OPC容器
+// 返回: error 拷贝、超限或写入错误
+func (w *opcStreamWriter) copyZipFileBounded(zf *zip.File, partPath, contentType string, srcPkg *opcPackage) error {
+	if w == nil {
 		return os.ErrClosed
 	}
 	if w.stickyErr != nil {
 		return w.stickyErr
+	}
+	if w.closed {
+		return os.ErrClosed
 	}
 	if zf == nil {
 		return fmt.Errorf("%w: nil zip file", ErrNilArgument)
@@ -1283,30 +1905,93 @@ func (w *opcStreamWriter) CopyZipFile(zf *zip.File, partPath, contentType string
 	if partPath == "" {
 		partPath = zf.Name
 	}
+	if isOPCEscapingPath(partPath) {
+		return fmt.Errorf("%w: invalid opc part path %q", ErrInvalidArgument, partPath)
+	}
 	cleaned := cleanOPCPartPath(partPath)
 	if cleaned == "" {
-		return fmt.Errorf("empty opc part path")
+		return fmt.Errorf("%w: empty opc part path", ErrInvalidArgument)
+	}
+	if (w.stripMacros && isOPCMacroPart(cleaned)) || (w.stripPrinterSettings && isOPCPrinterSettingsPart(cleaned)) {
+		return nil
 	}
 	key := strings.ToLower(cleaned)
 	if w.written[key] {
-		return fmt.Errorf("duplicate opc part %q", cleaned)
+		return fmt.Errorf("%w: duplicate opc part %q", ErrInvalidArgument, cleaned)
 	}
-	if opcCanCopyZipFile(zf, cleaned, w.compressionLevel) {
+	rawSize := int64(0)
+	if srcPkg != nil {
+		rawSize = srcPkg.rawSize
+	}
+	overlapped := w.overlapDet.record(key, zf, rawSize)
+	if !overlapped && !w.deterministic && opcCanCopyZipFile(zf, cleaned, w.compressionLevel) {
 		w.partGen++
 		if err := w.zw.Copy(zf); err != nil {
 			w.stickyErr = err
 			return err
 		}
 		w.written[key] = true
+		if w.partNames == nil {
+			w.partNames = make(map[string]string)
+		}
+		w.partNames[key] = cleaned
 		if contentType != "" {
-			w.overrides = append(w.overrides, opcStreamOverride{name: cleaned, contentType: contentType})
+			w.setOverride(cleaned, contentType)
 		}
 		return nil
 	}
-	rc, err := zf.Open()
+	rawRC, err := zf.Open()
 	if err != nil {
 		w.stickyErr = err
 		return err
+	}
+	explicitStream := opcMaxStreamPartBytes
+	if w.hasStreamLimits {
+		explicitStream = w.maxStreamPartBytes
+	} else if srcPkg != nil && srcPkg.maxStreamBytes != 0 {
+		explicitStream = srcPkg.maxStreamBytes
+	}
+	partLimit := resolveStreamPartLimit(zf, rawSize, explicitStream)
+	var totalTracker *opcDecompTracker
+	var extraTracker *opcDecompTracker
+	if explicitStream >= 0 && (overlapped || zf.Method != zip.Store) {
+		var totalLimit int64
+		if w.hasStreamLimits {
+			if w.maxCopyTotalBytes > 0 {
+				totalLimit = w.maxCopyTotalBytes
+			} else if w.maxCopyTotalBytes == 0 {
+				totalLimit = resolveStreamCopyTotalLimit(uint64(max(rawSize, int64(0))), rawSize, true, false, explicitStream)
+			}
+		} else if srcPkg != nil && srcPkg.hasExplicitMaxTotal && srcPkg.maxTotalBytes > 0 {
+			totalLimit = srcPkg.maxTotalBytes
+		} else {
+			totalLimit = resolveStreamCopyTotalLimit(uint64(max(rawSize, int64(0))), rawSize, true, false, explicitStream)
+		}
+		if totalLimit > 0 {
+			if w.copyTracker.limit == 0 || totalLimit < w.copyTracker.limit {
+				w.copyTracker.limit = totalLimit
+			}
+			if w.copyTracker.errPrefix == "" {
+				w.copyTracker.errPrefix = "opc stream copy decompressed size"
+			}
+			totalTracker = &w.copyTracker
+		}
+		if overlapped {
+			ovLimit := resolveOverlapLimit(rawSize, totalLimit, explicitStream)
+			if ovLimit > 0 {
+				if w.overlapTracker.limit == 0 || ovLimit < w.overlapTracker.limit {
+					w.overlapTracker.limit = ovLimit
+				}
+				if w.overlapTracker.errPrefix == "" {
+					w.overlapTracker.errPrefix = "opc overlapping zip entries decompressed size"
+				}
+				extraTracker = &w.overlapTracker
+			}
+		}
+	}
+	rc := rawRC
+	if partLimit > 0 || totalTracker != nil || extraTracker != nil {
+		rc = newOPCLimitedReadCloser(rawRC, key, partLimit, totalTracker, extraTracker)
 	}
 	pw, err := w.CreatePart(cleaned, contentType)
 	if err != nil {
@@ -1329,7 +2014,7 @@ func (w *opcStreamWriter) CopyZipFile(zf *zip.File, partPath, contentType string
 	return nil
 }
 
-// CopyPreservedParts 从源OPC容器增量零解压透传全部未受管部件、默认内容类型与关系并自动清除数字签名
+// CopyPreservedParts 从源OPC容器增量零解压透传全部未受管部件、默认内容类型与关系并自动清除数字签名与被剥离的宏部件
 // 入参: srcPkg 源OPC容器, managedParts 已受管部件路径集合, managedRootRelTypes 已受管根级关系类型集合
 // 返回: error 透传或读取关系错误
 func (w *opcStreamWriter) CopyPreservedParts(srcPkg *opcPackage, managedParts map[string]bool, managedRootRelTypes map[string]bool) error {
@@ -1340,6 +2025,15 @@ func (w *opcStreamWriter) CopyPreservedParts(srcPkg *opcPackage, managedParts ma
 		return nil
 	}
 	for ext, ct := range srcPkg.defaultContentTypes() {
+		if isOPCSignatureContentType(ct) {
+			continue
+		}
+		if w.stripMacros && isOPCMacroContentType(ct) {
+			continue
+		}
+		if w.stripPrinterSettings && isOPCPrinterSettingsContentType(ct) {
+			continue
+		}
 		if _, exists := w.defaults[ext]; !exists && ext != "" && ct != "" {
 			w.defaults[ext] = ct
 		}
@@ -1352,12 +2046,70 @@ func (w *opcStreamWriter) CopyPreservedParts(srcPkg *opcPackage, managedParts ma
 			}
 		}
 	}
+	customNorm := normalizeOPCPartName(opcCustomPropsPath(srcPkg))
+	coreNorm := normalizeOPCPartName(opcCorePropsPath(srcPkg))
+	appNorm := normalizeOPCPartName(opcAppPropsPath(srcPkg))
+	mainNorm := normalizeOPCPartName(srcPkg.mainPartPath())
+	macroRelTargets := make(map[string]bool)
+	printerRelTargets := make(map[string]bool)
+	if w.stripMacros || w.stripPrinterSettings {
+		collectRelTargets := func(srcPart string, rels []opcRel) {
+			for _, r := range rels {
+				if strings.EqualFold(r.TargetMode, "External") {
+					continue
+				}
+				tgt := resolveOPCRelTargetPath(srcPart, r.Target)
+				if tgt == "" || tgt == mainNorm {
+					continue
+				}
+				if w.stripMacros && isOPCMacroRel(nil, srcPart, r) {
+					macroRelTargets[tgt] = true
+				}
+				if w.stripPrinterSettings && isOPCPrinterSettingsRel(nil, srcPart, r) {
+					printerRelTargets[tgt] = true
+				}
+			}
+		}
+		if rr, rerr := srcPkg.partRelsList(""); rerr == nil {
+			collectRelTargets("", rr)
+		}
+		for _, part := range srcPkg.listParts() {
+			pNorm := normalizeOPCPartName(part)
+			if pNorm == "" || pNorm == "[content_types].xml" || strings.HasSuffix(pNorm, ".rels") {
+				continue
+			}
+			if pr, rerr := srcPkg.partRelsList(part); rerr == nil && len(pr) > 0 {
+				collectRelTargets(part, pr)
+			}
+		}
+	}
+	clearAllProps := w.hasProps && w.props.isZero()
 	for _, part := range srcPkg.listParts() {
 		norm := normalizeOPCPartName(part)
 		if norm == "" || norm == "[content_types].xml" || strings.HasSuffix(norm, ".rels") || isOPCSignaturePart(norm) {
 			continue
 		}
+		overrideCT := srcPkg.partOverrideContentType(part)
+		if w.stripMacros && (isOPCMacroPart(norm) || macroRelTargets[norm] || (norm != mainNorm && overrideCT != "" && isOPCMacroContentType(overrideCT))) {
+			continue
+		}
+		if w.stripPrinterSettings && (isOPCPrinterSettingsPart(norm) || printerRelTargets[norm] || (norm != mainNorm && overrideCT != "" && isOPCPrinterSettingsContentType(overrideCT))) {
+			continue
+		}
 		if managedNorm[norm] || w.written[norm] {
+			continue
+		}
+		if clearAllProps && (norm == "docprops/core.xml" || norm == "docprops/app.xml" || norm == "docprops/custom.xml" || (coreNorm != "" && norm == coreNorm) || (appNorm != "" && norm == appNorm) || (customNorm != "" && norm == customNorm)) {
+			continue
+		}
+		if w.hasProps && (norm == "docprops/custom.xml" || (customNorm != "" && norm == customNorm)) {
+			raw, rerr := srcPkg.readPart(part)
+			if rerr != nil && !errors.Is(rerr, ErrPartNotFound) {
+				return rerr
+			}
+			if rerr == nil && len(raw) > 0 {
+				w.props.Custom = mergeCustomPropsWithLabels(parseCustomPropsXML(raw), true, w.props.Custom, nil)
+			}
 			continue
 		}
 		ct := srcPkg.partOverrideContentType(part)
@@ -1367,8 +2119,11 @@ func (w *opcStreamWriter) CopyPreservedParts(srcPkg *opcPackage, managedParts ma
 				ct = srcPkg.contentType(part)
 			}
 		}
+		if (w.stripMacros && isOPCMacroContentType(ct)) || (w.stripPrinterSettings && isOPCPrinterSettingsContentType(ct)) {
+			ct = "application/octet-stream"
+		}
 		if zf, ok := srcPkg.files[norm]; ok && zf != nil {
-			if err := w.CopyZipFile(zf, part, ct); err != nil {
+			if err := w.copyZipFileBounded(zf, part, ct, srcPkg); err != nil {
 				return err
 			}
 		} else {
@@ -1387,14 +2142,14 @@ func (w *opcStreamWriter) CopyPreservedParts(srcPkg *opcPackage, managedParts ma
 	return w.mergePreservedPartRels(srcPkg, "", managedRootRelTypes)
 }
 
-// mergePreservedPartRels 将源OPC容器中指定部件原有关系（过滤指定类型与数字签名并去重）合并至流式写出器
+// mergePreservedPartRels 将源OPC容器中指定部件原有关系（过滤指定类型、数字签名与被剥离的VBA宏关系并去重）合并至流式写出器
 // 入参: srcPkg 源OPC容器, partName 源部件路径，空串表示根级关系, skipRelTypes 需过滤的关系类型集合
 // 返回: error 读取源关系错误
 func (w *opcStreamWriter) mergePreservedPartRels(srcPkg *opcPackage, partName string, skipRelTypes map[string]bool) error {
 	if srcPkg == nil {
 		return nil
 	}
-	cleaned := cleanOPCPartPath(partName)
+	cleaned := w.resolveRelSourceKey(partName)
 	srcRels, err := srcPkg.partRelsList(cleaned)
 	if err != nil || len(srcRels) == 0 {
 		return err
@@ -1426,6 +2181,18 @@ func (w *opcStreamWriter) mergePreservedPartRels(srcPkg *opcPackage, partName st
 		if isOPCSignatureRel(srcPkg, cleaned, r) {
 			continue
 		}
+		if w.stripMacros && isOPCMacroRel(srcPkg, cleaned, r) {
+			continue
+		}
+		if w.stripPrinterSettings && isOPCPrinterSettingsRel(srcPkg, cleaned, r) {
+			continue
+		}
+		if w.stripExternalLinks && isOPCExternalLinkRel(r) {
+			continue
+		}
+		if cleaned == "" && w.hasProps && w.props.isZero() && (matchRelType(r.Type, relTypeExtProps) || matchRelType(r.Type, relTypeCustomProps)) {
+			continue
+		}
 		if opcRelMatchesSet(r.Type, skipRelTypes) {
 			continue
 		}
@@ -1449,8 +2216,10 @@ func (w *opcStreamWriter) mergePreservedPartRels(srcPkg *opcPackage, partName st
 	}
 	if cleaned == "" {
 		w.rootRels = dst
+		w.rebuildRootRelIdx()
 	} else {
 		w.partRels[cleaned] = dst
+		w.rebuildPartRelIdx(cleaned)
 	}
 	return nil
 }
@@ -1467,50 +2236,73 @@ func (w *opcStreamWriter) SetDefaultContentType(ext, ct string) {
 	}
 }
 
-// AddRootRel 追加根级OPC包关系条目并自动去重
+// AddRootRel 以O(1)索引追加根级OPC包关系条目并自动去重与补全合法非空ID
 // 入参: id 关系ID, relType 关系类型URI, target 目标路径
 func (w *opcStreamWriter) AddRootRel(id, relType, target string) {
 	if w == nil {
 		return
 	}
-	rel := opcRel{ID: id, Type: relType, Target: target}
-	for i := range w.rootRels {
-		if w.rootRels[i] == rel {
-			return
-		}
-		if id != "" && w.rootRels[i].ID == id {
-			w.rootRels[i] = rel
-			return
-		}
+	if len(w.rootRelIdx) != len(w.rootRels) {
+		w.rebuildRootRelIdx()
 	}
+	id = strings.TrimSpace(id)
+	if id == "" || !isValidXMLNCName(id) {
+		id = w.nextRootRelID()
+	}
+	rel := opcRel{ID: id, Type: relType, Target: target}
+	if idx, ok := w.rootRelIdx[id]; ok {
+		w.rootRels[idx] = rel
+		return
+	}
+	w.rootRelIdx[id] = len(w.rootRels)
 	w.rootRels = append(w.rootRels, rel)
 }
 
-// AddPartRel 追加指定部件的局部OPC关系条目（支持可选TargetMode并自动去重）
+// AddPartRel 以O(1)索引追加指定部件的局部OPC关系条目（支持可选TargetMode、自动去重与补全合法非空ID）
 // 入参: part 源部件路径, id 关系ID, relType 关系类型URI, target 目标路径或外部链接, targetMode 目标模式
 func (w *opcStreamWriter) AddPartRel(part, id, relType, target, targetMode string) {
 	if w == nil {
 		return
 	}
-	cleaned := cleanOPCPartPath(part)
+	cleaned := w.resolveRelSourceKey(part)
+	if cleaned == "" {
+		w.AddRootRel(id, relType, target)
+		return
+	}
+	if w.partRelIdx == nil {
+		w.partRelIdx = make(map[string]map[string]int)
+	}
+	if w.partRelCanon == nil {
+		w.partRelCanon = make(map[string]string)
+	}
+	existing := w.partRels[cleaned]
+	idxMap := w.partRelIdx[cleaned]
+	if len(idxMap) != len(existing) {
+		w.rebuildPartRelIdx(cleaned)
+		idxMap = w.partRelIdx[cleaned]
+	}
+	if idxMap == nil {
+		idxMap = make(map[string]int)
+		w.partRelIdx[cleaned] = idxMap
+	}
+	id = strings.TrimSpace(id)
+	if id == "" || !isValidXMLNCName(id) {
+		id = w.nextPartRelID(cleaned)
+	}
 	rel := opcRel{
 		ID:         id,
 		Type:       relType,
 		Target:     target,
 		TargetMode: targetMode,
 	}
-	existing := w.partRels[cleaned]
-	for i := range existing {
-		if existing[i] == rel {
-			return
-		}
-		if id != "" && existing[i].ID == id {
-			existing[i] = rel
-			w.partRels[cleaned] = existing
-			return
-		}
+	if idx, ok := idxMap[id]; ok {
+		existing[idx] = rel
+		w.partRels[cleaned] = existing
+		return
 	}
+	idxMap[id] = len(existing)
 	w.partRels[cleaned] = append(existing, rel)
+	w.partRelCanon[strings.ToLower(cleaned)] = cleaned
 }
 
 // SetProperties 设置关闭时自动生成的文档核心与扩展属性元数据
@@ -1523,40 +2315,130 @@ func (w *opcStreamWriter) SetProperties(props DocProperties) {
 	w.hasProps = true
 }
 
-// ApplyExtra 应用通过WriteOption挂载的压缩级别、自定义内容类型、额外部件、自定义XML与自定义关系
+// ApplyExtra 应用通过WriteOption挂载的压缩级别、剥宏、自定义内容类型、自定义XML与自定义关系
+// 当写入目标为启用后处理的ooxmlStreamSink时，仅应用流式压缩与宏过滤参数，其余后处理项唯一交由sink.FinishContext执行
 // 入参: cfg 内部写出配置
 // 返回: error 应用或写入错误
 func (w *opcStreamWriter) ApplyExtra(cfg writeConfig) error {
-	if w == nil || w.closed {
+	if w == nil {
 		return os.ErrClosed
+	}
+	if w.stickyErr != nil {
+		return w.stickyErr
+	}
+	if w.closed {
+		return os.ErrClosed
+	}
+	for _, ep := range cfg.extraParts {
+		if isOPCEscapingPath(ep.Path) {
+			err := fmt.Errorf("%w: invalid extra part path %q", ErrInvalidArgument, ep.Path)
+			w.stickyErr = err
+			return err
+		}
+		cleaned := cleanOPCPartPath(ep.Path)
+		if cleaned == "" {
+			if strings.Trim(strings.TrimSpace(ep.Path), "/\\") != "" {
+				err := fmt.Errorf("%w: invalid extra part path %q", ErrInvalidArgument, ep.Path)
+				w.stickyErr = err
+				return err
+			}
+			continue
+		}
+		norm := strings.ToLower(cleaned)
+		if norm == "[content_types].xml" {
+			err := fmt.Errorf("%w: cannot override [Content_Types].xml via extra part", ErrInvalidArgument)
+			w.stickyErr = err
+			return err
+		}
+		if strings.HasSuffix(norm, ".rels") {
+			if _, isRels := opcSourcePartFromRelsPath(cleaned); !isRels {
+				err := fmt.Errorf("%w: invalid relationships part path %q", ErrInvalidArgument, ep.Path)
+				w.stickyErr = err
+				return err
+			}
+		}
+	}
+	for _, er := range cfg.extraRels {
+		if strings.TrimSpace(er.rel.Type) == "" || strings.TrimSpace(er.rel.Target) == "" {
+			continue
+		}
+		if isOPCEscapingPath(er.sourcePart) || (strings.Trim(strings.TrimSpace(er.sourcePart), "/\\") != "" && cleanOPCPartPath(er.sourcePart) == "") {
+			err := fmt.Errorf("%w: invalid extra relationship source %q", ErrInvalidArgument, er.sourcePart)
+			w.stickyErr = err
+			return err
+		}
+		if !strings.EqualFold(er.rel.TargetMode, "External") && resolveOPCRelTargetPath(er.sourcePart, er.rel.Target) == "" {
+			err := fmt.Errorf("%w: invalid extra relationship target %q", ErrInvalidArgument, er.rel.Target)
+			w.stickyErr = err
+			return err
+		}
 	}
 	if cfg.hasCompressionLevel {
 		w.setCompressionLevel(cfg.compressionLevel)
 	}
-	for _, ct := range cfg.extraContentTypes {
-		w.SetDefaultContentType(ct.ext, ct.contentType)
+	if cfg.deterministic {
+		w.deterministic = true
+		w.deterministicModTime = cfg.effectiveDeterministicModTime()
 	}
-	for _, ep := range cfg.extraParts {
-		cleaned := cleanOPCPartPath(ep.Path)
-		if cleaned == "" || w.written[strings.ToLower(cleaned)] {
+	if w.sink != nil && w.sink.hasPostBuffer() && cfg.needsStreamPostProcess() {
+		w.sink.adoptDeferredPostProcess(cfg)
+	}
+	if w.deferPostProcessToSink() {
+		if cfg.stripMacros {
+			w.stripMacros = true
+		}
+		if cfg.stripPrinterSettings {
+			w.stripPrinterSettings = true
+		}
+		if cfg.stripExternalLinks {
+			w.stripExternalLinks = true
+		}
+		return nil
+	}
+	if cfg.stripMacros {
+		w.stripMacros = true
+	}
+	if cfg.stripPrinterSettings {
+		w.stripPrinterSettings = true
+	}
+	if cfg.stripExternalLinks {
+		w.stripExternalLinks = true
+	}
+	for _, ct := range cfg.extraContentTypes {
+		if w.stripMacros && isOPCMacroContentType(ct.contentType) {
 			continue
 		}
-		if err := w.AddPart(cleaned, ep.ContentType, ep.Data); err != nil {
-			return err
+		if w.stripPrinterSettings && isOPCPrinterSettingsContentType(ct.contentType) {
+			continue
 		}
+		w.SetDefaultContentType(ct.ext, ct.contentType)
 	}
-	for _, er := range cfg.extraRels {
-		rel := opcRel{
-			ID:         er.rel.ID,
-			Type:       er.rel.Type,
-			Target:     er.rel.Target,
-			TargetMode: er.rel.TargetMode,
+	if cfg.hasThumbnail {
+		kept := make([]opcRel, 0, len(w.rootRels))
+		for _, r := range w.rootRels {
+			if matchRelType(r.Type, relTypeThumbnail) {
+				if !strings.EqualFold(r.TargetMode, "External") {
+					if target := cleanOPCPartPath(r.Target); target != "" {
+						w.setOverride(target, "")
+					}
+				}
+				continue
+			}
+			kept = append(kept, r)
 		}
-		if cleanOPCPartPath(er.sourcePart) == "" {
-			w.rootRels = upsertOPCRel(w.rootRels, rel)
-		} else {
-			cleaned := cleanOPCPartPath(er.sourcePart)
-			w.partRels[cleaned] = upsertOPCRel(w.partRels[cleaned], rel)
+		w.rootRels = kept
+		w.rebuildRootRelIdx()
+		for _, cand := range opcThumbnailFallbackPaths() {
+			w.setOverride(cand, "")
+		}
+		if len(cfg.thumbnailData) > 0 {
+			ext, ct := normalizeImageExtAndCT(cfg.thumbnailData, cfg.thumbnailFormat)
+			thumbPath := "docProps/thumbnail." + ext
+			w.SetDefaultContentType(ext, ct)
+			if err := w.AddPart(thumbPath, "", cfg.thumbnailData); err != nil {
+				return err
+			}
+			w.AddRootRel("", relTypeThumbnail, thumbPath)
 		}
 	}
 	if len(cfg.customXMLParts) > 0 {
@@ -1571,38 +2453,179 @@ func (w *opcStreamWriter) ApplyExtra(cfg writeConfig) error {
 			}
 			propsData := cp.PropsXML
 			if len(propsData) == 0 {
-				propsData = buildCustomXMLProps(cp.ItemID, cp.SchemaURIs)
+				propsData = buildCustomXMLPropsWithDeterministic(cp.ItemID, cp.SchemaURIs, cp.Data, w.deterministic)
 			}
 			if err := w.AddPart(propsPath, ctCustomXMLProps, propsData); err != nil {
 				return err
 			}
 			propsRelTarget := opcRelRelativePath(itemPath, propsPath)
-			propsRID := nextAvailableRelID(w.partRels[itemPath])
-			w.AddPartRel(itemPath, propsRID, relTypeCustomXMLProps, propsRelTarget, "")
+			w.AddPartRel(itemPath, "", relTypeCustomXMLProps, propsRelTarget, "")
 			if mainPart != "" {
 				itemRelTarget := opcRelRelativePath(mainPart, itemPath)
-				mainRID := nextAvailableRelID(w.partRels[mainPart])
-				w.AddPartRel(mainPart, mainRID, relTypeCustomXML, itemRelTarget, "")
+				w.AddPartRel(mainPart, "", relTypeCustomXML, itemRelTarget, "")
 			} else {
-				rootRID := nextAvailableRelID(w.rootRels)
-				w.AddRootRel(rootRID, relTypeCustomXML, itemPath)
+				w.AddRootRel("", relTypeCustomXML, itemPath)
 			}
+		}
+	}
+	for _, er := range cfg.extraRels {
+		if strings.TrimSpace(er.rel.Type) == "" || strings.TrimSpace(er.rel.Target) == "" {
+			continue
+		}
+		rel := opcRel{
+			ID:         er.rel.ID,
+			Type:       er.rel.Type,
+			Target:     er.rel.Target,
+			TargetMode: er.rel.TargetMode,
+		}
+		if w.stripMacros && isOPCMacroRel(nil, er.sourcePart, rel) {
+			continue
+		}
+		if w.stripPrinterSettings && isOPCPrinterSettingsRel(nil, er.sourcePart, rel) {
+			continue
+		}
+		if w.stripExternalLinks && isOPCExternalLinkRel(rel) {
+			continue
+		}
+		if cleanOPCPartPath(er.sourcePart) == "" {
+			w.AddRootRel(rel.ID, rel.Type, rel.Target)
+		} else {
+			w.AddPartRel(er.sourcePart, rel.ID, rel.Type, rel.Target, rel.TargetMode)
 		}
 	}
 	return nil
 }
 
-// Close 写出文档属性、关系表与[Content_Types].xml并关闭底层ZIP写出器
-// 返回: error 写出或关闭错误
-func (w *opcStreamWriter) Close() error {
-	if w == nil || w.closed {
+// FinishContext 携带Context过滤宏关系与宏默认类型、写出文档属性/关系表与[Content_Types].xml并关闭底层ZIP写出器
+// 入参: ctx 取消Context
+// 返回: error 写出、关闭或取消错误
+func (w *opcStreamWriter) FinishContext(ctx context.Context) error {
+	if w == nil {
 		return nil
 	}
-	w.partGen++
-	if w.stickyErr != nil {
+	if w.closed {
+		return w.stickyErr
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	fail := func(err error) error {
+		if w.stickyErr == nil {
+			w.stickyErr = err
+		}
 		w.closed = true
 		_ = w.zw.Close()
 		return w.stickyErr
+	}
+	if err := ctx.Err(); err != nil {
+		return fail(err)
+	}
+	w.partGen++
+	if w.stickyErr != nil {
+		return fail(w.stickyErr)
+	}
+	if w.sink != nil && w.sink.aborted {
+		return fail(os.ErrClosed)
+	}
+	if w.stripMacros {
+		w.rootRels = filterMacroOPCRels(w.rootRels, "")
+		for sp, rels := range w.partRels {
+			if isOPCMacroPart(sp) {
+				delete(w.partRels, sp)
+				continue
+			}
+			filtered := filterMacroOPCRels(rels, sp)
+			if len(filtered) == 0 {
+				delete(w.partRels, sp)
+			} else {
+				w.partRels[sp] = filtered
+			}
+		}
+		mainNorm := normalizeOPCPartName(findMainDocumentPartFromRootRels(w.rootRels))
+		ovSet := make(map[string]bool, len(w.overrides))
+		keptOv := w.overrides[:0]
+		clear(w.overrideIdx)
+		for _, ov := range w.overrides {
+			if isOPCMacroPart(ov.name) {
+				continue
+			}
+			ovNorm := normalizeOPCPartName(ov.name)
+			if ovNorm != mainNorm && isOPCMacroContentType(ov.contentType) {
+				ov.contentType = "application/octet-stream"
+			}
+			ovSet[ovNorm] = true
+			if w.overrideIdx != nil {
+				w.overrideIdx[ovNorm] = len(keptOv)
+			}
+			keptOv = append(keptOv, ov)
+		}
+		w.overrides = keptOv
+		opcStripMacroDefaults(w.defaults, func(ext string) bool {
+			for partNorm := range w.written {
+				if partNorm == "[content_types].xml" || strings.HasSuffix(partNorm, ".rels") || ovSet[partNorm] {
+					continue
+				}
+				if strings.TrimPrefix(path.Ext(partNorm), ".") == ext {
+					return true
+				}
+			}
+			return false
+		})
+	}
+	if w.stripPrinterSettings {
+		w.rootRels = filterPrinterSettingsOPCRels(w.rootRels, "")
+		for sp, rels := range w.partRels {
+			if isOPCPrinterSettingsPart(sp) {
+				delete(w.partRels, sp)
+				continue
+			}
+			filtered := filterPrinterSettingsOPCRels(rels, sp)
+			if len(filtered) == 0 {
+				delete(w.partRels, sp)
+			} else {
+				w.partRels[sp] = filtered
+			}
+		}
+		ovSet := make(map[string]bool, len(w.overrides))
+		keptOv := w.overrides[:0]
+		clear(w.overrideIdx)
+		for _, ov := range w.overrides {
+			if isOPCPrinterSettingsPart(ov.name) {
+				continue
+			}
+			ovNorm := normalizeOPCPartName(ov.name)
+			if isOPCPrinterSettingsContentType(ov.contentType) {
+				ov.contentType = "application/octet-stream"
+			}
+			ovSet[ovNorm] = true
+			if w.overrideIdx != nil {
+				w.overrideIdx[ovNorm] = len(keptOv)
+			}
+			keptOv = append(keptOv, ov)
+		}
+		w.overrides = keptOv
+		opcStripPrinterSettingsDefaults(w.defaults, func(ext string) bool {
+			for partNorm := range w.written {
+				if partNorm == "[content_types].xml" || strings.HasSuffix(partNorm, ".rels") || ovSet[partNorm] {
+					continue
+				}
+				if strings.TrimPrefix(path.Ext(partNorm), ".") == ext {
+					return true
+				}
+			}
+			return false
+		})
+	}
+	if w.stripExternalLinks {
+		w.rootRels = filterExternalLinkOPCRels(w.rootRels)
+		for sp, rels := range w.partRels {
+			filtered := filterExternalLinkOPCRels(rels)
+			if len(filtered) == 0 {
+				delete(w.partRels, sp)
+			} else {
+				w.partRels[sp] = filtered
+			}
+		}
 	}
 	if w.hasProps {
 		usedIDs := make(map[string]bool, len(w.rootRels)+3)
@@ -1630,9 +2653,7 @@ func (w *opcStreamWriter) Close() error {
 		}
 		if !w.written["docprops/core.xml"] {
 			if err := w.AddPart("docProps/core.xml", ctCoreProps, buildCorePropsXML(w.props)); err != nil {
-				w.closed = true
-				_ = w.zw.Close()
-				return err
+				return fail(err)
 			}
 			if !hasCoreRel {
 				w.rootRels = append(w.rootRels, opcRel{ID: nextRID(), Type: relTypeCoreProps, Target: "docProps/core.xml"})
@@ -1640,9 +2661,7 @@ func (w *opcStreamWriter) Close() error {
 		}
 		if w.props.hasAppProps() && !w.written["docprops/app.xml"] {
 			if err := w.AddPart("docProps/app.xml", ctExtProps, buildAppPropsXML(w.props)); err != nil {
-				w.closed = true
-				_ = w.zw.Close()
-				return err
+				return fail(err)
 			}
 			if !hasAppRel {
 				w.rootRels = append(w.rootRels, opcRel{ID: nextRID(), Type: relTypeExtProps, Target: "docProps/app.xml"})
@@ -1650,29 +2669,59 @@ func (w *opcStreamWriter) Close() error {
 		}
 		if len(w.props.Custom) > 0 && !w.written["docprops/custom.xml"] {
 			if err := w.AddPart("docProps/custom.xml", ctCustomProps, buildCustomPropsXML(w.props.Custom)); err != nil {
-				w.closed = true
-				_ = w.zw.Close()
-				return err
+				return fail(err)
 			}
 			if !hasCustomRel {
 				w.rootRels = append(w.rootRels, opcRel{ID: nextRID(), Type: relTypeCustomProps, Target: "docProps/custom.xml"})
 			}
 		}
 	}
+	mergedRels := make(map[string][]opcRel, len(w.partRels))
+	relCanonByNorm := make(map[string]string, len(w.partRels))
+	rawRelKeys := make([]string, 0, len(w.partRels))
+	for p := range w.partRels {
+		rawRelKeys = append(rawRelKeys, p)
+	}
+	sort.Strings(rawRelKeys)
+	for _, rp := range rawRelKeys {
+		rels := w.partRels[rp]
+		if len(rels) == 0 {
+			continue
+		}
+		cleaned := cleanOPCPartPath(rp)
+		if cleaned == "" {
+			for _, r := range rels {
+				w.rootRels = upsertOPCRel(w.rootRels, r)
+			}
+			continue
+		}
+		norm := strings.ToLower(cleaned)
+		canon, ok := relCanonByNorm[norm]
+		if !ok {
+			canon = cleaned
+			if pn, exists := w.partNames[norm]; exists {
+				canon = pn
+			}
+			relCanonByNorm[norm] = canon
+		}
+		dst := mergedRels[canon]
+		for _, r := range rels {
+			dst = upsertOPCRel(dst, r)
+		}
+		mergedRels[canon] = dst
+	}
 	if len(w.rootRels) > 0 && !w.written["_rels/.rels"] {
 		if err := w.AddPart("_rels/.rels", "", buildRelsXML(w.rootRels)); err != nil {
-			w.closed = true
-			_ = w.zw.Close()
-			return err
+			return fail(err)
 		}
 	}
-	relParts := make([]string, 0, len(w.partRels))
-	for p := range w.partRels {
+	relParts := make([]string, 0, len(mergedRels))
+	for p := range mergedRels {
 		relParts = append(relParts, p)
 	}
 	sort.Strings(relParts)
 	for _, rp := range relParts {
-		rels := w.partRels[rp]
+		rels := mergedRels[rp]
 		if len(rels) == 0 {
 			continue
 		}
@@ -1681,9 +2730,7 @@ func (w *opcStreamWriter) Close() error {
 			continue
 		}
 		if err := w.AddPart(relsPath, "", buildRelsXML(rels)); err != nil {
-			w.closed = true
-			_ = w.zw.Close()
-			return err
+			return fail(err)
 		}
 	}
 	if !w.written["[content_types].xml"] {
@@ -1702,7 +2749,19 @@ func (w *opcStreamWriter) Close() error {
 			ctBuf = appendXMLEscaped(ctBuf, w.defaults[ext])
 			ctBuf = append(ctBuf, `"/>`...)
 		}
-		for _, ov := range w.overrides {
+		ovList := w.overrides
+		if w.deterministic && len(ovList) > 1 {
+			ovList = append([]opcStreamOverride(nil), w.overrides...)
+			sort.Slice(ovList, func(i, j int) bool {
+				li := strings.ToLower(ovList[i].name)
+				lj := strings.ToLower(ovList[j].name)
+				if li != lj {
+					return li < lj
+				}
+				return ovList[i].name < ovList[j].name
+			})
+		}
+		for _, ov := range ovList {
 			ctBuf = append(ctBuf, `<Override PartName="/`...)
 			ctBuf = appendXMLEscaped(ctBuf, ov.name)
 			ctBuf = append(ctBuf, `" ContentType="`...)
@@ -1711,13 +2770,21 @@ func (w *opcStreamWriter) Close() error {
 		}
 		ctBuf = append(ctBuf, `</Types>`...)
 		if err := w.AddPart("[Content_Types].xml", "", ctBuf); err != nil {
-			w.closed = true
-			_ = w.zw.Close()
-			return err
+			return fail(err)
 		}
 	}
 	w.closed = true
-	return w.zw.Close()
+	if err := w.zw.Close(); err != nil {
+		w.stickyErr = err
+		return err
+	}
+	return nil
+}
+
+// Close 写出文档属性、关系表与[Content_Types].xml并关闭底层ZIP写出器
+// 返回: error 写出或关闭错误
+func (w *opcStreamWriter) Close() error {
+	return w.FinishContext(context.Background())
 }
 
 // Write 将字节写入当前活跃流式OPC部件并在部件已被封闭或关闭时拒绝写入
@@ -1743,25 +2810,193 @@ func (c *streamCountingWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// Write 将OOXML明文流写入目标输出流或加密临时缓存文件
+// Write 向受控内存缓冲写入字节并在超出安全上限时返回ErrLimitExceeded
+// 入参: p 待写入字节切片
+// 返回: int 实际写入字节数, error 内存超限错误
+func (b *limitedMemBuffer) Write(p []byte) (int, error) {
+	if b.limit > 0 && int64(b.buf.Len())+int64(len(p)) > b.limit {
+		label := b.warnLabel
+		if label == "" {
+			label = "in-memory buffer"
+		}
+		return 0, fmt.Errorf("%w: %s exceeds limit %d", ErrLimitExceeded, label, b.limit)
+	}
+	n, err := b.buf.Write(p)
+	if b.nextWarn > 0 && int64(b.buf.Len()) >= b.nextWarn {
+		label := b.warnLabel
+		if label == "" {
+			label = "in-memory buffer"
+		}
+		emitStreamWarning(b.warning, "memorySpillThreshold", fmt.Sprintf("%s reached %d bytes without disk spill", label, b.buf.Len()))
+		b.nextWarn *= 2
+	}
+	return n, err
+}
+
+// hasPostBuffer 判断流式输出目标是否持有或已预约可二次读取的后处理暂存缓冲
+// 返回: bool 是否具备后处理暂存缓冲
+func (s *ooxmlStreamSink) hasPostBuffer() bool {
+	return s != nil && !s.aborted && !s.finished && (s.tmpFile != nil || s.memBuf != nil || s.pendingPostBuf)
+}
+
+// ensurePostBuffer 在流式输出目标首次实际写入暂存数据时按需建盘或降级内存缓冲并按需发出disklessFallback诊断
+func (s *ooxmlStreamSink) ensurePostBuffer() {
+	if s == nil || !s.pendingPostBuf || s.aborted || s.finished {
+		return
+	}
+	s.pendingPostBuf = false
+	if !s.cfg.encrypted && len(s.cfg.signatures) == 0 && !s.needsPostProcess() {
+		s.plainCW = s.outCW
+		return
+	}
+	if s.cfg.disableTempFiles {
+		emitStreamWarning(s.warning, "disklessFallback", "temp files disabled by option, buffering stream output in memory")
+		memBuf := &bytes.Buffer{}
+		s.memBuf = memBuf
+		s.plainCW = &streamCountingWriter{w: memBuf}
+		return
+	}
+	tmpFile, err := createTempFile(s.cfg.tempDir, "ooxgo-enc-*")
+	if err != nil {
+		emitStreamWarning(s.warning, "disklessFallback", fmt.Sprintf("temp file unavailable, falling back to memory buffer: %v", err))
+		memBuf := &bytes.Buffer{}
+		s.memBuf = memBuf
+		s.plainCW = &streamCountingWriter{w: memBuf}
+		return
+	}
+	s.tmpFile = tmpFile
+	s.tmpPath = tmpFile.Name()
+	s.plainCW = &streamCountingWriter{w: tmpFile}
+}
+
+// adoptDeferredPostProcess 在流式输出目标已具备暂存缓冲时同步接收完整后处理配置以防上游部分清空sinkCfg导致漏执行或绕过剥宏
+// 入参: cfg 上游完整写出配置
+func (s *ooxmlStreamSink) adoptDeferredPostProcess(cfg writeConfig) {
+	if s == nil || s.aborted || s.finished || s.inlineExtraApplied || !s.hasPostBuffer() {
+		return
+	}
+	s.cfg.stripMacros = cfg.stripMacros
+	s.cfg.stripPrinterSettings = cfg.stripPrinterSettings
+	s.cfg.stripExternalLinks = cfg.stripExternalLinks
+	s.cfg.documentVariant = cfg.documentVariant
+	s.cfg.vbaProject = cfg.vbaProject
+	s.cfg.hasThumbnail = cfg.hasThumbnail
+	s.cfg.thumbnailData = cfg.thumbnailData
+	s.cfg.thumbnailFormat = cfg.thumbnailFormat
+	s.cfg.sensitivityLabels = cfg.sensitivityLabels
+	s.cfg.strictConformance = cfg.strictConformance
+	s.cfg.deterministic = cfg.deterministic
+	s.cfg.deterministicModTime = cfg.deterministicModTime
+	s.cfg.tempDir = cfg.tempDir
+	s.cfg.disableTempFiles = cfg.disableTempFiles
+	s.cfg.maxMemoryBytes = cfg.maxMemoryBytes
+	s.maxMemBytes = resolveContainerLimit(cfg.maxMemoryBytes, streamMaxMemBytes)
+	s.cfg.extraParts = cfg.extraParts
+	s.cfg.extraRels = cfg.extraRels
+	s.cfg.extraContentTypes = cfg.extraContentTypes
+	s.cfg.customXMLParts = cfg.customXMLParts
+	s.cfg.hasProps = cfg.hasProps
+	s.cfg.props = cfg.props
+	if cfg.hasCompressionLevel {
+		s.cfg.hasCompressionLevel = true
+		s.cfg.compressionLevel = cfg.compressionLevel
+	}
+}
+
+// needsPostProcess 判断流式输出目标在FinishContext阶段是否仍需执行OPCPackage后处理重写
+// 返回: bool 是否仍需后处理重写
+func (s *ooxmlStreamSink) needsPostProcess() bool {
+	if s == nil {
+		return false
+	}
+	if s.inlineExtraApplied {
+		if s.cfg.strictConformance && !s.inlineStrictApplied {
+			return true
+		}
+		if s.cfg.deterministic && !s.inlineDeterministicApplied {
+			return true
+		}
+		return false
+	}
+	return s.cfg.needsStreamPostProcess()
+}
+
+// markInlineExtraAppliedFull 通知流式输出目标内存写包器已完成内联extra、Strict与确定性输出，无签名加密且尚未写入时切回零拷贝直出而不触发建盘与无盘告警
+// 入参: strictDone 内存写包器是否已完成Strict一致性转换, deterministicDone 内存写包器是否已完成确定性输出
+func (s *ooxmlStreamSink) markInlineExtraAppliedFull(strictDone, deterministicDone bool) {
+	if s == nil || s.aborted || s.finished {
+		return
+	}
+	s.inlineExtraApplied = true
+	if strictDone {
+		s.inlineStrictApplied = true
+	}
+	if deterministicDone {
+		s.inlineDeterministicApplied = true
+	}
+	if !s.cfg.encrypted && len(s.cfg.signatures) == 0 && !s.needsPostProcess() {
+		if s.pendingPostBuf {
+			s.pendingPostBuf = false
+			s.plainCW = s.outCW
+			return
+		}
+		if s.plainCW != s.outCW && s.plainCW != nil && s.plainCW.n == 0 {
+			if s.tmpFile != nil {
+				_ = s.tmpFile.Close()
+				s.tmpFile = nil
+			}
+			if s.tmpPath != "" {
+				_ = os.Remove(s.tmpPath)
+				s.tmpPath = ""
+			}
+			if s.memBuf != nil {
+				clear(s.memBuf.Bytes())
+				s.memBuf.Reset()
+				s.memBuf = nil
+			}
+			s.plainCW = s.outCW
+		}
+	}
+}
+
+// Write 将OOXML明文流写入目标输出流或加密临时缓存文件，并在无盘内存缓冲越过上限或告警阈值时执行保护与诊断提示
 // 入参: p 待写入明文字节切片
-// 返回: int 实际写入字节数, error 写入或关闭错误
+// 返回: int 实际写入字节数, error 写入、超限或关闭错误
 func (s *ooxmlStreamSink) Write(p []byte) (int, error) {
-	if s == nil || s.aborted || s.finished || s.plainCW == nil {
+	if s == nil || s.aborted || s.finished {
 		return 0, os.ErrClosed
 	}
-	return s.plainCW.Write(p)
+	if s.pendingPostBuf {
+		s.ensurePostBuffer()
+	}
+	if s.plainCW == nil {
+		return 0, os.ErrClosed
+	}
+	if s.memBuf != nil && s.maxMemBytes > 0 && s.plainCW.n+int64(len(p)) > s.maxMemBytes {
+		err := fmt.Errorf("%w: in-memory stream buffer exceeds limit %d", ErrLimitExceeded, s.maxMemBytes)
+		s.finishErr = err
+		return 0, err
+	}
+	n, err := s.plainCW.Write(p)
+	if s.memBuf != nil && s.nextMemWarn > 0 && s.plainCW.n >= s.nextMemWarn {
+		emitStreamWarning(s.warning, "memorySpillThreshold", fmt.Sprintf("in-memory stream buffer reached %d bytes without disk spill", s.plainCW.n))
+		s.nextMemWarn *= 2
+	}
+	return n, err
 }
 
-// Finish 完成流式输出目标收尾，明文返回已写字节数，加密则执行流式加密写出并清理临时文件或内存缓冲
-// 返回: int64 最终写入目标流的字节总数, error 加密或收尾错误
-func (s *ooxmlStreamSink) Finish() (int64, error) {
-	return s.FinishContext(context.Background())
+// clearSecrets 清零流式输出目标持有的加密明文口令副本
+func (s *ooxmlStreamSink) clearSecrets() {
+	if s == nil {
+		return
+	}
+	clear(s.cfg.encryption.Password)
+	s.cfg.encryption.Password = nil
 }
 
-// FinishContext 携带Context完成流式输出目标收尾，按Office标准顺序执行签名与加密写出并清理临时资源
+// FinishContext 携带Context完成流式输出目标收尾，按Office标准顺序执行剥宏/变体规范化、签名与加密写出并清理临时资源与明文口令
 // 入参: ctx 取消Context
-// 返回: int64 最终写入目标流的字节总数, error 签名、加密、收尾或取消错误
+// 返回: int64 最终写入目标流的字节总数, error 后处理、签名、加密、收尾或取消错误
 func (s *ooxmlStreamSink) FinishContext(ctx context.Context) (int64, error) {
 	if s == nil {
 		return 0, fmt.Errorf("%w: nil stream sink", ErrNilArgument)
@@ -1773,14 +3008,23 @@ func (s *ooxmlStreamSink) FinishContext(ctx context.Context) (int64, error) {
 		return s.outCW.n, s.finishErr
 	}
 	if s.aborted {
+		s.clearSecrets()
 		return 0, os.ErrClosed
 	}
+	defer s.clearSecrets()
 	if err := ctx.Err(); err != nil {
 		s.Abort()
 		return s.outCW.n, err
 	}
 	s.finished = true
-	if !s.cfg.encrypted && len(s.cfg.signatures) == 0 {
+	s.pendingPostBuf = false
+	needsPost := s.needsPostProcess()
+	if !s.cfg.encrypted && len(s.cfg.signatures) == 0 && !needsPost {
+		if s.memBuf != nil {
+			clear(s.memBuf.Bytes())
+			s.memBuf.Reset()
+			s.memBuf = nil
+		}
 		return s.outCW.n, nil
 	}
 	curFile := s.tmpFile
@@ -1806,6 +3050,9 @@ func (s *ooxmlStreamSink) FinishContext(ctx context.Context) (int64, error) {
 			_ = os.Remove(curPath)
 			curPath = ""
 		}
+		if len(curMem) > 0 {
+			clear(curMem)
+		}
 		curMem = nil
 		curSize = 0
 	}
@@ -1813,6 +3060,97 @@ func (s *ooxmlStreamSink) FinishContext(ctx context.Context) (int64, error) {
 	if !hasSrc {
 		s.finishErr = os.ErrClosed
 		return s.outCW.n, s.finishErr
+	}
+	postLimits := ContainerLimits{
+		MaxEntries:         -1,
+		MaxPartBytes:       -1,
+		MaxTotalBytes:      -1,
+		MaxStreamPartBytes: -1,
+		MaxRelsBytes:       -1,
+	}
+	detMod := s.cfg.effectiveDeterministicModTime()
+	if needsPost {
+		var srcRA io.ReaderAt
+		if curFile != nil {
+			srcRA = curFile
+		} else {
+			srcRA = bytes.NewReader(curMem)
+		}
+		editPkg, perr := OpenOPCPackageContext(ctx, srcRA, curSize, WithContainerLimits(postLimits), WithWarning(s.warning))
+		if perr != nil {
+			s.finishErr = perr
+			return s.outCW.n, perr
+		}
+		postCfg := s.cfg
+		postCfg.postProcessOutputOnly = true
+		postCfg.preserveOriginalSet = false
+		postCfg.preserveOriginal = true
+		if perr := editPkg.applyPostProcess(postCfg); perr != nil {
+			_ = editPkg.Close()
+			s.finishErr = perr
+			return s.outCW.n, perr
+		}
+		level := gfxgo.FlateDefaultCompression
+		if s.cfg.hasCompressionLevel {
+			level = s.cfg.compressionLevel
+		}
+		if !s.cfg.encrypted && len(s.cfg.signatures) == 0 {
+			werr := editPkg.writePlainZipWithConfigContext(ctx, s.outCW, level, s.cfg.deterministic, detMod)
+			_ = editPkg.Close()
+			if werr != nil {
+				s.finishErr = werr
+				if ctx.Err() != nil {
+					s.Abort()
+				}
+				return s.outCW.n, werr
+			}
+			return s.outCW.n, nil
+		}
+		var nextFile *os.File
+		var terr error
+		if !s.cfg.disableTempFiles {
+			nextFile, terr = createTempFile(s.cfg.tempDir, "ooxgo-post-*")
+		}
+		if nextFile != nil && terr == nil {
+			nextPath := nextFile.Name()
+			nextCW := &streamCountingWriter{w: nextFile}
+			werr := editPkg.writePlainZipWithConfigContext(ctx, nextCW, level, s.cfg.deterministic, detMod)
+			_ = editPkg.Close()
+			if werr != nil {
+				_ = nextFile.Close()
+				_ = os.Remove(nextPath)
+				s.finishErr = werr
+				if ctx.Err() != nil {
+					s.Abort()
+				}
+				return s.outCW.n, werr
+			}
+			releaseCur()
+			curFile = nextFile
+			curPath = nextPath
+			curSize = nextCW.n
+		} else {
+			if s.cfg.disableTempFiles {
+				emitStreamWarning(s.warning, "disklessFallback", "temp files disabled during post-process, buffering in memory")
+			} else {
+				emitStreamWarning(s.warning, "disklessFallback", fmt.Sprintf("temp file unavailable during post-process, falling back to memory buffer: %v", terr))
+			}
+			nextBuf := limitedMemBuffer{limit: s.maxMemBytes, warning: s.warning, nextWarn: s.nextMemWarn, warnLabel: "in-memory post-process buffer"}
+			werr := editPkg.writePlainZipWithConfigContext(ctx, &nextBuf, level, s.cfg.deterministic, detMod)
+			_ = editPkg.Close()
+			if werr != nil {
+				clear(nextBuf.buf.Bytes())
+				s.finishErr = werr
+				if ctx.Err() != nil {
+					s.Abort()
+				}
+				return s.outCW.n, werr
+			}
+			s.nextMemWarn = nextBuf.nextWarn
+			releaseCur()
+			curMem = nextBuf.buf.Bytes()
+			curSize = int64(len(curMem))
+		}
 	}
 	if len(s.cfg.signatures) > 0 {
 		if err := ctx.Err(); err != nil {
@@ -1827,7 +3165,7 @@ func (s *ooxmlStreamSink) FinishContext(ctx context.Context) (int64, error) {
 			srcRA = bytes.NewReader(curMem)
 		}
 		if !s.cfg.encrypted {
-			if serr := signOPCPackageMulti(ctx, srcRA, curSize, s.outCW, s.cfg.signatures, s.cfg.compressionLevel, s.cfg.hasCompressionLevel); serr != nil {
+			if serr := signOPCPackageMultiWithOptions(ctx, srcRA, curSize, s.outCW, s.cfg.signatures, s.cfg.compressionLevel, s.cfg.hasCompressionLevel, s.cfg.deterministic, detMod, postLimits); serr != nil {
 				s.finishErr = serr
 				if ctx.Err() != nil {
 					s.Abort()
@@ -1836,11 +3174,15 @@ func (s *ooxmlStreamSink) FinishContext(ctx context.Context) (int64, error) {
 			}
 			return s.outCW.n, nil
 		}
-		nextFile, terr := createTempFile("", "ooxgo-sig-*")
-		if terr == nil {
+		var nextFile *os.File
+		var terr error
+		if !s.cfg.disableTempFiles {
+			nextFile, terr = createTempFile(s.cfg.tempDir, "ooxgo-sig-*")
+		}
+		if nextFile != nil && terr == nil {
 			nextPath := nextFile.Name()
 			nextCW := &streamCountingWriter{w: nextFile}
-			if serr := signOPCPackageMulti(ctx, srcRA, curSize, nextCW, s.cfg.signatures, s.cfg.compressionLevel, s.cfg.hasCompressionLevel); serr != nil {
+			if serr := signOPCPackageMultiWithOptions(ctx, srcRA, curSize, nextCW, s.cfg.signatures, s.cfg.compressionLevel, s.cfg.hasCompressionLevel, s.cfg.deterministic, detMod, postLimits); serr != nil {
 				_ = nextFile.Close()
 				_ = os.Remove(nextPath)
 				s.finishErr = serr
@@ -1854,25 +3196,38 @@ func (s *ooxmlStreamSink) FinishContext(ctx context.Context) (int64, error) {
 			curPath = nextPath
 			curSize = nextCW.n
 		} else {
-			var nextBuf bytes.Buffer
-			if serr := signOPCPackageMulti(ctx, srcRA, curSize, &nextBuf, s.cfg.signatures, s.cfg.compressionLevel, s.cfg.hasCompressionLevel); serr != nil {
+			if s.cfg.disableTempFiles {
+				emitStreamWarning(s.warning, "disklessFallback", "temp files disabled during signing, buffering in memory")
+			} else {
+				emitStreamWarning(s.warning, "disklessFallback", fmt.Sprintf("temp file unavailable during signing, falling back to memory buffer: %v", terr))
+			}
+			nextBuf := limitedMemBuffer{limit: s.maxMemBytes, warning: s.warning, nextWarn: s.nextMemWarn, warnLabel: "in-memory signing buffer"}
+			if serr := signOPCPackageMultiWithOptions(ctx, srcRA, curSize, &nextBuf, s.cfg.signatures, s.cfg.compressionLevel, s.cfg.hasCompressionLevel, s.cfg.deterministic, detMod, postLimits); serr != nil {
+				clear(nextBuf.buf.Bytes())
 				s.finishErr = serr
 				if ctx.Err() != nil {
 					s.Abort()
 				}
 				return s.outCW.n, serr
 			}
+			s.nextMemWarn = nextBuf.nextWarn
 			releaseCur()
-			curMem = nextBuf.Bytes()
+			curMem = nextBuf.buf.Bytes()
 			curSize = int64(len(curMem))
 		}
+	}
+	ecfg := cryptoStreamConfig{
+		tempDir:          s.cfg.tempDir,
+		disableTempFiles: s.cfg.disableTempFiles,
+		maxMemBytes:      s.maxMemBytes,
+		warning:          s.warning,
 	}
 	if curFile != nil {
 		if _, serr := curFile.Seek(0, io.SeekStart); serr != nil {
 			s.finishErr = serr
 			return s.outCW.n, serr
 		}
-		if eerr := encryptOOXMLStreamContext(ctx, s.outCW, curFile, curSize, s.cfg.encryption); eerr != nil {
+		if eerr := encryptOOXMLStreamWithConfig(ctx, s.outCW, curFile, curSize, s.cfg.encryption, ecfg); eerr != nil {
 			s.finishErr = eerr
 			if ctx.Err() != nil {
 				s.Abort()
@@ -1881,7 +3236,7 @@ func (s *ooxmlStreamSink) FinishContext(ctx context.Context) (int64, error) {
 		}
 		return s.outCW.n, nil
 	}
-	if eerr := encryptOOXMLStreamContext(ctx, s.outCW, bytes.NewReader(curMem), curSize, s.cfg.encryption); eerr != nil {
+	if eerr := encryptOOXMLStreamWithConfig(ctx, s.outCW, bytes.NewReader(curMem), curSize, s.cfg.encryption, ecfg); eerr != nil {
 		s.finishErr = eerr
 		if ctx.Err() != nil {
 			s.Abort()
@@ -1891,13 +3246,22 @@ func (s *ooxmlStreamSink) FinishContext(ctx context.Context) (int64, error) {
 	return s.outCW.n, nil
 }
 
-// Abort 中止流式输出目标并幂等清理临时加密文件或内存缓冲，不执行加密且不向目标输出流写入损坏字节
+// Abort 中止流式输出目标并幂等清理临时加密文件、内存缓冲与明文口令副本，不执行加密且不向目标输出流写入损坏字节
 func (s *ooxmlStreamSink) Abort() {
-	if s == nil || s.aborted {
+	if s == nil {
+		return
+	}
+	s.clearSecrets()
+	if s.aborted {
 		return
 	}
 	s.aborted = true
-	s.memBuf = nil
+	s.pendingPostBuf = false
+	if s.memBuf != nil {
+		clear(s.memBuf.Bytes())
+		s.memBuf.Reset()
+		s.memBuf = nil
+	}
 	if s.tmpFile != nil {
 		_ = s.tmpFile.Close()
 		s.tmpFile = nil

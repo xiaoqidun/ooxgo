@@ -627,8 +627,10 @@ func themeDataFromPublic(t *Theme) *themeData {
 	if t == nil {
 		return defaultTheme()
 	}
+	var origTD *themeData
 	var td *themeData
 	if len(t.RawXML) > 0 {
+		origTD = parseTheme(t.RawXML)
 		td = parseTheme(t.RawXML)
 		td.RawXML = bytes.Clone(t.RawXML)
 	} else {
@@ -670,7 +672,9 @@ func themeDataFromPublic(t *Theme) *themeData {
 		td.MinorFont = themeFontCollectionFromSpec(t.Fonts.Minor)
 	}
 	if t.FormatScheme != nil {
-		td.FmtScheme = themeFmtSchemeFromPublic(t.FormatScheme)
+		if len(t.RawXML) == 0 || !themeFormatSchemeEqual(t.FormatScheme, publicThemeFormatSchemeFromInternal(td.FmtScheme, td)) {
+			td.FmtScheme = themeFmtSchemeFromPublicWithThemes(t.FormatScheme, td, origTD)
+		}
 	}
 	if t.ObjectDefaults != nil {
 		td.ObjectDefaults = themeObjectDefaultsFromPublic(t.ObjectDefaults)
@@ -885,6 +889,351 @@ func dmlColorModsFromTheme(mods []ThemeColorTransform) []dmlColorMod {
 	return out
 }
 
+// themeSafeScaledInt64 将有限浮点数按倍率缩放并四舍五入为安全int64，非有限值返回false
+// 入参: v 原始浮点数值, scale 缩放倍率
+// 返回: int64 缩放后的安全整数, bool 是否为有效有限数值
+func themeSafeScaledInt64(v, scale float64) (int64, bool) {
+	if !isFiniteFloat(v) || !isFiniteFloat(scale) {
+		return 0, false
+	}
+	scaled := math.Round(v * scale)
+	if !isFiniteFloat(scaled) {
+		return 0, false
+	}
+	const maxSafeInt64F = 9223372036854774784.0
+	if scaled >= maxSafeInt64F {
+		return math.MaxInt64, true
+	}
+	if scaled <= -maxSafeInt64F {
+		return math.MinInt64 + 1, true
+	}
+	return int64(scaled), true
+}
+
+// themeHasAlphaTransform 判断公开颜色修饰切片是否已包含显式透明度修饰算子
+// 入参: mods 公开颜色修饰切片
+// 返回: bool 是否已包含alpha/alphaMod/alphaOff修饰
+func themeHasAlphaTransform(mods []ThemeColorTransform) bool {
+	for _, m := range mods {
+		if m.Name == "alpha" || m.Name == "alphaMod" || m.Name == "alphaOff" {
+			return true
+		}
+	}
+	return false
+}
+
+// dmlHasAlphaMod 判断内部DrawingML颜色修饰切片是否已包含显式透明度修饰算子
+// 入参: mods 内部颜色修饰切片
+// 返回: bool 是否已包含alpha类修饰
+func dmlHasAlphaMod(mods []dmlColorMod) bool {
+	for _, m := range mods {
+		if m.Kind == dmlModAlpha || m.Kind == dmlModAlphaMod || m.Kind == dmlModAlphaOff {
+			return true
+		}
+	}
+	return false
+}
+
+// themeColorPtrEqual 比较两个可选gfxgo.Color指针是否值等价
+// 入参: a 首个颜色指针, b 第二个颜色指针
+// 返回: bool 两者是否等价
+func themeColorPtrEqual(a, b *gfxgo.Color) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+// themeBoolPtrEqual 比较两个可选布尔指针是否值等价
+// 入参: a 首个布尔指针, b 第二个布尔指针
+// 返回: bool 两者是否等价
+func themeBoolPtrEqual(a, b *bool) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+// themeColorTransformsEqual 比较两个公开颜色修饰链切片是否等价
+// 入参: a 首个颜色修饰切片, b 第二个颜色修饰切片
+// 返回: bool 两者是否等价
+func themeColorTransformsEqual(a, b []ThemeColorTransform) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// themeFillStyleEqual 比较两个公开ThemeFillStyle的结构化字段是否等价（忽略RawXML本身与schemeClr派生预览色）
+// 入参: a 首个主题填充样式, b 第二个主题填充样式
+// 返回: bool 两者结构化配置是否等价
+func themeFillStyleEqual(a, b ThemeFillStyle) bool {
+	if a.Kind != b.Kind || a.SchemeColor != b.SchemeColor || a.BgSchemeColor != b.BgSchemeColor || a.GradAngle != b.GradAngle || a.PathType != b.PathType || a.Pattern != b.Pattern {
+		return false
+	}
+	if !themeBoolPtrEqual(a.GradScaled, b.GradScaled) || !themeBoolPtrEqual(a.RotWithShape, b.RotWithShape) {
+		return false
+	}
+	if !themeColorTransformsEqual(a.ColorTransforms, b.ColorTransforms) || !themeColorTransformsEqual(a.BgColorTransforms, b.BgColorTransforms) {
+		return false
+	}
+	if a.SchemeColor == "" && !themeColorPtrEqual(a.Color, b.Color) {
+		return false
+	}
+	if a.BgSchemeColor == "" && !themeColorPtrEqual(a.BgColor, b.BgColor) {
+		return false
+	}
+	if len(a.GradStops) != len(b.GradStops) {
+		return false
+	}
+	for i := range a.GradStops {
+		sa, sb := a.GradStops[i], b.GradStops[i]
+		if sa.Pos != sb.Pos || sa.SchemeColor != sb.SchemeColor || !themeColorTransformsEqual(sa.ColorTransforms, sb.ColorTransforms) {
+			return false
+		}
+		if sa.SchemeColor == "" && (sa.HasColor != sb.HasColor || sa.Color != sb.Color) {
+			return false
+		}
+	}
+	return true
+}
+
+// themeLineStyleEqual 比较两个公开ThemeLineStyle的结构化字段是否等价
+// 入参: a 首个主题线条样式, b 第二个主题线条样式
+// 返回: bool 两者结构化配置是否等价
+func themeLineStyleEqual(a, b ThemeLineStyle) bool {
+	if a.Width != b.Width || a.NoFill != b.NoFill || a.Cap != b.Cap || a.Compound != b.Compound || a.Align != b.Align || a.PresetDash != b.PresetDash || a.Join != b.Join || a.MiterLimit != b.MiterLimit {
+		return false
+	}
+	if (a.Fill == nil) != (b.Fill == nil) {
+		return false
+	}
+	if a.Fill != nil && !themeFillStyleEqual(*a.Fill, *b.Fill) {
+		return false
+	}
+	return true
+}
+
+// themeSceneEffectPtrEqual 比较两个可选SceneEffect指针是否值等价
+// 入参: a 首个视觉效果指针, b 第二个视觉效果指针
+// 返回: bool 两者是否等价
+func themeSceneEffectPtrEqual(a, b *SceneEffect) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Blur == b.Blur && a.Dist == b.Dist && a.Dir == b.Dir && a.Radius == b.Radius && a.Color == b.Color && a.ScaleX == b.ScaleX && a.ScaleY == b.ScaleY && a.SkewX == b.SkewX && a.SkewY == b.SkewY && a.Align == b.Align && a.Preset == b.Preset && a.StartAlpha == b.StartAlpha && a.EndAlpha == b.EndAlpha && a.StartPos == b.StartPos && a.EndPos == b.EndPos && a.HasEndPos == b.HasEndPos && a.FadeDir == b.FadeDir && themeBoolPtrEqual(a.RotWithShape, b.RotWithShape) && themeBoolPtrEqual(a.Grow, b.Grow)
+}
+
+// themeSceneEffectsEqual 比较两个可选SceneEffects指针是否值等价
+// 入参: a 首个效果集合指针, b 第二个效果集合指针
+// 返回: bool 两者是否等价
+func themeSceneEffectsEqual(a, b *SceneEffects) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return themeSceneEffectPtrEqual(a.OuterShadow, b.OuterShadow) && themeSceneEffectPtrEqual(a.InnerShadow, b.InnerShadow) && themeSceneEffectPtrEqual(a.Glow, b.Glow) && themeSceneEffectPtrEqual(a.SoftEdge, b.SoftEdge) && themeSceneEffectPtrEqual(a.Reflection, b.Reflection) && themeSceneEffectPtrEqual(a.Blur, b.Blur)
+}
+
+// themeDrawing3DSceneEqual 比较两个可选Drawing3DScene指针是否值等价
+// 入参: a 首个三维场景指针, b 第二个三维场景指针
+// 返回: bool 两者是否等价
+func themeDrawing3DSceneEqual(a, b *Drawing3DScene) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if (a.Backdrop == nil) != (b.Backdrop == nil) {
+		return false
+	}
+	if a.Backdrop != nil && *a.Backdrop != *b.Backdrop {
+		return false
+	}
+	return a.Camera == b.Camera && a.LightRig == b.LightRig && a.LightDir == b.LightDir && a.LightLon == b.LightLon && a.LightLat == b.LightLat && a.LightRev == b.LightRev && a.Lon == b.Lon && a.Lat == b.Lat && a.Rev == b.Rev && a.FOV == b.FOV && a.Zoom == b.Zoom
+}
+
+// themeDrawing3DShapeEqual 比较两个可选Drawing3DShape指针是否值等价
+// 入参: a 首个三维形状指针, b 第二个三维形状指针
+// 返回: bool 两者是否等价
+func themeDrawing3DShapeEqual(a, b *Drawing3DShape) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Z == b.Z && a.Material == b.Material && a.ExtrusionH == b.ExtrusionH && themeColorPtrEqual(a.ExtrusionColor, b.ExtrusionColor) && a.ContourW == b.ContourW && themeColorPtrEqual(a.ContourColor, b.ContourColor) && a.BevelTopPreset == b.BevelTopPreset && a.BevelTopW == b.BevelTopW && a.BevelTopH == b.BevelTopH && a.BevelBottomPreset == b.BevelBottomPreset && a.BevelBottomW == b.BevelBottomW && a.BevelBottomH == b.BevelBottomH
+}
+
+// themeEffectStyleEqual 比较两个公开ThemeEffectStyle的结构化字段是否等价
+// 入参: a 首个效果样式, b 第二个效果样式
+// 返回: bool 两者结构化配置是否等价
+func themeEffectStyleEqual(a, b ThemeEffectStyle) bool {
+	return themeSceneEffectsEqual(a.Effects, b.Effects) && themeDrawing3DSceneEqual(a.Scene3D, b.Scene3D) && themeDrawing3DShapeEqual(a.Shape3D, b.Shape3D)
+}
+
+// themeFormatSchemeEqual 比较两个公开ThemeFormatScheme的全部结构化样式是否等价
+// 入参: a 首个主题格式方案指针, b 第二个主题格式方案指针
+// 返回: bool 两者是否等价
+func themeFormatSchemeEqual(a, b *ThemeFormatScheme) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a.Name != b.Name || len(a.FillStyles) != len(b.FillStyles) || len(a.LineStyles) != len(b.LineStyles) || len(a.EffectStyles) != len(b.EffectStyles) || len(a.BgFillStyles) != len(b.BgFillStyles) {
+		return false
+	}
+	for i := range a.FillStyles {
+		if !themeFillStyleEqual(a.FillStyles[i], b.FillStyles[i]) {
+			return false
+		}
+	}
+	for i := range a.LineStyles {
+		if !themeLineStyleEqual(a.LineStyles[i], b.LineStyles[i]) {
+			return false
+		}
+	}
+	for i := range a.EffectStyles {
+		if !themeEffectStyleEqual(a.EffectStyles[i], b.EffectStyles[i]) {
+			return false
+		}
+	}
+	for i := range a.BgFillStyles {
+		if !themeFillStyleEqual(a.BgFillStyles[i], b.BgFillStyles[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// parseThemeFillStyleRaw 从单个DrawingML填充XML片段扫描内部dmlFill并转公开ThemeFillStyle
+// 入参: raw 原始DrawingML填充XML片段
+// 返回: dmlFill 内部填充样式, ThemeFillStyle 公开填充样式, bool 是否成功扫描
+func parseThemeFillStyleRaw(raw []byte) (dmlFill, ThemeFillStyle, bool) {
+	if len(raw) == 0 {
+		return dmlFill{}, ThemeFillStyle{}, false
+	}
+	sc := newXMLScanner(raw)
+	for sc.next() {
+		if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && isDMLFillTag(sc.local) {
+			f := scanDMLFill(sc)
+			return f, publicThemeFillFromDML(f, raw, nil), true
+		}
+	}
+	return dmlFill{}, ThemeFillStyle{}, false
+}
+
+// parseThemeLineStyleRaw 从单个DrawingML <ln> XML片段扫描内部dmlStroke并转公开ThemeLineStyle
+// 入参: raw 原始DrawingML线条XML片段
+// 返回: dmlStroke 内部描边样式, ThemeLineStyle 公开线条样式, bool 是否成功扫描
+func parseThemeLineStyleRaw(raw []byte) (dmlStroke, ThemeLineStyle, bool) {
+	if len(raw) == 0 {
+		return dmlStroke{}, ThemeLineStyle{}, false
+	}
+	sc := newXMLScanner(raw)
+	for sc.next() {
+		if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("ln") {
+			st := scanDMLStroke(sc)
+			return st, publicThemeLineFromDML(st, raw, nil), true
+		}
+	}
+	return dmlStroke{}, ThemeLineStyle{}, false
+}
+
+// scanThemeEffectStyleEntryRaw 从单个DrawingML <effectStyle> XML片段扫描内部效果样式条目
+// 入参: raw 原始DrawingML效果样式XML片段
+// 返回: themeEffectStyleEntry 内部效果样式条目, bool 是否成功扫描
+func scanThemeEffectStyleEntryRaw(raw []byte) (themeEffectStyleEntry, bool) {
+	if len(raw) == 0 {
+		return themeEffectStyleEntry{}, false
+	}
+	entry := themeEffectStyleEntry{RawXML: bytes.Clone(raw)}
+	sc := newXMLScanner(raw)
+	found := false
+	for sc.next() {
+		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
+			continue
+		}
+		if sc.depth == 1 && sc.isLocal("effectStyle") {
+			found = true
+			continue
+		}
+		if sc.depth != 2 {
+			continue
+		}
+		switch string(sc.local) {
+		case "effectLst", "effectDag":
+			entry.Effects = dmlScanEffects(sc)
+		case "scene3d":
+			entry.Scene3D = scanDMLScene3D(sc)
+		case "sp3d":
+			entry.Shape3D = scanDMLShape3D(sc)
+		}
+	}
+	if !found {
+		return themeEffectStyleEntry{}, false
+	}
+	return entry, true
+}
+
+// publicThemeEffectStyleFromEntry 使用指定主题将内部效果样式条目投影为公开ThemeEffectStyle
+// 入参: entry 内部效果样式条目, td 求值主题数据(可为nil)
+// 返回: ThemeEffectStyle 公开效果样式
+func publicThemeEffectStyleFromEntry(entry themeEffectStyleEntry, td *themeData) ThemeEffectStyle {
+	return ThemeEffectStyle{
+		Effects: dmlEffectsToSceneEffects(entry.Effects, td, nil, nil),
+		Scene3D: dmlScene3DToPublic(entry.Scene3D),
+		Shape3D: dmlShape3DToPublic(entry.Shape3D, td, nil),
+		RawXML:  bytes.Clone(entry.RawXML),
+	}
+}
+
+// matchThemeEffectStyleRaw 在给定候选主题下检测ThemeEffectStyle相对RawXML是否未被修改以保真phClr与schemeClr动态绑定
+// 入参: es 公开效果样式, themes 候选求值主题列表
+// 返回: themeEffectStyleEntry 原始解析条目, bool 是否与RawXML等价未修改
+func matchThemeEffectStyleRaw(es ThemeEffectStyle, themes ...*themeData) (themeEffectStyleEntry, bool) {
+	entry, ok := scanThemeEffectStyleEntryRaw(es.RawXML)
+	if !ok {
+		return themeEffectStyleEntry{}, false
+	}
+	if es.Effects == nil && es.Scene3D == nil && es.Shape3D == nil {
+		return entry, true
+	}
+	cands := make([]*themeData, 0, len(themes)+2)
+	for _, td := range themes {
+		if td != nil {
+			cands = append(cands, td)
+		}
+	}
+	cands = append(cands, builtinDefaultTheme, nil)
+	for _, td := range cands {
+		if themeEffectStyleEqual(es, publicThemeEffectStyleFromEntry(entry, td)) {
+			return entry, true
+		}
+	}
+	return themeEffectStyleEntry{}, false
+}
+
 // appendThemeColorTransformsXML 将公开ThemeColorTransform切片按指定前缀序列化为DrawingML颜色修饰子元素
 // 入参: dst 目标字节缓冲, pfx 命名空间前缀, mods 公开颜色修饰切片
 // 返回: []byte 追加后的字节缓冲
@@ -896,53 +1245,103 @@ func appendThemeColorTransformsXML(dst []byte, pfx string, mods []ThemeColorTran
 			dst = appendThemeTagPrefix(dst, pfx, m.Name)
 			dst = append(dst, `/>`...)
 		case "hue", "hueOff":
+			iv, ok := themeSafeScaledInt64(m.Value, 60000.0)
+			if !ok {
+				continue
+			}
 			dst = append(dst, '<')
 			dst = appendThemeTagPrefix(dst, pfx, m.Name)
 			dst = append(dst, ` val="`...)
-			dst = strconv.AppendInt(dst, int64(math.Round(m.Value*60000.0)), 10)
+			dst = strconv.AppendInt(dst, iv, 10)
 			dst = append(dst, `"/>`...)
 		case "alpha", "alphaMod", "alphaOff", "tint", "shade", "lum", "lumMod", "lumOff", "sat", "satMod", "satOff", "hueMod", "red", "redMod", "redOff", "green", "greenMod", "greenOff", "blue", "blueMod", "blueOff":
+			iv, ok := themeSafeScaledInt64(m.Value, 100000.0)
+			if !ok {
+				continue
+			}
 			dst = append(dst, '<')
 			dst = appendThemeTagPrefix(dst, pfx, m.Name)
 			dst = append(dst, ` val="`...)
-			dst = strconv.AppendInt(dst, int64(math.Round(m.Value*100000.0)), 10)
+			dst = strconv.AppendInt(dst, iv, 10)
 			dst = append(dst, `"/>`...)
 		}
 	}
 	return dst
 }
 
-// rewriteDrawingMLPrefix 将XML片段中硬编码的a:前缀元素标签安全改写为目标命名空间前缀（空串表示默认无前缀）
-// 入参: raw 原始DrawingML XML片段, targetPfx 目标命名空间前缀
+// rewriteDrawingMLPrefix 识别源DrawingML片段真实命名空间前缀(含默认无前缀或任意非a前缀)并安全改写为目标前缀
+// 入参: raw 原始DrawingML XML片段, targetPfx 目标命名空间前缀(空串表示默认无前缀)
 // 返回: []byte 前缀适配后的XML片段
 func rewriteDrawingMLPrefix(raw []byte, targetPfx string) []byte {
-	if len(raw) == 0 || targetPfx == "a" {
+	if len(raw) == 0 {
 		return raw
+	}
+	const dmlNS = "http://schemas.openxmlformats.org/drawingml/2006/main"
+	probe := newXMLScanner(raw)
+	srcPfx := ""
+	hasRoot := false
+	for probe.next() {
+		if probe.kind == xmlStart || probe.kind == xmlSelfClose {
+			srcPfx = string(xmlPrefixBytes(probe.rawName))
+			hasRoot = true
+			break
+		}
+	}
+	if !hasRoot || srcPfx == targetPfx {
+		return raw
+	}
+	xmlnsAttr := "xmlns"
+	if srcPfx != "" {
+		xmlnsAttr = "xmlns:" + srcPfx
 	}
 	sc := newXMLScanner(raw)
 	var out []byte
 	lastPos := 0
+	var activeStack []bool
 	for sc.next() {
-		if sc.kind != xmlStart && sc.kind != xmlSelfClose && sc.kind != xmlEnd {
-			continue
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			curActive := true
+			if len(activeStack) > 0 {
+				curActive = activeStack[len(activeStack)-1]
+			}
+			if nsVal, ok := sc.attrString(xmlnsAttr); ok {
+				curActive = nsVal == dmlNS
+			}
+			if curActive && string(xmlPrefixBytes(sc.rawName)) == srcPfx {
+				nameStart := sc.tagStart + 1
+				nameEnd := nameStart + len(sc.rawName)
+				if nameStart >= lastPos && nameEnd <= len(raw) && bytes.Equal(raw[nameStart:nameEnd], sc.rawName) {
+					if out == nil {
+						out = make([]byte, 0, len(raw)+32)
+					}
+					out = append(out, raw[lastPos:nameStart]...)
+					out = appendThemeTagPrefix(out, targetPfx, string(sc.local))
+					lastPos = nameEnd
+				}
+			}
+			if sc.kind == xmlStart {
+				activeStack = append(activeStack, curActive)
+			}
+		case xmlEnd:
+			curActive := true
+			if len(activeStack) > 0 {
+				curActive = activeStack[len(activeStack)-1]
+				activeStack = activeStack[:len(activeStack)-1]
+			}
+			if curActive && string(xmlPrefixBytes(sc.rawName)) == srcPfx {
+				nameStart := sc.tagStart + 2
+				nameEnd := nameStart + len(sc.rawName)
+				if nameStart >= lastPos && nameEnd <= len(raw) && bytes.Equal(raw[nameStart:nameEnd], sc.rawName) {
+					if out == nil {
+						out = make([]byte, 0, len(raw)+32)
+					}
+					out = append(out, raw[lastPos:nameStart]...)
+					out = appendThemeTagPrefix(out, targetPfx, string(sc.local))
+					lastPos = nameEnd
+				}
+			}
 		}
-		if string(xmlPrefixBytes(sc.rawName)) != "a" {
-			continue
-		}
-		nameStart := sc.tagStart + 1
-		if sc.kind == xmlEnd {
-			nameStart = sc.tagStart + 2
-		}
-		nameEnd := nameStart + len(sc.rawName)
-		if nameStart < lastPos || nameEnd > len(raw) {
-			continue
-		}
-		if out == nil {
-			out = make([]byte, 0, len(raw)+32)
-		}
-		out = append(out, raw[lastPos:nameStart]...)
-		out = appendThemeTagPrefix(out, targetPfx, string(sc.local))
-		lastPos = nameEnd
 	}
 	if out == nil {
 		return raw
@@ -950,7 +1349,7 @@ func rewriteDrawingMLPrefix(raw []byte, targetPfx string) []byte {
 	return append(out, raw[lastPos:]...)
 }
 
-// publicThemeFillFromDML 将内部dmlFill转换为公开ThemeFillStyle结构并完整保留颜色修饰链
+// publicThemeFillFromDML 将内部dmlFill转换为公开ThemeFillStyle结构并避免非schemeClr颜色重复叠加修饰链
 // 入参: f 内部填充样式, raw 可选原始XML片段, td 主题数据
 // 返回: ThemeFillStyle 公开主题填充样式
 func publicThemeFillFromDML(f dmlFill, raw []byte, td *themeData) ThemeFillStyle {
@@ -959,18 +1358,25 @@ func publicThemeFillFromDML(f dmlFill, raw []byte, td *themeData) ThemeFillStyle
 		rw := f.RotWithShape
 		out.RotWithShape = &rw
 	}
+	resolveSpec := func(spec dmlColorSpec) (*gfxgo.Color, string, []ThemeColorTransform) {
+		if spec.Kind == dmlColorScheme {
+			var cp *gfxgo.Color
+			if c, ok := td.resolveColor(spec, nil, nil); ok {
+				cp = cloneColorPtr(&c)
+			}
+			return cp, spec.Scheme, themeColorTransformsFromDML(spec.Mods)
+		}
+		if c, ok := td.resolveColor(spec, nil, nil); ok {
+			return cloneColorPtr(&c), "", nil
+		}
+		return nil, "", nil
+	}
 	switch f.Kind {
 	case dmlFillNone:
 		out.Kind = "none"
 	case dmlFillSolid:
 		out.Kind = "solid"
-		if f.Color.Kind == dmlColorScheme {
-			out.SchemeColor = f.Color.Scheme
-		}
-		out.ColorTransforms = themeColorTransformsFromDML(f.Color.Mods)
-		if c, ok := td.resolveColor(f.Color, nil, nil); ok {
-			out.Color = cloneColorPtr(&c)
-		}
+		out.Color, out.SchemeColor, out.ColorTransforms = resolveSpec(f.Color)
 	case dmlFillLinearGrad, dmlFillPathGrad:
 		out.Kind = "gradient"
 		out.GradAngle = f.GradAngle
@@ -984,15 +1390,14 @@ func publicThemeFillFromDML(f dmlFill, raw []byte, td *themeData) ThemeFillStyle
 		if len(f.GradStops) > 0 {
 			out.GradStops = make([]ThemeGradientStop, len(f.GradStops))
 			for i, gs := range f.GradStops {
+				cp, scheme, mods := resolveSpec(gs.Color)
 				st := ThemeGradientStop{
 					Pos:             gs.Pos,
-					ColorTransforms: themeColorTransformsFromDML(gs.Color.Mods),
+					SchemeColor:     scheme,
+					ColorTransforms: mods,
 				}
-				if gs.Color.Kind == dmlColorScheme {
-					st.SchemeColor = gs.Color.Scheme
-				}
-				if c, ok := td.resolveColor(gs.Color, nil, nil); ok {
-					st.Color = c
+				if cp != nil {
+					st.Color = *cp
 					st.HasColor = true
 				}
 				out.GradStops[i] = st
@@ -1001,20 +1406,8 @@ func publicThemeFillFromDML(f dmlFill, raw []byte, td *themeData) ThemeFillStyle
 	case dmlFillPattern:
 		out.Kind = "pattern"
 		out.Pattern = f.Pattern
-		if f.Color.Kind == dmlColorScheme {
-			out.SchemeColor = f.Color.Scheme
-		}
-		out.ColorTransforms = themeColorTransformsFromDML(f.Color.Mods)
-		if c, ok := td.resolveColor(f.Color, nil, nil); ok {
-			out.Color = cloneColorPtr(&c)
-		}
-		if f.BgColor.Kind == dmlColorScheme {
-			out.BgSchemeColor = f.BgColor.Scheme
-		}
-		out.BgColorTransforms = themeColorTransformsFromDML(f.BgColor.Mods)
-		if c, ok := td.resolveColor(f.BgColor, nil, nil); ok {
-			out.BgColor = cloneColorPtr(&c)
-		}
+		out.Color, out.SchemeColor, out.ColorTransforms = resolveSpec(f.Color)
+		out.BgColor, out.BgSchemeColor, out.BgColorTransforms = resolveSpec(f.BgColor)
 	}
 	return out
 }
@@ -1023,11 +1416,10 @@ func publicThemeFillFromDML(f dmlFill, raw []byte, td *themeData) ThemeFillStyle
 // 入参: f 公开主题填充样式
 // 返回: dmlFill 内部DrawingML填充样式
 func dmlFillFromPublicTheme(f ThemeFillStyle) dmlFill {
-	if len(f.RawXML) > 0 && f.Kind == "" {
-		sc := newXMLScanner(f.RawXML)
-		for sc.next() {
-			if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && isDMLFillTag(sc.local) {
-				return scanDMLFill(sc)
+	if len(f.RawXML) > 0 {
+		if origFill, origPub, ok := parseThemeFillStyleRaw(f.RawXML); ok {
+			if f.Kind == "" || themeFillStyleEqual(f, origPub) {
+				return origFill
 			}
 		}
 	}
@@ -1042,9 +1434,16 @@ func dmlFillFromPublicTheme(f ThemeFillStyle) dmlFill {
 			return dmlColorSpec{Kind: dmlColorScheme, Scheme: scheme, Mods: dMods}
 		}
 		if c != nil {
-			spec := dmlColorSpec{Kind: dmlColorSRGB, RGB: *c, Mods: dMods}
-			if len(spec.Mods) == 0 && c.A > 0 && c.A < 1-1e-4 {
-				spec.Mods = []dmlColorMod{{Kind: dmlModAlpha, Value: float64(c.A)}}
+			a := clamp01(float64(c.A))
+			rgb := gfxgo.Color{
+				R: float32(clamp01(float64(c.R))),
+				G: float32(clamp01(float64(c.G))),
+				B: float32(clamp01(float64(c.B))),
+				A: float32(a),
+			}
+			spec := dmlColorSpec{Kind: dmlColorSRGB, RGB: rgb, Mods: dMods}
+			if a < 1-1e-4 && !dmlHasAlphaMod(spec.Mods) {
+				spec.Mods = append(spec.Mods, dmlColorMod{Kind: dmlModAlpha, Value: a})
 			}
 			return spec
 		}
@@ -1062,7 +1461,7 @@ func dmlFillFromPublicTheme(f ThemeFillStyle) dmlFill {
 			out.PathType = f.PathType
 		} else {
 			out.Kind = dmlFillLinearGrad
-			out.GradAngle = f.GradAngle
+			out.GradAngle = mod360(f.GradAngle)
 			if f.GradScaled != nil {
 				out.HasGradScaled = true
 				out.GradScaled = *f.GradScaled
@@ -1133,11 +1532,10 @@ func publicThemeLineFromDML(st dmlStroke, raw []byte, td *themeData) ThemeLineSt
 // 入参: ls 公开主题线条样式
 // 返回: dmlStroke 内部DrawingML描边样式
 func dmlStrokeFromPublicTheme(ls ThemeLineStyle) dmlStroke {
-	if len(ls.RawXML) > 0 && ls.Width <= 0 && !ls.NoFill && ls.Fill == nil {
-		sc := newXMLScanner(ls.RawXML)
-		for sc.next() {
-			if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("ln") {
-				return scanDMLStroke(sc)
+	if len(ls.RawXML) > 0 {
+		if origLn, origPub, ok := parseThemeLineStyleRaw(ls.RawXML); ok {
+			if (ls.Width <= 0 && !ls.NoFill && ls.Fill == nil) || themeLineStyleEqual(ls, origPub) {
+				return origLn
 			}
 		}
 	}
@@ -1156,12 +1554,16 @@ func dmlStrokeFromPublicTheme(ls ThemeLineStyle) dmlStroke {
 		joinVal = gfxgo.JoinBevel
 	}
 	miter := ls.MiterLimit
-	if miter <= 0 {
+	if !isFiniteFloat(miter) || miter <= 0 {
 		miter = 8.0
+	}
+	w := ls.Width
+	if !isFiniteFloat(w) || w < 0 {
+		w = 0
 	}
 	st := dmlStroke{
 		HasLine:  true,
-		Width:    ls.Width,
+		Width:    w,
 		NoFill:   ls.NoFill,
 		Cap:      capVal,
 		Join:     joinVal,
@@ -1243,10 +1645,10 @@ func publicThemeFormatSchemeFromInternal(fs themeFmtScheme, td *themeData) *Them
 	return out
 }
 
-// themeFmtSchemeFromPublic 将公开*ThemeFormatScheme转换为内部themeFmtScheme结构
-// 入参: fs 公开格式方案指针
+// themeFmtSchemeFromPublicWithThemes 在给定候选主题上下文下将公开*ThemeFormatScheme转换为内部themeFmtScheme结构
+// 入参: fs 公开格式方案指针, themes 用于检测EffectStyle未修改状态的候选主题列表
 // 返回: themeFmtScheme 内部格式方案
-func themeFmtSchemeFromPublic(fs *ThemeFormatScheme) themeFmtScheme {
+func themeFmtSchemeFromPublicWithThemes(fs *ThemeFormatScheme, themes ...*themeData) themeFmtScheme {
 	if fs == nil {
 		return builtinDefaultTheme.FmtScheme
 	}
@@ -1275,31 +1677,22 @@ func themeFmtSchemeFromPublic(fs *ThemeFormatScheme) themeFmtScheme {
 		out.EffectEntries = make([]themeEffectStyleEntry, len(fs.EffectStyles))
 		for i, es := range fs.EffectStyles {
 			entry := themeEffectStyleEntry{RawXML: bytes.Clone(es.RawXML)}
-			if len(es.RawXML) > 0 && es.Effects == nil && es.Scene3D == nil && es.Shape3D == nil {
-				sc := newXMLScanner(es.RawXML)
-				for sc.next() {
-					if sc.kind != xmlStart && sc.kind != xmlSelfClose {
-						continue
-					}
-					switch string(sc.local) {
-					case "effectLst", "effectDag":
-						entry.Effects = dmlScanEffects(sc)
-					case "scene3d":
-						entry.Scene3D = scanDMLScene3D(sc)
-					case "sp3d":
-						entry.Shape3D = scanDMLShape3D(sc)
-					}
+			if len(es.RawXML) > 0 {
+				if origEntry, ok := matchThemeEffectStyleRaw(es, themes...); ok {
+					entry = origEntry
+					out.EffectStyles[i] = entry.Effects
+					out.EffectEntries[i] = entry
+					continue
 				}
-			} else {
-				if es.Effects != nil {
-					entry.Effects = dmlEffectsFromPublic(es.Effects)
-				}
-				if es.Scene3D != nil {
-					entry.Scene3D = dmlScene3DFromPublic(es.Scene3D)
-				}
-				if es.Shape3D != nil {
-					entry.Shape3D = dmlShape3DFromPublic(es.Shape3D)
-				}
+			}
+			if es.Effects != nil {
+				entry.Effects = dmlEffectsFromPublic(es.Effects)
+			}
+			if es.Scene3D != nil {
+				entry.Scene3D = dmlScene3DFromPublic(es.Scene3D)
+			}
+			if es.Shape3D != nil {
+				entry.Shape3D = dmlShape3DFromPublic(es.Shape3D)
 			}
 			out.EffectStyles[i] = entry.Effects
 			out.EffectEntries[i] = entry
@@ -1325,9 +1718,16 @@ func dmlEffectsFromPublic(eff *SceneEffects) dmlEffects {
 		return out
 	}
 	mkColor := func(c gfxgo.Color) dmlColorSpec {
-		spec := dmlColorSpec{Kind: dmlColorSRGB, RGB: c}
-		if c.A > 0 && c.A < 1-1e-4 {
-			spec.Mods = []dmlColorMod{{Kind: dmlModAlpha, Value: float64(c.A)}}
+		a := clamp01(float64(c.A))
+		rgb := gfxgo.Color{
+			R: float32(clamp01(float64(c.R))),
+			G: float32(clamp01(float64(c.G))),
+			B: float32(clamp01(float64(c.B))),
+			A: float32(a),
+		}
+		spec := dmlColorSpec{Kind: dmlColorSRGB, RGB: rgb}
+		if a < 1-1e-4 {
+			spec.Mods = []dmlColorMod{{Kind: dmlModAlpha, Value: a}}
 		}
 		return spec
 	}
@@ -1454,11 +1854,12 @@ func appendThemeColorSlotXML(dst []byte, pfx, slot string, c gfxgo.Color) []byte
 	dst = appendThemeTagPrefix(dst, pfx, "srgbClr")
 	dst = append(dst, ` val="`...)
 	dst = append(dst, formatHexRGB(c)...)
-	if c.A > 0 && c.A < 1-1e-4 {
+	a := clamp01(float64(c.A))
+	if a < 1-1e-4 {
 		dst = append(dst, `"><`...)
 		dst = appendThemeTagPrefix(dst, pfx, "alpha")
 		dst = append(dst, ` val="`...)
-		dst = strconv.AppendInt(dst, int64(math.Round(clamp01(float64(c.A))*100000.0)), 10)
+		dst = strconv.AppendInt(dst, int64(math.Round(a*100000.0)), 10)
 		dst = append(dst, `"/></`...)
 		dst = appendThemeTagPrefix(dst, pfx, "srgbClr")
 		dst = append(dst, `></`...)
@@ -1470,13 +1871,18 @@ func appendThemeColorSlotXML(dst []byte, pfx, slot string, c gfxgo.Color) []byte
 	return dst
 }
 
-// buildThemeColorSchemeXML 序列化DrawingML <clrScheme>完整12槽位配色XML片段
-// 入参: pfx 命名空间前缀, cs 主题配色方案
+// buildThemeColorSchemeXMLWithFallback 按指定基准色表序列化DrawingML <clrScheme>完整12槽位配色XML片段
+// 入参: pfx 命名空间前缀, cs 主题配色方案, fallback 零值槽位回退色表
 // 返回: []byte 序列化后的clrScheme片段
-func buildThemeColorSchemeXML(pfx string, cs ThemeColorScheme) []byte {
+func buildThemeColorSchemeXMLWithFallback(pfx string, cs ThemeColorScheme, fallback map[string]gfxgo.Color) []byte {
 	def := builtinDefaultTheme.Colors
 	resolve := func(c gfxgo.Color, slot string) gfxgo.Color {
 		if isZeroThemeColor(c) {
+			if fallback != nil {
+				if fc, ok := fallback[slot]; ok {
+					return fc
+				}
+			}
 			return def[slot]
 		}
 		return c
@@ -1507,6 +1913,13 @@ func buildThemeColorSchemeXML(pfx string, cs ThemeColorScheme) []byte {
 	buf = appendThemeTagPrefix(buf, pfx, "clrScheme")
 	buf = append(buf, '>')
 	return buf
+}
+
+// buildThemeColorSchemeXML 序列化DrawingML <clrScheme>完整12槽位配色XML片段
+// 入参: pfx 命名空间前缀, cs 主题配色方案
+// 返回: []byte 序列化后的clrScheme片段
+func buildThemeColorSchemeXML(pfx string, cs ThemeColorScheme) []byte {
+	return buildThemeColorSchemeXMLWithFallback(pfx, cs, nil)
 }
 
 // appendThemeFontCollectionXML 序列化DrawingML <majorFont>或<minorFont>字族集合XML片段
@@ -1636,7 +2049,7 @@ func updateThemeRootNameAttr(raw []byte, newName string) []byte {
 					rebuilt.Write(appendXMLEscaped(nil, newName))
 					replaced = true
 				} else {
-					rebuilt.Write(sc.attrs[i].value)
+					rebuilt.Write(appendXMLEscaped(nil, decodeXMLText(sc.attrs[i].value)))
 				}
 				rebuilt.WriteByte('"')
 			}
@@ -1827,7 +2240,7 @@ func defaultTheme() *themeData {
 	}
 }
 
-// parseTheme 按ECMA-376规范解析theme*.xml主题配色、字体、对象默认样式与扩展配色方案
+// parseTheme 按ECMA-376规范严格在theme与themeElements作用域内解析主题配色、字体、格式方案、对象默认样式与扩展配色方案
 // 入参: data 主题XML原始字节
 // 返回: *themeData 解析后的主题数据
 func parseTheme(data []byte) *themeData {
@@ -1837,40 +2250,80 @@ func parseTheme(data []byte) *themeData {
 	}
 	th.RawXML = bytes.Clone(data)
 	sc := newXMLScanner(data)
+	inTheme := false
+	themeDepth := 0
+	inThemeElems := false
+	themeElemsDepth := 0
 	for sc.next() {
-		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
-			continue
-		}
-		switch string(sc.local) {
-		case "theme":
-			if name, ok := sc.attrString("name"); ok && name != "" {
-				th.Name = name
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if !inTheme {
+				if sc.isLocal("theme") {
+					if name, ok := sc.attrString("name"); ok && name != "" {
+						th.Name = name
+					}
+					if sc.kind == xmlStart {
+						inTheme = true
+						themeDepth = sc.depth
+					}
+				}
+				continue
 			}
-		case "clrScheme":
-			if name, ok := sc.attrString("name"); ok && name != "" {
-				th.ColorSchemeName = name
+			if inThemeElems {
+				if sc.depth == themeElemsDepth+1 {
+					switch string(sc.local) {
+					case "clrScheme":
+						if name, ok := sc.attrString("name"); ok && name != "" {
+							th.ColorSchemeName = name
+						}
+						if sc.kind == xmlStart {
+							parseThemeColorSchemeInto(sc, th, th.Colors)
+						}
+					case "fontScheme":
+						if name, ok := sc.attrString("name"); ok && name != "" {
+							th.FontSchemeName = name
+						}
+						if sc.kind == xmlStart {
+							parseThemeFontScheme(sc, th)
+						}
+					case "fmtScheme":
+						if sc.kind == xmlStart {
+							parseThemeFmtScheme(sc, &th.FmtScheme)
+						}
+					default:
+						if sc.kind == xmlStart {
+							sc.skipElement()
+						}
+					}
+				}
+				continue
 			}
-			if sc.kind == xmlStart {
-				parseThemeColorSchemeInto(sc, th, th.Colors)
+			if sc.depth == themeDepth+1 {
+				switch string(sc.local) {
+				case "themeElements":
+					if sc.kind == xmlStart {
+						inThemeElems = true
+						themeElemsDepth = sc.depth
+					}
+				case "objectDefaults":
+					if sc.kind == xmlStart {
+						parseThemeObjectDefaults(sc, &th.ObjectDefaults)
+					}
+				case "extraClrSchemeLst":
+					if sc.kind == xmlStart {
+						th.ExtraColorSchemes = parseThemeExtraColorSchemes(sc, th)
+					}
+				default:
+					if sc.kind == xmlStart {
+						sc.skipElement()
+					}
+				}
 			}
-		case "fontScheme":
-			if name, ok := sc.attrString("name"); ok && name != "" {
-				th.FontSchemeName = name
-			}
-			if sc.kind == xmlStart {
-				parseThemeFontScheme(sc, th)
-			}
-		case "fmtScheme":
-			if sc.kind == xmlStart {
-				parseThemeFmtScheme(sc, &th.FmtScheme)
-			}
-		case "objectDefaults":
-			if sc.kind == xmlStart {
-				parseThemeObjectDefaults(sc, &th.ObjectDefaults)
-			}
-		case "extraClrSchemeLst":
-			if sc.kind == xmlStart {
-				th.ExtraColorSchemes = parseThemeExtraColorSchemes(sc, th)
+		case xmlEnd:
+			if inThemeElems && sc.depth == themeElemsDepth {
+				inThemeElems = false
+			} else if inTheme && sc.depth == themeDepth {
+				inTheme = false
 			}
 		}
 	}
@@ -2647,7 +3100,7 @@ func rgb8Color(r, g, b uint8) gfxgo.Color {
 // 入参: s 十六进制颜色字符串（可带#前缀）
 // 返回: gfxgo.Color 解析后的颜色值, bool 是否格式有效
 func parseHexRGB(s string) (gfxgo.Color, bool) {
-	s = strings.TrimSpace(strings.TrimPrefix(s, "#"))
+	s = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s), "#"))
 	if len(s) == 6 {
 		v, err := strconv.ParseUint(s, 16, 32)
 		if err != nil {
@@ -2670,7 +3123,7 @@ func parseHexRGB(s string) (gfxgo.Color, bool) {
 	return gfxgo.Color{}, false
 }
 
-// parseDMLPercentBytes 将ECMA-376千分之百分数整数或带%字面量解析为[0,1]比例
+// parseDMLPercentBytes 将ECMA-376千分之百分数整数或带%字面量解析为[0,1]比例并拒绝非有限浮点
 // 入参: b 百分比属性值字节切片
 // 返回: float64 归一化比例值, bool 是否解析成功
 func parseDMLPercentBytes(b []byte) (float64, bool) {
@@ -2680,34 +3133,46 @@ func parseDMLPercentBytes(b []byte) (float64, bool) {
 	}
 	if b[len(b)-1] == '%' {
 		v, err := strconv.ParseFloat(string(b[:len(b)-1]), 64)
-		if err != nil {
+		if err != nil || !isFiniteFloat(v) {
 			return 0, false
 		}
-		return v / 100.0, true
+		res := v / 100.0
+		if !isFiniteFloat(res) {
+			return 0, false
+		}
+		return res, true
 	}
 	v, err := strconv.ParseFloat(string(b), 64)
-	if err != nil {
+	if err != nil || !isFiniteFloat(v) {
 		return 0, false
 	}
-	return v / 100000.0, true
+	res := v / 100000.0
+	if !isFiniteFloat(res) {
+		return 0, false
+	}
+	return res, true
 }
 
-// parseDMLAngleDegBytes 将ECMA-376中1/60000度角度值解析为度数
+// parseDMLAngleDegBytes 将ECMA-376中1/60000度角度值解析为度数并拒绝非有限浮点
 // 入参: b 角度属性值字节切片
 // 返回: float64 角度度数, bool 是否解析成功
 func parseDMLAngleDegBytes(b []byte) (float64, bool) {
 	v, ok := parseFloatBytes(b)
-	if !ok {
+	if !ok || !isFiniteFloat(v) {
 		return 0, false
 	}
-	return v / 60000.0, true
+	res := v / 60000.0
+	if !isFiniteFloat(res) {
+		return 0, false
+	}
+	return res, true
 }
 
-// clamp01 将浮点数值夹紧至[0,1]闭区间
+// clamp01 将浮点数值夹紧至[0,1]闭区间并将NaN归零
 // 入参: v 待夹紧浮点数值
 // 返回: float64 夹紧后的[0,1]数值
 func clamp01(v float64) float64 {
-	if v <= 0 {
+	if math.IsNaN(v) || v <= 0 {
 		return 0
 	}
 	if v >= 1 {
@@ -2716,13 +3181,19 @@ func clamp01(v float64) float64 {
 	return v
 }
 
-// mod360 将角度规范化至[0,360)区间
+// mod360 将角度规范化至[0,360)区间并将非有限值归零
 // 入参: deg 任意角度度数
 // 返回: float64 规范化后的[0,360)角度值
 func mod360(deg float64) float64 {
+	if !isFiniteFloat(deg) {
+		return 0
+	}
 	m := math.Mod(deg, 360.0)
 	if m < 0 {
 		m += 360.0
+	}
+	if m >= 360.0 || m == 0 {
+		return 0
 	}
 	return m
 }
@@ -2818,15 +3289,41 @@ func hslToSRGB(h, s, l float64) (float64, float64, float64) {
 	return clamp01(hue2rgb(hk + 1.0/3.0)), clamp01(hue2rgb(hk)), clamp01(hue2rgb(hk - 1.0/3.0))
 }
 
-// applyDMLColorMods 按声明顺序依次对颜色执行ECMA-376修饰链计算
+// applyDMLColorMods 按声明顺序依次对颜色执行ECMA-376修饰链计算并拦截非有限参数
 // 入参: c 基础颜色值, mods 有序颜色修饰算子切片
 // 返回: gfxgo.Color 修饰后的颜色值
 func applyDMLColorMods(c gfxgo.Color, mods []dmlColorMod) gfxgo.Color {
+	r, g, b, a := clamp01(float64(c.R)), clamp01(float64(c.G)), clamp01(float64(c.B)), clamp01(float64(c.A))
 	if len(mods) == 0 {
-		return c
+		return gfxgo.Color{R: float32(r), G: float32(g), B: float32(b), A: float32(a)}
 	}
-	r, g, b, a := float64(c.R), float64(c.G), float64(c.B), float64(c.A)
 	for _, m := range mods {
+		switch m.Kind {
+		case dmlModComp:
+			h, s, l := srgbToHSL(r, g, b)
+			r, g, b = hslToSRGB(mod360(h+180.0), s, l)
+			continue
+		case dmlModInv:
+			r, g, b = clamp01(1.0-r), clamp01(1.0-g), clamp01(1.0-b)
+			continue
+		case dmlModGray:
+			y := clamp01(0.2126*r + 0.7152*g + 0.0722*b)
+			r, g, b = y, y, y
+			continue
+		case dmlModGamma:
+			r = clamp01(linearToSRGBChannel(r))
+			g = clamp01(linearToSRGBChannel(g))
+			b = clamp01(linearToSRGBChannel(b))
+			continue
+		case dmlModInvGamma:
+			r = clamp01(srgbToLinearChannel(r))
+			g = clamp01(srgbToLinearChannel(g))
+			b = clamp01(srgbToLinearChannel(b))
+			continue
+		}
+		if !isFiniteFloat(m.Value) {
+			continue
+		}
 		switch m.Kind {
 		case dmlModAlpha:
 			a = clamp01(m.Value)
@@ -2871,14 +3368,6 @@ func applyDMLColorMods(c gfxgo.Color, mods []dmlColorMod) gfxgo.Color {
 		case dmlModHueOff:
 			h, s, l := srgbToHSL(r, g, b)
 			r, g, b = hslToSRGB(mod360(h+m.Value), s, l)
-		case dmlModComp:
-			h, s, l := srgbToHSL(r, g, b)
-			r, g, b = hslToSRGB(mod360(h+180.0), s, l)
-		case dmlModInv:
-			r, g, b = clamp01(1.0-r), clamp01(1.0-g), clamp01(1.0-b)
-		case dmlModGray:
-			y := clamp01(0.2126*r + 0.7152*g + 0.0722*b)
-			r, g, b = y, y, y
 		case dmlModRed:
 			r = clamp01(m.Value)
 		case dmlModRedMod:
@@ -2897,25 +3386,22 @@ func applyDMLColorMods(c gfxgo.Color, mods []dmlColorMod) gfxgo.Color {
 			b = clamp01(b * m.Value)
 		case dmlModBlueOff:
 			b = clamp01(b + m.Value)
-		case dmlModGamma:
-			r = clamp01(linearToSRGBChannel(r))
-			g = clamp01(linearToSRGBChannel(g))
-			b = clamp01(linearToSRGBChannel(b))
-		case dmlModInvGamma:
-			r = clamp01(srgbToLinearChannel(r))
-			g = clamp01(srgbToLinearChannel(g))
-			b = clamp01(srgbToLinearChannel(b))
 		}
 	}
 	return gfxgo.Color{R: float32(r), G: float32(g), B: float32(b), A: float32(a)}
 }
 
-// appendThemeFillStyleXML 序列化单个公开ThemeFillStyle为DrawingML填充XML片段并保留全部颜色修饰链
+// appendThemeFillStyleXML 序列化单个公开ThemeFillStyle为DrawingML填充XML片段并保留未改动RawXML与颜色修饰链
 // 入参: dst 目标字节缓冲, pfx 命名空间前缀, f 主题填充样式
 // 返回: []byte 追加后的字节缓冲
 func appendThemeFillStyleXML(dst []byte, pfx string, f ThemeFillStyle) []byte {
-	if len(f.RawXML) > 0 && f.Kind == "" {
-		return append(dst, rewriteDrawingMLPrefix(f.RawXML, pfx)...)
+	if len(f.RawXML) > 0 {
+		if f.Kind == "" {
+			return append(dst, rewriteDrawingMLPrefix(f.RawXML, pfx)...)
+		}
+		if _, origPub, ok := parseThemeFillStyleRaw(f.RawXML); ok && themeFillStyleEqual(f, origPub) {
+			return append(dst, rewriteDrawingMLPrefix(f.RawXML, pfx)...)
+		}
 	}
 	appendClr := func(b []byte, scheme string, c *gfxgo.Color, mods []ThemeColorTransform) []byte {
 		if scheme != "" {
@@ -2924,35 +3410,43 @@ func appendThemeFillStyleXML(dst []byte, pfx string, f ThemeFillStyle) []byte {
 			b = append(b, ` val="`...)
 			b = appendXMLEscaped(b, scheme)
 			if len(mods) > 0 {
-				b = append(b, `">`...)
-				b = appendThemeColorTransformsXML(b, pfx, mods)
-				b = append(b, "</"...)
-				b = appendThemeTagPrefix(b, pfx, "schemeClr")
-				return append(b, '>')
+				var modBuf []byte
+				modBuf = appendThemeColorTransformsXML(modBuf, pfx, mods)
+				if len(modBuf) > 0 {
+					b = append(b, `">`...)
+					b = append(b, modBuf...)
+					b = append(b, "</"...)
+					b = appendThemeTagPrefix(b, pfx, "schemeClr")
+					return append(b, '>')
+				}
 			}
 			return append(b, `"/>`...)
 		}
 		clr := gfxgo.Black
-		if c != nil {
+		hasExplicitColor := c != nil
+		if hasExplicitColor {
 			clr = *c
 		}
 		b = append(b, '<')
 		b = appendThemeTagPrefix(b, pfx, "srgbClr")
 		b = append(b, ` val="`...)
 		b = append(b, formatHexRGB(clr)...)
+		var modBuf []byte
 		if len(mods) > 0 {
-			b = append(b, `">`...)
-			b = appendThemeColorTransformsXML(b, pfx, mods)
-			b = append(b, "</"...)
-			b = appendThemeTagPrefix(b, pfx, "srgbClr")
-			return append(b, '>')
+			modBuf = appendThemeColorTransformsXML(modBuf, pfx, mods)
 		}
-		if clr.A > 0 && clr.A < 1-1e-4 {
-			b = append(b, `"><`...)
-			b = appendThemeTagPrefix(b, pfx, "alpha")
-			b = append(b, ` val="`...)
-			b = strconv.AppendInt(b, int64(math.Round(clamp01(float64(clr.A))*100000.0)), 10)
-			b = append(b, `"/></`...)
+		a := clamp01(float64(clr.A))
+		if hasExplicitColor && a < 1-1e-4 && !themeHasAlphaTransform(mods) {
+			modBuf = append(modBuf, '<')
+			modBuf = appendThemeTagPrefix(modBuf, pfx, "alpha")
+			modBuf = append(modBuf, ` val="`...)
+			modBuf = strconv.AppendInt(modBuf, int64(math.Round(a*100000.0)), 10)
+			modBuf = append(modBuf, `"/>`...)
+		}
+		if len(modBuf) > 0 {
+			b = append(b, `">`...)
+			b = append(b, modBuf...)
+			b = append(b, "</"...)
 			b = appendThemeTagPrefix(b, pfx, "srgbClr")
 			return append(b, '>')
 		}
@@ -3040,11 +3534,14 @@ func appendThemeFillStyleXML(dst []byte, pfx string, f ThemeFillStyle) []byte {
 		dst = append(dst, `><`...)
 		dst = appendThemeTagPrefix(dst, pfx, "bgClr")
 		dst = append(dst, '>')
-		bg := gfxgo.White
+		var bgPtr *gfxgo.Color
 		if f.BgColor != nil {
-			bg = *f.BgColor
+			bgPtr = f.BgColor
+		} else if f.BgSchemeColor == "" {
+			bg := gfxgo.White
+			bgPtr = &bg
 		}
-		dst = appendClr(dst, f.BgSchemeColor, &bg, f.BgColorTransforms)
+		dst = appendClr(dst, f.BgSchemeColor, bgPtr, f.BgColorTransforms)
 		dst = append(dst, "</"...)
 		dst = appendThemeTagPrefix(dst, pfx, "bgClr")
 		dst = append(dst, `></`...)
@@ -3068,19 +3565,26 @@ func appendThemeFillStyleXML(dst []byte, pfx string, f ThemeFillStyle) []byte {
 	}
 }
 
-// appendThemeLineStyleXML 序列化单个公开ThemeLineStyle为DrawingML <ln>XML片段
+// appendThemeLineStyleXML 序列化单个公开ThemeLineStyle为DrawingML <ln>XML片段并保留未改动RawXML
 // 入参: dst 目标字节缓冲, pfx 命名空间前缀, ls 主题线条样式
 // 返回: []byte 追加后的字节缓冲
 func appendThemeLineStyleXML(dst []byte, pfx string, ls ThemeLineStyle) []byte {
-	if len(ls.RawXML) > 0 && ls.Width <= 0 && !ls.NoFill && ls.Fill == nil {
-		return append(dst, rewriteDrawingMLPrefix(ls.RawXML, pfx)...)
+	if len(ls.RawXML) > 0 {
+		if ls.Width <= 0 && !ls.NoFill && ls.Fill == nil {
+			return append(dst, rewriteDrawingMLPrefix(ls.RawXML, pfx)...)
+		}
+		if _, origPub, ok := parseThemeLineStyleRaw(ls.RawXML); ok && themeLineStyleEqual(ls, origPub) {
+			return append(dst, rewriteDrawingMLPrefix(ls.RawXML, pfx)...)
+		}
 	}
 	dst = append(dst, '<')
 	dst = appendThemeTagPrefix(dst, pfx, "ln")
-	if ls.Width > 0 {
-		dst = append(dst, ` w="`...)
-		dst = strconv.AppendInt(dst, ptToEMU(ls.Width), 10)
-		dst = append(dst, '"')
+	if isFiniteFloat(ls.Width) && ls.Width > 0 {
+		if wEMU, ok := themeSafeScaledInt64(ls.Width, emuPerPt); ok && wEMU > 0 {
+			dst = append(dst, ` w="`...)
+			dst = strconv.AppendInt(dst, wEMU, 10)
+			dst = append(dst, '"')
+		}
 	}
 	if ls.Cap != "" {
 		dst = append(dst, ` cap="`...)
@@ -3125,13 +3629,17 @@ func appendThemeLineStyleXML(dst []byte, pfx string, ls ThemeLineStyle) []byte {
 		dst = append(dst, `/>`...)
 	default:
 		lim := ls.MiterLimit
-		if lim <= 0 {
+		if !isFiniteFloat(lim) || lim <= 0 {
 			lim = 8.0
+		}
+		limVal, ok := themeSafeScaledInt64(lim, 100000.0)
+		if !ok || limVal <= 0 {
+			limVal = 800000
 		}
 		dst = append(dst, '<')
 		dst = appendThemeTagPrefix(dst, pfx, "miter")
 		dst = append(dst, ` lim="`...)
-		dst = strconv.AppendInt(dst, int64(math.Round(lim*100000.0)), 10)
+		dst = strconv.AppendInt(dst, limVal, 10)
 		dst = append(dst, `"/>`...)
 	}
 	dst = append(dst, "</"...)
@@ -3143,6 +3651,13 @@ func appendThemeLineStyleXML(dst []byte, pfx string, ls ThemeLineStyle) []byte {
 // 入参: pfx 命名空间前缀, fs 公开主题格式方案指针
 // 返回: []byte 序列化后的fmtScheme片段
 func buildThemeFmtSchemeXML(pfx string, fs *ThemeFormatScheme) []byte {
+	return buildThemeFmtSchemeXMLWithThemes(pfx, fs, builtinDefaultTheme)
+}
+
+// buildThemeFmtSchemeXMLWithThemes 在指定候选主题上下文下序列化DrawingML <fmtScheme>并保真未修改EffectStyle动态配色
+// 入参: pfx 命名空间前缀, fs 公开主题格式方案指针, themes 用于检测EffectStyle未修改状态的候选主题列表
+// 返回: []byte 序列化后的fmtScheme片段
+func buildThemeFmtSchemeXMLWithThemes(pfx string, fs *ThemeFormatScheme, themes ...*themeData) []byte {
 	if fs == nil {
 		return rewriteDrawingMLPrefix(buildDefaultThemeFmtSchemeXML(), pfx)
 	}
@@ -3205,9 +3720,15 @@ func buildThemeFmtSchemeXML(pfx string, fs *ThemeFormatScheme) []byte {
 	}
 	if len(fs.EffectStyles) > 0 {
 		for _, es := range fs.EffectStyles {
-			if len(es.RawXML) > 0 && es.Effects == nil && es.Scene3D == nil && es.Shape3D == nil {
-				buf = append(buf, rewriteDrawingMLPrefix(es.RawXML, pfx)...)
-				continue
+			if len(es.RawXML) > 0 {
+				if es.Effects == nil && es.Scene3D == nil && es.Shape3D == nil {
+					buf = append(buf, rewriteDrawingMLPrefix(es.RawXML, pfx)...)
+					continue
+				}
+				if _, ok := matchThemeEffectStyleRaw(es, themes...); ok {
+					buf = append(buf, rewriteDrawingMLPrefix(es.RawXML, pfx)...)
+					continue
+				}
 			}
 			buf = append(buf, '<')
 			buf = appendThemeTagPrefix(buf, pfx, "effectStyle")
@@ -3266,7 +3787,7 @@ func buildThemeFmtSchemeXML(pfx string, fs *ThemeFormatScheme) []byte {
 	return append(buf, '>')
 }
 
-// buildThemeObjectDefaultsXML 序列化DrawingML <objectDefaults>对象默认样式XML片段
+// buildThemeObjectDefaultsXML 序列化DrawingML <objectDefaults>对象默认样式XML片段并统一适配命名空间前缀
 // 入参: pfx 命名空间前缀, ods 公开主题对象默认样式指针
 // 返回: []byte 序列化后的objectDefaults片段
 func buildThemeObjectDefaultsXML(pfx string, ods *ThemeObjectDefaults) []byte {
@@ -3282,7 +3803,7 @@ func buildThemeObjectDefaultsXML(pfx string, ods *ThemeObjectDefaults) []byte {
 		}
 		if len(od.ShapePropsXML) == 0 && len(od.BodyPropsXML) == 0 && len(od.ListStyleXML) == 0 && len(od.StyleRefXML) == 0 {
 			if len(od.RawXML) > 0 {
-				return append(dst, od.RawXML...)
+				return append(dst, rewriteDrawingMLPrefix(od.RawXML, pfx)...)
 			}
 			return dst
 		}
@@ -3292,35 +3813,35 @@ func buildThemeObjectDefaultsXML(pfx string, ods *ThemeObjectDefaults) []byte {
 				bytes.Equal(od.BodyPropsXML, orig.BodyPropsXML) &&
 				bytes.Equal(od.ListStyleXML, orig.ListStyleXML) &&
 				bytes.Equal(od.StyleRefXML, orig.StyleRefXML) {
-				return append(dst, od.RawXML...)
+				return append(dst, rewriteDrawingMLPrefix(od.RawXML, pfx)...)
 			}
 		}
 		dst = append(dst, '<')
 		dst = appendThemeTagPrefix(dst, pfx, tag)
 		dst = append(dst, '>')
 		if len(od.ShapePropsXML) > 0 {
-			dst = append(dst, od.ShapePropsXML...)
+			dst = append(dst, rewriteDrawingMLPrefix(od.ShapePropsXML, pfx)...)
 		} else {
 			dst = append(dst, '<')
 			dst = appendThemeTagPrefix(dst, pfx, "spPr")
 			dst = append(dst, `/>`...)
 		}
 		if len(od.BodyPropsXML) > 0 {
-			dst = append(dst, od.BodyPropsXML...)
+			dst = append(dst, rewriteDrawingMLPrefix(od.BodyPropsXML, pfx)...)
 		} else {
 			dst = append(dst, '<')
 			dst = appendThemeTagPrefix(dst, pfx, "bodyPr")
 			dst = append(dst, `/>`...)
 		}
 		if len(od.ListStyleXML) > 0 {
-			dst = append(dst, od.ListStyleXML...)
+			dst = append(dst, rewriteDrawingMLPrefix(od.ListStyleXML, pfx)...)
 		} else {
 			dst = append(dst, '<')
 			dst = appendThemeTagPrefix(dst, pfx, "lstStyle")
 			dst = append(dst, `/>`...)
 		}
 		if len(od.StyleRefXML) > 0 {
-			dst = append(dst, od.StyleRefXML...)
+			dst = append(dst, rewriteDrawingMLPrefix(od.StyleRefXML, pfx)...)
 		}
 		dst = append(dst, "</"...)
 		dst = appendThemeTagPrefix(dst, pfx, tag)
@@ -3338,13 +3859,65 @@ func buildThemeObjectDefaultsXML(pfx string, ods *ThemeObjectDefaults) []byte {
 	return append(buf, '>')
 }
 
-// replaceThemeRootChild 在原始theme.xml根元素<theme>内原地替换或插入指定直接子元素
+// themeRootChildRank 返回CT_OfficeStyleSheet直接子元素在ECMA-376序列中的标准槽位序号
+// 入参: local 直接子元素本地名
+// 返回: int 标准顺序序号
+func themeRootChildRank(local string) int {
+	switch local {
+	case "themeElements":
+		return 1
+	case "objectDefaults":
+		return 2
+	case "extraClrSchemeLst":
+		return 3
+	case "custClrLst":
+		return 4
+	case "extLst":
+		return 5
+	default:
+		return 6
+	}
+}
+
+// themeColorDataFromScheme 根据公开配色方案与可选回退主题构建用于颜色求值的临时*themeData
+// 入参: cs 公开主题配色方案, fallback 回退主题数据(可为nil)
+// 返回: *themeData 包含生效配色槽位的主题数据
+func themeColorDataFromScheme(cs ThemeColorScheme, fallback *themeData) *themeData {
+	td := defaultTheme()
+	if fallback != nil && len(fallback.Colors) > 0 {
+		for k, v := range fallback.Colors {
+			td.Colors[k] = v
+		}
+	}
+	setSlot := func(slot string, c gfxgo.Color) {
+		if !isZeroThemeColor(c) {
+			td.Colors[slot] = c
+		}
+	}
+	setSlot("dk1", cs.Dark1)
+	setSlot("lt1", cs.Light1)
+	setSlot("dk2", cs.Dark2)
+	setSlot("lt2", cs.Light2)
+	setSlot("accent1", cs.Accent1)
+	setSlot("accent2", cs.Accent2)
+	setSlot("accent3", cs.Accent3)
+	setSlot("accent4", cs.Accent4)
+	setSlot("accent5", cs.Accent5)
+	setSlot("accent6", cs.Accent6)
+	setSlot("hlink", cs.Hyperlink)
+	setSlot("folHlink", cs.FollowedHyperlink)
+	return td
+}
+
+// replaceThemeRootChild 在原始theme.xml根元素<theme>内按CT_OfficeStyleSheet规范顺序原地替换或插入指定直接子元素
 // 入参: raw 原始theme.xml字节, local 目标子元素本地名(objectDefaults等), buildFn 按原前缀生成新片段的回调
-// 返回: []byte 替换后的字节切片, bool 是否完成替换或插入
+// 返回: []byte 替换或插入后的字节切片, bool 是否完成替换或插入
 func replaceThemeRootChild(raw []byte, local string, buildFn func(pfx string) []byte) ([]byte, bool) {
 	sc := newXMLScanner(raw)
 	rootPfx := "a"
 	rootEndPos := -1
+	insertPos := -1
+	targetRank := themeRootChildRank(local)
 	for sc.next() {
 		switch sc.kind {
 		case xmlStart, xmlSelfClose:
@@ -3352,19 +3925,24 @@ func replaceThemeRootChild(raw []byte, local string, buildFn func(pfx string) []
 				rootPfx = string(xmlPrefixBytes(sc.rawName))
 				continue
 			}
-			if sc.depth == 2 && sc.isLocal(local) {
-				start := sc.tagStart
-				pfx := string(xmlPrefixBytes(sc.rawName))
-				if sc.kind == xmlStart {
-					sc.skipElement()
+			if sc.depth == 2 {
+				if sc.isLocal(local) {
+					start := sc.tagStart
+					pfx := string(xmlPrefixBytes(sc.rawName))
+					if sc.kind == xmlStart {
+						sc.skipElement()
+					}
+					end := sc.pos
+					repl := buildFn(pfx)
+					out := make([]byte, 0, len(raw)-(end-start)+len(repl))
+					out = append(out, raw[:start]...)
+					out = append(out, repl...)
+					out = append(out, raw[end:]...)
+					return out, true
 				}
-				end := sc.pos
-				repl := buildFn(pfx)
-				out := make([]byte, 0, len(raw)-(end-start)+len(repl))
-				out = append(out, raw[:start]...)
-				out = append(out, repl...)
-				out = append(out, raw[end:]...)
-				return out, true
+				if insertPos < 0 && themeRootChildRank(string(sc.local)) > targetRank {
+					insertPos = sc.tagStart
+				}
 			}
 		case xmlEnd:
 			if sc.depth == 1 && sc.isLocal("theme") {
@@ -3372,12 +3950,16 @@ func replaceThemeRootChild(raw []byte, local string, buildFn func(pfx string) []
 			}
 		}
 	}
-	if rootEndPos > 0 {
+	pos := insertPos
+	if pos < 0 {
+		pos = rootEndPos
+	}
+	if pos > 0 {
 		repl := buildFn(rootPfx)
 		out := make([]byte, 0, len(raw)+len(repl))
-		out = append(out, raw[:rootEndPos]...)
+		out = append(out, raw[:pos]...)
 		out = append(out, repl...)
-		out = append(out, raw[rootEndPos:]...)
+		out = append(out, raw[pos:]...)
 		return out, true
 	}
 	return raw, false
@@ -3394,22 +3976,25 @@ func (t *Theme) MarshalXMLBytes() ([]byte, error) {
 		name = "Office"
 	}
 	if len(t.RawXML) > 0 {
+		origTD := parseTheme(t.RawXML)
+		curTD := themeColorDataFromScheme(t.Colors, origTD)
+		origFmt := publicThemeFormatSchemeFromInternal(origTD.FmtScheme, origTD)
 		out := bytes.Clone(t.RawXML)
 		if t.Name != "" {
 			out = updateThemeRootNameAttr(out, t.Name)
 		}
 		replacedClr := false
 		out, replacedClr = replaceThemeElementsChild(out, "clrScheme", func(pfx string) []byte {
-			return buildThemeColorSchemeXML(pfx, t.Colors)
+			return buildThemeColorSchemeXMLWithFallback(pfx, t.Colors, origTD.Colors)
 		})
 		replacedFont := false
 		out, replacedFont = replaceThemeElementsChild(out, "fontScheme", func(pfx string) []byte {
 			return buildThemeFontSchemeXML(pfx, t.Fonts)
 		})
 		replacedFmt := false
-		if t.FormatScheme != nil {
+		if t.FormatScheme != nil && !themeFormatSchemeEqual(t.FormatScheme, origFmt) {
 			out, replacedFmt = replaceThemeElementsChild(out, "fmtScheme", func(pfx string) []byte {
-				return buildThemeFmtSchemeXML(pfx, t.FormatScheme)
+				return buildThemeFmtSchemeXMLWithThemes(pfx, t.FormatScheme, curTD, origTD)
 			})
 		}
 		replacedObj := false
@@ -3422,6 +4007,7 @@ func (t *Theme) MarshalXMLBytes() ([]byte, error) {
 			return out, nil
 		}
 	}
+	curTD := themeColorDataFromScheme(t.Colors, nil)
 	buf := make([]byte, 0, 4096)
 	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`...)
 	buf = append(buf, `<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="`...)
@@ -3429,7 +4015,7 @@ func (t *Theme) MarshalXMLBytes() ([]byte, error) {
 	buf = append(buf, `"><a:themeElements>`...)
 	buf = append(buf, buildThemeColorSchemeXML("a", t.Colors)...)
 	buf = append(buf, buildThemeFontSchemeXML("a", t.Fonts)...)
-	buf = append(buf, buildThemeFmtSchemeXML("a", t.FormatScheme)...)
+	buf = append(buf, buildThemeFmtSchemeXMLWithThemes("a", t.FormatScheme, curTD)...)
 	buf = append(buf, `</a:themeElements>`...)
 	buf = append(buf, buildThemeObjectDefaultsXML("a", t.ObjectDefaults)...)
 	buf = append(buf, `<a:extraClrSchemeLst/></a:theme>`...)

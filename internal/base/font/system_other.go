@@ -21,3 +21,6 @@ package font
 func getSystemFontRefs() []systemFontRef {
 	return nil
 }
+
+// resetSystemFontRefs 非Windows平台无注册表字体索引缓存需清空
+func resetSystemFontRefs() {}

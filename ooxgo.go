@@ -23,8 +23,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
+	"regexp"
+	"sort"
+	"strings"
 	"sync"
+	"time"
+	"unicode"
+	"weak"
+
+	"github.com/xiaoqidun/gfxgo"
 )
 
 // FormatDOCX 等常量表示支持的OOXML顶层文档格式标识
@@ -57,10 +66,12 @@ const (
 	Slide4x3Height = 540.0
 )
 
-// OpenReader内存转临时文件阈值与分块读取缓冲尺寸常量
+// OpenReader内存转临时文件阈值、分块读取缓冲尺寸与流式输入安全上限常量
 const (
-	openReaderMemLimit  = 16 << 20
-	openReaderChunkSize = 32 * 1024
+	openReaderMemLimit             = 16 << 20
+	openReaderChunkSize            = 32 * 1024
+	openReaderMaxMemBytesDefault   = int64(256 << 20)
+	openReaderMaxTotalBytesDefault = int64(2 << 30)
 )
 
 // 顶层导出哨兵错误
@@ -77,16 +88,23 @@ var (
 	ErrNilArgument = errors.New("nil argument")
 	// ErrInvalidArgument 表示传入的参数取值非法
 	ErrInvalidArgument = errors.New("invalid argument")
+	// ErrLimitExceeded 表示容器条目数、解压字节数或内存缓冲超出安全上限
+	ErrLimitExceeded = errors.New("resource limit exceeded")
 )
 
-// openReaderSpillLimit 定义OpenReader内存缓冲自动切换至临时文件的字节阈值
-var openReaderSpillLimit int64 = openReaderMemLimit
+// openReaderSpillLimit 等变量定义OpenReader溢盘阈值及内存与总读取安全上限
+var (
+	openReaderSpillLimit    int64 = openReaderMemLimit
+	openReaderMaxMemBytes   int64 = openReaderMaxMemBytesDefault
+	openReaderMaxTotalBytes int64 = openReaderMaxTotalBytesDefault
+)
 
-// 编译期校验WordDocument、Workbook与Presentation均实现io.WriterTo
+// 编译期校验WordDocument、Workbook、Presentation与OPCPackage均实现io.WriterTo
 var (
 	_ io.WriterTo = (*WordDocument)(nil)
 	_ io.WriterTo = (*Workbook)(nil)
 	_ io.WriterTo = (*Presentation)(nil)
+	_ io.WriterTo = (*OPCPackage)(nil)
 )
 
 // Diagnostic 表示OOXML解析、字体回退、布局或渲染过程中的非致命诊断信息
@@ -100,15 +118,17 @@ type Diagnostic struct {
 // WarningFunc 定义接收非致命诊断信息的回调函数类型
 type WarningFunc func(Diagnostic)
 
-// EncryptionInfo 描述已解密OOXML文档的MS-OFFCRYPTO加密元数据
+// EncryptionInfo 描述OOXML文档的MS-OFFCRYPTO加密元数据
 // Mode为"agile"/"standard"/"rc4CryptoAPI"/"binaryRC4"，Chaining在流密码RC4模式下为空串
 type EncryptionInfo struct {
-	Mode      string `json:"mode"`
-	Cipher    string `json:"cipher"`
-	Chaining  string `json:"chaining,omitempty"`
-	Hash      string `json:"hash"`
-	KeyBits   int    `json:"keyBits"`
-	SpinCount int    `json:"spinCount,omitempty"`
+	Mode                 string `json:"mode"`
+	Cipher               string `json:"cipher"`
+	Chaining             string `json:"chaining,omitempty"`
+	Hash                 string `json:"hash"`
+	KeyBits              int    `json:"keyBits"`
+	SpinCount            int    `json:"spinCount,omitempty"`
+	PasswordProtected    bool   `json:"passwordProtected,omitempty"`
+	CertificateProtected bool   `json:"certificateProtected,omitempty"`
 }
 
 // ReaderOption 配置OOXML文档打开与解析参数
@@ -151,6 +171,96 @@ type ExtractedTable struct {
 	Rows        [][]string `json:"rows,omitempty"`
 }
 
+// EmbeddedObject 表示从OOXML文档OPC容器中提取的嵌入OLE对象或嵌入文档包
+type EmbeddedObject struct {
+	PartPath    string `json:"partPath"`
+	Name        string `json:"name"`
+	ContentType string `json:"contentType"`
+	SourcePart  string `json:"sourcePart,omitempty"`
+	RelID       string `json:"relId,omitempty"`
+	Data        []byte `json:"-"`
+}
+
+// DocumentOverview 表示免全量DOM解析快速探测到的OOXML文档宏观安全与结构元数据
+type DocumentOverview struct {
+	Format             string          `json:"format"`
+	Variant            string          `json:"variant"`
+	Encrypted          bool            `json:"encrypted"`
+	Encryption         *EncryptionInfo `json:"encryption,omitempty"`
+	HasMacros          bool            `json:"hasMacros"`
+	HasSignatures      bool            `json:"hasSignatures"`
+	SignaturePartCount int             `json:"signaturePartCount"`
+	HasComments        bool            `json:"hasComments"`
+	HasBookmarks       bool            `json:"hasBookmarks"`
+	HasDefinedNames    bool            `json:"hasDefinedNames"`
+	HasNotes           bool            `json:"hasNotes"`
+	HasEmbeddedFonts   bool            `json:"hasEmbeddedFonts"`
+	HasEmbeddings      bool            `json:"hasEmbeddings"`
+	ExternalLinks      []string        `json:"externalLinks,omitempty"`
+	PartCount          int             `json:"partCount"`
+}
+
+// SearchOptions 配置跨格式全文搜索的大小写敏感、全词、正则、页码范围与最大命中数
+// StartPage与EndPage为0基页码半开区间[StartPage,EndPage)，EndPage<=0表示搜索至末页
+type SearchOptions struct {
+	CaseSensitive bool `json:"caseSensitive,omitempty"`
+	WholeWord     bool `json:"wholeWord,omitempty"`
+	Regex         bool `json:"regex,omitempty"`
+	StartPage     int  `json:"startPage,omitempty"`
+	EndPage       int  `json:"endPage,omitempty"`
+	MaxMatches    int  `json:"maxMatches,omitempty"`
+}
+
+// SearchMatch 表示跨格式全文搜索的单个命中结果及在0基页码上的精确高亮矩形集合
+type SearchMatch struct {
+	Page       int          `json:"page"`
+	Text       string       `json:"text"`
+	Rects      []gfxgo.Rect `json:"rects"`
+	MatchIndex int          `json:"matchIndex"`
+}
+
+// StructuredBlock 统一描述跨DOCX/XLSX/PPTX文档的结构化语义内容块
+// Type取值为"heading"/"paragraph"/"list"/"table"/"math"/"comment"/"header"/"footer"/"footnote"/"endnote"/"chart"/"smartart"/"notes"/"pivot"/"image"
+// Page、Location与Level均为1基语义（0表示不适用或无层级）；表格块Headers存放表头行，Rows存放不含表头的数据行且RowSpans/ColSpans与Rows逐行对齐
+type StructuredBlock struct {
+	Type     string     `json:"type"`
+	Text     string     `json:"text,omitempty"`
+	Level    int        `json:"level,omitempty"`
+	Location string     `json:"location,omitempty"`
+	Page     int        `json:"page,omitempty"`
+	Hidden   bool       `json:"hidden,omitempty"`
+	LinkURI  string     `json:"linkUri,omitempty"`
+	Formula  string     `json:"formula,omitempty"`
+	Author   string     `json:"author,omitempty"`
+	Date     string     `json:"date,omitempty"`
+	Headers  []string   `json:"headers,omitempty"`
+	Rows     [][]string `json:"rows,omitempty"`
+	RowSpans [][]int    `json:"rowSpans,omitempty"`
+	ColSpans [][]int    `json:"colSpans,omitempty"`
+	MathXML  string     `json:"mathXml,omitempty"`
+	ListItem string     `json:"listItem,omitempty"`
+}
+
+// sceneSearchSpan 保存单个SceneText变换至页坐标后的逐字符序列与字形矩形
+type sceneSearchSpan struct {
+	runes    []rune
+	rects    []gfxgo.Rect
+	bounds   gfxgo.Rect
+	fontSize float64
+	isVert   bool
+	tableID  string
+	tableRow int
+	tableCol int
+	order    int
+}
+
+// sceneSearchLine 保存同一视觉行拼接后的连续字符与逐字符页内高亮矩形
+type sceneSearchLine struct {
+	runes  []rune
+	rects  []gfxgo.Rect
+	isVert bool
+}
+
 // extraOPCRel 保存通过WriteOption挂载的自定义关系来源与条目
 type extraOPCRel struct {
 	sourcePart string
@@ -163,37 +273,72 @@ type extraOPCContentType struct {
 	contentType string
 }
 
+// ContainerLimits 配置OPC容器与流式输入读取的安全上限，零值使用默认防OOM安全值，负值表示不限
+type ContainerLimits struct {
+	MaxEntries           int
+	MaxPartBytes         int64
+	MaxTotalBytes        int64
+	MaxStreamPartBytes   int64
+	MaxRelsBytes         int64
+	MaxReaderMemoryBytes int64
+	MaxReaderTotalBytes  int64
+}
+
 // readerConfig 保存打开OOXML阅读器时的内部配置项
 type readerConfig struct {
 	password           []byte
 	fontOpts           FontOptions
+	fontCache          *FontCache
 	warning            WarningFunc
 	sharedFonts        *fontCatalog
 	strict             bool
 	skipIntegrity      bool
 	skipHiddenSlides   bool
+	includeNotesPages  bool
 	decryptionKey      crypto.Decrypter
 	excelFitToWidth    int
 	excelAutoLandscape bool
 	excelShowGridLines *bool
 	sheetFilter        []string
+	revisionMode       string
+	showComments       *bool
+	limits             ContainerLimits
+	tempDir            string
+	disableTempFiles   bool
 }
 
 // writeConfig 保存写出OOXML文档时的内部配置项
 type writeConfig struct {
-	encrypted           bool
-	encryption          EncryptionOptions
-	signatures          []DigitalSignatureOptions
-	hasProps            bool
-	props               DocProperties
-	extraParts          []OPCPart
-	extraRels           []extraOPCRel
-	extraContentTypes   []extraOPCContentType
-	customXMLParts      []CustomXMLPart
-	preserveOriginalSet bool
-	preserveOriginal    bool
-	hasCompressionLevel bool
-	compressionLevel    int
+	encrypted             bool
+	encryption            EncryptionOptions
+	signatures            []DigitalSignatureOptions
+	hasProps              bool
+	props                 DocProperties
+	extraParts            []OPCPart
+	extraRels             []extraOPCRel
+	extraContentTypes     []extraOPCContentType
+	customXMLParts        []CustomXMLPart
+	preserveOriginalSet   bool
+	preserveOriginal      bool
+	postProcessOutputOnly bool
+	hasCompressionLevel   bool
+	compressionLevel      int
+	documentVariant       string
+	vbaProject            []byte
+	stripMacros           bool
+	stripPrinterSettings  bool
+	stripExternalLinks    bool
+	hasThumbnail          bool
+	thumbnailData         []byte
+	thumbnailFormat       string
+	strictConformance     bool
+	deterministic         bool
+	deterministicModTime  time.Time
+	tempDir               string
+	disableTempFiles      bool
+	maxMemoryBytes        int64
+	sensitivityLabels     []SensitivityLabel
+	warning               WarningFunc
 }
 
 // documentProvider 定义DOCX/XLSX/PPTX具体文档引擎与顶层Reader解耦的内部Interface
@@ -213,18 +358,31 @@ type tableExtractor interface {
 
 // Reader 表示已打开的统一OOXML文档只读阅读器（支持DOCX/XLSX/PPTX与透明解密）
 type Reader struct {
-	pkg       *opcPackage
-	format    string
-	encrypted bool
-	encInfo   *EncryptionInfo
-	fontOpts  FontOptions
-	warning   WarningFunc
-	fonts     *fontCatalog
-	provider  documentProvider
-	file      *os.File
-	tempPath  string
-	mu        sync.RWMutex
-	closed    bool
+	pkg             *opcPackage
+	format          string
+	encrypted       bool
+	encInfo         *EncryptionInfo
+	fontOpts        FontOptions
+	warning         WarningFunc
+	fonts           *fontCatalog
+	provider        documentProvider
+	decCloser       io.Closer
+	file            *os.File
+	tempPath        string
+	fontBlobMu      sync.Mutex
+	publicFontBlobs map[sceneBlobRef][]byte
+	mu              sync.Mutex
+	closed          bool
+	activeReads     int
+	closeWait       chan struct{}
+	closeDone       chan struct{}
+}
+
+// readerPartReadCloser 包装Reader.OpenPart返回的部件解压流并在关闭时幂等释放Reader读引用计数
+type readerPartReadCloser struct {
+	rc      io.ReadCloser
+	reader  *Reader
+	relOnce sync.Once
 }
 
 // WithPassword 配置打开受MS-OFFCRYPTO加密保护文档的口令
@@ -233,7 +391,8 @@ type Reader struct {
 func WithPassword(pw []byte) ReaderOption {
 	cloned := bytes.Clone(pw)
 	return func(c *readerConfig) {
-		c.password = cloned
+		clear(c.password)
+		c.password = bytes.Clone(cloned)
 	}
 }
 
@@ -244,6 +403,15 @@ func WithFonts(opts FontOptions) ReaderOption {
 	cp := cloneFontOptions(opts)
 	return func(c *readerConfig) {
 		c.fontOpts = cp
+	}
+}
+
+// WithFontCache 配置跨多次文档打开与渲染共享复用的外部字体缓存句柄
+// 入参: cache 并发安全的共享字体缓存句柄
+// 返回: ReaderOption 阅读器配置项
+func WithFontCache(cache *FontCache) ReaderOption {
+	return func(c *readerConfig) {
+		c.fontCache = cache
 	}
 }
 
@@ -280,6 +448,15 @@ func WithSkipIntegrityCheck(skip bool) ReaderOption {
 func WithSkipHiddenSlides(skip bool) ReaderOption {
 	return func(c *readerConfig) {
 		c.skipHiddenSlides = skip
+	}
+}
+
+// WithIncludeNotesPages 配置打开演示文稿时是否将演讲者备注页纳入统一分页序列
+// 入参: include 是否包含演讲者备注页
+// 返回: ReaderOption 阅读器配置项
+func WithIncludeNotesPages(include bool) ReaderOption {
+	return func(c *readerConfig) {
+		c.includeNotesPages = include
 	}
 }
 
@@ -330,6 +507,51 @@ func WithSheetFilter(names ...string) ReaderOption {
 	}
 }
 
+// WithRevisionMode 配置打开Word文档时的修订痕迹视图模式（如final/original/all）
+// 入参: mode 修订视图模式名称
+// 返回: ReaderOption 阅读器配置项
+func WithRevisionMode(mode string) ReaderOption {
+	return func(c *readerConfig) {
+		c.revisionMode = mode
+	}
+}
+
+// WithShowComments 配置打开文档时是否渲染批注标记与批注气泡
+// 入参: show 是否显示批注
+// 返回: ReaderOption 阅读器配置项
+func WithShowComments(show bool) ReaderOption {
+	return func(c *readerConfig) {
+		v := show
+		c.showComments = &v
+	}
+}
+
+// WithContainerLimits 配置打开OOXML文档时的OPC容器与流式输入安全上限（零值使用默认安全值，负值表示不限）
+// 入参: limits 容器与流式读取限额配置
+// 返回: ReaderOption 阅读器配置项
+func WithContainerLimits(limits ContainerLimits) ReaderOption {
+	return func(c *readerConfig) {
+		c.limits = limits
+	}
+}
+
+// WithReaderTempDir 配置流式打开OOXML文档溢盘时使用的临时文件目录
+// 入参: dir 临时文件目录路径
+// 返回: ReaderOption 阅读器配置项
+func WithReaderTempDir(dir string) ReaderOption {
+	return func(c *readerConfig) {
+		c.tempDir = dir
+	}
+}
+
+// WithReaderDisableTempFiles 配置流式打开OOXML文档时禁止创建磁盘临时文件并受控使用内存缓冲
+// 返回: ReaderOption 阅读器配置项
+func WithReaderDisableTempFiles() ReaderOption {
+	return func(c *readerConfig) {
+		c.disableTempFiles = true
+	}
+}
+
 // WithEncryption 配置写出OOXML文档时启用的MS-OFFCRYPTO加密参数
 // 入参: opts 加密写出参数配置
 // 返回: WriteOption 写出配置项
@@ -346,14 +568,21 @@ func WithEncryption(opts EncryptionOptions) WriteOption {
 		Cipher:       opts.Cipher,
 		Chaining:     opts.Chaining,
 		Hash:         opts.Hash,
+		RSAOAEP:      opts.RSAOAEP,
 	}
 	return func(c *writeConfig) {
+		clear(c.encryption.Password)
+		next := cp
+		next.Password = bytes.Clone(cp.Password)
+		if len(cp.Certificates) > 0 {
+			next.Certificates = append([]*x509.Certificate(nil), cp.Certificates...)
+		}
 		c.encrypted = true
-		c.encryption = cp
+		c.encryption = next
 	}
 }
 
-// WithDigitalSignature 配置写出OOXML文档时签发的XML-DSig数字签名参数，可多次传入叠加多签名
+// WithDigitalSignature 配置写出OOXML文档时签发的XML-DSig/XAdES数字签名参数，可多次传入叠加多签名
 // 入参: opts 数字签名签发参数配置
 // 返回: WriteOption 写出配置项
 func WithDigitalSignature(opts DigitalSignatureOptions) WriteOption {
@@ -362,6 +591,25 @@ func WithDigitalSignature(opts DigitalSignatureOptions) WriteOption {
 		cp.Certificates = append([]*x509.Certificate(nil), opts.Certificates...)
 	}
 	cp.SignatureImage = bytes.Clone(opts.SignatureImage)
+	cp.PolicyHash = bytes.Clone(opts.PolicyHash)
+	if len(opts.EncapsulatedCerts) > 0 {
+		cp.EncapsulatedCerts = make([][]byte, len(opts.EncapsulatedCerts))
+		for i, b := range opts.EncapsulatedCerts {
+			cp.EncapsulatedCerts[i] = bytes.Clone(b)
+		}
+	}
+	if len(opts.EncapsulatedCRLs) > 0 {
+		cp.EncapsulatedCRLs = make([][]byte, len(opts.EncapsulatedCRLs))
+		for i, b := range opts.EncapsulatedCRLs {
+			cp.EncapsulatedCRLs[i] = bytes.Clone(b)
+		}
+	}
+	if len(opts.EncapsulatedOCSPs) > 0 {
+		cp.EncapsulatedOCSPs = make([][]byte, len(opts.EncapsulatedOCSPs))
+		for i, b := range opts.EncapsulatedOCSPs {
+			cp.EncapsulatedOCSPs[i] = bytes.Clone(b)
+		}
+	}
 	return func(c *writeConfig) {
 		c.signatures = append(c.signatures, cp)
 	}
@@ -371,9 +619,10 @@ func WithDigitalSignature(opts DigitalSignatureOptions) WriteOption {
 // 入参: props 文档元数据属性
 // 返回: WriteOption 写出配置项
 func WithProperties(props DocProperties) WriteOption {
+	cp := cloneDocProperties(props)
 	return func(c *writeConfig) {
 		c.hasProps = true
-		c.props = props
+		c.props = cloneDocProperties(cp)
 	}
 }
 
@@ -459,6 +708,129 @@ func WithCompressionLevel(level int) WriteOption {
 	}
 }
 
+// WithDocumentVariant 配置写出OOXML文档的主内容类型变体（document/template/macro/macroTemplate/show/macroShow/addin/slide/macroSlide）
+// 入参: variant 目标文档变体标识或扩展名
+// 返回: WriteOption 写出配置项
+func WithDocumentVariant(variant string) WriteOption {
+	return func(c *writeConfig) {
+		c.documentVariant = variant
+	}
+}
+
+// WithVBAProject 配置写出OOXML文档时嵌入的VBA宏工程二进制数据
+// 入参: data VBA宏工程原始字节
+// 返回: WriteOption 写出配置项
+func WithVBAProject(data []byte) WriteOption {
+	cloned := bytes.Clone(data)
+	return func(c *writeConfig) {
+		c.vbaProject = cloned
+	}
+}
+
+// WithStripMacros 配置写出OOXML文档时自动剥离全部VBA宏部件、VBA关系并将主内容类型降级为非宏变体
+// 返回: WriteOption 写出配置项
+func WithStripMacros() WriteOption {
+	return func(c *writeConfig) {
+		c.stripMacros = true
+	}
+}
+
+// WithThumbnail 配置写出OOXML文档时写入或清空（空data）包级缩略图部件与关系
+// 入参: data 缩略图原始字节, format 缩略图格式提示（如jpeg/png/wmf/emf，可为空自动探测）
+// 返回: WriteOption 写出配置项
+func WithThumbnail(data []byte, format string) WriteOption {
+	cloned := bytes.Clone(data)
+	return func(c *writeConfig) {
+		c.hasThumbnail = true
+		c.thumbnailData = cloned
+		c.thumbnailFormat = format
+	}
+}
+
+// WithStrictConformance 配置写出OOXML文档时是否将输出包完整转换为ISO/IEC 29500 Strict OOXML一致性格式
+// 入参: strict 是否启用Strict一致性
+// 返回: WriteOption 写出配置项
+func WithStrictConformance(strict bool) WriteOption {
+	return func(c *writeConfig) {
+		c.strictConformance = strict
+	}
+}
+
+// WithSensitivityLabels 配置写出OOXML文档时同步写入的MIP敏感度标签（写入docProps/custom.xml与customXml clbl:labelList）
+// 入参: labels 敏感度标签列表
+// 返回: WriteOption 写出配置项
+func WithSensitivityLabels(labels ...SensitivityLabel) WriteOption {
+	cloned := append([]SensitivityLabel(nil), labels...)
+	return func(c *writeConfig) {
+		c.sensitivityLabels = append(c.sensitivityLabels, cloned...)
+	}
+}
+
+// WithWriteWarning 配置写出OOXML文档期间接收无盘降级与内存溢盘阈值诊断的回调函数
+// 入参: fn 非致命诊断回调函数
+// 返回: WriteOption 写出配置项
+func WithWriteWarning(fn WarningFunc) WriteOption {
+	return func(c *writeConfig) {
+		c.warning = fn
+	}
+}
+
+// WithWriteTempDir 配置写出OOXML文档期间后处理、签名或加密暂存使用的临时文件目录
+// 入参: dir 临时文件目录路径
+// 返回: WriteOption 写出配置项
+func WithWriteTempDir(dir string) WriteOption {
+	return func(c *writeConfig) {
+		c.tempDir = dir
+	}
+}
+
+// WithWriteDisableTempFiles 配置写出OOXML文档期间禁止创建磁盘临时文件并启用受控内存降级与告警
+// 返回: WriteOption 写出配置项
+func WithWriteDisableTempFiles() WriteOption {
+	return func(c *writeConfig) {
+		c.disableTempFiles = true
+	}
+}
+
+// WithWriteMaxMemoryBytes 配置写出OOXML文档无盘降级时的内存缓冲安全字节上限（零值使用默认安全值，负值表示不限）
+// 入参: limit 内存缓冲字节上限
+// 返回: WriteOption 写出配置项
+func WithWriteMaxMemoryBytes(limit int64) WriteOption {
+	return func(c *writeConfig) {
+		c.maxMemoryBytes = limit
+	}
+}
+
+// WithDeterministic 配置写出OOXML文档启用字节级确定性打包（固定ZIP修改时间、规范字典序与确定性CustomXML UUID）
+// 入参: modTime 统一ZIP条目修改时间（零值默认使用2000-01-01T00:00:00Z）
+// 返回: WriteOption 写出配置项
+func WithDeterministic(modTime time.Time) WriteOption {
+	return func(c *writeConfig) {
+		c.deterministic = true
+		if !modTime.IsZero() {
+			c.deterministicModTime = modTime.UTC()
+		} else {
+			c.deterministicModTime = defaultDeterministicModTime
+		}
+	}
+}
+
+// WithStripPrinterSettings 配置写出OOXML文档时剥离打印机二进制配置部件及其关系以防内网打印机名与UNC路径泄露
+// 返回: WriteOption 写出配置项
+func WithStripPrinterSettings() WriteOption {
+	return func(c *writeConfig) {
+		c.stripPrinterSettings = true
+	}
+}
+
+// WithStripExternalLinks 配置写出OOXML文档时剥离全部TargetMode="External"外链关系以防外链跟踪像素与远端资源泄露
+// 返回: WriteOption 写出配置项
+func WithStripExternalLinks() WriteOption {
+	return func(c *writeConfig) {
+		c.stripExternalLinks = true
+	}
+}
+
 // applyReaderOptions 汇总阅读器选项为内部readerConfig结构
 // 入参: opts 阅读器配置项列表
 // 返回: readerConfig 汇总后的内部阅读配置
@@ -485,23 +857,51 @@ func applyWriteOptions(opts []WriteOption) writeConfig {
 	return cfg
 }
 
-// DetectFormat 探测输入流是否为MS-OFFCRYPTO加密包或DOCX/XLSX/PPTX未加密OPC文档
+// DetectFormat 探测输入流是否为MS-OFFCRYPTO加密包、IRM保护文档或DOCX/XLSX/PPTX未加密OPC文档
 // 入参: r 随机读取器, size 输入字节总长度
-// 返回: string 识别到的文档格式标识, bool 是否为加密文档, error 探测或格式错误
+// 返回: string 识别到的文档格式标识, bool 是否为加密文档, error 探测、IRM或格式错误
 func DetectFormat(r io.ReaderAt, size int64) (string, bool, error) {
+	return DetectFormatContext(context.Background(), r, size)
+}
+
+// DetectFormatContext 携带Context探测输入流是否为MS-OFFCRYPTO加密包、IRM保护文档或DOCX/XLSX/PPTX未加密OPC文档
+// 入参: ctx 取消Context, r 随机读取器, size 输入字节总长度
+// 返回: string 识别到的文档格式标识, bool 是否为加密文档, error 探测、IRM、取消或格式错误
+func DetectFormatContext(ctx context.Context, r io.ReaderAt, size int64) (string, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
 	if r == nil || size <= 0 {
 		return "", false, ErrUnsupportedFormat
 	}
 	enc, err := isEncryptedCFB(r, size)
 	if err != nil {
-		return "", false, ErrUnsupportedFormat
+		if errors.Is(err, ErrIRMProtected) {
+			return "", true, err
+		}
+		if errors.Is(err, ErrLimitExceeded) {
+			return "", false, err
+		}
+		return "", false, fmt.Errorf("%w: %w", ErrUnsupportedFormat, err)
 	}
 	if enc {
 		return "", true, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
 	pkg, err := openOPC(r, size)
 	if err != nil {
-		return "", false, fmt.Errorf("%w: %v", ErrUnsupportedFormat, err)
+		if errors.Is(err, ErrLimitExceeded) {
+			return "", false, err
+		}
+		return "", false, fmt.Errorf("%w: %w", ErrUnsupportedFormat, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", false, err
 	}
 	format := pkg.detectFormat()
 	if format == "" {
@@ -543,46 +943,82 @@ func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReaderO
 		return nil, ErrUnsupportedFormat
 	}
 	cfg := applyReaderOptions(opts)
+	defer func() {
+		clear(cfg.password)
+		cfg.password = nil
+	}()
 	enc, err := isEncryptedCFB(r, size)
 	if err != nil {
-		return nil, ErrUnsupportedFormat
+		if errors.Is(err, ErrIRMProtected) || errors.Is(err, ErrLimitExceeded) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %w", ErrUnsupportedFormat, err)
 	}
 	srcRA := r
 	srcSize := size
 	encrypted := false
 	var encInfo *EncryptionInfo
+	var decCloser io.Closer
+	closeDec := func() {
+		if decCloser != nil {
+			_ = decCloser.Close()
+			decCloser = nil
+		}
+	}
 	if enc {
 		decRA, plainSize, info, derr := decryptOOXMLWithKeyContext(ctx, r, size, cfg.password, cfg.decryptionKey, cfg.skipIntegrity)
+		clear(cfg.password)
+		cfg.password = nil
 		if derr != nil {
 			return nil, derr
 		}
+		if c, ok := decRA.(io.Closer); ok {
+			decCloser = c
+		}
 		if err := ctx.Err(); err != nil {
+			closeDec()
 			return nil, err
 		}
 		srcRA = decRA
 		srcSize = plainSize
 		encrypted = true
 		encInfo = info
+	} else {
+		clear(cfg.password)
+		cfg.password = nil
 	}
-	pkg, err := openOPC(srcRA, srcSize)
+	pkg, err := openOPCWithLimits(srcRA, srcSize, cfg.limits)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrUnsupportedFormat, err)
+		closeDec()
+		if errors.Is(err, ErrLimitExceeded) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %w", ErrUnsupportedFormat, err)
 	}
 	pkg.warning = cfg.warning
 	pkg.strict = cfg.strict
 	if cfg.strict {
 		if err := pkg.validateStrict(); err != nil {
+			closeDec()
 			return nil, err
 		}
 	}
 	format := pkg.detectFormat()
 	if format == "" {
+		closeDec()
 		return nil, ErrUnsupportedFormat
 	}
 	if err := ctx.Err(); err != nil {
+		closeDec()
 		return nil, err
 	}
-	fonts := newFontCatalogWithOptions(cfg.fontOpts, cfg.warning)
+	var fonts *fontCatalog
+	if cfg.fontCache != nil {
+		fonts = cfg.fontCache.catalogFor(cfg.warning)
+	}
+	if fonts == nil {
+		fonts = newFontCatalogWithOptions(cfg.fontOpts, cfg.warning)
+	}
 	cfg.sharedFonts = fonts
 	var provider documentProvider
 	switch format {
@@ -592,10 +1028,19 @@ func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReaderO
 		provider, err = newXLSXProvider(pkg, &cfg)
 	case FormatPPTX:
 		provider, err = newPPTXProvider(pkg, &cfg)
+		variant := pkg.detectVariant()
+		if (err != nil || (provider != nil && len(provider.(*pptxProvider).slidePaths) == 0)) && (variant == "slide" || variant == "macroSlide") {
+			if sp := openStandaloneSlideProvider(pkg, &cfg); sp != nil {
+				provider = sp
+				err = nil
+			}
+		}
 	default:
+		closeDec()
 		return nil, ErrUnsupportedFormat
 	}
 	if err != nil {
+		closeDec()
 		return nil, err
 	}
 	return &Reader{
@@ -607,6 +1052,7 @@ func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReaderO
 		warning:   cfg.warning,
 		fonts:     fonts,
 		provider:  provider,
+		decCloser: decCloser,
 	}, nil
 }
 
@@ -690,11 +1136,17 @@ func OpenReaderContext(ctx context.Context, r io.Reader, opts ...ReaderOption) (
 	if r == nil {
 		return nil, ErrNilArgument
 	}
+	cfg := applyReaderOptions(opts)
+	clear(cfg.password)
+	cfg.password = nil
+	maxTotalBytes := resolveContainerLimit(cfg.limits.MaxReaderTotalBytes, openReaderMaxTotalBytes)
+	maxMemBytes := resolveContainerLimit(cfg.limits.MaxReaderMemoryBytes, openReaderMaxMemBytes)
 	var memBuf bytes.Buffer
 	var tmpFile *os.File
 	var tmpPath string
 	var totalSize int64
 	spillFailed := false
+	nextMemWarn := streamMemWarnLimit
 	cleanupTmp := func() {
 		if tmpFile != nil {
 			_ = tmpFile.Close()
@@ -715,20 +1167,31 @@ func OpenReaderContext(ctx context.Context, r io.Reader, opts ...ReaderOption) (
 		n, rerr := r.Read(chunk)
 		if n > 0 {
 			emptyReads = 0
+			nextTotal := totalSize + int64(n)
+			if maxTotalBytes > 0 && nextTotal > maxTotalBytes {
+				cleanupTmp()
+				return nil, fmt.Errorf("%w: reader input size exceeds limit %d", ErrLimitExceeded, maxTotalBytes)
+			}
 			data := chunk[:n]
-			if tmpFile == nil && !spillFailed && totalSize+int64(n) > openReaderSpillLimit {
-				f, cerr := createTempFile("", "ooxgo-read-*")
-				if cerr != nil {
+			if tmpFile == nil && !spillFailed && nextTotal > openReaderSpillLimit {
+				if cfg.disableTempFiles {
 					spillFailed = true
+					emitStreamWarning(cfg.warning, "disklessFallback", "temp files disabled by option, keeping OpenReader data in memory")
 				} else {
-					tmpFile = f
-					tmpPath = f.Name()
-					if memBuf.Len() > 0 {
-						if _, werr := tmpFile.Write(memBuf.Bytes()); werr != nil {
-							cleanupTmp()
-							return nil, werr
+					f, cerr := createTempFile(cfg.tempDir, "ooxgo-read-*")
+					if cerr != nil {
+						spillFailed = true
+						emitStreamWarning(cfg.warning, "disklessFallback", fmt.Sprintf("temp file unavailable for OpenReader spill, keeping data in memory: %v", cerr))
+					} else {
+						tmpFile = f
+						tmpPath = f.Name()
+						if memBuf.Len() > 0 {
+							if _, werr := tmpFile.Write(memBuf.Bytes()); werr != nil {
+								cleanupTmp()
+								return nil, werr
+							}
+							memBuf.Reset()
 						}
-						memBuf.Reset()
 					}
 				}
 			}
@@ -738,9 +1201,17 @@ func OpenReaderContext(ctx context.Context, r io.Reader, opts ...ReaderOption) (
 					return nil, werr
 				}
 			} else {
+				if maxMemBytes > 0 && int64(memBuf.Len())+int64(n) > maxMemBytes {
+					cleanupTmp()
+					return nil, fmt.Errorf("%w: reader in-memory buffer exceeds limit %d", ErrLimitExceeded, maxMemBytes)
+				}
 				memBuf.Write(data)
+				if spillFailed && nextMemWarn > 0 && int64(memBuf.Len()) >= nextMemWarn {
+					emitStreamWarning(cfg.warning, "memorySpillThreshold", fmt.Sprintf("OpenReader in-memory buffer reached %d bytes without disk spill", memBuf.Len()))
+					nextMemWarn *= 2
+				}
 			}
-			totalSize += int64(n)
+			totalSize = nextTotal
 		} else if rerr == nil {
 			emptyReads++
 			if emptyReads >= xmlStreamMaxEmptyReads {
@@ -770,6 +1241,1881 @@ func OpenReaderContext(ctx context.Context, r io.Reader, opts ...ReaderOption) (
 	return OpenContext(ctx, bytes.NewReader(raw), int64(len(raw)), opts...)
 }
 
+// openStandaloneSlideProvider 为独立幻灯片文件(.sldx/.sldm)构造单页pptxProvider实例
+// 入参: pkg 只读OPC容器包, cfg 阅读器配置
+// 返回: documentProvider 独立幻灯片文档提供者，无法定位幻灯片部件时返回nil
+func openStandaloneSlideProvider(pkg *opcPackage, cfg *readerConfig) documentProvider {
+	if pkg == nil {
+		return nil
+	}
+	slidePath := pkg.mainPartPath()
+	if slidePath == "" || !pkg.hasPart(slidePath) {
+		return nil
+	}
+	strict := cfg != nil && cfg.strict
+	skipHidden := cfg != nil && cfg.skipHiddenSlides
+	var showComments *bool
+	if cfg != nil && cfg.showComments != nil {
+		v := *cfg.showComments
+		showComments = &v
+	}
+	return &pptxProvider{
+		pkg:              pkg,
+		strict:           strict,
+		skipHiddenSlides: skipHidden,
+		showComments:     showComments,
+		presPath:         "",
+		width:            pptxDefaultWidthPt,
+		height:           pptxDefaultHeightPt,
+		notesWidth:       pptxDefaultNotesWidthPt,
+		notesHeight:      pptxDefaultNotesHeightPt,
+		firstSlideNum:    1,
+		slidePaths:       []string{slidePath},
+		slideIDs:         []int64{256},
+		slideRIDs:        []string{"rId1"},
+		themes:           make(map[string]*pptxThemeStyle),
+		themeOverrides:   make(map[string]*pptxThemeStyle),
+		masters:          make(map[string]*pptxMaster),
+		layouts:          make(map[string]*pptxLayout),
+		slides:           make([]*pptxParsedSlide, 1),
+		fontInitCatalog:  make(map[weak.Pointer[fontCatalog]]*pptxFontInitState),
+	}
+}
+
+// isSearchWordRune 判断Unicode码点是否属于全词匹配中的单词字符
+// 入参: r Unicode码点
+// 返回: bool 是否为字母、数字或下划线
+func isSearchWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+}
+
+// canonicalFoldRune 将单个Unicode码点折叠为与Unicode SimpleFold完全一致的规范码点
+// 入参: r 原始Unicode码点
+// 返回: rune 折叠后的规范码点
+func canonicalFoldRune(r rune) rune {
+	if r < unicode.MaxASCII {
+		if r >= 'A' && r <= 'Z' {
+			return r + ('a' - 'A')
+		}
+		return r
+	}
+	best := r
+	for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+		if next < best {
+			best = next
+		}
+	}
+	if best >= 'A' && best <= 'Z' {
+		return best + ('a' - 'A')
+	}
+	return best
+}
+
+// foldSearchRunes 对Unicode码点序列执行一致的大小写折叠并记录每个折叠码点对应的原始码点下标
+// 入参: runes 原始Unicode码点切片
+// 返回: []rune 折叠后的码点切片, []int 与折叠码点等长的原始码点下标映射表
+func foldSearchRunes(runes []rune) ([]rune, []int) {
+	if len(runes) == 0 {
+		return nil, nil
+	}
+	folded := make([]rune, 0, len(runes))
+	origIdx := make([]int, 0, len(runes))
+	for i, r := range runes {
+		switch r {
+		case '\u0130':
+			folded = append(folded, 'i', '\u0307')
+			origIdx = append(origIdx, i, i)
+		case '\u00DF', '\u1E9E':
+			folded = append(folded, 's', 's')
+			origIdx = append(origIdx, i, i)
+		default:
+			folded = append(folded, canonicalFoldRune(r))
+			origIdx = append(origIdx, i)
+		}
+	}
+	return folded, origIdx
+}
+
+// sceneTextRuneRects 基于SceneText精确字形坐标计算每个Unicode字符的页内高亮矩形
+// 入参: t 场景文本图元, effMat 累积生效变换矩阵, fonts 字体目录
+// 返回: []rune 文本码点切片, []gfxgo.Rect 逐字符页内矩形切片, gfxgo.Rect 整体页内边界矩形
+func sceneTextRuneRects(t *SceneText, effMat gfxgo.Matrix, fonts *fontCatalog) ([]rune, []gfxgo.Rect, gfxgo.Rect) {
+	runes := []rune(t.Text)
+	if len(runes) == 0 {
+		return nil, nil, gfxgo.Rect{}
+	}
+	size := t.FontSize
+	if size <= 0 {
+		size = 12.0
+	}
+	height := t.Height
+	if height <= 0 {
+		height = size * 1.2
+	}
+	width := t.Width
+	if width <= 0 {
+		width = size * 0.5 * float64(len(runes))
+	}
+	hasMat := !effMat.IsZero() && !effMat.IsIdentity()
+	vMode := t.VerticalMode
+	if t.Vertical && vMode == "" {
+		vMode = "eaVert"
+	}
+	isStackVert := t.Vertical && isVerticalStackMode(vMode)
+	rects := make([]gfxgo.Rect, len(runes))
+	if isStackVert {
+		step := height / float64(len(runes))
+		if step <= 0 {
+			step = size * 1.12
+		}
+		colW := width
+		if colW <= 0 {
+			colW = size
+		}
+		for i := range runes {
+			rc := gfxgo.Rect{
+				Min: gfxgo.Pt(t.X, t.Y+float64(i)*step),
+				Max: gfxgo.Pt(t.X+colW, t.Y+float64(i+1)*step),
+			}
+			if hasMat {
+				rc = rc.Transform(effMat)
+			}
+			rects[i] = rc
+		}
+		all := gfxgo.RectXYWH(t.X, t.Y, colW, height)
+		if hasMat {
+			all = all.Transform(effMat)
+		}
+		return runes, rects, all
+	}
+	glyphs := t.Glyphs
+	if len(glyphs) == 0 && fonts != nil {
+		built := buildSceneTextWithOpenType(fonts, t.X, t.Y, size, t.FontFamily, t.Weight, t.Bold, t.Italic, t.Color, t.Text, t.OpenType)
+		glyphs = built.Glyphs
+	}
+	scaleX := t.CharScaleX
+	if scaleX <= 0 {
+		scaleX = 1.0
+	}
+	if len(glyphs) > 0 {
+		gStart := make([]float64, len(glyphs))
+		gEnd := make([]float64, len(glyphs))
+		spacingAcc := 0.0
+		seenBase := false
+		for i := range glyphs {
+			g := &glyphs[i]
+			isMark := isCombiningMarkRune(g.Rune)
+			if !isMark {
+				if seenBase {
+					spacingAcc += t.CharSpacing
+				}
+				seenBase = true
+			}
+			x0 := t.X + g.X*scaleX + spacingAcc
+			adv := g.Advance * scaleX
+			gStart[i] = x0
+			gEnd[i] = x0 + adv
+		}
+		for i := range glyphs {
+			if gEnd[i] <= gStart[i] {
+				nextX := t.X + width
+				for j := i + 1; j < len(glyphs); j++ {
+					if gStart[j] > gStart[i] {
+						nextX = gStart[j]
+						break
+					}
+				}
+				if nextX > gStart[i] {
+					gEnd[i] = nextX
+				} else {
+					gEnd[i] = gStart[i] + width/float64(len(runes))
+				}
+			}
+		}
+		if rStart, rEnd, ok := alignGlyphClustersToLogicalRunes(runes, glyphs, gStart, gEnd, t.X, width); ok {
+			for i := range runes {
+				rc := gfxgo.Rect{
+					Min: gfxgo.Pt(rStart[i], t.Y),
+					Max: gfxgo.Pt(rEnd[i], t.Y+height),
+				}
+				if hasMat {
+					rc = rc.Transform(effMat)
+				}
+				rects[i] = rc
+			}
+		} else if len(glyphs) == len(runes) {
+			for i := range runes {
+				rc := gfxgo.Rect{
+					Min: gfxgo.Pt(gStart[i], t.Y),
+					Max: gfxgo.Pt(gEnd[i], t.Y+height),
+				}
+				if hasMat {
+					rc = rc.Transform(effMat)
+				}
+				rects[i] = rc
+			}
+		} else {
+			assigned := make([]bool, len(runes))
+			rStart := make([]float64, len(runes))
+			rEnd := make([]float64, len(runes))
+			gi := 0
+			for ri, ch := range runes {
+				for gi < len(glyphs) && glyphs[gi].Rune != 0 && glyphs[gi].Rune != ch && isCombiningMarkRune(glyphs[gi].Rune) {
+					gi++
+				}
+				if gi < len(glyphs) && (glyphs[gi].Rune == ch || glyphs[gi].Rune == 0) {
+					rStart[ri] = gStart[gi]
+					rEnd[ri] = gEnd[gi]
+					assigned[ri] = true
+					gi++
+				}
+			}
+			for ri := 0; ri < len(runes); {
+				if assigned[ri] {
+					ri++
+					continue
+				}
+				endRun := ri + 1
+				for endRun < len(runes) && !assigned[endRun] {
+					endRun++
+				}
+				leftX := t.X
+				if ri > 0 {
+					leftX = rEnd[ri-1]
+				}
+				rightX := t.X + width
+				if endRun < len(runes) {
+					rightX = rStart[endRun]
+				}
+				if rightX < leftX {
+					rightX = leftX
+				}
+				segW := (rightX - leftX) / float64(endRun-ri)
+				for k := ri; k < endRun; k++ {
+					rStart[k] = leftX + float64(k-ri)*segW
+					rEnd[k] = leftX + float64(k-ri+1)*segW
+				}
+				ri = endRun
+			}
+			for i := range runes {
+				rc := gfxgo.Rect{
+					Min: gfxgo.Pt(rStart[i], t.Y),
+					Max: gfxgo.Pt(rEnd[i], t.Y+height),
+				}
+				if hasMat {
+					rc = rc.Transform(effMat)
+				}
+				rects[i] = rc
+			}
+		}
+	} else {
+		step := width / float64(len(runes))
+		for i := range runes {
+			rc := gfxgo.Rect{
+				Min: gfxgo.Pt(t.X+float64(i)*step, t.Y),
+				Max: gfxgo.Pt(t.X+float64(i+1)*step, t.Y+height),
+			}
+			if hasMat {
+				rc = rc.Transform(effMat)
+			}
+			rects[i] = rc
+		}
+	}
+	all := gfxgo.RectXYWH(t.X, t.Y, width, height)
+	if hasMat {
+		all = all.Transform(effMat)
+	}
+	return runes, rects, all
+}
+
+// collectPageSearchLines 将单页PageScene中的全部SceneText图元按视觉行聚类并拼接为连续搜索行序列
+// 入参: scene 目标页面场景, fonts 字体目录
+// 返回: []sceneSearchLine 视觉行序列
+func collectPageSearchLines(scene *PageScene, fonts *fontCatalog) []sceneSearchLine {
+	if scene == nil || len(scene.Elements) == 0 {
+		return nil
+	}
+	matStack := make([]gfxgo.Matrix, 0, 8)
+	curMat := gfxgo.Identity()
+	var spans []sceneSearchSpan
+	for _, el := range scene.Elements {
+		switch el.Kind {
+		case SceneElementGroupPush:
+			matStack = append(matStack, curMat)
+			if el.Group != nil && !el.Group.Matrix.IsZero() && !el.Group.Matrix.IsIdentity() {
+				curMat = curMat.Mul(el.Group.Matrix)
+			}
+		case SceneElementGroupPop:
+			if len(matStack) > 0 {
+				curMat = matStack[len(matStack)-1]
+				matStack = matStack[:len(matStack)-1]
+			}
+		case SceneElementText:
+			if el.Text == nil || el.Text.Text == "" {
+				continue
+			}
+			t := el.Text
+			effMat := curMat
+			if !t.Matrix.IsZero() && !t.Matrix.IsIdentity() {
+				effMat = effMat.Mul(t.Matrix)
+			}
+			if t.Vertical && isVerticalRotateMode(t.VerticalMode) {
+				effMat = effMat.Mul(verticalRotateMatrix(t))
+			}
+			runes, rects, bounds := sceneTextRuneRects(t, effMat, fonts)
+			if len(runes) == 0 {
+				continue
+			}
+			effSize := t.FontSize
+			if effSize <= 0 {
+				effSize = 12.0
+			}
+			if !effMat.IsZero() && !effMat.IsIdentity() {
+				ap := effMat.AffineParams()
+				if sy := math.Hypot(ap[2], ap[3]); sy > 1e-6 {
+					effSize *= sy
+				}
+			}
+			spans = append(spans, sceneSearchSpan{
+				runes:    runes,
+				rects:    rects,
+				bounds:   bounds,
+				fontSize: effSize,
+				isVert:   t.Vertical,
+				tableID:  t.TableID,
+				tableRow: t.TableRow,
+				tableCol: t.TableCol,
+				order:    len(spans),
+			})
+		}
+	}
+	if len(spans) == 0 {
+		return nil
+	}
+	type lineGroup struct {
+		spans  []sceneSearchSpan
+		refY   float64
+		refX   float64
+		refH   float64
+		refW   float64
+		isVert bool
+	}
+	var groups []lineGroup
+	for _, sp := range spans {
+		spMidY := (sp.bounds.Min.Y + sp.bounds.Max.Y) * 0.5
+		spMidX := (sp.bounds.Min.X + sp.bounds.Max.X) * 0.5
+		spH := sp.bounds.Max.Y - sp.bounds.Min.Y
+		spW := sp.bounds.Max.X - sp.bounds.Min.X
+		matched := -1
+		for gi := len(groups) - 1; gi >= 0; gi-- {
+			g := &groups[gi]
+			if g.isVert != sp.isVert {
+				continue
+			}
+			if !sp.isVert {
+				tol := math.Max(math.Min(g.refH, spH)*0.5, 4.0)
+				if math.Abs(spMidY-g.refY) <= tol {
+					matched = gi
+					break
+				}
+			} else {
+				tol := math.Max(math.Min(g.refW, spW)*0.5, 4.0)
+				if math.Abs(spMidX-g.refX) <= tol {
+					matched = gi
+					break
+				}
+			}
+		}
+		if matched >= 0 {
+			g := &groups[matched]
+			g.spans = append(g.spans, sp)
+			if spH > g.refH {
+				g.refH = spH
+			}
+			if spW > g.refW {
+				g.refW = spW
+			}
+		} else {
+			groups = append(groups, lineGroup{
+				spans:  []sceneSearchSpan{sp},
+				refY:   spMidY,
+				refX:   spMidX,
+				refH:   spH,
+				refW:   spW,
+				isVert: sp.isVert,
+			})
+		}
+	}
+	lines := make([]sceneSearchLine, 0, len(groups))
+	for _, g := range groups {
+		if len(g.spans) > 1 {
+			sort.SliceStable(g.spans, func(i, j int) bool {
+				if !g.isVert {
+					if math.Abs(g.spans[i].bounds.Min.X-g.spans[j].bounds.Min.X) > 0.5 {
+						return g.spans[i].bounds.Min.X < g.spans[j].bounds.Min.X
+					}
+					return g.spans[i].order < g.spans[j].order
+				}
+				if math.Abs(g.spans[i].bounds.Min.Y-g.spans[j].bounds.Min.Y) > 0.5 {
+					return g.spans[i].bounds.Min.Y < g.spans[j].bounds.Min.Y
+				}
+				return g.spans[i].order < g.spans[j].order
+			})
+		}
+		var line sceneSearchLine
+		line.isVert = g.isVert
+		for si, sp := range g.spans {
+			if si > 0 {
+				prev := g.spans[si-1]
+				needSep := false
+				if prev.tableID != "" && sp.tableID == prev.tableID && (prev.tableRow != sp.tableRow || prev.tableCol != sp.tableCol) {
+					needSep = true
+				} else if !g.isVert {
+					gap := sp.bounds.Min.X - prev.bounds.Max.X
+					avgFS := (prev.fontSize + sp.fontSize) * 0.5
+					if gap > math.Max(avgFS*0.6, 6.0) {
+						lastPrev := prev.runes[len(prev.runes)-1]
+						firstCur := sp.runes[0]
+						if !unicode.IsSpace(lastPrev) && !unicode.IsSpace(firstCur) {
+							needSep = true
+						}
+					}
+				}
+				if needSep {
+					line.runes = append(line.runes, ' ')
+					line.rects = append(line.rects, gfxgo.Rect{})
+				}
+			}
+			line.runes = append(line.runes, sp.runes...)
+			line.rects = append(line.rects, sp.rects...)
+		}
+		lines = append(lines, line)
+	}
+	return lines
+}
+
+// mergeSearchMatchRects 将命中区间内的逐字符矩形合并为连续紧致的高亮矩形列表
+// 入参: rects 命中字符矩形切片, isVert 是否为竖排视觉行
+// 返回: []gfxgo.Rect 合并后的高亮矩形列表
+func mergeSearchMatchRects(rects []gfxgo.Rect, isVert bool) []gfxgo.Rect {
+	var out []gfxgo.Rect
+	for _, rc := range rects {
+		if rc.Empty() {
+			continue
+		}
+		if len(out) == 0 {
+			out = append(out, rc)
+			continue
+		}
+		last := &out[len(out)-1]
+		if !isVert {
+			lastH := last.Max.Y - last.Min.Y
+			rcH := rc.Max.Y - rc.Min.Y
+			tolY := math.Max(math.Min(lastH, rcH)*0.5, 3.0)
+			tolGap := math.Max(math.Max(lastH, rcH)*1.2, 12.0)
+			if math.Abs(last.Min.Y-rc.Min.Y) <= tolY && math.Abs(last.Max.Y-rc.Max.Y) <= tolY && rc.Min.X >= last.Min.X-2.0 && rc.Min.X-last.Max.X <= tolGap {
+				*last = last.Union(rc)
+				continue
+			}
+		} else {
+			lastW := last.Max.X - last.Min.X
+			rcW := rc.Max.X - rc.Min.X
+			tolX := math.Max(math.Min(lastW, rcW)*0.5, 3.0)
+			tolGap := math.Max(math.Max(lastW, rcW)*1.2, 12.0)
+			if math.Abs(last.Min.X-rc.Min.X) <= tolX && math.Abs(last.Max.X-rc.Max.X) <= tolX && rc.Min.Y >= last.Min.Y-2.0 && rc.Min.Y-last.Max.Y <= tolGap {
+				*last = last.Union(rc)
+				continue
+			}
+		}
+		out = append(out, rc)
+	}
+	return out
+}
+
+// searchPageScene 在单页矢量场景的视觉行中执行字面/正则/忽略大小写/全词搜索并收集精确高亮矩形
+// 入参: scene 目标页面场景, fonts 字体目录, page 0基页码, qRunes 预处理字面码点切片, re 已编译正则对象, opt 搜索选项, nextIdx 全局匹配序号指针, out 命中结果输出切片指针
+func searchPageScene(scene *PageScene, fonts *fontCatalog, page int, qRunes []rune, re *regexp.Regexp, opt SearchOptions, nextIdx *int, out *[]SearchMatch) {
+	lines := collectPageSearchLines(scene, fonts)
+	if len(lines) == 0 {
+		return
+	}
+	checkWholeWord := func(runes []rune, start, end int) bool {
+		if !opt.WholeWord || start >= end {
+			return true
+		}
+		if isSearchWordRune(runes[start]) && start > 0 && isSearchWordRune(runes[start-1]) {
+			return false
+		}
+		if isSearchWordRune(runes[end-1]) && end < len(runes) && isSearchWordRune(runes[end]) {
+			return false
+		}
+		return true
+	}
+	for _, line := range lines {
+		if opt.MaxMatches > 0 && len(*out) >= opt.MaxMatches {
+			return
+		}
+		if len(line.runes) == 0 {
+			continue
+		}
+		if re != nil {
+			lineStr := string(line.runes)
+			byteToRune := make([]int, len(lineStr)+1)
+			rIdx := 0
+			for bIdx := range lineStr {
+				byteToRune[bIdx] = rIdx
+				rIdx++
+			}
+			byteToRune[len(lineStr)] = len(line.runes)
+			locs := re.FindAllStringIndex(lineStr, -1)
+			for _, loc := range locs {
+				if opt.MaxMatches > 0 && len(*out) >= opt.MaxMatches {
+					return
+				}
+				if loc[0] >= loc[1] {
+					continue
+				}
+				rs, reIdx := byteToRune[loc[0]], byteToRune[loc[1]]
+				if !checkWholeWord(line.runes, rs, reIdx) {
+					continue
+				}
+				*out = append(*out, SearchMatch{
+					Page:       page,
+					Text:       string(line.runes[rs:reIdx]),
+					Rects:      mergeSearchMatchRects(line.rects[rs:reIdx], line.isVert),
+					MatchIndex: *nextIdx,
+				})
+				*nextIdx++
+			}
+			continue
+		}
+		qLen := len(qRunes)
+		if qLen == 0 {
+			continue
+		}
+		if opt.CaseSensitive {
+			if len(line.runes) < qLen {
+				continue
+			}
+			for pos := 0; pos <= len(line.runes)-qLen; {
+				if opt.MaxMatches > 0 && len(*out) >= opt.MaxMatches {
+					return
+				}
+				matched := true
+				for k := 0; k < qLen; k++ {
+					if line.runes[pos+k] != qRunes[k] {
+						matched = false
+						break
+					}
+				}
+				if !matched {
+					pos++
+					continue
+				}
+				end := pos + qLen
+				if !checkWholeWord(line.runes, pos, end) {
+					pos++
+					continue
+				}
+				*out = append(*out, SearchMatch{
+					Page:       page,
+					Text:       string(line.runes[pos:end]),
+					Rects:      mergeSearchMatchRects(line.rects[pos:end], line.isVert),
+					MatchIndex: *nextIdx,
+				})
+				*nextIdx++
+				pos = end
+			}
+			continue
+		}
+		foldedLine, origIdx := foldSearchRunes(line.runes)
+		if len(foldedLine) < qLen {
+			continue
+		}
+		for pos := 0; pos <= len(foldedLine)-qLen; {
+			if opt.MaxMatches > 0 && len(*out) >= opt.MaxMatches {
+				return
+			}
+			if pos > 0 && origIdx[pos] == origIdx[pos-1] {
+				pos++
+				continue
+			}
+			matched := true
+			for k := 0; k < qLen; k++ {
+				if foldedLine[pos+k] != qRunes[k] {
+					matched = false
+					break
+				}
+			}
+			if !matched {
+				pos++
+				continue
+			}
+			end := pos + qLen
+			if end < len(foldedLine) && origIdx[end] == origIdx[end-1] {
+				pos++
+				continue
+			}
+			origStart := origIdx[pos]
+			origEnd := origIdx[end-1] + 1
+			if !checkWholeWord(line.runes, origStart, origEnd) {
+				pos++
+				continue
+			}
+			*out = append(*out, SearchMatch{
+				Page:       page,
+				Text:       string(line.runes[origStart:origEnd]),
+				Rects:      mergeSearchMatchRects(line.rects[origStart:origEnd], line.isVert),
+				MatchIndex: *nextIdx,
+			})
+			*nextIdx++
+			pos = end
+		}
+	}
+}
+
+// summarizeChartForStructuredBlock 将Chart模型的标题与系列数据汇总为可读语义文本
+// 入参: ch 图表模型指针
+// 返回: string 汇总后的图表语义文本
+func summarizeChartForStructuredBlock(ch *Chart) string {
+	if ch == nil {
+		return ""
+	}
+	var sb strings.Builder
+	if t := strings.TrimSpace(ch.Title); t != "" {
+		sb.WriteString(t)
+	}
+	for _, s := range ch.Series {
+		var parts []string
+		if name := strings.TrimSpace(s.Name); name != "" {
+			parts = append(parts, name)
+		}
+		if len(s.Categories) > 0 {
+			parts = append(parts, strings.Join(s.Categories, ", "))
+		}
+		if len(s.Values) > 0 {
+			vals := make([]string, len(s.Values))
+			for i, v := range s.Values {
+				vals[i] = fmt.Sprintf("%g", v)
+			}
+			parts = append(parts, strings.Join(vals, ", "))
+		}
+		if len(parts) > 0 {
+			if sb.Len() > 0 {
+				sb.WriteByte('\n')
+			}
+			sb.WriteString(strings.Join(parts, ": "))
+		}
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+// extractSmartArtPartsPlainText 从SmartArtParts的DataXML或DrawingXML中按顺序提取全部节点纯文本
+// 入参: parts SmartArt自包含部件包指针
+// 返回: string 提取后的节点文本（换行分隔）
+func extractSmartArtPartsPlainText(parts *SmartArtParts) string {
+	if parts == nil {
+		return ""
+	}
+	raw := parts.DataXML
+	if len(raw) == 0 {
+		raw = parts.DrawingXML
+	}
+	if len(raw) == 0 {
+		return ""
+	}
+	sc := newXMLScanner(raw)
+	var lines []string
+	var cur strings.Builder
+	inPara := false
+	for sc.next() {
+		switch sc.kind {
+		case xmlStart:
+			if sc.isLocal("p") {
+				cur.Reset()
+				inPara = true
+			} else if sc.isLocal("t") {
+				txt := sc.readElementText()
+				if inPara {
+					cur.WriteString(txt)
+				} else if tr := strings.TrimSpace(txt); tr != "" {
+					lines = append(lines, tr)
+				}
+			}
+		case xmlEnd:
+			if sc.isLocal("p") && inPara {
+				if tr := strings.TrimSpace(cur.String()); tr != "" {
+					lines = append(lines, tr)
+				}
+				cur.Reset()
+				inPara = false
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// resolveWordBlockKind 解析WordBlock有效类型，未显式填写Kind时按非空子块字段自动推断
+// 入参: blk Word块结构
+// 返回: string 规范块类型名称
+func resolveWordBlockKind(blk WordBlock) string {
+	if blk.Kind != "" {
+		return blk.Kind
+	}
+	switch {
+	case blk.Paragraph != nil:
+		return "paragraph"
+	case blk.Table != nil:
+		return "table"
+	case blk.SDT != nil:
+		return "sdt"
+	case blk.AltChunk != nil:
+		return "altChunk"
+	default:
+		return ""
+	}
+}
+
+// docxStructuredBlocksPlainText 按指定修订模式提取WordBlock序列纯文本并兼容未显式填写Kind的手工构造块
+// 入参: blocks Word块序列, revMode 修订显示模式
+// 返回: string 汇总纯文本
+func docxStructuredBlocksPlainText(blocks []WordBlock, revMode string) string {
+	var sb strings.Builder
+	for _, blk := range blocks {
+		switch resolveWordBlockKind(blk) {
+		case "paragraph":
+			if blk.Paragraph != nil {
+				if sb.Len() > 0 {
+					sb.WriteByte('\n')
+				}
+				sb.WriteString(docxParagraphPlainTextWithMode(blk.Paragraph, revMode))
+			}
+		case "table":
+			if blk.Table != nil {
+				for _, row := range blk.Table.Rows {
+					if sb.Len() > 0 {
+						sb.WriteByte('\n')
+					}
+					firstCell := true
+					for _, cell := range row.Cells {
+						if cell.VMergeContinue {
+							continue
+						}
+						if !firstCell {
+							sb.WriteByte('\t')
+						}
+						firstCell = false
+						sb.WriteString(strings.ReplaceAll(docxStructuredBlocksPlainText(cell.Blocks, revMode), "\n", " "))
+					}
+				}
+			}
+		case "sdt":
+			if blk.SDT != nil && len(blk.SDT.Blocks) > 0 {
+				if st := docxStructuredBlocksPlainText(blk.SDT.Blocks, revMode); st != "" {
+					if sb.Len() > 0 {
+						sb.WriteByte('\n')
+					}
+					sb.WriteString(st)
+				}
+			}
+		case "altChunk":
+			if blk.AltChunk != nil && len(blk.AltChunk.Blocks) > 0 {
+				if st := docxStructuredBlocksPlainText(blk.AltChunk.Blocks, revMode); st != "" {
+					if sb.Len() > 0 {
+						sb.WriteByte('\n')
+					}
+					sb.WriteString(st)
+				}
+			}
+		}
+	}
+	return sb.String()
+}
+
+// docxParagraphNonMathTextWithMode 提取DOCX段落中除OMML数学公式外的可见纯文本与首条超链接，避免与独立math语义块重复
+// 入参: p Word段落指针, revMode 修订显示模式
+// 返回: string 不含公式的纯文本, string 段落中发现的首条超链接URI
+func docxParagraphNonMathTextWithMode(p *WordParagraph, revMode string) (string, string) {
+	if p == nil {
+		return "", ""
+	}
+	var sb strings.Builder
+	firstLink := ""
+	if p.ListLabel != "" {
+		sb.WriteString(p.ListLabel)
+		if p.ListSuffix == "tab" && !strings.HasSuffix(p.ListLabel, "\t") && !strings.HasSuffix(p.ListLabel, " ") {
+			sb.WriteByte(' ')
+		}
+	}
+	var visitRuns func(runs []WordRun)
+	visitRuns = func(runs []WordRun) {
+		for _, r := range runs {
+			if !docxRunVisible(r, revMode) {
+				continue
+			}
+			if firstLink == "" && r.LinkURI != "" {
+				firstLink = r.LinkURI
+			}
+			if r.SDT != nil {
+				visitRuns(r.SDT.Runs)
+				continue
+			}
+			if r.Tab || r.PTab != nil {
+				sb.WriteByte('\t')
+			}
+			if r.Text != "" {
+				sb.WriteString(r.Text)
+			}
+			if r.Ruby != nil {
+				for _, br := range r.Ruby.Base {
+					sb.WriteString(br.Text)
+				}
+			}
+			if r.Break || r.PageBreak || r.ColumnBreak {
+				sb.WriteByte('\n')
+			}
+		}
+	}
+	visitRuns(p.Runs)
+	return strings.TrimSpace(sb.String()), firstLink
+}
+
+// appendDOCXShapeStructuredBlocks 递归从WordShape及其子形状/图表/SmartArt/文本框提取语义块
+// 入参: sh Word形状指针, revMode 修订显示模式, loc 位置标识, out 语义块输出切片指针
+func appendDOCXShapeStructuredBlocks(sh *WordShape, revMode, loc string, out *[]StructuredBlock) {
+	if sh == nil {
+		return
+	}
+	if len(sh.Blocks) > 0 {
+		appendDOCXStructuredBlocks(sh.Blocks, revMode, loc, out)
+	} else if len(sh.Paragraphs) > 0 {
+		blks := make([]WordBlock, len(sh.Paragraphs))
+		for i := range sh.Paragraphs {
+			p := sh.Paragraphs[i]
+			blks[i] = WordBlock{Kind: "paragraph", Paragraph: &p}
+		}
+		appendDOCXStructuredBlocks(blks, revMode, loc, out)
+	}
+	for _, ch := range sh.ChildCharts {
+		if ch != nil {
+			txt := summarizeChartForStructuredBlock(ch.Chart)
+			if txt == "" {
+				txt = strings.TrimSpace(ch.Alt)
+			}
+			if txt != "" {
+				*out = append(*out, StructuredBlock{Type: "chart", Text: txt, Location: loc})
+			}
+		}
+	}
+	for _, sa := range sh.ChildSmartArts {
+		if sa != nil {
+			txt := extractSmartArtPartsPlainText(sa.Parts)
+			if txt == "" {
+				txt = strings.TrimSpace(sa.Alt)
+			}
+			if txt != "" {
+				*out = append(*out, StructuredBlock{Type: "smartart", Text: txt, Location: loc})
+			}
+		}
+	}
+	for _, img := range sh.ChildImages {
+		if img != nil {
+			if alt := strings.TrimSpace(img.Alt); alt != "" {
+				*out = append(*out, StructuredBlock{Type: "image", Text: alt, Location: loc})
+			}
+		}
+	}
+	for _, child := range sh.Children {
+		appendDOCXShapeStructuredBlocks(child, revMode, loc, out)
+	}
+}
+
+// appendDOCXStructuredBlocks 递归遍历WordBlock序列提取标题、段落、列表、合并格对齐表格、数学公式、图表、SmartArt与图像Alt语义块
+// 入参: blocks Word块序列, revMode 修订显示模式, loc 位置标识, out 语义块输出切片指针
+func appendDOCXStructuredBlocks(blocks []WordBlock, revMode, loc string, out *[]StructuredBlock) {
+	for _, blk := range blocks {
+		switch resolveWordBlockKind(blk) {
+		case "paragraph":
+			p := blk.Paragraph
+			if p == nil {
+				continue
+			}
+			if p.MathPara != nil {
+				*out = append(*out, StructuredBlock{
+					Type:     "math",
+					Text:     strings.TrimSpace(p.MathPara.PlainText()),
+					Location: loc,
+					MathXML:  string(p.MathPara.RawXML),
+				})
+			}
+			var visitRunObjects func(runs []WordRun)
+			visitRunObjects = func(runs []WordRun) {
+				for _, run := range runs {
+					if !docxRunVisible(run, revMode) {
+						continue
+					}
+					if run.SDT != nil {
+						visitRunObjects(run.SDT.Runs)
+						continue
+					}
+					if run.Math != nil {
+						*out = append(*out, StructuredBlock{
+							Type:     "math",
+							Text:     strings.TrimSpace(run.Math.PlainText()),
+							Location: loc,
+							MathXML:  string(run.Math.RawXML),
+						})
+					}
+					if run.Chart != nil {
+						txt := summarizeChartForStructuredBlock(run.Chart.Chart)
+						if txt == "" {
+							txt = strings.TrimSpace(run.Chart.Alt)
+						}
+						if txt != "" {
+							*out = append(*out, StructuredBlock{Type: "chart", Text: txt, Location: loc})
+						}
+					}
+					if run.SmartArt != nil {
+						txt := extractSmartArtPartsPlainText(run.SmartArt.Parts)
+						if txt == "" {
+							txt = strings.TrimSpace(run.SmartArt.Alt)
+						}
+						if txt != "" {
+							*out = append(*out, StructuredBlock{Type: "smartart", Text: txt, Location: loc})
+						}
+					}
+					if run.Shape != nil {
+						appendDOCXShapeStructuredBlocks(run.Shape, revMode, loc, out)
+					}
+					if run.Image != nil {
+						if alt := strings.TrimSpace(run.Image.Alt); alt != "" {
+							*out = append(*out, StructuredBlock{Type: "image", Text: alt, Location: loc})
+						}
+					}
+					if run.VML != nil {
+						for _, blks := range run.VML.textBoxes {
+							appendDOCXStructuredBlocks(blks, revMode, loc, out)
+						}
+					}
+				}
+			}
+			visitRunObjects(p.Runs)
+			txt, linkURI := docxParagraphNonMathTextWithMode(p, revMode)
+			if txt == "" {
+				continue
+			}
+			if p.OutlineLevel > 0 {
+				*out = append(*out, StructuredBlock{
+					Type:     "heading",
+					Text:     txt,
+					Level:    p.OutlineLevel,
+					Location: loc,
+					LinkURI:  linkURI,
+				})
+			} else if p.ListID > 0 || p.ListLabel != "" {
+				*out = append(*out, StructuredBlock{
+					Type:     "list",
+					Text:     txt,
+					Level:    p.ListLevel + 1,
+					Location: loc,
+					LinkURI:  linkURI,
+					ListItem: p.ListLabel,
+				})
+			} else {
+				*out = append(*out, StructuredBlock{
+					Type:     "paragraph",
+					Text:     txt,
+					Location: loc,
+					LinkURI:  linkURI,
+				})
+			}
+		case "table":
+			tbl := blk.Table
+			if tbl == nil || len(tbl.Rows) == 0 {
+				continue
+			}
+			numCols := len(tbl.ColWidths)
+			for _, row := range tbl.Rows {
+				c := max(row.GridBefore, 0)
+				for _, cell := range row.Cells {
+					span := cell.ColSpan
+					if span < 1 {
+						span = 1
+					}
+					c += span
+				}
+				if c > numCols {
+					numCols = c
+				}
+			}
+			if numCols <= 0 {
+				continue
+			}
+			var headers []string
+			rows := make([][]string, len(tbl.Rows))
+			rowSpans := make([][]int, len(tbl.Rows))
+			colSpans := make([][]int, len(tbl.Rows))
+			hasMerge := false
+			vMergeAnchor := make([]int, numCols)
+			for ci := range vMergeAnchor {
+				vMergeAnchor[ci] = -1
+			}
+			var sb strings.Builder
+			for ri, row := range tbl.Rows {
+				cells := make([]string, numCols)
+				rs := make([]int, numCols)
+				cs := make([]int, numCols)
+				col := max(row.GridBefore, 0)
+				for _, cell := range row.Cells {
+					span := cell.ColSpan
+					if span < 1 {
+						span = 1
+					}
+					if span > 1 {
+						hasMerge = true
+					}
+					if col >= numCols {
+						break
+					}
+					if col+span > numCols {
+						span = numCols - col
+					}
+					if cell.VMergeContinue {
+						hasMerge = true
+						if anchor := vMergeAnchor[col]; anchor >= 0 && anchor < ri {
+							rowSpans[anchor][col]++
+						}
+					} else {
+						cells[col] = strings.TrimSpace(docxStructuredBlocksPlainText(cell.Blocks, revMode))
+						rs[col] = max(cell.RowSpan, 1)
+						if rs[col] > 1 {
+							hasMerge = true
+						}
+						cs[col] = span
+						for k := col; k < col+span; k++ {
+							vMergeAnchor[k] = ri
+						}
+					}
+					col += span
+				}
+				for ci := col; ci < numCols; ci++ {
+					vMergeAnchor[ci] = -1
+				}
+				if ri == 0 && row.IsHeader {
+					headers = append([]string(nil), cells...)
+				}
+				rows[ri] = cells
+				rowSpans[ri] = rs
+				colSpans[ri] = cs
+				if sb.Len() > 0 {
+					sb.WriteByte('\n')
+				}
+				sb.WriteString(strings.Join(cells, "\t"))
+			}
+			dataRows := rows
+			bodyRowSpans := rowSpans
+			bodyColSpans := colSpans
+			if len(headers) > 0 {
+				if len(rows) > 1 {
+					dataRows = rows[1:]
+					bodyRowSpans = rowSpans[1:]
+					bodyColSpans = colSpans[1:]
+				} else {
+					dataRows = nil
+					bodyRowSpans = nil
+					bodyColSpans = nil
+				}
+			}
+			tb := StructuredBlock{
+				Type:     "table",
+				Text:     sb.String(),
+				Location: loc,
+				Headers:  headers,
+				Rows:     dataRows,
+			}
+			if hasMerge && len(dataRows) > 0 {
+				tb.RowSpans = bodyRowSpans
+				tb.ColSpans = bodyColSpans
+			}
+			*out = append(*out, tb)
+		case "sdt":
+			if blk.SDT != nil {
+				appendDOCXStructuredBlocks(blk.SDT.Blocks, revMode, loc, out)
+			}
+		case "altChunk":
+			if blk.AltChunk != nil {
+				appendDOCXStructuredBlocks(blk.AltChunk.Blocks, revMode, loc, out)
+			}
+		}
+	}
+}
+
+// extractDOCXStructuredBlocks 从WordDocument提取页眉、正文、页脚、脚注、尾注与批注语义块
+// 入参: doc Word文档模型
+// 返回: []StructuredBlock 统一结构化语义块列表
+func extractDOCXStructuredBlocks(doc *WordDocument) []StructuredBlock {
+	if doc == nil {
+		return nil
+	}
+	var out []StructuredBlock
+	seenHF := make(map[*WordHeaderFooter]bool)
+	emitHF := func(kind, loc string, hf *WordHeaderFooter) {
+		if hf == nil || seenHF[hf] {
+			return
+		}
+		seenHF[hf] = true
+		txt := strings.TrimSpace(docxStructuredBlocksPlainText(hf.Blocks, doc.RevisionMode))
+		if txt == "" {
+			return
+		}
+		out = append(out, StructuredBlock{
+			Type:     kind,
+			Text:     txt,
+			Location: loc,
+		})
+	}
+	for si, sec := range doc.Sections {
+		if sec == nil {
+			continue
+		}
+		secLoc := fmt.Sprintf("section:%d", si+1)
+		emitHF("header", secLoc+"/header", sec.Header)
+		emitHF("header", secLoc+"/firstHeader", sec.FirstHeader)
+		emitHF("header", secLoc+"/evenHeader", sec.EvenHeader)
+		appendDOCXStructuredBlocks(sec.Blocks, doc.RevisionMode, secLoc, &out)
+		emitHF("footer", secLoc+"/footer", sec.Footer)
+		emitHF("footer", secLoc+"/firstFooter", sec.FirstFooter)
+		emitHF("footer", secLoc+"/evenFooter", sec.EvenFooter)
+	}
+	for _, fn := range doc.Footnotes {
+		if fn.Type == "separator" || fn.Type == "continuationSeparator" || fn.Type == "continuationNotice" {
+			continue
+		}
+		txt := strings.TrimSpace(docxStructuredBlocksPlainText(fn.Blocks, doc.RevisionMode))
+		if txt == "" {
+			continue
+		}
+		out = append(out, StructuredBlock{
+			Type:     "footnote",
+			Text:     txt,
+			Location: fmt.Sprintf("footnote:%d", fn.ID),
+		})
+	}
+	for _, en := range doc.Endnotes {
+		if en.Type == "separator" || en.Type == "continuationSeparator" || en.Type == "continuationNotice" {
+			continue
+		}
+		txt := strings.TrimSpace(docxStructuredBlocksPlainText(en.Blocks, doc.RevisionMode))
+		if txt == "" {
+			continue
+		}
+		out = append(out, StructuredBlock{
+			Type:     "endnote",
+			Text:     txt,
+			Location: fmt.Sprintf("endnote:%d", en.ID),
+		})
+	}
+	for _, c := range doc.Comments {
+		txt := strings.TrimSpace(docxStructuredBlocksPlainText(c.Blocks, doc.RevisionMode))
+		if txt == "" {
+			continue
+		}
+		out = append(out, StructuredBlock{
+			Type:     "comment",
+			Text:     txt,
+			Author:   c.Author,
+			Date:     c.Date,
+			Location: fmt.Sprintf("comment:%d", c.ID),
+		})
+	}
+	return out
+}
+
+// extractXLSXStructuredBlocks 从Workbook提取各工作表的页眉、数据表（含合并跨度与隐藏标记）、图表、透视表、图片Alt、形状文本/公式、页脚与单元格批注语义块
+// 入参: wb Excel工作簿模型
+// 返回: []StructuredBlock 统一结构化语义块列表
+func extractXLSXStructuredBlocks(wb *Workbook) []StructuredBlock {
+	if wb == nil {
+		return nil
+	}
+	var out []StructuredBlock
+	for _, s := range wb.Sheets {
+		if s == nil {
+			continue
+		}
+		isHidden := s.Hidden || s.VeryHidden
+		hf := s.PageSetup.HeaderFooter
+		for _, hdr := range []string{hf.OddHeader, hf.EvenHeader, hf.FirstHeader} {
+			if txt := strings.TrimSpace(hdr); txt != "" {
+				out = append(out, StructuredBlock{Type: "header", Text: txt, Location: s.Name, Hidden: isHidden})
+			}
+		}
+		if len(s.Rows) > 0 {
+			cellText := func(cell Cell) string {
+				val := strings.TrimSpace(cell.Text)
+				if val == "" {
+					val = strings.TrimSpace(cell.Raw)
+				}
+				return val
+			}
+			rowIdxs := make([]int, 0, len(s.Rows))
+			usedColSet := make(map[int]struct{})
+			maxCol := -1
+			totalNonEmpty := 0
+			firstFormula := ""
+			firstLink := ""
+			for rIdx, cols := range s.Rows {
+				rowHas := false
+				for cIdx, cell := range cols {
+					if cIdx < 0 {
+						continue
+					}
+					if firstFormula == "" && strings.TrimSpace(cell.Formula) != "" {
+						firstFormula = strings.TrimSpace(cell.Formula)
+					}
+					if firstLink == "" && strings.TrimSpace(cell.LinkURI) != "" {
+						firstLink = strings.TrimSpace(cell.LinkURI)
+					}
+					if cellText(cell) != "" {
+						rowHas = true
+						totalNonEmpty++
+						usedColSet[cIdx] = struct{}{}
+						if cIdx > maxCol {
+							maxCol = cIdx
+						}
+					}
+				}
+				if rowHas {
+					rowIdxs = append(rowIdxs, rIdx)
+				}
+			}
+			sort.Ints(rowIdxs)
+			if len(rowIdxs) > 0 && len(usedColSet) > 0 {
+				rows := make([][]string, 0, len(rowIdxs))
+				var sb strings.Builder
+				gridLimit := max(int64(totalNonEmpty)*16, int64(1<<18))
+				useDensePerRow := int64(len(usedColSet)) > gridLimit/int64(len(rowIdxs))
+				var colList []int
+				if useDensePerRow {
+					for _, rIdx := range rowIdxs {
+						colMap := s.Rows[rIdx]
+						rowCols := make([]int, 0, len(colMap))
+						for cIdx, cell := range colMap {
+							if cIdx >= 0 && cellText(cell) != "" {
+								rowCols = append(rowCols, cIdx)
+							}
+						}
+						sort.Ints(rowCols)
+						rowVals := make([]string, len(rowCols))
+						for i, cIdx := range rowCols {
+							rowVals[i] = cellText(colMap[cIdx])
+						}
+						rows = append(rows, rowVals)
+						if sb.Len() > 0 {
+							sb.WriteByte('\n')
+						}
+						sb.WriteString(strings.Join(rowVals, "\t"))
+					}
+				} else {
+					if maxCol < 256 && int64(maxCol+1) <= gridLimit/int64(len(rowIdxs)) {
+						colList = make([]int, maxCol+1)
+						for i := range colList {
+							colList[i] = i
+						}
+					} else {
+						colList = make([]int, 0, len(usedColSet))
+						for cIdx := range usedColSet {
+							colList = append(colList, cIdx)
+						}
+						sort.Ints(colList)
+					}
+					for _, rIdx := range rowIdxs {
+						colMap := s.Rows[rIdx]
+						rowVals := make([]string, len(colList))
+						for i, cIdx := range colList {
+							if cell, ok := colMap[cIdx]; ok {
+								rowVals[i] = cellText(cell)
+							}
+						}
+						rows = append(rows, rowVals)
+						if sb.Len() > 0 {
+							sb.WriteByte('\n')
+						}
+						sb.WriteString(strings.Join(rowVals, "\t"))
+					}
+				}
+				if len(rows) > 0 {
+					var headers []string
+					dataRows := rows
+					if len(rows) > 1 {
+						headers = append([]string(nil), rows[0]...)
+						dataRows = rows[1:]
+					}
+					tb := StructuredBlock{
+						Type:     "table",
+						Text:     sb.String(),
+						Location: s.Name,
+						Hidden:   isHidden,
+						LinkURI:  firstLink,
+						Formula:  firstFormula,
+						Headers:  headers,
+						Rows:     dataRows,
+					}
+					if !useDensePerRow && len(s.Merges) > 0 && len(colList) > 0 {
+						rowMap := make(map[int]int, len(rowIdxs))
+						for ri, rIdx := range rowIdxs {
+							rowMap[rIdx] = ri
+						}
+						colMapIdx := make(map[int]int, len(colList))
+						for ci, cIdx := range colList {
+							colMapIdx[cIdx] = ci
+						}
+						rowSpans := make([][]int, len(rows))
+						colSpans := make([][]int, len(rows))
+						for ri := range rows {
+							rowSpans[ri] = make([]int, len(colList))
+							colSpans[ri] = make([]int, len(colList))
+							for ci := range colList {
+								rowSpans[ri][ci] = 1
+								colSpans[ri][ci] = 1
+							}
+						}
+						hasSpan := false
+						for _, mr := range s.Merges {
+							rSpan := mr.EndRow - mr.StartRow + 1
+							cSpan := mr.EndCol - mr.StartCol + 1
+							if rSpan <= 1 && cSpan <= 1 {
+								continue
+							}
+							ri, rOK := rowMap[mr.StartRow]
+							ci, cOK := colMapIdx[mr.StartCol]
+							if !rOK || !cOK {
+								continue
+							}
+							hasSpan = true
+							rowSpans[ri][ci] = rSpan
+							colSpans[ri][ci] = cSpan
+							for rr := mr.StartRow; rr <= mr.EndRow; rr++ {
+								rPos, okR := rowMap[rr]
+								if !okR {
+									continue
+								}
+								for cc := mr.StartCol; cc <= mr.EndCol; cc++ {
+									if rr == mr.StartRow && cc == mr.StartCol {
+										continue
+									}
+									if cPos, okC := colMapIdx[cc]; okC {
+										rowSpans[rPos][cPos] = 0
+										colSpans[rPos][cPos] = 0
+									}
+								}
+							}
+						}
+						if hasSpan && len(dataRows) > 0 {
+							if len(headers) > 0 {
+								tb.RowSpans = rowSpans[1:]
+								tb.ColSpans = colSpans[1:]
+							} else {
+								tb.RowSpans = rowSpans
+								tb.ColSpans = colSpans
+							}
+						}
+					}
+					out = append(out, tb)
+				}
+			}
+		}
+		for _, ch := range s.Charts {
+			txt := summarizeChartForStructuredBlock(ch.Chart)
+			if txt == "" {
+				txt = strings.TrimSpace(ch.Name)
+			}
+			if txt != "" {
+				out = append(out, StructuredBlock{
+					Type:     "chart",
+					Text:     txt,
+					Location: s.Name,
+					Hidden:   isHidden,
+				})
+			}
+		}
+		for _, pt := range s.PivotTables {
+			var parts []string
+			if name := strings.TrimSpace(pt.Name); name != "" {
+				parts = append(parts, name)
+			}
+			if pt.SourceSheet != "" || pt.SourceRef != "" {
+				parts = append(parts, strings.TrimSpace(pt.SourceSheet+"!"+pt.SourceRef))
+			} else if pt.SourceTable != "" {
+				parts = append(parts, strings.TrimSpace(pt.SourceTable))
+			}
+			if txt := strings.Join(parts, " "); txt != "" {
+				out = append(out, StructuredBlock{
+					Type:     "pivot",
+					Text:     txt,
+					Location: s.Name,
+					Hidden:   isHidden,
+				})
+			}
+		}
+		for _, img := range s.Images {
+			if alt := strings.TrimSpace(img.Alt); alt != "" {
+				out = append(out, StructuredBlock{
+					Type:     "image",
+					Text:     alt,
+					Location: s.Name,
+					Hidden:   isHidden,
+				})
+			}
+		}
+		for _, sh := range s.Shapes {
+			if sh.MathFormula != nil {
+				out = append(out, StructuredBlock{
+					Type:     "math",
+					Text:     strings.TrimSpace(sh.MathFormula.PlainText()),
+					Location: s.Name,
+					Hidden:   isHidden,
+					MathXML:  string(sh.MathFormula.RawXML),
+				})
+			}
+			if txt := strings.TrimSpace(sh.Text); txt != "" {
+				out = append(out, StructuredBlock{
+					Type:     "paragraph",
+					Text:     txt,
+					Location: s.Name,
+					Hidden:   isHidden,
+				})
+			}
+		}
+		for _, ftr := range []string{hf.OddFooter, hf.EvenFooter, hf.FirstFooter} {
+			if txt := strings.TrimSpace(ftr); txt != "" {
+				out = append(out, StructuredBlock{Type: "footer", Text: txt, Location: s.Name, Hidden: isHidden})
+			}
+		}
+		for _, c := range s.Comments {
+			txt := strings.TrimSpace(c.Text)
+			if txt == "" {
+				continue
+			}
+			out = append(out, StructuredBlock{
+				Type:     "comment",
+				Text:     txt,
+				Author:   c.Author,
+				Date:     c.Date,
+				Location: s.Name + "!" + xlsxFormatCellRef(c.Row, c.Col),
+				Hidden:   isHidden,
+			})
+		}
+	}
+	return out
+}
+
+// slideParagraphPlainText 汇总幻灯片段落中全部Run的纯文本内容
+// 入参: p 幻灯片段落
+// 返回: string 拼接后的纯文本
+func slideParagraphPlainText(p SlideParagraph) string {
+	var sb strings.Builder
+	for _, r := range p.Runs {
+		if r.Text != "" {
+			sb.WriteString(r.Text)
+		} else if r.Math != nil {
+			sb.WriteString(r.Math.PlainText())
+		}
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+// slideParagraphNonMathText 提取幻灯片段落中不含数学公式的纯文本与首条超链接，避免与独立math语义块重复
+// 入参: p 幻灯片段落
+// 返回: string 非公式纯文本, string 段落首条超链接URI
+func slideParagraphNonMathText(p SlideParagraph) (string, string) {
+	var sb strings.Builder
+	firstLink := ""
+	for _, r := range p.Runs {
+		if firstLink == "" && r.LinkURI != "" {
+			firstLink = r.LinkURI
+		}
+		if r.Math != nil {
+			continue
+		}
+		if r.Text != "" {
+			sb.WriteString(r.Text)
+		}
+	}
+	return strings.TrimSpace(sb.String()), firstLink
+}
+
+// sortSlideElementsVisualOrder 按标题优先及视觉坐标(Y升序、X升序)稳定重排幻灯片元素列表
+// 入参: elems 原始幻灯片元素切片
+// 返回: []*SlideElement 按阅读视觉顺序排序后的切片副本
+func sortSlideElementsVisualOrder(elems []*SlideElement) []*SlideElement {
+	if len(elems) <= 1 {
+		return elems
+	}
+	type indexedElem struct {
+		el    *SlideElement
+		prio  int
+		y     float64
+		x     float64
+		order int
+	}
+	items := make([]indexedElem, len(elems))
+	for i, el := range elems {
+		prio := 2
+		y, x := 0.0, 0.0
+		if el != nil {
+			ph := strings.ToLower(strings.TrimSpace(el.Placeholder))
+			if ph == "title" || ph == "ctrtitle" {
+				prio = 0
+			} else if ph == "subtitle" {
+				prio = 1
+			} else if ph == "ftr" || ph == "sldnum" || ph == "dt" {
+				prio = 3
+			}
+			y = el.Bounds.Min.Y
+			x = el.Bounds.Min.X
+		}
+		items[i] = indexedElem{el: el, prio: prio, y: y, x: x, order: i}
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].prio != items[j].prio {
+			return items[i].prio < items[j].prio
+		}
+		if math.Abs(items[i].y-items[j].y) > 8.0 {
+			return items[i].y < items[j].y
+		}
+		if math.Abs(items[i].x-items[j].x) > 8.0 {
+			return items[i].x < items[j].x
+		}
+		return items[i].order < items[j].order
+	})
+	out := make([]*SlideElement, len(items))
+	for i, it := range items {
+		out[i] = it.el
+	}
+	return out
+}
+
+// appendPPTXSlideStructuredBlocks 递归遍历幻灯片元素按视觉序提取标题、段落、列表、合并格过滤表格、图表、SmartArt、公式、图像Alt与页眉页脚语义块
+// 入参: elems 幻灯片元素列表, loc 幻灯片位置标识, page 1基幻灯片页码, slideHidden 所属幻灯片是否隐藏, out 语义块输出切片指针
+func appendPPTXSlideStructuredBlocks(elems []*SlideElement, loc string, page int, slideHidden bool, out *[]StructuredBlock) {
+	ordered := sortSlideElementsVisualOrder(elems)
+	for _, el := range ordered {
+		if el == nil || el.Hidden {
+			continue
+		}
+		if len(el.Children) > 0 {
+			childPtrs := make([]*SlideElement, len(el.Children))
+			for i := range el.Children {
+				childPtrs[i] = &el.Children[i]
+			}
+			appendPPTXSlideStructuredBlocks(childPtrs, loc, page, slideHidden, out)
+		}
+		if el.Chart != nil {
+			txt := summarizeChartForStructuredBlock(el.Chart)
+			if txt == "" {
+				txt = strings.TrimSpace(el.Alt)
+			}
+			if txt != "" {
+				*out = append(*out, StructuredBlock{
+					Type:     "chart",
+					Text:     txt,
+					Location: loc,
+					Page:     page,
+					Hidden:   slideHidden,
+					LinkURI:  el.LinkURI,
+				})
+			}
+		}
+		if el.SmartArt != nil {
+			txt := extractSmartArtPartsPlainText(el.SmartArt)
+			if txt == "" {
+				txt = strings.TrimSpace(el.Alt)
+			}
+			if txt != "" {
+				*out = append(*out, StructuredBlock{
+					Type:     "smartart",
+					Text:     txt,
+					Location: loc,
+					Page:     page,
+					Hidden:   slideHidden,
+					LinkURI:  el.LinkURI,
+				})
+			}
+		}
+		if el.Table != nil && len(el.Table.Rows) > 0 {
+			var headers []string
+			rows := make([][]string, 0, len(el.Table.Rows))
+			rowSpans := make([][]int, 0, len(el.Table.Rows))
+			colSpans := make([][]int, 0, len(el.Table.Rows))
+			hasMerge := false
+			var sb strings.Builder
+			for ri, row := range el.Table.Rows {
+				cells := make([]string, 0, len(row))
+				rs := make([]int, 0, len(row))
+				cs := make([]int, 0, len(row))
+				for _, cell := range row {
+					if cell.Merged {
+						hasMerge = true
+						cells = append(cells, "")
+						rs = append(rs, 0)
+						cs = append(cs, 0)
+						continue
+					}
+					txt := strings.TrimSpace(cell.Text)
+					if txt == "" && len(cell.Paragraphs) > 0 {
+						var cb strings.Builder
+						for _, cp := range cell.Paragraphs {
+							if pt := slideParagraphPlainText(cp); pt != "" {
+								if cb.Len() > 0 {
+									cb.WriteByte('\n')
+								}
+								cb.WriteString(pt)
+							}
+						}
+						txt = cb.String()
+					}
+					rSpan := max(cell.RowSpan, 1)
+					cSpan := max(cell.ColSpan, 1)
+					if rSpan > 1 || cSpan > 1 {
+						hasMerge = true
+					}
+					cells = append(cells, txt)
+					rs = append(rs, rSpan)
+					cs = append(cs, cSpan)
+				}
+				if ri == 0 && el.Table.FirstRow {
+					headers = append([]string(nil), cells...)
+				}
+				rows = append(rows, cells)
+				rowSpans = append(rowSpans, rs)
+				colSpans = append(colSpans, cs)
+				if sb.Len() > 0 {
+					sb.WriteByte('\n')
+				}
+				sb.WriteString(strings.Join(cells, "\t"))
+			}
+			dataRows := rows
+			bodyRowSpans := rowSpans
+			bodyColSpans := colSpans
+			if len(headers) > 0 {
+				if len(rows) > 1 {
+					dataRows = rows[1:]
+					bodyRowSpans = rowSpans[1:]
+					bodyColSpans = colSpans[1:]
+				} else {
+					dataRows = nil
+					bodyRowSpans = nil
+					bodyColSpans = nil
+				}
+			}
+			tb := StructuredBlock{
+				Type:     "table",
+				Text:     sb.String(),
+				Location: loc,
+				Page:     page,
+				Hidden:   slideHidden,
+				Headers:  headers,
+				Rows:     dataRows,
+			}
+			if hasMerge && len(dataRows) > 0 {
+				tb.RowSpans = bodyRowSpans
+				tb.ColSpans = bodyColSpans
+			}
+			*out = append(*out, tb)
+		}
+		if el.Kind == "image" && el.Chart == nil && el.SmartArt == nil {
+			if alt := strings.TrimSpace(el.Alt); alt != "" {
+				*out = append(*out, StructuredBlock{
+					Type:     "image",
+					Text:     alt,
+					Location: loc,
+					Page:     page,
+					Hidden:   slideHidden,
+					LinkURI:  el.LinkURI,
+				})
+			}
+		}
+		ph := strings.ToLower(strings.TrimSpace(el.Placeholder))
+		for _, para := range el.Paragraphs {
+			for _, run := range para.Runs {
+				if run.Math != nil {
+					*out = append(*out, StructuredBlock{
+						Type:     "math",
+						Text:     strings.TrimSpace(run.Math.PlainText()),
+						Location: loc,
+						Page:     page,
+						Hidden:   slideHidden,
+						MathXML:  string(run.Math.RawXML),
+					})
+				}
+			}
+			txt, pLink := slideParagraphNonMathText(para)
+			if txt == "" {
+				continue
+			}
+			linkURI := pLink
+			if linkURI == "" {
+				linkURI = el.LinkURI
+			}
+			switch ph {
+			case "title", "ctrtitle":
+				*out = append(*out, StructuredBlock{Type: "heading", Text: txt, Level: 1, Location: loc, Page: page, Hidden: slideHidden, LinkURI: linkURI})
+			case "subtitle":
+				*out = append(*out, StructuredBlock{Type: "heading", Text: txt, Level: 2, Location: loc, Page: page, Hidden: slideHidden, LinkURI: linkURI})
+			case "hdr":
+				*out = append(*out, StructuredBlock{Type: "header", Text: txt, Location: loc, Page: page, Hidden: slideHidden, LinkURI: linkURI})
+			case "ftr", "sldnum", "dt":
+				*out = append(*out, StructuredBlock{Type: "footer", Text: txt, Location: loc, Page: page, Hidden: slideHidden, LinkURI: linkURI})
+			default:
+				if !para.BulletNone && (para.Bullet != "" || para.BulletAutoType != "") {
+					*out = append(*out, StructuredBlock{
+						Type:     "list",
+						Text:     txt,
+						Level:    max(para.Level, 0) + 1,
+						Location: loc,
+						Page:     page,
+						Hidden:   slideHidden,
+						LinkURI:  linkURI,
+						ListItem: para.Bullet,
+					})
+				} else {
+					lvl := 0
+					if para.Level > 0 {
+						lvl = para.Level + 1
+					}
+					*out = append(*out, StructuredBlock{
+						Type:     "paragraph",
+						Text:     txt,
+						Level:    lvl,
+						Location: loc,
+						Page:     page,
+						Hidden:   slideHidden,
+						LinkURI:  linkURI,
+					})
+				}
+			}
+		}
+	}
+}
+
+// appendPPTXCommentsStructuredBlocks 递归展开幻灯片传统与线程批注（含回复）为统一语义块
+// 入参: comments 幻灯片批注列表, loc 幻灯片位置标识, page 1基幻灯片页码, slideHidden 所属幻灯片是否隐藏, out 语义块输出切片指针
+func appendPPTXCommentsStructuredBlocks(comments []SlideComment, loc string, page int, slideHidden bool, out *[]StructuredBlock) {
+	for _, c := range comments {
+		txt := strings.TrimSpace(c.Text)
+		if txt == "" && len(c.Paragraphs) > 0 {
+			var sb strings.Builder
+			for _, p := range c.Paragraphs {
+				if pt := slideParagraphPlainText(p); pt != "" {
+					if sb.Len() > 0 {
+						sb.WriteByte('\n')
+					}
+					sb.WriteString(pt)
+				}
+			}
+			txt = sb.String()
+		}
+		if txt != "" {
+			*out = append(*out, StructuredBlock{
+				Type:     "comment",
+				Text:     txt,
+				Author:   c.Author,
+				Date:     c.Date,
+				Location: loc,
+				Page:     page,
+				Hidden:   slideHidden,
+			})
+		}
+		if len(c.Replies) > 0 {
+			appendPPTXCommentsStructuredBlocks(c.Replies, loc, page, slideHidden, out)
+		}
+	}
+}
+
+// extractPPTXStructuredBlocks 从Presentation提取全部幻灯片的正文、图表、SmartArt、表格、公式、备注、批注与隐藏标记语义块
+// 入参: pres PowerPoint演示文稿模型
+// 返回: []StructuredBlock 统一结构化语义块列表
+func extractPPTXStructuredBlocks(pres *Presentation) []StructuredBlock {
+	if pres == nil {
+		return nil
+	}
+	var out []StructuredBlock
+	for si, slide := range pres.Slides {
+		if slide == nil {
+			continue
+		}
+		pageNum := si + 1
+		loc := fmt.Sprintf("slide:%d", pageNum)
+		appendPPTXSlideStructuredBlocks(slide.Elements, loc, pageNum, slide.Hidden, &out)
+		notesTxt := strings.TrimSpace(slide.Notes)
+		if notesTxt == "" && len(slide.NotesParagraphs) > 0 {
+			var nb strings.Builder
+			for _, np := range slide.NotesParagraphs {
+				if pt := slideParagraphPlainText(np); pt != "" {
+					if nb.Len() > 0 {
+						nb.WriteByte('\n')
+					}
+					nb.WriteString(pt)
+				}
+			}
+			notesTxt = nb.String()
+		}
+		if notesTxt == "" && len(slide.NotesElements) > 0 {
+			var nb strings.Builder
+			for _, nel := range slide.NotesElements {
+				if nel == nil || nel.Hidden {
+					continue
+				}
+				for _, np := range nel.Paragraphs {
+					if pt := slideParagraphPlainText(np); pt != "" {
+						if nb.Len() > 0 {
+							nb.WriteByte('\n')
+						}
+						nb.WriteString(pt)
+					}
+				}
+			}
+			notesTxt = nb.String()
+		}
+		if notesTxt != "" {
+			out = append(out, StructuredBlock{
+				Type:     "notes",
+				Text:     notesTxt,
+				Location: loc + "/notes",
+				Page:     pageNum,
+				Hidden:   slide.Hidden,
+			})
+		}
+		appendPPTXCommentsStructuredBlocks(slide.Comments, loc, pageNum, slide.Hidden, &out)
+	}
+	return out
+}
+
+// cloneOutlineItems 递归深拷贝文档大纲目录树切片以避免共享内部缓存
+// 入参: items 源大纲目录树切片
+// 返回: []OutlineItem 独立深拷贝的大纲目录树切片
+func cloneOutlineItems(items []OutlineItem) []OutlineItem {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]OutlineItem, len(items))
+	for i, item := range items {
+		item.Children = cloneOutlineItems(item.Children)
+		out[i] = item
+	}
+	return out
+}
+
+// validate 校验写出配置项之间是否存在互斥冲突（如同时指定WithStripMacros与WithVBAProject）
+// 返回: error 互斥参数冲突错误
+func (c writeConfig) validate() error {
+	if c.stripMacros && len(c.vbaProject) > 0 {
+		return fmt.Errorf("%w: WithStripMacros and WithVBAProject cannot be used together", ErrInvalidArgument)
+	}
+	return nil
+}
+
 // shouldPreserveOriginal 返回写出时是否默认透传源包未受管OPC部件与关系
 // 返回: bool 是否保留未受管原始部件与关系
 func (c writeConfig) shouldPreserveOriginal() bool {
@@ -779,6 +3125,21 @@ func (c writeConfig) shouldPreserveOriginal() bool {
 	return c.preserveOriginal
 }
 
+// effectiveDeterministicModTime 返回生效的确定性ZIP修改时间，零值回退至2000-01-01T00:00:00Z
+// 返回: time.Time 生效的UTC修改时间
+func (c writeConfig) effectiveDeterministicModTime() time.Time {
+	if !c.deterministicModTime.IsZero() {
+		return c.deterministicModTime.UTC()
+	}
+	return defaultDeterministicModTime
+}
+
+// needsStreamPostProcess 判断流式输出目标是否需要在FinishContext执行剥宏、隐私消毒、确定性重排、变体、额外部件覆写、缩略图、VBA、Strict、属性清空或MIP后处理规范化重写
+// 返回: bool 是否需要后处理重写
+func (c writeConfig) needsStreamPostProcess() bool {
+	return c.stripMacros || c.stripPrinterSettings || c.stripExternalLinks || c.deterministic || (c.hasProps && c.props.isZero()) || c.documentVariant != "" || len(c.vbaProject) > 0 || c.hasThumbnail || len(c.sensitivityLabels) > 0 || c.strictConformance || len(c.extraParts) > 0
+}
+
 // Format 返回识别到的OOXML文档格式标识（docx/xlsx/pptx）
 // 返回: string 文档格式标识
 func (r *Reader) Format() string {
@@ -786,6 +3147,56 @@ func (r *Reader) Format() string {
 		return ""
 	}
 	return r.format
+}
+
+// Variant 返回识别到的OOXML文档变体标识（document/template/macro/macroTemplate/show/macroShow/addin/slide/macroSlide）
+// 返回: string 文档变体标识
+func (r *Reader) Variant() string {
+	if !r.acquireRead() {
+		return ""
+	}
+	defer r.releaseRead()
+	if r.pkg == nil {
+		return ""
+	}
+	return r.pkg.detectVariant()
+}
+
+// IsTemplate 判断当前OOXML文档是否为模板变体（.dotx/.dotm/.xltx/.xltm/.potx/.potm）
+// 返回: bool 是否为模板文档
+func (r *Reader) IsTemplate() bool {
+	v := r.Variant()
+	return v == "template" || v == "macroTemplate"
+}
+
+// IsMacroEnabled 判断当前OOXML文档是否为启用宏变体或包含VBA宏工程
+// 返回: bool 是否启用宏
+func (r *Reader) IsMacroEnabled() bool {
+	if !r.acquireRead() {
+		return false
+	}
+	defer r.releaseRead()
+	if r.pkg == nil {
+		return false
+	}
+	switch r.pkg.detectVariant() {
+	case "macro", "macroTemplate", "macroShow", "addin", "macroSlide":
+		return true
+	}
+	return r.pkg.hasMacros()
+}
+
+// IsStrictOOXML 判断当前文档是否使用ISO/IEC 29500 Strict OOXML命名空间与一致性规范
+// 返回: bool 是否为Strict OOXML文档
+func (r *Reader) IsStrictOOXML() bool {
+	if !r.acquireRead() {
+		return false
+	}
+	defer r.releaseRead()
+	if r.pkg == nil {
+		return false
+	}
+	return r.pkg.isStrictOOXML()
 }
 
 // Encrypted 返回当前文档打开时是否经过MS-OFFCRYPTO解密
@@ -800,17 +3211,25 @@ func (r *Reader) Encrypted() bool {
 // EncryptionInfo 返回当前已解密文档的MS-OFFCRYPTO加密元数据副本，未加密或已关闭返回nil
 // 返回: *EncryptionInfo 加密元数据副本
 func (r *Reader) EncryptionInfo() *EncryptionInfo {
-	if r.isClosed() || r.encInfo == nil {
+	if !r.acquireRead() {
+		return nil
+	}
+	defer r.releaseRead()
+	if r.encInfo == nil {
 		return nil
 	}
 	cp := *r.encInfo
 	return &cp
 }
 
-// Properties 返回文档核心、扩展与自定义元数据属性并在关闭后返回os.ErrClosed
+// Properties 返回文档核心、扩展与自定义元数据属性隔离副本并在关闭后返回os.ErrClosed
 // 返回: DocProperties 文档元数据属性, error 读取或关闭错误
 func (r *Reader) Properties() (DocProperties, error) {
-	if r.isClosed() {
+	if !r.acquireRead() {
+		return DocProperties{}, os.ErrClosed
+	}
+	defer r.releaseRead()
+	if r.pkg == nil {
 		return DocProperties{}, os.ErrClosed
 	}
 	return r.pkg.properties(), nil
@@ -819,7 +3238,11 @@ func (r *Reader) Properties() (DocProperties, error) {
 // ListParts 返回OPC容器内所有部件路径列表并在关闭后返回os.ErrClosed
 // 返回: []string 部件路径列表, error 查询或关闭错误
 func (r *Reader) ListParts() ([]string, error) {
-	if r.isClosed() {
+	if !r.acquireRead() {
+		return nil, os.ErrClosed
+	}
+	defer r.releaseRead()
+	if r.pkg == nil {
 		return nil, os.ErrClosed
 	}
 	return r.pkg.partNames(), nil
@@ -829,27 +3252,44 @@ func (r *Reader) ListParts() ([]string, error) {
 // 入参: name OPC部件路径
 // 返回: bool 是否存在该部件
 func (r *Reader) HasPart(name string) bool {
-	if r.isClosed() {
+	if !r.acquireRead() {
+		return false
+	}
+	defer r.releaseRead()
+	if r.pkg == nil {
 		return false
 	}
 	return r.pkg.hasPart(name)
 }
 
-// OpenPart 打开OPC容器内指定路径部件的只读流
+// OpenPart 打开OPC容器内指定路径部件的只读流并在流关闭前持续持有Reader活跃读引用
 // 入参: name OPC部件路径
 // 返回: io.ReadCloser 部件只读解压流, error 打开或关闭错误
 func (r *Reader) OpenPart(name string) (io.ReadCloser, error) {
-	if r.isClosed() {
+	if !r.acquireRead() {
 		return nil, os.ErrClosed
 	}
-	return r.pkg.openPart(name)
+	if r.pkg == nil {
+		r.releaseRead()
+		return nil, os.ErrClosed
+	}
+	rc, err := r.pkg.openPart(name)
+	if err != nil {
+		r.releaseRead()
+		return nil, err
+	}
+	return &readerPartReadCloser{rc: rc, reader: r}, nil
 }
 
 // ReadPart 读取OPC容器内指定路径部件的完整字节内容
 // 入参: name OPC部件路径
 // 返回: []byte 部件完整字节内容, error 读取或关闭错误
 func (r *Reader) ReadPart(name string) ([]byte, error) {
-	if r.isClosed() {
+	if !r.acquireRead() {
+		return nil, os.ErrClosed
+	}
+	defer r.releaseRead()
+	if r.pkg == nil {
 		return nil, os.ErrClosed
 	}
 	return r.pkg.readPart(name)
@@ -859,7 +3299,11 @@ func (r *Reader) ReadPart(name string) ([]byte, error) {
 // 入参: name OPC部件路径
 // 返回: string MIME内容类型
 func (r *Reader) PartContentType(name string) string {
-	if r.isClosed() {
+	if !r.acquireRead() {
+		return ""
+	}
+	defer r.releaseRead()
+	if r.pkg == nil {
 		return ""
 	}
 	return r.pkg.contentType(name)
@@ -869,7 +3313,11 @@ func (r *Reader) PartContentType(name string) string {
 // 入参: part 源部件路径，空串表示根级关系
 // 返回: []OPCRelationship 关系条目列表, error 读取或关闭错误
 func (r *Reader) PartRelationships(part string) ([]OPCRelationship, error) {
-	if r.isClosed() {
+	if !r.acquireRead() {
+		return nil, os.ErrClosed
+	}
+	defer r.releaseRead()
+	if r.pkg == nil {
 		return nil, os.ErrClosed
 	}
 	rels, err := r.pkg.partRelsList(part)
@@ -894,7 +3342,11 @@ func (r *Reader) PartRelationships(part string) ([]OPCRelationship, error) {
 // CustomXMLParts 返回OPC容器内嵌入的全部自定义XML部件及其属性元数据
 // 返回: []CustomXMLPart 自定义XML部件列表, error 读取或关闭错误
 func (r *Reader) CustomXMLParts() ([]CustomXMLPart, error) {
-	if r.isClosed() {
+	if !r.acquireRead() {
+		return nil, os.ErrClosed
+	}
+	defer r.releaseRead()
+	if r.pkg == nil {
 		return nil, os.ErrClosed
 	}
 	return r.pkg.customXMLParts()
@@ -903,23 +3355,198 @@ func (r *Reader) CustomXMLParts() ([]CustomXMLPart, error) {
 // DigitalSignatures 解析并验证OPC容器内的全部XML-DSig数字签名与部件摘要
 // 返回: []DigitalSignatureInfo 数字签名信息与验签结果列表, error 读取或关闭错误
 func (r *Reader) DigitalSignatures() ([]DigitalSignatureInfo, error) {
-	return r.VerifyDigitalSignatures(nil)
+	return r.DigitalSignaturesContext(context.Background())
+}
+
+// DigitalSignaturesContext 携带Context解析并验证OPC容器内的全部XML-DSig数字签名与部件摘要
+// 入参: ctx 取消Context
+// 返回: []DigitalSignatureInfo 数字签名信息与验签结果列表, error 读取、取消或关闭错误
+func (r *Reader) DigitalSignaturesContext(ctx context.Context) ([]DigitalSignatureInfo, error) {
+	return r.VerifyDigitalSignaturesContext(ctx, nil)
 }
 
 // VerifyDigitalSignatures 解析并验证OPC容器内全部XML-DSig数字签名，传入非nil选项时同步校验X.509证书链
 // 入参: opts 可选X.509证书链校验选项
 // 返回: []DigitalSignatureInfo 数字签名信息与验签结果列表, error 读取或关闭错误
 func (r *Reader) VerifyDigitalSignatures(opts *x509.VerifyOptions) ([]DigitalSignatureInfo, error) {
-	if r.isClosed() {
+	return r.VerifyDigitalSignaturesContext(context.Background(), opts)
+}
+
+// VerifyDigitalSignaturesContext 携带Context解析并验证OPC容器内全部XML-DSig数字签名，传入非nil选项时同步校验X.509证书链
+// 入参: ctx 取消Context, opts 可选X.509证书链校验选项
+// 返回: []DigitalSignatureInfo 数字签名信息与验签结果列表, error 读取、取消或关闭错误
+func (r *Reader) VerifyDigitalSignaturesContext(ctx context.Context, opts *x509.VerifyOptions) ([]DigitalSignatureInfo, error) {
+	return r.VerifyDigitalSignaturesWithOptions(ctx, DigitalSignatureVerifyOptions{X509: opts})
+}
+
+// VerifyDigitalSignaturesWithOptions 携带Context验证OPC容器内全部XML-DSig/XAdES数字签名、证书链与CRL/OCSP吊销状态
+// 入参: ctx 取消Context, opts 完整验证与吊销回调配置
+// 返回: []DigitalSignatureInfo 数字签名信息与验签结果列表, error 读取、取消或关闭错误
+func (r *Reader) VerifyDigitalSignaturesWithOptions(ctx context.Context, opts DigitalSignatureVerifyOptions) ([]DigitalSignatureInfo, error) {
+	if !r.acquireRead() {
 		return nil, os.ErrClosed
 	}
-	return r.pkg.verifyDigitalSignatures(opts)
+	defer r.releaseRead()
+	if r.pkg == nil {
+		return nil, os.ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return r.pkg.verifyDigitalSignaturesWithOptions(ctx, opts)
+}
+
+// SensitivityLabels 解析并返回文档中的Microsoft Information Protection(MIP)敏感度标签列表
+// 返回: []SensitivityLabel 敏感度标签列表, error 读取或关闭错误
+func (r *Reader) SensitivityLabels() ([]SensitivityLabel, error) {
+	if !r.acquireRead() {
+		return nil, os.ErrClosed
+	}
+	defer r.releaseRead()
+	if r.pkg == nil {
+		return nil, os.ErrClosed
+	}
+	return r.pkg.sensitivityLabels()
+}
+
+// Thumbnail 提取OPC容器内的包级缩略图原始字节及规范图像格式标识，不存在时返回ErrNotFound
+// 返回: []byte 缩略图原始字节, string 图像格式标识, error 查找、读取或关闭错误
+func (r *Reader) Thumbnail() ([]byte, string, error) {
+	if !r.acquireRead() {
+		return nil, "", os.ErrClosed
+	}
+	defer r.releaseRead()
+	if r.pkg == nil {
+		return nil, "", os.ErrClosed
+	}
+	return r.pkg.thumbnail()
+}
+
+// Search 跨DOCX/XLSX/PPTX基于PageScene字形坐标执行全文搜索并返回每个命中子串的精确页内高亮矩形
+// 入参: ctx 取消Context, query 搜索关键字或正则表达式, opts 可选搜索配置项
+// 返回: []SearchMatch 命中结果列表, error 关闭、取消、正则非法或渲染场景错误
+func (r *Reader) Search(ctx context.Context, query string, opts ...SearchOptions) ([]SearchMatch, error) {
+	if !r.acquireRead() {
+		return nil, os.ErrClosed
+	}
+	defer r.releaseRead()
+	if r.provider == nil {
+		return nil, os.ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if query == "" {
+		return nil, nil
+	}
+	var opt SearchOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	var re *regexp.Regexp
+	var qRunes []rune
+	if opt.Regex {
+		pat := query
+		if !opt.CaseSensitive {
+			pat = "(?i)" + pat
+		}
+		var err error
+		re, err = regexp.Compile(pat)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+		}
+	} else {
+		if opt.CaseSensitive {
+			qRunes = []rune(query)
+		} else {
+			qRunes, _ = foldSearchRunes([]rune(query))
+		}
+	}
+	pageCount, err := r.provider.pageCount(ctx, r.fonts)
+	if err != nil {
+		return nil, err
+	}
+	startPage := opt.StartPage
+	if startPage < 0 {
+		startPage = 0
+	}
+	endPage := pageCount
+	if opt.EndPage > 0 && opt.EndPage < endPage {
+		endPage = opt.EndPage
+	}
+	if startPage >= endPage {
+		return nil, nil
+	}
+	var matches []SearchMatch
+	nextIdx := 0
+	for page := startPage; page < endPage; page++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if opt.MaxMatches > 0 && len(matches) >= opt.MaxMatches {
+			break
+		}
+		scene, serr := r.provider.pageScene(ctx, page, r.fonts)
+		if serr != nil {
+			return nil, serr
+		}
+		searchPageScene(scene, r.fonts, page, qRunes, re, opt, &nextIdx, &matches)
+	}
+	return matches, nil
+}
+
+// StructuredBlocks 跨DOCX/XLSX/PPTX提取统一结构化语义块列表（heading/paragraph/list/table/math/comment/header/footer/footnote/endnote/chart/smartart/notes/pivot/image）
+// 入参: ctx 取消Context
+// 返回: []StructuredBlock 统一语义块列表, error 关闭、取消或解析错误
+func (r *Reader) StructuredBlocks(ctx context.Context) ([]StructuredBlock, error) {
+	if !r.acquireRead() {
+		return nil, os.ErrClosed
+	}
+	defer r.releaseRead()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	switch r.format {
+	case FormatDOCX:
+		doc, err := r.wordLocked(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return extractDOCXStructuredBlocks(doc), nil
+	case FormatXLSX:
+		wb, err := r.workbookLocked(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return extractXLSXStructuredBlocks(wb), nil
+	case FormatPPTX:
+		pres, err := r.presentationLocked(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return extractPPTXStructuredBlocks(pres), nil
+	default:
+		return nil, ErrUnsupportedFormat
+	}
 }
 
 // HasMacros 检测当前OOXML文档是否包含VBA宏工程或启用宏的主文档内容类型
 // 返回: bool 是否包含宏
 func (r *Reader) HasMacros() bool {
-	if r.isClosed() {
+	if !r.acquireRead() {
+		return false
+	}
+	defer r.releaseRead()
+	if r.pkg == nil {
 		return false
 	}
 	return r.pkg.hasMacros()
@@ -928,7 +3555,11 @@ func (r *Reader) HasMacros() bool {
 // VBAProject 提取当前OOXML文档中的VBA宏工程二进制数据，不存在时返回ErrNotFound
 // 返回: []byte VBA宏工程原始字节, error 查找、读取或关闭错误
 func (r *Reader) VBAProject() ([]byte, error) {
-	if r.isClosed() {
+	if !r.acquireRead() {
+		return nil, os.ErrClosed
+	}
+	defer r.releaseRead()
+	if r.pkg == nil {
 		return nil, os.ErrClosed
 	}
 	return r.pkg.vbaProject()
@@ -938,7 +3569,11 @@ func (r *Reader) VBAProject() ([]byte, error) {
 // 入参: ctx 取消Context
 // 返回: []ExtractedImage 提取的图像媒体资源列表, error 提取或取消错误
 func (r *Reader) ExtractImages(ctx context.Context) ([]ExtractedImage, error) {
-	if r.isClosed() {
+	if !r.acquireRead() {
+		return nil, os.ErrClosed
+	}
+	defer r.releaseRead()
+	if r.pkg == nil {
 		return nil, os.ErrClosed
 	}
 	if ctx == nil {
@@ -950,13 +3585,54 @@ func (r *Reader) ExtractImages(ctx context.Context) ([]ExtractedImage, error) {
 	return r.pkg.extractImages(ctx)
 }
 
+// ExtractEmbeddings 跨DOCX/XLSX/PPTX提取OPC容器内的全部嵌入OLE对象与嵌入文档包
+// 入参: ctx 取消Context
+// 返回: []EmbeddedObject 提取的嵌入对象列表, error 提取、取消或关闭错误
+func (r *Reader) ExtractEmbeddings(ctx context.Context) ([]EmbeddedObject, error) {
+	if !r.acquireRead() {
+		return nil, os.ErrClosed
+	}
+	defer r.releaseRead()
+	if r.pkg == nil {
+		return nil, os.ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return r.pkg.extractEmbeddings(ctx)
+}
+
+// InspectOverview 免全量DOM解析毫秒级探测当前OOXML文档的宏观安全与结构元数据概览
+// 入参: ctx 取消Context
+// 返回: *DocumentOverview 文档宏观元数据概览, error 探测、取消或关闭错误
+func (r *Reader) InspectOverview(ctx context.Context) (*DocumentOverview, error) {
+	if !r.acquireRead() {
+		return nil, os.ErrClosed
+	}
+	defer r.releaseRead()
+	if r.pkg == nil {
+		return nil, os.ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return r.pkg.inspectOverview(ctx, r.format, r.encrypted, r.encInfo)
+}
+
 // ExtractTables 提取当前OOXML文档中的结构化表格数据，未实现表格提取的格式返回nil
 // 入参: ctx 取消Context
 // 返回: []ExtractedTable 提取的结构化表格列表, error 提取或取消错误
 func (r *Reader) ExtractTables(ctx context.Context) ([]ExtractedTable, error) {
-	if r.isClosed() {
+	if !r.acquireRead() {
 		return nil, os.ErrClosed
 	}
+	defer r.releaseRead()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -973,7 +3649,11 @@ func (r *Reader) ExtractTables(ctx context.Context) ([]ExtractedTable, error) {
 // 入参: ctx 取消Context
 // 返回: int 文档总页数, error 查询或取消错误
 func (r *Reader) PageCount(ctx context.Context) (int, error) {
-	if r.isClosed() {
+	if !r.acquireRead() {
+		return 0, os.ErrClosed
+	}
+	defer r.releaseRead()
+	if r.provider == nil {
 		return 0, os.ErrClosed
 	}
 	if ctx == nil {
@@ -989,7 +3669,11 @@ func (r *Reader) PageCount(ctx context.Context) (int, error) {
 // 入参: ctx 取消Context, index 零基页面索引
 // 返回: float64 页面宽度（磅）, float64 页面高度（磅）, error 查询或取消错误
 func (r *Reader) PageSize(ctx context.Context, index int) (float64, float64, error) {
-	if r.isClosed() {
+	if !r.acquireRead() {
+		return 0, 0, os.ErrClosed
+	}
+	defer r.releaseRead()
+	if r.provider == nil {
 		return 0, 0, os.ErrClosed
 	}
 	if ctx == nil {
@@ -1001,11 +3685,15 @@ func (r *Reader) PageSize(ctx context.Context, index int) (float64, float64, err
 	return r.provider.pageSize(ctx, index, r.fonts)
 }
 
-// PageScene 返回指定索引页面的矢量场景树并在关闭后返回os.ErrClosed
+// PageScene 返回指定索引页面的独立深拷贝矢量场景树并在关闭后返回os.ErrClosed（只读字体原始字节跨页共享隔离副本）
 // 入参: ctx 取消Context, index 零基页面索引
-// 返回: *PageScene 页面矢量场景树, error 构建或取消错误
+// 返回: *PageScene 页面矢量场景树隔离副本, error 构建或取消错误
 func (r *Reader) PageScene(ctx context.Context, index int) (*PageScene, error) {
-	if r.isClosed() {
+	if !r.acquireRead() {
+		return nil, os.ErrClosed
+	}
+	defer r.releaseRead()
+	if r.provider == nil {
 		return nil, os.ErrClosed
 	}
 	if ctx == nil {
@@ -1018,15 +3706,18 @@ func (r *Reader) PageScene(ctx context.Context, index int) (*PageScene, error) {
 	if err != nil {
 		return nil, err
 	}
-	_, shared := r.provider.(*docxProvider)
-	return materializePageSceneOutlines(scene, shared), nil
+	return materializePageSceneOutlinesWithFontBlobs(scene, true, r.clonePublicFontData), nil
 }
 
 // ExtractText 提取文档全部纯文本内容
 // 入参: ctx 取消Context
 // 返回: string 文档纯文本内容, error 提取或取消错误
 func (r *Reader) ExtractText(ctx context.Context) (string, error) {
-	if r.isClosed() {
+	if !r.acquireRead() {
+		return "", os.ErrClosed
+	}
+	defer r.releaseRead()
+	if r.provider == nil {
 		return "", os.ErrClosed
 	}
 	if ctx == nil {
@@ -1038,11 +3729,15 @@ func (r *Reader) ExtractText(ctx context.Context) (string, error) {
 	return r.provider.extractText(ctx)
 }
 
-// Outlines 返回文档大纲目录树
+// Outlines 返回文档大纲目录树深拷贝隔离副本
 // 入参: ctx 取消Context
-// 返回: []OutlineItem 文档大纲节点列表, error 提取或取消错误
+// 返回: []OutlineItem 文档大纲节点列表副本, error 提取或取消错误
 func (r *Reader) Outlines(ctx context.Context) ([]OutlineItem, error) {
-	if r.isClosed() {
+	if !r.acquireRead() {
+		return nil, os.ErrClosed
+	}
+	defer r.releaseRead()
+	if r.provider == nil {
 		return nil, os.ErrClosed
 	}
 	if ctx == nil {
@@ -1051,10 +3746,14 @@ func (r *Reader) Outlines(ctx context.Context) ([]OutlineItem, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return r.provider.outlines(ctx)
+	items, err := r.provider.outlines(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cloneOutlineItems(items), nil
 }
 
-// Close 关闭阅读器并释放内部提供者、底层文件句柄及OpenReader创建的临时文件
+// Close 关闭阅读器并等待全部活跃读操作完成后释放内部提供者、底层文件句柄及OpenReader创建的临时文件
 // 返回: error 释放过程中遇到的首个错误
 func (r *Reader) Close() error {
 	if r == nil {
@@ -1062,19 +3761,46 @@ func (r *Reader) Close() error {
 	}
 	r.mu.Lock()
 	if r.closed {
+		doneCh := r.closeDone
 		r.mu.Unlock()
+		if doneCh != nil {
+			<-doneCh
+		}
 		return nil
 	}
 	r.closed = true
+	doneCh := make(chan struct{})
+	r.closeDone = doneCh
+	var waitCh chan struct{}
+	if r.activeReads > 0 {
+		waitCh = make(chan struct{})
+		r.closeWait = waitCh
+	}
+	r.mu.Unlock()
+	defer close(doneCh)
+	if waitCh != nil {
+		<-waitCh
+	}
+	r.mu.Lock()
 	prov := r.provider
+	decCloser := r.decCloser
 	f := r.file
 	tempPath := r.tempPath
+	r.decCloser = nil
 	r.file = nil
 	r.tempPath = ""
 	r.mu.Unlock()
+	r.fontBlobMu.Lock()
+	r.publicFontBlobs = nil
+	r.fontBlobMu.Unlock()
 	var firstErr error
 	if prov != nil {
 		if err := prov.close(); err != nil {
+			firstErr = err
+		}
+	}
+	if decCloser != nil {
+		if err := decCloser.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -1091,14 +3817,170 @@ func (r *Reader) Close() error {
 	return firstErr
 }
 
-// isClosed 判断阅读器是否已经关闭
-// 返回: bool 是否已关闭
+// propertiesLocked 在调用方已持有活跃读计数的前提下读取文档元数据属性副本
+// 返回: DocProperties 文档元数据属性副本
+func (r *Reader) propertiesLocked() DocProperties {
+	if r == nil || r.pkg == nil {
+		return DocProperties{}
+	}
+	return r.pkg.properties()
+}
+
+// wordLocked 在调用方已持有活跃读计数的前提下解析并返回WordDocument深拷贝副本，避免嵌套acquireRead被并发Close截断
+// 入参: ctx 取消Context
+// 返回: *WordDocument 文档副本指针, error 解析或取消错误
+func (r *Reader) wordLocked(ctx context.Context) (*WordDocument, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r.format != FormatDOCX {
+		return nil, ErrUnsupportedFormat
+	}
+	prov, ok := r.provider.(*docxProvider)
+	if !ok {
+		return nil, ErrUnsupportedFormat
+	}
+	doc, err := prov.ensureParsed()
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	prov.ensureFontsRegistered(r.fonts)
+	cloned := docxCloneDocument(doc)
+	prov.mu.Lock()
+	cachedBMs := prov.bookmarksCache
+	snapPkg := prov.detachedPkg
+	prov.mu.Unlock()
+	if snapPkg == nil && prov.pkg != nil {
+		if built := docxSnapshotOPCPackage(prov.pkg); built != nil {
+			prov.mu.Lock()
+			if !prov.closed && prov.detachedPkg == nil {
+				prov.detachedPkg = built
+			}
+			if prov.detachedPkg != nil {
+				snapPkg = prov.detachedPkg
+			} else {
+				snapPkg = built
+			}
+			prov.mu.Unlock()
+		}
+	}
+	if snapPkg != nil {
+		docxRebindDocumentPkg(cloned, snapPkg)
+	}
+	if len(cachedBMs) > 0 && len(cloned.Bookmarks) == len(cachedBMs) {
+		for i := range cloned.Bookmarks {
+			cloned.Bookmarks[i].Page = cachedBMs[i].Page
+			cloned.Bookmarks[i].Top = cachedBMs[i].Top
+		}
+	}
+	return cloned, nil
+}
+
+// presentationLocked 在调用方已持有活跃读计数的前提下解析并返回Presentation模型，避免嵌套acquireRead被并发Close截断
+// 入参: ctx 取消Context
+// 返回: *Presentation 结构化演示文稿模型, error 解析或取消错误
+func (r *Reader) presentationLocked(ctx context.Context) (*Presentation, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	prov, ok := r.provider.(*pptxProvider)
+	if !ok || prov == nil {
+		return nil, ErrUnsupportedFormat
+	}
+	return prov.pptxBuildPresentationContext(ctx, r.propertiesLocked())
+}
+
+// clonePublicFontData 返回与内部字体目录隔离且在当前Reader生命周期内跨页复用的只读原始字体字节副本
+// 入参: raw 内部字体目录持有的原始字体字节切片
+// 返回: []byte 跨页复用的只读隔离副本
+func (r *Reader) clonePublicFontData(raw []byte) []byte {
+	if len(raw) == 0 {
+		return raw
+	}
+	ref := sceneBlobRef{ptr: &raw[0], n: len(raw)}
+	r.fontBlobMu.Lock()
+	if r.publicFontBlobs != nil {
+		if cloned, ok := r.publicFontBlobs[ref]; ok {
+			r.fontBlobMu.Unlock()
+			return cloned
+		}
+	}
+	r.fontBlobMu.Unlock()
+	cloned := bytes.Clone(raw)
+	r.fontBlobMu.Lock()
+	if r.publicFontBlobs == nil {
+		r.publicFontBlobs = make(map[sceneBlobRef][]byte, 4)
+	}
+	if existing, ok := r.publicFontBlobs[ref]; ok {
+		r.fontBlobMu.Unlock()
+		return existing
+	}
+	r.publicFontBlobs[ref] = cloned
+	r.fontBlobMu.Unlock()
+	return cloned
+}
+
+// acquireRead 登记一次活跃读操作并在阅读器已关闭或未初始化时返回false
+// 返回: bool 是否成功进入活跃读状态
+func (r *Reader) acquireRead() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	if r.closed || (r.pkg == nil && r.provider == nil) {
+		r.mu.Unlock()
+		return false
+	}
+	r.activeReads++
+	r.mu.Unlock()
+	return true
+}
+
+// releaseRead 注销一次活跃读操作并在全部读操作退出时唤醒等待中的Close
+func (r *Reader) releaseRead() {
+	r.mu.Lock()
+	r.activeReads--
+	if r.activeReads == 0 && r.closeWait != nil {
+		close(r.closeWait)
+		r.closeWait = nil
+	}
+	r.mu.Unlock()
+}
+
+// isClosed 判断阅读器是否已经关闭或未初始化
+// 返回: bool 是否已关闭或未初始化
 func (r *Reader) isClosed() bool {
 	if r == nil {
 		return true
 	}
-	r.mu.RLock()
-	closed := r.closed
-	r.mu.RUnlock()
+	r.mu.Lock()
+	closed := r.closed || (r.pkg == nil && r.provider == nil)
+	r.mu.Unlock()
 	return closed
+}
+
+// Read 从底层OPC部件只读流读取解压字节
+// 入参: p 目标接收缓冲区
+// 返回: int 实际读取字节数, error 读取、关闭或EOF错误
+func (r *readerPartReadCloser) Read(p []byte) (int, error) {
+	return r.rc.Read(p)
+}
+
+// Close 关闭底层OPC部件解压流并幂等释放关联Reader的活跃读引用计数
+// 返回: error 底层流关闭错误
+func (r *readerPartReadCloser) Close() error {
+	err := r.rc.Close()
+	r.relOnce.Do(func() {
+		r.reader.releaseRead()
+	})
+	return err
 }
