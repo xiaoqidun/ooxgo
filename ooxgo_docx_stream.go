@@ -32,9 +32,11 @@ import (
 	baseimg "github.com/xiaoqidun/ooxgo/internal/base/image"
 )
 
-// DOCX流式读写固定缓冲尺寸常量
+// DOCX流式读写固定缓冲与模板解析上限常量
 const (
-	docxStreamBufSize = 32 * 1024
+	docxStreamBufSize        = 32 * 1024
+	docxStreamMaxTagBytes    = xmlStreamMaxTokenBufSize
+	docxStreamMaxSectPrBytes = xmlStreamMaxTokenBufSize
 )
 
 // docxStreamExternalBookmarkSentinel 标识由流式BeginBookmark外部托管的跨段落书签，防止writeParagraph在段尾提前闭合
@@ -216,6 +218,7 @@ type WordBlockReader struct {
 	closed              bool
 	inBody              bool
 	depth               int
+	tagStack            []string
 	pending             []WordBlock
 	lookaheadBlock      *WordBlock
 	lookaheadSectChg    bool
@@ -230,6 +233,7 @@ type WordBlockReader struct {
 	streamTableRows     bool
 	inStreamTable       bool
 	streamTblDepth      int
+	streamTblStack      []string
 	streamTblRowIdx     int
 	streamTblPrXML      []byte
 	streamTblGridXML    []byte
@@ -259,9 +263,9 @@ type WordBlockReader struct {
 	fontsCache          []WordEmbeddedFont
 }
 
-// docxStreamCaptureClosedElement 从流式XML扫描器捕获当前完整元素并校验起始标签确已闭合（防截断EOF静默返回残缺XML）
+// docxStreamCaptureClosedElement 从流式XML扫描器捕获当前完整元素并校验标签配对闭合（防截断EOF或错位闭合静默产出残缺XML）
 // 入参: sc 流式XML扫描器
-// 返回: []byte 完整元素原始XML, error 读取或截断错误
+// 返回: []byte 完整元素原始XML, error 读取、标签不配对或截断错误
 func docxStreamCaptureClosedElement(sc *xmlStreamScanner) ([]byte, error) {
 	wasStart := sc.event() == xmlStart
 	raw, err := sc.captureElementXML()
@@ -275,27 +279,58 @@ func docxStreamCaptureClosedElement(sc *xmlStreamScanner) ([]byte, error) {
 		return nil, io.ErrUnexpectedEOF
 	}
 	sub := newXMLScanner(raw)
-	depth := 0
+	var stack []string
 	seenRoot := false
 	for sub.next() {
 		switch sub.kind {
 		case xmlStart:
 			seenRoot = true
-			depth++
+			stack = append(stack, string(sub.rawName))
 		case xmlSelfClose:
 			if !seenRoot {
 				return raw, nil
 			}
 		case xmlEnd:
-			if depth > 0 {
-				depth--
+			endName := string(sub.rawName)
+			if len(stack) == 0 || stack[len(stack)-1] != endName {
+				return nil, fmt.Errorf("malformed xml: mismatched closing tag </%s>", endName)
 			}
+			stack = stack[:len(stack)-1]
 		}
 	}
-	if !seenRoot || depth != 0 {
+	if !seenRoot || len(stack) != 0 {
 		return nil, io.ErrUnexpectedEOF
 	}
 	return raw, nil
+}
+
+// docxStreamSkipClosedElement 跳过流式XML扫描器当前元素子树并严格校验嵌套标签配对与完整闭合
+// 入参: sc 流式XML扫描器
+// 返回: error 读取、标签不配对或截断EOF错误
+func docxStreamSkipClosedElement(sc *xmlStreamScanner) error {
+	if sc.event() != xmlStart {
+		return sc.err()
+	}
+	stack := []string{string(sc.rawName)}
+	for len(stack) > 0 && sc.next() {
+		switch sc.event() {
+		case xmlStart:
+			stack = append(stack, string(sc.rawName))
+		case xmlEnd:
+			endName := string(sc.rawName)
+			if stack[len(stack)-1] != endName {
+				return fmt.Errorf("malformed xml: mismatched closing tag </%s>", endName)
+			}
+			stack = stack[:len(stack)-1]
+		}
+	}
+	if err := sc.err(); err != nil {
+		return err
+	}
+	if len(stack) > 0 {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
 }
 
 // docxOpenStreamBodyBuffer 按写出配置打开流式正文暂存临时文件或有界内存缓冲（严格遵守禁用临时文件、自定义目录与内存上限）
@@ -1257,13 +1292,22 @@ func docxStreamCopyTemplateBody(src io.Reader, dst *bufio.Writer) ([]byte, strin
 	rootSeen := false
 	docTagName := "w:document"
 	bodyTagName := "w:body"
+	appendSectPr := func(p []byte) error {
+		if len(p) == 0 {
+			return nil
+		}
+		if pendingSectPr.Len()+len(p) > docxStreamMaxSectPrBytes {
+			return fmt.Errorf("%w: template sectPr exceeds size limit", ErrLimitExceeded)
+		}
+		pendingSectPr.Write(p)
+		return nil
+	}
 	writeOut := func(p []byte) error {
 		if len(p) == 0 {
 			return nil
 		}
 		if capturingSectPr {
-			pendingSectPr.Write(p)
-			return nil
+			return appendSectPr(p)
 		}
 		_, err := dst.Write(p)
 		return err
@@ -1278,6 +1322,26 @@ func docxStreamCopyTemplateBody(src io.Reader, dst *bufio.Writer) ([]byte, strin
 		return nil
 	}
 	var tagBuf bytes.Buffer
+	appendTagByte := func(b byte) error {
+		if tagBuf.Len() >= docxStreamMaxTagBytes {
+			return fmt.Errorf("%w: template xml tag exceeds size limit", ErrLimitExceeded)
+		}
+		tagBuf.WriteByte(b)
+		return nil
+	}
+	readTagByte := func() (byte, error) {
+		cb, cerr := br.ReadByte()
+		if cerr != nil {
+			if errors.Is(cerr, io.EOF) {
+				return 0, io.ErrUnexpectedEOF
+			}
+			return 0, cerr
+		}
+		if lerr := appendTagByte(cb); lerr != nil {
+			return 0, lerr
+		}
+		return cb, nil
+	}
 	for {
 		chunk, err := br.ReadSlice('<')
 		if len(chunk) > 0 {
@@ -1302,45 +1366,117 @@ func docxStreamCopyTemplateBody(src io.Reader, dst *bufio.Writer) ([]byte, strin
 			tagBuf.WriteByte('<')
 			inQuote := byte(0)
 			for {
-				b, rerr := br.ReadByte()
+				b, rerr := readTagByte()
 				if rerr != nil {
 					return nil, docTagName, bodyTagName, tplIDs, rerr
 				}
-				tagBuf.WriteByte(b)
-				if tagBuf.Len() == 2 && bytes.Equal(tagBuf.Bytes(), []byte("<?")) {
+				if tagBuf.Len() == 2 && b == '?' {
 					for {
-						cb, cerr := br.ReadByte()
-						if cerr != nil {
+						if _, cerr := readTagByte(); cerr != nil {
 							return nil, docTagName, bodyTagName, tplIDs, cerr
 						}
-						tagBuf.WriteByte(cb)
 						if tagBuf.Len() >= 4 && bytes.HasSuffix(tagBuf.Bytes(), []byte("?>")) {
 							break
 						}
 					}
 					break
 				}
-				if tagBuf.Len() == 4 && bytes.Equal(tagBuf.Bytes(), []byte("<!--")) {
-					for {
-						cb, cerr := br.ReadByte()
+				if tagBuf.Len() == 2 && b == '!' {
+					b3, cerr := readTagByte()
+					if cerr != nil {
+						return nil, docTagName, bodyTagName, tplIDs, cerr
+					}
+					if b3 == '-' {
+						b4, cerr := readTagByte()
 						if cerr != nil {
 							return nil, docTagName, bodyTagName, tplIDs, cerr
 						}
-						tagBuf.WriteByte(cb)
-						if tagBuf.Len() >= 7 && bytes.HasSuffix(tagBuf.Bytes(), []byte("-->")) {
+						if b4 == '-' {
+							for {
+								if _, cerr := readTagByte(); cerr != nil {
+									return nil, docTagName, bodyTagName, tplIDs, cerr
+								}
+								if tagBuf.Len() >= 7 && bytes.HasSuffix(tagBuf.Bytes(), []byte("-->")) {
+									break
+								}
+							}
 							break
 						}
+						if b4 == '>' {
+							break
+						}
+						b3 = b4
 					}
-					break
-				}
-				if tagBuf.Len() == 9 && bytes.Equal(tagBuf.Bytes(), []byte("<![CDATA[")) {
+					bracketDepth := 0
+					declQuote := byte(0)
+					inDeclComment := false
+					inDeclPI := false
+					commentStartLen := 0
+					piStartLen := 0
+					if b3 == '>' {
+						break
+					} else if b3 == '[' {
+						bracketDepth = 1
+					} else if b3 == '"' || b3 == '\'' {
+						declQuote = b3
+					}
 					for {
-						cb, cerr := br.ReadByte()
+						cb, cerr := readTagByte()
 						if cerr != nil {
 							return nil, docTagName, bodyTagName, tplIDs, cerr
 						}
-						tagBuf.WriteByte(cb)
-						if tagBuf.Len() >= 12 && bytes.HasSuffix(tagBuf.Bytes(), []byte("]]>")) {
+						if inDeclComment {
+							if tagBuf.Len()-commentStartLen >= 7 && bytes.HasSuffix(tagBuf.Bytes(), []byte("-->")) {
+								inDeclComment = false
+							}
+							continue
+						}
+						if inDeclPI {
+							if tagBuf.Len()-piStartLen >= 4 && bytes.HasSuffix(tagBuf.Bytes(), []byte("?>")) {
+								inDeclPI = false
+							}
+							continue
+						}
+						if declQuote != 0 {
+							if cb == declQuote {
+								declQuote = 0
+							}
+							continue
+						}
+						if bracketDepth == 1 && tagBuf.Len() == 9 && bytes.Equal(tagBuf.Bytes(), []byte("<![CDATA[")) {
+							for {
+								if _, cerr := readTagByte(); cerr != nil {
+									return nil, docTagName, bodyTagName, tplIDs, cerr
+								}
+								if tagBuf.Len() >= 12 && bytes.HasSuffix(tagBuf.Bytes(), []byte("]]>")) {
+									break
+								}
+							}
+							break
+						}
+						if bracketDepth > 0 && bytes.HasSuffix(tagBuf.Bytes(), []byte("<!--")) {
+							inDeclComment = true
+							commentStartLen = tagBuf.Len() - 4
+							continue
+						}
+						if bracketDepth > 0 && bytes.HasSuffix(tagBuf.Bytes(), []byte("<?")) {
+							inDeclPI = true
+							piStartLen = tagBuf.Len() - 2
+							continue
+						}
+						if cb == '"' || cb == '\'' {
+							declQuote = cb
+							continue
+						}
+						if cb == '[' {
+							bracketDepth++
+							continue
+						}
+						if cb == ']' && bracketDepth > 0 {
+							bracketDepth--
+							continue
+						}
+						if cb == '>' && bracketDepth == 0 {
 							break
 						}
 					}
@@ -1396,7 +1532,9 @@ func docxStreamCopyTemplateBody(src io.Reader, dst *bufio.Writer) ([]byte, strin
 				continue
 			}
 			if capturingSectPr {
-				pendingSectPr.Write(rawTag)
+				if serr := appendSectPr(rawTag); serr != nil {
+					return nil, docTagName, bodyTagName, tplIDs, serr
+				}
 				if !isSelf {
 					if isEnd {
 						sectPrDepth--
@@ -1423,7 +1561,9 @@ func docxStreamCopyTemplateBody(src io.Reader, dst *bufio.Writer) ([]byte, strin
 				if werr := flushPendingSectPr(); werr != nil {
 					return nil, docTagName, bodyTagName, tplIDs, werr
 				}
-				pendingSectPr.Write(rawTag)
+				if serr := appendSectPr(rawTag); serr != nil {
+					return nil, docTagName, bodyTagName, tplIDs, serr
+				}
 				if !isSelf {
 					capturingSectPr = true
 					sectPrDepth = 1
@@ -3134,7 +3274,7 @@ func docxStreamInsertTextIntoTableSDTContent(origCnt []byte, dispVal string, nsB
 	return out.Bytes(), true
 }
 
-// docxStreamReplaceTextInParagraphXML 在单个段落XML切片内跨文本运行安全替换占位符并保留原Run格式，严格限定WordprocessingML文本节点并跳过保护区与嵌套容器
+// docxStreamReplaceTextInParagraphXML 在单个段落XML切片内跨文本片段安全替换占位符并保留原Run格式，严格限定WordprocessingML文本节点并跳过保护区与嵌套容器
 // 入参: paraXML 单个段落原始XML字节, keys 按长度降序排序的键列表, repl 替换映射表, skipRanges 已替换行内SDT或嵌套容器保护区间, nsBase 当前命名空间绑定切片
 // 返回: []byte 替换后的段落XML字节
 func docxStreamReplaceTextInParagraphXML(paraXML []byte, keys []string, repl map[string]string, skipRanges [][2]int, nsBase []xmlNSBinding) []byte {
@@ -4804,21 +4944,21 @@ func (w *WordStreamWriter) SetPageSize(widthPt, heightPt float64) error {
 	return nil
 }
 
-// SetMargins 设置当前活跃节的四周边距（单位pt）
-// 入参: top 上边距pt, bottom 下边距pt, left 左边距pt, right 右边距pt
+// SetMargins 设置当前活跃节的上、右、下、左边距（单位pt）
+// 入参: top 上边距pt, right 右边距pt, bottom 下边距pt, left 左边距pt
 // 返回: error 关闭、非法参数或粘性错误
-func (w *WordStreamWriter) SetMargins(top, bottom, left, right float64) error {
+func (w *WordStreamWriter) SetMargins(top, right, bottom, left float64) error {
 	if err := w.checkWritable(); err != nil {
 		return err
 	}
-	if !docxStreamIsFinite(top) || !docxStreamIsFinite(bottom) || !docxStreamIsFinite(left) || !docxStreamIsFinite(right) || top < 0 || bottom < 0 || left < 0 || right < 0 {
+	if !docxStreamIsFinite(top) || !docxStreamIsFinite(right) || !docxStreamIsFinite(bottom) || !docxStreamIsFinite(left) || top < 0 || right < 0 || bottom < 0 || left < 0 {
 		return w.failWrite(fmt.Errorf("%w: margin must be non-negative finite number", ErrInvalidArgument))
 	}
 	w.tplSectPrDirty = true
 	w.curSec.MarginTop = top
+	w.curSec.MarginRight = right
 	w.curSec.MarginBottom = bottom
 	w.curSec.MarginLeft = left
-	w.curSec.MarginRight = right
 	w.curSec.HasMargins = true
 	return nil
 }
@@ -6737,14 +6877,112 @@ func (w *WordStreamWriter) Abort() {
 	w.releaseSrcReader()
 }
 
+// copyTemplateBodyDependencies 在禁用全包原样保留时沿模板正文与已合并辅助部件的关系图BFS拷贝所需内部依赖部件及其子关系，杜绝悬空引用
+// 入参: docPart 主文档部件路径, mergedRelParts 已合并原关系的辅助部件路径列表, managedParts 已受管部件路径集合
+// 返回: error 读取或拷贝依赖部件错误
+func (w *WordStreamWriter) copyTemplateBodyDependencies(docPart string, mergedRelParts []string, managedParts map[string]bool) error {
+	if w == nil || w.srcPkg == nil || w.osw == nil {
+		return nil
+	}
+	managedNorm := make(map[string]bool, len(managedParts))
+	for k, v := range managedParts {
+		if v {
+			if norm := normalizeOPCPartName(k); norm != "" {
+				managedNorm[norm] = true
+			}
+		}
+	}
+	srcDefaults := w.srcPkg.defaultContentTypes()
+	visited := make(map[string]bool)
+	var queue []string
+	enqueueFromRels := func(srcPart string) {
+		key := w.osw.resolveRelSourceKey(srcPart)
+		for _, rel := range w.osw.partRels[key] {
+			if strings.EqualFold(rel.TargetMode, "External") {
+				continue
+			}
+			target := cleanOPCPartPath(w.srcPkg.resolveTarget(srcPart, rel.Target))
+			norm := normalizeOPCPartName(target)
+			if norm == "" || visited[norm] {
+				continue
+			}
+			queue = append(queue, target)
+		}
+	}
+	enqueueFromRels(docPart)
+	for _, mp := range mergedRelParts {
+		enqueueFromRels(mp)
+	}
+	for len(queue) > 0 {
+		part := queue[0]
+		queue = queue[1:]
+		norm := normalizeOPCPartName(part)
+		if norm == "" || visited[norm] {
+			continue
+		}
+		visited[norm] = true
+		if norm == "[content_types].xml" || strings.HasSuffix(norm, ".rels") || isOPCSignaturePart(norm) {
+			continue
+		}
+		overrideCT := w.srcPkg.partOverrideContentType(part)
+		if w.osw.stripMacros && (isOPCMacroPart(norm) || (overrideCT != "" && isOPCMacroContentType(overrideCT))) {
+			continue
+		}
+		if w.osw.stripPrinterSettings && (isOPCPrinterSettingsPart(norm) || (overrideCT != "" && isOPCPrinterSettingsContentType(overrideCT))) {
+			continue
+		}
+		if managedNorm[norm] || w.osw.written[norm] || !w.srcPkg.hasPart(part) {
+			continue
+		}
+		ext := ""
+		if dot := strings.LastIndexByte(norm, '.'); dot >= 0 && dot > strings.LastIndexByte(norm, '/') {
+			ext = norm[dot+1:]
+		}
+		if ext != "" {
+			if _, exists := w.osw.defaults[ext]; !exists {
+				if defCT := srcDefaults[ext]; defCT != "" && !isOPCSignatureContentType(defCT) && !(w.osw.stripMacros && isOPCMacroContentType(defCT)) && !(w.osw.stripPrinterSettings && isOPCPrinterSettingsContentType(defCT)) {
+					w.osw.defaults[ext] = defCT
+				}
+			}
+		}
+		ct := overrideCT
+		if ct == "" {
+			if _, ok := w.osw.defaults[ext]; !ok {
+				ct = w.srcPkg.contentType(part)
+			}
+		}
+		if (w.osw.stripMacros && isOPCMacroContentType(ct)) || (w.osw.stripPrinterSettings && isOPCPrinterSettingsContentType(ct)) {
+			ct = "application/octet-stream"
+		}
+		if zf, ok := w.srcPkg.files[norm]; ok && zf != nil {
+			if err := w.osw.copyZipFileBounded(zf, part, ct, w.srcPkg); err != nil {
+				return err
+			}
+		} else {
+			data, err := w.srcPkg.readPart(part)
+			if err != nil {
+				return err
+			}
+			if err := w.osw.AddPart(part, ct, data); err != nil {
+				return err
+			}
+		}
+		if err := w.osw.mergePreservedPartRels(w.srcPkg, part, nil); err != nil {
+			return err
+		}
+		enqueueFromRels(part)
+	}
+	return nil
+}
+
 // Close 结束正文流、写出样式/设置/编号部件、流式拷贝document.xml并封闭OPC与加密流
 // 返回: error 封包或关闭错误
 func (w *WordStreamWriter) Close() error {
 	return w.CloseContext(context.Background())
 }
 
-// CloseContext 携带Context结束正文流、写出部件、流式拷贝document.xml并封闭OPC与加密流（取消时中止并零残留清理）
-// 入参: ctx 取消Context，nil采用Background
+// CloseContext 携带上下文结束正文流、写出部件、流式拷贝document.xml并封闭OPC与加密流（取消时中止并零残留清理）
+// 入参: ctx 取消上下文，nil采用Background
 // 返回: error 封包、关闭或取消错误
 func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 	if w == nil {
@@ -7216,6 +7454,9 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 		w.st.ow.addPart("word/styles.xml", docxCTStyles, stylesBytes)
 		w.st.addInternalRel(docPart, docxRelTypeStyles, "styles.xml")
 		replacedDocRelTypes[docxRelTypeStyles] = true
+		if w.srcPkg.hasPart("word/styles.xml") {
+			mergedRelParts = append(mergedRelParts, "word/styles.xml")
+		}
 	}
 	defTab := w.defaultTabStop
 	if defTab <= 0 {
@@ -7523,7 +7764,7 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 	if w.cfg.stripMacros {
 		w.osw.stripMacros = true
 	}
-	if preserveOrig {
+	if w.srcPkg != nil {
 		if w.cfg.stripMacros {
 			replacedDocRelTypes[relTypeVBAProject] = true
 			replacedDocRelTypes[relTypeVBAData] = true
@@ -7567,18 +7808,24 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 		for wp := range w.writtenParts {
 			managedParts[wp] = true
 		}
-		managedRootRels := map[string]bool{
-			relTypeOfficeDocument:       true,
-			relTypeStrictOfficeDocument: true,
-			relTypeCoreProps:            true,
-			relTypeExtProps:             true,
-			relTypeCustomProps:          true,
-		}
-		if w.cfg.hasThumbnail {
-			managedRootRels[relTypeThumbnail] = true
-		}
-		if err := w.osw.CopyPreservedParts(w.srcPkg, managedParts, managedRootRels); err != nil {
-			return abortClose(err)
+		if preserveOrig {
+			managedRootRels := map[string]bool{
+				relTypeOfficeDocument:       true,
+				relTypeStrictOfficeDocument: true,
+				relTypeCoreProps:            true,
+				relTypeExtProps:             true,
+				relTypeCustomProps:          true,
+			}
+			if w.cfg.hasThumbnail {
+				managedRootRels[relTypeThumbnail] = true
+			}
+			if err := w.osw.CopyPreservedParts(w.srcPkg, managedParts, managedRootRels); err != nil {
+				return abortClose(err)
+			}
+		} else {
+			if err := w.copyTemplateBodyDependencies(docPart, mergedRelParts, managedParts); err != nil {
+				return abortClose(err)
+			}
 		}
 	}
 	if err := w.osw.ApplyExtra(w.cfg); err != nil {
@@ -7767,18 +8014,33 @@ func (r *Reader) OpenWordBlocks() (*WordBlockReader, error) {
 		mainPart: mainPart,
 		curSec:   &defSec,
 	}
+	var preStack []string
 	for sc.next() {
 		ev := sc.event()
 		if (ev == xmlStart || ev == xmlSelfClose) && sc.isLocal("background") {
-			if raw, rerr := sc.captureElementXML(); rerr == nil {
-				docxStreamParseBackgroundXML(parser, mainPart, raw)
+			raw, rerr := docxStreamCaptureClosedElement(sc)
+			if rerr != nil {
+				_ = rc.Close()
+				return nil, rerr
 			}
+			docxStreamParseBackgroundXML(parser, mainPart, raw)
 			continue
 		}
 		if ev == xmlStart && sc.isLocal("body") {
 			br.inBody = true
 			br.depth = 1
+			br.tagStack = []string{string(sc.rawName)}
 			break
+		}
+		if ev == xmlStart {
+			preStack = append(preStack, string(sc.rawName))
+		} else if ev == xmlEnd {
+			endName := string(sc.rawName)
+			if len(preStack) == 0 || preStack[len(preStack)-1] != endName {
+				_ = rc.Close()
+				return nil, fmt.Errorf("malformed document.xml: mismatched closing tag </%s>", endName)
+			}
+			preStack = preStack[:len(preStack)-1]
 		}
 	}
 	if err := sc.err(); err != nil {
@@ -7786,6 +8048,10 @@ func (r *Reader) OpenWordBlocks() (*WordBlockReader, error) {
 		return nil, err
 	}
 	if !br.inBody {
+		if len(preStack) > 0 {
+			_ = rc.Close()
+			return nil, io.ErrUnexpectedEOF
+		}
 		br.done = true
 	}
 	br.src = r
@@ -7855,7 +8121,7 @@ func (r *WordBlockReader) applyAnchorEvents(events []docxStreamAnchorEvent) {
 }
 
 // peekNextBodyBlock 执行单块前瞻以在当前块或流式表收尾时即时刷新末尾sectPr节属性并隔离后续块状态
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 func (r *WordBlockReader) peekNextBodyBlock(ctx context.Context) {
 	if r == nil || r.closed || r.done || r.err != nil || r.inStreamTable || len(r.pending) > 0 || r.lookaheadBlock != nil {
 		return
@@ -7923,15 +8189,34 @@ func (r *WordBlockReader) skipRemainingStreamTable() error {
 	r.applyAnchorEvents(r.pendingTblRowEvents)
 	r.pendingTblRowEvents = nil
 	r.pendingTblRowXML = nil
+	var skipErr error
 	for r.streamTblDepth > 0 && r.sc.next() {
 		ev := r.sc.event()
 		if ev == xmlStart {
 			r.streamTblDepth++
+			r.streamTblStack = append(r.streamTblStack, string(r.sc.rawName))
 		} else if ev == xmlEnd {
+			endName := string(r.sc.rawName)
+			if len(r.streamTblStack) > 0 {
+				if r.streamTblStack[len(r.streamTblStack)-1] != endName {
+					skipErr = fmt.Errorf("malformed document.xml: mismatched closing tag </%s>", endName)
+					break
+				}
+				r.streamTblStack = r.streamTblStack[:len(r.streamTblStack)-1]
+			}
 			r.streamTblDepth--
 		}
 	}
+	if skipErr == nil {
+		if err := r.sc.err(); err != nil {
+			skipErr = err
+		} else if r.streamTblDepth > 0 {
+			skipErr = io.ErrUnexpectedEOF
+		}
+	}
 	r.inStreamTable = false
+	r.streamTblDepth = 0
+	r.streamTblStack = nil
 	r.streamTblRowIdx = 0
 	r.streamTblPrXML = nil
 	r.streamTblGridXML = nil
@@ -7943,11 +8228,11 @@ func (r *WordBlockReader) skipRemainingStreamTable() error {
 	r.streamTblSDTs = nil
 	r.streamTblRevDepths = nil
 	r.streamTblRevs = nil
-	return r.sc.err()
+	return skipErr
 }
 
 // readNextStreamTableRowRaw 从底层流式扫描器推进读取下一条原始表格行<w:tr>及其外包行级SDT、修订与行间锚点事件（不提前修改活跃锚点状态）
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: []byte 原始<w:tr>XML字节, *WordSDT 行级外包内容控件指针, *WordRevision 行级外包修订指针, []docxStreamAnchorEvent 行间锚点事件切片, bool 是否成功读到下一行
 func (r *WordBlockReader) readNextStreamTableRowRaw(ctx context.Context) ([]byte, *WordSDT, *WordRevision, []docxStreamAnchorEvent, bool) {
 	var events []docxStreamAnchorEvent
@@ -7993,12 +8278,14 @@ func (r *WordBlockReader) readNextStreamTableRowRaw(ctx context.Context) ([]byte
 				}
 				if ev == xmlStart {
 					r.streamTblDepth++
+					r.streamTblStack = append(r.streamTblStack, string(r.sc.rawName))
 				}
 				continue
 			case "bookmarkEnd":
 				events = append(events, docxStreamAnchorEvent{kind: 2, id: r.sc.attrValue("id")})
 				if ev == xmlStart {
 					r.streamTblDepth++
+					r.streamTblStack = append(r.streamTblStack, string(r.sc.rawName))
 				}
 				continue
 			case "commentRangeStart":
@@ -8007,6 +8294,7 @@ func (r *WordBlockReader) readNextStreamTableRowRaw(ctx context.Context) ([]byte
 				}
 				if ev == xmlStart {
 					r.streamTblDepth++
+					r.streamTblStack = append(r.streamTblStack, string(r.sc.rawName))
 				}
 				continue
 			case "commentRangeEnd":
@@ -8015,12 +8303,14 @@ func (r *WordBlockReader) readNextStreamTableRowRaw(ctx context.Context) ([]byte
 				}
 				if ev == xmlStart {
 					r.streamTblDepth++
+					r.streamTblStack = append(r.streamTblStack, string(r.sc.rawName))
 				}
 				continue
 			}
 			if ev == xmlStart {
 				if local == "sdt" {
 					r.streamTblDepth++
+					r.streamTblStack = append(r.streamTblStack, string(r.sc.rawName))
 					r.streamTblSDTDepths = append(r.streamTblSDTDepths, r.streamTblDepth)
 					r.streamTblSDTs = append(r.streamTblSDTs, nil)
 				} else if local == "sdtPr" && len(r.streamTblSDTDepths) > 0 && r.streamTblDepth == r.streamTblSDTDepths[len(r.streamTblSDTDepths)-1] {
@@ -8048,19 +8338,29 @@ func (r *WordBlockReader) readNextStreamTableRowRaw(ctx context.Context) ([]byte
 					}
 				} else if local == "sdtContent" {
 					r.streamTblDepth++
+					r.streamTblStack = append(r.streamTblStack, string(r.sc.rawName))
 				} else if local == "ins" || local == "del" || local == "moveFrom" || local == "moveTo" {
 					rev := docxStreamParseRevisionAttr(r.sc, local)
 					r.streamTblDepth++
+					r.streamTblStack = append(r.streamTblStack, string(r.sc.rawName))
 					r.streamTblRevDepths = append(r.streamTblRevDepths, r.streamTblDepth)
 					r.streamTblRevs = append(r.streamTblRevs, rev)
 				} else {
-					if err := r.sc.skipElement(); err != nil {
+					if err := docxStreamSkipClosedElement(r.sc); err != nil {
 						r.err = err
 						return nil, nil, nil, events, false
 					}
 				}
 			}
 		case xmlEnd:
+			endName := string(r.sc.rawName)
+			if len(r.streamTblStack) > 0 {
+				if r.streamTblStack[len(r.streamTblStack)-1] != endName {
+					r.err = fmt.Errorf("malformed document.xml: mismatched closing tag </%s>", endName)
+					return nil, nil, nil, events, false
+				}
+				r.streamTblStack = r.streamTblStack[:len(r.streamTblStack)-1]
+			}
 			if len(r.streamTblSDTDepths) > 0 && r.streamTblDepth == r.streamTblSDTDepths[len(r.streamTblSDTDepths)-1] {
 				r.streamTblSDTDepths = r.streamTblSDTDepths[:len(r.streamTblSDTDepths)-1]
 				r.streamTblSDTs = r.streamTblSDTs[:len(r.streamTblSDTs)-1]
@@ -8086,8 +8386,8 @@ func (r *WordBlockReader) NextTableRow() (*WordTableRow, bool) {
 	return r.NextTableRowContext(context.Background())
 }
 
-// NextTableRowContext 携带Context在开启SetStreamTableRows并停驻于表格块时以常数内存流式读取并返回下一行<w:tr>
-// 入参: ctx 取消Context，nil采用Background
+// NextTableRowContext 携带上下文在开启SetStreamTableRows并停驻于表格块时以常数内存流式读取并返回下一行<w:tr>
+// 入参: ctx 取消上下文，nil采用Background
 // 返回: *WordTableRow 解析出的单行表格指针, bool 是否成功读到下一行
 func (r *WordBlockReader) NextTableRowContext(ctx context.Context) (*WordTableRow, bool) {
 	if r == nil || r.closed || r.err != nil {
@@ -8109,6 +8409,8 @@ func (r *WordBlockReader) NextTableRowContext(ctx context.Context) (*WordTableRo
 	}
 	clearStreamTbl := func() {
 		r.inStreamTable = false
+		r.streamTblDepth = 0
+		r.streamTblStack = nil
 		r.streamTblRowIdx = 0
 		r.streamTblPrXML = nil
 		r.streamTblGridXML = nil
@@ -8199,7 +8501,7 @@ func (r *WordBlockReader) NextTableRowContext(ctx context.Context) (*WordTableRo
 }
 
 // readNextBodyBlock 单遍顺序推进底层扫描器读取下一个正文块或更新末尾sectPr（不含二次扫描）
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: WordBlock 读到的块, bool 是否读到有效块, bool 该块后是否进入下一节, bool 是否已抵达</w:body>尾节sectPr
 func (r *WordBlockReader) readNextBodyBlock(ctx context.Context) (WordBlock, bool, bool, bool) {
 	if len(r.pending) > 0 {
@@ -8221,9 +8523,10 @@ func (r *WordBlockReader) readNextBodyBlock(ctx context.Context) (WordBlock, boo
 			local := string(r.sc.localName())
 			switch local {
 			case "p":
-				raw, err := r.sc.captureElementXML()
+				raw, err := docxStreamCaptureClosedElement(r.sc)
 				if err != nil {
 					r.err = err
+					r.done = true
 					return WordBlock{}, false, false, false
 				}
 				subSc := r.newSubScanner(raw)
@@ -8272,6 +8575,7 @@ func (r *WordBlockReader) readNextBodyBlock(ctx context.Context) (WordBlock, boo
 					var revDepths []int
 					var revStack []*WordRevision
 					tblDepth := 1
+					tblTagStack := []string{string(r.sc.rawName)}
 					for tblDepth > 0 && r.sc.next() {
 						if ctx != nil {
 							if err := ctx.Err(); err != nil {
@@ -8288,6 +8592,7 @@ func (r *WordBlockReader) readNextBodyBlock(ctx context.Context) (WordBlock, boo
 								raw, err := docxStreamCaptureClosedElement(r.sc)
 								if err != nil {
 									r.err = err
+									r.done = true
 									return WordBlock{}, false, false, false
 								}
 								prXML = raw
@@ -8297,6 +8602,7 @@ func (r *WordBlockReader) readNextBodyBlock(ctx context.Context) (WordBlock, boo
 								raw, err := docxStreamCaptureClosedElement(r.sc)
 								if err != nil {
 									r.err = err
+									r.done = true
 									return WordBlock{}, false, false, false
 								}
 								gridXML = raw
@@ -8306,6 +8612,7 @@ func (r *WordBlockReader) readNextBodyBlock(ctx context.Context) (WordBlock, boo
 								raw, err := docxStreamCaptureClosedElement(r.sc)
 								if err != nil {
 									r.err = err
+									r.done = true
 									return WordBlock{}, false, false, false
 								}
 								firstTrXML = raw
@@ -8332,12 +8639,14 @@ func (r *WordBlockReader) readNextBodyBlock(ctx context.Context) (WordBlock, boo
 								}
 								if tev == xmlStart {
 									tblDepth++
+									tblTagStack = append(tblTagStack, string(r.sc.rawName))
 								}
 								continue
 							case "bookmarkEnd":
 								firstEvents = append(firstEvents, docxStreamAnchorEvent{kind: 2, id: r.sc.attrValue("id")})
 								if tev == xmlStart {
 									tblDepth++
+									tblTagStack = append(tblTagStack, string(r.sc.rawName))
 								}
 								continue
 							case "commentRangeStart":
@@ -8346,6 +8655,7 @@ func (r *WordBlockReader) readNextBodyBlock(ctx context.Context) (WordBlock, boo
 								}
 								if tev == xmlStart {
 									tblDepth++
+									tblTagStack = append(tblTagStack, string(r.sc.rawName))
 								}
 								continue
 							case "commentRangeEnd":
@@ -8354,18 +8664,21 @@ func (r *WordBlockReader) readNextBodyBlock(ctx context.Context) (WordBlock, boo
 								}
 								if tev == xmlStart {
 									tblDepth++
+									tblTagStack = append(tblTagStack, string(r.sc.rawName))
 								}
 								continue
 							}
 							if tev == xmlStart {
 								if tl == "sdt" {
 									tblDepth++
+									tblTagStack = append(tblTagStack, string(r.sc.rawName))
 									sdtDepths = append(sdtDepths, tblDepth)
 									sdtStack = append(sdtStack, nil)
 								} else if tl == "sdtPr" && len(sdtDepths) > 0 && tblDepth == sdtDepths[len(sdtDepths)-1] {
 									rawPr, err := docxStreamCaptureClosedElement(r.sc)
 									if err != nil {
 										r.err = err
+										r.done = true
 										return WordBlock{}, false, false, false
 									}
 									sub := r.newSubScanner(rawPr)
@@ -8387,17 +8700,27 @@ func (r *WordBlockReader) readNextBodyBlock(ctx context.Context) (WordBlock, boo
 									}
 								} else if tl == "sdtContent" {
 									tblDepth++
+									tblTagStack = append(tblTagStack, string(r.sc.rawName))
 								} else if tl == "ins" || tl == "del" || tl == "moveFrom" || tl == "moveTo" {
 									rev := docxStreamParseRevisionAttr(r.sc, tl)
 									tblDepth++
+									tblTagStack = append(tblTagStack, string(r.sc.rawName))
 									revDepths = append(revDepths, tblDepth)
 									revStack = append(revStack, rev)
-								} else if err := r.sc.skipElement(); err != nil {
+								} else if err := docxStreamSkipClosedElement(r.sc); err != nil {
 									r.err = err
+									r.done = true
 									return WordBlock{}, false, false, false
 								}
 							}
 						case xmlEnd:
+							endName := string(r.sc.rawName)
+							if len(tblTagStack) == 0 || tblTagStack[len(tblTagStack)-1] != endName {
+								r.err = fmt.Errorf("malformed document.xml: mismatched closing tag </%s>", endName)
+								r.done = true
+								return WordBlock{}, false, false, false
+							}
+							tblTagStack = tblTagStack[:len(tblTagStack)-1]
 							if len(sdtDepths) > 0 && tblDepth == sdtDepths[len(sdtDepths)-1] {
 								sdtDepths = sdtDepths[:len(sdtDepths)-1]
 								sdtStack = sdtStack[:len(sdtStack)-1]
@@ -8441,6 +8764,7 @@ func (r *WordBlockReader) readNextBodyBlock(ctx context.Context) (WordBlock, boo
 					if tblDepth > 0 || len(firstTrXML) > 0 {
 						r.inStreamTable = true
 						r.streamTblDepth = tblDepth
+						r.streamTblStack = tblTagStack
 						r.streamTblRowIdx = 0
 						r.streamTblPrXML = prXML
 						r.streamTblGridXML = gridXML
@@ -8457,9 +8781,10 @@ func (r *WordBlockReader) readNextBodyBlock(ctx context.Context) (WordBlock, boo
 					}
 					return WordBlock{Kind: "table", Table: hdrTbl}, true, false, false
 				}
-				raw, err := r.sc.captureElementXML()
+				raw, err := docxStreamCaptureClosedElement(r.sc)
 				if err != nil {
 					r.err = err
+					r.done = true
 					return WordBlock{}, false, false, false
 				}
 				subSc := r.newSubScanner(raw)
@@ -8477,9 +8802,10 @@ func (r *WordBlockReader) readNextBodyBlock(ctx context.Context) (WordBlock, boo
 				if ev == xmlSelfClose {
 					continue
 				}
-				raw, err := r.sc.captureElementXML()
+				raw, err := docxStreamCaptureClosedElement(r.sc)
 				if err != nil {
 					r.err = err
+					r.done = true
 					return WordBlock{}, false, false, false
 				}
 				subSc := r.newSubScanner(raw)
@@ -8497,9 +8823,10 @@ func (r *WordBlockReader) readNextBodyBlock(ctx context.Context) (WordBlock, boo
 				}
 				continue
 			case "altChunk":
-				raw, err := r.sc.captureElementXML()
+				raw, err := docxStreamCaptureClosedElement(r.sc)
 				if err != nil {
 					r.err = err
+					r.done = true
 					return WordBlock{}, false, false, false
 				}
 				subSc := r.newSubScanner(raw)
@@ -8518,9 +8845,10 @@ func (r *WordBlockReader) readNextBodyBlock(ctx context.Context) (WordBlock, boo
 					r.curSec = r.parser.buildSection(spec, nil, r.curSec)
 					return WordBlock{}, false, false, true
 				}
-				raw, err := r.sc.captureElementXML()
+				raw, err := docxStreamCaptureClosedElement(r.sc)
 				if err != nil {
 					r.err = err
+					r.done = true
 					return WordBlock{}, false, false, false
 				}
 				subSc := r.newSubScanner(raw)
@@ -8538,6 +8866,7 @@ func (r *WordBlockReader) readNextBodyBlock(ctx context.Context) (WordBlock, boo
 				}
 				if ev == xmlStart {
 					r.depth++
+					r.tagStack = append(r.tagStack, string(r.sc.rawName))
 				}
 				continue
 			case "commentRangeEnd":
@@ -8546,12 +8875,14 @@ func (r *WordBlockReader) readNextBodyBlock(ctx context.Context) (WordBlock, boo
 				}
 				if ev == xmlStart {
 					r.depth++
+					r.tagStack = append(r.tagStack, string(r.sc.rawName))
 				}
 				continue
 			case "oMathPara", "oMath":
-				raw, err := r.sc.captureElementXML()
+				raw, err := docxStreamCaptureClosedElement(r.sc)
 				if err != nil {
 					r.err = err
+					r.done = true
 					return WordBlock{}, false, false, false
 				}
 				subSc := r.newSubScanner(raw)
@@ -8576,14 +8907,16 @@ func (r *WordBlockReader) readNextBodyBlock(ctx context.Context) (WordBlock, boo
 			case "sdtContent", "smartTag", "customXml":
 				if ev == xmlStart {
 					r.depth++
+					r.tagStack = append(r.tagStack, string(r.sc.rawName))
 				}
 				continue
 			case "ins", "del", "moveTo", "moveFrom":
 				if ev == xmlStart {
 					revType := local
-					raw, err := r.sc.captureElementXML()
+					raw, err := docxStreamCaptureClosedElement(r.sc)
 					if err != nil {
 						r.err = err
+						r.done = true
 						return WordBlock{}, false, false, false
 					}
 					subSc := r.newSubScanner(raw)
@@ -8605,17 +8938,19 @@ func (r *WordBlockReader) readNextBodyBlock(ctx context.Context) (WordBlock, boo
 				continue
 			case "sdtPr", "sdtEndPr":
 				if ev == xmlStart {
-					if err := r.sc.skipElement(); err != nil {
+					if err := docxStreamSkipClosedElement(r.sc); err != nil {
 						r.err = err
+						r.done = true
 						return WordBlock{}, false, false, false
 					}
 				}
 				continue
 			case "AlternateContent":
 				if ev == xmlStart {
-					raw, err := r.sc.captureElementXML()
+					raw, err := docxStreamCaptureClosedElement(r.sc)
 					if err != nil {
 						r.err = err
+						r.done = true
 						return WordBlock{}, false, false, false
 					}
 					subSc := r.newSubScanner(raw)
@@ -8650,24 +8985,41 @@ func (r *WordBlockReader) readNextBodyBlock(ctx context.Context) (WordBlock, boo
 				}
 				if ev == xmlStart {
 					r.depth++
+					r.tagStack = append(r.tagStack, string(r.sc.rawName))
 				}
 				continue
 			case "bookmarkEnd":
 				delete(r.parser.activeBookmarks, r.sc.attrValue("id"))
 				if ev == xmlStart {
 					r.depth++
+					r.tagStack = append(r.tagStack, string(r.sc.rawName))
 				}
 				continue
 			default:
 				if ev == xmlStart {
-					if err := r.sc.skipElement(); err != nil {
+					if err := docxStreamSkipClosedElement(r.sc); err != nil {
 						r.err = err
+						r.done = true
 						return WordBlock{}, false, false, false
 					}
 				}
 			}
 		case xmlEnd:
+			endName := string(r.sc.rawName)
+			if len(r.tagStack) == 0 || r.tagStack[len(r.tagStack)-1] != endName {
+				r.err = fmt.Errorf("malformed document.xml: mismatched closing tag </%s>", endName)
+				r.done = true
+				return WordBlock{}, false, false, false
+			}
+			r.tagStack = r.tagStack[:len(r.tagStack)-1]
 			r.depth--
+		}
+	}
+	if r.err == nil {
+		if err := r.sc.err(); err != nil {
+			r.err = err
+		} else if r.depth > 0 {
+			r.err = io.ErrUnexpectedEOF
 		}
 	}
 	return WordBlock{}, false, false, false
@@ -8679,8 +9031,8 @@ func (r *WordBlockReader) Next() bool {
 	return r.NextContext(context.Background())
 }
 
-// NextContext 携带Context单遍流式推进至下一个正文段落、表格或内容控件块，并支持取消中断与尾节属性即时关联
-// 入参: ctx 取消Context，nil采用Background
+// NextContext 携带上下文单遍流式推进至下一个正文段落、表格或内容控件块，并支持取消中断与尾节属性即时关联
+// 入参: ctx 取消上下文，nil采用Background
 // 返回: bool 是否成功读取到下一个正文块
 func (r *WordBlockReader) NextContext(ctx context.Context) bool {
 	if r == nil || r.closed || r.done || r.err != nil {
@@ -8747,8 +9099,12 @@ func (r *WordBlockReader) NextContext(ctx context.Context) bool {
 		}
 	}
 	if !ok {
-		if err := r.sc.err(); err != nil {
-			r.err = err
+		if r.err == nil {
+			if err := r.sc.err(); err != nil {
+				r.err = err
+			} else if r.inBody && r.depth > 0 {
+				r.err = io.ErrUnexpectedEOF
+			}
 		}
 		r.done = true
 		r.hasCur = false
@@ -9074,4 +9430,160 @@ func (r *WordBlockReader) Close() error {
 		src.releaseRead()
 	}
 	return closeErr
+}
+
+// ExecuteMailMergeStream 以常数内存流式执行多记录邮件合并并将结果DOCX直接写出至目标输出流
+// 入参: ctx 取消上下文，nil采用Background, w 目标输出流, records 记录切片, mergeOpts 邮件合并选项, writeOpts 可选写出选项
+// 返回: int64 写入字节总数, error 合并或写出错误
+func (d *WordDocument) ExecuteMailMergeStream(ctx context.Context, w io.Writer, records []map[string]any, mergeOpts MailMergeOptions, writeOpts ...WriteOption) (int64, error) {
+	idx := 0
+	return d.ExecuteMailMergeStreamFunc(ctx, w, func() (map[string]any, bool, error) {
+		if idx >= len(records) {
+			return nil, false, nil
+		}
+		rec := records[idx]
+		idx++
+		return rec, true, nil
+	}, mergeOpts, writeOpts...)
+}
+
+// ExecuteMailMergeStreamFunc 按迭代器拉取数据记录以常数内存流式执行邮件合并并直接写出标准DOCX
+// 入参: ctx 取消上下文，nil采用Background, w 目标输出流, next 记录迭代回调（返回record, ok, err）, mergeOpts 邮件合并选项, writeOpts 可选写出选项
+// 返回: int64 写入字节总数, error 合并或写出错误
+func (d *WordDocument) ExecuteMailMergeStreamFunc(ctx context.Context, w io.Writer, next func() (map[string]any, bool, error), mergeOpts MailMergeOptions, writeOpts ...WriteOption) (int64, error) {
+	if d == nil || w == nil || next == nil {
+		return 0, ErrNilArgument
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	sw, err := NewWordStreamWriter(w, writeOpts...)
+	if err != nil {
+		return 0, err
+	}
+	if len(d.Styles) > 0 {
+		if err := sw.SetStyles(d.Styles); err != nil {
+			sw.Abort()
+			return 0, err
+		}
+	}
+	if len(d.Lists) > 0 {
+		if err := sw.SetLists(d.Lists); err != nil {
+			sw.Abort()
+			return 0, err
+		}
+	}
+	if d.Theme != nil {
+		if err := sw.SetTheme(d.Theme); err != nil {
+			sw.Abort()
+			return 0, err
+		}
+	}
+	if d.DocDefaults != nil {
+		if err := sw.SetDocDefaults(d.DocDefaults); err != nil {
+			sw.Abort()
+			return 0, err
+		}
+	}
+	if len(d.DocVars) > 0 {
+		if err := sw.SetDocVars(d.DocVars); err != nil {
+			sw.Abort()
+			return 0, err
+		}
+	}
+	if d.PageBackground != nil {
+		if err := sw.SetPageBackground(d.PageBackground); err != nil {
+			sw.Abort()
+			return 0, err
+		}
+	}
+	if d.DefaultTabStop > 0 {
+		if err := sw.SetDefaultTabStop(d.DefaultTabStop); err != nil {
+			sw.Abort()
+			return 0, err
+		}
+	}
+	for _, ef := range d.EmbeddedFonts {
+		if err := sw.AddEmbeddedFont(ef); err != nil {
+			sw.Abort()
+			return 0, err
+		}
+	}
+	for _, cx := range d.CustomXML {
+		if err := sw.AddCustomXML(cx); err != nil {
+			sw.Abort()
+			return 0, err
+		}
+	}
+	firstSectionWritten := false
+	recordCount := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			sw.Abort()
+			return 0, err
+		}
+		rec, ok, rerr := next()
+		if rerr != nil {
+			sw.Abort()
+			return 0, rerr
+		}
+		if !ok {
+			break
+		}
+		recordCount++
+		merged, merr := d.ExecuteMailMergeWithRegionsContext(ctx, rec, mergeOpts)
+		if merr != nil {
+			sw.Abort()
+			return 0, merr
+		}
+		for _, sec := range merged.Sections {
+			if sec == nil {
+				continue
+			}
+			secCopy := docxCloneSection(sec)
+			secCopy.Blocks = nil
+			if !firstSectionWritten {
+				if err := sw.SetPageSetup(*secCopy); err != nil {
+					sw.Abort()
+					return 0, err
+				}
+				firstSectionWritten = true
+			} else {
+				if secCopy.SectionType == "" {
+					secCopy.SectionType = "nextPage"
+				}
+				if err := sw.WriteSectionBreak(*secCopy); err != nil {
+					sw.Abort()
+					return 0, err
+				}
+			}
+			for _, blk := range sec.Blocks {
+				if err := sw.WriteBlock(blk); err != nil {
+					sw.Abort()
+					return 0, err
+				}
+			}
+		}
+	}
+	if recordCount == 0 && len(d.Sections) > 0 && d.Sections[0] != nil {
+		secCopy := docxCloneSection(d.Sections[0])
+		secCopy.Blocks = nil
+		if err := sw.SetPageSetup(*secCopy); err != nil {
+			sw.Abort()
+			return 0, err
+		}
+		for _, blk := range d.Sections[0].Blocks {
+			if err := sw.WriteBlock(blk); err != nil {
+				sw.Abort()
+				return 0, err
+			}
+		}
+	}
+	if err := sw.CloseContext(ctx); err != nil {
+		return 0, err
+	}
+	return sw.BytesWritten(), nil
 }

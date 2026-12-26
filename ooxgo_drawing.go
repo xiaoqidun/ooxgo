@@ -15,6 +15,7 @@
 package ooxgo
 
 import (
+	"cmp"
 	"encoding/binary"
 	"math"
 	"sort"
@@ -257,7 +258,21 @@ type dmlEffectSpec struct {
 	Grow            bool
 }
 
-// dmlEffects 表示<a:effectLst>容器解析得到的全部视觉效果集合
+// dmlDAGFilterOp 表示<a:effectDag>中按声明顺序解析出的扩展滤镜操作
+type dmlDAGFilterOp struct {
+	Kind     string
+	Blend    string
+	Color    dmlColorSpec
+	Radius   float64
+	Hue      float64
+	Sat      float64
+	Lum      float64
+	Bright   float64
+	Contrast float64
+	Amount   float64
+}
+
+// dmlEffects 表示<a:effectLst>或<a:effectDag>容器解析得到的全部视觉效果集合
 type dmlEffects struct {
 	OuterShadow dmlEffectSpec
 	InnerShadow dmlEffectSpec
@@ -266,6 +281,7 @@ type dmlEffects struct {
 	Reflection  dmlEffectSpec
 	Blur        dmlEffectSpec
 	PrstShadow  dmlEffectSpec
+	DAGOps      []dmlDAGFilterOp
 }
 
 // dmlFill 表示DrawingML完整填充样式
@@ -306,16 +322,21 @@ type dmlLineEnd struct {
 type dmlStroke struct {
 	HasLine    bool
 	NoFill     bool
+	HasWidth   bool
 	Width      float64
 	Fill       dmlFill
+	HasCap     bool
 	Cap        gfxgo.LineCap
+	HasJoin    bool
 	Join       gfxgo.LineJoin
 	MiterLim   float64
 	Compound   string
 	Align      string
 	PrstDash   string
 	CustomDash []float64
+	HasHeadEnd bool
 	HeadEnd    dmlLineEnd
+	HasTailEnd bool
 	TailEnd    dmlLineEnd
 }
 
@@ -394,11 +415,12 @@ type dmlGeomPath struct {
 	Cmds        []dmlGeomCmd
 }
 
-// dmlGeomPathPart 表示预设或自定义几何中带独立明暗填充与描边控制的子路径片段
+// dmlGeomPathPart 表示预设或自定义几何中带独立明暗填充、描边与3D挤出控制的子路径片段
 type dmlGeomPathPart struct {
-	Path     gfxgo.Path
-	FillMode string
-	Stroke   bool
+	Path        gfxgo.Path
+	FillMode    string
+	Stroke      bool
+	NoExtrusion bool
 }
 
 // dmlGeomRect 表示自定义几何<a:rect>文本框四边坐标或指南公式表达式
@@ -1285,6 +1307,118 @@ func dmlScanEffects(sc *xmlScanner) dmlEffects {
 					}
 					eff.Blur = spec
 					continue
+				case "cont":
+					if sc.kind == xmlStart {
+						depth++
+					}
+					continue
+				case "blend":
+					if isDAG {
+						bMode := sc.attrValue("blend")
+						if bMode == "" {
+							bMode = "over"
+						}
+						eff.DAGOps = append(eff.DAGOps, dmlDAGFilterOp{Kind: "blend", Blend: bMode})
+					}
+					if sc.kind == xmlStart {
+						depth++
+					}
+					continue
+				case "fillOverlay":
+					op := dmlDAGFilterOp{Kind: "fillOverlay", Blend: sc.attrValue("blend")}
+					if op.Blend == "" {
+						op.Blend = "over"
+					}
+					if sc.kind == xmlStart {
+						foDepth := 1
+						for foDepth > 0 && sc.next() {
+							switch sc.kind {
+							case xmlStart, xmlSelfClose:
+								if foDepth == 1 && isDMLFillTag(sc.local) {
+									f := scanDMLFill(sc)
+									if f.Kind == dmlFillSolid {
+										op.Color = f.Color
+									} else if len(f.GradStops) > 0 {
+										op.Color = f.GradStops[0].Color
+									}
+									continue
+								}
+								if foDepth == 1 && isDMLColorTag(sc.local) {
+									op.Color = scanDMLColorElement(sc)
+									continue
+								}
+								if sc.kind == xmlStart {
+									foDepth++
+								}
+							case xmlEnd:
+								foDepth--
+							}
+						}
+					}
+					if op.Color.Kind != dmlColorNone {
+						eff.DAGOps = append(eff.DAGOps, op)
+					}
+					continue
+				case "alphaOutset":
+					op := dmlDAGFilterOp{Kind: "alphaOutset"}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "rad")); ok {
+						op.Radius = emuToPt(v)
+					}
+					if sc.kind == xmlStart {
+						sc.skipElement()
+					}
+					if math.Abs(op.Radius) > 1e-4 {
+						eff.DAGOps = append(eff.DAGOps, op)
+					}
+					continue
+				case "hsl":
+					op := dmlDAGFilterOp{Kind: "hsl"}
+					if v, ok := parseDMLAngleDegBytes(attrOrEmpty(sc, "hue")); ok {
+						op.Hue = v
+					}
+					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "sat")); ok {
+						op.Sat = v
+					}
+					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "lum")); ok {
+						op.Lum = v
+					}
+					if sc.kind == xmlStart {
+						sc.skipElement()
+					}
+					if op.Hue != 0 || op.Sat != 0 || op.Lum != 0 {
+						eff.DAGOps = append(eff.DAGOps, op)
+					}
+					continue
+				case "lum":
+					op := dmlDAGFilterOp{Kind: "lum"}
+					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "bright")); ok {
+						op.Bright = v
+					}
+					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "contrast")); ok {
+						op.Contrast = v
+					}
+					if sc.kind == xmlStart {
+						sc.skipElement()
+					}
+					if op.Bright != 0 || op.Contrast != 0 {
+						eff.DAGOps = append(eff.DAGOps, op)
+					}
+					continue
+				case "tint":
+					op := dmlDAGFilterOp{Kind: "tint"}
+					if v, ok := parseDMLAngleDegBytes(attrOrEmpty(sc, "hue")); ok {
+						op.Hue = v
+					}
+					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "amt")); ok {
+						op.Amount = v
+					}
+					if sc.kind == xmlStart {
+						sc.skipElement()
+					}
+					if op.Amount != 0 {
+						eff.DAGOps = append(eff.DAGOps, op)
+					}
+					continue
 				}
 			}
 			if sc.kind == xmlStart {
@@ -1344,14 +1478,18 @@ func scanDMLStroke(sc *xmlScanner) dmlStroke {
 		Align:    sc.attrValue("algn"),
 	}
 	if w, ok := parseFloatBytes(attrOrEmpty(sc, "w")); ok && w > 0 {
+		st.HasWidth = true
 		st.Width = emuToPt(w)
 	}
 	switch sc.attrValue("cap") {
 	case "rnd":
+		st.HasCap = true
 		st.Cap = gfxgo.CapRound
 	case "sq":
+		st.HasCap = true
 		st.Cap = gfxgo.CapSquare
 	case "flat":
+		st.HasCap = true
 		st.Cap = gfxgo.CapButt
 	}
 	if sc.kind != xmlStart {
@@ -1398,15 +1536,19 @@ func scanDMLStroke(sc *xmlScanner) dmlStroke {
 						continue
 					}
 				case "round":
+					st.HasJoin = true
 					st.Join = gfxgo.JoinRound
 				case "bevel":
+					st.HasJoin = true
 					st.Join = gfxgo.JoinBevel
 				case "miter":
+					st.HasJoin = true
 					st.Join = gfxgo.JoinMiter
 					if lim, ok := parseDMLPercentBytes(attrOrEmpty(sc, "lim")); ok && lim > 0 {
 						st.MiterLim = lim
 					}
 				case "headEnd":
+					st.HasHeadEnd = true
 					st.HeadEnd = dmlLineEnd{
 						Type:   sc.attrValue("type"),
 						Width:  sc.attrValue("w"),
@@ -1414,6 +1556,7 @@ func scanDMLStroke(sc *xmlScanner) dmlStroke {
 						Cap:    st.Cap,
 					}
 				case "tailEnd":
+					st.HasTailEnd = true
 					st.TailEnd = dmlLineEnd{
 						Type:   sc.attrValue("type"),
 						Width:  sc.attrValue("w"),
@@ -2888,7 +3031,7 @@ func dmlPointInPoly2D(pt gfxgo.Point, poly []gfxgo.Point) bool {
 // 入参: basePath 目标二维矢量轮廓路径, baseFill 主面填充画刷, sp3 三维形状配置, scene3d 三维相机配置, mat 目标仿射变换矩阵, theme 文档主题数据, clrMap 颜色映射表, phColor 占位符基准色
 // 返回: []SceneElement 位于主体之前的立体挤出底层元素, []SceneElement 位于主体之后的高光倒角与轮廓顶层元素
 func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 dmlShape3D, scene3d dmlScene3D, mat gfxgo.Matrix, theme *themeData, clrMap map[string]string, phColor *gfxgo.Color) ([]SceneElement, []SceneElement) {
-	if basePath.Empty() || !dmlHas3D(sp3) {
+	if basePath.Empty() || !dmlHas3DSceneOrShape(scene3d, sp3) {
 		return nil, nil
 	}
 	bounds := basePath.Bounds()
@@ -3057,7 +3200,11 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 				n3 := dmlNormalize3DVec(nx, ny, nz)
 				subSteps := 1
 				if eLen > maxSegLen && (len(polys) > 1 || n > 6) {
-					subSteps = min(int(math.Ceil(eLen/maxSegLen)), 8)
+					rawSub := math.Ceil(eLen / maxSegLen)
+					if !isFiniteFloat(rawSub) || rawSub > 8 {
+						rawSub = 8
+					}
+					subSteps = max(1, int(rawSub))
 				}
 				for s := 0; s < subSteps; s++ {
 					t0 := float64(s) / float64(subSteps)
@@ -3111,10 +3258,10 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 			}
 		}
 		sort.SliceStable(quads, func(i, j int) bool {
-			if math.Abs(quads[i].avgZ-quads[j].avgZ) > 1e-3 {
-				return quads[i].avgZ < quads[j].avgZ
+			if c := cmp.Compare(quads[i].avgZ, quads[j].avgZ); c != 0 {
+				return c < 0
 			}
-			return quads[i].maxZ < quads[j].maxZ
+			return cmp.Compare(quads[i].maxZ, quads[j].maxZ) < 0
 		})
 		for i := 0; i < len(quads); {
 			k := quads[i].key
@@ -3201,6 +3348,33 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 			},
 		})
 	}
+	if !dmlHas3D(sp3) && use3DProj {
+		frontNormal := dmlNormalize3DVec(rot[2], rot[5], rot[8])
+		if frontNormal[2] < 0 {
+			frontNormal = [3]float64{-frontNormal[0], -frontNormal[1], -frontNormal[2]}
+		}
+		litCol := dmlShade3DBlinnPhong(baseCol, frontNormal, viewDir, ambient, lights, sp3.Material)
+		baseLum := 0.2126*float64(baseCol.R) + 0.7152*float64(baseCol.G) + 0.0722*float64(baseCol.B)
+		litLum := 0.2126*float64(litCol.R) + 0.7152*float64(litCol.G) + 0.0722*float64(litCol.B)
+		diff := litLum - baseLum
+		if math.Abs(diff) > 0.02 {
+			overlay := gfxgo.Black
+			if diff > 0 {
+				overlay = gfxgo.White
+			}
+			overlay.A = float32(clamp01(math.Min(math.Abs(diff)*0.55, 0.35)))
+			frontElems = append(frontElems, SceneElement{
+				Kind: SceneElementPath,
+				Path: &ScenePath{
+					Path:     frontBase,
+					Fill:     SolidScenePaint(overlay),
+					FillRule: gfxgo.FillNonZero,
+					Matrix:   mat,
+					Opacity:  1,
+				},
+			})
+		}
+	}
 	return backElems, frontElems
 }
 
@@ -3208,7 +3382,7 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 // 入参: sp DrawingML图形属性, theme 文档主题数据, clrMap 颜色映射表, phColor 占位符基准色
 // 返回: []SceneElement 主形状前的三维挤出元素, []SceneElement 主形状后的三维倒角轮廓元素
 func dmlShape3DElements(sp dmlShapeProps, theme *themeData, clrMap map[string]string, phColor *gfxgo.Color) ([]SceneElement, []SceneElement) {
-	if !dmlHas3D(sp.Shape3D) || sp.Fill.Kind == dmlFillBlip {
+	if !dmlHas3DSceneOrShape(sp.Scene3D, sp.Shape3D) || sp.Fill.Kind == dmlFillBlip {
 		return nil, nil
 	}
 	w, h := sp.Transform.W, sp.Transform.H
@@ -3221,7 +3395,7 @@ func dmlShape3DElements(sp dmlShapeProps, theme *themeData, clrMap map[string]st
 	} else {
 		parts = buildPresetGeometryParts(sp.PresetGeom, w, h, sp.AdjustValues)
 	}
-	merged := mergeGeomPartsPath(parts)
+	merged := mergeGeomPartsPathForExtrusion(parts)
 	if merged.Empty() {
 		return nil, nil
 	}
@@ -5957,27 +6131,31 @@ func presetTextRect(preset string, w, h float64, avs map[string]float64) gfxgo.R
 	case "rightArrow":
 		sh := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
 		hw := math.Min(w, ss*dmlAdj(avs, "adj2", 50000, 0, dmlMaxAdj(w, ss))/100000.0)
-		return dmlSafeTextRect(0, 0.5*(h-sh), w-hw*0.5, sh, w, h)
+		return dmlSafeTextRect(0, 0.5*(h-sh), w-hw*(sh/h), sh, w, h)
 	case "leftArrow":
 		sh := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
 		hw := math.Min(w, ss*dmlAdj(avs, "adj2", 50000, 0, dmlMaxAdj(w, ss))/100000.0)
-		return dmlSafeTextRect(hw*0.5, 0.5*(h-sh), w-hw*0.5, sh, w, h)
+		ins := hw * (sh / h)
+		return dmlSafeTextRect(ins, 0.5*(h-sh), w-ins, sh, w, h)
 	case "upArrow":
 		sw := w * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
 		hh := math.Min(h, ss*dmlAdj(avs, "adj2", 50000, 0, dmlMaxAdj(h, ss))/100000.0)
-		return dmlSafeTextRect(0.5*(w-sw), hh*0.5, sw, h-hh*0.5, w, h)
+		ins := hh * (sw / w)
+		return dmlSafeTextRect(0.5*(w-sw), ins, sw, h-ins, w, h)
 	case "downArrow":
 		sw := w * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
 		hh := math.Min(h, ss*dmlAdj(avs, "adj2", 50000, 0, dmlMaxAdj(h, ss))/100000.0)
-		return dmlSafeTextRect(0.5*(w-sw), 0, sw, h-hh*0.5, w, h)
+		return dmlSafeTextRect(0.5*(w-sw), 0, sw, h-hh*(sw/w), w, h)
 	case "leftRightArrow":
 		sh := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
 		hw := math.Min(w*0.5, ss*dmlAdj(avs, "adj2", 50000, 0, 0.5*dmlMaxAdj(w, ss))/100000.0)
-		return dmlSafeTextRect(hw*0.5, 0.5*(h-sh), w-hw, sh, w, h)
+		ins := hw * (sh / h)
+		return dmlSafeTextRect(ins, 0.5*(h-sh), w-2*ins, sh, w, h)
 	case "upDownArrow":
 		sw := w * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
 		hh := math.Min(h*0.5, ss*dmlAdj(avs, "adj2", 50000, 0, 0.5*dmlMaxAdj(h, ss))/100000.0)
-		return dmlSafeTextRect(0.5*(w-sw), hh*0.5, sw, h-hh, w, h)
+		ins := hh * (sw / w)
+		return dmlSafeTextRect(0.5*(w-sw), ins, sw, h-2*ins, w, h)
 	case "homePlate":
 		dx := math.Min(w, ss*dmlAdj(avs, "adj", 50000, 0, dmlMaxAdj(w, ss))/100000.0)
 		return dmlSafeTextRect(0, 0, w-dx*0.5, h, w, h)
@@ -5988,12 +6166,12 @@ func presetTextRect(preset string, w, h float64, avs map[string]float64) gfxgo.R
 		sh := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
 		hw := math.Min(w*0.84375, ss*dmlAdj(avs, "adj2", 50000, 0, 0.84375*dmlMaxAdj(w, ss))/100000.0)
 		x0 := w * 0.15625
-		return dmlSafeTextRect(x0, 0.5*(h-sh), w-x0-hw*0.5, sh, w, h)
+		return dmlSafeTextRect(x0, 0.5*(h-sh), w-x0-hw*(sh/h), sh, w, h)
 	case "notchedRightArrow":
 		sh := h * dmlAdj(avs, "adj1", 50000, 0, 100000) / 100000.0
 		hw := math.Min(w, ss*dmlAdj(avs, "adj2", 50000, 0, dmlMaxAdj(w, ss))/100000.0)
 		notchX := math.Min(w-hw, hw*0.5)
-		return dmlSafeTextRect(notchX*0.5, 0.5*(h-sh), w-hw*0.5-notchX*0.5, sh, w, h)
+		return dmlSafeTextRect(notchX*0.5, 0.5*(h-sh), w-hw*(sh/h)-notchX*0.5, sh, w, h)
 	case "bentUpArrow":
 		a2 := dmlAdj(avs, "adj2", 25000, 0, 0.5*dmlMaxAdj(w, ss))
 		a1 := dmlAdj(avs, "adj1", 25000, 0, math.Min(2*a2, dmlMaxAdj(h, ss)))
@@ -6452,6 +6630,9 @@ func evalDMLCustomGeomEnvWithUnit(geom dmlCustomGeom, w, h float64) (map[string]
 // 入参: geom 自定义几何定义, w 图形宽度(pt), h 图形高度(pt)
 // 返回: []dmlGeomPathPart 求值生成的子路径片段切片
 func buildCustomGeometryParts(geom dmlCustomGeom, w, h float64) []dmlGeomPathPart {
+	if !isFiniteFloat(w) || !isFiniteFloat(h) {
+		return nil
+	}
 	wEMU, hEMU := w*emuPerPt, h*emuPerPt
 	baseEnv, isShapeEMU := evalDMLCustomGeomEnvWithUnit(geom, wEMU, hEMU)
 	const angScale = math.Pi / 10800000.0
@@ -6462,31 +6643,44 @@ func buildCustomGeometryParts(geom dmlCustomGeom, w, h float64) []dmlGeomPathPar
 		sx, sy := invEMU, invEMU
 		hasLocalW := gp.W > 0
 		hasLocalH := gp.H > 0
+		if (hasLocalW && !isFiniteFloat(gp.W)) || (hasLocalH && !isFiniteFloat(gp.H)) {
+			continue
+		}
 		if hasLocalW {
 			sx = w / gp.W
 		}
 		if hasLocalH {
 			sy = h / gp.H
 		}
+		if !isFiniteFloat(sx) || !isFiniteFloat(sy) {
+			continue
+		}
 		evalCoord := func(arg string, isX bool) float64 {
 			s := strings.TrimSpace(arg)
 			if s == "" {
 				return 0
 			}
+			var res float64
 			if v, ok := baseEnv[s]; ok {
 				if isShapeEMU[s] {
-					return v * invEMU
+					res = v * invEMU
+				} else if isX {
+					res = v * sx
+				} else {
+					res = v * sy
 				}
+			} else {
+				v := evalDMLGeomArg(s, baseEnv)
 				if isX {
-					return v * sx
+					res = v * sx
+				} else {
+					res = v * sy
 				}
-				return v * sy
 			}
-			v := evalDMLGeomArg(s, baseEnv)
-			if isX {
-				return v * sx
+			if !isFiniteFloat(res) {
+				return 0
 			}
-			return v * sy
+			return res
 		}
 		var curX, curY float64
 		var startX, startY float64
@@ -6565,9 +6759,10 @@ func buildCustomGeometryParts(geom dmlCustomGeom, w, h float64) []dmlGeomPathPar
 				fillMode = "norm"
 			}
 			parts = append(parts, dmlGeomPathPart{
-				Path:     p,
-				FillMode: fillMode,
-				Stroke:   gp.Stroke,
+				Path:        p,
+				FillMode:    fillMode,
+				Stroke:      gp.Stroke,
+				NoExtrusion: !gp.ExtrusionOK,
 			})
 		}
 	}
@@ -6758,17 +6953,34 @@ func gdiPenDashes(style uint32, width float64) []float64 {
 	return nil
 }
 
-// readEMFXForm 从24字节EMF XFORM结构解码仿射变换矩阵
+// readEMFXFormChecked 从24字节EMF XFORM结构解码仿射变换矩阵并校验全部分量为有限实数
 // 入参: b 24字节EMF XFORM原始字节切片
-// 返回: gfxgo.Matrix 解码后的仿射变换矩阵
-func readEMFXForm(b []byte) gfxgo.Matrix {
+// 返回: gfxgo.Matrix 解码后的仿射变换矩阵, bool 是否全部为有限实数
+func readEMFXFormChecked(b []byte) (gfxgo.Matrix, bool) {
+	if len(b) < 24 {
+		return gfxgo.Identity(), false
+	}
 	m11 := float64(math.Float32frombits(binary.LittleEndian.Uint32(b[0:4])))
 	m12 := float64(math.Float32frombits(binary.LittleEndian.Uint32(b[4:8])))
 	m21 := float64(math.Float32frombits(binary.LittleEndian.Uint32(b[8:12])))
 	m22 := float64(math.Float32frombits(binary.LittleEndian.Uint32(b[12:16])))
 	dx := float64(math.Float32frombits(binary.LittleEndian.Uint32(b[16:20])))
 	dy := float64(math.Float32frombits(binary.LittleEndian.Uint32(b[20:24])))
-	return gfxgo.Affine(m11, m12, m21, m22, dx, dy)
+	if !isFiniteFloat(m11) || !isFiniteFloat(m12) || !isFiniteFloat(m21) || !isFiniteFloat(m22) || !isFiniteFloat(dx) || !isFiniteFloat(dy) {
+		return gfxgo.Identity(), false
+	}
+	return gfxgo.Affine(m11, m12, m21, m22, dx, dy), true
+}
+
+// readEMFXForm 从24字节EMF XFORM结构解码仿射变换矩阵（含非有限分量时回退为单位矩阵）
+// 入参: b 24字节EMF XFORM原始字节切片
+// 返回: gfxgo.Matrix 解码后的仿射变换矩阵
+func readEMFXForm(b []byte) gfxgo.Matrix {
+	m, ok := readEMFXFormChecked(b)
+	if !ok {
+		return gfxgo.Identity()
+	}
+	return m
 }
 
 // appendPolygonToBuilder 将点列追加为折线或闭合多边形子路径
@@ -6996,14 +7208,20 @@ func dmlWarpPoint(preset string, u, v float64, adjusts map[string]float64) (floa
 	case "textDoubleWave1":
 		amp := dmlWarpAdj(adjusts, "adj1", 0.125, 0.0, 0.25)
 		shift := dmlWarpAdj(adjusts, "adj2", 0.0, -0.45, 0.45)
-		segU := math.Mod(u*2.0, 1.0)
+		segU := u * 2.0
+		if segU > 1.0 {
+			segU -= 1.0
+		}
 		yTop := dmlCubicBezierY(amp, -amp*1.4, amp*3.4, amp, segU)
 		yBot := dmlCubicBezierY(1.0-amp, 1.0-amp*3.4, 1.0+amp*1.4, 1.0-amp, segU)
 		return u + shift*(0.5-v), yTop + (yBot-yTop)*v
 	case "textWave4":
 		amp := dmlWarpAdj(adjusts, "adj1", 0.125, 0.0, 0.25)
 		shift := dmlWarpAdj(adjusts, "adj2", 0.0, -0.45, 0.45)
-		segU := math.Mod(u*2.0, 1.0)
+		segU := u * 2.0
+		if segU > 1.0 {
+			segU -= 1.0
+		}
 		yTop := dmlCubicBezierY(amp, amp*3.4, -amp*1.4, amp, segU)
 		yBot := dmlCubicBezierY(1.0-amp, 1.0+amp*1.4, 1.0-amp*3.4, 1.0-amp, segU)
 		return u + shift*(0.5-v), yTop + (yBot-yTop)*v
@@ -7199,11 +7417,15 @@ func dmlWarpPathWithBoxes(p gfxgo.Path, srcBox, dstBox gfxgo.Rect, preset string
 	hasCur := false
 	emitLine := func(a, b gfxgo.Point) {
 		dist := a.Dist(b)
-		if dist <= maxSeg {
+		if !isFiniteFloat(dist) || dist <= maxSeg {
 			pb.LineTo(mapPt(b))
 			return
 		}
-		steps := min(int(math.Ceil(dist/maxSeg)), 128)
+		rawSteps := math.Ceil(dist / maxSeg)
+		if !isFiniteFloat(rawSteps) || rawSteps > 128 {
+			rawSteps = 128
+		}
+		steps := max(1, int(rawSteps))
 		for k := 1; k <= steps; k++ {
 			t := float64(k) / float64(steps)
 			pb.LineTo(mapPt(gfxgo.Pt(a.X+(b.X-a.X)*t, a.Y+(b.Y-a.Y)*t)))

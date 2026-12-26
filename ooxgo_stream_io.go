@@ -342,14 +342,14 @@ func newOOXMLStreamSink(w io.Writer, cfg writeConfig) (*ooxmlStreamSink, error) 
 }
 
 // saveOOXMLFileAtomic 通过同目录临时文件原子落盘OOXML文档，无盘环境下自动降级为受内存上限保护的缓冲写出
-// 入参: ctx 取消Context, filePath 目标文件路径, writeFn 执行实际流式写出的回调函数
+// 入参: ctx 取消上下文, filePath 目标文件路径, writeFn 执行实际流式写出的回调函数
 // 返回: error 写出、超限、原子替换或取消错误
 func saveOOXMLFileAtomic(ctx context.Context, filePath string, writeFn func(io.Writer) (int64, error)) error {
 	return saveOOXMLFileAtomicWithConfig(ctx, filePath, writeConfig{}, writeFn)
 }
 
 // saveOOXMLFileAtomicWithConfig 携带可选无盘开关与内存上限配置原子落盘OOXML文档，防无盘回退无界内存缓冲OOM
-// 入参: ctx 取消Context, filePath 目标文件路径, cfg 写出配置（使用disableTempFiles、maxMemoryBytes与warning）, writeFn 执行实际流式写出的回调函数
+// 入参: ctx 取消上下文, filePath 目标文件路径, cfg 写出配置（使用disableTempFiles、maxMemoryBytes与warning）, writeFn 执行实际流式写出的回调函数
 // 返回: error 写出、超限、原子替换或取消错误
 func saveOOXMLFileAtomicWithConfig(ctx context.Context, filePath string, cfg writeConfig, writeFn func(io.Writer) (int64, error)) error {
 	if ctx == nil {
@@ -2102,6 +2102,9 @@ func (w *opcStreamWriter) CopyPreservedParts(srcPkg *opcPackage, managedParts ma
 		if clearAllProps && (norm == "docprops/core.xml" || norm == "docprops/app.xml" || norm == "docprops/custom.xml" || (coreNorm != "" && norm == coreNorm) || (appNorm != "" && norm == appNorm) || (customNorm != "" && norm == customNorm)) {
 			continue
 		}
+		if w.hasProps && (norm == "docprops/core.xml" || (coreNorm != "" && norm == coreNorm)) {
+			continue
+		}
 		if w.hasProps && (norm == "docprops/custom.xml" || (customNorm != "" && norm == customNorm)) {
 			raw, rerr := srcPkg.readPart(part)
 			if rerr != nil && !errors.Is(rerr, ErrPartNotFound) {
@@ -2190,8 +2193,13 @@ func (w *opcStreamWriter) mergePreservedPartRels(srcPkg *opcPackage, partName st
 		if w.stripExternalLinks && isOPCExternalLinkRel(r) {
 			continue
 		}
-		if cleaned == "" && w.hasProps && w.props.isZero() && (matchRelType(r.Type, relTypeExtProps) || matchRelType(r.Type, relTypeCustomProps)) {
-			continue
+		if cleaned == "" && w.hasProps {
+			if matchRelType(r.Type, relTypeCoreProps) {
+				continue
+			}
+			if w.props.isZero() && (matchRelType(r.Type, relTypeExtProps) || matchRelType(r.Type, relTypeCustomProps)) {
+				continue
+			}
 		}
 		if opcRelMatchesSet(r.Type, skipRelTypes) {
 			continue
@@ -2496,8 +2504,8 @@ func (w *opcStreamWriter) ApplyExtra(cfg writeConfig) error {
 	return nil
 }
 
-// FinishContext 携带Context过滤宏关系与宏默认类型、写出文档属性/关系表与[Content_Types].xml并关闭底层ZIP写出器
-// 入参: ctx 取消Context
+// FinishContext 携带上下文过滤宏关系与宏默认类型、写出文档属性/关系表与[Content_Types].xml并关闭底层ZIP写出器
+// 入参: ctx 取消上下文
 // 返回: error 写出、关闭或取消错误
 func (w *opcStreamWriter) FinishContext(ctx context.Context) error {
 	if w == nil {
@@ -2628,6 +2636,25 @@ func (w *opcStreamWriter) FinishContext(ctx context.Context) error {
 		}
 	}
 	if w.hasProps {
+		if !w.written["docprops/core.xml"] || w.props.isZero() {
+			kept := w.rootRels[:0]
+			for _, r := range w.rootRels {
+				if !w.written["docprops/core.xml"] && matchRelType(r.Type, relTypeCoreProps) {
+					continue
+				}
+				if w.props.isZero() {
+					if !w.written["docprops/app.xml"] && matchRelType(r.Type, relTypeExtProps) {
+						continue
+					}
+					if !w.written["docprops/custom.xml"] && matchRelType(r.Type, relTypeCustomProps) {
+						continue
+					}
+				}
+				kept = append(kept, r)
+			}
+			w.rootRels = kept
+			w.rebuildRootRelIdx()
+		}
 		usedIDs := make(map[string]bool, len(w.rootRels)+3)
 		hasCoreRel := false
 		hasAppRel := false
@@ -2994,8 +3021,8 @@ func (s *ooxmlStreamSink) clearSecrets() {
 	s.cfg.encryption.Password = nil
 }
 
-// FinishContext 携带Context完成流式输出目标收尾，按Office标准顺序执行剥宏/变体规范化、签名与加密写出并清理临时资源与明文口令
-// 入参: ctx 取消Context
+// FinishContext 携带上下文完成流式输出目标收尾，按Office标准顺序执行剥宏/变体规范化、签名与加密写出并清理临时资源与明文口令
+// 入参: ctx 取消上下文
 // 返回: int64 最终写入目标流的字节总数, error 后处理、签名、加密、收尾或取消错误
 func (s *ooxmlStreamSink) FinishContext(ctx context.Context) (int64, error) {
 	if s == nil {

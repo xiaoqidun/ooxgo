@@ -1965,6 +1965,15 @@ func appendThemeFontCollectionXML(dst []byte, pfx, tag string, spec ThemeFontSpe
 	return dst
 }
 
+// themeFontSchemeEmpty 判断主题字体方案是否全部字段为零值空配置
+// 入参: fs 主题字体方案
+// 返回: bool 是否为空字体方案
+func themeFontSchemeEmpty(fs ThemeFontScheme) bool {
+	return fs.Name == "" &&
+		fs.Major.Latin == "" && fs.Major.EastAsia == "" && fs.Major.ComplexScript == "" && len(fs.Major.Scripts) == 0 &&
+		fs.Minor.Latin == "" && fs.Minor.EastAsia == "" && fs.Minor.ComplexScript == "" && len(fs.Minor.Scripts) == 0
+}
+
 // buildThemeFontSchemeXML 序列化DrawingML <fontScheme>标题与正文字体方案XML片段
 // 入参: pfx 命名空间前缀, fs 主题字体方案
 // 返回: []byte 序列化后的fontScheme片段
@@ -3988,9 +3997,11 @@ func (t *Theme) MarshalXMLBytes() ([]byte, error) {
 			return buildThemeColorSchemeXMLWithFallback(pfx, t.Colors, origTD.Colors)
 		})
 		replacedFont := false
-		out, replacedFont = replaceThemeElementsChild(out, "fontScheme", func(pfx string) []byte {
-			return buildThemeFontSchemeXML(pfx, t.Fonts)
-		})
+		if !themeFontSchemeEmpty(t.Fonts) {
+			out, replacedFont = replaceThemeElementsChild(out, "fontScheme", func(pfx string) []byte {
+				return buildThemeFontSchemeXML(pfx, t.Fonts)
+			})
+		}
 		replacedFmt := false
 		if t.FormatScheme != nil && !themeFormatSchemeEqual(t.FormatScheme, origFmt) {
 			out, replacedFmt = replaceThemeElementsChild(out, "fmtScheme", func(pfx string) []byte {

@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -326,6 +327,7 @@ type docxTOCSwitchSpec struct {
 	pageSep        string
 	seqPrefix      string
 	seqSep         string
+	hasHyperlink   bool
 	rawInstr       string
 }
 
@@ -389,10 +391,14 @@ type docxWriterState struct {
 	activeBookmarks     map[string]int
 	commentEndPara      map[int]*WordParagraph
 	bookmarkEndPara     map[string]*WordParagraph
+	bookmarkMeta        map[string]WordBookmark
+	people              []WordPerson
 	paraAlias           map[*WordParagraph]*WordParagraph
 	preserveNumbering   bool
 	mergedNumbering     bool
 	wroteThemePart      bool
+	wroteFontTable      bool
+	wroteGlossaryPart   bool
 	wroteCustomXMLParts map[string]bool
 }
 
@@ -424,10 +430,10 @@ func docxNormalizeSection(sec WordSection) WordSection {
 		sec.MarginLeft = docxDefaultMarginLeft
 		sec.MarginRight = docxDefaultMarginRight
 	}
-	if sec.HeaderDist <= 0 {
+	if !sec.HasHeaderDist && sec.HeaderDist <= 0 {
 		sec.HeaderDist = docxDefaultHeaderDist
 	}
-	if sec.FooterDist <= 0 {
+	if !sec.HasFooterDist && sec.FooterDist <= 0 {
 		sec.FooterDist = docxDefaultFooterDist
 	}
 	return sec
@@ -653,6 +659,7 @@ func docxParseTOCSwitches(instr string, fallbackMax int) docxTOCSwitchSpec {
 	}
 	if spec.rawInstr == "" {
 		spec.rawInstr = `TOC \o "1-` + strconv.Itoa(fallbackMax) + `" \h \z \u`
+		spec.hasHyperlink = true
 		return spec
 	}
 	parseRange := func(val string) (int, int, bool) {
@@ -764,6 +771,8 @@ func docxParseTOCSwitches(instr string, fallbackMax int) docxTOCSwitchSpec {
 				spec.seqSep = strings.Trim(nextVal, `"'`)
 				i++
 			}
+		case "h":
+			spec.hasHyperlink = true
 		case "l":
 			if lo, hi, ok := parseRange(nextVal); ok {
 				spec.tcMinLevel = lo
@@ -904,13 +913,19 @@ func docxBuildTOCCacheBlocksWithStyles(entries []docxTOCHeadingEntry, title stri
 		if ent.seqPrefix != "" {
 			pageStr = ent.seqPrefix + spec.seqSep + pageStr
 		}
+		linkURI := ""
+		pageRefInstr := "PAGEREF " + ent.bookmark
+		if spec.hasHyperlink {
+			linkURI = "#" + ent.bookmark
+			pageRefInstr = "PAGEREF " + ent.bookmark + ` \h`
+		}
 		var runs []WordRun
 		if i == 0 {
 			runs = append(runs, WordRun{FieldInstr: instr, tocFieldRole: "begin"})
 		}
 		titleRun := WordRun{
 			Text:       ent.title,
-			LinkURI:    "#" + ent.bookmark,
+			LinkURI:    linkURI,
 			FontFamily: "等线",
 			FontSize:   10.5,
 			Color:      gfxgo.Black,
@@ -919,22 +934,22 @@ func docxBuildTOCCacheBlocksWithStyles(entries []docxTOCHeadingEntry, title stri
 		runs = append(runs, titleRun)
 		if !ent.omitPage {
 			if spec.pageSep != "" {
-				sepRun := WordRun{Text: spec.pageSep, LinkURI: "#" + ent.bookmark, FontFamily: titleRun.FontFamily, FontSize: titleRun.FontSize, Color: titleRun.Color}
+				sepRun := WordRun{Text: spec.pageSep, LinkURI: linkURI, FontFamily: titleRun.FontFamily, FontSize: titleRun.FontSize, Color: titleRun.Color}
 				runs = append(runs, sepRun)
 			} else {
-				runs = append(runs, WordRun{Tab: true, LinkURI: "#" + ent.bookmark})
+				runs = append(runs, WordRun{Tab: true, LinkURI: linkURI})
 				if len(tabs) == 0 {
 					tabs = []WordTabStop{{Pos: availW, Align: "right", Leader: "dot"}}
 				}
 			}
 			if ent.seqPrefix != "" {
-				pfxRun := WordRun{Text: ent.seqPrefix + spec.seqSep, LinkURI: "#" + ent.bookmark, FontFamily: "Calibri", FontSize: titleRun.FontSize, Color: titleRun.Color}
+				pfxRun := WordRun{Text: ent.seqPrefix + spec.seqSep, LinkURI: linkURI, FontFamily: "Calibri", FontSize: titleRun.FontSize, Color: titleRun.Color}
 				runs = append(runs, pfxRun)
 			}
 			pgRun := WordRun{
 				Text:       strconv.Itoa(max(ent.page, 1)),
-				LinkURI:    "#" + ent.bookmark,
-				FieldInstr: "PAGEREF " + ent.bookmark + ` \h`,
+				LinkURI:    linkURI,
+				FieldInstr: pageRefInstr,
 				FontFamily: "Calibri",
 				FontSize:   10.5,
 				Color:      gfxgo.Black,
@@ -1792,9 +1807,9 @@ func docxHasValidEmbeddedFonts(d *WordDocument) bool {
 	return false
 }
 
-// docxIsPlainSFNT 检测字节切片头部是否为明文TrueType/OpenType/SFNT字体签名
+// docxIsPlainSFNT 检测字节切片头部是否为单字面明文TrueType/OpenType/SFNT字体签名（严格排除ttcf集合）
 // 入参: data 待检测字体字节切片
-// 返回: bool 是否为明文SFNT字体
+// 返回: bool 是否为单字面明文SFNT字体
 func docxIsPlainSFNT(data []byte) bool {
 	if len(data) < 4 {
 		return false
@@ -1803,25 +1818,192 @@ func docxIsPlainSFNT(data []byte) bool {
 		return true
 	}
 	tag := string(data[:4])
-	return tag == "OTTO" || tag == "true" || tag == "ttcf"
+	return tag == "OTTO" || tag == "true"
 }
 
-// docxNormalizeODTTFGUID 规范化ODTTF字体GUID为标准大写带大括号格式，若未提供则基于种子确定性生成RFC4122 GUID
-// 入参: raw 原始GUID文本, seed 确定性派生种子字节
-// 返回: string 规范化后的GUID字符串, [16]byte 16字节密钥数组, bool 是否成功
-func docxNormalizeODTTFGUID(raw string, seed []byte) (string, [16]byte, bool) {
+// docxIsTTC 检测字节切片头部是否为TrueType字体集合(ttcf)签名
+// 入参: data 待检测字体字节切片
+// 返回: bool 是否为TTC字体集合
+func docxIsTTC(data []byte) bool {
+	return len(data) >= 12 && string(data[:4]) == "ttcf"
+}
+
+// docxSelectTTCFaceIndex 按目标字体族名与粗斜体样式从TTC集合中匹配最佳字面索引
+// 入参: data TTC字体原始字节, family 目标字体族名, style 目标样式字符串
+// 返回: int 选中的零基字面索引
+func docxSelectTTCFaceIndex(data []byte, family, style string) int {
+	faces, err := basefont.ReadFaces(data)
+	if err != nil || len(faces) == 0 {
+		return 0
+	}
+	wantFam := strings.ToLower(strings.TrimSpace(family))
+	stLow := strings.ToLower(strings.TrimSpace(style))
+	wantBold := strings.Contains(stLow, "bold")
+	wantItalic := strings.Contains(stLow, "italic")
+	bestIdx := 0
+	bestScore := -1
+	for _, fi := range faces {
+		score := 0
+		if wantFam != "" {
+			matched := strings.EqualFold(strings.TrimSpace(fi.Family), wantFam) ||
+				strings.EqualFold(strings.TrimSpace(fi.TypographicFamily), wantFam) ||
+				strings.EqualFold(strings.TrimSpace(fi.FullName), wantFam) ||
+				strings.EqualFold(strings.TrimSpace(fi.PostScriptName), wantFam)
+			if !matched {
+				for _, nm := range fi.Names {
+					if strings.EqualFold(strings.TrimSpace(nm), wantFam) {
+						matched = true
+						break
+					}
+				}
+			}
+			if matched {
+				score += 100
+			} else if strings.Contains(strings.ToLower(fi.FullName), wantFam) || strings.Contains(strings.ToLower(fi.Family), wantFam) {
+				score += 40
+			}
+		}
+		if fi.Bold == wantBold {
+			score += 20
+		}
+		if fi.Italic == wantItalic {
+			score += 10
+		}
+		if score > bestScore {
+			bestScore = score
+			bestIdx = fi.Index
+		}
+	}
+	return bestIdx
+}
+
+// docxExtractTTCSingleFace 从TTC字体集合中无损提取指定字面索引并重装为标准单字面SFNT字节
+// 入参: data TTC原始字节, faceIndex 零基字面索引
+// 返回: []byte 单字面SFNT字节切片, bool 是否提取成功
+func docxExtractTTCSingleFace(data []byte, faceIndex int) ([]byte, bool) {
+	if !docxIsTTC(data) {
+		return nil, false
+	}
+	cnt, err := basefont.FileCount(data)
+	if err != nil || faceIndex < 0 || faceIndex >= cnt {
+		return nil, false
+	}
+	off := int(binary.BigEndian.Uint32(data[12+faceIndex*4:]))
+	if off < 0 || off+12 > len(data) {
+		return nil, false
+	}
+	sfntTag := data[off : off+4]
+	if !docxIsPlainSFNT(sfntTag) {
+		return nil, false
+	}
+	tables, err := basefont.FileTables(data, faceIndex)
+	if err != nil || len(tables) == 0 {
+		return nil, false
+	}
+	tags := make([]string, 0, len(tables))
+	for tag := range tables {
+		if len(tag) == 4 {
+			tags = append(tags, tag)
+		}
+	}
+	sort.Strings(tags)
+	numTables := len(tags)
+	if numTables == 0 || numTables > 0xFFFF {
+		return nil, false
+	}
+	calcChecksum := func(b []byte) uint32 {
+		var sum uint32
+		n := len(b)
+		for i := 0; i+4 <= n; i += 4 {
+			sum += binary.BigEndian.Uint32(b[i : i+4])
+		}
+		if rem := n % 4; rem > 0 {
+			var tail [4]byte
+			copy(tail[:], b[n-rem:])
+			sum += binary.BigEndian.Uint32(tail[:])
+		}
+		return sum
+	}
+	headerSize := 12 + numTables*16
+	totalSize := headerSize
+	for _, tag := range tags {
+		totalSize += (len(tables[tag]) + 3) &^ 3
+	}
+	out := make([]byte, totalSize)
+	copy(out[0:4], sfntTag)
+	binary.BigEndian.PutUint16(out[4:6], uint16(numTables))
+	maxPow2 := 1
+	entrySelector := 0
+	for maxPow2*2 <= numTables {
+		maxPow2 *= 2
+		entrySelector++
+	}
+	searchRange := maxPow2 * 16
+	rangeShift := numTables*16 - searchRange
+	binary.BigEndian.PutUint16(out[6:8], uint16(searchRange))
+	binary.BigEndian.PutUint16(out[8:10], uint16(entrySelector))
+	binary.BigEndian.PutUint16(out[10:12], uint16(rangeShift))
+	curOff := headerSize
+	headOff := -1
+	for i, tag := range tags {
+		raw := bytes.Clone(tables[tag])
+		if tag == "head" && len(raw) >= 12 {
+			raw[8], raw[9], raw[10], raw[11] = 0, 0, 0, 0
+			headOff = curOff
+		}
+		csum := calcChecksum(raw)
+		rec := 12 + i*16
+		copy(out[rec:rec+4], tag)
+		binary.BigEndian.PutUint32(out[rec+4:rec+8], csum)
+		binary.BigEndian.PutUint32(out[rec+8:rec+12], uint32(curOff))
+		binary.BigEndian.PutUint32(out[rec+12:rec+16], uint32(len(raw)))
+		copy(out[curOff:curOff+len(raw)], raw)
+		curOff += (len(raw) + 3) &^ 3
+	}
+	if headOff >= 0 && headOff+12 <= len(out) {
+		adj := uint32(0xB1B0AFBA) - calcChecksum(out)
+		binary.BigEndian.PutUint32(out[headOff+8:headOff+12], adj)
+	}
+	return out, true
+}
+
+// docxParseStrictODTTFGUID 严格校验并规范化ODTTF混淆GUID，仅接受含完整16字节十六进制密钥的输入
+// 入参: raw 原始GUID文本
+// 返回: string 规范化大写大括号GUID, [16]byte 16字节密钥数组, bool 是否提取成功
+func docxParseStrictODTTFGUID(raw string) (string, [16]byte, bool) {
 	var key [16]byte
 	clean := strings.TrimSpace(raw)
 	if len(clean) >= 2 && clean[0] == '{' && clean[len(clean)-1] == '}' {
 		clean = clean[1 : len(clean)-1]
 	}
 	clean = strings.ReplaceAll(clean, "-", "")
-	if len(clean) == 32 {
-		if _, err := hex.Decode(key[:], []byte(clean)); err == nil {
-			up := strings.ToUpper(clean)
-			formatted := "{" + up[0:8] + "-" + up[8:12] + "-" + up[12:16] + "-" + up[16:20] + "-" + up[20:32] + "}"
-			return formatted, key, true
-		}
+	if len(clean) != 32 {
+		return "", key, false
+	}
+	if _, err := hex.Decode(key[:], []byte(clean)); err != nil {
+		return "", key, false
+	}
+	up := strings.ToUpper(clean)
+	formatted := "{" + up[0:8] + "-" + up[8:12] + "-" + up[12:16] + "-" + up[16:20] + "-" + up[20:32] + "}"
+	return formatted, key, true
+}
+
+// docxNormalizeODTTFGUID 规范化ODTTF字体GUID为标准大写带大括号格式；已有混淆数据遇非严格32位十六进制GUID时绝不覆写派生新密钥
+// 入参: raw 原始GUID文本, seed 确定性派生种子字节（仅用于明文SFNT首次派生）
+// 返回: string 规范化后的GUID字符串, [16]byte 16字节密钥数组, bool 是否成功
+func docxNormalizeODTTFGUID(raw string, seed []byte) (string, [16]byte, bool) {
+	if formatted, key, ok := docxParseStrictODTTFGUID(raw); ok {
+		return formatted, key, true
+	}
+	var key [16]byte
+	if len(seed) == 0 {
+		return "", key, false
+	}
+	if strings.TrimSpace(raw) != "" && !docxIsPlainSFNT(seed) {
+		return "", key, false
+	}
+	if !docxIsPlainSFNT(seed) && strings.TrimSpace(raw) == "" {
+		return "", key, false
 	}
 	sum := sha256.Sum256(seed)
 	copy(key[:], sum[:16])
@@ -1832,11 +2014,11 @@ func docxNormalizeODTTFGUID(raw string, seed []byte) (string, [16]byte, bool) {
 	return formatted, key, true
 }
 
-// docxObfuscateODTTF 按ECMA-376 Part 2第14.2.1节将明文SFNT字体前32字节与16字节GUID逆序异或生成标准ODTTF字节
-// 入参: data 明文SFNT字体字节切片, guid 可选GUID字符串（为空时确定性生成）
+// docxObfuscateODTTF 按ECMA-376 Part 2第14.2.1节将单字面明文SFNT字体前32字节与16字节GUID逆序异或生成标准ODTTF字节
+// 入参: data 单字面明文SFNT字体字节切片, guid 可选GUID字符串（为空时确定性生成）
 // 返回: []byte 混淆后ODTTF字节切片, string 规范化GUID字符串, bool 是否完成混淆
 func docxObfuscateODTTF(data []byte, guid string) ([]byte, string, bool) {
-	if len(data) < 32 {
+	if !docxIsPlainSFNT(data) || len(data) < 32 {
 		return data, strings.TrimSpace(guid), false
 	}
 	formatted, _, ok := docxNormalizeODTTFGUID(guid, data)
@@ -3271,9 +3453,9 @@ func docxWritePPrBody(ppr *bytes.Buffer, p *WordParagraph, includeStyleID bool, 
 		writeXMLEscaped(ppr, jc)
 		ppr.WriteString(`"/>`)
 	}
-	if p.TextAlign != "" {
+	if p.TextVAlign != "" {
 		ppr.WriteString(`<w:textAlignment w:val="`)
-		writeXMLEscaped(ppr, p.TextAlign)
+		writeXMLEscaped(ppr, p.TextVAlign)
 		ppr.WriteString(`"/>`)
 	}
 	if p.TextBoxTightWrap != "" {
@@ -4555,11 +4737,97 @@ func docxWriteSettingsBodyNodesWithRel(b *bytes.Buffer, d *WordDocument, evenOdd
 	}
 	if writeCompat {
 		b.WriteString(`<w:compat>`)
-		if d != nil && d.dontUseHTMLAutoSpacing {
-			b.WriteString(`<w:dontUseHTMLParagraphAutoSpacing/>`)
-		}
-		if d != nil && d.doNotExpandShiftReturn {
-			b.WriteString(`<w:doNotExpandShiftReturn/>`)
+		if d != nil {
+			if d.dontUseHTMLAutoSpacing {
+				b.WriteString(`<w:dontUseHTMLParagraphAutoSpacing/>`)
+			}
+			if d.doNotExpandShiftReturn {
+				b.WriteString(`<w:doNotExpandShiftReturn/>`)
+			}
+			if d.compatNoColumnBalance {
+				b.WriteString(`<w:noColumnBalance/>`)
+			}
+			if d.compatBordersDoNotSurroundHeader {
+				b.WriteString(`<w:bordersDoNotSurroundHeader/>`)
+			}
+			if d.compatBordersDoNotSurroundFooter {
+				b.WriteString(`<w:bordersDoNotSurroundFooter/>`)
+			}
+			if d.compatAdjustLineHeightInTable {
+				b.WriteString(`<w:adjustLineHeightInTable/>`)
+			}
+			if d.compatSuppressTopSpacing {
+				b.WriteString(`<w:suppressTopSpacing/>`)
+			}
+			if d.compatSuppressTopSpacingWP {
+				b.WriteString(`<w:suppressTopSpacingWP/>`)
+			}
+			if d.compatUseSingleBorderforContiguous {
+				b.WriteString(`<w:useSingleBorderforContiguousCells/>`)
+			}
+			if d.compatBalanceSingleByteDoubleByteWidth {
+				b.WriteString(`<w:balanceSingleByteDoubleByteWidth/>`)
+			}
+			if d.compatDoNotUseIndentAsNumberingTabStop {
+				b.WriteString(`<w:doNotUseIndentAsNumberingTabStop/>`)
+			}
+			if d.compatSplitPgBreakAndParaMark {
+				b.WriteString(`<w:splitPgBreakAndParaMark/>`)
+			}
+			if d.compatSuppressSpBfAfterPgBrk {
+				b.WriteString(`<w:suppressSpBfAfterPgBrk/>`)
+			}
+			if d.compatUsePrinterMetrics {
+				b.WriteString(`<w:usePrinterMetrics/>`)
+			}
+			if d.compatOverrideTableStyleFontSizeAndJustification {
+				b.WriteString(`<w:overrideTableStyleFontSizeAndJustification/>`)
+			}
+			if d.compatFootnoteLayoutLikeWW8 {
+				b.WriteString(`<w:footnoteLayoutLikeWW8/>`)
+			}
+			if d.compatDoNotFlipMirrorIndents {
+				b.WriteString(`<w:doNotFlipMirrorIndents/>`)
+			}
+			if d.compatUseWord2013TrackBottomHyphenation {
+				b.WriteString(`<w:useWord2013TrackBottomHyphenation/>`)
+			}
+			if d.compatDifferentiateMultirowTableHeaders {
+				b.WriteString(`<w:differentiateMultirowTableHeaders/>`)
+			}
+			if d.compatLayoutRawTableWidth {
+				b.WriteString(`<w:layoutRawTableWidth/>`)
+			}
+			if d.compatLayoutTableRowsApart {
+				b.WriteString(`<w:layoutTableRowsApart/>`)
+			}
+			if d.compatWrapTrailSpaces {
+				b.WriteString(`<w:wrapTrailSpaces/>`)
+			}
+			if d.compatNoLeading {
+				b.WriteString(`<w:noLeading/>`)
+			}
+			if d.compatExactOnTop {
+				b.WriteString(`<w:exactOnTop/>`)
+			}
+			if d.compatDoNotBreakWrappedTables {
+				b.WriteString(`<w:doNotBreakWrappedTables/>`)
+			}
+			if d.compatAllowSpaceOfSameStyleInTable {
+				b.WriteString(`<w:allowSpaceOfSameStyleInTable/>`)
+			}
+			if d.compatDontGrowAutofit {
+				b.WriteString(`<w:dontGrowAutofit/>`)
+			}
+			if d.compatNoTabHangInd {
+				b.WriteString(`<w:noTabHangInd/>`)
+			}
+			if d.compatNoSpaceRaiseLower {
+				b.WriteString(`<w:noSpaceRaiseLower/>`)
+			}
+			if d.compatDoNotUseEastAsianBreakRules {
+				b.WriteString(`<w:doNotUseEastAsianBreakRules/>`)
+			}
 		}
 		compatMode := 15
 		if d != nil && d.compatibilityMode > 0 {
@@ -4568,6 +4836,11 @@ func docxWriteSettingsBodyNodesWithRel(b *bytes.Buffer, d *WordDocument, evenOdd
 		b.WriteString(`<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="`)
 		docxWriteInt(b, int64(compatMode))
 		b.WriteString(`"/></w:compat>`)
+		if d != nil && d.footnoteColumns > 0 {
+			b.WriteString(`<w15:footnoteColumns w:val="`)
+			docxWriteInt(b, int64(d.footnoteColumns))
+			b.WriteString(`"/>`)
+		}
 	}
 	if d != nil && len(d.DocVars) > 0 {
 		keys := make([]string, 0, len(d.DocVars))
@@ -4766,6 +5039,9 @@ func docxBuildSettingsXMLDocWithRel(d *WordDocument, evenOdd, gutterTop bool, ad
 	b.WriteString(docxNSRel)
 	b.WriteString(`" xmlns:m="`)
 	b.WriteString(docxNSMath)
+	if d != nil && d.footnoteColumns > 0 {
+		b.WriteString(`" xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml`)
+	}
 	b.WriteString(`">`)
 	docxWriteSettingsBodyNodesWithRel(&b, d, evenOdd, gutterTop, true, addExtRel)
 	b.WriteString(`</w:settings>`)
@@ -5580,8 +5856,6 @@ func docxApplyMergeFieldInstr(instr string, rec map[string]string) (string, bool
 	return prefix + val + suffix, true
 }
 
-// docxMergeFieldsInBlocks 递归将块流内全部MERGEFIELD域按记录值替换为定稿文本
-// 入参: blocks 块流切片, rec 当前记录键值映射
 // docxMergeChartWithRecord 将邮件合并记录应用到内嵌图表标题、坐标轴、系列名、分类与自定义标签中的{{field}}或«field»占位符
 // 入参: wc Word内嵌图表指针, rec 记录字段映射
 func docxMergeChartWithRecord(wc *WordChart, rec map[string]string) {
@@ -7151,95 +7425,6 @@ func docxTokenizeCompareRuns(runs []WordRun) ([]string, []WordRun) {
 	return keys, units
 }
 
-// docxCanMergeDiffRuns 判断两个相邻Diff文本Run的所有格式与锚点属性是否完全一致以允许安全合并
-// 入参: a 前驱Run, b 后继Run
-// 返回: bool 是否允许合并
-func docxCanMergeDiffRuns(a, b WordRun) bool {
-	if a.Text == "" || b.Text == "" {
-		return false
-	}
-	isPureText := func(r WordRun) bool {
-		return !r.Tab && r.PTab == nil && !r.Break && !r.PageBreak && !r.ColumnBreak &&
-			r.Image == nil && r.Shape == nil && r.Math == nil && r.Ruby == nil &&
-			r.Chart == nil && r.SmartArt == nil && r.VML == nil && r.SDT == nil &&
-			r.FormField == nil && r.Control == nil && r.SignatureLine == nil &&
-			r.FootnoteID == 0 && r.EndnoteID == 0 && !r.IsFootnoteRef && !r.IsEndnoteRef &&
-			r.FieldInstr == "" && !r.DeletedFieldInstr && r.tocFieldRole == "" &&
-			len(r.IfTrueRuns) == 0 && len(r.IfFalseRuns) == 0 &&
-			len(r.MoveRanges) == 0 && len(r.PermRanges) == 0 &&
-			r.AdvanceX == 0 && r.AdvanceY == 0
-	}
-	if !isPureText(a) || !isPureText(b) {
-		return false
-	}
-	if a.StyleID != b.StyleID || a.FontFamily != b.FontFamily || a.FontSize != b.FontSize ||
-		a.Bold != b.Bold || a.Italic != b.Italic || a.Underline != b.Underline || a.UnderlineStyle != b.UnderlineStyle ||
-		a.Strikeout != b.Strikeout || a.DoubleStrike != b.DoubleStrike ||
-		a.Superscript != b.Superscript || a.Subscript != b.Subscript ||
-		a.Color != b.Color || a.ColorAuto != b.ColorAuto ||
-		a.ThemeColor != b.ThemeColor || a.ThemeTint != b.ThemeTint || a.ThemeShade != b.ThemeShade ||
-		a.LinkURI != b.LinkURI || a.Lang != b.Lang ||
-		a.FontAscii != b.FontAscii || a.FontHAnsi != b.FontHAnsi || a.FontEastAsia != b.FontEastAsia || a.FontCS != b.FontCS ||
-		a.FontAsciiTheme != b.FontAsciiTheme || a.FontHAnsiTheme != b.FontHAnsiTheme || a.FontEastAsiaTheme != b.FontEastAsiaTheme || a.FontCSTheme != b.FontCSTheme ||
-		a.EmphasisMark != b.EmphasisMark || a.CharSpacing != b.CharSpacing || a.CharScaleX != b.CharScaleX ||
-		a.Position != b.Position || a.Kern != b.Kern || a.FitText != b.FitText || a.FitTextID != b.FitTextID ||
-		a.Caps != b.Caps || a.SmallCaps != b.SmallCaps || a.Hidden != b.Hidden || a.WebHidden != b.WebHidden ||
-		a.Shadow != b.Shadow || a.Outline != b.Outline || a.Emboss != b.Emboss || a.Imprint != b.Imprint || a.RTL != b.RTL ||
-		a.EastAsianVert != b.EastAsianVert || a.EastAsianVertCompress != b.EastAsianVertCompress ||
-		a.EastAsianCombine != b.EastAsianCombine || a.EastAsianCombineBrackets != b.EastAsianCombineBrackets || a.EastAsianLayoutID != b.EastAsianLayoutID ||
-		a.ExplicitBold != b.ExplicitBold || a.ExplicitItalic != b.ExplicitItalic || a.ExplicitStrikeout != b.ExplicitStrikeout ||
-		a.ExplicitDoubleStrike != b.ExplicitDoubleStrike || a.ExplicitCaps != b.ExplicitCaps || a.ExplicitSmallCaps != b.ExplicitSmallCaps ||
-		a.ExplicitHidden != b.ExplicitHidden || a.ExplicitWebHidden != b.ExplicitWebHidden || a.ExplicitEmboss != b.ExplicitEmboss ||
-		a.ExplicitImprint != b.ExplicitImprint || a.ExplicitUnderline != b.ExplicitUnderline ||
-		a.FieldFormat != b.FieldFormat || a.NoteCustomMark != b.NoteCustomMark || a.NoteCustomMarkFollows != b.NoteCustomMarkFollows {
-		return false
-	}
-	sameColorPtr := func(x, y *gfxgo.Color) bool {
-		if x == nil && y == nil {
-			return true
-		}
-		if x == nil || y == nil {
-			return false
-		}
-		return *x == *y
-	}
-	if !sameColorPtr(a.Highlight, b.Highlight) || !sameColorPtr(a.Shading, b.Shading) || !sameColorPtr(a.UnderlineColor, b.UnderlineColor) {
-		return false
-	}
-	if (a.SnapToGrid == nil) != (b.SnapToGrid == nil) || (a.SnapToGrid != nil && *a.SnapToGrid != *b.SnapToGrid) {
-		return false
-	}
-	if !equalOpenTypeFeatures(a.OpenType, b.OpenType) {
-		return false
-	}
-	if a.ShadingPaint != nil || b.ShadingPaint != nil || a.Border != nil || b.Border != nil || a.Fill != nil || b.Fill != nil || a.Stroke != nil || b.Stroke != nil || a.Effects != nil || b.Effects != nil {
-		return false
-	}
-	if len(a.BookmarkNames) != len(b.BookmarkNames) || len(a.CommentIDs) != len(b.CommentIDs) {
-		return false
-	}
-	for i := range a.BookmarkNames {
-		if a.BookmarkNames[i] != b.BookmarkNames[i] {
-			return false
-		}
-	}
-	for i := range a.CommentIDs {
-		if a.CommentIDs[i] != b.CommentIDs[i] {
-			return false
-		}
-	}
-	sameRev := func(x, y *WordRevision) bool {
-		if x == nil && y == nil {
-			return true
-		}
-		if x == nil || y == nil {
-			return false
-		}
-		return x.Type == y.Type && x.ID == y.ID && x.Author == y.Author && x.Date == y.Date
-	}
-	return sameRev(a.Revision, b.Revision) && sameRev(a.FormatRevision, b.FormatRevision)
-}
-
 // docxMergeConsecutiveDiffRuns 将相邻且修订、格式与锚点属性完全一致的文本Run紧凑合并
 // 入参: runs 原子Diff后Run切片
 // 返回: []WordRun 合并后Run切片
@@ -7249,7 +7434,7 @@ func docxMergeConsecutiveDiffRuns(runs []WordRun) []WordRun {
 	}
 	out := make([]WordRun, 0, len(runs))
 	for _, r := range runs {
-		if len(out) > 0 && docxCanMergeDiffRuns(out[len(out)-1], r) {
+		if len(out) > 0 && out[len(out)-1].Text != "" && r.Text != "" && docxRunsCanMerge(out[len(out)-1], r) {
 			out[len(out)-1].Text += r.Text
 			continue
 		}
@@ -7333,111 +7518,6 @@ func docxBlocksCompareSig(blks []WordBlock) string {
 		sb.WriteString(docxBlockCompareSig(b))
 	}
 	return sb.String()
-}
-
-// docxDiffParagraphs 对两个段落执行Run级LCS与段落公式比对并返回带w:del与w:ins修订的新段落
-// 入参: oldP 原段落指针, newP 新段落指针, author 修订作者, date 修订日期, nextID 自增修订ID指针
-// 返回: *WordParagraph 比对合并后段落指针
-func docxDiffParagraphs(oldP, newP *WordParagraph, author, date string, nextID *int) *WordParagraph {
-	res := docxCloneParagraph(oldP)
-	if oldP == nil {
-		res = docxCloneParagraph(newP)
-		id := *nextID
-		*nextID++
-		for i := range res.Runs {
-			res.Runs[i].Revision = &WordRevision{Type: "ins", ID: id, Author: author, Date: date}
-		}
-		return res
-	}
-	if newP == nil {
-		id := *nextID
-		*nextID++
-		for i := range res.Runs {
-			res.Runs[i].Revision = &WordRevision{Type: "del", ID: id, Author: author, Date: date}
-		}
-		return res
-	}
-	var mathRuns []WordRun
-	oldMSig := docxMathCompareSig(oldP.MathPara)
-	newMSig := docxMathCompareSig(newP.MathPara)
-	if oldMSig != newMSig {
-		res.MathPara = nil
-		if oldP.MathPara != nil {
-			id := *nextID
-			*nextID++
-			for _, dm := range docxDemoteMathParaToInline(oldP.MathPara) {
-				mathRuns = append(mathRuns, WordRun{Math: dm, Revision: &WordRevision{Type: "del", ID: id, Author: author, Date: date}})
-			}
-		}
-		if newP.MathPara != nil {
-			id := *nextID
-			*nextID++
-			for _, im := range docxDemoteMathParaToInline(newP.MathPara) {
-				mathRuns = append(mathRuns, WordRun{Math: im, Revision: &WordRevision{Type: "ins", ID: id, Author: author, Date: date}})
-			}
-		}
-	}
-	aKeys, aUnits := docxTokenizeCompareRuns(oldP.Runs)
-	bKeys, bUnits := docxTokenizeCompareRuns(newP.Runs)
-	pairs := docxLCSPairs(aKeys, bKeys)
-	var merged []WordRun
-	merged = append(merged, mathRuns...)
-	ai, bi := 0, 0
-	for _, pr := range pairs {
-		if ai < pr[0] {
-			id := *nextID
-			*nextID++
-			for k := ai; k < pr[0]; k++ {
-				u := aUnits[k]
-				u.Revision = &WordRevision{Type: "del", ID: id, Author: author, Date: date}
-				merged = append(merged, u)
-			}
-		}
-		if bi < pr[1] {
-			id := *nextID
-			*nextID++
-			for k := bi; k < pr[1]; k++ {
-				u := bUnits[k]
-				u.Revision = &WordRevision{Type: "ins", ID: id, Author: author, Date: date}
-				merged = append(merged, u)
-			}
-		}
-		merged = append(merged, bUnits[pr[1]])
-		ai = pr[0] + 1
-		bi = pr[1] + 1
-	}
-	if ai < len(aUnits) {
-		id := *nextID
-		*nextID++
-		for k := ai; k < len(aUnits); k++ {
-			u := aUnits[k]
-			u.Revision = &WordRevision{Type: "del", ID: id, Author: author, Date: date}
-			merged = append(merged, u)
-		}
-	}
-	if bi < len(bUnits) {
-		id := *nextID
-		*nextID++
-		for k := bi; k < len(bUnits); k++ {
-			u := bUnits[k]
-			u.Revision = &WordRevision{Type: "ins", ID: id, Author: author, Date: date}
-			merged = append(merged, u)
-		}
-	}
-	res.Runs = docxMergeConsecutiveDiffRuns(merged)
-	for _, cid := range newP.CommentIDs {
-		res.CommentIDs = docxAppendUniqueInt(res.CommentIDs, cid)
-	}
-	for _, bm := range newP.Bookmarks {
-		if !docxStringSliceContains(res.Bookmarks, bm) {
-			res.Bookmarks = append(res.Bookmarks, bm)
-		}
-	}
-	if res.ListID == 0 && newP.ListID > 0 {
-		res.ListID = newP.ListID
-		res.ListLevel = newP.ListLevel
-	}
-	return res
 }
 
 // docxBlockCompareSig 生成用于块级结构化Diff的完整摘要签名键（覆盖非文本对象、公式、域与超链接）
@@ -7529,202 +7609,6 @@ func docxMarkBlockRevision(blk *WordBlock, revType, author, date string, nextID 
 			blk.SDT.Runs[ri].Revision = mkRev()
 		}
 	}
-}
-
-// docxDiffTables 对两个表格执行按行与按单元格的结构化LCS比对并生成带修订的合并表格
-// 入参: oldTbl 原表格指针, newTbl 新表格指针, author 修订作者, date 修订日期, nextID 自增修订ID指针
-// 返回: *WordTable 比对后表格指针
-func docxDiffTables(oldTbl, newTbl *WordTable, author, date string, nextID *int) *WordTable {
-	res := docxCloneTable(oldTbl)
-	if oldTbl == nil {
-		res = docxCloneTable(newTbl)
-		blk := WordBlock{Kind: "table", Table: res}
-		docxMarkBlockRevision(&blk, "ins", author, date, nextID)
-		return res
-	}
-	if newTbl == nil {
-		blk := WordBlock{Kind: "table", Table: res}
-		docxMarkBlockRevision(&blk, "del", author, date, nextID)
-		return res
-	}
-	rowSig := func(row WordTableRow) string {
-		var sb strings.Builder
-		for _, c := range row.Cells {
-			sb.WriteString(docxBlocksCompareSig(c.Blocks))
-			sb.WriteByte('|')
-		}
-		return sb.String()
-	}
-	aSigs := make([]string, len(oldTbl.Rows))
-	for i, r := range oldTbl.Rows {
-		aSigs[i] = rowSig(r)
-	}
-	bSigs := make([]string, len(newTbl.Rows))
-	for i, r := range newTbl.Rows {
-		bSigs[i] = rowSig(r)
-	}
-	pairs := docxLCSPairs(aSigs, bSigs)
-	var outRows []WordTableRow
-	diffRowPair := func(rA, rB WordTableRow) WordTableRow {
-		row := *docxCloneTableRow(&rA)
-		maxC := max(len(rA.Cells), len(rB.Cells))
-		cells := make([]WordTableCell, 0, maxC)
-		for ci := 0; ci < maxC; ci++ {
-			if ci < len(rA.Cells) && ci < len(rB.Cells) {
-				c := docxCloneTableCell(rA.Cells[ci])
-				c.Blocks = docxDiffBlocks(rA.Cells[ci].Blocks, rB.Cells[ci].Blocks, author, date, nextID)
-				cells = append(cells, c)
-			} else if ci < len(rA.Cells) {
-				c := docxCloneTableCell(rA.Cells[ci])
-				id := *nextID
-				*nextID++
-				c.CellRevision = &WordRevision{Type: "cellDel", ID: id, Author: author, Date: date}
-				for bi := range c.Blocks {
-					docxMarkBlockRevision(&c.Blocks[bi], "del", author, date, nextID)
-				}
-				cells = append(cells, c)
-			} else {
-				c := docxCloneTableCell(rB.Cells[ci])
-				id := *nextID
-				*nextID++
-				c.CellRevision = &WordRevision{Type: "cellIns", ID: id, Author: author, Date: date}
-				for bi := range c.Blocks {
-					docxMarkBlockRevision(&c.Blocks[bi], "ins", author, date, nextID)
-				}
-				cells = append(cells, c)
-			}
-		}
-		row.Cells = cells
-		return row
-	}
-	ai, bi := 0, 0
-	for _, pr := range pairs {
-		for ai < pr[0] && bi < pr[1] {
-			outRows = append(outRows, diffRowPair(oldTbl.Rows[ai], newTbl.Rows[bi]))
-			ai++
-			bi++
-		}
-		for ; ai < pr[0]; ai++ {
-			r := *docxCloneTableRow(&oldTbl.Rows[ai])
-			id := *nextID
-			*nextID++
-			r.Revision = &WordRevision{Type: "del", ID: id, Author: author, Date: date}
-			for ci := range r.Cells {
-				for blkI := range r.Cells[ci].Blocks {
-					docxMarkBlockRevision(&r.Cells[ci].Blocks[blkI], "del", author, date, nextID)
-				}
-			}
-			outRows = append(outRows, r)
-		}
-		for ; bi < pr[1]; bi++ {
-			r := *docxCloneTableRow(&newTbl.Rows[bi])
-			id := *nextID
-			*nextID++
-			r.Revision = &WordRevision{Type: "ins", ID: id, Author: author, Date: date}
-			for ci := range r.Cells {
-				for blkI := range r.Cells[ci].Blocks {
-					docxMarkBlockRevision(&r.Cells[ci].Blocks[blkI], "ins", author, date, nextID)
-				}
-			}
-			outRows = append(outRows, r)
-		}
-		outRows = append(outRows, *docxCloneTableRow(&newTbl.Rows[pr[1]]))
-		ai = pr[0] + 1
-		bi = pr[1] + 1
-	}
-	for ai < len(oldTbl.Rows) && bi < len(newTbl.Rows) {
-		outRows = append(outRows, diffRowPair(oldTbl.Rows[ai], newTbl.Rows[bi]))
-		ai++
-		bi++
-	}
-	for ; ai < len(oldTbl.Rows); ai++ {
-		r := *docxCloneTableRow(&oldTbl.Rows[ai])
-		id := *nextID
-		*nextID++
-		r.Revision = &WordRevision{Type: "del", ID: id, Author: author, Date: date}
-		for ci := range r.Cells {
-			for blkI := range r.Cells[ci].Blocks {
-				docxMarkBlockRevision(&r.Cells[ci].Blocks[blkI], "del", author, date, nextID)
-			}
-		}
-		outRows = append(outRows, r)
-	}
-	for ; bi < len(newTbl.Rows); bi++ {
-		r := *docxCloneTableRow(&newTbl.Rows[bi])
-		id := *nextID
-		*nextID++
-		r.Revision = &WordRevision{Type: "ins", ID: id, Author: author, Date: date}
-		for ci := range r.Cells {
-			for blkI := range r.Cells[ci].Blocks {
-				docxMarkBlockRevision(&r.Cells[ci].Blocks[blkI], "ins", author, date, nextID)
-			}
-		}
-		outRows = append(outRows, r)
-	}
-	res.Rows = outRows
-	docxComputeTableRowSpans(res)
-	return res
-}
-
-// docxDiffBlocks 对两个块切片执行结构化LCS比对（段落级Run Diff与表格级行/单元格Diff）
-// 入参: oldBlks 原块切片, newBlks 新块切片, author 修订作者, date 修订日期, nextID 自增修订ID指针
-// 返回: []WordBlock 带修订标记的比对结果块切片
-func docxDiffBlocks(oldBlks, newBlks []WordBlock, author, date string, nextID *int) []WordBlock {
-	aSigs := make([]string, len(oldBlks))
-	for i, b := range oldBlks {
-		aSigs[i] = docxBlockCompareSig(b)
-	}
-	bSigs := make([]string, len(newBlks))
-	for i, b := range newBlks {
-		bSigs[i] = docxBlockCompareSig(b)
-	}
-	pairs := docxLCSPairs(aSigs, bSigs)
-	var out []WordBlock
-	emitGap := func(aStart, aEnd, bStart, bEnd int) {
-		ai, bi := aStart, bStart
-		for ai < aEnd && bi < bEnd {
-			ba, bb := oldBlks[ai], newBlks[bi]
-			if ba.Kind == "paragraph" && bb.Kind == "paragraph" && ba.Paragraph != nil && bb.Paragraph != nil {
-				out = append(out, WordBlock{Kind: "paragraph", Paragraph: docxDiffParagraphs(ba.Paragraph, bb.Paragraph, author, date, nextID)})
-				ai++
-				bi++
-				continue
-			}
-			if ba.Kind == "table" && bb.Kind == "table" && ba.Table != nil && bb.Table != nil {
-				out = append(out, WordBlock{Kind: "table", Table: docxDiffTables(ba.Table, bb.Table, author, date, nextID)})
-				ai++
-				bi++
-				continue
-			}
-			delBlk := ba.Clone()
-			docxMarkBlockRevision(&delBlk, "del", author, date, nextID)
-			out = append(out, delBlk)
-			insBlk := bb.Clone()
-			docxMarkBlockRevision(&insBlk, "ins", author, date, nextID)
-			out = append(out, insBlk)
-			ai++
-			bi++
-		}
-		for ; ai < aEnd; ai++ {
-			delBlk := oldBlks[ai].Clone()
-			docxMarkBlockRevision(&delBlk, "del", author, date, nextID)
-			out = append(out, delBlk)
-		}
-		for ; bi < bEnd; bi++ {
-			insBlk := newBlks[bi].Clone()
-			docxMarkBlockRevision(&insBlk, "ins", author, date, nextID)
-			out = append(out, insBlk)
-		}
-	}
-	ai, bi := 0, 0
-	for _, pr := range pairs {
-		emitGap(ai, pr[0], bi, pr[1])
-		out = append(out, newBlks[pr[1]].Clone())
-		ai = pr[0] + 1
-		bi = pr[1] + 1
-	}
-	emitGap(ai, len(oldBlks), bi, len(newBlks))
-	return out
 }
 
 // docxCloneDocShell 克隆文档样式、主题、列表、属性与全局设置外壳（不含正文节内容）
@@ -8238,26 +8122,6 @@ func docxMarkHeaderFooterRevision(hf *WordHeaderFooter, revType, author, date st
 	}
 }
 
-// docxDiffHeaderFooter 对基准与目标页眉或页脚执行结构化块级Diff并生成带修订的新页眉或页脚
-// 入参: a 基准页眉页脚指针, b 目标页眉页脚指针, author 修订作者, date 修订日期, nextID 自增修订ID指针
-// 返回: *WordHeaderFooter 合并后的页眉页脚指针
-func docxDiffHeaderFooter(a, b *WordHeaderFooter, author, date string, nextID *int) *WordHeaderFooter {
-	if a == nil && b == nil {
-		return nil
-	}
-	if a != nil && b == nil {
-		cp := &WordHeaderFooter{Blocks: docxCloneBlocks(a.Blocks)}
-		docxMarkHeaderFooterRevision(cp, "del", author, date, nextID)
-		return cp
-	}
-	if a == nil && b != nil {
-		cp := &WordHeaderFooter{Blocks: docxCloneBlocks(b.Blocks)}
-		docxMarkHeaderFooterRevision(cp, "ins", author, date, nextID)
-		return cp
-	}
-	return &WordHeaderFooter{Blocks: docxDiffBlocks(a.Blocks, b.Blocks, author, date, nextID)}
-}
-
 // docxMergeReferencedAuxForCompare 将Compare结果文档引用的目标文档脚注、尾注、批注与书签补齐至输出文档防悬空引用
 // 入参: out 比对结果文档指针, otherWork 已完成防碰撞重编号的目标文档副本指针
 func docxMergeReferencedAuxForCompare(out, otherWork *WordDocument) {
@@ -8550,6 +8414,124 @@ func docxCloneRunFormatOnly(r WordRun) WordRun {
 	return cp
 }
 
+// docxCloneRunTextStyleTemplate 克隆Run纯字符样式模板并彻底清空所有非文本载荷、修订与范围标记
+// 入参: r 源文本片段
+// 返回: WordRun 仅保留文本格式属性的干净模板Run
+func docxCloneRunTextStyleTemplate(r WordRun) WordRun {
+	cp := docxCloneRunFormatOnly(r)
+	cp.Revision = nil
+	cp.FormatRevision = nil
+	cp.outerRevisions = nil
+	cp.BookmarkNames = nil
+	cp.CommentIDs = nil
+	cp.MoveRanges = nil
+	cp.PermRanges = nil
+	cp.AdvanceX = 0
+	cp.AdvanceY = 0
+	return cp
+}
+
+// docxNextSDTID 遍历全文档全部内容控件并分配不碰撞的新SDT整数ID字符串
+// 入参: d 目标文档指针
+// 返回: string 新分配的唯一SDT ID字符串
+func docxNextSDTID(d *WordDocument) string {
+	maxID := 100000
+	if d != nil {
+		for _, s := range docxCollectAllSDTs(d) {
+			if s == nil {
+				continue
+			}
+			if v, err := strconv.Atoi(strings.TrimSpace(s.ID)); err == nil && v > maxID {
+				maxID = v
+			}
+		}
+	}
+	return strconv.Itoa(maxID + 1)
+}
+
+// docxExtractPreservedNonEmbedFonts 从原包fontTable.xml提取不在新写出字体族集合中的非内嵌<w:font>节点并剔除残留<w:embed*>引用
+// 入参: origXML 原包fontTable.xml字节, skipFamilies 小写字体族名跳过集合
+// 返回: [][]byte 可安全合并保留的<w:font>原始片段切片
+func docxExtractPreservedNonEmbedFonts(origXML []byte, skipFamilies map[string]bool) [][]byte {
+	if len(origXML) == 0 {
+		return nil
+	}
+	stripEmbeds := func(fontFrag []byte) []byte {
+		type span struct{ start, end int }
+		var drops []span
+		sc := newXMLScanner(fontFrag)
+		for sc.next() {
+			if sc.kind != xmlStart && sc.kind != xmlSelfClose {
+				continue
+			}
+			if sc.isLocal("embedRegular") || sc.isLocal("embedBold") || sc.isLocal("embedItalic") || sc.isLocal("embedBoldItalic") {
+				st := sc.tagStart
+				if sc.kind == xmlStart {
+					sc.skipElement()
+				}
+				drops = append(drops, span{start: st, end: sc.pos})
+			}
+		}
+		if len(drops) == 0 {
+			return bytes.Clone(fontFrag)
+		}
+		var out bytes.Buffer
+		pos := 0
+		for _, dr := range drops {
+			if dr.start > pos {
+				out.Write(fontFrag[pos:dr.start])
+			}
+			if dr.end > pos {
+				pos = dr.end
+			}
+		}
+		if pos < len(fontFrag) {
+			out.Write(fontFrag[pos:])
+		}
+		return out.Bytes()
+	}
+	var kept [][]byte
+	sc := newXMLScanner(origXML)
+	for sc.next() {
+		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
+			continue
+		}
+		if !sc.isLocal("font") {
+			continue
+		}
+		st := sc.tagStart
+		famLow := strings.ToLower(strings.TrimSpace(sc.attrValue("name")))
+		if sc.kind == xmlStart {
+			sc.skipElement()
+		}
+		if famLow != "" && skipFamilies[famLow] {
+			continue
+		}
+		frag := stripEmbeds(origXML[st:sc.pos])
+		if len(frag) > 0 {
+			kept = append(kept, frag)
+		}
+	}
+	return kept
+}
+
+// docxWriteFieldBeginTag 写出复杂域起始<w:fldChar w:fldCharType="begin">并按需附带w:fldLock与w:dirty属性
+// 入参: b 目标缓冲区, r 携带域属性标记的WordRun, selfClose true时写出自闭合</w:r>，false时保持开标签以便追加ffData
+func docxWriteFieldBeginTag(b *bytes.Buffer, r WordRun, selfClose bool) {
+	b.WriteString(`<w:r><w:fldChar w:fldCharType="begin"`)
+	if r.FieldLocked {
+		b.WriteString(` w:fldLock="true"`)
+	}
+	if r.FieldDirty {
+		b.WriteString(` w:dirty="true"`)
+	}
+	if selfClose {
+		b.WriteString(`/></w:r>`)
+	} else {
+		b.WriteByte('>')
+	}
+}
+
 // docxStripRunPrefixObjects 清除Run中位于文本之前或替代文本的非文本对象属性以防切分重复复制
 // 入参: r 目标Run指针
 func docxStripRunPrefixObjects(r *WordRun) {
@@ -8570,6 +8552,8 @@ func docxStripRunPrefixObjects(r *WordRun) {
 	r.SDT = nil
 	r.FieldInstr = ""
 	r.FieldFormat = ""
+	r.FieldLocked = false
+	r.FieldDirty = false
 	r.DeletedFieldInstr = false
 	r.IfTrueRuns = nil
 	r.IfFalseRuns = nil
@@ -8594,6 +8578,11 @@ func docxStripRunSuffixObjects(r *WordRun) {
 	r.BreakClear = ""
 	r.ColumnBreak = false
 	r.PageBreak = false
+	r.contentPartRelID = ""
+	r.contentPartRelType = ""
+	r.contentPartPath = ""
+	r.contentPartData = nil
+	r.pointBookmark = false
 }
 
 // docxSplitAndTagParaRange 按0基rune起止区间[startOff,endOff)切分段落Run并对区间内Run执行回调标记（防非文本对象重复克隆、保护原子域完整并同步富文本IF域fieldResultLen）
@@ -8813,16 +8802,62 @@ func docxSplitAndTagParaRange(p *WordParagraph, startOff, endOff int, tagFn func
 	return nil
 }
 
-// docxCollectOrderedBodyParas 按文档阅读顺序收集所有正文、表格与SDT内的段落指针序列
+// docxCollectOrderedBodyParas 按文档阅读顺序收集所有正文、表格、SDT与文本框内的段落指针序列
 // 入参: d 文档对象指针
 // 返回: []*WordParagraph 顺序段落指针切片
 func docxCollectOrderedBodyParas(d *WordDocument) []*WordParagraph {
 	var out []*WordParagraph
+	var walkRuns func(runs []WordRun)
+	var walkShape func(sh *WordShape)
 	var walk func(blks []WordBlock)
+	walkShape = func(sh *WordShape) {
+		if sh == nil {
+			return
+		}
+		if len(sh.Blocks) > 0 {
+			walk(sh.Blocks)
+		} else {
+			for pi := range sh.Paragraphs {
+				out = append(out, &sh.Paragraphs[pi])
+				walkRuns(sh.Paragraphs[pi].Runs)
+			}
+		}
+		for _, ch := range sh.Children {
+			walkShape(ch)
+		}
+	}
+	walkRuns = func(runs []WordRun) {
+		for i := range runs {
+			if runs[i].SDT != nil {
+				walk(runs[i].SDT.Blocks)
+				walkRuns(runs[i].SDT.Runs)
+			}
+			if runs[i].Shape != nil {
+				walkShape(runs[i].Shape)
+			}
+			if runs[i].VML != nil && len(runs[i].VML.textBoxes) > 0 {
+				if len(runs[i].VML.textBoxOrder) > 0 {
+					for _, k := range runs[i].VML.textBoxOrder {
+						walk(runs[i].VML.textBoxes[k])
+					}
+				} else {
+					keys := make([]string, 0, len(runs[i].VML.textBoxes))
+					for k := range runs[i].VML.textBoxes {
+						keys = append(keys, k)
+					}
+					sort.Strings(keys)
+					for _, k := range keys {
+						walk(runs[i].VML.textBoxes[k])
+					}
+				}
+			}
+		}
+	}
 	walk = func(blks []WordBlock) {
 		for i := range blks {
 			if blks[i].Paragraph != nil {
 				out = append(out, blks[i].Paragraph)
+				walkRuns(blks[i].Paragraph.Runs)
 			}
 			if blks[i].Table != nil {
 				for ri := range blks[i].Table.Rows {
@@ -8833,6 +8868,7 @@ func docxCollectOrderedBodyParas(d *WordDocument) []*WordParagraph {
 			}
 			if blks[i].SDT != nil {
 				walk(blks[i].SDT.Blocks)
+				walkRuns(blks[i].SDT.Runs)
 			}
 		}
 	}
@@ -9843,7 +9879,7 @@ func (d *WordDocument) SetSectionFooter(secIdx int, kind string, hf *WordHeaderF
 	return nil
 }
 
-// AddParagraph 向文档最后一节追加段落并返回其指针
+// AddParagraph 向文档最后一节追加段落并返回其指针（开启TrackRevisions时自动生成w:ins修订）
 // 入参: p 段落定义
 // 返回: *WordParagraph 追加后的段落指针
 func (d *WordDocument) AddParagraph(p WordParagraph) *WordParagraph {
@@ -9851,20 +9887,46 @@ func (d *WordDocument) AddParagraph(p WordParagraph) *WordParagraph {
 		return nil
 	}
 	sec := d.docxEnsureLastSection()
-	cp := p
-	sec.Blocks = append(sec.Blocks, WordBlock{Kind: "paragraph", Paragraph: &cp})
+	cp := *docxCloneParagraph(&p)
+	blk := WordBlock{Kind: "paragraph", Paragraph: &cp}
+	if d.TrackRevisions {
+		author, date := docxDefaultRevisionAuthor(d)
+		nextID := docxNextRevisionID(d)
+		docxMarkBlockInsertedIfUntracked(&blk, author, date, &nextID)
+	}
+	sec.Blocks = append(sec.Blocks, blk)
 	return sec.Blocks[len(sec.Blocks)-1].Paragraph
 }
 
-// AddHeading 向文档最后一节追加1至6级标准大纲标题段落并返回其指针
+// AddHeading 向文档最后一节追加1至6级标准大纲标题段落并返回其指针（优先遵循文档已有Heading1..6样式定义）
 // 入参: level 标题级别，超出范围自动钳制在1至6, text 标题文本
 // 返回: *WordParagraph 追加后的标题段落指针
 func (d *WordDocument) AddHeading(level int, text string) *WordParagraph {
+	if d == nil {
+		return nil
+	}
 	if level < 1 {
 		level = 1
 	}
 	if level > 6 {
 		level = 6
+	}
+	styleID := "Heading" + strconv.Itoa(level)
+	if st := d.FindStyle(styleID); st != nil {
+		p := WordParagraph{
+			StyleID:              st.ID,
+			OutlineLevel:         level,
+			ExplicitOutlineLevel: true,
+			Runs:                 []WordRun{{Text: text}},
+		}
+		if st.Paragraph == nil {
+			spec := docxWriteHeadingSizes[level]
+			p.SpaceBefore = spec[1]
+			p.SpaceAfter = spec[2]
+			p.KeepNext = true
+			p.KeepLines = true
+		}
+		return d.AddParagraph(p)
 	}
 	spec := docxWriteHeadingSizes[level]
 	clr := rgb8Color(0x2F, 0x54, 0x96)
@@ -9872,7 +9934,7 @@ func (d *WordDocument) AddHeading(level int, text string) *WordParagraph {
 		clr = rgb8Color(0x1F, 0x37, 0x63)
 	}
 	return d.AddParagraph(WordParagraph{
-		StyleID:      "Heading" + strconv.Itoa(level),
+		StyleID:      styleID,
 		OutlineLevel: level,
 		Align:        "left",
 		SpaceBefore:  spec[1],
@@ -10510,7 +10572,7 @@ func (d *WordDocument) AddSDT(sdt WordSDT) *WordSDT {
 	}
 	cp := docxCloneSDT(&sdt)
 	if cp.ID == "" {
-		cp.ID = strconv.Itoa(len(d.SDTs) + 100001)
+		cp.ID = docxNextSDTID(d)
 	}
 	sec := d.docxEnsureLastSection()
 	sec.Blocks = append(sec.Blocks, WordBlock{Kind: "sdt", SDT: cp})
@@ -11027,7 +11089,7 @@ func (d *WordDocument) AddSectionBreak(sec WordSection) *WordSection {
 	return d.AddSection(sec)
 }
 
-// InsertParagraphBefore 在指定目标段落之前插入新段落并返回新段落指针
+// InsertParagraphBefore 在指定目标段落之前插入新段落并返回新段落指针（开启TrackRevisions时自动生成w:ins修订）
 // 入参: target 目标锚点段落指针, p 待插入段落定义
 // 返回: *WordParagraph 新段落指针, error 参数为空或目标段落未找到错误
 func (d *WordDocument) InsertParagraphBefore(target *WordParagraph, p WordParagraph) (*WordParagraph, error) {
@@ -11035,6 +11097,12 @@ func (d *WordDocument) InsertParagraphBefore(target *WordParagraph, p WordParagr
 		return nil, ErrNilArgument
 	}
 	cp := docxCloneParagraph(&p)
+	if d.TrackRevisions {
+		author, date := docxDefaultRevisionAuthor(d)
+		nextID := docxNextRevisionID(d)
+		blk := WordBlock{Kind: "paragraph", Paragraph: cp}
+		docxMarkBlockInsertedIfUntracked(&blk, author, date, &nextID)
+	}
 	for _, sec := range d.Sections {
 		if sec != nil && docxInsertParaRelative(&sec.Blocks, target, cp, false) {
 			return cp, nil
@@ -11055,7 +11123,7 @@ func (d *WordDocument) InsertParagraphAfter(target *WordParagraph, p WordParagra
 		author, date := docxDefaultRevisionAuthor(d)
 		nextID := docxNextRevisionID(d)
 		blk := WordBlock{Kind: "paragraph", Paragraph: cp}
-		docxMarkBlockRevision(&blk, "ins", author, date, &nextID)
+		docxMarkBlockInsertedIfUntracked(&blk, author, date, &nextID)
 	}
 	for _, sec := range d.Sections {
 		if sec != nil && docxInsertParaRelative(&sec.Blocks, target, cp, true) {
@@ -11065,7 +11133,7 @@ func (d *WordDocument) InsertParagraphAfter(target *WordParagraph, p WordParagra
 	return nil, fmt.Errorf("%w: target paragraph", ErrNotFound)
 }
 
-// SplitParagraph 在指定rune偏移位置将目标段落拆分为前后两段并保留各自Run与段落样式，返回后半段指针
+// SplitParagraph 在指定rune偏移位置将目标段落拆分为前后两段并保留各自Run与段落样式，开启TrackRevisions时生成标准留痕拆分，返回后半段指针
 // 入参: target 待拆分目标段落指针, runeOffset 0基rune拆分偏移（范围[0, totalRunes]）
 // 返回: *WordParagraph 拆分生成的后半段指针, error 参数为空、越界或目标未找到错误
 func (d *WordDocument) SplitParagraph(target *WordParagraph, runeOffset int) (*WordParagraph, error) {
@@ -11114,6 +11182,42 @@ func (d *WordDocument) SplitParagraph(target *WordParagraph, runeOffset int) (*W
 	rightPara := docxCloneParagraph(target)
 	rightPara.Bookmarks = nil
 	rightPara.Runs = rightRuns
+	if d.TrackRevisions {
+		author, date := docxDefaultRevisionAuthor(d)
+		nextID := docxNextRevisionID(d)
+		delID := nextID
+		nextID++
+		insID := nextID
+		nextID++
+		markID := nextID
+		nextID++
+		trackedLeft := append([]WordRun(nil), leftRuns...)
+		for _, rr := range rightRuns {
+			dr := docxCloneRun(rr)
+			dr.Revision = &WordRevision{Type: "del", ID: delID, Author: author, Date: date}
+			trackedLeft = append(trackedLeft, dr)
+		}
+		for i := range rightPara.Runs {
+			rightPara.Runs[i].Revision = &WordRevision{Type: "ins", ID: insID, Author: author, Date: date}
+		}
+		inserted := docxCloneParagraph(rightPara)
+		placed := false
+		for _, sec := range d.Sections {
+			if sec != nil && docxInsertParaRelative(&sec.Blocks, target, inserted, true) {
+				placed = true
+				break
+			}
+		}
+		if !placed {
+			return nil, fmt.Errorf("%w: target paragraph", ErrNotFound)
+		}
+		target.Runs = trackedLeft
+		if target.MarkRun == nil {
+			target.MarkRun = &WordRun{}
+		}
+		target.MarkRun.Revision = &WordRevision{Type: "ins", ID: markID, Author: author, Date: date}
+		return inserted, nil
+	}
 	inserted, err := d.InsertParagraphAfter(target, *rightPara)
 	if err != nil {
 		return nil, err
@@ -11236,6 +11340,11 @@ func (d *WordDocument) collectTOCHeadingsWithPages(spec docxTOCSwitchSpec, preco
 					continue
 				}
 				if blk.Kind == "table" && blk.Table != nil {
+					for ri := range blk.Table.Rows {
+						for ci := range blk.Table.Rows[ri].Cells {
+							walk(blk.Table.Rows[ri].Cells[ci].Blocks)
+						}
+					}
 					estH := float64(max(len(blk.Table.Rows), 1)) * 22.0
 					if curY > 0 && curY+estH > pageH {
 						curPage++
@@ -11623,7 +11732,7 @@ func (d *WordDocument) SetWatermark(text string, color gfxgo.Color, fontSize flo
 	})
 }
 
-// SetWatermarkWithOptions 在文档所有节页眉背景层设置文字水印（支持斜向或水平）或图片水印（支持冲蚀与缩放）
+// SetWatermarkWithOptions 在文档所有节页眉背景层设置文字水印（支持斜向、水平与平铺多行列）或图片水印（支持冲蚀与缩放）
 // 入参: opts 水印配置项
 func (d *WordDocument) SetWatermarkWithOptions(opts WordWatermarkOptions) {
 	if d == nil {
@@ -11636,149 +11745,11 @@ func (d *WordDocument) SetWatermarkWithOptions(opts WordWatermarkOptions) {
 		d.docxEnsureLastSection()
 	}
 	d.ClearWatermark()
-	var makeWMBlock func(sec *WordSection) WordBlock
-	if opts.Image != nil && (len(opts.Image.Data) > 0 || len(opts.Image.SVGData) > 0) {
-		makeWMBlock = func(sec *WordSection) WordBlock {
-			img := docxCloneImage(opts.Image)
-			if img.Format == "" && len(img.Data) > 0 {
-				img.Format = baseimg.Detect(img.Data)
-			}
-			if (img.Width <= 0 || img.Height <= 0) && len(img.Data) > 0 {
-				if info, err := baseimg.Probe(img.Data); err == nil && info.Width > 0 && info.Height > 0 {
-					dpiX, dpiY := info.DPIX, info.DPIY
-					if dpiX <= 0 {
-						dpiX = 96.0
-					}
-					if dpiY <= 0 {
-						dpiY = 96.0
-					}
-					img.Width = float64(info.Width) * 72.0 / dpiX
-					img.Height = float64(info.Height) * 72.0 / dpiY
-				}
-			}
-			if img.Width <= 0 {
-				img.Width = 240.0
-			}
-			if img.Height <= 0 {
-				img.Height = 240.0
-			}
-			scale := opts.Scale
-			if scale <= 0 {
-				scale = 1.0
-			}
-			img.Width *= scale
-			img.Height *= scale
-			if sec != nil {
-				maxW := math.Max(72.0, sec.PageWidth-sec.MarginLeft-sec.MarginRight)
-				if img.Width > maxW {
-					s := maxW / img.Width
-					img.Width *= s
-					img.Height *= s
-				}
-			}
-			img.Inline = false
-			img.BehindDoc = true
-			img.Wrap = "none"
-			img.Alt = "WordPictureWatermark"
-			img.Anchor = &WordAnchor{
-				RelFromH:       "margin",
-				RelFromV:       "margin",
-				AlignH:         "center",
-				AlignV:         "center",
-				BehindDoc:      true,
-				AllowOverlap:   true,
-				LayoutInCell:   true,
-				RelativeHeight: 251657216,
-			}
-			if opts.Washout {
-				if img.ImageEffects == nil {
-					img.ImageEffects = &SceneImageEffects{}
-				}
-				img.ImageEffects.Luminance = 0.70
-				img.ImageEffects.Contrast = -0.70
-			}
-			if opts.Opacity > 0 && opts.Opacity < 0.999 {
-				if img.ImageEffects == nil {
-					img.ImageEffects = &SceneImageEffects{}
-				}
-				img.ImageEffects.HasAlphaMod = true
-				img.ImageEffects.AlphaModFix = clamp01(opts.Opacity)
-			}
-			return WordBlock{
-				Kind:      "paragraph",
-				Paragraph: &WordParagraph{Runs: []WordRun{{Image: img}}},
-			}
-		}
-	} else {
-		fontSize := docxFiniteOrZero(opts.FontSize)
-		if fontSize <= 0 {
-			fontSize = 54.0
-		}
-		color := opts.Color
-		if color.A == 0 {
-			color = gfxgo.Color{R: 0.72, G: 0.72, B: 0.72, A: 0.35}
-		}
-		opVal := clamp01(docxFiniteOrZero(float64(color.A)))
-		if opts.Opacity > 0 && !math.IsNaN(opts.Opacity) && !math.IsInf(opts.Opacity, 0) {
-			opVal = clamp01(opts.Opacity)
-		}
-		fontFam := strings.TrimSpace(opts.FontFamily)
-		if fontFam == "" {
-			fontFam = "Calibri"
-		}
-		rotStr := "315"
-		if opts.Horizontal {
-			rotStr = "0"
-		}
-		w := math.Max(float64(len([]rune(opts.Text)))*fontSize*1.1, 240.0)
-		h := fontSize * 1.6
-		hexClr := formatHexRGB(color)
-		var vmlBuf bytes.Buffer
-		vmlBuf.WriteString(`<w:pict><v:shapetype id="_x0000_t136" coordsize="21600,21600" o:spt="136" adj="10800" path="m@7,l@8,m@5,21600l@6,21600e"><v:formulas><v:f eqn="sum #0 0 10800"/><v:f eqn="prod #0 2 1"/><v:f eqn="sum 21600 0 @1"/><v:f eqn="sum 0 0 @2"/><v:f eqn="sum 21600 0 @3"/><v:f eqn="if @0 @3 0"/><v:f eqn="if @0 21600 @1"/><v:f eqn="if @0 0 @2"/><v:f eqn="if @0 @4 21600"/><v:f eqn="mid @5 @6"/><v:f eqn="mid @8 @5"/><v:f eqn="mid @7 @8"/><v:f eqn="mid @6 @7"/><v:f eqn="sum @6 0 @5"/></v:formulas><v:path textpathok="t" o:connecttype="custom" o:connectlocs="@9,0;@10,10800;@11,21600;@12,10800" o:connectangles="270,180,90,0"/><v:textpath on="t" fitshape="t"/><v:handles><v:h position="#0,bottomRight" xrange="6629,14971"/></v:handles></v:shapetype><v:shape id="PowerPlusWaterMarkObject1" o:spid="_x0000_s2049" type="#_x0000_t136" style="position:absolute;margin-left:0;margin-top:0;width:`)
-		vmlBuf.WriteString(docxFormatFloat(w, 1))
-		vmlBuf.WriteString(`pt;height:`)
-		vmlBuf.WriteString(docxFormatFloat(h, 1))
-		vmlBuf.WriteString(`pt;rotation:`)
-		vmlBuf.WriteString(rotStr)
-		vmlBuf.WriteString(`;z-index:-251657216;mso-position-horizontal:center;mso-position-horizontal-relative:margin;mso-position-vertical:center;mso-position-vertical-relative:margin" o:allowincell="f" fillcolor="#`)
-		vmlBuf.WriteString(hexClr)
-		vmlBuf.WriteString(`" stroked="f"><v:fill opacity="`)
-		vmlBuf.WriteString(docxFormatFloat(opVal, 3))
-		vmlBuf.WriteString(`"/><v:textpath style="font-family:&quot;`)
-		writeXMLEscaped(&vmlBuf, fontFam)
-		vmlBuf.WriteString(`&quot;;font-size:`)
-		vmlBuf.WriteString(docxFormatFloat(fontSize, 1))
-		vmlBuf.WriteString(`pt" string="`)
-		writeXMLEscaped(&vmlBuf, opts.Text)
-		vmlBuf.WriteString(`"/></v:shape></w:pict>`)
-		rawXML := vmlBuf.Bytes()
-		sc := newXMLScanner(rawXML)
-		var parsedShapes []vmlShape
-		for sc.next() {
-			if sc.kind == xmlStart && sc.isLocal("pict") {
-				parsedShapes = parseVMLSubtree(sc, "pict")
-				break
-			}
-		}
-		makeWMBlock = func(sec *WordSection) WordBlock {
-			vml := &WordVML{
-				RawXML:    bytes.Clone(rawXML),
-				Inline:    false,
-				Width:     w,
-				Height:    h,
-				BehindDoc: true,
-				shapes:    append([]vmlShape(nil), parsedShapes...),
-			}
-			return WordBlock{
-				Kind:      "paragraph",
-				Paragraph: &WordParagraph{Runs: []WordRun{{VML: vml}}},
-			}
-		}
-	}
 	seen := make(map[*WordHeaderFooter]bool)
 	attach := func(sec *WordSection, slot **WordHeaderFooter) {
+		wmBlk := docxBuildWatermarkBlock(sec, opts)
 		if *slot == nil {
-			*slot = &WordHeaderFooter{Blocks: []WordBlock{makeWMBlock(sec)}}
+			*slot = &WordHeaderFooter{Blocks: []WordBlock{wmBlk}}
 			seen[*slot] = true
 			return
 		}
@@ -11786,7 +11757,7 @@ func (d *WordDocument) SetWatermarkWithOptions(opts WordWatermarkOptions) {
 			return
 		}
 		seen[*slot] = true
-		(*slot).Blocks = append([]WordBlock{makeWMBlock(sec)}, (*slot).Blocks...)
+		(*slot).Blocks = append([]WordBlock{wmBlk}, (*slot).Blocks...)
 	}
 	for _, sec := range d.Sections {
 		if sec == nil {
@@ -11834,17 +11805,17 @@ func (d *WordDocument) ClearWatermark() {
 	}
 }
 
-// ExecuteMailMerge 按记录切片执行标准邮件合并，将全部MERGEFIELD域替换为对应记录值并在记录间插入分节符生成新文档
-// 入参: records 待合并的数据记录切片，每条记录为字段名至字段值的映射
+// ExecuteMailMerge 按记录切片执行标准邮件合并，将全部MERGEFIELD/ADDRESSBLOCK/GREETINGLINE域替换为对应记录值并在记录间插入分节符生成新文档，支持可选MailMergeOptions
+// 入参: records 待合并的数据记录切片，每条记录为字段名至字段值的映射, opts 可选清理策略与单字段回调配置
 // 返回: *WordDocument 合并生成的新文档实例, error 空文档错误
-func (d *WordDocument) ExecuteMailMerge(records []map[string]string) (*WordDocument, error) {
-	return d.ExecuteMailMergeContext(context.Background(), records)
+func (d *WordDocument) ExecuteMailMerge(records []map[string]string, opts ...MailMergeOptions) (*WordDocument, error) {
+	return d.ExecuteMailMergeContext(context.Background(), records, opts...)
 }
 
-// ExecuteMailMergeContext 携带Context按记录切片执行标准邮件合并并在记录间插入分节符生成新文档
-// 入参: ctx 取消Context，nil采用Background, records 待合并的数据记录切片
+// ExecuteMailMergeContext 携带上下文按记录切片执行标准邮件合并并在记录间插入分节符生成新文档，支持统一MailMergeOptions
+// 入参: ctx 取消上下文，nil采用Background, records 待合并的数据记录切片, opts 可选清理策略与单字段回调配置
 // 返回: *WordDocument 合并生成的新文档实例, error 空文档或取消错误
-func (d *WordDocument) ExecuteMailMergeContext(ctx context.Context, records []map[string]string) (*WordDocument, error) {
+func (d *WordDocument) ExecuteMailMergeContext(ctx context.Context, records []map[string]string, opts ...MailMergeOptions) (*WordDocument, error) {
 	if d == nil {
 		return nil, ErrNilArgument
 	}
@@ -11857,6 +11828,7 @@ func (d *WordDocument) ExecuteMailMergeContext(ctx context.Context, records []ma
 	if len(records) == 0 {
 		return docxCloneDocument(d), nil
 	}
+	useUnified := len(opts) > 0 || docxDocHasSpecialMailMergeFields(d)
 	out := docxCloneDocument(d)
 	out.Sections = nil
 	out.SDTs = nil
@@ -11868,28 +11840,41 @@ func (d *WordDocument) ExecuteMailMergeContext(ctx context.Context, records []ma
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		partDoc := docxCloneDocument(d)
-		seenHF := make(map[*WordHeaderFooter]bool)
-		for _, sec := range partDoc.Sections {
-			if sec == nil {
-				continue
+		var partDoc *WordDocument
+		if useUnified {
+			data := make(map[string]any, len(rec))
+			for k, v := range rec {
+				data[k] = v
 			}
-			docxMergeFieldsInBlocks(sec.Blocks, rec)
-			for _, hf := range []*WordHeaderFooter{sec.Header, sec.Footer, sec.FirstHeader, sec.FirstFooter, sec.EvenHeader, sec.EvenFooter} {
-				if hf != nil && !seenHF[hf] {
-					seenHF[hf] = true
-					docxMergeFieldsInBlocks(hf.Blocks, rec)
+			var err error
+			partDoc, err = d.ExecuteMailMergeWithRegionsContext(ctx, data, opts...)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			partDoc = docxCloneDocument(d)
+			seenHF := make(map[*WordHeaderFooter]bool)
+			for _, sec := range partDoc.Sections {
+				if sec == nil {
+					continue
+				}
+				docxMergeFieldsInBlocks(sec.Blocks, rec)
+				for _, hf := range []*WordHeaderFooter{sec.Header, sec.Footer, sec.FirstHeader, sec.FirstFooter, sec.EvenHeader, sec.EvenFooter} {
+					if hf != nil && !seenHF[hf] {
+						seenHF[hf] = true
+						docxMergeFieldsInBlocks(hf.Blocks, rec)
+					}
 				}
 			}
-		}
-		for i := range partDoc.Comments {
-			docxMergeFieldsInBlocks(partDoc.Comments[i].Blocks, rec)
-		}
-		for i := range partDoc.Footnotes {
-			docxMergeFieldsInBlocks(partDoc.Footnotes[i].Blocks, rec)
-		}
-		for i := range partDoc.Endnotes {
-			docxMergeFieldsInBlocks(partDoc.Endnotes[i].Blocks, rec)
+			for i := range partDoc.Comments {
+				docxMergeFieldsInBlocks(partDoc.Comments[i].Blocks, rec)
+			}
+			for i := range partDoc.Footnotes {
+				docxMergeFieldsInBlocks(partDoc.Footnotes[i].Blocks, rec)
+			}
+			for i := range partDoc.Endnotes {
+				docxMergeFieldsInBlocks(partDoc.Endnotes[i].Blocks, rec)
+			}
 		}
 		if ri == 0 {
 			for _, sec := range partDoc.Sections {
@@ -11916,8 +11901,8 @@ func (d *WordDocument) ExecuteMailMergeWithRegions(data map[string]any, opts ...
 	return d.ExecuteMailMergeWithRegionsContext(context.Background(), data, opts...)
 }
 
-// ExecuteMailMergeWithRegionsContext 携带Context按结构化层次数据执行支持区域循环、嵌套组合形状、VML文本框与内嵌图表替换的高级邮件合并
-// 入参: ctx 取消Context，nil采用Background, data 顶层字段及嵌套区域记录切片映射, opts 可选清理策略与单字段回调配置
+// ExecuteMailMergeWithRegionsContext 携带上下文按结构化层次数据执行支持区域循环、嵌套组合形状、VML文本框与内嵌图表替换的高级邮件合并
+// 入参: ctx 取消上下文，nil采用Background, data 顶层字段及嵌套区域记录切片映射, opts 可选清理策略与单字段回调配置
 // 返回: *WordDocument 合并生成的新文档实例, error 空文档或取消错误
 func (d *WordDocument) ExecuteMailMergeWithRegionsContext(ctx context.Context, data map[string]any, opts ...MailMergeOptions) (*WordDocument, error) {
 	if d == nil {
@@ -12466,6 +12451,16 @@ func (d *WordDocument) ExecuteMailMergeWithRegionsContext(ctx context.Context, d
 					r.Text = strconv.Itoa(seqIdx)
 					r.FieldInstr = ""
 					r.FieldFormat = ""
+				case "ADDRESSBLOCK":
+					hadMergeField = true
+					r.Text = docxFormatAddressBlock(fp, scope)
+					r.FieldInstr = ""
+					r.FieldFormat = ""
+				case "GREETINGLINE":
+					hadMergeField = true
+					r.Text = docxFormatGreetingLine(fp, scope)
+					r.FieldInstr = ""
+					r.FieldFormat = ""
 				case "MERGEFIELD":
 					if len(fp.args) > 0 {
 						docField := strings.TrimSpace(fp.args[0])
@@ -12850,146 +12845,7 @@ func (d *WordDocument) ExecuteMailMergeWithRegionsContext(ctx context.Context, d
 // 入参: other 待追加的源文档指针
 // 返回: error 空参数错误
 func (d *WordDocument) AppendDocument(other *WordDocument) error {
-	if d == nil || other == nil {
-		return ErrNilArgument
-	}
-	cp := docxCloneDocument(other)
-	existStyle := make(map[string]bool, len(d.Styles))
-	for _, st := range d.Styles {
-		if st.ID != "" {
-			existStyle[st.ID] = true
-		}
-	}
-	for _, st := range cp.Styles {
-		if st.ID != "" && !existStyle[st.ID] {
-			existStyle[st.ID] = true
-			d.AddStyle(st)
-		}
-	}
-	maxListID, maxAbsID := 0, -1
-	for _, ld := range d.Lists {
-		if ld.ID > maxListID {
-			maxListID = ld.ID
-		}
-		if ld.HasAbstractID && ld.AbstractID > maxAbsID {
-			maxAbsID = ld.AbstractID
-		} else if ld.ID > maxAbsID {
-			maxAbsID = ld.ID
-		}
-	}
-	listMap := make(map[int]int, len(cp.Lists))
-	absMap := make(map[int]int, len(cp.Lists))
-	for i := range cp.Lists {
-		oldID := cp.Lists[i].ID
-		maxListID++
-		cp.Lists[i].ID = maxListID
-		if oldID > 0 {
-			listMap[oldID] = maxListID
-		}
-		if cp.Lists[i].HasAbstractID {
-			oldAbs := cp.Lists[i].AbstractID
-			if newAbs, ok := absMap[oldAbs]; ok {
-				cp.Lists[i].AbstractID = newAbs
-			} else {
-				maxAbsID++
-				absMap[oldAbs] = maxAbsID
-				cp.Lists[i].AbstractID = maxAbsID
-			}
-		}
-		d.Lists = append(d.Lists, cp.Lists[i])
-	}
-	if len(d.Sections) > 0 && len(cp.Sections) > 0 && cp.Sections[0] != nil && cp.Sections[0].LinkToPrevious == nil {
-		first := cp.Sections[0]
-		unlink := false
-		first.LinkToPrevious = &unlink
-		if first.Header == nil {
-			first.headerUnlinked = true
-		}
-		if first.Footer == nil {
-			first.footerUnlinked = true
-		}
-		if first.FirstHeader == nil {
-			first.firstHeaderUnlinked = true
-		}
-		if first.FirstFooter == nil {
-			first.firstFooterUnlinked = true
-		}
-		if first.EvenHeader == nil {
-			first.evenHeaderUnlinked = true
-		}
-		if first.EvenFooter == nil {
-			first.evenFooterUnlinked = true
-		}
-	}
-	docxMergeDocContent(d, cp, listMap, false)
-	if len(cp.CustomXML) > 0 {
-		existItemIDs := make(map[string]bool, len(d.CustomXML))
-		existPaths := make(map[string]bool, len(d.CustomXML))
-		for _, cx := range d.CustomXML {
-			if id := strings.ToUpper(strings.TrimSpace(cx.ItemID)); id != "" {
-				existItemIDs[id] = true
-			}
-			if np := normalizeOPCPartName(cx.Path); np != "" {
-				existPaths[np] = true
-			}
-		}
-		nextItemIdx := len(d.CustomXML) + 1
-		for _, cx := range cp.CustomXML {
-			if id := strings.ToUpper(strings.TrimSpace(cx.ItemID)); id != "" && existItemIDs[id] {
-				continue
-			}
-			nc := CustomXMLPart{
-				Path:          cx.Path,
-				ItemPropsPath: cx.ItemPropsPath,
-				ItemID:        cx.ItemID,
-				SchemaURIs:    append([]string(nil), cx.SchemaURIs...),
-				Data:          bytes.Clone(cx.Data),
-				PropsXML:      bytes.Clone(cx.PropsXML),
-			}
-			if np := normalizeOPCPartName(nc.Path); np == "" || existPaths[np] {
-				for {
-					cand := fmt.Sprintf("customXml/item%d.xml", nextItemIdx)
-					propsCand := fmt.Sprintf("customXml/itemProps%d.xml", nextItemIdx)
-					nextItemIdx++
-					if !existPaths[normalizeOPCPartName(cand)] {
-						nc.Path = cand
-						if nc.ItemPropsPath != "" || len(nc.PropsXML) > 0 || nc.ItemID != "" {
-							nc.ItemPropsPath = propsCand
-						}
-						break
-					}
-				}
-			}
-			existPaths[normalizeOPCPartName(nc.Path)] = true
-			if id := strings.ToUpper(strings.TrimSpace(nc.ItemID)); id != "" {
-				existItemIDs[id] = true
-			}
-			d.CustomXML = append(d.CustomXML, nc)
-		}
-	}
-	if len(cp.DocVars) > 0 {
-		if d.DocVars == nil {
-			d.DocVars = make(map[string]string, len(cp.DocVars))
-		}
-		for k, v := range cp.DocVars {
-			if _, exists := d.DocVars[k]; !exists {
-				d.DocVars[k] = v
-			}
-		}
-	}
-	existFonts := make(map[string]bool, len(d.EmbeddedFonts))
-	for _, ef := range d.EmbeddedFonts {
-		existFonts[ef.Family+"|"+ef.Style] = true
-	}
-	for _, ef := range cp.EmbeddedFonts {
-		key := ef.Family + "|" + ef.Style
-		if !existFonts[key] {
-			existFonts[key] = true
-			d.EmbeddedFonts = append(d.EmbeddedFonts, ef)
-		}
-	}
-	d.SDTs = docxCollectAllSDTs(d)
-	return nil
+	return d.AppendDocumentWithOptions(other, WordAppendOptions{StyleConflict: WordStyleConflictUseDestination, KeepPageSetup: true})
 }
 
 // UpdateFields 统一重算全文档内容域、拓扑公式域、富文本IF域、SDT与裸TOC目录及页码域（支持透传布局选项并最多3轮收敛）
@@ -12999,8 +12855,8 @@ func (d *WordDocument) UpdateFields(opts ...ReaderOption) error {
 	return d.UpdateFieldsContext(context.Background(), opts...)
 }
 
-// UpdateFieldsContext 携带Context统一重算全文档内容域、拓扑公式域、富文本IF域、SDT与裸TOC目录及页码域
-// 入参: ctx 取消Context，nil采用Background, opts 可选布局ReaderOption
+// UpdateFieldsContext 携带上下文统一重算全文档内容域、拓扑公式域、富文本IF域、SDT与裸TOC目录及页码域
+// 入参: ctx 取消上下文，nil采用Background, opts 可选布局ReaderOption
 // 返回: error 空文档、布局或取消错误
 func (d *WordDocument) UpdateFieldsContext(ctx context.Context, opts ...ReaderOption) error {
 	if d == nil {
@@ -14578,7 +14434,7 @@ func (d *WordDocument) UpdateFieldsContext(ctx context.Context, opts ...ReaderOp
 	return nil
 }
 
-// ReplacePlaceholderWithBlocks 将文档各节正文、表格单元格、SDT与页眉页脚内命中placeholder的段落替换为指定WordBlock切片并返回命中总次数
+// ReplacePlaceholderWithBlocks 将文档各节正文、表格单元格、SDT、页眉页脚、脚注、尾注与批注内命中placeholder的段落替换为指定WordBlock切片并返回命中总次数
 // 入参: placeholder 目标占位符文本, blocks 待替换插入的块切片
 // 返回: int 替换命中总次数
 func (d *WordDocument) ReplacePlaceholderWithBlocks(placeholder string, blocks []WordBlock) int {
@@ -14602,6 +14458,21 @@ func (d *WordDocument) ReplacePlaceholderWithBlocks(placeholder string, blocks [
 				total += hcnt
 			}
 		}
+	}
+	for i := range d.Footnotes {
+		nb, cnt := docxReplacePlaceholderInBlockSlice(d.Footnotes[i].Blocks, placeholder, blocks)
+		d.Footnotes[i].Blocks = nb
+		total += cnt
+	}
+	for i := range d.Endnotes {
+		nb, cnt := docxReplacePlaceholderInBlockSlice(d.Endnotes[i].Blocks, placeholder, blocks)
+		d.Endnotes[i].Blocks = nb
+		total += cnt
+	}
+	for i := range d.Comments {
+		nb, cnt := docxReplacePlaceholderInBlockSlice(d.Comments[i].Blocks, placeholder, blocks)
+		d.Comments[i].Blocks = nb
+		total += cnt
 	}
 	d.SDTs = docxCollectAllSDTs(d)
 	return total
@@ -14646,90 +14517,11 @@ func (d *WordDocument) Compare(other *WordDocument, opts ...WordCompareOptions) 
 	return d.CompareContext(context.Background(), other, opts...)
 }
 
-// CompareContext 携带Context将当前基准文档与修订后文档执行结构化Diff并生成带标准w:ins/w:del修订的新文档
-// 入参: ctx 取消Context，nil采用Background, other 对比目标新文档指针, opts 可选比对作者与时间戳配置
+// CompareContext 携带上下文将当前基准文档与修订后文档执行结构化Diff并生成带标准修订的新文档
+// 入参: ctx 取消上下文，nil采用Background, other 对比目标新文档指针, opts 可选比对配置
 // 返回: *WordDocument 含标准修订标记的比对文档, error 空文档或取消错误
 func (d *WordDocument) CompareContext(ctx context.Context, other *WordDocument, opts ...WordCompareOptions) (*WordDocument, error) {
-	if d == nil || other == nil {
-		return nil, ErrNilArgument
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	author, date := docxDefaultRevisionAuthor(other)
-	if len(opts) > 0 {
-		if strings.TrimSpace(opts[0].Author) != "" {
-			author = strings.TrimSpace(opts[0].Author)
-		}
-		if strings.TrimSpace(opts[0].Date) != "" {
-			date = strings.TrimSpace(opts[0].Date)
-		}
-	}
-	out := docxCloneDocument(d)
-	out.TrackRevisions = true
-	out.srcPkg = nil
-	out.srcMainPart = ""
-	out.hasOrigSnapshot = false
-	otherWork := docxCloneDocument(other)
-	docxPrepareCompareOther(out, otherWork)
-	nextID := docxNextRevisionID(out)
-	if n2 := docxNextRevisionID(otherWork); n2 > nextID {
-		nextID = n2
-	}
-	maxSec := max(len(d.Sections), len(otherWork.Sections))
-	out.Sections = make([]*WordSection, 0, maxSec)
-	for si := 0; si < maxSec; si++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		var sa, sb *WordSection
-		if si < len(d.Sections) {
-			sa = d.Sections[si]
-		}
-		if si < len(otherWork.Sections) {
-			sb = otherWork.Sections[si]
-		}
-		if sa != nil && sb != nil {
-			sec := docxCloneSection(sa)
-			sec.Blocks = docxDiffBlocks(sa.Blocks, sb.Blocks, author, date, &nextID)
-			sec.Header = docxDiffHeaderFooter(sa.Header, sb.Header, author, date, &nextID)
-			sec.Footer = docxDiffHeaderFooter(sa.Footer, sb.Footer, author, date, &nextID)
-			sec.FirstHeader = docxDiffHeaderFooter(sa.FirstHeader, sb.FirstHeader, author, date, &nextID)
-			sec.FirstFooter = docxDiffHeaderFooter(sa.FirstFooter, sb.FirstFooter, author, date, &nextID)
-			sec.EvenHeader = docxDiffHeaderFooter(sa.EvenHeader, sb.EvenHeader, author, date, &nextID)
-			sec.EvenFooter = docxDiffHeaderFooter(sa.EvenFooter, sb.EvenFooter, author, date, &nextID)
-			if sec.FirstHeader != nil || sec.FirstFooter != nil {
-				sec.DifferentFirst = true
-			}
-			if sec.EvenHeader != nil || sec.EvenFooter != nil {
-				sec.DifferentOddEven = true
-			}
-			out.Sections = append(out.Sections, sec)
-		} else if sa != nil {
-			sec := docxCloneSection(sa)
-			for bi := range sec.Blocks {
-				docxMarkBlockRevision(&sec.Blocks[bi], "del", author, date, &nextID)
-			}
-			for _, hf := range []*WordHeaderFooter{sec.Header, sec.Footer, sec.FirstHeader, sec.FirstFooter, sec.EvenHeader, sec.EvenFooter} {
-				docxMarkHeaderFooterRevision(hf, "del", author, date, &nextID)
-			}
-			out.Sections = append(out.Sections, sec)
-		} else if sb != nil {
-			sec := docxCloneSection(sb)
-			for bi := range sec.Blocks {
-				docxMarkBlockRevision(&sec.Blocks[bi], "ins", author, date, &nextID)
-			}
-			for _, hf := range []*WordHeaderFooter{sec.Header, sec.Footer, sec.FirstHeader, sec.FirstFooter, sec.EvenHeader, sec.EvenFooter} {
-				docxMarkHeaderFooterRevision(hf, "ins", author, date, &nextID)
-			}
-			out.Sections = append(out.Sections, sec)
-		}
-	}
-	docxMergeReferencedAuxForCompare(out, otherWork)
-	return out, nil
+	return docxCompareDocumentsContext(ctx, d, other, opts...)
 }
 
 // ExtractSection 提取指定0基索引的节并生成独立完整的WordDocument（保留样式、主题、列表、属性及该节引用的注释与书签）
@@ -15046,7 +14838,7 @@ func (d *WordDocument) SplitTable(tbl *WordTable, splitRow int) (*WordTable, err
 	return nil, fmt.Errorf("%w: target table", ErrNotFound)
 }
 
-// MergeParagraphs 将后一段落内容并入前一段落末尾并从所在块列表中移除后一段落
+// MergeParagraphs 将后一段落内容并入前一段落末尾并从所在块列表中移除后一段落（开启TrackRevisions时标记前段段落标记为w:del修订）
 // 入参: first 前驱目标段落指针, second 后继被合并段落指针
 // 返回: error 参数空或段落未找到错误
 func (d *WordDocument) MergeParagraphs(first, second *WordParagraph) error {
@@ -15065,6 +14857,25 @@ func (d *WordDocument) MergeParagraphs(first, second *WordParagraph) error {
 	}
 	if !foundFirst {
 		return fmt.Errorf("%w: first paragraph", ErrNotFound)
+	}
+	if d.TrackRevisions {
+		foundSecond := false
+		for _, sec := range d.Sections {
+			if sec != nil && docxContainsParaInBlocks(sec.Blocks, second) {
+				foundSecond = true
+				break
+			}
+		}
+		if !foundSecond {
+			return fmt.Errorf("%w: second paragraph", ErrNotFound)
+		}
+		author, date := docxDefaultRevisionAuthor(d)
+		nextID := docxNextRevisionID(d)
+		if first.MarkRun == nil {
+			first.MarkRun = &WordRun{}
+		}
+		first.MarkRun.Revision = &WordRevision{Type: "del", ID: nextID, Author: author, Date: date}
+		return nil
 	}
 	removed := false
 	for _, sec := range d.Sections {
@@ -15125,7 +14936,7 @@ func (d *WordDocument) FindList(listID int) (*WordListDef, bool) {
 	return nil, false
 }
 
-// DeleteList 按列表编号ID删除文档中的编号列表定义（未找到返回ErrNotFound）
+// DeleteList 按列表编号ID删除文档中的编号列表定义并同步清理全文档段落残留ListID/ListLevel（未找到返回ErrNotFound）
 // 入参: listID 待删除列表编号ID
 // 返回: error 空文档或未找到错误
 func (d *WordDocument) DeleteList(listID int) error {
@@ -15135,6 +14946,7 @@ func (d *WordDocument) DeleteList(listID int) error {
 	for i := range d.Lists {
 		if d.Lists[i].ID == listID {
 			d.Lists = append(d.Lists[:i], d.Lists[i+1:]...)
+			docxClearParagraphListID(d, listID)
 			return nil
 		}
 	}
@@ -15241,7 +15053,7 @@ func (d *WordDocument) AddTC(p *WordParagraph, text string, level int, tableID .
 	return nil
 }
 
-// InsertBlock 在指定节的指定块位置插入新块（支持插在末尾）
+// InsertBlock 在指定节的指定块位置插入新块（支持插在末尾，开启TrackRevisions时自动生成w:ins修订）
 // 入参: sectionIdx 节0基索引, blockIdx 目标插入0基索引, blk 待插入块
 // 返回: error 空文档或索引越界错误
 func (d *WordDocument) InsertBlock(sectionIdx, blockIdx int, blk WordBlock) error {
@@ -15254,6 +15066,11 @@ func (d *WordDocument) InsertBlock(sectionIdx, blockIdx int, blk WordBlock) erro
 	sec := d.Sections[sectionIdx]
 	if blockIdx < 0 || blockIdx > len(sec.Blocks) {
 		return fmt.Errorf("%w: block index %d out of range [0,%d]", ErrOutOfRange, blockIdx, len(sec.Blocks))
+	}
+	if d.TrackRevisions {
+		author, date := docxDefaultRevisionAuthor(d)
+		nextID := docxNextRevisionID(d)
+		docxMarkBlockInsertedIfUntracked(&blk, author, date, &nextID)
 	}
 	sec.Blocks = append(sec.Blocks, WordBlock{})
 	copy(sec.Blocks[blockIdx+1:], sec.Blocks[blockIdx:])
@@ -15308,8 +15125,8 @@ func (d *WordDocument) VerifyProtectionPassword(pw []byte) bool {
 	return err == nil && ok
 }
 
-// VerifyProtectionPasswordContext 携带Context校验给定明文口令是否匹配文档编辑保护或写保护口令哈希
-// 入参: ctx 取消Context，nil采用Background, pw 待校验明文口令字节
+// VerifyProtectionPasswordContext 携带上下文校验给定明文口令是否匹配文档编辑保护或写保护口令哈希
+// 入参: ctx 取消上下文，nil采用Background, pw 待校验明文口令字节
 // 返回: bool 口令是否匹配, error 取消或非法哈希参数错误
 func (d *WordDocument) VerifyProtectionPasswordContext(ctx context.Context, pw []byte) (bool, error) {
 	if ctx == nil {
@@ -15324,15 +15141,15 @@ func (d *WordDocument) VerifyProtectionPasswordContext(ctx context.Context, pw [
 	return d.Protection.VerifyPasswordContext(ctx, pw)
 }
 
-// WriteToContext 携带Context将WordDocument按ECMA-376标准与OPC增量保真写出至目标流（若文档来自Reader且启用增量保真，底层Reader须保持打开直至写出完成）
-// 入参: ctx 取消Context，nil采用Background, w 目标输出流, opts 写出选项列表
+// WriteToContext 携带上下文将WordDocument按ECMA-376标准与OPC增量保真写出至目标流（若文档来自Reader且启用增量保真，底层Reader须保持打开直至写出完成）
+// 入参: ctx 取消上下文，nil采用Background, w 目标输出流, opts 写出选项列表
 // 返回: int64 写入字节总数, error 写出、加密或取消错误
 func (d *WordDocument) WriteToContext(ctx context.Context, w io.Writer, opts ...WriteOption) (int64, error) {
 	return d.writeToContext(ctx, w, opts...)
 }
 
-// SaveFileContext 携带Context将WordDocument写出并保存为本地DOCX文件（原地覆写先写临时文件再原子替换；若文档来自Reader且启用增量保真，底层Reader须保持打开直至写出完成）
-// 入参: ctx 取消Context，nil采用Background, path 目标文件路径, opts 写出选项列表
+// SaveFileContext 携带上下文将WordDocument写出并保存为本地DOCX文件（原地覆写先写临时文件再原子替换；若文档来自Reader且启用增量保真，底层Reader须保持打开直至写出完成）
+// 入参: ctx 取消上下文，nil采用Background, path 目标文件路径, opts 写出选项列表
 // 返回: error 保存或取消错误
 func (d *WordDocument) SaveFileContext(ctx context.Context, path string, opts ...WriteOption) error {
 	if d == nil {
@@ -15364,8 +15181,8 @@ func (d *WordDocument) SaveFile(path string, opts ...WriteOption) error {
 	return d.SaveFileContext(context.Background(), path, opts...)
 }
 
-// writeToContext 执行带Context取消检查与OPC源包增量保真的核心DOCX写出流程
-// 入参: ctx 取消Context，nil采用Background, w 目标输出流, opts 写出选项列表
+// writeToContext 执行带上下文取消检查与OPC源包增量保真的核心DOCX写出流程
+// 入参: ctx 取消上下文，nil采用Background, w 目标输出流, opts 写出选项列表
 // 返回: int64 写入字节总数, error 写出、加密或取消错误
 func (d *WordDocument) writeToContext(ctx context.Context, w io.Writer, opts ...WriteOption) (int64, error) {
 	if d == nil || w == nil {
@@ -15440,8 +15257,22 @@ func (d *WordDocument) writeToContext(ctx context.Context, w io.Writer, opts ...
 			"docprops/app.xml":            true,
 			"docprops/custom.xml":         true,
 		}
-		if len(d.GlossaryXML) > 0 {
+		if st.wroteGlossaryPart || d.glossaryModified {
 			managedParts["word/glossary/document.xml"] = true
+			gPart := "word/glossary/document.xml"
+			if rel, ok := d.srcPkg.firstRelByType(docPart, docxRelTypeGlossary); ok {
+				if target := d.srcPkg.resolveTarget(docPart, rel.Target); target != "" {
+					gPart = target
+					managedParts[normalizeOPCPartName(target)] = true
+				}
+			}
+			if gRels, gerr := d.srcPkg.partRelsList(gPart); gerr == nil {
+				for _, rel := range gRels {
+					if target := d.srcPkg.resolveTarget(gPart, rel.Target); target != "" {
+						managedParts[normalizeOPCPartName(target)] = true
+					}
+				}
+			}
 		}
 		if len(d.WebSettingsXML) > 0 {
 			managedParts["word/websettings.xml"] = true
@@ -15455,11 +15286,42 @@ func (d *WordDocument) writeToContext(ctx context.Context, w io.Writer, opts ...
 		for p := range st.wroteCustomXMLParts {
 			managedParts[p] = true
 		}
-		if len(d.EmbeddedFonts) > 0 {
+		if d.customXMLCleared || d.sourcesModified || len(st.wroteCustomXMLParts) > 0 {
+			for _, sp := range d.srcPkg.listParts() {
+				sn := normalizeOPCPartName(sp)
+				if strings.HasPrefix(sn, "customxml/") {
+					managedParts[sn] = true
+				}
+			}
+			if srcRels, rerr := d.srcPkg.partRelsList(docPart); rerr == nil {
+				for _, rel := range srcRels {
+					if matchRelType(rel.Type, relTypeCustomXML) {
+						if target := d.srcPkg.resolveTarget(docPart, rel.Target); target != "" {
+							managedParts[normalizeOPCPartName(target)] = true
+							if cRels, cerr := d.srcPkg.partRelsList(target); cerr == nil {
+								for _, cr := range cRels {
+									if ctTarget := d.srcPkg.resolveTarget(target, cr.Target); ctTarget != "" {
+										managedParts[normalizeOPCPartName(ctTarget)] = true
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if st.wroteFontTable {
 			managedParts["word/fonttable.xml"] = true
-			if fRels, ferr := d.srcPkg.partRelsList("word/fontTable.xml"); ferr == nil {
+			ftPart := "word/fontTable.xml"
+			if rel, ok := d.srcPkg.firstRelByType(docPart, docxRelTypeFontTable); ok {
+				if target := d.srcPkg.resolveTarget(docPart, rel.Target); target != "" {
+					ftPart = target
+					managedParts[normalizeOPCPartName(target)] = true
+				}
+			}
+			if fRels, ferr := d.srcPkg.partRelsList(ftPart); ferr == nil {
 				for _, rel := range fRels {
-					if target := d.srcPkg.resolveTarget("word/fontTable.xml", rel.Target); target != "" {
+					if target := d.srcPkg.resolveTarget(ftPart, rel.Target); target != "" {
 						managedParts[normalizeOPCPartName(target)] = true
 					}
 				}
@@ -15499,7 +15361,7 @@ func (d *WordDocument) writeToContext(ctx context.Context, w io.Writer, opts ...
 			docxRelTypeAltChunk:           true,
 			docxRelTypeContentPart:        true,
 		}
-		if len(d.GlossaryXML) > 0 {
+		if st.wroteGlossaryPart || d.glossaryModified {
 			skipDocRels[docxRelTypeGlossary] = true
 		}
 		if len(d.WebSettingsXML) > 0 {
@@ -15511,10 +15373,10 @@ func (d *WordDocument) writeToContext(ctx context.Context, w io.Writer, opts ...
 		if st.wroteThemePart {
 			skipDocRels[relTypeTheme] = true
 		}
-		if len(st.wroteCustomXMLParts) > 0 {
+		if len(st.wroteCustomXMLParts) > 0 || d.customXMLCleared || d.sourcesModified {
 			skipDocRels[relTypeCustomXML] = true
 		}
-		if len(d.EmbeddedFonts) > 0 {
+		if st.wroteFontTable {
 			skipDocRels[docxRelTypeFontTable] = true
 		}
 		if cfg.stripMacros {
@@ -15780,8 +15642,14 @@ func (s *docxWriterState) registerWordLists(lists []WordListDef) {
 		usedID[nextID] = true
 		return nextID
 	}
+	definedAbs := make(map[int]bool, len(lists))
 	for _, ld := range lists {
-		if len(ld.Levels) == 0 && ld.NumStyleLink == "" && ld.StyleLink == "" && len(ld.Overrides) == 0 {
+		if ld.HasAbstractID && (len(ld.Levels) > 0 || ld.NumStyleLink != "" || ld.StyleLink != "") {
+			definedAbs[ld.AbstractID] = true
+		}
+	}
+	for _, ld := range lists {
+		if len(ld.Levels) == 0 && ld.NumStyleLink == "" && ld.StyleLink == "" && len(ld.Overrides) == 0 && !(ld.HasAbstractID && definedAbs[ld.AbstractID]) {
 			continue
 		}
 		id := ld.ID
@@ -16536,6 +16404,28 @@ func (s *docxWriterState) writeCommentsPart(docPart string, comments []WordComme
 	pplBuf.WriteString(`<w15:people xmlns:w15="`)
 	pplBuf.WriteString(docxNSW15)
 	pplBuf.WriteString(`">`)
+	for _, person := range s.people {
+		if person.Author == "" || seenAuthor[person.Author] {
+			continue
+		}
+		seenAuthor[person.Author] = true
+		pplBuf.WriteString(`<w15:person w15:author="`)
+		writeXMLEscaped(&pplBuf, person.Author)
+		pplBuf.WriteString(`">`)
+		uid := person.UserID
+		if uid == "" {
+			uid = person.Author
+		}
+		provID := person.ProviderID
+		if provID == "" {
+			provID = "None"
+		}
+		pplBuf.WriteString(`<w15:presenceInfo w15:providerId="`)
+		writeXMLEscaped(&pplBuf, provID)
+		pplBuf.WriteString(`" w15:userId="`)
+		writeXMLEscaped(&pplBuf, uid)
+		pplBuf.WriteString(`"/></w15:person>`)
+	}
 	for _, it := range items {
 		if it.author == "" || seenAuthor[it.author] {
 			continue
@@ -16563,7 +16453,7 @@ func (s *docxWriterState) writeCommentsPart(docPart string, comments []WordComme
 	s.addInternalRel(docPart, docxRelTypePeople, "people.xml")
 }
 
-// writeFontTablePart 将WordDocument.EmbeddedFonts按(family,style)去重、可选子集裁剪、自动ODTTF混淆、SHA-256部件复用与完整元信息写出至word/fonts/与word/fontTable.xml
+// writeFontTablePart 将WordDocument.EmbeddedFonts按(family,style)去重、TTC字面匹配提取、可选子集裁剪、自动ODTTF混淆、SHA-256部件复用与模板非内嵌字体保留写出至word/fonts/与word/fontTable.xml
 // 入参: docPart 主文档部件路径, fonts 文档内嵌字体切片, usedRunes 文档实际用字集合
 func (s *docxWriterState) writeFontTablePart(docPart string, fonts []WordEmbeddedFont, usedRunes map[rune]bool) {
 	if len(fonts) == 0 {
@@ -16584,9 +16474,19 @@ func (s *docxWriterState) writeFontTablePart(docPart string, fonts []WordEmbedde
 		}
 	}
 	slotOrder := [4]string{"embedRegular", "embedBold", "embedItalic", "embedBoldItalic"}
+	type preparedSlot struct {
+		tag     string
+		outData []byte
+		guid    string
+		ext     string
+		ct      string
+		metaSrc []byte
+	}
 	type fontGroup struct {
-		family string
-		slots  map[string]WordEmbeddedFont
+		family   string
+		slots    map[string]WordEmbeddedFont
+		prepared []preparedSlot
+		metaSrc  []byte
 	}
 	var groups []*fontGroup
 	byFamily := make(map[string]*fontGroup)
@@ -16606,6 +16506,130 @@ func (s *docxWriterState) writeFontTablePart(docPart string, fonts []WordEmbedde
 	if len(groups) == 0 {
 		return
 	}
+	validGroups := make([]*fontGroup, 0, len(groups))
+	writtenFamilies := make(map[string]bool, len(groups))
+	for _, grp := range groups {
+		for _, tag := range slotOrder {
+			ef, ok := grp.slots[tag]
+			if !ok {
+				continue
+			}
+			outData := ef.Data
+			guid := strings.TrimSpace(ef.GUID)
+			ext := "ttf"
+			ct := docxCTTrueTypeFont
+			var metaSrc []byte
+			if docxIsTTC(outData) {
+				faceIdx := docxSelectTTCFaceIndex(outData, grp.family, ef.Style)
+				var single []byte
+				if ef.Subset && len(usedRunes) > 0 {
+					if sub, serr := basefont.SubsetSFNTFace(outData, faceIdx, usedRunes); serr == nil && docxIsPlainSFNT(sub) {
+						single = sub
+					}
+				}
+				if len(single) == 0 {
+					if extFace, okExt := docxExtractTTCSingleFace(outData, faceIdx); okExt && docxIsPlainSFNT(extFace) {
+						single = extFace
+					}
+				}
+				if len(single) == 0 {
+					continue
+				}
+				metaSrc = single
+				outData = single
+				if obf, normGUID, done := docxObfuscateODTTF(outData, guid); done {
+					outData = obf
+					guid = normGUID
+					ext = "odttf"
+					ct = docxCTObfuscatedFont
+				}
+			} else if docxIsPlainSFNT(outData) {
+				metaSrc = outData
+				if ef.Subset && len(usedRunes) > 0 {
+					if sub, err := basefont.SubsetSFNTFace(outData, 0, usedRunes); err == nil && docxIsPlainSFNT(sub) {
+						outData = sub
+					}
+				}
+				if obf, normGUID, done := docxObfuscateODTTF(outData, guid); done {
+					outData = obf
+					guid = normGUID
+					ext = "odttf"
+					ct = docxCTObfuscatedFont
+				}
+			} else if guid != "" {
+				normGUID, _, okStrict := docxParseStrictODTTFGUID(guid)
+				if !okStrict {
+					continue
+				}
+				guid = normGUID
+				ext = "odttf"
+				ct = docxCTObfuscatedFont
+				if plain, derr := basefont.DeobfuscateODTTF(outData, normGUID); derr == nil {
+					if docxIsTTC(plain) {
+						faceIdx := docxSelectTTCFaceIndex(plain, grp.family, ef.Style)
+						var single []byte
+						if ef.Subset && len(usedRunes) > 0 {
+							if sub, serr := basefont.SubsetSFNTFace(plain, faceIdx, usedRunes); serr == nil && docxIsPlainSFNT(sub) {
+								single = sub
+							}
+						}
+						if len(single) == 0 {
+							if extFace, okExt := docxExtractTTCSingleFace(plain, faceIdx); okExt && docxIsPlainSFNT(extFace) {
+								single = extFace
+							}
+						}
+						if len(single) > 0 {
+							metaSrc = single
+							if reObf, oerr := basefont.ObfuscateODTTF(single, normGUID); oerr == nil && len(reObf) > 0 {
+								outData = reObf
+							}
+						}
+					} else if docxIsPlainSFNT(plain) {
+						metaSrc = plain
+						if ef.Subset && len(usedRunes) > 0 {
+							if sub, serr := basefont.SubsetSFNTFace(plain, 0, usedRunes); serr == nil && docxIsPlainSFNT(sub) {
+								if reObf, oerr := basefont.ObfuscateODTTF(sub, normGUID); oerr == nil && len(reObf) > 0 {
+									outData = reObf
+								}
+							}
+						}
+					}
+				}
+			} else {
+				continue
+			}
+			if len(grp.metaSrc) == 0 && len(metaSrc) > 0 {
+				grp.metaSrc = metaSrc
+			}
+			grp.prepared = append(grp.prepared, preparedSlot{
+				tag:     tag,
+				outData: outData,
+				guid:    guid,
+				ext:     ext,
+				ct:      ct,
+				metaSrc: metaSrc,
+			})
+		}
+		if len(grp.prepared) > 0 {
+			validGroups = append(validGroups, grp)
+			writtenFamilies[strings.ToLower(grp.family)] = true
+		}
+	}
+	if len(validGroups) == 0 {
+		return
+	}
+	var preservedFrags [][]byte
+	if s.srcPkg != nil {
+		origFTPart := fontTablePart
+		if rel, ok := s.srcPkg.firstRelByType(docPart, docxRelTypeFontTable); ok {
+			if target := s.srcPkg.resolveTarget(docPart, rel.Target); target != "" {
+				origFTPart = target
+			}
+		}
+		if origFTBytes, err := s.srcPkg.readPart(origFTPart); err == nil && len(origFTBytes) > 0 {
+			preservedFrags = docxExtractPreservedNonEmbedFonts(origFTBytes, writtenFamilies)
+		}
+	}
 	fontPartByHash := make(map[string]string)
 	var b bytes.Buffer
 	b.WriteString(docxXMLHeader)
@@ -16614,15 +16638,11 @@ func (s *docxWriterState) writeFontTablePart(docPart string, fonts []WordEmbedde
 	b.WriteString(`" xmlns:r="`)
 	b.WriteString(docxNSRel)
 	b.WriteString(`">`)
-	for _, grp := range groups {
-		var metaSrc []byte
-		for _, sl := range slotOrder {
-			if ef, ok := grp.slots[sl]; ok && docxIsPlainSFNT(ef.Data) {
-				metaSrc = ef.Data
-				break
-			}
-		}
-		panose, charset, familyCls, pitch, sig := docxExtractSFNTFontMeta(metaSrc)
+	for _, frag := range preservedFrags {
+		b.Write(frag)
+	}
+	for _, grp := range validGroups {
+		panose, charset, familyCls, pitch, sig := docxExtractSFNTFontMeta(grp.metaSrc)
 		b.WriteString(`<w:font w:name="`)
 		writeXMLEscaped(&b, grp.family)
 		b.WriteString(`">`)
@@ -16647,60 +16667,33 @@ func (s *docxWriterState) writeFontTablePart(docPart string, fonts []WordEmbedde
 		b.WriteString(`" w:csb1="`)
 		b.WriteString(sig[5])
 		b.WriteString(`"/>`)
-		for _, tag := range slotOrder {
-			ef, ok := grp.slots[tag]
-			if !ok {
-				continue
-			}
-			outData := ef.Data
-			guid := strings.TrimSpace(ef.GUID)
-			ext := "ttf"
-			ct := docxCTTrueTypeFont
-			if docxIsPlainSFNT(outData) {
-				if ef.Subset && len(usedRunes) > 0 {
-					if sub, err := basefont.SubsetSFNT(outData, usedRunes); err == nil && len(sub) > 0 {
-						outData = sub
-					}
-				}
-				if obf, normGUID, done := docxObfuscateODTTF(outData, guid); done {
-					outData = obf
-					guid = normGUID
-					ext = "odttf"
-					ct = docxCTObfuscatedFont
-				}
-			} else if guid != "" {
-				if normGUID, _, okNorm := docxNormalizeODTTFGUID(guid, outData); okNorm {
-					guid = normGUID
-				}
-				ext = "odttf"
-				ct = docxCTObfuscatedFont
-			}
-			sum := sha256.Sum256(outData)
-			hashKey := ext + ":" + hex.EncodeToString(sum[:])
+		for _, ps := range grp.prepared {
+			sum := sha256.Sum256(ps.outData)
+			hashKey := ps.ext + ":" + hex.EncodeToString(sum[:])
 			fileName, reused := fontPartByHash[hashKey]
 			if !reused {
 				for {
 					s.nextFontID++
-					cand := "font" + strconv.Itoa(s.nextFontID) + "." + ext
+					cand := "font" + strconv.Itoa(s.nextFontID) + "." + ps.ext
 					full := "word/fonts/" + cand
 					if !s.ow.hasPart(full) && (s.srcPkg == nil || !s.srcPkg.hasPart(full)) {
 						fileName = cand
 						break
 					}
 				}
-				s.ow.setDefaultContentType(ext, ct)
-				s.ow.addPart("word/fonts/"+fileName, "", outData)
+				s.ow.setDefaultContentType(ps.ext, ps.ct)
+				s.ow.addPart("word/fonts/"+fileName, "", ps.outData)
 				fontPartByHash[hashKey] = fileName
 			}
 			rid := s.addInternalRel(fontTablePart, relTypeFont, "fonts/"+fileName)
 			b.WriteString(`<w:`)
-			b.WriteString(tag)
+			b.WriteString(ps.tag)
 			b.WriteString(` r:id="`)
 			b.WriteString(rid)
 			b.WriteByte('"')
-			if guid != "" {
+			if ps.guid != "" {
 				b.WriteString(` w:fontKey="`)
-				writeXMLEscaped(&b, guid)
+				writeXMLEscaped(&b, ps.guid)
 				b.WriteByte('"')
 			}
 			b.WriteString(`/>`)
@@ -16710,6 +16703,7 @@ func (s *docxWriterState) writeFontTablePart(docPart string, fonts []WordEmbedde
 	b.WriteString(`</w:fonts>`)
 	s.ow.addPart(fontTablePart, docxCTFontTable, b.Bytes())
 	s.addInternalRel(docPart, docxRelTypeFontTable, "fontTable.xml")
+	s.wroteFontTable = true
 }
 
 // writePageBackground 写出文档级纯色、渐变或图片页面背景<w:background>节点
@@ -16961,28 +16955,56 @@ func (s *docxWriterState) buildPackageWithPart(d *WordDocument, docPart, mainCT 
 	}
 	s.ow.addPart("word/settings.xml", docxCTSettings, settingsBytes)
 	s.addInternalRel(docPart, docxRelTypeSettings, "settings.xml")
-	if len(d.GlossaryXML) > 0 {
+	s.people = d.People
+	if len(d.Bookmarks) > 0 {
+		s.bookmarkMeta = make(map[string]WordBookmark, len(d.Bookmarks))
+		for _, bm := range d.Bookmarks {
+			if bm.Name != "" {
+				s.bookmarkMeta[bm.Name] = bm
+			}
+		}
+	}
+	firstAvailW := docxDefaultPageWidth - docxDefaultMarginLeft - docxDefaultMarginRight
+	if len(sections) > 0 {
+		s0 := docxNormalizeSection(*sections[0])
+		firstAvailW = math.Max(72.0, s0.PageWidth-s0.MarginLeft-s0.MarginRight-s0.Gutter)
+	}
+	if d.Glossary != nil && len(d.Glossary.Entries) > 0 {
+		gBytes := s.buildGlossaryXML(d.Glossary, firstAvailW)
+		s.ow.addPart("word/glossary/document.xml", docxCTGlossary, gBytes)
+		s.addInternalRel(docPart, docxRelTypeGlossary, "glossary/document.xml")
+		s.wroteGlossaryPart = true
+	} else if len(d.GlossaryXML) > 0 && !d.glossaryModified {
 		s.ow.addPart("word/glossary/document.xml", docxCTGlossary, d.GlossaryXML)
 		s.addInternalRel(docPart, docxRelTypeGlossary, "glossary/document.xml")
+		s.wroteGlossaryPart = true
 	}
 	if len(d.WebSettingsXML) > 0 {
 		s.ow.addPart("word/webSettings.xml", docxCTWebSettings, d.WebSettingsXML)
 		s.addInternalRel(docPart, docxRelTypeWebSettings, "webSettings.xml")
 	}
-	if len(d.CustomXML) > 0 {
-		cxmlCopy := make([]CustomXMLPart, len(d.CustomXML))
-		for i, cp := range d.CustomXML {
-			cxmlCopy[i] = CustomXMLPart{
+	if len(d.CustomXML) > 0 || len(d.Sources) > 0 {
+		cxmlCopy := make([]CustomXMLPart, 0, len(d.CustomXML))
+		for _, cp := range d.CustomXML {
+			if len(d.Sources) == 0 && d.sourcesModified && docxIsBibliographyPart(cp) {
+				continue
+			}
+			cxmlCopy = append(cxmlCopy, CustomXMLPart{
 				Path:          cp.Path,
 				ItemPropsPath: cp.ItemPropsPath,
 				ItemID:        cp.ItemID,
 				SchemaURIs:    append([]string(nil), cp.SchemaURIs...),
 				Data:          bytes.Clone(cp.Data),
 				PropsXML:      bytes.Clone(cp.PropsXML),
-			}
+			})
 		}
-		docxSyncCustomXMLFromDoc(d, cxmlCopy)
-		s.writeCustomXMLParts(docPart, cxmlCopy)
+		if len(d.Sources) > 0 {
+			cxmlCopy = docxUpsertBibliographyCustomXML(cxmlCopy, d.Sources)
+		}
+		if len(cxmlCopy) > 0 {
+			docxSyncCustomXMLFromDoc(d, cxmlCopy)
+			s.writeCustomXMLParts(docPart, cxmlCopy)
+		}
 	}
 	var docBuf bytes.Buffer
 	docBuf.WriteString(docxXMLHeader)
@@ -17001,7 +17023,6 @@ func (s *docxWriterState) buildPackageWithPart(d *WordDocument, docPart, mainCT 
 	}
 	s.writePageBackground(&docBuf, docPart, effBg)
 	docBuf.WriteString(`<w:body>`)
-	firstAvailW := docxDefaultPageWidth - docxDefaultMarginLeft - docxDefaultMarginRight
 	allBodyBlocks := make([]WordBlock, 0)
 	for _, rawSec := range sections {
 		allBodyBlocks = append(allBodyBlocks, rawSec.Blocks...)
@@ -17041,6 +17062,9 @@ func (s *docxWriterState) buildPackageWithPart(d *WordDocument, docPart, mainCT 
 	s.writeNotesPart(docPart, true, d.Footnotes, d.FootnoteSeparator, d.FootnoteContSeparator, d.FootnoteContNotice, firstAvailW)
 	s.writeNotesPart(docPart, false, d.Endnotes, d.EndnoteSeparator, d.EndnoteContSeparator, d.EndnoteContNotice, firstAvailW)
 	s.writeCommentsPart(docPart, d.Comments, firstAvailW)
+	if len(d.People) > 0 && !s.ow.hasPart("word/people.xml") {
+		s.writePeoplePart(docPart, d.People)
+	}
 	var usedRunes map[rune]bool
 	for _, ef := range d.EmbeddedFonts {
 		if ef.Subset {
@@ -17755,11 +17779,7 @@ func (s *docxWriterState) writeInlineSDT(b *bytes.Buffer, part string, sdt *Word
 			if firstBM[bm] == ri {
 				s.nextBookmarkID++
 				openBMIDs[bm] = s.nextBookmarkID
-				b.WriteString(`<w:bookmarkStart w:id="`)
-				docxWriteInt(b, int64(s.nextBookmarkID))
-				b.WriteString(`" w:name="`)
-				writeXMLEscaped(b, bm)
-				b.WriteString(`"/>`)
+				s.writeBookmarkStartTag(b, s.nextBookmarkID, bm)
 			}
 		}
 	}
@@ -17794,22 +17814,12 @@ func (s *docxWriterState) writeInlineSDT(b *bytes.Buffer, part string, sdt *Word
 			ri++
 			continue
 		}
-		if r.LinkURI != "" {
-			uri := r.LinkURI
+		if r.LinkURI != "" || r.LinkAnchor != "" {
 			j := ri + 1
-			for j < len(sdt.Runs) && sdt.Runs[j].LinkURI == uri && sdt.Runs[j].SDT == nil {
+			for j < len(sdt.Runs) && docxSameHyperlinkRun(r, sdt.Runs[j]) && sdt.Runs[j].SDT == nil {
 				j++
 			}
-			if strings.HasPrefix(uri, "#") {
-				b.WriteString(`<w:hyperlink w:anchor="`)
-				writeXMLEscaped(b, strings.TrimPrefix(uri, "#"))
-				b.WriteString(`">`)
-			} else {
-				rid := s.addExternalRel(part, relTypeHyperlink, uri)
-				b.WriteString(`<w:hyperlink r:id="`)
-				b.WriteString(rid)
-				b.WriteString(`">`)
-			}
+			s.writeHyperlinkOpenTag(b, part, r)
 			for k := ri; k < j; k++ {
 				openInlineRanges(k)
 				s.writeRunScopedWithBookmarks(b, part, sdt.Runs[k], secAvailW, innerCmtSet, innerBMSet)
@@ -18064,11 +18074,7 @@ func (s *docxWriterState) writeParagraphWithParaID(b *bytes.Buffer, part string,
 		if _, open := s.activeBookmarks[bm]; !open {
 			s.nextBookmarkID++
 			s.activeBookmarks[bm] = s.nextBookmarkID
-			b.WriteString(`<w:bookmarkStart w:id="`)
-			docxWriteInt(b, int64(s.nextBookmarkID))
-			b.WriteString(`" w:name="`)
-			writeXMLEscaped(b, bm)
-			b.WriteString(`"/>`)
+			s.writeBookmarkStartTag(b, s.nextBookmarkID, bm)
 		}
 	}
 	for ri, r := range p.Runs {
@@ -18151,11 +18157,7 @@ func (s *docxWriterState) writeParagraphWithParaID(b *bytes.Buffer, part string,
 				if _, ok := s.activeBookmarks[bm]; !ok {
 					s.nextBookmarkID++
 					s.activeBookmarks[bm] = s.nextBookmarkID
-					b.WriteString(`<w:bookmarkStart w:id="`)
-					docxWriteInt(b, int64(s.nextBookmarkID))
-					b.WriteString(`" w:name="`)
-					writeXMLEscaped(b, bm)
-					b.WriteString(`"/>`)
+					s.writeBookmarkStartTag(b, s.nextBookmarkID, bm)
 				}
 			}
 		}
@@ -18236,13 +18238,12 @@ func (s *docxWriterState) writeParagraphWithParaID(b *bytes.Buffer, part string,
 			i++
 			continue
 		}
-		if r.LinkURI != "" {
-			uri := r.LinkURI
+		if r.LinkURI != "" || r.LinkAnchor != "" {
 			startTOC := r.tocFieldRole == "begin" || r.tocFieldRole == "single"
 			endTOC := r.tocFieldRole == "end" || r.tocFieldRole == "single"
 			j := i + 1
 			if !endTOC {
-				for j < len(p.Runs) && p.Runs[j].LinkURI == uri && p.Runs[j].SDT == nil && len(p.Runs[j].IfTrueRuns) == 0 && len(p.Runs[j].IfFalseRuns) == 0 {
+				for j < len(p.Runs) && docxSameHyperlinkRun(r, p.Runs[j]) && p.Runs[j].SDT == nil && len(p.Runs[j].IfTrueRuns) == 0 && len(p.Runs[j].IfFalseRuns) == 0 {
 					role := p.Runs[j].tocFieldRole
 					if role == "" {
 						j++
@@ -18256,20 +18257,11 @@ func (s *docxWriterState) writeParagraphWithParaID(b *bytes.Buffer, part string,
 				}
 			}
 			if startTOC && strings.TrimSpace(r.FieldInstr) != "" {
-				b.WriteString(`<w:r><w:fldChar w:fldCharType="begin"/></w:r>`)
+				docxWriteFieldBeginTag(b, r, true)
 				s.writeFieldInstrWithNested(b, "w:instrText", strings.TrimSpace(r.FieldInstr), 0)
 				b.WriteString(`<w:r><w:fldChar w:fldCharType="separate"/></w:r>`)
 			}
-			if strings.HasPrefix(uri, "#") {
-				b.WriteString(`<w:hyperlink w:anchor="`)
-				writeXMLEscaped(b, strings.TrimPrefix(uri, "#"))
-				b.WriteString(`">`)
-			} else {
-				rid := s.addExternalRel(part, relTypeHyperlink, uri)
-				b.WriteString(`<w:hyperlink r:id="`)
-				b.WriteString(rid)
-				b.WriteString(`">`)
-			}
+			s.writeHyperlinkOpenTag(b, part, r)
 			for k := i; k < j; k++ {
 				openRunRanges(k)
 				rk := p.Runs[k]
@@ -18379,50 +18371,51 @@ func (s *docxWriterState) writeRunScopedWithBookmarks(b *bytes.Buffer, part stri
 		}
 		s.nextBookmarkID++
 		localBmIDs = append(localBmIDs, s.nextBookmarkID)
-		b.WriteString(`<w:bookmarkStart w:id="`)
-		docxWriteInt(b, int64(s.nextBookmarkID))
-		b.WriteString(`" w:name="`)
-		writeXMLEscaped(b, bm)
-		b.WriteString(`"/>`)
+		s.writeBookmarkStartTag(b, s.nextBookmarkID, bm)
 	}
 	if len(r.PermRanges) > 0 {
 		docxWritePermRanges(b, r.PermRanges)
 	}
+	writeMoveRangeTag := func(mr WordMoveRange) {
+		tag := "moveFromRangeStart"
+		if strings.EqualFold(mr.Type, "moveTo") {
+			if mr.End {
+				tag = "moveToRangeEnd"
+			} else {
+				tag = "moveToRangeStart"
+			}
+		} else if mr.End {
+			tag = "moveFromRangeEnd"
+		}
+		b.WriteString(`<w:`)
+		b.WriteString(tag)
+		b.WriteString(` w:id="`)
+		docxWriteInt(b, int64(mr.ID))
+		b.WriteByte('"')
+		if !mr.End {
+			if mr.Name != "" {
+				b.WriteString(` w:name="`)
+				writeXMLEscaped(b, mr.Name)
+				b.WriteByte('"')
+			}
+			if mr.Author != "" {
+				b.WriteString(` w:author="`)
+				writeXMLEscaped(b, mr.Author)
+				b.WriteByte('"')
+			}
+			if mr.Date != "" {
+				b.WriteString(` w:date="`)
+				writeXMLEscaped(b, mr.Date)
+				b.WriteByte('"')
+			}
+		}
+		b.WriteString(`/>`)
+	}
 	if len(r.MoveRanges) > 0 {
 		for _, mr := range r.MoveRanges {
-			tag := "moveFromRangeStart"
-			if strings.EqualFold(mr.Type, "moveTo") {
-				if mr.End {
-					tag = "moveToRangeEnd"
-				} else {
-					tag = "moveToRangeStart"
-				}
-			} else if mr.End {
-				tag = "moveFromRangeEnd"
-			}
-			b.WriteString(`<w:`)
-			b.WriteString(tag)
-			b.WriteString(` w:id="`)
-			docxWriteInt(b, int64(mr.ID))
-			b.WriteByte('"')
 			if !mr.End {
-				if mr.Name != "" {
-					b.WriteString(` w:name="`)
-					writeXMLEscaped(b, mr.Name)
-					b.WriteByte('"')
-				}
-				if mr.Author != "" {
-					b.WriteString(` w:author="`)
-					writeXMLEscaped(b, mr.Author)
-					b.WriteByte('"')
-				}
-				if mr.Date != "" {
-					b.WriteString(` w:date="`)
-					writeXMLEscaped(b, mr.Date)
-					b.WriteByte('"')
-				}
+				writeMoveRangeTag(mr)
 			}
-			b.WriteString(`/>`)
 		}
 	}
 	var revChain []*WordRevision
@@ -18482,6 +18475,13 @@ func (s *docxWriterState) writeRunScopedWithBookmarks(b *bytes.Buffer, part stri
 		b.WriteString(`</w:`)
 		b.WriteString(openedTags[ti])
 		b.WriteByte('>')
+	}
+	if len(r.MoveRanges) > 0 {
+		for _, mr := range r.MoveRanges {
+			if mr.End {
+				writeMoveRangeTag(mr)
+			}
+		}
 	}
 	for _, bid := range localBmIDs {
 		b.WriteString(`<w:bookmarkEnd w:id="`)
@@ -18731,7 +18731,8 @@ func (s *docxWriterState) writeRunCore(b *bytes.Buffer, part string, r WordRun, 
 		default:
 			ffType = "FORMTEXT"
 		}
-		b.WriteString(`<w:r><w:fldChar w:fldCharType="begin"><w:ffData>`)
+		docxWriteFieldBeginTag(b, r, false)
+		b.WriteString(`<w:ffData>`)
 		if ff.Name != "" {
 			b.WriteString(`<w:name w:val="`)
 			writeXMLEscaped(b, ff.Name)
@@ -18833,7 +18834,7 @@ func (s *docxWriterState) writeRunCore(b *bytes.Buffer, part string, r WordRun, 
 		if fmtSw := strings.TrimSpace(r.FieldFormat); fmtSw != "" && !strings.Contains(instr, `\*`) && !strings.Contains(instr, `\#`) && !strings.Contains(instr, `\@`) {
 			instr += ` \* ` + fmtSw
 		}
-		b.WriteString(`<w:r><w:fldChar w:fldCharType="begin"/></w:r>`)
+		docxWriteFieldBeginTag(b, r, true)
 		s.writeFieldInstrWithNested(b, instrTag, instr, 0)
 		b.WriteString(`<w:r><w:fldChar w:fldCharType="separate"/></w:r>`)
 		if r.Text != "" {
@@ -18857,7 +18858,7 @@ func (s *docxWriterState) writeRunCore(b *bytes.Buffer, part string, r WordRun, 
 			if docxIsDynamicFieldToken(disp) {
 				disp = ""
 			}
-			b.WriteString(`<w:r><w:fldChar w:fldCharType="begin"/></w:r>`)
+			docxWriteFieldBeginTag(b, r, true)
 			s.writeFieldInstrWithNested(b, instrTag, instr, 0)
 			b.WriteString(`<w:r><w:fldChar w:fldCharType="separate"/></w:r>`)
 			b.WriteString(`<w:r>`)
@@ -18900,7 +18901,7 @@ func (s *docxWriterState) writeRunCore(b *bytes.Buffer, part string, r WordRun, 
 			if docxIsDynamicFieldToken(disp) {
 				disp = ""
 			}
-			b.WriteString(`<w:r><w:fldChar w:fldCharType="begin"/></w:r>`)
+			docxWriteFieldBeginTag(b, r, true)
 			s.writeFieldInstrWithNested(b, instrTag, instr, 0)
 			b.WriteString(`<w:r><w:fldChar w:fldCharType="separate"/></w:r>`)
 			b.WriteString(`<w:r>`)
@@ -18948,7 +18949,7 @@ func (s *docxWriterState) writeRunCore(b *bytes.Buffer, part string, r WordRun, 
 		if fmtSw := strings.TrimSpace(r.FieldFormat); fmtSw != "" && !strings.Contains(instr, `\*`) && !strings.Contains(instr, `\#`) && !strings.Contains(instr, `\@`) {
 			instr += ` \* ` + fmtSw
 		}
-		b.WriteString(`<w:r><w:fldChar w:fldCharType="begin"/></w:r>`)
+		docxWriteFieldBeginTag(b, r, true)
 		s.writeFieldInstrWithNested(b, instrTag, instr, 0)
 		b.WriteString(`<w:r><w:fldChar w:fldCharType="separate"/></w:r>`)
 	}
@@ -19388,7 +19389,14 @@ func (s *docxWriterState) writeDrawingSmartArt(b *bytes.Buffer, part string, sa 
 // writeVMLRun 写出<w:pict>或<w:object>原始VML，自动回写已编辑的文本框内容并单遍无碰撞重映射关系ID
 // 入参: b 目标字节缓冲区, part 当前所属OPC部件路径, v VML或OLE对象指针
 func (s *docxWriterState) writeVMLRun(b *bytes.Buffer, part string, v *WordVML) {
-	if v == nil || len(v.RawXML) == 0 {
+	if v == nil {
+		return
+	}
+	if len(v.RawXML) == 0 && v.IsOLE && len(v.OLEData) > 0 {
+		s.writeSyntheticOLEObjectRun(b, part, v)
+		return
+	}
+	if len(v.RawXML) == 0 {
 		return
 	}
 	rawBytes := v.RawXML
@@ -19887,7 +19895,7 @@ func (s *docxWriterState) writeRichIfFieldRuns(b *bytes.Buffer, part string, res
 	}
 	head := resultRuns[0]
 	toks := docxTokenizeFieldInstr(strings.TrimSpace(head.FieldInstr))
-	b.WriteString(`<w:r><w:fldChar w:fldCharType="begin"/></w:r>`)
+	docxWriteFieldBeginTag(b, head, true)
 	findNestedToken := func(s string) (start, end int, instr string, found bool) {
 		fixed := [6][2]string{
 			{docxFieldPageToken, " PAGE "},
@@ -20179,7 +20187,10 @@ func (s *docxWriterState) writeDrawingImage(b *bytes.Buffer, part string, img *W
 	s.nextDocPrID++
 	picID := strconv.Itoa(s.nextDocPrID)
 	s.nextDocPrID++
-	name := "Picture " + docPrID
+	name := strings.TrimSpace(img.Name)
+	if name == "" {
+		name = "Picture " + docPrID
+	}
 	descr := img.Alt
 	if descr == "" {
 		descr = name
@@ -20776,12 +20787,16 @@ func (s *docxWriterState) writeDrawingShape(b *bytes.Buffer, part string, sh *Wo
 	cy := strconv.FormatInt(ptToEMU(math.Max(h, 1)), 10)
 	docPrID := strconv.Itoa(s.nextDocPrID)
 	s.nextDocPrID++
-	name := "Shape " + docPrID
-	if isCanvas {
-		name = "Canvas " + docPrID
-	} else if isGroup {
-		name = "Group " + docPrID
+	name := strings.TrimSpace(sh.Name)
+	if name == "" {
+		name = "Shape " + docPrID
+		if isCanvas {
+			name = "Canvas " + docPrID
+		} else if isGroup {
+			name = "Group " + docPrID
+		}
 	}
+	descr := sh.Alt
 	b.WriteString(`<w:drawing>`)
 	if sh.Inline {
 		b.WriteString(`<wp:inline distT="0" distB="0" distL="0" distR="0">`)
@@ -20790,10 +20805,13 @@ func (s *docxWriterState) writeDrawingShape(b *bytes.Buffer, part string, sh *Wo
 		b.WriteString(`" cy="`)
 		b.WriteString(cy)
 		b.WriteString(`"/><wp:effectExtent l="0" t="0" r="0" b="0"/>`)
-		s.writeDocPr(b, part, docPrID, name, "", sh.Anchor)
+		s.writeDocPr(b, part, docPrID, name, descr, sh.Anchor)
 		b.WriteString(`<wp:cNvGraphicFramePr/>`)
 	} else {
-		s.writeAnchorPrefix(b, part, cx, cy, docPrID, name, name, sh.X, sh.Y, sh.Wrap, sh.BehindDoc, sh.Anchor, false)
+		if descr == "" {
+			descr = name
+		}
+		s.writeAnchorPrefix(b, part, cx, cy, docPrID, name, descr, sh.X, sh.Y, sh.Wrap, sh.BehindDoc, sh.Anchor, false)
 	}
 	if isCanvas {
 		b.WriteString(`<a:graphic><a:graphicData uri="`)

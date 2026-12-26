@@ -233,6 +233,10 @@ const (
 	metafileMaxSurfacePixels               = uint64(1) << (25 + (^uint(0)>>63)*3)
 	metafileMaxSurfaceAllocBytes           = uint64(1) << (27 + (^uint(0)>>63)*3)
 	metafileMaxTotalSurfaceBytes           = uint64(96<<20) + uint64(^uint(0)>>63)*uint64(416<<20)
+	metafileMaxOffscreenOps                = 64
+	metafileMaxOffscreenElemSteps          = 4096
+	metafileMinFontSizePt                  = 0.5
+	metafileMaxFontSizePt                  = 4096.0
 	metafileMaxGzipBytes                   = 64 << 20
 	dibCompJPEG                     uint32 = 4
 	dibCompPNG                      uint32 = 5
@@ -513,9 +517,11 @@ type emfpContinueBuf struct {
 	data    []byte
 }
 
-// mfSurfaceBudget 维护单元文件及其嵌套子图元共享的累计像素表面字节预算
+// mfSurfaceBudget 维护单元文件及其嵌套子图元共享的累计像素表面字节与离屏重绘预算
 type mfSurfaceBudget struct {
-	usedBytes uint64
+	usedBytes         uint64
+	offscreenOps      int
+	offscreenElemStep int
 }
 
 // emfpParser 保存EMF+流式解码器的完整运行时状态
@@ -650,6 +656,91 @@ func mfCanReserveSurface(w, h int, budget *mfSurfaceBudget) (uint64, bool) {
 		return 0, false
 	}
 	return need, true
+}
+
+// mfMatrixFinite 校验变换矩阵全部分量均为有限实数
+// 入参: m 待检变换矩阵
+// 返回: bool 是否全部分量有限
+func mfMatrixFinite(m gfxgo.Matrix) bool {
+	for _, v := range m {
+		if !isFiniteFloat(v) {
+			return false
+		}
+	}
+	return true
+}
+
+// mfPointFinite 校验二维坐标点分量均为有限实数
+// 入参: pt 待检坐标点
+// 返回: bool 是否全部分量有限
+func mfPointFinite(pt gfxgo.Point) bool {
+	return isFiniteFloat(pt.X) && isFiniteFloat(pt.Y)
+}
+
+// mfRectFinite 校验矩形四边界坐标均为有限实数
+// 入参: r 待检矩形
+// 返回: bool 是否四边界有限
+func mfRectFinite(r gfxgo.Rect) bool {
+	return isFiniteFloat(r.Min.X) && isFiniteFloat(r.Min.Y) && isFiniteFloat(r.Max.X) && isFiniteFloat(r.Max.Y)
+}
+
+// mfScaleOffscreenDims 在float64空间校验有限性与正数并等比缩容至maxDim以内后再安全转为整数像素尺寸
+// 入参: w 原始宽度, h 原始高度, minDim 允许最小像素边长, maxDim 允许最大像素边长
+// 返回: int 缩容后宽度, int 缩容后高度, bool 是否为有效正有限尺寸
+func mfScaleOffscreenDims(w, h float64, minDim, maxDim int) (int, int, bool) {
+	if !isFiniteFloat(w) || !isFiniteFloat(h) || w <= 0 || h <= 0 || minDim < 1 || maxDim < minDim {
+		return 0, 0, false
+	}
+	fw := math.Ceil(w)
+	fh := math.Ceil(h)
+	if !isFiniteFloat(fw) || !isFiniteFloat(fh) {
+		return 0, 0, false
+	}
+	fMin := float64(minDim)
+	fMax := float64(maxDim)
+	if fw < fMin {
+		fw = fMin
+	}
+	if fh < fMin {
+		fh = fMin
+	}
+	if fw > fMax || fh > fMax {
+		maxSide := math.Max(fw, fh)
+		fw = math.Round((fw / maxSide) * fMax)
+		fh = math.Round((fh / maxSide) * fMax)
+		if fw < fMin {
+			fw = fMin
+		}
+		if fh < fMin {
+			fh = fMin
+		}
+		if fw > fMax {
+			fw = fMax
+		}
+		if fh > fMax {
+			fh = fMax
+		}
+	}
+	return int(fw), int(fh), true
+}
+
+// mfReserveOffscreenOp 按共享预算校验并扣减一次离屏光栅化操作与元素重绘步数预算
+// 入参: budget 共享表面预算指针, elemCount 本次拟重绘的历史场景元素数
+// 返回: bool 是否在离屏重绘预算内并已完成扣减
+func mfReserveOffscreenOp(budget *mfSurfaceBudget, elemCount int) bool {
+	if budget == nil {
+		return true
+	}
+	steps := elemCount
+	if steps < 1 {
+		steps = 1
+	}
+	if budget.offscreenOps >= metafileMaxOffscreenOps || steps > metafileMaxOffscreenElemSteps || budget.offscreenElemStep > metafileMaxOffscreenElemSteps-steps {
+		return false
+	}
+	budget.offscreenOps++
+	budget.offscreenElemStep += steps
+	return true
 }
 
 // mfNewSurface 按统一单表面限额与元文件总预算分配预乘RGBA8像素表面
@@ -837,11 +928,29 @@ func emfpARGBToColor(v uint32) gfxgo.Color {
 	return gfxgo.Color{R: r, G: g, B: b, A: a}
 }
 
-// readF32LE 从字节切片读取小端IEEE-754单精度浮点数
+// readF32LEChecked 从字节切片读取小端IEEE-754单精度浮点数并校验其为有限实数
 // 入参: b 至少4字节的小端数据切片
-// 返回: float64 解码后的浮点数值
+// 返回: float64 解码后的有限浮点数值, bool 是否长度充足且为有限实数
+func readF32LEChecked(b []byte) (float64, bool) {
+	if len(b) < 4 {
+		return 0, false
+	}
+	v := float64(math.Float32frombits(binary.LittleEndian.Uint32(b[0:4])))
+	if !isFiniteFloat(v) {
+		return 0, false
+	}
+	return v, true
+}
+
+// readF32LE 从字节切片读取小端IEEE-754单精度浮点数（非有限值归零）
+// 入参: b 至少4字节的小端数据切片
+// 返回: float64 解码后的有限浮点数值
 func readF32LE(b []byte) float64 {
-	return float64(math.Float32frombits(binary.LittleEndian.Uint32(b[0:4])))
+	v, ok := readF32LEChecked(b)
+	if !ok {
+		return 0
+	}
+	return v
 }
 
 // decodeUTF16LE 将小端UTF-16字节序列解码为UTF-8字符串并去除尾随空字符
@@ -1058,10 +1167,13 @@ func emfpReadRects(b []byte, count int, is16 bool) []gfxgo.Rect {
 	}
 	for i := 0; i < count; i++ {
 		off := i * 16
-		x := readF32LE(b[off : off+4])
-		y := readF32LE(b[off+4 : off+8])
-		w := readF32LE(b[off+8 : off+12])
-		h := readF32LE(b[off+12 : off+16])
+		x, okX := readF32LEChecked(b[off : off+4])
+		y, okY := readF32LEChecked(b[off+4 : off+8])
+		w, okW := readF32LEChecked(b[off+8 : off+12])
+		h, okH := readF32LEChecked(b[off+12 : off+16])
+		if !okX || !okY || !okW || !okH || !isFiniteFloat(x+w) || !isFiniteFloat(y+h) {
+			continue
+		}
 		out = append(out, normalizeRectBounds(x, y, x+w, y+h))
 	}
 	return out
@@ -1152,8 +1264,11 @@ func emfpReadPoints(b []byte, count int, is16, isRel bool) ([]gfxgo.Point, int) 
 	}
 	off := 0
 	for i := 0; i < count && off+8 <= len(b); i++ {
-		x := readF32LE(b[off : off+4])
-		y := readF32LE(b[off+4 : off+8])
+		x, okX := readF32LEChecked(b[off : off+4])
+		y, okY := readF32LEChecked(b[off+4 : off+8])
+		if !okX || !okY {
+			return nil, off
+		}
 		pts = append(pts, gfxgo.Pt(x, y))
 		off += 8
 	}
@@ -1284,8 +1399,10 @@ func emfpParseBrushObjectBudget(b []byte, budget *mfSurfaceBudget) (emfpBrush, i
 		br.WrapMode = binary.LittleEndian.Uint32(b[12:16])
 		off := 16
 		if bFlags&0x02 != 0 && off+24 <= len(b) {
-			br.Matrix = readEMFXForm(b[off : off+24])
-			br.HasMatrix = true
+			if m, ok := readEMFXFormChecked(b[off : off+24]); ok {
+				br.Matrix = m
+				br.HasMatrix = true
+			}
 			off += 24
 		}
 		if off < len(b) {
@@ -1300,17 +1417,22 @@ func emfpParseBrushObjectBudget(b []byte, budget *mfSurfaceBudget) (emfpBrush, i
 		}
 		bFlags := binary.LittleEndian.Uint32(b[8:12])
 		br.WrapMode = binary.LittleEndian.Uint32(b[12:16])
-		x := readF32LE(b[16:20])
-		y := readF32LE(b[20:24])
-		w := readF32LE(b[24:28])
-		h := readF32LE(b[28:32])
+		x, okX := readF32LEChecked(b[16:20])
+		y, okY := readF32LEChecked(b[20:24])
+		w, okW := readF32LEChecked(b[24:28])
+		h, okH := readF32LEChecked(b[28:32])
+		if !okX || !okY || !okW || !okH || !isFiniteFloat(x+w) || !isFiniteFloat(y+h) {
+			return emfpBrush{}, 0, false
+		}
 		br.Rect = normalizeRectBounds(x, y, x+w, y+h)
 		br.StartColor = emfpARGBToColor(binary.LittleEndian.Uint32(b[32:36]))
 		br.EndColor = emfpARGBToColor(binary.LittleEndian.Uint32(b[36:40]))
 		off := 48
 		if bFlags&0x02 != 0 && off+24 <= len(b) {
-			br.Matrix = readEMFXForm(b[off : off+24])
-			br.HasMatrix = true
+			if m, ok := readEMFXFormChecked(b[off : off+24]); ok {
+				br.Matrix = m
+				br.HasMatrix = true
+			}
 			off += 24
 		}
 		if bFlags&0x04 != 0 && off+4 <= len(b) {
@@ -1360,7 +1482,12 @@ func emfpParseBrushObjectBudget(b []byte, budget *mfSurfaceBudget) (emfpBrush, i
 		bFlags := binary.LittleEndian.Uint32(b[8:12])
 		br.WrapMode = binary.LittleEndian.Uint32(b[12:16])
 		br.CenterColor = emfpARGBToColor(binary.LittleEndian.Uint32(b[16:20]))
-		br.CenterPoint = gfxgo.Pt(readF32LE(b[20:24]), readF32LE(b[24:28]))
+		cx, okCX := readF32LEChecked(b[20:24])
+		cy, okCY := readF32LEChecked(b[24:28])
+		if !okCX || !okCY {
+			return emfpBrush{}, 0, false
+		}
+		br.CenterPoint = gfxgo.Pt(cx, cy)
 		surCountU := uint64(binary.LittleEndian.Uint32(b[28:32]))
 		off := 32
 		if surCountU > 0 && mfArrayRangeInBounds(len(b), uint64(off), surCountU, 4) {
@@ -1398,8 +1525,10 @@ func emfpParseBrushObjectBudget(b []byte, budget *mfSurfaceBudget) (emfpBrush, i
 			}
 		}
 		if bFlags&0x02 != 0 && off+24 <= len(b) {
-			br.Matrix = readEMFXForm(b[off : off+24])
-			br.HasMatrix = true
+			if m, ok := readEMFXFormChecked(b[off : off+24]); ok {
+				br.Matrix = m
+				br.HasMatrix = true
+			}
 			off += 24
 		}
 		if bFlags&0x04 != 0 && off+4 <= len(b) {
@@ -1478,7 +1607,10 @@ func emfpParsePenObjectBudget(b []byte, budget *mfSurfaceBudget) (emfpPen, bool)
 		return emfpPen{}, false
 	}
 	pFlags := binary.LittleEndian.Uint32(b[8:12])
-	rawW := readF32LE(b[16:20])
+	rawW, okW := readF32LEChecked(b[16:20])
+	if !okW {
+		return emfpPen{}, false
+	}
 	pen := emfpPen{
 		Unit:       binary.LittleEndian.Uint32(b[12:16]),
 		Width:      rawW,
@@ -1492,8 +1624,10 @@ func emfpParsePenObjectBudget(b []byte, budget *mfSurfaceBudget) (emfpPen, bool)
 	}
 	off := 20
 	if pFlags&0x0001 != 0 && off+24 <= len(b) {
-		pen.Transform = readEMFXForm(b[off : off+24])
-		pen.HasMat = true
+		if m, ok := readEMFXFormChecked(b[off : off+24]); ok {
+			pen.Transform = m
+			pen.HasMat = true
+		}
 		off += 24
 	}
 	if pFlags&0x0002 != 0 && off+4 <= len(b) {
@@ -1520,8 +1654,7 @@ func emfpParsePenObjectBudget(b []byte, budget *mfSurfaceBudget) (emfpPen, bool)
 		off += 4
 	}
 	if pFlags&0x0010 != 0 && off+4 <= len(b) {
-		ml := readF32LE(b[off : off+4])
-		if ml > 0 {
+		if ml, ok := readF32LEChecked(b[off : off+4]); ok && ml > 0 {
 			pen.MiterLimit = ml
 		}
 		off += 4
@@ -1535,7 +1668,11 @@ func emfpParsePenObjectBudget(b []byte, budget *mfSurfaceBudget) (emfpPen, bool)
 		off += 4
 	}
 	if pFlags&0x0080 != 0 && off+4 <= len(b) {
-		pen.DashOffset = readF32LE(b[off:off+4]) * pen.Width
+		if dOff, ok := readF32LEChecked(b[off : off+4]); ok {
+			if scaled := dOff * pen.Width; isFiniteFloat(scaled) {
+				pen.DashOffset = scaled
+			}
+		}
 		off += 4
 	}
 	if pFlags&0x0100 != 0 && off+4 <= len(b) {
@@ -1545,7 +1682,13 @@ func emfpParsePenObjectBudget(b []byte, budget *mfSurfaceBudget) (emfpPen, bool)
 			cnt := int(cntU)
 			pen.Dashes = make([]float64, cnt)
 			for i := 0; i < cnt; i++ {
-				pen.Dashes[i] = math.Max(readF32LE(b[off+i*4:off+i*4+4])*pen.Width, 0.25)
+				if d, ok := readF32LEChecked(b[off+i*4 : off+i*4+4]); ok {
+					if scaled := d * pen.Width; isFiniteFloat(scaled) && scaled > 0.25 {
+						pen.Dashes[i] = scaled
+						continue
+					}
+				}
+				pen.Dashes[i] = 0.25
 			}
 			off += cnt * 4
 		}
@@ -1623,13 +1766,16 @@ func emfpParseCustomLineCap(b []byte) (*emfpCustomCap, bool) {
 		if len(b) < 24 {
 			return nil, false
 		}
-		w := readF32LE(b[8:12])
-		h := readF32LE(b[12:16])
-		midInset := readF32LE(b[16:20])
+		w, okW := readF32LEChecked(b[8:12])
+		h, okH := readF32LEChecked(b[12:16])
+		midInset, okM := readF32LEChecked(b[16:20])
+		if !okW || !okH || !okM {
+			return nil, false
+		}
 		filled := binary.LittleEndian.Uint32(b[20:24]) != 0
 		wScale := 1.0
 		if len(b) >= 44 {
-			if ws := readF32LE(b[40:44]); ws > 0 {
+			if ws, okWS := readF32LEChecked(b[40:44]); okWS && ws > 0 {
 				wScale = ws
 			}
 		}
@@ -1652,8 +1798,11 @@ func emfpParseCustomLineCap(b []byte) (*emfpCustomCap, bool) {
 		return nil, false
 	}
 	cFlags := binary.LittleEndian.Uint32(b[8:12])
-	baseInset := readF32LE(b[16:20])
-	wScale := readF32LE(b[36:40])
+	baseInset, okB := readF32LEChecked(b[16:20])
+	wScale, okWS := readF32LEChecked(b[36:40])
+	if !okB || !okWS {
+		return nil, false
+	}
 	if wScale <= 0 {
 		wScale = 1.0
 	}
@@ -1868,10 +2017,13 @@ func emfpParseRegionNodeDepth(b []byte, off, depth int) (emfpRegion, int, bool) 
 		if !mfRangeInBounds(len(b), uint64(off), 16) {
 			return emfpRegion{}, off, false
 		}
-		x := readF32LE(b[off : off+4])
-		y := readF32LE(b[off+4 : off+8])
-		w := readF32LE(b[off+8 : off+12])
-		h := readF32LE(b[off+12 : off+16])
+		x, okX := readF32LEChecked(b[off : off+4])
+		y, okY := readF32LEChecked(b[off+4 : off+8])
+		w, okW := readF32LEChecked(b[off+8 : off+12])
+		h, okH := readF32LEChecked(b[off+12 : off+16])
+		if !okX || !okY || !okW || !okH || !isFiniteFloat(x+w) || !isFiniteFloat(y+h) {
+			return emfpRegion{IsEmpty: true}, off + 16, true
+		}
 		var pb gfxgo.PathBuilder
 		pb.AddRect(normalizeRectBounds(x, y, x+w, y+h))
 		return emfpNormalizeRegion(emfpRegion{Path: pb.Build()}), off + 16, true
@@ -2165,7 +2317,10 @@ func emfpParseFontObject(b []byte) (emfpFont, bool) {
 	if len(b) < 24 {
 		return emfpFont{}, false
 	}
-	emSize := readF32LE(b[4:8])
+	emSize, ok := readF32LEChecked(b[4:8])
+	if !ok {
+		return emfpFont{}, false
+	}
 	unit := binary.LittleEndian.Uint32(b[8:12])
 	styleFlags := binary.LittleEndian.Uint32(b[12:16])
 	nameLenU := uint64(binary.LittleEndian.Uint32(b[20:24]))
@@ -2223,19 +2378,26 @@ func emfpParseImageAttributesObject(b []byte) (emfpImageAttributes, bool) {
 		off := 28
 		if extFlags&0x01 != 0 && off+100 <= len(b) {
 			var gdiMat [5][5]float64
+			matOK := true
 			for r := 0; r < 5; r++ {
 				for c := 0; c < 5; c++ {
-					gdiMat[r][c] = readF32LE(b[off : off+4])
+					v, ok := readF32LEChecked(b[off : off+4])
+					if !ok {
+						matOK = false
+					}
+					gdiMat[r][c] = v
 					off += 4
 				}
 			}
-			for r := 0; r < 4; r++ {
-				for c := 0; c < 4; c++ {
-					ia.ColorMatrix[r*5+c] = gdiMat[c][r]
+			if matOK {
+				for r := 0; r < 4; r++ {
+					for c := 0; c < 4; c++ {
+						ia.ColorMatrix[r*5+c] = gdiMat[c][r]
+					}
+					ia.ColorMatrix[r*5+4] = gdiMat[4][r]
 				}
-				ia.ColorMatrix[r*5+4] = gdiMat[4][r]
+				ia.HasColorMatrix = true
 			}
-			ia.HasColorMatrix = true
 		}
 		if extFlags&0x02 != 0 && off+8 <= len(b) {
 			ia.ColorKeyLow = emfpARGBToColor(binary.LittleEndian.Uint32(b[off : off+4]))
@@ -3421,8 +3583,7 @@ func parseClassicEMFToSceneBudget(data []byte, headerBounds gfxgo.Rect, targetW,
 			}
 		case emrSetMiterLimit:
 			if len(rec) >= 12 {
-				ml := readF32LE(rec[8:12])
-				if ml > 0 {
+				if ml, ok := readF32LEChecked(rec[8:12]); ok && ml > 0 {
 					dc.miterLimit = ml
 				}
 			}
@@ -3490,18 +3651,29 @@ func parseClassicEMFToSceneBudget(data []byte, headerBounds gfxgo.Rect, targetW,
 			}
 		case emrSetWorldTransform:
 			if len(rec) >= 32 {
-				dc.world = readEMFXForm(rec[8:32])
+				if m, ok := readEMFXFormChecked(rec[8:32]); ok {
+					dc.world = m
+				}
 			}
 		case emrModifyWorldTransform:
 			if len(rec) >= 36 {
-				m := readEMFXForm(rec[8:32])
-				switch binary.LittleEndian.Uint32(rec[32:36]) {
-				case emfMwtIdentity:
+				mode := binary.LittleEndian.Uint32(rec[32:36])
+				if mode == emfMwtIdentity {
 					dc.world = gfxgo.Identity()
-				case emfMwtLeftMultiply:
-					dc.world = dc.world.Mul(m)
-				case emfMwtRightMultiply:
-					dc.world = m.Mul(dc.world)
+				} else if m, ok := readEMFXFormChecked(rec[8:32]); ok {
+					var next gfxgo.Matrix
+					switch mode {
+					case emfMwtLeftMultiply:
+						next = dc.world.Mul(m)
+						if mfMatrixFinite(next) {
+							dc.world = next
+						}
+					case emfMwtRightMultiply:
+						next = m.Mul(dc.world)
+						if mfMatrixFinite(next) {
+							dc.world = next
+						}
+					}
 				}
 			}
 		case emrSetPolyFillMode:
@@ -4004,8 +4176,11 @@ func parseClassicEMFToSceneBudget(data []byte, headerBounds gfxgo.Rect, targetW,
 				cx := float64(int32(binary.LittleEndian.Uint32(rec[8:12])))
 				cy := float64(int32(binary.LittleEndian.Uint32(rec[12:16])))
 				rad := float64(binary.LittleEndian.Uint32(rec[16:20]))
-				startDeg := readF32LE(rec[20:24])
-				sweepDeg := readF32LE(rec[24:28])
+				startDeg, okStart := readF32LEChecked(rec[20:24])
+				sweepDeg, okSweep := readF32LEChecked(rec[24:28])
+				if !okStart || !okSweep || !isFiniteFloat(startDeg+sweepDeg) {
+					continue
+				}
 				p0 := dc.mapPoint(cx-rad, cy-rad)
 				p1 := dc.mapPoint(cx+rad, cy+rad)
 				rect := normalizeRectBounds(p0.X, p0.Y, p1.X, p1.Y)
@@ -4022,8 +4197,12 @@ func parseClassicEMFToSceneBudget(data []byte, headerBounds gfxgo.Rect, targetW,
 					appendGDIPlusArcToBuilderEx(&pb, rect, -startDeg, -sweepDeg, false, false)
 					emitShape(pb.Build(), false, true)
 				}
-				dc.curX = cx + rad*math.Cos(-endRad)
-				dc.curY = cy - rad*math.Sin(-endRad)
+				nx := cx + rad*math.Cos(-endRad)
+				ny := cy - rad*math.Sin(-endRad)
+				if isFiniteFloat(nx) && isFiniteFloat(ny) {
+					dc.curX = nx
+					dc.curY = ny
+				}
 			}
 		case emrPolygon, emrPolygon16:
 			if len(rec) >= 28 {
@@ -6550,19 +6729,22 @@ func rop3UsesPat(ropIdx uint8) bool {
 	return (ropIdx >> 4) != (ropIdx & 0x0F)
 }
 
-// renderSceneElemsToRegionSurface 将已有场景元素序列局部光栅化至指定设备矩形对应的离屏像素表面
-// 入参: elems 已累积的场景元素列表, region 目标采样设备坐标矩形, w 离屏表面宽度, h 离屏表面高度, bg 默认背景色, fonts 字体目录
+// renderSceneElemsToRegionSurface 按共享像素与离屏重绘预算将已有场景元素局部光栅化至指定设备矩形表面
+// 入参: elems 已累积的场景元素列表, region 目标采样设备坐标矩形, w 离屏表面宽度, h 离屏表面高度, bg 默认背景色, fonts 字体目录, budget 共享表面预算指针
 // 返回: *gfxgo.Surface 离屏光栅化表面, bool 是否生成成功
-func renderSceneElemsToRegionSurface(elems []SceneElement, region gfxgo.Rect, w, h int, bg gfxgo.Color, fonts *fontCatalog) (*gfxgo.Surface, bool) {
-	if w <= 0 || h <= 0 || region.Empty() {
+func renderSceneElemsToRegionSurface(elems []SceneElement, region gfxgo.Rect, w, h int, bg gfxgo.Color, fonts *fontCatalog, budget *mfSurfaceBudget) (*gfxgo.Surface, bool) {
+	if w <= 0 || h <= 0 || region.Empty() || !mfRectFinite(region) {
 		return nil, false
 	}
-	if _, ok := mfSurfaceAllocBytes(w, h); !ok {
+	if _, ok := mfCanReserveSurface(w, h, budget); !ok {
+		return nil, false
+	}
+	if !mfReserveOffscreenOp(budget, len(elems)) {
 		return nil, false
 	}
 	if len(elems) == 0 {
-		surf, err := gfxgo.NewSurface(w, h, gfxgo.PixelRGBA8Premul, gfxgo.SRGB())
-		if err != nil || surf == nil {
+		surf, ok := mfNewSurface(w, h, budget)
+		if !ok || surf == nil {
 			return nil, false
 		}
 		surf.Clear(bg)
@@ -6578,11 +6760,7 @@ func renderSceneElemsToRegionSurface(elems []SceneElement, region gfxgo.Rect, w,
 	if err != nil || rgba == nil {
 		return nil, false
 	}
-	surf, err := gfxgo.SurfaceFromRGBA(rgba, gfxgo.SRGB())
-	if err != nil || surf == nil {
-		return nil, false
-	}
-	return surf, true
+	return mfSurfaceFromRGBA(rgba, budget)
 }
 
 // surfacePixelUnpremul8 读取像素表面指定坐标的8位非预乘RGBA通道值
@@ -6699,34 +6877,29 @@ func emitMetafileROPBitmapBudget(elems []SceneElement, rop uint32, bmi, bits []b
 			},
 		}, true
 	}
-	outW := int(math.Ceil(dstRect.Width()))
-	outH := int(math.Ceil(dstRect.Height()))
+	fw, fh := dstRect.Width(), dstRect.Height()
+	if !mfRectFinite(dstRect) || !isFiniteFloat(fw) || !isFiniteFloat(fh) || fw <= 0 || fh <= 0 {
+		return SceneElement{}, false
+	}
 	if srcSurf != nil {
-		sw := int(math.Abs(srcW))
-		sh := int(math.Abs(srcH))
-		if sw <= 0 {
-			sw = srcSurf.Width
+		sw := math.Abs(srcW)
+		sh := math.Abs(srcH)
+		if !isFiniteFloat(sw) || sw <= 0 {
+			sw = float64(srcSurf.Width)
 		}
-		if sh <= 0 {
-			sh = srcSurf.Height
+		if !isFiniteFloat(sh) || sh <= 0 {
+			sh = float64(srcSurf.Height)
 		}
-		if sw > outW {
-			outW = sw
+		if sw > fw {
+			fw = sw
 		}
-		if sh > outH {
-			outH = sh
+		if sh > fh {
+			fh = sh
 		}
 	}
-	if outW < 1 {
-		outW = 1
-	}
-	if outH < 1 {
-		outH = 1
-	}
-	if outW > 512 || outH > 512 {
-		scale := 512.0 / float64(max(outW, outH))
-		outW = max(1, int(math.Round(float64(outW)*scale)))
-		outH = max(1, int(math.Round(float64(outH)*scale)))
+	outW, outH, dimOK := mfScaleOffscreenDims(fw, fh, 1, 512)
+	if !dimOK {
+		return SceneElement{}, false
 	}
 	var dstSurf *gfxgo.Surface
 	if useDst {
@@ -6734,7 +6907,11 @@ func emitMetafileROPBitmapBudget(elems []SceneElement, rop uint32, bmi, bits []b
 		if bg.A <= 0 {
 			bg = gfxgo.White
 		}
-		dstSurf, _ = renderSceneElemsToRegionSurface(elems, dstRect, outW, outH, bg, fonts)
+		var dstOK bool
+		dstSurf, dstOK = renderSceneElemsToRegionSurface(elems, dstRect, outW, outH, bg, fonts, budget)
+		if !dstOK || dstSurf == nil {
+			return SceneElement{}, false
+		}
 	}
 	pr, pg, pb := uint8(255), uint8(255), uint8(255)
 	if usePat && !dc.brush.Null {
@@ -6746,7 +6923,19 @@ func emitMetafileROPBitmapBudget(elems []SceneElement, rop uint32, bmi, bits []b
 	if !ok {
 		return SceneElement{}, false
 	}
+	if !isFiniteFloat(srcX) {
+		srcX = 0
+	}
+	if !isFiniteFloat(srcY) {
+		srcY = 0
+	}
 	effSW, effSH := srcW, srcH
+	if !isFiniteFloat(effSW) {
+		effSW = 0
+	}
+	if !isFiniteFloat(effSH) {
+		effSH = 0
+	}
 	if srcSurf != nil {
 		if effSW <= 0 {
 			effSW = float64(srcSurf.Width)
@@ -6800,16 +6989,21 @@ func emitMetafileMaskBltBudget(elems []SceneElement, rop4 uint32, srcSurf, maskS
 	if maskSurf == nil {
 		return emitMetafileROPBitmapBudget(elems, rop4&0x00FFFFFF, nil, nil, srcSurf, srcX, srcY, srcW, srcH, dstRect, dc, fonts, budget)
 	}
-	outW := max(1, int(math.Ceil(dstRect.Width())))
-	outH := max(1, int(math.Ceil(dstRect.Height())))
-	if srcSurf != nil {
-		outW = max(outW, srcSurf.Width)
-		outH = max(outH, srcSurf.Height)
+	fw, fh := dstRect.Width(), dstRect.Height()
+	if !mfRectFinite(dstRect) || !isFiniteFloat(fw) || !isFiniteFloat(fh) || fw <= 0 || fh <= 0 {
+		return SceneElement{}, false
 	}
-	if outW > 512 || outH > 512 {
-		scale := 512.0 / float64(max(outW, outH))
-		outW = max(1, int(math.Round(float64(outW)*scale)))
-		outH = max(1, int(math.Round(float64(outH)*scale)))
+	if srcSurf != nil {
+		if float64(srcSurf.Width) > fw {
+			fw = float64(srcSurf.Width)
+		}
+		if float64(srcSurf.Height) > fh {
+			fh = float64(srcSurf.Height)
+		}
+	}
+	outW, outH, dimOK := mfScaleOffscreenDims(fw, fh, 1, 512)
+	if !dimOK {
+		return SceneElement{}, false
 	}
 	needDst := (fgIdx != 0xAA && rop3UsesDest(fgIdx)) || (bgIdx != 0xAA && rop3UsesDest(bgIdx))
 	var dstSurf *gfxgo.Surface
@@ -6818,7 +7012,11 @@ func emitMetafileMaskBltBudget(elems []SceneElement, rop4 uint32, srcSurf, maskS
 		if bg.A <= 0 {
 			bg = gfxgo.White
 		}
-		dstSurf, _ = renderSceneElemsToRegionSurface(elems, dstRect, outW, outH, bg, fonts)
+		var dstOK bool
+		dstSurf, dstOK = renderSceneElemsToRegionSurface(elems, dstRect, outW, outH, bg, fonts, budget)
+		if !dstOK || dstSurf == nil {
+			return SceneElement{}, false
+		}
 	}
 	pr := uint8(clamp01(float64(dc.brush.Color.R))*255 + 0.5)
 	pg := uint8(clamp01(float64(dc.brush.Color.G))*255 + 0.5)
@@ -6827,7 +7025,25 @@ func emitMetafileMaskBltBudget(elems []SceneElement, rop4 uint32, srcSurf, maskS
 	if !ok {
 		return SceneElement{}, false
 	}
+	if !isFiniteFloat(srcX) {
+		srcX = 0
+	}
+	if !isFiniteFloat(srcY) {
+		srcY = 0
+	}
+	if !isFiniteFloat(xMask) {
+		xMask = 0
+	}
+	if !isFiniteFloat(yMask) {
+		yMask = 0
+	}
 	effSW, effSH := srcW, srcH
+	if !isFiniteFloat(effSW) {
+		effSW = 0
+	}
+	if !isFiniteFloat(effSH) {
+		effSH = 0
+	}
 	if srcSurf != nil {
 		availSW := float64(srcSurf.Width)
 		if srcX >= 0 && srcX < float64(srcSurf.Width) {
@@ -6996,15 +7212,12 @@ func emitMetafileMeshGradientBudget(tris []gfxgo.MeshTriangle, budget *mfSurface
 		bounds = bounds.UnionPoint(t.A.Pos).UnionPoint(t.B.Pos).UnionPoint(t.C.Pos)
 	}
 	clipPath := clipPB.Build()
-	if clipPath.Empty() || bounds.Width() <= 1e-6 || bounds.Height() <= 1e-6 {
+	if clipPath.Empty() || !mfRectFinite(bounds) || bounds.Width() <= 1e-6 || bounds.Height() <= 1e-6 {
 		return nil, false
 	}
-	pw := max(2, int(math.Ceil(bounds.Width())))
-	ph := max(2, int(math.Ceil(bounds.Height())))
-	if pw > 512 || ph > 512 {
-		scale := 512.0 / float64(max(pw, ph))
-		pw = max(2, int(math.Round(float64(pw)*scale)))
-		ph = max(2, int(math.Round(float64(ph)*scale)))
+	pw, ph, dimOK := mfScaleOffscreenDims(bounds.Width(), bounds.Height(), 2, 512)
+	if !dimOK {
+		return nil, false
 	}
 	sx := float64(pw) / bounds.Width()
 	sy := float64(ph) / bounds.Height()
@@ -7067,6 +7280,9 @@ func colorApproxRGBA8(r1, g1, b1, r2, g2, b2 uint8, tol int) bool {
 // 入参: elems 已累积的场景元素, seed 起点设备坐标, targetCol 目标边界或表面色, mode 0=BORDER 1=SURFACE, fillPaint 当前填充画刷, headerBounds 画布参考边界, bkCol 默认背景色, fonts 字体目录, budget 共享表面预算指针
 // 返回: SceneElement 生成的泛洪填充场景图元, bool 是否产生有效填充区域
 func applyMetafileFloodFillBudget(elems []SceneElement, seed gfxgo.Point, targetCol gfxgo.Color, mode uint32, fillPaint ScenePaint, headerBounds gfxgo.Rect, bkCol gfxgo.Color, fonts *fontCatalog, budget *mfSurfaceBudget) (SceneElement, bool) {
+	if !mfPointFinite(seed) {
+		return SceneElement{}, false
+	}
 	canvasB := headerBounds
 	if cb := computeSceneElementsBounds(elems); !cb.Empty() {
 		if canvasB.Empty() {
@@ -7075,11 +7291,11 @@ func applyMetafileFloodFillBudget(elems []SceneElement, seed gfxgo.Point, target
 			canvasB = canvasB.Union(cb)
 		}
 	}
-	if canvasB.Empty() {
+	if canvasB.Empty() || !mfRectFinite(canvasB) {
 		return SceneElement{}, false
 	}
 	canvasB = canvasB.UnionPoint(seed)
-	if canvasB.Width() <= 1e-6 || canvasB.Height() <= 1e-6 {
+	if canvasB.Width() <= 1e-6 || canvasB.Height() <= 1e-6 || !mfRectFinite(canvasB) {
 		return SceneElement{}, false
 	}
 	if seed.X >= canvasB.Max.X-1e-9 {
@@ -7088,18 +7304,15 @@ func applyMetafileFloodFillBudget(elems []SceneElement, seed gfxgo.Point, target
 	if seed.Y >= canvasB.Max.Y-1e-9 {
 		canvasB.Max.Y = seed.Y + math.Max(1.0, canvasB.Height()/512.0)
 	}
-	pw := max(4, int(math.Ceil(canvasB.Width())))
-	ph := max(4, int(math.Ceil(canvasB.Height())))
-	if pw > 512 || ph > 512 {
-		scale := 512.0 / float64(max(pw, ph))
-		pw = max(4, int(math.Round(float64(pw)*scale)))
-		ph = max(4, int(math.Round(float64(ph)*scale)))
+	pw, ph, dimOK := mfScaleOffscreenDims(canvasB.Width(), canvasB.Height(), 4, 512)
+	if !dimOK {
+		return SceneElement{}, false
 	}
 	bg := bkCol
 	if bg.A <= 0 {
 		bg = gfxgo.White
 	}
-	surf, ok := renderSceneElemsToRegionSurface(elems, canvasB, pw, ph, bg, fonts)
+	surf, ok := renderSceneElemsToRegionSurface(elems, canvasB, pw, ph, bg, fonts, budget)
 	if !ok || surf == nil {
 		return SceneElement{}, false
 	}
@@ -7178,6 +7391,9 @@ func applyMetafileFloodFillBudget(elems []SceneElement, seed gfxgo.Point, target
 	}
 	var patSurf *gfxgo.Surface
 	if fillPaint.Kind != ScenePaintSolid {
+		if _, patOK := mfCanReserveSurface(cropW, cropH, budget); !patOK || !mfReserveOffscreenOp(budget, 1) {
+			return SceneElement{}, false
+		}
 		var pb gfxgo.PathBuilder
 		pb.AddRect(gfxgo.RectXYWH(0, 0, float64(cropW), float64(cropH)))
 		ps := &PageScene{
@@ -7188,7 +7404,11 @@ func applyMetafileFloodFillBudget(elems []SceneElement, seed gfxgo.Point, target
 			},
 		}
 		if rgba, rerr := renderSceneToRGBACore(context.Background(), ps, RenderOptions{DPI: 72}, fonts, nil, nil); rerr == nil && rgba != nil {
-			patSurf, _ = gfxgo.SurfaceFromRGBA(rgba, gfxgo.SRGB())
+			var patOK bool
+			patSurf, patOK = mfSurfaceFromRGBA(rgba, budget)
+			if !patOK {
+				return SceneElement{}, false
+			}
 		}
 	}
 	solidPremul := gfxgo.Color{
@@ -7230,21 +7450,18 @@ func applyMetafileFloodFillBudget(elems []SceneElement, seed gfxgo.Point, target
 // 返回: []SceneElement 裁剪与反色图像元素切片, bool 是否生成成功
 func invertRegionToSceneImageBudget(elems []SceneElement, rgn gfxgo.Path, bkCol gfxgo.Color, fonts *fontCatalog, budget *mfSurfaceBudget) ([]SceneElement, bool) {
 	b := rgn.Bounds()
-	if b.Empty() || b.Width() <= 1e-6 || b.Height() <= 1e-6 {
+	if b.Empty() || !mfRectFinite(b) || b.Width() <= 1e-6 || b.Height() <= 1e-6 {
 		return nil, false
 	}
-	pw := max(2, int(math.Ceil(b.Width())))
-	ph := max(2, int(math.Ceil(b.Height())))
-	if pw > 512 || ph > 512 {
-		scale := 512.0 / float64(max(pw, ph))
-		pw = max(2, int(math.Round(float64(pw)*scale)))
-		ph = max(2, int(math.Round(float64(ph)*scale)))
+	pw, ph, dimOK := mfScaleOffscreenDims(b.Width(), b.Height(), 2, 512)
+	if !dimOK {
+		return nil, false
 	}
 	bg := bkCol
 	if bg.A <= 0 {
 		bg = gfxgo.White
 	}
-	surf, ok := renderSceneElemsToRegionSurface(elems, b, pw, ph, bg, fonts)
+	surf, ok := renderSceneElemsToRegionSurface(elems, b, pw, ph, bg, fonts, budget)
 	if !ok || surf == nil {
 		return nil, false
 	}
@@ -7542,15 +7759,12 @@ func renderEMFPPathGradientSurfaceBudget(br emfpBrush, devPath gfxgo.Path, mat g
 		return nil, gfxgo.Rect{}, false
 	}
 	devB := devPath.Bounds()
-	if devB.Empty() || devB.Width() <= 1e-6 || devB.Height() <= 1e-6 {
+	if devB.Empty() || !mfRectFinite(devB) || devB.Width() <= 1e-6 || devB.Height() <= 1e-6 {
 		return nil, gfxgo.Rect{}, false
 	}
-	pw := max(2, int(math.Ceil(devB.Width())))
-	ph := max(2, int(math.Ceil(devB.Height())))
-	if pw > 512 || ph > 512 {
-		scale := 512.0 / float64(max(pw, ph))
-		pw = max(2, int(math.Round(float64(pw)*scale)))
-		ph = max(2, int(math.Round(float64(ph)*scale)))
+	pw, ph, dimOK := mfScaleOffscreenDims(devB.Width(), devB.Height(), 2, 512)
+	if !dimOK {
+		return nil, gfxgo.Rect{}, false
 	}
 	fullMat := mat
 	if br.HasMatrix {
@@ -7696,17 +7910,20 @@ func sampleSurfaceBilinear(surf *gfxgo.Surface, x, y float64) gfxgo.Color {
 // 返回: *gfxgo.Surface 解析得到的像素表面, bool 是否解析成功
 func resolveEMFPImageSurfaceBudget(im emfpImage, fonts *fontCatalog, depth int, budget *mfSurfaceBudget) (*gfxgo.Surface, bool) {
 	if im.IsMetafile {
-		texW, texH := 128.0, 128.0
+		rawW, rawH := 128.0, 128.0
 		if im.Width > 0 && im.Height > 0 {
-			texW, texH = float64(im.Width), float64(im.Height)
+			rawW, rawH = float64(im.Width), float64(im.Height)
 		}
-		if texW > 512 || texH > 512 {
-			scale := 512.0 / math.Max(texW, texH)
-			texW = math.Max(16, math.Round(texW*scale))
-			texH = math.Max(16, math.Round(texH*scale))
+		texWI, texHI, dimOK := mfScaleOffscreenDims(rawW, rawH, 16, 512)
+		if !dimOK {
+			return nil, false
 		}
+		texW, texH := float64(texWI), float64(texHI)
 		sub, ok := parseMetafileToSceneElementsBudget(im.Data, texW, texH, fonts, depth+1, budget)
 		if !ok || len(sub) == 0 {
+			return nil, false
+		}
+		if _, capOK := mfCanReserveSurface(texWI, texHI, budget); !capOK || !mfReserveOffscreenOp(budget, len(sub)) {
 			return nil, false
 		}
 		ps := &PageScene{Width: texW, Height: texH, Elements: sub}
@@ -7741,15 +7958,12 @@ func renderEMFPTextureSurfaceBudget(br emfpBrush, devPath gfxgo.Path, mat gfxgo.
 		return nil, gfxgo.Rect{}, false
 	}
 	devB := devPath.Bounds()
-	if devB.Empty() || devB.Width() <= 1e-6 || devB.Height() <= 1e-6 {
+	if devB.Empty() || !mfRectFinite(devB) || devB.Width() <= 1e-6 || devB.Height() <= 1e-6 {
 		return nil, gfxgo.Rect{}, false
 	}
-	pw := max(2, int(math.Ceil(devB.Width())))
-	ph := max(2, int(math.Ceil(devB.Height())))
-	if pw > 512 || ph > 512 {
-		scale := 512.0 / float64(max(pw, ph))
-		pw = max(2, int(math.Round(float64(pw)*scale)))
-		ph = max(2, int(math.Round(float64(ph)*scale)))
+	pw, ph, dimOK := mfScaleOffscreenDims(devB.Width(), devB.Height(), 2, 512)
+	if !dimOK {
+		return nil, gfxgo.Rect{}, false
 	}
 	fullMat := mat
 	if br.HasMatrix {
@@ -8157,8 +8371,15 @@ func (dc *mfDC) buildGDIGlyphIndexText(fonts *fontCatalog, pt gfxgo.Point, scale
 func (p *emfpParser) totalTransform() gfxgo.Matrix {
 	sx := p.pageScale * emfpUnitScaleFactor(p.pageUnit, p.dpiX)
 	sy := p.pageScale * emfpUnitScaleFactor(p.pageUnit, p.dpiY)
+	if !isFiniteFloat(sx) || !isFiniteFloat(sy) {
+		return gfxgo.Identity()
+	}
 	pageMat := gfxgo.Scale(sx, sy)
-	return p.container.Mul(pageMat).Mul(p.world)
+	m := p.container.Mul(pageMat).Mul(p.world)
+	if !mfMatrixFinite(m) {
+		return gfxgo.Identity()
+	}
+	return m
 }
 
 // popClipsTo 弹出多余的SceneElementClipPop使裁剪栈回退至指定深度
@@ -8733,22 +8954,26 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 	case emfpRecFillPie:
 		if len(data) >= 20 {
 			brushID := binary.LittleEndian.Uint32(data[0:4])
-			startDeg := readF32LE(data[4:8])
-			sweepDeg := readF32LE(data[8:12])
-			if r, ok := emfpReadSingleRect(data[12:], flags&0x4000 != 0); ok {
-				var pb gfxgo.PathBuilder
-				appendGDIPlusArcToBuilder(&pb, r, startDeg, sweepDeg, true)
-				p.emitFillPath(pb.Build(), gfxgo.FillNonZero, flags, brushID)
+			startDeg, ok1 := readF32LEChecked(data[4:8])
+			sweepDeg, ok2 := readF32LEChecked(data[8:12])
+			if ok1 && ok2 {
+				if r, ok := emfpReadSingleRect(data[12:], flags&0x4000 != 0); ok {
+					var pb gfxgo.PathBuilder
+					appendGDIPlusArcToBuilder(&pb, r, startDeg, sweepDeg, true)
+					p.emitFillPath(pb.Build(), gfxgo.FillNonZero, flags, brushID)
+				}
 			}
 		}
 	case emfpRecDrawPie, emfpRecDrawArc:
 		if len(data) >= 16 {
-			startDeg := readF32LE(data[0:4])
-			sweepDeg := readF32LE(data[4:8])
-			if r, ok := emfpReadSingleRect(data[8:], flags&0x4000 != 0); ok {
-				var pb gfxgo.PathBuilder
-				appendGDIPlusArcToBuilder(&pb, r, startDeg, sweepDeg, recType == emfpRecDrawPie)
-				p.emitStrokePath(pb.Build(), uint8(flags&0xFF))
+			startDeg, ok1 := readF32LEChecked(data[0:4])
+			sweepDeg, ok2 := readF32LEChecked(data[4:8])
+			if ok1 && ok2 {
+				if r, ok := emfpReadSingleRect(data[8:], flags&0x4000 != 0); ok {
+					var pb gfxgo.PathBuilder
+					appendGDIPlusArcToBuilder(&pb, r, startDeg, sweepDeg, recType == emfpRecDrawPie)
+					p.emitStrokePath(pb.Build(), uint8(flags&0xFF))
+				}
 			}
 		}
 	case emfpRecFillRegion:
@@ -8784,7 +9009,10 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 	case emfpRecFillClosedCurve:
 		if len(data) >= 12 {
 			brushID := binary.LittleEndian.Uint32(data[0:4])
-			tension := readF32LE(data[4:8])
+			tension, okT := readF32LEChecked(data[4:8])
+			if !okT {
+				return
+			}
 			is16, isRel := flags&0x4000 != 0, flags&0x0800 != 0
 			elemSize := 8
 			if isRel {
@@ -8802,7 +9030,10 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 		}
 	case emfpRecDrawClosedCurve:
 		if len(data) >= 8 {
-			tension := readF32LE(data[0:4])
+			tension, okT := readF32LEChecked(data[0:4])
+			if !okT {
+				return
+			}
 			is16, isRel := flags&0x4000 != 0, flags&0x0800 != 0
 			elemSize := 8
 			if isRel {
@@ -8816,7 +9047,10 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 		}
 	case emfpRecDrawCurve:
 		if len(data) >= 16 {
-			tension := readF32LE(data[0:4])
+			tension, okT := readF32LEChecked(data[0:4])
+			if !okT {
+				return
+			}
 			offU := uint64(binary.LittleEndian.Uint32(data[4:8]))
 			segsU := uint64(binary.LittleEndian.Uint32(data[8:12]))
 			is16, isRel := flags&0x4000 != 0, flags&0x0800 != 0
@@ -8862,12 +9096,14 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 					cp := p.objects[attrID].ImageAttrs
 					ia = &cp
 				}
-				sx := readF32LE(data[8:12])
-				sy := readF32LE(data[12:16])
-				sw := readF32LE(data[16:20])
-				sh := readF32LE(data[20:24])
-				if dst, ok := emfpReadSingleRect(data[24:], flags&0x4000 != 0); ok && !dst.Empty() {
-					p.emitImageRect(imgObj.Image, gfxgo.RectXYWH(sx, sy, sw, sh), dst, p.totalTransform(), ia)
+				sx, ok1 := readF32LEChecked(data[8:12])
+				sy, ok2 := readF32LEChecked(data[12:16])
+				sw, ok3 := readF32LEChecked(data[16:20])
+				sh, ok4 := readF32LEChecked(data[20:24])
+				if ok1 && ok2 && ok3 && ok4 && isFiniteFloat(sx+sw) && isFiniteFloat(sy+sh) {
+					if dst, ok := emfpReadSingleRect(data[24:], flags&0x4000 != 0); ok && !dst.Empty() {
+						p.emitImageRect(imgObj.Image, gfxgo.RectXYWH(sx, sy, sw, sh), dst, p.totalTransform(), ia)
+					}
 				}
 			}
 		}
@@ -8881,10 +9117,13 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 					cp := p.objects[attrID].ImageAttrs
 					ia = &cp
 				}
-				sx := readF32LE(data[8:12])
-				sy := readF32LE(data[12:16])
-				sw := readF32LE(data[16:20])
-				sh := readF32LE(data[20:24])
+				sx, ok1 := readF32LEChecked(data[8:12])
+				sy, ok2 := readF32LEChecked(data[12:16])
+				sw, ok3 := readF32LEChecked(data[16:20])
+				sh, ok4 := readF32LEChecked(data[20:24])
+				if !ok1 || !ok2 || !ok3 || !ok4 || !isFiniteFloat(sx+sw) || !isFiniteFloat(sy+sh) {
+					return
+				}
 				is16, isRel := flags&0x4000 != 0, flags&0x0800 != 0
 				elemSize := 8
 				if isRel {
@@ -8900,7 +9139,10 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 					vx := pts[2].X - pts[0].X
 					vy := pts[2].Y - pts[0].Y
 					paraMat := gfxgo.Affine(ux, uy, vx, vy, pts[0].X, pts[0].Y)
-					p.emitImageRect(imgObj.Image, gfxgo.RectXYWH(sx, sy, sw, sh), gfxgo.RectXYWH(0, 0, 1, 1), p.totalTransform().Mul(paraMat), ia)
+					fullMat := p.totalTransform().Mul(paraMat)
+					if mfMatrixFinite(fullMat) {
+						p.emitImageRect(imgObj.Image, gfxgo.RectXYWH(sx, sy, sw, sh), gfxgo.RectXYWH(0, 0, 1, 1), fullMat, ia)
+					}
 				}
 			}
 		}
@@ -8909,11 +9151,11 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 			brushID := binary.LittleEndian.Uint32(data[0:4])
 			fmtID := binary.LittleEndian.Uint32(data[4:8])
 			nLenU := uint64(binary.LittleEndian.Uint32(data[8:12]))
-			lx := readF32LE(data[12:16])
-			ly := readF32LE(data[16:20])
-			lw := readF32LE(data[20:24])
-			lh := readF32LE(data[24:28])
-			if nLenU > 0 && mfArrayRangeInBounds(len(data), 28, nLenU, 2) {
+			lx, ok1 := readF32LEChecked(data[12:16])
+			ly, ok2 := readF32LEChecked(data[16:20])
+			lw, ok3 := readF32LEChecked(data[20:24])
+			lh, ok4 := readF32LEChecked(data[24:28])
+			if ok1 && ok2 && ok3 && ok4 && isFiniteFloat(lx+lw) && isFiniteFloat(ly+lh) && nLenU > 0 && mfArrayRangeInBounds(len(data), 28, nLenU, 2) {
 				nLen := int(nLenU)
 				text := decodeUTF16LEExact(data[28:28+nLen*2], nLen)
 				p.emitDrawString(flags, brushID, fmtID, gfxgo.RectXYWH(lx, ly, lw, lh), text)
@@ -8944,64 +9186,106 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 					rawCodes[i] = binary.LittleEndian.Uint16(data[16+i*2 : 16+i*2+2])
 				}
 				pts := make([]gfxgo.Point, posCount)
+				ptsOK := true
 				for i := 0; i < posCount; i++ {
-					pts[i] = gfxgo.Pt(readF32LE(data[posOff+i*8:posOff+i*8+4]), readF32LE(data[posOff+i*8+4:posOff+i*8+8]))
+					px, okX := readF32LEChecked(data[posOff+i*8 : posOff+i*8+4])
+					py, okY := readF32LEChecked(data[posOff+i*8+4 : posOff+i*8+8])
+					if !okX || !okY {
+						ptsOK = false
+						break
+					}
+					pts[i] = gfxgo.Pt(px, py)
+				}
+				if !ptsOK {
+					return
 				}
 				extraMat := gfxgo.Identity()
 				if matPresent != 0 && mfRangeInBounds(len(data), posEndU, 24) {
 					posEnd := int(posEndU)
-					extraMat = readEMFXForm(data[posEnd : posEnd+24])
+					m, okM := readEMFXFormChecked(data[posEnd : posEnd+24])
+					if !okM {
+						return
+					}
+					extraMat = m
 				}
 				p.emitDriverString(flags, brushID, optFlags, rawCodes, pts, extraMat)
 			}
 		}
 	case emfpRecSetWorldTransform:
 		if len(data) >= 24 {
-			p.world = readEMFXForm(data[0:24])
+			if m, ok := readEMFXFormChecked(data[0:24]); ok {
+				p.world = m
+			}
 		}
 	case emfpRecResetWorldTransform:
 		p.world = gfxgo.Identity()
 	case emfpRecMultiplyWorldTransform:
 		if len(data) >= 24 {
-			m := readEMFXForm(data[0:24])
-			if flags&0x2000 != 0 {
-				p.world = m.Mul(p.world)
-			} else {
-				p.world = p.world.Mul(m)
+			if m, ok := readEMFXFormChecked(data[0:24]); ok {
+				var next gfxgo.Matrix
+				if flags&0x2000 != 0 {
+					next = m.Mul(p.world)
+				} else {
+					next = p.world.Mul(m)
+				}
+				if mfMatrixFinite(next) {
+					p.world = next
+				}
 			}
 		}
 	case emfpRecTranslateWorldTransform:
 		if len(data) >= 8 {
-			m := gfxgo.Translate(readF32LE(data[0:4]), readF32LE(data[4:8]))
-			if flags&0x2000 != 0 {
-				p.world = m.Mul(p.world)
-			} else {
-				p.world = p.world.Mul(m)
+			tx, okX := readF32LEChecked(data[0:4])
+			ty, okY := readF32LEChecked(data[4:8])
+			if okX && okY {
+				m := gfxgo.Translate(tx, ty)
+				var next gfxgo.Matrix
+				if flags&0x2000 != 0 {
+					next = m.Mul(p.world)
+				} else {
+					next = p.world.Mul(m)
+				}
+				if mfMatrixFinite(next) {
+					p.world = next
+				}
 			}
 		}
 	case emfpRecScaleWorldTransform:
 		if len(data) >= 8 {
-			m := gfxgo.Scale(readF32LE(data[0:4]), readF32LE(data[4:8]))
-			if flags&0x2000 != 0 {
-				p.world = m.Mul(p.world)
-			} else {
-				p.world = p.world.Mul(m)
+			sx, okX := readF32LEChecked(data[0:4])
+			sy, okY := readF32LEChecked(data[4:8])
+			if okX && okY {
+				m := gfxgo.Scale(sx, sy)
+				var next gfxgo.Matrix
+				if flags&0x2000 != 0 {
+					next = m.Mul(p.world)
+				} else {
+					next = p.world.Mul(m)
+				}
+				if mfMatrixFinite(next) {
+					p.world = next
+				}
 			}
 		}
 	case emfpRecRotateWorldTransform:
 		if len(data) >= 4 {
-			m := gfxgo.Rotate(readF32LE(data[0:4]) * math.Pi / 180.0)
-			if flags&0x2000 != 0 {
-				p.world = m.Mul(p.world)
-			} else {
-				p.world = p.world.Mul(m)
+			if deg, ok := readF32LEChecked(data[0:4]); ok {
+				m := gfxgo.Rotate(deg * math.Pi / 180.0)
+				var next gfxgo.Matrix
+				if flags&0x2000 != 0 {
+					next = m.Mul(p.world)
+				} else {
+					next = p.world.Mul(m)
+				}
+				if mfMatrixFinite(next) {
+					p.world = next
+				}
 			}
 		}
 	case emfpRecSetPageTransform:
 		if len(data) >= 4 {
-			p.pageUnit = uint32(flags & 0xFF)
-			sc := readF32LE(data[0:4])
-			if sc > 0 {
+			if sc, ok := readF32LEChecked(data[0:4]); ok && sc > 0 {
+				p.pageUnit = uint32(flags & 0xFF)
 				p.pageScale = sc
 			}
 		}
@@ -9026,8 +9310,14 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 		}
 	case emfpRecBeginContainer:
 		if len(data) >= 36 {
-			dx, dy, dw, dh := readF32LE(data[0:4]), readF32LE(data[4:8]), readF32LE(data[8:12]), readF32LE(data[12:16])
-			sx, sy, sw, sh := readF32LE(data[16:20]), readF32LE(data[20:24]), readF32LE(data[24:28]), readF32LE(data[28:32])
+			dx, ok1 := readF32LEChecked(data[0:4])
+			dy, ok2 := readF32LEChecked(data[4:8])
+			dw, ok3 := readF32LEChecked(data[8:12])
+			dh, ok4 := readF32LEChecked(data[12:16])
+			sx, ok5 := readF32LEChecked(data[16:20])
+			sy, ok6 := readF32LEChecked(data[20:24])
+			sw, ok7 := readF32LEChecked(data[24:28])
+			sh, ok8 := readF32LEChecked(data[28:32])
 			id := binary.LittleEndian.Uint32(data[32:36])
 			p.states = append(p.states, emfpState{
 				stackID:        id,
@@ -9042,11 +9332,16 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 				clipComplement: p.clipComplement,
 			})
 			curTotal := p.totalTransform()
-			if math.Abs(sw) > 1e-6 && math.Abs(sh) > 1e-6 {
+			if ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && math.Abs(sw) > 1e-6 && math.Abs(sh) > 1e-6 {
 				rx, ry := dw/sw, dh/sh
 				mapM := gfxgo.Affine(rx, 0, 0, ry, dx-sx*rx, dy-sy*ry)
-				p.container = curTotal.Mul(mapM)
-			} else {
+				nextC := curTotal.Mul(mapM)
+				if mfMatrixFinite(mapM) && mfMatrixFinite(nextC) {
+					p.container = nextC
+				} else if mfMatrixFinite(curTotal) {
+					p.container = curTotal
+				}
+			} else if mfMatrixFinite(curTotal) {
 				p.container = curTotal
 			}
 			p.world = gfxgo.Identity()
@@ -9078,10 +9373,16 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 		p.setClipRegionState(emfpRegion{IsInfinite: true, IsComplement: true})
 	case emfpRecSetClipRect:
 		if len(data) >= 16 {
-			r := normalizeRectBounds(readF32LE(data[0:4]), readF32LE(data[4:8]), readF32LE(data[0:4])+readF32LE(data[8:12]), readF32LE(data[4:8])+readF32LE(data[12:16]))
-			var pb gfxgo.PathBuilder
-			pb.AddRect(r)
-			p.applyClipPath(pb.Build(), uint8((flags>>8)&0x0F))
+			x, okX := readF32LEChecked(data[0:4])
+			y, okY := readF32LEChecked(data[4:8])
+			w, okW := readF32LEChecked(data[8:12])
+			h, okH := readF32LEChecked(data[12:16])
+			if okX && okY && okW && okH && isFiniteFloat(x+w) && isFiniteFloat(y+h) {
+				r := normalizeRectBounds(x, y, x+w, y+h)
+				var pb gfxgo.PathBuilder
+				pb.AddRect(r)
+				p.applyClipPath(pb.Build(), uint8((flags>>8)&0x0F))
+			}
 		}
 	case emfpRecSetClipPath:
 		po := p.objects[flags&0x3F]
@@ -9095,10 +9396,16 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 		}
 	case emfpRecOffsetClip:
 		if len(data) >= 8 && p.hasClip && !p.clipEmpty {
-			mat := p.totalTransform()
-			v := mat.TransformVector(gfxgo.Pt(readF32LE(data[0:4]), readF32LE(data[4:8])))
-			p.clipPath = p.clipPath.Transform(gfxgo.Translate(v.X, v.Y))
-			p.syncClip()
+			dx, okX := readF32LEChecked(data[0:4])
+			dy, okY := readF32LEChecked(data[4:8])
+			if okX && okY {
+				mat := p.totalTransform()
+				v := mat.TransformVector(gfxgo.Pt(dx, dy))
+				if mfPointFinite(v) {
+					p.clipPath = p.clipPath.Transform(gfxgo.Translate(v.X, v.Y))
+					p.syncClip()
+				}
+			}
 		}
 	}
 }
@@ -9108,13 +9415,10 @@ func (p *emfpParser) execRecord(recType, flags uint16, data []byte) {
 func (p *emfpParser) restoreState(stackID uint32, container bool) {
 	idx := -1
 	for i := len(p.states) - 1; i >= 0; i-- {
-		if p.states[i].stackID == stackID && (!container || p.states[i].isContainer) {
+		if p.states[i].stackID == stackID && p.states[i].isContainer == container {
 			idx = i
 			break
 		}
-	}
-	if idx < 0 && len(p.states) > 0 {
-		idx = len(p.states) - 1
 	}
 	if idx < 0 {
 		return
@@ -9193,7 +9497,7 @@ func (p *emfpParser) emitImageRect(img emfpImage, srcRect, dstRect gfxgo.Rect, m
 // emitDrawString 排版并输出EMF+ DrawString文本图元（支持横排有界宽折行、竖排有界高折列与StringTrimming截断）
 // 入参: flags 记录标志位, brushID 纯色值或画刷对象ID, fmtID StringFormat对象ID, layout 文本布局矩形, text 待绘制UTF-8字符串
 func (p *emfpParser) emitDrawString(flags uint16, brushID, fmtID uint32, layout gfxgo.Rect, text string) {
-	if text == "" || p.clipEmpty {
+	if text == "" || p.clipEmpty || !mfRectFinite(layout) {
 		return
 	}
 	br, ok := p.resolveBrush(flags, brushID)
@@ -9210,16 +9514,23 @@ func (p *emfpParser) emitDrawString(flags uint16, brushID, fmtID uint32, layout 
 		sf = p.objects[fmtID].StringFormat
 	}
 	mat := p.totalTransform()
+	if !mfMatrixFinite(mat) {
+		return
+	}
 	fontSize := f.EmSize
 	if f.Unit != emfpUnitWorld {
 		fontSize *= emfpUnitScaleFactor(f.Unit, p.dpiY)
 		pageY := p.pageScale * emfpUnitScaleFactor(p.pageUnit, p.dpiY)
-		if pageY > 1e-6 {
+		if isFiniteFloat(pageY) && pageY > 1e-6 {
 			fontSize /= pageY
 		}
 	}
-	if fontSize <= 0 {
+	if !isFiniteFloat(fontSize) || fontSize <= 0 {
 		fontSize = 12
+	} else if fontSize < metafileMinFontSizePt {
+		fontSize = metafileMinFontSizePt
+	} else if fontSize > metafileMaxFontSizePt {
+		fontSize = metafileMaxFontSizePt
 	}
 	rawParas := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 	noWrap := sf.Flags&0x1000 != 0
@@ -9370,8 +9681,13 @@ func (p *emfpParser) emitDrawString(flags uint16, brushID, fmtID uint32, layout 
 // emitDriverString 按optFlags(CmapLookup/Vertical/RealizedAdvance)输出EMF+ DrawDriverString文本或原始GID字形图元
 // 入参: flags 记录标志位, brushID 纯色值或画刷对象ID, optFlags 驱动字符串选项标志, rawCodes UTF-16码元或字形GID切片, pts 字形定位坐标切片, extraMat 附加仿射变换矩阵
 func (p *emfpParser) emitDriverString(flags uint16, brushID, optFlags uint32, rawCodes []uint16, pts []gfxgo.Point, extraMat gfxgo.Matrix) {
-	if len(rawCodes) == 0 || len(pts) == 0 || p.clipEmpty {
+	if len(rawCodes) == 0 || len(pts) == 0 || p.clipEmpty || !mfMatrixFinite(extraMat) {
 		return
+	}
+	for _, pt := range pts {
+		if !mfPointFinite(pt) {
+			return
+		}
 	}
 	br, ok := p.resolveBrush(flags, brushID)
 	if !ok {
@@ -9383,9 +9699,12 @@ func (p *emfpParser) emitDriverString(flags uint16, brushID, optFlags uint32, ra
 		f = fontObj.Font
 	}
 	mat := p.totalTransform().Mul(extraMat)
+	if !mfMatrixFinite(mat) {
+		return
+	}
 	brushMat := gfxgo.Identity()
 	if !extraMat.IsZero() && !extraMat.IsIdentity() {
-		if inv, invOK := extraMat.Invert(); invOK {
+		if inv, invOK := extraMat.Invert(); invOK && mfMatrixFinite(inv) {
 			brushMat = inv
 		}
 	}
@@ -9393,12 +9712,16 @@ func (p *emfpParser) emitDriverString(flags uint16, brushID, optFlags uint32, ra
 	if f.Unit != emfpUnitWorld {
 		fontSize *= emfpUnitScaleFactor(f.Unit, p.dpiY)
 		pageY := p.pageScale * emfpUnitScaleFactor(p.pageUnit, p.dpiY)
-		if pageY > 1e-6 {
+		if isFiniteFloat(pageY) && pageY > 1e-6 {
 			fontSize /= pageY
 		}
 	}
-	if fontSize <= 0 {
+	if !isFiniteFloat(fontSize) || fontSize <= 0 {
 		fontSize = 12
+	} else if fontSize < metafileMinFontSizePt {
+		fontSize = metafileMinFontSizePt
+	} else if fontSize > metafileMaxFontSizePt {
+		fontSize = metafileMaxFontSizePt
 	}
 	col := br.Color
 	if br.Kind != emfpBrushSolid && len(br.Stops) > 0 {

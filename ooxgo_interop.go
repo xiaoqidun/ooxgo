@@ -1,0 +1,2422 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ooxgo
+
+import (
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+
+	"github.com/xiaoqidun/gfxgo"
+)
+
+// 跨格式表格与图表互转默认尺寸常量
+const (
+	interopDefaultColWidthPt  = 64.0
+	interopDefaultRowHeightPt = 18.0
+	interopDefaultFontSizePt  = 11.0
+	interopDefaultChartWPt    = 360.0
+	interopDefaultChartHPt    = 220.0
+	interopDefaultSlideChartX = 80.0
+	interopDefaultSlideChartY = 100.0
+	interopDefaultSlideChartW = 480.0
+	interopDefaultSlideChartH = 300.0
+)
+
+// InteropOptions 控制跨格式表格与图表互转时的样式、边框、合并与公式策略
+type InteropOptions struct {
+	ExcludeStyles  bool
+	ExcludeBorders bool
+	ExcludeMerges  bool
+	CopyFormulas   bool
+}
+
+// interopMergeAnchor 描述裁剪至目标选区后的单个合并单元格跨度与归属信息
+type interopMergeAnchor struct {
+	rowSpan int
+	colSpan int
+	isHead  bool
+	isBody  bool
+	headRow int
+	headCol int
+}
+
+// interopWordGridPlacement 描述WordTable解析后单个逻辑头格在二维网格中的定位与跨度
+type interopWordGridPlacement struct {
+	row        int
+	col        int
+	rowSpan    int
+	colSpan    int
+	cell       *WordTableCell
+	hasContent bool
+}
+
+// interopWordGridSlot 描述WordTable展开为规范矩形网格后的单个单元格槽位
+type interopWordGridSlot struct {
+	cell    *WordTableCell
+	isHead  bool
+	isBody  bool
+	rowSpan int
+	colSpan int
+	headRow int
+	headCol int
+}
+
+// CopySheetRangeToWordTable 将Excel工作表指定选区转换为原生WordTable
+// 入参: sheet 源工作表指针, rng 0基单元格选区, opts 可选互转配置
+// 返回: *WordTable 转换后的Word表格指针, error 参数或选区错误
+func CopySheetRangeToWordTable(sheet *Sheet, rng CellRange, opts ...InteropOptions) (*WordTable, error) {
+	if sheet == nil {
+		return nil, ErrNilArgument
+	}
+	r0, c0, r1, c1, err := interopClampRangeToSheet(sheet, rng)
+	if err != nil {
+		return nil, err
+	}
+	opt := interopResolveOptions(opts)
+	nRows := r1 - r0 + 1
+	nCols := c1 - c0 + 1
+	var merges [][]interopMergeAnchor
+	if !opt.ExcludeMerges {
+		merges = interopBuildSheetMergeGrid(sheet, r0, c0, r1, c1)
+	}
+	defColW := sheet.DefaultColWidth
+	if defColW <= 0 {
+		defColW = interopDefaultColWidthPt
+	}
+	defRowH := sheet.DefaultRowHeight
+	if defRowH <= 0 {
+		defRowH = interopDefaultRowHeightPt
+	}
+	colWidths := make([]float64, nCols)
+	totalW := 0.0
+	for c := 0; c < nCols; c++ {
+		w := xlsxEffectiveColWidthPt(sheet, c0+c, defColW)
+		if w <= 0 {
+			w = defColW
+		}
+		colWidths[c] = w
+		totalW += w
+	}
+	rows := make([]WordTableRow, nRows)
+	for r := 0; r < nRows; r++ {
+		srcR := r0 + r
+		rowH := xlsxEffectiveRowHeightPt(sheet, srcR, defRowH)
+		if rowH <= 0 {
+			rowH = defRowH
+		}
+		wRow := WordTableRow{
+			Height: rowH,
+		}
+		for c := 0; c < nCols; {
+			srcC := c0 + c
+			spanC := 1
+			spanR := 1
+			vMergeCont := false
+			if merges != nil {
+				m := merges[r][c]
+				if m.isBody && m.headRow == r {
+					c++
+					continue
+				}
+				if m.isHead {
+					spanC = max(m.colSpan, 1)
+					spanR = max(m.rowSpan, 1)
+				} else if m.isBody && m.headCol == c && merges[m.headRow][m.headCol].isHead {
+					spanC = max(merges[m.headRow][m.headCol].colSpan, 1)
+					vMergeCont = true
+				} else if m.isBody {
+					c++
+					continue
+				}
+			}
+			cellW := 0.0
+			for dc := 0; dc < spanC && c+dc < nCols; dc++ {
+				cellW += colWidths[c+dc]
+			}
+			cell := sheet.Cell(srcR, srcC)
+			st := sheet.effectiveCellStyle(srcR, srcC)
+			wCell := WordTableCell{
+				Width:          cellW,
+				WidthType:      "dxa",
+				ColSpan:        spanC,
+				RowSpan:        spanR,
+				VMergeContinue: vMergeCont,
+				Padding:        [4]float64{2.5, 4.0, 2.5, 4.0},
+				HasPadding:     [4]bool{true, true, true, true},
+			}
+			if st != nil {
+				if !opt.ExcludeStyles {
+					wCell.VAlign = interopExcelVAlignToWord(st.VAlign)
+					if fp, ok := xlsxMakeCellFillPaint(gfxgo.RectXYWH(0, 0, cellW, rowH), st.GradientFill, st.FillPattern, st.FillColor, st.FillBgColor, false); ok {
+						wCell.ShadingPaint = &fp
+						if st.FillColor != nil {
+							fc := *st.FillColor
+							wCell.Shading = &fc
+						} else if st.GradientFill != nil && len(st.GradientFill.Stops) > 0 {
+							fc := st.GradientFill.Stops[0].Color
+							wCell.Shading = &fc
+						}
+					}
+				}
+				if !opt.ExcludeBorders {
+					for b := 0; b < 4; b++ {
+						if cb := st.Borders[b]; cb != nil {
+							if sty := strings.ToLower(strings.TrimSpace(cb.Style)); sty != "" && sty != "none" {
+								col := gfxgo.Black
+								if cb.Color != nil {
+									col = *cb.Color
+								}
+								bw, dash, _ := xlsxBorderStrokeSpec(sty, 1.0)
+								wCell.Borders[b] = &SceneStroke{Paint: SolidScenePaint(col), Width: bw, Dash: dash}
+								wCell.ExplicitBorders[b] = true
+								wCell.BorderStyles[b] = interopExcelBorderStyleToWord(sty)
+							}
+						}
+					}
+					if cb := st.Diagonal; cb != nil {
+						if sty := strings.ToLower(strings.TrimSpace(cb.Style)); sty != "" && sty != "none" {
+							col := gfxgo.Black
+							if cb.Color != nil {
+								col = *cb.Color
+							}
+							bw, dash, _ := xlsxBorderStrokeSpec(sty, 1.0)
+							stroke := &SceneStroke{Paint: SolidScenePaint(col), Width: bw, Dash: dash}
+							bs := interopExcelBorderStyleToWord(sty)
+							if st.DiagonalDown {
+								wCell.DiagTLBR = cloneSceneStrokePtr(stroke)
+								wCell.DiagTLBRStyle = bs
+							}
+							if st.DiagonalUp {
+								wCell.DiagBLTR = cloneSceneStrokePtr(stroke)
+								wCell.DiagBLTRStyle = bs
+							}
+						}
+					}
+				}
+			}
+			if !vMergeCont {
+				wCell.Blocks = interopBuildWordCellBlocks(sheet, cell, st, opt)
+			} else {
+				wCell.Blocks = []WordBlock{{Kind: "paragraph", Paragraph: &WordParagraph{}}}
+			}
+			wRow.Cells = append(wRow.Cells, wCell)
+			c += spanC
+		}
+		rows[r] = wRow
+	}
+	return &WordTable{
+		ColWidths:         colWidths,
+		Rows:              rows,
+		Width:             totalW,
+		WidthType:         "dxa",
+		LayoutFixed:       true,
+		HasLayout:         true,
+		DefaultPadding:    [4]float64{2.5, 4.0, 2.5, 4.0},
+		HasDefaultPadding: [4]bool{true, true, true, true},
+	}, nil
+}
+
+// CopySheetRangeToSlideTable 将Excel工作表指定选区转换为原生SlideTable
+// 入参: sheet 源工作表指针, rng 0基单元格选区, opts 可选互转配置
+// 返回: *SlideTable 转换后的幻灯片表格指针, error 参数或选区错误
+func CopySheetRangeToSlideTable(sheet *Sheet, rng CellRange, opts ...InteropOptions) (*SlideTable, error) {
+	if sheet == nil {
+		return nil, ErrNilArgument
+	}
+	r0, c0, r1, c1, err := interopClampRangeToSheet(sheet, rng)
+	if err != nil {
+		return nil, err
+	}
+	opt := interopResolveOptions(opts)
+	nRows := r1 - r0 + 1
+	nCols := c1 - c0 + 1
+	var merges [][]interopMergeAnchor
+	if !opt.ExcludeMerges {
+		merges = interopBuildSheetMergeGrid(sheet, r0, c0, r1, c1)
+	}
+	defColW := sheet.DefaultColWidth
+	if defColW <= 0 {
+		defColW = interopDefaultColWidthPt
+	}
+	defRowH := sheet.DefaultRowHeight
+	if defRowH <= 0 {
+		defRowH = interopDefaultRowHeightPt
+	}
+	colWidths := make([]float64, nCols)
+	rowHeights := make([]float64, nRows)
+	for c := 0; c < nCols; c++ {
+		w := xlsxEffectiveColWidthPt(sheet, c0+c, defColW)
+		if w <= 0 {
+			w = defColW
+		}
+		colWidths[c] = w
+	}
+	for r := 0; r < nRows; r++ {
+		h := xlsxEffectiveRowHeightPt(sheet, r0+r, defRowH)
+		if h <= 0 {
+			h = defRowH
+		}
+		rowHeights[r] = h
+	}
+	rows := make([][]SlideTableCell, nRows)
+	for r := 0; r < nRows; r++ {
+		srcR := r0 + r
+		rows[r] = make([]SlideTableCell, nCols)
+		for c := 0; c < nCols; c++ {
+			srcC := c0 + c
+			if merges != nil && merges[r][c].isBody {
+				rows[r][c] = SlideTableCell{RowSpan: 1, ColSpan: 1, Merged: true}
+				continue
+			}
+			cell := sheet.Cell(srcR, srcC)
+			st := sheet.effectiveCellStyle(srcR, srcC)
+			sCell := SlideTableCell{
+				RowSpan: 1,
+				ColSpan: 1,
+				VAlign:  "middle",
+				Padding: [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
+			}
+			if merges != nil && merges[r][c].isHead {
+				sCell.RowSpan = max(merges[r][c].rowSpan, 1)
+				sCell.ColSpan = max(merges[r][c].colSpan, 1)
+			}
+			if st != nil {
+				if !opt.ExcludeStyles {
+					sCell.VAlign = interopExcelVAlignToSlide(st.VAlign)
+					if fp, ok := xlsxMakeCellFillPaint(gfxgo.RectXYWH(0, 0, colWidths[c], rowHeights[r]), st.GradientFill, st.FillPattern, st.FillColor, st.FillBgColor, false); ok {
+						sCell.FillPaint = &fp
+						if st.FillColor != nil {
+							fc := *st.FillColor
+							sCell.Fill = &fc
+						} else if st.GradientFill != nil && len(st.GradientFill.Stops) > 0 {
+							fc := st.GradientFill.Stops[0].Color
+							sCell.Fill = &fc
+						}
+					}
+				}
+				if !opt.ExcludeBorders {
+					for b := 0; b < 4; b++ {
+						if cb := st.Borders[b]; cb != nil {
+							if sty := strings.ToLower(strings.TrimSpace(cb.Style)); sty != "" && sty != "none" {
+								col := gfxgo.Black
+								if cb.Color != nil {
+									col = *cb.Color
+								}
+								bw, dash, _ := xlsxBorderStrokeSpec(sty, 1.0)
+								sCell.Borders[b] = &SceneStroke{Paint: SolidScenePaint(col), Width: bw, Dash: dash}
+							}
+						}
+					}
+					if cb := st.Diagonal; cb != nil {
+						if sty := strings.ToLower(strings.TrimSpace(cb.Style)); sty != "" && sty != "none" {
+							col := gfxgo.Black
+							if cb.Color != nil {
+								col = *cb.Color
+							}
+							bw, dash, _ := xlsxBorderStrokeSpec(sty, 1.0)
+							stroke := &SceneStroke{Paint: SolidScenePaint(col), Width: bw, Dash: dash}
+							if st.DiagonalDown {
+								sCell.DiagTLBR = cloneSceneStrokePtr(stroke)
+							}
+							if st.DiagonalUp {
+								sCell.DiagBLTR = cloneSceneStrokePtr(stroke)
+							}
+						}
+					}
+				}
+			}
+			sCell.Paragraphs, sCell.Text = interopBuildSlideCellParagraphs(sheet, cell, st, opt)
+			rows[r][c] = sCell
+		}
+	}
+	return &SlideTable{
+		ColWidths:  colWidths,
+		RowHeights: rowHeights,
+		Rows:       rows,
+	}, nil
+}
+
+// CopyWordTableToSheet 将WordTable写入目标Excel工作表指定起点区域
+// 入参: dst 目标Excel工作表指针, src 源Word表格指针, startRow 目标起始0基行号, startCol 目标起始0基列号, opts 可选互转配置
+// 返回: error 参数或坐标越界错误
+func CopyWordTableToSheet(dst *Sheet, src *WordTable, startRow, startCol int, opts ...InteropOptions) error {
+	if dst == nil || src == nil {
+		return ErrNilArgument
+	}
+	if startRow < 0 || startCol < 0 {
+		return fmt.Errorf("%w: negative destination coordinate (%d,%d)", ErrOutOfRange, startRow, startCol)
+	}
+	if len(src.Rows) == 0 {
+		return nil
+	}
+	opt := interopResolveOptions(opts)
+	for c, w := range src.ColWidths {
+		if w > 0 {
+			_ = dst.SetColWidthPt(startCol+c, w)
+		}
+	}
+	for rIdx, wRow := range src.Rows {
+		if wRow.Height > 0 {
+			_ = dst.SetRowHeight(startRow+rIdx, wRow.Height)
+		}
+	}
+	_, _, placements, merges := interopResolveWordTableGrid(src)
+	for _, pl := range placements {
+		if pl.cell == nil || !pl.hasContent {
+			continue
+		}
+		dst.SetCell(startRow+pl.row, startCol+pl.col, interopWordCellToSheetCell(*pl.cell, opt))
+	}
+	if !opt.ExcludeMerges {
+		for _, mr := range merges {
+			if mr.StartRow < mr.EndRow || mr.StartCol < mr.EndCol {
+				_ = dst.MergeCells(startRow+mr.StartRow, startCol+mr.StartCol, startRow+mr.EndRow, startCol+mr.EndCol)
+			}
+		}
+	}
+	return nil
+}
+
+// CopySlideTableToSheet 将SlideTable写入目标Excel工作表指定起点区域
+// 入参: dst 目标Excel工作表指针, src 源幻灯片表格指针, startRow 目标起始0基行号, startCol 目标起始0基列号, opts 可选互转配置
+// 返回: error 参数或坐标越界错误
+func CopySlideTableToSheet(dst *Sheet, src *SlideTable, startRow, startCol int, opts ...InteropOptions) error {
+	if dst == nil || src == nil {
+		return ErrNilArgument
+	}
+	if startRow < 0 || startCol < 0 {
+		return fmt.Errorf("%w: negative destination coordinate (%d,%d)", ErrOutOfRange, startRow, startCol)
+	}
+	if len(src.Rows) == 0 {
+		return nil
+	}
+	opt := interopResolveOptions(opts)
+	nRows := len(src.Rows)
+	nCols := len(src.ColWidths)
+	for _, row := range src.Rows {
+		if len(row) > nCols {
+			nCols = len(row)
+		}
+	}
+	for c, w := range src.ColWidths {
+		if w > 0 {
+			_ = dst.SetColWidthPt(startCol+c, w)
+		}
+	}
+	for r, h := range src.RowHeights {
+		if h > 0 {
+			_ = dst.SetRowHeight(startRow+r, h)
+		}
+	}
+	if nCols == 0 {
+		return nil
+	}
+	merges := interopBuildSlideMergeGrid(src, nRows, nCols)
+	for r := 0; r < nRows; r++ {
+		for c := 0; c < len(src.Rows[r]); c++ {
+			sCell := src.Rows[r][c]
+			m := merges[r][c]
+			if sCell.Merged || m.isBody {
+				continue
+			}
+			dst.SetCell(startRow+r, startCol+c, interopSlideCellToSheetCell(sCell, opt))
+			if !opt.ExcludeMerges && m.isHead && (m.rowSpan > 1 || m.colSpan > 1) {
+				_ = dst.MergeCells(startRow+r, startCol+c, startRow+r+m.rowSpan-1, startCol+c+m.colSpan-1)
+			}
+		}
+	}
+	return nil
+}
+
+// CopyWordTableToSlideTable 将WordTable转换为原生SlideTable
+// 入参: src 源Word表格指针, opts 可选互转配置
+// 返回: *SlideTable 转换后的幻灯片表格指针, error 参数错误
+func CopyWordTableToSlideTable(src *WordTable, opts ...InteropOptions) (*SlideTable, error) {
+	if src == nil {
+		return nil, ErrNilArgument
+	}
+	opt := interopResolveOptions(opts)
+	if len(src.Rows) == 0 {
+		return &SlideTable{}, nil
+	}
+	nRows, nCols, placements, _ := interopResolveWordTableGrid(src)
+	if nCols == 0 {
+		return &SlideTable{}, nil
+	}
+	colWidths := make([]float64, nCols)
+	for c := 0; c < nCols; c++ {
+		if c < len(src.ColWidths) && src.ColWidths[c] > 0 {
+			colWidths[c] = src.ColWidths[c]
+		}
+	}
+	for _, pl := range placements {
+		if pl.cell != nil && pl.colSpan == 1 && pl.col >= 0 && pl.col < nCols && colWidths[pl.col] <= 0 && pl.cell.Width > 0 {
+			colWidths[pl.col] = pl.cell.Width
+		}
+	}
+	for c := 0; c < nCols; c++ {
+		if colWidths[c] <= 0 {
+			colWidths[c] = interopDefaultColWidthPt
+		}
+	}
+	rowHeights := make([]float64, nRows)
+	for r := 0; r < nRows; r++ {
+		if src.Rows[r].Height > 0 {
+			rowHeights[r] = src.Rows[r].Height
+		} else {
+			rowHeights[r] = interopDefaultRowHeightPt
+		}
+	}
+	slots := make([][]interopWordGridSlot, nRows)
+	for r := 0; r < nRows; r++ {
+		slots[r] = make([]interopWordGridSlot, nCols)
+	}
+	for _, pl := range placements {
+		if pl.row < 0 || pl.row >= nRows || pl.col < 0 || pl.col >= nCols {
+			continue
+		}
+		rs := max(pl.rowSpan, 1)
+		cs := max(pl.colSpan, 1)
+		if pl.row+rs > nRows {
+			rs = nRows - pl.row
+		}
+		if pl.col+cs > nCols {
+			cs = nCols - pl.col
+		}
+		slots[pl.row][pl.col] = interopWordGridSlot{
+			cell:    pl.cell,
+			isHead:  true,
+			rowSpan: rs,
+			colSpan: cs,
+			headRow: pl.row,
+			headCol: pl.col,
+		}
+		for dr := 0; dr < rs; dr++ {
+			for dc := 0; dc < cs; dc++ {
+				if dr == 0 && dc == 0 {
+					continue
+				}
+				slots[pl.row+dr][pl.col+dc] = interopWordGridSlot{
+					isBody:  true,
+					headRow: pl.row,
+					headCol: pl.col,
+				}
+			}
+		}
+	}
+	rows := make([][]SlideTableCell, nRows)
+	for r := 0; r < nRows; r++ {
+		rows[r] = make([]SlideTableCell, nCols)
+		for c := 0; c < nCols; c++ {
+			sl := slots[r][c]
+			if sl.isBody && !opt.ExcludeMerges {
+				rows[r][c] = SlideTableCell{RowSpan: 1, ColSpan: 1, Merged: true}
+				continue
+			}
+			if sl.isHead && sl.cell != nil {
+				sCell := interopWordCellToSlideCell(*sl.cell, opt)
+				if !opt.ExcludeMerges {
+					sCell.RowSpan = max(sl.rowSpan, 1)
+					sCell.ColSpan = max(sl.colSpan, 1)
+				}
+				rows[r][c] = sCell
+				continue
+			}
+			rows[r][c] = SlideTableCell{
+				RowSpan: 1,
+				ColSpan: 1,
+				VAlign:  "middle",
+				Padding: [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
+			}
+		}
+	}
+	out := &SlideTable{
+		ColWidths:  colWidths,
+		RowHeights: rowHeights,
+		Rows:       rows,
+		RTL:        src.RTL,
+	}
+	if !opt.ExcludeStyles && src.Look != nil {
+		out.FirstRow = src.Look.FirstRow
+		out.LastRow = src.Look.LastRow
+		out.FirstCol = src.Look.FirstCol
+		out.LastCol = src.Look.LastCol
+		out.BandRow = !src.Look.NoHBand
+		out.BandCol = !src.Look.NoVBand
+	}
+	return out, nil
+}
+
+// CopySlideTableToWordTable 将SlideTable转换为原生WordTable
+// 入参: src 源幻灯片表格指针, opts 可选互转配置
+// 返回: *WordTable 转换后的Word表格指针, error 参数错误
+func CopySlideTableToWordTable(src *SlideTable, opts ...InteropOptions) (*WordTable, error) {
+	if src == nil {
+		return nil, ErrNilArgument
+	}
+	opt := interopResolveOptions(opts)
+	nRows := len(src.Rows)
+	if nRows == 0 {
+		return &WordTable{}, nil
+	}
+	nCols := len(src.ColWidths)
+	for _, row := range src.Rows {
+		if len(row) > nCols {
+			nCols = len(row)
+		}
+	}
+	if nCols == 0 {
+		return &WordTable{}, nil
+	}
+	colWidths := make([]float64, nCols)
+	totalW := 0.0
+	for c := 0; c < nCols; c++ {
+		w := interopDefaultColWidthPt
+		if c < len(src.ColWidths) && src.ColWidths[c] > 0 {
+			w = src.ColWidths[c]
+		}
+		colWidths[c] = w
+		totalW += w
+	}
+	var merges [][]interopMergeAnchor
+	if !opt.ExcludeMerges {
+		merges = interopBuildSlideMergeGrid(src, nRows, nCols)
+	}
+	rows := make([]WordTableRow, nRows)
+	for r := 0; r < nRows; r++ {
+		rowH := interopDefaultRowHeightPt
+		if r < len(src.RowHeights) && src.RowHeights[r] > 0 {
+			rowH = src.RowHeights[r]
+		}
+		wRow := WordTableRow{
+			Height: rowH,
+		}
+		for c := 0; c < nCols; {
+			spanC := 1
+			spanR := 1
+			vMergeCont := false
+			if merges != nil {
+				m := merges[r][c]
+				if m.isBody && m.headRow == r {
+					c++
+					continue
+				}
+				if m.isHead {
+					spanC = max(m.colSpan, 1)
+					spanR = max(m.rowSpan, 1)
+				} else if m.isBody && m.headCol == c && merges[m.headRow][m.headCol].isHead {
+					spanC = max(merges[m.headRow][m.headCol].colSpan, 1)
+					vMergeCont = true
+				} else if m.isBody {
+					c++
+					continue
+				}
+			}
+			cellW := 0.0
+			for dc := 0; dc < spanC && c+dc < nCols; dc++ {
+				cellW += colWidths[c+dc]
+			}
+			var sCell SlideTableCell
+			if c < len(src.Rows[r]) {
+				sCell = src.Rows[r][c]
+			}
+			pad := [4]float64{2.5, 4.0, 2.5, 4.0}
+			hasPad := [4]bool{true, true, true, true}
+			for pi := 0; pi < 4; pi++ {
+				if sCell.Padding[pi] > 0 {
+					pad[pi] = sCell.Padding[pi]
+				}
+			}
+			wCell := WordTableCell{
+				Width:          cellW,
+				WidthType:      "dxa",
+				ColSpan:        spanC,
+				RowSpan:        spanR,
+				VMergeContinue: vMergeCont,
+				Padding:        pad,
+				HasPadding:     hasPad,
+			}
+			if !opt.ExcludeStyles {
+				wCell.VAlign = interopNormalizeVAlignWord(sCell.VAlign)
+				if !sCell.NoFill {
+					if sCell.FillPaint != nil && sCell.FillPaint.Kind != ScenePaintNone {
+						wCell.ShadingPaint = cloneScenePaintPtr(sCell.FillPaint)
+						if sCell.Fill != nil {
+							fc := *sCell.Fill
+							wCell.Shading = &fc
+						} else if sCell.FillPaint.Kind == ScenePaintSolid {
+							fc := sCell.FillPaint.Color
+							wCell.Shading = &fc
+						} else if len(sCell.FillPaint.Stops) > 0 {
+							fc := sCell.FillPaint.Stops[0].Color
+							wCell.Shading = &fc
+						}
+					} else if sCell.Fill != nil {
+						fc := *sCell.Fill
+						wCell.Shading = &fc
+						sp := SolidScenePaint(fc)
+						wCell.ShadingPaint = &sp
+					}
+				}
+			}
+			if !opt.ExcludeBorders {
+				for b := 0; b < 4; b++ {
+					if sCell.Borders[b] != nil {
+						wCell.Borders[b] = cloneSceneStrokePtr(sCell.Borders[b])
+						wCell.ExplicitBorders[b] = true
+						wCell.BorderStyles[b] = interopStrokeToWordBorderStyle(sCell.Borders[b])
+					}
+				}
+				if sCell.DiagTLBR != nil {
+					wCell.DiagTLBR = cloneSceneStrokePtr(sCell.DiagTLBR)
+					wCell.DiagTLBRStyle = interopStrokeToWordBorderStyle(sCell.DiagTLBR)
+				}
+				if sCell.DiagBLTR != nil {
+					wCell.DiagBLTR = cloneSceneStrokePtr(sCell.DiagBLTR)
+					wCell.DiagBLTRStyle = interopStrokeToWordBorderStyle(sCell.DiagBLTR)
+				}
+			}
+			if !vMergeCont && !(opt.ExcludeMerges && sCell.Merged) {
+				wCell.Blocks = interopSlideCellToWordBlocks(sCell, opt)
+			} else {
+				wCell.Blocks = []WordBlock{{Kind: "paragraph", Paragraph: &WordParagraph{}}}
+			}
+			wRow.Cells = append(wRow.Cells, wCell)
+			c += spanC
+		}
+		rows[r] = wRow
+	}
+	out := &WordTable{
+		ColWidths:         colWidths,
+		Rows:              rows,
+		Width:             totalW,
+		WidthType:         "dxa",
+		LayoutFixed:       true,
+		HasLayout:         true,
+		RTL:               src.RTL,
+		DefaultPadding:    [4]float64{2.5, 4.0, 2.5, 4.0},
+		HasDefaultPadding: [4]bool{true, true, true, true},
+	}
+	if !opt.ExcludeStyles && (src.FirstRow || src.LastRow || src.FirstCol || src.LastCol || src.BandRow || src.BandCol) {
+		out.Look = &WordTableLook{
+			FirstRow: src.FirstRow,
+			LastRow:  src.LastRow,
+			FirstCol: src.FirstCol,
+			LastCol:  src.LastCol,
+			NoHBand:  !src.BandRow,
+			NoVBand:  !src.BandCol,
+		}
+	}
+	return out, nil
+}
+
+// CopyChartToWord 将Chart深拷贝并清除过期源包快照后插入目标WordDocument，返回包含该图表的WordParagraph指针
+// 入参: dst 目标Word文档指针（不可为nil）, src 源图表指针（不可为nil）, opts 可选互转配置
+// 返回: *WordParagraph 包含原生WordChart的段落指针, error 参数错误
+func CopyChartToWord(dst *WordDocument, src *Chart, opts ...InteropOptions) (*WordParagraph, error) {
+	if dst == nil || src == nil {
+		return nil, ErrNilArgument
+	}
+	opt := interopResolveOptions(opts)
+	cloned := interopPrepareChart(src, opt)
+	return dst.AddChart(cloned, interopDefaultChartWPt, interopDefaultChartHPt), nil
+}
+
+// CopyChartToSlide 将Chart深拷贝并清除过期源包快照后添加到目标幻灯片指定位置，返回新增图表SlideElement指针
+// 入参: dst 目标幻灯片指针（不可为nil）, src 源图表指针（不可为nil）, bounds 图表包围盒（为空时采用默认尺寸）, opts 可选互转配置
+// 返回: *SlideElement 新增的Kind为"chart"幻灯片元素指针, error 参数错误
+func CopyChartToSlide(dst *Slide, src *Chart, bounds gfxgo.Rect, opts ...InteropOptions) (*SlideElement, error) {
+	if dst == nil || src == nil {
+		return nil, ErrNilArgument
+	}
+	if bounds.Empty() {
+		bounds = gfxgo.RectXYWH(interopDefaultSlideChartX, interopDefaultSlideChartY, interopDefaultSlideChartW, interopDefaultSlideChartH)
+	}
+	opt := interopResolveOptions(opts)
+	cloned := interopPrepareChart(src, opt)
+	return dst.AddChart(bounds, cloned), nil
+}
+
+// CopyChartToSheet 将Chart深拷贝并清除过期源包快照后锚定写入目标Excel工作表指定单元格矩形区域
+// 入参: dst 目标工作表指针（不可为nil）, src 源图表指针（不可为nil）, fromRow 起始0基行号, fromCol 起始0基列号, toRow 结束0基行号, toCol 结束0基列号, opts 可选互转配置
+// 返回: error 参数或坐标越界错误
+func CopyChartToSheet(dst *Sheet, src *Chart, fromRow, fromCol, toRow, toCol int, opts ...InteropOptions) error {
+	if dst == nil || src == nil {
+		return ErrNilArgument
+	}
+	r0, c0, r1, c1, ok := interopNormalizeRange(fromRow, fromCol, toRow, toCol)
+	if !ok {
+		return fmt.Errorf("%w: negative chart anchor coordinate (%d,%d)-(%d,%d)", ErrOutOfRange, fromRow, fromCol, toRow, toCol)
+	}
+	opt := interopResolveOptions(opts)
+	cloned := interopPrepareChart(src, opt)
+	name := strings.TrimSpace(cloned.Title)
+	if name == "" {
+		name = "Chart"
+	}
+	dst.AddChart(SheetChart{
+		Name:    name,
+		FromRow: r0,
+		FromCol: c0,
+		ToRow:   r1,
+		ToCol:   c1,
+		Chart:   cloned,
+	})
+	return nil
+}
+
+// interopResolveOptions 合并可变InteropOptions参数切片，零参时返回默认全保留配置
+// 入参: opts 可选互转配置切片
+// 返回: InteropOptions 合并后的配置
+func interopResolveOptions(opts []InteropOptions) InteropOptions {
+	var out InteropOptions
+	for _, o := range opts {
+		out.ExcludeStyles = out.ExcludeStyles || o.ExcludeStyles
+		out.ExcludeBorders = out.ExcludeBorders || o.ExcludeBorders
+		out.ExcludeMerges = out.ExcludeMerges || o.ExcludeMerges
+		out.CopyFormulas = out.CopyFormulas || o.CopyFormulas
+	}
+	return out
+}
+
+// interopPrepareChart 深拷贝Chart并按InteropOptions清理过期包快照、样式、边框与公式引用
+// 入参: src 源图表指针, opt 互转配置
+// 返回: *Chart 清理后的独立Chart副本
+func interopPrepareChart(src *Chart, opt InteropOptions) *Chart {
+	cloned := cloneChartPtr(src)
+	cloned.RawXML = nil
+	cloned.ExternalWorkbook = nil
+	if opt.ExcludeStyles {
+		cloned.StyleID = 0
+		cloned.StyleXML = nil
+		cloned.ColorStyleXML = nil
+		cloned.Background = nil
+		cloned.PlotBackground = nil
+		cloned.TitleStyle = nil
+		cloned.Legend.Fill = nil
+		cloned.Legend.TextStyle = nil
+		for i := range cloned.Series {
+			cloned.Series[i].Fill = nil
+			cloned.Series[i].InvertFill = nil
+			cloned.Series[i].MarkerFill = nil
+		}
+	}
+	if opt.ExcludeBorders {
+		cloned.Border = nil
+		cloned.PlotBorder = nil
+		cloned.Legend.Stroke = nil
+		cloned.CategoryAxis.Stroke = nil
+		cloned.ValueAxis.Stroke = nil
+		if cloned.SecondaryCategoryAxis != nil {
+			cloned.SecondaryCategoryAxis.Stroke = nil
+		}
+		if cloned.SecondaryValueAxis != nil {
+			cloned.SecondaryValueAxis.Stroke = nil
+		}
+		if cloned.DepthAxis != nil {
+			cloned.DepthAxis.Stroke = nil
+		}
+		for i := range cloned.Series {
+			cloned.Series[i].Stroke = nil
+			cloned.Series[i].MarkerStroke = nil
+		}
+	}
+	if !opt.CopyFormulas {
+		if cloned.Title != "" {
+			cloned.TitleFormula = ""
+		}
+		if cloned.CategoryAxis.Title != "" {
+			cloned.CategoryAxis.TitleFormula = ""
+		}
+		if cloned.ValueAxis.Title != "" {
+			cloned.ValueAxis.TitleFormula = ""
+		}
+		if cloned.SecondaryCategoryAxis != nil && cloned.SecondaryCategoryAxis.Title != "" {
+			cloned.SecondaryCategoryAxis.TitleFormula = ""
+		}
+		if cloned.SecondaryValueAxis != nil && cloned.SecondaryValueAxis.Title != "" {
+			cloned.SecondaryValueAxis.TitleFormula = ""
+		}
+		if cloned.DepthAxis != nil && cloned.DepthAxis.Title != "" {
+			cloned.DepthAxis.TitleFormula = ""
+		}
+		for i := range cloned.Series {
+			s := &cloned.Series[i]
+			if s.Name != "" {
+				s.NameFormula = ""
+			}
+			if len(s.Categories) > 0 || len(s.CategoryLevels) > 0 {
+				s.CategoryFormula = ""
+			}
+			if len(s.Values) > 0 {
+				s.ValueFormula = ""
+			}
+			if len(s.XValues) > 0 {
+				s.XFormula = ""
+			}
+			if len(s.BubbleSizes) > 0 {
+				s.BubbleFormula = ""
+			}
+			if len(s.CustomDataLabels) > 0 {
+				s.DataLabelsRange = ""
+			}
+		}
+	}
+	return cloned
+}
+
+// interopNormalizeRange 规范化选区起止行列并校验非负合法性
+// 入参: r0 起始行, c0 起始列, r1 结束行, c1 结束列
+// 返回: int 最小行, int 最小列, int 最大行, int 最大列, bool 是否合法
+func interopNormalizeRange(r0, c0, r1, c1 int) (int, int, int, int, bool) {
+	if r0 > r1 {
+		r0, r1 = r1, r0
+	}
+	if c0 > c1 {
+		c0, c1 = c1, c0
+	}
+	if r0 < 0 || c0 < 0 {
+		return 0, 0, 0, 0, false
+	}
+	return r0, c0, r1, c1, true
+}
+
+// interopSheetContentBounds 计算工作表实际存在单元格数据或合并区域的真实行列上界
+// 入参: sheet 源工作表指针
+// 返回: int 最大有内容行号, int 最大有内容列号, bool 是否存在任意内容或合并区域
+func interopSheetContentBounds(sheet *Sheet) (int, int, bool) {
+	if sheet == nil {
+		return 0, 0, false
+	}
+	maxR, maxC := -1, -1
+	for r, cols := range sheet.Rows {
+		if r < 0 || len(cols) == 0 {
+			continue
+		}
+		for c, cell := range cols {
+			if c < 0 {
+				continue
+			}
+			if cell.Type == CellEmpty && cell.Text == "" && cell.Raw == "" && cell.Formula == "" && len(cell.RichText) == 0 && cell.Style == nil && cell.LinkURI == "" {
+				continue
+			}
+			if r > maxR {
+				maxR = r
+			}
+			if c > maxC {
+				maxC = c
+			}
+		}
+	}
+	for _, m := range sheet.Merges {
+		mr1 := max(m.StartRow, m.EndRow)
+		mc1 := max(m.StartCol, m.EndCol)
+		if mr1 >= 0 && mc1 >= 0 {
+			if mr1 > maxR {
+				maxR = mr1
+			}
+			if mc1 > maxC {
+				maxC = mc1
+			}
+		}
+	}
+	if maxR < 0 || maxC < 0 {
+		return 0, 0, false
+	}
+	return maxR, maxC, true
+}
+
+// interopClampRangeToSheet 规范化选区并对超出工作表真实数据或合并边界的超大选区执行防OOM安全裁剪
+// 入参: sheet 源工作表指针, rng 目标选区范围
+// 返回: int 裁剪后起始行, int 裁剪后起始列, int 裁剪后结束行, int 裁剪后结束列, error 选区非法或无有效区域错误
+func interopClampRangeToSheet(sheet *Sheet, rng CellRange) (int, int, int, int, error) {
+	r0, c0, r1, c1, ok := interopNormalizeRange(rng.StartRow, rng.StartCol, rng.EndRow, rng.EndCol)
+	if !ok {
+		return 0, 0, 0, 0, fmt.Errorf("%w: negative cell range (%d,%d)-(%d,%d)", ErrOutOfRange, rng.StartRow, rng.StartCol, rng.EndRow, rng.EndCol)
+	}
+	nRows := int64(r1 - r0 + 1)
+	nCols := int64(c1 - c0 + 1)
+	if nRows > 1024 || nCols > 256 || nRows*nCols > 65536 {
+		maxR, maxC, hasContent := interopSheetContentBounds(sheet)
+		if !hasContent {
+			return 0, 0, 0, 0, fmt.Errorf("%w: empty sheet for huge range", ErrOutOfRange)
+		}
+		if r1 > maxR {
+			r1 = maxR
+		}
+		if c1 > maxC {
+			c1 = maxC
+		}
+		if r0 > r1 || c0 > c1 {
+			return 0, 0, 0, 0, fmt.Errorf("%w: range outside sheet content bounds", ErrOutOfRange)
+		}
+	}
+	return r0, c0, r1, c1, nil
+}
+
+// interopBuildSheetMergeGrid 将工作表合并区域裁剪并展开为目标选区内的局部二维合并网格，自动跳过重叠合并区确保所有头格跨度>=1
+// 入参: sheet 源工作表指针, r0 选区首行, c0 选区首列, r1 选区末行, c1 选区末列
+// 返回: [][]interopMergeAnchor 局部行列尺寸的合并信息二维表
+func interopBuildSheetMergeGrid(sheet *Sheet, r0, c0, r1, c1 int) [][]interopMergeAnchor {
+	nRows := r1 - r0 + 1
+	nCols := c1 - c0 + 1
+	grid := make([][]interopMergeAnchor, nRows)
+	for r := range grid {
+		grid[r] = make([]interopMergeAnchor, nCols)
+	}
+	for _, m := range sheet.Merges {
+		sr, sc := m.StartRow, m.StartCol
+		er, ec := m.EndRow, m.EndCol
+		if sr > er {
+			sr, er = er, sr
+		}
+		if sc > ec {
+			sc, ec = ec, sc
+		}
+		mr0 := max(sr, r0)
+		mc0 := max(sc, c0)
+		mr1 := min(er, r1)
+		mc1 := min(ec, c1)
+		if mr0 > mr1 || mc0 > mc1 {
+			continue
+		}
+		lr0, lc0 := mr0-r0, mc0-c0
+		lr1, lc1 := mr1-r0, mc1-c0
+		overlap := false
+		for r := lr0; r <= lr1 && !overlap; r++ {
+			for c := lc0; c <= lc1; c++ {
+				if grid[r][c].isHead || grid[r][c].isBody {
+					overlap = true
+					break
+				}
+			}
+		}
+		if overlap {
+			continue
+		}
+		grid[lr0][lc0] = interopMergeAnchor{
+			rowSpan: lr1 - lr0 + 1,
+			colSpan: lc1 - lc0 + 1,
+			isHead:  true,
+			headRow: lr0,
+			headCol: lc0,
+		}
+		for r := lr0; r <= lr1; r++ {
+			for c := lc0; c <= lc1; c++ {
+				if r == lr0 && c == lc0 {
+					continue
+				}
+				grid[r][c] = interopMergeAnchor{
+					isBody:  true,
+					headRow: lr0,
+					headCol: lc0,
+				}
+			}
+		}
+	}
+	return grid
+}
+
+// interopBuildSlideMergeGrid 将SlideTable的合并跨度展开为无重叠的局部二维合并网格，确保所有头格跨度>=1且不越界
+// 入参: src 源幻灯片表格指针, nRows 表格总行数, nCols 表格总列数
+// 返回: [][]interopMergeAnchor 局部行列尺寸的合并信息二维表
+func interopBuildSlideMergeGrid(src *SlideTable, nRows, nCols int) [][]interopMergeAnchor {
+	grid := make([][]interopMergeAnchor, nRows)
+	for r := range grid {
+		grid[r] = make([]interopMergeAnchor, nCols)
+	}
+	for r := 0; r < nRows && r < len(src.Rows); r++ {
+		for c := 0; c < nCols && c < len(src.Rows[r]); c++ {
+			sCell := src.Rows[r][c]
+			if sCell.Merged || grid[r][c].isHead || grid[r][c].isBody {
+				continue
+			}
+			rs := max(sCell.RowSpan, 1)
+			cs := max(sCell.ColSpan, 1)
+			if r+rs > nRows {
+				rs = nRows - r
+			}
+			if c+cs > nCols {
+				cs = nCols - c
+			}
+			if rs == 1 && cs == 1 {
+				continue
+			}
+			overlap := false
+			for dr := 0; dr < rs && !overlap; dr++ {
+				for dc := 0; dc < cs; dc++ {
+					if grid[r+dr][c+dc].isHead || grid[r+dr][c+dc].isBody {
+						overlap = true
+						break
+					}
+				}
+			}
+			if overlap {
+				continue
+			}
+			grid[r][c] = interopMergeAnchor{
+				rowSpan: rs,
+				colSpan: cs,
+				isHead:  true,
+				headRow: r,
+				headCol: c,
+			}
+			for dr := 0; dr < rs; dr++ {
+				for dc := 0; dc < cs; dc++ {
+					if dr == 0 && dc == 0 {
+						continue
+					}
+					grid[r+dr][c+dc] = interopMergeAnchor{
+						isBody:  true,
+						headRow: r,
+						headCol: c,
+					}
+				}
+			}
+		}
+	}
+	return grid
+}
+
+// interopResolveWordTableGrid 解析WordTable的GridBefore、RowSpan与VMergeContinue为规范二维放置列表与合并区间切片
+// 入参: src 源Word表格指针
+// 返回: int 总行数, int 总列数, []interopWordGridPlacement 放置列表, []CellRange 局部0基合并区间切片
+func interopResolveWordTableGrid(src *WordTable) (int, int, []interopWordGridPlacement, []CellRange) {
+	nRows := len(src.Rows)
+	if nRows == 0 {
+		return 0, 0, nil, nil
+	}
+	type vMergeTrack struct {
+		startRow int
+		colSpan  int
+		placeIdx int
+	}
+	activeVMerge := make(map[int]*vMergeTrack)
+	occupied := make(map[int]map[int]bool)
+	rsSpanStart := make(map[int]map[int]int)
+	markOcc := func(r, c int) {
+		if occupied[r] == nil {
+			occupied[r] = make(map[int]bool)
+		}
+		occupied[r][c] = true
+	}
+	tableCols := len(src.ColWidths)
+	for _, r := range src.Rows {
+		rc := max(r.GridBefore, 0)
+		for _, c := range r.Cells {
+			rc += max(c.ColSpan, 1)
+		}
+		if rc > tableCols {
+			tableCols = rc
+		}
+	}
+	var placements []interopWordGridPlacement
+	var pendingMerges []CellRange
+	closeActiveOverlap := func(fromCol, toCol, endRow int) {
+		for cKey, tr := range activeVMerge {
+			if cKey+tr.colSpan > fromCol && cKey < toCol {
+				spanR := max(endRow-tr.startRow+1, 1)
+				if tr.placeIdx >= 0 && tr.placeIdx < len(placements) {
+					placements[tr.placeIdx].rowSpan = spanR
+				}
+				if tr.startRow < endRow || tr.colSpan > 1 {
+					pendingMerges = append(pendingMerges, CellRange{
+						StartRow: tr.startRow,
+						StartCol: cKey,
+						EndRow:   endRow,
+						EndCol:   cKey + tr.colSpan - 1,
+					})
+				}
+				delete(activeVMerge, cKey)
+			}
+		}
+	}
+	maxCols := tableCols
+	for rIdx := range src.Rows {
+		wRow := &src.Rows[rIdx]
+		colCur := max(wRow.GridBefore, 0)
+		rowSpanOccCols := 0
+		for _, sp := range rsSpanStart[rIdx] {
+			rowSpanOccCols += sp
+		}
+		rowCellsCols := colCur
+		for _, c := range wRow.Cells {
+			rowCellsCols += max(c.ColSpan, 1)
+		}
+		rowOmittedRS := rowSpanOccCols > 0 && rowCellsCols+rowSpanOccCols <= tableCols
+		rowSeenCols := make(map[int]bool)
+		for cIdx := range wRow.Cells {
+			wCell := &wRow.Cells[cIdx]
+			cs := max(wCell.ColSpan, 1)
+			rs := max(wCell.RowSpan, 1)
+			if wCell.VMergeContinue {
+				if rowOmittedRS {
+					for occupied[rIdx] != nil && occupied[rIdx][colCur] {
+						colCur++
+					}
+				} else {
+					for occupied[rIdx] != nil && occupied[rIdx][colCur] && (rsSpanStart[rIdx] == nil || rsSpanStart[rIdx][colCur] == 0) {
+						colCur++
+					}
+					if rsSpanStart[rIdx] != nil && rsSpanStart[rIdx][colCur] > 0 {
+						delete(rsSpanStart[rIdx], colCur)
+						colCur += cs
+						continue
+					}
+				}
+				if tr, ok := activeVMerge[colCur]; ok && tr.colSpan == cs {
+					rowSeenCols[colCur] = true
+					for dc := 0; dc < cs; dc++ {
+						markOcc(rIdx, colCur+dc)
+					}
+					if colCur+cs > maxCols {
+						maxCols = colCur + cs
+					}
+					colCur += cs
+					continue
+				}
+				closeActiveOverlap(colCur, colCur+cs, rIdx-1)
+				effCS := 0
+				for effCS < cs && (occupied[rIdx] == nil || !occupied[rIdx][colCur+effCS]) {
+					effCS++
+				}
+				if effCS > 0 {
+					for dc := 0; dc < effCS; dc++ {
+						markOcc(rIdx, colCur+dc)
+					}
+					if colCur+effCS > maxCols {
+						maxCols = colCur + effCS
+					}
+					if effCS > 1 {
+						pendingMerges = append(pendingMerges, CellRange{
+							StartRow: rIdx,
+							StartCol: colCur,
+							EndRow:   rIdx,
+							EndCol:   colCur + effCS - 1,
+						})
+					}
+					hasContent := strings.TrimSpace(docxBlocksPlainText(wCell.Blocks)) != ""
+					if hasContent || effCS > 1 {
+						placements = append(placements, interopWordGridPlacement{
+							row:        rIdx,
+							col:        colCur,
+							rowSpan:    1,
+							colSpan:    effCS,
+							cell:       wCell,
+							hasContent: hasContent,
+						})
+					}
+				}
+				colCur += cs
+				continue
+			}
+			for occupied[rIdx] != nil && occupied[rIdx][colCur] {
+				colCur++
+			}
+			effCS := 0
+			for effCS < cs && (occupied[rIdx] == nil || !occupied[rIdx][colCur+effCS]) {
+				effCS++
+			}
+			if effCS == 0 {
+				effCS = 1
+			}
+			closeActiveOverlap(colCur, colCur+effCS, rIdx-1)
+			effRS := min(rs, nRows-rIdx)
+			if effRS < 1 {
+				effRS = 1
+			}
+			placeIdx := len(placements)
+			placements = append(placements, interopWordGridPlacement{
+				row:        rIdx,
+				col:        colCur,
+				rowSpan:    effRS,
+				colSpan:    effCS,
+				cell:       wCell,
+				hasContent: true,
+			})
+			if effRS > 1 {
+				for dr := 0; dr < effRS; dr++ {
+					if dr > 0 {
+						if rsSpanStart[rIdx+dr] == nil {
+							rsSpanStart[rIdx+dr] = make(map[int]int)
+						}
+						rsSpanStart[rIdx+dr][colCur] = effCS
+					}
+					for dc := 0; dc < effCS; dc++ {
+						markOcc(rIdx+dr, colCur+dc)
+					}
+				}
+				pendingMerges = append(pendingMerges, CellRange{
+					StartRow: rIdx,
+					StartCol: colCur,
+					EndRow:   rIdx + effRS - 1,
+					EndCol:   colCur + effCS - 1,
+				})
+			} else {
+				activeVMerge[colCur] = &vMergeTrack{startRow: rIdx, colSpan: effCS, placeIdx: placeIdx}
+				rowSeenCols[colCur] = true
+				for dc := 0; dc < effCS; dc++ {
+					markOcc(rIdx, colCur+dc)
+				}
+			}
+			if colCur+effCS > maxCols {
+				maxCols = colCur + effCS
+			}
+			colCur += cs
+		}
+		for cKey, tr := range activeVMerge {
+			if !rowSeenCols[cKey] {
+				spanR := max(rIdx-tr.startRow, 1)
+				if tr.placeIdx >= 0 && tr.placeIdx < len(placements) {
+					placements[tr.placeIdx].rowSpan = spanR
+				}
+				if tr.startRow < rIdx-1 || tr.colSpan > 1 {
+					pendingMerges = append(pendingMerges, CellRange{
+						StartRow: tr.startRow,
+						StartCol: cKey,
+						EndRow:   rIdx - 1,
+						EndCol:   cKey + tr.colSpan - 1,
+					})
+				}
+				delete(activeVMerge, cKey)
+			}
+		}
+	}
+	lastRow := nRows - 1
+	for cKey, tr := range activeVMerge {
+		spanR := max(lastRow-tr.startRow+1, 1)
+		if tr.placeIdx >= 0 && tr.placeIdx < len(placements) {
+			placements[tr.placeIdx].rowSpan = spanR
+		}
+		if tr.startRow < lastRow || tr.colSpan > 1 {
+			pendingMerges = append(pendingMerges, CellRange{
+				StartRow: tr.startRow,
+				StartCol: cKey,
+				EndRow:   lastRow,
+				EndCol:   cKey + tr.colSpan - 1,
+			})
+		}
+	}
+	return nRows, maxCols, placements, pendingMerges
+}
+
+// interopExcelHAlignToAlign 将Excel水平对齐值映射为Word/PPTX通用水平对齐标识
+// 入参: ha Excel水平对齐名, cellType 单元格数据类型
+// 返回: string 规范化水平对齐名(left/center/right/justify)
+func interopExcelHAlignToAlign(ha string, cellType CellValueType) string {
+	switch strings.ToLower(strings.TrimSpace(ha)) {
+	case "left":
+		return "left"
+	case "center", "centercontinuous":
+		return "center"
+	case "right":
+		return "right"
+	case "justify", "distributed":
+		return "justify"
+	default:
+		if cellType == CellNumber {
+			return "right"
+		}
+		if cellType == CellBool {
+			return "center"
+		}
+		return "left"
+	}
+}
+
+// interopNormalizeHAlign 将Word/PPTX各类水平对齐别名规范化为left/center/right/justify
+// 入参: ha 原始水平对齐名
+// 返回: string 规范化水平对齐名，无法识别时返回空串
+func interopNormalizeHAlign(ha string) string {
+	switch strings.ToLower(strings.TrimSpace(ha)) {
+	case "l", "left":
+		return "left"
+	case "ctr", "center":
+		return "center"
+	case "r", "right":
+		return "right"
+	case "just", "justify", "dist", "distributed", "both":
+		return "justify"
+	default:
+		return ""
+	}
+}
+
+// interopExcelVAlignToWord 将Excel垂直对齐值映射为Word单元格对齐标识
+// 入参: va Excel垂直对齐名
+// 返回: string Word垂直对齐名(top/center/bottom)
+func interopExcelVAlignToWord(va string) string {
+	switch strings.ToLower(strings.TrimSpace(va)) {
+	case "top":
+		return "top"
+	case "bottom":
+		return "bottom"
+	default:
+		return "center"
+	}
+}
+
+// interopExcelVAlignToSlide 将Excel垂直对齐值映射为PPTX表格单元格对齐标识
+// 入参: va Excel垂直对齐名
+// 返回: string PPTX垂直对齐名(top/middle/bottom)
+func interopExcelVAlignToSlide(va string) string {
+	switch strings.ToLower(strings.TrimSpace(va)) {
+	case "top":
+		return "top"
+	case "bottom":
+		return "bottom"
+	default:
+		return "middle"
+	}
+}
+
+// interopNormalizeVAlignWord 将PPTX/通用垂直对齐名映射为Word垂直对齐标识
+// 入参: va 原始垂直对齐名
+// 返回: string Word垂直对齐名(top/center/bottom)
+func interopNormalizeVAlignWord(va string) string {
+	switch strings.ToLower(strings.TrimSpace(va)) {
+	case "t", "top":
+		return "top"
+	case "b", "bottom":
+		return "bottom"
+	default:
+		return "center"
+	}
+}
+
+// interopNormalizeVAlignSlide 将Word/通用垂直对齐名映射为PPTX垂直对齐标识
+// 入参: va 原始垂直对齐名
+// 返回: string PPTX垂直对齐名(top/middle/bottom)
+func interopNormalizeVAlignSlide(va string) string {
+	switch strings.ToLower(strings.TrimSpace(va)) {
+	case "t", "top":
+		return "top"
+	case "b", "bottom":
+		return "bottom"
+	default:
+		return "middle"
+	}
+}
+
+// interopExcelBorderStyleToWord 将Excel边框样式名映射为Word边框样式名
+// 入参: sty 小写Excel边框样式名
+// 返回: string Word/DrawingML边框样式名
+func interopExcelBorderStyleToWord(sty string) string {
+	switch sty {
+	case "double":
+		return "double"
+	case "dashed", "mediumdashed":
+		return "dashed"
+	case "dotted":
+		return "dotted"
+	case "dashdot", "mediumdashdot", "slantdashdot":
+		return "dotDash"
+	case "dashdotdot", "mediumdashdotdot":
+		return "dotDotDash"
+	default:
+		return "single"
+	}
+}
+
+// interopStrokeToWordBorderStyle 根据SceneStroke虚线样式推导Word边框样式名
+// 入参: st 源描边指针
+// 返回: string Word边框样式名
+func interopStrokeToWordBorderStyle(st *SceneStroke) string {
+	if st == nil {
+		return ""
+	}
+	if len(st.Dash) >= 6 {
+		return "dotDotDash"
+	}
+	if len(st.Dash) == 4 {
+		return "dotDash"
+	}
+	if len(st.Dash) == 2 {
+		if st.Dash[0] <= st.Width*1.5 {
+			return "dotted"
+		}
+		return "dashed"
+	}
+	return "single"
+}
+
+// interopStrokeToCellBorder 将Word/PPTX SceneStroke转换为Excel CellBorder定义
+// 入参: st 源描边指针, wStyle 可选Word边框样式名
+// 返回: *CellBorder 转换后的Excel边框指针
+func interopStrokeToCellBorder(st *SceneStroke, wStyle string) *CellBorder {
+	if st == nil || st.Paint.Kind == ScenePaintNone || st.Width <= 0 {
+		return nil
+	}
+	col := st.Paint.Color
+	style := "thin"
+	lowW := strings.ToLower(strings.TrimSpace(wStyle))
+	switch {
+	case lowW == "double":
+		style = "double"
+	case lowW == "dotted":
+		style = "dotted"
+	case lowW == "dashed" || len(st.Dash) == 2:
+		if st.Width >= 1.4 {
+			style = "mediumDashed"
+		} else {
+			style = "dashed"
+		}
+	case lowW == "dotdash" || len(st.Dash) == 4:
+		style = "dashDot"
+	case lowW == "dotdotdash" || len(st.Dash) >= 6:
+		style = "dashDotDot"
+	case st.Width >= 2.0:
+		style = "thick"
+	case st.Width >= 1.3:
+		style = "medium"
+	case st.Width <= 0.45:
+		style = "hair"
+	}
+	return &CellBorder{
+		Style: style,
+		Color: &col,
+	}
+}
+
+// interopSheetFormulaText 判断单元格是否存在可复制公式并返回带前导等号的公式文本
+// 入参: cell 源Excel单元格, opt 互转配置
+// 返回: string 带等号公式文本, bool 是否按公式输出
+func interopSheetFormulaText(cell Cell, opt InteropOptions) (string, bool) {
+	if !opt.CopyFormulas {
+		return "", false
+	}
+	f := strings.TrimSpace(cell.Formula)
+	if f == "" {
+		return "", false
+	}
+	return "=" + strings.TrimPrefix(f, "="), true
+}
+
+// interopBuildWordCellBlocks 从Excel单元格构造WordBlock切片并按InteropOptions控制样式与公式
+// 入参: sheet 源工作表指针, cell 单元格值, st 生效单元格样式, opt 互转配置
+// 返回: []WordBlock 转换后的Word单元格块内容切片
+func interopBuildWordCellBlocks(sheet *Sheet, cell Cell, st *CellStyle, opt InteropOptions) []WordBlock {
+	formulaTxt, useFormula := interopSheetFormulaText(cell, opt)
+	if opt.ExcludeStyles {
+		txt := formulaTxt
+		if !useFormula {
+			if len(cell.RichText) > 0 {
+				var sb strings.Builder
+				for _, rr := range cell.RichText {
+					sb.WriteString(rr.Text)
+				}
+				txt = sb.String()
+			} else {
+				fmtCell := cell
+				if fmtCell.Style == nil {
+					fmtCell.Style = st
+				}
+				txt = FormatCellValue(fmtCell, sheet != nil && sheet.date1904)
+			}
+		}
+		lines := strings.Split(txt, "\n")
+		blocks := make([]WordBlock, 0, len(lines))
+		for _, ln := range lines {
+			blocks = append(blocks, WordBlock{
+				Kind: "paragraph",
+				Paragraph: &WordParagraph{
+					Runs: []WordRun{{Text: ln, LinkURI: cell.LinkURI}},
+				},
+			})
+		}
+		return blocks
+	}
+	align := interopExcelHAlignToAlign("", cell.Type)
+	defFam := "Calibri"
+	defSize := interopDefaultFontSizePt
+	defBold, defItalic, defUnder, defStrike := false, false, false, false
+	defColor := gfxgo.Black
+	hasDefColor := false
+	if st != nil {
+		align = interopExcelHAlignToAlign(st.HAlign, cell.Type)
+		if st.FontFamily != "" {
+			defFam = st.FontFamily
+		}
+		if st.FontSize > 0 {
+			defSize = st.FontSize
+		}
+		defBold = st.Bold
+		defItalic = st.Italic
+		defUnder = st.Underline
+		defStrike = st.Strikeout
+		if st.FontColor != nil {
+			defColor = *st.FontColor
+			hasDefColor = true
+		}
+	}
+	if !useFormula && len(cell.RichText) > 0 {
+		runs := make([]WordRun, 0, len(cell.RichText))
+		for _, rr := range cell.RichText {
+			fam := rr.FontFamily
+			if fam == "" {
+				fam = defFam
+			}
+			sz := rr.FontSize
+			if sz <= 0 {
+				sz = defSize
+			}
+			col := defColor
+			hasCol := hasDefColor
+			if rr.Color != nil {
+				col = *rr.Color
+				hasCol = true
+			}
+			rn := WordRun{
+				Text:           rr.Text,
+				FontFamily:     fam,
+				FontSize:       sz,
+				Bold:           rr.Bold,
+				ExplicitBold:   rr.Bold,
+				Italic:         rr.Italic,
+				ExplicitItalic: rr.Italic,
+				Underline:      rr.Underline,
+				UnderlineStyle: rr.UnderlineStyle,
+				Strikeout:      rr.Strikeout,
+				Superscript:    strings.EqualFold(rr.VertAlign, "superscript"),
+				Subscript:      strings.EqualFold(rr.VertAlign, "subscript"),
+				Color:          col,
+				LinkURI:        cell.LinkURI,
+			}
+			if hasCol {
+				rn.hasExplicitColor = true
+				rn.directColor = true
+			}
+			runs = append(runs, rn)
+		}
+		return []WordBlock{{
+			Kind: "paragraph",
+			Paragraph: &WordParagraph{
+				Align:         align,
+				ExplicitAlign: true,
+				Runs:          runs,
+			},
+		}}
+	}
+	txt := formulaTxt
+	if !useFormula {
+		fmtCell := cell
+		if fmtCell.Style == nil {
+			fmtCell.Style = st
+		}
+		txt = FormatCellValue(fmtCell, sheet != nil && sheet.date1904)
+	}
+	if cell.NumColor != nil {
+		defColor = *cell.NumColor
+		hasDefColor = true
+	}
+	lines := strings.Split(txt, "\n")
+	blocks := make([]WordBlock, 0, len(lines))
+	for _, ln := range lines {
+		rn := WordRun{
+			Text:           ln,
+			FontFamily:     defFam,
+			FontSize:       defSize,
+			Bold:           defBold,
+			ExplicitBold:   defBold,
+			Italic:         defItalic,
+			ExplicitItalic: defItalic,
+			Underline:      defUnder,
+			Strikeout:      defStrike,
+			Color:          defColor,
+			LinkURI:        cell.LinkURI,
+		}
+		if hasDefColor {
+			rn.hasExplicitColor = true
+			rn.directColor = true
+		}
+		blocks = append(blocks, WordBlock{
+			Kind: "paragraph",
+			Paragraph: &WordParagraph{
+				Align:         align,
+				ExplicitAlign: true,
+				Runs:          []WordRun{rn},
+			},
+		})
+	}
+	return blocks
+}
+
+// interopBuildSlideCellParagraphs 从Excel单元格构造PPTX表格段落列表与纯文本并按InteropOptions控制样式与公式
+// 入参: sheet 源工作表指针, cell 单元格值, st 生效单元格样式, opt 互转配置
+// 返回: []SlideParagraph 富文本段落切片, string 合并纯文本
+func interopBuildSlideCellParagraphs(sheet *Sheet, cell Cell, st *CellStyle, opt InteropOptions) ([]SlideParagraph, string) {
+	formulaTxt, useFormula := interopSheetFormulaText(cell, opt)
+	if opt.ExcludeStyles {
+		txt := formulaTxt
+		if !useFormula {
+			if len(cell.RichText) > 0 {
+				var sb strings.Builder
+				for _, rr := range cell.RichText {
+					sb.WriteString(rr.Text)
+				}
+				txt = sb.String()
+			} else {
+				fmtCell := cell
+				if fmtCell.Style == nil {
+					fmtCell.Style = st
+				}
+				txt = FormatCellValue(fmtCell, sheet != nil && sheet.date1904)
+			}
+		}
+		lines := strings.Split(txt, "\n")
+		paras := make([]SlideParagraph, len(lines))
+		for i, ln := range lines {
+			paras[i] = SlideParagraph{
+				Runs: []SlideRun{{Text: ln, LinkURI: cell.LinkURI}},
+			}
+		}
+		return paras, txt
+	}
+	align := interopExcelHAlignToAlign("", cell.Type)
+	defFam := "Calibri"
+	defSize := interopDefaultFontSizePt
+	defBold, defItalic, defUnder, defStrike := false, false, false, false
+	defColor := gfxgo.Black
+	if st != nil {
+		align = interopExcelHAlignToAlign(st.HAlign, cell.Type)
+		if st.FontFamily != "" {
+			defFam = st.FontFamily
+		}
+		if st.FontSize > 0 {
+			defSize = st.FontSize
+		}
+		defBold = st.Bold
+		defItalic = st.Italic
+		defUnder = st.Underline
+		defStrike = st.Strikeout
+		if st.FontColor != nil {
+			defColor = *st.FontColor
+		}
+	}
+	if !useFormula && len(cell.RichText) > 0 {
+		var plain strings.Builder
+		runs := make([]SlideRun, 0, len(cell.RichText))
+		for _, rr := range cell.RichText {
+			plain.WriteString(rr.Text)
+			fam := rr.FontFamily
+			if fam == "" {
+				fam = defFam
+			}
+			sz := rr.FontSize
+			if sz <= 0 {
+				sz = defSize
+			}
+			col := defColor
+			if rr.Color != nil {
+				col = *rr.Color
+			}
+			base := 0.0
+			if strings.EqualFold(rr.VertAlign, "superscript") {
+				base = 0.3
+			} else if strings.EqualFold(rr.VertAlign, "subscript") {
+				base = -0.25
+			}
+			runs = append(runs, SlideRun{
+				Text:           rr.Text,
+				FontFamily:     fam,
+				FontSize:       sz,
+				Bold:           rr.Bold,
+				ExplicitBold:   rr.Bold,
+				Italic:         rr.Italic,
+				ExplicitItalic: rr.Italic,
+				Underline:      rr.Underline,
+				UnderlineStyle: rr.UnderlineStyle,
+				Strikeout:      rr.Strikeout,
+				Baseline:       base,
+				Color:          col,
+				LinkURI:        cell.LinkURI,
+			})
+		}
+		return []SlideParagraph{{Align: align, Runs: runs}}, plain.String()
+	}
+	txt := formulaTxt
+	if !useFormula {
+		fmtCell := cell
+		if fmtCell.Style == nil {
+			fmtCell.Style = st
+		}
+		txt = FormatCellValue(fmtCell, sheet != nil && sheet.date1904)
+	}
+	if cell.NumColor != nil {
+		defColor = *cell.NumColor
+	}
+	lines := strings.Split(txt, "\n")
+	paras := make([]SlideParagraph, len(lines))
+	for i, ln := range lines {
+		paras[i] = SlideParagraph{
+			Align: align,
+			Runs: []SlideRun{{
+				Text:           ln,
+				FontFamily:     defFam,
+				FontSize:       defSize,
+				Bold:           defBold,
+				ExplicitBold:   defBold,
+				Italic:         defItalic,
+				ExplicitItalic: defItalic,
+				Underline:      defUnder,
+				Strikeout:      defStrike,
+				Color:          defColor,
+				LinkURI:        cell.LinkURI,
+			}},
+		}
+	}
+	return paras, txt
+}
+
+// interopWordCellToSheetCell 将单个WordTableCell的内容、富文本、公式与样式映射为Excel Cell结构
+// 入参: wCell 源Word单元格值, opt 互转配置
+// 返回: Cell 目标Excel单元格结构
+func interopWordCellToSheetCell(wCell WordTableCell, opt InteropOptions) Cell {
+	var textParts []string
+	var richRuns []CellRichRun
+	var firstRun *WordRun
+	align := ""
+	multiStyled := false
+	linkURI := ""
+	for _, blk := range wCell.Blocks {
+		if blk.Paragraph == nil {
+			continue
+		}
+		p := blk.Paragraph
+		if align == "" && p.Align != "" {
+			align = p.Align
+		}
+		var lineSB strings.Builder
+		if len(textParts) > 0 && len(richRuns) > 0 {
+			richRuns = append(richRuns, CellRichRun{Text: "\n"})
+		}
+		for ri := range p.Runs {
+			rn := &p.Runs[ri]
+			if rn.Text == "" {
+				continue
+			}
+			lineSB.WriteString(rn.Text)
+			if linkURI == "" && rn.LinkURI != "" {
+				linkURI = rn.LinkURI
+			}
+			if firstRun == nil {
+				cp := *rn
+				firstRun = &cp
+			} else if rn.Bold != firstRun.Bold || rn.Italic != firstRun.Italic || rn.FontFamily != firstRun.FontFamily || rn.FontSize != firstRun.FontSize || rn.Color != firstRun.Color {
+				multiStyled = true
+			}
+			if !opt.ExcludeStyles {
+				var colPtr *gfxgo.Color
+				if rn.Color.A > 0 {
+					c := rn.Color
+					colPtr = &c
+				}
+				va := ""
+				if rn.Superscript {
+					va = "superscript"
+				} else if rn.Subscript {
+					va = "subscript"
+				}
+				richRuns = append(richRuns, CellRichRun{
+					Text:           rn.Text,
+					FontFamily:     rn.FontFamily,
+					FontSize:       rn.FontSize,
+					Bold:           rn.Bold,
+					Italic:         rn.Italic,
+					Underline:      rn.Underline,
+					UnderlineStyle: rn.UnderlineStyle,
+					Strikeout:      rn.Strikeout,
+					VertAlign:      va,
+					Color:          colPtr,
+				})
+			}
+		}
+		textParts = append(textParts, lineSB.String())
+	}
+	fullText := strings.Join(textParts, "\n")
+	var st *CellStyle
+	hasStyle := false
+	ensureStyle := func() *CellStyle {
+		if st == nil {
+			st = &CellStyle{}
+		}
+		hasStyle = true
+		return st
+	}
+	if !opt.ExcludeStyles {
+		s := ensureStyle()
+		s.WrapText = len(textParts) > 1 || strings.Contains(fullText, "\n")
+		if firstRun != nil {
+			s.FontFamily = firstRun.FontFamily
+			s.FontSize = firstRun.FontSize
+			s.Bold = firstRun.Bold
+			s.Italic = firstRun.Italic
+			s.Underline = firstRun.Underline
+			s.UnderlineStyle = firstRun.UnderlineStyle
+			s.Strikeout = firstRun.Strikeout
+			if firstRun.Color.A > 0 {
+				c := firstRun.Color
+				s.FontColor = &c
+			}
+		}
+		if ha := interopNormalizeHAlign(align); ha != "" {
+			s.HAlign = ha
+		}
+		switch strings.ToLower(strings.TrimSpace(wCell.VAlign)) {
+		case "top":
+			s.VAlign = "top"
+		case "bottom":
+			s.VAlign = "bottom"
+		case "center", "middle":
+			s.VAlign = "center"
+		}
+		if wCell.Shading != nil {
+			fc := *wCell.Shading
+			s.FillColor = &fc
+			s.FillPattern = "solid"
+		} else if wCell.ShadingPaint != nil && wCell.ShadingPaint.Kind == ScenePaintSolid {
+			fc := wCell.ShadingPaint.Color
+			s.FillColor = &fc
+			s.FillPattern = "solid"
+		}
+	}
+	if !opt.ExcludeBorders {
+		for b := 0; b < 4; b++ {
+			if cb := interopStrokeToCellBorder(wCell.Borders[b], wCell.BorderStyles[b]); cb != nil {
+				ensureStyle().Borders[b] = cb
+			}
+		}
+		if wCell.DiagTLBR != nil {
+			if cb := interopStrokeToCellBorder(wCell.DiagTLBR, wCell.DiagTLBRStyle); cb != nil {
+				s := ensureStyle()
+				s.Diagonal = cb
+				s.DiagonalDown = true
+			}
+		}
+		if wCell.DiagBLTR != nil {
+			if cb := interopStrokeToCellBorder(wCell.DiagBLTR, wCell.DiagBLTRStyle); cb != nil {
+				s := ensureStyle()
+				if s.Diagonal == nil {
+					s.Diagonal = cb
+				}
+				s.DiagonalUp = true
+			}
+		}
+	}
+	cell := Cell{
+		Type:    CellString,
+		Raw:     fullText,
+		Text:    fullText,
+		LinkURI: linkURI,
+	}
+	if hasStyle {
+		cell.Style = st
+	}
+	if trimmed := strings.TrimSpace(fullText); opt.CopyFormulas && strings.HasPrefix(trimmed, "=") && !strings.Contains(trimmed, "\n") {
+		if expr := strings.TrimSpace(strings.TrimPrefix(trimmed, "=")); expr != "" {
+			cell.Type = CellEmpty
+			cell.Raw = ""
+			cell.Text = ""
+			cell.Formula = expr
+			cell.FormulaSharedIdx = -1
+			cell.DynamicArray = xlsxFormulaHasDynamicArrayFunc(expr)
+			return cell
+		}
+	}
+	if !opt.ExcludeStyles && multiStyled && len(richRuns) > 1 {
+		cell.RichText = richRuns
+	} else if trimmed := strings.TrimSpace(fullText); trimmed != "" && !strings.Contains(fullText, "\n") {
+		if interopIsExcelNumericLiteral(trimmed) {
+			cell.Type = CellNumber
+			cell.Raw = trimmed
+		}
+	}
+	return cell
+}
+
+// interopSlideCellToSheetCell 将单个SlideTableCell的内容、富文本、公式与样式映射为Excel Cell结构
+// 入参: sCell 源幻灯片单元格值, opt 互转配置
+// 返回: Cell 目标Excel单元格结构
+func interopSlideCellToSheetCell(sCell SlideTableCell, opt InteropOptions) Cell {
+	var textParts []string
+	var richRuns []CellRichRun
+	var firstRun *SlideRun
+	var firstColor gfxgo.Color
+	align := ""
+	multiStyled := false
+	linkURI := ""
+	slideRunColor := func(rn *SlideRun) gfxgo.Color {
+		if rn.Color.A > 0 {
+			return rn.Color
+		}
+		if rn.Fill != nil && rn.Fill.Kind == ScenePaintSolid && rn.Fill.Color.A > 0 {
+			return rn.Fill.Color
+		}
+		return gfxgo.Color{}
+	}
+	for pi := range sCell.Paragraphs {
+		p := &sCell.Paragraphs[pi]
+		if align == "" && p.Align != "" {
+			align = p.Align
+		}
+		var lineSB strings.Builder
+		if len(textParts) > 0 && len(richRuns) > 0 {
+			richRuns = append(richRuns, CellRichRun{Text: "\n"})
+		}
+		for ri := range p.Runs {
+			rn := &p.Runs[ri]
+			if rn.Text == "" {
+				continue
+			}
+			lineSB.WriteString(rn.Text)
+			if linkURI == "" && rn.LinkURI != "" {
+				linkURI = rn.LinkURI
+			}
+			rc := slideRunColor(rn)
+			if firstRun == nil {
+				cp := *rn
+				firstRun = &cp
+				firstColor = rc
+			} else if rn.Bold != firstRun.Bold || rn.Italic != firstRun.Italic || rn.FontFamily != firstRun.FontFamily || rn.FontSize != firstRun.FontSize || rc != firstColor {
+				multiStyled = true
+			}
+			if !opt.ExcludeStyles {
+				var colPtr *gfxgo.Color
+				if rc.A > 0 {
+					c := rc
+					colPtr = &c
+				}
+				va := ""
+				if rn.Baseline > 0 {
+					va = "superscript"
+				} else if rn.Baseline < 0 {
+					va = "subscript"
+				}
+				richRuns = append(richRuns, CellRichRun{
+					Text:           rn.Text,
+					FontFamily:     rn.FontFamily,
+					FontSize:       rn.FontSize,
+					Bold:           rn.Bold,
+					Italic:         rn.Italic,
+					Underline:      rn.Underline,
+					UnderlineStyle: rn.UnderlineStyle,
+					Strikeout:      rn.Strikeout,
+					VertAlign:      va,
+					Color:          colPtr,
+				})
+			}
+		}
+		textParts = append(textParts, lineSB.String())
+	}
+	fullText := strings.Join(textParts, "\n")
+	if fullText == "" && sCell.Text != "" {
+		fullText = sCell.Text
+		textParts = strings.Split(fullText, "\n")
+	}
+	var st *CellStyle
+	hasStyle := false
+	ensureStyle := func() *CellStyle {
+		if st == nil {
+			st = &CellStyle{}
+		}
+		hasStyle = true
+		return st
+	}
+	if !opt.ExcludeStyles {
+		s := ensureStyle()
+		s.WrapText = len(textParts) > 1 || strings.Contains(fullText, "\n")
+		if firstRun != nil {
+			s.FontFamily = firstRun.FontFamily
+			s.FontSize = firstRun.FontSize
+			s.Bold = firstRun.Bold
+			s.Italic = firstRun.Italic
+			s.Underline = firstRun.Underline
+			s.UnderlineStyle = firstRun.UnderlineStyle
+			s.Strikeout = firstRun.Strikeout
+			if firstColor.A > 0 {
+				c := firstColor
+				s.FontColor = &c
+			}
+		}
+		if ha := interopNormalizeHAlign(align); ha != "" {
+			s.HAlign = ha
+		}
+		switch strings.ToLower(strings.TrimSpace(sCell.VAlign)) {
+		case "t", "top":
+			s.VAlign = "top"
+		case "b", "bottom":
+			s.VAlign = "bottom"
+		case "ctr", "center", "middle":
+			s.VAlign = "center"
+		}
+		if !sCell.NoFill {
+			if sCell.Fill != nil {
+				fc := *sCell.Fill
+				s.FillColor = &fc
+				s.FillPattern = "solid"
+			} else if sCell.FillPaint != nil {
+				if sCell.FillPaint.Kind == ScenePaintSolid {
+					fc := sCell.FillPaint.Color
+					s.FillColor = &fc
+					s.FillPattern = "solid"
+				} else if len(sCell.FillPaint.Stops) > 0 {
+					fc := sCell.FillPaint.Stops[0].Color
+					s.FillColor = &fc
+					s.FillPattern = "solid"
+				}
+			}
+		}
+	}
+	if !opt.ExcludeBorders {
+		for b := 0; b < 4; b++ {
+			if cb := interopStrokeToCellBorder(sCell.Borders[b], ""); cb != nil {
+				ensureStyle().Borders[b] = cb
+			}
+		}
+		if sCell.DiagTLBR != nil {
+			if cb := interopStrokeToCellBorder(sCell.DiagTLBR, ""); cb != nil {
+				s := ensureStyle()
+				s.Diagonal = cb
+				s.DiagonalDown = true
+			}
+		}
+		if sCell.DiagBLTR != nil {
+			if cb := interopStrokeToCellBorder(sCell.DiagBLTR, ""); cb != nil {
+				s := ensureStyle()
+				if s.Diagonal == nil {
+					s.Diagonal = cb
+				}
+				s.DiagonalUp = true
+			}
+		}
+	}
+	cell := Cell{
+		Type:    CellString,
+		Raw:     fullText,
+		Text:    fullText,
+		LinkURI: linkURI,
+	}
+	if hasStyle {
+		cell.Style = st
+	}
+	if trimmed := strings.TrimSpace(fullText); opt.CopyFormulas && strings.HasPrefix(trimmed, "=") && !strings.Contains(trimmed, "\n") {
+		if expr := strings.TrimSpace(strings.TrimPrefix(trimmed, "=")); expr != "" {
+			cell.Type = CellEmpty
+			cell.Raw = ""
+			cell.Text = ""
+			cell.Formula = expr
+			cell.FormulaSharedIdx = -1
+			cell.DynamicArray = xlsxFormulaHasDynamicArrayFunc(expr)
+			return cell
+		}
+	}
+	if !opt.ExcludeStyles && multiStyled && len(richRuns) > 1 {
+		cell.RichText = richRuns
+	} else if trimmed := strings.TrimSpace(fullText); trimmed != "" && !strings.Contains(fullText, "\n") {
+		if interopIsExcelNumericLiteral(trimmed) {
+			cell.Type = CellNumber
+			cell.Raw = trimmed
+		}
+	}
+	return cell
+}
+
+// interopWordCellToSlideCell 将单个WordTableCell转换为SlideTableCell并按InteropOptions控制样式与边框
+// 入参: wCell 源Word单元格值, opt 互转配置
+// 返回: SlideTableCell 目标幻灯片单元格值
+func interopWordCellToSlideCell(wCell WordTableCell, opt InteropOptions) SlideTableCell {
+	pad := [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR}
+	for i := 0; i < 4; i++ {
+		if wCell.HasPadding[i] {
+			pad[i] = wCell.Padding[i]
+		}
+	}
+	sCell := SlideTableCell{
+		RowSpan: 1,
+		ColSpan: 1,
+		VAlign:  "middle",
+		Padding: pad,
+	}
+	if !opt.ExcludeStyles {
+		sCell.VAlign = interopNormalizeVAlignSlide(wCell.VAlign)
+		if wCell.ShadingPaint != nil && wCell.ShadingPaint.Kind != ScenePaintNone {
+			sCell.FillPaint = cloneScenePaintPtr(wCell.ShadingPaint)
+			if wCell.Shading != nil {
+				fc := *wCell.Shading
+				sCell.Fill = &fc
+			} else if wCell.ShadingPaint.Kind == ScenePaintSolid {
+				fc := wCell.ShadingPaint.Color
+				sCell.Fill = &fc
+			} else if len(wCell.ShadingPaint.Stops) > 0 {
+				fc := wCell.ShadingPaint.Stops[0].Color
+				sCell.Fill = &fc
+			}
+		} else if wCell.Shading != nil {
+			fc := *wCell.Shading
+			sCell.Fill = &fc
+			sp := SolidScenePaint(fc)
+			sCell.FillPaint = &sp
+		}
+	}
+	if !opt.ExcludeBorders {
+		for b := 0; b < 4; b++ {
+			if wCell.Borders[b] != nil {
+				sCell.Borders[b] = cloneSceneStrokePtr(wCell.Borders[b])
+			}
+		}
+		if wCell.DiagTLBR != nil {
+			sCell.DiagTLBR = cloneSceneStrokePtr(wCell.DiagTLBR)
+		}
+		if wCell.DiagBLTR != nil {
+			sCell.DiagBLTR = cloneSceneStrokePtr(wCell.DiagBLTR)
+		}
+	}
+	var paras []SlideParagraph
+	var textParts []string
+	for _, blk := range wCell.Blocks {
+		if blk.Paragraph == nil {
+			continue
+		}
+		p := blk.Paragraph
+		var lineSB strings.Builder
+		runs := make([]SlideRun, 0, len(p.Runs))
+		for ri := range p.Runs {
+			rn := &p.Runs[ri]
+			lineSB.WriteString(rn.Text)
+			if opt.ExcludeStyles {
+				runs = append(runs, SlideRun{Text: rn.Text, LinkURI: rn.LinkURI})
+				continue
+			}
+			col := rn.Color
+			if col.A == 0 {
+				col = gfxgo.Black
+			}
+			base := 0.0
+			if rn.Superscript {
+				base = 0.3
+			} else if rn.Subscript {
+				base = -0.25
+			}
+			sz := rn.FontSize
+			if sz <= 0 {
+				sz = interopDefaultFontSizePt
+			}
+			runs = append(runs, SlideRun{
+				Text:           rn.Text,
+				FontFamily:     rn.FontFamily,
+				FontEastAsia:   rn.FontEastAsia,
+				FontCS:         rn.FontCS,
+				FontSize:       sz,
+				Bold:           rn.Bold,
+				ExplicitBold:   rn.Bold || rn.ExplicitBold,
+				Italic:         rn.Italic,
+				ExplicitItalic: rn.Italic || rn.ExplicitItalic,
+				Underline:      rn.Underline,
+				UnderlineStyle: rn.UnderlineStyle,
+				Strikeout:      rn.Strikeout,
+				DoubleStrike:   rn.DoubleStrike,
+				Baseline:       base,
+				Color:          col,
+				LinkURI:        rn.LinkURI,
+			})
+		}
+		sp := SlideParagraph{Runs: runs}
+		if !opt.ExcludeStyles {
+			if ha := interopNormalizeHAlign(p.Align); ha != "" {
+				sp.Align = ha
+			}
+			sp.RTL = p.RTL
+		}
+		paras = append(paras, sp)
+		textParts = append(textParts, lineSB.String())
+	}
+	if len(paras) == 0 {
+		plain := docxBlocksPlainText(wCell.Blocks)
+		if plain != "" {
+			lines := strings.Split(plain, "\n")
+			for _, ln := range lines {
+				paras = append(paras, SlideParagraph{Runs: []SlideRun{{Text: ln}}})
+				textParts = append(textParts, ln)
+			}
+		}
+	}
+	sCell.Paragraphs = paras
+	sCell.Text = strings.Join(textParts, "\n")
+	return sCell
+}
+
+// interopSlideCellToWordBlocks 将单个SlideTableCell的段落或文本转换为WordBlock切片
+// 入参: sCell 源幻灯片单元格值, opt 互转配置
+// 返回: []WordBlock 转换后的Word单元格块切片
+func interopSlideCellToWordBlocks(sCell SlideTableCell, opt InteropOptions) []WordBlock {
+	var blocks []WordBlock
+	hasParaText := false
+	for pi := range sCell.Paragraphs {
+		p := &sCell.Paragraphs[pi]
+		runs := make([]WordRun, 0, len(p.Runs))
+		for ri := range p.Runs {
+			rn := &p.Runs[ri]
+			if rn.Text != "" {
+				hasParaText = true
+			}
+			if opt.ExcludeStyles {
+				runs = append(runs, WordRun{Text: rn.Text, LinkURI: rn.LinkURI})
+				continue
+			}
+			col := rn.Color
+			if col.A == 0 && rn.Fill != nil && rn.Fill.Kind == ScenePaintSolid {
+				col = rn.Fill.Color
+			}
+			hasCol := col.A > 0
+			if !hasCol {
+				col = gfxgo.Black
+			}
+			sz := rn.FontSize
+			if sz <= 0 {
+				sz = interopDefaultFontSizePt
+			}
+			wr := WordRun{
+				Text:           rn.Text,
+				FontFamily:     rn.FontFamily,
+				FontEastAsia:   rn.FontEastAsia,
+				FontCS:         rn.FontCS,
+				FontSize:       sz,
+				Bold:           rn.Bold,
+				ExplicitBold:   rn.Bold || rn.ExplicitBold,
+				Italic:         rn.Italic,
+				ExplicitItalic: rn.Italic || rn.ExplicitItalic,
+				Underline:      rn.Underline,
+				UnderlineStyle: rn.UnderlineStyle,
+				Strikeout:      rn.Strikeout,
+				DoubleStrike:   rn.DoubleStrike,
+				Superscript:    rn.Baseline > 0,
+				Subscript:      rn.Baseline < 0,
+				Color:          col,
+				LinkURI:        rn.LinkURI,
+			}
+			if hasCol {
+				wr.hasExplicitColor = true
+				wr.directColor = true
+			}
+			runs = append(runs, wr)
+		}
+		wp := &WordParagraph{Runs: runs}
+		if !opt.ExcludeStyles {
+			if ha := interopNormalizeHAlign(p.Align); ha != "" {
+				wp.Align = ha
+				wp.ExplicitAlign = true
+			}
+			wp.RTL = p.RTL
+		}
+		blocks = append(blocks, WordBlock{Kind: "paragraph", Paragraph: wp})
+	}
+	if !hasParaText && sCell.Text != "" {
+		lines := strings.Split(sCell.Text, "\n")
+		blocks = make([]WordBlock, 0, len(lines))
+		for _, ln := range lines {
+			wr := WordRun{Text: ln}
+			if !opt.ExcludeStyles {
+				wr.FontSize = interopDefaultFontSizePt
+				wr.Color = gfxgo.Black
+			}
+			blocks = append(blocks, WordBlock{
+				Kind:      "paragraph",
+				Paragraph: &WordParagraph{Runs: []WordRun{wr}},
+			})
+		}
+	}
+	if len(blocks) == 0 {
+		blocks = []WordBlock{{Kind: "paragraph", Paragraph: &WordParagraph{}}}
+	}
+	return blocks
+}
+
+// interopIsExcelNumericLiteral 严格判定字符串是否为可安全无损写入Excel数值<v>的十进制字面量（拒绝NaN/Inf/十六进制/下划线/前导零编号及超过15位有效数字长串）
+// 入参: s 已去首尾空白的候选文本
+// 返回: bool 是否可作为Excel数值存储
+func interopIsExcelNumericLiteral(s string) bool {
+	if s == "" {
+		return false
+	}
+	i := 0
+	n := len(s)
+	if s[i] == '+' || s[i] == '-' {
+		i++
+		if i >= n {
+			return false
+		}
+	}
+	intStart := i
+	for i < n && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	intPart := s[intStart:i]
+	hasDot := false
+	var fracPart string
+	if i < n && s[i] == '.' {
+		hasDot = true
+		i++
+		fracStart := i
+		for i < n && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		fracPart = s[fracStart:i]
+	}
+	if len(intPart) == 0 && len(fracPart) == 0 {
+		return false
+	}
+	hasExp := false
+	if i < n && (s[i] == 'e' || s[i] == 'E') {
+		hasExp = true
+		i++
+		if i < n && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		expStart := i
+		for i < n && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == expStart {
+			return false
+		}
+	}
+	if i != n {
+		return false
+	}
+	if len(intPart) > 1 && intPart[0] == '0' {
+		return false
+	}
+	if !hasDot && !hasExp && len(intPart) > 15 {
+		return false
+	}
+	digits := intPart + fracPart
+	firstNZ := -1
+	lastNZ := -1
+	for k := 0; k < len(digits); k++ {
+		if digits[k] != '0' {
+			if firstNZ < 0 {
+				firstNZ = k
+			}
+			lastNZ = k
+		}
+	}
+	if firstNZ >= 0 && lastNZ-firstNZ+1 > 15 {
+		return false
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	return err == nil && !math.IsNaN(v) && !math.IsInf(v, 0)
+}

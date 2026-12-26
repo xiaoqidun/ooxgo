@@ -46,6 +46,20 @@ const (
 	FormatPPTX = "pptx"
 )
 
+// RevisionModeFinal 等常量定义Word文档修订痕迹视图模式标准标识
+const (
+	// RevisionModeFinal 表示采用最终接受修订后的内容视图
+	RevisionModeFinal = "final"
+	// RevisionModeOriginal 表示回退至修订前的原始内容视图
+	RevisionModeOriginal = "original"
+	// RevisionModeAll 表示完整展示所有修订插入、删除与格式标记
+	RevisionModeAll = "all"
+	// RevisionModeSimple 表示展示简洁修订标记视图
+	RevisionModeSimple = "simple"
+	// RevisionModeNone 表示隐藏全部修订标记
+	RevisionModeNone = "none"
+)
+
 // PageA4Width 等常量定义常用纸张与幻灯片标准尺寸（单位pt）
 const (
 	// PageA4Width 表示A4纵向页面标准宽度（磅）
@@ -72,6 +86,7 @@ const (
 	openReaderChunkSize            = 32 * 1024
 	openReaderMaxMemBytesDefault   = int64(256 << 20)
 	openReaderMaxTotalBytesDefault = int64(2 << 30)
+	readerSceneCacheCap            = 8
 )
 
 // 顶层导出哨兵错误
@@ -299,12 +314,15 @@ type readerConfig struct {
 	excelFitToWidth    int
 	excelAutoLandscape bool
 	excelShowGridLines *bool
+	excelEvalFilter    bool
+	sourceFileName     string
 	sheetFilter        []string
 	revisionMode       string
 	showComments       *bool
 	limits             ContainerLimits
 	tempDir            string
 	disableTempFiles   bool
+	sceneOutlineMode   SceneOutlineMode
 }
 
 // writeConfig 保存写出OOXML文档时的内部配置项
@@ -341,6 +359,35 @@ type writeConfig struct {
 	warning               WarningFunc
 }
 
+// PageInfo 描述单个逻辑渲染页与底层物理幻灯片、备注页、工作表或Word节的精确对应关系
+type PageInfo struct {
+	PageIndex      int
+	Width          float64
+	Height         float64
+	SlideIndex     int
+	IsNotes        bool
+	Hidden         bool
+	HasNotes       bool
+	PartPath       string
+	NotesPartPath  string
+	SheetIndex     int
+	SheetName      string
+	SheetPageIndex int
+	SheetPageCount int
+	SectionIndex   int
+}
+
+// SheetPageRange 描述单个Excel工作表在逻辑分页视图中的精确页码区间与部件路径
+type SheetPageRange struct {
+	SheetIndex int
+	SheetName  string
+	PartPath   string
+	StartPage  int
+	PageCount  int
+	Hidden     bool
+	VeryHidden bool
+}
+
 // documentProvider 定义DOCX/XLSX/PPTX具体文档引擎与顶层Reader解耦的内部Interface
 type documentProvider interface {
 	pageCount(ctx context.Context, fonts *fontCatalog) (int, error)
@@ -351,6 +398,16 @@ type documentProvider interface {
 	close() error
 }
 
+// pagesInfoProvider 定义可选的逻辑渲染页与底层物理结构映射查询内部接口
+type pagesInfoProvider interface {
+	pagesInfo(ctx context.Context, fonts *fontCatalog) ([]PageInfo, error)
+}
+
+// sheetPageRangesProvider 定义可选的Excel工作表逻辑分页区间查询内部接口
+type sheetPageRangesProvider interface {
+	sheetPageRanges(ctx context.Context, fonts *fontCatalog) ([]SheetPageRange, error)
+}
+
 // tableExtractor 定义可选的文档结构化表格提取内部Interface
 type tableExtractor interface {
 	extractTables(ctx context.Context) ([]ExtractedTable, error)
@@ -358,24 +415,28 @@ type tableExtractor interface {
 
 // Reader 表示已打开的统一OOXML文档只读阅读器（支持DOCX/XLSX/PPTX与透明解密）
 type Reader struct {
-	pkg             *opcPackage
-	format          string
-	encrypted       bool
-	encInfo         *EncryptionInfo
-	fontOpts        FontOptions
-	warning         WarningFunc
-	fonts           *fontCatalog
-	provider        documentProvider
-	decCloser       io.Closer
-	file            *os.File
-	tempPath        string
-	fontBlobMu      sync.Mutex
-	publicFontBlobs map[sceneBlobRef][]byte
-	mu              sync.Mutex
-	closed          bool
-	activeReads     int
-	closeWait       chan struct{}
-	closeDone       chan struct{}
+	pkg              *opcPackage
+	format           string
+	encrypted        bool
+	encInfo          *EncryptionInfo
+	fontOpts         FontOptions
+	fontCache        *FontCache
+	warning          WarningFunc
+	fonts            *fontCatalog
+	provider         documentProvider
+	decCloser        io.Closer
+	file             *os.File
+	tempPath         string
+	sceneOutlineMode SceneOutlineMode
+	sceneCacheMu     sync.Mutex
+	sceneCache       []readerSceneCacheEntry
+	fontBlobMu       sync.Mutex
+	publicFontBlobs  map[sceneBlobRef][]byte
+	mu               sync.Mutex
+	closed           bool
+	activeReads      int
+	closeWait        chan struct{}
+	closeDone        chan struct{}
 }
 
 // readerPartReadCloser 包装Reader.OpenPart返回的部件解压流并在关闭时幂等释放Reader读引用计数
@@ -383,6 +444,12 @@ type readerPartReadCloser struct {
 	rc      io.ReadCloser
 	reader  *Reader
 	relOnce sync.Once
+}
+
+// readerSceneCacheEntry 表示Reader页面场景有界LRU缓存中的单页条目
+type readerSceneCacheEntry struct {
+	index int
+	scene *PageScene
 }
 
 // WithPassword 配置打开受MS-OFFCRYPTO加密保护文档的口令
@@ -497,6 +564,24 @@ func WithSheetShowGridLines(show bool) ReaderOption {
 	}
 }
 
+// WithSheetEvaluateAutoFilter 配置电子表格分页渲染时是否按自动筛选条件实时隐藏不匹配行
+// 入参: enable 是否启用运行时自动筛选求值
+// 返回: ReaderOption 阅读器配置项
+func WithSheetEvaluateAutoFilter(enable bool) ReaderOption {
+	return func(c *readerConfig) {
+		c.excelEvalFilter = enable
+	}
+}
+
+// WithSourceFileName 配置源文档文件名或路径（用于电子表格页眉页脚&F/&Z等文件名域）
+// 入参: name 源文件名或路径
+// 返回: ReaderOption 阅读器配置项
+func WithSourceFileName(name string) ReaderOption {
+	return func(c *readerConfig) {
+		c.sourceFileName = name
+	}
+}
+
 // WithSheetFilter 配置打开Excel工作簿时仅保留解析与渲染的指定工作表名称列表
 // 入参: names 目标工作表名称列表
 // 返回: ReaderOption 阅读器配置项
@@ -549,6 +634,15 @@ func WithReaderTempDir(dir string) ReaderOption {
 func WithReaderDisableTempFiles() ReaderOption {
 	return func(c *readerConfig) {
 		c.disableTempFiles = true
+	}
+}
+
+// WithSceneOutlineMode 配置PageScene与ViewPageScene中字形1-EM矢量轮廓与预解码位图的物化模式
+// 入参: mode 轮廓物化模式（SceneOutlineAuto/SceneOutlineSkip/SceneOutlineAlways）
+// 返回: ReaderOption 阅读器配置项
+func WithSceneOutlineMode(mode SceneOutlineMode) ReaderOption {
+	return func(c *readerConfig) {
+		c.sceneOutlineMode = mode
 	}
 }
 
@@ -857,6 +951,38 @@ func applyWriteOptions(opts []WriteOption) writeConfig {
 	return cfg
 }
 
+// NormalizeRevisionMode 将修订视图模式字符串及其别名规范化为标准修订模式常量
+// 入参: mode 原始修订视图模式字符串
+// 返回: string 规范化后的标准模式（空串保持为空）, bool 是否为合法修订视图模式
+func NormalizeRevisionMode(mode string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "":
+		return "", true
+	case RevisionModeFinal, "accept":
+		return RevisionModeFinal, true
+	case RevisionModeOriginal, "reject":
+		return RevisionModeOriginal, true
+	case RevisionModeAll, "markup":
+		return RevisionModeAll, true
+	case RevisionModeSimple:
+		return RevisionModeSimple, true
+	case RevisionModeNone:
+		return RevisionModeNone, true
+	default:
+		return "", false
+	}
+}
+
+// MatchSheetName 判断工作表名称是否匹配筛选名称（优先精确相等，再忽略首尾空白与大小写比较）
+// 入参: sheetName 工作表实际名称, filter 筛选目标名称
+// 返回: bool 是否匹配
+func MatchSheetName(sheetName, filter string) bool {
+	if sheetName == filter {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(sheetName), strings.TrimSpace(filter))
+}
+
 // DetectFormat 探测输入流是否为MS-OFFCRYPTO加密包、IRM保护文档或DOCX/XLSX/PPTX未加密OPC文档
 // 入参: r 随机读取器, size 输入字节总长度
 // 返回: string 识别到的文档格式标识, bool 是否为加密文档, error 探测、IRM或格式错误
@@ -864,8 +990,8 @@ func DetectFormat(r io.ReaderAt, size int64) (string, bool, error) {
 	return DetectFormatContext(context.Background(), r, size)
 }
 
-// DetectFormatContext 携带Context探测输入流是否为MS-OFFCRYPTO加密包、IRM保护文档或DOCX/XLSX/PPTX未加密OPC文档
-// 入参: ctx 取消Context, r 随机读取器, size 输入字节总长度
+// DetectFormatContext 携带上下文探测输入流是否为MS-OFFCRYPTO加密包、IRM保护文档或DOCX/XLSX/PPTX未加密OPC文档
+// 入参: ctx 取消上下文, r 随机读取器, size 输入字节总长度
 // 返回: string 识别到的文档格式标识, bool 是否为加密文档, error 探测、IRM、取消或格式错误
 func DetectFormatContext(ctx context.Context, r io.ReaderAt, size int64) (string, bool, error) {
 	if ctx == nil {
@@ -928,9 +1054,9 @@ func Open(r io.ReaderAt, size int64, opts ...ReaderOption) (*Reader, error) {
 	return OpenContext(context.Background(), r, size, opts...)
 }
 
-// OpenContext 携带Context从随机读取器打开OOXML文档，在打开与解密期间响应取消信号
+// OpenContext 携带上下文从随机读取器打开OOXML文档，在打开与解密期间响应取消信号
 // 当基于该Reader提取可写文档并启用增量保真写出时，请在完成写出后再调用Reader.Close()
-// 入参: ctx 取消Context, r 随机读取器, size 输入字节总长度, opts 可选配置项
+// 入参: ctx 取消上下文, r 随机读取器, size 输入字节总长度, opts 可选配置项
 // 返回: *Reader 只读阅读器实例, error 打开、解密或取消错误
 func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReaderOption) (*Reader, error) {
 	if ctx == nil {
@@ -947,7 +1073,7 @@ func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReaderO
 		clear(cfg.password)
 		cfg.password = nil
 	}()
-	enc, err := isEncryptedCFB(r, size)
+	enc, err := isEncryptedCFBWithLimits(r, size, cfg.limits)
 	if err != nil {
 		if errors.Is(err, ErrIRMProtected) || errors.Is(err, ErrLimitExceeded) {
 			return nil, err
@@ -966,7 +1092,7 @@ func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReaderO
 		}
 	}
 	if enc {
-		decRA, plainSize, info, derr := decryptOOXMLWithKeyContext(ctx, r, size, cfg.password, cfg.decryptionKey, cfg.skipIntegrity)
+		decRA, plainSize, info, derr := decryptOOXMLWithKeyContextWithLimits(ctx, r, size, cfg.password, cfg.decryptionKey, cfg.skipIntegrity, cfg.limits)
 		clear(cfg.password)
 		cfg.password = nil
 		if derr != nil {
@@ -1015,8 +1141,11 @@ func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReaderO
 	var fonts *fontCatalog
 	if cfg.fontCache != nil {
 		fonts = cfg.fontCache.catalogFor(cfg.warning)
-	}
-	if fonts == nil {
+		if fonts == nil {
+			closeDec()
+			return nil, os.ErrClosed
+		}
+	} else {
 		fonts = newFontCatalogWithOptions(cfg.fontOpts, cfg.warning)
 	}
 	cfg.sharedFonts = fonts
@@ -1044,15 +1173,17 @@ func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReaderO
 		return nil, err
 	}
 	return &Reader{
-		pkg:       pkg,
-		format:    format,
-		encrypted: encrypted,
-		encInfo:   encInfo,
-		fontOpts:  fonts.opts,
-		warning:   cfg.warning,
-		fonts:     fonts,
-		provider:  provider,
-		decCloser: decCloser,
+		pkg:              pkg,
+		format:           format,
+		encrypted:        encrypted,
+		encInfo:          encInfo,
+		fontOpts:         fonts.opts,
+		fontCache:        cfg.fontCache,
+		warning:          cfg.warning,
+		fonts:            fonts,
+		provider:         provider,
+		decCloser:        decCloser,
+		sceneOutlineMode: cfg.sceneOutlineMode,
 	}, nil
 }
 
@@ -1063,8 +1194,8 @@ func OpenBytes(data []byte, opts ...ReaderOption) (*Reader, error) {
 	return OpenBytesContext(context.Background(), data, opts...)
 }
 
-// OpenBytesContext 携带Context从内存字节切片打开OOXML文档
-// 入参: ctx 取消Context, data 文档原始字节切片, opts 可选配置项
+// OpenBytesContext 携带上下文从内存字节切片打开OOXML文档
+// 入参: ctx 取消上下文, data 文档原始字节切片, opts 可选配置项
 // 返回: *Reader 只读阅读器实例, error 打开、解密或取消错误
 func OpenBytesContext(ctx context.Context, data []byte, opts ...ReaderOption) (*Reader, error) {
 	if ctx == nil {
@@ -1087,9 +1218,9 @@ func OpenFile(path string, opts ...ReaderOption) (*Reader, error) {
 	return OpenFileContext(context.Background(), path, opts...)
 }
 
-// OpenFileContext 携带Context打开本地OOXML文件并在Reader关闭时自动释放文件句柄
+// OpenFileContext 携带上下文打开本地OOXML文件并在Reader关闭时自动释放文件句柄
 // 若后续提取文档模型并启用增量保真写出，请在保存写出完成后再调用Reader.Close()
-// 入参: ctx 取消Context, path 本地文件路径, opts 可选配置项
+// 入参: ctx 取消上下文, path 本地文件路径, opts 可选配置项
 // 返回: *Reader 只读阅读器实例, error 打开、解密或取消错误
 func OpenFileContext(ctx context.Context, path string, opts ...ReaderOption) (*Reader, error) {
 	if ctx == nil {
@@ -1107,7 +1238,10 @@ func OpenFileContext(ctx context.Context, path string, opts ...ReaderOption) (*R
 		_ = f.Close()
 		return nil, err
 	}
-	rd, err := OpenContext(ctx, f, fi.Size(), opts...)
+	openOpts := make([]ReaderOption, 0, len(opts)+1)
+	openOpts = append(openOpts, WithSourceFileName(path))
+	openOpts = append(openOpts, opts...)
+	rd, err := OpenContext(ctx, f, fi.Size(), openOpts...)
 	if err != nil {
 		_ = f.Close()
 		return nil, err
@@ -1123,8 +1257,8 @@ func OpenReader(r io.Reader, opts ...ReaderOption) (*Reader, error) {
 	return OpenReaderContext(context.Background(), r, opts...)
 }
 
-// OpenReaderContext 携带Context从纯流式io.Reader打开OOXML文档，在读取与解密期间响应取消信号
-// 入参: ctx 取消Context, r 顺序输入流, opts 可选配置项
+// OpenReaderContext 携带上下文从纯流式io.Reader打开OOXML文档，在读取与解密期间响应取消信号
+// 入参: ctx 取消上下文, r 顺序输入流, opts 可选配置项
 // 返回: *Reader 只读阅读器实例, error 读取、打开、解密或取消错误
 func OpenReaderContext(ctx context.Context, r io.Reader, opts ...ReaderOption) (*Reader, error) {
 	if ctx == nil {
@@ -2199,35 +2333,56 @@ func appendDOCXStructuredBlocks(blocks []WordBlock, revMode, loc string, out *[]
 					}
 				}
 			}
-			visitRunObjects(p.Runs)
 			txt, linkURI := docxParagraphNonMathTextWithMode(p, revMode)
-			if txt == "" {
-				continue
+			emitParaBlock := func() {
+				if txt == "" {
+					return
+				}
+				if p.OutlineLevel > 0 {
+					*out = append(*out, StructuredBlock{
+						Type:     "heading",
+						Text:     txt,
+						Level:    p.OutlineLevel,
+						Location: loc,
+						LinkURI:  linkURI,
+					})
+				} else if p.ListID > 0 || p.ListLabel != "" {
+					*out = append(*out, StructuredBlock{
+						Type:     "list",
+						Text:     txt,
+						Level:    p.ListLevel + 1,
+						Location: loc,
+						LinkURI:  linkURI,
+						ListItem: p.ListLabel,
+					})
+				} else {
+					*out = append(*out, StructuredBlock{
+						Type:     "paragraph",
+						Text:     txt,
+						Location: loc,
+						LinkURI:  linkURI,
+					})
+				}
 			}
-			if p.OutlineLevel > 0 {
-				*out = append(*out, StructuredBlock{
-					Type:     "heading",
-					Text:     txt,
-					Level:    p.OutlineLevel,
-					Location: loc,
-					LinkURI:  linkURI,
-				})
-			} else if p.ListID > 0 || p.ListLabel != "" {
-				*out = append(*out, StructuredBlock{
-					Type:     "list",
-					Text:     txt,
-					Level:    p.ListLevel + 1,
-					Location: loc,
-					LinkURI:  linkURI,
-					ListItem: p.ListLabel,
-				})
+			textBeforeObj := false
+			for _, run := range p.Runs {
+				if !docxRunVisible(run, revMode) {
+					continue
+				}
+				if run.Math != nil || run.Chart != nil || run.SmartArt != nil || run.Shape != nil || run.Image != nil || run.VML != nil {
+					break
+				}
+				if strings.TrimSpace(run.Text) != "" {
+					textBeforeObj = true
+					break
+				}
+			}
+			if textBeforeObj {
+				emitParaBlock()
+				visitRunObjects(p.Runs)
 			} else {
-				*out = append(*out, StructuredBlock{
-					Type:     "paragraph",
-					Text:     txt,
-					Location: loc,
-					LinkURI:  linkURI,
-				})
+				visitRunObjects(p.Runs)
+				emitParaBlock()
 			}
 		case "table":
 			tbl := blk.Table
@@ -2491,6 +2646,31 @@ func extractXLSXStructuredBlocks(wb *Workbook) []StructuredBlock {
 			}
 			sort.Ints(rowIdxs)
 			if len(rowIdxs) > 0 && len(usedColSet) > 0 {
+				rowSet := make(map[int]bool, len(rowIdxs))
+				for _, rIdx := range rowIdxs {
+					rowSet[rIdx] = true
+				}
+				for _, mr := range s.Merges {
+					if mr.StartRow < 0 || mr.StartCol < 0 || mr.EndRow < mr.StartRow || mr.EndCol < mr.StartCol {
+						continue
+					}
+					if !rowSet[mr.StartRow] {
+						continue
+					}
+					if _, hasStartCol := usedColSet[mr.StartCol]; !hasStartCol {
+						continue
+					}
+					if mr.EndCol > maxCol {
+						maxCol = mr.EndCol
+					}
+					for rr := mr.StartRow + 1; rr <= mr.EndRow; rr++ {
+						if !rowSet[rr] {
+							rowSet[rr] = true
+							rowIdxs = append(rowIdxs, rr)
+						}
+					}
+				}
+				sort.Ints(rowIdxs)
 				rows := make([][]string, 0, len(rowIdxs))
 				var sb strings.Builder
 				gridLimit := max(int64(totalNonEmpty)*16, int64(1<<18))
@@ -2517,7 +2697,7 @@ func extractXLSXStructuredBlocks(wb *Workbook) []StructuredBlock {
 						sb.WriteString(strings.Join(rowVals, "\t"))
 					}
 				} else {
-					if maxCol < 256 && int64(maxCol+1) <= gridLimit/int64(len(rowIdxs)) {
+					if int64(maxCol+1) <= gridLimit/int64(len(rowIdxs)) {
 						colList = make([]int, maxCol+1)
 						for i := range colList {
 							colList[i] = i
@@ -3107,11 +3287,16 @@ func cloneOutlineItems(items []OutlineItem) []OutlineItem {
 	return out
 }
 
-// validate 校验写出配置项之间是否存在互斥冲突（如同时指定WithStripMacros与WithVBAProject）
-// 返回: error 互斥参数冲突错误
+// validate 校验写出配置项之间是否存在互斥冲突或空加密凭据
+// 返回: error 参数非法或互斥冲突错误
 func (c writeConfig) validate() error {
 	if c.stripMacros && len(c.vbaProject) > 0 {
 		return fmt.Errorf("%w: WithStripMacros and WithVBAProject cannot be used together", ErrInvalidArgument)
+	}
+	if c.encrypted {
+		if err := validateEncryptionCredentials(c.encryption); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -3358,8 +3543,8 @@ func (r *Reader) DigitalSignatures() ([]DigitalSignatureInfo, error) {
 	return r.DigitalSignaturesContext(context.Background())
 }
 
-// DigitalSignaturesContext 携带Context解析并验证OPC容器内的全部XML-DSig数字签名与部件摘要
-// 入参: ctx 取消Context
+// DigitalSignaturesContext 携带上下文解析并验证OPC容器内的全部XML-DSig数字签名与部件摘要
+// 入参: ctx 取消上下文
 // 返回: []DigitalSignatureInfo 数字签名信息与验签结果列表, error 读取、取消或关闭错误
 func (r *Reader) DigitalSignaturesContext(ctx context.Context) ([]DigitalSignatureInfo, error) {
 	return r.VerifyDigitalSignaturesContext(ctx, nil)
@@ -3372,15 +3557,15 @@ func (r *Reader) VerifyDigitalSignatures(opts *x509.VerifyOptions) ([]DigitalSig
 	return r.VerifyDigitalSignaturesContext(context.Background(), opts)
 }
 
-// VerifyDigitalSignaturesContext 携带Context解析并验证OPC容器内全部XML-DSig数字签名，传入非nil选项时同步校验X.509证书链
-// 入参: ctx 取消Context, opts 可选X.509证书链校验选项
+// VerifyDigitalSignaturesContext 携带上下文解析并验证OPC容器内全部XML-DSig数字签名，传入非nil选项时同步校验X.509证书链
+// 入参: ctx 取消上下文, opts 可选X.509证书链校验选项
 // 返回: []DigitalSignatureInfo 数字签名信息与验签结果列表, error 读取、取消或关闭错误
 func (r *Reader) VerifyDigitalSignaturesContext(ctx context.Context, opts *x509.VerifyOptions) ([]DigitalSignatureInfo, error) {
 	return r.VerifyDigitalSignaturesWithOptions(ctx, DigitalSignatureVerifyOptions{X509: opts})
 }
 
-// VerifyDigitalSignaturesWithOptions 携带Context验证OPC容器内全部XML-DSig/XAdES数字签名、证书链与CRL/OCSP吊销状态
-// 入参: ctx 取消Context, opts 完整验证与吊销回调配置
+// VerifyDigitalSignaturesWithOptions 携带上下文验证OPC容器内全部XML-DSig/XAdES数字签名、证书链与CRL/OCSP吊销状态
+// 入参: ctx 取消上下文, opts 完整验证与吊销回调配置
 // 返回: []DigitalSignatureInfo 数字签名信息与验签结果列表, error 读取、取消或关闭错误
 func (r *Reader) VerifyDigitalSignaturesWithOptions(ctx context.Context, opts DigitalSignatureVerifyOptions) ([]DigitalSignatureInfo, error) {
 	if !r.acquireRead() {
@@ -3426,7 +3611,7 @@ func (r *Reader) Thumbnail() ([]byte, string, error) {
 }
 
 // Search 跨DOCX/XLSX/PPTX基于PageScene字形坐标执行全文搜索并返回每个命中子串的精确页内高亮矩形
-// 入参: ctx 取消Context, query 搜索关键字或正则表达式, opts 可选搜索配置项
+// 入参: ctx 取消上下文, query 搜索关键字或正则表达式, opts 可选搜索配置项
 // 返回: []SearchMatch 命中结果列表, error 关闭、取消、正则非法或渲染场景错误
 func (r *Reader) Search(ctx context.Context, query string, opts ...SearchOptions) ([]SearchMatch, error) {
 	if !r.acquireRead() {
@@ -3502,7 +3687,7 @@ func (r *Reader) Search(ctx context.Context, query string, opts ...SearchOptions
 }
 
 // StructuredBlocks 跨DOCX/XLSX/PPTX提取统一结构化语义块列表（heading/paragraph/list/table/math/comment/header/footer/footnote/endnote/chart/smartart/notes/pivot/image）
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: []StructuredBlock 统一语义块列表, error 关闭、取消或解析错误
 func (r *Reader) StructuredBlocks(ctx context.Context) ([]StructuredBlock, error) {
 	if !r.acquireRead() {
@@ -3566,7 +3751,7 @@ func (r *Reader) VBAProject() ([]byte, error) {
 }
 
 // ExtractImages 遍历OPC容器提取全部图像媒体部件、探测格式尺寸并反查关系引用来源
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: []ExtractedImage 提取的图像媒体资源列表, error 提取或取消错误
 func (r *Reader) ExtractImages(ctx context.Context) ([]ExtractedImage, error) {
 	if !r.acquireRead() {
@@ -3586,7 +3771,7 @@ func (r *Reader) ExtractImages(ctx context.Context) ([]ExtractedImage, error) {
 }
 
 // ExtractEmbeddings 跨DOCX/XLSX/PPTX提取OPC容器内的全部嵌入OLE对象与嵌入文档包
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: []EmbeddedObject 提取的嵌入对象列表, error 提取、取消或关闭错误
 func (r *Reader) ExtractEmbeddings(ctx context.Context) ([]EmbeddedObject, error) {
 	if !r.acquireRead() {
@@ -3606,7 +3791,7 @@ func (r *Reader) ExtractEmbeddings(ctx context.Context) ([]EmbeddedObject, error
 }
 
 // InspectOverview 免全量DOM解析毫秒级探测当前OOXML文档的宏观安全与结构元数据概览
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: *DocumentOverview 文档宏观元数据概览, error 探测、取消或关闭错误
 func (r *Reader) InspectOverview(ctx context.Context) (*DocumentOverview, error) {
 	if !r.acquireRead() {
@@ -3626,7 +3811,7 @@ func (r *Reader) InspectOverview(ctx context.Context) (*DocumentOverview, error)
 }
 
 // ExtractTables 提取当前OOXML文档中的结构化表格数据，未实现表格提取的格式返回nil
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: []ExtractedTable 提取的结构化表格列表, error 提取或取消错误
 func (r *Reader) ExtractTables(ctx context.Context) ([]ExtractedTable, error) {
 	if !r.acquireRead() {
@@ -3646,7 +3831,7 @@ func (r *Reader) ExtractTables(ctx context.Context) ([]ExtractedTable, error) {
 }
 
 // PageCount 返回文档逻辑总页数
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: int 文档总页数, error 查询或取消错误
 func (r *Reader) PageCount(ctx context.Context) (int, error) {
 	if !r.acquireRead() {
@@ -3666,7 +3851,7 @@ func (r *Reader) PageCount(ctx context.Context) (int, error) {
 }
 
 // PageSize 返回指定索引页面的宽高尺寸（磅）并在关闭后返回os.ErrClosed
-// 入参: ctx 取消Context, index 零基页面索引
+// 入参: ctx 取消上下文, index 零基页面索引
 // 返回: float64 页面宽度（磅）, float64 页面高度（磅）, error 查询或取消错误
 func (r *Reader) PageSize(ctx context.Context, index int) (float64, float64, error) {
 	if !r.acquireRead() {
@@ -3685,8 +3870,170 @@ func (r *Reader) PageSize(ctx context.Context, index int) (float64, float64, err
 	return r.provider.pageSize(ctx, index, r.fonts)
 }
 
+// PagesInfo 返回文档全部逻辑渲染页与底层物理幻灯片、备注页、工作表或Word节的精确对应关系
+// 入参: ctx 取消上下文
+// 返回: []PageInfo 逻辑页元数据切片, error 查询、关闭或取消错误
+func (r *Reader) PagesInfo(ctx context.Context) ([]PageInfo, error) {
+	return r.pagesInfoWithFonts(ctx, nil)
+}
+
+// PageInfo 返回指定0基逻辑页索引对应的物理结构元数据
+// 入参: ctx 取消上下文, index 零基页面索引
+// 返回: PageInfo 逻辑页元数据, error 越界、关闭或取消错误
+func (r *Reader) PageInfo(ctx context.Context, index int) (PageInfo, error) {
+	if index < 0 {
+		return PageInfo{}, ErrOutOfRange
+	}
+	infos, err := r.pagesInfoWithFonts(ctx, nil)
+	if err != nil {
+		return PageInfo{}, err
+	}
+	if index >= len(infos) {
+		return PageInfo{}, ErrOutOfRange
+	}
+	return infos[index], nil
+}
+
+// SheetPageRanges 返回Excel工作簿各工作表在逻辑分页视图中的精确页码区间与部件路径（非XLSX格式返回nil,nil）
+// 入参: ctx 取消上下文
+// 返回: []SheetPageRange 工作表分页区间切片, error 查询、关闭或取消错误
+func (r *Reader) SheetPageRanges(ctx context.Context) ([]SheetPageRange, error) {
+	return r.sheetPageRangesWithFonts(ctx, nil)
+}
+
+// pagesInfoWithFonts 使用指定字体目录（nil回退Reader默认字体）查询逻辑页元数据映射
+// 入参: ctx 取消上下文, fonts 可选覆盖字体目录
+// 返回: []PageInfo 逻辑页元数据切片, error 查询、关闭或取消错误
+func (r *Reader) pagesInfoWithFonts(ctx context.Context, fonts *fontCatalog) ([]PageInfo, error) {
+	if !r.acquireRead() {
+		return nil, os.ErrClosed
+	}
+	defer r.releaseRead()
+	if r.provider == nil {
+		return nil, os.ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if fonts == nil {
+		fonts = r.fonts
+	}
+	if pip, ok := r.provider.(pagesInfoProvider); ok {
+		infos, err := pip.pagesInfo(ctx, fonts)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]PageInfo, len(infos))
+		copy(out, infos)
+		return out, nil
+	}
+	cnt, err := r.provider.pageCount(ctx, fonts)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]PageInfo, cnt)
+	for i := 0; i < cnt; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		w, h, serr := r.provider.pageSize(ctx, i, fonts)
+		if serr != nil {
+			return nil, serr
+		}
+		out[i] = PageInfo{
+			PageIndex:      i,
+			Width:          w,
+			Height:         h,
+			SlideIndex:     -1,
+			SheetIndex:     -1,
+			SheetPageIndex: -1,
+			SectionIndex:   -1,
+		}
+	}
+	return out, nil
+}
+
+// sheetPageRangesWithFonts 使用指定字体目录（nil回退Reader默认字体）查询XLSX工作表分页区间映射
+// 入参: ctx 取消上下文, fonts 可选覆盖字体目录
+// 返回: []SheetPageRange 工作表分页区间切片, error 查询、关闭或取消错误
+func (r *Reader) sheetPageRangesWithFonts(ctx context.Context, fonts *fontCatalog) ([]SheetPageRange, error) {
+	if !r.acquireRead() {
+		return nil, os.ErrClosed
+	}
+	defer r.releaseRead()
+	if r.provider == nil {
+		return nil, os.ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sp, ok := r.provider.(sheetPageRangesProvider)
+	if !ok {
+		return nil, nil
+	}
+	if fonts == nil {
+		fonts = r.fonts
+	}
+	ranges, err := sp.sheetPageRanges(ctx, fonts)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]SheetPageRange, len(ranges))
+	copy(out, ranges)
+	return out, nil
+}
+
+// getOrBuildPageScene 并发安全懒构建并以有界LRU缓存指定页码的只读PageScene供零拷贝视图与隔离克隆复用
+// 入参: ctx 取消上下文, index 零基页面索引
+// 返回: *PageScene 缓存的只读页面场景指针, error 构建或取消错误
+func (r *Reader) getOrBuildPageScene(ctx context.Context, index int) (*PageScene, error) {
+	r.sceneCacheMu.Lock()
+	for i := len(r.sceneCache) - 1; i >= 0; i-- {
+		if r.sceneCache[i].index == index && r.sceneCache[i].scene != nil {
+			ent := r.sceneCache[i]
+			if i != len(r.sceneCache)-1 {
+				copy(r.sceneCache[i:], r.sceneCache[i+1:])
+				r.sceneCache[len(r.sceneCache)-1] = ent
+			}
+			r.sceneCacheMu.Unlock()
+			return ent.scene, nil
+		}
+	}
+	r.sceneCacheMu.Unlock()
+	scene, err := r.provider.pageScene(ctx, index, r.fonts)
+	if err != nil {
+		return nil, err
+	}
+	r.sceneCacheMu.Lock()
+	for i := len(r.sceneCache) - 1; i >= 0; i-- {
+		if r.sceneCache[i].index == index && r.sceneCache[i].scene != nil {
+			ent := r.sceneCache[i]
+			if i != len(r.sceneCache)-1 {
+				copy(r.sceneCache[i:], r.sceneCache[i+1:])
+				r.sceneCache[len(r.sceneCache)-1] = ent
+			}
+			r.sceneCacheMu.Unlock()
+			return ent.scene, nil
+		}
+	}
+	if len(r.sceneCache) >= readerSceneCacheCap {
+		copy(r.sceneCache, r.sceneCache[1:])
+		r.sceneCache[len(r.sceneCache)-1] = readerSceneCacheEntry{index: index, scene: scene}
+	} else {
+		r.sceneCache = append(r.sceneCache, readerSceneCacheEntry{index: index, scene: scene})
+	}
+	r.sceneCacheMu.Unlock()
+	return scene, nil
+}
+
 // PageScene 返回指定索引页面的独立深拷贝矢量场景树并在关闭后返回os.ErrClosed（只读字体原始字节跨页共享隔离副本）
-// 入参: ctx 取消Context, index 零基页面索引
+// 入参: ctx 取消上下文, index 零基页面索引
 // 返回: *PageScene 页面矢量场景树隔离副本, error 构建或取消错误
 func (r *Reader) PageScene(ctx context.Context, index int) (*PageScene, error) {
 	if !r.acquireRead() {
@@ -3702,15 +4049,47 @@ func (r *Reader) PageScene(ctx context.Context, index int) (*PageScene, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	scene, err := r.provider.pageScene(ctx, index, r.fonts)
+	scene, err := r.getOrBuildPageScene(ctx, index)
 	if err != nil {
 		return nil, err
 	}
-	return materializePageSceneOutlinesWithFontBlobs(scene, true, r.clonePublicFontData), nil
+	materialize := r.sceneOutlineMode != SceneOutlineSkip
+	return clonePageSceneForPublic(scene, true, materialize, r.clonePublicFontData), nil
+}
+
+// ViewPageScene 以零拷贝只读视图方式将指定0基页码的页面场景安全传递给回调函数并在整个回调期间持有读引用计数防并发Close
+// 回调中收到的*PageScene及其图元、图像Data与只读字体字节严禁修改，且不得保留引用逃逸到回调之外
+// 入参: ctx 取消上下文, pageIndex 零基页面索引, fn 只读场景访问回调函数
+// 返回: error 构建、取消、关闭或回调返回的错误
+func (r *Reader) ViewPageScene(ctx context.Context, pageIndex int, fn func(*PageScene) error) error {
+	if fn == nil {
+		return fmt.Errorf("%w: nil callback", ErrNilArgument)
+	}
+	if !r.acquireRead() {
+		return os.ErrClosed
+	}
+	defer r.releaseRead()
+	if r.provider == nil {
+		return os.ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	scene, err := r.getOrBuildPageScene(ctx, pageIndex)
+	if err != nil {
+		return err
+	}
+	if r.sceneOutlineMode == SceneOutlineAlways {
+		scene = materializePageSceneOutlinesWithFontBlobs(scene, true, r.clonePublicFontData)
+	}
+	return fn(scene)
 }
 
 // ExtractText 提取文档全部纯文本内容
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: string 文档纯文本内容, error 提取或取消错误
 func (r *Reader) ExtractText(ctx context.Context) (string, error) {
 	if !r.acquireRead() {
@@ -3730,7 +4109,7 @@ func (r *Reader) ExtractText(ctx context.Context) (string, error) {
 }
 
 // Outlines 返回文档大纲目录树深拷贝隔离副本
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: []OutlineItem 文档大纲节点列表副本, error 提取或取消错误
 func (r *Reader) Outlines(ctx context.Context) ([]OutlineItem, error) {
 	if !r.acquireRead() {
@@ -3790,6 +4169,10 @@ func (r *Reader) Close() error {
 	r.file = nil
 	r.tempPath = ""
 	r.mu.Unlock()
+	r.sceneCacheMu.Lock()
+	clear(r.sceneCache)
+	r.sceneCache = nil
+	r.sceneCacheMu.Unlock()
 	r.fontBlobMu.Lock()
 	r.publicFontBlobs = nil
 	r.fontBlobMu.Unlock()
@@ -3827,7 +4210,7 @@ func (r *Reader) propertiesLocked() DocProperties {
 }
 
 // wordLocked 在调用方已持有活跃读计数的前提下解析并返回WordDocument深拷贝副本，避免嵌套acquireRead被并发Close截断
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: *WordDocument 文档副本指针, error 解析或取消错误
 func (r *Reader) wordLocked(ctx context.Context) (*WordDocument, error) {
 	if ctx == nil {
@@ -3883,7 +4266,7 @@ func (r *Reader) wordLocked(ctx context.Context) (*WordDocument, error) {
 }
 
 // presentationLocked 在调用方已持有活跃读计数的前提下解析并返回Presentation模型，避免嵌套acquireRead被并发Close截断
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: *Presentation 结构化演示文稿模型, error 解析或取消错误
 func (r *Reader) presentationLocked(ctx context.Context) (*Presentation, error) {
 	if ctx == nil {

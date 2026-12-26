@@ -59,7 +59,7 @@ const (
 
 // OMML公开结构化AST节点类型枚举
 const (
-	// OMMLNodeText 表示数学文本或符号运行节点
+	// OMMLNodeText 表示数学文本或符号片段节点
 	OMMLNodeText OMMLNodeKind = "text"
 	// OMMLNodeFrac 表示分式节点
 	OMMLNodeFrac OMMLNodeKind = "frac"
@@ -113,6 +113,7 @@ const (
 	ommlNSWord          = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 	ommlDefaultFont     = "Cambria Math"
 	ommlDefaultSizePt   = 12.0
+	ommlMinFontSizePt   = 0.5
 	ommlMinScriptSizePt = 4.5
 	ommlScriptScale     = 0.72
 	ommlAxisRatio       = 0.28
@@ -120,7 +121,9 @@ const (
 	ommlMinRuleThickPt  = 0.55
 	ommlMaxParseDepth   = 512
 	ommlMaxSpacingPt    = 1e6
-	ommlMaxFontSizePt   = 1e4
+	ommlMaxFontSizePt   = 4096.0
+	ommlMinScale        = 0.05
+	ommlMaxScale        = 64.0
 )
 
 // ommlDoubleStruckExceptions 映射黑板粗体位于BMP字母符号区的特例码点
@@ -273,6 +276,9 @@ type ommlRunProps struct {
 	Highlight     gfxgo.Color
 	HasHighlight  bool
 	HighlightName string
+	ColorSpec     dmlColorSpec
+	HighlightSpec dmlColorSpec
+	RawFontFamily string
 }
 
 // WordMathProperties 表示Word文档settings.xml中<m:mathPr>全局数学公式排版属性
@@ -492,9 +498,9 @@ func NewMathFormulaFromNodes(nodes ...OMMLNode) (*MathFormula, error) {
 	}, nil
 }
 
-// NewOMMLText 构造OMML数学文本运行AST节点
+// NewOMMLText 构造OMML数学文本片段AST节点
 // 入参: text 数学文本或符号内容
-// 返回: OMMLNode 文本运行节点
+// 返回: OMMLNode 文本片段节点
 func NewOMMLText(text string) OMMLNode {
 	return OMMLNode{Kind: OMMLNodeText, Text: text}
 }
@@ -2383,6 +2389,12 @@ func parseOMMLMathRunProps(sc *xmlScanner, rp *ommlRunProps) {
 // parseOMMLHostRunProps 解析<w:rPr>或<a:rPr>字号、字体、颜色/主题色、粗斜体、下划线、删除线与高亮属性
 // 入参: sc XML流式扫描器, rp 待填充的数学文本样式指针
 func parseOMMLHostRunProps(sc *xmlScanner, rp *ommlRunProps) {
+	parseOMMLHostRunPropsWithTheme(sc, rp, nil, nil)
+}
+
+// parseOMMLHostRunPropsWithTheme 按可选主题与颜色映射表解析<w:rPr>或<a:rPr>样式属性并保留DrawingML颜色修饰链与主题字体别名
+// 入参: sc XML流式扫描器, rp 待填充的数学文本样式指针, theme 可选文档主题数据, clrMap 可选颜色映射表
+func parseOMMLHostRunPropsWithTheme(sc *xmlScanner, rp *ommlRunProps, theme *themeData, clrMap map[string]string) {
 	if szStr, ok := sc.attrString("sz"); ok && szStr != "" {
 		if v, ok := parseOMMLFiniteFloat(szStr); ok && v > 0 {
 			rp.FontSize = v / 100.0
@@ -2420,7 +2432,14 @@ func parseOMMLHostRunProps(sc *xmlScanner, rp *ommlRunProps) {
 			}
 			depth--
 		case xmlStart, xmlSelfClose:
-			switch string(sc.local) {
+			localName := string(sc.local)
+			if depth == 1 && (localName == "ln" || localName == "uLn" || localName == "uFill" || localName == "effectLst" || localName == "effectDag" || localName == "gradFill" || localName == "pattFill" || localName == "blipFill") {
+				if sc.kind == xmlStart {
+					sc.skipElement()
+				}
+				continue
+			}
+			switch localName {
 			case "sz":
 				if v, ok := parseOMMLFiniteFloat(ommlAttrVal(sc)); ok && v > 0 {
 					rp.FontSize = halfPtToPt(v)
@@ -2436,41 +2455,44 @@ func parseOMMLHostRunProps(sc *xmlScanner, rp *ommlRunProps) {
 				if ts, ok := sc.attrByLocal("themeShade"); ok {
 					rp.ThemeShade = decodeXMLText(ts)
 				}
-				if c, ok := docxResolveWordColor(ommlAttrVal(sc), rp.ThemeColor, rp.ThemeTint, rp.ThemeShade, nil); ok {
+				if c, ok := docxResolveWordColor(ommlAttrVal(sc), rp.ThemeColor, rp.ThemeTint, rp.ThemeShade, theme); ok {
 					rp.Color = c
 					rp.HasColor = true
 				}
-			case "srgbClr":
-				if c, ok := parseHexRGB(ommlAttrVal(sc)); ok {
-					if inHighlight {
-						rp.Highlight = c
-						rp.HasHighlight = true
-					} else {
-						rp.Color = c
-						rp.HasColor = true
+			case "srgbClr", "schemeClr", "prstClr", "sysClr", "hslClr":
+				spec := scanDMLColorElement(sc)
+				if spec.Kind != dmlColorNone {
+					effTh := theme
+					if effTh == nil {
+						effTh = builtinDefaultTheme
 					}
-				}
-			case "schemeClr":
-				slot := ommlAttrVal(sc)
-				if slot != "" {
-					if c, ok := docxResolveWordColor("", slot, "", "", nil); ok {
-						if inHighlight {
+					if inHighlight {
+						rp.HighlightSpec = spec
+						if c, ok := effTh.resolveColor(spec, clrMap, nil); ok {
 							rp.Highlight = c
 							rp.HasHighlight = true
-						} else {
-							rp.ThemeColor = slot
+						}
+					} else {
+						rp.ColorSpec = spec
+						if spec.Kind == dmlColorScheme {
+							rp.ThemeColor = spec.Scheme
+						}
+						if c, ok := effTh.resolveColor(spec, clrMap, nil); ok {
 							rp.Color = c
 							rp.HasColor = true
 						}
 					}
 				}
+				continue
 			case "rFonts":
 				if fam := vmlAttrAny(sc, "w:ascii", "ascii", "w:hAnsi", "hAnsi", "w:eastAsia", "eastAsia"); fam != "" {
-					rp.FontFamily = fam
+					rp.RawFontFamily = fam
+					rp.FontFamily = ommlResolveThemeFontAlias(fam, theme)
 				}
-			case "latin":
-				if tf := sc.attrValue("typeface"); tf != "" {
-					rp.FontFamily = tf
+			case "latin", "ea", "cs":
+				if tf := sc.attrValue("typeface"); tf != "" && (localName == "latin" || rp.RawFontFamily == "") {
+					rp.RawFontFamily = tf
+					rp.FontFamily = ommlResolveThemeFontAlias(tf, theme)
 				}
 			case "b":
 				rp.Bold = ommlAttrBool(sc)
@@ -2515,6 +2537,147 @@ func parseOMMLHostRunProps(sc *xmlScanner, rp *ommlRunProps) {
 			}
 		}
 	}
+}
+
+// ommlResolveThemeFontAlias 将DrawingML主题字体别名解析为真实字体家族名
+// 入参: alias 原始字体名或主题别名, theme 可选文档主题数据
+// 返回: string 解析后的字体家族名
+func ommlResolveThemeFontAlias(alias string, theme *themeData) string {
+	if theme == nil || !strings.HasPrefix(alias, "+") {
+		return alias
+	}
+	switch alias {
+	case "+mj-lt":
+		if theme.MajorFont.Latin != "" {
+			return theme.MajorFont.Latin
+		}
+	case "+mj-ea":
+		if theme.MajorFont.EA != "" {
+			return theme.MajorFont.EA
+		}
+		if theme.MajorFont.Latin != "" {
+			return theme.MajorFont.Latin
+		}
+	case "+mj-cs":
+		if theme.MajorFont.CS != "" {
+			return theme.MajorFont.CS
+		}
+		if theme.MajorFont.Latin != "" {
+			return theme.MajorFont.Latin
+		}
+	case "+mn-lt":
+		if theme.MinorFont.Latin != "" {
+			return theme.MinorFont.Latin
+		}
+	case "+mn-ea":
+		if theme.MinorFont.EA != "" {
+			return theme.MinorFont.EA
+		}
+		if theme.MinorFont.Latin != "" {
+			return theme.MinorFont.Latin
+		}
+	case "+mn-cs":
+		if theme.MinorFont.CS != "" {
+			return theme.MinorFont.CS
+		}
+		if theme.MinorFont.Latin != "" {
+			return theme.MinorFont.Latin
+		}
+	}
+	return alias
+}
+
+// ommlCloneNode 深度克隆OMML语法树以在主题着色求值时隔离共享母版节点
+// 入参: n 源OMML节点指针
+// 返回: *ommlNode 克隆后的独立节点指针
+func ommlCloneNode(n *ommlNode) *ommlNode {
+	if n == nil {
+		return nil
+	}
+	cp := *n
+	if n.CtrlProps != nil {
+		ctrl := *n.CtrlProps
+		cp.CtrlProps = &ctrl
+	}
+	if len(n.Children) > 0 {
+		cp.Children = make([]*ommlNode, len(n.Children))
+		for i, ch := range n.Children {
+			cp.Children[i] = ommlCloneNode(ch)
+		}
+	}
+	if len(n.ColAligns) > 0 {
+		cp.ColAligns = append([]string(nil), n.ColAligns...)
+	}
+	if len(n.ColSpans) > 0 {
+		cp.ColSpans = append([]ommlMatrixColSpan(nil), n.ColSpans...)
+	}
+	cp.Num = ommlCloneNode(n.Num)
+	cp.Den = ommlCloneNode(n.Den)
+	cp.Deg = ommlCloneNode(n.Deg)
+	cp.Base = ommlCloneNode(n.Base)
+	cp.Sub = ommlCloneNode(n.Sub)
+	cp.Sup = ommlCloneNode(n.Sup)
+	cp.Lim = ommlCloneNode(n.Lim)
+	cp.FuncName = ommlCloneNode(n.FuncName)
+	return &cp
+}
+
+// ommlApplyThemeToRunProps 使用幻灯片真实主题与颜色映射表重新求值数学文本样式的颜色修饰链与主题字体别名
+// 入参: rp 待更新的数学文本样式指针, theme 文档主题数据, clrMap 颜色映射表
+func ommlApplyThemeToRunProps(rp *ommlRunProps, theme *themeData, clrMap map[string]string) {
+	if rp == nil {
+		return
+	}
+	effTh := theme
+	if effTh == nil {
+		effTh = builtinDefaultTheme
+	}
+	if rp.ColorSpec.Kind != dmlColorNone {
+		if c, ok := effTh.resolveColor(rp.ColorSpec, clrMap, nil); ok {
+			rp.Color = c
+			rp.HasColor = true
+		}
+	} else if rp.ThemeColor != "" {
+		spec := dmlColorSpec{Kind: dmlColorScheme, Scheme: rp.ThemeColor}
+		if c, ok := effTh.resolveColor(spec, clrMap, nil); ok {
+			rp.Color = c
+			rp.HasColor = true
+		}
+	}
+	if rp.HighlightSpec.Kind != dmlColorNone {
+		if c, ok := effTh.resolveColor(rp.HighlightSpec, clrMap, nil); ok {
+			rp.Highlight = c
+			rp.HasHighlight = true
+		}
+	}
+	if rp.RawFontFamily != "" {
+		rp.FontFamily = ommlResolveThemeFontAlias(rp.RawFontFamily, theme)
+	} else if strings.HasPrefix(rp.FontFamily, "+") {
+		rp.FontFamily = ommlResolveThemeFontAlias(rp.FontFamily, theme)
+	}
+}
+
+// ommlResolveNodeTheme 递归将OMML语法树中的所有颜色修饰链与主题字体别名按真实主题与clrMap求值
+// 入参: n 待求值的OMML节点指针, theme 文档主题数据, clrMap 颜色映射表
+func ommlResolveNodeTheme(n *ommlNode, theme *themeData, clrMap map[string]string) {
+	if n == nil {
+		return
+	}
+	ommlApplyThemeToRunProps(&n.RunProps, theme, clrMap)
+	if n.CtrlProps != nil {
+		ommlApplyThemeToRunProps(n.CtrlProps, theme, clrMap)
+	}
+	for _, ch := range n.Children {
+		ommlResolveNodeTheme(ch, theme, clrMap)
+	}
+	ommlResolveNodeTheme(n.Num, theme, clrMap)
+	ommlResolveNodeTheme(n.Den, theme, clrMap)
+	ommlResolveNodeTheme(n.Deg, theme, clrMap)
+	ommlResolveNodeTheme(n.Base, theme, clrMap)
+	ommlResolveNodeTheme(n.Sub, theme, clrMap)
+	ommlResolveNodeTheme(n.Sup, theme, clrMap)
+	ommlResolveNodeTheme(n.Lim, theme, clrMap)
+	ommlResolveNodeTheme(n.FuncName, theme, clrMap)
 }
 
 // parseOMMLFrac 解析<m:f>分数结构
@@ -3848,17 +4011,50 @@ func expandOMMLMathParaLines(node *ommlNode) []*ommlNode {
 	return out
 }
 
+// clampOMMLFontSize 校验OMML字号有限性并钳制至安全排版区间[0.5,4096]pt
+// 入参: size 原始字号(pt)
+// 返回: float64 归一化后的有效字号(pt)
+func clampOMMLFontSize(size float64) float64 {
+	if !isFiniteFloat(size) || size <= 0 {
+		return ommlDefaultSizePt
+	}
+	if size < ommlMinFontSizePt {
+		return ommlMinFontSizePt
+	}
+	if size > ommlMaxFontSizePt {
+		return ommlMaxFontSizePt
+	}
+	return size
+}
+
+// clampOMMLScale 校验OMML相对缩放因子有限性并钳制至安全区间
+// 入参: scale 原始缩放系数
+// 返回: float64 归一化后的有效缩放系数
+func clampOMMLScale(scale float64) float64 {
+	if !isFiniteFloat(scale) || scale <= 0 {
+		return 1.0
+	}
+	if scale < ommlMinScale {
+		return ommlMinScale
+	}
+	if scale > ommlMaxScale {
+		return ommlMaxScale
+	}
+	return scale
+}
+
 // ommlSubCtx 基于父排版上下文按比例缩减字号并累积嵌套缩放系数（受最小字号保护）
 // 入参: ctx 父级公式排版上下文, ratio 子级字号缩放比例
 // 返回: ommlLayoutCtx 生成的子级排版上下文
 func ommlSubCtx(ctx ommlLayoutCtx, ratio float64) ommlLayoutCtx {
 	sub := ctx
-	sc := ctx.scale
-	if sc <= 0 {
-		sc = 1.0
+	sc := clampOMMLScale(ctx.scale)
+	r := ratio
+	if !isFiniteFloat(r) || r <= 0 {
+		r = ommlScriptScale
 	}
-	sub.scale = sc * ratio
-	sub.fontSize = math.Max(ctx.fontSize*ratio, ommlMinScriptSizePt)
+	sub.scale = clampOMMLScale(sc * r)
+	sub.fontSize = clampOMMLFontSize(math.Max(clampOMMLFontSize(ctx.fontSize)*r, ommlMinScriptSizePt))
 	sub.depth = ctx.depth + 1
 	return sub
 }
@@ -3877,7 +4073,7 @@ func ommlEffectiveMathFont(ctx ommlLayoutCtx) string {
 // 入参: fonts 字体目录, fontSize 基准字号(pt), scale 相对顶层缩放比例, color 默认文字颜色, props 文档级数学属性
 // 返回: ommlLayoutCtx 初始化完成的排版上下文
 func ommlNewLayoutCtx(fonts *fontCatalog, fontSize, scale float64, color gfxgo.Color, props *WordMathProperties) ommlLayoutCtx {
-	ctx := ommlLayoutCtx{fonts: fonts, fontSize: fontSize, scale: scale, color: color, props: props}
+	ctx := ommlLayoutCtx{fonts: fonts, fontSize: clampOMMLFontSize(fontSize), scale: clampOMMLScale(scale), color: color, props: props}
 	if fonts != nil {
 		if face := fonts.resolveFace(ommlEffectiveMathFont(ctx), false, false); face != nil {
 			if mc := face.MathConstants(); mc != nil {
@@ -4341,11 +4537,7 @@ func measureOMMLWithProps(node *ommlNode, fonts *fontCatalog, fontSize float64, 
 	if fonts == nil {
 		fonts = getDefaultMetafileFonts()
 	}
-	if !isFiniteFloat(fontSize) || fontSize <= 0 {
-		fontSize = ommlDefaultSizePt
-	} else if fontSize > ommlMaxFontSizePt {
-		fontSize = ommlMaxFontSizePt
-	}
+	fontSize = clampOMMLFontSize(fontSize)
 	box := layoutOMMLNode(node, ommlNewLayoutCtx(fonts, fontSize, 1.0, color, props))
 	return box.W, box.Asc, box.Desc
 }
@@ -4360,11 +4552,7 @@ func renderOMMLToSceneWithProps(node *ommlNode, fonts *fontCatalog, x, baselineY
 	if fonts == nil {
 		fonts = getDefaultMetafileFonts()
 	}
-	if !isFiniteFloat(fontSize) || fontSize <= 0 {
-		fontSize = ommlDefaultSizePt
-	} else if fontSize > ommlMaxFontSizePt {
-		fontSize = ommlMaxFontSizePt
-	}
+	fontSize = clampOMMLFontSize(fontSize)
 	if !isFiniteFloat(maxWidth) || maxWidth < 0 {
 		maxWidth = 0
 	}
@@ -4477,11 +4665,7 @@ func measureOMMLWithPropsMaxWidth(node *ommlNode, fonts *fontCatalog, fontSize f
 	if fonts == nil {
 		fonts = getDefaultMetafileFonts()
 	}
-	if !isFiniteFloat(fontSize) || fontSize <= 0 {
-		fontSize = ommlDefaultSizePt
-	} else if fontSize > ommlMaxFontSizePt {
-		fontSize = ommlMaxFontSizePt
-	}
+	fontSize = clampOMMLFontSize(fontSize)
 	if !isFiniteFloat(maxWidth) || maxWidth < 0 {
 		maxWidth = 0
 	}
@@ -4524,15 +4708,13 @@ func measureOMMLWithPropsMaxWidth(node *ommlNode, fonts *fontCatalog, fontSize f
 // 入参: node 行内公式节点, fonts 字体目录, fontSize 字号(pt), color 文字颜色, firstAvailW 首行剩余宽度, contAvailW 续行可用宽度, props 文档级数学属性
 // 返回: []*ommlNode 拆分后的行内公式段切片，无需或无法拆分返回nil
 func wrapOMMLInlineMath(node *ommlNode, fonts *fontCatalog, fontSize float64, color gfxgo.Color, firstAvailW, contAvailW float64, props *WordMathProperties) []*ommlNode {
-	if node == nil || firstAvailW <= 0 || contAvailW <= 0 {
+	if node == nil || !isFiniteFloat(firstAvailW) || !isFiniteFloat(contAvailW) || firstAvailW <= 0 || contAvailW <= 0 {
 		return nil
 	}
 	if fonts == nil {
 		fonts = getDefaultMetafileFonts()
 	}
-	if fontSize <= 0 {
-		fontSize = ommlDefaultSizePt
-	}
+	fontSize = clampOMMLFontSize(fontSize)
 	target := node
 	if node.Kind == ommlKindMathPara && len(node.Children) == 1 {
 		target = node.Children[0]
@@ -4565,8 +4747,9 @@ func layoutOMMLMathParaLines(node *ommlNode, fonts *fontCatalog, fontSize float6
 	if fonts == nil {
 		fonts = getDefaultMetafileFonts()
 	}
-	if fontSize <= 0 {
-		fontSize = ommlDefaultSizePt
+	fontSize = clampOMMLFontSize(fontSize)
+	if !isFiniteFloat(maxWidth) || maxWidth < 0 {
+		maxWidth = 0
 	}
 	lOff := 0.0
 	effMaxW := maxWidth
@@ -4743,6 +4926,10 @@ func layoutOMMLMathParaLines(node *ommlNode, fonts *fontCatalog, fontSize float6
 // 入参: node 块级公式段落节点, fonts 字体目录, x 起始横坐标, baselineY 首行基线纵坐标, fontSize 基准字号(pt), color 默认颜色, maxWidth 最大可用宽度, props 文档级数学属性
 // 返回: []SceneElement 排版生成的场景元素切片, float64 块级公式总宽度, float64 首行基线上升高度, float64 首行基线以下总高度
 func renderOMMLMathPara(node *ommlNode, fonts *fontCatalog, x, baselineY, fontSize float64, color gfxgo.Color, maxWidth float64, props *WordMathProperties) ([]SceneElement, float64, float64, float64) {
+	fontSize = clampOMMLFontSize(fontSize)
+	if !isFiniteFloat(maxWidth) || maxWidth < 0 {
+		maxWidth = 0
+	}
 	plines, maxW := layoutOMMLMathParaLines(node, fonts, fontSize, color, maxWidth, props)
 	if len(plines) == 0 {
 		return nil, 0, 0, 0
@@ -4867,6 +5054,8 @@ func ommlApplyNodeProps(ctx ommlLayoutCtx, n *ommlNode) ommlLayoutCtx {
 	if n == nil {
 		return ctx
 	}
+	ctx.fontSize = clampOMMLFontSize(ctx.fontSize)
+	ctx.scale = clampOMMLScale(ctx.scale)
 	if n.CtrlProps != nil {
 		cp := n.CtrlProps
 		if cp.HasColor {
@@ -4876,12 +5065,10 @@ func ommlApplyNodeProps(ctx ommlLayoutCtx, n *ommlNode) ommlLayoutCtx {
 				ctx.color = c
 			}
 		}
-		if cp.HasSize && cp.FontSize > 0 {
-			sc := ctx.scale
-			if sc <= 0 {
-				sc = 1.0
-			}
-			ctx.fontSize = math.Max(cp.FontSize*sc, ommlMinScriptSizePt)
+		if cp.HasSize && isFiniteFloat(cp.FontSize) && cp.FontSize > 0 {
+			sc := clampOMMLScale(ctx.scale)
+			baseSz := clampOMMLFontSize(cp.FontSize)
+			ctx.fontSize = clampOMMLFontSize(math.Max(baseSz*sc, ommlMinScriptSizePt))
 		}
 	}
 	if n.HasArgSz && n.ArgSz != 0 {
@@ -4894,13 +5081,8 @@ func ommlApplyNodeProps(ctx ommlLayoutCtx, n *ommlNode) ommlLayoutCtx {
 		} else {
 			inv := 1.0 / step
 			for k := 0; k < argSz; k++ {
-				nextSize := ctx.fontSize * inv
-				nextScale := ctx.scale * inv
-				if !isFiniteFloat(nextSize) || !isFiniteFloat(nextScale) {
-					break
-				}
-				ctx.fontSize = nextSize
-				ctx.scale = nextScale
+				ctx.fontSize = clampOMMLFontSize(ctx.fontSize * inv)
+				ctx.scale = clampOMMLScale(ctx.scale * inv)
 			}
 		}
 	}
@@ -5241,14 +5423,11 @@ func layoutOMMLRun(n *ommlNode, ctx ommlLayoutCtx) ommlBoxLayout {
 		return ommlBoxLayout{}
 	}
 	rp := n.RunProps
-	fSize := ctx.fontSize
+	fSize := clampOMMLFontSize(ctx.fontSize)
 	if rp.HasSize && isFiniteFloat(rp.FontSize) && rp.FontSize > 0 {
-		sc := ctx.scale
-		if !isFiniteFloat(sc) || sc <= 0 {
-			sc = 1.0
-		}
-		baseSz := math.Min(rp.FontSize, ommlMaxFontSizePt)
-		fSize = math.Min(math.Max(baseSz*sc, ommlMinScriptSizePt), ommlMaxFontSizePt)
+		sc := clampOMMLScale(ctx.scale)
+		baseSz := clampOMMLFontSize(rp.FontSize)
+		fSize = clampOMMLFontSize(math.Max(baseSz*sc, ommlMinScriptSizePt))
 	}
 	if rp.HasArgSz && rp.ArgSz != 0 {
 		argSz := clampOMMLArgSz(rp.ArgSz)
@@ -5258,11 +5437,7 @@ func layoutOMMLRun(n *ommlNode, ctx ommlLayoutCtx) ommlBoxLayout {
 			}
 		} else {
 			for k := 0; k < argSz; k++ {
-				nextSize := fSize / ommlScriptScale
-				if !isFiniteFloat(nextSize) {
-					break
-				}
-				fSize = nextSize
+				fSize = clampOMMLFontSize(fSize / ommlScriptScale)
 			}
 		}
 	}

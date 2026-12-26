@@ -108,7 +108,7 @@ type cfbMiniReaderAt struct {
 	size              int64
 }
 
-// cfbWriteStreamSource 描述流式写入MS-CFB复合文档的单个顶层流数据源（支持字节切片或io.ReadSeeker）
+// cfbWriteStreamSource 描述流式写入MS-CFB复合文档的单个流数据源（支持/分隔多级存储路径与字节切片或io.ReadSeeker）
 type cfbWriteStreamSource struct {
 	name   string
 	data   []byte
@@ -160,8 +160,10 @@ func openCFB(r io.ReaderAt, size int64) (*cfbReader, error) {
 		return nil, ErrUnsupportedFormat
 	}
 	var hdr [512]byte
-	if _, err := r.ReadAt(hdr[:], 0); err != nil {
+	if n, err := r.ReadAt(hdr[:], 0); err != nil && !(errors.Is(err, io.EOF) && n == len(hdr)) {
 		return nil, err
+	} else if n < len(hdr) {
+		return nil, io.ErrUnexpectedEOF
 	}
 	if !isCFBHeader(hdr[:]) {
 		return nil, ErrUnsupportedFormat
@@ -202,7 +204,7 @@ func openCFB(r io.ReaderAt, size int64) (*cfbReader, error) {
 	}
 	entriesPerSec := int(secSize / 4)
 	if uint64(len(fatSectors)) > uint64(math.MaxInt/4)/uint64(entriesPerSec) {
-		return nil, fmt.Errorf("cfb FAT table too large")
+		return nil, fmt.Errorf("%w: cfb FAT table too large", ErrLimitExceeded)
 	}
 	c.fat = make([]uint32, 0, len(fatSectors)*entriesPerSec)
 	secBuf := make([]byte, int(secSize))
@@ -255,7 +257,14 @@ func openCFB(r io.ReaderAt, size int64) (*cfbReader, error) {
 		}
 		c.miniStreamSectors = msSectors
 	}
-	if numMiniFAT > 0 && firstMiniFAT <= cfbMaxRegSect {
+	if root.streamSize > 0 && len(c.miniStreamSectors) > 0 && numMiniFAT > 0 && firstMiniFAT <= cfbMaxRegSect {
+		maxMiniStreamBytes := uint64(len(c.miniStreamSectors)) * uint64(secSize)
+		effMiniBytes := min(root.streamSize, maxMiniStreamBytes)
+		maxMiniSectors := (effMiniBytes + uint64(c.miniSectorSize) - 1) / uint64(c.miniSectorSize)
+		maxNeededMiniFAT := (maxMiniSectors + uint64(entriesPerSec) - 1) / uint64(entriesPerSec)
+		if uint64(numMiniFAT) > maxNeededMiniFAT {
+			return nil, fmt.Errorf("%w: cfb miniFAT sector count %d exceeds limit %d", ErrLimitExceeded, numMiniFAT, maxNeededMiniFAT)
+		}
 		mfSectors, err := cfbFollowChain(c.fat, firstMiniFAT)
 		if err != nil {
 			return nil, err
@@ -263,8 +272,13 @@ func openCFB(r io.ReaderAt, size int64) (*cfbReader, error) {
 		if uint64(len(mfSectors)) > uint64(numMiniFAT) {
 			mfSectors = mfSectors[:numMiniFAT]
 		}
-		if uint64(len(mfSectors)) > maxSecs || uint64(len(mfSectors)) > uint64(math.MaxInt/4)/uint64(entriesPerSec) {
-			return nil, fmt.Errorf("cfb miniFAT table too large")
+		if uint64(len(mfSectors)) > maxNeededMiniFAT || uint64(len(mfSectors)) > maxSecs || uint64(len(mfSectors)) > uint64(math.MaxInt/4)/uint64(entriesPerSec) {
+			return nil, fmt.Errorf("%w: cfb miniFAT table too large", ErrLimitExceeded)
+		}
+		for _, s := range mfSectors {
+			if uint64(s) >= maxSecs {
+				return nil, fmt.Errorf("cfb miniFAT sector %d out of bounds", s)
+			}
 		}
 		c.miniFAT = make([]uint32, 0, len(mfSectors)*entriesPerSec)
 		for _, s := range mfSectors {
@@ -436,7 +450,7 @@ func cfbCheckDirAlloc(dirSecCount, entriesPerSec int, maxSectors, maxMemBytes ui
 		return 0, fmt.Errorf("invalid cfb directory chain")
 	}
 	if uint64(dirSecCount) > maxSectors {
-		return 0, fmt.Errorf("cfb directory table exceeds file size")
+		return 0, fmt.Errorf("%w: cfb directory table exceeds file size", ErrLimitExceeded)
 	}
 	entrySize := uint64(unsafe.Sizeof(cfbDirEntry{}))
 	if entrySize == 0 {
@@ -450,11 +464,11 @@ func cfbCheckDirAlloc(dirSecCount, entriesPerSec int, maxSectors, maxMemBytes ui
 		}
 	}
 	if uint64(dirSecCount) > maxEntries/uint64(entriesPerSec) {
-		return 0, fmt.Errorf("cfb directory table too large")
+		return 0, fmt.Errorf("%w: cfb directory table too large", ErrLimitExceeded)
 	}
 	total := uint64(dirSecCount) * uint64(entriesPerSec)
 	if total > maxEntries || total > uint64(math.MaxInt) {
-		return 0, fmt.Errorf("cfb directory table too large")
+		return 0, fmt.Errorf("%w: cfb directory table too large", ErrLimitExceeded)
 	}
 	return int(total), nil
 }
@@ -571,7 +585,7 @@ func cfbNeedsV4(nodeCount, miniStreamLen, miniFATCount int64, sizes, largeSizes 
 }
 
 // writeCFBStream 流式写出MS-CFB复合文档并在超2GB或超v3扇区容量时自动切换为v4(4096B扇区)
-// 入参: w 目标输出流, streams 顶层流数据源列表
+// 入参: w 目标输出流, streams 流数据源列表（支持/分隔多级存储路径）
 // 返回: error 写出错误
 func writeCFBStream(w io.Writer, streams []cfbWriteStreamSource) error {
 	return writeCFBStreamWithVersion(w, streams, false)
@@ -1064,8 +1078,14 @@ func (c *cfbReader) readSectorInto(sector uint32, dst []byte) error {
 	if off < 0 || int64(c.sectorSize) > c.size || off > c.size-int64(c.sectorSize) {
 		return fmt.Errorf("cfb sector %d out of bounds", sector)
 	}
-	_, err := c.r.ReadAt(dst[:c.sectorSize], off)
-	return err
+	n, err := c.r.ReadAt(dst[:c.sectorSize], off)
+	if err != nil && !(errors.Is(err, io.EOF) && n == c.sectorSize) {
+		return err
+	}
+	if n < c.sectorSize {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
 }
 
 // readDIFAT 解析头部109项与外链DIFAT扇区收集全部FAT扇区号
@@ -1073,11 +1093,26 @@ func (c *cfbReader) readSectorInto(sector uint32, dst []byte) error {
 // 返回: []uint32 全部有效FAT扇区编号列表, error 读取或结构错误
 func (c *cfbReader) readDIFAT(hdr []byte, numFAT, firstDIFAT, numDIFAT uint32) ([]uint32, error) {
 	maxSectors := c.maxSectors()
-	if numFAT == 0 || maxSectors == 0 || uint64(numFAT) > maxSectors {
+	if numFAT == 0 || maxSectors == 0 {
 		return nil, fmt.Errorf("invalid cfb FAT sector count")
 	}
+	entriesPerSec := uint64(c.sectorSize / 4)
+	if entriesPerSec == 0 {
+		return nil, fmt.Errorf("invalid cfb sector size")
+	}
+	maxNeededFAT := (maxSectors + entriesPerSec - 1) / entriesPerSec
+	if uint64(numFAT) > maxNeededFAT {
+		return nil, fmt.Errorf("%w: cfb FAT sector count %d exceeds limit %d", ErrLimitExceeded, numFAT, maxNeededFAT)
+	}
 	if uint64(numDIFAT) > maxSectors {
-		return nil, fmt.Errorf("invalid cfb DIFAT sector count")
+		return nil, fmt.Errorf("%w: cfb DIFAT sector count %d exceeds limit %d", ErrLimitExceeded, numDIFAT, maxSectors)
+	}
+	if numFAT > cfbHeaderDIFATCnt && entriesPerSec > 1 {
+		slotsPerSec := entriesPerSec - 1
+		maxNeededDIFAT := (maxNeededFAT - cfbHeaderDIFATCnt + slotsPerSec - 1) / slotsPerSec
+		if uint64(numDIFAT) > maxNeededDIFAT {
+			return nil, fmt.Errorf("%w: cfb DIFAT sector count %d exceeds limit %d", ErrLimitExceeded, numDIFAT, maxNeededDIFAT)
+		}
 	}
 	initCap := min(uint64(numFAT), uint64(cfbHeaderDIFATCnt))
 	fatSectors := make([]uint32, 0, int(initCap))
@@ -1143,7 +1178,7 @@ func (c *cfbReader) walkDirTree(entries []cfbDirEntry, id uint32, prefix string,
 		return nil
 	}
 	if len(prefix) > cfbMaxPathBytes {
-		return fmt.Errorf("cfb directory path exceeds limit")
+		return fmt.Errorf("%w: cfb directory path exceeds limit", ErrLimitExceeded)
 	}
 	stack := []cfbDirWalkFrame{{id: id, prefix: prefix, depth: 0, state: 0}}
 	totalPathBytes := 0
@@ -1171,7 +1206,7 @@ func (c *cfbReader) walkDirTree(entries []cfbDirEntry, id uint32, prefix string,
 			pathLen += len(frame.prefix) + 1
 		}
 		if pathLen > cfbMaxPathBytes {
-			return fmt.Errorf("cfb directory path exceeds limit")
+			return fmt.Errorf("%w: cfb directory path exceeds limit", ErrLimitExceeded)
 		}
 		if e.rightSibling != cfbNoStream && uint64(e.rightSibling) < uint64(len(entries)) && !visited[e.rightSibling] {
 			stack = append(stack, cfbDirWalkFrame{id: e.rightSibling, prefix: frame.prefix, depth: frame.depth, state: 0})
@@ -1180,7 +1215,7 @@ func (c *cfbReader) walkDirTree(entries []cfbDirEntry, id uint32, prefix string,
 		case cfbObjStream:
 			totalPathBytes += pathLen
 			if totalPathBytes > cfbMaxTotalPathBytes {
-				return fmt.Errorf("cfb total directory paths exceed limit")
+				return fmt.Errorf("%w: cfb total directory paths exceed limit", ErrLimitExceeded)
 			}
 			fullName := e.name
 			if frame.prefix != "" {
@@ -1192,11 +1227,11 @@ func (c *cfbReader) walkDirTree(entries []cfbDirEntry, id uint32, prefix string,
 		case cfbObjStorage:
 			if e.child != cfbNoStream && uint64(e.child) < uint64(len(entries)) && !visited[e.child] {
 				if frame.depth+1 > cfbMaxDirDepth {
-					return fmt.Errorf("cfb directory nesting exceeds limit")
+					return fmt.Errorf("%w: cfb directory nesting exceeds limit", ErrLimitExceeded)
 				}
 				totalPathBytes += pathLen
 				if totalPathBytes > cfbMaxTotalPathBytes {
-					return fmt.Errorf("cfb total directory paths exceed limit")
+					return fmt.Errorf("%w: cfb total directory paths exceed limit", ErrLimitExceeded)
 				}
 				fullName := e.name
 				if frame.prefix != "" {
@@ -1339,7 +1374,7 @@ func (c *cfbReader) readStreamPrefix(name string, maxBytes int64) ([]byte, error
 		want = maxBytes
 	}
 	if uint64(want) > uint64(math.MaxInt) {
-		return nil, fmt.Errorf("cfb stream %q size exceeds platform memory limit", name)
+		return nil, fmt.Errorf("%w: cfb stream %q size exceeds platform memory limit", ErrLimitExceeded, name)
 	}
 	buf := make([]byte, int(want))
 	n, err := ra.ReadAt(buf, 0)
@@ -1364,13 +1399,16 @@ func (c *cfbReader) readStreamLimited(name string, maxBytes int64) ([]byte, erro
 		return nil, err
 	}
 	if sz > maxBytes {
-		return nil, fmt.Errorf("cfb stream %q size %d exceeds limit %d", name, sz, maxBytes)
+		return nil, fmt.Errorf("%w: cfb stream %q size %d exceeds limit %d", ErrLimitExceeded, name, sz, maxBytes)
 	}
 	if sz == 0 {
 		return []byte{}, nil
 	}
-	if sz < 0 || uint64(sz) > uint64(math.MaxInt) || sz > c.size {
+	if sz < 0 {
 		return nil, fmt.Errorf("cfb stream %q size out of range", name)
+	}
+	if uint64(sz) > uint64(math.MaxInt) || sz > c.size {
+		return nil, fmt.Errorf("%w: cfb stream %q size out of range", ErrLimitExceeded, name)
 	}
 	buf := make([]byte, int(sz))
 	n, err := ra.ReadAt(buf, 0)
@@ -1419,6 +1457,9 @@ func (s *cfbSectorReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		n, err := s.r.ReadAt(p[done:done+int(chunk)], fileOff)
 		done += n
 		if err != nil {
+			if errors.Is(err, io.EOF) && n == int(chunk) {
+				continue
+			}
 			if errors.Is(err, io.EOF) && done == want && eof {
 				return done, io.EOF
 			}
@@ -1473,6 +1514,9 @@ func (m *cfbMiniReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		n, err := m.r.ReadAt(p[done:done+int(chunk)], fileOff)
 		done += n
 		if err != nil {
+			if errors.Is(err, io.EOF) && n == int(chunk) {
+				continue
+			}
 			if errors.Is(err, io.EOF) && done == want && eof {
 				return done, io.EOF
 			}

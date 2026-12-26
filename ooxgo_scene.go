@@ -139,11 +139,24 @@ const (
 	ColorGlyphLayerOpPopClip ColorGlyphLayerOp = 4
 )
 
+// SceneOutlineAuto 等常量控制对外返回PageScene时字形1-EM矢量轮廓与预解码位图的物化策略
+const (
+	// SceneOutlineAuto 表示默认策略（PageScene独立副本自动物化轮廓，ViewPageScene零拷贝视图按需惰性读取）
+	SceneOutlineAuto SceneOutlineMode = iota
+	// SceneOutlineSkip 表示跳过全量字形轮廓物化与预解码位图重编码（需单个轮廓时调用SceneGlyph.GlyphOutline）
+	SceneOutlineSkip
+	// SceneOutlineAlways 表示始终物化全部SceneGlyph.Outline与预解码位图字节
+	SceneOutlineAlways
+)
+
 // ScenePaintKind 定义场景填充或描边画刷类型
 type ScenePaintKind uint8
 
 // SceneElementKind 定义页面矢量语义场景元素类型
 type SceneElementKind uint8
+
+// SceneOutlineMode 定义页面场景字形轮廓与位图数据的物化策略枚举
+type SceneOutlineMode uint8
 
 // ColorGlyphCompositeMode 定义COLR v1彩色字形图层合成与混合模式
 type ColorGlyphCompositeMode uint8
@@ -270,6 +283,20 @@ type SceneEffect struct {
 	Grow         *bool
 }
 
+// SceneEffectOp 描述<a:effectDag>中按声明顺序执行的扩展色彩、混合或轮廓滤镜节点
+type SceneEffectOp struct {
+	Kind     string
+	Blend    string
+	Color    *gfxgo.Color
+	Radius   float64
+	Hue      float64
+	Sat      float64
+	Lum      float64
+	Bright   float64
+	Contrast float64
+	Amount   float64
+}
+
 // SceneEffects 描述图元或合成组挂载的视觉效果集合
 type SceneEffects struct {
 	OuterShadow *SceneEffect
@@ -278,6 +305,7 @@ type SceneEffects struct {
 	SoftEdge    *SceneEffect
 	Reflection  *SceneEffect
 	Blur        *SceneEffect
+	DAGOps      []SceneEffectOp
 }
 
 // ScenePaint 描述纯色、线性渐变、径向渐变、扫描渐变、路径渐变、图案与图片画刷
@@ -367,6 +395,7 @@ type SceneColorGlyphMetrics struct {
 
 // SceneGlyph 描述文本片段中单个定位字形的语义码点、多码点簇、可变字体坐标、字体引用、偏移、彩色图层与1-EM矢量轮廓
 // FontData为只读不可变原始字体字节切片，跨同文档页面共享，调用方不得原地修改
+// Bold/Italic表示Run请求的粗斜体样式，FontBold/FontItalic表示底层字面本身具备的物理粗斜体属性
 type SceneGlyph struct {
 	face            *basefont.Face
 	FontFamily      string
@@ -387,6 +416,8 @@ type SceneGlyph struct {
 	GID             uint16
 	Bold            bool
 	Italic          bool
+	FontBold        bool
+	FontItalic      bool
 	RotatedVertical bool
 	BitmapMetrics   SceneColorGlyphMetrics
 }
@@ -502,17 +533,21 @@ type SceneGroup struct {
 
 // SceneElement 表示页面场景显示列表中的单个图元或状态栈指令
 type SceneElement struct {
-	Kind      SceneElementKind
-	SourceRef string
-	BlendMode gfxgo.BlendMode
-	Path      *ScenePath
-	Text      *SceneText
-	Image     *SceneImage
-	Clip      *SceneClip
-	Group     *SceneGroup
+	Kind           SceneElementKind
+	SourceRef      string
+	ShapeID        string
+	ObjectName     string
+	ParagraphIndex int
+	BuildTarget    string
+	BlendMode      gfxgo.BlendMode
+	Path           *ScenePath
+	Text           *SceneText
+	Image          *SceneImage
+	Clip           *SceneClip
+	Group          *SceneGroup
 }
 
-// SceneLink 描述页面上的语义超链接热点区域与目标地址或页码（TargetPage<0如-1表示外部链接或无目标页，TargetY为可选目标页纵坐标pt）
+// SceneLink 描述页面上的语义超链接热点区域与目标地址或页码（URI非空一律视为外部链接，仅URI为空且TargetPage>=0视为0基内部页跳转，TargetY为可选目标页纵坐标pt）
 type SceneLink struct {
 	Bounds     gfxgo.Rect
 	URI        string
@@ -538,7 +573,6 @@ type SceneTableCell struct {
 // SceneTable 描述页面上结构化表格的网格尺寸、工作表溯源与单元格集合
 type SceneTable struct {
 	ID         string
-	TableID    string
 	SheetName  string
 	StartRow   int
 	StartCol   int
@@ -1125,7 +1159,7 @@ func dmlBlipEffectsToSceneImageEffects(fill dmlFill, theme *themeData, clrMap ma
 // 入参: eff DrawingML效果集合, theme 文档主题数据, clrMap 颜色槽位映射表, phColor 占位符基准色
 // 返回: *SceneEffects 场景视觉效果集合，无生效效果时返回nil
 func dmlEffectsToSceneEffects(eff dmlEffects, theme *themeData, clrMap map[string]string, phColor *gfxgo.Color) *SceneEffects {
-	if !eff.OuterShadow.Has && !eff.InnerShadow.Has && !eff.Glow.Has && !eff.SoftEdge.Has && !eff.Reflection.Has && !eff.Blur.Has && !eff.PrstShadow.Has {
+	if !eff.OuterShadow.Has && !eff.InnerShadow.Has && !eff.Glow.Has && !eff.SoftEdge.Has && !eff.Reflection.Has && !eff.Blur.Has && !eff.PrstShadow.Has && len(eff.DAGOps) == 0 {
 		return nil
 	}
 	out := &SceneEffects{}
@@ -1244,7 +1278,31 @@ func dmlEffectsToSceneEffects(eff dmlEffects, theme *themeData, clrMap map[strin
 		}
 		out.Blur = bl
 	}
-	if out.OuterShadow == nil && out.InnerShadow == nil && out.Glow == nil && out.SoftEdge == nil && out.Reflection == nil && out.Blur == nil {
+	if len(eff.DAGOps) > 0 {
+		ops := make([]SceneEffectOp, 0, len(eff.DAGOps))
+		for _, op := range eff.DAGOps {
+			so := SceneEffectOp{
+				Kind:     op.Kind,
+				Blend:    op.Blend,
+				Radius:   op.Radius,
+				Hue:      op.Hue,
+				Sat:      op.Sat,
+				Lum:      op.Lum,
+				Bright:   op.Bright,
+				Contrast: op.Contrast,
+				Amount:   op.Amount,
+			}
+			if op.Color.Kind != dmlColorNone {
+				if c, ok := theme.resolveColor(op.Color, clrMap, phColor); ok {
+					cc := c
+					so.Color = &cc
+				}
+			}
+			ops = append(ops, so)
+		}
+		out.DAGOps = ops
+	}
+	if out.OuterShadow == nil && out.InnerShadow == nil && out.Glow == nil && out.SoftEdge == nil && out.Reflection == nil && out.Blur == nil && len(out.DAGOps) == 0 {
 		return nil
 	}
 	return out
@@ -1381,6 +1439,22 @@ func mergeGeomPartsPath(parts []dmlGeomPathPart) gfxgo.Path {
 	return pb.Build()
 }
 
+// mergeGeomPartsPathForExtrusion 仅合并允许3D挤出(extrusionOk!=0)的子路径片段供3D挤出建模使用
+// 入参: parts 几何子路径片段切片
+// 返回: gfxgo.Path 可参与3D挤出的合并矢量路径
+func mergeGeomPartsPathForExtrusion(parts []dmlGeomPathPart) gfxgo.Path {
+	if len(parts) == 0 {
+		return gfxgo.Path{}
+	}
+	var pb gfxgo.PathBuilder
+	for _, pt := range parts {
+		if !pt.NoExtrusion && !pt.Path.Empty() {
+			pb.AddPath(pt.Path, gfxgo.Identity())
+		}
+	}
+	return pb.Build()
+}
+
 // dmlShapeToSceneElements 将DrawingML图形属性转换为一个或多个统一场景元素
 // 入参: sp DrawingML图形属性, theme 文档主题数据, clrMap 颜色槽位映射表, phColor 占位符基准色, resolveBlip 按关系ID解析图像字节的回调函数
 // 返回: []SceneElement 转换得到的场景元素切片
@@ -1440,11 +1514,22 @@ func dmlShapeToSceneElementsWithGroup(sp dmlShapeProps, grpFill dmlFill, childTo
 			noRotImg := effFill.HasRotWithShape && !effFill.RotWithShape && (sp.Transform.Rot != 0 || sp.Transform.FlipH || sp.Transform.FlipV)
 			imgBounds := localBounds
 			imgMat := mat
-			if noRotImg {
+			grpBlipClip := false
+			if useGroupFill && !groupBounds.Empty() {
+				if inv, ok := childToGroupMat.Invert(); ok {
+					imgBounds = groupBounds
+					imgMat = mat.Mul(inv)
+					grpBlipClip = true
+				}
+			} else if noRotImg {
 				imgBounds = mergedPath.Transform(mat).Bounds()
 				imgMat = gfxgo.Identity()
 			}
+			hasOverflowFillRect := false
 			if effFill.Stretch && (effFill.FillRect.L != 0 || effFill.FillRect.T != 0 || effFill.FillRect.R != 0 || effFill.FillRect.B != 0) {
+				if effFill.FillRect.L < -1e-6 || effFill.FillRect.T < -1e-6 || effFill.FillRect.R < -1e-6 || effFill.FillRect.B < -1e-6 {
+					hasOverflowFillRect = true
+				}
 				bw, bh := imgBounds.Width(), imgBounds.Height()
 				x0 := imgBounds.Min.X + bw*effFill.FillRect.L
 				y0 := imgBounds.Min.Y + bh*effFill.FillRect.T
@@ -1454,7 +1539,7 @@ func dmlShapeToSceneElementsWithGroup(sp dmlShapeProps, grpFill dmlFill, childTo
 					imgBounds = gfxgo.Rect{Min: gfxgo.Pt(x0, y0), Max: gfxgo.Pt(x1, y1)}
 				}
 			}
-			needClip := noRotImg || sp.CustomGeom != nil || (sp.PresetGeom != "" && sp.PresetGeom != "rect")
+			needClip := grpBlipClip || noRotImg || hasOverflowFillRect || sp.CustomGeom != nil || (sp.PresetGeom != "" && sp.PresetGeom != "rect")
 			has3D := dmlHas3DSceneOrShape(sp.Scene3D, sp.Shape3D)
 			has3DExtrude := dmlHas3D(sp.Shape3D)
 			var imgSc3 *Drawing3DScene
@@ -1463,7 +1548,9 @@ func dmlShapeToSceneElementsWithGroup(sp dmlShapeProps, grpFill dmlFill, childTo
 			if has3D {
 				imgSc3 = dmlScene3DToPublic(sp.Scene3D)
 				if needClip && has3DExtrude {
-					back3D, front3D = dmlBuild3DExtrusionElements(mergedPath, SolidScenePaint(gfxgo.RGBA8(110, 120, 135, 255)), sp.Shape3D, sp.Scene3D, mat, theme, clrMap, phColor)
+					if extrudePath := mergeGeomPartsPathForExtrusion(parts); !extrudePath.Empty() {
+						back3D, front3D = dmlBuild3DExtrusionElements(extrudePath, SolidScenePaint(gfxgo.RGBA8(110, 120, 135, 255)), sp.Shape3D, sp.Scene3D, mat, theme, clrMap, phColor)
+					}
 					if sp.Shape3D.Z != 0 {
 						imgSp3 = &Drawing3DShape{Z: sp.Shape3D.Z}
 					}
@@ -1583,6 +1670,9 @@ func dmlShapeToSceneElementsWithGroup(sp dmlShapeProps, grpFill dmlFill, childTo
 			if arrow.Empty() {
 				return
 			}
+			if use3DFrontProj {
+				arrow = dmlProject3DFrontPathWithZ(arrow, sp.Scene3D, sp.Shape3D.Z, mergedBounds)
+			}
 			if strokeOnly {
 				out = append(out, SceneElement{
 					Kind: SceneElementPath,
@@ -1652,6 +1742,8 @@ func pathEndTangents(p gfxgo.Path) (headTip, headDir, tailTip, tailDir gfxgo.Poi
 			pts = append(pts, seg.P0, seg.P1)
 		case gfxgo.VerbCubic:
 			pts = append(pts, seg.P0, seg.P1, seg.P2)
+		case gfxgo.VerbClose:
+			return gfxgo.Point{}, gfxgo.Point{}, gfxgo.Point{}, gfxgo.Point{}, false
 		}
 	}
 	if len(pts) < 2 {
@@ -2049,7 +2141,15 @@ func clonePageSceneWithFontBlobs(scene *PageScene, resolveFontBlob func([]byte) 
 		}
 		elems := make([]SceneElement, len(scene.Elements))
 		for i, el := range scene.Elements {
-			cel := SceneElement{Kind: el.Kind, SourceRef: el.SourceRef, BlendMode: el.BlendMode}
+			cel := SceneElement{
+				Kind:           el.Kind,
+				SourceRef:      el.SourceRef,
+				ShapeID:        el.ShapeID,
+				ObjectName:     el.ObjectName,
+				ParagraphIndex: el.ParagraphIndex,
+				BuildTarget:    el.BuildTarget,
+				BlendMode:      el.BlendMode,
+			}
 			switch el.Kind {
 			case SceneElementPath:
 				cel.Path = cloneScenePathPtr(el.Path)
@@ -2111,6 +2211,15 @@ func cloneSceneEffectsPtr(e *SceneEffects) *SceneEffects {
 	if e == nil {
 		return nil
 	}
+	var dagOps []SceneEffectOp
+	if len(e.DAGOps) > 0 {
+		dagOps = make([]SceneEffectOp, len(e.DAGOps))
+		for i, op := range e.DAGOps {
+			cp := op
+			cp.Color = cloneColorPtr(op.Color)
+			dagOps[i] = cp
+		}
+	}
 	return &SceneEffects{
 		OuterShadow: cloneSceneEffectPtr(e.OuterShadow),
 		InnerShadow: cloneSceneEffectPtr(e.InnerShadow),
@@ -2118,6 +2227,7 @@ func cloneSceneEffectsPtr(e *SceneEffects) *SceneEffects {
 		SoftEdge:    cloneSceneEffectPtr(e.SoftEdge),
 		Reflection:  cloneSceneEffectPtr(e.Reflection),
 		Blur:        cloneSceneEffectPtr(e.Blur),
+		DAGOps:      dagOps,
 	}
 }
 
@@ -2154,6 +2264,8 @@ func buildSceneGlyphWithWeight(fonts *fontCatalog, pg positionedGlyph, xOffset f
 		sg.face = pg.Face
 		sg.FontData = pg.Face.RawData()
 		sg.FontIndex = pg.Face.FaceIndex()
+		sg.FontBold = pg.Face.Info.Bold || basefont.EffectiveWeight(pg.Face.Info.Weight, pg.Face.Info.Bold) >= 600
+		sg.FontItalic = pg.Face.Info.Italic
 		if pg.Face.Info.Family != "" {
 			sg.FontFamily = pg.Face.Info.Family
 		}
@@ -2339,6 +2451,26 @@ func materializePageSceneOutlinesWithFontBlobs(scene *PageScene, shared bool, re
 		return cp
 	}
 	materializeSceneElementsOutlines(scene.Elements)
+	return scene
+}
+
+// clonePageSceneForPublic 按需深拷贝PageScene并按物化开关决定是否执行字形1-EM轮廓物化与预解码位图重编码
+// 入参: scene 目标页面场景, shared 是否来自共享缓存只读场景, materializeOutlines 是否物化字形轮廓与位图字节, resolveFontBlob 可选跨页只读隔离字体字节解析回调
+// 返回: *PageScene 安全隔离页面场景
+func clonePageSceneForPublic(scene *PageScene, shared, materializeOutlines bool, resolveFontBlob func([]byte) []byte) *PageScene {
+	if scene == nil {
+		return nil
+	}
+	if shared {
+		cp := clonePageSceneWithFontBlobs(scene, resolveFontBlob)
+		if materializeOutlines {
+			materializeSceneElementsOutlines(cp.Elements)
+		}
+		return cp
+	}
+	if materializeOutlines {
+		materializeSceneElementsOutlines(scene.Elements)
+	}
 	return scene
 }
 

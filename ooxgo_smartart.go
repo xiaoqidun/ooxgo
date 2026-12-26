@@ -203,11 +203,12 @@ type SmartArtParts struct {
 	ImageRels     map[string]string
 }
 
-// SmartArtNode 表示结构化SmartArt图示中的单个层次节点（含标题、要点文本、可选图片与子节点）
+// SmartArtNode 表示结构化SmartArt图示中的单个层次节点（含标题、要点文本、可选富文本段落、可选图片与子节点）
 type SmartArtNode struct {
 	ID          string
 	Text        string
 	Details     []string
+	Paragraphs  []SlideParagraph
 	ImageData   []byte
 	ImageFormat string
 	IsAssistant bool
@@ -242,58 +243,111 @@ type smartArtStyleRef struct {
 	fontColor dmlColorSpec
 }
 
-// smartArtTextRun 表示SmartArt文本框内的单个带格式文本片段
+// smartArtTextRun 表示SmartArt文本框内的单个带格式文本片段（支持完整富文本、填充、描边、高亮、上下标、特效、超链接、制表符与OMML数学公式）
 type smartArtTextRun struct {
-	text       string
-	fontSize   float64
-	fontFamily string
-	fontEA     string
-	fontCS     string
-	lang       string
-	bold       bool
-	italic     bool
-	underline  bool
-	strike     bool
-	rtl        bool
-	hasRTL     bool
-	hasColor   bool
-	color      dmlColorSpec
+	text           string
+	fontSize       float64
+	fontFamily     string
+	fontEA         string
+	fontCS         string
+	lang           string
+	bold           bool
+	italic         bool
+	underline      bool
+	underlineStyle string
+	hasULColor     bool
+	ulColor        dmlColorSpec
+	strike         bool
+	doubleStrike   bool
+	baseline       float64
+	charSpacing    float64
+	cap            string
+	rtl            bool
+	hasRTL         bool
+	hasColor       bool
+	color          dmlColorSpec
+	hasFill        bool
+	fill           dmlFill
+	hasStroke      bool
+	stroke         dmlStroke
+	hasHighlight   bool
+	highlight      dmlColorSpec
+	hasEffects     bool
+	effects        dmlEffects
+	linkURI        string
+	linkRID        string
+	isTab          bool
+	omml           *ommlNode
 }
 
-// smartArtTextPara 表示SmartArt文本框内的单个段落
+// smartArtTextPara 表示SmartArt文本框内的单个段落（支持项目符号、图片项目符号、自动编号、制表位、禁则/悬挂标点、缩进与行距）
 type smartArtTextPara struct {
-	align         string
-	hasAlign      bool
-	rtl           bool
-	lvl           int
-	bullet        string
-	buAutoNum     string
-	buStartAt     int
-	hasBuNone     bool
-	runs          []smartArtTextRun
-	defFontSize   float64
-	defFontFamily string
-	defFontEA     string
-	defFontCS     string
-	defLang       string
-	defBold       bool
-	defItalic     bool
-	hasDefColor   bool
-	defColor      dmlColorSpec
+	align          string
+	hasAlign       bool
+	rtl            bool
+	lvl            int
+	bullet         string
+	buAutoNum      string
+	buStartAt      int
+	buFont         string
+	hasBuColor     bool
+	buColor        dmlColorSpec
+	buSizePct      float64
+	buSizePts      float64
+	buBlipRID      string
+	hasBuNone      bool
+	runs           []smartArtTextRun
+	defFontSize    float64
+	defFontFamily  string
+	defFontEA      string
+	defFontCS      string
+	defLang        string
+	defBold        bool
+	defItalic      bool
+	hasDefColor    bool
+	defColor       dmlColorSpec
+	tabStops       []SlideTabStop
+	defTabSize     float64
+	indentLeft     float64
+	indentRight    float64
+	firstLine      float64
+	hangingPunct   bool
+	hasEALnBrk     bool
+	eaLnBrk        bool
+	latinLnBrk     bool
+	lineSpacing    float64
+	lineSpacingPts float64
+	spaceBefore    float64
+	spaceAfter     float64
 }
 
-// smartArtTextBody 表示SmartArt形状内部<dsp:txBody>的边距、对齐、竖排模式、同级缩放上限与段落列表
+// smartArtTextBody 表示SmartArt形状内部<dsp:txBody>的边距、对齐、竖排模式、分栏、自适应、艺术字变形、同级缩放上限与段落列表
 type smartArtTextBody struct {
-	lIns     float64
-	tIns     float64
-	rIns     float64
-	bIns     float64
-	anchor   string
-	wrap     bool
-	rot      float64
-	vert     string
-	maxScale float64
-	paras    []smartArtTextPara
+	lIns         float64
+	tIns         float64
+	rIns         float64
+	bIns         float64
+	anchor       string
+	anchorCtr    bool
+	wrap         bool
+	rot          float64
+	vert         string
+	upright      bool
+	numCol       int
+	spcCol       float64
+	rtlCol       bool
+	spcFirstLast bool
+	vertOverflow string
+	horzOverflow string
+	autoFit      string
+	fontScale    float64
+	hasFontScale bool
+	lnSpcRed     float64
+	hasLnSpcRed  bool
+	textWarp     string
+	textWarpAdj  map[string]float64
+	maxScale     float64
+	paras        []smartArtTextPara
 }
 
 // smartArtDrawNode 表示<dsp:spTree>中解析出的形状、连接线或组合节点
@@ -526,16 +580,17 @@ type dgmBoxNode struct {
 
 // dgmEngineState 维护通用DiagramML布局引擎求解与渲染期间的上下文状态
 type dgmEngineState struct {
-	ctx         *smartArtStyleContext
-	theme       *themeData
-	fonts       *fontCatalog
-	resolveBlip func(string) ([]byte, string, bool)
-	docRoot     *smartArtDataNode
-	bounds      gfxgo.Rect
-	layoutKind  smartArtLayoutKind
-	allBoxes    []*dgmBoxNode
-	connPairs   [][2]*dgmBoxNode
-	boxCount    int
+	ctx              *smartArtStyleContext
+	theme            *themeData
+	fonts            *fontCatalog
+	resolveBlip      func(string) ([]byte, string, bool)
+	docRoot          *smartArtDataNode
+	bounds           gfxgo.Rect
+	layoutKind       smartArtLayoutKind
+	allBoxes         []*dgmBoxNode
+	connPairs        [][2]*dgmBoxNode
+	boxCount         int
+	subtreeDepthMemo map[*smartArtDataNode]int
 }
 
 // renderSmartArtToSceneElements 优先按预计算drawingN.xml高保真还原SmartArt，缺失时自动降级为拓扑矢量排版
@@ -617,28 +672,46 @@ func renderSmartArtToSceneElements(pkg *opcPackage, sourcePart string, relIDs dm
 	return renderSmartArtDataFallbackStyled(dataXML, layoutXML, colorXML, quickStyleXML, th, clrMap, fonts, bounds, resolveBlip, nil)
 }
 
-// locateSmartArtDrawingPart 按显式关系ID、dataModelExt扩展ID、同序号推断及关系类型依次定位drawingN.xml
+// locateSmartArtDrawingPart 按显式关系ID、dataModelExt扩展ID及同序号精确推断定位当前SmartArt的drawingN.xml
 // 入参: pkg OPC文档包, sourcePart 引用源部件路径, relIDs SmartArt五类关系标识, dataXML 数据部件XML字节, dataPart 数据部件路径
 // 返回: string 命中的drawing部件路径，未找到返回空串
 func locateSmartArtDrawingPart(pkg *opcPackage, sourcePart string, relIDs dmlDiagramRelIDs, dataXML []byte, dataPart string) string {
-	if relIDs.DrawingRID != "" {
-		if target, ok := pkg.resolveRel(sourcePart, relIDs.DrawingRID); ok && pkg.hasPart(target) {
-			return target
+	resolveDrawingRel := func(ownerPart, rid string) string {
+		if ownerPart == "" || rid == "" {
+			return ""
 		}
+		rel, ok := pkg.relByID(ownerPart, rid)
+		if !ok || strings.EqualFold(rel.TargetMode, "External") || !strings.Contains(strings.ToLower(rel.Type), "diagramdrawing") {
+			return ""
+		}
+		target := pkg.resolveTarget(ownerPart, rel.Target)
+		if target == "" || !pkg.hasPart(target) {
+			return ""
+		}
+		return target
 	}
+	if target := resolveDrawingRel(sourcePart, relIDs.DrawingRID); target != "" {
+		return target
+	}
+	hasExtDrawingRel := false
 	if len(dataXML) > 0 {
 		if extRID := extractSmartArtDrawingRelID(dataXML); extRID != "" {
-			if target, ok := pkg.resolveRel(sourcePart, extRID); ok && pkg.hasPart(target) {
+			if target := resolveDrawingRel(sourcePart, extRID); target != "" {
 				return target
 			}
-			if dataPart != "" {
-				if target, ok := pkg.resolveRel(dataPart, extRID); ok && pkg.hasPart(target) {
-					return target
+			if target := resolveDrawingRel(dataPart, extRID); target != "" {
+				return target
+			}
+			if rel, ok := pkg.relByID(sourcePart, extRID); ok && strings.Contains(strings.ToLower(rel.Type), "diagramdrawing") {
+				hasExtDrawingRel = true
+			} else if dataPart != "" {
+				if rel, ok := pkg.relByID(dataPart, extRID); ok && strings.Contains(strings.ToLower(rel.Type), "diagramdrawing") {
+					hasExtDrawingRel = true
 				}
 			}
 		}
 	}
-	if dataPart != "" {
+	if !hasExtDrawingRel && dataPart != "" {
 		dir, base := path.Split(dataPart)
 		lowBase := strings.ToLower(base)
 		if strings.HasPrefix(lowBase, "data") && strings.HasSuffix(lowBase, ".xml") {
@@ -646,12 +719,6 @@ func locateSmartArtDrawingPart(pkg *opcPackage, sourcePart string, relIDs dmlDia
 			if pkg.hasPart(candidate) {
 				return candidate
 			}
-		}
-	}
-	if rel, ok := pkg.firstRelByType(sourcePart, relTypeDiagramDrawing); ok {
-		target := pkg.resolveTarget(sourcePart, rel.Target)
-		if pkg.hasPart(target) {
-			return target
 		}
 	}
 	return ""
@@ -693,7 +760,7 @@ func renderSmartArtDrawingXML(data []byte, pkg *opcPackage, drawingPart string, 
 	return renderSmartArtDrawingXMLWithResolver(data, resolveBlip, theme, clrMap, fonts, bounds)
 }
 
-// renderSmartArtDrawingXMLWithResolver 使用自定义图片解析回调渲染<dsp:drawing>预计算形状树
+// renderSmartArtDrawingXMLWithResolver 使用自定义图片解析回调按drawingN.xml原始相对坐标系渲染<dsp:drawing>预计算形状树
 // 入参: data drawing部件XML字节, resolveBlip 图片关系ID解析回调, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, bounds 目标绘制区域
 // 返回: []SceneElement 渲染后的场景元素切片
 func renderSmartArtDrawingXMLWithResolver(data []byte, resolveBlip func(rid string) ([]byte, string, bool), theme *themeData, clrMap map[string]string, fonts *fontCatalog, bounds gfxgo.Rect) []SceneElement {
@@ -704,20 +771,34 @@ func renderSmartArtDrawingXMLWithResolver(data []byte, resolveBlip func(rid stri
 	if th == nil {
 		th = builtinDefaultTheme
 	}
-	nodes := parseSmartArtDrawingTree(data)
+	nodes, treeXfrm := parseSmartArtDrawingTreeWithXfrm(data)
 	if len(nodes) == 0 {
 		return nil
 	}
-	srcBounds, ok := measureSmartArtTreeBounds(nodes, gfxgo.Identity())
-	if !ok || srcBounds.Width() <= 1e-6 || srcBounds.Height() <= 1e-6 {
-		return nil
+	fitMat := gfxgo.Translate(bounds.Min.X, bounds.Min.Y)
+	if treeXfrm.HasChOff && treeXfrm.ChW > 1e-6 && treeXfrm.ChH > 1e-6 {
+		sx := bounds.Width() / treeXfrm.ChW
+		sy := bounds.Height() / treeXfrm.ChH
+		fitMat = gfxgo.Translate(bounds.Min.X, bounds.Min.Y).Mul(gfxgo.Scale(sx, sy)).Mul(gfxgo.Translate(-treeXfrm.ChX, -treeXfrm.ChY))
+	} else if treeXfrm.W > 1e-6 && treeXfrm.H > 1e-6 {
+		sx := bounds.Width() / treeXfrm.W
+		sy := bounds.Height() / treeXfrm.H
+		fitMat = gfxgo.Translate(bounds.Min.X, bounds.Min.Y).Mul(gfxgo.Scale(sx, sy)).Mul(gfxgo.Translate(-treeXfrm.X, -treeXfrm.Y))
+	} else {
+		srcBounds, ok := measureSmartArtTreeBounds(nodes, gfxgo.Identity())
+		if !ok || srcBounds.Width() <= 1e-6 || srcBounds.Height() <= 1e-6 {
+			return nil
+		}
+		bw, bh := bounds.Width(), bounds.Height()
+		if srcBounds.Min.X < -bw*0.15 || srcBounds.Min.Y < -bh*0.15 || srcBounds.Max.X > bw*1.15 || srcBounds.Max.Y > bh*1.15 {
+			sx := bw / srcBounds.Width()
+			sy := bh / srcBounds.Height()
+			scale := math.Min(sx, sy)
+			tx := bounds.Min.X + (bw-srcBounds.Width()*scale)*0.5 - srcBounds.Min.X*scale
+			ty := bounds.Min.Y + (bh-srcBounds.Height()*scale)*0.5 - srcBounds.Min.Y*scale
+			fitMat = gfxgo.Translate(tx, ty).Mul(gfxgo.Scale(scale, scale))
+		}
 	}
-	sx := bounds.Width() / srcBounds.Width()
-	sy := bounds.Height() / srcBounds.Height()
-	scale := math.Min(sx, sy)
-	tx := bounds.Min.X + (bounds.Width()-srcBounds.Width()*scale)*0.5 - srcBounds.Min.X*scale
-	ty := bounds.Min.Y + (bounds.Height()-srcBounds.Height()*scale)*0.5 - srcBounds.Min.Y*scale
-	fitMat := gfxgo.Translate(tx, ty).Mul(gfxgo.Scale(scale, scale))
 	var out []SceneElement
 	renderSmartArtDrawNodes(nodes, fitMat, th, clrMap, fonts, resolveBlip, &out)
 	return out
@@ -1554,26 +1635,41 @@ func writeSmartArtParts(ow *opcWriter, partPrefix string, seq int, parts *SmartA
 // 入参: data drawing部件XML字节
 // 返回: []*smartArtDrawNode 顶级形状节点切片
 func parseSmartArtDrawingTree(data []byte) []*smartArtDrawNode {
+	nodes, _ := parseSmartArtDrawingTreeWithXfrm(data)
+	return nodes
+}
+
+// parseSmartArtDrawingTreeWithXfrm 从<dsp:drawing>XML解析顶级形状节点树及<dsp:spTree>可选根坐标变换
+// 入参: data drawing部件XML字节
+// 返回: []*smartArtDrawNode 顶级形状节点切片, dmlTransform 根形状树可选坐标变换
+func parseSmartArtDrawingTreeWithXfrm(data []byte) ([]*smartArtDrawNode, dmlTransform) {
 	sc := newXMLScanner(data)
 	for sc.next() {
 		if sc.kind == xmlStart && sc.isLocal("spTree") {
 			return scanSmartArtShapeTree(sc)
 		}
 	}
-	return nil
+	return nil, dmlTransform{}
 }
 
-// scanSmartArtShapeTree 扫描<dsp:spTree>或<dsp:grpSp>内部的形状、连接线与子组合节点
+// scanSmartArtShapeTree 扫描<dsp:spTree>内部的根grpSpPr变换与全部子形状节点
 // 入参: sc XML流式扫描器
-// 返回: []*smartArtDrawNode 解析出的子节点切片
-func scanSmartArtShapeTree(sc *xmlScanner) []*smartArtDrawNode {
+// 返回: []*smartArtDrawNode 解析出的子节点切片, dmlTransform 根组合坐标变换
+func scanSmartArtShapeTree(sc *xmlScanner) ([]*smartArtDrawNode, dmlTransform) {
 	var nodes []*smartArtDrawNode
+	var treeXfrm dmlTransform
 	depth := 1
 	for depth > 0 && sc.next() {
 		switch sc.kind {
 		case xmlStart, xmlSelfClose:
 			if depth == 1 {
 				switch string(sc.local) {
+				case "grpSpPr":
+					sp := scanDMLShapeProps(sc)
+					if sp.HasTransform {
+						treeXfrm = sp.Transform
+					}
+					continue
 				case "sp":
 					if n := scanSmartArtShapeNode(sc, false); n != nil {
 						nodes = append(nodes, n)
@@ -1598,7 +1694,7 @@ func scanSmartArtShapeTree(sc *xmlScanner) []*smartArtDrawNode {
 			depth--
 		}
 	}
-	return nodes
+	return nodes, treeXfrm
 }
 
 // scanSmartArtShapeNode 扫描单个<dsp:sp>或<dsp:cxnSp>的图形属性、样式引用、文本变换与富文本体
@@ -1787,8 +1883,66 @@ func scanSmartArtTextBody(sc *xmlScanner) *smartArtTextBody {
 					if v, ok := sc.attrString("vert"); ok && v != "" {
 						tb.vert = v
 					}
+					if v, ok := parseIntBytes(attrOrEmpty(sc, "numCol")); ok && v > 1 {
+						tb.numCol = int(v)
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "spcCol")); ok && v > 0 {
+						tb.spcCol = emuToPt(v)
+					}
+					if v, ok := sc.attrString("rtlCol"); ok {
+						tb.rtlCol = parseXMLBoolAttr(v)
+					}
+					if v, ok := sc.attrString("anchorCtr"); ok {
+						tb.anchorCtr = parseXMLBoolAttr(v)
+					}
+					if v, ok := sc.attrString("upright"); ok {
+						tb.upright = parseXMLBoolAttr(v)
+					}
+					if v, ok := sc.attrString("spcFirstLastPara"); ok {
+						tb.spcFirstLast = parseXMLBoolAttr(v)
+					}
+					if v, ok := sc.attrString("vertOverflow"); ok && v != "" {
+						tb.vertOverflow = v
+					}
+					if v, ok := sc.attrString("horzOverflow"); ok && v != "" {
+						tb.horzOverflow = v
+					}
 					if sc.kind == xmlStart {
-						sc.skipElement()
+						bDepth := 1
+						for bDepth > 0 && sc.next() {
+							switch sc.kind {
+							case xmlStart, xmlSelfClose:
+								if bDepth == 1 {
+									switch string(sc.local) {
+									case "noAutofit":
+										tb.autoFit = "none"
+									case "spAutoFit":
+										tb.autoFit = "shape"
+									case "normAutofit":
+										tb.autoFit = "norm"
+										if fs, ok := parseDMLPercentBytes(attrOrEmpty(sc, "fontScale")); ok && fs > 0 {
+											tb.hasFontScale = true
+											tb.fontScale = fs
+										}
+										if lr, ok := parseDMLPercentBytes(attrOrEmpty(sc, "lnSpcReduction")); ok && lr >= 0 {
+											tb.hasLnSpcRed = true
+											tb.lnSpcRed = lr
+										}
+									case "prstTxWarp":
+										tb.textWarp = sc.attrValue("prst")
+										if sc.kind == xmlStart {
+											tb.textWarpAdj = scanPresetAdjustValues(sc)
+										}
+										continue
+									}
+								}
+								if sc.kind == xmlStart {
+									bDepth++
+								}
+							case xmlEnd:
+								bDepth--
+							}
+						}
 					}
 					continue
 				case "p":
@@ -1831,6 +1985,28 @@ func scanSmartArtTextPara(sc *xmlScanner) smartArtTextPara {
 					if lvlV, ok := parseIntBytes(attrOrEmpty(sc, "lvl")); ok && lvlV >= 0 {
 						p.lvl = int(lvlV)
 					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "marL")); ok && v >= 0 {
+						p.indentLeft = emuToPt(v)
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "marR")); ok && v >= 0 {
+						p.indentRight = emuToPt(v)
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "indent")); ok {
+						p.firstLine = emuToPt(v)
+					}
+					if v, ok := parseFloatBytes(attrOrEmpty(sc, "defTabSz")); ok && v > 0 {
+						p.defTabSize = emuToPt(v)
+					}
+					if v, ok := sc.attrString("hangingPunct"); ok {
+						p.hangingPunct = parseXMLBoolAttr(v)
+					}
+					if v, ok := sc.attrString("eaLnBrk"); ok {
+						p.hasEALnBrk = true
+						p.eaLnBrk = parseXMLBoolAttr(v)
+					}
+					if v, ok := sc.attrString("latinLnBrk"); ok {
+						p.latinLnBrk = parseXMLBoolAttr(v)
+					}
 					if sc.kind == xmlStart {
 						pDepth := 1
 						for pDepth > 0 && sc.next() {
@@ -1838,8 +2014,52 @@ func scanSmartArtTextPara(sc *xmlScanner) smartArtTextPara {
 							case xmlStart, xmlSelfClose:
 								if pDepth == 1 {
 									switch string(sc.local) {
+									case "tabLst":
+										if sc.kind == xmlStart {
+											tDepth := 1
+											for tDepth > 0 && sc.next() {
+												switch sc.kind {
+												case xmlStart, xmlSelfClose:
+													if tDepth == 1 && sc.isLocal("tab") {
+														if pos, ok := parseFloatBytes(attrOrEmpty(sc, "pos")); ok {
+															al := sc.attrValue("algn")
+															if al == "" {
+																al = "l"
+															}
+															p.tabStops = append(p.tabStops, SlideTabStop{Pos: emuToPt(pos), Align: al})
+														}
+													}
+													if sc.kind == xmlStart {
+														tDepth++
+													}
+												case xmlEnd:
+													tDepth--
+												}
+											}
+											continue
+										}
+									case "lnSpc":
+										if val, isPct, ok := pptxScanSpacingElement(sc); ok && val > 0 {
+											if isPct {
+												p.lineSpacing = val
+											} else {
+												p.lineSpacingPts = val
+											}
+										}
+										continue
+									case "spcBef":
+										if val, isPct, ok := pptxScanSpacingElement(sc); ok && val > 0 && !isPct {
+											p.spaceBefore = val
+										}
+										continue
+									case "spcAft":
+										if val, isPct, ok := pptxScanSpacingElement(sc); ok && val > 0 && !isPct {
+											p.spaceAfter = val
+										}
+										continue
 									case "buChar":
 										p.bullet = sc.attrValue("char")
+										p.buBlipRID = ""
 										p.hasBuNone = false
 									case "buAutoNum":
 										p.buAutoNum = sc.attrValue("type")
@@ -1853,11 +2073,62 @@ func scanSmartArtTextPara(sc *xmlScanner) smartArtTextPara {
 											}
 											p.buStartAt = int(sv)
 										}
+										p.buBlipRID = ""
 										p.hasBuNone = false
+									case "buFont":
+										if tf := sc.attrValue("typeface"); tf != "" {
+											p.buFont = tf
+										}
+									case "buClr":
+										if sc.kind == xmlStart {
+											if c := scanChildDMLColor(sc); c.Kind != dmlColorNone {
+												p.hasBuColor = true
+												p.buColor = c
+											}
+											continue
+										}
+									case "buSzPct":
+										if pct, ok := parseDMLPercentBytes(attrOrEmpty(sc, "val")); ok && pct > 0 {
+											p.buSizePct = pct
+											p.buSizePts = 0
+										}
+									case "buSzPts":
+										if pts, ok := parseFloatBytes(attrOrEmpty(sc, "val")); ok && pts > 0 {
+											p.buSizePts = pts / 100.0
+											p.buSizePct = 0
+										}
+									case "buBlip":
+										if sc.kind == xmlStart {
+											bDepth := 1
+											for bDepth > 0 && sc.next() {
+												switch sc.kind {
+												case xmlStart, xmlSelfClose:
+													if sc.isLocal("blip") {
+														rid := sc.attrValue("embed")
+														if rid == "" {
+															rid = pptxAttrRID(sc)
+														}
+														if rid != "" {
+															p.buBlipRID = rid
+															p.bullet = ""
+															p.buAutoNum = ""
+															p.hasBuNone = false
+														}
+													}
+													if sc.kind == xmlStart {
+														bDepth++
+													}
+												case xmlEnd:
+													bDepth--
+												}
+											}
+											continue
+										}
 									case "buNone":
 										p.bullet = ""
 										p.buAutoNum = ""
 										p.buStartAt = 0
+										p.buBlipRID = ""
 										p.hasBuNone = true
 									case "defRPr":
 										var u, st bool
@@ -1878,6 +2149,24 @@ func scanSmartArtTextPara(sc *xmlScanner) smartArtTextPara {
 					r := scanSmartArtTextRun(sc)
 					if r.text != "" {
 						p.runs = append(p.runs, r)
+					}
+					continue
+				case "tab":
+					p.runs = append(p.runs, smartArtTextRun{text: "\t", isTab: true})
+					if sc.kind == xmlStart {
+						sc.skipElement()
+					}
+					continue
+				case "m":
+					if sc.kind == xmlStart {
+						if nd := pptxScanOMMLContainer(sc); nd != nil {
+							p.runs = append(p.runs, smartArtTextRun{text: ommlExtractPlainText(nd), omml: nd})
+						}
+					}
+					continue
+				case "oMath", "oMathPara":
+					if nd := parseOMMLMath(sc); nd != nil {
+						p.runs = append(p.runs, smartArtTextRun{text: ommlExtractPlainText(nd), omml: nd})
 					}
 					continue
 				case "br":
@@ -1917,7 +2206,7 @@ func scanSmartArtTextRun(sc *xmlScanner) smartArtTextRun {
 						r.rtl = parseXMLBoolAttr(rtlAttr)
 						r.hasRTL = true
 					}
-					applySmartArtRunProps(sc, &r.fontSize, &r.fontFamily, &r.fontEA, &r.fontCS, &r.lang, &r.bold, &r.italic, &r.underline, &r.strike, &r.hasColor, &r.color)
+					applySmartArtRunPropsFull(sc, &r)
 					continue
 				case "t":
 					if sc.kind == xmlStart {
@@ -1939,25 +2228,82 @@ func scanSmartArtTextRun(sc *xmlScanner) smartArtTextRun {
 // applySmartArtRunProps 解析<a:rPr>或<a:defRPr>的字号、粗斜体、拉丁/东亚/复杂脚本三槽字体、语言与纯色填充
 // 入参: sc XML流式扫描器, fontSize 字号输出指针, fontFamily 拉丁字体族输出指针, fontEA 东亚字体族输出指针, fontCS 复杂脚本字体族输出指针, lang 语言码输出指针, bold 加粗标志输出指针, italic 斜体标志输出指针, underline 下划线标志输出指针, strike 删除线标志输出指针, hasColor 颜色有效标志输出指针, color 颜色规格输出指针
 func applySmartArtRunProps(sc *xmlScanner, fontSize *float64, fontFamily, fontEA, fontCS, lang *string, bold, italic, underline, strike, hasColor *bool, color *dmlColorSpec) {
-	if sz, ok := parseFloatBytes(attrOrEmpty(sc, "sz")); ok && sz > 0 {
-		*fontSize = sz / 100.0
+	r := smartArtTextRun{
+		fontSize:  *fontSize,
+		bold:      *bold,
+		italic:    *italic,
+		underline: *underline,
+		strike:    *strike,
+		hasColor:  *hasColor,
+		color:     *color,
 	}
-	if b, ok := sc.attrString("b"); ok {
-		*bold = parseXMLBoolAttr(b)
+	if fontFamily != nil {
+		r.fontFamily = *fontFamily
 	}
-	if it, ok := sc.attrString("i"); ok {
-		*italic = parseXMLBoolAttr(it)
+	if fontEA != nil {
+		r.fontEA = *fontEA
 	}
-	if u, ok := sc.attrString("u"); ok && u != "" && u != "none" {
-		*underline = true
-	}
-	if st, ok := sc.attrString("strike"); ok && st != "" && st != "noStrike" {
-		*strike = true
+	if fontCS != nil {
+		r.fontCS = *fontCS
 	}
 	if lang != nil {
-		if lv, ok := sc.attrString("lang"); ok && lv != "" {
-			*lang = lv
+		r.lang = *lang
+	}
+	applySmartArtRunPropsFull(sc, &r)
+	*fontSize = r.fontSize
+	*bold = r.bold
+	*italic = r.italic
+	*underline = r.underline
+	*strike = r.strike || r.doubleStrike
+	*hasColor = r.hasColor
+	*color = r.color
+	if fontFamily != nil {
+		*fontFamily = r.fontFamily
+	}
+	if fontEA != nil {
+		*fontEA = r.fontEA
+	}
+	if fontCS != nil {
+		*fontCS = r.fontCS
+	}
+	if lang != nil {
+		*lang = r.lang
+	}
+}
+
+// applySmartArtRunPropsFull 解析SmartArt<a:rPr>完整富文本属性（含填充、描边、高亮、上下标、字距、下划线样式、特效与超链接）
+// 入参: sc XML流式扫描器, r 目标SmartArt文本片段指针
+func applySmartArtRunPropsFull(sc *xmlScanner, r *smartArtTextRun) {
+	if sz, ok := parseFloatBytes(attrOrEmpty(sc, "sz")); ok && sz > 0 {
+		r.fontSize = sz / 100.0
+	}
+	if b, ok := sc.attrString("b"); ok {
+		r.bold = parseXMLBoolAttr(b)
+	}
+	if it, ok := sc.attrString("i"); ok {
+		r.italic = parseXMLBoolAttr(it)
+	}
+	if u, ok := sc.attrString("u"); ok && u != "" {
+		r.underline, r.underlineStyle = pptxMapUnderlineStyle(u)
+	}
+	if st, ok := sc.attrString("strike"); ok && st != "" && st != "noStrike" {
+		if st == "dblStrike" {
+			r.doubleStrike = true
+		} else {
+			r.strike = true
 		}
+	}
+	if bl, ok := parseFloatBytes(attrOrEmpty(sc, "baseline")); ok {
+		r.baseline = bl / 100000.0
+	}
+	if spc, ok := parseFloatBytes(attrOrEmpty(sc, "spc")); ok {
+		r.charSpacing = spc / 100.0
+	}
+	if capAttr, ok := sc.attrString("cap"); ok && capAttr != "" {
+		r.cap = capAttr
+	}
+	if lv, ok := sc.attrString("lang"); ok && lv != "" {
+		r.lang = lv
 	}
 	if sc.kind != xmlStart {
 		return
@@ -1968,30 +2314,72 @@ func applySmartArtRunProps(sc *xmlScanner, fontSize *float64, fontFamily, fontEA
 		case xmlStart, xmlSelfClose:
 			if depth == 1 {
 				switch string(sc.local) {
-				case "solidFill":
+				case "noFill":
+					r.hasFill = true
+					r.fill = dmlFill{Kind: dmlFillNone}
+					if sc.kind == xmlStart {
+						sc.skipElement()
+					}
+					continue
+				case "solidFill", "gradFill", "pattFill", "blipFill":
 					fill := scanDMLFill(sc)
-					if fill.Kind == dmlFillSolid && fill.Color.Kind != dmlColorNone {
-						*hasColor = true
-						*color = fill.Color
+					if fill.Kind != dmlFillInherit {
+						r.hasFill = true
+						r.fill = fill
+						if fill.Kind == dmlFillSolid && fill.Color.Kind != dmlColorNone {
+							r.hasColor = true
+							r.color = fill.Color
+						}
+					}
+					continue
+				case "ln":
+					r.hasStroke = true
+					r.stroke = scanDMLStroke(sc)
+					continue
+				case "highlight":
+					if sc.kind == xmlStart {
+						if c := scanChildDMLColor(sc); c.Kind != dmlColorNone {
+							r.hasHighlight = true
+							r.highlight = c
+						}
+						continue
+					}
+				case "uFill", "uLn":
+					if sc.kind == xmlStart {
+						if c := scanChildDMLColor(sc); c.Kind != dmlColorNone {
+							r.hasULColor = true
+							r.ulColor = c
+						}
+						continue
+					}
+				case "effectLst", "effectDag":
+					r.hasEffects = true
+					r.effects = dmlScanEffects(sc)
+					continue
+				case "hlinkClick":
+					if rid := pptxAttrRID(sc); rid != "" {
+						r.linkRID = rid
+					}
+					if act := sc.attrValue("action"); act != "" {
+						r.linkURI = act
+					} else if tip := sc.attrValue("tooltip"); tip != "" && strings.Contains(tip, "://") {
+						r.linkURI = tip
+					}
+					if sc.kind == xmlStart {
+						sc.skipElement()
 					}
 					continue
 				case "latin":
-					if fontFamily != nil {
-						if tf := sc.attrValue("typeface"); tf != "" {
-							*fontFamily = tf
-						}
+					if tf := sc.attrValue("typeface"); tf != "" {
+						r.fontFamily = tf
 					}
 				case "ea":
-					if fontEA != nil {
-						if tf := sc.attrValue("typeface"); tf != "" {
-							*fontEA = tf
-						}
+					if tf := sc.attrValue("typeface"); tf != "" {
+						r.fontEA = tf
 					}
 				case "cs":
-					if fontCS != nil {
-						if tf := sc.attrValue("typeface"); tf != "" {
-							*fontCS = tf
-						}
+					if tf := sc.attrValue("typeface"); tf != "" {
+						r.fontCS = tf
 					}
 				}
 			}
@@ -2076,7 +2464,7 @@ func renderSmartArtDrawNodesDepth(nodes []*smartArtDrawNode, parentMat gfxgo.Mat
 	}
 	siblingMinScale := 1.0
 	for _, n := range nodes {
-		if n.isGroup || n.isCxn || n.txBody == nil || len(n.txBody.paras) == 0 {
+		if n.isGroup || n.isCxn || n.txBody == nil || len(n.txBody.paras) == 0 || n.txBody.autoFit == "none" {
 			continue
 		}
 		txXf := n.spPr.Transform
@@ -2086,7 +2474,7 @@ func renderSmartArtDrawNodesDepth(nodes []*smartArtDrawNode, parentMat gfxgo.Mat
 		if txXf.W <= 2 || txXf.H <= 2 {
 			continue
 		}
-		normParas := smartArtNormalizeParas(n.txBody, theme)
+		normParas := smartArtNormalizeParas(n.txBody, theme, true)
 		if len(normParas) == 0 {
 			continue
 		}
@@ -2180,10 +2568,10 @@ func renderSmartArtDrawNodesDepth(nodes []*smartArtDrawNode, parentMat gfxgo.Mat
 			}
 			if txXf.W > 0 && txXf.H > 0 {
 				tbCopy := *n.txBody
-				if !n.isCxn {
+				if !n.isCxn && tbCopy.autoFit != "none" {
 					tbCopy.maxScale = siblingMinScale
 				}
-				renderSmartArtTextBody(&tbCopy, txXf, parentMat, n.style, hasDarkFill, theme, clrMap, fonts, out)
+				renderSmartArtTextBodyWithResolver(&tbCopy, txXf, parentMat, n.style, hasDarkFill, theme, clrMap, fonts, resolveBlip, out)
 			}
 		}
 	}
@@ -2322,10 +2710,10 @@ func smartArtFormatAutoNum(numType string, idx int) string {
 	return strconv.Itoa(idx) + ". "
 }
 
-// smartArtNormalizeParas 将SmartArt文本框段落按三槽主题字体执行多脚本拆Run、自动编号与默认样式补全
-// 入参: tb 文本框结构, theme 文档主题数据
+// smartArtNormalizeParas 将SmartArt文本框段落按三槽主题字体执行多脚本拆Run，支持控制是否将项目符号拼入首Run
+// 入参: tb 文本框结构, theme 文档主题数据, inlineBullets 是否将项目符号拼入首文本片段（false时保留原生项目符号字段供PPTX主引擎排版）
 // 返回: []smartArtTextPara 完成多脚本拆分与默认字体补全的段落列表
-func smartArtNormalizeParas(tb *smartArtTextBody, theme *themeData) []smartArtTextPara {
+func smartArtNormalizeParas(tb *smartArtTextBody, theme *themeData, inlineBullets bool) []smartArtTextPara {
 	out := make([]smartArtTextPara, 0, len(tb.paras))
 	autoNumByLvl := make(map[int]int)
 	autoTypeByLvl := make(map[int]string)
@@ -2338,6 +2726,32 @@ func smartArtNormalizeParas(tb *smartArtTextBody, theme *themeData) []smartArtTe
 		}
 		pRuns := make([]smartArtTextRun, 0, len(p.runs)+1)
 		appendSplit := func(base smartArtTextRun) {
+			if base.omml != nil {
+				if base.fontSize <= 0 {
+					base.fontSize = p.defFontSize
+				}
+				if base.fontSize <= 0 {
+					base.fontSize = smartArtDefaultFontPt
+				}
+				if !base.hasColor && p.hasDefColor {
+					base.hasColor = true
+					base.color = p.defColor
+				}
+				base.fontFamily = ommlDefaultFont
+				pRuns = append(pRuns, base)
+				return
+			}
+			if base.isTab {
+				if base.fontSize <= 0 {
+					base.fontSize = p.defFontSize
+				}
+				if base.fontSize <= 0 {
+					base.fontSize = smartArtDefaultFontPt
+				}
+				base.text = "\t"
+				pRuns = append(pRuns, base)
+				return
+			}
 			if base.text == "" {
 				return
 			}
@@ -2378,25 +2792,27 @@ func smartArtNormalizeParas(tb *smartArtTextBody, theme *themeData) []smartArtTe
 			}
 		}
 		prefix := ""
-		if p.bullet != "" && len(p.runs) > 0 {
-			delete(autoNumByLvl, p.lvl)
-			delete(autoTypeByLvl, p.lvl)
-			prefix = p.bullet + " "
-		} else if p.buAutoNum != "" && len(p.runs) > 0 {
-			if autoNumByLvl[p.lvl] == 0 || autoTypeByLvl[p.lvl] != p.buAutoNum {
-				start := 1
-				if p.buStartAt > 0 {
-					start = p.buStartAt
+		if inlineBullets {
+			if p.bullet != "" && len(p.runs) > 0 {
+				delete(autoNumByLvl, p.lvl)
+				delete(autoTypeByLvl, p.lvl)
+				prefix = p.bullet + " "
+			} else if p.buAutoNum != "" && len(p.runs) > 0 {
+				if autoNumByLvl[p.lvl] == 0 || autoTypeByLvl[p.lvl] != p.buAutoNum {
+					start := 1
+					if p.buStartAt > 0 {
+						start = p.buStartAt
+					}
+					autoNumByLvl[p.lvl] = start
+					autoTypeByLvl[p.lvl] = p.buAutoNum
+				} else if autoNumByLvl[p.lvl] < smartArtMaxAutoNum {
+					autoNumByLvl[p.lvl]++
 				}
-				autoNumByLvl[p.lvl] = start
-				autoTypeByLvl[p.lvl] = p.buAutoNum
-			} else if autoNumByLvl[p.lvl] < smartArtMaxAutoNum {
-				autoNumByLvl[p.lvl]++
+				prefix = smartArtFormatAutoNum(p.buAutoNum, autoNumByLvl[p.lvl])
+			} else if len(p.runs) > 0 {
+				delete(autoNumByLvl, p.lvl)
+				delete(autoTypeByLvl, p.lvl)
 			}
-			prefix = smartArtFormatAutoNum(p.buAutoNum, autoNumByLvl[p.lvl])
-		} else if len(p.runs) > 0 {
-			delete(autoNumByLvl, p.lvl)
-			delete(autoTypeByLvl, p.lvl)
 		}
 		if prefix != "" {
 			prefSize := p.defFontSize
@@ -2434,9 +2850,299 @@ func smartArtNormalizeParas(tb *smartArtTextBody, theme *themeData) []smartArtTe
 		if !p.hasAlign && p.rtl {
 			al = "r"
 		}
-		out = append(out, smartArtTextPara{align: al, rtl: p.rtl, lvl: p.lvl, runs: pRuns})
+		np := p
+		np.align = al
+		np.runs = pRuns
+		out = append(out, np)
 	}
 	return out
+}
+
+// smartArtMapAlignToPPTX 将SmartArt段落对齐代码映射为PPTX主排版引擎对齐名称
+// 入参: al 原始对齐码
+// 返回: string PPTX对齐名称
+func smartArtMapAlignToPPTX(al string) string {
+	switch al {
+	case "r", "right":
+		return "right"
+	case "l", "left":
+		return "left"
+	case "just", "justify":
+		return "justify"
+	case "justLow":
+		return "justLow"
+	case "dist":
+		return "dist"
+	case "thaiDist":
+		return "thaiDist"
+	default:
+		return "center"
+	}
+}
+
+// smartArtNeedsPrimaryTextEngine 判断SmartArt文本框是否启用主文本排版引擎（覆盖项目符号、富文本、艺术字变形、自适应控制、多栏、制表位与OMML）
+// 入参: tb 文本框结构, normParas 规范化段落切片
+// 返回: bool 是否启用主文本排版引擎
+func smartArtNeedsPrimaryTextEngine(tb *smartArtTextBody, normParas []smartArtTextPara) bool {
+	if tb.numCol > 1 || tb.rtlCol || tb.autoFit == "none" || tb.textWarp != "" || tb.anchor == "just" || tb.anchor == "dist" || tb.anchorCtr || tb.spcFirstLast || tb.vertOverflow != "" || tb.horzOverflow != "" || tb.upright {
+		return true
+	}
+	for _, np := range normParas {
+		if np.bullet != "" || np.buAutoNum != "" || np.buBlipRID != "" || len(np.tabStops) > 0 || np.defTabSize > 0 || np.hangingPunct || np.hasEALnBrk || np.latinLnBrk || np.indentLeft > 0 || np.indentRight > 0 || np.firstLine != 0 || np.lineSpacing > 0 || np.lineSpacingPts > 0 || np.spaceBefore > 0 || np.spaceAfter > 0 {
+			return true
+		}
+		for _, rr := range np.runs {
+			if rr.isTab || rr.omml != nil || strings.ContainsRune(rr.text, '\t') || rr.hasStroke || rr.hasHighlight || rr.hasEffects || rr.baseline != 0 || rr.charSpacing != 0 || rr.cap != "" || rr.doubleStrike || rr.hasULColor || rr.underlineStyle != "" || rr.linkURI != "" || rr.linkRID != "" || (rr.hasFill && rr.fill.Kind != dmlFillSolid) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// renderSmartArtTextBodyPrimary 将SmartArt富文本框完整桥接至PPTX主文本排版引擎（统一透传项目符号、富文本、描边、高亮、上下标、特效、艺术字变形、超链接并尊重noAutofit）
+// 入参: tb 文本框结构, normParas 规范化段落切片, xf 形状局部变换, mat 形状变换矩阵, defColor 默认文字颜色, defFamily 默认字体族, effScale 字号缩放系数, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, resolveBlip 可选图片关系解析回调, out 场景元素输出切片指针
+func renderSmartArtTextBodyPrimary(tb *smartArtTextBody, normParas []smartArtTextPara, xf dmlTransform, mat gfxgo.Matrix, defColor gfxgo.Color, defFamily string, effScale float64, theme *themeData, clrMap map[string]string, fonts *fontCatalog, resolveBlip func(string) ([]byte, string, bool), out *[]SceneElement) {
+	if tb.autoFit == "none" {
+		effScale = 1.0
+	}
+	paras := make([]SlideParagraph, 0, len(normParas))
+	autoNumByLvl := make(map[int]int)
+	autoTypeByLvl := make(map[int]string)
+	for _, np := range normParas {
+		for k := range autoNumByLvl {
+			if k > np.lvl {
+				delete(autoNumByLvl, k)
+				delete(autoTypeByLvl, k)
+			}
+		}
+		indentL := np.indentLeft
+		if indentL <= 0 && np.lvl > 0 {
+			indentL = math.Min(float64(np.lvl)*8.0, math.Max((xf.W-tb.lIns-tb.rIns)*0.35, 0))
+		}
+		sp := SlideParagraph{
+			Align:          smartArtMapAlignToPPTX(np.align),
+			Level:          np.lvl,
+			IndentLeft:     indentL,
+			IndentRight:    np.indentRight,
+			FirstLine:      np.firstLine,
+			DefTabSize:     np.defTabSize,
+			RTL:            np.rtl,
+			HangingPunct:   np.hangingPunct,
+			LatinLineBreak: np.latinLnBrk,
+			LineSpacing:    np.lineSpacing,
+			LineSpacingPts: np.lineSpacingPts,
+			SpaceBefore:    np.spaceBefore,
+			SpaceAfter:     np.spaceAfter,
+			BulletFont:     np.buFont,
+			BulletSizePct:  np.buSizePct,
+			BulletSizePts:  np.buSizePts,
+			BulletNone:     np.hasBuNone,
+		}
+		if np.hasBuColor {
+			if bc, ok := theme.resolveColor(np.buColor, clrMap, nil); ok {
+				sp.BulletColor = &bc
+			}
+		}
+		if !np.hasBuNone {
+			if np.buBlipRID != "" && resolveBlip != nil {
+				if imgData, imgFmt, ok := resolveBlip(np.buBlipRID); ok && len(imgData) > 0 {
+					sp.BulletImage = imgData
+					sp.BulletImageFormat = imgFmt
+				}
+			} else if np.bullet != "" {
+				delete(autoNumByLvl, np.lvl)
+				delete(autoTypeByLvl, np.lvl)
+				sp.Bullet = np.bullet
+			} else if np.buAutoNum != "" {
+				if autoNumByLvl[np.lvl] == 0 || autoTypeByLvl[np.lvl] != np.buAutoNum {
+					start := 1
+					if np.buStartAt > 0 {
+						start = np.buStartAt
+					}
+					autoNumByLvl[np.lvl] = start
+					autoTypeByLvl[np.lvl] = np.buAutoNum
+				} else if autoNumByLvl[np.lvl] < smartArtMaxAutoNum {
+					autoNumByLvl[np.lvl]++
+				}
+				sp.BulletAutoType = np.buAutoNum
+				sp.BulletStartAt = np.buStartAt
+				sp.Bullet = pptxFormatAutoNum(np.buAutoNum, autoNumByLvl[np.lvl])
+			}
+		}
+		if sp.LineSpacing <= 0 && sp.LineSpacingPts <= 0 {
+			sp.LineSpacing = 1.0
+		}
+		if np.hasEALnBrk {
+			v := np.eaLnBrk
+			sp.EastAsianLineBreak = &v
+		}
+		if len(np.tabStops) > 0 {
+			sp.TabStops = append([]SlideTabStop(nil), np.tabStops...)
+		}
+		for _, rr := range np.runs {
+			sz := rr.fontSize
+			if sz <= 0 {
+				sz = smartArtDefaultFontPt
+			}
+			sz = math.Max(sz*effScale, 1.0)
+			col := defColor
+			var textFill *ScenePaint
+			noFill := false
+			if rr.hasFill {
+				switch rr.fill.Kind {
+				case dmlFillNone:
+					noFill = true
+					col = gfxgo.Transparent
+				case dmlFillSolid:
+					if c, ok := theme.resolveColor(rr.fill.Color, clrMap, nil); ok {
+						col = c
+					}
+				case dmlFillLinearGrad, dmlFillPathGrad, dmlFillPattern:
+					fp := dmlFillToScenePaint(rr.fill, gfxgo.RectXYWH(0, 0, 100, 100), theme, clrMap, nil)
+					if fp.Kind != ScenePaintNone {
+						textFill = &fp
+						if len(fp.Stops) > 0 {
+							col = fp.Stops[0].Color
+						} else if fp.Kind == ScenePaintPattern {
+							col = fp.Color
+						}
+					}
+				}
+			} else if rr.hasColor {
+				if c, ok := theme.resolveColor(rr.color, clrMap, nil); ok {
+					col = c
+				}
+			}
+			var textStroke *SceneStroke
+			if rr.hasStroke {
+				textStroke = dmlStrokeToSceneStroke(rr.stroke, gfxgo.RectXYWH(0, 0, 100, 100), theme, clrMap, nil)
+			}
+			var hlPtr *gfxgo.Color
+			if rr.hasHighlight {
+				if c, ok := theme.resolveColor(rr.highlight, clrMap, nil); ok {
+					hlPtr = &c
+				}
+			}
+			var ulClrPtr *gfxgo.Color
+			if rr.hasULColor {
+				if c, ok := theme.resolveColor(rr.ulColor, clrMap, nil); ok {
+					ulClrPtr = &c
+				}
+			}
+			var textEff *SceneEffects
+			if rr.hasEffects {
+				textEff = dmlEffectsToSceneEffects(rr.effects, theme, clrMap, nil)
+			}
+			uri := rr.linkURI
+			hasLink := uri != "" || rr.linkRID != ""
+			uFlag := rr.underline
+			uStyle := rr.underlineStyle
+			if hasLink && !rr.hasFill && !rr.hasColor {
+				if c, ok := theme.resolveColor(dmlColorSpec{Kind: dmlColorScheme, Scheme: "hlink"}, clrMap, nil); ok {
+					col = c
+				}
+			}
+			if hasLink && !uFlag && uStyle == "" {
+				uFlag = true
+				uStyle = "single"
+			}
+			fam := rr.fontFamily
+			if fam == "" {
+				fam = defFamily
+			}
+			if rr.omml != nil {
+				resolvedNode := ommlCloneNode(rr.omml)
+				ommlResolveNodeTheme(resolvedNode, theme, clrMap)
+				sp.Runs = append(sp.Runs, SlideRun{
+					Text:       rr.text,
+					Lang:       rr.lang,
+					FontFamily: ommlDefaultFont,
+					FontSize:   sz,
+					Color:      col,
+					Math:       &MathFormula{RawXML: marshalOMMLNode(resolvedNode), node: resolvedNode},
+				})
+				continue
+			}
+			sp.Runs = append(sp.Runs, SlideRun{
+				Text:           rr.text,
+				Lang:           rr.lang,
+				FontFamily:     fam,
+				FontEastAsia:   rr.fontEA,
+				FontCS:         rr.fontCS,
+				FontSize:       sz,
+				Bold:           rr.bold,
+				Italic:         rr.italic,
+				Underline:      uFlag,
+				UnderlineStyle: uStyle,
+				UnderlineColor: ulClrPtr,
+				Strikeout:      rr.strike,
+				DoubleStrike:   rr.doubleStrike,
+				Baseline:       rr.baseline,
+				CharSpacing:    rr.charSpacing,
+				Cap:            rr.cap,
+				Color:          col,
+				Fill:           textFill,
+				NoFill:         noFill,
+				Stroke:         textStroke,
+				Highlight:      hlPtr,
+				Effects:        textEff,
+				LinkURI:        uri,
+			})
+		}
+		if len(sp.Runs) > 0 {
+			paras = append(paras, sp)
+		}
+	}
+	if len(paras) == 0 {
+		return
+	}
+	vAlign := "middle"
+	switch tb.anchor {
+	case "t":
+		vAlign = "top"
+	case "b":
+		vAlign = "bottom"
+	case "just":
+		vAlign = "just"
+	case "dist":
+		vAlign = "dist"
+	}
+	autoFit := "norm"
+	if tb.autoFit == "none" {
+		autoFit = "none"
+	} else if tb.autoFit == "shape" {
+		autoFit = "shape"
+	}
+	fs := 1.0
+	if tb.hasFontScale && tb.fontScale > 0 {
+		fs = tb.fontScale
+	}
+	opts := pptxTextBoxOptions{
+		padding:           [4]float64{tb.tIns, tb.rIns, tb.bIns, tb.lIns},
+		vAlign:            vAlign,
+		wrap:              tb.wrap,
+		vert:              tb.vert,
+		anchorCtr:         tb.anchorCtr,
+		upright:           tb.upright,
+		numCol:            tb.numCol,
+		spcCol:            tb.spcCol,
+		rtlCol:            tb.rtlCol,
+		spcFirstLastPara:  tb.spcFirstLast,
+		vertOverflow:      tb.vertOverflow,
+		horzOverflow:      tb.horzOverflow,
+		textWarp:          tb.textWarp,
+		textWarpAdj:       tb.textWarpAdj,
+		autoFit:           autoFit,
+		fontScale:         fs,
+		lnSpcRed:          tb.lnSpcRed,
+		preferCachedScale: tb.hasFontScale || tb.hasLnSpcRed,
+		theme:             theme,
+		clrMap:            clrMap,
+	}
+	tmp := PageScene{Width: xf.W, Height: xf.H}
+	pptxRenderTextBoxWithPreLayout(&tmp, fonts, xf.W, xf.H, opts, paras, mat, mat, "", "", 0, 0, pptxCellPreLayout{})
+	*out = append(*out, tmp.Elements...)
 }
 
 // smartArtMeasureVertStep 调用底层measureVerticalRune计算单个字符在SmartArt竖排中的精确垂直步进
@@ -2479,6 +3185,9 @@ func smartArtMeasureVertRunHeight(fonts *fontCatalog, r smartArtTextRun, text, v
 // 入参: tb 文本框结构, normParas 已规范化多脚本段落切片, xf 形状局部变换, theme 文档主题数据, fonts 字体目录, maxScale 允许的最大缩放上限
 // 返回: float64 最佳字号缩放系数(0.05..maxScale)
 func computeSmartArtTextBodyScaleForParas(tb *smartArtTextBody, normParas []smartArtTextPara, xf dmlTransform, theme *themeData, fonts *fontCatalog, maxScale float64) float64 {
+	if tb != nil && tb.autoFit == "none" {
+		return 1.0
+	}
 	if maxScale <= 0 || maxScale > 1.0 {
 		maxScale = 1.0
 	}
@@ -2640,6 +3349,12 @@ func computeSmartArtTextBodyScaleForParas(tb *smartArtTextBody, normParas []smar
 // renderSmartArtTextBody 在形状文本框区域内完成BiDi重排、多脚本三槽字体、精确竖排、重折行自适应缩放与对齐排版
 // 入参: tb 文本框结构, xf 形状局部变换, parentMat 父级仿射变换矩阵, style 形状样式引用, hasDarkFill 形状底色是否为深色, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, out 场景元素输出切片指针
 func renderSmartArtTextBody(tb *smartArtTextBody, xf dmlTransform, parentMat gfxgo.Matrix, style smartArtStyleRef, hasDarkFill bool, theme *themeData, clrMap map[string]string, fonts *fontCatalog, out *[]SceneElement) {
+	renderSmartArtTextBodyWithResolver(tb, xf, parentMat, style, hasDarkFill, theme, clrMap, fonts, nil, out)
+}
+
+// renderSmartArtTextBodyWithResolver 按指定图片解析回调渲染SmartArt文本框并按需桥接PPTX主文本排版引擎
+// 入参: tb 文本框结构, xf 形状局部变换, parentMat 父级变换矩阵, style 样式引用, hasDarkFill 是否深色背景, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, resolveBlip 图片关系解析回调, out 场景元素输出切片指针
+func renderSmartArtTextBodyWithResolver(tb *smartArtTextBody, xf dmlTransform, parentMat gfxgo.Matrix, style smartArtStyleRef, hasDarkFill bool, theme *themeData, clrMap map[string]string, fonts *fontCatalog, resolveBlip func(string) ([]byte, string, bool), out *[]SceneElement) {
 	innerW := xf.W - tb.lIns - tb.rIns
 	innerH := xf.H - tb.tIns - tb.bIns
 	if innerW <= 2 || innerH <= 2 {
@@ -2662,7 +3377,7 @@ func renderSmartArtTextBody(tb *smartArtTextBody, xf dmlTransform, parentMat gfx
 			defColor = c
 		}
 	}
-	normParas := smartArtNormalizeParas(tb, theme)
+	normParas := smartArtNormalizeParas(tb, theme, true)
 	if len(normParas) == 0 {
 		return
 	}
@@ -2674,6 +3389,11 @@ func renderSmartArtTextBody(tb *smartArtTextBody, xf dmlTransform, parentMat gfx
 		localXf.Rot += tb.rot
 	}
 	mat := parentMat.Mul(dmlTransformMatrix(localXf))
+	if smartArtNeedsPrimaryTextEngine(tb, normParas) {
+		primaryParas := smartArtNormalizeParas(tb, theme, false)
+		renderSmartArtTextBodyPrimary(tb, primaryParas, localXf, mat, defColor, defFamily, effScale, theme, clrMap, fonts, resolveBlip, out)
+		return
+	}
 	isStackVert := tb.vert == "eaVert" || tb.vert == "wordArtVert" || tb.vert == "mongolianVert"
 	isRotVert := tb.vert == "vert" || tb.vert == "vert270"
 	if isStackVert {
@@ -3982,16 +4702,34 @@ func smartArtHierarchyLeafCount(n *smartArtDataNode) int {
 	return smartArtHierarchyLeafCountVisited(n, make(map[*smartArtDataNode]bool))
 }
 
-// smartArtHierarchyLeafCountVisited 在已访问节点集合保护下递归统计子树主干叶子宽度单位数
+// smartArtHierarchyLeafCountVisited 在已访问节点集合与递归深度保护下递归统计子树主干叶子宽度单位数
 // 入参: n 逻辑数据节点指针, visited 已访问节点集合
 // 返回: int 叶子宽度单位数，最小为1
 func smartArtHierarchyLeafCountVisited(n *smartArtDataNode, visited map[*smartArtDataNode]bool) int {
-	if n == nil || visited[n] {
+	return smartArtHierarchyLeafCountMemo(n, visited, nil, 0)
+}
+
+// smartArtHierarchyLeafCountMemo 在记忆化缓存表与全局递归深度上限保护下统计子树主干叶子宽度单位数
+// 入参: n 逻辑数据节点指针, visited 已访问节点集合, memo 节点叶子宽度缓存表, depth 当前递归深度
+// 返回: int 叶子宽度单位数，最小为1
+func smartArtHierarchyLeafCountMemo(n *smartArtDataNode, visited map[*smartArtDataNode]bool, memo map[*smartArtDataNode]int, depth int) int {
+	if n == nil || depth >= smartArtMaxDepth {
+		return 1
+	}
+	if memo != nil {
+		if w, ok := memo[n]; ok {
+			return w
+		}
+	}
+	if visited[n] {
 		return 1
 	}
 	visited[n] = true
 	_, subs := smartArtSplitHierarchyChildren(n)
 	if len(subs) == 0 {
+		if memo != nil {
+			memo[n] = 1
+		}
 		return 1
 	}
 	sum := 0
@@ -3999,10 +4737,13 @@ func smartArtHierarchyLeafCountVisited(n *smartArtDataNode, visited map[*smartAr
 		if ch == nil || visited[ch] {
 			continue
 		}
-		sum += smartArtHierarchyLeafCountVisited(ch, visited)
+		sum += smartArtHierarchyLeafCountMemo(ch, visited, memo, depth+1)
 	}
 	if sum < 1 {
-		return 1
+		sum = 1
+	}
+	if memo != nil {
+		memo[n] = sum
 	}
 	return sum
 }
@@ -4019,7 +4760,7 @@ func layoutSmartArtHierarchy(roots []*smartArtDataNode, ctx *smartArtStyleContex
 	visitedMeasure := make(map[*smartArtDataNode]bool)
 	var measureTree func(n *smartArtDataNode, d int)
 	measureTree = func(n *smartArtDataNode, d int) {
-		if n == nil || visitedMeasure[n] {
+		if n == nil || d >= smartArtMaxDepth || visitedMeasure[n] {
 			return
 		}
 		visitedMeasure[n] = true
@@ -4046,14 +4787,24 @@ func layoutSmartArtHierarchy(roots []*smartArtDataNode, ctx *smartArtStyleContex
 	}
 	totalLeaves := 0
 	visitedLeaves := make(map[*smartArtDataNode]bool)
+	leafMemo := make(map[*smartArtDataNode]int)
 	for _, r := range roots {
 		if r == nil {
 			continue
 		}
 		measureTree(r, 0)
 		if !visitedLeaves[r] {
-			totalLeaves += smartArtHierarchyLeafCountVisited(r, visitedLeaves)
+			totalLeaves += smartArtHierarchyLeafCountMemo(r, visitedLeaves, leafMemo, 0)
 		}
+	}
+	getLeafW := func(n *smartArtDataNode) int {
+		if n == nil {
+			return 1
+		}
+		if w, ok := leafMemo[n]; ok && w > 0 {
+			return w
+		}
+		return 1
 	}
 	if totalLeaves < 1 {
 		totalLeaves = 1
@@ -4113,7 +4864,7 @@ func layoutSmartArtHierarchy(roots []*smartArtDataNode, ctx *smartArtStyleContex
 	visitedDraw := make(map[*smartArtDataNode]bool)
 	var drawTree func(n *smartArtDataNode, depth int, x0, x1 float64) gfxgo.Rect
 	drawTree = func(n *smartArtDataNode, depth int, x0, x1 float64) gfxgo.Rect {
-		if n == nil || visitedDraw[n] {
+		if n == nil || depth >= smartArtMaxDepth || depth > maxDepth || visitedDraw[n] {
 			return gfxgo.Rect{}
 		}
 		visitedDraw[n] = true
@@ -4185,7 +4936,7 @@ func layoutSmartArtHierarchy(roots []*smartArtDataNode, ctx *smartArtStyleContex
 			childTotal := 0
 			childWeights := make([]int, len(subs))
 			for ci, ch := range subs {
-				w := smartArtHierarchyLeafCount(ch)
+				w := getLeafW(ch)
 				childWeights[ci] = w
 				childTotal += w
 			}
@@ -4248,7 +4999,7 @@ func layoutSmartArtHierarchy(roots []*smartArtDataNode, ctx *smartArtStyleContex
 		if r == nil || visitedDraw[r] {
 			continue
 		}
-		w := area.Width() * float64(smartArtHierarchyLeafCount(r)) / float64(totalLeaves)
+		w := area.Width() * float64(getLeafW(r)) / float64(totalLeaves)
 		drawTree(r, 0, curX, curX+w)
 		curX += w
 	}
@@ -4281,7 +5032,13 @@ func layoutSmartArtHorizHierarchy(roots []*smartArtDataNode, ctx *smartArtStyleC
 	visitedCount := make(map[*smartArtDataNode]bool)
 	var countLeaves func(n *smartArtDataNode, d int) int
 	countLeaves = func(n *smartArtDataNode, d int) int {
-		if n == nil || visitedCount[n] {
+		if n == nil || d >= smartArtMaxDepth {
+			return 0
+		}
+		if w, ok := leafCounts[n]; ok {
+			return w
+		}
+		if visitedCount[n] {
 			return 0
 		}
 		visitedCount[n] = true
@@ -4324,7 +5081,7 @@ func layoutSmartArtHorizHierarchy(roots []*smartArtDataNode, ctx *smartArtStyleC
 	visitedDraw := make(map[*smartArtDataNode]bool)
 	var drawNode func(n *smartArtDataNode, depth int, y0, y1 float64) gfxgo.Rect
 	drawNode = func(n *smartArtDataNode, depth int, y0, y1 float64) gfxgo.Rect {
-		if n == nil || visitedDraw[n] {
+		if n == nil || depth >= smartArtMaxDepth || depth > maxDepth || visitedDraw[n] {
 			return gfxgo.Rect{}
 		}
 		visitedDraw[n] = true
@@ -4468,21 +5225,29 @@ func layoutSmartArtHangingOrgChart(roots []*smartArtDataNode, ctx *smartArtStyle
 			}
 		}
 	}
-	var countSubRows func(n *smartArtDataNode) int
-	countSubRows = func(n *smartArtDataNode) int {
-		if n == nil || visitedCount[n] {
+	subRowMemo := make(map[*smartArtDataNode]int)
+	var countSubRows func(n *smartArtDataNode, d int) int
+	countSubRows = func(n *smartArtDataNode, d int) int {
+		if n == nil || d >= smartArtMaxDepth {
+			return 0
+		}
+		if v, ok := subRowMemo[n]; ok {
+			return v
+		}
+		if visitedCount[n] {
 			return 0
 		}
 		visitedCount[n] = true
 		tot := 1
 		for _, ch := range n.children {
-			tot += countSubRows(ch)
+			tot += countSubRows(ch, d+1)
 		}
+		subRowMemo[n] = tot
 		return tot
 	}
 	maxColRows := 1
 	for _, mg := range managers {
-		if r := countSubRows(mg); r > maxColRows {
+		if r := countSubRows(mg, 1); r > maxColRows {
 			maxColRows = r
 		}
 	}
@@ -4607,7 +5372,7 @@ func layoutSmartArtHangingOrgChart(roots []*smartArtDataNode, ctx *smartArtStyle
 			rowCursor := 1
 			var drawHanging func(parentRect gfxgo.Rect, children []*smartArtDataNode, depth int)
 			drawHanging = func(parentRect gfxgo.Rect, children []*smartArtDataNode, depth int) {
-				if len(children) == 0 {
+				if len(children) == 0 || depth >= smartArtMaxDepth {
 					return
 				}
 				step := math.Min(10.0, colW*0.12)
@@ -5450,7 +6215,7 @@ func smartArtSyncCardsScale(cards []smartArtCardSpec, baseSize float64, theme *t
 			continue
 		}
 		xf := dmlTransform{X: c.rect.Min.X, Y: c.rect.Min.Y, W: c.rect.Width(), H: c.rect.Height()}
-		normParas := smartArtNormalizeParas(tb, theme)
+		normParas := smartArtNormalizeParas(tb, theme, true)
 		if len(normParas) == 0 {
 			continue
 		}
@@ -5629,6 +6394,174 @@ func smartArtDeleteNodeFromList(nodes *[]*SmartArtNode, id string, visited map[*
 	return false
 }
 
+// smartArtLocateNode 在SmartArt节点树中定位目标节点所在的切片指针、索引与父节点切片指针及索引
+// 入参: root 根节点切片指针, id 目标节点ID
+// 返回: *[]*SmartArtNode 节点所在切片指针, int 节点在切片中索引, *[]*SmartArtNode 父节点所在切片指针, int 父节点索引, *SmartArtNode 父节点指针, bool 是否找到
+func smartArtLocateNode(root *[]*SmartArtNode, id string) (*[]*SmartArtNode, int, *[]*SmartArtNode, int, *SmartArtNode, bool) {
+	visited := make(map[*SmartArtNode]bool)
+	var walk func(cur *[]*SmartArtNode, parentSlice *[]*SmartArtNode, parentIdx int, parentNode *SmartArtNode) (*[]*SmartArtNode, int, *[]*SmartArtNode, int, *SmartArtNode, bool)
+	walk = func(cur *[]*SmartArtNode, parentSlice *[]*SmartArtNode, parentIdx int, parentNode *SmartArtNode) (*[]*SmartArtNode, int, *[]*SmartArtNode, int, *SmartArtNode, bool) {
+		list := *cur
+		for i, n := range list {
+			if n == nil || visited[n] {
+				continue
+			}
+			visited[n] = true
+			if n.ID == id {
+				return cur, i, parentSlice, parentIdx, parentNode, true
+			}
+			if s, idx, ps, pidx, pn, ok := walk(&n.Children, cur, i, n); ok {
+				return s, idx, ps, pidx, pn, true
+			}
+		}
+		return nil, -1, nil, -1, nil, false
+	}
+	return walk(root, nil, -1, nil)
+}
+
+// smartArtSubtreeContains 判断指定节点及其后代子树中是否包含目标节点指针
+// 入参: root 起始子树根节点, target 待检测目标节点
+// 返回: bool 是否包含
+func smartArtSubtreeContains(root, target *SmartArtNode) bool {
+	if root == nil || target == nil {
+		return false
+	}
+	visited := make(map[*SmartArtNode]bool)
+	var walk func(n *SmartArtNode) bool
+	walk = func(n *SmartArtNode) bool {
+		if n == nil || visited[n] {
+			return false
+		}
+		visited[n] = true
+		if n == target {
+			return true
+		}
+		for _, ch := range n.Children {
+			if walk(ch) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(root)
+}
+
+// smartArtAppendRichParagraphsXML 将节点的SlideParagraph富文本列表序列化为<dgm:t>内部<a:p>序列
+// 入参: dst 目标字节缓冲, paras 富文本段落切片
+// 返回: []byte 追加后的字节切片
+func smartArtAppendRichParagraphsXML(dst []byte, paras []SlideParagraph) []byte {
+	for _, p := range paras {
+		dst = append(dst, `<a:p>`...)
+		hasPPr := p.Align != "" || p.Level > 0 || p.RTL || p.Bullet != "" || p.BulletAutoType != "" || p.BulletNone
+		if hasPPr {
+			dst = append(dst, `<a:pPr`...)
+			if p.Align != "" {
+				al := p.Align
+				switch strings.ToLower(al) {
+				case "left":
+					al = "l"
+				case "center", "ctr":
+					al = "ctr"
+				case "right":
+					al = "r"
+				case "justify", "just":
+					al = "just"
+				}
+				dst = append(dst, ` algn="`...)
+				dst = appendXMLEscaped(dst, al)
+				dst = append(dst, '"')
+			}
+			if p.Level > 0 {
+				dst = append(dst, ` lvl="`...)
+				dst = strconv.AppendInt(dst, int64(p.Level), 10)
+				dst = append(dst, '"')
+			}
+			if p.RTL {
+				dst = append(dst, ` rtl="1"`...)
+			}
+			dst = append(dst, '>')
+			if p.BulletNone {
+				dst = append(dst, `<a:buNone/>`...)
+			} else if p.BulletAutoType != "" {
+				dst = append(dst, `<a:buAutoNum type="`...)
+				dst = appendXMLEscaped(dst, p.BulletAutoType)
+				if p.BulletStartAt > 1 {
+					dst = append(dst, `" startAt="`...)
+					dst = strconv.AppendInt(dst, int64(p.BulletStartAt), 10)
+				}
+				dst = append(dst, `"/>`...)
+			} else if p.Bullet != "" {
+				dst = append(dst, `<a:buChar char="`...)
+				dst = appendXMLEscaped(dst, p.Bullet)
+				dst = append(dst, `"/>`...)
+			}
+			dst = append(dst, `</a:pPr>`...)
+		}
+		if len(p.Runs) == 0 {
+			dst = append(dst, `<a:endParaRPr lang="zh-CN"/></a:p>`...)
+			continue
+		}
+		for _, r := range p.Runs {
+			dst = append(dst, `<a:r><a:rPr lang="`...)
+			lang := r.Lang
+			if lang == "" {
+				lang = "zh-CN"
+			}
+			dst = appendXMLEscaped(dst, lang)
+			dst = append(dst, '"')
+			if r.FontSize > 0 {
+				dst = append(dst, ` sz="`...)
+				dst = strconv.AppendInt(dst, int64(math.Round(r.FontSize*100)), 10)
+				dst = append(dst, '"')
+			}
+			if r.Bold {
+				dst = append(dst, ` b="1"`...)
+			}
+			if r.Italic {
+				dst = append(dst, ` i="1"`...)
+			}
+			if r.Underline {
+				uStyle := r.UnderlineStyle
+				if uStyle == "" {
+					uStyle = "sng"
+				}
+				dst = append(dst, ` u="`...)
+				dst = appendXMLEscaped(dst, uStyle)
+				dst = append(dst, '"')
+			}
+			if r.Strikeout {
+				dst = append(dst, ` strike="sngStrike"`...)
+			}
+			dst = append(dst, '>')
+			if r.Color.A > 0 {
+				dst = append(dst, `<a:solidFill><a:srgbClr val="`...)
+				dst = append(dst, formatHexRGB(r.Color)...)
+				dst = append(dst, `"/></a:solidFill>`...)
+			}
+			if r.FontFamily != "" {
+				dst = append(dst, `<a:latin typeface="`...)
+				dst = appendXMLEscaped(dst, r.FontFamily)
+				dst = append(dst, `"/>`...)
+			}
+			if r.FontEastAsia != "" {
+				dst = append(dst, `<a:ea typeface="`...)
+				dst = appendXMLEscaped(dst, r.FontEastAsia)
+				dst = append(dst, `"/>`...)
+			}
+			if r.FontCS != "" {
+				dst = append(dst, `<a:cs typeface="`...)
+				dst = appendXMLEscaped(dst, r.FontCS)
+				dst = append(dst, `"/>`...)
+			}
+			dst = append(dst, `</a:rPr><a:t>`...)
+			dst = appendXMLEscaped(dst, r.Text)
+			dst = append(dst, `</a:t></a:r>`...)
+		}
+		dst = append(dst, `</a:p>`...)
+	}
+	return dst
+}
+
 // smartArtBuildDrawingXMLFromScene 将布局引擎生成的场景图元序列化为绑定modelId的标准<dsp:drawing>XML部件
 // 入参: elems 布局引擎生成的场景图元切片, bounds 目标画布矩形, parts 目标SmartArtParts, imgRIDByHash 图片摘要到关系ID映射, nextRID 下一个可用关系编号指针, elemModelIDs 场景图元索引到逻辑节点modelId映射, presByNode 逻辑节点ID到演示节点modelId映射
 // 返回: []byte 序列化后的dsp:drawing XML字节切片
@@ -5705,6 +6638,22 @@ func smartArtBuildDrawingXMLFromScene(elems []SceneElement, bounds gfxgo.Rect, p
 			buf = append(buf, `">`...)
 			ptX := func(x float64) int64 { return ptToEMU(x - rb.Min.X) }
 			ptY := func(y float64) int64 { return ptToEMU(y - rb.Min.Y) }
+			emitCubic := func(c1, c2, end gfxgo.Point) {
+				buf = append(buf, `<a:cubicBezTo><a:pt x="`...)
+				buf = strconv.AppendInt(buf, ptX(c1.X), 10)
+				buf = append(buf, `" y="`...)
+				buf = strconv.AppendInt(buf, ptY(c1.Y), 10)
+				buf = append(buf, `"/><a:pt x="`...)
+				buf = strconv.AppendInt(buf, ptX(c2.X), 10)
+				buf = append(buf, `" y="`...)
+				buf = strconv.AppendInt(buf, ptY(c2.Y), 10)
+				buf = append(buf, `"/><a:pt x="`...)
+				buf = strconv.AppendInt(buf, ptX(end.X), 10)
+				buf = append(buf, `" y="`...)
+				buf = strconv.AppendInt(buf, ptY(end.Y), 10)
+				buf = append(buf, `"/></a:cubicBezTo>`...)
+			}
+			var cur, subStart gfxgo.Point
 			for seg := range p.Segments() {
 				switch seg.Verb {
 				case gfxgo.VerbMove:
@@ -5713,12 +6662,15 @@ func smartArtBuildDrawingXMLFromScene(elems []SceneElement, bounds gfxgo.Rect, p
 					buf = append(buf, `" y="`...)
 					buf = strconv.AppendInt(buf, ptY(seg.P0.Y), 10)
 					buf = append(buf, `"/></a:moveTo>`...)
+					cur = seg.P0
+					subStart = seg.P0
 				case gfxgo.VerbLine:
 					buf = append(buf, `<a:lnTo><a:pt x="`...)
 					buf = strconv.AppendInt(buf, ptX(seg.P0.X), 10)
 					buf = append(buf, `" y="`...)
 					buf = strconv.AppendInt(buf, ptY(seg.P0.Y), 10)
 					buf = append(buf, `"/></a:lnTo>`...)
+					cur = seg.P0
 				case gfxgo.VerbQuad:
 					buf = append(buf, `<a:quadBezTo><a:pt x="`...)
 					buf = strconv.AppendInt(buf, ptX(seg.P0.X), 10)
@@ -5729,22 +6681,24 @@ func smartArtBuildDrawingXMLFromScene(elems []SceneElement, bounds gfxgo.Rect, p
 					buf = append(buf, `" y="`...)
 					buf = strconv.AppendInt(buf, ptY(seg.P1.Y), 10)
 					buf = append(buf, `"/></a:quadBezTo>`...)
+					cur = seg.P1
 				case gfxgo.VerbCubic:
-					buf = append(buf, `<a:cubicBezTo><a:pt x="`...)
-					buf = strconv.AppendInt(buf, ptX(seg.P0.X), 10)
-					buf = append(buf, `" y="`...)
-					buf = strconv.AppendInt(buf, ptY(seg.P0.Y), 10)
-					buf = append(buf, `"/><a:pt x="`...)
-					buf = strconv.AppendInt(buf, ptX(seg.P1.X), 10)
-					buf = append(buf, `" y="`...)
-					buf = strconv.AppendInt(buf, ptY(seg.P1.Y), 10)
-					buf = append(buf, `"/><a:pt x="`...)
-					buf = strconv.AppendInt(buf, ptX(seg.P2.X), 10)
-					buf = append(buf, `" y="`...)
-					buf = strconv.AppendInt(buf, ptY(seg.P2.Y), 10)
-					buf = append(buf, `"/></a:cubicBezTo>`...)
+					emitCubic(seg.P0, seg.P1, seg.P2)
+					cur = seg.P2
+				case gfxgo.VerbConic:
+					if !isFiniteFloat(seg.Weight) || seg.Weight <= 0 {
+						buf = append(buf, `<a:lnTo><a:pt x="`...)
+						buf = strconv.AppendInt(buf, ptX(seg.P1.X), 10)
+						buf = append(buf, `" y="`...)
+						buf = strconv.AppendInt(buf, ptY(seg.P1.Y), 10)
+						buf = append(buf, `"/></a:lnTo>`...)
+					} else {
+						gfxgo.ConicToCubics(cur, seg.P0, seg.P1, seg.Weight, 0.05, emitCubic)
+					}
+					cur = seg.P1
 				case gfxgo.VerbClose:
 					buf = append(buf, `<a:close/>`...)
+					cur = subStart
 				}
 			}
 			buf = append(buf, `</a:path></a:pathLst></a:custGeom>`...)
@@ -6785,24 +7739,60 @@ func dgmNodeDepth(nd *smartArtDataNode) int {
 	return d
 }
 
-// dgmSubtreeMaxDepth 计算逻辑数据节点子树的最大相对深度
+// dgmSubtreeMaxDepth 计算逻辑数据节点子树的最大相对深度（受全局深度上限保护）
 // 入参: nd 数据节点指针, seen 防环访问集
 // 返回: int 子树最大深度
 func dgmSubtreeMaxDepth(nd *smartArtDataNode, seen map[*smartArtDataNode]bool) int {
-	if nd == nil || seen[nd] {
-		return 0
+	if seen == nil {
+		seen = make(map[*smartArtDataNode]bool)
 	}
-	seen[nd] = true
-	best := 0
-	for _, ch := range nd.children {
-		if d := dgmSubtreeMaxDepth(ch, seen); d > best {
-			best = d
+	res, _, _ := dgmSubtreeMaxDepthMemo(nd, nil, seen, 0)
+	return res
+}
+
+// dgmSubtreeMaxDepthMemo 在记忆化缓存表与全局递归深度上限保护下计算逻辑数据节点子树的最大相对深度
+// 入参: nd 数据节点指针, memo 子树深度缓存表, visiting 当前递归路径防环集合, depth 当前递归深度
+// 返回: int 子树最大深度, bool 是否触发递归深度上限截断, bool 是否命中环路
+func dgmSubtreeMaxDepthMemo(nd *smartArtDataNode, memo map[*smartArtDataNode]int, visiting map[*smartArtDataNode]bool, depth int) (int, bool, bool) {
+	if nd == nil {
+		return 0, false, false
+	}
+	if depth >= smartArtMaxDepth {
+		return 0, true, false
+	}
+	if memo != nil {
+		if d, ok := memo[nd]; ok {
+			return d, false, false
 		}
 	}
-	if nd.kind == "doc" {
-		return best
+	if visiting[nd] {
+		return 0, false, true
 	}
-	return best + 1
+	visiting[nd] = true
+	best := 0
+	truncated := false
+	hitCycle := false
+	for _, ch := range nd.children {
+		d, chTrunc, chCycle := dgmSubtreeMaxDepthMemo(ch, memo, visiting, depth+1)
+		if d > best {
+			best = d
+		}
+		if chTrunc {
+			truncated = true
+		}
+		if chCycle {
+			hitCycle = true
+		}
+	}
+	delete(visiting, nd)
+	res := best
+	if nd.kind != "doc" {
+		res = best + 1
+	}
+	if memo != nil && !hitCycle && (!truncated || depth == 0) {
+		memo[nd] = res
+	}
+	return res, truncated, hitCycle
 }
 
 // dgmCompareOp 按DiagramML比较操作符(equ/neq/gt/gte/lt/lte)求值数值或布尔字符串比较
@@ -6859,10 +7849,10 @@ func dgmCompareOp(leftVal, op, rightVal string) bool {
 	}
 }
 
-// dgmEvalCondition 求值<dgm:if>条件分支(支持cnt/depth/maxDepth/pos/revPos/posEven/posOdd/var)
-// 入参: br 条件分支结构指针, cur 当前数据节点, docRoot 虚拟文档根节点, pos 1-based当前迭代位置, total 当前迭代总数, scopeVars 当前作用域变量表
+// dgmEvalConditionMemo 结合引擎记忆化状态求值<dgm:if>条件分支
+// 入参: br 条件分支结构指针, cur 当前数据节点, docRoot 虚拟文档根节点, pos 1-based当前迭代位置, total 当前迭代总数, scopeVars 当前作用域变量表, st 布局引擎状态指针
 // 返回: bool 条件是否命中
-func dgmEvalCondition(br *dgmIfBranch, cur, docRoot *smartArtDataNode, pos, total int, scopeVars map[string]string) bool {
+func dgmEvalConditionMemo(br *dgmIfBranch, cur, docRoot *smartArtDataNode, pos, total int, scopeVars map[string]string, st *dgmEngineState) bool {
 	if br == nil {
 		return false
 	}
@@ -6882,7 +7872,15 @@ func dgmEvalCondition(br *dgmIfBranch, cur, docRoot *smartArtDataNode, pos, tota
 	case "depth":
 		actual = strconv.Itoa(dgmNodeDepth(cur))
 	case "maxdepth":
-		actual = strconv.Itoa(dgmSubtreeMaxDepth(cur, make(map[*smartArtDataNode]bool)))
+		var memo map[*smartArtDataNode]int
+		if st != nil {
+			if st.subtreeDepthMemo == nil {
+				st.subtreeDepthMemo = make(map[*smartArtDataNode]int)
+			}
+			memo = st.subtreeDepthMemo
+		}
+		d, _, _ := dgmSubtreeMaxDepthMemo(cur, memo, make(map[*smartArtDataNode]bool), 0)
+		actual = strconv.Itoa(d)
 	case "pos":
 		actual = strconv.Itoa(pos)
 	case "revpos":
@@ -6968,7 +7966,7 @@ func dgmInstantiateItems(items []dgmLayoutItem, parentBox *dgmBoxNode, cur, docR
 			}
 			matched := false
 			for _, ifBr := range ch.ifs {
-				if dgmEvalCondition(ifBr, cur, docRoot, pos, total, scopeVars) {
+				if dgmEvalConditionMemo(ifBr, cur, docRoot, pos, total, scopeVars, st) {
 					dgmInstantiateItems(ifBr.items, parentBox, cur, docRoot, pos, total, scopeVars, recDepth+1, st, boxCount)
 					matched = true
 					break
@@ -7723,65 +8721,148 @@ func dgmLayoutHier(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 			ensureDataTree(ck, ck.depth)
 		}
 	}
-	var treeDepth func(b *dgmBoxNode, seen map[*dgmBoxNode]bool) int
-	treeDepth = func(b *dgmBoxNode, seen map[*dgmBoxNode]bool) int {
-		if b == nil || seen[b] {
-			return 0
+	depthMemo := make(map[*dgmBoxNode]int)
+	weightIncMemo := make(map[*dgmBoxNode]float64)
+	weightRegMemo := make(map[*dgmBoxNode]float64)
+	rowSpanMemo := make(map[*dgmBoxNode]int)
+	visiting := make(map[*dgmBoxNode]bool)
+	var treeDepth func(b *dgmBoxNode, depth int) (int, bool, bool)
+	treeDepth = func(b *dgmBoxNode, depth int) (int, bool, bool) {
+		if b == nil {
+			return 0, false, false
 		}
-		seen[b] = true
+		if depth >= smartArtMaxDepth {
+			return 0, true, false
+		}
+		if v, ok := depthMemo[b]; ok {
+			return v, false, false
+		}
+		if visiting[b] {
+			return 0, false, true
+		}
+		visiting[b] = true
 		subs, _ := splitHierChildren(b)
 		best := 0
+		trunc := false
+		cycle := false
 		for _, ch := range subs {
-			if d := treeDepth(ch, seen); d > best {
+			d, ct, cc := treeDepth(ch, depth+1)
+			if d > best {
 				best = d
 			}
+			if ct {
+				trunc = true
+			}
+			if cc {
+				cycle = true
+			}
 		}
-		return best + 1
+		delete(visiting, b)
+		res := best + 1
+		if !cycle && (!trunc || depth == 0) {
+			depthMemo[b] = res
+		}
+		return res, trunc, cycle
 	}
-	var leafWeight func(b *dgmBoxNode, includeAsst bool, seen map[*dgmBoxNode]bool) float64
-	leafWeight = func(b *dgmBoxNode, includeAsst bool, seen map[*dgmBoxNode]bool) float64 {
-		if b == nil || seen[b] {
-			return 1
+	var leafWeight func(b *dgmBoxNode, includeAsst bool, depth int) (float64, bool, bool)
+	leafWeight = func(b *dgmBoxNode, includeAsst bool, depth int) (float64, bool, bool) {
+		if b == nil {
+			return 1, false, false
 		}
-		seen[b] = true
+		if depth >= smartArtMaxDepth {
+			return 1, true, false
+		}
+		memo := weightRegMemo
+		if includeAsst {
+			memo = weightIncMemo
+		}
+		if v, ok := memo[b]; ok {
+			return v, false, false
+		}
+		if visiting[b] {
+			return 1, false, true
+		}
+		visiting[b] = true
 		subs, _ := splitHierChildren(b)
 		sum := 0.0
+		trunc := false
+		cycle := false
 		for _, ch := range subs {
 			if !includeAsst && ch.dataNode != nil && ch.dataNode.kind == "asst" {
 				continue
 			}
-			sum += leafWeight(ch, includeAsst, seen)
+			w, ct, cc := leafWeight(ch, includeAsst, depth+1)
+			sum += w
+			if ct {
+				trunc = true
+			}
+			if cc {
+				cycle = true
+			}
 		}
+		delete(visiting, b)
 		if sum <= 0 {
-			return 1
+			sum = 1
 		}
-		return sum
+		if !cycle && (!trunc || depth == 0) {
+			memo[b] = sum
+		}
+		return sum, trunc, cycle
 	}
-	var hierRowSpan func(b *dgmBoxNode, seen map[*dgmBoxNode]bool) int
-	hierRowSpan = func(b *dgmBoxNode, seen map[*dgmBoxNode]bool) int {
-		if b == nil || seen[b] {
-			return 0
+	var hierRowSpan func(b *dgmBoxNode, depth int) (int, bool, bool)
+	hierRowSpan = func(b *dgmBoxNode, depth int) (int, bool, bool) {
+		if b == nil {
+			return 0, false, false
 		}
-		seen[b] = true
+		if depth >= smartArtMaxDepth {
+			return 0, true, false
+		}
+		if v, ok := rowSpanMemo[b]; ok {
+			return v, false, false
+		}
+		if visiting[b] {
+			return 0, false, true
+		}
+		visiting[b] = true
 		subs, _ := splitHierChildren(b)
 		asstRows := 0
 		regRows := 0
+		trunc := false
+		cycle := false
 		for _, ch := range subs {
+			d, ct, cc := hierRowSpan(ch, depth+1)
 			if ch.dataNode != nil && ch.dataNode.kind == "asst" {
-				if d := hierRowSpan(ch, seen); d > asstRows {
+				if d > asstRows {
 					asstRows = d
 				}
-			} else {
-				if d := hierRowSpan(ch, seen); d > regRows {
-					regRows = d
-				}
+			} else if d > regRows {
+				regRows = d
+			}
+			if ct {
+				trunc = true
+			}
+			if cc {
+				cycle = true
 			}
 		}
-		return 1 + asstRows + regRows
+		delete(visiting, b)
+		res := 1 + asstRows + regRows
+		if !cycle && (!trunc || depth == 0) {
+			rowSpanMemo[b] = res
+		}
+		return res, trunc, cycle
+	}
+	getLeafWeight := func(b *dgmBoxNode, includeAsst bool) float64 {
+		w, _, _ := leafWeight(b, includeAsst, 0)
+		return w
+	}
+	getRowSpan := func(b *dgmBoxNode) int {
+		sp, _, _ := hierRowSpan(b, 0)
+		return sp
 	}
 	maxD := 1
 	for _, ck := range contentKids {
-		if d := treeDepth(ck, make(map[*dgmBoxNode]bool)); d > maxD {
+		if d, _, _ := treeDepth(ck, 0); d > maxD {
 			maxD = d
 		}
 	}
@@ -7794,10 +8875,15 @@ func dgmLayoutHier(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 		gapY := math.Min(sibSp, inner.Height()*0.06)
 		totW := 0.0
 		for _, ck := range contentKids {
-			totW += leafWeight(ck, true, make(map[*dgmBoxNode]bool))
+			totW += getLeafWeight(ck, true)
 		}
+		placedH := make(map[*dgmBoxNode]bool)
 		var placeH func(b *dgmBoxNode, col int, y0, y1 float64)
 		placeH = func(b *dgmBoxNode, col int, y0, y1 float64) {
+			if b == nil || col >= smartArtMaxDepth || placedH[b] {
+				return
+			}
+			placedH[b] = true
 			effCol := col
 			if fromRight {
 				effCol = maxD - 1 - col
@@ -7816,8 +8902,11 @@ func dgmLayoutHier(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 				return
 			}
 			subTot := 0.0
-			for _, k := range kids {
-				subTot += leafWeight(k, true, make(map[*dgmBoxNode]bool))
+			kidWeights := make([]float64, len(kids))
+			for ki, k := range kids {
+				w := getLeafWeight(k, true)
+				kidWeights[ki] = w
+				subTot += w
 			}
 			localGapY := gapY
 			if len(kids) > 1 && localGapY*float64(len(kids)-1) > spanY*0.30 {
@@ -7826,9 +8915,8 @@ func dgmLayoutHier(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 			usable := math.Max(spanY-localGapY*float64(max(len(kids)-1, 0)), 1.0)
 			if fromBottom {
 				curY := y1
-				for _, k := range kids {
-					w := leafWeight(k, true, make(map[*dgmBoxNode]bool))
-					h := math.Max(usable*(w/math.Max(subTot, 1)), 1.0)
+				for ki, k := range kids {
+					h := math.Max(usable*(kidWeights[ki]/math.Max(subTot, 1)), 1.0)
 					placeH(k, col+1, curY-h, curY)
 					st.connPairs = append(st.connPairs, [2]*dgmBoxNode{b, k})
 					curY -= h + localGapY
@@ -7836,9 +8924,8 @@ func dgmLayoutHier(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 				return
 			}
 			curY := y0
-			for _, k := range kids {
-				w := leafWeight(k, true, make(map[*dgmBoxNode]bool))
-				h := math.Max(usable*(w/math.Max(subTot, 1)), 1.0)
+			for ki, k := range kids {
+				h := math.Max(usable*(kidWeights[ki]/math.Max(subTot, 1)), 1.0)
 				placeH(k, col+1, curY, curY+h)
 				st.connPairs = append(st.connPairs, [2]*dgmBoxNode{b, k})
 				curY += h + localGapY
@@ -7852,7 +8939,7 @@ func dgmLayoutHier(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 		if fromBottom {
 			curY := inner.Max.Y
 			for _, ck := range contentKids {
-				w := leafWeight(ck, true, make(map[*dgmBoxNode]bool))
+				w := getLeafWeight(ck, true)
 				h := math.Max(usable*(w/math.Max(totW, 1)), 1.0)
 				placeH(ck, 0, curY-h, curY)
 				curY -= h + topGapY
@@ -7861,7 +8948,7 @@ func dgmLayoutHier(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 		}
 		curY := inner.Min.Y
 		for _, ck := range contentKids {
-			w := leafWeight(ck, true, make(map[*dgmBoxNode]bool))
+			w := getLeafWeight(ck, true)
 			h := math.Max(usable*(w/math.Max(totW, 1)), 1.0)
 			placeH(ck, 0, curY, curY+h)
 			curY += h + topGapY
@@ -7870,8 +8957,13 @@ func dgmLayoutHier(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 	}
 	if isHang {
 		var flat []*dgmBoxNode
+		seenFlat := make(map[*dgmBoxNode]bool)
 		var collectFlat func(b *dgmBoxNode, d int)
 		collectFlat = func(b *dgmBoxNode, d int) {
+			if b == nil || d >= smartArtMaxDepth || seenFlat[b] {
+				return
+			}
+			seenFlat[b] = true
 			b.depth = d
 			flat = append(flat, b)
 			subs, _ := splitHierChildren(b)
@@ -7895,7 +8987,7 @@ func dgmLayoutHier(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 	}
 	levels := 1
 	for _, ck := range contentKids {
-		if sp := hierRowSpan(ck, make(map[*dgmBoxNode]bool)); sp > levels {
+		if sp := getRowSpan(ck); sp > levels {
 			levels = sp
 		}
 	}
@@ -7903,10 +8995,15 @@ func dgmLayoutHier(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 	rowH, gapY := smartArtFitAxisSlots(inner.Height(), max(levels, 1), math.Min(secSibSp, inner.Height()*0.08), 0.30)
 	totW := 0.0
 	for _, ck := range contentKids {
-		totW += leafWeight(ck, false, make(map[*dgmBoxNode]bool))
+		totW += getLeafWeight(ck, false)
 	}
-	var placeV func(b *dgmBoxNode, row int, x0, x1 float64)
-	placeV = func(b *dgmBoxNode, row int, x0, x1 float64) {
+	placedV := make(map[*dgmBoxNode]bool)
+	var placeV func(b *dgmBoxNode, row, depth int, x0, x1 float64)
+	placeV = func(b *dgmBoxNode, row, depth int, x0, x1 float64) {
+		if b == nil || depth >= smartArtMaxDepth || placedV[b] {
+			return
+		}
+		placedV[b] = true
 		subs, _ := splitHierChildren(b)
 		var regular, assts []*dgmBoxNode
 		for _, ch := range subs {
@@ -7929,7 +9026,7 @@ func dgmLayoutHier(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 		if len(assts) > 0 {
 			asstSpan := 1
 			for _, ab := range assts {
-				if sp := hierRowSpan(ab, make(map[*dgmBoxNode]bool)); sp > asstSpan {
+				if sp := getRowSpan(ab); sp > asstSpan {
 					asstSpan = sp
 				}
 			}
@@ -7949,7 +9046,7 @@ func dgmLayoutHier(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 				}
 				abSubs, _ := splitHierChildren(ab)
 				if len(abSubs) > 0 {
-					placeV(ab, nextRow, ax0, ax1)
+					placeV(ab, nextRow, depth+1, ax0, ax1)
 				} else {
 					asstW := math.Max(math.Min(bw*0.92, math.Max(ax1-ax0, 1.0)), 1.0)
 					layoutNodeInner(ab, gfxgo.RectXYWH(ax0, asstY, asstW, math.Max(rowH*0.86, 1.0)))
@@ -7962,8 +9059,11 @@ func dgmLayoutHier(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 			return
 		}
 		subTot := 0.0
-		for _, k := range regular {
-			subTot += leafWeight(k, false, make(map[*dgmBoxNode]bool))
+		regWeights := make([]float64, len(regular))
+		for ki, k := range regular {
+			w := getLeafWeight(k, false)
+			regWeights[ki] = w
+			subTot += w
 		}
 		localGapX := gapX
 		if len(regular) > 1 && localGapX*float64(len(regular)-1) > spanX*0.30 {
@@ -7971,10 +9071,9 @@ func dgmLayoutHier(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 		}
 		curX := x0
 		usable := math.Max(spanX-localGapX*float64(max(len(regular)-1, 0)), 1.0)
-		for _, k := range regular {
-			w := leafWeight(k, false, make(map[*dgmBoxNode]bool))
-			sw := math.Max(usable*(w/math.Max(subTot, 1)), 1.0)
-			placeV(k, nextRow, curX, curX+sw)
+		for ki, k := range regular {
+			sw := math.Max(usable*(regWeights[ki]/math.Max(subTot, 1)), 1.0)
+			placeV(k, nextRow, depth+1, curX, curX+sw)
 			st.connPairs = append(st.connPairs, [2]*dgmBoxNode{b, k})
 			curX += sw + localGapX
 		}
@@ -7986,9 +9085,9 @@ func dgmLayoutHier(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 	curX := inner.Min.X
 	usable := math.Max(inner.Width()-topGapX*float64(max(len(contentKids)-1, 0)), 1.0)
 	for _, ck := range contentKids {
-		w := leafWeight(ck, false, make(map[*dgmBoxNode]bool))
+		w := getLeafWeight(ck, false)
 		sw := math.Max(usable*(w/math.Max(totW, 1)), 1.0)
-		placeV(ck, 0, curX, curX+sw)
+		placeV(ck, 0, 0, curX, curX+sw)
 		curX += sw + topGapX
 	}
 }
@@ -8019,12 +9118,12 @@ func dgmLayoutCycle(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 		return
 	}
 	cx, cy := inner.Center().X, inner.Center().Y
-	minDim := math.Min(inner.Width(), inner.Height())
+	minDim := math.Max(math.Min(inner.Width(), inner.Height()), 0)
 	if ctrMap == "fnode" && n >= 2 {
 		centerR := minDim * 0.19
 		satCount := n - 1
 		satR := math.Min(minDim*0.145, (minDim*0.33*math.Pi)/math.Max(float64(satCount)*1.2, 1.0))
-		orbitR := minDim*0.5 - satR - 4.0
+		orbitR := math.Max(minDim*0.5-satR-4.0, 0)
 		dgmLayoutBox(nodes[0], gfxgo.RectXYWH(cx-centerR, cy-centerR, centerR*2, centerR*2), st)
 		for i := 1; i < n; i++ {
 			ang := (stAngDeg - 90.0 + spanAngDeg*float64(i-1)/float64(satCount)) * math.Pi / 180.0
@@ -8045,7 +9144,7 @@ func dgmLayoutCycle(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 	if w := dgmBoxVar(nodes[0], "w", 0); w > 0 && w*0.5 < nodeR {
 		nodeR = math.Max(w*0.5, 12.0)
 	}
-	orbitR := math.Max(minDim*0.5-nodeR-4.0, nodeR*0.6)
+	orbitR := math.Max(math.Max(minDim*0.5-nodeR-4.0, nodeR*0.6), 0)
 	denom := float64(n)
 	if math.Abs(spanAngDeg) < 359.0 && n > 1 {
 		denom = float64(n - 1)
@@ -8346,7 +9445,7 @@ func dgmApplyOverflowRules(root *dgmBoxNode, bounds gfxgo.Rect, st *dgmEngineSta
 			if tb == nil {
 				continue
 			}
-			norm := smartArtNormalizeParas(tb, st.theme)
+			norm := smartArtNormalizeParas(tb, st.theme, true)
 			if len(norm) == 0 {
 				continue
 			}
@@ -8666,7 +9765,7 @@ func renderSmartArtLayoutDef(layoutDef *dgmLayoutDef, roots []*smartArtDataNode,
 		if tb == nil {
 			continue
 		}
-		norm := smartArtNormalizeParas(tb, theme)
+		norm := smartArtNormalizeParas(tb, theme, true)
 		if len(norm) == 0 {
 			continue
 		}
@@ -9102,6 +10201,35 @@ func ParseSmartArtModel(parts *SmartArtParts) (*SmartArtModel, error) {
 	return m, nil
 }
 
+// cloneSmartArtParts 深拷贝自包含SmartArtParts资源包指针
+// 入参: src 源SmartArt资源包指针
+// 返回: *SmartArtParts 拷贝后的资源包指针
+func cloneSmartArtParts(src *SmartArtParts) *SmartArtParts {
+	if src == nil {
+		return nil
+	}
+	cp := &SmartArtParts{
+		DataXML:       bytes.Clone(src.DataXML),
+		LayoutXML:     bytes.Clone(src.LayoutXML),
+		QuickStyleXML: bytes.Clone(src.QuickStyleXML),
+		ColorXML:      bytes.Clone(src.ColorXML),
+		DrawingXML:    bytes.Clone(src.DrawingXML),
+	}
+	if len(src.Images) > 0 {
+		cp.Images = make(map[string][]byte, len(src.Images))
+		for k, v := range src.Images {
+			cp.Images[k] = bytes.Clone(v)
+		}
+	}
+	if len(src.ImageRels) > 0 {
+		cp.ImageRels = make(map[string]string, len(src.ImageRels))
+		for k, v := range src.ImageRels {
+			cp.ImageRels[k] = v
+		}
+	}
+	return cp
+}
+
 // paletteFallback 返回配色方案主填充色切片，缺失时回退主题accent1..6
 // 入参: theme 文档主题数据, clrMap 颜色映射表
 // 返回: []gfxgo.Color 调色板颜色切片
@@ -9422,22 +10550,26 @@ func (m *SmartArtModel) BuildParts() (*SmartArtParts, error) {
 				ptBuf = append(ptBuf, `<dgm:spPr/>`...)
 			}
 			ptBuf = append(ptBuf, `<dgm:t><a:bodyPr/><a:lstStyle/>`...)
-			lines := make([]string, 0, 1+len(n.Details))
-			if n.Text != "" {
-				lines = append(lines, n.Text)
-			}
-			for _, d := range n.Details {
-				if d != "" {
-					lines = append(lines, d)
+			if len(n.Paragraphs) > 0 {
+				ptBuf = smartArtAppendRichParagraphsXML(ptBuf, n.Paragraphs)
+			} else {
+				lines := make([]string, 0, 1+len(n.Details))
+				if n.Text != "" {
+					lines = append(lines, n.Text)
 				}
-			}
-			if len(lines) == 0 {
-				lines = append(lines, "")
-			}
-			for _, line := range lines {
-				ptBuf = append(ptBuf, `<a:p><a:r><a:rPr lang="zh-CN"/><a:t>`...)
-				ptBuf = appendXMLEscaped(ptBuf, line)
-				ptBuf = append(ptBuf, `</a:t></a:r></a:p>`...)
+				for _, d := range n.Details {
+					if d != "" {
+						lines = append(lines, d)
+					}
+				}
+				if len(lines) == 0 {
+					lines = append(lines, "")
+				}
+				for _, line := range lines {
+					ptBuf = append(ptBuf, `<a:p><a:r><a:rPr lang="zh-CN"/><a:t>`...)
+					ptBuf = appendXMLEscaped(ptBuf, line)
+					ptBuf = append(ptBuf, `</a:t></a:r></a:p>`...)
+				}
 			}
 			ptBuf = append(ptBuf, `</dgm:t></dgm:pt>`...)
 			presPtBuf = append(presPtBuf, `<dgm:pt modelId="`...)
@@ -9485,6 +10617,8 @@ func (m *SmartArtModel) BuildParts() (*SmartArtParts, error) {
 		}
 	}
 	emitNodes(docID, rootPresID, m.Nodes, 0)
+	drawExtRID := "rId" + strconv.Itoa(nextRID)
+	nextRID++
 	var dataBuf []byte
 	dataBuf = append(dataBuf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`...)
 	dataBuf = append(dataBuf, `<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><dgm:ptLst>`...)
@@ -9492,7 +10626,9 @@ func (m *SmartArtModel) BuildParts() (*SmartArtParts, error) {
 	dataBuf = append(dataBuf, presPtBuf...)
 	dataBuf = append(dataBuf, `</dgm:ptLst><dgm:cxnLst>`...)
 	dataBuf = append(dataBuf, cxnBuf...)
-	dataBuf = append(dataBuf, `</dgm:cxnLst><dgm:bg/><dgm:whole/><dgm:extLst><a:ext uri="http://schemas.microsoft.com/office/drawing/2008/diagram"><dsp:dataModelExt xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" relId="rId1" minVer="http://schemas.openxmlformats.org/drawingml/2006/diagram"/></a:ext></dgm:extLst></dgm:dataModel>`...)
+	dataBuf = append(dataBuf, `</dgm:cxnLst><dgm:bg/><dgm:whole/><dgm:extLst><a:ext uri="http://schemas.microsoft.com/office/drawing/2008/diagram"><dsp:dataModelExt xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" relId="`...)
+	dataBuf = appendXMLEscaped(dataBuf, drawExtRID)
+	dataBuf = append(dataBuf, `" minVer="http://schemas.openxmlformats.org/drawingml/2006/diagram"/></a:ext></dgm:extLst></dgm:dataModel>`...)
 	parts.DataXML = dataBuf
 	shortID := smartArtNormalizeLayoutShortID(layoutURI)
 	kind, okKind := smartArtLayoutURIMap[shortID]
@@ -9542,4 +10678,201 @@ func (m *SmartArtModel) BuildParts() (*SmartArtParts, error) {
 	elems := renderSmartArtDataFallbackStyled(parts.DataXML, parts.LayoutXML, parts.ColorXML, parts.QuickStyleXML, builtinDefaultTheme, nil, nil, bounds, resolveBlip, elemModelIDs)
 	parts.DrawingXML = smartArtBuildDrawingXMLFromScene(elems, bounds, parts, imgRIDByHash, &nextRID, elemModelIDs, presByNode)
 	return parts, nil
+}
+
+// PromoteNode 将指定ID节点在层级树中提升一级为其父节点的紧邻下一个兄弟节点
+// 入参: id 目标节点唯一标识
+// 返回: bool 是否提升成功（已是顶级节点或未找到返回false）
+func (m *SmartArtModel) PromoteNode(id string) bool {
+	if m == nil || id == "" {
+		return false
+	}
+	curSlice, idx, parentSlice, parentIdx, _, ok := smartArtLocateNode(&m.Nodes, id)
+	if !ok || parentSlice == nil || parentIdx < 0 {
+		return false
+	}
+	node := (*curSlice)[idx]
+	*curSlice = append((*curSlice)[:idx], (*curSlice)[idx+1:]...)
+	insertAt := parentIdx + 1
+	ps := *parentSlice
+	ps = append(ps, nil)
+	copy(ps[insertAt+1:], ps[insertAt:])
+	ps[insertAt] = node
+	*parentSlice = ps
+	return true
+}
+
+// DemoteNode 将指定ID节点在层级树中降级一级为其紧邻前驱兄弟节点的末尾子节点
+// 入参: id 目标节点唯一标识
+// 返回: bool 是否降级成功（无前驱兄弟或未找到返回false）
+func (m *SmartArtModel) DemoteNode(id string) bool {
+	if m == nil || id == "" {
+		return false
+	}
+	curSlice, idx, _, _, _, ok := smartArtLocateNode(&m.Nodes, id)
+	if !ok || idx <= 0 {
+		return false
+	}
+	prevSib := (*curSlice)[idx-1]
+	if prevSib == nil {
+		return false
+	}
+	node := (*curSlice)[idx]
+	*curSlice = append((*curSlice)[:idx], (*curSlice)[idx+1:]...)
+	prevSib.Children = append(prevSib.Children, node)
+	return true
+}
+
+// MoveNode 将指定ID节点移动到目标父节点（空串表示顶级列表）的指定0基索引位置（自动防护环路）
+// 入参: id 目标节点唯一标识, newParentID 新父节点ID（为空则移至顶级）, index 目标0基插入索引（越界时自动夹紧）
+// 返回: bool 是否移动成功
+func (m *SmartArtModel) MoveNode(id, newParentID string, index int) bool {
+	if m == nil || id == "" || id == newParentID {
+		return false
+	}
+	curSlice, curIdx, _, _, _, ok := smartArtLocateNode(&m.Nodes, id)
+	if !ok {
+		return false
+	}
+	node := (*curSlice)[curIdx]
+	var dstSlice *[]*SmartArtNode
+	if newParentID == "" {
+		dstSlice = &m.Nodes
+	} else {
+		parent := smartArtFindNodeByID(m.Nodes, newParentID, make(map[*SmartArtNode]bool))
+		if parent == nil || smartArtSubtreeContains(node, parent) {
+			return false
+		}
+		dstSlice = &parent.Children
+	}
+	*curSlice = append((*curSlice)[:curIdx], (*curSlice)[curIdx+1:]...)
+	if curSlice == dstSlice && index > curIdx {
+		index--
+	}
+	dst := *dstSlice
+	if index < 0 {
+		index = 0
+	}
+	if index > len(dst) {
+		index = len(dst)
+	}
+	dst = append(dst, nil)
+	copy(dst[index+1:], dst[index:])
+	dst[index] = node
+	*dstSlice = dst
+	return true
+}
+
+// SetNodeRichText 为指定ID节点设置富文本段落列表并同步更新标题与明细纯文本字段
+// 入参: id 目标节点唯一标识, paras 富文本段落切片
+// 返回: bool 是否找到并更新成功
+func (m *SmartArtModel) SetNodeRichText(id string, paras []SlideParagraph) bool {
+	if m == nil || id == "" {
+		return false
+	}
+	node := smartArtFindNodeByID(m.Nodes, id, make(map[*SmartArtNode]bool))
+	if node == nil {
+		return false
+	}
+	node.Paragraphs = pptxCloneParagraphs(paras)
+	node.Text = ""
+	node.Details = nil
+	for i, p := range node.Paragraphs {
+		var sb strings.Builder
+		for _, r := range p.Runs {
+			sb.WriteString(r.Text)
+		}
+		line := sb.String()
+		if i == 0 {
+			node.Text = line
+		} else if line != "" {
+			node.Details = append(node.Details, line)
+		}
+	}
+	return true
+}
+
+// SetNodeImage 为指定ID节点设置内嵌图片数据与格式
+// 入参: id 目标节点唯一标识, data 图片原始字节, format 图像格式或扩展名（为空时自动探测）
+// 返回: bool 是否找到并更新成功
+func (m *SmartArtModel) SetNodeImage(id string, data []byte, format string) bool {
+	if m == nil || id == "" {
+		return false
+	}
+	node := smartArtFindNodeByID(m.Nodes, id, make(map[*SmartArtNode]bool))
+	if node == nil {
+		return false
+	}
+	node.ImageData = bytes.Clone(data)
+	if len(data) == 0 {
+		node.ImageFormat = ""
+		return true
+	}
+	fmtName := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(format)), ".")
+	if fmtName == "" {
+		fmtName, _ = smartArtMediaContentType("", data)
+	}
+	node.ImageFormat = fmtName
+	return true
+}
+
+// BuildDrawingXML 按当前SmartArtModel的节点、布局、配色与尺寸构建最新<dsp:drawing>布局XML字节
+// 返回: []byte 构建生成的drawing*.xml字节切片, error 模型构建错误
+func (m *SmartArtModel) BuildDrawingXML() ([]byte, error) {
+	parts, err := m.BuildParts()
+	if err != nil {
+		return nil, err
+	}
+	return parts.DrawingXML, nil
+}
+
+// RebuildDrawingXML 基于当前SmartArtParts的DataXML/LayoutXML/ColorXML/QuickStyleXML重新排版生成并回写DrawingXML
+// 入参: bounds 目标排版包围盒(pt，宽高非正时默认480x270), theme 可选主题配置（为nil采用内置默认主题）
+// 返回: []byte 重新生成的drawing*.xml字节切片, error 参数或数据部件为空错误
+func (p *SmartArtParts) RebuildDrawingXML(bounds gfxgo.Rect, theme *Theme) ([]byte, error) {
+	if p == nil || len(p.DataXML) == 0 {
+		return nil, ErrNilArgument
+	}
+	w, h := bounds.Width(), bounds.Height()
+	if w <= 0 {
+		w = 480
+	}
+	if h <= 0 {
+		h = 270
+	}
+	box := gfxgo.RectXYWH(0, 0, w, h)
+	th := builtinDefaultTheme
+	if theme != nil {
+		if td := themeDataFromPublic(theme); td != nil {
+			th = td
+		}
+	}
+	imgRIDByHash := make(map[[32]byte]string)
+	nextRID := 1
+	for rid, key := range p.ImageRels {
+		if raw := p.Images[key]; len(raw) > 0 {
+			imgRIDByHash[sha256.Sum256(raw)] = rid
+		}
+		if strings.HasPrefix(rid, "rId") {
+			if n, err := strconv.Atoi(rid[3:]); err == nil && n >= nextRID {
+				nextRID = n + 1
+			}
+		}
+	}
+	resolveBlip := func(rid string) ([]byte, string, bool) {
+		key := p.ImageRels[rid]
+		if key == "" {
+			key = rid
+		}
+		raw := p.Images[key]
+		if len(raw) == 0 {
+			return nil, "", false
+		}
+		return raw, smartArtImageFormatFromPath(key, raw), true
+	}
+	elemModelIDs := make(map[int]string)
+	elems := renderSmartArtDataFallbackStyled(p.DataXML, p.LayoutXML, p.ColorXML, p.QuickStyleXML, th, nil, nil, box, resolveBlip, elemModelIDs)
+	drawing := smartArtBuildDrawingXMLFromScene(elems, box, p, imgRIDByHash, &nextRID, elemModelIDs, nil)
+	p.DrawingXML = drawing
+	return drawing, nil
 }

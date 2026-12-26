@@ -120,7 +120,17 @@ func EncodeEOTFaceWithOptions(sfnt []byte, faceIndex int, family string, xorEncr
 		if err != nil {
 			return nil, err
 		}
-		rawSFNT = assembleSFNT(tables, tag)
+		rawSFNT, err = assembleSFNTChecked(tables, tag)
+		if err != nil || len(rawSFNT) == 0 {
+			if err == nil {
+				err = fmt.Errorf("failed to assemble SFNT face for EOT encoding")
+			}
+			return nil, err
+		}
+		tables, _, err = fileTablesAndTag(rawSFNT, 0)
+		if err != nil {
+			return nil, err
+		}
 	} else if faceIndex != 0 {
 		return nil, fmt.Errorf("non-collection font index out of range")
 	} else {

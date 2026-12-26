@@ -277,11 +277,25 @@ var (
 	xlsxTableAccentOrder      = [7]string{"dk1", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6"}
 )
 
-// TableStyleBorderDef 表示自定义表格样式分区中单条边框的颜色、线宽与无边框配置
+// TableStyleRefDef 表示自定义表格样式中的主题fillRef或lnRef格式方案索引与基准色引用
+type TableStyleRefDef struct {
+	Idx         int
+	Color       *gfxgo.Color
+	SchemeColor string
+}
+
+// TableStyleBorderDef 表示自定义表格样式分区中单条边框的颜色、画刷、线宽、虚线、复合线型、主题引用与无边框配置
 type TableStyleBorderDef struct {
-	Color  *gfxgo.Color
-	Width  float64
-	NoLine bool
+	Color      *gfxgo.Color
+	Paint      *ScenePaint
+	Width      float64
+	NoLine     bool
+	Dash       string
+	CustomDash []float64
+	Compound   string
+	Cap        string
+	Join       string
+	LineRef    *TableStyleRefDef
 }
 
 // TableCell3DDef 表示表格样式或单元格<a:cell3D>三维倒角与光照配置
@@ -294,9 +308,11 @@ type TableCell3DDef struct {
 	LightDir    string
 }
 
-// TableStylePartDef 表示自定义表格样式单个分区的填充、八向边框（含对角斜线）、三维倒角、文字色、字族与粗斜体定义
+// TableStylePartDef 表示自定义表格样式单个分区的填充（纯色/渐变/图案/图片/fillRef）、八向边框（含对角斜线）、三维倒角、文字色、字族与粗斜体定义
 type TableStylePartDef struct {
 	Fill      *gfxgo.Color
+	FillPaint *ScenePaint
+	FillRef   *TableStyleRefDef
 	NoFill    bool
 	Left      *TableStyleBorderDef
 	Right     *TableStyleBorderDef
@@ -318,22 +334,24 @@ type TableStylePartDef struct {
 
 // TableStyleDef 表示PowerPoint自定义表格样式定义及全部13个条件分区样式
 type TableStyleDef struct {
-	ID         string
-	Name       string
-	Background *gfxgo.Color
-	WholeTable *TableStylePartDef
-	FirstRow   *TableStylePartDef
-	LastRow    *TableStylePartDef
-	FirstCol   *TableStylePartDef
-	LastCol    *TableStylePartDef
-	Band1H     *TableStylePartDef
-	Band2H     *TableStylePartDef
-	Band1V     *TableStylePartDef
-	Band2V     *TableStylePartDef
-	NWCell     *TableStylePartDef
-	NECell     *TableStylePartDef
-	SWCell     *TableStylePartDef
-	SECell     *TableStylePartDef
+	ID              string
+	Name            string
+	Background      *gfxgo.Color
+	BackgroundPaint *ScenePaint
+	BackgroundRef   *TableStyleRefDef
+	WholeTable      *TableStylePartDef
+	FirstRow        *TableStylePartDef
+	LastRow         *TableStylePartDef
+	FirstCol        *TableStylePartDef
+	LastCol         *TableStylePartDef
+	Band1H          *TableStylePartDef
+	Band2H          *TableStylePartDef
+	Band1V          *TableStylePartDef
+	Band2V          *TableStylePartDef
+	NWCell          *TableStylePartDef
+	NECell          *TableStylePartDef
+	SWCell          *TableStylePartDef
+	SECell          *TableStylePartDef
 }
 
 // pptBuiltinTableKind 表示PowerPoint内置表格样式所属视觉家族
@@ -409,6 +427,7 @@ type pptTableCellResolvedStyle struct {
 	HasFill         bool
 	Fill            ScenePaint
 	Borders         [4]*SceneStroke
+	BorderPriority  [4]uint8
 	DiagTL2BR       *SceneStroke
 	DiagBL2TR       *SceneStroke
 	Cell3D          *TableCell3DDef
@@ -556,7 +575,15 @@ func appendTableStyleXMLWithTag(dst []byte, tag string, st TableStyleDef, determ
 	dst = append(dst, `" styleName="`...)
 	dst = appendXMLEscaped(dst, st.Name)
 	dst = append(dst, `">`...)
-	if st.Background != nil {
+	if st.BackgroundRef != nil {
+		dst = append(dst, `<a:tblBg>`...)
+		dst = appendTableStyleRefXML(dst, "fillRef", st.BackgroundRef)
+		dst = append(dst, `</a:tblBg>`...)
+	} else if st.BackgroundPaint != nil && st.BackgroundPaint.Kind != ScenePaintNone {
+		dst = append(dst, `<a:tblBg>`...)
+		dst = appendTableStylePaintXML(dst, *st.BackgroundPaint)
+		dst = append(dst, `</a:tblBg>`...)
+	} else if st.Background != nil {
 		dst = append(dst, `<a:tblBg><a:solidFill>`...)
 		dst = appendTableStyleColorXML(dst, *st.Background)
 		dst = append(dst, `</a:solidFill></a:tblBg>`...)
@@ -623,6 +650,25 @@ func marshalTableStylesFingerprintBytes(styles []TableStyleDef, defaultStyleID s
 	return append(buf, `</a:tblStyleLst>`...)
 }
 
+// tableStyleRefDefFromInternal 将内部pptTableStyleRef转换为公开*TableStyleRefDef
+// 入参: ref 内部主题填充或线条引用, th 文档主题数据
+// 返回: *TableStyleRefDef 公开主题引用指针，未声明时返回nil
+func tableStyleRefDefFromInternal(ref pptTableStyleRef, th *themeData) *TableStyleRefDef {
+	if !ref.Has {
+		return nil
+	}
+	out := &TableStyleRefDef{Idx: ref.Idx}
+	if ref.Color.Kind == dmlColorScheme && ref.Color.Scheme != "" {
+		out.SchemeColor = ref.Color.Scheme
+	}
+	if ref.Color.Kind != dmlColorNone {
+		if c, ok := th.resolveColor(ref.Color, nil, nil); ok {
+			out.Color = cloneColorPtr(&c)
+		}
+	}
+	return out
+}
+
 // tableStyleDefFromInternal 将内部*pptTableStyle转换为公开TableStyleDef结构
 // 入参: ts 内部PowerPoint表格样式指针, th 文档主题数据
 // 返回: TableStyleDef 公开表格样式定义
@@ -630,6 +676,7 @@ func tableStyleDefFromInternal(ts *pptTableStyle, th *themeData) TableStyleDef {
 	if th == nil {
 		th = builtinDefaultTheme
 	}
+	unitRect := gfxgo.RectXYWH(0, 0, 100, 100)
 	def := TableStyleDef{
 		ID:         ts.ID,
 		Name:       ts.Name,
@@ -647,13 +694,22 @@ func tableStyleDefFromInternal(ts *pptTableStyle, th *themeData) TableStyleDef {
 		SWCell:     tableStylePartDefFromInternal(ts.SWCell, th),
 		SECell:     tableStylePartDefFromInternal(ts.SECell, th),
 	}
-	if ts.TblBg.Kind == dmlFillSolid {
-		if c, ok := th.resolveColor(ts.TblBg.Color, nil, nil); ok {
-			def.Background = cloneColorPtr(&c)
+	if ts.TblBgRef.Has {
+		def.BackgroundRef = tableStyleRefDefFromInternal(ts.TblBgRef, th)
+		if def.BackgroundRef != nil && def.BackgroundRef.Color != nil {
+			def.Background = cloneColorPtr(def.BackgroundRef.Color)
 		}
-	} else if ts.TblBgRef.Has && ts.TblBgRef.Color.Kind != dmlColorNone {
-		if c, ok := th.resolveColor(ts.TblBgRef.Color, nil, nil); ok {
-			def.Background = cloneColorPtr(&c)
+	} else if ts.TblBg.Kind != dmlFillInherit && ts.TblBg.Kind != dmlFillNone {
+		p := dmlFillToScenePaint(ts.TblBg, unitRect, th, nil, nil)
+		if p.Kind != ScenePaintNone {
+			def.BackgroundPaint = &p
+			if p.Kind == ScenePaintSolid {
+				def.Background = cloneColorPtr(&p.Color)
+			} else if len(p.Stops) > 0 {
+				def.Background = cloneColorPtr(&p.Stops[0].Color)
+			} else if p.Kind == ScenePaintPattern {
+				def.Background = cloneColorPtr(&p.Color)
+			}
 		}
 	}
 	return def
@@ -669,6 +725,7 @@ func tableStylePartDefFromInternal(ps *pptTablePartStyle, th *themeData) *TableS
 	if th == nil {
 		th = builtinDefaultTheme
 	}
+	unitRect := gfxgo.RectXYWH(0, 0, 100, 100)
 	out := &TableStylePartDef{
 		Left:      tableStyleBorderDefFromStroke(ps.Left, ps.BorderRefs[3], th),
 		Right:     tableStyleBorderDefFromStroke(ps.Right, ps.BorderRefs[1], th),
@@ -686,13 +743,22 @@ func tableStylePartDefFromInternal(ps *pptTablePartStyle, th *themeData) *TableS
 	}
 	if ps.Fill.Kind == dmlFillNone || (ps.FillRef.Has && ps.FillRef.Idx == 0) {
 		out.NoFill = true
-	} else if ps.Fill.Kind == dmlFillSolid {
-		if c, ok := th.resolveColor(ps.Fill.Color, nil, nil); ok {
-			out.Fill = cloneColorPtr(&c)
+	} else if ps.FillRef.Has {
+		out.FillRef = tableStyleRefDefFromInternal(ps.FillRef, th)
+		if out.FillRef != nil && out.FillRef.Color != nil {
+			out.Fill = cloneColorPtr(out.FillRef.Color)
 		}
-	} else if ps.FillRef.Has && ps.FillRef.Color.Kind != dmlColorNone {
-		if c, ok := th.resolveColor(ps.FillRef.Color, nil, nil); ok {
-			out.Fill = cloneColorPtr(&c)
+	} else if ps.Fill.Kind != dmlFillInherit {
+		p := dmlFillToScenePaint(ps.Fill, unitRect, th, nil, nil)
+		if p.Kind != ScenePaintNone {
+			out.FillPaint = &p
+			if p.Kind == ScenePaintSolid {
+				out.Fill = cloneColorPtr(&p.Color)
+			} else if len(p.Stops) > 0 {
+				out.Fill = cloneColorPtr(&p.Stops[0].Color)
+			} else if p.Kind == ScenePaintPattern {
+				out.Fill = cloneColorPtr(&p.Color)
+			}
 		}
 	}
 	if ps.HasTextColor {
@@ -722,9 +788,10 @@ func tableStyleBorderDefFromStroke(st dmlStroke, ref pptTableStyleRef, th *theme
 	if th == nil {
 		th = builtinDefaultTheme
 	}
+	unitRect := gfxgo.RectXYWH(0, 0, 100, 100)
 	if ref.Has {
 		if ref.Idx == 0 {
-			return &TableStyleBorderDef{NoLine: true}
+			return &TableStyleBorderDef{NoLine: true, LineRef: tableStyleRefDefFromInternal(ref, th)}
 		}
 		w := 0.5
 		if ref.Idx == 2 {
@@ -732,11 +799,10 @@ func tableStyleBorderDefFromStroke(st dmlStroke, ref pptTableStyleRef, th *theme
 		} else if ref.Idx >= 3 {
 			w = 1.5
 		}
-		b := &TableStyleBorderDef{Width: w}
-		if ref.Color.Kind != dmlColorNone {
-			if c, ok := th.resolveColor(ref.Color, nil, nil); ok {
-				b.Color = cloneColorPtr(&c)
-			}
+		lref := tableStyleRefDefFromInternal(ref, th)
+		b := &TableStyleBorderDef{Width: w, LineRef: lref}
+		if lref != nil && lref.Color != nil {
+			b.Color = cloneColorPtr(lref.Color)
 		}
 		return b
 	}
@@ -746,13 +812,141 @@ func tableStyleBorderDefFromStroke(st dmlStroke, ref pptTableStyleRef, th *theme
 	if st.NoFill {
 		return &TableStyleBorderDef{NoLine: true}
 	}
-	b := &TableStyleBorderDef{Width: st.Width}
-	if st.Fill.Kind == dmlFillSolid {
-		if c, ok := th.resolveColor(st.Fill.Color, nil, nil); ok {
-			b.Color = cloneColorPtr(&c)
+	b := &TableStyleBorderDef{
+		Width:    st.Width,
+		Dash:     st.PrstDash,
+		Compound: st.Compound,
+	}
+	if len(st.CustomDash) > 0 {
+		b.CustomDash = append([]float64(nil), st.CustomDash...)
+	}
+	switch st.Cap {
+	case gfxgo.CapRound:
+		b.Cap = "rnd"
+	case gfxgo.CapSquare:
+		b.Cap = "sq"
+	}
+	switch st.Join {
+	case gfxgo.JoinRound:
+		b.Join = "round"
+	case gfxgo.JoinBevel:
+		b.Join = "bevel"
+	}
+	if st.Fill.Kind != dmlFillInherit && st.Fill.Kind != dmlFillNone {
+		p := dmlFillToScenePaint(st.Fill, unitRect, th, nil, nil)
+		if p.Kind != ScenePaintNone {
+			b.Paint = &p
+			if p.Kind == ScenePaintSolid {
+				b.Color = cloneColorPtr(&p.Color)
+			} else if len(p.Stops) > 0 {
+				b.Color = cloneColorPtr(&p.Stops[0].Color)
+			} else if p.Kind == ScenePaintPattern {
+				b.Color = cloneColorPtr(&p.Color)
+			}
 		}
 	}
 	return b
+}
+
+// appendTableStyleRefXML 序列化表格样式中的<a:fillRef>或<a:lnRef>主题格式方案引用元素
+// 入参: dst 目标字节缓冲, tag 标签名（fillRef或lnRef）, ref 主题引用定义
+// 返回: []byte 追加后的字节缓冲
+func appendTableStyleRefXML(dst []byte, tag string, ref *TableStyleRefDef) []byte {
+	if ref == nil {
+		return dst
+	}
+	dst = append(dst, `<a:`...)
+	dst = append(dst, tag...)
+	dst = append(dst, ` idx="`...)
+	dst = strconv.AppendInt(dst, int64(ref.Idx), 10)
+	dst = append(dst, `">`...)
+	if ref.SchemeColor != "" {
+		dst = append(dst, `<a:schemeClr val="`...)
+		dst = appendXMLEscaped(dst, ref.SchemeColor)
+		dst = append(dst, `"/>`...)
+	} else if ref.Color != nil {
+		dst = appendTableStyleColorXML(dst, *ref.Color)
+	}
+	dst = append(dst, `</a:`...)
+	dst = append(dst, tag...)
+	return append(dst, '>')
+}
+
+// appendTableStylePaintXML 将纯色、线性渐变、径向/路径渐变与预置图案ScenePaint序列化为DrawingML填充XML
+// 入参: dst 目标字节缓冲, p 场景画刷
+// 返回: []byte 追加后的字节缓冲
+func appendTableStylePaintXML(dst []byte, p ScenePaint) []byte {
+	switch p.Kind {
+	case ScenePaintSolid:
+		dst = append(dst, `<a:solidFill>`...)
+		dst = appendTableStyleColorXML(dst, p.Color)
+		return append(dst, `</a:solidFill>`...)
+	case ScenePaintLinear:
+		if len(p.Stops) == 0 {
+			return dst
+		}
+		dst = append(dst, `<a:gradFill><a:gsLst>`...)
+		for _, st := range p.Stops {
+			pos := int64(math.Round(clamp01(st.Offset) * 100000.0))
+			dst = append(dst, `<a:gs pos="`...)
+			dst = strconv.AppendInt(dst, pos, 10)
+			dst = append(dst, `">`...)
+			dst = appendTableStyleColorXML(dst, st.Color)
+			dst = append(dst, `</a:gs>`...)
+		}
+		ang := math.Atan2(p.End.Y-p.Start.Y, p.End.X-p.Start.X) * 180.0 / math.Pi
+		if ang < 0 {
+			ang += 360.0
+		}
+		dst = append(dst, `</a:gsLst><a:lin ang="`...)
+		dst = strconv.AppendInt(dst, int64(math.Round(ang*60000.0)), 10)
+		return append(dst, `" scaled="1"/></a:gradFill>`...)
+	case ScenePaintRadial, ScenePaintPathGradient:
+		if len(p.Stops) == 0 {
+			return dst
+		}
+		dst = append(dst, `<a:gradFill><a:gsLst>`...)
+		for _, st := range p.Stops {
+			pos := int64(math.Round(clamp01(st.Offset) * 100000.0))
+			dst = append(dst, `<a:gs pos="`...)
+			dst = strconv.AppendInt(dst, pos, 10)
+			dst = append(dst, `">`...)
+			dst = appendTableStyleColorXML(dst, st.Color)
+			dst = append(dst, `</a:gs>`...)
+		}
+		pt := p.PathType
+		if pt == "" {
+			if p.Kind == ScenePaintRadial {
+				pt = "circle"
+			} else {
+				pt = "rect"
+			}
+		}
+		dst = append(dst, `</a:gsLst><a:path path="`...)
+		dst = appendXMLEscaped(dst, pt)
+		dst = append(dst, `"><a:fillToRect l="`...)
+		dst = strconv.AppendInt(dst, int64(math.Round(clamp01(p.FillToRect[0])*100000.0)), 10)
+		dst = append(dst, `" t="`...)
+		dst = strconv.AppendInt(dst, int64(math.Round(clamp01(p.FillToRect[1])*100000.0)), 10)
+		dst = append(dst, `" r="`...)
+		dst = strconv.AppendInt(dst, int64(math.Round(clamp01(p.FillToRect[2])*100000.0)), 10)
+		dst = append(dst, `" b="`...)
+		dst = strconv.AppendInt(dst, int64(math.Round(clamp01(p.FillToRect[3])*100000.0)), 10)
+		return append(dst, `"/></a:path></a:gradFill>`...)
+	case ScenePaintPattern:
+		prst := p.Pattern
+		if prst == "" {
+			prst = "pct20"
+		}
+		dst = append(dst, `<a:pattFill prst="`...)
+		dst = appendXMLEscaped(dst, prst)
+		dst = append(dst, `"><a:fgClr>`...)
+		dst = appendTableStyleColorXML(dst, p.Color)
+		dst = append(dst, `</a:fgClr><a:bgClr>`...)
+		dst = appendTableStyleColorXML(dst, p.BgColor)
+		return append(dst, `</a:bgClr></a:pattFill>`...)
+	}
+	return dst
 }
 
 // appendTableStyleColorXML 序列化单个DrawingML <a:srgbClr>颜色元素（含可选alpha修饰）
@@ -771,7 +965,7 @@ func appendTableStyleColorXML(dst []byte, c gfxgo.Color) []byte {
 	return append(dst, `"/>`...)
 }
 
-// appendTableStyleBorderXML 序列化表格分区中的单条边框元素
+// appendTableStyleBorderXML 序列化表格分区中的单条边框元素（支持lnRef、渐变/图案画刷、prstDash/custDash与cmpd复合线型）
 // 入参: dst 目标字节缓冲, tag 边框方向标签名, b 边框样式指针
 // 返回: []byte 追加后的字节缓冲
 func appendTableStyleBorderXML(dst []byte, tag string, b *TableStyleBorderDef) []byte {
@@ -781,7 +975,9 @@ func appendTableStyleBorderXML(dst []byte, tag string, b *TableStyleBorderDef) [
 	dst = append(dst, `<a:`...)
 	dst = append(dst, tag...)
 	dst = append(dst, `>`...)
-	if b.NoLine {
+	if b.LineRef != nil {
+		dst = appendTableStyleRefXML(dst, "lnRef", b.LineRef)
+	} else if b.NoLine {
 		dst = append(dst, `<a:ln><a:noFill/></a:ln>`...)
 	} else {
 		dst = append(dst, `<a:ln`...)
@@ -790,11 +986,44 @@ func appendTableStyleBorderXML(dst []byte, tag string, b *TableStyleBorderDef) [
 			dst = strconv.AppendInt(dst, ptToEMU(b.Width), 10)
 			dst = append(dst, '"')
 		}
+		if b.Cap != "" {
+			dst = append(dst, ` cap="`...)
+			dst = appendXMLEscaped(dst, b.Cap)
+			dst = append(dst, '"')
+		}
+		if b.Compound != "" {
+			dst = append(dst, ` cmpd="`...)
+			dst = appendXMLEscaped(dst, b.Compound)
+			dst = append(dst, '"')
+		}
 		dst = append(dst, `>`...)
-		if b.Color != nil {
+		if b.Paint != nil && b.Paint.Kind != ScenePaintNone {
+			dst = appendTableStylePaintXML(dst, *b.Paint)
+		} else if b.Color != nil {
 			dst = append(dst, `<a:solidFill>`...)
 			dst = appendTableStyleColorXML(dst, *b.Color)
 			dst = append(dst, `</a:solidFill>`...)
+		}
+		if len(b.CustomDash) >= 2 {
+			dst = append(dst, `<a:custDash>`...)
+			for i := 0; i+1 < len(b.CustomDash); i += 2 {
+				dst = append(dst, `<a:ds d="`...)
+				dst = strconv.AppendInt(dst, int64(math.Round(math.Max(b.CustomDash[i], 0.1)*100000.0)), 10)
+				dst = append(dst, `" sp="`...)
+				dst = strconv.AppendInt(dst, int64(math.Round(math.Max(b.CustomDash[i+1], 0.1)*100000.0)), 10)
+				dst = append(dst, `"/>`...)
+			}
+			dst = append(dst, `</a:custDash>`...)
+		} else if b.Dash != "" {
+			dst = append(dst, `<a:prstDash val="`...)
+			dst = appendXMLEscaped(dst, b.Dash)
+			dst = append(dst, `"/>`...)
+		}
+		switch b.Join {
+		case "round":
+			dst = append(dst, `<a:round/>`...)
+		case "bevel":
+			dst = append(dst, `<a:bevel/>`...)
 		}
 		dst = append(dst, `</a:ln>`...)
 	}
@@ -813,7 +1042,7 @@ func appendTableStylePartXML(dst []byte, tag string, part *TableStylePartDef) []
 	}
 	hasTx := part.TextColor != nil || part.Bold != nil || part.Italic != nil || part.FontRef != "" || part.FontLatin != "" || part.FontEA != "" || part.FontCS != ""
 	hasBdr := part.Left != nil || part.Right != nil || part.Top != nil || part.Bottom != nil || part.InsideH != nil || part.InsideV != nil || part.DiagTL2BR != nil || part.DiagBL2TR != nil
-	hasFill := part.NoFill || part.Fill != nil
+	hasFill := part.NoFill || part.Fill != nil || (part.FillPaint != nil && part.FillPaint.Kind != ScenePaintNone) || part.FillRef != nil
 	has3D := part.Cell3D != nil
 	if !hasTx && !hasBdr && !hasFill && !has3D {
 		return dst
@@ -871,15 +1100,21 @@ func appendTableStylePartXML(dst []byte, tag string, part *TableStylePartDef) []
 			dst = append(dst, `</a:tcBdr>`...)
 		}
 		if hasFill {
-			dst = append(dst, `<a:fill>`...)
-			if part.NoFill {
-				dst = append(dst, `<a:noFill/>`...)
-			} else if part.Fill != nil {
-				dst = append(dst, `<a:solidFill>`...)
-				dst = appendTableStyleColorXML(dst, *part.Fill)
-				dst = append(dst, `</a:solidFill>`...)
+			if part.FillRef != nil && !part.NoFill {
+				dst = appendTableStyleRefXML(dst, "fillRef", part.FillRef)
+			} else {
+				dst = append(dst, `<a:fill>`...)
+				if part.NoFill {
+					dst = append(dst, `<a:noFill/>`...)
+				} else if part.FillPaint != nil && part.FillPaint.Kind != ScenePaintNone {
+					dst = appendTableStylePaintXML(dst, *part.FillPaint)
+				} else if part.Fill != nil {
+					dst = append(dst, `<a:solidFill>`...)
+					dst = appendTableStyleColorXML(dst, *part.Fill)
+					dst = append(dst, `</a:solidFill>`...)
+				}
+				dst = append(dst, `</a:fill>`...)
 			}
-			dst = append(dst, `</a:fill>`...)
 		}
 		if has3D {
 			dst = appendTableCell3DXML(dst, part.Cell3D)
@@ -1453,6 +1688,45 @@ func lookupPPTTableStyle(styleID string, custom map[string]*pptTableStyle) *pptT
 // 入参: fill 直接填充样式, ref 主题填充引用, bounds 局部包围盒, theme 文档主题数据, clrMap 颜色槽位映射表
 // 返回: ScenePaint 求值后的画刷, bool 是否有有效填充, bool 是否显式清除填充
 func resolvePPTTableFill(fill dmlFill, ref pptTableStyleRef, bounds gfxgo.Rect, theme *themeData, clrMap map[string]string) (ScenePaint, bool, bool) {
+	return resolvePPTTableFillWithBlip(fill, ref, bounds, theme, clrMap, nil)
+}
+
+// resolvePPTTableFillWithBlip 结合主题fmtScheme、phClr基准色与OPC图片解析回调求值表格填充（完整支持blipFill图片纹理）
+// 入参: fill 直接填充样式, ref 主题填充引用, bounds 局部包围盒, theme 文档主题数据, clrMap 颜色槽位映射表, resolveBlip OPC图片关系ID解析回调
+// 返回: ScenePaint 求值后的画刷, bool 是否有有效填充, bool 是否显式清除填充
+func resolvePPTTableFillWithBlip(fill dmlFill, ref pptTableStyleRef, bounds gfxgo.Rect, theme *themeData, clrMap map[string]string, resolveBlip func(rid string) ([]byte, string, bool)) (ScenePaint, bool, bool) {
+	buildBlipPaint := func(f dmlFill, phColor *gfxgo.Color) (ScenePaint, bool) {
+		if resolveBlip == nil {
+			return ScenePaint{}, false
+		}
+		var data []byte
+		var format string
+		ok := false
+		if f.BlipSVGRID != "" {
+			data, format, ok = resolveBlip(f.BlipSVGRID)
+		}
+		if !ok && f.BlipRID != "" {
+			data, format, ok = resolveBlip(f.BlipRID)
+		}
+		if !ok || len(data) == 0 {
+			return ScenePaint{}, false
+		}
+		p := ImageScenePaint(data, format, bounds)
+		p.Crop = dmlSrcRectToCrop(f.SrcRect)
+		p.Tile = f.Tile
+		p.TileScaleX = f.TileSpec.SX
+		p.TileScaleY = f.TileSpec.SY
+		p.TileOffsetX = f.TileSpec.TX
+		p.TileOffsetY = f.TileSpec.TY
+		p.TileFlip = f.TileSpec.Flip
+		p.TileAlign = f.TileSpec.Align
+		p.ImageEffects = dmlBlipEffectsToSceneImageEffects(f, theme, clrMap, phColor)
+		if f.HasRotWithShape {
+			rw := f.RotWithShape
+			p.RotWithShape = &rw
+		}
+		return p, true
+	}
 	if ref.Has {
 		if ref.Idx == 0 {
 			return ScenePaint{}, false, true
@@ -1467,6 +1741,11 @@ func resolvePPTTableFill(fill dmlFill, ref pptTableStyleRef, bounds gfxgo.Rect, 
 			if tmpl.Kind == dmlFillNone {
 				return ScenePaint{}, false, true
 			}
+			if tmpl.Kind == dmlFillBlip {
+				if p, bok := buildBlipPaint(tmpl, phColor); bok {
+					return p, true, false
+				}
+			}
 			p := dmlFillToScenePaint(tmpl, bounds, theme, clrMap, phColor)
 			if p.Kind != ScenePaintNone {
 				return p, true, false
@@ -1479,6 +1758,12 @@ func resolvePPTTableFill(fill dmlFill, ref pptTableStyleRef, bounds gfxgo.Rect, 
 	}
 	if fill.Kind == dmlFillNone {
 		return ScenePaint{}, false, true
+	}
+	if fill.Kind == dmlFillBlip {
+		if p, bok := buildBlipPaint(fill, nil); bok {
+			return p, true, false
+		}
+		return ScenePaint{}, false, false
 	}
 	if fill.Kind != dmlFillInherit {
 		p := dmlFillToScenePaint(fill, bounds, theme, clrMap, nil)
@@ -1544,6 +1829,13 @@ func resolvePPTTableStroke(st dmlStroke, ref pptTableStyleRef, bounds gfxgo.Rect
 // 入参: style 表格样式定义, row 单元格0基行索引, col 单元格0基列索引, numRows 表格总行数, numCols 表格总列数, firstRow 是否启用标题行, lastRow 是否启用汇总行, firstCol 是否启用首列强调, lastCol 是否启用末列强调, bandRow 是否启用镶边行, bandCol 是否启用镶边列, rowBandSize 行条纹步长, colBandSize 列条纹步长, theme 文档主题数据, clrMap 颜色槽位映射表
 // 返回: pptTableCellResolvedStyle 合并后的单元格最终视觉样式
 func resolvePPTTableCellStyleBand(style *pptTableStyle, row, col, numRows, numCols int, firstRow, lastRow, firstCol, lastCol, bandRow, bandCol bool, rowBandSize, colBandSize int, theme *themeData, clrMap map[string]string) pptTableCellResolvedStyle {
+	return resolvePPTTableCellStyleBandWithBlip(style, row, col, numRows, numCols, firstRow, lastRow, firstCol, lastCol, bandRow, bandCol, rowBandSize, colBandSize, theme, clrMap, nil)
+}
+
+// resolvePPTTableCellStyleBandWithBlip 按ECMA-376分区优先级、条纹步长与OPC图片解析回调计算PowerPoint表格单元格最终样式
+// 入参: style 表格样式定义, row 单元格0基行索引, col 单元格0基列索引, numRows 表格总行数, numCols 表格总列数, firstRow 是否启用标题行, lastRow 是否启用汇总行, firstCol 是否启用首列强调, lastCol 是否启用末列强调, bandRow 是否启用镶边行, bandCol 是否启用镶边列, rowBandSize 行条纹步长, colBandSize 列条纹步长, theme 文档主题数据, clrMap 颜色槽位映射表, resolveBlip OPC图片关系ID解析回调
+// 返回: pptTableCellResolvedStyle 合并后的单元格最终视觉样式
+func resolvePPTTableCellStyleBandWithBlip(style *pptTableStyle, row, col, numRows, numCols int, firstRow, lastRow, firstCol, lastCol, bandRow, bandCol bool, rowBandSize, colBandSize int, theme *themeData, clrMap map[string]string, resolveBlip func(rid string) ([]byte, string, bool)) pptTableCellResolvedStyle {
 	var out pptTableCellResolvedStyle
 	if style == nil {
 		return out
@@ -1555,12 +1847,12 @@ func resolvePPTTableCellStyleBand(style *pptTableStyle, row, col, numRows, numCo
 		colBandSize = 1
 	}
 	unitRect := gfxgo.RectXYWH(0, 0, 100, 100)
-	if p, ok, _ := resolvePPTTableFill(style.TblBg, style.TblBgRef, unitRect, theme, clrMap); ok {
+	if p, ok, _ := resolvePPTTableFillWithBlip(style.TblBg, style.TblBgRef, unitRect, theme, clrMap, resolveBlip); ok {
 		out.HasFill = true
 		out.Fill = p
 	}
-	applyPPTTablePartToCell(&out, style.WholeTbl, row == 0, col == numCols-1, row == numRows-1, col == 0, theme, clrMap)
-	if bandCol {
+	applyPPTTablePartToCell(&out, style.WholeTbl, 1, row == 0, col == numCols-1, row == numRows-1, col == 0, theme, clrMap, resolveBlip)
+	if bandCol && !(firstRow && row == 0) && !(lastRow && row == numRows-1) {
 		dataC0 := 0
 		if firstCol {
 			dataC0 = 1
@@ -1580,7 +1872,15 @@ func resolvePPTTableCellStyleBand(style *pptTableStyle, row, col, numRows, numCo
 			if bandIdx%2 == 1 {
 				part = style.Band2V
 			}
-			applyPPTTablePartToCell(&out, part, row == 0, col == bandC1, row == numRows-1, col == bandC0, theme, clrMap)
+			dataR0 := 0
+			if firstRow {
+				dataR0 = 1
+			}
+			dataR1 := numRows - 1
+			if lastRow {
+				dataR1 = numRows - 2
+			}
+			applyPPTTablePartToCell(&out, part, 2, row == dataR0, col == bandC1, row == dataR1, col == bandC0, theme, clrMap, resolveBlip)
 		}
 	}
 	if bandRow {
@@ -1603,44 +1903,44 @@ func resolvePPTTableCellStyleBand(style *pptTableStyle, row, col, numRows, numCo
 			if bandIdx%2 == 1 {
 				part = style.Band2H
 			}
-			applyPPTTablePartToCell(&out, part, row == bandR0, col == numCols-1, row == bandR1, col == 0, theme, clrMap)
+			applyPPTTablePartToCell(&out, part, 2, row == bandR0, col == numCols-1, row == bandR1, col == 0, theme, clrMap, resolveBlip)
 		}
 	}
 	if firstCol && col == 0 {
-		applyPPTTablePartToCell(&out, style.FirstCol, row == 0, true, row == numRows-1, true, theme, clrMap)
+		applyPPTTablePartToCell(&out, style.FirstCol, 3, row == 0, true, row == numRows-1, true, theme, clrMap, resolveBlip)
 	}
 	if lastCol && col == numCols-1 {
-		applyPPTTablePartToCell(&out, style.LastCol, row == 0, true, row == numRows-1, true, theme, clrMap)
+		applyPPTTablePartToCell(&out, style.LastCol, 3, row == 0, true, row == numRows-1, true, theme, clrMap, resolveBlip)
 	}
 	if lastRow && row == numRows-1 {
-		applyPPTTablePartToCell(&out, style.LastRow, true, col == numCols-1, true, col == 0, theme, clrMap)
+		applyPPTTablePartToCell(&out, style.LastRow, 4, true, col == numCols-1, true, col == 0, theme, clrMap, resolveBlip)
 	}
 	if firstRow && row == 0 {
-		applyPPTTablePartToCell(&out, style.FirstRow, true, col == numCols-1, true, col == 0, theme, clrMap)
+		applyPPTTablePartToCell(&out, style.FirstRow, 4, true, col == numCols-1, true, col == 0, theme, clrMap, resolveBlip)
 	}
 	if firstRow && firstCol && row == 0 && col == 0 {
-		applyPPTTablePartToCell(&out, style.NWCell, true, true, true, true, theme, clrMap)
+		applyPPTTablePartToCell(&out, style.NWCell, 5, true, true, true, true, theme, clrMap, resolveBlip)
 	}
 	if firstRow && lastCol && row == 0 && col == numCols-1 {
-		applyPPTTablePartToCell(&out, style.NECell, true, true, true, true, theme, clrMap)
+		applyPPTTablePartToCell(&out, style.NECell, 5, true, true, true, true, theme, clrMap, resolveBlip)
 	}
 	if lastRow && firstCol && row == numRows-1 && col == 0 {
-		applyPPTTablePartToCell(&out, style.SWCell, true, true, true, true, theme, clrMap)
+		applyPPTTablePartToCell(&out, style.SWCell, 5, true, true, true, true, theme, clrMap, resolveBlip)
 	}
 	if lastRow && lastCol && row == numRows-1 && col == numCols-1 {
-		applyPPTTablePartToCell(&out, style.SECell, true, true, true, true, theme, clrMap)
+		applyPPTTablePartToCell(&out, style.SECell, 5, true, true, true, true, theme, clrMap, resolveBlip)
 	}
 	return out
 }
 
-// applyPPTTablePartToCell 按当前条件子区域四边边界将表格分区的填充、边框与文字样式叠加到单元格解析结果
-// 入参: dst 目标单元格解析样式, part 表格分区样式, atTop 是否处于子区域顶边, atRight 是否处于子区域右边, atBottom 是否处于子区域底边, atLeft 是否处于子区域左边, theme 文档主题数据, clrMap 颜色槽位映射表
-func applyPPTTablePartToCell(dst *pptTableCellResolvedStyle, part *pptTablePartStyle, atTop, atRight, atBottom, atLeft bool, theme *themeData, clrMap map[string]string) {
+// applyPPTTablePartToCell 按分区优先级将表格分区样式叠加到单元格解析结果并用显式无边框哨兵保留noFill抑制语义
+// 入参: dst 目标单元格解析样式, part 表格分区样式, prio 分区优先级(1=WholeTbl至5=Corner), atTop 是否处于子区域顶边, atRight 是否处于子区域右边, atBottom 是否处于子区域底边, atLeft 是否处于子区域左边, theme 文档主题数据, clrMap 颜色槽位映射表, resolveBlip OPC图片关系ID解析回调
+func applyPPTTablePartToCell(dst *pptTableCellResolvedStyle, part *pptTablePartStyle, prio uint8, atTop, atRight, atBottom, atLeft bool, theme *themeData, clrMap map[string]string, resolveBlip func(rid string) ([]byte, string, bool)) {
 	if part == nil {
 		return
 	}
 	unitRect := gfxgo.RectXYWH(0, 0, 100, 100)
-	if p, hasFill, clearFill := resolvePPTTableFill(part.Fill, part.FillRef, unitRect, theme, clrMap); clearFill {
+	if p, hasFill, clearFill := resolvePPTTableFillWithBlip(part.Fill, part.FillRef, unitRect, theme, clrMap, resolveBlip); clearFill {
 		dst.HasFill = false
 		dst.Fill = ScenePaint{}
 	} else if hasFill {
@@ -1650,11 +1950,13 @@ func applyPPTTablePartToCell(dst *pptTableCellResolvedStyle, part *pptTablePartS
 	applyEdge := func(idx int, st dmlStroke, ref pptTableStyleRef) {
 		ss, hasLine, clearLine := resolvePPTTableStroke(st, ref, unitRect, theme, clrMap)
 		if clearLine {
-			dst.Borders[idx] = nil
+			dst.Borders[idx] = &SceneStroke{Paint: ScenePaint{Kind: ScenePaintNone}}
+			dst.BorderPriority[idx] = prio
 			return
 		}
 		if hasLine {
 			dst.Borders[idx] = ss
+			dst.BorderPriority[idx] = prio
 		}
 	}
 	if atTop {

@@ -29,15 +29,12 @@ import (
 	basefont "github.com/xiaoqidun/ooxgo/internal/base/font"
 )
 
-// EOT内嵌字体格式魔数、版本、标志、合成粗斜体补偿比例及目录缓存上限常量
+// EOT内嵌字体格式魔数、版本、合成粗斜体补偿比例及目录缓存上限常量
 const (
 	eotMagicNumber                   = 0x504C
 	eotVersion1                      = 0x00010000
 	eotVersion201                    = 0x00020001
 	eotVersion202                    = 0x00020002
-	eotFlagCompressed                = 0x00000001
-	eotFlagXOREncrypt                = 0x10000000
-	eotXORMask                       = 0x50
 	fontSyntheticBoldAdvanceRatio    = 0.032
 	fontSyntheticItalicOverhangRatio = 0.15
 	fontCatalogMaxParsedFaces        = 128
@@ -2684,9 +2681,9 @@ func reorderBidiItemsL2(items []bidiClusterItem) {
 	}
 }
 
-// shapeBiDiText 按UAX #9双向算法对文本执行阿拉伯语连写、括号镜像与视觉顺序重排并返回分向运行列表
+// shapeBiDiText 按UAX #9双向算法对文本执行阿拉伯语连写、括号镜像与视觉顺序重排并返回分向文本片段列表
 // 入参: text 逻辑顺序文本, paragraphRTL 段落基础方向是否为RTL
-// 返回: []bidiRun 视觉顺序分向文本运行切片
+// 返回: []bidiRun 视觉顺序分向文本片段切片
 func shapeBiDiText(text string, paragraphRTL bool) []bidiRun {
 	if text == "" {
 		return nil
@@ -3000,11 +2997,11 @@ func cjkPunctCompressionWithMode(prev, cur rune, sizePt float64, mode string) fl
 	return 0
 }
 
-// isBreakableWordRune 判断字符是否属于不应在内部拆断的非CJK连续词成分（覆盖重音欧洲词、西里尔、希腊、NBSP与不间断连字符）
+// isBreakableWordRune 判断字符是否属于不应在内部拆断的非CJK连续词成分（覆盖重音欧洲词、西里尔、希腊、ZWNJ/ZWJ、NBSP与不间断连字符）
 // 入参: r 待判断Unicode码点
 // 返回: bool 是否属于连续词成分字符
 func isBreakableWordRune(r rune) bool {
-	if r == 0x00A0 || r == 0x2011 || r == 0x2060 || r == 0xFEFF {
+	if r == 0x00A0 || r == 0x200C || r == 0x200D || r == 0x2011 || r == 0x2060 || r == 0xFEFF {
 		return true
 	}
 	if r == '-' || r == 0x2010 {
@@ -3019,7 +3016,7 @@ func isBreakableWordRune(r rune) bool {
 	return r == '\'' || r == 0x2019 || r == '_'
 }
 
-// appendLineBreakTokens 按UAX #14、UAX #29字形簇与连字符/不间断空格规则将文本拆分为可折行片段追加至dst，零中间切片直切原串
+// appendLineBreakTokens 按UAX #14、UAX #29字形簇与ZWSP/ZWNJ/NBSP/连字符规则将文本拆分为可折行片段追加至dst，零中间切片直切原串
 // 入参: dst 可复用输出切片, s 输入文本字符串
 // 返回: []string 追加后的可折行词元切片
 func appendLineBreakTokens(dst []string, s string) []string {
@@ -3027,6 +3024,10 @@ func appendLineBreakTokens(dst []string, s string) []string {
 		return dst
 	}
 	wordStart := -1
+	prevTokStart := -1
+	prevTokEnd := -1
+	prevTokJoinable := false
+	glueNext := false
 	pos := 0
 	for pos < len(s) {
 		cl, _ := nextGraphemeCluster(s[pos:])
@@ -3038,21 +3039,50 @@ func appendLineBreakTokens(dst []string, s string) []string {
 				wordStart = -1
 			}
 			dst = append(dst, cl)
+			prevTokStart, prevTokEnd, prevTokJoinable = -1, -1, false
+			glueNext = false
+			pos = nextPos
+			continue
+		}
+		if r0 == 0x200B {
+			if wordStart >= 0 {
+				dst = append(dst, s[wordStart:pos])
+				wordStart = -1
+			}
+			prevTokStart, prevTokEnd, prevTokJoinable = -1, -1, false
+			glueNext = false
 			pos = nextPos
 			continue
 		}
 		if r0 == 0x00A0 || r0 == 0x2011 || r0 == 0x2060 {
 			if wordStart < 0 {
-				wordStart = pos
+				if prevTokJoinable && prevTokEnd == pos && len(dst) > 0 {
+					dst = dst[:len(dst)-1]
+					wordStart = prevTokStart
+				} else {
+					wordStart = pos
+				}
 			}
+			glueNext = true
 			pos = nextPos
 			continue
+		}
+		if glueNext {
+			glueNext = false
+			if !(unicode.IsSpace(r0) && r0 != 0x00A0) {
+				if wordStart < 0 {
+					wordStart = pos
+				}
+				pos = nextPos
+				continue
+			}
 		}
 		if r0 == '-' || r0 == 0x2010 {
 			if wordStart < 0 {
 				wordStart = pos
 			}
 			dst = append(dst, s[wordStart:nextPos])
+			prevTokStart, prevTokEnd, prevTokJoinable = wordStart, nextPos, false
 			wordStart = -1
 			pos = nextPos
 			continue
@@ -3066,9 +3096,13 @@ func appendLineBreakTokens(dst []string, s string) []string {
 		}
 		if wordStart >= 0 {
 			dst = append(dst, s[wordStart:pos])
+			prevTokStart, prevTokEnd, prevTokJoinable = wordStart, pos, true
 			wordStart = -1
 		}
 		dst = append(dst, cl)
+		prevTokStart = pos
+		prevTokEnd = nextPos
+		prevTokJoinable = !(unicode.IsSpace(r0) && r0 != 0x00A0)
 		pos = nextPos
 	}
 	if wordStart >= 0 {
@@ -3213,7 +3247,7 @@ func pickScriptFamily(script, latin, ea, cs string) string {
 
 // splitTextByScript 按字符脚本将混排文本拆分为连续同脚本同字族的scriptRun切片
 // 入参: text 混排输入文本, latin 拉丁字体族名, ea 东亚字体族名, cs 复杂脚本字体族名
-// 返回: []scriptRun 按脚本拆分后的连续文本运行切片
+// 返回: []scriptRun 按脚本拆分后的连续文本片段切片
 func splitTextByScript(text string, latin, ea, cs string) []scriptRun {
 	if text == "" {
 		return nil
@@ -4906,17 +4940,80 @@ func adjustUnattachedComplexMarks(glyphs []positionedGlyph, gposPos []bool, size
 	return totalW
 }
 
-// Clear 清空共享字体缓存句柄中已解析的字体面、码点回退、行度量与外部解析器缓存
-func (c *FontCache) Clear() {
-	if c == nil {
+// MemoryBytes 估算共享字体缓存句柄当前已缓存字体的去重总字节数，nil或已关闭时安全返回0
+// 返回: int64 已缓存字体字节总量估算值
+func (fc *FontCache) MemoryBytes() int64 {
+	if fc == nil {
+		return 0
+	}
+	fc.mu.RLock()
+	closed := fc.closed
+	cat := fc.catalog
+	fc.mu.RUnlock()
+	if closed || cat == nil {
+		return 0
+	}
+	cat.mu.RLock()
+	defer cat.mu.RUnlock()
+	seenBlobs := make(map[sceneBlobRef]struct{}, len(cat.parsedByHash)+len(cat.resolveCache))
+	seenFaces := make(map[*basefont.Face]struct{}, len(cat.parsedByHash)+len(cat.resolveCache))
+	var total int64
+	addFace := func(face *basefont.Face) {
+		if face == nil {
+			return
+		}
+		if _, ok := seenFaces[face]; ok {
+			return
+		}
+		seenFaces[face] = struct{}{}
+		raw := face.RawData()
+		if len(raw) == 0 {
+			return
+		}
+		ref := sceneBlobRef{ptr: &raw[0], n: len(raw)}
+		if _, ok := seenBlobs[ref]; ok {
+			return
+		}
+		seenBlobs[ref] = struct{}{}
+		total += int64(len(raw))
+	}
+	for _, f := range cat.parsedByHash {
+		addFace(f)
+	}
+	for _, ent := range cat.resolveCache {
+		addFace(ent.face)
+	}
+	for _, rg := range cat.runeCache {
+		addFace(rg.face)
+	}
+	for _, f := range cat.varFaceCache {
+		addFace(f)
+	}
+	for _, f := range cat.varFaceCoordCache {
+		addFace(f)
+	}
+	for _, f := range cat.embedded {
+		addFace(f)
+	}
+	for _, e := range cat.embeddedList {
+		addFace(e.face)
+	}
+	return total
+}
+
+// Clear 清空共享字体缓存句柄中已解析的字体面、码点回退、行度量与外部解析器缓存而不关闭实例
+func (fc *FontCache) Clear() {
+	if fc == nil {
 		return
 	}
-	c.mu.RLock()
-	cat := c.catalog
-	c.mu.RUnlock()
-	if cat != nil {
-		cat.clearCaches()
+	fc.mu.RLock()
+	closed := fc.closed
+	cat := fc.catalog
+	fc.mu.RUnlock()
+	if closed || cat == nil {
+		return
 	}
+	cat.clearCaches()
 }
 
 // Close 幂等关闭共享字体缓存句柄并立即释放其持有的全部字体面与解析器缓存引用
@@ -5049,6 +5146,47 @@ func (c *fontCatalog) applyFaceVariation(face *basefont.Face, effWeight int, eff
 	c.varFaceCache[key] = inst
 	c.mu.Unlock()
 	return inst
+}
+
+// cloneWithSharedCatalog 克隆当前文档内嵌字体表并优先复用指定共享FontCache派生的选项与外部解析器
+// 入参: shared 由FontCache派生的共享字体目录, warn 非致命诊断回调函数
+// 返回: *fontCatalog 绑定共享缓存与文档内嵌字体的新目录实例
+func (c *fontCatalog) cloneWithSharedCatalog(shared *fontCatalog, warn WarningFunc) *fontCatalog {
+	if shared == nil {
+		return c.cloneWithOptions(FontOptions{}, warn)
+	}
+	dst := &fontCatalog{
+		id:                nextFontCatalogID.Add(1),
+		opts:              cloneFontOptions(shared.opts),
+		lookup:            shared.lookup,
+		disableSystem:     shared.disableSystem,
+		warning:           warn,
+		fsResolver:        shared.fsResolver,
+		dirResolver:       shared.dirResolver,
+		resolver:          shared.resolver,
+		sharedBase:        shared.sharedBase,
+		embedded:          make(map[fontStyleKey]*basefont.Face),
+		parsedByHash:      make(map[fontBlobKey]*basefont.Face),
+		resolveCache:      make(map[fontStyleKey]resolvedFaceEntry),
+		runeCache:         make(map[fontRuneKey]resolvedGlyph),
+		varFaceCache:      make(map[fontVarFaceKey]*basefont.Face),
+		varFaceCoordCache: make(map[string]*basefont.Face),
+		lineMetricsCache:  make(map[fontLineMetricsKey]fontLineMetricsVal),
+		styleCache:        make(map[fontLineMetricsKey]resolvedFontStyle),
+	}
+	if c == nil {
+		return dst
+	}
+	c.mu.RLock()
+	for k, f := range c.embedded {
+		dst.embedded[k] = f
+	}
+	dst.embeddedList = append(dst.embeddedList, c.embeddedList...)
+	for k, f := range c.parsedByHash {
+		dst.parsedByHash[k] = f
+	}
+	c.mu.RUnlock()
+	return dst
 }
 
 // cloneWithOptions 克隆当前内嵌字体表并应用新的FontOptions与诊断回调

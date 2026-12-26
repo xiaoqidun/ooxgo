@@ -135,6 +135,15 @@ var dmlPatternBits = map[string][8]uint8{
 	"zigZag":     {0x81, 0x42, 0x24, 0x18, 0x81, 0x42, 0x24, 0x18},
 }
 
+// dmlPatternBitsLower 保存DrawingML预置图案名小写映射索引以支持忽略大小写快速查询
+var dmlPatternBitsLower = func() map[string][8]uint8 {
+	m := make(map[string][8]uint8, len(dmlPatternBits))
+	for k, v := range dmlPatternBits {
+		m[strings.ToLower(k)] = v
+	}
+	return m
+}()
+
 // errRenderCacheFlightPanicked 表示渲染缓存singleFlight执行者发生panic导致本次并发加载中止
 var errRenderCacheFlightPanicked = errors.New("render cache flight panicked")
 
@@ -170,6 +179,7 @@ type RenderOptions struct {
 	Fonts               *FontOptions
 	FontCache           *FontCache
 	Warning             WarningFunc
+	SceneOutlineMode    SceneOutlineMode
 }
 
 // SignatureLineSpec 描述跨格式通用可见签名行渲染参数（外框、签名基线、建议签署人/职位与可选手写签名图像）
@@ -207,6 +217,7 @@ type Renderer struct {
 	fonts           *fontCatalog
 	imgCache        *renderImageCache
 	sceneCache      *compiledSceneLRU
+	flowCache       *htmlFlowSnapshotCache
 	pngEncoder      *gfxgo.PNGEncoder
 	fontBlobMu      sync.Mutex
 	publicFontBlobs map[sceneBlobRef][]byte
@@ -295,24 +306,20 @@ type bitmapCacheNode struct {
 
 // bitmapFlightCall 协调并发同键位图或特效位图解码的singleFlight引用计数与取消等待状态
 type bitmapFlightCall struct {
-	done     chan struct{}
-	cancel   context.CancelFunc
-	waiters  int
-	bm       *cachedBitmap
-	err      error
-	panicked bool
-	panicVal any
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	bm      *cachedBitmap
+	err     error
 }
 
 // svgFlightCall 协调并发同键SVG解析的singleFlight引用计数与取消等待状态
 type svgFlightCall struct {
-	done     chan struct{}
-	cancel   context.CancelFunc
-	waiters  int
-	doc      *cachedSVGDoc
-	err      error
-	panicked bool
-	panicVal any
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	doc     *cachedSVGDoc
+	err     error
 }
 
 // renderImageCache 提供跨Fork并发安全共享的有界LRU位图、特效位图、图案瓦片与SVG解码缓存
@@ -343,7 +350,7 @@ type glyphFaceResolver struct {
 	localHash map[fontBlobKey]*basefont.Face
 }
 
-// renderContext 封装页面场景编译期间的取消Context、字体目录、缓存、诊断回调、资源上限、错误、DPI缩放倍率、累计变换矩阵与组递归深度
+// renderContext 封装页面场景编译期间的取消上下文、字体目录、缓存、诊断回调、资源上限、错误、DPI缩放倍率、累计变换矩阵与组递归深度
 type renderContext struct {
 	ctx         context.Context
 	fonts       *fontCatalog
@@ -387,7 +394,7 @@ type textBitmapGlyph struct {
 	format string
 }
 
-// textBuildResult 汇总SceneText展开后的字形运行、单色轮廓、彩色图层、位图字形、装饰线与总边界框
+// textBuildResult 汇总SceneText展开后的字形片段、单色轮廓、彩色图层、位图字形、装饰线与总边界框
 type textBuildResult struct {
 	glyphRuns    []gfxgo.GlyphRun
 	glyphPath    gfxgo.Path
@@ -399,23 +406,64 @@ type textBuildResult struct {
 	bounds       gfxgo.Rect
 }
 
+// svgSharedResourcePool 保存单文件多页HTML导出期间跨页去重的公共SVG定义区与图像编号表
+type svgSharedResourcePool struct {
+	defs   bytes.Buffer
+	images map[[32]byte]string
+	nextID int
+}
+
+// svgEmittedLink 记录已由文本或选字层输出的SVG超链接地址与页空间包围盒以防重复热区
+type svgEmittedLink struct {
+	href   string
+	bounds gfxgo.Rect
+}
+
 // svgSceneWriter 维护单页矢量SVG序列化过程中的上下文、定义区、元素正文、共享图像缓存、诊断回调、去重编号与组递归深度状态
 type svgSceneWriter struct {
-	ctx            context.Context
-	ctxErr         error
-	prec           int
-	opts           SVGOptions
-	fonts          *fontCatalog
-	imgCache       *renderImageCache
-	pngEnc         *gfxgo.PNGEncoder
-	fallbackDPI    float64
-	warning        WarningFunc
-	defs           bytes.Buffer
-	body           bytes.Buffer
-	nextID         int
-	numBuf         [64]byte
-	recursionDepth int
-	effectDepth    int
+	ctx              context.Context
+	ctxErr           error
+	prec             int
+	opts             SVGOptions
+	fonts            *fontCatalog
+	imgCache         *renderImageCache
+	pngEnc           *gfxgo.PNGEncoder
+	fallbackDPI      float64
+	warning          WarningFunc
+	defs             bytes.Buffer
+	body             bytes.Buffer
+	nextID           int
+	numBuf           [64]byte
+	recursionDepth   int
+	effectDepth      int
+	idPrefix         string
+	sharedPool       *svgSharedResourcePool
+	emitAnchors      bool
+	skipTextLinks    bool
+	htmlTargetBlank  bool
+	emittedLinks     []svgEmittedLink
+	depthWarned      bool
+	lastDecodeWarned bool
+}
+
+// PatternBits 查询ECMA-376 DrawingML预置图案的8x8标准像素位掩码（兼容大小写与首尾空白）
+// 入参: name DrawingML预置图案名称（如"pct50"、"ltHorz"等）
+// 返回: [8]uint8 8x8行优先像素位掩码, bool 是否命中已知图案
+func PatternBits(name string) ([8]uint8, bool) {
+	if bits, ok := dmlPatternBits[name]; ok {
+		return bits, true
+	}
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return [8]uint8{}, false
+	}
+	if bits, ok := dmlPatternBits[trimmed]; ok {
+		return bits, true
+	}
+	if bits, ok := dmlPatternBitsLower[strings.ToLower(trimmed)]; ok {
+		return bits, true
+	}
+	return [8]uint8{}, false
 }
 
 // getDefaultSceneFonts 惰性初始化并返回脱离Reader渲染API复用的默认字体目录
@@ -427,27 +475,24 @@ func getDefaultSceneFonts() *fontCatalog {
 	return defaultSceneFontsInst
 }
 
-// resolveStandaloneFontsWithCache 为无Reader直接渲染API解析生效字体目录（支持共享FontCache）与诊断回调
+// resolveStandaloneFontsWithCache 为无Reader直接渲染API解析生效字体目录（FontCache优先且校验未关闭）与诊断回调
 // 入参: cache 可选跨文档共享字体缓存, overrideFonts 可选字体配置指针, warn 可选诊断回调
-// 返回: *fontCatalog 生效字体目录, WarningFunc 生效诊断回调
-func resolveStandaloneFontsWithCache(cache *FontCache, overrideFonts *FontOptions, warn WarningFunc) (*fontCatalog, WarningFunc) {
+// 返回: *fontCatalog 生效字体目录, WarningFunc 生效诊断回调, error FontCache已关闭时返回os.ErrClosed
+func resolveStandaloneFontsWithCache(cache *FontCache, overrideFonts *FontOptions, warn WarningFunc) (*fontCatalog, WarningFunc, error) {
 	if cache != nil {
-		if cat := cache.catalogFor(warn); cat != nil {
-			if overrideFonts != nil {
-				cloned := cat.cloneWithOptions(cloneFontOptions(*overrideFonts), warn)
-				cloned.sharedBase = cat.sharedBase
-				return cloned, warn
-			}
-			return cat, warn
+		cat := cache.catalogFor(warn)
+		if cat == nil {
+			return nil, nil, os.ErrClosed
 		}
+		return cat, warn, nil
 	}
 	if overrideFonts != nil {
-		return newFontCatalogWithOptions(cloneFontOptions(*overrideFonts), warn), warn
+		return newFontCatalogWithOptions(cloneFontOptions(*overrideFonts), warn), warn, nil
 	}
 	if warn != nil {
-		return newFontCatalogWithOptions(FontOptions{}, warn), warn
+		return newFontCatalogWithOptions(FontOptions{}, warn), warn, nil
 	}
-	return getDefaultSceneFonts(), nil
+	return getDefaultSceneFonts(), nil, nil
 }
 
 // NewRenderer 基于已打开的OOXML阅读器构造可复用多页渲染器
@@ -460,20 +505,24 @@ func NewRenderer(reader *Reader, opts RenderOptions) (*Renderer, error) {
 	if reader.isClosed() || (reader.pkg == nil && reader.provider == nil) {
 		return nil, os.ErrClosed
 	}
-	fonts, _ := resolveRenderFonts(reader.fonts, reader.fontOpts, reader.warning, opts)
+	fonts, _, err := resolveRenderFonts(reader.fonts, reader.fontOpts, reader.warning, opts)
+	if err != nil {
+		return nil, err
+	}
 	return &Renderer{
 		reader:     reader,
 		opts:       opts,
 		fonts:      fonts,
 		imgCache:   newRenderImageCacheWithBudget(opts.CacheMaxBytes),
 		sceneCache: newCompiledSceneLRU(rendererCompiledSceneCacheCap),
+		flowCache:  &htmlFlowSnapshotCache{},
 		pngEncoder: gfxgo.NewPNGEncoder(),
 	}, nil
 }
 
 // NewRendererFromScenes 基于内存PageScene切片构造脱离Reader的多页渲染器，复用图像解码与字体缓存并支持并发批量渲染
 // 入参: scenes 页面矢量语义场景切片, opts 默认页面渲染选项
-// 返回: *Renderer 多页渲染器实例, error 参数无效错误
+// 返回: *Renderer 多页渲染器实例, error 参数无效或字体缓存已关闭错误
 func NewRendererFromScenes(scenes []*PageScene, opts RenderOptions) (*Renderer, error) {
 	cp := make([]*PageScene, len(scenes))
 	for i, s := range scenes {
@@ -482,7 +531,10 @@ func NewRendererFromScenes(scenes []*PageScene, opts RenderOptions) (*Renderer, 
 		}
 		cp[i] = s
 	}
-	fonts, _ := resolveStandaloneFontsWithCache(opts.FontCache, opts.Fonts, opts.Warning)
+	fonts, _, err := resolveStandaloneFontsWithCache(opts.FontCache, opts.Fonts, opts.Warning)
+	if err != nil {
+		return nil, err
+	}
 	return &Renderer{
 		scenes:     cp,
 		opts:       opts,
@@ -494,57 +546,110 @@ func NewRendererFromScenes(scenes []*PageScene, opts RenderOptions) (*Renderer, 
 }
 
 // RenderScene 脱离Reader直接将内存PageScene光栅化为*image.RGBA图像
-// 入参: ctx 取消Context, scene 页面矢量语义场景, opts 渲染选项
+// 入参: ctx 取消上下文, scene 页面矢量语义场景, opts 渲染选项
 // 返回: *image.RGBA 光栅化像素图像, error 参数、取消或渲染错误
 func RenderScene(ctx context.Context, scene *PageScene, opts RenderOptions) (*image.RGBA, error) {
 	if scene == nil {
 		return nil, fmt.Errorf("%w: nil page scene", ErrNilArgument)
 	}
-	fonts, warn := resolveStandaloneFontsWithCache(opts.FontCache, opts.Fonts, opts.Warning)
+	fonts, warn, err := resolveStandaloneFontsWithCache(opts.FontCache, opts.Fonts, opts.Warning)
+	if err != nil {
+		return nil, err
+	}
 	return renderSceneToRGBACore(ctx, scene, opts, fonts, warn, newRenderImageCacheWithBudget(opts.CacheMaxBytes))
 }
 
 // RenderScenePNG 脱离Reader直接将内存PageScene流式分带渲染并编码为无损PNG
-// 入参: ctx 取消Context, scene 页面矢量语义场景, w 目标PNG输出流, opts 渲染选项
+// 入参: ctx 取消上下文, scene 页面矢量语义场景, w 目标PNG输出流, opts 渲染选项
 // 返回: error 参数、取消、渲染或写入错误
 func RenderScenePNG(ctx context.Context, scene *PageScene, w io.Writer, opts RenderOptions) error {
 	if scene == nil {
 		return fmt.Errorf("%w: nil page scene", ErrNilArgument)
 	}
-	fonts, warn := resolveStandaloneFontsWithCache(opts.FontCache, opts.Fonts, opts.Warning)
+	fonts, warn, err := resolveStandaloneFontsWithCache(opts.FontCache, opts.Fonts, opts.Warning)
+	if err != nil {
+		return err
+	}
 	return renderSceneToPNGCore(ctx, scene, w, opts, fonts, warn, newRenderImageCacheWithBudget(opts.CacheMaxBytes), gfxgo.NewPNGEncoder())
 }
 
 // RenderSceneJPEG 脱离Reader直接将内存PageScene流式分带渲染并编码为白底JPEG
-// 入参: ctx 取消Context, scene 页面矢量语义场景, w 目标JPEG输出流, quality JPEG压缩质量(1..100，非正值优先采用opts.JPEGQuality并回退默认值), opts 渲染选项
+// 入参: ctx 取消上下文, scene 页面矢量语义场景, w 目标JPEG输出流, quality JPEG压缩质量(1..100，非正值优先采用opts.JPEGQuality并回退默认值), opts 渲染选项
 // 返回: error 参数、取消、渲染或写入错误
 func RenderSceneJPEG(ctx context.Context, scene *PageScene, w io.Writer, quality int, opts RenderOptions) error {
 	if scene == nil {
 		return fmt.Errorf("%w: nil page scene", ErrNilArgument)
 	}
-	fonts, warn := resolveStandaloneFontsWithCache(opts.FontCache, opts.Fonts, opts.Warning)
+	fonts, warn, err := resolveStandaloneFontsWithCache(opts.FontCache, opts.Fonts, opts.Warning)
+	if err != nil {
+		return err
+	}
 	return renderSceneToJPEGCore(ctx, scene, w, quality, opts, fonts, warn, newRenderImageCacheWithBudget(opts.CacheMaxBytes))
 }
 
 // RenderSceneSVG 脱离Reader直接将内存PageScene导出为高精度矢量SVG文档
-// 入参: ctx 取消Context, scene 页面矢量语义场景, w 目标SVG输出流, opts SVG导出选项
+// 入参: ctx 取消上下文, scene 页面矢量语义场景, w 目标SVG输出流, opts SVG导出选项
 // 返回: error 参数、取消或写入错误
 func RenderSceneSVG(ctx context.Context, scene *PageScene, w io.Writer, opts SVGOptions) error {
 	if scene == nil {
 		return fmt.Errorf("%w: nil page scene", ErrNilArgument)
 	}
-	fonts, warn := resolveStandaloneFontsWithCache(opts.FontCache, opts.Fonts, opts.Warning)
+	fonts, warn, err := resolveStandaloneFontsWithCache(opts.FontCache, opts.Fonts, opts.Warning)
+	if err != nil {
+		return err
+	}
 	return renderSceneToSVGCore(ctx, scene, w, opts, fonts, warn, gfxgo.NewPNGEncoder(), nil)
 }
 
 // ApplyImageEffects 对预乘*image.RGBA图像施加OOXML位图色彩、空间与艺术特效管道并返回新图像
-// 入参: ctx 取消Context, src 源预乘RGBA图像, eff 场景图像特效规格
+// 入参: ctx 取消上下文, src 源预乘RGBA图像, eff 场景图像特效规格
 // 返回: *image.RGBA 处理后的预乘RGBA图像, error 参数、取消或特效错误
 func ApplyImageEffects(ctx context.Context, src *image.RGBA, eff *SceneImageEffects) (*image.RGBA, error) {
 	if src == nil {
 		return nil, fmt.Errorf("%w: nil source image", ErrNilArgument)
 	}
 	return applyImageColorEffectsContext(ctx, src, eff)
+}
+
+// RenderSubScene 将局部SceneElement切片在指定页面pt边界框内光栅化为预乘*image.RGBA图像（默认透明底）
+// 入参: ctx 取消上下文, elems 待光栅化的场景元素切片, boundsPt 局部目标页面边界矩形（单位pt）, opts 渲染选项
+// 返回: *image.RGBA 局部光栅化像素图像, error 参数、取消或渲染错误
+func RenderSubScene(ctx context.Context, elems []SceneElement, boundsPt gfxgo.Rect, opts RenderOptions) (*image.RGBA, error) {
+	if boundsPt.Empty() || !isFiniteFloat(boundsPt.Min.X) || !isFiniteFloat(boundsPt.Min.Y) || !isFiniteFloat(boundsPt.Max.X) || !isFiniteFloat(boundsPt.Max.Y) {
+		return nil, fmt.Errorf("%w: empty sub-scene bounds", ErrInvalidArgument)
+	}
+	w := boundsPt.Width()
+	h := boundsPt.Height()
+	if !isFiniteFloat(w) || !isFiniteFloat(h) || w <= 0 || h <= 0 {
+		return nil, fmt.Errorf("%w: invalid sub-scene bounds", ErrInvalidArgument)
+	}
+	subElems := make([]SceneElement, 0, len(elems)+2)
+	if boundsPt.Min.X != 0 || boundsPt.Min.Y != 0 {
+		subElems = append(subElems, SceneElement{
+			Kind:  SceneElementGroupPush,
+			Group: &SceneGroup{Opacity: 1, Matrix: gfxgo.Translate(-boundsPt.Min.X, -boundsPt.Min.Y)},
+		})
+		subElems = append(subElems, elems...)
+		subElems = append(subElems, SceneElement{Kind: SceneElementGroupPop})
+	} else {
+		subElems = append(subElems, elems...)
+	}
+	effOpts := opts
+	if effOpts.Background == nil {
+		tr := gfxgo.Transparent
+		effOpts.Background = &tr
+	}
+	tmp := &PageScene{
+		Width:      w,
+		Height:     h,
+		Background: gfxgo.Transparent,
+		Elements:   subElems,
+	}
+	fonts, warn, err := resolveStandaloneFontsWithCache(effOpts.FontCache, effOpts.Fonts, effOpts.Warning)
+	if err != nil {
+		return nil, err
+	}
+	return renderSceneToRGBACore(ctx, tmp, effOpts, fonts, warn, newRenderImageCacheWithBudget(effOpts.CacheMaxBytes))
 }
 
 // extractPageTextFromScene 从页面场景提取结构化文本供Reader.PageText与Renderer.PageText共享复用
@@ -557,64 +662,53 @@ func extractPageTextFromScene(scene *PageScene) *PageText {
 	return scene.ExtractPageText()
 }
 
-// resolveOverrideFontsWithCache 按共享FontCache、覆盖字体选项与诊断回调决定复用基准目录或派生新的字体目录
+// resolveOverrideFontsWithCache 按共享FontCache优先、其次覆盖字体选项与诊断回调决定复用基准目录或派生新的字体目录
 // 入参: base 基准字体目录, baseOpts 基准字体选项, baseWarn 基准诊断回调, cache 可选共享字体缓存, overrideFonts 覆盖字体选项指针, overrideWarn 覆盖诊断回调, createOnWarnOnly 无基准目录且仅覆盖诊断时是否新建字体目录
-// 返回: *fontCatalog 生效的字体目录, WarningFunc 生效的诊断回调函数
-func resolveOverrideFontsWithCache(base *fontCatalog, baseOpts FontOptions, baseWarn WarningFunc, cache *FontCache, overrideFonts *FontOptions, overrideWarn WarningFunc, createOnWarnOnly bool) (*fontCatalog, WarningFunc) {
+// 返回: *fontCatalog 生效的字体目录, WarningFunc 生效的诊断回调函数, error FontCache已关闭时返回os.ErrClosed
+func resolveOverrideFontsWithCache(base *fontCatalog, baseOpts FontOptions, baseWarn WarningFunc, cache *FontCache, overrideFonts *FontOptions, overrideWarn WarningFunc, createOnWarnOnly bool) (*fontCatalog, WarningFunc, error) {
 	warn := overrideWarn
 	if warn == nil {
 		warn = baseWarn
 	}
 	if cache != nil {
-		if sharedCat := cache.catalogFor(warn); sharedCat != nil {
-			eff := sharedCat.opts
-			if overrideFonts != nil {
-				eff = cloneFontOptions(*overrideFonts)
-			} else if base != nil {
-				eff = cloneFontOptions(baseOpts)
-			}
-			if base != nil {
-				cloned := base.cloneWithOptions(eff, warn)
-				cloned.sharedBase = sharedCat.sharedBase
-				return cloned, warn
-			}
-			if overrideFonts != nil {
-				cloned := sharedCat.cloneWithOptions(eff, warn)
-				cloned.sharedBase = sharedCat.sharedBase
-				return cloned, warn
-			}
-			return sharedCat, warn
+		sharedCat := cache.catalogFor(warn)
+		if sharedCat == nil {
+			return nil, nil, os.ErrClosed
 		}
+		if base != nil {
+			return base.cloneWithSharedCatalog(sharedCat, warn), warn, nil
+		}
+		return sharedCat, warn, nil
 	}
 	if overrideFonts != nil {
 		eff := cloneFontOptions(*overrideFonts)
 		if base != nil {
-			return base.cloneWithOptions(eff, warn), warn
+			return base.cloneWithOptions(eff, warn), warn, nil
 		}
-		return newFontCatalogWithOptions(eff, warn), warn
+		return newFontCatalogWithOptions(eff, warn), warn, nil
 	}
 	if overrideWarn != nil {
 		if base != nil {
-			return base.cloneWithOptions(baseOpts, warn), warn
+			return base.cloneWithOptions(baseOpts, warn), warn, nil
 		}
 		if createOnWarnOnly {
-			return newFontCatalogWithOptions(cloneFontOptions(baseOpts), warn), warn
+			return newFontCatalogWithOptions(cloneFontOptions(baseOpts), warn), warn, nil
 		}
 	}
-	return base, warn
+	return base, warn, nil
 }
 
 // resolveRenderFonts 根据基准字体目录与RenderOptions决定复用或派生新的字体目录与有效诊断回调
 // 入参: base 基准字体目录, baseOpts 基准字体选项, baseWarn 基准诊断回调, opts 本次渲染选项
-// 返回: *fontCatalog 生效的字体目录, WarningFunc 生效的诊断回调函数
-func resolveRenderFonts(base *fontCatalog, baseOpts FontOptions, baseWarn WarningFunc, opts RenderOptions) (*fontCatalog, WarningFunc) {
+// 返回: *fontCatalog 生效的字体目录, WarningFunc 生效的诊断回调函数, error FontCache已关闭错误
+func resolveRenderFonts(base *fontCatalog, baseOpts FontOptions, baseWarn WarningFunc, opts RenderOptions) (*fontCatalog, WarningFunc, error) {
 	return resolveOverrideFontsWithCache(base, baseOpts, baseWarn, opts.FontCache, opts.Fonts, opts.Warning, true)
 }
 
 // resolveSVGFonts 根据基准字体目录与SVGOptions决定复用或派生新的字体目录与有效诊断回调
 // 入参: base 基准字体目录, baseOpts 基准字体选项, baseWarn 基准诊断回调, opts SVG导出选项
-// 返回: *fontCatalog 生效的字体目录, WarningFunc 生效的诊断回调函数
-func resolveSVGFonts(base *fontCatalog, baseOpts FontOptions, baseWarn WarningFunc, opts SVGOptions) (*fontCatalog, WarningFunc) {
+// 返回: *fontCatalog 生效的字体目录, WarningFunc 生效的诊断回调函数, error FontCache已关闭错误
+func resolveSVGFonts(base *fontCatalog, baseOpts FontOptions, baseWarn WarningFunc, opts SVGOptions) (*fontCatalog, WarningFunc, error) {
 	return resolveOverrideFontsWithCache(base, baseOpts, baseWarn, opts.FontCache, opts.Fonts, opts.Warning, false)
 }
 
@@ -697,14 +791,14 @@ func checkBitmapDecodeLimits(w, h int, limits *gfxgo.Limits) error {
 }
 
 // decodeBitmapDirect 优先使用gfxgo直解PNG/JPEG至Surface并支持EXIF方向校正，其余格式无缝回退baseimg.Decode
-// 入参: ctx 取消Context, data 位图原始编码字节
+// 入参: ctx 取消上下文, data 位图原始编码字节
 // 返回: *cachedBitmap 解码后的缓存位图条目, error 解码、限额或取消错误
 func decodeBitmapDirect(ctx context.Context, data []byte) (*cachedBitmap, error) {
 	return decodeBitmapDirectWithLimits(ctx, data, nil)
 }
 
 // decodeBitmapDirectWithLimits 在解码前预探测尺寸并执行像素与内存上限校验后直解PNG/JPEG或回退baseimg.Decode
-// 入参: ctx 取消Context, data 位图原始编码字节, limits 可选渲染资源上限
+// 入参: ctx 取消上下文, data 位图原始编码字节, limits 可选渲染资源上限
 // 返回: *cachedBitmap 解码后的缓存位图条目, error 解码、限额或取消错误
 func decodeBitmapDirectWithLimits(ctx context.Context, data []byte, limits *gfxgo.Limits) (*cachedBitmap, error) {
 	if ctx == nil {
@@ -1130,7 +1224,7 @@ func artisticPixelHash(x, y int) float64 {
 }
 
 // applyImageSpatialEffects 对已处理点滤镜的预乘RGBA图像执行模糊、锐化柔化、背景边缘扣图与艺术滤镜
-// 入参: ctx 取消Context, src 源预乘RGBA图像, eff 图像特效配置
+// 入参: ctx 取消上下文, src 源预乘RGBA图像, eff 图像特效配置
 // 返回: *image.RGBA 空间滤镜处理后的预乘RGBA图像, error 取消或滤镜错误
 func applyImageSpatialEffects(ctx context.Context, src *image.RGBA, eff *SceneImageEffects) (*image.RGBA, error) {
 	if src == nil || !hasSpatialImageEffects(eff) {
@@ -1253,7 +1347,7 @@ func applyImageSpatialEffects(ctx context.Context, src *image.RGBA, eff *SceneIm
 }
 
 // applyArtisticEffectRGBA 执行Office2010+<a14:artistic*>艺术滤镜并按trans参数与原图融合
-// 入参: ctx 取消Context, src 源预乘RGBA图像, eff 图像特效配置, blurRGBA 模糊辅助函数
+// 入参: ctx 取消上下文, src 源预乘RGBA图像, eff 图像特效配置, blurRGBA 模糊辅助函数
 // 返回: *image.RGBA 处理后的预乘RGBA图像, error 取消或滤镜错误
 func applyArtisticEffectRGBA(ctx context.Context, src *image.RGBA, eff *SceneImageEffects, blurRGBA func(*image.RGBA, float64) (*image.RGBA, error)) (*image.RGBA, error) {
 	b := src.Bounds()
@@ -1613,15 +1707,15 @@ func sanitizeNonNegFactor(v float64) float64 {
 	return v
 }
 
-// isContextCancelErr 判断错误或关联Context是否属于取消或超时中止
-// 入参: err 待判定错误, ctx 关联Context
-// 返回: bool 是否为Context取消或超时
+// isContextCancelErr 判断错误或关联上下文是否属于取消或超时中止
+// 入参: err 待判定错误, ctx 关联上下文
+// 返回: bool 是否为上下文取消或超时
 func isContextCancelErr(err error, ctx context.Context) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || (ctx != nil && ctx.Err() != nil)
 }
 
-// contextCancelErr 提取最准确的Context取消或超时错误
-// 入参: err 原始错误, ctx 关联Context
+// contextCancelErr 提取最准确的上下文取消或超时错误
+// 入参: err 原始错误, ctx 关联上下文
 // 返回: error 归一化后的取消或超时错误
 func contextCancelErr(err error, ctx context.Context) error {
 	if ctx != nil && ctx.Err() != nil {
@@ -1947,8 +2041,8 @@ func compileImageEffectsColorMatrix(eff *SceneImageEffects) ([20]float64, bool) 
 	return m, true
 }
 
-// runImageEffectRows 按行条带多核并发执行逐像素图像特效处理并响应Context取消
-// 入参: ctx 取消Context, w 图像宽度, h 图像高度, fn 行区间[y0,y1)处理回调
+// runImageEffectRows 按行条带多核并发执行逐像素图像特效处理并响应上下文取消
+// 入参: ctx 取消上下文, w 图像宽度, h 图像高度, fn 行区间[y0,y1)处理回调
 // 返回: error 首个执行或取消错误
 func runImageEffectRows(ctx context.Context, w, h int, fn func(y0, y1 int) error) error {
 	if ctx == nil {
@@ -1998,7 +2092,7 @@ func runImageEffectRows(ctx context.Context, w, h int, fn func(y0, y1 int) error
 }
 
 // applyImageColorEffectsLUT 使用256级查表LUT与行条带并行执行纯亮度、对比度与AlphaMod调节
-// 入参: ctx 取消Context, src 源预乘RGBA图像, eff 仅含亮度/对比度/AlphaMod的图像特效配置
+// 入参: ctx 取消上下文, src 源预乘RGBA图像, eff 仅含亮度/对比度/AlphaMod的图像特效配置
 // 返回: *image.RGBA 处理后的预乘RGBA图像, error 取消错误
 func applyImageColorEffectsLUT(ctx context.Context, src *image.RGBA, eff *SceneImageEffects) (*image.RGBA, error) {
 	b := src.Bounds()
@@ -2097,7 +2191,7 @@ func applyImageColorEffectsLUT(ctx context.Context, src *image.RGBA, eff *SceneI
 }
 
 // applyImageColorEffectsGeneral 按行条带并发执行含非线性色替、二值化、现代调色、扩展Alpha或空间滤镜的通用图像特效
-// 入参: ctx 取消Context, src 源预乘RGBA图像, eff 图像色彩特效配置
+// 入参: ctx 取消上下文, src 源预乘RGBA图像, eff 图像色彩特效配置
 // 返回: *image.RGBA 处理后的预乘RGBA图像, error 取消错误
 func applyImageColorEffectsGeneral(ctx context.Context, src *image.RGBA, eff *SceneImageEffects) (*image.RGBA, error) {
 	b := src.Bounds()
@@ -2312,7 +2406,7 @@ func applyImageColorEffectsGeneral(ctx context.Context, src *image.RGBA, eff *Sc
 }
 
 // applyImageEffectOps 严格按声明顺序执行有序图像色效与空间卷积操作序列（支持多次叠加同类操作如多组clrChange）
-// 入参: ctx 取消Context, src 源预乘RGBA图像, ops 有序图像特效操作切片
+// 入参: ctx 取消上下文, src 源预乘RGBA图像, ops 有序图像特效操作切片
 // 返回: *image.RGBA 处理后的预乘RGBA图像, error 取消或滤镜错误
 func applyImageEffectOps(ctx context.Context, src *image.RGBA, ops []SceneImageEffectOp) (*image.RGBA, error) {
 	if src == nil || len(ops) == 0 {
@@ -2542,7 +2636,7 @@ func applyImageEffectOps(ctx context.Context, src *image.RGBA, ops []SceneImageE
 }
 
 // applyImageColorEffectsSurface 对gfxgo.Surface优先经256级查表LUT或gfxgo.ColorMatrixFilter多核并行执行色彩与空间特效
-// 入参: ctx 取消Context, src 源gfxgo像素表面, eff 图像色彩特效配置
+// 入参: ctx 取消上下文, src 源gfxgo像素表面, eff 图像色彩特效配置
 // 返回: *gfxgo.Surface 处理后的像素表面, *image.RGBA 零拷贝RGBA视图（若可用）, error 取消或滤镜错误
 func applyImageColorEffectsSurface(ctx context.Context, src *gfxgo.Surface, eff *SceneImageEffects) (*gfxgo.Surface, *image.RGBA, error) {
 	if src == nil || !hasPixelImageEffects(eff) {
@@ -2614,8 +2708,8 @@ func applyImageColorEffectsSurface(ctx context.Context, src *gfxgo.Surface, eff 
 	return surf, out, nil
 }
 
-// applyImageColorEffectsContext 响应取消Context对源*image.RGBA执行解预乘色彩与空间特效处理并保留未覆盖顶层字段
-// 入参: ctx 取消Context, src 源预乘RGBA图像, eff 图像色彩特效配置
+// applyImageColorEffectsContext 响应取消上下文对源*image.RGBA执行解预乘色彩与空间特效处理并保留未覆盖顶层字段
+// 入参: ctx 取消上下文, src 源预乘RGBA图像, eff 图像色彩特效配置
 // 返回: *image.RGBA 处理后的预乘RGBA图像, error 取消或滤镜错误
 func applyImageColorEffectsContext(ctx context.Context, src *image.RGBA, eff *SceneImageEffects) (*image.RGBA, error) {
 	if ctx == nil {
@@ -3755,14 +3849,14 @@ func transformScenePaintForGlyph(src *ScenePaint, stopUseFg []bool, fg gfxgo.Col
 }
 
 // scenePaintToGFX 将场景画刷转换为gfxgo.Paint着色器（支持纯色、线性、径向、扫描、路径渐变、图案与图片纹理）
-// 入参: ctx 取消Context, p 场景画刷配置, imgCache 共享图像与图案解码缓存
+// 入参: ctx 取消上下文, p 场景画刷配置, imgCache 共享图像与图案解码缓存
 // 返回: gfxgo.Paint 对应的gfxgo着色器画刷
 func scenePaintToGFX(ctx context.Context, p ScenePaint, imgCache *renderImageCache) gfxgo.Paint {
 	return scenePaintToGFXForPath(ctx, p, nil, imgCache)
 }
 
 // sampleHomographyPaint 使用gfxgo.ShaderPaint对前表面矢量渐变、图案或图像纹理执行精确逆透视单应映射采样
-// 入参: ctx 取消Context, p 带Homography透视矩阵的场景画刷, shapePath 可选投影后的矢量轮廓路径, imgCache 共享图像缓存
+// 入参: ctx 取消上下文, p 带Homography透视矩阵的场景画刷, shapePath 可选投影后的矢量轮廓路径, imgCache 共享图像缓存
 // 返回: gfxgo.Paint 透视映射后的着色器画刷, bool 是否成功构造透视着色器
 func sampleHomographyPaint(ctx context.Context, p ScenePaint, shapePath *gfxgo.Path, imgCache *renderImageCache) (gfxgo.Paint, bool) {
 	if p.Homography == nil || p.Homography.IsZero() || p.Homography.IsIdentity() {
@@ -4015,7 +4109,7 @@ func sampleHomographyPaint(ctx context.Context, p ScenePaint, shapePath *gfxgo.P
 }
 
 // scenePaintToGFXForPath 携带可选目标矢量轮廓路径将场景画刷转换为高精度gfxgo.Paint着色器
-// 入参: ctx 取消Context, p 场景画刷配置, shapePath 可选目标矢量轮廓路径, imgCache 共享图像与图案解码缓存
+// 入参: ctx 取消上下文, p 场景画刷配置, shapePath 可选目标矢量轮廓路径, imgCache 共享图像与图案解码缓存
 // 返回: gfxgo.Paint 对应的gfxgo着色器画刷
 func scenePaintToGFXForPath(ctx context.Context, p ScenePaint, shapePath *gfxgo.Path, imgCache *renderImageCache) gfxgo.Paint {
 	return scenePaintToGFXForPathCore(ctx, p, shapePath, imgCache, nil, nil)
@@ -4032,7 +4126,7 @@ func scenePaintToGFXForPathWithContext(rc *renderContext, p ScenePaint, shapePat
 }
 
 // scenePaintToGFXForPathCore 携带可选矢量轮廓路径、资源上限与错误回传槽将ScenePaint转换为gfxgo.Paint
-// 入参: ctx 取消Context, p 场景画刷配置, shapePath 可选矢量轮廓路径, imgCache 共享图像缓存, limits 可选资源上限, errOut 可选错误回传槽
+// 入参: ctx 取消上下文, p 场景画刷配置, shapePath 可选矢量轮廓路径, imgCache 共享图像缓存, limits 可选资源上限, errOut 可选错误回传槽
 // 返回: gfxgo.Paint 转换后的gfxgo画刷
 func scenePaintToGFXForPathCore(ctx context.Context, p ScenePaint, shapePath *gfxgo.Path, imgCache *renderImageCache, limits *gfxgo.Limits, errOut *error) gfxgo.Paint {
 	if p.Homography != nil && p.Kind != ScenePaintNone && p.Kind != ScenePaintSolid {
@@ -4384,7 +4478,25 @@ func hasActiveEffects(eff *SceneEffects) bool {
 	if eff == nil {
 		return false
 	}
-	return eff.OuterShadow != nil || eff.InnerShadow != nil || eff.Glow != nil || eff.SoftEdge != nil || eff.Reflection != nil || eff.Blur != nil
+	return eff.OuterShadow != nil || eff.InnerShadow != nil || eff.Glow != nil || eff.SoftEdge != nil || eff.Reflection != nil || eff.Blur != nil || len(eff.DAGOps) > 0
+}
+
+// sceneEffectBlendMode 将DrawingML混合模式名转换为gfxgo.BlendMode
+// 入参: mode DrawingML混合模式名称
+// 返回: gfxgo.BlendMode 对应的gfxgo混合模式
+func sceneEffectBlendMode(mode string) gfxgo.BlendMode {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "mult", "multiply":
+		return gfxgo.BlendMultiply
+	case "screen":
+		return gfxgo.BlendScreen
+	case "darken":
+		return gfxgo.BlendDarken
+	case "lighten":
+		return gfxgo.BlendLighten
+	default:
+		return gfxgo.BlendNormal
+	}
 }
 
 // buildReflectionMaskScene 构造支持任意渐隐方向与起止位置的倒影SoftMask矢量场景
@@ -4408,11 +4520,215 @@ func buildReflectionMaskScene(bounds gfxgo.Rect, rf *SceneEffect) *gfxgo.Scene {
 	return rec.Finish()
 }
 
-// recordWithEffectsMatrix 携带局部变换矩阵按标准视觉合成顺序叠加外阴影、发光、柔边、模糊、内阴影与倒影效果
-// 入参: rec gfxgo命令录制器, eff 视觉效果集合, worldBounds 世界空间本体包围盒, localMat 对象局部变换矩阵, distScale 效果偏移距离倍率, filterScale 滤镜像素缩放倍率, draw 本体绘制闭包
-func recordWithEffectsMatrix(rec *gfxgo.Recorder, eff *SceneEffects, worldBounds gfxgo.Rect, localMat gfxgo.Matrix, distScale, filterScale float64, draw func(r *gfxgo.Recorder)) {
+// buildSceneEffectDAGColorMatrix 将<a:effectDag>中的hsl/lum/tint/fillOverlay色彩节点编译为等价5x4色彩矩阵
+// 入参: ops 扩展DAG滤镜操作切片
+// 返回: [20]float64 复合5x4色彩变换矩阵, bool 是否存在有效色彩矩阵变换
+func buildSceneEffectDAGColorMatrix(ops []SceneEffectOp) ([20]float64, bool) {
+	mat := [20]float64{
+		1, 0, 0, 0, 0,
+		0, 1, 0, 0, 0,
+		0, 0, 1, 0, 0,
+		0, 0, 0, 1, 0,
+	}
+	active := false
+	for _, op := range ops {
+		switch op.Kind {
+		case "lum":
+			c := math.Max(-0.95, math.Min(0.95, op.Contrast))
+			scale := 1.0 + c
+			if c > 0 {
+				scale = 1.0 / (1.0 - c)
+			}
+			off := op.Bright + 0.5*(1.0-scale)
+			m := [20]float64{
+				scale, 0, 0, 0, off,
+				0, scale, 0, 0, off,
+				0, 0, scale, 0, off,
+				0, 0, 0, 1, 0,
+			}
+			mat = mulColorMatrix5x4(m, mat)
+			active = true
+		case "hsl":
+			if math.Abs(op.Hue) > 1e-4 {
+				rad := op.Hue * math.Pi / 180.0
+				cs, sn := math.Cos(rad), math.Sin(rad)
+				const lr, lg, lb = 0.2126, 0.7152, 0.0722
+				hm := [20]float64{
+					lr + cs*(1-lr) + sn*(-lr), lg + cs*(-lg) + sn*(-lg), lb + cs*(-lb) + sn*(1-lb), 0, 0,
+					lr + cs*(-lr) + sn*(0.143), lg + cs*(1-lg) + sn*(0.140), lb + cs*(-lb) + sn*(-0.283), 0, 0,
+					lr + cs*(-lr) + sn*(-(1 - lr)), lg + cs*(-lg) + sn*(lg), lb + cs*(1-lb) + sn*(lb), 0, 0,
+					0, 0, 0, 1, 0,
+				}
+				mat = mulColorMatrix5x4(hm, mat)
+				active = true
+			}
+			if math.Abs(op.Sat) > 1e-4 {
+				s := math.Max(0, 1.0+op.Sat)
+				sr := (1.0 - s) * 0.2126
+				sg := (1.0 - s) * 0.7152
+				sb := (1.0 - s) * 0.0722
+				sm := [20]float64{
+					sr + s, sg, sb, 0, 0,
+					sr, sg + s, sb, 0, 0,
+					sr, sg, sb + s, 0, 0,
+					0, 0, 0, 1, 0,
+				}
+				mat = mulColorMatrix5x4(sm, mat)
+				active = true
+			}
+			if math.Abs(op.Lum) > 1e-4 {
+				lm := [20]float64{
+					1, 0, 0, 0, op.Lum,
+					0, 1, 0, 0, op.Lum,
+					0, 0, 1, 0, op.Lum,
+					0, 0, 0, 1, 0,
+				}
+				mat = mulColorMatrix5x4(lm, mat)
+				active = true
+			}
+		case "tint":
+			amt := clamp01(op.Amount)
+			if amt > 1e-4 {
+				tr, tg, tb := hslToSRGB(op.Hue, 1.0, 0.5)
+				inv := 1.0 - amt
+				tm := [20]float64{
+					inv, 0, 0, 0, amt * tr,
+					0, inv, 0, 0, amt * tg,
+					0, 0, inv, 0, amt * tb,
+					0, 0, 0, 1, 0,
+				}
+				mat = mulColorMatrix5x4(tm, mat)
+				active = true
+			}
+		case "fillOverlay":
+			if op.Color != nil {
+				cr, cg, cb, ca := float64(op.Color.R), float64(op.Color.G), float64(op.Color.B), clamp01(float64(op.Color.A))
+				if ca <= 0 {
+					continue
+				}
+				var fm [20]float64
+				switch strings.ToLower(strings.TrimSpace(op.Blend)) {
+				case "mult", "multiply":
+					mr, mg, mb := 1.0-ca*(1.0-cr), 1.0-ca*(1.0-cg), 1.0-ca*(1.0-cb)
+					fm = [20]float64{
+						mr, 0, 0, 0, 0,
+						0, mg, 0, 0, 0,
+						0, 0, mb, 0, 0,
+						0, 0, 0, 1, 0,
+					}
+				case "screen":
+					fm = [20]float64{
+						1.0 - ca*cr, 0, 0, 0, ca * cr,
+						0, 1.0 - ca*cg, 0, 0, ca * cg,
+						0, 0, 1.0 - ca*cb, 0, ca * cb,
+						0, 0, 0, 1, 0,
+					}
+				default:
+					inv := 1.0 - ca
+					fm = [20]float64{
+						inv, 0, 0, 0, ca * cr,
+						0, inv, 0, 0, ca * cg,
+						0, 0, inv, 0, ca * cb,
+						0, 0, 0, 1, 0,
+					}
+				}
+				mat = mulColorMatrix5x4(fm, mat)
+				active = true
+			}
+		}
+	}
+	return mat, active
+}
+
+// computeInnerShadowOffset 计算内阴影在对象局部旋转/翻转变换矩阵localMat下的世界像素空间偏移量
+// 入参: is 内阴影效果参数, localMat 对象局部变换矩阵, filterScale 滤镜像素缩放倍率
+// 返回: float64 水平偏移像素, float64 垂直偏移像素
+func computeInnerShadowOffset(is *SceneEffect, localMat gfxgo.Matrix, filterScale float64) (float64, float64) {
+	rad := is.Dir * math.Pi / 180.0
+	vx, vy := math.Cos(rad), math.Sin(rad)
+	rotWithShape := is.RotWithShape == nil || *is.RotWithShape
+	if rotWithShape && !localMat.IsZero() && !localMat.IsIdentity() {
+		a := localMat.AffineParams()
+		tx := a[0]*vx + a[2]*vy
+		ty := a[1]*vx + a[3]*vy
+		if norm := math.Hypot(tx, ty); norm > 1e-6 {
+			vx, vy = tx/norm, ty/norm
+		}
+	}
+	return is.Dist * vx * filterScale, is.Dist * vy * filterScale
+}
+
+// EstimateSceneEffectsBounds 估算对世界包围盒施加SceneEffects后所需的扩展包围盒（单位pt）
+// 入参: base 世界空间本体包围盒, eff 视觉效果集合, localMat 对象局部变换矩阵
+// 返回: gfxgo.Rect 包含外阴影、发光、模糊与倒影扩展边距的世界包围盒
+func EstimateSceneEffectsBounds(base gfxgo.Rect, eff *SceneEffects, localMat gfxgo.Matrix) gfxgo.Rect {
+	if base.Empty() || !hasActiveEffects(eff) {
+		return base
+	}
+	out := base
+	union := func(r gfxgo.Rect) {
+		if r.Empty() {
+			return
+		}
+		if r.Min.X < out.Min.X {
+			out.Min.X = r.Min.X
+		}
+		if r.Min.Y < out.Min.Y {
+			out.Min.Y = r.Min.Y
+		}
+		if r.Max.X > out.Max.X {
+			out.Max.X = r.Max.X
+		}
+		if r.Max.Y > out.Max.Y {
+			out.Max.Y = r.Max.Y
+		}
+	}
+	distScale := matrixScale(localMat)
+	if distScale <= 0 {
+		distScale = 1
+	}
+	if sh := eff.OuterShadow; sh != nil {
+		sb := base
+		if shMat, hasMat := computeShadowTransformMatrix(sh, base, localMat, distScale); hasMat {
+			sb = transformRectBounds(base, shMat)
+		}
+		pad := math.Max(sh.Blur*1.5, 2.0)
+		union(gfxgo.Rect{Min: gfxgo.Pt(sb.Min.X-pad, sb.Min.Y-pad), Max: gfxgo.Pt(sb.Max.X+pad, sb.Max.Y+pad)})
+	}
+	if gl := eff.Glow; gl != nil && gl.Radius > 0 {
+		pad := gl.Radius*1.5 + 2.0
+		union(gfxgo.Rect{Min: gfxgo.Pt(base.Min.X-pad, base.Min.Y-pad), Max: gfxgo.Pt(base.Max.X+pad, base.Max.Y+pad)})
+	}
+	if bl := eff.Blur; bl != nil && bl.Radius > 0 && (bl.Grow == nil || *bl.Grow) {
+		pad := bl.Radius*1.5 + 2.0
+		union(gfxgo.Rect{Min: gfxgo.Pt(base.Min.X-pad, base.Min.Y-pad), Max: gfxgo.Pt(base.Max.X+pad, base.Max.Y+pad)})
+	}
+	if rf := eff.Reflection; rf != nil {
+		_, rb := computeReflectionTransformMatrix(rf, base, distScale)
+		if !rb.Empty() {
+			pad := math.Max(rf.Blur*1.5, 1.0)
+			union(gfxgo.Rect{Min: gfxgo.Pt(rb.Min.X-pad, rb.Min.Y-pad), Max: gfxgo.Pt(rb.Max.X+pad, rb.Max.Y+pad)})
+		}
+	}
+	for _, op := range eff.DAGOps {
+		if op.Kind == "alphaOutset" && op.Radius > 0 {
+			pad := op.Radius*1.5 + 1.0
+			union(gfxgo.Rect{Min: gfxgo.Pt(base.Min.X-pad, base.Min.Y-pad), Max: gfxgo.Pt(base.Max.X+pad, base.Max.Y+pad)})
+		}
+	}
+	return out
+}
+
+// RecordSceneEffects 按OOXML视觉合成顺序录制外阴影、发光、本体滤镜、内阴影、倒影与effectDag扩展滤镜，支持通过includeBody控制是否输出本体层
+// 入参: rec gfxgo命令录制器, eff 视觉效果集合, worldBounds 世界空间本体包围盒, localMat 对象局部变换矩阵, distScale 效果偏移距离倍率, filterScale 滤镜像素缩放倍率, includeBody 是否绘制本体层（false时仅输出背景特效与倒影层）, draw 本体绘制闭包
+func RecordSceneEffects(rec *gfxgo.Recorder, eff *SceneEffects, worldBounds gfxgo.Rect, localMat gfxgo.Matrix, distScale, filterScale float64, includeBody bool, draw func(r *gfxgo.Recorder)) {
+	if rec == nil || draw == nil {
+		return
+	}
 	if !hasActiveEffects(eff) {
-		draw(rec)
+		if includeBody {
+			draw(rec)
+		}
 		return
 	}
 	if distScale <= 0 {
@@ -4420,6 +4736,75 @@ func recordWithEffectsMatrix(rec *gfxgo.Recorder, eff *SceneEffects, worldBounds
 	}
 	if filterScale <= 0 {
 		filterScale = 1
+	}
+	dagBlend := gfxgo.BlendNormal
+	var alphaOutsetRad float64
+	for _, op := range eff.DAGOps {
+		if op.Kind == "blend" && op.Blend != "" {
+			dagBlend = sceneEffectBlendMode(op.Blend)
+		} else if op.Kind == "alphaOutset" && math.Abs(op.Radius) > 1e-4 {
+			alphaOutsetRad += op.Radius
+		}
+	}
+	dagMat, hasDAGColor := buildSceneEffectDAGColorMatrix(eff.DAGOps)
+	if dagBlend != gfxgo.BlendNormal {
+		rec.PushLayer(gfxgo.LayerSpec{Blend: dagBlend, Isolated: true})
+		defer rec.PopLayer()
+	}
+	clipBlurNoGrow := eff.Blur != nil && eff.Blur.Radius > 0 && eff.Blur.Grow != nil && !*eff.Blur.Grow && !worldBounds.Empty()
+	drawFilteredBody := func(r *gfxgo.Recorder, applyColor bool) {
+		if clipBlurNoGrow {
+			r.PushClip(rectToPath(worldBounds), gfxgo.FillNonZero)
+		}
+		pushed := 0
+		if applyColor && hasDAGColor {
+			r.PushLayer(gfxgo.LayerSpec{
+				Isolated: true,
+				Filter:   gfxgo.ColorMatrixFilter{Matrix: dagMat},
+			})
+			pushed++
+		}
+		if alphaOutsetRad < -1e-4 {
+			r.PushLayer(gfxgo.LayerSpec{
+				Isolated: true,
+				Filter:   gfxgo.SoftEdgeFilter{Radius: math.Max(-alphaOutsetRad*filterScale, 0.5)},
+			})
+			pushed++
+		} else if alphaOutsetRad > 1e-4 {
+			r.PushLayer(gfxgo.LayerSpec{
+				Isolated: true,
+				Filter: gfxgo.GlowFilter{
+					Radius:   math.Max(alphaOutsetRad*filterScale*0.5, 0.5),
+					Color:    gfxgo.White,
+					GlowOnly: false,
+				},
+			})
+			pushed++
+		}
+		if se := eff.SoftEdge; se != nil && se.Radius > 0 {
+			radPx := math.Max(se.Radius*filterScale, 0.5)
+			r.PushLayer(gfxgo.LayerSpec{
+				Isolated: true,
+				Filter:   gfxgo.SoftEdgeFilter{Radius: radPx},
+			})
+			pushed++
+		}
+		if bl := eff.Blur; bl != nil && bl.Radius > 0 {
+			sigma := math.Max(bl.Radius*filterScale*0.5, 0.5)
+			r.PushLayer(gfxgo.LayerSpec{
+				Isolated: true,
+				Filter:   gfxgo.BlurFilter{Radius: sigma},
+			})
+			pushed++
+		}
+		draw(r)
+		for pushed > 0 {
+			r.PopLayer()
+			pushed--
+		}
+		if clipBlurNoGrow {
+			r.PopClip()
+		}
 	}
 	if sh := eff.OuterShadow; sh != nil {
 		sigma := math.Max(sh.Blur*filterScale*0.5, 0)
@@ -4435,7 +4820,7 @@ func recordWithEffectsMatrix(rec *gfxgo.Recorder, eff *SceneEffects, worldBounds
 				ShadowOnly: true,
 			},
 		})
-		draw(rec)
+		drawFilteredBody(rec, false)
 		rec.PopLayer()
 		rec.Restore()
 	}
@@ -4449,53 +4834,27 @@ func recordWithEffectsMatrix(rec *gfxgo.Recorder, eff *SceneEffects, worldBounds
 				GlowOnly: true,
 			},
 		})
-		draw(rec)
+		drawFilteredBody(rec, false)
 		rec.PopLayer()
 	}
-	clipBlurNoGrow := eff.Blur != nil && eff.Blur.Radius > 0 && eff.Blur.Grow != nil && !*eff.Blur.Grow && !worldBounds.Empty()
-	if clipBlurNoGrow {
-		rec.PushClip(rectToPath(worldBounds), gfxgo.FillNonZero)
-	}
-	pushedMain := 0
-	if se := eff.SoftEdge; se != nil && se.Radius > 0 {
-		radPx := math.Max(se.Radius*filterScale, 0.5)
-		rec.PushLayer(gfxgo.LayerSpec{
-			Isolated: true,
-			Filter:   gfxgo.SoftEdgeFilter{Radius: radPx},
-		})
-		pushedMain++
-	}
-	if bl := eff.Blur; bl != nil && bl.Radius > 0 {
-		sigma := math.Max(bl.Radius*filterScale*0.5, 0.5)
-		rec.PushLayer(gfxgo.LayerSpec{
-			Isolated: true,
-			Filter:   gfxgo.BlurFilter{Radius: sigma},
-		})
-		pushedMain++
-	}
-	if is := eff.InnerShadow; is != nil {
-		rad := is.Dir * math.Pi / 180.0
-		ox := is.Dist * math.Cos(rad) * filterScale
-		oy := is.Dist * math.Sin(rad) * filterScale
-		sigma := math.Max(is.Blur*filterScale*0.5, 0.5)
-		rec.PushLayer(gfxgo.LayerSpec{
-			Isolated: true,
-			Filter: gfxgo.InnerShadowFilter{
-				DX:     ox,
-				DY:     oy,
-				Radius: sigma,
-				Color:  is.Color,
-			},
-		})
-		pushedMain++
-	}
-	draw(rec)
-	for pushedMain > 0 {
-		rec.PopLayer()
-		pushedMain--
-	}
-	if clipBlurNoGrow {
-		rec.PopClip()
+	if includeBody {
+		if is := eff.InnerShadow; is != nil {
+			ox, oy := computeInnerShadowOffset(is, localMat, filterScale)
+			sigma := math.Max(is.Blur*filterScale*0.5, 0.5)
+			rec.PushLayer(gfxgo.LayerSpec{
+				Isolated: true,
+				Filter: gfxgo.InnerShadowFilter{
+					DX:     ox,
+					DY:     oy,
+					Radius: sigma,
+					Color:  is.Color,
+				},
+			})
+			drawFilteredBody(rec, true)
+			rec.PopLayer()
+		} else {
+			drawFilteredBody(rec, true)
+		}
 	}
 	if rf := eff.Reflection; rf != nil && !worldBounds.Empty() {
 		reflMat, reflBounds := computeReflectionTransformMatrix(rf, worldBounds, distScale)
@@ -4516,11 +4875,17 @@ func recordWithEffectsMatrix(rec *gfxgo.Recorder, eff *SceneEffects, worldBounds
 			rec.Save()
 			rec.PushLayer(layer)
 			rec.Concat(reflMat)
-			draw(rec)
+			drawFilteredBody(rec, true)
 			rec.PopLayer()
 			rec.Restore()
 		}
 	}
+}
+
+// recordWithEffectsMatrix 携带局部变换矩阵按标准视觉合成顺序叠加外阴影、发光、柔边、模糊、内阴影与倒影效果
+// 入参: rec gfxgo命令录制器, eff 视觉效果集合, worldBounds 世界空间本体包围盒, localMat 对象局部变换矩阵, distScale 效果偏移距离倍率, filterScale 滤镜像素缩放倍率, draw 本体绘制闭包
+func recordWithEffectsMatrix(rec *gfxgo.Recorder, eff *SceneEffects, worldBounds gfxgo.Rect, localMat gfxgo.Matrix, distScale, filterScale float64, draw func(r *gfxgo.Recorder)) {
+	RecordSceneEffects(rec, eff, worldBounds, localMat, distScale, filterScale, true, draw)
 }
 
 // resolvePageBackground 计算页面有效背景色（渲染选项优先，其次页面自身背景，默认纯白）
@@ -4604,7 +4969,7 @@ func buildGFXRenderOptions(bg gfxgo.Color, transform gfxgo.Matrix, opts RenderOp
 }
 
 // compilePageSceneToGFXScaledWithLimits 携带诊断回调与资源上限将PageScene编译为不可变gfxgo.Scene
-// 入参: ctx 取消Context, page 页面场景, fonts 字体目录, imgCache 共享图像缓存, scale 像素缩放倍率, warn 非致命诊断回调函数, limits 可选资源限制配置
+// 入参: ctx 取消上下文, page 页面场景, fonts 字体目录, imgCache 共享图像缓存, scale 像素缩放倍率, warn 非致命诊断回调函数, limits 可选资源限制配置
 // 返回: *gfxgo.Scene 编译后的不可变gfxgo场景, error 参数、限制或取消错误
 func compilePageSceneToGFXScaledWithLimits(ctx context.Context, page *PageScene, fonts *fontCatalog, imgCache *renderImageCache, scale float64, warn WarningFunc, limits *gfxgo.Limits) (*gfxgo.Scene, error) {
 	if page == nil {
@@ -4635,7 +5000,7 @@ func compilePageSceneToGFXScaledWithLimits(ctx context.Context, page *PageScene,
 
 // recordSceneElements 递归将SceneElement序列（含带效果合成组与裁剪栈）录制到gfxgo.Recorder并防范恶意深层组递归栈溢出
 // 入参: rec gfxgo命令录制器, elems 场景元素切片, rc 场景编译状态
-// 返回: error Context取消或资源上限错误
+// 返回: error 上下文取消或资源上限错误
 func recordSceneElements(rec *gfxgo.Recorder, elems []SceneElement, rc *renderContext) error {
 	if rc.depth >= maxSceneGroupRecursionDepth {
 		return nil
@@ -5157,6 +5522,26 @@ func appendUnderlineDecor(uStyle string, vertical bool, x0, y0, length, size, th
 			lp.LineTo(gfxgo.Pt(x0+length, y0+thick*2.2))
 		}
 		*decors = append(*decors, textStrokeDecor{path: lp.Build(), width: thick * 0.85, color: uColor})
+	case "singleAccounting":
+		accDrop := math.Max(size*0.09, thick*1.2)
+		addLine(accDrop+thick*0.5, math.Max(thick*0.85, 0.45), nil)
+	case "doubleAccounting":
+		accDrop := math.Max(size*0.08, thick*1.1)
+		gap := math.Max(thick*2.0, 1.3)
+		w := math.Max(thick*0.80, 0.45)
+		var lp gfxgo.PathBuilder
+		if vertical {
+			lp.MoveTo(gfxgo.Pt(x0+accDrop, y0))
+			lp.LineTo(gfxgo.Pt(x0+accDrop, y0+length))
+			lp.MoveTo(gfxgo.Pt(x0+accDrop+gap, y0))
+			lp.LineTo(gfxgo.Pt(x0+accDrop+gap, y0+length))
+		} else {
+			lp.MoveTo(gfxgo.Pt(x0, y0+accDrop))
+			lp.LineTo(gfxgo.Pt(x0+length, y0+accDrop))
+			lp.MoveTo(gfxgo.Pt(x0, y0+accDrop+gap))
+			lp.LineTo(gfxgo.Pt(x0+length, y0+accDrop+gap))
+		}
+		*decors = append(*decors, textStrokeDecor{path: lp.Build(), width: w, color: uColor})
 	case "dotted":
 		addLine(thick*0.5, thick, []float64{thick, thick * 1.5})
 	case "dottedHeavy":
@@ -5350,8 +5735,8 @@ func buildTextRenderDataEx(t *SceneText, fonts *fontCatalog, imgCache *renderIma
 		}
 		wantWeight := basefont.EffectiveWeight(glyphWeight, t.Bold || g.Bold)
 		wantItalic := t.Italic || g.Italic
-		synBold := wantWeight >= 600 && (face == nil || (!face.Info.Bold && basefont.EffectiveWeight(face.Info.Weight, face.Info.Bold) < 600))
-		synItalic := wantItalic && (face == nil || !face.Info.Italic)
+		synBold := wantWeight >= 600 && ((face == nil && !g.FontBold) || (face != nil && !face.Info.Bold && basefont.EffectiveWeight(face.Info.Weight, face.Info.Bold) < 600))
+		synItalic := wantItalic && ((face == nil && !g.FontItalic) || (face != nil && !face.Info.Italic))
 		skew := 0.0
 		if synItalic {
 			skew = syntheticItalicSkew * size
@@ -6203,7 +6588,7 @@ func computeImageCropRect(bounds, crop gfxgo.Rect) (gfxgo.Rect, bool) {
 	), true
 }
 
-// makeSVGTextResolver 构造将gfxgo/svg文本节点桥接至ooxgo fontCatalog矢量字形轮廓（含合成粗斜体）并响应Context取消的回调函数
+// makeSVGTextResolver 构造将gfxgo/svg文本节点桥接至ooxgo fontCatalog矢量字形轮廓（含合成粗斜体）并响应上下文取消的回调函数
 // 入参: fonts 字体目录
 // 返回: func(context.Context, svg.TextSpan) (gfxgo.Path, error) SVG文本转矢量路径解析回调
 func makeSVGTextResolver(fonts *fontCatalog) func(context.Context, svg.TextSpan) (gfxgo.Path, error) {
@@ -6294,14 +6679,14 @@ func makeSVGTextResolver(fonts *fontCatalog) func(context.Context, svg.TextSpan)
 }
 
 // rasterizeSVGToRGBA 将SVG矢量数据光栅化为预乘RGBA像素图像并强制挂载字体文本轮廓解析器
-// 入参: ctx 取消Context, svgData SVG原始字节, widthPt 目标宽度pt, heightPt 目标高度pt, scale 像素倍率, maxDim 单边最大像素上限, fonts 字体目录
+// 入参: ctx 取消上下文, svgData SVG原始字节, widthPt 目标宽度pt, heightPt 目标高度pt, scale 像素倍率, maxDim 单边最大像素上限, fonts 字体目录
 // 返回: *image.RGBA 光栅化后的预乘RGBA图像, error 解析、取消或光栅化错误
 func rasterizeSVGToRGBA(ctx context.Context, svgData []byte, widthPt, heightPt, scale float64, maxDim int, fonts *fontCatalog) (*image.RGBA, error) {
 	return rasterizeSVGToRGBAWithLimits(ctx, svgData, widthPt, heightPt, scale, maxDim, fonts, nil)
 }
 
 // rasterizeSVGToRGBAWithLimits 携带可选资源限制将SVG矢量数据安全光栅化为预乘RGBA像素图像并防尺寸溢出
-// 入参: ctx 取消Context, svgData SVG原始字节, widthPt 目标宽度pt, heightPt 目标高度pt, scale 像素倍率, maxDim 单边最大像素上限, fonts 字体目录, limits 可选资源限制配置
+// 入参: ctx 取消上下文, svgData SVG原始字节, widthPt 目标宽度pt, heightPt 目标高度pt, scale 像素倍率, maxDim 单边最大像素上限, fonts 字体目录, limits 可选资源限制配置
 // 返回: *image.RGBA 光栅化后的预乘RGBA图像, error 解析、限制、取消或光栅化错误
 func rasterizeSVGToRGBAWithLimits(ctx context.Context, svgData []byte, widthPt, heightPt, scale float64, maxDim int, fonts *fontCatalog, limits *gfxgo.Limits) (*image.RGBA, error) {
 	if len(svgData) == 0 {
@@ -6357,32 +6742,54 @@ func rasterizeSVGToRGBAWithLimits(ctx context.Context, svgData []byte, widthPt, 
 	if !isFiniteFloat(scale) || scale <= 0 {
 		scale = 2.0
 	}
-	if maxDim <= 0 {
-		maxDim = 1024
-	}
-	if maxDim > math.MaxInt32 {
-		maxDim = math.MaxInt32
-	}
-	wF := math.Max(widthPt, 16) * scale
-	hF := math.Max(heightPt, 16) * scale
+	wF := math.Max(widthPt, 1) * scale
+	hF := math.Max(heightPt, 1) * scale
 	if !isFiniteFloat(wF) || !isFiniteFloat(hF) || wF <= 0 || hF <= 0 {
 		return nil, fmt.Errorf("%w: invalid svg raster dimensions", ErrInvalidArgument)
 	}
-	maxDimF := float64(maxDim)
-	if wF > maxDimF || hF > maxDimF {
-		fit := math.Min(maxDimF/wF, maxDimF/hF)
-		wF = math.Round(wF * fit)
-		hF = math.Round(hF * fit)
+	if maxDim > 0 {
+		if maxDim > math.MaxInt32 {
+			maxDim = math.MaxInt32
+		}
+		maxDimF := float64(maxDim)
+		if wF > maxDimF || hF > maxDimF {
+			fit := math.Min(maxDimF/wF, maxDimF/hF)
+			wF = math.Round(wF * fit)
+			hF = math.Round(hF * fit)
+		} else {
+			wF = math.Ceil(wF)
+			hF = math.Ceil(hF)
+		}
 	} else {
-		wF = math.Ceil(wF)
-		hF = math.Ceil(hF)
+		maxPixels := float64(renderMaxDecodePixels)
+		if limits != nil && limits.MaxPixels > 0 && float64(limits.MaxPixels) < maxPixels {
+			maxPixels = float64(limits.MaxPixels)
+		}
+		if limits != nil && limits.MaxMemoryBytes > 0 && float64(limits.MaxMemoryBytes/4) < maxPixels {
+			maxPixels = float64(limits.MaxMemoryBytes / 4)
+		}
+		if area := wF * hF; !isFiniteFloat(area) || area > maxPixels {
+			if area <= 0 || !isFiniteFloat(area) {
+				return nil, fmt.Errorf("%w: svg raster dimensions overflow", ErrLimitExceeded)
+			}
+			fit := math.Sqrt(maxPixels / area)
+			wF = math.Floor(wF * fit)
+			hF = math.Floor(hF * fit)
+		} else {
+			wF = math.Ceil(wF)
+			hF = math.Ceil(hF)
+		}
 	}
-	if !isFiniteFloat(wF) || !isFiniteFloat(hF) || wF < 1 || hF < 1 || wF > maxDimF || hF > maxDimF {
+	if !isFiniteFloat(wF) || !isFiniteFloat(hF) || wF < 1 || hF < 1 || wF > math.MaxInt32 || hF > math.MaxInt32 {
 		return nil, fmt.Errorf("%w: svg raster dimensions overflow", ErrLimitExceeded)
 	}
-	pxW := max(1, min(maxDim, int(wF)))
-	pxH := max(1, min(maxDim, int(hF)))
-	if err := checkRenderLimits(pxW, pxH, limits, true); err != nil {
+	pxW := max(1, int(wF))
+	pxH := max(1, int(hF))
+	if maxDim > 0 {
+		pxW = min(maxDim, pxW)
+		pxH = min(maxDim, pxH)
+	}
+	if err := checkBitmapDecodeLimits(pxW, pxH, limits); err != nil {
 		return nil, err
 	}
 	bg := gfxgo.Transparent
@@ -6401,7 +6808,7 @@ func rasterizeSVGToRGBAWithLimits(ctx context.Context, svgData []byte, widthPt, 
 // 入参: svgData SVG原始字节, widthPt 目标宽度pt, heightPt 目标高度pt, fonts 字体目录（为nil时使用默认图元字体目录）
 // 返回: []byte PNG编码字节切片, bool 是否光栅化成功
 func rasterizeSVGToFallbackPNG(svgData []byte, widthPt, heightPt float64, fonts *fontCatalog) ([]byte, bool) {
-	rgba, err := rasterizeSVGToRGBA(context.Background(), svgData, widthPt, heightPt, 2.0, 1024, fonts)
+	rgba, err := rasterizeSVGToRGBA(context.Background(), svgData, widthPt, heightPt, 2.0, 0, fonts)
 	if err != nil || rgba == nil {
 		return nil, false
 	}
@@ -6733,7 +7140,7 @@ func recordSceneImage(rec *gfxgo.Recorder, img *SceneImage, rc *renderContext) {
 }
 
 // renderSceneToRGBACoreWithCompiled 支持可选预编译gfxgo.Scene复用将PageScene光栅化为*image.RGBA像素图像
-// 入参: ctx 取消Context, page 页面场景, precompiled 可选已编译gfxgo.Scene, opts 渲染选项, fonts 生效字体目录, warn 生效诊断回调, imgCache 共享图像缓存
+// 入参: ctx 取消上下文, page 页面场景, precompiled 可选已编译gfxgo.Scene, opts 渲染选项, fonts 生效字体目录, warn 生效诊断回调, imgCache 共享图像缓存
 // 返回: *image.RGBA 光栅化像素图像, error 参数、限制、取消或渲染错误
 func renderSceneToRGBACoreWithCompiled(ctx context.Context, page *PageScene, precompiled *gfxgo.Scene, opts RenderOptions, fonts *fontCatalog, warn WarningFunc, imgCache *renderImageCache) (*image.RGBA, error) {
 	pxW, pxH, scale, transform, err := computePageViewport(page, opts)
@@ -6755,14 +7162,14 @@ func renderSceneToRGBACoreWithCompiled(ctx context.Context, page *PageScene, pre
 }
 
 // renderSceneToRGBACore 使用已解析字体目录与诊断回调将PageScene光栅化为*image.RGBA像素图像
-// 入参: ctx 取消Context, page 页面场景, opts 渲染选项, fonts 生效字体目录, warn 生效诊断回调, imgCache 共享图像缓存
+// 入参: ctx 取消上下文, page 页面场景, opts 渲染选项, fonts 生效字体目录, warn 生效诊断回调, imgCache 共享图像缓存
 // 返回: *image.RGBA 光栅化像素图像, error 参数、限制、取消或渲染错误
 func renderSceneToRGBACore(ctx context.Context, page *PageScene, opts RenderOptions, fonts *fontCatalog, warn WarningFunc, imgCache *renderImageCache) (*image.RGBA, error) {
 	return renderSceneToRGBACoreWithCompiled(ctx, page, nil, opts, fonts, warn, imgCache)
 }
 
 // renderSceneToPNGCoreWithCompiled 支持可选预编译gfxgo.Scene复用将PageScene流式分带渲染并编码为PNG
-// 入参: ctx 取消Context, page 页面场景, precompiled 可选已编译gfxgo.Scene, w 目标PNG输出流, opts 渲染选项, fonts 生效字体目录, warn 生效诊断回调, imgCache 共享图像缓存, enc 可复用PNG编码器
+// 入参: ctx 取消上下文, page 页面场景, precompiled 可选已编译gfxgo.Scene, w 目标PNG输出流, opts 渲染选项, fonts 生效字体目录, warn 生效诊断回调, imgCache 共享图像缓存, enc 可复用PNG编码器
 // 返回: error 参数、限制、取消、渲染或编码写入错误
 func renderSceneToPNGCoreWithCompiled(ctx context.Context, page *PageScene, precompiled *gfxgo.Scene, w io.Writer, opts RenderOptions, fonts *fontCatalog, warn WarningFunc, imgCache *renderImageCache, enc *gfxgo.PNGEncoder) error {
 	if w == nil {
@@ -6792,14 +7199,14 @@ func renderSceneToPNGCoreWithCompiled(ctx context.Context, page *PageScene, prec
 }
 
 // renderSceneToPNGCore 使用已解析字体目录与诊断回调将PageScene流式分带渲染并编码为PNG
-// 入参: ctx 取消Context, page 页面场景, w 目标PNG输出流, opts 渲染选项, fonts 生效字体目录, warn 生效诊断回调, imgCache 共享图像缓存, enc 可复用PNG编码器
+// 入参: ctx 取消上下文, page 页面场景, w 目标PNG输出流, opts 渲染选项, fonts 生效字体目录, warn 生效诊断回调, imgCache 共享图像缓存, enc 可复用PNG编码器
 // 返回: error 参数、限制、取消、渲染或编码写入错误
 func renderSceneToPNGCore(ctx context.Context, page *PageScene, w io.Writer, opts RenderOptions, fonts *fontCatalog, warn WarningFunc, imgCache *renderImageCache, enc *gfxgo.PNGEncoder) error {
 	return renderSceneToPNGCoreWithCompiled(ctx, page, nil, w, opts, fonts, warn, imgCache, enc)
 }
 
 // renderSceneToJPEGCoreWithCompiled 支持可选预编译gfxgo.Scene复用将PageScene流式分带渲染并编码为JPEG
-// 入参: ctx 取消Context, page 页面场景, precompiled 可选已编译gfxgo.Scene, w 目标JPEG输出流, quality JPEG压缩质量(1..100，非正值优先采用opts.JPEGQuality并回退默认值), opts 渲染选项, fonts 生效字体目录, warn 生效诊断回调, imgCache 共享图像缓存
+// 入参: ctx 取消上下文, page 页面场景, precompiled 可选已编译gfxgo.Scene, w 目标JPEG输出流, quality JPEG压缩质量(1..100，非正值优先采用opts.JPEGQuality并回退默认值), opts 渲染选项, fonts 生效字体目录, warn 生效诊断回调, imgCache 共享图像缓存
 // 返回: error 参数、限制、取消、渲染或编码写入错误
 func renderSceneToJPEGCoreWithCompiled(ctx context.Context, page *PageScene, precompiled *gfxgo.Scene, w io.Writer, quality int, opts RenderOptions, fonts *fontCatalog, warn WarningFunc, imgCache *renderImageCache) error {
 	if w == nil {
@@ -6839,14 +7246,14 @@ func renderSceneToJPEGCoreWithCompiled(ctx context.Context, page *PageScene, pre
 }
 
 // renderSceneToJPEGCore 使用已解析字体目录与诊断回调将PageScene流式分带渲染并编码为JPEG
-// 入参: ctx 取消Context, page 页面场景, w 目标JPEG输出流, quality JPEG压缩质量(1..100，非正值优先采用opts.JPEGQuality并回退默认值), opts 渲染选项, fonts 生效字体目录, warn 生效诊断回调, imgCache 共享图像缓存
+// 入参: ctx 取消上下文, page 页面场景, w 目标JPEG输出流, quality JPEG压缩质量(1..100，非正值优先采用opts.JPEGQuality并回退默认值), opts 渲染选项, fonts 生效字体目录, warn 生效诊断回调, imgCache 共享图像缓存
 // 返回: error 参数、限制、取消、渲染或编码写入错误
 func renderSceneToJPEGCore(ctx context.Context, page *PageScene, w io.Writer, quality int, opts RenderOptions, fonts *fontCatalog, warn WarningFunc, imgCache *renderImageCache) error {
 	return renderSceneToJPEGCoreWithCompiled(ctx, page, nil, w, quality, opts, fonts, warn, imgCache)
 }
 
 // renderSceneToSVGCore 复用可选gfxgo.PNGEncoder与renderImageCache将PageScene序列化为高精度矢量SVG文档
-// 入参: ctx 取消Context, page 页面场景, w 目标SVG输出流, opts SVG导出选项, fonts 生效字体目录, warn 生效诊断回调, enc 可复用PNG编码器, imgCache 可选共享图像缓存
+// 入参: ctx 取消上下文, page 页面场景, w 目标SVG输出流, opts SVG导出选项, fonts 生效字体目录, warn 生效诊断回调, enc 可复用PNG编码器, imgCache 可选共享图像缓存
 // 返回: error 参数、取消或写入错误
 func renderSceneToSVGCore(ctx context.Context, page *PageScene, w io.Writer, opts SVGOptions, fonts *fontCatalog, warn WarningFunc, enc *gfxgo.PNGEncoder, imgCache *renderImageCache) error {
 	if page == nil || w == nil {
@@ -6918,7 +7325,7 @@ func renderSceneToSVGCore(ctx context.Context, page *PageScene, w io.Writer, opt
 		return err
 	}
 	for _, lk := range page.Links {
-		if lk.Bounds.Empty() {
+		if lk.Bounds.Empty() || lk.URI == "" {
 			continue
 		}
 		href := sanitizeSVGLinkURI(lk.URI)
@@ -6959,7 +7366,7 @@ func renderSceneToSVGCore(ctx context.Context, page *PageScene, w io.Writer, opt
 	return bw.Flush()
 }
 
-// sanitizeSVGLinkURI 校验并过滤超链接地址以杜绝javascript/vbscript/data等XSS伪协议
+// sanitizeSVGLinkURI 校验并过滤超链接地址，放行http/https/mailto/tel/页内锚点与安全相对路径，严格拦截伪协议与协议相对外链
 // 入参: uri 原始超链接地址
 // 返回: string 过滤后的安全超链接，不安全或空值返回空串
 func sanitizeSVGLinkURI(uri string) string {
@@ -6973,10 +7380,18 @@ func sanitizeSVGLinkURI(uri string) string {
 		}
 	}
 	low := strings.ToLower(u)
+	if strings.HasPrefix(low, "//") || strings.HasPrefix(low, `\\`) || strings.HasPrefix(low, `/\`) || strings.HasPrefix(low, `\/`) {
+		return ""
+	}
 	if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") || strings.HasPrefix(low, "mailto:") || strings.HasPrefix(low, "tel:") || strings.HasPrefix(low, "#") {
 		return u
 	}
-	if !strings.ContainsRune(low, ':') {
+	colon := strings.IndexByte(low, ':')
+	if colon < 0 {
+		return u
+	}
+	sep := strings.IndexAny(low, "/?#")
+	if sep >= 0 && sep < colon {
 		return u
 	}
 	return ""
@@ -7018,18 +7433,70 @@ func svgImageMIME(format string) string {
 	return ""
 }
 
-// svgFontFamilyValue 为含东亚字符的纯西文字族追加兼容中文回退字族
+// svgFontFamilyValue 为SVG文本字族按字体风格与中英文语境附加通用跨平台回退字体栈
 // 入参: family 原始字体族名, text 文本内容
 // 返回: string SVG font-family属性值
 func svgFontFamilyValue(family, text string) string {
-	if cjk := cjkFamilyForLatinFont(family); cjk != "" {
-		for _, r := range text {
-			if isCJKRune(r) {
-				return family + ", " + cjk
-			}
+	fam := strings.TrimSpace(family)
+	if fam == "" {
+		return ""
+	}
+	low := strings.ToLower(fam)
+	if strings.Contains(low, "sans-serif") || strings.Contains(low, "serif") || strings.Contains(low, "monospace") || strings.Contains(low, "cursive") || strings.Contains(low, "fantasy") {
+		return fam
+	}
+	hasCJK := false
+	for _, r := range text {
+		if isCJKRune(r) {
+			hasCJK = true
+			break
 		}
 	}
-	return family
+	isMono := strings.Contains(low, "mono") || strings.Contains(low, "consolas") || strings.Contains(low, "courier") || strings.Contains(low, "menlo") || strings.Contains(low, "monaco") || strings.Contains(low, "fira code") || strings.Contains(low, "source code") || strings.Contains(low, "lucida console")
+	isCJKSerif := strings.Contains(low, "simsun") || strings.Contains(low, "song") || strings.Contains(fam, "宋") || strings.Contains(low, "ming") || strings.Contains(low, "kaiti") || strings.Contains(fam, "楷") || strings.Contains(low, "fangsong") || strings.Contains(fam, "仿宋")
+	isCJKSans := strings.Contains(low, "yahei") || strings.Contains(fam, "雅黑") || strings.Contains(low, "simhei") || strings.Contains(fam, "黑体") || strings.Contains(low, "pingfang") || strings.Contains(fam, "苹方") || strings.Contains(low, "dengxian") || strings.Contains(fam, "等线") || strings.Contains(low, "noto sans cjk") || strings.Contains(low, "source han sans") || strings.Contains(low, "hiragino")
+	isLatinSerif := strings.Contains(low, "times") || strings.Contains(low, "georgia") || strings.Contains(low, "cambria") || strings.Contains(low, "garamond") || strings.Contains(low, "palatino") || strings.Contains(low, "book antiqua") || strings.Contains(low, "didot") || strings.Contains(low, "bodoni")
+	var stack []string
+	if isMono {
+		stack = []string{"ui-monospace", "Consolas", "Menlo", "Monaco", `"Courier New"`, "monospace"}
+	} else if isCJKSerif {
+		if strings.Contains(low, "kaiti") || strings.Contains(fam, "楷") {
+			stack = []string{`"KaiTi"`, `"Kaiti SC"`, `"STKaiti"`, `"Noto Serif CJK SC"`, "serif"}
+		} else if strings.Contains(low, "fangsong") || strings.Contains(fam, "仿宋") {
+			stack = []string{`"FangSong"`, `"STFangsong"`, `"Songti SC"`, `"Noto Serif CJK SC"`, "serif"}
+		} else {
+			stack = []string{`"SimSun"`, `"Songti SC"`, `"Noto Serif CJK SC"`, `"Source Han Serif SC"`, "serif"}
+		}
+	} else if isLatinSerif {
+		if hasCJK {
+			if cjk := cjkFamilyForLatinFont(fam); cjk != "" {
+				stack = append(stack, cjk)
+			}
+			stack = append(stack, `"SimSun"`, `"Songti SC"`, `"Noto Serif CJK SC"`, "Georgia", `"Times New Roman"`, "serif")
+		} else {
+			stack = []string{"Georgia", `"Times New Roman"`, "serif"}
+		}
+	} else if isCJKSans || hasCJK {
+		if cjk := cjkFamilyForLatinFont(fam); cjk != "" {
+			stack = append(stack, cjk)
+		}
+		stack = append(stack, `"PingFang SC"`, `"Microsoft YaHei"`, `"Hiragino Sans GB"`, `"Noto Sans CJK SC"`, `"Source Han Sans SC"`, "sans-serif")
+	} else {
+		stack = []string{"system-ui", "-apple-system", `"Segoe UI"`, "Roboto", `"Helvetica Neue"`, "Arial", "sans-serif"}
+	}
+	var sb strings.Builder
+	sb.WriteString(fam)
+	seen := map[string]bool{strings.ToLower(strings.Trim(fam, `"'`)): true}
+	for _, s := range stack {
+		norm := strings.ToLower(strings.Trim(s, `"'`))
+		if seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		sb.WriteString(", ")
+		sb.WriteString(s)
+	}
+	return sb.String()
 }
 
 // svgSpreadMethodAttr 将强类型gfxgo.SpreadMode映射为SVG渐变spreadMethod属性
@@ -7077,6 +7544,13 @@ func svgFilterPadding(eff *SceneEffects, strokePad float64) float64 {
 	if is := eff.InnerShadow; is != nil {
 		if v := math.Abs(is.Dist) + is.Blur*3.0 + 8.0; v > pad {
 			pad = v
+		}
+	}
+	for _, op := range eff.DAGOps {
+		if op.Kind == "alphaOutset" && op.Radius > 0 {
+			if v := op.Radius*2.0 + 4.0; v > pad {
+				pad = v
+			}
 		}
 	}
 	return pad
@@ -7256,7 +7730,7 @@ func estimateElementsBoundsDepth(elems []SceneElement, fonts *fontCatalog, depth
 }
 
 // renderRendererPages 复用Fork与共享缓存多核并发渲染指定页码，统一预解析共享*fontCatalog校验页数并在所有Worker间复用
-// 入参: r 渲染器实例, ctx 取消Context, pages 目标0基页码列表（空切片表示全部页）, workers 页面并发Worker数（<=0时自动按CPU核数选择）, overrideCache 可选共享字体缓存, overrideFonts 覆盖字体选项指针, overrideWarn 覆盖诊断回调, createOnWarnOnly 无基准目录且仅覆盖诊断时是否新建字体目录, renderOne 接收共享字体、诊断回调与多Worker标志的单页渲染函数, fn 串行安全结果回调函数
+// 入参: r 渲染器实例, ctx 取消上下文, pages 目标0基页码列表（空切片表示全部页）, workers 页面并发Worker数（<=0时自动按CPU核数选择）, overrideCache 可选共享字体缓存, overrideFonts 覆盖字体选项指针, overrideWarn 覆盖诊断回调, createOnWarnOnly 无基准目录且仅覆盖诊断时是否新建字体目录, renderOne 接收共享字体、诊断回调与多Worker标志的单页渲染函数, fn 串行安全结果回调函数
 // 返回: error 参数、关闭、越界、取消或首个渲染/回调错误
 func renderRendererPages[T any](r *Renderer, ctx context.Context, pages []int, workers int, overrideCache *FontCache, overrideFonts *FontOptions, overrideWarn WarningFunc, createOnWarnOnly bool, renderOne func(context.Context, *Renderer, int, *fontCatalog, WarningFunc, bool) (T, error), fn func(int, T) error) error {
 	if fn == nil {
@@ -7279,7 +7753,10 @@ func renderRendererPages[T any](r *Renderer, ctx context.Context, pages []int, w
 		defer rd.releaseRead()
 	}
 	baseOpts, baseWarn := r.baseFontSettings(baseFonts)
-	effFonts, effWarn := resolveOverrideFontsWithCache(baseFonts, baseOpts, baseWarn, overrideCache, overrideFonts, overrideWarn, createOnWarnOnly)
+	effFonts, effWarn, err := resolveOverrideFontsWithCache(baseFonts, baseOpts, baseWarn, overrideCache, overrideFonts, overrideWarn, createOnWarnOnly)
+	if err != nil {
+		return err
+	}
 	var totalPages int
 	if rd != nil {
 		totalPages, err = rd.provider.pageCount(ctx, effFonts)
@@ -7576,7 +8053,7 @@ func (s *PageScene) AddSignatureLine(spec SignatureLineSpec, opts ...FontOptions
 }
 
 // PageText 提取并返回指定0基页码的结构化页面文本与定位片段并在关闭后返回os.ErrClosed
-// 入参: ctx 取消Context, index 0基页码索引
+// 入参: ctx 取消上下文, index 0基页码索引
 // 返回: *PageText 结构化页面文本, error 关闭、越界、取消或提取错误
 func (r *Reader) PageText(ctx context.Context, index int) (*PageText, error) {
 	if !r.acquireRead() {
@@ -7608,6 +8085,7 @@ func (r *Renderer) Close() error {
 	r.mu.Lock()
 	r.closed = true
 	r.pngEncoder = nil
+	r.flowCache = nil
 	r.mu.Unlock()
 	r.fontBlobMu.Lock()
 	r.publicFontBlobs = nil
@@ -7615,19 +8093,23 @@ func (r *Renderer) Close() error {
 	return nil
 }
 
-// ClearCache 清空渲染器内部的位图解码缓存、Region编译场景缓存与对外字体隔离缓冲
+// ClearCache 清空渲染器内部的位图解码缓存、Region编译场景缓存、流式导出快照缓存与对外字体隔离缓冲
 func (r *Renderer) ClearCache() {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
 	imgCache := r.imgCache
+	flowCache := r.flowCache
 	if r.sceneCache != nil {
 		r.sceneCache.clear()
 	}
 	r.mu.Unlock()
 	if imgCache != nil {
 		imgCache.clear()
+	}
+	if flowCache != nil {
+		flowCache.clear()
 	}
 	r.fontBlobMu.Lock()
 	r.publicFontBlobs = nil
@@ -7689,7 +8171,7 @@ func (r *Renderer) clonePublicFontData(raw []byte) []byte {
 }
 
 // Fork 克隆共享只读Reader或场景切片、字体目录、图像解码缓存与编译场景缓存的并发安全工作渲染器
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: *Renderer 克隆后的工作渲染器实例, error 参数、关闭或取消错误
 func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
 	if r == nil {
@@ -7709,6 +8191,7 @@ func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
 	fonts := r.fonts
 	imgCache := r.imgCache
 	sceneCache := r.sceneCache
+	flowCache := r.flowCache
 	r.mu.Unlock()
 	if closed || (rd == nil && scenes == nil) || (rd != nil && rd.isClosed()) {
 		return nil, os.ErrClosed
@@ -7720,12 +8203,13 @@ func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
 		fonts:      fonts,
 		imgCache:   imgCache,
 		sceneCache: sceneCache,
+		flowCache:  flowCache,
 		pngEncoder: gfxgo.NewPNGEncoder(),
 	}, nil
 }
 
 // PageCount 返回当前文档或场景集合总页数
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: int 文档总页数, error 关闭、取消或解析错误
 func (r *Renderer) PageCount(ctx context.Context) (int, error) {
 	rd, sceneCount, fonts, _, err := r.state()
@@ -7749,7 +8233,7 @@ func (r *Renderer) PageCount(ctx context.Context) (int, error) {
 }
 
 // PageSize 返回指定0基页码的逻辑页面宽高（单位pt）
-// 入参: ctx 取消Context, index 0基页码索引
+// 入参: ctx 取消上下文, index 0基页码索引
 // 返回: float64 页面宽度pt, float64 页面高度pt, error 关闭、越界或取消错误
 func (r *Renderer) PageSize(ctx context.Context, index int) (float64, float64, error) {
 	rd, _, fonts, _, err := r.state()
@@ -7780,7 +8264,7 @@ func (r *Renderer) PageSize(ctx context.Context, index int) (float64, float64, e
 }
 
 // loadPageScene 从底层Reader或内存场景切片安全获取指定0基页码的场景对象
-// 入参: ctx 取消Context, rd 只读阅读器, index 0基页码索引, fonts 生效字体目录
+// 入参: ctx 取消上下文, rd 只读阅读器, index 0基页码索引, fonts 生效字体目录
 // 返回: *PageScene 页面场景, bool 是否来自共享缓存, error 越界、取消或构建错误
 func (r *Renderer) loadPageScene(ctx context.Context, rd *Reader, index int, fonts *fontCatalog) (*PageScene, bool, error) {
 	sc, shared, _, err := r.loadPageSceneWithGen(ctx, rd, index, fonts)
@@ -7788,7 +8272,7 @@ func (r *Renderer) loadPageScene(ctx context.Context, rd *Reader, index int, fon
 }
 
 // loadPageSceneWithGen 加载页面场景并在读场景时原子捕获编译场景缓存代次以防在途编译覆盖后续SetPageScene/ClearCache
-// 入参: ctx 取消Context, rd 只读阅读器, index 0基页码索引, fonts 生效字体目录
+// 入参: ctx 取消上下文, rd 只读阅读器, index 0基页码索引, fonts 生效字体目录
 // 返回: *PageScene 页面场景, bool 是否来自共享缓存, uint64 捕获的场景缓存代次, error 越界、取消或构建错误
 func (r *Renderer) loadPageSceneWithGen(ctx context.Context, rd *Reader, index int, fonts *fontCatalog) (*PageScene, bool, uint64, error) {
 	if rd != nil {
@@ -7813,8 +8297,24 @@ func (r *Renderer) loadPageSceneWithGen(ctx context.Context, rd *Reader, index i
 	return sc, true, gen, nil
 }
 
+// effectiveSceneOutlineMode 解析当前Renderer与底层Reader生效的字形轮廓物化模式
+// 入参: rd 可选底层只读阅读器
+// 返回: SceneOutlineMode 生效的字形轮廓物化模式
+func (r *Renderer) effectiveSceneOutlineMode(rd *Reader) SceneOutlineMode {
+	r.mu.Lock()
+	opts := r.opts
+	r.mu.Unlock()
+	if opts.SceneOutlineMode != SceneOutlineAuto {
+		return opts.SceneOutlineMode
+	}
+	if rd != nil {
+		return rd.sceneOutlineMode
+	}
+	return SceneOutlineAuto
+}
+
 // pageSceneCore 内部构建指定0基页码的矢量语义场景并按需惰性物化字形轮廓
-// 入参: ctx 取消Context, index 0基页码索引, materializeOutlines 是否物化公开SceneGlyph.Outline
+// 入参: ctx 取消上下文, index 0基页码索引, materializeOutlines 是否物化公开SceneGlyph.Outline
 // 返回: *PageScene 单页统一矢量语义场景, error 关闭、越界、取消或构建错误
 func (r *Renderer) pageSceneCore(ctx context.Context, index int, materializeOutlines bool) (*PageScene, error) {
 	rd, _, fonts, _, err := r.state()
@@ -7843,38 +8343,124 @@ func (r *Renderer) pageSceneCore(ctx context.Context, index int, materializeOutl
 	return scene, nil
 }
 
-// PageScene 构建并返回指定0基页码的统一矢量语义场景
-// 入参: ctx 取消Context, index 0基页码索引
-// 返回: *PageScene 单页统一矢量语义场景, error 关闭、越界、取消或构建错误
+// PageScene 构建并返回指定0基页码的统一矢量语义场景独立深拷贝副本（受RenderOptions.SceneOutlineMode控制轮廓按需物化）
+// 入参: ctx 取消上下文, index 0基页码索引
+// 返回: *PageScene 单页统一矢量语义场景独立副本, error 关闭、越界、取消或构建错误
 func (r *Renderer) PageScene(ctx context.Context, index int) (*PageScene, error) {
-	return r.pageSceneCore(ctx, index, true)
+	rd, _, fonts, _, err := r.state()
+	if err != nil {
+		return nil, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	scene, _, err := r.loadPageScene(ctx, rd, index, fonts)
+	if err != nil {
+		return nil, err
+	}
+	var blobClone func([]byte) []byte
+	if rd != nil {
+		blobClone = rd.clonePublicFontData
+	} else {
+		blobClone = r.clonePublicFontData
+	}
+	materialize := r.effectiveSceneOutlineMode(rd) != SceneOutlineSkip
+	return clonePageSceneForPublic(scene, true, materialize, blobClone), nil
 }
 
-// presentationReaderOptions 合并Renderer覆盖的Fonts与Warning配置生成Presentation渲染选项
+// ViewPageScene 以零拷贝只读视图方式将指定0基页码的页面场景安全传递给回调函数并在回调执行期间持有底层Reader读引用计数防并发Close
+// 回调中收到的*PageScene及其图元、图像Data与只读字体字节严禁修改，且不得保留引用逃逸到回调之外
+// 入参: ctx 取消上下文, pageIndex 0基页码索引, fn 只读场景访问回调函数
+// 返回: error 关闭、越界、取消、构建或回调返回的错误
+func (r *Renderer) ViewPageScene(ctx context.Context, pageIndex int, fn func(*PageScene) error) error {
+	if fn == nil {
+		return fmt.Errorf("%w: nil callback", ErrNilArgument)
+	}
+	rd, _, fonts, _, err := r.state()
+	if err != nil {
+		return err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	mode := r.effectiveSceneOutlineMode(rd)
+	if rd != nil {
+		if !rd.acquireRead() {
+			return os.ErrClosed
+		}
+		defer rd.releaseRead()
+		if rd.provider == nil {
+			return os.ErrClosed
+		}
+		var scene *PageScene
+		var serr error
+		if fonts == rd.fonts {
+			scene, serr = rd.getOrBuildPageScene(ctx, pageIndex)
+		} else {
+			scene, serr = rd.provider.pageScene(ctx, pageIndex, fonts)
+		}
+		if serr != nil {
+			return serr
+		}
+		if mode == SceneOutlineAlways {
+			scene = materializePageSceneOutlinesWithFontBlobs(scene, true, rd.clonePublicFontData)
+		}
+		return fn(scene)
+	}
+	sc, serr := r.sceneAt(pageIndex)
+	if serr != nil {
+		return serr
+	}
+	if mode == SceneOutlineAlways {
+		sc = materializePageSceneOutlinesWithFontBlobs(sc, true, r.clonePublicFontData)
+	}
+	return fn(sc)
+}
+
+// presentationReaderOptions 合并Renderer覆盖的FontCache、Fonts、SceneOutlineMode与Warning配置生成Presentation渲染选项
 // 入参: rd 底层只读阅读器
-// 返回: []ReaderOption 合并后的字体与诊断配置切片
-func (r *Renderer) presentationReaderOptions(rd *Reader) []ReaderOption {
+// 返回: []ReaderOption 合并后的渲染配置切片, error FontCache已关闭时返回os.ErrClosed
+func (r *Renderer) presentationReaderOptions(rd *Reader) ([]ReaderOption, error) {
 	r.mu.Lock()
 	rOpts := r.opts
 	r.mu.Unlock()
-	fontOpts := rd.fontOpts
-	if rOpts.Fonts != nil {
-		fontOpts = cloneFontOptions(*rOpts.Fonts)
+	opts := make([]ReaderOption, 0, 4)
+	if rOpts.FontCache != nil {
+		if rOpts.FontCache.catalogFor(nil) == nil {
+			return nil, os.ErrClosed
+		}
+		opts = append(opts, WithFontCache(rOpts.FontCache))
+	} else if rOpts.Fonts != nil {
+		opts = append(opts, WithFonts(cloneFontOptions(*rOpts.Fonts)))
+	} else if rd.fontCache != nil {
+		if rd.fontCache.catalogFor(nil) == nil {
+			return nil, os.ErrClosed
+		}
+		opts = append(opts, WithFontCache(rd.fontCache))
+	} else {
+		opts = append(opts, WithFonts(rd.fontOpts))
 	}
 	warn := rd.warning
 	if rOpts.Warning != nil {
 		warn = rOpts.Warning
 	}
-	opts := make([]ReaderOption, 0, 2)
-	opts = append(opts, WithFonts(fontOpts))
 	if warn != nil {
 		opts = append(opts, WithWarning(warn))
 	}
-	return opts
+	if mode := r.effectiveSceneOutlineMode(rd); mode != SceneOutlineAuto {
+		opts = append(opts, WithSceneOutlineMode(mode))
+	}
+	return opts, nil
 }
 
 // NotesPageScene 构建并返回PPTX指定0基幻灯片的演讲者备注页统一矢量语义场景
-// 入参: ctx 取消Context, slideIdx 0基幻灯片索引
+// 入参: ctx 取消上下文, slideIdx 0基幻灯片索引
 // 返回: *PageScene 备注页统一矢量语义场景, error 关闭、格式、越界或取消错误
 func (r *Renderer) NotesPageScene(ctx context.Context, slideIdx int) (*PageScene, error) {
 	rd, _, _, _, err := r.state()
@@ -7890,19 +8476,26 @@ func (r *Renderer) NotesPageScene(ctx context.Context, slideIdx int) (*PageScene
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	presOpts, err := r.presentationReaderOptions(rd)
+	if err != nil {
+		return nil, err
+	}
 	pres, err := rd.PresentationContext(ctx)
 	if err != nil {
 		return nil, err
 	}
-	scene, err := pres.NotesPageScene(ctx, slideIdx, r.presentationReaderOptions(rd)...)
+	scene, err := pres.NotesPageScene(ctx, slideIdx, presOpts...)
 	if err != nil {
 		return nil, err
+	}
+	if r.effectiveSceneOutlineMode(rd) == SceneOutlineSkip {
+		return scene, nil
 	}
 	return materializePageSceneOutlines(scene, false), nil
 }
 
 // HandoutPageScene 将PPTX指定幻灯片索引列表按1/2/3/4/6/9格拼版构建单张讲义统一矢量语义场景
-// 入参: ctx 取消Context, slideIndices 待拼版的0基幻灯片索引列表, slidesPerPage 每页格数(1/2/3/4/6/9)
+// 入参: ctx 取消上下文, slideIndices 待拼版的0基幻灯片索引列表, slidesPerPage 每页格数(1/2/3/4/6/9)
 // 返回: *PageScene 讲义拼版统一矢量语义场景, error 关闭、格式、格数、越界或取消错误
 func (r *Renderer) HandoutPageScene(ctx context.Context, slideIndices []int, slidesPerPage int) (*PageScene, error) {
 	rd, _, _, _, err := r.state()
@@ -7918,19 +8511,26 @@ func (r *Renderer) HandoutPageScene(ctx context.Context, slideIndices []int, sli
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	presOpts, err := r.presentationReaderOptions(rd)
+	if err != nil {
+		return nil, err
+	}
 	pres, err := rd.PresentationContext(ctx)
 	if err != nil {
 		return nil, err
 	}
-	scene, err := pres.HandoutPageScene(ctx, slideIndices, slidesPerPage, r.presentationReaderOptions(rd)...)
+	scene, err := pres.HandoutPageScene(ctx, slideIndices, slidesPerPage, presOpts...)
 	if err != nil {
 		return nil, err
+	}
+	if r.effectiveSceneOutlineMode(rd) == SceneOutlineSkip {
+		return scene, nil
 	}
 	return materializePageSceneOutlines(scene, false), nil
 }
 
 // HandoutPageSceneWithOrder 将PPTX指定幻灯片索引列表按指定横向或纵向排布顺序拼版构建单张讲义统一矢量语义场景
-// 入参: ctx 取消Context, slideIndices 待拼版的0基幻灯片索引列表, slidesPerPage 每页格数(1/2/3/4/6/9), order 排布顺序("horizontal"或"vertical")
+// 入参: ctx 取消上下文, slideIndices 待拼版的0基幻灯片索引列表, slidesPerPage 每页格数(1/2/3/4/6/9), order 排布顺序("horizontal"或"vertical")
 // 返回: *PageScene 讲义拼版统一矢量语义场景, error 关闭、格式、格数、越界或取消错误
 func (r *Renderer) HandoutPageSceneWithOrder(ctx context.Context, slideIndices []int, slidesPerPage int, order string) (*PageScene, error) {
 	rd, _, _, _, err := r.state()
@@ -7946,19 +8546,26 @@ func (r *Renderer) HandoutPageSceneWithOrder(ctx context.Context, slideIndices [
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	presOpts, err := r.presentationReaderOptions(rd)
+	if err != nil {
+		return nil, err
+	}
 	pres, err := rd.PresentationContext(ctx)
 	if err != nil {
 		return nil, err
 	}
-	scene, err := pres.HandoutPageSceneWithOrder(ctx, slideIndices, slidesPerPage, order, r.presentationReaderOptions(rd)...)
+	scene, err := pres.HandoutPageSceneWithOrder(ctx, slideIndices, slidesPerPage, order, presOpts...)
 	if err != nil {
 		return nil, err
+	}
+	if r.effectiveSceneOutlineMode(rd) == SceneOutlineSkip {
+		return scene, nil
 	}
 	return materializePageSceneOutlines(scene, false), nil
 }
 
 // PageText 提取并返回指定0基页码的结构化页面文本与定位片段
-// 入参: ctx 取消Context, index 0基页码索引
+// 入参: ctx 取消上下文, index 0基页码索引
 // 返回: *PageText 结构化页面文本, error 关闭、越界、取消或提取错误
 func (r *Renderer) PageText(ctx context.Context, index int) (*PageText, error) {
 	scene, err := r.pageSceneCore(ctx, index, false)
@@ -7969,7 +8576,7 @@ func (r *Renderer) PageText(ctx context.Context, index int) (*PageText, error) {
 }
 
 // compileSceneForPage 在Region局部瓦片渲染模式下按(page,scale,fontCatalog,limits)复用4槽LRU已编译*gfxgo.Scene
-// 入参: ctx 取消Context, index 0基页码索引, page 页面矢量场景, effOpts 生效渲染选项, fonts 生效字体目录, warn 生效诊断回调, imgCache 共享图像缓存
+// 入参: ctx 取消上下文, index 0基页码索引, page 页面矢量场景, effOpts 生效渲染选项, fonts 生效字体目录, warn 生效诊断回调, imgCache 共享图像缓存
 // 返回: *gfxgo.Scene 已编译不可变场景（非Region模式返回nil交由常规路径编译）, error 视口、限制、取消或编译错误
 func (r *Renderer) compileSceneForPage(ctx context.Context, index int, page *PageScene, sceneGen uint64, effOpts RenderOptions, fonts *fontCatalog, warn WarningFunc, imgCache *renderImageCache) (*gfxgo.Scene, error) {
 	if effOpts.Region == nil {
@@ -8013,7 +8620,7 @@ func (r *Renderer) compileSceneForPage(ctx context.Context, index int, page *Pag
 }
 
 // RenderPage 使用默认渲染选项将指定页码光栅化为*image.RGBA图像
-// 入参: ctx 取消Context, index 0基页码索引
+// 入参: ctx 取消上下文, index 0基页码索引
 // 返回: *image.RGBA 光栅化像素图像, error 关闭、越界、取消或渲染错误
 func (r *Renderer) RenderPage(ctx context.Context, index int) (*image.RGBA, error) {
 	rd, _, fonts, imgCache, err := r.state()
@@ -8039,7 +8646,7 @@ func (r *Renderer) RenderPage(ctx context.Context, index int) (*image.RGBA, erro
 }
 
 // renderPageWithFonts 使用已解析的共享字体目录与诊断回调光栅化指定页码为*image.RGBA
-// 入参: ctx 取消Context, index 0基页码索引, effOpts 合并后的有效渲染选项, fonts 共享字体目录, warn 生效诊断回调
+// 入参: ctx 取消上下文, index 0基页码索引, effOpts 合并后的有效渲染选项, fonts 共享字体目录, warn 生效诊断回调
 // 返回: *image.RGBA 光栅化像素图像, error 关闭、越界、取消或渲染错误
 func (r *Renderer) renderPageWithFonts(ctx context.Context, index int, effOpts RenderOptions, fonts *fontCatalog, warn WarningFunc) (*image.RGBA, error) {
 	rd, _, _, imgCache, err := r.state()
@@ -8064,7 +8671,7 @@ func (r *Renderer) renderPageWithFonts(ctx context.Context, index int, effOpts R
 }
 
 // RenderPageWithOptions 使用覆盖渲染选项将指定页码光栅化为*image.RGBA图像（非零字段覆盖默认配置，零值字段继承构造时默认配置）
-// 入参: ctx 取消Context, index 0基页码索引, opts 覆盖渲染选项
+// 入参: ctx 取消上下文, index 0基页码索引, opts 覆盖渲染选项
 // 返回: *image.RGBA 光栅化像素图像, error 关闭、越界、取消或渲染错误
 func (r *Renderer) RenderPageWithOptions(ctx context.Context, index int, opts RenderOptions) (*image.RGBA, error) {
 	_, _, baseFonts, _, err := r.state()
@@ -8072,12 +8679,15 @@ func (r *Renderer) RenderPageWithOptions(ctx context.Context, index int, opts Re
 		return nil, err
 	}
 	effOpts := r.mergeOptions(opts)
-	fonts, warn := r.fontsFor(opts, baseFonts)
+	fonts, warn, err := r.fontsFor(opts, baseFonts)
+	if err != nil {
+		return nil, err
+	}
 	return r.renderPageWithFonts(ctx, index, effOpts, fonts, warn)
 }
 
 // RenderPagePNG 将指定页码分带流式渲染并直连无损PNG编码器写入输出流
-// 入参: ctx 取消Context, index 0基页码索引, w 目标PNG输出流
+// 入参: ctx 取消上下文, index 0基页码索引, w 目标PNG输出流
 // 返回: error 参数、关闭、越界、取消、渲染或写入错误
 func (r *Renderer) RenderPagePNG(ctx context.Context, index int, w io.Writer) error {
 	if w == nil {
@@ -8110,7 +8720,7 @@ func (r *Renderer) RenderPagePNG(ctx context.Context, index int, w io.Writer) er
 }
 
 // renderPagePNGWithFonts 使用已解析的共享字体目录与诊断回调分带流式渲染并编码指定页码为PNG
-// 入参: ctx 取消Context, index 0基页码索引, w 目标PNG输出流, effOpts 合并后的有效渲染选项, fonts 共享字体目录, warn 生效诊断回调
+// 入参: ctx 取消上下文, index 0基页码索引, w 目标PNG输出流, effOpts 合并后的有效渲染选项, fonts 共享字体目录, warn 生效诊断回调
 // 返回: error 参数、关闭、越界、取消、渲染或写入错误
 func (r *Renderer) renderPagePNGWithFonts(ctx context.Context, index int, w io.Writer, effOpts RenderOptions, fonts *fontCatalog, warn WarningFunc) error {
 	if w == nil {
@@ -8141,7 +8751,7 @@ func (r *Renderer) renderPagePNGWithFonts(ctx context.Context, index int, w io.W
 }
 
 // RenderPagePNGWithOptions 使用覆盖渲染选项将指定页码分带流式渲染并编码为无损PNG写入输出流（非零字段覆盖默认配置，零值字段继承构造时默认配置）
-// 入参: ctx 取消Context, index 0基页码索引, w 目标PNG输出流, opts 覆盖渲染选项
+// 入参: ctx 取消上下文, index 0基页码索引, w 目标PNG输出流, opts 覆盖渲染选项
 // 返回: error 参数、关闭、越界、取消、渲染或写入错误
 func (r *Renderer) RenderPagePNGWithOptions(ctx context.Context, index int, w io.Writer, opts RenderOptions) error {
 	if w == nil {
@@ -8152,12 +8762,15 @@ func (r *Renderer) RenderPagePNGWithOptions(ctx context.Context, index int, w io
 		return err
 	}
 	effOpts := r.mergeOptions(opts)
-	fonts, warn := r.fontsFor(opts, baseFonts)
+	fonts, warn, err := r.fontsFor(opts, baseFonts)
+	if err != nil {
+		return err
+	}
 	return r.renderPagePNGWithFonts(ctx, index, w, effOpts, fonts, warn)
 }
 
 // RenderPagesPNG 复用Fork与共享缓存多核并发渲染指定页码（pages为空时渲染全部页）并串行回调输出PNG字节
-// 入参: ctx 取消Context, pages 目标0基页码列表（空切片表示全部页）, workers 页面并发Worker数（<=0时自动按CPU核数选择）, fn 串行安全的结果回调函数
+// 入参: ctx 取消上下文, pages 目标0基页码列表（空切片表示全部页）, workers 页面并发Worker数（<=0时自动按CPU核数选择）, fn 串行安全的结果回调函数
 // 返回: error 参数、关闭、越界、取消或首个渲染/回调错误
 func (r *Renderer) RenderPagesPNG(ctx context.Context, pages []int, workers int, fn func(page int, pngData []byte) error) error {
 	return renderRendererPages(r, ctx, pages, workers, nil, nil, nil, false, func(c context.Context, wr *Renderer, p int, _ *fontCatalog, _ WarningFunc, _ bool) ([]byte, error) {
@@ -8170,7 +8783,7 @@ func (r *Renderer) RenderPagesPNG(ctx context.Context, pages []int, workers int,
 }
 
 // RenderPagesPNGWithOptions 复用Fork与共享缓存按覆盖选项多核并发渲染指定页码并串行回调输出PNG字节
-// 入参: ctx 取消Context, pages 目标0基页码列表（空切片表示全部页）, workers 页面并发Worker数（<=0时自动按CPU核数选择）, opts 本次覆盖渲染选项, fn 串行安全的结果回调函数
+// 入参: ctx 取消上下文, pages 目标0基页码列表（空切片表示全部页）, workers 页面并发Worker数（<=0时自动按CPU核数选择）, opts 本次覆盖渲染选项, fn 串行安全的结果回调函数
 // 返回: error 参数、关闭、越界、取消或首个渲染/回调错误
 func (r *Renderer) RenderPagesPNGWithOptions(ctx context.Context, pages []int, workers int, opts RenderOptions, fn func(page int, pngData []byte) error) error {
 	return renderRendererPages(r, ctx, pages, workers, opts.FontCache, opts.Fonts, opts.Warning, true, func(c context.Context, wr *Renderer, p int, fonts *fontCatalog, warn WarningFunc, multiWorker bool) ([]byte, error) {
@@ -8187,7 +8800,7 @@ func (r *Renderer) RenderPagesPNGWithOptions(ctx context.Context, pages []int, w
 }
 
 // RenderPagesJPEG 复用Fork与共享缓存多核并发渲染指定页码（pages为空时渲染全部页）并串行回调输出白底JPEG字节
-// 入参: ctx 取消Context, pages 目标0基页码列表（空切片表示全部页）, workers 页面并发Worker数（<=0时自动按CPU核数选择）, quality JPEG压缩质量(1..100，非正值采用默认值), fn 串行安全的结果回调函数
+// 入参: ctx 取消上下文, pages 目标0基页码列表（空切片表示全部页）, workers 页面并发Worker数（<=0时自动按CPU核数选择）, quality JPEG压缩质量(1..100，非正值采用默认值), fn 串行安全的结果回调函数
 // 返回: error 参数、关闭、越界、取消或首个渲染/回调错误
 func (r *Renderer) RenderPagesJPEG(ctx context.Context, pages []int, workers int, quality int, fn func(page int, jpegData []byte) error) error {
 	return renderRendererPages(r, ctx, pages, workers, nil, nil, nil, false, func(c context.Context, wr *Renderer, p int, _ *fontCatalog, _ WarningFunc, _ bool) ([]byte, error) {
@@ -8200,7 +8813,7 @@ func (r *Renderer) RenderPagesJPEG(ctx context.Context, pages []int, workers int
 }
 
 // RenderPagesJPEGWithOptions 复用Fork与共享缓存按覆盖选项多核并发渲染指定页码并串行回调输出白底JPEG字节
-// 入参: ctx 取消Context, pages 目标0基页码列表（空切片表示全部页）, workers 页面并发Worker数（<=0时自动按CPU核数选择）, quality JPEG压缩质量(1..100，非正值优先采用opts.JPEGQuality并回退默认值), opts 本次覆盖渲染选项, fn 串行安全的结果回调函数
+// 入参: ctx 取消上下文, pages 目标0基页码列表（空切片表示全部页）, workers 页面并发Worker数（<=0时自动按CPU核数选择）, quality JPEG压缩质量(1..100，非正值优先采用opts.JPEGQuality并回退默认值), opts 本次覆盖渲染选项, fn 串行安全的结果回调函数
 // 返回: error 参数、关闭、越界、取消或首个渲染/回调错误
 func (r *Renderer) RenderPagesJPEGWithOptions(ctx context.Context, pages []int, workers int, quality int, opts RenderOptions, fn func(page int, jpegData []byte) error) error {
 	return renderRendererPages(r, ctx, pages, workers, opts.FontCache, opts.Fonts, opts.Warning, true, func(c context.Context, wr *Renderer, p int, fonts *fontCatalog, warn WarningFunc, multiWorker bool) ([]byte, error) {
@@ -8217,7 +8830,7 @@ func (r *Renderer) RenderPagesJPEGWithOptions(ctx context.Context, pages []int, 
 }
 
 // RenderPages 复用Fork与共享缓存多核并发光栅化指定页码（pages为空时渲染全部页）并串行回调输出*image.RGBA
-// 入参: ctx 取消Context, pages 目标0基页码列表（空切片表示全部页）, workers 页面并发Worker数（<=0时自动按CPU核数选择）, fn 串行安全的结果回调函数
+// 入参: ctx 取消上下文, pages 目标0基页码列表（空切片表示全部页）, workers 页面并发Worker数（<=0时自动按CPU核数选择）, fn 串行安全的结果回调函数
 // 返回: error 参数、关闭、越界、取消或首个渲染/回调错误
 func (r *Renderer) RenderPages(ctx context.Context, pages []int, workers int, fn func(page int, img *image.RGBA) error) error {
 	return renderRendererPages(r, ctx, pages, workers, nil, nil, nil, false, func(c context.Context, wr *Renderer, p int, _ *fontCatalog, _ WarningFunc, _ bool) (*image.RGBA, error) {
@@ -8226,7 +8839,7 @@ func (r *Renderer) RenderPages(ctx context.Context, pages []int, workers int, fn
 }
 
 // RenderPagesWithOptions 复用Fork与共享缓存按覆盖选项多核并发光栅化指定页码并串行回调输出*image.RGBA
-// 入参: ctx 取消Context, pages 目标0基页码列表（空切片表示全部页）, workers 页面并发Worker数（<=0时自动按CPU核数选择）, opts 本次覆盖渲染选项, fn 串行安全的结果回调函数
+// 入参: ctx 取消上下文, pages 目标0基页码列表（空切片表示全部页）, workers 页面并发Worker数（<=0时自动按CPU核数选择）, opts 本次覆盖渲染选项, fn 串行安全的结果回调函数
 // 返回: error 参数、关闭、越界、取消或首个渲染/回调错误
 func (r *Renderer) RenderPagesWithOptions(ctx context.Context, pages []int, workers int, opts RenderOptions, fn func(page int, img *image.RGBA) error) error {
 	return renderRendererPages(r, ctx, pages, workers, opts.FontCache, opts.Fonts, opts.Warning, true, func(c context.Context, wr *Renderer, p int, fonts *fontCatalog, warn WarningFunc, multiWorker bool) (*image.RGBA, error) {
@@ -8239,7 +8852,7 @@ func (r *Renderer) RenderPagesWithOptions(ctx context.Context, pages []int, work
 }
 
 // RenderPagesSVG 复用Fork与共享缓存多核并发导出指定页码矢量SVG（pages为空时导出全部页）并串行回调输出SVG字节
-// 入参: ctx 取消Context, pages 目标0基页码列表（空切片表示全部页）, workers 页面并发Worker数（<=0时自动按CPU核数选择）, opts SVG导出选项, fn 串行安全的结果回调函数
+// 入参: ctx 取消上下文, pages 目标0基页码列表（空切片表示全部页）, workers 页面并发Worker数（<=0时自动按CPU核数选择）, opts SVG导出选项, fn 串行安全的结果回调函数
 // 返回: error 参数、关闭、越界、取消或首个导出/回调错误
 func (r *Renderer) RenderPagesSVG(ctx context.Context, pages []int, workers int, opts SVGOptions, fn func(page int, svgData []byte) error) error {
 	return renderRendererPages(r, ctx, pages, workers, opts.FontCache, opts.Fonts, opts.Warning, false, func(c context.Context, wr *Renderer, p int, fonts *fontCatalog, warn WarningFunc, _ bool) ([]byte, error) {
@@ -8252,7 +8865,7 @@ func (r *Renderer) RenderPagesSVG(ctx context.Context, pages []int, workers int,
 }
 
 // renderPageJPEGWithFonts 使用已解析的共享字体目录与诊断回调分带流式渲染并编码指定页码为白底JPEG
-// 入参: ctx 取消Context, index 0基页码索引, w 目标JPEG输出流, quality JPEG压缩质量(1..100), effOpts 合并后的有效渲染选项, fonts 共享字体目录, warn 生效诊断回调
+// 入参: ctx 取消上下文, index 0基页码索引, w 目标JPEG输出流, quality JPEG压缩质量(1..100), effOpts 合并后的有效渲染选项, fonts 共享字体目录, warn 生效诊断回调
 // 返回: error 参数、关闭、越界、取消、渲染或写入错误
 func (r *Renderer) renderPageJPEGWithFonts(ctx context.Context, index int, w io.Writer, quality int, effOpts RenderOptions, fonts *fontCatalog, warn WarningFunc) error {
 	if w == nil {
@@ -8280,7 +8893,7 @@ func (r *Renderer) renderPageJPEGWithFonts(ctx context.Context, index int, w io.
 }
 
 // RenderPageJPEG 将指定页码分带流式渲染并直连白底JPEG编码器写入输出流
-// 入参: ctx 取消Context, index 0基页码索引, w 目标JPEG输出流, quality JPEG压缩质量(1..100，非正值优先采用默认选项JPEGQuality并回退90)
+// 入参: ctx 取消上下文, index 0基页码索引, w 目标JPEG输出流, quality JPEG压缩质量(1..100，非正值优先采用默认选项JPEGQuality并回退90)
 // 返回: error 参数、关闭、越界、取消、渲染或写入错误
 func (r *Renderer) RenderPageJPEG(ctx context.Context, index int, w io.Writer, quality int) error {
 	if w == nil {
@@ -8294,7 +8907,7 @@ func (r *Renderer) RenderPageJPEG(ctx context.Context, index int, w io.Writer, q
 }
 
 // RenderPageJPEGWithOptions 使用覆盖渲染选项将指定页码分带流式渲染并编码为白底JPEG写入输出流（非零字段覆盖默认配置，零值字段继承构造时默认配置）
-// 入参: ctx 取消Context, index 0基页码索引, w 目标JPEG输出流, quality JPEG压缩质量(1..100，非正值优先采用opts.JPEGQuality并回退默认值), opts 覆盖渲染选项
+// 入参: ctx 取消上下文, index 0基页码索引, w 目标JPEG输出流, quality JPEG压缩质量(1..100，非正值优先采用opts.JPEGQuality并回退默认值), opts 覆盖渲染选项
 // 返回: error 参数、关闭、越界、取消、渲染或写入错误
 func (r *Renderer) RenderPageJPEGWithOptions(ctx context.Context, index int, w io.Writer, quality int, opts RenderOptions) error {
 	if w == nil {
@@ -8305,12 +8918,15 @@ func (r *Renderer) RenderPageJPEGWithOptions(ctx context.Context, index int, w i
 		return err
 	}
 	effOpts := r.mergeOptions(opts)
-	fonts, warn := r.fontsFor(opts, baseFonts)
+	fonts, warn, err := r.fontsFor(opts, baseFonts)
+	if err != nil {
+		return err
+	}
 	return r.renderPageJPEGWithFonts(ctx, index, w, quality, effOpts, fonts, warn)
 }
 
 // renderPageSVGWithFonts 使用已解析的共享字体目录与诊断回调将指定页码导出为高精度标准矢量SVG
-// 入参: ctx 取消Context, index 0基页码索引, w 目标SVG输出流, opts SVG导出选项, fonts 共享字体目录, warn 生效诊断回调
+// 入参: ctx 取消上下文, index 0基页码索引, w 目标SVG输出流, opts SVG导出选项, fonts 共享字体目录, warn 生效诊断回调
 // 返回: error 参数、关闭、越界、取消或导出写入错误
 func (r *Renderer) renderPageSVGWithFonts(ctx context.Context, index int, w io.Writer, opts SVGOptions, fonts *fontCatalog, warn WarningFunc) error {
 	if w == nil {
@@ -8337,7 +8953,7 @@ func (r *Renderer) renderPageSVGWithFonts(ctx context.Context, index int, w io.W
 }
 
 // RenderPageSVG 将指定页码导出为高精度标准矢量SVG写入输出流
-// 入参: ctx 取消Context, index 0基页码索引, w 目标SVG输出流, opts SVG导出选项
+// 入参: ctx 取消上下文, index 0基页码索引, w 目标SVG输出流, opts SVG导出选项
 // 返回: error 参数、关闭、越界、取消或导出写入错误
 func (r *Renderer) RenderPageSVG(ctx context.Context, index int, w io.Writer, opts SVGOptions) error {
 	if w == nil {
@@ -8347,7 +8963,10 @@ func (r *Renderer) RenderPageSVG(ctx context.Context, index int, w io.Writer, op
 	if err != nil {
 		return err
 	}
-	fonts, warn := r.fontsForSVG(opts, baseFonts)
+	fonts, warn, err := r.fontsForSVG(opts, baseFonts)
+	if err != nil {
+		return err
+	}
 	return r.renderPageSVGWithFonts(ctx, index, w, opts, fonts, warn)
 }
 
@@ -8440,6 +9059,9 @@ func (r *Renderer) mergeOptions(override RenderOptions) RenderOptions {
 	if override.Warning != nil {
 		eff.Warning = override.Warning
 	}
+	if override.SceneOutlineMode != SceneOutlineAuto {
+		eff.SceneOutlineMode = override.SceneOutlineMode
+	}
 	return eff
 }
 
@@ -8480,16 +9102,16 @@ func (r *Renderer) baseFontSettings(base *fontCatalog) (FontOptions, WarningFunc
 
 // fontsFor 按本次覆盖渲染选项复用默认字体目录或派生带新字体与诊断配置的字体目录
 // 入参: opts 覆盖渲染选项, base 渲染器默认字体目录
-// 返回: *fontCatalog 生效字体目录, WarningFunc 生效诊断回调
-func (r *Renderer) fontsFor(opts RenderOptions, base *fontCatalog) (*fontCatalog, WarningFunc) {
+// 返回: *fontCatalog 生效字体目录, WarningFunc 生效诊断回调, error FontCache已关闭错误
+func (r *Renderer) fontsFor(opts RenderOptions, base *fontCatalog) (*fontCatalog, WarningFunc, error) {
 	baseOpts, baseWarn := r.baseFontSettings(base)
 	return resolveRenderFonts(base, baseOpts, baseWarn, opts)
 }
 
 // fontsForSVG 按本次SVG导出选项复用默认字体目录或派生带新字体与诊断配置的字体目录
 // 入参: opts SVG导出选项, base 渲染器默认字体目录
-// 返回: *fontCatalog 生效字体目录, WarningFunc 生效诊断回调
-func (r *Renderer) fontsForSVG(opts SVGOptions, base *fontCatalog) (*fontCatalog, WarningFunc) {
+// 返回: *fontCatalog 生效字体目录, WarningFunc 生效诊断回调, error FontCache已关闭错误
+func (r *Renderer) fontsForSVG(opts SVGOptions, base *fontCatalog) (*fontCatalog, WarningFunc, error) {
 	baseOpts, baseWarn := r.baseFontSettings(base)
 	return resolveSVGFonts(base, baseOpts, baseWarn, opts)
 }
@@ -8788,7 +9410,7 @@ func (c *renderImageCache) putEffectBitmapLocked(key effectBitmapKey, bm *cached
 }
 
 // loadBitmapWithSumLimits 并发安全地按可选资源上限校验并经内容SHA-256摘要与singleFlight解码缓存位图
-// 入参: ctx 取消Context, data 位图原始编码字节, limits 可选渲染资源上限
+// 入参: ctx 取消上下文, data 位图原始编码字节, limits 可选渲染资源上限
 // 返回: *cachedBitmap 解码并缓存的位图条目, [32]byte 图像内容SHA-256摘要, error 解码、限额或取消错误
 func (c *renderImageCache) loadBitmapWithSumLimits(ctx context.Context, data []byte, limits *gfxgo.Limits) (*cachedBitmap, [32]byte, error) {
 	if ctx == nil {
@@ -8831,7 +9453,6 @@ func (c *renderImageCache) loadBitmapWithSumLimits(ctx context.Context, data []b
 		return bm, sum, nil
 	}
 	call, waiting := c.inflightBitmaps[sum]
-	isLeader := false
 	if waiting {
 		call.waiters++
 		c.mu.Unlock()
@@ -8839,7 +9460,6 @@ func (c *renderImageCache) loadBitmapWithSumLimits(ctx context.Context, data []b
 		workCtx, cancel := context.WithCancel(context.Background())
 		call = &bitmapFlightCall{done: make(chan struct{}), cancel: cancel, waiters: 1}
 		c.inflightBitmaps[sum] = call
-		isLeader = true
 		c.mu.Unlock()
 		go func() {
 			var bm *cachedBitmap
@@ -8856,9 +9476,7 @@ func (c *renderImageCache) loadBitmapWithSumLimits(ctx context.Context, data []b
 					call.bm = bm
 					call.err = err
 				} else {
-					call.panicked = true
-					call.panicVal = panicVal
-					call.err = errRenderCacheFlightPanicked
+					call.err = fmt.Errorf("%w: %v", errRenderCacheFlightPanicked, panicVal)
 				}
 				if c.inflightBitmaps[sum] == call {
 					delete(c.inflightBitmaps, sum)
@@ -8871,15 +9489,12 @@ func (c *renderImageCache) loadBitmapWithSumLimits(ctx context.Context, data []b
 					panicVal = r
 				}
 			}()
-			bm, err = decodeBitmapDirect(workCtx, data)
+			bm, err = decodeBitmapDirectWithLimits(workCtx, data, limits)
 			completed = true
 		}()
 	}
 	select {
 	case <-call.done:
-		if isLeader && call.panicked {
-			panic(call.panicVal)
-		}
 		if err := ctx.Err(); err != nil {
 			return nil, sum, err
 		}
@@ -8904,14 +9519,14 @@ func (c *renderImageCache) loadBitmapWithSumLimits(ctx context.Context, data []b
 }
 
 // loadBitmapWithEffects 并发安全地加载并缓存施加像素色彩特效后的位图与gfxgo表面，支持全部等待方取消时中止后台执行
-// 入参: ctx 取消Context, data 位图原始编码字节, eff 图像色彩特效配置
+// 入参: ctx 取消上下文, data 位图原始编码字节, eff 图像色彩特效配置
 // 返回: *cachedBitmap 特效处理并缓存的位图条目, error 解码或取消错误
 func (c *renderImageCache) loadBitmapWithEffects(ctx context.Context, data []byte, eff *SceneImageEffects) (*cachedBitmap, error) {
 	return c.loadBitmapWithEffectsLimits(ctx, data, eff, nil)
 }
 
 // loadBitmapWithEffectsLimits 并发安全地按可选资源上限加载并缓存施加像素色彩特效后的位图与gfxgo表面
-// 入参: ctx 取消Context, data 位图原始编码字节, eff 图像色彩特效配置, limits 可选渲染资源上限
+// 入参: ctx 取消上下文, data 位图原始编码字节, eff 图像色彩特效配置, limits 可选渲染资源上限
 // 返回: *cachedBitmap 特效处理并缓存的位图条目, error 解码、限额或取消错误
 func (c *renderImageCache) loadBitmapWithEffectsLimits(ctx context.Context, data []byte, eff *SceneImageEffects, limits *gfxgo.Limits) (*cachedBitmap, error) {
 	if ctx == nil {
@@ -8933,7 +9548,6 @@ func (c *renderImageCache) loadBitmapWithEffectsLimits(ctx context.Context, data
 		return cached, nil
 	}
 	call, waiting := c.inflightEffects[key]
-	isLeader := false
 	if waiting {
 		call.waiters++
 		c.mu.Unlock()
@@ -8941,7 +9555,6 @@ func (c *renderImageCache) loadBitmapWithEffectsLimits(ctx context.Context, data
 		workCtx, cancel := context.WithCancel(context.Background())
 		call = &bitmapFlightCall{done: make(chan struct{}), cancel: cancel, waiters: 1}
 		c.inflightEffects[key] = call
-		isLeader = true
 		c.mu.Unlock()
 		go func() {
 			var entry *cachedBitmap
@@ -8962,9 +9575,7 @@ func (c *renderImageCache) loadBitmapWithEffectsLimits(ctx context.Context, data
 						call.bm = entry
 					}
 				} else {
-					call.panicked = true
-					call.panicVal = panicVal
-					call.err = errRenderCacheFlightPanicked
+					call.err = fmt.Errorf("%w: %v", errRenderCacheFlightPanicked, panicVal)
 				}
 				if c.inflightEffects[key] == call {
 					delete(c.inflightEffects, key)
@@ -9000,9 +9611,6 @@ func (c *renderImageCache) loadBitmapWithEffectsLimits(ctx context.Context, data
 	}
 	select {
 	case <-call.done:
-		if isLeader && call.panicked {
-			panic(call.panicVal)
-		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -9074,7 +9682,7 @@ func (c *renderImageCache) loadPatternSurface(pattern string, fg, bg gfxgo.Color
 }
 
 // loadSVG 并发安全地按内容摘要、字体目录与引用计数singleFlight解析并缓存嵌入式SVG文档与桥接字体轮廓的场景
-// 入参: ctx 取消Context, data SVG原始字节, fonts 文本转轮廓采用的字体目录
+// 入参: ctx 取消上下文, data SVG原始字节, fonts 文本转轮廓采用的字体目录
 // 返回: *cachedSVGDoc 解析并缓存的SVG条目, error 解析、取消或构建错误
 func (c *renderImageCache) loadSVG(ctx context.Context, data []byte, fonts *fontCatalog) (*cachedSVGDoc, error) {
 	if ctx == nil {
@@ -9094,7 +9702,6 @@ func (c *renderImageCache) loadSVG(ctx context.Context, data []byte, fonts *font
 		return cached, nil
 	}
 	call, waiting := c.inflightSVGs[key]
-	isLeader := false
 	if waiting {
 		call.waiters++
 		c.mu.Unlock()
@@ -9102,7 +9709,6 @@ func (c *renderImageCache) loadSVG(ctx context.Context, data []byte, fonts *font
 		workCtx, cancel := context.WithCancel(context.Background())
 		call = &svgFlightCall{done: make(chan struct{}), cancel: cancel, waiters: 1}
 		c.inflightSVGs[key] = call
-		isLeader = true
 		c.mu.Unlock()
 		go func() {
 			var entry *cachedSVGDoc
@@ -9124,9 +9730,7 @@ func (c *renderImageCache) loadSVG(ctx context.Context, data []byte, fonts *font
 					call.doc = entry
 					call.err = err
 				} else {
-					call.panicked = true
-					call.panicVal = panicVal
-					call.err = errRenderCacheFlightPanicked
+					call.err = fmt.Errorf("%w: %v", errRenderCacheFlightPanicked, panicVal)
 				}
 				if c.inflightSVGs[key] == call {
 					delete(c.inflightSVGs, key)
@@ -9165,9 +9769,6 @@ func (c *renderImageCache) loadSVG(ctx context.Context, data []byte, fonts *font
 	}
 	select {
 	case <-call.done:
-		if isLeader && call.panicked {
-			panic(call.panicVal)
-		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -9186,31 +9787,98 @@ func (c *renderImageCache) loadSVG(ctx context.Context, data []byte, fonts *font
 	}
 }
 
-// writeElements 递归序列化SceneElement切片到SVG正文与defs定义区并限制最大组递归深度防止栈溢出
-// 入参: ctx 取消Context, elems 场景元素切片
-// 返回: error Context取消错误
-func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement) error {
-	if w.recursionDepth >= maxSceneGroupRecursionDepth {
-		return nil
+// warn 统一上报SVG序列化阶段的非致命诊断告警
+// 入参: stage 诊断阶段名, code 诊断代码, msg 诊断详情
+func (w *svgSceneWriter) warn(stage, code, msg string) {
+	if w == nil || w.warning == nil {
+		return
 	}
-	w.recursionDepth++
-	defer func() {
-		w.recursionDepth--
-	}()
+	w.warning(Diagnostic{Stage: stage, Code: code, Message: msg})
+}
+
+// writeElements 递归序列化SceneElement切片到SVG正文与defs定义区，触及组递归深度上限时上报诊断并继续扁平输出子树绝不静默丢弃
+// 入参: ctx 取消上下文, elems 场景元素切片
+// 返回: error 上下文取消错误
+func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement) error {
+	flattenOnly := false
+	if w.recursionDepth >= maxSceneGroupRecursionDepth {
+		if !w.depthWarned {
+			w.depthWarned = true
+			w.warn("svg", "groupDepthExceeded", fmt.Sprintf("SVG group recursion depth exceeded %d; flattening nested elements", maxSceneGroupRecursionDepth))
+		}
+		flattenOnly = true
+	} else {
+		w.recursionDepth++
+		defer func() {
+			w.recursionDepth--
+		}()
+	}
 	clipStack := make([]bool, 0, 8)
 	groupDepth := 0
+	flatGroupSkips := 0
+	anchorOpen := false
+	curAnchorKey := ""
+	closeAnchor := func() {
+		if anchorOpen {
+			w.body.WriteString(`</g>`)
+			anchorOpen = false
+			curAnchorKey = ""
+		}
+	}
+	syncAnchor := func(el SceneElement) {
+		if !w.emitAnchors {
+			return
+		}
+		if el.ShapeID == "" && el.BuildTarget == "" && el.ObjectName == "" {
+			closeAnchor()
+			return
+		}
+		hasParaIdx := strings.HasPrefix(el.BuildTarget, "p:") && el.ParagraphIndex >= 0
+		key := el.ShapeID + "\x00" + el.BuildTarget + "\x00" + el.ObjectName + "\x00" + strconv.Itoa(el.ParagraphIndex)
+		if anchorOpen && curAnchorKey == key {
+			return
+		}
+		closeAnchor()
+		w.body.WriteString(`<g class="oox-el"`)
+		if el.ShapeID != "" {
+			w.body.WriteString(` data-shape-id="`)
+			w.writeEscaped(&w.body, el.ShapeID)
+			w.body.WriteByte('"')
+		}
+		if el.BuildTarget != "" {
+			w.body.WriteString(` data-build-target="`)
+			w.writeEscaped(&w.body, el.BuildTarget)
+			w.body.WriteByte('"')
+		}
+		if el.ObjectName != "" {
+			w.body.WriteString(` data-object-name="`)
+			w.writeEscaped(&w.body, el.ObjectName)
+			w.body.WriteByte('"')
+		}
+		if hasParaIdx {
+			w.body.WriteString(` data-para-idx="`)
+			w.body.WriteString(strconv.Itoa(el.ParagraphIndex))
+			w.body.WriteByte('"')
+		}
+		w.body.WriteByte('>')
+		anchorOpen = true
+		curAnchorKey = key
+	}
 	for i := 0; i < len(elems); i++ {
 		if w.ctxErr != nil {
+			closeAnchor()
 			return w.ctxErr
 		}
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
+				closeAnchor()
 				return err
 			}
 		}
 		el := elems[i]
 		switch el.Kind {
 		case SceneElementPath:
+			syncAnchor(el)
 			if bm := gfxBlendToSVGBlend(el.BlendMode); bm != "" {
 				w.body.WriteString(`<g style="mix-blend-mode:`)
 				w.body.WriteString(bm)
@@ -9221,6 +9889,7 @@ func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement
 				w.writePath(el.Path)
 			}
 		case SceneElementText:
+			syncAnchor(el)
 			if bm := gfxBlendToSVGBlend(el.BlendMode); bm != "" {
 				w.body.WriteString(`<g style="mix-blend-mode:`)
 				w.body.WriteString(bm)
@@ -9231,6 +9900,7 @@ func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement
 				w.writeText(el.Text)
 			}
 		case SceneElementImage:
+			syncAnchor(el)
 			if bm := gfxBlendToSVGBlend(el.BlendMode); bm != "" {
 				w.body.WriteString(`<g style="mix-blend-mode:`)
 				w.body.WriteString(bm)
@@ -9241,6 +9911,7 @@ func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement
 				w.writeImage(el.Image)
 			}
 		case SceneElementClipPush:
+			closeAnchor()
 			if el.Clip != nil && !el.Clip.Path.Empty() {
 				cp := el.Clip.Path
 				if !el.Clip.Matrix.IsZero() && !el.Clip.Matrix.IsIdentity() {
@@ -9255,6 +9926,7 @@ func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement
 				clipStack = append(clipStack, false)
 			}
 		case SceneElementClipPop:
+			closeAnchor()
 			if len(clipStack) > 0 {
 				pushed := clipStack[len(clipStack)-1]
 				clipStack = clipStack[:len(clipStack)-1]
@@ -9263,6 +9935,15 @@ func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement
 				}
 			}
 		case SceneElementGroupPush:
+			closeAnchor()
+			if flattenOnly || w.recursionDepth+groupDepth >= maxSceneGroupRecursionDepth {
+				if !w.depthWarned {
+					w.depthWarned = true
+					w.warn("svg", "groupDepthExceeded", fmt.Sprintf("SVG group recursion depth exceeded %d; flattening nested elements", maxSceneGroupRecursionDepth))
+				}
+				flatGroupSkips++
+				continue
+			}
 			if el.Group != nil && svgNeedsWorldEffects(el.Group.Effects, el.Group.Matrix) && w.effectDepth < maxEffectGroupRecursionDepth {
 				endIdx := findMatchingGroupPop(elems, i)
 				subElems := elems[i+1 : endIdx]
@@ -9356,12 +10037,16 @@ func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement
 			w.body.WriteByte('>')
 			groupDepth++
 		case SceneElementGroupPop:
-			if groupDepth > 0 {
+			closeAnchor()
+			if flatGroupSkips > 0 {
+				flatGroupSkips--
+			} else if groupDepth > 0 {
 				w.body.WriteString(`</g>`)
 				groupDepth--
 			}
 		}
 	}
+	closeAnchor()
 	for groupDepth > 0 {
 		w.body.WriteString(`</g>`)
 		groupDepth--
@@ -9588,11 +10273,14 @@ func (w *svgSceneWriter) writePathData(dst *bytes.Buffer, p gfxgo.Path) {
 	}
 }
 
-// allocID 分配单个defs内唯一的SVG元素ID
+// allocID 分配单个defs内唯一的SVG元素ID（配置idPrefix时自动添加页级前缀防多页DOM冲突）
 // 入参: prefix ID字母前缀
 // 返回: string 唯一SVG元素ID
 func (w *svgSceneWriter) allocID(prefix string) string {
 	w.nextID++
+	if w.idPrefix != "" {
+		return w.idPrefix + prefix + strconv.Itoa(w.nextID)
+	}
 	return prefix + strconv.Itoa(w.nextID)
 }
 
@@ -9665,16 +10353,55 @@ func (w *svgSceneWriter) addOuterShadowOnlyFilterDef(sh *SceneEffect, bounds gfx
 	return id
 }
 
-// addEffectFilterDef 在defs中注册阴影、发光、真柔化边缘或模糊的SVG filter并返回其ID
+// addEffectFilterDef 在defs中注册阴影、发光、真柔化边缘、模糊与DAG扩展滤镜的SVG filter并返回其ID
 // 入参: eff 视觉效果集合, bounds 目标对象包围盒, strokePad 描边基础边距
 // 返回: string 注册的filter元素ID，无滤镜效果时返回空串
 func (w *svgSceneWriter) addEffectFilterDef(eff *SceneEffects, bounds gfxgo.Rect, strokePad float64) string {
-	if eff == nil || (eff.OuterShadow == nil && eff.Glow == nil && eff.SoftEdge == nil && eff.Blur == nil && eff.InnerShadow == nil) {
+	if eff == nil {
+		return ""
+	}
+	dagMat, hasDAGColor := buildSceneEffectDAGColorMatrix(eff.DAGOps)
+	var alphaOutsetRad float64
+	for _, op := range eff.DAGOps {
+		if op.Kind == "alphaOutset" && isFiniteFloat(op.Radius) && math.Abs(op.Radius) > 1e-4 {
+			alphaOutsetRad += op.Radius
+		}
+	}
+	hasDAG := hasDAGColor || math.Abs(alphaOutsetRad) > 1e-4
+	if eff.OuterShadow == nil && eff.Glow == nil && eff.SoftEdge == nil && eff.Blur == nil && eff.InnerShadow == nil && !hasDAG {
 		return ""
 	}
 	id := w.allocID("f")
 	w.writeSVGFilterOpenTag(id, eff, bounds, strokePad)
 	curIn := "SourceGraphic"
+	if hasDAGColor {
+		w.defs.WriteString(`<feColorMatrix in="`)
+		w.defs.WriteString(curIn)
+		w.defs.WriteString(`" type="matrix" values="`)
+		for i, mv := range dagMat {
+			if i > 0 {
+				w.defs.WriteByte(' ')
+			}
+			w.writeNum(&w.defs, mv)
+		}
+		w.defs.WriteString(`" result="dagCol"/>`)
+		curIn = "dagCol"
+	}
+	if alphaOutsetRad < -1e-4 {
+		w.defs.WriteString(`<feMorphology in="SourceAlpha" operator="erode" radius="`)
+		w.writeNum(&w.defs, -alphaOutsetRad)
+		w.defs.WriteString(`" result="aoErode"/><feComposite in="`)
+		w.defs.WriteString(curIn)
+		w.defs.WriteString(`" in2="aoErode" operator="in" result="dagAo"/>`)
+		curIn = "dagAo"
+	} else if alphaOutsetRad > 1e-4 {
+		w.defs.WriteString(`<feMorphology in="SourceAlpha" operator="dilate" radius="`)
+		w.writeNum(&w.defs, alphaOutsetRad)
+		w.defs.WriteString(`" result="aoDil"/><feFlood flood-color="#ffffff" flood-opacity="1" result="aoCol"/><feComposite in="aoCol" in2="aoDil" operator="in" result="aoBg"/><feMerge result="dagAo"><feMergeNode in="aoBg"/><feMergeNode in="`)
+		w.defs.WriteString(curIn)
+		w.defs.WriteString(`"/></feMerge>`)
+		curIn = "dagAo"
+	}
 	if eff.SoftEdge != nil && eff.SoftEdge.Radius > 0 {
 		r := eff.SoftEdge.Radius * 0.5
 		w.defs.WriteString(`<feMorphology in="SourceAlpha" operator="erode" radius="`)
@@ -9773,18 +10500,26 @@ func (w *svgSceneWriter) writePerspectiveShadowRaster(sh *SceneEffect, shMat gfx
 		return false
 	}
 	scale := 2.0
-	if w.fallbackDPI > 0 {
+	if w.fallbackDPI > 0 && isFiniteFloat(w.fallbackDPI) {
 		scale = w.fallbackDPI / 72.0
-	}
-	maxDim := math.Max(dw, dh)
-	if maxDim*scale > 1024.0 {
-		scale = 1024.0 / maxDim
 	}
 	if !isFiniteFloat(scale) || scale <= 0 {
 		scale = 1.0
 	}
-	pxW := max(1, min(1024, int(math.Ceil(dw*scale))))
-	pxH := max(1, min(1024, int(math.Ceil(dh*scale))))
+	maxPixels := float64(renderMaxDecodePixels)
+	if area := (dw * scale) * (dh * scale); !isFiniteFloat(area) || area > maxPixels {
+		if area <= 0 || !isFiniteFloat(area) {
+			return false
+		}
+		scale *= math.Sqrt(maxPixels / area)
+	}
+	pxWF := math.Ceil(dw * scale)
+	pxHF := math.Ceil(dh * scale)
+	if !isFiniteFloat(pxWF) || !isFiniteFloat(pxHF) || pxWF <= 0 || pxHF <= 0 || pxWF > math.MaxInt32 || pxHF > math.MaxInt32 {
+		return false
+	}
+	pxW := max(1, int(pxWF))
+	pxH := max(1, int(pxHF))
 	if err := checkBitmapDecodeLimits(pxW, pxH, nil); err != nil {
 		return false
 	}
@@ -10727,7 +11462,7 @@ func (w *svgSceneWriter) rasterizePaintFallbackPatternForPath(p ScenePaint, shap
 	return "url(#" + id + ")", true
 }
 
-// decodeImageToRGBA 将位图或内嵌SVG解码为预乘RGBA像素图像并应用可选图像特效，响应外层Context取消且不误记为解码失败
+// decodeImageToRGBA 将位图或内嵌SVG解码为预乘RGBA像素图像并应用可选图像特效，响应外层上下文取消且不误记为解码失败
 // 入参: data 图像原始编码字节, format 图像格式标识, bounds 目标逻辑包围盒, eff 可选图像特效配置
 // 返回: *image.RGBA 解码并施加特效后的预乘RGBA图像，失败或取消返回nil
 func (w *svgSceneWriter) decodeImageToRGBA(data []byte, format string, bounds gfxgo.Rect, eff *SceneImageEffects) *image.RGBA {
@@ -10746,19 +11481,23 @@ func (w *svgSceneWriter) decodeImageToRGBA(data []byte, format string, bounds gf
 	}
 	if fmtLow == "svg" {
 		scale := 2.0
-		if w.fallbackDPI > 0 {
+		if w.fallbackDPI > 0 && isFiniteFloat(w.fallbackDPI) {
 			scale = w.fallbackDPI / 72.0
 		}
-		rgba, err := rasterizeSVGToRGBA(w.ctx, data, bounds.Width(), bounds.Height(), scale, 1024, w.fonts)
+		rgba, err := rasterizeSVGToRGBA(w.ctx, data, bounds.Width(), bounds.Height(), scale, 0, w.fonts)
 		if err != nil || rgba == nil {
 			if err != nil {
 				if isContextCancelErr(err, w.ctx) {
 					if w.ctxErr == nil {
 						w.ctxErr = contextCancelErr(err, w.ctx)
 					}
-				} else if w.warning != nil {
-					w.warning(Diagnostic{Stage: "svg", Code: "imageDecodeFailed", Message: err.Error()})
+				} else {
+					w.lastDecodeWarned = true
+					w.warn("svg", "imageDecodeFailed", err.Error())
 				}
+			} else {
+				w.lastDecodeWarned = true
+				w.warn("svg", "imageDecodeFailed", "failed to rasterize embedded SVG")
 			}
 			return nil
 		}
@@ -10785,9 +11524,13 @@ func (w *svgSceneWriter) decodeImageToRGBA(data []byte, format string, bounds gf
 					if w.ctxErr == nil {
 						w.ctxErr = contextCancelErr(err, w.ctx)
 					}
-				} else if w.warning != nil {
-					w.warning(Diagnostic{Stage: "svg", Code: "imageDecodeFailed", Message: err.Error()})
+				} else {
+					w.lastDecodeWarned = true
+					w.warn("svg", "imageDecodeFailed", err.Error())
 				}
+			} else {
+				w.lastDecodeWarned = true
+				w.warn("svg", "imageDecodeFailed", "failed to decode image bitmap")
 			}
 			return nil
 		}
@@ -10800,9 +11543,13 @@ func (w *svgSceneWriter) decodeImageToRGBA(data []byte, format string, bounds gf
 				if w.ctxErr == nil {
 					w.ctxErr = contextCancelErr(err, w.ctx)
 				}
-			} else if w.warning != nil {
-				w.warning(Diagnostic{Stage: "svg", Code: "imageDecodeFailed", Message: err.Error()})
+			} else {
+				w.lastDecodeWarned = true
+				w.warn("svg", "imageDecodeFailed", err.Error())
 			}
+		} else {
+			w.lastDecodeWarned = true
+			w.warn("svg", "imageDecodeFailed", "failed to decode image bitmap")
 		}
 		return nil
 	}
@@ -11184,11 +11931,25 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 		})
 		return
 	}
-	href := sanitizeSVGLinkURI(t.LinkURI)
+	href := ""
+	if !w.skipTextLinks {
+		href = sanitizeSVGLinkURI(t.LinkURI)
+	}
 	if href != "" {
 		w.body.WriteString(`<a href="`)
 		w.writeEscaped(&w.body, href)
-		w.body.WriteString(`">`)
+		w.body.WriteByte('"')
+		if w.htmlTargetBlank {
+			lowHref := strings.ToLower(href)
+			if strings.HasPrefix(lowHref, "http://") || strings.HasPrefix(lowHref, "https://") {
+				w.body.WriteString(` target="_blank" rel="noopener noreferrer"`)
+			}
+		}
+		w.body.WriteByte('>')
+		w.emittedLinks = append(w.emittedLinks, svgEmittedLink{
+			href:   href,
+			bounds: transformRectBounds(estimateTextBounds(t, w.fonts), effMat),
+		})
 	}
 	fid := w.addEffectFilterDef(t.Effects, estimateTextBounds(t, w.fonts), 0)
 	hasMatrix := !effMat.IsZero() && !effMat.IsIdentity()
@@ -11801,6 +12562,8 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 				w.body.WriteString(`</g>`)
 			}
 			w.body.WriteString(`</g>`)
+		} else {
+			w.warn("svg", "metafileDecodeFailed", "failed to decode embedded metafile")
 		}
 		return
 	}
@@ -11827,12 +12590,16 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 		wPt, hPt := projB.Width(), projB.Height()
 		if !projB.Empty() && isFiniteFloat(wPt) && isFiniteFloat(hPt) {
 			scale := 2.0
-			if w.fallbackDPI > 0 {
+			if w.fallbackDPI > 0 && isFiniteFloat(w.fallbackDPI) {
 				scale = w.fallbackDPI / 72.0
 			}
-			maxDim := math.Max(wPt, hPt)
-			if maxDim > 0 && maxDim*scale > 1024.0 {
-				scale = 1024.0 / maxDim
+			maxPixels := float64(renderMaxDecodePixels)
+			if area := (wPt * scale) * (hPt * scale); !isFiniteFloat(area) || area > maxPixels {
+				if area > 0 && isFiniteFloat(area) {
+					scale *= math.Sqrt(maxPixels / area)
+				} else {
+					scale = 2.0
+				}
 			}
 			dpi := 72.0 * scale
 			if !isFiniteFloat(dpi) || dpi <= 0 {
@@ -11985,8 +12752,15 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 			w.defs.Truncate(mark)
 		}
 	}
+	w.lastDecodeWarned = false
 	rawBytes, rgbaImg, mime := w.prepareImagePayload(imgData, format, img.Bounds, img.ImageEffects)
-	if w.ctxErr != nil || mime == "" {
+	if w.ctxErr != nil {
+		return
+	}
+	if mime == "" {
+		if !w.lastDecodeWarned {
+			w.warn("svg", "imageDecodeFailed", "unsupported or undecodable image payload")
+		}
 		return
 	}
 	drawRect, needClip := computeImageCropRect(img.Bounds, img.Crop)
@@ -12002,6 +12776,92 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 		w.body.WriteString(`<g clip-path="url(#`)
 		w.body.WriteString(cid)
 		w.body.WriteString(`)">`)
+	}
+	if w.sharedPool != nil {
+		payload := rawBytes
+		effMIME := mime
+		if rgbaImg != nil {
+			var encBuf bytes.Buffer
+			encCtx := w.ctx
+			if encCtx == nil {
+				encCtx = context.Background()
+			}
+			if err := w.ensurePNGEncoder().EncodeContext(encCtx, &encBuf, rgbaImg, gfxgo.PNGEncodeOptions{CompressionLevel: 5}); err != nil {
+				w.body.Truncate(bodyMark)
+				if isContextCancelErr(err, w.ctx) && w.ctxErr == nil {
+					w.ctxErr = contextCancelErr(err, w.ctx)
+				}
+				return
+			}
+			payload = encBuf.Bytes()
+			effMIME = "image/png"
+		}
+		if len(payload) > 0 {
+			h := sha256.New()
+			h.Write([]byte(effMIME))
+			h.Write([]byte{0})
+			h.Write(payload)
+			var key [32]byte
+			h.Sum(key[:0])
+			if w.sharedPool.images == nil {
+				w.sharedPool.images = make(map[[32]byte]string)
+			}
+			sharedID, exists := w.sharedPool.images[key]
+			if !exists {
+				w.sharedPool.nextID++
+				sharedID = "sh_img" + strconv.Itoa(w.sharedPool.nextID)
+				w.sharedPool.images[key] = sharedID
+				w.sharedPool.defs.WriteString(`<image id="`)
+				w.sharedPool.defs.WriteString(sharedID)
+				w.sharedPool.defs.WriteString(`" width="1000" height="1000" preserveAspectRatio="none" href="data:`)
+				w.sharedPool.defs.WriteString(effMIME)
+				w.sharedPool.defs.WriteString(`;base64,`)
+				w.writeRawBase64(&w.sharedPool.defs, payload)
+				w.sharedPool.defs.WriteString(`"/>`)
+			}
+			localUseMat := gfxgo.Translate(drawRect.Min.X, drawRect.Min.Y).Mul(gfxgo.Scale(drawRect.Width()/1000.0, drawRect.Height()/1000.0))
+			if fid != "" {
+				w.body.WriteString(`<g`)
+				if img.Opacity > 0 && img.Opacity < 1-1e-4 {
+					w.body.WriteString(` opacity="`)
+					w.writeNum(&w.body, img.Opacity)
+					w.body.WriteByte('"')
+				}
+				w.body.WriteString(` filter="url(#`)
+				w.body.WriteString(fid)
+				w.body.WriteString(`)"`)
+				w.writeMatrixAttr(&w.body, effMat)
+				w.body.WriteString(`><use href="#`)
+				w.body.WriteString(sharedID)
+				w.body.WriteByte('"')
+				w.writeMatrixAttr(&w.body, localUseMat)
+				w.body.WriteString(`/></g>`)
+			} else {
+				useMat := localUseMat
+				if !effMat.IsZero() && !effMat.IsIdentity() {
+					useMat = effMat.Mul(useMat)
+				}
+				w.body.WriteString(`<use href="#`)
+				w.body.WriteString(sharedID)
+				w.body.WriteByte('"')
+				if img.Opacity > 0 && img.Opacity < 1-1e-4 {
+					w.body.WriteString(` opacity="`)
+					w.writeNum(&w.body, img.Opacity)
+					w.body.WriteByte('"')
+				}
+				w.writeMatrixAttr(&w.body, useMat)
+				w.body.WriteString(`/>`)
+			}
+			if needClip {
+				w.body.WriteString(`</g>`)
+			}
+			if len(front3D) > 0 {
+				if err := w.writeElements(w.ctx, front3D); err != nil && w.ctxErr == nil {
+					w.ctxErr = err
+				}
+			}
+			return
+		}
 	}
 	w.body.WriteString(`<image x="`)
 	w.writeNum(&w.body, drawRect.Min.X)

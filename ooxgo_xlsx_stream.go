@@ -34,13 +34,14 @@ import (
 	"github.com/xiaoqidun/gfxgo"
 )
 
-// XLSX流式读写引擎缓冲尺寸、初始容量与磁盘SST有界LRU上限常量
+// XLSX流式读写引擎缓冲尺寸、初始容量、防OOM列界与磁盘SST有界LRU上限常量
 const (
 	xlsxStreamBufSize          = 64 * 1024
 	xlsxStreamRowInitCap       = 4096
 	xlsxStreamSSTCacheMaxItems = 4096
 	xlsxStreamSSTCacheMaxBytes = 4 * 1024 * 1024
 	xlsxStreamPatchMaxBufBytes = 64 * 1024 * 1024
+	xlsxStreamMaxSafeCol       = 65535
 )
 
 // 流式读写sharedStrings内存上限阈值与写侧去重索引上限（超出后自动切换至临时磁盘文件并在Close时清理）
@@ -78,7 +79,7 @@ type xlsxStreamPatchRow struct {
 	hasOp bool
 }
 
-// xlsxSheetRowsConfig 保存单个SheetRows流式读取器的过滤、按需加载与模式选项
+// xlsxSheetRowsConfig 保存单个SheetRowReader流式读取器的过滤、按需加载与模式选项
 type xlsxSheetRowsConfig struct {
 	skipRows     int
 	hasRange     bool
@@ -454,8 +455,8 @@ type SheetStreamPatcher struct {
 	err              error
 }
 
-// SheetRows 提供O(1)常数内存的单工作表逐行真流式XLSX读取器（支持行跳过、行区间、列投影、按需图片/批注加载与原始高速模式）
-type SheetRows struct {
+// SheetRowReader 提供O(1)常数内存的单工作表逐行真流式XLSX读取器（支持行跳过、行区间、列投影、按需图片/批注加载与原始高速模式）
+type SheetRowReader struct {
 	owner           *Reader
 	xp              *xlsxProvider
 	partPath        string
@@ -4894,6 +4895,9 @@ func xlsxParseCellRefBytes(ref []byte) (int, int, bool) {
 				return 0, 0, false
 			}
 			col = col*26 + d
+			if col > xlsxStreamMaxSafeCol+1 {
+				return 0, 0, false
+			}
 			hasCol = true
 			continue
 		}
@@ -4904,12 +4908,15 @@ func xlsxParseCellRefBytes(ref []byte) (int, int, bool) {
 				return 0, 0, false
 			}
 			row = row*10 + d
+			if row > xlsxMaxRowIdx+1 {
+				return 0, 0, false
+			}
 			hasRow = true
 			continue
 		}
 		return 0, 0, false
 	}
-	if !hasCol || !hasRow || row <= 0 || col <= 0 {
+	if !hasCol || !hasRow || row <= 0 || col <= 0 || row-1 > xlsxMaxRowIdx || col-1 > xlsxStreamMaxSafeCol {
 		return 0, 0, false
 	}
 	return row - 1, col - 1, true
@@ -5478,7 +5485,7 @@ func (s *xlsxStreamSST) close() error {
 	return firstErr
 }
 
-// spillToDisk 将写侧共享字符串表已积累的内存条目冲刷至系统临时磁盘文件并切换为常数内存模式
+// spillToDisk 将写侧共享字符串表已积累的内存条目刷新至系统临时磁盘文件并切换为常数内存模式
 func (b *xlsxStreamWriteSST) spillToDisk() {
 	if b.diskMode || b.spillFail || b.disableTempFiles {
 		return
@@ -7331,7 +7338,7 @@ func (w *WorkbookStreamWriter) NewChartSheet(name string, ch Chart) error {
 		csPart = fmt.Sprintf("xl/chartsheets/sheet%d.xml", fID)
 		relTarget = fmt.Sprintf("chartsheets/sheet%d.xml", fID)
 	}
-	cp := xlsxCloneChart(&ch)
+	cp := cloneChartPtr(&ch)
 	ct, relType, prefix, isEx := chartPartMeta(cp)
 	seq := 0
 	if isEx {
@@ -7534,7 +7541,7 @@ func (w *WorkbookStreamWriter) ReplaceChartSheet(name string, ch Chart) error {
 	if rec.replaced {
 		return w.fail(fmt.Errorf("%w: chart sheet %q already replaced in stream writer", ErrInvalidReference, name))
 	}
-	cp := xlsxCloneChart(&ch)
+	cp := cloneChartPtr(&ch)
 	ct, relType, prefix, isEx := chartPartMeta(cp)
 	seq := 0
 	if isEx {
@@ -8129,8 +8136,8 @@ func (w *WorkbookStreamWriter) Close() error {
 	return w.CloseContext(context.Background())
 }
 
-// CloseContext 携带Context封闭活跃工作表、写出工作簿部件（含模板保真、磁盘溢盘SST流式写出、内嵌图片/动态数组/复选框/线程批注）并完成流式加密收尾
-// 入参: ctx 取消Context，nil采用Background
+// CloseContext 携带上下文封闭活跃工作表、写出工作簿部件（含模板保真、磁盘溢盘SST流式写出、内嵌图片/动态数组/复选框/线程批注）并完成流式加密收尾
+// 入参: ctx 取消上下文，nil采用Background
 // 返回: error 取消、写出或流式加密收尾错误
 func (w *WorkbookStreamWriter) CloseContext(ctx context.Context) error {
 	if w == nil {
@@ -10470,7 +10477,7 @@ func (s *SheetStreamWriter) AddChart(sc SheetChart) error {
 	if sc.FromCol < 0 || sc.FromRow < 0 || sc.ToCol < 0 || sc.ToRow < 0 || sc.FromCol > xlsxMaxColIdx || sc.ToCol > xlsxMaxColIdx || sc.FromRow > xlsxMaxRowIdx || sc.ToRow > xlsxMaxRowIdx {
 		return s.fail(fmt.Errorf("%w: chart anchor", ErrOutOfRange))
 	}
-	cp := xlsxCloneChart(sc.Chart)
+	cp := cloneChartPtr(sc.Chart)
 	entry := sc
 	entry.Chart = cp
 	if entry.Name == "" {
@@ -11344,8 +11351,8 @@ func (r *Reader) SheetNames() ([]string, error) {
 
 // OpenSheetRows 按工作表名称打开O(1)常数内存逐行流式读取器（支持可选行跳过、行区间、列投影与原始模式选项）
 // 入参: sheet 目标工作表名称, opts 可选流式行读取配置
-// 返回: *SheetRows 工作表流式行读取器, error 关闭、格式错误、未找到或打开部件错误
-func (r *Reader) OpenSheetRows(sheet string, opts ...SheetRowsOption) (*SheetRows, error) {
+// 返回: *SheetRowReader 工作表流式行读取器, error 关闭、格式错误、未找到或打开部件错误
+func (r *Reader) OpenSheetRows(sheet string, opts ...SheetRowsOption) (*SheetRowReader, error) {
 	if !r.acquireRead() {
 		return nil, os.ErrClosed
 	}
@@ -11378,8 +11385,8 @@ func (r *Reader) OpenSheetRows(sheet string, opts ...SheetRowsOption) (*SheetRow
 
 // OpenSheetRowsByIndex 按0基工作表索引打开O(1)常数内存逐行流式读取器（支持可选行跳过、行区间、列投影与原始模式选项）
 // 入参: index 工作表0基索引, opts 可选流式行读取配置
-// 返回: *SheetRows 工作表流式行读取器, error 关闭、格式错误、索引越界或打开部件错误
-func (r *Reader) OpenSheetRowsByIndex(index int, opts ...SheetRowsOption) (*SheetRows, error) {
+// 返回: *SheetRowReader 工作表流式行读取器, error 关闭、格式错误、索引越界或打开部件错误
+func (r *Reader) OpenSheetRowsByIndex(index int, opts ...SheetRowsOption) (*SheetRowReader, error) {
 	if !r.acquireRead() {
 		return nil, os.ErrClosed
 	}
@@ -11405,7 +11412,7 @@ func (r *Reader) OpenSheetRowsByIndex(index int, opts ...SheetRowsOption) (*Shee
 	sm := xp.sheets[index]
 	if sm.partPath == "" || sm.isChartSheet {
 		keepRead = true
-		return &SheetRows{
+		return &SheetRowReader{
 			owner:         r,
 			xp:            xp,
 			partPath:      sm.partPath,
@@ -11528,7 +11535,7 @@ func (r *Reader) OpenSheetRowsByIndex(index int, opts ...SheetRowsOption) (*Shee
 	hasWPSImages := xp.pkg.hasPart("xl/cellimages.xml") || hasWPSRel
 	hasCheckboxes := styles != nil && len(styles.checkboxXfIDs) > 0
 	keepRead = true
-	sr := &SheetRows{
+	sr := &SheetRowReader{
 		owner:           r,
 		xp:              xp,
 		partPath:        sm.partPath,
@@ -11555,7 +11562,7 @@ func (r *Reader) OpenSheetRowsByIndex(index int, opts ...SheetRowsOption) (*Shee
 
 // ensureSharedStrings 仅在真正遇到共享字符串单元格时按需流式读取sharedStrings.xml，超阈值自动落盘防OOM并在Close时清理
 // 返回: error 解析或刷盘共享字符串错误
-func (sr *SheetRows) ensureSharedStrings() error {
+func (sr *SheetRowReader) ensureSharedStrings() error {
 	if sr.ssLoaded {
 		return nil
 	}
@@ -11586,7 +11593,7 @@ func (sr *SheetRows) ensureSharedStrings() error {
 // lookupColStyle 按0基列号查找<cols>区间配置的默认样式索引
 // 入参: col 零基列号
 // 返回: int 列默认样式索引
-func (sr *SheetRows) lookupColStyle(col int) int {
+func (sr *SheetRowReader) lookupColStyle(col int) int {
 	for i := range sr.colStyles {
 		r := sr.colStyles[i]
 		if col >= r.minCol && col <= r.maxCol {
@@ -11599,7 +11606,7 @@ func (sr *SheetRows) lookupColStyle(col int) int {
 // parseStreamRowCells 流式消费当前<row>内部全部<c>节点（支持稀疏跳列、空<c>递增与行内乱序共享公式回填）
 // 入参: rowIdx 当前行0基行号, rowStyleIdx 当前行默认样式索引
 // 返回: error 读取共享字符串或扫描XML错误
-func (sr *SheetRows) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
+func (sr *SheetRowReader) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 	clear(sr.curSparse)
 	sr.curSparse = sr.curSparse[:0]
 	clear(sr.curCells)
@@ -11612,7 +11619,6 @@ func (sr *SheetRows) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 		switch ev {
 		case xmlStart, xmlSelfClose:
 			if depth == 1 && sr.sc.isLocal("c") {
-				cellRow, cellCol := rowIdx, curCol+1
 				var refBytes, cTypeBytes, sBytes, cmBytes, vmBytes []byte
 				attrs := sr.sc.attrs
 				for i := range attrs {
@@ -11640,10 +11646,36 @@ func (sr *SheetRows) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 						}
 					}
 				}
+				cellRow, cellCol := rowIdx, -1
 				if len(refBytes) > 0 {
-					if pr, pc, pok := xlsxParseCellRefBytes(refBytes); pok {
-						cellRow, cellCol = pr, pc
+					pr, pc, pok := xlsxParseCellRefBytes(refBytes)
+					if !pok {
+						if ev == xmlStart {
+							if err := sr.sc.skipElement(); err != nil {
+								return err
+							}
+						}
+						continue
 					}
+					cellRow, cellCol = pr, pc
+				} else {
+					if curCol >= xlsxStreamMaxSafeCol {
+						if ev == xmlStart {
+							if err := sr.sc.skipElement(); err != nil {
+								return err
+							}
+						}
+						continue
+					}
+					cellCol = curCol + 1
+				}
+				if cellCol < 0 || cellCol > xlsxStreamMaxSafeCol {
+					if ev == xmlStart {
+						if err := sr.sc.skipElement(); err != nil {
+							return err
+						}
+					}
+					continue
 				}
 				curCol = cellCol
 				if len(sr.cfg.colSet) > 0 && !sr.cfg.colSet[cellCol] {
@@ -12096,7 +12128,7 @@ func (sr *SheetRows) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 						}
 					}
 				}
-				if cellCol >= 0 {
+				if cellCol >= 0 && cellCol <= xlsxStreamMaxSafeCol {
 					pos := -1
 					nSp := len(sr.curSparse)
 					if nSp > 0 && sr.curSparse[nSp-1].col == cellCol {
@@ -12153,7 +12185,7 @@ func (sr *SheetRows) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 // scanSkippedRowSharedMasters 在跳行区间内轻量扫描被跳过的<row>节点，仅提取共享公式主格模板以防后续行从格丢失公式
 // 入参: rowIdx 当前被跳过行的零基行号
 // 返回: error XML流扫描错误
-func (sr *SheetRows) scanSkippedRowSharedMasters(rowIdx int) error {
+func (sr *SheetRowReader) scanSkippedRowSharedMasters(rowIdx int) error {
 	curCol := -1
 	depth := 1
 	for depth > 0 && sr.sc.next() {
@@ -12161,11 +12193,36 @@ func (sr *SheetRows) scanSkippedRowSharedMasters(rowIdx int) error {
 		switch ev {
 		case xmlStart, xmlSelfClose:
 			if depth == 1 && sr.sc.isLocal("c") {
-				cellRow, cellCol := rowIdx, curCol+1
+				cellRow, cellCol := rowIdx, -1
 				if rBytes := xlsxStreamAttrBytes(sr.sc, "r"); len(rBytes) > 0 {
-					if pr, pc, pok := xlsxParseCellRefBytes(rBytes); pok {
-						cellRow, cellCol = pr, pc
+					pr, pc, pok := xlsxParseCellRefBytes(rBytes)
+					if !pok {
+						if ev == xmlStart {
+							if err := sr.sc.skipElement(); err != nil {
+								return err
+							}
+						}
+						continue
 					}
+					cellRow, cellCol = pr, pc
+				} else {
+					if curCol >= xlsxStreamMaxSafeCol {
+						if ev == xmlStart {
+							if err := sr.sc.skipElement(); err != nil {
+								return err
+							}
+						}
+						continue
+					}
+					cellCol = curCol + 1
+				}
+				if cellCol < 0 || cellCol > xlsxStreamMaxSafeCol {
+					if ev == xmlStart {
+						if err := sr.sc.skipElement(); err != nil {
+							return err
+						}
+					}
+					continue
 				}
 				curCol = cellCol
 				if ev == xmlStart {
@@ -12224,14 +12281,14 @@ func (sr *SheetRows) scanSkippedRowSharedMasters(rowIdx int) error {
 
 // Next 流式推进至工作表中的下一行数据，并在</sheetData>后自动采集<mergeCells>供查询
 // 返回: bool 是否成功读取到下一行数据
-func (sr *SheetRows) Next() bool {
+func (sr *SheetRowReader) Next() bool {
 	return sr.NextContext(context.Background())
 }
 
-// NextContext 在支持Context取消的前提下流式推进至工作表的下一行匹配数据（支持行跳过、行范围截断与行元数据采集）
-// 入参: ctx 取消Context，nil时不检查取消
+// NextContext 在支持上下文取消的前提下流式推进至工作表的下一行匹配数据（支持行跳过、行范围截断与行元数据采集）
+// 入参: ctx 取消上下文，nil时不检查取消
 // 返回: bool 是否成功读取到下一行数据
-func (sr *SheetRows) NextContext(ctx context.Context) bool {
+func (sr *SheetRowReader) NextContext(ctx context.Context) bool {
 	if sr == nil || sr.closed || sr.sheetDataDone || sr.err != nil || sr.sc == nil {
 		return false
 	}
@@ -12257,8 +12314,8 @@ func (sr *SheetRows) NextContext(ctx context.Context) bool {
 					maxC, ok2 := parseIntBytes(xlsxStreamAttrBytes(sr.sc, "max"))
 					cStyle, hasStyle := parseIntBytes(xlsxStreamAttrBytes(sr.sc, "style"))
 					if ok1 && ok2 && minC > 0 && maxC >= minC {
-						if maxC > xlsxMaxColIdx+1 {
-							maxC = xlsxMaxColIdx + 1
+						if maxC > xlsxStreamMaxSafeCol+1 {
+							maxC = xlsxStreamMaxSafeCol + 1
 						}
 						if hasStyle && cStyle > 0 {
 							sr.colStyles = append(sr.colStyles, xlsxStreamColStyleRange{
@@ -12410,7 +12467,7 @@ func (sr *SheetRows) NextContext(ctx context.Context) bool {
 }
 
 // drainTailMerges 在流式读取完</sheetData>后顺带消费尾部<mergeCells>列表以零额外开销支持MergedCells查询
-func (sr *SheetRows) drainTailMerges() {
+func (sr *SheetRowReader) drainTailMerges() {
 	if sr.mergesLoaded || sr.sc == nil {
 		return
 	}
@@ -12427,7 +12484,7 @@ func (sr *SheetRows) drainTailMerges() {
 
 // MergedCells 返回当前流式工作表的全部合并单元格区域清单（随时可调用，按需流式扫描并缓存）
 // 返回: []CellRange 合并单元格区域副本切片, error 关闭、打开或扫描错误
-func (sr *SheetRows) MergedCells() ([]CellRange, error) {
+func (sr *SheetRowReader) MergedCells() ([]CellRange, error) {
 	if sr == nil || sr.closed {
 		return nil, os.ErrClosed
 	}
@@ -12456,7 +12513,7 @@ func (sr *SheetRows) MergedCells() ([]CellRange, error) {
 
 // Columns 返回当前流式工作表<cols>节定义的列宽、隐藏、折叠、大纲层级与列样式元数据（按需流式扫描头节点并缓存）
 // 返回: []SheetColumnMeta 列元数据副本切片, error 关闭、打开或扫描错误
-func (sr *SheetRows) Columns() ([]SheetColumnMeta, error) {
+func (sr *SheetRowReader) Columns() ([]SheetColumnMeta, error) {
 	if sr == nil || sr.closed {
 		return nil, os.ErrClosed
 	}
@@ -12488,8 +12545,8 @@ func (sr *SheetRows) Columns() ([]SheetColumnMeta, error) {
 					minC, ok1 := parseIntBytes(xlsxStreamAttrBytes(sc, "min"))
 					maxC, ok2 := parseIntBytes(xlsxStreamAttrBytes(sc, "max"))
 					if ok1 && ok2 && minC > 0 && maxC >= minC {
-						if maxC > xlsxMaxColIdx+1 {
-							maxC = xlsxMaxColIdx + 1
+						if maxC > xlsxStreamMaxSafeCol+1 {
+							maxC = xlsxStreamMaxSafeCol + 1
 						}
 						cm := SheetColumnMeta{
 							MinCol:      int(minC) - 1,
@@ -12534,7 +12591,7 @@ func (sr *SheetRows) Columns() ([]SheetColumnMeta, error) {
 
 // Tables 返回当前流式工作表关联的全部Excel超级表（ListObject）元数据切片（按需读取表部件并缓存）
 // 返回: []SheetTable 超级表副本切片, error 关闭或读取错误
-func (sr *SheetRows) Tables() ([]SheetTable, error) {
+func (sr *SheetRowReader) Tables() ([]SheetTable, error) {
 	if sr == nil || sr.closed {
 		return nil, os.ErrClosed
 	}
@@ -12570,7 +12627,7 @@ func (sr *SheetRows) Tables() ([]SheetTable, error) {
 
 // Comments 返回当前流式工作表关联的全部传统批注与Office 365线程批注切片（按需读取批注部件并缓存）
 // 返回: []SheetComment 批注副本切片, error 关闭或读取错误
-func (sr *SheetRows) Comments() ([]SheetComment, error) {
+func (sr *SheetRowReader) Comments() ([]SheetComment, error) {
 	if sr == nil || sr.closed {
 		return nil, os.ErrClosed
 	}
@@ -12624,7 +12681,7 @@ func (sr *SheetRows) Comments() ([]SheetComment, error) {
 
 // SparseCells 返回当前行非空单元格按0基列号索引的深拷贝稀疏映射（零宽列槽位膨胀）
 // 返回: map[int]Cell 按0基列号索引的非空单元格深拷贝映射
-func (sr *SheetRows) SparseCells() map[int]Cell {
+func (sr *SheetRowReader) SparseCells() map[int]Cell {
 	if sr == nil || sr.closed || len(sr.curSparse) == 0 {
 		return nil
 	}
@@ -12640,7 +12697,7 @@ func (sr *SheetRows) SparseCells() map[int]Cell {
 
 // RowIndex 返回当前流式读取行的0基行号
 // 返回: int 当前行0基行号，未就绪或已关闭时为-1
-func (sr *SheetRows) RowIndex() int {
+func (sr *SheetRowReader) RowIndex() int {
 	if sr == nil || sr.closed {
 		return -1
 	}
@@ -12649,7 +12706,7 @@ func (sr *SheetRows) RowIndex() int {
 
 // RowHidden 返回当前流式读取行是否设置了hidden="1"隐藏属性
 // 返回: bool 当前行是否隐藏
-func (sr *SheetRows) RowHidden() bool {
+func (sr *SheetRowReader) RowHidden() bool {
 	if sr == nil || sr.closed {
 		return false
 	}
@@ -12658,7 +12715,7 @@ func (sr *SheetRows) RowHidden() bool {
 
 // RowHeight 返回当前流式读取行的显式行高磅值（未显式设置或已关闭时返回0）
 // 返回: float64 当前行显式行高（单位pt）
-func (sr *SheetRows) RowHeight() float64 {
+func (sr *SheetRowReader) RowHeight() float64 {
 	if sr == nil || sr.closed {
 		return 0
 	}
@@ -12667,7 +12724,7 @@ func (sr *SheetRows) RowHeight() float64 {
 
 // RowOutlineLevel 返回当前流式读取行的大纲分组层级（0表示未分组或已关闭）
 // 返回: int 当前行大纲分组层级
-func (sr *SheetRows) RowOutlineLevel() int {
+func (sr *SheetRowReader) RowOutlineLevel() int {
 	if sr == nil || sr.closed {
 		return 0
 	}
@@ -12676,7 +12733,7 @@ func (sr *SheetRows) RowOutlineLevel() int {
 
 // RowStyle 返回当前流式读取行的默认行样式副本（未设置、原始模式或已关闭时返回nil）
 // 返回: *CellStyle 当前行默认样式指针
-func (sr *SheetRows) RowStyle() *CellStyle {
+func (sr *SheetRowReader) RowStyle() *CellStyle {
 	if sr == nil || sr.closed || sr.curRowStyle == nil {
 		return nil
 	}
@@ -12685,13 +12742,21 @@ func (sr *SheetRows) RowStyle() *CellStyle {
 
 // Cells 返回当前行按0基列号对齐的单元格深拷贝切片
 // 返回: []Cell 按0基列号对齐的单元格深拷贝切片
-func (sr *SheetRows) Cells() []Cell {
+func (sr *SheetRowReader) Cells() []Cell {
 	if sr == nil || sr.closed || len(sr.curSparse) == 0 {
 		return nil
 	}
-	maxCol := sr.curSparse[len(sr.curSparse)-1].col
+	maxCol := -1
+	for _, it := range sr.curSparse {
+		if it.col >= 0 && it.col <= xlsxStreamMaxSafeCol && it.col > maxCol {
+			maxCol = it.col
+		}
+	}
 	if maxCol < 0 {
 		return nil
+	}
+	if maxCol > xlsxStreamMaxSafeCol {
+		maxCol = xlsxStreamMaxSafeCol
 	}
 	out := make([]Cell, maxCol+1)
 	for _, it := range sr.curSparse {
@@ -12704,13 +12769,21 @@ func (sr *SheetRows) Cells() []Cell {
 
 // Values 返回当前行已自动套用NumFmt数字与日期格式化的显示文本切片
 // 返回: []string 当前行格式化显示文本切片
-func (sr *SheetRows) Values() []string {
+func (sr *SheetRowReader) Values() []string {
 	if sr == nil || sr.closed || len(sr.curSparse) == 0 {
 		return nil
 	}
-	maxCol := sr.curSparse[len(sr.curSparse)-1].col
+	maxCol := -1
+	for _, it := range sr.curSparse {
+		if it.col >= 0 && it.col <= xlsxStreamMaxSafeCol && it.col > maxCol {
+			maxCol = it.col
+		}
+	}
 	if maxCol < 0 {
 		return nil
+	}
+	if maxCol > xlsxStreamMaxSafeCol {
+		maxCol = xlsxStreamMaxSafeCol
 	}
 	out := make([]string, maxCol+1)
 	for _, it := range sr.curSparse {
@@ -12723,7 +12796,7 @@ func (sr *SheetRows) Values() []string {
 
 // Err 返回流式行读取过程中遇到的底层IO或解析错误
 // 返回: error 底层读取或解析错误
-func (sr *SheetRows) Err() error {
+func (sr *SheetRowReader) Err() error {
 	if sr == nil {
 		return nil
 	}
@@ -12731,7 +12804,7 @@ func (sr *SheetRows) Err() error {
 }
 
 // ensureCommentsIndex 按需构建按行号与单元格坐标索引的批注查找表
-func (sr *SheetRows) ensureCommentsIndex() {
+func (sr *SheetRowReader) ensureCommentsIndex() {
 	if sr == nil || sr.closed || sr.commentsIdxed {
 		return
 	}
@@ -12753,7 +12826,7 @@ func (sr *SheetRows) ensureCommentsIndex() {
 
 // RowComments 返回当前流式读取行上的全部传统批注与线程批注副本切片
 // 返回: []SheetComment 当前行批注切片
-func (sr *SheetRows) RowComments() []SheetComment {
+func (sr *SheetRowReader) RowComments() []SheetComment {
 	if sr == nil || sr.closed || sr.curRowIdx < 0 {
 		return nil
 	}
@@ -12772,7 +12845,7 @@ func (sr *SheetRows) RowComments() []SheetComment {
 // CommentsAt 返回指定0基单元格坐标上的全部传统批注与线程批注副本切片
 // 入参: row 零基行号, col 零基列号
 // 返回: []SheetComment 目标单元格批注切片
-func (sr *SheetRows) CommentsAt(row, col int) []SheetComment {
+func (sr *SheetRowReader) CommentsAt(row, col int) []SheetComment {
 	if sr == nil || sr.closed || row < 0 || col < 0 {
 		return nil
 	}
@@ -12790,7 +12863,7 @@ func (sr *SheetRows) CommentsAt(row, col int) []SheetComment {
 
 // Close 关闭底层工作表部件流并自动清理共享字符串临时磁盘文件、当前行元数据与全部缓存资源
 // 返回: error 关闭部件流或清理临时文件错误
-func (sr *SheetRows) Close() error {
+func (sr *SheetRowReader) Close() error {
 	if sr == nil || sr.closed {
 		return nil
 	}
@@ -12799,7 +12872,7 @@ func (sr *SheetRows) Close() error {
 	rawBuf := sr.rawBuf
 	rc := sr.rc
 	savedErr := sr.err
-	*sr = SheetRows{
+	*sr = SheetRowReader{
 		sheetDataDone: true,
 		curRowIdx:     -1,
 		err:           savedErr,

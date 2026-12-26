@@ -453,9 +453,41 @@ type ResolvedImage struct {
 	Height      int
 }
 
+// CellRef 描述工作簿内跨表单元格位置引用
+type CellRef struct {
+	SheetIndex int
+	SheetName  string
+	Row        int
+	Col        int
+	Ref        string
+}
+
+// xlsxRangeDepEntry 描述大区域引用到下游公式单元格的反向依赖条目
+type xlsxRangeDepEntry struct {
+	rng       xlsxCellRange
+	dependent xlsxCellCoord
+}
+
+// xlsxFormulaDepGraph 保存工作簿级公式前趋、反向从属、大区域依赖、易失函数、溢出归属与模拟表索引图
+type xlsxFormulaDepGraph struct {
+	precedents   map[xlsxCellCoord][]xlsxCellCoord
+	dependents   map[xlsxCellCoord][]xlsxCellCoord
+	rangeDeps    []xlsxRangeDepEntry
+	volatiles    map[xlsxCellCoord]struct{}
+	dynamicNodes map[xlsxCellCoord]struct{}
+	spillOwners  map[xlsxCellCoord]xlsxCellCoord
+	dataTables   []xlsxCellCoord
+	valid        bool
+}
+
 // evalConfig 保存公式求值可选配置项
 type evalConfig struct {
-	resolver FormulaResolver
+	resolver        FormulaResolver
+	clock           func() time.Time
+	randSeed        int64
+	hasRandSeed     bool
+	circularWarning func([][]CellRef)
+	circularZero    bool
 }
 
 // EvalOption 配置工作簿与单元格公式求值的可选参数
@@ -522,9 +554,10 @@ type xlsxCellRange struct {
 	endCol     int
 }
 
-// xlsxFormulaValue 表示公式引擎运行时值（空、数值、文本、布尔、错误、引用、并集、二维数组、图片或Lambda闭包）
+// xlsxFormulaValue 表示公式引擎运行时值（空、数值、文本、布尔、错误、引用、并集、二维数组、图片、超链接或Lambda闭包）
 type xlsxFormulaValue struct {
 	str            string
+	linkURI        string
 	img            *CellImage
 	refs           []xlsxCellRange
 	items          []xlsxFormulaValue
@@ -767,11 +800,15 @@ type xlsxOddFirstCouponTerms struct {
 	ff         float64
 }
 
-// xlsxFormulaEval 实现带循环引用防护、依赖求值、动态数组溢出、惰性行列索引、共享公式模板、词法作用域与迭代收敛的工作簿级Excel公式求值器
+// xlsxFormulaEval 实现带循环引用防护、依赖求值、动态数组溢出、惰性行列索引、共享公式模板、词法作用域、确定性时钟随机源与迭代收敛的工作簿级Excel公式求值器
 type xlsxFormulaEval struct {
 	ctx             context.Context
 	abortErr        error
 	resolver        FormulaResolver
+	clock           func() time.Time
+	rng             *rand.Rand
+	circularZero    bool
+	circularHit     bool
 	palette         *[64][3]uint8
 	sheets          []*Sheet
 	sheetIndex      map[string]int
@@ -841,6 +878,43 @@ type xlsxDAGLevelResult struct {
 func WithFormulaResolver(r FormulaResolver) EvalOption {
 	return func(cfg *evalConfig) {
 		cfg.resolver = r
+	}
+}
+
+// WithEvalClock 为NOW、TODAY及条件格式timePeriod注入确定性时钟函数
+// 入参: fn 返回当前时间的时钟函数
+// 返回: EvalOption 公式求值选项函数
+func WithEvalClock(fn func() time.Time) EvalOption {
+	return func(cfg *evalConfig) {
+		cfg.clock = fn
+	}
+}
+
+// WithEvalRandSeed 为RAND、RANDBETWEEN与RANDARRAY注入确定性伪随机种子
+// 入参: seed 64位随机种子
+// 返回: EvalOption 公式求值选项函数
+func WithEvalRandSeed(seed int64) EvalOption {
+	return func(cfg *evalConfig) {
+		cfg.randSeed = seed
+		cfg.hasRandSeed = true
+	}
+}
+
+// WithEvalCircularWarning 注册非迭代模式下检测到循环引用时的路径诊断告警回调
+// 入参: fn 接收全部循环引用路径切片的回调函数
+// 返回: EvalOption 公式求值选项函数
+func WithEvalCircularWarning(fn func([][]CellRef)) EvalOption {
+	return func(cfg *evalConfig) {
+		cfg.circularWarning = fn
+	}
+}
+
+// WithEvalCircularZero 控制非迭代模式下循环引用是否遵循Excel置零策略（默认false保持#REF!兼容）
+// 入参: enable 是否开启非迭代循环引用置零策略
+// 返回: EvalOption 公式求值选项函数
+func WithEvalCircularZero(enable bool) EvalOption {
+	return func(cfg *evalConfig) {
+		cfg.circularZero = enable
 	}
 }
 
@@ -1584,7 +1658,7 @@ func xlsxTryShiftRefToken(s string, pos, rowDelta, colDelta int) (string, int, b
 	}
 	if aRef, next1, ok1 := xlsxParseSingleA1At(s, pos); ok1 {
 		op, opLen := xlsxScanTrimOpAt(s, next1)
-		if next1 < n && (s[next1] == '(' || s[next1] == '!' || s[next1] == '_' || (s[next1] == '.' && opLen == 0 && !xlsxIsFieldChainNotFunc(s, next1))) {
+		if next1 < n && (s[next1] == '(' || s[next1] == '!' || s[next1] == '_' || s[next1] == '[' || (s[next1] == '.' && opLen == 0 && !xlsxIsFieldChainNotFunc(s, next1))) {
 			return "", pos, false
 		}
 		if next1 < n && ((s[next1] >= 'A' && s[next1] <= 'Z') || (s[next1] >= 'a' && s[next1] <= 'z') || (s[next1] >= '0' && s[next1] <= '9')) {
@@ -2008,7 +2082,7 @@ func xlsxTryAdjustRefForInsertDelete(s string, pos int, isRow bool, at, delta in
 	}
 	if aRef, next1, ok1 := xlsxParseSingleA1At(s, pos); ok1 {
 		op, opLen := xlsxScanTrimOpAt(s, next1)
-		if next1 < n && (s[next1] == '(' || s[next1] == '!' || s[next1] == '_' || (s[next1] == '.' && opLen == 0 && !xlsxIsFieldChainNotFunc(s, next1))) {
+		if next1 < n && (s[next1] == '(' || s[next1] == '!' || s[next1] == '_' || s[next1] == '[' || (s[next1] == '.' && opLen == 0 && !xlsxIsFieldChainNotFunc(s, next1))) {
 			return "", pos, false
 		}
 		if next1 < n && ((s[next1] >= 'A' && s[next1] <= 'Z') || (s[next1] >= 'a' && s[next1] <= 'z') || (s[next1] >= '0' && s[next1] <= '9')) {
@@ -2697,11 +2771,11 @@ func xlsxNewFormulaEvalWithLinks(sheets []*Sheet, definedNames []DefinedName, ex
 	}
 }
 
-// xlsxCellHasFormula 判断单元格是否包含显式公式或未展开的共享公式从格定义
+// xlsxCellHasFormula 判断单元格是否包含显式公式、未展开共享公式或What-If模拟运算表定义
 // 入参: c 目标单元格结构
 // 返回: bool 单元格是否具备公式
 func xlsxCellHasFormula(c Cell) bool {
-	return c.Formula != "" || (strings.EqualFold(c.FormulaType, "shared") && c.FormulaSharedIdx >= 0)
+	return c.Formula != "" || (strings.EqualFold(c.FormulaType, "shared") && c.FormulaSharedIdx >= 0) || (strings.EqualFold(c.FormulaType, "dataTable") && c.FormulaRef != "")
 }
 
 // xlsxClearCellOldSpill 清除动态数组主格在旧SpillRef范围内残留的溢出从格并失效所在工作表的向量索引缓存
@@ -2794,17 +2868,25 @@ func xlsxRandIntRange(loF, hiF float64) (float64, bool) {
 }
 
 // xlsxEvalWorkbookContextWithCalcPal 在携带工作簿自定义调色板的前提下执行全工作簿公式求值与动态数组溢出写入
-// 入参: ctx 取消Context，nil不检查取消, sheets 工作表指针切片, definedNames 命名常量与命名区域切片, externalLinks 外部工作簿缓存链接切片, date1904 是否启用1904日期历法, calcProps 工作簿计算属性, forceAll 是否强制重算已有缓存值的公式, pal 工作簿自定义索引调色板
-// 返回: error Context取消错误
+// 入参: ctx 取消上下文，nil不检查取消, sheets 工作表指针切片, definedNames 命名常量与命名区域切片, externalLinks 外部工作簿缓存链接切片, date1904 是否启用1904日期历法, calcProps 工作簿计算属性, forceAll 是否强制重算已有缓存值的公式, pal 工作簿自定义索引调色板
+// 返回: error 上下文取消错误
 func xlsxEvalWorkbookContextWithCalcPal(ctx context.Context, sheets []*Sheet, definedNames []DefinedName, externalLinks []WorkbookExternalLink, date1904 bool, calcProps *WorkbookCalcProperties, forceAll bool, pal *[64][3]uint8) error {
 	return xlsxEvalWorkbookContextWithResolver(ctx, sheets, definedNames, externalLinks, date1904, calcProps, forceAll, pal, nil)
 }
 
 // xlsxEvalWorkbookContextWithResolver 在携带工作簿自定义调色板与可选外部公式回调的前提下执行全工作簿公式求值与动态数组溢出写入
-// 入参: ctx 取消Context，nil不检查取消, sheets 工作表指针切片, definedNames 命名常量与命名区域切片, externalLinks 外部工作簿缓存链接切片, date1904 是否启用1904日期历法, calcProps 工作簿计算属性, forceAll 是否强制重算已有缓存值的公式, pal 工作簿自定义索引调色板, resolver 外部公式回调
-// 返回: error Context取消错误
+// 入参: ctx 取消上下文，nil不检查取消, sheets 工作表指针切片, definedNames 命名常量与命名区域切片, externalLinks 外部工作簿缓存链接切片, date1904 是否启用1904日期历法, calcProps 工作簿计算属性, forceAll 是否强制重算已有缓存值的公式, pal 工作簿自定义索引调色板, resolver 外部公式回调
+// 返回: error 取消错误
 func xlsxEvalWorkbookContextWithResolver(ctx context.Context, sheets []*Sheet, definedNames []DefinedName, externalLinks []WorkbookExternalLink, date1904 bool, calcProps *WorkbookCalcProperties, forceAll bool, pal *[64][3]uint8, resolver FormulaResolver) error {
+	return xlsxEvalWorkbookContextWithConfig(ctx, sheets, definedNames, externalLinks, date1904, calcProps, forceAll, pal, evalConfig{resolver: resolver})
+}
+
+// xlsxEvalWorkbookContextWithConfig 在完整evalConfig配置下执行全工作簿公式求值、动态数组溢出与What-If模拟运算表计算
+// 入参: ctx 取消上下文，nil不检查取消, sheets 工作表指针切片, definedNames 命名常量与命名区域切片, externalLinks 外部工作簿缓存链接切片, date1904 是否启用1904日期历法, calcProps 工作簿计算属性, forceAll 是否强制重算已有缓存值的公式, pal 工作簿自定义索引调色板, cfg 完整公式求值配置
+// 返回: error 取消错误
+func xlsxEvalWorkbookContextWithConfig(ctx context.Context, sheets []*Sheet, definedNames []DefinedName, externalLinks []WorkbookExternalLink, date1904 bool, calcProps *WorkbookCalcProperties, forceAll bool, pal *[64][3]uint8, cfg evalConfig) error {
 	hasAny := false
+	hasDataTables := false
 	for _, s := range sheets {
 		if s == nil {
 			continue
@@ -2814,31 +2896,52 @@ func xlsxEvalWorkbookContextWithResolver(ctx context.Context, sheets []*Sheet, d
 		}
 		for _, cols := range s.Rows {
 			for _, cell := range cols {
-				hasFormula := cell.Formula != "" || (strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0)
-				if hasFormula && (forceAll || (!cell.hasCachedValue && cell.Raw == "" && cell.Text == "")) {
+				if strings.EqualFold(cell.FormulaType, "dataTable") && cell.FormulaRef != "" {
+					hasDataTables = true
+					if forceAll || (!cell.hasCachedValue && cell.Raw == "" && cell.Text == "") {
+						hasAny = true
+					}
+					continue
+				}
+				if xlsxCellHasFormula(cell) && (forceAll || (!cell.hasCachedValue && cell.Raw == "" && cell.Text == "")) {
 					hasAny = true
-					break
 				}
 			}
-			if hasAny {
-				break
-			}
-		}
-		if hasAny {
-			break
 		}
 	}
 	if !hasAny {
 		return nil
 	}
 	if forceAll {
-		for _, s := range sheets {
+		validSpills := make(map[xlsxCellCoord]bool)
+		for si, s := range sheets {
 			if s == nil {
 				continue
 			}
 			for r, cols := range s.Rows {
 				for c, cell := range cols {
-					if cell.IsSpill && !xlsxCellHasFormula(cell) {
+					if cell.SpillRef != "" && xlsxCellHasFormula(cell) {
+						if rng, ok := xlsxParseRangeRef(cell.SpillRef); ok {
+							for sr := rng.StartRow; sr <= rng.EndRow; sr++ {
+								for sc := rng.StartCol; sc <= rng.EndCol; sc++ {
+									if sr == r && sc == c {
+										continue
+									}
+									validSpills[xlsxCellCoord{sheet: si, row: sr, col: sc}] = true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		for si, s := range sheets {
+			if s == nil {
+				continue
+			}
+			for r, cols := range s.Rows {
+				for c, cell := range cols {
+					if cell.IsSpill && !xlsxCellHasFormula(cell) && !validSpills[xlsxCellCoord{sheet: si, row: r, col: c}] {
 						if cell.Style == nil && cell.LinkURI == "" && cell.LinkLocation == "" {
 							delete(cols, c)
 						} else {
@@ -2851,11 +2954,6 @@ func xlsxEvalWorkbookContextWithResolver(ctx context.Context, sheets []*Sheet, d
 								LinkTooltip:      cell.LinkTooltip,
 							}
 						}
-						continue
-					}
-					if cell.SpillRef != "" && xlsxCellHasFormula(cell) {
-						cell.SpillRef = ""
-						cols[c] = cell
 					}
 				}
 				if len(cols) == 0 {
@@ -2866,12 +2964,32 @@ func xlsxEvalWorkbookContextWithResolver(ctx context.Context, sheets []*Sheet, d
 	}
 	ev := xlsxNewFormulaEvalWithLinks(sheets, definedNames, externalLinks, date1904)
 	ev.ctx = ctx
-	ev.resolver = resolver
+	ev.resolver = cfg.resolver
+	ev.clock = cfg.clock
+	ev.circularZero = cfg.circularZero
+	if cfg.hasRandSeed {
+		ev.rng = rand.New(rand.NewPCG(uint64(cfg.randSeed), uint64(cfg.randSeed)^0x9e3779b97f4a7c15))
+	}
 	ev.palette = pal
 	ev.r1c1Mode = calcProps != nil && strings.EqualFold(strings.TrimSpace(calcProps.RefMode), "R1C1")
 	ev.preferCached = !forceAll
 	maxIter := 1
 	iterDelta := 0.001
+	if !forceAll {
+		ev.keepCached = make(map[xlsxCellCoord]bool)
+		for si, s := range sheets {
+			if s == nil {
+				continue
+			}
+			for r, cols := range s.Rows {
+				for c, cell := range cols {
+					if xlsxCellHasFormula(cell) && (cell.hasCachedValue || cell.Raw != "" || cell.Text != "") {
+						ev.keepCached[xlsxCellCoord{sheet: si, row: r, col: c}] = true
+					}
+				}
+			}
+		}
+	}
 	if calcProps != nil && calcProps.Iterate {
 		ev.iterMode = true
 		ev.iterPrev = make(map[xlsxCellCoord]xlsxFormulaValue)
@@ -2885,24 +3003,8 @@ func xlsxEvalWorkbookContextWithResolver(ctx context.Context, sheets []*Sheet, d
 		if calcProps.IterateDelta > 0 && isFiniteFloat(calcProps.IterateDelta) {
 			iterDelta = calcProps.IterateDelta
 		}
-		if !forceAll {
-			ev.keepCached = make(map[xlsxCellCoord]bool)
-			for si, s := range sheets {
-				if s == nil {
-					continue
-				}
-				for r, cols := range s.Rows {
-					for c, cell := range cols {
-						hasFormula := cell.Formula != "" || (strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0)
-						if hasFormula && (cell.hasCachedValue || cell.Raw != "" || cell.Text != "") {
-							ev.keepCached[xlsxCellCoord{sheet: si, row: r, col: c}] = true
-						}
-					}
-				}
-			}
-		}
 	}
-	if !ev.iterMode && !ev.r1c1Mode && ev.resolver == nil && runtime.GOMAXPROCS(0) > 1 {
+	if !ev.iterMode && !ev.r1c1Mode && !hasDataTables && !cfg.hasRandSeed && cfg.clock == nil && !cfg.circularZero && cfg.circularWarning == nil && ev.resolver == nil && runtime.GOMAXPROCS(0) > 1 {
 		done, err := xlsxEvalWorkbookLevelizedDAG(ctx, ev, sheets, date1904, forceAll)
 		if err != nil {
 			return err
@@ -2911,19 +3013,73 @@ func xlsxEvalWorkbookContextWithResolver(ctx context.Context, sheets []*Sheet, d
 			return nil
 		}
 	}
+	type cellSnap struct {
+		typ  CellValueType
+		raw  string
+		text string
+	}
+	snapRange := func(s *Sheet, ref string, skipR, skipC int) map[[2]int]cellSnap {
+		if s == nil || ref == "" {
+			return nil
+		}
+		rng, ok := xlsxParseRangeRef(ref)
+		if !ok {
+			return nil
+		}
+		m := make(map[[2]int]cellSnap, (rng.EndRow-rng.StartRow+1)*(rng.EndCol-rng.StartCol+1))
+		for rr := rng.StartRow; rr <= rng.EndRow; rr++ {
+			for cc := rng.StartCol; cc <= rng.EndCol; cc++ {
+				if rr == skipR && cc == skipC {
+					continue
+				}
+				c0 := s.Cell(rr, cc)
+				m[[2]int{rr, cc}] = cellSnap{typ: c0.Type, raw: c0.Raw, text: c0.Text}
+			}
+		}
+		return m
+	}
+	rangeChanged := func(s *Sheet, ref string, skipR, skipC int, prev map[[2]int]cellSnap) bool {
+		if s == nil || ref == "" {
+			return len(prev) > 0
+		}
+		rng, ok := xlsxParseRangeRef(ref)
+		if !ok {
+			return len(prev) > 0
+		}
+		cnt := 0
+		for rr := rng.StartRow; rr <= rng.EndRow; rr++ {
+			for cc := rng.StartCol; cc <= rng.EndCol; cc++ {
+				if rr == skipR && cc == skipC {
+					continue
+				}
+				cnt++
+				c0 := s.Cell(rr, cc)
+				cur := cellSnap{typ: c0.Type, raw: c0.Raw, text: c0.Text}
+				if old, ok2 := prev[[2]int{rr, cc}]; !ok2 || old != cur {
+					return true
+				}
+			}
+		}
+		return cnt != len(prev)
+	}
 	iterCur := make(map[xlsxCellCoord]xlsxFormulaValue)
-	for iter := 0; iter < maxIter; iter++ {
+	spillPass := 0
+	for iter := 0; iter < maxIter || (!ev.iterMode && spillPass > 0); iter++ {
 		if iter > 0 {
-			for k, v := range ev.cache {
-				ev.iterPrev[k] = v
+			if ev.iterMode {
+				for k, v := range ev.cache {
+					ev.iterPrev[k] = v
+				}
+				for k, v := range ev.rawCache {
+					ev.iterPrev[k] = v
+				}
+				for k, v := range iterCur {
+					ev.iterPrev[k] = v
+				}
+				clear(iterCur)
+			} else if cfg.hasRandSeed {
+				ev.rng = rand.New(rand.NewPCG(uint64(cfg.randSeed), uint64(cfg.randSeed)^0x9e3779b97f4a7c15))
 			}
-			for k, v := range ev.rawCache {
-				ev.iterPrev[k] = v
-			}
-			for k, v := range iterCur {
-				ev.iterPrev[k] = v
-			}
-			clear(iterCur)
 			ev.cache = make(map[xlsxCellCoord]xlsxFormulaValue)
 			ev.rawCache = make(map[xlsxCellCoord]xlsxFormulaValue)
 			ev.vecIndices = make(map[xlsxVecKey]*xlsxVecIndex)
@@ -2931,6 +3087,7 @@ func xlsxEvalWorkbookContextWithResolver(ctx context.Context, sheets []*Sheet, d
 			ev.preferCached = false
 		}
 		allConverged := true
+		anySpillChanged := false
 		for si, s := range sheets {
 			if s == nil {
 				continue
@@ -2955,12 +3112,11 @@ func xlsxEvalWorkbookContextWithResolver(ctx context.Context, sheets []*Sheet, d
 				sort.Ints(colKeys)
 				for _, c := range colKeys {
 					cell, ok := cols[c]
-					hasFormula := ok && (cell.Formula != "" || (strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0))
-					if !hasFormula {
+					if !ok || !xlsxCellHasFormula(cell) || strings.EqualFold(cell.FormulaType, "dataTable") {
 						continue
 					}
 					key := xlsxCellCoord{sheet: si, row: r, col: c}
-					if !forceAll && (ev.keepCached[key] || (iter == 0 && (cell.hasCachedValue || cell.Raw != "" || cell.Text != ""))) {
+					if !forceAll && ev.keepCached[key] {
 						continue
 					}
 					val := ev.evalCellRaw(si, r, c)
@@ -2979,19 +3135,30 @@ func xlsxEvalWorkbookContextWithResolver(ctx context.Context, sheets []*Sheet, d
 					}
 					isLegacyCSE := strings.EqualFold(cell.FormulaType, "array") && cell.FormulaRef != "" && !cell.DynamicArray
 					if isLegacyCSE {
+						prevSnap := snapRange(s, cell.FormulaRef, r, c)
 						xlsxApplyLegacyCSEArray(ev, s, si, r, c, cell.FormulaRef, val, date1904)
+						if rangeChanged(s, cell.FormulaRef, r, c, prevSnap) {
+							anySpillChanged = true
+						}
 						continue
 					}
 					if val.kind == xlsxValArray && (val.rows > 1 || val.cols > 1) {
-						if cell.SpillRef != "" {
-							xlsxClearCellOldSpill(ev, s, si, r, c, cell.SpillRef)
+						oldSpillRef := cell.SpillRef
+						prevSnap := snapRange(s, oldSpillRef, r, c)
+						if oldSpillRef != "" {
+							xlsxClearCellOldSpill(ev, s, si, r, c, oldSpillRef)
 						}
 						xlsxApplyDynamicSpill(ev, s, si, r, c, val, date1904)
+						newSpillRef := s.Cell(r, c).SpillRef
+						if newSpillRef != oldSpillRef || (newSpillRef != "" && rangeChanged(s, newSpillRef, r, c, prevSnap)) {
+							anySpillChanged = true
+						}
 						continue
 					}
 					if cell.SpillRef != "" {
 						xlsxClearCellOldSpill(ev, s, si, r, c, cell.SpillRef)
 						cell.SpillRef = ""
+						anySpillChanged = true
 					}
 					if cell.DynamicArray {
 						if strings.EqualFold(cell.FormulaType, "array") {
@@ -3008,8 +3175,132 @@ func xlsxEvalWorkbookContextWithResolver(ctx context.Context, sheets []*Sheet, d
 				}
 			}
 		}
-		if !ev.iterMode || (iter > 0 && allConverged) {
+		if !ev.iterMode {
+			if anySpillChanged && spillPass < 2 {
+				spillPass++
+				continue
+			}
 			break
+		}
+		if iter > 0 && allConverged {
+			break
+		}
+	}
+	if hasDataTables {
+		if err := xlsxEvalDataTables(ev, sheets, date1904, forceAll); err != nil {
+			return err
+		}
+	}
+	if !ev.iterMode && (ev.circularZero || cfg.circularWarning != nil) && ev.circularHit {
+		cycles := xlsxFindCircularReferences(sheets, definedNames, externalLinks, date1904, calcProps)
+		if ev.circularZero && len(cycles) > 0 {
+			circSet := make(map[xlsxCellCoord]bool)
+			for _, cyc := range cycles {
+				for _, ref := range cyc {
+					k := xlsxCellCoord{sheet: ref.SheetIndex, row: ref.Row, col: ref.Col}
+					circSet[k] = true
+					if ref.SheetIndex >= 0 && ref.SheetIndex < len(sheets) && sheets[ref.SheetIndex] != nil {
+						s := sheets[ref.SheetIndex]
+						if cols := s.Rows[ref.Row]; cols != nil {
+							if cell, ok := cols[ref.Col]; ok {
+								if cell.SpillRef != "" {
+									xlsxClearCellOldSpill(ev, s, ref.SheetIndex, ref.Row, ref.Col, cell.SpillRef)
+									cell.SpillRef = ""
+								}
+								xlsxWriteFormulaResultToCell(s, ref.Row, ref.Col, &cell, xlsxFormulaValue{kind: xlsxValNum}, date1904, ev.palette)
+								cols[ref.Col] = cell
+							}
+						}
+					}
+				}
+			}
+			for pass := 0; pass < 2; pass++ {
+				if cfg.hasRandSeed {
+					ev.rng = rand.New(rand.NewPCG(uint64(cfg.randSeed), uint64(cfg.randSeed)^0x9e3779b97f4a7c15))
+				}
+				ev.cache = make(map[xlsxCellCoord]xlsxFormulaValue, len(circSet))
+				ev.rawCache = make(map[xlsxCellCoord]xlsxFormulaValue, len(circSet))
+				ev.vecIndices = make(map[xlsxVecKey]*xlsxVecIndex)
+				ev.spillRanges = make(map[xlsxCellCoord]xlsxCellRange)
+				ev.preferCached = false
+				for k := range circSet {
+					ev.cache[k] = xlsxFormulaValue{kind: xlsxValNum}
+					ev.rawCache[k] = xlsxFormulaValue{kind: xlsxValNum}
+				}
+				passSpillChanged := false
+				for si, s := range sheets {
+					if s == nil {
+						continue
+					}
+					for _, r := range xlsxSortedRowKeys(s.Rows) {
+						if ctx != nil {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						cols := s.Rows[r]
+						for _, c := range xlsxSortedColKeys(cols) {
+							k := xlsxCellCoord{sheet: si, row: r, col: c}
+							if circSet[k] || (!forceAll && ev.keepCached[k]) {
+								continue
+							}
+							cell := cols[c]
+							if !xlsxCellHasFormula(cell) || strings.EqualFold(cell.FormulaType, "dataTable") {
+								continue
+							}
+							val := ev.evalCellRaw(si, r, c)
+							if ev.abortErr != nil {
+								return ev.abortErr
+							}
+							isLegacyCSE := strings.EqualFold(cell.FormulaType, "array") && cell.FormulaRef != "" && !cell.DynamicArray
+							if isLegacyCSE {
+								prevSnap := snapRange(s, cell.FormulaRef, r, c)
+								xlsxApplyLegacyCSEArray(ev, s, si, r, c, cell.FormulaRef, val, date1904)
+								if rangeChanged(s, cell.FormulaRef, r, c, prevSnap) {
+									passSpillChanged = true
+								}
+								continue
+							}
+							if val.kind == xlsxValArray && (val.rows > 1 || val.cols > 1) {
+								oldSpillRef := cell.SpillRef
+								prevSnap := snapRange(s, oldSpillRef, r, c)
+								if oldSpillRef != "" {
+									xlsxClearCellOldSpill(ev, s, si, r, c, oldSpillRef)
+								}
+								xlsxApplyDynamicSpill(ev, s, si, r, c, val, date1904)
+								newSpillRef := s.Cell(r, c).SpillRef
+								if newSpillRef != oldSpillRef || (newSpillRef != "" && rangeChanged(s, newSpillRef, r, c, prevSnap)) {
+									passSpillChanged = true
+								}
+								continue
+							}
+							if cell.SpillRef != "" {
+								xlsxClearCellOldSpill(ev, s, si, r, c, cell.SpillRef)
+								cell.SpillRef = ""
+								passSpillChanged = true
+							}
+							if cell.DynamicArray {
+								if strings.EqualFold(cell.FormulaType, "array") {
+									cell.FormulaType = ""
+								}
+								cell.FormulaRef = ""
+							}
+							sc := ev.derefScalar(val)
+							delete(ev.rawCache, k)
+							delete(ev.spillRanges, k)
+							xlsxWriteFormulaResultToCell(s, r, c, &cell, sc, date1904, ev.palette)
+							cols[c] = cell
+							ev.invalidateVecIndices(si, r, c)
+						}
+					}
+				}
+				if !passSpillChanged {
+					break
+				}
+			}
+		}
+		if cfg.circularWarning != nil && len(cycles) > 0 {
+			cfg.circularWarning(cycles)
 		}
 	}
 	return nil
@@ -3152,8 +3443,8 @@ func xlsxEvalDAGNode(we *xlsxFormulaEval, nd *xlsxDAGNode) xlsxFormulaValue {
 }
 
 // xlsxEvalWorkbookLevelizedDAG 对无动态引用且无环的公式DAG按CSR建图与Kahn拓扑分层多核并发求值，含环或溢出节点自动安全回退串行
-// 入参: ctx 取消Context, ev 主公式求值器, sheets 工作表列表, date1904 是否启用1904日期历法, forceAll 是否强制全量重算
-// 返回: bool 是否已完成全部公式求值（false表示检测到动态引用需回退串行）, error Context取消错误
+// 入参: ctx 取消上下文, ev 主公式求值器, sheets 工作表列表, date1904 是否启用1904日期历法, forceAll 是否强制全量重算
+// 返回: bool 是否已完成全部公式求值（false表示检测到动态引用需回退串行）, error 上下文取消错误
 func xlsxEvalWorkbookLevelizedDAG(ctx context.Context, ev *xlsxFormulaEval, sheets []*Sheet, date1904, forceAll bool) (bool, error) {
 	var nodes []xlsxDAGNode
 	fidx := make([]xlsxSheetFormulaIndex, len(sheets))
@@ -4077,6 +4368,15 @@ func xlsxApplyDynamicSpill(ev *xlsxFormulaEval, s *Sheet, si, r, c int, arr xlsx
 	spillRng := xlsxCellRange{sheet: si, startRow: r, startCol: c, endRow: rEnd, endCol: cEnd}
 	defer ev.invalidateSheetVecIndices(si)
 	spillRef := xlsxFormatRangeRef(CellRange{StartRow: spillRng.startRow, StartCol: spillRng.startCol, EndRow: spillRng.endRow, EndCol: spillRng.endCol})
+	if strings.EqualFold(anchor.FormulaType, "shared") && anchor.FormulaSharedIdx >= 0 {
+		ev.ensureSharedTemplates(si)
+		if anchor.Formula == "" {
+			if tmpl := ev.sharedTemplates[xlsxSharedKey{sheet: si, si: anchor.FormulaSharedIdx}]; tmpl != nil && tmpl.masterFormula != "" {
+				anchor.Formula = xlsxShiftFormula(tmpl.masterFormula, r-tmpl.masterRow, c-tmpl.masterCol)
+			}
+		}
+		anchor.FormulaSharedIdx = -1
+	}
 	anchor.FormulaType = "array"
 	anchor.FormulaRef = spillRef
 	anchor.SpillRef = spillRef
@@ -4168,6 +4468,20 @@ func xlsxWriteFormulaResultToCell(s *Sheet, r, c int, cell *Cell, val xlsxFormul
 			cell.Image = nil
 		}
 	}
+	if val.linkURI != "" {
+		if strings.HasPrefix(val.linkURI, "#") {
+			cell.LinkLocation = strings.TrimPrefix(val.linkURI, "#")
+			cell.LinkURI = ""
+		} else {
+			cell.LinkURI = val.linkURI
+			cell.LinkLocation = ""
+		}
+		cell.formulaLink = true
+	} else if cell.formulaLink {
+		cell.LinkURI = ""
+		cell.LinkLocation = ""
+		cell.formulaLink = false
+	}
 	switch val.kind {
 	case xlsxValNum:
 		cell.Raw = strconv.FormatFloat(val.num, 'g', 15, 64)
@@ -4223,16 +4537,38 @@ func xlsxWriteFormulaResultToCell(s *Sheet, r, c int, cell *Cell, val xlsxFormul
 	}
 }
 
-// xlsxMakeChartFormulaLookup 构造供ooxgo_chart.go回查真实工作簿单元格数据的回调函数
-// 入参: sheets 工作表指针切片, definedNames 命名常量与命名区域切片, date1904 是否启用1904日期历法
-// 返回: chartFormulaLookup 图表公式数据回查函数
-func xlsxMakeChartFormulaLookup(sheets []*Sheet, definedNames []DefinedName, date1904 bool) chartFormulaLookup {
-	ev := xlsxNewFormulaEvalWithLinks(sheets, definedNames, nil, date1904)
+// xlsxMakeChartFormulaLookup 构造支持plotVisOnly隐藏行列过滤、当前工作表绑定与外部链接回查的图表公式取值回调
+// 入参: sheets 工作表指针切片, definedNames 命名常量与命名区域切片, externalLinks 外部链接工作簿切片, date1904 是否启用1904日期历法, curSheetIdx 当前图表所在工作表0基索引
+// 返回: chartFormulaLookupVis 支持可见性过滤并报告是否包含隐藏单元格的图表回查函数
+func xlsxMakeChartFormulaLookup(sheets []*Sheet, definedNames []DefinedName, externalLinks []WorkbookExternalLink, date1904 bool, curSheetIdx int) chartFormulaLookupVis {
+	ev := xlsxNewFormulaEvalWithLinks(sheets, definedNames, externalLinks, date1904)
 	ev.readOnly = true
-	return func(ref string) ([]string, []float64, bool) {
+	baseSheet := curSheetIdx
+	if baseSheet < 0 || baseSheet >= len(sheets) {
+		baseSheet = 0
+	}
+	isRowHidden := func(sh *Sheet, r int) bool {
+		if sh == nil {
+			return false
+		}
+		if sh.HiddenRows[r] || (sh.filterHiddenRows != nil && sh.filterHiddenRows[r]) || xlsxIsRowOutlineHidden(sh, r) {
+			return true
+		}
+		if sh.ZeroHeight && (sh.explicitRowHidden == nil || !sh.explicitRowHidden[r]) && sh.RowHeights[r] <= 0 {
+			return true
+		}
+		return false
+	}
+	isColHidden := func(sh *Sheet, c int) bool {
+		if sh == nil {
+			return false
+		}
+		return sh.colHiddenAt(c) || xlsxIsColOutlineHidden(sh, c)
+	}
+	return func(ref string, plotVisOnly bool) ([]string, []float64, bool, bool) {
 		s := strings.TrimSpace(ref)
 		if s == "" {
-			return nil, nil, false
+			return nil, nil, false, false
 		}
 		if strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") {
 			s = strings.TrimSpace(s[1 : len(s)-1])
@@ -4240,11 +4576,12 @@ func xlsxMakeChartFormulaLookup(sheets []*Sheet, definedNames []DefinedName, dat
 		parts := xlsxSplitFormulaList(s)
 		var cats []string
 		var vals []float64
+		hasHidden := false
 		for _, part := range parts {
-			rng, ok := ev.resolveRefString(0, part)
+			rng, ok := ev.resolveRefString(baseSheet, part)
 			if !ok {
 				ast := ev.parseCached(part)
-				v := ev.evalExpr(ast, 0, 0, 0)
+				v := ev.evalExpr(ast, baseSheet, 0, 0)
 				if v.kind == xlsxValRef {
 					rng = v.ref
 					ok = true
@@ -4269,13 +4606,48 @@ func xlsxMakeChartFormulaLookup(sheets []*Sheet, definedNames []DefinedName, dat
 					continue
 				}
 			}
-			if !ok || rng.sheet < 0 || rng.sheet >= len(ev.sheets) || ev.sheets[rng.sheet] == nil {
+			if !ok {
+				continue
+			}
+			if rng.extLinkIdx > 0 {
+				r0, c0, r1, c1, okExt := ev.clampExternalRange(rng)
+				if !okExt {
+					continue
+				}
+				for r := r0; r <= r1; r++ {
+					for c := c0; c <= c1; c++ {
+						sc := ev.derefScalar(ev.evalRangeCell(rng, 0, r, c))
+						cats = append(cats, xlsxValToString(sc))
+						if n, nok := xlsxValToNumberStrict(sc); nok {
+							vals = append(vals, n)
+						} else {
+							vals = append(vals, math.NaN())
+						}
+					}
+				}
+				continue
+			}
+			if rng.sheet < 0 || rng.sheet >= len(ev.sheets) || ev.sheets[rng.sheet] == nil {
 				continue
 			}
 			sh := ev.sheets[rng.sheet]
 			r0, c0, r1, c1 := ev.clampRange(sh, rng)
 			for r := r0; r <= r1; r++ {
+				rowHid := isRowHidden(sh, r)
+				if rowHid {
+					hasHidden = true
+					if plotVisOnly {
+						continue
+					}
+				}
 				for c := c0; c <= c1; c++ {
+					colHid := isColHidden(sh, c)
+					if colHid {
+						hasHidden = true
+						if plotVisOnly {
+							continue
+						}
+					}
 					coord := xlsxCellCoord{sheet: rng.sheet, row: r, col: c}
 					if ev.readOnly {
 						if rv, okRO := ev.roSpillCells[coord]; okRO {
@@ -4296,6 +4668,9 @@ func xlsxMakeChartFormulaLookup(sheets []*Sheet, definedNames []DefinedName, dat
 					}
 					cell := sh.Cell(r, c)
 					txt := cell.Text
+					if txt == "" && cell.Raw != "" {
+						txt = cell.Raw
+					}
 					var num float64
 					hasNum := false
 					if cell.Formula != "" && cell.Raw == "" && cell.Text == "" {
@@ -4329,9 +4704,9 @@ func xlsxMakeChartFormulaLookup(sheets []*Sheet, definedNames []DefinedName, dat
 			}
 		}
 		if len(cats) == 0 && len(vals) == 0 {
-			return nil, nil, false
+			return nil, nil, hasHidden, false
 		}
-		return cats, vals, true
+		return cats, vals, hasHidden, true
 	}
 }
 
@@ -5175,13 +5550,17 @@ func xlsxYearFrac(startSerial, endSerial float64, basis int, date1904 bool) (flo
 		}
 		return float64((ey-sy)*360+(em-sm)*30+(ed-sd)) / 360.0, ""
 	case 1:
-		sy, ey := ts.Year(), te.Year()
+		sy, sm, sd, _, _, _, _ := xlsxSerialDateParts(s, date1904)
+		ey, em, ed, _, _, _, _ := xlsxSerialDateParts(e, date1904)
+		isExcelLeap := func(y int) bool {
+			return (!date1904 && y == 1900) || xlsxIsLeapYear(y)
+		}
 		sameOrWithinOneYear := func() bool {
 			if sy == ey {
 				return true
 			}
 			if ey == sy+1 {
-				if te.Month() < ts.Month() || (te.Month() == ts.Month() && te.Day() <= ts.Day()) {
+				if em < sm || (em == sm && ed <= sd) {
 					return true
 				}
 			}
@@ -5189,11 +5568,11 @@ func xlsxYearFrac(startSerial, endSerial float64, basis int, date1904 bool) (flo
 		}
 		if sameOrWithinOneYear() {
 			denom := 365.0
-			if xlsxIsLeapYear(sy) && ts.Month() <= 2 && (ey > sy || te.Month() > 2 || (te.Month() == 2 && te.Day() == 29)) {
+			if isExcelLeap(sy) && sm <= 2 && (ey > sy || em > 2 || (em == 2 && ed == 29)) {
 				denom = 366.0
-			} else if ey > sy && xlsxIsLeapYear(ey) && (te.Month() > 2 || (te.Month() == 2 && te.Day() == 29)) {
+			} else if ey > sy && isExcelLeap(ey) && (em > 2 || (em == 2 && ed == 29)) {
 				denom = 366.0
-			} else if sy == ey && xlsxIsLeapYear(sy) {
+			} else if sy == ey && isExcelLeap(sy) {
 				denom = 366.0
 			}
 			return actualDays / denom, ""
@@ -5203,6 +5582,9 @@ func xlsxYearFrac(startSerial, endSerial float64, basis int, date1904 bool) (flo
 			return 0, xlsxErrNum
 		}
 		leaps := xlsxLeapYearsUpTo(int64(ey)) - xlsxLeapYearsUpTo(int64(sy)-1)
+		if !date1904 && sy <= 1900 && ey >= 1900 {
+			leaps++
+		}
 		totalYearDays := float64(years)*365.0 + float64(leaps)
 		avgYear := totalYearDays / float64(years)
 		return actualDays / avgYear, ""
@@ -7331,9 +7713,9 @@ func xlsxBesselI(x float64, n int) float64 {
 	return sign * (math.Exp(x) / math.Sqrt(2.0*math.Pi*x)) * sum
 }
 
-// xlsxBesselKContext 在支持Context取消的前提下计算整数阶修正第二类贝塞尔函数K_n(x)
-// 入参: ctx 取消Context，nil不检查取消, x 正实数自变量, n 非负整数阶数
-// 返回: float64 K_n(x)函数值, error Context取消错误
+// xlsxBesselKContext 在支持上下文取消的前提下计算整数阶修正第二类贝塞尔函数K_n(x)
+// 入参: ctx 取消上下文，nil不检查取消, x 正实数自变量, n 非负整数阶数
+// 返回: float64 K_n(x)函数值, error 上下文取消错误
 func xlsxBesselKContext(ctx context.Context, x float64, n int) (float64, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -7599,9 +7981,9 @@ func xlsxQuasiPeriodDays(d1, d2 time.Time, freq, basis int) float64 {
 	}
 }
 
-// xlsxComputeOddFirstCouponTermsContext 预计算首期畸零付息债券的期数与折现份额并支持Context取消
-// 入参: ctx 取消Context, settlement 结算日序列号, maturity 到期日序列号, issue 发行日序列号, firstCoupon 首付息日序列号, rate 票面年利率, redemption 到期兑付价, freq 年付息频次(1/2/4), basis 日计数基准(0..4), date1904 是否启用1904历法
-// 返回: xlsxOddFirstCouponTerms 预计算参数, bool 是否合法, error Context取消错误
+// xlsxComputeOddFirstCouponTermsContext 预计算首期畸零付息债券的期数与折现份额并支持上下文取消
+// 入参: ctx 取消上下文, settlement 结算日序列号, maturity 到期日序列号, issue 发行日序列号, firstCoupon 首付息日序列号, rate 票面年利率, redemption 到期兑付价, freq 年付息频次(1/2/4), basis 日计数基准(0..4), date1904 是否启用1904历法
+// 返回: xlsxOddFirstCouponTerms 预计算参数, bool 是否合法, error 上下文取消错误
 func xlsxComputeOddFirstCouponTermsContext(ctx context.Context, settlement, maturity, issue, firstCoupon, rate, redemption float64, freq, basis int, date1904 bool) (xlsxOddFirstCouponTerms, bool, error) {
 	if (freq != 1 && freq != 2 && freq != 4) || basis < 0 || basis > 4 || rate < 0 || redemption <= 0 {
 		return xlsxOddFirstCouponTerms{}, false, nil
@@ -7747,9 +8129,9 @@ func xlsxOddFirstCouponPriceFromTerms(terms xlsxOddFirstCouponTerms, yld float64
 	return price, true
 }
 
-// xlsxOddFirstCouponYieldContext 使用预计算折现项、牛顿迭代与自适应区间二分求解首期畸零付息债券到期收益率并支持Context取消
-// 入参: ctx 取消Context, settlement 结算日序列号, maturity 到期日序列号, issue 发行日序列号, firstCoupon 首付息日序列号, rate 票面年利率, pr 每百元债券净价, redemption 到期兑付价, freq 年付息频次(1/2/4), basis 日计数基准(0..4), date1904 是否启用1904历法
-// 返回: float64 到期收益率, bool 是否求解成功, error Context取消错误
+// xlsxOddFirstCouponYieldContext 使用预计算折现项、牛顿迭代与自适应区间二分求解首期畸零付息债券到期收益率并支持上下文取消
+// 入参: ctx 取消上下文, settlement 结算日序列号, maturity 到期日序列号, issue 发行日序列号, firstCoupon 首付息日序列号, rate 票面年利率, pr 每百元债券净价, redemption 到期兑付价, freq 年付息频次(1/2/4), basis 日计数基准(0..4), date1904 是否启用1904历法
+// 返回: float64 到期收益率, bool 是否求解成功, error 上下文取消错误
 func xlsxOddFirstCouponYieldContext(ctx context.Context, settlement, maturity, issue, firstCoupon, rate, pr, redemption float64, freq, basis int, date1904 bool) (float64, bool, error) {
 	if pr <= 0 {
 		return 0, false, nil
@@ -8711,9 +9093,9 @@ func xlsxEvalFilterXML(xmlStr, xpath string) ([]string, bool) {
 	return all, true
 }
 
-// xlsxCalcETSContext 在支持Context取消的前提下执行FORECAST.ETS全族Holt-Winters预测与统计指标计算
-// 入参: ctx 取消Context，nil不检查取消, vals 历史数值序列, timeline 对应时间序列, targetX 目标预测时间点, seasonality 季节周期(1=自动检测,0=无季节,>1=固定周期)
-// 返回: float64 预测值, float64 alpha, float64 beta, float64 gamma, float64 MASE, float64 SMAPE, float64 MAE, float64 RMSE, int 有效季节周期, float64 多步预测误差放大系数, bool 是否计算成功, error Context取消错误
+// xlsxCalcETSContext 在支持上下文取消的前提下执行FORECAST.ETS全族Holt-Winters预测与统计指标计算
+// 入参: ctx 取消上下文，nil不检查取消, vals 历史数值序列, timeline 对应时间序列, targetX 目标预测时间点, seasonality 季节周期(1=自动检测,0=无季节,>1=固定周期)
+// 返回: float64 预测值, float64 alpha, float64 beta, float64 gamma, float64 MASE, float64 SMAPE, float64 MAE, float64 RMSE, int 有效季节周期, float64 多步预测误差放大系数, bool 是否计算成功, error 上下文取消错误
 func xlsxCalcETSContext(ctx context.Context, vals, timeline []float64, targetX float64, seasonality int) (float64, float64, float64, float64, float64, float64, float64, float64, int, float64, bool, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -9638,7 +10020,7 @@ func xlsxRE2HasStartAnchor(pat string) bool {
 	return false
 }
 
-// xlsxRE2FindAllSubmatchIndex 分步迭代推进RE2查找全部不重叠匹配偏移，施加匹配数上限与Context取消检查
+// xlsxRE2FindAllSubmatchIndex 分步迭代推进RE2查找全部不重叠匹配偏移，施加匹配数上限与上下文取消检查
 // 入参: re 编译后的RE2正则, pat 原始模式字符串, text 待查找文本, maxMatches 最大允许匹配数, abort 取消检查回调
 // 返回: [][]int 全部匹配偏移列表, error 超限或取消错误
 func xlsxRE2FindAllSubmatchIndex(re *regexp.Regexp, pat, text string, maxMatches int, abort func() bool) ([][]int, error) {
@@ -9692,6 +10074,842 @@ func xlsxRE2FindAllSubmatchIndex(re *regexp.Regexp, pat, text string, maxMatches
 	return out, nil
 }
 
+// xlsxEvalDataTables 对工作簿内全部What-If模拟运算表执行零污染内存隔离求值并写回结果区域及下游受影响公式
+// 入参: ev 主公式求值器, sheets 工作表切片, date1904 是否启用1904历法, forceAll 是否强制全量重算
+// 返回: error 取消错误
+func xlsxEvalDataTables(ev *xlsxFormulaEval, sheets []*Sheet, date1904 bool, forceAll bool) error {
+	if ev == nil || len(sheets) == 0 {
+		return nil
+	}
+	type dtEntry struct {
+		si   int
+		row  int
+		col  int
+		cell Cell
+		rng  CellRange
+	}
+	var tables []dtEntry
+	for si, s := range sheets {
+		if s == nil {
+			continue
+		}
+		for _, r := range xlsxSortedRowKeys(s.Rows) {
+			cols := s.Rows[r]
+			for _, c := range xlsxSortedColKeys(cols) {
+				cell := cols[c]
+				if !strings.EqualFold(cell.FormulaType, "dataTable") || cell.FormulaRef == "" {
+					continue
+				}
+				if !forceAll && (cell.hasCachedValue || cell.Raw != "" || cell.Text != "") {
+					continue
+				}
+				rng, ok := xlsxParseRangeRef(cell.FormulaRef)
+				if !ok {
+					continue
+				}
+				tables = append(tables, dtEntry{si: si, row: r, col: c, cell: cell, rng: rng})
+			}
+		}
+	}
+	if len(tables) == 0 {
+		return nil
+	}
+	resolveInputCoord := func(curSI int, refStr string) (xlsxCellCoord, bool) {
+		refStr = strings.TrimSpace(refStr)
+		if refStr == "" {
+			return xlsxCellCoord{}, false
+		}
+		rng, ok := ev.resolveRefString(curSI, refStr)
+		if !ok || rng.extLinkIdx > 0 || rng.sheet < 0 || rng.sheet >= len(sheets) {
+			return xlsxCellCoord{}, false
+		}
+		return xlsxCellCoord{sheet: rng.sheet, row: rng.startRow, col: rng.startCol}, true
+	}
+	touchedRanges := make([]xlsxCellRange, 0, len(tables))
+	for _, dt := range tables {
+		if ev.ctx != nil {
+			if err := ev.ctx.Err(); err != nil {
+				return err
+			}
+		}
+		s := sheets[dt.si]
+		rng := dt.rng
+		nRows := rng.EndRow - rng.StartRow + 1
+		nCols := rng.EndCol - rng.StartCol + 1
+		if nRows <= 0 || nCols <= 0 || nRows*nCols > xlsxMaxArrayCells {
+			continue
+		}
+		r1Coord, okR1 := resolveInputCoord(dt.si, dt.cell.DataTableR1)
+		r2Coord, okR2 := resolveInputCoord(dt.si, dt.cell.DataTableR2)
+		invalid := dt.cell.DataTableDel1 || !okR1
+		if dt.cell.DataTable2D {
+			if dt.cell.DataTableDel2 || !okR2 || rng.StartRow <= 0 || rng.StartCol <= 0 {
+				invalid = true
+			}
+		} else if dt.cell.DataTableRow {
+			if rng.StartRow <= 0 || rng.StartCol <= 0 {
+				invalid = true
+			}
+		} else {
+			if rng.StartRow <= 0 || rng.StartCol <= 0 {
+				invalid = true
+			}
+		}
+		results := make([][]xlsxFormulaValue, nRows)
+		for ri := range results {
+			results[ri] = make([]xlsxFormulaValue, nCols)
+		}
+		if invalid {
+			errVal := xlsxFormulaErrVal(xlsxErrRef)
+			for ri := 0; ri < nRows; ri++ {
+				for ci := 0; ci < nCols; ci++ {
+					results[ri][ci] = errVal
+				}
+			}
+		} else {
+			colHdrs := make([]xlsxFormulaValue, nCols)
+			rowHdrs := make([]xlsxFormulaValue, nRows)
+			if dt.cell.DataTable2D || dt.cell.DataTableRow {
+				for ci := 0; ci < nCols; ci++ {
+					colHdrs[ci] = ev.derefScalar(ev.evalCell(dt.si, rng.StartRow-1, rng.StartCol+ci))
+				}
+			}
+			if dt.cell.DataTable2D || !dt.cell.DataTableRow {
+				for ri := 0; ri < nRows; ri++ {
+					rowHdrs[ri] = ev.derefScalar(ev.evalCell(dt.si, rng.StartRow+ri, rng.StartCol-1))
+				}
+			}
+			subEv := &xlsxFormulaEval{
+				ctx:             ev.ctx,
+				resolver:        ev.resolver,
+				clock:           ev.clock,
+				rng:             ev.rng,
+				circularZero:    ev.circularZero,
+				palette:         ev.palette,
+				sheets:          ev.sheets,
+				sheetIndex:      ev.sheetIndex,
+				definedNames:    ev.definedNames,
+				externalLinks:   ev.externalLinks,
+				date1904:        ev.date1904,
+				r1c1Mode:        ev.r1c1Mode,
+				cache:           make(map[xlsxCellCoord]xlsxFormulaValue),
+				rawCache:        make(map[xlsxCellCoord]xlsxFormulaValue),
+				spillRanges:     make(map[xlsxCellCoord]xlsxCellRange),
+				visiting:        make(map[xlsxCellCoord]bool),
+				astCache:        ev.astCache,
+				regexCache:      ev.regexCache,
+				pcreCache:       ev.pcreCache,
+				vecIndices:      make(map[xlsxVecKey]*xlsxVecIndex),
+				sharedTemplates: ev.sharedTemplates,
+				sharedScanned:   ev.sharedScanned,
+				readOnly:        true,
+				preferCached:    false,
+				roSpillCells:    make(map[xlsxCellCoord]xlsxFormulaValue, 2),
+				roClearedSpills: make(map[xlsxCellCoord]bool),
+			}
+			for ri := 0; ri < nRows; ri++ {
+				if ev.ctx != nil {
+					if err := ev.ctx.Err(); err != nil {
+						return err
+					}
+				}
+				for ci := 0; ci < nCols; ci++ {
+					clear(subEv.cache)
+					clear(subEv.rawCache)
+					clear(subEv.vecIndices)
+					clear(subEv.spillRanges)
+					clear(subEv.visiting)
+					clear(subEv.roSpillCells)
+					var evalR, evalC int
+					if dt.cell.DataTable2D {
+						subEv.roSpillCells[r1Coord] = colHdrs[ci]
+						subEv.roSpillCells[r2Coord] = rowHdrs[ri]
+						evalR = rng.StartRow - 1
+						evalC = rng.StartCol - 1
+					} else if dt.cell.DataTableRow {
+						subEv.roSpillCells[r1Coord] = colHdrs[ci]
+						evalR = rng.StartRow + ri
+						evalC = rng.StartCol - 1
+					} else {
+						subEv.roSpillCells[r1Coord] = rowHdrs[ri]
+						evalR = rng.StartRow - 1
+						evalC = rng.StartCol + ci
+					}
+					v := subEv.derefScalar(subEv.evalCell(dt.si, evalR, evalC))
+					if subEv.abortErr != nil {
+						return subEv.abortErr
+					}
+					results[ri][ci] = v
+				}
+			}
+		}
+		if s.Rows == nil {
+			s.Rows = make(map[int]map[int]Cell)
+		}
+		for ri := 0; ri < nRows; ri++ {
+			rr := rng.StartRow + ri
+			cols := s.Rows[rr]
+			if cols == nil {
+				cols = make(map[int]Cell)
+				s.Rows[rr] = cols
+			}
+			for ci := 0; ci < nCols; ci++ {
+				cc := rng.StartCol + ci
+				ex, existed := cols[cc]
+				if !existed {
+					ex = Cell{FormulaSharedIdx: -1}
+				}
+				xlsxWriteFormulaResultToCell(s, rr, cc, &ex, results[ri][ci], date1904, ev.palette)
+				ex.hasCachedValue = true
+				cols[cc] = ex
+				k := xlsxCellCoord{sheet: dt.si, row: rr, col: cc}
+				ev.cache[k] = results[ri][ci]
+				delete(ev.rawCache, k)
+			}
+			if rr > s.MaxRow {
+				s.MaxRow = rr
+			}
+		}
+		if rng.EndCol > s.MaxCol {
+			s.MaxCol = rng.EndCol
+		}
+		ev.invalidateSheetVecIndices(dt.si)
+		touchedRanges = append(touchedRanges, xlsxCellRange{sheet: dt.si, startRow: rng.StartRow, startCol: rng.StartCol, endRow: rng.EndRow, endCol: rng.EndCol})
+	}
+	if len(touchedRanges) > 0 {
+		depGraph := xlsxBuildFormulaDepGraph(sheets, ev.definedNames, ev.externalLinks, date1904, nil)
+		downstream := make(map[xlsxCellCoord]bool)
+		queue := make([]xlsxCellCoord, 0)
+		enqueueCoord := func(k xlsxCellCoord) {
+			for _, dep := range depGraph.dependents[k] {
+				if !downstream[dep] {
+					downstream[dep] = true
+					queue = append(queue, dep)
+				}
+			}
+			for _, rd := range depGraph.rangeDeps {
+				if k.sheet >= rd.rng.sheet && k.sheet <= rd.rng.sheet+rd.rng.sheetSpan && k.row >= rd.rng.startRow && k.row <= rd.rng.endRow && k.col >= rd.rng.startCol && k.col <= rd.rng.endCol {
+					if !downstream[rd.dependent] {
+						downstream[rd.dependent] = true
+						queue = append(queue, rd.dependent)
+					}
+				}
+			}
+		}
+		for _, tr := range touchedRanges {
+			for r := tr.startRow; r <= tr.endRow; r++ {
+				for c := tr.startCol; c <= tr.endCol; c++ {
+					enqueueCoord(xlsxCellCoord{sheet: tr.sheet, row: r, col: c})
+				}
+			}
+		}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			enqueueCoord(cur)
+		}
+		if len(downstream) > 0 {
+			nodes := make([]xlsxCellCoord, 0, len(downstream))
+			for k := range downstream {
+				delete(ev.cache, k)
+				delete(ev.rawCache, k)
+				nodes = append(nodes, k)
+			}
+			sort.Slice(nodes, func(i, j int) bool {
+				if nodes[i].sheet != nodes[j].sheet {
+					return nodes[i].sheet < nodes[j].sheet
+				}
+				if nodes[i].row != nodes[j].row {
+					return nodes[i].row < nodes[j].row
+				}
+				return nodes[i].col < nodes[j].col
+			})
+			ev.preferCached = false
+			for _, k := range nodes {
+				s := sheets[k.sheet]
+				if s == nil || s.Rows[k.row] == nil {
+					continue
+				}
+				cell, ok := s.Rows[k.row][k.col]
+				if !ok || !xlsxCellHasFormula(cell) || strings.EqualFold(cell.FormulaType, "dataTable") {
+					continue
+				}
+				val := ev.evalCellRaw(k.sheet, k.row, k.col)
+				if ev.abortErr != nil {
+					return ev.abortErr
+				}
+				sc := ev.derefScalar(val)
+				xlsxWriteFormulaResultToCell(s, k.row, k.col, &cell, sc, date1904, ev.palette)
+				s.Rows[k.row][k.col] = cell
+				ev.invalidateVecIndices(k.sheet, k.row, k.col)
+			}
+		}
+	}
+	return nil
+}
+
+// xlsxExprIsVolatile 检查公式AST是否包含易失函数（NOW/TODAY/RAND/RANDBETWEEN/RANDARRAY/INDIRECT/OFFSET/CELL/INFO）
+// 入参: expr 公式AST节点
+// 返回: bool 是否包含易失函数
+func xlsxExprIsVolatile(expr *xlsxExpr) bool {
+	if expr == nil {
+		return false
+	}
+	if expr.kind == xlsxExprCall {
+		switch xlsxNormalizeFuncName(expr.name) {
+		case "NOW", "TODAY", "RAND", "RANDBETWEEN", "RANDARRAY", "INDIRECT", "OFFSET", "CELL", "INFO":
+			return true
+		}
+	}
+	if xlsxExprIsVolatile(expr.left) || xlsxExprIsVolatile(expr.right) {
+		return true
+	}
+	for _, a := range expr.args {
+		if xlsxExprIsVolatile(a) {
+			return true
+		}
+	}
+	return false
+}
+
+// xlsxCollectCellPrecedentRanges 解析单元格公式AST与dataTable元数据，收集其全部直接引用的工作簿区域切片
+// 入参: ev 公式求值器, si 工作表0基索引, r 单元格0基行号, c 单元格0基列号, cell 单元格值
+// 返回: []xlsxCellRange 直接引用区域切片, bool 是否包含易失函数, bool 是否包含动态引用
+func xlsxCollectCellPrecedentRanges(ev *xlsxFormulaEval, si, r, c int, cell Cell) ([]xlsxCellRange, bool, bool) {
+	if ev == nil || !xlsxCellHasFormula(cell) {
+		return nil, false, false
+	}
+	var out []xlsxCellRange
+	if strings.EqualFold(cell.FormulaType, "dataTable") && cell.FormulaRef != "" {
+		if dtRng, ok := xlsxParseRangeRef(cell.FormulaRef); ok {
+			if dtRng.StartRow > 0 && dtRng.StartCol > 0 {
+				if cell.DataTable2D {
+					out = append(out, xlsxCellRange{sheet: si, startRow: dtRng.StartRow - 1, startCol: dtRng.StartCol - 1, endRow: dtRng.StartRow - 1, endCol: dtRng.StartCol - 1})
+					out = append(out, xlsxCellRange{sheet: si, startRow: dtRng.StartRow - 1, startCol: dtRng.StartCol, endRow: dtRng.StartRow - 1, endCol: dtRng.EndCol})
+					out = append(out, xlsxCellRange{sheet: si, startRow: dtRng.StartRow, startCol: dtRng.StartCol - 1, endRow: dtRng.EndRow, endCol: dtRng.StartCol - 1})
+				} else if cell.DataTableRow {
+					out = append(out, xlsxCellRange{sheet: si, startRow: dtRng.StartRow - 1, startCol: dtRng.StartCol, endRow: dtRng.StartRow - 1, endCol: dtRng.EndCol})
+					out = append(out, xlsxCellRange{sheet: si, startRow: dtRng.StartRow, startCol: dtRng.StartCol - 1, endRow: dtRng.EndRow, endCol: dtRng.StartCol - 1})
+				} else {
+					out = append(out, xlsxCellRange{sheet: si, startRow: dtRng.StartRow - 1, startCol: dtRng.StartCol, endRow: dtRng.StartRow - 1, endCol: dtRng.EndCol})
+					out = append(out, xlsxCellRange{sheet: si, startRow: dtRng.StartRow, startCol: dtRng.StartCol - 1, endRow: dtRng.EndRow, endCol: dtRng.StartCol - 1})
+				}
+			}
+		}
+		if r1, ok := ev.resolveRefString(si, cell.DataTableR1); ok && r1.extLinkIdx == 0 {
+			out = append(out, r1)
+		}
+		if cell.DataTable2D {
+			if r2, ok := ev.resolveRefString(si, cell.DataTableR2); ok && r2.extLinkIdx == 0 {
+				out = append(out, r2)
+			}
+		}
+		return out, false, false
+	}
+	var ast *xlsxExpr
+	dr, dc := 0, 0
+	if strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0 {
+		if sAST, sDR, sDC, ok := ev.resolveSharedTemplate(si, r, c, cell); ok {
+			ast, dr, dc = sAST, sDR, sDC
+		}
+	}
+	if ast == nil && cell.Formula != "" {
+		ast = ev.parseCached(cell.Formula)
+	}
+	if ast == nil {
+		return nil, false, false
+	}
+	prevDR, prevDC := ev.refRowDelta, ev.refColDelta
+	ev.refRowDelta, ev.refColDelta = dr, dc
+	defer func() {
+		ev.refRowDelta, ev.refColDelta = prevDR, prevDC
+	}()
+	visitedNames := make(map[string]bool)
+	volatile := false
+	dynamic := false
+	var walk func(node *xlsxExpr, depth int)
+	walk = func(node *xlsxExpr, depth int) {
+		if node == nil || depth > 48 {
+			return
+		}
+		switch node.kind {
+		case xlsxExprRef:
+			if rng, ok := ev.resolveExprRefAt(si, r, c, node); ok && rng.extLinkIdx == 0 {
+				out = append(out, rng)
+			}
+		case xlsxExprRange:
+			if rng, ok := xlsxResolveDepRange(ev, node, si, r, c); ok && rng.extLinkIdx == 0 {
+				out = append(out, rng)
+			} else {
+				walk(node.left, depth+1)
+				walk(node.right, depth+1)
+			}
+		case xlsxExprName:
+			if strings.ContainsRune(node.name, '[') {
+				if sv, ok := ev.evalStructuredRef(node.name, si, r, c); ok && sv.kind == xlsxValRef && sv.ref.extLinkIdx == 0 {
+					out = append(out, sv.ref)
+					return
+				}
+			}
+			if dn := ev.lookupDefinedName(node.name, si); dn != nil && dn.Formula != "" {
+				key := strings.ToLower(dn.Name)
+				if !visitedNames[key] {
+					visitedNames[key] = true
+					walk(ev.parseCached(dn.Formula), depth+1)
+					delete(visitedNames, key)
+				}
+			}
+		case xlsxExprSpill:
+			if rng, ok := xlsxResolveDepRange(ev, node.left, si, r, c); ok && rng.extLinkIdx == 0 {
+				out = append(out, rng)
+				if rng.sheet >= 0 && rng.sheet < len(ev.sheets) && ev.sheets[rng.sheet] != nil {
+					anchorCell := ev.sheets[rng.sheet].Cell(rng.startRow, rng.startCol)
+					if anchorCell.SpillRef != "" {
+						if srng, sok := xlsxParseRangeRef(anchorCell.SpillRef); sok {
+							out = append(out, xlsxCellRange{sheet: rng.sheet, startRow: srng.StartRow, startCol: srng.StartCol, endRow: srng.EndRow, endCol: srng.EndCol})
+						}
+					}
+				}
+			} else {
+				walk(node.left, depth+1)
+			}
+		case xlsxExprCall:
+			fn := xlsxNormalizeFuncName(node.name)
+			switch fn {
+			case "NOW", "TODAY", "RAND", "RANDBETWEEN", "RANDARRAY", "CELL", "INFO":
+				volatile = true
+			case "INDIRECT", "OFFSET":
+				volatile = true
+				dynamic = true
+			}
+			for _, a := range node.args {
+				walk(a, depth+1)
+			}
+		default:
+			walk(node.left, depth+1)
+			walk(node.right, depth+1)
+			for _, a := range node.args {
+				walk(a, depth+1)
+			}
+		}
+	}
+	walk(ast, 0)
+	return out, volatile, dynamic
+}
+
+// xlsxBuildFormulaDepGraph 构建工作簿级公式前趋、反向从属、大区域索引、易失集合、动态引用、溢出归属与模拟表索引图
+// 入参: sheets 工作表切片, definedNames 命名定义切片, externalLinks 外部链接切片, date1904 是否1904历法, calcProps 计算属性
+// 返回: *xlsxFormulaDepGraph 构建完成的公式依赖图
+func xlsxBuildFormulaDepGraph(sheets []*Sheet, definedNames []DefinedName, externalLinks []WorkbookExternalLink, date1904 bool, calcProps *WorkbookCalcProperties) *xlsxFormulaDepGraph {
+	g := &xlsxFormulaDepGraph{
+		precedents:   make(map[xlsxCellCoord][]xlsxCellCoord),
+		dependents:   make(map[xlsxCellCoord][]xlsxCellCoord),
+		volatiles:    make(map[xlsxCellCoord]struct{}),
+		dynamicNodes: make(map[xlsxCellCoord]struct{}),
+		spillOwners:  make(map[xlsxCellCoord]xlsxCellCoord),
+		valid:        true,
+	}
+	ev := xlsxNewFormulaEvalWithLinks(sheets, definedNames, externalLinks, date1904)
+	ev.readOnly = true
+	ev.r1c1Mode = calcProps != nil && strings.EqualFold(strings.TrimSpace(calcProps.RefMode), "R1C1")
+	const maxExpandArea = 4096
+	for si, s := range sheets {
+		if s == nil {
+			continue
+		}
+		for _, r := range xlsxSortedRowKeys(s.Rows) {
+			cols := s.Rows[r]
+			for _, c := range xlsxSortedColKeys(cols) {
+				cell := cols[c]
+				if !xlsxCellHasFormula(cell) {
+					continue
+				}
+				u := xlsxCellCoord{sheet: si, row: r, col: c}
+				if strings.EqualFold(cell.FormulaType, "dataTable") && cell.FormulaRef != "" {
+					g.dataTables = append(g.dataTables, u)
+				}
+				if cell.SpillRef != "" {
+					if srng, ok := xlsxParseRangeRef(cell.SpillRef); ok {
+						for sr := srng.StartRow; sr <= srng.EndRow; sr++ {
+							for sc := srng.StartCol; sc <= srng.EndCol; sc++ {
+								if sr == r && sc == c {
+									continue
+								}
+								g.spillOwners[xlsxCellCoord{sheet: si, row: sr, col: sc}] = u
+							}
+						}
+					}
+				} else if cell.DynamicArray {
+					g.dynamicNodes[u] = struct{}{}
+				}
+				rngs, vol, dyn := xlsxCollectCellPrecedentRanges(ev, si, r, c, cell)
+				if vol {
+					g.volatiles[u] = struct{}{}
+				}
+				if dyn {
+					g.dynamicNodes[u] = struct{}{}
+				}
+				seenPrec := make(map[xlsxCellCoord]bool)
+				for _, rng := range rngs {
+					if rng.extLinkIdx > 0 || rng.sheet < 0 || rng.sheet >= len(sheets) {
+						continue
+					}
+					spanSheets := rng.sheetSpan + 1
+					if spanSheets < 1 {
+						spanSheets = 1
+					}
+					area := int64(rng.endRow-rng.startRow+1) * int64(rng.endCol-rng.startCol+1) * int64(spanSheets)
+					if area > maxExpandArea {
+						g.rangeDeps = append(g.rangeDeps, xlsxRangeDepEntry{rng: rng, dependent: u})
+						continue
+					}
+					for tsi := rng.sheet; tsi < rng.sheet+spanSheets && tsi < len(sheets); tsi++ {
+						for tr := rng.startRow; tr <= rng.endRow; tr++ {
+							for tc := rng.startCol; tc <= rng.endCol; tc++ {
+								p := xlsxCellCoord{sheet: tsi, row: tr, col: tc}
+								if !seenPrec[p] {
+									seenPrec[p] = true
+									g.precedents[u] = append(g.precedents[u], p)
+									g.dependents[p] = append(g.dependents[p], u)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return g
+}
+
+// xlsxSyncDepGraphSpill 同步更新公式依赖图中动态数组主格的spillOwners映射并返回发生变化的溢出从格坐标切片
+// 入参: g 公式依赖图, owner 溢出主格坐标, oldRef 旧SpillRef引用, newRef 新SpillRef引用
+// 返回: []xlsxCellCoord 旧范围与新范围中发生变化的溢出从格坐标切片
+func xlsxSyncDepGraphSpill(g *xlsxFormulaDepGraph, owner xlsxCellCoord, oldRef, newRef string) []xlsxCellCoord {
+	if g == nil || (oldRef == "" && newRef == "") {
+		return nil
+	}
+	if g.spillOwners == nil {
+		g.spillOwners = make(map[xlsxCellCoord]xlsxCellCoord)
+	}
+	seen := make(map[xlsxCellCoord]bool)
+	var changed []xlsxCellCoord
+	addChanged := func(sc xlsxCellCoord) {
+		if !seen[sc] {
+			seen[sc] = true
+			changed = append(changed, sc)
+		}
+	}
+	if oldRef != "" {
+		if rng, ok := xlsxParseRangeRef(oldRef); ok {
+			for sr := rng.StartRow; sr <= rng.EndRow; sr++ {
+				for sc := rng.StartCol; sc <= rng.EndCol; sc++ {
+					if sr == owner.row && sc == owner.col {
+						continue
+					}
+					k := xlsxCellCoord{sheet: owner.sheet, row: sr, col: sc}
+					if curOw, ok2 := g.spillOwners[k]; ok2 && curOw == owner {
+						delete(g.spillOwners, k)
+					}
+					if oldRef != newRef {
+						addChanged(k)
+					}
+				}
+			}
+		}
+	}
+	if newRef != "" {
+		if rng, ok := xlsxParseRangeRef(newRef); ok {
+			for sr := rng.StartRow; sr <= rng.EndRow; sr++ {
+				for sc := rng.StartCol; sc <= rng.EndCol; sc++ {
+					if sr == owner.row && sc == owner.col {
+						continue
+					}
+					k := xlsxCellCoord{sheet: owner.sheet, row: sr, col: sc}
+					g.spillOwners[k] = owner
+					if oldRef != newRef {
+						addChanged(k)
+					}
+				}
+			}
+		}
+	}
+	return changed
+}
+
+// xlsxCoordToCellRef 将内部坐标转换为公开CellRef结构
+// 入参: sheets 工作表切片, k 内部跨表单元格坐标
+// 返回: CellRef 公开单元格引用结构
+func xlsxCoordToCellRef(sheets []*Sheet, k xlsxCellCoord) CellRef {
+	sName := ""
+	if k.sheet >= 0 && k.sheet < len(sheets) && sheets[k.sheet] != nil {
+		sName = sheets[k.sheet].Name
+	}
+	return CellRef{
+		SheetIndex: k.sheet,
+		SheetName:  sName,
+		Row:        k.row,
+		Col:        k.col,
+		Ref:        xlsxFormatCellRef(k.row, k.col),
+	}
+}
+
+// xlsxFindCircularReferences 对工作簿全部公式依赖图执行Tarjan SCC算法并提取全部循环引用分量
+// 入参: sheets 工作表切片, definedNames 命名定义切片, externalLinks 外部链接切片, date1904 是否1904历法, calcProps 计算属性
+// 返回: [][]CellRef 按确定性顺序排列的全部循环引用分量切片
+func xlsxFindCircularReferences(sheets []*Sheet, definedNames []DefinedName, externalLinks []WorkbookExternalLink, date1904 bool, calcProps *WorkbookCalcProperties) [][]CellRef {
+	g := xlsxBuildFormulaDepGraph(sheets, definedNames, externalLinks, date1904, calcProps)
+	formulaSet := make(map[xlsxCellCoord]bool)
+	var nodes []xlsxCellCoord
+	for si, s := range sheets {
+		if s == nil {
+			continue
+		}
+		for _, r := range xlsxSortedRowKeys(s.Rows) {
+			cols := s.Rows[r]
+			for _, c := range xlsxSortedColKeys(cols) {
+				if xlsxCellHasFormula(cols[c]) {
+					k := xlsxCellCoord{sheet: si, row: r, col: c}
+					formulaSet[k] = true
+					nodes = append(nodes, k)
+				}
+			}
+		}
+	}
+	if len(nodes) == 0 {
+		return nil
+	}
+	adj := make(map[xlsxCellCoord][]xlsxCellCoord, len(nodes))
+	selfLoop := make(map[xlsxCellCoord]bool)
+	for _, u := range nodes {
+		seen := make(map[xlsxCellCoord]bool)
+		for _, p := range g.precedents[u] {
+			if formulaSet[p] && !seen[p] {
+				seen[p] = true
+				adj[u] = append(adj[u], p)
+				if p == u {
+					selfLoop[u] = true
+				}
+			}
+		}
+	}
+	for _, rd := range g.rangeDeps {
+		u := rd.dependent
+		if !formulaSet[u] {
+			continue
+		}
+		for _, f := range nodes {
+			if f.sheet >= rd.rng.sheet && f.sheet <= rd.rng.sheet+rd.rng.sheetSpan && f.row >= rd.rng.startRow && f.row <= rd.rng.endRow && f.col >= rd.rng.startCol && f.col <= rd.rng.endCol {
+				adj[u] = append(adj[u], f)
+				if f == u {
+					selfLoop[u] = true
+				}
+			}
+		}
+	}
+	index := 0
+	indices := make(map[xlsxCellCoord]int, len(nodes))
+	lowlink := make(map[xlsxCellCoord]int, len(nodes))
+	onStack := make(map[xlsxCellCoord]bool, len(nodes))
+	var stack []xlsxCellCoord
+	var cycles [][]CellRef
+	var strongConnect func(v xlsxCellCoord)
+	strongConnect = func(v xlsxCellCoord) {
+		index++
+		indices[v] = index
+		lowlink[v] = index
+		stack = append(stack, v)
+		onStack[v] = true
+		for _, w := range adj[v] {
+			if indices[w] == 0 {
+				strongConnect(w)
+				if lowlink[w] < lowlink[v] {
+					lowlink[v] = lowlink[w]
+				}
+			} else if onStack[w] {
+				if indices[w] < lowlink[v] {
+					lowlink[v] = indices[w]
+				}
+			}
+		}
+		if lowlink[v] == indices[v] {
+			var comp []xlsxCellCoord
+			for {
+				w := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				onStack[w] = false
+				comp = append(comp, w)
+				if w == v {
+					break
+				}
+			}
+			if len(comp) > 1 || (len(comp) == 1 && selfLoop[comp[0]]) {
+				sort.Slice(comp, func(i, j int) bool {
+					if comp[i].sheet != comp[j].sheet {
+						return comp[i].sheet < comp[j].sheet
+					}
+					if comp[i].row != comp[j].row {
+						return comp[i].row < comp[j].row
+					}
+					return comp[i].col < comp[j].col
+				})
+				refs := make([]CellRef, len(comp))
+				for i, k := range comp {
+					refs[i] = xlsxCoordToCellRef(sheets, k)
+				}
+				cycles = append(cycles, refs)
+			}
+		}
+	}
+	for _, n := range nodes {
+		if indices[n] == 0 {
+			strongConnect(n)
+		}
+	}
+	sort.Slice(cycles, func(i, j int) bool {
+		a, b := cycles[i][0], cycles[j][0]
+		if a.SheetIndex != b.SheetIndex {
+			return a.SheetIndex < b.SheetIndex
+		}
+		if a.Row != b.Row {
+			return a.Row < b.Row
+		}
+		return a.Col < b.Col
+	})
+	return cycles
+}
+
+// xlsxBuildTopoCalcChain 基于全工作簿公式依赖关系按Kahn拓扑分层重建有效xl/calcChain.xml计算链条目
+// 入参: sheets 工作表切片, sheetIDs 各表对应的Excel sheetId切片, definedNames 命名定义切片, externalLinks 外部链接切片, date1904 是否1904历法, calcProps 计算属性, cachedGraph 可选已缓存有效公式依赖图
+// 返回: []WorkbookCalcChainEntry 拓扑有序的有效计算链条目切片
+func xlsxBuildTopoCalcChain(sheets []*Sheet, sheetIDs []int, definedNames []DefinedName, externalLinks []WorkbookExternalLink, date1904 bool, calcProps *WorkbookCalcProperties, cachedGraph *xlsxFormulaDepGraph) []WorkbookCalcChainEntry {
+	var nodes []xlsxCellCoord
+	for si, s := range sheets {
+		if s == nil {
+			continue
+		}
+		for _, r := range xlsxSortedRowKeys(s.Rows) {
+			cols := s.Rows[r]
+			for _, c := range xlsxSortedColKeys(cols) {
+				if xlsxCellHasFormula(cols[c]) {
+					nodes = append(nodes, xlsxCellCoord{sheet: si, row: r, col: c})
+				}
+			}
+		}
+	}
+	if len(nodes) == 0 {
+		return nil
+	}
+	g := cachedGraph
+	if g == nil || !g.valid {
+		g = xlsxBuildFormulaDepGraph(sheets, definedNames, externalLinks, date1904, calcProps)
+	}
+	formulaSet := make(map[xlsxCellCoord]bool, len(nodes))
+	for _, u := range nodes {
+		formulaSet[u] = true
+	}
+	inDeg := make(map[xlsxCellCoord]int, len(nodes))
+	adj := make(map[xlsxCellCoord][]xlsxCellCoord, len(nodes))
+	for _, u := range nodes {
+		inDeg[u] = 0
+	}
+	for _, u := range nodes {
+		preds := g.precedents[u]
+		for pi, p := range preds {
+			if !formulaSet[p] || p == u {
+				continue
+			}
+			dup := false
+			for j := 0; j < pi; j++ {
+				if preds[j] == p {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				adj[p] = append(adj[p], u)
+				inDeg[u]++
+			}
+		}
+	}
+	for _, rd := range g.rangeDeps {
+		u := rd.dependent
+		if !formulaSet[u] {
+			continue
+		}
+		for _, p := range nodes {
+			if p != u && p.sheet >= rd.rng.sheet && p.sheet <= rd.rng.sheet+rd.rng.sheetSpan && p.row >= rd.rng.startRow && p.row <= rd.rng.endRow && p.col >= rd.rng.startCol && p.col <= rd.rng.endCol {
+				adj[p] = append(adj[p], u)
+				inDeg[u]++
+			}
+		}
+	}
+	sortCoords := func(s []xlsxCellCoord) {
+		sort.Slice(s, func(i, j int) bool {
+			if s[i].sheet != s[j].sheet {
+				return s[i].sheet < s[j].sheet
+			}
+			if s[i].row != s[j].row {
+				return s[i].row < s[j].row
+			}
+			return s[i].col < s[j].col
+		})
+	}
+	var layer []xlsxCellCoord
+	for _, u := range nodes {
+		if inDeg[u] == 0 {
+			layer = append(layer, u)
+		}
+	}
+	sortCoords(layer)
+	entries := make([]WorkbookCalcChainEntry, 0, len(nodes))
+	emitted := make(map[xlsxCellCoord]bool, len(nodes))
+	makeEntry := func(k xlsxCellCoord, newLevel bool) WorkbookCalcChainEntry {
+		sid := k.sheet + 1
+		if k.sheet >= 0 && k.sheet < len(sheetIDs) && sheetIDs[k.sheet] > 0 {
+			sid = sheetIDs[k.sheet]
+		}
+		cell := sheets[k.sheet].Cell(k.row, k.col)
+		isArr := cell.DynamicArray || strings.EqualFold(cell.FormulaType, "array")
+		return WorkbookCalcChainEntry{
+			Ref:      xlsxFormatCellRef(k.row, k.col),
+			SheetID:  sid,
+			NewLevel: newLevel,
+			Array:    isArr,
+		}
+	}
+	layerIdx := 0
+	for len(layer) > 0 {
+		var next []xlsxCellCoord
+		for i, u := range layer {
+			emitted[u] = true
+			entries = append(entries, makeEntry(u, layerIdx > 0 && i == 0))
+			for _, v := range adj[u] {
+				inDeg[v]--
+				if inDeg[v] == 0 {
+					next = append(next, v)
+				}
+			}
+		}
+		sortCoords(next)
+		layer = next
+		layerIdx++
+	}
+	if len(entries) < len(nodes) {
+		var rem []xlsxCellCoord
+		for _, u := range nodes {
+			if !emitted[u] {
+				rem = append(rem, u)
+			}
+		}
+		sortCoords(rem)
+		for i, u := range rem {
+			entries = append(entries, makeEntry(u, layerIdx > 0 && i == 0))
+		}
+	}
+	return entries
+}
+
 // EvaluateFormulas 重新求值工作簿中全部公式单元格并按样式格式刷新显示文本
 // 入参: opts 可选公式求值选项
 // 返回: error 空工作簿或公式求值错误
@@ -9699,9 +10917,9 @@ func (wb *Workbook) EvaluateFormulas(opts ...EvalOption) error {
 	return wb.EvaluateFormulasContext(context.Background(), opts...)
 }
 
-// EvaluateFormulasContext 在支持Context取消与可选求值配置的前提下重新求值工作簿中全部公式单元格并刷新显示文本
-// 入参: ctx 取消Context，nil不检查取消, opts 可选公式求值选项
-// 返回: error 空工作簿或Context取消错误
+// EvaluateFormulasContext 在支持上下文取消与可选求值配置的前提下重新求值工作簿中全部公式单元格并刷新显示文本
+// 入参: ctx 取消上下文，nil不检查取消, opts 可选公式求值选项
+// 返回: error 空工作簿或上下文取消错误
 func (wb *Workbook) EvaluateFormulasContext(ctx context.Context, opts ...EvalOption) error {
 	if wb == nil {
 		return fmt.Errorf("%w: workbook", ErrNilArgument)
@@ -9715,9 +10933,14 @@ func (wb *Workbook) EvaluateFormulasContext(ctx context.Context, opts ...EvalOpt
 		return nil
 	}
 	cfg := applyEvalOptions(opts)
-	err := xlsxEvalWorkbookContextWithResolver(ctx, wb.Sheets, wb.DefinedNames, wb.ExternalLinks, wb.Date1904, wb.CalcProps, true, wb.IndexedColors, cfg.resolver)
+	err := xlsxEvalWorkbookContextWithConfig(ctx, wb.Sheets, wb.DefinedNames, wb.ExternalLinks, wb.Date1904, wb.CalcProps, true, wb.IndexedColors, cfg)
 	if err == nil {
 		wb.dirtyData = false
+		wb.dirtyFull = false
+		if wb.dirtyCells != nil {
+			clear(wb.dirtyCells)
+		}
+		wb.depGraph = xlsxBuildFormulaDepGraph(wb.Sheets, wb.DefinedNames, wb.ExternalLinks, wb.Date1904, wb.CalcProps)
 	}
 	return err
 }
@@ -9729,8 +10952,8 @@ func (wb *Workbook) CalcCellValue(sheetName, ref string, opts ...EvalOption) (st
 	return wb.CalcCellValueContext(context.Background(), sheetName, ref, opts...)
 }
 
-// CalcCellValueContext 在支持Context取消与可选求值配置的前提下构建依赖图并按需重算目标单元格及其上游依赖子树
-// 入参: ctx 取消Context，nil不检查取消, sheetName 目标工作表名称, ref 目标单元格A1引用, opts 可选公式求值选项
+// CalcCellValueContext 在支持上下文取消与可选求值配置的前提下构建依赖图并按需重算目标单元格及其上游依赖子树
+// 入参: ctx 取消上下文，nil不检查取消, sheetName 目标工作表名称, ref 目标单元格A1引用, opts 可选公式求值选项
 // 返回: string 重算后的格式化显示文本, error 参数、取消、未找到或引用非法错误
 func (wb *Workbook) CalcCellValueContext(ctx context.Context, sheetName, ref string, opts ...EvalOption) (string, error) {
 	if wb == nil {
@@ -9752,7 +10975,7 @@ func (wb *Workbook) CalcCellValueContext(ctx context.Context, sheetName, ref str
 }
 
 // calcCellAtContext 在工作簿内按零基表索引与行列坐标重算目标单元格及其上游依赖子树并返回类型化单元格副本
-// 入参: ctx 取消Context，nil不检查取消, si 工作表0基索引, r 目标0基行号, c 目标0基列号, opts 可选公式求值选项
+// 入参: ctx 取消上下文，nil不检查取消, si 工作表0基索引, r 目标0基行号, c 目标0基列号, opts 可选公式求值选项
 // 返回: Cell 重算后的单元格深拷贝, error 参数、取消或依赖深度错误
 func (wb *Workbook) calcCellAtContext(ctx context.Context, si, r, c int, opts ...EvalOption) (Cell, error) {
 	if wb == nil {
@@ -9774,6 +10997,11 @@ func (wb *Workbook) calcCellAtContext(ctx context.Context, si, r, c int, opts ..
 	ev := xlsxNewFormulaEvalWithLinks(wb.Sheets, wb.DefinedNames, wb.ExternalLinks, wb.Date1904)
 	ev.ctx = ctx
 	ev.resolver = cfg.resolver
+	ev.clock = cfg.clock
+	ev.circularZero = cfg.circularZero
+	if cfg.hasRandSeed {
+		ev.rng = rand.New(rand.NewPCG(uint64(cfg.randSeed), uint64(cfg.randSeed)^0x9e3779b97f4a7c15))
+	}
 	ev.palette = wb.IndexedColors
 	ev.r1c1Mode = wb.CalcProps != nil && strings.EqualFold(strings.TrimSpace(wb.CalcProps.RefMode), "R1C1")
 	spillOwner := make(map[xlsxCellCoord]xlsxCellCoord)
@@ -10085,6 +11313,95 @@ func (wb *Workbook) calcCellAtContext(ctx context.Context, si, r, c int, opts ..
 			break
 		}
 	}
+	if !ev.iterMode && (ev.circularZero || cfg.circularWarning != nil) && ev.circularHit {
+		cycles := xlsxFindCircularReferences(wb.Sheets, wb.DefinedNames, wb.ExternalLinks, wb.Date1904, wb.CalcProps)
+		if ev.circularZero && len(cycles) > 0 {
+			circSet := make(map[xlsxCellCoord]bool)
+			for _, cyc := range cycles {
+				for _, ref := range cyc {
+					k := xlsxCellCoord{sheet: ref.SheetIndex, row: ref.Row, col: ref.Col}
+					circSet[k] = true
+					if ref.SheetIndex >= 0 && ref.SheetIndex < len(wb.Sheets) && wb.Sheets[ref.SheetIndex] != nil {
+						cs := wb.Sheets[ref.SheetIndex]
+						if cols := cs.Rows[ref.Row]; cols != nil {
+							if cell, ok := cols[ref.Col]; ok {
+								if cell.SpillRef != "" {
+									xlsxClearCellOldSpill(ev, cs, ref.SheetIndex, ref.Row, ref.Col, cell.SpillRef)
+									cell.SpillRef = ""
+								}
+								xlsxWriteFormulaResultToCell(cs, ref.Row, ref.Col, &cell, xlsxFormulaValue{kind: xlsxValNum}, wb.Date1904, ev.palette)
+								cols[ref.Col] = cell
+							}
+						}
+					}
+				}
+			}
+			if cfg.hasRandSeed {
+				ev.rng = rand.New(rand.NewPCG(uint64(cfg.randSeed), uint64(cfg.randSeed)^0x9e3779b97f4a7c15))
+			}
+			ev.cache = make(map[xlsxCellCoord]xlsxFormulaValue, len(circSet))
+			ev.rawCache = make(map[xlsxCellCoord]xlsxFormulaValue, len(circSet))
+			ev.vecIndices = make(map[xlsxVecKey]*xlsxVecIndex)
+			ev.spillRanges = make(map[xlsxCellCoord]xlsxCellRange)
+			for k := range circSet {
+				ev.cache[k] = xlsxFormulaValue{kind: xlsxValNum}
+				ev.rawCache[k] = xlsxFormulaValue{kind: xlsxValNum}
+			}
+			for _, u := range order {
+				if circSet[u] {
+					continue
+				}
+				if ctx != nil {
+					if cerr := ctx.Err(); cerr != nil {
+						return Cell{}, cerr
+					}
+				}
+				if u.sheet < 0 || u.sheet >= len(wb.Sheets) || wb.Sheets[u.sheet] == nil {
+					continue
+				}
+				uSh := wb.Sheets[u.sheet]
+				uCell := uSh.Cell(u.row, u.col)
+				if !xlsxCellHasFormula(uCell) || strings.EqualFold(uCell.FormulaType, "dataTable") {
+					continue
+				}
+				val := ev.evalCellRaw(u.sheet, u.row, u.col)
+				if ev.abortErr != nil {
+					return Cell{}, ev.abortErr
+				}
+				isLegacyCSE := strings.EqualFold(uCell.FormulaType, "array") && uCell.FormulaRef != "" && !uCell.DynamicArray
+				if isLegacyCSE {
+					xlsxApplyLegacyCSEArray(ev, uSh, u.sheet, u.row, u.col, uCell.FormulaRef, val, wb.Date1904)
+					continue
+				}
+				if val.kind == xlsxValArray && (val.rows > 1 || val.cols > 1) {
+					if uCell.SpillRef != "" {
+						xlsxClearCellOldSpill(ev, uSh, u.sheet, u.row, u.col, uCell.SpillRef)
+					}
+					xlsxApplyDynamicSpill(ev, uSh, u.sheet, u.row, u.col, val, wb.Date1904)
+					continue
+				}
+				if uCell.SpillRef != "" {
+					xlsxClearCellOldSpill(ev, uSh, u.sheet, u.row, u.col, uCell.SpillRef)
+					uCell.SpillRef = ""
+				}
+				if uCell.DynamicArray {
+					if strings.EqualFold(uCell.FormulaType, "array") {
+						uCell.FormulaType = ""
+					}
+					uCell.FormulaRef = ""
+				}
+				sc := ev.derefScalar(val)
+				delete(ev.rawCache, u)
+				delete(ev.spillRanges, u)
+				xlsxWriteFormulaResultToCell(uSh, u.row, u.col, &uCell, sc, wb.Date1904, ev.palette)
+				uSh.SetCell(u.row, u.col, uCell)
+				ev.invalidateVecIndices(u.sheet, u.row, u.col)
+			}
+		}
+		if cfg.circularWarning != nil && len(cycles) > 0 {
+			cfg.circularWarning(cycles)
+		}
+	}
 	return xlsxCloneCell(sh.Cell(r, c)), nil
 }
 
@@ -10095,8 +11412,8 @@ func (s *Sheet) CalcCell(row, col int, opts ...EvalOption) (Cell, error) {
 	return s.CalcCellContext(context.Background(), row, col, opts...)
 }
 
-// CalcCellContext 携带Context按需重算当前工作表指定零基坐标单元格及其上游依赖子树并返回类型化Cell副本
-// 入参: ctx 取消Context，nil不检查取消, row 零基行号, col 零基列号, opts 可选公式求值选项
+// CalcCellContext 携带上下文按需重算当前工作表指定零基坐标单元格及其上游依赖子树并返回类型化Cell副本
+// 入参: ctx 取消上下文，nil不检查取消, row 零基行号, col 零基列号, opts 可选公式求值选项
 // 返回: Cell 重算后的类型化单元格深拷贝, error 参数、取消或计算错误
 func (s *Sheet) CalcCellContext(ctx context.Context, row, col int, opts ...EvalOption) (Cell, error) {
 	if s == nil {
@@ -11384,6 +12701,15 @@ func (e *xlsxFormulaEval) evalCellRaw(sheetIdx, row, col int) xlsxFormulaValue {
 		return xlsxFormulaErrVal(xlsxErrRef)
 	}
 	sh := e.sheets[sheetIdx]
+	key := xlsxCellCoord{sheet: sheetIdx, row: row, col: col}
+	if e.readOnly {
+		if rv, ok := e.roSpillCells[key]; ok {
+			return rv
+		}
+		if e.roClearedSpills[key] {
+			return xlsxFormulaValue{kind: xlsxValEmpty}
+		}
+	}
 	rowMap := sh.Rows[row]
 	var cell Cell
 	var exists bool
@@ -11392,21 +12718,11 @@ func (e *xlsxFormulaEval) evalCellRaw(sheetIdx, row, col int) xlsxFormulaValue {
 	}
 	hasShared := exists && strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0
 	if !exists || (cell.Formula == "" && !hasShared) {
-		if e.readOnly {
-			key := xlsxCellCoord{sheet: sheetIdx, row: row, col: col}
-			if rv, ok := e.roSpillCells[key]; ok {
-				return rv
-			}
-			if e.roClearedSpills[key] {
-				return xlsxFormulaValue{kind: xlsxValEmpty}
-			}
-		}
 		if !exists {
 			return xlsxFormulaValue{kind: xlsxValEmpty}
 		}
 		return e.cellToValue(cell)
 	}
-	key := xlsxCellCoord{sheet: sheetIdx, row: row, col: col}
 	if len(e.rawCache) > 0 {
 		if cached, ok := e.rawCache[key]; ok {
 			return cached
@@ -11431,10 +12747,14 @@ func (e *xlsxFormulaEval) evalCellRaw(sheetIdx, row, col int) xlsxFormulaValue {
 		return val
 	}
 	if e.visiting[key] {
+		e.circularHit = true
 		if e.iterMode {
 			if prev, ok := e.iterPrev[key]; ok {
 				return prev
 			}
+			return xlsxFormulaNumVal(0)
+		}
+		if e.circularZero {
 			return xlsxFormulaNumVal(0)
 		}
 		return xlsxFormulaErrVal(xlsxErrRef)
@@ -11595,8 +12915,8 @@ func (e *xlsxFormulaEval) cellToValue(cell Cell) xlsxFormulaValue {
 	}
 }
 
-// evalCtx 返回当前求值器的有效Context
-// 返回: context.Context 非空Context实例
+// evalCtx 返回当前求值器的有效上下文
+// 返回: context.Context 非空上下文实例
 func (e *xlsxFormulaEval) evalCtx() context.Context {
 	if e != nil && e.ctx != nil {
 		return e.ctx
@@ -11604,7 +12924,7 @@ func (e *xlsxFormulaEval) evalCtx() context.Context {
 	return context.Background()
 }
 
-// checkAbort 检测回调返回的取消/超时错误或Context取消状态，命中时记录粘滞中止错误并指示短路退出
+// checkAbort 检测回调返回的取消/超时错误或上下文取消状态，命中时记录粘滞中止错误并指示短路退出
 // 入参: err 回调返回的错误
 // 返回: bool 是否应中止求值并透传取消或超时错误
 func (e *xlsxFormulaEval) checkAbort(err error) bool {
@@ -13177,7 +14497,7 @@ func (e *xlsxFormulaEval) evalDefinedName(name string, sheetIdx, curRow, curCol 
 	return res
 }
 
-// visitExternalRangeCells 按已存在单元格顺序稀疏遍历外部工作簿链接区域并周期检查Context取消
+// visitExternalRangeCells 按已存在单元格顺序稀疏遍历外部工作簿链接区域并周期检查上下文取消
 // 入参: rng 外部工作簿单元格区域, visit 单元格访问回调（返回非空错误码即中止）
 // 返回: string 错误码（无错为空串）
 func (e *xlsxFormulaEval) visitExternalRangeCells(rng xlsxCellRange, visit func(r, c int, cell Cell) string) string {
@@ -13228,7 +14548,7 @@ func (e *xlsxFormulaEval) visitExternalRangeCells(rng xlsxCellRange, visit func(
 	return xlsxErrRef
 }
 
-// visitSheetRangeCells 按已存在单元格（含只读虚拟溢出单元格）稀疏遍历单个工作表区域并周期检查Context取消
+// visitSheetRangeCells 按已存在单元格（含只读虚拟溢出单元格）稀疏遍历单个工作表区域并周期检查上下文取消
 // 入参: si 工作表0基索引, rng 目标区域, visit 单元格坐标回调（返回非空错误码即中止）
 // 返回: string 错误码（无错为空串）
 func (e *xlsxFormulaEval) visitSheetRangeCells(si int, rng xlsxCellRange, visit func(r, c int) string) string {
@@ -14983,10 +16303,20 @@ func (e *xlsxFormulaEval) evalFunctionScalar(fn string, args []*xlsxExpr, sheetI
 		if len(args) == 0 {
 			return xlsxFormulaErrVal(xlsxErrValue)
 		}
-		if len(args) >= 2 {
-			return e.derefScalar(e.evalExpr(args[1], sheetIdx, curRow, curCol))
+		locVal := e.derefScalar(e.evalExpr(args[0], sheetIdx, curRow, curCol))
+		if locVal.kind == xlsxValErr {
+			return locVal
 		}
-		return e.derefScalar(e.evalExpr(args[0], sheetIdx, curRow, curCol))
+		target := strings.TrimSpace(xlsxValToString(locVal))
+		res := locVal
+		if len(args) >= 2 && args[1] != nil && !(args[1].kind == xlsxExprLit && args[1].litOmitted) {
+			res = e.derefScalar(e.evalExpr(args[1], sheetIdx, curRow, curCol))
+			if res.kind == xlsxValErr {
+				return res
+			}
+		}
+		res.linkURI = target
+		return res
 	case "ROUND", "ROUNDUP", "ROUNDDOWN", "MROUND", "INT", "TRUNC", "ABS", "MOD", "POWER", "SQRT", "SIGN", "CEILING", "CEILING.MATH", "FLOOR", "FLOOR.MATH", "EXP", "LN", "LOG", "LOG10", "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN", "ATAN2", "SINH", "COSH", "TANH", "ASINH", "ACOSH", "ATANH", "RAND", "RANDBETWEEN", "SUMSQ", "GCD", "LCM", "FACT", "COMBIN", "COMBINA", "PERMUT", "PERMUTATIONA", "EVEN", "ODD", "QUOTIENT", "ROMAN", "ARABIC", "BASE", "DECIMAL", "DEC2HEX", "HEX2DEC", "DEC2BIN", "BIN2DEC", "DEC2OCT", "OCT2DEC", "BIN2HEX", "HEX2BIN", "BIN2OCT", "OCT2BIN", "OCT2HEX", "HEX2OCT":
 		return e.fnMath(fn, args, sheetIdx, curRow, curCol)
 	case "DEGREES", "RADIANS", "COT", "CSC", "SEC", "COTH", "CSCH", "SECH", "ACOT", "ACOTH", "SQRTPI", "FACTDOUBLE", "SERIESSUM", "MULTINOMIAL", "MUNIT", "SUMX2MY2", "SUMX2PY2", "SUMXMY2", "CEILING.PRECISE", "ISO.CEILING", "ECMA.CEILING", "FLOOR.PRECISE":
@@ -18446,7 +19776,7 @@ func (e *xlsxFormulaEval) fnMath(fn string, args []*xlsxExpr, sheetIdx, curRow, 
 		}
 		return xlsxFormulaNumVal(math.Round(v/mult) * mult)
 	case "RAND":
-		return xlsxFormulaNumVal(rand.Float64())
+		return xlsxFormulaNumVal(e.randFloat64())
 	case "RANDBETWEEN":
 		if len(args) < 2 {
 			return xlsxFormulaErrVal(xlsxErrValue)
@@ -18459,7 +19789,7 @@ func (e *xlsxFormulaEval) fnMath(fn string, args []*xlsxExpr, sheetIdx, curRow, 
 		if ec2 != "" {
 			return xlsxFormulaErrVal(ec2)
 		}
-		v, ok := xlsxRandIntRange(loF, hiF)
+		v, ok := e.randIntRange(loF, hiF)
 		if !ok {
 			return xlsxFormulaErrVal(xlsxErrNum)
 		}
@@ -19889,11 +21219,11 @@ func (e *xlsxFormulaEval) fnDate(fn string, args []*xlsxExpr, sheetIdx, curRow, 
 	}
 	switch fn {
 	case "TODAY":
-		now := time.Now()
+		now := e.now()
 		d := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 		return xlsxFormulaNumVal(xlsxTimeToSerial(d, e.date1904))
 	case "NOW":
-		now := time.Now()
+		now := e.now()
 		d := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), now.Minute(), now.Second(), now.Nanosecond(), time.UTC)
 		frac := float64(now.Hour()*3600+now.Minute()*60+now.Second())/86400.0 + float64(now.Nanosecond())/(86400.0*1e9)
 		dayOnly := time.Date(d.Year(), d.Month(), d.Day(), 0, 0, 0, 0, time.UTC)
@@ -20097,7 +21427,9 @@ func (e *xlsxFormulaEval) fnDate(fn string, args []*xlsxExpr, sheetIdx, curRow, 
 		if ec2 != "" {
 			return xlsxFormulaErrVal(ec2)
 		}
-		if math.Floor(sF) > math.Floor(eF) {
+		sDay := math.Floor(sF)
+		eDay := math.Floor(eF)
+		if math.IsNaN(sDay) || math.IsInf(sDay, 0) || math.IsNaN(eDay) || math.IsInf(eDay, 0) || sDay < 0 || eDay < 0 || sDay > eDay {
 			return xlsxFormulaErrVal(xlsxErrNum)
 		}
 		uv := e.derefScalar(e.evalExpr(args[2], sheetIdx, curRow, curCol))
@@ -20105,53 +21437,72 @@ func (e *xlsxFormulaEval) fnDate(fn string, args []*xlsxExpr, sheetIdx, curRow, 
 			return uv
 		}
 		unit := strings.ToUpper(strings.TrimSpace(xlsxValToString(uv)))
-		ts := xlsxSerialToTime(math.Floor(sF), e.date1904)
-		te := xlsxSerialToTime(math.Floor(eF), e.date1904)
+		sy, sm, sd, _, _, _, _ := xlsxSerialDateParts(sDay, e.date1904)
+		ey, em, ed, _, _, _, _ := xlsxSerialDateParts(eDay, e.date1904)
+		excelDaysInMonth := func(y, mo int) int {
+			if !e.date1904 && y == 1900 && mo == 2 {
+				return 29
+			}
+			return xlsxDaysInMonth(y, time.Month(mo))
+		}
+		excelYMDToSerial := func(y, mo, d int) float64 {
+			if !e.date1904 && y == 1900 && mo == 2 && d == 29 {
+				return 60
+			}
+			if !e.date1904 && y == 1900 && mo == 1 && d == 0 {
+				return 0
+			}
+			return xlsxTimeToSerial(time.Date(y, time.Month(mo), d, 0, 0, 0, 0, time.UTC), e.date1904)
+		}
 		switch unit {
 		case "D":
-			return xlsxFormulaNumVal(math.Floor(eF) - math.Floor(sF))
+			return xlsxFormulaNumVal(eDay - sDay)
 		case "Y":
-			y := te.Year() - ts.Year()
-			if te.Month() < ts.Month() || (te.Month() == ts.Month() && te.Day() < ts.Day()) {
+			y := ey - sy
+			if em < sm || (em == sm && ed < sd) {
 				y--
 			}
 			return xlsxFormulaNumVal(float64(y))
 		case "M":
-			m := (te.Year()-ts.Year())*12 + int(te.Month()) - int(ts.Month())
-			if te.Day() < ts.Day() {
+			m := (ey-sy)*12 + em - sm
+			if ed < sd {
 				m--
 			}
 			return xlsxFormulaNumVal(float64(m))
 		case "YM":
-			m := (te.Year()-ts.Year())*12 + int(te.Month()) - int(ts.Month())
-			if te.Day() < ts.Day() {
+			m := (ey-sy)*12 + em - sm
+			if ed < sd {
 				m--
 			}
 			return xlsxFormulaNumVal(float64(m % 12))
 		case "MD":
-			m := (te.Year()-ts.Year())*12 + int(te.Month()) - int(ts.Month())
-			if te.Day() < ts.Day() {
+			m := (ey-sy)*12 + em - sm
+			if ed < sd {
 				m--
 			}
 			if m < 0 {
 				m = 0
 			}
-			totalM := (ts.Year()*12 + int(ts.Month()) - 1) + m
+			totalM := (sy*12 + sm - 1) + m
 			ay := totalM / 12
-			am := time.Month(totalM%12 + 1)
-			aDay := min(ts.Day(), xlsxDaysInMonth(ay, am))
-			anchor := time.Date(ay, am, aDay, 0, 0, 0, 0, time.UTC)
-			d := math.Round(te.Sub(anchor).Hours() / 24.0)
+			am := totalM%12 + 1
+			aDay := min(sd, excelDaysInMonth(ay, am))
+			d := eDay - excelYMDToSerial(ay, am, aDay)
 			if d < 0 {
 				d = 0
 			}
 			return xlsxFormulaNumVal(d)
 		case "YD":
-			anniv := time.Date(te.Year(), ts.Month(), min(ts.Day(), xlsxDaysInMonth(te.Year(), ts.Month())), 0, 0, 0, 0, time.UTC)
-			if anniv.After(te) {
-				anniv = time.Date(te.Year()-1, ts.Month(), min(ts.Day(), xlsxDaysInMonth(te.Year()-1, ts.Month())), 0, 0, 0, 0, time.UTC)
+			ay := ey
+			if em < sm || (em == sm && ed < sd) {
+				ay--
 			}
-			return xlsxFormulaNumVal(math.Round(te.Sub(anniv).Hours() / 24.0))
+			aDay := min(sd, excelDaysInMonth(ay, sm))
+			d := eDay - excelYMDToSerial(ay, sm, aDay)
+			if d < 0 {
+				d = 0
+			}
+			return xlsxFormulaNumVal(d)
 		default:
 			return xlsxFormulaErrVal(xlsxErrNum)
 		}
@@ -20423,7 +21774,10 @@ func (e *xlsxFormulaEval) fnDate(fn string, args []*xlsxExpr, sheetIdx, curRow, 
 			if ec3 != "" {
 				return xlsxFormulaErrVal(ec3)
 			}
-			basis = int(bf)
+			if math.IsNaN(bf) || math.IsInf(bf, 0) || bf < 0 || bf >= 5 {
+				return xlsxFormulaErrVal(xlsxErrNum)
+			}
+			basis = int(math.Trunc(bf))
 		}
 		yf, yec := xlsxYearFrac(sF, eF, basis, e.date1904)
 		if yec != "" {
@@ -24962,13 +26316,13 @@ func (e *xlsxFormulaEval) fnDynamicArray(fn string, args []*xlsxExpr, sheetIdx, 
 				}
 				stepCnt++
 				if whole {
-					rv, ok := xlsxRandIntRange(minV, maxV)
+					rv, ok := e.randIntRange(minV, maxV)
 					if !ok {
 						return xlsxFormulaErrVal(xlsxErrValue)
 					}
 					row[c] = xlsxFormulaNumVal(rv)
 				} else {
-					row[c] = xlsxFormulaNumVal(minV + rand.Float64()*(maxV-minV))
+					row[c] = xlsxFormulaNumVal(minV + e.randFloat64()*(maxV-minV))
 				}
 			}
 			out[r] = row
@@ -32211,7 +33565,7 @@ func (idx *xlsxVecIndex) matchCriteriaPositions(crit xlsxFormulaValue, needOrder
 }
 
 // ResolveWebService 调用已配置的WebService回调，未配置时返回errors.ErrUnsupported
-// 入参: ctx 取消Context, rawURL 请求URL字符串
+// 入参: ctx 取消上下文, rawURL 请求URL字符串
 // 返回: string 外部只读文本响应, error 回调或不支持错误
 func (f FormulaResolverFuncs) ResolveWebService(ctx context.Context, rawURL string) (string, error) {
 	if f.WebService == nil {
@@ -32221,7 +33575,7 @@ func (f FormulaResolverFuncs) ResolveWebService(ctx context.Context, rawURL stri
 }
 
 // ResolveStockHistory 调用已配置的StockHistory回调，未配置时返回errors.ErrUnsupported
-// 入参: ctx 取消Context, req 行情查询请求参数
+// 入参: ctx 取消上下文, req 行情查询请求参数
 // 返回: [][]any 二维表格结果数据, error 回调或不支持错误
 func (f FormulaResolverFuncs) ResolveStockHistory(ctx context.Context, req StockHistoryRequest) ([][]any, error) {
 	if f.StockHistory == nil {
@@ -32231,7 +33585,7 @@ func (f FormulaResolverFuncs) ResolveStockHistory(ctx context.Context, req Stock
 }
 
 // ResolveFunction 调用已配置的通用扩展函数回调，未配置时返回未处理标志
-// 入参: ctx 取消Context, name 规范化大写函数名, args 已求值Go参数切片
+// 入参: ctx 取消上下文, name 规范化大写函数名, args 已求值Go参数切片
 // 返回: any 返回值, bool 是否已处理, error 执行错误
 func (f FormulaResolverFuncs) ResolveFunction(ctx context.Context, name string, args []any) (any, bool, error) {
 	if f.Function == nil {
@@ -32241,7 +33595,7 @@ func (f FormulaResolverFuncs) ResolveFunction(ctx context.Context, name string, 
 }
 
 // ResolveImage 调用已配置的IMAGE图片公式回调，未配置时返回errors.ErrUnsupported
-// 入参: ctx 取消Context, source 图片URL或资源标识, altText 替代文本, sizing 缩放模式(0..3), height 自定义高度, width 自定义宽度
+// 入参: ctx 取消上下文, source 图片URL或资源标识, altText 替代文本, sizing 缩放模式(0..3), height 自定义高度, width 自定义宽度
 // 返回: *ResolvedImage 解析后的图片数据与元信息, error 回调或不支持错误
 func (f FormulaResolverFuncs) ResolveImage(ctx context.Context, source, altText string, sizing int, height, width float64) (*ResolvedImage, error) {
 	if f.Image == nil {
@@ -32251,7 +33605,7 @@ func (f FormulaResolverFuncs) ResolveImage(ctx context.Context, source, altText 
 }
 
 // ResolveTranslate 调用已配置的TRANSLATE翻译回调，未配置时返回errors.ErrUnsupported
-// 入参: ctx 取消Context, text 待翻译文本, srcLang 源语言代码, dstLang 目标语言代码
+// 入参: ctx 取消上下文, text 待翻译文本, srcLang 源语言代码, dstLang 目标语言代码
 // 返回: string 翻译结果文本, error 回调或不支持错误
 func (f FormulaResolverFuncs) ResolveTranslate(ctx context.Context, text, srcLang, dstLang string) (string, error) {
 	if f.Translate == nil {
@@ -32261,7 +33615,7 @@ func (f FormulaResolverFuncs) ResolveTranslate(ctx context.Context, text, srcLan
 }
 
 // ResolveDetectLanguage 调用已配置的DETECTLANGUAGE语言识别回调，未配置时返回errors.ErrUnsupported
-// 入参: ctx 取消Context, text 待检测文本
+// 入参: ctx 取消上下文, text 待检测文本
 // 返回: string 识别出的语言代码, error 回调或不支持错误
 func (f FormulaResolverFuncs) ResolveDetectLanguage(ctx context.Context, text string) (string, error) {
 	if f.DetectLanguage == nil {
@@ -32271,7 +33625,7 @@ func (f FormulaResolverFuncs) ResolveDetectLanguage(ctx context.Context, text st
 }
 
 // ResolveCube 调用已配置的CUBE多维数据模型函数族回调，未配置时返回errors.ErrUnsupported
-// 入参: ctx 取消Context, fnName 规范化大写CUBE函数名, args 已求值的文本参数列表
+// 入参: ctx 取消上下文, fnName 规范化大写CUBE函数名, args 已求值的文本参数列表
 // 返回: string 多维模型查询结果文本, error 回调或不支持错误
 func (f FormulaResolverFuncs) ResolveCube(ctx context.Context, fnName string, args []string) (string, error) {
 	if f.Cube == nil {
@@ -32281,7 +33635,7 @@ func (f FormulaResolverFuncs) ResolveCube(ctx context.Context, fnName string, ar
 }
 
 // ResolveRTD 调用已配置的RTD实时数据回调，未配置时返回errors.ErrUnsupported
-// 入参: ctx 取消Context, progID 实时数据服务ProgID, server 服务器名称, topics 主题参数切片
+// 入参: ctx 取消上下文, progID 实时数据服务ProgID, server 服务器名称, topics 主题参数切片
 // 返回: string 实时数据返回值文本, error 回调或不支持错误
 func (f FormulaResolverFuncs) ResolveRTD(ctx context.Context, progID, server string, topics []string) (string, error) {
 	if f.RTD == nil {
@@ -32291,7 +33645,7 @@ func (f FormulaResolverFuncs) ResolveRTD(ctx context.Context, progID, server str
 }
 
 // ResolveFieldValue 调用已配置的富数据属性访问回调，未配置时返回未处理标志
-// 入参: ctx 取消Context, value 目标单元格值, field 请求的富数据属性名
+// 入参: ctx 取消上下文, value 目标单元格值, field 请求的富数据属性名
 // 返回: any 属性值, bool 是否已处理, error 回调错误
 func (f FormulaResolverFuncs) ResolveFieldValue(ctx context.Context, value any, field string) (any, bool, error) {
 	if f.FieldValue == nil {
@@ -33608,4 +34962,804 @@ func (re *xlsxPCRERegex) replaceStringAbort(text, repl string, occ int, abort fu
 	}
 	sb.WriteString(text[loc[1]:])
 	return sb.String(), nil
+}
+
+// markCellDirty 记录工作簿中单个单元格的值或公式变更，供EvaluateDirtyFormulas增量传播使用
+// 入参: s 目标工作表, row 零基行号, col 零基列号, formulaChanged 是否涉及公式结构变更
+func (wb *Workbook) markCellDirty(s *Sheet, row, col int, formulaChanged bool) {
+	if wb == nil {
+		return
+	}
+	wb.dirtyData = true
+	if formulaChanged {
+		wb.dirtyFull = true
+		if wb.depGraph != nil {
+			wb.depGraph.valid = false
+		}
+		return
+	}
+	si := -1
+	for i, sh := range wb.Sheets {
+		if sh == s {
+			si = i
+			break
+		}
+	}
+	if si < 0 {
+		wb.dirtyFull = true
+		return
+	}
+	if wb.dirtyCells == nil {
+		wb.dirtyCells = make(map[xlsxCellCoord]struct{})
+	}
+	wb.dirtyCells[xlsxCellCoord{sheet: si, row: row, col: col}] = struct{}{}
+}
+
+// markFullDirty 标记工作簿发生了影响全局依赖拓扑的结构变更（如增删行列、改表、改命名区域）
+func (wb *Workbook) markFullDirty() {
+	if wb == nil {
+		return
+	}
+	wb.dirtyData = true
+	wb.dirtyFull = true
+	wb.depGraph = nil
+}
+
+// EvaluateDirtyFormulas 基于依赖图与脏单元格集合执行增量公式重算并刷新受影响单元格文本
+// 入参: opts 可选公式求值选项
+// 返回: error 空工作簿或公式求值错误
+func (wb *Workbook) EvaluateDirtyFormulas(opts ...EvalOption) error {
+	return wb.EvaluateDirtyFormulasContext(context.Background(), opts...)
+}
+
+// EvaluateDirtyFormulasContext 在支持上下文取消与可选求值配置的前提下按脏单元格依赖传播执行增量公式重算
+// 入参: ctx 取消上下文，nil采用Background, opts 可选公式求值选项
+// 返回: error 空工作簿或取消错误
+func (wb *Workbook) EvaluateDirtyFormulasContext(ctx context.Context, opts ...EvalOption) error {
+	if wb == nil {
+		return fmt.Errorf("%w: workbook", ErrNilArgument)
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if len(wb.Sheets) == 0 {
+		return nil
+	}
+	if wb.depGraph == nil || !wb.depGraph.valid || wb.dirtyFull || (wb.dirtyData && len(wb.dirtyCells) == 0) || (wb.CalcProps != nil && wb.CalcProps.Iterate) {
+		return wb.EvaluateFormulasContext(ctx, opts...)
+	}
+	g := wb.depGraph
+	expandDirtySet := func(dataSeeds, formulaSeeds []xlsxCellCoord) map[xlsxCellCoord]bool {
+		ownerSpills := make(map[xlsxCellCoord][]xlsxCellCoord)
+		for sc, ow := range g.spillOwners {
+			ownerSpills[ow] = append(ownerSpills[ow], sc)
+		}
+		dirtySet := make(map[xlsxCellCoord]bool)
+		queue := make([]xlsxCellCoord, 0, len(dataSeeds)+len(formulaSeeds))
+		pushNode := func(k xlsxCellCoord) {
+			if dirtySet[k] {
+				return
+			}
+			dirtySet[k] = true
+			queue = append(queue, k)
+		}
+		propagateCoord := func(src xlsxCellCoord) {
+			for _, dep := range g.dependents[src] {
+				pushNode(dep)
+			}
+			for _, rd := range g.rangeDeps {
+				if src.sheet >= rd.rng.sheet && src.sheet <= rd.rng.sheet+rd.rng.sheetSpan && src.row >= rd.rng.startRow && src.row <= rd.rng.endRow && src.col >= rd.rng.startCol && src.col <= rd.rng.endCol {
+					pushNode(rd.dependent)
+				}
+			}
+		}
+		for _, k := range formulaSeeds {
+			pushNode(k)
+		}
+		for _, k := range dataSeeds {
+			if owner, ok := g.spillOwners[k]; ok {
+				pushNode(owner)
+			}
+			if k.sheet >= 0 && k.sheet < len(wb.Sheets) && wb.Sheets[k.sheet] != nil && xlsxCellHasFormula(wb.Sheets[k.sheet].Cell(k.row, k.col)) {
+				pushNode(k)
+			}
+			propagateCoord(k)
+		}
+		for head := 0; head < len(queue); head++ {
+			cur := queue[head]
+			propagateCoord(cur)
+			for _, sc := range ownerSpills[cur] {
+				propagateCoord(sc)
+			}
+		}
+		return dirtySet
+	}
+	expandDirtySetForSpill := func(coords []xlsxCellCoord, excludeOwner xlsxCellCoord) map[xlsxCellCoord]bool {
+		ownerSpills := make(map[xlsxCellCoord][]xlsxCellCoord)
+		for sc, ow := range g.spillOwners {
+			ownerSpills[ow] = append(ownerSpills[ow], sc)
+		}
+		dirtySet := make(map[xlsxCellCoord]bool)
+		queue := make([]xlsxCellCoord, 0, len(coords))
+		pushNode := func(k xlsxCellCoord, skipSelf bool) {
+			if skipSelf && k == excludeOwner {
+				return
+			}
+			if dirtySet[k] {
+				return
+			}
+			dirtySet[k] = true
+			queue = append(queue, k)
+		}
+		propagateCoord := func(src xlsxCellCoord, skipSelf bool) {
+			for _, dep := range g.dependents[src] {
+				pushNode(dep, skipSelf)
+			}
+			for _, rd := range g.rangeDeps {
+				if src.sheet >= rd.rng.sheet && src.sheet <= rd.rng.sheet+rd.rng.sheetSpan && src.row >= rd.rng.startRow && src.row <= rd.rng.endRow && src.col >= rd.rng.startCol && src.col <= rd.rng.endCol {
+					pushNode(rd.dependent, skipSelf)
+				}
+			}
+		}
+		propagateCoord(excludeOwner, true)
+		for _, k := range coords {
+			if owner, ok := g.spillOwners[k]; ok && owner != excludeOwner {
+				pushNode(owner, true)
+			}
+			if k != excludeOwner && k.sheet >= 0 && k.sheet < len(wb.Sheets) && wb.Sheets[k.sheet] != nil && xlsxCellHasFormula(wb.Sheets[k.sheet].Cell(k.row, k.col)) {
+				pushNode(k, true)
+			}
+			propagateCoord(k, true)
+		}
+		for head := 0; head < len(queue); head++ {
+			cur := queue[head]
+			propagateCoord(cur, true)
+			for _, sc := range ownerSpills[cur] {
+				propagateCoord(sc, true)
+			}
+		}
+		return dirtySet
+	}
+	formulaSeeds := make([]xlsxCellCoord, 0, len(g.volatiles)+len(g.dynamicNodes))
+	for k := range g.volatiles {
+		formulaSeeds = append(formulaSeeds, k)
+	}
+	for k := range g.dynamicNodes {
+		formulaSeeds = append(formulaSeeds, k)
+	}
+	dataSeeds := make([]xlsxCellCoord, 0, len(wb.dirtyCells))
+	for k := range wb.dirtyCells {
+		dataSeeds = append(dataSeeds, k)
+	}
+	curDirty := expandDirtySet(dataSeeds, formulaSeeds)
+	if len(curDirty) == 0 {
+		wb.dirtyData = false
+		clear(wb.dirtyCells)
+		return nil
+	}
+	cfg := applyEvalOptions(opts)
+	ev := xlsxNewFormulaEvalWithLinks(wb.Sheets, wb.DefinedNames, wb.ExternalLinks, wb.Date1904)
+	ev.ctx = ctx
+	ev.resolver = cfg.resolver
+	ev.clock = cfg.clock
+	ev.circularZero = cfg.circularZero
+	if cfg.hasRandSeed {
+		ev.rng = rand.New(rand.NewPCG(uint64(cfg.randSeed), uint64(cfg.randSeed)^0x9e3779b97f4a7c15))
+	}
+	ev.palette = wb.IndexedColors
+	ev.r1c1Mode = wb.CalcProps != nil && strings.EqualFold(strings.TrimSpace(wb.CalcProps.RefMode), "R1C1")
+	ev.preferCached = false
+	ev.keepCached = make(map[xlsxCellCoord]bool)
+	for si, s := range wb.Sheets {
+		if s == nil {
+			continue
+		}
+		for r, cols := range s.Rows {
+			for c, cell := range cols {
+				if xlsxCellHasFormula(cell) {
+					k := xlsxCellCoord{sheet: si, row: r, col: c}
+					if !curDirty[k] {
+						ev.keepCached[k] = true
+					}
+				}
+			}
+		}
+	}
+	sortCoords := func(s []xlsxCellCoord) {
+		sort.Slice(s, func(i, j int) bool {
+			if s[i].sheet != s[j].sheet {
+				return s[i].sheet < s[j].sheet
+			}
+			if s[i].row != s[j].row {
+				return s[i].row < s[j].row
+			}
+			return s[i].col < s[j].col
+		})
+	}
+	buildDirtyOrder := func(set map[xlsxCellCoord]bool) []xlsxCellCoord {
+		inDeg := make(map[xlsxCellCoord]int, len(set))
+		adj := make(map[xlsxCellCoord][]xlsxCellCoord, len(set))
+		edgeSeen := make(map[[2]xlsxCellCoord]bool)
+		addEdge := func(from, to xlsxCellCoord) {
+			if from == to || !set[from] || !set[to] {
+				return
+			}
+			ek := [2]xlsxCellCoord{from, to}
+			if edgeSeen[ek] {
+				return
+			}
+			edgeSeen[ek] = true
+			adj[from] = append(adj[from], to)
+			inDeg[to]++
+		}
+		for u := range set {
+			inDeg[u] = 0
+		}
+		for u := range set {
+			for _, p := range g.precedents[u] {
+				if set[p] {
+					addEdge(p, u)
+				}
+				if ow, ok := g.spillOwners[p]; ok && set[ow] {
+					addEdge(ow, u)
+				}
+			}
+		}
+		for _, rd := range g.rangeDeps {
+			u := rd.dependent
+			if !set[u] {
+				continue
+			}
+			for p := range set {
+				if p != u && p.sheet >= rd.rng.sheet && p.sheet <= rd.rng.sheet+rd.rng.sheetSpan && p.row >= rd.rng.startRow && p.row <= rd.rng.endRow && p.col >= rd.rng.startCol && p.col <= rd.rng.endCol {
+					addEdge(p, u)
+				}
+			}
+			for sc, ow := range g.spillOwners {
+				if set[ow] && ow != u && sc.sheet >= rd.rng.sheet && sc.sheet <= rd.rng.sheet+rd.rng.sheetSpan && sc.row >= rd.rng.startRow && sc.row <= rd.rng.endRow && sc.col >= rd.rng.startCol && sc.col <= rd.rng.endCol {
+					addEdge(ow, u)
+				}
+			}
+		}
+		ready := make([]xlsxCellCoord, 0, len(set))
+		for u, d := range inDeg {
+			if d == 0 {
+				ready = append(ready, u)
+			}
+		}
+		sortCoords(ready)
+		order := make([]xlsxCellCoord, 0, len(set))
+		for len(ready) > 0 {
+			u := ready[0]
+			ready = ready[1:]
+			order = append(order, u)
+			for _, v := range adj[u] {
+				inDeg[v]--
+				if inDeg[v] == 0 {
+					ready = append(ready, v)
+				}
+			}
+		}
+		if len(order) < len(set) {
+			var rem []xlsxCellCoord
+			for u, d := range inDeg {
+				if d > 0 {
+					rem = append(rem, u)
+				}
+			}
+			sortCoords(rem)
+			order = append(order, rem...)
+		}
+		return order
+	}
+	hasDirtyDT := false
+	evalOrderAll := make([]xlsxCellCoord, 0, len(curDirty))
+	evalOrderSeen := make(map[xlsxCellCoord]bool, len(curDirty))
+	const maxSpillPasses = 8
+	for pass := 0; len(curDirty) > 0; pass++ {
+		if pass >= maxSpillPasses {
+			wb.markFullDirty()
+			return wb.EvaluateFormulasContext(ctx, opts...)
+		}
+		order := buildDirtyOrder(curDirty)
+		oldSpillRefs := make(map[xlsxCellCoord]string)
+		for _, u := range order {
+			delete(ev.keepCached, u)
+			delete(ev.cache, u)
+			delete(ev.rawCache, u)
+			if u.sheet < 0 || u.sheet >= len(wb.Sheets) || wb.Sheets[u.sheet] == nil {
+				continue
+			}
+			s := wb.Sheets[u.sheet]
+			if s.Rows[u.row] == nil {
+				continue
+			}
+			if cell, ok := s.Rows[u.row][u.col]; ok && xlsxCellHasFormula(cell) && cell.SpillRef != "" {
+				oldSpillRefs[u] = cell.SpillRef
+				xlsxClearCellOldSpill(ev, s, u.sheet, u.row, u.col, cell.SpillRef)
+				cell.SpillRef = ""
+				s.Rows[u.row][u.col] = cell
+			}
+		}
+		spillChangedByOwner := make(map[xlsxCellCoord][]xlsxCellCoord)
+		for _, u := range order {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					wb.markFullDirty()
+					return err
+				}
+			}
+			if !evalOrderSeen[u] {
+				evalOrderSeen[u] = true
+				evalOrderAll = append(evalOrderAll, u)
+			}
+			if u.sheet < 0 || u.sheet >= len(wb.Sheets) || wb.Sheets[u.sheet] == nil {
+				continue
+			}
+			s := wb.Sheets[u.sheet]
+			if s.Rows[u.row] == nil {
+				continue
+			}
+			cell, ok := s.Rows[u.row][u.col]
+			if !ok || !xlsxCellHasFormula(cell) {
+				continue
+			}
+			if strings.EqualFold(cell.FormulaType, "dataTable") {
+				hasDirtyDT = true
+				continue
+			}
+			val := ev.evalCellRaw(u.sheet, u.row, u.col)
+			if ev.abortErr != nil {
+				wb.markFullDirty()
+				return ev.abortErr
+			}
+			isLegacyCSE := strings.EqualFold(cell.FormulaType, "array") && cell.FormulaRef != "" && !cell.DynamicArray
+			if isLegacyCSE {
+				xlsxApplyLegacyCSEArray(ev, s, u.sheet, u.row, u.col, cell.FormulaRef, val, wb.Date1904)
+				continue
+			}
+			if val.kind == xlsxValArray && (val.rows > 1 || val.cols > 1) {
+				xlsxApplyDynamicSpill(ev, s, u.sheet, u.row, u.col, val, wb.Date1904)
+			} else {
+				cell.SpillRef = ""
+				if cell.DynamicArray {
+					if strings.EqualFold(cell.FormulaType, "array") {
+						cell.FormulaType = ""
+					}
+					cell.FormulaRef = ""
+				}
+				sc := ev.derefScalar(val)
+				delete(ev.rawCache, u)
+				delete(ev.spillRanges, u)
+				xlsxWriteFormulaResultToCell(s, u.row, u.col, &cell, sc, wb.Date1904, ev.palette)
+				s.Rows[u.row][u.col] = cell
+				ev.invalidateVecIndices(u.sheet, u.row, u.col)
+			}
+			after := s.Cell(u.row, u.col)
+			if after.DynamicArray && after.SpillRef == "" && after.Type == CellError && strings.EqualFold(after.Raw, xlsxErrSpill) {
+				g.dynamicNodes[u] = struct{}{}
+			} else if _, inDyn := g.dynamicNodes[u]; inDyn {
+				_, _, hasDynRef := xlsxCollectCellPrecedentRanges(ev, u.sheet, u.row, u.col, after)
+				if !hasDynRef {
+					delete(g.dynamicNodes, u)
+				}
+			}
+			if changed := xlsxSyncDepGraphSpill(g, u, oldSpillRefs[u], after.SpillRef); len(changed) > 0 {
+				spillChangedByOwner[u] = append(spillChangedByOwner[u], changed...)
+			}
+		}
+		if len(spillChangedByOwner) == 0 {
+			break
+		}
+		nextDirty := make(map[xlsxCellCoord]bool)
+		for owner, coords := range spillChangedByOwner {
+			for k := range expandDirtySetForSpill(coords, owner) {
+				nextDirty[k] = true
+			}
+		}
+		for dn := range g.dynamicNodes {
+			if _, isSrc := spillChangedByOwner[dn]; isSrc {
+				continue
+			}
+			if dn.sheet >= 0 && dn.sheet < len(wb.Sheets) && wb.Sheets[dn.sheet] != nil {
+				dc := wb.Sheets[dn.sheet].Cell(dn.row, dn.col)
+				if dc.DynamicArray && dc.SpillRef == "" && dc.Type == CellError && strings.EqualFold(dc.Raw, xlsxErrSpill) {
+					nextDirty[dn] = true
+				}
+			}
+		}
+		curDirty = nextDirty
+	}
+	if hasDirtyDT {
+		if err := xlsxEvalDataTables(ev, wb.Sheets, wb.Date1904, true); err != nil {
+			wb.markFullDirty()
+			return err
+		}
+	}
+	if (ev.circularZero || cfg.circularWarning != nil) && ev.circularHit {
+		cycles := wb.CircularReferences()
+		if ev.circularZero && len(cycles) > 0 {
+			circSet := make(map[xlsxCellCoord]bool)
+			for _, cyc := range cycles {
+				for _, ref := range cyc {
+					k := xlsxCellCoord{sheet: ref.SheetIndex, row: ref.Row, col: ref.Col}
+					circSet[k] = true
+					delete(ev.keepCached, k)
+					if ref.SheetIndex >= 0 && ref.SheetIndex < len(wb.Sheets) && wb.Sheets[ref.SheetIndex] != nil {
+						s := wb.Sheets[ref.SheetIndex]
+						if cols := s.Rows[ref.Row]; cols != nil {
+							if cell, ok := cols[ref.Col]; ok {
+								if cell.SpillRef != "" {
+									xlsxClearCellOldSpill(ev, s, ref.SheetIndex, ref.Row, ref.Col, cell.SpillRef)
+									cell.SpillRef = ""
+								}
+								xlsxWriteFormulaResultToCell(s, ref.Row, ref.Col, &cell, xlsxFormulaValue{kind: xlsxValNum}, wb.Date1904, ev.palette)
+								cols[ref.Col] = cell
+							}
+						}
+					}
+					ev.cache[k] = xlsxFormulaValue{kind: xlsxValNum}
+					ev.rawCache[k] = xlsxFormulaValue{kind: xlsxValNum}
+				}
+			}
+			ev.vecIndices = make(map[xlsxVecKey]*xlsxVecIndex)
+			for _, u := range evalOrderAll {
+				if circSet[u] {
+					continue
+				}
+				delete(ev.cache, u)
+				delete(ev.rawCache, u)
+				delete(ev.spillRanges, u)
+			}
+			for _, u := range evalOrderAll {
+				if circSet[u] {
+					continue
+				}
+				s := wb.Sheets[u.sheet]
+				if s == nil {
+					continue
+				}
+				cell := s.Cell(u.row, u.col)
+				if !xlsxCellHasFormula(cell) || strings.EqualFold(cell.FormulaType, "dataTable") {
+					continue
+				}
+				val := ev.evalCellRaw(u.sheet, u.row, u.col)
+				if ev.abortErr != nil {
+					wb.markFullDirty()
+					return ev.abortErr
+				}
+				isLegacyCSE := strings.EqualFold(cell.FormulaType, "array") && cell.FormulaRef != "" && !cell.DynamicArray
+				if isLegacyCSE {
+					xlsxApplyLegacyCSEArray(ev, s, u.sheet, u.row, u.col, cell.FormulaRef, val, wb.Date1904)
+					continue
+				}
+				oldSpill := cell.SpillRef
+				if val.kind == xlsxValArray && (val.rows > 1 || val.cols > 1) {
+					if oldSpill != "" {
+						xlsxClearCellOldSpill(ev, s, u.sheet, u.row, u.col, oldSpill)
+					}
+					xlsxApplyDynamicSpill(ev, s, u.sheet, u.row, u.col, val, wb.Date1904)
+				} else {
+					if oldSpill != "" {
+						xlsxClearCellOldSpill(ev, s, u.sheet, u.row, u.col, oldSpill)
+					}
+					cell.SpillRef = ""
+					if cell.DynamicArray {
+						if strings.EqualFold(cell.FormulaType, "array") {
+							cell.FormulaType = ""
+						}
+						cell.FormulaRef = ""
+					}
+					sc := ev.derefScalar(val)
+					delete(ev.rawCache, u)
+					delete(ev.spillRanges, u)
+					xlsxWriteFormulaResultToCell(s, u.row, u.col, &cell, sc, wb.Date1904, ev.palette)
+					s.Rows[u.row][u.col] = cell
+					ev.invalidateVecIndices(u.sheet, u.row, u.col)
+				}
+				after := s.Cell(u.row, u.col)
+				if after.DynamicArray && after.SpillRef == "" && after.Type == CellError && strings.EqualFold(after.Raw, xlsxErrSpill) {
+					g.dynamicNodes[u] = struct{}{}
+				} else if _, inDyn := g.dynamicNodes[u]; inDyn {
+					_, _, hasDynRef := xlsxCollectCellPrecedentRanges(ev, u.sheet, u.row, u.col, after)
+					if !hasDynRef {
+						delete(g.dynamicNodes, u)
+					}
+				}
+				xlsxSyncDepGraphSpill(g, u, oldSpill, after.SpillRef)
+			}
+		}
+		if cfg.circularWarning != nil && len(cycles) > 0 {
+			cfg.circularWarning(cycles)
+		}
+	}
+	wb.dirtyData = false
+	wb.dirtyFull = false
+	clear(wb.dirtyCells)
+	g.valid = true
+	wb.depGraph = g
+	return nil
+}
+
+// CellPrecedents 返回工作簿内指定公式单元格的全部直接前趋单元格列表（支持跨表、3D、命名区域、结构化表与模拟运算表）
+// 入参: sheetName 工作表名称, ref A1单元格引用
+// 返回: []CellRef 按工作表与行列排序的直接前趋单元格切片, error 参数或未找到错误
+func (wb *Workbook) CellPrecedents(sheetName, ref string) ([]CellRef, error) {
+	if wb == nil {
+		return nil, fmt.Errorf("%w: workbook", ErrNilArgument)
+	}
+	si := wb.SheetIndex(sheetName)
+	if si < 0 {
+		return nil, fmt.Errorf("%w: sheet %q", ErrNotFound, sheetName)
+	}
+	r, c, err := CellNameToCoordinates(ref)
+	if err != nil {
+		return nil, err
+	}
+	return wb.cellPrecedentsAt(si, r, c)
+}
+
+// CellPrecedents 返回当前工作表指定单元格的全部直接前趋单元格列表
+// 入参: row 零基行号, col 零基列号
+// 返回: []CellRef 直接前趋单元格切片, error 参数或越界错误
+func (s *Sheet) CellPrecedents(row, col int) ([]CellRef, error) {
+	if s == nil {
+		return nil, fmt.Errorf("%w: sheet", ErrNilArgument)
+	}
+	if row < 0 || col < 0 {
+		return nil, fmt.Errorf("%w: cell (%d,%d)", ErrOutOfRange, row, col)
+	}
+	if s.wb != nil {
+		for si, sh := range s.wb.Sheets {
+			if sh == s {
+				return s.wb.cellPrecedentsAt(si, row, col)
+			}
+		}
+	}
+	tmpWB := &Workbook{Sheets: []*Sheet{s}, Date1904: s.date1904}
+	return tmpWB.cellPrecedentsAt(0, row, col)
+}
+
+// cellPrecedentsAt 按零基表索引与行列坐标收集公式单元格全部直接前趋引用
+// 入参: si 工作表0基索引, r 零基行号, c 零基列号
+// 返回: []CellRef 直接前趋单元格切片, error 越界错误
+func (wb *Workbook) cellPrecedentsAt(si, r, c int) ([]CellRef, error) {
+	if si < 0 || si >= len(wb.Sheets) || wb.Sheets[si] == nil {
+		return nil, fmt.Errorf("%w: sheet index %d", ErrNotFound, si)
+	}
+	if r < 0 || c < 0 {
+		return nil, fmt.Errorf("%w: cell (%d,%d)", ErrOutOfRange, r, c)
+	}
+	sh := wb.Sheets[si]
+	cell := sh.Cell(r, c)
+	if !xlsxCellHasFormula(cell) {
+		return nil, nil
+	}
+	ev := xlsxNewFormulaEvalWithLinks(wb.Sheets, wb.DefinedNames, wb.ExternalLinks, wb.Date1904)
+	ev.readOnly = true
+	ev.r1c1Mode = wb.CalcProps != nil && strings.EqualFold(strings.TrimSpace(wb.CalcProps.RefMode), "R1C1")
+	rngs, _, _ := xlsxCollectCellPrecedentRanges(ev, si, r, c, cell)
+	seen := make(map[xlsxCellCoord]bool)
+	var coords []xlsxCellCoord
+	const maxDenseExpandArea = 4096
+	addCoord := func(k xlsxCellCoord) {
+		if !seen[k] {
+			seen[k] = true
+			coords = append(coords, k)
+		}
+	}
+	for _, rng := range rngs {
+		if rng.extLinkIdx > 0 || rng.sheet < 0 || rng.sheet >= len(wb.Sheets) {
+			continue
+		}
+		spanSheets := rng.sheetSpan + 1
+		if spanSheets < 1 {
+			spanSheets = 1
+		}
+		for tsi := rng.sheet; tsi < rng.sheet+spanSheets && tsi < len(wb.Sheets); tsi++ {
+			tsh := wb.Sheets[tsi]
+			if tsh == nil {
+				continue
+			}
+			r0, c0, r1, c1 := rng.startRow, rng.startCol, rng.endRow, rng.endCol
+			area := int64(r1-r0+1) * int64(c1-c0+1)
+			if area > maxDenseExpandArea {
+				r0, c0, r1, c1 = ev.clampRange(tsh, rng)
+				if r1 < r0 || c1 < c0 {
+					continue
+				}
+				area = int64(r1-r0+1) * int64(c1-c0+1)
+			}
+			if area > maxDenseExpandArea {
+				for tr, cols := range tsh.Rows {
+					if tr < r0 || tr > r1 {
+						continue
+					}
+					for tc := range cols {
+						if tc < c0 || tc > c1 {
+							continue
+						}
+						addCoord(xlsxCellCoord{sheet: tsi, row: tr, col: tc})
+					}
+				}
+				continue
+			}
+			for tr := r0; tr <= r1; tr++ {
+				for tc := c0; tc <= c1; tc++ {
+					addCoord(xlsxCellCoord{sheet: tsi, row: tr, col: tc})
+				}
+			}
+		}
+	}
+	sort.Slice(coords, func(i, j int) bool {
+		if coords[i].sheet != coords[j].sheet {
+			return coords[i].sheet < coords[j].sheet
+		}
+		if coords[i].row != coords[j].row {
+			return coords[i].row < coords[j].row
+		}
+		return coords[i].col < coords[j].col
+	})
+	out := make([]CellRef, len(coords))
+	for i, k := range coords {
+		out[i] = xlsxCoordToCellRef(wb.Sheets, k)
+	}
+	return out, nil
+}
+
+// CellDependents 返回工作簿内直接引用指定单元格的全部从属公式单元格列表
+// 入参: sheetName 工作表名称, ref A1单元格引用
+// 返回: []CellRef 按工作表与行列排序的直接从属公式单元格切片, error 参数或未找到错误
+func (wb *Workbook) CellDependents(sheetName, ref string) ([]CellRef, error) {
+	if wb == nil {
+		return nil, fmt.Errorf("%w: workbook", ErrNilArgument)
+	}
+	si := wb.SheetIndex(sheetName)
+	if si < 0 {
+		return nil, fmt.Errorf("%w: sheet %q", ErrNotFound, sheetName)
+	}
+	r, c, err := CellNameToCoordinates(ref)
+	if err != nil {
+		return nil, err
+	}
+	return wb.cellDependentsAt(si, r, c)
+}
+
+// CellDependents 返回当前工作表指定单元格的全部直接从属公式单元格列表
+// 入参: row 零基行号, col 零基列号
+// 返回: []CellRef 直接从属公式单元格切片, error 参数或越界错误
+func (s *Sheet) CellDependents(row, col int) ([]CellRef, error) {
+	if s == nil {
+		return nil, fmt.Errorf("%w: sheet", ErrNilArgument)
+	}
+	if row < 0 || col < 0 {
+		return nil, fmt.Errorf("%w: cell (%d,%d)", ErrOutOfRange, row, col)
+	}
+	if s.wb != nil {
+		for si, sh := range s.wb.Sheets {
+			if sh == s {
+				return s.wb.cellDependentsAt(si, row, col)
+			}
+		}
+	}
+	tmpWB := &Workbook{Sheets: []*Sheet{s}, Date1904: s.date1904}
+	return tmpWB.cellDependentsAt(0, row, col)
+}
+
+// cellDependentsAt 按零基表索引与行列坐标查找全部直接从属公式单元格
+// 入参: si 工作表0基索引, r 零基行号, c 零基列号
+// 返回: []CellRef 直接从属公式单元格切片, error 越界错误
+func (wb *Workbook) cellDependentsAt(si, r, c int) ([]CellRef, error) {
+	if si < 0 || si >= len(wb.Sheets) || wb.Sheets[si] == nil {
+		return nil, fmt.Errorf("%w: sheet index %d", ErrNotFound, si)
+	}
+	if r < 0 || c < 0 {
+		return nil, fmt.Errorf("%w: cell (%d,%d)", ErrOutOfRange, r, c)
+	}
+	g := wb.depGraph
+	if g == nil || !g.valid {
+		g = xlsxBuildFormulaDepGraph(wb.Sheets, wb.DefinedNames, wb.ExternalLinks, wb.Date1904, wb.CalcProps)
+		wb.depGraph = g
+	}
+	target := xlsxCellCoord{sheet: si, row: r, col: c}
+	seen := make(map[xlsxCellCoord]bool)
+	var coords []xlsxCellCoord
+	for _, dep := range g.dependents[target] {
+		if !seen[dep] {
+			seen[dep] = true
+			coords = append(coords, dep)
+		}
+	}
+	for _, rd := range g.rangeDeps {
+		if si >= rd.rng.sheet && si <= rd.rng.sheet+rd.rng.sheetSpan && r >= rd.rng.startRow && r <= rd.rng.endRow && c >= rd.rng.startCol && c <= rd.rng.endCol {
+			if !seen[rd.dependent] {
+				seen[rd.dependent] = true
+				coords = append(coords, rd.dependent)
+			}
+		}
+	}
+	sort.Slice(coords, func(i, j int) bool {
+		if coords[i].sheet != coords[j].sheet {
+			return coords[i].sheet < coords[j].sheet
+		}
+		if coords[i].row != coords[j].row {
+			return coords[i].row < coords[j].row
+		}
+		return coords[i].col < coords[j].col
+	})
+	out := make([]CellRef, len(coords))
+	for i, k := range coords {
+		out[i] = xlsxCoordToCellRef(wb.Sheets, k)
+	}
+	return out, nil
+}
+
+// CircularReferences 基于Tarjan强连通分量诊断工作簿中全部公式循环引用路径（含自环、多格互环与跨表循环）
+// 返回: [][]CellRef 按确定性坐标排序的全部循环引用路径切片
+func (wb *Workbook) CircularReferences() [][]CellRef {
+	if wb == nil || len(wb.Sheets) == 0 {
+		return nil
+	}
+	return xlsxFindCircularReferences(wb.Sheets, wb.DefinedNames, wb.ExternalLinks, wb.Date1904, wb.CalcProps)
+}
+
+// now 返回公式求值器当前时钟时间（优先使用注入确定性时钟）
+// 返回: time.Time 当前时间
+func (e *xlsxFormulaEval) now() time.Time {
+	if e != nil && e.clock != nil {
+		return e.clock()
+	}
+	return time.Now()
+}
+
+// randFloat64 返回[0,1)区间均匀分布随机浮点数（优先使用注入确定性随机源）
+// 返回: float64 随机数
+func (e *xlsxFormulaEval) randFloat64() float64 {
+	if e != nil && e.rng != nil {
+		return e.rng.Float64()
+	}
+	return rand.Float64()
+}
+
+// randIntRange 在闭区间[ceil(loF),floor(hiF)]内使用确定性或全局随机源生成安全无溢出的均匀随机整数
+// 入参: loF 下界浮点数, hiF 上界浮点数
+// 返回: float64 随机整数值, bool 区间是否合法
+func (e *xlsxFormulaEval) randIntRange(loF, hiF float64) (float64, bool) {
+	if e == nil || e.rng == nil {
+		return xlsxRandIntRange(loF, hiF)
+	}
+	if math.IsNaN(loF) || math.IsNaN(hiF) || math.IsInf(loF, 0) || math.IsInf(hiF, 0) {
+		return 0, false
+	}
+	lo := math.Ceil(loF)
+	hi := math.Floor(hiF)
+	if lo > hi {
+		return 0, false
+	}
+	if lo == hi {
+		return lo, true
+	}
+	const minI64F = -9223372036854775808.0
+	const maxI64SafeF = 9223372036854774784.0
+	if lo >= minI64F && hi <= maxI64SafeF {
+		loI := int64(lo)
+		hiI := int64(hi)
+		diff := uint64(hiI) - uint64(loI)
+		if diff == math.MaxUint64 {
+			return float64(int64(e.rng.Uint64())), true
+		}
+		return float64(int64(uint64(loI) + e.rng.Uint64N(diff+1))), true
+	}
+	span := hi - lo + 1.0
+	if math.IsInf(span, 0) || span <= 0 {
+		v := lo + e.rng.Float64()*(hi-lo)
+		return math.Floor(v), true
+	}
+	v := math.Floor(lo + e.rng.Float64()*span)
+	if v > hi {
+		v = hi
+	}
+	return v, true
 }
