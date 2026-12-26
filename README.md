@@ -6,8 +6,8 @@
 - 文档格式：WordprocessingML（.docx）、SpreadsheetML（.xlsx）、PresentationML（.pptx）
 - 容器标准：OPC（ECMA-376 Part 2）、MS-CFB（v3、v4）
 - 图形公式：DrawingML、Chart、ChartEx、SmartArt、VML、OMML
-- 矢量格式：SVG 1.1、SVG 2 静态图形（.svg）、EMF、EMF+（.emf）、WMF（.wmf）
-- 图像格式：PNG、JPEG、GIF、WebP、BMP、TIFF、BigTIFF、JPEG XR（.wdp、.jxr）
+- 矢量格式：[SVG 1.1、SVG 2](https://github.com/xiaoqidun/gfxgo) 静态图形（.svg）、EMF、EMF+（.emf）、WMF（.wmf）
+- 图像格式：PNG、JPEG、GIF、WebP、BMP、TIFF、BigTIFF、[JPEG XR](https://github.com/xiaoqidun/jxrgo)（.wdp、.jxr）
 - 字体格式：TrueType（.ttf、.ttc）、CFF1、CFF2（.otf）、混淆字体（.odttf）、EOT（.eot、.fntdata）
 - 字体排版：OpenType（GDEF、GSUB、GPOS、MATH）
 - 可变字体：OpenType（fvar、avar、gvar、HVAR、VVAR、MVAR）
