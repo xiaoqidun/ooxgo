@@ -114,7 +114,6 @@ const (
 	pptxMediaCaptionExtURI     = "{C809E6BB-EFED-4CB3-B8DF-B2B1F0674C0E}"
 	pptxCTWebVTT               = "text/vtt"
 	pptxCTTTML                 = "application/ttml+xml"
-	pptxMaxSafeTextColumns     = 256
 	pptxMinSlideID             = 256
 	pptxMaxSlideID             = 2147483647
 )
@@ -754,15 +753,15 @@ type Presentation struct {
 	ShowSpecialPlsOnTitleSlide *bool
 	RTL                        bool
 	StrictFirstAndLastChars    *bool
-	Properties                 DocProperties
+	Properties                 DocumentProperties
 	Theme                      *Theme
 	DefaultTextStyle           *SlideTextStyle
 	Protection                 *PresentationProtection
 	Masters                    []*SlideMaster
 	NotesMaster                *NotesMaster
 	HandoutMaster              *HandoutMaster
-	PresProps                  *PresentationProperties
-	ViewProps                  *ViewProperties
+	PresentationProperties     *PresentationProperties
+	ViewProperties             *ViewProperties
 	TableStyles                []TableStyleDef
 	DefaultTableStyleID        string
 	Sections                   []SlideSection
@@ -901,7 +900,7 @@ type SlideElement struct {
 	TextLnSpcReduction     float64
 	TextUpright            bool
 	TextWarp               string
-	TextWarpAdjustValues   map[string]float64
+	TextWarpAdjusts        map[string]float64
 	TextVertOverflow       string
 	TextHorzOverflow       string
 	TextSpaceFirstLastPara *bool
@@ -1102,7 +1101,7 @@ type SlideTableCell struct {
 	TextSpaceFirstLastPara *bool
 	TextRTLCol             bool
 	TextWarp               string
-	TextWarpAdjustValues   map[string]float64
+	TextWarpAdjusts        map[string]float64
 	borderFromStyle        [4]bool
 	borderStylePrio        [4]uint8
 	borderFromStyleSnap    [4]*SceneStroke
@@ -1679,7 +1678,7 @@ type pptxParsedSlide struct {
 	slideModel       *Slide
 }
 
-// pptxProvider 实现documentProvider内部Interface并提供PPTX懒加载缓存与渲染场景构建
+// pptxProvider 实现documentProvider内部接口并提供PPTX懒加载缓存与渲染场景构建
 type pptxProvider struct {
 	pkg                      *opcPackage
 	strict                   bool
@@ -3791,17 +3790,32 @@ func pptxParsePresPropsXML(data []byte) *PresentationProperties {
 	return pp
 }
 
-// pptxClampNumCol 将文本框多栏数量夹紧到安全范围以防畸形大值触发OOM
+// pptxClampNumCol 规范化文本框分栏数量（确保不少于1栏，不再人为硬截断正常分栏数）
 // 入参: n 原始栏数
-// 返回: int 夹紧后的有效栏数
+// 返回: int 规范化后的有效栏数
 func pptxClampNumCol(n int) int {
 	if n < 1 {
 		return 1
 	}
-	if n > pptxMaxSafeTextColumns {
-		return pptxMaxSafeTextColumns
-	}
 	return n
+}
+
+// pptxEffectiveVisualColCount 计算文本框在可用宽度与实际占用栏数下的有效视觉栏数上限（防止rtlCol超大numCol将文字推至画布外）
+// 入参: numCol 模型声明栏数, usedCols 实际非空栏数, innerW 文本框内容区可用宽度(pt), spcCol 栏间距(pt)
+// 返回: int 约束后的有效视觉栏数
+func pptxEffectiveVisualColCount(numCol, usedCols int, innerW, spcCol float64) int {
+	numCol = pptxClampNumCol(numCol)
+	fitCols := 1
+	if step := 8.0 + spcCol; isFiniteFloat(step) && step > 0 && isFiniteFloat(innerW) && innerW > 0 {
+		if fcF := math.Floor((innerW + spcCol) / step); isFiniteFloat(fcF) {
+			if fcF >= float64(numCol) {
+				fitCols = numCol
+			} else if fcF > 1 {
+				fitCols = int(fcF)
+			}
+		}
+	}
+	return min(numCol, max(fitCols, max(usedCols, 1)))
 }
 
 // pptxElemTextWrap 返回元素有效自动换行开关（nil默认开启自动换行）
@@ -6573,8 +6587,8 @@ func pptxScanBodyProps(sc *xmlScanner) pptxBodyProps {
 	}
 	if nc, ok := parseIntBytes(attrOrEmpty(sc, "numCol")); ok && nc >= 1 {
 		bp.hasNumCol = true
-		if nc > pptxMaxSafeTextColumns {
-			nc = pptxMaxSafeTextColumns
+		if nc > int64(math.MaxInt) {
+			nc = int64(math.MaxInt)
 		}
 		bp.numCol = int(nc)
 	}
@@ -13909,8 +13923,9 @@ func pptxRenderTextBoxVerticalEA(scene *PageScene, fonts *fontCatalog, innerX, i
 		scene.PushClip(&SceneClip{Path: pb.Build(), Rule: gfxgo.FillNonZero, Matrix: shapeMat})
 		defer scene.PopClip()
 	}
-	bandCols := make([][]pptxVertCol, numCol)
-	bandWidths := make([]float64, numCol)
+	allocBands := min(numCol, max(len(cols), 1))
+	bandCols := make([][]pptxVertCol, allocBands)
+	bandWidths := make([]float64, allocBands)
 	if numCol == 1 {
 		bandCols[0] = cols
 		bandWidths[0] = totalW
@@ -13925,7 +13940,7 @@ func pptxRenderTextBoxVerticalEA(scene *PageScene, fonts *fontCatalog, innerX, i
 			} else if ci == 0 && opts.spcFirstLastPara {
 				addBef = c.spaceBefore
 			}
-			if curW > 0 && curW+addBef+c.colW > innerW+0.5 && bi+1 < numCol {
+			if curW > 0 && curW+addBef+c.colW > innerW+0.5 && bi+1 < allocBands {
 				bi++
 				curW = 0
 				addBef = 0
@@ -13936,7 +13951,7 @@ func pptxRenderTextBoxVerticalEA(scene *PageScene, fonts *fontCatalog, innerX, i
 			pendingAft = c.spaceAfter
 		}
 	}
-	for bi := 0; bi < numCol; bi++ {
+	for bi := 0; bi < len(bandCols); bi++ {
 		bCols := bandCols[bi]
 		if len(bCols) == 0 {
 			continue
@@ -15140,10 +15155,20 @@ func pptxRenderWarpedTextBox(scene *PageScene, fonts *fontCatalog, lines []pptxV
 	if numCol > 1 {
 		colW := math.Max((innerW-spcCol*float64(numCol-1))/float64(numCol), 8.0)
 		buckets, _, _ := pptxDistributeLinesToColumns(lines, innerH, numCol)
-		for ci := 0; ci < numCol; ci++ {
+		usedCols := 0
+		for ci := 0; ci < len(buckets); ci++ {
+			if len(buckets[ci]) > 0 {
+				usedCols = ci + 1
+			}
+		}
+		effNumCol := pptxEffectiveVisualColCount(numCol, usedCols, innerW, spcCol)
+		for ci := 0; ci < len(buckets); ci++ {
+			if len(buckets[ci]) == 0 {
+				continue
+			}
 			colIdx := ci
 			if opts.rtlCol {
-				colIdx = numCol - 1 - ci
+				colIdx = effNumCol - 1 - ci
 			}
 			colX := innerX + float64(colIdx)*(colW+spcCol)
 			curY := innerY
@@ -15937,8 +15962,9 @@ func pptxDistributeLinesToColumns(lines []pptxVisualLine, colH float64, numCol i
 // 返回: [][]pptxVisualLine 各栏视觉行切片, []float64 各栏实际可见高度(pt), bool 是否发生末栏溢出
 func pptxDistributeLinesToColumnsWithOpts(lines []pptxVisualLine, colH float64, numCol int, spcFirstLast bool) ([][]pptxVisualLine, []float64, bool) {
 	numCol = pptxClampNumCol(numCol)
-	buckets := make([][]pptxVisualLine, numCol)
-	heights := make([]float64, numCol)
+	allocCols := min(numCol, max(len(lines), 1))
+	buckets := make([][]pptxVisualLine, allocCols)
+	heights := make([]float64, allocCols)
 	colIdx := 0
 	overflow := false
 	pendingAfter := 0.0
@@ -15950,7 +15976,7 @@ func pptxDistributeLinesToColumnsWithOpts(lines []pptxVisualLine, colH float64, 
 			addBefore = vl.spaceBefore
 		}
 		if len(buckets[colIdx]) > 0 && heights[colIdx]+addBefore+vl.height > colH+0.5 {
-			if colIdx+1 < numCol {
+			if colIdx+1 < allocCols {
 				colIdx++
 				addBefore = 0
 				pendingAfter = 0
@@ -16345,7 +16371,7 @@ func pptxRenderTextBoxWithPreLayout(scene *PageScene, fonts *fontCatalog, boxW, 
 	}
 	if numCol > 1 {
 		buckets, heights, _ := pptxDistributeLinesToColumnsWithOpts(lines, innerH, numCol, opts.spcFirstLastPara)
-		if opts.vertOverflow == "ellipsis" && len(buckets[numCol-1]) > 0 && heights[numCol-1] > innerH+0.5 {
+		if opts.vertOverflow == "ellipsis" && numCol <= len(buckets) && len(buckets[numCol-1]) > 0 && heights[numCol-1] > innerH+0.5 {
 			buckets[numCol-1] = pptxClipLinesEllipsis(buckets[numCol-1], innerH, colW, fonts)
 			nh := 0.0
 			for i, vl := range buckets[numCol-1] {
@@ -16358,7 +16384,7 @@ func pptxRenderTextBoxWithPreLayout(scene *PageScene, fonts *fontCatalog, boxW, 
 		}
 		usedCols := 0
 		maxColH := 0.0
-		for ci := 0; ci < numCol; ci++ {
+		for ci := 0; ci < len(buckets); ci++ {
 			if len(buckets[ci]) > 0 {
 				usedCols = ci + 1
 				if heights[ci] > maxColH {
@@ -16380,7 +16406,8 @@ func pptxRenderTextBoxWithPreLayout(scene *PageScene, fonts *fontCatalog, boxW, 
 		case "bottom":
 			blockStartY = innerY + (innerH - maxColH)
 		}
-		for ci := 0; ci < numCol; ci++ {
+		effNumCol := pptxEffectiveVisualColCount(numCol, usedCols, innerW, spcCol)
+		for ci := 0; ci < len(buckets); ci++ {
 			colLines := buckets[ci]
 			if len(colLines) == 0 {
 				continue
@@ -16390,7 +16417,7 @@ func pptxRenderTextBoxWithPreLayout(scene *PageScene, fonts *fontCatalog, boxW, 
 				if opts.anchorCtr && usedCols > 0 {
 					visColIdx = usedCols - 1 - ci
 				} else {
-					visColIdx = numCol - 1 - ci
+					visColIdx = effNumCol - 1 - ci
 				}
 			}
 			cx := innerX + anchorShiftX + float64(visColIdx)*(colW+spcCol)
@@ -16776,7 +16803,7 @@ func pptxCellTextBoxOptions(cell SlideTableCell) pptxTextBoxOptions {
 		spcFirstLastPara: cell.TextSpaceFirstLastPara != nil && *cell.TextSpaceFirstLastPara,
 		rtlCol:           cell.TextRTLCol,
 		textWarp:         cell.TextWarp,
-		textWarpAdj:      cell.TextWarpAdjustValues,
+		textWarpAdj:      cell.TextWarpAdjusts,
 	}
 }
 
@@ -18032,8 +18059,8 @@ func pptxCloneTableStylePartPtr(p *TableStylePartDef) *TableStylePartDef {
 		Bottom:    pptxCloneTableStyleBorderPtr(p.Bottom),
 		InsideH:   pptxCloneTableStyleBorderPtr(p.InsideH),
 		InsideV:   pptxCloneTableStyleBorderPtr(p.InsideV),
-		DiagTL2BR: pptxCloneTableStyleBorderPtr(p.DiagTL2BR),
-		DiagBL2TR: pptxCloneTableStyleBorderPtr(p.DiagBL2TR),
+		DiagTLBR:  pptxCloneTableStyleBorderPtr(p.DiagTLBR),
+		DiagBLTR:  pptxCloneTableStyleBorderPtr(p.DiagBLTR),
 		Cell3D:    cloneTableCell3D(p.Cell3D),
 		TextColor: cloneColorPtr(p.TextColor),
 		Bold:      pptxCloneBoolPtr(p.Bold),
@@ -18480,10 +18507,10 @@ func pptxCloneElement(src SlideElement) SlideElement {
 			dst.AdjustValues[k] = v
 		}
 	}
-	if len(src.TextWarpAdjustValues) > 0 {
-		dst.TextWarpAdjustValues = make(map[string]float64, len(src.TextWarpAdjustValues))
-		for k, v := range src.TextWarpAdjustValues {
-			dst.TextWarpAdjustValues[k] = v
+	if len(src.TextWarpAdjusts) > 0 {
+		dst.TextWarpAdjusts = make(map[string]float64, len(src.TextWarpAdjusts))
+		for k, v := range src.TextWarpAdjusts {
+			dst.TextWarpAdjusts[k] = v
 		}
 	}
 	dst.Paragraphs = pptxCloneParagraphs(src.Paragraphs)
@@ -19074,6 +19101,27 @@ func pptxSamplePathSegments(p gfxgo.Path) [][4]float64 {
 				prev = q
 			}
 			cur = p3
+		case gfxgo.VerbConic:
+			p0, p1, p2 := cur, seg.P0, seg.P1
+			w := seg.Weight
+			if !isFiniteFloat(w) || w <= 0 {
+				addSeg(p0, p2)
+			} else {
+				prev := p0
+				for i := 1; i <= 12; i++ {
+					t := float64(i) / 12.0
+					u := 1.0 - t
+					b0 := u * u
+					b1 := 2.0 * u * t * w
+					b2 := t * t
+					den := b0 + b1 + b2
+					q := gfxgo.Pt((b0*p0.X+b1*p1.X+b2*p2.X)/den, (b0*p0.Y+b1*p1.Y+b2*p2.Y)/den)
+					addSeg(prev, q)
+					prev = q
+				}
+			}
+			cur = p2
+			hasCur = true
 		case gfxgo.VerbClose:
 			if hasCur {
 				addSeg(cur, start)
@@ -20770,7 +20818,7 @@ func pptxSlideFingerprint(s *Slide) [32]byte {
 		wFloat(el.TextLnSpcReduction)
 		wBool(el.TextUpright)
 		wStr(el.TextWarp)
-		wFloatMap(el.TextWarpAdjustValues)
+		wFloatMap(el.TextWarpAdjusts)
 		wStr(el.TextVertOverflow)
 		wStr(el.TextHorzOverflow)
 		wBoolPtr(el.TextSpaceFirstLastPara)
@@ -21838,11 +21886,11 @@ func pptxResolveDirectTableForRender(tbl *SlideTable, th *themeData, clrMap map[
 					cell.fillFromStyle = true
 					cell.fillFromStyleSnap = cloneScenePaintPtr(cell.FillPaint)
 				}
-				if cell.DiagTLBR == nil && sty.DiagTL2BR != nil {
-					cell.DiagTLBR = cloneSceneStrokePtr(sty.DiagTL2BR)
+				if cell.DiagTLBR == nil && sty.DiagTLBR != nil {
+					cell.DiagTLBR = cloneSceneStrokePtr(sty.DiagTLBR)
 				}
-				if cell.DiagBLTR == nil && sty.DiagBL2TR != nil {
-					cell.DiagBLTR = cloneSceneStrokePtr(sty.DiagBL2TR)
+				if cell.DiagBLTR == nil && sty.DiagBLTR != nil {
+					cell.DiagBLTR = cloneSceneStrokePtr(sty.DiagBLTR)
 				}
 				if cell.Cell3D == nil && sty.Cell3D != nil {
 					cell.Cell3D = cloneTableCell3D(sty.Cell3D)
@@ -22462,7 +22510,7 @@ func pptxRenderDirectElement(scene *PageScene, fonts *fontCatalog, slideIdx int,
 				upright:             el.TextUpright,
 				cumRot:              worldRot,
 				textWarp:            el.TextWarp,
-				textWarpAdj:         el.TextWarpAdjustValues,
+				textWarpAdj:         el.TextWarpAdjusts,
 				vertOverflow:        el.TextVertOverflow,
 				horzOverflow:        el.TextHorzOverflow,
 				spcFirstLastPara:    el.TextSpaceFirstLastPara != nil && *el.TextSpaceFirstLastPara,
@@ -23197,10 +23245,10 @@ func pptxInheritDirectElementStyleDepth(el SlideElement, master *SlideMaster, la
 			}
 			if el.TextWarp == "" && src.TextWarp != "" {
 				el.TextWarp = src.TextWarp
-				if len(src.TextWarpAdjustValues) > 0 {
-					el.TextWarpAdjustValues = make(map[string]float64, len(src.TextWarpAdjustValues))
-					for k, v := range src.TextWarpAdjustValues {
-						el.TextWarpAdjustValues[k] = v
+				if len(src.TextWarpAdjusts) > 0 {
+					el.TextWarpAdjusts = make(map[string]float64, len(src.TextWarpAdjusts))
+					for k, v := range src.TextWarpAdjusts {
+						el.TextWarpAdjusts[k] = v
 					}
 				}
 			}
@@ -23280,7 +23328,7 @@ func pptxInheritDirectElementStyleDepth(el SlideElement, master *SlideMaster, la
 	return el
 }
 
-// pptxShouldShowComments 合并ReaderOption覆盖开关与ViewProps.ShowComments判断当前渲染是否绘制批注锚点与卡片
+// pptxShouldShowComments 合并ReaderOption覆盖开关与ViewProperties.ShowComments判断当前渲染是否绘制批注锚点与卡片
 // 入参: optShow 可选ReaderOption批注开关指针, vp 演示文稿视图属性指针
 // 返回: bool 是否在页面场景上渲染批注
 func pptxShouldShowComments(optShow *bool, vp *ViewProperties) bool {
@@ -23892,7 +23940,7 @@ func pptxRenderDirectSlideWithZoomDepth(ctx context.Context, p *Presentation, in
 		}
 		pptxRenderDirectElement(scene, fonts, index, ev, gfxgo.Identity(), 0, false, false, directZoomScale, th, clrMap, tblStyles, p.DefaultTableStyleID, master, p.DefaultTextStyle, &tableSeq, 0)
 	}
-	if pptxShouldShowComments(showComments, p.ViewProps) && len(sl.Comments) > 0 {
+	if pptxShouldShowComments(showComments, p.ViewProperties) && len(sl.Comments) > 0 {
 		pptxRenderCommentsToScene(scene, fonts, sl.Comments, wPt, hPt, shapeBounds)
 	}
 	pptxResolveSceneLinks(scene, index, func(uri string, cur int) int {
@@ -26023,6 +26071,8 @@ func (p *Presentation) NotesPageScene(ctx context.Context, slideIdx int, opts ..
 		return nil, fmt.Errorf("%w: slide index %d out of [0,%d)", ErrOutOfRange, slideIdx, len(p.Slides))
 	}
 	cfg := applyReaderOptions(opts)
+	clear(cfg.password)
+	cfg.password = nil
 	fonts := p.directFontCatalog(cfg)
 	tblStyles := pptxBuildDirectTableStyleMap(p.TableStyles)
 	slideScene, err := pptxRenderDirectSlide(ctx, p, slideIdx, fonts, tblStyles, cfg.showComments)
@@ -26074,11 +26124,11 @@ func (p *Presentation) HandoutPageSceneWithOrder(ctx context.Context, slideIndic
 	}
 	framed := true
 	colorMode := ""
-	if p != nil && p.PresProps != nil {
-		if p.PresProps.FrameSlides != nil {
-			framed = *p.PresProps.FrameSlides
+	if p != nil && p.PresentationProperties != nil {
+		if p.PresentationProperties.FrameSlides != nil {
+			framed = *p.PresentationProperties.FrameSlides
 		}
-		colorMode = p.PresProps.PrintColorMode
+		colorMode = p.PresentationProperties.PrintColorMode
 	}
 	return p.handoutPageSceneCore(ctx, slideIndices, slidesPerPage, order, handoutPageNum, framed, colorMode, opts...)
 }
@@ -26121,6 +26171,8 @@ func (p *Presentation) handoutPageSceneCore(ctx context.Context, slideIndices []
 		}
 	}
 	cfg := applyReaderOptions(opts)
+	clear(cfg.password)
+	cfg.password = nil
 	fonts := p.directFontCatalog(cfg)
 	tblStyles := pptxBuildDirectTableStyleMap(p.TableStyles)
 	if handoutPageNum < 1 {
@@ -26263,8 +26315,8 @@ func (p *Presentation) ResolveShowSlideIndices(opts PresentationPrintOptions) []
 	includeHidden := false
 	if opts.IncludeHidden != nil {
 		includeHidden = *opts.IncludeHidden
-	} else if p.PresProps != nil && p.PresProps.PrintHiddenSlides != nil {
-		includeHidden = *p.PresProps.PrintHiddenSlides
+	} else if p.PresentationProperties != nil && p.PresentationProperties.PrintHiddenSlides != nil {
+		includeHidden = *p.PresentationProperties.PrintHiddenSlides
 	}
 	var raw []int
 	matched := false
@@ -26297,18 +26349,18 @@ func (p *Presentation) ResolveShowSlideIndices(opts PresentationPrintOptions) []
 		}
 		matched = true
 	}
-	if !matched && p.PresProps != nil {
-		if p.PresProps.CustomShowID != nil && (p.PresProps.ShowSlides == "" || p.PresProps.ShowSlides == "customShow" || p.PresProps.ShowSlides == "custom") {
+	if !matched && p.PresentationProperties != nil {
+		if p.PresentationProperties.CustomShowID != nil && (p.PresentationProperties.ShowSlides == "" || p.PresentationProperties.ShowSlides == "customShow" || p.PresentationProperties.ShowSlides == "custom") {
 			for _, cs := range p.CustomShows {
-				if cs.ID == *p.PresProps.CustomShowID {
+				if cs.ID == *p.PresentationProperties.CustomShowID {
 					raw = append(raw, cs.SlideIndices...)
 					matched = true
 					break
 				}
 			}
-		} else if p.PresProps.ShowSlides == "range" && (p.PresProps.StartSlide > 0 || p.PresProps.EndSlide > 0) {
-			st := max(p.PresProps.StartSlide, 1)
-			en := p.PresProps.EndSlide
+		} else if p.PresentationProperties.ShowSlides == "range" && (p.PresentationProperties.StartSlide > 0 || p.PresentationProperties.EndSlide > 0) {
+			st := max(p.PresentationProperties.StartSlide, 1)
+			en := p.PresentationProperties.EndSlide
 			if en <= 0 || en > len(p.Slides) {
 				en = len(p.Slides)
 			}
@@ -26338,15 +26390,15 @@ func (p *Presentation) ResolveShowSlideIndices(opts PresentationPrintOptions) []
 }
 
 // HandoutPageCount 计算给定幻灯片索引序列在指定每页格数下所需的讲义总页数
-// 入参: slideIndices 待排版的0基幻灯片索引列表, slidesPerPage 每页格数(<=0时读取PresProps.PrintWhat或默认6)
+// 入参: slideIndices 待排版的0基幻灯片索引列表, slidesPerPage 每页格数(<=0时读取PresentationProperties.PrintWhat或默认6)
 // 返回: int 所需讲义总页数
 func (p *Presentation) HandoutPageCount(slideIndices []int, slidesPerPage int) int {
 	if len(slideIndices) == 0 {
 		return 0
 	}
 	n := slidesPerPage
-	if n <= 0 && p != nil && p.PresProps != nil {
-		n = pptxParsePrintWhatSlidesPerPage(p.PresProps.PrintWhat)
+	if n <= 0 && p != nil && p.PresentationProperties != nil {
+		n = pptxParsePrintWhatSlidesPerPage(p.PresentationProperties.PrintWhat)
 	}
 	if n <= 0 {
 		n = 6
@@ -26368,8 +26420,8 @@ func (p *Presentation) LayoutHandoutPages(ctx context.Context, opts Presentation
 		return nil, err
 	}
 	slidesPerPage := opts.SlidesPerPage
-	if slidesPerPage <= 0 && p.PresProps != nil {
-		slidesPerPage = pptxParsePrintWhatSlidesPerPage(p.PresProps.PrintWhat)
+	if slidesPerPage <= 0 && p.PresentationProperties != nil {
+		slidesPerPage = pptxParsePrintWhatSlidesPerPage(p.PresentationProperties.PrintWhat)
 	}
 	if slidesPerPage <= 0 {
 		slidesPerPage = 6
@@ -26384,12 +26436,12 @@ func (p *Presentation) LayoutHandoutPages(ctx context.Context, opts Presentation
 	framed := true
 	if opts.FrameSlides != nil {
 		framed = *opts.FrameSlides
-	} else if p.PresProps != nil && p.PresProps.FrameSlides != nil {
-		framed = *p.PresProps.FrameSlides
+	} else if p.PresentationProperties != nil && p.PresentationProperties.FrameSlides != nil {
+		framed = *p.PresentationProperties.FrameSlides
 	}
 	colorMode := opts.ColorMode
-	if colorMode == "" && p.PresProps != nil {
-		colorMode = p.PresProps.PrintColorMode
+	if colorMode == "" && p.PresentationProperties != nil {
+		colorMode = p.PresentationProperties.PrintColorMode
 	}
 	indices := p.ResolveShowSlideIndices(opts)
 	if len(indices) == 0 {
@@ -26413,11 +26465,11 @@ func (p *Presentation) LayoutHandoutPages(ctx context.Context, opts Presentation
 }
 
 // ApplyPrintColorMode 对已渲染的幻灯片或讲义PageScene应用PowerPoint打印色彩模式(灰度/纯黑白)
-// 入参: scene 目标页面场景指针, colorMode 打印色彩模式(为空时回退使用PresProps.PrintColorMode)
+// 入参: scene 目标页面场景指针, colorMode 打印色彩模式(为空时回退使用PresentationProperties.PrintColorMode)
 func (p *Presentation) ApplyPrintColorMode(scene *PageScene, colorMode string) {
 	mode := colorMode
-	if mode == "" && p != nil && p.PresProps != nil {
-		mode = p.PresProps.PrintColorMode
+	if mode == "" && p != nil && p.PresentationProperties != nil {
+		mode = p.PresentationProperties.PrintColorMode
 	}
 	pptxApplyPrintColorMode(scene, mode)
 }
@@ -27109,7 +27161,7 @@ func (p *pptxProvider) extractText(ctx context.Context) (string, error) {
 	return strings.Join(all, "\n"), nil
 }
 
-// extractTables 实现tableExtractor内部Interface并提取演示文稿各幻灯片中的全部结构化表格（保留统一列槽位对齐不产出锯齿行）
+// extractTables 实现tableExtractor内部接口并提取演示文稿各幻灯片中的全部结构化表格（保留统一列槽位对齐不产出锯齿行）
 // 入参: ctx 取消上下文
 // 返回: []ExtractedTable 提取到的结构化表格列表, error 取消或解析错误
 func (p *pptxProvider) extractTables(ctx context.Context) ([]ExtractedTable, error) {
@@ -30304,7 +30356,7 @@ func (p *pptxProvider) pptxResolveElementDepth(slideIdx int, el *pptxRawElement,
 				xmlParasTextSnap:       pptxParagraphsPlainText(paras),
 				TextUpright:            bp.upright,
 				TextWarp:               bp.textWarp,
-				TextWarpAdjustValues:   bp.textWarpAdj,
+				TextWarpAdjusts:        bp.textWarpAdj,
 				TextVertOverflow:       bp.vertOverflow,
 				TextHorzOverflow:       bp.horzOverflow,
 				TextSpaceFirstLastPara: spcFirstLastPtr,
@@ -30530,7 +30582,7 @@ func (p *pptxProvider) pptxResolveTable(slideIdx int, partPath string, raw *pptx
 				TextSpaceFirstLastPara: cellSpcFirstLast,
 				TextRTLCol:             rtc.body.rtlCol,
 				TextWarp:               rtc.body.textWarp,
-				TextWarpAdjustValues:   rtc.body.textWarpAdj,
+				TextWarpAdjusts:        rtc.body.textWarpAdj,
 			}
 			if rtc.body.hasWrap {
 				w := rtc.body.wrap
@@ -30624,15 +30676,15 @@ func (p *pptxProvider) pptxResolveTable(slideIdx int, partPath string, raw *pptx
 				if !rtc.diagTLBR.NoFill {
 					cell.DiagTLBR = dmlStrokeToSceneStroke(rtc.diagTLBR, cellBounds, th, clrMap, nil)
 				}
-			} else if styRes != nil && styRes.DiagTL2BR != nil {
-				cell.DiagTLBR = cloneSceneStrokePtr(styRes.DiagTL2BR)
+			} else if styRes != nil && styRes.DiagTLBR != nil {
+				cell.DiagTLBR = cloneSceneStrokePtr(styRes.DiagTLBR)
 			}
 			if rtc.hasDiagBLTR {
 				if !rtc.diagBLTR.NoFill {
 					cell.DiagBLTR = dmlStrokeToSceneStroke(rtc.diagBLTR, cellBounds, th, clrMap, nil)
 				}
-			} else if styRes != nil && styRes.DiagBL2TR != nil {
-				cell.DiagBLTR = cloneSceneStrokePtr(styRes.DiagBL2TR)
+			} else if styRes != nil && styRes.DiagBLTR != nil {
+				cell.DiagBLTR = cloneSceneStrokePtr(styRes.DiagBLTR)
 			}
 			if rtc.cell3D != nil {
 				cell.Cell3D = cloneTableCell3D(rtc.cell3D)
@@ -31205,7 +31257,7 @@ func (p *pptxProvider) pptxRenderResolvedElementDepth(scene *PageScene, fonts *f
 				upright:             m.TextUpright,
 				cumRot:              worldRot,
 				textWarp:            m.TextWarp,
-				textWarpAdj:         m.TextWarpAdjustValues,
+				textWarpAdj:         m.TextWarpAdjusts,
 				vertOverflow:        m.TextVertOverflow,
 				horzOverflow:        m.TextHorzOverflow,
 				spcFirstLastPara:    m.TextSpaceFirstLastPara != nil && *m.TextSpaceFirstLastPara,
@@ -31860,7 +31912,7 @@ func (p *pptxProvider) pptxBuildPublicHandoutMaster() (*HandoutMaster, error) {
 // pptxBuildPresentationContext 携带上下文汇总全部幻灯片与演示文稿元数据并深拷贝为导出Presentation模型
 // 入参: ctx 取消上下文, props 文档核心与扩展属性
 // 返回: *Presentation 深拷贝后的导出演示文稿模型, error 取消或幻灯片解析错误
-func (p *pptxProvider) pptxBuildPresentationContext(ctx context.Context, props DocProperties) (*Presentation, error) {
+func (p *pptxProvider) pptxBuildPresentationContext(ctx context.Context, props DocumentProperties) (*Presentation, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -31925,8 +31977,8 @@ func (p *pptxProvider) pptxBuildPresentationContext(ctx context.Context, props D
 		NotesMaster:                pubNotesMaster,
 		HandoutMaster:              pubHandoutMaster,
 		DefaultTextStyle:           pubDefTxStyle,
-		PresProps:                  pubPresProps,
-		ViewProps:                  pubViewProps,
+		PresentationProperties:     pubPresProps,
+		ViewProperties:             pubViewProps,
 		TableStyles:                pubTableStyles,
 		DefaultTableStyleID:        p.defaultTblStyleID,
 		Sections:                   pubSections,

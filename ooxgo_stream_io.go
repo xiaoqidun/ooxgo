@@ -135,7 +135,7 @@ type opcStreamWriter struct {
 	partRelCanon         map[string]string
 	partNextRelSeq       map[string]int
 	hasProps             bool
-	props                DocProperties
+	props                DocumentProperties
 	stripMacros          bool
 	stripPrinterSettings bool
 	stripExternalLinks   bool
@@ -1924,6 +1924,15 @@ func (w *opcStreamWriter) copyZipFileBounded(zf *zip.File, partPath, contentType
 		rawSize = srcPkg.rawSize
 	}
 	overlapped := w.overlapDet.record(key, zf, rawSize)
+	if srcPkg != nil {
+		srcKey := canonicalOPCPartKey(zf.Name)
+		if srcKey == "" {
+			srcKey = key
+		}
+		if srcPkg.overlapDet.isOverlapped(key) || (srcKey != key && srcPkg.overlapDet.isOverlapped(srcKey)) {
+			overlapped = true
+		}
+	}
 	if !overlapped && !w.deterministic && opcCanCopyZipFile(zf, cleaned, w.compressionLevel) {
 		w.partGen++
 		if err := w.zw.Copy(zf); err != nil {
@@ -2315,7 +2324,7 @@ func (w *opcStreamWriter) AddPartRel(part, id, relType, target, targetMode strin
 
 // SetProperties 设置关闭时自动生成的文档核心与扩展属性元数据
 // 入参: props 文档元数据属性
-func (w *opcStreamWriter) SetProperties(props DocProperties) {
+func (w *opcStreamWriter) SetProperties(props DocumentProperties) {
 	if w == nil {
 		return
 	}

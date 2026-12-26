@@ -4695,20 +4695,6 @@ func smartArtSplitHierarchyChildren(n *smartArtDataNode) ([]*smartArtDataNode, [
 	return assts, subs
 }
 
-// smartArtHierarchyLeafCount 递归统计组织架构树主干占据的叶子宽度单位数（忽略侧挂助理节点，支持任意深层树并防护环路）
-// 入参: n 逻辑数据节点指针
-// 返回: int 叶子宽度单位数，最小为1
-func smartArtHierarchyLeafCount(n *smartArtDataNode) int {
-	return smartArtHierarchyLeafCountVisited(n, make(map[*smartArtDataNode]bool))
-}
-
-// smartArtHierarchyLeafCountVisited 在已访问节点集合与递归深度保护下递归统计子树主干叶子宽度单位数
-// 入参: n 逻辑数据节点指针, visited 已访问节点集合
-// 返回: int 叶子宽度单位数，最小为1
-func smartArtHierarchyLeafCountVisited(n *smartArtDataNode, visited map[*smartArtDataNode]bool) int {
-	return smartArtHierarchyLeafCountMemo(n, visited, nil, 0)
-}
-
 // smartArtHierarchyLeafCountMemo 在记忆化缓存表与全局递归深度上限保护下统计子树主干叶子宽度单位数
 // 入参: n 逻辑数据节点指针, visited 已访问节点集合, memo 节点叶子宽度缓存表, depth 当前递归深度
 // 返回: int 叶子宽度单位数，最小为1
@@ -6562,10 +6548,58 @@ func smartArtAppendRichParagraphsXML(dst []byte, paras []SlideParagraph) []byte 
 	return dst
 }
 
+// smartArtCollectDataRelIDs 扫描DataXML中全部已占用的关系ID集合并返回严格大于已有编号的可用起始rId序号
+// 入参: dataXML 数据部件XML字节
+// 返回: map[string]bool 已占用的关系ID集合, int 安全的下一个rId起始序号
+func smartArtCollectDataRelIDs(dataXML []byte) (map[string]bool, int) {
+	nextRID := 1
+	if len(dataXML) == 0 {
+		return nil, nextRID
+	}
+	var used map[string]bool
+	record := func(rid string) {
+		rid = strings.TrimSpace(rid)
+		if rid == "" {
+			return
+		}
+		if used == nil {
+			used = make(map[string]bool)
+		}
+		used[rid] = true
+		if strings.HasPrefix(rid, "rId") {
+			if n, err := strconv.Atoi(rid[3:]); err == nil && n >= nextRID {
+				nextRID = n + 1
+			}
+		}
+	}
+	sc := newXMLScanner(dataXML)
+	for sc.next() {
+		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
+			continue
+		}
+		for _, attrName := range []string{"relId", "embed", "link", "id", "blip"} {
+			if v, ok := sc.attrString(attrName); ok && v != "" {
+				if attrName == "relId" || strings.HasPrefix(v, "rId") {
+					record(v)
+				}
+			}
+		}
+	}
+	return used, nextRID
+}
+
 // smartArtBuildDrawingXMLFromScene 将布局引擎生成的场景图元序列化为绑定modelId的标准<dsp:drawing>XML部件
 // 入参: elems 布局引擎生成的场景图元切片, bounds 目标画布矩形, parts 目标SmartArtParts, imgRIDByHash 图片摘要到关系ID映射, nextRID 下一个可用关系编号指针, elemModelIDs 场景图元索引到逻辑节点modelId映射, presByNode 逻辑节点ID到演示节点modelId映射
 // 返回: []byte 序列化后的dsp:drawing XML字节切片
 func smartArtBuildDrawingXMLFromScene(elems []SceneElement, bounds gfxgo.Rect, parts *SmartArtParts, imgRIDByHash map[[32]byte]string, nextRID *int, elemModelIDs map[int]string, presByNode map[string]string) []byte {
+	var reservedRIDs map[string]bool
+	if parts != nil && len(parts.DataXML) > 0 {
+		var minRID int
+		reservedRIDs, minRID = smartArtCollectDataRelIDs(parts.DataXML)
+		if nextRID != nil && *nextRID < minRID {
+			*nextRID = minRID
+		}
+	}
 	var buf []byte
 	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`...)
 	buf = append(buf, `<dsp:drawing xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><dsp:spTree><dsp:nvGrpSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvGrpSpPr/></dsp:nvGrpSpPr><dsp:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="`...)
@@ -6733,15 +6767,26 @@ func smartArtBuildDrawingXMLFromScene(elems []SceneElement, bounds gfxgo.Rect, p
 			sum := sha256.Sum256(el.Image.Data)
 			rid := imgRIDByHash[sum]
 			if rid == "" {
-				rid = "rId" + strconv.Itoa(*nextRID)
-				*nextRID++
-				ext, _ := smartArtMediaContentType(el.Image.Format, el.Image.Data)
-				imgKey := "image" + strconv.Itoa(*nextRID-1) + "." + ext
 				if parts.Images == nil {
 					parts.Images = make(map[string][]byte)
 				}
 				if parts.ImageRels == nil {
 					parts.ImageRels = make(map[string]string)
+				}
+				for {
+					cand := "rId" + strconv.Itoa(*nextRID)
+					*nextRID++
+					if parts.ImageRels[cand] == "" && !reservedRIDs[cand] {
+						rid = cand
+						break
+					}
+				}
+				ext, _ := smartArtMediaContentType(el.Image.Format, el.Image.Data)
+				imgNum := *nextRID - 1
+				imgKey := "image" + strconv.Itoa(imgNum) + "." + ext
+				for parts.Images[imgKey] != nil {
+					imgNum++
+					imgKey = "image" + strconv.Itoa(imgNum) + "." + ext
 				}
 				parts.Images[imgKey] = bytes.Clone(el.Image.Data)
 				parts.ImageRels[rid] = imgKey
@@ -7737,17 +7782,6 @@ func dgmNodeDepth(nd *smartArtDataNode) int {
 		d++
 	}
 	return d
-}
-
-// dgmSubtreeMaxDepth 计算逻辑数据节点子树的最大相对深度（受全局深度上限保护）
-// 入参: nd 数据节点指针, seen 防环访问集
-// 返回: int 子树最大深度
-func dgmSubtreeMaxDepth(nd *smartArtDataNode, seen map[*smartArtDataNode]bool) int {
-	if seen == nil {
-		seen = make(map[*smartArtDataNode]bool)
-	}
-	res, _, _ := dgmSubtreeMaxDepthMemo(nd, nil, seen, 0)
-	return res
 }
 
 // dgmSubtreeMaxDepthMemo 在记忆化缓存表与全局递归深度上限保护下计算逻辑数据节点子树的最大相对深度
@@ -10848,7 +10882,7 @@ func (p *SmartArtParts) RebuildDrawingXML(bounds gfxgo.Rect, theme *Theme) ([]by
 		}
 	}
 	imgRIDByHash := make(map[[32]byte]string)
-	nextRID := 1
+	_, nextRID := smartArtCollectDataRelIDs(p.DataXML)
 	for rid, key := range p.ImageRels {
 		if raw := p.Images[key]; len(raw) > 0 {
 			imgRIDByHash[sha256.Sum256(raw)] = rid

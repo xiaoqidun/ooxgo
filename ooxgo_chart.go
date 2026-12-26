@@ -47,9 +47,10 @@ const (
 	chartDefaultLineWidth       = 1.8
 	chartDefaultAxisWidth       = 0.75
 	chartDefaultGridWidth       = 0.5
-	chartMaxPointIndex          = 100000
-	chartMaxTotalPoints         = 500000
-	chartMaxSurfaceCells        = 250000
+	chartMaxPointIndex          = 2000000
+	chartMaxTotalPoints         = 4000000
+	chartMaxSurfaceCells        = 2000000
+	chartDenseSparseThreshold   = 65536
 	chartMaxCategoryLevels      = 64
 	chartMaxCategoryMatrixCells = 1 << 20
 )
@@ -273,6 +274,7 @@ type chartDataLabels struct {
 	spPr            dmlShapeProps
 	extRangeFormula string
 	extRangeVals    []string
+	rawExtRange     chartRawStrPts
 	showCellRange   bool
 	separator       string
 	pos             string
@@ -312,6 +314,8 @@ type chartErrBars struct {
 	noEndCap     bool
 	plusVals     []float64
 	minusVals    []float64
+	rawPlus      chartRawNumPts
+	rawMinus     chartRawNumPts
 	plusFormula  string
 	minusFormula string
 	hasSP        bool
@@ -398,6 +402,13 @@ type chartSeries struct {
 	xFormula             string
 	bubbleSizes          []float64
 	bubbleFormula        string
+	rawCats              chartRawStrPts
+	rawCatLevels         []chartRawStrPts
+	rawCatNum            chartRawNumPts
+	rawVals              chartRawNumPts
+	rawX                 chartRawNumPts
+	rawBubble            chartRawNumPts
+	rawExtLabels         chartRawStrPts
 }
 
 // chartBandFmt 表示曲面图单个高度色带的自定义图形填充与描边样式
@@ -611,14 +622,16 @@ type chartLegendEntry struct {
 
 // cxDataTable 表示Office 2016+扩展图表cx:chartData中的单个数据表
 type cxDataTable struct {
-	id         string
-	isGeo      bool
-	catFormula string
-	cats       []string
-	catLevels  [][]string
-	valFormula string
-	vals       []float64
-	valValid   []bool
+	id           string
+	isGeo        bool
+	catFormula   string
+	cats         []string
+	catLevels    [][]string
+	valFormula   string
+	vals         []float64
+	valValid     []bool
+	rawCatLevels []chartRawStrPts
+	rawVals      chartRawNumPts
 }
 
 // cxAxis 表示Office 2016+扩展图表cx:plotArea内的坐标轴配置
@@ -783,6 +796,33 @@ type cxGeoRegion struct {
 	rings   [][][2]float64
 }
 
+// chartStrPt 表示带原始索引的图表稀疏字符串数据点
+type chartStrPt struct {
+	idx int64
+	val string
+}
+
+// chartNumPt 表示带原始索引与有效掩码的图表稀疏数值数据点
+type chartNumPt struct {
+	idx   int64
+	val   float64
+	valid bool
+}
+
+// chartRawStrPts 保存尚未物化的原始索引字符串数据点集合与声明总数
+type chartRawStrPts struct {
+	entries []chartStrPt
+	ptCount int64
+	present bool
+}
+
+// chartRawNumPts 保存尚未物化的原始索引数值数据点集合与声明总数
+type chartRawNumPts struct {
+	entries []chartNumPt
+	ptCount int64
+	present bool
+}
+
 // renderChartPartToSceneElements 读取OPC容器中的图表部件并结合支持plotVisOnly的回查回调渲染为场景元素序列
 // 入参: pkg OPC文档包, chartPart 图表部件路径, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, bounds 目标绘制区域, lookup 基础公式回查回调, lookupVis 支持plotVisOnly的公式回查回调
 // 返回: []SceneElement 渲染后的场景元素切片
@@ -851,6 +891,7 @@ func chartParseA1CellCoord(ref string) (int, int, bool) {
 	if s == "" {
 		return 0, 0, false
 	}
+	const maxInt = int(^uint(0) >> 1)
 	i := 0
 	col := 0
 	for i < len(s) {
@@ -861,17 +902,18 @@ func chartParseA1CellCoord(ref string) (int, int, bool) {
 		if ch < 'A' || ch > 'Z' {
 			break
 		}
-		col = col*26 + int(ch-'A'+1)
-		if col > 16384 {
+		d := int(ch - 'A' + 1)
+		if col > (maxInt-d)/26 {
 			return 0, 0, false
 		}
+		col = col*26 + d
 		i++
 	}
 	if i == 0 || i >= len(s) {
 		return 0, 0, false
 	}
 	row, err := strconv.Atoi(s[i:])
-	if err != nil || row <= 0 || row > 1048576 {
+	if err != nil || row <= 0 {
 		return 0, 0, false
 	}
 	return row - 1, col - 1, true
@@ -998,12 +1040,13 @@ func buildChartEmbeddedWorkbookLookup(pkg *opcPackage, chartPart string, chartXM
 		if c1 > maxC {
 			c1 = maxC
 		}
-		nRows := r1 - r0 + 1
-		nCols := c1 - c0 + 1
-		if nRows <= 0 || nCols <= 0 || nRows*nCols > chartMaxTotalPoints {
+		nRows := uint64(r1-r0) + 1
+		nCols := uint64(c1-c0) + 1
+		hi, total64 := bits.Mul64(nRows, nCols)
+		if hi != 0 || total64 == 0 || total64 > uint64(chartMaxTotalPoints) {
 			return nil, nil, false
 		}
-		total := nRows * nCols
+		total := int(total64)
 		cats := make([]string, 0, total)
 		vals := make([]float64, 0, total)
 		hasNum := false
@@ -1808,6 +1851,7 @@ func parseChartSpace(data []byte, lookup chartFormulaLookup, lookupVis chartForm
 			}
 		}
 	}
+	chartMaterializeChartSpace(cs, &pointBudget)
 	resolveChartSpaceLookups(cs, lookup, lookupVis)
 	if cs.date1904 {
 		for pi := range cs.charts {
@@ -2773,22 +2817,22 @@ func scanChartSeries(sc *xmlScanner, budget *int) chartSeries {
 					continue
 				case "cat":
 					if sc.kind == xmlStart {
-						ser.catFormula, ser.cats, ser.catLevels, ser.catVals, ser.catValValid, ser.catNumFmt = scanChartCategoryData(sc, budget)
+						ser.catFormula, ser.rawCats, ser.rawCatLevels, ser.rawCatNum, ser.catNumFmt = scanChartCategoryDataRaw(sc, budget)
 					}
 					continue
 				case "val", "yVal":
 					if sc.kind == xmlStart {
-						ser.valFormula, ser.vals, ser.valValid, ser.valNumFmt = scanChartNumericDataWithFmt(sc, budget)
+						ser.valFormula, ser.rawVals, ser.valNumFmt = scanChartNumericDataRawWithFmt(sc, budget)
 					}
 					continue
 				case "xVal":
 					if sc.kind == xmlStart {
-						ser.xFormula, ser.xVals, ser.xValid = scanChartNumericData(sc, budget)
+						ser.xFormula, ser.rawX = scanChartNumericDataRaw(sc, budget)
 					}
 					continue
 				case "bubbleSize":
 					if sc.kind == xmlStart {
-						ser.bubbleFormula, ser.bubbleSizes, _ = scanChartNumericData(sc, budget)
+						ser.bubbleFormula, ser.rawBubble = scanChartNumericDataRaw(sc, budget)
 					}
 					continue
 				}
@@ -2822,9 +2866,9 @@ func scanChartSeriesExtLst(sc *xmlScanner, ser *chartSeries, budget *int) {
 				continue
 			case "datalabelsRange":
 				if sc.kind == xmlStart {
-					f, vals := scanChartDataLabelsRange(sc, budget)
+					f, raw := scanChartDataLabelsRangeRaw(sc, budget)
 					ser.extLabelRangeFormula = f
-					ser.extLabelRangeVals = vals
+					ser.rawExtLabels = raw
 				}
 				continue
 			}
@@ -2837,12 +2881,12 @@ func scanChartSeriesExtLst(sc *xmlScanner, ser *chartSeries, budget *int) {
 	}
 }
 
-// scanChartDataLabelsRange 扫描<c15:datalabelsRange>内的单元格公式与标签文本缓存
+// scanChartDataLabelsRangeRaw 扫描<c15:datalabelsRange>内的单元格公式与原始索引标签缓存
 // 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
-// 返回: string 外部标签公式, []string 外部标签文本切片
-func scanChartDataLabelsRange(sc *xmlScanner, budget *int) (string, []string) {
+// 返回: string 外部标签公式, chartRawStrPts 原始索引字符串点集
+func scanChartDataLabelsRangeRaw(sc *xmlScanner, budget *int) (string, chartRawStrPts) {
 	var formula string
-	var vals []string
+	var raw chartRawStrPts
 	depth := 1
 	for depth > 0 && sc.next() {
 		switch sc.kind {
@@ -2856,7 +2900,7 @@ func scanChartDataLabelsRange(sc *xmlScanner, budget *int) (string, []string) {
 					continue
 				case "dlblRangeCache", "strCache":
 					if sc.kind == xmlStart {
-						vals = scanChartStrPoints(sc, budget)
+						raw = scanChartStrPtsRaw(sc, budget)
 					}
 					continue
 				}
@@ -2868,7 +2912,15 @@ func scanChartDataLabelsRange(sc *xmlScanner, budget *int) (string, []string) {
 			depth--
 		}
 	}
-	return formula, vals
+	return formula, raw
+}
+
+// scanChartDataLabelsRange 扫描<c15:datalabelsRange>内的单元格公式与标签文本缓存
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
+// 返回: string 外部标签公式, []string 外部标签文本切片
+func scanChartDataLabelsRange(sc *xmlScanner, budget *int) (string, []string) {
+	formula, raw := scanChartDataLabelsRangeRaw(sc, budget)
+	return formula, chartMaterializeStrPoints(raw.entries, raw.ptCount, budget)
 }
 
 // scanChartMarker 扫描<c:marker>符号类型、尺寸与图形样式
@@ -3055,7 +3107,7 @@ func scanChartDataLabels(sc *xmlScanner, budget *int) *chartDataLabels {
 									dl.showCellRange = chartBoolAttr(sc)
 								case "datalabelsRange":
 									if sc.kind == xmlStart {
-										dl.extRangeFormula, dl.extRangeVals = scanChartDataLabelsRange(sc, budget)
+										dl.extRangeFormula, dl.rawExtRange = scanChartDataLabelsRangeRaw(sc, budget)
 										continue
 									}
 								case "leaderLines":
@@ -3203,12 +3255,12 @@ func scanChartErrBars(sc *xmlScanner, budget *int) chartErrBars {
 					}
 				case "plus":
 					if sc.kind == xmlStart {
-						eb.plusFormula, eb.plusVals, _ = scanChartNumericData(sc, budget)
+						eb.plusFormula, eb.rawPlus = scanChartNumericDataRaw(sc, budget)
 					}
 					continue
 				case "minus":
 					if sc.kind == xmlStart {
-						eb.minusFormula, eb.minusVals, _ = scanChartNumericData(sc, budget)
+						eb.minusFormula, eb.rawMinus = scanChartNumericDataRaw(sc, budget)
 					}
 					continue
 				case "spPr":
@@ -3327,6 +3379,234 @@ func scanChartTrendlineLabel(sc *xmlScanner) *chartTrendlineLabel {
 		}
 	}
 	return lbl
+}
+
+// scanChartCategoryDataRaw 扫描<c:cat>中的原始索引分类点集并延后与系列数值统一对齐物化
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
+// 返回: string 分类单元格公式, chartRawStrPts 单级分类原始点集, []chartRawStrPts 多级分类原始点集切片, chartRawNumPts 数值型分类原始点集, string 数字格式代码
+func scanChartCategoryDataRaw(sc *xmlScanner, budget *int) (string, chartRawStrPts, []chartRawStrPts, chartRawNumPts, string) {
+	var formula string
+	var rawCats chartRawStrPts
+	var rawLevels []chartRawStrPts
+	var rawNum chartRawNumPts
+	var numFmt string
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "strRef":
+					if sc.kind == xmlStart {
+						formula, rawCats = scanChartStrRefRaw(sc, budget)
+					}
+					continue
+				case "multiLvlStrRef":
+					if sc.kind == xmlStart {
+						formula, rawLevels = scanChartMultiLvlStrRefRaw(sc, budget)
+					}
+					continue
+				case "numRef":
+					if sc.kind == xmlStart {
+						formula, rawNum, numFmt = scanChartNumRefRawWithFmt(sc, budget)
+					}
+					continue
+				case "strLit":
+					if sc.kind == xmlStart {
+						rawCats = scanChartStrPtsRaw(sc, budget)
+					}
+					continue
+				case "numLit":
+					if sc.kind == xmlStart {
+						rawNum, numFmt = scanChartNumPtsRawWithFmt(sc, budget)
+					}
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return formula, rawCats, rawLevels, rawNum, numFmt
+}
+
+// scanChartNumericDataRaw 扫描<c:val>/<c:xVal>/<c:yVal>/<c:bubbleSize>中的原始索引数值点集
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
+// 返回: string 数值单元格公式, chartRawNumPts 原始索引数值点集
+func scanChartNumericDataRaw(sc *xmlScanner, budget *int) (string, chartRawNumPts) {
+	f, raw, _ := scanChartNumericDataRawWithFmt(sc, budget)
+	return f, raw
+}
+
+// chartRawStrToNum 将原始索引字符串点集按原索引无损转换为数值点集
+// 入参: raw 原始索引字符串点集
+// 返回: chartRawNumPts 保留原索引的数值点集
+func chartRawStrToNum(raw chartRawStrPts) chartRawNumPts {
+	out := chartRawNumPts{ptCount: raw.ptCount, present: raw.present}
+	if len(raw.entries) == 0 {
+		return out
+	}
+	out.entries = make([]chartNumPt, len(raw.entries))
+	for i, e := range raw.entries {
+		fv, err := strconv.ParseFloat(strings.TrimSpace(e.val), 64)
+		isOK := err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0)
+		if !isOK {
+			fv = 0
+		}
+		out.entries[i] = chartNumPt{idx: e.idx, val: fv, valid: isOK}
+	}
+	return out
+}
+
+// scanChartNumericDataRawWithFmt 扫描数值引用或字面量的原始索引数值点集与formatCode格式串
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
+// 返回: string 数值单元格公式, chartRawNumPts 原始索引数值点集, string 数字格式代码
+func scanChartNumericDataRawWithFmt(sc *xmlScanner, budget *int) (string, chartRawNumPts, string) {
+	var formula string
+	var raw chartRawNumPts
+	var numFmt string
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "numRef":
+					if sc.kind == xmlStart {
+						formula, raw, numFmt = scanChartNumRefRawWithFmt(sc, budget)
+					}
+					continue
+				case "numLit":
+					if sc.kind == xmlStart {
+						raw, numFmt = scanChartNumPtsRawWithFmt(sc, budget)
+					}
+					continue
+				case "strRef":
+					if sc.kind == xmlStart {
+						f, rawStr := scanChartStrRefRaw(sc, budget)
+						formula = f
+						raw = chartRawStrToNum(rawStr)
+					}
+					continue
+				case "strLit":
+					if sc.kind == xmlStart {
+						raw = chartRawStrToNum(scanChartStrPtsRaw(sc, budget))
+					}
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return formula, raw, numFmt
+}
+
+// scanChartStrRefRaw 扫描<c:strRef>内的公式<c:f>与<c:strCache>原始索引字符串点集
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
+// 返回: string 单元格公式, chartRawStrPts 原始索引字符串点集
+func scanChartStrRefRaw(sc *xmlScanner, budget *int) (string, chartRawStrPts) {
+	var formula string
+	var raw chartRawStrPts
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "f":
+					if sc.kind == xmlStart {
+						formula = strings.TrimSpace(sc.readElementText())
+					}
+					continue
+				case "strCache":
+					if sc.kind == xmlStart {
+						raw = scanChartStrPtsRaw(sc, budget)
+					}
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return formula, raw
+}
+
+// scanChartMultiLvlStrRefRaw 扫描<c:multiLvlStrRef>内的公式与各层级原始索引字符串点集
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
+// 返回: string 单元格公式, []chartRawStrPts 各层级原始索引字符串点集切片
+func scanChartMultiLvlStrRefRaw(sc *xmlScanner, budget *int) (string, []chartRawStrPts) {
+	var formula string
+	var levels []chartRawStrPts
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			switch string(sc.local) {
+			case "f":
+				if depth == 1 && sc.kind == xmlStart {
+					formula = strings.TrimSpace(sc.readElementText())
+					continue
+				}
+			case "lvl":
+				if sc.kind == xmlStart {
+					levels = append(levels, scanChartStrPtsRaw(sc, budget))
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return formula, levels
+}
+
+// scanChartNumRefRawWithFmt 扫描<c:numRef>内的公式、原始索引数值缓存及formatCode格式串
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
+// 返回: string 单元格公式, chartRawNumPts 原始索引数值点集, string 数字格式代码
+func scanChartNumRefRawWithFmt(sc *xmlScanner, budget *int) (string, chartRawNumPts, string) {
+	var formula string
+	var raw chartRawNumPts
+	var numFmt string
+	depth := 1
+	for depth > 0 && sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 1 {
+				switch string(sc.local) {
+				case "f":
+					if sc.kind == xmlStart {
+						formula = strings.TrimSpace(sc.readElementText())
+					}
+					continue
+				case "numCache":
+					if sc.kind == xmlStart {
+						raw, numFmt = scanChartNumPtsRawWithFmt(sc, budget)
+					}
+					continue
+				}
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			depth--
+		}
+	}
+	return formula, raw, numFmt
 }
 
 // scanChartCategoryData 扫描<c:cat>中的strRef、multiLvlStrRef、numRef、strLit或numLit分类标签与数值缓存
@@ -3623,76 +3903,534 @@ func chartReservePointBudget(budget *int, add int) bool {
 	return true
 }
 
-// chartGrowStringSlice 按指数扩容策略扩展字符串切片并扣减单图数据点预算
-// 入参: out 原字符串切片, need 目标长度, budget 剩余数据点预算指针
-// 返回: []string 扩容后的字符串切片, bool 是否成功扩容
-func chartGrowStringSlice(out []string, need int, budget *int) ([]string, bool) {
-	if need <= len(out) {
-		return out, true
+// chartCalcDenseLen 计算稠密物化模式下单个点集应分配的目标槽位长度
+// 入参: maxIdx 点集最大原始索引, ptCount 声明的点总数提示
+// 返回: int64 稠密物化长度
+func chartCalcDenseLen(maxIdx, ptCount int64) int64 {
+	denseLen := maxIdx + 1
+	if ptCount > denseLen && ptCount <= chartMaxPointIndex && (ptCount <= chartDenseSparseThreshold || ptCount <= denseLen*2) {
+		denseLen = ptCount
 	}
-	if !chartReservePointBudget(budget, need-len(out)) {
-		return out, false
-	}
-	if need <= cap(out) {
-		return out[:need], true
-	}
-	newCap := cap(out) * 2
-	if newCap < need {
-		newCap = need
-	}
-	if newCap > chartMaxPointIndex {
-		newCap = chartMaxPointIndex
-	}
-	next := make([]string, need, newCap)
-	copy(next, out)
-	return next, true
+	return denseLen
 }
 
-// chartGrowNumSlices 按指数扩容策略同步扩展浮点数值与有效掩码切片并扣减单图数据点预算
-// 入参: vals 原浮点切片, valid 原有效掩码切片, need 目标长度, budget 剩余数据点预算指针
-// 返回: []float64 扩容后的浮点切片, []bool 扩容后的有效掩码切片, bool 是否成功扩容
-func chartGrowNumSlices(vals []float64, valid []bool, need int, budget *int) ([]float64, []bool, bool) {
-	if need <= len(vals) {
-		return vals, valid, true
+// chartBuildAlignPlan 为共享同一索引空间的整组字符串与数值点集统一决定稠密或按原idx并集紧凑对齐策略
+// 入参: strSets 原始字符串点集列表, numSets 原始数值点集列表, budget 单图剩余数据点预算指针
+// 返回: bool true表示全组统一按原idx稠密物化，false表示全组按unionIdxs统一紧凑对齐, map[int64]int 紧凑模式下原idx到目标下标映射, int 紧凑模式统一槽位数
+func chartBuildAlignPlan(strSets []chartRawStrPts, numSets []chartRawNumPts, budget *int) (bool, map[int64]int, int) {
+	var maxIdx int64
+	hasAny := false
+	idxSet := make(map[int64]struct{})
+	for _, s := range strSets {
+		for _, e := range s.entries {
+			if !hasAny || e.idx > maxIdx {
+				maxIdx = e.idx
+				hasAny = true
+			}
+			idxSet[e.idx] = struct{}{}
+		}
 	}
-	if !chartReservePointBudget(budget, need-len(vals)) {
-		return vals, valid, false
+	for _, ns := range numSets {
+		for _, e := range ns.entries {
+			if !hasAny || e.idx > maxIdx {
+				maxIdx = e.idx
+				hasAny = true
+			}
+			idxSet[e.idx] = struct{}{}
+		}
 	}
-	if need <= cap(vals) && need <= cap(valid) {
-		return vals[:need], valid[:need], true
+	if !hasAny {
+		return true, nil, 0
 	}
-	newCap := cap(vals) * 2
-	if newCap < need {
-		newCap = need
+	canDense := maxIdx < chartMaxPointIndex && (maxIdx+1 <= chartDenseSparseThreshold || maxIdx+1 <= int64(len(idxSet))*4)
+	if canDense {
+		var totalExtra int64
+		for _, s := range strSets {
+			if len(s.entries) == 0 {
+				if s.present && s.ptCount > 0 && s.ptCount <= chartDenseSparseThreshold {
+					totalExtra += s.ptCount
+				}
+				continue
+			}
+			sMax := s.entries[0].idx
+			for i := 1; i < len(s.entries); i++ {
+				if s.entries[i].idx > sMax {
+					sMax = s.entries[i].idx
+				}
+			}
+			dLen := chartCalcDenseLen(sMax, s.ptCount)
+			if dLen > chartMaxPointIndex {
+				canDense = false
+				break
+			}
+			if extra := dLen - int64(len(s.entries)); extra > 0 {
+				totalExtra += extra
+			}
+		}
+		if canDense {
+			for _, ns := range numSets {
+				if len(ns.entries) == 0 {
+					if ns.present && ns.ptCount > 0 && ns.ptCount <= chartDenseSparseThreshold {
+						totalExtra += ns.ptCount
+					}
+					continue
+				}
+				nMax := ns.entries[0].idx
+				for i := 1; i < len(ns.entries); i++ {
+					if ns.entries[i].idx > nMax {
+						nMax = ns.entries[i].idx
+					}
+				}
+				dLen := chartCalcDenseLen(nMax, ns.ptCount)
+				if dLen > chartMaxPointIndex {
+					canDense = false
+					break
+				}
+				if extra := dLen - int64(len(ns.entries)); extra > 0 {
+					totalExtra += extra
+				}
+			}
+		}
+		if canDense && (totalExtra <= 0 || (totalExtra <= int64(math.MaxInt) && chartReservePointBudget(budget, int(totalExtra)))) {
+			return true, nil, 0
+		}
 	}
-	if newCap > chartMaxPointIndex {
-		newCap = chartMaxPointIndex
+	unionIdxs := make([]int64, 0, len(idxSet))
+	for idx := range idxSet {
+		unionIdxs = append(unionIdxs, idx)
 	}
-	nv := make([]float64, need, newCap)
-	nm := make([]bool, need, newCap)
-	copy(nv, vals)
-	copy(nm, valid)
-	return nv, nm, true
+	sort.Slice(unionIdxs, func(i, j int) bool { return unionIdxs[i] < unionIdxs[j] })
+	idxToPos := make(map[int64]int, len(unionIdxs))
+	for pos, idx := range unionIdxs {
+		idxToPos[idx] = pos
+	}
+	return false, idxToPos, len(unionIdxs)
 }
 
-// scanChartStrPoints 扫描strCache/strLit/lvl中按idx索引的<c:pt><c:v>字符串数组
+// chartApplyStrPlan 按统一对齐计划将单个原始索引字符串点集物化为对齐切片
+// 入参: raw 原始索引字符串点集, dense 是否采用稠密模式, idxToPos 紧凑模式索引映射, compactLen 紧凑模式总长度, budget 单图剩余数据点预算指针
+// 返回: []string 物化后的字符串切片
+func chartApplyStrPlan(raw chartRawStrPts, dense bool, idxToPos map[int64]int, compactLen int, budget *int) []string {
+	if !raw.present {
+		return nil
+	}
+	n := len(raw.entries)
+	if n == 0 {
+		if dense && raw.ptCount > 0 && raw.ptCount <= chartDenseSparseThreshold {
+			return make([]string, int(raw.ptCount))
+		}
+		return nil
+	}
+	if dense {
+		maxIdx := raw.entries[0].idx
+		for i := 1; i < n; i++ {
+			if raw.entries[i].idx > maxIdx {
+				maxIdx = raw.entries[i].idx
+			}
+		}
+		denseLen := chartCalcDenseLen(maxIdx, raw.ptCount)
+		out := make([]string, int(denseLen))
+		for _, e := range raw.entries {
+			out[int(e.idx)] = e.val
+		}
+		return out
+	}
+	maxPos := 0
+	for _, e := range raw.entries {
+		if pos, ok := idxToPos[e.idx]; ok && pos > maxPos {
+			maxPos = pos
+		}
+	}
+	outLen := compactLen
+	if extra := outLen - n; extra > 0 && !chartReservePointBudget(budget, extra) {
+		outLen = maxPos + 1
+		if extra2 := outLen - n; extra2 > 0 && !chartReservePointBudget(budget, extra2) {
+			if budget != nil && *budget > 0 {
+				outLen = n + *budget
+				*budget = 0
+			} else {
+				outLen = n
+			}
+		}
+	}
+	out := make([]string, outLen)
+	for _, e := range raw.entries {
+		if pos, ok := idxToPos[e.idx]; ok && pos < outLen {
+			out[pos] = e.val
+		}
+	}
+	return out
+}
+
+// chartApplyNumPlan 按统一对齐计划将单个原始索引数值点集物化为对齐浮点与有效掩码切片
+// 入参: raw 原始索引数值点集, dense 是否采用稠密模式, idxToPos 紧凑模式索引映射, compactLen 紧凑模式总长度, budget 单图剩余数据点预算指针
+// 返回: []float64 物化后的数值切片, []bool 物化后的有效掩码切片
+func chartApplyNumPlan(raw chartRawNumPts, dense bool, idxToPos map[int64]int, compactLen int, budget *int) ([]float64, []bool) {
+	if !raw.present {
+		return nil, nil
+	}
+	n := len(raw.entries)
+	if n == 0 {
+		if dense && raw.ptCount > 0 && raw.ptCount <= chartDenseSparseThreshold {
+			return make([]float64, int(raw.ptCount)), make([]bool, int(raw.ptCount))
+		}
+		return nil, nil
+	}
+	if dense {
+		maxIdx := raw.entries[0].idx
+		for i := 1; i < n; i++ {
+			if raw.entries[i].idx > maxIdx {
+				maxIdx = raw.entries[i].idx
+			}
+		}
+		denseLen := chartCalcDenseLen(maxIdx, raw.ptCount)
+		vals := make([]float64, int(denseLen))
+		valid := make([]bool, int(denseLen))
+		for _, e := range raw.entries {
+			vals[int(e.idx)] = e.val
+			valid[int(e.idx)] = e.valid
+		}
+		return vals, valid
+	}
+	maxPos := 0
+	for _, e := range raw.entries {
+		if pos, ok := idxToPos[e.idx]; ok && pos > maxPos {
+			maxPos = pos
+		}
+	}
+	outLen := compactLen
+	if extra := outLen - n; extra > 0 && !chartReservePointBudget(budget, extra) {
+		outLen = maxPos + 1
+		if extra2 := outLen - n; extra2 > 0 && !chartReservePointBudget(budget, extra2) {
+			if budget != nil && *budget > 0 {
+				outLen = n + *budget
+				*budget = 0
+			} else {
+				outLen = n
+			}
+		}
+	}
+	vals := make([]float64, outLen)
+	valid := make([]bool, outLen)
+	for _, e := range raw.entries {
+		if pos, ok := idxToPos[e.idx]; ok && pos < outLen {
+			vals[pos] = e.val
+			valid[pos] = e.valid
+		}
+	}
+	return vals, valid
+}
+
+// chartBuildMultiLvlCategories 将已按同一索引空间物化的多级分类切片规整为等长层级与展平展示标签
+// 入参: levels 各层级已物化字符串切片, budget 单图剩余数据点预算指针
+// 返回: []string 展平拼接后的单级分类切片, [][]string 归一化后的多级分类切片
+func chartBuildMultiLvlCategories(levels [][]string, budget *int) ([]string, [][]string) {
+	maxLen := 0
+	for _, lv := range levels {
+		if len(lv) > maxLen {
+			maxLen = len(lv)
+		}
+	}
+	if maxLen == 0 {
+		return nil, nil
+	}
+	extra := 0
+	for _, lv := range levels {
+		if maxLen > len(lv) {
+			extra += maxLen - len(lv)
+		}
+	}
+	if !chartReservePointBudget(budget, extra) {
+		return nil, nil
+	}
+	normLevels := make([][]string, len(levels))
+	for l, lv := range levels {
+		row := make([]string, maxLen)
+		copy(row, lv)
+		normLevels[l] = row
+	}
+	out := make([]string, maxLen)
+	for i := 0; i < maxLen; i++ {
+		var parts []string
+		for l := len(normLevels) - 1; l >= 0; l-- {
+			if s := strings.TrimSpace(normLevels[l][i]); s != "" {
+				parts = append(parts, s)
+			}
+		}
+		out[i] = strings.Join(parts, " ")
+	}
+	return out, normLevels
+}
+
+// chartMaterializeSeriesGroup 对共享同一索引空间的系列切片与可选图级数据标签执行基于原始idx的统一对齐物化
+// 入参: series 共享索引空间的系列指针切片, plotDLbls 关联的绘图级数据标签指针切片, budget 单图剩余数据点预算指针
+func chartMaterializeSeriesGroup(series []*chartSeries, plotDLbls []*chartDataLabels, budget *int) {
+	var strSets []chartRawStrPts
+	var numSets []chartRawNumPts
+	for _, ser := range series {
+		if ser.rawCats.present {
+			strSets = append(strSets, ser.rawCats)
+		}
+		for _, lv := range ser.rawCatLevels {
+			if lv.present {
+				strSets = append(strSets, lv)
+			}
+		}
+		if ser.rawCatNum.present {
+			numSets = append(numSets, ser.rawCatNum)
+		}
+		if ser.rawVals.present {
+			numSets = append(numSets, ser.rawVals)
+		}
+		if ser.rawX.present {
+			numSets = append(numSets, ser.rawX)
+		}
+		if ser.rawBubble.present {
+			numSets = append(numSets, ser.rawBubble)
+		}
+		if ser.rawExtLabels.present {
+			strSets = append(strSets, ser.rawExtLabels)
+		}
+		if ser.dLbls != nil && ser.dLbls.rawExtRange.present {
+			strSets = append(strSets, ser.dLbls.rawExtRange)
+		}
+		for i := range ser.errBars {
+			if ser.errBars[i].rawPlus.present {
+				numSets = append(numSets, ser.errBars[i].rawPlus)
+			}
+			if ser.errBars[i].rawMinus.present {
+				numSets = append(numSets, ser.errBars[i].rawMinus)
+			}
+		}
+	}
+	for _, dl := range plotDLbls {
+		if dl != nil && dl.rawExtRange.present {
+			strSets = append(strSets, dl.rawExtRange)
+		}
+	}
+	dense, idxToPos, compactLen := chartBuildAlignPlan(strSets, numSets, budget)
+	for _, ser := range series {
+		if ser.rawCatNum.present {
+			ser.catVals, ser.catValValid = chartApplyNumPlan(ser.rawCatNum, dense, idxToPos, compactLen, budget)
+			ser.cats = make([]string, len(ser.catVals))
+			for i, v := range ser.catVals {
+				if i < len(ser.catValValid) && ser.catValValid[i] {
+					ser.cats[i] = formatChartNumber(v, ser.catNumFmt)
+				}
+			}
+		} else if len(ser.rawCatLevels) > 0 {
+			matLvls := make([][]string, len(ser.rawCatLevels))
+			for i, lv := range ser.rawCatLevels {
+				matLvls[i] = chartApplyStrPlan(lv, dense, idxToPos, compactLen, budget)
+			}
+			ser.cats, ser.catLevels = chartBuildMultiLvlCategories(matLvls, budget)
+		} else if ser.rawCats.present {
+			ser.cats = chartApplyStrPlan(ser.rawCats, dense, idxToPos, compactLen, budget)
+		}
+		if ser.rawVals.present {
+			ser.vals, ser.valValid = chartApplyNumPlan(ser.rawVals, dense, idxToPos, compactLen, budget)
+		}
+		if ser.rawX.present {
+			ser.xVals, ser.xValid = chartApplyNumPlan(ser.rawX, dense, idxToPos, compactLen, budget)
+		}
+		if ser.rawBubble.present {
+			ser.bubbleSizes, _ = chartApplyNumPlan(ser.rawBubble, dense, idxToPos, compactLen, budget)
+		}
+		if ser.rawExtLabels.present {
+			ser.extLabelRangeVals = chartApplyStrPlan(ser.rawExtLabels, dense, idxToPos, compactLen, budget)
+		}
+		if ser.dLbls != nil && ser.dLbls.rawExtRange.present {
+			ser.dLbls.extRangeVals = chartApplyStrPlan(ser.dLbls.rawExtRange, dense, idxToPos, compactLen, budget)
+			ser.dLbls.rawExtRange = chartRawStrPts{}
+		}
+		for i := range ser.errBars {
+			if ser.errBars[i].rawPlus.present {
+				ser.errBars[i].plusVals, _ = chartApplyNumPlan(ser.errBars[i].rawPlus, dense, idxToPos, compactLen, budget)
+				ser.errBars[i].rawPlus = chartRawNumPts{}
+			}
+			if ser.errBars[i].rawMinus.present {
+				ser.errBars[i].minusVals, _ = chartApplyNumPlan(ser.errBars[i].rawMinus, dense, idxToPos, compactLen, budget)
+				ser.errBars[i].rawMinus = chartRawNumPts{}
+			}
+		}
+		if !dense && len(idxToPos) > 0 {
+			if len(ser.dPts) > 0 {
+				remapped := make(map[int]*chartDataPoint, len(ser.dPts))
+				for oldIdx, dp := range ser.dPts {
+					if pos, ok := idxToPos[int64(oldIdx)]; ok {
+						dp.idx = pos
+						remapped[pos] = dp
+					}
+				}
+				ser.dPts = remapped
+			}
+			if ser.dLbls != nil && len(ser.dLbls.points) > 0 {
+				remapped := make(map[int]*chartDataLabelItem, len(ser.dLbls.points))
+				for oldIdx, it := range ser.dLbls.points {
+					if pos, ok := idxToPos[int64(oldIdx)]; ok {
+						it.idx = pos
+						remapped[pos] = it
+					}
+				}
+				ser.dLbls.points = remapped
+			}
+		}
+		ser.rawCats = chartRawStrPts{}
+		ser.rawCatLevels = nil
+		ser.rawCatNum = chartRawNumPts{}
+		ser.rawVals = chartRawNumPts{}
+		ser.rawX = chartRawNumPts{}
+		ser.rawBubble = chartRawNumPts{}
+		ser.rawExtLabels = chartRawStrPts{}
+	}
+	for _, dl := range plotDLbls {
+		if dl != nil && dl.rawExtRange.present {
+			dl.extRangeVals = chartApplyStrPlan(dl.rawExtRange, dense, idxToPos, compactLen, budget)
+			dl.rawExtRange = chartRawStrPts{}
+		}
+	}
+}
+
+// chartMaterializeChartSpace 对整个标准图表空间内共享分类轴的系列与各散点气泡系列执行基于原idx的统一对齐物化
+// 入参: cs 图表空间模型指针, budget 单图剩余数据点预算指针
+func chartMaterializeChartSpace(cs *chartSpace, budget *int) {
+	if cs == nil || len(cs.charts) == 0 {
+		return
+	}
+	var sharedSeries []*chartSeries
+	var sharedDLbls []*chartDataLabels
+	for pi := range cs.charts {
+		pl := &cs.charts[pi]
+		if pl.kind == "scatterChart" || pl.kind == "bubbleChart" {
+			for si := range pl.series {
+				var dls []*chartDataLabels
+				if si == 0 && pl.dLbls != nil {
+					dls = []*chartDataLabels{pl.dLbls}
+				}
+				chartMaterializeSeriesGroup([]*chartSeries{&pl.series[si]}, dls, budget)
+			}
+			if len(pl.series) == 0 && pl.dLbls != nil && pl.dLbls.rawExtRange.present {
+				pl.dLbls.extRangeVals = chartMaterializeStrPoints(pl.dLbls.rawExtRange.entries, pl.dLbls.rawExtRange.ptCount, budget)
+				pl.dLbls.rawExtRange = chartRawStrPts{}
+			}
+			continue
+		}
+		if pl.dLbls != nil {
+			sharedDLbls = append(sharedDLbls, pl.dLbls)
+		}
+		for si := range pl.series {
+			sharedSeries = append(sharedSeries, &pl.series[si])
+		}
+	}
+	if len(sharedSeries) > 0 || len(sharedDLbls) > 0 {
+		chartMaterializeSeriesGroup(sharedSeries, sharedDLbls, budget)
+	}
+}
+
+// chartMaterializeStrPoints 将稀疏字符串点集按密度策略转换为按索引对齐或紧凑有序切片并严格受单图预算约束
+// 入参: entries 稀疏字符串数据点切片, ptCount 声明的点总数提示, budget 单图剩余数据点预算指针
+// 返回: []string 最终字符串数据点切片
+func chartMaterializeStrPoints(entries []chartStrPt, ptCount int64, budget *int) []string {
+	n := len(entries)
+	if n == 0 {
+		if ptCount > 0 && ptCount <= chartDenseSparseThreshold && chartReservePointBudget(budget, int(ptCount)) {
+			return make([]string, int(ptCount))
+		}
+		return nil
+	}
+	maxIdx := entries[0].idx
+	for i := 1; i < n; i++ {
+		if entries[i].idx > maxIdx {
+			maxIdx = entries[i].idx
+		}
+	}
+	if maxIdx < chartMaxPointIndex {
+		denseLen := maxIdx + 1
+		if ptCount > denseLen && ptCount <= chartMaxPointIndex && (ptCount <= chartDenseSparseThreshold || ptCount <= denseLen*2) {
+			denseLen = ptCount
+		}
+		if denseLen <= chartMaxPointIndex && (denseLen <= chartDenseSparseThreshold || denseLen <= int64(n)*4) {
+			extra := int(denseLen) - n
+			if extra <= 0 || chartReservePointBudget(budget, extra) {
+				out := make([]string, int(denseLen))
+				for _, e := range entries {
+					out[int(e.idx)] = e.val
+				}
+				return out
+			}
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].idx < entries[j].idx })
+	out := make([]string, n)
+	for i, e := range entries {
+		out[i] = e.val
+	}
+	return out
+}
+
+// chartMaterializeNumPoints 将稀疏数值点集按密度策略转换为按索引对齐或紧凑有序切片并严格受单图预算约束
+// 入参: entries 稀疏数值数据点切片, ptCount 声明的点总数提示, budget 单图剩余数据点预算指针
+// 返回: []float64 最终浮点数值切片, []bool 最终有效掩码切片
+func chartMaterializeNumPoints(entries []chartNumPt, ptCount int64, budget *int) ([]float64, []bool) {
+	n := len(entries)
+	if n == 0 {
+		if ptCount > 0 && ptCount <= chartDenseSparseThreshold && chartReservePointBudget(budget, int(ptCount)) {
+			return make([]float64, int(ptCount)), make([]bool, int(ptCount))
+		}
+		return nil, nil
+	}
+	maxIdx := entries[0].idx
+	for i := 1; i < n; i++ {
+		if entries[i].idx > maxIdx {
+			maxIdx = entries[i].idx
+		}
+	}
+	if maxIdx < chartMaxPointIndex {
+		denseLen := maxIdx + 1
+		if ptCount > denseLen && ptCount <= chartMaxPointIndex && (ptCount <= chartDenseSparseThreshold || ptCount <= denseLen*2) {
+			denseLen = ptCount
+		}
+		if denseLen <= chartMaxPointIndex && (denseLen <= chartDenseSparseThreshold || denseLen <= int64(n)*4) {
+			extra := int(denseLen) - n
+			if extra <= 0 || chartReservePointBudget(budget, extra) {
+				vals := make([]float64, int(denseLen))
+				valid := make([]bool, int(denseLen))
+				for _, e := range entries {
+					vals[int(e.idx)] = e.val
+					valid[int(e.idx)] = e.valid
+				}
+				return vals, valid
+			}
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].idx < entries[j].idx })
+	vals := make([]float64, n)
+	valid := make([]bool, n)
+	for i, e := range entries {
+		vals[i] = e.val
+		valid[i] = e.valid
+	}
+	return vals, valid
+}
+
+// scanChartStrPtsRaw 扫描strCache/strLit/lvl中按idx索引的原始<c:pt><c:v>点集与ptCount声明
 // 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
-// 返回: []string 按索引对齐的字符串切片
-func scanChartStrPoints(sc *xmlScanner, budget *int) []string {
-	var out []string
+// 返回: chartRawStrPts 原始索引字符串点集
+func scanChartStrPtsRaw(sc *xmlScanner, budget *int) chartRawStrPts {
+	var entries []chartStrPt
+	var posByIdx map[int64]int
+	var ptCount int64
 	depth := 1
 	for depth > 0 && sc.next() {
 		switch sc.kind {
 		case xmlStart, xmlSelfClose:
 			if depth == 1 {
 				if sc.isLocal("ptCount") {
-					if cnt, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok && cnt > 0 && cnt <= chartMaxPointIndex && int(cnt) > len(out) {
-						if next, grown := chartGrowStringSlice(out, int(cnt), budget); grown {
-							out = next
-						}
+					if cnt, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok && cnt > ptCount {
+						ptCount = cnt
 					}
 				} else if sc.isLocal("pt") {
-					idx, _ := parseIntBytes(attrOrEmpty(sc, "idx"))
+					idx, okIdx := parseIntBytes(attrOrEmpty(sc, "idx"))
 					val := ""
 					if sc.kind == xmlStart {
 						pDepth := 1
@@ -3709,10 +4447,19 @@ func scanChartStrPoints(sc *xmlScanner, budget *int) []string {
 							}
 						}
 					}
-					if idx >= 0 && idx < chartMaxPointIndex {
-						if next, grown := chartGrowStringSlice(out, int(idx)+1, budget); grown {
-							out = next
-							out[int(idx)] = val
+					if okIdx && idx >= 0 {
+						if posByIdx != nil {
+							if pos, exists := posByIdx[idx]; exists {
+								entries[pos].val = val
+								continue
+							}
+						}
+						if chartReservePointBudget(budget, 1) {
+							if posByIdx == nil {
+								posByIdx = make(map[int64]int)
+							}
+							posByIdx[idx] = len(entries)
+							entries = append(entries, chartStrPt{idx: idx, val: val})
 						}
 					}
 					continue
@@ -3725,15 +4472,24 @@ func scanChartStrPoints(sc *xmlScanner, budget *int) []string {
 			depth--
 		}
 	}
-	return out
+	return chartRawStrPts{entries: entries, ptCount: ptCount, present: true}
 }
 
-// scanChartNumPointsWithFmt 扫描numCache/numLit中的浮点数组、有效掩码与formatCode格式串
+// scanChartStrPoints 扫描strCache/strLit/lvl中按idx索引的<c:pt><c:v>字符串数组（大索引稀疏数据自动紧凑保点不丢点）
 // 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
-// 返回: []float64 浮点数值切片, []bool 有效掩码切片, string 数字格式代码
-func scanChartNumPointsWithFmt(sc *xmlScanner, budget *int) ([]float64, []bool, string) {
-	var vals []float64
-	var valid []bool
+// 返回: []string 字符串数据点切片
+func scanChartStrPoints(sc *xmlScanner, budget *int) []string {
+	raw := scanChartStrPtsRaw(sc, budget)
+	return chartMaterializeStrPoints(raw.entries, raw.ptCount, budget)
+}
+
+// scanChartNumPtsRawWithFmt 扫描numCache/numLit中的原始索引浮点数组、ptCount声明与formatCode格式串
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
+// 返回: chartRawNumPts 原始索引数值点集, string 数字格式代码
+func scanChartNumPtsRawWithFmt(sc *xmlScanner, budget *int) (chartRawNumPts, string) {
+	var entries []chartNumPt
+	var posByIdx map[int64]int
+	var ptCount int64
 	var numFmt string
 	depth := 1
 	for depth > 0 && sc.next() {
@@ -3744,13 +4500,11 @@ func scanChartNumPointsWithFmt(sc *xmlScanner, budget *int) ([]float64, []bool, 
 					numFmt = strings.TrimSpace(sc.readElementText())
 					continue
 				} else if sc.isLocal("ptCount") {
-					if cnt, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok && cnt > 0 && cnt <= chartMaxPointIndex && int(cnt) > len(vals) {
-						if nv, nm, grown := chartGrowNumSlices(vals, valid, int(cnt), budget); grown {
-							vals, valid = nv, nm
-						}
+					if cnt, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok && cnt > ptCount {
+						ptCount = cnt
 					}
 				} else if sc.isLocal("pt") {
-					idx, _ := parseIntBytes(attrOrEmpty(sc, "idx"))
+					idx, okIdx := parseIntBytes(attrOrEmpty(sc, "idx"))
 					raw := ""
 					if sc.kind == xmlStart {
 						pDepth := 1
@@ -3767,13 +4521,25 @@ func scanChartNumPointsWithFmt(sc *xmlScanner, budget *int) ([]float64, []bool, 
 							}
 						}
 					}
-					if idx >= 0 && idx < chartMaxPointIndex {
-						if nv, nm, grown := chartGrowNumSlices(vals, valid, int(idx)+1, budget); grown {
-							vals, valid = nv, nm
-							if fv, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0) {
-								vals[int(idx)] = fv
-								valid[int(idx)] = true
+					if okIdx && idx >= 0 {
+						fv, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+						isOK := err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0)
+						if !isOK {
+							fv = 0
+						}
+						if posByIdx != nil {
+							if pos, exists := posByIdx[idx]; exists {
+								entries[pos].val = fv
+								entries[pos].valid = isOK
+								continue
 							}
+						}
+						if chartReservePointBudget(budget, 1) {
+							if posByIdx == nil {
+								posByIdx = make(map[int64]int)
+							}
+							posByIdx[idx] = len(entries)
+							entries = append(entries, chartNumPt{idx: idx, val: fv, valid: isOK})
 						}
 					}
 					continue
@@ -3786,6 +4552,15 @@ func scanChartNumPointsWithFmt(sc *xmlScanner, budget *int) ([]float64, []bool, 
 			depth--
 		}
 	}
+	return chartRawNumPts{entries: entries, ptCount: ptCount, present: true}, numFmt
+}
+
+// scanChartNumPointsWithFmt 扫描numCache/numLit中的浮点数组、有效掩码与formatCode格式串（大索引稀疏数据自动紧凑保点不丢点）
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
+// 返回: []float64 浮点数值切片, []bool 有效掩码切片, string 数字格式代码
+func scanChartNumPointsWithFmt(sc *xmlScanner, budget *int) ([]float64, []bool, string) {
+	raw, numFmt := scanChartNumPtsRawWithFmt(sc, budget)
+	vals, valid := chartMaterializeNumPoints(raw.entries, raw.ptCount, budget)
 	return vals, valid, numFmt
 }
 
@@ -13789,7 +14564,7 @@ func parseCXChartSpace(data []byte, lookup chartFormulaLookup) *cxChartSpace {
 			}
 		case "data":
 			if sc.kind == xmlStart {
-				dt := scanCXDataTable(sc, lookup, &pointBudget)
+				dt := scanCXDataTable(sc, &pointBudget)
 				if dt != nil {
 					cx.data[dt.id] = dt
 					cx.dataOrder = append(cx.dataOrder, dt.id)
@@ -13801,13 +14576,79 @@ func parseCXChartSpace(data []byte, lookup chartFormulaLookup) *cxChartSpace {
 			}
 		}
 	}
+	chartMaterializeCXTables(cx, lookup, &pointBudget)
 	return cx
 }
 
+// chartMaterializeCXTables 对扩展图表空间内全部数据表按原始idx统一对齐物化分类层级与数值维度
+// 入参: cx 扩展图表空间模型指针, lookup 公式回退查询回调, budget 单图剩余数据点预算指针
+func chartMaterializeCXTables(cx *cxChartSpace, lookup chartFormulaLookup, budget *int) {
+	if cx == nil || len(cx.dataOrder) == 0 {
+		return
+	}
+	var strSets []chartRawStrPts
+	var numSets []chartRawNumPts
+	for _, id := range cx.dataOrder {
+		dt := cx.data[id]
+		if dt == nil {
+			continue
+		}
+		for _, lv := range dt.rawCatLevels {
+			if lv.present {
+				strSets = append(strSets, lv)
+			}
+		}
+		if dt.rawVals.present {
+			numSets = append(numSets, dt.rawVals)
+		}
+	}
+	dense, idxToPos, compactLen := chartBuildAlignPlan(strSets, numSets, budget)
+	for _, id := range cx.dataOrder {
+		dt := cx.data[id]
+		if dt == nil {
+			continue
+		}
+		if len(dt.rawCatLevels) > 0 {
+			levels := make([][]string, len(dt.rawCatLevels))
+			hasAny := false
+			for i, lv := range dt.rawCatLevels {
+				levels[i] = chartApplyStrPlan(lv, dense, idxToPos, compactLen, budget)
+				if len(levels[i]) > 0 {
+					hasAny = true
+				}
+			}
+			if hasAny {
+				dt.catLevels = levels
+				dt.cats = levels[0]
+			}
+		}
+		if len(dt.catLevels) == 0 && dt.catFormula != "" && lookup != nil {
+			if cats, _, ok := lookup(dt.catFormula); ok && len(cats) > 0 {
+				dt.catLevels = [][]string{cats}
+				dt.cats = cats
+			}
+		}
+		if dt.rawVals.present {
+			dt.vals, dt.valValid = chartApplyNumPlan(dt.rawVals, dense, idxToPos, compactLen, budget)
+		}
+		if len(dt.vals) == 0 && dt.valFormula != "" && lookup != nil {
+			if _, lv, ok := lookup(dt.valFormula); ok && len(lv) > 0 {
+				dt.vals = lv
+				dt.valValid = make([]bool, len(lv))
+				for i, v := range lv {
+					dt.valValid[i] = !math.IsNaN(v) && !math.IsInf(v, 0)
+				}
+			}
+		}
+		dt.rawCatLevels = nil
+		dt.rawVals = chartRawNumPts{}
+	}
+}
+
 // scanCXDataTable 扫描<cx:data>内的分类字符串维度与数值维度缓存
-// 入参: sc XML流式扫描器, lookup 公式回退查询回调, budget 单图剩余数据点预算指针
+// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
 // 返回: *cxDataTable 解析出的扩展数据表指针
-func scanCXDataTable(sc *xmlScanner, lookup chartFormulaLookup, budget *int) *cxDataTable {
+func scanCXDataTable(sc *xmlScanner, budget *int) *cxDataTable {
 	dt := &cxDataTable{id: sc.attrValue("id")}
 	depth := 1
 	for depth > 0 && sc.next() {
@@ -13818,21 +14659,13 @@ func scanCXDataTable(sc *xmlScanner, lookup chartFormulaLookup, budget *int) *cx
 				case "strDim":
 					dimType := sc.attrValue("type")
 					if sc.kind == xmlStart {
-						f, levels := scanCXStrDim(sc, budget)
-						if len(levels) == 0 && f != "" && lookup != nil {
-							if cats, _, ok := lookup(f); ok && len(cats) > 0 {
-								levels = [][]string{cats}
-							}
-						}
+						f, rawLevels := scanCXStrDimRaw(sc, budget)
 						if dimType == "" || dimType == "cat" || dimType == "geo" {
 							if dimType == "geo" {
 								dt.isGeo = true
 							}
 							dt.catFormula = f
-							dt.catLevels = levels
-							if len(levels) > 0 {
-								dt.cats = levels[0]
-							}
+							dt.rawCatLevels = rawLevels
 						}
 					}
 					continue
@@ -13843,19 +14676,9 @@ func scanCXDataTable(sc *xmlScanner, lookup chartFormulaLookup, budget *int) *cx
 							sc.skipElement()
 							continue
 						}
-						f, vals, valid := scanCXNumDim(sc, budget)
-						if len(vals) == 0 && f != "" && lookup != nil {
-							if _, lv, ok := lookup(f); ok && len(lv) > 0 {
-								vals = lv
-								valid = make([]bool, len(lv))
-								for i, v := range lv {
-									valid[i] = !math.IsNaN(v) && !math.IsInf(v, 0)
-								}
-							}
-						}
+						f, rawVals := scanCXNumDimRaw(sc, budget)
 						dt.valFormula = f
-						dt.vals = vals
-						dt.valValid = valid
+						dt.rawVals = rawVals
 					}
 					continue
 				}
@@ -13870,12 +14693,12 @@ func scanCXDataTable(sc *xmlScanner, lookup chartFormulaLookup, budget *int) *cx
 	return dt
 }
 
-// scanCXStrDim 扫描<cx:strDim>公式与全部<cx:lvl>分类字符串层级
+// scanCXStrDimRaw 扫描<cx:strDim>公式与全部<cx:lvl>原始索引分类字符串层级
 // 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
-// 返回: string 分类单元格公式, [][]string 多层级分类字符串切片
-func scanCXStrDim(sc *xmlScanner, budget *int) (string, [][]string) {
+// 返回: string 分类单元格公式, []chartRawStrPts 多层级原始索引字符串点集切片
+func scanCXStrDimRaw(sc *xmlScanner, budget *int) (string, []chartRawStrPts) {
 	var formula string
-	var levels [][]string
+	var levels []chartRawStrPts
 	depth := 1
 	for depth > 0 && sc.next() {
 		switch sc.kind {
@@ -13890,12 +14713,12 @@ func scanCXStrDim(sc *xmlScanner, budget *int) (string, [][]string) {
 				if sc.kind == xmlStart {
 					if len(levels) < chartMaxCategoryLevels && *budget > 0 {
 						*budget--
-						levels = append(levels, scanCXLevelStrings(sc, budget))
+						levels = append(levels, scanCXLevelStrPtsRaw(sc, budget))
 						continue
 					}
 				} else if len(levels) < chartMaxCategoryLevels && *budget > 0 {
 					*budget--
-					levels = append(levels, nil)
+					levels = append(levels, chartRawStrPts{})
 				}
 			}
 			if sc.kind == xmlStart {
@@ -13908,25 +14731,36 @@ func scanCXStrDim(sc *xmlScanner, budget *int) (string, [][]string) {
 	return formula, levels
 }
 
-// scanCXLevelStrings 扫描<cx:lvl>中按idx索引的<cx:pt>文本数组
+// scanCXLevelStrPtsRaw 扫描<cx:lvl>中按idx索引的原始<cx:pt>文本点集
 // 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
-// 返回: []string 按索引对齐的字符串切片
-func scanCXLevelStrings(sc *xmlScanner, budget *int) []string {
-	var out []string
+// 返回: chartRawStrPts 原始索引字符串点集
+func scanCXLevelStrPtsRaw(sc *xmlScanner, budget *int) chartRawStrPts {
+	var entries []chartStrPt
+	var posByIdx map[int64]int
 	depth := 1
 	for depth > 0 && sc.next() {
 		switch sc.kind {
 		case xmlStart, xmlSelfClose:
 			if depth == 1 && sc.isLocal("pt") {
-				idx, _ := parseIntBytes(attrOrEmpty(sc, "idx"))
+				idx, okIdx := parseIntBytes(attrOrEmpty(sc, "idx"))
 				txt := ""
 				if sc.kind == xmlStart {
 					txt = sc.readElementText()
 				}
-				if idx >= 0 && idx < chartMaxPointIndex {
-					if next, grown := chartGrowStringSlice(out, int(idx)+1, budget); grown {
-						out = next
-						out[int(idx)] = strings.TrimSpace(txt)
+				if okIdx && idx >= 0 {
+					val := strings.TrimSpace(txt)
+					if posByIdx != nil {
+						if pos, exists := posByIdx[idx]; exists {
+							entries[pos].val = val
+							continue
+						}
+					}
+					if chartReservePointBudget(budget, 1) {
+						if posByIdx == nil {
+							posByIdx = make(map[int64]int)
+						}
+						posByIdx[idx] = len(entries)
+						entries = append(entries, chartStrPt{idx: idx, val: val})
 					}
 				}
 				continue
@@ -13938,16 +14772,16 @@ func scanCXLevelStrings(sc *xmlScanner, budget *int) []string {
 			depth--
 		}
 	}
-	return out
+	return chartRawStrPts{entries: entries, present: true}
 }
 
-// scanCXNumDim 扫描<cx:numDim>公式与<cx:pt>浮点数值数组
+// scanCXNumDimRaw 扫描<cx:numDim>公式与<cx:pt>原始索引浮点数值点集
 // 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
-// 返回: string 数值单元格公式, []float64 浮点数值切片, []bool 有效数值掩码
-func scanCXNumDim(sc *xmlScanner, budget *int) (string, []float64, []bool) {
+// 返回: string 数值单元格公式, chartRawNumPts 原始索引数值点集
+func scanCXNumDimRaw(sc *xmlScanner, budget *int) (string, chartRawNumPts) {
 	var formula string
-	var vals []float64
-	var valid []bool
+	var entries []chartNumPt
+	var posByIdx map[int64]int
 	depth := 1
 	for depth > 0 && sc.next() {
 		switch sc.kind {
@@ -13959,18 +14793,30 @@ func scanCXNumDim(sc *xmlScanner, budget *int) (string, []float64, []bool) {
 					continue
 				}
 			case "pt":
-				idx, _ := parseIntBytes(attrOrEmpty(sc, "idx"))
+				idx, okIdx := parseIntBytes(attrOrEmpty(sc, "idx"))
 				raw := ""
 				if sc.kind == xmlStart {
 					raw = sc.readElementText()
 				}
-				if idx >= 0 && idx < chartMaxPointIndex {
-					if nv, nm, grown := chartGrowNumSlices(vals, valid, int(idx)+1, budget); grown {
-						vals, valid = nv, nm
-						if fv, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0) {
-							vals[int(idx)] = fv
-							valid[int(idx)] = true
+				if okIdx && idx >= 0 {
+					fv, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+					isOK := err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0)
+					if !isOK {
+						fv = 0
+					}
+					if posByIdx != nil {
+						if pos, exists := posByIdx[idx]; exists {
+							entries[pos].val = fv
+							entries[pos].valid = isOK
+							continue
 						}
+					}
+					if chartReservePointBudget(budget, 1) {
+						if posByIdx == nil {
+							posByIdx = make(map[int64]int)
+						}
+						posByIdx[idx] = len(entries)
+						entries = append(entries, chartNumPt{idx: idx, val: fv, valid: isOK})
 					}
 				}
 				continue
@@ -13982,7 +14828,7 @@ func scanCXNumDim(sc *xmlScanner, budget *int) (string, []float64, []bool) {
 			depth--
 		}
 	}
-	return formula, vals, valid
+	return formula, chartRawNumPts{entries: entries, present: true}
 }
 
 // scanCXChartBody 扫描<cx:chart>标题、图例与<cx:plotArea>系列和坐标轴集合

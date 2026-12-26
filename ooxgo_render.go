@@ -61,9 +61,9 @@ const (
 	renderImageCacheMaxFaces      = 128
 	maxSceneGroupRecursionDepth   = 256
 	maxEffectGroupRecursionDepth  = 8
-	svgFallbackDefaultMaxDim      = 1024.0
-	svgFallbackMaxDim             = 4096.0
-	svgFallbackMaxPixels          = 4 << 20
+	svgFallbackDefaultMaxDim      = 4096.0
+	svgFallbackMaxDim             = 16384.0
+	svgFallbackMaxPixels          = 20 << 20
 	maxWaveUnderlineSegments      = 4096
 	rendererCompiledSceneCacheCap = 4
 	renderMaxDecodePixels         = uint64(1) << (25 + (^uint(0)>>63)*3)
@@ -7433,18 +7433,131 @@ func svgImageMIME(format string) string {
 	return ""
 }
 
-// svgFontFamilyValue 为SVG文本字族按字体风格与中英文语境附加通用跨平台回退字体栈
-// 入参: family 原始字体族名, text 文本内容
-// 返回: string SVG font-family属性值
-func svgFontFamilyValue(family, text string) string {
-	fam := strings.TrimSpace(family)
-	if fam == "" {
+// svgIsGenericFontFamily 判断小写字体名是否为精确匹配的CSS通用字体族关键字
+// 入参: low 已去首尾空白并转小写的字体名
+// 返回: bool 是否为通用字体族关键字
+func svgIsGenericFontFamily(low string) bool {
+	switch low {
+	case "serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded", "-apple-system", "blinkmacsystemfont", "math", "emoji":
+		return true
+	}
+	return false
+}
+
+// svgIsCSSReservedFontKeyword 判断小写字体名是否为需加引号的CSS全局保留关键字
+// 入参: low 已转小写的字体名
+// 返回: bool 是否为CSS保留关键字
+func svgIsCSSReservedFontKeyword(low string) bool {
+	switch low {
+	case "inherit", "initial", "unset", "revert", "revert-layer", "default", "none", "normal", "auto":
+		return true
+	}
+	return false
+}
+
+// svgCleanFontFamilyToken 清洗单个字体族名中的CSS语法注入字符与控制字符并返回规范化表示
+// 入参: raw 原始单个字体族名, forceQuote 是否强制对非通用族名加双引号包裹
+// 返回: string 安全格式化后的字体族项, string 清洗后纯族名, bool 是否精确命中通用族关键字
+func svgCleanFontFamilyToken(raw string, forceQuote bool) (string, string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", "", false
+	}
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	if s == "" {
+		return "", "", false
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	hadUnsafe := false
+	lastSpace := false
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || r == '\u2028' || r == '\u2029' {
+			hadUnsafe = true
+			continue
+		}
+		switch r {
+		case ';', ':', '{', '}', '(', ')', '<', '>', '\\', '"', '\'', '/', '!', '@', '#', '$', '%', '^', '&', '*', '=', '?', '[', ']', '|', '~', '`', ',':
+			hadUnsafe = true
+			continue
+		}
+		if r == ' ' || r == '\t' {
+			if !lastSpace && sb.Len() > 0 {
+				sb.WriteByte(' ')
+				lastSpace = true
+			}
+			continue
+		}
+		sb.WriteRune(r)
+		lastSpace = false
+	}
+	clean := strings.TrimSpace(sb.String())
+	if clean == "" {
+		return "", "", false
+	}
+	low := strings.ToLower(clean)
+	if !hadUnsafe && svgIsGenericFontFamily(low) {
+		return low, low, true
+	}
+	needQuote := forceQuote || hadUnsafe || svgIsCSSReservedFontKeyword(low) || strings.HasPrefix(clean, "--")
+	if !needQuote {
+		for idx, r := range clean {
+			if idx == 0 && r >= '0' && r <= '9' {
+				needQuote = true
+				break
+			}
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == ' ' || r == '-' || r >= 0x80 {
+				continue
+			}
+			needQuote = true
+			break
+		}
+	}
+	if needQuote {
+		return `"` + clean + `"`, clean, false
+	}
+	return clean, clean, false
+}
+
+// buildSafeFontFamilyStack 构建清洗防注入的CSS或SVG字体回退栈（仅对精确匹配的通用族关键字免引号）
+// 入参: family 原始字体族名或逗号分隔列表, text 文本内容, forceQuote 是否对所有非通用族名强制双引号包裹
+// 返回: string 安全的font-family属性值
+func buildSafeFontFamilyStack(family, text string, forceQuote bool) string {
+	rawFam := strings.TrimSpace(family)
+	if rawFam == "" {
 		return ""
 	}
-	low := strings.ToLower(fam)
-	if strings.Contains(low, "sans-serif") || strings.Contains(low, "serif") || strings.Contains(low, "monospace") || strings.Contains(low, "cursive") || strings.Contains(low, "fantasy") {
-		return fam
+	parts := strings.Split(rawFam, ",")
+	var primaryTokens []string
+	var primaryClean []string
+	seen := make(map[string]bool, len(parts)+8)
+	hasGeneric := false
+	for _, part := range parts {
+		formatted, clean, isGen := svgCleanFontFamilyToken(part, forceQuote)
+		if formatted == "" {
+			continue
+		}
+		key := strings.ToLower(clean)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		primaryTokens = append(primaryTokens, formatted)
+		primaryClean = append(primaryClean, clean)
+		if isGen {
+			hasGeneric = true
+		}
 	}
+	if len(primaryTokens) == 0 {
+		return ""
+	}
+	if hasGeneric {
+		return strings.Join(primaryTokens, ", ")
+	}
+	fam := primaryClean[0]
+	low := strings.ToLower(fam)
 	hasCJK := false
 	for _, r := range text {
 		if isCJKRune(r) {
@@ -7485,18 +7598,61 @@ func svgFontFamilyValue(family, text string) string {
 		stack = []string{"system-ui", "-apple-system", `"Segoe UI"`, "Roboto", `"Helvetica Neue"`, "Arial", "sans-serif"}
 	}
 	var sb strings.Builder
-	sb.WriteString(fam)
-	seen := map[string]bool{strings.ToLower(strings.Trim(fam, `"'`)): true}
+	for i, tok := range primaryTokens {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteString(tok)
+	}
 	for _, s := range stack {
-		norm := strings.ToLower(strings.Trim(s, `"'`))
+		formatted, clean, _ := svgCleanFontFamilyToken(s, forceQuote)
+		if formatted == "" {
+			continue
+		}
+		norm := strings.ToLower(clean)
 		if seen[norm] {
 			continue
 		}
 		seen[norm] = true
 		sb.WriteString(", ")
-		sb.WriteString(s)
+		sb.WriteString(formatted)
 	}
 	return sb.String()
+}
+
+// svgFontFamilyValue 为SVG文本字族按字体风格与中英文语境附加经安全清洗的通用跨平台回退字体栈
+// 入参: family 原始字体族名, text 文本内容
+// 返回: string SVG font-family属性值
+func svgFontFamilyValue(family, text string) string {
+	return buildSafeFontFamilyStack(family, text, false)
+}
+
+// svgDetectImageFormat 优先按真实二进制魔数探测图像或元文件实际格式以避免错误扩展名输出破图
+// 入参: data 图像原始字节切片
+// 返回: string 真实格式标识（如png/jpeg/gif/bmp/tiff/webp/svg/emf/wmf），无法识别返回空串
+func svgDetectImageFormat(data []byte) string {
+	if len(data) == 0 {
+		return ""
+	}
+	if det := strings.ToLower(strings.TrimSpace(baseimg.Detect(data))); det != "" {
+		return det
+	}
+	if htmlFlowIsSVGBytes(data) {
+		return "svg"
+	}
+	if htmlFlowIsMetafileBytes(data) {
+		raw := data
+		if len(raw) >= 10 && raw[0] == 0x1F && raw[1] == 0x8B {
+			if dec, ok := decompressMetafileGzip(raw); ok {
+				raw = dec
+			}
+		}
+		if len(raw) >= 88 && binary.LittleEndian.Uint32(raw[0:4]) == emrHeader && binary.LittleEndian.Uint32(raw[40:44]) == emfSignature {
+			return "emf"
+		}
+		return "wmf"
+	}
+	return ""
 }
 
 // svgSpreadMethodAttr 将强类型gfxgo.SpreadMode映射为SVG渐变spreadMethod属性
@@ -8970,6 +9126,30 @@ func (r *Renderer) RenderPageSVG(ctx context.Context, index int, w io.Writer, op
 	return r.renderPageSVGWithFonts(ctx, index, w, opts, fonts, warn)
 }
 
+// stateWithEncoder 校验渲染器与底层阅读器状态并在持锁下同时快照PNGEncoder以消除与Close的并发竞争
+// 返回: *Reader 底层阅读器, int 内存场景总页数, *fontCatalog 字体目录, *renderImageCache 共享图像缓存, *gfxgo.PNGEncoder 局部PNG编码器副本, error 空接收者或已关闭错误
+func (r *Renderer) stateWithEncoder() (*Reader, int, *fontCatalog, *renderImageCache, *gfxgo.PNGEncoder, error) {
+	if r == nil {
+		return nil, 0, nil, nil, nil, fmt.Errorf("%w: nil renderer", ErrNilArgument)
+	}
+	r.mu.Lock()
+	closed := r.closed
+	rd := r.reader
+	hasScenes := r.scenes != nil
+	sceneCount := len(r.scenes)
+	fonts := r.fonts
+	imgCache := r.imgCache
+	enc := r.pngEncoder
+	r.mu.Unlock()
+	if closed || (rd == nil && !hasScenes) || (rd != nil && rd.isClosed()) {
+		return nil, 0, nil, nil, nil, os.ErrClosed
+	}
+	if enc == nil {
+		enc = gfxgo.NewPNGEncoder()
+	}
+	return rd, sceneCount, fonts, imgCache, enc, nil
+}
+
 // state 校验渲染器与底层阅读器状态并返回共享只读组件（不裸暴露内部scenes切片）
 // 返回: *Reader 底层阅读器, int 内存场景总页数, *fontCatalog 字体目录, *renderImageCache 共享图像缓存, error 空接收者或已关闭错误
 func (r *Renderer) state() (*Reader, int, *fontCatalog, *renderImageCache, error) {
@@ -10064,14 +10244,14 @@ func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement
 	return nil
 }
 
-// writeNum 按配置小数精度将浮点数零分配紧凑格式化并直接写入目标缓冲
-// 入参: dst 目标字节缓冲区, v 待格式化浮点数值
-func (w *svgSceneWriter) writeNum(dst *bytes.Buffer, v float64) {
+// writeNumWithPrec 按指定小数精度将浮点数零分配紧凑格式化并直接写入目标缓冲
+// 入参: dst 目标字节缓冲区, v 待格式化浮点数值, prec 保留小数位数
+func (w *svgSceneWriter) writeNumWithPrec(dst *bytes.Buffer, v float64, prec int) {
 	if math.IsNaN(v) || math.IsInf(v, 0) || math.Abs(v) < 1e-9 {
 		dst.WriteByte('0')
 		return
 	}
-	b := strconv.AppendFloat(w.numBuf[:0], v, 'f', w.prec, 64)
+	b := strconv.AppendFloat(w.numBuf[:0], v, 'f', prec, 64)
 	if dot := bytes.IndexByte(b, '.'); dot >= 0 {
 		for len(b) > dot+1 && b[len(b)-1] == '0' {
 			b = b[:len(b)-1]
@@ -10085,6 +10265,12 @@ func (w *svgSceneWriter) writeNum(dst *bytes.Buffer, v float64) {
 		return
 	}
 	dst.Write(b)
+}
+
+// writeNum 按配置小数精度将浮点数零分配紧凑格式化并直接写入目标缓冲
+// 入参: dst 目标字节缓冲区, v 待格式化浮点数值
+func (w *svgSceneWriter) writeNum(dst *bytes.Buffer, v float64) {
+	w.writeNumWithPrec(dst, v, w.prec)
 }
 
 // writeHexColor 将非预乘gfxgo.Color零分配格式化为#rrggbb并写入目标缓冲
@@ -10193,16 +10379,17 @@ func (w *svgSceneWriter) writeNamedMatrixAttr(dst *bytes.Buffer, attr string, m 
 		return
 	}
 	p := m.AffineParams()
+	linPrec := max(w.prec, 6)
 	dst.WriteByte(' ')
 	dst.WriteString(attr)
 	dst.WriteString(`="matrix(`)
-	w.writeNum(dst, p[0])
+	w.writeNumWithPrec(dst, p[0], linPrec)
 	dst.WriteByte(' ')
-	w.writeNum(dst, p[1])
+	w.writeNumWithPrec(dst, p[1], linPrec)
 	dst.WriteByte(' ')
-	w.writeNum(dst, p[2])
+	w.writeNumWithPrec(dst, p[2], linPrec)
 	dst.WriteByte(' ')
-	w.writeNum(dst, p[3])
+	w.writeNumWithPrec(dst, p[3], linPrec)
 	dst.WriteByte(' ')
 	w.writeNum(dst, p[4])
 	dst.WriteByte(' ')
@@ -11475,9 +11662,10 @@ func (w *svgSceneWriter) decodeImageToRGBA(data []byte, format string, bounds gf
 			return nil
 		}
 	}
-	fmtLow := strings.ToLower(strings.TrimSpace(format))
+	det := svgDetectImageFormat(data)
+	fmtLow := det
 	if fmtLow == "" {
-		fmtLow = baseimg.Detect(data)
+		fmtLow = strings.ToLower(strings.TrimSpace(format))
 	}
 	if fmtLow == "svg" {
 		scale := 2.0
@@ -11583,9 +11771,10 @@ func (w *svgSceneWriter) prepareImagePayload(data []byte, format string, bounds 
 			return nil, nil, ""
 		}
 	}
-	fmtLow := strings.ToLower(strings.TrimSpace(format))
+	det := svgDetectImageFormat(data)
+	fmtLow := det
 	if fmtLow == "" {
-		fmtLow = baseimg.Detect(data)
+		fmtLow = strings.ToLower(strings.TrimSpace(format))
 	}
 	if hasPixelImageEffects(eff) {
 		if rgba := w.decodeImageToRGBA(data, fmtLow, bounds, eff); rgba != nil {
@@ -11597,14 +11786,15 @@ func (w *svgSceneWriter) prepareImagePayload(data []byte, format string, bounds 
 			}
 			return nil, nil, ""
 		}
-		if fmtLow == "svg" {
+		if det == "svg" {
 			return data, nil, "image/svg+xml"
 		}
 		return nil, nil, ""
 	}
-	mime := svgImageMIME(fmtLow)
-	if mime != "" {
-		return data, nil, mime
+	if det != "" {
+		if mime := svgImageMIME(det); mime != "" {
+			return data, nil, mime
+		}
 	}
 	if rgba := w.decodeImageToRGBA(data, fmtLow, bounds, nil); rgba != nil {
 		return nil, rgba, "image/png"
@@ -12522,14 +12712,14 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 			return
 		}
 	}
-	format := strings.ToLower(strings.TrimSpace(img.Format))
+	format := svgDetectImageFormat(imgData)
 	if format == "" {
-		format = baseimg.Detect(imgData)
+		format = strings.ToLower(strings.TrimSpace(img.Format))
 	}
 	fid := w.addEffectFilterDef(img.Effects, img.Bounds, 0)
-	if format == "emf" || format == "wmf" {
+	if format == "emf" || format == "wmf" || format == "emz" || format == "wmz" {
 		drawRect, needClip := computeImageCropRect(img.Bounds, img.Crop)
-		if elems, ok := parseMetafileToSceneElements(img.Data, drawRect.Width(), drawRect.Height(), w.fonts); ok && len(elems) > 0 {
+		if elems, ok := parseMetafileToSceneElements(imgData, drawRect.Width(), drawRect.Height(), w.fonts); ok && len(elems) > 0 {
 			w.body.WriteString(`<g`)
 			if img.Opacity > 0 && img.Opacity < 1-1e-4 {
 				w.body.WriteString(` opacity="`)
@@ -12811,15 +13001,34 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 				w.sharedPool.nextID++
 				sharedID = "sh_img" + strconv.Itoa(w.sharedPool.nextID)
 				w.sharedPool.images[key] = sharedID
-				w.sharedPool.defs.WriteString(`<image id="`)
+				natW, natH := 0.0, 0.0
+				if rgbaImg != nil {
+					natW = float64(rgbaImg.Bounds().Dx())
+					natH = float64(rgbaImg.Bounds().Dy())
+				} else if info, perr := baseimg.Probe(payload); perr == nil && info.Width > 0 && info.Height > 0 {
+					natW = float64(info.Width)
+					natH = float64(info.Height)
+				}
+				if !isFiniteFloat(natW) || !isFiniteFloat(natH) || natW <= 0 || natH <= 0 {
+					natW = math.Max(drawRect.Width(), 1)
+					natH = math.Max(drawRect.Height(), 1)
+				}
+				w.sharedPool.defs.WriteString(`<symbol id="`)
 				w.sharedPool.defs.WriteString(sharedID)
-				w.sharedPool.defs.WriteString(`" width="1000" height="1000" preserveAspectRatio="none" href="data:`)
+				w.sharedPool.defs.WriteString(`" viewBox="0 0 `)
+				w.writeNum(&w.sharedPool.defs, natW)
+				w.sharedPool.defs.WriteByte(' ')
+				w.writeNum(&w.sharedPool.defs, natH)
+				w.sharedPool.defs.WriteString(`" preserveAspectRatio="none"><image width="`)
+				w.writeNum(&w.sharedPool.defs, natW)
+				w.sharedPool.defs.WriteString(`" height="`)
+				w.writeNum(&w.sharedPool.defs, natH)
+				w.sharedPool.defs.WriteString(`" preserveAspectRatio="none" href="data:`)
 				w.sharedPool.defs.WriteString(effMIME)
 				w.sharedPool.defs.WriteString(`;base64,`)
 				w.writeRawBase64(&w.sharedPool.defs, payload)
-				w.sharedPool.defs.WriteString(`"/>`)
+				w.sharedPool.defs.WriteString(`"/></symbol>`)
 			}
-			localUseMat := gfxgo.Translate(drawRect.Min.X, drawRect.Min.Y).Mul(gfxgo.Scale(drawRect.Width()/1000.0, drawRect.Height()/1000.0))
 			if fid != "" {
 				w.body.WriteString(`<g`)
 				if img.Opacity > 0 && img.Opacity < 1-1e-4 {
@@ -12833,23 +13042,33 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 				w.writeMatrixAttr(&w.body, effMat)
 				w.body.WriteString(`><use href="#`)
 				w.body.WriteString(sharedID)
-				w.body.WriteByte('"')
-				w.writeMatrixAttr(&w.body, localUseMat)
-				w.body.WriteString(`/></g>`)
+				w.body.WriteString(`" x="`)
+				w.writeNum(&w.body, drawRect.Min.X)
+				w.body.WriteString(`" y="`)
+				w.writeNum(&w.body, drawRect.Min.Y)
+				w.body.WriteString(`" width="`)
+				w.writeNum(&w.body, drawRect.Width())
+				w.body.WriteString(`" height="`)
+				w.writeNum(&w.body, drawRect.Height())
+				w.body.WriteString(`"/></g>`)
 			} else {
-				useMat := localUseMat
-				if !effMat.IsZero() && !effMat.IsIdentity() {
-					useMat = effMat.Mul(useMat)
-				}
 				w.body.WriteString(`<use href="#`)
 				w.body.WriteString(sharedID)
+				w.body.WriteString(`" x="`)
+				w.writeNum(&w.body, drawRect.Min.X)
+				w.body.WriteString(`" y="`)
+				w.writeNum(&w.body, drawRect.Min.Y)
+				w.body.WriteString(`" width="`)
+				w.writeNum(&w.body, drawRect.Width())
+				w.body.WriteString(`" height="`)
+				w.writeNum(&w.body, drawRect.Height())
 				w.body.WriteByte('"')
 				if img.Opacity > 0 && img.Opacity < 1-1e-4 {
 					w.body.WriteString(` opacity="`)
 					w.writeNum(&w.body, img.Opacity)
 					w.body.WriteByte('"')
 				}
-				w.writeMatrixAttr(&w.body, useMat)
+				w.writeMatrixAttr(&w.body, effMat)
 				w.body.WriteString(`/>`)
 			}
 			if needClip {

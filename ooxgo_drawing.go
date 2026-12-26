@@ -6972,17 +6972,6 @@ func readEMFXFormChecked(b []byte) (gfxgo.Matrix, bool) {
 	return gfxgo.Affine(m11, m12, m21, m22, dx, dy), true
 }
 
-// readEMFXForm 从24字节EMF XFORM结构解码仿射变换矩阵（含非有限分量时回退为单位矩阵）
-// 入参: b 24字节EMF XFORM原始字节切片
-// 返回: gfxgo.Matrix 解码后的仿射变换矩阵
-func readEMFXForm(b []byte) gfxgo.Matrix {
-	m, ok := readEMFXFormChecked(b)
-	if !ok {
-		return gfxgo.Identity()
-	}
-	return m
-}
-
 // appendPolygonToBuilder 将点列追加为折线或闭合多边形子路径
 // 入参: pb 目标路径构造器, pts 顶点坐标切片, closePath 是否闭合为多边形
 func appendPolygonToBuilder(pb *gfxgo.PathBuilder, pts []gfxgo.Point, closePath bool) {

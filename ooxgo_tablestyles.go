@@ -320,8 +320,8 @@ type TableStylePartDef struct {
 	Bottom    *TableStyleBorderDef
 	InsideH   *TableStyleBorderDef
 	InsideV   *TableStyleBorderDef
-	DiagTL2BR *TableStyleBorderDef
-	DiagBL2TR *TableStyleBorderDef
+	DiagTLBR  *TableStyleBorderDef
+	DiagBLTR  *TableStyleBorderDef
 	Cell3D    *TableCell3DDef
 	TextColor *gfxgo.Color
 	Bold      *bool
@@ -383,8 +383,8 @@ type pptTablePartStyle struct {
 	Bottom          dmlStroke
 	InsideH         dmlStroke
 	InsideV         dmlStroke
-	DiagTL2BR       dmlStroke
-	DiagBL2TR       dmlStroke
+	DiagTLBR        dmlStroke
+	DiagBLTR        dmlStroke
 	BorderRefs      [8]pptTableStyleRef
 	Cell3D          *TableCell3DDef
 	HasTextColor    bool
@@ -428,8 +428,8 @@ type pptTableCellResolvedStyle struct {
 	Fill            ScenePaint
 	Borders         [4]*SceneStroke
 	BorderPriority  [4]uint8
-	DiagTL2BR       *SceneStroke
-	DiagBL2TR       *SceneStroke
+	DiagTLBR        *SceneStroke
+	DiagBLTR        *SceneStroke
 	Cell3D          *TableCell3DDef
 	HasTextColor    bool
 	TextColor       gfxgo.Color
@@ -733,8 +733,8 @@ func tableStylePartDefFromInternal(ps *pptTablePartStyle, th *themeData) *TableS
 		Bottom:    tableStyleBorderDefFromStroke(ps.Bottom, ps.BorderRefs[2], th),
 		InsideH:   tableStyleBorderDefFromStroke(ps.InsideH, ps.BorderRefs[4], th),
 		InsideV:   tableStyleBorderDefFromStroke(ps.InsideV, ps.BorderRefs[5], th),
-		DiagTL2BR: tableStyleBorderDefFromStroke(ps.DiagTL2BR, ps.BorderRefs[6], th),
-		DiagBL2TR: tableStyleBorderDefFromStroke(ps.DiagBL2TR, ps.BorderRefs[7], th),
+		DiagTLBR:  tableStyleBorderDefFromStroke(ps.DiagTLBR, ps.BorderRefs[6], th),
+		DiagBLTR:  tableStyleBorderDefFromStroke(ps.DiagBLTR, ps.BorderRefs[7], th),
 		Cell3D:    cloneTableCell3D(ps.Cell3D),
 		FontRef:   ps.FontRef,
 		FontLatin: ps.FontLatin,
@@ -1041,7 +1041,7 @@ func appendTableStylePartXML(dst []byte, tag string, part *TableStylePartDef) []
 		return dst
 	}
 	hasTx := part.TextColor != nil || part.Bold != nil || part.Italic != nil || part.FontRef != "" || part.FontLatin != "" || part.FontEA != "" || part.FontCS != ""
-	hasBdr := part.Left != nil || part.Right != nil || part.Top != nil || part.Bottom != nil || part.InsideH != nil || part.InsideV != nil || part.DiagTL2BR != nil || part.DiagBL2TR != nil
+	hasBdr := part.Left != nil || part.Right != nil || part.Top != nil || part.Bottom != nil || part.InsideH != nil || part.InsideV != nil || part.DiagTLBR != nil || part.DiagBLTR != nil
 	hasFill := part.NoFill || part.Fill != nil || (part.FillPaint != nil && part.FillPaint.Kind != ScenePaintNone) || part.FillRef != nil
 	has3D := part.Cell3D != nil
 	if !hasTx && !hasBdr && !hasFill && !has3D {
@@ -1095,8 +1095,8 @@ func appendTableStylePartXML(dst []byte, tag string, part *TableStylePartDef) []
 			dst = appendTableStyleBorderXML(dst, "bottom", part.Bottom)
 			dst = appendTableStyleBorderXML(dst, "insideH", part.InsideH)
 			dst = appendTableStyleBorderXML(dst, "insideV", part.InsideV)
-			dst = appendTableStyleBorderXML(dst, "tl2br", part.DiagTL2BR)
-			dst = appendTableStyleBorderXML(dst, "bl2tr", part.DiagBL2TR)
+			dst = appendTableStyleBorderXML(dst, "tl2br", part.DiagTLBR)
+			dst = appendTableStyleBorderXML(dst, "bl2tr", part.DiagBLTR)
 			dst = append(dst, `</a:tcBdr>`...)
 		}
 		if hasFill {
@@ -1552,10 +1552,10 @@ func scanPPTTableBorders(sc *xmlScanner, ps *pptTablePartStyle) {
 					ps.InsideV, ps.BorderRefs[5] = scanPPTTableBorderEdge(sc)
 					continue
 				case "tl2br":
-					ps.DiagTL2BR, ps.BorderRefs[6] = scanPPTTableBorderEdge(sc)
+					ps.DiagTLBR, ps.BorderRefs[6] = scanPPTTableBorderEdge(sc)
 					continue
 				case "bl2tr":
-					ps.DiagBL2TR, ps.BorderRefs[7] = scanPPTTableBorderEdge(sc)
+					ps.DiagBLTR, ps.BorderRefs[7] = scanPPTTableBorderEdge(sc)
 					continue
 				}
 			}
@@ -1979,15 +1979,15 @@ func applyPPTTablePartToCell(dst *pptTableCellResolvedStyle, part *pptTablePartS
 	} else {
 		applyEdge(3, part.InsideV, part.BorderRefs[5])
 	}
-	if ss, hasLine, clearLine := resolvePPTTableStroke(part.DiagTL2BR, part.BorderRefs[6], unitRect, theme, clrMap); clearLine {
-		dst.DiagTL2BR = nil
+	if ss, hasLine, clearLine := resolvePPTTableStroke(part.DiagTLBR, part.BorderRefs[6], unitRect, theme, clrMap); clearLine {
+		dst.DiagTLBR = nil
 	} else if hasLine {
-		dst.DiagTL2BR = ss
+		dst.DiagTLBR = ss
 	}
-	if ss, hasLine, clearLine := resolvePPTTableStroke(part.DiagBL2TR, part.BorderRefs[7], unitRect, theme, clrMap); clearLine {
-		dst.DiagBL2TR = nil
+	if ss, hasLine, clearLine := resolvePPTTableStroke(part.DiagBLTR, part.BorderRefs[7], unitRect, theme, clrMap); clearLine {
+		dst.DiagBLTR = nil
 	} else if hasLine {
-		dst.DiagBL2TR = ss
+		dst.DiagBLTR = ss
 	}
 	if part.Cell3D != nil {
 		dst.Cell3D = cloneTableCell3D(part.Cell3D)

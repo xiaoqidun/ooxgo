@@ -331,7 +331,7 @@ type writeConfig struct {
 	encryption            EncryptionOptions
 	signatures            []DigitalSignatureOptions
 	hasProps              bool
-	props                 DocProperties
+	props                 DocumentProperties
 	extraParts            []OPCPart
 	extraRels             []extraOPCRel
 	extraContentTypes     []extraOPCContentType
@@ -388,7 +388,7 @@ type SheetPageRange struct {
 	VeryHidden bool
 }
 
-// documentProvider 定义DOCX/XLSX/PPTX具体文档引擎与顶层Reader解耦的内部Interface
+// documentProvider 定义DOCX/XLSX/PPTX具体文档引擎与顶层Reader解耦的内部接口
 type documentProvider interface {
 	pageCount(ctx context.Context, fonts *fontCatalog) (int, error)
 	pageSize(ctx context.Context, index int, fonts *fontCatalog) (float64, float64, error)
@@ -408,7 +408,7 @@ type sheetPageRangesProvider interface {
 	sheetPageRanges(ctx context.Context, fonts *fontCatalog) ([]SheetPageRange, error)
 }
 
-// tableExtractor 定义可选的文档结构化表格提取内部Interface
+// tableExtractor 定义可选的文档结构化表格提取内部接口
 type tableExtractor interface {
 	extractTables(ctx context.Context) ([]ExtractedTable, error)
 }
@@ -712,7 +712,7 @@ func WithDigitalSignature(opts DigitalSignatureOptions) WriteOption {
 // WithProperties 配置写出OOXML文档时写入的核心与扩展文档属性
 // 入参: props 文档元数据属性
 // 返回: WriteOption 写出配置项
-func WithProperties(props DocProperties) WriteOption {
+func WithProperties(props DocumentProperties) WriteOption {
 	cp := cloneDocProperties(props)
 	return func(c *writeConfig) {
 		c.hasProps = true
@@ -2222,13 +2222,6 @@ func appendDOCXShapeStructuredBlocks(sh *WordShape, revMode, loc string, out *[]
 	}
 	if len(sh.Blocks) > 0 {
 		appendDOCXStructuredBlocks(sh.Blocks, revMode, loc, out)
-	} else if len(sh.Paragraphs) > 0 {
-		blks := make([]WordBlock, len(sh.Paragraphs))
-		for i := range sh.Paragraphs {
-			p := sh.Paragraphs[i]
-			blks[i] = WordBlock{Kind: "paragraph", Paragraph: &p}
-		}
-		appendDOCXStructuredBlocks(blks, revMode, loc, out)
 	}
 	for _, ch := range sh.ChildCharts {
 		if ch != nil {
@@ -3354,23 +3347,6 @@ func (r *Reader) IsTemplate() bool {
 	return v == "template" || v == "macroTemplate"
 }
 
-// IsMacroEnabled 判断当前OOXML文档是否为启用宏变体或包含VBA宏工程
-// 返回: bool 是否启用宏
-func (r *Reader) IsMacroEnabled() bool {
-	if !r.acquireRead() {
-		return false
-	}
-	defer r.releaseRead()
-	if r.pkg == nil {
-		return false
-	}
-	switch r.pkg.detectVariant() {
-	case "macro", "macroTemplate", "macroShow", "addin", "macroSlide":
-		return true
-	}
-	return r.pkg.hasMacros()
-}
-
 // IsStrictOOXML 判断当前文档是否使用ISO/IEC 29500 Strict OOXML命名空间与一致性规范
 // 返回: bool 是否为Strict OOXML文档
 func (r *Reader) IsStrictOOXML() bool {
@@ -3408,14 +3384,14 @@ func (r *Reader) EncryptionInfo() *EncryptionInfo {
 }
 
 // Properties 返回文档核心、扩展与自定义元数据属性隔离副本并在关闭后返回os.ErrClosed
-// 返回: DocProperties 文档元数据属性, error 读取或关闭错误
-func (r *Reader) Properties() (DocProperties, error) {
+// 返回: DocumentProperties 文档元数据属性, error 读取或关闭错误
+func (r *Reader) Properties() (DocumentProperties, error) {
 	if !r.acquireRead() {
-		return DocProperties{}, os.ErrClosed
+		return DocumentProperties{}, os.ErrClosed
 	}
 	defer r.releaseRead()
 	if r.pkg == nil {
-		return DocProperties{}, os.ErrClosed
+		return DocumentProperties{}, os.ErrClosed
 	}
 	return r.pkg.properties(), nil
 }
@@ -3494,10 +3470,10 @@ func (r *Reader) PartContentType(name string) string {
 	return r.pkg.contentType(name)
 }
 
-// PartRelationships 返回OPC容器内指定源部件的全部关系列表（空串表示根级关系）
+// Relationships 返回OPC容器内指定源部件的全部关系列表（空串表示根级关系）
 // 入参: part 源部件路径，空串表示根级关系
 // 返回: []OPCRelationship 关系条目列表, error 读取或关闭错误
-func (r *Reader) PartRelationships(part string) ([]OPCRelationship, error) {
+func (r *Reader) Relationships(part string) ([]OPCRelationship, error) {
 	if !r.acquireRead() {
 		return nil, os.ErrClosed
 	}
@@ -3724,7 +3700,7 @@ func (r *Reader) StructuredBlocks(ctx context.Context) ([]StructuredBlock, error
 	}
 }
 
-// HasMacros 检测当前OOXML文档是否包含VBA宏工程或启用宏的主文档内容类型
+// HasMacros 判断当前OOXML文档是否为启用宏变体或包含VBA宏工程
 // 返回: bool 是否包含宏
 func (r *Reader) HasMacros() bool {
 	if !r.acquireRead() {
@@ -3733,6 +3709,10 @@ func (r *Reader) HasMacros() bool {
 	defer r.releaseRead()
 	if r.pkg == nil {
 		return false
+	}
+	switch r.pkg.detectVariant() {
+	case "macro", "macroTemplate", "macroShow", "addin", "macroSlide":
+		return true
 	}
 	return r.pkg.hasMacros()
 }
@@ -4201,10 +4181,10 @@ func (r *Reader) Close() error {
 }
 
 // propertiesLocked 在调用方已持有活跃读计数的前提下读取文档元数据属性副本
-// 返回: DocProperties 文档元数据属性副本
-func (r *Reader) propertiesLocked() DocProperties {
+// 返回: DocumentProperties 文档元数据属性副本
+func (r *Reader) propertiesLocked() DocumentProperties {
 	if r == nil || r.pkg == nil {
-		return DocProperties{}
+		return DocumentProperties{}
 	}
 	return r.pkg.properties()
 }

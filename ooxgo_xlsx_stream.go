@@ -57,8 +57,8 @@ var (
 // SheetStreamOption 配置流式写出工作表的页面设置、冻结/拆分窗格、视图、标签色、隐藏状态、筛选、保护、维度与字符串存储模式
 type SheetStreamOption func(*xlsxStreamSheetConfig)
 
-// SheetRowsOption 配置流式读取工作表时的跳过行数、行区间过滤、列投影、图片/批注按需加载与原始高速读取模式
-type SheetRowsOption func(*xlsxSheetRowsConfig)
+// SheetRowOption 配置流式读取工作表时的跳过行数、行区间过滤、列投影、图片/批注按需加载与原始高速读取模式
+type SheetRowOption func(*xlsxSheetRowsConfig)
 
 // SheetStreamPatchOption 配置模板工作表行级流式修补器的模板变量与样式继承行为
 type SheetStreamPatchOption func(*xlsxStreamPatchConfig)
@@ -568,9 +568,10 @@ func WithSheetStreamProtection(prot SheetProtection) SheetStreamOption {
 	cp := prot
 	cp.Password = bytes.Clone(prot.Password)
 	cp.Hash = xlsxResolveProtectionHash(cp.Password, xlsxCloneProtectionHash(prot.Hash))
+	clear(cp.Password)
+	cp.Password = nil
 	return func(c *xlsxStreamSheetConfig) {
 		clone := cp
-		clone.Password = bytes.Clone(cp.Password)
 		clone.Hash = xlsxCloneProtectionHash(cp.Hash)
 		c.protection = &clone
 	}
@@ -662,10 +663,10 @@ func WithSheetStreamAutoFilterSpec(af SheetAutoFilter) SheetStreamOption {
 	}
 }
 
-// WithSheetRowsSkip 配置流式行读取器在返回首行前跳过前n条存在的行记录
+// WithSheetRowSkip 配置流式行读取器在返回首行前跳过前n条存在的行记录
 // 入参: n 跳过行数
-// 返回: SheetRowsOption 流式行读取选项
-func WithSheetRowsSkip(n int) SheetRowsOption {
+// 返回: SheetRowOption 流式行读取选项
+func WithSheetRowSkip(n int) SheetRowOption {
 	return func(c *xlsxSheetRowsConfig) {
 		if n > 0 {
 			c.skipRows = n
@@ -673,10 +674,10 @@ func WithSheetRowsSkip(n int) SheetRowsOption {
 	}
 }
 
-// WithSheetRowsRange 配置流式行读取器仅读取0基闭区间[startRow,endRow]内的行（endRow<0表示无上限，越过endRow即提前停止）
+// WithSheetRowRange 配置流式行读取器仅读取0基闭区间[startRow,endRow]内的行（endRow<0表示无上限，越过endRow即提前停止）
 // 入参: startRow 起始0基行号, endRow 结束0基行号（<0不限）
-// 返回: SheetRowsOption 流式行读取选项
-func WithSheetRowsRange(startRow, endRow int) SheetRowsOption {
+// 返回: SheetRowOption 流式行读取选项
+func WithSheetRowRange(startRow, endRow int) SheetRowOption {
 	return func(c *xlsxSheetRowsConfig) {
 		c.hasRange = true
 		c.startRow = max(0, startRow)
@@ -684,10 +685,10 @@ func WithSheetRowsRange(startRow, endRow int) SheetRowsOption {
 	}
 }
 
-// WithSheetRowsCols 配置流式行读取器仅解析并保留指定的0基列集合，跳过无关列
+// WithSheetRowCols 配置流式行读取器仅解析并保留指定的0基列集合，跳过无关列
 // 入参: cols 需要读取的0基列号列表
-// 返回: SheetRowsOption 流式行读取选项
-func WithSheetRowsCols(cols ...int) SheetRowsOption {
+// 返回: SheetRowOption 流式行读取选项
+func WithSheetRowCols(cols ...int) SheetRowOption {
 	return func(c *xlsxSheetRowsConfig) {
 		if len(cols) == 0 {
 			return
@@ -703,29 +704,29 @@ func WithSheetRowsCols(cols ...int) SheetRowsOption {
 	}
 }
 
-// WithSheetRowsRawMode 配置流式行读取器启用原始高速模式（跳过数字格式渲染与样式对象克隆，极限降低内存与CPU开销）
+// WithSheetRowRawMode 配置流式行读取器启用原始高速模式（跳过数字格式渲染与样式对象克隆，极限降低内存与CPU开销）
 // 入参: raw 是否启用原始模式
-// 返回: SheetRowsOption 流式行读取选项
-func WithSheetRowsRawMode(raw bool) SheetRowsOption {
+// 返回: SheetRowOption 流式行读取选项
+func WithSheetRowRawMode(raw bool) SheetRowOption {
 	return func(c *xlsxSheetRowsConfig) {
 		c.rawMode = raw
 	}
 }
 
-// WithSheetRowsImages 配置流式行读取器是否按需加载单元格内嵌图片(RichData与WPS DISPIMG)
+// WithSheetRowImages 配置流式行读取器是否按需加载单元格内嵌图片(RichData与WPS DISPIMG)
 // 入参: enable 是否开启单元格内嵌图片按需加载
-// 返回: SheetRowsOption 流式行读取配置选项
-func WithSheetRowsImages(enable bool) SheetRowsOption {
+// 返回: SheetRowOption 流式行读取配置选项
+func WithSheetRowImages(enable bool) SheetRowOption {
 	return func(c *xlsxSheetRowsConfig) {
 		c.hasImagesOpt = true
 		c.loadImages = enable
 	}
 }
 
-// WithSheetRowsComments 配置流式行读取器是否按需加载并按行/坐标索引工作表批注(传统批注与线程批注)
+// WithSheetRowComments 配置流式行读取器是否按需加载并按行/坐标索引工作表批注(传统批注与线程批注)
 // 入参: enable 是否开启批注按需加载
-// 返回: SheetRowsOption 流式行读取配置选项
-func WithSheetRowsComments(enable bool) SheetRowsOption {
+// 返回: SheetRowOption 流式行读取配置选项
+func WithSheetRowComments(enable bool) SheetRowOption {
 	return func(c *xlsxSheetRowsConfig) {
 		c.loadComments = enable
 	}
@@ -774,10 +775,14 @@ func NewWorkbookStreamWriter(w io.Writer, opts ...WriteOption) (*WorkbookStreamW
 	}
 	cfg := applyWriteOptions(opts)
 	if err := cfg.validate(); err != nil {
+		clear(cfg.encryption.Password)
+		cfg.encryption.Password = nil
 		return nil, err
 	}
 	sink, err := newOOXMLStreamSink(w, cfg)
 	if err != nil {
+		clear(cfg.encryption.Password)
+		cfg.encryption.Password = nil
 		return nil, err
 	}
 	opc := newOPCStreamWriter(sink)
@@ -785,7 +790,7 @@ func NewWorkbookStreamWriter(w io.Writer, opts ...WriteOption) (*WorkbookStreamW
 	if cfg.hasCompressionLevel {
 		opc.setCompressionLevel(cfg.compressionLevel)
 	}
-	props := DocProperties{Application: "xiaoqidun/ooxgo"}
+	props := DocumentProperties{Application: "xiaoqidun/ooxgo"}
 	if cfg.hasProps {
 		props = cfg.props
 	}
@@ -835,8 +840,12 @@ func NewWorkbookStreamWriterFromReader(w io.Writer, src *Reader, opts ...WriteOp
 	if w == nil || src == nil {
 		return nil, fmt.Errorf("%w: writer or reader", ErrNilArgument)
 	}
-	if err := applyWriteOptions(opts).validate(); err != nil {
-		return nil, err
+	checkCfg := applyWriteOptions(opts)
+	checkErr := checkCfg.validate()
+	clear(checkCfg.encryption.Password)
+	checkCfg.encryption.Password = nil
+	if checkErr != nil {
+		return nil, checkErr
 	}
 	if !src.acquireRead() {
 		return nil, os.ErrClosed
@@ -5941,9 +5950,9 @@ func (w *WorkbookStreamWriter) SetTheme(t *Theme) {
 	w.theme = t
 }
 
-// SetCalcProps 设置流式工作簿<calcPr>计算模式、重算与迭代收敛配置
+// SetCalcProperties 设置流式工作簿<calcPr>计算模式、重算与迭代收敛配置
 // 入参: cp 工作簿计算属性
-func (w *WorkbookStreamWriter) SetCalcProps(cp WorkbookCalcProperties) {
+func (w *WorkbookStreamWriter) SetCalcProperties(cp WorkbookCalcProperties) {
 	if w == nil || w.closed || w.opc == nil {
 		return
 	}
@@ -6313,6 +6322,8 @@ func (w *WorkbookStreamWriter) SetProtection(prot WorkbookProtection) error {
 	cp := prot
 	cp.Password = bytes.Clone(prot.Password)
 	cp.Hash = xlsxResolveProtectionHash(cp.Password, xlsxCloneProtectionHash(prot.Hash))
+	clear(cp.Password)
+	cp.Password = nil
 	w.protection = &cp
 	return nil
 }
@@ -6326,6 +6337,8 @@ func (w *WorkbookStreamWriter) SetFileSharing(fs WorkbookFileSharing) {
 	cp := fs
 	cp.Password = bytes.Clone(fs.Password)
 	cp.Hash = xlsxResolveProtectionHash(cp.Password, xlsxCloneProtectionHash(fs.Hash))
+	clear(cp.Password)
+	cp.Password = nil
 	w.fileSharing = &cp
 }
 
@@ -8200,6 +8213,8 @@ func (w *WorkbookStreamWriter) CloseContext(ctx context.Context) error {
 			}
 			w.sink.Abort()
 		}
+		clear(w.cfg.encryption.Password)
+		w.cfg.encryption.Password = nil
 		return err
 	}
 	if w.err != nil {
@@ -8964,6 +8979,8 @@ func (w *WorkbookStreamWriter) CloseContext(ctx context.Context) error {
 	if err != nil {
 		return abort(err)
 	}
+	clear(w.cfg.encryption.Password)
+	w.cfg.encryption.Password = nil
 	w.bytesWritten = n
 	return nil
 }
@@ -9017,6 +9034,8 @@ func (w *WorkbookStreamWriter) Abort() {
 		}
 		w.sink.Abort()
 	}
+	clear(w.cfg.encryption.Password)
+	w.cfg.encryption.Password = nil
 	if w.ss != nil {
 		_ = w.ss.close()
 		w.ss = nil
@@ -10459,7 +10478,7 @@ func (s *SheetStreamWriter) AddTable(tbl SheetTable) error {
 	if tbl.HeaderRowCount == 0 && len(tbl.Columns) > 0 {
 		tbl.HeaderRowCount = 1
 	}
-	tbl.Columns = append([]string(nil), tbl.Columns...)
+	tbl.Columns = append([]SheetTableColumn(nil), tbl.Columns...)
 	s.tables = append(s.tables, tbl)
 	return nil
 }
@@ -11125,7 +11144,7 @@ func (s *SheetStreamWriter) Flush() error {
 	}
 	tableMetaByName := make(map[string]struct {
 		id   int
-		cols []string
+		cols []SheetTableColumn
 		ref  string
 	}, len(tables))
 	for i, tbl := range tables {
@@ -11139,7 +11158,7 @@ func (s *SheetStreamWriter) Flush() error {
 		if tbl.Name != "" {
 			tableMetaByName[strings.ToLower(tbl.Name)] = struct {
 				id   int
-				cols []string
+				cols []SheetTableColumn
 				ref  string
 			}{id: tID, cols: tbl.Columns, ref: xlsxFormatRangeRef(tbl.Ref)}
 		}
@@ -11221,9 +11240,13 @@ func (s *SheetStreamWriter) Flush() error {
 				if tm.ref != "" {
 					tableSrcRef = tm.ref
 				}
-				for ci, colName := range tm.cols {
-					if strings.EqualFold(colName, sl.SourceField) || strings.EqualFold(colName, sl.Caption) {
-						tableColID = ci + 1
+				for ci, col := range tm.cols {
+					if strings.EqualFold(col.Name, sl.SourceField) || strings.EqualFold(col.Name, sl.Caption) {
+						if col.ID > 0 {
+							tableColID = col.ID
+						} else {
+							tableColID = ci + 1
+						}
 						break
 					}
 				}
@@ -11305,7 +11328,11 @@ func (s *SheetStreamWriter) Flush() error {
 		s.wb.nextThreadedCommentID++
 		tcPath := fmt.Sprintf("xl/threadedComments/threadedComment%d.xml", tcID)
 		s.wb.opc.AddPartRel(s.sheetPart, threadedRID, s.wb.outRelType(xlsxRelThreadedComments), fmt.Sprintf("../threadedComments/threadedComment%d.xml", tcID), "")
-		if err := s.wb.addPartXML(tcPath, xlsxCTThreadedComments, xlsxBuildThreadedCommentsXML(threadedComments, s.wb.personIDByAuthor)); err != nil {
+		detDT := ""
+		if s.wb.cfg.deterministic {
+			detDT = s.wb.cfg.effectiveDeterministicModTime().UTC().Format("2006-01-02T15:04:05.00")
+		}
+		if err := s.wb.addPartXML(tcPath, xlsxCTThreadedComments, xlsxBuildThreadedCommentsXML(threadedComments, s.wb.personIDByAuthor, detDT)); err != nil {
 			return s.fail(err)
 		}
 	}
@@ -11352,7 +11379,7 @@ func (r *Reader) SheetNames() ([]string, error) {
 // OpenSheetRows 按工作表名称打开O(1)常数内存逐行流式读取器（支持可选行跳过、行区间、列投影与原始模式选项）
 // 入参: sheet 目标工作表名称, opts 可选流式行读取配置
 // 返回: *SheetRowReader 工作表流式行读取器, error 关闭、格式错误、未找到或打开部件错误
-func (r *Reader) OpenSheetRows(sheet string, opts ...SheetRowsOption) (*SheetRowReader, error) {
+func (r *Reader) OpenSheetRows(sheet string, opts ...SheetRowOption) (*SheetRowReader, error) {
 	if !r.acquireRead() {
 		return nil, os.ErrClosed
 	}
@@ -11386,7 +11413,7 @@ func (r *Reader) OpenSheetRows(sheet string, opts ...SheetRowsOption) (*SheetRow
 // OpenSheetRowsByIndex 按0基工作表索引打开O(1)常数内存逐行流式读取器（支持可选行跳过、行区间、列投影与原始模式选项）
 // 入参: index 工作表0基索引, opts 可选流式行读取配置
 // 返回: *SheetRowReader 工作表流式行读取器, error 关闭、格式错误、索引越界或打开部件错误
-func (r *Reader) OpenSheetRowsByIndex(index int, opts ...SheetRowsOption) (*SheetRowReader, error) {
+func (r *Reader) OpenSheetRowsByIndex(index int, opts ...SheetRowOption) (*SheetRowReader, error) {
 	if !r.acquireRead() {
 		return nil, os.ErrClosed
 	}
@@ -12616,8 +12643,7 @@ func (sr *SheetRowReader) Tables() ([]SheetTable, error) {
 	out := make([]SheetTable, len(sr.tables))
 	for i, tbl := range sr.tables {
 		cp := tbl
-		cp.Columns = append([]string(nil), tbl.Columns...)
-		cp.ColumnDefs = append([]SheetTableColumn(nil), tbl.ColumnDefs...)
+		cp.Columns = append([]SheetTableColumn(nil), tbl.Columns...)
 		cp.AutoFilter = xlsxCloneAutoFilter(tbl.AutoFilter)
 		cp.SortState = xlsxCloneSortState(tbl.SortState)
 		out[i] = cp

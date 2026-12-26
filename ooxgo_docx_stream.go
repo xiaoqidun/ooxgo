@@ -2218,24 +2218,7 @@ func docxStreamPreserveSectHFRefs(newSectXML string, origSectPr []byte) string {
 // 入参: s 写出状态指针, b 目标字节缓冲, tbl 表格配置指针, secAvailW 正文可用宽度pt
 // 返回: []float64 各网格列宽度pt切片
 func docxStreamWriteTableHeader(s *docxWriterState, b *bytes.Buffer, tbl *WordTable, secAvailW float64) []float64 {
-	numCols := min(len(tbl.ColWidths), docxMaxTableTotalCols)
-	for _, row := range tbl.Rows {
-		c := docxClampGridCount(row.GridBefore, docxMaxTableTotalCols)
-		for _, cell := range row.Cells {
-			c += max(docxClampGridCount(cell.ColSpan, docxMaxTableTotalCols), 1)
-			if c >= docxMaxTableTotalCols {
-				c = docxMaxTableTotalCols
-				break
-			}
-		}
-		c += docxClampGridCount(row.GridAfter, docxMaxTableTotalCols)
-		if c > docxMaxTableTotalCols {
-			c = docxMaxTableTotalCols
-		}
-		if c > numCols {
-			numCols = c
-		}
-	}
+	numCols := docxTableTotalCols(tbl)
 	if numCols <= 0 {
 		numCols = 1
 	}
@@ -2536,10 +2519,11 @@ func docxStreamWriteTableRow(s *docxWriterState, b *bytes.Buffer, part string, r
 		}
 		b.WriteString(`</w:trPr>`)
 	}
+	colCap := max(len(colWidths), docxMaxTableGridCols)
 	col := docxClampGridCount(row.GridBefore, len(colWidths))
 	var openCellSDTs []*WordSDT
 	for _, cell := range row.Cells {
-		span := max(docxClampGridCount(cell.ColSpan, docxMaxTableTotalCols), 1)
+		span := max(docxClampGridCount(cell.ColSpan, colCap), 1)
 		cw := cell.Width
 		if cw <= 0 {
 			for k := 0; k < span && col+k < len(colWidths); k++ {
@@ -2703,9 +2687,9 @@ func docxStreamWriteTableRow(s *docxWriterState, b *bytes.Buffer, part string, r
 			}
 		}
 		b.WriteString(`</w:tc>`)
-		if col < docxMaxTableTotalCols {
-			if span > docxMaxTableTotalCols-col {
-				col = docxMaxTableTotalCols
+		if col < colCap {
+			if span > colCap-col {
+				col = colCap
 			} else {
 				col += span
 			}
@@ -4380,9 +4364,6 @@ func docxStreamCollectBoundSDTsInBlocks(blocks []WordBlock, out *[]*WordSDT) {
 			return
 		}
 		walkBlocks(sh.Blocks)
-		for pi := range sh.Paragraphs {
-			walkRuns(sh.Paragraphs[pi].Runs)
-		}
 		for ci := range sh.Children {
 			walkShape(sh.Children[ci])
 		}
@@ -4860,14 +4841,6 @@ func (w *WordStreamWriter) collectShapeRunes(sh *WordShape) {
 		return
 	}
 	w.collectBlocksRunes(sh.Blocks)
-	for pi := range sh.Paragraphs {
-		p := &sh.Paragraphs[pi]
-		w.collectStringRunes(p.ListLabel)
-		if p.MathPara != nil {
-			w.collectStringRunes(p.MathPara.PlainText())
-		}
-		w.collectRunsRunes(p.Runs)
-	}
 	for _, ch := range sh.Children {
 		w.collectShapeRunes(ch)
 	}
@@ -5869,31 +5842,10 @@ func (w *WordStreamWriter) SetDefaultTabStop(pt float64) error {
 	return nil
 }
 
-// SetWatermark 为当前节及后续所有节页眉背景层设置标准斜向半透明文字水印
-// 入参: text 水印文字, color 水印颜色, fontSize 水印字号pt
-// 返回: error 关闭、非法参数或粘性错误
-func (w *WordStreamWriter) SetWatermark(text string, color gfxgo.Color, fontSize float64) error {
-	if err := w.checkWritable(); err != nil {
-		return err
-	}
-	if text == "" {
-		return w.failWrite(fmt.Errorf("%w: empty watermark text", ErrInvalidArgument))
-	}
-	if !docxStreamIsFinite(fontSize) || fontSize < 0 {
-		return w.failWrite(fmt.Errorf("%w: invalid watermark fontSize", ErrInvalidArgument))
-	}
-	return w.SetWatermarkWithOptions(WordWatermarkOptions{
-		Text:       text,
-		Color:      color,
-		FontSize:   fontSize,
-		FontFamily: "Calibri",
-	})
-}
-
-// SetWatermarkWithOptions 为当前节及后续所有节页眉背景层设置文字（斜向或水平）或图片水印
+// SetWatermark 为当前节及后续所有节页眉背景层设置文字（斜向或水平）或图片水印
 // 入参: opts 水印配置项
 // 返回: error 关闭、非法参数或粘性错误
-func (w *WordStreamWriter) SetWatermarkWithOptions(opts WordWatermarkOptions) error {
+func (w *WordStreamWriter) SetWatermark(opts WordWatermarkOptions) error {
 	if err := w.checkWritable(); err != nil {
 		return err
 	}
@@ -5986,7 +5938,7 @@ func (w *WordStreamWriter) applyWatermarkToSection(sec *WordSection) {
 		}
 	}
 	tmpDoc := &WordDocument{Sections: []*WordSection{sec}}
-	tmpDoc.SetWatermarkWithOptions(*w.watermarkOpts)
+	tmpDoc.SetWatermark(*w.watermarkOpts)
 }
 
 // allocUniqueCommentParaID 分配不与已注册批注及模板已有ID冲突的8位大写十六进制ParaID
@@ -7753,7 +7705,7 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return abortClose(err)
 	}
-	props := DocProperties{Application: "xiaoqidun/ooxgo"}
+	props := DocumentProperties{Application: "xiaoqidun/ooxgo"}
 	if w.cfg.hasProps {
 		props = opcMergeCustomPropsFromPkg(w.srcPkg, true, w.cfg.props)
 	} else if w.srcPkg != nil {
@@ -9236,10 +9188,10 @@ func (r *WordBlockReader) Theme() *Theme {
 }
 
 // Properties 返回文档核心、扩展与自定义元数据属性只读副本
-// 返回: DocProperties 文档属性
-func (r *WordBlockReader) Properties() DocProperties {
+// 返回: DocumentProperties 文档属性
+func (r *WordBlockReader) Properties() DocumentProperties {
 	if r == nil || r.closed || r.parser == nil {
-		return DocProperties{}
+		return DocumentProperties{}
 	}
 	return docxCloneDocProperties(r.parser.props)
 }

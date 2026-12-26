@@ -1144,8 +1144,8 @@ func pptxStreamExpandProtectedParts(pkg *opcPackage, reusedMedia map[string]bool
 	return out
 }
 
-// pptxStreamCopyPreservedPartsContext 携带Context从源OPC容器增量零解压透传未受管部件并严格沿用源包安全限额
-// 入参: ctx 取消Context, sw 流式OPC写出器, srcPkg 源OPC容器, managedParts 已受管部件路径集合, managedRootRelTypes 已受管根级关系类型集合
+// pptxStreamCopyPreservedPartsContext 携带上下文从源OPC容器增量零解压透传未受管部件并严格沿用源包安全限额
+// 入参: ctx 取消上下文, sw 流式OPC写出器, srcPkg 源OPC容器, managedParts 已受管部件路径集合, managedRootRelTypes 已受管根级关系类型集合
 // 返回: error 取消、读取或透传错误
 func pptxStreamCopyPreservedPartsContext(ctx context.Context, sw *opcStreamWriter, srcPkg *opcPackage, managedParts map[string]bool, managedRootRelTypes map[string]bool) error {
 	if sw == nil || sw.closed {
@@ -1248,8 +1248,8 @@ func pptxStreamCopyPreservedPartsContext(ctx context.Context, sw *opcStreamWrite
 	return sw.mergePreservedPartRels(srcPkg, "", managedRootRelTypes)
 }
 
-// pptxStreamCopyPreservedPartsTransitionalContext 携带Context在降级Strict模板至Transitional时透传未受管部件并沿用源包安全限额
-// 入参: ctx 取消Context, sw 流式OPC写出器, srcPkg 源OPC容器, managedParts 已受管部件路径集合, managedRootRelTypes 已受管根级关系类型集合
+// pptxStreamCopyPreservedPartsTransitionalContext 携带上下文在降级Strict模板至Transitional时透传未受管部件并沿用源包安全限额
+// 入参: ctx 取消上下文, sw 流式OPC写出器, srcPkg 源OPC容器, managedParts 已受管部件路径集合, managedRootRelTypes 已受管根级关系类型集合
 // 返回: error 读取、取消或写出错误
 func pptxStreamCopyPreservedPartsTransitionalContext(ctx context.Context, sw *opcStreamWriter, srcPkg *opcPackage, managedParts map[string]bool, managedRootRelTypes map[string]bool) error {
 	if sw == nil || sw.closed {
@@ -2288,8 +2288,8 @@ func (w *PresentationStreamWriter) Close() error {
 	return w.CloseContext(context.Background())
 }
 
-// CloseContext 携带Context写出基础结构部件并封闭ZIP与可选加密流（取消时中止并零残留清理）
-// 入参: ctx 取消Context，nil采用Background
+// CloseContext 携带上下文写出基础结构部件并封闭ZIP与可选加密流（取消时中止并零残留清理）
+// 入参: ctx 取消上下文，nil采用Background
 // 返回: error 取消、封闭或写出错误
 func (w *PresentationStreamWriter) CloseContext(ctx context.Context) error {
 	if w == nil {
@@ -3179,7 +3179,7 @@ func (w *PresentationStreamWriter) CloseContext(ctx context.Context) error {
 	if !w.tplMode {
 		props := w.cfg.props
 		if !w.cfg.hasProps {
-			props = DocProperties{Application: "xiaoqidun/ooxgo"}
+			props = DocumentProperties{Application: "xiaoqidun/ooxgo"}
 		}
 		w.sw.SetProperties(props)
 	}
@@ -3244,8 +3244,8 @@ func (r *Reader) ReadSlide(index int) (*Slide, error) {
 	return r.ReadSlideContext(context.Background(), index)
 }
 
-// ReadSlideContext 携带Context按需独立解析并返回指定0基索引的单张幻灯片而不永久驻留提供者缓存
-// 入参: ctx 取消Context，nil采用Background, index 0基幻灯片索引
+// ReadSlideContext 携带上下文按需独立解析并返回指定0基索引的单张幻灯片而不永久驻留提供者缓存
+// 入参: ctx 取消上下文，nil采用Background, index 0基幻灯片索引
 // 返回: *Slide 幻灯片模型, error 状态、取消、格式、越界或解析错误
 func (r *Reader) ReadSlideContext(ctx context.Context, index int) (*Slide, error) {
 	if !r.acquireRead() {
@@ -3311,8 +3311,8 @@ func (s *SlideReader) Next() bool {
 	return s.NextContext(context.Background())
 }
 
-// NextContext 携带Context流式推进并按需解析下一张幻灯片（支持取消中断）
-// 入参: ctx 取消Context，nil采用Background
+// NextContext 携带上下文流式推进并按需解析下一张幻灯片（支持取消中断）
+// 入参: ctx 取消上下文，nil采用Background
 // 返回: bool 是否成功读取到下一张幻灯片
 func (s *SlideReader) NextContext(ctx context.Context) bool {
 	if s == nil || s.closed || s.done || s.err != nil {

@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"math/bits"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,6 +28,12 @@ import (
 	"unicode/utf8"
 
 	"github.com/xiaoqidun/gfxgo"
+)
+
+// CellRange稀疏裁剪与大选区防OOM阈值常量
+const (
+	xlsxRangeDenseTriggerCells = 1 << 20
+	xlsxRangeMaxDenseCells     = 4 << 20
 )
 
 // CellRangeDirUp 等常量定义CellRange边界跳跃的四个方向
@@ -272,7 +279,7 @@ func NewErrorRichValue(errorCode, message, subType string) *CellRichValue {
 // 入参: c 目标单元格
 // 返回: bool 是否为空单元格
 func xlsxRangeIsCellEmpty(c Cell) bool {
-	return c.Type == CellEmpty && c.Text == "" && c.Raw == "" && c.Formula == "" && len(c.RichText) == 0 && c.Image == nil && len(c.RichFields) == 0 && c.RichValue == nil
+	return c.Type == CellEmpty && c.Text == "" && c.Raw == "" && c.Formula == "" && len(c.RichText) == 0 && c.Image == nil && c.RichValue == nil
 }
 
 // xlsxRangeCellToGoVal 将单元格语义值转换为对应的Go原生值（nil/float64/bool/string）
@@ -394,7 +401,7 @@ func xlsxParseTextSequenceToken(s string) (string, int, int, string, bool) {
 	return string(runes[:start]), v, width, string(runes[end+1:]), true
 }
 
-// xlsxAdvanceDateByUnit 按指定日期步进单位推进时间值
+// xlsxAdvanceDateByUnit 按指定日期步进单位推进时间值（工作日模式采用O(1)数学计算）
 // 入参: t 基准时间, unit 步进单位(日/工作日/月/年), step 步进增量（可正可负）
 // 返回: time.Time 推进后的时间值
 func xlsxAdvanceDateByUnit(t time.Time, unit SheetFillDateUnit, step int) time.Time {
@@ -403,21 +410,40 @@ func xlsxAdvanceDateByUnit(t time.Time, unit SheetFillDateUnit, step int) time.T
 		if step == 0 {
 			return t
 		}
-		dir := 1
-		rem := step
-		if rem < 0 {
-			dir = -1
-			rem = -rem
-		}
-		cur := t
-		for rem > 0 {
-			cur = cur.AddDate(0, 0, dir)
-			wd := cur.Weekday()
-			if wd != time.Saturday && wd != time.Sunday {
-				rem--
+		wd := t.Weekday()
+		var deltaDays int64
+		if step > 0 {
+			k := int64(step)
+			switch wd {
+			case time.Saturday:
+				deltaDays = 2 + ((k-1)/5)*7 + (k-1)%5
+			case time.Sunday:
+				deltaDays = 1 + ((k-1)/5)*7 + (k-1)%5
+			default:
+				dayIdx := int64(wd) - 1
+				total := dayIdx + k
+				deltaDays = (total/5)*7 + total%5 - dayIdx
+			}
+		} else {
+			k := -int64(step)
+			switch wd {
+			case time.Sunday:
+				deltaDays = -(2 + ((k-1)/5)*7 + (k-1)%5)
+			case time.Saturday:
+				deltaDays = -(1 + ((k-1)/5)*7 + (k-1)%5)
+			default:
+				revIdx := 5 - int64(wd)
+				total := revIdx + k
+				deltaDays = -((total/5)*7 + total%5 - revIdx)
 			}
 		}
-		return cur
+		const maxSafeDays = 100000000
+		if deltaDays > maxSafeDays {
+			deltaDays = maxSafeDays
+		} else if deltaDays < -maxSafeDays {
+			deltaDays = -maxSafeDays
+		}
+		return t.AddDate(0, 0, int(deltaDays))
 	case SheetFillDateMonth:
 		return t.AddDate(0, step, 0)
 	case SheetFillDateYear:
@@ -534,20 +560,21 @@ func xlsxAdjustLocalCellRange(m, rng CellRange, shiftAxisRow bool, delta int) []
 	return out
 }
 
-// xlsxRewriteFormulaForRangeShift 在局部单元格区域右移、左移、下移或上移时精准重定向公式中的受影响引用
-// 入参: formula 原始公式字符串, curSheet 公式所属工作表名, targetSheet 发生移位的目标工作表名, rng 发生插入或删除的零基区域, shiftAxisRow true表示垂直下/上移，false表示水平右/左移, delta 正值表示插入移位，负值表示删除移位
-// 返回: string 重定向后的公式字符串
-func xlsxRewriteFormulaForRangeShift(formula, curSheet, targetSheet string, rng CellRange, shiftAxisRow bool, delta int) string {
-	return xlsxRewriteFormulaForRangeShiftWithSheets(formula, curSheet, targetSheet, nil, rng, shiftAxisRow, delta)
-}
-
 // xlsxRewriteFormulaForRangeShiftWithSheets 在携带工作簿表顺序列表的前提下按局部移位精准重定向同表、跨表、3D、整行与整列引用
 // 入参: formula 原始公式字符串, curSheet 公式所属工作表名, targetSheet 发生移位的目标工作表名, sheetNames 工作簿工作表顺序切片(可为空), rng 发生插入或删除的零基区域, shiftAxisRow true表示垂直下/上移，false表示水平右/左移, delta 正值表示插入移位，负值表示删除移位
 // 返回: string 重定向后的公式字符串
 func xlsxRewriteFormulaForRangeShiftWithSheets(formula, curSheet, targetSheet string, sheetNames []string, rng CellRange, shiftAxisRow bool, delta int) string {
+	return xlsxRewriteFormulaForRangeShiftWithSheetsCtx(formula, curSheet, targetSheet, sheetNames, rng, shiftAxisRow, delta, nil)
+}
+
+// xlsxRewriteFormulaForRangeShiftWithSheetsCtx 在保护局部变量、定义名称与受控超界坐标的前提下按局部移位重定向公式引用
+// 入参: formula 原始公式字符串, curSheet 公式所属工作表名, targetSheet 发生移位的目标工作表名, sheetNames 工作簿工作表顺序切片(可为空), rng 发生插入或删除的零基区域, shiftAxisRow true表示垂直下/上移，false表示水平右/左移, delta 正值表示插入移位，负值表示删除移位, ctx 引用改写上下文
+// 返回: string 重定向后的公式字符串
+func xlsxRewriteFormulaForRangeShiftWithSheetsCtx(formula, curSheet, targetSheet string, sheetNames []string, rng CellRange, shiftAxisRow bool, delta int, ctx *xlsxRefRewriteCtx) string {
 	if formula == "" || delta == 0 {
 		return formula
 	}
+	rctx := xlsxMergeRewriteCtxWithLocals(ctx, formula)
 	isSameSheet := strings.EqualFold(curSheet, targetSheet)
 	sheetMatchesTarget := func(spec string, is3D bool) bool {
 		if strings.ContainsRune(spec, '[') || strings.ContainsRune(spec, ']') {
@@ -599,11 +626,10 @@ func xlsxRewriteFormulaForRangeShiftWithSheets(formula, curSheet, targetSheet st
 			}
 			if delta > 0 {
 				if row >= rng.StartRow {
-					nr := row + delta
-					if nr > xlsxMaxRowIdx {
+					if row > math.MaxInt-delta {
 						return 0, 0, false
 					}
-					return nr, col, true
+					return row + delta, col, true
 				}
 				return row, col, true
 			}
@@ -621,11 +647,10 @@ func xlsxRewriteFormulaForRangeShiftWithSheets(formula, curSheet, targetSheet st
 		}
 		if delta > 0 {
 			if col >= rng.StartCol {
-				nc := col + delta
-				if nc > xlsxMaxColIdx {
+				if col > math.MaxInt-delta {
 					return 0, 0, false
 				}
-				return row, nc, true
+				return row, col + delta, true
 			}
 			return row, col, true
 		}
@@ -749,48 +774,80 @@ func xlsxRewriteFormulaForRangeShiftWithSheets(formula, curSheet, targetSheet st
 		if ref1, e1, ok1 := parseCellTok(formula, refStart); ok1 {
 			if e1 < n && formula[e1] == ':' {
 				if ref2, e2, ok2 := parseCellTok(formula, e1+1); ok2 {
-					if !targetMatch {
+					raw1 := formula[refStart:e1]
+					raw2 := formula[e1+1 : e2]
+					allow1 := xlsxRewriteCtxAllowSingleA1(rctx, raw1, ref1, sheetPrefix != "", true)
+					allow2 := xlsxRewriteCtxAllowSingleA1(rctx, raw2, ref2, false, true)
+					if !targetMatch || (!allow1 && !allow2) {
 						out.WriteString(formula[i:e2])
 						i = e2
 						continue
 					}
-					r1, c1, r2, c2 := ref1[0], ref1[1], ref2[0], ref2[1]
-					minR, maxR := min(r1, r2), max(r1, r2)
-					minC, maxC := min(c1, c2), max(c1, c2)
-					if shiftAxisRow {
-						if minC >= rng.StartCol && maxC <= rng.EndCol {
-							nr1, nr2, valid := xlsxAdjustAxisRangeForInsertDelete(r1, r2, rng.StartRow, delta, xlsxMaxRowIdx)
-							if !valid {
-								out.WriteString("#REF!")
+					if allow1 && allow2 {
+						r1, c1, r2, c2 := ref1[0], ref1[1], ref2[0], ref2[1]
+						minR, maxR := min(r1, r2), max(r1, r2)
+						minC, maxC := min(c1, c2), max(c1, c2)
+						if shiftAxisRow {
+							if minC >= rng.StartCol && maxC <= rng.EndCol {
+								nr1, nr2, valid := xlsxAdjustAxisRangeForInsertDelete(r1, r2, rng.StartRow, delta, math.MaxInt)
+								if !valid {
+									out.WriteString("#REF!")
+								} else {
+									out.WriteString(sheetPrefix)
+									out.WriteString(xlsxFormatA1Coord(nr1, c1, ref1[2], ref1[3]))
+									out.WriteByte(':')
+									out.WriteString(xlsxFormatA1Coord(nr2, c2, ref2[2], ref2[3]))
+								}
 							} else {
-								out.WriteString(sheetPrefix)
-								out.WriteString(xlsxFormatA1Coord(nr1, c1, ref1[2], ref1[3]))
-								out.WriteByte(':')
-								out.WriteString(xlsxFormatA1Coord(nr2, c2, ref2[2], ref2[3]))
+								out.WriteString(formula[i:e2])
 							}
 						} else {
-							out.WriteString(formula[i:e2])
-						}
-					} else {
-						if minR >= rng.StartRow && maxR <= rng.EndRow {
-							nc1, nc2, valid := xlsxAdjustAxisRangeForInsertDelete(c1, c2, rng.StartCol, delta, xlsxMaxColIdx)
-							if !valid {
-								out.WriteString("#REF!")
+							if minR >= rng.StartRow && maxR <= rng.EndRow {
+								nc1, nc2, valid := xlsxAdjustAxisRangeForInsertDelete(c1, c2, rng.StartCol, delta, math.MaxInt)
+								if !valid {
+									out.WriteString("#REF!")
+								} else {
+									out.WriteString(sheetPrefix)
+									out.WriteString(xlsxFormatA1Coord(r1, nc1, ref1[2], ref1[3]))
+									out.WriteByte(':')
+									out.WriteString(xlsxFormatA1Coord(r2, nc2, ref2[2], ref2[3]))
+								}
 							} else {
-								out.WriteString(sheetPrefix)
-								out.WriteString(xlsxFormatA1Coord(r1, nc1, ref1[2], ref1[3]))
-								out.WriteByte(':')
-								out.WriteString(xlsxFormatA1Coord(r2, nc2, ref2[2], ref2[3]))
+								out.WriteString(formula[i:e2])
 							}
-						} else {
-							out.WriteString(formula[i:e2])
 						}
+						i = e2
+						continue
 					}
+					res1 := raw1
+					if allow1 {
+						nr1, nc1, okS1 := shiftCoord(ref1[0], ref1[1])
+						if !okS1 {
+							out.WriteString("#REF!")
+							i = e2
+							continue
+						}
+						res1 = xlsxFormatA1Coord(nr1, nc1, ref1[2], ref1[3])
+					}
+					res2 := raw2
+					if allow2 {
+						nr2, nc2, okS2 := shiftCoord(ref2[0], ref2[1])
+						if !okS2 {
+							out.WriteString("#REF!")
+							i = e2
+							continue
+						}
+						res2 = xlsxFormatA1Coord(nr2, nc2, ref2[2], ref2[3])
+					}
+					out.WriteString(sheetPrefix)
+					out.WriteString(res1)
+					out.WriteByte(':')
+					out.WriteString(res2)
 					i = e2
 					continue
 				}
 			}
-			if !targetMatch {
+			if !targetMatch || !xlsxRewriteCtxAllowSingleA1(rctx, formula[refStart:e1], ref1, sheetPrefix != "", false) {
 				out.WriteString(formula[i:e1])
 				i = e1
 				continue
@@ -807,8 +864,10 @@ func xlsxRewriteFormulaForRangeShiftWithSheets(formula, curSheet, targetSheet st
 		}
 		if col1, abs1, e1, ok1 := xlsxParseColOnlyAt(formula, refStart); ok1 && e1 < n && formula[e1] == ':' {
 			if col2, abs2, e2, ok2 := xlsxParseColOnlyAt(formula, e1+1); ok2 && !isBadTail(formula, e2) {
-				if targetMatch && !shiftAxisRow {
-					nc1, nc2, valid := xlsxAdjustAxisRangeForInsertDelete(col1, col2, rng.StartCol, delta, xlsxMaxColIdx)
+				prot1 := xlsxRewriteCtxIsProtectedAxisName(rctx, formula[refStart:e1], abs1, sheetPrefix != "")
+				prot2 := xlsxRewriteCtxIsProtectedAxisName(rctx, formula[e1+1:e2], abs2, false)
+				if targetMatch && !shiftAxisRow && !prot1 && !prot2 {
+					nc1, nc2, valid := xlsxAdjustAxisRangeForInsertDelete(col1, col2, rng.StartCol, delta, math.MaxInt)
 					if !valid {
 						out.WriteString("#REF!")
 					} else {
@@ -827,7 +886,7 @@ func xlsxRewriteFormulaForRangeShiftWithSheets(formula, curSheet, targetSheet st
 		if row1, abs1, e1, ok1 := xlsxParseRowOnlyAt(formula, refStart); ok1 && e1 < n && formula[e1] == ':' {
 			if row2, abs2, e2, ok2 := xlsxParseRowOnlyAt(formula, e1+1); ok2 && !isBadTail(formula, e2) {
 				if targetMatch && shiftAxisRow {
-					nr1, nr2, valid := xlsxAdjustAxisRangeForInsertDelete(row1, row2, rng.StartRow, delta, xlsxMaxRowIdx)
+					nr1, nr2, valid := xlsxAdjustAxisRangeForInsertDelete(row1, row2, rng.StartRow, delta, math.MaxInt)
 					if !valid {
 						out.WriteString("#REF!")
 					} else {
@@ -997,13 +1056,8 @@ func xlsxRewriteTableStructuredFormula(formula string, sameSheet bool, tbl Sheet
 		if want == "" {
 			return -1
 		}
-		for ci, cd := range tbl.ColumnDefs {
+		for ci, cd := range tbl.Columns {
 			if strings.ToLower(strings.TrimSpace(cd.Name)) == want {
-				return tbl.Ref.StartCol + ci
-			}
-		}
-		for ci, cn := range tbl.Columns {
-			if strings.ToLower(strings.TrimSpace(cn)) == want {
 				return tbl.Ref.StartCol + ci
 			}
 		}
@@ -1106,7 +1160,7 @@ func xlsxRewriteTableStructuredFormula(formula string, sameSheet bool, tbl Sheet
 			if tbl.TotalsRowCount > 1 {
 				totStart = tbl.Ref.EndRow - tbl.TotalsRowCount + 1
 			}
-			rMin, rMax := xlsxMaxRowIdx+1, -1
+			rMin, rMax := math.MaxInt, -1
 			if hasHeaders && hdrRows > 0 {
 				rMin = min(rMin, tbl.Ref.StartRow)
 				rMax = max(rMax, hrEnd)
@@ -1232,11 +1286,8 @@ func xlsxRewriteFormulaForDeletedTableColumn(formula string, sameSheet bool, tbl
 		if idx < 0 || idx >= nCols {
 			return ""
 		}
-		if idx < len(tbl.ColumnDefs) && strings.TrimSpace(tbl.ColumnDefs[idx].Name) != "" {
-			return tbl.ColumnDefs[idx].Name
-		}
 		if idx < len(tbl.Columns) {
-			return tbl.Columns[idx]
+			return tbl.Columns[idx].Name
 		}
 		return ""
 	}
@@ -1730,53 +1781,6 @@ func xlsxSubtotalFuncLabel(fn SheetSubtotalFunc) string {
 	}
 }
 
-// xlsxProjectRichValueToFlatFields 将结构化富值中的顶层标量字段投影为兼容扁平字符串映射
-// 入参: rv 结构化富值指针
-// 返回: map[string]string 扁平字段键值表
-func xlsxProjectRichValueToFlatFields(rv *CellRichValue) map[string]string {
-	if rv == nil {
-		return nil
-	}
-	out := make(map[string]string, len(rv.Fields)+3)
-	for k, v := range rv.Fields {
-		switch x := v.(type) {
-		case string:
-			out[k] = x
-		case int:
-			out[k] = strconv.Itoa(x)
-		case int64:
-			out[k] = strconv.FormatInt(x, 10)
-		case float64:
-			out[k] = strconv.FormatFloat(x, 'g', 15, 64)
-		case bool:
-			if x {
-				out[k] = "TRUE"
-			} else {
-				out[k] = "FALSE"
-			}
-		case *CellRichValue:
-			if x != nil && x.DisplayText != "" {
-				out[k] = x.DisplayText
-			}
-		}
-	}
-	if rv.IsError {
-		if rv.ErrorCode != "" {
-			out["_ErrorCode"] = rv.ErrorCode
-		}
-		if rv.ErrorMessage != "" {
-			out["_ErrorMessage"] = rv.ErrorMessage
-		}
-		if rv.ErrorSubType != "" {
-			out["_ErrorSubType"] = rv.ErrorSubType
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
 // xlsxExtractPivotChartSeries 从透视表已刷新的单元格结果区域提取透视图分类标签、系列名称、数值与精确公式引用
 // 入参: ptSheet 透视表所在工作表, pt 透视表指针
 // 返回: []ChartSeries 提取得到的图表系列切片
@@ -2087,10 +2091,19 @@ func (r *CellRange) Offset(dRow, dCol int) *CellRange {
 	if r == nil {
 		return nil
 	}
-	sr := max(0, min(xlsxMaxRowIdx, r.StartRow+dRow))
-	sc := max(0, min(xlsxMaxColIdx, r.StartCol+dCol))
-	er := max(sr, min(xlsxMaxRowIdx, r.EndRow+dRow))
-	ec := max(sc, min(xlsxMaxColIdx, r.EndCol+dCol))
+	clampAdd := func(base, delta int) int {
+		if delta > 0 && base > math.MaxInt-delta {
+			return math.MaxInt
+		}
+		if delta < 0 && base < -delta {
+			return 0
+		}
+		return max(0, base+delta)
+	}
+	sr := clampAdd(r.StartRow, dRow)
+	sc := clampAdd(r.StartCol, dCol)
+	er := max(sr, clampAdd(r.EndRow, dRow))
+	ec := max(sc, clampAdd(r.EndCol, dCol))
 	return &CellRange{StartRow: sr, StartCol: sc, EndRow: er, EndCol: ec, sheet: r.sheet}
 }
 
@@ -2107,9 +2120,17 @@ func (r *CellRange) Resize(rows, cols int) *CellRange {
 	if cols <= 0 {
 		cols = r.ColCount()
 	}
-	er := min(xlsxMaxRowIdx, r.StartRow+max(1, rows)-1)
-	ec := min(xlsxMaxColIdx, r.StartCol+max(1, cols)-1)
-	return &CellRange{StartRow: r.StartRow, StartCol: r.StartCol, EndRow: er, EndCol: ec, sheet: r.sheet}
+	rSpan := max(1, rows) - 1
+	cSpan := max(1, cols) - 1
+	er := math.MaxInt
+	if rSpan <= math.MaxInt-max(0, r.StartRow) {
+		er = max(0, r.StartRow) + rSpan
+	}
+	ec := math.MaxInt
+	if cSpan <= math.MaxInt-max(0, r.StartCol) {
+		ec = max(0, r.StartCol) + cSpan
+	}
+	return &CellRange{StartRow: max(0, r.StartRow), StartCol: max(0, r.StartCol), EndRow: er, EndCol: ec, sheet: r.sheet}
 }
 
 // End 模拟Excel Ctrl+方向键从区域左上角沿指定方向跳跃至连续数据块或非空边界单元格
@@ -2140,7 +2161,7 @@ func (r *CellRange) End(dir CellRangeDirection) *CellRange {
 		return !xlsxRangeIsCellEmpty(s.Cell(row, col))
 	}
 	inBounds := func(row, col int) bool {
-		if row < 0 || col < 0 || row > xlsxMaxRowIdx || col > xlsxMaxColIdx {
+		if row < 0 || col < 0 {
 			return false
 		}
 		if dr > 0 && row > maxR {
@@ -2180,32 +2201,92 @@ func (r *CellRange) End(dir CellRangeDirection) *CellRange {
 // 入参: kind 特殊单元格语义类别
 // 返回: []*CellRange 命中的单格CellRange切片
 func (r *CellRange) SpecialCells(kind CellSpecialType) []*CellRange {
-	if r == nil || r.sheet == nil {
+	if r == nil || r.sheet == nil || r.StartRow < 0 || r.StartCol < 0 || r.EndRow < r.StartRow || r.EndCol < r.StartCol {
 		return nil
 	}
 	s := r.sheet
+	if kind == CellSpecialConstants || kind == CellSpecialFormulas || kind == CellSpecialErrors {
+		type pos struct {
+			row int
+			col int
+		}
+		var hits []pos
+		for row, cols := range s.Rows {
+			if row < r.StartRow || row > r.EndRow {
+				continue
+			}
+			for col, cell := range cols {
+				if col < r.StartCol || col > r.EndCol {
+					continue
+				}
+				match := false
+				switch kind {
+				case CellSpecialConstants:
+					match = !xlsxRangeIsCellEmpty(cell) && cell.Formula == ""
+				case CellSpecialFormulas:
+					match = cell.Formula != ""
+				case CellSpecialErrors:
+					match = cell.Type == CellError
+				}
+				if match {
+					hits = append(hits, pos{row: row, col: col})
+				}
+			}
+		}
+		sort.Slice(hits, func(i, j int) bool {
+			if hits[i].row != hits[j].row {
+				return hits[i].row < hits[j].row
+			}
+			return hits[i].col < hits[j].col
+		})
+		out := make([]*CellRange, len(hits))
+		for i, h := range hits {
+			out[i] = &CellRange{StartRow: h.row, StartCol: h.col, EndRow: h.row, EndCol: h.col, sheet: s}
+		}
+		return out
+	}
+	sr, sc, er, ec := r.StartRow, r.StartCol, r.EndRow, r.EndCol
+	rowSpan := uint64(er-sr) + 1
+	colSpan := uint64(ec-sc) + 1
+	hi, total := bits.Mul64(rowSpan, colSpan)
+	if hi != 0 || total >= xlsxRangeDenseTriggerCells {
+		used := s.UsedRange()
+		if used == nil {
+			return nil
+		}
+		sr = max(sr, used.StartRow)
+		sc = max(sc, used.StartCol)
+		er = min(er, used.EndRow)
+		ec = min(ec, used.EndCol)
+		if er < sr || ec < sc {
+			return nil
+		}
+		rowSpan = uint64(er-sr) + 1
+		colSpan = uint64(ec-sc) + 1
+		hi, total = bits.Mul64(rowSpan, colSpan)
+		if hi != 0 || total > xlsxRangeMaxDenseCells {
+			return nil
+		}
+	}
 	var out []*CellRange
-	for row := r.StartRow; row <= r.EndRow; row++ {
+	for row := sr; row <= er; row++ {
 		if kind == CellSpecialVisible && s.HiddenRows[row] {
 			continue
 		}
-		for col := r.StartCol; col <= r.EndCol; col++ {
+		rowCells := s.Rows[row]
+		for col := sc; col <= ec; col++ {
 			if kind == CellSpecialVisible && s.HiddenCols[col] {
 				continue
 			}
-			cell := s.Cell(row, col)
 			match := false
-			switch kind {
-			case CellSpecialBlanks:
-				match = xlsxRangeIsCellEmpty(cell)
-			case CellSpecialConstants:
-				match = !xlsxRangeIsCellEmpty(cell) && cell.Formula == ""
-			case CellSpecialFormulas:
-				match = cell.Formula != ""
-			case CellSpecialErrors:
-				match = cell.Type == CellError
-			case CellSpecialVisible:
+			if kind == CellSpecialVisible {
 				match = true
+			} else if kind == CellSpecialBlanks {
+				if rowCells == nil {
+					match = true
+				} else {
+					match = xlsxRangeIsCellEmpty(rowCells[col])
+				}
 			}
 			if match {
 				out = append(out, &CellRange{StartRow: row, StartCol: col, EndRow: row, EndCol: col, sheet: s})
@@ -2218,17 +2299,58 @@ func (r *CellRange) SpecialCells(kind CellSpecialType) []*CellRange {
 // Values 读取当前区域内全部单元格的二维Go原生值矩阵
 // 返回: [][]any 按行优先排列的二维值矩阵
 func (r *CellRange) Values() [][]any {
-	if r == nil || r.sheet == nil || r.EndRow < r.StartRow || r.EndCol < r.StartCol {
+	if r == nil || r.sheet == nil || r.StartRow < 0 || r.StartCol < 0 || r.EndRow < r.StartRow || r.EndCol < r.StartCol {
 		return nil
 	}
-	rows := r.EndRow - r.StartRow + 1
-	cols := r.EndCol - r.StartCol + 1
+	sr, sc, er, ec := r.StartRow, r.StartCol, r.EndRow, r.EndCol
+	rowSpan := uint64(er-sr) + 1
+	colSpan := uint64(ec-sc) + 1
+	hi, total := bits.Mul64(rowSpan, colSpan)
+	if hi != 0 || total >= xlsxRangeDenseTriggerCells {
+		maxR, maxC := -1, -1
+		for row, cols := range r.sheet.Rows {
+			if row < sr || row > er || len(cols) == 0 {
+				continue
+			}
+			for col, cell := range cols {
+				if col < sc || col > ec {
+					continue
+				}
+				if xlsxRangeIsCellEmpty(cell) && cell.Style == nil {
+					continue
+				}
+				if row > maxR {
+					maxR = row
+				}
+				if col > maxC {
+					maxC = col
+				}
+			}
+		}
+		if maxR < sr || maxC < sc {
+			return nil
+		}
+		er = min(er, maxR)
+		ec = min(ec, maxC)
+		rowSpan = uint64(er-sr) + 1
+		colSpan = uint64(ec-sc) + 1
+		hi, total = bits.Mul64(rowSpan, colSpan)
+		if hi != 0 || total > xlsxRangeMaxDenseCells {
+			return nil
+		}
+	}
+	rows := int(rowSpan)
+	cols := int(colSpan)
 	date1904 := r.sheet.isDate1904()
 	out := make([][]any, rows)
 	for i := 0; i < rows; i++ {
 		rowVals := make([]any, cols)
-		for j := 0; j < cols; j++ {
-			rowVals[j] = xlsxRangeCellToGoVal(r.sheet.Cell(r.StartRow+i, r.StartCol+j), date1904)
+		if rowCells := r.sheet.Rows[sr+i]; len(rowCells) > 0 {
+			for col, cell := range rowCells {
+				if col >= sc && col <= ec {
+					rowVals[col-sc] = xlsxRangeCellToGoVal(cell, date1904)
+				}
+			}
 		}
 		out[i] = rowVals
 	}
@@ -2237,21 +2359,24 @@ func (r *CellRange) Values() [][]any {
 
 // SetValues 按行优先将二维值矩阵批量写入当前区域（超出区域边界的行列自动截断）
 // 入参: vals 二维值矩阵
-// 返回: error 空区域或空工作表错误
+// 返回: error 空区域、坐标非法或空工作表错误
 func (r *CellRange) SetValues(vals [][]any) error {
 	if r == nil || r.sheet == nil {
 		return fmt.Errorf("%w: range", ErrNilArgument)
 	}
+	if r.StartRow < 0 || r.StartCol < 0 || r.EndRow < r.StartRow || r.EndCol < r.StartCol {
+		return fmt.Errorf("%w: range", ErrOutOfRange)
+	}
 	for i, rowVals := range vals {
-		row := r.StartRow + i
-		if row > r.EndRow || row > xlsxMaxRowIdx {
+		if i > r.EndRow-r.StartRow {
 			break
 		}
+		row := r.StartRow + i
 		for j, v := range rowVals {
-			col := r.StartCol + j
-			if col > r.EndCol || col > xlsxMaxColIdx {
+			if j > r.EndCol-r.StartCol {
 				break
 			}
+			col := r.StartCol + j
 			r.sheet.SetCellValue(row, col, v)
 		}
 	}
@@ -2270,10 +2395,13 @@ func (r *CellRange) SetStyle(style *CellStyle) error {
 
 // SetBorder 为当前区域按指定边位集合批量设置单元格边框（缺省sides时默认应用全部内外边框）
 // 入参: border 边框线型与颜色定义, sides 可选目标边位列表
-// 返回: error 空区域或空工作表错误
+// 返回: error 空区域、坐标非法或空工作表错误
 func (r *CellRange) SetBorder(border CellBorder, sides ...CellBorderSide) error {
 	if r == nil || r.sheet == nil {
 		return fmt.Errorf("%w: range", ErrNilArgument)
+	}
+	if r.StartRow < 0 || r.StartCol < 0 || r.EndRow < r.StartRow || r.EndCol < r.StartCol {
+		return fmt.Errorf("%w: border range", ErrOutOfRange)
 	}
 	if len(sides) == 0 {
 		sides = []CellBorderSide{CellBorderAll}
@@ -2297,49 +2425,113 @@ func (r *CellRange) SetBorder(border CellBorder, sides ...CellBorderSide) error 
 			hasTop, hasRight, hasBottom, hasLeft, hasInside = true, true, true, true, true
 		}
 	}
-	for row := r.StartRow; row <= r.EndRow; row++ {
-		for col := r.StartCol; col <= r.EndCol; col++ {
-			var mask uint8
-			if (row == r.StartRow && hasTop) || (row > r.StartRow && hasInside) {
-				mask |= 1 << 0
+	applyCell := func(row, col, sr, sc, er, ec int) {
+		var mask uint8
+		if (row == sr && hasTop) || (row > sr && hasInside) {
+			mask |= 1 << 0
+		}
+		if (col == ec && hasRight) || (col < ec && hasInside) {
+			mask |= 1 << 1
+		}
+		if (row == er && hasBottom) || (row < er && hasInside) {
+			mask |= 1 << 2
+		}
+		if (col == sc && hasLeft) || (col > sc && hasInside) {
+			mask |= 1 << 3
+		}
+		if mask == 0 {
+			return
+		}
+		var st *CellStyle
+		if eff := r.sheet.effectiveCellStyle(row, col); eff != nil {
+			st = eff.Clone()
+		} else {
+			st = &CellStyle{}
+		}
+		for i := 0; i < 4; i++ {
+			if mask&(1<<uint(i)) != 0 {
+				st.Borders[i] = xlsxCloneBorder(&border)
 			}
-			if (col == r.EndCol && hasRight) || (col < r.EndCol && hasInside) {
-				mask |= 1 << 1
-			}
-			if (row == r.EndRow && hasBottom) || (row < r.EndRow && hasInside) {
-				mask |= 1 << 2
-			}
-			if (col == r.StartCol && hasLeft) || (col > r.StartCol && hasInside) {
-				mask |= 1 << 3
-			}
-			if mask == 0 {
+		}
+		r.sheet.SetCellStyle(row, col, st)
+	}
+	sr, sc, er, ec := r.StartRow, r.StartCol, r.EndRow, r.EndCol
+	rowSpan := uint64(er-sr) + 1
+	colSpan := uint64(ec-sc) + 1
+	hi, total := bits.Mul64(rowSpan, colSpan)
+	if hi != 0 || total >= xlsxRangeDenseTriggerCells {
+		var rows []int
+		for row, cols := range r.sheet.Rows {
+			if row < sr || row > er || len(cols) == 0 {
 				continue
 			}
-			var st *CellStyle
-			if eff := r.sheet.effectiveCellStyle(row, col); eff != nil {
-				st = eff.Clone()
-			} else {
-				st = &CellStyle{}
-			}
-			for i := 0; i < 4; i++ {
-				if mask&(1<<uint(i)) != 0 {
-					st.Borders[i] = xlsxCloneBorder(&border)
+			hasAny := false
+			for col := range cols {
+				if col >= sc && col <= ec {
+					hasAny = true
+					break
 				}
 			}
-			r.sheet.SetCellStyle(row, col, st)
+			if hasAny {
+				rows = append(rows, row)
+			}
+		}
+		sort.Ints(rows)
+		for _, row := range rows {
+			cols := r.sheet.Rows[row]
+			var colKeys []int
+			for col := range cols {
+				if col >= sc && col <= ec {
+					colKeys = append(colKeys, col)
+				}
+			}
+			sort.Ints(colKeys)
+			for _, col := range colKeys {
+				applyCell(row, col, sr, sc, er, ec)
+			}
+		}
+		return nil
+	}
+	for row := sr; row <= er; row++ {
+		for col := sc; col <= ec; col++ {
+			applyCell(row, col, sr, sc, er, ec)
 		}
 	}
 	return nil
 }
 
-// Clear 清除当前区域内所有单元格的值、公式、富文本、超链接与样式
-// 返回: error 空区域或空工作表错误
+// Clear 清除当前区域内所有单元格的值、公式、富文本、超链接与样式（稀疏遍历跳过空行列防整列OOM）
+// 返回: error 空区域、坐标非法或空工作表错误
 func (r *CellRange) Clear() error {
 	if r == nil || r.sheet == nil {
 		return fmt.Errorf("%w: range", ErrNilArgument)
 	}
-	for row := r.StartRow; row <= r.EndRow; row++ {
-		for col := r.StartCol; col <= r.EndCol; col++ {
+	if r.StartRow < 0 || r.StartCol < 0 || r.EndRow < r.StartRow || r.EndCol < r.StartCol {
+		return fmt.Errorf("%w: clear range", ErrOutOfRange)
+	}
+	if len(r.sheet.Rows) == 0 {
+		return nil
+	}
+	var rows []int
+	for row, cols := range r.sheet.Rows {
+		if row >= r.StartRow && row <= r.EndRow && len(cols) > 0 {
+			rows = append(rows, row)
+		}
+	}
+	sort.Ints(rows)
+	for _, row := range rows {
+		cols := r.sheet.Rows[row]
+		if len(cols) == 0 {
+			continue
+		}
+		var colKeys []int
+		for col := range cols {
+			if col >= r.StartCol && col <= r.EndCol {
+				colKeys = append(colKeys, col)
+			}
+		}
+		sort.Ints(colKeys)
+		for _, col := range colKeys {
 			_ = r.sheet.ClearCell(row, col)
 		}
 	}
@@ -2395,54 +2587,97 @@ func (r *CellRange) PasteSpecial(dst *CellRange, opts PasteSpecialOptions) error
 	if r == nil || r.sheet == nil || dst == nil || dst.sheet == nil {
 		return fmt.Errorf("%w: range", ErrNilArgument)
 	}
-	srcSheet := r.sheet
-	dstSheet := dst.sheet
-	rows := r.EndRow - r.StartRow + 1
-	cols := r.EndCol - r.StartCol + 1
-	if rows <= 0 || cols <= 0 {
+	if r.StartRow < 0 || r.StartCol < 0 || r.EndRow < r.StartRow || r.EndCol < r.StartCol {
 		return fmt.Errorf("%w: source range", ErrOutOfRange)
 	}
-	masters := xlsxCollectSharedFormulaMasters(srcSheet)
-	snap := make([][]Cell, rows)
-	for i := 0; i < rows; i++ {
-		snap[i] = make([]Cell, cols)
-		for j := 0; j < cols; j++ {
-			c0 := xlsxCloneCell(srcSheet.Cell(r.StartRow+i, r.StartCol+j))
-			if resolved, wasShared := xlsxResolveSharedCellFormula(masters, r.StartRow+i, r.StartCol+j, c0); resolved != "" && wasShared {
-				c0.Formula = resolved
-			}
-			snap[i][j] = c0
-		}
-	}
-	outRows, outCols := rows, cols
-	if opts.Transpose {
-		outRows, outCols = cols, rows
-	}
-	if dst.StartRow+outRows-1 > xlsxMaxRowIdx || dst.StartCol+outCols-1 > xlsxMaxColIdx {
+	if dst.StartRow < 0 || dst.StartCol < 0 {
 		return fmt.Errorf("%w: destination range", ErrOutOfRange)
 	}
-	for i := 0; i < outRows; i++ {
-		for j := 0; j < outCols; j++ {
-			si, sj := i, j
-			if opts.Transpose {
-				si, sj = j, i
-			}
-			sc := snap[si][sj]
-			if opts.SkipBlanks && xlsxRangeIsCellEmpty(sc) {
+	srcSheet := r.sheet
+	dstSheet := dst.sheet
+	rowDiff := r.EndRow - r.StartRow
+	colDiff := r.EndCol - r.StartCol
+	outRowDiff, outColDiff := rowDiff, colDiff
+	if opts.Transpose {
+		outRowDiff, outColDiff = colDiff, rowDiff
+	}
+	if outRowDiff > math.MaxInt-dst.StartRow || outColDiff > math.MaxInt-dst.StartCol {
+		return fmt.Errorf("%w: destination range", ErrOutOfRange)
+	}
+	dstEndRow := dst.StartRow + outRowDiff
+	dstEndCol := dst.StartCol + outColDiff
+	masters := xlsxCollectSharedFormulaMasters(srcSheet)
+	type relPos struct {
+		r int
+		c int
+	}
+	snapMap := make(map[relPos]Cell)
+	var snapKeys []relPos
+	for row, cols := range srcSheet.Rows {
+		if row < r.StartRow || row > r.EndRow || len(cols) == 0 {
+			continue
+		}
+		for col, rawCell := range cols {
+			if col < r.StartCol || col > r.EndCol {
 				continue
 			}
-			tr := dst.StartRow + i
-			tc := dst.StartCol + j
-			dc := dstSheet.Cell(tr, tc)
-			switch opts.Mode {
-			case SheetPasteFormats:
-				if sc.Style != nil {
-					dstSheet.SetCellStyle(tr, tc, sc.Style.Clone())
+			c0 := xlsxCloneCell(rawCell)
+			if resolved, wasShared := xlsxResolveSharedCellFormula(masters, row, col, c0); resolved != "" && wasShared {
+				c0.Formula = resolved
+			}
+			rp := relPos{r: row - r.StartRow, c: col - r.StartCol}
+			snapMap[rp] = c0
+			snapKeys = append(snapKeys, rp)
+		}
+	}
+	sort.Slice(snapKeys, func(i, j int) bool {
+		if snapKeys[i].r != snapKeys[j].r {
+			return snapKeys[i].r < snapKeys[j].r
+		}
+		return snapKeys[i].c < snapKeys[j].c
+	})
+	applyOne := func(si, sj, tr, tc int, sc Cell) {
+		if opts.SkipBlanks && xlsxRangeIsCellEmpty(sc) {
+			return
+		}
+		dc := dstSheet.Cell(tr, tc)
+		switch opts.Mode {
+		case SheetPasteFormats:
+			if sc.Style != nil {
+				dstSheet.SetCellStyle(tr, tc, sc.Style.Clone())
+			} else {
+				dstSheet.SetCellStyle(tr, tc, nil)
+			}
+		case SheetPasteValues, SheetPasteValuesAndNumberFormats:
+			var next Cell
+			if res, errCode, okOp := xlsxApplyPasteOp(dc, sc, opts.Operation); okOp {
+				if errCode != "" {
+					next = Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIdx: -1}
 				} else {
-					dstSheet.SetCellStyle(tr, tc, nil)
+					raw := strconv.FormatFloat(res, 'g', 15, 64)
+					next = Cell{Type: CellNumber, Raw: raw, Text: raw, FormulaSharedIdx: -1}
 				}
-			case SheetPasteValues, SheetPasteValuesAndNumberFormats:
-				var next Cell
+			} else {
+				next = xlsxCloneCell(sc)
+				next.Formula = ""
+				xlsxResetClonedFormulaMeta(&next)
+			}
+			if dc.Style != nil {
+				next.Style = dc.Style.Clone()
+			} else {
+				next.Style = nil
+			}
+			if opts.Mode == SheetPasteValuesAndNumberFormats && sc.Style != nil && (sc.Style.NumFmt != "" || sc.Style.NumFmtID > 0) {
+				if next.Style == nil {
+					next.Style = &CellStyle{}
+				}
+				next.Style.NumFmt = sc.Style.NumFmt
+				next.Style.NumFmtID = sc.Style.NumFmtID
+			}
+			dstSheet.SetCell(tr, tc, next)
+		case SheetPasteFormulas, SheetPasteFormulasAndNumberFormats:
+			var next Cell
+			if opts.Operation != SheetPasteOpNone && sc.Formula == "" {
 				if res, errCode, okOp := xlsxApplyPasteOp(dc, sc, opts.Operation); okOp {
 					if errCode != "" {
 						next = Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIdx: -1}
@@ -2452,84 +2687,98 @@ func (r *CellRange) PasteSpecial(dst *CellRange, opts PasteSpecialOptions) error
 					}
 				} else {
 					next = xlsxCloneCell(sc)
-					next.Formula = ""
 					xlsxResetClonedFormulaMeta(&next)
 				}
-				if dc.Style != nil {
-					next.Style = dc.Style.Clone()
-				} else {
-					next.Style = nil
+			} else {
+				next = xlsxCloneCell(sc)
+				xlsxResetClonedFormulaMeta(&next)
+				if next.Formula != "" {
+					dr := tr - (r.StartRow + si)
+					dcOff := tc - (r.StartCol + sj)
+					next.Formula = xlsxShiftFormulaWithCtx(next.Formula, dr, dcOff, xlsxBuildRefRewriteCtx(r.sheet.wb, r.sheet, 0, 0, false))
 				}
-				if opts.Mode == SheetPasteValuesAndNumberFormats && sc.Style != nil && (sc.Style.NumFmt != "" || sc.Style.NumFmtID > 0) {
-					if next.Style == nil {
-						next.Style = &CellStyle{}
-					}
-					next.Style.NumFmt = sc.Style.NumFmt
-					next.Style.NumFmtID = sc.Style.NumFmtID
+			}
+			if dc.Style != nil {
+				next.Style = dc.Style.Clone()
+			} else {
+				next.Style = nil
+			}
+			if opts.Mode == SheetPasteFormulasAndNumberFormats && sc.Style != nil && (sc.Style.NumFmt != "" || sc.Style.NumFmtID > 0) {
+				if next.Style == nil {
+					next.Style = &CellStyle{}
 				}
-				dstSheet.SetCell(tr, tc, next)
-			case SheetPasteFormulas, SheetPasteFormulasAndNumberFormats:
-				var next Cell
-				if opts.Operation != SheetPasteOpNone && sc.Formula == "" {
-					if res, errCode, okOp := xlsxApplyPasteOp(dc, sc, opts.Operation); okOp {
-						if errCode != "" {
-							next = Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIdx: -1}
-						} else {
-							raw := strconv.FormatFloat(res, 'g', 15, 64)
-							next = Cell{Type: CellNumber, Raw: raw, Text: raw, FormulaSharedIdx: -1}
-						}
+				next.Style.NumFmt = sc.Style.NumFmt
+				next.Style.NumFmtID = sc.Style.NumFmtID
+			}
+			dstSheet.SetCell(tr, tc, next)
+		default:
+			var next Cell
+			if opts.Operation != SheetPasteOpNone && sc.Formula == "" {
+				if res, errCode, okOp := xlsxApplyPasteOp(dc, sc, opts.Operation); okOp {
+					if errCode != "" {
+						next = Cell{Type: CellError, Raw: errCode, Text: errCode, Style: sc.Style.Clone(), FormulaSharedIdx: -1}
 					} else {
-						next = xlsxCloneCell(sc)
-						xlsxResetClonedFormulaMeta(&next)
+						raw := strconv.FormatFloat(res, 'g', 15, 64)
+						next = Cell{Type: CellNumber, Raw: raw, Text: raw, Style: sc.Style.Clone(), FormulaSharedIdx: -1}
 					}
 				} else {
 					next = xlsxCloneCell(sc)
 					xlsxResetClonedFormulaMeta(&next)
-					if next.Formula != "" {
-						dr := tr - (r.StartRow + si)
-						dcOff := tc - (r.StartCol + sj)
-						next.Formula = xlsxShiftFormula(next.Formula, dr, dcOff)
-					}
 				}
-				if dc.Style != nil {
-					next.Style = dc.Style.Clone()
-				} else {
-					next.Style = nil
+			} else {
+				next = xlsxCloneCell(sc)
+				xlsxResetClonedFormulaMeta(&next)
+				if next.Formula != "" {
+					dr := tr - (r.StartRow + si)
+					dcOff := tc - (r.StartCol + sj)
+					next.Formula = xlsxShiftFormulaWithCtx(next.Formula, dr, dcOff, xlsxBuildRefRewriteCtx(r.sheet.wb, r.sheet, 0, 0, false))
 				}
-				if opts.Mode == SheetPasteFormulasAndNumberFormats && sc.Style != nil && (sc.Style.NumFmt != "" || sc.Style.NumFmtID > 0) {
-					if next.Style == nil {
-						next.Style = &CellStyle{}
-					}
-					next.Style.NumFmt = sc.Style.NumFmt
-					next.Style.NumFmtID = sc.Style.NumFmtID
+			}
+			dstSheet.SetCell(tr, tc, next)
+		}
+	}
+	if !opts.SkipBlanks {
+		var clearTargets []relPos
+		for tr, cols := range dstSheet.Rows {
+			if tr < dst.StartRow || tr > dstEndRow || len(cols) == 0 {
+				continue
+			}
+			for tc := range cols {
+				if tc < dst.StartCol || tc > dstEndCol {
+					continue
 				}
-				dstSheet.SetCell(tr, tc, next)
-			default:
-				var next Cell
-				if opts.Operation != SheetPasteOpNone && sc.Formula == "" {
-					if res, errCode, okOp := xlsxApplyPasteOp(dc, sc, opts.Operation); okOp {
-						if errCode != "" {
-							next = Cell{Type: CellError, Raw: errCode, Text: errCode, Style: sc.Style.Clone(), FormulaSharedIdx: -1}
-						} else {
-							raw := strconv.FormatFloat(res, 'g', 15, 64)
-							next = Cell{Type: CellNumber, Raw: raw, Text: raw, Style: sc.Style.Clone(), FormulaSharedIdx: -1}
-						}
-					} else {
-						next = xlsxCloneCell(sc)
-						xlsxResetClonedFormulaMeta(&next)
-					}
-				} else {
-					next = xlsxCloneCell(sc)
-					xlsxResetClonedFormulaMeta(&next)
-					if next.Formula != "" {
-						dr := tr - (r.StartRow + si)
-						dcOff := tc - (r.StartCol + sj)
-						next.Formula = xlsxShiftFormula(next.Formula, dr, dcOff)
-					}
+				di, dj := tr-dst.StartRow, tc-dst.StartCol
+				si, sj := di, dj
+				if opts.Transpose {
+					si, sj = dj, di
 				}
-				dstSheet.SetCell(tr, tc, next)
+				if _, exists := snapMap[relPos{r: si, c: sj}]; !exists {
+					clearTargets = append(clearTargets, relPos{r: tr, c: tc})
+				}
 			}
 		}
+		sort.Slice(clearTargets, func(i, j int) bool {
+			if clearTargets[i].r != clearTargets[j].r {
+				return clearTargets[i].r < clearTargets[j].r
+			}
+			return clearTargets[i].c < clearTargets[j].c
+		})
+		emptyCell := Cell{Type: CellEmpty, FormulaSharedIdx: -1}
+		for _, t := range clearTargets {
+			di, dj := t.r-dst.StartRow, t.c-dst.StartCol
+			si, sj := di, dj
+			if opts.Transpose {
+				si, sj = dj, di
+			}
+			applyOne(si, sj, t.r, t.c, emptyCell)
+		}
+	}
+	for _, rp := range snapKeys {
+		di, dj := rp.r, rp.c
+		if opts.Transpose {
+			di, dj = rp.c, rp.r
+		}
+		applyOne(rp.r, rp.c, dst.StartRow+di, dst.StartCol+dj, snapMap[rp])
 	}
 	return nil
 }
@@ -2898,14 +3147,14 @@ func (wb *Workbook) AddPerson(person WorkbookCommentPerson) WorkbookCommentPerso
 	if wb == nil {
 		return person
 	}
-	used := make(map[string]bool, len(wb.Persons))
-	for _, p := range wb.Persons {
+	used := make(map[string]bool, len(wb.People))
+	for _, p := range wb.People {
 		if p.ID != "" {
 			used[strings.ToUpper(p.ID)] = true
 		}
 	}
 	if strings.TrimSpace(person.ID) == "" {
-		for seq := len(wb.Persons) + 1; ; seq++ {
+		for seq := len(wb.People) + 1; ; seq++ {
 			cand := fmt.Sprintf("{30000000-0000-0000-0000-%012d}", seq)
 			if !used[strings.ToUpper(cand)] {
 				person.ID = cand
@@ -2913,9 +3162,9 @@ func (wb *Workbook) AddPerson(person WorkbookCommentPerson) WorkbookCommentPerso
 			}
 		}
 	} else {
-		for i := range wb.Persons {
-			if strings.EqualFold(wb.Persons[i].ID, person.ID) {
-				wb.Persons[i] = person
+		for i := range wb.People {
+			if strings.EqualFold(wb.People[i].ID, person.ID) {
+				wb.People[i] = person
 				wb.dirtyData = true
 				return person
 			}
@@ -2924,7 +3173,7 @@ func (wb *Workbook) AddPerson(person WorkbookCommentPerson) WorkbookCommentPerso
 	if person.ProviderID == "" {
 		person.ProviderID = "None"
 	}
-	wb.Persons = append(wb.Persons, person)
+	wb.People = append(wb.People, person)
 	wb.dirtyData = true
 	return person
 }
@@ -2940,16 +3189,16 @@ func (wb *Workbook) DeletePerson(id string) error {
 	if want == "" {
 		return fmt.Errorf("%w: person id", ErrInvalidReference)
 	}
-	kept := wb.Persons[:0]
+	kept := wb.People[:0]
 	removed := false
-	for _, p := range wb.Persons {
+	for _, p := range wb.People {
 		if strings.EqualFold(p.ID, want) {
 			removed = true
 			continue
 		}
 		kept = append(kept, p)
 	}
-	wb.Persons = kept
+	wb.People = kept
 	if !removed {
 		return fmt.Errorf("%w: person %q", ErrNotFound, id)
 	}
@@ -3110,10 +3359,10 @@ func (s *Sheet) CellRange(startRow, startCol, endRow, endCol int) *CellRange {
 	if startCol > endCol {
 		startCol, endCol = endCol, startCol
 	}
-	startRow = max(0, min(xlsxMaxRowIdx, startRow))
-	endRow = max(startRow, min(xlsxMaxRowIdx, endRow))
-	startCol = max(0, min(xlsxMaxColIdx, startCol))
-	endCol = max(startCol, min(xlsxMaxColIdx, endCol))
+	startRow = max(0, startRow)
+	endRow = max(startRow, endRow)
+	startCol = max(0, startCol)
+	endCol = max(startCol, endCol)
 	return &CellRange{
 		StartRow: startRow,
 		StartCol: startCol,
@@ -3175,11 +3424,11 @@ func (s *Sheet) UsedRange() *CellRange {
 // 入参: row 起点零基行号, col 起点零基列号
 // 返回: *CellRange 当前数据区块CellRange指针
 func (s *Sheet) CurrentRegion(row, col int) *CellRange {
-	if s == nil || row < 0 || col < 0 || row > xlsxMaxRowIdx || col > xlsxMaxColIdx {
+	if s == nil || row < 0 || col < 0 {
 		return nil
 	}
 	isFilled := func(r, c int) bool {
-		if r < 0 || c < 0 || r > xlsxMaxRowIdx || c > xlsxMaxColIdx {
+		if r < 0 || c < 0 {
 			return false
 		}
 		return !xlsxRangeIsCellEmpty(s.Cell(r, c))
@@ -3189,7 +3438,11 @@ func (s *Sheet) CurrentRegion(row, col int) *CellRange {
 	for expanded {
 		expanded = false
 		if sr > 0 {
-			for c := max(0, sc-1); c <= min(xlsxMaxColIdx, ec+1); c++ {
+			maxC := ec
+			if maxC < math.MaxInt {
+				maxC++
+			}
+			for c := max(0, sc-1); c <= maxC; c++ {
 				if isFilled(sr-1, c) {
 					sr--
 					expanded = true
@@ -3197,8 +3450,12 @@ func (s *Sheet) CurrentRegion(row, col int) *CellRange {
 				}
 			}
 		}
-		if er < xlsxMaxRowIdx {
-			for c := max(0, sc-1); c <= min(xlsxMaxColIdx, ec+1); c++ {
+		if er < math.MaxInt {
+			maxC := ec
+			if maxC < math.MaxInt {
+				maxC++
+			}
+			for c := max(0, sc-1); c <= maxC; c++ {
 				if isFilled(er+1, c) {
 					er++
 					expanded = true
@@ -3207,7 +3464,11 @@ func (s *Sheet) CurrentRegion(row, col int) *CellRange {
 			}
 		}
 		if sc > 0 {
-			for r := max(0, sr-1); r <= min(xlsxMaxRowIdx, er+1); r++ {
+			maxR := er
+			if maxR < math.MaxInt {
+				maxR++
+			}
+			for r := max(0, sr-1); r <= maxR; r++ {
 				if isFilled(r, sc-1) {
 					sc--
 					expanded = true
@@ -3215,8 +3476,12 @@ func (s *Sheet) CurrentRegion(row, col int) *CellRange {
 				}
 			}
 		}
-		if ec < xlsxMaxColIdx {
-			for r := max(0, sr-1); r <= min(xlsxMaxRowIdx, er+1); r++ {
+		if ec < math.MaxInt {
+			maxR := er
+			if maxR < math.MaxInt {
+				maxR++
+			}
+			for r := max(0, sr-1); r <= maxR; r++ {
 				if isFilled(r, ec+1) {
 					ec++
 					expanded = true
@@ -3247,10 +3512,11 @@ func (s *Sheet) FillDown(rng CellRange) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
 	}
-	if rng.StartRow < 0 || rng.StartCol < 0 || rng.EndRow < rng.StartRow || rng.EndCol < rng.StartCol || rng.EndRow > xlsxMaxRowIdx || rng.EndCol > xlsxMaxColIdx {
+	if rng.StartRow < 0 || rng.StartCol < 0 || rng.EndRow < rng.StartRow || rng.EndCol < rng.StartCol {
 		return fmt.Errorf("%w: fill down range", ErrOutOfRange)
 	}
 	masters := xlsxCollectSharedFormulaMasters(s)
+	rctx := xlsxBuildRefRewriteCtx(s.wb, s, 0, 0, false)
 	for c := rng.StartCol; c <= rng.EndCol; c++ {
 		src := xlsxCloneCell(s.Cell(rng.StartRow, c))
 		if resolved, wasShared := xlsxResolveSharedCellFormula(masters, rng.StartRow, c, src); resolved != "" && wasShared {
@@ -3260,7 +3526,7 @@ func (s *Sheet) FillDown(rng CellRange) error {
 			next := xlsxCloneCell(src)
 			xlsxResetClonedFormulaMeta(&next)
 			if next.Formula != "" {
-				next.Formula = xlsxShiftFormula(next.Formula, r-rng.StartRow, 0)
+				next.Formula = xlsxShiftFormulaWithCtx(next.Formula, r-rng.StartRow, 0, rctx)
 			}
 			s.SetCell(r, c, next)
 		}
@@ -3275,10 +3541,11 @@ func (s *Sheet) FillRight(rng CellRange) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
 	}
-	if rng.StartRow < 0 || rng.StartCol < 0 || rng.EndRow < rng.StartRow || rng.EndCol < rng.StartCol || rng.EndRow > xlsxMaxRowIdx || rng.EndCol > xlsxMaxColIdx {
+	if rng.StartRow < 0 || rng.StartCol < 0 || rng.EndRow < rng.StartRow || rng.EndCol < rng.StartCol {
 		return fmt.Errorf("%w: fill right range", ErrOutOfRange)
 	}
 	masters := xlsxCollectSharedFormulaMasters(s)
+	rctx := xlsxBuildRefRewriteCtx(s.wb, s, 0, 0, false)
 	for r := rng.StartRow; r <= rng.EndRow; r++ {
 		src := xlsxCloneCell(s.Cell(r, rng.StartCol))
 		if resolved, wasShared := xlsxResolveSharedCellFormula(masters, r, rng.StartCol, src); resolved != "" && wasShared {
@@ -3288,7 +3555,7 @@ func (s *Sheet) FillRight(rng CellRange) error {
 			next := xlsxCloneCell(src)
 			xlsxResetClonedFormulaMeta(&next)
 			if next.Formula != "" {
-				next.Formula = xlsxShiftFormula(next.Formula, 0, c-rng.StartCol)
+				next.Formula = xlsxShiftFormulaWithCtx(next.Formula, 0, c-rng.StartCol, rctx)
 			}
 			s.SetCell(r, c, next)
 		}
@@ -3308,7 +3575,7 @@ func (s *Sheet) AutoFill(src, dst CellRange, fillType ...SheetFillType) error {
 	if len(fillType) > 0 {
 		ft = fillType[0]
 	}
-	if src.StartRow < 0 || src.StartCol < 0 || dst.StartRow < 0 || dst.StartCol < 0 || dst.EndRow > xlsxMaxRowIdx || dst.EndCol > xlsxMaxColIdx {
+	if src.StartRow < 0 || src.StartCol < 0 || src.EndRow < src.StartRow || src.EndCol < src.StartCol || dst.StartRow < 0 || dst.StartCol < 0 || dst.EndRow < dst.StartRow || dst.EndCol < dst.StartCol {
 		return fmt.Errorf("%w: autofill range", ErrOutOfRange)
 	}
 	sameCols := src.StartCol == dst.StartCol && src.EndCol == dst.EndCol
@@ -3317,6 +3584,7 @@ func (s *Sheet) AutoFill(src, dst CellRange, fillType ...SheetFillType) error {
 		return fmt.Errorf("%w: autofill destination must align with source rows or columns", ErrInvalidReference)
 	}
 	date1904 := s.isDate1904()
+	autoFillCtx := xlsxBuildRefRewriteCtx(s.wb, s, 0, 0, false)
 	fillLine := func(seeds []Cell, totalLen int, isRowDir bool, baseR, baseC int) {
 		nSeed := len(seeds)
 		if nSeed == 0 || totalLen <= nSeed {
@@ -3336,9 +3604,9 @@ func (s *Sheet) AutoFill(src, dst CellRange, fillType ...SheetFillType) error {
 				xlsxResetClonedFormulaMeta(&next)
 				if next.Formula != "" {
 					if isRowDir {
-						next.Formula = xlsxShiftFormula(next.Formula, 0, idx-srcIdx)
+						next.Formula = xlsxShiftFormulaWithCtx(next.Formula, 0, idx-srcIdx, autoFillCtx)
 					} else {
-						next.Formula = xlsxShiftFormula(next.Formula, idx-srcIdx, 0)
+						next.Formula = xlsxShiftFormulaWithCtx(next.Formula, idx-srcIdx, 0, autoFillCtx)
 					}
 				}
 				if isRowDir {
@@ -3515,9 +3783,9 @@ func (s *Sheet) AutoFill(src, dst CellRange, fillType ...SheetFillType) error {
 			xlsxResetClonedFormulaMeta(&next)
 			if next.Formula != "" {
 				if isRowDir {
-					next.Formula = xlsxShiftFormula(next.Formula, 0, idx-srcIdx)
+					next.Formula = xlsxShiftFormulaWithCtx(next.Formula, 0, idx-srcIdx, autoFillCtx)
 				} else {
-					next.Formula = xlsxShiftFormula(next.Formula, idx-srcIdx, 0)
+					next.Formula = xlsxShiftFormulaWithCtx(next.Formula, idx-srcIdx, 0, autoFillCtx)
 				}
 			}
 			if isRowDir {
@@ -3570,8 +3838,14 @@ func (s *Sheet) FillSeries(rng CellRange, opts FillSeriesOptions) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
 	}
-	if rng.StartRow < 0 || rng.StartCol < 0 || rng.EndRow < rng.StartRow || rng.EndCol < rng.StartCol || rng.EndRow > xlsxMaxRowIdx || rng.EndCol > xlsxMaxColIdx {
+	if rng.StartRow < 0 || rng.StartCol < 0 || rng.EndRow < rng.StartRow || rng.EndCol < rng.StartCol {
 		return fmt.Errorf("%w: fill series range", ErrOutOfRange)
+	}
+	if math.IsNaN(opts.Step) || math.IsInf(opts.Step, 0) {
+		return fmt.Errorf("%w: non-finite fill step", ErrInvalidArgument)
+	}
+	if opts.Stop != nil && (math.IsNaN(*opts.Stop) || math.IsInf(*opts.Stop, 0)) {
+		return fmt.Errorf("%w: non-finite fill stop", ErrInvalidArgument)
 	}
 	if (opts.Type == SheetFillDefault || opts.Type == SheetFillSeries) && !opts.Trend {
 		if opts.ByRows {
@@ -3703,14 +3977,19 @@ func (s *Sheet) FillSeries(rng CellRange, opts FillSeriesOptions) error {
 		isDateCell := isDateMode || first.Type == CellDate || (baseStyle != nil && xlsxIsDateFormat(baseStyle.NumFmtID, baseStyle.NumFmt))
 		if isDateCell && isDateMode {
 			startTime := xlsxSerialToTime(startVal, date1904)
-			stepInt := int(math.Round(step))
-			if stepInt == 0 {
-				stepInt = 1
+			stepRound := math.Round(step)
+			if stepRound == 0 {
+				stepRound = 1
 			}
+			const maxDateStep = 100000000
 			for i := 1; i < length; i++ {
-				tNext := xlsxAdvanceDateByUnit(startTime, dateUnit, stepInt*i)
+				totF := stepRound * float64(i)
+				if math.IsNaN(totF) || math.IsInf(totF, 0) || totF > maxDateStep || totF < -maxDateStep {
+					break
+				}
+				tNext := xlsxAdvanceDateByUnit(startTime, dateUnit, int(totF))
 				ser := xlsxTimeToSerial(tNext, date1904)
-				if opts.Stop != nil && ((stepInt > 0 && ser > *opts.Stop) || (stepInt < 0 && ser < *opts.Stop)) {
+				if opts.Stop != nil && ((stepRound > 0 && ser > *opts.Stop) || (stepRound < 0 && ser < *opts.Stop)) {
 					break
 				}
 				raw := strconv.FormatFloat(ser, 'g', 15, 64)
@@ -3736,6 +4015,9 @@ func (s *Sheet) FillSeries(rng CellRange, opts FillSeriesOptions) error {
 				cur *= step
 			} else {
 				cur += step
+			}
+			if math.IsNaN(cur) || math.IsInf(cur, 0) {
+				break
 			}
 			if opts.Stop != nil {
 				if opts.Type == SheetFillGrowth {
@@ -3786,7 +4068,7 @@ func (s *Sheet) RemoveDuplicates(rng CellRange, colIndexes []int, hasHeader bool
 	if s == nil {
 		return 0, fmt.Errorf("%w: sheet", ErrNilArgument)
 	}
-	if rng.StartRow < 0 || rng.StartCol < 0 || rng.EndRow < rng.StartRow || rng.EndCol < rng.StartCol || rng.EndRow > xlsxMaxRowIdx || rng.EndCol > xlsxMaxColIdx {
+	if rng.StartRow < 0 || rng.StartCol < 0 || rng.EndRow < rng.StartRow || rng.EndCol < rng.StartCol {
 		return 0, fmt.Errorf("%w: remove duplicates range", ErrOutOfRange)
 	}
 	nCols := rng.EndCol - rng.StartCol + 1
@@ -3854,12 +4136,13 @@ func (s *Sheet) RemoveDuplicates(rng CellRange, colIndexes []int, hasHeader bool
 	if removed == 0 {
 		return 0, nil
 	}
+	rctx := xlsxBuildRefRewriteCtx(s.wb, s, 0, 0, false)
 	for i, rec := range keptRows {
 		tr := dataStart + i
 		dr := tr - rec.origRow
 		for c, cell := range rec.cells {
 			if dr != 0 && cell.Formula != "" {
-				cell.Formula = xlsxShiftFormula(cell.Formula, dr, 0)
+				cell.Formula = xlsxShiftFormulaWithCtx(cell.Formula, dr, 0, rctx)
 			}
 			s.SetCell(tr, rng.StartCol+c, cell)
 		}
@@ -3882,14 +4165,14 @@ func (s *Sheet) TextToColumns(colRange CellRange, opts TextToColumnsOptions) err
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
 	}
-	if colRange.StartRow < 0 || colRange.StartCol < 0 || colRange.EndRow < colRange.StartRow || colRange.EndRow > xlsxMaxRowIdx || colRange.StartCol > xlsxMaxColIdx {
+	if colRange.StartRow < 0 || colRange.StartCol < 0 || colRange.EndRow < colRange.StartRow {
 		return fmt.Errorf("%w: text to columns range", ErrOutOfRange)
 	}
 	dstSheet := s
 	dstStartR := colRange.StartRow
 	dstStartC := colRange.StartCol
 	if opts.Destination != nil {
-		if opts.Destination.StartRow < 0 || opts.Destination.StartCol < 0 || opts.Destination.StartRow > xlsxMaxRowIdx || opts.Destination.StartCol > xlsxMaxColIdx {
+		if opts.Destination.StartRow < 0 || opts.Destination.StartCol < 0 {
 			return fmt.Errorf("%w: text to columns destination", ErrOutOfRange)
 		}
 		if opts.Destination.sheet != nil {
@@ -3932,15 +4215,15 @@ func (s *Sheet) TextToColumns(colRange CellRange, opts TextToColumnsOptions) err
 		} else {
 			parts = xlsxSplitDelimitedLine(line, delims, opts.ConsecutiveDelimiter, qual)
 		}
-		tr := dstStartR + i
-		if tr > xlsxMaxRowIdx {
+		if i > math.MaxInt-dstStartR {
 			break
 		}
+		tr := dstStartR + i
 		for j, p := range parts {
-			tc := dstStartC + j
-			if tc > xlsxMaxColIdx {
+			if j > math.MaxInt-dstStartC {
 				break
 			}
+			tc := dstStartC + j
 			trimmed := strings.TrimSpace(p)
 			if trimmed == "" {
 				dstSheet.SetCellValue(tr, tc, "")
@@ -3972,23 +4255,21 @@ func (s *Sheet) shiftLocalRangeWithSkip(rng CellRange, shiftAxisRow bool, delta,
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
 	}
-	if rng.StartRow < 0 || rng.StartCol < 0 || rng.EndRow < rng.StartRow || rng.EndCol < rng.StartCol || rng.EndRow > xlsxMaxRowIdx || rng.EndCol > xlsxMaxColIdx {
+	if rng.StartRow < 0 || rng.StartCol < 0 || rng.EndRow < rng.StartRow || rng.EndCol < rng.StartCol {
 		return fmt.Errorf("%w: shift range", ErrOutOfRange)
 	}
 	if delta == 0 {
 		return nil
 	}
 	at := rng.StartCol
-	maxAxis := xlsxMaxColIdx
 	if shiftAxisRow {
 		at = rng.StartRow
-		maxAxis = xlsxMaxRowIdx
 	}
 	delEnd := at - delta - 1
 	shiftAxisKey := func(k int) (int, bool) {
 		if delta > 0 {
 			if k >= at {
-				if k+delta > maxAxis {
+				if k > math.MaxInt-delta {
 					return 0, false
 				}
 				return k + delta, true
@@ -4058,6 +4339,8 @@ func (s *Sheet) shiftLocalRangeWithSkip(rng CellRange, shiftAxisRow bool, delta,
 			return fmt.Errorf("%w: shift range splits autoFilter %s", ErrInvalidReference, s.AutoFilter.Ref)
 		}
 	}
+	origMaxR, origMaxC := xlsxSheetDataBounds(s)
+	rewriteCtx := xlsxBuildRefRewriteCtx(s.wb, s, origMaxR, origMaxC, true)
 	if shiftAxisRow {
 		var rows []int
 		for r, cols := range s.Rows {
@@ -4070,9 +4353,11 @@ func (s *Sheet) shiftLocalRangeWithSkip(rng CellRange, shiftAxisRow bool, delta,
 			sort.Sort(sort.Reverse(sort.IntSlice(rows)))
 			for _, r := range rows {
 				srcCols := s.Rows[r]
-				nr := r + delta
+				validNR := r <= math.MaxInt-delta
+				nr := 0
 				var dstCols map[int]Cell
-				if nr <= xlsxMaxRowIdx {
+				if validNR {
+					nr = r + delta
 					dstCols = s.Rows[nr]
 				}
 				if len(srcCols) < spanCols {
@@ -4081,7 +4366,7 @@ func (s *Sheet) shiftLocalRangeWithSkip(rng CellRange, shiftAxisRow bool, delta,
 							continue
 						}
 						delete(srcCols, c)
-						if nr <= xlsxMaxRowIdx {
+						if validNR {
 							if dstCols == nil {
 								dstCols = make(map[int]Cell)
 								s.Rows[nr] = dstCols
@@ -4096,7 +4381,7 @@ func (s *Sheet) shiftLocalRangeWithSkip(rng CellRange, shiftAxisRow bool, delta,
 							continue
 						}
 						delete(srcCols, c)
-						if nr <= xlsxMaxRowIdx {
+						if validNR {
 							if dstCols == nil {
 								dstCols = make(map[int]Cell)
 								s.Rows[nr] = dstCols
@@ -4171,9 +4456,8 @@ func (s *Sheet) shiftLocalRangeWithSkip(rng CellRange, shiftAxisRow bool, delta,
 				for _, c := range colKeys {
 					cell := cols[c]
 					delete(cols, c)
-					nc := c + delta
-					if nc <= xlsxMaxColIdx {
-						cols[nc] = cell
+					if c <= math.MaxInt-delta {
+						cols[c+delta] = cell
 					}
 				}
 			}
@@ -4253,7 +4537,7 @@ func (s *Sheet) shiftLocalRangeWithSkip(rng CellRange, shiftAxisRow bool, delta,
 		var nextHLs []xlsxSheetHyperlink
 		for _, hl := range s.rangeHyperlinks {
 			if hl.location != "" {
-				hl.location = xlsxRewriteFormulaForRangeShiftWithSheets(hl.location, s.Name, s.Name, sheetNames, rng, shiftAxisRow, delta)
+				hl.location = xlsxRewriteFormulaForRangeShiftWithSheetsCtx(hl.location, s.Name, s.Name, sheetNames, rng, shiftAxisRow, delta, rewriteCtx)
 			}
 			for _, nr := range xlsxAdjustLocalCellRange(hl.rng, rng, shiftAxisRow, delta) {
 				cp := hl
@@ -4281,10 +4565,10 @@ func (s *Sheet) shiftLocalRangeWithSkip(rng CellRange, shiftAxisRow bool, delta,
 			dv.Ranges = nextRngs
 			dv.SqRef = xlsxFormatSqRef(nextRngs)
 			if dv.Formula1 != "" {
-				dv.Formula1 = xlsxRewriteFormulaForRangeShiftWithSheets(dv.Formula1, s.Name, s.Name, sheetNames, rng, shiftAxisRow, delta)
+				dv.Formula1 = xlsxRewriteFormulaForRangeShiftWithSheetsCtx(dv.Formula1, s.Name, s.Name, sheetNames, rng, shiftAxisRow, delta, rewriteCtx)
 			}
 			if dv.Formula2 != "" {
-				dv.Formula2 = xlsxRewriteFormulaForRangeShiftWithSheets(dv.Formula2, s.Name, s.Name, sheetNames, rng, shiftAxisRow, delta)
+				dv.Formula2 = xlsxRewriteFormulaForRangeShiftWithSheetsCtx(dv.Formula2, s.Name, s.Name, sheetNames, rng, shiftAxisRow, delta, rewriteCtx)
 			}
 			kept = append(kept, dv)
 		}
@@ -4309,11 +4593,11 @@ func (s *Sheet) shiftLocalRangeWithSkip(rng CellRange, shiftAxisRow bool, delta,
 			cf.SqRef = xlsxFormatSqRef(nextRngs)
 			for ri := range cf.Rules {
 				for fi := range cf.Rules[ri].Formulas {
-					cf.Rules[ri].Formulas[fi] = xlsxRewriteFormulaForRangeShiftWithSheets(cf.Rules[ri].Formulas[fi], s.Name, s.Name, sheetNames, rng, shiftAxisRow, delta)
+					cf.Rules[ri].Formulas[fi] = xlsxRewriteFormulaForRangeShiftWithSheetsCtx(cf.Rules[ri].Formulas[fi], s.Name, s.Name, sheetNames, rng, shiftAxisRow, delta, rewriteCtx)
 				}
 				for vi := range cf.Rules[ri].Values {
 					if strings.EqualFold(cf.Rules[ri].Values[vi].Type, "formula") && cf.Rules[ri].Values[vi].Value != "" {
-						cf.Rules[ri].Values[vi].Value = xlsxRewriteFormulaForRangeShiftWithSheets(cf.Rules[ri].Values[vi].Value, s.Name, s.Name, sheetNames, rng, shiftAxisRow, delta)
+						cf.Rules[ri].Values[vi].Value = xlsxRewriteFormulaForRangeShiftWithSheetsCtx(cf.Rules[ri].Values[vi].Value, s.Name, s.Name, sheetNames, rng, shiftAxisRow, delta, rewriteCtx)
 					}
 				}
 			}
@@ -4395,22 +4679,14 @@ func (s *Sheet) shiftLocalRangeWithSkip(rng CellRange, shiftAxisRow bool, delta,
 				if delta > 0 && at > oldStart && at <= oldEnd {
 					rel := at - oldStart
 					if rel <= len(tbl.Columns) {
-						ins := make([]string, delta)
-						for ii := 0; ii < delta; ii++ {
-							ins[ii] = "Column" + strconv.Itoa(len(tbl.Columns)+ii+1)
-						}
-						tbl.Columns = append(tbl.Columns[:rel], append(ins, tbl.Columns[rel:]...)...)
-					}
-					if rel <= len(tbl.ColumnDefs) {
 						insDef := make([]SheetTableColumn, delta)
 						for ii := 0; ii < delta; ii++ {
-							insDef[ii] = SheetTableColumn{Name: "Column" + strconv.Itoa(len(tbl.ColumnDefs)+ii+1)}
+							insDef[ii] = SheetTableColumn{Name: "Column" + strconv.Itoa(len(tbl.Columns)+ii+1)}
 						}
-						tbl.ColumnDefs = append(tbl.ColumnDefs[:rel], append(insDef, tbl.ColumnDefs[rel:]...)...)
+						tbl.Columns = append(tbl.Columns[:rel], append(insDef, tbl.Columns[rel:]...)...)
 					}
 				} else if delta < 0 {
-					var newCols []string
-					var newDefs []SheetTableColumn
+					var newCols []SheetTableColumn
 					for c := oldStart; c <= oldEnd; c++ {
 						if c >= at && c <= delEnd {
 							continue
@@ -4419,15 +4695,9 @@ func (s *Sheet) shiftLocalRangeWithSkip(rng CellRange, shiftAxisRow bool, delta,
 						if rel < len(tbl.Columns) {
 							newCols = append(newCols, tbl.Columns[rel])
 						}
-						if rel < len(tbl.ColumnDefs) {
-							newDefs = append(newDefs, tbl.ColumnDefs[rel])
-						}
 					}
 					if len(tbl.Columns) > 0 {
 						tbl.Columns = newCols
-					}
-					if len(tbl.ColumnDefs) > 0 {
-						tbl.ColumnDefs = newDefs
 					}
 				}
 			}
@@ -4447,14 +4717,14 @@ func (s *Sheet) shiftLocalRangeWithSkip(rng CellRange, shiftAxisRow bool, delta,
 			for c, cell := range cols {
 				changed := false
 				if cell.Formula != "" {
-					nf := xlsxRewriteFormulaForRangeShiftWithSheets(cell.Formula, sh.Name, s.Name, sheetNames, rng, shiftAxisRow, delta)
+					nf := xlsxRewriteFormulaForRangeShiftWithSheetsCtx(cell.Formula, sh.Name, s.Name, sheetNames, rng, shiftAxisRow, delta, rewriteCtx)
 					if nf != cell.Formula {
 						cell.Formula = nf
 						changed = true
 					}
 				}
 				if cell.LinkLocation != "" {
-					nl := xlsxRewriteFormulaForRangeShiftWithSheets(cell.LinkLocation, sh.Name, s.Name, sheetNames, rng, shiftAxisRow, delta)
+					nl := xlsxRewriteFormulaForRangeShiftWithSheetsCtx(cell.LinkLocation, sh.Name, s.Name, sheetNames, rng, shiftAxisRow, delta, rewriteCtx)
 					if nl != cell.LinkLocation {
 						cell.LinkLocation = nl
 						changed = true
@@ -4511,7 +4781,7 @@ func (s *Sheet) Subtotal(rng CellRange, groupByCol int, aggFunc SheetSubtotalFun
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
 	}
-	if rng.StartRow < 0 || rng.StartCol < 0 || rng.EndRow <= rng.StartRow || rng.EndCol < rng.StartCol || rng.EndRow > xlsxMaxRowIdx || rng.EndCol > xlsxMaxColIdx {
+	if rng.StartRow < 0 || rng.StartCol < 0 || rng.EndRow <= rng.StartRow || rng.EndCol < rng.StartCol {
 		return fmt.Errorf("%w: subtotal range", ErrOutOfRange)
 	}
 	nCols := rng.EndCol - rng.StartCol + 1
@@ -4734,7 +5004,7 @@ func (s *Sheet) AdvancedFilter(dataRange, criteriaRange CellRange, copyTo *CellR
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
 	}
-	if dataRange.StartRow < 0 || dataRange.StartCol < 0 || dataRange.EndRow < dataRange.StartRow || dataRange.EndCol < dataRange.StartCol || dataRange.EndRow > xlsxMaxRowIdx || dataRange.EndCol > xlsxMaxColIdx {
+	if dataRange.StartRow < 0 || dataRange.StartCol < 0 || dataRange.EndRow < dataRange.StartRow || dataRange.EndCol < dataRange.StartCol {
 		return fmt.Errorf("%w: dataRange", ErrOutOfRange)
 	}
 	nDataCols := dataRange.EndCol - dataRange.StartCol + 1
@@ -4817,7 +5087,7 @@ func (s *Sheet) AdvancedFilter(dataRange, criteriaRange CellRange, copyTo *CellR
 	dstSheet := s
 	dstStartR, dstStartC := 0, 0
 	if copyTo != nil {
-		if copyTo.StartRow < 0 || copyTo.StartCol < 0 || copyTo.StartRow > xlsxMaxRowIdx || copyTo.StartCol > xlsxMaxColIdx {
+		if copyTo.StartRow < 0 || copyTo.StartCol < 0 {
 			return fmt.Errorf("%w: copyTo", ErrOutOfRange)
 		}
 		if copyTo.sheet != nil {
@@ -4857,10 +5127,11 @@ func (s *Sheet) AdvancedFilter(dataRange, criteriaRange CellRange, copyTo *CellR
 			}
 			needWriteHeader = true
 		}
-		if dstStartC+len(outColSrc)-1 > xlsxMaxColIdx {
+		if len(outColSrc) > 0 && len(outColSrc)-1 > math.MaxInt-dstStartC {
 			return fmt.Errorf("%w: copyTo col overflow", ErrOutOfRange)
 		}
 		masters := xlsxCollectSharedFormulaMasters(s)
+		filterCtx := xlsxBuildRefRewriteCtx(s.wb, s, 0, 0, false)
 		cloneFilterCell := func(srcR, srcC, dstR, dstC int) Cell {
 			cp := xlsxCloneCell(s.Cell(srcR, srcC))
 			if resolved, wasShared := xlsxResolveSharedCellFormula(masters, srcR, srcC, cp); resolved != "" && wasShared {
@@ -4869,7 +5140,7 @@ func (s *Sheet) AdvancedFilter(dataRange, criteriaRange CellRange, copyTo *CellR
 			xlsxResetClonedFormulaMeta(&cp)
 			if cp.Formula != "" {
 				if dstSheet == s {
-					cp.Formula = xlsxShiftFormula(cp.Formula, dstR-srcR, dstC-srcC)
+					cp.Formula = xlsxShiftFormulaWithCtx(cp.Formula, dstR-srcR, dstC-srcC, filterCtx)
 				} else {
 					cp.Formula = ""
 				}
@@ -4903,7 +5174,7 @@ func (s *Sheet) AdvancedFilter(dataRange, criteriaRange CellRange, copyTo *CellR
 			}
 			matchedRows = append(matchedRows, r)
 		}
-		if dstStartR+len(matchedRows) > xlsxMaxRowIdx {
+		if len(matchedRows) > math.MaxInt-dstStartR {
 			return fmt.Errorf("%w: copyTo row overflow", ErrOutOfRange)
 		}
 		if needWriteHeader {
@@ -5144,7 +5415,7 @@ func (s *Sheet) AddTableColumn(tableName string, colIdx int, header, formula str
 	}
 	tbl := &s.Tables[tblIdx]
 	nCols := tbl.Ref.EndCol - tbl.Ref.StartCol + 1
-	if tbl.Ref.EndCol+1 > xlsxMaxColIdx {
+	if tbl.Ref.EndCol >= math.MaxInt {
 		return fmt.Errorf("%w: table column overflow", ErrOutOfRange)
 	}
 	if colIdx < 0 || colIdx > nCols {
@@ -5184,16 +5455,28 @@ func (s *Sheet) AddTableColumn(tableName string, colIdx int, header, formula str
 		tbl = &s.Tables[tblIdx]
 	}
 	tbl.Ref.EndCol++
-	for len(tbl.Columns) < nCols {
-		tbl.Columns = append(tbl.Columns, fmt.Sprintf("Column%d", len(tbl.Columns)+1))
-	}
-	existingCols := make(map[string]bool, len(tbl.Columns)+len(tbl.ColumnDefs))
-	for _, cn := range tbl.Columns {
-		if k := strings.ToLower(strings.TrimSpace(cn)); k != "" {
-			existingCols[k] = true
+	maxID := 0
+	for _, cd := range tbl.Columns {
+		if cd.ID > maxID {
+			maxID = cd.ID
 		}
 	}
-	for _, cd := range tbl.ColumnDefs {
+	if len(tbl.Columns) < nCols {
+		oldDefs := tbl.Columns
+		tbl.Columns = make([]SheetTableColumn, nCols)
+		copy(tbl.Columns, oldDefs)
+	}
+	for i := 0; i < nCols; i++ {
+		if tbl.Columns[i].ID <= 0 {
+			maxID++
+			tbl.Columns[i].ID = maxID
+		}
+		if strings.TrimSpace(tbl.Columns[i].Name) == "" {
+			tbl.Columns[i].Name = fmt.Sprintf("Column%d", i+1)
+		}
+	}
+	existingCols := make(map[string]bool, len(tbl.Columns))
+	for _, cd := range tbl.Columns {
 		if k := strings.ToLower(strings.TrimSpace(cd.Name)); k != "" {
 			existingCols[k] = true
 		}
@@ -5212,33 +5495,13 @@ func (s *Sheet) AddTableColumn(tableName string, colIdx int, header, formula str
 			}
 		}
 	}
-	tbl.Columns = append(tbl.Columns[:colIdx], append([]string{header}, tbl.Columns[colIdx:]...)...)
-	maxID := 0
-	for _, cd := range tbl.ColumnDefs {
-		if cd.ID > maxID {
-			maxID = cd.ID
-		}
-	}
-	if maxID < nCols {
-		maxID = nCols
-	}
-	if len(tbl.ColumnDefs) < nCols {
-		oldDefs := tbl.ColumnDefs
-		tbl.ColumnDefs = make([]SheetTableColumn, nCols)
-		for i := 0; i < nCols; i++ {
-			if i < len(oldDefs) {
-				tbl.ColumnDefs[i] = oldDefs[i]
-			} else {
-				tbl.ColumnDefs[i] = SheetTableColumn{ID: i + 1, Name: tbl.Columns[i]}
-			}
-		}
-	}
+	maxID++
 	newColDef := SheetTableColumn{
-		ID:                      maxID + 1,
+		ID:                      maxID,
 		Name:                    header,
 		CalculatedColumnFormula: strings.TrimPrefix(strings.TrimSpace(formula), "="),
 	}
-	tbl.ColumnDefs = append(tbl.ColumnDefs[:colIdx], append([]SheetTableColumn{newColDef}, tbl.ColumnDefs[colIdx:]...)...)
+	tbl.Columns = append(tbl.Columns[:colIdx], append([]SheetTableColumn{newColDef}, tbl.Columns[colIdx:]...)...)
 	if tbl.HeaderRowCount > 0 {
 		s.SetCellValue(tbl.Ref.StartRow, absCol, header)
 	}
@@ -5249,10 +5512,11 @@ func (s *Sheet) AddTableColumn(tableName string, colIdx int, header, formula str
 	}
 	if strings.TrimSpace(formula) != "" {
 		cleanF := strings.TrimPrefix(strings.TrimSpace(formula), "=")
+		tblCtx := xlsxBuildRefRewriteCtx(s.wb, s, 0, 0, false)
 		for r := dataStart; r <= dataEnd; r++ {
 			rf := cleanF
 			if r > dataStart {
-				rf = xlsxShiftFormula(cleanF, r-dataStart, 0)
+				rf = xlsxShiftFormulaWithCtx(cleanF, r-dataStart, 0, tblCtx)
 			}
 			s.SetCellFormula(r, absCol, rf)
 		}
@@ -5316,17 +5580,14 @@ func (s *Sheet) DeleteTableColumn(tableName string, colIdx int) error {
 		return fmt.Errorf("%w: table %q", ErrNotFound, tableName)
 	}
 	tblSnap := s.Tables[tblIdx]
-	tblSnap.Columns = append([]string(nil), tblSnap.Columns...)
-	tblSnap.ColumnDefs = append([]SheetTableColumn(nil), tblSnap.ColumnDefs...)
+	tblSnap.Columns = append([]SheetTableColumn(nil), tblSnap.Columns...)
 	nCols := tblSnap.Ref.EndCol - tblSnap.Ref.StartCol + 1
 	if colIdx < 0 || colIdx >= nCols || nCols <= 1 {
 		return fmt.Errorf("%w: table column index %d", ErrOutOfRange, colIdx)
 	}
 	delColName := ""
-	if colIdx < len(tblSnap.ColumnDefs) && strings.TrimSpace(tblSnap.ColumnDefs[colIdx].Name) != "" {
-		delColName = tblSnap.ColumnDefs[colIdx].Name
-	} else if colIdx < len(tblSnap.Columns) {
-		delColName = tblSnap.Columns[colIdx]
+	if colIdx < len(tblSnap.Columns) {
+		delColName = tblSnap.Columns[colIdx].Name
 	}
 	absCol := tblSnap.Ref.StartCol + colIdx
 	if err := s.shiftLocalRangeWithSkip(CellRange{StartRow: tblSnap.Ref.StartRow, StartCol: absCol, EndRow: tblSnap.Ref.EndRow, EndCol: absCol}, false, -1, tblIdx); err != nil {
@@ -5337,16 +5598,13 @@ func (s *Sheet) DeleteTableColumn(tableName string, colIdx int) error {
 	if colIdx < len(tbl.Columns) {
 		tbl.Columns = append(tbl.Columns[:colIdx], tbl.Columns[colIdx+1:]...)
 	}
-	if colIdx < len(tbl.ColumnDefs) {
-		tbl.ColumnDefs = append(tbl.ColumnDefs[:colIdx], tbl.ColumnDefs[colIdx+1:]...)
-	}
 	if delColName != "" {
-		for ci := range tbl.ColumnDefs {
-			if tbl.ColumnDefs[ci].CalculatedColumnFormula != "" {
-				tbl.ColumnDefs[ci].CalculatedColumnFormula = xlsxRewriteFormulaForDeletedTableColumn(tbl.ColumnDefs[ci].CalculatedColumnFormula, true, tblSnap, tblSnap.Ref.StartRow+max(0, tblSnap.HeaderRowCount), colIdx, delColName)
+		for ci := range tbl.Columns {
+			if tbl.Columns[ci].CalculatedColumnFormula != "" {
+				tbl.Columns[ci].CalculatedColumnFormula = xlsxRewriteFormulaForDeletedTableColumn(tbl.Columns[ci].CalculatedColumnFormula, true, tblSnap, tblSnap.Ref.StartRow+max(0, tblSnap.HeaderRowCount), colIdx, delColName)
 			}
-			if tbl.ColumnDefs[ci].TotalsRowFormula != "" {
-				tbl.ColumnDefs[ci].TotalsRowFormula = xlsxRewriteFormulaForDeletedTableColumn(tbl.ColumnDefs[ci].TotalsRowFormula, true, tblSnap, tblSnap.Ref.EndRow, colIdx, delColName)
+			if tbl.Columns[ci].TotalsRowFormula != "" {
+				tbl.Columns[ci].TotalsRowFormula = xlsxRewriteFormulaForDeletedTableColumn(tbl.Columns[ci].TotalsRowFormula, true, tblSnap, tblSnap.Ref.EndRow, colIdx, delColName)
 			}
 		}
 		xlsxRewriteWorkbookFormulasWithFn(s, tblSnap.Ref.StartRow, func(formula string, sameSheet bool, curRow int, _ bool) string {
@@ -5469,10 +5727,10 @@ func (s *Sheet) AddCommentMention(row, col int, commentID, personID string, star
 	return fmt.Errorf("%w: threaded comment at (%d,%d)", ErrNotFound, row, col)
 }
 
-// UpdateThreadedCommentText 编辑指定线程批注的文本内容并自动修正已有Mentions的偏移位置与长度
+// UpdateThreadedComment 编辑指定线程批注的文本内容并自动修正已有Mentions的偏移位置与长度
 // 入参: row 零基行号, col 零基列号, commentID 线程批注ID(空串匹配该格首条线程批注), newText 编辑后的新文本
 // 返回: error 空工作表或目标线程批注未找到错误
-func (s *Sheet) UpdateThreadedCommentText(row, col int, commentID, newText string) error {
+func (s *Sheet) UpdateThreadedComment(row, col int, commentID, newText string) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
 	}
@@ -5513,7 +5771,7 @@ func (s *Sheet) SetRangeHyperlink(rng CellRange, uri, tooltip string) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
 	}
-	if rng.StartRow < 0 || rng.StartCol < 0 || rng.EndRow < rng.StartRow || rng.EndCol < rng.StartCol || rng.EndRow > xlsxMaxRowIdx || rng.EndCol > xlsxMaxColIdx {
+	if rng.StartRow < 0 || rng.StartCol < 0 || rng.EndRow < rng.StartRow || rng.EndCol < rng.StartCol {
 		return fmt.Errorf("%w: hyperlink range", ErrOutOfRange)
 	}
 	u := strings.TrimSpace(uri)
@@ -6438,7 +6696,11 @@ func (s *Sheet) updateSlicerCrossFilter() {
 				if tbl.TotalsRowShown && tbl.TotalsRowCount > 0 {
 					dataEnd -= tbl.TotalsRowCount
 				}
-				evalCrossForSource(sh, dataStart, dataEnd, tbl.Ref, tbl.Columns, grp)
+				colNames := make([]string, len(tbl.Columns))
+				for ci, cd := range tbl.Columns {
+					colNames[ci] = cd.Name
+				}
+				evalCrossForSource(sh, dataStart, dataEnd, tbl.Ref, colNames, grp)
 			}
 		}
 		if s.wb != nil {
@@ -6522,14 +6784,14 @@ func (s *Sheet) ApplyScenario(name string) error {
 	return nil
 }
 
-// SetCellRichValue 向指定单元格写入结构化富值（支持嵌套字段、数组、类型标签与错误富值元数据）并同步投影兼容RichFields
+// SetCellRichValue 向指定单元格写入结构化富值（支持嵌套字段、数组、类型标签与错误富值元数据）
 // 入参: row 零基行号, col 零基列号, rv 结构化富值指针
 // 返回: error 空工作表、空富值或坐标越界错误
 func (s *Sheet) SetCellRichValue(row, col int, rv *CellRichValue) error {
 	if s == nil || rv == nil {
 		return fmt.Errorf("%w: sheet or rich value", ErrNilArgument)
 	}
-	if row < 0 || col < 0 || row > xlsxMaxRowIdx || col > xlsxMaxColIdx {
+	if row < 0 || col < 0 {
 		return fmt.Errorf("%w: cell (%d,%d)", ErrOutOfRange, row, col)
 	}
 	existing := s.Cell(row, col)
@@ -6551,7 +6813,6 @@ func (s *Sheet) SetCellRichValue(row, col int, rv *CellRichValue) error {
 		Text:             disp,
 		Style:            existing.Style.Clone(),
 		RichValue:        cp,
-		RichFields:       xlsxProjectRichValueToFlatFields(cp),
 		FormulaSharedIdx: -1,
 	}
 	s.SetCell(row, col, cell)

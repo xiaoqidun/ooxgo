@@ -407,7 +407,7 @@ type docxWriterState struct {
 func NewWordDocument() *WordDocument {
 	sec := docxDefaultSection()
 	return &WordDocument{
-		Properties: DocProperties{Application: "xiaoqidun/ooxgo"},
+		Properties: DocumentProperties{Application: "xiaoqidun/ooxgo"},
 		Sections:   []*WordSection{&sec},
 	}
 }
@@ -2121,13 +2121,6 @@ func docxCollectRunesFromBlocks(blocks []WordBlock, used map[rune]bool) {
 			return
 		}
 		docxCollectRunesFromBlocks(sh.Blocks, used)
-		for i := range sh.Paragraphs {
-			addStr(sh.Paragraphs[i].ListLabel)
-			if sh.Paragraphs[i].MathPara != nil {
-				addStr(sh.Paragraphs[i].MathPara.PlainText())
-			}
-			collectRuns(sh.Paragraphs[i].Runs)
-		}
 		for _, ch := range sh.Children {
 			collectShape(ch)
 		}
@@ -5643,9 +5636,6 @@ func docxCollectAllSDTs(d *WordDocument) []*WordSDT {
 			return
 		}
 		walkBlocks(sh.Blocks)
-		for pi := range sh.Paragraphs {
-			walkRuns(sh.Paragraphs[pi].Runs)
-		}
 		for _, ch := range sh.Children {
 			walkShape(ch)
 		}
@@ -5896,9 +5886,6 @@ func docxMergeFieldsInBlocks(blocks []WordBlock, rec map[string]string) {
 			return
 		}
 		docxMergeFieldsInBlocks(sh.Blocks, rec)
-		for pi := range sh.Paragraphs {
-			processRuns(sh.Paragraphs[pi].Runs)
-		}
 		for _, ch := range sh.ChildCharts {
 			docxMergeChartWithRecord(ch, rec)
 		}
@@ -6030,11 +6017,6 @@ func docxRemapBlocksIDs(blocks []WordBlock, listMap, cmtMap, fnMap, enMap map[in
 						return
 					}
 					docxRemapBlocksIDs(sh.Blocks, listMap, cmtMap, fnMap, enMap, bmMap)
-					for pi := range sh.Paragraphs {
-						sh.Paragraphs[pi].CommentIDs = remapInts(sh.Paragraphs[pi].CommentIDs, cmtMap)
-						sh.Paragraphs[pi].Bookmarks = remapBMs(sh.Paragraphs[pi].Bookmarks)
-						remapRuns(sh.Paragraphs[pi].Runs)
-					}
 					for _, ch := range sh.Children {
 						remapShape(ch)
 					}
@@ -6085,14 +6067,6 @@ func docxCollectBookmarksInBlocks(blocks []WordBlock, out map[string]bool) {
 			return
 		}
 		docxCollectBookmarksInBlocks(sh.Blocks, out)
-		for pi := range sh.Paragraphs {
-			for _, bm := range sh.Paragraphs[pi].Bookmarks {
-				if bm != "" {
-					out[bm] = true
-				}
-			}
-			collectRuns(sh.Paragraphs[pi].Runs)
-		}
 		for _, ch := range sh.Children {
 			collectShape(ch)
 		}
@@ -7140,7 +7114,7 @@ func docxLCSPairs(a, b []string) [][2]int {
 	if m == 0 || n == 0 {
 		return nil
 	}
-	if m*n > 250000 {
+	if int64(m)*int64(n) > 250000 {
 		var greedy [][2]int
 		bi := 0
 		for ai := 0; ai < m && bi < n; ai++ {
@@ -7471,10 +7445,6 @@ func docxShapeCompareSig(sh *WordShape) string {
 	sb.WriteString(sh.PresetGeom)
 	sb.WriteByte(':')
 	sb.WriteString(docxBlocksCompareSig(sh.Blocks))
-	for i := range sh.Paragraphs {
-		sb.WriteByte('|')
-		sb.WriteString(docxParagraphCompareSig(&sh.Paragraphs[i]))
-	}
 	for _, ch := range sh.Children {
 		sb.WriteByte('[')
 		sb.WriteString(docxShapeCompareSig(ch))
@@ -7650,17 +7620,6 @@ func docxAttachUsedAuxToDoc(src, dst *WordDocument) {
 			return
 		}
 		walkBlocks(sh.Blocks)
-		for i := range sh.Paragraphs {
-			for _, cid := range sh.Paragraphs[i].CommentIDs {
-				usedCM[cid] = true
-			}
-			for _, bm := range sh.Paragraphs[i].Bookmarks {
-				if bm != "" {
-					usedBM[bm] = true
-				}
-			}
-			walkRuns(sh.Paragraphs[i].Runs)
-		}
 		for _, ch := range sh.Children {
 			walkShape(ch)
 		}
@@ -7836,15 +7795,6 @@ func docxRewriteDocCompareIDs(doc *WordDocument, listRemap, fnRemap, enRemap, cm
 			return
 		}
 		walkBlocks(sh.Blocks)
-		for pi := range sh.Paragraphs {
-			if nid, ok := listRemap[sh.Paragraphs[pi].ListID]; ok {
-				sh.Paragraphs[pi].ListID = nid
-			}
-			if len(sh.Paragraphs[pi].CommentIDs) > 0 && len(cmRemap) > 0 {
-				sh.Paragraphs[pi].CommentIDs = remapInts(sh.Paragraphs[pi].CommentIDs, cmRemap)
-			}
-			walkRuns(sh.Paragraphs[pi].Runs)
-		}
 		for _, ch := range sh.Children {
 			walkShape(ch)
 		}
@@ -8140,17 +8090,6 @@ func docxMergeReferencedAuxForCompare(out, otherWork *WordDocument) {
 			return
 		}
 		walkBlocks(sh.Blocks)
-		for i := range sh.Paragraphs {
-			for _, cid := range sh.Paragraphs[i].CommentIDs {
-				usedCM[cid] = true
-			}
-			for _, bm := range sh.Paragraphs[i].Bookmarks {
-				if bm != "" {
-					usedBM[bm] = true
-				}
-			}
-			walkRuns(sh.Paragraphs[i].Runs)
-		}
 		for _, ch := range sh.Children {
 			walkShape(ch)
 		}
@@ -8816,11 +8755,6 @@ func docxCollectOrderedBodyParas(d *WordDocument) []*WordParagraph {
 		}
 		if len(sh.Blocks) > 0 {
 			walk(sh.Blocks)
-		} else {
-			for pi := range sh.Paragraphs {
-				out = append(out, &sh.Paragraphs[pi])
-				walkRuns(sh.Paragraphs[pi].Runs)
-			}
 		}
 		for _, ch := range sh.Children {
 			walkShape(ch)
@@ -8981,9 +8915,6 @@ func docxReplaceBlocksWithRuns(blocks []WordBlock, target string, repl []WordRun
 			return 0
 		}
 		n := docxReplaceBlocksWithRuns(sh.Blocks, target, repl, tracked, author, date, nextID)
-		for pi := range sh.Paragraphs {
-			n += replacePara(&sh.Paragraphs[pi])
-		}
 		for _, ch := range sh.Children {
 			n += replaceShape(ch)
 		}
@@ -10754,9 +10685,6 @@ func (d *WordDocument) docxWalkFormFieldRuns(fn func(r *WordRun) bool) {
 			return
 		}
 		walkBlocks(sh.Blocks)
-		for pi := range sh.Paragraphs {
-			walkRuns(sh.Paragraphs[pi].Runs)
-		}
 		for _, ch := range sh.Children {
 			walkShape(ch)
 		}
@@ -11717,24 +11645,9 @@ func (d *WordDocument) SetFooterText(text string) {
 	}
 }
 
-// SetWatermark 在文档所有节及首页/偶数页页眉背景层设置标准Word VML斜向半透明文字水印
-// 入参: text 水印文字, color 水印颜色，Alpha为0时使用浅灰默认色, fontSize 水印字号，单位pt，非正数默认54
-func (d *WordDocument) SetWatermark(text string, color gfxgo.Color, fontSize float64) {
-	if d == nil || text == "" {
-		return
-	}
-	d.SetWatermarkWithOptions(WordWatermarkOptions{
-		Text:       text,
-		Color:      color,
-		FontSize:   fontSize,
-		FontFamily: "Calibri",
-		Horizontal: false,
-	})
-}
-
-// SetWatermarkWithOptions 在文档所有节页眉背景层设置文字水印（支持斜向、水平与平铺多行列）或图片水印（支持冲蚀与缩放）
+// SetWatermark 在文档所有节页眉背景层设置文字水印（支持斜向、水平与平铺多行列）或图片水印（支持冲蚀与缩放）
 // 入参: opts 水印配置项
-func (d *WordDocument) SetWatermarkWithOptions(opts WordWatermarkOptions) {
+func (d *WordDocument) SetWatermark(opts WordWatermarkOptions) {
 	if d == nil {
 		return
 	}
@@ -11780,7 +11693,7 @@ func (d *WordDocument) SetImageWatermark(img WordImage, washout bool) {
 		return
 	}
 	cp := img
-	d.SetWatermarkWithOptions(WordWatermarkOptions{
+	d.SetWatermark(WordWatermarkOptions{
 		Image:   &cp,
 		Washout: washout,
 	})
@@ -12667,11 +12580,6 @@ func (d *WordDocument) ExecuteMailMergeWithRegionsContext(ctx context.Context, d
 					}
 					if len(sh.Blocks) > 0 {
 						sh.Blocks = processBlocks(sh.Blocks, scope, recIdx, seqIdx, skipped)
-						docxSyncShapeParagraphs(sh)
-					} else {
-						for pi := range sh.Paragraphs {
-							sh.Paragraphs[pi].Runs, _ = processRuns(sh.Paragraphs[pi].Runs, scope, recIdx, seqIdx, skipped)
-						}
 					}
 					if len(scope) > 0 {
 						strRec := make(map[string]string, len(scope))
@@ -12999,10 +12907,6 @@ func (d *WordDocument) UpdateFieldsContext(ctx context.Context, opts ...ReaderOp
 			}
 			if len(sh.Blocks) > 0 {
 				walk(sh.Blocks)
-			} else {
-				for pi := range sh.Paragraphs {
-					walkPara(&sh.Paragraphs[pi])
-				}
 			}
 			for ci := range sh.Children {
 				walkShape(sh.Children[ci])
@@ -13719,11 +13623,6 @@ func (d *WordDocument) UpdateFieldsContext(ctx context.Context, opts ...ReaderOp
 			}
 			if len(sh.Blocks) > 0 {
 				walkBlocks(sh.Blocks, sec)
-				docxSyncShapeParagraphs(sh)
-			} else {
-				for pi := range sh.Paragraphs {
-					walkPara(&sh.Paragraphs[pi], sec)
-				}
 			}
 			for ci := range sh.Children {
 				walkShape(sh.Children[ci], sec)
@@ -13865,10 +13764,6 @@ func (d *WordDocument) UpdateFieldsContext(ctx context.Context, opts ...ReaderOp
 			}
 			if len(origSh.Blocks) > 0 {
 				tagBodyParas(secIdx, origSh.Blocks, cloneSh.Blocks)
-			} else {
-				for pi := 0; pi < len(origSh.Paragraphs) && pi < len(cloneSh.Paragraphs); pi++ {
-					tagOnePara(secIdx, &origSh.Paragraphs[pi], &cloneSh.Paragraphs[pi])
-				}
 			}
 			for ci := 0; ci < len(origSh.Children) && ci < len(cloneSh.Children); ci++ {
 				tagShapeParas(secIdx, origSh.Children[ci], cloneSh.Children[ci])
@@ -14329,11 +14224,6 @@ func (d *WordDocument) UpdateFieldsContext(ctx context.Context, opts ...ReaderOp
 			}
 			if len(sh.Blocks) > 0 {
 				applyPageFieldsInBlocks(secIdx, sh.Blocks, isHF)
-				docxSyncShapeParagraphs(sh)
-			} else {
-				for pi := range sh.Paragraphs {
-					applyPageFieldsInPara(secIdx, &sh.Paragraphs[pi], isHF)
-				}
 			}
 			for ci := range sh.Children {
 				applyPageFieldsInShape(secIdx, sh.Children[ci], isHF)
@@ -15160,7 +15050,7 @@ func (d *WordDocument) SaveFileContext(ctx context.Context, path string, opts ..
 	})
 }
 
-// WriteTo 将WordDocument按ECMA-376标准明文写出至目标流并满足io.WriterTo Interface
+// WriteTo 将WordDocument按ECMA-376标准明文写出至目标流并满足io.WriterTo接口
 // 入参: w 目标输出流
 // 返回: int64 写入字节总数, error 写出错误
 func (d *WordDocument) WriteTo(w io.Writer) (int64, error) {
@@ -15198,7 +15088,7 @@ func (d *WordDocument) writeToContext(ctx context.Context, w io.Writer, opts ...
 	defer func() {
 		clear(cfg.encryption.Password)
 	}()
-	var props DocProperties
+	var props DocumentProperties
 	if cfg.hasProps {
 		props = opcMergeCustomPropsFromPkg(d.srcPkg, cfg.hasProps, cfg.props)
 	} else if !d.Properties.isZero() {
@@ -16974,8 +16864,8 @@ func (s *docxWriterState) buildPackageWithPart(d *WordDocument, docPart, mainCT 
 		s.ow.addPart("word/glossary/document.xml", docxCTGlossary, gBytes)
 		s.addInternalRel(docPart, docxRelTypeGlossary, "glossary/document.xml")
 		s.wroteGlossaryPart = true
-	} else if len(d.GlossaryXML) > 0 && !d.glossaryModified {
-		s.ow.addPart("word/glossary/document.xml", docxCTGlossary, d.GlossaryXML)
+	} else if len(d.rawGlossaryXML) > 0 && !d.glossaryModified {
+		s.ow.addPart("word/glossary/document.xml", docxCTGlossary, d.rawGlossaryXML)
 		s.addInternalRel(docPart, docxRelTypeGlossary, "glossary/document.xml")
 		s.wroteGlossaryPart = true
 	}
@@ -19320,7 +19210,7 @@ func (s *docxWriterState) writeDrawingSmartArt(b *bytes.Buffer, part string, sa 
 			Anchor:     sa.Anchor,
 			Fill:       &fallbackFill,
 			Stroke:     &SceneStroke{Paint: SolidScenePaint(rgb8Color(0x44, 0x72, 0xC4)), Width: 1.0},
-			Paragraphs: []WordParagraph{{Align: "center", Runs: []WordRun{{Text: alt, FontSize: 10.5, Color: gfxgo.Black}}}},
+			Blocks:     []WordBlock{{Kind: "paragraph", Paragraph: &WordParagraph{Align: "center", Runs: []WordRun{{Text: alt, FontSize: 10.5, Color: gfxgo.Black}}}}},
 		}
 		s.writeDrawingShape(b, part, fallback, w)
 		return
@@ -20329,21 +20219,6 @@ func (s *docxWriterState) writeWSPShapeBody(b *bytes.Buffer, part string, sh *Wo
 			s.writeBlocks(b, part, sh.Blocks, "", math.Max(w-14.4, 24.0))
 			b.WriteString(`</w:txbxContent></wps:txbx>`)
 			s.activeAutoListKey, s.activeAutoListNumID = savedKey, savedNum
-		} else if len(sh.Paragraphs) > 0 {
-			savedKey, savedNum := s.activeAutoListKey, s.activeAutoListNumID
-			s.activeAutoListKey, s.activeAutoListNumID = "", 0
-			b.WriteString(`<wps:txbx`)
-			if sh.TxbxID > 0 {
-				b.WriteString(` id="`)
-				docxWriteInt(b, int64(sh.TxbxID))
-				b.WriteByte('"')
-			}
-			b.WriteString(`><w:txbxContent>`)
-			for i := range sh.Paragraphs {
-				s.writeParagraph(b, part, &sh.Paragraphs[i], "", math.Max(w-14.4, 24.0))
-			}
-			b.WriteString(`</w:txbxContent></wps:txbx>`)
-			s.activeAutoListKey, s.activeAutoListNumID = savedKey, savedNum
 		} else if sh.TxbxID > 0 {
 			b.WriteString(`<wps:txbx id="`)
 			docxWriteInt(b, int64(sh.TxbxID))
@@ -20484,7 +20359,7 @@ func (s *docxWriterState) writeWPGGroupBody(b *bytes.Buffer, part string, grp *W
 			s.writeWSPShapeBody(b, part, ch, ch.X, ch.Y)
 		}
 	}
-	if len(grp.Blocks) > 0 || len(grp.Paragraphs) > 0 {
+	if len(grp.Blocks) > 0 {
 		tbX, tbY, tbW, tbH := 0.0, 0.0, w, h
 		if grp.groupXfrm != nil && grp.groupXfrm.ChW > 0 && grp.groupXfrm.ChH > 0 {
 			tbX, tbY, tbW, tbH = grp.groupXfrm.ChX, grp.groupXfrm.ChY, grp.groupXfrm.ChW, grp.groupXfrm.ChH
@@ -20494,7 +20369,6 @@ func (s *docxWriterState) writeWPGGroupBody(b *bytes.Buffer, part string, grp *W
 			Width:      tbW,
 			Height:     tbH,
 			Blocks:     grp.Blocks,
-			Paragraphs: grp.Paragraphs,
 		}, tbX, tbY)
 	}
 	for _, im := range grp.ChildImages {
@@ -20626,13 +20500,12 @@ func (s *docxWriterState) writeWPCCanvasBody(b *bytes.Buffer, part string, cv *W
 			s.writeWSPShapeBody(b, part, ch, ch.X, ch.Y)
 		}
 	}
-	if len(cv.Blocks) > 0 || len(cv.Paragraphs) > 0 {
+	if len(cv.Blocks) > 0 {
 		s.writeWSPShapeBody(b, part, &WordShape{
 			PresetGeom: "rect",
 			Width:      math.Max(docxFiniteOrZero(cv.Width), 1),
 			Height:     math.Max(docxFiniteOrZero(cv.Height), 1),
 			Blocks:     cv.Blocks,
-			Paragraphs: cv.Paragraphs,
 		}, 0, 0)
 	}
 	for _, im := range cv.ChildImages {
@@ -20845,24 +20718,8 @@ func (s *docxWriterState) writeDrawingShape(b *bytes.Buffer, part string, sh *Wo
 // writeTable 按ECMA-376规范写出<w:tbl>（适配当前节宽、支持显式0边距/无边框/斜线/竖排/单元格间距/gridBefore与浮动表格）
 // 入参: b 目标字节缓冲区, part 当前所属OPC部件路径, tbl 表格对象指针, secAvailW 正文可用宽度，单位pt
 func (s *docxWriterState) writeTable(b *bytes.Buffer, part string, tbl *WordTable, secAvailW float64) {
-	numCols := min(len(tbl.ColWidths), docxMaxTableTotalCols)
-	for _, row := range tbl.Rows {
-		c := docxClampGridCount(row.GridBefore, docxMaxTableTotalCols)
-		for _, cell := range row.Cells {
-			c += max(docxClampGridCount(cell.ColSpan, docxMaxTableTotalCols), 1)
-			if c >= docxMaxTableTotalCols {
-				c = docxMaxTableTotalCols
-				break
-			}
-		}
-		c += docxClampGridCount(row.GridAfter, docxMaxTableTotalCols)
-		if c > docxMaxTableTotalCols {
-			c = docxMaxTableTotalCols
-		}
-		if c > numCols {
-			numCols = c
-		}
-	}
+	colCap := docxTableColCap(tbl)
+	numCols := docxTableTotalCols(tbl)
 	if numCols == 0 {
 		return
 	}
@@ -21239,7 +21096,7 @@ func (s *docxWriterState) writeTable(b *bytes.Buffer, part string, tbl *WordTabl
 		col := docxClampGridCount(row.GridBefore, numCols)
 		var openCellSDTs []*WordSDT
 		for _, cell := range row.Cells {
-			span := max(docxClampGridCount(cell.ColSpan, docxMaxTableTotalCols), 1)
+			span := max(docxClampGridCount(cell.ColSpan, colCap), 1)
 			cw := cell.Width
 			if cw <= 0 {
 				for k := 0; k < span && col+k < len(colWidths); k++ {
@@ -21410,9 +21267,9 @@ func (s *docxWriterState) writeTable(b *bytes.Buffer, part string, tbl *WordTabl
 				}
 			}
 			b.WriteString(`</w:tc>`)
-			if col < docxMaxTableTotalCols {
-				if span > docxMaxTableTotalCols-col {
-					col = docxMaxTableTotalCols
+			if col < colCap {
+				if span > colCap-col {
+					col = colCap
 				} else {
 					col += span
 				}

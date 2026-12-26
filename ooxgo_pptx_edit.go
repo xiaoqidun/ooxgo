@@ -449,6 +449,9 @@ func pptxSplitPathToComponents(p gfxgo.Path) []gfxgo.Path {
 		case gfxgo.VerbCubic:
 			curBuilder.CubicTo(seg.P0, seg.P1, seg.P2)
 			segCount++
+		case gfxgo.VerbConic:
+			curBuilder.ConicTo(seg.P0, seg.P1, seg.Weight)
+			segCount++
 		case gfxgo.VerbClose:
 			curBuilder.Close()
 			flush()
@@ -511,18 +514,34 @@ func pptxPathToCustomGeometry(localPath gfxgo.Path, bounds gfxgo.Rect) *CustomGe
 		return [2]string{strconv.FormatInt(int64(gx), 10), strconv.FormatInt(int64(gy), 10)}
 	}
 	var cmds []CustomGeometryCmd
+	var cur, subStart gfxgo.Point
 	for seg := range localPath.Segments() {
 		switch seg.Verb {
 		case gfxgo.VerbMove:
 			cmds = append(cmds, CustomGeometryCmd{Kind: "moveTo", Points: [][2]string{fmtPt(seg.P0)}})
+			cur = seg.P0
+			subStart = seg.P0
 		case gfxgo.VerbLine:
 			cmds = append(cmds, CustomGeometryCmd{Kind: "lnTo", Points: [][2]string{fmtPt(seg.P0)}})
+			cur = seg.P0
 		case gfxgo.VerbQuad:
 			cmds = append(cmds, CustomGeometryCmd{Kind: "quadBezTo", Points: [][2]string{fmtPt(seg.P0), fmtPt(seg.P1)}})
+			cur = seg.P1
 		case gfxgo.VerbCubic:
 			cmds = append(cmds, CustomGeometryCmd{Kind: "cubicBezTo", Points: [][2]string{fmtPt(seg.P0), fmtPt(seg.P1), fmtPt(seg.P2)}})
+			cur = seg.P2
+		case gfxgo.VerbConic:
+			if !isFiniteFloat(seg.Weight) || seg.Weight <= 0 {
+				cmds = append(cmds, CustomGeometryCmd{Kind: "lnTo", Points: [][2]string{fmtPt(seg.P1)}})
+			} else {
+				gfxgo.ConicToCubics(cur, seg.P0, seg.P1, seg.Weight, 0.05, func(c1, c2, end gfxgo.Point) {
+					cmds = append(cmds, CustomGeometryCmd{Kind: "cubicBezTo", Points: [][2]string{fmtPt(c1), fmtPt(c2), fmtPt(end)}})
+				})
+			}
+			cur = seg.P1
 		case gfxgo.VerbClose:
 			cmds = append(cmds, CustomGeometryCmd{Kind: "close"})
+			cur = subStart
 		}
 	}
 	return &CustomGeometry{
@@ -2811,6 +2830,46 @@ func (t *SlideTable) SplitCell(r, c, rows, cols int) error {
 	if r < 0 || r >= len(t.Rows) || c < 0 || c >= len(t.Rows[r]) {
 		return fmt.Errorf("%w: cell (%d,%d) out of range", ErrOutOfRange, r, c)
 	}
+	nCols := len(t.ColWidths)
+	for _, row := range t.Rows {
+		if len(row) > nCols {
+			nCols = len(row)
+		}
+	}
+	for rr := range t.Rows {
+		for len(t.Rows[rr]) < nCols {
+			t.Rows[rr] = append(t.Rows[rr], SlideTableCell{
+				RowSpan: 1,
+				ColSpan: 1,
+				VAlign:  "middle",
+				Padding: [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
+			})
+		}
+	}
+	clampSpans := func() {
+		totalR := len(t.Rows)
+		for rr := 0; rr < totalR; rr++ {
+			rowLen := len(t.Rows[rr])
+			for cc := 0; cc < rowLen; cc++ {
+				if t.Rows[rr][cc].Merged {
+					t.Rows[rr][cc].RowSpan = 1
+					t.Rows[rr][cc].ColSpan = 1
+					continue
+				}
+				if t.Rows[rr][cc].RowSpan < 1 {
+					t.Rows[rr][cc].RowSpan = 1
+				} else if t.Rows[rr][cc].RowSpan > totalR-rr {
+					t.Rows[rr][cc].RowSpan = totalR - rr
+				}
+				if t.Rows[rr][cc].ColSpan < 1 {
+					t.Rows[rr][cc].ColSpan = 1
+				} else if t.Rows[rr][cc].ColSpan > rowLen-cc {
+					t.Rows[rr][cc].ColSpan = rowLen - cc
+				}
+			}
+		}
+	}
+	clampSpans()
 	findAnchor := func(tr, tc int) (int, int, bool) {
 		if tr < 0 || tr >= len(t.Rows) || tc < 0 || tc >= len(t.Rows[tr]) {
 			return 0, 0, false
@@ -2823,8 +2882,8 @@ func (t *SlideTable) SplitCell(r, c, rows, cols int) error {
 				if cc >= len(t.Rows[rr]) || t.Rows[rr][cc].Merged {
 					continue
 				}
-				rs := max(t.Rows[rr][cc].RowSpan, 1)
-				cs := max(t.Rows[rr][cc].ColSpan, 1)
+				rs := min(max(t.Rows[rr][cc].RowSpan, 1), len(t.Rows)-rr)
+				cs := min(max(t.Rows[rr][cc].ColSpan, 1), len(t.Rows[rr])-cc)
 				if rr <= tr && tr < rr+rs && cc <= tc && tc < cc+cs {
 					return rr, cc, true
 				}
@@ -2837,8 +2896,8 @@ func (t *SlideTable) SplitCell(r, c, rows, cols int) error {
 		hr, hc = ar, ac
 	}
 	origCell := t.Rows[hr][hc]
-	origRS := max(origCell.RowSpan, 1)
-	origCS := max(origCell.ColSpan, 1)
+	origRS := min(max(origCell.RowSpan, 1), len(t.Rows)-hr)
+	origCS := min(max(origCell.ColSpan, 1), len(t.Rows[hr])-hc)
 	_ = t.UnmergeCells(hr, hc)
 	if rows > origRS {
 		extraRows := rows - origRS
@@ -2853,6 +2912,9 @@ func (t *SlideTable) SplitCell(r, c, rows, cols int) error {
 		baseRow := hr + origRS - 1
 		for k := 0; k < extraRows; k++ {
 			insIdx := hr + origRS + k
+			if insIdx > len(t.Rows) {
+				insIdx = len(t.Rows)
+			}
 			if err := t.InsertRow(insIdx, nil); err != nil {
 				return err
 			}
@@ -2869,10 +2931,15 @@ func (t *SlideTable) SplitCell(r, c, rows, cols int) error {
 					continue
 				}
 				seen[[2]int{ar, ac}] = true
-				rs := max(t.Rows[ar][ac].RowSpan, 1)
-				cs := max(t.Rows[ar][ac].ColSpan, 1)
+				rs := min(max(t.Rows[ar][ac].RowSpan, 1), len(t.Rows)-ar)
+				cs := min(max(t.Rows[ar][ac].ColSpan, 1), len(t.Rows[ar])-ac)
 				if ar+rs == insIdx {
-					t.Rows[ar][ac].RowSpan = rs + 1
+					t.Rows[ar][ac].RowSpan = min(rs+1, len(t.Rows)-ar)
+					for cc := ac; cc < ac+cs && cc < len(t.Rows[insIdx]); cc++ {
+						t.Rows[insIdx][cc] = SlideTableCell{RowSpan: 1, ColSpan: 1, Merged: true}
+					}
+				} else if ar < insIdx && ar+rs > insIdx {
+					t.Rows[ar][ac].RowSpan = rs
 					for cc := ac; cc < ac+cs && cc < len(t.Rows[insIdx]); cc++ {
 						t.Rows[insIdx][cc] = SlideTableCell{RowSpan: 1, ColSpan: 1, Merged: true}
 					}
@@ -2894,6 +2961,9 @@ func (t *SlideTable) SplitCell(r, c, rows, cols int) error {
 		baseCol := hc + origCS - 1
 		for k := 0; k < extraCols; k++ {
 			insCol := hc + origCS + k
+			if insCol > len(t.Rows[hr]) {
+				insCol = len(t.Rows[hr])
+			}
 			if err := t.InsertCol(insCol, eachW); err != nil {
 				return err
 			}
@@ -2907,12 +2977,21 @@ func (t *SlideTable) SplitCell(r, c, rows, cols int) error {
 					continue
 				}
 				seen[[2]int{ar, ac}] = true
-				rs := max(t.Rows[ar][ac].RowSpan, 1)
-				cs := max(t.Rows[ar][ac].ColSpan, 1)
+				rs := min(max(t.Rows[ar][ac].RowSpan, 1), len(t.Rows)-ar)
+				cs := min(max(t.Rows[ar][ac].ColSpan, 1), len(t.Rows[ar])-ac)
 				if ac+cs == insCol {
-					t.Rows[ar][ac].ColSpan = cs + 1
+					t.Rows[ar][ac].ColSpan = min(cs+1, len(t.Rows[ar])-ac)
 					for rr := ar; rr < ar+rs && rr < len(t.Rows); rr++ {
-						t.Rows[rr][insCol] = SlideTableCell{RowSpan: 1, ColSpan: 1, Merged: true}
+						if insCol < len(t.Rows[rr]) {
+							t.Rows[rr][insCol] = SlideTableCell{RowSpan: 1, ColSpan: 1, Merged: true}
+						}
+					}
+				} else if ac < insCol && ac+cs > insCol {
+					t.Rows[ar][ac].ColSpan = cs
+					for rr := ar; rr < ar+rs && rr < len(t.Rows); rr++ {
+						if insCol < len(t.Rows[rr]) {
+							t.Rows[rr][insCol] = SlideTableCell{RowSpan: 1, ColSpan: 1, Merged: true}
+						}
 					}
 				}
 			}
@@ -2950,11 +3029,16 @@ func (t *SlideTable) SplitCell(r, c, rows, cols int) error {
 			if ci < colRem {
 				cSpan++
 			}
+			if rCur >= len(t.Rows) || cCur >= len(t.Rows[rCur]) {
+				break
+			}
 			if ri != 0 || ci != 0 {
 				t.Rows[rCur][cCur] = cloneCellStyle()
 			}
-			if rSpan > 1 || cSpan > 1 {
-				_ = t.MergeCells(rCur, cCur, rCur+rSpan-1, cCur+cSpan-1)
+			endR := min(rCur+rSpan-1, len(t.Rows)-1)
+			endC := min(cCur+cSpan-1, len(t.Rows[rCur])-1)
+			if endR > rCur || endC > cCur {
+				_ = t.MergeCells(rCur, cCur, endR, endC)
 			}
 			cCur += cSpan
 		}
@@ -3366,6 +3450,8 @@ func (p *Presentation) LayoutSlideIndices(ctx context.Context, slideIndices []in
 		return nil, err
 	}
 	cfg := applyReaderOptions(opts)
+	clear(cfg.password)
+	cfg.password = nil
 	fonts := p.directFontCatalog(cfg)
 	tblStyles := pptxBuildDirectTableStyleMap(p.TableStyles)
 	scenes := make([]*PageScene, 0, len(slideIndices))

@@ -3183,7 +3183,11 @@ func (s *PageScene) ExtractPageText() *PageText {
 						needSpace = true
 					} else if prev.hasRight {
 						gap := it.minX - prev.rightX
-						spaceTol := math.Max(math.Min(prev.effSize, it.effSize)*0.22, 2.0)
+						minSz := math.Min(prev.effSize, it.effSize)
+						spaceTol := math.Max(minSz*0.22, 2.0)
+						if autoGap := cjkLatinAutoSpace(lastRune, firstRune, minSz, true, true); autoGap > 0 {
+							spaceTol = math.Max(spaceTol, autoGap*1.35)
+						}
 						if gap > spaceTol {
 							needSpace = true
 						}

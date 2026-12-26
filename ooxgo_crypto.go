@@ -152,9 +152,6 @@ type irmProtectedError struct {
 	info *IRMInfo
 }
 
-// invalidKeyError 包装证书私钥解密失败错误并同时支持ErrInvalidKey与历史ErrInvalidPassword匹配
-type invalidKeyError struct{}
-
 // cryptoStreamConfig 保存流式加密暂存目录、无盘开关、内存上限与诊断回调配置
 type cryptoStreamConfig struct {
 	tempDir          string
@@ -574,6 +571,13 @@ func validateOPCStreamLimits(ra io.ReaderAt, size int64, limits ContainerLimits)
 	return nil
 }
 
+// EncryptStream 直接对明文OOXML流执行无DOM往返的MS-OFFCRYPTO流式加密（支持口令与X.509证书）
+// 入参: dst 加密结果输出流, src 明文输入流, size 明文字节总长度, opts 加密参数配置
+// 返回: error 参数、加密或写出错误
+func EncryptStream(dst io.Writer, src io.Reader, size int64, opts EncryptionOptions) error {
+	return EncryptStreamContext(context.Background(), dst, src, size, opts)
+}
+
 // EncryptStreamContext 携带上下文直接对明文OOXML流执行无DOM往返的MS-OFFCRYPTO流式加密（支持口令与X.509证书）
 // 入参: ctx 取消上下文, dst 加密结果输出流, src 明文输入流, size 明文字节总长度, opts 加密参数配置
 // 返回: error 参数、加密、写出或取消错误
@@ -600,6 +604,13 @@ func EncryptStreamContext(ctx context.Context, dst io.Writer, src io.Reader, siz
 		clonedOpts.Certificates = append([]*x509.Certificate(nil), opts.Certificates...)
 	}
 	return encryptOOXMLStreamWithConfig(ctx, dst, src, size, clonedOpts, cryptoStreamConfig{maxMemBytes: streamMaxMemBytes})
+}
+
+// DecryptStream 直接对密文或明文OOXML流执行无DOM往返流式解密（未加密时原样透传并返回nil元数据）
+// 入参: dst 解密明文输出流, src 源文档随机读取器, size 源文档字节总长度, opts 可选解密配置项
+// 返回: *EncryptionInfo 已解密文档的加密元数据（未加密为nil）, error 参数、解密、限额、校验或IRM错误
+func DecryptStream(dst io.Writer, src io.ReaderAt, size int64, opts ...ReaderOption) (*EncryptionInfo, error) {
+	return DecryptStreamContext(context.Background(), dst, src, size, opts...)
 }
 
 // DecryptStreamContext 携带上下文直接对密文或明文OOXML流执行无DOM往返流式解密（未加密时原样透传并返回nil元数据）
@@ -882,14 +893,6 @@ func populateIRMLicenseFields(licXML string, info *IRMInfo) {
 	}
 }
 
-// extractIRMXMLFromStream 基于已校验物理大小以有限前缀或分块扫描方式从CFB流安全提取XrML/LICENSE片段，避免大流无意义全量读入
-// 入参: cfb 已打开的MS-CFB只读解析器, name 流名称或路径, maxScan 最大扫描字节数（<=0表示按安全上限扫描）
-// 返回: string 提取出的XML片段，未命中返回空串
-func extractIRMXMLFromStream(cfb *cfbReader, name string, maxScan int64) string {
-	xmlStr, _ := extractIRMXMLFromStreamContext(context.Background(), cfb, name, maxScan)
-	return xmlStr
-}
-
 // extractIRMXMLFromStreamContext 携带上下文并按安全上限以有限前缀或分块扫描方式从CFB流提取XrML/LICENSE片段
 // 入参: ctx 取消上下文, cfb 已打开的MS-CFB只读解析器, name 流名称或路径, maxScan 最大扫描字节数（<=0或超限时按安全上限封顶）
 // 返回: string 提取出的XML片段, error 上下文取消错误
@@ -1018,14 +1021,6 @@ func extractIRMXMLFromStreamContext(ctx context.Context, cfb *cfbReader, name st
 		return "", nil
 	}
 	return extractIRMXMLFragment(frag[:n]), nil
-}
-
-// detectIRMCFB 检查已打开的MS-CFB复合文件是否包含IRM/DRM加密数据空间或fExternal外部加密标志
-// 入参: cfb 已打开的MS-CFB只读解析器
-// 返回: *IRMInfo 识别到的IRM元数据, bool 是否为IRM保护文档
-func detectIRMCFB(cfb *cfbReader) (*IRMInfo, bool) {
-	info, ok, _ := detectIRMCFBContext(context.Background(), cfb)
-	return info, ok
 }
 
 // detectIRMCFBContext 携带上下文检查已打开的MS-CFB复合文件是否包含IRM/DRM保护并按安全上限提取发布许可元数据
@@ -1195,13 +1190,6 @@ func isEncryptedCFBContextWithLimits(ctx context.Context, r io.ReaderAt, size in
 	_, hasInfo := cfb.lookupStream("EncryptionInfo")
 	_, hasPkg := cfb.lookupStream("EncryptedPackage")
 	return hasInfo && hasPkg, nil
-}
-
-// decryptOOXMLWithKeyContext 携带上下文、可选口令与可选X.509私钥解密器透明解密MS-OFFCRYPTO文档
-// 入参: ctx 取消上下文, r 加密文档随机读取器, size 加密文档字节总长度, password 解密口令字节切片, decKey 可选私钥解密器, skipIntegrity 是否跳过完整性校验
-// 返回: io.ReaderAt 明文随机解密读取器, int64 明文总字节数, *EncryptionInfo 加密元数据, error 解密、校验、IRM或取消错误
-func decryptOOXMLWithKeyContext(ctx context.Context, r io.ReaderAt, size int64, password []byte, decKey crypto.Decrypter, skipIntegrity bool) (io.ReaderAt, int64, *EncryptionInfo, error) {
-	return decryptOOXMLWithKeyContextWithLimits(ctx, r, size, password, decKey, skipIntegrity, ContainerLimits{})
 }
 
 // decryptOOXMLWithKeyContextWithLimits 携带上下文与容器安全限额透明解密MS-OFFCRYPTO文档
@@ -1825,10 +1813,10 @@ func decryptAgileOOXMLWithKey(ctx context.Context, xmlRaw []byte, pkgRA io.Reade
 		}
 		certAttemptFailed = true
 		if pwEncryptor == nil || len(password) == 0 {
-			return nil, 0, nil, &invalidKeyError{}
+			return nil, 0, nil, ErrInvalidKey
 		}
 	} else if decKey != nil && len(certEncryptors) == 0 && len(password) == 0 {
-		return nil, 0, nil, &invalidKeyError{}
+		return nil, 0, nil, ErrInvalidKey
 	}
 	if pwEncryptor == nil {
 		return nil, 0, nil, ErrEncrypted
@@ -1900,7 +1888,7 @@ func decryptAgileOOXMLWithKey(ctx context.Context, xmlRaw []byte, pkgRA io.Reade
 	clear(calcHash)
 	if !matched {
 		if certAttemptFailed {
-			return nil, 0, nil, &invalidKeyError{}
+			return nil, 0, nil, ErrInvalidKey
 		}
 		if len(password) == 0 {
 			return nil, 0, nil, ErrEncrypted
@@ -3299,18 +3287,6 @@ func (e *irmProtectedError) Error() string {
 // 返回: error 底层哨兵错误
 func (e *irmProtectedError) Unwrap() error {
 	return ErrIRMProtected
-}
-
-// Error 返回证书私钥解密失败错误文本
-// 返回: string 错误描述文本
-func (e *invalidKeyError) Error() string {
-	return ErrInvalidKey.Error()
-}
-
-// Unwrap 返回底层哨兵错误列表以同时支持ErrInvalidKey与历史ErrInvalidPassword匹配
-// 返回: []error 底层哨兵错误列表
-func (e *invalidKeyError) Unwrap() []error {
-	return []error{ErrInvalidKey, ErrInvalidPassword}
 }
 
 // xorKeyStream 使用RC4伪随机生成算法(PRGA)对字节切片执行异或加解密

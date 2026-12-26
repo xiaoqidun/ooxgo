@@ -233,8 +233,8 @@ const (
 	metafileMaxSurfacePixels               = uint64(1) << (25 + (^uint(0)>>63)*3)
 	metafileMaxSurfaceAllocBytes           = uint64(1) << (27 + (^uint(0)>>63)*3)
 	metafileMaxTotalSurfaceBytes           = uint64(96<<20) + uint64(^uint(0)>>63)*uint64(416<<20)
-	metafileMaxOffscreenOps                = 64
-	metafileMaxOffscreenElemSteps          = 4096
+	metafileMaxOffscreenOps                = 1024
+	metafileMaxOffscreenElemSteps          = 262144
 	metafileMinFontSizePt                  = 0.5
 	metafileMaxFontSizePt                  = 4096.0
 	metafileMaxGzipBytes                   = 64 << 20

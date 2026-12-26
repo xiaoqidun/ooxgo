@@ -17,6 +17,7 @@ package ooxgo
 import (
 	"fmt"
 	"math"
+	"math/bits"
 	"strconv"
 	"strings"
 
@@ -34,6 +35,10 @@ const (
 	interopDefaultSlideChartY = 100.0
 	interopDefaultSlideChartW = 480.0
 	interopDefaultSlideChartH = 300.0
+	interopClampTriggerRows   = 1024
+	interopClampTriggerCols   = 256
+	interopClampTriggerCells  = 65536
+	interopMaxTableCells      = 262144
 )
 
 // InteropOptions 控制跨格式表格与图表互转时的样式、边框、合并与公式策略
@@ -75,6 +80,18 @@ type interopWordGridSlot struct {
 	headCol int
 }
 
+// interopCellKey 标识表格互转稀疏映射中的局部行列键
+type interopCellKey struct {
+	row int
+	col int
+}
+
+// interopColSpan 描述单行内连续被占用的半开列区间[start,end)
+type interopColSpan struct {
+	start int
+	end   int
+}
+
 // CopySheetRangeToWordTable 将Excel工作表指定选区转换为原生WordTable
 // 入参: sheet 源工作表指针, rng 0基单元格选区, opts 可选互转配置
 // 返回: *WordTable 转换后的Word表格指针, error 参数或选区错误
@@ -89,7 +106,7 @@ func CopySheetRangeToWordTable(sheet *Sheet, rng CellRange, opts ...InteropOptio
 	opt := interopResolveOptions(opts)
 	nRows := r1 - r0 + 1
 	nCols := c1 - c0 + 1
-	var merges [][]interopMergeAnchor
+	var merges map[interopCellKey]interopMergeAnchor
 	if !opt.ExcludeMerges {
 		merges = interopBuildSheetMergeGrid(sheet, r0, c0, r1, c1)
 	}
@@ -127,20 +144,26 @@ func CopySheetRangeToWordTable(sheet *Sheet, rng CellRange, opts ...InteropOptio
 			spanR := 1
 			vMergeCont := false
 			if merges != nil {
-				m := merges[r][c]
-				if m.isBody && m.headRow == r {
-					c++
-					continue
-				}
-				if m.isHead {
-					spanC = max(m.colSpan, 1)
-					spanR = max(m.rowSpan, 1)
-				} else if m.isBody && m.headCol == c && merges[m.headRow][m.headCol].isHead {
-					spanC = max(merges[m.headRow][m.headCol].colSpan, 1)
-					vMergeCont = true
-				} else if m.isBody {
-					c++
-					continue
+				if m, ok := merges[interopCellKey{row: r, col: c}]; ok {
+					if m.isBody && m.headRow == r {
+						c++
+						continue
+					}
+					if m.isHead {
+						spanC = max(m.colSpan, 1)
+						spanR = max(m.rowSpan, 1)
+					} else if m.isBody && m.headCol == c {
+						if hm, hok := merges[interopCellKey{row: m.headRow, col: m.headCol}]; hok && hm.isHead {
+							spanC = max(hm.colSpan, 1)
+							vMergeCont = true
+						} else {
+							c++
+							continue
+						}
+					} else if m.isBody {
+						c++
+						continue
+					}
 				}
 			}
 			cellW := 0.0
@@ -244,7 +267,7 @@ func CopySheetRangeToSlideTable(sheet *Sheet, rng CellRange, opts ...InteropOpti
 	opt := interopResolveOptions(opts)
 	nRows := r1 - r0 + 1
 	nCols := c1 - c0 + 1
-	var merges [][]interopMergeAnchor
+	var merges map[interopCellKey]interopMergeAnchor
 	if !opt.ExcludeMerges {
 		merges = interopBuildSheetMergeGrid(sheet, r0, c0, r1, c1)
 	}
@@ -278,7 +301,11 @@ func CopySheetRangeToSlideTable(sheet *Sheet, rng CellRange, opts ...InteropOpti
 		rows[r] = make([]SlideTableCell, nCols)
 		for c := 0; c < nCols; c++ {
 			srcC := c0 + c
-			if merges != nil && merges[r][c].isBody {
+			var m interopMergeAnchor
+			if merges != nil {
+				m = merges[interopCellKey{row: r, col: c}]
+			}
+			if m.isBody {
 				rows[r][c] = SlideTableCell{RowSpan: 1, ColSpan: 1, Merged: true}
 				continue
 			}
@@ -290,9 +317,9 @@ func CopySheetRangeToSlideTable(sheet *Sheet, rng CellRange, opts ...InteropOpti
 				VAlign:  "middle",
 				Padding: [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
 			}
-			if merges != nil && merges[r][c].isHead {
-				sCell.RowSpan = max(merges[r][c].rowSpan, 1)
-				sCell.ColSpan = max(merges[r][c].colSpan, 1)
+			if m.isHead {
+				sCell.RowSpan = max(m.rowSpan, 1)
+				sCell.ColSpan = max(m.colSpan, 1)
 			}
 			if st != nil {
 				if !opt.ExcludeStyles {
@@ -379,11 +406,17 @@ func CopyWordTableToSheet(dst *Sheet, src *WordTable, startRow, startCol int, op
 		if pl.cell == nil || !pl.hasContent {
 			continue
 		}
+		if pl.row > math.MaxInt-startRow || pl.col > math.MaxInt-startCol {
+			continue
+		}
 		dst.SetCell(startRow+pl.row, startCol+pl.col, interopWordCellToSheetCell(*pl.cell, opt))
 	}
 	if !opt.ExcludeMerges {
 		for _, mr := range merges {
 			if mr.StartRow < mr.EndRow || mr.StartCol < mr.EndCol {
+				if mr.EndRow > math.MaxInt-startRow || mr.EndCol > math.MaxInt-startCol {
+					continue
+				}
 				_ = dst.MergeCells(startRow+mr.StartRow, startCol+mr.StartCol, startRow+mr.EndRow, startCol+mr.EndCol)
 			}
 		}
@@ -429,7 +462,10 @@ func CopySlideTableToSheet(dst *Sheet, src *SlideTable, startRow, startCol int, 
 	for r := 0; r < nRows; r++ {
 		for c := 0; c < len(src.Rows[r]); c++ {
 			sCell := src.Rows[r][c]
-			m := merges[r][c]
+			var m interopMergeAnchor
+			if merges != nil {
+				m = merges[interopCellKey{row: r, col: c}]
+			}
 			if sCell.Merged || m.isBody {
 				continue
 			}
@@ -457,6 +493,10 @@ func CopyWordTableToSlideTable(src *WordTable, opts ...InteropOptions) (*SlideTa
 	if nCols == 0 {
 		return &SlideTable{}, nil
 	}
+	hi, totalCells := bits.Mul64(uint64(nRows), uint64(nCols))
+	if hi != 0 || totalCells > interopMaxTableCells {
+		return nil, fmt.Errorf("%w: word table dimensions (%d,%d) exceed dense table limit", ErrOutOfRange, nRows, nCols)
+	}
 	colWidths := make([]float64, nCols)
 	for c := 0; c < nCols; c++ {
 		if c < len(src.ColWidths) && src.ColWidths[c] > 0 {
@@ -481,23 +521,21 @@ func CopyWordTableToSlideTable(src *WordTable, opts ...InteropOptions) (*SlideTa
 			rowHeights[r] = interopDefaultRowHeightPt
 		}
 	}
-	slots := make([][]interopWordGridSlot, nRows)
-	for r := 0; r < nRows; r++ {
-		slots[r] = make([]interopWordGridSlot, nCols)
-	}
+	headSlots := make(map[interopCellKey]interopWordGridSlot, len(placements))
+	var bodySlots map[interopCellKey]bool
 	for _, pl := range placements {
 		if pl.row < 0 || pl.row >= nRows || pl.col < 0 || pl.col >= nCols {
 			continue
 		}
 		rs := max(pl.rowSpan, 1)
 		cs := max(pl.colSpan, 1)
-		if pl.row+rs > nRows {
+		if rs > nRows-pl.row {
 			rs = nRows - pl.row
 		}
-		if pl.col+cs > nCols {
+		if cs > nCols-pl.col {
 			cs = nCols - pl.col
 		}
-		slots[pl.row][pl.col] = interopWordGridSlot{
+		headSlots[interopCellKey{row: pl.row, col: pl.col}] = interopWordGridSlot{
 			cell:    pl.cell,
 			isHead:  true,
 			rowSpan: rs,
@@ -505,15 +543,16 @@ func CopyWordTableToSlideTable(src *WordTable, opts ...InteropOptions) (*SlideTa
 			headRow: pl.row,
 			headCol: pl.col,
 		}
-		for dr := 0; dr < rs; dr++ {
-			for dc := 0; dc < cs; dc++ {
-				if dr == 0 && dc == 0 {
-					continue
-				}
-				slots[pl.row+dr][pl.col+dc] = interopWordGridSlot{
-					isBody:  true,
-					headRow: pl.row,
-					headCol: pl.col,
+		if !opt.ExcludeMerges && (rs > 1 || cs > 1) {
+			if bodySlots == nil {
+				bodySlots = make(map[interopCellKey]bool)
+			}
+			for dr := 0; dr < rs; dr++ {
+				for dc := 0; dc < cs; dc++ {
+					if dr == 0 && dc == 0 {
+						continue
+					}
+					bodySlots[interopCellKey{row: pl.row + dr, col: pl.col + dc}] = true
 				}
 			}
 		}
@@ -522,12 +561,12 @@ func CopyWordTableToSlideTable(src *WordTable, opts ...InteropOptions) (*SlideTa
 	for r := 0; r < nRows; r++ {
 		rows[r] = make([]SlideTableCell, nCols)
 		for c := 0; c < nCols; c++ {
-			sl := slots[r][c]
-			if sl.isBody && !opt.ExcludeMerges {
+			key := interopCellKey{row: r, col: c}
+			if bodySlots != nil && bodySlots[key] {
 				rows[r][c] = SlideTableCell{RowSpan: 1, ColSpan: 1, Merged: true}
 				continue
 			}
-			if sl.isHead && sl.cell != nil {
+			if sl, ok := headSlots[key]; ok && sl.isHead && sl.cell != nil {
 				sCell := interopWordCellToSlideCell(*sl.cell, opt)
 				if !opt.ExcludeMerges {
 					sCell.RowSpan = max(sl.rowSpan, 1)
@@ -582,6 +621,9 @@ func CopySlideTableToWordTable(src *SlideTable, opts ...InteropOptions) (*WordTa
 	if nCols == 0 {
 		return &WordTable{}, nil
 	}
+	if hi, totalCells := bits.Mul64(uint64(nRows), uint64(nCols)); hi != 0 || totalCells > interopMaxTableCells {
+		return nil, fmt.Errorf("%w: slide table dimensions (%d,%d) exceed dense table limit", ErrOutOfRange, nRows, nCols)
+	}
 	colWidths := make([]float64, nCols)
 	totalW := 0.0
 	for c := 0; c < nCols; c++ {
@@ -592,7 +634,7 @@ func CopySlideTableToWordTable(src *SlideTable, opts ...InteropOptions) (*WordTa
 		colWidths[c] = w
 		totalW += w
 	}
-	var merges [][]interopMergeAnchor
+	var merges map[interopCellKey]interopMergeAnchor
 	if !opt.ExcludeMerges {
 		merges = interopBuildSlideMergeGrid(src, nRows, nCols)
 	}
@@ -610,20 +652,26 @@ func CopySlideTableToWordTable(src *SlideTable, opts ...InteropOptions) (*WordTa
 			spanR := 1
 			vMergeCont := false
 			if merges != nil {
-				m := merges[r][c]
-				if m.isBody && m.headRow == r {
-					c++
-					continue
-				}
-				if m.isHead {
-					spanC = max(m.colSpan, 1)
-					spanR = max(m.rowSpan, 1)
-				} else if m.isBody && m.headCol == c && merges[m.headRow][m.headCol].isHead {
-					spanC = max(merges[m.headRow][m.headCol].colSpan, 1)
-					vMergeCont = true
-				} else if m.isBody {
-					c++
-					continue
+				if m, ok := merges[interopCellKey{row: r, col: c}]; ok {
+					if m.isBody && m.headRow == r {
+						c++
+						continue
+					}
+					if m.isHead {
+						spanC = max(m.colSpan, 1)
+						spanR = max(m.rowSpan, 1)
+					} else if m.isBody && m.headCol == c {
+						if hm, hok := merges[interopCellKey{row: m.headRow, col: m.headCol}]; hok && hm.isHead {
+							spanC = max(hm.colSpan, 1)
+							vMergeCont = true
+						} else {
+							c++
+							continue
+						}
+					} else if m.isBody {
+						c++
+						continue
+					}
 				}
 			}
 			cellW := 0.0
@@ -940,7 +988,54 @@ func interopSheetContentBounds(sheet *Sheet) (int, int, bool) {
 	return maxR, maxC, true
 }
 
-// interopClampRangeToSheet 规范化选区并对超出工作表真实数据或合并边界的超大选区执行防OOM安全裁剪
+// interopSheetContentBoundsInRange 计算工作表在指定选区交集内的真实有效单元格或合并区域行列上界
+// 入参: sheet 源工作表指针, r0 选区首行, c0 选区首列, r1 选区末行, c1 选区末列
+// 返回: int 选区内最大有内容行号, int 选区内最大有内容列号, bool 选区内是否存在任意内容或合并区域
+func interopSheetContentBoundsInRange(sheet *Sheet, r0, c0, r1, c1 int) (int, int, bool) {
+	if sheet == nil {
+		return 0, 0, false
+	}
+	maxR, maxC := -1, -1
+	for r, cols := range sheet.Rows {
+		if r < r0 || r > r1 || len(cols) == 0 {
+			continue
+		}
+		for c, cell := range cols {
+			if c < c0 || c > c1 {
+				continue
+			}
+			if cell.Type == CellEmpty && cell.Text == "" && cell.Raw == "" && cell.Formula == "" && len(cell.RichText) == 0 && cell.Style == nil && cell.LinkURI == "" {
+				continue
+			}
+			if r > maxR {
+				maxR = r
+			}
+			if c > maxC {
+				maxC = c
+			}
+		}
+	}
+	for _, m := range sheet.Merges {
+		sr, er := min(m.StartRow, m.EndRow), max(m.StartRow, m.EndRow)
+		sc, ec := min(m.StartCol, m.EndCol), max(m.StartCol, m.EndCol)
+		mr0, mc0 := max(sr, r0), max(sc, c0)
+		mr1, mc1 := min(er, r1), min(ec, c1)
+		if mr0 <= mr1 && mc0 <= mc1 {
+			if mr1 > maxR {
+				maxR = mr1
+			}
+			if mc1 > maxC {
+				maxC = mc1
+			}
+		}
+	}
+	if maxR < r0 || maxC < c0 {
+		return 0, 0, false
+	}
+	return maxR, maxC, true
+}
+
+// interopClampRangeToSheet 规范化选区并对超出工作表真实数据或合并边界的超大选区执行溢出安全裁剪与防OOM保护
 // 入参: sheet 源工作表指针, rng 目标选区范围
 // 返回: int 裁剪后起始行, int 裁剪后起始列, int 裁剪后结束行, int 裁剪后结束列, error 选区非法或无有效区域错误
 func interopClampRangeToSheet(sheet *Sheet, rng CellRange) (int, int, int, int, error) {
@@ -948,9 +1043,10 @@ func interopClampRangeToSheet(sheet *Sheet, rng CellRange) (int, int, int, int, 
 	if !ok {
 		return 0, 0, 0, 0, fmt.Errorf("%w: negative cell range (%d,%d)-(%d,%d)", ErrOutOfRange, rng.StartRow, rng.StartCol, rng.EndRow, rng.EndCol)
 	}
-	nRows := int64(r1 - r0 + 1)
-	nCols := int64(c1 - c0 + 1)
-	if nRows > 1024 || nCols > 256 || nRows*nCols > 65536 {
+	rowSpan := uint64(r1-r0) + 1
+	colSpan := uint64(c1-c0) + 1
+	hi, total := bits.Mul64(rowSpan, colSpan)
+	if rowSpan > interopClampTriggerRows || colSpan > interopClampTriggerCols || hi != 0 || total > interopClampTriggerCells {
 		maxR, maxC, hasContent := interopSheetContentBounds(sheet)
 		if !hasContent {
 			return 0, 0, 0, 0, fmt.Errorf("%w: empty sheet for huge range", ErrOutOfRange)
@@ -964,20 +1060,36 @@ func interopClampRangeToSheet(sheet *Sheet, rng CellRange) (int, int, int, int, 
 		if r0 > r1 || c0 > c1 {
 			return 0, 0, 0, 0, fmt.Errorf("%w: range outside sheet content bounds", ErrOutOfRange)
 		}
+		rowSpan = uint64(r1-r0) + 1
+		colSpan = uint64(c1-c0) + 1
+		hi, total = bits.Mul64(rowSpan, colSpan)
+		if hi != 0 || total > interopMaxTableCells {
+			inR, inC, hasIn := interopSheetContentBoundsInRange(sheet, r0, c0, r1, c1)
+			if !hasIn {
+				return 0, 0, 0, 0, fmt.Errorf("%w: range outside sheet content bounds", ErrOutOfRange)
+			}
+			r1 = inR
+			c1 = inC
+			rowSpan = uint64(r1-r0) + 1
+			colSpan = uint64(c1-c0) + 1
+			hi, total = bits.Mul64(rowSpan, colSpan)
+		}
+	}
+	if rowSpan > uint64(math.MaxInt) || colSpan > uint64(math.MaxInt) || hi != 0 || total > interopMaxTableCells {
+		return 0, 0, 0, 0, fmt.Errorf("%w: range (%d,%d)-(%d,%d) exceeds dense table limit", ErrOutOfRange, r0, c0, r1, c1)
 	}
 	return r0, c0, r1, c1, nil
 }
 
-// interopBuildSheetMergeGrid 将工作表合并区域裁剪并展开为目标选区内的局部二维合并网格，自动跳过重叠合并区确保所有头格跨度>=1
+// interopBuildSheetMergeGrid 将工作表合并区域裁剪并构建为稀疏局部合并映射，自动跳过重叠合并区确保所有头格跨度>=1
 // 入参: sheet 源工作表指针, r0 选区首行, c0 选区首列, r1 选区末行, c1 选区末列
-// 返回: [][]interopMergeAnchor 局部行列尺寸的合并信息二维表
-func interopBuildSheetMergeGrid(sheet *Sheet, r0, c0, r1, c1 int) [][]interopMergeAnchor {
-	nRows := r1 - r0 + 1
-	nCols := c1 - c0 + 1
-	grid := make([][]interopMergeAnchor, nRows)
-	for r := range grid {
-		grid[r] = make([]interopMergeAnchor, nCols)
+// 返回: map[interopCellKey]interopMergeAnchor 稀疏局部合并映射（无命中合并区时返回nil）
+func interopBuildSheetMergeGrid(sheet *Sheet, r0, c0, r1, c1 int) map[interopCellKey]interopMergeAnchor {
+	if sheet == nil || len(sheet.Merges) == 0 {
+		return nil
 	}
+	var accepted []CellRange
+	var grid map[interopCellKey]interopMergeAnchor
 	for _, m := range sheet.Merges {
 		sr, sc := m.StartRow, m.StartCol
 		er, ec := m.EndRow, m.EndCol
@@ -997,18 +1109,20 @@ func interopBuildSheetMergeGrid(sheet *Sheet, r0, c0, r1, c1 int) [][]interopMer
 		lr0, lc0 := mr0-r0, mc0-c0
 		lr1, lc1 := mr1-r0, mc1-c0
 		overlap := false
-		for r := lr0; r <= lr1 && !overlap; r++ {
-			for c := lc0; c <= lc1; c++ {
-				if grid[r][c].isHead || grid[r][c].isBody {
-					overlap = true
-					break
-				}
+		for _, ex := range accepted {
+			if lr0 <= ex.EndRow && lr1 >= ex.StartRow && lc0 <= ex.EndCol && lc1 >= ex.StartCol {
+				overlap = true
+				break
 			}
 		}
 		if overlap {
 			continue
 		}
-		grid[lr0][lc0] = interopMergeAnchor{
+		accepted = append(accepted, CellRange{StartRow: lr0, StartCol: lc0, EndRow: lr1, EndCol: lc1})
+		if grid == nil {
+			grid = make(map[interopCellKey]interopMergeAnchor)
+		}
+		grid[interopCellKey{row: lr0, col: lc0}] = interopMergeAnchor{
 			rowSpan: lr1 - lr0 + 1,
 			colSpan: lc1 - lc0 + 1,
 			isHead:  true,
@@ -1020,7 +1134,7 @@ func interopBuildSheetMergeGrid(sheet *Sheet, r0, c0, r1, c1 int) [][]interopMer
 				if r == lr0 && c == lc0 {
 					continue
 				}
-				grid[r][c] = interopMergeAnchor{
+				grid[interopCellKey{row: r, col: c}] = interopMergeAnchor{
 					isBody:  true,
 					headRow: lr0,
 					headCol: lc0,
@@ -1031,44 +1145,45 @@ func interopBuildSheetMergeGrid(sheet *Sheet, r0, c0, r1, c1 int) [][]interopMer
 	return grid
 }
 
-// interopBuildSlideMergeGrid 将SlideTable的合并跨度展开为无重叠的局部二维合并网格，确保所有头格跨度>=1且不越界
+// interopBuildSlideMergeGrid 将SlideTable的合并跨度构建为无重叠的稀疏局部合并映射，确保所有头格跨度>=1且不越界
 // 入参: src 源幻灯片表格指针, nRows 表格总行数, nCols 表格总列数
-// 返回: [][]interopMergeAnchor 局部行列尺寸的合并信息二维表
-func interopBuildSlideMergeGrid(src *SlideTable, nRows, nCols int) [][]interopMergeAnchor {
-	grid := make([][]interopMergeAnchor, nRows)
-	for r := range grid {
-		grid[r] = make([]interopMergeAnchor, nCols)
-	}
+// 返回: map[interopCellKey]interopMergeAnchor 稀疏局部合并映射（无合并区时返回nil）
+func interopBuildSlideMergeGrid(src *SlideTable, nRows, nCols int) map[interopCellKey]interopMergeAnchor {
+	var accepted []CellRange
+	var grid map[interopCellKey]interopMergeAnchor
 	for r := 0; r < nRows && r < len(src.Rows); r++ {
 		for c := 0; c < nCols && c < len(src.Rows[r]); c++ {
 			sCell := src.Rows[r][c]
-			if sCell.Merged || grid[r][c].isHead || grid[r][c].isBody {
+			if sCell.Merged {
 				continue
 			}
 			rs := max(sCell.RowSpan, 1)
 			cs := max(sCell.ColSpan, 1)
-			if r+rs > nRows {
+			if rs > nRows-r {
 				rs = nRows - r
 			}
-			if c+cs > nCols {
+			if cs > nCols-c {
 				cs = nCols - c
 			}
 			if rs == 1 && cs == 1 {
 				continue
 			}
+			lr1, lc1 := r+rs-1, c+cs-1
 			overlap := false
-			for dr := 0; dr < rs && !overlap; dr++ {
-				for dc := 0; dc < cs; dc++ {
-					if grid[r+dr][c+dc].isHead || grid[r+dr][c+dc].isBody {
-						overlap = true
-						break
-					}
+			for _, ex := range accepted {
+				if r <= ex.EndRow && lr1 >= ex.StartRow && c <= ex.EndCol && lc1 >= ex.StartCol {
+					overlap = true
+					break
 				}
 			}
 			if overlap {
 				continue
 			}
-			grid[r][c] = interopMergeAnchor{
+			accepted = append(accepted, CellRange{StartRow: r, StartCol: c, EndRow: lr1, EndCol: lc1})
+			if grid == nil {
+				grid = make(map[interopCellKey]interopMergeAnchor)
+			}
+			grid[interopCellKey{row: r, col: c}] = interopMergeAnchor{
 				rowSpan: rs,
 				colSpan: cs,
 				isHead:  true,
@@ -1080,7 +1195,7 @@ func interopBuildSlideMergeGrid(src *SlideTable, nRows, nCols int) [][]interopMe
 					if dr == 0 && dc == 0 {
 						continue
 					}
-					grid[r+dr][c+dc] = interopMergeAnchor{
+					grid[interopCellKey{row: r + dr, col: c + dc}] = interopMergeAnchor{
 						isBody:  true,
 						headRow: r,
 						headCol: c,
@@ -1105,20 +1220,85 @@ func interopResolveWordTableGrid(src *WordTable) (int, int, []interopWordGridPla
 		colSpan  int
 		placeIdx int
 	}
-	activeVMerge := make(map[int]*vMergeTrack)
-	occupied := make(map[int]map[int]bool)
-	rsSpanStart := make(map[int]map[int]int)
-	markOcc := func(r, c int) {
-		if occupied[r] == nil {
-			occupied[r] = make(map[int]bool)
+	safeAdd := func(a, b int) int {
+		if b <= 0 {
+			return a
 		}
-		occupied[r][c] = true
+		if a > math.MaxInt-b {
+			return math.MaxInt
+		}
+		return a + b
+	}
+	activeVMerge := make(map[int]*vMergeTrack)
+	occRanges := make([][]interopColSpan, nRows)
+	rsSpanStart := make(map[int]map[int]int)
+	markOccSpan := func(r, start, length int) {
+		if r < 0 || r >= nRows || length <= 0 {
+			return
+		}
+		occRanges[r] = append(occRanges[r], interopColSpan{start: start, end: safeAdd(start, length)})
+	}
+	occEndAt := func(r, col int) (int, bool) {
+		end := col
+		found := false
+		for _, sp := range occRanges[r] {
+			if sp.start <= col && col < sp.end {
+				if !found || sp.end > end {
+					end = sp.end
+					found = true
+				}
+			}
+		}
+		return end, found
+	}
+	skipAllOcc := func(r, col int) int {
+		for {
+			nextC, yes := occEndAt(r, col)
+			if !yes || nextC <= col {
+				return col
+			}
+			col = nextC
+		}
+	}
+	skipNonRSOcc := func(r, col int) int {
+		rsRow := rsSpanStart[r]
+		for {
+			if rsRow != nil && rsRow[col] > 0 {
+				return col
+			}
+			nextC, yes := occEndAt(r, col)
+			if !yes || nextC <= col {
+				return col
+			}
+			limit := nextC
+			for k, v := range rsRow {
+				if v > 0 && k > col && k < limit {
+					limit = k
+				}
+			}
+			col = limit
+		}
+	}
+	availSpan := func(r, col, want int) int {
+		if want <= 0 {
+			return 0
+		}
+		limit := safeAdd(col, want)
+		for _, sp := range occRanges[r] {
+			if sp.start <= col && col < sp.end {
+				return 0
+			}
+			if sp.start > col && sp.start < limit {
+				limit = sp.start
+			}
+		}
+		return limit - col
 	}
 	tableCols := len(src.ColWidths)
 	for _, r := range src.Rows {
 		rc := max(r.GridBefore, 0)
 		for _, c := range r.Cells {
-			rc += max(c.ColSpan, 1)
+			rc = safeAdd(rc, max(c.ColSpan, 1))
 		}
 		if rc > tableCols {
 			tableCols = rc
@@ -1128,7 +1308,7 @@ func interopResolveWordTableGrid(src *WordTable) (int, int, []interopWordGridPla
 	var pendingMerges []CellRange
 	closeActiveOverlap := func(fromCol, toCol, endRow int) {
 		for cKey, tr := range activeVMerge {
-			if cKey+tr.colSpan > fromCol && cKey < toCol {
+			if safeAdd(cKey, tr.colSpan) > fromCol && cKey < toCol {
 				spanR := max(endRow-tr.startRow+1, 1)
 				if tr.placeIdx >= 0 && tr.placeIdx < len(placements) {
 					placements[tr.placeIdx].rowSpan = spanR
@@ -1138,7 +1318,7 @@ func interopResolveWordTableGrid(src *WordTable) (int, int, []interopWordGridPla
 						StartRow: tr.startRow,
 						StartCol: cKey,
 						EndRow:   endRow,
-						EndCol:   cKey + tr.colSpan - 1,
+						EndCol:   safeAdd(cKey, tr.colSpan-1),
 					})
 				}
 				delete(activeVMerge, cKey)
@@ -1151,13 +1331,13 @@ func interopResolveWordTableGrid(src *WordTable) (int, int, []interopWordGridPla
 		colCur := max(wRow.GridBefore, 0)
 		rowSpanOccCols := 0
 		for _, sp := range rsSpanStart[rIdx] {
-			rowSpanOccCols += sp
+			rowSpanOccCols = safeAdd(rowSpanOccCols, sp)
 		}
 		rowCellsCols := colCur
 		for _, c := range wRow.Cells {
-			rowCellsCols += max(c.ColSpan, 1)
+			rowCellsCols = safeAdd(rowCellsCols, max(c.ColSpan, 1))
 		}
-		rowOmittedRS := rowSpanOccCols > 0 && rowCellsCols+rowSpanOccCols <= tableCols
+		rowOmittedRS := rowSpanOccCols > 0 && safeAdd(rowCellsCols, rowSpanOccCols) <= tableCols
 		rowSeenCols := make(map[int]bool)
 		for cIdx := range wRow.Cells {
 			wCell := &wRow.Cells[cIdx]
@@ -1165,48 +1345,37 @@ func interopResolveWordTableGrid(src *WordTable) (int, int, []interopWordGridPla
 			rs := max(wCell.RowSpan, 1)
 			if wCell.VMergeContinue {
 				if rowOmittedRS {
-					for occupied[rIdx] != nil && occupied[rIdx][colCur] {
-						colCur++
-					}
+					colCur = skipAllOcc(rIdx, colCur)
 				} else {
-					for occupied[rIdx] != nil && occupied[rIdx][colCur] && (rsSpanStart[rIdx] == nil || rsSpanStart[rIdx][colCur] == 0) {
-						colCur++
-					}
+					colCur = skipNonRSOcc(rIdx, colCur)
 					if rsSpanStart[rIdx] != nil && rsSpanStart[rIdx][colCur] > 0 {
 						delete(rsSpanStart[rIdx], colCur)
-						colCur += cs
+						colCur = safeAdd(colCur, cs)
 						continue
 					}
 				}
 				if tr, ok := activeVMerge[colCur]; ok && tr.colSpan == cs {
 					rowSeenCols[colCur] = true
-					for dc := 0; dc < cs; dc++ {
-						markOcc(rIdx, colCur+dc)
+					markOccSpan(rIdx, colCur, cs)
+					if endC := safeAdd(colCur, cs); endC > maxCols {
+						maxCols = endC
 					}
-					if colCur+cs > maxCols {
-						maxCols = colCur + cs
-					}
-					colCur += cs
+					colCur = safeAdd(colCur, cs)
 					continue
 				}
-				closeActiveOverlap(colCur, colCur+cs, rIdx-1)
-				effCS := 0
-				for effCS < cs && (occupied[rIdx] == nil || !occupied[rIdx][colCur+effCS]) {
-					effCS++
-				}
+				closeActiveOverlap(colCur, safeAdd(colCur, cs), rIdx-1)
+				effCS := availSpan(rIdx, colCur, cs)
 				if effCS > 0 {
-					for dc := 0; dc < effCS; dc++ {
-						markOcc(rIdx, colCur+dc)
-					}
-					if colCur+effCS > maxCols {
-						maxCols = colCur + effCS
+					markOccSpan(rIdx, colCur, effCS)
+					if endC := safeAdd(colCur, effCS); endC > maxCols {
+						maxCols = endC
 					}
 					if effCS > 1 {
 						pendingMerges = append(pendingMerges, CellRange{
 							StartRow: rIdx,
 							StartCol: colCur,
 							EndRow:   rIdx,
-							EndCol:   colCur + effCS - 1,
+							EndCol:   safeAdd(colCur, effCS-1),
 						})
 					}
 					hasContent := strings.TrimSpace(docxBlocksPlainText(wCell.Blocks)) != ""
@@ -1221,20 +1390,15 @@ func interopResolveWordTableGrid(src *WordTable) (int, int, []interopWordGridPla
 						})
 					}
 				}
-				colCur += cs
+				colCur = safeAdd(colCur, cs)
 				continue
 			}
-			for occupied[rIdx] != nil && occupied[rIdx][colCur] {
-				colCur++
-			}
-			effCS := 0
-			for effCS < cs && (occupied[rIdx] == nil || !occupied[rIdx][colCur+effCS]) {
-				effCS++
-			}
+			colCur = skipAllOcc(rIdx, colCur)
+			effCS := availSpan(rIdx, colCur, cs)
 			if effCS == 0 {
 				effCS = 1
 			}
-			closeActiveOverlap(colCur, colCur+effCS, rIdx-1)
+			closeActiveOverlap(colCur, safeAdd(colCur, effCS), rIdx-1)
 			effRS := min(rs, nRows-rIdx)
 			if effRS < 1 {
 				effRS = 1
@@ -1256,27 +1420,23 @@ func interopResolveWordTableGrid(src *WordTable) (int, int, []interopWordGridPla
 						}
 						rsSpanStart[rIdx+dr][colCur] = effCS
 					}
-					for dc := 0; dc < effCS; dc++ {
-						markOcc(rIdx+dr, colCur+dc)
-					}
+					markOccSpan(rIdx+dr, colCur, effCS)
 				}
 				pendingMerges = append(pendingMerges, CellRange{
 					StartRow: rIdx,
 					StartCol: colCur,
 					EndRow:   rIdx + effRS - 1,
-					EndCol:   colCur + effCS - 1,
+					EndCol:   safeAdd(colCur, effCS-1),
 				})
 			} else {
 				activeVMerge[colCur] = &vMergeTrack{startRow: rIdx, colSpan: effCS, placeIdx: placeIdx}
 				rowSeenCols[colCur] = true
-				for dc := 0; dc < effCS; dc++ {
-					markOcc(rIdx, colCur+dc)
-				}
+				markOccSpan(rIdx, colCur, effCS)
 			}
-			if colCur+effCS > maxCols {
-				maxCols = colCur + effCS
+			if endC := safeAdd(colCur, effCS); endC > maxCols {
+				maxCols = endC
 			}
-			colCur += cs
+			colCur = safeAdd(colCur, cs)
 		}
 		for cKey, tr := range activeVMerge {
 			if !rowSeenCols[cKey] {
@@ -1289,7 +1449,7 @@ func interopResolveWordTableGrid(src *WordTable) (int, int, []interopWordGridPla
 						StartRow: tr.startRow,
 						StartCol: cKey,
 						EndRow:   rIdx - 1,
-						EndCol:   cKey + tr.colSpan - 1,
+						EndCol:   safeAdd(cKey, tr.colSpan-1),
 					})
 				}
 				delete(activeVMerge, cKey)
@@ -1307,7 +1467,7 @@ func interopResolveWordTableGrid(src *WordTable) (int, int, []interopWordGridPla
 				StartRow: tr.startRow,
 				StartCol: cKey,
 				EndRow:   lastRow,
-				EndCol:   cKey + tr.colSpan - 1,
+				EndCol:   safeAdd(cKey, tr.colSpan-1),
 			})
 		}
 	}

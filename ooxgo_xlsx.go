@@ -87,7 +87,6 @@ const (
 	xlsxDefaultColWidthPt         = 48.0
 	xlsxDefaultRowHeightPt        = 15.0
 	xlsxDefaultFontSizePt         = 11.0
-	xlsxMaxAutoRowHeightPt        = 409.5
 	xlsxCellPadXPt                = 2.5
 	xlsxCellPadYPt                = 2.0
 	xlsxHeadingRowWidthPt         = 26.0
@@ -645,7 +644,6 @@ type Cell struct {
 	LinkTooltip          string
 	Style                *CellStyle
 	NumColor             *gfxgo.Color
-	RichFields           map[string]string
 	RichValue            *CellRichValue
 	origVM               int
 	origCM               int
@@ -655,7 +653,6 @@ type Cell struct {
 	origRichImgHash      [32]byte
 	origRichImgAlt       string
 	hasOrigRichImg       bool
-	origRichFields       map[string]string
 	origRichValue        *CellRichValue
 	daHasProps           bool
 	daDynamic            bool
@@ -1044,68 +1041,68 @@ type SheetImage struct {
 
 // SheetShape 描述工作表中锚定的DrawingML矢量形状、连接线、组合容器、SmartArt图示、完整填充描边特效、富文本段落与超链接
 type SheetShape struct {
-	ID             int
-	Kind           SheetShapeKind
-	Name           string
-	PresetGeom     string
-	FromCol        int
-	FromRow        int
-	FromColOff     float64
-	FromRowOff     float64
-	ToCol          int
-	ToRow          int
-	ToColOff       float64
-	ToRowOff       float64
-	Width          float64
-	Height         float64
-	OneCell        bool
-	Absolute       bool
-	AbsX           float64
-	AbsY           float64
-	EditAs         string
-	Hidden         bool
-	PrintObject    *bool
-	ChildX         float64
-	ChildY         float64
-	ChildW         float64
-	ChildH         float64
-	ChOffX         float64
-	ChOffY         float64
-	ChExtW         float64
-	ChExtH         float64
-	Rotation       float64
-	FlipH          bool
-	FlipV          bool
-	FillColor      *gfxgo.Color
-	FillPaint      *ScenePaint
-	Stroke         *CellBorder
-	LineWidthPt    float64
-	LineDash       string
-	HeadEnd        *SceneLineEnd
-	TailEnd        *SceneLineEnd
-	Effects        *SceneEffects
-	Scene3D        *Drawing3DScene
-	Shape3D        *Drawing3DShape
-	WordArtPreset  string
-	WordArtAdjusts map[string]float64
-	MathFormula    *MathFormula
-	Text           string
-	Paragraphs     []SlideParagraph
-	TextColor      *gfxgo.Color
-	FontFamily     string
-	FontSize       float64
-	Bold           bool
-	HAlign         string
-	VAlign         string
-	CustomGeomXML  []byte
-	AdjustValues   map[string]int64
-	StCxn          *SheetShapeConnection
-	EndCxn         *SheetShapeConnection
-	LinkURI        string
-	Children       []SheetShape
-	SmartArt       *SmartArtParts
-	ImageData      []byte
-	ImageFormat    string
+	ID              int
+	Kind            SheetShapeKind
+	Name            string
+	PresetGeom      string
+	FromCol         int
+	FromRow         int
+	FromColOff      float64
+	FromRowOff      float64
+	ToCol           int
+	ToRow           int
+	ToColOff        float64
+	ToRowOff        float64
+	Width           float64
+	Height          float64
+	OneCell         bool
+	Absolute        bool
+	AbsX            float64
+	AbsY            float64
+	EditAs          string
+	Hidden          bool
+	PrintObject     *bool
+	ChildX          float64
+	ChildY          float64
+	ChildW          float64
+	ChildH          float64
+	ChOffX          float64
+	ChOffY          float64
+	ChExtW          float64
+	ChExtH          float64
+	Rotation        float64
+	FlipH           bool
+	FlipV           bool
+	FillColor       *gfxgo.Color
+	FillPaint       *ScenePaint
+	Stroke          *CellBorder
+	LineWidthPt     float64
+	LineDash        string
+	HeadEnd         *SceneLineEnd
+	TailEnd         *SceneLineEnd
+	Effects         *SceneEffects
+	Scene3D         *Drawing3DScene
+	Shape3D         *Drawing3DShape
+	TextWarp        string
+	TextWarpAdjusts map[string]float64
+	MathFormula     *MathFormula
+	Text            string
+	Paragraphs      []SlideParagraph
+	TextColor       *gfxgo.Color
+	FontFamily      string
+	FontSize        float64
+	Bold            bool
+	HAlign          string
+	VAlign          string
+	CustomGeomXML   []byte
+	AdjustValues    map[string]int64
+	StCxn           *SheetShapeConnection
+	EndCxn          *SheetShapeConnection
+	LinkURI         string
+	Children        []SheetShape
+	SmartArt        *SmartArtParts
+	ImageData       []byte
+	ImageFormat     string
 }
 
 // WorkbookCommentPerson 描述Office 365现代线程批注作者档案条目
@@ -1444,8 +1441,7 @@ type SheetTable struct {
 	ShowLastColumn    bool
 	ShowRowStripes    bool
 	ShowColumnStripes bool
-	Columns           []string
-	ColumnDefs        []SheetTableColumn
+	Columns           []SheetTableColumn
 	AutoFilter        *SheetAutoFilter
 	SortState         *SheetSortState
 	tableType         string
@@ -1906,9 +1902,9 @@ type Sheet struct {
 
 // Workbook 描述完整XLSX工作簿的元数据属性、主题、计算属性、视图、历法、保护配置、命名定义、外部链接、连接、样式库与全部工作表指针切片
 type Workbook struct {
-	Properties             DocProperties
+	Properties             DocumentProperties
 	Theme                  *Theme
-	CalcProps              *WorkbookCalcProperties
+	CalcProperties         *WorkbookCalcProperties
 	CodeName               string
 	View                   *WorkbookView
 	CustomViews            []WorkbookCustomView
@@ -1917,7 +1913,7 @@ type Workbook struct {
 	DefinedNames           []DefinedName
 	ExternalLinks          []WorkbookExternalLink
 	Connections            []WorkbookConnection
-	Persons                []WorkbookCommentPerson
+	People                 []WorkbookCommentPerson
 	NamedStyles            []WorkbookNamedStyle
 	CustomTableStyles      []WorkbookTableStyle
 	IndexedColors          *[64][3]uint8
@@ -2829,7 +2825,7 @@ func xlsxParseRepeatRows(spec string) (int, int, bool) {
 	parts := strings.Split(s, ":")
 	if len(parts) == 1 {
 		r, err := strconv.Atoi(strings.TrimSpace(parts[0]))
-		if err != nil || r < 1 || r > xlsxMaxRowIdx+1 {
+		if err != nil || r < 1 {
 			return -1, -1, false
 		}
 		return r - 1, r - 1, true
@@ -2839,7 +2835,7 @@ func xlsxParseRepeatRows(spec string) (int, int, bool) {
 	}
 	r0, err0 := strconv.Atoi(strings.TrimSpace(parts[0]))
 	r1, err1 := strconv.Atoi(strings.TrimSpace(parts[1]))
-	if err0 != nil || err1 != nil || r0 < 1 || r1 < 1 || r0 > xlsxMaxRowIdx+1 || r1 > xlsxMaxRowIdx+1 {
+	if err0 != nil || err1 != nil || r0 < 1 || r1 < 1 {
 		return -1, -1, false
 	}
 	if r0 > r1 {
@@ -2872,7 +2868,7 @@ func xlsxParseRepeatCols(spec string) (int, int, bool) {
 	parts := strings.Split(s, ":")
 	if len(parts) == 1 {
 		c, ok := xlsxColNameToIndex(strings.TrimSpace(parts[0]))
-		if !ok || c < 0 || c > xlsxMaxColIdx {
+		if !ok || c < 0 {
 			return -1, -1, false
 		}
 		return c, c, true
@@ -2882,7 +2878,7 @@ func xlsxParseRepeatCols(spec string) (int, int, bool) {
 	}
 	c0, ok0 := xlsxColNameToIndex(strings.TrimSpace(parts[0]))
 	c1, ok1 := xlsxColNameToIndex(strings.TrimSpace(parts[1]))
-	if !ok0 || !ok1 || c0 < 0 || c1 < 0 || c0 > xlsxMaxColIdx || c1 > xlsxMaxColIdx {
+	if !ok0 || !ok1 || c0 < 0 || c1 < 0 {
 		return -1, -1, false
 	}
 	if c0 > c1 {
@@ -7770,7 +7766,7 @@ func xlsxParseTableXML(data []byte) (SheetTable, bool) {
 			if id, ok := parseIntBytes(attrOrEmpty(sc, "id")); ok {
 				colDef.ID = int(id)
 			} else {
-				colDef.ID = len(tbl.ColumnDefs) + 1
+				colDef.ID = len(tbl.Columns) + 1
 			}
 			if id, ok := parseIntBytes(attrOrEmpty(sc, "headerRowDxfId")); ok {
 				colDef.HeaderRowDxfID = int(id)
@@ -7810,8 +7806,7 @@ func xlsxParseTableXML(data []byte) (SheetTable, bool) {
 					}
 				}
 			}
-			tbl.Columns = append(tbl.Columns, colDef.Name)
-			tbl.ColumnDefs = append(tbl.ColumnDefs, colDef)
+			tbl.Columns = append(tbl.Columns, colDef)
 		case "tableStyleInfo":
 			tbl.StyleName = sc.attrValue("name")
 			if s, ok := sc.attrString("showFirstColumn"); ok {
@@ -12331,8 +12326,8 @@ func xlsxResolveTableOverlay(s *Sheet, row, col int, theme *themeData, styles *x
 				}
 			}
 		}
-		if styles != nil && colIdx >= 0 && colIdx < len(tbl.ColumnDefs) {
-			cd := tbl.ColumnDefs[colIdx]
+		if styles != nil && colIdx >= 0 && colIdx < len(tbl.Columns) {
+			cd := tbl.Columns[colIdx]
 			if isHeader && cd.HasHeaderRowDxfID && cd.HeaderRowDxfID >= 0 && cd.HeaderRowDxfID < len(styles.dxfs) {
 				xlsxApplyDxfToOverlay(ensureOv(), styles.dxfs[cd.HeaderRowDxfID])
 			} else if isTotal && cd.HasTotalsRowDxfID && cd.TotalsRowDxfID >= 0 && cd.TotalsRowDxfID < len(styles.dxfs) {
@@ -12683,7 +12678,7 @@ func xlsxEvaluateConditionalFormats(s *Sheet, sheetIdx int, allSheets []*Sheet, 
 			if vo.Value != "" {
 				fExpr := strings.TrimPrefix(strings.TrimSpace(vo.Value), "=")
 				if r != baseR || c != baseC {
-					fExpr = xlsxShiftFormula(fExpr, r-baseR, c-baseC)
+					fExpr = xlsxShiftFormulaWithCtx(fExpr, r-baseR, c-baseC, ev.rewriteCtxForSheet(sheetIdx))
 				}
 				v := ev.derefScalar(ev.evalExpr(ev.parseCached(fExpr), sheetIdx, r, c))
 				if n, ec := xlsxValToNumber(v); ec == "" {
@@ -13216,7 +13211,7 @@ func xlsxEvalCFPredicate(rl ConditionalFormatRule, cell Cell, row, col, baseRow,
 			}
 			return xlsxFormulaValue{kind: xlsxValStr, str: strings.Trim(s, `"`)}
 		}
-		shifted := xlsxShiftFormula(f, row-baseRow, col-baseCol)
+		shifted := xlsxShiftFormulaWithCtx(f, row-baseRow, col-baseCol, ev.rewriteCtxForSheet(sheetIdx))
 		return ev.derefScalar(ev.evalExpr(ev.parseCached(shifted), sheetIdx, row, col))
 	}
 	switch rl.Type {
@@ -17782,7 +17777,7 @@ func xlsxBuildAxisPages(minIdx, maxIdx int, sizes []float64, scale, avail float6
 // 入参: collapsed 折叠汇总行/列标记表, levels 大纲层级表, summaryAfter 汇总行/列是否在子项之后(默认true), maxIdx 最大合法索引
 // 返回: map[int]bool 推导出的折叠隐藏索引集合
 func xlsxOutlineHiddenAxis(collapsed map[int]bool, levels map[int]int, summaryAfter bool, maxIdx int) map[int]bool {
-	if len(collapsed) == 0 || len(levels) == 0 {
+	if len(collapsed) == 0 || len(levels) == 0 || maxIdx < 0 {
 		return nil
 	}
 	var out map[int]bool
@@ -17792,6 +17787,12 @@ func xlsxOutlineHiddenAxis(collapsed map[int]bool, levels map[int]int, summaryAf
 	}
 	for anchor, isCol := range collapsed {
 		if !isCol {
+			continue
+		}
+		if step > 0 && anchor == math.MaxInt {
+			continue
+		}
+		if step < 0 && anchor <= 0 {
 			continue
 		}
 		baseLvl := levels[anchor]
@@ -17805,6 +17806,12 @@ func xlsxOutlineHiddenAxis(collapsed map[int]bool, levels map[int]int, summaryAf
 				out = make(map[int]bool)
 			}
 			out[cur] = true
+			if step > 0 && cur == math.MaxInt {
+				break
+			}
+			if step < 0 && cur == 0 {
+				break
+			}
 			cur += step
 		}
 	}
@@ -17815,7 +17822,7 @@ func xlsxOutlineHiddenAxis(collapsed map[int]bool, levels map[int]int, summaryAf
 // 入参: s 目标工作表, row 零基行号
 // 返回: bool 该行是否被折叠隐藏
 func xlsxIsRowOutlineHidden(s *Sheet, row int) bool {
-	if s == nil || len(s.CollapsedRows) == 0 || len(s.RowOutlineLevels) == 0 {
+	if s == nil || row < 0 || len(s.CollapsedRows) == 0 || len(s.RowOutlineLevels) == 0 {
 		return false
 	}
 	if s.explicitRowHidden != nil && s.explicitRowHidden[row] {
@@ -17827,9 +17834,9 @@ func xlsxIsRowOutlineHidden(s *Sheet, row int) bool {
 	}
 	summaryBelow := s.OutlineSummaryBelow == nil || *s.OutlineSummaryBelow
 	hasAnchor := false
-	minAnchor, maxAnchor := xlsxMaxRowIdx, -1
+	minAnchor, maxAnchor := 0, -1
 	for r, collapsed := range s.CollapsedRows {
-		if !collapsed {
+		if !collapsed || r < 0 {
 			continue
 		}
 		if !hasAnchor {
@@ -17848,7 +17855,7 @@ func xlsxIsRowOutlineHidden(s *Sheet, row int) bool {
 		return false
 	}
 	if summaryBelow {
-		if row >= maxAnchor {
+		if row >= maxAnchor || row == math.MaxInt {
 			return false
 		}
 		minSeen := lvl
@@ -17863,10 +17870,13 @@ func xlsxIsRowOutlineHidden(s *Sheet, row int) bool {
 					break
 				}
 			}
+			if cur == maxAnchor || cur == math.MaxInt {
+				break
+			}
 		}
 		return false
 	}
-	if row <= minAnchor {
+	if row <= minAnchor || row <= 0 {
 		return false
 	}
 	minSeen := lvl
@@ -17881,15 +17891,18 @@ func xlsxIsRowOutlineHidden(s *Sheet, row int) bool {
 				break
 			}
 		}
+		if cur == minAnchor || cur == 0 {
+			break
+		}
 	}
 	return false
 }
 
-// xlsxIsColOutlineHidden 判断指定列是否因大纲折叠标记而被隐式折叠隐藏（按真实折叠范围边界剪枝）
+// xlsxIsColOutlineHidden 判断指定列是否因大纲折叠标记而被隐式折叠隐藏（按离散区间边界跳跃扫描并防溢出）
 // 入参: s 目标工作表, col 零基列号
 // 返回: bool 该列是否被折叠隐藏
 func xlsxIsColOutlineHidden(s *Sheet, col int) bool {
-	if s == nil || (len(s.CollapsedCols) == 0 && len(s.colRangeMetas) == 0) || (len(s.ColOutlineLevels) == 0 && len(s.colRangeMetas) == 0) {
+	if s == nil || col < 0 || (len(s.CollapsedCols) == 0 && len(s.colRangeMetas) == 0) || (len(s.ColOutlineLevels) == 0 && len(s.colRangeMetas) == 0) {
 		return false
 	}
 	lvl := s.colOutlineLevelAt(col)
@@ -17898,9 +17911,9 @@ func xlsxIsColOutlineHidden(s *Sheet, col int) bool {
 	}
 	summaryRight := s.OutlineSummaryRight == nil || *s.OutlineSummaryRight
 	hasAnchor := false
-	minAnchor, maxAnchor := xlsxMaxColIdx, -1
+	minAnchor, maxAnchor := 0, -1
 	for c, collapsed := range s.CollapsedCols {
-		if !collapsed {
+		if !collapsed || c < 0 {
 			continue
 		}
 		if !hasAnchor {
@@ -17916,15 +17929,16 @@ func xlsxIsColOutlineHidden(s *Sheet, col int) bool {
 		}
 	}
 	for _, rm := range s.colRangeMetas {
-		if !rm.collapsed {
+		if !rm.collapsed || rm.maxCol < rm.minCol || rm.maxCol < 0 {
 			continue
 		}
+		lo := max(rm.minCol, 0)
 		if !hasAnchor {
-			minAnchor, maxAnchor = rm.minCol, rm.maxCol
+			minAnchor, maxAnchor = lo, rm.maxCol
 			hasAnchor = true
 		} else {
-			if rm.minCol < minAnchor {
-				minAnchor = rm.minCol
+			if lo < minAnchor {
+				minAnchor = lo
 			}
 			if rm.maxCol > maxAnchor {
 				maxAnchor = rm.maxCol
@@ -17935,11 +17949,29 @@ func xlsxIsColOutlineHidden(s *Sheet, col int) bool {
 		return false
 	}
 	if summaryRight {
-		if col >= maxAnchor {
+		if col >= maxAnchor || col == math.MaxInt {
 			return false
 		}
 		minSeen := lvl
-		for cur := col + 1; cur <= maxAnchor; cur++ {
+		if len(s.colRangeMetas) == 0 {
+			for cur := col + 1; cur <= maxAnchor; cur++ {
+				cLvl := s.colOutlineLevelAt(cur)
+				if cLvl < minSeen {
+					if s.colCollapsedAt(cur) {
+						return true
+					}
+					minSeen = cLvl
+					if cLvl == 0 {
+						break
+					}
+				}
+				if cur == maxAnchor || cur == math.MaxInt {
+					break
+				}
+			}
+			return false
+		}
+		for cur := col + 1; cur <= maxAnchor; {
 			cLvl := s.colOutlineLevelAt(cur)
 			if cLvl < minSeen {
 				if s.colCollapsedAt(cur) {
@@ -17950,14 +17982,69 @@ func xlsxIsColOutlineHidden(s *Sheet, col int) bool {
 					break
 				}
 			}
+			if cur == maxAnchor || cur == math.MaxInt {
+				break
+			}
+			_, hasLvl := s.ColOutlineLevels[cur]
+			_, hasCol := s.CollapsedCols[cur]
+			if hasLvl || hasCol {
+				cur++
+				continue
+			}
+			nextCur := maxAnchor
+			hasNext := false
+			for _, rm := range s.colRangeMetas {
+				if rm.minCol > cur && rm.minCol <= maxAnchor && (!hasNext || rm.minCol < nextCur) {
+					nextCur = rm.minCol
+					hasNext = true
+				}
+				if rm.maxCol >= cur && rm.maxCol < maxAnchor && (!hasNext || rm.maxCol+1 < nextCur) {
+					nextCur = rm.maxCol + 1
+					hasNext = true
+				}
+			}
+			for c := range s.ColOutlineLevels {
+				if c > cur && c <= maxAnchor && (!hasNext || c < nextCur) {
+					nextCur = c
+					hasNext = true
+				}
+			}
+			for c := range s.CollapsedCols {
+				if c > cur && c <= maxAnchor && (!hasNext || c < nextCur) {
+					nextCur = c
+					hasNext = true
+				}
+			}
+			if !hasNext {
+				break
+			}
+			cur = nextCur
 		}
 		return false
 	}
-	if col <= minAnchor {
+	if col <= minAnchor || col <= 0 {
 		return false
 	}
 	minSeen := lvl
-	for cur := col - 1; cur >= minAnchor; cur-- {
+	if len(s.colRangeMetas) == 0 {
+		for cur := col - 1; cur >= minAnchor; cur-- {
+			cLvl := s.colOutlineLevelAt(cur)
+			if cLvl < minSeen {
+				if s.colCollapsedAt(cur) {
+					return true
+				}
+				minSeen = cLvl
+				if cLvl == 0 {
+					break
+				}
+			}
+			if cur == minAnchor || cur == 0 {
+				break
+			}
+		}
+		return false
+	}
+	for cur := col - 1; cur >= minAnchor; {
 		cLvl := s.colOutlineLevelAt(cur)
 		if cLvl < minSeen {
 			if s.colCollapsedAt(cur) {
@@ -17968,6 +18055,43 @@ func xlsxIsColOutlineHidden(s *Sheet, col int) bool {
 				break
 			}
 		}
+		if cur == minAnchor || cur == 0 {
+			break
+		}
+		_, hasLvl := s.ColOutlineLevels[cur]
+		_, hasCol := s.CollapsedCols[cur]
+		if hasLvl || hasCol {
+			cur--
+			continue
+		}
+		nextCur := minAnchor
+		hasNext := false
+		for _, rm := range s.colRangeMetas {
+			if rm.maxCol < cur && rm.maxCol >= minAnchor && (!hasNext || rm.maxCol > nextCur) {
+				nextCur = rm.maxCol
+				hasNext = true
+			}
+			if rm.minCol <= cur && rm.minCol > minAnchor && (!hasNext || rm.minCol-1 > nextCur) {
+				nextCur = rm.minCol - 1
+				hasNext = true
+			}
+		}
+		for c := range s.ColOutlineLevels {
+			if c < cur && c >= minAnchor && (!hasNext || c > nextCur) {
+				nextCur = c
+				hasNext = true
+			}
+		}
+		for c := range s.CollapsedCols {
+			if c < cur && c >= minAnchor && (!hasNext || c > nextCur) {
+				nextCur = c
+				hasNext = true
+			}
+		}
+		if !hasNext {
+			break
+		}
+		cur = nextCur
 	}
 	return false
 }
@@ -18130,7 +18254,18 @@ func xlsxComputeSheetLayout(s *Sheet, fonts *fontCatalog, theme *themeData, shee
 			defRowH += 0.75
 		}
 	}
-	outlineHiddenCols := xlsxOutlineHiddenAxis(s.CollapsedCols, s.ColOutlineLevels, s.OutlineSummaryRight == nil || *s.OutlineSummaryRight, xlsxMaxColIdx)
+	outlineMaxCol := xlsxMaxColIdx
+	for c := range s.CollapsedCols {
+		if c > outlineMaxCol {
+			outlineMaxCol = c
+		}
+	}
+	for c := range s.ColOutlineLevels {
+		if c > outlineMaxCol {
+			outlineMaxCol = c
+		}
+	}
+	outlineHiddenCols := xlsxOutlineHiddenAxis(s.CollapsedCols, s.ColOutlineLevels, s.OutlineSummaryRight == nil || *s.OutlineSummaryRight, outlineMaxCol)
 	effColW := func(c int) float64 {
 		if s.colHiddenAt(c) || outlineHiddenCols[c] || (len(s.colRangeMetas) > 0 && xlsxIsColOutlineHidden(s, c)) {
 			return 0
@@ -18314,7 +18449,7 @@ func xlsxComputeSheetLayout(s *Sheet, fonts *fontCatalog, theme *themeData, shee
 			return 0
 		}
 		acc := 0.0
-		for c := 0; c <= maxCustomCol && c < xlsxMaxColIdx; c++ {
+		for c := 0; c <= maxCustomCol && c < math.MaxInt; c++ {
 			cw := effColW(c)
 			if cw <= 0 {
 				continue
@@ -18325,18 +18460,25 @@ func xlsxComputeSheetLayout(s *Sheet, fonts *fontCatalog, theme *themeData, shee
 			acc += cw
 		}
 		rem := targetX - acc - 0.5
-		if rem <= 0 {
-			return min(maxCustomCol+1, xlsxMaxColIdx)
+		base := maxCustomCol
+		if base < math.MaxInt {
+			base++
 		}
-		step := int(math.Floor(rem / math.Max(defColW, 1)))
-		return min(maxCustomCol+1+step, xlsxMaxColIdx)
+		if rem <= 0 {
+			return base
+		}
+		stepF := math.Floor(rem / math.Max(defColW, 1))
+		if stepF >= float64(math.MaxInt-base) {
+			return math.MaxInt
+		}
+		return base + int(stepF)
 	}
 	findRowAtY := func(targetY float64) int {
 		if targetY <= 0 {
 			return 0
 		}
 		acc := 0.0
-		for r := 0; r <= maxCustomRow && r < xlsxMaxRowIdx; r++ {
+		for r := 0; r <= maxCustomRow && r < math.MaxInt; r++ {
 			rh := effRowH(r)
 			if rh <= 0 {
 				continue
@@ -18347,11 +18489,18 @@ func xlsxComputeSheetLayout(s *Sheet, fonts *fontCatalog, theme *themeData, shee
 			acc += rh
 		}
 		rem := targetY - acc - 0.5
-		if rem <= 0 {
-			return min(maxCustomRow+1, xlsxMaxRowIdx)
+		base := maxCustomRow
+		if base < math.MaxInt {
+			base++
 		}
-		step := int(math.Floor(rem / math.Max(defRowH, 1)))
-		return min(maxCustomRow+1+step, xlsxMaxRowIdx)
+		if rem <= 0 {
+			return base
+		}
+		stepF := math.Floor(rem / math.Max(defRowH, 1))
+		if stepF >= float64(math.MaxInt-base) {
+			return math.MaxInt
+		}
+		return base + int(stepF)
 	}
 	expandAbsolute := func(absX, absY, w, h float64) {
 		x0 := math.Max(0, absX)
@@ -18934,9 +19083,6 @@ func xlsxComputeSheetLayout(s *Sheet, fonts *fontCatalog, theme *themeData, shee
 			if needed := computeCellNeededHeight(r, c, cellW, minC, maxC, colWFn, false); needed > bestH {
 				bestH = needed
 			}
-		}
-		if bestH > xlsxMaxAutoRowHeightPt {
-			bestH = xlsxMaxAutoRowHeightPt
 		}
 		return bestH
 	}
@@ -27327,7 +27473,7 @@ func xlsxRenderPublicSheetShape(sh SheetShape, dst gfxgo.Rect, parentMat gfxgo.M
 		case "bottom":
 			anchor = "b"
 		}
-		tb := &xlsxShapeTextBody{lIns: 4.0, tIns: 3.0, rIns: 4.0, bIns: 3.0, anchor: anchor, wrap: true, warpPreset: sh.WordArtPreset, warpAdjusts: sh.WordArtAdjusts}
+		tb := &xlsxShapeTextBody{lIns: 4.0, tIns: 3.0, rIns: 4.0, bIns: 3.0, anchor: anchor, wrap: true, warpPreset: sh.TextWarp, warpAdjusts: sh.TextWarpAdjusts}
 		if len(sh.Paragraphs) > 0 {
 			for _, p := range sh.Paragraphs {
 				algn := "l"
@@ -27604,10 +27750,10 @@ func xlsxCloneSheetShape(sh SheetShape) SheetShape {
 		}
 		cp.Shape3D = &sp3
 	}
-	if len(sh.WordArtAdjusts) > 0 {
-		cp.WordArtAdjusts = make(map[string]float64, len(sh.WordArtAdjusts))
-		for k, v := range sh.WordArtAdjusts {
-			cp.WordArtAdjusts[k] = v
+	if len(sh.TextWarpAdjusts) > 0 {
+		cp.TextWarpAdjusts = make(map[string]float64, len(sh.TextWarpAdjusts))
+		for k, v := range sh.TextWarpAdjusts {
+			cp.TextWarpAdjusts[k] = v
 		}
 	}
 	if sh.MathFormula != nil {
@@ -27646,8 +27792,7 @@ func xlsxCloneSheetShape(sh SheetShape) SheetShape {
 // 返回: SheetTable 深拷贝后的超级表定义
 func xlsxCloneSheetTable(tbl SheetTable, preserveOrig bool) SheetTable {
 	cp := tbl
-	cp.Columns = append([]string(nil), tbl.Columns...)
-	cp.ColumnDefs = append([]SheetTableColumn(nil), tbl.ColumnDefs...)
+	cp.Columns = append([]SheetTableColumn(nil), tbl.Columns...)
 	cp.AutoFilter = xlsxCloneAutoFilter(tbl.AutoFilter)
 	cp.SortState = xlsxCloneSortState(tbl.SortState)
 	if preserveOrig {
@@ -28301,11 +28446,11 @@ func xlsxExtractSheetShapesFromDrawings(pkg *opcPackage, objs []xlsxDrawingObjec
 			}
 		}
 		if obj.txBody != nil {
-			sh.WordArtPreset = obj.txBody.warpPreset
+			sh.TextWarp = obj.txBody.warpPreset
 			if len(obj.txBody.warpAdjusts) > 0 {
-				sh.WordArtAdjusts = make(map[string]float64, len(obj.txBody.warpAdjusts))
+				sh.TextWarpAdjusts = make(map[string]float64, len(obj.txBody.warpAdjusts))
 				for k, v := range obj.txBody.warpAdjusts {
-					sh.WordArtAdjusts[k] = v
+					sh.TextWarpAdjusts[k] = v
 				}
 			}
 			if len(obj.txBody.mathFormulas) > 0 {
@@ -29130,27 +29275,11 @@ func xlsxCloneSheetWithOrigin(s *Sheet, preserveOrig bool) *Sheet {
 				ci.Data = append([]byte(nil), cell.Image.Data...)
 				cell.Image = &ci
 			}
-			if len(cell.RichFields) > 0 {
-				rf := make(map[string]string, len(cell.RichFields))
-				for rk, rv := range cell.RichFields {
-					rf[rk] = rv
-				}
-				cell.RichFields = rf
-			}
 			cell.RichValue = xlsxCloneCellRichValue(cell.RichValue)
 			if preserveOrig {
 				cell.origRichValue = xlsxCloneCellRichValue(cell.origRichValue)
 			} else {
 				cell.origRichValue = nil
-			}
-			if preserveOrig && len(cell.origRichFields) > 0 {
-				orf := make(map[string]string, len(cell.origRichFields))
-				for rk, rv := range cell.origRichFields {
-					orf[rk] = rv
-				}
-				cell.origRichFields = orf
-			} else if !preserveOrig {
-				cell.origRichFields = nil
 			}
 			rowCopy[c] = cell
 		}
@@ -29615,7 +29744,7 @@ func (wb *Workbook) Clone() *Workbook {
 		DefinedNames:           append([]DefinedName(nil), wb.DefinedNames...),
 		Connections:            xlsxCloneWorkbookConnections(wb.Connections),
 		origConnectionsOpenTag: wb.origConnectionsOpenTag,
-		Persons:                append([]WorkbookCommentPerson(nil), wb.Persons...),
+		People:                 append([]WorkbookCommentPerson(nil), wb.People...),
 		CalcChain:              append([]WorkbookCalcChainEntry(nil), wb.CalcChain...),
 		ActiveSheet:            wb.ActiveSheet,
 		Date1904:               wb.Date1904,
@@ -29630,9 +29759,9 @@ func (wb *Workbook) Clone() *Workbook {
 		cpTheme.RawXML = bytes.Clone(wb.Theme.RawXML)
 		out.Theme = cpTheme
 	}
-	if wb.CalcProps != nil {
-		cp := *wb.CalcProps
-		out.CalcProps = &cp
+	if wb.CalcProperties != nil {
+		cp := *wb.CalcProperties
+		out.CalcProperties = &cp
 	}
 	if wb.View != nil {
 		wv := *wb.View
@@ -29712,13 +29841,7 @@ func (wb *Workbook) Clone() *Workbook {
 							ci.Data = bytes.Clone(cell.Image.Data)
 							cell.Image = &ci
 						}
-						if len(cell.RichFields) > 0 {
-							rf := make(map[string]string, len(cell.RichFields))
-							for k, v := range cell.RichFields {
-								rf[k] = v
-							}
-							cell.RichFields = rf
-						}
+						cell.RichValue = xlsxCloneCellRichValue(cell.RichValue)
 						rc[c] = cell
 					}
 					esCopy.Cells[r] = rc
@@ -29859,8 +29982,8 @@ func (wb *Workbook) LayoutWithOptions(ctx context.Context, renderOpts SheetRende
 			workSheets[i] = cs
 		}
 	}
-	forceAll := wb.dirtyData || (wb.CalcProps != nil && wb.CalcProps.FullCalcOnLoad)
-	if err := xlsxEvalWorkbookContextWithConfig(ctx, workSheets, wb.DefinedNames, wb.ExternalLinks, wb.Date1904, wb.CalcProps, forceAll, wb.IndexedColors, evalConfig{clock: renderOpts.Clock}); err != nil {
+	forceAll := wb.dirtyData || (wb.CalcProperties != nil && wb.CalcProperties.FullCalcOnLoad)
+	if err := xlsxEvalWorkbookContextWithConfig(ctx, workSheets, wb.DefinedNames, wb.ExternalLinks, wb.Date1904, wb.CalcProperties, forceAll, wb.IndexedColors, evalConfig{clock: renderOpts.Clock}); err != nil {
 		return nil, err
 	}
 	sheetAllowed := func(name string) bool {
@@ -31313,9 +31436,9 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 				case "col":
 					minC, ok1 := parseIntBytes(attrOrEmpty(sc, "min"))
 					maxC, ok2 := parseIntBytes(attrOrEmpty(sc, "max"))
-					if ok1 && ok2 && minC > 0 && maxC >= minC {
-						if maxC > 16384 {
-							maxC = 16384
+					if ok1 && ok2 && minC > 0 && maxC >= minC && minC <= int64(math.MaxInt) {
+						if maxC > int64(math.MaxInt) {
+							maxC = int64(math.MaxInt)
 						}
 						hidden := parseXMLBoolAttr(sc.attrValue("hidden"))
 						collapsed := parseXMLBoolAttr(sc.attrValue("collapsed"))
@@ -31580,22 +31703,22 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 								cell.origRichImgAlt = ci.Alt
 								cell.hasOrigRichImg = true
 							}
-							if rfMap := p.loadRichFields(); rfMap != nil {
-								if fields, fok := rfMap[rvIdx]; fok && len(fields) > 0 {
-									cpFields := make(map[string]string, len(fields))
-									origFields := make(map[string]string, len(fields))
-									for fk, fv := range fields {
-										cpFields[fk] = fv
-										origFields[fk] = fv
-									}
-									cell.RichFields = cpFields
-									cell.origRichFields = origFields
-								}
-							}
 							if rvMap := p.loadRichValues(); rvMap != nil {
 								if rv, rvok := rvMap[rvIdx]; rvok && rv != nil {
 									cell.RichValue = xlsxCloneCellRichValue(rv)
 									cell.origRichValue = xlsxCloneCellRichValue(rv)
+								}
+							}
+							if cell.RichValue == nil {
+								if rfMap := p.loadRichFields(); rfMap != nil {
+									if fields, fok := rfMap[rvIdx]; fok && len(fields) > 0 {
+										rv := &CellRichValue{Fields: make(map[string]any, len(fields))}
+										for fk, fv := range fields {
+											rv.Fields[fk] = fv
+										}
+										cell.RichValue = rv
+										cell.origRichValue = xlsxCloneCellRichValue(rv)
+									}
 								}
 							}
 						}
@@ -32586,7 +32709,7 @@ func (p *xlsxProvider) ensureFormulasEvaluated(ctx context.Context) ([]*Sheet, e
 // buildWorkbookContext 携带上下文组装包含匹配工作表深拷贝、定义名称、外部链接、自定义视图、计算链、作者档案与源包引用的导出Workbook结构
 // 入参: ctx 取消上下文, props 文档核心与扩展属性
 // 返回: *Workbook 导出工作簿实例, error 取消或加载工作表错误
-func (p *xlsxProvider) buildWorkbookContext(ctx context.Context, props DocProperties) (*Workbook, error) {
+func (p *xlsxProvider) buildWorkbookContext(ctx context.Context, props DocumentProperties) (*Workbook, error) {
 	if _, err := p.ensureFormulasEvaluated(ctx); err != nil {
 		return nil, err
 	}
@@ -32608,7 +32731,7 @@ func (p *xlsxProvider) buildWorkbookContext(ctx context.Context, props DocProper
 		origConnectionsOpenTag: p.connectionsOpenTag,
 		CustomViews:            make([]WorkbookCustomView, len(p.customViews)),
 		CalcChain:              append([]WorkbookCalcChainEntry(nil), p.calcChain...),
-		Persons:                append([]WorkbookCommentPerson(nil), p.personList...),
+		People:                 append([]WorkbookCommentPerson(nil), p.personList...),
 		ActiveSheet:            p.activeSheet,
 		Date1904:               p.date1904,
 		srcPkg:                 p.pkg,
@@ -32650,7 +32773,7 @@ func (p *xlsxProvider) buildWorkbookContext(ctx context.Context, props DocProper
 	}
 	if p.calcProps != nil {
 		cp := *p.calcProps
-		wb.CalcProps = &cp
+		wb.CalcProperties = &cp
 	}
 	if p.wbView != nil {
 		wv := *p.wbView
@@ -33169,7 +33292,7 @@ func (p *xlsxProvider) extractTables(ctx context.Context) ([]ExtractedTable, err
 						sort.Ints(colList)
 					}
 				} else {
-					colCnt := min(256, max(1, min(c1-c0+1, max(len(tbl.Columns), len(tbl.ColumnDefs)))))
+					colCnt := min(256, max(1, min(c1-c0+1, len(tbl.Columns))))
 					colList = make([]int, colCnt)
 					for i := range colList {
 						colList[i] = c0 + i
@@ -33180,7 +33303,7 @@ func (p *xlsxProvider) extractTables(ctx context.Context) ([]ExtractedTable, err
 					for i, c := range colList {
 						txt := sh.Cell(r0, c).Text
 						if txt == "" && c-c0 < len(tbl.Columns) {
-							txt = tbl.Columns[c-c0]
+							txt = tbl.Columns[c-c0].Name
 						}
 						hdrs[i] = txt
 					}
@@ -33189,7 +33312,7 @@ func (p *xlsxProvider) extractTables(ctx context.Context) ([]ExtractedTable, err
 					hdrs := make([]string, len(colList))
 					for i, c := range colList {
 						if c-c0 < len(tbl.Columns) {
-							hdrs[i] = tbl.Columns[c-c0]
+							hdrs[i] = tbl.Columns[c-c0].Name
 						}
 					}
 					et.Headers = hdrs

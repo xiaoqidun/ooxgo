@@ -325,7 +325,7 @@ type pptxConnShapeInfo struct {
 	flipV  bool
 }
 
-// pptxOPCSink 抽象内存OPC写出器与流式OPC写出器的统一部件及关系写入Interface
+// pptxOPCSink 抽象内存OPC写出器与流式OPC写出器的统一部件及关系写入接口
 type pptxOPCSink interface {
 	addPart(name, contentType string, data []byte) error
 	setDefaultContentType(ext, ct string)
@@ -560,7 +560,7 @@ func NewPresentation() *Presentation {
 		NotesHeight:      pptxDefaultNotesHeightPt,
 		FirstSlideNum:    1,
 		HasFirstSlideNum: true,
-		Properties:       DocProperties{Application: "xiaoqidun/ooxgo"},
+		Properties:       DocumentProperties{Application: "xiaoqidun/ooxgo"},
 		Slides:           make([]*Slide, 0, 8),
 		directFont:       &pptxDirectFontState{},
 	}
@@ -2482,7 +2482,7 @@ func pptxAppendBodyPrXML(buf []byte, el SlideElement) []byte {
 	}
 	buf = append(buf, '>')
 	if hasWarp {
-		buf = pptxAppendWarpXML(buf, el.TextWarp, el.TextWarpAdjustValues)
+		buf = pptxAppendWarpXML(buf, el.TextWarp, el.TextWarpAdjusts)
 	}
 	switch el.TextAutoFit {
 	case "none":
@@ -14016,8 +14016,8 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 	themeDirty := !preserve || !p.hasOrigMetaSnap || pptxThemeFingerprint(p.Theme) != p.origThemeSnap
 	mastersDirty := !preserve || !p.hasOrigMetaSnap || pptxMastersFingerprint(p.Masters) != p.origMastersSnap
 	tableStylesDirty := !preserve || !p.hasOrigMetaSnap || pptxTableStylesFingerprint(p.TableStyles, p.DefaultTableStyleID) != p.origTableStylesSnap
-	presPropsDirty := !preserve || !p.hasOrigMetaSnap || pptxPresPropsFingerprint(p.PresProps) != p.origPresPropsSnap
-	viewPropsDirty := !preserve || !p.hasOrigMetaSnap || pptxViewPropsFingerprint(p.ViewProps) != p.origViewPropsSnap
+	presPropsDirty := !preserve || !p.hasOrigMetaSnap || pptxPresPropsFingerprint(p.PresentationProperties) != p.origPresPropsSnap
+	viewPropsDirty := !preserve || !p.hasOrigMetaSnap || pptxViewPropsFingerprint(p.ViewProperties) != p.origViewPropsSnap
 	sectionsDirty := !preserve || !p.hasOrigMetaSnap || pptxSectionsFingerprint(p.Sections) != p.origSectionsSnap
 	custShowsDirty := !preserve || !p.hasOrigMetaSnap || pptxCustomShowsFingerprint(p.CustomShows) != p.origCustShowsSnap
 	notesMasterDirty := !preserve || !p.hasOrigMetaSnap || pptxNotesMasterFingerprint(p.NotesMaster) != p.origNotesMasterSnap
@@ -14427,7 +14427,7 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 		if preserve && origPresPropsPart != "" {
 			ppPart = pptxExactPartPath(p.srcPkg, origPresPropsPart)
 		}
-		ow.addPart(ppPart, pptxCTPresProps, pptxBuildPresPropsXML(p.PresProps))
+		ow.addPart(ppPart, pptxCTPresProps, pptxBuildPresPropsXML(p.PresentationProperties))
 		ow.addPartRel(presPart, allocPresRID(), pptxRelTypePresProps, pptxResolveRelativeTarget(presPart, "/"+ppPart, "", presPart))
 		writtenManagedParts[ppPart] = true
 	}
@@ -14436,7 +14436,7 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 		if preserve && origViewPropsPart != "" {
 			vpPart = pptxExactPartPath(p.srcPkg, origViewPropsPart)
 		}
-		ow.addPart(vpPart, pptxCTViewProps, pptxBuildViewPropsXML(p.ViewProps))
+		ow.addPart(vpPart, pptxCTViewProps, pptxBuildViewPropsXML(p.ViewProperties))
 		ow.addPartRel(presPart, allocPresRID(), pptxRelTypeViewProps, pptxResolveRelativeTarget(presPart, "/"+vpPart, "", presPart))
 		writtenManagedParts[vpPart] = true
 	}
@@ -15717,27 +15717,27 @@ func pptxClonePresentationPtr(src *Presentation) *Presentation {
 		return nil
 	}
 	cp := &Presentation{
-		Width:               src.Width,
-		Height:              src.Height,
-		SlideSizeType:       src.SlideSizeType,
-		NotesWidth:          src.NotesWidth,
-		NotesHeight:         src.NotesHeight,
-		FirstSlideNum:       src.FirstSlideNum,
-		HasFirstSlideNum:    src.HasFirstSlideNum,
-		Properties:          cloneDocProperties(src.Properties),
-		Theme:               pptxCloneThemePublicPtr(src.Theme),
-		DefaultTextStyle:    pptxCloneTextStylePtr(src.DefaultTextStyle),
-		Protection:          pptxCloneProtectionPtr(src.Protection),
-		NotesMaster:         pptxCloneNotesMasterPtr(src.NotesMaster),
-		HandoutMaster:       pptxCloneHandoutMasterPtr(src.HandoutMaster),
-		PresProps:           pptxClonePresPropsPtr(src.PresProps),
-		ViewProps:           pptxCloneViewPropsPtr(src.ViewProps),
-		TableStyles:         pptxCloneTableStyles(src.TableStyles),
-		DefaultTableStyleID: src.DefaultTableStyleID,
-		directFont:          &pptxDirectFontState{},
-		extLstXML:           bytes.Clone(src.extLstXML),
-		extRels:             append([]opcRel(nil), src.extRels...),
-		extParts:            pptxCloneRawParts(src.extParts),
+		Width:                  src.Width,
+		Height:                 src.Height,
+		SlideSizeType:          src.SlideSizeType,
+		NotesWidth:             src.NotesWidth,
+		NotesHeight:            src.NotesHeight,
+		FirstSlideNum:          src.FirstSlideNum,
+		HasFirstSlideNum:       src.HasFirstSlideNum,
+		Properties:             cloneDocProperties(src.Properties),
+		Theme:                  pptxCloneThemePublicPtr(src.Theme),
+		DefaultTextStyle:       pptxCloneTextStylePtr(src.DefaultTextStyle),
+		Protection:             pptxCloneProtectionPtr(src.Protection),
+		NotesMaster:            pptxCloneNotesMasterPtr(src.NotesMaster),
+		HandoutMaster:          pptxCloneHandoutMasterPtr(src.HandoutMaster),
+		PresentationProperties: pptxClonePresPropsPtr(src.PresentationProperties),
+		ViewProperties:         pptxCloneViewPropsPtr(src.ViewProperties),
+		TableStyles:            pptxCloneTableStyles(src.TableStyles),
+		DefaultTableStyleID:    src.DefaultTableStyleID,
+		directFont:             &pptxDirectFontState{},
+		extLstXML:              bytes.Clone(src.extLstXML),
+		extRels:                append([]opcRel(nil), src.extRels...),
+		extParts:               pptxCloneRawParts(src.extParts),
 	}
 	layoutMap := make(map[*SlideLayout]*SlideLayout)
 	if len(src.Masters) > 0 {
@@ -17403,7 +17403,7 @@ func (p *Presentation) ReplaceTextRegexp(re *regexp.Regexp, repl string) int {
 	return total
 }
 
-// WriteTo 将Presentation按默认选项序列化为符合ECMA-376的PPTX输出并实现标准io.WriterTo Interface
+// WriteTo 将Presentation按默认选项序列化为符合ECMA-376的PPTX输出并实现标准io.WriterTo接口
 // 入参: w 目标输出流
 // 返回: int64 写入字节数, error 参数或写出错误
 func (p *Presentation) WriteTo(w io.Writer) (int64, error) {
@@ -18348,10 +18348,10 @@ func (s *Slide) AddSmartArt(bounds gfxgo.Rect, model *SmartArtModel) (*SlideElem
 	return el, nil
 }
 
-// AddOLE 向幻灯片添加嵌入式OLE对象（附带原始二进制载荷与预览图）并返回元素稳定指针
+// AddOLEObject 向幻灯片添加嵌入式OLE对象（附带原始二进制载荷与预览图）并返回元素稳定指针
 // 入参: bounds OLE对象显示位置与尺寸(pt), progID OLE程序标识(如Excel.Sheet.12), objData 嵌入对象原始字节, objExt 嵌入对象文件扩展名(如xlsx/bin), previewImg 可选预览图片字节, previewFmt 预览图片格式
 // 返回: *SlideElement 新增OLE元素指针, error 参数非法错误
-func (s *Slide) AddOLE(bounds gfxgo.Rect, progID string, objData []byte, objExt string, previewImg []byte, previewFmt string) (*SlideElement, error) {
+func (s *Slide) AddOLEObject(bounds gfxgo.Rect, progID string, objData []byte, objExt string, previewImg []byte, previewFmt string) (*SlideElement, error) {
 	if s == nil || len(objData) == 0 {
 		return nil, ErrNilArgument
 	}
@@ -18461,10 +18461,10 @@ func (s *Slide) AddOLE(bounds gfxgo.Rect, progID string, objData []byte, objExt 
 	return el, nil
 }
 
-// AddMathFormula 向幻灯片添加包含OMML原生数学公式的文本框并返回元素稳定指针
+// AddMath 向幻灯片添加包含OMML原生数学公式的文本框并返回元素稳定指针
 // 入参: bounds 公式文本框位置与尺寸(pt), formula 数学公式模型指针
 // 返回: *SlideElement 新增公式文本框指针
-func (s *Slide) AddMathFormula(bounds gfxgo.Rect, formula *MathFormula) *SlideElement {
+func (s *Slide) AddMath(bounds gfxgo.Rect, formula *MathFormula) *SlideElement {
 	if s == nil || formula == nil {
 		return nil
 	}

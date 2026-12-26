@@ -34,7 +34,7 @@ const (
 	timelineMorphPathSamples     = 48
 	timelineDefaultDurationMs    = 500.0
 	timelineExprMaxDepth         = 64
-	timelineMaxParagraphRange    = 1024
+	timelineFallbackParagraphCap = 65536
 )
 
 // AnimationPresetInfo 描述单个PowerPoint动画预设的类别、编号、名称、行为种类、滤镜、默认方向与默认运动路径
@@ -469,6 +469,7 @@ func CompileSlideTimeline(slide *Slide) *SlideTimeline {
 	trigFirstClass := make(map[string]string)
 	anchorKeySeen := make(map[string]bool)
 	anchorKeyOrder := make([]string, 0)
+	paraCounts := timelineCollectSlideParaCounts(slide)
 	for _, anim := range slide.Animations {
 		if anim.TargetShapeID == 0 {
 			continue
@@ -709,7 +710,7 @@ func CompileSlideTimeline(slide *Slide) *SlideTimeline {
 			}
 			tl.Triggers[tIdx].TrackIndices = append(tl.Triggers[tIdx].TrackIndices, trackIdx)
 		}
-		for _, anchorKey := range timelineTrackAnchorKeys(track) {
+		for _, anchorKey := range timelineTrackAnchorKeysWithCounts(track, paraCounts) {
 			if !anchorKeySeen[anchorKey] {
 				anchorKeySeen[anchorKey] = true
 				anchorKeyOrder = append(anchorKeyOrder, anchorKey)
@@ -864,9 +865,6 @@ func timelineEvaluateSlideAt(baseScene *PageScene, tl *SlideTimeline, step int, 
 			targetSet = mainEntrKeys
 		}
 		for _, k := range timelineResolveTrackTargets(tr, anchorBounds) {
-			targetSet[k] = true
-		}
-		for _, k := range timelineTrackAnchorKeys(tr) {
 			targetSet[k] = true
 		}
 	}
@@ -1941,10 +1939,43 @@ func timelineCompileAttrTracks(anim SlideAnimation) []TimelineAttrTrack {
 	return out
 }
 
+// timelineCollectSlideParaCounts 递归统计幻灯片内各形状ShapeID对应的实际文本段落数
+// 入参: slide 目标幻灯片指针
+// 返回: map[string]int ShapeID字符串到实际段落数的映射
+func timelineCollectSlideParaCounts(slide *Slide) map[string]int {
+	if slide == nil || len(slide.Elements) == 0 {
+		return nil
+	}
+	counts := make(map[string]int, len(slide.Elements))
+	var walkEl func(el *SlideElement)
+	walkEl = func(el *SlideElement) {
+		if el == nil {
+			return
+		}
+		if el.ShapeID > 0 {
+			counts[strconv.FormatUint(uint64(el.ShapeID), 10)] = len(el.Paragraphs)
+		}
+		for i := range el.Children {
+			walkEl(&el.Children[i])
+		}
+	}
+	for _, el := range slide.Elements {
+		walkEl(el)
+	}
+	return counts
+}
+
 // timelineTrackAnchorKeys 生成时间轴轨道的目标锚点唯一键列表（支持背景、单段落与多段落范围展开）
 // 入参: tr 已编译动画轨道
 // 返回: []string 目标锚点唯一键切片
 func timelineTrackAnchorKeys(tr TimelineTrack) []string {
+	return timelineTrackAnchorKeysWithCounts(tr, nil)
+}
+
+// timelineTrackAnchorKeysWithCounts 结合形状实际段落数生成时间轴轨道的目标锚点唯一键列表
+// 入参: tr 已编译动画轨道, paraCounts 形状ShapeID到实际段落数映射（可为nil）
+// 返回: []string 目标锚点唯一键切片
+func timelineTrackAnchorKeysWithCounts(tr TimelineTrack, paraCounts map[string]int) []string {
 	if tr.BuildTarget == "bg" {
 		return []string{tr.ShapeID + "#bg"}
 	}
@@ -1959,8 +1990,19 @@ func timelineTrackAnchorKeys(tr TimelineTrack) []string {
 		if hi < lo {
 			hi = lo
 		}
-		if hi-lo+1 > timelineMaxParagraphRange {
-			hi = lo + timelineMaxParagraphRange - 1
+		if paraCounts != nil {
+			if cnt, ok := paraCounts[tr.ShapeID]; ok {
+				if cnt <= 0 || lo >= cnt {
+					return nil
+				}
+				if hi >= cnt {
+					hi = cnt - 1
+				}
+			} else if hi-lo >= timelineFallbackParagraphCap {
+				hi = lo + timelineFallbackParagraphCap - 1
+			}
+		} else if hi-lo >= timelineFallbackParagraphCap {
+			hi = lo + timelineFallbackParagraphCap - 1
 		}
 		keys := make([]string, 0, hi-lo+1)
 		for k := lo; k <= hi; k++ {

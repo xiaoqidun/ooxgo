@@ -7103,17 +7103,6 @@ func (d *WordDocument) Walk(fn func(WordNode) bool) {
 		}
 		if len(sh.Blocks) > 0 {
 			walkBlocks(sh.Blocks, "textbox", secIdx, depth+1)
-		} else {
-			for pi := range sh.Paragraphs {
-				if stopped {
-					return
-				}
-				p := &sh.Paragraphs[pi]
-				if !emit(WordNode{Kind: "paragraph", Location: "textbox", SectionIndex: secIdx, BlockIndex: pi, Depth: depth + 1, Paragraph: p}) {
-					return
-				}
-				walkRuns(p, p.Runs, "textbox", secIdx, pi, depth+2)
-			}
 		}
 		for _, img := range sh.ChildImages {
 			if img != nil && !emit(WordNode{Kind: "image", Location: "textbox", SectionIndex: secIdx, Depth: depth + 1, Image: img}) {
@@ -7566,13 +7555,13 @@ func (d *WordDocument) InsertTableCol(tbl *WordTable, idx int, widthPt float64) 
 		gridID := nextID
 		nextID++
 		tbl.GridRevision = &WordRevision{Type: "tblGridChange", ID: gridID, Author: author, Date: date, PrevGridCols: prevCols}
-		cellID := nextID
-		nextID++
 		for ri := range tbl.Rows {
 			col := tbl.Rows[ri].GridBefore
 			for ci := range tbl.Rows[ri].Cells {
 				sp := max(tbl.Rows[ri].Cells[ci].ColSpan, 1)
 				if col == idx && sp == 1 {
+					cellID := nextID
+					nextID++
 					tbl.Rows[ri].Cells[ci].CellRevision = &WordRevision{Type: "cellIns", ID: cellID, Author: author, Date: date}
 					break
 				}
@@ -7611,13 +7600,13 @@ func (d *WordDocument) DeleteTableCol(tbl *WordTable, idx int) error {
 	gridID := nextID
 	nextID++
 	tbl.GridRevision = &WordRevision{Type: "tblGridChange", ID: gridID, Author: author, Date: date, PrevGridCols: append([]float64(nil), tbl.ColWidths...)}
-	cellID := nextID
-	nextID++
 	for ri := range tbl.Rows {
 		col := tbl.Rows[ri].GridBefore
 		for ci := range tbl.Rows[ri].Cells {
 			sp := max(tbl.Rows[ri].Cells[ci].ColSpan, 1)
 			if idx >= col && idx < col+sp {
+				cellID := nextID
+				nextID++
 				tbl.Rows[ri].Cells[ci].CellRevision = &WordRevision{Type: "cellDel", ID: cellID, Author: author, Date: date}
 				for bi := range tbl.Rows[ri].Cells[ci].Blocks {
 					docxMarkBlockRevision(&tbl.Rows[ri].Cells[ci].Blocks[bi], "del", author, date, &nextID)
@@ -8553,9 +8542,6 @@ func (d *WordDocument) DeleteSDT(tag string, keepContent bool) int {
 		}
 		if len(sh.Blocks) > 0 {
 			sh.Blocks = processBlocks(sh.Blocks)
-		}
-		for pi := range sh.Paragraphs {
-			sh.Paragraphs[pi].Runs = processRuns(sh.Paragraphs[pi].Runs)
 		}
 		for _, ch := range sh.Children {
 			processShape(ch)
@@ -9575,10 +9561,10 @@ func (d *WordDocument) DeleteImage(target *WordImage) bool {
 	return removed
 }
 
-// DeleteImageByAltText 按Alt替代文本或Name批量移除匹配图像并返回移除数量
+// DeleteImageByAlt 按Alt替代文本或Name批量移除匹配图像并返回移除数量
 // 入参: altText 目标图片替代文本或名称
 // 返回: int 移除的图片总数
-func (d *WordDocument) DeleteImageByAltText(altText string) int {
+func (d *WordDocument) DeleteImageByAlt(altText string) int {
 	if d == nil || strings.TrimSpace(altText) == "" {
 		return 0
 	}
@@ -9890,13 +9876,13 @@ func (d *WordDocument) AddBuildingBlock(entry WordBuildingBlock) error {
 	for i := range d.Glossary.Entries {
 		if strings.EqualFold(d.Glossary.Entries[i].Name, cp.Name) && strings.EqualFold(d.Glossary.Entries[i].Gallery, cp.Gallery) {
 			d.Glossary.Entries[i] = cp
-			d.GlossaryXML = nil
+			d.rawGlossaryXML = nil
 			d.glossaryModified = true
 			return nil
 		}
 	}
 	d.Glossary.Entries = append(d.Glossary.Entries, cp)
-	d.GlossaryXML = nil
+	d.rawGlossaryXML = nil
 	d.glossaryModified = true
 	return nil
 }
@@ -9940,7 +9926,7 @@ func (d *WordDocument) DeleteBuildingBlock(name string, gallery ...string) error
 	for i, e := range d.Glossary.Entries {
 		if strings.EqualFold(e.Name, wantName) && (wantGal == "" || strings.EqualFold(e.Gallery, wantGal)) {
 			d.Glossary.Entries = append(d.Glossary.Entries[:i], d.Glossary.Entries[i+1:]...)
-			d.GlossaryXML = nil
+			d.rawGlossaryXML = nil
 			d.glossaryModified = true
 			return nil
 		}

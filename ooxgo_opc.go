@@ -178,6 +178,9 @@ const (
 	asn1MaxOctetDepth        = 64
 	xmlScannerMaxDepth       = 4096
 	xmlScannerMaxNSStack     = 8192
+	xadesC14NCacheMaxEntries = 256
+	xadesC14NCacheMaxBytes   = 4 << 20
+	xadesMaxTimestampTokens  = 64
 )
 
 // OPC容器条目数、吊销哨兵错误、默认确定性时间戳及安全上限变量
@@ -318,44 +321,44 @@ var (
 	}
 )
 
-// DocCustomProperty 表示OOXML文档自定义属性条目（docProps/custom.xml）
-type DocCustomProperty struct {
+// DocumentCustomProperty 表示OOXML文档自定义属性条目（docProps/custom.xml）
+type DocumentCustomProperty struct {
 	Name     string `json:"name"`
 	Type     string `json:"type"`
 	Value    any    `json:"value,omitempty"`
 	FormatID string `json:"formatId,omitempty"`
 }
 
-// DocProperties 表示OOXML文档核心、扩展与自定义元数据属性
-type DocProperties struct {
-	Title          string              `json:"title,omitempty"`
-	Subject        string              `json:"subject,omitempty"`
-	Creator        string              `json:"creator,omitempty"`
-	Keywords       string              `json:"keywords,omitempty"`
-	Description    string              `json:"description,omitempty"`
-	LastModifiedBy string              `json:"lastModifiedBy,omitempty"`
-	Created        string              `json:"created,omitempty"`
-	Modified       string              `json:"modified,omitempty"`
-	Category       string              `json:"category,omitempty"`
-	ContentStatus  string              `json:"contentStatus,omitempty"`
-	Revision       string              `json:"revision,omitempty"`
-	Identifier     string              `json:"identifier,omitempty"`
-	Language       string              `json:"language,omitempty"`
-	Version        string              `json:"version,omitempty"`
-	Application    string              `json:"application,omitempty"`
-	Company        string              `json:"company,omitempty"`
-	Manager        string              `json:"manager,omitempty"`
-	Template       string              `json:"template,omitempty"`
-	AppVersion     string              `json:"appVersion,omitempty"`
-	Pages          int                 `json:"pages,omitempty"`
-	Words          int                 `json:"words,omitempty"`
-	Characters     int                 `json:"characters,omitempty"`
-	Lines          int                 `json:"lines,omitempty"`
-	Paragraphs     int                 `json:"paragraphs,omitempty"`
-	Slides         int                 `json:"slides,omitempty"`
-	Notes          int                 `json:"notes,omitempty"`
-	HiddenSlides   int                 `json:"hiddenSlides,omitempty"`
-	Custom         []DocCustomProperty `json:"custom,omitempty"`
+// DocumentProperties 表示OOXML文档核心、扩展与自定义元数据属性
+type DocumentProperties struct {
+	Title          string                   `json:"title,omitempty"`
+	Subject        string                   `json:"subject,omitempty"`
+	Creator        string                   `json:"creator,omitempty"`
+	Keywords       string                   `json:"keywords,omitempty"`
+	Description    string                   `json:"description,omitempty"`
+	LastModifiedBy string                   `json:"lastModifiedBy,omitempty"`
+	Created        string                   `json:"created,omitempty"`
+	Modified       string                   `json:"modified,omitempty"`
+	Category       string                   `json:"category,omitempty"`
+	ContentStatus  string                   `json:"contentStatus,omitempty"`
+	Revision       string                   `json:"revision,omitempty"`
+	Identifier     string                   `json:"identifier,omitempty"`
+	Language       string                   `json:"language,omitempty"`
+	Version        string                   `json:"version,omitempty"`
+	Application    string                   `json:"application,omitempty"`
+	Company        string                   `json:"company,omitempty"`
+	Manager        string                   `json:"manager,omitempty"`
+	Template       string                   `json:"template,omitempty"`
+	AppVersion     string                   `json:"appVersion,omitempty"`
+	Pages          int                      `json:"pages,omitempty"`
+	Words          int                      `json:"words,omitempty"`
+	Characters     int                      `json:"characters,omitempty"`
+	Lines          int                      `json:"lines,omitempty"`
+	Paragraphs     int                      `json:"paragraphs,omitempty"`
+	Slides         int                      `json:"slides,omitempty"`
+	Notes          int                      `json:"notes,omitempty"`
+	HiddenSlides   int                      `json:"hiddenSlides,omitempty"`
+	Custom         []DocumentCustomProperty `json:"custom,omitempty"`
 }
 
 // CustomXMLPart 表示OOXML文档内嵌入的自定义XML数据部件及其属性元数据
@@ -411,7 +414,6 @@ type DigitalSignatureInfo struct {
 	SetupID            string
 	SignatureImage     []byte
 	RevocationChecked  bool
-	RevocationError    string
 	RevocationErr      error `json:"-"`
 }
 
@@ -559,7 +561,7 @@ type opcPackage struct {
 	contentTypes        map[string]string
 	defaultTypes        map[string]string
 	propsOnce           sync.Once
-	props               DocProperties
+	props               DocumentProperties
 	sigPartsOnce        sync.Once
 	sigParts            map[string]bool
 	strictOnce          sync.Once
@@ -606,7 +608,7 @@ type opcWriter struct {
 	rootRels             []opcRel
 	partRels             map[string][]opcRel
 	hasProps             bool
-	props                DocProperties
+	props                DocumentProperties
 	compressionLevel     int
 	extraApplied         bool
 	strictConformance    bool
@@ -1648,8 +1650,6 @@ func NewOfflineRevocationVerifier(opts OfflineRevocationOptions) RevocationCheck
 		}
 		if req.TimestampTime != nil && !req.TimestampTime.IsZero() {
 			at = *req.TimestampTime
-		} else if req.SigningTime != nil && !req.SigningTime.IsZero() {
-			at = *req.SigningTime
 		}
 		embeddedCRLs := make([][]byte, 0, len(req.EmbeddedCRLs))
 		for _, b := range req.EmbeddedCRLs {
@@ -3501,18 +3501,6 @@ func extractASN1OctetBytesDepth(raw asn1.RawValue, depth int) ([]byte, error) {
 	return nil, fmt.Errorf("unexpected asn1 tag %d", cur.Tag)
 }
 
-// verifyRFC3161TimestampTokenDetail 解析并校验RFC 3161时间戳令牌并返回校验结果、UTC字符串及genTime时间对象
-// 入参: tsB64 Base64编码时间戳令牌, matchImprint 校验消息摘要匹配回调, opts 可选X.509验证选项
-// 返回: bool 是否全部有效, string 提取出的UTC RFC3339时间戳, time.Time 原始UTC签发时间
-func verifyRFC3161TimestampTokenDetail(tsB64 string, matchImprint func(hashNew func() hash.Hash, want []byte) bool, opts *x509.VerifyOptions) (bool, string, time.Time) {
-	if matchImprint == nil {
-		return false, "", time.Time{}
-	}
-	return verifyRFC3161TimestampTokenDetailWithHash(tsB64, func(_ crypto.Hash, hashNew func() hash.Hash, want []byte) bool {
-		return matchImprint(hashNew, want)
-	}, opts)
-}
-
 // verifyRFC3161TimestampTokenDetailWithHash 解析并校验RFC 3161时间戳令牌并向匹配回调透传crypto.Hash标识以便复用前缀哈希状态
 // 入参: tsB64 Base64编码时间戳令牌, matchImprint 校验消息摘要匹配回调, opts 可选X.509验证选项
 // 返回: bool 是否全部有效, string 提取出的UTC RFC3339时间戳, time.Time 原始UTC签发时间
@@ -3597,10 +3585,7 @@ func verifyRFC3161TimestampTokenDetailWithHash(tsB64 string, matchImprint func(h
 	genUTC := genTime.UTC()
 	tsTime := genUTC.Format(time.RFC3339)
 	hashID, hashNew, ok := rfc3161HashSpec(imprint.HashAlgorithm.Algorithm)
-	if !ok {
-		return false, tsTime, genUTC
-	}
-	if !matchImprint(hashID, hashNew, imprint.HashedMessage) {
+	if !ok || len(imprint.HashedMessage) != hashID.Size() {
 		return false, tsTime, genUTC
 	}
 	var tsaCerts []*x509.Certificate
@@ -3640,6 +3625,7 @@ func verifyRFC3161TimestampTokenDetailWithHash(tsB64 string, matchImprint func(h
 	if !hasSignerInfos || len(signerInfosRaw.Bytes) == 0 {
 		return false, tsTime, genUTC
 	}
+	cmsOK := false
 	siRest := signerInfosRaw.Bytes
 	for len(siRest) > 0 {
 		var siRaw asn1.RawValue
@@ -3649,11 +3635,18 @@ func verifyRFC3161TimestampTokenDetailWithHash(tsB64 string, matchImprint func(h
 		}
 		if siRaw.Class == asn1.ClassUniversal && siRaw.Tag == asn1.TagSequence {
 			if verifyCMSSignerInfo(siRaw.Bytes, tstInfoDER, tsaCerts, genUTC, opts) {
-				return true, tsTime, genUTC
+				cmsOK = true
+				break
 			}
 		}
 	}
-	return false, tsTime, genUTC
+	if !cmsOK {
+		return false, tsTime, genUTC
+	}
+	if !matchImprint(hashID, hashNew, imprint.HashedMessage) {
+		return false, tsTime, genUTC
+	}
+	return true, tsTime, genUTC
 }
 
 // resolveContainerLimit 按零值取默认、负值表示不限的规则解析容器字节上限
@@ -3920,13 +3913,13 @@ func readOPCZipFileBounded(f *zip.File, partKey string, partLimit int64, total *
 	}
 }
 
-// cloneDocProperties 深拷贝DocProperties及其Custom自定义属性切片与潜在字节负载
+// cloneDocProperties 深拷贝DocumentProperties及其Custom自定义属性切片与潜在字节负载
 // 入参: props 源文档属性
-// 返回: DocProperties 隔离深拷贝文档属性
-func cloneDocProperties(props DocProperties) DocProperties {
+// 返回: DocumentProperties 隔离深拷贝文档属性
+func cloneDocProperties(props DocumentProperties) DocumentProperties {
 	cp := props
 	if len(props.Custom) > 0 {
-		cp.Custom = make([]DocCustomProperty, len(props.Custom))
+		cp.Custom = make([]DocumentCustomProperty, len(props.Custom))
 		for i, item := range props.Custom {
 			if b, ok := item.Value.([]byte); ok {
 				item.Value = bytes.Clone(b)
@@ -4768,7 +4761,7 @@ func buildRelsXML(rels []opcRel) []byte {
 
 // parseCorePropsXML 解析docProps/core.xml中的全部标准核心文档属性
 // 入参: data core.xml原始字节切片, props 目标文档属性结构指针
-func parseCorePropsXML(data []byte, props *DocProperties) {
+func parseCorePropsXML(data []byte, props *DocumentProperties) {
 	if props == nil || len(data) == 0 {
 		return
 	}
@@ -4812,7 +4805,7 @@ func parseCorePropsXML(data []byte, props *DocProperties) {
 
 // parseAppPropsXML 解析docProps/app.xml中的全部标准扩展文档属性与统计计数
 // 入参: data app.xml原始字节切片, props 目标文档属性结构指针
-func parseAppPropsXML(data []byte, props *DocProperties) {
+func parseAppPropsXML(data []byte, props *DocumentProperties) {
 	if props == nil || len(data) == 0 {
 		return
 	}
@@ -4888,7 +4881,7 @@ func appendXMLIntTag(dst []byte, tag string, value int) []byte {
 // buildCorePropsXML 生成OPC核心属性docProps/core.xml字节切片
 // 入参: props 文档元数据属性
 // 返回: []byte 序列化后的core.xml字节切片
-func buildCorePropsXML(props DocProperties) []byte {
+func buildCorePropsXML(props DocumentProperties) []byte {
 	buf := make([]byte, 0, 512)
 	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`...)
 	buf = append(buf, `<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">`...)
@@ -4921,7 +4914,7 @@ func buildCorePropsXML(props DocProperties) []byte {
 // buildAppPropsXML 生成OPC扩展属性docProps/app.xml字节切片
 // 入参: props 文档元数据属性
 // 返回: []byte 序列化后的app.xml字节切片
-func buildAppPropsXML(props DocProperties) []byte {
+func buildAppPropsXML(props DocumentProperties) []byte {
 	buf := make([]byte, 0, 384)
 	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`...)
 	buf = append(buf, `<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">`...)
@@ -4944,15 +4937,15 @@ func buildAppPropsXML(props DocProperties) []byte {
 
 // parseCustomPropsXML 解析docProps/custom.xml中的自定义属性集合
 // 入参: data custom.xml原始字节切片
-// 返回: []DocCustomProperty 解析后的自定义属性列表
-func parseCustomPropsXML(data []byte) []DocCustomProperty {
+// 返回: []DocumentCustomProperty 解析后的自定义属性列表
+func parseCustomPropsXML(data []byte) []DocumentCustomProperty {
 	sc := newXMLScanner(data)
-	var out []DocCustomProperty
+	var out []DocumentCustomProperty
 	for sc.next() {
 		if sc.kind != xmlStart || !sc.isLocal("property") {
 			continue
 		}
-		prop := DocCustomProperty{
+		prop := DocumentCustomProperty{
 			Name:     sc.attrValue("name"),
 			FormatID: sc.attrValue("fmtid"),
 		}
@@ -5031,7 +5024,7 @@ func parseCustomPropValue(vtType, raw string) any {
 // formatCustomPropValue 规范化自定义属性变体类型名并格式化XML文本值
 // 入参: prop 自定义属性条目
 // 返回: string 规范变体类型名, string 格式化后的XML文本值
-func formatCustomPropValue(prop DocCustomProperty) (string, string) {
+func formatCustomPropValue(prop DocumentCustomProperty) (string, string) {
 	vtType := strings.TrimSpace(prop.Type)
 	if vtType == "" {
 		switch prop.Value.(type) {
@@ -5160,7 +5153,7 @@ func formatCustomPropValue(prop DocCustomProperty) (string, string) {
 // buildCustomPropsXML 生成OPC自定义属性docProps/custom.xml字节切片
 // 入参: custom 自定义属性列表
 // 返回: []byte 序列化后的custom.xml字节切片
-func buildCustomPropsXML(custom []DocCustomProperty) []byte {
+func buildCustomPropsXML(custom []DocumentCustomProperty) []byte {
 	buf := make([]byte, 0, 256+len(custom)*128)
 	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`...)
 	buf = append(buf, `<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">`...)
@@ -6330,7 +6323,7 @@ func parseMIPLabelBool(raw string) bool {
 // parseSensitivityLabelsFromCustomProps 从docProps/custom.xml自定义属性列表中解析MSIP_Label_*敏感度标签
 // 入参: custom 自定义属性列表
 // 返回: []SensitivityLabel 解析后的敏感度标签列表
-func parseSensitivityLabelsFromCustomProps(custom []DocCustomProperty) []SensitivityLabel {
+func parseSensitivityLabelsFromCustomProps(custom []DocumentCustomProperty) []SensitivityLabel {
 	if len(custom) == 0 {
 		return nil
 	}
@@ -6522,9 +6515,9 @@ func mergeSensitivityLabels(primary, secondary []SensitivityLabel) []Sensitivity
 
 // mergeSensitivityLabelsIntoCustomProps 将MIP敏感度标签序列化为MSIP_Label_*条目合并入自定义属性切片
 // 入参: existing 已有自定义属性切片, labels 待写入的敏感度标签列表
-// 返回: []DocCustomProperty 合并后的自定义属性切片
-func mergeSensitivityLabelsIntoCustomProps(existing []DocCustomProperty, labels []SensitivityLabel) []DocCustomProperty {
-	out := make([]DocCustomProperty, 0, len(existing)+len(labels)*6)
+// 返回: []DocumentCustomProperty 合并后的自定义属性切片
+func mergeSensitivityLabelsIntoCustomProps(existing []DocumentCustomProperty, labels []SensitivityLabel) []DocumentCustomProperty {
+	out := make([]DocumentCustomProperty, 0, len(existing)+len(labels)*6)
 	for _, p := range existing {
 		if strings.HasPrefix(strings.ToLower(p.Name), "msip_label_") {
 			continue
@@ -6532,7 +6525,7 @@ func mergeSensitivityLabelsIntoCustomProps(existing []DocCustomProperty, labels 
 		out = append(out, p)
 	}
 	addProp := func(name, val string) {
-		out = append(out, DocCustomProperty{
+		out = append(out, DocumentCustomProperty{
 			Name:     name,
 			Type:     "lpwstr",
 			Value:    val,
@@ -6640,12 +6633,12 @@ func buildSensitivityLabelCustomXML(labels []SensitivityLabel) []byte {
 }
 
 // mergeCustomPropsWithLabels 合并已有自定义属性、显式配置的自定义属性与MIP敏感度标签且绝不互相覆写
-// 入参: existing 已有docProps/custom.xml自定义属性切片, hasProps 是否显式传入DocProperties, propsCustom 显式传入的自定义属性切片, labels 待写入的MIP敏感度标签列表
-// 返回: []DocCustomProperty 合并去重后的自定义属性切片
-func mergeCustomPropsWithLabels(existing []DocCustomProperty, hasProps bool, propsCustom []DocCustomProperty, labels []SensitivityLabel) []DocCustomProperty {
-	var base []DocCustomProperty
+// 入参: existing 已有docProps/custom.xml自定义属性切片, hasProps 是否显式传入DocumentProperties, propsCustom 显式传入的自定义属性切片, labels 待写入的MIP敏感度标签列表
+// 返回: []DocumentCustomProperty 合并去重后的自定义属性切片
+func mergeCustomPropsWithLabels(existing []DocumentCustomProperty, hasProps bool, propsCustom []DocumentCustomProperty, labels []SensitivityLabel) []DocumentCustomProperty {
+	var base []DocumentCustomProperty
 	if hasProps && propsCustom != nil {
-		base = make([]DocCustomProperty, 0, len(propsCustom)+len(existing))
+		base = make([]DocumentCustomProperty, 0, len(propsCustom)+len(existing))
 		hasUserMIP := false
 		for _, p := range propsCustom {
 			if strings.HasPrefix(strings.ToLower(p.Name), "msip_label_") {
@@ -6661,7 +6654,7 @@ func mergeCustomPropsWithLabels(existing []DocCustomProperty, hasProps bool, pro
 			}
 		}
 	} else {
-		base = append([]DocCustomProperty(nil), existing...)
+		base = append([]DocumentCustomProperty(nil), existing...)
 	}
 	if len(labels) > 0 {
 		return mergeSensitivityLabelsIntoCustomProps(base, labels)
@@ -6711,10 +6704,10 @@ func opcCustomPropsPath(srcPkg *opcPackage) string {
 	return "docProps/custom.xml"
 }
 
-// opcMergeCustomPropsFromPkg 在传入WithProperties写回源包时合并保留原有docProps/custom.xml中的MIP敏感度标签与自定义属性，全空DocProperties{}时清空自定义属性
-// 入参: srcPkg 源OPC容器包, hasProps 是否显式传入DocProperties, props 待写出的文档属性
-// 返回: DocProperties 合并或清空后的文档属性
-func opcMergeCustomPropsFromPkg(srcPkg *opcPackage, hasProps bool, props DocProperties) DocProperties {
+// opcMergeCustomPropsFromPkg 在传入WithProperties写回源包时合并保留原有docProps/custom.xml中的MIP敏感度标签与自定义属性，全空DocumentProperties{}时清空自定义属性
+// 入参: srcPkg 源OPC容器包, hasProps 是否显式传入DocumentProperties, props 待写出的文档属性
+// 返回: DocumentProperties 合并或清空后的文档属性
+func opcMergeCustomPropsFromPkg(srcPkg *opcPackage, hasProps bool, props DocumentProperties) DocumentProperties {
 	if srcPkg == nil || !hasProps {
 		return props
 	}
@@ -6722,7 +6715,7 @@ func opcMergeCustomPropsFromPkg(srcPkg *opcPackage, hasProps bool, props DocProp
 		props.Custom = nil
 		return props
 	}
-	var existing []DocCustomProperty
+	var existing []DocumentCustomProperty
 	customPath := opcCustomPropsPath(srcPkg)
 	if raw, err := srcPkg.readPart(customPath); err == nil && len(raw) > 0 {
 		existing = parseCustomPropsXML(raw)
@@ -6817,7 +6810,7 @@ func applySensitivityLabelsToOPCWriter(ow *opcWriter, labels []SensitivityLabel)
 			break
 		}
 	}
-	var existingCustom []DocCustomProperty
+	var existingCustom []DocumentCustomProperty
 	if !(ow.hasProps && ow.props.isZero()) {
 		lookupNorm := normalizeOPCPartName(customPath)
 		idx, ok := ow.partIndex[lookupNorm]
@@ -9572,13 +9565,13 @@ func decodeBase64Flexible(s string) ([]byte, error) {
 
 // isZero 判断文档核心、扩展与自定义元数据属性是否全部为空
 // 返回: bool 是否全为空
-func (p DocProperties) isZero() bool {
+func (p DocumentProperties) isZero() bool {
 	return !p.hasCoreProps() && !p.hasAppProps() && len(p.Custom) == 0
 }
 
 // hasCoreProps 判断文档核心属性（docProps/core.xml）是否有任意非空字段
 // 返回: bool 是否存在非空核心属性
-func (p DocProperties) hasCoreProps() bool {
+func (p DocumentProperties) hasCoreProps() bool {
 	return p.Title != "" || p.Subject != "" || p.Creator != "" || p.Keywords != "" ||
 		p.Description != "" || p.LastModifiedBy != "" || p.Created != "" ||
 		p.Modified != "" || p.Category != "" || p.ContentStatus != "" ||
@@ -9587,7 +9580,7 @@ func (p DocProperties) hasCoreProps() bool {
 
 // hasAppProps 判断文档扩展属性（docProps/app.xml）是否有任意非空字段
 // 返回: bool 是否存在非空扩展属性
-func (p DocProperties) hasAppProps() bool {
+func (p DocumentProperties) hasAppProps() bool {
 	return p.Application != "" || p.Company != "" || p.Manager != "" ||
 		p.Template != "" || p.AppVersion != "" || p.Pages > 0 || p.Words > 0 ||
 		p.Characters > 0 || p.Lines > 0 || p.Paragraphs > 0 || p.Slides > 0 ||
@@ -10716,8 +10709,8 @@ func (p *opcPackage) resolveRel(part, rid string) (string, bool) {
 }
 
 // properties 解析并缓存docProps/core.xml、docProps/app.xml与docProps/custom.xml文档元数据
-// 返回: DocProperties 文档元数据属性
-func (p *opcPackage) properties() DocProperties {
+// 返回: DocumentProperties 文档元数据属性
+func (p *opcPackage) properties() DocumentProperties {
 	p.propsOnce.Do(func() {
 		corePath := "docProps/core.xml"
 		appPath := "docProps/app.xml"
@@ -12037,7 +12030,7 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 					continue
 				}
 			case !inSignedInfo && !inKeyInfo && skipSubtreeDepth == 0 && curDepth >= 2 && sc.isLocal("Manifest"):
-				if sc.kind == xmlStart && activeManifestIdx < 0 {
+				if activeManifestIdx < 0 {
 					var ancIDs []string
 					for _, aid := range elemIDStack {
 						if aid != "" {
@@ -12045,8 +12038,10 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 						}
 					}
 					manifestBlocks = append(manifestBlocks, xmlDSigManifestBlock{id: curID, ancestorIDs: ancIDs})
-					activeManifestIdx = len(manifestBlocks) - 1
-					activeManifestDepth = curDepth
+					if sc.kind == xmlStart {
+						activeManifestIdx = len(manifestBlocks) - 1
+						activeManifestDepth = curDepth
+					}
 				}
 			case activeManifestIdx >= 0 && curDepth == activeManifestDepth+1 && sc.isLocal("Reference"):
 				manifestBlocks[activeManifestIdx].refs = append(manifestBlocks[activeManifestIdx].refs, parseXMLDSigReference(sc))
@@ -12103,6 +12098,9 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 			return
 		}
 		if depth > 1 && (cur.local == "Signature" || cur.local == "SignedInfo" || cur.local == "KeyInfo") {
+			return
+		}
+		if depth == 2 && cur.local == "SignatureValue" {
 			return
 		}
 		if depth >= 2 && cur.local == "Manifest" {
@@ -12432,7 +12430,7 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 			return err
 		}
 		var tsPtr *time.Time
-		if info.TimestampValid && !verifiedSigTSTime.IsZero() {
+		if info.TimestampValid && !verifiedSigTSTime.IsZero() && opts.X509 != nil {
 			u := verifiedSigTSTime.UTC()
 			tsPtr = &u
 		}
@@ -12451,7 +12449,6 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 		}
 		if rerr == nil {
 			info.RevocationChecked = true
-			info.RevocationError = ""
 			info.RevocationErr = nil
 			return nil
 		}
@@ -12460,12 +12457,10 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 		}
 		if errors.Is(rerr, ErrRevocationNotChecked) {
 			info.RevocationChecked = false
-			info.RevocationError = ""
 			info.RevocationErr = rerr
 			return nil
 		}
 		info.RevocationErr = rerr
-		info.RevocationError = rerr.Error()
 		info.RevocationChecked = errors.Is(rerr, ErrCertRevoked)
 		return nil
 	}
@@ -12687,8 +12682,8 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 					curCtx = nil
 					coveredNode = nil
 					curIsRootSig = false
-				} else if coveredNode != nil && (curIsRootSig || skipSigTarget == nil || coveredNode == skipSigTarget || nodeContainsC14NTarget(coveredNode, skipSigTarget)) {
-					coveredNode = curNode
+				} else if curIsRootSig || (coveredNode != nil && skipSigTarget != nil && (coveredNode == skipSigTarget || nodeContainsC14NTarget(coveredNode, skipSigTarget))) {
+					coveredNode = nil
 					curIsRootSig = false
 				}
 				continue
@@ -12872,20 +12867,38 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 			crlDigestCache := &xadesValueDigestCache{values: eCRLs}
 			ocspDigestCache := &xadesValueDigestCache{values: eOCSPs}
 			c14nCache := make(map[xadesC14NCacheKey][]byte)
+			c14nCacheBytes := 0
 			cachedC14N := func(n *c14nNode, inh *c14nContext, spec c14nSpec, inc []string) []byte {
 				if n == nil {
 					return nil
 				}
 				incKey := ""
-				if len(inc) > 0 {
-					incKey = strings.Join(inc, "\x00")
+				if spec.exclusive && len(inc) > 0 {
+					uniq := make([]string, 0, len(inc))
+					seen := make(map[string]struct{}, len(inc))
+					for _, pfx := range inc {
+						if pfx == "" {
+							continue
+						}
+						if _, exists := seen[pfx]; !exists {
+							seen[pfx] = struct{}{}
+							uniq = append(uniq, pfx)
+						}
+					}
+					if len(uniq) > 1 {
+						sort.Strings(uniq)
+					}
+					incKey = strings.Join(uniq, "\x00")
 				}
 				key := xadesC14NCacheKey{node: n, spec: spec, incKey: incKey}
 				if b, ok := c14nCache[key]; ok {
 					return b
 				}
 				b := canonicalizeC14NNode(n, inh, spec, inc)
-				c14nCache[key] = b
+				if len(c14nCache) < xadesC14NCacheMaxEntries && len(b) <= xadesC14NCacheMaxBytes-c14nCacheBytes {
+					c14nCache[key] = b
+					c14nCacheBytes += len(b)
+				}
 				return b
 			}
 			objCtx := extendC14NContext(nil, rootNode)
@@ -12984,6 +12997,7 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 			lastArchiveTSIdx := -1
 			seenSigTSCnt := 0
 			seenRefCnt := 0
+			tsTokenCount := 0
 			for idx, ch := range uspNode.children {
 				if err := ctx.Err(); err != nil {
 					return DigitalSignatureInfo{}, err
@@ -12996,6 +13010,9 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 					hasSigTS = true
 					lastSigTSIdx = idx
 					seenSigTSCnt++
+					if !sigTSAllOK {
+						continue
+					}
 					tokens, tsAlg, tsInc := extractC14NTimestampSpec(ch)
 					if len(tokens) == 0 {
 						sigTSAllOK = false
@@ -13009,6 +13026,11 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 					for _, tok := range tokens {
 						if err := ctx.Err(); err != nil {
 							return DigitalSignatureInfo{}, err
+						}
+						tsTokenCount++
+						if tsTokenCount > xadesMaxTimestampTokens {
+							sigTSAllOK = false
+							break
 						}
 						ok, tsTime, genTime := verifyRFC3161TimestampTokenDetailWithHash(tok, func(_ crypto.Hash, hashNew func() hash.Hash, want []byte) bool {
 							if !tsC14NOK || ctx.Err() != nil {
@@ -13036,16 +13058,16 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 						}
 						if !ok || genTime.IsZero() || (leafCert != nil && (genTime.Before(leafCert.NotBefore) || genTime.After(leafCert.NotAfter))) {
 							sigTSAllOK = false
-						} else {
-							if firstValidSigTSTime == "" && tsTime != "" {
-								firstValidSigTSTime = tsTime
-							}
-							if verifiedSigTSTime.IsZero() {
-								verifiedSigTSTime = genTime
-							}
-							if genTime.After(maxSigTSTime) {
-								maxSigTSTime = genTime
-							}
+							break
+						}
+						if firstValidSigTSTime == "" && tsTime != "" {
+							firstValidSigTSTime = tsTime
+						}
+						if verifiedSigTSTime.IsZero() {
+							verifiedSigTSTime = genTime
+						}
+						if genTime.After(maxSigTSTime) {
+							maxSigTSTime = genTime
 						}
 					}
 				case "CompleteCertificateRefs", "CompleteCertificateRefsV2":
@@ -13130,6 +13152,9 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 					if isSigAndRefs {
 						hasSigAndRefsKind = true
 					}
+					if !sigAndRefsTSAllOK {
+						continue
+					}
 					tokens, tsAlg, tsInc := extractC14NTimestampSpec(ch)
 					tsSpec := c14nSpec{}
 					tsC14NOK := true
@@ -13143,6 +13168,11 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 					for _, tok := range tokens {
 						if err := ctx.Err(); err != nil {
 							return DigitalSignatureInfo{}, err
+						}
+						tsTokenCount++
+						if tsTokenCount > xadesMaxTimestampTokens {
+							sigAndRefsTSAllOK = false
+							break
 						}
 						ok, _, genTime := verifyRFC3161TimestampTokenDetailWithHash(tok, func(_ crypto.Hash, hashNew func() hash.Hash, want []byte) bool {
 							if ctx.Err() != nil {
@@ -13178,18 +13208,21 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 						}
 						if !ok || genTime.IsZero() || (!maxSigTSTime.IsZero() && genTime.Before(maxSigTSTime)) {
 							sigAndRefsTSAllOK = false
-						} else {
-							if minSigAndRefsTSTime.IsZero() || genTime.Before(minSigAndRefsTSTime) {
-								minSigAndRefsTSTime = genTime
-							}
-							if genTime.After(maxSigAndRefsTSTime) {
-								maxSigAndRefsTSTime = genTime
-							}
+							break
+						}
+						if minSigAndRefsTSTime.IsZero() || genTime.Before(minSigAndRefsTSTime) {
+							minSigAndRefsTSTime = genTime
+						}
+						if genTime.After(maxSigAndRefsTSTime) {
+							maxSigAndRefsTSTime = genTime
 						}
 					}
 				case "ArchiveTimeStamp":
 					hasArchiveTS = true
 					lastArchiveTSIdx = idx
+					if !archiveTSAllOK {
+						continue
+					}
 					tokens, tsAlg, tsInc := extractC14NTimestampSpec(ch)
 					tsSpec := c14nSpec{}
 					tsC14NOK := true
@@ -13203,6 +13236,11 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 					for _, tok := range tokens {
 						if err := ctx.Err(); err != nil {
 							return DigitalSignatureInfo{}, err
+						}
+						tsTokenCount++
+						if tsTokenCount > xadesMaxTimestampTokens {
+							archiveTSAllOK = false
+							break
 						}
 						ok, _, genTime := verifyRFC3161TimestampTokenDetailWithHash(tok, func(hashID crypto.Hash, hashNew func() hash.Hash, want []byte) bool {
 							if ctx.Err() != nil {
@@ -13239,7 +13277,9 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 						}
 						if !ok || genTime.IsZero() || (!maxSigTSTime.IsZero() && genTime.Before(maxSigTSTime)) || (!maxSigAndRefsTSTime.IsZero() && genTime.Before(maxSigAndRefsTSTime)) {
 							archiveTSAllOK = false
-						} else if minArchiveTSTime.IsZero() || genTime.Before(minArchiveTSTime) {
+							break
+						}
+						if minArchiveTSTime.IsZero() || genTime.Before(minArchiveTSTime) {
 							minArchiveTSTime = genTime
 						}
 					}
@@ -13975,7 +14015,7 @@ func (w *opcWriter) setDefaultContentType(ext, contentType string) {
 
 // setProperties 设置待写入的文档元数据属性
 // 入参: props 文档元数据属性
-func (w *opcWriter) setProperties(props DocProperties) {
+func (w *opcWriter) setProperties(props DocumentProperties) {
 	w.props = props
 	w.hasProps = true
 }
@@ -14067,7 +14107,7 @@ func (w *opcWriter) writeTo(out io.Writer) error {
 				}
 			}
 			if !w.explicitExtraParts["docprops/core.xml"] {
-				upsertPart("docProps/core.xml", ctCoreProps, buildCorePropsXML(DocProperties{}))
+				upsertPart("docProps/core.xml", ctCoreProps, buildCorePropsXML(DocumentProperties{}))
 			}
 			rootRels = append(rootRels, opcRel{ID: nextRID(), Type: relTypeCoreProps, Target: "docProps/core.xml"})
 		} else {
@@ -14215,7 +14255,7 @@ func (w *opcWriter) writeTo(out io.Writer) error {
 							if rerr != nil {
 								return rerr
 							}
-							var existing []DocCustomProperty
+							var existing []DocumentCustomProperty
 							if len(raw) > 0 {
 								existing = parseCustomPropsXML(raw)
 							}
@@ -16333,7 +16373,7 @@ func (p *OPCPackage) applyPostProcess(cfg writeConfig) error {
 		_ = p.DeletePart("docProps/core.xml")
 		_ = p.DeletePart("docProps/app.xml")
 		_ = p.DeletePart("docProps/custom.xml")
-		if err := p.SetPart("docProps/core.xml", ctCoreProps, buildCorePropsXML(DocProperties{})); err != nil {
+		if err := p.SetPart("docProps/core.xml", ctCoreProps, buildCorePropsXML(DocumentProperties{})); err != nil {
 			return err
 		}
 		if err := p.SetRelationship("", OPCRelationship{Type: relTypeCoreProps, Target: "docProps/core.xml"}); err != nil {
@@ -16457,7 +16497,7 @@ func (p *OPCPackage) applyPostProcess(cfg writeConfig) error {
 				break
 			}
 		}
-		var existingCustom []DocCustomProperty
+		var existingCustom []DocumentCustomProperty
 		if !(cfg.hasProps && cfg.props.isZero()) {
 			raw, rerr := p.ReadPart(customPath)
 			if rerr != nil && !errors.Is(rerr, ErrPartNotFound) {

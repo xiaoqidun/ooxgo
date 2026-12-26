@@ -854,9 +854,6 @@ func fontEmbedCollectWordRunesByFamily(d *WordDocument) map[string]map[rune]bool
 		if sh == nil {
 			return
 		}
-		for i := range sh.Paragraphs {
-			walkPara(&sh.Paragraphs[i])
-		}
 		walkBlocks(sh.Blocks)
 		for _, ch := range sh.Children {
 			walkShape(ch)

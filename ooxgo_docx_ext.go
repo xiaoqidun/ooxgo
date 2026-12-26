@@ -340,7 +340,7 @@ func docxFormatNumberExt(numFmt string, n int) string {
 		return strconv.Itoa(n)
 	case "hex":
 		return strings.ToUpper(strconv.FormatInt(int64(n), 16))
-	case "arabicDash", "ArabicDash", "arabicdash":
+	case "arabicDash", "ArabicDash", "arabicdash", "numberInDash":
 		return "- " + strconv.Itoa(n) + " -"
 	case "dbnum1", "DBNum1", "DBNUM1", "chinesenum1", "CHINESENUM1":
 		return docxFormatChineseDigits(strconv.Itoa(n))
@@ -4454,17 +4454,18 @@ func docxBuildTableFormulaGridWithMode(tbl *WordTable, includeFormulaText bool) 
 	if tbl == nil || len(tbl.Rows) == 0 {
 		return nil, 0
 	}
+	colCap := docxTableColCap(tbl)
 	maxCols := 0
 	for _, row := range tbl.Rows {
-		col := docxClampGridCount(row.GridBefore, docxMaxTableGridCols)
+		col := docxClampGridCount(row.GridBefore, colCap)
 		for _, cell := range row.Cells {
-			span := max(docxClampGridCount(cell.ColSpan, docxMaxTableGridCols), 1)
-			if col >= docxMaxTableGridCols {
-				col = docxMaxTableGridCols
+			span := max(docxClampGridCount(cell.ColSpan, colCap), 1)
+			if col >= colCap {
+				col = colCap
 				break
 			}
-			if span > docxMaxTableGridCols-col {
-				span = docxMaxTableGridCols - col
+			if span > colCap-col {
+				span = colCap - col
 			}
 			col += span
 		}
@@ -4628,13 +4629,14 @@ func docxEvalTableFormulasTopo(tbl *WordTable, vars map[string]float64) {
 		return
 	}
 	grid, maxCols := docxBuildTableFormulaGrid(tbl)
+	colCap := docxTableColCap(tbl)
 	numRows := len(tbl.Rows)
 	var nodes []docxFormulaNode
 	for ri := range tbl.Rows {
-		col := docxClampGridCount(tbl.Rows[ri].GridBefore, docxMaxTableGridCols)
+		col := docxClampGridCount(tbl.Rows[ri].GridBefore, colCap)
 		for ci := range tbl.Rows[ri].Cells {
 			cell := &tbl.Rows[ri].Cells[ci]
-			span := max(docxClampGridCount(cell.ColSpan, docxMaxTableGridCols), 1)
+			span := max(docxClampGridCount(cell.ColSpan, colCap), 1)
 			for bi := range cell.Blocks {
 				bp := cell.Blocks[bi].Paragraph
 				if bp == nil {
@@ -4668,9 +4670,9 @@ func docxEvalTableFormulasTopo(tbl *WordTable, vars map[string]float64) {
 					}
 				}
 			}
-			if col < docxMaxTableGridCols {
-				if span > docxMaxTableGridCols-col {
-					col = docxMaxTableGridCols
+			if col < colCap {
+				if span > colCap-col {
+					col = colCap
 				} else {
 					col += span
 				}
@@ -4717,7 +4719,6 @@ func docxEvalDocumentFormulasContext(ctx context.Context, d *WordDocument, bmTex
 	var grids [][][]string
 	bmGrids := make(map[string][][]string)
 	var nodes []docxFormulaNode
-	var shapesToSync []*WordShape
 	var collectBlocks func(blks []WordBlock, tblIdx, curR, curC, numRows, numCols int)
 	var collectShape func(sh *WordShape)
 	collectShape = func(sh *WordShape) {
@@ -4726,41 +4727,6 @@ func docxEvalDocumentFormulasContext(ctx context.Context, d *WordDocument, bmTex
 		}
 		if len(sh.Blocks) > 0 {
 			collectBlocks(sh.Blocks, -1, -1, -1, 0, 0)
-			if len(sh.Paragraphs) > 0 {
-				shapesToSync = append(shapesToSync, sh)
-			}
-		} else {
-			for pi := range sh.Paragraphs {
-				p := &sh.Paragraphs[pi]
-				for ri := range p.Runs {
-					r := &p.Runs[ri]
-					if strings.HasPrefix(strings.TrimSpace(r.FieldInstr), "=") {
-						expr, numFmt, textFmt := docxSplitFormulaExpr(r.FieldInstr)
-						if expr != "" {
-							if textFmt == "" {
-								textFmt = r.FieldFormat
-							}
-							cDeps, vDeps := docxExtractFormulaDepsContext(ctx, expr, 0, 0, -1, -1)
-							bms := append([]string(nil), p.Bookmarks...)
-							bms = append(bms, r.BookmarkNames...)
-							nodes = append(nodes, docxFormulaNode{tblIdx: -1, row: -1, col: -1, run: r, expr: expr, numFmt: numFmt, textFmt: textFmt, bookmarks: bms, cellDeps: cDeps, varDeps: vDeps})
-						}
-					}
-					if r.Shape != nil {
-						collectShape(r.Shape)
-					}
-					if r.VML != nil && len(r.VML.textBoxes) > 0 {
-						keys := make([]string, 0, len(r.VML.textBoxes))
-						for k := range r.VML.textBoxes {
-							keys = append(keys, k)
-						}
-						sort.Strings(keys)
-						for _, k := range keys {
-							collectBlocks(r.VML.textBoxes[k], -1, -1, -1, 0, 0)
-						}
-					}
-				}
-			}
 		}
 		for ci := range sh.Children {
 			collectShape(sh.Children[ci])
@@ -4851,13 +4817,14 @@ func docxEvalDocumentFormulasContext(ctx context.Context, d *WordDocument, bmTex
 				}
 				tIdx := len(grids)
 				grid, maxCols := docxBuildTableFormulaGrid(blk.Table)
+				colCap := docxTableColCap(blk.Table)
 				grids = append(grids, grid)
 				tRows := len(blk.Table.Rows)
 				for ri := range blk.Table.Rows {
-					col := docxClampGridCount(blk.Table.Rows[ri].GridBefore, docxMaxTableGridCols)
+					col := docxClampGridCount(blk.Table.Rows[ri].GridBefore, colCap)
 					for ci := range blk.Table.Rows[ri].Cells {
 						cell := &blk.Table.Rows[ri].Cells[ci]
-						span := max(docxClampGridCount(cell.ColSpan, docxMaxTableGridCols), 1)
+						span := max(docxClampGridCount(cell.ColSpan, colCap), 1)
 						for _, cblk := range cell.Blocks {
 							if cblk.Kind == "paragraph" && cblk.Paragraph != nil {
 								for _, bm := range cblk.Paragraph.Bookmarks {
@@ -4875,9 +4842,9 @@ func docxEvalDocumentFormulasContext(ctx context.Context, d *WordDocument, bmTex
 							}
 						}
 						collectBlocks(cell.Blocks, tIdx, ri, col, tRows, maxCols)
-						if col < docxMaxTableGridCols {
-							if span > docxMaxTableGridCols-col {
-								col = docxMaxTableGridCols
+						if col < colCap {
+							if span > colCap-col {
+								col = colCap
 							} else {
 								col += span
 							}
@@ -4914,9 +4881,6 @@ func docxEvalDocumentFormulasContext(ctx context.Context, d *WordDocument, bmTex
 		collectBlocks(d.Comments[i].Blocks, -1, -1, -1, 0, 0)
 	}
 	docxEvalFormulaNodesTopoWithBMGrids(grids, bmGrids, nodes, vars, bmTexts)
-	for _, sh := range shapesToSync {
-		docxSyncShapeParagraphs(sh)
-	}
 }
 
 // docxParseDMLStyle 解析<wps:style>中的fillRef、lnRef、fontRef与effectRef主题样式引用
@@ -5940,7 +5904,7 @@ func docxNormalizeDynamicFieldExpr(expr string) string {
 // docxEvalDocProperty 按标准、扩展与custom.xml全部自定义属性求值DOCPROPERTY域
 // 入参: props 文档属性集, name 目标属性名
 // 返回: string 属性值文本, bool 是否命中
-func docxEvalDocProperty(props DocProperties, name string) (string, bool) {
+func docxEvalDocProperty(props DocumentProperties, name string) (string, bool) {
 	key := strings.ToLower(strings.TrimSpace(name))
 	if key == "" {
 		return "", false
@@ -8516,12 +8480,6 @@ func (p *docxParser) parseWSPShape(sc *xmlScanner, part string, w, h float64, is
 			}
 		}
 	}
-	var textParas []WordParagraph
-	for _, blk := range blocks {
-		if blk.Kind == "paragraph" && blk.Paragraph != nil {
-			textParas = append(textParas, *blk.Paragraph)
-		}
-	}
 	var fillPtr *ScenePaint
 	if fp := dmlFillToScenePaint(spPr.Fill, bounds, p.theme, nil, nil); fp.Kind != ScenePaintNone {
 		fillPtr = &fp
@@ -8538,7 +8496,6 @@ func (p *docxParser) parseWSPShape(sc *xmlScanner, part string, w, h float64, is
 		FlipV:              spPr.Transform.FlipV,
 		Fill:               fillPtr,
 		Stroke:             dmlStrokeToSceneStroke(spPr.Stroke, bounds, p.theme, nil, nil),
-		Paragraphs:         textParas,
 		Blocks:             blocks,
 		AdjustValues:       spPr.AdjustValues,
 		CustomPath:         customPath,
@@ -9475,13 +9432,6 @@ func (e *docxLayoutEngine) buildShapeElementsEx(sh *WordShape, x, y float64) ([]
 		return nil, nil
 	}
 	blocks := sh.Blocks
-	if len(blocks) == 0 && len(sh.Paragraphs) > 0 {
-		blocks = make([]WordBlock, len(sh.Paragraphs))
-		for i := range sh.Paragraphs {
-			cp := sh.Paragraphs[i]
-			blocks[i] = WordBlock{Kind: "paragraph", Paragraph: &cp}
-		}
-	}
 	resolveTextRect := func(cw, ch float64) gfxgo.Rect {
 		if sh.CustomTextRect != nil && !sh.CustomTextRect.Empty() {
 			if sh.Width > 0 && sh.Height > 0 && (math.Abs(cw-sh.Width) > 0.5 || math.Abs(ch-sh.Height) > 0.5) {
@@ -9921,13 +9871,6 @@ func (e *docxLayoutEngine) resolveShapeAutoFitSize(sh *WordShape, initW, initH f
 		return initW, initH
 	}
 	blocks := sh.Blocks
-	if len(blocks) == 0 && len(sh.Paragraphs) > 0 {
-		blocks = make([]WordBlock, len(sh.Paragraphs))
-		for i := range sh.Paragraphs {
-			cp := sh.Paragraphs[i]
-			blocks[i] = WordBlock{Kind: "paragraph", Paragraph: &cp}
-		}
-	}
 	if len(blocks) == 0 {
 		return initW, initH
 	}
@@ -10118,18 +10061,8 @@ func (e *docxLayoutEngine) prescanLinkedTextBoxes() {
 		}
 		if sh.TxbxID > 0 {
 			e.linkedTxbxCounts[sh.TxbxID]++
-			if !sh.IsLinkedTxbx {
-				blks := sh.Blocks
-				if len(blks) == 0 && len(sh.Paragraphs) > 0 {
-					blks = make([]WordBlock, len(sh.Paragraphs))
-					for i := range sh.Paragraphs {
-						cp := sh.Paragraphs[i]
-						blks[i] = WordBlock{Kind: "paragraph", Paragraph: &cp}
-					}
-				}
-				if len(blks) > 0 {
-					e.linkedTxbxStories[sh.TxbxID] = blks
-				}
+			if !sh.IsLinkedTxbx && len(sh.Blocks) > 0 {
+				e.linkedTxbxStories[sh.TxbxID] = sh.Blocks
 			}
 		}
 		for _, ch := range sh.Children {
@@ -13244,20 +13177,6 @@ func (e *docxLayoutEngine) cloneBlocksWithFieldsExt(blocks []WordBlock, pb *docx
 		cp := *sh
 		if len(sh.Blocks) > 0 {
 			cp.Blocks = e.cloneBlocksWithFieldsExt(sh.Blocks, pb, pageNum, totalPages, secPages)
-		}
-		if len(sh.Paragraphs) > 0 {
-			tmp := make([]WordBlock, len(sh.Paragraphs))
-			for i := range sh.Paragraphs {
-				p := sh.Paragraphs[i]
-				tmp[i] = WordBlock{Kind: "paragraph", Paragraph: &p}
-			}
-			res := e.cloneBlocksWithFieldsExt(tmp, pb, pageNum, totalPages, secPages)
-			cp.Paragraphs = make([]WordParagraph, 0, len(res))
-			for _, b := range res {
-				if b.Paragraph != nil {
-					cp.Paragraphs = append(cp.Paragraphs, *b.Paragraph)
-				}
-			}
 		}
 		if len(sh.Children) > 0 {
 			cp.Children = make([]*WordShape, len(sh.Children))

@@ -2932,7 +2932,7 @@ func isJapaneseSmallKanaRune(r rune) bool {
 	return false
 }
 
-// cjkLatinAutoSpace 计算中日韩正文字符与西文字母或数字之间自动插入的六分之一字距(sizePt/6.0)
+// cjkLatinAutoSpace 计算中日韩正文字符与西文字母或数字之间自动插入的四分之一字距(sizePt/4.0)
 // 入参: prev 前一字符码点, cur 当前字符码点, sizePt 字号pt, autoDE 是否启用中西文自动间距, autoDN 是否启用中文数字自动间距
 // 返回: float64 额外插入的间距宽度pt
 func cjkLatinAutoSpace(prev, cur rune, sizePt float64, autoDE, autoDN bool) float64 {
@@ -2949,10 +2949,10 @@ func cjkLatinAutoSpace(prev, cur rune, sizePt float64, autoDE, autoDN bool) floa
 		other = prev
 	}
 	if autoDN && ((other >= '0' && other <= '9') || (unicode.IsDigit(other) && !isCJKRune(other))) {
-		return sizePt / 6.0
+		return sizePt / 4.0
 	}
 	if autoDE && unicode.IsLetter(other) && !isCJKRune(other) {
-		return sizePt / 6.0
+		return sizePt / 4.0
 	}
 	return 0
 }
