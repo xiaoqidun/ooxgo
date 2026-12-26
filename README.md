@@ -12,6 +12,7 @@
 - 字体排版：OpenType（GDEF、GSUB、GPOS、MATH）
 - 可变字体：OpenType（fvar、avar、gvar、HVAR、VVAR、MVAR）
 - 彩色字体：OpenType（COLR v0/v1、CPAL、CBDT/CBLC、sbix、SVG）
+- 网页标准：HTML5、CSS3（@page、@font-face、@keyframes）
 - 加密标准：MS-OFFCRYPTO（Agile 口令与 X.509 加解密、Standard 加解密、RC4 解密、IRM 探测）
 - 数字签名：XML-DSig、XAdES 签名验签（C14N 1.0/1.1、Exclusive C14N、OPC Relationships Transform）
 - 信任校验：X.509 证书链、RFC 5280 CRL、RFC 6960 OCSP、RFC 3161 时间戳
