@@ -6306,7 +6306,12 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 			if run.Subscript {
 				_, _ = dst.WriteString(`<sub>`)
 			}
-			_, _ = dst.WriteString(strings.ReplaceAll(html.EscapeString(resolvedText), "\n", "<br>"))
+			escapedText := html.EscapeString(resolvedText)
+			hasSpaceDecor := effUnderline || effStrike || (run.Highlight != nil && run.Highlight.A > 0) || (run.Shading != nil && run.Shading.A > 0)
+			if hasSpaceDecor && escapedText != "" && (strings.TrimSpace(escapedText) == "" || strings.Contains(escapedText, "  ")) {
+				escapedText = strings.ReplaceAll(escapedText, " ", "\u00A0")
+			}
+			_, _ = dst.WriteString(strings.ReplaceAll(escapedText, "\n", "<br>"))
 			if run.Subscript {
 				_, _ = dst.WriteString(`</sub>`)
 			}

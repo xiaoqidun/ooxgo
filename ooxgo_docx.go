@@ -388,6 +388,7 @@ type WordDocument struct {
 	compatLayoutRawTableWidth                        bool
 	compatLayoutTableRowsApart                       bool
 	compatWrapTrailSpaces                            bool
+	compatUlTrailSpace                               bool
 	compatNoLeading                                  bool
 	compatExactOnTop                                 bool
 	compatDoNotBreakWrappedTables                    bool
@@ -2095,6 +2096,7 @@ type docxParser struct {
 	compatLayoutRawTableWidth                        bool
 	compatLayoutTableRowsApart                       bool
 	compatWrapTrailSpaces                            bool
+	compatUlTrailSpace                               bool
 	compatNoLeading                                  bool
 	compatExactOnTop                                 bool
 	compatDoNotBreakWrappedTables                    bool
@@ -8713,6 +8715,7 @@ func docxCloneDocument(d *WordDocument) *WordDocument {
 		compatLayoutRawTableWidth:                        d.compatLayoutRawTableWidth,
 		compatLayoutTableRowsApart:                       d.compatLayoutTableRowsApart,
 		compatWrapTrailSpaces:                            d.compatWrapTrailSpaces,
+		compatUlTrailSpace:                               d.compatUlTrailSpace,
 		compatNoLeading:                                  d.compatNoLeading,
 		compatExactOnTop:                                 d.compatExactOnTop,
 		compatDoNotBreakWrappedTables:                    d.compatDoNotBreakWrappedTables,
@@ -15424,6 +15427,26 @@ func docxApplyBlockRevision(blks []WordBlock, rev *WordRevision) {
 	}
 }
 
+// docxItemHasVisibleSpaceDecor 判断内联空白原子是否带有下划线、删除线、高亮或底纹等可见装饰
+// 入参: it 内联排版原子
+// 返回: bool 是否具有可见装饰
+func docxItemHasVisibleSpaceDecor(it docxInlineItem) bool {
+	if it.run == nil {
+		return false
+	}
+	r := it.run
+	if r.Underline || (r.UnderlineStyle != "" && r.UnderlineStyle != "none") {
+		return true
+	}
+	if r.Strikeout || r.DoubleStrike {
+		return true
+	}
+	if (r.Highlight != nil && r.Highlight.A > 0) || (r.ShadingPaint != nil && r.ShadingPaint.Kind != ScenePaintNone) {
+		return true
+	}
+	return false
+}
+
 // docxSameBorderDrawSpec 判断相邻两个表格网格边框仲裁规格是否具有完全相同的绘制样式以便合并为单段连续路径
 // 入参: a 前一网格边框规格, b 后一网格边框规格
 // 返回: bool 两者是否可合并为同一连续描边线段
@@ -18234,6 +18257,7 @@ func (p *docxParser) parse() (*WordDocument, error) {
 		compatLayoutRawTableWidth:                        p.compatLayoutRawTableWidth,
 		compatLayoutTableRowsApart:                       p.compatLayoutTableRowsApart,
 		compatWrapTrailSpaces:                            p.compatWrapTrailSpaces,
+		compatUlTrailSpace:                               p.compatUlTrailSpace,
 		compatNoLeading:                                  p.compatNoLeading,
 		compatExactOnTop:                                 p.compatExactOnTop,
 		compatDoNotBreakWrappedTables:                    p.compatDoNotBreakWrappedTables,
@@ -19026,6 +19050,8 @@ func (p *docxParser) loadSettings() {
 			p.compatLayoutTableRowsApart = docxParseOnOff(sc)
 		case "wrapTrailSpaces":
 			p.compatWrapTrailSpaces = docxParseOnOff(sc)
+		case "ulTrailSpace":
+			p.compatUlTrailSpace = docxParseOnOff(sc)
 		case "noLeading":
 			p.compatNoLeading = docxParseOnOff(sc)
 		case "exactOnTop":
@@ -33202,6 +33228,7 @@ func (e *docxLayoutEngine) breakParagraphItems(p *WordParagraph, origItems []doc
 	}
 	noEABreak := e.doc != nil && e.doc.compatDoNotUseEastAsianBreakRules
 	wrapTrailSpaces := e.doc != nil && e.doc.compatWrapTrailSpaces
+	ulTrailSpace := e.doc != nil && e.doc.compatUlTrailSpace
 	autoDE := p.AutoSpaceDE == nil || *p.AutoSpaceDE
 	autoDN := p.AutoSpaceDN == nil || *p.AutoSpaceDN
 	hangPunct := !noEABreak && (p.HangingPunct == nil || *p.HangingPunct)
@@ -33318,7 +33345,7 @@ func (e *docxLayoutEngine) breakParagraphItems(p *WordParagraph, origItems []doc
 	curSpanOff := func() float64 {
 		return curSpan().L - baseL
 	}
-	trimTrailingSpaces := func(list []docxInlineItem, hardBreak bool) []docxInlineItem {
+	trimTrailingSpaces := func(list []docxInlineItem, hardBreak, isLast bool) []docxInlineItem {
 		filtered := list[:0]
 		for _, ci := range list {
 			if ci.softHyphen && ci.text == "" {
@@ -33327,13 +33354,17 @@ func (e *docxLayoutEngine) breakParagraphItems(p *WordParagraph, origItems []doc
 			filtered = append(filtered, ci)
 		}
 		list = filtered
+		keepDecorSpace := ulTrailSpace && (hardBreak || isLast)
 		for len(list) > 0 && list[len(list)-1].isSpace && !hardBreak {
+			if keepDecorSpace && docxItemHasVisibleSpaceDecor(list[len(list)-1]) {
+				break
+			}
 			list = list[:len(list)-1]
 		}
 		return list
 	}
 	flushVisualLine := func(endIdx int, hardBreak, pageBreakEnd, colBreakEnd, isLast bool, clearFloat string) {
-		cur = trimTrailingSpaces(cur, hardBreak)
+		cur = trimTrailingSpaces(cur, hardBreak, isLast)
 		if len(rowChunks) == 0 {
 			sp := curSpan()
 			box := e.finalizeLineBox(p, cur, sp.L-baseL, math.Max(curMinSpanW, sp.R-sp.L), hardBreak, pageBreakEnd, colBreakEnd, isLast, clearFloat, barTabs)
@@ -33425,7 +33456,7 @@ func (e *docxLayoutEngine) breakParagraphItems(p *WordParagraph, origItems []doc
 	}
 	advanceSpanOrFlush := func(endIdx int) {
 		if spanIdx+1 < len(curSpans) {
-			trimmed := trimTrailingSpaces(cur, false)
+			trimmed := trimTrailingSpaces(cur, false, false)
 			rowChunks = append(rowChunks, segChunk{span: curSpan(), items: append([]docxInlineItem(nil), trimmed...)})
 			clear(cur)
 			cur = cur[:0]
@@ -34554,6 +34585,22 @@ func (e *docxLayoutEngine) finalizeLineBox(p *WordParagraph, items []docxInlineI
 	}
 	align := strings.ToLower(p.Align)
 	alignW := contentW
+	if (align == "center" || align == "right") && (e.doc == nil || !e.doc.compatWrapTrailSpaces) {
+		trimEnd := len(items)
+		for trimEnd > 0 && items[trimEnd-1].isSpace {
+			trimEnd--
+		}
+		if trimEnd > 0 && trimEnd < len(items) {
+			w := 0.0
+			for i := 0; i < trimEnd; i++ {
+				if i > 0 {
+					w += kerns[i]
+				}
+				w += items[i].width
+			}
+			alignW = w
+		}
+	}
 	hasHangingPunct := false
 	hangFull := false
 	hangOn := (e.doc == nil || !e.doc.compatDoNotUseEastAsianBreakRules) && (p.HangingPunct == nil || *p.HangingPunct)
@@ -39488,6 +39535,14 @@ func (e *docxLayoutEngine) emitSplitTableRowBlocks(tbl *WordTable, tableID strin
 		return nil, ""
 	}
 	drawnVert := make(map[int]bool)
+	mergeHoriz := spacing == 0 && rowOffX == 0 && rowScaleX >= 0.999 && len(colWidths) > 0
+	var topRowSpecs, botRowSpecs []docxBorderSpec
+	var vertGridW []float64
+	if mergeHoriz {
+		topRowSpecs = make([]docxBorderSpec, len(colWidths))
+		botRowSpecs = make([]docxBorderSpec, len(colWidths))
+		vertGridW = make([]float64, len(colWidths)+1)
+	}
 	for _, pc := range pieces {
 		cl := pc.st.cl
 		c0 := cl.col
@@ -39664,19 +39719,40 @@ func (e *docxLayoutEngine) emitSplitTableRowBlocks(tbl *WordTable, tableID strin
 		if bdrs[1] != nil {
 			extR = bdrs[1].Width * 0.5
 		}
-		if drawTop && topBdr != nil {
-			borderElems = append(borderElems, docxEmitBorderElementsWithShadow(cellRect.Min.X-extL, cellRect.Min.Y, cellRect.Max.X+extR, cellRect.Min.Y, topBdr, topStyle, specs[0].shadow, false)...)
-		}
 		lGridIdx, rGridIdx := c0, c1
 		if tbl.RTL {
 			lGridIdx, rGridIdx = c1, c0
 		}
+		if mergeHoriz {
+			if drawTop && topBdr != nil {
+				sp := docxBorderSpec{set: true, stroke: topBdr, style: topStyle, rawSz: topBdr.Width, shadow: specs[0].shadow}
+				for c := c0; c < c1; c++ {
+					topRowSpecs[c] = sp
+				}
+			}
+			if drawBot && botBdr != nil {
+				sp := docxBorderSpec{set: true, stroke: botBdr, style: botStyle, rawSz: botBdr.Width, shadow: specs[2].shadow}
+				for c := c0; c < c1; c++ {
+					botRowSpecs[c] = sp
+				}
+			}
+			if bdrs[1] != nil && rGridIdx >= 0 && rGridIdx < len(vertGridW) && bdrs[1].Width > vertGridW[rGridIdx] {
+				vertGridW[rGridIdx] = bdrs[1].Width
+			}
+			if bdrs[3] != nil && lGridIdx >= 0 && lGridIdx < len(vertGridW) && bdrs[3].Width > vertGridW[lGridIdx] {
+				vertGridW[lGridIdx] = bdrs[3].Width
+			}
+		} else {
+			if drawTop && topBdr != nil {
+				borderElems = append(borderElems, docxEmitBorderElementsWithShadow(cellRect.Min.X-extL, cellRect.Min.Y, cellRect.Max.X+extR, cellRect.Min.Y, topBdr, topStyle, specs[0].shadow, false)...)
+			}
+			if drawBot && botBdr != nil {
+				borderElems = append(borderElems, docxEmitBorderElementsWithShadow(cellRect.Min.X-extL, cellRect.Max.Y, cellRect.Max.X+extR, cellRect.Max.Y, botBdr, botStyle, specs[2].shadow, true)...)
+			}
+		}
 		if bdrs[1] != nil && (spacing > 0 || !drawnVert[rGridIdx]) {
 			drawnVert[rGridIdx] = true
 			borderElems = append(borderElems, docxEmitBorderElementsWithShadow(cellRect.Max.X, cellRect.Min.Y, cellRect.Max.X, cellRect.Max.Y, bdrs[1], styles[1], specs[1].shadow, true)...)
-		}
-		if drawBot && botBdr != nil {
-			borderElems = append(borderElems, docxEmitBorderElementsWithShadow(cellRect.Min.X-extL, cellRect.Max.Y, cellRect.Max.X+extR, cellRect.Max.Y, botBdr, botStyle, specs[2].shadow, true)...)
 		}
 		if bdrs[3] != nil && (spacing > 0 || !drawnVert[lGridIdx]) {
 			drawnVert[lGridIdx] = true
@@ -39707,6 +39783,34 @@ func (e *docxLayoutEngine) emitSplitTableRowBlocks(tbl *WordTable, tableID strin
 			Bounds: cellRect, Text: pc.text, Align: cl.firstAlign, VAlign: cl.cell.VAlign, Background: shd,
 			Borders: cellBorders, IsHeader: cl.row >= 0 && cl.row < len(tbl.Rows) && tbl.Rows[cl.row].IsHeader,
 		})
+	}
+	if mergeHoriz {
+		emitMergedRowHoriz := func(rowSpecs []docxBorderSpec, yPos float64, isBot bool) {
+			for c := 0; c < len(colWidths); {
+				sp := rowSpecs[c]
+				if sp.stroke == nil {
+					c++
+					continue
+				}
+				cEnd := c + 1
+				for cEnd < len(colWidths) && docxSameBorderDrawSpec(sp, rowSpecs[cEnd]) {
+					cEnd++
+				}
+				sx0, sx1 := colX[c], colX[cEnd]
+				lCol, rCol := c, cEnd
+				if tbl.RTL {
+					sx0 = startX + totalW - (colX[cEnd] - startX)
+					sx1 = startX + totalW - (colX[c] - startX)
+					lCol, rCol = cEnd, c
+				}
+				extL := vertGridW[lCol] * 0.5
+				extR := vertGridW[rCol] * 0.5
+				borderElems = append(borderElems, docxEmitBorderElementsWithShadow(sx0-extL, yPos, sx1+extR, yPos, sp.stroke, sp.style, sp.shadow, isBot)...)
+				c = cEnd
+			}
+		}
+		emitMergedRowHoriz(topRowSpecs, startY, false)
+		emitMergedRowHoriz(botRowSpecs, startY+segH, true)
 	}
 	elems := make([]SceneElement, 0, len(bgElems)+len(contentElems)+len(borderElems))
 	elems = append(elems, bgElems...)

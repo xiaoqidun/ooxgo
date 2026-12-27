@@ -4898,6 +4898,9 @@ func docxWriteSettingsBodyNodesWithRel(b *bytes.Buffer, d *WordDocument, evenOdd
 			if d.compatWrapTrailSpaces {
 				b.WriteString(`<w:wrapTrailSpaces/>`)
 			}
+			if d.compatUlTrailSpace {
+				b.WriteString(`<w:ulTrailSpace/>`)
+			}
 			if d.compatNoLeading {
 				b.WriteString(`<w:noLeading/>`)
 			}

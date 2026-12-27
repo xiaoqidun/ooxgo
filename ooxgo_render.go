@@ -37,6 +37,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
 	"unicode/utf8"
 	"unsafe"
 
@@ -429,30 +430,29 @@ type svgEmittedLink struct {
 
 // svgSceneWriter 维护单页矢量SVG序列化过程中的上下文、定义区、元素正文、共享图像缓存、诊断回调、去重编号与组递归深度状态
 type svgSceneWriter struct {
-	ctx                context.Context
-	ctxErr             error
-	prec               int
-	opts               SVGOptions
-	fonts              *fontCatalog
-	imgCache           *renderImageCache
-	pngEnc             *gfxgo.PNGEncoder
-	fallbackDPI        float64
-	warning            WarningFunc
-	defs               bytes.Buffer
-	body               bytes.Buffer
-	nextID             int
-	numBuf             [64]byte
-	recursionDepth     int
-	effectDepth        int
-	nonCrispGroupDepth int
-	idPrefix           string
-	sharedPool         *svgSharedResourcePool
-	emitAnchors        bool
-	skipTextLinks      bool
-	htmlTargetBlank    bool
-	emittedLinks       []svgEmittedLink
-	depthWarned        bool
-	lastDecodeWarned   bool
+	ctx              context.Context
+	ctxErr           error
+	prec             int
+	opts             SVGOptions
+	fonts            *fontCatalog
+	imgCache         *renderImageCache
+	pngEnc           *gfxgo.PNGEncoder
+	fallbackDPI      float64
+	warning          WarningFunc
+	defs             bytes.Buffer
+	body             bytes.Buffer
+	nextID           int
+	numBuf           [64]byte
+	recursionDepth   int
+	effectDepth      int
+	idPrefix         string
+	sharedPool       *svgSharedResourcePool
+	emitAnchors      bool
+	skipTextLinks    bool
+	htmlTargetBlank  bool
+	emittedLinks     []svgEmittedLink
+	depthWarned      bool
+	lastDecodeWarned bool
 }
 
 // PatternBits 查询ECMA-376 DrawingML预置图案的8x8标准像素位掩码（兼容大小写与首尾空白）
@@ -8617,80 +8617,6 @@ func BuildSignatureLineElements(spec SignatureLineSpec, opts ...FontOptions) []S
 	return buildSignatureLineElements(spec, resolveSignatureLineFonts(opts))
 }
 
-// svgGroupBlocksCrisp 判断分组容器的透明度、滤镜或非平移矩阵是否禁止子路径启用crispEdges
-// 入参: g 场景分组属性
-// 返回: bool 是否阻止子路径输出crispEdges
-func svgGroupBlocksCrisp(g *SceneGroup) bool {
-	if g == nil {
-		return false
-	}
-	if (g.Opacity > 0 && g.Opacity < 1-1e-4) || hasActiveEffects(g.Effects) {
-		return true
-	}
-	m := g.Matrix
-	if !m.IsZero() && !m.IsIdentity() {
-		if math.Abs(m[1]) > 1e-6 || math.Abs(m[3]) > 1e-6 || math.Abs(m[6]) > 1e-6 || math.Abs(m[7]) > 1e-6 {
-			return true
-		}
-		if math.Abs(math.Abs(m[0])-1) > 1e-4 || math.Abs(math.Abs(m[4])-1) > 1e-4 {
-			return true
-		}
-	}
-	return false
-}
-
-// svgIsCrispOrthoStroke 判断路径描边是否为适合启用crispEdges像素对齐的纯轴对齐细实线（如表格网格线）
-// 入参: p 矢量路径, m 局部变换矩阵, st 描边属性
-// 返回: bool 是否为不透明轴对齐细实线
-func svgIsCrispOrthoStroke(p gfxgo.Path, m gfxgo.Matrix, st *SceneStroke) bool {
-	if st == nil || st.Width <= 0 || st.Width > 1.15 || st.Paint.Kind != ScenePaintSolid || st.Paint.Color.A < 1-1e-4 || len(st.Dash) > 0 || st.Compound != "" {
-		return false
-	}
-	if !m.IsZero() && !m.IsIdentity() {
-		if math.Abs(m[1]) > 1e-6 || math.Abs(m[3]) > 1e-6 || math.Abs(m[6]) > 1e-6 || math.Abs(m[7]) > 1e-6 {
-			return false
-		}
-		if sc := math.Max(math.Abs(m[0]), math.Abs(m[4])); sc <= 0 || st.Width*sc > 1.15 {
-			return false
-		}
-	}
-	var start, cur gfxgo.Point
-	hasCur := false
-	hasOrtho := false
-	for seg := range p.Segments() {
-		switch seg.Verb {
-		case gfxgo.VerbMove:
-			start, cur, hasCur = seg.P0, seg.P0, true
-		case gfxgo.VerbLine:
-			if !hasCur {
-				return false
-			}
-			dx, dy := math.Abs(seg.P0.X-cur.X), math.Abs(seg.P0.Y-cur.Y)
-			if dx > 1e-4 && dy > 1e-4 {
-				return false
-			}
-			if dx > 1e-4 || dy > 1e-4 {
-				hasOrtho = true
-			}
-			cur = seg.P0
-		case gfxgo.VerbClose:
-			if hasCur {
-				dx, dy := math.Abs(start.X-cur.X), math.Abs(start.Y-cur.Y)
-				if dx > 1e-4 && dy > 1e-4 {
-					return false
-				}
-				if dx > 1e-4 || dy > 1e-4 {
-					hasOrtho = true
-				}
-				cur = start
-			}
-		default:
-			return false
-		}
-	}
-	return hasOrtho
-}
-
 // AddSignatureLine 向页面场景追加通用可见数字签名行图元集合
 // 入参: spec 签名行几何与文本/图像配置, opts 可选外部字体查找配置（省略时采用默认字体目录）
 func (s *PageScene) AddSignatureLine(spec SignatureLineSpec, opts ...FontOptions) {
@@ -10492,7 +10418,6 @@ func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement
 		}()
 	}
 	clipStack := make([]bool, 0, 8)
-	nonCrispStack := make([]bool, 0, 8)
 	groupDepth := 0
 	flatGroupSkips := 0
 	anchorOpen := false
@@ -10635,10 +10560,6 @@ func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement
 				shadowElems = append(shadowElems, subElems...)
 				shadowElems = append(shadowElems, SceneElement{Kind: SceneElementGroupPop})
 				w.effectDepth++
-				blocksCrisp := svgGroupBlocksCrisp(el.Group)
-				if blocksCrisp {
-					w.nonCrispGroupDepth++
-				}
 				w.writeWithSVGEffects(el.Group.Effects, el.Group.Matrix, worldB, 0, shadowElems, func() {
 					w.body.WriteString(`<g`)
 					if el.Group.Opacity > 0 && el.Group.Opacity < 1-1e-4 {
@@ -10672,9 +10593,6 @@ func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement
 					}
 					w.body.WriteString(`</g>`)
 				})
-				if blocksCrisp {
-					w.nonCrispGroupDepth--
-				}
 				w.effectDepth--
 				i = endIdx
 				continue
@@ -10721,11 +10639,6 @@ func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement
 				w.body.WriteByte('"')
 			}
 			w.body.WriteByte('>')
-			blocksCrisp := svgGroupBlocksCrisp(el.Group)
-			if blocksCrisp {
-				w.nonCrispGroupDepth++
-			}
-			nonCrispStack = append(nonCrispStack, blocksCrisp)
 			groupDepth++
 		case SceneElementGroupPop:
 			closeAnchor()
@@ -10734,12 +10647,6 @@ func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement
 			} else if groupDepth > 0 {
 				w.body.WriteString(`</g>`)
 				groupDepth--
-				if len(nonCrispStack) > 0 {
-					if nonCrispStack[len(nonCrispStack)-1] {
-						w.nonCrispGroupDepth--
-					}
-					nonCrispStack = nonCrispStack[:len(nonCrispStack)-1]
-				}
 			}
 		}
 	}
@@ -10747,12 +10654,6 @@ func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement
 	for groupDepth > 0 {
 		w.body.WriteString(`</g>`)
 		groupDepth--
-		if len(nonCrispStack) > 0 {
-			if nonCrispStack[len(nonCrispStack)-1] {
-				w.nonCrispGroupDepth--
-			}
-			nonCrispStack = nonCrispStack[:len(nonCrispStack)-1]
-		}
 	}
 	for len(clipStack) > 0 {
 		pushed := clipStack[len(clipStack)-1]
@@ -12786,9 +12687,6 @@ func (w *svgSceneWriter) writePath(p *ScenePath) {
 	}
 	if hasStroke {
 		w.writeSVGStrokeAttrs(p.Stroke, strokeAttr, strokeOp, p.Stroke.Width)
-		if w.nonCrispGroupDepth == 0 && !hasFill && (p.Opacity <= 0 || p.Opacity >= 1-1e-4) && fid == "" && svgIsCrispOrthoStroke(p.Path, p.Matrix, p.Stroke) {
-			w.body.WriteString(` shape-rendering="crispEdges"`)
-		}
 	}
 	if p.Opacity > 0 && p.Opacity < 1-1e-4 {
 		w.body.WriteString(` opacity="`)
@@ -12911,7 +12809,8 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 			fillAttr, fillOp = w.resolveSVGPaint(*t.Fill)
 		}
 		uStyle := effectiveUnderlineStyle(t)
-		hasCustomDecor := (uStyle != "" && uStyle != "single") || t.UnderlineColor != nil || t.DoubleStrike || (t.EmphasisMark != "" && t.EmphasisMark != "none") || (t.Vertical && (uStyle != "" || t.Strikeout))
+		hasTrailingSpaceDecor := (uStyle != "" || t.Strikeout) && (strings.TrimSpace(t.Text) == "" || len(strings.TrimRightFunc(t.Text, unicode.IsSpace)) < len(t.Text))
+		hasCustomDecor := (uStyle != "" && uStyle != "single") || t.UnderlineColor != nil || t.DoubleStrike || (t.EmphasisMark != "" && t.EmphasisMark != "none") || (t.Vertical && (uStyle != "" || t.Strikeout)) || hasTrailingSpaceDecor
 		scaleX := t.CharScaleX
 		if !isFiniteFloat(scaleX) || scaleX <= 0 {
 			scaleX = 1.0

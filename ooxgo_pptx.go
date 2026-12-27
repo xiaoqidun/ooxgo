@@ -17452,6 +17452,24 @@ func pptxStrokeIsVisible(st *SceneStroke) bool {
 	return st != nil && st.Paint.Kind != ScenePaintNone && st.Width > 0
 }
 
+// pptxSameBorderStroke 判断两条PPTX表格边框描边样式是否完全一致以便合并为连续网格线
+// 入参: a 前一边框描边指针, b 后一边框描边指针
+// 返回: bool 两者是否可合并为同一连续描边路径
+func pptxSameBorderStroke(a, b *SceneStroke) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a.Paint.Kind != ScenePaintSolid || a.Paint.Kind != b.Paint.Kind || a.Paint.Color != b.Paint.Color || a.Width != b.Width || a.Compound != b.Compound || a.Cap != b.Cap || a.Join != b.Join || a.MiterLimit != b.MiterLimit || a.DashOffset != b.DashOffset || len(a.Dash) != len(b.Dash) {
+		return false
+	}
+	for i := range a.Dash {
+		if a.Dash[i] != b.Dash[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // pptxBorderScore 计算共享网格边框优先级分数（显式>样式、粗线>细线、复合>实线>虚线、深色>浅色）
 // 入参: b 候选网格边框记录
 // 返回: float64 边框裁决优先级分值
@@ -17913,18 +17931,23 @@ func pptxRenderTableToSceneWithMatrices(scene *PageScene, fonts *fontCatalog, tb
 		return hw
 	}
 	for r := 0; r <= nRows; r++ {
-		for c := 0; c < nCols; c++ {
+		for c := 0; c < nCols; {
 			b := hEdges[r][c]
 			if !b.set || !pptxStrokeIsVisible(b.stroke) {
+				c++
 				continue
 			}
+			cEnd := c + 1
+			for cEnd < nCols && hEdges[r][cEnd].set && pptxStrokeIsVisible(hEdges[r][cEnd].stroke) && pptxSameBorderStroke(b.stroke, hEdges[r][cEnd].stroke) {
+				cEnd++
+			}
 			x0 := physColX[c]
-			x1 := physColX[c+1]
+			x1 := physColX[cEnd]
 			if len(b.stroke.Dash) == 0 && b.stroke.Compound == "" {
 				if extL := cornerVertHalfW(r, c); extL > 0 {
 					x0 -= extL
 				}
-				if extR := cornerVertHalfW(r, c+1); extR > 0 {
+				if extR := cornerVertHalfW(r, cEnd); extR > 0 {
 					x1 += extR
 				}
 			}
@@ -17932,18 +17955,25 @@ func pptxRenderTableToSceneWithMatrices(scene *PageScene, fonts *fontCatalog, tb
 			pb.MoveTo(gfxgo.Pt(x0, rowY[r]))
 			pb.LineTo(gfxgo.Pt(x1, rowY[r]))
 			scene.AddPath(&ScenePath{Path: pb.Build(), Stroke: b.stroke, Matrix: effLocal, Opacity: 1})
+			c = cEnd
 		}
 	}
 	for c := 0; c <= nCols; c++ {
-		for r := 0; r < nRows; r++ {
+		for r := 0; r < nRows; {
 			b := vEdges[r][c]
 			if !b.set || !pptxStrokeIsVisible(b.stroke) {
+				r++
 				continue
+			}
+			rEnd := r + 1
+			for rEnd < nRows && vEdges[rEnd][c].set && pptxStrokeIsVisible(vEdges[rEnd][c].stroke) && pptxSameBorderStroke(b.stroke, vEdges[rEnd][c].stroke) {
+				rEnd++
 			}
 			var pb gfxgo.PathBuilder
 			pb.MoveTo(gfxgo.Pt(physColX[c], rowY[r]))
-			pb.LineTo(gfxgo.Pt(physColX[c], rowY[r+1]))
+			pb.LineTo(gfxgo.Pt(physColX[c], rowY[rEnd]))
 			scene.AddPath(&ScenePath{Path: pb.Build(), Stroke: b.stroke, Matrix: effLocal, Opacity: 1})
+			r = rEnd
 		}
 	}
 	for _, d := range diags {
