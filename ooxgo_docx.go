@@ -2185,9 +2185,7 @@ type docxInlineItem struct {
 	width           float64
 	height          float64
 	yShift          float64
-	kernDelta       float64
 	punctCompUsed   float64
-	kernCompUsed    float64
 	balanceDoubleCS bool
 	runIdx          int
 	bidiLevel       int
@@ -15424,6 +15422,28 @@ func docxApplyBlockRevision(blks []WordBlock, rev *WordRevision) {
 			}
 		}
 	}
+}
+
+// docxSameBorderDrawSpec 判断相邻两个表格网格边框仲裁规格是否具有完全相同的绘制样式以便合并为单段连续路径
+// 入参: a 前一网格边框规格, b 后一网格边框规格
+// 返回: bool 两者是否可合并为同一连续描边线段
+func docxSameBorderDrawSpec(a, b docxBorderSpec) bool {
+	if a.stroke == nil || b.stroke == nil {
+		return false
+	}
+	if a.style != b.style || a.shadow != b.shadow {
+		return false
+	}
+	sa, sb := a.stroke, b.stroke
+	if sa.Paint.Kind != ScenePaintSolid || sa.Width != sb.Width || sa.Paint.Kind != sb.Paint.Kind || sa.Paint.Color != sb.Paint.Color || sa.Compound != sb.Compound || sa.Cap != sb.Cap || sa.Join != sb.Join || sa.DashOffset != sb.DashOffset || len(sa.Dash) != len(sb.Dash) {
+		return false
+	}
+	for i := range sa.Dash {
+		if sa.Dash[i] != sb.Dash[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // Word 解析并返回DOCX格式文档的独立深拷贝WordDocument副本（关闭后返回os.ErrClosed）
@@ -30219,11 +30239,10 @@ func (e *docxLayoutEngine) buildEmptyLineBox(p *WordParagraph, availW float64) d
 		case "exact":
 			if p.LineSpacing > 0 {
 				lineH = p.LineSpacing
-				glyphH := asc + desc
-				if lineH >= glyphH && glyphH > 0 {
-					baselineOff = asc + (lineH-glyphH)*0.5
+				if e.doc != nil && e.doc.compatExactOnTop {
+					baselineOff = math.Min(asc, lineH)
 				} else {
-					baselineOff = math.Max(lineH-desc, lineH*0.80)
+					baselineOff = lineH * 0.80
 				}
 			}
 		case "atLeast":
@@ -33516,8 +33535,6 @@ func (e *docxLayoutEngine) breakParagraphItems(p *WordParagraph, origItems []doc
 				}
 				m.punctCompUsed = 0
 			}
-			m.kernDelta = 0
-			m.kernCompUsed = 0
 			k2 := 0.0
 			if len(cur) > 0 {
 				k2 = docxPairKern(cur[len(cur)-1], m, autoDE, autoDN, charSpaceCtrl)
@@ -33763,6 +33780,19 @@ func (e *docxLayoutEngine) breakParagraphItems(p *WordParagraph, origItems []doc
 				idx++
 				continue
 			}
+			if hangPunct && it.kind == docxInlineText && len([]rune(it.text)) == 1 && curX <= curAvail+0.5 {
+				r0, _ := utf8.DecodeRuneInString(it.text)
+				nextNoStart := idx+1 < len(items) && items[idx+1].noStart
+				if docxIsHangingPunctRune(r0) && !nextNoStart {
+					cur = append(cur, it)
+					curOrig = append(curOrig, idx)
+					curX += kern + it.width
+					idx++
+					consecutiveHyphens = 0
+					advanceSpanOrFlush(idx)
+					continue
+				}
+			}
 			compressOn := strings.EqualFold(strings.TrimSpace(charSpaceCtrl), "compressPunctuation") || strings.EqualFold(strings.TrimSpace(charSpaceCtrl), "compressPunctuationAndJapaneseKana")
 			if !noEABreak && compressOn && !it.isSpace && !it.noEnd && it.kind == docxInlineText {
 				nextNoStart := idx+1 < len(items) && items[idx+1].noStart
@@ -33771,13 +33801,10 @@ func (e *docxLayoutEngine) breakParagraphItems(p *WordParagraph, origItems []doc
 					type compSlot struct {
 						idx    int
 						isOpen bool
-						isGap  bool
 						cap    float64
 					}
 					var pSlots []compSlot
-					var gSlots []compSlot
 					pTotal := 0.0
-					gTotal := 0.0
 					addPunctCap := func(slotIdx int, cIt docxInlineItem, prevIt, nextIt *docxInlineItem) {
 						if cIt.kind != docxInlineText || cIt.fontSize <= 0 || len([]rune(cIt.text)) != 1 {
 							return
@@ -33823,8 +33850,6 @@ func (e *docxLayoutEngine) breakParagraphItems(p *WordParagraph, origItems []doc
 							}
 						}
 					}
-					alLow := strings.ToLower(strings.TrimSpace(p.Align))
-					allowGapComp := alLow == "both" || alLow == "justify"
 					for ci := range cur {
 						var prevP, nextP *docxInlineItem
 						if ci > 0 {
@@ -33836,38 +33861,9 @@ func (e *docxLayoutEngine) breakParagraphItems(p *WordParagraph, origItems []doc
 							nextP = &it
 						}
 						addPunctCap(ci, cur[ci], prevP, nextP)
-						if allowGapComp && ci > 0 && cur[ci-1].kind == docxInlineText && cur[ci].kind == docxInlineText && !cur[ci-1].isSpace && !cur[ci].isSpace && cur[ci-1].text != "" && cur[ci].text != "" {
-							_, pl := docxFirstLastRune(cur[ci-1].text)
-							cf, _ := docxFirstLastRune(cur[ci].text)
-							sz := cur[ci].fontSize
-							if sz <= 0 {
-								sz = cur[ci-1].fontSize
-							}
-							if cjkLatinAutoSpace(pl, cf, sz, autoDE, autoDN) > 0 {
-								if rem := sz*0.08 - cur[ci].kernCompUsed; rem > 0.05 {
-									gSlots = append(gSlots, compSlot{idx: ci, isGap: true, cap: rem})
-									gTotal += rem
-								}
-							}
-						}
 					}
 					addPunctCap(len(cur), it, &cur[len(cur)-1], nil)
-					if allowGapComp && cur[len(cur)-1].kind == docxInlineText && !cur[len(cur)-1].isSpace && cur[len(cur)-1].text != "" && it.text != "" {
-						_, pl := docxFirstLastRune(cur[len(cur)-1].text)
-						cf, _ := docxFirstLastRune(it.text)
-						sz := it.fontSize
-						if sz <= 0 {
-							sz = cur[len(cur)-1].fontSize
-						}
-						if cjkLatinAutoSpace(pl, cf, sz, autoDE, autoDN) > 0 {
-							if rem := sz*0.08 - it.kernCompUsed; rem > 0.05 {
-								gSlots = append(gSlots, compSlot{idx: len(cur), isGap: true, cap: rem})
-								gTotal += rem
-							}
-						}
-					}
-					if pTotal+gTotal >= overflow {
-						need := overflow
+					if pTotal >= overflow {
 						applyPunctSlot := func(target *docxInlineItem, isOpen bool, take float64) {
 							if isOpen && len(target.glyphs) > 0 {
 								sx := target.run.CharScaleX
@@ -33883,33 +33879,14 @@ func (e *docxLayoutEngine) breakParagraphItems(p *WordParagraph, origItems []doc
 							target.width = math.Max(1.0, target.width-take)
 							target.punctCompUsed += take
 						}
-						if pTotal > 0 && need > 0 {
-							takeP := math.Min(need, pTotal)
-							ratio := takeP / pTotal
-							for _, sl := range pSlots {
-								d := sl.cap * ratio
-								if sl.idx < len(cur) {
-									applyPunctSlot(&cur[sl.idx], sl.isOpen, d)
-								} else {
-									applyPunctSlot(&it, sl.isOpen, d)
-								}
+						ratio := overflow / pTotal
+						for _, sl := range pSlots {
+							d := sl.cap * ratio
+							if sl.idx < len(cur) {
+								applyPunctSlot(&cur[sl.idx], sl.isOpen, d)
+							} else {
+								applyPunctSlot(&it, sl.isOpen, d)
 							}
-							need -= takeP
-						}
-						if gTotal > 0 && need > 0 {
-							takeG := math.Min(need, gTotal)
-							ratio := takeG / gTotal
-							for _, sl := range gSlots {
-								d := sl.cap * ratio
-								if sl.idx < len(cur) {
-									cur[sl.idx].kernDelta -= d
-									cur[sl.idx].kernCompUsed += d
-								} else {
-									it.kernDelta -= d
-									it.kernCompUsed += d
-								}
-							}
-							need -= takeG
 						}
 						cur = append(cur, it)
 						curOrig = append(curOrig, idx)
@@ -33917,19 +33894,6 @@ func (e *docxLayoutEngine) breakParagraphItems(p *WordParagraph, origItems []doc
 						idx++
 						continue
 					}
-				}
-			}
-			if hangPunct && it.kind == docxInlineText && len([]rune(it.text)) == 1 && curX <= curAvail+0.5 {
-				r0, _ := utf8.DecodeRuneInString(it.text)
-				nextNoStart := idx+1 < len(items) && items[idx+1].noStart
-				if docxIsHangingPunctRune(r0) && !nextNoStart {
-					cur = append(cur, it)
-					curOrig = append(curOrig, idx)
-					curX += kern + it.width
-					idx++
-					consecutiveHyphens = 0
-					advanceSpanOrFlush(idx)
-					continue
 				}
 			}
 			if wordWrapOff && it.kind == docxInlineText && !it.isSpace && !it.isCJK && len([]rune(it.text)) > 1 {
@@ -34513,7 +34477,7 @@ func (e *docxLayoutEngine) finalizeLineBox(p *WordParagraph, items []docxInlineI
 	contentW := 0.0
 	for i, it := range items {
 		if i > 0 {
-			kerns[i] = docxPairKern(items[i-1], it, autoDE, autoDN, charSpaceCtrl) + it.kernDelta
+			kerns[i] = docxPairKern(items[i-1], it, autoDE, autoDN, charSpaceCtrl)
 			contentW += kerns[i]
 		}
 		contentW += it.width
@@ -34565,10 +34529,8 @@ func (e *docxLayoutEngine) finalizeLineBox(p *WordParagraph, items []docxInlineI
 			lineH = p.LineSpacing
 			if e.doc != nil && e.doc.compatExactOnTop {
 				baselineOff = math.Min(maxAsc, lineH)
-			} else if lineH > maxDesc {
-				baselineOff = lineH - maxDesc
 			} else {
-				baselineOff = math.Max(0, lineH*0.80)
+				baselineOff = lineH * 0.80
 			}
 		}
 	case "atLeast":
@@ -34593,16 +34555,30 @@ func (e *docxLayoutEngine) finalizeLineBox(p *WordParagraph, items []docxInlineI
 	align := strings.ToLower(p.Align)
 	alignW := contentW
 	hasHangingPunct := false
+	hangFull := false
 	hangOn := (e.doc == nil || !e.doc.compatDoNotUseEastAsianBreakRules) && (p.HangingPunct == nil || *p.HangingPunct)
 	if hangOn && contentW > availW && len(items) > 1 {
 		lastIt := items[len(items)-1]
 		if lastIt.kind == docxInlineText && len([]rune(lastIt.text)) == 1 {
 			r0, _ := utf8.DecodeRuneInString(lastIt.text)
 			if docxIsHangingPunctRune(r0) {
-				bodyW := contentW - lastIt.width - kerns[len(items)-1]
-				if bodyW <= availW+0.5 {
-					alignW = bodyW
-					hasHangingPunct = true
+				if isFullWidthCloseOrStopPunct(r0) {
+					hangW := lastIt.width * 0.5
+					if rsb, ok := docxGlyphEdgeBlank(lastIt, true); ok && rsb > 0 && rsb < lastIt.width {
+						hangW = rsb
+					}
+					if edgeBodyW := contentW - hangW; edgeBodyW <= availW+0.5 {
+						alignW = edgeBodyW
+						hasHangingPunct = true
+					}
+				}
+				if !hasHangingPunct {
+					bodyW := contentW - lastIt.width - kerns[len(items)-1]
+					if bodyW <= availW+0.5 {
+						alignW = bodyW
+						hasHangingPunct = true
+						hangFull = true
+					}
 				}
 			}
 		}
@@ -34936,7 +34912,7 @@ func (e *docxLayoutEngine) finalizeLineBox(p *WordParagraph, items []docxInlineI
 	}
 	allowShiftJustify := hardBreak && !pageBreakEnd && !colBreakEnd && !isLast && (e.doc == nil || (!e.doc.doNotExpandShiftReturn && e.doc.compatibilityMode < 15))
 	justEnd := len(items)
-	if hasHangingPunct && justEnd > 1 {
+	if hasHangingPunct && hangFull && justEnd > 1 {
 		justEnd--
 	}
 	if (align == "both" || align == "justify") && ((!isLast && !hardBreak && !pageBreakEnd && !colBreakEnd) || allowShiftJustify) && availW > alignW+0.5 && justEnd > 1 {
@@ -34947,7 +34923,7 @@ func (e *docxLayoutEngine) finalizeLineBox(p *WordParagraph, items []docxInlineI
 			}
 		}
 		justStart := lastTab + 1
-		var punctSlots []int
+		var autoSpaceSlots []int
 		var cjkSlots []int
 		var spaceSlots []int
 		for i := justStart; i < justEnd-1; i++ {
@@ -34962,34 +34938,47 @@ func (e *docxLayoutEngine) finalizeLineBox(p *WordParagraph, items []docxInlineI
 			if curIt.isSpace && i > justStart {
 				spaceSlots = append(spaceSlots, i)
 			} else if curIt.isCJK || nextIt.isCJK {
-				isFullPunct := false
-				if curIt.kind == docxInlineText && len([]rune(curIt.text)) == 1 {
-					r0, _ := utf8.DecodeRuneInString(curIt.text)
-					if isFullWidthOpenPunct(r0) || isFullWidthCloseOrStopPunct(r0) {
-						isFullPunct = true
+				isAutoGap := false
+				if curIt.kind == docxInlineText && nextIt.kind == docxInlineText && !nextIt.isSpace && curIt.text != "" && nextIt.text != "" {
+					_, pl := docxFirstLastRune(curIt.text)
+					cf, _ := docxFirstLastRune(nextIt.text)
+					sz := nextIt.fontSize
+					if sz <= 0 {
+						sz = curIt.fontSize
+					}
+					if cjkLatinAutoSpace(pl, cf, sz, autoDE, autoDN) > 0 {
+						isAutoGap = true
 					}
 				}
-				if isFullPunct {
-					punctSlots = append(punctSlots, i)
-				} else {
-					cjkSlots = append(cjkSlots, i)
+				if isAutoGap {
+					autoSpaceSlots = append(autoSpaceSlots, i)
+					continue
 				}
+				cjkSlots = append(cjkSlots, i)
 			}
 		}
-		totalSlots := len(punctSlots) + len(cjkSlots) + len(spaceSlots)
+		totalSlots := len(autoSpaceSlots) + len(cjkSlots) + len(spaceSlots)
 		if totalSlots > 0 {
 			rem := availW - alignW
 			extras := make([]float64, len(items))
-			if len(cjkSlots) > 0 || len(punctSlots) > 0 {
-				if len(punctSlots) > 0 && rem > 0.01 {
-					pCap := 0.0
-					for _, idx := range punctSlots {
-						pCap += math.Max(1.0, items[idx].fontSize*0.20)
+			if len(autoSpaceSlots) > 0 || len(cjkSlots) > 0 {
+				if len(autoSpaceSlots) > 0 && rem > 0.01 {
+					aCap := 0.0
+					for _, idx := range autoSpaceSlots {
+						sz := items[idx+1].fontSize
+						if sz <= 0 {
+							sz = items[idx].fontSize
+						}
+						aCap += math.Max(1.0, sz*0.25)
 					}
-					take := math.Min(rem, pCap)
-					for _, idx := range punctSlots {
-						c := math.Max(1.0, items[idx].fontSize*0.20)
-						extras[idx] += take * (c / pCap)
+					take := math.Min(rem, aCap)
+					for _, idx := range autoSpaceSlots {
+						sz := items[idx+1].fontSize
+						if sz <= 0 {
+							sz = items[idx].fontSize
+						}
+						c := math.Max(1.0, sz*0.25)
+						extras[idx] += take * (c / aCap)
 					}
 					rem -= take
 				}
@@ -35019,12 +35008,12 @@ func (e *docxLayoutEngine) finalizeLineBox(p *WordParagraph, items []docxInlineI
 					}
 					rem = 0
 				}
-				if rem > 0.01 && (len(cjkSlots)+len(punctSlots)) > 0 {
-					each := rem / float64(len(cjkSlots)+len(punctSlots))
-					for _, idx := range cjkSlots {
+				if rem > 0.01 && (len(autoSpaceSlots)+len(cjkSlots)) > 0 {
+					each := rem / float64(len(autoSpaceSlots)+len(cjkSlots))
+					for _, idx := range autoSpaceSlots {
 						extras[idx] += each
 					}
-					for _, idx := range punctSlots {
+					for _, idx := range cjkSlots {
 						extras[idx] += each
 					}
 				}
@@ -37802,6 +37791,23 @@ func (e *docxLayoutEngine) measureTable(tbl *WordTable, availW float64, tableID 
 	rowHeights := make([]float64, numRows)
 	cellsByRow := make([][]docxCellLayout, numRows)
 	spacing := tbl.CellSpacing
+	rowHalfTop := make([]float64, numRows)
+	rowHalfBot := make([]float64, numRows)
+	if spacing == 0 {
+		shared := e.resolveTableSharedBorders(tbl)
+		if shared.isReady(numRows) {
+			for ri := 0; ri < numRows; ri++ {
+				for c := 0; c < len(colWidths); c++ {
+					if spT := shared.getH(ri, c); spT.stroke != nil && spT.stroke.Width*0.5 > rowHalfTop[ri] {
+						rowHalfTop[ri] = spT.stroke.Width * 0.5
+					}
+					if spB := shared.getH(ri+1, c); spB.stroke != nil && spB.stroke.Width*0.5 > rowHalfBot[ri] {
+						rowHalfBot[ri] = spB.stroke.Width * 0.5
+					}
+				}
+			}
+		}
+	}
 	for ri := range tbl.Rows {
 		row := &tbl.Rows[ri]
 		revMode := ""
@@ -37812,7 +37818,12 @@ func (e *docxLayoutEngine) measureTable(tbl *WordTable, availW float64, tableID 
 			rowHeights[ri] = 0
 			continue
 		}
-		rowH := math.Max(row.Height, docxMinCellHeight)
+		borderPad := rowHalfTop[ri] + rowHalfBot[ri]
+		baseRowH := row.Height
+		if baseRowH > 0 && !row.ExactHeight {
+			baseRowH += borderPad
+		}
+		rowH := math.Max(baseRowH, docxMinCellHeight)
 		col := docxClampGridCount(row.GridBefore, len(colWidths))
 		for ci := range row.Cells {
 			cell := row.Cells[ci]
@@ -37904,9 +37915,9 @@ func (e *docxLayoutEngine) measureTable(tbl *WordTable, availW float64, tableID 
 				cl.plainText = docxBlocksPlainText(effBlocks)
 				cl.firstAlign = fa
 				if rSpan == 1 && !row.ExactHeight {
-					need := ch + padT + padB + spacing*2.0
+					need := ch + padT + padB + spacing*2.0 + borderPad
 					if cell.HideMark && len(effBlocks) == 0 && row.Height <= 0 {
-						need = padT + padB + spacing*2.0
+						need = padT + padB + spacing*2.0 + borderPad
 						if need < rowH && ci == 0 {
 							rowH = need
 						}
@@ -37937,7 +37948,7 @@ func (e *docxLayoutEngine) measureTable(tbl *WordTable, availW float64, tableID 
 			}
 			endRow := min(ri+cl.rowSpan, numRows)
 			padT, _, padB, _ := docxCellEffectivePadding(cl.cell)
-			need := cl.contentH + padT + padB + spacing*2.0
+			need := cl.contentH + padT + padB + spacing*2.0 + rowHalfTop[ri] + rowHalfBot[endRow-1]
 			sumH := 0.0
 			for k := ri; k < endRow; k++ {
 				sumH += rowHeights[k]
@@ -38513,7 +38524,21 @@ func (e *docxLayoutEngine) emitTableSliceWithVMerge(tbl *WordTable, tableID stri
 			}
 			cellVisible := cl.cell.CellRevision == nil || docxRevisionVisible(cl.cell.CellRevision, revModeLow)
 			padT, padR, padB, padL := docxCellEffectivePadding(cl.cell)
-			availCellH := cellRect.Height() - padT - padB
+			topHalfB, botHalfB := 0.0, 0.0
+			if useDedupGrid {
+				endOrigR := rowIndices[endSlice-1] + 1
+				for c := c0; c < c1 && c < numCols; c++ {
+					if spT := shared.getH(origR, c); spT.stroke != nil && spT.stroke.Width*0.5 > topHalfB {
+						topHalfB = spT.stroke.Width * 0.5
+					}
+					if spB := shared.getH(endOrigR, c); spB.stroke != nil && spB.stroke.Width*0.5 > botHalfB {
+						botHalfB = spB.stroke.Width * 0.5
+					}
+				}
+			}
+			effPadT := padT + topHalfB
+			effPadB := padB + botHalfB
+			availCellH := cellRect.Height() - effPadT - effPadB
 			cellTxt := cl.plainText
 			cellElemStart := len(contentElems)
 			usedSplitVMerge := false
@@ -38540,7 +38565,7 @@ func (e *docxLayoutEngine) emitTableSliceWithVMerge(tbl *WordTable, tableID stri
 				e.captureConstrainedMeta = prevCap
 				cellTxt = txt
 				dx := cellRect.Min.X + padL
-				dy := cellRect.Min.Y + padT
+				dy := cellRect.Min.Y + effPadT
 				if e.curPage != nil && !e.inHeaderFooter {
 					for _, cbm := range gotBMs {
 						if _, exists := e.bookmarkLocs[cbm.name]; !exists {
@@ -38590,15 +38615,15 @@ func (e *docxLayoutEngine) emitTableSliceWithVMerge(tbl *WordTable, tableID stri
 					activeVMerge[cl.col] = vst
 				}
 			} else {
-				vOff := padT
+				vOff := effPadT
 				switch cl.cell.VAlign {
 				case "center":
 					if availCellH > cl.contentH {
-						vOff = padT + (availCellH-cl.contentH)*0.5
+						vOff = effPadT + (availCellH-cl.contentH)*0.5
 					}
 				case "bottom":
 					if availCellH > cl.contentH {
-						vOff = padT + (availCellH - cl.contentH)
+						vOff = effPadT + (availCellH - cl.contentH)
 					}
 				}
 				dx := cellRect.Min.X + padL
@@ -38771,32 +38796,44 @@ func (e *docxLayoutEngine) emitTableSliceWithVMerge(tbl *WordTable, tableID stri
 			return w
 		}
 		for si := 0; si <= sliceRows; si++ {
-			for c := 0; c < numCols; c++ {
+			for c := 0; c < numCols; {
 				sp := hSpecs[si][c]
 				if sp.stroke == nil {
+					c++
 					continue
 				}
-				sx0, sx1 := spanBoundsX(c, c+1)
-				lCol, rCol := c, c+1
+				cEnd := c + 1
+				for cEnd < numCols && docxSameBorderDrawSpec(sp, hSpecs[si][cEnd]) {
+					cEnd++
+				}
+				sx0, sx1 := spanBoundsX(c, cEnd)
+				lCol, rCol := c, cEnd
 				if tbl.RTL {
-					lCol, rCol = c+1, c
+					lCol, rCol = cEnd, c
 				}
 				extL := vertWidthAt(si, lCol) * 0.5
 				extR := vertWidthAt(si, rCol) * 0.5
 				borderElems = append(borderElems, docxEmitBorderElementsWithShadow(sx0-extL, sliceRowY[si], sx1+extR, sliceRowY[si], sp.stroke, sp.style, sp.shadow, si > 0)...)
+				c = cEnd
 			}
 		}
-		for si := 0; si < sliceRows; si++ {
-			for c := 0; c <= numCols; c++ {
+		for c := 0; c <= numCols; c++ {
+			vx := colX[c]
+			if tbl.RTL {
+				vx = startX + totalW - (colX[c] - startX)
+			}
+			for si := 0; si < sliceRows; {
 				sp := vSpecs[si][c]
 				if sp.stroke == nil {
+					si++
 					continue
 				}
-				vx := colX[c]
-				if tbl.RTL {
-					vx = startX + totalW - (colX[c] - startX)
+				siEnd := si + 1
+				for siEnd < sliceRows && docxSameBorderDrawSpec(sp, vSpecs[siEnd][c]) {
+					siEnd++
 				}
-				borderElems = append(borderElems, docxEmitBorderElementsWithShadow(vx, sliceRowY[si], vx, sliceRowY[si+1], sp.stroke, sp.style, sp.shadow, c > 0)...)
+				borderElems = append(borderElems, docxEmitBorderElementsWithShadow(vx, sliceRowY[si], vx, sliceRowY[siEnd], sp.stroke, sp.style, sp.shadow, c > 0)...)
+				si = siEnd
 			}
 		}
 	}
