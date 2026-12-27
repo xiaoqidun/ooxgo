@@ -2055,13 +2055,6 @@ func parseSmartArtDrawingTreeWithXfrmPreprocessed(data []byte, lim *smartArtLimi
 	return nil, dmlTransform{}
 }
 
-// scanSmartArtShapeTree 扫描<dsp:spTree>内部的根grpSpPr变换与全部子形状节点
-// 入参: sc XML流式扫描器
-// 返回: []*smartArtDrawNode 解析出的子节点切片, dmlTransform 根组合坐标变换
-func scanSmartArtShapeTree(sc *xmlScanner) ([]*smartArtDrawNode, dmlTransform) {
-	return scanSmartArtShapeTreeWithLimits(sc, nil)
-}
-
 // scanSmartArtShapeTreeWithLimits 在给定限额下扫描<dsp:spTree>内部的根grpSpPr变换与全部子形状节点
 // 入参: sc XML流式扫描器, lim SmartArt限额控制对象
 // 返回: []*smartArtDrawNode 解析出的子节点切片, dmlTransform 根组合坐标变换
@@ -2144,13 +2137,6 @@ func scanSmartArtShapeNode(sc *xmlScanner, isCxn bool) *smartArtDrawNode {
 		}
 	}
 	return n
-}
-
-// scanSmartArtGroupNode 扫描<dsp:grpSp>组合变换与递归子形状列表
-// 入参: sc XML流式扫描器, nestDepth 当前嵌套深度
-// 返回: *smartArtDrawNode 解析出的组合节点
-func scanSmartArtGroupNode(sc *xmlScanner, nestDepth int) *smartArtDrawNode {
-	return scanSmartArtGroupNodeWithLimits(sc, nestDepth, nil)
 }
 
 // scanSmartArtGroupNodeWithLimits 在给定限额下扫描<dsp:grpSp>组合变换与递归子形状列表
@@ -4849,20 +4835,6 @@ func parseSmartArtColorThemePreprocessed(colorXML []byte, theme *themeData, clrM
 		ct.defFill = n0.fill
 	}
 	return ct
-}
-
-// parseSmartArtQuickStyle 解析diagrams/quickStyle*.xml中全部styleLbl的fillRef/lnRef/effectRef/fontRef及3D属性
-// 入参: quickStyleXML 快速样式部件XML字节
-// 返回: *smartArtQuickStyle 解析后的QuickStyle样式表
-func parseSmartArtQuickStyle(quickStyleXML []byte) *smartArtQuickStyle {
-	if len(quickStyleXML) == 0 {
-		return &smartArtQuickStyle{labels: make(map[string]*smartArtQuickStyleLabel)}
-	}
-	processed, err := preprocessMCEXML(quickStyleXML)
-	if err != nil {
-		return &smartArtQuickStyle{labels: make(map[string]*smartArtQuickStyleLabel)}
-	}
-	return parseSmartArtQuickStylePreprocessed(processed)
 }
 
 // parseSmartArtQuickStylePreprocessed 解析已完成MCE预处理的diagrams/quickStyle*.xml快速样式表
@@ -10567,13 +10539,6 @@ func dgmDetectLayoutDefKind(layoutDef *dgmLayoutDef) smartArtLayoutKind {
 		}
 	}
 	return smartArtLayoutList
-}
-
-// renderSmartArtLayoutDef 以通用DiagramML布局解释器、线性约束求解器与溢出降级引擎渲染任意合法layoutDef
-// 入参: layoutDef 解析后的DiagramML布局定义树, roots 顶级逻辑节点列表, ctx 样式上下文, theme 文档主题数据, fonts 字体目录, bounds 目标绘制区域, resolveBlip 图片关系ID解析回调
-// 返回: []SceneElement 渲染后的场景元素切片
-func renderSmartArtLayoutDef(layoutDef *dgmLayoutDef, roots []*smartArtDataNode, ctx *smartArtStyleContext, theme *themeData, fonts *fontCatalog, bounds gfxgo.Rect, resolveBlip func(string) ([]byte, string, bool)) []SceneElement {
-	return renderSmartArtLayoutDefWithLimits(layoutDef, roots, ctx, theme, fonts, bounds, resolveBlip, resolveSmartArtLimits(nil, fonts, ""))
 }
 
 // renderSmartArtLayoutDefWithLimits 在给定限额下以通用DiagramML布局解释器渲染任意合法layoutDef

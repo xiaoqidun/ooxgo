@@ -4826,13 +4826,6 @@ func xlsxStreamFindTagSliceBytes(raw []byte, localName string) []byte {
 	return raw[os:ce]
 }
 
-// xlsxStreamParseHyperlinksFromReader 以O(1)常数内存流式扫描工作表XML提取<hyperlinks>映射与大范围超链接切片
-// 入参: r 工作表XML输入流, rels 工作表关系映射表
-// 返回: map[xlsxMergeKey]xlsxStreamHyperlink 单格与小范围超链接映射, []xlsxSheetHyperlink 大范围超链接切片, error XML扫描错误
-func xlsxStreamParseHyperlinksFromReader(r io.Reader, rels map[string]opcRel) (map[xlsxMergeKey]xlsxStreamHyperlink, []xlsxSheetHyperlink, error) {
-	return xlsxStreamParseHyperlinksFromReaderWithPkg(r, rels, nil)
-}
-
 // xlsxStreamParseHyperlinksFromReaderWithPkg 按OPC包安全上限流式扫描工作表XML提取<hyperlinks>映射与大范围超链接切片
 // 入参: r 工作表XML输入流, rels 工作表关系映射表, pkg 源只读OPC包(可为nil)
 // 返回: map[xlsxMergeKey]xlsxStreamHyperlink 单格与小范围超链接映射, []xlsxSheetHyperlink 大范围超链接切片, error XML扫描错误
@@ -5773,13 +5766,6 @@ func xlsxStreamScanRichStringBlock(sc *xmlStreamScanner, theme *themeData, pal *
 	return sb.String(), runs, phonSB.String()
 }
 
-// xlsxStreamParseSharedStringsStoreWithConfig 按指定临时文件与内存上限配置增量流式解析xl/sharedStrings.xml
-// 入参: r 共享字符串部件输入流, theme 主题配色数据, pal 64色索引调色板, tempDir 临时文件目录, disableTempFiles 是否禁止写临时文件, maxMemBytes 内存模式硬上限字节数
-// 返回: *xlsxStreamSST 共享字符串索引表, error 读取、解析、超限或刷盘错误
-func xlsxStreamParseSharedStringsStoreWithConfig(r io.Reader, theme *themeData, pal *[64][3]uint8, tempDir string, disableTempFiles bool, maxMemBytes int64) (*xlsxStreamSST, error) {
-	return xlsxStreamParseSharedStringsStoreWithConfigPkg(r, theme, pal, tempDir, disableTempFiles, maxMemBytes, nil)
-}
-
 // xlsxStreamParseSharedStringsStoreWithConfigPkg 按OPC包安全上限与临时文件内存配置增量流式解析xl/sharedStrings.xml
 // 入参: r 共享字符串部件输入流, theme 主题配色数据, pal 64色索引调色板, tempDir 临时文件目录, disableTempFiles 是否禁止写临时文件, maxMemBytes 内存模式硬上限字节数, pkg 源只读OPC包(可为nil)
 // 返回: *xlsxStreamSST 共享字符串索引表, error 读取、解析、超限或刷盘错误
@@ -5824,13 +5810,6 @@ func xlsxStreamParseSharedStringsStoreWithConfigPkg(r io.Reader, theme *themeDat
 		return nil, err
 	}
 	return sst, nil
-}
-
-// xlsxStreamScanMergesFromReader 流式扫描工作表XML中的<mergeCells>区域集合
-// 入参: r 工作表XML输入流
-// 返回: []CellRange 合并单元格区域切片, error 扫描或读取错误
-func xlsxStreamScanMergesFromReader(r io.Reader) ([]CellRange, error) {
-	return xlsxStreamScanMergesFromReaderWithPkg(r, nil)
 }
 
 // xlsxStreamScanMergesFromReaderWithPkg 按OPC包安全上限流式扫描工作表XML中的<mergeCells>区域集合

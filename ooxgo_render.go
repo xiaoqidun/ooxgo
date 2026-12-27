@@ -6009,6 +6009,307 @@ func appendUnderlineDecor(uStyle string, vertical bool, x0, y0, length, size, th
 	}
 }
 
+// buildTextDecorOnly 仅构建SceneText的下划线、删除线、双删除线与着重号装饰路径，不提取字形轮廓、彩色图层或位图
+// 入参: t 场景文本图元, fonts 字体目录
+// 返回: gfxgo.Path 填充型装饰路径, []textStrokeDecor 描边型装饰线切片
+func buildTextDecorOnly(t *SceneText, fonts *fontCatalog) (gfxgo.Path, []textStrokeDecor) {
+	if t == nil {
+		return gfxgo.Path{}, nil
+	}
+	uStyle := effectiveUnderlineStyle(t)
+	hasEmphasis := t.EmphasisMark != "" && !strings.EqualFold(t.EmphasisMark, "none")
+	if uStyle == "" && !t.Strikeout && !t.DoubleStrike && !hasEmphasis {
+		return gfxgo.Path{}, nil
+	}
+	size := t.FontSize
+	if !isFiniteFloat(size) || size <= 0 {
+		size = 11
+	}
+	ascMetric := size * 0.85
+	if fonts != nil {
+		if a, _, _ := fonts.lineMetricsWithWeight(t.FontFamily, t.Weight, t.Bold, t.Italic, size); a > 0 {
+			ascMetric = a
+		}
+	}
+	baseY := t.Baseline
+	if baseY == 0 {
+		baseY = t.Y + ascMetric
+	}
+	scaleX := t.CharScaleX
+	if scaleX <= 0 {
+		scaleX = 1.0
+	}
+	vMode := t.VerticalMode
+	if t.Vertical && vMode == "" {
+		vMode = "eaVert"
+	}
+	isKumimojiHorz := t.Vertical && t.Kumimoji
+	isStackVert := t.Vertical && !isKumimojiHorz && isVerticalStackMode(vMode)
+	needSlots := isStackVert || uStyle == "words" || hasEmphasis
+	type decorGlyph struct {
+		r       rune
+		gid     uint16
+		x       float64
+		advance float64
+		face    *basefont.Face
+	}
+	var glyphs []decorGlyph
+	if len(t.Glyphs) > 0 && (needSlots || t.Width <= 0 || isKumimojiHorz) {
+		glyphs = make([]decorGlyph, len(t.Glyphs))
+		var gfr glyphFaceResolver
+		if isStackVert || uStyle == "words" {
+			gfr = glyphFaceResolver{fonts: fonts}
+		}
+		for i := range t.Glyphs {
+			sg := &t.Glyphs[i]
+			var face *basefont.Face
+			gid := sg.GID
+			if isStackVert || uStyle == "words" {
+				face, gid = resolveSceneGlyphFaceAndGIDFast(sg, t, &gfr)
+			}
+			glyphs[i] = decorGlyph{r: sg.Rune, gid: gid, x: sg.X, advance: sg.Advance, face: face}
+		}
+	} else if needSlots && t.Text != "" && fonts != nil {
+		posGlyphs, _ := fonts.measureRunesWithOpenType(t.FontFamily, t.Weight, t.Bold, t.Italic, size, t.Text, false, t.OpenType)
+		glyphs = make([]decorGlyph, len(posGlyphs))
+		for i, pg := range posGlyphs {
+			glyphs[i] = decorGlyph{r: pg.Rune, gid: pg.GID, x: pg.X, advance: pg.Advance, face: pg.Face}
+		}
+	}
+	if isKumimojiHorz {
+		rawSpan := t.Width
+		if rawSpan <= 0 && len(glyphs) > 0 {
+			for _, g := range glyphs {
+				if endX := g.x + g.advance; endX > rawSpan {
+					rawSpan = endX
+				}
+			}
+		}
+		if rawSpan <= 0 {
+			rawSpan = size * float64(utf8.RuneCountInString(t.Text)) * 0.6
+		}
+		if rawSpan*scaleX > size {
+			scaleX = size / rawSpan
+		}
+	}
+	type vertGlyphSlot struct {
+		r       rune
+		topY    float64
+		botY    float64
+		centerY float64
+	}
+	var vertSlots []vertGlyphSlot
+	colTop := baseY - ascMetric
+	colBot := colTop
+	measuredEnd := 0.0
+	var isMarkFlags []bool
+	var glyphVisualX []float64
+	if len(glyphs) > 0 && (needSlots || t.Width <= 0) {
+		isMarkFlags = make([]bool, len(glyphs))
+		glyphVisualX = make([]float64, len(glyphs))
+		spacingAcc := 0.0
+		seenBase := false
+		curY := baseY
+		for i, g := range glyphs {
+			isMark := (g.face != nil && g.gid != 0 && g.face.IsMarkGlyph(g.gid)) || isCombiningMarkRune(g.r)
+			isMarkFlags[i] = isMark
+			if !isMark {
+				if seenBase {
+					spacingAcc += t.CharSpacing
+				}
+				seenBase = true
+			}
+			gx := g.x*scaleX + spacingAcc
+			glyphVisualX[i] = gx
+			adv := g.advance * scaleX
+			if !isMark {
+				if endX := gx + adv; endX > measuredEnd {
+					measuredEnd = endX
+				}
+				if isStackVert {
+					vm := resolveVerticalGlyphMetrics(g.face, g.gid, g.r, size, adv, vMode, t.Lang)
+					slotTop := curY - ascMetric
+					slotBot := slotTop + vm.Step
+					slotCenter := slotTop + vm.Step*0.5
+					curY += vm.Step + t.CharSpacing
+					if slotBot > colBot {
+						colBot = slotBot
+					}
+					vertSlots = append(vertSlots, vertGlyphSlot{r: g.r, topY: slotTop, botY: slotBot, centerY: slotCenter})
+				}
+			}
+		}
+	}
+	lineW := t.Width
+	if lineW <= 0 {
+		lineW = measuredEnd
+	}
+	if lineW <= 0 && fonts != nil && t.Text != "" {
+		lineW = fonts.measureTextWithWeight(t.FontFamily, t.Weight, t.Bold, t.Italic, size, t.Text) * scaleX
+	}
+	var fdB gfxgo.PathBuilder
+	var strokeDecors []textStrokeDecor
+	baseDecorColor := t.Color
+	if baseDecorColor.A <= 1e-6 && t.Fill != nil && t.Fill.Kind != ScenePaintNone {
+		if rc, ok := scenePaintRepresentativeColor(t.Fill); ok {
+			baseDecorColor = rc
+		}
+	}
+	uColor := baseDecorColor
+	if t.UnderlineColor != nil {
+		uColor = *t.UnderlineColor
+	}
+	thick := math.Max(size*0.065, 0.5)
+	if isStackVert {
+		colW := size * scaleX
+		if colBot <= colTop {
+			colBot = colTop + math.Max(t.Height, size)
+		}
+		colH := colBot - colTop
+		if uStyle != "" && colH > 0 {
+			ux := t.X + colW + math.Max(size*0.10, 0.8)
+			if vMode == "mongolianVert" {
+				ux = t.X - math.Max(size*0.10, 0.8) - thick
+			}
+			if uStyle == "words" {
+				var lp gfxgo.PathBuilder
+				for _, sl := range vertSlots {
+					if sl.r == ' ' || sl.r == '\t' || sl.r == '\n' {
+						continue
+					}
+					lp.MoveTo(gfxgo.Pt(ux+thick*0.5, sl.topY))
+					lp.LineTo(gfxgo.Pt(ux+thick*0.5, sl.botY))
+				}
+				if p := lp.Build(); !p.Empty() {
+					strokeDecors = append(strokeDecors, textStrokeDecor{path: p, width: thick, color: uColor})
+				}
+			} else {
+				appendUnderlineDecor(uStyle, true, ux, colTop, colH, size, thick, uColor, t.UnderlineColor != nil, &fdB, &strokeDecors)
+			}
+		}
+		if t.DoubleStrike && colH > 0 {
+			sx := t.X + colW*0.5
+			fdB.AddRect(gfxgo.RectXYWH(sx-thick*1.3, colTop, thick*0.85, colH))
+			fdB.AddRect(gfxgo.RectXYWH(sx+thick*0.45, colTop, thick*0.85, colH))
+		} else if t.Strikeout && colH > 0 {
+			sx := t.X + colW*0.5 - thick*0.5
+			fdB.AddRect(gfxgo.RectXYWH(sx, colTop, thick, colH))
+		}
+		if hasEmphasis {
+			emLow := strings.ToLower(t.EmphasisMark)
+			ex := t.X + colW + math.Max(size*0.20, 1.6)
+			if emLow == "underdot" {
+				ex = t.X - math.Max(size*0.20, 1.6)
+			}
+			er := math.Max(size*0.075, 0.7)
+			var ringB gfxgo.PathBuilder
+			for _, sl := range vertSlots {
+				if sl.r == ' ' || sl.r == '\t' || sl.r == '\n' {
+					continue
+				}
+				ey := sl.centerY
+				switch emLow {
+				case "circle":
+					ringB.AddCircle(gfxgo.Pt(ex, ey), er*1.1)
+				case "comma":
+					fdB.MoveTo(gfxgo.Pt(ex-er*0.8, ey-er*0.9))
+					fdB.LineTo(gfxgo.Pt(ex+er*0.9, ey+er*0.2))
+					fdB.LineTo(gfxgo.Pt(ex+er*0.2, ey+er*1.0))
+					fdB.Close()
+				default:
+					fdB.AddCircle(gfxgo.Pt(ex, ey), er)
+				}
+			}
+			if rp := ringB.Build(); !rp.Empty() {
+				strokeDecors = append(strokeDecors, textStrokeDecor{path: rp, width: math.Max(size*0.04, 0.45), color: baseDecorColor})
+			}
+		}
+	} else {
+		if uStyle != "" && lineW > 0 {
+			uy := baseY + math.Max(size*0.12, 0.8)
+			if uStyle == "words" {
+				var lp gfxgo.PathBuilder
+				inWord := false
+				wStart, wEnd := 0.0, 0.0
+				for i, g := range glyphs {
+					if isMarkFlags[i] {
+						continue
+					}
+					gx := t.X + glyphVisualX[i]
+					adv := g.advance * scaleX
+					if g.r == ' ' || g.r == '\t' {
+						if inWord && wEnd > wStart {
+							lp.MoveTo(gfxgo.Pt(wStart, uy+thick*0.5))
+							lp.LineTo(gfxgo.Pt(wEnd, uy+thick*0.5))
+						}
+						inWord = false
+					} else {
+						if !inWord {
+							wStart = gx
+							inWord = true
+						}
+						wEnd = gx + adv
+					}
+				}
+				if inWord && wEnd > wStart {
+					lp.MoveTo(gfxgo.Pt(wStart, uy+thick*0.5))
+					lp.LineTo(gfxgo.Pt(wEnd, uy+thick*0.5))
+				}
+				if p := lp.Build(); !p.Empty() {
+					strokeDecors = append(strokeDecors, textStrokeDecor{path: p, width: thick, color: uColor})
+				}
+			} else {
+				appendUnderlineDecor(uStyle, false, t.X, uy, lineW, size, thick, uColor, t.UnderlineColor != nil, &fdB, &strokeDecors)
+			}
+		}
+		if t.DoubleStrike && lineW > 0 {
+			fdB.AddRect(gfxgo.RectXYWH(t.X, baseY-size*0.36, lineW, thick*0.85))
+			fdB.AddRect(gfxgo.RectXYWH(t.X, baseY-size*0.21, lineW, thick*0.85))
+		} else if t.Strikeout && lineW > 0 {
+			fdB.AddRect(gfxgo.RectXYWH(t.X, baseY-size*0.30, lineW, thick))
+		}
+		if hasEmphasis {
+			emLow := strings.ToLower(t.EmphasisMark)
+			ey := baseY - ascMetric - math.Max(size*0.14, 1.2)
+			if emLow == "underdot" {
+				ey = baseY + math.Max(size*0.24, 1.8)
+			}
+			er := math.Max(size*0.075, 0.7)
+			var ringB gfxgo.PathBuilder
+			empSpacingAcc := 0.0
+			empSeenBase := false
+			for _, g := range glyphs {
+				if isCombiningMarkRune(g.r) {
+					continue
+				}
+				if empSeenBase {
+					empSpacingAcc += t.CharSpacing
+				}
+				empSeenBase = true
+				if g.r == ' ' || g.r == '\t' || g.r == '\n' {
+					continue
+				}
+				cx := t.X + g.x*scaleX + empSpacingAcc + g.advance*scaleX*0.5
+				switch emLow {
+				case "circle":
+					ringB.AddCircle(gfxgo.Pt(cx, ey), er*1.1)
+				case "comma":
+					fdB.MoveTo(gfxgo.Pt(cx-er*0.8, ey-er*0.9))
+					fdB.LineTo(gfxgo.Pt(cx+er*0.9, ey+er*0.2))
+					fdB.LineTo(gfxgo.Pt(cx+er*0.2, ey+er*1.0))
+					fdB.Close()
+				default:
+					fdB.AddCircle(gfxgo.Pt(cx, ey), er)
+				}
+			}
+			if rp := ringB.Build(); !rp.Empty() {
+				strokeDecors = append(strokeDecors, textStrokeDecor{path: rp, width: math.Max(size*0.04, 0.45), color: baseDecorColor})
+			}
+		}
+	}
+	return fdB.Build(), strokeDecors
+}
+
 // buildTextRenderData 构建SceneText的合并单色字形轮廓、彩色图层、位图字形、竖排修正与全部装饰线路径
 // 入参: t 场景文本图元, fonts 字体目录
 // 返回: textBuildResult 展开后的文本渲染数据汇总
@@ -12809,8 +13110,8 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 			fillAttr, fillOp = w.resolveSVGPaint(*t.Fill)
 		}
 		uStyle := effectiveUnderlineStyle(t)
-		hasTrailingSpaceDecor := (uStyle != "" || t.Strikeout) && (strings.TrimSpace(t.Text) == "" || len(strings.TrimRightFunc(t.Text, unicode.IsSpace)) < len(t.Text))
-		hasCustomDecor := (uStyle != "" && uStyle != "single") || t.UnderlineColor != nil || t.DoubleStrike || (t.EmphasisMark != "" && t.EmphasisMark != "none") || (t.Vertical && (uStyle != "" || t.Strikeout)) || hasTrailingSpaceDecor
+		hasTrailingSpaceDecor := (uStyle != "" || t.Strikeout) && (t.Width > 0 || len(t.Glyphs) > 0 || w.fonts != nil) && len(strings.TrimRightFunc(t.Text, unicode.IsSpace)) < len(t.Text)
+		hasCustomDecor := (uStyle != "" && uStyle != "single") || t.UnderlineColor != nil || t.DoubleStrike || (t.EmphasisMark != "" && !strings.EqualFold(t.EmphasisMark, "none")) || (t.Vertical && (uStyle != "" || t.Strikeout)) || hasTrailingSpaceDecor
 		scaleX := t.CharScaleX
 		if !isFiniteFloat(scaleX) || scaleX <= 0 {
 			scaleX = 1.0
@@ -12997,10 +13298,10 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 		w.writeEscaped(&w.body, t.Text)
 		w.body.WriteString(`</text>`)
 		if hasCustomDecor {
-			tr := buildTextRenderDataWithDPI(t, w.fonts, w.fallbackDPI)
-			if !tr.fillDecor.Empty() {
+			fillDecor, strokeDecors := buildTextDecorOnly(t, w.fonts)
+			if !fillDecor.Empty() {
 				w.body.WriteString(`<path d="`)
-				w.writePathData(&w.body, tr.fillDecor)
+				w.writePathData(&w.body, fillDecor)
 				w.body.WriteString(`" fill="`)
 				w.body.WriteString(fillAttr)
 				w.body.WriteByte('"')
@@ -13011,7 +13312,7 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 				}
 				w.body.WriteString(`/>`)
 			}
-			for _, sd := range tr.strokeDecors {
+			for _, sd := range strokeDecors {
 				w.writeTextStrokeDecor(sd)
 			}
 		}

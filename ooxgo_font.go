@@ -5155,6 +5155,15 @@ func (c *fontCatalog) cloneWithSharedCatalog(shared *fontCatalog, warn WarningFu
 	if shared == nil {
 		return c.cloneWithOptions(FontOptions{}, warn)
 	}
+	sharedBase := shared.sharedBase
+	if sharedBase == nil {
+		shared.mu.RLock()
+		hasEmb := len(shared.embedded) > 0 || len(shared.embeddedList) > 0
+		shared.mu.RUnlock()
+		if !hasEmb {
+			sharedBase = shared
+		}
+	}
 	dst := &fontCatalog{
 		id:                nextFontCatalogID.Add(1),
 		opts:              cloneFontOptions(shared.opts),
@@ -5164,7 +5173,7 @@ func (c *fontCatalog) cloneWithSharedCatalog(shared *fontCatalog, warn WarningFu
 		fsResolver:        shared.fsResolver,
 		dirResolver:       shared.dirResolver,
 		resolver:          shared.resolver,
-		sharedBase:        shared.sharedBase,
+		sharedBase:        sharedBase,
 		embedded:          make(map[fontStyleKey]*basefont.Face),
 		parsedByHash:      make(map[fontBlobKey]*basefont.Face),
 		resolveCache:      make(map[fontStyleKey]resolvedFaceEntry),

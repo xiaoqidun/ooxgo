@@ -3602,7 +3602,10 @@ func (p *Presentation) LayoutSlideIndices(ctx context.Context, slideIndices []in
 	cfg := applyReaderOptions(opts)
 	clear(cfg.password)
 	cfg.password = nil
-	fonts := p.directFontCatalog(cfg)
+	fonts, err := p.directFontCatalog(cfg)
+	if err != nil {
+		return nil, err
+	}
 	tblStyles := pptxBuildDirectTableStyleMap(p.TableStyles)
 	scenes := make([]*PageScene, 0, len(slideIndices))
 	for _, sIdx := range slideIndices {

@@ -1060,13 +1060,6 @@ func docxStreamScanTemplateMaxIDs(pkg *opcPackage, st *docxWriterState) {
 	docxStreamApplyTemplateIDs(st, auxIDs)
 }
 
-// docxStreamScanTemplateNumberingIDs 扫描模板word/numbering.xml中已占用的最大abstractNumId与numId
-// 入参: pkg 模板OPC包
-// 返回: int 最大abstractNumId, int 最大numId
-func docxStreamScanTemplateNumberingIDs(pkg *opcPackage) (int, int) {
-	return docxStreamScanTemplateNumberingIDsPart(pkg, "word/numbering.xml")
-}
-
 // docxStreamScanTemplateNumberingIDsPart 扫描模板指定编号部件中已占用的最大abstractNumId与numId
 // 入参: pkg 模板OPC包, partPath 编号部件路径
 // 返回: int 最大abstractNumId, int 最大numId

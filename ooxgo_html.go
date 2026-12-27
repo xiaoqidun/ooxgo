@@ -6031,8 +6031,26 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 		_ = nw.Flush()
 		return strings.TrimSpace(nb.String()), nil
 	}
-	var renderOneRunInline func(dst *bufio.Writer, run WordRun, singleImageOnly, inHeading bool, pStyleID string, blockDst *bufio.Writer) error
-	renderOneRunInline = func(dst *bufio.Writer, run WordRun, singleImageOnly, inHeading bool, pStyleID string, blockDst *bufio.Writer) error {
+	runListHasFollowingContent := func(runs []WordRun, idx int) bool {
+		for j := idx + 1; j < len(runs); j++ {
+			rj := runs[j]
+			if !docxRunVisible(rj, doc.RevisionMode) || rj.Hidden || rj.WebHidden {
+				continue
+			}
+			if rj.Break || rj.PageBreak {
+				return false
+			}
+			if rj.Image != nil || rj.Math != nil || rj.Chart != nil || rj.SmartArt != nil || rj.Shape != nil || rj.VML != nil || rj.Ruby != nil || rj.FormField != nil || rj.Control != nil || rj.SignatureLine != nil || rj.SDT != nil || rj.Tab || rj.FootnoteID > 0 || rj.EndnoteID > 0 {
+				return true
+			}
+			if strings.TrimSpace(htmlDocxResolveFieldText(rj.Text, rj.FieldFormat, fieldCtx, curPage, curSecIdx, totalPages)) != "" {
+				return true
+			}
+		}
+		return false
+	}
+	var renderOneRunInline func(dst *bufio.Writer, run WordRun, singleImageOnly, inHeading bool, pStyleID string, blockDst *bufio.Writer, hasFollowingNonSpace bool) error
+	renderOneRunInline = func(dst *bufio.Writer, run WordRun, singleImageOnly, inHeading bool, pStyleID string, blockDst *bufio.Writer, hasFollowingNonSpace bool) error {
 		for _, bm := range run.BookmarkNames {
 			if bm = strings.TrimSpace(bm); bm != "" {
 				_, _ = dst.WriteString(`<span id="bm-`)
@@ -6054,7 +6072,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 				_ = dst.WriteByte('>')
 			}
 			if len(run.SDT.Runs) > 0 {
-				for _, sr := range run.SDT.Runs {
+				for si, sr := range run.SDT.Runs {
 					if err := ctx.Err(); err != nil {
 						return err
 					}
@@ -6062,7 +6080,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 						markRunImages(sr)
 						continue
 					}
-					if err := renderOneRunInline(dst, sr, false, inHeading, pStyleID, blockDst); err != nil {
+					if err := renderOneRunInline(dst, sr, false, inHeading, pStyleID, blockDst, runListHasFollowingContent(run.SDT.Runs, si) || hasFollowingNonSpace); err != nil {
 						return err
 					}
 				}
@@ -6215,129 +6233,131 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 			if !run.ExplicitStrikeout && !run.ExplicitDoubleStrike && !effStrike && inherited.hasStrikeout {
 				effStrike = inherited.strikeout
 			}
-			effColor := run.Color
-			hasEffColor := run.directColor || (!run.fromParsedStyle && !run.ColorAuto && run.Color.A > 0 && (run.Color.R > 0.02 || run.Color.G > 0.02 || run.Color.B > 0.02)) || (run.hasExplicitColor && !run.ColorAuto)
-			if !hasEffColor && inherited.hasColor && !inherited.colorAuto {
-				effColor = inherited.color
-				hasEffColor = true
-			}
-			var st strings.Builder
-			if !inHeading {
-				hasDirectFont := run.directFontAscii || run.directFontHAnsi || run.directFontEA || run.directFontCS
-				sizeDiffFromBase := effSize > 0 && isFiniteFloat(effSize) && math.Abs(effSize-baseFontSize) > 0.5
-				sizeNonStd := effSize > 0 && isFiniteFloat(effSize) && math.Abs(effSize-11.0) > 0.5 && math.Abs(effSize-10.5) > 0.5
-				if (run.directFontSize && sizeNonStd) || sizeDiffFromBase || (!run.fromParsedStyle && sizeNonStd) {
-					st.WriteString("font-size:")
-					st.WriteString(htmlFormatPt(effSize))
-					st.WriteString("pt;")
+			hasSpaceDecor := effUnderline || (run.UnderlineStyle != "" && !strings.EqualFold(run.UnderlineStyle, "none")) || effStrike || (run.Highlight != nil && run.Highlight.A > 0) || (run.Shading != nil && run.Shading.A > 0) || (run.ShadingPaint != nil && run.ShadingPaint.Kind != ScenePaintNone) || run.Border != nil
+			if !(!doc.compatUlTrailSpace && !hasFollowingNonSpace && hasSpaceDecor && strings.TrimSpace(resolvedText) == "") {
+				effColor := run.Color
+				hasEffColor := run.directColor || (!run.fromParsedStyle && !run.ColorAuto && run.Color.A > 0 && (run.Color.R > 0.02 || run.Color.G > 0.02 || run.Color.B > 0.02)) || (run.hasExplicitColor && !run.ColorAuto)
+				if !hasEffColor && inherited.hasColor && !inherited.colorAuto {
+					effColor = inherited.color
+					hasEffColor = true
 				}
-				famDiffFromBase := effFam != "" && !strings.EqualFold(effFam, baseFontFamily) && (!htmlDocxIsDefaultFamily(effFam) || !htmlDocxIsDefaultFamily(baseFontFamily))
-				if hasDirectFont || famDiffFromBase || (!run.fromParsedStyle && effFam != "" && !htmlDocxIsDefaultFamily(effFam)) {
-					if safeFam := htmlCSSFontFamilyValue(effFam, resolvedText); safeFam != "" {
-						st.WriteString("font-family:")
-						st.WriteString(html.EscapeString(safeFam))
+				var st strings.Builder
+				if !inHeading {
+					hasDirectFont := run.directFontAscii || run.directFontHAnsi || run.directFontEA || run.directFontCS
+					sizeDiffFromBase := effSize > 0 && isFiniteFloat(effSize) && math.Abs(effSize-baseFontSize) > 0.5
+					sizeNonStd := effSize > 0 && isFiniteFloat(effSize) && math.Abs(effSize-11.0) > 0.5 && math.Abs(effSize-10.5) > 0.5
+					if (run.directFontSize && sizeNonStd) || sizeDiffFromBase || (!run.fromParsedStyle && sizeNonStd) {
+						st.WriteString("font-size:")
+						st.WriteString(htmlFormatPt(effSize))
+						st.WriteString("pt;")
+					}
+					famDiffFromBase := effFam != "" && !strings.EqualFold(effFam, baseFontFamily) && (!htmlDocxIsDefaultFamily(effFam) || !htmlDocxIsDefaultFamily(baseFontFamily))
+					if hasDirectFont || famDiffFromBase || (!run.fromParsedStyle && effFam != "" && !htmlDocxIsDefaultFamily(effFam)) {
+						if safeFam := htmlCSSFontFamilyValue(effFam, resolvedText); safeFam != "" {
+							st.WriteString("font-family:")
+							st.WriteString(html.EscapeString(safeFam))
+							st.WriteByte(';')
+						}
+					}
+					if hasEffColor && effColor.A > 0 && (effColor.R > 0.02 || effColor.G > 0.02 || effColor.B > 0.02) {
+						st.WriteString("color:")
+						st.WriteString(svgHexColor(effColor))
 						st.WriteByte(';')
 					}
 				}
-				if hasEffColor && effColor.A > 0 && (effColor.R > 0.02 || effColor.G > 0.02 || effColor.B > 0.02) {
-					st.WriteString("color:")
-					st.WriteString(svgHexColor(effColor))
+				if run.Highlight != nil && run.Highlight.A > 0 {
+					st.WriteString("background-color:")
+					st.WriteString(svgHexColor(*run.Highlight))
+					st.WriteByte(';')
+				} else if run.Shading != nil && run.Shading.A > 0 {
+					st.WriteString("background-color:")
+					st.WriteString(svgHexColor(*run.Shading))
 					st.WriteByte(';')
 				}
-			}
-			if run.Highlight != nil && run.Highlight.A > 0 {
-				st.WriteString("background-color:")
-				st.WriteString(svgHexColor(*run.Highlight))
-				st.WriteByte(';')
-			} else if run.Shading != nil && run.Shading.A > 0 {
-				st.WriteString("background-color:")
-				st.WriteString(svgHexColor(*run.Shading))
-				st.WriteByte(';')
-			}
-			href := htmlNormalizeDOCXFlowHref(run.LinkURI, run.LinkAnchor)
-			if href != "" {
-				_, _ = dst.WriteString(`<a href="`)
-				_, _ = dst.WriteString(html.EscapeString(href))
-				_ = dst.WriteByte('"')
-				lowH := strings.ToLower(href)
-				if strings.HasPrefix(lowH, "http://") || strings.HasPrefix(lowH, "https://") {
-					_, _ = dst.WriteString(` target="_blank" rel="noopener noreferrer"`)
-				}
-				_ = dst.WriteByte('>')
-			}
-			revKind := htmlDocxRunRevisionKind(run, doc.RevisionMode)
-			if revKind != "" {
-				feats.hasRevisions = true
-				revAuthor, revDate := htmlDocxRunRevisionMeta(run)
-				_, _ = dst.WriteString(`<` + revKind + ` class="oox-rev-` + revKind + `"`)
-				if revAuthor != "" {
-					_, _ = dst.WriteString(` data-author="`)
-					_, _ = dst.WriteString(html.EscapeString(revAuthor))
+				href := htmlNormalizeDOCXFlowHref(run.LinkURI, run.LinkAnchor)
+				if href != "" {
+					_, _ = dst.WriteString(`<a href="`)
+					_, _ = dst.WriteString(html.EscapeString(href))
 					_ = dst.WriteByte('"')
+					lowH := strings.ToLower(href)
+					if strings.HasPrefix(lowH, "http://") || strings.HasPrefix(lowH, "https://") {
+						_, _ = dst.WriteString(` target="_blank" rel="noopener noreferrer"`)
+					}
+					_ = dst.WriteByte('>')
 				}
-				if revDate != "" {
-					_, _ = dst.WriteString(` datetime="`)
-					_, _ = dst.WriteString(html.EscapeString(revDate))
-					_ = dst.WriteByte('"')
+				revKind := htmlDocxRunRevisionKind(run, doc.RevisionMode)
+				if revKind != "" {
+					feats.hasRevisions = true
+					revAuthor, revDate := htmlDocxRunRevisionMeta(run)
+					_, _ = dst.WriteString(`<` + revKind + ` class="oox-rev-` + revKind + `"`)
+					if revAuthor != "" {
+						_, _ = dst.WriteString(` data-author="`)
+						_, _ = dst.WriteString(html.EscapeString(revAuthor))
+						_ = dst.WriteByte('"')
+					}
+					if revDate != "" {
+						_, _ = dst.WriteString(` datetime="`)
+						_, _ = dst.WriteString(html.EscapeString(revDate))
+						_ = dst.WriteByte('"')
+					}
+					_ = dst.WriteByte('>')
 				}
-				_ = dst.WriteByte('>')
-			}
-			if st.Len() > 0 {
-				_, _ = dst.WriteString(`<span style="`)
-				_, _ = dst.WriteString(st.String())
-				_, _ = dst.WriteString(`">`)
-			}
-			emitBold := effBold && !inHeading
-			if emitBold {
-				_, _ = dst.WriteString(`<strong>`)
-			}
-			if effItalic {
-				_, _ = dst.WriteString(`<em>`)
-			}
-			if effUnderline {
-				_, _ = dst.WriteString(`<u>`)
-			}
-			if effStrike {
-				_, _ = dst.WriteString(`<s>`)
-			}
-			if run.Superscript {
-				_, _ = dst.WriteString(`<sup>`)
-			}
-			if run.Subscript {
-				_, _ = dst.WriteString(`<sub>`)
-			}
-			escapedText := html.EscapeString(resolvedText)
-			hasSpaceDecor := effUnderline || effStrike || (run.Highlight != nil && run.Highlight.A > 0) || (run.Shading != nil && run.Shading.A > 0)
-			if hasSpaceDecor && escapedText != "" && (strings.TrimSpace(escapedText) == "" || strings.Contains(escapedText, "  ")) {
-				escapedText = strings.ReplaceAll(escapedText, " ", "\u00A0")
-			}
-			_, _ = dst.WriteString(strings.ReplaceAll(escapedText, "\n", "<br>"))
-			if run.Subscript {
-				_, _ = dst.WriteString(`</sub>`)
-			}
-			if run.Superscript {
-				_, _ = dst.WriteString(`</sup>`)
-			}
-			if effStrike {
-				_, _ = dst.WriteString(`</s>`)
-			}
-			if effUnderline {
-				_, _ = dst.WriteString(`</u>`)
-			}
-			if effItalic {
-				_, _ = dst.WriteString(`</em>`)
-			}
-			if emitBold {
-				_, _ = dst.WriteString(`</strong>`)
-			}
-			if st.Len() > 0 {
-				_, _ = dst.WriteString(`</span>`)
-			}
-			if revKind != "" {
-				_, _ = dst.WriteString(`</` + revKind + `>`)
-			}
-			if href != "" {
-				_, _ = dst.WriteString(`</a>`)
+				if st.Len() > 0 {
+					_, _ = dst.WriteString(`<span style="`)
+					_, _ = dst.WriteString(st.String())
+					_, _ = dst.WriteString(`">`)
+				}
+				emitBold := effBold && !inHeading
+				if emitBold {
+					_, _ = dst.WriteString(`<strong>`)
+				}
+				if effItalic {
+					_, _ = dst.WriteString(`<em>`)
+				}
+				if effUnderline {
+					_, _ = dst.WriteString(`<u>`)
+				}
+				if effStrike {
+					_, _ = dst.WriteString(`<s>`)
+				}
+				if run.Superscript {
+					_, _ = dst.WriteString(`<sup>`)
+				}
+				if run.Subscript {
+					_, _ = dst.WriteString(`<sub>`)
+				}
+				escapedText := html.EscapeString(resolvedText)
+				if hasSpaceDecor {
+					escapedText = htmlPreserveDecorSpaces(escapedText)
+				}
+				_, _ = dst.WriteString(strings.ReplaceAll(escapedText, "\n", "<br>"))
+				if run.Subscript {
+					_, _ = dst.WriteString(`</sub>`)
+				}
+				if run.Superscript {
+					_, _ = dst.WriteString(`</sup>`)
+				}
+				if effStrike {
+					_, _ = dst.WriteString(`</s>`)
+				}
+				if effUnderline {
+					_, _ = dst.WriteString(`</u>`)
+				}
+				if effItalic {
+					_, _ = dst.WriteString(`</em>`)
+				}
+				if emitBold {
+					_, _ = dst.WriteString(`</strong>`)
+				}
+				if st.Len() > 0 {
+					_, _ = dst.WriteString(`</span>`)
+				}
+				if revKind != "" {
+					_, _ = dst.WriteString(`</` + revKind + `>`)
+				}
+				if href != "" {
+					_, _ = dst.WriteString(`</a>`)
+				}
 			}
 		}
 		if (run.IsFootnoteRef || run.FootnoteID > 0) && run.FootnoteID > 0 {
@@ -6435,7 +6455,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 		return nil
 	}
 	renderRuns = func(dst *bufio.Writer, runs []WordRun, singleImageOnly, inHeading bool, pStyleID string) error {
-		for _, run := range runs {
+		for ri, run := range runs {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -6443,7 +6463,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 				markRunImages(run)
 				continue
 			}
-			if err := renderOneRunInline(dst, run, singleImageOnly, inHeading, pStyleID, dst); err != nil {
+			if err := renderOneRunInline(dst, run, singleImageOnly, inHeading, pStyleID, dst, runListHasFollowingContent(runs, ri)); err != nil {
 				return err
 			}
 		}
@@ -6837,7 +6857,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 				pOpen = false
 			}
 		}
-		for _, run := range runs {
+		for ri, run := range runs {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -6845,11 +6865,12 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 				markRunImages(run)
 				continue
 			}
+			hasFollow := runListHasFollowingContent(runs, ri)
 			if htmlDocxRunIsBlock(run) {
 				var inBuf, blkBuf bytes.Buffer
 				inW := bufio.NewWriter(&inBuf)
 				blkW := bufio.NewWriter(&blkBuf)
-				if err := renderOneRunInline(inW, run, false, false, pStyleID, blkW); err != nil {
+				if err := renderOneRunInline(inW, run, false, false, pStyleID, blkW, hasFollow); err != nil {
 					return err
 				}
 				_ = inW.Flush()
@@ -6868,7 +6889,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 				continue
 			}
 			openP()
-			if err := renderOneRunInline(dst, run, false, false, pStyleID, dst); err != nil {
+			if err := renderOneRunInline(dst, run, false, false, pStyleID, dst, hasFollow); err != nil {
 				return err
 			}
 		}
@@ -7012,7 +7033,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 					}
 					_ = dst.WriteByte('>')
 					emitBookmarks(dst)
-					for _, run := range p.Runs {
+					for ri, run := range p.Runs {
 						if err := ctx.Err(); err != nil {
 							return err
 						}
@@ -7020,7 +7041,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 							markRunImages(run)
 							continue
 						}
-						if err := renderOneRunInline(dst, run, false, true, p.StyleID, postW); err != nil {
+						if err := renderOneRunInline(dst, run, false, true, p.StyleID, postW, runListHasFollowingContent(p.Runs, ri)); err != nil {
 							return err
 						}
 					}
@@ -10792,6 +10813,40 @@ func buildHTMLFlowSnapshot(ctx context.Context, rd *Reader, effFonts *fontCatalo
 		}
 	}
 	return snap, nil
+}
+
+// htmlPreserveDecorSpaces 保留带装饰文本的首尾与连续空白防HTML折叠同时允许普通词间单空格自然折行
+// 入参: s 已转义的待输出HTML文本
+// 返回: string 空格保真处理后的HTML文本
+func htmlPreserveDecorSpaces(s string) string {
+	if s == "" || strings.IndexByte(s, ' ') < 0 {
+		return s
+	}
+	if strings.TrimSpace(s) == "" {
+		return strings.ReplaceAll(s, " ", "\u00A0")
+	}
+	leadEnd := 0
+	for leadEnd < len(s) && s[leadEnd] == ' ' {
+		leadEnd++
+	}
+	trailStart := len(s)
+	for trailStart > leadEnd && s[trailStart-1] == ' ' {
+		trailStart--
+	}
+	var sb strings.Builder
+	sb.Grow(len(s) + 8)
+	for i := 0; i < len(s); i++ {
+		if s[i] != ' ' {
+			sb.WriteByte(s[i])
+			continue
+		}
+		if i < leadEnd || i >= trailStart || (i > 0 && (s[i-1] == ' ' || s[i-1] == '\n')) || (i+1 < len(s) && s[i+1] == '\n') {
+			sb.WriteString("\u00A0")
+		} else {
+			sb.WriteByte(' ')
+		}
+	}
+	return sb.String()
 }
 
 // beginItem 维护符合HTML5规范的多级嵌套列表栈，按ListID/样式/自定义start开闭列表并将子列表嵌套在父li内

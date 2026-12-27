@@ -6176,13 +6176,6 @@ func docxParseSignatureLineAttrs(sc *xmlScanner) *WordSignatureLine {
 	return sl
 }
 
-// docxExpandAltChunkDataWithLimit 在继承嵌套深度与总字节预算约束下自动展开altChunk内嵌的子DOCX、HTML或纯文本
-// 入参: data altChunk原始字节载荷, contentType OPC内容类型, partPath 部件路径, altDepth 当前altChunk嵌套深度, parseDepth 继承的解析器递归深度, budget 剩余字节预算指针（nil表示不限）
-// 返回: []WordBlock 展开后的块列表
-func docxExpandAltChunkDataWithLimit(data []byte, contentType, partPath string, altDepth, parseDepth int, budget *int64) []WordBlock {
-	return docxExpandAltChunkDataWithOptions(data, contentType, partPath, altDepth, parseDepth, budget, docxMaxAltChunkDepth, docxMaxParseDepth, nil)
-}
-
 // docxExpandAltChunkDataWithOptions 携带显式深度上限与父容器配置展开altChunk（深度上限<=0或budget==nil表示不限，触限时通过父容器Warning发出诊断告警）
 // 入参: data altChunk原始字节载荷, contentType OPC内容类型, partPath 部件路径, altDepth 当前altChunk嵌套深度, parseDepth 继承的解析器递归深度, budget 剩余字节预算指针（nil表示不限）, maxAltDepth 最大altChunk嵌套深度（<=0不限）, maxParseDepth 最大解析递归深度（<=0不限）, parentPkg 父OPC容器包
 // 返回: []WordBlock 展开后的块列表

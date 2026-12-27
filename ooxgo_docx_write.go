@@ -4450,15 +4450,17 @@ func docxMergeSettingsXMLWithRel(orig []byte, d *WordDocument, evenOdd, gutterTo
 		return docxBuildSettingsXMLDocWithRel(d, evenOdd, gutterTop, addExtRel)
 	}
 	replaceTags := map[string]bool{
-		"writeProtection":        true,
-		"documentProtection":     true,
-		"mirrorMargins":          true,
-		"gutterAtTop":            true,
-		"evenAndOddHeaders":      true,
-		"trackRevisions":         true,
-		"updateFields":           true,
-		"defaultTabStop":         true,
-		"displayBackgroundShape": true,
+		"writeProtection":            true,
+		"documentProtection":         true,
+		"mirrorMargins":              true,
+		"bordersDoNotSurroundHeader": true,
+		"bordersDoNotSurroundFooter": true,
+		"gutterAtTop":                true,
+		"evenAndOddHeaders":          true,
+		"trackRevisions":             true,
+		"updateFields":               true,
+		"defaultTabStop":             true,
+		"displayBackgroundShape":     true,
 	}
 	if d != nil {
 		replaceTags["autoHyphenation"] = true
@@ -4563,7 +4565,7 @@ func docxMergeSettingsXMLWithRel(orig []byte, d *WordDocument, evenOdd, gutterTo
 		tail = orig[rootCloseStart:]
 	}
 	var genBuf bytes.Buffer
-	docxWriteSettingsBodyNodesWithRel(&genBuf, d, evenOdd, gutterTop, false, addExtRel)
+	docxWriteSettingsBodyNodesWithRel(&genBuf, d, evenOdd, gutterTop, false, d != nil && d.compatModified, addExtRel)
 	genBytes := genBuf.Bytes()
 	if len(genBytes) > 0 {
 		var wrap bytes.Buffer
@@ -4650,8 +4652,8 @@ func docxMergeSettingsXMLWithRel(orig []byte, d *WordDocument, evenOdd, gutterTo
 }
 
 // docxWriteSettingsBodyNodesWithRel 按ECMA-376 CT_Settings严格顺序序列化settings.xml主体子节点并支持通过外部关系回调写出mailMerge数据源r:id引用
-// 入参: b 目标字节缓冲区, d 文档对象, evenOdd 是否启用奇偶页不同页眉页脚, gutterTop 装订线是否置于页顶, writeCompat 是否附加默认zoom与compat节点, addExtRel 可选外部关系注册回调
-func docxWriteSettingsBodyNodesWithRel(b *bytes.Buffer, d *WordDocument, evenOdd, gutterTop, writeCompat bool, addExtRel func(relType, target string) string) {
+// 入参: b 目标字节缓冲区, d 文档对象, evenOdd 是否启用奇偶页不同页眉页脚, gutterTop 装订线是否置于页顶, writeDefaults 是否附加默认zoom与扩展节点, writeCompat 是否写出compat兼容节点, addExtRel 可选外部关系注册回调
+func docxWriteSettingsBodyNodesWithRel(b *bytes.Buffer, d *WordDocument, evenOdd, gutterTop, writeDefaults, writeCompat bool, addExtRel func(relType, target string) string) {
 	if d != nil && d.Protection != nil {
 		pr := d.Protection
 		if pr.WriteProtect || pr.WriteProtectRecommended || len(pr.WriteHash.Hash) > 0 || pr.WriteHash.LegacyXOR != 0 || len(pr.WritePassword) > 0 {
@@ -4669,7 +4671,7 @@ func docxWriteSettingsBodyNodesWithRel(b *bytes.Buffer, d *WordDocument, evenOdd
 			b.WriteString(`/>`)
 		}
 	}
-	if writeCompat {
+	if writeDefaults {
 		b.WriteString(`<w:zoom w:percent="100"/>`)
 	}
 	if d != nil && d.DisplayBackgroundShape != nil {
@@ -4689,6 +4691,12 @@ func docxWriteSettingsBodyNodesWithRel(b *bytes.Buffer, d *WordDocument, evenOdd
 	}
 	if d != nil && d.MirrorMargins {
 		b.WriteString(`<w:mirrorMargins/>`)
+	}
+	if d != nil && d.compatBordersDoNotSurroundHeader {
+		b.WriteString(`<w:bordersDoNotSurroundHeader/>`)
+	}
+	if d != nil && d.compatBordersDoNotSurroundFooter {
+		b.WriteString(`<w:bordersDoNotSurroundFooter/>`)
 	}
 	if gutterTop {
 		b.WriteString(`<w:gutterAtTop/>`)
@@ -4853,12 +4861,6 @@ func docxWriteSettingsBodyNodesWithRel(b *bytes.Buffer, d *WordDocument, evenOdd
 			if d.compatNoColumnBalance {
 				b.WriteString(`<w:noColumnBalance/>`)
 			}
-			if d.compatBordersDoNotSurroundHeader {
-				b.WriteString(`<w:bordersDoNotSurroundHeader/>`)
-			}
-			if d.compatBordersDoNotSurroundFooter {
-				b.WriteString(`<w:bordersDoNotSurroundFooter/>`)
-			}
 			if d.compatAdjustLineHeightInTable {
 				b.WriteString(`<w:adjustLineHeightInTable/>`)
 			}
@@ -4895,11 +4897,11 @@ func docxWriteSettingsBodyNodesWithRel(b *bytes.Buffer, d *WordDocument, evenOdd
 			if d.compatLayoutTableRowsApart {
 				b.WriteString(`<w:layoutTableRowsApart/>`)
 			}
-			if d.compatWrapTrailSpaces {
-				b.WriteString(`<w:wrapTrailSpaces/>`)
-			}
 			if d.compatUlTrailSpace {
 				b.WriteString(`<w:ulTrailSpace/>`)
+			}
+			if d.compatWrapTrailSpaces {
+				b.WriteString(`<w:wrapTrailSpaces/>`)
 			}
 			if d.compatNoLeading {
 				b.WriteString(`<w:noLeading/>`)
@@ -4962,7 +4964,7 @@ func docxWriteSettingsBodyNodesWithRel(b *bytes.Buffer, d *WordDocument, evenOdd
 			}
 		}
 		b.WriteString(`</w:compat>`)
-		if d != nil && d.footnoteColumns > 0 {
+		if writeDefaults && d != nil && d.footnoteColumns > 0 {
 			b.WriteString(`<w15:footnoteColumns w:val="`)
 			docxWriteInt(b, int64(d.footnoteColumns))
 			b.WriteString(`"/>`)
@@ -5012,7 +5014,7 @@ func docxWriteSettingsBodyNodesWithRel(b *bytes.Buffer, d *WordDocument, evenOdd
 		}
 		b.WriteString(`/>`)
 	}
-	if d != nil && len(d.rawSettingsExtXML) > 0 && writeCompat {
+	if d != nil && len(d.rawSettingsExtXML) > 0 && writeDefaults {
 		b.Write(d.rawSettingsExtXML)
 	}
 }
@@ -5169,7 +5171,7 @@ func docxBuildSettingsXMLDocWithRel(d *WordDocument, evenOdd, gutterTop bool, ad
 		b.WriteString(`" xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml`)
 	}
 	b.WriteString(`">`)
-	docxWriteSettingsBodyNodesWithRel(&b, d, evenOdd, gutterTop, true, addExtRel)
+	docxWriteSettingsBodyNodesWithRel(&b, d, evenOdd, gutterTop, true, true, addExtRel)
 	b.WriteString(`</w:settings>`)
 	return b.Bytes()
 }

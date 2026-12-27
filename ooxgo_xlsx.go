@@ -31766,6 +31766,9 @@ func (wb *Workbook) LayoutWithOptions(ctx context.Context, renderOpts SheetRende
 	fonts := cfg.sharedFonts
 	if fonts == nil && cfg.fontCache != nil {
 		fonts = cfg.fontCache.catalogFor(cfg.warning)
+		if fonts == nil {
+			return nil, os.ErrClosed
+		}
 	}
 	if fonts == nil {
 		fonts = newFontCatalogWithOptions(cfg.fontOpts, cfg.warning)

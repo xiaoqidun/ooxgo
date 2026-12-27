@@ -6257,13 +6257,6 @@ func pptxShouldPreserveAC(raw []byte) bool {
 	return pptxScanACPreserve(raw, true)
 }
 
-// pptxScanShapeTreeContentDepth 带深度保护扫描容器内所有图形树子元素并追加至elems，返回是否产出有效元素
-// 入参: sc 指向容器起始标签的XML扫描器, partPath 所属源部件路径, elems 接收原始元素的切片指针, nestDepth 当前组合与MC嵌套深度
-// 返回: bool 本次扫描是否新增有效元素
-func pptxScanShapeTreeContentDepth(sc *xmlScanner, partPath string, elems *[]*pptxRawElement, nestDepth int) bool {
-	return pptxScanShapeTreeContentDepthWithLimits(sc, partPath, elems, nestDepth, nil)
-}
-
 // pptxScanShapeTreeContentDepthWithLimits 在给定PPTX限额下扫描容器内所有图形树子元素并追加至elems
 // 入参: sc 指向容器起始标签的XML扫描器, partPath 所属源部件路径, elems 接收原始元素的切片指针, nestDepth 当前组合与MC嵌套深度, lim PPTX限额控制对象
 // 返回: bool 本次扫描是否新增有效元素
@@ -7698,13 +7691,6 @@ func pptxScanTableCellProps(sc *xmlScanner, tc *pptxRawTableCell) {
 	}
 }
 
-// pptxScanGroupElementDepth 带深度保护递归扫描<p:grpSp>组合节点及子元素树（含AlternateContent）
-// 入参: sc 指向grpSp起始标签的XML扫描器, partPath 所属源部件路径, nestDepth 当前组合嵌套深度
-// 返回: *pptxRawElement 解析后的原始组合元素，超深时返回nil
-func pptxScanGroupElementDepth(sc *xmlScanner, partPath string, nestDepth int) *pptxRawElement {
-	return pptxScanGroupElementDepthWithLimits(sc, partPath, nestDepth, nil)
-}
-
 // pptxScanGroupElementDepthWithLimits 在给定PPTX限额下递归扫描<p:grpSp>组合节点及子元素树
 // 入参: sc 指向grpSp起始标签的XML扫描器, partPath 所属源部件路径, nestDepth 当前组合嵌套深度, lim PPTX限额控制对象
 // 返回: *pptxRawElement 解析后的原始组合元素，超深时返回nil
@@ -7820,12 +7806,6 @@ func pptxCollectPlaceholdersWithLimits(elems []*pptxRawElement, out *[]*pptxRawE
 	pptxCollectPlaceholdersInGroupWithLimits(elems, nil, out, 0, lim)
 }
 
-// pptxCollectPlaceholdersInGroup 在可选父组合坐标系下带深度上限递归收集占位符模板并复合多层嵌套组合变换
-// 入参: elems 原始元素指针切片, parentGrp 父组合变换信息，顶级调用传nil, out 接收占位符模板的切片指针, depth 当前递归深度
-func pptxCollectPlaceholdersInGroup(elems []*pptxRawElement, parentGrp *dmlTransform, out *[]*pptxRawElement, depth int) {
-	pptxCollectPlaceholdersInGroupWithLimits(elems, parentGrp, out, depth, nil)
-}
-
 // pptxCollectPlaceholdersInGroupWithLimits 在给定PPTX限额与父组合坐标系下递归收集占位符模板
 // 入参: elems 原始元素指针切片, parentGrp 父组合变换信息，顶级调用传nil, out 接收占位符模板的切片指针, depth 当前递归深度, lim PPTX限额控制对象
 func pptxCollectPlaceholdersInGroupWithLimits(elems []*pptxRawElement, parentGrp *dmlTransform, out *[]*pptxRawElement, depth int, lim *pptxParseLimits) {
@@ -7876,13 +7856,6 @@ func pptxCollectPlaceholdersInGroupWithLimits(elems []*pptxRawElement, parentGrp
 			pptxCollectPlaceholdersInGroupWithLimits(el.children, grpXF, out, depth+1, lim)
 		}
 	}
-}
-
-// pptxParseMasterXML 解析slideMaster*.xml母版配色映射、页眉页脚开关、背景、文本样式与占位符模板
-// 入参: data slideMaster XML字节, partPath 母版部件路径
-// 返回: *pptxMaster 解析后的母版数据指针
-func pptxParseMasterXML(data []byte, partPath string) *pptxMaster {
-	return pptxParseMasterXMLWithLimits(data, partPath, nil)
 }
 
 // pptxParseMasterXMLWithLimits 在给定PPTX限额下解析slideMaster*.xml母版配色映射、背景、文本样式、占位符与时间轴
@@ -7992,13 +7965,6 @@ func pptxParseMasterXMLWithLimits(data []byte, partPath string, lim *pptxParseLi
 	pptxTagElementsPartPath(m.elements, partPath)
 	pptxCollectPlaceholdersWithLimits(m.elements, &m.placeholders, lim)
 	return m
-}
-
-// pptxParseLayoutXML 解析slideLayout*.xml版式背景、颜色覆盖、页眉页脚开关、母版显隐与占位符模板
-// 入参: data slideLayout XML字节, partPath 版式部件路径
-// 返回: *pptxLayout 解析后的版式数据指针
-func pptxParseLayoutXML(data []byte, partPath string) *pptxLayout {
-	return pptxParseLayoutXMLWithLimits(data, partPath, nil)
 }
 
 // pptxParseLayoutXMLWithLimits 在给定PPTX限额下解析slideLayout*.xml版式背景、占位符与时间轴
@@ -17452,6 +17418,16 @@ func pptxStrokeIsVisible(st *SceneStroke) bool {
 	return st != nil && st.Paint.Kind != ScenePaintNone && st.Width > 0
 }
 
+// pptxNormCompound 将PPTX单线复合线型别名sng归一化为空串
+// 入参: c 原始复合线型标识
+// 返回: string 归一化后的复合线型标识
+func pptxNormCompound(c string) string {
+	if strings.EqualFold(c, "sng") {
+		return ""
+	}
+	return c
+}
+
 // pptxSameBorderStroke 判断两条PPTX表格边框描边样式是否完全一致以便合并为连续网格线
 // 入参: a 前一边框描边指针, b 后一边框描边指针
 // 返回: bool 两者是否可合并为同一连续描边路径
@@ -17459,7 +17435,7 @@ func pptxSameBorderStroke(a, b *SceneStroke) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	if a.Paint.Kind != ScenePaintSolid || a.Paint.Kind != b.Paint.Kind || a.Paint.Color != b.Paint.Color || a.Width != b.Width || a.Compound != b.Compound || a.Cap != b.Cap || a.Join != b.Join || a.MiterLimit != b.MiterLimit || a.DashOffset != b.DashOffset || len(a.Dash) != len(b.Dash) {
+	if a.Paint.Kind != ScenePaintSolid || a.Paint.Kind != b.Paint.Kind || a.Paint.Color != b.Paint.Color || a.Width != b.Width || pptxNormCompound(a.Compound) != pptxNormCompound(b.Compound) || a.Cap != b.Cap || a.Join != b.Join || a.MiterLimit != b.MiterLimit || a.DashOffset != b.DashOffset || len(a.Dash) != len(b.Dash) {
 		return false
 	}
 	for i := range a.Dash {
@@ -17943,7 +17919,7 @@ func pptxRenderTableToSceneWithMatrices(scene *PageScene, fonts *fontCatalog, tb
 			}
 			x0 := physColX[c]
 			x1 := physColX[cEnd]
-			if len(b.stroke.Dash) == 0 && b.stroke.Compound == "" {
+			if len(b.stroke.Dash) == 0 && pptxNormCompound(b.stroke.Compound) == "" {
 				if extL := cornerVertHalfW(r, c); extL > 0 {
 					x0 -= extL
 				}
@@ -26875,8 +26851,8 @@ func (p *Presentation) directFontState() *pptxDirectFontState {
 
 // directFontCatalog 获取或按内嵌字体指纹重建并缓存内存直连渲染复用的字体目录
 // 入参: cfg 阅读器字体与诊断配置
-// 返回: *fontCatalog 可复用的并发安全字体目录
-func (p *Presentation) directFontCatalog(cfg readerConfig) *fontCatalog {
+// 返回: *fontCatalog 可复用的并发安全字体目录, error FontCache已关闭时返回os.ErrClosed
+func (p *Presentation) directFontCatalog(cfg readerConfig) (*fontCatalog, error) {
 	if cfg.sharedFonts != nil {
 		fonts := cfg.sharedFonts
 		for _, ef := range p.EmbeddedFonts {
@@ -26884,17 +26860,19 @@ func (p *Presentation) directFontCatalog(cfg readerConfig) *fontCatalog {
 				_ = fonts.registerEmbedded(ef.Family, ef.Style, ef.Data, "")
 			}
 		}
-		return fonts
+		return fonts, nil
 	}
 	if cfg.fontCache != nil {
-		if fonts := cfg.fontCache.catalogFor(cfg.warning); fonts != nil {
-			for _, ef := range p.EmbeddedFonts {
-				if len(ef.Data) > 0 && ef.Family != "" {
-					_ = fonts.registerEmbedded(ef.Family, ef.Style, ef.Data, "")
-				}
-			}
-			return fonts
+		fonts := cfg.fontCache.catalogFor(cfg.warning)
+		if fonts == nil {
+			return nil, os.ErrClosed
 		}
+		for _, ef := range p.EmbeddedFonts {
+			if len(ef.Data) > 0 && ef.Family != "" {
+				_ = fonts.registerEmbedded(ef.Family, ef.Style, ef.Data, "")
+			}
+		}
+		return fonts, nil
 	}
 	cacheable := cfg.fontOpts.Lookup == nil && len(cfg.fontOpts.FS) == 0 && cfg.warning == nil
 	if !cacheable {
@@ -26904,7 +26882,7 @@ func (p *Presentation) directFontCatalog(cfg readerConfig) *fontCatalog {
 				_ = fonts.registerEmbedded(ef.Family, ef.Style, ef.Data, "")
 			}
 		}
-		return fonts
+		return fonts, nil
 	}
 	fp := pptxDirectFontFingerprint(p.EmbeddedFonts, cfg.fontOpts)
 	st := p.directFontState()
@@ -26912,7 +26890,7 @@ func (p *Presentation) directFontCatalog(cfg readerConfig) *fontCatalog {
 	if st.init && st.cat != nil && st.fp == fp {
 		fonts := st.cat
 		st.mu.Unlock()
-		return fonts
+		return fonts, nil
 	}
 	st.mu.Unlock()
 	fonts := newFontCatalogWithOptions(cfg.fontOpts, cfg.warning)
@@ -26926,7 +26904,7 @@ func (p *Presentation) directFontCatalog(cfg readerConfig) *fontCatalog {
 	st.fp = fp
 	st.init = true
 	st.mu.Unlock()
-	return fonts
+	return fonts, nil
 }
 
 // PageScene 不经ZIP往返直接从内存Presentation构建指定0基页码的矢量PageScene（支持WithFonts/WithFontCache/WithSceneOutlineMode/WithWarning）
@@ -26945,7 +26923,10 @@ func (p *Presentation) PageScene(ctx context.Context, index int, opts ...ReaderO
 	cfg := applyReaderOptions(opts)
 	clear(cfg.password)
 	cfg.password = nil
-	fonts := p.directFontCatalog(cfg)
+	fonts, err := p.directFontCatalog(cfg)
+	if err != nil {
+		return nil, err
+	}
 	tblStyles := pptxBuildDirectTableStyleMap(p.TableStyles)
 	sc, err := pptxRenderDirectSlide(ctx, p, index, fonts, tblStyles, cfg.showComments)
 	if err != nil {
@@ -26973,7 +26954,10 @@ func (p *Presentation) Layout(ctx context.Context, opts ...ReaderOption) ([]*Pag
 	cfg := applyReaderOptions(opts)
 	clear(cfg.password)
 	cfg.password = nil
-	fonts := p.directFontCatalog(cfg)
+	fonts, err := p.directFontCatalog(cfg)
+	if err != nil {
+		return nil, err
+	}
 	tblStyles := pptxBuildDirectTableStyleMap(p.TableStyles)
 	materialize := cfg.sceneOutlineMode != SceneOutlineSkip
 	scenes := make([]*PageScene, 0, len(p.Slides))
@@ -27016,7 +27000,10 @@ func (p *Presentation) NotesPageScene(ctx context.Context, slideIdx int, opts ..
 	cfg := applyReaderOptions(opts)
 	clear(cfg.password)
 	cfg.password = nil
-	fonts := p.directFontCatalog(cfg)
+	fonts, err := p.directFontCatalog(cfg)
+	if err != nil {
+		return nil, err
+	}
 	tblStyles := pptxBuildDirectTableStyleMap(p.TableStyles)
 	slideScene, err := pptxRenderDirectSlide(ctx, p, slideIdx, fonts, tblStyles, cfg.showComments)
 	if err != nil {
@@ -27134,7 +27121,10 @@ func (p *Presentation) handoutPageSceneCore(ctx context.Context, slideIndices []
 	cfg := applyReaderOptions(opts)
 	clear(cfg.password)
 	cfg.password = nil
-	fonts := p.directFontCatalog(cfg)
+	fonts, err := p.directFontCatalog(cfg)
+	if err != nil {
+		return nil, err
+	}
 	tblStyles := pptxBuildDirectTableStyleMap(p.TableStyles)
 	if handoutPageNum < 1 {
 		handoutPageNum = 1

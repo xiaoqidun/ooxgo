@@ -952,14 +952,6 @@ func pptxStreamCollectOrphanParts(pkg *opcPackage, presPath string, liveSlots []
 	return orphans
 }
 
-// pptxStreamParseEmbeddedFontLst 解析XML片段中的<embeddedFontLst>全部字体家族与四字形关系ID列表
-// 入参: data 包含embeddedFontLst的XML字节
-// 返回: []pptxStreamEmbFontEntry 解析后的内嵌字体条目列表
-func pptxStreamParseEmbeddedFontLst(data []byte) []pptxStreamEmbFontEntry {
-	entries, _ := pptxStreamParseEmbeddedFontLstChecked(data, 0)
-	return entries
-}
-
 // pptxStreamParseEmbeddedFontLstChecked 经MCE预处理后解析XML片段中的<embeddedFontLst>并上报MCE错误
 // 入参: data 包含embeddedFontLst的XML字节, maxDepth 可选MCE最大嵌套深度（0默认，负值不限）
 // 返回: []pptxStreamEmbFontEntry 解析后的内嵌字体条目列表, error MCE校验或深度超限错误

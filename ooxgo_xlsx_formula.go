@@ -7987,13 +7987,6 @@ func xlsxChisqInv(p, df float64) (float64, bool) {
 	return x, true
 }
 
-// xlsxMatrixDetAbort 在支持维度保护与中止检测的前提下计算n×n实数方阵行列式
-// 入参: mat n×n实数方阵, abort 中止检测回调
-// 返回: float64 行列式值, bool 是否成功完成而未超限或中止
-func xlsxMatrixDetAbort(mat [][]float64, abort func() bool) (float64, bool) {
-	return xlsxMatrixDetAbortLimit(mat, xlsxMaxMatrixDim, abort)
-}
-
 // xlsxMatrixDetAbortLimit 在可配置维度上限与中止检测前提下计算n×n实数方阵行列式（maxDim<=0表示不限）
 // 入参: mat n×n实数方阵, maxDim 最大方阵维度上限, abort 中止检测回调
 // 返回: float64 行列式值, bool 是否成功完成而未超限或中止
@@ -8042,13 +8035,6 @@ func xlsxMatrixDetAbortLimit(mat [][]float64, maxDim int, abort func() bool) (fl
 		}
 	}
 	return det, true
-}
-
-// xlsxMatrixInverseAbort 在支持维度保护与中止检测的前提下计算n×n实数方阵逆矩阵
-// 入参: mat n×n实数方阵, abort 中止检测回调
-// 返回: [][]float64 逆矩阵, bool 矩阵是否可逆且未超限中止
-func xlsxMatrixInverseAbort(mat [][]float64, abort func() bool) ([][]float64, bool) {
-	return xlsxMatrixInverseAbortLimit(mat, xlsxMaxMatrixDim, abort)
 }
 
 // xlsxMatrixInverseAbortLimit 在可配置维度上限与中止检测前提下计算n×n实数方阵逆矩阵（maxDim<=0表示不限）
@@ -8112,13 +8098,6 @@ func xlsxMatrixInverseAbortLimit(mat [][]float64, maxDim int, abort func() bool)
 		inv[i] = append([]float64(nil), aug[i][n:]...)
 	}
 	return inv, true
-}
-
-// xlsxLinestSolveAbort 在支持维度保护与中止检测的前提下求解多元线性回归最小二乘参数
-// 入参: ys 因变量向量, xs 自变量矩阵, withConst 是否包含截距项, abort 中止检测回调
-// 返回: []float64 按Excel逆序排列的系数, []float64 对应标准误切片, [6]float64 统计量数组, string 错误码
-func xlsxLinestSolveAbort(ys []float64, xs [][]float64, withConst bool, abort func() bool) ([]float64, []float64, [6]float64, string) {
-	return xlsxLinestSolveAbortLimit(ys, xs, withConst, xlsxMaxMatrixDim, xlsxMaxArrayCells, abort)
 }
 
 // xlsxLinestSolveAbortLimit 在可配置维度、格数上限与中止检测前提下求解多元线性回归最小二乘参数（上限<=0表示不限）

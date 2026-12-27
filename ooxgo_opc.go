@@ -8779,13 +8779,6 @@ func deterministicOPCItemUUID(data []byte, schemaURIs []string) string {
 	)
 }
 
-// parseCustomXMLPropsStrict 严格解析customXml/itemProps*.xml中的ds:itemID与全部ds:schemaRef/@ds:uri并传播MCE校验与深度错误
-// 入参: data itemProps*.xml原始字节切片
-// 返回: string 数据存储项ID, []string 关联Schema URI列表, error MCE校验或超限错误
-func parseCustomXMLPropsStrict(data []byte) (string, []string, error) {
-	return parseCustomXMLPropsStrictWithDepth(data, 0)
-}
-
 // parseCustomXMLPropsStrictWithDepth 按指定深度上限严格解析customXml/itemProps*.xml并传播MCE校验与深度错误
 // 入参: data itemProps*.xml原始字节切片, maxDepth 最大嵌套深度上限（<0不限，0默认）
 // 返回: string 数据存储项ID, []string 关联Schema URI列表, error MCE校验或超限错误

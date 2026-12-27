@@ -5986,13 +5986,6 @@ func xlsxBuildPersonsXML(persons []WorkbookCommentPerson) []byte {
 	return append(buf, `</personList>`...)
 }
 
-// xlsxBuildThreadedCommentsXML 生成Office 365现代线程批注xl/threadedComments/threadedCommentN.xml并兜底避免GUID碰撞
-// 入参: comments 线程批注切片, personIDByAuthor 作者名至PersonID的映射, defaultDT 缺省时间戳（确定性写出模式固定值，空串回退当前UTC时间）
-// 返回: []byte 线程批注XML字节切片
-func xlsxBuildThreadedCommentsXML(comments []SheetComment, personIDByAuthor map[string]string, defaultDT string) []byte {
-	return xlsxBuildThreadedCommentsXMLWithUsed(comments, personIDByAuthor, defaultDT, nil, nil, nil, nil)
-}
-
 // xlsxBuildThreadedCommentsXMLWithUsed 在跨工作簿级已写出GUID集合与预留GUID集合约束下生成线程批注XML并同步重映射冲突回复链
 // 入参: comments 线程批注切片, personIDByAuthor 作者名至PersonID的映射, defaultDT 缺省时间戳, emittedGUIDs 跨工作簿已写出GUID集合(可为nil), reservedGUIDs 跨工作簿预留GUID集合(可为nil), nextCIDSeq 跨工作簿批注序号指针(可为nil), nextMIDSeq 跨工作簿提及序号指针(可为nil)
 // 返回: []byte 线程批注XML字节切片
