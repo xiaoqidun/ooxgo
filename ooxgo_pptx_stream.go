@@ -101,6 +101,7 @@ type PresentationStreamWriter struct {
 	tplUsedSlideIDs        map[int64]bool
 	tplOrigSlideNorms      map[string]bool
 	tplMaxThemeNum         int
+	nextThemeOverrideIdx   int
 	tplNextMasterNum       int
 	tplNextLayoutNum       int
 	tplNextMasterID        int64
@@ -229,7 +230,11 @@ func NewPresentationStreamWriterFromReader(w io.Writer, src *Reader, opts ...Wri
 	if err != nil {
 		return nil, err
 	}
-	if !pptxIsPresentationRootXML(origPresXML) {
+	presScanXML, err := prov.pkg.readXMLPartMCE(presPath)
+	if err != nil {
+		return nil, err
+	}
+	if !pptxIsPresentationRootXML(presScanXML) {
 		return nil, fmt.Errorf("%w: template main part is not a presentation", ErrUnsupportedFormat)
 	}
 	presCT := prov.pkg.contentType(presPath)
@@ -276,6 +281,7 @@ func NewPresentationStreamWriterFromReader(w io.Writer, src *Reader, opts ...Wri
 	nextNotesNum := 1
 	nextPresRID := 1
 	maxThemeNum := 0
+	maxThemeOverrideNum := 0
 	nextMasterNum := 1
 	nextLayoutNum := 1
 	var nextMasterID int64 = 2147483648
@@ -313,6 +319,10 @@ func NewPresentationStreamWriterFromReader(w io.Writer, src *Reader, opts ...Wri
 			if n := extractTrailingNum(base, "notesslide"); n >= nextNotesNum {
 				nextNotesNum = n + 1
 			}
+		case strings.HasPrefix(relLow, "theme/themeoverride") && strings.HasSuffix(low, ".xml"):
+			if n := extractTrailingNum(base, "themeoverride"); n > maxThemeOverrideNum {
+				maxThemeOverrideNum = n
+			}
 		case strings.HasPrefix(relLow, "theme/theme") && !strings.HasPrefix(relLow, "theme/themeoverride") && strings.HasSuffix(low, ".xml"):
 			if n := extractTrailingNum(base, "theme"); n > maxThemeNum {
 				maxThemeNum = n
@@ -328,6 +338,10 @@ func NewPresentationStreamWriterFromReader(w io.Writer, src *Reader, opts ...Wri
 			}
 		}
 	}
+	if maxThemeOverrideNum > wctx.themeOvrSeq {
+		wctx.themeOvrSeq = maxThemeOverrideNum
+	}
+	nextThemeOverrideIdx := wctx.themeOvrSeq + 1
 	sort.Strings(layoutParts)
 	sampleSlidePart := presDir + "slides/slide1.xml"
 	defaultLayout := "../slideLayouts/slideLayout1.xml"
@@ -337,14 +351,27 @@ func NewPresentationStreamWriterFromReader(w io.Writer, src *Reader, opts ...Wri
 			defaultLayout = relTgt
 		}
 		if mp := pptxFindRelBySuffix(prov.pkg, lp, pptxRelTypeSlideMaster, "/slideMaster"); mp != "" {
-			if m, merr := prov.pptxLoadMaster(mp); merr == nil && m != nil && len(m.clrMap) > 0 {
+			m, merr := prov.pptxLoadMaster(mp)
+			if merr != nil && pptxIsFatalPartErr(merr, prov.strict) {
+				sink.Abort()
+				return nil, merr
+			}
+			if merr == nil && m != nil && len(m.clrMap) > 0 {
 				if wctx.layoutMasterClrMap == nil {
 					wctx.layoutMasterClrMap = make(map[string]map[string]string)
 				}
 				wctx.layoutMasterClrMap[normalizeOPCPartName(lp)] = m.clrMap
 			}
 		}
-		if raw, rerr := prov.pkg.readPart(lp); rerr == nil && len(raw) > 0 {
+		raw, rerr := prov.pkg.readXMLPartMCE(lp)
+		if rerr != nil {
+			if pptxIsFatalPartErr(rerr, prov.strict) {
+				sink.Abort()
+				return nil, rerr
+			}
+			continue
+		}
+		if len(raw) > 0 {
 			sc := newXMLScanner(raw)
 			for sc.next() {
 				if sc.kind != xmlStart && sc.kind != xmlSelfClose {
@@ -401,7 +428,7 @@ func NewPresentationStreamWriterFromReader(w io.Writer, src *Reader, opts ...Wri
 	curSecIdx := -1
 	inCustShow := false
 	curShowIdx := -1
-	psc := newXMLScanner(origPresXML)
+	psc := newXMLScanner(presScanXML)
 	for psc.next() {
 		switch psc.kind {
 		case xmlStart, xmlSelfClose:
@@ -632,6 +659,7 @@ func NewPresentationStreamWriterFromReader(w io.Writer, src *Reader, opts ...Wri
 		tplUsedSlideIDs:      usedSlideIDs,
 		tplOrigSlideNorms:    origSlideNorms,
 		tplMaxThemeNum:       maxThemeNum,
+		nextThemeOverrideIdx: nextThemeOverrideIdx,
 		tplNextMasterNum:     nextMasterNum,
 		tplNextLayoutNum:     nextLayoutNum,
 		tplNextMasterID:      nextMasterID,
@@ -756,11 +784,12 @@ func pptxStreamScanXMLPartRunes(data []byte, isChart bool, used map[rune]bool) {
 	}
 }
 
-// pptxStreamCollectTemplateRunes 从模板保留的幻灯片、母版、版式、备注、图表、SmartArt与批注部件提取全部用字以防止流式子集化漏字
+// pptxStreamCollectTemplateRunes 从模板保留的幻灯片、母版、版式、备注、图表、SmartArt与批注部件提取全部用字以防止流式子集化漏字，并向上传播MCE致命错误
 // 入参: pkg 模板OPC包, presPath 演示文稿主部件路径, slots 当前逻辑幻灯片槽位列表, orphans 被排除的孤儿部件集合, used 目标用字集合
-func pptxStreamCollectTemplateRunes(pkg *opcPackage, presPath string, slots []pptxStreamSlideSlot, orphans map[string]bool, used map[rune]bool) {
+// 返回: error MCE校验或深度超限致命错误
+func pptxStreamCollectTemplateRunes(pkg *opcPackage, presPath string, slots []pptxStreamSlideSlot, orphans map[string]bool, used map[rune]bool) error {
 	if pkg == nil || used == nil {
-		return
+		return nil
 	}
 	var queue []string
 	for _, sl := range slots {
@@ -810,7 +839,15 @@ func pptxStreamCollectTemplateRunes(pkg *opcPackage, presPath string, slots []pp
 				strings.HasPrefix(relNorm, "diagrams/") ||
 				strings.HasPrefix(relNorm, "comments/")
 			if isTextPart {
-				if data, err := pkg.readXMLPartMCE(cur); err == nil && len(data) > 0 {
+				data, err := pkg.readXMLPartMCE(cur)
+				if err != nil {
+					if !errors.Is(err, ErrPartNotFound) {
+						pkg.warn("parse", "mcePreprocessFailed", cur, err.Error())
+						if errors.Is(err, ErrUnsupportedFormat) || errors.Is(err, ErrLimitExceeded) {
+							return err
+						}
+					}
+				} else if len(data) > 0 {
 					pptxStreamScanXMLPartRunes(data, isChart, used)
 				}
 			}
@@ -829,6 +866,7 @@ func pptxStreamCollectTemplateRunes(pkg *opcPackage, presPath string, slots []pp
 			}
 		}
 	}
+	return nil
 }
 
 // pptxStreamCollectOrphanParts 计算被删除或被替换模板幻灯片独占的孤儿部件集合（不误删被存活幻灯片、母版或版式共享引用的部件）
@@ -918,11 +956,29 @@ func pptxStreamCollectOrphanParts(pkg *opcPackage, presPath string, liveSlots []
 // 入参: data 包含embeddedFontLst的XML字节
 // 返回: []pptxStreamEmbFontEntry 解析后的内嵌字体条目列表
 func pptxStreamParseEmbeddedFontLst(data []byte) []pptxStreamEmbFontEntry {
+	entries, _ := pptxStreamParseEmbeddedFontLstChecked(data, 0)
+	return entries
+}
+
+// pptxStreamParseEmbeddedFontLstChecked 经MCE预处理后解析XML片段中的<embeddedFontLst>并上报MCE错误
+// 入参: data 包含embeddedFontLst的XML字节, maxDepth 可选MCE最大嵌套深度（0默认，负值不限）
+// 返回: []pptxStreamEmbFontEntry 解析后的内嵌字体条目列表, error MCE校验或深度超限错误
+func pptxStreamParseEmbeddedFontLstChecked(data []byte, maxDepth int) ([]pptxStreamEmbFontEntry, error) {
 	if len(data) == 0 {
-		return nil
+		return nil, nil
+	}
+	var processed []byte
+	var err error
+	if maxDepth != 0 {
+		processed, err = preprocessMCEXML(data, mceWithMaxDepth(maxDepth))
+	} else {
+		processed, err = preprocessMCEXML(data)
+	}
+	if err != nil {
+		return nil, err
 	}
 	var out []pptxStreamEmbFontEntry
-	sc := newXMLScanner(data)
+	sc := newXMLScanner(processed)
 	inList := false
 	listDepth := 0
 	inFont := false
@@ -996,23 +1052,33 @@ func pptxStreamParseEmbeddedFontLst(data []byte) []pptxStreamEmbFontEntry {
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
 // pptxStreamMergeEmbeddedFontsXML 将模板原有<embeddedFontLst>与本会话新增内嵌字体按家族样式增量合并并计算被取代的旧字体关系与孤儿部件
 // 入参: tplPkg 模板OPC包, presPart 演示文稿主部件路径, origPresXML 原presentation.xml字节, newEmbFontXML 本会话新写出的embeddedFontLst字节
-// 返回: []byte 合并后的embeddedFontLst字节, map[string]bool 应从presentation.xml.rels剔除的旧字体rId集合, []string 可安全清理的旧孤儿字体规范化路径列表
-func pptxStreamMergeEmbeddedFontsXML(tplPkg *opcPackage, presPart string, origPresXML, newEmbFontXML []byte) ([]byte, map[string]bool, []string) {
+// 返回: []byte 合并后的embeddedFontLst字节, map[string]bool 应从presentation.xml.rels剔除的旧字体rId集合, []string 可安全清理的旧孤儿字体规范化路径列表, error MCE预处理错误
+func pptxStreamMergeEmbeddedFontsXML(tplPkg *opcPackage, presPart string, origPresXML, newEmbFontXML []byte) ([]byte, map[string]bool, []string, error) {
 	if len(newEmbFontXML) == 0 {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
-	origEntries := pptxStreamParseEmbeddedFontLst(origPresXML)
+	maxDepth := 0
+	if tplPkg != nil {
+		maxDepth = tplPkg.maxDepth
+	}
+	origEntries, err := pptxStreamParseEmbeddedFontLstChecked(origPresXML, maxDepth)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	if len(origEntries) == 0 {
-		return newEmbFontXML, nil, nil
+		return newEmbFontXML, nil, nil, nil
 	}
-	newEntries := pptxStreamParseEmbeddedFontLst(newEmbFontXML)
+	newEntries, err := pptxStreamParseEmbeddedFontLstChecked(newEmbFontXML, maxDepth)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	if len(newEntries) == 0 {
-		return newEmbFontXML, nil, nil
+		return newEmbFontXML, nil, nil, nil
 	}
 	merged := make([]pptxStreamEmbFontEntry, len(origEntries))
 	copy(merged, origEntries)
@@ -1102,7 +1168,7 @@ func pptxStreamMergeEmbeddedFontsXML(tplPkg *opcPackage, presPart string, origPr
 		buf = append(buf, `</p:embeddedFont>`...)
 	}
 	buf = append(buf, `</p:embeddedFontLst>`...)
-	return buf, deadRIDs, orphanParts
+	return buf, deadRIDs, orphanParts, nil
 }
 
 // pptxStreamAllocNextPartRID 扫描源包指定部件的已有关系表并分配不冲突的下一关系ID
@@ -1256,8 +1322,16 @@ func pptxStreamCopyPreservedPartsContext(ctx context.Context, sw *opcStreamWrite
 			continue
 		}
 		if sw.hasProps && (norm == "docprops/custom.xml" || (customNorm != "" && norm == customNorm)) {
-			if raw, rerr := srcPkg.readPart(part); rerr == nil && len(raw) > 0 {
-				sw.props.Custom = mergeCustomPropsWithLabels(parseCustomPropsXML(raw), true, sw.props.Custom, nil)
+			raw, rerr := srcPkg.readXMLPartMCE(part)
+			if rerr != nil && !errors.Is(rerr, ErrPartNotFound) {
+				return rerr
+			}
+			if rerr == nil && len(raw) > 0 {
+				cp, cerr := parseCustomPropsXMLStrictWithDepth(raw, srcPkg.maxDepth)
+				if cerr != nil {
+					return cerr
+				}
+				sw.props.Custom = mergeCustomPropsWithLabels(cp, true, sw.props.Custom, nil)
 			}
 			continue
 		}
@@ -1360,8 +1434,16 @@ func pptxStreamCopyPreservedPartsTransitionalContext(ctx context.Context, sw *op
 			continue
 		}
 		if sw.hasProps && (norm == "docprops/custom.xml" || (customNorm != "" && norm == customNorm)) {
-			if raw, rerr := srcPkg.readPart(part); rerr == nil && len(raw) > 0 {
-				sw.props.Custom = mergeCustomPropsWithLabels(parseCustomPropsXML(raw), true, sw.props.Custom, nil)
+			raw, rerr := srcPkg.readXMLPartMCE(part)
+			if rerr != nil && !errors.Is(rerr, ErrPartNotFound) {
+				return rerr
+			}
+			if rerr == nil && len(raw) > 0 {
+				cp, cerr := parseCustomPropsXMLStrictWithDepth(raw, srcPkg.maxDepth)
+				if cerr != nil {
+					return cerr
+				}
+				sw.props.Custom = mergeCustomPropsWithLabels(cp, true, sw.props.Custom, nil)
 			}
 			continue
 		}
@@ -2742,13 +2824,18 @@ func (w *PresentationStreamWriter) CloseContext(ctx context.Context) error {
 		}
 		if needSubsetRunes {
 			baseOrphans := pptxStreamCollectOrphanParts(w.tplPkg, w.tplPresPath, w.tplSlides, w.tplRemovedOrigSlides)
-			pptxStreamCollectTemplateRunes(w.tplPkg, w.tplPresPath, w.tplSlides, baseOrphans, w.usedRunes)
+			if rerr := pptxStreamCollectTemplateRunes(w.tplPkg, w.tplPresPath, w.tplSlides, baseOrphans, w.usedRunes); rerr != nil {
+				return abort(rerr)
+			}
 		}
 		newEmbFontXML, err := pptxWriteEmbeddedFonts(w.ctx, w.tplPresPath, w.embeddedFonts, w.usedRunes, allocPresRID)
 		if err != nil {
 			return abort(err)
 		}
-		embFontXML, dropPresRelIDs, orphanFontParts := pptxStreamMergeEmbeddedFontsXML(w.tplPkg, w.tplPresPath, w.tplOrigPresXML, newEmbFontXML)
+		embFontXML, dropPresRelIDs, orphanFontParts, err := pptxStreamMergeEmbeddedFontsXML(w.tplPkg, w.tplPresPath, w.tplOrigPresXML, newEmbFontXML)
+		if err != nil {
+			return abort(err)
+		}
 		skipPresRelTypes := make(map[string]bool)
 		isThemePartLow := func(low string) bool {
 			relLow := low
@@ -3173,8 +3260,17 @@ func (w *PresentationStreamWriter) CloseContext(ctx context.Context) error {
 						return rid, true
 					}
 					if ly.ThemeOverride != nil {
-						ovrSeq := w.tplMaxThemeNum + 1
-						w.tplMaxThemeNum = ovrSeq
+						if w.ctx != nil && w.ctx.themeOvrSeq >= w.nextThemeOverrideIdx {
+							w.nextThemeOverrideIdx = w.ctx.themeOvrSeq + 1
+						}
+						if w.nextThemeOverrideIdx <= 0 {
+							w.nextThemeOverrideIdx = 1
+						}
+						ovrSeq := w.nextThemeOverrideIdx
+						w.nextThemeOverrideIdx++
+						if w.ctx != nil && ovrSeq > w.ctx.themeOvrSeq {
+							w.ctx.themeOvrSeq = ovrSeq
+						}
 						ovrPart := fmt.Sprintf("%stheme/themeOverride%d.xml", presDir, ovrSeq)
 						if err := w.ctx.sink.addPart(ovrPart, pptxCTThemeOverride, pptxBuildThemeOverrideXML(ly.ThemeOverride)); err != nil {
 							return abort(err)
@@ -3469,10 +3565,14 @@ func (w *PresentationStreamWriter) CloseContext(ctx context.Context) error {
 		}
 		props := w.cfg.props
 		if w.tplPkg != nil {
+			var perr error
 			if !w.cfg.hasProps {
-				props = w.tplPkg.properties()
+				props, perr = w.tplPkg.propertiesStrict()
 			} else {
-				props = opcMergeCustomPropsFromPkg(w.tplPkg, true, props)
+				props, perr = opcMergeCustomPropsFromPkgStrict(w.tplPkg, true, props)
+			}
+			if perr != nil {
+				return abort(perr)
 			}
 		}
 		w.sw.SetProperties(props)

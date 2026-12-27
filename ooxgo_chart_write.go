@@ -1517,172 +1517,207 @@ func buildChartSpaceXMLWithRels(c *Chart, externalRelID, userShapesRID string) [
 	return append(buf, `</c:chartSpace>`...)
 }
 
-// patchRawChartUserShapes 在RawXML透传路径写入或重写<c:userShapes r:id="..."/>节点
+// chartRawSkipNonElement 跳过XML注释、CDATA、处理指令与DOCTYPE声明并返回新扫描游标
+// 入参: raw 原始XML字节切片, pos 当前<字符起始偏移
+// 返回: int 跳过后的字节偏移, bool 是否成功匹配并跳过非元素节点
+func chartRawSkipNonElement(raw []byte, pos int) (int, bool) {
+	if bytes.HasPrefix(raw[pos:], []byte("<!--")) {
+		end := bytes.Index(raw[pos+4:], []byte("-->"))
+		if end < 0 {
+			return len(raw), true
+		}
+		return pos + 4 + end + 3, true
+	}
+	if bytes.HasPrefix(raw[pos:], []byte("<![CDATA[")) {
+		end := bytes.Index(raw[pos+9:], []byte("]]>"))
+		if end < 0 {
+			return len(raw), true
+		}
+		return pos + 9 + end + 3, true
+	}
+	if bytes.HasPrefix(raw[pos:], []byte("<?")) {
+		end := bytes.Index(raw[pos+2:], []byte("?>"))
+		if end < 0 {
+			return len(raw), true
+		}
+		return pos + 2 + end + 2, true
+	}
+	if bytes.HasPrefix(raw[pos:], []byte("<!DOCTYPE")) {
+		if nextPos, ok := mceSkipDOCTYPE(raw, pos); ok {
+			return nextPos, true
+		}
+		return len(raw), true
+	}
+	if bytes.HasPrefix(raw[pos:], []byte("<!")) {
+		gt := bytes.IndexByte(raw[pos+2:], '>')
+		if gt < 0 {
+			return len(raw), true
+		}
+		return pos + 2 + gt + 1, true
+	}
+	return pos, false
+}
+
+// chartRawSplitTagName 提取XML标签的命名空间前缀（含冒号或空串）与本地名
+// 入参: tag 完整XML起始或结束标签字节切片
+// 返回: string 命名空间前缀（含冒号，默认命名空间为空串）, string 本地元素名
+func chartRawSplitTagName(tag []byte) (string, string) {
+	s := 1
+	if s < len(tag) && tag[s] == '/' {
+		s++
+	}
+	e := s
+	for e < len(tag) && tag[e] != ' ' && tag[e] != '\t' && tag[e] != '\r' && tag[e] != '\n' && tag[e] != '/' && tag[e] != '>' {
+		e++
+	}
+	name := string(tag[s:e])
+	if colon := strings.IndexByte(name, ':'); colon >= 0 {
+		return name[:colon+1], name[colon+1:]
+	}
+	return "", name
+}
+
+// chartRawTagHasAttr 精确词法判断XML起始标签是否已声明指定属性名
+// 入参: openTag XML起始标签字节切片, targetName 目标属性全名
+// 返回: bool 是否存在匹配属性名
+func chartRawTagHasAttr(openTag []byte, targetName string) bool {
+	i := 1
+	for i < len(openTag) && openTag[i] != ' ' && openTag[i] != '\t' && openTag[i] != '\r' && openTag[i] != '\n' && openTag[i] != '>' && openTag[i] != '/' {
+		i++
+	}
+	for i < len(openTag) {
+		for i < len(openTag) && (openTag[i] == ' ' || openTag[i] == '\t' || openTag[i] == '\r' || openTag[i] == '\n') {
+			i++
+		}
+		if i >= len(openTag) || openTag[i] == '>' || openTag[i] == '/' {
+			break
+		}
+		nameStart := i
+		for i < len(openTag) && openTag[i] != '=' && openTag[i] != ' ' && openTag[i] != '\t' && openTag[i] != '\r' && openTag[i] != '\n' && openTag[i] != '>' && openTag[i] != '/' {
+			i++
+		}
+		attrName := string(openTag[nameStart:i])
+		for i < len(openTag) && (openTag[i] == ' ' || openTag[i] == '\t' || openTag[i] == '\r' || openTag[i] == '\n') {
+			i++
+		}
+		if i >= len(openTag) || openTag[i] != '=' {
+			continue
+		}
+		i++
+		for i < len(openTag) && (openTag[i] == ' ' || openTag[i] == '\t' || openTag[i] == '\r' || openTag[i] == '\n') {
+			i++
+		}
+		if i >= len(openTag) || (openTag[i] != '"' && openTag[i] != '\'') {
+			continue
+		}
+		q := openTag[i]
+		i++
+		for i < len(openTag) && openTag[i] != q {
+			i++
+		}
+		if i < len(openTag) {
+			i++
+		}
+		if attrName == targetName {
+			return true
+		}
+	}
+	return false
+}
+
+// chartRawRewriteRelIDAttr 重写或补齐XML起始标签上的关系ID属性并返回是否使用了r:前缀
+// 入参: openTag XML起始标签字节切片, relID 目标关系ID
+// 返回: []byte 更新后的起始标签字节切片, bool 是否需要根元素声明xmlns:r
+func chartRawRewriteRelIDAttr(openTag []byte, relID string) ([]byte, bool) {
+	escaped := appendXMLEscaped(nil, relID)
+	i := 1
+	for i < len(openTag) && openTag[i] != ' ' && openTag[i] != '\t' && openTag[i] != '\r' && openTag[i] != '\n' && openTag[i] != '>' && openTag[i] != '/' {
+		i++
+	}
+	for i < len(openTag) {
+		for i < len(openTag) && (openTag[i] == ' ' || openTag[i] == '\t' || openTag[i] == '\r' || openTag[i] == '\n') {
+			i++
+		}
+		if i >= len(openTag) || openTag[i] == '>' || openTag[i] == '/' {
+			break
+		}
+		nameStart := i
+		for i < len(openTag) && openTag[i] != '=' && openTag[i] != ' ' && openTag[i] != '\t' && openTag[i] != '\r' && openTag[i] != '\n' && openTag[i] != '>' && openTag[i] != '/' {
+			i++
+		}
+		attrName := string(openTag[nameStart:i])
+		for i < len(openTag) && (openTag[i] == ' ' || openTag[i] == '\t' || openTag[i] == '\r' || openTag[i] == '\n') {
+			i++
+		}
+		if i >= len(openTag) || openTag[i] != '=' {
+			continue
+		}
+		i++
+		for i < len(openTag) && (openTag[i] == ' ' || openTag[i] == '\t' || openTag[i] == '\r' || openTag[i] == '\n') {
+			i++
+		}
+		if i >= len(openTag) || (openTag[i] != '"' && openTag[i] != '\'') {
+			continue
+		}
+		q := openTag[i]
+		valStart := i + 1
+		i = valStart
+		for i < len(openTag) && openTag[i] != q {
+			i++
+		}
+		valEnd := i
+		if i < len(openTag) {
+			i++
+		}
+		if attrName == "r:id" || strings.HasSuffix(attrName, ":id") {
+			out := make([]byte, 0, len(openTag)-(valEnd-valStart)+len(escaped))
+			out = append(out, openTag[:valStart]...)
+			out = append(out, escaped...)
+			out = append(out, openTag[valEnd:]...)
+			return out, attrName == "r:id"
+		}
+	}
+	ins := len(openTag) - 1
+	if ins > 0 && openTag[ins-1] == '/' {
+		ins--
+	}
+	out := make([]byte, 0, len(openTag)+len(escaped)+8)
+	out = append(out, openTag[:ins]...)
+	out = append(out, ` r:id="`...)
+	out = append(out, escaped...)
+	out = append(out, '"')
+	out = append(out, openTag[ins:]...)
+	return out, true
+}
+
+// patchRawChartUserShapes 基于XML词法与深度追踪在根chartSpace直接子级精确写入或重写userShapes并自动适配命名空间前缀与xmlns:r
 // 入参: raw 原始图表XML字节切片, userShapesRID 目标userShapes关系ID
 // 返回: []byte 更新后的图表XML字节切片
 func patchRawChartUserShapes(raw []byte, userShapesRID string) []byte {
 	if len(raw) == 0 || userShapesRID == "" {
 		return raw
 	}
-	s := string(raw)
-	tag := `<c:userShapes r:id="` + string(appendXMLEscaped(nil, userShapesRID)) + `"/>`
-	if idx := strings.Index(s, "<c:userShapes"); idx >= 0 {
-		if end := strings.IndexByte(s[idx:], '>'); end >= 0 {
-			fullEnd := idx + end + 1
-			if !strings.HasSuffix(s[idx:fullEnd], "/>") {
-				if closeIdx := strings.Index(s[fullEnd:], "</c:userShapes>"); closeIdx >= 0 {
-					fullEnd += closeIdx + len("</c:userShapes>")
-				}
-			}
-			return []byte(s[:idx] + tag + s[fullEnd:])
-		}
-	}
-	if extIdx := strings.LastIndex(s, "<c:extLst"); extIdx >= 0 {
-		return []byte(s[:extIdx] + tag + s[extIdx:])
-	}
-	if closeIdx := strings.LastIndex(s, "</c:chartSpace>"); closeIdx >= 0 {
-		return []byte(s[:closeIdx] + tag + s[closeIdx:])
-	}
-	return raw
-}
-
-// patchRawChartExternalData 在RawXML透传路径按externalRelID重写、插入或剥离externalData并确保根chartSpace声明xmlns:r
-// 入参: raw 原始图表XML字节切片, externalRelID 目标内嵌工作簿关系ID(空串表示剥离externalData)
-// 返回: []byte 同步externalData后的图表XML字节切片
-func patchRawChartExternalData(raw []byte, externalRelID string) []byte {
-	if len(raw) == 0 {
-		return raw
-	}
 	type xmlSpan struct {
 		start int
 		end   int
-		openE int
 	}
-	parseLocalName := func(tag []byte) string {
-		s := 1
-		if s < len(tag) && tag[s] == '/' {
-			s++
-		}
-		e := s
-		for e < len(tag) && tag[e] != ' ' && tag[e] != '\t' && tag[e] != '\r' && tag[e] != '\n' && tag[e] != '/' && tag[e] != '>' {
-			e++
-		}
-		name := string(tag[s:e])
-		if colon := strings.IndexByte(name, ':'); colon >= 0 {
-			return name[colon+1:]
-		}
-		return name
-	}
-	rewriteRelIDAttr := func(openTag []byte, relID string) []byte {
-		var escaped []byte
-		escaped = appendXMLEscaped(escaped, relID)
-		for i := 1; i < len(openTag); {
-			for i < len(openTag) && (openTag[i] == ' ' || openTag[i] == '\t' || openTag[i] == '\r' || openTag[i] == '\n') {
-				i++
-			}
-			if i >= len(openTag) || openTag[i] == '>' || openTag[i] == '/' {
-				break
-			}
-			if i == 1 {
-				for i < len(openTag) && openTag[i] != ' ' && openTag[i] != '\t' && openTag[i] != '\r' && openTag[i] != '\n' && openTag[i] != '>' && openTag[i] != '/' {
-					i++
-				}
-				continue
-			}
-			nameStart := i
-			for i < len(openTag) && openTag[i] != '=' && openTag[i] != ' ' && openTag[i] != '\t' && openTag[i] != '\r' && openTag[i] != '\n' && openTag[i] != '>' && openTag[i] != '/' {
-				i++
-			}
-			attrName := string(openTag[nameStart:i])
-			for i < len(openTag) && (openTag[i] == ' ' || openTag[i] == '\t' || openTag[i] == '\r' || openTag[i] == '\n') {
-				i++
-			}
-			if i >= len(openTag) || openTag[i] != '=' {
-				continue
-			}
-			i++
-			for i < len(openTag) && (openTag[i] == ' ' || openTag[i] == '\t' || openTag[i] == '\r' || openTag[i] == '\n') {
-				i++
-			}
-			if i >= len(openTag) || (openTag[i] != '"' && openTag[i] != '\'') {
-				continue
-			}
-			q := openTag[i]
-			valStart := i + 1
-			i = valStart
-			for i < len(openTag) && openTag[i] != q {
-				i++
-			}
-			valEnd := i
-			if i < len(openTag) {
-				i++
-			}
-			if attrName == "r:id" || strings.HasSuffix(attrName, ":id") {
-				out := make([]byte, 0, len(openTag)-(valEnd-valStart)+len(escaped))
-				out = append(out, openTag[:valStart]...)
-				out = append(out, escaped...)
-				out = append(out, openTag[valEnd:]...)
-				return out
-			}
-		}
-		ins := len(openTag) - 1
-		if ins > 0 && openTag[ins-1] == '/' {
-			ins--
-		}
-		out := make([]byte, 0, len(openTag)+len(escaped)+8)
-		out = append(out, openTag[:ins]...)
-		out = append(out, ` r:id="`...)
-		out = append(out, escaped...)
-		out = append(out, '"')
-		out = append(out, openTag[ins:]...)
-		return out
-	}
-	isEx := isChartExXML(raw)
 	rootStart, rootEnd := -1, -1
+	rootSelf := false
+	rootPrefix := ""
 	rootCloseStart := -1
-	chartDataAfter := -1
-	classicInsertAt := -1
-	var extSpans []xmlSpan
+	topExtLstStart := -1
+	var usSpans []xmlSpan
 	depth := 0
-	extDepth := -1
-	extStart := -1
-	extOpenEnd := -1
+	usDepth := -1
+	usStart := -1
 	for i := 0; i < len(raw); {
 		lt := bytes.IndexByte(raw[i:], '<')
 		if lt < 0 {
 			break
 		}
 		pos := i + lt
-		if bytes.HasPrefix(raw[pos:], []byte("<!--")) {
-			end := bytes.Index(raw[pos+4:], []byte("-->"))
-			if end < 0 {
-				break
-			}
-			i = pos + 4 + end + 3
-			continue
-		}
-		if bytes.HasPrefix(raw[pos:], []byte("<![CDATA[")) {
-			end := bytes.Index(raw[pos+9:], []byte("]]>"))
-			if end < 0 {
-				break
-			}
-			i = pos + 9 + end + 3
-			continue
-		}
-		if bytes.HasPrefix(raw[pos:], []byte("<?")) {
-			end := bytes.Index(raw[pos+2:], []byte("?>"))
-			if end < 0 {
-				break
-			}
-			i = pos + 2 + end + 2
-			continue
-		}
-		if bytes.HasPrefix(raw[pos:], []byte("<!")) {
-			gt := bytes.IndexByte(raw[pos+2:], '>')
-			if gt < 0 {
-				break
-			}
-			i = pos + 2 + gt + 1
+		if nextPos, skipped := chartRawSkipNonElement(raw, pos); skipped {
+			i = nextPos
 			continue
 		}
 		j := pos + 1
@@ -1707,12 +1742,12 @@ func patchRawChartExternalData(raw []byte, externalRelID string) []byte {
 		tag := raw[pos:tagEnd]
 		isClose := len(tag) >= 2 && tag[1] == '/'
 		isSelf := !isClose && len(tag) >= 2 && tag[len(tag)-2] == '/'
-		local := parseLocalName(tag)
+		pfx, local := chartRawSplitTagName(tag)
 		if isClose {
 			depth--
-			if extDepth >= 0 && depth == extDepth && local == "externalData" {
-				extSpans = append(extSpans, xmlSpan{start: extStart, end: tagEnd, openE: extOpenEnd})
-				extDepth = -1
+			if usDepth >= 0 && depth == usDepth && local == "userShapes" {
+				usSpans = append(usSpans, xmlSpan{start: usStart, end: tagEnd})
+				usDepth = -1
 			}
 			if depth == 0 && local == "chartSpace" && rootCloseStart < 0 {
 				rootCloseStart = pos
@@ -1721,14 +1756,187 @@ func patchRawChartExternalData(raw []byte, externalRelID string) []byte {
 			if depth == 0 && rootStart < 0 && local == "chartSpace" {
 				rootStart = pos
 				rootEnd = tagEnd
+				rootSelf = isSelf
+				rootPrefix = pfx
+			}
+			if depth == 1 && local == "extLst" && topExtLstStart < 0 {
+				topExtLstStart = pos
+			}
+			if depth == 1 && local == "userShapes" && usDepth < 0 {
+				if isSelf {
+					usSpans = append(usSpans, xmlSpan{start: pos, end: tagEnd})
+				} else {
+					usDepth = depth
+					usStart = pos
+				}
+			}
+			if !isSelf {
+				depth++
+			}
+		}
+		i = tagEnd
+	}
+	if rootStart < 0 || rootEnd <= rootStart {
+		return raw
+	}
+	var node []byte
+	node = append(node, '<')
+	node = append(node, rootPrefix...)
+	node = append(node, `userShapes r:id="`...)
+	node = appendXMLEscaped(node, userShapesRID)
+	node = append(node, `"/>`...)
+	const relNSAttr = ` xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"`
+	needNS := !chartRawTagHasAttr(raw[rootStart:rootEnd], "xmlns:r")
+	if rootSelf {
+		nsIns := rootEnd - 2
+		out := make([]byte, 0, len(raw)+len(relNSAttr)+len(node)+len(rootPrefix)+16)
+		out = append(out, raw[:nsIns]...)
+		if needNS {
+			out = append(out, relNSAttr...)
+		}
+		out = append(out, '>')
+		out = append(out, node...)
+		out = append(out, "</"...)
+		out = append(out, rootPrefix...)
+		out = append(out, "chartSpace>"...)
+		out = append(out, raw[rootEnd:]...)
+		return out
+	}
+	nsIns := rootEnd - 1
+	if len(usSpans) > 0 {
+		out := make([]byte, 0, len(raw)+len(relNSAttr)+len(node))
+		cur := 0
+		if needNS && nsIns < usSpans[0].start {
+			out = append(out, raw[cur:nsIns]...)
+			out = append(out, relNSAttr...)
+			cur = nsIns
+		}
+		for idx, sp := range usSpans {
+			out = append(out, raw[cur:sp.start]...)
+			if idx == 0 {
+				out = append(out, node...)
+			}
+			cur = sp.end
+		}
+		out = append(out, raw[cur:]...)
+		return out
+	}
+	ins := topExtLstStart
+	if ins < 0 {
+		ins = rootCloseStart
+	}
+	if ins < 0 {
+		return raw
+	}
+	out := make([]byte, 0, len(raw)+len(relNSAttr)+len(node))
+	cur := 0
+	if needNS && nsIns <= ins {
+		out = append(out, raw[cur:nsIns]...)
+		out = append(out, relNSAttr...)
+		cur = nsIns
+	}
+	out = append(out, raw[cur:ins]...)
+	out = append(out, node...)
+	out = append(out, raw[ins:]...)
+	return out
+}
+
+// patchRawChartExternalData 基于XML词法与深度追踪按externalRelID重写、插入或剥离externalData并自动适配根节点前缀与xmlns:r
+// 入参: raw 原始图表XML字节切片, externalRelID 目标内嵌工作簿关系ID(空串表示剥离externalData)
+// 返回: []byte 同步externalData后的图表XML字节切片
+func patchRawChartExternalData(raw []byte, externalRelID string) []byte {
+	if len(raw) == 0 {
+		return raw
+	}
+	type xmlSpan struct {
+		start int
+		end   int
+		openE int
+	}
+	isEx := isChartExXML(raw)
+	rootStart, rootEnd := -1, -1
+	rootSelf := false
+	rootPrefix := ""
+	rootCloseStart := -1
+	chartDataStart, chartDataEnd := -1, -1
+	chartDataSelf := false
+	chartDataPrefix := ""
+	classicInsertAt := -1
+	var extSpans []xmlSpan
+	depth := 0
+	inChartData := false
+	chartDataDepth := -1
+	extDepth := -1
+	extStart := -1
+	extOpenEnd := -1
+	for i := 0; i < len(raw); {
+		lt := bytes.IndexByte(raw[i:], '<')
+		if lt < 0 {
+			break
+		}
+		pos := i + lt
+		if nextPos, skipped := chartRawSkipNonElement(raw, pos); skipped {
+			i = nextPos
+			continue
+		}
+		j := pos + 1
+		var quote byte
+		for j < len(raw) {
+			c := raw[j]
+			if quote != 0 {
+				if c == quote {
+					quote = 0
+				}
+			} else if c == '"' || c == '\'' {
+				quote = c
+			} else if c == '>' {
+				break
+			}
+			j++
+		}
+		if j >= len(raw) {
+			break
+		}
+		tagEnd := j + 1
+		tag := raw[pos:tagEnd]
+		isClose := len(tag) >= 2 && tag[1] == '/'
+		isSelf := !isClose && len(tag) >= 2 && tag[len(tag)-2] == '/'
+		pfx, local := chartRawSplitTagName(tag)
+		if isClose {
+			depth--
+			if extDepth >= 0 && depth == extDepth && local == "externalData" {
+				extSpans = append(extSpans, xmlSpan{start: extStart, end: tagEnd, openE: extOpenEnd})
+				extDepth = -1
+			}
+			if inChartData && depth == chartDataDepth && local == "chartData" {
+				inChartData = false
+				chartDataDepth = -1
+			}
+			if depth == 0 && local == "chartSpace" && rootCloseStart < 0 {
+				rootCloseStart = pos
+			}
+		} else {
+			if depth == 0 && rootStart < 0 && local == "chartSpace" {
+				rootStart = pos
+				rootEnd = tagEnd
+				rootSelf = isSelf
+				rootPrefix = pfx
 			}
 			if !isEx && depth == 1 && classicInsertAt < 0 && (local == "printSettings" || local == "userShapes" || local == "extLst") {
 				classicInsertAt = pos
 			}
-			if isEx && depth == 1 && local == "chartData" && !isSelf && chartDataAfter < 0 {
-				chartDataAfter = tagEnd
+			if isEx && depth == 1 && local == "chartData" && chartDataStart < 0 {
+				chartDataStart = pos
+				chartDataEnd = tagEnd
+				chartDataSelf = isSelf
+				chartDataPrefix = pfx
+				if !isSelf {
+					inChartData = true
+					chartDataDepth = depth
+				}
 			}
-			if local == "externalData" && extDepth < 0 {
+			isValidExtPos := (!isEx && depth == 1) || (isEx && ((depth == 2 && inChartData) || depth == 1))
+			if isValidExtPos && local == "externalData" && extDepth < 0 {
 				if isSelf {
 					extSpans = append(extSpans, xmlSpan{start: pos, end: tagEnd, openE: tagEnd})
 				} else {
@@ -1756,28 +1964,29 @@ func patchRawChartExternalData(raw []byte, externalRelID string) []byte {
 		out = append(out, raw[cur:]...)
 		return out
 	}
-	needNS := rootStart >= 0 && rootEnd > rootStart && !bytes.Contains(raw[rootStart:rootEnd], []byte("xmlns:r="))
-	var nsIns int
-	if needNS {
-		nsIns = rootEnd - 1
-		if nsIns > rootStart && raw[nsIns-1] == '/' {
-			nsIns--
-		}
+	if rootStart < 0 || rootEnd <= rootStart {
+		return raw
 	}
 	const relNSAttr = ` xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"`
+	rootHasRelNS := chartRawTagHasAttr(raw[rootStart:rootEnd], "xmlns:r")
+	nsIns := rootEnd - 1
+	if rootSelf && nsIns > rootStart && raw[nsIns-1] == '/' {
+		nsIns--
+	}
 	if len(extSpans) > 0 {
+		rewrittenOpen, usedRPrefix := chartRawRewriteRelIDAttr(raw[extSpans[0].start:extSpans[0].openE], externalRelID)
+		needNS := usedRPrefix && !rootHasRelNS
 		out := make([]byte, 0, len(raw)+len(relNSAttr)+len(externalRelID)+16)
 		cur := 0
 		if needNS && nsIns < extSpans[0].start {
 			out = append(out, raw[cur:nsIns]...)
 			out = append(out, relNSAttr...)
 			cur = nsIns
-			needNS = false
 		}
 		for idx, sp := range extSpans {
 			out = append(out, raw[cur:sp.start]...)
 			if idx == 0 {
-				out = append(out, rewriteRelIDAttr(raw[sp.start:sp.openE], externalRelID)...)
+				out = append(out, rewrittenOpen...)
 				out = append(out, raw[sp.openE:sp.end]...)
 			}
 			cur = sp.end
@@ -1785,27 +1994,75 @@ func patchRawChartExternalData(raw []byte, externalRelID string) []byte {
 		out = append(out, raw[cur:]...)
 		return out
 	}
-	ins := -1
+	needNS := !rootHasRelNS
 	var node []byte
 	if isEx {
-		if chartDataAfter >= 0 {
-			ins = chartDataAfter
-			node = append(node, `<cx:externalData r:id="`...)
-			node = appendXMLEscaped(node, externalRelID)
-			node = append(node, `" autoUpdate="0"/>`...)
+		if chartDataStart < 0 {
+			return raw
 		}
-	} else {
-		ins = classicInsertAt
-		if ins < 0 {
-			ins = rootCloseStart
+		node = append(node, '<')
+		node = append(node, rootPrefix...)
+		node = append(node, `externalData r:id="`...)
+		node = appendXMLEscaped(node, externalRelID)
+		node = append(node, `" autoUpdate="0"/>`...)
+		if chartDataSelf {
+			out := make([]byte, 0, len(raw)+len(relNSAttr)+len(node)+len(chartDataPrefix)+16)
+			cur := 0
+			if needNS && nsIns < chartDataStart {
+				out = append(out, raw[cur:nsIns]...)
+				out = append(out, relNSAttr...)
+				cur = nsIns
+			}
+			out = append(out, raw[cur:chartDataEnd-2]...)
+			out = append(out, '>')
+			out = append(out, node...)
+			out = append(out, "</"...)
+			out = append(out, chartDataPrefix...)
+			out = append(out, "chartData>"...)
+			out = append(out, raw[chartDataEnd:]...)
+			return out
 		}
-		if ins >= 0 {
-			node = append(node, `<c:externalData r:id="`...)
-			node = appendXMLEscaped(node, externalRelID)
-			node = append(node, `"><c:autoUpdate val="0"/></c:externalData>`...)
+		ins := chartDataEnd
+		out := make([]byte, 0, len(raw)+len(relNSAttr)+len(node))
+		cur := 0
+		if needNS && nsIns <= ins {
+			out = append(out, raw[cur:nsIns]...)
+			out = append(out, relNSAttr...)
+			cur = nsIns
 		}
+		out = append(out, raw[cur:ins]...)
+		out = append(out, node...)
+		out = append(out, raw[ins:]...)
+		return out
 	}
-	if ins < 0 || len(node) == 0 {
+	node = append(node, '<')
+	node = append(node, rootPrefix...)
+	node = append(node, `externalData r:id="`...)
+	node = appendXMLEscaped(node, externalRelID)
+	node = append(node, `"><`...)
+	node = append(node, rootPrefix...)
+	node = append(node, `autoUpdate val="0"/></`...)
+	node = append(node, rootPrefix...)
+	node = append(node, `externalData>`...)
+	if rootSelf {
+		out := make([]byte, 0, len(raw)+len(relNSAttr)+len(node)+len(rootPrefix)+16)
+		out = append(out, raw[:rootEnd-2]...)
+		if needNS {
+			out = append(out, relNSAttr...)
+		}
+		out = append(out, '>')
+		out = append(out, node...)
+		out = append(out, "</"...)
+		out = append(out, rootPrefix...)
+		out = append(out, "chartSpace>"...)
+		out = append(out, raw[rootEnd:]...)
+		return out
+	}
+	ins := classicInsertAt
+	if ins < 0 {
+		ins = rootCloseStart
+	}
+	if ins < 0 {
 		return raw
 	}
 	out := make([]byte, 0, len(raw)+len(relNSAttr)+len(node))
@@ -2429,11 +2686,18 @@ func chartAppendExAxisXML(buf []byte, id int64, isVal bool, ax ChartAxis) []byte
 // 入参: data 图表XML原始字节, theme 文档主题数据
 // 返回: *Chart 反序列化后的图表模型, error 解析失败错误
 func parsePublicChartXMLWithTheme(data []byte, theme *themeData) (*Chart, error) {
+	return parsePublicChartXMLWithThemeAndPkg(data, theme, nil, "")
+}
+
+// parsePublicChartXMLWithThemeAndPkg 结合可选OPC包限额与指定文档主题配色反序列化公开Chart模型
+// 入参: data 图表XML原始字节, theme 文档主题数据, pkg 可选OPC文档包, chartPart 图表部件路径
+// 返回: *Chart 反序列化后的图表模型, error 解析失败错误
+func parsePublicChartXMLWithThemeAndPkg(data []byte, theme *themeData, pkg *opcPackage, chartPart string) (*Chart, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, fmt.Errorf("%w: empty chart xml", ErrUnsupportedFormat)
 	}
 	origData := data
-	processed, merr := preprocessMCEXML(data)
+	processed, merr := chartPreprocessMCE(data, pkg)
 	if merr != nil {
 		return nil, merr
 	}
@@ -2462,14 +2726,15 @@ func parsePublicChartXMLWithTheme(data []byte, theme *themeData) (*Chart, error)
 	if !rootFound {
 		return nil, fmt.Errorf("%w: missing chartSpace root element", ErrUnsupportedFormat)
 	}
-	if rootIsEx || isChartExXML(data) {
-		ch, err := parsePublicChartExXML(data, theme)
+	lim := resolveChartLimits(pkg, nil, chartPart)
+	if rootIsEx || isChartExXMLPreprocessed(data) {
+		ch, err := parsePublicChartExXMLWithLimits(data, theme, lim)
 		if err == nil && ch != nil {
 			ch.RawXML = bytes.Clone(origData)
 		}
 		return ch, err
 	}
-	cs := parseChartSpace(data, nil, nil)
+	cs := parseChartSpacePreprocessed(data, nil, nil, lim)
 	if cs == nil {
 		return nil, fmt.Errorf("%w: failed to parse chartSpace", ErrUnsupportedFormat)
 	}
@@ -2903,7 +3168,18 @@ func parsePublicChartXMLWithTheme(data []byte, theme *themeData) (*Chart, error)
 // 入参: data ChartEx XML原始字节, theme 文档主题数据
 // 返回: *Chart 反序列化后的图表模型, error 解析失败错误
 func parsePublicChartExXML(data []byte, theme *themeData) (*Chart, error) {
-	cx := parseCXChartSpace(data, nil)
+	processed, err := preprocessMCEXML(data)
+	if err != nil {
+		return nil, err
+	}
+	return parsePublicChartExXMLWithLimits(processed, theme, resolveChartLimits(nil, nil, ""))
+}
+
+// parsePublicChartExXMLWithLimits 结合图表限额上下文从已完成MCE预处理的cx:chartSpace反序列化公开Chart模型
+// 入参: data 已预处理的ChartEx XML字节, theme 文档主题数据, lim 图表限额控制对象
+// 返回: *Chart 反序列化后的扩展图表模型, error 解析失败错误
+func parsePublicChartExXMLWithLimits(data []byte, theme *themeData, lim *chartLimits) (*Chart, error) {
+	cx := parseCXChartSpacePreprocessed(data, nil, lim)
 	if cx == nil {
 		return nil, fmt.Errorf("%w: failed to parse cx:chartSpace", ErrUnsupportedFormat)
 	}
@@ -7075,7 +7351,10 @@ func (c *Chart) RenderScene(widthPt, heightPt float64) (*PageScene, error) {
 	styleXML, colorXML := chartResolveAuxStyleParts(c, c.isChartEx())
 	fonts := newFontCatalogWithOptions(FontOptions{}, nil)
 	bounds := gfxgo.RectXYWH(0, 0, widthPt, heightPt)
-	elems := renderChartXMLWithStylesToSceneElements(data, styleXML, colorXML, builtinDefaultTheme, nil, fonts, bounds, nil, nil)
+	elems, err := renderChartXMLWithStylesToSceneElementsChecked(data, styleXML, colorXML, builtinDefaultTheme, nil, fonts, bounds, nil, nil)
+	if err != nil {
+		return nil, err
+	}
 	return &PageScene{
 		Index:      0,
 		Width:      widthPt,

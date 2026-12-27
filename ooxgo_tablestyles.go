@@ -504,10 +504,17 @@ func ParseTableStylesXML(data []byte) ([]TableStyleDef, error) {
 // 入参: data tableStyles.xml原始字节切片, th 文档主题数据（nil时使用默认主题）
 // 返回: []TableStyleDef 解析后的自定义表格样式列表, error 解析或格式错误
 func parseTableStylesDefWithTheme(data []byte, th *themeData) ([]TableStyleDef, error) {
+	return parseTableStylesDefWithThemeOpts(data, th)
+}
+
+// parseTableStylesDefWithThemeOpts 按可选MCE配置与指定主题配色解析ppt/tableStyles.xml为有序自定义表格样式定义列表
+// 入参: data tableStyles.xml原始字节切片, th 文档主题数据（nil时使用默认主题）, opts 可选MCE配置项
+// 返回: []TableStyleDef 解析后的自定义表格样式列表, error 解析或格式错误
+func parseTableStylesDefWithThemeOpts(data []byte, th *themeData, opts ...mceOption) ([]TableStyleDef, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, fmt.Errorf("%w: empty tableStyles xml", ErrUnsupportedFormat)
 	}
-	processed, merr := preprocessMCEXML(data)
+	processed, merr := preprocessMCEXML(data, opts...)
 	if merr != nil {
 		return nil, merr
 	}
@@ -1148,20 +1155,19 @@ func normalizeTableStyleGUID(id string) string {
 	return s
 }
 
-// parsePPTTableStyles 解析ppt/tableStyles.xml为按规范化GUID索引的表格样式映射表
-// 入参: data tableStyles.xml原始字节
-// 返回: map[string]*pptTableStyle 按规范化GUID索引的表格样式表
-func parsePPTTableStyles(data []byte) map[string]*pptTableStyle {
+// parsePPTTableStylesChecked 解析ppt/tableStyles.xml并向上传播MCE预处理错误
+// 入参: data tableStyles.xml原始字节, opts 可选MCE配置项
+// 返回: map[string]*pptTableStyle 按规范化GUID索引的表格样式表, error MCE校验或深度超限错误
+func parsePPTTableStylesChecked(data []byte, opts ...mceOption) (map[string]*pptTableStyle, error) {
 	out := make(map[string]*pptTableStyle)
 	if len(data) == 0 {
-		return out
+		return out, nil
 	}
-	if processed, err := preprocessMCEXML(data); err == nil {
-		data = processed
-	} else {
-		return out
+	processed, err := preprocessMCEXML(data, opts...)
+	if err != nil {
+		return nil, err
 	}
-	sc := newXMLScanner(data)
+	sc := newXMLScanner(processed)
 	for sc.next() {
 		if sc.kind == xmlStart && sc.isLocal("tblStyle") {
 			ts := scanPPTTableStyle(sc)
@@ -1169,6 +1175,17 @@ func parsePPTTableStyles(data []byte) map[string]*pptTableStyle {
 				out[ts.ID] = ts
 			}
 		}
+	}
+	return out, nil
+}
+
+// parsePPTTableStyles 解析ppt/tableStyles.xml为按规范化GUID索引的表格样式映射表
+// 入参: data tableStyles.xml原始字节
+// 返回: map[string]*pptTableStyle 按规范化GUID索引的表格样式表
+func parsePPTTableStyles(data []byte) map[string]*pptTableStyle {
+	out, err := parsePPTTableStylesChecked(data)
+	if err != nil {
+		return make(map[string]*pptTableStyle)
 	}
 	return out
 }

@@ -223,6 +223,7 @@ type WordHyperlink struct {
 	Anchor      string
 	Tooltip     string
 	TargetFrame string
+	sdt         *WordSDT
 }
 
 // WordNode 表示WordDocument.Walk统一AST遍历回调中的单个文档节点
@@ -310,6 +311,8 @@ type WordCrossReference struct {
 	Location     string
 	Paragraph    *WordParagraph
 	RunIndex     int
+	SDT          *WordSDT
+	SDTRunIndex  int
 	Resolved     bool
 }
 
@@ -317,31 +320,7 @@ type WordCrossReference struct {
 // 入参: blk 目标文档块
 // 返回: string 规范化后的块类型名("paragraph"/"table"/"sdt"/"altChunk"或空串)
 func docxNormalizedBlockKind(blk WordBlock) string {
-	switch strings.ToLower(strings.TrimSpace(blk.Kind)) {
-	case "paragraph":
-		return "paragraph"
-	case "table":
-		return "table"
-	case "sdt":
-		return "sdt"
-	case "altchunk":
-		return "altChunk"
-	}
-	if strings.TrimSpace(blk.Kind) != "" {
-		return strings.TrimSpace(blk.Kind)
-	}
-	switch {
-	case blk.Paragraph != nil:
-		return "paragraph"
-	case blk.Table != nil:
-		return "table"
-	case blk.SDT != nil:
-		return "sdt"
-	case blk.AltChunk != nil:
-		return "altChunk"
-	default:
-		return ""
-	}
+	return docxNormalizeBlockKind(blk)
 }
 
 // docxParseBookmarkStart 从<w:bookmarkStart>解析书签基本元数据及表格列跨度colFirst/colLast
@@ -2929,17 +2908,27 @@ func docxRewriteDocStyleRefs(d *WordDocument, remap map[string]string) int {
 	}
 	count := 0
 	for i := range d.Styles {
+		changed := false
 		if nv, ok := lookup(d.Styles[i].BasedOn); ok {
 			d.Styles[i].BasedOn = nv
+			changed = true
 			count++
 		}
 		if nv, ok := lookup(d.Styles[i].Next); ok {
 			d.Styles[i].Next = nv
+			changed = true
 			count++
 		}
 		if nv, ok := lookup(d.Styles[i].Link); ok {
 			d.Styles[i].Link = nv
+			changed = true
 			count++
+		}
+		if changed && d.Styles[i].ID != "" {
+			if d.modifiedStyles == nil {
+				d.modifiedStyles = make(map[string]bool)
+			}
+			d.modifiedStyles[d.Styles[i].ID] = true
 		}
 	}
 	for i := range d.Lists {
@@ -3493,22 +3482,76 @@ func docxDeleteParaFromBlocks(blks *[]WordBlock, target *WordParagraph) bool {
 	if blks == nil || target == nil {
 		return false
 	}
+	var walkShape func(sh *WordShape) bool
+	walkShape = func(sh *WordShape) bool {
+		if sh == nil {
+			return false
+		}
+		if len(sh.Blocks) > 0 && docxDeleteParaFromBlocks(&sh.Blocks, target) {
+			return true
+		}
+		for i := range sh.Children {
+			if walkShape(sh.Children[i]) {
+				return true
+			}
+		}
+		return false
+	}
+	var walkRuns func(runs []WordRun) bool
+	walkRuns = func(runs []WordRun) bool {
+		for ri := range runs {
+			if runs[ri].Shape != nil && walkShape(runs[ri].Shape) {
+				return true
+			}
+			if runs[ri].VML != nil && len(runs[ri].VML.textBoxes) > 0 {
+				seen := make(map[string]bool, len(runs[ri].VML.textBoxes))
+				for _, k := range runs[ri].VML.textBoxOrder {
+					if tb, ok := runs[ri].VML.textBoxes[k]; ok && !seen[k] {
+						seen[k] = true
+						if docxDeleteParaFromBlocks(&tb, target) {
+							runs[ri].VML.textBoxes[k] = tb
+							return true
+						}
+					}
+				}
+				if len(seen) < len(runs[ri].VML.textBoxes) {
+					keys := make([]string, 0, len(runs[ri].VML.textBoxes)-len(seen))
+					for k := range runs[ri].VML.textBoxes {
+						if !seen[k] {
+							keys = append(keys, k)
+						}
+					}
+					sort.Strings(keys)
+					for _, k := range keys {
+						tb := runs[ri].VML.textBoxes[k]
+						if docxDeleteParaFromBlocks(&tb, target) {
+							runs[ri].VML.textBoxes[k] = tb
+							return true
+						}
+					}
+				}
+			}
+			if runs[ri].SDT != nil {
+				if len(runs[ri].SDT.Runs) > 0 && walkRuns(runs[ri].SDT.Runs) {
+					return true
+				}
+				if len(runs[ri].SDT.Blocks) > 0 && docxDeleteParaFromBlocks(&runs[ri].SDT.Blocks, target) {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	s := *blks
 	for i := range s {
-		switch s[i].Kind {
+		switch docxNormalizeBlockKind(s[i]) {
 		case "paragraph":
 			if s[i].Paragraph == target {
 				*blks = append(s[:i], s[i+1:]...)
 				return true
 			}
-			if s[i].Paragraph != nil {
-				for ri := range s[i].Paragraph.Runs {
-					if sh := s[i].Paragraph.Runs[ri].Shape; sh != nil && len(sh.Blocks) > 0 {
-						if docxDeleteParaFromBlocks(&sh.Blocks, target) {
-							return true
-						}
-					}
-				}
+			if s[i].Paragraph != nil && walkRuns(s[i].Paragraph.Runs) {
+				return true
 			}
 		case "table":
 			if s[i].Table != nil {
@@ -3521,7 +3564,16 @@ func docxDeleteParaFromBlocks(blks *[]WordBlock, target *WordParagraph) bool {
 				}
 			}
 		case "sdt":
-			if s[i].SDT != nil && docxDeleteParaFromBlocks(&s[i].SDT.Blocks, target) {
+			if s[i].SDT != nil {
+				if docxDeleteParaFromBlocks(&s[i].SDT.Blocks, target) {
+					return true
+				}
+				if len(s[i].SDT.Runs) > 0 && walkRuns(s[i].SDT.Runs) {
+					return true
+				}
+			}
+		case "altChunk":
+			if s[i].AltChunk != nil && docxDeleteParaFromBlocks(&s[i].AltChunk.Blocks, target) {
 				return true
 			}
 		}
@@ -3536,9 +3588,69 @@ func docxDeleteTableFromBlocks(blks *[]WordBlock, target *WordTable) bool {
 	if blks == nil || target == nil {
 		return false
 	}
+	var walkShape func(sh *WordShape) bool
+	walkShape = func(sh *WordShape) bool {
+		if sh == nil {
+			return false
+		}
+		if len(sh.Blocks) > 0 && docxDeleteTableFromBlocks(&sh.Blocks, target) {
+			return true
+		}
+		for i := range sh.Children {
+			if walkShape(sh.Children[i]) {
+				return true
+			}
+		}
+		return false
+	}
+	var walkRuns func(runs []WordRun) bool
+	walkRuns = func(runs []WordRun) bool {
+		for ri := range runs {
+			if runs[ri].Shape != nil && walkShape(runs[ri].Shape) {
+				return true
+			}
+			if runs[ri].VML != nil && len(runs[ri].VML.textBoxes) > 0 {
+				seen := make(map[string]bool, len(runs[ri].VML.textBoxes))
+				for _, k := range runs[ri].VML.textBoxOrder {
+					if tb, ok := runs[ri].VML.textBoxes[k]; ok && !seen[k] {
+						seen[k] = true
+						if docxDeleteTableFromBlocks(&tb, target) {
+							runs[ri].VML.textBoxes[k] = tb
+							return true
+						}
+					}
+				}
+				if len(seen) < len(runs[ri].VML.textBoxes) {
+					keys := make([]string, 0, len(runs[ri].VML.textBoxes)-len(seen))
+					for k := range runs[ri].VML.textBoxes {
+						if !seen[k] {
+							keys = append(keys, k)
+						}
+					}
+					sort.Strings(keys)
+					for _, k := range keys {
+						tb := runs[ri].VML.textBoxes[k]
+						if docxDeleteTableFromBlocks(&tb, target) {
+							runs[ri].VML.textBoxes[k] = tb
+							return true
+						}
+					}
+				}
+			}
+			if runs[ri].SDT != nil {
+				if len(runs[ri].SDT.Runs) > 0 && walkRuns(runs[ri].SDT.Runs) {
+					return true
+				}
+				if len(runs[ri].SDT.Blocks) > 0 && docxDeleteTableFromBlocks(&runs[ri].SDT.Blocks, target) {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	s := *blks
 	for i := range s {
-		switch s[i].Kind {
+		switch docxNormalizeBlockKind(s[i]) {
 		case "table":
 			if s[i].Table == target {
 				*blks = append(s[:i], s[i+1:]...)
@@ -3554,17 +3666,20 @@ func docxDeleteTableFromBlocks(blks *[]WordBlock, target *WordTable) bool {
 				}
 			}
 		case "paragraph":
-			if s[i].Paragraph != nil {
-				for ri := range s[i].Paragraph.Runs {
-					if sh := s[i].Paragraph.Runs[ri].Shape; sh != nil && len(sh.Blocks) > 0 {
-						if docxDeleteTableFromBlocks(&sh.Blocks, target) {
-							return true
-						}
-					}
-				}
+			if s[i].Paragraph != nil && walkRuns(s[i].Paragraph.Runs) {
+				return true
 			}
 		case "sdt":
-			if s[i].SDT != nil && docxDeleteTableFromBlocks(&s[i].SDT.Blocks, target) {
+			if s[i].SDT != nil {
+				if docxDeleteTableFromBlocks(&s[i].SDT.Blocks, target) {
+					return true
+				}
+				if len(s[i].SDT.Runs) > 0 && walkRuns(s[i].SDT.Runs) {
+					return true
+				}
+			}
+		case "altChunk":
+			if s[i].AltChunk != nil && docxDeleteTableFromBlocks(&s[i].AltChunk.Blocks, target) {
 				return true
 			}
 		}
@@ -3579,9 +3694,69 @@ func docxInsertTableRelative(blks *[]WordBlock, target *WordTable, inserted *Wor
 	if blks == nil || target == nil || inserted == nil {
 		return false
 	}
+	var walkShape func(sh *WordShape) bool
+	walkShape = func(sh *WordShape) bool {
+		if sh == nil {
+			return false
+		}
+		if len(sh.Blocks) > 0 && docxInsertTableRelative(&sh.Blocks, target, inserted, after) {
+			return true
+		}
+		for i := range sh.Children {
+			if walkShape(sh.Children[i]) {
+				return true
+			}
+		}
+		return false
+	}
+	var walkRuns func(runs []WordRun) bool
+	walkRuns = func(runs []WordRun) bool {
+		for ri := range runs {
+			if runs[ri].Shape != nil && walkShape(runs[ri].Shape) {
+				return true
+			}
+			if runs[ri].VML != nil && len(runs[ri].VML.textBoxes) > 0 {
+				seen := make(map[string]bool, len(runs[ri].VML.textBoxes))
+				for _, k := range runs[ri].VML.textBoxOrder {
+					if tb, ok := runs[ri].VML.textBoxes[k]; ok && !seen[k] {
+						seen[k] = true
+						if docxInsertTableRelative(&tb, target, inserted, after) {
+							runs[ri].VML.textBoxes[k] = tb
+							return true
+						}
+					}
+				}
+				if len(seen) < len(runs[ri].VML.textBoxes) {
+					keys := make([]string, 0, len(runs[ri].VML.textBoxes)-len(seen))
+					for k := range runs[ri].VML.textBoxes {
+						if !seen[k] {
+							keys = append(keys, k)
+						}
+					}
+					sort.Strings(keys)
+					for _, k := range keys {
+						tb := runs[ri].VML.textBoxes[k]
+						if docxInsertTableRelative(&tb, target, inserted, after) {
+							runs[ri].VML.textBoxes[k] = tb
+							return true
+						}
+					}
+				}
+			}
+			if runs[ri].SDT != nil {
+				if len(runs[ri].SDT.Runs) > 0 && walkRuns(runs[ri].SDT.Runs) {
+					return true
+				}
+				if len(runs[ri].SDT.Blocks) > 0 && docxInsertTableRelative(&runs[ri].SDT.Blocks, target, inserted, after) {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	s := *blks
 	for i := range s {
-		switch s[i].Kind {
+		switch docxNormalizeBlockKind(s[i]) {
 		case "table":
 			if s[i].Table == target {
 				pos := i
@@ -3606,17 +3781,20 @@ func docxInsertTableRelative(blks *[]WordBlock, target *WordTable, inserted *Wor
 				}
 			}
 		case "paragraph":
-			if s[i].Paragraph != nil {
-				for ri := range s[i].Paragraph.Runs {
-					if sh := s[i].Paragraph.Runs[ri].Shape; sh != nil && len(sh.Blocks) > 0 {
-						if docxInsertTableRelative(&sh.Blocks, target, inserted, after) {
-							return true
-						}
-					}
-				}
+			if s[i].Paragraph != nil && walkRuns(s[i].Paragraph.Runs) {
+				return true
 			}
 		case "sdt":
-			if s[i].SDT != nil && docxInsertTableRelative(&s[i].SDT.Blocks, target, inserted, after) {
+			if s[i].SDT != nil {
+				if docxInsertTableRelative(&s[i].SDT.Blocks, target, inserted, after) {
+					return true
+				}
+				if len(s[i].SDT.Runs) > 0 && walkRuns(s[i].SDT.Runs) {
+					return true
+				}
+			}
+		case "altChunk":
+			if s[i].AltChunk != nil && docxInsertTableRelative(&s[i].AltChunk.Blocks, target, inserted, after) {
 				return true
 			}
 		}
@@ -4088,8 +4266,9 @@ func (s *docxWriterState) writePeoplePart(docPart string, people []WordPerson) {
 		b.WriteString(`"/></w15:person>`)
 	}
 	b.WriteString(`</w15:people>`)
-	s.ow.addPart("word/people.xml", docxCTPeople, b.Bytes())
-	s.addInternalRel(docPart, docxRelTypePeople, docxRelTargetPath(docPart, "word/people.xml"))
+	peoplePart := s.resolveAuxPartPath(docPart, docxRelTypePeople, "word/people.xml")
+	s.ow.addPart(peoplePart, docxCTPeople, b.Bytes())
+	s.addInternalRel(docPart, docxRelTypePeople, docxRelTargetPath(docPart, peoplePart))
 }
 
 // buildGlossaryXML 将结构化WordGlossary序列化为标准ECMA-376 word/glossary/document.xml字节
@@ -4101,7 +4280,10 @@ func (s *docxWriterState) buildGlossaryXML(g *WordGlossary, secAvailW float64) [
 	b.WriteString(`<w:glossaryDocument`)
 	b.WriteString(docxRootXMLNS)
 	b.WriteString(`><w:docParts>`)
-	partPath := "word/glossary/document.xml"
+	partPath := s.glossaryPart
+	if partPath == "" {
+		partPath = "word/glossary/document.xml"
+	}
 	for i, entry := range g.Entries {
 		b.WriteString(`<w:docPart><w:docPartPr>`)
 		name := entry.Name
@@ -6061,40 +6243,46 @@ func (f *WordField) Unlink() error {
 // 入参: update 更新后的超链接属性（非空字段生效）
 // 返回: error 空指针错误
 func (h *WordHyperlink) Update(update WordHyperlink) error {
-	if h == nil || h.Paragraph == nil {
+	if h == nil || (h.Paragraph == nil && h.sdt == nil) {
 		return ErrNilArgument
 	}
-	if h.RunStart < 0 || h.RunEnd < h.RunStart || h.RunEnd >= len(h.Paragraph.Runs) {
+	var runs []WordRun
+	if h.sdt != nil {
+		runs = h.sdt.Runs
+	} else {
+		runs = h.Paragraph.Runs
+	}
+	if h.RunStart < 0 || h.RunEnd < h.RunStart || h.RunEnd >= len(runs) {
 		return ErrOutOfRange
 	}
 	for i := h.RunStart; i <= h.RunEnd; i++ {
 		if update.URI != "" && update.Anchor != "" {
-			h.Paragraph.Runs[i].LinkURI = update.URI
-			h.Paragraph.Runs[i].LinkAnchor = update.Anchor
+			runs[i].LinkURI = update.URI
+			runs[i].LinkAnchor = update.Anchor
 		} else if update.URI != "" {
 			if strings.HasPrefix(update.URI, "#") {
 				anc := strings.TrimPrefix(update.URI, "#")
-				h.Paragraph.Runs[i].LinkURI = update.URI
-				h.Paragraph.Runs[i].LinkAnchor = anc
+				runs[i].LinkURI = update.URI
+				runs[i].LinkAnchor = anc
 			} else {
-				h.Paragraph.Runs[i].LinkURI = update.URI
-				h.Paragraph.Runs[i].LinkAnchor = ""
+				runs[i].LinkURI = update.URI
+				runs[i].LinkAnchor = ""
 			}
 		} else if update.Anchor != "" {
-			h.Paragraph.Runs[i].LinkAnchor = update.Anchor
-			h.Paragraph.Runs[i].LinkURI = "#" + update.Anchor
+			runs[i].LinkAnchor = update.Anchor
+			runs[i].LinkURI = "#" + update.Anchor
 		}
 		if update.Tooltip != "" {
-			h.Paragraph.Runs[i].LinkTooltip = update.Tooltip
+			runs[i].LinkTooltip = update.Tooltip
 		}
 		if update.TargetFrame != "" {
-			h.Paragraph.Runs[i].LinkTargetFrame = update.TargetFrame
+			runs[i].LinkTargetFrame = update.TargetFrame
 		}
 	}
 	if update.Text != "" {
-		h.Paragraph.Runs[h.RunStart].Text = update.Text
+		runs[h.RunStart].Text = update.Text
 		for i := h.RunStart + 1; i <= h.RunEnd; i++ {
-			h.Paragraph.Runs[i].Text = ""
+			runs[i].Text = ""
 		}
 		h.Text = update.Text
 	}
@@ -8081,13 +8269,17 @@ func (d *WordDocument) Fields() []*WordField {
 // 返回: []*WordHyperlink 超链接对象切片
 func (d *WordDocument) Hyperlinks() []*WordHyperlink {
 	var out []*WordHyperlink
-	d.Walk(func(node WordNode) bool {
-		if node.Kind != "paragraph" || node.Paragraph == nil {
-			return true
-		}
-		p := node.Paragraph
-		for i := 0; i < len(p.Runs); {
-			r := p.Runs[i]
+	var scanRuns func(p *WordParagraph, runs []WordRun, loc string, ownerSDT *WordSDT)
+	scanRuns = func(p *WordParagraph, runs []WordRun, loc string, ownerSDT *WordSDT) {
+		for i := 0; i < len(runs); {
+			r := runs[i]
+			if r.SDT != nil {
+				if len(r.SDT.Runs) > 0 {
+					scanRuns(p, r.SDT.Runs, loc, r.SDT)
+				}
+				i++
+				continue
+			}
 			if r.LinkURI == "" && r.LinkAnchor == "" {
 				i++
 				continue
@@ -8095,8 +8287,8 @@ func (d *WordDocument) Hyperlinks() []*WordHyperlink {
 			j := i + 1
 			var sb strings.Builder
 			sb.WriteString(r.Text)
-			for j < len(p.Runs) && docxSameHyperlinkRun(r, p.Runs[j]) {
-				sb.WriteString(p.Runs[j].Text)
+			for j < len(runs) && runs[j].SDT == nil && docxSameHyperlinkRun(r, runs[j]) {
+				sb.WriteString(runs[j].Text)
 				j++
 			}
 			anchor := r.LinkAnchor
@@ -8108,14 +8300,20 @@ func (d *WordDocument) Hyperlinks() []*WordHyperlink {
 				Paragraph:   p,
 				RunStart:    i,
 				RunEnd:      j - 1,
-				Location:    node.Location,
+				Location:    loc,
 				Text:        sb.String(),
 				URI:         r.LinkURI,
 				Anchor:      anchor,
 				Tooltip:     r.LinkTooltip,
 				TargetFrame: r.LinkTargetFrame,
+				sdt:         ownerSDT,
 			})
 			i = j
+		}
+	}
+	d.Walk(func(node WordNode) bool {
+		if node.Kind == "paragraph" && node.Paragraph != nil {
+			scanRuns(node.Paragraph, node.Paragraph.Runs, node.Location, nil)
 		}
 		return true
 	})
@@ -9182,11 +9380,23 @@ func (d *WordDocument) RenameStyle(oldID, newID string, newName ...string) error
 	if d.deletedStyles == nil {
 		d.deletedStyles = make(map[string]bool)
 	}
+	for k := range d.deletedStyles {
+		if strings.EqualFold(strings.TrimSpace(k), newID) {
+			delete(d.deletedStyles, k)
+		}
+	}
 	if !strings.EqualFold(origID, newID) {
 		d.deletedStyles[origID] = true
 	}
 	if d.modifiedStyles == nil {
 		d.modifiedStyles = make(map[string]bool)
+	}
+	if origID != newID {
+		for k := range d.modifiedStyles {
+			if strings.EqualFold(strings.TrimSpace(k), origID) {
+				delete(d.modifiedStyles, k)
+			}
+		}
 	}
 	d.modifiedStyles[newID] = true
 	docxRewriteDocStyleRefs(d, map[string]string{strings.ToLower(origID): newID})
@@ -12080,8 +12290,21 @@ func (d *WordDocument) Stats() WordDocumentStats {
 		if len(sh.Blocks) > 0 {
 			walkBlocks(sh.Blocks)
 		}
+		for i := range sh.ChildImages {
+			if sh.ChildImages[i] != nil {
+				st.Images++
+			}
+		}
+		for i := range sh.ChildCharts {
+			if sh.ChildCharts[i] != nil {
+				st.Charts++
+			}
+		}
 		for i := range sh.Children {
-			walkShape(sh.Children[i])
+			if sh.Children[i] != nil {
+				st.Shapes++
+				walkShape(sh.Children[i])
+			}
 		}
 	}
 	walkRuns = func(runs []WordRun) {
@@ -12113,14 +12336,19 @@ func (d *WordDocument) Stats() WordDocumentStats {
 			if r.Chart != nil {
 				st.Charts++
 			}
-			if r.SDT != nil && len(r.SDT.Runs) > 0 {
-				walkRuns(r.SDT.Runs)
+			if r.SDT != nil {
+				if len(r.SDT.Runs) > 0 {
+					walkRuns(r.SDT.Runs)
+				}
+				if len(r.SDT.Blocks) > 0 {
+					walkBlocks(r.SDT.Blocks)
+				}
 			}
 		}
 	}
 	walkBlocks = func(blks []WordBlock) {
 		for i := range blks {
-			switch docxNormalizedBlockKind(blks[i]) {
+			switch docxNormalizeBlockKind(blks[i]) {
 			case "paragraph":
 				if p := blks[i].Paragraph; p != nil {
 					st.Paragraphs++
@@ -12138,6 +12366,10 @@ func (d *WordDocument) Stats() WordDocumentStats {
 			case "sdt":
 				if blks[i].SDT != nil {
 					walkBlocks(blks[i].SDT.Blocks)
+				}
+			case "altChunk":
+				if blks[i].AltChunk != nil {
+					walkBlocks(blks[i].AltChunk.Blocks)
 				}
 			}
 		}
@@ -12325,7 +12557,7 @@ func (d *WordDocument) CrossReferences() []WordCrossReference {
 		}
 	}
 	var out []WordCrossReference
-	var scanRuns func(p *WordParagraph, runs []WordRun, secIdx int, loc string)
+	var scanRuns func(p *WordParagraph, runs []WordRun, secIdx int, loc string, outerRunIdx int, curSDT *WordSDT)
 	var scanBlocks func(blks []WordBlock, secIdx int, loc string)
 	var scanShape func(sh *WordShape, secIdx int, loc string)
 	scanShape = func(sh *WordShape, secIdx int, loc string) {
@@ -12339,10 +12571,16 @@ func (d *WordDocument) CrossReferences() []WordCrossReference {
 			scanShape(sh.Children[i], secIdx, loc)
 		}
 	}
-	scanRuns = func(p *WordParagraph, runs []WordRun, secIdx int, loc string) {
+	scanRuns = func(p *WordParagraph, runs []WordRun, secIdx int, loc string, outerRunIdx int, curSDT *WordSDT) {
 		for ri := range runs {
 			r := &runs[ri]
 			if kind, target, sw, ok := docxParseCrossRefField(r.FieldInstr); ok {
+				runIdx := ri
+				sdtRunIdx := -1
+				if curSDT != nil {
+					runIdx = outerRunIdx
+					sdtRunIdx = ri
+				}
 				out = append(out, WordCrossReference{
 					Kind:         kind,
 					Target:       target,
@@ -12352,12 +12590,23 @@ func (d *WordDocument) CrossReferences() []WordCrossReference {
 					SectionIndex: secIdx,
 					Location:     loc,
 					Paragraph:    p,
-					RunIndex:     ri,
+					RunIndex:     runIdx,
+					SDT:          curSDT,
+					SDTRunIndex:  sdtRunIdx,
 					Resolved:     bmSet[strings.ToLower(target)],
 				})
 			}
-			if r.SDT != nil && len(r.SDT.Runs) > 0 {
-				scanRuns(p, r.SDT.Runs, secIdx, loc)
+			if r.SDT != nil {
+				nextOuter := outerRunIdx
+				if nextOuter < 0 {
+					nextOuter = ri
+				}
+				if len(r.SDT.Runs) > 0 {
+					scanRuns(p, r.SDT.Runs, secIdx, loc, nextOuter, r.SDT)
+				}
+				if len(r.SDT.Blocks) > 0 {
+					scanBlocks(r.SDT.Blocks, secIdx, loc)
+				}
 			}
 			if r.Shape != nil {
 				scanShape(r.Shape, secIdx, loc)
@@ -12376,10 +12625,10 @@ func (d *WordDocument) CrossReferences() []WordCrossReference {
 	}
 	scanBlocks = func(blks []WordBlock, secIdx int, loc string) {
 		for i := range blks {
-			switch docxNormalizedBlockKind(blks[i]) {
+			switch docxNormalizeBlockKind(blks[i]) {
 			case "paragraph":
 				if p := blks[i].Paragraph; p != nil {
-					scanRuns(p, p.Runs, secIdx, loc)
+					scanRuns(p, p.Runs, secIdx, loc, -1, nil)
 				}
 			case "table":
 				if t := blks[i].Table; t != nil {
@@ -12392,6 +12641,10 @@ func (d *WordDocument) CrossReferences() []WordCrossReference {
 			case "sdt":
 				if blks[i].SDT != nil {
 					scanBlocks(blks[i].SDT.Blocks, secIdx, loc)
+				}
+			case "altChunk":
+				if blks[i].AltChunk != nil {
+					scanBlocks(blks[i].AltChunk.Blocks, secIdx, loc)
 				}
 			}
 		}
@@ -12477,14 +12730,19 @@ func (d *WordDocument) RecalculateTableFormulas() int {
 					collectBM(r.VML.textBoxes[k])
 				}
 			}
-			if r.SDT != nil && len(r.SDT.Runs) > 0 {
-				collectBMRuns(r.SDT.Runs)
+			if r.SDT != nil {
+				if len(r.SDT.Runs) > 0 {
+					collectBMRuns(r.SDT.Runs)
+				}
+				if len(r.SDT.Blocks) > 0 {
+					collectBM(r.SDT.Blocks)
+				}
 			}
 		}
 	}
 	collectBM = func(blks []WordBlock) {
 		for i := range blks {
-			switch docxNormalizedBlockKind(blks[i]) {
+			switch docxNormalizeBlockKind(blks[i]) {
 			case "paragraph":
 				p := blks[i].Paragraph
 				if p == nil {
@@ -12508,6 +12766,10 @@ func (d *WordDocument) RecalculateTableFormulas() int {
 			case "sdt":
 				if blks[i].SDT != nil && !blks[i].SDT.isTOC {
 					collectBM(blks[i].SDT.Blocks)
+				}
+			case "altChunk":
+				if blks[i].AltChunk != nil {
+					collectBM(blks[i].AltChunk.Blocks)
 				}
 			}
 		}

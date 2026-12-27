@@ -269,6 +269,8 @@ type htmlFlowImage struct {
 	dispMIME    string
 	dispData    []byte
 	dispDPI     float64
+	dispMaxPx   uint64
+	dispHasLim  bool
 }
 
 // htmlPPTXFlowSlot 描述PPTX流式导出中单个逻辑视图页与真实OPC部件集合的映射关系
@@ -389,6 +391,35 @@ type htmlXLSXSparklineEntry struct {
 	sp  Sparkline
 }
 
+// htmlLimitsCtxKey 作为上下文键在HTML导出链路中透传调用方配置的光栅与解码资源上限
+type htmlLimitsCtxKey struct{}
+
+// htmlWithRenderLimits 将可选光栅与解码资源上限绑定至HTML导出上下文
+// 入参: ctx 基础上下文, limits 可选资源上限指针
+// 返回: context.Context 携带资源上限的上下文
+func htmlWithRenderLimits(ctx context.Context, limits *gfxgo.Limits) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if limits == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, htmlLimitsCtxKey{}, limits)
+}
+
+// htmlRenderLimitsFromContext 从HTML导出上下文中读取可选光栅与解码资源上限
+// 入参: ctx 导出上下文
+// 返回: *gfxgo.Limits 资源上限指针（未配置返回nil）
+func htmlRenderLimitsFromContext(ctx context.Context) *gfxgo.Limits {
+	if ctx == nil {
+		return nil
+	}
+	if lim, ok := ctx.Value(htmlLimitsCtxKey{}).(*gfxgo.Limits); ok {
+		return lim
+	}
+	return nil
+}
+
 // ExportHTML 携带可选幻灯片时间轴/备注元数据与文档大纲树将PageScene切片导出为固定版式、动态交互或流式语义单文件HTML5
 // 入参: ctx 取消上下文, scenes 页面场景切片, meta 可选逐页幻灯片元数据切片, outlines 可选文档大纲目录树, w 目标HTML输出流, opts HTML导出选项
 // 返回: error 参数、取消或写入错误
@@ -402,6 +433,7 @@ func ExportHTML(ctx context.Context, scenes []*PageScene, meta []HTMLSlideMeta, 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	ctx = htmlWithRenderLimits(ctx, opts.SVGOptions.Limits)
 	selected := htmlSelectIndices(len(scenes), opts.Pages)
 	if len(selected) == 0 && len(scenes) > 0 && len(opts.Pages) > 0 {
 		return fmt.Errorf("%w: no valid page indices selected", ErrOutOfRange)
@@ -1361,6 +1393,7 @@ func htmlRenderElementsInlineSVG(ctx context.Context, elems []SceneElement, boun
 	sw := &svgSceneWriter{
 		ctx:             ctx,
 		prec:            2,
+		opts:            SVGOptions{FallbackDPI: fallbackDPI, Limits: htmlRenderLimitsFromContext(ctx)},
 		fonts:           fonts,
 		imgCache:        imgCache,
 		pngEnc:          enc,
@@ -1677,20 +1710,6 @@ func htmlBuildWordShapeOwnSceneElements(sh *WordShape, ox, oy float64, out *[]Sc
 					})
 				}
 			}
-		}
-	}
-}
-
-// htmlBuildWordShapeSceneElements 递归将WordShape及其子形状的矢量几何与图片填充转换为SceneElement切片
-// 入参: sh Word形状模型, ox X偏移, oy Y偏移, out 输出场景元素切片指针
-func htmlBuildWordShapeSceneElements(sh *WordShape, ox, oy float64, out *[]SceneElement) {
-	if sh == nil {
-		return
-	}
-	htmlBuildWordShapeOwnSceneElements(sh, ox, oy, out)
-	for _, ch := range sh.Children {
-		if ch != nil {
-			htmlBuildWordShapeSceneElements(ch, ox+ch.X, oy+ch.Y, out)
 		}
 	}
 }
@@ -2251,6 +2270,7 @@ func htmlWriteDocumentCoreWithMedia(ctx context.Context, scenes []*PageScene, me
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	ctx = htmlWithRenderLimits(ctx, opts.SVGOptions.Limits)
 	if opts.Mode == HTMLModeAuto {
 		if htmlMetaHasSlidesEffects(meta) {
 			opts.Mode = HTMLModeSlides
@@ -3042,28 +3062,7 @@ func htmlFlowWriteAnchor(bw *bufio.Writer, href, text string) {
 // 入参: data 原始图像字节切片
 // 返回: bool 是否为受支持的元文件格式
 func htmlFlowIsMetafileBytes(data []byte) bool {
-	raw := data
-	if len(raw) >= 10 && raw[0] == 0x1F && raw[1] == 0x8B {
-		dec, ok := decompressMetafileGzip(raw)
-		if !ok {
-			return false
-		}
-		raw = dec
-	}
-	if len(raw) >= 88 && binary.LittleEndian.Uint32(raw[0:4]) == emrHeader && binary.LittleEndian.Uint32(raw[40:44]) == emfSignature {
-		return true
-	}
-	if len(raw) >= 22 && binary.LittleEndian.Uint32(raw[0:4]) == wmfAldusMagic {
-		return true
-	}
-	if len(raw) >= 18 {
-		ft := binary.LittleEndian.Uint16(raw[0:2])
-		hs := binary.LittleEndian.Uint16(raw[2:4])
-		if (ft == 1 || ft == 2) && hs == 9 {
-			return true
-		}
-	}
-	return false
+	return probeMetafileFormat(data) != ""
 }
 
 // htmlFlowIsSVGBytes 依据实际XML/SVG字节特征判断载荷是否为矢量SVG文档
@@ -3240,8 +3239,9 @@ func htmlFlowResolveBrowserImageWithDPI(ctx context.Context, img *htmlFlowImage,
 	if !isFiniteFloat(effDPI) || effDPI <= 0 {
 		effDPI = 144.0
 	}
+	limPx, hasLim := resolveRenderPixelLimit(htmlRenderLimitsFromContext(ctx), renderMaxDecodePixels)
 	img.mu.Lock()
-	if img.encoded && math.Abs(img.dispDPI-effDPI) < 1e-3 {
+	if img.encoded && math.Abs(img.dispDPI-effDPI) < 1e-3 && img.dispHasLim == hasLim && img.dispMaxPx == limPx {
 		mime, data := img.dispMIME, img.dispData
 		img.mu.Unlock()
 		return mime, data, nil
@@ -3255,6 +3255,8 @@ func htmlFlowResolveBrowserImageWithDPI(ctx context.Context, img *htmlFlowImage,
 	img.dispMIME = mime
 	img.dispData = payload
 	img.dispDPI = effDPI
+	img.dispMaxPx = limPx
+	img.dispHasLim = hasLim
 	img.encoded = true
 	outMIME, outData := img.dispMIME, img.dispData
 	img.mu.Unlock()
@@ -3294,8 +3296,9 @@ func htmlFlowEncodeBrowserPayloadWithDPI(ctx context.Context, data []byte, forma
 	}
 	fmtLow := strings.ToLower(strings.TrimSpace(format))
 	if fmtLow == "emf" || fmtLow == "wmf" || fmtLow == "emz" || fmtLow == "wmz" || htmlFlowIsMetafileBytes(data) {
+		limits := htmlRenderLimitsFromContext(ctx)
 		wPt, hPt := htmlFlowMetafileTargetSize(data, hintW, hintH)
-		elems, ok := parseMetafileToSceneElements(data, wPt, hPt, fonts)
+		elems, ok := parseMetafileToSceneElementsWithLimits(data, wPt, hPt, fonts, limits, nil)
 		if !ok || len(elems) == 0 {
 			return "", nil, nil
 		}
@@ -3306,13 +3309,15 @@ func htmlFlowEncodeBrowserPayloadWithDPI(ctx context.Context, data []byte, forma
 		if !isFiniteFloat(dpi) || dpi <= 0 {
 			dpi = 144.0
 		}
-		scale := dpi / 72.0
-		maxPixels := float64(renderMaxDecodePixels)
-		if area := (wPt * scale) * (hPt * scale); !isFiniteFloat(area) || area > maxPixels {
-			if area > 0 && isFiniteFloat(area) {
-				dpi *= math.Sqrt(maxPixels / area)
-			} else {
-				dpi = 144.0
+		if limPx, hasLim := resolveRenderPixelLimit(limits, renderMaxDecodePixels); hasLim {
+			scale := dpi / 72.0
+			maxPixels := float64(limPx)
+			if area := (wPt * scale) * (hPt * scale); !isFiniteFloat(area) || area > maxPixels {
+				if area > 0 && isFiniteFloat(area) {
+					dpi *= math.Sqrt(maxPixels / area)
+				} else {
+					dpi = 144.0
+				}
 			}
 		}
 		if !isFiniteFloat(dpi) || dpi <= 0 {
@@ -3324,7 +3329,7 @@ func htmlFlowEncodeBrowserPayloadWithDPI(ctx context.Context, data []byte, forma
 		if ic == nil {
 			ic = newRenderImageCache()
 		}
-		rgba, rerr := renderSceneToRGBACore(ctx, tmpScene, RenderOptions{DPI: dpi, Background: &tr}, fonts, nil, ic)
+		rgba, rerr := renderSceneToRGBACore(ctx, tmpScene, RenderOptions{DPI: dpi, Background: &tr, Limits: limits}, fonts, nil, ic)
 		if rerr != nil {
 			if isContextCancelErr(rerr, ctx) {
 				return "", nil, contextCancelErr(rerr, ctx)
@@ -3343,12 +3348,13 @@ func htmlFlowEncodeBrowserPayloadWithDPI(ctx context.Context, data []byte, forma
 		}
 		return htmlFlowSanitizeImageMIME("image/png"), pngBuf.Bytes(), nil
 	}
+	limits := htmlRenderLimitsFromContext(ctx)
 	var bm *cachedBitmap
 	var derr error
 	if imgCache != nil {
-		bm, _, derr = imgCache.loadBitmapWithSumLimits(ctx, data, nil)
+		bm, _, derr = imgCache.loadBitmapWithSumLimits(ctx, data, limits)
 	} else {
-		bm, derr = decodeBitmapDirectWithLimits(ctx, data, nil)
+		bm, derr = decodeBitmapDirectWithLimits(ctx, data, limits)
 	}
 	if derr != nil {
 		if isContextCancelErr(derr, ctx) {
@@ -4682,37 +4688,58 @@ func htmlDocxStripInternalTokens(s string) string {
 	if !strings.ContainsRune(s, '{') {
 		return s
 	}
-	for _, tok := range []string{docxFieldPageToken, docxFieldNumPagesToken, docxFieldNumWordsToken, docxFieldNumCharsToken, docxFieldSectionPagesToken, docxFieldSectionToken} {
-		s = strings.ReplaceAll(s, tok, "")
-	}
-	for {
-		idx := strings.Index(s, "{{__DOCX_")
-		if idx < 0 {
+	var sb strings.Builder
+	sb.Grow(len(s))
+	pos := 0
+	for pos < len(s) {
+		rel := strings.IndexByte(s[pos:], '{')
+		if rel < 0 {
+			sb.WriteString(s[pos:])
 			break
 		}
-		end := strings.Index(s[idx+2:], "}}")
-		if end < 0 {
-			s = s[:idx]
-			break
+		if rel > 0 {
+			sb.WriteString(s[pos : pos+rel])
+			pos += rel
 		}
-		s = s[:idx] + s[idx+2+end+2:]
-	}
-	prefixes := []string{docxFieldPageRefPrefix, docxFieldStyleRefPrefix, docxFieldIfPagePrefix, docxFieldRefPrefix, docxFieldNoteRefPrefix, docxFieldDocVarPrefix, docxFieldDocPropPrefix}
-	for _, pref := range prefixes {
-		for {
-			idx := strings.Index(s, pref)
-			if idx < 0 {
+		rest := s[pos:]
+		matched := false
+		for _, tok := range [6]string{docxFieldPageToken, docxFieldNumPagesToken, docxFieldNumWordsToken, docxFieldNumCharsToken, docxFieldSectionPagesToken, docxFieldSectionToken} {
+			if strings.HasPrefix(rest, tok) {
+				pos += len(tok)
+				matched = true
 				break
 			}
-			end := docxFindMatchingBrace(s, idx)
+		}
+		if matched {
+			continue
+		}
+		if strings.HasPrefix(rest, "{{__DOCX_") {
+			end := strings.Index(rest[2:], "}}")
 			if end < 0 {
-				s = s[:idx]
 				break
 			}
-			s = s[:idx] + s[end+1:]
+			pos += 2 + end + 2
+			continue
 		}
+		for _, pref := range [7]string{docxFieldPageRefPrefix, docxFieldStyleRefPrefix, docxFieldIfPagePrefix, docxFieldRefPrefix, docxFieldNoteRefPrefix, docxFieldDocVarPrefix, docxFieldDocPropPrefix} {
+			if strings.HasPrefix(rest, pref) {
+				end := docxFindMatchingBrace(s, pos)
+				if end < 0 {
+					pos = len(s)
+				} else {
+					pos = end + 1
+				}
+				matched = true
+				break
+			}
+		}
+		if matched {
+			continue
+		}
+		sb.WriteByte('{')
+		pos++
 	}
-	return s
+	return sb.String()
 }
 
 // htmlDocxLookupStyleRef 在流式索引中查找STYLEREF目标样式对应的标题文本或编号标签
@@ -4822,205 +4849,199 @@ func htmlDocxLookupStyleRef(fctx *htmlDocxFlowFieldCtx, rawSpec string, secIdx i
 	return formatRec(*chosen)
 }
 
-// htmlDocxResolveFieldText 求解或安全清理DOCX流式HTML文本中的动态域占位符与双花括号内部令牌
+// htmlDocxResolveFieldText 单趟求解或安全清理DOCX流式HTML文本中的动态域占位符与双花括号内部令牌
 // 入参: raw 原始文本, fieldFmt 域格式开关, fctx 动态域求解上下文, curPage 当前0基页码, secIdx 当前0基节索引, totalPages 文档总页数
 // 返回: string 求值并清理后的可展示文本
 func htmlDocxResolveFieldText(raw, fieldFmt string, fctx *htmlDocxFlowFieldCtx, curPage, secIdx, totalPages int) string {
 	if !strings.ContainsRune(raw, '{') {
 		return raw
 	}
-	text := raw
 	pageNum := max(curPage+1, 1)
 	totPages := max(totalPages, 1)
+	secFmt := ""
 	if fctx != nil && fctx.doc != nil && secIdx >= 0 && secIdx < len(fctx.doc.Sections) && fctx.doc.Sections[secIdx] != nil {
 		sec := fctx.doc.Sections[secIdx]
 		if sec.HasPageNumStart && sec.PageNumStart >= 0 && curPage == 0 {
 			pageNum = sec.PageNumStart
 		}
+		secFmt = sec.PageNumFormat
 	}
-	secFmt := ""
-	if fctx != nil && fctx.doc != nil && secIdx >= 0 && secIdx < len(fctx.doc.Sections) && fctx.doc.Sections[secIdx] != nil {
-		secFmt = fctx.doc.Sections[secIdx].PageNumFormat
-	}
-	if strings.Contains(text, docxFieldPageToken) {
-		text = strings.ReplaceAll(text, docxFieldPageToken, docxFormatFieldNumber(pageNum, fieldFmt, secFmt))
-	}
-	if strings.Contains(text, docxFieldNumPagesToken) {
-		text = strings.ReplaceAll(text, docxFieldNumPagesToken, docxFormatFieldNumber(totPages, fieldFmt, ""))
-	}
-	if strings.Contains(text, docxFieldSectionPagesToken) {
-		text = strings.ReplaceAll(text, docxFieldSectionPagesToken, docxFormatFieldNumber(totPages, fieldFmt, ""))
-	}
-	if strings.Contains(text, docxFieldSectionToken) {
-		text = strings.ReplaceAll(text, docxFieldSectionToken, docxFormatFieldNumber(secIdx+1, fieldFmt, ""))
-	}
-	if fctx != nil && strings.Contains(text, docxFieldNumWordsToken) {
-		text = strings.ReplaceAll(text, docxFieldNumWordsToken, docxFormatFieldNumber(fctx.numWords, fieldFmt, ""))
-	}
-	if fctx != nil && strings.Contains(text, docxFieldNumCharsToken) {
-		text = strings.ReplaceAll(text, docxFieldNumCharsToken, docxFormatFieldNumber(fctx.numChars, fieldFmt, ""))
-	}
-	for {
-		idx := strings.Index(text, "{{__DOCX_STYLEREF__:")
-		if idx < 0 {
-			break
-		}
-		end := strings.Index(text[idx+2:], "}}")
-		if end < 0 {
-			text = text[:idx]
-			break
-		}
-		spec := text[idx+len("{{__DOCX_STYLEREF__:") : idx+2+end]
-		rep := docxFormatFieldText(htmlDocxLookupStyleRef(fctx, spec, secIdx), fieldFmt)
-		text = text[:idx] + rep + text[idx+2+end+2:]
-	}
-	for {
-		idx := strings.Index(text, docxFieldStyleRefPrefix)
-		if idx < 0 {
-			break
-		}
-		end := docxFindMatchingBrace(text, idx)
-		if end < 0 {
-			text = text[:idx]
-			break
-		}
-		spec := text[idx+len(docxFieldStyleRefPrefix) : end]
-		rep := docxFormatFieldText(htmlDocxLookupStyleRef(fctx, spec, secIdx), fieldFmt)
-		text = text[:idx] + rep + text[end+1:]
-	}
-	for {
-		idx := strings.Index(text, docxFieldPageRefPrefix)
-		if idx < 0 {
-			break
-		}
-		end := docxFindMatchingBrace(text, idx)
-		if end < 0 {
-			text = text[:idx]
-			break
-		}
-		spec := strings.TrimSpace(text[idx+len(docxFieldPageRefPrefix) : end])
+	stripSwitches := func(spec string) string {
+		spec = strings.TrimSpace(spec)
 		for strings.HasPrefix(spec, `\`) {
 			if sp := strings.IndexByte(spec, ' '); sp >= 0 {
 				spec = strings.TrimSpace(spec[sp+1:])
 			} else {
-				spec = ""
+				return ""
+			}
+		}
+		return spec
+	}
+	var sb strings.Builder
+	sb.Grow(len(raw))
+	pos := 0
+	for pos < len(raw) {
+		rel := strings.IndexByte(raw[pos:], '{')
+		if rel < 0 {
+			sb.WriteString(raw[pos:])
+			break
+		}
+		if rel > 0 {
+			sb.WriteString(raw[pos : pos+rel])
+			pos += rel
+		}
+		rest := raw[pos:]
+		switch {
+		case strings.HasPrefix(rest, docxFieldPageToken):
+			sb.WriteString(docxFormatFieldNumber(pageNum, fieldFmt, secFmt))
+			pos += len(docxFieldPageToken)
+		case strings.HasPrefix(rest, docxFieldNumPagesToken):
+			sb.WriteString(docxFormatFieldNumber(totPages, fieldFmt, ""))
+			pos += len(docxFieldNumPagesToken)
+		case strings.HasPrefix(rest, docxFieldSectionPagesToken):
+			sb.WriteString(docxFormatFieldNumber(totPages, fieldFmt, ""))
+			pos += len(docxFieldSectionPagesToken)
+		case strings.HasPrefix(rest, docxFieldSectionToken):
+			sb.WriteString(docxFormatFieldNumber(secIdx+1, fieldFmt, ""))
+			pos += len(docxFieldSectionToken)
+		case strings.HasPrefix(rest, docxFieldNumWordsToken):
+			if fctx != nil {
+				sb.WriteString(docxFormatFieldNumber(fctx.numWords, fieldFmt, ""))
+			}
+			pos += len(docxFieldNumWordsToken)
+		case strings.HasPrefix(rest, docxFieldNumCharsToken):
+			if fctx != nil {
+				sb.WriteString(docxFormatFieldNumber(fctx.numChars, fieldFmt, ""))
+			}
+			pos += len(docxFieldNumCharsToken)
+		case strings.HasPrefix(rest, "{{__DOCX_STYLEREF__:"):
+			end := strings.Index(rest[2:], "}}")
+			if end < 0 {
+				pos = len(raw)
 				break
 			}
-		}
-		rep := ""
-		if fctx != nil && spec != "" {
-			if pg := fctx.bookmarkPage[strings.ToLower(spec)]; pg > 0 {
-				rep = docxFormatFieldNumber(pg, fieldFmt, "")
-			}
-		}
-		text = text[:idx] + rep + text[end+1:]
-	}
-	for {
-		idx := strings.Index(text, docxFieldRefPrefix)
-		if idx < 0 {
-			break
-		}
-		end := docxFindMatchingBrace(text, idx)
-		if end < 0 {
-			text = text[:idx]
-			break
-		}
-		spec := strings.TrimSpace(text[idx+len(docxFieldRefPrefix) : end])
-		for strings.HasPrefix(spec, `\`) {
-			if sp := strings.IndexByte(spec, ' '); sp >= 0 {
-				spec = strings.TrimSpace(spec[sp+1:])
-			} else {
-				spec = ""
+			spec := rest[len("{{__DOCX_STYLEREF__:") : 2+end]
+			sb.WriteString(docxFormatFieldText(htmlDocxLookupStyleRef(fctx, spec, secIdx), fieldFmt))
+			pos += 2 + end + 2
+		case strings.HasPrefix(rest, "{{__DOCX_"):
+			end := strings.Index(rest[2:], "}}")
+			if end < 0 {
+				pos = len(raw)
 				break
 			}
-		}
-		rep := ""
-		if fctx != nil && spec != "" {
-			rep = docxFormatFieldText(fctx.bookmarkText[strings.ToLower(spec)], fieldFmt)
-		}
-		text = text[:idx] + rep + text[end+1:]
-	}
-	for {
-		idx := strings.Index(text, docxFieldNoteRefPrefix)
-		if idx < 0 {
-			break
-		}
-		end := docxFindMatchingBrace(text, idx)
-		if end < 0 {
-			text = text[:idx]
-			break
-		}
-		spec := strings.TrimSpace(text[idx+len(docxFieldNoteRefPrefix) : end])
-		rep := ""
-		if fctx != nil && spec != "" {
-			if seq := fctx.noteSeq["bm:"+strings.ToLower(spec)]; seq > 0 {
-				rep = strconv.Itoa(seq)
+			pos += 2 + end + 2
+		case strings.HasPrefix(rest, docxFieldStyleRefPrefix):
+			end := docxFindMatchingBrace(raw, pos)
+			if end < 0 {
+				pos = len(raw)
+				break
 			}
-		}
-		text = text[:idx] + rep + text[end+1:]
-	}
-	for {
-		idx := strings.Index(text, docxFieldDocVarPrefix)
-		if idx < 0 {
-			break
-		}
-		end := docxFindMatchingBrace(text, idx)
-		if end < 0 {
-			text = text[:idx]
-			break
-		}
-		key := strings.TrimSpace(text[idx+len(docxFieldDocVarPrefix) : end])
-		rep := ""
-		if fctx != nil && fctx.doc != nil && key != "" {
-			if v, ok := fctx.doc.DocVars[key]; ok {
-				rep = v
-			} else {
-				for dk, dv := range fctx.doc.DocVars {
-					if strings.EqualFold(dk, key) {
-						rep = dv
-						break
+			spec := raw[pos+len(docxFieldStyleRefPrefix) : end]
+			sb.WriteString(docxFormatFieldText(htmlDocxLookupStyleRef(fctx, spec, secIdx), fieldFmt))
+			pos = end + 1
+		case strings.HasPrefix(rest, docxFieldPageRefPrefix):
+			end := docxFindMatchingBrace(raw, pos)
+			if end < 0 {
+				pos = len(raw)
+				break
+			}
+			spec := stripSwitches(raw[pos+len(docxFieldPageRefPrefix) : end])
+			if fctx != nil && spec != "" {
+				if pg := fctx.bookmarkPage[strings.ToLower(spec)]; pg > 0 {
+					sb.WriteString(docxFormatFieldNumber(pg, fieldFmt, ""))
+				}
+			}
+			pos = end + 1
+		case strings.HasPrefix(rest, docxFieldRefPrefix):
+			end := docxFindMatchingBrace(raw, pos)
+			if end < 0 {
+				pos = len(raw)
+				break
+			}
+			spec := stripSwitches(raw[pos+len(docxFieldRefPrefix) : end])
+			if fctx != nil && spec != "" {
+				sb.WriteString(docxFormatFieldText(fctx.bookmarkText[strings.ToLower(spec)], fieldFmt))
+			}
+			pos = end + 1
+		case strings.HasPrefix(rest, docxFieldNoteRefPrefix):
+			end := docxFindMatchingBrace(raw, pos)
+			if end < 0 {
+				pos = len(raw)
+				break
+			}
+			spec := strings.TrimSpace(raw[pos+len(docxFieldNoteRefPrefix) : end])
+			if fctx != nil && spec != "" {
+				if seq := fctx.noteSeq["bm:"+strings.ToLower(spec)]; seq > 0 {
+					sb.WriteString(strconv.Itoa(seq))
+				}
+			}
+			pos = end + 1
+		case strings.HasPrefix(rest, docxFieldDocVarPrefix):
+			end := docxFindMatchingBrace(raw, pos)
+			if end < 0 {
+				pos = len(raw)
+				break
+			}
+			key := strings.TrimSpace(raw[pos+len(docxFieldDocVarPrefix) : end])
+			rep := ""
+			if fctx != nil && fctx.doc != nil && key != "" {
+				if v, ok := fctx.doc.DocVars[key]; ok {
+					rep = v
+				} else {
+					for dk, dv := range fctx.doc.DocVars {
+						if strings.EqualFold(dk, key) {
+							rep = dv
+							break
+						}
 					}
 				}
 			}
-		}
-		text = text[:idx] + docxFormatFieldText(rep, fieldFmt) + text[end+1:]
-	}
-	for {
-		idx := strings.Index(text, docxFieldDocPropPrefix)
-		if idx < 0 {
-			break
-		}
-		end := docxFindMatchingBrace(text, idx)
-		if end < 0 {
-			text = text[:idx]
-			break
-		}
-		key := strings.ToLower(strings.TrimSpace(text[idx+len(docxFieldDocPropPrefix) : end]))
-		rep := ""
-		if fctx != nil && fctx.doc != nil {
-			pr := fctx.doc.Properties
-			switch key {
-			case "title":
-				rep = pr.Title
-			case "author", "creator":
-				rep = pr.Creator
-			case "subject":
-				rep = pr.Subject
-			case "keywords":
-				rep = pr.Keywords
-			case "comments", "description":
-				rep = pr.Description
-			case "category":
-				rep = pr.Category
-			case "company":
-				rep = pr.Company
-			case "manager":
-				rep = pr.Manager
+			sb.WriteString(docxFormatFieldText(rep, fieldFmt))
+			pos = end + 1
+		case strings.HasPrefix(rest, docxFieldDocPropPrefix):
+			end := docxFindMatchingBrace(raw, pos)
+			if end < 0 {
+				pos = len(raw)
+				break
 			}
+			key := strings.ToLower(strings.TrimSpace(raw[pos+len(docxFieldDocPropPrefix) : end]))
+			rep := ""
+			if fctx != nil && fctx.doc != nil {
+				pr := fctx.doc.Properties
+				switch key {
+				case "title":
+					rep = pr.Title
+				case "author", "creator":
+					rep = pr.Creator
+				case "subject":
+					rep = pr.Subject
+				case "keywords":
+					rep = pr.Keywords
+				case "comments", "description":
+					rep = pr.Description
+				case "category":
+					rep = pr.Category
+				case "company":
+					rep = pr.Company
+				case "manager":
+					rep = pr.Manager
+				}
+			}
+			sb.WriteString(docxFormatFieldText(rep, fieldFmt))
+			pos = end + 1
+		case strings.HasPrefix(rest, docxFieldIfPagePrefix):
+			end := docxFindMatchingBrace(raw, pos)
+			if end < 0 {
+				pos = len(raw)
+				break
+			}
+			pos = end + 1
+		default:
+			sb.WriteByte('{')
+			pos++
 		}
-		text = text[:idx] + docxFormatFieldText(rep, fieldFmt) + text[end+1:]
 	}
-	return htmlDocxStripInternalTokens(text)
+	return sb.String()
 }
 
 // htmlDocxPickFontForText 按文本语言脚本在Run与样式字体槽中选取有效字体族名称
@@ -7928,14 +7949,7 @@ func htmlXLSXSheetHasHeaderRow(wb *Workbook, sh *Sheet, sheetIdx int, visibleRow
 	if len(colMap) == 0 {
 		return false
 	}
-	nonEmptyCnt := 0
-	allBold := true
-	allFilled := true
-	for _, c := range visibleCols {
-		cell, ok := colMap[c]
-		if !ok {
-			continue
-		}
+	cellText := func(cell Cell) string {
 		txt := strings.TrimSpace(cell.Text)
 		if txt == "" && len(cell.RichText) > 0 {
 			var sb strings.Builder
@@ -7947,103 +7961,185 @@ func htmlXLSXSheetHasHeaderRow(wb *Workbook, sh *Sheet, sheetIdx int, visibleRow
 		if txt == "" {
 			txt = strings.TrimSpace(cell.Raw)
 		}
+		return txt
+	}
+	nonEmptyCnt := 0
+	allBold := true
+	allFilled := true
+	allBottomBorder := true
+	allCentered := true
+	hasKVColon := false
+	firstTextCols := make(map[int]bool, len(colMap))
+	firstSampleCol := -1
+	for _, c := range visibleCols {
+		cell, ok := colMap[c]
+		if !ok {
+			continue
+		}
+		txt := cellText(cell)
 		if txt == "" {
 			continue
 		}
 		if cell.Type == CellNumber {
 			return false
 		}
+		if strings.HasSuffix(txt, ":") || strings.HasSuffix(txt, "：") {
+			hasKVColon = true
+		}
 		nonEmptyCnt++
+		firstTextCols[c] = true
+		if firstSampleCol < 0 {
+			firstSampleCol = c
+		}
 		st := sh.effectiveCellStyle(firstRow, c)
 		if st == nil || !st.Bold {
 			allBold = false
 		}
-		if st == nil || st.FillColor == nil || st.FillColor.A == 0 {
+		if st == nil || ((st.FillColor == nil || st.FillColor.A == 0) && st.GradientFill == nil) {
 			allFilled = false
+		}
+		if st == nil || htmlCellBorderToCSS(st.Borders[2]) == "" {
+			allBottomBorder = false
+		}
+		if st == nil || !strings.EqualFold(strings.TrimSpace(st.HAlign), "center") {
+			allCentered = false
 		}
 	}
 	if nonEmptyCnt < 2 {
 		return false
 	}
-	if firstRowCrossesBody {
-		return true
-	}
-	firstTextCols := make(map[int]bool, nonEmptyCnt)
-	for _, c := range visibleCols {
-		cell, ok := colMap[c]
-		if !ok {
-			continue
-		}
-		txt := strings.TrimSpace(cell.Text)
-		if txt == "" && len(cell.RichText) > 0 {
-			var sb strings.Builder
-			for _, rt := range cell.RichText {
-				sb.WriteString(rt.Text)
+	if allBold || allFilled || allBottomBorder || allCentered {
+		nextRow := visibleRows[1]
+		nextMap := sh.Rows[nextRow]
+		nextHasDistinctStyle := false
+		nextNonEmpty := 0
+		for _, c := range visibleCols {
+			cell, ok := nextMap[c]
+			if !ok {
+				continue
 			}
-			txt = strings.TrimSpace(sb.String())
-		}
-		if txt == "" {
-			txt = strings.TrimSpace(cell.Raw)
-		}
-		if txt != "" {
-			firstTextCols[c] = true
-		}
-	}
-	hasTypeTransition := false
-	scanRows := len(visibleRows)
-	if scanRows > 6 {
-		scanRows = 6
-	}
-	for rPos := 1; rPos < scanRows && !hasTypeTransition; rPos++ {
-		rm := sh.Rows[visibleRows[rPos]]
-		for c := range firstTextCols {
-			if cell, ok := rm[c]; ok && cell.Type == CellNumber {
-				hasTypeTransition = true
+			if cellText(cell) == "" {
+				continue
+			}
+			nextNonEmpty++
+			if cell.Type == CellNumber {
+				nextHasDistinctStyle = true
 				break
 			}
-		}
-	}
-	if hasTypeTransition {
-		return true
-	}
-	if !allBold && !allFilled {
-		return false
-	}
-	nextRow := visibleRows[1]
-	nextMap := sh.Rows[nextRow]
-	nextHasDistinctStyle := false
-	nextNonEmpty := 0
-	for _, c := range visibleCols {
-		cell, ok := nextMap[c]
-		if !ok {
-			continue
-		}
-		txt := strings.TrimSpace(cell.Text)
-		if txt == "" {
-			txt = strings.TrimSpace(cell.Raw)
-		}
-		if txt == "" && len(cell.RichText) == 0 {
-			continue
-		}
-		nextNonEmpty++
-		if cell.Type == CellNumber {
-			nextHasDistinctStyle = true
-			break
-		}
-		st := sh.effectiveCellStyle(nextRow, c)
-		if allBold && (st == nil || !st.Bold) {
-			nextHasDistinctStyle = true
-			break
-		}
-		if allFilled {
-			firstSt := sh.effectiveCellStyle(firstRow, c)
-			if st == nil || st.FillColor == nil || st.FillColor.A == 0 || (firstSt != nil && firstSt.FillColor != nil && *st.FillColor != *firstSt.FillColor) {
+			st := sh.effectiveCellStyle(nextRow, c)
+			refCol := c
+			if !firstTextCols[refCol] && firstSampleCol >= 0 {
+				refCol = firstSampleCol
+			}
+			firstSt := sh.effectiveCellStyle(firstRow, refCol)
+			if allBold && (st == nil || !st.Bold) {
+				nextHasDistinctStyle = true
+				break
+			}
+			if allFilled {
+				nextHasFill := st != nil && ((st.FillColor != nil && st.FillColor.A > 0) || st.GradientFill != nil)
+				if !nextHasFill || (firstSt != nil && firstSt.FillColor != nil && (st.FillColor == nil || *st.FillColor != *firstSt.FillColor)) {
+					nextHasDistinctStyle = true
+					break
+				}
+			}
+			if allBottomBorder {
+				nextBdr := ""
+				if st != nil {
+					nextBdr = htmlCellBorderToCSS(st.Borders[2])
+				}
+				firstBdr := ""
+				if firstSt != nil {
+					firstBdr = htmlCellBorderToCSS(firstSt.Borders[2])
+				}
+				if nextBdr == "" || (firstBdr != "" && nextBdr != firstBdr) {
+					nextHasDistinctStyle = true
+					break
+				}
+			}
+			if allCentered && (st == nil || !strings.EqualFold(strings.TrimSpace(st.HAlign), "center")) {
 				nextHasDistinctStyle = true
 				break
 			}
 		}
+		if nextNonEmpty == 0 || nextHasDistinctStyle {
+			return true
+		}
 	}
-	return nextNonEmpty == 0 || nextHasDistinctStyle
+	if hasKVColon {
+		return false
+	}
+	if firstRowCrossesBody {
+		return len(visibleRows) == 2
+	}
+	firstCoveredCols := make(map[int]bool, len(firstTextCols))
+	for c := range firstTextCols {
+		firstCoveredCols[c] = true
+	}
+	for _, m := range sh.Merges {
+		if m.StartRow == firstRow && m.EndRow == firstRow && firstTextCols[m.StartCol] {
+			for c := m.StartCol; c <= m.EndCol; c++ {
+				firstCoveredCols[c] = true
+			}
+		}
+	}
+	scanRows := len(visibleRows)
+	if scanRows > 16 {
+		scanRows = 16
+	}
+	numCnt := make(map[int]int, len(firstTextCols))
+	nonNumCnt := make(map[int]int, len(firstTextCols))
+	bodyMaxNonEmpty := 0
+	bodyOutsideFirst := false
+	firstVisCol := visibleCols[0]
+	for rPos := 1; rPos < scanRows; rPos++ {
+		rm := sh.Rows[visibleRows[rPos]]
+		rowNonEmpty := 0
+		for _, c := range visibleCols {
+			cell, ok := rm[c]
+			if !ok {
+				continue
+			}
+			txt := cellText(cell)
+			if txt == "" {
+				continue
+			}
+			rowNonEmpty++
+			if c == firstVisCol && (strings.HasSuffix(txt, ":") || strings.HasSuffix(txt, "：")) {
+				return false
+			}
+			if !firstCoveredCols[c] {
+				bodyOutsideFirst = true
+			}
+			if firstTextCols[c] {
+				if cell.Type == CellNumber {
+					numCnt[c]++
+				} else {
+					nonNumCnt[c]++
+				}
+			}
+		}
+		if rowNonEmpty > bodyMaxNonEmpty {
+			bodyMaxNonEmpty = rowNonEmpty
+		}
+	}
+	if bodyOutsideFirst && len(firstCoveredCols) < bodyMaxNonEmpty {
+		return false
+	}
+	consistentNumCols := 0
+	multiRowNumCols := 0
+	for c := range firstTextCols {
+		if numCnt[c] > 0 && nonNumCnt[c] == 0 {
+			consistentNumCols++
+			if numCnt[c] >= 2 {
+				multiRowNumCols++
+			}
+		}
+	}
+	if len(visibleRows) == 2 {
+		return consistentNumCols >= 2 || (consistentNumCols > 0 && consistentNumCols == bodyMaxNonEmpty)
+	}
+	return multiRowNumCols > 0
 }
 
 // htmlWriteXLSXFlowCore 直接消费Workbook原生模型输出对标Excel实机的流式HTML5（单表洁净无脚本、多表切换标签栏、无256列硬限完整合并、富样式/条件格式/迷你图/内部超链接/图表SVG/控件/透视表/批注双向锚点）
@@ -8297,10 +8393,6 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 				}
 			}
 		}
-		const maxHTMLMergeExpandRows = 4096
-		const maxHTMLMergeExpandCols = 512
-		const maxHTMLFlowVisibleRows = 65536
-		const maxHTMLFlowVisibleCols = 1024
 		const maxHTMLAutoGapRows = 64
 		const maxHTMLAutoGapCols = 32
 		if maxRow >= 0 && maxCol >= 0 {
@@ -8316,25 +8408,29 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 				if mr.StartRow > maxRow || mr.StartCol > maxCol {
 					continue
 				}
-				rowSpan := mr.EndRow - mr.StartRow
-				if rowSpan <= maxHTMLMergeExpandRows && len(activeRowSet)+rowSpan <= maxHTMLFlowVisibleRows {
-					for rr := mr.StartRow; rr <= mr.EndRow; rr++ {
+				if !sh.HiddenRows[mr.StartRow] {
+					activeRowSet[mr.StartRow] = true
+				}
+				if mr.EndRow-mr.StartRow <= maxHTMLAutoGapRows {
+					for rr := mr.StartRow + 1; rr <= mr.EndRow; rr++ {
 						if !sh.HiddenRows[rr] {
 							activeRowSet[rr] = true
 						}
 					}
-				} else if !sh.HiddenRows[mr.StartRow] {
-					activeRowSet[mr.StartRow] = true
+				} else if mr.EndRow <= maxRow && !sh.HiddenRows[mr.EndRow] {
+					activeRowSet[mr.EndRow] = true
 				}
-				colSpan := mr.EndCol - mr.StartCol
-				if colSpan <= maxHTMLMergeExpandCols && len(activeColSet)+colSpan <= maxHTMLFlowVisibleCols {
-					for cc := mr.StartCol; cc <= mr.EndCol; cc++ {
+				if !sh.ColHidden(mr.StartCol) {
+					activeColSet[mr.StartCol] = true
+				}
+				if mr.EndCol-mr.StartCol <= maxHTMLAutoGapCols {
+					for cc := mr.StartCol + 1; cc <= mr.EndCol; cc++ {
 						if !sh.ColHidden(cc) {
 							activeColSet[cc] = true
 						}
 					}
-				} else if !sh.ColHidden(mr.StartCol) {
-					activeColSet[mr.StartCol] = true
+				} else if mr.EndCol <= maxCol && !sh.ColHidden(mr.EndCol) {
+					activeColSet[mr.EndCol] = true
 				}
 			}
 			actRows := make([]int, 0, len(activeRowSet))
@@ -8349,7 +8445,7 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 			sort.Ints(actCols)
 			visibleRows := make([]int, 0, len(actRows))
 			for i, r := range actRows {
-				if i == 0 && r > 0 && r <= maxHTMLAutoGapRows && len(visibleRows)+r <= maxHTMLFlowVisibleRows {
+				if i == 0 && r > 0 && r <= maxHTMLAutoGapRows {
 					for k := 0; k < r; k++ {
 						if !sh.HiddenRows[k] {
 							visibleRows = append(visibleRows, k)
@@ -8357,7 +8453,7 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 					}
 				} else if i > 0 {
 					gap := r - actRows[i-1] - 1
-					if gap > 0 && gap <= maxHTMLAutoGapRows && len(visibleRows)+gap <= maxHTMLFlowVisibleRows {
+					if gap > 0 && gap <= maxHTMLAutoGapRows {
 						for k := actRows[i-1] + 1; k < r; k++ {
 							if !sh.HiddenRows[k] {
 								visibleRows = append(visibleRows, k)
@@ -8369,7 +8465,7 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 			}
 			visibleCols := make([]int, 0, len(actCols))
 			for i, c := range actCols {
-				if i == 0 && c > 0 && c <= maxHTMLAutoGapCols && len(visibleCols)+c <= maxHTMLFlowVisibleCols {
+				if i == 0 && c > 0 && c <= maxHTMLAutoGapCols {
 					for k := 0; k < c; k++ {
 						if !sh.ColHidden(k) {
 							visibleCols = append(visibleCols, k)
@@ -8377,7 +8473,7 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 					}
 				} else if i > 0 {
 					gap := c - actCols[i-1] - 1
-					if gap > 0 && gap <= maxHTMLAutoGapCols && len(visibleCols)+gap <= maxHTMLFlowVisibleCols {
+					if gap > 0 && gap <= maxHTMLAutoGapCols {
 						for k := actCols[i-1] + 1; k < c; k++ {
 							if !sh.ColHidden(k) {
 								visibleCols = append(visibleCols, k)
@@ -9498,6 +9594,111 @@ func htmlPPTXCSSTransform(rotDeg float64, flipH, flipV bool) string {
 	return strings.Join(parts, " ")
 }
 
+// htmlPPTXSlideNotesText 提取幻灯片演讲者备注纯文本并支持NotesParagraphs回退
+// 入参: sl 幻灯片模型指针
+// 返回: string 去除首尾空白后的演讲者备注文本
+func htmlPPTXSlideNotesText(sl *Slide) string {
+	if sl == nil {
+		return ""
+	}
+	notesTxt := strings.TrimSpace(sl.Notes)
+	if notesTxt == "" && len(sl.NotesParagraphs) > 0 {
+		var nb strings.Builder
+		for _, np := range sl.NotesParagraphs {
+			if pt := slideParagraphPlainText(np); pt != "" {
+				if nb.Len() > 0 {
+					nb.WriteByte('\n')
+				}
+				nb.WriteString(pt)
+			}
+		}
+		notesTxt = nb.String()
+	}
+	return notesTxt
+}
+
+// htmlPPTXCollectSlideComments 递归提取幻灯片批注及其回复文本列表
+// 入参: list 幻灯片批注切片
+// 返回: []string 格式化后的批注文本切片
+func htmlPPTXCollectSlideComments(list []SlideComment) []string {
+	var out []string
+	var walk func(items []SlideComment)
+	walk = func(items []SlideComment) {
+		for _, c := range items {
+			txt := strings.TrimSpace(c.Text)
+			if txt == "" && len(c.Paragraphs) > 0 {
+				var sb strings.Builder
+				for _, p := range c.Paragraphs {
+					if pt := slideParagraphPlainText(p); pt != "" {
+						if sb.Len() > 0 {
+							sb.WriteByte('\n')
+						}
+						sb.WriteString(pt)
+					}
+				}
+				txt = sb.String()
+			}
+			if txt != "" {
+				if a := strings.TrimSpace(c.Author); a != "" {
+					out = append(out, a+": "+txt)
+				} else {
+					out = append(out, txt)
+				}
+			}
+			if len(c.Replies) > 0 {
+				walk(c.Replies)
+			}
+		}
+	}
+	walk(list)
+	return out
+}
+
+// htmlDocxBuildFixedSlideMeta 按选中页列表与只读批注页码快照构建DOCX非流式导出逐页批注元数据
+// 入参: doc Word文档模型, cmtSnap 排版返回的只读批注页码快照, selected 选中的原始0基页索引切片, partialPages 是否为选页导出
+// 返回: []HTMLSlideMeta 与selected对齐的逐页元数据切片
+func htmlDocxBuildFixedSlideMeta(doc *WordDocument, cmtSnap []WordComment, selected []int, partialPages bool) []HTMLSlideMeta {
+	if doc == nil || len(selected) == 0 || len(doc.Comments) == 0 {
+		return nil
+	}
+	pageByID := make(map[int]int, len(cmtSnap))
+	for _, sc := range cmtSnap {
+		pageByID[sc.ID] = sc.Page
+	}
+	fixedMeta := make([]HTMLSlideMeta, len(selected))
+	for idx, cm := range doc.Comments {
+		txt := strings.TrimSpace(docxStructuredBlocksPlainText(cm.Blocks, doc.RevisionMode))
+		if txt == "" {
+			continue
+		}
+		line := txt
+		if a := strings.TrimSpace(cm.Author); a != "" {
+			line = a + ": " + txt
+		}
+		pg := cm.Page
+		if idx < len(cmtSnap) && cmtSnap[idx].ID == cm.ID {
+			pg = cmtSnap[idx].Page
+		} else if snapPg, ok := pageByID[cm.ID]; ok {
+			pg = snapPg
+		}
+		pg = max(pg, 0)
+		targetIdx := -1
+		for i, origP := range selected {
+			if origP == pg {
+				targetIdx = i
+				break
+			}
+		}
+		if targetIdx < 0 && !partialPages && len(fixedMeta) > 0 {
+			targetIdx = min(pg, len(fixedMeta)-1)
+		}
+		if targetIdx >= 0 && targetIdx < len(fixedMeta) {
+			fixedMeta[targetIdx].Comments = append(fixedMeta[targetIdx].Comments, line)
+		}
+	}
+	return fixedMeta
+}
+
 // htmlWritePPTXFlowCore 直接消费Presentation原生模型与视图页槽映射输出高保真PPTX流式语义HTML5（保留背景、组合矩阵变换、图文矢量图表表格公式音视频备注批注与隐藏页媒体）
 // 入参: ctx 取消上下文, pres 演示文稿模型, snap 流式快照, selected 选中视图页索引切片, partialPages 是否选页导出, title 生效标题, lang 语言标识, gen 生成器标识, opts HTML导出选项, effFonts 字体目录, pngEnc PNG编码器, imgCache 图像缓存, w 目标输出流
 // 返回: error 导出或取消错误
@@ -10032,7 +10233,8 @@ func htmlWritePPTXFlowCore(ctx context.Context, pres *Presentation, snap *htmlFl
 			if el.Kind == "image" || len(el.ImageData) > 0 || len(el.SVGData) > 0 {
 				rawData := el.SVGData
 				rawFmt := "svg"
-				if len(rawData) == 0 {
+				usedSVG := len(rawData) > 0
+				if !usedSVG {
 					rawData = el.ImageData
 					rawFmt = el.ImageFormat
 				}
@@ -10049,20 +10251,32 @@ func htmlWritePPTXFlowCore(ctx context.Context, pres *Presentation, snap *htmlFl
 					if ih <= 0 {
 						ih = el.Bounds.Height()
 					}
-					mime, payload, ierr := htmlFlowEncodeBrowserPayloadWithDPI(ctx, rawData, rawFmt, int(math.Round(iw*96.0/72.0)), int(math.Round(ih*96.0/72.0)), opts.SVGOptions.FallbackDPI, effFonts, pngEnc, imgCache)
+					hintW := int(math.Round(iw * 96.0 / 72.0))
+					hintH := int(math.Round(ih * 96.0 / 72.0))
+					mime, payload, ierr := htmlFlowEncodeBrowserPayloadWithDPI(ctx, rawData, rawFmt, hintW, hintH, opts.SVGOptions.FallbackDPI, effFonts, pngEnc, imgCache)
 					if ierr != nil {
 						return ierr
 					}
-					if cssXF != "" {
-						_, _ = dst.WriteString(`<figure class="oox-fig" style="transform:` + cssXF + `"><img src="data:`)
-						_, _ = dst.WriteString(htmlFlowSanitizeImageMIME(mime))
-						_, _ = dst.WriteString(`;base64,`)
-						_, _ = dst.WriteString(base64.StdEncoding.EncodeToString(payload))
-						_, _ = dst.WriteString(`" alt="`)
-						_, _ = dst.WriteString(html.EscapeString(htmlCleanAltText(el.Alt)))
-						_, _ = dst.WriteString(`" loading="lazy"></figure>`)
-					} else {
-						htmlFlowWriteFigure(dst, mime, payload, el.Alt)
+					safeMIME := htmlFlowSanitizeImageMIME(mime)
+					if (safeMIME == "" || len(payload) == 0) && usedSVG && len(el.ImageData) > 0 {
+						mime, payload, ierr = htmlFlowEncodeBrowserPayloadWithDPI(ctx, el.ImageData, el.ImageFormat, hintW, hintH, opts.SVGOptions.FallbackDPI, effFonts, pngEnc, imgCache)
+						if ierr != nil {
+							return ierr
+						}
+						safeMIME = htmlFlowSanitizeImageMIME(mime)
+					}
+					if safeMIME != "" && len(payload) > 0 {
+						if cssXF != "" {
+							_, _ = dst.WriteString(`<figure class="oox-fig" style="transform:` + cssXF + `"><img src="data:`)
+							_, _ = dst.WriteString(safeMIME)
+							_, _ = dst.WriteString(`;base64,`)
+							_, _ = dst.WriteString(base64.StdEncoding.EncodeToString(payload))
+							_, _ = dst.WriteString(`" alt="`)
+							_, _ = dst.WriteString(html.EscapeString(htmlCleanAltText(el.Alt)))
+							_, _ = dst.WriteString(`" loading="lazy"></figure>`)
+						} else {
+							htmlFlowWriteFigure(dst, safeMIME, payload, el.Alt)
+						}
 					}
 				}
 				if len(el.Paragraphs) == 0 {
@@ -10209,20 +10423,7 @@ func htmlWritePPTXFlowCore(ctx context.Context, pres *Presentation, snap *htmlFl
 		walk(comments)
 	}
 	emitSlideNotes := func(sl *Slide) {
-		notesTxt := strings.TrimSpace(sl.Notes)
-		if notesTxt == "" && len(sl.NotesParagraphs) > 0 {
-			var nb strings.Builder
-			for _, np := range sl.NotesParagraphs {
-				if pt := slideParagraphPlainText(np); pt != "" {
-					if nb.Len() > 0 {
-						nb.WriteByte('\n')
-					}
-					nb.WriteString(pt)
-				}
-			}
-			notesTxt = nb.String()
-		}
-		if notesTxt != "" {
+		if notesTxt := htmlPPTXSlideNotesText(sl); notesTxt != "" {
 			feats.hasNotes = true
 			htmlFlowWriteNoteAside(bodyW, "", notesTxt)
 		}
@@ -10839,6 +11040,7 @@ func (r *Renderer) renderReaderFlowHTML(ctx context.Context, rd *Reader, w io.Wr
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	ctx = htmlWithRenderLimits(ctx, opts.SVGOptions.Limits)
 	docFormat := rd.Format()
 	skipXLSXPagination := docFormat == FormatXLSX && len(opts.Pages) == 0
 	totalPages := 0
@@ -11000,6 +11202,7 @@ func (r *Renderer) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOptions
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	ctx = htmlWithRenderLimits(ctx, opts.SVGOptions.Limits)
 	rd, total, baseFonts, imgCache, pngEnc, err := r.stateWithEncoder()
 	if err != nil {
 		return err
@@ -11139,39 +11342,6 @@ func (r *Renderer) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOptions
 			}
 			partMap, origMap := htmlBuildPPTXSlideIndexMaps(pres)
 			slideMeta := make([]HTMLSlideMeta, len(selected))
-			collectSlideComments := func(list []SlideComment) []string {
-				var out []string
-				var walk func(items []SlideComment)
-				walk = func(items []SlideComment) {
-					for _, c := range items {
-						txt := strings.TrimSpace(c.Text)
-						if txt == "" && len(c.Paragraphs) > 0 {
-							var sb strings.Builder
-							for _, p := range c.Paragraphs {
-								if pt := slideParagraphPlainText(p); pt != "" {
-									if sb.Len() > 0 {
-										sb.WriteByte('\n')
-									}
-									sb.WriteString(pt)
-								}
-							}
-							txt = sb.String()
-						}
-						if txt != "" {
-							if a := strings.TrimSpace(c.Author); a != "" {
-								out = append(out, a+": "+txt)
-							} else {
-								out = append(out, txt)
-							}
-						}
-						if len(c.Replies) > 0 {
-							walk(c.Replies)
-						}
-					}
-				}
-				walk(list)
-				return out
-			}
 			for i, idx := range selected {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -11210,8 +11380,8 @@ func (r *Renderer) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOptions
 					if m.Title == "" {
 						m.Title = sl.Name
 					}
-					m.Notes = sl.Notes
-					m.Comments = collectSlideComments(sl.Comments)
+					m.Notes = htmlPPTXSlideNotesText(sl)
+					m.Comments = htmlPPTXCollectSlideComments(sl.Comments)
 					if m.Transition == nil {
 						m.Transition = sl.Transition
 					}
@@ -11231,36 +11401,14 @@ func (r *Renderer) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOptions
 				effOpts.Mode = HTMLModeFixed
 			}
 			if effOpts.IncludeNotes && len(selected) > 0 {
-				fixedMeta := make([]HTMLSlideMeta, len(selected))
+				var fixedMeta []HTMLSlideMeta
 				switch rd.Format() {
 				case FormatDOCX:
 					if doc, derr := rd.WordContext(ctx); derr == nil && doc != nil {
-						for _, cm := range doc.Comments {
-							txt := strings.TrimSpace(docxStructuredBlocksPlainText(cm.Blocks, doc.RevisionMode))
-							if txt == "" {
-								continue
-							}
-							line := txt
-							if a := strings.TrimSpace(cm.Author); a != "" {
-								line = a + ": " + txt
-							}
-							pg := max(cm.Page, 0)
-							targetIdx := -1
-							for i, origP := range selected {
-								if origP == pg {
-									targetIdx = i
-									break
-								}
-							}
-							if targetIdx < 0 && !partialPages && len(fixedMeta) > 0 {
-								targetIdx = min(max(pg, 0), len(fixedMeta)-1)
-							}
-							if targetIdx >= 0 && targetIdx < len(fixedMeta) {
-								fixedMeta[targetIdx].Comments = append(fixedMeta[targetIdx].Comments, line)
-							}
-						}
+						fixedMeta = htmlDocxBuildFixedSlideMeta(doc, nil, selected, partialPages)
 					}
 				case FormatXLSX:
+					fixedMeta = make([]HTMLSlideMeta, len(selected))
 					if wb, werr := rd.WorkbookContext(ctx); werr == nil && wb != nil {
 						sheetFirstIdx := make(map[int]int)
 						for i, origP := range selected {
@@ -11348,6 +11496,7 @@ func (d *WordDocument) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOpt
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	ctx = htmlWithRenderLimits(ctx, opts.SVGOptions.Limits)
 	effFonts, warn, err := resolveStandaloneFontsWithCache(opts.SVGOptions.FontCache, opts.SVGOptions.Fonts, opts.SVGOptions.Warning)
 	if err != nil {
 		return err
@@ -11387,7 +11536,7 @@ func (d *WordDocument) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOpt
 		title = l10n.docTitle
 	}
 	if effOpts.Mode != HTMLModeFlow {
-		scenes, outlines, err := d.layout(ctx, effFonts)
+		scenes, outlines, _, cmtSnap, err := d.layoutWithFullResult(ctx, effFonts, false)
 		if err != nil {
 			return err
 		}
@@ -11395,6 +11544,7 @@ func (d *WordDocument) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOpt
 		if len(selected) == 0 && len(scenes) > 0 && len(effOpts.Pages) > 0 {
 			return fmt.Errorf("%w: no valid page indices selected", ErrOutOfRange)
 		}
+		partialPages := len(effOpts.Pages) > 0 && (len(scenes) <= 0 || len(selected) < len(scenes))
 		var pageRemap map[int]int
 		selScenes := make([]*PageScene, 0, len(selected))
 		for _, idx := range selected {
@@ -11404,8 +11554,12 @@ func (d *WordDocument) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOpt
 			pageRemap = htmlBuildPageRemap(selected)
 			outlines = htmlRemapOutlinesForSelected(outlines, selected)
 		}
+		var meta []HTMLSlideMeta
+		if effOpts.IncludeNotes {
+			meta = htmlDocxBuildFixedSlideMeta(d, cmtSnap, selected, partialPages)
+		}
 		effOpts.Title = title
-		return htmlWriteDocumentCoreWithMedia(ctx, selScenes, nil, outlines, pageRemap, nil, w, effOpts, effFonts, warn, gfxgo.NewPNGEncoder(), newRenderImageCache())
+		return htmlWriteDocumentCoreWithMedia(ctx, selScenes, meta, outlines, pageRemap, nil, w, effOpts, effFonts, warn, gfxgo.NewPNGEncoder(), newRenderImageCache())
 	}
 	snap := &htmlFlowSnapshot{
 		format:       FormatDOCX,
@@ -11417,7 +11571,7 @@ func (d *WordDocument) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOpt
 	var selected []int
 	partialPages := false
 	if len(effOpts.Pages) > 0 {
-		scenes, outlines, lerr := d.layout(ctx, effFonts)
+		scenes, outlines, _, lerr := d.layoutWithResult(ctx, effFonts, false)
 		if lerr != nil {
 			return lerr
 		}
@@ -11473,6 +11627,7 @@ func (wb *Workbook) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOption
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	ctx = htmlWithRenderLimits(ctx, opts.SVGOptions.Limits)
 	effFonts, warn, err := resolveStandaloneFontsWithCache(opts.SVGOptions.FontCache, opts.SVGOptions.Fonts, opts.SVGOptions.Warning)
 	if err != nil {
 		return err
@@ -11564,6 +11719,7 @@ func (p *Presentation) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOpt
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	ctx = htmlWithRenderLimits(ctx, opts.SVGOptions.Limits)
 	effFonts, warn, err := resolveStandaloneFontsWithCache(opts.SVGOptions.FontCache, opts.SVGOptions.Fonts, opts.SVGOptions.Warning)
 	if err != nil {
 		return err
@@ -11629,8 +11785,11 @@ func (p *Presentation) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOpt
 			if idx >= 0 && idx < len(p.Slides) && p.Slides[idx] != nil {
 				sl := p.Slides[idx]
 				sm.Title = sl.Name
-				sm.Notes = sl.Notes
 				sm.Transition = sl.Transition
+				if effOpts.IncludeNotes {
+					sm.Notes = htmlPPTXSlideNotesText(sl)
+					sm.Comments = htmlPPTXCollectSlideComments(sl.Comments)
+				}
 			}
 			meta = append(meta, sm)
 		}

@@ -16,7 +16,6 @@ package ooxgo
 
 import (
 	"bytes"
-	"encoding/xml"
 	"fmt"
 	"io"
 	"sort"
@@ -292,22 +291,6 @@ type mceState struct {
 	acDepth   int
 }
 
-// mceTokenDecoder 包装标准xml.Decoder并提供实时流式ECMA-376 Part 3 MCE预处理Token视图
-type mceTokenDecoder struct {
-	dec      *xml.Decoder
-	st       *mceState
-	tagStack []string
-}
-
-// mceXMLNode 表示经MCE预处理后的轻量通用XML树节点
-type mceXMLNode struct {
-	Space    string
-	Local    string
-	Attrs    []xml.Attr
-	Text     string
-	Children []*mceXMLNode
-}
-
 // mceXMLReader 包装io.Reader并以常数内存单遍流式执行ECMA-376 Part 3 MCE过滤与前缀保真重序列化
 type mceXMLReader struct {
 	src            io.Reader
@@ -326,6 +309,7 @@ type mceXMLReader struct {
 	fastDocQuote   byte
 	fastDocBracket int
 	fastDocComment bool
+	fastDocPI      bool
 	fastAncestors  []mceFastAncestor
 	sc             *xmlStreamScanner
 	st             *mceState
@@ -392,6 +376,19 @@ func mceWithPreserveAC(fn func(raw []byte) bool) mceOption {
 	}
 }
 
+// mceWithMaxDepth 配置MCE预处理的最大嵌套与AlternateContent深度上限（0采用默认值，负值表示不限）
+// 入参: maxDepth 最大嵌套深度上限
+// 返回: mceOption 配置选项
+func mceWithMaxDepth(maxDepth int) mceOption {
+	return func(c *mceConfig) {
+		if maxDepth < 0 {
+			c.maxDepth = 0
+		} else if maxDepth > 0 {
+			c.maxDepth = maxDepth
+		}
+	}
+}
+
 // newMCEConfig 按默认策略与可选配置列表构建生效的MCE配置
 // 入参: opts 可选配置函数列表
 // 返回: mceConfig 合并后的配置结构
@@ -414,73 +411,6 @@ func newMCEConfig(opts ...mceOption) mceConfig {
 // 返回: *mceState 状态机实例
 func newMCEState(opts ...mceOption) *mceState {
 	return &mceState{cfg: newMCEConfig(opts...)}
-}
-
-// newMCETokenDecoder 基于io.Reader创建流式Token级ECMA-376 Part 3 MCE预处理解码器
-// 入参: r 输入XML字节流, opts 可选MCE配置项
-// 返回: *mceTokenDecoder 流式MCE Token解码器
-func newMCETokenDecoder(r io.Reader, opts ...mceOption) *mceTokenDecoder {
-	dec := xml.NewDecoder(r)
-	dec.Strict = true
-	return newMCETokenDecoderFromXML(dec, opts...)
-}
-
-// newMCETokenDecoderFromXML 包装已有*xml.Decoder创建流式Token级ECMA-376 Part 3 MCE预处理解码器
-// 入参: dec 底层标准XML解码器, opts 可选MCE配置项
-// 返回: *mceTokenDecoder 流式MCE Token解码器
-func newMCETokenDecoderFromXML(dec *xml.Decoder, opts ...mceOption) *mceTokenDecoder {
-	return &mceTokenDecoder{
-		dec: dec,
-		st:  newMCEState(opts...),
-	}
-}
-
-// parseMCEXMLTree 基于mceTokenDecoder单遍解析XML字节切片为经MCE预处理后的轻量节点树
-// 入参: data XML原始字节切片, opts 可选MCE配置项
-// 返回: *mceXMLNode 根元素节点, error 解析或MCE校验错误
-func parseMCEXMLTree(data []byte, opts ...mceOption) (*mceXMLNode, error) {
-	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
-		data = data[3:]
-	}
-	dec := newMCETokenDecoder(bytes.NewReader(data), opts...)
-	var root *mceXMLNode
-	var stack []*mceXMLNode
-	for {
-		tok, err := dec.Token()
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			return nil, err
-		}
-		switch t := tok.(type) {
-		case xml.StartElement:
-			node := &mceXMLNode{
-				Space: t.Name.Space,
-				Local: t.Name.Local,
-				Attrs: append([]xml.Attr(nil), t.Attr...),
-			}
-			if len(stack) == 0 {
-				root = node
-			} else {
-				par := stack[len(stack)-1]
-				par.Children = append(par.Children, node)
-			}
-			stack = append(stack, node)
-		case xml.EndElement:
-			if len(stack) > 0 {
-				stack = stack[:len(stack)-1]
-			}
-		case xml.CharData:
-			if len(stack) > 0 {
-				stack[len(stack)-1].Text += string(t)
-			}
-		}
-	}
-	if root == nil {
-		return nil, fmt.Errorf("%w: empty xml document", ErrUnsupportedFormat)
-	}
-	return root, nil
 }
 
 // mceSplitQName 将原始限定名拆分为前缀与本地名
@@ -578,6 +508,11 @@ func mceValidatePreservedAC(parent *mceState, rawAC []byte) error {
 		acDepth: parent.acDepth,
 	}
 	sub := newXMLScanner(rawAC)
+	if parent.cfg.maxDepth <= 0 {
+		sub.applyMaxDepth(-1)
+	} else {
+		sub.applyMaxDepth(parent.cfg.maxDepth)
+	}
 	var rawAttrs []mceRawAttr
 	for sub.next() {
 		switch sub.kind {
@@ -667,7 +602,7 @@ func mceCollectMissingNSForRaw(st *mceState, rawAC []byte) map[string]string {
 	rawAC = stripUTF8BOM(rawAC)
 	var need map[string]string
 	addNeed := func(pfx, uri string) {
-		if uri == "" || pfx == "xml" || pfx == "xmlns" {
+		if (uri == "" && pfx != "") || pfx == "xml" || pfx == "xmlns" {
 			return
 		}
 		if st.isPrefixEmittedWithURI(pfx, uri) {
@@ -709,11 +644,17 @@ func mceCollectMissingNSForRaw(st *mceState, rawAC []byte) map[string]string {
 		if _, ok := hasLocalPrefix(pfx); ok {
 			return
 		}
-		if uri := st.resolvePrefix(pfx); uri != "" {
+		uri := st.resolvePrefix(pfx)
+		if uri != "" || pfx == "" {
 			addNeed(pfx, uri)
 		}
 	}
 	sub := newXMLScanner(rawAC)
+	if st.cfg.maxDepth <= 0 {
+		sub.applyMaxDepth(-1)
+	} else {
+		sub.applyMaxDepth(st.cfg.maxDepth)
+	}
 	for sub.next() {
 		switch sub.kind {
 		case xmlStart, xmlSelfClose:
@@ -728,9 +669,7 @@ func mceCollectMissingNSForRaw(st *mceState, rawAC []byte) map[string]string {
 				}
 			}
 			pfx, loc := mceSplitQName(string(sub.rawName))
-			if pfx != "" || resolveEffective("") != "" {
-				requirePrefix(pfx)
-			}
+			requirePrefix(pfx)
 			elemNS := resolveEffective(pfx)
 			for i := range sub.attrs {
 				an := string(sub.attrs[i].name)
@@ -777,46 +716,131 @@ func mceCollectMissingNSForRaw(st *mceState, rawAC []byte) map[string]string {
 	return need
 }
 
-// mceMayContainEncodedNS 检测XML字节中是否存在含字符或实体引用的xmlns声明以防止快路径被编码URI绕过
+// mceMayContainEncodedNS 按XML词法跳过注释、CDATA、PI与DOCTYPE并准确识别元素开始标签内含字符引用的xmlns声明以防止快路径绕过
 // 入参: data XML原始字节切片
 // 返回: bool 是否可能包含字符引用编码的命名空间URI
 func mceMayContainEncodedNS(data []byte) bool {
 	if !bytes.Contains(data, []byte("&#")) {
 		return false
 	}
-	idx := 0
-	for idx < len(data) {
-		off := bytes.Index(data[idx:], []byte("xmlns"))
-		if off < 0 {
+	n := len(data)
+	for i := 0; i < n; {
+		lt := bytes.IndexByte(data[i:], '<')
+		if lt < 0 {
 			return false
 		}
-		pos := idx + off + 5
-		for pos < len(data) && data[pos] != '=' && data[pos] != '>' && data[pos] != '<' && data[pos] != ' ' && data[pos] != '\t' && data[pos] != '\r' && data[pos] != '\n' {
-			pos++
+		i += lt
+		if i+1 >= n {
+			return false
 		}
-		for pos < len(data) && (data[pos] == ' ' || data[pos] == '\t' || data[pos] == '\r' || data[pos] == '\n') {
-			pos++
-		}
-		if pos < len(data) && data[pos] == '=' {
-			pos++
-			for pos < len(data) && (data[pos] == ' ' || data[pos] == '\t' || data[pos] == '\r' || data[pos] == '\n') {
-				pos++
-			}
-			if pos < len(data) && (data[pos] == '"' || data[pos] == '\'') {
-				q := data[pos]
-				valStart := pos + 1
-				endOff := bytes.IndexByte(data[valStart:], q)
-				if endOff < 0 {
-					return bytes.IndexByte(data[valStart:], '&') >= 0
+		next := data[i+1]
+		if next == '!' {
+			if i+4 <= n && bytes.Equal(data[i:i+4], []byte("<!--")) {
+				end := bytes.Index(data[i+4:], []byte("-->"))
+				if end < 0 {
+					return false
 				}
-				if bytes.IndexByte(data[valStart:valStart+endOff], '&') >= 0 {
-					return true
-				}
-				idx = valStart + endOff + 1
+				i += 4 + end + 3
 				continue
 			}
+			if i+9 <= n && bytes.Equal(data[i:i+9], []byte("<![CDATA[")) {
+				end := bytes.Index(data[i+9:], []byte("]]>"))
+				if end < 0 {
+					return false
+				}
+				i += 9 + end + 3
+				continue
+			}
+			after, ok := mceSkipDOCTYPE(data, i+2)
+			if !ok {
+				return false
+			}
+			i = after
+			continue
 		}
-		idx = idx + off + 5
+		if next == '?' {
+			end := bytes.Index(data[i+2:], []byte("?>"))
+			if end < 0 {
+				return false
+			}
+			i += 2 + end + 2
+			continue
+		}
+		if next == '/' {
+			gt := bytes.IndexByte(data[i+2:], '>')
+			if gt < 0 {
+				return false
+			}
+			i += 2 + gt + 1
+			continue
+		}
+		p := i + 1
+		for p < n && !isXMLSpace(data[p]) && data[p] != '>' && data[p] != '/' {
+			p++
+		}
+		for p < n {
+			for p < n && isXMLSpace(data[p]) {
+				p++
+			}
+			if p >= n {
+				break
+			}
+			if data[p] == '>' {
+				p++
+				break
+			}
+			if data[p] == '/' {
+				p++
+				for p < n && isXMLSpace(data[p]) {
+					p++
+				}
+				if p < n && data[p] == '>' {
+					p++
+				}
+				break
+			}
+			anStart := p
+			for p < n && !isXMLSpace(data[p]) && data[p] != '=' && data[p] != '>' && data[p] != '/' {
+				p++
+			}
+			anEnd := p
+			for p < n && isXMLSpace(data[p]) {
+				p++
+			}
+			if p < n && data[p] == '=' {
+				p++
+				for p < n && isXMLSpace(data[p]) {
+					p++
+				}
+				if p < n && (data[p] == '"' || data[p] == '\'') {
+					q := data[p]
+					p++
+					valStart := p
+					endOff := bytes.IndexByte(data[p:], q)
+					var valEnd int
+					if endOff < 0 {
+						valEnd = n
+						p = n
+					} else {
+						valEnd = valStart + endOff
+						p = valEnd + 1
+					}
+					an := data[anStart:anEnd]
+					if (len(an) == 5 && bytes.Equal(an, []byte("xmlns"))) || (len(an) > 6 && bytes.Equal(an[:6], []byte("xmlns:"))) {
+						if bytes.IndexByte(data[valStart:valEnd], '&') >= 0 {
+							return true
+						}
+					}
+				} else {
+					for p < n && !isXMLSpace(data[p]) && data[p] != '>' && data[p] != '/' {
+						p++
+					}
+				}
+			} else if anEnd == anStart {
+				p++
+			}
+		}
+		i = p
 	}
 	return false
 }
@@ -831,7 +855,7 @@ func mceNeedsPreprocess(data []byte) bool {
 	return bytes.Contains(data, mceNSURIMarkerBytes) || mceMayContainEncodedNS(data)
 }
 
-// mceSkipDOCTYPE 从<!声明起始后跳过包含内部子集、引号字符串与注释的完整XML声明直至匹配结束符>
+// mceSkipDOCTYPE 从<!声明起始后跳过包含内部子集、引号字符串、处理指令与注释的完整XML声明直至匹配结束符>
 // 入参: data XML字节切片, start 紧跟<!之后的起始偏移
 // 返回: int 跳过后的下一个字节偏移, bool 声明是否在data内完整闭合
 func mceSkipDOCTYPE(data []byte, start int) (int, bool) {
@@ -854,6 +878,14 @@ func mceSkipDOCTYPE(data []byte, start int) (int, bool) {
 			j += 4 + end + 3
 			continue
 		}
+		if data[j] == '<' && j+2 <= n && data[j+1] == '?' {
+			end := bytes.Index(data[j+2:], []byte("?>"))
+			if end < 0 {
+				return 0, false
+			}
+			j += 2 + end + 2
+			continue
+		}
 		switch data[j] {
 		case '"', '\'':
 			quote = data[j]
@@ -873,97 +905,6 @@ func mceSkipDOCTYPE(data []byte, start int) (int, bool) {
 	return 0, false
 }
 
-// mceExtractRootNS 从XML流开头字节提取根元素开始标签上声明的全部xmlns命名空间绑定
-// 入参: data XML开头字节切片
-// 返回: []mceNSBinding 根元素命名空间绑定切片, bool 是否已定位并解析完根元素开标签
-func mceExtractRootNS(data []byte) ([]mceNSBinding, bool) {
-	data = stripUTF8BOM(data)
-	i := 0
-	n := len(data)
-	for i < n {
-		lt := bytes.IndexByte(data[i:], '<')
-		if lt < 0 {
-			return nil, false
-		}
-		i += lt
-		if i+1 >= n {
-			return nil, false
-		}
-		next := data[i+1]
-		if next == '?' {
-			end := bytes.Index(data[i+2:], []byte("?>"))
-			if end < 0 {
-				return nil, false
-			}
-			i += 2 + end + 2
-			continue
-		}
-		if next == '!' {
-			if i+4 <= n && bytes.Equal(data[i:i+4], []byte("<!--")) {
-				end := bytes.Index(data[i+4:], []byte("-->"))
-				if end < 0 {
-					return nil, false
-				}
-				i += 4 + end + 3
-				continue
-			}
-			if i+9 <= n && bytes.Equal(data[i:i+9], []byte("<![CDATA[")) {
-				end := bytes.Index(data[i+9:], []byte("]]>"))
-				if end < 0 {
-					return nil, false
-				}
-				i += 9 + end + 3
-				continue
-			}
-			after, ok := mceSkipDOCTYPE(data, i+2)
-			if !ok {
-				return nil, false
-			}
-			i = after
-			continue
-		}
-		if next == '/' {
-			return nil, true
-		}
-		var quote byte
-		tagEnd := -1
-		for j := i + 1; j < n; j++ {
-			b := data[j]
-			if quote != 0 {
-				if b == quote {
-					quote = 0
-				}
-				continue
-			}
-			if b == '"' || b == '\'' {
-				quote = b
-			} else if b == '>' {
-				tagEnd = j
-				break
-			}
-		}
-		if tagEnd < 0 {
-			return nil, false
-		}
-		sc := newXMLScanner(data[i : tagEnd+1])
-		if !sc.next() || (sc.kind != xmlStart && sc.kind != xmlSelfClose) {
-			return nil, true
-		}
-		var bindings []mceNSBinding
-		for ai := range sc.attrs {
-			an := string(sc.attrs[ai].name)
-			ap, al := mceSplitQName(an)
-			if ap == "" && al == "xmlns" {
-				bindings = append(bindings, mceNSBinding{prefix: "", uri: decodeXMLText(sc.attrs[ai].value)})
-			} else if ap == "xmlns" && al != "" {
-				bindings = append(bindings, mceNSBinding{prefix: al, uri: decodeXMLText(sc.attrs[ai].value)})
-			}
-		}
-		return bindings, true
-	}
-	return nil, false
-}
-
 // preprocessMCEXML 对内存中的XML字节切片执行零整树ECMA-376 Part 3 MCE预处理（不含MCE命名空间时零分配直通）
 // 入参: data 原始XML字节切片, opts 可选MCE配置项
 // 返回: []byte 预处理后的XML字节切片, error MCE校验、深度超限或语法错误
@@ -974,6 +915,11 @@ func preprocessMCEXML(data []byte, opts ...mceOption) ([]byte, error) {
 	data = stripUTF8BOM(data)
 	st := newMCEState(opts...)
 	sc := newXMLScanner(data)
+	if st.cfg.maxDepth <= 0 {
+		sc.applyMaxDepth(-1)
+	} else {
+		sc.applyMaxDepth(st.cfg.maxDepth)
+	}
 	sc.emitComments = true
 	sc.emitPI = true
 	var out bytes.Buffer
@@ -1010,6 +956,11 @@ func preprocessMCEXML(data []byte, opts ...mceOption) ([]byte, error) {
 					}
 					if elemNS == mceNamespaceURI && sc.tagStart >= 0 && sc.tagStart < len(data) {
 						sub := newXMLScanner(data[sc.tagStart:])
+						if st.cfg.maxDepth <= 0 {
+							sub.applyMaxDepth(-1)
+						} else {
+							sub.applyMaxDepth(st.cfg.maxDepth)
+						}
 						if sub.next() && sub.kind == xmlStart {
 							sub.skipElement()
 							rawAC := data[sc.tagStart : sc.tagStart+sub.pos]
@@ -1252,7 +1203,7 @@ func (s *mceState) isPrefixEmittedWithURI(prefix, uri string) bool {
 			}
 		}
 	}
-	return false
+	return prefix == "" && uri == ""
 }
 
 // enterStart 对当前开始或自闭合元素执行完整的ECMA-376 Part 3规则判定、作用域入栈与属性过滤
@@ -1265,7 +1216,7 @@ func (s *mceState) enterStart(rawName, prefix, local string, attrs []mceRawAttr,
 		}
 		return mceStartResult{action: mceActionSkipSubtree}, nil
 	}
-	if len(s.scopes) >= s.cfg.maxDepth {
+	if s.cfg.maxDepth > 0 && len(s.scopes) >= s.cfg.maxDepth {
 		return mceStartResult{}, fmt.Errorf("%w: mce nesting depth exceeds limit %d", ErrLimitExceeded, s.cfg.maxDepth)
 	}
 	nsBase := len(s.nsStack)
@@ -1379,7 +1330,7 @@ func (s *mceState) enterStart(rawName, prefix, local string, attrs []mceRawAttr,
 	if parentIsAC {
 		action = mceActionUnwrap
 	} else if elemNS == mceNamespaceURI && local == "AlternateContent" {
-		if s.acDepth >= s.cfg.maxDepth {
+		if s.cfg.maxDepth > 0 && s.acDepth >= s.cfg.maxDepth {
 			s.scopes = s.scopes[:len(s.scopes)-1]
 			s.nsStack = s.nsStack[:nsBase]
 			return mceStartResult{}, fmt.Errorf("%w: mce AlternateContent nesting depth exceeds limit %d", ErrLimitExceeded, s.cfg.maxDepth)
@@ -1442,7 +1393,10 @@ func (s *mceState) enterStart(rawName, prefix, local string, attrs []mceRawAttr,
 		res.attrs = filtered
 		var injectMap map[string]string
 		addInject := func(pfx, uri string) {
-			if uri == "" || pfx == "xml" || pfx == "xmlns" || declaredSet[pfx] {
+			if (uri == "" && pfx != "") || pfx == "xml" || pfx == "xmlns" || declaredSet[pfx] {
+				return
+			}
+			if s.isPrefixEmittedWithURI(pfx, uri) {
 				return
 			}
 			if injectMap == nil {
@@ -1459,13 +1413,12 @@ func (s *mceState) enterStart(rawName, prefix, local string, attrs []mceRawAttr,
 			if pfx == "xml" || pfx == "xmlns" || declaredSet[pfx] {
 				return
 			}
-			if uri := s.resolvePrefix(pfx); uri != "" && !s.isPrefixEmittedWithURI(pfx, uri) {
+			uri := s.resolvePrefix(pfx)
+			if (uri != "" || pfx == "") && !s.isPrefixEmittedWithURI(pfx, uri) {
 				addInject(pfx, uri)
 			}
 		}
-		if prefix != "" || elemNS != "" {
-			ensureEmittedPrefix(prefix)
-		}
+		ensureEmittedPrefix(prefix)
 		for _, a := range filtered {
 			if a.prefix == "" || a.prefix == "xmlns" {
 				continue
@@ -1558,121 +1511,6 @@ func (s *mceState) currentEndNS() (string, string) {
 	}
 	top := s.scopes[len(s.scopes)-1]
 	return top.nsURI, top.local
-}
-
-// InputOffset 返回底层XML流已读取的字节偏移量
-// 返回: int64 字节偏移量
-func (d *mceTokenDecoder) InputOffset() int64 {
-	if d == nil || d.dec == nil {
-		return 0
-	}
-	return d.dec.InputOffset()
-}
-
-// Token 返回经过ECMA-376 Part 3 MCE预处理且已解析命名空间URI的下一个标准xml.Token
-// 返回: xml.Token 下一个有效Token, error 读取、语法或MCE错误
-func (d *mceTokenDecoder) Token() (xml.Token, error) {
-	return d.nextToken(true)
-}
-
-// RawToken 返回经过ECMA-376 Part 3 MCE预处理且保留原始命名空间前缀与补齐声明的下一个xml.Token
-// 返回: xml.Token 下一个有效Token, error 读取、语法或MCE错误
-func (d *mceTokenDecoder) RawToken() (xml.Token, error) {
-	return d.nextToken(false)
-}
-
-// nextToken 按是否解析命名空间URI流式推进mceTokenDecoder直至产出下一个有效Token或结束
-// 入参: resolveNS true返回已解析URI的标准Token，false保留原始前缀
-// 返回: xml.Token 下一个有效Token, error 读取、语法或MCE错误
-func (d *mceTokenDecoder) nextToken(resolveNS bool) (xml.Token, error) {
-	if d == nil || d.dec == nil || d.st == nil {
-		return nil, io.EOF
-	}
-	for {
-		tok, err := d.dec.RawToken()
-		if err != nil {
-			if err == io.EOF && len(d.tagStack) > 0 {
-				return nil, fmt.Errorf("%w: unexpected EOF with unclosed xml element %q", ErrUnsupportedFormat, d.tagStack[len(d.tagStack)-1])
-			}
-			return nil, err
-		}
-		switch t := tok.(type) {
-		case xml.StartElement:
-			rawName := t.Name.Local
-			if t.Name.Space != "" {
-				rawName = t.Name.Space + ":" + t.Name.Local
-			}
-			d.tagStack = append(d.tagStack, rawName)
-			rawAttrs := make([]mceRawAttr, 0, len(t.Attr))
-			for _, a := range t.Attr {
-				rn := a.Name.Local
-				if a.Name.Space != "" {
-					rn = a.Name.Space + ":" + a.Name.Local
-				}
-				rawAttrs = append(rawAttrs, mceRawAttr{
-					rawName: rn,
-					prefix:  a.Name.Space,
-					local:   a.Name.Local,
-					value:   a.Value,
-				})
-			}
-			res, merr := d.st.enterStart(rawName, t.Name.Space, t.Name.Local, rawAttrs, false)
-			if merr != nil {
-				return nil, merr
-			}
-			if res.action != mceActionEmit {
-				continue
-			}
-			outAttrs := make([]xml.Attr, 0, len(res.attrs)+len(res.injected))
-			for _, a := range res.attrs {
-				if resolveNS {
-					sp := ""
-					if a.prefix == "xmlns" {
-						sp = "xmlns"
-					} else if a.prefix != "" {
-						sp = d.st.resolvePrefix(a.prefix)
-					}
-					outAttrs = append(outAttrs, xml.Attr{Name: xml.Name{Space: sp, Local: a.local}, Value: a.value})
-				} else {
-					outAttrs = append(outAttrs, xml.Attr{Name: xml.Name{Space: a.prefix, Local: a.local}, Value: a.value})
-				}
-			}
-			for _, inj := range res.injected {
-				if inj.prefix == "" {
-					outAttrs = append(outAttrs, xml.Attr{Name: xml.Name{Local: "xmlns"}, Value: inj.uri})
-				} else {
-					outAttrs = append(outAttrs, xml.Attr{Name: xml.Name{Space: "xmlns", Local: inj.prefix}, Value: inj.uri})
-				}
-			}
-			name := t.Name
-			if resolveNS {
-				name = xml.Name{Space: res.nsURI, Local: t.Name.Local}
-			}
-			return xml.StartElement{Name: name, Attr: outAttrs}, nil
-		case xml.EndElement:
-			rawName := t.Name.Local
-			if t.Name.Space != "" {
-				rawName = t.Name.Space + ":" + t.Name.Local
-			}
-			if len(d.tagStack) == 0 || d.tagStack[len(d.tagStack)-1] != rawName {
-				return nil, fmt.Errorf("%w: mismatched xml closing tag </%s>", ErrUnsupportedFormat, rawName)
-			}
-			d.tagStack = d.tagStack[:len(d.tagStack)-1]
-			nsURI, loc := d.st.currentEndNS()
-			emit, _ := d.st.leaveEnd()
-			if !emit {
-				continue
-			}
-			if resolveNS {
-				return xml.EndElement{Name: xml.Name{Space: nsURI, Local: loc}}, nil
-			}
-			return t, nil
-		case xml.CharData, xml.Comment, xml.ProcInst, xml.Directive:
-			if d.st.shouldEmitContent() {
-				return xml.CopyToken(t), nil
-			}
-		}
-	}
 }
 
 // Read 以常数内存流式读取经ECMA-376 Part 3 MCE预处理后的XML字节切片（不含MCE命名空间时走零双重解析块透传）
@@ -1848,6 +1686,7 @@ func (r *mceXMLReader) advanceFastScan() bool {
 				r.fastDocQuote = 0
 				r.fastDocBracket = 0
 				r.fastDocComment = false
+				r.fastDocPI = false
 				pos += 2
 				continue
 			}
@@ -2049,6 +1888,26 @@ func (r *mceXMLReader) advanceFastScan() bool {
 				r.fastReady = pos
 				return false
 			}
+			if r.fastDocPI {
+				end := bytes.Index(buf[pos:], []byte("?>"))
+				if end >= 0 {
+					pos += end + 2
+					r.fastDocPI = false
+					continue
+				}
+				if r.fastEOF {
+					r.fastScanPos = n
+					r.fastReady = n
+					return false
+				}
+				safe := n - 1
+				if safe > pos {
+					pos = safe
+				}
+				r.fastScanPos = pos
+				r.fastReady = pos
+				return false
+			}
 			if r.fastDocQuote != 0 {
 				q := bytes.IndexByte(buf[pos:], r.fastDocQuote)
 				if q >= 0 {
@@ -2071,6 +1930,16 @@ func (r *mceXMLReader) advanceFastScan() bool {
 				if bytes.HasPrefix(rem, []byte("<!--")) {
 					r.fastDocComment = true
 					pos += 4
+					continue
+				}
+				if !r.fastEOF && len(rem) < 2 {
+					r.fastScanPos = pos
+					r.fastReady = pos
+					return false
+				}
+				if bytes.HasPrefix(rem, []byte("<?")) {
+					r.fastDocPI = true
+					pos += 2
 					continue
 				}
 				pos++
@@ -2128,8 +1997,17 @@ func (r *mceXMLReader) switchToMCE(offset int) {
 	} else {
 		merged = io.MultiReader(readers...)
 	}
-	r.sc = newXMLStreamScanner(merged)
 	r.st = newMCEState(r.opts...)
+	r.sc = newXMLStreamScanner(merged)
+	if r.st.cfg.maxDepth <= 0 {
+		r.sc.maxDepth = -1
+		r.sc.maxNSStack = -1
+	} else {
+		r.sc.maxDepth = r.st.cfg.maxDepth
+		if r.st.cfg.maxDepth > xmlStreamMaxNSStack/2 {
+			r.sc.maxNSStack = r.st.cfg.maxDepth * 2
+		}
+	}
 	if r.everEmitted {
 		for _, anc := range r.fastAncestors {
 			nsBase := len(r.st.nsStack)

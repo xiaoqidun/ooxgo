@@ -41,12 +41,13 @@ const (
 	interopMaxTableCells      = 262144
 )
 
-// InteropOptions 控制跨格式表格与图表互转时的样式、边框、合并与公式策略
+// InteropOptions 控制跨格式表格与图表互转时的样式、边框、合并、公式与单表单元格数上限（MaxCells为0采用默认防OOM上限262144，负值表示不限）
 type InteropOptions struct {
 	ExcludeStyles  bool
 	ExcludeBorders bool
 	ExcludeMerges  bool
 	CopyFormulas   bool
+	MaxCells       int64
 }
 
 // interopMergeAnchor 描述裁剪至目标选区后的单个合并单元格跨度与归属信息
@@ -99,11 +100,11 @@ func CopySheetRangeToWordTable(sheet *Sheet, rng CellRange, opts ...InteropOptio
 	if sheet == nil {
 		return nil, ErrNilArgument
 	}
-	r0, c0, r1, c1, err := interopClampRangeToSheet(sheet, rng)
+	opt := interopResolveOptions(opts)
+	r0, c0, r1, c1, err := interopClampRangeToSheet(sheet, rng, opt)
 	if err != nil {
 		return nil, err
 	}
-	opt := interopResolveOptions(opts)
 	nRows := r1 - r0 + 1
 	nCols := c1 - c0 + 1
 	var merges map[interopCellKey]interopMergeAnchor
@@ -320,11 +321,11 @@ func CopySheetRangeToSlideTable(sheet *Sheet, rng CellRange, opts ...InteropOpti
 	if sheet == nil {
 		return nil, ErrNilArgument
 	}
-	r0, c0, r1, c1, err := interopClampRangeToSheet(sheet, rng)
+	opt := interopResolveOptions(opts)
+	r0, c0, r1, c1, err := interopClampRangeToSheet(sheet, rng, opt)
 	if err != nil {
 		return nil, err
 	}
-	opt := interopResolveOptions(opts)
 	nRows := r1 - r0 + 1
 	nCols := c1 - c0 + 1
 	var merges map[interopCellKey]interopMergeAnchor
@@ -381,47 +382,132 @@ func CopySheetRangeToSlideTable(sheet *Sheet, rng CellRange, opts ...InteropOpti
 				sCell.RowSpan = max(m.rowSpan, 1)
 				sCell.ColSpan = max(m.colSpan, 1)
 			}
-			if st != nil {
-				if !opt.ExcludeStyles {
-					sCell.VAlign = interopExcelVAlignToSlide(st.VAlign)
-					if fp, ok := xlsxMakeCellFillPaint(gfxgo.RectXYWH(0, 0, colWidths[c], rowHeights[r]), st.GradientFill, st.FillPattern, st.FillColor, st.FillBgColor, false); ok {
-						sCell.FillPaint = &fp
-						if st.FillColor != nil {
-							fc := *st.FillColor
-							sCell.Fill = &fc
-						} else if st.GradientFill != nil && len(st.GradientFill.Stops) > 0 {
-							fc := st.GradientFill.Stops[0].Color
-							sCell.Fill = &fc
+			cellW := 0.0
+			for dc := 0; dc < sCell.ColSpan && c+dc < nCols; dc++ {
+				cellW += colWidths[c+dc]
+			}
+			cellH := 0.0
+			for dr := 0; dr < sCell.RowSpan && r+dr < nRows; dr++ {
+				cellH += rowHeights[r+dr]
+			}
+			if st != nil && !opt.ExcludeStyles {
+				sCell.VAlign = interopExcelVAlignToSlide(st.VAlign)
+				if fp, ok := xlsxMakeCellFillPaint(gfxgo.RectXYWH(0, 0, cellW, cellH), st.GradientFill, st.FillPattern, st.FillColor, st.FillBgColor, false); ok {
+					sCell.FillPaint = &fp
+					if st.FillColor != nil {
+						fc := *st.FillColor
+						sCell.Fill = &fc
+					} else if st.GradientFill != nil && len(st.GradientFill.Stops) > 0 {
+						fc := st.GradientFill.Stops[0].Color
+						sCell.Fill = &fc
+					}
+				}
+			}
+			if !opt.ExcludeBorders {
+				pickVisibleBorder := func(stCand *CellStyle, side int) *CellBorder {
+					if stCand == nil || side < 0 || side >= 4 {
+						return nil
+					}
+					cb := stCand.Borders[side]
+					if cb == nil {
+						return nil
+					}
+					sty := strings.ToLower(strings.TrimSpace(cb.Style))
+					if sty == "" || sty == "none" {
+						return nil
+					}
+					return cb
+				}
+				toStroke := func(cb *CellBorder) *SceneStroke {
+					if cb == nil {
+						return nil
+					}
+					sty := strings.ToLower(strings.TrimSpace(cb.Style))
+					if sty == "" || sty == "none" {
+						return nil
+					}
+					col := gfxgo.Black
+					if cb.Color != nil {
+						col = *cb.Color
+					}
+					bw, dash, _ := xlsxBorderStrokeSpec(sty, 1.0)
+					return &SceneStroke{Paint: SolidScenePaint(col), Width: bw, Dash: dash}
+				}
+				lastSpanR := min(r+sCell.RowSpan-1, nRows-1)
+				lastSpanC := min(c+sCell.ColSpan-1, nCols-1)
+				topCB := pickVisibleBorder(st, 0)
+				if topCB == nil && lastSpanC > c {
+					for dc := c + 1; dc <= lastSpanC; dc++ {
+						if cb := pickVisibleBorder(sheet.effectiveCellStyle(srcR, c0+dc), 0); cb != nil {
+							topCB = cb
+							break
 						}
 					}
 				}
-				if !opt.ExcludeBorders {
-					for b := 0; b < 4; b++ {
-						if cb := st.Borders[b]; cb != nil {
-							if sty := strings.ToLower(strings.TrimSpace(cb.Style)); sty != "" && sty != "none" {
-								col := gfxgo.Black
-								if cb.Color != nil {
-									col = *cb.Color
-								}
-								bw, dash, _ := xlsxBorderStrokeSpec(sty, 1.0)
-								sCell.Borders[b] = &SceneStroke{Paint: SolidScenePaint(col), Width: bw, Dash: dash}
+				sCell.Borders[0] = toStroke(topCB)
+				var rightCB *CellBorder
+				if lastSpanC > c {
+					for dr := r; dr <= lastSpanR; dr++ {
+						if cb := pickVisibleBorder(sheet.effectiveCellStyle(r0+dr, c0+lastSpanC), 1); cb != nil {
+							rightCB = cb
+							break
+						}
+					}
+					if rightCB == nil {
+						rightCB = pickVisibleBorder(st, 1)
+					}
+				} else {
+					rightCB = pickVisibleBorder(st, 1)
+					if rightCB == nil && lastSpanR > r {
+						for dr := r + 1; dr <= lastSpanR; dr++ {
+							if cb := pickVisibleBorder(sheet.effectiveCellStyle(r0+dr, srcC), 1); cb != nil {
+								rightCB = cb
+								break
 							}
 						}
 					}
-					if cb := st.Diagonal; cb != nil {
-						if sty := strings.ToLower(strings.TrimSpace(cb.Style)); sty != "" && sty != "none" {
-							col := gfxgo.Black
-							if cb.Color != nil {
-								col = *cb.Color
+				}
+				sCell.Borders[1] = toStroke(rightCB)
+				var bottomCB *CellBorder
+				if lastSpanR > r {
+					for dc := c; dc <= lastSpanC; dc++ {
+						if cb := pickVisibleBorder(sheet.effectiveCellStyle(r0+lastSpanR, c0+dc), 2); cb != nil {
+							bottomCB = cb
+							break
+						}
+					}
+					if bottomCB == nil {
+						bottomCB = pickVisibleBorder(st, 2)
+					}
+				} else {
+					bottomCB = pickVisibleBorder(st, 2)
+					if bottomCB == nil && lastSpanC > c {
+						for dc := c + 1; dc <= lastSpanC; dc++ {
+							if cb := pickVisibleBorder(sheet.effectiveCellStyle(srcR, c0+dc), 2); cb != nil {
+								bottomCB = cb
+								break
 							}
-							bw, dash, _ := xlsxBorderStrokeSpec(sty, 1.0)
-							stroke := &SceneStroke{Paint: SolidScenePaint(col), Width: bw, Dash: dash}
-							if st.DiagonalDown {
-								sCell.DiagTLBR = cloneSceneStrokePtr(stroke)
-							}
-							if st.DiagonalUp {
-								sCell.DiagBLTR = cloneSceneStrokePtr(stroke)
-							}
+						}
+					}
+				}
+				sCell.Borders[2] = toStroke(bottomCB)
+				leftCB := pickVisibleBorder(st, 3)
+				if leftCB == nil && lastSpanR > r {
+					for dr := r + 1; dr <= lastSpanR; dr++ {
+						if cb := pickVisibleBorder(sheet.effectiveCellStyle(r0+dr, srcC), 3); cb != nil {
+							leftCB = cb
+							break
+						}
+					}
+				}
+				sCell.Borders[3] = toStroke(leftCB)
+				if st != nil {
+					if stroke := toStroke(st.Diagonal); stroke != nil {
+						if st.DiagonalDown {
+							sCell.DiagTLBR = cloneSceneStrokePtr(stroke)
+						}
+						if st.DiagonalUp {
+							sCell.DiagBLTR = cloneSceneStrokePtr(stroke)
 						}
 					}
 				}
@@ -484,7 +570,12 @@ func CopyWordTableToSheet(dst *Sheet, src *WordTable, startRow, startCol int, op
 		if pl.cell == nil || !pl.hasContent {
 			continue
 		}
-		dst.SetCell(startRow+pl.row, startCol+pl.col, interopWordCellToSheetCell(*pl.cell, opt))
+		cell := interopWordCellToSheetCell(*pl.cell, opt)
+		if opt.CopyFormulas && cell.Formula != "" {
+			cell.Formula = interopTranslateWordTableFormula(cell.Formula, startRow, startCol, pl.row, pl.col, nRows, nCols)
+			cell.DynamicArray = xlsxFormulaHasDynamicArrayFunc(cell.Formula)
+		}
+		dst.SetCell(startRow+pl.row, startCol+pl.col, cell)
 	}
 	if !opt.ExcludeMerges {
 		for _, mr := range merges {
@@ -577,8 +668,9 @@ func CopyWordTableToSlideTable(src *WordTable, opts ...InteropOptions) (*SlideTa
 		return &SlideTable{}, nil
 	}
 	hi, totalCells := bits.Mul64(uint64(nRows), uint64(nCols))
-	if hi != 0 || totalCells > interopMaxTableCells {
-		return nil, fmt.Errorf("%w: word table dimensions (%d,%d) exceed dense table limit", ErrOutOfRange, nRows, nCols)
+	maxCells, hasCellLimit := interopResolveMaxCells(opt)
+	if hi != 0 || (hasCellLimit && totalCells > maxCells) {
+		return nil, fmt.Errorf("%w: word table dimensions (%d,%d) exceed dense table limit", ErrLimitExceeded, nRows, nCols)
 	}
 	colWidths := make([]float64, nCols)
 	for c := 0; c < nCols; c++ {
@@ -704,8 +796,9 @@ func CopySlideTableToWordTable(src *SlideTable, opts ...InteropOptions) (*WordTa
 	if nCols == 0 {
 		return &WordTable{}, nil
 	}
-	if hi, totalCells := bits.Mul64(uint64(nRows), uint64(nCols)); hi != 0 || totalCells > interopMaxTableCells {
-		return nil, fmt.Errorf("%w: slide table dimensions (%d,%d) exceed dense table limit", ErrOutOfRange, nRows, nCols)
+	maxCells, hasCellLimit := interopResolveMaxCells(opt)
+	if hi, totalCells := bits.Mul64(uint64(nRows), uint64(nCols)); hi != 0 || (hasCellLimit && totalCells > maxCells) {
+		return nil, fmt.Errorf("%w: slide table dimensions (%d,%d) exceed dense table limit", ErrLimitExceeded, nRows, nCols)
 	}
 	colWidths := make([]float64, nCols)
 	totalW := 0.0
@@ -995,6 +1088,9 @@ func interopResolveOptions(opts []InteropOptions) InteropOptions {
 		out.ExcludeBorders = out.ExcludeBorders || o.ExcludeBorders
 		out.ExcludeMerges = out.ExcludeMerges || o.ExcludeMerges
 		out.CopyFormulas = out.CopyFormulas || o.CopyFormulas
+		if o.MaxCells != 0 {
+			out.MaxCells = o.MaxCells
+		}
 	}
 	return out
 }
@@ -1193,18 +1289,32 @@ func interopSheetContentBoundsInRange(sheet *Sheet, r0, c0, r1, c1 int) (int, in
 	return maxR, maxC, true
 }
 
+// interopResolveMaxCells 按零值取默认、负值不限的规则解析跨格式表格互转的单元格数上限
+// 入参: opt 互转配置项
+// 返回: uint64 生效单元格数上限, bool 是否启用上限检查
+func interopResolveMaxCells(opt InteropOptions) (uint64, bool) {
+	if opt.MaxCells < 0 {
+		return 0, false
+	}
+	if opt.MaxCells > 0 {
+		return uint64(opt.MaxCells), true
+	}
+	return interopMaxTableCells, true
+}
+
 // interopClampRangeToSheet 规范化选区并对超出工作表真实数据或合并边界的超大选区执行溢出安全裁剪与防OOM保护
-// 入参: sheet 源工作表指针, rng 目标选区范围
-// 返回: int 裁剪后起始行, int 裁剪后起始列, int 裁剪后结束行, int 裁剪后结束列, error 选区非法或无有效区域错误
-func interopClampRangeToSheet(sheet *Sheet, rng CellRange) (int, int, int, int, error) {
+// 入参: sheet 源工作表指针, rng 目标选区范围, opt 互转配置项
+// 返回: int 裁剪后起始行, int 裁剪后起始列, int 裁剪后结束行, int 裁剪后结束列, error 选区非法或超出上限错误
+func interopClampRangeToSheet(sheet *Sheet, rng CellRange, opt InteropOptions) (int, int, int, int, error) {
 	r0, c0, r1, c1, ok := interopNormalizeRange(rng.StartRow, rng.StartCol, rng.EndRow, rng.EndCol)
 	if !ok {
 		return 0, 0, 0, 0, fmt.Errorf("%w: negative cell range (%d,%d)-(%d,%d)", ErrOutOfRange, rng.StartRow, rng.StartCol, rng.EndRow, rng.EndCol)
 	}
+	maxCells, hasCellLimit := interopResolveMaxCells(opt)
 	rowSpan := uint64(r1-r0) + 1
 	colSpan := uint64(c1-c0) + 1
 	hi, total := bits.Mul64(rowSpan, colSpan)
-	if rowSpan > interopClampTriggerRows || colSpan > interopClampTriggerCols || hi != 0 || total > interopClampTriggerCells {
+	if hasCellLimit && (rowSpan > interopClampTriggerRows || colSpan > interopClampTriggerCols || hi != 0 || total > interopClampTriggerCells) {
 		maxR, maxC, hasContent := interopSheetContentBounds(sheet)
 		if !hasContent {
 			return 0, 0, 0, 0, fmt.Errorf("%w: empty sheet for huge range", ErrOutOfRange)
@@ -1221,7 +1331,7 @@ func interopClampRangeToSheet(sheet *Sheet, rng CellRange) (int, int, int, int, 
 		rowSpan = uint64(r1-r0) + 1
 		colSpan = uint64(c1-c0) + 1
 		hi, total = bits.Mul64(rowSpan, colSpan)
-		if hi != 0 || total > interopMaxTableCells {
+		if hi != 0 || total > maxCells {
 			inR, inC, hasIn := interopSheetContentBoundsInRange(sheet, r0, c0, r1, c1)
 			if !hasIn {
 				return 0, 0, 0, 0, fmt.Errorf("%w: range outside sheet content bounds", ErrOutOfRange)
@@ -1233,8 +1343,11 @@ func interopClampRangeToSheet(sheet *Sheet, rng CellRange) (int, int, int, int, 
 			hi, total = bits.Mul64(rowSpan, colSpan)
 		}
 	}
-	if rowSpan > uint64(math.MaxInt) || colSpan > uint64(math.MaxInt) || hi != 0 || total > interopMaxTableCells {
-		return 0, 0, 0, 0, fmt.Errorf("%w: range (%d,%d)-(%d,%d) exceeds dense table limit", ErrOutOfRange, r0, c0, r1, c1)
+	if rowSpan > uint64(math.MaxInt) || colSpan > uint64(math.MaxInt) || hi != 0 {
+		return 0, 0, 0, 0, fmt.Errorf("%w: range (%d,%d)-(%d,%d) overflows table dimensions", ErrOutOfRange, r0, c0, r1, c1)
+	}
+	if hasCellLimit && total > maxCells {
+		return 0, 0, 0, 0, fmt.Errorf("%w: range (%d,%d)-(%d,%d) exceeds dense table limit", ErrLimitExceeded, r0, c0, r1, c1)
 	}
 	return r0, c0, r1, c1, nil
 }
@@ -1536,7 +1649,7 @@ func interopResolveWordTableGrid(src *WordTable) (int, int, []interopWordGridPla
 							EndCol:   safeAdd(colCur, effCS-1),
 						})
 					}
-					hasContent := strings.TrimSpace(docxBlocksPlainText(wCell.Blocks)) != ""
+					hasContent := interopWordBlocksHaveContent(wCell.Blocks)
 					if hasContent || effCS > 1 {
 						placements = append(placements, interopWordGridPlacement{
 							row:        rIdx,
@@ -2100,7 +2213,224 @@ func interopBuildSlideCellParagraphs(sheet *Sheet, cell Cell, st *CellStyle, opt
 	return paras, txt
 }
 
-// interopWordCellToSheetCell 将单个WordTableCell的内容、富文本、公式与样式映射为Excel Cell结构
+// interopWordFormulaExpr 提取WordRun.FieldInstr中的原生Word公式域表达式（去除前导等号与域格式开关）
+// 入参: rn 源WordRun片段
+// 返回: string 规范化后的公式表达式, bool 是否为有效公式域
+func interopWordFormulaExpr(rn WordRun) (string, bool) {
+	if rn.DeletedFieldInstr || strings.TrimSpace(rn.FieldInstr) == "" {
+		return "", false
+	}
+	fp := docxParseFieldInstruction(rn.FieldInstr)
+	if fp.cmd != "=" || len(fp.args) == 0 {
+		return "", false
+	}
+	expr := strings.TrimSpace(fp.args[0])
+	if expr == "" {
+		return "", false
+	}
+	return expr, true
+}
+
+// interopTranslateWordTableFormula 将Word表格公式中的ABOVE/BELOW/LEFT/RIGHT相对位置关键字转换为目标工作表A1区域引用
+// 入参: expr 原始公式表达式, startRow 目标表起始0基行号, startCol 目标表起始0基列号, relRow 单元格相对行号, relCol 单元格相对列号, nRows 表格总行数, nCols 表格总列数
+// 返回: string 转换后的工作表公式表达式
+func interopTranslateWordTableFormula(expr string, startRow, startCol, relRow, relCol, nRows, nCols int) string {
+	if expr == "" {
+		return ""
+	}
+	isIdentByte := func(c byte) bool {
+		return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '!'
+	}
+	var out strings.Builder
+	out.Grow(len(expr))
+	inQuote := false
+	for i := 0; i < len(expr); {
+		ch := expr[i]
+		if ch == '"' {
+			inQuote = !inQuote
+			out.WriteByte(ch)
+			i++
+			continue
+		}
+		if !inQuote && ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) && (i == 0 || !isIdentByte(expr[i-1])) {
+			j := i + 1
+			for j < len(expr) && isIdentByte(expr[j]) {
+				j++
+			}
+			word := expr[i:j]
+			nextNonSpace := j
+			for nextNonSpace < len(expr) && (expr[nextNonSpace] == ' ' || expr[nextNonSpace] == '\t') {
+				nextNonSpace++
+			}
+			isFuncCall := nextNonSpace < len(expr) && expr[nextNonSpace] == '('
+			if !isFuncCall {
+				replaced := ""
+				switch strings.ToUpper(word) {
+				case "ABOVE":
+					if relRow > 0 {
+						replaced = xlsxFormatRangeRef(CellRange{StartRow: startRow, StartCol: startCol + relCol, EndRow: startRow + relRow - 1, EndCol: startCol + relCol})
+					}
+				case "BELOW":
+					if relRow+1 < nRows {
+						replaced = xlsxFormatRangeRef(CellRange{StartRow: startRow + relRow + 1, StartCol: startCol + relCol, EndRow: startRow + nRows - 1, EndCol: startCol + relCol})
+					}
+				case "LEFT":
+					if relCol > 0 {
+						replaced = xlsxFormatRangeRef(CellRange{StartRow: startRow + relRow, StartCol: startCol, EndRow: startRow + relRow, EndCol: startCol + relCol - 1})
+					}
+				case "RIGHT":
+					if relCol+1 < nCols {
+						replaced = xlsxFormatRangeRef(CellRange{StartRow: startRow + relRow, StartCol: startCol + relCol + 1, EndRow: startRow + relRow, EndCol: startCol + nCols - 1})
+					}
+				}
+				if replaced != "" {
+					out.WriteString(replaced)
+					i = j
+					continue
+				}
+			}
+			out.WriteString(word)
+			i = j
+			continue
+		}
+		out.WriteByte(ch)
+		i++
+	}
+	return out.String()
+}
+
+// interopWordSDTCheckboxGlyph 提取复选框类型WordSDT的展示字符
+// 入参: sdt 内容控件指针
+// 返回: string 复选框展示字符，非复选框返回空串
+func interopWordSDTCheckboxGlyph(sdt *WordSDT) string {
+	if sdt == nil || !strings.EqualFold(strings.TrimSpace(sdt.Type), "checkbox") {
+		return ""
+	}
+	if sdt.Checked {
+		if g := strings.TrimSpace(sdt.CheckedGlyph); g != "" {
+			return g
+		}
+		return "☑"
+	}
+	if g := strings.TrimSpace(sdt.UncheckedGlyph); g != "" {
+		return g
+	}
+	return "☐"
+}
+
+// interopExpandWordRuns 递归展开Run切片中的行内WordSDT内容控件并防范循环指针引用
+// 入参: runs 原始Run切片, visited 已访问WordSDT指针集合, out 展开后的Run收集切片指针
+func interopExpandWordRuns(runs []WordRun, visited map[*WordSDT]bool, out *[]WordRun) {
+	for i := range runs {
+		rn := runs[i]
+		if rn.SDT != nil {
+			if visited[rn.SDT] {
+				continue
+			}
+			visited[rn.SDT] = true
+			before := len(*out)
+			if len(rn.SDT.Runs) > 0 {
+				interopExpandWordRuns(rn.SDT.Runs, visited, out)
+			} else if len(rn.SDT.Blocks) > 0 {
+				subParas := interopCollectWordBlocksParagraphs(rn.SDT.Blocks, visited)
+				for pi, sp := range subParas {
+					if pi > 0 {
+						*out = append(*out, WordRun{Text: "\n"})
+					}
+					if sp != nil {
+						interopExpandWordRuns(sp.Runs, visited, out)
+					}
+				}
+			} else if glyph := interopWordSDTCheckboxGlyph(rn.SDT); glyph != "" {
+				cp := rn
+				cp.SDT = nil
+				cp.Text = glyph
+				*out = append(*out, cp)
+			}
+			if rn.LinkURI != "" {
+				for k := before; k < len(*out); k++ {
+					if (*out)[k].LinkURI == "" {
+						(*out)[k].LinkURI = rn.LinkURI
+					}
+				}
+			}
+			if len(*out) == before && (rn.Text != "" || strings.TrimSpace(rn.FieldInstr) != "") {
+				cp := rn
+				cp.SDT = nil
+				*out = append(*out, cp)
+			}
+			delete(visited, rn.SDT)
+			continue
+		}
+		*out = append(*out, rn)
+	}
+}
+
+// interopCollectWordBlocksParagraphs 递归提取Word单元格块列表中的全部段落（含块级与嵌套WordSDT及AltChunk）
+// 入参: blocks Word块列表, visited 已访问WordSDT指针集合
+// 返回: []*WordParagraph 展开后的有序段落指针切片
+func interopCollectWordBlocksParagraphs(blocks []WordBlock, visited map[*WordSDT]bool) []*WordParagraph {
+	var out []*WordParagraph
+	for _, blk := range blocks {
+		if blk.Paragraph != nil {
+			out = append(out, blk.Paragraph)
+			continue
+		}
+		if blk.SDT != nil {
+			if visited[blk.SDT] {
+				continue
+			}
+			visited[blk.SDT] = true
+			if len(blk.SDT.Blocks) > 0 {
+				out = append(out, interopCollectWordBlocksParagraphs(blk.SDT.Blocks, visited)...)
+			} else if len(blk.SDT.Runs) > 0 {
+				out = append(out, &WordParagraph{Runs: blk.SDT.Runs})
+			} else if glyph := interopWordSDTCheckboxGlyph(blk.SDT); glyph != "" {
+				out = append(out, &WordParagraph{Runs: []WordRun{{Text: glyph}}})
+			}
+			delete(visited, blk.SDT)
+			continue
+		}
+		if blk.AltChunk != nil && len(blk.AltChunk.Blocks) > 0 {
+			out = append(out, interopCollectWordBlocksParagraphs(blk.AltChunk.Blocks, visited)...)
+			continue
+		}
+		if blk.Table != nil {
+			if plain := strings.TrimSpace(docxBlocksPlainText([]WordBlock{blk})); plain != "" {
+				for _, ln := range strings.Split(plain, "\n") {
+					out = append(out, &WordParagraph{Runs: []WordRun{{Text: ln}}})
+				}
+			}
+		}
+	}
+	return out
+}
+
+// interopWordBlocksHaveContent 判断Word单元格块列表（含递归SDT与公式域）是否包含可见文本或公式内容
+// 入参: blocks Word块列表
+// 返回: bool 是否包含有效内容
+func interopWordBlocksHaveContent(blocks []WordBlock) bool {
+	visited := make(map[*WordSDT]bool)
+	paras := interopCollectWordBlocksParagraphs(blocks, visited)
+	for _, p := range paras {
+		if p == nil {
+			continue
+		}
+		var expanded []WordRun
+		interopExpandWordRuns(p.Runs, visited, &expanded)
+		for _, rn := range expanded {
+			if strings.TrimSpace(rn.Text) != "" {
+				return true
+			}
+			if _, ok := interopWordFormulaExpr(rn); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// interopWordCellToSheetCell 将单个WordTableCell的内容、富文本、公式域、SDT与样式映射为Excel Cell结构
 // 入参: wCell 源Word单元格值, opt 互转配置
 // 返回: Cell 目标Excel单元格结构
 func interopWordCellToSheetCell(wCell WordTableCell, opt InteropOptions) Cell {
@@ -2110,24 +2440,48 @@ func interopWordCellToSheetCell(wCell WordTableCell, opt InteropOptions) Cell {
 	align := ""
 	multiStyled := false
 	linkURI := ""
-	for _, blk := range wCell.Blocks {
-		if blk.Paragraph == nil {
+	formulaExpr := ""
+	formulaCount := 0
+	hasNonFormulaText := false
+	visited := make(map[*WordSDT]bool)
+	paras := interopCollectWordBlocksParagraphs(wCell.Blocks, visited)
+	for _, p := range paras {
+		if p == nil {
 			continue
 		}
-		p := blk.Paragraph
 		if align == "" && p.Align != "" {
 			align = p.Align
 		}
+		var expanded []WordRun
+		interopExpandWordRuns(p.Runs, visited, &expanded)
 		var lineSB strings.Builder
 		if len(textParts) > 0 && len(richRuns) > 0 {
 			richRuns = append(richRuns, CellRichRun{Text: "\n"})
 		}
-		for ri := range p.Runs {
-			rn := &p.Runs[ri]
-			if rn.Text == "" {
+		for ri := range expanded {
+			rn := &expanded[ri]
+			expr, isFormula := interopWordFormulaExpr(*rn)
+			txt := rn.Text
+			if isFormula {
+				formulaCount++
+				formulaExpr = expr
+				if txt == "" && !opt.CopyFormulas {
+					txt = "=" + expr
+				}
+			} else if strings.TrimSpace(txt) != "" {
+				hasNonFormulaText = true
+			}
+			if txt == "" {
+				if isFormula && firstRun == nil {
+					cp := *rn
+					firstRun = &cp
+				}
+				if linkURI == "" && rn.LinkURI != "" {
+					linkURI = rn.LinkURI
+				}
 				continue
 			}
-			lineSB.WriteString(rn.Text)
+			lineSB.WriteString(txt)
 			if linkURI == "" && rn.LinkURI != "" {
 				linkURI = rn.LinkURI
 			}
@@ -2150,7 +2504,7 @@ func interopWordCellToSheetCell(wCell WordTableCell, opt InteropOptions) Cell {
 					va = "subscript"
 				}
 				richRuns = append(richRuns, CellRichRun{
-					Text:           rn.Text,
+					Text:           txt,
 					FontFamily:     rn.FontFamily,
 					FontSize:       rn.FontSize,
 					Bold:           rn.Bold,
@@ -2243,6 +2597,22 @@ func interopWordCellToSheetCell(wCell WordTableCell, opt InteropOptions) Cell {
 	}
 	if hasStyle {
 		cell.Style = st
+	}
+	if opt.CopyFormulas && formulaCount == 1 && !hasNonFormulaText && formulaExpr != "" {
+		cell.Formula = formulaExpr
+		cell.FormulaSharedIdx = -1
+		cell.DynamicArray = xlsxFormulaHasDynamicArrayFunc(formulaExpr)
+		trimmed := strings.TrimSpace(fullText)
+		if trimmed == "" || strings.HasPrefix(trimmed, "=") || strings.Contains(fullText, "\n") {
+			cell.Type = CellEmpty
+			cell.Raw = ""
+			cell.Text = ""
+		} else if interopIsExcelNumericLiteral(trimmed) {
+			cell.Type = CellNumber
+			cell.Raw = trimmed
+			cell.Text = trimmed
+		}
+		return cell
 	}
 	if trimmed := strings.TrimSpace(fullText); opt.CopyFormulas && strings.HasPrefix(trimmed, "=") && !strings.Contains(trimmed, "\n") {
 		if expr := strings.TrimSpace(strings.TrimPrefix(trimmed, "=")); expr != "" {
@@ -2505,18 +2875,27 @@ func interopWordCellToSlideCell(wCell WordTableCell, opt InteropOptions) SlideTa
 	}
 	var paras []SlideParagraph
 	var textParts []string
-	for _, blk := range wCell.Blocks {
-		if blk.Paragraph == nil {
+	visited := make(map[*WordSDT]bool)
+	wParas := interopCollectWordBlocksParagraphs(wCell.Blocks, visited)
+	for _, p := range wParas {
+		if p == nil {
 			continue
 		}
-		p := blk.Paragraph
+		var expanded []WordRun
+		interopExpandWordRuns(p.Runs, visited, &expanded)
 		var lineSB strings.Builder
-		runs := make([]SlideRun, 0, len(p.Runs))
-		for ri := range p.Runs {
-			rn := &p.Runs[ri]
-			lineSB.WriteString(rn.Text)
+		runs := make([]SlideRun, 0, len(expanded))
+		for ri := range expanded {
+			rn := &expanded[ri]
+			txt := rn.Text
+			if expr, isFormula := interopWordFormulaExpr(*rn); isFormula {
+				if opt.CopyFormulas || txt == "" {
+					txt = "=" + expr
+				}
+			}
+			lineSB.WriteString(txt)
 			if opt.ExcludeStyles {
-				runs = append(runs, SlideRun{Text: rn.Text, LinkURI: rn.LinkURI})
+				runs = append(runs, SlideRun{Text: txt, LinkURI: rn.LinkURI})
 				continue
 			}
 			col := rn.Color
@@ -2534,7 +2913,7 @@ func interopWordCellToSlideCell(wCell WordTableCell, opt InteropOptions) SlideTa
 				sz = interopDefaultFontSizePt
 			}
 			runs = append(runs, SlideRun{
-				Text:           rn.Text,
+				Text:           txt,
 				FontFamily:     rn.FontFamily,
 				FontEastAsia:   rn.FontEastAsia,
 				FontCS:         rn.FontCS,

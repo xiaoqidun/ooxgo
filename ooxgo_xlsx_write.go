@@ -5990,55 +5990,104 @@ func xlsxBuildPersonsXML(persons []WorkbookCommentPerson) []byte {
 // 入参: comments 线程批注切片, personIDByAuthor 作者名至PersonID的映射, defaultDT 缺省时间戳（确定性写出模式固定值，空串回退当前UTC时间）
 // 返回: []byte 线程批注XML字节切片
 func xlsxBuildThreadedCommentsXML(comments []SheetComment, personIDByAuthor map[string]string, defaultDT string) []byte {
-	usedIDs := make(map[string]bool, len(comments)*2)
+	return xlsxBuildThreadedCommentsXMLWithUsed(comments, personIDByAuthor, defaultDT, nil, nil, nil, nil)
+}
+
+// xlsxBuildThreadedCommentsXMLWithUsed 在跨工作簿级已写出GUID集合与预留GUID集合约束下生成线程批注XML并同步重映射冲突回复链
+// 入参: comments 线程批注切片, personIDByAuthor 作者名至PersonID的映射, defaultDT 缺省时间戳, emittedGUIDs 跨工作簿已写出GUID集合(可为nil), reservedGUIDs 跨工作簿预留GUID集合(可为nil), nextCIDSeq 跨工作簿批注序号指针(可为nil), nextMIDSeq 跨工作簿提及序号指针(可为nil)
+// 返回: []byte 线程批注XML字节切片
+func xlsxBuildThreadedCommentsXMLWithUsed(comments []SheetComment, personIDByAuthor map[string]string, defaultDT string, emittedGUIDs, reservedGUIDs map[string]bool, nextCIDSeq, nextMIDSeq *int) []byte {
+	if emittedGUIDs == nil {
+		emittedGUIDs = make(map[string]bool, len(comments)*2)
+	}
+	if reservedGUIDs == nil {
+		reservedGUIDs = make(map[string]bool, len(comments)*2)
+	}
 	for _, cm := range comments {
+		if !cm.Threaded {
+			continue
+		}
 		if cm.ID != "" {
-			usedIDs[strings.ToUpper(cm.ID)] = true
+			reservedGUIDs[strings.ToUpper(strings.TrimSpace(cm.ID))] = true
 		}
 		if cm.ParentID != "" {
-			usedIDs[strings.ToUpper(cm.ParentID)] = true
+			reservedGUIDs[strings.ToUpper(strings.TrimSpace(cm.ParentID))] = true
 		}
 		for _, mt := range cm.Mentions {
 			if mt.MentionID != "" {
-				usedIDs[strings.ToUpper(mt.MentionID)] = true
+				reservedGUIDs[strings.ToUpper(strings.TrimSpace(mt.MentionID))] = true
 			}
 		}
 	}
-	nextCIDSeq := 0
-	nextMIDSeq := 0
+	localCIDSeq := 0
+	localMIDSeq := 0
+	cidPtr := nextCIDSeq
+	if cidPtr == nil {
+		cidPtr = &localCIDSeq
+	}
+	midPtr := nextMIDSeq
+	if midPtr == nil {
+		midPtr = &localMIDSeq
+	}
 	allocCID := func() string {
 		for {
-			nextCIDSeq++
-			cand := fmt.Sprintf("{00000000-0000-0000-0000-%012d}", nextCIDSeq)
+			*cidPtr++
+			cand := fmt.Sprintf("{00000000-0000-0000-0000-%012d}", *cidPtr)
 			u := strings.ToUpper(cand)
-			if !usedIDs[u] {
-				usedIDs[u] = true
+			if !emittedGUIDs[u] && !reservedGUIDs[u] {
+				emittedGUIDs[u] = true
+				reservedGUIDs[u] = true
 				return cand
 			}
 		}
 	}
 	allocMID := func() string {
 		for {
-			nextMIDSeq++
-			cand := fmt.Sprintf("{20000000-0000-0000-0000-%012d}", nextMIDSeq)
+			*midPtr++
+			cand := fmt.Sprintf("{20000000-0000-0000-0000-%012d}", *midPtr)
 			u := strings.ToUpper(cand)
-			if !usedIDs[u] {
-				usedIDs[u] = true
+			if !emittedGUIDs[u] && !reservedGUIDs[u] {
+				emittedGUIDs[u] = true
+				reservedGUIDs[u] = true
 				return cand
 			}
 		}
 	}
-	var buf []byte
-	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`...)
-	buf = append(buf, `<ThreadedComments xmlns="`+xlsxNSThreaded+`">`...)
-	for _, cm := range comments {
+	finalIDs := make([]string, len(comments))
+	sheetRemap := make(map[string]string)
+	emittedInSheet := make(map[string]bool, len(comments))
+	for i, cm := range comments {
 		if !cm.Threaded {
 			continue
 		}
-		cid := cm.ID
-		if cid == "" {
-			cid = allocCID()
+		rawID := strings.TrimSpace(cm.ID)
+		if rawID == "" {
+			finalIDs[i] = allocCID()
+			continue
 		}
+		u := strings.ToUpper(rawID)
+		if !emittedGUIDs[u] {
+			emittedGUIDs[u] = true
+			reservedGUIDs[u] = true
+			emittedInSheet[u] = true
+			finalIDs[i] = rawID
+			continue
+		}
+		nid := allocCID()
+		if !emittedInSheet[u] {
+			sheetRemap[u] = nid
+			emittedInSheet[u] = true
+		}
+		finalIDs[i] = nid
+	}
+	var buf []byte
+	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`...)
+	buf = append(buf, `<ThreadedComments xmlns="`+xlsxNSThreaded+`">`...)
+	for i, cm := range comments {
+		if !cm.Threaded {
+			continue
+		}
+		cid := finalIDs[i]
 		pid := cm.PersonID
 		if pid == "" {
 			pid = personIDByAuthor[cm.Author]
@@ -6051,6 +6100,12 @@ func xlsxBuildThreadedCommentsXML(comments []SheetComment, personIDByAuthor map[
 				dt = time.Now().UTC().Format("2006-01-02T15:04:05.00")
 			}
 		}
+		parentID := strings.TrimSpace(cm.ParentID)
+		if parentID != "" {
+			if mapped, ok := sheetRemap[strings.ToUpper(parentID)]; ok {
+				parentID = mapped
+			}
+		}
 		buf = append(buf, `<threadedComment ref="`...)
 		buf = append(buf, xlsxFormatCellRef(max(0, cm.Row), max(0, cm.Col))...)
 		buf = append(buf, `" dT="`...)
@@ -6060,9 +6115,9 @@ func xlsxBuildThreadedCommentsXML(comments []SheetComment, personIDByAuthor map[
 		buf = append(buf, `" id="`...)
 		buf = appendXMLEscaped(buf, cid)
 		buf = append(buf, '"')
-		if cm.ParentID != "" {
+		if parentID != "" {
 			buf = append(buf, ` parentId="`...)
-			buf = appendXMLEscaped(buf, cm.ParentID)
+			buf = appendXMLEscaped(buf, parentID)
 			buf = append(buf, '"')
 		}
 		if cm.Done {
@@ -6074,9 +6129,13 @@ func xlsxBuildThreadedCommentsXML(comments []SheetComment, personIDByAuthor map[
 		if len(cm.Mentions) > 0 {
 			buf = append(buf, `<mentions>`...)
 			for _, mt := range cm.Mentions {
-				mid := mt.MentionID
-				if mid == "" {
+				mid := strings.TrimSpace(mt.MentionID)
+				if mid == "" || emittedGUIDs[strings.ToUpper(mid)] {
 					mid = allocMID()
+				} else {
+					u := strings.ToUpper(mid)
+					emittedGUIDs[u] = true
+					reservedGUIDs[u] = true
 				}
 				buf = append(buf, `<mention mentionpersonId="`...)
 				buf = appendXMLEscaped(buf, mt.PersonID)
@@ -8470,6 +8529,7 @@ func xlsxExtractOrigWorkbookRefs(pkg *opcPackage, wbPath string) ([]xlsxPivotCac
 	var pcs []xlsxPivotCacheWriteRef
 	var extTargets []string
 	sc := newXMLStreamScanner(bytes.NewReader(data))
+	sc.applyOPCPackageLimits(pkg)
 	for sc.next() {
 		ev := sc.event()
 		if ev != xmlStart && ev != xmlSelfClose {
@@ -10159,7 +10219,11 @@ func xlsxBuildOPC(wb *Workbook, cfg writeConfig) (*opcWriter, error) {
 	}
 	props := wb.Properties
 	if cfg.hasProps {
-		props = opcMergeCustomPropsFromPkg(wb.srcPkg, cfg.hasProps, cfg.props)
+		var perr error
+		props, perr = opcMergeCustomPropsFromPkgStrict(wb.srcPkg, cfg.hasProps, cfg.props)
+		if perr != nil {
+			return nil, perr
+		}
 	}
 	opc.setProperties(props)
 	opc.addRootRel("rId1", relTypeOfficeDocument, "xl/workbook.xml")
@@ -10717,28 +10781,7 @@ func xlsxBuildOPC(wb *Workbook, cfg writeConfig) (*opcWriter, error) {
 	nextPersonSeq := 0
 	nextCommentSeq := 0
 	nextMentionSeq := 0
-	allocCommentGUID := func() string {
-		for {
-			nextCommentSeq++
-			cand := fmt.Sprintf("{00000000-0000-0000-0000-%012d}", nextCommentSeq)
-			u := strings.ToUpper(cand)
-			if !usedCommentGUIDs[u] {
-				usedCommentGUIDs[u] = true
-				return cand
-			}
-		}
-	}
-	allocMentionGUID := func() string {
-		for {
-			nextMentionSeq++
-			cand := fmt.Sprintf("{20000000-0000-0000-0000-%012d}", nextMentionSeq)
-			u := strings.ToUpper(cand)
-			if !usedCommentGUIDs[u] {
-				usedCommentGUIDs[u] = true
-				return cand
-			}
-		}
-	}
+	emittedCommentGUIDs := make(map[string]bool)
 	ensurePerson := func(author, pid string) string {
 		if pid != "" {
 			u := strings.ToUpper(pid)
@@ -11447,18 +11490,12 @@ func xlsxBuildOPC(wb *Workbook, cfg writeConfig) (*opcWriter, error) {
 			for _, cm := range sh.Comments {
 				if cm.Threaded || cm.ID != "" || cm.ParentID != "" || cm.PersonID != "" || cm.Done || cm.Date != "" {
 					cm.Threaded = true
-					if cm.ID == "" {
-						cm.ID = allocCommentGUID()
-					}
 					cm.PersonID = ensurePerson(cm.Author, cm.PersonID)
 					if len(cm.Mentions) > 0 {
 						mentions := make([]SheetCommentMention, len(cm.Mentions))
 						for mi, mt := range cm.Mentions {
 							if mt.PersonID != "" {
 								_ = ensurePerson("", mt.PersonID)
-							}
-							if mt.MentionID == "" {
-								mt.MentionID = allocMentionGUID()
 							}
 							mentions[mi] = mt
 						}
@@ -11488,7 +11525,7 @@ func xlsxBuildOPC(wb *Workbook, cfg writeConfig) (*opcWriter, error) {
 				if cfg.deterministic {
 					detDT = cfg.effectiveDeterministicModTime().UTC().Format("2006-01-02T15:04:05.00")
 				}
-				opc.addPart(tcPart, xlsxCTThreadedComments, xlsxBuildThreadedCommentsXML(threadedList, personIDByAuthor, detDT))
+				opc.addPart(tcPart, xlsxCTThreadedComments, xlsxBuildThreadedCommentsXMLWithUsed(threadedList, personIDByAuthor, detDT, emittedCommentGUIDs, usedCommentGUIDs, &nextCommentSeq, &nextMentionSeq))
 			}
 			if len(legacyList) > 0 {
 				legacyList = xlsxDedupLegacyComments(legacyList)
@@ -15691,6 +15728,7 @@ func xlsxExpandSharedFormulasOutsideRange(s *Sheet, r0, c0, r1, c1 int) {
 			cols[c] = cell
 		}
 	}
+	s.invalidateSharedIndex()
 }
 
 // xlsxTryRedirectMovedRefWithCtx 在保护局部变量、定义名称与受控超界坐标的前提下重定向指向src矩形内的引用
@@ -18596,10 +18634,19 @@ func (wb *Workbook) CopySheet(srcName, dstName string) (*Sheet, error) {
 	usedSlicerCaches := make(map[string]bool)
 	usedTimelines := make(map[string]bool)
 	usedTimelineCaches := make(map[string]bool)
+	usedQueryTables := make(map[string]bool)
+	usedCodeNames := make(map[string]bool)
+	usedCommentGUIDs := make(map[string]bool)
+	if wb.CodeName != "" {
+		usedCodeNames[strings.ToLower(wb.CodeName)] = true
+	}
 	maxCacheID := 0
 	for _, sh := range wb.Sheets {
 		if sh == nil {
 			continue
+		}
+		if sh.CodeName != "" {
+			usedCodeNames[strings.ToLower(sh.CodeName)] = true
 		}
 		for _, t := range sh.Tables {
 			if t.Name != "" {
@@ -18633,6 +18680,24 @@ func (wb *Workbook) CopySheet(srcName, dstName string) (*Sheet, error) {
 				usedTimelineCaches[strings.ToLower(tl.CacheName)] = true
 			}
 		}
+		for _, qt := range sh.QueryTables {
+			if qt.Name != "" {
+				usedQueryTables[strings.ToLower(qt.Name)] = true
+			}
+		}
+		for _, cm := range sh.Comments {
+			if cm.ID != "" {
+				usedCommentGUIDs[strings.ToUpper(strings.TrimSpace(cm.ID))] = true
+			}
+			if cm.ParentID != "" {
+				usedCommentGUIDs[strings.ToUpper(strings.TrimSpace(cm.ParentID))] = true
+			}
+			for _, mt := range cm.Mentions {
+				if mt.MentionID != "" {
+					usedCommentGUIDs[strings.ToUpper(strings.TrimSpace(mt.MentionID))] = true
+				}
+			}
+		}
 	}
 	allocUnique := func(base, defPrefix string, used map[string]bool) string {
 		b := strings.TrimSpace(base)
@@ -18655,6 +18720,72 @@ func (wb *Workbook) CopySheet(srcName, dstName string) (*Sheet, error) {
 	cp.Name = target
 	cp.wb = wb
 	cp.srcPartPath = ""
+	cp.origQueryTablePaths = nil
+	cp.origQueryTables = nil
+	if cp.CodeName != "" {
+		cp.CodeName = allocUnique(cp.CodeName, "Sheet", usedCodeNames)
+	}
+	for i := range cp.QueryTables {
+		cp.QueryTables[i].Name = allocUnique(cp.QueryTables[i].Name, "QueryTable", usedQueryTables)
+	}
+	if len(cp.Comments) > 0 {
+		nextCIDSeq := 0
+		nextMIDSeq := 0
+		allocCID := func() string {
+			for {
+				nextCIDSeq++
+				cand := fmt.Sprintf("{00000000-0000-0000-0000-%012d}", nextCIDSeq)
+				u := strings.ToUpper(cand)
+				if !usedCommentGUIDs[u] {
+					usedCommentGUIDs[u] = true
+					return cand
+				}
+			}
+		}
+		allocMID := func() string {
+			for {
+				nextMIDSeq++
+				cand := fmt.Sprintf("{20000000-0000-0000-0000-%012d}", nextMIDSeq)
+				u := strings.ToUpper(cand)
+				if !usedCommentGUIDs[u] {
+					usedCommentGUIDs[u] = true
+					return cand
+				}
+			}
+		}
+		guidMap := make(map[string]string)
+		remapCommentGUID := func(old string) string {
+			k := strings.ToUpper(strings.TrimSpace(old))
+			if k == "" {
+				return ""
+			}
+			if mapped, ok := guidMap[k]; ok {
+				return mapped
+			}
+			nv := allocCID()
+			guidMap[k] = nv
+			return nv
+		}
+		for i := range cp.Comments {
+			cm := &cp.Comments[i]
+			if !(cm.Threaded || cm.ID != "" || cm.ParentID != "" || len(cm.Mentions) > 0) {
+				continue
+			}
+			if strings.TrimSpace(cm.ID) != "" {
+				cm.ID = remapCommentGUID(cm.ID)
+			} else if cm.Threaded {
+				cm.ID = allocCID()
+			}
+			if strings.TrimSpace(cm.ParentID) != "" {
+				cm.ParentID = remapCommentGUID(cm.ParentID)
+			}
+			for mi := range cm.Mentions {
+				if strings.TrimSpace(cm.Mentions[mi].MentionID) != "" || cm.Threaded {
+					cm.Mentions[mi].MentionID = allocMID()
+				}
+			}
+		}
+	}
 	tableRename := make(map[string]string, len(cp.Tables))
 	for i := range cp.Tables {
 		oldName := cp.Tables[i].Name
@@ -21209,6 +21340,289 @@ func (s *Sheet) isDate1904() bool {
 	return s.date1904
 }
 
+// invalidateSharedIndex 使工作表共享公式最大si与组范围索引缓存失效
+func (s *Sheet) invalidateSharedIndex() {
+	if s == nil {
+		return
+	}
+	s.sharedIndexBuilt = false
+	s.sharedGroupSpans = nil
+}
+
+// recordSharedCellSpan 将单个共享公式单元格坐标及其声明范围合并写入共享组范围索引
+// 入参: si 共享公式组编号, row 单元格0基行号, col 单元格0基列号, ref 可选共享公式范围A1文本
+func (s *Sheet) recordSharedCellSpan(si, row, col int, ref string) {
+	if s == nil || si < 0 {
+		return
+	}
+	if si > s.maxSharedSI {
+		s.maxSharedSI = si
+	}
+	if s.sharedGroupSpans == nil {
+		s.sharedGroupSpans = make(map[int]CellRange)
+	}
+	box := CellRange{StartRow: row, StartCol: col, EndRow: row, EndCol: col}
+	if ref != "" {
+		if rng, ok := xlsxParseRangeRef(ref); ok {
+			if rng.StartRow < box.StartRow {
+				box.StartRow = rng.StartRow
+			}
+			if rng.StartCol < box.StartCol {
+				box.StartCol = rng.StartCol
+			}
+			if rng.EndRow > box.EndRow {
+				box.EndRow = rng.EndRow
+			}
+			if rng.EndCol > box.EndCol {
+				box.EndCol = rng.EndCol
+			}
+		}
+	}
+	if prev, ok := s.sharedGroupSpans[si]; ok {
+		if prev.StartRow < box.StartRow {
+			box.StartRow = prev.StartRow
+		}
+		if prev.StartCol < box.StartCol {
+			box.StartCol = prev.StartCol
+		}
+		if prev.EndRow > box.EndRow {
+			box.EndRow = prev.EndRow
+		}
+		if prev.EndCol > box.EndCol {
+			box.EndCol = prev.EndCol
+		}
+	}
+	s.sharedGroupSpans[si] = box
+}
+
+// ensureSharedIndex 懒初始化工作表共享公式最大组号与各共享组包围矩形索引
+func (s *Sheet) ensureSharedIndex() {
+	if s == nil || s.sharedIndexBuilt {
+		return
+	}
+	s.maxSharedSI = -1
+	s.sharedGroupSpans = nil
+	for r, cols := range s.Rows {
+		for c, cell := range cols {
+			if cell.FormulaSharedIdx > s.maxSharedSI {
+				s.maxSharedSI = cell.FormulaSharedIdx
+			}
+			if strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0 {
+				s.recordSharedCellSpan(cell.FormulaSharedIdx, r, c, cell.FormulaRef)
+			}
+		}
+	}
+	s.sharedIndexBuilt = true
+}
+
+// clearSpillRefOutside 清理指定溢出引用覆盖范围内且不在skipRect中的动态溢出子格
+// 入参: row 溢出主格0基行号, col 溢出主格0基列号, spillRef 溢出范围A1文本, skipRect 可选跳过清理的即将覆写矩形
+func (s *Sheet) clearSpillRefOutside(row, col int, spillRef string, skipRect *CellRange) {
+	if s == nil || s.Rows == nil || spillRef == "" {
+		return
+	}
+	rng, ok := xlsxParseRangeRef(spillRef)
+	if !ok {
+		return
+	}
+	clearOne := func(rr int, cols map[int]Cell, cc int) {
+		if rr == row && cc == col {
+			return
+		}
+		if skipRect != nil && rr >= skipRect.StartRow && rr <= skipRect.EndRow && cc >= skipRect.StartCol && cc <= skipRect.EndCol {
+			return
+		}
+		ex, exists := cols[cc]
+		if !exists || !ex.IsSpill {
+			return
+		}
+		if ex.Style == nil && ex.LinkURI == "" && ex.LinkLocation == "" && ex.LinkTooltip == "" {
+			delete(cols, cc)
+		} else {
+			cols[cc] = Cell{
+				Type:             CellEmpty,
+				FormulaSharedIdx: -1,
+				Style:            ex.Style,
+				LinkURI:          ex.LinkURI,
+				LinkLocation:     ex.LinkLocation,
+				LinkTooltip:      ex.LinkTooltip,
+			}
+		}
+	}
+	spanR := int64(rng.EndRow - rng.StartRow + 1)
+	spanC := int64(rng.EndCol - rng.StartCol + 1)
+	if spanR > 0 && spanC > 0 && spanR <= int64(len(s.Rows)) && spanC <= 256 {
+		for rr := rng.StartRow; rr <= rng.EndRow; rr++ {
+			cols := s.Rows[rr]
+			if cols == nil {
+				continue
+			}
+			if spanC <= int64(len(cols)) {
+				for cc := rng.StartCol; cc <= rng.EndCol; cc++ {
+					clearOne(rr, cols, cc)
+				}
+			} else {
+				for cc := range cols {
+					if cc >= rng.StartCol && cc <= rng.EndCol {
+						clearOne(rr, cols, cc)
+					}
+				}
+			}
+			if len(cols) == 0 {
+				delete(s.Rows, rr)
+			}
+		}
+	} else if spanR > 0 && spanC > 0 {
+		for rr, cols := range s.Rows {
+			if rr < rng.StartRow || rr > rng.EndRow || len(cols) == 0 {
+				continue
+			}
+			for cc := range cols {
+				if cc >= rng.StartCol && cc <= rng.EndCol {
+					clearOne(rr, cols, cc)
+				}
+			}
+			if len(cols) == 0 {
+				delete(s.Rows, rr)
+			}
+		}
+	}
+}
+
+// detachSharedGroup 按范围索引将指定共享公式组中落在skipRect之外的全部存活格独立物化为普通公式并移除组索引
+// 入参: si 共享公式组编号, skipRect 跳过物化的即将覆写矩形, hintRow 触发单元格0基行号, hintCol 触发单元格0基列号, hintFormula 触发单元格公式文本, hintRef 触发单元格共享范围文本
+func (s *Sheet) detachSharedGroup(si int, skipRect *CellRange, hintRow, hintCol int, hintFormula, hintRef string) {
+	if s == nil || s.Rows == nil || si < 0 {
+		return
+	}
+	var span CellRange
+	hasSpan := false
+	if hintRef != "" {
+		if rng, ok := xlsxParseRangeRef(hintRef); ok {
+			span = rng
+			hasSpan = true
+		}
+	}
+	s.ensureSharedIndex()
+	if idxSpan, ok := s.sharedGroupSpans[si]; ok {
+		if !hasSpan {
+			span = idxSpan
+			hasSpan = true
+		} else {
+			if idxSpan.StartRow < span.StartRow {
+				span.StartRow = idxSpan.StartRow
+			}
+			if idxSpan.StartCol < span.StartCol {
+				span.StartCol = idxSpan.StartCol
+			}
+			if idxSpan.EndRow > span.EndRow {
+				span.EndRow = idxSpan.EndRow
+			}
+			if idxSpan.EndCol > span.EndCol {
+				span.EndCol = idxSpan.EndCol
+			}
+		}
+	}
+	if hasSpan {
+		if hintRow < span.StartRow {
+			span.StartRow = hintRow
+		}
+		if hintCol < span.StartCol {
+			span.StartCol = hintCol
+		}
+		if hintRow > span.EndRow {
+			span.EndRow = hintRow
+		}
+		if hintCol > span.EndCol {
+			span.EndCol = hintCol
+		}
+	}
+	if hasSpan && skipRect != nil && span.StartRow >= skipRect.StartRow && span.EndRow <= skipRect.EndRow && span.StartCol >= skipRect.StartCol && span.EndCol <= skipRect.EndCol {
+		delete(s.sharedGroupSpans, si)
+		return
+	}
+	visitRange := func(fn func(rr int, cols map[int]Cell, cc int, c Cell) bool) {
+		if !hasSpan {
+			for rr, cols := range s.Rows {
+				for cc, c := range cols {
+					if !fn(rr, cols, cc, c) {
+						return
+					}
+				}
+			}
+			return
+		}
+		spanR := int64(span.EndRow - span.StartRow + 1)
+		spanC := int64(span.EndCol - span.StartCol + 1)
+		if spanR > 0 && spanC > 0 && spanR <= int64(len(s.Rows)) && spanC <= 256 {
+			for rr := span.StartRow; rr <= span.EndRow; rr++ {
+				cols := s.Rows[rr]
+				if cols == nil {
+					continue
+				}
+				if spanC <= int64(len(cols)) {
+					for cc := span.StartCol; cc <= span.EndCol; cc++ {
+						if c, ok := cols[cc]; ok {
+							if !fn(rr, cols, cc, c) {
+								return
+							}
+						}
+					}
+				} else {
+					for cc, c := range cols {
+						if cc >= span.StartCol && cc <= span.EndCol {
+							if !fn(rr, cols, cc, c) {
+								return
+							}
+						}
+					}
+				}
+			}
+			return
+		}
+		for rr, cols := range s.Rows {
+			if rr < span.StartRow || rr > span.EndRow || len(cols) == 0 {
+				continue
+			}
+			for cc, c := range cols {
+				if cc >= span.StartCol && cc <= span.EndCol {
+					if !fn(rr, cols, cc, c) {
+						return
+					}
+				}
+			}
+		}
+	}
+	masterRow, masterCol, masterFormula := hintRow, hintCol, hintFormula
+	if hintRef == "" {
+		visitRange(func(rr int, _ map[int]Cell, cc int, c Cell) bool {
+			if strings.EqualFold(c.FormulaType, "shared") && c.FormulaSharedIdx == si && c.FormulaRef != "" && c.Formula != "" {
+				masterRow, masterCol, masterFormula = rr, cc, c.Formula
+				return false
+			}
+			return true
+		})
+	}
+	visitRange(func(rr int, cols map[int]Cell, cc int, c Cell) bool {
+		if skipRect != nil && rr >= skipRect.StartRow && rr <= skipRect.EndRow && cc >= skipRect.StartCol && cc <= skipRect.EndCol {
+			return true
+		}
+		if !strings.EqualFold(c.FormulaType, "shared") || c.FormulaSharedIdx != si {
+			return true
+		}
+		if c.Formula == "" && masterFormula != "" {
+			c.Formula = xlsxShiftFormula(masterFormula, rr-masterRow, cc-masterCol)
+		}
+		c.FormulaType = ""
+		c.FormulaRef = ""
+		c.FormulaSharedIdx = -1
+		c.sharedShiftedFormula = ""
+		cols[cc] = c
+		return true
+	})
+	delete(s.sharedGroupSpans, si)
+}
+
 // detachCellFormulaDeps 在覆写或清空单元格前同步清理其旧动态数组溢出区域并将共享公式从格独立物化
 // 入参: row 目标0基行号, col 目标0基列号, existing 被替换的原单元格快照, keepSpillRef 是否保留原溢出引用, keepSharedIdx 若仍保留为同组共享主格则为该索引否则为-1
 func (s *Sheet) detachCellFormulaDeps(row, col int, existing Cell, keepSpillRef bool, keepSharedIdx int) {
@@ -21216,88 +21630,11 @@ func (s *Sheet) detachCellFormulaDeps(row, col int, existing Cell, keepSpillRef 
 		return
 	}
 	if !keepSpillRef && existing.SpillRef != "" {
-		if rng, ok := xlsxParseRangeRef(existing.SpillRef); ok {
-			clearOne := func(rr int, cols map[int]Cell, cc int) {
-				if rr == row && cc == col {
-					return
-				}
-				ex, exists := cols[cc]
-				if !exists || !ex.IsSpill {
-					return
-				}
-				if ex.Style == nil && ex.LinkURI == "" && ex.LinkLocation == "" && ex.LinkTooltip == "" {
-					delete(cols, cc)
-				} else {
-					cols[cc] = Cell{
-						Type:             CellEmpty,
-						FormulaSharedIdx: -1,
-						Style:            ex.Style,
-						LinkURI:          ex.LinkURI,
-						LinkLocation:     ex.LinkLocation,
-						LinkTooltip:      ex.LinkTooltip,
-					}
-				}
-			}
-			spanR := int64(rng.EndRow - rng.StartRow + 1)
-			spanC := int64(rng.EndCol - rng.StartCol + 1)
-			if spanR > 0 && spanC > 0 && spanR <= int64(len(s.Rows)) && spanC <= 256 {
-				for rr := rng.StartRow; rr <= rng.EndRow; rr++ {
-					cols := s.Rows[rr]
-					if cols == nil {
-						continue
-					}
-					if spanC <= int64(len(cols)) {
-						for cc := rng.StartCol; cc <= rng.EndCol; cc++ {
-							clearOne(rr, cols, cc)
-						}
-					} else {
-						for cc := range cols {
-							if cc >= rng.StartCol && cc <= rng.EndCol {
-								clearOne(rr, cols, cc)
-							}
-						}
-					}
-					if len(cols) == 0 {
-						delete(s.Rows, rr)
-					}
-				}
-			} else if spanR > 0 && spanC > 0 {
-				for rr, cols := range s.Rows {
-					if rr < rng.StartRow || rr > rng.EndRow || len(cols) == 0 {
-						continue
-					}
-					for cc := range cols {
-						if cc >= rng.StartCol && cc <= rng.EndCol {
-							clearOne(rr, cols, cc)
-						}
-					}
-					if len(cols) == 0 {
-						delete(s.Rows, rr)
-					}
-				}
-			}
-		}
+		s.clearSpillRefOutside(row, col, existing.SpillRef, nil)
 	}
-	if strings.EqualFold(existing.FormulaType, "shared") && existing.FormulaSharedIdx >= 0 && existing.Formula != "" && existing.FormulaSharedIdx != keepSharedIdx {
-		si := existing.FormulaSharedIdx
-		for rr, cols := range s.Rows {
-			for cc, c := range cols {
-				if rr == row && cc == col {
-					continue
-				}
-				if !strings.EqualFold(c.FormulaType, "shared") || c.FormulaSharedIdx != si {
-					continue
-				}
-				if c.Formula == "" {
-					c.Formula = xlsxShiftFormula(existing.Formula, rr-row, cc-col)
-				}
-				c.FormulaType = ""
-				c.FormulaRef = ""
-				c.FormulaSharedIdx = -1
-				c.sharedShiftedFormula = ""
-				cols[cc] = c
-			}
-		}
+	if strings.EqualFold(existing.FormulaType, "shared") && existing.FormulaSharedIdx >= 0 && existing.FormulaSharedIdx != keepSharedIdx {
+		skip := CellRange{StartRow: row, StartCol: col, EndRow: row, EndCol: col}
+		s.detachSharedGroup(existing.FormulaSharedIdx, &skip, row, col, existing.Formula, existing.FormulaRef)
 	}
 }
 
@@ -21330,6 +21667,9 @@ func (s *Sheet) SetCell(row, col int, cell Cell) {
 		s.Rows[row] = rowMap
 	}
 	rowMap[col] = cell
+	if s.sharedIndexBuilt && strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0 {
+		s.recordSharedCellSpan(cell.FormulaSharedIdx, row, col, cell.FormulaRef)
+	}
 	if row > s.MaxRow {
 		s.MaxRow = row
 	}
@@ -23702,6 +24042,7 @@ func (s *Sheet) shiftAxisMetadata(isRow bool, at, delta int) {
 	if s == nil || at < 0 || delta == 0 {
 		return
 	}
+	s.invalidateSharedIndex()
 	origMaxR, origMaxC := xlsxSheetDataBounds(s)
 	rewriteCtx := xlsxBuildRefRewriteCtx(s.wb, s, origMaxR, origMaxC, true)
 	targetName := s.Name
@@ -27156,51 +27497,134 @@ func (s *Sheet) SetSharedFormula(startRow, startCol, endRow, endCol int, formula
 	if clean == "" {
 		return fmt.Errorf("%w: empty formula", ErrInvalidArgument)
 	}
-	maxSI := -1
-	for _, cols := range s.Rows {
-		for _, c := range cols {
-			if c.FormulaSharedIdx > maxSI {
-				maxSI = c.FormulaSharedIdx
+	if s.Rows == nil {
+		s.Rows = make(map[int]map[int]Cell)
+	}
+	s.ensureSharedIndex()
+	si := s.maxSharedSI + 1
+	s.maxSharedSI = si
+	targetRect := CellRange{StartRow: startRow, StartCol: startCol, EndRow: endRow, EndCol: endCol}
+	type oldSharedHint struct {
+		row     int
+		col     int
+		formula string
+		ref     string
+	}
+	var oldShared map[int]oldSharedHint
+	type oldSpill struct {
+		row int
+		col int
+		ref string
+	}
+	var oldSpills []oldSpill
+	collectExisting := func(rr, cc int, ex Cell) {
+		if ex.SpillRef != "" {
+			oldSpills = append(oldSpills, oldSpill{row: rr, col: cc, ref: ex.SpillRef})
+		}
+		if strings.EqualFold(ex.FormulaType, "shared") && ex.FormulaSharedIdx >= 0 {
+			if oldShared == nil {
+				oldShared = make(map[int]oldSharedHint)
+			}
+			prev, ok := oldShared[ex.FormulaSharedIdx]
+			if !ok || (prev.ref == "" && ex.FormulaRef != "") || (prev.formula == "" && ex.Formula != "") {
+				oldShared[ex.FormulaSharedIdx] = oldSharedHint{row: rr, col: cc, formula: ex.Formula, ref: ex.FormulaRef}
 			}
 		}
 	}
-	si := maxSI + 1
-	ref := xlsxFormatRangeRef(CellRange{StartRow: startRow, StartCol: startCol, EndRow: endRow, EndCol: endCol})
-	existing := s.Cell(startRow, startCol)
-	master := Cell{
-		Type:             CellEmpty,
-		Formula:          clean,
-		FormulaType:      "shared",
-		FormulaRef:       ref,
-		FormulaSharedIdx: si,
-		isPython:         xlsxFormulaHasPythonCall(clean),
-		LinkURI:          existing.LinkURI,
-		LinkLocation:     existing.LinkLocation,
-		LinkTooltip:      existing.LinkTooltip,
-		Style:            existing.Style,
+	spanR := int64(endRow - startRow + 1)
+	spanC := int64(endCol - startCol + 1)
+	if len(s.Rows) > 0 {
+		if spanR <= int64(len(s.Rows)) {
+			for rr := startRow; rr <= endRow; rr++ {
+				cols := s.Rows[rr]
+				if len(cols) == 0 {
+					continue
+				}
+				if spanC <= int64(len(cols)) {
+					for cc := startCol; cc <= endCol; cc++ {
+						if ex, ok := cols[cc]; ok {
+							collectExisting(rr, cc, ex)
+						}
+					}
+				} else {
+					for cc, ex := range cols {
+						if cc >= startCol && cc <= endCol {
+							collectExisting(rr, cc, ex)
+						}
+					}
+				}
+			}
+		} else {
+			for rr, cols := range s.Rows {
+				if rr < startRow || rr > endRow || len(cols) == 0 {
+					continue
+				}
+				for cc, ex := range cols {
+					if cc >= startCol && cc <= endCol {
+						collectExisting(rr, cc, ex)
+					}
+				}
+			}
+		}
 	}
-	s.SetCell(startRow, startCol, master)
+	for _, sp := range oldSpills {
+		s.clearSpillRefOutside(sp.row, sp.col, sp.ref, &targetRect)
+	}
+	for oldSI, hint := range oldShared {
+		s.detachSharedGroup(oldSI, &targetRect, hint.row, hint.col, hint.formula, hint.ref)
+	}
+	ref := xlsxFormatRangeRef(targetRect)
+	isPy := xlsxFormulaHasPythonCall(clean)
 	for r := startRow; r <= endRow; r++ {
+		rowMap := s.Rows[r]
+		if rowMap == nil {
+			rowMap = make(map[int]Cell, endCol-startCol+1)
+			s.Rows[r] = rowMap
+		}
 		for c := startCol; c <= endCol; c++ {
+			ex := rowMap[c]
 			if r == startRow && c == startCol {
+				rowMap[c] = Cell{
+					Type:             CellEmpty,
+					Formula:          clean,
+					FormulaType:      "shared",
+					FormulaRef:       ref,
+					FormulaSharedIdx: si,
+					isPython:         isPy,
+					LinkURI:          ex.LinkURI,
+					LinkLocation:     ex.LinkLocation,
+					LinkTooltip:      ex.LinkTooltip,
+					Style:            ex.Style,
+				}
 				continue
 			}
 			shifted := xlsxShiftFormula(clean, r-startRow, c-startCol)
-			exSub := s.Cell(r, c)
-			sub := Cell{
+			rowMap[c] = Cell{
 				Type:                 CellEmpty,
 				Formula:              shifted,
 				FormulaType:          "shared",
 				FormulaSharedIdx:     si,
 				sharedShiftedFormula: shifted,
-				isPython:             xlsxFormulaHasPythonCall(shifted),
-				LinkURI:              exSub.LinkURI,
-				LinkLocation:         exSub.LinkLocation,
-				LinkTooltip:          exSub.LinkTooltip,
-				Style:                exSub.Style,
+				isPython:             isPy,
+				LinkURI:              ex.LinkURI,
+				LinkLocation:         ex.LinkLocation,
+				LinkTooltip:          ex.LinkTooltip,
+				Style:                ex.Style,
 			}
-			s.SetCell(r, c, sub)
 		}
+	}
+	if s.sharedGroupSpans == nil {
+		s.sharedGroupSpans = make(map[int]CellRange)
+	}
+	s.sharedGroupSpans[si] = targetRect
+	if endRow > s.MaxRow {
+		s.MaxRow = endRow
+	}
+	if endCol > s.MaxCol {
+		s.MaxCol = endCol
+	}
+	if s.wb != nil {
+		s.wb.markCellDirty(s, startRow, startCol, true)
 	}
 	return nil
 }

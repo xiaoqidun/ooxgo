@@ -258,12 +258,8 @@ func openCFB(r io.ReaderAt, size int64) (*cfbReader, error) {
 		c.miniStreamSectors = msSectors
 	}
 	if root.streamSize > 0 && len(c.miniStreamSectors) > 0 && numMiniFAT > 0 && firstMiniFAT <= cfbMaxRegSect {
-		maxMiniStreamBytes := uint64(len(c.miniStreamSectors)) * uint64(secSize)
-		effMiniBytes := min(root.streamSize, maxMiniStreamBytes)
-		maxMiniSectors := (effMiniBytes + uint64(c.miniSectorSize) - 1) / uint64(c.miniSectorSize)
-		maxNeededMiniFAT := (maxMiniSectors + uint64(entriesPerSec) - 1) / uint64(entriesPerSec)
-		if uint64(numMiniFAT) > maxNeededMiniFAT {
-			return nil, fmt.Errorf("%w: cfb miniFAT sector count %d exceeds limit %d", ErrLimitExceeded, numMiniFAT, maxNeededMiniFAT)
+		if uint64(numMiniFAT) > maxSecs || uint64(numMiniFAT) > uint64(math.MaxInt/4)/uint64(entriesPerSec) {
+			return nil, fmt.Errorf("%w: cfb miniFAT sector count %d exceeds limit %d", ErrLimitExceeded, numMiniFAT, maxSecs)
 		}
 		mfSectors, err := cfbFollowChain(c.fat, firstMiniFAT)
 		if err != nil {
@@ -272,7 +268,7 @@ func openCFB(r io.ReaderAt, size int64) (*cfbReader, error) {
 		if uint64(len(mfSectors)) > uint64(numMiniFAT) {
 			mfSectors = mfSectors[:numMiniFAT]
 		}
-		if uint64(len(mfSectors)) > maxNeededMiniFAT || uint64(len(mfSectors)) > maxSecs || uint64(len(mfSectors)) > uint64(math.MaxInt/4)/uint64(entriesPerSec) {
+		if uint64(len(mfSectors)) > maxSecs || uint64(len(mfSectors)) > uint64(math.MaxInt/4)/uint64(entriesPerSec) {
 			return nil, fmt.Errorf("%w: cfb miniFAT table too large", ErrLimitExceeded)
 		}
 		for _, s := range mfSectors {
@@ -1100,18 +1096,27 @@ func (c *cfbReader) readDIFAT(hdr []byte, numFAT, firstDIFAT, numDIFAT uint32) (
 	if entriesPerSec == 0 {
 		return nil, fmt.Errorf("invalid cfb sector size")
 	}
-	maxNeededFAT := (maxSectors + entriesPerSec - 1) / entriesPerSec
-	if uint64(numFAT) > maxNeededFAT {
-		return nil, fmt.Errorf("%w: cfb FAT sector count %d exceeds limit %d", ErrLimitExceeded, numFAT, maxNeededFAT)
+	if uint64(numFAT) > maxSectors || uint64(numFAT) > uint64(math.MaxInt/4)/entriesPerSec {
+		return nil, fmt.Errorf("%w: cfb FAT sector count %d exceeds limit %d", ErrLimitExceeded, numFAT, maxSectors)
 	}
 	if uint64(numDIFAT) > maxSectors {
 		return nil, fmt.Errorf("%w: cfb DIFAT sector count %d exceeds limit %d", ErrLimitExceeded, numDIFAT, maxSectors)
 	}
-	if numFAT > cfbHeaderDIFATCnt && entriesPerSec > 1 {
+	if uint64(numFAT)+uint64(numDIFAT) > maxSectors {
+		return nil, fmt.Errorf("%w: cfb FAT and DIFAT sector count %d exceeds limit %d", ErrLimitExceeded, uint64(numFAT)+uint64(numDIFAT), maxSectors)
+	}
+	if numDIFAT == 0 {
+		if uint64(numFAT) > cfbHeaderDIFATCnt {
+			return nil, fmt.Errorf("%w: cfb FAT sector count %d exceeds header DIFAT slots %d", ErrLimitExceeded, numFAT, cfbHeaderDIFATCnt)
+		}
+	} else if entriesPerSec > 1 {
 		slotsPerSec := entriesPerSec - 1
-		maxNeededDIFAT := (maxNeededFAT - cfbHeaderDIFATCnt + slotsPerSec - 1) / slotsPerSec
-		if uint64(numDIFAT) > maxNeededDIFAT {
-			return nil, fmt.Errorf("%w: cfb DIFAT sector count %d exceeds limit %d", ErrLimitExceeded, numDIFAT, maxNeededDIFAT)
+		maxSlots := uint64(cfbHeaderDIFATCnt)
+		if uint64(numDIFAT) <= (math.MaxUint64-maxSlots)/slotsPerSec {
+			maxSlots += uint64(numDIFAT) * slotsPerSec
+			if uint64(numFAT) > maxSlots {
+				return nil, fmt.Errorf("%w: cfb FAT sector count %d exceeds DIFAT capacity %d", ErrLimitExceeded, numFAT, maxSlots)
+			}
 		}
 	}
 	initCap := min(uint64(numFAT), uint64(cfbHeaderDIFATCnt))

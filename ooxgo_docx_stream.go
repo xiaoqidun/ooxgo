@@ -373,13 +373,36 @@ func docxStreamIsFinite(v float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
+// docxStreamResolveAuxPart 按模板主文档关系解析辅助部件实际路径，无对应部件时回退默认路径
+// 入参: pkg 模板OPC包, docPart 主文档路径, relType 关系类型URI, defaultPath 默认路径
+// 返回: string 规范化后的辅助部件路径
+func docxStreamResolveAuxPart(pkg *opcPackage, docPart, relType, defaultPath string) string {
+	if pkg != nil && docPart != "" {
+		if rel, ok := pkg.firstRelByType(docPart, relType); ok {
+			if target := pkg.resolveTarget(docPart, rel.Target); target != "" && pkg.hasPart(target) {
+				if orig := pkg.partOriginalName(target); orig != "" {
+					return orig
+				}
+				return cleanOPCPartPath(target)
+			}
+		}
+	}
+	return defaultPath
+}
+
 // docxStreamScanTemplateCommentIDs 扫描模板批注相关部件中已占用的paraId与durableId集合以防冲突
-// 入参: pkg 模板OPC包, st 写出状态指针
-func docxStreamScanTemplateCommentIDs(pkg *opcPackage, st *docxWriterState) {
+// 入参: pkg 模板OPC包, docPart 主文档路径, st 写出状态指针
+func docxStreamScanTemplateCommentIDs(pkg *opcPackage, docPart string, st *docxWriterState) {
 	if pkg == nil || st == nil {
 		return
 	}
-	for _, part := range []string{"word/comments.xml", "word/commentsExtended.xml", "word/commentsIds.xml", "word/commentsExtensible.xml"} {
+	parts := []string{
+		docxStreamResolveAuxPart(pkg, docPart, relTypeComments, "word/comments.xml"),
+		docxStreamResolveAuxPart(pkg, docPart, docxRelTypeCommentsExtended, "word/commentsExtended.xml"),
+		docxStreamResolveAuxPart(pkg, docPart, docxRelTypeCommentsIds, "word/commentsIds.xml"),
+		docxStreamResolveAuxPart(pkg, docPart, docxRelTypeCommentsExtensible, "word/commentsExtensible.xml"),
+	}
+	for _, part := range parts {
 		if !pkg.hasPart(part) {
 			continue
 		}
@@ -418,6 +441,8 @@ func docxStreamScanTemplateCommentIDs(pkg *opcPackage, st *docxWriterState) {
 // 入参: orig 模板原始XML字节, extra 新生成XML字节, rootLocal 根元素本地名
 // 返回: []byte 补齐命名空间前缀后的XML字节
 func docxStreamEnsureMergedNS(orig, extra []byte, rootLocal string) []byte {
+	orig = stripUTF8BOM(orig)
+	extra = stripUTF8BOM(extra)
 	if len(orig) == 0 || len(extra) == 0 {
 		return orig
 	}
@@ -492,6 +517,8 @@ func docxStreamEnsureMergedNS(orig, extra []byte, rootLocal string) []byte {
 // 入参: orig 模板原始people.xml字节, extra 新生成的people.xml字节
 // 返回: []byte 合并去重后的people.xml字节
 func docxStreamMergePeopleXML(orig, extra []byte) []byte {
+	orig = stripUTF8BOM(orig)
+	extra = stripUTF8BOM(extra)
 	if len(orig) == 0 {
 		return extra
 	}
@@ -743,7 +770,14 @@ func NewWordStreamWriterFromReader(w io.Writer, src *Reader, opts ...WriteOption
 	} else {
 		curSec.DifferentOddEven = tplSettingsParser.evenOddHeaders
 	}
-	maxAbsID, maxNumID := docxStreamScanTemplateNumberingIDs(src.pkg)
+	tplNumPart := docxStreamResolveAuxPart(src.pkg, mainPart, docxRelTypeNumbering, "word/numbering.xml")
+	tplFNPart := docxStreamResolveAuxPart(src.pkg, mainPart, relTypeFootnotes, "word/footnotes.xml")
+	tplENPart := docxStreamResolveAuxPart(src.pkg, mainPart, relTypeEndnotes, "word/endnotes.xml")
+	tplCMPart := docxStreamResolveAuxPart(src.pkg, mainPart, relTypeComments, "word/comments.xml")
+	tplFTPart := docxStreamResolveAuxPart(src.pkg, mainPart, docxRelTypeFontTable, "word/fontTable.xml")
+	tplSetPart := docxStreamResolveAuxPart(src.pkg, mainPart, docxRelTypeSettings, "word/settings.xml")
+	tplStyPart := docxStreamResolveAuxPart(src.pkg, mainPart, docxRelTypeStyles, "word/styles.xml")
+	maxAbsID, maxNumID := docxStreamScanTemplateNumberingIDsPart(src.pkg, tplNumPart)
 	st := &docxWriterState{
 		ow:              newOPCWriter(),
 		srcPkg:          src.pkg,
@@ -772,7 +806,7 @@ func NewWordStreamWriterFromReader(w io.Writer, src *Reader, opts ...WriteOption
 		}
 	}
 	st.partRelSeq[cleanOPCPartPath(mainPart)] = maxRID
-	for _, auxPart := range []string{"word/footnotes.xml", "word/endnotes.xml", "word/comments.xml", "word/fontTable.xml", "word/numbering.xml", "word/settings.xml"} {
+	for _, auxPart := range []string{tplFNPart, tplENPart, tplCMPart, tplFTPart, tplNumPart, tplSetPart, tplStyPart} {
 		if auxRels, aerr := src.pkg.partRelsList(auxPart); aerr == nil {
 			auxMax := 0
 			for _, rel := range auxRels {
@@ -787,10 +821,10 @@ func NewWordStreamWriterFromReader(w io.Writer, src *Reader, opts ...WriteOption
 	}
 	docxStreamApplyTemplateIDs(st, tplIDs)
 	docxStreamScanTemplateMaxIDs(src.pkg, st)
-	docxStreamScanTemplateCommentIDs(src.pkg, st)
-	tplMaxFN := docxStreamScanTemplateMaxNoteID(src.pkg, "word/footnotes.xml", "footnote")
-	tplMaxEN := docxStreamScanTemplateMaxNoteID(src.pkg, "word/endnotes.xml", "endnote")
-	tplMaxCM := docxStreamScanTemplateMaxNoteID(src.pkg, "word/comments.xml", "comment")
+	docxStreamScanTemplateCommentIDs(src.pkg, mainPart, st)
+	tplMaxFN := docxStreamScanTemplateMaxNoteID(src.pkg, tplFNPart, "footnote")
+	tplMaxEN := docxStreamScanTemplateMaxNoteID(src.pkg, tplENPart, "endnote")
+	tplMaxCM := docxStreamScanTemplateMaxNoteID(src.pkg, tplCMPart, "comment")
 	keepHeld = true
 	return &WordStreamWriter{
 		abortW:            abortW,
@@ -1030,10 +1064,17 @@ func docxStreamScanTemplateMaxIDs(pkg *opcPackage, st *docxWriterState) {
 // 入参: pkg 模板OPC包
 // 返回: int 最大abstractNumId, int 最大numId
 func docxStreamScanTemplateNumberingIDs(pkg *opcPackage) (int, int) {
-	if pkg == nil || !pkg.hasPart("word/numbering.xml") {
+	return docxStreamScanTemplateNumberingIDsPart(pkg, "word/numbering.xml")
+}
+
+// docxStreamScanTemplateNumberingIDsPart 扫描模板指定编号部件中已占用的最大abstractNumId与numId
+// 入参: pkg 模板OPC包, partPath 编号部件路径
+// 返回: int 最大abstractNumId, int 最大numId
+func docxStreamScanTemplateNumberingIDsPart(pkg *opcPackage, partPath string) (int, int) {
+	if pkg == nil || partPath == "" || !pkg.hasPart(partPath) {
 		return 0, 0
 	}
-	data, err := pkg.readPart("word/numbering.xml")
+	data, err := pkg.readPart(partPath)
 	if err != nil || len(data) == 0 {
 		return 0, 0
 	}
@@ -1117,6 +1158,8 @@ func docxStreamEnsureRootXMLNS(openTag []byte) []byte {
 // 入参: orig 模板原始fontTable.xml字节, extra 新生成的fontTable.xml字节
 // 返回: []byte 合并后的fontTable.xml字节
 func docxStreamMergeFontTableXML(orig, extra []byte) []byte {
+	orig = stripUTF8BOM(orig)
+	extra = stripUTF8BOM(extra)
 	if len(orig) == 0 {
 		return extra
 	}
@@ -1613,6 +1656,8 @@ func docxStreamCopyTemplateBody(src io.Reader, dst *bufio.Writer) ([]byte, strin
 // 入参: orig 模板原始numbering.xml字节, extra 新生成的numbering.xml字节
 // 返回: []byte 合并后的numbering.xml字节
 func docxStreamMergeNumberingXML(orig, extra []byte) []byte {
+	orig = stripUTF8BOM(orig)
+	extra = stripUTF8BOM(extra)
 	if len(orig) == 0 {
 		return extra
 	}
@@ -1943,6 +1988,8 @@ func docxStreamEnsureRootTagXMLNS(data []byte, rootLocal string) []byte {
 // 入参: orig 模板原始XML字节, extra 新生成的完整XML字节, rootLocal 根元素本地名, itemLocal 条目元素本地名, replaceSep 是否替换分隔线, replaceContSep 是否替换续页分隔线, replaceContNotice 是否替换续注提示
 // 返回: []byte 合并后的完整XML字节切片
 func docxStreamMergeNotesXML(orig, extra []byte, rootLocal, itemLocal string, replaceSep, replaceContSep, replaceContNotice bool) []byte {
+	orig = stripUTF8BOM(orig)
+	extra = stripUTF8BOM(extra)
 	if len(orig) == 0 {
 		return extra
 	}
@@ -2099,6 +2146,8 @@ func docxStreamMergeNotesXML(orig, extra []byte, rootLocal, itemLocal string, re
 // 入参: orig 模板原始XML字节, extra 新生成的完整XML字节, rootLocal 根元素本地名, ensureWordNS 是否补齐Word标准命名空间
 // 返回: []byte 合并后的完整XML字节切片
 func docxStreamMergeRootInnerXML(orig, extra []byte, rootLocal string, ensureWordNS bool) []byte {
+	orig = stripUTF8BOM(orig)
+	extra = stripUTF8BOM(extra)
 	if len(orig) == 0 {
 		return extra
 	}
@@ -3039,6 +3088,8 @@ func docxStreamReplaceStringByMap(text string, repl map[string]string) string {
 // 入参: head 文档头部XML字节切片, replaceBG 是否清除已有background并按newBG重写, newBG 新页面背景XML字节
 // 返回: []byte 修补后的头段字节, bool 是否已定位到body起始标签并完成修补
 func docxStreamPatchBodyBackground(head []byte, replaceBG bool, newBG []byte) ([]byte, bool) {
+	head = stripUTF8BOM(head)
+	newBG = stripUTF8BOM(newBG)
 	if len(head) == 0 {
 		return head, false
 	}
@@ -3092,10 +3143,18 @@ func docxStreamPatchBodyBackground(head []byte, replaceBG bool, newBG []byte) ([
 // 入参: dst 用字集合指针, r 待扫描XML输入流
 // 返回: error 底层读取或XML扫描错误
 func docxStreamCollectXMLRunesReader(dst *map[rune]bool, r io.Reader) error {
+	return docxStreamCollectXMLRunesReaderWithPkg(dst, r, nil)
+}
+
+// docxStreamCollectXMLRunesReaderWithPkg 携带可选源OPC包限额流式扫描XML输入流中的文本节点并登记用字集合
+// 入参: dst 用字集合指针, r 待扫描XML输入流, pkg 可选源OPC包（用于同步扫描上限）
+// 返回: error 底层读取或XML扫描错误
+func docxStreamCollectXMLRunesReaderWithPkg(dst *map[rune]bool, r io.Reader, pkg *opcPackage) error {
 	if dst == nil || r == nil {
 		return nil
 	}
 	sc := newXMLStreamScanner(r)
+	sc.applyOPCPackageLimits(pkg)
 	for sc.next() {
 		if sc.event() == xmlStart && sc.isLocal("t") {
 			txt, err := sc.readElementText()
@@ -3329,6 +3388,7 @@ func docxStreamInsertTextIntoTableSDTContent(origCnt []byte, dispVal string, nsB
 // 入参: paraXML 单个段落原始XML字节, keys 按长度降序排序的键列表, repl 替换映射表, skipRanges 已替换行内SDT或嵌套容器保护区间, nsBase 当前命名空间绑定切片
 // 返回: []byte 替换后的段落XML字节
 func docxStreamReplaceTextInParagraphXML(paraXML []byte, keys []string, repl map[string]string, skipRanges [][2]int, nsBase []xmlNSBinding) []byte {
+	paraXML = stripUTF8BOM(paraXML)
 	if len(paraXML) == 0 || len(keys) == 0 {
 		return paraXML
 	}
@@ -3460,6 +3520,7 @@ func docxStreamReplaceTextInParagraphXML(paraXML []byte, keys []string, repl map
 // 入参: paraXML 单个段落原始XML字节, rec 邮件合并字段记录映射表, skipRanges 已保护跳过区间, nsBase 当前命名空间绑定切片
 // 返回: []byte 合并替换后的段落XML字节, [][2]int 调整偏移后的保护区间切片
 func docxStreamApplyMailMergeInParagraphXML(paraXML []byte, rec map[string]string, skipRanges [][2]int, nsBase []xmlNSBinding) ([]byte, [][2]int) {
+	paraXML = stripUTF8BOM(paraXML)
 	if len(paraXML) == 0 || len(rec) == 0 {
 		return paraXML, skipRanges
 	}
@@ -4156,6 +4217,7 @@ func docxStreamTransformXML(data []byte, repl map[string]string, sdtVals map[str
 // 入参: data 原始XML字节, repl 占位符替换表, sdtVals SDT填充表, mergeRec 邮件合并记录, boundOut 绑定SDT收集切片指针, inParagraph 当前是否处于段落内部, nsBase 父级命名空间绑定切片
 // 返回: []byte 变换后的XML字节, [][2]int 相对返回切片起点的已保护跳过区间切片
 func docxStreamTransformXMLContextWithNS(data []byte, repl map[string]string, sdtVals map[string]string, mergeRec map[string]string, boundOut *[]*WordSDT, inParagraph bool, nsBase []xmlNSBinding) ([]byte, [][2]int) {
+	data = stripUTF8BOM(data)
 	if len(data) == 0 || (len(repl) == 0 && len(sdtVals) == 0 && len(mergeRec) == 0) {
 		return data, nil
 	}
@@ -6353,7 +6415,7 @@ func (w *WordStreamWriter) WriteBlock(blk WordBlock) error {
 	if w.inStreamTable {
 		return w.failWrite(fmt.Errorf("%w: close streaming table before WriteBlock", ErrInvalidArgument))
 	}
-	switch blk.Kind {
+	switch docxNormalizeBlockKind(blk) {
 	case "paragraph":
 		if blk.Paragraph == nil {
 			return w.failWrite(ErrNilArgument)
@@ -7370,7 +7432,7 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 					if _, err := w.bodyFile.Seek(0, io.SeekStart); err != nil {
 						return abortClose(err)
 					}
-					if err := docxStreamCollectXMLRunesReader(&w.usedRunes, w.bodyFile); err != nil {
+					if err := docxStreamCollectXMLRunesReaderWithPkg(&w.usedRunes, w.bodyFile, w.srcPkg); err != nil {
 						return abortClose(err)
 					}
 					if _, err := w.bodyFile.Seek(0, io.SeekStart); err != nil {
@@ -7401,7 +7463,12 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 						docxStreamCollectXMLRunes(&w.usedRunes, origHF)
 					}
 				}
-				for _, auxPart := range []string{"word/footnotes.xml", "word/endnotes.xml", "word/comments.xml"} {
+				for _, auxSpec := range [][2]string{
+					{relTypeFootnotes, "word/footnotes.xml"},
+					{relTypeEndnotes, "word/endnotes.xml"},
+					{relTypeComments, "word/comments.xml"},
+				} {
+					auxPart := w.st.resolveAuxPartPath(docPart, auxSpec[0], auxSpec[1])
 					if rawAux, rerr := w.srcPkg.readPart(auxPart); rerr != nil {
 						if !errors.Is(rerr, ErrPartNotFound) {
 							return abortClose(rerr)
@@ -7414,17 +7481,18 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 			usedRunes = w.usedRunes
 		}
 		w.st.writeFontTablePart(docPart, w.embeddedFonts, usedRunes)
-		if w.srcPkg != nil && w.srcPkg.hasPart("word/fontTable.xml") {
-			if origFT, rerr := w.srcPkg.readPart("word/fontTable.xml"); rerr != nil {
+		srcFTPart := w.st.resolveAuxPartPath(docPart, docxRelTypeFontTable, "word/fontTable.xml")
+		if w.srcPkg != nil && w.srcPkg.hasPart(srcFTPart) {
+			if origFT, rerr := w.srcPkg.readPart(srcFTPart); rerr != nil {
 				if !errors.Is(rerr, ErrPartNotFound) {
 					return abortClose(rerr)
 				}
 			} else if len(origFT) > 0 {
-				if idx, ok := w.st.ow.partIndex["word/fonttable.xml"]; ok && idx >= 0 && idx < len(w.st.ow.parts) {
+				if idx, ok := w.st.ow.partIndex[normalizeOPCPartName(srcFTPart)]; ok && idx >= 0 && idx < len(w.st.ow.parts) {
 					w.st.ow.parts[idx].data = docxStreamMergeFontTableXML(origFT, w.st.ow.parts[idx].data)
 				}
 			}
-			mergedRelParts = append(mergedRelParts, "word/fontTable.xml")
+			mergedRelParts = append(mergedRelParts, srcFTPart)
 		}
 		replacedDocRelTypes[docxRelTypeFontTable] = true
 	}
@@ -7477,16 +7545,11 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 			docxStreamWriteCustomXMLParts(w.st, docPart, emitParts, w.srcPkg, w.tplDocRels, w.writtenParts, &mergedRelParts)
 		}
 	}
+	srcStylesPart := w.st.resolveAuxPartPath(docPart, docxRelTypeStyles, "word/styles.xml")
 	if w.srcPkg == nil {
-		w.st.ow.addPart("word/styles.xml", docxCTStyles, docxBuildStylesXMLWithCustom(w.styles, w.docDefaults, w.latentStyles))
-		w.st.addInternalRel(docPart, docxRelTypeStyles, docxRelTargetPath(docPart, "word/styles.xml"))
-	} else if !preserveOrig || len(w.styles) > 0 || w.docDefaults != nil || w.latentStyles != nil || !w.srcPkg.hasPart("word/styles.xml") {
-		srcStylesPart := "word/styles.xml"
-		if rel, ok := w.srcPkg.firstRelByType(docPart, docxRelTypeStyles); ok {
-			if target := w.srcPkg.resolveTarget(docPart, rel.Target); target != "" && w.srcPkg.hasPart(target) {
-				srcStylesPart = target
-			}
-		}
+		w.st.ow.addPart(srcStylesPart, docxCTStyles, docxBuildStylesXMLWithCustom(w.styles, w.docDefaults, w.latentStyles))
+		w.st.addInternalRel(docPart, docxRelTypeStyles, docxRelTargetPath(docPart, srcStylesPart))
+	} else if !preserveOrig || len(w.styles) > 0 || w.docDefaults != nil || w.latentStyles != nil || !w.srcPkg.hasPart(srcStylesPart) {
 		var stylesBytes []byte
 		origStyles, rerr := w.srcPkg.readPart(srcStylesPart)
 		if rerr != nil && !errors.Is(rerr, ErrPartNotFound) {
@@ -7503,8 +7566,8 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 		} else {
 			stylesBytes = docxBuildStylesXMLWithCustom(w.styles, w.docDefaults, w.latentStyles)
 		}
-		w.st.ow.addPart("word/styles.xml", docxCTStyles, stylesBytes)
-		w.st.addInternalRel(docPart, docxRelTypeStyles, docxRelTargetPath(docPart, "word/styles.xml"))
+		w.st.ow.addPart(srcStylesPart, docxCTStyles, stylesBytes)
+		w.st.addInternalRel(docPart, docxRelTypeStyles, docxRelTargetPath(docPart, srcStylesPart))
 		replacedDocRelTypes[docxRelTypeStyles] = true
 		if w.srcPkg.hasPart(srcStylesPart) {
 			mergedRelParts = append(mergedRelParts, srcStylesPart)
@@ -7540,19 +7603,14 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 		UpdateFieldsOnOpen:      w.updateFieldsOnOpen,
 		EmbeddedFonts:           w.embeddedFonts,
 	}
+	srcSettingsPart := w.st.resolveAuxPartPath(docPart, docxRelTypeSettings, "word/settings.xml")
 	settingsAddExtRel := func(relType, target string) string {
-		return w.st.addExternalRel("word/settings.xml", relType, target)
+		return w.st.addExternalRel(srcSettingsPart, relType, target)
 	}
 	if w.srcPkg == nil {
-		w.st.ow.addPart("word/settings.xml", docxCTSettings, docxBuildSettingsXMLDocWithRel(settingsDoc, w.evenOdd, w.gutterTop, settingsAddExtRel))
-		w.st.addInternalRel(docPart, docxRelTypeSettings, docxRelTargetPath(docPart, "word/settings.xml"))
-	} else if !preserveOrig || w.tplSettingsDirty || w.evenOdd || w.gutterTop || len(w.embeddedFonts) > 0 || !w.srcPkg.hasPart("word/settings.xml") {
-		srcSettingsPart := "word/settings.xml"
-		if rel, ok := w.srcPkg.firstRelByType(docPart, docxRelTypeSettings); ok {
-			if target := w.srcPkg.resolveTarget(docPart, rel.Target); target != "" && w.srcPkg.hasPart(target) {
-				srcSettingsPart = target
-			}
-		}
+		w.st.ow.addPart(srcSettingsPart, docxCTSettings, docxBuildSettingsXMLDocWithRel(settingsDoc, w.evenOdd, w.gutterTop, settingsAddExtRel))
+		w.st.addInternalRel(docPart, docxRelTypeSettings, docxRelTargetPath(docPart, srcSettingsPart))
+	} else if !preserveOrig || w.tplSettingsDirty || w.evenOdd || w.gutterTop || len(w.embeddedFonts) > 0 || !w.srcPkg.hasPart(srcSettingsPart) {
 		var settingsBytes []byte
 		origSettings, rerr := w.srcPkg.readPart(srcSettingsPart)
 		if rerr != nil && !errors.Is(rerr, ErrPartNotFound) {
@@ -7657,8 +7715,8 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 		} else {
 			settingsBytes = docxBuildSettingsXMLDocWithRel(settingsDoc, w.evenOdd, w.gutterTop, settingsAddExtRel)
 		}
-		w.st.ow.addPart("word/settings.xml", docxCTSettings, settingsBytes)
-		w.st.addInternalRel(docPart, docxRelTypeSettings, docxRelTargetPath(docPart, "word/settings.xml"))
+		w.st.ow.addPart(srcSettingsPart, docxCTSettings, settingsBytes)
+		w.st.addInternalRel(docPart, docxRelTypeSettings, docxRelTargetPath(docPart, srcSettingsPart))
 		replacedDocRelTypes[docxRelTypeSettings] = true
 		if w.srcPkg.hasPart(srcSettingsPart) {
 			mergedRelParts = append(mergedRelParts, srcSettingsPart)
@@ -7666,33 +7724,35 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 	}
 	if len(w.footnotes) > 0 || len(w.footnoteSep) > 0 || len(w.footnoteContSep) > 0 || len(w.footnoteContNotice) > 0 {
 		w.st.writeNotesPart(docPart, true, w.footnotes, w.footnoteSep, w.footnoteContSep, w.footnoteContNotice, w.secAvailWidth())
-		if w.srcPkg != nil && w.srcPkg.hasPart("word/footnotes.xml") {
-			origFN, rerr := w.srcPkg.readPart("word/footnotes.xml")
+		srcFNPart := w.st.resolveAuxPartPath(docPart, relTypeFootnotes, "word/footnotes.xml")
+		if w.srcPkg != nil && w.srcPkg.hasPart(srcFNPart) {
+			origFN, rerr := w.srcPkg.readPart(srcFNPart)
 			if rerr != nil && !errors.Is(rerr, ErrPartNotFound) {
 				return abortClose(rerr)
 			}
 			if rerr == nil && len(origFN) > 0 {
-				if idx, ok := w.st.ow.partIndex["word/footnotes.xml"]; ok && idx >= 0 && idx < len(w.st.ow.parts) {
+				if idx, ok := w.st.ow.partIndex[normalizeOPCPartName(srcFNPart)]; ok && idx >= 0 && idx < len(w.st.ow.parts) {
 					w.st.ow.parts[idx].data = docxStreamMergeNotesXML(origFN, w.st.ow.parts[idx].data, "footnotes", "footnote", len(w.footnoteSep) > 0, len(w.footnoteContSep) > 0, len(w.footnoteContNotice) > 0)
 				}
 			}
-			mergedRelParts = append(mergedRelParts, "word/footnotes.xml")
+			mergedRelParts = append(mergedRelParts, srcFNPart)
 		}
 		replacedDocRelTypes[relTypeFootnotes] = true
 	}
 	if len(w.endnotes) > 0 || len(w.endnoteSep) > 0 || len(w.endnoteContSep) > 0 || len(w.endnoteContNotice) > 0 {
 		w.st.writeNotesPart(docPart, false, w.endnotes, w.endnoteSep, w.endnoteContSep, w.endnoteContNotice, w.secAvailWidth())
-		if w.srcPkg != nil && w.srcPkg.hasPart("word/endnotes.xml") {
-			origEN, rerr := w.srcPkg.readPart("word/endnotes.xml")
+		srcENPart := w.st.resolveAuxPartPath(docPart, relTypeEndnotes, "word/endnotes.xml")
+		if w.srcPkg != nil && w.srcPkg.hasPart(srcENPart) {
+			origEN, rerr := w.srcPkg.readPart(srcENPart)
 			if rerr != nil && !errors.Is(rerr, ErrPartNotFound) {
 				return abortClose(rerr)
 			}
 			if rerr == nil && len(origEN) > 0 {
-				if idx, ok := w.st.ow.partIndex["word/endnotes.xml"]; ok && idx >= 0 && idx < len(w.st.ow.parts) {
+				if idx, ok := w.st.ow.partIndex[normalizeOPCPartName(srcENPart)]; ok && idx >= 0 && idx < len(w.st.ow.parts) {
 					w.st.ow.parts[idx].data = docxStreamMergeNotesXML(origEN, w.st.ow.parts[idx].data, "endnotes", "endnote", len(w.endnoteSep) > 0, len(w.endnoteContSep) > 0, len(w.endnoteContNotice) > 0)
 				}
 			}
-			mergedRelParts = append(mergedRelParts, "word/endnotes.xml")
+			mergedRelParts = append(mergedRelParts, srcENPart)
 		}
 		replacedDocRelTypes[relTypeEndnotes] = true
 	}
@@ -7753,13 +7813,18 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 			}
 		}
 		w.st.writeCommentsPart(docPart, w.comments, w.secAvailWidth())
+		srcCMPart := w.st.resolveAuxPartPath(docPart, relTypeComments, "word/comments.xml")
+		srcCMExtPart := w.st.resolveAuxPartPath(docPart, docxRelTypeCommentsExtended, "word/commentsExtended.xml")
+		srcCMIdsPart := w.st.resolveAuxPartPath(docPart, docxRelTypeCommentsIds, "word/commentsIds.xml")
+		srcCMExtsPart := w.st.resolveAuxPartPath(docPart, docxRelTypeCommentsExtensible, "word/commentsExtensible.xml")
+		srcPplPart := w.st.resolveAuxPartPath(docPart, docxRelTypePeople, "word/people.xml")
 		if w.srcPkg != nil {
 			mergeSpecs := [][3]string{
-				{"word/comments.xml", "comments", "1"},
-				{"word/commentsExtended.xml", "commentsEx", "0"},
-				{"word/commentsIds.xml", "commentsIds", "0"},
-				{"word/commentsExtensible.xml", "commentsExtensible", "0"},
-				{"word/people.xml", "people", "0"},
+				{srcCMPart, "comments", "1"},
+				{srcCMExtPart, "commentsEx", "0"},
+				{srcCMIdsPart, "commentsIds", "0"},
+				{srcCMExtsPart, "commentsExtensible", "0"},
+				{srcPplPart, "people", "0"},
 			}
 			for _, sp := range mergeSpecs {
 				if !w.srcPkg.hasPart(sp[0]) {
@@ -7770,7 +7835,7 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 					return abortClose(rerr)
 				}
 				if rerr == nil && len(origRaw) > 0 {
-					if idx, ok := w.st.ow.partIndex[strings.ToLower(sp[0])]; ok && idx >= 0 && idx < len(w.st.ow.parts) {
+					if idx, ok := w.st.ow.partIndex[normalizeOPCPartName(sp[0])]; ok && idx >= 0 && idx < len(w.st.ow.parts) {
 						if sp[1] == "people" {
 							w.st.ow.parts[idx].data = docxStreamMergePeopleXML(origRaw, w.st.ow.parts[idx].data)
 						} else {
@@ -7779,30 +7844,39 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 					}
 				}
 			}
-			if w.srcPkg.hasPart("word/comments.xml") {
-				mergedRelParts = append(mergedRelParts, "word/comments.xml")
+			if w.srcPkg.hasPart(srcCMPart) {
+				mergedRelParts = append(mergedRelParts, srcCMPart)
 			}
 		}
 		replacedDocRelTypes[relTypeComments] = true
-		replacedDocRelTypes[docxRelTypeCommentsExtended] = true
-		replacedDocRelTypes[docxRelTypeCommentsExtensible] = true
-		replacedDocRelTypes[docxRelTypeCommentsIds] = true
-		replacedDocRelTypes[docxRelTypePeople] = true
+		if w.st.ow.hasPart(srcCMExtPart) {
+			replacedDocRelTypes[docxRelTypeCommentsExtended] = true
+		}
+		if w.st.ow.hasPart(srcCMExtsPart) {
+			replacedDocRelTypes[docxRelTypeCommentsExtensible] = true
+		}
+		if w.st.ow.hasPart(srcCMIdsPart) {
+			replacedDocRelTypes[docxRelTypeCommentsIds] = true
+		}
+		if w.st.ow.hasPart(srcPplPart) {
+			replacedDocRelTypes[docxRelTypePeople] = true
+		}
 	}
 	if len(w.st.numDefs) > 0 {
 		numBytes := w.st.buildNumberingXML()
-		if w.srcPkg != nil && w.srcPkg.hasPart("word/numbering.xml") {
-			origNum, rerr := w.srcPkg.readPart("word/numbering.xml")
+		srcNumPart := w.st.resolveAuxPartPath(docPart, docxRelTypeNumbering, "word/numbering.xml")
+		if w.srcPkg != nil && w.srcPkg.hasPart(srcNumPart) {
+			origNum, rerr := w.srcPkg.readPart(srcNumPart)
 			if rerr != nil && !errors.Is(rerr, ErrPartNotFound) {
 				return abortClose(rerr)
 			}
 			if rerr == nil && len(origNum) > 0 {
 				numBytes = docxStreamMergeNumberingXML(origNum, numBytes)
 			}
-			mergedRelParts = append(mergedRelParts, "word/numbering.xml")
+			mergedRelParts = append(mergedRelParts, srcNumPart)
 		}
-		w.st.ow.addPart("word/numbering.xml", docxCTNumbering, numBytes)
-		w.st.addInternalRel(docPart, docxRelTypeNumbering, docxRelTargetPath(docPart, "word/numbering.xml"))
+		w.st.ow.addPart(srcNumPart, docxCTNumbering, numBytes)
+		w.st.addInternalRel(docPart, docxRelTypeNumbering, docxRelTargetPath(docPart, srcNumPart))
 		replacedDocRelTypes[docxRelTypeNumbering] = true
 	}
 	if err := w.flushPendingParts(); err != nil {
@@ -7813,9 +7887,17 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 	}
 	props := DocumentProperties{Application: "xiaoqidun/ooxgo"}
 	if w.cfg.hasProps {
-		props = opcMergeCustomPropsFromPkg(w.srcPkg, true, w.cfg.props)
+		var perr error
+		props, perr = opcMergeCustomPropsFromPkgStrict(w.srcPkg, true, w.cfg.props)
+		if perr != nil {
+			return abortClose(perr)
+		}
 	} else if w.srcPkg != nil {
-		props = w.srcPkg.properties()
+		var perr error
+		props, perr = w.srcPkg.propertiesStrict()
+		if perr != nil {
+			return abortClose(perr)
+		}
 	}
 	w.osw.SetProperties(props)
 	w.osw.AddRootRel("rId1", relTypeOfficeDocument, docPart)
@@ -7833,11 +7915,13 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 		if err := w.osw.mergePreservedPartRels(w.srcPkg, docPart, replacedDocRelTypes); err != nil {
 			return abortClose(err)
 		}
+		settingsNorm := normalizeOPCPartName(srcSettingsPart)
+		settingsClean := cleanOPCPartPath(srcSettingsPart)
 		for _, mp := range mergedRelParts {
 			var skipTypes map[string]bool
-			if normalizeOPCPartName(mp) == "word/settings.xml" && len(w.st.ow.partRels["word/settings.xml"]) > 0 {
+			if normalizeOPCPartName(mp) == settingsNorm && len(w.st.ow.partRels[settingsClean]) > 0 {
 				skipTypes = make(map[string]bool)
-				for _, r := range w.st.ow.partRels["word/settings.xml"] {
+				for _, r := range w.st.ow.partRels[settingsClean] {
 					skipTypes[r.Type] = true
 				}
 			}
@@ -8041,10 +8125,14 @@ func (r *Reader) OpenWordBlocks() (*WordBlockReader, error) {
 			mainPart = target
 		}
 	}
+	props, err := r.pkg.propertiesStrict()
+	if err != nil {
+		return nil, err
+	}
 	parser := &docxParser{
 		pkg:             r.pkg,
 		mainPart:        mainPart,
-		props:           r.pkg.properties(),
+		props:           props,
 		theme:           builtinDefaultTheme,
 		docVars:         make(map[string]string),
 		styles:          make(map[string]*docxStyle),
@@ -8074,6 +8162,7 @@ func (r *Reader) OpenWordBlocks() (*WordBlockReader, error) {
 		return nil, fmt.Errorf("open word main part %q: %w", mainPart, err)
 	}
 	sc := newXMLStreamScanner(rc)
+	sc.applyOPCPackageLimits(r.pkg)
 	defSec := docxDefaultSection()
 	br := &WordBlockReader{
 		rc:       rc,

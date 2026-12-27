@@ -203,7 +203,7 @@ var (
 	c14nMaxNodes                = c14nMaxNodesDefault
 )
 
-// OPC容器媒体魔数、CMS时间戳OID与标记兼容性默认支持命名空间集合
+// OPC容器媒体魔数、CMS时间戳OID与OOXML Strict命名空间映射
 var (
 	oidCMSSignedData     = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 2}
 	oidTSTInfo           = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 16, 1, 4}
@@ -230,49 +230,12 @@ var (
 	oidEd25519           = asn1.ObjectIdentifier{1, 3, 101, 112}
 	asfHeaderGUID        = [16]byte{0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C}
 	asfVideoStreamGUID   = [16]byte{0xC0, 0xEF, 0x19, 0xBC, 0x4D, 0x5B, 0xCF, 0x11, 0xA8, 0xFD, 0x00, 0x80, 0x5F, 0x5C, 0x44, 0x2B}
-	mcKnownSupportedURIs = map[string]bool{
-		"http://schemas.openxmlformats.org/wordprocessingml/2006/main":           true,
-		"http://purl.oclc.org/ooxml/wordprocessingml/main":                       true,
-		"http://schemas.openxmlformats.org/spreadsheetml/2006/main":              true,
-		"http://purl.oclc.org/ooxml/spreadsheetml/main":                          true,
-		"http://schemas.openxmlformats.org/presentationml/2006/main":             true,
-		"http://purl.oclc.org/ooxml/presentationml/main":                         true,
-		"http://schemas.openxmlformats.org/drawingml/2006/main":                  true,
-		"http://purl.oclc.org/ooxml/drawingml/main":                              true,
-		"http://schemas.openxmlformats.org/drawingml/2006/chart":                 true,
-		"http://purl.oclc.org/ooxml/drawingml/chart":                             true,
-		"http://schemas.openxmlformats.org/drawingml/2006/diagram":               true,
-		"http://purl.oclc.org/ooxml/drawingml/diagram":                           true,
-		"http://schemas.openxmlformats.org/drawingml/2006/picture":               true,
-		"http://purl.oclc.org/ooxml/drawingml/picture":                           true,
-		"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing": true,
-		"http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing":             true,
-		"http://schemas.openxmlformats.org/officeDocument/2006/math":             true,
-		"http://purl.oclc.org/ooxml/officeDocument/math":                         true,
-		"http://schemas.microsoft.com/office/word/2010/wordprocessingGroup":      true,
-		"http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas":     true,
-		"http://schemas.microsoft.com/office/word/2010/wordprocessingShape":      true,
-		"http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing":    true,
-		"http://schemas.microsoft.com/office/word/2010/wordml":                   true,
-		"http://schemas.microsoft.com/office/word/2012/wordml":                   true,
-		"http://schemas.microsoft.com/office/drawing/2010/main":                  true,
-		"http://schemas.microsoft.com/office/drawing/2016/SVG/main":              true,
-		"http://schemas.microsoft.com/office/drawing/2007/8/2/chart":             true,
-		"http://schemas.microsoft.com/office/drawing/2012/chart":                 true,
-		"http://schemas.microsoft.com/office/drawing/2014/chartex":               true,
-		"http://schemas.microsoft.com/office/drawing/2015/9/8/chartex":           true,
-		"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main":          true,
-		"http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac":            true,
-		"http://schemas.microsoft.com/office/powerpoint/2010/main":               true,
-		"http://schemas.microsoft.com/office/powerpoint/2012/main":               true,
-		"urn:schemas-microsoft-com:vml":                                          true,
-		"urn:schemas-microsoft-com:office:office":                                true,
-	}
-	strictNamespaceMap = map[string]string{
+	strictNamespaceMap   = map[string]string{
 		"http://schemas.openxmlformats.org/wordprocessingml/2006/main":              "http://purl.oclc.org/ooxml/wordprocessingml/main",
 		"http://schemas.openxmlformats.org/spreadsheetml/2006/main":                 "http://purl.oclc.org/ooxml/spreadsheetml/main",
 		"http://schemas.openxmlformats.org/presentationml/2006/main":                "http://purl.oclc.org/ooxml/presentationml/main",
 		"http://schemas.openxmlformats.org/drawingml/2006/main":                     "http://purl.oclc.org/ooxml/drawingml/main",
+		"http://schemas.openxmlformats.org/drawingml/2006/table":                    "http://purl.oclc.org/ooxml/drawingml/table",
 		"http://schemas.openxmlformats.org/drawingml/2006/chart":                    "http://purl.oclc.org/ooxml/drawingml/chart",
 		"http://schemas.openxmlformats.org/drawingml/2006/chartDrawing":             "http://purl.oclc.org/ooxml/drawingml/chartDrawing",
 		"http://schemas.openxmlformats.org/drawingml/2006/diagram":                  "http://purl.oclc.org/ooxml/drawingml/diagram",
@@ -560,10 +523,12 @@ type opcPackage struct {
 	duplicateEntries    []string
 	warning             WarningFunc
 	strict              bool
+	rawMaxPartBytes     int64
 	maxPartBytes        int64
 	maxTotalBytes       int64
 	maxStreamBytes      int64
 	maxRelsBytes        int64
+	maxDepth            int
 	totalTracker        opcDecompTracker
 	relsTracker         opcDecompTracker
 	streamTracker       opcDecompTracker
@@ -711,6 +676,8 @@ type xmlScanner struct {
 	strictSeenRoot    bool
 	strictRootDone    bool
 	strictSeenDoctype bool
+	maxDepth          int
+	maxNSStack        int
 }
 
 // c14nAttr 表示用于XML规范化的已解码属性项
@@ -768,6 +735,7 @@ type c14nNode struct {
 	children  []*c14nNode
 	prolog    []*c14nNode
 	epilog    []*c14nNode
+	maxDepth  int
 }
 
 // xmlDSigTransform 表示XML-DSig Reference中的单步转换配置
@@ -1809,7 +1777,11 @@ func upgradeXAdESSignatureXML(ctx context.Context, pkg *opcPackage, sigXML []byt
 		bomPrefix = bytes.Clone(sigXML[:3])
 		sigXML = sigXML[3:]
 	}
-	rootNode, err := parseC14NTree(sigXML)
+	pkgMaxDepth := 0
+	if pkg != nil {
+		pkgMaxDepth = pkg.maxDepth
+	}
+	rootNode, err := parseC14NTreeWithDepth(sigXML, pkgMaxDepth)
 	if err != nil || rootNode == nil || rootNode.local != "Signature" {
 		return nil, fmt.Errorf("%w: invalid signature XML", ErrUnsupportedFormat)
 	}
@@ -1825,7 +1797,7 @@ func upgradeXAdESSignatureXML(ctx context.Context, pkg *opcPackage, sigXML []byt
 	}
 	hashID := opts.Hash
 	if hashID == 0 {
-		sc := newXMLScanner(sigXML)
+		sc := newXMLScannerWithDepth(sigXML, pkgMaxDepth)
 		for sc.next() {
 			if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("DigestMethod") {
 				if hID, _, _, ok := xmlDSigHashAlgorithm(sc.attrValue("Algorithm")); ok {
@@ -1848,17 +1820,17 @@ func upgradeXAdESSignatureXML(ctx context.Context, pkg *opcPackage, sigXML []byt
 	if kiNode != nil {
 		kiC14N = canonicalizeC14NNode(kiNode, kiCtx, c14nSpec{}, nil)
 	}
-	qpNode, qpCtx := findC14NFirstDescendantByLocal(rootNode, nil, "QualifyingProperties")
+	qpNode, qpCtx := findC14NFirstDescendantByNSLocal(rootNode, nil, nsXAdES, "QualifyingProperties")
 	var upNode *c14nNode
 	var upCtx *c14nContext
 	var uspNode *c14nNode
 	var uspCtx *c14nContext
 	if qpNode != nil {
-		upNode, upCtx = findC14NFirstDescendantByLocal(qpNode, qpCtx, "UnsignedProperties")
+		upNode, upCtx = findC14NFirstDescendantByNSLocal(qpNode, qpCtx, nsXAdES, "UnsignedProperties")
 		if upNode != nil {
-			uspNode, uspCtx = findC14NFirstDescendantByLocal(upNode, upCtx, "UnsignedSignatureProperties")
+			uspNode, uspCtx = findC14NFirstDescendantByNSLocal(upNode, upCtx, nsXAdES, "UnsignedSignatureProperties")
 		} else {
-			uspNode, uspCtx = findC14NFirstDescendantByLocal(qpNode, qpCtx, "UnsignedSignatureProperties")
+			uspNode, uspCtx = findC14NFirstDescendantByNSLocal(qpNode, qpCtx, nsXAdES, "UnsignedSignatureProperties")
 		}
 	}
 	var existingAllC14N [][]byte
@@ -1884,7 +1856,7 @@ func upgradeXAdESSignatureXML(ctx context.Context, pkg *opcPackage, sigXML []byt
 	var coveredTargets []*c14nNode
 	if opts.ArchiveTimestampFunc != nil {
 		var signedInfoRefs []xmlDSigReference
-		sc := newXMLScanner(sigXML)
+		sc := newXMLScannerWithDepth(sigXML, pkgMaxDepth)
 		depth := 0
 		inSI := false
 		for sc.next() {
@@ -1947,8 +1919,8 @@ func upgradeXAdESSignatureXML(ctx context.Context, pkg *opcPackage, sigXML []byt
 				skipSigTarget = rootNode
 				curIsRootSig = nd == rootNode
 			default:
-				partPath, _, hasPart := extractOPCSignedPartURI(u)
-				if !hasPart {
+				partPath, _, _ := extractOPCSignedPartURI(u)
+				if partPath == "" {
 					continue
 				}
 				rawPart, rerr := pkg.readPartExact(partPath)
@@ -1983,7 +1955,7 @@ func upgradeXAdESSignatureXML(ctx context.Context, pkg *opcPackage, sigXML []byt
 							curIsRootSig = false
 							continue
 						}
-						parsed, perr := parseC14NTree(payload)
+						parsed, perr := parseC14NTreeWithDepth(payload, pkgMaxDepth)
 						if perr != nil {
 							return nil, fmt.Errorf("parse enveloped signature xml %q: %v", ref.uri, perr)
 						}
@@ -2007,7 +1979,7 @@ func upgradeXAdESSignatureXML(ctx context.Context, pkg *opcPackage, sigXML []byt
 				}
 				if s, tok := xmlDSigC14NAlgorithm(alg); tok {
 					if curNode == nil {
-						parsed, perr := parseC14NTree(payload)
+						parsed, perr := parseC14NTreeWithDepth(payload, pkgMaxDepth)
 						if perr != nil {
 							return nil, fmt.Errorf("canonicalize part %q: %v", ref.uri, perr)
 						}
@@ -2604,20 +2576,19 @@ func upgradeXAdESSignatureXML(ctx context.Context, pkg *opcPackage, sigXML []byt
 	}
 	var qpLoc, upLoc, uspLoc xadesAnchor
 	sigClosePos := -1
-	scLoc := newXMLScanner(sigXML)
+	scLoc := newXMLScannerWithDepth(sigXML, pkgMaxDepth)
 	locDepth := 0
 	for scLoc.next() {
 		switch scLoc.kind {
 		case xmlStart, xmlSelfClose:
 			curD := locDepth + 1
-			isDSig := scLoc.namespaceURI() == xmlDSigNS
-			if curD > 1 && isDSig && (scLoc.isLocal("Signature") || scLoc.isLocal("SignedInfo") || scLoc.isLocal("KeyInfo")) {
+			if curD > 1 && (scLoc.isLocal("Signature") || scLoc.isLocal("SignedInfo") || scLoc.isLocal("KeyInfo")) {
 				if scLoc.kind == xmlStart {
 					scLoc.skipElement()
 				}
 				continue
 			}
-			if !qpLoc.found && scLoc.isLocal("QualifyingProperties") && (scLoc.namespaceURI() == nsXAdES || scLoc.namespaceURI() == "") {
+			if !qpLoc.found && scLoc.isLocal("QualifyingProperties") && scLoc.namespaceURI() == nsXAdES {
 				qpLoc = xadesAnchor{
 					found:     true,
 					selfClose: scLoc.kind == xmlSelfClose,
@@ -2625,7 +2596,7 @@ func upgradeXAdESSignatureXML(ctx context.Context, pkg *opcPackage, sigXML []byt
 					rawName:   string(scLoc.rawName),
 					depth:     curD,
 				}
-			} else if qpLoc.found && !qpLoc.selfClose && qpLoc.closeStart == 0 && !upLoc.found && scLoc.isLocal("UnsignedProperties") && (scLoc.namespaceURI() == nsXAdES || scLoc.namespaceURI() == "") {
+			} else if qpLoc.found && !qpLoc.selfClose && qpLoc.closeStart == 0 && !upLoc.found && scLoc.isLocal("UnsignedProperties") && scLoc.namespaceURI() == nsXAdES {
 				upLoc = xadesAnchor{
 					found:     true,
 					selfClose: scLoc.kind == xmlSelfClose,
@@ -2633,7 +2604,7 @@ func upgradeXAdESSignatureXML(ctx context.Context, pkg *opcPackage, sigXML []byt
 					rawName:   string(scLoc.rawName),
 					depth:     curD,
 				}
-			} else if qpLoc.found && !qpLoc.selfClose && qpLoc.closeStart == 0 && !uspLoc.found && scLoc.isLocal("UnsignedSignatureProperties") && (scLoc.namespaceURI() == nsXAdES || scLoc.namespaceURI() == "") {
+			} else if qpLoc.found && !qpLoc.selfClose && qpLoc.closeStart == 0 && !uspLoc.found && scLoc.isLocal("UnsignedSignatureProperties") && scLoc.namespaceURI() == nsXAdES {
 				uspLoc = xadesAnchor{
 					found:     true,
 					selfClose: scLoc.kind == xmlSelfClose,
@@ -3333,11 +3304,40 @@ func verifyOCSPBasicSignature(responder *x509.Certificate, sigAlg pkix.Algorithm
 	}
 }
 
-// verifyOfflineOCSP 按RFC 6960完整校验OCSPResponse与BasicOCSPResponse的签名、授权响应者、委托响应者ocsp-nocheck/CRL吊销核查、CertID绑定、新鲜度与吊销状态
-// 入参: raw OCSPResponse DER字节, cert 目标证书, issuer 直接CA颁发者证书, extraCerts 附加证书池, responderCRLs 用于核查委托响应者的离线CRL列表, requireResponderRev 无ocsp-nocheck委托响应者是否强制要求CRL确认, at 验证锚点时间, maxAge 最大允许年龄
-// 返回: string 状态("good"/"revoked"/"unknown"/"skip"), error 校验失败错误
-func verifyOfflineOCSP(raw []byte, cert, issuer *x509.Certificate, extraCerts []*x509.Certificate, responderCRLs [][]byte, requireResponderRev bool, at time.Time, maxAge time.Duration) (string, error) {
-	return verifyOfflineOCSPAt(raw, cert, issuer, extraCerts, responderCRLs, requireResponderRev, at, time.Time{}, maxAge)
+// parseIssuerSignedCRLVersion 解析并验证由目标CA签发的完整CRL的生效时间与序列号
+// 入参: raw CRL原始DER字节, issuer 直接CA颁发者证书
+// 返回: time.Time 生效时间ThisUpdate, *big.Int CRL编号, bool 是否属于该CA且签名合法
+func parseIssuerSignedCRLVersion(raw []byte, issuer *x509.Certificate) (time.Time, *big.Int, bool) {
+	crl, err := x509.ParseRevocationList(raw)
+	if err != nil || len(crl.Raw) != len(raw) {
+		return time.Time{}, nil, false
+	}
+	if !bytes.Equal(crl.RawIssuer, issuer.RawSubject) {
+		return time.Time{}, nil, false
+	}
+	if len(crl.AuthorityKeyId) != 0 && len(issuer.SubjectKeyId) != 0 && !bytes.Equal(crl.AuthorityKeyId, issuer.SubjectKeyId) {
+		return time.Time{}, nil, false
+	}
+	if issuer.KeyUsage != 0 && issuer.KeyUsage&x509.KeyUsageCRLSign == 0 {
+		return time.Time{}, nil, false
+	}
+	if err := crl.CheckSignatureFrom(issuer); err != nil {
+		return time.Time{}, nil, false
+	}
+	return crl.ThisUpdate, crl.Number, true
+}
+
+// crlVersionNewer 判断第一份CRL的版本（生效时间优先、同时间比CRL编号）是否严格新于第二份CRL
+// 入参: tA CRL甲生效时间, nA CRL甲编号, tB CRL乙生效时间, nB CRL乙编号
+// 返回: bool 甲是否严格更新于乙
+func crlVersionNewer(tA time.Time, nA *big.Int, tB time.Time, nB *big.Int) bool {
+	if tA.After(tB) {
+		return true
+	}
+	if tA.Equal(tB) && nA != nil && nB != nil && nA.Cmp(nB) > 0 {
+		return true
+	}
+	return false
 }
 
 // verifyOfflineOCSPAt 携带可选归档上限时间按RFC 6960校验OCSP响应并遍历全部同Subject候选响应者证书
@@ -3556,12 +3556,23 @@ func verifyOfflineOCSPAt(raw []byte, cert, issuer *x509.Certificate, extraCerts 
 		}
 		if isDelegatedResponder && !hasOCSPNoCheck {
 			respCheckTime := at
-			if !data.ProducedAt.IsZero() {
-				respCheckTime = data.ProducedAt
+			upperBound := at
+			if isArchive {
+				upperBound = archiveCeiling
+				if !data.ProducedAt.IsZero() {
+					respCheckTime = data.ProducedAt
+				}
 			}
 			respGood := false
 			respRevoked := false
 			var respCRLErr error
+			var bestGoodTU time.Time
+			var bestGoodNum *big.Int
+			hasGoodVer := false
+			var latestFailTU time.Time
+			var latestFailNum *big.Int
+			var latestFailErr error
+			hasFailVer := false
 			for _, rawCRL := range responderCRLs {
 				if len(rawCRL) == 0 {
 					continue
@@ -3571,15 +3582,35 @@ func verifyOfflineOCSPAt(raw []byte, cert, issuer *x509.Certificate, extraCerts 
 					respRevoked = true
 					break
 				}
-				if rStatus == "good" {
-					respGood = true
+				if rStatus == "skip" {
 					continue
 				}
-				if rStatus == "skip" {
+				tu, num, validSig := parseIssuerSignedCRLVersion(rawCRL, issuer)
+				if rStatus == "good" {
+					respGood = true
+					if validSig && (!hasGoodVer || crlVersionNewer(tu, num, bestGoodTU, bestGoodNum)) {
+						bestGoodTU = tu
+						bestGoodNum = num
+						hasGoodVer = true
+					}
 					continue
 				}
 				if respCRLErr == nil {
 					respCRLErr = cerr
+				}
+				if validSig && !tu.After(upperBound) && (!hasFailVer || crlVersionNewer(tu, num, latestFailTU, latestFailNum)) {
+					latestFailTU = tu
+					latestFailNum = num
+					latestFailErr = cerr
+					hasFailVer = true
+				}
+			}
+			if !respRevoked && respGood && hasFailVer && (!hasGoodVer || crlVersionNewer(latestFailTU, latestFailNum, bestGoodTU, bestGoodNum)) {
+				respGood = false
+				if latestFailErr != nil {
+					respCRLErr = latestFailErr
+				} else if respCRLErr == nil {
+					respCRLErr = errors.New("newer CRL superseded older CRL")
 				}
 			}
 			if respRevoked {
@@ -5063,6 +5094,42 @@ func resolveContainerLimit(val, defaultVal int64) int64 {
 	return defaultVal
 }
 
+// resolveSubPartLimit 按容器单部件限额联动派生内部子部件字节上限（rawPartLimit<0表示不限，>0采用调用方指定上限，0使用默认子上限）
+// 入参: rawPartLimit 容器原始MaxPartBytes配置, defaultSub 默认子上限字节数
+// 返回: int64 生效字节上限（0表示不限）
+func resolveSubPartLimit(rawPartLimit, defaultSub int64) int64 {
+	if rawPartLimit < 0 {
+		return 0
+	}
+	if rawPartLimit > 0 {
+		return rawPartLimit
+	}
+	return defaultSub
+}
+
+// resolveOPCPartSubLimit 根据已打开OPC包的单部件限额派生内部子部件字节上限（返回0表示不限）
+// 入参: pkg 只读OPC容器包（可为nil）, defaultSub 默认子上限字节数
+// 返回: int64 生效字节上限（0表示不限）
+func resolveOPCPartSubLimit(pkg *opcPackage, defaultSub int64) int64 {
+	if pkg == nil {
+		return defaultSub
+	}
+	return resolveSubPartLimit(pkg.rawMaxPartBytes, defaultSub)
+}
+
+// resolveOPCDepthLimit 根据已打开OPC包的深度限额派生内部嵌套深度上限（返回0表示不限）
+// 入参: pkg 只读OPC容器包（可为nil）, defaultDepth 默认嵌套深度上限
+// 返回: int 生效嵌套深度上限（0表示不限）
+func resolveOPCDepthLimit(pkg *opcPackage, defaultDepth int) int {
+	if pkg == nil || pkg.maxDepth == 0 {
+		return defaultDepth
+	}
+	if pkg.maxDepth < 0 {
+		return 0
+	}
+	return pkg.maxDepth
+}
+
 // resolveStreamPartLimit 计算纯流式读取单部件的安全字节上限，按物理包大小钳制有效压缩字节数并严防乘法溢出归零
 // 入参: f 源ZIP条目, rawSize 底层ZIP物理总字节数（0表示未知）, explicitLimit 显式流式上限（负值不限，零值走自动防炸弹模式，正值按值截断）
 // 返回: int64 生效单部件流式上限（0表示不限）
@@ -5224,10 +5291,14 @@ func openOPCWithLimits(r io.ReaderAt, size int64, limits ContainerLimits) (*opcP
 		maxTotal = size * 2
 	}
 	maxStream := opcMaxStreamPartBytes
-	if limits.MaxStreamPartBytes < 0 {
+	if limits.MaxStreamPartBytes < 0 || limits.MaxTotalBytes < 0 {
 		maxStream = -1
 	} else if limits.MaxStreamPartBytes > 0 {
 		maxStream = limits.MaxStreamPartBytes
+	}
+	maxDepth := limits.MaxDepth
+	if maxDepth < 0 {
+		maxDepth = -1
 	}
 	streamTotalLimit := resolveStreamCopyTotalLimit(uint64(max(size, int64(0))), size, true, false, maxStream)
 	overlapLimit := resolveOverlapLimit(size, streamTotalLimit, maxStream)
@@ -5236,10 +5307,12 @@ func openOPCWithLimits(r io.ReaderAt, size int64, limits ContainerLimits) (*opcP
 		rawSize:             size,
 		hasExplicitMaxTotal: limits.MaxTotalBytes > 0,
 		duplicateEntries:    dupEntries,
+		rawMaxPartBytes:     limits.MaxPartBytes,
 		maxPartBytes:        maxPart,
 		maxTotalBytes:       maxTotal,
 		maxStreamBytes:      maxStream,
 		maxRelsBytes:        maxRels,
+		maxDepth:            maxDepth,
 		totalTracker: opcDecompTracker{
 			limit:     maxTotal,
 			errPrefix: "opc total decompressed size",
@@ -5442,11 +5515,31 @@ func newXMLScanner(data []byte) *xmlScanner {
 	return s
 }
 
+// newXMLScannerWithDepth 创建按指定最大嵌套深度配置的零反射字节流XML扫描器（<0表示不限，0采用默认上限）
+// 入参: data XML原始字节切片, maxDepth 最大嵌套深度上限
+// 返回: *xmlScanner XML扫描器实例
+func newXMLScannerWithDepth(data []byte, maxDepth int) *xmlScanner {
+	s := &xmlScanner{}
+	s.applyMaxDepth(maxDepth)
+	s.reset(data)
+	return s
+}
+
 // newStrictXMLScanner 创建启用单遍XML 1.0严格良构性校验的零反射字节流XML扫描器
 // 入参: data XML原始字节切片
 // 返回: *xmlScanner 严格模式XML扫描器实例
 func newStrictXMLScanner(data []byte) *xmlScanner {
 	s := &xmlScanner{strict: true}
+	s.reset(data)
+	return s
+}
+
+// newStrictXMLScannerWithDepth 创建按指定最大嵌套深度配置的严格模式零反射字节流XML扫描器（<0表示不限，0采用默认上限）
+// 入参: data XML原始字节切片, maxDepth 最大嵌套深度上限
+// 返回: *xmlScanner 严格模式XML扫描器实例
+func newStrictXMLScannerWithDepth(data []byte, maxDepth int) *xmlScanner {
+	s := &xmlScanner{strict: true}
+	s.applyMaxDepth(maxDepth)
 	s.reset(data)
 	return s
 }
@@ -6194,14 +6287,25 @@ func buildRelsXML(rels []opcRel) []byte {
 // 入参: data core.xml原始字节切片, props 目标文档属性结构指针
 // 返回: error MCE校验或超限错误
 func parseCorePropsXMLStrict(data []byte, props *DocumentProperties) error {
+	return parseCorePropsXMLStrictWithDepth(data, 0, props)
+}
+
+// parseCorePropsXMLStrictWithDepth 按指定深度上限严格解析docProps/core.xml中的全部标准核心文档属性并传播MCE校验与深度错误
+// 入参: data core.xml原始字节切片, maxDepth 最大嵌套深度上限（<0不限，0默认）, props 目标文档属性结构指针
+// 返回: error MCE校验或超限错误
+func parseCorePropsXMLStrictWithDepth(data []byte, maxDepth int, props *DocumentProperties) error {
 	if props == nil || len(data) == 0 {
 		return nil
 	}
-	processed, err := preprocessMCEXML(data)
+	var opts []mceOption
+	if maxDepth != 0 {
+		opts = append(opts, mceWithMaxDepth(maxDepth))
+	}
+	processed, err := preprocessMCEXML(data, opts...)
 	if err != nil {
 		return err
 	}
-	sc := newXMLScanner(processed)
+	sc := newXMLScannerWithDepth(processed, maxDepth)
 	for sc.next() {
 		if sc.kind != xmlStart {
 			continue
@@ -6237,6 +6341,9 @@ func parseCorePropsXMLStrict(data []byte, props *DocumentProperties) error {
 			props.Version = sc.readElementText()
 		}
 	}
+	if sc.strictErr != nil {
+		return sc.strictErr
+	}
 	return nil
 }
 
@@ -6244,14 +6351,25 @@ func parseCorePropsXMLStrict(data []byte, props *DocumentProperties) error {
 // 入参: data app.xml原始字节切片, props 目标文档属性结构指针
 // 返回: error MCE校验或超限错误
 func parseAppPropsXMLStrict(data []byte, props *DocumentProperties) error {
+	return parseAppPropsXMLStrictWithDepth(data, 0, props)
+}
+
+// parseAppPropsXMLStrictWithDepth 按指定深度上限严格解析docProps/app.xml中的全部标准扩展文档属性与统计计数并传播MCE校验与深度错误
+// 入参: data app.xml原始字节切片, maxDepth 最大嵌套深度上限（<0不限，0默认）, props 目标文档属性结构指针
+// 返回: error MCE校验或超限错误
+func parseAppPropsXMLStrictWithDepth(data []byte, maxDepth int, props *DocumentProperties) error {
 	if props == nil || len(data) == 0 {
 		return nil
 	}
-	processed, err := preprocessMCEXML(data)
+	var opts []mceOption
+	if maxDepth != 0 {
+		opts = append(opts, mceWithMaxDepth(maxDepth))
+	}
+	processed, err := preprocessMCEXML(data, opts...)
 	if err != nil {
 		return err
 	}
-	sc := newXMLScanner(processed)
+	sc := newXMLScannerWithDepth(processed, maxDepth)
 	for sc.next() {
 		if sc.kind != xmlStart {
 			continue
@@ -6300,6 +6418,9 @@ func parseAppPropsXMLStrict(data []byte, props *DocumentProperties) error {
 				props.HiddenSlides = v
 			}
 		}
+	}
+	if sc.strictErr != nil {
+		return sc.strictErr
 	}
 	return nil
 }
@@ -6382,14 +6503,25 @@ func buildAppPropsXML(props DocumentProperties) []byte {
 // 入参: data custom.xml原始字节切片
 // 返回: []DocumentCustomProperty 解析后的自定义属性列表, error MCE校验或超限错误
 func parseCustomPropsXMLStrict(data []byte) ([]DocumentCustomProperty, error) {
+	return parseCustomPropsXMLStrictWithDepth(data, 0)
+}
+
+// parseCustomPropsXMLStrictWithDepth 按指定深度上限严格解析docProps/custom.xml中的自定义属性集合并传播MCE校验与深度错误
+// 入参: data custom.xml原始字节切片, maxDepth 最大嵌套深度上限（<0不限，0默认）
+// 返回: []DocumentCustomProperty 解析后的自定义属性列表, error MCE校验或超限错误
+func parseCustomPropsXMLStrictWithDepth(data []byte, maxDepth int) ([]DocumentCustomProperty, error) {
 	if len(data) == 0 {
 		return nil, nil
 	}
-	processed, err := preprocessMCEXML(data)
+	var opts []mceOption
+	if maxDepth != 0 {
+		opts = append(opts, mceWithMaxDepth(maxDepth))
+	}
+	processed, err := preprocessMCEXML(data, opts...)
 	if err != nil {
 		return nil, err
 	}
-	sc := newXMLScanner(processed)
+	sc := newXMLScannerWithDepth(processed, maxDepth)
 	var out []DocumentCustomProperty
 	for sc.next() {
 		if sc.kind != xmlStart || !sc.isLocal("property") {
@@ -6422,18 +6554,10 @@ func parseCustomPropsXMLStrict(data []byte) ([]DocumentCustomProperty, error) {
 			out = append(out, prop)
 		}
 	}
-	return out, nil
-}
-
-// parseCustomPropsXML 解析docProps/custom.xml中的自定义属性集合（MCE校验失败时不回退原始XML）
-// 入参: data custom.xml原始字节切片
-// 返回: []DocumentCustomProperty 解析后的自定义属性列表
-func parseCustomPropsXML(data []byte) []DocumentCustomProperty {
-	out, err := parseCustomPropsXMLStrict(data)
-	if err != nil {
-		return nil
+	if sc.strictErr != nil {
+		return nil, sc.strictErr
 	}
-	return out
+	return out, nil
 }
 
 // parseCustomPropValue 按OOXML docPropsVTypes类型将文本值转换为对应Go值
@@ -7527,11 +7651,11 @@ func convertXMLPartToStrict(data []byte, isMainPart bool) ([]byte, bool) {
 				i += 9 + end + 3
 				continue
 			}
-			gt := bytes.IndexByte(data[i+2:], '>')
-			if gt < 0 {
+			after, ok := mceSkipDOCTYPE(data, i+2)
+			if !ok {
 				break
 			}
-			i += 2 + gt + 1
+			i = after
 			continue
 		}
 		if data[i+1] == '?' {
@@ -8166,31 +8290,47 @@ func opcCustomPropsPath(srcPkg *opcPackage) string {
 	return "docProps/custom.xml"
 }
 
-// opcMergeCustomPropsFromPkg 在传入WithProperties写回源包时合并保留原有docProps/custom.xml中的MIP敏感度标签与自定义属性，全空DocumentProperties{}时清空自定义属性
+// opcMergeCustomPropsFromPkgStrict 严格合并保留源包docProps/custom.xml中的MIP敏感度标签与自定义属性并传播读取或MCE校验错误
 // 入参: srcPkg 源OPC容器包, hasProps 是否显式传入DocumentProperties, props 待写出的文档属性
-// 返回: DocumentProperties 合并或清空后的文档属性
-func opcMergeCustomPropsFromPkg(srcPkg *opcPackage, hasProps bool, props DocumentProperties) DocumentProperties {
+// 返回: DocumentProperties 合并或清空后的文档属性, error 读取、MCE校验或超限错误
+func opcMergeCustomPropsFromPkgStrict(srcPkg *opcPackage, hasProps bool, props DocumentProperties) (DocumentProperties, error) {
 	if srcPkg == nil || !hasProps {
-		return props
+		return props, nil
 	}
 	if props.isZero() {
 		props.Custom = nil
-		return props
+		return props, nil
 	}
 	var existing []DocumentCustomProperty
 	customPath := opcCustomPropsPath(srcPkg)
-	if raw, err := srcPkg.readPart(customPath); err == nil && len(raw) > 0 {
-		existing = parseCustomPropsXML(raw)
+	raw, err := srcPkg.readPart(customPath)
+	if err == nil {
+		if len(raw) > 0 {
+			existing, err = parseCustomPropsXMLStrictWithDepth(raw, srcPkg.maxDepth)
+			if err != nil {
+				return DocumentProperties{}, err
+			}
+		}
+	} else if !errors.Is(err, ErrPartNotFound) {
+		return DocumentProperties{}, err
 	} else if !strings.EqualFold(cleanOPCPartPath(customPath), "docProps/custom.xml") {
-		if raw, err := srcPkg.readPart("docProps/custom.xml"); err == nil && len(raw) > 0 {
-			existing = parseCustomPropsXML(raw)
+		raw2, err2 := srcPkg.readPart("docProps/custom.xml")
+		if err2 == nil {
+			if len(raw2) > 0 {
+				existing, err2 = parseCustomPropsXMLStrictWithDepth(raw2, srcPkg.maxDepth)
+				if err2 != nil {
+					return DocumentProperties{}, err2
+				}
+			}
+		} else if !errors.Is(err2, ErrPartNotFound) {
+			return DocumentProperties{}, err2
 		}
 	}
 	if len(existing) == 0 {
-		return props
+		return props, nil
 	}
 	props.Custom = mergeCustomPropsWithLabels(existing, true, props.Custom, nil)
-	return props
+	return props, nil
 }
 
 // opcThumbnailFallbackPaths 返回标准缩略图默认回退部件路径列表
@@ -8643,14 +8783,25 @@ func deterministicOPCItemUUID(data []byte, schemaURIs []string) string {
 // 入参: data itemProps*.xml原始字节切片
 // 返回: string 数据存储项ID, []string 关联Schema URI列表, error MCE校验或超限错误
 func parseCustomXMLPropsStrict(data []byte) (string, []string, error) {
+	return parseCustomXMLPropsStrictWithDepth(data, 0)
+}
+
+// parseCustomXMLPropsStrictWithDepth 按指定深度上限严格解析customXml/itemProps*.xml并传播MCE校验与深度错误
+// 入参: data itemProps*.xml原始字节切片, maxDepth 最大嵌套深度上限（<0不限，0默认）
+// 返回: string 数据存储项ID, []string 关联Schema URI列表, error MCE校验或超限错误
+func parseCustomXMLPropsStrictWithDepth(data []byte, maxDepth int) (string, []string, error) {
 	if len(data) == 0 {
 		return "", nil, nil
 	}
-	processed, err := preprocessMCEXML(data)
+	var opts []mceOption
+	if maxDepth != 0 {
+		opts = append(opts, mceWithMaxDepth(maxDepth))
+	}
+	processed, err := preprocessMCEXML(data, opts...)
 	if err != nil {
 		return "", nil, err
 	}
-	sc := newXMLScanner(processed)
+	sc := newXMLScannerWithDepth(processed, maxDepth)
 	var itemID string
 	var uris []string
 	for sc.next() {
@@ -8669,6 +8820,9 @@ func parseCustomXMLPropsStrict(data []byte) (string, []string, error) {
 				}
 			}
 		}
+	}
+	if sc.strictErr != nil {
+		return "", nil, sc.strictErr
 	}
 	return itemID, uris, nil
 }
@@ -8887,11 +9041,32 @@ func normalizeC14NAttrBytes(raw []byte) []byte {
 	return out
 }
 
+// c14nDepthLimit 计算C14N节点树解析与遍历的生效深度上限（<0返回0表示不限，0返回默认上限）
+// 入参: maxDepth 容器深度配置值
+// 返回: int 生效深度上限（0表示不限）
+func c14nDepthLimit(maxDepth int) int {
+	if maxDepth < 0 {
+		return 0
+	}
+	if maxDepth > 0 {
+		return maxDepth
+	}
+	return c14nMaxDepth
+}
+
 // parseC14NTree 使用严格模式零反射xmlScanner解析XML字节为用于C14N规范化的完整节点树，校验良构性、标签栈精确匹配与节点数安全上限
 // 入参: data XML原始字节切片
 // 返回: *c14nNode 根元素节点, error 解析、良构性或超限错误
 func parseC14NTree(data []byte) (*c14nNode, error) {
-	sc := newStrictXMLScanner(data)
+	return parseC14NTreeWithDepth(data, 0)
+}
+
+// parseC14NTreeWithDepth 按指定深度上限使用严格模式零反射xmlScanner解析XML字节为用于C14N规范化的完整节点树（<0表示不限，0采用默认上限）
+// 入参: data XML原始字节切片, maxDepth 最大嵌套深度上限
+// 返回: *c14nNode 根元素节点, error 解析、良构性或超限错误
+func parseC14NTreeWithDepth(data []byte, maxDepth int) (*c14nNode, error) {
+	effDepth := c14nDepthLimit(maxDepth)
+	sc := newStrictXMLScannerWithDepth(data, maxDepth)
 	sc.emitComments = true
 	sc.emitPI = true
 	var root *c14nNode
@@ -8912,17 +9087,18 @@ func parseC14NTree(data []byte) (*c14nNode, error) {
 			if len(stack) == 0 && root != nil {
 				return nil, fmt.Errorf("%w: multiple xml root elements", ErrUnsupportedFormat)
 			}
-			if len(stack)+1 > c14nMaxDepth {
-				return nil, fmt.Errorf("%w: xml nesting depth exceeds limit %d", ErrUnsupportedFormat, c14nMaxDepth)
+			if effDepth > 0 && len(stack)+1 > effDepth {
+				return nil, fmt.Errorf("%w: xml nesting depth exceeds limit %d", ErrUnsupportedFormat, effDepth)
 			}
 			if err := chargeNodes(1 + len(sc.attrs)); err != nil {
 				return nil, err
 			}
 			node := &c14nNode{
-				rawName: string(sc.rawName),
-				prefix:  string(xmlPrefixBytes(sc.rawName)),
-				local:   string(sc.local),
-				nsURI:   sc.namespaceURI(),
+				rawName:  string(sc.rawName),
+				prefix:   string(xmlPrefixBytes(sc.rawName)),
+				local:    string(sc.local),
+				nsURI:    sc.namespaceURI(),
+				maxDepth: maxDepth,
 			}
 			for i := range sc.attrs {
 				an := sc.attrs[i].name
@@ -9191,11 +9367,15 @@ func findC14NDirectChildByNSLocal(parent *c14nNode, nsURI, local string) (*c14nN
 // 入参: root 根节点
 // 返回: string 首个重复出现的非空ID值，无重复返回空串
 func findDuplicateC14NID(root *c14nNode) string {
+	if root == nil {
+		return ""
+	}
+	dLim := c14nDepthLimit(root.maxDepth)
 	seen := make(map[string]bool)
 	var dup string
 	var walk func(cur *c14nNode, isRoot bool, depth int)
 	walk = func(cur *c14nNode, isRoot bool, depth int) {
-		if cur == nil || dup != "" || depth > c14nMaxDepth || cur.isText || cur.isComment || cur.isPI {
+		if cur == nil || dup != "" || (dLim > 0 && depth > dLim) || cur.isText || cur.isComment || cur.isPI {
 			return
 		}
 		if !isRoot && cur.local == "Signature" {
@@ -9225,12 +9405,16 @@ func findDuplicateC14NID(root *c14nNode) string {
 // 入参: node 当前节点, inherited 祖先继承上下文, id 目标元素ID
 // 返回: *c14nNode 命中的唯一元素节点, *c14nContext 祖先继承上下文, bool 是否检测到重复ID冲突
 func findC14NNodeByIDUnique(node *c14nNode, inherited *c14nContext, id string) (*c14nNode, *c14nContext, bool) {
+	if node == nil {
+		return nil, nil, false
+	}
+	dLim := c14nDepthLimit(node.maxDepth)
 	var foundNode *c14nNode
 	var foundCtx *c14nContext
 	matchCount := 0
 	var walk func(cur *c14nNode, inh *c14nContext, depth int)
 	walk = func(cur *c14nNode, inh *c14nContext, depth int) {
-		if cur == nil || matchCount > 1 || depth > c14nMaxDepth || cur.isText || cur.isComment || cur.isPI {
+		if cur == nil || matchCount > 1 || (dLim > 0 && depth > dLim) || cur.isText || cur.isComment || cur.isPI {
 			return
 		}
 		if inh != nil && cur.local == "Signature" {
@@ -9272,6 +9456,7 @@ func c14nSubtreeHasLocal(root *c14nNode, locals ...string) bool {
 	if root == nil || len(locals) == 0 {
 		return false
 	}
+	dLim := c14nDepthLimit(root.maxDepth)
 	match := func(name string) bool {
 		for _, l := range locals {
 			if name == l {
@@ -9282,7 +9467,7 @@ func c14nSubtreeHasLocal(root *c14nNode, locals ...string) bool {
 	}
 	var walk func(cur *c14nNode, isRoot bool, depth int) bool
 	walk = func(cur *c14nNode, isRoot bool, depth int) bool {
-		if cur == nil || depth > c14nMaxDepth || cur.isText || cur.isComment || cur.isPI {
+		if cur == nil || (dLim > 0 && depth > dLim) || cur.isText || cur.isComment || cur.isPI {
 			return false
 		}
 		if !isRoot {
@@ -9310,9 +9495,10 @@ func c14nHasNestedManifest(root *c14nNode) bool {
 	if root == nil {
 		return false
 	}
+	dLim := c14nDepthLimit(root.maxDepth)
 	var walk func(cur *c14nNode, isRoot, inManifest bool, depth int) bool
 	walk = func(cur *c14nNode, isRoot, inManifest bool, depth int) bool {
-		if cur == nil || depth > c14nMaxDepth || cur.isText || cur.isComment || cur.isPI {
+		if cur == nil || (dLim > 0 && depth > dLim) || cur.isText || cur.isComment || cur.isPI {
 			return false
 		}
 		if !isRoot && cur.local == "Signature" {
@@ -9334,13 +9520,17 @@ func c14nHasNestedManifest(root *c14nNode) bool {
 	return walk(root, true, false, 1)
 }
 
-// findC14NFirstDescendantByLocal 在C14N树中按本地名查找首个元素节点及其祖先继承上下文（跳过嵌套Signature并限深）
+// findC14NFirstDescendantByLocal 在C14N树中按本地名查找首个元素节点及其祖先继承上下文（跳过嵌套Signature并随深度配置联动）
 // 入参: node 当前节点, inherited 祖先继承上下文, local 目标元素本地名
 // 返回: *c14nNode 命中的元素节点, *c14nContext 祖先继承上下文
 func findC14NFirstDescendantByLocal(node *c14nNode, inherited *c14nContext, local string) (*c14nNode, *c14nContext) {
+	if node == nil {
+		return nil, nil
+	}
+	dLim := c14nDepthLimit(node.maxDepth)
 	var walk func(cur *c14nNode, inh *c14nContext, depth int) (*c14nNode, *c14nContext)
 	walk = func(cur *c14nNode, inh *c14nContext, depth int) (*c14nNode, *c14nContext) {
-		if cur == nil || depth > c14nMaxDepth || cur.isText || cur.isComment || cur.isPI {
+		if cur == nil || (dLim > 0 && depth > dLim) || cur.isText || cur.isComment || cur.isPI {
 			return nil, nil
 		}
 		if inh != nil && cur.local == "Signature" {
@@ -9360,16 +9550,47 @@ func findC14NFirstDescendantByLocal(node *c14nNode, inherited *c14nContext, loca
 	return walk(node, inherited, 1)
 }
 
-// nodeContainsC14NTarget 判断ancestor节点子树内是否包含目标节点指针（跳过嵌套Signature并限深）
+// findC14NFirstDescendantByNSLocal 在C14N树中按命名空间URI与本地名查找首个元素节点及其祖先继承上下文（跳过嵌套Signature、SignedInfo与KeyInfo子树）
+// 入参: node 当前节点, inherited 祖先继承上下文, nsURI 目标命名空间URI, local 目标元素本地名
+// 返回: *c14nNode 命中的元素节点, *c14nContext 祖先继承上下文
+func findC14NFirstDescendantByNSLocal(node *c14nNode, inherited *c14nContext, nsURI, local string) (*c14nNode, *c14nContext) {
+	if node == nil {
+		return nil, nil
+	}
+	dLim := c14nDepthLimit(node.maxDepth)
+	var walk func(cur *c14nNode, inh *c14nContext, depth int) (*c14nNode, *c14nContext)
+	walk = func(cur *c14nNode, inh *c14nContext, depth int) (*c14nNode, *c14nContext) {
+		if cur == nil || (dLim > 0 && depth > dLim) || cur.isText || cur.isComment || cur.isPI {
+			return nil, nil
+		}
+		if depth > 1 && (cur.local == "Signature" || cur.local == "SignedInfo" || cur.local == "KeyInfo") {
+			return nil, nil
+		}
+		if cur.local == local && cur.nsURI == nsURI {
+			return cur, cloneC14NContext(inh)
+		}
+		nextCtx := extendC14NContext(inh, cur)
+		for _, ch := range cur.children {
+			if found, ins := walk(ch, nextCtx, depth+1); found != nil {
+				return found, ins
+			}
+		}
+		return nil, nil
+	}
+	return walk(node, inherited, 1)
+}
+
+// nodeContainsC14NTarget 判断ancestor节点子树内是否包含目标节点指针（跳过嵌套Signature并随深度配置联动）
 // 入参: ancestor 祖先节点, target 目标节点指针
 // 返回: bool 是否包含目标节点
 func nodeContainsC14NTarget(ancestor, target *c14nNode) bool {
 	if ancestor == nil || target == nil {
 		return false
 	}
+	dLim := c14nDepthLimit(ancestor.maxDepth)
 	var walk func(cur *c14nNode, depth int) bool
 	walk = func(cur *c14nNode, depth int) bool {
-		if cur == nil || depth > c14nMaxDepth || cur.isText || cur.isComment || cur.isPI {
+		if cur == nil || (dLim > 0 && depth > dLim) || cur.isText || cur.isComment || cur.isPI {
 			return false
 		}
 		if cur == target {
@@ -9441,10 +9662,11 @@ func extractXAdESDigestRefs(container *c14nNode, digestContainerLocal string) []
 	if container == nil {
 		return nil
 	}
+	dLim := c14nDepthLimit(container.maxDepth)
 	var refs []xadesCertDigestRef
 	var walk func(cur *c14nNode, depth int)
 	walk = func(cur *c14nNode, depth int) {
-		if cur == nil || depth > c14nMaxDepth || cur.isText || cur.isComment || cur.isPI || cur.local == "Signature" {
+		if cur == nil || (dLim > 0 && depth > dLim) || cur.isText || cur.isComment || cur.isPI || cur.local == "Signature" {
 			return
 		}
 		if cur.local == digestContainerLocal {
@@ -9649,12 +9871,16 @@ func verifyXAdESDigestRefsAgainstValuesCached(ctx context.Context, refs []xadesC
 // 入参: n 源节点, skipSig 需精确剔除的当前签名节点指针（nil时剔除全部XML-DSig Signature节点）
 // 返回: *c14nNode 剥离Signature后的新节点树
 func cloneC14NNodeSkippingSignature(n, skipSig *c14nNode) *c14nNode {
+	if n == nil {
+		return nil
+	}
+	dLim := c14nDepthLimit(n.maxDepth)
 	var walk func(cur *c14nNode, depth int) *c14nNode
 	walk = func(cur *c14nNode, depth int) *c14nNode {
 		if cur == nil {
 			return nil
 		}
-		if !cur.isText && !cur.isComment && !cur.isPI && depth > c14nMaxDepth {
+		if !cur.isText && !cur.isComment && !cur.isPI && dLim > 0 && depth > dLim {
 			return nil
 		}
 		if skipSig != nil && cur == skipSig {
@@ -9672,6 +9898,7 @@ func cloneC14NNodeSkippingSignature(n, skipSig *c14nNode) *c14nNode {
 			local:     cur.local,
 			nsURI:     cur.nsURI,
 			text:      cur.text,
+			maxDepth:  cur.maxDepth,
 		}
 		if len(cur.attrs) > 0 {
 			cp.attrs = append([]c14nAttr(nil), cur.attrs...)
@@ -10066,6 +10293,7 @@ func canonicalizeC14NNode(root *c14nNode, inherited *c14nContext, spec c14nSpec,
 		inheritedNS = inherited.ns
 	}
 	buf := make([]byte, 0, 1024)
+	dLim := c14nDepthLimit(root.maxDepth)
 	var walk func(n *c14nNode, inScope map[string]string, rendered map[string]string, isSubRoot bool, depth int)
 	walk = func(n *c14nNode, inScope map[string]string, rendered map[string]string, isSubRoot bool, depth int) {
 		if n == nil {
@@ -10093,7 +10321,7 @@ func canonicalizeC14NNode(root *c14nNode, inherited *c14nContext, spec c14nSpec,
 			buf = append(buf, "?>"...)
 			return
 		}
-		if depth > c14nMaxDepth {
+		if dLim > 0 && depth > dLim {
 			return
 		}
 		curScope := inScope
@@ -10726,6 +10954,7 @@ func c14nNodeText(n *c14nNode) string {
 	if n == nil {
 		return ""
 	}
+	dLim := c14nDepthLimit(n.maxDepth)
 	var sb strings.Builder
 	var walk func(cur *c14nNode, depth int)
 	walk = func(cur *c14nNode, depth int) {
@@ -10736,7 +10965,7 @@ func c14nNodeText(n *c14nNode) string {
 			sb.WriteString(cur.text)
 			return
 		}
-		if depth > c14nMaxDepth {
+		if dLim > 0 && depth > dLim {
 			return
 		}
 		for _, ch := range cur.children {
@@ -10753,9 +10982,10 @@ func extractSignedObjectMetadata(node *c14nNode, info *DigitalSignatureInfo, com
 	if node == nil || info == nil {
 		return
 	}
+	dLim := c14nDepthLimit(node.maxDepth)
 	var walk func(cur *c14nNode, isRoot, inSigTime, inSigInfoV1, inCommit, inSignCert bool, depth int)
 	walk = func(cur *c14nNode, isRoot, inSigTime, inSigInfoV1, inCommit, inSignCert bool, depth int) {
-		if cur == nil || depth > c14nMaxDepth || cur.isText || cur.isComment || cur.isPI {
+		if cur == nil || (dLim > 0 && depth > dLim) || cur.isText || cur.isComment || cur.isPI {
 			return
 		}
 		if !isRoot && (cur.local == "Signature" || cur.local == "SignedInfo" || cur.local == "KeyInfo") {
@@ -11640,6 +11870,12 @@ func (p *opcPackage) readXMLPartMCE(name string, opts ...mceOption) ([]byte, err
 	if err != nil {
 		return nil, err
 	}
+	if p != nil && p.maxDepth != 0 {
+		allOpts := make([]mceOption, 0, len(opts)+1)
+		allOpts = append(allOpts, mceWithMaxDepth(p.maxDepth))
+		allOpts = append(allOpts, opts...)
+		return preprocessMCEXML(data, allOpts...)
+	}
 	return preprocessMCEXML(data, opts...)
 }
 
@@ -11650,6 +11886,12 @@ func (p *opcPackage) openXMLPartMCE(name string, opts ...mceOption) (io.ReadClos
 	rc, err := p.openPart(name)
 	if err != nil {
 		return nil, err
+	}
+	if p != nil && p.maxDepth != 0 {
+		allOpts := make([]mceOption, 0, len(opts)+1)
+		allOpts = append(allOpts, mceWithMaxDepth(p.maxDepth))
+		allOpts = append(allOpts, opts...)
+		return newMCEXMLReadCloser(rc, allOpts...), nil
 	}
 	return newMCEXMLReadCloser(rc, opts...), nil
 }
@@ -11680,7 +11922,7 @@ func (p *opcPackage) ensureContentTypes() {
 			p.warn("opc", "missingPart", "[Content_Types].xml", err.Error())
 			return
 		}
-		sc := newXMLScanner(data)
+		sc := newXMLScannerWithDepth(data, p.maxDepth)
 		for sc.next() {
 			if sc.kind != xmlStart && sc.kind != xmlSelfClose {
 				continue
@@ -11930,7 +12172,7 @@ func (p *opcPackage) isStrictOOXML() bool {
 		if err != nil || len(data) == 0 {
 			return
 		}
-		sc := newXMLScanner(data)
+		sc := newXMLScannerWithDepth(data, p.maxDepth)
 		for sc.next() {
 			if sc.kind != xmlStart && sc.kind != xmlSelfClose {
 				continue
@@ -12056,7 +12298,7 @@ func (p *opcPackage) relsFor(part string) (map[string]opcRel, error) {
 			return nil, fmt.Errorf("%w: invalid relationships part %q: %w", ErrUnsupportedFormat, relsPath, werr)
 		}
 	}
-	sc := newXMLScanner(data)
+	sc := newXMLScannerWithDepth(data, p.maxDepth)
 	for sc.next() {
 		if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("Relationship") {
 			r := opcRel{
@@ -12184,6 +12426,23 @@ func (p *opcPackage) resolveTarget(part, target string) string {
 	return normalizeOPCPartName(joined)
 }
 
+// partOriginalName 返回目标部件在源ZIP包中保留原始大小写的规范路径
+// 入参: name 目标部件路径
+// 返回: string 保留源包大小写的规范路径
+func (p *opcPackage) partOriginalName(name string) string {
+	if p == nil || name == "" {
+		return cleanOPCPartPath(name)
+	}
+	if key, ok := p.resolvePartKey(name); ok {
+		if zf := p.files[key]; zf != nil {
+			if canon := cleanOPCCanonPartPath(zf.Name); canon != "" {
+				return canon
+			}
+		}
+	}
+	return cleanOPCPartPath(name)
+}
+
 // resolveRel 按源部件与关系ID解析目标路径或外部链接
 // 入参: part 源部件路径, rid 关系ID
 // 返回: string 目标部件路径或外部链接, bool 是否解析成功
@@ -12206,8 +12465,8 @@ func (p *opcPackage) resolveRel(part, rid string) (string, bool) {
 	return resolved, true
 }
 
-// propertiesStrict 解析并缓存docProps/core.xml、docProps/app.xml与docProps/custom.xml文档元数据并传播MCE校验与深度错误
-// 返回: DocumentProperties 文档元数据属性, error MCE校验或超限错误
+// propertiesStrict 解析并缓存docProps/core.xml、docProps/app.xml与docProps/custom.xml文档元数据并传播读取、MCE校验与深度错误
+// 返回: DocumentProperties 文档元数据属性, error 读取、MCE校验或超限错误
 func (p *opcPackage) propertiesStrict() (DocumentProperties, error) {
 	p.propsOnce.Do(func() {
 		corePath := "docProps/core.xml"
@@ -12231,23 +12490,31 @@ func (p *opcPackage) propertiesStrict() (DocumentProperties, error) {
 			}
 		}
 		if data, err := p.readPart(corePath); err == nil {
-			if merr := parseCorePropsXMLStrict(data, &p.props); merr != nil && p.propsErr == nil {
+			if merr := parseCorePropsXMLStrictWithDepth(data, p.maxDepth, &p.props); merr != nil && p.propsErr == nil {
 				p.propsErr = merr
 				p.warn("opc", "mceError", corePath, merr.Error())
+			}
+		} else if !errors.Is(err, ErrPartNotFound) {
+			if p.propsErr == nil {
+				p.propsErr = err
 			}
 		} else if hasCoreRel {
 			p.warn("opc", "missingPart", corePath, err.Error())
 		}
 		if data, err := p.readPart(appPath); err == nil {
-			if merr := parseAppPropsXMLStrict(data, &p.props); merr != nil && p.propsErr == nil {
+			if merr := parseAppPropsXMLStrictWithDepth(data, p.maxDepth, &p.props); merr != nil && p.propsErr == nil {
 				p.propsErr = merr
 				p.warn("opc", "mceError", appPath, merr.Error())
+			}
+		} else if !errors.Is(err, ErrPartNotFound) {
+			if p.propsErr == nil {
+				p.propsErr = err
 			}
 		} else if hasAppRel {
 			p.warn("opc", "missingPart", appPath, err.Error())
 		}
 		if data, err := p.readPart(customPath); err == nil {
-			if custom, merr := parseCustomPropsXMLStrict(data); merr != nil {
+			if custom, merr := parseCustomPropsXMLStrictWithDepth(data, p.maxDepth); merr != nil {
 				if p.propsErr == nil {
 					p.propsErr = merr
 				}
@@ -12255,18 +12522,18 @@ func (p *opcPackage) propertiesStrict() (DocumentProperties, error) {
 			} else {
 				p.props.Custom = custom
 			}
+		} else if !errors.Is(err, ErrPartNotFound) {
+			if p.propsErr == nil {
+				p.propsErr = err
+			}
 		} else if hasCustomRel {
 			p.warn("opc", "missingPart", customPath, err.Error())
 		}
 	})
-	return cloneDocProperties(p.props), p.propsErr
-}
-
-// properties 解析并缓存docProps/core.xml、docProps/app.xml与docProps/custom.xml文档元数据
-// 返回: DocumentProperties 文档元数据属性
-func (p *opcPackage) properties() DocumentProperties {
-	props, _ := p.propertiesStrict()
-	return props
+	if p.propsErr != nil {
+		return DocumentProperties{}, p.propsErr
+	}
+	return cloneDocProperties(p.props), nil
 }
 
 // hasPartResolved 判断归一化或百分号解码去片段后的OPC目标部件是否存在
@@ -12293,7 +12560,7 @@ func (p *opcPackage) validateStrict() error {
 	if err := checkOPCXMLWellFormed(ctData); err != nil {
 		return fmt.Errorf("%w: invalid [Content_Types].xml: %w", ErrUnsupportedFormat, err)
 	}
-	sc := newXMLScanner(ctData)
+	sc := newXMLScannerWithDepth(ctData, p.maxDepth)
 	hasTypesRoot := false
 	hasTypeEntry := false
 	for sc.next() {
@@ -12373,7 +12640,7 @@ func (p *opcPackage) validateStrict() error {
 		if !ok {
 			continue
 		}
-		rsc := newXMLScanner(data)
+		rsc := newXMLScannerWithDepth(data, p.maxDepth)
 		for rsc.next() {
 			if (rsc.kind != xmlStart && rsc.kind != xmlSelfClose) || !rsc.isLocal("Relationship") {
 				continue
@@ -12477,7 +12744,7 @@ func (p *opcPackage) customXMLParts() ([]CustomXMLPart, error) {
 		}
 		if propsPath != "" {
 			if pdata, perr := p.readPart(propsPath); perr == nil {
-				itemID, uris, merr := parseCustomXMLPropsStrict(pdata)
+				itemID, uris, merr := parseCustomXMLPropsStrictWithDepth(pdata, p.maxDepth)
 				if merr != nil {
 					return nil, merr
 				}
@@ -13147,6 +13414,7 @@ func (p *opcPackage) streamPartMatch(ctx context.Context, part string, match fun
 	}
 	defer rc.Close()
 	sc := newXMLStreamScanner(rc)
+	sc.applyOPCPackageLimits(p)
 	step := 0
 	for sc.next() {
 		step++
@@ -13659,7 +13927,7 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 	if err := ctx.Err(); err != nil {
 		return DigitalSignatureInfo{}, err
 	}
-	rootNode, err := parseC14NTree(data)
+	rootNode, err := parseC14NTreeWithDepth(data, p.maxDepth)
 	if err != nil {
 		info.Error = fmt.Sprintf("parse signature xml: %v", err)
 		return info, nil
@@ -13717,7 +13985,7 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 		}
 		return sc.attrValue("id")
 	}
-	sc := newStrictXMLScanner(data)
+	sc := newStrictXMLScannerWithDepth(data, p.maxDepth)
 	for sc.next() {
 		scanSteps++
 		if scanSteps&255 == 0 {
@@ -13860,10 +14128,11 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 		info.Error = fmt.Sprintf("unclosed signature xml element %q", elemNameStack[len(elemNameStack)-1])
 		return info, nil
 	}
+	c14nLim := c14nDepthLimit(p.maxDepth)
 	var manifestNodes []*c14nNode
 	var collectManifestNodes func(cur *c14nNode, depth int)
 	collectManifestNodes = func(cur *c14nNode, depth int) {
-		if cur == nil || depth > c14nMaxDepth || cur.isText || cur.isComment || cur.isPI {
+		if cur == nil || (c14nLim > 0 && depth > c14nLim) || cur.isText || cur.isComment || cur.isPI {
 			return
 		}
 		if depth > 1 && cur.nsURI == xmlDSigNS && (cur.local == "Signature" || cur.local == "SignedInfo" || cur.local == "KeyInfo") {
@@ -13888,7 +14157,7 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 	var qpList []qpCandidate
 	var collectQPs func(cur *c14nNode, inherited *c14nContext, depth int)
 	collectQPs = func(cur *c14nNode, inherited *c14nContext, depth int) {
-		if cur == nil || depth > c14nMaxDepth || cur.isText || cur.isComment || cur.isPI {
+		if cur == nil || (c14nLim > 0 && depth > c14nLim) || cur.isText || cur.isComment || cur.isPI {
 			return
 		}
 		if inherited != nil && (cur.local == "Signature" || cur.local == "KeyInfo" || cur.local == "SignedInfo") {
@@ -14441,7 +14710,7 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 						curIsRootSig = false
 						continue
 					}
-					parsed, perr := parseC14NTree(payload)
+					parsed, perr := parseC14NTreeWithDepth(payload, p.maxDepth)
 					if perr != nil {
 						return verifiedRefData{}, fmt.Errorf("parse enveloped signature xml %q: %v", ref.uri, perr)
 					}
@@ -14465,7 +14734,7 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 			}
 			if trSpec, cOK := xmlDSigC14NAlgorithm(alg); cOK {
 				if curNode == nil {
-					parsed, perr := parseC14NTree(payload)
+					parsed, perr := parseC14NTreeWithDepth(payload, p.maxDepth)
 					if perr != nil {
 						return verifiedRefData{}, fmt.Errorf("canonicalize part %q: %v", ref.uri, perr)
 					}
@@ -16333,6 +16602,56 @@ func (w *opcWriter) writeTo(out io.Writer) error {
 	return zw.Close()
 }
 
+// depthLimit 返回扫描器最大元素嵌套深度上限（0表示不限）
+// 返回: int 最大嵌套深度
+func (s *xmlScanner) depthLimit() int {
+	if s.maxDepth < 0 {
+		return 0
+	}
+	if s.maxDepth > 0 {
+		return s.maxDepth
+	}
+	return xmlScannerMaxDepth
+}
+
+// nsStackLimit 返回扫描器活跃命名空间栈条目总数上限（0表示不限）
+// 返回: int 最大命名空间栈条目数
+func (s *xmlScanner) nsStackLimit() int {
+	if s.maxNSStack < 0 {
+		return 0
+	}
+	if s.maxNSStack > 0 {
+		return s.maxNSStack
+	}
+	return xmlScannerMaxNSStack
+}
+
+// applyMaxDepth 按指定深度配置同步扫描器嵌套深度与命名空间栈上限（<0不限，0采用默认上限）
+// 入参: maxDepth 最大嵌套深度上限
+func (s *xmlScanner) applyMaxDepth(maxDepth int) {
+	if s == nil {
+		return
+	}
+	if maxDepth < 0 {
+		s.maxDepth = -1
+		s.maxNSStack = -1
+	} else if maxDepth > 0 {
+		s.maxDepth = maxDepth
+		if maxDepth > xmlScannerMaxNSStack/2 {
+			s.maxNSStack = maxDepth * 2
+		}
+	}
+}
+
+// applyOPCPackageLimits 按已打开OPC容器的嵌套深度配置同步扫描器安全上限
+// 入参: pkg 只读OPC容器包（可为nil）
+func (s *xmlScanner) applyOPCPackageLimits(pkg *opcPackage) {
+	if s == nil || pkg == nil {
+		return
+	}
+	s.applyMaxDepth(pkg.maxDepth)
+}
+
 // reset 重置XML扫描器至新的输入字节切片
 // 入参: data XML原始字节切片
 func (s *xmlScanner) reset(data []byte) {
@@ -16670,8 +16989,8 @@ func (s *xmlScanner) next() bool {
 		s.inCDATA = false
 		s.attrs = s.attrScratch[:0]
 		s.depth++
-		if s.depth > xmlScannerMaxDepth {
-			s.strictErr = fmt.Errorf("%w: xml nesting depth exceeds limit %d", ErrLimitExceeded, xmlScannerMaxDepth)
+		if dLim := s.depthLimit(); dLim > 0 && s.depth > dLim {
+			s.strictErr = fmt.Errorf("%w: xml nesting depth exceeds limit %d", ErrLimitExceeded, dLim)
 			s.pos = n
 			s.kind = xmlEOF
 			return false
@@ -16801,8 +17120,8 @@ func (s *xmlScanner) next() bool {
 			if len(an) > 0 {
 				s.attrs = append(s.attrs, xmlAttr{name: an, value: av})
 				if len(an) >= 5 && an[0] == 'x' && an[1] == 'm' && an[2] == 'l' && an[3] == 'n' && an[4] == 's' {
-					if len(s.nsStack) >= xmlScannerMaxNSStack {
-						s.strictErr = fmt.Errorf("%w: xml namespace stack exceeds limit %d", ErrLimitExceeded, xmlScannerMaxNSStack)
+					if nsLim := s.nsStackLimit(); nsLim > 0 && len(s.nsStack) >= nsLim {
+						s.strictErr = fmt.Errorf("%w: xml namespace stack exceeds limit %d", ErrLimitExceeded, nsLim)
 						s.pos = n
 						s.kind = xmlEOF
 						return false

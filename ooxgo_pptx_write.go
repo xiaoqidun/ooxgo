@@ -1020,15 +1020,84 @@ func pptxRewriteSlideElementsJumpsInPlace(elems *[]*SlideElement, defaultSrcPart
 	*elems = kept
 }
 
-// pptxParseSlideIndexFromURI 从内部幻灯片路径提取1基幻灯片序号（如"ppt/slides/slide3.xml"->3）
+// pptxNormalizeInternalSlideURI 校验并规范化内部幻灯片跳转URI（支持ppt/slides/、slides/、../slides/、./与同目录slideN.xml）
+// 入参: uri 原始链接或动作URI
+// 返回: string 规范化后的路径, string 原始路径前缀形态("../slides"/"./"/""/目录名), bool 是否为合法内部幻灯片URI
+func pptxNormalizeInternalSlideURI(uri string) (string, string, bool) {
+	trimmed := strings.TrimSpace(uri)
+	if trimmed == "" || strings.IndexByte(trimmed, 0) >= 0 || strings.Contains(trimmed, "://") || strings.HasPrefix(strings.ToLower(trimmed), "mailto:") {
+		return "", "", false
+	}
+	if hash := strings.IndexByte(trimmed, '#'); hash >= 0 {
+		trimmed = trimmed[:hash]
+	}
+	if trimmed == "" {
+		return "", "", false
+	}
+	s := strings.ReplaceAll(trimmed, "\\", "/")
+	hadDotSlash := strings.HasPrefix(s, "./")
+	cleanRel := path.Clean(s)
+	lowRel := strings.ToLower(cleanRel)
+	if strings.HasPrefix(lowRel, "../slides/") {
+		rest := cleanRel[len("../slides/"):]
+		if rest == "" || strings.Contains(rest, "/") || rest == "." || rest == ".." || !strings.HasSuffix(strings.ToLower(rest), ".xml") {
+			return "", "", false
+		}
+		return cleanRel, "../slides", true
+	}
+	clean := cleanOPCPartPath(s)
+	if clean == "" {
+		return "", "", false
+	}
+	low := strings.ToLower(clean)
+	if !strings.HasSuffix(low, ".xml") {
+		return "", "", false
+	}
+	if strings.HasPrefix(low, "slides/") || strings.Contains(low, "/slides/") {
+		return clean, path.Dir(clean), true
+	}
+	if !strings.Contains(low, "/") && strings.HasPrefix(low, "slide") {
+		numStr := strings.TrimSuffix(strings.TrimPrefix(low, "slide"), ".xml")
+		if n, err := strconv.Atoi(numStr); err == nil && n > 0 {
+			if hadDotSlash {
+				return clean, "./", true
+			}
+			return clean, "", true
+		}
+	}
+	return "", "", false
+}
+
+// pptxResolveInternalSlidePartPath 将任意合法内部幻灯片跳转URI（含相对路径）解析为包内规范部件路径
+// 入参: uri 内部幻灯片跳转URI, baseDir 演示文稿目录前缀（如"ppt/"）
+// 返回: string 包内规范幻灯片部件路径
+func pptxResolveInternalSlidePartPath(uri, baseDir string) string {
+	clean, style, ok := pptxNormalizeInternalSlideURI(uri)
+	if !ok {
+		return cleanOPCPartPath(uri)
+	}
+	if baseDir == "" {
+		baseDir = "ppt/"
+	}
+	switch style {
+	case "../slides", "./", "":
+		return cleanOPCPartPath(baseDir + "slides/" + path.Base(clean))
+	case "slides":
+		return cleanOPCPartPath(baseDir + clean)
+	default:
+		return clean
+	}
+}
+
+// pptxParseSlideIndexFromURI 从内部幻灯片路径提取1基幻灯片序号（支持"ppt/slides/slide3.xml"、"../slides/slide3.xml"与"slide3.xml"->3）
 // 入参: uri 内部幻灯片路径
 // 返回: int 1基序号, bool 是否成功提取
 func pptxParseSlideIndexFromURI(uri string) (int, bool) {
-	clean := cleanOPCPartPath(uri)
-	low := strings.ToLower(clean)
-	if !pptxIsInternalSlideURI(clean) {
+	clean, _, ok := pptxNormalizeInternalSlideURI(uri)
+	if !ok {
 		return 0, false
 	}
+	low := strings.ToLower(clean)
 	base := strings.TrimSuffix(path.Base(low), ".xml")
 	if !strings.HasPrefix(base, "slide") {
 		return 0, false
@@ -2584,28 +2653,12 @@ func pptxAppendCellBodyPrXML(buf []byte, cell SlideTableCell) []byte {
 	}
 }
 
-// pptxIsInternalSlideURI 判断目标URI是否指向演示文稿内部幻灯片部件路径（兼容非ppt/主路径及同目录相对slideN.xml）
+// pptxIsInternalSlideURI 判断目标URI是否指向演示文稿内部幻灯片部件路径（兼容非ppt/主路径、../slides/与同目录相对slideN.xml）
 // 入参: uri 目标链接URI或路径
 // 返回: bool 是否为内部幻灯片路径
 func pptxIsInternalSlideURI(uri string) bool {
-	trimmed := strings.TrimSpace(uri)
-	if trimmed == "" || strings.Contains(trimmed, "://") || strings.HasPrefix(strings.ToLower(trimmed), "mailto:") {
-		return false
-	}
-	low := strings.ToLower(cleanOPCPartPath(trimmed))
-	if !strings.HasSuffix(low, ".xml") {
-		return false
-	}
-	if strings.HasPrefix(low, "slides/") || strings.Contains(low, "/slides/") {
-		return true
-	}
-	if !strings.Contains(low, "/") && strings.HasPrefix(low, "slide") {
-		numStr := strings.TrimSuffix(strings.TrimPrefix(low, "slide"), ".xml")
-		if n, err := strconv.Atoi(numStr); err == nil && n > 0 {
-			return true
-		}
-	}
-	return false
+	_, _, ok := pptxNormalizeInternalSlideURI(uri)
+	return ok
 }
 
 // pptxAppendActionXML 将SlideAction或回退LinkURI序列化为<a:hlinkClick>或<a:hlinkMouseOver>（自动补齐ppaction://hlinksldjump并在内部跳转失效时安全清理）
@@ -9396,7 +9449,7 @@ func pptxAppendPartElementsXML(buf []byte, partPath string, phs []*SlideElement,
 			return ""
 		}
 		if pptxIsInternalSlideURI(uri) {
-			resolvedURI := cleanOPCPartPath(uri)
+			resolvedURI := pptxResolveInternalSlidePartPath(uri, ctx.baseDir())
 			if ctx.resolveSlideJump != nil {
 				nextURI, ok := ctx.resolveSlideJump(uri)
 				if !ok || nextURI == "" {
@@ -10656,7 +10709,7 @@ func pptxWriteSlidePartAt(ctx *pptxWriteContext, slide Slide, slidePart, notesPa
 	rawRelMap := make(map[string]string)
 	addLink := func(uri string) string {
 		if pptxIsInternalSlideURI(uri) {
-			resolvedURI := cleanOPCPartPath(uri)
+			resolvedURI := pptxResolveInternalSlidePartPath(uri, ctx.baseDir())
 			if ctx.resolveSlideJump != nil {
 				nextURI, ok := ctx.resolveSlideJump(uri)
 				if !ok || nextURI == "" {
@@ -10897,7 +10950,7 @@ func pptxWriteSlidePartAt(ctx *pptxWriteContext, slide Slide, slidePart, notesPa
 		notesRawRelMap := make(map[string]string)
 		addNotesLink := func(uri string) string {
 			if pptxIsInternalSlideURI(uri) {
-				resolvedURI := cleanOPCPartPath(uri)
+				resolvedURI := pptxResolveInternalSlidePartPath(uri, ctx.baseDir())
 				if ctx.resolveSlideJump != nil {
 					nextURI, ok := ctx.resolveSlideJump(uri)
 					if !ok || nextURI == "" {
@@ -13998,7 +14051,11 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 	}
 	props := p.Properties
 	if cfg.hasProps {
-		props = opcMergeCustomPropsFromPkg(p.srcPkg, cfg.hasProps, cfg.props)
+		var perr error
+		props, perr = opcMergeCustomPropsFromPkgStrict(p.srcPkg, cfg.hasProps, cfg.props)
+		if perr != nil {
+			return 0, perr
+		}
 	}
 	ow.setProperties(props)
 	wctx := newPPTXWriteContext(&pptxOPCWriterAdapter{ow: ow})
@@ -14593,6 +14650,10 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 	}
 	wctx.resolveSlideJump = func(uri string) (string, bool) {
 		norm := normalizeOPCPartName(uri)
+		resolvedPart := pptxResolveInternalSlidePartPath(uri, presDir)
+		if norm == "" {
+			norm = normalizeOPCPartName(resolvedPart)
+		}
 		if norm == "" {
 			return "", false
 		}
@@ -14617,7 +14678,10 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 			}
 		}
 		if finalSlideParts[norm] {
-			return cleanOPCPartPath(uri), true
+			if clean := cleanOPCPartPath(uri); clean != "" && normalizeOPCPartName(clean) == norm {
+				return clean, true
+			}
+			return resolvedPart, true
 		}
 		if n, ok := pptxParseSlideIndexFromURI(uri); ok && n >= 1 && n <= len(plans) {
 			return plans[n-1].slidePart, true
@@ -15565,6 +15629,98 @@ func pptxClearSlideSrcBindings(sl *Slide) {
 	}
 	for _, el := range sl.Elements {
 		clearEl(el)
+	}
+}
+
+// pptxReassignSlideCommentGUIDs 为导入或复制的幻灯片重生成全局唯一现代批注GUID并同步映射父子回复引用，避免与目标演示文稿已有批注冲突
+// 入参: p 目标演示文稿指针, sl 待重分配批注GUID的幻灯片指针
+func pptxReassignSlideCommentGUIDs(p *Presentation, sl *Slide) {
+	if sl == nil || len(sl.Comments) == 0 {
+		return
+	}
+	usedCommentIDs := make(map[string]bool)
+	var collectCommentIDs func(list []SlideComment)
+	collectCommentIDs = func(list []SlideComment) {
+		for _, cm := range list {
+			if id := strings.TrimSpace(cm.ID); id != "" {
+				usedCommentIDs[strings.ToUpper(id)] = true
+			}
+			if len(cm.Replies) > 0 {
+				collectCommentIDs(cm.Replies)
+			}
+		}
+	}
+	if p != nil {
+		for _, existing := range p.Slides {
+			if existing != nil && existing != sl {
+				collectCommentIDs(existing.Comments)
+			}
+		}
+	}
+	collectCommentIDs(sl.Comments)
+	allocUniqueGUID := func() string {
+		for {
+			cand := generateOPCItemUUID()
+			up := strings.ToUpper(cand)
+			if !usedCommentIDs[up] {
+				usedCommentIDs[up] = true
+				return cand
+			}
+		}
+	}
+	idMap := make(map[string]string, len(sl.Comments))
+	for i := range sl.Comments {
+		c := &sl.Comments[i]
+		c.CreationID = ""
+		c.rawAnchorXML = nil
+		c.origAnchorSnap = ""
+		isModern := c.Threaded || len(c.Replies) > 0 || c.Status != "" || c.ParentID != "" || c.AnchorShapeID > 0 || c.HasTextAnchor || c.HasTableAnchor || c.UserID != "" || c.ProviderID != "" || len(c.Paragraphs) > 0 || len(c.Mentions) > 0 || pptxIsValidGUID(c.ID)
+		if isModern {
+			oldID := strings.TrimSpace(c.ID)
+			newID := allocUniqueGUID()
+			c.ID = newID
+			if oldID != "" {
+				idMap[strings.ToUpper(oldID)] = newID
+			}
+		}
+	}
+	var remapReplies func(replies []SlideComment, parentNewID string)
+	remapReplies = func(replies []SlideComment, parentNewID string) {
+		for ri := range replies {
+			rep := &replies[ri]
+			oldRID := strings.TrimSpace(rep.ID)
+			newRID := allocUniqueGUID()
+			rep.ID = newRID
+			if oldRID != "" {
+				idMap[strings.ToUpper(oldRID)] = newRID
+			}
+			if pid := strings.TrimSpace(rep.ParentID); pid != "" {
+				if mapped, ok := idMap[strings.ToUpper(pid)]; ok {
+					rep.ParentID = mapped
+				} else {
+					rep.ParentID = parentNewID
+				}
+			} else {
+				rep.ParentID = parentNewID
+			}
+			rep.CreationID = ""
+			rep.rawAnchorXML = nil
+			rep.origAnchorSnap = ""
+			if len(rep.Replies) > 0 {
+				remapReplies(rep.Replies, newRID)
+			}
+		}
+	}
+	for i := range sl.Comments {
+		c := &sl.Comments[i]
+		if pid := strings.TrimSpace(c.ParentID); pid != "" {
+			if mapped, ok := idMap[strings.ToUpper(pid)]; ok {
+				c.ParentID = mapped
+			}
+		}
+		if len(c.Replies) > 0 {
+			remapReplies(c.Replies, c.ID)
+		}
 	}
 }
 
@@ -17190,21 +17346,9 @@ func (p *Presentation) DuplicateSlide(idx int) (*Slide, error) {
 		return nil, fmt.Errorf("%w: slide index %d out of [0,%d)", ErrOutOfRange, idx, len(p.Slides))
 	}
 	origPartSet := make(map[string]bool, len(p.Slides))
-	usedCommentIDs := make(map[string]bool)
 	presDir := pptxPartDirPrefix(cleanOPCPartPath(p.srcPresPath))
 	if presDir == "" {
 		presDir = "ppt/"
-	}
-	var collectCommentIDs func(list []SlideComment)
-	collectCommentIDs = func(list []SlideComment) {
-		for _, cm := range list {
-			if id := strings.TrimSpace(cm.ID); id != "" {
-				usedCommentIDs[strings.ToUpper(id)] = true
-			}
-			if len(cm.Replies) > 0 {
-				collectCommentIDs(cm.Replies)
-			}
-		}
 	}
 	for _, sl := range p.Slides {
 		if sl == nil {
@@ -17213,53 +17357,10 @@ func (p *Presentation) DuplicateSlide(idx int) (*Slide, error) {
 		if p.srcPkg != nil && sl.srcPartPath != "" {
 			origPartSet[normalizeOPCPartName(sl.srcPartPath)] = true
 		}
-		collectCommentIDs(sl.Comments)
-	}
-	allocUniqueGUID := func() string {
-		for {
-			cand := generateOPCItemUUID()
-			up := strings.ToUpper(cand)
-			if !usedCommentIDs[up] {
-				usedCommentIDs[up] = true
-				return cand
-			}
-		}
 	}
 	cloned := pptxCloneSlidePtr(p.Slides[idx])
 	pptxClearSlideSrcBindings(cloned)
-	if len(cloned.Comments) > 0 {
-		idMap := make(map[string]string, len(cloned.Comments))
-		for i := range cloned.Comments {
-			c := &cloned.Comments[i]
-			c.CreationID = ""
-			c.rawAnchorXML = nil
-			c.origAnchorSnap = ""
-			isModern := c.Threaded || len(c.Replies) > 0 || c.Status != "" || c.ParentID != "" || c.AnchorShapeID > 0 || c.HasTextAnchor || c.HasTableAnchor || c.UserID != "" || c.ProviderID != "" || len(c.Paragraphs) > 0 || len(c.Mentions) > 0 || pptxIsValidGUID(c.ID)
-			if isModern {
-				oldID := strings.TrimSpace(c.ID)
-				newID := allocUniqueGUID()
-				c.ID = newID
-				if oldID != "" {
-					idMap[strings.ToUpper(oldID)] = newID
-				}
-			}
-		}
-		for i := range cloned.Comments {
-			c := &cloned.Comments[i]
-			if pid := strings.TrimSpace(c.ParentID); pid != "" {
-				if mapped, ok := idMap[strings.ToUpper(pid)]; ok {
-					c.ParentID = mapped
-				}
-			}
-			for ri := range c.Replies {
-				c.Replies[ri].ID = allocUniqueGUID()
-				c.Replies[ri].ParentID = c.ID
-				c.Replies[ri].CreationID = ""
-				c.Replies[ri].rawAnchorXML = nil
-				c.Replies[ri].origAnchorSnap = ""
-			}
-		}
-	}
+	pptxReassignSlideCommentGUIDs(p, cloned)
 	dstIdx := idx + 1
 	p.Slides = append(p.Slides, nil)
 	copy(p.Slides[dstIdx+1:], p.Slides[dstIdx:])
@@ -17457,6 +17558,7 @@ func (p *Presentation) ImportSlide(src *Presentation, slideIdx int) (*Slide, err
 	srcSlide := src.Slides[slideIdx]
 	clonedSlide := pptxCloneSlidePtr(srcSlide)
 	pptxClearSlideSrcBindings(clonedSlide)
+	pptxReassignSlideCommentGUIDs(p, clonedSlide)
 	srcMaster, srcLayout := pptxFindSourceLayoutAndMaster(src, srcSlide)
 	if srcMaster != nil {
 		srcMasterWithTheme := pptxCloneSlideMasterPtr(srcMaster)
@@ -17520,17 +17622,46 @@ func (p *Presentation) MergePresentation(src *Presentation) error {
 		return ErrNilArgument
 	}
 	baseOffset := len(p.Slides)
+	srcPresDir := pptxPartDirPrefix(cleanOPCPartPath(src.srcPresPath))
+	if srcPresDir == "" {
+		srcPresDir = "ppt/"
+	}
+	dstPresDir := pptxPartDirPrefix(cleanOPCPartPath(p.srcPresPath))
+	if dstPresDir == "" {
+		dstPresDir = "ppt/"
+	}
 	srcPartToOldIdx := make(map[string]int, len(src.Slides))
+	srcBaseToOldIdx := make(map[string]int, len(src.Slides))
+	srcBaseDup := make(map[string]bool)
 	for i, sl := range src.Slides {
 		if sl != nil && sl.srcPartPath != "" {
-			srcPartToOldIdx[normalizeOPCPartName(sl.srcPartPath)] = i
+			cleanP := cleanOPCPartPath(sl.srcPartPath)
+			if normP := normalizeOPCPartName(cleanP); normP != "" {
+				srcPartToOldIdx[normP] = i
+				base := strings.ToLower(path.Base(cleanP))
+				if _, dup := srcBaseToOldIdx[base]; dup {
+					srcBaseDup[base] = true
+				} else {
+					srcBaseToOldIdx[base] = i
+				}
+			}
 		}
 	}
 	indexMap := make(map[int]int, len(src.Slides))
 	imported := make([]*Slide, 0, len(src.Slides))
+	importedOrigSlideParts := make([]string, 0, len(src.Slides))
+	importedOrigNotesParts := make([]string, 0, len(src.Slides))
 	for i := range src.Slides {
 		if src.Slides[i] == nil {
 			continue
+		}
+		origSlidePart := cleanOPCPartPath(src.Slides[i].srcPartPath)
+		if origSlidePart == "" {
+			origSlidePart = fmt.Sprintf("%sslides/slide%d.xml", srcPresDir, i+1)
+		}
+		origNotesPart := cleanOPCPartPath(src.Slides[i].notesPartPath)
+		if origNotesPart == "" {
+			origNotesPart = fmt.Sprintf("%snotesSlides/notesSlide%d.xml", srcPresDir, i+1)
 		}
 		sl, err := p.ImportSlide(src, i)
 		if err != nil {
@@ -17538,29 +17669,81 @@ func (p *Presentation) MergePresentation(src *Presentation) error {
 		}
 		indexMap[i] = len(p.Slides) - 1
 		imported = append(imported, sl)
+		importedOrigSlideParts = append(importedOrigSlideParts, origSlidePart)
+		importedOrigNotesParts = append(importedOrigNotesParts, origNotesPart)
 	}
-	remapMerged := func(uri string) (string, bool) {
-		oldIdx := -1
-		if idx, ok := srcPartToOldIdx[normalizeOPCPartName(uri)]; ok {
-			oldIdx = idx
-		} else if n, ok := pptxParseSlideIndexFromURI(uri); ok && n >= 1 && n <= len(src.Slides) {
-			oldIdx = n - 1
+	makeRemap := func(basePart string) func(string) (string, bool) {
+		return func(uri string) (string, bool) {
+			clean, style, isSlide := pptxNormalizeInternalSlideURI(uri)
+			if !isSlide {
+				return uri, true
+			}
+			oldIdx := -1
+			if norm := normalizeOPCPartName(uri); norm != "" {
+				if idx, ok := srcPartToOldIdx[norm]; ok {
+					oldIdx = idx
+				}
+			}
+			if oldIdx < 0 && basePart != "" {
+				if resolved := cleanOPCPartPath(pptxResolveOPCTarget(basePart, uri)); resolved != "" {
+					if idx, ok := srcPartToOldIdx[normalizeOPCPartName(resolved)]; ok {
+						oldIdx = idx
+					}
+				}
+			}
+			if oldIdx < 0 && style == "slides" {
+				if idx, ok := srcPartToOldIdx[normalizeOPCPartName(srcPresDir+clean)]; ok {
+					oldIdx = idx
+				}
+			}
+			if oldIdx < 0 {
+				base := strings.ToLower(path.Base(clean))
+				if idx, ok := srcBaseToOldIdx[base]; ok && !srcBaseDup[base] {
+					oldIdx = idx
+				}
+			}
+			if oldIdx < 0 {
+				if n, ok := pptxParseSlideIndexFromURI(uri); ok && n >= 1 && n <= len(src.Slides) {
+					oldIdx = n - 1
+				}
+			}
+			if oldIdx < 0 {
+				return uri, true
+			}
+			newIdx, ok := indexMap[oldIdx]
+			if !ok {
+				return "", false
+			}
+			targetFile := fmt.Sprintf("slide%d.xml", newIdx+1)
+			switch style {
+			case "../slides":
+				return "../slides/" + targetFile, true
+			case "./":
+				return "./" + targetFile, true
+			case "":
+				return targetFile, true
+			default:
+				if srcPresDir != dstPresDir && strings.EqualFold(style, strings.TrimSuffix(srcPresDir, "/")+"/slides") {
+					return strings.TrimSuffix(dstPresDir, "/") + "/slides/" + targetFile, true
+				}
+				return style + "/" + targetFile, true
+			}
 		}
-		if oldIdx < 0 {
-			return uri, true
-		}
-		newIdx, ok := indexMap[oldIdx]
-		if !ok {
-			return "", false
-		}
-		dir := path.Dir(cleanOPCPartPath(uri))
-		if dir != "" && dir != "." {
-			return fmt.Sprintf("%s/slide%d.xml", dir, newIdx+1), true
-		}
-		return fmt.Sprintf("slide%d.xml", newIdx+1), true
 	}
-	for _, sl := range imported {
-		pptxRewriteSlideJumps(sl, remapMerged)
+	for k, sl := range imported {
+		remapSlide := makeRemap(importedOrigSlideParts[k])
+		pptxRewriteSlideElementsJumpsInPlace(&sl.Elements, importedOrigSlideParts[k], remapSlide)
+		remapNotes := makeRemap(importedOrigNotesParts[k])
+		if len(sl.NotesElements) > 0 {
+			pptxRewriteSlideElementsJumpsInPlace(&sl.NotesElements, importedOrigNotesParts[k], remapNotes)
+		}
+		for pi := range sl.NotesParagraphs {
+			for ri := range sl.NotesParagraphs[pi].Runs {
+				r := &sl.NotesParagraphs[pi].Runs[ri]
+				pptxUpdateSlideActionJumpInPlace(&r.Action, &r.LinkURI, remapNotes)
+				pptxUpdateSlideActionJumpInPlace(&r.HoverAction, nil, remapNotes)
+			}
+		}
 	}
 	for _, sec := range src.Sections {
 		var mapped []int

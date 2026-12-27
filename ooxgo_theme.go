@@ -550,10 +550,17 @@ func DefaultTheme() *Theme {
 // 入参: data theme*.xml原始字节切片
 // 返回: *Theme 解析后的主题模型, error 解析或格式错误
 func ParseThemeXML(data []byte) (*Theme, error) {
+	return parseThemeXMLWithOpts(data)
+}
+
+// parseThemeXMLWithOpts 按可选MCE配置解析DrawingML theme*.xml字节为统一公开Theme模型
+// 入参: data theme*.xml原始字节切片, opts 可选MCE配置项
+// 返回: *Theme 解析后的主题模型, error 解析或格式错误
+func parseThemeXMLWithOpts(data []byte, opts ...mceOption) (*Theme, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, fmt.Errorf("%w: empty theme xml", ErrUnsupportedFormat)
 	}
-	processed, merr := preprocessMCEXML(data)
+	processed, merr := preprocessMCEXML(data, opts...)
 	if merr != nil {
 		return nil, merr
 	}
@@ -568,8 +575,10 @@ func ParseThemeXML(data []byte) (*Theme, error) {
 	if !hasTheme {
 		return nil, fmt.Errorf("%w: missing theme root element", ErrUnsupportedFormat)
 	}
-	td := parseTheme(processed)
-	td.RawXML = bytes.Clone(data)
+	td, err := parseThemeStrictPreprocessed(processed, data)
+	if err != nil {
+		return nil, err
+	}
 	return publicThemeFromData(td), nil
 }
 
@@ -644,19 +653,40 @@ func themeFontSpecFromCollection(fc dmlFontCollection) ThemeFontSpec {
 	return spec
 }
 
-// themeDataFromPublic 将公开Theme模型转换为包内渲染引擎使用的*themeData结构
+// themeDataCloneShallowColors 复制主题颜色与格式方案快照供差异比较使用
+// 入参: src 源主题数据指针
+// 返回: *themeData 颜色与格式方案独立快照
+func themeDataCloneShallowColors(src *themeData) *themeData {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.Colors = make(map[string]gfxgo.Color, len(src.Colors))
+	for k, v := range src.Colors {
+		cp.Colors[k] = v
+	}
+	cp.FmtScheme.FillStyles = append([]dmlFill(nil), src.FmtScheme.FillStyles...)
+	cp.FmtScheme.LineStyles = append([]dmlStroke(nil), src.FmtScheme.LineStyles...)
+	cp.FmtScheme.BgFillStyles = append([]dmlFill(nil), src.FmtScheme.BgFillStyles...)
+	return &cp
+}
+
+// themeDataFromPublicChecked 将公开Theme模型转换为包内*themeData并向上传播RawXML的MCE校验或深度超限错误
 // 入参: t 公开Theme模型指针（nil时返回默认Office主题）
-// 返回: *themeData 包内主题数据
-func themeDataFromPublic(t *Theme) *themeData {
+// 返回: *themeData 包内主题数据, error MCE校验或超限错误
+func themeDataFromPublicChecked(t *Theme) (*themeData, error) {
 	if t == nil {
-		return defaultTheme()
+		return defaultTheme(), nil
 	}
 	var origTD *themeData
 	var td *themeData
 	if len(t.RawXML) > 0 {
-		origTD = parseTheme(t.RawXML)
-		td = parseTheme(t.RawXML)
-		td.RawXML = bytes.Clone(t.RawXML)
+		parsed, err := parseThemeStrict(t.RawXML)
+		if err != nil {
+			return nil, err
+		}
+		origTD = themeDataCloneShallowColors(parsed)
+		td = parsed
 	} else {
 		td = defaultTheme()
 	}
@@ -708,7 +738,21 @@ func themeDataFromPublic(t *Theme) *themeData {
 	} else if t.ExtraColorSchemes != nil {
 		td.ExtraColorSchemes = nil
 	}
-	return td
+	return td, nil
+}
+
+// themeDataFromPublic 将公开Theme模型转换为包内渲染引擎使用的*themeData结构（RawXML MCE校验失败时丢弃非法RawXML并回退公开字段）
+// 入参: t 公开Theme模型指针（nil时返回默认Office主题）
+// 返回: *themeData 包内主题数据
+func themeDataFromPublic(t *Theme) *themeData {
+	td, err := themeDataFromPublicChecked(t)
+	if err == nil {
+		return td
+	}
+	cp := *t
+	cp.RawXML = nil
+	fallback, _ := themeDataFromPublicChecked(&cp)
+	return fallback
 }
 
 // publicThemeFromData 将包内*themeData结构深拷贝转换为公开Theme模型
@@ -2399,14 +2443,26 @@ func defaultTheme() *themeData {
 // 入参: data 主题XML原始字节
 // 返回: *themeData 解析后的主题数据, error MCE校验或超限错误
 func parseThemeStrict(data []byte) (*themeData, error) {
-	th := defaultTheme()
 	if len(data) == 0 {
-		return th, nil
+		return defaultTheme(), nil
 	}
-	th.RawXML = bytes.Clone(data)
 	processed, err := preprocessMCEXML(data)
 	if err != nil {
 		return nil, err
+	}
+	return parseThemeStrictPreprocessed(processed, data)
+}
+
+// parseThemeStrictPreprocessed 解析已完成MCE预处理的主题XML并保留原始RawXML
+// 入参: processed 已预处理的主题XML字节, origRaw 原始未预处理主题XML字节
+// 返回: *themeData 解析后的主题数据, error 解析错误
+func parseThemeStrictPreprocessed(processed, origRaw []byte) (*themeData, error) {
+	th := defaultTheme()
+	if len(origRaw) > 0 {
+		th.RawXML = bytes.Clone(origRaw)
+	}
+	if len(processed) == 0 {
+		return th, nil
 	}
 	sc := newXMLScanner(processed)
 	inTheme := false

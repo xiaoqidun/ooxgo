@@ -1971,6 +1971,7 @@ type docxRawChild struct {
 	img                   *WordImage
 	shape                 *WordShape
 	math                  *MathFormula
+	isMathPara            bool
 	ruby                  *WordRuby
 	chart                 *WordChart
 	smartArt              *WordSmartArt
@@ -7286,20 +7287,97 @@ func docxCellEffectivePadding(cell WordTableCell) (top, right, bottom, left floa
 	return top, right, bottom, left
 }
 
-// docxParseWordMath 从已位于<m:oMath>或<m:oMathPara>的xmlScanner捕获RawXML并解析完整MathFormula对象
-// 入参: sc XML扫描器
-// 返回: *MathFormula 数学公式对象指针
-func docxParseWordMath(sc *xmlScanner) *MathFormula {
-	if sc == nil || (sc.kind != xmlStart && sc.kind != xmlSelfClose) {
-		return nil
+// docxInjectParentNSForXML 若片段根开标签未声明活跃父级命名空间前缀则补全声明供独立MCE预处理使用
+// 入参: raw 元素原始XML字节, bindings 父级活跃命名空间绑定切片
+// 返回: []byte 补齐命名空间声明后的XML字节
+func docxInjectParentNSForXML(raw []byte, bindings []xmlNSBinding) []byte {
+	if len(raw) == 0 || len(bindings) == 0 {
+		return raw
 	}
+	trimmed := stripUTF8BOM(raw)
+	lt := bytes.IndexByte(trimmed, '<')
+	if lt < 0 {
+		return raw
+	}
+	gt := -1
+	var quote byte
+	for i := lt + 1; i < len(trimmed); i++ {
+		b := trimmed[i]
+		if quote != 0 {
+			if b == quote {
+				quote = 0
+			}
+			continue
+		}
+		if b == '"' || b == '\'' {
+			quote = b
+		} else if b == '>' {
+			gt = i
+			break
+		}
+	}
+	if gt < 0 {
+		return raw
+	}
+	openTag := trimmed[lt : gt+1]
+	active := make(map[string]string, len(bindings))
+	var order []string
+	for _, b := range bindings {
+		pfx := string(b.prefix)
+		uri := string(b.uri)
+		if pfx == "" || uri == "" {
+			continue
+		}
+		if _, ok := active[pfx]; !ok {
+			order = append(order, pfx)
+		}
+		active[pfx] = uri
+	}
+	var add bytes.Buffer
+	for _, pfx := range order {
+		attrKey := "xmlns:" + pfx + "="
+		if bytes.Contains(openTag, []byte(attrKey)) {
+			continue
+		}
+		add.WriteByte(' ')
+		add.WriteString(attrKey)
+		add.WriteByte('"')
+		writeXMLEscaped(&add, active[pfx])
+		add.WriteByte('"')
+	}
+	if add.Len() == 0 {
+		return raw
+	}
+	insPos := gt
+	if insPos > lt && trimmed[insPos-1] == '/' {
+		insPos--
+	}
+	out := make([]byte, 0, len(trimmed)+add.Len())
+	out = append(out, trimmed[:insPos]...)
+	out = append(out, add.Bytes()...)
+	out = append(out, trimmed[insPos:]...)
+	return out
+}
+
+// docxParseWordMathStrict 从已位于<m:oMath>或<m:oMathPara>的xmlScanner捕获RawXML、传播MCE错误并解析完整MathFormula对象
+// 入参: sc XML扫描器
+// 返回: *MathFormula 数学公式对象指针, error MCE校验或超限错误
+func docxParseWordMathStrict(sc *xmlScanner) (*MathFormula, error) {
+	if sc == nil || (sc.kind != xmlStart && sc.kind != xmlSelfClose) {
+		return nil, nil
+	}
+	nsSnap := append([]xmlNSBinding(nil), sc.nsStack...)
 	raw := sc.captureElementXML()
 	if len(raw) == 0 {
-		return nil
+		return nil, nil
 	}
-	node := parseOMMLBytes(raw)
+	parseRaw := docxInjectParentNSForXML(raw, nsSnap)
+	node, err := parseOMMLBytesStrict(parseRaw)
+	if err != nil {
+		return nil, err
+	}
 	if node == nil {
-		return nil
+		return nil, nil
 	}
 	return &MathFormula{
 		RawXML:     raw,
@@ -7308,7 +7386,18 @@ func docxParseWordMath(sc *xmlScanner) *MathFormula {
 		node:       node,
 		parsedRaw:  bytes.Clone(raw),
 		origRawXML: bytes.Clone(raw),
+	}, nil
+}
+
+// docxParseWordMath 从已位于<m:oMath>或<m:oMathPara>的xmlScanner捕获RawXML并解析完整MathFormula对象
+// 入参: sc XML扫描器
+// 返回: *MathFormula 数学公式对象指针
+func docxParseWordMath(sc *xmlScanner) *MathFormula {
+	mf, err := docxParseWordMathStrict(sc)
+	if err != nil {
+		return nil
 	}
+	return mf
 }
 
 // docxEnsureMathNode 按需从MathFormula.RawXML惰性解析内部OMML语法树节点
@@ -13843,30 +13932,64 @@ func docxReviewAuthorColor(author string) gfxgo.Color {
 	return palette[h%uint32(len(palette))]
 }
 
+// docxNormalizeBlockKind 统一归一化WordBlock块类型，当Kind为空时按非空负载字段自动推断规范类型名
+// 入参: blk 目标文档块
+// 返回: string 规范化后的块类型名("paragraph"/"table"/"sdt"/"altChunk"或原值)
+func docxNormalizeBlockKind(blk WordBlock) string {
+	switch strings.ToLower(strings.TrimSpace(blk.Kind)) {
+	case "paragraph":
+		return "paragraph"
+	case "table":
+		return "table"
+	case "sdt":
+		return "sdt"
+	case "altchunk":
+		return "altChunk"
+	}
+	if trimmed := strings.TrimSpace(blk.Kind); trimmed != "" {
+		return trimmed
+	}
+	switch {
+	case blk.Paragraph != nil:
+		return "paragraph"
+	case blk.Table != nil:
+		return "table"
+	case blk.SDT != nil:
+		return "sdt"
+	case blk.AltChunk != nil:
+		return "altChunk"
+	default:
+		return ""
+	}
+}
+
 // docxFlattenBlocks 递归透明展开块切片中的块级WordSDT内容控件供分页与受限容器排版使用
 // 入参: blocks 块列表
 // 返回: []WordBlock 展开后的扁平块列表
 func docxFlattenBlocks(blocks []WordBlock) []WordBlock {
-	hasNested := false
+	needCopy := false
 	for i := range blocks {
-		if (blocks[i].Kind == "sdt" && blocks[i].SDT != nil) || (blocks[i].Kind == "altChunk" && blocks[i].AltChunk != nil) {
-			hasNested = true
+		k := docxNormalizeBlockKind(blocks[i])
+		if (k == "sdt" && blocks[i].SDT != nil) || (k == "altChunk" && blocks[i].AltChunk != nil) || blocks[i].Kind != k {
+			needCopy = true
 			break
 		}
 	}
-	if !hasNested {
+	if !needCopy {
 		return blocks
 	}
 	out := make([]WordBlock, 0, len(blocks))
 	for _, blk := range blocks {
-		if blk.Kind == "sdt" && blk.SDT != nil {
+		k := docxNormalizeBlockKind(blk)
+		if k == "sdt" && blk.SDT != nil {
 			out = append(out, docxFlattenBlocks(blk.SDT.Blocks)...)
 			continue
 		}
-		if blk.Kind == "altChunk" && blk.AltChunk != nil {
+		if k == "altChunk" && blk.AltChunk != nil {
 			out = append(out, docxFlattenBlocks(blk.AltChunk.Blocks)...)
 			continue
 		}
+		blk.Kind = k
 		out = append(out, blk)
 	}
 	return out
@@ -15204,7 +15327,9 @@ func resolveDocumentForLayout(d *WordDocument) *WordDocument {
 	resolveBlocks = func(blocks []WordBlock, ls *memListState, tblCondP *WordParagraph, tblCondR *WordRun) {
 		for i := range blocks {
 			blk := &blocks[i]
-			switch blk.Kind {
+			k := docxNormalizeBlockKind(*blk)
+			blk.Kind = k
+			switch k {
 			case "paragraph":
 				if blk.Paragraph != nil {
 					resolvePara(blk.Paragraph, ls, tblCondP, tblCondR)
@@ -15231,6 +15356,10 @@ func resolveDocumentForLayout(d *WordDocument) *WordDocument {
 			case "sdt":
 				if blk.SDT != nil {
 					resolveBlocks(blk.SDT.Blocks, ls, tblCondP, tblCondR)
+				}
+			case "altChunk":
+				if blk.AltChunk != nil {
+					resolveBlocks(blk.AltChunk.Blocks, ls, tblCondP, tblCondR)
 				}
 			}
 		}
@@ -15266,7 +15395,7 @@ func docxApplyBlockRevision(blks []WordBlock, rev *WordRevision) {
 		return
 	}
 	for bi := range blks {
-		switch blks[bi].Kind {
+		switch docxNormalizeBlockKind(blks[bi]) {
 		case "paragraph":
 			if blks[bi].Paragraph != nil {
 				p := blks[bi].Paragraph
@@ -16492,7 +16621,7 @@ func (d *WordDocument) layoutScenesAndBookmarks(ctx context.Context, opts ...Rea
 // 入参: ctx 取消上下文, fonts 字体目录
 // 返回: []*PageScene 分页场景切片, []OutlineItem 大纲目录树, error 错误信息
 func (d *WordDocument) layout(ctx context.Context, fonts *fontCatalog) ([]*PageScene, []OutlineItem, error) {
-	scenes, outlines, _, err := d.layoutWithResult(ctx, fonts, true)
+	scenes, outlines, _, err := d.layoutWithResult(ctx, fonts, false)
 	return scenes, outlines, err
 }
 
@@ -17745,7 +17874,7 @@ func (p *docxProvider) extractTables(ctx context.Context) ([]ExtractedTable, err
 				return err
 			}
 			blk := &blocks[i]
-			switch blk.Kind {
+			switch docxNormalizeBlockKind(*blk) {
 			case "paragraph":
 				if blk.Paragraph != nil {
 					if err := walkRuns(locPrefix, sheetOrPage, blk.Paragraph.Runs, depth+1); err != nil {
@@ -17842,9 +17971,20 @@ func (p *docxProvider) extractTables(ctx context.Context) ([]ExtractedTable, err
 			case "altChunk":
 				if blk.AltChunk != nil {
 					expanded := blk.AltChunk.Blocks
-					if len(expanded) == 0 && len(blk.AltChunk.Data) > 0 && depth < docxMaxAltChunkDepth {
-						budget := int64(docxMaxAltChunkBytes)
-						expanded = docxExpandAltChunkDataWithLimit(blk.AltChunk.Data, blk.AltChunk.ContentType, blk.AltChunk.PartPath, depth, 0, &budget)
+					srcPkg := doc.srcPkg
+					if srcPkg == nil {
+						srcPkg = p.pkg
+					}
+					maxAltDepth := resolveOPCDepthLimit(srcPkg, docxMaxAltChunkDepth)
+					maxParseDepth := resolveOPCDepthLimit(srcPkg, docxMaxParseDepth)
+					if len(expanded) == 0 && len(blk.AltChunk.Data) > 0 && (maxAltDepth <= 0 || depth < maxAltDepth) {
+						subBudget := resolveOPCPartSubLimit(srcPkg, docxMaxAltChunkBytes)
+						var useBudget *int64
+						if subBudget > 0 {
+							b := subBudget
+							useBudget = &b
+						}
+						expanded = docxExpandAltChunkDataWithOptions(blk.AltChunk.Data, blk.AltChunk.ContentType, blk.AltChunk.PartPath, depth, 0, useBudget, maxAltDepth, maxParseDepth, srcPkg)
 					}
 					if len(expanded) > 0 {
 						if err := walkBlocks(locPrefix, sheetOrPage, expanded, depth+1); err != nil {
@@ -17982,7 +18122,11 @@ func (p *docxParser) parse() (*WordDocument, error) {
 	} else if p.strict && !p.pkg.hasPart(p.mainPart) {
 		return nil, fmt.Errorf("%w: strict missing officeDocument relationship and main part %q", ErrPartNotFound, p.mainPart)
 	}
-	p.props = p.pkg.properties()
+	props, perr := p.pkg.propertiesStrict()
+	if perr != nil {
+		return nil, perr
+	}
+	p.props = props
 	p.loadExtendedDocProps()
 	p.loadTheme()
 	p.loadSettings()
@@ -21895,7 +22039,9 @@ func (p *docxParser) parseBody(data []byte, part string) []*WordSection {
 				return true
 			}
 		case "oMathPara", "oMath":
-			if mp := docxParseWordMath(s); mp != nil {
+			mp, merr := docxParseWordMathStrict(s)
+			p.recordMCEErr(merr)
+			if mp != nil {
 				para := p.emptyParagraph(nil)
 				para.MathPara = mp
 				curBlocks = append(curBlocks, WordBlock{Kind: "paragraph", Paragraph: para})
@@ -22355,7 +22501,9 @@ func (p *docxParser) parseContainerBlocks(sc *xmlScanner, part string, tctx *doc
 				return true
 			}
 		case "oMathPara", "oMath":
-			if mp := docxParseWordMath(s); mp != nil {
+			mp, merr := docxParseWordMathStrict(s)
+			p.recordMCEErr(merr)
+			if mp != nil {
 				para := p.emptyParagraph(tctx)
 				para.MathPara = mp
 				blocks = append(blocks, WordBlock{Kind: "paragraph", Paragraph: para})
@@ -24158,17 +24306,17 @@ func (p *docxParser) parseInlineContainer(sc *xmlScanner, part, linkURI string, 
 				return true
 			}
 		case "oMathPara":
-			if mp := docxParseWordMath(s); mp != nil {
+			mp, merr := docxParseWordMathStrict(s)
+			p.recordMCEErr(merr)
+			if mp != nil {
 				mp.Display = true
-				if mathParaOut != nil {
-					*mathParaOut = mp
-				} else {
-					*rawRuns = append(*rawRuns, docxRawChild{math: mp, linkURI: linkURI})
-				}
+				*rawRuns = append(*rawRuns, docxRawChild{math: mp, isMathPara: true, linkURI: linkURI})
 				return true
 			}
 		case "oMath":
-			if m := docxParseWordMath(s); m != nil {
+			m, merr := docxParseWordMathStrict(s)
+			p.recordMCEErr(merr)
+			if m != nil {
 				m.Display = false
 				*rawRuns = append(*rawRuns, docxRawChild{
 					math:    m,
@@ -24384,6 +24532,10 @@ func (p *docxParser) parseParagraph(sc *xmlScanner, part string, tctx *docxTable
 	}
 	var mathPara *MathFormula
 	p.parseInlineContainer(sc, part, "", &rawRuns, &paraBookmarks, &mathPara, &directPPr, &sectBreak)
+	if mathPara == nil && len(rawRuns) == 1 && rawRuns[0].isMathPara && rawRuns[0].linkURI == "" && rawRuns[0].revision == nil && len(rawRuns[0].outerRevisions) == 0 && len(rawRuns[0].commentIDs) == 0 && len(rawRuns[0].bookmarks) == 0 && rawRuns[0].sdt == nil {
+		mathPara = rawRuns[0].math
+		rawRuns = nil
+	}
 	effP, baseR, markR, listLabel, fullListLabel, listSuff, listAlign, numRPr, picBullet, numID, ilvl := p.resolveParagraphHierarchy(directPPr, tctx)
 	align := effP.align
 	if align == "" {
@@ -26167,12 +26319,21 @@ func (e *docxLayoutEngine) resolveEffectiveHF(secIdx int, sec *WordSection, page
 		}
 		return nil
 	}
-	if sec.DifferentFirst && pageInSec == 0 {
+	if docxSectionTitlePg(*sec) && pageInSec == 0 {
 		hdr := pick(func(s *WordSection) *WordHeaderFooter { return s.FirstHeader }, func(s *WordSection) bool { return s.firstHeaderUnlinked })
 		ftr := pick(func(s *WordSection) *WordHeaderFooter { return s.FirstFooter }, func(s *WordSection) bool { return s.firstFooterUnlinked })
 		return hdr, ftr
 	}
-	if sec.DifferentOddEven && dispPage%2 == 0 {
+	evenEnabled := docxSectionEvenOdd(*sec)
+	if !evenEnabled {
+		for _, s := range e.sections {
+			if s != nil && docxSectionEvenOdd(*s) {
+				evenEnabled = true
+				break
+			}
+		}
+	}
+	if evenEnabled && dispPage%2 == 0 {
 		hdr := pick(func(s *WordSection) *WordHeaderFooter { return s.EvenHeader }, func(s *WordSection) bool { return s.evenHeaderUnlinked })
 		ftr := pick(func(s *WordSection) *WordHeaderFooter { return s.EvenFooter }, func(s *WordSection) bool { return s.evenFooterUnlinked })
 		return hdr, ftr
@@ -29148,7 +29309,8 @@ func (e *docxLayoutEngine) estimateBlockMinHeight(blk *WordBlock, availW float64
 	if blk == nil {
 		return 0
 	}
-	if blk.Kind == "paragraph" && blk.Paragraph != nil {
+	bKind := docxNormalizeBlockKind(*blk)
+	if bKind == "paragraph" && blk.Paragraph != nil {
 		p := blk.Paragraph
 		if p.PageBreakBefore {
 			return 0
@@ -29188,7 +29350,7 @@ func (e *docxLayoutEngine) estimateBlockMinHeight(blk *WordBlock, availW float64
 		}
 		return lines[0].height
 	}
-	if blk.Kind == "table" && blk.Table != nil && len(blk.Table.Rows) > 0 {
+	if bKind == "table" && blk.Table != nil && len(blk.Table.Rows) > 0 {
 		return e.estimateTableFirstRowHeight(blk.Table, availW)
 	}
 	return 0
@@ -32432,6 +32594,19 @@ func (e *docxLayoutEngine) tokenizeParagraph(p *WordParagraph) []docxInlineItem 
 		}
 		return &p.Runs[idx], idx
 	}
+	if p.MathPara != nil {
+		docxEnsureMathNode(p.MathPara)
+		if p.MathPara.node != nil {
+			mSz, mClr := e.paragraphDefaultMathStyle(p)
+			mpRun := &WordRun{FontSize: mSz, Color: mClr, Math: p.MathPara}
+			mNode := e.resolveOMMLNode(p.MathPara.node)
+			mw, mAsc, mDesc := measureOMMLWithProps(mNode, e.fonts, mSz, mClr, e.doc.MathProperties)
+			items = append(items, docxInlineItem{kind: docxInlineMath, run: mpRun, runIdx: -1, fontSize: mSz, width: mw, height: mAsc + mDesc, ascent: mAsc, descent: mDesc, mathNode: mNode})
+			if runCount > 0 {
+				items = append(items, docxInlineItem{kind: docxInlineBreak, run: mpRun, runIdx: -1, fontSize: mSz, ascent: mAsc, descent: mDesc})
+			}
+		}
+	}
 	for fi := 0; fi < runCount; {
 		r, ri := runAt(fi)
 		if !useFlat && !docxRunVisible(*r, revMode) {
@@ -32664,7 +32839,13 @@ func (e *docxLayoutEngine) tokenizeParagraph(p *WordParagraph) []docxInlineItem 
 			}
 			mNode := e.resolveOMMLNode(r.Math.node)
 			mw, mAsc, mDesc := measureOMMLWithProps(mNode, e.fonts, sz, docxEffectiveColor(r.Color), e.doc.MathProperties)
+			if r.Math.Display && len(items) > 0 && items[len(items)-1].kind != docxInlineBreak {
+				items = append(items, docxInlineItem{kind: docxInlineBreak, run: r, runIdx: ri, fontSize: sz, ascent: mAsc, descent: mDesc})
+			}
 			items = append(items, docxInlineItem{kind: docxInlineMath, run: r, runIdx: ri, fontSize: sz, width: mw, height: mAsc + mDesc, ascent: mAsc, descent: mDesc, mathNode: mNode})
+			if r.Math.Display && fi+1 < runCount {
+				items = append(items, docxInlineItem{kind: docxInlineBreak, run: r, runIdx: ri, fontSize: sz, ascent: mAsc, descent: mDesc})
+			}
 		}
 		if r.Ruby != nil {
 			sz := r.FontSize
@@ -35631,12 +35812,32 @@ func (e *docxLayoutEngine) emitLineElements(p *WordParagraph, ln docxLineBox, ba
 			i = j
 		case docxInlineMath:
 			mNode := cur.item.mathNode
-			if mNode == nil && cur.item.run.Math != nil {
+			if mNode == nil && cur.item.run != nil && cur.item.run.Math != nil {
 				mNode = e.resolveOMMLNode(cur.item.run.Math.node)
 			}
 			if mNode != nil {
+				mClr := gfxgo.Black
+				if cur.item.run != nil {
+					mClr = docxEffectiveColor(cur.item.run.Color)
+				}
 				mx := lineX0 + cur.x
-				me, _, _, _ := renderOMMLToSceneWithProps(mNode, e.fonts, mx, baseY, cur.item.fontSize, docxEffectiveColor(cur.item.run.Color), ln.availW, e.doc.MathProperties)
+				renderNode := mNode
+				renderMaxW := ln.availW
+				if mNode.Kind == ommlKindMathPara {
+					if len(ln.items) == 1 {
+						mx = baseX + p.IndentLeft
+						if renderMaxW <= 0 {
+							renderMaxW = cur.item.width
+						}
+					} else {
+						cp := *mNode
+						cp.JC = "left"
+						cp.HasJC = true
+						renderNode = &cp
+						renderMaxW = math.Max(cur.item.width, ln.availW-cur.x)
+					}
+				}
+				me, _, _, _ := renderOMMLToSceneWithProps(renderNode, e.fonts, mx, baseY, cur.item.fontSize, mClr, renderMaxW, e.doc.MathProperties)
 				elems = append(elems, me...)
 			}
 			i++
@@ -40130,6 +40331,7 @@ func (e *docxLayoutEngine) layoutFlowTable(tbl *WordTable, contentL, availW floa
 		return false
 	}
 	ri := 0
+	pendingFreshHeader := false
 	for ri < len(tbl.Rows) {
 		if rowHasPageBreakBefore(ri) && (pb.hasContent || len(curSlice) > 0) {
 			flushSlice()
@@ -40140,7 +40342,9 @@ func (e *docxLayoutEngine) layoutFlowTable(tbl *WordTable, contentL, availW floa
 			e.finishColumnRegion(pb)
 			pb = e.startPage(pb.secIdx, pb.sec)
 			remeasureForNewSpan()
+			avoidExcludesForRow(rowHeights[ri])
 			pageAvail = pb.maxY - pb.minY
+			pendingFreshHeader = false
 			if headerCount > 0 && ri >= headerCount && headerH < pageAvail-24.0 {
 				curSlice = append(curSlice, headerRows...)
 				curSliceH += headerH
@@ -40158,6 +40362,7 @@ func (e *docxLayoutEngine) layoutFlowTable(tbl *WordTable, contentL, availW floa
 				remeasureForNewSpan()
 				avoidExcludesForRow(rowHeights[ri])
 				pageAvail = pb.maxY - pb.minY
+				pendingFreshHeader = false
 				if headerCount > 0 && ri >= headerCount && headerH < pageAvail-24.0 {
 					curSlice = append(curSlice, headerRows...)
 					curSliceH += headerH
@@ -40230,7 +40435,9 @@ func (e *docxLayoutEngine) layoutFlowTable(tbl *WordTable, contentL, availW floa
 					return
 				}
 				remeasureForNewSpan()
+				avoidExcludesForRow(math.Max(headerH, rowHeights[ri]))
 				pageAvail = pb.maxY - pb.minY
+				pendingFreshHeader = false
 				if headerCount > 0 && ri >= headerCount && headerH < pageAvail-24.0 {
 					e.tableHeaderForSplit = true
 					he, hl, hs := e.emitTableSlice(tbl, tableID, colWidths, rowHeights, cellsByRow, headerRows, startX, pb.curY)
@@ -40241,9 +40448,11 @@ func (e *docxLayoutEngine) layoutFlowTable(tbl *WordTable, contentL, availW floa
 					pb.curY += headerH
 					pb.hasContent = true
 					justEmittedHeader = true
+					avoidExcludesForRow(math.Min(rowHeights[ri], 24.0))
 				}
 			}
-			if !justEmittedHeader && needSplitForHdrOnFresh && headerCount > 0 && ri >= headerCount && headerH < pageAvail-24.0 {
+			if !justEmittedHeader && (needSplitForHdrOnFresh || pendingFreshHeader) && headerCount > 0 && ri >= headerCount && headerH < pageAvail-24.0 {
+				avoidExcludesForRow(headerH)
 				e.tableHeaderForSplit = true
 				he, hl, hs := e.emitTableSlice(tbl, tableID, colWidths, rowHeights, cellsByRow, headerRows, startX, pb.curY)
 				e.tableHeaderForSplit = false
@@ -40253,7 +40462,9 @@ func (e *docxLayoutEngine) layoutFlowTable(tbl *WordTable, contentL, availW floa
 				pb.curY += headerH
 				pb.hasContent = true
 				justEmittedHeader = true
+				avoidExcludesForRow(math.Min(rowHeights[ri], 24.0))
 			}
+			pendingFreshHeader = false
 			states := make([]*docxCellSplitState, len(cellsByRow[ri]))
 			isLastRowOfVMerge := make([]bool, len(cellsByRow[ri]))
 			maxOverlongRowSpan := 1
@@ -40357,6 +40568,7 @@ func (e *docxLayoutEngine) layoutFlowTable(tbl *WordTable, contentL, availW floa
 					}
 					remeasureForNewSpan()
 					syncSplitStatesWidth()
+					avoidExcludesForRow(math.Max(headerH, math.Min(rowHeights[ri], 24.0)))
 					pageAvail = pb.maxY - pb.minY
 					justEmittedHeader = false
 					if headerCount > 0 && ri >= headerCount && headerH < pageAvail-24.0 {
@@ -40369,12 +40581,15 @@ func (e *docxLayoutEngine) layoutFlowTable(tbl *WordTable, contentL, availW floa
 						pb.curY += headerH
 						pb.hasContent = true
 						justEmittedHeader = true
+						avoidExcludesForRow(math.Min(rowHeights[ri], 24.0))
 					}
 					if firstPart {
 						fnReserve = estimateRowFootnotesHeight(pb, ri)
 					}
 					remH = pb.maxY - pb.curY - fnReserve
 				}
+				avoidExcludesForRow(math.Min(rowHeights[ri], 24.0))
+				remH = pb.maxY - pb.curY - fnReserve
 				sliceCapH := math.Max(remH, 24.0)
 				if hasOverlongVMerge && maxOverlongRowSpan > 1 && ri+1 < len(tbl.Rows) {
 					allLast := true
@@ -40438,6 +40653,7 @@ func (e *docxLayoutEngine) layoutFlowTable(tbl *WordTable, contentL, availW floa
 				}
 				remeasureForNewSpan()
 				syncSplitStatesWidth()
+				avoidExcludesForRow(math.Max(headerH, math.Min(rowHeights[ri], 24.0)))
 				pageAvail = pb.maxY - pb.minY
 				if headerCount > 0 && ri >= headerCount && headerH < pageAvail-24.0 {
 					e.tableHeaderForSplit = true
@@ -40449,10 +40665,18 @@ func (e *docxLayoutEngine) layoutFlowTable(tbl *WordTable, contentL, availW floa
 					pb.curY += headerH
 					pb.hasContent = true
 					justEmittedHeader = true
+					avoidExcludesForRow(math.Min(rowHeights[ri], 24.0))
 				}
 			}
 			ri++
 			continue
+		}
+		if pendingFreshHeader {
+			pendingFreshHeader = false
+			if headerCount > 0 && ri >= headerCount && headerH < pageAvail-24.0 {
+				curSlice = append(curSlice, headerRows...)
+				curSliceH += headerH
+			}
 		}
 		if (pb.hasContent || len(curSlice) > 0) && pb.curY+curSliceH+groupH+groupFnH > pb.maxY+0.5 {
 			flushSlice()
@@ -40472,7 +40696,8 @@ func (e *docxLayoutEngine) layoutFlowTable(tbl *WordTable, contentL, availW floa
 				if headerH+groupH <= pageAvail+0.5 {
 					curSlice = append(curSlice, headerRows...)
 					curSliceH += headerH
-				} else if groupEnd == ri+1 {
+				} else {
+					pendingFreshHeader = true
 					continue
 				}
 			}

@@ -68,7 +68,7 @@ var (
 // FontEmbedFormat 表示统一字体嵌入服务的目标容器格式
 type FontEmbedFormat uint8
 
-// FontEmbedOptions 配置统一字体子集化、TTC字面选择、GSUB闭包与容器混淆参数（零值即自动匹配TTC并默认开启子集化与GSUB闭包）
+// FontEmbedOptions 配置统一字体子集化、TTC字面选择、GSUB闭包、容器混淆与解包体积上限（零值自动匹配TTC并默认开启子集化与GSUB闭包；MaxTTCFaceBytes为0默认128MiB，负值不限）
 type FontEmbedOptions struct {
 	Family             string
 	Style              string
@@ -78,6 +78,7 @@ type FontEmbedOptions struct {
 	XORCompressEOT     bool
 	DisableSubset      bool
 	DisableGSUBClosure bool
+	MaxTTCFaceBytes    int64
 }
 
 // FontEmbedResult 描述统一字体子集化与容器封装后的产物字节及实际生效元数据
@@ -185,7 +186,7 @@ func SubsetFontForEmbed(ctx context.Context, data []byte, usedRunes map[rune]boo
 		workSFNT = sub
 		faceIdx = 0
 	} else if len(sfnt) >= 4 && string(sfnt[:4]) == "ttcf" {
-		single, eerr := fontEmbedExtractTTCFace(sfnt, faceIdx)
+		single, eerr := fontEmbedExtractTTCFaceWithLimit(sfnt, faceIdx, cfg.MaxTTCFaceBytes)
 		if eerr != nil {
 			return nil, eerr
 		}
@@ -1245,6 +1246,13 @@ func fontEmbedSFNTChecksum(b []byte) uint32 {
 // 入参: data TTC字体集合原始字节, faceIndex 目标零基字面索引
 // 返回: []byte 提取并重算校验和的单面SFNT字节, error 索引或表格式错误
 func fontEmbedExtractTTCFace(data []byte, faceIndex int) ([]byte, error) {
+	return fontEmbedExtractTTCFaceWithLimit(data, faceIndex, 0)
+}
+
+// fontEmbedExtractTTCFaceWithLimit 按可配置体积上限从TTC字体集合中提取指定零基索引字面（maxBytes为0默认128MiB，负值仅受SFNT格式uint32与系统int上限约束）
+// 入参: data TTC字体集合原始字节, faceIndex 目标零基字面索引, maxBytes 最大输出字节上限
+// 返回: []byte 提取并重算校验和的单面SFNT字节, error 索引、上限或表格式错误
+func fontEmbedExtractTTCFaceWithLimit(data []byte, faceIndex int, maxBytes int64) ([]byte, error) {
 	if len(data) < 12 || string(data[:4]) != "ttcf" {
 		return bytes.Clone(data), nil
 	}
@@ -1317,7 +1325,12 @@ func fontEmbedExtractTTCFace(data []byte, faceIndex int) ([]byte, error) {
 	rangeShift := numTables*16 - searchRange
 	headerLen := uint64(12) + uint64(numTables)*16
 	totalLen := headerLen
-	maxOut := min(uint64(fontEmbedMaxTTCFaceBytes), min(uint64(0xFFFFFFFF), uint64(math.MaxInt)))
+	maxOut := min(uint64(0xFFFFFFFF), uint64(math.MaxInt))
+	if maxBytes == 0 {
+		maxOut = min(uint64(fontEmbedMaxTTCFaceBytes), maxOut)
+	} else if maxBytes > 0 {
+		maxOut = min(uint64(maxBytes), maxOut)
+	}
 	for _, tag := range tags {
 		tLen := uint64(len(tables[tag]))
 		if tLen > 0xFFFFFFFF-3 {
@@ -1325,7 +1338,7 @@ func fontEmbedExtractTTCFace(data []byte, faceIndex int) ([]byte, error) {
 		}
 		padded := (tLen + 3) &^ 3
 		if padded > maxOut || totalLen > maxOut-padded {
-			return nil, fmt.Errorf("%w: SFNT output size exceeds limit", ErrInvalidArgument)
+			return nil, fmt.Errorf("%w: SFNT output size exceeds limit", ErrLimitExceeded)
 		}
 		totalLen += padded
 	}

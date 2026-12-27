@@ -411,6 +411,20 @@ func DetectEncryptionBytesContext(ctx context.Context, data []byte) (*Encryption
 	return DetectEncryptionContext(ctx, bytes.NewReader(data), int64(len(data)))
 }
 
+// readAtExact 从随机读取器精确读取填满buf并容忍读满末尾时同时返回io.EOF
+// 入参: r 随机读取器, buf 目标接收缓冲, off 读取起始偏移
+// 返回: error 读取或提前截断错误
+func readAtExact(r io.ReaderAt, buf []byte, off int64) error {
+	n, err := r.ReadAt(buf, off)
+	if err != nil && !(errors.Is(err, io.EOF) && n == len(buf)) {
+		return err
+	}
+	if n < len(buf) {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+
 // parseEncryptionInfoStream 仅解析MS-OFFCRYPTO EncryptionInfo流元数据而不执行解密
 // 入参: encInfo EncryptionInfo流原始字节
 // 返回: *EncryptionInfo 解析出的完整加密元数据, error 不支持的加密版本或结构错误
@@ -436,6 +450,24 @@ func parseEncryptionInfoStream(encInfo []byte) (*EncryptionInfo, error) {
 		if !isSupportedAgileCipher(cipherAlg, chaining, doc.KeyData.KeyBits, doc.KeyData.BlockSize) {
 			return nil, ErrUnsupportedFormat
 		}
+		kdSalt, err := base64.StdEncoding.DecodeString(strings.TrimSpace(doc.KeyData.SaltValue))
+		if err != nil || len(kdSalt) == 0 {
+			return nil, ErrUnsupportedFormat
+		}
+		if doc.DataIntegrity != nil {
+			if rawKey := strings.TrimSpace(doc.DataIntegrity.EncryptedHmacKey); rawKey != "" {
+				decKey, derr := base64.StdEncoding.DecodeString(rawKey)
+				if derr != nil || len(decKey) == 0 || len(decKey)%doc.KeyData.BlockSize != 0 {
+					return nil, ErrUnsupportedFormat
+				}
+			}
+			if rawVal := strings.TrimSpace(doc.DataIntegrity.EncryptedHmacValue); rawVal != "" {
+				decVal, derr := base64.StdEncoding.DecodeString(rawVal)
+				if derr != nil || len(decVal) == 0 || len(decVal)%doc.KeyData.BlockSize != 0 {
+					return nil, ErrUnsupportedFormat
+				}
+			}
+		}
 		var pwEncryptor *agileEncryptedKeyXML
 		certCount := 0
 		for i := range doc.KeyEncryptors {
@@ -447,6 +479,27 @@ func parseEncryptionInfoStream(encInfo []byte) (*EncryptionInfo, error) {
 				pwEncryptor = ke
 			} else if doc.KeyEncryptors[i].URI == offCryptoCertURI {
 				certCount++
+				if certCount > offCryptoMaxCertEncryptors {
+					return nil, ErrUnsupportedFormat
+				}
+				encKeyBytes, kerr := decodeBase64Flexible(ke.EncryptedKeyValue)
+				if kerr != nil || len(encKeyBytes) == 0 {
+					return nil, ErrUnsupportedFormat
+				}
+				hasCertDER := false
+				if ke.X509Certificate != nil {
+					certDER, cerr := decodeBase64Flexible(*ke.X509Certificate)
+					if cerr != nil || len(certDER) == 0 {
+						return nil, ErrUnsupportedFormat
+					}
+					hasCertDER = true
+				}
+				if ke.CertVerifier != nil {
+					cv, verr := decodeBase64Flexible(*ke.CertVerifier)
+					if verr != nil || len(cv) == 0 || !hasCertDER {
+						return nil, ErrUnsupportedFormat
+					}
+				}
 			}
 		}
 		if pwEncryptor == nil && certCount == 0 {
@@ -455,6 +508,23 @@ func parseEncryptionInfoStream(encInfo []byte) (*EncryptionInfo, error) {
 		spinCount := 0
 		if pwEncryptor != nil {
 			if pwEncryptor.SpinCount < 0 || pwEncryptor.SpinCount > offCryptoMaxSpinCount {
+				return nil, ErrUnsupportedFormat
+			}
+			if _, _, err := offCryptoHashFunc(pwEncryptor.HashAlgorithm); err != nil {
+				return nil, err
+			}
+			if !isSupportedAgileCipher(pwEncryptor.CipherAlgorithm, strings.TrimSpace(pwEncryptor.CipherChaining), pwEncryptor.KeyBits, pwEncryptor.BlockSize) {
+				return nil, ErrUnsupportedFormat
+			}
+			keSalt, serr := base64.StdEncoding.DecodeString(strings.TrimSpace(pwEncryptor.SaltValue))
+			if serr != nil || len(keSalt) == 0 {
+				return nil, ErrUnsupportedFormat
+			}
+			encVHI, err1 := base64.StdEncoding.DecodeString(strings.TrimSpace(pwEncryptor.EncryptedVerifierHashInput))
+			encVHV, err2 := base64.StdEncoding.DecodeString(strings.TrimSpace(pwEncryptor.EncryptedVerifierHashValue))
+			encEKV, err3 := base64.StdEncoding.DecodeString(strings.TrimSpace(pwEncryptor.EncryptedKeyValue))
+			bs := pwEncryptor.BlockSize
+			if err1 != nil || err2 != nil || err3 != nil || len(encVHI) == 0 || len(encVHV) == 0 || len(encEKV) == 0 || len(encVHI)%bs != 0 || len(encVHV)%bs != 0 || len(encEKV)%bs != 0 {
 				return nil, ErrUnsupportedFormat
 			}
 			spinCount = int(pwEncryptor.SpinCount)
@@ -478,10 +548,11 @@ func parseEncryptionInfoStream(encInfo []byte) (*EncryptionInfo, error) {
 			return nil, ErrUnsupportedFormat
 		}
 		hdrSize := uint64(binary.LittleEndian.Uint32(encInfo[8:12]))
-		if hdrSize < 32 || 12+hdrSize > uint64(len(encInfo)) {
+		verOff64 := 12 + hdrSize
+		if hdrSize < 32 || verOff64 > uint64(len(encInfo)) {
 			return nil, ErrUnsupportedFormat
 		}
-		hdr := encInfo[12 : 12+hdrSize]
+		hdr := encInfo[12:int(verOff64)]
 		algID := binary.LittleEndian.Uint32(hdr[8:12])
 		algHash := binary.LittleEndian.Uint32(hdr[12:16])
 		keyBits := int(binary.LittleEndian.Uint32(hdr[16:20]))
@@ -489,6 +560,13 @@ func parseEncryptionInfoStream(encInfo []byte) (*EncryptionInfo, error) {
 			return nil, ErrUnsupportedFormat
 		}
 		if algID == offCryptoAlgRC4 || (algID == 0 && flags&offCryptoFlagAES == 0 && flags&offCryptoFlagCryptoAPI != 0) {
+			if verOff64+60 > uint64(len(encInfo)) {
+				return nil, ErrUnsupportedFormat
+			}
+			ver := encInfo[int(verOff64):]
+			if binary.LittleEndian.Uint32(ver[0:4]) != 16 || binary.LittleEndian.Uint32(ver[36:40]) != 20 {
+				return nil, ErrUnsupportedFormat
+			}
 			if keyBits == 0 {
 				keyBits = 40
 			}
@@ -504,6 +582,13 @@ func parseEncryptionInfoStream(encInfo []byte) (*EncryptionInfo, error) {
 				PasswordProtected:    true,
 				CertificateProtected: false,
 			}, nil
+		}
+		if verOff64+72 > uint64(len(encInfo)) {
+			return nil, ErrUnsupportedFormat
+		}
+		ver := encInfo[int(verOff64):]
+		if binary.LittleEndian.Uint32(ver[0:4]) != 16 || binary.LittleEndian.Uint32(ver[36:40]) != 20 {
+			return nil, ErrUnsupportedFormat
 		}
 		if keyBits == 0 {
 			switch algID {
@@ -571,29 +656,44 @@ func resolveCFBMaxEntries(limits ContainerLimits) int {
 	return opcMaxEntries
 }
 
-// validateOPCStreamLimits 校验解密后或透传输出流的字节上限及ZIP/OPC容器限额
+// validateOPCStreamLimits 校验解密后或透传输出流的显式字节上限及ZIP/OPC容器限额（未显式配置正值字段不额外套用默认拦截）
 // 入参: ra 目标数据随机读取器, size 数据总字节数, limits 容器安全限额配置
 // 返回: error 超出限额或ZIP结构非法错误
 func validateOPCStreamLimits(ra io.ReaderAt, size int64, limits ContainerLimits) error {
-	maxReaderTotal := resolveContainerLimit(limits.MaxReaderTotalBytes, openReaderMaxTotalBytes)
-	if maxReaderTotal > 0 && size > maxReaderTotal {
-		return fmt.Errorf("%w: stream size %d exceeds reader limit %d", ErrLimitExceeded, size, maxReaderTotal)
+	if limits.MaxReaderTotalBytes > 0 && size > limits.MaxReaderTotalBytes {
+		return fmt.Errorf("%w: stream size %d exceeds reader limit %d", ErrLimitExceeded, size, limits.MaxReaderTotalBytes)
 	}
 	if limits.MaxTotalBytes > 0 && size > limits.MaxTotalBytes {
 		return fmt.Errorf("%w: stream size %d exceeds total limit %d", ErrLimitExceeded, size, limits.MaxTotalBytes)
 	}
-	hasOPCLimits := limits.MaxEntries != 0 || limits.MaxPartBytes != 0 || limits.MaxTotalBytes != 0 || limits.MaxStreamPartBytes != 0 || limits.MaxRelsBytes != 0
+	hasOPCLimits := limits.MaxEntries > 0 || limits.MaxPartBytes > 0 || limits.MaxTotalBytes > 0 || limits.MaxStreamPartBytes > 0 || limits.MaxRelsBytes > 0
 	if !hasOPCLimits || ra == nil || size < 4 {
 		return nil
 	}
 	var magic [4]byte
-	if _, err := ra.ReadAt(magic[:], 0); err != nil {
+	if err := readAtExact(ra, magic[:], 0); err != nil {
 		return nil
 	}
 	if !(magic[0] == 'P' && magic[1] == 'K' && ((magic[2] == 0x03 && magic[3] == 0x04) || (magic[2] == 0x05 && magic[3] == 0x06))) {
 		return nil
 	}
-	pkg, err := openOPCWithLimits(ra, size, limits)
+	effLimits := limits
+	if effLimits.MaxEntries == 0 {
+		effLimits.MaxEntries = -1
+	}
+	if effLimits.MaxPartBytes == 0 {
+		effLimits.MaxPartBytes = -1
+	}
+	if effLimits.MaxTotalBytes == 0 {
+		effLimits.MaxTotalBytes = -1
+	}
+	if effLimits.MaxStreamPartBytes == 0 {
+		effLimits.MaxStreamPartBytes = -1
+	}
+	if effLimits.MaxRelsBytes == 0 {
+		effLimits.MaxRelsBytes = -1
+	}
+	pkg, err := openOPCWithLimits(ra, size, effLimits)
 	if err != nil {
 		if errors.Is(err, ErrLimitExceeded) || errors.Is(err, ErrUnsupportedFormat) {
 			return err
@@ -607,18 +707,21 @@ func validateOPCStreamLimits(ra io.ReaderAt, size int64, limits ContainerLimits)
 			continue
 		}
 		uSize := f.UncompressedSize64
-		if pkg.maxPartBytes > 0 && uSize > uint64(pkg.maxPartBytes) {
-			return fmt.Errorf("%w: opc part %q size %d exceeds limit %d", ErrLimitExceeded, name, uSize, pkg.maxPartBytes)
+		if limits.MaxPartBytes > 0 && uSize > uint64(limits.MaxPartBytes) {
+			return fmt.Errorf("%w: opc part %q size %d exceeds limit %d", ErrLimitExceeded, name, uSize, limits.MaxPartBytes)
 		}
-		if pkg.maxTotalBytes > 0 {
-			if uSize > math.MaxUint64-sumTotal || sumTotal+uSize > uint64(pkg.maxTotalBytes) {
-				return fmt.Errorf("%w: opc total decompressed size exceeds limit %d", ErrLimitExceeded, pkg.maxTotalBytes)
+		if limits.MaxStreamPartBytes > 0 && uSize > uint64(limits.MaxStreamPartBytes) {
+			return fmt.Errorf("%w: opc stream part %q size %d exceeds limit %d", ErrLimitExceeded, name, uSize, limits.MaxStreamPartBytes)
+		}
+		if limits.MaxTotalBytes > 0 {
+			if uSize > math.MaxUint64-sumTotal || sumTotal+uSize > uint64(limits.MaxTotalBytes) {
+				return fmt.Errorf("%w: opc total decompressed size exceeds limit %d", ErrLimitExceeded, limits.MaxTotalBytes)
 			}
 			sumTotal += uSize
 		}
-		if pkg.maxRelsBytes > 0 && strings.HasSuffix(strings.ToLower(name), ".rels") {
-			if uSize > math.MaxUint64-sumRels || sumRels+uSize > uint64(pkg.maxRelsBytes) {
-				return fmt.Errorf("%w: opc rels decompressed size exceeds limit %d", ErrLimitExceeded, pkg.maxRelsBytes)
+		if limits.MaxRelsBytes > 0 && strings.HasSuffix(strings.ToLower(name), ".rels") {
+			if uSize > math.MaxUint64-sumRels || sumRels+uSize > uint64(limits.MaxRelsBytes) {
+				return fmt.Errorf("%w: opc rels decompressed size exceeds limit %d", ErrLimitExceeded, limits.MaxRelsBytes)
 			}
 			sumRels += uSize
 		}
@@ -707,9 +810,8 @@ func DecryptStreamContext(ctx context.Context, dst io.Writer, src io.ReaderAt, s
 		clear(cfg.password)
 		cfg.password = nil
 	}()
-	maxReaderTotal := resolveContainerLimit(cfg.limits.MaxReaderTotalBytes, openReaderMaxTotalBytes)
-	if maxReaderTotal > 0 && size > maxReaderTotal {
-		return nil, fmt.Errorf("%w: decrypt input size %d exceeds limit %d", ErrLimitExceeded, size, maxReaderTotal)
+	if cfg.limits.MaxReaderTotalBytes > 0 && size > cfg.limits.MaxReaderTotalBytes {
+		return nil, fmt.Errorf("%w: decrypt input size %d exceeds limit %d", ErrLimitExceeded, size, cfg.limits.MaxReaderTotalBytes)
 	}
 	enc, err := isEncryptedCFBContextWithLimits(ctx, src, size, cfg.limits)
 	if err != nil {
@@ -1002,11 +1104,13 @@ func extractIRMXMLFromStreamContext(ctx context.Context, cfb *cfbReader, name st
 		return "", nil
 	}
 	scanCap := irmMaxStreamScanBytes
-	if maxScan > 0 && maxScan < scanCap {
+	if maxScan < 0 {
+		scanCap = sz
+	} else if maxScan > 0 {
 		scanCap = maxScan
 	}
 	limit := sz
-	if limit > scanCap {
+	if scanCap > 0 && limit > scanCap {
 		limit = scanCap
 	}
 	if limit <= irmLicenseDirectReadLimit && uint64(limit) <= uint64(math.MaxInt) {
@@ -1115,10 +1219,10 @@ func extractIRMXMLFromStreamContext(ctx context.Context, cfb *cfbReader, name st
 	return extractIRMXMLFragment(frag[:n]), nil
 }
 
-// detectIRMCFBContext 携带上下文检查已打开的MS-CFB复合文件是否包含IRM/DRM保护并按安全上限提取发布许可元数据
-// 入参: ctx 取消上下文, cfb 已打开的MS-CFB只读解析器
+// detectIRMCFBContext 携带上下文检查已打开的MS-CFB复合文件是否包含IRM/DRM保护并按可选扫描上限提取发布许可元数据
+// 入参: ctx 取消上下文, cfb 已打开的MS-CFB只读解析器, maxScan 可选单流最大扫描字节数（<0不限，0采用默认安全上限）
 // 返回: *IRMInfo 识别到的IRM元数据, bool 是否为IRM保护文档, error 上下文取消错误
-func detectIRMCFBContext(ctx context.Context, cfb *cfbReader) (*IRMInfo, bool, error) {
+func detectIRMCFBContext(ctx context.Context, cfb *cfbReader, maxScan ...int64) (*IRMInfo, bool, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
@@ -1126,6 +1230,19 @@ func detectIRMCFBContext(ctx context.Context, cfb *cfbReader) (*IRMInfo, bool, e
 	}
 	if cfb == nil {
 		return nil, false, nil
+	}
+	var scanLimit int64
+	if len(maxScan) > 0 {
+		scanLimit = maxScan[0]
+	}
+	primaryLimit := irmMaxStreamScanBytes
+	drmContentLimit := irmDRMContentPrefixLimit
+	if scanLimit < 0 {
+		primaryLimit = -1
+		drmContentLimit = -1
+	} else if scanLimit > 0 {
+		primaryLimit = scanLimit
+		drmContentLimit = scanLimit
 	}
 	var info IRMInfo
 	isIRM := false
@@ -1190,7 +1307,7 @@ func detectIRMCFBContext(ctx context.Context, cfb *cfbReader) (*IRMInfo, bool, e
 	}
 	info.Protected = true
 	if primaryPath != "" {
-		lic, cerr := extractIRMXMLFromStreamContext(ctx, cfb, primaryPath, irmMaxStreamScanBytes)
+		lic, cerr := extractIRMXMLFromStreamContext(ctx, cfb, primaryPath, primaryLimit)
 		if cerr != nil {
 			return nil, false, cerr
 		}
@@ -1200,7 +1317,7 @@ func detectIRMCFBContext(ctx context.Context, cfb *cfbReader) (*IRMInfo, bool, e
 		}
 	}
 	if info.PublishLicense == "" && drmDataSpacePath != "" {
-		lic, cerr := extractIRMXMLFromStreamContext(ctx, cfb, drmDataSpacePath, irmMaxStreamScanBytes)
+		lic, cerr := extractIRMXMLFromStreamContext(ctx, cfb, drmDataSpacePath, primaryLimit)
 		if cerr != nil {
 			return nil, false, cerr
 		}
@@ -1210,7 +1327,7 @@ func detectIRMCFBContext(ctx context.Context, cfb *cfbReader) (*IRMInfo, bool, e
 		}
 	}
 	if info.PublishLicense == "" && drmContentPath != "" {
-		lic, cerr := extractIRMXMLFromStreamContext(ctx, cfb, drmContentPath, irmDRMContentPrefixLimit)
+		lic, cerr := extractIRMXMLFromStreamContext(ctx, cfb, drmContentPath, drmContentLimit)
 		if cerr != nil {
 			return nil, false, cerr
 		}
@@ -1220,7 +1337,7 @@ func detectIRMCFBContext(ctx context.Context, cfb *cfbReader) (*IRMInfo, bool, e
 		}
 	}
 	if info.PublishLicense == "" && hasEncInfo {
-		lic, cerr := extractIRMXMLFromStreamContext(ctx, cfb, "EncryptionInfo", irmMaxStreamScanBytes)
+		lic, cerr := extractIRMXMLFromStreamContext(ctx, cfb, "EncryptionInfo", primaryLimit)
 		if cerr != nil {
 			return nil, false, cerr
 		}
@@ -1274,7 +1391,13 @@ func isEncryptedCFBContextWithLimits(ctx context.Context, r io.ReaderAt, size in
 	if maxEntries := resolveCFBMaxEntries(limits); maxEntries > 0 && len(cfb.byName) > maxEntries {
 		return false, fmt.Errorf("%w: cfb stream count %d exceeds limit %d", ErrLimitExceeded, len(cfb.byName), maxEntries)
 	}
-	if irmInfo, isIRM, ierr := detectIRMCFBContext(ctx, cfb); ierr != nil {
+	irmMaxScan := int64(0)
+	if limits.MaxPartBytes < 0 {
+		irmMaxScan = -1
+	} else if limits.MaxPartBytes > 0 {
+		irmMaxScan = limits.MaxPartBytes
+	}
+	if irmInfo, isIRM, ierr := detectIRMCFBContext(ctx, cfb, irmMaxScan); ierr != nil {
 		return false, ierr
 	} else if isIRM {
 		return true, &irmProtectedError{info: irmInfo}
@@ -1301,17 +1424,23 @@ func decryptOOXMLWithKeyContextWithLimits(ctx context.Context, r io.ReaderAt, si
 	if maxEntries := resolveCFBMaxEntries(limits); maxEntries > 0 && len(cfb.byName) > maxEntries {
 		return nil, 0, nil, fmt.Errorf("%w: cfb stream count %d exceeds limit %d", ErrLimitExceeded, len(cfb.byName), maxEntries)
 	}
-	if irmInfo, isIRM, ierr := detectIRMCFBContext(ctx, cfb); ierr != nil {
+	irmMaxScan := int64(0)
+	if limits.MaxPartBytes < 0 {
+		irmMaxScan = -1
+	} else if limits.MaxPartBytes > 0 {
+		irmMaxScan = limits.MaxPartBytes
+	}
+	if irmInfo, isIRM, ierr := detectIRMCFBContext(ctx, cfb, irmMaxScan); ierr != nil {
 		return nil, 0, nil, ierr
 	} else if isIRM {
 		return nil, 0, nil, &irmProtectedError{info: irmInfo}
 	}
-	encInfoLimit := offCryptoMaxEncInfoSize
-	if limits.MaxPartBytes > 0 && limits.MaxPartBytes < encInfoLimit {
-		encInfoLimit = limits.MaxPartBytes
-	}
-	if limits.MaxReaderMemoryBytes > 0 && limits.MaxReaderMemoryBytes < encInfoLimit {
+	encInfoLimit := resolveSubPartLimit(limits.MaxPartBytes, offCryptoMaxEncInfoSize)
+	if limits.MaxReaderMemoryBytes > 0 && (encInfoLimit == 0 || limits.MaxReaderMemoryBytes < encInfoLimit) {
 		encInfoLimit = limits.MaxReaderMemoryBytes
+	}
+	if encInfoLimit <= 0 {
+		encInfoLimit = math.MaxInt64
 	}
 	encInfo, err := cfb.readStreamLimited("EncryptionInfo", encInfoLimit)
 	if err != nil {
@@ -1806,9 +1935,6 @@ func decryptAgileOOXMLWithKey(ctx context.Context, xmlRaw []byte, pkgRA io.Reade
 			return nil, 0, nil, err
 		}
 	}
-	if int64(len(xmlRaw)) > offCryptoMaxEncInfoSize {
-		return nil, 0, nil, ErrUnsupportedFormat
-	}
 	trimmed := bytes.TrimRight(xmlRaw, "\x00")
 	var doc agileEncryptionXML
 	if err := xml.Unmarshal(trimmed, &doc); err != nil {
@@ -1853,7 +1979,7 @@ func decryptAgileOOXMLWithKey(ctx context.Context, xmlRaw []byte, pkgRA io.Reade
 			}
 		}
 		var szHdr [8]byte
-		if _, err := pkgRA.ReadAt(szHdr[:], 0); err != nil {
+		if err := readAtExact(pkgRA, szHdr[:], 0); err != nil {
 			return nil, 0, nil, err
 		}
 		rawPlainSize := binary.LittleEndian.Uint64(szHdr[:])
@@ -2165,7 +2291,7 @@ func decryptAgileCertKey(ctx context.Context, certEncryptors []*agileEncryptedKe
 							bs := doc.KeyData.BlockSize
 							if pkgSize >= int64(8+bs) {
 								hdrBlk := make([]byte, bs)
-								if n, rerr := pkgRA.ReadAt(hdrBlk, 8); rerr == nil && n == bs {
+								if readAtExact(pkgRA, hdrBlk, 8) == nil {
 									var idx0 [4]byte
 									iv := agileDeriveIV(kdHashNew, kdSalt, idx0[:], bs)
 									if strings.TrimSpace(doc.KeyData.CipherChaining) == "ChainingModeCFB" {
@@ -2173,7 +2299,7 @@ func decryptAgileCertKey(ctx context.Context, certEncryptors []*agileEncryptedKe
 									} else {
 										cipher.NewCBCDecrypter(block, iv).CryptBlocks(hdrBlk, hdrBlk)
 									}
-									if len(hdrBlk) >= 4 && hdrBlk[0] == 'P' && hdrBlk[1] == 'K' && (hdrBlk[2] == 0x03 && hdrBlk[3] == 0x04 || hdrBlk[2] == 0x05 && hdrBlk[3] == 0x06) {
+									if len(hdrBlk) >= 4 && hdrBlk[0] == 'P' && hdrBlk[1] == 'K' && ((hdrBlk[2] == 0x03 && hdrBlk[3] == 0x04) || (hdrBlk[2] == 0x05 && hdrBlk[3] == 0x06)) {
 										keyConfirmed = true
 									}
 								}
@@ -2192,7 +2318,7 @@ func decryptAgileCertKey(ctx context.Context, certEncryptors []*agileEncryptedKe
 				bs := doc.KeyData.BlockSize
 				if pkgSize >= int64(8+bs) {
 					hdrBlk := make([]byte, bs)
-					if n, rerr := pkgRA.ReadAt(hdrBlk, 8); rerr == nil && n == bs {
+					if readAtExact(pkgRA, hdrBlk, 8) == nil {
 						var idx0 [4]byte
 						iv := agileDeriveIV(kdHashNew, kdSalt, idx0[:], bs)
 						if strings.TrimSpace(doc.KeyData.CipherChaining) == "ChainingModeCFB" {
@@ -2200,7 +2326,7 @@ func decryptAgileCertKey(ctx context.Context, certEncryptors []*agileEncryptedKe
 						} else {
 							cipher.NewCBCDecrypter(block, iv).CryptBlocks(hdrBlk, hdrBlk)
 						}
-						isZIP := len(hdrBlk) >= 4 && hdrBlk[0] == 'P' && hdrBlk[1] == 'K' && hdrBlk[2] == 0x03 && hdrBlk[3] == 0x04
+						isZIP := len(hdrBlk) >= 4 && hdrBlk[0] == 'P' && hdrBlk[1] == 'K' && ((hdrBlk[2] == 0x03 && hdrBlk[3] == 0x04) || (hdrBlk[2] == 0x05 && hdrBlk[3] == 0x06))
 						clear(hdrBlk)
 						if isZIP {
 							clear(fallbackKey)
@@ -2377,7 +2503,7 @@ func decryptStandardOOXML(ctx context.Context, encInfo []byte, pkgRA io.ReaderAt
 		return nil, 0, nil, ErrInvalidPassword
 	}
 	var szHdr [8]byte
-	if _, err := pkgRA.ReadAt(szHdr[:], 0); err != nil {
+	if err := readAtExact(pkgRA, szHdr[:], 0); err != nil {
 		return nil, 0, nil, err
 	}
 	rawPlainSize := binary.LittleEndian.Uint64(szHdr[:])
@@ -2469,7 +2595,7 @@ func decryptRC4CryptoAPIOOXML(ctx context.Context, encInfo []byte, pkgRA io.Read
 		return nil, 0, nil, ErrInvalidPassword
 	}
 	var szHdr [8]byte
-	if _, err := pkgRA.ReadAt(szHdr[:], 0); err != nil {
+	if err := readAtExact(pkgRA, szHdr[:], 0); err != nil {
 		clear(hFinal)
 		return nil, 0, nil, err
 	}
@@ -2533,7 +2659,7 @@ func decryptBinaryRC4OOXML(encInfo []byte, pkgRA io.ReaderAt, pkgSize int64, pas
 		return nil, 0, nil, ErrInvalidPassword
 	}
 	var szHdr [8]byte
-	if _, err := pkgRA.ReadAt(szHdr[:], 0); err != nil {
+	if err := readAtExact(pkgRA, szHdr[:], 0); err != nil {
 		clear(keyBase)
 		return nil, 0, nil, err
 	}

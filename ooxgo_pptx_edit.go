@@ -819,6 +819,14 @@ func pptxRecalculateElementAutoFit(el *SlideElement, fonts *fontCatalog) (float6
 	if el.HasExplicitTextPadding || el.TextPadding != [4]float64{} {
 		padT, padR, padB, padL = el.TextPadding[0], el.TextPadding[1], el.TextPadding[2], el.TextPadding[3]
 	}
+	if el.TextVert == "vert" || el.TextVert == "vert270" {
+		boxW, boxH = boxH, boxW
+		if el.TextVert == "vert" {
+			padT, padR, padB, padL = padR, padB, padL, padT
+		} else {
+			padT, padR, padB, padL = padL, padT, padR, padB
+		}
+	}
 	innerW := math.Max(boxW-padL-padR, 1.0)
 	innerH := math.Max(boxH-padT-padB, 1.0)
 	wrap := true

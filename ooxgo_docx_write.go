@@ -406,6 +406,7 @@ type docxWriterState struct {
 	wroteThemePart      bool
 	wroteFontTable      bool
 	wroteGlossaryPart   bool
+	glossaryPart        string
 	wroteCustomXMLParts map[string]bool
 }
 
@@ -2477,7 +2478,7 @@ func docxScanBlockSpanEnds(blocks []WordBlock, expandComments func([]int) []int)
 	walk = func(blks []WordBlock) {
 		for i := range blks {
 			blk := &blks[i]
-			switch blk.Kind {
+			switch docxNormalizeBlockKind(*blk) {
 			case "paragraph":
 				if blk.Paragraph == nil {
 					continue
@@ -5865,7 +5866,7 @@ func docxCollectAllSDTs(d *WordDocument) []*WordSDT {
 	walkBlocks = func(blks []WordBlock) {
 		for i := range blks {
 			blk := &blks[i]
-			switch blk.Kind {
+			switch docxNormalizeBlockKind(*blk) {
 			case "paragraph":
 				if blk.Paragraph != nil {
 					walkRuns(blk.Paragraph.Runs)
@@ -6128,7 +6129,7 @@ func docxMergeFieldsInBlocks(blocks []WordBlock, rec map[string]string) {
 	}
 	for i := range blocks {
 		blk := &blocks[i]
-		switch blk.Kind {
+		switch docxNormalizeBlockKind(*blk) {
 		case "paragraph":
 			if blk.Paragraph != nil {
 				processRuns(blk.Paragraph.Runs)
@@ -6232,7 +6233,7 @@ func docxRemapBlocksIDs(blocks []WordBlock, listMap, cmtMap, fnMap, enMap map[in
 	}
 	for i := range blocks {
 		blk := &blocks[i]
-		switch blk.Kind {
+		switch docxNormalizeBlockKind(*blk) {
 		case "paragraph":
 			if blk.Paragraph != nil {
 				p := blk.Paragraph
@@ -6294,7 +6295,7 @@ func docxCollectBookmarksInBlocks(blocks []WordBlock, out map[string]bool) {
 	}
 	for i := range blocks {
 		blk := &blocks[i]
-		switch blk.Kind {
+		switch docxNormalizeBlockKind(*blk) {
 		case "paragraph":
 			if blk.Paragraph != nil {
 				for _, bm := range blk.Paragraph.Bookmarks {
@@ -6765,7 +6766,7 @@ func docxReplacePlaceholderInBlockSlice(blocks []WordBlock, placeholder string, 
 	total := 0
 	out := make([]WordBlock, 0, len(blocks))
 	for _, blk := range blocks {
-		switch blk.Kind {
+		switch docxNormalizeBlockKind(blk) {
 		case "paragraph":
 			if blk.Paragraph != nil {
 				cur := blk.Paragraph
@@ -9363,7 +9364,7 @@ func (d *WordDocument) updateIndexAndTOAWithRanges(bmPages, bmEndPages map[strin
 	collectBlocks = func(blks []WordBlock) {
 		for i := range blks {
 			blk := &blks[i]
-			switch blk.Kind {
+			switch docxNormalizeBlockKind(*blk) {
 			case "paragraph":
 				if blk.Paragraph == nil {
 					continue
@@ -15440,7 +15441,11 @@ func (d *WordDocument) writeToContext(ctx context.Context, w io.Writer, opts ...
 	}()
 	var props DocumentProperties
 	if cfg.hasProps {
-		props = opcMergeCustomPropsFromPkg(d.srcPkg, cfg.hasProps, cfg.props)
+		var perr error
+		props, perr = opcMergeCustomPropsFromPkgStrict(d.srcPkg, cfg.hasProps, cfg.props)
+		if perr != nil {
+			return 0, perr
+		}
 	} else if !d.Properties.isZero() {
 		props = d.Properties
 	}
@@ -15653,8 +15658,15 @@ func (d *WordDocument) writeToContext(ctx context.Context, w io.Writer, opts ...
 		if err := st.ow.mergePreservedPartRels(d.srcPkg, docPart, skipDocRels); err != nil {
 			return 0, err
 		}
+		stylesPart := st.resolveAuxPartPath(docPart, docxRelTypeStyles, "word/styles.xml")
+		if d.srcPkg.hasPart(stylesPart) {
+			if err := st.ow.mergePreservedPartRels(d.srcPkg, stylesPart, nil); err != nil {
+				return 0, err
+			}
+		}
 		if st.mergedNumbering {
-			if err := st.ow.mergePreservedPartRels(d.srcPkg, "word/numbering.xml", nil); err != nil {
+			numPart := st.resolveAuxPartPath(docPart, docxRelTypeNumbering, "word/numbering.xml")
+			if err := st.ow.mergePreservedPartRels(d.srcPkg, numPart, nil); err != nil {
 				return 0, err
 			}
 		}
@@ -15662,7 +15674,8 @@ func (d *WordDocument) writeToContext(ctx context.Context, w io.Writer, opts ...
 			docxRelTypeMailMergeSource:       true,
 			docxRelTypeMailMergeHeaderSource: true,
 		}
-		if err := st.ow.mergePreservedPartRels(d.srcPkg, "word/settings.xml", skipSettingsRels); err != nil {
+		settingsPart := st.resolveAuxPartPath(docPart, docxRelTypeSettings, "word/settings.xml")
+		if err := st.ow.mergePreservedPartRels(d.srcPkg, settingsPart, skipSettingsRels); err != nil {
 			return 0, err
 		}
 		orphanCandidates := make(map[string]bool)
@@ -15766,6 +15779,23 @@ func (d *WordDocument) writeToContext(ctx context.Context, w io.Writer, opts ...
 		return written, err
 	}
 	return sink.FinishContext(ctx)
+}
+
+// resolveAuxPartPath 按源包关系解析辅助部件实际路径，源包无对应部件时回退默认路径
+// 入参: docPart 主文档部件路径, relType 关系类型URI, defaultPath 默认部件路径
+// 返回: string 规范化后的辅助部件目标路径
+func (s *docxWriterState) resolveAuxPartPath(docPart, relType, defaultPath string) string {
+	if s != nil && s.srcPkg != nil {
+		if rel, ok := s.srcPkg.firstRelByType(docPart, relType); ok {
+			if target := s.srcPkg.resolveTarget(docPart, rel.Target); target != "" && s.srcPkg.hasPart(target) {
+				if orig := s.srcPkg.partOriginalName(target); orig != "" {
+					return orig
+				}
+				return cleanOPCPartPath(target)
+			}
+		}
+	}
+	return defaultPath
 }
 
 // nextRelID 为指定部件分配顺序递增的关系标识rIdN
@@ -16291,21 +16321,19 @@ func (s *docxWriterState) writeNotesPart(docPart string, isFootnote bool, notes 
 	if len(notes) == 0 && len(sep) == 0 && len(contSep) == 0 && len(contNotice) == 0 {
 		return
 	}
-	var partPath, fileName, rootTag, itemTag, ct, relType string
+	var partPath, rootTag, itemTag, ct, relType string
 	if isFootnote {
-		partPath = "word/footnotes.xml"
-		fileName = "footnotes.xml"
 		rootTag = "footnotes"
 		itemTag = "footnote"
 		ct = docxCTFootnotes
 		relType = relTypeFootnotes
+		partPath = s.resolveAuxPartPath(docPart, relType, "word/footnotes.xml")
 	} else {
-		partPath = "word/endnotes.xml"
-		fileName = "endnotes.xml"
 		rootTag = "endnotes"
 		itemTag = "endnote"
 		ct = docxCTEndnotes
 		relType = relTypeEndnotes
+		partPath = s.resolveAuxPartPath(docPart, relType, "word/endnotes.xml")
 	}
 	var b bytes.Buffer
 	b.WriteString(docxXMLHeader)
@@ -16371,7 +16399,6 @@ func (s *docxWriterState) writeNotesPart(docPart string, isFootnote bool, notes 
 	b.WriteByte('>')
 	s.ow.addPart(partPath, ct, b.Bytes())
 	s.addInternalRel(docPart, relType, docxRelTargetPath(docPart, partPath))
-	_ = fileName
 }
 
 // allocParaID 分配不重复的8位十六进制合法w14:paraId字符串（00000001..7FFFFFFF，遇上界回绕至1）
@@ -16481,7 +16508,7 @@ func (s *docxWriterState) writeCommentsPart(docPart string, comments []WordComme
 	if len(s.commentParaIDs) != len(comments) {
 		s.prepareComments(comments)
 	}
-	partPath := "word/comments.xml"
+	partPath := s.resolveAuxPartPath(docPart, relTypeComments, "word/comments.xml")
 	var b bytes.Buffer
 	b.WriteString(docxXMLHeader)
 	b.WriteString(`<w:comments`)
@@ -16541,7 +16568,7 @@ func (s *docxWriterState) writeCommentsPart(docPart string, comments []WordComme
 			b.WriteString(`" w14:textId="77777777"/>`)
 		} else {
 			lastIdx := len(c.Blocks) - 1
-			lastIsPara := c.Blocks[lastIdx].Kind == "paragraph" && c.Blocks[lastIdx].Paragraph != nil
+			lastIsPara := docxNormalizeBlockKind(c.Blocks[lastIdx]) == "paragraph" && c.Blocks[lastIdx].Paragraph != nil
 			for bi := range c.Blocks {
 				blk := &c.Blocks[bi]
 				if lastIsPara && bi == lastIdx {
@@ -16600,8 +16627,9 @@ func (s *docxWriterState) writeCommentsPart(docPart string, comments []WordComme
 		exBuf.WriteString(`/>`)
 	}
 	exBuf.WriteString(`</w15:commentsEx>`)
-	s.ow.addPart("word/commentsExtended.xml", docxCTCommentsExtended, exBuf.Bytes())
-	s.addInternalRel(docPart, docxRelTypeCommentsExtended, docxRelTargetPath(docPart, "word/commentsExtended.xml"))
+	commentsExtPart := s.resolveAuxPartPath(docPart, docxRelTypeCommentsExtended, "word/commentsExtended.xml")
+	s.ow.addPart(commentsExtPart, docxCTCommentsExtended, exBuf.Bytes())
+	s.addInternalRel(docPart, docxRelTypeCommentsExtended, docxRelTargetPath(docPart, commentsExtPart))
 	var cidBuf bytes.Buffer
 	cidBuf.WriteString(docxXMLHeader)
 	cidBuf.WriteString(`<w16cid:commentsIds xmlns:w16cid="`)
@@ -16661,11 +16689,13 @@ func (s *docxWriterState) writeCommentsPart(docPart string, comments []WordComme
 		}
 	}
 	cidBuf.WriteString(`</w16cid:commentsIds>`)
-	s.ow.addPart("word/commentsIds.xml", docxCTCommentsIds, cidBuf.Bytes())
-	s.addInternalRel(docPart, docxRelTypeCommentsIds, docxRelTargetPath(docPart, "word/commentsIds.xml"))
+	commentsIdsPart := s.resolveAuxPartPath(docPart, docxRelTypeCommentsIds, "word/commentsIds.xml")
+	s.ow.addPart(commentsIdsPart, docxCTCommentsIds, cidBuf.Bytes())
+	s.addInternalRel(docPart, docxRelTypeCommentsIds, docxRelTargetPath(docPart, commentsIdsPart))
 	cexBuf.WriteString(`</w16cex:commentsExtensible>`)
-	s.ow.addPart("word/commentsExtensible.xml", docxCTCommentsExtensible, cexBuf.Bytes())
-	s.addInternalRel(docPart, docxRelTypeCommentsExtensible, docxRelTargetPath(docPart, "word/commentsExtensible.xml"))
+	commentsExtensiblePart := s.resolveAuxPartPath(docPart, docxRelTypeCommentsExtensible, "word/commentsExtensible.xml")
+	s.ow.addPart(commentsExtensiblePart, docxCTCommentsExtensible, cexBuf.Bytes())
+	s.addInternalRel(docPart, docxRelTypeCommentsExtensible, docxRelTargetPath(docPart, commentsExtensiblePart))
 	seenAuthor := make(map[string]bool)
 	var pplBuf bytes.Buffer
 	pplBuf.WriteString(docxXMLHeader)
@@ -16717,8 +16747,9 @@ func (s *docxWriterState) writeCommentsPart(docPart string, comments []WordComme
 		pplBuf.WriteString(`"/></w15:person>`)
 	}
 	pplBuf.WriteString(`</w15:people>`)
-	s.ow.addPart("word/people.xml", docxCTPeople, pplBuf.Bytes())
-	s.addInternalRel(docPart, docxRelTypePeople, docxRelTargetPath(docPart, "word/people.xml"))
+	peoplePart := s.resolveAuxPartPath(docPart, docxRelTypePeople, "word/people.xml")
+	s.ow.addPart(peoplePart, docxCTPeople, pplBuf.Bytes())
+	s.addInternalRel(docPart, docxRelTypePeople, docxRelTargetPath(docPart, peoplePart))
 }
 
 // writeFontTablePart 将WordDocument.EmbeddedFonts按(family,style)去重、TTC字面匹配提取、可选子集裁剪、自动ODTTF混淆、SHA-256部件复用与模板非内嵌字体保留写出至word/fonts/与word/fontTable.xml
@@ -16727,7 +16758,7 @@ func (s *docxWriterState) writeFontTablePart(docPart string, fonts []WordEmbedde
 	if len(fonts) == 0 {
 		return
 	}
-	fontTablePart := "word/fontTable.xml"
+	fontTablePart := s.resolveAuxPartPath(docPart, docxRelTypeFontTable, "word/fontTable.xml")
 	slotForStyle := func(style string) string {
 		st := strings.ToLower(strings.TrimSpace(style))
 		switch {
@@ -17042,8 +17073,9 @@ func (s *docxWriterState) writeThemePart(docPart string, theme *Theme) {
 	if err != nil || len(data) == 0 {
 		return
 	}
-	s.ow.addPart("word/theme/theme1.xml", docxCTTheme, data)
-	s.addInternalRel(docPart, relTypeTheme, docxRelTargetPath(docPart, "word/theme/theme1.xml"))
+	themePart := s.resolveAuxPartPath(docPart, relTypeTheme, "word/theme/theme1.xml")
+	s.ow.addPart(themePart, docxCTTheme, data)
+	s.addInternalRel(docPart, relTypeTheme, docxRelTargetPath(docPart, themePart))
 	s.wroteThemePart = true
 }
 
@@ -17220,13 +17252,13 @@ func (s *docxWriterState) buildPackageWithPart(d *WordDocument, docPart, mainCT 
 	if len(stylesBytes) == 0 {
 		stylesBytes = docxBuildStylesXMLWithCustom(d.Styles, d.DocDefaults, d.LatentStyles)
 	}
-	s.ow.addPart("word/styles.xml", docxCTStyles, stylesBytes)
-	s.addInternalRel(docPart, docxRelTypeStyles, docxRelTargetPath(docPart, "word/styles.xml"))
+	s.ow.addPart(srcStylesPart, docxCTStyles, stylesBytes)
+	s.addInternalRel(docPart, docxRelTypeStyles, docxRelTargetPath(docPart, srcStylesPart))
+	srcSettingsPart := resolveSrcPart(docxRelTypeSettings, "word/settings.xml")
 	settingsAddExtRel := func(relType, target string) string {
-		return s.addExternalRel("word/settings.xml", relType, target)
+		return s.addExternalRel(srcSettingsPart, relType, target)
 	}
 	var settingsBytes []byte
-	srcSettingsPart := resolveSrcPart(docxRelTypeSettings, "word/settings.xml")
 	if preserve && s.srcPkg != nil && s.srcPkg.hasPart(srcSettingsPart) {
 		if origSettings, err := s.srcPkg.readPart(srcSettingsPart); err == nil && len(origSettings) > 0 {
 			settingsBytes = docxMergeSettingsXMLWithRel(origSettings, d, evenOdd, gutterTop, settingsAddExtRel)
@@ -17235,8 +17267,8 @@ func (s *docxWriterState) buildPackageWithPart(d *WordDocument, docPart, mainCT 
 	if len(settingsBytes) == 0 {
 		settingsBytes = docxBuildSettingsXMLDocWithRel(d, evenOdd, gutterTop, settingsAddExtRel)
 	}
-	s.ow.addPart("word/settings.xml", docxCTSettings, settingsBytes)
-	s.addInternalRel(docPart, docxRelTypeSettings, docxRelTargetPath(docPart, "word/settings.xml"))
+	s.ow.addPart(srcSettingsPart, docxCTSettings, settingsBytes)
+	s.addInternalRel(docPart, docxRelTypeSettings, docxRelTargetPath(docPart, srcSettingsPart))
 	s.people = d.People
 	if len(d.Bookmarks) > 0 {
 		s.bookmarkMeta = make(map[string]WordBookmark, len(d.Bookmarks))
@@ -17251,19 +17283,22 @@ func (s *docxWriterState) buildPackageWithPart(d *WordDocument, docPart, mainCT 
 		s0 := docxNormalizeSection(*sections[0])
 		firstAvailW = math.Max(72.0, s0.PageWidth-s0.MarginLeft-s0.MarginRight-s0.Gutter)
 	}
+	glossaryPart := resolveSrcPart(docxRelTypeGlossary, "word/glossary/document.xml")
+	s.glossaryPart = glossaryPart
 	if d.Glossary != nil && len(d.Glossary.Entries) > 0 {
 		gBytes := s.buildGlossaryXML(d.Glossary, firstAvailW)
-		s.ow.addPart("word/glossary/document.xml", docxCTGlossary, gBytes)
-		s.addInternalRel(docPart, docxRelTypeGlossary, docxRelTargetPath(docPart, "word/glossary/document.xml"))
+		s.ow.addPart(glossaryPart, docxCTGlossary, gBytes)
+		s.addInternalRel(docPart, docxRelTypeGlossary, docxRelTargetPath(docPart, glossaryPart))
 		s.wroteGlossaryPart = true
 	} else if len(d.rawGlossaryXML) > 0 && !d.glossaryModified {
-		s.ow.addPart("word/glossary/document.xml", docxCTGlossary, d.rawGlossaryXML)
-		s.addInternalRel(docPart, docxRelTypeGlossary, docxRelTargetPath(docPart, "word/glossary/document.xml"))
+		s.ow.addPart(glossaryPart, docxCTGlossary, d.rawGlossaryXML)
+		s.addInternalRel(docPart, docxRelTypeGlossary, docxRelTargetPath(docPart, glossaryPart))
 		s.wroteGlossaryPart = true
 	}
 	if len(d.WebSettingsXML) > 0 {
-		s.ow.addPart("word/webSettings.xml", docxCTWebSettings, d.WebSettingsXML)
-		s.addInternalRel(docPart, docxRelTypeWebSettings, docxRelTargetPath(docPart, "word/webSettings.xml"))
+		webSettingsPart := resolveSrcPart(docxRelTypeWebSettings, "word/webSettings.xml")
+		s.ow.addPart(webSettingsPart, docxCTWebSettings, d.WebSettingsXML)
+		s.addInternalRel(docPart, docxRelTypeWebSettings, docxRelTargetPath(docPart, webSettingsPart))
 	}
 	if len(d.CustomXML) > 0 || len(d.Sources) > 0 {
 		cxmlCopy := make([]CustomXMLPart, 0, len(d.CustomXML))
@@ -17327,7 +17362,7 @@ func (s *docxWriterState) buildPackageWithPart(d *WordDocument, docPart, mainCT 
 			}
 			docBuf.WriteString(sectXML)
 		} else {
-			if len(sec.Blocks) > 0 && sec.Blocks[len(sec.Blocks)-1].Kind == "paragraph" && sec.Blocks[len(sec.Blocks)-1].Paragraph != nil {
+			if len(sec.Blocks) > 0 && docxNormalizeBlockKind(sec.Blocks[len(sec.Blocks)-1]) == "paragraph" && sec.Blocks[len(sec.Blocks)-1].Paragraph != nil {
 				s.writeBlocksInScope(&docBuf, docPart, sec.Blocks[:len(sec.Blocks)-1], "", secAvailW)
 				s.writeParagraph(&docBuf, docPart, sec.Blocks[len(sec.Blocks)-1].Paragraph, sectXML, secAvailW)
 			} else {
@@ -17344,7 +17379,8 @@ func (s *docxWriterState) buildPackageWithPart(d *WordDocument, docPart, mainCT 
 	s.writeNotesPart(docPart, true, d.Footnotes, d.FootnoteSeparator, d.FootnoteContSeparator, d.FootnoteContNotice, firstAvailW)
 	s.writeNotesPart(docPart, false, d.Endnotes, d.EndnoteSeparator, d.EndnoteContSeparator, d.EndnoteContNotice, firstAvailW)
 	s.writeCommentsPart(docPart, d.Comments, firstAvailW)
-	if len(d.People) > 0 && !s.ow.hasPart("word/people.xml") {
+	peoplePart := resolveSrcPart(docxRelTypePeople, "word/people.xml")
+	if len(d.People) > 0 && !s.ow.hasPart(peoplePart) {
 		s.writePeoplePart(docPart, d.People)
 	}
 	var usedRunes map[rune]bool
@@ -17364,8 +17400,8 @@ func (s *docxWriterState) buildPackageWithPart(d *WordDocument, docPart, mainCT 
 			numBytes = docxMergeNumberingXML(origNumXML, numBytes)
 			s.mergedNumbering = true
 		}
-		s.ow.addPart("word/numbering.xml", docxCTNumbering, numBytes)
-		s.addInternalRel(docPart, docxRelTypeNumbering, docxRelTargetPath(docPart, "word/numbering.xml"))
+		s.ow.addPart(srcNumPart, docxCTNumbering, numBytes)
+		s.addInternalRel(docPart, docxRelTypeNumbering, docxRelTargetPath(docPart, srcNumPart))
 	} else if !s.preserveNumbering && len(origNumXML) > 0 && len(s.numDefs) == 0 && len(d.Lists) > 0 {
 		s.registerWordLists(d.Lists)
 		if len(s.numDefs) > 0 {
@@ -17374,8 +17410,8 @@ func (s *docxWriterState) buildPackageWithPart(d *WordDocument, docPart, mainCT 
 				numBytes = docxMergeNumberingXML(origNumXML, numBytes)
 				s.mergedNumbering = true
 			}
-			s.ow.addPart("word/numbering.xml", docxCTNumbering, numBytes)
-			s.addInternalRel(docPart, docxRelTypeNumbering, docxRelTargetPath(docPart, "word/numbering.xml"))
+			s.ow.addPart(srcNumPart, docxCTNumbering, numBytes)
+			s.addInternalRel(docPart, docxRelTypeNumbering, docxRelTargetPath(docPart, srcNumPart))
 		}
 	}
 	s.ow.addPart(docPart, mainCT, docBuf.Bytes())
@@ -18174,7 +18210,7 @@ func (s *docxWriterState) writeBlocksInScope(b *bytes.Buffer, part string, block
 		if i == len(blocks)-1 {
 			sectPr = trailingSectPr
 		}
-		switch blk.Kind {
+		switch docxNormalizeBlockKind(*blk) {
 		case "paragraph":
 			if blk.Paragraph != nil {
 				if blk.Paragraph.ListID <= 0 && blk.Paragraph.ListLabel == "" {
@@ -19034,7 +19070,8 @@ func (s *docxWriterState) writeRunCore(b *bytes.Buffer, part string, r WordRun, 
 		s.writeRubyRun(b, part, r.Ruby, secAvailW)
 	}
 	if r.Math != nil {
-		if raw := docxMarshalWordMath(r.Math, false); len(raw) > 0 {
+		disp := r.Math.Display && !inDel && r.Revision == nil && len(r.outerRevisions) == 0 && r.LinkURI == "" && r.LinkAnchor == ""
+		if raw := docxMarshalWordMath(r.Math, disp); len(raw) > 0 {
 			b.Write(raw)
 		}
 	}

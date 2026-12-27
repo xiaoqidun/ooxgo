@@ -225,6 +225,10 @@ type OMMLNode struct {
 	Bold      bool         `json:"bold,omitempty"`
 	Normal    bool         `json:"normal,omitempty"`
 	Script    string       `json:"script,omitempty"`
+	Hidden    bool         `json:"hidden,omitempty"`
+	ZeroWid   bool         `json:"zeroWid,omitempty"`
+	ZeroAsc   bool         `json:"zeroAsc,omitempty"`
+	ZeroDesc  bool         `json:"zeroDesc,omitempty"`
 }
 
 // MathFormula 表示可跨DOCX/XLSX/PPTX复用的公开OMML数学公式模型
@@ -952,7 +956,15 @@ func convertPublicOMMLNode(n *OMMLNode, depth int) (*ommlNode, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &ommlNode{Kind: ommlKindPhant, Show: true, Base: base}, nil
+		return &ommlNode{
+			Kind:     ommlKindPhant,
+			Show:     !n.Hidden,
+			HasShow:  n.Hidden,
+			ZeroWid:  n.ZeroWid,
+			ZeroAsc:  n.ZeroAsc,
+			ZeroDesc: n.ZeroDesc,
+			Base:     base,
+		}, nil
 	case OMMLNodeBreak:
 		return &ommlNode{Kind: ommlKindBreak}, nil
 	case OMMLNodeAlign:
@@ -1295,11 +1307,11 @@ func appendOMMLHostRunPropsXML(buf []byte, rp ommlRunProps) []byte {
 	}
 	if rp.HasColor || rp.ThemeColor != "" {
 		buf = append(buf, `<w:color`...)
-		if rp.HasColor {
+		appendHexColor := func(c gfxgo.Color) {
 			const hexDigits = "0123456789ABCDEF"
-			r := uint8(math.Round(clamp01(float64(rp.Color.R)) * 255))
-			g := uint8(math.Round(clamp01(float64(rp.Color.G)) * 255))
-			b := uint8(math.Round(clamp01(float64(rp.Color.B)) * 255))
+			r := uint8(math.Round(clamp01(float64(c.R)) * 255))
+			g := uint8(math.Round(clamp01(float64(c.G)) * 255))
+			b := uint8(math.Round(clamp01(float64(c.B)) * 255))
 			var hx [6]byte
 			hx[0] = hexDigits[r>>4]
 			hx[1] = hexDigits[r&0xF]
@@ -1310,6 +1322,13 @@ func appendOMMLHostRunPropsXML(buf []byte, rp ommlRunProps) []byte {
 			buf = append(buf, ` w:val="`...)
 			buf = append(buf, hx[:]...)
 			buf = append(buf, '"')
+		}
+		if rp.HasColor {
+			appendHexColor(rp.Color)
+		} else if c, ok := docxResolveWordColor("", rp.ThemeColor, rp.ThemeTint, rp.ThemeShade, builtinDefaultTheme); ok {
+			appendHexColor(c)
+		} else {
+			buf = append(buf, ` w:val="auto"`...)
 		}
 		if rp.ThemeColor != "" {
 			buf = append(buf, ` w:themeColor="`...)
@@ -2539,115 +2558,131 @@ func parseOMMLHostRunPropsWithTheme(sc *xmlScanner, rp *ommlRunProps, theme *the
 	}
 	depth := 1
 	inHighlight := false
+	inSolidFill := false
 	for depth > 0 && sc.next() {
 		switch sc.kind {
 		case xmlEnd:
-			if depth == 2 && sc.isLocal("highlight") {
-				inHighlight = false
+			if depth == 2 {
+				if sc.isLocal("highlight") {
+					inHighlight = false
+				} else if sc.isLocal("solidFill") {
+					inSolidFill = false
+				}
 			}
 			depth--
 		case xmlStart, xmlSelfClose:
 			localName := string(sc.local)
-			if depth == 1 && (localName == "ln" || localName == "uLn" || localName == "uFill" || localName == "effectLst" || localName == "effectDag" || localName == "gradFill" || localName == "pattFill" || localName == "blipFill") {
-				if sc.kind == xmlStart {
-					sc.skipElement()
-				}
-				continue
-			}
-			switch localName {
-			case "sz":
-				if v, ok := parseOMMLFiniteFloat(ommlAttrVal(sc)); ok && v > 0 {
-					rp.FontSize = halfPtToPt(v)
-					rp.HasSize = true
-				}
-			case "color":
-				if tc, ok := sc.attrByLocal("themeColor"); ok {
-					rp.ThemeColor = decodeXMLText(tc)
-				}
-				if tt, ok := sc.attrByLocal("themeTint"); ok {
-					rp.ThemeTint = decodeXMLText(tt)
-				}
-				if ts, ok := sc.attrByLocal("themeShade"); ok {
-					rp.ThemeShade = decodeXMLText(ts)
-				}
-				if c, ok := docxResolveWordColor(ommlAttrVal(sc), rp.ThemeColor, rp.ThemeTint, rp.ThemeShade, theme); ok {
-					rp.Color = c
-					rp.HasColor = true
-				}
-			case "srgbClr", "schemeClr", "prstClr", "sysClr", "hslClr":
-				spec := scanDMLColorElement(sc)
-				if spec.Kind != dmlColorNone {
-					effTh := theme
-					if effTh == nil {
-						effTh = builtinDefaultTheme
+			if depth == 1 {
+				if localName == "rPrChange" || localName == "ln" || localName == "uLn" || localName == "uFill" || localName == "effectLst" || localName == "effectDag" || localName == "gradFill" || localName == "pattFill" || localName == "blipFill" {
+					if sc.kind == xmlStart {
+						sc.skipElement()
 					}
-					if inHighlight {
-						rp.HighlightSpec = spec
-						if c, ok := effTh.resolveColor(spec, clrMap, nil); ok {
+					continue
+				}
+				switch localName {
+				case "solidFill":
+					if sc.kind == xmlStart {
+						inSolidFill = true
+						depth++
+					}
+					continue
+				case "sz":
+					if v, ok := parseOMMLFiniteFloat(ommlAttrVal(sc)); ok && v > 0 {
+						rp.FontSize = halfPtToPt(v)
+						rp.HasSize = true
+					}
+				case "color":
+					if tc, ok := sc.attrByLocal("themeColor"); ok {
+						rp.ThemeColor = decodeXMLText(tc)
+					}
+					if tt, ok := sc.attrByLocal("themeTint"); ok {
+						rp.ThemeTint = decodeXMLText(tt)
+					}
+					if ts, ok := sc.attrByLocal("themeShade"); ok {
+						rp.ThemeShade = decodeXMLText(ts)
+					}
+					if c, ok := docxResolveWordColor(ommlAttrVal(sc), rp.ThemeColor, rp.ThemeTint, rp.ThemeShade, theme); ok {
+						rp.Color = c
+						rp.HasColor = true
+					}
+				case "rFonts":
+					if tf := vmlAttrAny(sc, "w:asciiTheme", "asciiTheme", "w:hAnsiTheme", "hAnsiTheme", "w:eastAsiaTheme", "eastAsiaTheme", "w:cstheme", "cstheme"); tf != "" {
+						rp.RawFontFamily = tf
+						rp.FontFamily = ommlResolveThemeFontAlias(tf, theme)
+					} else if fam := vmlAttrAny(sc, "w:ascii", "ascii", "w:hAnsi", "hAnsi", "w:eastAsia", "eastAsia", "w:cs", "cs"); fam != "" {
+						rp.RawFontFamily = fam
+						rp.FontFamily = ommlResolveThemeFontAlias(fam, theme)
+					}
+				case "latin", "ea", "cs":
+					if tf := sc.attrValue("typeface"); tf != "" && (localName == "latin" || rp.RawFontFamily == "") {
+						rp.RawFontFamily = tf
+						rp.FontFamily = ommlResolveThemeFontAlias(tf, theme)
+					}
+				case "b":
+					rp.Bold = ommlAttrBool(sc)
+					rp.HasBold = true
+				case "i":
+					rp.Italic = ommlAttrBool(sc)
+					rp.HasItalic = true
+				case "u":
+					uv := ommlAttrVal(sc)
+					if uv == "" {
+						uv = "single"
+					}
+					if !strings.EqualFold(uv, "none") {
+						rp.Underline = uv
+					} else {
+						rp.Underline = ""
+					}
+				case "strike":
+					rp.Strike = ommlAttrBool(sc)
+				case "dstrike":
+					rp.DoubleStrike = ommlAttrBool(sc)
+				case "highlight":
+					if hv := strings.ToLower(strings.TrimSpace(ommlAttrVal(sc))); hv != "" && hv != "none" {
+						if rgb, ok := docxHighlightColors[hv]; ok {
+							rp.Highlight = gfxgo.RGBA8(rgb[0], rgb[1], rgb[2], 255)
+							rp.HasHighlight = true
+							rp.HighlightName = hv
+						}
+					} else if sc.kind == xmlStart {
+						inHighlight = true
+					}
+				case "shd":
+					if fillRaw, ok := sc.attrByLocal("fill"); ok {
+						if c, ok := parseHexRGB(decodeXMLText(fillRaw)); ok {
 							rp.Highlight = c
 							rp.HasHighlight = true
 						}
-					} else {
-						rp.ColorSpec = spec
-						if spec.Kind == dmlColorScheme {
-							rp.ThemeColor = spec.Scheme
+					}
+				}
+			} else if depth == 2 && (inSolidFill || inHighlight) {
+				switch localName {
+				case "srgbClr", "schemeClr", "prstClr", "sysClr", "hslClr":
+					spec := scanDMLColorElement(sc)
+					if spec.Kind != dmlColorNone {
+						effTh := theme
+						if effTh == nil {
+							effTh = builtinDefaultTheme
 						}
-						if c, ok := effTh.resolveColor(spec, clrMap, nil); ok {
-							rp.Color = c
-							rp.HasColor = true
+						if inHighlight {
+							rp.HighlightSpec = spec
+							if c, ok := effTh.resolveColor(spec, clrMap, nil); ok {
+								rp.Highlight = c
+								rp.HasHighlight = true
+							}
+						} else {
+							rp.ColorSpec = spec
+							if spec.Kind == dmlColorScheme {
+								rp.ThemeColor = spec.Scheme
+							}
+							if c, ok := effTh.resolveColor(spec, clrMap, nil); ok {
+								rp.Color = c
+								rp.HasColor = true
+							}
 						}
 					}
-				}
-				continue
-			case "rFonts":
-				if tf := vmlAttrAny(sc, "w:asciiTheme", "asciiTheme", "w:hAnsiTheme", "hAnsiTheme", "w:eastAsiaTheme", "eastAsiaTheme", "w:cstheme", "cstheme"); tf != "" {
-					rp.RawFontFamily = tf
-					rp.FontFamily = ommlResolveThemeFontAlias(tf, theme)
-				} else if fam := vmlAttrAny(sc, "w:ascii", "ascii", "w:hAnsi", "hAnsi", "w:eastAsia", "eastAsia", "w:cs", "cs"); fam != "" {
-					rp.RawFontFamily = fam
-					rp.FontFamily = ommlResolveThemeFontAlias(fam, theme)
-				}
-			case "latin", "ea", "cs":
-				if tf := sc.attrValue("typeface"); tf != "" && (localName == "latin" || rp.RawFontFamily == "") {
-					rp.RawFontFamily = tf
-					rp.FontFamily = ommlResolveThemeFontAlias(tf, theme)
-				}
-			case "b":
-				rp.Bold = ommlAttrBool(sc)
-				rp.HasBold = true
-			case "i":
-				rp.Italic = ommlAttrBool(sc)
-				rp.HasItalic = true
-			case "u":
-				uv := ommlAttrVal(sc)
-				if uv == "" {
-					uv = "single"
-				}
-				if !strings.EqualFold(uv, "none") {
-					rp.Underline = uv
-				} else {
-					rp.Underline = ""
-				}
-			case "strike":
-				rp.Strike = ommlAttrBool(sc)
-			case "dstrike":
-				rp.DoubleStrike = ommlAttrBool(sc)
-			case "highlight":
-				if hv := strings.ToLower(strings.TrimSpace(ommlAttrVal(sc))); hv != "" && hv != "none" {
-					if rgb, ok := docxHighlightColors[hv]; ok {
-						rp.Highlight = gfxgo.RGBA8(rgb[0], rgb[1], rgb[2], 255)
-						rp.HasHighlight = true
-						rp.HighlightName = hv
-					}
-				} else if sc.kind == xmlStart {
-					inHighlight = true
-				}
-			case "shd":
-				if fillRaw, ok := sc.attrByLocal("fill"); ok {
-					if c, ok := parseHexRGB(decodeXMLText(fillRaw)); ok {
-						rp.Highlight = c
-						rp.HasHighlight = true
-					}
+					continue
 				}
 			}
 			if sc.kind == xmlStart {
@@ -7527,13 +7562,11 @@ func (m *MathFormula) resolvedNode() *ommlNode {
 		if m.node != nil && (bytes.Equal(m.RawXML, m.parsedRaw) || bytes.Equal(m.RawXML, m.origRawXML)) {
 			return m.node
 		}
-		if n := parseOMMLBytes(m.RawXML); n != nil {
-			return n
+		n, err := parseOMMLBytesStrict(m.RawXML)
+		if err != nil {
+			return nil
 		}
-		if m.node != nil && len(m.parsedRaw) == 0 && len(m.origRawXML) == 0 {
-			return m.node
-		}
-		return nil
+		return n
 	}
 	if m.node != nil && len(m.parsedRaw) == 0 && len(m.origRawXML) == 0 {
 		return m.node
@@ -7556,35 +7589,45 @@ func (m *MathFormula) MarshalXMLBytes() ([]byte, error) {
 	if m == nil {
 		return nil, ErrNilArgument
 	}
+	var n *ommlNode
 	if len(m.RawXML) > 0 && !(m.node != nil && (bytes.Equal(m.RawXML, m.parsedRaw) || bytes.Equal(m.RawXML, m.origRawXML))) {
-		if _, err := parseOMMLBytesStrict(m.RawXML); err != nil {
+		parsed, err := ParseOMML(m.RawXML)
+		if err != nil {
 			return nil, err
 		}
+		n = parsed.node
+	} else {
+		n = m.resolvedNode()
 	}
-	if n := m.resolvedNode(); n != nil {
-		if m.Display {
-			align := strings.TrimSpace(m.Align)
-			if n.Kind != ommlKindMathPara {
-				return marshalOMMLNode(&ommlNode{
-					Kind:     ommlKindMathPara,
-					JC:       align,
-					HasJC:    align != "",
-					Children: []*ommlNode{n},
-				}), nil
-			}
-			if align != "" && (!n.HasJC || n.JC != align) {
-				cp := *n
-				cp.JC = align
-				cp.HasJC = true
-				return marshalOMMLNode(&cp), nil
-			}
+	if n == nil {
+		return nil, fmt.Errorf("%w: empty math formula", ErrUnsupportedFormat)
+	}
+	if m.Display {
+		align := strings.TrimSpace(m.Align)
+		if n.Kind != ommlKindMathPara {
+			return marshalOMMLNode(&ommlNode{
+				Kind:     ommlKindMathPara,
+				JC:       align,
+				HasJC:    align != "",
+				Children: []*ommlNode{n},
+			}), nil
+		}
+		if align != "" && (!n.HasJC || n.JC != align) {
+			cp := *n
+			cp.JC = align
+			cp.HasJC = true
+			return marshalOMMLNode(&cp), nil
 		}
 		return marshalOMMLNode(n), nil
 	}
-	if len(m.RawXML) > 0 {
-		return bytes.Clone(m.RawXML), nil
+	if n.Kind == ommlKindMathPara {
+		out := marshalOMMLNodeInline(n)
+		if len(out) == 0 {
+			return nil, fmt.Errorf("%w: empty math formula", ErrUnsupportedFormat)
+		}
+		return out, nil
 	}
-	return nil, fmt.Errorf("%w: empty math formula", ErrUnsupportedFormat)
+	return marshalOMMLNode(n), nil
 }
 
 // skipSpaces 跳过数学表达式中的ASCII空白字符

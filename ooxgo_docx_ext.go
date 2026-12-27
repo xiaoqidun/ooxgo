@@ -4504,20 +4504,39 @@ func docxBuildTableFormulaGridWithMode(tbl *WordTable, includeFormulaText bool) 
 			span := max(docxClampGridCount(cell.ColSpan, maxCols-col), 1)
 			hasF := false
 			if !includeFormulaText {
-				for _, blk := range cell.Blocks {
-					if blk.Paragraph == nil {
-						continue
-					}
-					for _, run := range blk.Paragraph.Runs {
+				var runsHaveFormula func(runs []WordRun) bool
+				var blocksHaveFormula func(blks []WordBlock) bool
+				runsHaveFormula = func(runs []WordRun) bool {
+					for _, run := range runs {
 						if strings.HasPrefix(strings.TrimSpace(run.FieldInstr), "=") {
-							hasF = true
-							break
+							return true
+						}
+						if run.SDT != nil {
+							if runsHaveFormula(run.SDT.Runs) || blocksHaveFormula(run.SDT.Blocks) {
+								return true
+							}
 						}
 					}
-					if hasF {
-						break
-					}
+					return false
 				}
+				blocksHaveFormula = func(blks []WordBlock) bool {
+					for _, blk := range blks {
+						switch docxNormalizeBlockKind(blk) {
+						case "paragraph":
+							if blk.Paragraph != nil && runsHaveFormula(blk.Paragraph.Runs) {
+								return true
+							}
+						case "sdt":
+							if blk.SDT != nil && !blk.SDT.isTOC {
+								if blocksHaveFormula(blk.SDT.Blocks) || runsHaveFormula(blk.SDT.Runs) {
+									return true
+								}
+							}
+						}
+					}
+					return false
+				}
+				hasF = blocksHaveFormula(cell.Blocks)
 			}
 			if includeFormulaText || !hasF {
 				grid[ri][col] = strings.TrimSpace(docxBlocksPlainText(cell.Blocks))
@@ -4649,44 +4668,70 @@ func docxEvalTableFormulasTopo(tbl *WordTable, vars map[string]float64) {
 	colCap := docxTableColCap(tbl)
 	numRows := len(tbl.Rows)
 	var nodes []docxFormulaNode
+	var collectCellRuns func(bp *WordParagraph, runs []WordRun, ri, col int)
+	var collectCellBlocks func(blks []WordBlock, ri, col int)
+	collectCellRuns = func(bp *WordParagraph, runs []WordRun, ri, col int) {
+		for rIdx := range runs {
+			run := &runs[rIdx]
+			if strings.HasPrefix(strings.TrimSpace(run.FieldInstr), "=") {
+				expr, numFmt, textFmt := docxSplitFormulaExpr(run.FieldInstr)
+				if expr != "" {
+					if textFmt == "" {
+						textFmt = run.FieldFormat
+					}
+					cDeps, vDeps := docxExtractFormulaDeps(expr, numRows, maxCols, ri, col)
+					var bms []string
+					if bp != nil {
+						bms = append(bms, bp.Bookmarks...)
+					}
+					bms = append(bms, run.BookmarkNames...)
+					nodes = append(nodes, docxFormulaNode{
+						tblIdx:    0,
+						row:       ri,
+						col:       col,
+						run:       run,
+						expr:      expr,
+						numFmt:    numFmt,
+						textFmt:   textFmt,
+						bookmarks: bms,
+						cellDeps:  cDeps,
+						varDeps:   vDeps,
+					})
+				}
+			}
+			if run.SDT != nil {
+				if len(run.SDT.Runs) > 0 {
+					collectCellRuns(bp, run.SDT.Runs, ri, col)
+				}
+				if len(run.SDT.Blocks) > 0 {
+					collectCellBlocks(run.SDT.Blocks, ri, col)
+				}
+			}
+		}
+	}
+	collectCellBlocks = func(blks []WordBlock, ri, col int) {
+		for bi := range blks {
+			switch docxNormalizeBlockKind(blks[bi]) {
+			case "paragraph":
+				if bp := blks[bi].Paragraph; bp != nil {
+					collectCellRuns(bp, bp.Runs, ri, col)
+				}
+			case "sdt":
+				if blks[bi].SDT != nil && !blks[bi].SDT.isTOC {
+					collectCellBlocks(blks[bi].SDT.Blocks, ri, col)
+					if len(blks[bi].SDT.Runs) > 0 {
+						collectCellRuns(nil, blks[bi].SDT.Runs, ri, col)
+					}
+				}
+			}
+		}
+	}
 	for ri := range tbl.Rows {
 		col := docxClampGridCount(tbl.Rows[ri].GridBefore, colCap)
 		for ci := range tbl.Rows[ri].Cells {
 			cell := &tbl.Rows[ri].Cells[ci]
 			span := max(docxClampGridCount(cell.ColSpan, colCap), 1)
-			for bi := range cell.Blocks {
-				bp := cell.Blocks[bi].Paragraph
-				if bp == nil {
-					continue
-				}
-				for rIdx := range bp.Runs {
-					run := &bp.Runs[rIdx]
-					if strings.HasPrefix(strings.TrimSpace(run.FieldInstr), "=") {
-						expr, numFmt, textFmt := docxSplitFormulaExpr(run.FieldInstr)
-						if expr == "" {
-							continue
-						}
-						if textFmt == "" {
-							textFmt = run.FieldFormat
-						}
-						cDeps, vDeps := docxExtractFormulaDeps(expr, numRows, maxCols, ri, col)
-						bms := append([]string(nil), bp.Bookmarks...)
-						bms = append(bms, run.BookmarkNames...)
-						nodes = append(nodes, docxFormulaNode{
-							tblIdx:    0,
-							row:       ri,
-							col:       col,
-							run:       run,
-							expr:      expr,
-							numFmt:    numFmt,
-							textFmt:   textFmt,
-							bookmarks: bms,
-							cellDeps:  cDeps,
-							varDeps:   vDeps,
-						})
-					}
-				}
-			}
+			collectCellBlocks(cell.Blocks, ri, col)
 			if col < colCap {
 				if span > colCap-col {
 					col = colCap
@@ -4789,8 +4834,58 @@ func docxEvalDocumentFormulasContext(ctx context.Context, d *WordDocument, bmTex
 					collectBlocks(r.VML.textBoxes[k], -1, -1, -1, 0, 0)
 				}
 			}
-			if r.SDT != nil && len(r.SDT.Runs) > 0 {
-				collectRuns(p, r.SDT.Runs, tblIdx, curR, curC, numRows, numCols)
+			if r.SDT != nil {
+				if len(r.SDT.Runs) > 0 {
+					collectRuns(p, r.SDT.Runs, tblIdx, curR, curC, numRows, numCols)
+				}
+				if len(r.SDT.Blocks) > 0 {
+					collectBlocks(r.SDT.Blocks, tblIdx, curR, curC, numRows, numCols)
+				}
+			}
+		}
+	}
+	var collectCellBMRuns func(runs []WordRun, grid [][]string)
+	var collectCellBMBlocks func(blks []WordBlock, grid [][]string)
+	collectCellBMRuns = func(runs []WordRun, grid [][]string) {
+		for _, cr := range runs {
+			for _, bm := range cr.BookmarkNames {
+				if bm != "" {
+					bmGrids[strings.ToLower(strings.TrimSpace(bm))] = grid
+				}
+			}
+			if cr.SDT != nil {
+				if len(cr.SDT.Runs) > 0 {
+					collectCellBMRuns(cr.SDT.Runs, grid)
+				}
+				if len(cr.SDT.Blocks) > 0 {
+					collectCellBMBlocks(cr.SDT.Blocks, grid)
+				}
+			}
+		}
+	}
+	collectCellBMBlocks = func(blks []WordBlock, grid [][]string) {
+		for _, cblk := range blks {
+			switch docxNormalizeBlockKind(cblk) {
+			case "paragraph":
+				if cblk.Paragraph != nil {
+					for _, bm := range cblk.Paragraph.Bookmarks {
+						if bm != "" {
+							bmGrids[strings.ToLower(strings.TrimSpace(bm))] = grid
+						}
+					}
+					collectCellBMRuns(cblk.Paragraph.Runs, grid)
+				}
+			case "sdt":
+				if cblk.SDT != nil && !cblk.SDT.isTOC {
+					collectCellBMBlocks(cblk.SDT.Blocks, grid)
+					if len(cblk.SDT.Runs) > 0 {
+						collectCellBMRuns(cblk.SDT.Runs, grid)
+					}
+				}
+			case "altChunk":
+				if cblk.AltChunk != nil {
+					collectCellBMBlocks(cblk.AltChunk.Blocks, grid)
+				}
 			}
 		}
 	}
@@ -4800,7 +4895,7 @@ func docxEvalDocumentFormulasContext(ctx context.Context, d *WordDocument, bmTex
 				return
 			}
 			blk := &blks[i]
-			switch docxNormalizedBlockKind(*blk) {
+			switch docxNormalizeBlockKind(*blk) {
 			case "paragraph":
 				if blk.Paragraph == nil {
 					continue
@@ -4820,22 +4915,7 @@ func docxEvalDocumentFormulasContext(ctx context.Context, d *WordDocument, bmTex
 					for ci := range blk.Table.Rows[ri].Cells {
 						cell := &blk.Table.Rows[ri].Cells[ci]
 						span := max(docxClampGridCount(cell.ColSpan, colCap), 1)
-						for _, cblk := range cell.Blocks {
-							if docxNormalizedBlockKind(cblk) == "paragraph" && cblk.Paragraph != nil {
-								for _, bm := range cblk.Paragraph.Bookmarks {
-									if bm != "" {
-										bmGrids[strings.ToLower(strings.TrimSpace(bm))] = grid
-									}
-								}
-								for _, cr := range cblk.Paragraph.Runs {
-									for _, bm := range cr.BookmarkNames {
-										if bm != "" {
-											bmGrids[strings.ToLower(strings.TrimSpace(bm))] = grid
-										}
-									}
-								}
-							}
-						}
+						collectCellBMBlocks(cell.Blocks, grid)
 						collectBlocks(cell.Blocks, tIdx, ri, col, tRows, maxCols)
 						if col < colCap {
 							if span > colCap-col {
@@ -4849,6 +4929,10 @@ func docxEvalDocumentFormulasContext(ctx context.Context, d *WordDocument, bmTex
 			case "sdt":
 				if blk.SDT != nil && !blk.SDT.isTOC {
 					collectBlocks(blk.SDT.Blocks, tblIdx, curR, curC, numRows, numCols)
+				}
+			case "altChunk":
+				if blk.AltChunk != nil {
+					collectBlocks(blk.AltChunk.Blocks, tblIdx, curR, curC, numRows, numCols)
 				}
 			}
 		}
@@ -6093,14 +6177,30 @@ func docxParseSignatureLineAttrs(sc *xmlScanner) *WordSignatureLine {
 }
 
 // docxExpandAltChunkDataWithLimit 在继承嵌套深度与总字节预算约束下自动展开altChunk内嵌的子DOCX、HTML或纯文本
-// 入参: data altChunk原始字节载荷, contentType OPC内容类型, partPath 部件路径, altDepth 当前altChunk嵌套深度, parseDepth 继承的解析器递归深度, budget 剩余字节预算指针
+// 入参: data altChunk原始字节载荷, contentType OPC内容类型, partPath 部件路径, altDepth 当前altChunk嵌套深度, parseDepth 继承的解析器递归深度, budget 剩余字节预算指针（nil表示不限）
 // 返回: []WordBlock 展开后的块列表
 func docxExpandAltChunkDataWithLimit(data []byte, contentType, partPath string, altDepth, parseDepth int, budget *int64) []WordBlock {
-	if len(data) == 0 || altDepth >= docxMaxAltChunkDepth || parseDepth >= docxMaxParseDepth {
+	return docxExpandAltChunkDataWithOptions(data, contentType, partPath, altDepth, parseDepth, budget, docxMaxAltChunkDepth, docxMaxParseDepth, nil)
+}
+
+// docxExpandAltChunkDataWithOptions 携带显式深度上限与父容器配置展开altChunk（深度上限<=0或budget==nil表示不限，触限时通过父容器Warning发出诊断告警）
+// 入参: data altChunk原始字节载荷, contentType OPC内容类型, partPath 部件路径, altDepth 当前altChunk嵌套深度, parseDepth 继承的解析器递归深度, budget 剩余字节预算指针（nil表示不限）, maxAltDepth 最大altChunk嵌套深度（<=0不限）, maxParseDepth 最大解析递归深度（<=0不限）, parentPkg 父OPC容器包
+// 返回: []WordBlock 展开后的块列表
+func docxExpandAltChunkDataWithOptions(data []byte, contentType, partPath string, altDepth, parseDepth int, budget *int64, maxAltDepth, maxParseDepth int, parentPkg *opcPackage) []WordBlock {
+	if len(data) == 0 {
+		return nil
+	}
+	if (maxAltDepth > 0 && altDepth >= maxAltDepth) || (maxParseDepth > 0 && parseDepth >= maxParseDepth) {
+		if parentPkg != nil && parentPkg.warning != nil {
+			parentPkg.warning(Diagnostic{Stage: "parse", Code: "docx_altchunk_depth_limit", Part: partPath, Message: fmt.Sprintf("altChunk nesting depth exceeded limit (%d/%d)", altDepth, parseDepth)})
+		}
 		return nil
 	}
 	if budget != nil {
 		if int64(len(data)) > *budget {
+			if parentPkg != nil && parentPkg.warning != nil {
+				parentPkg.warning(Diagnostic{Stage: "parse", Code: "docx_altchunk_size_limit", Part: partPath, Message: fmt.Sprintf("altChunk byte size %d exceeds remaining budget %d", len(data), *budget)})
+			}
 			return nil
 		}
 		*budget -= int64(len(data))
@@ -6108,7 +6208,18 @@ func docxExpandAltChunkDataWithLimit(data []byte, contentType, partPath string, 
 	ctLow := strings.ToLower(strings.TrimSpace(contentType))
 	extLow := strings.ToLower(path.Ext(partPath))
 	if strings.Contains(ctLow, "wordprocessingml") || extLow == ".docx" || (len(data) >= 4 && data[0] == 'P' && data[1] == 'K' && data[2] == 0x03 && data[3] == 0x04) {
-		if subPkg, err := openOPC(bytes.NewReader(data), int64(len(data))); err == nil && subPkg != nil {
+		var subLimits ContainerLimits
+		if parentPkg != nil {
+			subLimits.MaxPartBytes = parentPkg.rawMaxPartBytes
+			subLimits.MaxDepth = parentPkg.maxDepth
+			if parentPkg.maxTotalBytes == 0 {
+				subLimits.MaxTotalBytes = -1
+			}
+		}
+		if subPkg, err := openOPCWithLimits(bytes.NewReader(data), int64(len(data)), subLimits); err == nil && subPkg != nil {
+			if parentPkg != nil {
+				subPkg.warning = parentPkg.warning
+			}
 			subParser := &docxParser{
 				pkg:             subPkg,
 				theme:           builtinDefaultTheme,
@@ -7581,11 +7692,18 @@ func (p *docxParser) parseAltChunkElement(sc *xmlScanner, part string) *WordAltC
 			ac.ContentType = p.pkg.contentType(target)
 			if data, err := p.pkg.readPart(target); err == nil && len(data) > 0 {
 				ac.Data = bytes.Clone(data)
-				if p.altChunkBudget == nil {
-					b := int64(docxMaxAltChunkBytes)
-					p.altChunkBudget = &b
+				subBudget := resolveOPCPartSubLimit(p.pkg, docxMaxAltChunkBytes)
+				var useBudget *int64
+				if subBudget > 0 {
+					if p.altChunkBudget == nil {
+						b := subBudget
+						p.altChunkBudget = &b
+					}
+					useBudget = p.altChunkBudget
 				}
-				ac.Blocks = docxExpandAltChunkDataWithLimit(data, ac.ContentType, target, p.altChunkDepth, p.parseDepth, p.altChunkBudget)
+				maxAltDepth := resolveOPCDepthLimit(p.pkg, docxMaxAltChunkDepth)
+				maxParseDepth := resolveOPCDepthLimit(p.pkg, docxMaxParseDepth)
+				ac.Blocks = docxExpandAltChunkDataWithOptions(data, ac.ContentType, target, p.altChunkDepth, p.parseDepth, useBudget, maxAltDepth, maxParseDepth, p.pkg)
 			}
 		}
 	}
@@ -9866,7 +9984,8 @@ func (e *docxLayoutEngine) measureBlocksNaturalWidth(blocks []WordBlock) float64
 	maxW := 0.0
 	isEven := e.isPageEven(e.curPage)
 	for _, blk := range docxFlattenBlocks(blocks) {
-		if blk.Kind == "paragraph" && blk.Paragraph != nil {
+		bKind := docxNormalizeBlockKind(blk)
+		if bKind == "paragraph" && blk.Paragraph != nil {
 			p := blk.Paragraph
 			indL, indR, firstLine := e.effectiveParagraphIndents(p, isEven)
 			bdrExtra := 0.0
@@ -9897,7 +10016,7 @@ func (e *docxLayoutEngine) measureBlocksNaturalWidth(blocks []WordBlock) float64
 					maxW = lw
 				}
 			}
-		} else if blk.Kind == "table" && blk.Table != nil {
+		} else if bKind == "table" && blk.Table != nil {
 			_, natW := e.measureTableAutoFitBounds(blk.Table)
 			if natW > maxW {
 				maxW = natW
@@ -10406,12 +10525,23 @@ func (e *docxLayoutEngine) measureVerticalBlocksHeight(blocks []WordBlock, width
 	maxColStep := docxDefaultFontSize * 1.35
 	totalColH := 0.0
 	for _, blk := range docxFlattenBlocks(blocks) {
-		if blk.Kind != "paragraph" || blk.Paragraph == nil {
+		if docxNormalizeBlockKind(blk) != "paragraph" || blk.Paragraph == nil {
 			continue
 		}
 		p := blk.Paragraph
 		paraH := p.IndentLeft + p.IndentRight + math.Max(0, p.FirstLine)
 		paraMaxSz := docxDefaultFontSize
+		if p.MathPara != nil {
+			docxEnsureMathNode(p.MathPara)
+			if p.MathPara.node != nil {
+				mSz, mClr := e.paragraphDefaultMathStyle(p)
+				if mSz > paraMaxSz {
+					paraMaxSz = mSz
+				}
+				_, mAsc, mDesc := measureOMMLWithProps(e.resolveOMMLNode(p.MathPara.node), e.fonts, mSz, mClr, e.doc.MathProperties)
+				paraH += math.Max(mAsc+mDesc+2.0, mSz)
+			}
+		}
 		for _, r := range p.Runs {
 			if !docxRunVisible(r, revMode) {
 				continue
@@ -10422,6 +10552,13 @@ func (e *docxLayoutEngine) measureVerticalBlocksHeight(blocks []WordBlock, width
 			}
 			if sz > paraMaxSz {
 				paraMaxSz = sz
+			}
+			if r.Math != nil {
+				docxEnsureMathNode(r.Math)
+				if r.Math.node != nil {
+					_, mAsc, mDesc := measureOMMLWithProps(e.resolveOMMLNode(r.Math.node), e.fonts, sz, docxEffectiveColor(r.Color), e.doc.MathProperties)
+					paraH += math.Max(mAsc+mDesc+2.0, sz)
+				}
 			}
 			if r.Image != nil && r.Image.Inline {
 				ih := r.Image.Height
@@ -10599,7 +10736,8 @@ func (e *docxLayoutEngine) layoutVerticalBlocksEx(blocks []WordBlock, width, hei
 	maxUsedH := 0.0
 	prevAfter := 0.0
 	for _, blk := range docxFlattenBlocks(blocks) {
-		if blk.Kind == "table" && blk.Table != nil {
+		bKind := docxNormalizeBlockKind(blk)
+		if bKind == "table" && blk.Table != nil {
 			th, te, tl := e.layoutNestedTable(blk.Table, math.Max(height, 48.0))
 			tblColW := math.Max(th, 24.0)
 			if isLR {
@@ -10632,7 +10770,7 @@ func (e *docxLayoutEngine) layoutVerticalBlocksEx(blocks []WordBlock, width, hei
 			prevAfter = 4.0
 			continue
 		}
-		if blk.Kind != "paragraph" || blk.Paragraph == nil {
+		if bKind != "paragraph" || blk.Paragraph == nil {
 			continue
 		}
 		p := blk.Paragraph
@@ -10723,6 +10861,10 @@ func (e *docxLayoutEngine) layoutVerticalBlocksEx(blocks []WordBlock, width, hei
 				lr.Text = p.ListLabel
 			}
 			allRuns = append(allRuns, lr)
+		}
+		if p.MathPara != nil && p.MathPara.node != nil && len(p.Runs) > 0 {
+			mSz, mClr := e.paragraphDefaultMathStyle(p)
+			allRuns = append(allRuns, WordRun{Math: p.MathPara, FontSize: mSz, Color: mClr})
 		}
 		for _, r := range p.Runs {
 			if docxRunVisible(r, revMode) {
@@ -11501,6 +11643,14 @@ func (e *docxLayoutEngine) enqueueFootnote(pb *docxPageBuilder, noteID int) int 
 	if nh <= 0 {
 		return num
 	}
+	if len(e.pendingFootnotes) > 0 {
+		fnState := &docxCellSplitState{
+			cl:     docxCellLayout{contentW: fnColW},
+			blocks: docxFlattenBlocks(prefixed),
+		}
+		e.pendingFootnotes = append(e.pendingFootnotes, docxPageFootnote{num: num, height: nh, layoutW: fnColW, blocks: prefixed, splitState: fnState})
+		return num
+	}
 	sepExtra := 0.0
 	if len(pb.footnotes) == 0 {
 		sepExtra = e.footnoteSeparatorHeight(pb, false)
@@ -11570,7 +11720,7 @@ func (e *docxLayoutEngine) enqueueFootnote(pb *docxPageBuilder, noteID int) int 
 			return num
 		}
 	}
-	e.pendingFootnotes = append(e.pendingFootnotes, docxPageFootnote{num: num, height: nh, layoutW: fnColW, splitState: fnState})
+	e.pendingFootnotes = append(e.pendingFootnotes, docxPageFootnote{num: num, height: nh, layoutW: fnColW, blocks: prefixed, splitState: fnState})
 	return num
 }
 

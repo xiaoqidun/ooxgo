@@ -301,7 +301,7 @@ type extraOPCContentType struct {
 	contentType string
 }
 
-// ContainerLimits 配置OPC容器与流式输入读取的安全上限，零值使用默认防OOM安全值，负值表示不限
+// ContainerLimits 配置OPC容器、嵌套深度与流式输入读取的安全上限，零值使用默认防崩溃安全值，负值表示不限
 type ContainerLimits struct {
 	MaxEntries           int
 	MaxPartBytes         int64
@@ -310,33 +310,35 @@ type ContainerLimits struct {
 	MaxRelsBytes         int64
 	MaxReaderMemoryBytes int64
 	MaxReaderTotalBytes  int64
+	MaxDepth             int
 }
 
 // readerConfig 保存打开OOXML阅读器时的内部配置项
 type readerConfig struct {
-	password           []byte
-	fontOpts           FontOptions
-	fontCache          *FontCache
-	warning            WarningFunc
-	sharedFonts        *fontCatalog
-	strict             bool
-	skipIntegrity      bool
-	skipHiddenSlides   bool
-	includeNotesPages  bool
-	decryptionKey      crypto.Decrypter
-	excelFitToWidth    int
-	excelAutoLandscape bool
-	excelShowGridLines *bool
-	excelEvalFilter    bool
-	excelLayoutMode    SheetLayoutMode
-	sourceFileName     string
-	sheetFilter        []string
-	revisionMode       string
-	showComments       *bool
-	limits             ContainerLimits
-	tempDir            string
-	disableTempFiles   bool
-	sceneOutlineMode   SceneOutlineMode
+	password             []byte
+	fontOpts             FontOptions
+	fontCache            *FontCache
+	warning              WarningFunc
+	sharedFonts          *fontCatalog
+	strict               bool
+	skipIntegrity        bool
+	skipHiddenSlides     bool
+	includeNotesPages    bool
+	decryptionKey        crypto.Decrypter
+	excelFitToWidth      int
+	excelAutoLandscape   bool
+	excelShowGridLines   *bool
+	excelEvalFilter      bool
+	excelLayoutMode      SheetLayoutMode
+	excelMaxPageHeightPt float64
+	sourceFileName       string
+	sheetFilter          []string
+	revisionMode         string
+	showComments         *bool
+	limits               ContainerLimits
+	tempDir              string
+	disableTempFiles     bool
+	sceneOutlineMode     SceneOutlineMode
 }
 
 // writeConfig 保存写出OOXML文档时的内部配置项
@@ -593,6 +595,15 @@ func WithSheetEvaluateAutoFilter(enable bool) ReaderOption {
 func WithSheetLayoutMode(mode SheetLayoutMode) ReaderOption {
 	return func(c *readerConfig) {
 		c.excelLayoutMode = mode
+	}
+}
+
+// WithSheetMaxPageHeight 配置工作表整表模式（SheetLayoutSheet）的纵向续页高度上限（单位pt；0采用ISO 32000-1标准14400pt，负值表示整表单页不竖向切页）
+// 入参: pt 纵向续页高度上限（磅）
+// 返回: ReaderOption 阅读器配置项
+func WithSheetMaxPageHeight(pt float64) ReaderOption {
+	return func(c *readerConfig) {
+		c.excelMaxPageHeightPt = pt
 	}
 }
 
@@ -2081,34 +2092,87 @@ func extractSmartArtPartsPlainText(parts *SmartArtParts) string {
 	if len(raw) == 0 {
 		return ""
 	}
-	sc := newXMLScanner(raw)
+	processed, err := preprocessMCEXML(raw)
+	if err != nil {
+		return ""
+	}
 	var lines []string
 	var cur strings.Builder
 	inPara := false
-	for sc.next() {
-		switch sc.kind {
-		case xmlStart:
-			if sc.isLocal("p") {
-				cur.Reset()
-				inPara = true
-			} else if sc.isLocal("t") {
-				txt := sc.readElementText()
-				if inPara {
-					cur.WriteString(txt)
-				} else if tr := strings.TrimSpace(txt); tr != "" {
-					lines = append(lines, tr)
+	var scan func(sc *xmlScanner)
+	scan = func(sc *xmlScanner) {
+		for sc.next() {
+			switch sc.kind {
+			case xmlStart:
+				if sc.isLocal("AlternateContent") {
+					sc.scanAlternateContent(docxMCSupports, func(b *xmlScanner) {
+						if b.kind == xmlStart {
+							depth := 1
+							for depth > 0 && b.next() {
+								switch b.kind {
+								case xmlStart:
+									if b.isLocal("AlternateContent") {
+										b.scanAlternateContent(docxMCSupports, func(nb *xmlScanner) {
+											if nb.kind == xmlStart {
+												rawSub := nb.captureElementXML()
+												if len(rawSub) > 0 {
+													scan(newXMLScanner(rawSub))
+												}
+											}
+										})
+										continue
+									}
+									if b.isLocal("p") {
+										cur.Reset()
+										inPara = true
+									} else if b.isLocal("t") {
+										txt := b.readElementText()
+										if inPara {
+											cur.WriteString(txt)
+										} else if tr := strings.TrimSpace(txt); tr != "" {
+											lines = append(lines, tr)
+										}
+										continue
+									}
+									depth++
+								case xmlEnd:
+									if b.isLocal("p") && inPara {
+										if tr := strings.TrimSpace(cur.String()); tr != "" {
+											lines = append(lines, tr)
+										}
+										cur.Reset()
+										inPara = false
+									}
+									depth--
+								}
+							}
+						}
+					})
+					continue
 				}
-			}
-		case xmlEnd:
-			if sc.isLocal("p") && inPara {
-				if tr := strings.TrimSpace(cur.String()); tr != "" {
-					lines = append(lines, tr)
+				if sc.isLocal("p") {
+					cur.Reset()
+					inPara = true
+				} else if sc.isLocal("t") {
+					txt := sc.readElementText()
+					if inPara {
+						cur.WriteString(txt)
+					} else if tr := strings.TrimSpace(txt); tr != "" {
+						lines = append(lines, tr)
+					}
 				}
-				cur.Reset()
-				inPara = false
+			case xmlEnd:
+				if sc.isLocal("p") && inPara {
+					if tr := strings.TrimSpace(cur.String()); tr != "" {
+						lines = append(lines, tr)
+					}
+					cur.Reset()
+					inPara = false
+				}
 			}
 		}
 	}
+	scan(newXMLScanner(processed))
 	return strings.Join(lines, "\n")
 }
 
@@ -2116,21 +2180,7 @@ func extractSmartArtPartsPlainText(parts *SmartArtParts) string {
 // 入参: blk Word块结构
 // 返回: string 规范块类型名称
 func resolveWordBlockKind(blk WordBlock) string {
-	if blk.Kind != "" {
-		return blk.Kind
-	}
-	switch {
-	case blk.Paragraph != nil:
-		return "paragraph"
-	case blk.Table != nil:
-		return "table"
-	case blk.SDT != nil:
-		return "sdt"
-	case blk.AltChunk != nil:
-		return "altChunk"
-	default:
-		return ""
-	}
+	return docxNormalizeBlockKind(blk)
 }
 
 // docxStructuredBlocksPlainText 按指定修订模式提取WordBlock序列纯文本并兼容未显式填写Kind的手工构造块
@@ -2342,9 +2392,25 @@ func appendDOCXStructuredBlocks(blocks []WordBlock, revMode, loc string, out *[]
 							*out = append(*out, StructuredBlock{Type: "image", Text: alt, Location: loc})
 						}
 					}
-					if run.VML != nil {
-						for _, blks := range run.VML.textBoxes {
-							appendDOCXStructuredBlocks(blks, revMode, loc, out)
+					if run.VML != nil && len(run.VML.textBoxes) > 0 {
+						seenTB := make(map[string]bool, len(run.VML.textBoxes))
+						for _, k := range run.VML.textBoxOrder {
+							if blks, ok := run.VML.textBoxes[k]; ok && !seenTB[k] {
+								seenTB[k] = true
+								appendDOCXStructuredBlocks(blks, revMode, loc, out)
+							}
+						}
+						if len(seenTB) < len(run.VML.textBoxes) {
+							remKeys := make([]string, 0, len(run.VML.textBoxes)-len(seenTB))
+							for k := range run.VML.textBoxes {
+								if !seenTB[k] {
+									remKeys = append(remKeys, k)
+								}
+							}
+							sort.Strings(remKeys)
+							for _, k := range remKeys {
+								appendDOCXStructuredBlocks(run.VML.textBoxes[k], revMode, loc, out)
+							}
 						}
 					}
 				}
@@ -2427,9 +2493,11 @@ func appendDOCXStructuredBlocks(blocks []WordBlock, revMode, loc string, out *[]
 			rowSpans := make([][]int, len(tbl.Rows))
 			colSpans := make([][]int, len(tbl.Rows))
 			hasMerge := false
-			vMergeAnchor := make([]int, numCols)
-			for ci := range vMergeAnchor {
-				vMergeAnchor[ci] = -1
+			vMergeAnchorRow := make([]int, numCols)
+			vMergeAnchorCol := make([]int, numCols)
+			for ci := range vMergeAnchorRow {
+				vMergeAnchorRow[ci] = -1
+				vMergeAnchorCol[ci] = -1
 			}
 			var sb strings.Builder
 			for ri, row := range tbl.Rows {
@@ -2453,8 +2521,12 @@ func appendDOCXStructuredBlocks(blocks []WordBlock, revMode, loc string, out *[]
 					}
 					if cell.VMergeContinue {
 						hasMerge = true
-						if anchor := vMergeAnchor[col]; anchor >= 0 && anchor < ri {
-							rowSpans[anchor][col]++
+						if ar := vMergeAnchorRow[col]; ar >= 0 && ar < ri {
+							if ac := vMergeAnchorCol[col]; ac >= 0 && ac < numCols {
+								if need := ri - ar + 1; need > rowSpans[ar][ac] {
+									rowSpans[ar][ac] = need
+								}
+							}
 						}
 					} else {
 						cells[col] = strings.TrimSpace(docxStructuredBlocksPlainText(cell.Blocks, revMode))
@@ -2464,13 +2536,15 @@ func appendDOCXStructuredBlocks(blocks []WordBlock, revMode, loc string, out *[]
 						}
 						cs[col] = span
 						for k := col; k < col+span; k++ {
-							vMergeAnchor[k] = ri
+							vMergeAnchorRow[k] = ri
+							vMergeAnchorCol[k] = col
 						}
 					}
 					col += span
 				}
 				for ci := col; ci < numCols; ci++ {
-					vMergeAnchor[ci] = -1
+					vMergeAnchorRow[ci] = -1
+					vMergeAnchorCol[ci] = -1
 				}
 				if ri == 0 && row.IsHeader {
 					headers = append([]string(nil), cells...)
@@ -3416,7 +3490,7 @@ func (r *Reader) Properties() (DocumentProperties, error) {
 	if r.pkg == nil {
 		return DocumentProperties{}, os.ErrClosed
 	}
-	return r.pkg.properties(), nil
+	return r.pkg.propertiesStrict()
 }
 
 // ListParts 返回OPC容器内所有部件路径列表并在关闭后返回os.ErrClosed
@@ -4223,13 +4297,13 @@ func (r *Reader) Close() error {
 	return firstErr
 }
 
-// propertiesLocked 在调用方已持有活跃读计数的前提下读取文档元数据属性副本
-// 返回: DocumentProperties 文档元数据属性副本
-func (r *Reader) propertiesLocked() DocumentProperties {
+// propertiesLocked 在调用方已持有活跃读计数的前提下严格读取文档元数据属性副本
+// 返回: DocumentProperties 文档元数据属性副本, error 属性XML读取或MCE预处理错误
+func (r *Reader) propertiesLocked() (DocumentProperties, error) {
 	if r == nil || r.pkg == nil {
-		return DocumentProperties{}
+		return DocumentProperties{}, nil
 	}
-	return r.pkg.properties()
+	return r.pkg.propertiesStrict()
 }
 
 // wordLocked 在调用方已持有活跃读计数的前提下解析并返回WordDocument深拷贝副本，避免嵌套acquireRead被并发Close截断
@@ -4302,7 +4376,11 @@ func (r *Reader) presentationLocked(ctx context.Context) (*Presentation, error) 
 	if !ok || prov == nil {
 		return nil, ErrUnsupportedFormat
 	}
-	return prov.pptxBuildPresentationContext(ctx, r.propertiesLocked())
+	props, err := r.propertiesLocked()
+	if err != nil {
+		return nil, err
+	}
+	return prov.pptxBuildPresentationContext(ctx, props)
 }
 
 // clonePublicFontData 返回与内部字体目录隔离且在当前Reader生命周期内跨页复用的只读原始字体字节副本

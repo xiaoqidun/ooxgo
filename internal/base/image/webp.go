@@ -266,15 +266,21 @@ var (
 	}
 )
 
-// webpContainer 保存解析后的RIFF WEBP块定位与扩展头宽高
+// webpContainer 保存解析后的RIFF WEBP块定位、扩展头画布宽高与首帧ANMF帧头元数据
 type webpContainer struct {
-	width   int
-	height  int
-	hasVP8X bool
-	hasANMF bool
-	vp8     []byte
-	vp8l    []byte
-	alph    []byte
+	width         int
+	height        int
+	hasVP8X       bool
+	hasANMF       bool
+	frameX        int
+	frameY        int
+	frameW        int
+	frameH        int
+	frameDuration int
+	frameFlags    byte
+	vp8           []byte
+	vp8l          []byte
+	alph          []byte
 }
 
 // vp8lBitReader 提供WebP无损位流的LSB-first高效位读取器
@@ -414,6 +420,12 @@ func parseWebPContainer(data []byte) (*webpContainer, error) {
 			}
 			if c.vp8 == nil && c.vp8l == nil {
 				c.hasANMF = true
+				c.frameX = (int(payload[0]) | (int(payload[1]) << 8) | (int(payload[2]) << 16)) * 2
+				c.frameY = (int(payload[3]) | (int(payload[4]) << 8) | (int(payload[5]) << 16)) * 2
+				c.frameW = 1 + (int(payload[6]) | (int(payload[7]) << 8) | (int(payload[8]) << 16))
+				c.frameH = 1 + (int(payload[9]) | (int(payload[10]) << 8) | (int(payload[11]) << 16))
+				c.frameDuration = int(payload[12]) | (int(payload[13]) << 8) | (int(payload[14]) << 16)
+				c.frameFlags = payload[15]
 				sub := payload[16:]
 				for sp := 0; len(sub)-sp >= 8; {
 					stag := string(sub[sp : sp+4])
@@ -503,6 +515,30 @@ func decodeWebP(data []byte) (*stdimg.RGBA, Info, error) {
 	}
 	if err != nil {
 		return nil, Info{}, err
+	}
+	if c.hasANMF && c.hasVP8X && (c.frameX != 0 || c.frameY != 0 || rgba.Bounds().Dx() != c.width || rgba.Bounds().Dy() != c.height) {
+		canvas := stdimg.NewRGBA(stdimg.Rect(0, 0, c.width, c.height))
+		srcW := rgba.Bounds().Dx()
+		srcH := rgba.Bounds().Dy()
+		if c.frameX >= 0 && c.frameY >= 0 && c.frameX < c.width && c.frameY < c.height {
+			copyW := srcW
+			if maxW := c.width - c.frameX; copyW > maxW {
+				copyW = maxW
+			}
+			copyH := srcH
+			if maxH := c.height - c.frameY; copyH > maxH {
+				copyH = maxH
+			}
+			if copyW > 0 && copyH > 0 {
+				rowBytes := copyW * 4
+				for y := 0; y < copyH; y++ {
+					srcOff := y * rgba.Stride
+					dstOff := (c.frameY+y)*canvas.Stride + c.frameX*4
+					copy(canvas.Pix[dstOff:dstOff+rowBytes], rgba.Pix[srcOff:srcOff+rowBytes])
+				}
+			}
+		}
+		rgba = canvas
 	}
 	info := Info{Format: "webp", Width: rgba.Bounds().Dx(), Height: rgba.Bounds().Dy()}
 	return rgba, info, nil

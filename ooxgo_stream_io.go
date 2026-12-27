@@ -527,49 +527,97 @@ func xmlSafeUTF8Cut(b []byte) int {
 	return cut
 }
 
-// tokenBufLimit 返回流式扫描器单标签缓冲字节上限
+// tokenBufLimit 返回流式扫描器单标签缓冲字节上限（0表示不限）
 // 返回: int 最大标签缓冲字节数
 func (s *xmlStreamScanner) tokenBufLimit() int {
+	if s.maxTokenBuf < 0 {
+		return 0
+	}
 	if s.maxTokenBuf > 0 {
 		return s.maxTokenBuf
 	}
 	return xmlStreamMaxTokenBufSize
 }
 
-// elemTextLimit 返回流式扫描器单元素文本收集字节上限
+// elemTextLimit 返回流式扫描器单元素文本收集字节上限（0表示不限）
 // 返回: int 最大元素文本字节数
 func (s *xmlStreamScanner) elemTextLimit() int {
+	if s.maxElemText < 0 {
+		return 0
+	}
 	if s.maxElemText > 0 {
 		return s.maxElemText
 	}
 	return xmlStreamMaxElemTextSize
 }
 
-// captureLimit 返回流式扫描器单元素原始XML子树捕获字节上限
+// captureLimit 返回流式扫描器单元素原始XML子树捕获字节上限（0表示不限）
 // 返回: int 最大子树捕获字节数
 func (s *xmlStreamScanner) captureLimit() int {
+	if s.maxCapture < 0 {
+		return 0
+	}
 	if s.maxCapture > 0 {
 		return s.maxCapture
 	}
 	return xmlStreamMaxCaptureSize
 }
 
-// depthLimit 返回流式扫描器最大元素嵌套深度上限
+// depthLimit 返回流式扫描器最大元素嵌套深度上限（0表示不限）
 // 返回: int 最大嵌套深度
 func (s *xmlStreamScanner) depthLimit() int {
+	if s.maxDepth < 0 {
+		return 0
+	}
 	if s.maxDepth > 0 {
 		return s.maxDepth
 	}
 	return xmlStreamMaxDepth
 }
 
-// nsStackLimit 返回流式扫描器活跃命名空间栈条目总数上限
+// nsStackLimit 返回流式扫描器活跃命名空间栈条目总数上限（0表示不限）
 // 返回: int 最大命名空间栈条目数
 func (s *xmlStreamScanner) nsStackLimit() int {
+	if s.maxNSStack < 0 {
+		return 0
+	}
 	if s.maxNSStack > 0 {
 		return s.maxNSStack
 	}
 	return xmlStreamMaxNSStack
+}
+
+// applyOPCPackageLimits 按已打开OPC容器的单部件与嵌套深度配置同步流式XML扫描器安全上限
+// 入参: pkg 只读OPC容器包（可为nil）
+func (s *xmlStreamScanner) applyOPCPackageLimits(pkg *opcPackage) {
+	if s == nil || pkg == nil {
+		return
+	}
+	if pkg.rawMaxPartBytes < 0 {
+		s.maxTokenBuf = -1
+		s.maxElemText = -1
+		s.maxCapture = -1
+	} else if pkg.rawMaxPartBytes > 0 {
+		maxInt := int64(int(^uint(0) >> 1))
+		lim := pkg.rawMaxPartBytes
+		if lim > maxInt {
+			lim = maxInt
+		}
+		if int(lim) > 0 {
+			s.maxTokenBuf = int(lim)
+			s.maxElemText = int(lim)
+			s.maxCapture = int(lim)
+		}
+	}
+	if pkg.maxDepth < 0 {
+		s.maxDepth = -1
+		s.maxNSStack = -1
+	} else if pkg.maxDepth > 0 {
+		s.maxDepth = pkg.maxDepth
+		if pkg.maxDepth > xmlStreamMaxNSStack/2 {
+			s.maxNSStack = pkg.maxDepth * 2
+		}
+	}
 }
 
 // failLimit 记录流式扫描器安全上限错误并立即置为终止态
@@ -596,7 +644,7 @@ func (s *xmlStreamScanner) failLimit(err error) bool {
 // 入参: prefix 命名空间前缀, uri 命名空间URI
 // 返回: bool 是否压栈成功
 func (s *xmlStreamScanner) pushNS(prefix, uri string) bool {
-	if len(s.nsStack) >= s.nsStackLimit() {
+	if nsLim := s.nsStackLimit(); nsLim > 0 && len(s.nsStack) >= nsLim {
 		return s.failLimit(errXMLStreamNSStackTooDeep)
 	}
 	if s.nsIndex == nil && len(s.nsStack) >= xmlStreamNSLinearLimit {
@@ -640,7 +688,7 @@ func (s *xmlStreamScanner) compact(drop int) {
 	if s.capture != nil && drop > s.capPos {
 		capLimit := s.captureLimit()
 		addLen := drop - s.capPos
-		if s.capture.Len() > capLimit-addLen {
+		if capLimit > 0 && s.capture.Len() > capLimit-addLen {
 			if s.readErr == nil {
 				s.readErr = errXMLStreamElemTooLarge
 			}
@@ -682,7 +730,7 @@ func (s *xmlStreamScanner) fillMore(keepFrom int) (int, bool) {
 	}
 	if s.end == len(s.buf) {
 		maxBuf := s.tokenBufLimit()
-		if len(s.buf) >= maxBuf {
+		if maxBuf > 0 && len(s.buf) >= maxBuf {
 			if s.readErr == nil {
 				s.readErr = errXMLStreamTokenTooLarge
 			}
@@ -690,7 +738,17 @@ func (s *xmlStreamScanner) fillMore(keepFrom int) (int, bool) {
 			return shifted, false
 		}
 		newCap := len(s.buf) * 2
-		if newCap > maxBuf || newCap <= len(s.buf) {
+		if newCap <= len(s.buf) {
+			if maxBuf > 0 {
+				newCap = maxBuf
+			} else {
+				if s.readErr == nil {
+					s.readErr = errXMLStreamTokenTooLarge
+				}
+				s.eof = true
+				return shifted, false
+			}
+		} else if maxBuf > 0 && newCap > maxBuf {
 			newCap = maxBuf
 		}
 		grown := make([]byte, newCap)
@@ -896,34 +954,28 @@ func (s *xmlStreamScanner) skipDeclaration() {
 	}
 }
 
-// scanEndTag 流式扫描并解析完整XML结束标签
+// scanEndTag 流式扫描并解析完整XML结束标签（遇到未闭合EOF截断时返回语法错误）
 // 返回: bool 是否成功解析结束标签事件
 func (s *xmlStreamScanner) scanEndTag() bool {
 	s.tokStart = s.pos
 	scanPos := s.pos + 2
 	closePos := -1
+	closed := false
 	for {
 		if gt := bytes.IndexByte(s.buf[scanPos:s.end], '>'); gt >= 0 {
 			closePos = scanPos + gt
+			closed = true
 			break
 		}
 		if s.eof {
-			closePos = s.end
 			break
 		}
 		scanPos = s.end
 		shifted, _ := s.fillMore(s.tokStart)
 		scanPos -= shifted
 	}
-	if s.readErr != nil && closePos == s.end {
-		s.pos = s.end
-		s.kind = xmlEOF
-		s.rawName = nil
-		s.local = nil
-		s.text = nil
-		s.attrs = s.attrScratch[:0]
-		s.inCDATA = false
-		return false
+	if !closed {
+		return s.failLimit(fmt.Errorf("unterminated xml end tag: %w", io.ErrUnexpectedEOF))
 	}
 	p := s.tokStart + 2
 	for p < closePos && isXMLSpace(s.buf[p]) {
@@ -935,11 +987,7 @@ func (s *xmlStreamScanner) scanEndTag() bool {
 	}
 	s.rawName = s.buf[nameStart:p]
 	s.local = xmlLocalNameBytes(s.rawName)
-	if closePos < s.end && s.buf[closePos] == '>' {
-		s.pos = closePos + 1
-	} else {
-		s.pos = closePos
-	}
+	s.pos = closePos + 1
 	s.kind = xmlEnd
 	s.pendingPop = true
 	s.text = nil
@@ -987,6 +1035,7 @@ func (s *xmlStreamScanner) scanStartTag() bool {
 	nameEnd := rel
 	spans := s.attrSpanScratch[:0]
 	selfClose := false
+	tagClosed := false
 	for {
 		for {
 			base := s.tokStart
@@ -1005,6 +1054,7 @@ func (s *xmlStreamScanner) scanStartTag() bool {
 		b := s.buf[s.tokStart+rel]
 		if b == '>' {
 			rel++
+			tagClosed = true
 			break
 		}
 		if b == '/' {
@@ -1023,6 +1073,7 @@ func (s *xmlStreamScanner) scanStartTag() bool {
 			}
 			if s.tokStart+rel < s.end && s.buf[s.tokStart+rel] == '>' {
 				rel++
+				tagClosed = true
 			}
 			break
 		}
@@ -1118,6 +1169,9 @@ func (s *xmlStreamScanner) scanStartTag() bool {
 		}
 	}
 	base := s.tokStart
+	if !tagClosed {
+		return s.failLimit(fmt.Errorf("unterminated xml start tag: %w", io.ErrUnexpectedEOF))
+	}
 	if s.readErr != nil && base+rel >= s.end {
 		s.pos = s.end
 		s.kind = xmlEOF
@@ -1129,7 +1183,7 @@ func (s *xmlStreamScanner) scanStartTag() bool {
 		return false
 	}
 	data := s.buf
-	if s.depth >= s.depthLimit() {
+	if dLim := s.depthLimit(); dLim > 0 && s.depth >= dLim {
 		return s.failLimit(errXMLStreamDepthTooDeep)
 	}
 	s.rawName = data[base+nameStart : base+nameEnd]
@@ -1470,7 +1524,7 @@ func (s *xmlStreamScanner) readElementBytes() ([]byte, error) {
 				continue
 			}
 			if s.inCDATA || bytes.IndexByte(s.text, '&') < 0 {
-				if len(dst) > limit-len(s.text) {
+				if limit > 0 && len(dst) > limit-len(s.text) {
 					if s.readErr == nil {
 						s.readErr = errXMLStreamElemTooLarge
 					}
@@ -1481,7 +1535,7 @@ func (s *xmlStreamScanner) readElementBytes() ([]byte, error) {
 				dst = append(dst, s.text...)
 			} else {
 				dec := decodeXMLText(s.text)
-				if len(dst) > limit-len(dec) {
+				if limit > 0 && len(dst) > limit-len(dec) {
 					if s.readErr == nil {
 						s.readErr = errXMLStreamElemTooLarge
 					}
@@ -1524,7 +1578,7 @@ func (s *xmlStreamScanner) readElementText() (string, error) {
 			if chunk == "" {
 				continue
 			}
-			if totalLen > limit-len(chunk) {
+			if limit > 0 && totalLen > limit-len(chunk) {
 				if s.readErr == nil {
 					s.readErr = errXMLStreamElemTooLarge
 				}
@@ -1559,7 +1613,7 @@ func (s *xmlStreamScanner) captureElementXML() ([]byte, error) {
 		return nil, s.readErr
 	}
 	limit := s.captureLimit()
-	if s.pos-s.tokStart > limit {
+	if limit > 0 && s.pos-s.tokStart > limit {
 		if s.readErr == nil {
 			s.readErr = errXMLStreamElemTooLarge
 		}
@@ -1579,7 +1633,7 @@ func (s *xmlStreamScanner) captureElementXML() ([]byte, error) {
 		if pending < 0 {
 			pending = 0
 		}
-		if s.capture == nil || out.Len() > limit-pending {
+		if s.capture == nil || (limit > 0 && out.Len() > limit-pending) {
 			if s.readErr == nil {
 				s.readErr = errXMLStreamElemTooLarge
 			}
@@ -1603,7 +1657,7 @@ func (s *xmlStreamScanner) captureElementXML() ([]byte, error) {
 	}
 	if s.pos > s.capPos {
 		tailLen := s.pos - s.capPos
-		if out.Len() > limit-tailLen {
+		if limit > 0 && out.Len() > limit-tailLen {
 			if s.readErr == nil {
 				s.readErr = errXMLStreamElemTooLarge
 			}
@@ -2023,9 +2077,63 @@ func (w *opcStreamWriter) copyZipFileBounded(zf *zip.File, partPath, contentType
 	return nil
 }
 
+// validatePreservedXMLZipFile 以常数内存流式校验待保真拷贝XML ZIP条目的MCE MustUnderstand与嵌套深度上限
+// 入参: zf 源ZIP条目指针, partPath 部件路径, srcPkg 源OPC容器
+// 返回: error MCE不支持、深度超限或解压读取错误
+func (w *opcStreamWriter) validatePreservedXMLZipFile(zf *zip.File, partPath string, srcPkg *opcPackage) error {
+	if zf == nil {
+		return nil
+	}
+	rawSize := int64(0)
+	maxDepth := 0
+	if srcPkg != nil {
+		rawSize = srcPkg.rawSize
+		maxDepth = srcPkg.maxDepth
+	}
+	explicitStream := opcMaxStreamPartBytes
+	if w.hasStreamLimits {
+		explicitStream = w.maxStreamPartBytes
+	} else if srcPkg != nil && srcPkg.maxStreamBytes != 0 {
+		explicitStream = srcPkg.maxStreamBytes
+	}
+	partLimit := resolveStreamPartLimit(zf, rawSize, explicitStream)
+	key := normalizeOPCPartName(partPath)
+	var ovTracker *opcDecompTracker
+	if srcPkg != nil {
+		srcKey := canonicalOPCPartKey(zf.Name)
+		if srcKey == "" {
+			srcKey = key
+		}
+		if srcPkg.overlapDet.isOverlapped(key) || (srcKey != key && srcPkg.overlapDet.isOverlapped(srcKey)) {
+			if ovLim := resolveOverlapLimit(rawSize, 0, explicitStream); ovLim > 0 {
+				ovTracker = &opcDecompTracker{limit: ovLim, errPrefix: "opc overlapping zip entries decompressed size"}
+			}
+		}
+	}
+	rawRC, err := zf.Open()
+	if err != nil {
+		return err
+	}
+	rc := rawRC
+	if partLimit > 0 || ovTracker != nil {
+		rc = newOPCLimitedReadCloser(rawRC, key, partLimit, nil, ovTracker)
+	}
+	var mceOpts []mceOption
+	if maxDepth != 0 {
+		mceOpts = append(mceOpts, mceWithMaxDepth(maxDepth))
+	}
+	mr := newMCEXMLReader(rc, mceOpts...)
+	_, copyErr := io.Copy(io.Discard, mr)
+	closeErr := rc.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	return closeErr
+}
+
 // CopyPreservedParts 从源OPC容器增量零解压透传全部未受管部件、默认内容类型与关系并自动清除数字签名与被剥离的宏部件
 // 入参: srcPkg 源OPC容器, managedParts 已受管部件路径集合, managedRootRelTypes 已受管根级关系类型集合
-// 返回: error 透传或读取关系错误
+// 返回: error 透传、MCE校验或读取关系错误
 func (w *opcStreamWriter) CopyPreservedParts(srcPkg *opcPackage, managedParts map[string]bool, managedRootRelTypes map[string]bool) error {
 	if w == nil || w.closed {
 		return os.ErrClosed
@@ -2058,6 +2166,7 @@ func (w *opcStreamWriter) CopyPreservedParts(srcPkg *opcPackage, managedParts ma
 	customNorm := normalizeOPCPartName(opcCustomPropsPath(srcPkg))
 	coreNorm := normalizeOPCPartName(opcCorePropsPath(srcPkg))
 	appNorm := normalizeOPCPartName(opcAppPropsPath(srcPkg))
+	hasActiveNonDefaultCustom := customNorm != "" && customNorm != "docprops/custom.xml" && srcPkg.hasPart(customNorm)
 	mainNorm := normalizeOPCPartName(srcPkg.mainPartPath())
 	macroRelTargets := make(map[string]bool)
 	printerRelTargets := make(map[string]bool)
@@ -2114,13 +2223,25 @@ func (w *opcStreamWriter) CopyPreservedParts(srcPkg *opcPackage, managedParts ma
 		if w.hasProps && (norm == "docprops/core.xml" || (coreNorm != "" && norm == coreNorm)) {
 			continue
 		}
+		if w.hasProps && (norm == "docprops/app.xml" || (appNorm != "" && norm == appNorm)) {
+			continue
+		}
 		if w.hasProps && (norm == "docprops/custom.xml" || (customNorm != "" && norm == customNorm)) {
+			if hasActiveNonDefaultCustom && norm == "docprops/custom.xml" {
+				continue
+			}
 			raw, rerr := srcPkg.readPart(part)
 			if rerr != nil && !errors.Is(rerr, ErrPartNotFound) {
+				w.stickyErr = rerr
 				return rerr
 			}
 			if rerr == nil && len(raw) > 0 {
-				w.props.Custom = mergeCustomPropsWithLabels(parseCustomPropsXML(raw), true, w.props.Custom, nil)
+				existing, perr := parseCustomPropsXMLStrictWithDepth(raw, srcPkg.maxDepth)
+				if perr != nil {
+					w.stickyErr = perr
+					return perr
+				}
+				w.props.Custom = mergeCustomPropsWithLabels(existing, true, w.props.Custom, nil)
 			}
 			continue
 		}
@@ -2134,7 +2255,14 @@ func (w *opcStreamWriter) CopyPreservedParts(srcPkg *opcPackage, managedParts ma
 		if (w.stripMacros && isOPCMacroContentType(ct)) || (w.stripPrinterSettings && isOPCPrinterSettingsContentType(ct)) {
 			ct = "application/octet-stream"
 		}
+		isXMLPart := strings.HasSuffix(norm, ".xml") || strings.Contains(strings.ToLower(ct), "xml")
 		if zf, ok := srcPkg.files[norm]; ok && zf != nil {
+			if isXMLPart {
+				if merr := w.validatePreservedXMLZipFile(zf, part, srcPkg); merr != nil {
+					w.stickyErr = merr
+					return merr
+				}
+			}
 			if err := w.copyZipFileBounded(zf, part, ct, srcPkg); err != nil {
 				return err
 			}
@@ -2142,6 +2270,16 @@ func (w *opcStreamWriter) CopyPreservedParts(srcPkg *opcPackage, managedParts ma
 			data, err := srcPkg.readPart(part)
 			if err != nil {
 				return err
+			}
+			if isXMLPart {
+				var mceOpts []mceOption
+				if srcPkg.maxDepth != 0 {
+					mceOpts = append(mceOpts, mceWithMaxDepth(srcPkg.maxDepth))
+				}
+				if _, merr := preprocessMCEXML(data, mceOpts...); merr != nil {
+					w.stickyErr = merr
+					return merr
+				}
 			}
 			if err := w.AddPart(part, ct, data); err != nil {
 				return err
@@ -2658,38 +2796,41 @@ func (w *opcStreamWriter) FinishContext(ctx context.Context) error {
 		}
 	}
 	if w.hasProps {
-		if !w.written["docprops/core.xml"] || w.props.isZero() {
-			kept := w.rootRels[:0]
-			for _, r := range w.rootRels {
-				if !w.written["docprops/core.xml"] && matchRelType(r.Type, relTypeCoreProps) {
+		resolvePropTarget := func(relType, defaultTarget string) (string, int) {
+			target := defaultTarget
+			relIdx := -1
+			for i, r := range w.rootRels {
+				if !matchRelType(r.Type, relType) {
 					continue
 				}
-				if w.props.isZero() {
-					if !w.written["docprops/app.xml"] && matchRelType(r.Type, relTypeExtProps) {
-						continue
+				relIdx = i
+				if !strings.EqualFold(r.TargetMode, "External") && !isOPCEscapingPath(r.Target) {
+					if cleaned := cleanOPCPartPath(r.Target); cleaned != "" {
+						target = cleaned
 					}
-					if !w.written["docprops/custom.xml"] && matchRelType(r.Type, relTypeCustomProps) {
-						continue
+				}
+				break
+			}
+			return target, relIdx
+		}
+		syncSinglePropRel := func(relType string, keepIdx int, target string) {
+			kept := make([]opcRel, 0, len(w.rootRels))
+			for i, r := range w.rootRels {
+				if matchRelType(r.Type, relType) {
+					if i == keepIdx && target != "" {
+						r.Target = target
+						r.TargetMode = ""
+						kept = append(kept, r)
 					}
+					continue
 				}
 				kept = append(kept, r)
 			}
 			w.rootRels = kept
-			w.rebuildRootRelIdx()
 		}
 		usedIDs := make(map[string]bool, len(w.rootRels)+3)
-		hasCoreRel := false
-		hasAppRel := false
-		hasCustomRel := false
 		for _, r := range w.rootRels {
 			usedIDs[r.ID] = true
-			if matchRelType(r.Type, relTypeCoreProps) {
-				hasCoreRel = true
-			} else if matchRelType(r.Type, relTypeExtProps) {
-				hasAppRel = true
-			} else if matchRelType(r.Type, relTypeCustomProps) {
-				hasCustomRel = true
-			}
 		}
 		nextRID := func() string {
 			for i := 1; ; i++ {
@@ -2700,29 +2841,83 @@ func (w *opcStreamWriter) FinishContext(ctx context.Context) error {
 				}
 			}
 		}
-		if !w.written["docprops/core.xml"] {
-			if err := w.AddPart("docProps/core.xml", ctCoreProps, buildCorePropsXML(w.props)); err != nil {
-				return fail(err)
+		if w.props.isZero() {
+			kept := w.rootRels[:0]
+			for _, r := range w.rootRels {
+				if !w.written["docprops/core.xml"] && matchRelType(r.Type, relTypeCoreProps) {
+					continue
+				}
+				if !w.written["docprops/app.xml"] && matchRelType(r.Type, relTypeExtProps) {
+					continue
+				}
+				if !w.written["docprops/custom.xml"] && matchRelType(r.Type, relTypeCustomProps) {
+					continue
+				}
+				kept = append(kept, r)
 			}
-			if !hasCoreRel {
-				w.rootRels = append(w.rootRels, opcRel{ID: nextRID(), Type: relTypeCoreProps, Target: "docProps/core.xml"})
+			w.rootRels = kept
+			hasCoreRel := false
+			for _, r := range w.rootRels {
+				if matchRelType(r.Type, relTypeCoreProps) {
+					hasCoreRel = true
+					break
+				}
 			}
-		}
-		if w.props.hasAppProps() && !w.written["docprops/app.xml"] {
-			if err := w.AddPart("docProps/app.xml", ctExtProps, buildAppPropsXML(w.props)); err != nil {
-				return fail(err)
+			if !w.written["docprops/core.xml"] {
+				if err := w.AddPart("docProps/core.xml", ctCoreProps, buildCorePropsXML(w.props)); err != nil {
+					return fail(err)
+				}
+				if !hasCoreRel {
+					w.rootRels = append(w.rootRels, opcRel{ID: nextRID(), Type: relTypeCoreProps, Target: "docProps/core.xml"})
+				}
 			}
-			if !hasAppRel {
-				w.rootRels = append(w.rootRels, opcRel{ID: nextRID(), Type: relTypeExtProps, Target: "docProps/app.xml"})
+			w.rebuildRootRelIdx()
+		} else {
+			coreTarget, coreIdx := resolvePropTarget(relTypeCoreProps, "docProps/core.xml")
+			coreNorm := strings.ToLower(coreTarget)
+			if !w.written[coreNorm] {
+				if err := w.AddPart(coreTarget, ctCoreProps, buildCorePropsXML(w.props)); err != nil {
+					return fail(err)
+				}
 			}
-		}
-		if len(w.props.Custom) > 0 && !w.written["docprops/custom.xml"] {
-			if err := w.AddPart("docProps/custom.xml", ctCustomProps, buildCustomPropsXML(w.props.Custom)); err != nil {
-				return fail(err)
+			if coreIdx >= 0 {
+				syncSinglePropRel(relTypeCoreProps, coreIdx, coreTarget)
+			} else {
+				w.rootRels = append(w.rootRels, opcRel{ID: nextRID(), Type: relTypeCoreProps, Target: coreTarget})
 			}
-			if !hasCustomRel {
-				w.rootRels = append(w.rootRels, opcRel{ID: nextRID(), Type: relTypeCustomProps, Target: "docProps/custom.xml"})
+			appTarget, appIdx := resolvePropTarget(relTypeExtProps, "docProps/app.xml")
+			appNorm := strings.ToLower(appTarget)
+			if w.props.hasAppProps() {
+				if !w.written[appNorm] {
+					if err := w.AddPart(appTarget, ctExtProps, buildAppPropsXML(w.props)); err != nil {
+						return fail(err)
+					}
+				}
+				if appIdx >= 0 {
+					syncSinglePropRel(relTypeExtProps, appIdx, appTarget)
+				} else {
+					w.rootRels = append(w.rootRels, opcRel{ID: nextRID(), Type: relTypeExtProps, Target: appTarget})
+				}
+			} else if !w.written[appNorm] {
+				syncSinglePropRel(relTypeExtProps, -1, "")
 			}
+			customTarget, customIdx := resolvePropTarget(relTypeCustomProps, "docProps/custom.xml")
+			customNorm := strings.ToLower(customTarget)
+			if len(w.props.Custom) > 0 {
+				if !w.written[customNorm] {
+					if err := w.AddPart(customTarget, ctCustomProps, buildCustomPropsXML(w.props.Custom)); err != nil {
+						return fail(err)
+					}
+				}
+				if customIdx >= 0 {
+					syncSinglePropRel(relTypeCustomProps, customIdx, customTarget)
+				} else {
+					w.rootRels = append(w.rootRels, opcRel{ID: nextRID(), Type: relTypeCustomProps, Target: customTarget})
+				}
+			} else if !w.written[customNorm] {
+				syncSinglePropRel(relTypeCustomProps, -1, "")
+			}
+			w.rebuildRootRelIdx()
 		}
 	}
 	mergedRels := make(map[string][]opcRel, len(w.partRels))
