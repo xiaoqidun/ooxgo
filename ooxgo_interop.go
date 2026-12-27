@@ -143,6 +143,9 @@ func CopySheetRangeToWordTable(sheet *Sheet, rng CellRange, opts ...InteropOptio
 			spanC := 1
 			spanR := 1
 			vMergeCont := false
+			headR := r
+			headC := c
+			headSpanR := 1
 			if merges != nil {
 				if m, ok := merges[interopCellKey{row: r, col: c}]; ok {
 					if m.isBody && m.headRow == r {
@@ -152,9 +155,13 @@ func CopySheetRangeToWordTable(sheet *Sheet, rng CellRange, opts ...InteropOptio
 					if m.isHead {
 						spanC = max(m.colSpan, 1)
 						spanR = max(m.rowSpan, 1)
+						headSpanR = spanR
 					} else if m.isBody && m.headCol == c {
 						if hm, hok := merges[interopCellKey{row: m.headRow, col: m.headCol}]; hok && hm.isHead {
 							spanC = max(hm.colSpan, 1)
+							headR = m.headRow
+							headC = m.headCol
+							headSpanR = max(hm.rowSpan, 1)
 							vMergeCont = true
 						} else {
 							c++
@@ -172,6 +179,10 @@ func CopySheetRangeToWordTable(sheet *Sheet, rng CellRange, opts ...InteropOptio
 			}
 			cell := sheet.Cell(srcR, srcC)
 			st := sheet.effectiveCellStyle(srcR, srcC)
+			var headSt *CellStyle
+			if vMergeCont {
+				headSt = sheet.effectiveCellStyle(r0+headR, c0+headC)
+			}
 			wCell := WordTableCell{
 				Width:          cellW,
 				WidthType:      "dxa",
@@ -181,35 +192,84 @@ func CopySheetRangeToWordTable(sheet *Sheet, rng CellRange, opts ...InteropOptio
 				Padding:        [4]float64{2.5, 4.0, 2.5, 4.0},
 				HasPadding:     [4]bool{true, true, true, true},
 			}
-			if st != nil {
-				if !opt.ExcludeStyles {
-					wCell.VAlign = interopExcelVAlignToWord(st.VAlign)
-					if fp, ok := xlsxMakeCellFillPaint(gfxgo.RectXYWH(0, 0, cellW, rowH), st.GradientFill, st.FillPattern, st.FillColor, st.FillBgColor, false); ok {
-						wCell.ShadingPaint = &fp
-						if st.FillColor != nil {
-							fc := *st.FillColor
-							wCell.Shading = &fc
-						} else if st.GradientFill != nil && len(st.GradientFill.Stops) > 0 {
-							fc := st.GradientFill.Stops[0].Color
-							wCell.Shading = &fc
-						}
-					}
+			if !opt.ExcludeStyles {
+				vaSrc := st
+				if vaSrc == nil || strings.TrimSpace(vaSrc.VAlign) == "" {
+					vaSrc = headSt
 				}
-				if !opt.ExcludeBorders {
-					for b := 0; b < 4; b++ {
-						if cb := st.Borders[b]; cb != nil {
-							if sty := strings.ToLower(strings.TrimSpace(cb.Style)); sty != "" && sty != "none" {
-								col := gfxgo.Black
-								if cb.Color != nil {
-									col = *cb.Color
-								}
-								bw, dash, _ := xlsxBorderStrokeSpec(sty, 1.0)
-								wCell.Borders[b] = &SceneStroke{Paint: SolidScenePaint(col), Width: bw, Dash: dash}
-								wCell.ExplicitBorders[b] = true
-								wCell.BorderStyles[b] = interopExcelBorderStyleToWord(sty)
+				if vaSrc != nil {
+					wCell.VAlign = interopExcelVAlignToWord(vaSrc.VAlign)
+				}
+				applySheetFill := func(fillSt *CellStyle) bool {
+					if fillSt == nil {
+						return false
+					}
+					fp, ok := xlsxMakeCellFillPaint(gfxgo.RectXYWH(0, 0, cellW, rowH), fillSt.GradientFill, fillSt.FillPattern, fillSt.FillColor, fillSt.FillBgColor, false)
+					if !ok {
+						return false
+					}
+					wCell.ShadingPaint = &fp
+					if fillSt.FillColor != nil {
+						fc := *fillSt.FillColor
+						wCell.Shading = &fc
+					} else if fillSt.GradientFill != nil && len(fillSt.GradientFill.Stops) > 0 {
+						fc := fillSt.GradientFill.Stops[0].Color
+						wCell.Shading = &fc
+					}
+					return true
+				}
+				if !applySheetFill(st) && headSt != nil {
+					applySheetFill(headSt)
+				}
+			}
+			if !opt.ExcludeBorders {
+				applyBorder := func(b int, cb *CellBorder) bool {
+					if cb == nil {
+						return false
+					}
+					sty := strings.ToLower(strings.TrimSpace(cb.Style))
+					if sty == "" || sty == "none" {
+						return false
+					}
+					col := gfxgo.Black
+					if cb.Color != nil {
+						col = *cb.Color
+					}
+					bw, dash, _ := xlsxBorderStrokeSpec(sty, 1.0)
+					wCell.Borders[b] = &SceneStroke{Paint: SolidScenePaint(col), Width: bw, Dash: dash}
+					wCell.ExplicitBorders[b] = true
+					wCell.BorderStyles[b] = interopExcelBorderStyleToWord(sty)
+					return true
+				}
+				isLastMergeRow := !vMergeCont || r == headR+headSpanR-1
+				var rightEdgeSt *CellStyle
+				if spanC > 1 && c+spanC-1 < nCols {
+					rightEdgeSt = sheet.effectiveCellStyle(srcR, c0+c+spanC-1)
+				}
+				for b := 0; b < 4; b++ {
+					var cb *CellBorder
+					if b == 1 && rightEdgeSt != nil && rightEdgeSt.Borders[1] != nil {
+						cb = rightEdgeSt.Borders[1]
+					} else if st != nil {
+						cb = st.Borders[b]
+					}
+					if applyBorder(b, cb) {
+						continue
+					}
+					if headSt != nil && (b == 1 || b == 3 || (b == 2 && isLastMergeRow)) {
+						var hcb *CellBorder
+						if b == 1 && spanC > 1 && headC+spanC-1 < nCols {
+							if hre := sheet.effectiveCellStyle(r0+headR, c0+headC+spanC-1); hre != nil && hre.Borders[1] != nil {
+								hcb = hre.Borders[1]
 							}
 						}
+						if hcb == nil {
+							hcb = headSt.Borders[b]
+						}
+						applyBorder(b, hcb)
 					}
+				}
+				if st != nil {
 					if cb := st.Diagonal; cb != nil {
 						if sty := strings.ToLower(strings.TrimSpace(cb.Style)); sty != "" && sty != "none" {
 							col := gfxgo.Black
@@ -390,7 +450,26 @@ func CopyWordTableToSheet(dst *Sheet, src *WordTable, startRow, startCol int, op
 	if len(src.Rows) == 0 {
 		return nil
 	}
+	if err := interopValidateWordTableBounds(src); err != nil {
+		return err
+	}
 	opt := interopResolveOptions(opts)
+	nRows, nCols, placements, merges := interopResolveWordTableGrid(src)
+	if err := interopValidateSheetDestBounds(startRow, startCol, nRows, nCols, len(src.ColWidths), len(src.Rows)); err != nil {
+		return err
+	}
+	for _, pl := range placements {
+		if pl.row < 0 || pl.col < 0 || pl.row > math.MaxInt-startRow || pl.col > math.MaxInt-startCol {
+			return fmt.Errorf("%w: destination cell coordinate overflow (%d,%d)+(%d,%d)", ErrOutOfRange, startRow, startCol, pl.row, pl.col)
+		}
+	}
+	if !opt.ExcludeMerges {
+		for _, mr := range merges {
+			if mr.StartRow < 0 || mr.StartCol < 0 || mr.EndRow < mr.StartRow || mr.EndCol < mr.StartCol || mr.EndRow > math.MaxInt-startRow || mr.EndCol > math.MaxInt-startCol {
+				return fmt.Errorf("%w: destination merge range overflow", ErrOutOfRange)
+			}
+		}
+	}
 	for c, w := range src.ColWidths {
 		if w > 0 {
 			_ = dst.SetColWidthPt(startCol+c, w)
@@ -401,12 +480,8 @@ func CopyWordTableToSheet(dst *Sheet, src *WordTable, startRow, startCol int, op
 			_ = dst.SetRowHeight(startRow+rIdx, wRow.Height)
 		}
 	}
-	_, _, placements, merges := interopResolveWordTableGrid(src)
 	for _, pl := range placements {
 		if pl.cell == nil || !pl.hasContent {
-			continue
-		}
-		if pl.row > math.MaxInt-startRow || pl.col > math.MaxInt-startCol {
 			continue
 		}
 		dst.SetCell(startRow+pl.row, startCol+pl.col, interopWordCellToSheetCell(*pl.cell, opt))
@@ -414,9 +489,6 @@ func CopyWordTableToSheet(dst *Sheet, src *WordTable, startRow, startCol int, op
 	if !opt.ExcludeMerges {
 		for _, mr := range merges {
 			if mr.StartRow < mr.EndRow || mr.StartCol < mr.EndCol {
-				if mr.EndRow > math.MaxInt-startRow || mr.EndCol > math.MaxInt-startCol {
-					continue
-				}
 				_ = dst.MergeCells(startRow+mr.StartRow, startCol+mr.StartCol, startRow+mr.EndRow, startCol+mr.EndCol)
 			}
 		}
@@ -445,6 +517,9 @@ func CopySlideTableToSheet(dst *Sheet, src *SlideTable, startRow, startCol int, 
 			nCols = len(row)
 		}
 	}
+	if err := interopValidateSheetDestBounds(startRow, startCol, nRows, nCols, len(src.ColWidths), len(src.RowHeights)); err != nil {
+		return err
+	}
 	for c, w := range src.ColWidths {
 		if w > 0 {
 			_ = dst.SetColWidthPt(startCol+c, w)
@@ -469,6 +544,11 @@ func CopySlideTableToSheet(dst *Sheet, src *SlideTable, startRow, startCol int, 
 			if sCell.Merged || m.isBody {
 				continue
 			}
+			if !opt.ExcludeMerges && m.isHead && (m.rowSpan > 1 || m.colSpan > 1) {
+				if m.rowSpan-1 > math.MaxInt-(startRow+r) || m.colSpan-1 > math.MaxInt-(startCol+c) {
+					return fmt.Errorf("%w: destination merge span overflow", ErrOutOfRange)
+				}
+			}
 			dst.SetCell(startRow+r, startCol+c, interopSlideCellToSheetCell(sCell, opt))
 			if !opt.ExcludeMerges && m.isHead && (m.rowSpan > 1 || m.colSpan > 1) {
 				_ = dst.MergeCells(startRow+r, startCol+c, startRow+r+m.rowSpan-1, startCol+c+m.colSpan-1)
@@ -488,6 +568,9 @@ func CopyWordTableToSlideTable(src *WordTable, opts ...InteropOptions) (*SlideTa
 	opt := interopResolveOptions(opts)
 	if len(src.Rows) == 0 {
 		return &SlideTable{}, nil
+	}
+	if err := interopValidateWordTableBounds(src); err != nil {
+		return nil, err
 	}
 	nRows, nCols, placements, _ := interopResolveWordTableGrid(src)
 	if nCols == 0 {
@@ -651,6 +734,9 @@ func CopySlideTableToWordTable(src *SlideTable, opts ...InteropOptions) (*WordTa
 			spanC := 1
 			spanR := 1
 			vMergeCont := false
+			headR := r
+			headC := c
+			headSpanR := 1
 			if merges != nil {
 				if m, ok := merges[interopCellKey{row: r, col: c}]; ok {
 					if m.isBody && m.headRow == r {
@@ -660,9 +746,13 @@ func CopySlideTableToWordTable(src *SlideTable, opts ...InteropOptions) (*WordTa
 					if m.isHead {
 						spanC = max(m.colSpan, 1)
 						spanR = max(m.rowSpan, 1)
+						headSpanR = spanR
 					} else if m.isBody && m.headCol == c {
 						if hm, hok := merges[interopCellKey{row: m.headRow, col: m.headCol}]; hok && hm.isHead {
 							spanC = max(hm.colSpan, 1)
+							headR = m.headRow
+							headC = m.headCol
+							headSpanR = max(hm.rowSpan, 1)
 							vMergeCont = true
 						} else {
 							c++
@@ -682,11 +772,18 @@ func CopySlideTableToWordTable(src *SlideTable, opts ...InteropOptions) (*WordTa
 			if c < len(src.Rows[r]) {
 				sCell = src.Rows[r][c]
 			}
+			var headCell *SlideTableCell
+			if vMergeCont && headR >= 0 && headR < len(src.Rows) && headC >= 0 && headC < len(src.Rows[headR]) {
+				hc := src.Rows[headR][headC]
+				headCell = &hc
+			}
 			pad := [4]float64{2.5, 4.0, 2.5, 4.0}
 			hasPad := [4]bool{true, true, true, true}
 			for pi := 0; pi < 4; pi++ {
 				if sCell.Padding[pi] > 0 {
 					pad[pi] = sCell.Padding[pi]
+				} else if headCell != nil && headCell.Padding[pi] > 0 {
+					pad[pi] = headCell.Padding[pi]
 				}
 			}
 			wCell := WordTableCell{
@@ -699,34 +796,53 @@ func CopySlideTableToWordTable(src *SlideTable, opts ...InteropOptions) (*WordTa
 				HasPadding:     hasPad,
 			}
 			if !opt.ExcludeStyles {
-				wCell.VAlign = interopNormalizeVAlignWord(sCell.VAlign)
-				if !sCell.NoFill {
-					if sCell.FillPaint != nil && sCell.FillPaint.Kind != ScenePaintNone {
-						wCell.ShadingPaint = cloneScenePaintPtr(sCell.FillPaint)
-						if sCell.Fill != nil {
-							fc := *sCell.Fill
+				va := sCell.VAlign
+				if va == "" && headCell != nil {
+					va = headCell.VAlign
+				}
+				wCell.VAlign = interopNormalizeVAlignWord(va)
+				applySlideFill := func(srcCell SlideTableCell) bool {
+					if srcCell.NoFill {
+						return false
+					}
+					if srcCell.FillPaint != nil && srcCell.FillPaint.Kind != ScenePaintNone {
+						wCell.ShadingPaint = cloneScenePaintPtr(srcCell.FillPaint)
+						if srcCell.Fill != nil {
+							fc := *srcCell.Fill
 							wCell.Shading = &fc
-						} else if sCell.FillPaint.Kind == ScenePaintSolid {
-							fc := sCell.FillPaint.Color
+						} else if srcCell.FillPaint.Kind == ScenePaintSolid {
+							fc := srcCell.FillPaint.Color
 							wCell.Shading = &fc
-						} else if len(sCell.FillPaint.Stops) > 0 {
-							fc := sCell.FillPaint.Stops[0].Color
+						} else if len(srcCell.FillPaint.Stops) > 0 {
+							fc := srcCell.FillPaint.Stops[0].Color
 							wCell.Shading = &fc
 						}
-					} else if sCell.Fill != nil {
-						fc := *sCell.Fill
+						return true
+					}
+					if srcCell.Fill != nil {
+						fc := *srcCell.Fill
 						wCell.Shading = &fc
 						sp := SolidScenePaint(fc)
 						wCell.ShadingPaint = &sp
+						return true
 					}
+					return false
+				}
+				if !applySlideFill(sCell) && !sCell.NoFill && headCell != nil {
+					applySlideFill(*headCell)
 				}
 			}
 			if !opt.ExcludeBorders {
+				isLastMergeRow := !vMergeCont || r == headR+headSpanR-1
 				for b := 0; b < 4; b++ {
-					if sCell.Borders[b] != nil {
-						wCell.Borders[b] = cloneSceneStrokePtr(sCell.Borders[b])
+					st := sCell.Borders[b]
+					if st == nil && headCell != nil && (b == 1 || b == 3 || (b == 2 && isLastMergeRow)) {
+						st = headCell.Borders[b]
+					}
+					if st != nil {
+						wCell.Borders[b] = cloneSceneStrokePtr(st)
 						wCell.ExplicitBorders[b] = true
-						wCell.BorderStyles[b] = interopStrokeToWordBorderStyle(sCell.Borders[b])
+						wCell.BorderStyles[b] = interopStrokeToWordBorderStyle(st)
 					}
 				}
 				if sCell.DiagTLBR != nil {
@@ -824,6 +940,48 @@ func CopyChartToSheet(dst *Sheet, src *Chart, fromRow, fromCol, toRow, toCol int
 		ToCol:   c1,
 		Chart:   cloned,
 	})
+	return nil
+}
+
+// interopValidateWordTableBounds 校验WordTable各行GridBefore与单元格跨度不会引发整数溢出
+// 入参: src 源Word表格指针
+// 返回: error 存在非法负值或列跨度溢出错误
+func interopValidateWordTableBounds(src *WordTable) error {
+	if src == nil {
+		return nil
+	}
+	for rIdx := range src.Rows {
+		wRow := &src.Rows[rIdx]
+		if wRow.GridBefore < 0 {
+			return fmt.Errorf("%w: negative word table GridBefore %d at row %d", ErrOutOfRange, wRow.GridBefore, rIdx)
+		}
+		colSum := wRow.GridBefore
+		for cIdx := range wRow.Cells {
+			cs := max(wRow.Cells[cIdx].ColSpan, 1)
+			if cs > math.MaxInt-colSum {
+				return fmt.Errorf("%w: word table column span overflow at row %d", ErrOutOfRange, rIdx)
+			}
+			colSum += cs
+		}
+	}
+	return nil
+}
+
+// interopValidateSheetDestBounds 校验写入目标工作表起始坐标与行列跨度不会引发整数溢出
+// 入参: startRow 起始0基行号, startCol 起始0基列号, nRows 目标行数, nCols 目标列数, colWidthsLen 列宽切片长度, rowHeightsLen 行高切片长度
+// 返回: error 目标坐标越界或整数溢出错误
+func interopValidateSheetDestBounds(startRow, startCol, nRows, nCols, colWidthsLen, rowHeightsLen int) error {
+	if startRow < 0 || startCol < 0 {
+		return fmt.Errorf("%w: negative destination coordinate (%d,%d)", ErrOutOfRange, startRow, startCol)
+	}
+	maxRowDelta := max(nRows, rowHeightsLen)
+	if maxRowDelta > 0 && maxRowDelta-1 > math.MaxInt-startRow {
+		return fmt.Errorf("%w: destination row coordinate overflow (%d+%d)", ErrOutOfRange, startRow, maxRowDelta)
+	}
+	maxColDelta := max(nCols, colWidthsLen)
+	if maxColDelta > 0 && maxColDelta-1 > math.MaxInt-startCol {
+		return fmt.Errorf("%w: destination column coordinate overflow (%d+%d)", ErrOutOfRange, startCol, maxColDelta)
+	}
 	return nil
 }
 

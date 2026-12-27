@@ -178,6 +178,19 @@ type ExtractedImage struct {
 	UsedBy      []string `json:"usedBy,omitempty"`
 }
 
+// ExtractedMedia 表示从OOXML文档OPC容器中提取的图像、音频、视频及嵌入媒体资源与引用关系
+type ExtractedMedia struct {
+	Path        string   `json:"path"`
+	Name        string   `json:"name"`
+	Kind        string   `json:"kind"`
+	Format      string   `json:"format,omitempty"`
+	ContentType string   `json:"contentType"`
+	Data        []byte   `json:"-"`
+	Width       int      `json:"width,omitempty"`
+	Height      int      `json:"height,omitempty"`
+	UsedBy      []string `json:"usedBy,omitempty"`
+}
+
 // ExtractedTable 表示从OOXML文档中提取的结构化表格数据
 type ExtractedTable struct {
 	Location    string     `json:"location"`
@@ -315,6 +328,7 @@ type readerConfig struct {
 	excelAutoLandscape bool
 	excelShowGridLines *bool
 	excelEvalFilter    bool
+	excelLayoutMode    SheetLayoutMode
 	sourceFileName     string
 	sheetFilter        []string
 	revisionMode       string
@@ -456,10 +470,10 @@ type readerSceneCacheEntry struct {
 // 入参: pw 解密口令字节切片
 // 返回: ReaderOption 阅读器配置项
 func WithPassword(pw []byte) ReaderOption {
-	cloned := bytes.Clone(pw)
+	sealed := newSealedSecret(pw)
 	return func(c *readerConfig) {
 		clear(c.password)
-		c.password = bytes.Clone(cloned)
+		c.password = sealed.reveal()
 	}
 }
 
@@ -573,6 +587,15 @@ func WithSheetEvaluateAutoFilter(enable bool) ReaderOption {
 	}
 }
 
+// WithSheetLayoutMode 配置电子表格渲染成页的布局模式
+// 入参: mode 工作表布局模式（SheetLayoutPaged或SheetLayoutSheet）
+// 返回: ReaderOption 阅读器配置项
+func WithSheetLayoutMode(mode SheetLayoutMode) ReaderOption {
+	return func(c *readerConfig) {
+		c.excelLayoutMode = mode
+	}
+}
+
 // WithSourceFileName 配置源文档文件名或路径（用于电子表格页眉页脚&F/&Z等文件名域）
 // 入参: name 源文件名或路径
 // 返回: ReaderOption 阅读器配置项
@@ -654,8 +677,8 @@ func WithEncryption(opts EncryptionOptions) WriteOption {
 	if len(opts.Certificates) > 0 {
 		certs = append([]*x509.Certificate(nil), opts.Certificates...)
 	}
+	sealed := newSealedSecret(opts.Password)
 	cp := EncryptionOptions{
-		Password:     bytes.Clone(opts.Password),
 		Certificates: certs,
 		SpinCount:    opts.SpinCount,
 		Mode:         opts.Mode,
@@ -667,7 +690,7 @@ func WithEncryption(opts EncryptionOptions) WriteOption {
 	return func(c *writeConfig) {
 		clear(c.encryption.Password)
 		next := cp
-		next.Password = bytes.Clone(cp.Password)
+		next.Password = sealed.reveal()
 		if len(cp.Certificates) > 0 {
 			next.Certificates = append([]*x509.Certificate(nil), cp.Certificates...)
 		}
@@ -3620,7 +3643,7 @@ func (r *Reader) Search(ctx context.Context, query string, opts ...SearchOptions
 		var err error
 		re, err = regexp.Compile(pat)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+			return nil, fmt.Errorf("%w: %w", ErrInvalidArgument, err)
 		}
 	} else {
 		if opt.CaseSensitive {
@@ -3748,6 +3771,26 @@ func (r *Reader) ExtractImages(ctx context.Context) ([]ExtractedImage, error) {
 		return nil, err
 	}
 	return r.pkg.extractImages(ctx)
+}
+
+// ExtractMedia 遍历OPC容器提取包含图像、音频、视频及嵌入对象的完整媒体资源清单
+// 入参: ctx 取消上下文
+// 返回: []ExtractedMedia 提取的完整媒体资源列表, error 提取或取消错误
+func (r *Reader) ExtractMedia(ctx context.Context) ([]ExtractedMedia, error) {
+	if !r.acquireRead() {
+		return nil, os.ErrClosed
+	}
+	defer r.releaseRead()
+	if r.pkg == nil {
+		return nil, os.ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return r.pkg.extractMedia(ctx)
 }
 
 // ExtractEmbeddings 跨DOCX/XLSX/PPTX提取OPC容器内的全部嵌入OLE对象与嵌入文档包

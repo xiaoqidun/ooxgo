@@ -29,6 +29,7 @@ import (
 const (
 	dmlColorNone dmlColorKind = iota
 	dmlColorSRGB
+	dmlColorScRGB
 	dmlColorHSL
 	dmlColorScheme
 	dmlColorPreset
@@ -317,15 +318,16 @@ type dmlColorMod struct {
 
 // dmlColorSpec 表示DrawingML完整颜色规格及修饰链
 type dmlColorSpec struct {
-	Kind    dmlColorKind
-	RGB     gfxgo.Color
-	HSL     [3]float64
-	Scheme  string
-	Preset  string
-	SysName string
-	LastClr string
-	HasLast bool
-	Mods    []dmlColorMod
+	Kind      dmlColorKind
+	RGB       gfxgo.Color
+	LinearRGB [3]float64
+	HSL       [3]float64
+	Scheme    string
+	Preset    string
+	SysName   string
+	LastClr   string
+	HasLast   bool
+	Mods      []dmlColorMod
 }
 
 // dmlFontCollection 表示主题字体的主要或次要字族集合
@@ -496,14 +498,32 @@ type ThemeFontScheme struct {
 	Minor ThemeFontSpec
 }
 
+// ThemeExtraColorScheme 表示DrawingML主题<a:extraClrSchemeLst>中的单个扩展配色方案与槽位映射
+type ThemeExtraColorScheme struct {
+	Name     string
+	Colors   ThemeColorScheme
+	ColorMap map[string]string
+}
+
+// ThemeVariant 表示PPTX主题变体清单中的单个主题变体定义与关联主题模型
+type ThemeVariant struct {
+	Name   string
+	ID     string
+	Width  float64
+	Height float64
+	Theme  *Theme
+	RawXML []byte
+}
+
 // Theme 表示供DOCX/XLSX/PPTX共享复用的DrawingML文档主题模型
 type Theme struct {
-	Name           string
-	Colors         ThemeColorScheme
-	Fonts          ThemeFontScheme
-	FormatScheme   *ThemeFormatScheme
-	ObjectDefaults *ThemeObjectDefaults
-	RawXML         []byte
+	Name              string
+	Colors            ThemeColorScheme
+	Fonts             ThemeFontScheme
+	FormatScheme      *ThemeFormatScheme
+	ObjectDefaults    *ThemeObjectDefaults
+	ExtraColorSchemes []ThemeExtraColorScheme
+	RawXML            []byte
 }
 
 // themeData 表示ECMA-376 DrawingML文档主题配色、字体方案、格式方案、对象默认样式与扩展配色集合
@@ -533,7 +553,11 @@ func ParseThemeXML(data []byte) (*Theme, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, fmt.Errorf("%w: empty theme xml", ErrUnsupportedFormat)
 	}
-	sc := newXMLScanner(data)
+	processed, merr := preprocessMCEXML(data)
+	if merr != nil {
+		return nil, merr
+	}
+	sc := newXMLScanner(processed)
 	hasTheme := false
 	for sc.next() {
 		if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("theme") {
@@ -544,7 +568,7 @@ func ParseThemeXML(data []byte) (*Theme, error) {
 	if !hasTheme {
 		return nil, fmt.Errorf("%w: missing theme root element", ErrUnsupportedFormat)
 	}
-	td := parseTheme(data)
+	td := parseTheme(processed)
 	td.RawXML = bytes.Clone(data)
 	return publicThemeFromData(td), nil
 }
@@ -679,6 +703,11 @@ func themeDataFromPublic(t *Theme) *themeData {
 	if t.ObjectDefaults != nil {
 		td.ObjectDefaults = themeObjectDefaultsFromPublic(t.ObjectDefaults)
 	}
+	if len(t.ExtraColorSchemes) > 0 {
+		td.ExtraColorSchemes = themeExtraColorSchemesFromPublic(t.ExtraColorSchemes)
+	} else if t.ExtraColorSchemes != nil {
+		td.ExtraColorSchemes = nil
+	}
 	return td
 }
 
@@ -731,10 +760,124 @@ func publicThemeFromData(td *themeData) *Theme {
 			Major: themeFontSpecFromCollection(src.MajorFont),
 			Minor: themeFontSpecFromCollection(src.MinorFont),
 		},
-		FormatScheme:   publicThemeFormatSchemeFromInternal(src.FmtScheme, src),
-		ObjectDefaults: publicThemeObjectDefaultsFromInternal(src.ObjectDefaults),
-		RawXML:         bytes.Clone(src.RawXML),
+		FormatScheme:      publicThemeFormatSchemeFromInternal(src.FmtScheme, src),
+		ObjectDefaults:    publicThemeObjectDefaultsFromInternal(src.ObjectDefaults),
+		ExtraColorSchemes: publicThemeExtraColorSchemesFromInternal(src.ExtraColorSchemes),
+		RawXML:            bytes.Clone(src.RawXML),
 	}
+}
+
+// publicThemeExtraColorSchemesFromInternal 将内部扩展配色方案切片转换为公开切片
+// 入参: list 内部扩展配色方案切片
+// 返回: []ThemeExtraColorScheme 公开扩展配色方案切片
+func publicThemeExtraColorSchemesFromInternal(list []themeExtraColorScheme) []ThemeExtraColorScheme {
+	if len(list) == 0 {
+		return nil
+	}
+	def := builtinDefaultTheme
+	out := make([]ThemeExtraColorScheme, len(list))
+	for i, es := range list {
+		pick := func(slot string) gfxgo.Color {
+			if c, ok := es.Colors[slot]; ok {
+				return c
+			}
+			return def.Colors[slot]
+		}
+		var cm map[string]string
+		if len(es.ClrMap) > 0 {
+			cm = make(map[string]string, len(es.ClrMap))
+			for k, v := range es.ClrMap {
+				cm[k] = v
+			}
+		}
+		out[i] = ThemeExtraColorScheme{
+			Name: es.Name,
+			Colors: ThemeColorScheme{
+				Name:              es.Name,
+				Dark1:             pick("dk1"),
+				Light1:            pick("lt1"),
+				Dark2:             pick("dk2"),
+				Light2:            pick("lt2"),
+				Accent1:           pick("accent1"),
+				Accent2:           pick("accent2"),
+				Accent3:           pick("accent3"),
+				Accent4:           pick("accent4"),
+				Accent5:           pick("accent5"),
+				Accent6:           pick("accent6"),
+				Hyperlink:         pick("hlink"),
+				FollowedHyperlink: pick("folHlink"),
+			},
+			ColorMap: cm,
+		}
+	}
+	return out
+}
+
+// themeExtraColorSchemesFromPublic 将公开扩展配色方案切片转换为内部表示
+// 入参: list 公开扩展配色方案切片
+// 返回: []themeExtraColorScheme 内部扩展配色方案切片
+func themeExtraColorSchemesFromPublic(list []ThemeExtraColorScheme) []themeExtraColorScheme {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]themeExtraColorScheme, len(list))
+	for i, es := range list {
+		name := es.Name
+		if name == "" {
+			name = es.Colors.Name
+		}
+		colors := make(map[string]gfxgo.Color, 12)
+		setSlot := func(slot string, c gfxgo.Color) {
+			if !isZeroThemeColor(c) {
+				colors[slot] = c
+			}
+		}
+		setSlot("dk1", es.Colors.Dark1)
+		setSlot("lt1", es.Colors.Light1)
+		setSlot("dk2", es.Colors.Dark2)
+		setSlot("lt2", es.Colors.Light2)
+		setSlot("accent1", es.Colors.Accent1)
+		setSlot("accent2", es.Colors.Accent2)
+		setSlot("accent3", es.Colors.Accent3)
+		setSlot("accent4", es.Colors.Accent4)
+		setSlot("accent5", es.Colors.Accent5)
+		setSlot("accent6", es.Colors.Accent6)
+		setSlot("hlink", es.Colors.Hyperlink)
+		setSlot("folHlink", es.Colors.FollowedHyperlink)
+		var cm map[string]string
+		if len(es.ColorMap) > 0 {
+			cm = make(map[string]string, len(es.ColorMap))
+			for k, v := range es.ColorMap {
+				cm[k] = v
+			}
+		}
+		out[i] = themeExtraColorScheme{
+			Name:   name,
+			Colors: colors,
+			ClrMap: cm,
+		}
+	}
+	return out
+}
+
+// themeExtraColorSchemesEqual 判断两组公开扩展配色方案是否语义相等
+// 入参: a/b 待比较的扩展配色方案切片
+// 返回: bool 是否完全等价
+func themeExtraColorSchemesEqual(a, b []ThemeExtraColorScheme) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name || a[i].Colors != b[i].Colors || len(a[i].ColorMap) != len(b[i].ColorMap) {
+			return false
+		}
+		for k, v := range a[i].ColorMap {
+			if b[i].ColorMap[k] != v {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // themeColorTransformsFromDML 将内部DrawingML颜色修饰链转换为公开ThemeColorTransform切片
@@ -1276,6 +1419,7 @@ func rewriteDrawingMLPrefix(raw []byte, targetPfx string) []byte {
 	if len(raw) == 0 {
 		return raw
 	}
+	raw = stripUTF8BOM(raw)
 	const dmlNS = "http://schemas.openxmlformats.org/drawingml/2006/main"
 	probe := newXMLScanner(raw)
 	srcPfx := ""
@@ -2000,6 +2144,7 @@ func buildThemeFontSchemeXML(pfx string, fs ThemeFontScheme) []byte {
 // 入参: raw 原始theme.xml字节, local 目标子元素本地名(clrScheme或fontScheme), buildFn 按原前缀生成新片段的回调
 // 返回: []byte 替换后的字节切片, bool 是否定位并完成替换
 func replaceThemeElementsChild(raw []byte, local string, buildFn func(pfx string) []byte) ([]byte, bool) {
+	raw = stripUTF8BOM(raw)
 	sc := newXMLScanner(raw)
 	inThemeElems := false
 	themeElemsDepth := 0
@@ -2041,6 +2186,7 @@ func updateThemeRootNameAttr(raw []byte, newName string) []byte {
 	if newName == "" {
 		return raw
 	}
+	raw = stripUTF8BOM(raw)
 	sc := newXMLScanner(raw)
 	for sc.next() {
 		if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("theme") {
@@ -2249,16 +2395,20 @@ func defaultTheme() *themeData {
 	}
 }
 
-// parseTheme 按ECMA-376规范严格在theme与themeElements作用域内解析主题配色、字体、格式方案、对象默认样式与扩展配色方案
+// parseThemeStrict 按ECMA-376规范严格解析主题XML并在MCE校验或深度超限时返回错误（不静默回退原始XML）
 // 入参: data 主题XML原始字节
-// 返回: *themeData 解析后的主题数据
-func parseTheme(data []byte) *themeData {
+// 返回: *themeData 解析后的主题数据, error MCE校验或超限错误
+func parseThemeStrict(data []byte) (*themeData, error) {
 	th := defaultTheme()
 	if len(data) == 0 {
-		return th
+		return th, nil
 	}
 	th.RawXML = bytes.Clone(data)
-	sc := newXMLScanner(data)
+	processed, err := preprocessMCEXML(data)
+	if err != nil {
+		return nil, err
+	}
+	sc := newXMLScanner(processed)
 	inTheme := false
 	themeDepth := 0
 	inThemeElems := false
@@ -2335,6 +2485,17 @@ func parseTheme(data []byte) *themeData {
 				inTheme = false
 			}
 		}
+	}
+	return th, nil
+}
+
+// parseTheme 按ECMA-376规范严格在theme与themeElements作用域内解析主题配色、字体、格式方案、对象默认样式与扩展配色方案
+// 入参: data 主题XML原始字节
+// 返回: *themeData 解析后的主题数据
+func parseTheme(data []byte) *themeData {
+	th, err := parseThemeStrict(data)
+	if err != nil {
+		return defaultTheme()
 	}
 	return th
 }
@@ -2945,7 +3106,8 @@ func scanDMLColorElement(sc *xmlScanner) dmlColorSpec {
 		r, _ := parseDMLPercentBytes(attrOrEmpty(sc, "r"))
 		g, _ := parseDMLPercentBytes(attrOrEmpty(sc, "g"))
 		b, _ := parseDMLPercentBytes(attrOrEmpty(sc, "b"))
-		spec.Kind = dmlColorSRGB
+		spec.Kind = dmlColorScRGB
+		spec.LinearRGB = [3]float64{r, g, b}
 		spec.RGB = gfxgo.Color{
 			R: float32(linearToSRGBChannel(clamp01(r))),
 			G: float32(linearToSRGBChannel(clamp01(g))),
@@ -3298,7 +3460,7 @@ func hslToSRGB(h, s, l float64) (float64, float64, float64) {
 	return clamp01(hue2rgb(hk + 1.0/3.0)), clamp01(hue2rgb(hk)), clamp01(hue2rgb(hk - 1.0/3.0))
 }
 
-// applyDMLColorMods 按声明顺序依次对颜色执行ECMA-376修饰链计算并拦截非有限参数
+// applyDMLColorMods 按声明顺序依次对颜色执行ECMA-376修饰链计算（连续HSL链保持未夹紧色相与饱和度亮度，inv/gray/tint/shade与scRGB在线性空间计算）
 // 入参: c 基础颜色值, mods 有序颜色修饰算子切片
 // 返回: gfxgo.Color 修饰后的颜色值
 func applyDMLColorMods(c gfxgo.Color, mods []dmlColorMod) gfxgo.Color {
@@ -3306,28 +3468,87 @@ func applyDMLColorMods(c gfxgo.Color, mods []dmlColorMod) gfxgo.Color {
 	if len(mods) == 0 {
 		return gfxgo.Color{R: float32(r), G: float32(g), B: float32(b), A: float32(a)}
 	}
+	return applyDMLColorModsState(r, g, b, a, false, false, 0, 0, 0, mods)
+}
+
+// applyDMLColorModsState 从给定sRGB、线性scRGB或HSL初始态按ECMA-376修饰链顺序求值并拦截非有限参数
+// 入参: r/g/b 初始RGB或线性scRGB分量, a 初始透明度, startHSL 是否直接以HSL初始态进入修饰链, startLinear 是否直接以线性scRGB初始态进入修饰链, h/s/l 初始HSL值, mods 有序颜色修饰算子切片
+// 返回: gfxgo.Color 修饰后的最终sRGB颜色值
+func applyDMLColorModsState(r, g, b, a float64, startHSL, startLinear bool, h, s, l float64, mods []dmlColorMod) gfxgo.Color {
+	inHSL := startHSL
+	inLinear := startLinear && !startHSL
+	var lr, lg, lb float64
+	if inLinear {
+		lr, lg, lb = r, g, b
+	}
+	if startHSL {
+		h = mod360(h)
+		if !isFiniteFloat(s) {
+			s = 0
+		}
+		if !isFiniteFloat(l) {
+			l = 0
+		}
+	}
+	ensureSRGB := func() {
+		if inHSL {
+			r, g, b = hslToSRGB(h, clamp01(s), clamp01(l))
+			inHSL = false
+		} else if inLinear {
+			r = clamp01(linearToSRGBChannel(clamp01(lr)))
+			g = clamp01(linearToSRGBChannel(clamp01(lg)))
+			b = clamp01(linearToSRGBChannel(clamp01(lb)))
+			inLinear = false
+		}
+	}
+	ensureHSL := func() {
+		if !inHSL {
+			ensureSRGB()
+			h, s, l = srgbToHSL(clamp01(r), clamp01(g), clamp01(b))
+			inHSL = true
+		}
+	}
+	ensureLinear := func() {
+		if !inLinear {
+			ensureSRGB()
+			lr = srgbToLinearChannel(clamp01(r))
+			lg = srgbToLinearChannel(clamp01(g))
+			lb = srgbToLinearChannel(clamp01(b))
+			inLinear = true
+		}
+	}
+	safeVal := func(v, fallback float64) float64 {
+		if !isFiniteFloat(v) {
+			return fallback
+		}
+		return v
+	}
 	for _, m := range mods {
 		switch m.Kind {
 		case dmlModComp:
-			h, s, l := srgbToHSL(r, g, b)
-			r, g, b = hslToSRGB(mod360(h+180.0), s, l)
+			ensureHSL()
+			h = mod360(h + 180.0)
 			continue
 		case dmlModInv:
-			r, g, b = clamp01(1.0-r), clamp01(1.0-g), clamp01(1.0-b)
+			ensureLinear()
+			lr, lg, lb = 1.0-lr, 1.0-lg, 1.0-lb
 			continue
 		case dmlModGray:
-			y := clamp01(0.2126*r + 0.7152*g + 0.0722*b)
-			r, g, b = y, y, y
+			ensureLinear()
+			y := 0.2126*lr + 0.7152*lg + 0.0722*lb
+			lr, lg, lb = y, y, y
 			continue
 		case dmlModGamma:
-			r = clamp01(linearToSRGBChannel(r))
-			g = clamp01(linearToSRGBChannel(g))
-			b = clamp01(linearToSRGBChannel(b))
+			ensureSRGB()
+			r = clamp01(linearToSRGBChannel(clamp01(r)))
+			g = clamp01(linearToSRGBChannel(clamp01(g)))
+			b = clamp01(linearToSRGBChannel(clamp01(b)))
 			continue
 		case dmlModInvGamma:
-			r = clamp01(srgbToLinearChannel(r))
-			g = clamp01(srgbToLinearChannel(g))
-			b = clamp01(srgbToLinearChannel(b))
+			ensureSRGB()
+			r = clamp01(srgbToLinearChannel(clamp01(r)))
+			g = clamp01(srgbToLinearChannel(clamp01(g)))
+			b = clamp01(srgbToLinearChannel(clamp01(b)))
 			continue
 		}
 		if !isFiniteFloat(m.Value) {
@@ -3335,69 +3556,135 @@ func applyDMLColorMods(c gfxgo.Color, mods []dmlColorMod) gfxgo.Color {
 		}
 		switch m.Kind {
 		case dmlModAlpha:
-			a = clamp01(m.Value)
+			a = m.Value
 		case dmlModAlphaMod:
-			a = clamp01(a * m.Value)
+			a = safeVal(a*m.Value, a)
 		case dmlModAlphaOff:
-			a = clamp01(a + m.Value)
+			a = safeVal(a+m.Value, a)
 		case dmlModTint:
+			ensureLinear()
 			t := clamp01(m.Value)
-			r = clamp01(linearToSRGBChannel(srgbToLinearChannel(r)*t + (1.0 - t)))
-			g = clamp01(linearToSRGBChannel(srgbToLinearChannel(g)*t + (1.0 - t)))
-			b = clamp01(linearToSRGBChannel(srgbToLinearChannel(b)*t + (1.0 - t)))
+			lr = lr*t + (1.0 - t)
+			lg = lg*t + (1.0 - t)
+			lb = lb*t + (1.0 - t)
 		case dmlModShade:
+			ensureLinear()
 			sh := clamp01(m.Value)
-			r = clamp01(linearToSRGBChannel(srgbToLinearChannel(r) * sh))
-			g = clamp01(linearToSRGBChannel(srgbToLinearChannel(g) * sh))
-			b = clamp01(linearToSRGBChannel(srgbToLinearChannel(b) * sh))
+			lr *= sh
+			lg *= sh
+			lb *= sh
 		case dmlModLum:
-			h, s, _ := srgbToHSL(r, g, b)
-			r, g, b = hslToSRGB(h, s, clamp01(m.Value))
+			ensureHSL()
+			l = m.Value
 		case dmlModLumMod:
-			h, s, l := srgbToHSL(r, g, b)
-			r, g, b = hslToSRGB(h, s, clamp01(l*m.Value))
+			ensureHSL()
+			l = safeVal(l*m.Value, l)
 		case dmlModLumOff:
-			h, s, l := srgbToHSL(r, g, b)
-			r, g, b = hslToSRGB(h, s, clamp01(l+m.Value))
+			ensureHSL()
+			l = safeVal(l+m.Value, l)
 		case dmlModSat:
-			h, _, l := srgbToHSL(r, g, b)
-			r, g, b = hslToSRGB(h, clamp01(m.Value), l)
+			ensureHSL()
+			s = m.Value
 		case dmlModSatMod:
-			h, s, l := srgbToHSL(r, g, b)
-			r, g, b = hslToSRGB(h, clamp01(s*m.Value), l)
+			ensureHSL()
+			s = safeVal(s*m.Value, s)
 		case dmlModSatOff:
-			h, s, l := srgbToHSL(r, g, b)
-			r, g, b = hslToSRGB(h, clamp01(s+m.Value), l)
+			ensureHSL()
+			s = safeVal(s+m.Value, s)
 		case dmlModHue:
-			_, s, l := srgbToHSL(r, g, b)
-			r, g, b = hslToSRGB(mod360(m.Value), s, l)
+			ensureHSL()
+			h = mod360(m.Value)
 		case dmlModHueMod:
-			h, s, l := srgbToHSL(r, g, b)
-			r, g, b = hslToSRGB(mod360(h*m.Value), s, l)
+			ensureHSL()
+			h = mod360(safeVal(h*m.Value, h))
 		case dmlModHueOff:
-			h, s, l := srgbToHSL(r, g, b)
-			r, g, b = hslToSRGB(mod360(h+m.Value), s, l)
+			ensureHSL()
+			h = mod360(safeVal(h+m.Value, h))
 		case dmlModRed:
-			r = clamp01(m.Value)
+			if inLinear {
+				lr = m.Value
+			} else {
+				if inHSL {
+					ensureSRGB()
+				}
+				r = m.Value
+			}
 		case dmlModRedMod:
-			r = clamp01(r * m.Value)
+			if inLinear {
+				lr = safeVal(lr*m.Value, lr)
+			} else {
+				if inHSL {
+					ensureSRGB()
+				}
+				r = safeVal(r*m.Value, r)
+			}
 		case dmlModRedOff:
-			r = clamp01(r + m.Value)
+			if inLinear {
+				lr = safeVal(lr+m.Value, lr)
+			} else {
+				if inHSL {
+					ensureSRGB()
+				}
+				r = safeVal(r+m.Value, r)
+			}
 		case dmlModGreen:
-			g = clamp01(m.Value)
+			if inLinear {
+				lg = m.Value
+			} else {
+				if inHSL {
+					ensureSRGB()
+				}
+				g = m.Value
+			}
 		case dmlModGreenMod:
-			g = clamp01(g * m.Value)
+			if inLinear {
+				lg = safeVal(lg*m.Value, lg)
+			} else {
+				if inHSL {
+					ensureSRGB()
+				}
+				g = safeVal(g*m.Value, g)
+			}
 		case dmlModGreenOff:
-			g = clamp01(g + m.Value)
+			if inLinear {
+				lg = safeVal(lg+m.Value, lg)
+			} else {
+				if inHSL {
+					ensureSRGB()
+				}
+				g = safeVal(g+m.Value, g)
+			}
 		case dmlModBlue:
-			b = clamp01(m.Value)
+			if inLinear {
+				lb = m.Value
+			} else {
+				if inHSL {
+					ensureSRGB()
+				}
+				b = m.Value
+			}
 		case dmlModBlueMod:
-			b = clamp01(b * m.Value)
+			if inLinear {
+				lb = safeVal(lb*m.Value, lb)
+			} else {
+				if inHSL {
+					ensureSRGB()
+				}
+				b = safeVal(b*m.Value, b)
+			}
 		case dmlModBlueOff:
-			b = clamp01(b + m.Value)
+			if inLinear {
+				lb = safeVal(lb+m.Value, lb)
+			} else {
+				if inHSL {
+					ensureSRGB()
+				}
+				b = safeVal(b+m.Value, b)
+			}
 		}
 	}
-	return gfxgo.Color{R: float32(r), G: float32(g), B: float32(b), A: float32(a)}
+	ensureSRGB()
+	return gfxgo.Color{R: float32(clamp01(r)), G: float32(clamp01(g)), B: float32(clamp01(b)), A: float32(clamp01(a))}
 }
 
 // appendThemeFillStyleXML 序列化单个公开ThemeFillStyle为DrawingML填充XML片段并保留未改动RawXML与颜色修饰链
@@ -3922,6 +4209,7 @@ func themeColorDataFromScheme(cs ThemeColorScheme, fallback *themeData) *themeDa
 // 入参: raw 原始theme.xml字节, local 目标子元素本地名(objectDefaults等), buildFn 按原前缀生成新片段的回调
 // 返回: []byte 替换或插入后的字节切片, bool 是否完成替换或插入
 func replaceThemeRootChild(raw []byte, local string, buildFn func(pfx string) []byte) ([]byte, bool) {
+	raw = stripUTF8BOM(raw)
 	sc := newXMLScanner(raw)
 	rootPfx := "a"
 	rootEndPos := -1
@@ -3974,7 +4262,69 @@ func replaceThemeRootChild(raw []byte, local string, buildFn func(pfx string) []
 	return raw, false
 }
 
-// MarshalXMLBytes 将Theme序列化为标准DrawingML theme.xml字节切片（含RawXML时保真更新clrScheme、fontScheme、fmtScheme与objectDefaults）
+// buildThemeExtraClrSchemeLstXML 将公开扩展配色方案切片序列化为DrawingML<a:extraClrSchemeLst>片段
+// 入参: pfx 命名空间前缀, schemes 扩展配色方案切片
+// 返回: []byte 序列化后的extraClrSchemeLst片段
+func buildThemeExtraClrSchemeLstXML(pfx string, schemes []ThemeExtraColorScheme) []byte {
+	if len(schemes) == 0 {
+		buf := make([]byte, 0, 32)
+		buf = append(buf, '<')
+		buf = appendThemeTagPrefix(buf, pfx, "extraClrSchemeLst")
+		return append(buf, `/>`...)
+	}
+	defaultMapOrder := []struct {
+		key string
+		def string
+	}{
+		{"bg1", "lt1"},
+		{"tx1", "dk1"},
+		{"bg2", "lt2"},
+		{"tx2", "dk2"},
+		{"accent1", "accent1"},
+		{"accent2", "accent2"},
+		{"accent3", "accent3"},
+		{"accent4", "accent4"},
+		{"accent5", "accent5"},
+		{"accent6", "accent6"},
+		{"hlink", "hlink"},
+		{"folHlink", "folHlink"},
+	}
+	buf := make([]byte, 0, 128+len(schemes)*512)
+	buf = append(buf, '<')
+	buf = appendThemeTagPrefix(buf, pfx, "extraClrSchemeLst")
+	buf = append(buf, '>')
+	for _, es := range schemes {
+		cs := es.Colors
+		if cs.Name == "" {
+			cs.Name = es.Name
+		}
+		buf = append(buf, '<')
+		buf = appendThemeTagPrefix(buf, pfx, "extraClrScheme")
+		buf = append(buf, '>')
+		buf = append(buf, buildThemeColorSchemeXML(pfx, cs)...)
+		buf = append(buf, '<')
+		buf = appendThemeTagPrefix(buf, pfx, "clrMap")
+		for _, item := range defaultMapOrder {
+			val := item.def
+			if v := strings.TrimSpace(es.ColorMap[item.key]); v != "" {
+				val = v
+			}
+			buf = append(buf, ' ')
+			buf = append(buf, item.key...)
+			buf = append(buf, `="`...)
+			buf = appendXMLEscaped(buf, val)
+			buf = append(buf, '"')
+		}
+		buf = append(buf, `/></`...)
+		buf = appendThemeTagPrefix(buf, pfx, "extraClrScheme")
+		buf = append(buf, '>')
+	}
+	buf = append(buf, "</"...)
+	buf = appendThemeTagPrefix(buf, pfx, "extraClrSchemeLst")
+	return append(buf, '>')
+}
+
+// MarshalXMLBytes 将Theme序列化为标准DrawingML theme.xml字节切片（含RawXML时保真更新clrScheme、fontScheme、fmtScheme、objectDefaults与extraClrSchemeLst）
 // 返回: []byte 序列化后的theme.xml字节切片, error 参数或序列化错误
 func (t *Theme) MarshalXMLBytes() ([]byte, error) {
 	if t == nil {
@@ -3985,9 +4335,13 @@ func (t *Theme) MarshalXMLBytes() ([]byte, error) {
 		name = "Office"
 	}
 	if len(t.RawXML) > 0 {
-		origTD := parseTheme(t.RawXML)
+		origTD, perr := parseThemeStrict(t.RawXML)
+		if perr != nil {
+			return nil, perr
+		}
 		curTD := themeColorDataFromScheme(t.Colors, origTD)
 		origFmt := publicThemeFormatSchemeFromInternal(origTD.FmtScheme, origTD)
+		origExtra := publicThemeExtraColorSchemesFromInternal(origTD.ExtraColorSchemes)
 		out := bytes.Clone(t.RawXML)
 		if t.Name != "" {
 			out = updateThemeRootNameAttr(out, t.Name)
@@ -4014,7 +4368,13 @@ func (t *Theme) MarshalXMLBytes() ([]byte, error) {
 				return buildThemeObjectDefaultsXML(pfx, t.ObjectDefaults)
 			})
 		}
-		if replacedClr || replacedFont || replacedFmt || replacedObj {
+		replacedExtra := false
+		if !themeExtraColorSchemesEqual(t.ExtraColorSchemes, origExtra) {
+			out, replacedExtra = replaceThemeRootChild(out, "extraClrSchemeLst", func(pfx string) []byte {
+				return buildThemeExtraClrSchemeLstXML(pfx, t.ExtraColorSchemes)
+			})
+		}
+		if replacedClr || replacedFont || replacedFmt || replacedObj || replacedExtra {
 			return out, nil
 		}
 	}
@@ -4029,8 +4389,52 @@ func (t *Theme) MarshalXMLBytes() ([]byte, error) {
 	buf = append(buf, buildThemeFmtSchemeXMLWithThemes("a", t.FormatScheme, curTD)...)
 	buf = append(buf, `</a:themeElements>`...)
 	buf = append(buf, buildThemeObjectDefaultsXML("a", t.ObjectDefaults)...)
-	buf = append(buf, `<a:extraClrSchemeLst/></a:theme>`...)
+	buf = append(buf, buildThemeExtraClrSchemeLstXML("a", t.ExtraColorSchemes)...)
+	buf = append(buf, `</a:theme>`...)
 	return buf, nil
+}
+
+// AddExtraColorScheme 向主题追加扩展配色方案（深拷贝ColorMap）
+// 入参: scheme 扩展配色方案配置
+// 返回: error 接收者为空错误
+func (t *Theme) AddExtraColorScheme(scheme ThemeExtraColorScheme) error {
+	if t == nil {
+		return ErrNilArgument
+	}
+	cp := scheme
+	if cp.Name == "" {
+		cp.Name = cp.Colors.Name
+	}
+	if cp.Colors.Name == "" {
+		cp.Colors.Name = cp.Name
+	}
+	if len(scheme.ColorMap) > 0 {
+		cp.ColorMap = make(map[string]string, len(scheme.ColorMap))
+		for k, v := range scheme.ColorMap {
+			cp.ColorMap[k] = v
+		}
+	}
+	t.ExtraColorSchemes = append(t.ExtraColorSchemes, cp)
+	return nil
+}
+
+// ApplyExtraColorScheme 将指定0基索引处的扩展配色方案应用为主题当前主配色方案
+// 入参: index 0基扩展配色方案索引
+// 返回: error 接收者为空或越界错误
+func (t *Theme) ApplyExtraColorScheme(index int) error {
+	if t == nil {
+		return ErrNilArgument
+	}
+	if index < 0 || index >= len(t.ExtraColorSchemes) {
+		return fmt.Errorf("%w: extra color scheme index %d out of [0,%d)", ErrOutOfRange, index, len(t.ExtraColorSchemes))
+	}
+	es := t.ExtraColorSchemes[index]
+	cs := es.Colors
+	if cs.Name == "" {
+		cs.Name = es.Name
+	}
+	t.Colors = cs
+	return nil
 }
 
 // resolveColor 按主题色表、颜色映射表与占位符基准色求值DrawingML颜色规格
@@ -4043,9 +4447,22 @@ func (t *themeData) resolveColor(spec dmlColorSpec, clrMap map[string]string, ph
 		return gfxgo.Color{}, false
 	case dmlColorSRGB:
 		base = spec.RGB
+	case dmlColorScRGB:
+		if len(spec.Mods) == 0 {
+			return gfxgo.Color{
+				R: float32(linearToSRGBChannel(clamp01(spec.LinearRGB[0]))),
+				G: float32(linearToSRGBChannel(clamp01(spec.LinearRGB[1]))),
+				B: float32(linearToSRGBChannel(clamp01(spec.LinearRGB[2]))),
+				A: 1,
+			}, true
+		}
+		return applyDMLColorModsState(spec.LinearRGB[0], spec.LinearRGB[1], spec.LinearRGB[2], 1, false, true, 0, 0, 0, spec.Mods), true
 	case dmlColorHSL:
-		r, g, b := hslToSRGB(spec.HSL[0], spec.HSL[1], spec.HSL[2])
-		base = gfxgo.Color{R: float32(r), G: float32(g), B: float32(b), A: 1}
+		if len(spec.Mods) == 0 {
+			r, g, b := hslToSRGB(spec.HSL[0], spec.HSL[1], spec.HSL[2])
+			return gfxgo.Color{R: float32(r), G: float32(g), B: float32(b), A: 1}, true
+		}
+		return applyDMLColorModsState(0, 0, 0, 1, true, false, spec.HSL[0], spec.HSL[1], spec.HSL[2], spec.Mods), true
 	case dmlColorPreset:
 		rgb, ok := dmlPresetColors[strings.ToLower(spec.Preset)]
 		if !ok {

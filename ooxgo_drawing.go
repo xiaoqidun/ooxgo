@@ -7518,6 +7518,106 @@ func dmlRemapPaintToRect(p *ScenePaint, rect gfxgo.Rect) *ScenePaint {
 	return &cp
 }
 
+// dmlWarpRectBounds 将源包围盒内的局部矩形采样映射至变形后的目标包围盒
+// 入参: r 待映射局部矩形, srcBox 源文本框包围盒, dstBox 目标变形包围盒, preset 艺术字变形预设名, adjusts 变形调整手柄映射
+// 返回: gfxgo.Rect 变形后的包围盒矩形
+func dmlWarpRectBounds(r, srcBox, dstBox gfxgo.Rect, preset string, adjusts map[string]float64) gfxgo.Rect {
+	if r.Empty() || srcBox.Empty() || dstBox.Empty() {
+		return dstBox
+	}
+	sw := math.Max(srcBox.Width(), 1e-6)
+	sh := math.Max(srcBox.Height(), 1e-6)
+	dw := math.Max(dstBox.Width(), 1.0)
+	dh := math.Max(dstBox.Height(), 1.0)
+	var out gfxgo.Rect
+	const steps = 4
+	for ix := 0; ix <= steps; ix++ {
+		fx := float64(ix) / float64(steps)
+		px := r.Min.X + fx*r.Width()
+		u := clamp01((px - srcBox.Min.X) / sw)
+		for iy := 0; iy <= steps; iy++ {
+			fy := float64(iy) / float64(steps)
+			py := r.Min.Y + fy*r.Height()
+			v := clamp01((py - srcBox.Min.Y) / sh)
+			nx, ny := dmlWarpPoint(preset, u, v, adjusts)
+			pt := gfxgo.Pt(dstBox.Min.X+nx*dw, dstBox.Min.Y+ny*dh)
+			pr := gfxgo.Rect{Min: pt, Max: pt}
+			if out.Empty() && ix == 0 && iy == 0 {
+				out = pr
+			} else {
+				out = out.Union(pr)
+			}
+		}
+	}
+	if out.Empty() {
+		return dstBox
+	}
+	return out
+}
+
+// dmlBuildSelectableWarpTextElems 为已转为矢量轮廓的艺术字或3D文本构造透明可提取与可选字SceneText叠层
+// 入参: st 原始场景文本指针, mappedBox 变形或投影后的局部包围盒, mat 生效变换矩阵, srcMeta 源图元锚点元数据, hasColorGlyph 是否包含彩色字形层
+// 返回: []SceneElement 透明可选字场景元素切片
+func dmlBuildSelectableWarpTextElems(st *SceneText, mappedBox gfxgo.Rect, mat gfxgo.Matrix, srcMeta SceneElement, hasColorGlyph bool) []SceneElement {
+	if st == nil || strings.TrimSpace(st.Text) == "" {
+		return nil
+	}
+	box := mappedBox
+	if box.Empty() {
+		box = gfxgo.RectXYWH(st.X, st.Y, math.Max(st.Width, 1), math.Max(st.Height, 1))
+	}
+	w := math.Max(box.Width(), 1)
+	h := math.Max(box.Height(), 1)
+	fs := st.FontSize
+	if !isFiniteFloat(fs) || fs <= 0 {
+		fs = 11
+	}
+	baseY := box.Min.Y + h*0.82
+	if st.Height > 1e-6 && st.Baseline > st.Y {
+		ratio := clamp01((st.Baseline - st.Y) / st.Height)
+		baseY = box.Min.Y + h*ratio
+	}
+	ht := &SceneText{
+		X:            box.Min.X,
+		Y:            box.Min.Y,
+		Width:        w,
+		Height:       h,
+		FontSize:     fs,
+		Baseline:     baseY,
+		FontFamily:   st.FontFamily,
+		Weight:       st.Weight,
+		Bold:         st.Bold,
+		Italic:       st.Italic,
+		Color:        gfxgo.Transparent,
+		Text:         st.Text,
+		Lang:         st.Lang,
+		Vertical:     st.Vertical,
+		VerticalMode: st.VerticalMode,
+		Kumimoji:     st.Kumimoji,
+		Matrix:       mat,
+		TableID:      st.TableID,
+		TableRow:     st.TableRow,
+		TableCol:     st.TableCol,
+		LinkURI:      st.LinkURI,
+	}
+	el := SceneElement{
+		Kind:           SceneElementText,
+		Text:           ht,
+		ShapeID:        srcMeta.ShapeID,
+		BuildTarget:    srcMeta.BuildTarget,
+		ObjectName:     srcMeta.ObjectName,
+		ParagraphIndex: srcMeta.ParagraphIndex,
+	}
+	if hasColorGlyph {
+		return []SceneElement{
+			{Kind: SceneElementGroupPush, Group: &SceneGroup{Opacity: 1e-5, Matrix: gfxgo.Identity()}},
+			el,
+			{Kind: SceneElementGroupPop},
+		}
+	}
+	return []SceneElement{el}
+}
+
 // dmlWarpTextElements 将场景元素列表中的文本图元展开矢量轮廓并按ECMA-376全部prstTxWarp预设执行路径弯曲
 // 入参: elems 输入场景元素切片, bounds 目标变形包围盒(pt), preset 艺术字变形预设名, adjusts 变形调整手柄映射, fonts 字体目录
 // 返回: []SceneElement 弯曲处理后的场景元素切片
@@ -7923,14 +8023,37 @@ func dmlWarpTextElements(elems []SceneElement, bounds gfxgo.Rect, preset string,
 					gi = gj
 				}
 			}
+			var warpedBox gfxgo.Rect
+			addWarpedBox := func(b gfxgo.Rect) {
+				if b.Empty() {
+					return
+				}
+				if warpedBox.Empty() {
+					warpedBox = b
+				} else {
+					warpedBox = warpedBox.Union(b)
+				}
+			}
+			if handledRingGlyphs {
+				itemBox := gfxgo.RectXYWH(st.X, st.Y, math.Max(st.Width, 1), math.Max(st.Height, 1))
+				if needItemMat {
+					itemBox = itemBox.Transform(st.Matrix)
+				}
+				addWarpedBox(dmlWarpRectBounds(itemBox, srcBox, dstBox, preset, adjusts))
+			}
 			if !handledRingGlyphs {
 				flushRingSlices()
 			}
 			if !handledRingGlyphs && !it.tr.glyphPath.Empty() {
 				wp := dmlWarpPathWithBoxes(it.tr.glyphPath, srcBox, dstBox, preset, adjusts)
 				if !wp.Empty() {
+					addWarpedBox(wp.Bounds())
 					out = append(out, SceneElement{
-						Kind: SceneElementPath,
+						Kind:           SceneElementPath,
+						ShapeID:        el.ShapeID,
+						BuildTarget:    el.BuildTarget,
+						ObjectName:     el.ObjectName,
+						ParagraphIndex: el.ParagraphIndex,
 						Path: &ScenePath{
 							Path:     wp,
 							Fill:     fill,
@@ -7948,7 +8071,11 @@ func dmlWarpTextElements(elems []SceneElement, bounds gfxgo.Rect, preset string,
 				if !wb.Empty() {
 					bw := math.Max(st.FontSize*0.032, 0.35)
 					out = append(out, SceneElement{
-						Kind: SceneElementPath,
+						Kind:           SceneElementPath,
+						ShapeID:        el.ShapeID,
+						BuildTarget:    el.BuildTarget,
+						ObjectName:     el.ObjectName,
+						ParagraphIndex: el.ParagraphIndex,
 						Path: &ScenePath{
 							Path:    wb,
 							Stroke:  &SceneStroke{Paint: fill, Width: bw, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound},
@@ -7966,7 +8093,11 @@ func dmlWarpTextElements(elems []SceneElement, bounds gfxgo.Rect, preset string,
 						decorFill = SolidScenePaint(*st.UnderlineColor)
 					}
 					out = append(out, SceneElement{
-						Kind: SceneElementPath,
+						Kind:           SceneElementPath,
+						ShapeID:        el.ShapeID,
+						BuildTarget:    el.BuildTarget,
+						ObjectName:     el.ObjectName,
+						ParagraphIndex: el.ParagraphIndex,
 						Path: &ScenePath{
 							Path:     wd,
 							Fill:     decorFill,
@@ -7991,7 +8122,11 @@ func dmlWarpTextElements(elems []SceneElement, bounds gfxgo.Rect, preset string,
 						w = math.Max(st.FontSize*0.065, 0.5)
 					}
 					out = append(out, SceneElement{
-						Kind: SceneElementPath,
+						Kind:           SceneElementPath,
+						ShapeID:        el.ShapeID,
+						BuildTarget:    el.BuildTarget,
+						ObjectName:     el.ObjectName,
+						ParagraphIndex: el.ParagraphIndex,
 						Path: &ScenePath{
 							Path: ws,
 							Stroke: &SceneStroke{
@@ -8014,6 +8149,7 @@ func dmlWarpTextElements(elems []SceneElement, bounds gfxgo.Rect, preset string,
 					if wc.Empty() {
 						continue
 					}
+					addWarpedBox(wc.Bounds())
 					lf := SolidScenePaint(cl.color)
 					if cl.paint != nil && cl.paint.Kind != ScenePaintNone {
 						lf = *dmlRemapPaintToRect(cl.paint, dstBox)
@@ -8025,7 +8161,11 @@ func dmlWarpTextElements(elems []SceneElement, bounds gfxgo.Rect, preset string,
 						op = 1
 					}
 					out = append(out, SceneElement{
-						Kind: SceneElementPath,
+						Kind:           SceneElementPath,
+						ShapeID:        el.ShapeID,
+						BuildTarget:    el.BuildTarget,
+						ObjectName:     el.ObjectName,
+						ParagraphIndex: el.ParagraphIndex,
 						Path: &ScenePath{
 							Path:     wc,
 							Fill:     lf,
@@ -8053,9 +8193,14 @@ func dmlWarpTextElements(elems []SceneElement, bounds gfxgo.Rect, preset string,
 					ang := math.Atan2(pR.Y-pL.Y, pR.X-pL.X)
 					bw := math.Max(bg.bounds.Width()*dw/sw, 1.0)
 					bh := math.Max(bg.bounds.Height()*dh/sh, 1.0)
+					addWarpedBox(gfxgo.RectXYWH(pMid.X-bw*0.5, pMid.Y-bh*0.5, bw, bh))
 					bMat := warpMat.Mul(gfxgo.Translate(pMid.X, pMid.Y)).Mul(gfxgo.Rotate(ang)).Mul(gfxgo.Translate(-bw*0.5, -bh*0.5))
 					out = append(out, SceneElement{
-						Kind: SceneElementImage,
+						Kind:           SceneElementImage,
+						ShapeID:        el.ShapeID,
+						BuildTarget:    el.BuildTarget,
+						ObjectName:     el.ObjectName,
+						ParagraphIndex: el.ParagraphIndex,
 						Image: &SceneImage{
 							Data:    bg.data,
 							Format:  bg.format,
@@ -8065,6 +8210,15 @@ func dmlWarpTextElements(elems []SceneElement, bounds gfxgo.Rect, preset string,
 						},
 					})
 				}
+			}
+			hasColor := len(it.tr.colorLayers) > 0 || len(it.tr.bitmapGlyphs) > 0
+			selElems := dmlBuildSelectableWarpTextElems(st, warpedBox, warpMat, el, hasColor)
+			if handledRingGlyphs {
+				for _, se := range selElems {
+					ringSlices = append(ringSlices, ringSlice{z: 1.0, elem: se})
+				}
+			} else {
+				out = append(out, selElems...)
 			}
 		} else {
 			flushRingSlices()

@@ -912,6 +912,24 @@ func pptxRecalculateElementAutoFit(el *SlideElement, fonts *fontCatalog) (float6
 	return bestScale, bestRed
 }
 
+// pptxMergeColorMapLayers 按ECMA-376层级从默认颜色映射出发依次叠加各非空颜色映射覆盖层
+// 入参: layers 按低到高优先级排列的颜色映射覆盖表
+// 返回: map[string]string 合并后的完整颜色映射表副本
+func pptxMergeColorMapLayers(layers ...map[string]string) map[string]string {
+	out := make(map[string]string, len(pptxDefaultClrMap))
+	for k, v := range pptxDefaultClrMap {
+		out[k] = v
+	}
+	for _, layer := range layers {
+		for k, v := range layer {
+			if k != "" && v != "" {
+				out[k] = v
+			}
+		}
+	}
+	return out
+}
+
 // pptxFlattenGroupChildren 将组合上残留的GroupChildBounds、Rotation与FlipH/FlipV同步烘焙至直接子元素坐标系并归一化组自身变换
 // 入参: grp 组合形状元素指针
 func pptxFlattenGroupChildren(grp *SlideElement) {
@@ -1426,6 +1444,7 @@ func pptxReplaceSmartArtXMLFonts(raw []byte, oldFont, newFont string, count *int
 	if len(raw) == 0 {
 		return raw
 	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	sc := newXMLScanner(raw)
 	var out []byte
 	lastPos := 0
@@ -1924,18 +1943,22 @@ func (p *SlideParagraph) SetSpacing(style SlideSpacingStyle) *SlideParagraph {
 	if style.SpaceBefore != nil && pptxIsFinite(*style.SpaceBefore) {
 		p.SpaceBefore = *style.SpaceBefore
 		p.SpaceBeforePct = 0
+		p.spaceBeforeSnap = 0
 	}
 	if style.SpaceBeforePct != nil && pptxIsFinite(*style.SpaceBeforePct) {
 		p.SpaceBeforePct = *style.SpaceBeforePct
 		p.SpaceBefore = 0
+		p.spaceBeforeSnap = 0
 	}
 	if style.SpaceAfter != nil && pptxIsFinite(*style.SpaceAfter) {
 		p.SpaceAfter = *style.SpaceAfter
 		p.SpaceAfterPct = 0
+		p.spaceAfterSnap = 0
 	}
 	if style.SpaceAfterPct != nil && pptxIsFinite(*style.SpaceAfterPct) {
 		p.SpaceAfterPct = *style.SpaceAfterPct
 		p.SpaceAfter = 0
+		p.spaceAfterSnap = 0
 	}
 	if style.LineSpacing != nil && pptxIsFinite(*style.LineSpacing) {
 		p.LineSpacing = *style.LineSpacing
@@ -1969,6 +1992,8 @@ func (p *SlideParagraph) ClearFormatting() *SlideParagraph {
 	p.SpaceBeforePct = 0
 	p.SpaceAfter = 0
 	p.SpaceAfterPct = 0
+	p.spaceBeforeSnap = 0
+	p.spaceAfterSnap = 0
 	p.LineSpacing = 0
 	p.LineSpacingPts = 0
 	p.IndentLeft = 0
@@ -2171,18 +2196,37 @@ func (el *SlideElement) ScaleGroup(scaleX, scaleY float64) error {
 	origin := el.Bounds.Min
 	var applyScale func(node *SlideElement)
 	applyScale = func(node *SlideElement) {
-		nx := origin.X + (node.Bounds.Min.X-origin.X)*scaleX
-		ny := origin.Y + (node.Bounds.Min.Y-origin.Y)*scaleY
-		nw := node.Bounds.Width() * scaleX
-		nh := node.Bounds.Height() * scaleY
-		node.Bounds = gfxgo.RectXYWH(nx, ny, nw, nh)
 		if node.Kind == "group" {
-			cb := node.Bounds
-			node.GroupChildBounds = &cb
+			nx := origin.X + (node.Bounds.Min.X-origin.X)*scaleX
+			ny := origin.Y + (node.Bounds.Min.Y-origin.Y)*scaleY
+			nw := node.Bounds.Width() * scaleX
+			nh := node.Bounds.Height() * scaleY
+			node.Bounds = gfxgo.RectXYWH(nx, ny, nw, nh)
 			for i := range node.Children {
 				applyScale(&node.Children[i])
 			}
+			cb := node.Bounds
+			node.GroupChildBounds = &cb
+			return
 		}
+		cx := (node.Bounds.Min.X + node.Bounds.Max.X) * 0.5
+		cy := (node.Bounds.Min.Y + node.Bounds.Max.Y) * 0.5
+		ncx := origin.X + (cx-origin.X)*scaleX
+		ncy := origin.Y + (cy-origin.Y)*scaleY
+		nw := node.Bounds.Width() * scaleX
+		nh := node.Bounds.Height() * scaleY
+		if math.Abs(node.Rotation) > 1e-6 && math.Abs(scaleX-scaleY) > 1e-6 {
+			rad := node.Rotation * math.Pi / 180.0
+			cosR := math.Cos(rad)
+			sinR := math.Sin(rad)
+			kx := math.Hypot(scaleX*cosR, scaleY*sinR)
+			ky := math.Hypot(scaleX*sinR, scaleY*cosR)
+			nw = node.Bounds.Width() * kx
+			nh = node.Bounds.Height() * ky
+			node.Rotation = mod360(math.Atan2(scaleY*sinR, scaleX*cosR) * 180.0 / math.Pi)
+			node.HasExplicitRotation = true
+		}
+		node.Bounds = gfxgo.RectXYWH(ncx-nw*0.5, ncy-nh*0.5, nw, nh)
 	}
 	applyScale(el)
 	return nil
@@ -2465,6 +2509,95 @@ func (s *Slide) ResetLayout() error {
 		el.TextLnSpcReduction = 0
 	}
 	return nil
+}
+
+// ElementIndex 查找指定元素在幻灯片顶层元素切片中的0基索引（未命中返回-1）
+// 入参: el 目标幻灯片元素指针
+// 返回: int 0基元素索引或-1
+func (s *Slide) ElementIndex(el *SlideElement) int {
+	if s == nil || el == nil {
+		return -1
+	}
+	for i, cur := range s.Elements {
+		if cur == el || (el.ShapeID > 0 && cur != nil && cur.ShapeID == el.ShapeID) {
+			return i
+		}
+	}
+	return -1
+}
+
+// BringElementToFront 按元素指针将指定顶层元素置于幻灯片Z序最顶层
+// 入参: el 目标幻灯片元素指针
+// 返回: error 参数非法或元素不在当前幻灯片错误
+func (s *Slide) BringElementToFront(el *SlideElement) error {
+	if s == nil || el == nil {
+		return ErrNilArgument
+	}
+	idx := s.ElementIndex(el)
+	if idx < 0 {
+		return fmt.Errorf("%w: element not found in slide", ErrNotFound)
+	}
+	return s.BringToFront(idx)
+}
+
+// SendElementToBack 按元素指针将指定顶层元素置于幻灯片Z序最底层
+// 入参: el 目标幻灯片元素指针
+// 返回: error 参数非法或元素不在当前幻灯片错误
+func (s *Slide) SendElementToBack(el *SlideElement) error {
+	if s == nil || el == nil {
+		return ErrNilArgument
+	}
+	idx := s.ElementIndex(el)
+	if idx < 0 {
+		return fmt.Errorf("%w: element not found in slide", ErrNotFound)
+	}
+	return s.SendToBack(idx)
+}
+
+// BringForwardAt 按0基索引将指定顶层元素在Z序中向上移动一步（已处顶层则保持不变）
+// 入参: idx 目标0基元素索引
+// 返回: error 参数非法或索引越界错误
+func (s *Slide) BringForwardAt(idx int) error {
+	if s == nil {
+		return ErrNilArgument
+	}
+	if idx < 0 || idx >= len(s.Elements) {
+		return fmt.Errorf("%w: element index %d out of [0,%d)", ErrOutOfRange, idx, len(s.Elements))
+	}
+	if idx+1 < len(s.Elements) {
+		s.Elements[idx], s.Elements[idx+1] = s.Elements[idx+1], s.Elements[idx]
+	}
+	return nil
+}
+
+// SendBackwardAt 按0基索引将指定顶层元素在Z序中向下移动一步（已处底层则保持不变）
+// 入参: idx 目标0基元素索引
+// 返回: error 参数非法或索引越界错误
+func (s *Slide) SendBackwardAt(idx int) error {
+	if s == nil {
+		return ErrNilArgument
+	}
+	if idx < 0 || idx >= len(s.Elements) {
+		return fmt.Errorf("%w: element index %d out of [0,%d)", ErrOutOfRange, idx, len(s.Elements))
+	}
+	if idx > 0 {
+		s.Elements[idx], s.Elements[idx-1] = s.Elements[idx-1], s.Elements[idx]
+	}
+	return nil
+}
+
+// SetZOrder 将指定元素移动至幻灯片顶层元素切片中的目标0基Z序位置
+// 入参: el 目标幻灯片元素指针, targetIdx 目标0基Z序位置
+// 返回: error 参数非法、元素不在当前幻灯片或目标索引越界错误
+func (s *Slide) SetZOrder(el *SlideElement, targetIdx int) error {
+	if s == nil || el == nil {
+		return ErrNilArgument
+	}
+	idx := s.ElementIndex(el)
+	if idx < 0 {
+		return fmt.Errorf("%w: element not found in slide", ErrNotFound)
+	}
+	return s.MoveElement(idx, targetIdx)
 }
 
 // BringForward 将指定元素在幻灯片Z序中向上移动一步（已处顶层则保持不变）
@@ -2898,18 +3031,32 @@ func (t *SlideTable) SplitCell(r, c, rows, cols int) error {
 	origCell := t.Rows[hr][hc]
 	origRS := min(max(origCell.RowSpan, 1), len(t.Rows)-hr)
 	origCS := min(max(origCell.ColSpan, 1), len(t.Rows[hr])-hc)
+	for len(t.RowHeights) < len(t.Rows) {
+		rh := 30.0
+		if len(t.RowHeights) > 0 && t.RowHeights[len(t.RowHeights)-1] > 0 {
+			rh = t.RowHeights[len(t.RowHeights)-1]
+		}
+		t.RowHeights = append(t.RowHeights, rh)
+	}
+	for len(t.ColWidths) < nCols {
+		cw := 100.0
+		if len(t.ColWidths) > 0 && t.ColWidths[len(t.ColWidths)-1] > 0 {
+			cw = t.ColWidths[len(t.ColWidths)-1]
+		}
+		t.ColWidths = append(t.ColWidths, cw)
+	}
 	_ = t.UnmergeCells(hr, hc)
 	if rows > origRS {
 		extraRows := rows - origRS
-		origH := 30.0
-		if hr < len(t.RowHeights) && t.RowHeights[hr] > 0 {
-			origH = t.RowHeights[hr]
-		}
-		eachH := origH / float64(extraRows+1)
-		if hr < len(t.RowHeights) {
-			t.RowHeights[hr] = eachH
-		}
 		baseRow := hr + origRS - 1
+		baseH := 30.0
+		if baseRow < len(t.RowHeights) && t.RowHeights[baseRow] > 0 {
+			baseH = t.RowHeights[baseRow]
+		}
+		eachH := baseH / float64(extraRows+1)
+		if baseRow < len(t.RowHeights) {
+			t.RowHeights[baseRow] = eachH
+		}
 		for k := 0; k < extraRows; k++ {
 			insIdx := hr + origRS + k
 			if insIdx > len(t.Rows) {
@@ -2950,15 +3097,15 @@ func (t *SlideTable) SplitCell(r, c, rows, cols int) error {
 	}
 	if cols > origCS {
 		extraCols := cols - origCS
-		origW := 100.0
-		if hc < len(t.ColWidths) && t.ColWidths[hc] > 0 {
-			origW = t.ColWidths[hc]
-		}
-		eachW := origW / float64(extraCols+1)
-		if hc < len(t.ColWidths) {
-			t.ColWidths[hc] = eachW
-		}
 		baseCol := hc + origCS - 1
+		baseW := 100.0
+		if baseCol < len(t.ColWidths) && t.ColWidths[baseCol] > 0 {
+			baseW = t.ColWidths[baseCol]
+		}
+		eachW := baseW / float64(extraCols+1)
+		if baseCol < len(t.ColWidths) {
+			t.ColWidths[baseCol] = eachW
+		}
 		for k := 0; k < extraCols; k++ {
 			insCol := hc + origCS + k
 			if insCol > len(t.Rows[hr]) {
@@ -3177,10 +3324,7 @@ func (p *Presentation) ApplyTheme(theme *Theme) error {
 			continue
 		}
 		m.Theme = pptxCloneThemePublicPtr(cloned)
-		cm := m.ColorMap
-		if len(cm) == 0 {
-			cm = pptxDefaultClrMap
-		}
+		cm := pptxMergeColorMapLayers(m.ColorMap)
 		for _, ph := range m.Placeholders {
 			pptxReapplyElementThemeRecursive(ph, cloned, cm, p.TableStyles)
 		}
@@ -3192,8 +3336,8 @@ func (p *Presentation) ApplyTheme(theme *Theme) error {
 				continue
 			}
 			lcm := cm
-			if len(ly.ColorMapOverride) > 0 {
-				lcm = ly.ColorMapOverride
+			if !ly.ResetColorMap && len(ly.ColorMapOverride) > 0 {
+				lcm = pptxMergeColorMapLayers(cm, ly.ColorMapOverride)
 			}
 			for _, ph := range ly.Placeholders {
 				pptxReapplyElementThemeRecursive(ph, cloned, lcm, p.TableStyles)
@@ -3203,25 +3347,20 @@ func (p *Presentation) ApplyTheme(theme *Theme) error {
 			}
 		}
 	}
+	var notesBaseCM map[string]string
 	if p.NotesMaster != nil {
 		p.NotesMaster.Theme = pptxCloneThemePublicPtr(cloned)
-		cm := p.NotesMaster.ColorMap
-		if len(cm) == 0 {
-			cm = pptxDefaultClrMap
-		}
+		notesBaseCM = pptxMergeColorMapLayers(p.NotesMaster.ColorMap)
 		for _, ph := range p.NotesMaster.Placeholders {
-			pptxReapplyElementThemeRecursive(ph, cloned, cm, p.TableStyles)
+			pptxReapplyElementThemeRecursive(ph, cloned, notesBaseCM, p.TableStyles)
 		}
 		for i := range p.NotesMaster.Elements {
-			pptxReapplyElementThemeRecursive(&p.NotesMaster.Elements[i], cloned, cm, p.TableStyles)
+			pptxReapplyElementThemeRecursive(&p.NotesMaster.Elements[i], cloned, notesBaseCM, p.TableStyles)
 		}
 	}
 	if p.HandoutMaster != nil {
 		p.HandoutMaster.Theme = pptxCloneThemePublicPtr(cloned)
-		cm := p.HandoutMaster.ColorMap
-		if len(cm) == 0 {
-			cm = pptxDefaultClrMap
-		}
+		cm := pptxMergeColorMapLayers(p.HandoutMaster.ColorMap)
 		for _, ph := range p.HandoutMaster.Placeholders {
 			pptxReapplyElementThemeRecursive(ph, cloned, cm, p.TableStyles)
 		}
@@ -3233,21 +3372,24 @@ func (p *Presentation) ApplyTheme(theme *Theme) error {
 		if sl == nil {
 			continue
 		}
-		cm := pptxDefaultClrMap
-		if m, ly := pptxFindSourceLayoutAndMaster(p, sl); m != nil && len(m.ColorMap) > 0 {
-			cm = m.ColorMap
-			if ly != nil && len(ly.ColorMapOverride) > 0 {
-				cm = ly.ColorMapOverride
-			}
+		m, ly := pptxFindSourceLayoutAndMaster(p, sl)
+		var layers []map[string]string
+		if m != nil && len(m.ColorMap) > 0 {
+			layers = append(layers, m.ColorMap)
+		}
+		if ly != nil && !ly.ResetColorMap && len(ly.ColorMapOverride) > 0 {
+			layers = append(layers, ly.ColorMapOverride)
 		}
 		if len(sl.ColorMapOverride) > 0 {
-			cm = sl.ColorMapOverride
+			layers = append(layers, sl.ColorMapOverride)
 		}
+		cm := pptxMergeColorMapLayers(layers...)
 		for _, el := range sl.Elements {
 			pptxReapplyElementThemeRecursive(el, cloned, cm, p.TableStyles)
 		}
+		notesCM := pptxMergeColorMapLayers(notesBaseCM, sl.NotesColorMapOverride)
 		for _, nel := range sl.NotesElements {
-			pptxReapplyElementThemeRecursive(nel, cloned, cm, p.TableStyles)
+			pptxReapplyElementThemeRecursive(nel, cloned, notesCM, p.TableStyles)
 		}
 	}
 	return nil

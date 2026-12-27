@@ -2173,18 +2173,31 @@ func (w *opcStreamWriter) mergePreservedPartRels(srcPkg *opcPackage, partName st
 		dst = w.partRels[cleaned]
 	}
 	usedIDs := make(map[string]bool, len(dst)+len(srcRels))
+	reservedIDs := make(map[string]bool, len(dst)+len(srcRels))
+	reservedLower := make(map[string]bool, len(dst)+len(srcRels))
 	seenKeys := make(map[string]bool, len(dst)+len(srcRels))
 	for _, r := range dst {
 		if r.ID != "" {
 			usedIDs[r.ID] = true
+			reservedIDs[r.ID] = true
+			reservedLower[strings.ToLower(r.ID)] = true
 		}
 		seenKeys[opcRelDedupKey(srcPkg, cleaned, r)] = true
+	}
+	for _, r := range srcRels {
+		if r.ID != "" {
+			reservedIDs[r.ID] = true
+			reservedLower[strings.ToLower(r.ID)] = true
+		}
 	}
 	nextRID := func() string {
 		for i := 1; ; i++ {
 			id := "rId" + strconv.Itoa(i)
-			if !usedIDs[id] {
+			low := strings.ToLower(id)
+			if !usedIDs[id] && !reservedIDs[id] && !reservedLower[low] {
 				usedIDs[id] = true
+				reservedIDs[id] = true
+				reservedLower[low] = true
 				return id
 			}
 		}

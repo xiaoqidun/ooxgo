@@ -21,6 +21,7 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -830,7 +831,7 @@ func renderChartPartToSceneElements(pkg *opcPackage, chartPart string, theme *th
 	if pkg == nil || chartPart == "" {
 		return nil
 	}
-	data, err := pkg.readPart(chartPart)
+	data, err := pkg.readXMLPartMCE(chartPart)
 	if err != nil || len(data) == 0 {
 		return nil
 	}
@@ -1090,16 +1091,29 @@ func buildChartEmbeddedWorkbookLookup(pkg *opcPackage, chartPart string, chartXM
 // 入参: data 图表XML原始字节, pkg OPC文档包, chartPart 图表部件路径, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, bounds 目标绘制区域, lookup 基础公式回查回调, lookupVis 支持plotVisOnly的公式回查回调
 // 返回: []SceneElement 渲染后的场景元素切片
 func renderChartXMLToSceneElements(data []byte, pkg *opcPackage, chartPart string, theme *themeData, clrMap map[string]string, fonts *fontCatalog, bounds gfxgo.Rect, lookup chartFormulaLookup, lookupVis chartFormulaLookupVis) []SceneElement {
+	processed, err := preprocessMCEXML(data)
+	if err != nil {
+		return nil
+	}
+	data = processed
 	var styleXML, colorStyleXML []byte
 	if pkg != nil && chartPart != "" {
 		if rel, ok := pkg.firstRelByType(chartPart, chartRelTypeStyle); ok {
 			if target := pkg.resolveTarget(chartPart, rel.Target); target != "" {
-				styleXML, _ = pkg.readPart(target)
+				var serr error
+				styleXML, serr = pkg.readXMLPartMCE(target)
+				if serr != nil && (errors.Is(serr, ErrUnsupportedFormat) || errors.Is(serr, ErrLimitExceeded)) {
+					return nil
+				}
 			}
 		}
 		if rel, ok := pkg.firstRelByType(chartPart, chartRelTypeColorStyle); ok {
 			if target := pkg.resolveTarget(chartPart, rel.Target); target != "" {
-				colorStyleXML, _ = pkg.readPart(target)
+				var cerr error
+				colorStyleXML, cerr = pkg.readXMLPartMCE(target)
+				if cerr != nil && (errors.Is(cerr, ErrUnsupportedFormat) || errors.Is(cerr, ErrLimitExceeded)) {
+					return nil
+				}
 			}
 		}
 		if lookup == nil && lookupVis == nil {
@@ -1111,7 +1125,10 @@ func renderChartXMLToSceneElements(data []byte, pkg *opcPackage, chartPart strin
 	if pkg != nil && chartPart != "" && len(data) > 0 {
 		usPart := chartResolveUserShapesPart(pkg, chartPart, data)
 		if usPart != "" {
-			usElems := renderChartUserShapes(pkg, chartPart, usPart, theme, effClrMap, fonts, bounds, lookup)
+			usElems, usErr := renderChartUserShapesChecked(pkg, chartPart, usPart, theme, effClrMap, fonts, bounds, lookup)
+			if usErr != nil {
+				return nil
+			}
 			if len(usElems) > 0 {
 				elems = append(elems, usElems...)
 			}
@@ -1275,16 +1292,19 @@ func chartRemapDrawingObjectClrMap(obj *xlsxDrawingObject, clrMap map[string]str
 	}
 }
 
-// renderChartUserShapes 复用DrawingML绘图管线将图表内嵌userShapes部件中的relSizeAnchor/absSizeAnchor形状与图片按有效clrMap渲染至图表外框顶层
+// renderChartUserShapesChecked 复用DrawingML绘图管线渲染图表内嵌userShapes部件并向上传播MCE致命错误
 // 入参: pkg OPC文档包, chartPart 当前图表部件路径, userShapesPart 内嵌绘图部件路径, theme 文档主题数据, clrMap 有效颜色映射表, fonts 字体目录, bounds 图表外框矩形, lookup 图表公式回查回调
-// 返回: []SceneElement 渲染后的内嵌绘图场景元素切片
-func renderChartUserShapes(pkg *opcPackage, chartPart, userShapesPart string, theme *themeData, clrMap map[string]string, fonts *fontCatalog, bounds gfxgo.Rect, lookup chartFormulaLookup) []SceneElement {
+// 返回: []SceneElement 渲染后的内嵌绘图场景元素切片, error MCE校验或超限错误
+func renderChartUserShapesChecked(pkg *opcPackage, chartPart, userShapesPart string, theme *themeData, clrMap map[string]string, fonts *fontCatalog, bounds gfxgo.Rect, lookup chartFormulaLookup) ([]SceneElement, error) {
 	if pkg == nil || userShapesPart == "" || bounds.Width() <= 2 || bounds.Height() <= 2 {
-		return nil
+		return nil, nil
 	}
-	_, objs := xlsxParseDrawingXML(pkg, userShapesPart, theme)
+	_, objs, err := xlsxParseDrawingXMLChecked(pkg, userShapesPart, theme)
+	if err != nil {
+		return nil, err
+	}
 	if len(objs) == 0 {
-		return nil
+		return nil, nil
 	}
 	ts := &xlsxThemeStyle{theme: theme}
 	if theme != nil {
@@ -1324,7 +1344,7 @@ func renderChartUserShapes(pkg *opcPackage, chartPart, userShapesPart string, th
 			out = append(out, elems...)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // renderChartXMLWithStylesToSceneElements 消费原始图表XML、样式与配色部件并结合支持plotVisOnly的回查回调渲染场景元素序列
@@ -1333,6 +1353,25 @@ func renderChartUserShapes(pkg *opcPackage, chartPart, userShapesPart string, th
 func renderChartXMLWithStylesToSceneElements(data, styleXML, colorStyleXML []byte, theme *themeData, clrMap map[string]string, fonts *fontCatalog, bounds gfxgo.Rect, lookup chartFormulaLookup, lookupVis chartFormulaLookupVis) []SceneElement {
 	if len(data) == 0 || bounds.Width() <= 4 || bounds.Height() <= 4 {
 		return nil
+	}
+	processed, err := preprocessMCEXML(data)
+	if err != nil {
+		return nil
+	}
+	data = processed
+	if len(styleXML) > 0 {
+		if ps, serr := preprocessMCEXML(styleXML); serr == nil {
+			styleXML = ps
+		} else {
+			return nil
+		}
+	}
+	if len(colorStyleXML) > 0 {
+		if pc, cerr := preprocessMCEXML(colorStyleXML); cerr == nil {
+			colorStyleXML = pc
+		} else {
+			return nil
+		}
 	}
 	th := theme
 	if th == nil {
@@ -1373,6 +1412,11 @@ func renderChartXMLWithStylesToSceneElements(data, styleXML, colorStyleXML []byt
 // 返回: *chartColorStyle 解析后的图表配色模型，空输入或无效XML返回nil
 func parseChartColorStyleXML(data []byte) *chartColorStyle {
 	if len(data) == 0 {
+		return nil
+	}
+	if processed, err := preprocessMCEXML(data); err == nil {
+		data = processed
+	} else {
 		return nil
 	}
 	sc := newXMLScanner(data)
@@ -1451,6 +1495,11 @@ func chartParseFiniteFloatBytes(b []byte) (float64, bool) {
 // 返回: *chartStyle 解析后的图表样式表，空输入或无效XML返回nil
 func parseChartStyleXML(data []byte) *chartStyle {
 	if len(data) == 0 {
+		return nil
+	}
+	if processed, err := preprocessMCEXML(data); err == nil {
+		data = processed
+	} else {
 		return nil
 	}
 	sc := newXMLScanner(data)
@@ -1749,6 +1798,11 @@ func applyChartStyleToCXSpace(cx *cxChartSpace, st *chartStyle) {
 // 入参: data 图表XML原始字节
 // 返回: bool 是否为ChartEx扩展图表XML
 func isChartExXML(data []byte) bool {
+	processed, err := preprocessMCEXML(data)
+	if err != nil {
+		return false
+	}
+	data = processed
 	sc := newXMLScanner(data)
 	for sc.next() {
 		if sc.kind == xmlStart || sc.kind == xmlSelfClose {
@@ -1782,6 +1836,11 @@ func chartBoolAttr(sc *xmlScanner) bool {
 // 入参: data 图表XML原始字节, lookup 基础公式回查回调, lookupVis 支持plotVisOnly的公式回查回调
 // 返回: *chartSpace 解析后的图表空间模型
 func parseChartSpace(data []byte, lookup chartFormulaLookup, lookupVis chartFormulaLookupVis) *chartSpace {
+	if processed, err := preprocessMCEXML(data); err == nil {
+		data = processed
+	} else {
+		return nil
+	}
 	cs := &chartSpace{
 		styleID: 2,
 		axes:    make(map[int64]*chartAxis),
@@ -2915,14 +2974,6 @@ func scanChartDataLabelsRangeRaw(sc *xmlScanner, budget *int) (string, chartRawS
 	return formula, raw
 }
 
-// scanChartDataLabelsRange 扫描<c15:datalabelsRange>内的单元格公式与标签文本缓存
-// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
-// 返回: string 外部标签公式, []string 外部标签文本切片
-func scanChartDataLabelsRange(sc *xmlScanner, budget *int) (string, []string) {
-	formula, raw := scanChartDataLabelsRangeRaw(sc, budget)
-	return formula, chartMaterializeStrPoints(raw.entries, raw.ptCount, budget)
-}
-
 // scanChartMarker 扫描<c:marker>符号类型、尺寸与图形样式
 // 入参: sc XML流式扫描器
 // 返回: *chartMarker 解析出的标记样式结构
@@ -3609,150 +3660,6 @@ func scanChartNumRefRawWithFmt(sc *xmlScanner, budget *int) (string, chartRawNum
 	return formula, raw, numFmt
 }
 
-// scanChartCategoryData 扫描<c:cat>中的strRef、multiLvlStrRef、numRef、strLit或numLit分类标签与数值缓存
-// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
-// 返回: string 分类单元格公式, []string 分类标签切片, [][]string 多级分类标签层级切片, []float64 数值型分类缓存, []bool 数值有效掩码, string 数字格式代码
-func scanChartCategoryData(sc *xmlScanner, budget *int) (string, []string, [][]string, []float64, []bool, string) {
-	var formula string
-	var cats []string
-	var catLevels [][]string
-	var numVals []float64
-	var numValid []bool
-	var numFmt string
-	depth := 1
-	for depth > 0 && sc.next() {
-		switch sc.kind {
-		case xmlStart, xmlSelfClose:
-			if depth == 1 {
-				switch string(sc.local) {
-				case "strRef":
-					if sc.kind == xmlStart {
-						formula, cats = scanChartStrRef(sc, budget)
-					}
-					continue
-				case "multiLvlStrRef":
-					if sc.kind == xmlStart {
-						formula, cats, catLevels = scanChartMultiLvlStrRef(sc, budget)
-					}
-					continue
-				case "numRef":
-					if sc.kind == xmlStart {
-						f, vals, valid, fc := scanChartNumRefWithFmt(sc, budget)
-						formula = f
-						numVals = vals
-						numValid = valid
-						numFmt = fc
-						cats = make([]string, len(vals))
-						for i, v := range vals {
-							if i < len(valid) && valid[i] {
-								cats[i] = formatChartNumber(v, fc)
-							}
-						}
-					}
-					continue
-				case "strLit":
-					if sc.kind == xmlStart {
-						cats = scanChartStrPoints(sc, budget)
-					}
-					continue
-				case "numLit":
-					if sc.kind == xmlStart {
-						vals, valid, fc := scanChartNumPointsWithFmt(sc, budget)
-						numVals = vals
-						numValid = valid
-						numFmt = fc
-						cats = make([]string, len(vals))
-						for i, v := range vals {
-							if i < len(valid) && valid[i] {
-								cats[i] = formatChartNumber(v, fc)
-							}
-						}
-					}
-					continue
-				}
-			}
-			if sc.kind == xmlStart {
-				depth++
-			}
-		case xmlEnd:
-			depth--
-		}
-	}
-	return formula, cats, catLevels, numVals, numValid, numFmt
-}
-
-// scanChartNumericData 扫描<c:val>/<c:xVal>/<c:yVal>/<c:bubbleSize>中的numRef或numLit数值数组
-// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
-// 返回: string 数值单元格公式, []float64 数值切片, []bool 有效数值掩码
-func scanChartNumericData(sc *xmlScanner, budget *int) (string, []float64, []bool) {
-	f, vals, valid, _ := scanChartNumericDataWithFmt(sc, budget)
-	return f, vals, valid
-}
-
-// scanChartNumericDataWithFmt 扫描数值引用或字面量数组并提取其formatCode数字格式串
-// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
-// 返回: string 数值单元格公式, []float64 数值切片, []bool 有效数值掩码, string 数字格式代码
-func scanChartNumericDataWithFmt(sc *xmlScanner, budget *int) (string, []float64, []bool, string) {
-	var formula string
-	var vals []float64
-	var valid []bool
-	var numFmt string
-	depth := 1
-	for depth > 0 && sc.next() {
-		switch sc.kind {
-		case xmlStart, xmlSelfClose:
-			if depth == 1 {
-				switch string(sc.local) {
-				case "numRef":
-					if sc.kind == xmlStart {
-						formula, vals, valid, numFmt = scanChartNumRefWithFmt(sc, budget)
-					}
-					continue
-				case "numLit":
-					if sc.kind == xmlStart {
-						vals, valid, numFmt = scanChartNumPointsWithFmt(sc, budget)
-					}
-					continue
-				case "strRef":
-					if sc.kind == xmlStart {
-						f, strs := scanChartStrRef(sc, budget)
-						formula = f
-						vals, valid = chartStringsToFloats(strs)
-					}
-					continue
-				case "strLit":
-					if sc.kind == xmlStart {
-						strs := scanChartStrPoints(sc, budget)
-						vals, valid = chartStringsToFloats(strs)
-					}
-					continue
-				}
-			}
-			if sc.kind == xmlStart {
-				depth++
-			}
-		case xmlEnd:
-			depth--
-		}
-	}
-	return formula, vals, valid, numFmt
-}
-
-// chartStringsToFloats 尝试将字符串列表逐项转换为浮点数组与有效掩码
-// 入参: strs 字符串切片
-// 返回: []float64 转换后的浮点切片, []bool 逐项转换成功掩码
-func chartStringsToFloats(strs []string) ([]float64, []bool) {
-	vals := make([]float64, len(strs))
-	valid := make([]bool, len(strs))
-	for i, s := range strs {
-		if v, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) {
-			vals[i] = v
-			valid[i] = true
-		}
-	}
-	return vals, valid
-}
-
 // scanChartStrRef 扫描<c:strRef>内的公式<c:f>与<c:strCache>字符串缓存
 // 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
 // 返回: string 单元格公式, []string 字符串缓存切片
@@ -3785,108 +3692,6 @@ func scanChartStrRef(sc *xmlScanner, budget *int) (string, []string) {
 		}
 	}
 	return formula, out
-}
-
-// scanChartMultiLvlStrRef 扫描<c:multiLvlStrRef>内的公式与多级分类标签，同时保留各层级原始数组与展平展示标签
-// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
-// 返回: string 单元格公式, []string 拼接后的单级分类标签切片, [][]string 保留原始层级的多级分类切片
-func scanChartMultiLvlStrRef(sc *xmlScanner, budget *int) (string, []string, [][]string) {
-	var formula string
-	var levels [][]string
-	depth := 1
-	for depth > 0 && sc.next() {
-		switch sc.kind {
-		case xmlStart, xmlSelfClose:
-			switch string(sc.local) {
-			case "f":
-				if depth == 1 && sc.kind == xmlStart {
-					formula = strings.TrimSpace(sc.readElementText())
-					continue
-				}
-			case "lvl":
-				if sc.kind == xmlStart {
-					levels = append(levels, scanChartStrPoints(sc, budget))
-					continue
-				}
-			}
-			if sc.kind == xmlStart {
-				depth++
-			}
-		case xmlEnd:
-			depth--
-		}
-	}
-	maxLen := 0
-	for _, lv := range levels {
-		if len(lv) > maxLen {
-			maxLen = len(lv)
-		}
-	}
-	if maxLen == 0 {
-		return formula, nil, nil
-	}
-	extra := 0
-	for _, lv := range levels {
-		if maxLen > len(lv) {
-			extra += maxLen - len(lv)
-		}
-	}
-	if !chartReservePointBudget(budget, extra) {
-		return formula, nil, nil
-	}
-	normLevels := make([][]string, len(levels))
-	for l, lv := range levels {
-		row := make([]string, maxLen)
-		copy(row, lv)
-		normLevels[l] = row
-	}
-	out := make([]string, maxLen)
-	for i := 0; i < maxLen; i++ {
-		var parts []string
-		for l := len(normLevels) - 1; l >= 0; l-- {
-			if s := strings.TrimSpace(normLevels[l][i]); s != "" {
-				parts = append(parts, s)
-			}
-		}
-		out[i] = strings.Join(parts, " ")
-	}
-	return formula, out, normLevels
-}
-
-// scanChartNumRefWithFmt 扫描<c:numRef>内的公式、数值缓存及formatCode格式串
-// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
-// 返回: string 单元格公式, []float64 浮点数值切片, []bool 有效掩码切片, string 数字格式代码
-func scanChartNumRefWithFmt(sc *xmlScanner, budget *int) (string, []float64, []bool, string) {
-	var formula string
-	var vals []float64
-	var valid []bool
-	var numFmt string
-	depth := 1
-	for depth > 0 && sc.next() {
-		switch sc.kind {
-		case xmlStart, xmlSelfClose:
-			if depth == 1 {
-				switch string(sc.local) {
-				case "f":
-					if sc.kind == xmlStart {
-						formula = strings.TrimSpace(sc.readElementText())
-					}
-					continue
-				case "numCache":
-					if sc.kind == xmlStart {
-						vals, valid, numFmt = scanChartNumPointsWithFmt(sc, budget)
-					}
-					continue
-				}
-			}
-			if sc.kind == xmlStart {
-				depth++
-			}
-		case xmlEnd:
-			depth--
-		}
-	}
-	return formula, vals, valid, numFmt
 }
 
 // chartReservePointBudget 校验并扣减单图累计数据点预算
@@ -4368,51 +4173,6 @@ func chartMaterializeStrPoints(entries []chartStrPt, ptCount int64, budget *int)
 	return out
 }
 
-// chartMaterializeNumPoints 将稀疏数值点集按密度策略转换为按索引对齐或紧凑有序切片并严格受单图预算约束
-// 入参: entries 稀疏数值数据点切片, ptCount 声明的点总数提示, budget 单图剩余数据点预算指针
-// 返回: []float64 最终浮点数值切片, []bool 最终有效掩码切片
-func chartMaterializeNumPoints(entries []chartNumPt, ptCount int64, budget *int) ([]float64, []bool) {
-	n := len(entries)
-	if n == 0 {
-		if ptCount > 0 && ptCount <= chartDenseSparseThreshold && chartReservePointBudget(budget, int(ptCount)) {
-			return make([]float64, int(ptCount)), make([]bool, int(ptCount))
-		}
-		return nil, nil
-	}
-	maxIdx := entries[0].idx
-	for i := 1; i < n; i++ {
-		if entries[i].idx > maxIdx {
-			maxIdx = entries[i].idx
-		}
-	}
-	if maxIdx < chartMaxPointIndex {
-		denseLen := maxIdx + 1
-		if ptCount > denseLen && ptCount <= chartMaxPointIndex && (ptCount <= chartDenseSparseThreshold || ptCount <= denseLen*2) {
-			denseLen = ptCount
-		}
-		if denseLen <= chartMaxPointIndex && (denseLen <= chartDenseSparseThreshold || denseLen <= int64(n)*4) {
-			extra := int(denseLen) - n
-			if extra <= 0 || chartReservePointBudget(budget, extra) {
-				vals := make([]float64, int(denseLen))
-				valid := make([]bool, int(denseLen))
-				for _, e := range entries {
-					vals[int(e.idx)] = e.val
-					valid[int(e.idx)] = e.valid
-				}
-				return vals, valid
-			}
-		}
-	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].idx < entries[j].idx })
-	vals := make([]float64, n)
-	valid := make([]bool, n)
-	for i, e := range entries {
-		vals[i] = e.val
-		valid[i] = e.valid
-	}
-	return vals, valid
-}
-
 // scanChartStrPtsRaw 扫描strCache/strLit/lvl中按idx索引的原始<c:pt><c:v>点集与ptCount声明
 // 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
 // 返回: chartRawStrPts 原始索引字符串点集
@@ -4553,15 +4313,6 @@ func scanChartNumPtsRawWithFmt(sc *xmlScanner, budget *int) (chartRawNumPts, str
 		}
 	}
 	return chartRawNumPts{entries: entries, ptCount: ptCount, present: true}, numFmt
-}
-
-// scanChartNumPointsWithFmt 扫描numCache/numLit中的浮点数组、有效掩码与formatCode格式串（大索引稀疏数据自动紧凑保点不丢点）
-// 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
-// 返回: []float64 浮点数值切片, []bool 有效掩码切片, string 数字格式代码
-func scanChartNumPointsWithFmt(sc *xmlScanner, budget *int) ([]float64, []bool, string) {
-	raw, numFmt := scanChartNumPtsRawWithFmt(sc, budget)
-	vals, valid := chartMaterializeNumPoints(raw.entries, raw.ptCount, budget)
-	return vals, valid, numFmt
 }
 
 // scanChartAxis 扫描catAx、valAx、dateAx或serAx的刻度、位置、格式、网格线与标题
@@ -6350,7 +6101,7 @@ func formatChartNumber(v float64, numFmt string) string {
 	return formatChartNumberWithDate1904(v, numFmt, false)
 }
 
-// formatChartNumberWithDate1904 按Excel数字与日期格式代码格式化数值，支持四段格式、1900/1904日期系统、科学计数、百分比与货币
+// formatChartNumberWithDate1904 复用完整Excel数字与日期格式化引擎将图表数值按1900或1904历法格式化为展示文本
 // 入参: v 待格式化数值, numFmt Excel格式代码, date1904 是否使用1904日期系统
 // 返回: string 格式化后的展示字符串
 func formatChartNumberWithDate1904(v float64, numFmt string, date1904 bool) string {
@@ -6361,216 +6112,14 @@ func formatChartNumberWithDate1904(v float64, numFmt string, date1904 bool) stri
 		v = 0
 	}
 	nf := strings.TrimSpace(numFmt)
-	if nf == "" || strings.EqualFold(nf, "general") {
-		return chartFormatGeneralNumber(v)
+	if nf == "" || strings.EqualFold(nf, "general") || strings.EqualFold(nf, "G/通用格式") {
+		return xlsxFormatGeneralNumber(v)
 	}
-	secs := chartSplitNumFmtSections(nf)
-	if len(secs) == 0 {
-		return chartFormatGeneralNumber(v)
+	res := xlsxFormatNumberFull(v, 0, nf, date1904, nil).text
+	if strings.HasSuffix(res, ".") && strings.Contains(nf, ".#") && !strings.Contains(nf, `\.`) && !strings.Contains(nf, `"."`) {
+		res = strings.TrimSuffix(res, ".")
 	}
-	var sec string
-	val := v
-	autoNeg := false
-	switch len(secs) {
-	case 1:
-		sec = secs[0]
-		autoNeg = v < 0
-	case 2:
-		if v < 0 {
-			sec = secs[1]
-			val = math.Abs(v)
-		} else {
-			sec = secs[0]
-		}
-	default:
-		if v > 0 {
-			sec = secs[0]
-		} else if v < 0 {
-			sec = secs[1]
-			val = math.Abs(v)
-		} else {
-			sec = secs[2]
-			val = 0
-		}
-	}
-	sec = strings.TrimSpace(sec)
-	if sec == "" {
-		return ""
-	}
-	cleaned := chartCleanNumFmtSection(sec)
-	if strings.EqualFold(strings.TrimSpace(cleaned), "general") {
-		if autoNeg && val < 0 {
-			return "-" + chartFormatGeneralNumber(math.Abs(val))
-		}
-		return chartFormatGeneralNumber(val)
-	}
-	if chartIsDateNumFmt(cleaned) {
-		return chartFormatDateTime(val, cleaned, date1904)
-	}
-	return chartFormatNumericSection(val, autoNeg, cleaned)
-}
-
-// chartFormatGeneralNumber 按Excel General规则输出干净整数或无尾部浮点毛刺的小数
-// 入参: v 待格式化数值
-// 返回: string 常规格式字符串
-func chartFormatGeneralNumber(v float64) string {
-	if math.Abs(v) < 1e-12 {
-		return "0"
-	}
-	if math.Abs(v-math.Round(v)) < 1e-9 && math.Abs(v) < 1e12 {
-		return strconv.FormatInt(int64(math.Round(v)), 10)
-	}
-	return strconv.FormatFloat(v, 'g', 10, 64)
-}
-
-// chartSplitNumFmtSections 按引号和转义外的分号拆分最多4段Excel数字格式
-// 入参: nf Excel完整数字格式代码
-// 返回: []string 拆分后的格式段切片
-func chartSplitNumFmtSections(nf string) []string {
-	var out []string
-	var cur strings.Builder
-	inQuote := false
-	escaped := false
-	for i := 0; i < len(nf); i++ {
-		c := nf[i]
-		if escaped {
-			cur.WriteByte(c)
-			escaped = false
-			continue
-		}
-		if c == '\\' && !inQuote {
-			cur.WriteByte(c)
-			escaped = true
-			continue
-		}
-		if c == '"' {
-			inQuote = !inQuote
-			cur.WriteByte(c)
-			continue
-		}
-		if c == ';' && !inQuote {
-			out = append(out, cur.String())
-			cur.Reset()
-			if len(out) == 3 {
-				out = append(out, nf[i+1:])
-				return out
-			}
-			continue
-		}
-		cur.WriteByte(c)
-	}
-	out = append(out, cur.String())
-	return out
-}
-
-// chartCleanNumFmtSection 提取区域货币符号并移除颜色、条件、对齐与填充控制标记
-// 入参: sec 单个原始数字格式段
-// 返回: string 清理后的格式段字符串
-func chartCleanNumFmtSection(sec string) string {
-	var sb strings.Builder
-	inQuote := false
-	for i := 0; i < len(sec); i++ {
-		c := sec[i]
-		if inQuote {
-			sb.WriteByte(c)
-			if c == '"' {
-				inQuote = false
-			}
-			continue
-		}
-		if c == '"' {
-			inQuote = true
-			sb.WriteByte(c)
-			continue
-		}
-		if c == '\\' && i+1 < len(sec) {
-			sb.WriteByte(c)
-			i++
-			sb.WriteByte(sec[i])
-			continue
-		}
-		if (c == '_' || c == '*') && i+1 < len(sec) {
-			i++
-			continue
-		}
-		if c == '[' {
-			end := strings.IndexByte(sec[i+1:], ']')
-			if end >= 0 {
-				inner := sec[i+1 : i+1+end]
-				low := strings.ToLower(inner)
-				if low == "h" || low == "hh" || low == "m" || low == "mm" || low == "s" || low == "ss" {
-					sb.WriteByte('[')
-					sb.WriteString(inner)
-					sb.WriteByte(']')
-				} else if strings.HasPrefix(inner, "$") {
-					sym := inner[1:]
-					if dash := strings.IndexByte(sym, '-'); dash >= 0 {
-						sym = sym[:dash]
-					}
-					if sym != "" {
-						sb.WriteByte('"')
-						sb.WriteString(sym)
-						sb.WriteByte('"')
-					}
-				}
-				i += end + 1
-				continue
-			}
-		}
-		sb.WriteByte(c)
-	}
-	return sb.String()
-}
-
-// chartIsDateNumFmt 判断清理后的格式段是否包含日期或时间格式指令
-// 入参: cleaned 清理后的格式段字符串
-// 返回: bool 是否为日期时间格式
-func chartIsDateNumFmt(cleaned string) bool {
-	inQuote := false
-	hasM := false
-	hasNumPlaceholder := false
-	for i := 0; i < len(cleaned); i++ {
-		c := cleaned[i]
-		if inQuote {
-			if c == '"' {
-				inQuote = false
-			}
-			continue
-		}
-		if c == '"' {
-			inQuote = true
-			continue
-		}
-		if c == '\\' && i+1 < len(cleaned) {
-			i++
-			continue
-		}
-		if c == '[' {
-			end := strings.IndexByte(cleaned[i+1:], ']')
-			if end >= 0 {
-				low := strings.ToLower(cleaned[i+1 : i+1+end])
-				if low == "h" || low == "hh" || low == "m" || low == "mm" || low == "s" || low == "ss" {
-					return true
-				}
-				i += end + 1
-				continue
-			}
-		}
-		switch c {
-		case 'y', 'Y', 'd', 'D', 'h', 'H', 's', 'S':
-			return true
-		case 'm', 'M':
-			hasM = true
-		case '0', '#', '?':
-			hasNumPlaceholder = true
-		case 'a', 'A':
-			rest := strings.ToLower(cleaned[i:])
-			if strings.HasPrefix(rest, "am/pm") || strings.HasPrefix(rest, "a/p") {
-				return true
-			}
-		}
-	}
-	return hasM && !hasNumPlaceholder
+	return res
 }
 
 // chartCivilToDays 将公历年月日按纯整数儒略日公式转换为相对1970-01-01的天数差
@@ -6693,475 +6242,21 @@ func chartDateTimeToExcelSerial(year, month, day int, date1904 bool) float64 {
 	return float64(days)
 }
 
-// chartFormatDateTime 词法扫描日期时间格式串并按1900/1904序列号格式化为最终展示字符串
-// 入参: serial Excel日期时间序列号, cleaned 清理后的日期格式段, date1904 是否使用1904日期系统
-// 返回: string 格式化后的日期时间字符串
-func chartFormatDateTime(serial float64, cleaned string, date1904 bool) string {
-	type dtTok struct {
-		kind     string
-		raw      string
-		isMinute bool
-	}
-	var toks []dtTok
-	use12Hour := false
-	for i := 0; i < len(cleaned); {
-		c := cleaned[i]
-		if c == '"' {
-			end := strings.IndexByte(cleaned[i+1:], '"')
-			if end >= 0 {
-				toks = append(toks, dtTok{kind: "lit", raw: cleaned[i+1 : i+1+end]})
-				i += end + 2
-				continue
-			}
-			toks = append(toks, dtTok{kind: "lit", raw: cleaned[i+1:]})
-			break
-		}
-		if c == '\\' && i+1 < len(cleaned) {
-			toks = append(toks, dtTok{kind: "lit", raw: cleaned[i+1 : i+2]})
-			i += 2
-			continue
-		}
-		if c == '[' {
-			end := strings.IndexByte(cleaned[i+1:], ']')
-			if end >= 0 {
-				inner := strings.ToLower(cleaned[i+1 : i+1+end])
-				toks = append(toks, dtTok{kind: "[" + inner + "]", raw: inner})
-				i += end + 2
-				continue
-			}
-		}
-		restLow := strings.ToLower(cleaned[i:])
-		if strings.HasPrefix(restLow, "am/pm") {
-			use12Hour = true
-			toks = append(toks, dtTok{kind: "ampm", raw: cleaned[i : i+5]})
-			i += 5
-			continue
-		}
-		if strings.HasPrefix(restLow, "a/p") {
-			use12Hour = true
-			toks = append(toks, dtTok{kind: "ap", raw: cleaned[i : i+3]})
-			i += 3
-			continue
-		}
-		lc := c
-		if lc >= 'A' && lc <= 'Z' {
-			lc += 'a' - 'A'
-		}
-		if lc == 'y' || lc == 'm' || lc == 'd' || lc == 'h' || lc == 's' {
-			j := i + 1
-			for j < len(cleaned) {
-				nc := cleaned[j]
-				if nc >= 'A' && nc <= 'Z' {
-					nc += 'a' - 'A'
-				}
-				if nc != lc {
-					break
-				}
-				j++
-			}
-			toks = append(toks, dtTok{kind: strings.Repeat(string(lc), j-i), raw: cleaned[i:j]})
-			i = j
-			continue
-		}
-		toks = append(toks, dtTok{kind: "lit", raw: cleaned[i : i+1]})
-		i++
-	}
-	for idx := range toks {
-		if toks[idx].kind != "m" && toks[idx].kind != "mm" {
-			continue
-		}
-		prevIsHour := false
-		for p := idx - 1; p >= 0; p-- {
-			if toks[p].kind == "lit" {
-				continue
-			}
-			if toks[p].kind == "h" || toks[p].kind == "hh" || toks[p].kind == "[h]" || toks[p].kind == "[hh]" {
-				prevIsHour = true
-			}
-			break
-		}
-		nextIsSec := false
-		for n := idx + 1; n < len(toks); n++ {
-			if toks[n].kind == "lit" {
-				continue
-			}
-			if toks[n].kind == "s" || toks[n].kind == "ss" || toks[n].kind == "[s]" || toks[n].kind == "[ss]" {
-				nextIsSec = true
-			}
-			break
-		}
-		if prevIsHour || nextIsSec {
-			toks[idx].isMinute = true
-		}
-	}
-	year, month, day, hour, min, sec, wd := chartExcelSerialToDateTime(serial, date1904)
-	shortMonths := [12]string{"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}
-	fullMonths := [12]string{"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"}
-	shortDays := [7]string{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}
-	fullDays := [7]string{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"}
-	dispHour := hour
-	if use12Hour {
-		dispHour = hour % 12
-		if dispHour == 0 {
-			dispHour = 12
-		}
-	}
-	totalHours := int(math.Floor(serial*24.0 + 1e-9))
-	totalMins := int(math.Floor(serial*1440.0 + 1e-9))
-	totalSecs := int(math.Round(serial * 86400.0))
-	var sb strings.Builder
-	for _, tk := range toks {
-		switch tk.kind {
-		case "lit":
-			sb.WriteString(tk.raw)
-		case "yyyy", "yyy":
-			sb.WriteString(fmt.Sprintf("%04d", year))
-		case "yy", "y":
-			sb.WriteString(fmt.Sprintf("%02d", year%100))
-		case "m":
-			if tk.isMinute {
-				sb.WriteString(strconv.Itoa(min))
-			} else {
-				sb.WriteString(strconv.Itoa(month))
-			}
-		case "mm":
-			if tk.isMinute {
-				sb.WriteString(fmt.Sprintf("%02d", min))
-			} else {
-				sb.WriteString(fmt.Sprintf("%02d", month))
-			}
-		case "mmm":
-			if month >= 1 && month <= 12 {
-				sb.WriteString(shortMonths[month-1])
-			}
-		case "mmmm":
-			if month >= 1 && month <= 12 {
-				sb.WriteString(fullMonths[month-1])
-			}
-		case "mmmmm":
-			if month >= 1 && month <= 12 {
-				sb.WriteByte(fullMonths[month-1][0])
-			}
-		case "d":
-			sb.WriteString(strconv.Itoa(day))
-		case "dd":
-			sb.WriteString(fmt.Sprintf("%02d", day))
-		case "ddd":
-			sb.WriteString(shortDays[int(wd)%7])
-		case "dddd":
-			sb.WriteString(fullDays[int(wd)%7])
-		case "h":
-			sb.WriteString(strconv.Itoa(dispHour))
-		case "hh":
-			sb.WriteString(fmt.Sprintf("%02d", dispHour))
-		case "[h]":
-			sb.WriteString(strconv.Itoa(totalHours))
-		case "[hh]":
-			sb.WriteString(fmt.Sprintf("%02d", totalHours))
-		case "[m]":
-			sb.WriteString(strconv.Itoa(totalMins))
-		case "[mm]":
-			sb.WriteString(fmt.Sprintf("%02d", totalMins))
-		case "s":
-			sb.WriteString(strconv.Itoa(sec))
-		case "ss":
-			sb.WriteString(fmt.Sprintf("%02d", sec))
-		case "[s]":
-			sb.WriteString(strconv.Itoa(totalSecs))
-		case "[ss]":
-			sb.WriteString(fmt.Sprintf("%02d", totalSecs))
-		case "ampm":
-			if hour < 12 {
-				sb.WriteString(tk.raw[:2])
-			} else {
-				sb.WriteString(tk.raw[3:5])
-			}
-		case "ap":
-			if hour < 12 {
-				sb.WriteString(tk.raw[:1])
-			} else {
-				sb.WriteString(tk.raw[2:3])
-			}
-		default:
-			if strings.HasPrefix(tk.kind, "y") {
-				sb.WriteString(fmt.Sprintf("%04d", year))
-			} else if strings.HasPrefix(tk.kind, "d") {
-				sb.WriteString(fullDays[int(wd)%7])
-			} else {
-				sb.WriteString(tk.raw)
-			}
-		}
-	}
-	return sb.String()
-}
-
-// chartFormatNumericSection 格式化非日期Excel数值格式段（支持千分位、缩放、百分比、科学计数与前后缀字面量）
+// chartFormatNumericSection 复用Excel数字格式化内核格式化单个非日期数值格式段
 // 入参: v 待格式化数值, autoNeg 负数时是否自动补前置负号, cleaned 清理后的数值格式段
 // 返回: string 格式化后的数值字符串
 func chartFormatNumericSection(v float64, autoNeg bool, cleaned string) string {
-	type fmtPart struct {
-		isPlaceholder bool
-		ch            byte
-		lit           string
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return strconv.FormatFloat(v, 'g', -1, 64)
 	}
-	var parts []fmtPart
-	pctCount := 0
-	for i := 0; i < len(cleaned); {
-		c := cleaned[i]
-		if c == '"' {
-			end := strings.IndexByte(cleaned[i+1:], '"')
-			if end >= 0 {
-				parts = append(parts, fmtPart{lit: cleaned[i+1 : i+1+end]})
-				i += end + 2
-				continue
-			}
-			parts = append(parts, fmtPart{lit: cleaned[i+1:]})
-			break
-		}
-		if c == '\\' && i+1 < len(cleaned) {
-			parts = append(parts, fmtPart{lit: cleaned[i+1 : i+2]})
-			i += 2
-			continue
-		}
-		if c == '%' {
-			pctCount++
-			parts = append(parts, fmtPart{lit: "%"})
-			i++
-			continue
-		}
-		if c == '0' || c == '#' || c == '?' || c == '.' || c == ',' {
-			parts = append(parts, fmtPart{isPlaceholder: true, ch: c})
-			i++
-			continue
-		}
-		if (c == 'E' || c == 'e') && i+1 < len(cleaned) && (cleaned[i+1] == '+' || cleaned[i+1] == '-') {
-			parts = append(parts, fmtPart{isPlaceholder: true, ch: c, lit: cleaned[i : i+2]})
-			i += 2
-			continue
-		}
-		parts = append(parts, fmtPart{lit: cleaned[i : i+1]})
-		i++
+	res := xlsxFormatNumberSectionLocale(math.Abs(v), cleaned, 0, "").text
+	if strings.HasSuffix(res, ".") && strings.Contains(cleaned, ".#") && !strings.Contains(cleaned, `\.`) && !strings.Contains(cleaned, `"."`) {
+		res = strings.TrimSuffix(res, ".")
 	}
-	firstNum, lastNum := -1, -1
-	hasDigit := false
-	for i, p := range parts {
-		if p.isPlaceholder && (p.ch == '0' || p.ch == '#' || p.ch == '?') {
-			hasDigit = true
-		}
-		if p.isPlaceholder {
-			if firstNum < 0 {
-				firstNum = i
-			}
-			lastNum = i
-		}
+	if autoNeg && v < 0 && res != "" && !strings.HasPrefix(res, "-") {
+		return "-" + res
 	}
-	if !hasDigit {
-		var litSB strings.Builder
-		for _, p := range parts {
-			if p.isPlaceholder {
-				litSB.WriteByte(p.ch)
-			} else {
-				litSB.WriteString(p.lit)
-			}
-		}
-		return litSB.String()
-	}
-	var prefixSB, suffixSB strings.Builder
-	for i := 0; i < firstNum; i++ {
-		prefixSB.WriteString(parts[i].lit)
-	}
-	for i := lastNum + 1; i < len(parts); i++ {
-		suffixSB.WriteString(parts[i].lit)
-	}
-	core := parts[firstNum : lastNum+1]
-	val := v
-	for k := 0; k < pctCount; k++ {
-		val *= 100.0
-	}
-	expIdx := -1
-	for i, p := range core {
-		if p.isPlaceholder && (p.ch == 'E' || p.ch == 'e') && len(p.lit) == 2 {
-			expIdx = i
-			break
-		}
-	}
-	absVal := math.Abs(val)
-	var numStr string
-	if expIdx >= 0 {
-		mantParts := core[:expIdx]
-		expParts := core[expIdx+1:]
-		expSym := core[expIdx].lit
-		minFrac, maxFrac := 0, 0
-		inFrac := false
-		for _, p := range mantParts {
-			if p.isPlaceholder && p.ch == '.' {
-				inFrac = true
-				continue
-			}
-			if inFrac && p.isPlaceholder {
-				if p.ch == '0' {
-					minFrac++
-					maxFrac++
-				} else if p.ch == '#' || p.ch == '?' {
-					maxFrac++
-				}
-			}
-		}
-		expDigits := 0
-		for _, p := range expParts {
-			if p.isPlaceholder && p.ch == '0' {
-				expDigits++
-			}
-		}
-		if expDigits == 0 {
-			expDigits = 1
-		}
-		expVal := 0
-		var mantStr string
-		if math.IsNaN(absVal) || math.IsInf(absVal, 0) {
-			numStr = strconv.FormatFloat(absVal, 'g', -1, 64)
-		} else {
-			if absVal > 0 {
-				sci := strconv.FormatFloat(absVal, 'e', maxFrac, 64)
-				if ePos := strings.IndexByte(sci, 'e'); ePos >= 0 {
-					mantRaw := sci[:ePos]
-					expVal, _ = strconv.Atoi(sci[ePos+1:])
-					if dot := strings.IndexByte(mantRaw, '.'); dot >= 0 {
-						intPart := mantRaw[:dot]
-						fracPart := mantRaw[dot+1:]
-						if len(fracPart) > minFrac {
-							trimEnd := len(fracPart)
-							for trimEnd > minFrac && fracPart[trimEnd-1] == '0' {
-								trimEnd--
-							}
-							fracPart = fracPart[:trimEnd]
-						}
-						if fracPart != "" {
-							mantStr = intPart + "." + fracPart
-						} else {
-							mantStr = intPart
-						}
-					} else {
-						mantStr = mantRaw
-					}
-				} else {
-					mantStr = chartFormatFixedParts(absVal, 1, minFrac, maxFrac, false)
-				}
-			} else {
-				mantStr = chartFormatFixedParts(0, 1, minFrac, maxFrac, false)
-			}
-			expSign := ""
-			absExp := expVal
-			if expVal < 0 {
-				expSign = "-"
-				absExp = -expVal
-			} else if expSym[1] == '+' {
-				expSign = "+"
-			}
-			expNum := strconv.Itoa(absExp)
-			for len(expNum) < expDigits {
-				expNum = "0" + expNum
-			}
-			numStr = mantStr + string(expSym[0]) + expSign + expNum
-		}
-	} else {
-		dotIdx := -1
-		for i, p := range core {
-			if p.isPlaceholder && p.ch == '.' {
-				dotIdx = i
-				break
-			}
-		}
-		intParts := core
-		var fracParts []fmtPart
-		if dotIdx >= 0 {
-			intParts = core[:dotIdx]
-			fracParts = core[dotIdx+1:]
-		}
-		scaleCommas := 0
-		for i := len(intParts) - 1; i >= 0; i-- {
-			if intParts[i].isPlaceholder && intParts[i].ch == ',' {
-				scaleCommas++
-			} else if intParts[i].isPlaceholder {
-				break
-			}
-		}
-		for k := 0; k < scaleCommas; k++ {
-			absVal /= 1000.0
-		}
-		useComma := false
-		minInt := 0
-		for i := 0; i < len(intParts)-scaleCommas; i++ {
-			p := intParts[i]
-			if !p.isPlaceholder {
-				continue
-			}
-			if p.ch == ',' {
-				useComma = true
-			} else if p.ch == '0' {
-				minInt++
-			}
-		}
-		minFrac, maxFrac := 0, 0
-		for _, p := range fracParts {
-			if !p.isPlaceholder {
-				continue
-			}
-			if p.ch == '0' {
-				minFrac++
-				maxFrac++
-			} else if p.ch == '#' || p.ch == '?' {
-				maxFrac++
-			}
-		}
-		numStr = chartFormatFixedParts(absVal, minInt, minFrac, maxFrac, useComma)
-	}
-	sign := ""
-	if autoNeg && val < 0 {
-		sign = "-"
-	}
-	return sign + prefixSB.String() + numStr + suffixSB.String()
-}
-
-// chartFormatFixedParts 按最小整数位、最小/最大小数位与千分位开关格式化非负浮点数
-// 入参: absVal 非负浮点数值, minInt 最小整数位数, minFrac 最小小数位数, maxFrac 最大小数位数, useComma 是否启用千分位逗号
-// 返回: string 格式化后的数字文本
-func chartFormatFixedParts(absVal float64, minInt, minFrac, maxFrac int, useComma bool) string {
-	raw := strconv.FormatFloat(absVal, 'f', maxFrac, 64)
-	intPart := raw
-	fracPart := ""
-	if d := strings.IndexByte(raw, '.'); d >= 0 {
-		intPart = raw[:d]
-		fracPart = raw[d+1:]
-	}
-	if len(fracPart) > minFrac {
-		trimEnd := len(fracPart)
-		for trimEnd > minFrac && fracPart[trimEnd-1] == '0' {
-			trimEnd--
-		}
-		fracPart = fracPart[:trimEnd]
-	}
-	if minInt == 0 && intPart == "0" {
-		intPart = ""
-	}
-	for len(intPart) < minInt {
-		intPart = "0" + intPart
-	}
-	if useComma && len(intPart) > 3 {
-		var sb strings.Builder
-		n := len(intPart)
-		for i := 0; i < n; i++ {
-			if i > 0 && (n-i)%3 == 0 {
-				sb.WriteByte(',')
-			}
-			sb.WriteByte(intPart[i])
-		}
-		intPart = sb.String()
-	}
-	if fracPart != "" {
-		return intPart + "." + fracPart
-	}
-	return intPart
+	return res
 }
 
 // isChartHorizontalBar 判断子图表是否为水平条形图
@@ -10837,6 +9932,11 @@ func drawChart3DErrBars(proj chart3DProjector, ser *chartSeries, eb chartErrBars
 		return
 	}
 	plus, minus := computeChartErrValues(ser, eb)
+	stdMean, useStdMean := chartSeriesErrMean(ser, eb)
+	srcVals := ser.vals
+	if eb.dir == "x" && len(ser.xVals) > 0 {
+		srcVals = ser.xVals
+	}
 	const capLen = 3.0
 	var pb gfxgo.PathBuilder
 	for i := 0; i < len(nxVals) && i < len(baseVals); i++ {
@@ -10844,6 +9944,16 @@ func drawChart3DErrBars(proj chart3DProjector, ser *chartSeries, eb chartErrBars
 			continue
 		}
 		bv := baseVals[i]
+		if useStdMean {
+			center := stdMean
+			if i < len(srcVals) {
+				center = bv - srcVals[i] + stdMean
+			}
+			if len(errDivisors) > i && errDivisors[i] > 1e-12 {
+				center = stdMean / errDivisors[i]
+			}
+			bv = center
+		}
 		pDelta, mDelta := 0.0, 0.0
 		if i < len(plus) {
 			pDelta = plus[i]
@@ -13809,7 +12919,35 @@ func computeChartErrValues(ser *chartSeries, eb chartErrBars) ([]float64, []floa
 	return plus, minus
 }
 
-// drawChartSeriesErrBars 按误差类型与方向绘制系列所有有效点的误差线与端帽（完整支持线性轴、对数轴、反向轴与堆叠基准定位）
+// chartSeriesErrMean 计算标准差误差线(stdDev)所对应的系列有效样本算术均值
+// 入参: ser 数据系列指针, eb 误差线配置结构
+// 返回: float64 样本算术均值, bool 是否应以样本均值作为误差线中心
+func chartSeriesErrMean(ser *chartSeries, eb chartErrBars) (float64, bool) {
+	if ser == nil || eb.valType != "stdDev" {
+		return 0, false
+	}
+	srcVals := ser.vals
+	srcValid := ser.valValid
+	if eb.dir == "x" && len(ser.xVals) > 0 {
+		srcVals = ser.xVals
+		srcValid = ser.xValid
+	}
+	sum := 0.0
+	cnt := 0
+	for i, v := range srcVals {
+		if (i < len(srcValid) && !srcValid[i]) || !isFiniteFloat(v) {
+			continue
+		}
+		sum += v
+		cnt++
+	}
+	if cnt == 0 {
+		return 0, false
+	}
+	return sum / float64(cnt), true
+}
+
+// drawChartSeriesErrBars 按误差类型与方向绘制系列所有有效点的误差线与端帽（完整支持线性轴、对数轴、反向轴、堆叠基准与stdDev均值中心定位）
 // 入参: ser 数据系列指针, eb 误差线配置结构, anchors 数据点屏幕锚点坐标切片, validMask 数据点双维有效掩码(可为nil), baseVals 堆叠后基准数值切片(可为nil), errDivisors 百分比堆叠缩放除数切片(可为nil), valSc 对应数值轴刻度结构, plotRect 绘图区矩形, horiz 是否为水平方向误差线, theme 文档主题数据, clrMap 颜色映射表, out 场景元素输出切片指针
 func drawChartSeriesErrBars(ser *chartSeries, eb chartErrBars, anchors []gfxgo.Point, validMask []bool, baseVals []float64, errDivisors []float64, valSc chartAxisScale, plotRect gfxgo.Rect, horiz bool, theme *themeData, clrMap map[string]string, out *[]SceneElement) {
 	if len(anchors) == 0 || valSc.isCategory {
@@ -13819,6 +12957,7 @@ func drawChartSeriesErrBars(ser *chartSeries, eb chartErrBars, anchors []gfxgo.P
 		return
 	}
 	plus, minus := computeChartErrValues(ser, eb)
+	stdMean, useStdMean := chartSeriesErrMean(ser, eb)
 	st := chartResolveStroke(eb.hasSP, eb.spPr, rgb8Color(0x59, 0x59, 0x59), 0.85, theme, clrMap)
 	if st == nil {
 		return
@@ -13856,6 +12995,15 @@ func drawChartSeriesErrBars(ser *chartSeries, eb chartErrBars, anchors []gfxgo.P
 		if baseVals != nil && i < len(baseVals) {
 			baseV = baseVals[i]
 		}
+		if useStdMean {
+			if errDivisors != nil && i < len(errDivisors) && errDivisors[i] > 0 {
+				baseV = stdMean / errDivisors[i]
+			} else if baseVals != nil && i < len(baseVals) {
+				baseV = baseVals[i] - srcVals[i] + stdMean
+			} else {
+				baseV = stdMean
+			}
+		}
 		pVal := plus[i]
 		mVal := minus[i]
 		if errDivisors != nil && i < len(errDivisors) {
@@ -13886,6 +13034,9 @@ func drawChartSeriesErrBars(ser *chartSeries, eb chartErrBars, anchors []gfxgo.P
 		}
 		if horiz {
 			cBase := a.X
+			if useStdMean {
+				cBase = mapCoord(baseV)
+			}
 			cPlus := cBase
 			cMinus := cBase
 			if pVal > 0 {
@@ -13908,6 +13059,9 @@ func drawChartSeriesErrBars(ser *chartSeries, eb chartErrBars, anchors []gfxgo.P
 			}
 		} else {
 			cBase := a.Y
+			if useStdMean {
+				cBase = mapCoord(baseV)
+			}
 			cPlus := cBase
 			cMinus := cBase
 			if pVal > 0 {
@@ -14286,15 +13440,15 @@ func drawChartTrendlineMapped(cs *chartSpace, tr chartTrendline, pts []chartPoin
 		if deg < 2 {
 			deg = 2
 		}
-		if deg > 6 {
-			deg = 6
-		}
 		maxDeg := len(pts) - 1
 		if tr.hasIntercept {
 			maxDeg = len(pts)
 		}
 		if deg > maxDeg {
 			deg = maxDeg
+		}
+		if deg > 64 {
+			deg = 64
 		}
 		if deg < 1 {
 			return
@@ -14547,6 +13701,11 @@ func drawChartDataTable(cs *chartSpace, dt *chartDataTable, cats []string, serie
 // 入参: data ChartEx XML原始字节, lookup 公式回退查询回调
 // 返回: *cxChartSpace 解析出的扩展图表空间模型
 func parseCXChartSpace(data []byte, lookup chartFormulaLookup) *cxChartSpace {
+	if processed, err := preprocessMCEXML(data); err == nil {
+		data = processed
+	} else {
+		return nil
+	}
 	cx := &cxChartSpace{
 		data: make(map[string]*cxDataTable),
 	}
@@ -16097,8 +15256,12 @@ func renderCXMixedCartesian(cx *cxChartSpace, theme *themeData, clrMap map[strin
 				pb.AddRect(rect)
 				*out = append(*out, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: pb.Build(), Fill: fillP, FillRule: gfxgo.FillNonZero, Stroke: st, Matrix: gfxgo.Identity(), Opacity: 1, Effects: eff}})
 				if showConn && hasPrev {
+					connTargetY := y0
+					if ser.subtotals[i] {
+						connTargetY = y1
+					}
 					connPB.MoveTo(gfxgo.Pt(prevEndX, prevEndY))
-					connPB.LineTo(gfxgo.Pt(rect.Min.X, y0))
+					connPB.LineTo(gfxgo.Pt(rect.Min.X, connTargetY))
 				}
 				prevEndX, prevEndY, hasPrev = rect.Max.X, y1, true
 				if ser.hasDataLabels && rect.Max.Y >= plotRect.Min.Y-1 && rect.Min.Y <= plotRect.Max.Y+1 {
@@ -16115,7 +15278,7 @@ func renderCXMixedCartesian(cx *cxChartSpace, theme *themeData, clrMap map[strin
 				}
 			}
 		case "boxwhisker":
-			useExclusive := strings.EqualFold(ser.quartileMethod, "exclusive")
+			useExclusive := !strings.EqualFold(strings.TrimSpace(ser.quartileMethod), "inclusive")
 			showMeanLine := ser.hasShowMeanLine && ser.showMeanLine
 			showMeanMarker := !ser.hasShowMeanMarker || ser.showMeanMarker
 			showOutliers := !ser.hasShowOutliers || ser.showOutliers
@@ -16189,6 +15352,9 @@ func renderCXMixedCartesian(cx *cxChartSpace, theme *themeData, clrMap map[strin
 					for _, ov := range outliers {
 						drawChartMarker("circle", gfxgo.Pt(cxPos, mapY(ov)), 3.5, fillCol, strokeCol, 0.6, out)
 					}
+				}
+				if ser.hasDataLabels {
+					cxEmitBoxWhiskerDataLabels(ser, cat, boxRect.Max.X+3.0, []float64{wMax, q3, med, q1, wMin}, showMeanMarker, mean, showOutliers, outliers, mapY, plotRect, numFmt, theme, clrMap, fonts, &labelOut)
 				}
 			}
 			if showMeanLine && len(meanPts) >= 2 {
@@ -16420,8 +15586,12 @@ func renderCXWaterfall(cx *cxChartSpace, theme *themeData, clrMap map[string]str
 				Path: &ScenePath{Path: pb.Build(), Fill: fillP, FillRule: gfxgo.FillNonZero, Stroke: st, Matrix: gfxgo.Identity(), Opacity: 1, Effects: eff},
 			})
 			if showConn && hasPrev {
+				connTargetY := y0
+				if ser.subtotals[i] {
+					connTargetY = y1
+				}
 				connPB.MoveTo(gfxgo.Pt(prevEndX, prevEndY))
-				connPB.LineTo(gfxgo.Pt(rect.Min.X, y0))
+				connPB.LineTo(gfxgo.Pt(rect.Min.X, connTargetY))
 			}
 			prevEndX = rect.Max.X
 			prevEndY = y1
@@ -16503,14 +15673,15 @@ func renderCXFunnel(cx *cxChartSpace, theme *themeData, clrMap map[string]string
 				catName = dt.cats[i]
 			}
 			items = append(items, funnelItem{origIdx: i, val: v, cat: catName})
-			av := math.Abs(v)
-			if av > maxVal {
-				maxVal = av
+			if v > 0 {
+				if v > maxVal {
+					maxVal = v
+				}
+				funnelTot += v
 			}
-			funnelTot += av
 		}
 		n := len(items)
-		if n == 0 || maxVal <= 1e-12 || !isFiniteFloat(maxVal) {
+		if n == 0 || !isFiniteFloat(maxVal) {
 			continue
 		}
 		segAvail := gfxgo.RectXYWH(avail.Min.X+float64(si)*subW, avail.Min.Y, subW, avail.Height())
@@ -16533,40 +15704,39 @@ func renderCXFunnel(cx *cxChartSpace, theme *themeData, clrMap map[string]string
 		cxPos := barArea.Center().X
 		for i, item := range items {
 			v := item.val
-			topW := barArea.Width() * (math.Abs(v) / maxVal)
-			botW := topW
-			if i+1 < n {
-				botW = barArea.Width() * (math.Abs(items[i+1].val) / maxVal)
+			barW := 0.0
+			if v > 0 && maxVal > 1e-12 {
+				barW = barArea.Width() * (v / maxVal)
 			}
 			y0 := barArea.Min.Y + float64(i)*(rowH+gap)
 			y1 := y0 + rowH
-			maxW := math.Max(topW, botW)
-			trapRect := gfxgo.RectXYWH(cxPos-maxW*0.5, y0, maxW, rowH)
-			var pb gfxgo.PathBuilder
-			pb.MoveTo(gfxgo.Pt(cxPos-topW*0.5, y0))
-			pb.LineTo(gfxgo.Pt(cxPos+topW*0.5, y0))
-			pb.LineTo(gfxgo.Pt(cxPos+botW*0.5, y1))
-			pb.LineTo(gfxgo.Pt(cxPos-botW*0.5, y1))
-			pb.Close()
-			col := chartPaletteColorStyled(si*n+item.origIdx, cx.colorStyle, theme, clrMap, 2)
-			fillP, fillCol, st, eff := cxResolvePointStyle(ser, item.origIdx, col, trapRect, nil, theme, clrMap)
-			*out = append(*out, SceneElement{
-				Kind: SceneElementPath,
-				Path: &ScenePath{Path: pb.Build(), Fill: fillP, FillRule: gfxgo.FillNonZero, Stroke: st, Matrix: gfxgo.Identity(), Opacity: 1, Effects: eff},
-			})
+			fillCol := gfxgo.White
+			hasBar := barW > 0.25 && rowH > 0.25
+			if hasBar {
+				barRect := gfxgo.RectXYWH(cxPos-barW*0.5, y0, barW, rowH)
+				var pb gfxgo.PathBuilder
+				pb.AddRect(barRect)
+				col := chartPaletteColorStyled(si*n+item.origIdx, cx.colorStyle, theme, clrMap, 2)
+				fillP, resolvedCol, st, eff := cxResolvePointStyle(ser, item.origIdx, col, barRect, nil, theme, clrMap)
+				fillCol = resolvedCol
+				*out = append(*out, SceneElement{
+					Kind: SceneElementPath,
+					Path: &ScenePath{Path: pb.Build(), Fill: fillP, FillRule: gfxgo.FillNonZero, Stroke: st, Matrix: gfxgo.Identity(), Opacity: 1, Effects: eff},
+				})
+			}
 			catName := item.cat
 			if showCatAxis && catName != "" {
 				chartDrawTextAligned(catName, barArea.Min.X-6.0, (y0+y1)*0.5, "r", "mid", 0, fam, chartDefaultAxisPt, false, false, rgb8Color(0x40, 0x40, 0x40), fonts, out)
 			}
 			pct := 0.0
-			if isFiniteFloat(funnelTot) && funnelTot > 1e-12 {
-				pct = math.Abs(v) / funnelTot
+			if v > 0 && isFiniteFloat(funnelTot) && funnelTot > 1e-12 {
+				pct = v / funnelTot
 			}
 			if ser.hasDataLabels {
 				if lbl := cxFormatDataLabel(ser, catName, v, pct, isFiniteFloat(funnelTot) && funnelTot > 1e-12, numFmt); lbl != "" {
-					tc := gfxgo.White
-					if colorLuminance(fillCol) >= 0.62 {
-						tc = rgb8Color(0x1F, 0x1F, 0x1F)
+					tc := rgb8Color(0x1F, 0x1F, 0x1F)
+					if hasBar && colorLuminance(fillCol) < 0.62 {
+						tc = gfxgo.White
 					}
 					midPt := gfxgo.Pt(cxPos, (y0+y1)*0.5)
 					cxDrawStyledDataLabel(ser, lbl, midPt, midPt.X, midPt.Y, "ctr", "mid", tc, theme, clrMap, fonts, out)
@@ -16627,9 +15797,14 @@ func renderCXBoxWhisker(cx *cxChartSpace, theme *themeData, clrMap map[string]st
 	mapY := func(v float64) float64 {
 		return plotRect.Max.Y - plotRect.Height()*chartSafeAxisNorm(v, sc)
 	}
+	numFmt := "General"
+	if cx.valAxis != nil && cx.valAxis.numFmt != "" {
+		numFmt = cx.valAxis.numFmt
+	}
+	var labelOut []SceneElement
 	chartPushRectClip(out, plotRect)
 	for si, ser := range cx.series {
-		useExclusive := strings.EqualFold(ser.quartileMethod, "exclusive")
+		useExclusive := !strings.EqualFold(strings.TrimSpace(ser.quartileMethod), "inclusive")
 		showMeanLine := ser.hasShowMeanLine && ser.showMeanLine
 		showMeanMarker := !ser.hasShowMeanMarker || ser.showMeanMarker
 		showInner := ser.hasShowInnerPoints && ser.showInnerPoints
@@ -16740,6 +15915,9 @@ func renderCXBoxWhisker(cx *cxChartSpace, theme *themeData, clrMap map[string]st
 					drawChartMarker("circle", gfxgo.Pt(cxPos, mapY(ov)), 3.5, fillCol, strokeCol, 0.6, out)
 				}
 			}
+			if ser.hasDataLabels {
+				cxEmitBoxWhiskerDataLabels(ser, cat, boxRect.Max.X+3.0, []float64{wMax, q3, med, q1, wMin}, showMeanMarker, mean, showOutliers, outliers, mapY, plotRect, numFmt, theme, clrMap, fonts, &labelOut)
+			}
 		}
 		if showMeanLine && len(meanPts) >= 2 {
 			var mlPB gfxgo.PathBuilder
@@ -16760,6 +15938,49 @@ func renderCXBoxWhisker(cx *cxChartSpace, theme *themeData, clrMap map[string]st
 		}
 	}
 	chartPopClip(out)
+	if len(labelOut) > 0 {
+		*out = append(*out, labelOut...)
+	}
+}
+
+// cxEmitBoxWhiskerDataLabels 为单个箱须图箱体的统计特征点与离群点绘制带纵向避让的数据标签
+// 入参: ser 扩展系列配置, cat 分类标签名, lx 标签左边界X坐标, stats 须顶/上四分位/中位/下四分位/须底统计值切片, showMean 是否包含均值, mean 均值数值, showOutliers 是否包含离群点, outliers 离群点切片, mapY 数值到Y坐标映射函数, plotRect 绘图区矩形, numFmt 默认数字格式, theme 主题数据, clrMap 颜色映射表, fonts 字体目录, labelOut 标签场景元素输出切片指针
+func cxEmitBoxWhiskerDataLabels(ser cxSeries, cat string, lx float64, stats []float64, showMean bool, mean float64, showOutliers bool, outliers []float64, mapY func(float64) float64, plotRect gfxgo.Rect, numFmt string, theme *themeData, clrMap map[string]string, fonts *fontCatalog, labelOut *[]SceneElement) {
+	cands := make([]float64, 0, len(stats)+1+len(outliers))
+	cands = append(cands, stats...)
+	if showMean {
+		cands = append(cands, mean)
+	}
+	if showOutliers {
+		cands = append(cands, outliers...)
+	}
+	var drawnY []float64
+	const minGapY = 8.0
+	for _, v := range cands {
+		if !isFiniteFloat(v) {
+			continue
+		}
+		py := mapY(v)
+		if py < plotRect.Min.Y-2 || py > plotRect.Max.Y+2 {
+			continue
+		}
+		overlap := false
+		for _, prevY := range drawnY {
+			if math.Abs(py-prevY) < minGapY {
+				overlap = true
+				break
+			}
+		}
+		if overlap {
+			continue
+		}
+		lbl := cxFormatDataLabel(ser, cat, v, 0, false, numFmt)
+		if lbl == "" {
+			continue
+		}
+		drawnY = append(drawnY, py)
+		cxDrawStyledDataLabel(ser, lbl, gfxgo.Pt(lx-3.0, py), lx, py, "l", "mid", rgb8Color(0x40, 0x40, 0x40), theme, clrMap, fonts, labelOut)
+	}
 }
 
 // chartPercentileWithMode 按包含式(inclusive)或排除式(exclusive)计算已排序样本的百分位数值
@@ -17367,24 +16588,6 @@ func cxComputeHistogramBins(ser cxSeries, dt *cxDataTable) ([]float64, []string)
 	if !isFiniteFloat(bw) || bw <= 0 {
 		bw = 0
 	}
-	hasNonEmptyCats := false
-	for _, c := range validCats {
-		if strings.TrimSpace(c) != "" {
-			hasNonEmptyCats = true
-			break
-		}
-	}
-	if hasNonEmptyCats && !hasOver && !hasUnder && ser.binCount <= 0 && bw <= 0 {
-		cats := make([]string, len(validVals))
-		for i := range validVals {
-			if validCats[i] != "" {
-				cats[i] = validCats[i]
-			} else {
-				cats[i] = strconv.Itoa(i + 1)
-			}
-		}
-		return validVals, cats
-	}
 	minV, maxV := validVals[0], validVals[0]
 	for _, v := range validVals[1:] {
 		if v < minV {
@@ -17452,17 +16655,40 @@ func cxComputeHistogramBins(ser cxSeries, dt *cxDataTable) ([]float64, []string)
 			}
 		}
 	} else if midBins > 0 {
-		if midBins > 10000 {
-			midBins = 10000
+		if midBins > chartMaxTotalPoints {
+			midBins = chartMaxTotalPoints
 		}
 		halfBW = halfSpan / float64(midBins)
 	} else {
-		midBins = int(math.Ceil(math.Log2(float64(len(validVals))) + 1.0))
-		if midBins < 1 {
-			midBins = 1
+		nVals := len(validVals)
+		scottHalfBW := 0.0
+		if nVals >= 2 {
+			mean := 0.0
+			for _, v := range validVals {
+				mean += v
+			}
+			mean /= float64(nVals)
+			sq := 0.0
+			for _, v := range validVals {
+				d := v - mean
+				sq += d * d
+			}
+			sd := math.Sqrt(sq / float64(nVals-1))
+			if isFiniteFloat(sd) && sd > 1e-12 {
+				scottHalfBW = (3.5 * sd / math.Cbrt(float64(nVals))) * 0.5
+			}
 		}
-		if midBins > 50 {
-			midBins = 50
+		if scottHalfBW > 0 && isFiniteFloat(scottHalfBW) {
+			rawBins := math.Ceil(halfSpan/scottHalfBW - 1e-12)
+			if !isFiniteFloat(rawBins) || rawBins > 10000 {
+				midBins = 10000
+			} else if rawBins < 1 {
+				midBins = 1
+			} else {
+				midBins = int(rawBins)
+			}
+		} else {
+			midBins = 1
 		}
 		halfBW = halfSpan / float64(midBins)
 	}

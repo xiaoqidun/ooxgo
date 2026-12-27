@@ -1657,19 +1657,19 @@ func xlsxMatchAdvancedCriterion(cell Cell, crit string) bool {
 	}
 	if op == "" {
 		if strings.ContainsAny(rhs, "*?") {
-			return xlsxMatchFilterWildcard(rhs, cellTxt)
+			return xlsxWildcardMatch(rhs, cellTxt)
 		}
 		return strings.HasPrefix(strings.ToLower(cellTxt), strings.ToLower(rhs))
 	}
 	switch op {
 	case "=":
 		if strings.ContainsAny(rhs, "*?") {
-			return xlsxMatchFilterWildcard(rhs, cellTxt)
+			return xlsxWildcardMatch(rhs, cellTxt)
 		}
 		return strings.EqualFold(cellTxt, rhs)
 	case "<>":
 		if strings.ContainsAny(rhs, "*?") {
-			return !xlsxMatchFilterWildcard(rhs, cellTxt)
+			return !xlsxWildcardMatch(rhs, cellTxt)
 		}
 		return !strings.EqualFold(cellTxt, rhs)
 	case ">":
@@ -2636,6 +2636,48 @@ func (r *CellRange) PasteSpecial(dst *CellRange, opts PasteSpecialOptions) error
 		}
 		return snapKeys[i].c < snapKeys[j].c
 	})
+	reformatPastedCell := func(tr, tc int, cell *Cell) {
+		if cell == nil {
+			return
+		}
+		numFmtID, numFmt, pal := xlsxResolveCellNumFormat(dstSheet, tr, tc, cell, nil)
+		switch cell.Type {
+		case CellNumber, CellDate:
+			raw := strings.TrimSpace(cell.Raw)
+			if raw == "" {
+				raw = strings.TrimSpace(cell.Text)
+			}
+			if fv, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0) {
+				if xlsxIsDateFormat(numFmtID, numFmt) {
+					cell.Type = CellDate
+				} else {
+					cell.Type = CellNumber
+				}
+				res := xlsxFormatNumberFull(fv, numFmtID, numFmt, dstSheet.isDate1904(), pal)
+				cell.Text = res.text
+				cell.NumColor = res.color
+			}
+		case CellString:
+			if len(cell.RichText) == 0 {
+				rawTxt := cell.Raw
+				if rawTxt == "" {
+					rawTxt = cell.Text
+				}
+				effFmt := numFmt
+				if effFmt == "" && numFmtID > 0 {
+					effFmt = xlsxBuiltinNumFmts[numFmtID]
+				}
+				if effFmt != "" {
+					res := xlsxFormatTextValue(rawTxt, effFmt, pal)
+					cell.Text = res.text
+					cell.NumColor = res.color
+				} else {
+					cell.Text = rawTxt
+					cell.NumColor = nil
+				}
+			}
+		}
+	}
 	applyOne := func(si, sj, tr, tc int, sc Cell) {
 		if opts.SkipBlanks && xlsxRangeIsCellEmpty(sc) {
 			return
@@ -2674,6 +2716,7 @@ func (r *CellRange) PasteSpecial(dst *CellRange, opts PasteSpecialOptions) error
 				next.Style.NumFmt = sc.Style.NumFmt
 				next.Style.NumFmtID = sc.Style.NumFmtID
 			}
+			reformatPastedCell(tr, tc, &next)
 			dstSheet.SetCell(tr, tc, next)
 		case SheetPasteFormulas, SheetPasteFormulasAndNumberFormats:
 			var next Cell
@@ -2710,6 +2753,7 @@ func (r *CellRange) PasteSpecial(dst *CellRange, opts PasteSpecialOptions) error
 				next.Style.NumFmt = sc.Style.NumFmt
 				next.Style.NumFmtID = sc.Style.NumFmtID
 			}
+			reformatPastedCell(tr, tc, &next)
 			dstSheet.SetCell(tr, tc, next)
 		default:
 			var next Cell
@@ -2734,6 +2778,7 @@ func (r *CellRange) PasteSpecial(dst *CellRange, opts PasteSpecialOptions) error
 					next.Formula = xlsxShiftFormulaWithCtx(next.Formula, dr, dcOff, xlsxBuildRefRewriteCtx(r.sheet.wb, r.sheet, 0, 0, false))
 				}
 			}
+			reformatPastedCell(tr, tc, &next)
 			dstSheet.SetCell(tr, tc, next)
 		}
 	}
@@ -6816,5 +6861,233 @@ func (s *Sheet) SetCellRichValue(row, col int, rv *CellRichValue) error {
 		FormulaSharedIdx: -1,
 	}
 	s.SetCell(row, col, cell)
+	return nil
+}
+
+// findTableIndexByName 按名称或显示名（大小写不敏感）查找超级表索引
+// 入参: tableName 目标超级表名称
+// 返回: int 命中的索引，未找到返回-1
+func (s *Sheet) findTableIndexByName(tableName string) int {
+	if s == nil {
+		return -1
+	}
+	want := strings.TrimSpace(tableName)
+	for i, tbl := range s.Tables {
+		if strings.EqualFold(tbl.Name, want) || strings.EqualFold(tbl.DisplayName, want) {
+			return i
+		}
+	}
+	return -1
+}
+
+// AppendTableRow 向指定超级表的数据行末尾追加一行并自动扩展表范围、下移汇总行与刷新计算列公式
+// 入参: tableName 目标超级表名称, values 按表列顺序排列的单元格值切片
+// 返回: error 空工作表、表未找到或越界错误
+func (s *Sheet) AppendTableRow(tableName string, values []any) error {
+	if s == nil {
+		return fmt.Errorf("%w: sheet", ErrNilArgument)
+	}
+	tblIdx := s.findTableIndexByName(tableName)
+	if tblIdx < 0 {
+		return fmt.Errorf("%w: table %q", ErrNotFound, tableName)
+	}
+	tbl := &s.Tables[tblIdx]
+	hdrCnt := max(0, tbl.HeaderRowCount)
+	totCnt := 0
+	if tbl.TotalsRowShown && tbl.TotalsRowCount > 0 {
+		totCnt = tbl.TotalsRowCount
+	}
+	dataStart := tbl.Ref.StartRow + hdrCnt
+	dataEnd := tbl.Ref.EndRow - totCnt
+	dataRows := max(0, dataEnd-dataStart+1)
+	return s.InsertTableRow(tableName, dataRows, values)
+}
+
+// InsertTableRow 在指定超级表的零基数据行位置插入一行并自动移位表内数据与汇总行、同步更新表范围及计算列公式
+// 入参: tableName 目标超级表名称, dataRowIdx 零基数据行插入位置（超出末尾则追加）, values 按表列顺序排列的单元格值切片
+// 返回: error 空工作表、表未找到或越界错误
+func (s *Sheet) InsertTableRow(tableName string, dataRowIdx int, values []any) error {
+	if s == nil {
+		return fmt.Errorf("%w: sheet", ErrNilArgument)
+	}
+	tblIdx := s.findTableIndexByName(tableName)
+	if tblIdx < 0 {
+		return fmt.Errorf("%w: table %q", ErrNotFound, tableName)
+	}
+	tbl := &s.Tables[tblIdx]
+	if tbl.Ref.EndRow >= math.MaxInt {
+		return fmt.Errorf("%w: table row overflow", ErrOutOfRange)
+	}
+	hdrCnt := max(0, tbl.HeaderRowCount)
+	totCnt := 0
+	if tbl.TotalsRowShown && tbl.TotalsRowCount > 0 {
+		totCnt = tbl.TotalsRowCount
+	}
+	dataStart := tbl.Ref.StartRow + hdrCnt
+	dataEnd := tbl.Ref.EndRow - totCnt
+	dataRows := max(0, dataEnd-dataStart+1)
+	if dataRowIdx < 0 {
+		return fmt.Errorf("%w: table data row %d", ErrOutOfRange, dataRowIdx)
+	}
+	if dataRowIdx > dataRows {
+		dataRowIdx = dataRows
+	}
+	insertAbsRow := dataStart + dataRowIdx
+	needShift := insertAbsRow <= tbl.Ref.EndRow
+	if !needShift {
+		appendRng := CellRange{StartRow: insertAbsRow, StartCol: tbl.Ref.StartCol, EndRow: insertAbsRow, EndCol: tbl.Ref.EndCol}
+		for c := tbl.Ref.StartCol; c <= tbl.Ref.EndCol; c++ {
+			if !xlsxRangeIsCellEmpty(s.Cell(insertAbsRow, c)) {
+				needShift = true
+				break
+			}
+		}
+		if !needShift {
+			for _, m := range s.Merges {
+				if xlsxRangesOverlap(m, appendRng) {
+					needShift = true
+					break
+				}
+			}
+		}
+		if !needShift {
+			for ti, ot := range s.Tables {
+				if ti != tblIdx && xlsxRangesOverlap(ot.Ref, appendRng) {
+					needShift = true
+					break
+				}
+			}
+		}
+	}
+	if needShift {
+		if err := s.shiftLocalRangeWithSkip(CellRange{StartRow: insertAbsRow, StartCol: tbl.Ref.StartCol, EndRow: insertAbsRow, EndCol: tbl.Ref.EndCol}, true, 1, tblIdx); err != nil {
+			return err
+		}
+		tbl = &s.Tables[tblIdx]
+	}
+	newRef := tbl.Ref
+	newRef.EndRow++
+	if err := s.ResizeTable(tbl.Name, newRef); err != nil {
+		return err
+	}
+	tbl = &s.Tables[tblIdx]
+	nCols := tbl.Ref.EndCol - tbl.Ref.StartCol + 1
+	refStyleRow := -1
+	if dataRows > 0 {
+		if insertAbsRow > dataStart {
+			refStyleRow = insertAbsRow - 1
+		} else if insertAbsRow+1 <= tbl.Ref.EndRow-totCnt {
+			refStyleRow = insertAbsRow + 1
+		}
+	}
+	for ci := 0; ci < nCols; ci++ {
+		absCol := tbl.Ref.StartCol + ci
+		if ci < len(values) && values[ci] != nil {
+			s.SetCellValue(insertAbsRow, absCol, values[ci])
+			if refStyleRow >= 0 {
+				if st := s.Cell(refStyleRow, absCol).Style; st != nil {
+					cur := s.Cell(insertAbsRow, absCol)
+					if cur.Style == nil {
+						s.SetCellStyle(insertAbsRow, absCol, st.Clone())
+					}
+				}
+			}
+		} else if ci < len(tbl.Columns) && strings.TrimSpace(tbl.Columns[ci].CalculatedColumnFormula) != "" {
+			s.SetCellFormula(insertAbsRow, absCol, tbl.Columns[ci].CalculatedColumnFormula)
+		} else {
+			_ = s.ClearCellValue(insertAbsRow, absCol)
+		}
+	}
+	return nil
+}
+
+// DeleteTableRow 删除指定超级表的零基数据行并上移下方表内数据与汇总行、同步收缩表范围
+// 入参: tableName 目标超级表名称, dataRowIdx 待删除的零基数据行索引
+// 返回: error 空工作表、表未找到或数据行越界错误
+func (s *Sheet) DeleteTableRow(tableName string, dataRowIdx int) error {
+	if s == nil {
+		return fmt.Errorf("%w: sheet", ErrNilArgument)
+	}
+	tblIdx := s.findTableIndexByName(tableName)
+	if tblIdx < 0 {
+		return fmt.Errorf("%w: table %q", ErrNotFound, tableName)
+	}
+	tbl := &s.Tables[tblIdx]
+	hdrCnt := max(0, tbl.HeaderRowCount)
+	totCnt := 0
+	if tbl.TotalsRowShown && tbl.TotalsRowCount > 0 {
+		totCnt = tbl.TotalsRowCount
+	}
+	dataStart := tbl.Ref.StartRow + hdrCnt
+	dataEnd := tbl.Ref.EndRow - totCnt
+	dataRows := dataEnd - dataStart + 1
+	if dataRows <= 0 || dataRowIdx < 0 || dataRowIdx >= dataRows {
+		return fmt.Errorf("%w: table data row %d", ErrOutOfRange, dataRowIdx)
+	}
+	delAbsRow := dataStart + dataRowIdx
+	if err := s.shiftLocalRangeWithSkip(CellRange{StartRow: delAbsRow, StartCol: tbl.Ref.StartCol, EndRow: delAbsRow, EndCol: tbl.Ref.EndCol}, true, -1, tblIdx); err != nil {
+		return err
+	}
+	tbl = &s.Tables[tblIdx]
+	newRef := tbl.Ref
+	if newRef.EndRow > newRef.StartRow {
+		newRef.EndRow--
+	}
+	return s.ResizeTable(tbl.Name, newRef)
+}
+
+// UpdateTableRow 按列名映射更新指定超级表零基数据行的对应单元格值（列名大小写不敏感）
+// 入参: tableName 目标超级表名称, dataRowIdx 零基数据行索引, values 列名到新值的映射表
+// 返回: error 空工作表、表未找到、数据行越界或列名未找到错误
+func (s *Sheet) UpdateTableRow(tableName string, dataRowIdx int, values map[string]any) error {
+	if s == nil {
+		return fmt.Errorf("%w: sheet", ErrNilArgument)
+	}
+	tblIdx := s.findTableIndexByName(tableName)
+	if tblIdx < 0 {
+		return fmt.Errorf("%w: table %q", ErrNotFound, tableName)
+	}
+	tbl := &s.Tables[tblIdx]
+	hdrCnt := max(0, tbl.HeaderRowCount)
+	totCnt := 0
+	if tbl.TotalsRowShown && tbl.TotalsRowCount > 0 {
+		totCnt = tbl.TotalsRowCount
+	}
+	dataStart := tbl.Ref.StartRow + hdrCnt
+	dataEnd := tbl.Ref.EndRow - totCnt
+	dataRows := dataEnd - dataStart + 1
+	if dataRows <= 0 || dataRowIdx < 0 || dataRowIdx >= dataRows {
+		return fmt.Errorf("%w: table data row %d", ErrOutOfRange, dataRowIdx)
+	}
+	colMap := make(map[string]int, len(tbl.Columns))
+	for ci, cd := range tbl.Columns {
+		if nm := strings.ToLower(strings.TrimSpace(cd.Name)); nm != "" {
+			colMap[nm] = tbl.Ref.StartCol + ci
+		}
+	}
+	if len(colMap) == 0 && hdrCnt > 0 {
+		for c := tbl.Ref.StartCol; c <= tbl.Ref.EndCol; c++ {
+			hc := s.Cell(tbl.Ref.StartRow, c)
+			nm := hc.Text
+			if nm == "" {
+				nm = hc.Raw
+			}
+			if k := strings.ToLower(strings.TrimSpace(nm)); k != "" {
+				colMap[k] = c
+			}
+		}
+	}
+	absRow := dataStart + dataRowIdx
+	for colName, val := range values {
+		absCol, ok := colMap[strings.ToLower(strings.TrimSpace(colName))]
+		if !ok {
+			return fmt.Errorf("%w: table column %q", ErrNotFound, colName)
+		}
+		if val == nil {
+			_ = s.ClearCellValue(absRow, absCol)
+		} else {
+			s.SetCellValue(absRow, absCol, val)
+		}
+	}
 	return nil
 }

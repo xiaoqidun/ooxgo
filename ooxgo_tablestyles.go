@@ -507,7 +507,11 @@ func parseTableStylesDefWithTheme(data []byte, th *themeData) ([]TableStyleDef, 
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, fmt.Errorf("%w: empty tableStyles xml", ErrUnsupportedFormat)
 	}
-	sc := newXMLScanner(data)
+	processed, merr := preprocessMCEXML(data)
+	if merr != nil {
+		return nil, merr
+	}
+	sc := newXMLScanner(processed)
 	hasRoot := false
 	var out []TableStyleDef
 	for sc.next() {
@@ -1150,6 +1154,11 @@ func normalizeTableStyleGUID(id string) string {
 func parsePPTTableStyles(data []byte) map[string]*pptTableStyle {
 	out := make(map[string]*pptTableStyle)
 	if len(data) == 0 {
+		return out
+	}
+	if processed, err := preprocessMCEXML(data); err == nil {
+		data = processed
+	} else {
 		return out
 	}
 	sc := newXMLScanner(data)
@@ -2875,7 +2884,7 @@ func docxBuiltinBorder(widthPt float64, style string, c gfxgo.Color) docxBorderS
 	return docxBorderSpec{
 		set:   true,
 		style: style,
-		rawSz: widthPt * 8.0,
+		rawSz: widthPt,
 		stroke: &SceneStroke{
 			Paint:      SolidScenePaint(c),
 			Width:      widthPt,

@@ -5277,7 +5277,10 @@ func (c *fontCatalog) registerEmbedded(family, style string, data []byte, odttfG
 	})
 	clear(c.resolveCache)
 	clear(c.runeCache)
+	clear(c.varFaceCache)
+	clear(c.varFaceCoordCache)
 	clear(c.lineMetricsCache)
+	clear(c.styleCache)
 	c.mu.Unlock()
 	return nil
 }

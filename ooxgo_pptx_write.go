@@ -708,6 +708,7 @@ func pptxStripDeadZoomNodesXML(raw []byte, deadRIDs map[string]bool) ([]byte, bo
 	if len(raw) == 0 || len(deadRIDs) == 0 || !pptxIsZoomGraphicXML(raw) {
 		return raw, false
 	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	type span struct {
 		start int
 		end   int
@@ -825,6 +826,7 @@ func pptxStripDeadHyperlinkActionsXML(raw []byte, deadRIDs map[string]bool) ([]b
 	if len(raw) == 0 || len(deadRIDs) == 0 {
 		return raw, false
 	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	zoomCleaned, zoomChanged := pptxStripDeadZoomNodesXML(raw, deadRIDs)
 	raw = zoomCleaned
 	type span struct {
@@ -3018,7 +3020,7 @@ func pptxAppendParagraphsXML(buf []byte, paras []SlideParagraph, addLink func(ur
 				buf = appendXMLEscaped(buf, p.BulletAutoType)
 				buf = append(buf, '"')
 				sameSeq := prevAutoType[lvl] == p.BulletAutoType
-				if p.BulletStartAt > 1 && (!sameSeq || p.BulletStartAt != prevAutoStart[lvl]) {
+				if (p.BulletStartAt > 1 && (!sameSeq || p.BulletStartAt != prevAutoStart[lvl])) || p.BulletStartAt == 1 {
 					buf = append(buf, ` startAt="`...)
 					buf = strconv.AppendInt(buf, int64(p.BulletStartAt), 10)
 					buf = append(buf, '"')
@@ -3431,6 +3433,7 @@ func pptxRewriteDataModelDrawingRelID(dataXML []byte, newRID string) []byte {
 	if len(dataXML) == 0 || newRID == "" {
 		return dataXML
 	}
+	dataXML = bytes.TrimPrefix(dataXML, []byte{0xEF, 0xBB, 0xBF})
 	sc := newXMLScanner(dataXML)
 	for sc.next() {
 		if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("dataModelExt") {
@@ -4554,16 +4557,25 @@ func pptxAppendElementXML(buf []byte, el SlideElement, ctx *pptxWriteContext, id
 		var svgData []byte
 		if len(el.SVGData) > 0 {
 			svgData = el.SVGData
-			detExt, _ := detectMediaExtAndMIME(el.ImageData, el.ImageFormat)
-			if len(el.ImageData) > 0 && detExt != "svg" {
-				rasterData = el.ImageData
-				rasterFmt = el.ImageFormat
-			} else if pngBytes, ok := rasterizeSVGToFallbackPNG(svgData, el.Bounds.Width(), el.Bounds.Height(), ctx.ensureSVGFonts()); ok {
-				rasterData = pngBytes
-				rasterFmt = "png"
-			} else {
-				rasterData = pptxDefaultPosterBytes()
-				rasterFmt = "png"
+			if len(el.FallbackImageData) > 0 {
+				fbExt, _ := detectMediaExtAndMIME(el.FallbackImageData, el.FallbackImageFormat)
+				if fbExt != "svg" {
+					rasterData = el.FallbackImageData
+					rasterFmt = el.FallbackImageFormat
+				}
+			}
+			if len(rasterData) == 0 {
+				detExt, _ := detectMediaExtAndMIME(el.ImageData, el.ImageFormat)
+				if len(el.ImageData) > 0 && detExt != "svg" {
+					rasterData = el.ImageData
+					rasterFmt = el.ImageFormat
+				} else if pngBytes, ok := rasterizeSVGToFallbackPNG(svgData, el.Bounds.Width(), el.Bounds.Height(), ctx.ensureSVGFonts()); ok {
+					rasterData = pngBytes
+					rasterFmt = "png"
+				} else {
+					rasterData = pptxDefaultPosterBytes()
+					rasterFmt = "png"
+				}
 			}
 		} else if len(el.ImageData) > 0 {
 			detExt, _ := detectMediaExtAndMIME(el.ImageData, el.ImageFormat)
@@ -5160,7 +5172,9 @@ func pptxResolveProtectionHash(prot *PresentationProtection) (ProtectionHash, bo
 	if len(prot.Password) == 0 {
 		return ProtectionHash{}, false, nil
 	}
-	ph, err := hashProtectionPassword(prot.Password, prot.Hash.Algorithm, prot.Hash.SpinCount)
+	pw := bytes.Clone(prot.Password)
+	defer clear(pw)
+	ph, err := hashProtectionPassword(pw, prot.Hash.Algorithm, prot.Hash.SpinCount)
 	if err != nil {
 		return ProtectionHash{}, false, err
 	}
@@ -5958,30 +5972,36 @@ func pptxAppendTransitionAttrs(buf []byte, tr *SlideTransition, includeDur bool)
 	return buf
 }
 
-// pptxAppendTransitionSoundXML 将幻灯片切换音效序列化为<p:sndAc><p:stSnd>节点
+// pptxAppendTransitionSoundXML 将幻灯片切换音效序列化为<p:sndAc><p:stSnd>或<p:sndAc><p:endSnd/>节点
 // 入参: buf 目标XML字节缓冲, tr 幻灯片切换配置, addSound 注册音频返回关系ID回调
 // 返回: []byte 追加后的XML字节切片
 func pptxAppendTransitionSoundXML(buf []byte, tr *SlideTransition, addSound func([]byte, string) (string, bool)) []byte {
-	if tr == nil || len(tr.SoundData) == 0 || addSound == nil {
+	if tr == nil {
 		return buf
 	}
-	rid, ok := addSound(tr.SoundData, tr.SoundFormat)
-	if !ok || rid == "" {
-		return buf
+	if len(tr.SoundData) > 0 && addSound != nil {
+		rid, ok := addSound(tr.SoundData, tr.SoundFormat)
+		if !ok || rid == "" {
+			return buf
+		}
+		name := tr.SoundName
+		if name == "" {
+			name = "sound.wav"
+		}
+		buf = append(buf, `<p:sndAc><p:stSnd`...)
+		if tr.LoopSound {
+			buf = append(buf, ` loop="1"`...)
+		}
+		buf = append(buf, `><p:snd r:embed="`...)
+		buf = appendXMLEscaped(buf, rid)
+		buf = append(buf, `" name="`...)
+		buf = appendXMLEscaped(buf, name)
+		return append(buf, `"/></p:stSnd></p:sndAc>`...)
 	}
-	name := tr.SoundName
-	if name == "" {
-		name = "sound.wav"
+	if tr.EndSound {
+		return append(buf, `<p:sndAc><p:endSnd/></p:sndAc>`...)
 	}
-	buf = append(buf, `<p:sndAc><p:stSnd`...)
-	if tr.LoopSound {
-		buf = append(buf, ` loop="1"`...)
-	}
-	buf = append(buf, `><p:snd r:embed="`...)
-	buf = appendXMLEscaped(buf, rid)
-	buf = append(buf, `" name="`...)
-	buf = appendXMLEscaped(buf, name)
-	return append(buf, `"/></p:stSnd></p:sndAc>`...)
+	return buf
 }
 
 // pptxAppendTransitionXML 将SlideTransition序列化为标准<p:transition>或含p14/p15/p159平滑Morph及切换音效的mc:AlternateContent节点
@@ -6008,11 +6028,12 @@ func pptxAppendTransitionXML(buf []byte, tr *SlideTransition, addSound func([]by
 		buf = append(buf, pptxNSMC...)
 		buf = append(buf, `"><mc:Choice xmlns:p15="`...)
 		buf = append(buf, pptxNSP15...)
-		buf = append(buf, `" Requires="p15"><p:transition`...)
 		if tr.DurationMs > 0 {
-			buf = append(buf, ` xmlns:p14="`...)
+			buf = append(buf, `" xmlns:p14="`...)
 			buf = append(buf, pptxNSP14...)
-			buf = append(buf, '"')
+			buf = append(buf, `" Requires="p15 p14"><p:transition`...)
+		} else {
+			buf = append(buf, `" Requires="p15"><p:transition`...)
 		}
 		buf = pptxAppendTransitionAttrs(buf, tr, true)
 		buf = append(buf, `><p15:prstTrans prst="`...)
@@ -6020,12 +6041,7 @@ func pptxAppendTransitionXML(buf []byte, tr *SlideTransition, addSound func([]by
 		buf = append(buf, `"/>`...)
 		buf = append(buf, sndXML...)
 		buf = append(buf, `</p:transition></mc:Choice><mc:Fallback><p:transition`...)
-		if tr.DurationMs > 0 {
-			buf = append(buf, ` xmlns:p14="`...)
-			buf = append(buf, pptxNSP14...)
-			buf = append(buf, '"')
-		}
-		buf = pptxAppendTransitionAttrs(buf, tr, true)
+		buf = pptxAppendTransitionAttrs(buf, tr, false)
 		buf = append(buf, `><p:fade/>`...)
 		buf = append(buf, sndXML...)
 		return append(buf, `</p:transition></mc:Fallback></mc:AlternateContent>`...)
@@ -6039,11 +6055,12 @@ func pptxAppendTransitionXML(buf []byte, tr *SlideTransition, addSound func([]by
 		buf = append(buf, pptxNSMC...)
 		buf = append(buf, `"><mc:Choice xmlns:p159="`...)
 		buf = append(buf, pptxNSP159...)
-		buf = append(buf, `" Requires="p159"><p:transition`...)
 		if tr.DurationMs > 0 {
-			buf = append(buf, ` xmlns:p14="`...)
+			buf = append(buf, `" xmlns:p14="`...)
 			buf = append(buf, pptxNSP14...)
-			buf = append(buf, '"')
+			buf = append(buf, `" Requires="p159 p14"><p:transition`...)
+		} else {
+			buf = append(buf, `" Requires="p159"><p:transition`...)
 		}
 		buf = pptxAppendTransitionAttrs(buf, tr, true)
 		buf = append(buf, `><p159:morph option="`...)
@@ -6051,12 +6068,7 @@ func pptxAppendTransitionXML(buf []byte, tr *SlideTransition, addSound func([]by
 		buf = append(buf, `"/>`...)
 		buf = append(buf, sndXML...)
 		buf = append(buf, `</p:transition></mc:Choice><mc:Fallback><p:transition`...)
-		if tr.DurationMs > 0 {
-			buf = append(buf, ` xmlns:p14="`...)
-			buf = append(buf, pptxNSP14...)
-			buf = append(buf, '"')
-		}
-		buf = pptxAppendTransitionAttrs(buf, tr, true)
+		buf = pptxAppendTransitionAttrs(buf, tr, false)
 		buf = append(buf, `><p:fade/>`...)
 		buf = append(buf, sndXML...)
 		return append(buf, `</p:transition></mc:Fallback></mc:AlternateContent>`...)
@@ -6519,6 +6531,7 @@ func pptxScanTimingParCTnIDs(raw []byte, nextID *int, sharedMap map[string]strin
 	if len(raw) == 0 || nextID == nil || sharedMap == nil {
 		return
 	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	sc := newXMLScanner(raw)
 	for sc.next() {
 		if (sc.kind != xmlStart && sc.kind != xmlSelfClose) || !sc.isLocal("cTn") {
@@ -6545,6 +6558,7 @@ func pptxReindexTimingParIDsWithMap(raw []byte, nextID *int, sharedMap map[strin
 	if len(raw) == 0 || nextID == nil {
 		return raw
 	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	type attrRep struct {
 		start int
 		end   int
@@ -7802,6 +7816,7 @@ func pptxInjectMediaIntoTimingRawXML(raw []byte, items []pptxWriteMediaTiming) (
 	if len(raw) == 0 {
 		return raw, true
 	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	type rawSpan struct {
 		start int
 		end   int
@@ -9905,6 +9920,8 @@ func pptxBuildCustomSlideMasterXML(m *SlideMaster, masterPart string, ctx *pptxW
 		buf = append(buf, `<p:bg><p:bgPr>`...)
 		buf = pptxAppendPaintXMLWithMedia(buf, m.Background, pageBounds, addMasterMedia)
 		buf = append(buf, `<a:effectLst/></p:bgPr></p:bg>`...)
+	} else if m != nil && m.Background != nil && m.Background.Kind == ScenePaintNone {
+		buf = append(buf, `<p:bg><p:bgPr><a:noFill/><a:effectLst/></p:bgPr></p:bg>`...)
 	} else if m != nil && m.BackgroundRef != nil {
 		buf = pptxAppendBgRefXML(buf, m.BackgroundRef)
 	} else {
@@ -10031,6 +10048,8 @@ func pptxBuildCustomSlideLayoutXML(ly *SlideLayout, layoutPart string, ctx *pptx
 		buf = append(buf, `<p:bg><p:bgPr>`...)
 		buf = pptxAppendPaintXMLWithMedia(buf, ly.Background, pageBounds, addLayoutMedia)
 		buf = append(buf, `<a:effectLst/></p:bgPr></p:bg>`...)
+	} else if ly.Background != nil && ly.Background.Kind == ScenePaintNone {
+		buf = append(buf, `<p:bg><p:bgPr><a:noFill/><a:effectLst/></p:bgPr></p:bg>`...)
 	} else if ly.BackgroundRef != nil {
 		buf = pptxAppendBgRefXML(buf, ly.BackgroundRef)
 	}
@@ -11152,6 +11171,14 @@ func pptxWriteSlidePartAt(ctx *pptxWriteContext, slide Slide, slidePart, notesPa
 	if bgPaint != nil && bgPaint.Kind != ScenePaintNone {
 		buf = append(buf, `<p:bg><p:bgPr>`...)
 		buf = pptxAppendPaintXMLWithMedia(buf, bgPaint, pageBounds, addMedia)
+		if slide.BackgroundEffects != nil {
+			buf = pptxAppendEffectsXML(buf, slide.BackgroundEffects)
+		} else {
+			buf = append(buf, `<a:effectLst/>`...)
+		}
+		buf = append(buf, `</p:bgPr></p:bg>`...)
+	} else if bgPaint != nil && bgPaint.Kind == ScenePaintNone {
+		buf = append(buf, `<p:bg><p:bgPr><a:noFill/>`...)
 		if slide.BackgroundEffects != nil {
 			buf = pptxAppendEffectsXML(buf, slide.BackgroundEffects)
 		} else {
@@ -12555,6 +12582,7 @@ func pptxPatchNotesBodyInRawXML(rawXML, parasXML []byte) ([]byte, bool) {
 	if len(rawXML) == 0 {
 		return nil, false
 	}
+	rawXML = bytes.TrimPrefix(rawXML, []byte{0xEF, 0xBB, 0xBF})
 	sc := newXMLScanner(rawXML)
 	spDepth := 0
 	inSP := false
@@ -13231,6 +13259,7 @@ func pptxPatchExtLstSection(extLstBytes []byte, pfx string, secExtXML []byte) []
 		buf = append(buf, pfx...)
 		return append(buf, "extLst>"...)
 	}
+	extLstBytes = bytes.TrimPrefix(extLstBytes, []byte{0xEF, 0xBB, 0xBF})
 	sc := newXMLScanner(extLstBytes)
 	depth := 0
 	extLstClose := -1
@@ -13325,6 +13354,7 @@ func pptxPatchPresentationXMLChecked(orig []byte, spec pptxPresPatchSpec) ([]byt
 	if len(orig) == 0 {
 		return nil, false, nil
 	}
+	orig = bytes.TrimPrefix(orig, []byte{0xEF, 0xBB, 0xBF})
 	type xmlSpan struct {
 		start int
 		end   int
@@ -14014,6 +14044,7 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 	maxNotesPartNum := 0
 	maxThemeNum := 0
 	themeDirty := !preserve || !p.hasOrigMetaSnap || pptxThemeFingerprint(p.Theme) != p.origThemeSnap
+	themeVarsDirty := !preserve || !p.hasOrigMetaSnap || pptxThemeVariantsFingerprint(p.ThemeVariants) != p.origThemeVarsSnap
 	mastersDirty := !preserve || !p.hasOrigMetaSnap || pptxMastersFingerprint(p.Masters) != p.origMastersSnap
 	tableStylesDirty := !preserve || !p.hasOrigMetaSnap || pptxTableStylesFingerprint(p.TableStyles, p.DefaultTableStyleID) != p.origTableStylesSnap
 	presPropsDirty := !preserve || !p.hasOrigMetaSnap || pptxPresPropsFingerprint(p.PresentationProperties) != p.origPresPropsSnap
@@ -14136,6 +14167,9 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 		}
 		if tableStylesDirty {
 			skipPresRels[pptxRelTypeTableStyles] = true
+		}
+		if themeVarsDirty {
+			skipPresRels[pptxRelTypeThemeVariantManager] = true
 		}
 		if err := ow.mergePreservedPartRels(p.srcPkg, presPart, skipPresRels); err != nil {
 			return 0, err
@@ -14448,6 +14482,15 @@ func pptxWritePresentation(ctx context.Context, p *Presentation, w io.Writer, op
 		ow.addPart(tsPart, pptxCTTableStyles, pptxBuildTableStylesBytes(p.TableStyles, p.DefaultTableStyleID))
 		ow.addPartRel(presPart, allocPresRID(), pptxRelTypeTableStyles, pptxResolveRelativeTarget(presPart, "/"+tsPart, "", presPart))
 		writtenManagedParts[tsPart] = true
+	}
+	if themeVarsDirty && len(p.ThemeVariants) > 0 {
+		tvParts, tvErr := pptxWriteThemeVariantsToSink(wctx, presPart, p.ThemeVariants, wPt, hPt, allocPresRID)
+		if tvErr != nil {
+			return 0, tvErr
+		}
+		for _, pt := range tvParts {
+			writtenManagedParts[pt] = true
+		}
 	}
 	nextSlideID := int64(pptxMinSlideID)
 	if origMeta.maxSlideID >= pptxMinSlideID && origMeta.maxSlideID < pptxMaxSlideID {
@@ -15210,14 +15253,26 @@ func pptxUngroupChildren(grp *SlideElement) []*SlideElement {
 		localY := (ch.Bounds.Min.Y - chBounds.Min.Y) * sy
 		w := ch.Bounds.Width() * sx
 		h := ch.Bounds.Height() * sy
+		effChildRot := ch.Rotation
+		if math.Abs(sx-sy) > 1e-6 && math.Abs(ch.Rotation) > 1e-6 {
+			cr := ch.Rotation * math.Pi / 180.0
+			cCos, cSin := math.Cos(cr), math.Sin(cr)
+			w = ch.Bounds.Width() * math.Hypot(sx*cCos, sy*cSin)
+			h = ch.Bounds.Height() * math.Hypot(sx*cSin, sy*cCos)
+			effChildRot = mod360(math.Atan2(sy*cSin, sx*cCos) * 180.0 / math.Pi)
+		}
+		localCX := (ch.Bounds.Min.X + ch.Bounds.Width()*0.5 - chBounds.Min.X) * sx
+		localCY := (ch.Bounds.Min.Y + ch.Bounds.Height()*0.5 - chBounds.Min.Y) * sy
 		if grp.FlipH {
-			localX = grpBounds.Width() - localX - w
+			localCX = grpBounds.Width() - localCX
 		}
 		if grp.FlipV {
-			localY = grpBounds.Height() - localY - h
+			localCY = grpBounds.Height() - localCY
 		}
-		cx := grpBounds.Min.X + localX + w*0.5
-		cy := grpBounds.Min.Y + localY + h*0.5
+		_ = localX
+		_ = localY
+		cx := grpBounds.Min.X + localCX
+		cy := grpBounds.Min.Y + localCY
 		if math.Abs(grp.Rotation) > 1e-6 {
 			dx := cx - gcx
 			dy := cy - gcy
@@ -15229,7 +15284,7 @@ func pptxUngroupChildren(grp *SlideElement) []*SlideElement {
 		if grp.FlipH != grp.FlipV {
 			rotSign = -1.0
 		}
-		ch.Rotation = mod360(grp.Rotation + rotSign*ch.Rotation)
+		ch.Rotation = mod360(grp.Rotation + rotSign*effChildRot)
 		if grp.FlipH {
 			ch.FlipH = !ch.FlipH
 		}
@@ -15717,27 +15772,31 @@ func pptxClonePresentationPtr(src *Presentation) *Presentation {
 		return nil
 	}
 	cp := &Presentation{
-		Width:                  src.Width,
-		Height:                 src.Height,
-		SlideSizeType:          src.SlideSizeType,
-		NotesWidth:             src.NotesWidth,
-		NotesHeight:            src.NotesHeight,
-		FirstSlideNum:          src.FirstSlideNum,
-		HasFirstSlideNum:       src.HasFirstSlideNum,
-		Properties:             cloneDocProperties(src.Properties),
-		Theme:                  pptxCloneThemePublicPtr(src.Theme),
-		DefaultTextStyle:       pptxCloneTextStylePtr(src.DefaultTextStyle),
-		Protection:             pptxCloneProtectionPtr(src.Protection),
-		NotesMaster:            pptxCloneNotesMasterPtr(src.NotesMaster),
-		HandoutMaster:          pptxCloneHandoutMasterPtr(src.HandoutMaster),
-		PresentationProperties: pptxClonePresPropsPtr(src.PresentationProperties),
-		ViewProperties:         pptxCloneViewPropsPtr(src.ViewProperties),
-		TableStyles:            pptxCloneTableStyles(src.TableStyles),
-		DefaultTableStyleID:    src.DefaultTableStyleID,
-		directFont:             &pptxDirectFontState{},
-		extLstXML:              bytes.Clone(src.extLstXML),
-		extRels:                append([]opcRel(nil), src.extRels...),
-		extParts:               pptxCloneRawParts(src.extParts),
+		Width:                      src.Width,
+		Height:                     src.Height,
+		SlideSizeType:              src.SlideSizeType,
+		NotesWidth:                 src.NotesWidth,
+		NotesHeight:                src.NotesHeight,
+		FirstSlideNum:              src.FirstSlideNum,
+		HasFirstSlideNum:           src.HasFirstSlideNum,
+		ShowSpecialPlsOnTitleSlide: pptxCloneBoolPtr(src.ShowSpecialPlsOnTitleSlide),
+		RTL:                        src.RTL,
+		StrictFirstAndLastChars:    pptxCloneBoolPtr(src.StrictFirstAndLastChars),
+		Properties:                 cloneDocProperties(src.Properties),
+		Theme:                      pptxCloneThemePublicPtr(src.Theme),
+		ThemeVariants:              pptxCloneThemeVariants(src.ThemeVariants),
+		DefaultTextStyle:           pptxCloneTextStylePtr(src.DefaultTextStyle),
+		Protection:                 pptxCloneProtectionPtr(src.Protection),
+		NotesMaster:                pptxCloneNotesMasterPtr(src.NotesMaster),
+		HandoutMaster:              pptxCloneHandoutMasterPtr(src.HandoutMaster),
+		PresentationProperties:     pptxClonePresPropsPtr(src.PresentationProperties),
+		ViewProperties:             pptxCloneViewPropsPtr(src.ViewProperties),
+		TableStyles:                pptxCloneTableStyles(src.TableStyles),
+		DefaultTableStyleID:        src.DefaultTableStyleID,
+		directFont:                 &pptxDirectFontState{},
+		extLstXML:                  bytes.Clone(src.extLstXML),
+		extRels:                    append([]opcRel(nil), src.extRels...),
+		extParts:                   pptxCloneRawParts(src.extParts),
 	}
 	layoutMap := make(map[*SlideLayout]*SlideLayout)
 	if len(src.Masters) > 0 {
@@ -15825,44 +15884,175 @@ func pptxClonePresentationPtr(src *Presentation) *Presentation {
 	return cp
 }
 
-// pptxCollectConnShapes 递归收集幻灯片内全部可被连接符锚定形状的最新坐标与几何变换
-// 入参: elems 元素指针切片, out ShapeID到几何信息的输出映射
+// pptxWriteThemeVariantsToSink 将主题变体列表及themeVariantManager.xml写入OPC输出目标并登记主部件关系
+// 入参: ctx PPTX写出状态, presPart 演示文稿主部件路径, variants 主题变体切片, defaultW 默认页面宽(pt), defaultH 默认页面高(pt), allocPresRID 分配主部件关系ID回调
+// 返回: []string 写入的部件路径列表, error 序列化或写出错误
+func pptxWriteThemeVariantsToSink(ctx *pptxWriteContext, presPart string, variants []ThemeVariant, defaultW, defaultH float64, allocPresRID func() string) ([]string, error) {
+	if ctx == nil || ctx.sink == nil || len(variants) == 0 {
+		return nil, nil
+	}
+	baseDir := ctx.baseDir()
+	mgrPart := baseDir + "themeVariants/themeVariantManager.xml"
+	var written []string
+	var buf []byte
+	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><t:themeVariantManager xmlns:t="`...)
+	buf = append(buf, pptxNSTV...)
+	buf = append(buf, `" xmlns:r="`...)
+	buf = append(buf, pptxNSR...)
+	buf = append(buf, `"><t:themeVariantLst>`...)
+	for i, v := range variants {
+		name := v.Name
+		if name == "" {
+			name = fmt.Sprintf("Variant %d", i+1)
+		}
+		vid := strings.TrimSpace(v.ID)
+		if vid == "" {
+			vid = generateOPCItemUUID()
+		}
+		vw := v.Width
+		if vw <= 0 {
+			vw = defaultW
+		}
+		vh := v.Height
+		if vh <= 0 {
+			vh = defaultH
+		}
+		vThemePart := fmt.Sprintf("%sthemeVariants/variant%d/theme/theme1.xml", baseDir, i+1)
+		var thBytes []byte
+		if v.Theme != nil {
+			tb, err := v.Theme.MarshalXMLBytes()
+			if err != nil {
+				return nil, err
+			}
+			thBytes = tb
+		} else if len(v.RawXML) > 0 {
+			thBytes = v.RawXML
+		} else {
+			thBytes = pptxMarshalThemeBytes(nil)
+		}
+		if err := ctx.sink.addPart(vThemePart, pptxCTTheme, thBytes); err != nil {
+			return nil, err
+		}
+		written = append(written, vThemePart)
+		rid := "rId" + strconv.Itoa(i+1)
+		relTgt := pptxResolveRelativeTarget(mgrPart, "/"+vThemePart, "", mgrPart)
+		ctx.sink.addPartRel(mgrPart, rid, pptxRelTypeThemeVariant, relTgt, "")
+		buf = append(buf, `<t:themeVariant name="`...)
+		buf = appendXMLEscaped(buf, name)
+		buf = append(buf, `" vid="`...)
+		buf = appendXMLEscaped(buf, vid)
+		buf = append(buf, `" cx="`...)
+		buf = strconv.AppendInt(buf, pptxSafePtToEMU(vw), 10)
+		buf = append(buf, `" cy="`...)
+		buf = strconv.AppendInt(buf, pptxSafePtToEMU(vh), 10)
+		buf = append(buf, `" r:id="`...)
+		buf = appendXMLEscaped(buf, rid)
+		buf = append(buf, `"/>`...)
+	}
+	buf = append(buf, `</t:themeVariantLst></t:themeVariantManager>`...)
+	if err := ctx.sink.addPart(mgrPart, pptxCTThemeVariantManager, buf); err != nil {
+		return nil, err
+	}
+	written = append(written, mgrPart)
+	ctx.sink.addPartRel(presPart, allocPresRID(), pptxRelTypeThemeVariantManager, pptxResolveRelativeTarget(presPart, "/"+mgrPart, "", presPart), "")
+	return written, nil
+}
+
+// pptxGroupChildWorldMatrix 构造组合子坐标系至幻灯片世界坐标系的精确2D仿射变换矩阵
+// 入参: grp 组合元素指针, parentMat 父级世界变换矩阵
+// 返回: gfxgo.Matrix 子元素坐标到世界坐标的复合变换矩阵
+func pptxGroupChildWorldMatrix(grp *SlideElement, parentMat gfxgo.Matrix) gfxgo.Matrix {
+	grpBounds := grp.Bounds
+	var chBounds gfxgo.Rect
+	if grp.GroupChildBounds != nil {
+		chBounds = *grp.GroupChildBounds
+	} else {
+		chBounds = pptxGroupChildrenBounds(grp.Children, grpBounds)
+	}
+	if grpBounds.Empty() && !chBounds.Empty() {
+		grpBounds = chBounds
+	}
+	grpXF := dmlTransform{
+		X:        grpBounds.Min.X,
+		Y:        grpBounds.Min.Y,
+		W:        grpBounds.Width(),
+		H:        grpBounds.Height(),
+		Rot:      grp.Rotation,
+		FlipH:    grp.FlipH,
+		FlipV:    grp.FlipV,
+		HasChOff: true,
+		ChX:      chBounds.Min.X,
+		ChY:      chBounds.Min.Y,
+		ChW:      chBounds.Width(),
+		ChH:      chBounds.Height(),
+	}
+	childMat := dmlGroupChildMatrix(grpXF)
+	if !parentMat.IsZero() && !parentMat.IsIdentity() {
+		return parentMat.Mul(childMat)
+	}
+	return childMat
+}
+
+// pptxTransformConnShapeToWorld 将组合局部坐标系下的元素外框与旋转翻转通过完整仿射矩阵映射为幻灯片世界坐标系连接信息
+// 入参: el 目标形状元素, parentMat 所属组合到世界坐标的复合矩阵
+// 返回: pptxConnShapeInfo 世界坐标系下的包围盒、旋转角与翻转标志
+func pptxTransformConnShapeToWorld(el *SlideElement, parentMat gfxgo.Matrix) pptxConnShapeInfo {
+	if parentMat.IsZero() || parentMat.IsIdentity() {
+		return pptxConnShapeInfo{
+			bounds: el.Bounds,
+			rot:    el.Rotation,
+			flipH:  el.FlipH,
+			flipV:  el.FlipV,
+		}
+	}
+	elXF := dmlTransform{
+		X:     el.Bounds.Min.X,
+		Y:     el.Bounds.Min.Y,
+		W:     el.Bounds.Width(),
+		H:     el.Bounds.Height(),
+		Rot:   el.Rotation,
+		FlipH: el.FlipH,
+		FlipV: el.FlipV,
+	}
+	totalMat := parentMat.Mul(dmlTransformMatrix(elXF))
+	wc := totalMat.TransformPoint(gfxgo.Pt(elXF.W*0.5, elXF.H*0.5))
+	wx := totalMat.TransformPoint(gfxgo.Pt(elXF.W, elXF.H*0.5))
+	wy := totalMat.TransformPoint(gfxgo.Pt(elXF.W*0.5, elXF.H))
+	vxX, vxY := wx.X-wc.X, wx.Y-wc.Y
+	vyX, vyY := wy.X-wc.X, wy.Y-wc.Y
+	ww := math.Hypot(vxX, vxY) * 2.0
+	wh := math.Hypot(vyX, vyY) * 2.0
+	rot := mod360(math.Atan2(vxY, vxX) * 180.0 / math.Pi)
+	det := vxX*vyY - vxY*vyX
+	flipV := det < 0
+	return pptxConnShapeInfo{
+		bounds: gfxgo.RectXYWH(wc.X-ww*0.5, wc.Y-wh*0.5, ww, wh),
+		rot:    rot,
+		flipH:  false,
+		flipV:  flipV,
+	}
+}
+
+// pptxCollectConnShapes 递归收集幻灯片内全部形状ID到世界坐标系包围盒与旋转翻转的映射表
+// 入参: elems 元素指针切片, out 目标映射表
 func pptxCollectConnShapes(elems []*SlideElement, out map[uint32]pptxConnShapeInfo) {
-	var walk func(el *SlideElement, scaleX, scaleY, offX, offY float64)
-	walk = func(el *SlideElement, scaleX, scaleY, offX, offY float64) {
-		if el == nil {
+	var walk func(el *SlideElement, parentMat gfxgo.Matrix, depth int)
+	walk = func(el *SlideElement, parentMat gfxgo.Matrix, depth int) {
+		if el == nil || depth >= pptxMaxGroupDepth {
 			return
 		}
-		absB := gfxgo.RectXYWH(
-			offX+el.Bounds.Min.X*scaleX,
-			offY+el.Bounds.Min.Y*scaleY,
-			el.Bounds.Width()*scaleX,
-			el.Bounds.Height()*scaleY,
-		)
 		if el.ShapeID > 0 {
-			out[el.ShapeID] = pptxConnShapeInfo{
-				bounds: absB,
-				rot:    el.Rotation,
-				flipH:  el.FlipH,
-				flipV:  el.FlipV,
-			}
+			out[el.ShapeID] = pptxTransformConnShapeToWorld(el, parentMat)
 		}
 		if el.Kind == "group" && len(el.Children) > 0 {
-			chOffX, chOffY := absB.Min.X, absB.Min.Y
-			chSX, chSY := scaleX, scaleY
-			if el.GroupChildBounds != nil && el.GroupChildBounds.Width() > 0 && el.GroupChildBounds.Height() > 0 {
-				chSX = absB.Width() / el.GroupChildBounds.Width()
-				chSY = absB.Height() / el.GroupChildBounds.Height()
-				chOffX = absB.Min.X - el.GroupChildBounds.Min.X*chSX
-				chOffY = absB.Min.Y - el.GroupChildBounds.Min.Y*chSY
-			}
+			nextMat := pptxGroupChildWorldMatrix(el, parentMat)
 			for i := range el.Children {
-				walk(&el.Children[i], chSX, chSY, chOffX, chOffY)
+				walk(&el.Children[i], nextMat, depth+1)
 			}
 		}
 	}
 	for _, el := range elems {
-		walk(el, 1, 1, 0, 0)
+		walk(el, gfxgo.Identity(), 0)
 	}
 }
 
@@ -16451,7 +16641,10 @@ func (p *Presentation) SetProtection(prot PresentationProtection) error {
 		return nil
 	}
 	cp := pptxCloneProtectionPtr(&prot)
-	if len(cp.Hash.Hash) == 0 && cp.Hash.LegacyXOR == 0 && len(cp.Password) > 0 {
+	pw := cp.Password
+	cp.Password = nil
+	defer clear(pw)
+	if len(cp.Hash.Hash) == 0 && cp.Hash.LegacyXOR == 0 && len(pw) > 0 {
 		alg := cp.Hash.Algorithm
 		if alg == "" {
 			alg = "SHA-512"
@@ -16460,14 +16653,144 @@ func (p *Presentation) SetProtection(prot PresentationProtection) error {
 		if spin == 0 {
 			spin = offCryptoDefaultSpinCount
 		}
-		ph, err := hashProtectionPassword(cp.Password, alg, spin)
+		ph, err := hashProtectionPassword(pw, alg, spin)
 		if err != nil {
 			return err
 		}
 		cp.Hash = ph
-		cp.Password = nil
 	}
 	p.Protection = cp
+	return nil
+}
+
+// AddThemeVariant 向演示文稿追加一个主题变体定义（深拷贝Theme模型）
+// 入参: variant 主题变体定义
+// 返回: error 参数为空错误
+func (p *Presentation) AddThemeVariant(variant ThemeVariant) error {
+	if p == nil {
+		return ErrNilArgument
+	}
+	cp := ThemeVariant{
+		Name:   variant.Name,
+		ID:     strings.TrimSpace(variant.ID),
+		Width:  variant.Width,
+		Height: variant.Height,
+		Theme:  pptxCloneThemePublicPtr(variant.Theme),
+		RawXML: bytes.Clone(variant.RawXML),
+	}
+	if cp.Name == "" {
+		cp.Name = fmt.Sprintf("Variant %d", len(p.ThemeVariants)+1)
+	}
+	if cp.ID == "" {
+		cp.ID = generateOPCItemUUID()
+	}
+	if cp.Width <= 0 {
+		cp.Width = p.Width
+	}
+	if cp.Height <= 0 {
+		cp.Height = p.Height
+	}
+	p.ThemeVariants = append(p.ThemeVariants, cp)
+	return nil
+}
+
+// ApplyThemeVariant 将指定0基索引处的主题变体应用为演示文稿当前主题并触发全量样式重求值
+// 入参: index 0基主题变体索引
+// 返回: error 参数为空、越界或变体主题无效错误
+func (p *Presentation) ApplyThemeVariant(index int) error {
+	if p == nil {
+		return ErrNilArgument
+	}
+	if index < 0 || index >= len(p.ThemeVariants) {
+		return fmt.Errorf("%w: theme variant index %d out of [0,%d)", ErrOutOfRange, index, len(p.ThemeVariants))
+	}
+	v := p.ThemeVariants[index]
+	th := v.Theme
+	if th == nil && len(v.RawXML) > 0 {
+		parsed, err := ParseThemeXML(v.RawXML)
+		if err != nil {
+			return err
+		}
+		th = parsed
+	}
+	if th == nil {
+		return fmt.Errorf("%w: theme variant %d has nil theme", ErrInvalidArgument, index)
+	}
+	return p.ApplyTheme(th)
+}
+
+// SetHeaderFooter 统一配置演示文稿母版、版式及全部幻灯片的页眉、页脚、日期与幻灯片编号显示及内容
+// 入参: cfg 页眉页脚统一配置结构体
+// 返回: error 接收者为空错误
+func (p *Presentation) SetHeaderFooter(cfg SlideHeaderFooterConfig) error {
+	if p == nil {
+		return ErrNilArgument
+	}
+	applyHF := func(dst **SlideHeadersFooters) {
+		if cfg.ShowDateTime == nil && cfg.ShowFooter == nil && cfg.ShowSlideNumber == nil && cfg.ShowHeader == nil {
+			return
+		}
+		if *dst == nil {
+			*dst = &SlideHeadersFooters{}
+		}
+		if cfg.ShowDateTime != nil {
+			v := *cfg.ShowDateTime
+			(*dst).DateTime = &v
+		}
+		if cfg.ShowFooter != nil {
+			v := *cfg.ShowFooter
+			(*dst).Footer = &v
+		}
+		if cfg.ShowSlideNumber != nil {
+			v := *cfg.ShowSlideNumber
+			(*dst).SlideNumber = &v
+		}
+		if cfg.ShowHeader != nil {
+			v := *cfg.ShowHeader
+			(*dst).Header = &v
+		}
+	}
+	if cfg.HideOnTitleSlide != nil {
+		showSpecial := !*cfg.HideOnTitleSlide
+		p.ShowSpecialPlsOnTitleSlide = &showSpecial
+	}
+	for _, m := range p.Masters {
+		if m == nil {
+			continue
+		}
+		applyHF(&m.HeadersFooters)
+		for _, ly := range m.Layouts {
+			if ly == nil {
+				continue
+			}
+			applyHF(&ly.HeadersFooters)
+		}
+	}
+	hideTitle := cfg.HideOnTitleSlide != nil && *cfg.HideOnTitleSlide
+	for _, sl := range p.Slides {
+		if sl == nil {
+			continue
+		}
+		isTitle := false
+		if _, ly := pptxFindSourceLayoutAndMaster(p, sl); ly != nil && (ly.Type == "title" || ly.Type == "ctrTitle") {
+			isTitle = true
+		} else if strings.EqualFold(strings.TrimSpace(sl.LayoutName), "Title Slide") || strings.EqualFold(strings.TrimSpace(sl.LayoutName), "title") || strings.EqualFold(strings.TrimSpace(sl.LayoutName), "ctrTitle") {
+			isTitle = true
+		}
+		if hideTitle && isTitle {
+			bFalse := false
+			_ = sl.SetHeaderFooter(SlideHeaderFooterConfig{
+				ShowDateTime:    &bFalse,
+				ShowFooter:      &bFalse,
+				ShowSlideNumber: &bFalse,
+				ShowHeader:      &bFalse,
+			})
+			continue
+		}
+		if err := sl.SetHeaderFooter(cfg); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -18185,61 +18508,174 @@ func (s *Slide) AddConnector(preset string, bounds gfxgo.Rect, stroke *SceneStro
 	return el
 }
 
-// RerouteConnectors 根据连接符StartConnID与EndConnID绑定形状的最新坐标及连接点站点号自动重算包围盒、方向翻转与肘形/曲线拐点，组合内连接符自动反算至GroupChildBounds局部坐标系
+// RerouteConnectors 根据连接符StartConnID与EndConnID绑定形状的最新坐标及连接点站点号自动重算包围盒、方向翻转与肘形/曲线拐点，组合内连接符经完整仿射矩阵精确反算至组合局部坐标系
 func (s *Slide) RerouteConnectors() {
 	if s == nil || len(s.Elements) == 0 {
 		return
 	}
 	shapes := make(map[uint32]pptxConnShapeInfo, len(s.Elements))
 	pptxCollectConnShapes(s.Elements, shapes)
-	var reroute func(el *SlideElement, scaleX, scaleY, offX, offY float64)
-	reroute = func(el *SlideElement, scaleX, scaleY, offX, offY float64) {
-		if el == nil {
-			return
+	var reroute func(el *SlideElement, parentMat gfxgo.Matrix, depth int) bool
+	reroute = func(el *SlideElement, parentMat gfxgo.Matrix, depth int) bool {
+		if el == nil || depth >= pptxMaxGroupDepth {
+			return false
 		}
+		changed := false
 		if el.IsConnector || el.StartConnID != 0 || el.EndConnID != 0 {
-			inGroup := scaleX != 1 || scaleY != 1 || offX != 0 || offY != 0
+			changed = true
+			inGroup := !parentMat.IsZero() && !parentMat.IsIdentity()
 			if inGroup {
-				el.Bounds = gfxgo.RectXYWH(
-					offX+el.Bounds.Min.X*scaleX,
-					offY+el.Bounds.Min.Y*scaleY,
-					el.Bounds.Width()*scaleX,
-					el.Bounds.Height()*scaleY,
-				)
+				lp0, lp1 := pptxConnectorCurrentEndpoints(el)
+				wp0 := parentMat.TransformPoint(lp0)
+				wp1 := parentMat.TransformPoint(lp1)
+				wdx, wdy := wp1.X-wp0.X, wp1.Y-wp0.Y
+				el.Bounds = gfxgo.RectXYWH(math.Min(wp0.X, wp1.X), math.Min(wp0.Y, wp1.Y), math.Abs(wdx), math.Abs(wdy))
+				el.Rotation = 0
+				el.FlipH = wdx < 0
+				el.FlipV = wdy < 0
 			}
 			pptxRerouteSingleConnector(el, shapes)
-			if inGroup && scaleX != 0 && scaleY != 0 {
-				el.Bounds = gfxgo.RectXYWH(
-					(el.Bounds.Min.X-offX)/scaleX,
-					(el.Bounds.Min.Y-offY)/scaleY,
-					el.Bounds.Width()/scaleX,
-					el.Bounds.Height()/scaleY,
-				)
+			if inGroup {
+				if invMat, ok := parentMat.Invert(); ok {
+					if el.CustomPath != nil && !el.CustomPath.Empty() {
+						worldP := el.CustomPath.Transform(gfxgo.Translate(el.Bounds.Min.X, el.Bounds.Min.Y))
+						localP := worldP.Transform(invMat)
+						lb := localP.Bounds()
+						if lb.Width() < 0.5 {
+							lb.Max.X = lb.Min.X + 0.5
+						}
+						if lb.Height() < 0.5 {
+							lb.Max.Y = lb.Min.Y + 0.5
+						}
+						zeroP := localP.Transform(gfxgo.Translate(-lb.Min.X, -lb.Min.Y))
+						el.Bounds = lb
+						el.CustomPath = &zeroP
+						cg := pptxPathToCustomGeometry(zeroP, lb)
+						if len(cg.Paths) > 0 {
+							cg.Paths[0].Fill = "none"
+						}
+						el.CustomGeom = cg
+						el.Rotation = 0
+						el.HasExplicitRotation = true
+						el.FlipH = false
+						el.HasExplicitFlipH = true
+						el.FlipV = false
+						el.HasExplicitFlipV = true
+					} else {
+						wp0, wp1 := pptxConnectorCurrentEndpoints(el)
+						lp0 := invMat.TransformPoint(wp0)
+						lp1 := invMat.TransformPoint(wp1)
+						ldx, ldy := lp1.X-lp0.X, lp1.Y-lp0.Y
+						if el.Rotation == 90 && (strings.HasPrefix(el.PresetGeom, "bentConnector") || strings.HasPrefix(el.PresetGeom, "curvedConnector")) {
+							lcx := (lp0.X + lp1.X) * 0.5
+							lcy := (lp0.Y + lp1.Y) * 0.5
+							lw := math.Abs(ldy)
+							lh := math.Abs(ldx)
+							el.Bounds = gfxgo.RectXYWH(lcx-lw*0.5, lcy-lh*0.5, lw, lh)
+							el.Rotation = 90
+							el.HasExplicitRotation = true
+							el.FlipH = ldy < 0
+							el.HasExplicitFlipH = true
+							el.FlipV = ldx > 0
+							el.HasExplicitFlipV = true
+						} else {
+							el.Bounds = gfxgo.RectXYWH(math.Min(lp0.X, lp1.X), math.Min(lp0.Y, lp1.Y), math.Abs(ldx), math.Abs(ldy))
+							el.Rotation = 0
+							el.HasExplicitRotation = true
+							el.FlipH = ldx < 0
+							el.HasExplicitFlipH = true
+							el.FlipV = ldy < 0
+							el.HasExplicitFlipV = true
+						}
+					}
+				}
 			}
 		}
 		if el.Kind == "group" && len(el.Children) > 0 {
-			absB := gfxgo.RectXYWH(
-				offX+el.Bounds.Min.X*scaleX,
-				offY+el.Bounds.Min.Y*scaleY,
-				el.Bounds.Width()*scaleX,
-				el.Bounds.Height()*scaleY,
-			)
-			chOffX, chOffY := absB.Min.X, absB.Min.Y
-			chSX, chSY := scaleX, scaleY
-			if el.GroupChildBounds != nil && el.GroupChildBounds.Width() > 0 && el.GroupChildBounds.Height() > 0 {
-				chSX = absB.Width() / el.GroupChildBounds.Width()
-				chSY = absB.Height() / el.GroupChildBounds.Height()
-				chOffX = absB.Min.X - el.GroupChildBounds.Min.X*chSX
-				chOffY = absB.Min.Y - el.GroupChildBounds.Min.Y*chSY
+			nextMat := pptxGroupChildWorldMatrix(el, parentMat)
+			hadChildBounds := el.GroupChildBounds != nil
+			var origChildBounds gfxgo.Rect
+			if !hadChildBounds {
+				origChildBounds = pptxGroupChildrenBounds(el.Children, el.Bounds)
 			}
+			childChanged := false
 			for i := range el.Children {
-				reroute(&el.Children[i], chSX, chSY, chOffX, chOffY)
+				if reroute(&el.Children[i], nextMat, depth+1) {
+					childChanged = true
+				}
+			}
+			if !hadChildBounds && childChanged && !origChildBounds.Empty() {
+				cb := origChildBounds
+				el.GroupChildBounds = &cb
+			}
+			if childChanged {
+				changed = true
 			}
 		}
+		return changed
 	}
 	for _, el := range s.Elements {
-		reroute(el, 1, 1, 0, 0)
+		reroute(el, gfxgo.Identity(), 0)
 	}
+}
+
+// Group 将幻灯片中指定的已有顶层元素原地组合为一个组合形状并按最高选中元素的Z序位置放回
+// 入参: els 待组合的顶层幻灯片元素指针列表
+// 返回: *SlideElement 新建组合元素指针, error 参数非法或元素不属于当前幻灯片错误
+func (s *Slide) Group(els ...*SlideElement) (*SlideElement, error) {
+	if s == nil {
+		return nil, ErrNilArgument
+	}
+	if len(els) == 0 {
+		return nil, fmt.Errorf("%w: Group requires at least one element", ErrInvalidArgument)
+	}
+	selected := make(map[*SlideElement]bool, len(els))
+	for _, el := range els {
+		if el == nil {
+			return nil, ErrNilArgument
+		}
+		selected[el] = true
+	}
+	var children []SlideElement
+	matched := 0
+	topIdx := -1
+	for i, existing := range s.Elements {
+		if existing != nil && selected[existing] {
+			children = append(children, pptxCloneElement(*existing))
+			matched++
+			topIdx = i
+		}
+	}
+	if matched != len(selected) {
+		return nil, fmt.Errorf("%w: one or more elements do not belong to slide", ErrInvalidReference)
+	}
+	bounds := pptxGroupChildrenBounds(children, gfxgo.Rect{})
+	cb := bounds
+	grp := &SlideElement{
+		ShapeID:          s.nextShapeID(),
+		Kind:             "group",
+		Name:             fmt.Sprintf("Group %d", len(s.Elements)+1),
+		Bounds:           bounds,
+		GroupChildBounds: &cb,
+		Children:         children,
+	}
+	nextElems := make([]*SlideElement, 0, len(s.Elements)-matched+1)
+	inserted := false
+	for i, existing := range s.Elements {
+		if existing != nil && selected[existing] {
+			if i == topIdx && !inserted {
+				nextElems = append(nextElems, grp)
+				inserted = true
+			}
+			continue
+		}
+		nextElems = append(nextElems, existing)
+	}
+	if !inserted {
+		nextElems = append(nextElems, grp)
+	}
+	s.Elements = nextElems
+	return grp, nil
 }
 
 // Ungroup 取消指定索引处组合元素的组合状态并将全部子元素映射至幻灯片坐标系原地展开
@@ -18261,6 +18697,108 @@ func (s *Slide) Ungroup(idx int) ([]*SlideElement, error) {
 	s.Elements = append(s.Elements[:idx], expanded...)
 	s.Elements = append(s.Elements, tail...)
 	return expanded, nil
+}
+
+// UngroupElement 按组合元素指针取消组合状态并将全部子元素映射至幻灯片坐标系原地展开
+// 入参: el 目标组合元素指针
+// 返回: []*SlideElement 展开后的子元素指针切片, error 参数非法、元素不属于当前幻灯片或非组合元素错误
+func (s *Slide) UngroupElement(el *SlideElement) ([]*SlideElement, error) {
+	if s == nil || el == nil {
+		return nil, ErrNilArgument
+	}
+	for i, existing := range s.Elements {
+		if existing == el {
+			return s.Ungroup(i)
+		}
+	}
+	return nil, fmt.Errorf("%w: group element not found in slide", ErrInvalidReference)
+}
+
+// SetHeaderFooter 统一配置当前幻灯片的页眉、页脚、日期与幻灯片编号显隐状态及占位符内容
+// 入参: cfg 页眉页脚统一配置结构体
+// 返回: error 接收者为空错误
+func (s *Slide) SetHeaderFooter(cfg SlideHeaderFooterConfig) error {
+	if s == nil {
+		return ErrNilArgument
+	}
+	if cfg.ShowDateTime != nil || cfg.ShowFooter != nil || cfg.ShowSlideNumber != nil || cfg.ShowHeader != nil {
+		if s.HeadersFooters == nil {
+			s.HeadersFooters = &SlideHeadersFooters{}
+		}
+		if cfg.ShowDateTime != nil {
+			v := *cfg.ShowDateTime
+			s.HeadersFooters.DateTime = &v
+		}
+		if cfg.ShowFooter != nil {
+			v := *cfg.ShowFooter
+			s.HeadersFooters.Footer = &v
+		}
+		if cfg.ShowSlideNumber != nil {
+			v := *cfg.ShowSlideNumber
+			s.HeadersFooters.SlideNumber = &v
+		}
+		if cfg.ShowHeader != nil {
+			v := *cfg.ShowHeader
+			s.HeadersFooters.Header = &v
+		}
+	}
+	pageW, pageH := pptxDefaultWidthPt, pptxDefaultHeightPt
+	if s.owner != nil {
+		if s.owner.Width > 0 {
+			pageW = s.owner.Width
+		}
+		if s.owner.Height > 0 {
+			pageH = s.owner.Height
+		}
+	}
+	syncPH := func(phType, phIdx string, show *bool, text string, fieldType string, defBounds gfxgo.Rect, defAlign string) {
+		el := s.FindPlaceholder(phType)
+		if show != nil && !*show {
+			if el != nil {
+				el.Hidden = true
+			}
+			return
+		}
+		needCreate := (show != nil && *show) || text != ""
+		if !needCreate {
+			return
+		}
+		if el == nil {
+			el = &SlideElement{
+				ShapeID:        s.nextShapeID(),
+				Kind:           "textbox",
+				Name:           phType,
+				Placeholder:    phType,
+				PlaceholderIdx: phIdx,
+				Bounds:         defBounds,
+				TextVAlign:     "middle",
+			}
+			s.Elements = append(s.Elements, el)
+		}
+		el.Hidden = false
+		if fieldType != "" {
+			if len(el.Paragraphs) == 0 || text != "" {
+				disp := text
+				if disp == "" {
+					disp = "<#>"
+				}
+				el.Paragraphs = []SlideParagraph{{
+					Align: defAlign,
+					Runs:  []SlideRun{{Text: disp, FontSize: 12, FieldType: fieldType, FieldID: generateOPCItemUUID()}},
+				}}
+			}
+		} else if text != "" {
+			el.Paragraphs = []SlideParagraph{{
+				Align: defAlign,
+				Runs:  []SlideRun{{Text: text, FontSize: 12}},
+			}}
+		}
+	}
+	syncPH("dt", "10", cfg.ShowDateTime, cfg.DateTimeText, "", gfxgo.RectXYWH(36, pageH-42, pageW*0.28, 28), "left")
+	syncPH("ftr", "11", cfg.ShowFooter, cfg.FooterText, "", gfxgo.RectXYWH(pageW*0.32, pageH-42, pageW*0.36, 28), "center")
+	syncPH("sldNum", "12", cfg.ShowSlideNumber, "", "slidenum", gfxgo.RectXYWH(pageW-180, pageH-42, 144, 28), "right")
+	syncPH("hdr", "13", cfg.ShowHeader, cfg.HeaderText, "", gfxgo.RectXYWH(36, 12, pageW-72, 24), "center")
+	return nil
 }
 
 // AddMedia 向幻灯片追加嵌入式音频或视频媒体元素并返回元素稳定指针

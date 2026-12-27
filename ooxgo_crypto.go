@@ -40,6 +40,7 @@ import (
 	"math"
 	"math/bits"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"unicode/utf16"
@@ -290,6 +291,46 @@ type cryptoCtxWriter struct {
 	w   io.Writer
 }
 
+// sealedSecretBufs 保存与外层句柄分离的随机掩码及异或密文切片供GC清理安全擦除
+type sealedSecretBufs struct {
+	masked []byte
+	mask   []byte
+}
+
+// sealedSecret 以一次性随机掩码保护内存中的口令字节并在GC回收时自动清零
+type sealedSecret struct {
+	mu   sync.Mutex
+	bufs sealedSecretBufs
+}
+
+// newSealedSecret 构造不留存明文的随机掩码口令容器并在回收时自动擦除底层缓冲
+// 入参: raw 原始敏感字节切片（绝不修改调用方切片）
+// 返回: *sealedSecret 掩码保护的敏感字节容器
+func newSealedSecret(raw []byte) *sealedSecret {
+	if len(raw) == 0 {
+		return &sealedSecret{}
+	}
+	mask := make([]byte, len(raw))
+	masked := make([]byte, len(raw))
+	if _, err := rand.Read(mask); err != nil {
+		h := sha256.Sum256(raw)
+		for i := range mask {
+			mask[i] = h[i%len(h)] ^ byte(i*31+17)
+		}
+		clear(h[:])
+	}
+	for i, b := range raw {
+		masked[i] = b ^ mask[i]
+	}
+	bufs := sealedSecretBufs{masked: masked, mask: mask}
+	s := &sealedSecret{bufs: bufs}
+	runtime.AddCleanup(s, func(b sealedSecretBufs) {
+		clear(b.masked)
+		clear(b.mask)
+	}, bufs)
+	return s
+}
+
 // DetectEncryption 探测输入流是否经MS-OFFCRYPTO加密并在加密时返回完整加密方式元数据（未加密返回nil,nil，IRM返回ErrIRMProtected）
 // 入参: r 随机读取器, size 输入字节总长度
 // 返回: *EncryptionInfo 加密元数据（未加密时为nil）, error 探测、IRM或不支持加密格式错误
@@ -354,6 +395,20 @@ func DetectEncryptionContext(ctx context.Context, r io.ReaderAt, size int64) (*E
 		return nil, fmt.Errorf("%w: %w", ErrUnsupportedFormat, err)
 	}
 	return parseEncryptionInfoStream(encInfo)
+}
+
+// DetectEncryptionBytes 探测字节切片是否经MS-OFFCRYPTO加密并返回加密元数据（未加密返回nil,nil，IRM返回ErrIRMProtected）
+// 入参: data 文档原始字节切片
+// 返回: *EncryptionInfo 加密元数据（未加密时为nil）, error 探测、IRM或不支持加密格式错误
+func DetectEncryptionBytes(data []byte) (*EncryptionInfo, error) {
+	return DetectEncryptionBytesContext(context.Background(), data)
+}
+
+// DetectEncryptionBytesContext 携带上下文探测字节切片是否经MS-OFFCRYPTO加密并返回加密元数据
+// 入参: ctx 取消上下文, data 文档原始字节切片
+// 返回: *EncryptionInfo 加密元数据（未加密时为nil）, error 探测、IRM、取消或参数错误
+func DetectEncryptionBytesContext(ctx context.Context, data []byte) (*EncryptionInfo, error) {
+	return DetectEncryptionContext(ctx, bytes.NewReader(data), int64(len(data)))
 }
 
 // parseEncryptionInfoStream 仅解析MS-OFFCRYPTO EncryptionInfo流元数据而不执行解密
@@ -606,6 +661,24 @@ func EncryptStreamContext(ctx context.Context, dst io.Writer, src io.Reader, siz
 	return encryptOOXMLStreamWithConfig(ctx, dst, src, size, clonedOpts, cryptoStreamConfig{maxMemBytes: streamMaxMemBytes})
 }
 
+// EncryptBytes 直接对明文OOXML字节切片执行MS-OFFCRYPTO加密并返回密文字节切片
+// 入参: data 明文OOXML字节切片, opts 加密参数配置
+// 返回: []byte 加密后的复合文档字节切片, error 参数或加密错误
+func EncryptBytes(data []byte, opts EncryptionOptions) ([]byte, error) {
+	return EncryptBytesContext(context.Background(), data, opts)
+}
+
+// EncryptBytesContext 携带上下文直接对明文OOXML字节切片执行MS-OFFCRYPTO加密并返回密文字节切片
+// 入参: ctx 取消上下文, data 明文OOXML字节切片, opts 加密参数配置
+// 返回: []byte 加密后的复合文档字节切片, error 参数、加密或取消错误
+func EncryptBytesContext(ctx context.Context, data []byte, opts EncryptionOptions) ([]byte, error) {
+	var out bytes.Buffer
+	if err := EncryptStreamContext(ctx, &out, bytes.NewReader(data), int64(len(data)), opts); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
 // DecryptStream 直接对密文或明文OOXML流执行无DOM往返流式解密（未加密时原样透传并返回nil元数据）
 // 入参: dst 解密明文输出流, src 源文档随机读取器, size 源文档字节总长度, opts 可选解密配置项
 // 返回: *EncryptionInfo 已解密文档的加密元数据（未加密为nil）, error 参数、解密、限额、校验或IRM错误
@@ -700,6 +773,25 @@ func DecryptStreamContext(ctx context.Context, dst io.Writer, src io.ReaderAt, s
 	}
 	cp := *info
 	return &cp, nil
+}
+
+// DecryptBytes 直接对密文或明文OOXML字节切片执行解密并返回明文字节切片与加密元数据（未加密原样返回副本且元数据为nil）
+// 入参: data 源文档字节切片, opts 可选解密配置项
+// 返回: []byte 解密后的明文字节切片, *EncryptionInfo 已解密文档加密元数据（未加密为nil）, error 解密、限额、校验或IRM错误
+func DecryptBytes(data []byte, opts ...ReaderOption) ([]byte, *EncryptionInfo, error) {
+	return DecryptBytesContext(context.Background(), data, opts...)
+}
+
+// DecryptBytesContext 携带上下文直接对密文或明文OOXML字节切片执行解密并返回明文字节切片与加密元数据
+// 入参: ctx 取消上下文, data 源文档字节切片, opts 可选解密配置项
+// 返回: []byte 解密后的明文字节切片, *EncryptionInfo 已解密文档加密元数据（未加密为nil）, error 解密、限额、校验、IRM或取消错误
+func DecryptBytesContext(ctx context.Context, data []byte, opts ...ReaderOption) ([]byte, *EncryptionInfo, error) {
+	var out bytes.Buffer
+	info, err := DecryptStreamContext(ctx, &out, bytes.NewReader(data), int64(len(data)), opts...)
+	if err != nil {
+		return nil, nil, err
+	}
+	return out.Bytes(), info, nil
 }
 
 // DetectIRM 探测输入流是否为受信息权限管理(IRM/DRM)保护的MS-CFB文档并提取元数据
@@ -2142,22 +2234,22 @@ func decryptAgileCertKey(ctx context.Context, certEncryptors []*agileEncryptedKe
 func verifyAgileIntegrity(ctx context.Context, di *agileIntegrityXML, cipherAlg string, keyBits int, secretKey, kdSalt []byte, saltSize, blockSize, hashSize int, chaining string, hashNew func() hash.Hash, pkgRA io.ReaderAt, pkgSize int64) error {
 	encHmacKey, err := base64.StdEncoding.DecodeString(strings.TrimSpace(di.EncryptedHmacKey))
 	if err != nil {
-		return fmt.Errorf("%w: invalid data integrity hmac key", ErrIntegrity)
+		return fmt.Errorf("%w: invalid data integrity hmac key: %w", ErrIntegrity, err)
 	}
 	encHmacVal, err := base64.StdEncoding.DecodeString(strings.TrimSpace(di.EncryptedHmacValue))
 	if err != nil {
-		return fmt.Errorf("%w: invalid data integrity hmac value", ErrIntegrity)
+		return fmt.Errorf("%w: invalid data integrity hmac value: %w", ErrIntegrity, err)
 	}
 	ivKey := agileDeriveIV(hashNew, kdSalt, agileBlockKeyHMACKey[:], blockSize)
 	ivVal := agileDeriveIV(hashNew, kdSalt, agileBlockKeyHMACVal[:], blockSize)
 	decHmacKey, err := agileDecryptBlockWithAlg(cipherAlg, keyBits, secretKey, ivKey, chaining, encHmacKey)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrIntegrity, err)
+		return fmt.Errorf("%w: %w", ErrIntegrity, err)
 	}
 	defer clear(decHmacKey)
 	decHmacVal, err := agileDecryptBlockWithAlg(cipherAlg, keyBits, secretKey, ivVal, chaining, encHmacVal)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrIntegrity, err)
+		return fmt.Errorf("%w: %w", ErrIntegrity, err)
 	}
 	defer clear(decHmacVal)
 	if len(decHmacVal) < hashSize {
@@ -2318,6 +2410,10 @@ func decryptStandardOOXML(ctx context.Context, encInfo []byte, pkgRA io.ReaderAt
 // 返回: io.ReaderAt 明文随机解密读取器, int64 明文总字节数, *EncryptionInfo 加密元数据, error 解密或取消错误
 func decryptRC4CryptoAPIOOXML(ctx context.Context, encInfo []byte, pkgRA io.ReaderAt, pkgSize int64, password []byte) (io.ReaderAt, int64, *EncryptionInfo, error) {
 	if len(encInfo) < 12 {
+		return nil, 0, nil, ErrUnsupportedFormat
+	}
+	flags := binary.LittleEndian.Uint32(encInfo[4:8])
+	if flags&offCryptoFlagExternal != 0 {
 		return nil, 0, nil, ErrUnsupportedFormat
 	}
 	hdrSize := uint64(binary.LittleEndian.Uint32(encInfo[8:12]))
@@ -2896,6 +2992,9 @@ func normalizeAgileCipherAlg(alg string) string {
 func agileCipherKeyLen(alg string, keyBits int) int {
 	switch normalizeAgileCipherAlg(alg) {
 	case "DES":
+		if keyBits == 56 {
+			return 7
+		}
 		return 8
 	case "3DES", "DESEDE":
 		if keyBits == 112 || keyBits == 128 {
@@ -3838,4 +3937,35 @@ func (r *decryptRC4ReaderAt) copyFromBlock(dst []byte, blkIdx uint32, blkOff int
 	}
 	r.mu.Unlock()
 	return copied, nil
+}
+
+// reveal 按需还原独立临时明文字节副本供单次认证或派生消费，调用方使用完毕后应立即清零
+// 返回: []byte 临时明文字节副本
+func (s *sealedSecret) reveal() []byte {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.bufs.masked) == 0 || len(s.bufs.masked) != len(s.bufs.mask) {
+		return nil
+	}
+	out := make([]byte, len(s.bufs.masked))
+	for i := range out {
+		out[i] = s.bufs.masked[i] ^ s.bufs.mask[i]
+	}
+	return out
+}
+
+// zero 显式立即擦除随机掩码与异或密文底层缓冲
+func (s *sealedSecret) zero() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	clear(s.bufs.masked)
+	clear(s.bufs.mask)
+	s.bufs.masked = nil
+	s.bufs.mask = nil
+	s.mu.Unlock()
 }

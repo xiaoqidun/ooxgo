@@ -123,6 +123,7 @@ type WordStreamWriter struct {
 	openCommentOrder         []int
 	pendingParaEndComments   []int
 	inStreamTable            bool
+	streamTableDef           *WordTable
 	streamTableHeader        []byte
 	streamTableHeaderWritten bool
 	streamTableCols          []float64
@@ -293,7 +294,7 @@ func docxStreamCaptureClosedElement(sc *xmlStreamScanner) ([]byte, error) {
 		case xmlEnd:
 			endName := string(sub.rawName)
 			if len(stack) == 0 || stack[len(stack)-1] != endName {
-				return nil, fmt.Errorf("malformed xml: mismatched closing tag </%s>", endName)
+				return nil, fmt.Errorf("%w: malformed xml: mismatched closing tag </%s>", ErrUnsupportedFormat, endName)
 			}
 			stack = stack[:len(stack)-1]
 		}
@@ -319,7 +320,7 @@ func docxStreamSkipClosedElement(sc *xmlStreamScanner) error {
 		case xmlEnd:
 			endName := string(sc.rawName)
 			if stack[len(stack)-1] != endName {
-				return fmt.Errorf("malformed xml: mismatched closing tag </%s>", endName)
+				return fmt.Errorf("%w: malformed xml: mismatched closing tag </%s>", ErrUnsupportedFormat, endName)
 			}
 			stack = stack[:len(stack)-1]
 		}
@@ -337,7 +338,10 @@ func docxStreamSkipClosedElement(sc *xmlStreamScanner) error {
 // 入参: cfg 写出内部配置
 // 返回: *os.File 临时文件句柄（内存模式为nil）, *limitedMemBuffer 有界内存缓冲（文件模式为nil）, io.Writer 目标写出流
 func docxOpenStreamBodyBuffer(cfg writeConfig) (*os.File, *limitedMemBuffer, io.Writer) {
-	maxMem := resolveContainerLimit(cfg.maxMemoryBytes, streamMaxMemBytes)
+	maxMem := int64(0)
+	if cfg.maxMemoryBytes > 0 {
+		maxMem = cfg.maxMemoryBytes
+	}
 	newMem := func() *limitedMemBuffer {
 		return &limitedMemBuffer{
 			limit:     maxMem,
@@ -692,6 +696,10 @@ func NewWordStreamWriterFromReader(w io.Writer, src *Reader, opts ...WriteOption
 		return cleanupFail(err)
 	}
 	curSec := docxDefaultSection()
+	curSec.ExplicitDifferentFirst = true
+	curSec.ExplicitDifferentOddEven = true
+	tplSettingsParser := &docxParser{pkg: src.pkg, mainPart: mainPart, theme: builtinDefaultTheme, docVars: make(map[string]string), defaultTabStop: docxDefaultTabStop}
+	tplSettingsParser.loadSettings()
 	if len(trailingSectPr) > 0 {
 		p := &docxParser{pkg: src.pkg, mainPart: mainPart, theme: builtinDefaultTheme}
 		subSc := newXMLScanner(trailingSectPr)
@@ -699,36 +707,41 @@ func NewWordStreamWriterFromReader(w io.Writer, src *Reader, opts ...WriteOption
 			if (subSc.kind == xmlStart || subSc.kind == xmlSelfClose) && subSc.isLocal("sectPr") {
 				sp := p.parseSectPr(subSc)
 				curSec = docxNormalizeSection(WordSection{
-					PageWidth:          sp.pageWidth,
-					PageHeight:         sp.pageHeight,
-					Landscape:          sp.landscape,
-					MarginTop:          sp.marginTop,
-					MarginBottom:       sp.marginBottom,
-					MarginLeft:         sp.marginLeft,
-					MarginRight:        sp.marginRight,
-					HasMargins:         sp.hasMargins,
-					HeaderDist:         sp.headerDist,
-					FooterDist:         sp.footerDist,
-					DifferentFirst:     sp.differentFirst,
-					SectionType:        sp.sectionType,
-					Gutter:             sp.gutter,
-					GutterTop:          sp.gutterTop,
-					Columns:            sp.columns,
-					PageNumStart:       sp.pageNumStart,
-					HasPageNumStart:    sp.hasPageNumStart,
-					PageNumFormat:      sp.pageNumFormat,
-					PageBorders:        sp.pageBorders,
-					DocGrid:            sp.docGrid,
-					TextDirection:      sp.textDirection,
-					VerticalAlign:      sp.verticalAlign,
-					RTL:                sp.bidi,
-					FootnoteProperties: sp.footnoteProps,
-					EndnoteProperties:  sp.endnoteProps,
-					LineNumbers:        sp.lineNumbers,
+					PageWidth:                sp.pageWidth,
+					PageHeight:               sp.pageHeight,
+					Landscape:                sp.landscape,
+					MarginTop:                sp.marginTop,
+					MarginBottom:             sp.marginBottom,
+					MarginLeft:               sp.marginLeft,
+					MarginRight:              sp.marginRight,
+					HasMargins:               sp.hasMargins,
+					HeaderDist:               sp.headerDist,
+					FooterDist:               sp.footerDist,
+					DifferentFirst:           sp.differentFirst,
+					ExplicitDifferentFirst:   true,
+					DifferentOddEven:         tplSettingsParser.evenOddHeaders,
+					ExplicitDifferentOddEven: true,
+					SectionType:              sp.sectionType,
+					Gutter:                   sp.gutter,
+					GutterTop:                sp.gutterTop,
+					Columns:                  sp.columns,
+					PageNumStart:             sp.pageNumStart,
+					HasPageNumStart:          sp.hasPageNumStart,
+					PageNumFormat:            sp.pageNumFormat,
+					PageBorders:              sp.pageBorders,
+					DocGrid:                  sp.docGrid,
+					TextDirection:            sp.textDirection,
+					VerticalAlign:            sp.verticalAlign,
+					RTL:                      sp.bidi,
+					FootnoteProperties:       sp.footnoteProps,
+					EndnoteProperties:        sp.endnoteProps,
+					LineNumbers:              sp.lineNumbers,
 				})
 				break
 			}
 		}
+	} else {
+		curSec.DifferentOddEven = tplSettingsParser.evenOddHeaders
 	}
 	maxAbsID, maxNumID := docxStreamScanTemplateNumberingIDs(src.pkg)
 	st := &docxWriterState{
@@ -2214,6 +2227,59 @@ func docxStreamPreserveSectHFRefs(newSectXML string, origSectPr []byte) string {
 	return newSectXML[:openEnd+1] + inject.String() + newSectXML[openEnd+1:]
 }
 
+// docxStreamInferRowColWidths 按流式表格首行单元格数量与显式宽度推算初始网格列宽切片
+// 入参: row 流式表格首行数据, secAvailW 正文可用宽度pt
+// 返回: []float64 各网格列宽度pt切片
+func docxStreamInferRowColWidths(row WordTableRow, secAvailW float64) []float64 {
+	if !docxStreamIsFinite(secAvailW) || secAvailW <= 0 {
+		secAvailW = docxDefaultPageWidth - docxDefaultMarginLeft - docxDefaultMarginRight
+	}
+	numCols := max(row.GridBefore, 0) + max(row.GridAfter, 0)
+	for _, c := range row.Cells {
+		span := c.ColSpan
+		if span < 1 {
+			span = 1
+		}
+		numCols += span
+	}
+	if numCols <= 0 {
+		numCols = 1
+	}
+	if numCols > docxMaxTableGridCols {
+		numCols = docxMaxTableGridCols
+	}
+	colWidths := make([]float64, numCols)
+	fixedSum := 0.0
+	fixedCount := 0
+	col := max(row.GridBefore, 0)
+	for _, c := range row.Cells {
+		span := c.ColSpan
+		if span < 1 {
+			span = 1
+		}
+		if span == 1 && col < numCols && c.Width > 0 && docxStreamIsFinite(c.Width) {
+			colWidths[col] = c.Width
+			fixedSum += c.Width
+			fixedCount++
+		}
+		col += span
+	}
+	unfixed := numCols - fixedCount
+	if unfixed > 0 {
+		rem := secAvailW - fixedSum
+		defW := rem / float64(unfixed)
+		if rem <= 12.0*float64(unfixed) {
+			defW = secAvailW / float64(numCols)
+		}
+		for i := range colWidths {
+			if colWidths[i] <= 0 {
+				colWidths[i] = defW
+			}
+		}
+	}
+	return colWidths
+}
+
 // docxStreamWriteTableHeader 写出流式表格的<w:tbl><w:tblPr>与<w:tblGrid>并返回最终列宽数组
 // 入参: s 写出状态指针, b 目标字节缓冲, tbl 表格配置指针, secAvailW 正文可用宽度pt
 // 返回: []float64 各网格列宽度pt切片
@@ -2678,11 +2744,12 @@ func docxStreamWriteTableRow(s *docxWriterState, b *bytes.Buffer, part string, r
 		if len(cell.Blocks) == 0 {
 			b.WriteString(`<w:p/>`)
 		} else {
+			beforeLen := b.Len()
 			savedKey, savedNum := s.activeAutoListKey, s.activeAutoListNumID
 			s.activeAutoListKey, s.activeAutoListNumID = "", 0
 			s.writeBlocks(b, part, cell.Blocks, "", math.Max(cw-10.0, 24.0))
 			s.activeAutoListKey, s.activeAutoListNumID = savedKey, savedNum
-			if cell.Blocks[len(cell.Blocks)-1].Kind == "table" {
+			if b.Len() == beforeLen || !docxBytesEndWithPara(b.Bytes()[beforeLen:]) {
 				b.WriteString(`<w:p/>`)
 			}
 		}
@@ -4803,7 +4870,10 @@ func (w *WordStreamWriter) SetPageSetup(sec WordSection) error {
 	if norm.EvenFooter == nil {
 		norm.EvenFooter = eFtr
 	}
-	if norm.DifferentOddEven || norm.EvenHeader != nil || norm.EvenFooter != nil {
+	if norm.ExplicitDifferentOddEven {
+		w.evenOdd = norm.DifferentOddEven
+		w.evenOddSet = true
+	} else if docxSectionEvenOdd(norm) {
 		w.evenOdd = true
 		w.evenOddSet = true
 	}
@@ -4960,11 +5030,13 @@ func (w *WordStreamWriter) SetHeader(kind string, hf *WordHeaderFooter) error {
 		w.curSec.FirstHeader = ptr
 		if ptr != nil {
 			w.curSec.DifferentFirst = true
+			w.curSec.ExplicitDifferentFirst = true
 		}
 	case "even":
 		w.curSec.EvenHeader = ptr
 		if ptr != nil {
 			w.curSec.DifferentOddEven = true
+			w.curSec.ExplicitDifferentOddEven = true
 			w.evenOdd = true
 			w.evenOddSet = true
 		}
@@ -5001,11 +5073,13 @@ func (w *WordStreamWriter) SetFooter(kind string, hf *WordHeaderFooter) error {
 		w.curSec.FirstFooter = ptr
 		if ptr != nil {
 			w.curSec.DifferentFirst = true
+			w.curSec.ExplicitDifferentFirst = true
 		}
 	case "even":
 		w.curSec.EvenFooter = ptr
 		if ptr != nil {
 			w.curSec.DifferentOddEven = true
+			w.curSec.ExplicitDifferentOddEven = true
 			w.evenOdd = true
 			w.evenOddSet = true
 		}
@@ -5613,13 +5687,21 @@ func (w *WordStreamWriter) BeginTable(tbl WordTable) error {
 	}
 	w.st.activeAutoListKey = ""
 	w.st.activeAutoListNumID = 0
+	tblDef := tbl
+	tblDef.Rows = nil
+	w.streamTableDef = &tblDef
 	w.scratch.Reset()
-	colWidths := docxStreamWriteTableHeader(w.st, &w.scratch, &tbl, w.secAvailWidth())
-	w.streamTableHeader = bytes.Clone(w.scratch.Bytes())
+	if len(tbl.ColWidths) > 0 || len(tbl.Rows) > 0 {
+		colWidths := docxStreamWriteTableHeader(w.st, &w.scratch, &tbl, w.secAvailWidth())
+		w.streamTableHeader = bytes.Clone(w.scratch.Bytes())
+		w.streamTableCols = colWidths
+	} else {
+		w.streamTableHeader = nil
+		w.streamTableCols = nil
+	}
 	w.streamTableHeaderWritten = false
 	w.scratch.Reset()
 	w.inStreamTable = true
-	w.streamTableCols = colWidths
 	w.streamTableOpenRowSDTs = nil
 	w.streamTableRepMap = nil
 	w.streamTableItemMap = nil
@@ -5645,12 +5727,24 @@ func (w *WordStreamWriter) WriteTableRow(row WordTableRow) error {
 		return w.failWrite(fmt.Errorf("%w: no open streaming table", ErrInvalidArgument))
 	}
 	if !w.streamTableHeaderWritten {
+		if len(w.streamTableHeader) == 0 {
+			var hdrTbl WordTable
+			if w.streamTableDef != nil {
+				hdrTbl = *w.streamTableDef
+			}
+			hdrTbl.ColWidths = docxStreamInferRowColWidths(row, w.secAvailWidth())
+			w.scratch.Reset()
+			w.streamTableCols = docxStreamWriteTableHeader(w.st, &w.scratch, &hdrTbl, w.secAvailWidth())
+			w.streamTableHeader = bytes.Clone(w.scratch.Bytes())
+			w.scratch.Reset()
+		}
 		if len(w.streamTableHeader) > 0 {
 			if _, err := w.bodyBuf.Write(w.streamTableHeader); err != nil {
 				return w.failWrite(err)
 			}
 		}
 		w.streamTableHeader = nil
+		w.streamTableDef = nil
 		w.streamTableHeaderWritten = true
 	}
 	pageH := math.Max(144.0, docxFiniteOrZero(w.curSec.PageHeight-w.curSec.MarginTop-w.curSec.MarginBottom))
@@ -5693,6 +5787,7 @@ func (w *WordStreamWriter) EndTable() error {
 	w.streamTableRepLastItem = nil
 	w.streamTableRepLastRep = nil
 	w.streamTableRepLastIdx = nil
+	w.streamTableDef = nil
 	w.streamTableHeader = nil
 	w.streamTableHeaderWritten = false
 	w.inStreamTable = false
@@ -5927,12 +6022,6 @@ func (w *WordStreamWriter) applyWatermarkToSection(sec *WordSection) {
 			if target, ok := w.srcPkg.resolveRel(w.docPart(), ref.rid); ok && target != "" {
 				if hf := ensureParser().loadHeaderFooter(ref.rid); hf != nil && len(hf.Blocks) > 0 {
 					*slot = hf
-					if ref.kind == "first" {
-						sec.DifferentFirst = true
-					} else if ref.kind == "even" {
-						sec.DifferentOddEven = true
-						w.evenOdd = true
-					}
 				}
 			}
 		}
@@ -6739,7 +6828,7 @@ func (w *WordStreamWriter) WriteSectionBreak(next WordSection) error {
 	if !docxStreamIsFinite(next.PageWidth) || !docxStreamIsFinite(next.PageHeight) || !docxStreamIsFinite(next.MarginTop) || !docxStreamIsFinite(next.MarginBottom) || !docxStreamIsFinite(next.MarginLeft) || !docxStreamIsFinite(next.MarginRight) || !docxStreamIsFinite(next.Gutter) || !docxStreamIsFinite(next.HeaderDist) || !docxStreamIsFinite(next.FooterDist) || next.PageWidth < 0 || next.PageHeight < 0 || next.MarginTop < 0 || next.MarginBottom < 0 || next.MarginLeft < 0 || next.MarginRight < 0 || next.Gutter < 0 || next.HeaderDist < 0 || next.FooterDist < 0 {
 		return w.failWrite(fmt.Errorf("%w: invalid section dimension or margin", ErrInvalidArgument))
 	}
-	if w.curSec.DifferentOddEven || w.curSec.EvenHeader != nil || w.curSec.EvenFooter != nil {
+	if !w.evenOddSet && docxSectionEvenOdd(w.curSec) {
 		w.evenOdd = true
 	}
 	if w.curSec.GutterTop {
@@ -6783,7 +6872,7 @@ func (w *WordStreamWriter) WriteSectionBreak(next WordSection) error {
 	}
 	w.prevSec = docxCloneSection(&w.curSec)
 	norm := docxNormalizeSection(next)
-	if norm.DifferentOddEven || norm.EvenHeader != nil || norm.EvenFooter != nil {
+	if !w.evenOddSet && docxSectionEvenOdd(norm) {
 		w.evenOdd = true
 	}
 	if norm.GutterTop {
@@ -6994,6 +7083,7 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 			w.scratch.WriteString(`</w:sdtContent></w:sdt>`)
 		}
 		w.streamTableOpenRowSDTs = nil
+		w.streamTableDef = nil
 		w.streamTableHeader = nil
 		w.streamTableHeaderWritten = false
 		w.inStreamTable = false
@@ -7077,7 +7167,7 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 		}
 	}
 	w.scratch.Reset()
-	if w.curSec.DifferentOddEven || w.curSec.EvenHeader != nil || w.curSec.EvenFooter != nil {
+	if !w.evenOddSet && docxSectionEvenOdd(w.curSec) {
 		w.evenOdd = true
 	}
 	if w.curSec.GutterTop {
@@ -7140,14 +7230,15 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 		tocBlocks := docxBuildTOCCacheBlocksWithStyles(filtered, ph.title, spec, ph.availW, w.styles)
 		w.collectBlocksRunes(tocBlocks)
 		sdt := WordSDT{
-			Tag:       "TOC",
-			Alias:     "Table of Contents",
-			Type:      "docPartObj",
-			Blocks:    tocBlocks,
-			TOCInstr:  instr,
-			isTOC:     true,
-			tocTitle:  ph.title,
-			tocMaxLvl: ph.maxLevel,
+			Tag:              "TOC",
+			Alias:            "Table of Contents",
+			Type:             "docPartObj",
+			Blocks:           tocBlocks,
+			TOCInstr:         instr,
+			isTOC:            true,
+			tocAutoGenerated: true,
+			tocTitle:         ph.title,
+			tocMaxLvl:        ph.maxLevel,
 		}
 		var sb bytes.Buffer
 		w.st.writeBlockSDT(&sb, docPart, &sdt, "", ph.availW)
@@ -7163,7 +7254,10 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 	var transformedBodyBytes []byte
 	transformedHFMap := make(map[string][]byte)
 	if hasTplTransform {
-		maxRead := resolveContainerLimit(w.cfg.maxMemoryBytes, streamMaxMemBytes)
+		maxRead := int64(0)
+		if w.cfg.maxMemoryBytes > 0 {
+			maxRead = w.cfg.maxMemoryBytes
+		}
 		var rawBody []byte
 		if w.bodyFile != nil {
 			if _, err := w.bodyFile.Seek(0, io.SeekStart); err != nil {
@@ -7385,10 +7479,16 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 	}
 	if w.srcPkg == nil {
 		w.st.ow.addPart("word/styles.xml", docxCTStyles, docxBuildStylesXMLWithCustom(w.styles, w.docDefaults, w.latentStyles))
-		w.st.addInternalRel(docPart, docxRelTypeStyles, "styles.xml")
+		w.st.addInternalRel(docPart, docxRelTypeStyles, docxRelTargetPath(docPart, "word/styles.xml"))
 	} else if !preserveOrig || len(w.styles) > 0 || w.docDefaults != nil || w.latentStyles != nil || !w.srcPkg.hasPart("word/styles.xml") {
+		srcStylesPart := "word/styles.xml"
+		if rel, ok := w.srcPkg.firstRelByType(docPart, docxRelTypeStyles); ok {
+			if target := w.srcPkg.resolveTarget(docPart, rel.Target); target != "" && w.srcPkg.hasPart(target) {
+				srcStylesPart = target
+			}
+		}
 		var stylesBytes []byte
-		origStyles, rerr := w.srcPkg.readPart("word/styles.xml")
+		origStyles, rerr := w.srcPkg.readPart(srcStylesPart)
 		if rerr != nil && !errors.Is(rerr, ErrPartNotFound) {
 			return abortClose(rerr)
 		}
@@ -7404,10 +7504,10 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 			stylesBytes = docxBuildStylesXMLWithCustom(w.styles, w.docDefaults, w.latentStyles)
 		}
 		w.st.ow.addPart("word/styles.xml", docxCTStyles, stylesBytes)
-		w.st.addInternalRel(docPart, docxRelTypeStyles, "styles.xml")
+		w.st.addInternalRel(docPart, docxRelTypeStyles, docxRelTargetPath(docPart, "word/styles.xml"))
 		replacedDocRelTypes[docxRelTypeStyles] = true
-		if w.srcPkg.hasPart("word/styles.xml") {
-			mergedRelParts = append(mergedRelParts, "word/styles.xml")
+		if w.srcPkg.hasPart(srcStylesPart) {
+			mergedRelParts = append(mergedRelParts, srcStylesPart)
 		}
 	}
 	defTab := w.defaultTabStop
@@ -7445,10 +7545,16 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 	}
 	if w.srcPkg == nil {
 		w.st.ow.addPart("word/settings.xml", docxCTSettings, docxBuildSettingsXMLDocWithRel(settingsDoc, w.evenOdd, w.gutterTop, settingsAddExtRel))
-		w.st.addInternalRel(docPart, docxRelTypeSettings, "settings.xml")
+		w.st.addInternalRel(docPart, docxRelTypeSettings, docxRelTargetPath(docPart, "word/settings.xml"))
 	} else if !preserveOrig || w.tplSettingsDirty || w.evenOdd || w.gutterTop || len(w.embeddedFonts) > 0 || !w.srcPkg.hasPart("word/settings.xml") {
+		srcSettingsPart := "word/settings.xml"
+		if rel, ok := w.srcPkg.firstRelByType(docPart, docxRelTypeSettings); ok {
+			if target := w.srcPkg.resolveTarget(docPart, rel.Target); target != "" && w.srcPkg.hasPart(target) {
+				srcSettingsPart = target
+			}
+		}
 		var settingsBytes []byte
-		origSettings, rerr := w.srcPkg.readPart("word/settings.xml")
+		origSettings, rerr := w.srcPkg.readPart(srcSettingsPart)
 		if rerr != nil && !errors.Is(rerr, ErrPartNotFound) {
 			return abortClose(rerr)
 		}
@@ -7552,10 +7658,10 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 			settingsBytes = docxBuildSettingsXMLDocWithRel(settingsDoc, w.evenOdd, w.gutterTop, settingsAddExtRel)
 		}
 		w.st.ow.addPart("word/settings.xml", docxCTSettings, settingsBytes)
-		w.st.addInternalRel(docPart, docxRelTypeSettings, "settings.xml")
+		w.st.addInternalRel(docPart, docxRelTypeSettings, docxRelTargetPath(docPart, "word/settings.xml"))
 		replacedDocRelTypes[docxRelTypeSettings] = true
-		if w.srcPkg.hasPart("word/settings.xml") {
-			mergedRelParts = append(mergedRelParts, "word/settings.xml")
+		if w.srcPkg.hasPart(srcSettingsPart) {
+			mergedRelParts = append(mergedRelParts, srcSettingsPart)
 		}
 	}
 	if len(w.footnotes) > 0 || len(w.footnoteSep) > 0 || len(w.footnoteContSep) > 0 || len(w.footnoteContNotice) > 0 {
@@ -7696,7 +7802,7 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 			mergedRelParts = append(mergedRelParts, "word/numbering.xml")
 		}
 		w.st.ow.addPart("word/numbering.xml", docxCTNumbering, numBytes)
-		w.st.addInternalRel(docPart, docxRelTypeNumbering, "numbering.xml")
+		w.st.addInternalRel(docPart, docxRelTypeNumbering, docxRelTargetPath(docPart, "word/numbering.xml"))
 		replacedDocRelTypes[docxRelTypeNumbering] = true
 	}
 	if err := w.flushPendingParts(); err != nil {
@@ -7759,6 +7865,13 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 		}
 		for wp := range w.writtenParts {
 			managedParts[wp] = true
+		}
+		for rt := range replacedDocRelTypes {
+			if rel, ok := w.srcPkg.firstRelByType(docPart, rt); ok {
+				if target := w.srcPkg.resolveTarget(docPart, rel.Target); target != "" {
+					managedParts[normalizeOPCPartName(target)] = true
+				}
+			}
 		}
 		if preserveOrig {
 			managedRootRels := map[string]bool{
@@ -7953,7 +8066,10 @@ func (r *Reader) OpenWordBlocks() (*WordBlockReader, error) {
 	parser.loadSettings()
 	parser.loadStyles()
 	parser.loadNumbering()
-	rc, err := r.pkg.openPart(mainPart)
+	if parser.mceErr != nil {
+		return nil, parser.mceErr
+	}
+	rc, err := r.pkg.openXMLPartMCE(mainPart)
 	if err != nil {
 		return nil, fmt.Errorf("open word main part %q: %w", mainPart, err)
 	}
@@ -7990,7 +8106,7 @@ func (r *Reader) OpenWordBlocks() (*WordBlockReader, error) {
 			endName := string(sc.rawName)
 			if len(preStack) == 0 || preStack[len(preStack)-1] != endName {
 				_ = rc.Close()
-				return nil, fmt.Errorf("malformed document.xml: mismatched closing tag </%s>", endName)
+				return nil, fmt.Errorf("%w: malformed document.xml: mismatched closing tag </%s>", ErrUnsupportedFormat, endName)
 			}
 			preStack = preStack[:len(preStack)-1]
 		}
@@ -8151,7 +8267,7 @@ func (r *WordBlockReader) skipRemainingStreamTable() error {
 			endName := string(r.sc.rawName)
 			if len(r.streamTblStack) > 0 {
 				if r.streamTblStack[len(r.streamTblStack)-1] != endName {
-					skipErr = fmt.Errorf("malformed document.xml: mismatched closing tag </%s>", endName)
+					skipErr = fmt.Errorf("%w: malformed document.xml: mismatched closing tag </%s>", ErrUnsupportedFormat, endName)
 					break
 				}
 				r.streamTblStack = r.streamTblStack[:len(r.streamTblStack)-1]
@@ -8308,7 +8424,7 @@ func (r *WordBlockReader) readNextStreamTableRowRaw(ctx context.Context) ([]byte
 			endName := string(r.sc.rawName)
 			if len(r.streamTblStack) > 0 {
 				if r.streamTblStack[len(r.streamTblStack)-1] != endName {
-					r.err = fmt.Errorf("malformed document.xml: mismatched closing tag </%s>", endName)
+					r.err = fmt.Errorf("%w: malformed document.xml: mismatched closing tag </%s>", ErrUnsupportedFormat, endName)
 					return nil, nil, nil, events, false
 				}
 				r.streamTblStack = r.streamTblStack[:len(r.streamTblStack)-1]
@@ -8668,7 +8784,7 @@ func (r *WordBlockReader) readNextBodyBlock(ctx context.Context) (WordBlock, boo
 						case xmlEnd:
 							endName := string(r.sc.rawName)
 							if len(tblTagStack) == 0 || tblTagStack[len(tblTagStack)-1] != endName {
-								r.err = fmt.Errorf("malformed document.xml: mismatched closing tag </%s>", endName)
+								r.err = fmt.Errorf("%w: malformed document.xml: mismatched closing tag </%s>", ErrUnsupportedFormat, endName)
 								r.done = true
 								return WordBlock{}, false, false, false
 							}
@@ -8959,7 +9075,7 @@ func (r *WordBlockReader) readNextBodyBlock(ctx context.Context) (WordBlock, boo
 		case xmlEnd:
 			endName := string(r.sc.rawName)
 			if len(r.tagStack) == 0 || r.tagStack[len(r.tagStack)-1] != endName {
-				r.err = fmt.Errorf("malformed document.xml: mismatched closing tag </%s>", endName)
+				r.err = fmt.Errorf("%w: malformed document.xml: mismatched closing tag </%s>", ErrUnsupportedFormat, endName)
 				r.done = true
 				return WordBlock{}, false, false, false
 			}

@@ -101,6 +101,17 @@ type PresentationStreamWriter struct {
 	tplUsedSlideIDs        map[int64]bool
 	tplOrigSlideNorms      map[string]bool
 	tplMaxThemeNum         int
+	tplNextMasterNum       int
+	tplNextLayoutNum       int
+	tplNextMasterID        int64
+	tplOrigMasterRelIDs    []string
+	tplOrigMasterIDs       []int64
+	tplAddedMasters        []*SlideMaster
+	tplAddedMasterPaths    []string
+	tplAddedMasterRIDs     []string
+	tplAddedMasterIDs      []int64
+	tplAddedLayoutPaths    map[*SlideLayout]string
+	tplMastersDirty        bool
 	tplDefaultLayout       string
 	tplLayoutByName        map[string]string
 	tplSlides              []pptxStreamSlideSlot
@@ -265,6 +276,9 @@ func NewPresentationStreamWriterFromReader(w io.Writer, src *Reader, opts ...Wri
 	nextNotesNum := 1
 	nextPresRID := 1
 	maxThemeNum := 0
+	nextMasterNum := 1
+	nextLayoutNum := 1
+	var nextMasterID int64 = 2147483648
 	var nextSlideID int64 = 256
 	layoutByName := make(map[string]string)
 	var layoutParts []string
@@ -304,7 +318,14 @@ func NewPresentationStreamWriterFromReader(w io.Writer, src *Reader, opts ...Wri
 				maxThemeNum = n
 			}
 		case strings.HasPrefix(relLow, "slidelayouts/") && strings.HasSuffix(low, ".xml"):
+			if n := extractTrailingNum(base, "slidelayout"); n >= nextLayoutNum {
+				nextLayoutNum = n + 1
+			}
 			layoutParts = append(layoutParts, cleanP)
+		case strings.HasPrefix(relLow, "slidemasters/") && strings.HasSuffix(low, ".xml"):
+			if n := extractTrailingNum(base, "slidemaster"); n >= nextMasterNum {
+				nextMasterNum = n + 1
+			}
 		}
 	}
 	sort.Strings(layoutParts)
@@ -370,8 +391,11 @@ func NewPresentationStreamWriterFromReader(w io.Writer, src *Reader, opts ...Wri
 	var rawSecs []tplRawSec
 	var rawShows []tplRawShow
 	var tplSlides []pptxStreamSlideSlot
+	var tplOrigMasterRelIDs []string
+	var tplOrigMasterIDs []int64
 	usedSlideIDs := make(map[int64]bool)
 	origSlideNorms := make(map[string]bool)
+	inSldMasterIdLst := false
 	inSldIdLst := false
 	inSectionLst := false
 	curSecIdx := -1
@@ -382,6 +406,22 @@ func NewPresentationStreamWriterFromReader(w io.Writer, src *Reader, opts ...Wri
 		switch psc.kind {
 		case xmlStart, xmlSelfClose:
 			switch string(psc.local) {
+			case "sldMasterIdLst":
+				if psc.kind == xmlStart {
+					inSldMasterIdLst = true
+				}
+			case "sldMasterId":
+				if inSldMasterIdLst {
+					mid, _ := parseIntBytes(attrOrEmpty(psc, "id"))
+					mrid := pptxAttrRID(psc)
+					if mrid != "" {
+						tplOrigMasterRelIDs = append(tplOrigMasterRelIDs, mrid)
+						tplOrigMasterIDs = append(tplOrigMasterIDs, mid)
+					}
+					if mid >= nextMasterID {
+						nextMasterID = mid + 1024
+					}
+				}
 			case "sectionLst":
 				if psc.kind == xmlStart {
 					inSectionLst = true
@@ -452,6 +492,8 @@ func NewPresentationStreamWriterFromReader(w io.Writer, src *Reader, opts ...Wri
 			}
 		case xmlEnd:
 			switch string(psc.local) {
+			case "sldMasterIdLst":
+				inSldMasterIdLst = false
 			case "section":
 				curSecIdx = -1
 			case "sectionLst":
@@ -590,6 +632,12 @@ func NewPresentationStreamWriterFromReader(w io.Writer, src *Reader, opts ...Wri
 		tplUsedSlideIDs:      usedSlideIDs,
 		tplOrigSlideNorms:    origSlideNorms,
 		tplMaxThemeNum:       maxThemeNum,
+		tplNextMasterNum:     nextMasterNum,
+		tplNextLayoutNum:     nextLayoutNum,
+		tplNextMasterID:      nextMasterID,
+		tplOrigMasterRelIDs:  tplOrigMasterRelIDs,
+		tplOrigMasterIDs:     tplOrigMasterIDs,
+		tplAddedLayoutPaths:  make(map[*SlideLayout]string),
 		tplDefaultLayout:     defaultLayout,
 		tplLayoutByName:      layoutByName,
 		tplSlides:            tplSlides,
@@ -762,7 +810,7 @@ func pptxStreamCollectTemplateRunes(pkg *opcPackage, presPath string, slots []pp
 				strings.HasPrefix(relNorm, "diagrams/") ||
 				strings.HasPrefix(relNorm, "comments/")
 			if isTextPart {
-				if data, err := pkg.readPart(cur); err == nil && len(data) > 0 {
+				if data, err := pkg.readXMLPartMCE(cur); err == nil && len(data) > 0 {
 					pptxStreamScanXMLPartRunes(data, isChart, used)
 				}
 			}
@@ -1651,9 +1699,9 @@ func (w *PresentationStreamWriter) SetTheme(theme *Theme) error {
 	return nil
 }
 
-// AddMaster 向流式演示文稿注册一个幻灯片母版（须在写入首张幻灯片前调用）
+// AddMaster 向新建流式演示文稿注册一个幻灯片母版（须在写入首张幻灯片前调用，模板模式不支持请使用AddTemplateMaster）
 // 入参: master 幻灯片母版模型指针
-// 返回: int 已注册母版0基索引, error 状态、模板模式不支持或参数错误
+// 返回: int 已注册母版0基索引, error 状态或参数错误
 func (w *PresentationStreamWriter) AddMaster(master *SlideMaster) (int, error) {
 	if w.isClosedOrUninit() {
 		return -1, os.ErrClosed
@@ -1715,6 +1763,95 @@ func (w *PresentationStreamWriter) AddMaster(master *SlideMaster) (int, error) {
 	}
 	w.masters = append(w.masters, cloned)
 	return len(w.masters) - 1, nil
+}
+
+// AddTemplateMaster 向模板流式演示文稿追加新母版与关联版式（非模板模式自动委托AddMaster）
+// 入参: master 幻灯片母版模型指针
+// 返回: int 追加后的母版0基索引, error 状态或参数错误
+func (w *PresentationStreamWriter) AddTemplateMaster(master *SlideMaster) (int, error) {
+	if w.isClosedOrUninit() {
+		return -1, os.ErrClosed
+	}
+	if w.stickyErr != nil {
+		return -1, w.stickyErr
+	}
+	if master == nil {
+		return -1, w.fail(ErrNilArgument)
+	}
+	if !w.tplMode {
+		return w.AddMaster(master)
+	}
+	cloned := pptxCloneSlideMasterPtr(master)
+	mNum := w.tplNextMasterNum
+	w.tplNextMasterNum++
+	masterPart := fmt.Sprintf("%sslideMasters/slideMaster%d.xml", w.tplPresDir, mNum)
+	masterRID := "rId" + strconv.Itoa(w.tplNextPresRID)
+	w.tplNextPresRID++
+	masterID := w.tplNextMasterID
+	if masterID < 2147483648 {
+		masterID = 2147483648
+	}
+	w.tplNextMasterID = masterID + 1024
+	if w.layoutTargets == nil {
+		w.layoutTargets = make(map[*SlideLayout]string)
+	}
+	if w.tplAddedLayoutPaths == nil {
+		w.tplAddedLayoutPaths = make(map[*SlideLayout]string)
+	}
+	if w.tplLayoutByName == nil {
+		w.tplLayoutByName = make(map[string]string)
+	}
+	sampleSlidePart := w.tplPresDir + "slides/slide1.xml"
+	regLayout := func(origLy, clonedLy *SlideLayout) {
+		lNum := w.tplNextLayoutNum
+		w.tplNextLayoutNum++
+		lp := fmt.Sprintf("%sslideLayouts/slideLayout%d.xml", w.tplPresDir, lNum)
+		relTgt := pptxResolveRelativeTarget(sampleSlidePart, "/"+lp, "", sampleSlidePart)
+		if origLy != nil {
+			w.layoutTargets[origLy] = relTgt
+		}
+		if clonedLy != nil {
+			w.layoutTargets[clonedLy] = relTgt
+			w.tplAddedLayoutPaths[clonedLy] = lp
+			if nm := strings.ToLower(strings.TrimSpace(clonedLy.Name)); nm != "" {
+				w.tplLayoutByName[nm] = relTgt
+			}
+			if tp := strings.ToLower(strings.TrimSpace(clonedLy.Type)); tp != "" {
+				if _, exists := w.tplLayoutByName[tp]; !exists {
+					w.tplLayoutByName[tp] = relTgt
+				}
+			}
+		}
+		if len(cloned.ColorMap) > 0 {
+			if w.ctx.layoutMasterClrMap == nil {
+				w.ctx.layoutMasterClrMap = make(map[string]map[string]string)
+			}
+			w.ctx.layoutMasterClrMap[normalizeOPCPartName(lp)] = cloned.ColorMap
+		}
+	}
+	addedLayouts := 0
+	for i, origLy := range master.Layouts {
+		if origLy == nil {
+			continue
+		}
+		var clonedLy *SlideLayout
+		if i < len(cloned.Layouts) {
+			clonedLy = cloned.Layouts[i]
+		}
+		regLayout(origLy, clonedLy)
+		addedLayouts++
+	}
+	if addedLayouts == 0 {
+		defLy := &SlideLayout{Name: "Blank", Type: "blank"}
+		cloned.Layouts = []*SlideLayout{defLy}
+		regLayout(nil, defLy)
+	}
+	w.tplAddedMasters = append(w.tplAddedMasters, cloned)
+	w.tplAddedMasterPaths = append(w.tplAddedMasterPaths, masterPart)
+	w.tplAddedMasterRIDs = append(w.tplAddedMasterRIDs, masterRID)
+	w.tplAddedMasterIDs = append(w.tplAddedMasterIDs, masterID)
+	w.tplMastersDirty = true
+	return len(w.tplOrigMasterRelIDs) + len(w.tplAddedMasters) - 1, nil
 }
 
 // SetMasters 整体替换流式演示文稿的幻灯片母版列表（须在写入首张幻灯片前调用）
@@ -2007,7 +2144,10 @@ func (w *PresentationStreamWriter) SetProtection(prot PresentationProtection) er
 		return nil
 	}
 	cp := pptxCloneProtectionPtr(&prot)
-	if len(cp.Hash.Hash) == 0 && cp.Hash.LegacyXOR == 0 && len(cp.Password) > 0 {
+	pw := cp.Password
+	cp.Password = nil
+	defer clear(pw)
+	if len(cp.Hash.Hash) == 0 && cp.Hash.LegacyXOR == 0 && len(pw) > 0 {
 		alg := cp.Hash.Algorithm
 		if alg == "" {
 			alg = "SHA-512"
@@ -2016,12 +2156,11 @@ func (w *PresentationStreamWriter) SetProtection(prot PresentationProtection) er
 		if spin <= 0 {
 			spin = offCryptoDefaultSpinCount
 		}
-		ph, err := hashProtectionPassword(cp.Password, alg, spin)
+		ph, err := hashProtectionPassword(pw, alg, spin)
 		if err != nil {
 			return w.fail(err)
 		}
 		cp.Hash = ph
-		cp.Password = nil
 	}
 	w.protection = cp
 	if w.tplMode {
@@ -2058,9 +2197,16 @@ func (w *PresentationStreamWriter) streamWriteTemplateSlide(slide Slide, layoutN
 		}
 	}
 	layoutTarget := w.tplDefaultLayout
-	if key := strings.ToLower(strings.TrimSpace(layoutName)); key != "" {
-		if matched, ok := w.tplLayoutByName[key]; ok && matched != "" {
+	if slide.layoutRef != nil && len(w.layoutTargets) > 0 {
+		if matched, ok := w.layoutTargets[slide.layoutRef]; ok && matched != "" {
 			layoutTarget = matched
+		}
+	}
+	if layoutTarget == w.tplDefaultLayout {
+		if key := strings.ToLower(strings.TrimSpace(layoutName)); key != "" {
+			if matched, ok := w.tplLayoutByName[key]; ok && matched != "" {
+				layoutTarget = matched
+			}
 		}
 	}
 	slidePart := fmt.Sprintf("%sslides/slide%d.xml", w.tplPresDir, sNum)
@@ -2207,6 +2353,151 @@ func (w *PresentationStreamWriter) InsertSlide(index int, slide Slide) error {
 	}
 	for i := range w.customShows {
 		w.customShows[i].SlideIndices = pptxShiftIndicesOnInsert(w.customShows[i].SlideIndices, index)
+	}
+	w.tplSlidesDirty = true
+	return nil
+}
+
+// MoveSlide 在模板流式模式下将指定0基逻辑索引处的幻灯片移动至目标0基索引位置并同步更新分节与自定义放映索引
+// 入参: from 源0基逻辑幻灯片索引, to 目标0基逻辑索引
+// 返回: error 状态、非模板模式或越界错误
+func (w *PresentationStreamWriter) MoveSlide(from, to int) error {
+	if w.isClosedOrUninit() {
+		return os.ErrClosed
+	}
+	if w.stickyErr != nil {
+		return w.stickyErr
+	}
+	if !w.tplMode {
+		return w.fail(fmt.Errorf("%w: MoveSlide requires template stream mode", errors.ErrUnsupported))
+	}
+	n := len(w.tplSlides)
+	if from < 0 || from >= n || to < 0 || to >= n {
+		return w.fail(fmt.Errorf("%w: slide move indices (%d -> %d) out of [0,%d)", ErrOutOfRange, from, to, n))
+	}
+	if from == to {
+		return nil
+	}
+	slot := w.tplSlides[from]
+	if from < to {
+		copy(w.tplSlides[from:to], w.tplSlides[from+1:to+1])
+	} else {
+		copy(w.tplSlides[to+1:from+1], w.tplSlides[to:from])
+	}
+	w.tplSlides[to] = slot
+	for i := range w.sections {
+		w.sections[i].SlideIndices = pptxShiftIndicesOnMove(w.sections[i].SlideIndices, from, to)
+	}
+	for i := range w.customShows {
+		w.customShows[i].SlideIndices = pptxShiftIndicesOnMove(w.customShows[i].SlideIndices, from, to)
+	}
+	w.tplSlidesDirty = true
+	return nil
+}
+
+// DuplicateSlide 在模板流式模式下深拷贝指定0基逻辑索引处的幻灯片并原地插入至其后方（同时重分配现代批注GUID并同步分节与自定义放映偏移）
+// 入参: index 源0基逻辑幻灯片索引
+// 返回: error 状态、非模板模式、越界或克隆错误
+func (w *PresentationStreamWriter) DuplicateSlide(index int) error {
+	if w.isClosedOrUninit() {
+		return os.ErrClosed
+	}
+	if w.stickyErr != nil {
+		return w.stickyErr
+	}
+	if !w.tplMode {
+		return w.fail(fmt.Errorf("%w: DuplicateSlide requires template stream mode", errors.ErrUnsupported))
+	}
+	if index < 0 || index >= len(w.tplSlides) {
+		return w.fail(fmt.Errorf("%w: slide index %d out of [0,%d)", ErrOutOfRange, index, len(w.tplSlides)))
+	}
+	srcSlot := w.tplSlides[index]
+	var dupSlide Slide
+	prefLayoutTarget := srcSlot.layoutTarget
+	if srcSlot.pending != nil {
+		dupSlide = pptxCloneSlide(*srcSlot.pending)
+	} else if srcSlot.isOrig && srcSlot.origPart != "" && w.tplSrc != nil {
+		prov, ok := w.tplSrc.provider.(*pptxProvider)
+		if !ok || prov == nil {
+			return w.fail(ErrUnsupportedFormat)
+		}
+		origNorm := normalizeOPCPartName(srcSlot.origPart)
+		origIdx := -1
+		for si, sp := range prov.slidePaths {
+			if normalizeOPCPartName(sp) == origNorm {
+				origIdx = si
+				break
+			}
+		}
+		if origIdx < 0 {
+			return w.fail(fmt.Errorf("%w: original slide part %q not found", ErrNotFound, srcSlot.origPart))
+		}
+		parsed, err := prov.pptxLoadSlide(origIdx)
+		if err != nil {
+			return w.fail(err)
+		}
+		slModel, err := prov.pptxEnsureSlideModel(parsed)
+		if err != nil {
+			return w.fail(err)
+		}
+		dupSlide = pptxCloneSlide(*slModel)
+		if parsed.layoutPath != "" {
+			sampleSlidePart := w.tplPresDir + "slides/slide1.xml"
+			prefLayoutTarget = pptxResolveRelativeTarget(sampleSlidePart, "/"+cleanOPCPartPath(parsed.layoutPath), "", sampleSlidePart)
+		}
+	} else {
+		return w.fail(fmt.Errorf("%w: empty template slide slot %d", ErrInvalidReference, index))
+	}
+	pptxClearSlideSrcBindings(&dupSlide)
+	if len(dupSlide.Comments) > 0 {
+		idMap := make(map[string]string, len(dupSlide.Comments))
+		for i := range dupSlide.Comments {
+			c := &dupSlide.Comments[i]
+			c.CreationID = ""
+			c.rawAnchorXML = nil
+			c.origAnchorSnap = ""
+			isModern := c.Threaded || len(c.Replies) > 0 || c.Status != "" || c.ParentID != "" || c.AnchorShapeID > 0 || c.HasTextAnchor || c.HasTableAnchor || c.UserID != "" || c.ProviderID != "" || len(c.Paragraphs) > 0 || len(c.Mentions) > 0 || pptxIsValidGUID(c.ID)
+			if isModern {
+				oldID := strings.TrimSpace(c.ID)
+				newID := generateOPCItemUUID()
+				c.ID = newID
+				if oldID != "" {
+					idMap[strings.ToUpper(oldID)] = newID
+				}
+			}
+		}
+		for i := range dupSlide.Comments {
+			c := &dupSlide.Comments[i]
+			if pid := strings.TrimSpace(c.ParentID); pid != "" {
+				if mapped, ok := idMap[strings.ToUpper(pid)]; ok {
+					c.ParentID = mapped
+				}
+			}
+			for ri := range c.Replies {
+				c.Replies[ri].ID = generateOPCItemUUID()
+				c.Replies[ri].ParentID = c.ID
+				c.Replies[ri].CreationID = ""
+				c.Replies[ri].rawAnchorXML = nil
+				c.Replies[ri].origAnchorSnap = ""
+			}
+		}
+	}
+	newSlot, err := w.streamWriteTemplateSlide(dupSlide, dupSlide.LayoutName, 0)
+	if err != nil {
+		return err
+	}
+	if prefLayoutTarget != "" {
+		newSlot.layoutTarget = prefLayoutTarget
+	}
+	dstIdx := index + 1
+	w.tplSlides = append(w.tplSlides, pptxStreamSlideSlot{})
+	copy(w.tplSlides[dstIdx+1:], w.tplSlides[dstIdx:])
+	w.tplSlides[dstIdx] = newSlot
+	for i := range w.sections {
+		w.sections[i].SlideIndices = pptxShiftIndicesOnInsert(w.sections[i].SlideIndices, dstIdx)
+	}
+	for i := range w.customShows {
+		w.customShows[i].SlideIndices = pptxShiftIndicesOnInsert(w.customShows[i].SlideIndices, dstIdx)
 	}
 	w.tplSlidesDirty = true
 	return nil
@@ -2815,8 +3106,115 @@ func (w *PresentationStreamWriter) CloseContext(ctx context.Context) error {
 			w.ctx.sink.addPartRel(w.tplPresPath, rid, relTypeImage, relTarget, "")
 			return rid, true
 		}
+		if w.tplMastersDirty && len(w.tplAddedMasters) > 0 {
+			for mi, m := range w.tplAddedMasters {
+				if m == nil {
+					continue
+				}
+				masterPart := w.tplAddedMasterPaths[mi]
+				masterRID := w.tplAddedMasterRIDs[mi]
+				mThemePart := pptxStreamAllocFreshThemePartForWriter(presDir, w.tplPkg, w.sw, writtenManagedParts)
+				mThemeBytes := pptxMarshalThemeBytes(m.Theme)
+				if err := w.ctx.sink.addPart(mThemePart, pptxCTTheme, mThemeBytes); err != nil {
+					return abort(err)
+				}
+				writtenManagedParts[normalizeOPCPartName(mThemePart)] = true
+				recordThemeNum(mThemePart)
+				masterNextRID := 1
+				masterMediaRels := make(map[string]string)
+				addMasterMedia := func(data []byte, format string) (string, bool) {
+					partName, ok := w.ctx.pptxAllocMediaPart(data, format)
+					if !ok {
+						return "", false
+					}
+					relTgt := pptxResolveRelativeTarget(masterPart, "/"+partName, "", masterPart)
+					if rid, exists := masterMediaRels[relTgt]; exists {
+						return rid, true
+					}
+					rid := "rId" + strconv.Itoa(masterNextRID)
+					masterNextRID++
+					masterMediaRels[relTgt] = rid
+					w.ctx.sink.addPartRel(masterPart, rid, relTypeImage, relTgt, "")
+					return rid, true
+				}
+				var layoutRIDs []string
+				for _, ly := range m.Layouts {
+					if ly == nil {
+						continue
+					}
+					lp := w.tplAddedLayoutPaths[ly]
+					if lp == "" {
+						lNum := w.tplNextLayoutNum
+						w.tplNextLayoutNum++
+						lp = fmt.Sprintf("%sslideLayouts/slideLayout%d.xml", presDir, lNum)
+					}
+					lrid := "rId" + strconv.Itoa(masterNextRID)
+					masterNextRID++
+					layoutRIDs = append(layoutRIDs, lrid)
+					w.ctx.sink.addPartRel(masterPart, lrid, pptxRelTypeSlideLayout, pptxResolveRelativeTarget(masterPart, "/"+lp, "", masterPart), "")
+					lyNextRID := 1
+					mRelOnLy := "rId" + strconv.Itoa(lyNextRID)
+					lyNextRID++
+					w.ctx.sink.addPartRel(lp, mRelOnLy, pptxRelTypeSlideMaster, pptxResolveRelativeTarget(lp, "/"+masterPart, "", lp), "")
+					lyMediaRels := make(map[string]string)
+					addLyMedia := func(data []byte, format string) (string, bool) {
+						partName, ok := w.ctx.pptxAllocMediaPart(data, format)
+						if !ok {
+							return "", false
+						}
+						relTgt := pptxResolveRelativeTarget(lp, "/"+partName, "", lp)
+						if rid, exists := lyMediaRels[relTgt]; exists {
+							return rid, true
+						}
+						rid := "rId" + strconv.Itoa(lyNextRID)
+						lyNextRID++
+						lyMediaRels[relTgt] = rid
+						w.ctx.sink.addPartRel(lp, rid, relTypeImage, relTgt, "")
+						return rid, true
+					}
+					if ly.ThemeOverride != nil {
+						ovrSeq := w.tplMaxThemeNum + 1
+						w.tplMaxThemeNum = ovrSeq
+						ovrPart := fmt.Sprintf("%stheme/themeOverride%d.xml", presDir, ovrSeq)
+						if err := w.ctx.sink.addPart(ovrPart, pptxCTThemeOverride, pptxBuildThemeOverrideXML(ly.ThemeOverride)); err != nil {
+							return abort(err)
+						}
+						writtenManagedParts[normalizeOPCPartName(ovrPart)] = true
+						ovrRID := "rId" + strconv.Itoa(lyNextRID)
+						lyNextRID++
+						w.ctx.sink.addPartRel(lp, ovrRID, relTypeThemeOverride, pptxResolveRelativeTarget(lp, "/"+ovrPart, "", lp), "")
+					}
+					lyXML := pptxBuildCustomSlideLayoutXML(ly, lp, w.ctx, &lyNextRID, pageBounds, addLyMedia, m.ColorMap)
+					if err := w.ctx.sink.addPart(lp, pptxCTSlideLayout, lyXML); err != nil {
+						return abort(err)
+					}
+					writtenManagedParts[normalizeOPCPartName(lp)] = true
+				}
+				themeRIDOnMaster := "rId" + strconv.Itoa(masterNextRID)
+				masterNextRID++
+				w.ctx.sink.addPartRel(masterPart, themeRIDOnMaster, relTypeTheme, pptxResolveRelativeTarget(masterPart, "/"+mThemePart, "", masterPart), "")
+				layoutIDBase := w.tplAddedMasterIDs[mi] + 1
+				masterXML := pptxBuildCustomSlideMasterXML(m, masterPart, w.ctx, &masterNextRID, layoutRIDs, layoutIDBase, pageBounds, addMasterMedia)
+				if err := w.ctx.sink.addPart(masterPart, pptxCTSlideMaster, masterXML); err != nil {
+					return abort(err)
+				}
+				writtenManagedParts[normalizeOPCPartName(masterPart)] = true
+				w.ctx.sink.addPartRel(w.tplPresPath, masterRID, pptxRelTypeSlideMaster, pptxResolveRelativeTarget(w.tplPresPath, "/"+masterPart, "", w.tplPresPath), "")
+			}
+		}
+		var allMasterRIDs []string
+		var allMasterIDs []int64
+		if w.tplMastersDirty && len(w.tplAddedMasters) > 0 {
+			allMasterRIDs = append(allMasterRIDs, w.tplOrigMasterRelIDs...)
+			allMasterRIDs = append(allMasterRIDs, w.tplAddedMasterRIDs...)
+			allMasterIDs = append(allMasterIDs, w.tplOrigMasterIDs...)
+			allMasterIDs = append(allMasterIDs, w.tplAddedMasterIDs...)
+		}
 		patchSpec := pptxPresPatchSpec{
 			slideEntries:         entries,
+			updateMasters:        w.tplMastersDirty && len(allMasterRIDs) > 0,
+			masterRelIDs:         allMasterRIDs,
+			masterIDs:            allMasterIDs,
 			updateNotesMaster:    w.tplNotesMasterDirty,
 			notesMasterRelID:     nmRID,
 			updateHandoutMaster:  w.tplHandoutMasterDirty,

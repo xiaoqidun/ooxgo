@@ -1324,7 +1324,7 @@ func (v *sfntVariation) hasAxis(tag string) (VariationAxis, bool) {
 }
 
 // metricDelta 查询MVAR表中指定4字节度量标签在当前归一化坐标下的变化增量（设计单位）
-// 入参: tag MVAR度量标签（如hasc/hdsc/hlgp/hcla/hcld/undo/unds/stro/strs）
+// 入参: tag MVAR度量标签（如hasc/hdsc/hlgp/hcla/hcld/undo/unds/stro/strs）, coords 当前归一化变体轴坐标切片
 // 返回: float64 设计单位变化增量, bool 是否存在该标签变体记录
 func (v *sfntVariation) metricDelta(tag string, coords []float64) (float64, bool) {
 	if v == nil || v.mvar == nil || v.mvar.store == nil || len(coords) == 0 {

@@ -428,7 +428,11 @@ func ParseOMML(data []byte) (*MathFormula, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, fmt.Errorf("%w: empty omml xml", ErrUnsupportedFormat)
 	}
-	sc := newStrictXMLScanner(data)
+	processed, err := preprocessMCEXML(data)
+	if err != nil {
+		return nil, err
+	}
+	sc := newStrictXMLScanner(processed)
 	var n *ommlNode
 	for sc.next() {
 		if n == nil && (sc.kind == xmlStart || sc.kind == xmlSelfClose) {
@@ -1057,7 +1061,11 @@ func ParseOMMLPropertiesXML(data []byte) (*WordMathProperties, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, fmt.Errorf("%w: empty math properties xml", ErrInvalidArgument)
 	}
-	sc := newStrictXMLScanner(data)
+	processed, err := preprocessMCEXML(data)
+	if err != nil {
+		return nil, err
+	}
+	sc := newStrictXMLScanner(processed)
 	var props *WordMathProperties
 	for sc.next() {
 		if props == nil && (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("mathPr") {
@@ -1894,19 +1902,34 @@ func parseOMMLTextExpr(expr string) *ommlNode {
 	return &ommlNode{Kind: ommlKindMath, Children: children}
 }
 
-// parseOMMLBytes 从XML字节片段解析<m:oMath>或<m:oMathPara>数学公式树
+// parseOMMLBytesStrict 严格预处理并从XML字节片段解析<m:oMath>或<m:oMathPara>数学公式树（传播MCE校验与深度错误）
 // 入参: data OMML公式XML原始字节
-// 返回: *ommlNode 解析出的公式根节点，未找到返回nil
-func parseOMMLBytes(data []byte) *ommlNode {
-	sc := newXMLScanner(data)
+// 返回: *ommlNode 解析出的公式根节点, error MCE校验或超限错误
+func parseOMMLBytesStrict(data []byte) (*ommlNode, error) {
+	processed, err := preprocessMCEXML(data)
+	if err != nil {
+		return nil, err
+	}
+	sc := newXMLScanner(processed)
 	for sc.next() {
 		if sc.kind == xmlStart || sc.kind == xmlSelfClose {
 			if sc.isLocal("oMathPara") || sc.isLocal("oMath") {
-				return parseOMMLMath(sc)
+				return parseOMMLMath(sc), nil
 			}
 		}
 	}
-	return nil
+	return nil, nil
+}
+
+// parseOMMLBytes 从XML字节片段解析<m:oMath>或<m:oMathPara>数学公式树（MCE校验失败时返回nil且不回退原始XML）
+// 入参: data OMML公式XML原始字节
+// 返回: *ommlNode 解析出的公式根节点，未找到或MCE非法时返回nil
+func parseOMMLBytes(data []byte) *ommlNode {
+	node, err := parseOMMLBytesStrict(data)
+	if err != nil {
+		return nil
+	}
+	return node
 }
 
 // parseOMMLMath 从已位于<m:oMath>或<m:oMathPara>事件的xmlScanner解析完整OMML语法树并消耗至结束标签
@@ -1953,6 +1976,19 @@ func parseOMMLMathDepth(sc *xmlScanner, parseDepth int) *ommlNode {
 						}
 						continue
 					}
+					if children, handled := parseOMMLContainerNodes(sc, parseDepth+1); handled {
+						for _, ch := range children {
+							if ch == nil {
+								continue
+							}
+							if ch.Kind == ommlKindMath {
+								node.Children = append(node.Children, ch)
+							} else {
+								node.Children = append(node.Children, &ommlNode{Kind: ommlKindMath, Children: []*ommlNode{ch}})
+							}
+						}
+						continue
+					}
 				}
 				if sc.kind == xmlStart {
 					depth++
@@ -1991,6 +2027,42 @@ func parseOMMLMathParaPr(sc *xmlScanner, node *ommlNode) {
 	}
 }
 
+// parseOMMLContainerNodes 解包透传Word修订、超链接、内容控件与MCE容错分支容器并跳过已删除修订与元数据节点
+// 入参: sc XML流式扫描器, parseDepth 当前递归深度
+// 返回: []*ommlNode 解包出的子表达式节点切片, bool 当前元素是否已被识别处理
+func parseOMMLContainerNodes(sc *xmlScanner, parseDepth int) ([]*ommlNode, bool) {
+	if parseDepth >= ommlMaxParseDepth {
+		if sc.kind == xmlStart {
+			sc.skipElement()
+		}
+		return nil, true
+	}
+	switch string(sc.local) {
+	case "del", "moveFrom", "sdtPr", "sdtEndPr", "bookmarkStart", "bookmarkEnd", "commentRangeStart", "commentRangeEnd", "proofErr", "permStart", "permEnd", "customXmlPr", "smartTagPr", "moveFromRangeStart", "moveFromRangeEnd", "moveToRangeStart", "moveToRangeEnd":
+		if sc.kind == xmlStart {
+			sc.skipElement()
+		}
+		return nil, true
+	case "ins", "moveTo", "hyperlink", "sdt", "sdtContent", "smartTag", "customXml", "fldSimple", "Choice", "Fallback":
+		if sc.kind != xmlStart {
+			return nil, true
+		}
+		return parseOMMLChildren(sc, parseDepth+1), true
+	case "AlternateContent":
+		if sc.kind != xmlStart {
+			return nil, true
+		}
+		var out []*ommlNode
+		sc.scanAlternateContent(docxMCSupports, func(b *xmlScanner) {
+			if b.kind == xmlStart {
+				out = append(out, parseOMMLChildren(b, parseDepth+1)...)
+			}
+		})
+		return out, true
+	}
+	return nil, false
+}
+
 // parseOMMLChildren 解析当前容器元素内部全部OMML子表达式并消耗至对应结束标签
 // 入参: sc XML流式扫描器, parseDepth 当前递归深度
 // 返回: []*ommlNode 解析出的子节点切片
@@ -2012,6 +2084,12 @@ func parseOMMLChildren(sc *xmlScanner, parseDepth int) []*ommlNode {
 				if child, handled := parseOMMLElement(sc, parseDepth); handled {
 					if child != nil {
 						out = append(out, child)
+					}
+					continue
+				}
+				if children, handled := parseOMMLContainerNodes(sc, parseDepth); handled {
+					if len(children) > 0 {
+						out = append(out, children...)
 					}
 					continue
 				}
@@ -2068,6 +2146,12 @@ func parseOMMLArg(sc *xmlScanner, parseDepth int) *ommlNode {
 				if child, handled := parseOMMLElement(sc, parseDepth+1); handled {
 					if child != nil {
 						arg.Children = append(arg.Children, child)
+					}
+					continue
+				}
+				if children, handled := parseOMMLContainerNodes(sc, parseDepth+1); handled {
+					if len(children) > 0 {
+						arg.Children = append(arg.Children, children...)
 					}
 					continue
 				}
@@ -2232,35 +2316,66 @@ func parseOMMLRun(sc *xmlScanner) *ommlNode {
 	runNS := sc.namespaceURI()
 	runPfx := string(sc.prefix())
 	var sb strings.Builder
-	depth := 1
-	for depth > 0 && sc.next() {
-		switch sc.kind {
-		case xmlEnd:
-			depth--
-		case xmlStart, xmlSelfClose:
-			if depth == 1 {
-				switch string(sc.local) {
-				case "rPr":
-					if isOMMLMathRunProps(sc, runNS, runPfx) {
-						if sc.kind == xmlStart {
-							parseOMMLMathRunProps(sc, &n.RunProps)
+	var scanRun func(s *xmlScanner, recDepth int)
+	scanRun = func(s *xmlScanner, recDepth int) {
+		depth := 1
+		for depth > 0 && s.next() {
+			switch s.kind {
+			case xmlEnd:
+				depth--
+			case xmlStart, xmlSelfClose:
+				if depth == 1 {
+					switch string(s.local) {
+					case "rPr":
+						if isOMMLMathRunProps(s, runNS, runPfx) {
+							if s.kind == xmlStart {
+								parseOMMLMathRunProps(s, &n.RunProps)
+							}
+						} else {
+							parseOMMLHostRunProps(s, &n.RunProps)
 						}
-					} else {
-						parseOMMLHostRunProps(sc, &n.RunProps)
+						continue
+					case "t":
+						if s.kind == xmlStart {
+							sb.WriteString(s.readElementText())
+						}
+						continue
+					case "del", "moveFrom", "delText", "sdtPr", "sdtEndPr":
+						if s.kind == xmlStart {
+							s.skipElement()
+						}
+						continue
+					case "ins", "moveTo", "hyperlink", "sdt", "sdtContent", "smartTag", "customXml", "Choice", "Fallback":
+						if s.kind == xmlStart {
+							if recDepth < ommlMaxParseDepth {
+								scanRun(s, recDepth+1)
+							} else {
+								s.skipElement()
+							}
+						}
+						continue
+					case "AlternateContent":
+						if s.kind == xmlStart {
+							if recDepth < ommlMaxParseDepth {
+								s.scanAlternateContent(docxMCSupports, func(b *xmlScanner) {
+									if b.kind == xmlStart {
+										scanRun(b, recDepth+1)
+									}
+								})
+							} else {
+								s.skipElement()
+							}
+						}
+						continue
 					}
-					continue
-				case "t":
-					if sc.kind == xmlStart {
-						sb.WriteString(sc.readElementText())
-					}
-					continue
 				}
-			}
-			if sc.kind == xmlStart {
-				depth++
+				if s.kind == xmlStart {
+					depth++
+				}
 			}
 		}
 	}
+	scanRun(sc, 0)
 	n.Text = sb.String()
 	return n
 }
@@ -2485,7 +2600,10 @@ func parseOMMLHostRunPropsWithTheme(sc *xmlScanner, rp *ommlRunProps, theme *the
 				}
 				continue
 			case "rFonts":
-				if fam := vmlAttrAny(sc, "w:ascii", "ascii", "w:hAnsi", "hAnsi", "w:eastAsia", "eastAsia"); fam != "" {
+				if tf := vmlAttrAny(sc, "w:asciiTheme", "asciiTheme", "w:hAnsiTheme", "hAnsiTheme", "w:eastAsiaTheme", "eastAsiaTheme", "w:cstheme", "cstheme"); tf != "" {
+					rp.RawFontFamily = tf
+					rp.FontFamily = ommlResolveThemeFontAlias(tf, theme)
+				} else if fam := vmlAttrAny(sc, "w:ascii", "ascii", "w:hAnsi", "hAnsi", "w:eastAsia", "eastAsia", "w:cs", "cs"); fam != "" {
 					rp.RawFontFamily = fam
 					rp.FontFamily = ommlResolveThemeFontAlias(fam, theme)
 				}
@@ -2539,44 +2657,44 @@ func parseOMMLHostRunPropsWithTheme(sc *xmlScanner, rp *ommlRunProps, theme *the
 	}
 }
 
-// ommlResolveThemeFontAlias 将DrawingML主题字体别名解析为真实字体家族名
+// ommlResolveThemeFontAlias 将DrawingML与WordprocessingML主题字体别名解析为真实字体家族名
 // 入参: alias 原始字体名或主题别名, theme 可选文档主题数据
 // 返回: string 解析后的字体家族名
 func ommlResolveThemeFontAlias(alias string, theme *themeData) string {
-	if theme == nil || !strings.HasPrefix(alias, "+") {
+	if theme == nil || alias == "" {
 		return alias
 	}
-	switch alias {
-	case "+mj-lt":
+	switch strings.ToLower(strings.TrimSpace(alias)) {
+	case "+mj-lt", "majorascii", "majorhansi":
 		if theme.MajorFont.Latin != "" {
 			return theme.MajorFont.Latin
 		}
-	case "+mj-ea":
+	case "+mj-ea", "majoreastasia":
 		if theme.MajorFont.EA != "" {
 			return theme.MajorFont.EA
 		}
 		if theme.MajorFont.Latin != "" {
 			return theme.MajorFont.Latin
 		}
-	case "+mj-cs":
+	case "+mj-cs", "majorbidi":
 		if theme.MajorFont.CS != "" {
 			return theme.MajorFont.CS
 		}
 		if theme.MajorFont.Latin != "" {
 			return theme.MajorFont.Latin
 		}
-	case "+mn-lt":
+	case "+mn-lt", "minorascii", "minorhansi":
 		if theme.MinorFont.Latin != "" {
 			return theme.MinorFont.Latin
 		}
-	case "+mn-ea":
+	case "+mn-ea", "minoreastasia":
 		if theme.MinorFont.EA != "" {
 			return theme.MinorFont.EA
 		}
 		if theme.MinorFont.Latin != "" {
 			return theme.MinorFont.Latin
 		}
-	case "+mn-cs":
+	case "+mn-cs", "minorbidi":
 		if theme.MinorFont.CS != "" {
 			return theme.MinorFont.CS
 		}
@@ -2638,10 +2756,15 @@ func ommlApplyThemeToRunProps(rp *ommlRunProps, theme *themeData, clrMap map[str
 			rp.HasColor = true
 		}
 	} else if rp.ThemeColor != "" {
-		spec := dmlColorSpec{Kind: dmlColorScheme, Scheme: rp.ThemeColor}
-		if c, ok := effTh.resolveColor(spec, clrMap, nil); ok {
+		if c, ok := docxResolveWordColor("", rp.ThemeColor, rp.ThemeTint, rp.ThemeShade, effTh); ok {
 			rp.Color = c
 			rp.HasColor = true
+		} else {
+			spec := dmlColorSpec{Kind: dmlColorScheme, Scheme: rp.ThemeColor}
+			if c, ok := effTh.resolveColor(spec, clrMap, nil); ok {
+				rp.Color = c
+				rp.HasColor = true
+			}
 		}
 	}
 	if rp.HighlightSpec.Kind != dmlColorNone {
@@ -2651,10 +2774,22 @@ func ommlApplyThemeToRunProps(rp *ommlRunProps, theme *themeData, clrMap map[str
 		}
 	}
 	if rp.RawFontFamily != "" {
-		rp.FontFamily = ommlResolveThemeFontAlias(rp.RawFontFamily, theme)
-	} else if strings.HasPrefix(rp.FontFamily, "+") {
-		rp.FontFamily = ommlResolveThemeFontAlias(rp.FontFamily, theme)
+		rp.FontFamily = ommlResolveThemeFontAlias(rp.RawFontFamily, effTh)
+	} else if rp.FontFamily != "" {
+		rp.FontFamily = ommlResolveThemeFontAlias(rp.FontFamily, effTh)
 	}
+}
+
+// ommlBindThemeNode 为OMML语法树克隆并绑定指定文档主题字体与配色方案（零副作用修改原节点）
+// 入参: n 源OMML节点指针, theme 文档主题数据
+// 返回: *ommlNode 绑定主题后的OMML节点指针
+func ommlBindThemeNode(n *ommlNode, theme *themeData) *ommlNode {
+	if n == nil || theme == nil {
+		return n
+	}
+	cp := ommlCloneNode(n)
+	ommlResolveNodeTheme(cp, theme, nil)
+	return cp
 }
 
 // ommlResolveNodeTheme 递归将OMML语法树中的所有颜色修饰链与主题字体别名按真实主题与clrMap求值
@@ -6582,7 +6717,7 @@ func layoutOMMLDelim(n *ommlNode, ctx ommlLayoutCtx) ommlBoxLayout {
 }
 
 // ommlResolveRuleSpacing 按OMML的rSpRule或cGpRule规则计算实际行距或列间隙(pt)
-// 入参: hasRule 是否显式指定规则, rule 规则编号(0..4), val 关联数值, defGap 默认单倍间距, fontSize 当前字号
+// 入参: hasRule 是否显式指定规则, rule 规则编号(0..4), val 关联数值, defGap 默认单倍间距, fontSize 当前字号, valIsTwips 关联数值是否以twips为单位
 // 返回: float64 计算后的间距(pt)
 func ommlResolveRuleSpacing(hasRule bool, rule int, val, defGap, fontSize float64, valIsTwips bool) float64 {
 	if !isFiniteFloat(defGap) || defGap < 0 {
@@ -7420,6 +7555,11 @@ func (m *MathFormula) PlainText() string {
 func (m *MathFormula) MarshalXMLBytes() ([]byte, error) {
 	if m == nil {
 		return nil, ErrNilArgument
+	}
+	if len(m.RawXML) > 0 && !(m.node != nil && (bytes.Equal(m.RawXML, m.parsedRaw) || bytes.Equal(m.RawXML, m.origRawXML))) {
+		if _, err := parseOMMLBytesStrict(m.RawXML); err != nil {
+			return nil, err
+		}
 	}
 	if n := m.resolvedNode(); n != nil {
 		if m.Display {

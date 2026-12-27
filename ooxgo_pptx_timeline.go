@@ -430,6 +430,27 @@ func pptxInheritPlaceholderAnimations(animations []SlideAnimation, buildList []S
 	return animations, buildList
 }
 
+// timelineParseRepeatCount 按ECMA-376千分比整数与浮点/indefinite规则解析repeatCount重复次数
+// 入参: raw 原始repeatCount属性字符串
+// 返回: float64 有效重复次数, bool 是否为无限重复
+func timelineParseRepeatCount(raw string) (float64, bool) {
+	rcStr := strings.TrimSpace(raw)
+	if rcStr == "" {
+		return 1.0, false
+	}
+	if strings.EqualFold(rcStr, "indefinite") {
+		return 1.0, true
+	}
+	v, err := strconv.ParseFloat(rcStr, 64)
+	if err != nil || !isFiniteFloat(v) || v <= 0 {
+		return 1.0, false
+	}
+	if !strings.ContainsAny(rcStr, ".eE") && v >= 100.0 {
+		v /= 1000.0
+	}
+	return v, false
+}
+
 // CompileSlideTimeline 将单张幻灯片的结构化动画、构建配置与切换配置编译为扁平有序的SlideTimeline时间轴模型
 // 入参: slide 幻灯片模型指针
 // 返回: *SlideTimeline 已编译动态时间轴模型
@@ -542,6 +563,14 @@ func CompileSlideTimeline(slide *Slide) *SlideTimeline {
 			}
 		}
 		delayMs := math.Max(float64(anim.DelayMs), 0)
+		repCount, repIndef := timelineParseRepeatCount(anim.RepeatCount)
+		effDurMs := durMs
+		if anim.AutoReverse {
+			effDurMs *= 2.0
+		}
+		if !repIndef && repCount > 0 {
+			effDurMs *= repCount
+		}
 		isTrig := anim.TriggerShapeID > 0 || anim.TriggerBookmark != "" || strings.EqualFold(strings.TrimSpace(anim.TriggerEvent), "onMediaBookmark")
 		trackIdx := len(tl.Tracks)
 		assignedStep := -1
@@ -568,7 +597,7 @@ func CompileSlideTimeline(slide *Slide) *SlideTimeline {
 			hasAnyMain = true
 			assignedStep = curStep
 			stepLastStart[curStep] = startOff
-			endOff := startOff + durMs
+			endOff := startOff + effDurMs
 			if endOff > stepCursor[curStep] {
 				stepCursor[curStep] = endOff
 			}
@@ -614,19 +643,6 @@ func CompileSlideTimeline(slide *Slide) *SlideTimeline {
 			st := ensureStep(assignedStep)
 			st.AutoAdvance = true
 			st.AdvanceMs = float64(advAutoMs)
-		}
-		repCount := 1.0
-		repIndef := false
-		rcStr := strings.TrimSpace(anim.RepeatCount)
-		if strings.EqualFold(rcStr, "indefinite") {
-			repIndef = true
-		} else if rcStr != "" {
-			if v, err := strconv.ParseFloat(rcStr, 64); err == nil && v > 0 {
-				if v > 1000 {
-					v /= 1000.0
-				}
-				repCount = v
-			}
 		}
 		motionPath := strings.TrimSpace(anim.PathData)
 		if motionPath == "" && cls == "path" {
@@ -1102,10 +1118,12 @@ func EvaluateSlideTransition(fromScene, toScene *PageScene, tr *SlideTransition,
 	}
 	trType := "fade"
 	if tr != nil {
-		if strings.TrimSpace(tr.Type) != "" {
-			trType = strings.ToLower(strings.TrimSpace(tr.Type))
-		} else if strings.TrimSpace(tr.Preset) != "" {
-			trType = strings.ToLower(strings.TrimSpace(tr.Preset))
+		rawType := strings.ToLower(strings.TrimSpace(tr.Type))
+		rawPreset := strings.ToLower(strings.TrimSpace(tr.Preset))
+		if (rawType == "" || rawType == "prsttrans" || rawType == "p15:prsttrans") && rawPreset != "" {
+			trType = rawPreset
+		} else if rawType != "" {
+			trType = rawType
 		}
 	}
 	if trType == "morph" {
@@ -1220,7 +1238,43 @@ func EvaluateSlideTransition(fromScene, toScene *PageScene, tr *SlideTransition,
 		appendSceneLayer(out, fromCP, gfxgo.Identity(), 1.0, nil)
 		appendSceneLayer(out, toCP, m, p, nil)
 		return out
-	case "wipe", "blinds", "checker", "checkerboard", "comb", "strips", "wedge", "wheel", "circle", "diamond", "plus", "split", "box", "randombar":
+	case "pagecurlsingle", "pagecurldouble", "peeloff":
+		wipeDir := dir
+		if wipeDir == "" {
+			wipeDir = "l"
+		}
+		clipPath := timelineBuildFilterClipPath("wipe", wipeDir, p, pageRect, false)
+		appendSceneLayer(out, fromCP, gfxgo.Identity(), 1.0, nil)
+		appendSceneLayer(out, toCP, gfxgo.Identity(), 1.0, &clipPath)
+		return out
+	case "curtains", "doors", "window":
+		filterDir := "outVertical"
+		if dir == "horz" || dir == "horizontal" {
+			filterDir = "outHorizontal"
+		}
+		clipPath := timelineBuildFilterClipPath("barn", filterDir, p, pageRect, false)
+		appendSceneLayer(out, fromCP, gfxgo.Identity(), 1.0, nil)
+		appendSceneLayer(out, toCP, gfxgo.Identity(), 1.0, &clipPath)
+		return out
+	case "drape", "fallover", "wind", "airplane", "origami", "pan", "conveyor", "gallery":
+		slideDir := dir
+		if slideDir == "" {
+			if trType == "fallover" {
+				slideDir = "d"
+			} else {
+				slideDir = "l"
+			}
+		}
+		fx, fy, tx, ty := timelineSlideVector(slideDir, w, h, p)
+		appendSceneLayer(out, fromCP, gfxgo.Translate(fx, fy), 1.0-p*0.35, nil)
+		appendSceneLayer(out, toCP, gfxgo.Translate(tx, ty), 1.0, nil)
+		return out
+	case "crush", "fracture", "shred", "vortex", "honeycomb", "glitter", "dissolve", "prestige":
+		clipPath := timelineBuildFilterClipPath("checkerboard", dir, p, pageRect, false)
+		appendSceneLayer(out, fromCP, gfxgo.Identity(), 1.0, nil)
+		appendSceneLayer(out, toCP, gfxgo.Identity(), 1.0, &clipPath)
+		return out
+	case "wipe", "blinds", "checker", "checkerboard", "comb", "strips", "wedge", "wheel", "wheelreverse", "circle", "diamond", "plus", "split", "box", "randombar":
 		filterName := trType
 		filterDir := dir
 		if filterName == "checker" {
@@ -1228,6 +1282,9 @@ func EvaluateSlideTransition(fromScene, toScene *PageScene, tr *SlideTransition,
 		}
 		if filterName == "comb" {
 			filterName = "blinds"
+		}
+		if filterName == "wheelreverse" {
+			filterName = "wheel"
 		}
 		if filterName == "split" {
 			filterName = "barn"
@@ -2187,7 +2244,11 @@ func timelineEvalTrackProgress(tr TimelineTrack, localMs float64) (float64, bool
 	if !isFiniteFloat(cycles) || cycles <= 0 {
 		cycles = 1.0
 	}
-	rawCycles := localMs / dur
+	cycleDur := dur
+	if tr.AutoReverse {
+		cycleDur *= 2.0
+	}
+	rawCycles := localMs / cycleDur
 	if !isFiniteFloat(rawCycles) {
 		return 1.0, true
 	}
@@ -3308,6 +3369,32 @@ func (r *Reader) ExpandSlideBuildSteps(ctx context.Context, slideIndex int) ([]*
 		frames[i] = clonePageSceneForPublic(fr, true, materialize, r.clonePublicFontData)
 	}
 	return frames, nil
+}
+
+// SlideTimeline 编译并返回内存Presentation中指定0基幻灯片索引的动态时间轴模型
+// 入参: slideIdx 0基幻灯片索引
+// 返回: *SlideTimeline 已编译动态时间轴, error 参数为空或越界错误
+func (p *Presentation) SlideTimeline(slideIdx int) (*SlideTimeline, error) {
+	return p.SlideTimelineContext(context.Background(), slideIdx)
+}
+
+// SlideTimelineContext 携带上下文编译并返回内存Presentation中指定0基幻灯片索引的动态时间轴模型
+// 入参: ctx 取消上下文，nil采用Background, slideIdx 0基幻灯片索引
+// 返回: *SlideTimeline 已编译动态时间轴, error 取消、参数为空或越界错误
+func (p *Presentation) SlideTimelineContext(ctx context.Context, slideIdx int) (*SlideTimeline, error) {
+	if p == nil {
+		return nil, ErrNilArgument
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if slideIdx < 0 || slideIdx >= len(p.Slides) {
+		return nil, fmt.Errorf("%w: slide index %d out of [0,%d)", ErrOutOfRange, slideIdx, len(p.Slides))
+	}
+	return CompileSlideTimeline(p.Slides[slideIdx]), nil
 }
 
 // ExpandSlideBuildSteps 将内存Presentation中指定0基幻灯片的点击构建步骤展开为多帧静态PageScene切片

@@ -192,10 +192,10 @@ type docxFormulaGridCtx struct {
 // 返回: bool 是否支持该命名空间
 func docxMCSupports(prefix, uri string) bool {
 	if uri != "" {
-		return mcKnownSupportedURIs[uri]
+		return mceIsUnderstoodNS(uri, nil)
 	}
 	switch strings.ToLower(prefix) {
-	case "w", "w14", "w15", "wp", "wp14", "wps", "wpg", "wpc", "a", "a14", "asvg", "pic", "c", "cx", "dgm", "m", "v", "o", "w10":
+	case "w", "w14", "w15", "w16", "w16se", "w16cid", "w16cex", "wp", "wp14", "wps", "wpg", "wpc", "a", "a14", "a15", "a16", "asvg", "pic", "c", "c14", "c15", "c16", "cx", "cx1", "dgm", "m", "v", "o", "w10":
 		return true
 	}
 	return false
@@ -3993,8 +3993,25 @@ func docxEvalTableFormulaExprWithGridsDepth(expr string, grid [][]string, curR, 
 		}
 		if (s[pos] >= '0' && s[pos] <= '9') || s[pos] == '.' {
 			st := pos
+			hasDigit := false
 			for pos < len(s) && ((s[pos] >= '0' && s[pos] <= '9') || s[pos] == '.') {
+				if s[pos] >= '0' && s[pos] <= '9' {
+					hasDigit = true
+				}
 				pos++
+			}
+			if hasDigit && pos < len(s) && (s[pos] == 'e' || s[pos] == 'E') {
+				ep := pos + 1
+				if ep < len(s) && (s[ep] == '+' || s[ep] == '-') {
+					ep++
+				}
+				expDigits := ep
+				for expDigits < len(s) && s[expDigits] >= '0' && s[expDigits] <= '9' {
+					expDigits++
+				}
+				if expDigits > ep {
+					pos = expDigits
+				}
 			}
 			v, err := strconv.ParseFloat(s[st:pos], 64)
 			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
@@ -4199,9 +4216,9 @@ func docxEvalTableFormulaExprWithGridsDepth(expr string, grid [][]string, curR, 
 		cond := false
 		switch op {
 		case "=", "==":
-			cond = math.Abs(v-rhs) < 1e-9
+			cond = v == rhs
 		case "<>", "!=":
-			cond = math.Abs(v-rhs) >= 1e-9
+			cond = v != rhs
 		case "<":
 			cond = v < rhs
 		case "<=":
@@ -4720,6 +4737,7 @@ func docxEvalDocumentFormulasContext(ctx context.Context, d *WordDocument, bmTex
 	bmGrids := make(map[string][][]string)
 	var nodes []docxFormulaNode
 	var collectBlocks func(blks []WordBlock, tblIdx, curR, curC, numRows, numCols int)
+	var collectRuns func(p *WordParagraph, runs []WordRun, tblIdx, curR, curC, numRows, numCols int)
 	var collectShape func(sh *WordShape)
 	collectShape = func(sh *WordShape) {
 		if sh == nil || (ctx != nil && ctx.Err() != nil) {
@@ -4732,85 +4750,62 @@ func docxEvalDocumentFormulasContext(ctx context.Context, d *WordDocument, bmTex
 			collectShape(sh.Children[ci])
 		}
 	}
+	collectRuns = func(p *WordParagraph, runs []WordRun, tblIdx, curR, curC, numRows, numCols int) {
+		for ri := range runs {
+			r := &runs[ri]
+			if strings.HasPrefix(strings.TrimSpace(r.FieldInstr), "=") {
+				expr, numFmt, textFmt := docxSplitFormulaExpr(r.FieldInstr)
+				if expr != "" {
+					if textFmt == "" {
+						textFmt = r.FieldFormat
+					}
+					cDeps, vDeps := docxExtractFormulaDepsContext(ctx, expr, numRows, numCols, curR, curC)
+					bms := append([]string(nil), p.Bookmarks...)
+					bms = append(bms, r.BookmarkNames...)
+					nodes = append(nodes, docxFormulaNode{
+						tblIdx:    tblIdx,
+						row:       curR,
+						col:       curC,
+						run:       r,
+						expr:      expr,
+						numFmt:    numFmt,
+						textFmt:   textFmt,
+						bookmarks: bms,
+						cellDeps:  cDeps,
+						varDeps:   vDeps,
+					})
+				}
+			}
+			if r.Shape != nil {
+				collectShape(r.Shape)
+			}
+			if r.VML != nil && len(r.VML.textBoxes) > 0 {
+				keys := make([]string, 0, len(r.VML.textBoxes))
+				for k := range r.VML.textBoxes {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					collectBlocks(r.VML.textBoxes[k], -1, -1, -1, 0, 0)
+				}
+			}
+			if r.SDT != nil && len(r.SDT.Runs) > 0 {
+				collectRuns(p, r.SDT.Runs, tblIdx, curR, curC, numRows, numCols)
+			}
+		}
+	}
 	collectBlocks = func(blks []WordBlock, tblIdx, curR, curC, numRows, numCols int) {
 		for i := range blks {
 			if ctx != nil && ctx.Err() != nil {
 				return
 			}
 			blk := &blks[i]
-			switch blk.Kind {
+			switch docxNormalizedBlockKind(*blk) {
 			case "paragraph":
 				if blk.Paragraph == nil {
 					continue
 				}
-				p := blk.Paragraph
-				for ri := range p.Runs {
-					r := &p.Runs[ri]
-					if strings.HasPrefix(strings.TrimSpace(r.FieldInstr), "=") {
-						expr, numFmt, textFmt := docxSplitFormulaExpr(r.FieldInstr)
-						if expr != "" {
-							if textFmt == "" {
-								textFmt = r.FieldFormat
-							}
-							cDeps, vDeps := docxExtractFormulaDepsContext(ctx, expr, numRows, numCols, curR, curC)
-							bms := append([]string(nil), p.Bookmarks...)
-							bms = append(bms, r.BookmarkNames...)
-							nodes = append(nodes, docxFormulaNode{
-								tblIdx:    tblIdx,
-								row:       curR,
-								col:       curC,
-								run:       r,
-								expr:      expr,
-								numFmt:    numFmt,
-								textFmt:   textFmt,
-								bookmarks: bms,
-								cellDeps:  cDeps,
-								varDeps:   vDeps,
-							})
-						}
-					}
-					if r.Shape != nil {
-						collectShape(r.Shape)
-					}
-					if r.VML != nil && len(r.VML.textBoxes) > 0 {
-						keys := make([]string, 0, len(r.VML.textBoxes))
-						for k := range r.VML.textBoxes {
-							keys = append(keys, k)
-						}
-						sort.Strings(keys)
-						for _, k := range keys {
-							collectBlocks(r.VML.textBoxes[k], -1, -1, -1, 0, 0)
-						}
-					}
-					if r.SDT != nil {
-						for sri := range r.SDT.Runs {
-							sr := &r.SDT.Runs[sri]
-							if strings.HasPrefix(strings.TrimSpace(sr.FieldInstr), "=") {
-								expr, numFmt, textFmt := docxSplitFormulaExpr(sr.FieldInstr)
-								if expr != "" {
-									if textFmt == "" {
-										textFmt = sr.FieldFormat
-									}
-									cDeps, vDeps := docxExtractFormulaDepsContext(ctx, expr, numRows, numCols, curR, curC)
-									bms := append([]string(nil), p.Bookmarks...)
-									bms = append(bms, sr.BookmarkNames...)
-									nodes = append(nodes, docxFormulaNode{
-										tblIdx:    tblIdx,
-										row:       curR,
-										col:       curC,
-										run:       sr,
-										expr:      expr,
-										numFmt:    numFmt,
-										textFmt:   textFmt,
-										bookmarks: bms,
-										cellDeps:  cDeps,
-										varDeps:   vDeps,
-									})
-								}
-							}
-						}
-					}
-				}
+				collectRuns(blk.Paragraph, blk.Paragraph.Runs, tblIdx, curR, curC, numRows, numCols)
 			case "table":
 				if blk.Table == nil {
 					continue
@@ -4826,7 +4821,7 @@ func docxEvalDocumentFormulasContext(ctx context.Context, d *WordDocument, bmTex
 						cell := &blk.Table.Rows[ri].Cells[ci]
 						span := max(docxClampGridCount(cell.ColSpan, colCap), 1)
 						for _, cblk := range cell.Blocks {
-							if cblk.Kind == "paragraph" && cblk.Paragraph != nil {
+							if docxNormalizedBlockKind(cblk) == "paragraph" && cblk.Paragraph != nil {
 								for _, bm := range cblk.Paragraph.Bookmarks {
 									if bm != "" {
 										bmGrids[strings.ToLower(strings.TrimSpace(bm))] = grid
@@ -4879,6 +4874,11 @@ func docxEvalDocumentFormulasContext(ctx context.Context, d *WordDocument, bmTex
 	}
 	for i := range d.Comments {
 		collectBlocks(d.Comments[i].Blocks, -1, -1, -1, 0, 0)
+	}
+	for _, extra := range []*[]WordBlock{&d.FootnoteSeparator, &d.FootnoteContSeparator, &d.FootnoteContNotice, &d.EndnoteSeparator, &d.EndnoteContSeparator, &d.EndnoteContNotice} {
+		if len(*extra) > 0 {
+			collectBlocks(*extra, -1, -1, -1, 0, 0)
+		}
 	}
 	docxEvalFormulaNodesTopoWithBMGrids(grids, bmGrids, nodes, vars, bmTexts)
 }
@@ -6950,9 +6950,9 @@ func (p *docxParser) loadEndnotes() []WordNote {
 // 入参: part 注释部件路径, itemTag 条目元素本地名, explicitRel 是否由关系显式声明
 // 返回: []WordNote 解析后的注释条目切片
 func (p *docxParser) parseNotesPart(part, itemTag string, explicitRel bool) []WordNote {
-	data, err := p.pkg.readPart(part)
+	data, err := p.readXMLPartMCE(part)
 	if err != nil {
-		if explicitRel {
+		if explicitRel && p.mceErr == nil {
 			p.recordStrictErr(fmt.Errorf("strict missing referenced notes part %q: %w", part, err))
 		}
 		return nil
@@ -7053,9 +7053,9 @@ func (p *docxParser) loadComments() []WordComment {
 	if part == "" {
 		return nil
 	}
-	data, err := p.pkg.readPart(part)
+	data, err := p.readXMLPartMCE(part)
 	if err != nil {
-		if explicitRel {
+		if explicitRel && p.mceErr == nil {
 			p.recordStrictErr(fmt.Errorf("strict missing referenced comments part %q: %w", part, err))
 		}
 		return nil
@@ -7110,7 +7110,7 @@ func (p *docxParser) loadComments() []WordComment {
 	}
 	exByPara := make(map[string]commentExMeta)
 	if extPart != "" {
-		if exData, rerr := p.pkg.readPart(extPart); rerr == nil && len(exData) > 0 {
+		if exData, rerr := p.readXMLPartMCE(extPart); rerr == nil && len(exData) > 0 {
 			exSc := newXMLScanner(exData)
 			for exSc.next() {
 				if (exSc.kind == xmlStart || exSc.kind == xmlSelfClose) && exSc.isLocal("commentEx") {
@@ -7146,7 +7146,7 @@ func (p *docxParser) loadComments() []WordComment {
 	}
 	durableByPara := make(map[string]string)
 	if idsPart != "" {
-		if idData, rerr := p.pkg.readPart(idsPart); rerr == nil && len(idData) > 0 {
+		if idData, rerr := p.readXMLPartMCE(idsPart); rerr == nil && len(idData) > 0 {
 			idSc := newXMLScanner(idData)
 			for idSc.next() {
 				if (idSc.kind == xmlStart || idSc.kind == xmlSelfClose) && idSc.isLocal("commentId") {
@@ -7180,7 +7180,7 @@ func (p *docxParser) loadComments() []WordComment {
 	cexByDurable := make(map[string]commentCexMeta)
 	var cexList []commentCexMeta
 	if cexPart != "" {
-		if cexData, rerr := p.pkg.readPart(cexPart); rerr == nil && len(cexData) > 0 {
+		if cexData, rerr := p.readXMLPartMCE(cexPart); rerr == nil && len(cexData) > 0 {
 			cexSc := newXMLScanner(cexData)
 			for cexSc.next() {
 				if (cexSc.kind == xmlStart || cexSc.kind == xmlSelfClose) && cexSc.isLocal("commentExtensible") {
@@ -7275,7 +7275,7 @@ func (p *docxParser) loadPeople() []WordPerson {
 	if peoplePart == "" {
 		return nil
 	}
-	pData, err := p.pkg.readPart(peoplePart)
+	pData, err := p.readXMLPartMCE(peoplePart)
 	if err != nil || len(pData) == 0 {
 		return nil
 	}
@@ -7536,7 +7536,7 @@ func (p *docxParser) parsePictElement(sc *xmlScanner, part string) *WordVML {
 			break
 		}
 	}
-	shapes := parseVMLSubtree(vmlSc, "pict")
+	shapes := parseVMLSubtreeWithTypes(vmlSc, "pict", p.vmlTypesForPart(part))
 	if len(shapes) == 0 {
 		return &WordVML{
 			PartPath: part,
@@ -7618,7 +7618,7 @@ func (p *docxParser) parseObjectElement(sc *xmlScanner, part string) *WordVML {
 			break
 		}
 	}
-	shapes := parseVMLSubtree(vmlSc, "object")
+	shapes := parseVMLSubtreeWithTypes(vmlSc, "object", p.vmlTypesForPart(part))
 	if len(shapes) > 0 {
 		v := p.buildWordVML(shapes, part, true, progID)
 		v.RawXML = raw
@@ -8886,11 +8886,22 @@ func (p *docxParser) evalFieldInstruction(rawInstr, cachedResult string) (text s
 	case "SECTION":
 		return docxFieldSectionToken, "", true, trimmedRaw, fmtSw
 	case "HYPERLINK":
-		if anchor, ok := fp.switches[`\l`]; ok && anchor != "" {
-			return "", "#" + anchor, false, "", ""
-		}
+		base := ""
 		if len(fp.args) > 0 {
-			return "", fp.args[0], false, "", ""
+			base = strings.TrimSpace(fp.args[0])
+		}
+		anchor := strings.TrimSpace(fp.switches[`\l`])
+		if base != "" && anchor != "" {
+			if !strings.Contains(base, "#") {
+				return "", base + "#" + strings.TrimPrefix(anchor, "#"), false, "", ""
+			}
+			return "", base, false, "", ""
+		}
+		if anchor != "" {
+			return "", "#" + strings.TrimPrefix(anchor, "#"), false, "", ""
+		}
+		if base != "" {
+			return "", base, false, "", ""
 		}
 		return "", "", false, "", ""
 	case "PAGEREF":
@@ -9147,6 +9158,20 @@ func (p *docxParser) evalFieldInstruction(rawInstr, cachedResult string) (text s
 	case "SEQ":
 		if len(fp.args) > 0 {
 			name := strings.ToLower(fp.args[0])
+			if len(fp.args) >= 2 && strings.TrimSpace(fp.args[1]) != "" {
+				if _, hide := fp.switches[`\h`]; hide {
+					return "", "", true, trimmedRaw, fmtSw
+				}
+				bmKey := strings.ToLower(strings.TrimSpace(fp.args[1]))
+				if p.seqBookmarkVal != nil {
+					if bmMap := p.seqBookmarkVal[name]; bmMap != nil {
+						if v, ok := bmMap[bmKey]; ok {
+							return docxFormatFieldNumberWithPic(v, fp.switches[`\#`], fmtSw, ""), "", true, trimmedRaw, fmtSw
+						}
+					}
+				}
+				return "", "", false, trimmedRaw, fmtSw
+			}
 			if sv, hasS := fp.switches[`\s`]; hasS {
 				if lvl, err := strconv.Atoi(strings.TrimSpace(sv)); err == nil && lvl >= 1 && lvl <= 9 {
 					if p.seqHeadingSnap == nil {
@@ -9180,6 +9205,19 @@ func (p *docxParser) evalFieldInstruction(rawInstr, cachedResult string) (text s
 			} else {
 				p.seqCounters[name]++
 			}
+			if len(p.activeBookmarks) > 0 {
+				if p.seqBookmarkVal == nil {
+					p.seqBookmarkVal = make(map[string]map[string]int)
+				}
+				if p.seqBookmarkVal[name] == nil {
+					p.seqBookmarkVal[name] = make(map[string]int)
+				}
+				for _, bmName := range p.activeBookmarks {
+					if bmKey := strings.ToLower(strings.TrimSpace(bmName)); bmKey != "" {
+						p.seqBookmarkVal[name][bmKey] = p.seqCounters[name]
+					}
+				}
+			}
 			if _, hide := fp.switches[`\h`]; hide {
 				return "", "", true, trimmedRaw, fmtSw
 			}
@@ -9207,7 +9245,20 @@ func (p *docxParser) evalFieldInstruction(rawInstr, cachedResult string) (text s
 		return "", "", false, trimmedRaw, fmtSw
 	case "IF":
 		normIf := docxNormalizeDynamicFieldExpr(trimmedRaw)
-		if strings.Contains(normIf, docxFieldPageToken) ||
+		hasNestedDateTime := false
+		for bi := 0; bi < len(normIf); bi++ {
+			if normIf[bi] == '{' {
+				if endB := docxFindMatchingBrace(normIf, bi); endB > bi {
+					subCmd := docxParseFieldInstruction(strings.TrimSpace(normIf[bi+1 : endB])).cmd
+					if subCmd == "DATE" || subCmd == "TIME" {
+						hasNestedDateTime = true
+						break
+					}
+				}
+			}
+		}
+		if hasNestedDateTime ||
+			strings.Contains(normIf, docxFieldPageToken) ||
 			strings.Contains(normIf, docxFieldNumPagesToken) ||
 			strings.Contains(normIf, docxFieldNumWordsToken) ||
 			strings.Contains(normIf, docxFieldNumCharsToken) ||
@@ -9830,7 +9881,7 @@ func (e *docxLayoutEngine) measureBlocksNaturalWidth(blocks []WordBlock) float64
 			}
 			if p.MathPara != nil && p.MathPara.node != nil && len(p.Runs) == 0 {
 				mSz, mClr := e.paragraphDefaultMathStyle(p)
-				mw, _, _ := measureOMMLWithPropsMaxWidth(p.MathPara.node, e.fonts, mSz, mClr, 4000.0, e.doc.MathProperties)
+				mw, _, _ := measureOMMLWithPropsMaxWidth(e.resolveOMMLNode(p.MathPara.node), e.fonts, mSz, mClr, 4000.0, e.doc.MathProperties)
 				if tot := mw + indL + indR + bdrExtra; tot > maxW {
 					maxW = tot
 				}
@@ -10211,10 +10262,12 @@ func (e *docxLayoutEngine) flushLinkedTextBoxes() {
 		}
 		vertUsed := false
 		vertRem := flatBlocks
+		prevCurPage := e.curPage
 		for _, sl := range slots {
 			if sl.page == nil {
 				break
 			}
+			e.curPage = sl.page
 			effW := math.Max(8.0, sl.innerW)
 			if sl.textWrap == "none" {
 				effW = math.Max(effW, 4000.0)
@@ -10233,8 +10286,8 @@ func (e *docxLayoutEngine) flushLinkedTextBoxes() {
 				take := 0
 				for take < len(vertRem) {
 					cand := vertRem[:take+1]
-					vh, ve, vl := e.layoutVerticalBlocks(cand, effW, maxH, tv)
-					if take > 0 && vh > maxH+1.0 {
+					vh, vOver, ve, vl := e.layoutVerticalBlocksEx(cand, effW, maxH, tv)
+					if take > 0 && (vOver || vh > maxH+1.0) {
 						break
 					}
 					tH, tElems, tLinks = vh, ve, vl
@@ -10242,7 +10295,7 @@ func (e *docxLayoutEngine) flushLinkedTextBoxes() {
 				}
 				if take == 0 {
 					take = 1
-					tH, tElems, tLinks = e.layoutVerticalBlocks(vertRem[:1], effW, maxH, tv)
+					tH, _, tElems, tLinks = e.layoutVerticalBlocksEx(vertRem[:1], effW, maxH, tv)
 				}
 				vertRem = vertRem[take:]
 			} else {
@@ -10290,8 +10343,17 @@ func (e *docxLayoutEngine) flushLinkedTextBoxes() {
 					}
 				}
 				if sl.rotation != 0 {
+					cloned := e.translateElementsForPage(sl.page, tElems, 0, 0, false)
+					for _, el := range cloned {
+						if el.Kind == SceneElementText && el.Text != nil {
+							if rec, ok := sl.page.dynamicTexts[el.Text]; ok {
+								rec.refY += sl.y + sl.innerY + vOff
+								e.registerDynamicText(sl.page, el.Text, rec)
+							}
+						}
+					}
 					rotMat := gfxgo.Translate(sl.x+sl.w*0.5, sl.y+sl.h*0.5).Mul(gfxgo.Rotate(sl.rotation * math.Pi / 180.0)).Mul(gfxgo.Translate(-sl.w*0.5+sl.innerX, -sl.h*0.5+sl.innerY+vOff))
-					placed = docxTransformElementsMatrix(tElems, rotMat)
+					placed = docxTransformElementsMatrix(cloned, rotMat)
 					for _, lk := range tLinks {
 						lk.Bounds = lk.Bounds.Transform(rotMat)
 						placedLinks = append(placedLinks, lk)
@@ -10320,6 +10382,7 @@ func (e *docxLayoutEngine) flushLinkedTextBoxes() {
 			}
 			sl.page.hasContent = true
 		}
+		e.curPage = prevCurPage
 	}
 }
 
@@ -10418,9 +10481,30 @@ func (e *docxLayoutEngine) measureVerticalBlocksHeight(blocks []WordBlock, width
 // 入参: blocks 待排版块切片, width 容器可用宽度，单位pt, height 容器可用高度，单位pt, dir 竖排方向标识
 // 返回: float64 实际占用高度，单位pt, []SceneElement 排版场景元素切片, []SceneLink 排版超链接切片
 func (e *docxLayoutEngine) layoutVerticalBlocks(blocks []WordBlock, width, height float64, dir string) (float64, []SceneElement, []SceneLink) {
+	h, _, elems, links := e.layoutVerticalBlocksEx(blocks, width, height, dir)
+	return h, elems, links
+}
+
+// layoutVerticalBlocksEx 执行竖排排版并返回水平列方向是否溢出标志及固定容器越界裁剪保护
+// 入参: blocks 待排版块切片, width 容器可用宽度，单位pt, height 容器可用高度，单位pt, dir 竖排方向标识
+// 返回: float64 实际占用高度，单位pt, bool 列方向是否超出容器宽度, []SceneElement 排版场景元素切片, []SceneLink 排版超链接切片
+func (e *docxLayoutEngine) layoutVerticalBlocksEx(blocks []WordBlock, width, height float64, dir string) (float64, bool, []SceneElement, []SceneLink) {
 	autoHeight := height <= 0
 	if autoHeight {
 		height = e.measureVerticalBlocksHeight(blocks, width, dir)
+	}
+	clipToBox := func(elems []SceneElement, w, h float64) []SceneElement {
+		if len(elems) == 0 || w <= 0 || h <= 0 {
+			return elems
+		}
+		out := make([]SceneElement, 0, len(elems)+2)
+		out = append(out, SceneElement{
+			Kind: SceneElementClipPush,
+			Clip: &SceneClip{Path: docxRectPath(gfxgo.RectXYWH(0, 0, w, h)), Rule: gfxgo.FillNonZero},
+		})
+		out = append(out, elems...)
+		out = append(out, SceneElement{Kind: SceneElementClipPop})
+		return out
 	}
 	d := strings.ToLower(strings.TrimSpace(dir))
 	if d == "btlr" || d == "vert270" {
@@ -10433,14 +10517,18 @@ func (e *docxLayoutEngine) layoutVerticalBlocks(blocks []WordBlock, width, heigh
 				th, elems, links, _ = e.layoutConstrainedBlocks(blocks, targetH, "", 0, 0)
 			}
 		}
+		overflow := !autoHeight && width > 0 && th > width+0.5
 		mat := gfxgo.Translate(0, targetH).Mul(gfxgo.Rotate(-math.Pi * 0.5))
 		rotElems := docxTransformElementsMatrix(elems, mat)
+		if overflow {
+			rotElems = clipToBox(rotElems, width, targetH)
+		}
 		var rotLinks []SceneLink
 		for _, lk := range links {
 			lk.Bounds = lk.Bounds.Transform(mat)
 			rotLinks = append(rotLinks, lk)
 		}
-		return targetH, rotElems, rotLinks
+		return targetH, overflow, rotElems, rotLinks
 	}
 	if d == "vert" {
 		targetH := math.Max(height, 24.0)
@@ -10452,14 +10540,18 @@ func (e *docxLayoutEngine) layoutVerticalBlocks(blocks []WordBlock, width, heigh
 				th, elems, links, _ = e.layoutConstrainedBlocks(blocks, targetH, "", 0, 0)
 			}
 		}
+		overflow := !autoHeight && width > 0 && th > width+0.5
 		mat := gfxgo.Translate(width, 0).Mul(gfxgo.Rotate(math.Pi * 0.5))
 		rotElems := docxTransformElementsMatrix(elems, mat)
+		if overflow {
+			rotElems = clipToBox(rotElems, width, targetH)
+		}
 		var rotLinks []SceneLink
 		for _, lk := range links {
 			lk.Bounds = lk.Bounds.Transform(mat)
 			rotLinks = append(rotLinks, lk)
 		}
-		return targetH, rotElems, rotLinks
+		return targetH, overflow, rotElems, rotLinks
 	}
 	isLR := d == "lrtbv"
 	vMode := "eaVert"
@@ -10499,8 +10591,10 @@ func (e *docxLayoutEngine) layoutVerticalBlocks(blocks []WordBlock, width, heigh
 	var out []SceneElement
 	var links []SceneLink
 	colX := width
+	rawColX := width
 	if isLR {
 		colX = 0
+		rawColX = 0
 	}
 	maxUsedH := 0.0
 	prevAfter := 0.0
@@ -10510,6 +10604,7 @@ func (e *docxLayoutEngine) layoutVerticalBlocks(blocks []WordBlock, width, heigh
 			tblColW := math.Max(th, 24.0)
 			if isLR {
 				colX += prevAfter
+				rawColX += prevAfter
 				mat := gfxgo.Translate(colX+tblColW, 0).Mul(gfxgo.Rotate(math.Pi * 0.5))
 				out = append(out, docxTransformElementsMatrix(te, mat)...)
 				for _, lk := range tl {
@@ -10517,7 +10612,9 @@ func (e *docxLayoutEngine) layoutVerticalBlocks(blocks []WordBlock, width, heigh
 					links = append(links, lk)
 				}
 				colX += tblColW
+				rawColX += tblColW
 			} else {
+				rawColX -= tblColW + prevAfter
 				colX -= tblColW + prevAfter
 				if colX < 0 {
 					colX = 0
@@ -10584,26 +10681,31 @@ func (e *docxLayoutEngine) layoutVerticalBlocks(blocks []WordBlock, width, heigh
 		gap := math.Max(prevAfter, p.SpaceBefore)
 		if isLR {
 			colX += gap
+			rawColX += gap
 		} else {
 			colX -= gap
+			rawColX -= gap
 		}
 		if p.MathPara != nil {
 			docxEnsureMathNode(p.MathPara)
 			if p.MathPara.node != nil && len(p.Runs) == 0 {
+				mNode := e.resolveOMMLNode(p.MathPara.node)
 				mSz, mClr := e.paragraphDefaultMathStyle(p)
-				mw, mAsc, mDesc := measureOMMLWithPropsMaxWidth(p.MathPara.node, e.fonts, mSz, mClr, math.Max(24.0, colStep), e.doc.MathProperties)
+				mw, mAsc, mDesc := measureOMMLWithPropsMaxWidth(mNode, e.fonts, mSz, mClr, math.Max(24.0, colStep), e.doc.MathProperties)
 				colW := math.Max(colStep, mw+2.0)
 				drawX := colX
 				if isLR {
 					colX += colW
+					rawColX += colW
 				} else {
+					rawColX -= colW
 					colX -= colW
 					if colX < 0 {
 						colX = 0
 					}
 					drawX = colX
 				}
-				me, _, rAsc, rDesc := renderOMMLToSceneWithProps(p.MathPara.node, e.fonts, drawX+math.Max(0, (colW-mw)*0.5), p.IndentLeft+mAsc+2.0, mSz, mClr, colW, e.doc.MathProperties)
+				me, _, rAsc, rDesc := renderOMMLToSceneWithProps(mNode, e.fonts, drawX+math.Max(0, (colW-mw)*0.5), p.IndentLeft+mAsc+2.0, mSz, mClr, colW, e.doc.MathProperties)
 				out = append(out, me...)
 				mh := p.IndentLeft + math.Max(mAsc+mDesc, rAsc+rDesc) + 4.0
 				if mh > maxUsedH {
@@ -10729,12 +10831,13 @@ func (e *docxLayoutEngine) layoutVerticalBlocks(blocks []WordBlock, width, heigh
 						sz = docxDefaultFontSize
 					}
 					mc := docxEffectiveColor(r.Color)
-					mw, mAsc, mDesc := measureOMMLWithProps(r.Math.node, e.fonts, sz, mc, e.doc.MathProperties)
+					mNode := e.resolveOMMLNode(r.Math.node)
+					mw, mAsc, mDesc := measureOMMLWithProps(mNode, e.fonts, sz, mc, e.doc.MathProperties)
 					mh := math.Max(mAsc+mDesc+2.0, sz)
 					if len(curCol) > 0 && curY+mh > colMaxY+0.5 {
 						flushCol()
 					}
-					curCol = append(curCol, vColItem{isMath: true, run: r, mathNode: r.Math.node, size: sz, stepH: mh, mathW: mw, mathAsc: mAsc, mathDesc: mDesc, mathColor: mc})
+					curCol = append(curCol, vColItem{isMath: true, run: r, mathNode: mNode, size: sz, stepH: mh, mathW: mw, mathAsc: mAsc, mathDesc: mDesc, mathColor: mc})
 					curY += mh
 					prevRune = 0
 					continue
@@ -10900,7 +11003,9 @@ func (e *docxLayoutEngine) layoutVerticalBlocks(blocks []WordBlock, width, heigh
 			drawColX := colX
 			if isLR {
 				colX += colW
+				rawColX += colW
 			} else {
+				rawColX -= colW
 				colX -= colW
 				if colX < 0 {
 					colX = 0
@@ -10918,12 +11023,12 @@ func (e *docxLayoutEngine) layoutVerticalBlocks(blocks []WordBlock, width, heigh
 			for _, it := range items {
 				if it.isImage && it.img != nil {
 					out = append(out, e.buildImageElementsEx(it.img, drawColX, y, it.imgW, it.imgH)...)
-					if it.run.LinkURI != "" {
-						links = append(links, SceneLink{Bounds: gfxgo.RectXYWH(drawColX, y, it.imgW, it.imgH), URI: it.run.LinkURI, TargetPage: -1})
+					if effLink := docxEffectiveRunLinkURI(&it.run); effLink != "" {
+						links = append(links, SceneLink{Bounds: gfxgo.RectXYWH(drawColX, y, it.imgW, it.imgH), URI: effLink, TargetPage: -1})
 					}
 					y += it.stepH
 				} else if it.isMath && it.mathNode != nil {
-					me, _, _, _ := renderOMMLToSceneWithProps(it.mathNode, e.fonts, drawColX+math.Max(0, (colW-it.mathW)*0.5), y+it.mathAsc+1.0, it.size, it.mathColor, colW, e.doc.MathProperties)
+					me, _, _, _ := renderOMMLToSceneWithProps(e.resolveOMMLNode(it.mathNode), e.fonts, drawColX+math.Max(0, (colW-it.mathW)*0.5), y+it.mathAsc+1.0, it.size, it.mathColor, colW, e.doc.MathProperties)
 					out = append(out, me...)
 					y += it.stepH
 				} else if it.isRuby && it.ruby != nil {
@@ -11041,13 +11146,14 @@ func (e *docxLayoutEngine) layoutVerticalBlocks(blocks []WordBlock, width, heigh
 					st.UnderlineColor = r.UnderlineColor
 					st.Strikeout = r.Strikeout
 					st.DoubleStrike = r.DoubleStrike
-					st.LinkURI = r.LinkURI
+					rLink := docxEffectiveRunLinkURI(&r)
+					st.LinkURI = rLink
 					out = append(out, SceneElement{Kind: SceneElementText, Text: st})
 					if r.FieldInstr != "" && e.curPage != nil {
 						e.registerDynamicText(e.curPage, st, docxDynamicTextRec{fieldInstr: r.FieldInstr, fieldFmt: r.FieldFormat, refY: y, leaderElemIdx: -1})
 					}
-					if r.LinkURI != "" {
-						links = append(links, SceneLink{Bounds: gfxgo.RectXYWH(tx, y, visW, it.stepH), URI: r.LinkURI, TargetPage: -1})
+					if rLink != "" {
+						links = append(links, SceneLink{Bounds: gfxgo.RectXYWH(tx, y, visW, it.stepH), URI: rLink, TargetPage: -1})
 					}
 					y += it.stepH
 				} else if it.text != "" || it.run.FieldInstr != "" {
@@ -11064,13 +11170,14 @@ func (e *docxLayoutEngine) layoutVerticalBlocks(blocks []WordBlock, width, heigh
 					st.Strikeout = r.Strikeout
 					st.DoubleStrike = r.DoubleStrike
 					st.EmphasisMark = r.EmphasisMark
-					st.LinkURI = r.LinkURI
+					rLink := docxEffectiveRunLinkURI(&r)
+					st.LinkURI = rLink
 					out = append(out, SceneElement{Kind: SceneElementText, Text: st})
 					if r.FieldInstr != "" && e.curPage != nil {
 						e.registerDynamicText(e.curPage, st, docxDynamicTextRec{fieldInstr: r.FieldInstr, fieldFmt: r.FieldFormat, refY: y, leaderElemIdx: -1})
 					}
-					if r.LinkURI != "" {
-						links = append(links, SceneLink{Bounds: gfxgo.RectXYWH(drawColX, y, colW, it.stepH), URI: r.LinkURI, TargetPage: -1})
+					if rLink != "" {
+						links = append(links, SceneLink{Bounds: gfxgo.RectXYWH(drawColX, y, colW, it.stepH), URI: rLink, TargetPage: -1})
 					}
 					y += it.stepH
 				}
@@ -11081,7 +11188,18 @@ func (e *docxLayoutEngine) layoutVerticalBlocks(blocks []WordBlock, width, heigh
 		}
 		prevAfter = p.SpaceAfter
 	}
-	return math.Max(maxUsedH, height), out, links
+	overflow := false
+	if !autoHeight && width > 0 {
+		if isLR {
+			overflow = rawColX > width+0.5
+		} else {
+			overflow = rawColX < -0.5
+		}
+		if overflow {
+			out = clipToBox(out, width, math.Max(maxUsedH, height))
+		}
+	}
+	return math.Max(maxUsedH, height), overflow, out, links
 }
 
 // renderPageBackgroundAndBorders 为单页绘制文档/节页面背景与w:pgBorders四周边框
@@ -11954,7 +12072,7 @@ func (e *docxLayoutEngine) resolveDynamicTextTokenWithNumPicAtDepth(text string,
 			seen[key] = true
 			resolvedIf, _ := e.resolveDynamicTextTokenWithGridAtDepth(rawIf, pb, pageNum, totalPages, secPages, "", refY, depth+1, seen, tblCtx)
 			resolveSub := func(inner string) (string, bool) {
-				subRes, chg := e.resolveFieldInstrDynamic(inner, inner, pb, pageNum, totalPages, secPages, "", refY, depth+1, seen, tblCtx, false)
+				subRes, chg := e.resolveFieldInstrDynamic("", inner, pb, pageNum, totalPages, secPages, "", refY, depth+1, seen, tblCtx, true)
 				if chg {
 					return subRes, true
 				}
@@ -13156,6 +13274,7 @@ func (e *docxLayoutEngine) resolvePageFieldsAndLinks(pb *docxPageBuilder, pageNu
 			if loc, ok := e.lookupBookmark(bm); ok {
 				pb.links[i].TargetPage = loc.page
 				pb.links[i].TargetY = loc.top
+				pb.links[i].URI = ""
 			} else {
 				pb.links[i].TargetPage = -1
 			}

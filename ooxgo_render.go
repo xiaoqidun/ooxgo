@@ -287,6 +287,13 @@ type effectBitmapKey struct {
 	eff [32]byte
 }
 
+// bitmapFlightKey 唯一标识位图内容摘要与生效渲染限额组合以隔离并发singleFlight解码
+type bitmapFlightKey struct {
+	sum            [32]byte
+	maxPixels      int64
+	maxMemoryBytes int64
+}
+
 // svgCacheKey 唯一标识SVG内容摘要与字体目录标识组合
 type svgCacheKey struct {
 	sum           [32]byte
@@ -331,7 +338,7 @@ type renderImageCache struct {
 	tail            *bitmapCacheNode
 	bitmaps         map[[32]byte]*bitmapCacheNode
 	effectBitmaps   map[effectBitmapKey]*bitmapCacheNode
-	inflightBitmaps map[[32]byte]*bitmapFlightCall
+	inflightBitmaps map[bitmapFlightKey]*bitmapFlightCall
 	inflightEffects map[effectBitmapKey]*bitmapFlightCall
 	patterns        map[patternCacheKey]*gfxgo.Surface
 	svgs            map[svgCacheKey]*cachedSVGDoc
@@ -493,6 +500,16 @@ func resolveStandaloneFontsWithCache(cache *FontCache, overrideFonts *FontOption
 		return newFontCatalogWithOptions(FontOptions{}, warn), warn, nil
 	}
 	return getDefaultSceneFonts(), nil, nil
+}
+
+// isolateEmbeddedFontCatalog 基于给定基准字体目录克隆出独立目录实例以隔离文档私有嵌入字体，防止写入全局单例或共享缓存
+// 入参: base 基准字体目录, warn 可选诊断回调
+// 返回: *fontCatalog 独立隔离的字体目录实例
+func isolateEmbeddedFontCatalog(base *fontCatalog, warn WarningFunc) *fontCatalog {
+	if base == nil {
+		return newFontCatalogWithOptions(FontOptions{}, warn)
+	}
+	return base.cloneWithSharedCatalog(base, warn)
 }
 
 // NewRenderer 基于已打开的OOXML阅读器构造可复用多页渲染器
@@ -736,7 +753,7 @@ func newRenderImageCacheWithBudget(maxBytes int64) *renderImageCache {
 		maxBytes:        maxBytes,
 		bitmaps:         make(map[[32]byte]*bitmapCacheNode),
 		effectBitmaps:   make(map[effectBitmapKey]*bitmapCacheNode),
-		inflightBitmaps: make(map[[32]byte]*bitmapFlightCall),
+		inflightBitmaps: make(map[bitmapFlightKey]*bitmapFlightCall),
 		inflightEffects: make(map[effectBitmapKey]*bitmapFlightCall),
 		patterns:        make(map[patternCacheKey]*gfxgo.Surface),
 		svgs:            make(map[svgCacheKey]*cachedSVGDoc),
@@ -771,6 +788,22 @@ func surfaceToRGBA(surf *gfxgo.Surface) *image.RGBA {
 	dst := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
 	draw.Draw(dst, dst.Bounds(), img, b.Min, draw.Src)
 	return dst
+}
+
+// makeBitmapFlightKey 构造绑定图像内容摘要与规范化资源限额的singleFlight隔离键
+// 入参: sum 图像内容SHA-256摘要, limits 可选渲染资源上限
+// 返回: bitmapFlightKey 限额隔离的并发加载键
+func makeBitmapFlightKey(sum [32]byte, limits *gfxgo.Limits) bitmapFlightKey {
+	key := bitmapFlightKey{sum: sum}
+	if limits != nil {
+		if limits.MaxPixels > 0 {
+			key.maxPixels = limits.MaxPixels
+		}
+		if limits.MaxMemoryBytes > 0 {
+			key.maxMemoryBytes = limits.MaxMemoryBytes
+		}
+	}
+	return key
 }
 
 // checkBitmapDecodeLimits 校验位图像素尺寸与RGBA字节数是否超出平台默认防OOM边界或调用方RenderOptions.Limits
@@ -4719,7 +4752,7 @@ func EstimateSceneEffectsBounds(base gfxgo.Rect, eff *SceneEffects, localMat gfx
 	return out
 }
 
-// RecordSceneEffects 按OOXML视觉合成顺序录制外阴影、发光、本体滤镜、内阴影、倒影与effectDag扩展滤镜，支持通过includeBody控制是否输出本体层
+// RecordSceneEffects 按OOXML视觉合成顺序录制外阴影、发光、倒影、本体滤镜、内阴影与effectDag扩展滤镜，支持通过includeBody控制是否输出本体层
 // 入参: rec gfxgo命令录制器, eff 视觉效果集合, worldBounds 世界空间本体包围盒, localMat 对象局部变换矩阵, distScale 效果偏移距离倍率, filterScale 滤镜像素缩放倍率, includeBody 是否绘制本体层（false时仅输出背景特效与倒影层）, draw 本体绘制闭包
 func RecordSceneEffects(rec *gfxgo.Recorder, eff *SceneEffects, worldBounds gfxgo.Rect, localMat gfxgo.Matrix, distScale, filterScale float64, includeBody bool, draw func(r *gfxgo.Recorder)) {
 	if rec == nil || draw == nil {
@@ -4837,25 +4870,6 @@ func RecordSceneEffects(rec *gfxgo.Recorder, eff *SceneEffects, worldBounds gfxg
 		drawFilteredBody(rec, false)
 		rec.PopLayer()
 	}
-	if includeBody {
-		if is := eff.InnerShadow; is != nil {
-			ox, oy := computeInnerShadowOffset(is, localMat, filterScale)
-			sigma := math.Max(is.Blur*filterScale*0.5, 0.5)
-			rec.PushLayer(gfxgo.LayerSpec{
-				Isolated: true,
-				Filter: gfxgo.InnerShadowFilter{
-					DX:     ox,
-					DY:     oy,
-					Radius: sigma,
-					Color:  is.Color,
-				},
-			})
-			drawFilteredBody(rec, true)
-			rec.PopLayer()
-		} else {
-			drawFilteredBody(rec, true)
-		}
-	}
 	if rf := eff.Reflection; rf != nil && !worldBounds.Empty() {
 		reflMat, reflBounds := computeReflectionTransformMatrix(rf, worldBounds, distScale)
 		if !reflBounds.Empty() {
@@ -4878,6 +4892,25 @@ func RecordSceneEffects(rec *gfxgo.Recorder, eff *SceneEffects, worldBounds gfxg
 			drawFilteredBody(rec, true)
 			rec.PopLayer()
 			rec.Restore()
+		}
+	}
+	if includeBody {
+		if is := eff.InnerShadow; is != nil {
+			ox, oy := computeInnerShadowOffset(is, localMat, filterScale)
+			sigma := math.Max(is.Blur*filterScale*0.5, 0.5)
+			rec.PushLayer(gfxgo.LayerSpec{
+				Isolated: true,
+				Filter: gfxgo.InnerShadowFilter{
+					DX:     ox,
+					DY:     oy,
+					Radius: sigma,
+					Color:  is.Color,
+				},
+			})
+			drawFilteredBody(rec, true)
+			rec.PopLayer()
+		} else {
+			drawFilteredBody(rec, true)
 		}
 	}
 }
@@ -8732,7 +8765,7 @@ func (r *Renderer) PageText(ctx context.Context, index int) (*PageText, error) {
 }
 
 // compileSceneForPage 在Region局部瓦片渲染模式下按(page,scale,fontCatalog,limits)复用4槽LRU已编译*gfxgo.Scene
-// 入参: ctx 取消上下文, index 0基页码索引, page 页面矢量场景, effOpts 生效渲染选项, fonts 生效字体目录, warn 生效诊断回调, imgCache 共享图像缓存
+// 入参: ctx 取消上下文, index 0基页码索引, page 页面矢量场景, sceneGen 页面场景版本号, effOpts 生效渲染选项, fonts 生效字体目录, warn 生效诊断回调, imgCache 共享图像缓存
 // 返回: *gfxgo.Scene 已编译不可变场景（非Region模式返回nil交由常规路径编译）, error 视口、限制、取消或编译错误
 func (r *Renderer) compileSceneForPage(ctx context.Context, index int, page *PageScene, sceneGen uint64, effOpts RenderOptions, fonts *fontCatalog, warn WarningFunc, imgCache *renderImageCache) (*gfxgo.Scene, error) {
 	if effOpts.Region == nil {
@@ -9632,14 +9665,20 @@ func (c *renderImageCache) loadBitmapWithSumLimits(ctx context.Context, data []b
 		}
 		return bm, sum, nil
 	}
-	call, waiting := c.inflightBitmaps[sum]
+	flightKey := makeBitmapFlightKey(sum, limits)
+	call, waiting := c.inflightBitmaps[flightKey]
 	if waiting {
 		call.waiters++
 		c.mu.Unlock()
 	} else {
+		var limCopy *gfxgo.Limits
+		if limits != nil {
+			lv := *limits
+			limCopy = &lv
+		}
 		workCtx, cancel := context.WithCancel(context.Background())
 		call = &bitmapFlightCall{done: make(chan struct{}), cancel: cancel, waiters: 1}
-		c.inflightBitmaps[sum] = call
+		c.inflightBitmaps[flightKey] = call
 		c.mu.Unlock()
 		go func() {
 			var bm *cachedBitmap
@@ -9658,8 +9697,8 @@ func (c *renderImageCache) loadBitmapWithSumLimits(ctx context.Context, data []b
 				} else {
 					call.err = fmt.Errorf("%w: %v", errRenderCacheFlightPanicked, panicVal)
 				}
-				if c.inflightBitmaps[sum] == call {
-					delete(c.inflightBitmaps, sum)
+				if c.inflightBitmaps[flightKey] == call {
+					delete(c.inflightBitmaps, flightKey)
 				}
 				close(call.done)
 				c.mu.Unlock()
@@ -9669,7 +9708,7 @@ func (c *renderImageCache) loadBitmapWithSumLimits(ctx context.Context, data []b
 					panicVal = r
 				}
 			}()
-			bm, err = decodeBitmapDirectWithLimits(workCtx, data, limits)
+			bm, err = decodeBitmapDirectWithLimits(workCtx, data, limCopy)
 			completed = true
 		}()
 	}
@@ -9689,8 +9728,8 @@ func (c *renderImageCache) loadBitmapWithSumLimits(ctx context.Context, data []b
 		call.waiters--
 		if call.waiters <= 0 {
 			call.cancel()
-			if c.inflightBitmaps[sum] == call {
-				delete(c.inflightBitmaps, sum)
+			if c.inflightBitmaps[flightKey] == call {
+				delete(c.inflightBitmaps, flightKey)
 			}
 		}
 		c.mu.Unlock()
@@ -10778,7 +10817,7 @@ func (w *svgSceneWriter) writePerspectiveShadowRaster(sh *SceneEffect, shMat gfx
 	return true
 }
 
-// writeWithSVGEffects 为带Reflection倒影或缩放/透视OuterShadow的对象在defs定义可复用本体并导出阴影、本体与渐变遮罩倒影
+// writeWithSVGEffects 为带Reflection倒影或缩放/透视OuterShadow的对象在defs定义可复用本体并按阴影、渐变遮罩倒影、本体的视觉顺序导出
 // 入参: eff 视觉效果集合, localMat 对象局部变换矩阵, worldBounds 世界空间包围盒, strokePad 描边基础边距, bodyElems 无特效本体场景元素切片, emitBody 输出本体SVG标记的闭包
 func (w *svgSceneWriter) writeWithSVGEffects(eff *SceneEffects, localMat gfxgo.Matrix, worldBounds gfxgo.Rect, strokePad float64, bodyElems []SceneElement, emitBody func()) {
 	if eff == nil {
@@ -10840,17 +10879,6 @@ func (w *svgSceneWriter) writeWithSVGEffects(eff *SceneEffects, localMat gfxgo.M
 			w.body.WriteString(`/>`)
 		}
 	}
-	remEff := stripOuterShadowAndReflection(eff, worldShadow)
-	bodyFID := w.addEffectFilterDef(remEff, worldBounds, strokePad)
-	w.body.WriteString(`<use href="#`)
-	w.body.WriteString(objID)
-	w.body.WriteByte('"')
-	if bodyFID != "" {
-		w.body.WriteString(` filter="url(#`)
-		w.body.WriteString(bodyFID)
-		w.body.WriteString(`)"`)
-	}
-	w.body.WriteString(`/>`)
 	if rf := eff.Reflection; rf != nil && !worldBounds.Empty() {
 		distScale := matrixScale(localMat)
 		reflMat, reflBounds := computeReflectionTransformMatrix(rf, worldBounds, distScale)
@@ -10943,6 +10971,17 @@ func (w *svgSceneWriter) writeWithSVGEffects(eff *SceneEffects, localMat gfxgo.M
 			w.body.WriteString(`"/></g></g>`)
 		}
 	}
+	remEff := stripOuterShadowAndReflection(eff, worldShadow)
+	bodyFID := w.addEffectFilterDef(remEff, worldBounds, strokePad)
+	w.body.WriteString(`<use href="#`)
+	w.body.WriteString(objID)
+	w.body.WriteByte('"')
+	if bodyFID != "" {
+		w.body.WriteString(` filter="url(#`)
+		w.body.WriteString(bodyFID)
+		w.body.WriteString(`)"`)
+	}
+	w.body.WriteString(`/>`)
 }
 
 // wrapSVGGradientTilePattern 将内部SVG渐变包装为支持2D TileRect平铺与X/Y正交镜像的纯矢量pattern定义
