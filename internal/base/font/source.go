@@ -1525,8 +1525,8 @@ func (r *Resolver) Resolve(q Query) *Face {
 	return face
 }
 
-// Fallback 返回当前可用来源中的通用无衬线西文优先兜底字体面
-// 返回: *Face 通用兜底字体面，无可用字体返回nil
+// Fallback 返回当前可用来源中的通用无衬线西文优先默认回退字体面
+// 返回: *Face 通用回退字体面，无可用字体返回nil
 func (r *Resolver) Fallback() *Face {
 	r.mu.RLock()
 	if r.fbChecked {
@@ -1581,18 +1581,18 @@ func (r *Resolver) Fallback() *Face {
 	return picked
 }
 
-// FallbackForQuery 按请求字体名风格与脚本类别返回匹配的兜底字体面，避免未知无衬线西文误回退到宋体
+// FallbackForQuery 按请求字体名风格与脚本类别返回匹配的回退字体面，避免未知无衬线西文误回退到宋体
 // 入参: q 字体查询条件
-// 返回: *Face 匹配的兜底字体面，无可用字体返回nil
+// 返回: *Face 匹配的回退字体面，无可用字体返回nil
 func (r *Resolver) FallbackForQuery(q Query) *Face {
 	q = resolveQueryStyle(q)
 	script := fallbackScriptForFontName(q.Name)
 	return r.FallbackForScriptWithWeight(script, q.Weight, q.Bold, q.Italic)
 }
 
-// FallbackForScriptWithWeight 按脚本类别与显式字重返回匹配的兜底字体面
+// FallbackForScriptWithWeight 按脚本类别与显式字重返回匹配的回退字体面
 // 入参: script 脚本或风格类别名, weight 目标字重(100..900), bold 是否优先粗体, italic 是否优先斜体
-// 返回: *Face 匹配的兜底字体面，无可用字体返回nil
+// 返回: *Face 匹配的回退字体面，无可用字体返回nil
 func (r *Resolver) FallbackForScriptWithWeight(script string, weight int, bold, italic bool) *Face {
 	key := strings.ToLower(strings.TrimSpace(script))
 	if key == "" {

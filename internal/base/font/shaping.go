@@ -3856,7 +3856,7 @@ func parseVORGTable(vorg []byte) (int16, []otVorgEntry, bool) {
 	return defY, entries, true
 }
 
-// otShapingStepBudget 计算单次GSUB或GPOS整形允许的最大跨递归查找步数预算以防止自指上下文查找指数挂死
+// otShapingStepBudget 计算单次GSUB或GPOS整形允许的最大跨递归查找步数预算以防止自指上下文查找指数级耗时或死循环
 // 入参: n 当前字形序列长度
 // 返回: int 跨递归共享的查找步数预算
 func otShapingStepBudget(n int) int {

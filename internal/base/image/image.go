@@ -32,6 +32,7 @@ import (
 	"math/bits"
 	"strings"
 
+	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/gfxgo/svg"
 	"github.com/xiaoqidun/jxrgo"
 )
@@ -219,13 +220,23 @@ func ProbeWithLimits(ctx context.Context, data []byte, maxPixels, maxMemoryBytes
 		ji := dec.Info()
 		return Info{Format: "jxr", Width: ji.Bounds.Dx(), Height: ji.Bounds.Dy(), DPIX: ji.Resolution.X, DPIY: ji.Resolution.Y}, nil
 	case "svg":
-		doc, err := svg.Parse(ctx, bytes.NewReader(data), svg.DecodeOptions{})
+		var svgLim gfxgo.Limits
+		if maxPixels > 0 {
+			svgLim.MaxPixels = maxPixels
+		}
+		if maxMemoryBytes > 0 {
+			svgLim.MaxMemoryBytes = maxMemoryBytes
+		}
+		doc, err := svg.Parse(ctx, bytes.NewReader(data), svg.DecodeOptions{Limits: svgLim})
 		if err != nil {
+			if errors.Is(err, gfxgo.ErrLimit) {
+				return Info{}, fmt.Errorf("%w: %w", ErrLimitExceeded, err)
+			}
 			return Info{}, err
 		}
 		w, h := doc.Width(), doc.Height()
 		if math.IsInf(w, 1) || math.IsInf(h, 1) {
-			return Info{}, fmt.Errorf("svg dimensions exceed limit")
+			return Info{}, fmt.Errorf("%w: svg dimensions exceed limit", ErrLimitExceeded)
 		}
 		if math.IsNaN(w) || math.IsInf(w, -1) || w <= 0 {
 			w = 0
@@ -238,7 +249,7 @@ func ProbeWithLimits(ctx context.Context, data []byte, maxPixels, maxMemoryBytes
 				if w == 0 {
 					vbW := vb.Max.X - vb.Min.X
 					if math.IsInf(vbW, 1) {
-						return Info{}, fmt.Errorf("svg dimensions exceed limit")
+						return Info{}, fmt.Errorf("%w: svg dimensions exceed limit", ErrLimitExceeded)
 					}
 					if !math.IsNaN(vbW) && !math.IsInf(vbW, -1) && vbW > 0 {
 						w = vbW
@@ -247,7 +258,7 @@ func ProbeWithLimits(ctx context.Context, data []byte, maxPixels, maxMemoryBytes
 				if h == 0 {
 					vbH := vb.Max.Y - vb.Min.Y
 					if math.IsInf(vbH, 1) {
-						return Info{}, fmt.Errorf("svg dimensions exceed limit")
+						return Info{}, fmt.Errorf("%w: svg dimensions exceed limit", ErrLimitExceeded)
 					}
 					if !math.IsNaN(vbH) && !math.IsInf(vbH, -1) && vbH > 0 {
 						h = vbH
@@ -258,7 +269,7 @@ func ProbeWithLimits(ctx context.Context, data []byte, maxPixels, maxMemoryBytes
 		iw, okW := roundSVGDim(w)
 		ih, okH := roundSVGDim(h)
 		if !okW || !okH {
-			return Info{}, fmt.Errorf("svg dimensions exceed limit")
+			return Info{}, fmt.Errorf("%w: svg dimensions exceed limit", ErrLimitExceeded)
 		}
 		return Info{Format: "svg", Width: iw, Height: ih}, nil
 	case "emf":

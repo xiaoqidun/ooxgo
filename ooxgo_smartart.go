@@ -11455,7 +11455,7 @@ func (ct *smartArtColorTheme) paletteFallback(theme *themeData, clrMap map[strin
 	return palette
 }
 
-// lookupColorLabel 按精确标签名与node0兜底查找colors*.xml样式标签定义
+// lookupColorLabel 按精确标签名与node0默认回退查找colors*.xml样式标签定义
 // 入参: label 目标styleLbl名称
 // 返回: *smartArtColorStyleLabel 匹配的样式标签指针
 func (ctx *smartArtStyleContext) lookupColorLabel(label string) *smartArtColorStyleLabel {
@@ -11472,7 +11472,7 @@ func (ctx *smartArtStyleContext) lookupColorLabel(label string) *smartArtColorSt
 	return nil
 }
 
-// lookupQuickLabel 按精确标签名与node0兜底查找quickStyle*.xml样式标签定义
+// lookupQuickLabel 按精确标签名与node0默认回退查找quickStyle*.xml样式标签定义
 // 入参: label 目标styleLbl名称
 // 返回: *smartArtQuickStyleLabel 匹配的样式标签指针
 func (ctx *smartArtStyleContext) lookupQuickLabel(label string) *smartArtQuickStyleLabel {

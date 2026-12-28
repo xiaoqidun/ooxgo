@@ -8351,6 +8351,7 @@ func (r *WordBlockReader) peekNextBodyBlock(ctx context.Context) {
 }
 
 // skipRemainingStreamTable 跳过尚未通过NextTableRow消费完毕的流式表格剩余行以恢复主块流扫描
+// 返回: error XML扫描或标签不匹配错误
 func (r *WordBlockReader) skipRemainingStreamTable() error {
 	if r == nil || !r.inStreamTable {
 		return nil

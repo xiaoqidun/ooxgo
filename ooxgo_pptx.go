@@ -10556,7 +10556,7 @@ func pptxResolveParagraphs(pkg *opcPackage, partPath string, slideNum int, rawPa
 	return out
 }
 
-// pptxBuildListStyleChain 按演示文稿->主题objectDefaults->占位符fontRef兜底->母版角色->非占位符fontRef->母版占位符->版式占位符->形状顺序构建样式链
+// pptxBuildListStyleChain 按演示文稿->主题objectDefaults->占位符fontRef默认回退->母版角色->非占位符fontRef->母版占位符->版式占位符->形状顺序构建样式链
 // 入参: presDefault 演示文稿默认文本样式, ts 生效主题样式集合, master 所属母版数据, masterPH 母版匹配占位符, layoutPH 版式匹配占位符, el 当前原始元素, styleRef 合并后的形状主题样式引用
 // 返回: []pptxListStyle 由低到高优先级排列的列表样式继承链
 func pptxBuildListStyleChain(presDefault pptxListStyle, ts *pptxThemeStyle, master *pptxMaster, masterPH, layoutPH, el *pptxRawElement, styleRef pptxStyleRef) []pptxListStyle {
@@ -11148,9 +11148,6 @@ func pptxMeasureBulletImageAspect(data []byte) float64 {
 	}
 	if info, err := baseimg.Probe(data); err == nil && info.Width > 0 && info.Height > 0 {
 		return float64(info.Width) / float64(info.Height)
-	}
-	if cfg, _, err := baseimg.DecodeConfig(data); err == nil && cfg.Width > 0 && cfg.Height > 0 {
-		return float64(cfg.Width) / float64(cfg.Height)
 	}
 	return 1.0
 }
@@ -28249,6 +28246,9 @@ func (p *pptxProvider) close() error {
 	p.pageMap = nil
 	p.pageMapReady = false
 	p.pageMapMu.Unlock()
+	p.fontInitMu.Lock()
+	p.fontInitCatalog = nil
+	p.fontInitMu.Unlock()
 	return nil
 }
 
@@ -28821,6 +28821,9 @@ func (p *pptxProvider) pptxEnsureEmbeddedFonts(fonts *fontCatalog) {
 	wp := weak.Make(fonts)
 	for {
 		p.fontInitMu.Lock()
+		if p.fontInitCatalog == nil {
+			p.fontInitCatalog = make(map[weak.Pointer[fontCatalog]]*pptxFontInitState)
+		}
 		if st, ok := p.fontInitCatalog[wp]; ok {
 			if st.ready {
 				p.fontInitMu.Unlock()

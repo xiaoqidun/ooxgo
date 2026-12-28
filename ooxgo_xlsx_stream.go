@@ -262,7 +262,7 @@ type xlsxSSTCacheNode struct {
 	next  *xlsxSSTCacheNode
 }
 
-// xlsxStreamSST 实现带自动磁盘临时文件回落与有界LRU缓存的常数内存共享字符串随机索引表
+// xlsxStreamSST 实现带自动磁盘临时文件回退与有界LRU缓存的常数内存共享字符串随机索引表
 type xlsxStreamSST struct {
 	items            []xlsxSharedStringItem
 	memBytes         int64
@@ -7098,9 +7098,20 @@ func (s *xlsxStreamPartSnapshot) Write(p []byte) (int, error) {
 		if s.wb != nil {
 			tmpDir = s.wb.cfg.tempDir
 		}
-		f, err := os.CreateTemp(tmpDir, "ooxgo-sheet-snap-*")
+		f, err := createTempFile(tmpDir, "ooxgo-sheet-snap-*")
 		if err != nil {
-			return 0, s.fail(err)
+			if s.wb != nil {
+				emitStreamWarning(s.wb.cfg.warning, "disklessFallback", fmt.Sprintf("temp file unavailable for sheet snapshot, falling back to overflow mode: %v", err))
+				if len(s.mem) > 0 {
+					s.wb.writtenPartMemBytes -= int64(len(s.mem))
+					if s.wb.writtenPartMemBytes < 0 {
+						s.wb.writtenPartMemBytes = 0
+					}
+				}
+			}
+			s.mem = nil
+			s.overflow = true
+			return len(p), nil
 		}
 		if len(s.mem) > 0 {
 			if wn, werr := f.Write(s.mem); werr != nil || wn != len(s.mem) {
@@ -7271,7 +7282,7 @@ func (w *WorkbookStreamWriter) resolveRealPartPath(basePart, target string) stri
 	return resolved
 }
 
-// readPartForCopy 读取DuplicateSheet所需的源部件字节与内容类型，优先从当前输出快照读取并回落至原模板包
+// readPartForCopy 读取DuplicateSheet所需的源部件字节与内容类型，优先从当前输出快照读取并回退至原模板包
 // 入参: canonPath 保留大小写的规范部件路径
 // 返回: []byte 部件字节内容, string 部件内容类型, error 查找或读取错误
 func (w *WorkbookStreamWriter) readPartForCopy(canonPath string) ([]byte, string, error) {
@@ -7304,7 +7315,7 @@ func (w *WorkbookStreamWriter) readPartForCopy(canonPath string) ([]byte, string
 	return nil, "", ErrPartNotFound
 }
 
-// partRelsForCopy 返回DuplicateSheet所需的源部件关系列表，已显式替换或写入OPC的部件严格采用当前关系不回落模板旧关系
+// partRelsForCopy 返回DuplicateSheet所需的源部件关系列表，已显式替换或写入OPC的部件严格采用当前关系不回退模板旧关系
 // 入参: canonPath 保留大小写的规范部件路径
 // 返回: []opcRel 按顺序排列的关系条目切片
 func (w *WorkbookStreamWriter) partRelsForCopy(canonPath string) []opcRel {

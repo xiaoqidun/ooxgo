@@ -6880,6 +6880,8 @@ func docxReplacePlaceholderInBlockSlice(blocks []WordBlock, placeholder string, 
 }
 
 // docxInsertParaRelative 在块流树中定位target段落并在其前或后插入新段落
+// 入参: blks 块流切片指针, target 目标参考段落, inserted 待插入新段落, after 是否插在target之后
+// 返回: bool 是否找到target并完成插入
 func docxInsertParaRelative(blks *[]WordBlock, target *WordParagraph, inserted *WordParagraph, after bool) bool {
 	if blks == nil {
 		return false
@@ -11159,6 +11161,7 @@ func (d *WordDocument) SyncCustomXMLFromSDTs() int {
 }
 
 // docxWalkFormFieldRuns 遍历文档全部块流、页眉页脚、SDT与形状并回调每个携带FormField的Run指针
+// 入参: fn 针对每个含FormField的Run执行的回调，返回false时提前终止遍历
 func (d *WordDocument) docxWalkFormFieldRuns(fn func(r *WordRun) bool) {
 	if d == nil {
 		return
@@ -20037,7 +20040,7 @@ func (s *docxWriterState) emitSmartArtRels(part string, sa *WordSmartArt) (dmRID
 	return dmRID, loRID, qsRID, csRID
 }
 
-// writeDrawingSmartArt 写出SmartArt图示（优先写出自包含SmartArtParts或原包部件树，完全缺失时回落矢量形状）
+// writeDrawingSmartArt 写出SmartArt图示（优先写出自包含SmartArtParts或原包部件树，完全缺失时回退矢量形状）
 // 入参: b 目标字节缓冲区, part 当前所属OPC部件路径, sa SmartArt图示对象指针
 func (s *docxWriterState) writeDrawingSmartArt(b *bytes.Buffer, part string, sa *WordSmartArt) {
 	if sa == nil {

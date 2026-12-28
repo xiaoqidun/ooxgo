@@ -60,6 +60,13 @@ const (
 	htmlIconClose        = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>`
 )
 
+// htmlBufioWriterPool 复用流式HTML可重入局部渲染所需的bufio.Writer以避免重复4KB堆分配
+var htmlBufioWriterPool = sync.Pool{
+	New: func() any {
+		return bufio.NewWriterSize(io.Discard, 512)
+	},
+}
+
 // HTMLMode 表示OOXGo原生HTML导出模式枚举
 type HTMLMode uint8
 
@@ -396,6 +403,25 @@ type htmlXLSXSparklineEntry struct {
 
 // htmlLimitsCtxKey 作为上下文键在HTML导出链路中透传调用方配置的光栅与解码资源上限
 type htmlLimitsCtxKey struct{}
+
+// acquireHTMLBufioWriter 从对象池借用并绑定目标写入器的bufio.Writer
+// 入参: w 目标底层写入器
+// 返回: *bufio.Writer 绑定目标写入器后的缓冲写入器
+func acquireHTMLBufioWriter(w io.Writer) *bufio.Writer {
+	bw := htmlBufioWriterPool.Get().(*bufio.Writer)
+	bw.Reset(w)
+	return bw
+}
+
+// releaseHTMLBufioWriter 解除外部引用并将bufio.Writer归还对象池
+// 入参: bw 待归还的缓冲写入器
+func releaseHTMLBufioWriter(bw *bufio.Writer) {
+	if bw == nil {
+		return
+	}
+	bw.Reset(io.Discard)
+	htmlBufioWriterPool.Put(bw)
+}
 
 // htmlWithRenderLimits 将可选光栅与解码资源上限绑定至HTML导出上下文
 // 入参: ctx 基础上下文, limits 可选资源上限指针
@@ -4102,6 +4128,8 @@ func htmlWriteScenesFlowCore(ctx context.Context, scenes []*PageScene, meta []HT
 			if bestKey > 0 {
 				baseSize = float64(bestKey) / 2.0
 			}
+			var lb, inner bytes.Buffer
+			lw := bufio.NewWriter(&lb)
 			for _, ln := range lines {
 				sort.SliceStable(ln.runs, func(a, b int) bool { return ln.runs[a].Bounds.Min.X < ln.runs[b].Bounds.Min.X })
 				var plainSB strings.Builder
@@ -4121,8 +4149,8 @@ func htmlWriteScenesFlowCore(ctx context.Context, scenes []*PageScene, meta []HT
 				} else if (ratio >= 1.15 || (ln.allBold && ratio >= 1.05)) && utf8.RuneCountInString(plainTxt) <= 80 {
 					hLevel = 3
 				}
-				var lb bytes.Buffer
-				lw := bufio.NewWriter(&lb)
+				lb.Reset()
+				lw.Reset(&lb)
 				var olNode *htmlFlowOutlineNode
 				if hLevel > 0 {
 					headingSeq++
@@ -4141,7 +4169,7 @@ func htmlWriteScenesFlowCore(ctx context.Context, scenes []*PageScene, meta []HT
 					if href == "" {
 						href = findLinkForRect(r.Bounds)
 					}
-					var inner bytes.Buffer
+					inner.Reset()
 					if r.Bold && hLevel == 0 {
 						inner.WriteString(`<strong>`)
 					}
@@ -4205,6 +4233,8 @@ func htmlWriteScenesFlowCore(ctx context.Context, scenes []*PageScene, meta []HT
 		matStack := []gfxgo.Matrix{gfxgo.Identity()}
 		opStack := []float64{1.0}
 		clipStack := make([]*SceneClip, 0, 8)
+		var fb bytes.Buffer
+		fw := bufio.NewWriter(&fb)
 		for _, el := range sc.Elements {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -4303,8 +4333,8 @@ func htmlWriteScenesFlowCore(ctx context.Context, scenes []*PageScene, meta []HT
 					}
 				}
 				if mime != "" && len(payload) > 0 {
-					var fb bytes.Buffer
-					fw := bufio.NewWriter(&fb)
+					fb.Reset()
+					fw.Reset(&fb)
 					htmlFlowWriteFigure(fw, mime, payload, el.Image.Alt)
 					_ = fw.Flush()
 					seq++
@@ -6491,7 +6521,8 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 			return "", nil
 		}
 		var nb bytes.Buffer
-		nw := bufio.NewWriter(&nb)
+		nw := acquireHTMLBufioWriter(&nb)
+		defer releaseHTMLBufioWriter(nw)
 		if len(blks) == 1 && resolveWordBlockKind(blks[0]) == "paragraph" && blks[0].Paragraph != nil && blks[0].Paragraph.MathPara == nil {
 			hasBlk := false
 			for _, r := range blks[0].Paragraph.Runs {
@@ -7568,13 +7599,16 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 			hasFollow := runListHasFollowingContent(runs, ri, false)
 			if htmlDocxRunIsBlock(run) {
 				var inBuf, blkBuf bytes.Buffer
-				inW := bufio.NewWriter(&inBuf)
-				blkW := bufio.NewWriter(&blkBuf)
-				if err := renderOneRunInline(inW, run, false, false, pStyleID, blkW, hasFollow); err != nil {
-					return err
-				}
+				inW := acquireHTMLBufioWriter(&inBuf)
+				blkW := acquireHTMLBufioWriter(&blkBuf)
+				err := renderOneRunInline(inW, run, false, false, pStyleID, blkW, hasFollow)
 				_ = inW.Flush()
 				_ = blkW.Flush()
+				releaseHTMLBufioWriter(inW)
+				releaseHTMLBufioWriter(blkW)
+				if err != nil {
+					return err
+				}
 				if inBuf.Len() > 0 {
 					openP()
 					_, _ = dst.Write(inBuf.Bytes())
@@ -7723,7 +7757,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 						})
 					}
 					var postBlocks bytes.Buffer
-					postW := bufio.NewWriter(&postBlocks)
+					postW := acquireHTMLBufioWriter(&postBlocks)
 					_, _ = dst.WriteString(`<h`)
 					_, _ = dst.WriteString(strconv.Itoa(lvl))
 					_, _ = dst.WriteString(` id="`)
@@ -7738,6 +7772,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 					emitBookmarks(dst)
 					for ri, run := range p.Runs {
 						if err := ctx.Err(); err != nil {
+							releaseHTMLBufioWriter(postW)
 							return err
 						}
 						if !docxRunVisible(run, doc.RevisionMode) || run.Hidden || run.WebHidden {
@@ -7745,6 +7780,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 							continue
 						}
 						if err := renderOneRunInline(dst, run, false, true, p.StyleID, postW, runListHasFollowingContent(p.Runs, ri, false)); err != nil {
+							releaseHTMLBufioWriter(postW)
 							return err
 						}
 					}
@@ -7752,6 +7788,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 						svgSeq++
 						mHTML, err := htmlRenderMathInlineSVG(ctx, p.MathPara, 12, gfxgo.Black, true, doc.MathProperties, "wmp"+strconv.Itoa(svgSeq)+"_", effFonts, pngEnc, imgCache)
 						if err != nil {
+							releaseHTMLBufioWriter(postW)
 							return err
 						}
 						if mHTML != "" {
@@ -7763,6 +7800,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 					_, _ = dst.WriteString(strconv.Itoa(lvl))
 					_ = dst.WriteByte('>')
 					_ = postW.Flush()
+					releaseHTMLBufioWriter(postW)
 					if postBlocks.Len() > 0 {
 						_, _ = dst.Write(postBlocks.Bytes())
 					}

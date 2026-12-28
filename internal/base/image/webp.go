@@ -1125,7 +1125,7 @@ func readVP8LHuffTree(br *vp8lBitReader, alphabetSize int) (vp8lHuffTree, error)
 
 // buildVP8LHuffTree 由Canonical码长数组构建VP8L Huffman解码二叉树
 // 入参: codeLengths 各符号对应的Huffman码长数组
-// 返回: vp8lHuffTree 构建后的Huffman解码树, error 码长非法或过订阅错误
+// 返回: vp8lHuffTree 构建后的Huffman解码树, error 码长非法或码表溢出错误
 func buildVP8LHuffTree(codeLengths []int) (vp8lHuffTree, error) {
 	var blCount [16]int
 	nonZero := 0

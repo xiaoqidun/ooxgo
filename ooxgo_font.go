@@ -7387,14 +7387,14 @@ func (c *fontCatalog) measureVerticalText(family string, weight int, bold, itali
 	return out, totalH
 }
 
-// measureTextWidthWithOpenType 计算文本总排版宽度（常规无复杂特性文本走零分配纯advance快路免构造字形切片）
+// measureTextWidthWithOpenType 计算文本总排版宽度（常规无复杂特性文本走零分配纯advance快路径免构造字形切片）
 // 入参: family 字体族名, weight 显式100..900字重, bold 是否粗体, italic 是否斜体, sizePt 字号pt, text 待测量文本, ot Run级OpenType特性（可为nil）
 // 返回: float64 文本总排版宽度pt
 func (c *fontCatalog) measureTextWidthWithOpenType(family string, weight int, bold, italic bool, sizePt float64, text string, ot *OpenTypeFeatures) float64 {
 	return c.measureTextWidthWithOpenTypeOpts(family, weight, bold, italic, sizePt, text, ot, "", false)
 }
 
-// measureTextWidthWithOpenTypeOpts 按语言系统locl与显式标点压缩开关计算文本总排版宽度（常规文本走零分配快路）
+// measureTextWidthWithOpenTypeOpts 按语言系统locl与显式标点压缩开关计算文本总排版宽度（常规文本走零分配快路径）
 // 入参: family 字体族名, weight 显式100..900字重, bold 是否粗体, italic 是否斜体, sizePt 字号pt, text 待测量文本, ot Run级OpenType特性（可为nil）, lang BCP47或OpenType语言标签, disablePunctCompress 是否禁用CJK标点压缩
 // 返回: float64 文本总排版宽度pt
 func (c *fontCatalog) measureTextWidthWithOpenTypeOpts(family string, weight int, bold, italic bool, sizePt float64, text string, ot *OpenTypeFeatures, lang string, disablePunctCompress bool) float64 {

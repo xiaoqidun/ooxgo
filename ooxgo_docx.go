@@ -29746,7 +29746,7 @@ func (e *docxLayoutEngine) layoutSectionBlocks(ctx context.Context, sec *WordSec
 	}
 }
 
-// estimateImmediateNextHeight 计算紧邻下一块用于超页高keepNext链退化兜底的最小绑定高度
+// estimateImmediateNextHeight 计算紧邻下一块用于超页高keepNext链退化回退的最小绑定高度
 // 入参: prevBlk 当前块指针, nextBlk 紧邻下一块指针, availW 可用排版宽度
 // 返回: float64 紧邻下一块最小绑定高度
 func (e *docxLayoutEngine) estimateImmediateNextHeight(prevBlk, nextBlk *WordBlock, availW float64) float64 {

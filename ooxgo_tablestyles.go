@@ -3014,7 +3014,7 @@ func docxNextAccentSlot(accent string) string {
 	}
 }
 
-// docxBuiltinTableStyle 返回Word常用内置表格样式（含Accent1..6变体）的兜底docxStyle定义
+// docxBuiltinTableStyle 返回Word常用内置表格样式（含Accent1..6变体）的默认回退docxStyle定义
 // 入参: styleID DOCX表格样式ID或样式名, theme 文档主题数据（nil采用默认主题）
 // 返回: *docxStyle 内置表格样式定义，未命中时返回nil
 func docxBuiltinTableStyle(styleID string, theme *themeData) *docxStyle {

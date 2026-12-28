@@ -106,7 +106,7 @@ type DocumentFontInfo struct {
 
 // CollectUsedRunesByFamily 按字体族名分组收集DOCX/XLSX/PPTX文档（正文/母版/表格/SmartArt/Chart/OMML公式/自动编号）实际使用的Unicode字符集合
 // 入参: doc 目标文档对象（支持*Presentation、*WordDocument、*Workbook或*Reader）
-// 返回: map[string]map[rune]bool 规范化字体族名到用字集合的映射表（键"*"为兜底全局汇总集）
+// 返回: map[string]map[rune]bool 规范化字体族名到用字集合的映射表（键"*"为默认回退全局汇总集）
 func CollectUsedRunesByFamily(doc any) map[string]map[rune]bool {
 	if doc == nil {
 		return make(map[string]map[rune]bool)
@@ -384,7 +384,7 @@ func InspectFontData(data []byte, family, style, guid string) ([]DocumentFontInf
 	return out, nil
 }
 
-// fontEmbedAddText 向指定字族与兜底全局集合写入字符串中的全部Unicode字符
+// fontEmbedAddText 向指定字族与默认回退全局集合写入字符串中的全部Unicode字符
 // 入参: byFam 分字族用字映射表, family 目标字体族名, text 文本字符串
 func fontEmbedAddText(byFam map[string]map[rune]bool, family, text string) {
 	if text == "" {
@@ -1041,8 +1041,8 @@ func fontEmbedCollectWorkbookRunesByFamily(wb *Workbook) map[string]map[rune]boo
 	return byFam
 }
 
-// fontEmbedLookupFamilyRunes 从分字族用字映射中精确或按别名查找指定字族用字集合，未命中时回退全局兜底集合
-// 入参: byFam 分字族用字映射表, family 目标字体族名, fallback 全局兜底用字集合
+// fontEmbedLookupFamilyRunes 从分字族用字映射中精确或按别名查找指定字族用字集合，未命中时回退全局默认集合
+// 入参: byFam 分字族用字映射表, family 目标字体族名, fallback 全局回退用字集合
 // 返回: map[rune]bool 生效用字集合
 func fontEmbedLookupFamilyRunes(byFam map[string]map[rune]bool, family string, fallback map[rune]bool) map[rune]bool {
 	if len(byFam) == 0 {

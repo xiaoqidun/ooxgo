@@ -5242,7 +5242,7 @@ func pptxModifyVerifierAlgInfo(alg string) (string, int) {
 	}
 }
 
-// pptxResolveProtectionHash 从PresentationProtection解析或现算标准ECMA-376修改保护哈希且绝不吞错
+// pptxResolveProtectionHash 从PresentationProtection解析或现算标准ECMA-376修改保护哈希且绝不忽略错误
 // 入参: prot 演示文稿修改保护配置
 // 返回: ProtectionHash 保护哈希结构体, bool 是否包含有效修改保护, error 哈希计算错误
 func pptxResolveProtectionHash(prot *PresentationProtection) (ProtectionHash, bool, error) {
@@ -9344,7 +9344,7 @@ func pptxWriteEmbeddedFonts(ctx *pptxWriteContext, presPart string, fonts []Pres
 }
 
 // pptxWriteEmbeddedFontsWithFamilies 基于统一字体子集化与混淆服务按字族精确子集化（支持EOT解包二次子集化、TTC真实faceIndex与GSUB闭包）并写入ppt/fonts/
-// 入参: ctx PPTX写出状态, presPart 演示文稿主部件路径, fonts 内嵌字体列表, usedByFamily 按字族分组的用字映射, fallbackRunes 兜底全局用字集合, allocPresRID 分配主部件关系ID的回调
+// 入参: ctx PPTX写出状态, presPart 演示文稿主部件路径, fonts 内嵌字体列表, usedByFamily 按字族分组的用字映射, fallbackRunes 回退全局用字集合, allocPresRID 分配主部件关系ID的回调
 // 返回: []byte 内嵌字体列表XML字节切片, error 部件写出错误
 func pptxWriteEmbeddedFontsWithFamilies(ctx *pptxWriteContext, presPart string, fonts []PresentationEmbeddedFont, usedByFamily map[string]map[rune]bool, fallbackRunes map[rune]bool, allocPresRID func() string) ([]byte, error) {
 	if len(fonts) == 0 || ctx == nil || ctx.sink == nil {

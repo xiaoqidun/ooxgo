@@ -1596,7 +1596,7 @@ func (r *mceXMLReader) Close() error {
 	return nil
 }
 
-// readFast 在尚未检测到markup-compatibility/2006命名空间时以词法感知固定内存窗透传原始字节并维护完整祖先命名空间栈，命中MCE或超长标签时无缝切换至完整状态机
+// readFast 在尚未检测到markup-compatibility/2006命名空间时按XML词法边界的固定内存窗透传原始字节并维护完整祖先命名空间栈，命中MCE或超长标签时无缝切换至完整状态机
 // 入参: p 目标接收字节切片
 // 返回: int 实际写入字节数, error 读取错误或EOF, bool 是否已切换至完整MCE状态机
 func (r *mceXMLReader) readFast(p []byte) (int, error, bool) {
@@ -2091,7 +2091,7 @@ func (r *mceXMLReader) advanceFastScan() bool {
 	return false
 }
 
-// switchToMCE 将流式读取器从词法感知块透传模式无缝切换至完整ECMA-376 Part 3流式MCE状态机并恢复全部祖先命名空间栈
+// switchToMCE 将流式读取器从按XML词法边界块透传模式无缝切换至完整ECMA-376 Part 3流式MCE状态机并恢复全部祖先命名空间栈
 // 入参: offset fastBuf中尚未透传数据的起始偏移
 func (r *mceXMLReader) switchToMCE(offset int) {
 	tail := bytes.Clone(r.fastBuf[offset:])

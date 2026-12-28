@@ -3614,7 +3614,7 @@ func (t *SlideTable) DistributeCols() error {
 	return nil
 }
 
-// ApplyStyle 切换表格样式GUID与条件区域开关并清理旧样式派生填充与边框缓存（保留用户显式覆写，不将推导字色与背景写死回单元格覆盖层）
+// ApplyStyle 切换表格样式GUID与条件区域开关并清理旧样式派生填充与边框缓存（保留用户显式覆写，不将推导字色与背景固化回单元格覆盖层）
 // 入参: styleID 目标表格样式GUID, opts 可选表格样式选项
 // 返回: error 接收者为空错误
 func (t *SlideTable) ApplyStyle(styleID string, opts ...SlideTableStyleOptions) error {

@@ -148,7 +148,7 @@ var dmlPatternBitsLower = func() map[string][8]uint8 {
 // errRenderCacheFlightPanicked 表示渲染缓存singleFlight执行者发生panic导致本次并发加载中止
 var errRenderCacheFlightPanicked = errors.New("render cache flight panicked")
 
-// renderInvAlpha255LUT 预计算0..255预乘Alpha倒数表以消除逐像素解预乘浮点除法
+// renderInvAlpha255LUT 预计算0..255预乘Alpha倒数表以消除逐像素反预乘浮点除法
 var renderInvAlpha255LUT = func() [256]float64 {
 	var t [256]float64
 	for i := 1; i < 256; i++ {
@@ -296,10 +296,14 @@ type bitmapFlightKey struct {
 	maxMemoryBytes int64
 }
 
-// svgCacheKey 唯一标识SVG内容摘要与字体目录标识组合
+// svgCacheKey 唯一标识SVG内容摘要、字体目录标识与生效解码限额组合
 type svgCacheKey struct {
-	sum           [32]byte
-	fontCatalogID uint64
+	sum            [32]byte
+	fontCatalogID  uint64
+	maxPixels      int64
+	maxMemoryBytes int64
+	maxEdges       int64
+	maxLayers      int
 }
 
 // bitmapCacheNode 表示有界字节预算LRU链表中的单个位图或特效位图缓存节点
@@ -889,6 +893,29 @@ func extractBaseImageLimits(limits *gfxgo.Limits) (int64, int64) {
 		maxMem = -1
 	}
 	return maxPx, maxMem
+}
+
+// resolveSVGDecodeLimits 将可选gfxgo.Limits逐字段归一化为透传给gfxgo/svg的DecodeOptions.Limits（仅显式正值生效，nil或非正值不限制）
+// 入参: limits 可选渲染资源上限
+// 返回: gfxgo.Limits 归一化后的SVG解码限额
+func resolveSVGDecodeLimits(limits *gfxgo.Limits) gfxgo.Limits {
+	var out gfxgo.Limits
+	if limits == nil {
+		return out
+	}
+	if limits.MaxPixels > 0 {
+		out.MaxPixels = limits.MaxPixels
+	}
+	if limits.MaxMemoryBytes > 0 {
+		out.MaxMemoryBytes = limits.MaxMemoryBytes
+	}
+	if limits.MaxEdges > 0 {
+		out.MaxEdges = limits.MaxEdges
+	}
+	if limits.MaxLayers > 0 {
+		out.MaxLayers = limits.MaxLayers
+	}
+	return out
 }
 
 // decodeBitmapDirect 优先使用gfxgo直解PNG/JPEG至Surface并支持EXIF方向校正，其余格式无缝回退baseimg.DecodeWithLimits
@@ -1878,7 +1905,7 @@ func checkRenderLimits(pxW, pxH int, limits *gfxgo.Limits, checkFullBuffer bool)
 	return nil
 }
 
-// residualTopLevelImageEffects 提取SceneImageEffects中未被Ops列表覆盖的顶层特效字段，避免Ops非空时静默吞掉顶层特效且不重复执行同源操作
+// residualTopLevelImageEffects 提取SceneImageEffects中未被Ops列表覆盖的顶层特效字段，避免Ops非空时静默忽略顶层特效且不重复执行同源操作
 // 入参: eff 原始图像特效配置
 // 返回: *SceneImageEffects 仅含未覆盖顶层特效的新配置，全部已覆盖时返回nil
 func residualTopLevelImageEffects(eff *SceneImageEffects) *SceneImageEffects {
@@ -2815,7 +2842,15 @@ func applyImageColorEffectsSurface(ctx context.Context, src *gfxgo.Surface, eff 
 		}
 	}
 	if mat, ok := compileImageEffectsColorMatrix(eff); ok {
-		outSurf, err := (gfxgo.ColorMatrixFilter{Matrix: mat}).Apply(ctx, src)
+		cmSrc := src
+		if cmSrc.Format != gfxgo.PixelRGBA8Premul {
+			if rgbaSrc := surfaceToRGBA(cmSrc); rgbaSrc != nil {
+				if convSurf, serr := gfxgo.SurfaceFromRGBA(rgbaSrc, gfxgo.SRGB()); serr == nil && convSurf != nil {
+					cmSrc = convSurf
+				}
+			}
+		}
+		outSurf, err := (gfxgo.ColorMatrixFilter{Matrix: mat}).Apply(ctx, cmSrc)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -2836,7 +2871,7 @@ func applyImageColorEffectsSurface(ctx context.Context, src *gfxgo.Surface, eff 
 	return surf, out, nil
 }
 
-// applyImageColorEffectsContext 响应取消上下文对源*image.RGBA执行解预乘色彩与空间特效处理并保留未覆盖顶层字段
+// applyImageColorEffectsContext 响应取消上下文对源*image.RGBA执行反预乘色彩与空间特效处理并保留未覆盖顶层字段
 // 入参: ctx 取消上下文, src 源预乘RGBA图像, eff 图像色彩特效配置
 // 返回: *image.RGBA 处理后的预乘RGBA图像, error 取消或滤镜错误
 func applyImageColorEffectsContext(ctx context.Context, src *image.RGBA, eff *SceneImageEffects) (*image.RGBA, error) {
@@ -4470,7 +4505,7 @@ func loadScenePaintBitmap(ctx context.Context, p ScenePaint, shapePath *gfxgo.Pa
 	}
 	switch {
 	case fmtLow == "svg":
-		cached, err := imgCache.loadSVG(ctx, p.ImageData, fonts)
+		cached, err := imgCache.loadSVG(ctx, p.ImageData, fonts, limits)
 		if err != nil || cached == nil || cached.scene == nil {
 			return nil, 0, 0, err
 		}
@@ -7694,14 +7729,26 @@ func rasterizeSVGToRGBAWithLimits(ctx context.Context, svgData []byte, widthPt, 
 	if fonts == nil {
 		fonts = getDefaultMetafileFonts()
 	}
-	decOpts := svg.DecodeOptions{ResolveText: makeSVGTextResolver(fonts)}
+	decOpts := svg.DecodeOptions{ResolveText: makeSVGTextResolver(fonts), Limits: resolveSVGDecodeLimits(limits)}
 	doc, err := svg.Parse(ctx, bytes.NewReader(svgData), decOpts)
-	if err != nil || doc == nil {
+	if err != nil {
+		if errors.Is(err, gfxgo.ErrLimit) {
+			return nil, fmt.Errorf("%w: %w", ErrLimitExceeded, err)
+		}
 		return nil, err
 	}
+	if doc == nil {
+		return nil, nil
+	}
 	scene, err := doc.BuildScene(ctx, decOpts)
-	if err != nil || scene == nil {
+	if err != nil {
+		if errors.Is(err, gfxgo.ErrLimit) {
+			return nil, fmt.Errorf("%w: %w", ErrLimitExceeded, err)
+		}
 		return nil, err
+	}
+	if scene == nil {
+		return nil, nil
 	}
 	sw, sh := doc.Width(), doc.Height()
 	if !isFiniteFloat(sw) || sw <= 0 || !isFiniteFloat(sh) || sh <= 0 {
@@ -7763,6 +7810,14 @@ func rasterizeSVGToRGBAWithLimits(ctx context.Context, svgData []byte, widthPt, 
 				fit := math.Sqrt(maxPixels / area)
 				wF = math.Floor(wF * fit)
 				hF = math.Floor(hF * fit)
+				if wF < 1 {
+					wF = 1
+					hF = math.Min(hF, math.Floor(maxPixels))
+				}
+				if hF < 1 {
+					hF = 1
+					wF = math.Min(wF, math.Floor(maxPixels))
+				}
 			} else {
 				wF = math.Ceil(wF)
 				hF = math.Ceil(hF)
@@ -7772,7 +7827,7 @@ func rasterizeSVGToRGBAWithLimits(ctx context.Context, svgData []byte, widthPt, 
 			hF = math.Ceil(hF)
 		}
 	}
-	if !isFiniteFloat(wF) || !isFiniteFloat(hF) || wF < 1 || hF < 1 || wF > math.MaxInt32 || hF > math.MaxInt32 {
+	if !isFiniteFloat(wF) || !isFiniteFloat(hF) || wF > math.MaxInt32 || hF > math.MaxInt32 {
 		return nil, fmt.Errorf("%w: svg raster dimensions overflow", ErrLimitExceeded)
 	}
 	pxW := max(1, int(wF))
@@ -7780,6 +7835,19 @@ func rasterizeSVGToRGBAWithLimits(ctx context.Context, svgData []byte, widthPt, 
 	if maxDim > 0 {
 		pxW = min(maxDim, pxW)
 		pxH = min(maxDim, pxH)
+	} else if limPx, hasLim := resolveRenderPixelLimit(limits, renderMaxDecodePixels); hasLim {
+		if hi, px := bits.Mul64(uint64(pxW), uint64(pxH)); hi != 0 || px > limPx {
+			fit := math.Sqrt(float64(limPx) / math.Max(float64(pxW)*float64(pxH), 1))
+			pxW = max(1, int(math.Floor(float64(pxW)*fit)))
+			pxH = max(1, int(math.Floor(float64(pxH)*fit)))
+			if hi2, px2 := bits.Mul64(uint64(pxW), uint64(pxH)); hi2 != 0 || px2 > limPx {
+				if pxW >= pxH && pxW > 1 {
+					pxW = max(1, int(limPx/uint64(pxH)))
+				} else if pxH > 1 {
+					pxH = max(1, int(limPx/uint64(pxW)))
+				}
+			}
+		}
 	}
 	if err := checkBitmapDecodeLimits(pxW, pxH, limits); err != nil {
 		return nil, err
@@ -7851,7 +7919,7 @@ func recordSceneImage(rec *gfxgo.Recorder, img *SceneImage, rc *renderContext) {
 		}
 		switch format {
 		case "svg":
-			if cached, err := rc.imgCache.loadSVG(rc.ctx, img.Data, rc.fonts); err == nil && cached.scene != nil {
+			if cached, err := rc.imgCache.loadSVG(rc.ctx, img.Data, rc.fonts, rc.limits); err == nil && cached.scene != nil {
 				sw, sh := cached.w, cached.h
 				if !isFiniteFloat(sw) || sw <= 0 || !isFiniteFloat(sh) || sh <= 0 {
 					b := cached.scene.Bounds()
@@ -10353,7 +10421,7 @@ func (r *Renderer) sceneAtWithGen(index int) (*PageScene, uint64, error) {
 	return sc, gen, nil
 }
 
-// mergeOptions 以渲染器默认配置为基准合并单次覆盖选项（非零或非有限字段均覆盖默认配置以避免静默吞掉非法DPI/Scale）
+// mergeOptions 以渲染器默认配置为基准合并单次覆盖选项（非零或非有限字段均覆盖默认配置以避免静默忽略非法DPI/Scale）
 // 入参: override 单次渲染覆盖选项
 // 返回: RenderOptions 合并后的有效渲染选项
 func (r *Renderer) mergeOptions(override RenderOptions) RenderOptions {
@@ -11031,10 +11099,10 @@ func (c *renderImageCache) loadPatternSurface(pattern string, fg, bg gfxgo.Color
 	return surf
 }
 
-// loadSVG 并发安全地按内容摘要、字体目录与引用计数singleFlight解析并缓存嵌入式SVG文档与桥接字体轮廓的场景
-// 入参: ctx 取消上下文, data SVG原始字节, fonts 文本转轮廓采用的字体目录
-// 返回: *cachedSVGDoc 解析并缓存的SVG条目, error 解析、取消或构建错误
-func (c *renderImageCache) loadSVG(ctx context.Context, data []byte, fonts *fontCatalog) (*cachedSVGDoc, error) {
+// loadSVG 并发安全地按内容摘要、字体目录、解码限额与引用计数singleFlight解析并缓存嵌入式SVG文档与桥接字体轮廓的场景
+// 入参: ctx 取消上下文, data SVG原始字节, fonts 文本转轮廓采用的字体目录, limits 可选渲染资源上限
+// 返回: *cachedSVGDoc 解析并缓存的SVG条目, error 解析、限额、取消或构建错误
+func (c *renderImageCache) loadSVG(ctx context.Context, data []byte, fonts *fontCatalog, limits *gfxgo.Limits) (*cachedSVGDoc, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -11045,7 +11113,15 @@ func (c *renderImageCache) loadSVG(ctx context.Context, data []byte, fonts *font
 	if fonts != nil {
 		fontCatalogID = fonts.id
 	}
-	key := svgCacheKey{sum: sha256.Sum256(data), fontCatalogID: fontCatalogID}
+	decLimits := resolveSVGDecodeLimits(limits)
+	key := svgCacheKey{
+		sum:            sha256.Sum256(data),
+		fontCatalogID:  fontCatalogID,
+		maxPixels:      decLimits.MaxPixels,
+		maxMemoryBytes: decLimits.MaxMemoryBytes,
+		maxEdges:       decLimits.MaxEdges,
+		maxLayers:      decLimits.MaxLayers,
+	}
 	c.mu.Lock()
 	if cached, ok := c.svgs[key]; ok {
 		c.mu.Unlock()
@@ -11093,7 +11169,7 @@ func (c *renderImageCache) loadSVG(ctx context.Context, data []byte, fonts *font
 					panicVal = r
 				}
 			}()
-			decOpts := svg.DecodeOptions{ResolveText: makeSVGTextResolver(fonts)}
+			decOpts := svg.DecodeOptions{ResolveText: makeSVGTextResolver(fonts), Limits: decLimits}
 			var doc *svg.Document
 			doc, err = svg.Parse(workCtx, bytes.NewReader(data), decOpts)
 			if err == nil {
@@ -11101,18 +11177,21 @@ func (c *renderImageCache) loadSVG(ctx context.Context, data []byte, fonts *font
 				scene, err = doc.BuildScene(workCtx, decOpts)
 				if err == nil {
 					w, h := doc.Width(), doc.Height()
-					if w <= 0 || h <= 0 {
+					if !isFiniteFloat(w) || w <= 0 || !isFiniteFloat(h) || h <= 0 {
 						if vb, ok := doc.ViewBox(); ok {
-							if w <= 0 {
+							if (!isFiniteFloat(w) || w <= 0) && isFiniteFloat(vb.Width()) && vb.Width() > 0 {
 								w = vb.Width()
 							}
-							if h <= 0 {
+							if (!isFiniteFloat(h) || h <= 0) && isFiniteFloat(vb.Height()) && vb.Height() > 0 {
 								h = vb.Height()
 							}
 						}
 					}
 					entry = &cachedSVGDoc{scene: scene, w: w, h: h}
 				}
+			}
+			if err != nil && errors.Is(err, gfxgo.ErrLimit) {
+				err = fmt.Errorf("%w: %w", ErrLimitExceeded, err)
 			}
 			completed = true
 		}()
@@ -12689,7 +12768,7 @@ func (w *svgSceneWriter) resolveSVGPaintForPath(p ScenePaint, shapePath *gfxgo.P
 					ic = newRenderImageCache()
 					w.imgCache = ic
 				}
-				if cached, cerr := ic.loadSVG(w.ctx, p.ImageData, w.fonts); cerr == nil && cached != nil && cached.scene != nil {
+				if cached, cerr := ic.loadSVG(w.ctx, p.ImageData, w.fonts, w.opts.Limits); cerr == nil && cached != nil && cached.scene != nil {
 					sw, sh := cached.w, cached.h
 					if !isFiniteFloat(sw) || sw <= 0 || !isFiniteFloat(sh) || sh <= 0 {
 						sb := cached.scene.Bounds()
@@ -12701,6 +12780,17 @@ func (w *svgSceneWriter) resolveSVGPaintForPath(p ScenePaint, shapePath *gfxgo.P
 						hasNatPx = true
 						_, _, stw, sth, _, _ := computeTilePatternBox(b, natPxW, natPxH, p.TileScaleX, p.TileScaleY, p.TileOffsetX, p.TileOffsetY, p.TileAlign)
 						tileRef = gfxgo.RectXYWH(0, 0, stw, sth)
+					}
+				} else if cerr != nil {
+					if isContextCancelErr(cerr, w.ctx) {
+						if w.ctxErr == nil {
+							w.ctxErr = contextCancelErr(cerr, w.ctx)
+						}
+						return "none", 0
+					}
+					if errors.Is(cerr, ErrLimitExceeded) || errors.Is(cerr, gfxgo.ErrLimit) {
+						w.warn("svg", "imageDecodeFailed", cerr.Error())
+						return "none", 0
 					}
 				}
 			} else if isMetafileFormat(fmtLow) {
@@ -14291,7 +14381,7 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 				ic = newRenderImageCache()
 				w.imgCache = ic
 			}
-			if cached, cerr := ic.loadSVG(w.ctx, imgData, w.fonts); cerr == nil && cached != nil && cached.scene != nil {
+			if cached, cerr := ic.loadSVG(w.ctx, imgData, w.fonts, w.opts.Limits); cerr == nil && cached != nil && cached.scene != nil {
 				sw, sh := cached.w, cached.h
 				if !isFiniteFloat(sw) || sw <= 0 || !isFiniteFloat(sh) || sh <= 0 {
 					sb := cached.scene.Bounds()
@@ -14303,6 +14393,17 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 					hasNatPx = true
 					_, _, stw, sth, _, _ := computeTilePatternBox(img.Bounds, natPxW, natPxH, img.ImageEffects.TileScaleX, img.ImageEffects.TileScaleY, img.ImageEffects.TileOffsetX, img.ImageEffects.TileOffsetY, img.ImageEffects.TileAlign)
 					tileRef = gfxgo.RectXYWH(0, 0, stw, sth)
+				}
+			} else if cerr != nil {
+				if isContextCancelErr(cerr, w.ctx) {
+					if w.ctxErr == nil {
+						w.ctxErr = contextCancelErr(cerr, w.ctx)
+					}
+					return
+				}
+				if errors.Is(cerr, ErrLimitExceeded) || errors.Is(cerr, gfxgo.ErrLimit) {
+					w.warn("svg", "imageDecodeFailed", cerr.Error())
+					return
 				}
 			}
 		} else if isMetafileFormat(format) {
@@ -14475,9 +14576,6 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 			}
 			sharedID, exists := w.sharedPool.images[key]
 			if !exists {
-				w.sharedPool.nextID++
-				sharedID = "sh_img" + strconv.Itoa(w.sharedPool.nextID)
-				w.sharedPool.images[key] = sharedID
 				natW, natH := 0.0, 0.0
 				if rgbaImg != nil {
 					natW = float64(rgbaImg.Bounds().Dx())
@@ -14487,8 +14585,17 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 					if info, perr := baseimg.ProbeWithLimits(w.ctx, payload, maxPx, maxMem); perr == nil && info.Width > 0 && info.Height > 0 {
 						natW = float64(info.Width)
 						natH = float64(info.Height)
+					} else if perr != nil && isContextCancelErr(perr, w.ctx) {
+						w.body.Truncate(bodyMark)
+						if w.ctxErr == nil {
+							w.ctxErr = contextCancelErr(perr, w.ctx)
+						}
+						return
 					}
 				}
+				w.sharedPool.nextID++
+				sharedID = "sh_img" + strconv.Itoa(w.sharedPool.nextID)
+				w.sharedPool.images[key] = sharedID
 				if !isFiniteFloat(natW) || !isFiniteFloat(natH) || natW <= 0 || natH <= 0 {
 					natW = math.Max(drawRect.Width(), 1)
 					natH = math.Max(drawRect.Height(), 1)

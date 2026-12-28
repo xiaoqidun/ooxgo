@@ -1901,7 +1901,7 @@ func collectPageSearchLines(scene *PageScene, fonts *fontCatalog) []sceneSearchL
 	return lines
 }
 
-// mergeSearchMatchRects 将命中区间内的逐字符矩形合并为连续紧致的高亮矩形列表
+// mergeSearchMatchRects 将命中区间内的逐字符矩形合并为连续紧凑的高亮矩形列表
 // 入参: rects 命中字符矩形切片, isVert 是否为竖排视觉行
 // 返回: []gfxgo.Rect 合并后的高亮矩形列表
 func mergeSearchMatchRects(rects []gfxgo.Rect, isVert bool) []gfxgo.Rect {
