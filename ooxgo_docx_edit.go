@@ -4485,8 +4485,8 @@ func (r *WordRun) SetFontFamily(family string) *WordRun {
 	r.FontHighANSITheme = ""
 	r.FontEastAsiaTheme = ""
 	r.FontCSTheme = ""
-	r.directFontAscii = true
-	r.directFontHAnsi = true
+	r.directFontASCII = true
+	r.directFontHighANSI = true
 	r.directFontEA = true
 	r.directFontCS = true
 	return r
@@ -4733,8 +4733,8 @@ func (r *WordRun) ClearFormatting() *WordRun {
 	r.directFontSizeCS = false
 	r.parsedFontSizeCS = 0
 	r.directColor = false
-	r.directFontAscii = false
-	r.directFontHAnsi = false
+	r.directFontASCII = false
+	r.directFontHighANSI = false
 	r.directFontEA = false
 	r.directFontCS = false
 	r.hasExplicitColor = false

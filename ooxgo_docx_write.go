@@ -50,7 +50,7 @@ const (
 	docxCTComments             = "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"
 	docxCTCommentsExtended     = "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml"
 	docxCTCommentsExtensible   = "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtensible+xml"
-	docxCTCommentsIds          = "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsIds+xml"
+	docxCTCommentsIDs          = "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsIds+xml"
 	docxCTPeople               = "application/vnd.openxmlformats-officedocument.wordprocessingml.people+xml"
 	docxCTFontTable            = "application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml"
 	docxCTObfuscatedFont       = "application/vnd.openxmlformats-officedocument.obfuscatedFont"
@@ -1619,7 +1619,7 @@ func docxWriteSectPrBodyNodes(b *bytes.Buffer, sec WordSection) {
 		if !cols.EqualWidth && len(cols.Cols) > 0 {
 			b.WriteString(` w:equalWidth="0"`)
 		}
-		if cols.Sep {
+		if cols.Separator {
 			b.WriteString(` w:sep="1"`)
 		}
 		if !cols.EqualWidth && len(cols.Cols) > 0 {
@@ -5459,11 +5459,11 @@ func docxWriteRPr(b *bytes.Buffer, r WordRun) {
 		inner.WriteString(`"/>`)
 	}
 	fontModified := !r.fromParsedStyle || (r.FontFamily != "" && r.FontFamily != r.parsedFontFamily)
-	hasThemeFont := (r.FontASCIITheme != "" && (pd == nil || pd.hasAsciiTheme || r.FontASCIITheme != pd.fontAsciiTheme)) ||
-		(r.FontHighANSITheme != "" && (pd == nil || pd.hasHAnsiTheme || r.FontHighANSITheme != pd.fontHAnsiTheme)) ||
+	hasThemeFont := (r.FontASCIITheme != "" && (pd == nil || pd.hasASCIITheme || r.FontASCIITheme != pd.fontASCIITheme)) ||
+		(r.FontHighANSITheme != "" && (pd == nil || pd.hasHighANSITheme || r.FontHighANSITheme != pd.fontHighANSITheme)) ||
 		(r.FontEastAsiaTheme != "" && (pd == nil || pd.hasEATheme || r.FontEastAsiaTheme != pd.fontEastAsiaTheme)) ||
 		(r.FontCSTheme != "" && (pd == nil || pd.hasCSTheme || r.FontCSTheme != pd.fontCSTheme))
-	hasDirectFont := r.directFontAscii || r.directFontHAnsi || r.directFontEA || r.directFontCS
+	hasDirectFont := r.directFontASCII || r.directFontHighANSI || r.directFontEA || r.directFontCS
 	if fontModified || hasThemeFont || hasDirectFont {
 		var fa, fha, fea, fcs string
 		if fontModified {
@@ -5484,10 +5484,10 @@ func docxWriteRPr(b *bytes.Buffer, r WordRun) {
 				fcs = fa
 			}
 		} else {
-			if r.directFontAscii {
+			if r.directFontASCII {
 				fa = r.FontASCII
 			}
-			if r.directFontHAnsi {
+			if r.directFontHighANSI {
 				fha = r.FontHighANSI
 			}
 			if r.directFontEA {
@@ -5516,7 +5516,7 @@ func docxWriteRPr(b *bytes.Buffer, r WordRun) {
 				writeXMLEscaped(&inner, fa)
 				inner.WriteByte('"')
 			}
-			if r.FontASCIITheme != "" && (pd == nil || pd.hasAsciiTheme || r.FontASCIITheme != pd.fontAsciiTheme) {
+			if r.FontASCIITheme != "" && (pd == nil || pd.hasASCIITheme || r.FontASCIITheme != pd.fontASCIITheme) {
 				inner.WriteString(` w:asciiTheme="`)
 				writeXMLEscaped(&inner, r.FontASCIITheme)
 				inner.WriteByte('"')
@@ -5526,7 +5526,7 @@ func docxWriteRPr(b *bytes.Buffer, r WordRun) {
 				writeXMLEscaped(&inner, fha)
 				inner.WriteByte('"')
 			}
-			if r.FontHighANSITheme != "" && (pd == nil || pd.hasHAnsiTheme || r.FontHighANSITheme != pd.fontHAnsiTheme) {
+			if r.FontHighANSITheme != "" && (pd == nil || pd.hasHighANSITheme || r.FontHighANSITheme != pd.fontHighANSITheme) {
 				inner.WriteString(` w:hAnsiTheme="`)
 				writeXMLEscaped(&inner, r.FontHighANSITheme)
 				inner.WriteByte('"')
@@ -15769,7 +15769,7 @@ func (d *WordDocument) writeToContext(ctx context.Context, w io.Writer, opts ...
 			relTypeComments,
 			docxRelTypeCommentsExtended,
 			docxRelTypeCommentsExtensible,
-			docxRelTypeCommentsIds,
+			docxRelTypeCommentsIDs,
 			docxRelTypePeople,
 		} {
 			markSrcRelManaged(rt)
@@ -15866,7 +15866,7 @@ func (d *WordDocument) writeToContext(ctx context.Context, w io.Writer, opts ...
 			relTypeComments:               true,
 			docxRelTypeCommentsExtended:   true,
 			docxRelTypeCommentsExtensible: true,
-			docxRelTypeCommentsIds:        true,
+			docxRelTypeCommentsIDs:        true,
 			docxRelTypePeople:             true,
 			relTypeHyperlink:              true,
 			relTypeImage:                  true,
@@ -17001,9 +17001,9 @@ func (s *docxWriterState) writeCommentsPart(docPart string, comments []WordComme
 		}
 	}
 	cidBuf.WriteString(`</w16cid:commentsIds>`)
-	commentsIdsPart := s.resolveAuxPartPath(docPart, docxRelTypeCommentsIds, "word/commentsIds.xml")
-	s.ow.addPart(commentsIdsPart, docxCTCommentsIds, cidBuf.Bytes())
-	s.addInternalRel(docPart, docxRelTypeCommentsIds, docxRelTargetPath(docPart, commentsIdsPart))
+	commentsIdsPart := s.resolveAuxPartPath(docPart, docxRelTypeCommentsIDs, "word/commentsIds.xml")
+	s.ow.addPart(commentsIdsPart, docxCTCommentsIDs, cidBuf.Bytes())
+	s.addInternalRel(docPart, docxRelTypeCommentsIDs, docxRelTargetPath(docPart, commentsIdsPart))
 	cexBuf.WriteString(`</w16cex:commentsExtensible>`)
 	commentsExtensiblePart := s.resolveAuxPartPath(docPart, docxRelTypeCommentsExtensible, "word/commentsExtensible.xml")
 	s.ow.addPart(commentsExtensiblePart, docxCTCommentsExtensible, cexBuf.Bytes())
@@ -18041,7 +18041,7 @@ func (s *docxWriterState) buildSectPrXMLWithPrev(docPart string, sec WordSection
 		if !cols.EqualWidth && len(cols.Cols) > 0 {
 			b.WriteString(` w:equalWidth="0"`)
 		}
-		if cols.Sep {
+		if cols.Separator {
 			b.WriteString(` w:sep="1"`)
 		}
 		if !cols.EqualWidth && len(cols.Cols) > 0 {

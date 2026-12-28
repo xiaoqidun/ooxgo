@@ -1498,7 +1498,7 @@ func (vm *type2VM) exec(code []byte, depth int) (bool, error) {
 			}
 			numBlends := int(rawBlends)
 			d := &vm.vstore.datas[vm.vsIndex]
-			k := len(d.regionIndexes)
+			k := len(d.regionIndices)
 			if numBlends <= 0 || k < 0 || k > vm.n {
 				return false, fmt.Errorf("invalid CFF2 blend state")
 			}
@@ -1516,7 +1516,7 @@ func (vm *type2VM) exec(code []byte, depth int) (bool, error) {
 				} else {
 					scalars = make([]float64, k)
 				}
-				for r, regIdx := range d.regionIndexes {
+				for r, regIdx := range d.regionIndices {
 					if int(regIdx) < len(vm.vstore.regions) {
 						scalars[r] = evalVariationRegionScalar(vm.vstore.regions[regIdx], vm.coords)
 					}

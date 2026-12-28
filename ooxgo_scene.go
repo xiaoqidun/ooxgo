@@ -2474,10 +2474,10 @@ func clonePageSceneForPublic(scene *PageScene, shared, materializeOutlines bool,
 	return scene
 }
 
-// sceneBidiMirrorRune 返回常用BiDi成对标点的镜像Unicode码点，无镜像映射时返回原码点
+// sceneBIDIMirrorRune 返回常用BiDi成对标点的镜像Unicode码点，无镜像映射时返回原码点
 // 入参: r Unicode码点
 // 返回: rune 镜像后的Unicode码点
-func sceneBidiMirrorRune(r rune) rune {
+func sceneBIDIMirrorRune(r rune) rune {
 	switch r {
 	case '(':
 		return ')'
@@ -2536,7 +2536,7 @@ func sceneClusterRunesMatch(runes []rune, pos int, target []rune, allowMirror bo
 		if lr == tr {
 			continue
 		}
-		if allowMirror && sceneBidiMirrorRune(lr) == tr {
+		if allowMirror && sceneBIDIMirrorRune(lr) == tr {
 			continue
 		}
 		return false

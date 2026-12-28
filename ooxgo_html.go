@@ -338,8 +338,8 @@ type htmlSceneFlowItem struct {
 type htmlDocxStyleResolved struct {
 	fontSize     float64
 	fontFamily   string
-	fontAscii    string
-	fontHAnsi    string
+	fontASCII    string
+	fontHighANSI string
 	fontEastAsia string
 	fontCS       string
 	color        gfxgo.Color
@@ -5152,17 +5152,17 @@ func htmlDocxMergeRunStyle(dst *htmlDocxStyleResolved, src *WordRun, th *themeDa
 		dst.fontFamily = f
 	}
 	if f := strings.TrimSpace(src.FontASCII); f != "" {
-		dst.fontAscii = f
+		dst.fontASCII = f
 	} else if src.FontASCIITheme != "" && th != nil {
 		if tf := th.resolveThemeFontForLang(src.FontASCIITheme, ""); tf != "" {
-			dst.fontAscii = tf
+			dst.fontASCII = tf
 		}
 	}
 	if f := strings.TrimSpace(src.FontHighANSI); f != "" {
-		dst.fontHAnsi = f
+		dst.fontHighANSI = f
 	} else if src.FontHighANSITheme != "" && th != nil {
 		if tf := th.resolveThemeFontForLang(src.FontHighANSITheme, ""); tf != "" {
-			dst.fontHAnsi = tf
+			dst.fontHighANSI = tf
 		}
 	}
 	if f := strings.TrimSpace(src.FontEastAsia); f != "" {
@@ -5558,7 +5558,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 	if baseFontSize <= 0 {
 		baseFontSize = docxDefaultFontSize
 	}
-	baseFontFamily := htmlDocxPickFontForText(baseStyle.fontFamily, baseStyle.fontAscii, baseStyle.fontHAnsi, baseStyle.fontEastAsia, baseStyle.fontCS, "")
+	baseFontFamily := htmlDocxPickFontForText(baseStyle.fontFamily, baseStyle.fontASCII, baseStyle.fontHighANSI, baseStyle.fontEastAsia, baseStyle.fontCS, "")
 	fieldCtx := htmlDocxBuildFieldCtx(doc, pageMap, totalPages)
 	listState := htmlDocxNewFlowListState(doc)
 	curSecIdx := 0
@@ -6303,7 +6303,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 				effSize = inherited.fontSize
 			}
 			runFam := htmlDocxPickFontForText(run.FontFamily, run.FontASCII, run.FontHighANSI, run.FontEastAsia, run.FontCS, resolvedText)
-			inhFam := htmlDocxPickFontForText(inherited.fontFamily, inherited.fontAscii, inherited.fontHAnsi, inherited.fontEastAsia, inherited.fontCS, resolvedText)
+			inhFam := htmlDocxPickFontForText(inherited.fontFamily, inherited.fontASCII, inherited.fontHighANSI, inherited.fontEastAsia, inherited.fontCS, resolvedText)
 			effFam := runFam
 			if effFam == "" {
 				effFam = inhFam
@@ -6346,7 +6346,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 			}
 			var st strings.Builder
 			if !inHeading {
-				hasDirectFont := run.directFontAscii || run.directFontHAnsi || run.directFontEA || run.directFontCS
+				hasDirectFont := run.directFontASCII || run.directFontHighANSI || run.directFontEA || run.directFontCS
 				sizeDiffFromBase := effSize > 0 && isFiniteFloat(effSize) && math.Abs(effSize-baseFontSize) > 0.5
 				sizeNonStd := effSize > 0 && isFiniteFloat(effSize) && math.Abs(effSize-11.0) > 0.5 && math.Abs(effSize-10.5) > 0.5
 				if (run.directFontSize && sizeNonStd) || sizeDiffFromBase || (!run.fromParsedStyle && sizeNonStd) {
@@ -8257,7 +8257,7 @@ func htmlXLSXSheetHasHeaderRow(wb *Workbook, sh *Sheet, sheetIdx int, visibleRow
 			if !strings.EqualFold(strings.TrimSpace(dn.Name), "_xlnm.print_titles") {
 				continue
 			}
-			if dn.HasLocalID && dn.LocalSheetID != sheetIdx {
+			if dn.HasLocalSheetID && dn.LocalSheetID != sheetIdx {
 				continue
 			}
 			if repRows, _ := xlsxParsePrintTitles(dn.Formula); repRows != "" {

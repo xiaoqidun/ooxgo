@@ -4023,7 +4023,7 @@ func renderSmartArtTextBodyWithResolver(tb *smartArtTextBody, xf dmlTransform, p
 				texts[i] = rr.text
 				runRTL[i] = rr.rtl
 			}
-			spans := reorderBidiRuns(texts, runRTL, ln.rtl)
+			spans := reorderBIDIRuns(texts, runRTL, ln.rtl)
 			for _, sp := range spans {
 				rr := ln.runs[sp.runIdx]
 				seg := rr.text[sp.start:sp.end]

@@ -378,7 +378,7 @@ type WorkbookStreamWriter struct {
 	tplOrigFontCount       int
 	tplOrigFillCount       int
 	tplOrigBorderCount     int
-	tplOrigDxfCount        int
+	tplOrigDXFCount        int
 	tplOrigNumFmtCount     int
 	tplOrigMaxNumFmtID     int
 	tplOrigPersonCount     int
@@ -978,7 +978,7 @@ func NewWorkbookStreamWriterFromReader(w io.Writer, src *Reader, opts ...WriteOp
 			sw.tplOrigStylesXML = origStyles
 			sw.tplStyles = xp.loadStyles()
 			var cntErr error
-			sw.tplOrigXfCount, sw.tplOrigFontCount, sw.tplOrigFillCount, sw.tplOrigBorderCount, sw.tplOrigDxfCount, sw.tplOrigNumFmtCount, sw.tplOrigMaxNumFmtID, cntErr = xlsxStreamCountStylesSectionsCheckedWithPkg(origStyles, xp.pkg)
+			sw.tplOrigXfCount, sw.tplOrigFontCount, sw.tplOrigFillCount, sw.tplOrigBorderCount, sw.tplOrigDXFCount, sw.tplOrigNumFmtCount, sw.tplOrigMaxNumFmtID, cntErr = xlsxStreamCountStylesSectionsCheckedWithPkg(origStyles, xp.pkg)
 			if cntErr != nil {
 				sw.Abort()
 				return nil, cntErr
@@ -2420,7 +2420,7 @@ func xlsxStreamMergeTemplateStylesXMLErrWithPkg(origXML []byte, sb *xlsxStyleBui
 	if len(sb.dxfs) > 0 {
 		var dBuf []byte
 		for _, d := range sb.dxfs {
-			dBuf = xlsxAppendDxfBodyXML(dBuf, "dxf", d)
+			dBuf = xlsxAppendDXFBodyXML(dBuf, "dxf", d)
 		}
 		out = xlsxStreamMergeXMLSection(out, "dxfs", dBuf, origDxf+len(sb.dxfs), []string{"tableStyles", "colors", "extLst"}, "styleSheet")
 	}
@@ -4505,10 +4505,10 @@ func xlsxStreamPatchTemplateWorkbookXML(origWBXML []byte, added []xlsxStreamShee
 				parts = append(parts, fmt.Sprintf("%s!$%s$%d:$%s$%d", quoted, xlsxColIndexToName(sc0), sr0+1, xlsxColIndexToName(ec0), er0+1))
 			}
 			printNames = append(printNames, DefinedName{
-				Name:         "_xlnm.Print_Area",
-				Formula:      strings.Join(parts, ","),
-				LocalSheetID: si,
-				HasLocalID:   true,
+				Name:            "_xlnm.Print_Area",
+				Formula:         strings.Join(parts, ","),
+				LocalSheetID:    si,
+				HasLocalSheetID: true,
 			})
 			replacePrintArea[si] = true
 		}
@@ -4521,10 +4521,10 @@ func xlsxStreamPatchTemplateWorkbookXML(origWBXML []byte, added []xlsxStreamShee
 		}
 		if len(titleParts) > 0 {
 			printNames = append(printNames, DefinedName{
-				Name:         "_xlnm.Print_Titles",
-				Formula:      strings.Join(titleParts, ","),
-				LocalSheetID: si,
-				HasLocalID:   true,
+				Name:            "_xlnm.Print_Titles",
+				Formula:         strings.Join(titleParts, ","),
+				LocalSheetID:    si,
+				HasLocalSheetID: true,
 			})
 			replacePrintTitles[si] = true
 		}
@@ -4539,7 +4539,7 @@ func xlsxStreamPatchTemplateWorkbookXML(origWBXML []byte, added []xlsxStreamShee
 			dnBuf = append(dnBuf, `<definedName name="`...)
 			dnBuf = xlsxAppendXStringXML(dnBuf, dn.Name)
 			dnBuf = append(dnBuf, '"')
-			if dn.HasLocalID && dn.LocalSheetID >= 0 && dn.LocalSheetID < len(w.sheets) {
+			if dn.HasLocalSheetID && dn.LocalSheetID >= 0 && dn.LocalSheetID < len(w.sheets) {
 				dnBuf = append(dnBuf, ` localSheetId="`...)
 				dnBuf = strconv.AppendInt(dnBuf, int64(dn.LocalSheetID), 10)
 				dnBuf = append(dnBuf, '"')
@@ -8510,7 +8510,7 @@ func (w *WorkbookStreamWriter) DeleteSheet(name string) error {
 	if len(w.definedNames) > 0 {
 		kept := w.definedNames[:0]
 		for _, dn := range w.definedNames {
-			if dn.HasLocalID {
+			if dn.HasLocalSheetID {
 				if dn.LocalSheetID == idx {
 					continue
 				}
@@ -10848,7 +10848,7 @@ func (w *WorkbookStreamWriter) CloseContext(ctx context.Context) error {
 		if err := w.opc.AddPart(wbPath, finalWBCT, finalWBXML); err != nil {
 			return abort(err)
 		}
-		finalStyles, stErr := xlsxStreamMergeTemplateStylesXMLErrWithPkg(w.tplOrigStylesXML, w.sb, w.tplOrigXfCount, w.tplOrigFontCount, w.tplOrigFillCount, w.tplOrigBorderCount, w.tplOrigDxfCount, w.tplOrigNumFmtCount, w.tplOrigMaxNumFmtID, w.tplPkg)
+		finalStyles, stErr := xlsxStreamMergeTemplateStylesXMLErrWithPkg(w.tplOrigStylesXML, w.sb, w.tplOrigXfCount, w.tplOrigFontCount, w.tplOrigFillCount, w.tplOrigBorderCount, w.tplOrigDXFCount, w.tplOrigNumFmtCount, w.tplOrigMaxNumFmtID, w.tplPkg)
 		if stErr != nil {
 			return abort(stErr)
 		}
@@ -12909,9 +12909,9 @@ func (s *SheetStreamWriter) Flush() error {
 	if len(s.conditionalFormats) > 0 {
 		dxfOff := 0
 		if s.wb.tplMode && len(s.wb.tplOrigStylesXML) > 0 {
-			dxfOff = s.wb.tplOrigDxfCount
+			dxfOff = s.wb.tplOrigDXFCount
 		}
-		buf, x14Bars = xlsxAppendConditionalFormattingsXMLWithDxfOffset(buf, s.conditionalFormats, s.wb.sb, dxfOff)
+		buf, x14Bars = xlsxAppendConditionalFormattingsXMLWithDXFOffset(buf, s.conditionalFormats, s.wb.sb, dxfOff)
 	}
 	buf = xlsxAppendDataValidationsXML(buf, s.dataValidations)
 	if len(s.hyperlinks) > 0 {

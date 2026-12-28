@@ -513,34 +513,34 @@ func pptxPathToCustomGeometry(localPath gfxgo.Path, bounds gfxgo.Rect) *CustomGe
 		gy := math.Round(pt.Y * emuPerPt)
 		return [2]string{strconv.FormatInt(int64(gx), 10), strconv.FormatInt(int64(gy), 10)}
 	}
-	var cmds []CustomGeometryCmd
+	var cmds []CustomGeometryCommand
 	var cur, subStart gfxgo.Point
 	for seg := range localPath.Segments() {
 		switch seg.Verb {
 		case gfxgo.VerbMove:
-			cmds = append(cmds, CustomGeometryCmd{Kind: "moveTo", Points: [][2]string{fmtPt(seg.P0)}})
+			cmds = append(cmds, CustomGeometryCommand{Kind: "moveTo", Points: [][2]string{fmtPt(seg.P0)}})
 			cur = seg.P0
 			subStart = seg.P0
 		case gfxgo.VerbLine:
-			cmds = append(cmds, CustomGeometryCmd{Kind: "lnTo", Points: [][2]string{fmtPt(seg.P0)}})
+			cmds = append(cmds, CustomGeometryCommand{Kind: "lnTo", Points: [][2]string{fmtPt(seg.P0)}})
 			cur = seg.P0
 		case gfxgo.VerbQuad:
-			cmds = append(cmds, CustomGeometryCmd{Kind: "quadBezTo", Points: [][2]string{fmtPt(seg.P0), fmtPt(seg.P1)}})
+			cmds = append(cmds, CustomGeometryCommand{Kind: "quadBezTo", Points: [][2]string{fmtPt(seg.P0), fmtPt(seg.P1)}})
 			cur = seg.P1
 		case gfxgo.VerbCubic:
-			cmds = append(cmds, CustomGeometryCmd{Kind: "cubicBezTo", Points: [][2]string{fmtPt(seg.P0), fmtPt(seg.P1), fmtPt(seg.P2)}})
+			cmds = append(cmds, CustomGeometryCommand{Kind: "cubicBezTo", Points: [][2]string{fmtPt(seg.P0), fmtPt(seg.P1), fmtPt(seg.P2)}})
 			cur = seg.P2
 		case gfxgo.VerbConic:
 			if !isFiniteFloat(seg.Weight) || seg.Weight <= 0 {
-				cmds = append(cmds, CustomGeometryCmd{Kind: "lnTo", Points: [][2]string{fmtPt(seg.P1)}})
+				cmds = append(cmds, CustomGeometryCommand{Kind: "lnTo", Points: [][2]string{fmtPt(seg.P1)}})
 			} else {
 				gfxgo.ConicToCubics(cur, seg.P0, seg.P1, seg.Weight, 0.05, func(c1, c2, end gfxgo.Point) {
-					cmds = append(cmds, CustomGeometryCmd{Kind: "cubicBezTo", Points: [][2]string{fmtPt(c1), fmtPt(c2), fmtPt(end)}})
+					cmds = append(cmds, CustomGeometryCommand{Kind: "cubicBezTo", Points: [][2]string{fmtPt(c1), fmtPt(c2), fmtPt(end)}})
 				})
 			}
 			cur = seg.P1
 		case gfxgo.VerbClose:
-			cmds = append(cmds, CustomGeometryCmd{Kind: "close"})
+			cmds = append(cmds, CustomGeometryCommand{Kind: "close"})
 			cur = subStart
 		}
 	}

@@ -2174,9 +2174,9 @@ func pptxAppendCustomGeometryXML(buf []byte, cg *CustomGeometry, wPt, hPt float6
 				buf = append(buf, `</a:cubicBezTo>`...)
 			case "arcto":
 				buf = append(buf, `<a:arcTo wR="`...)
-				buf = appendXMLEscaped(buf, cmd.WR)
+				buf = appendXMLEscaped(buf, cmd.WidthRadius)
 				buf = append(buf, `" hR="`...)
-				buf = appendXMLEscaped(buf, cmd.HR)
+				buf = appendXMLEscaped(buf, cmd.HeightRadius)
 				buf = append(buf, `" stAng="`...)
 				buf = appendXMLEscaped(buf, cmd.StartAngle)
 				buf = append(buf, `" swAng="`...)

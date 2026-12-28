@@ -733,7 +733,7 @@ type DefinedName struct {
 	Function        bool
 	FunctionGroupID int
 	LocalSheetID    int
-	HasLocalID      bool
+	HasLocalSheetID bool
 	Hidden          bool
 }
 
@@ -4033,7 +4033,7 @@ func xlsxParseStyles(data []byte, theme *themeData) *xlsxStyles {
 				}
 			case "dxf":
 				if section == "dxfs" {
-					st.dxfs = append(st.dxfs, xlsxScanDxf(sc, theme, &st.palette))
+					st.dxfs = append(st.dxfs, xlsxScanDXF(sc, theme, &st.palette))
 				}
 			case "tableStyle":
 				if section == "tableStyles" {
@@ -4451,10 +4451,10 @@ func xlsxScanXf(sc *xmlScanner) xlsxXfDef {
 	return x
 }
 
-// xlsxScanDxf 从<dxf>节点扫描差分样式（字体、填充、边框与数字格式）
+// xlsxScanDXF 从<dxf>节点扫描差分样式（字体、填充、边框与数字格式）
 // 入参: sc XML扫描器, theme 主题配色数据, pal 64色索引调色板
 // 返回: ConditionalFormatStyle 差分格式样式
-func xlsxScanDxf(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) ConditionalFormatStyle {
+func xlsxScanDXF(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) ConditionalFormatStyle {
 	var dxf ConditionalFormatStyle
 	if sc.kind != xmlStart {
 		return dxf
@@ -4467,7 +4467,7 @@ func xlsxScanDxf(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) Conditiona
 				switch string(sc.local) {
 				case "font":
 					if sc.kind == xmlStart {
-						xlsxScanDxfFont(sc, theme, pal, &dxf)
+						xlsxScanDXFFont(sc, theme, pal, &dxf)
 						continue
 					}
 				case "fill":
@@ -4531,9 +4531,9 @@ func xlsxScanDxf(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) Conditiona
 	return dxf
 }
 
-// xlsxScanDxfFont 扫描<dxf>内部的<font>差分覆写属性并保持未显式声明字段为nil
+// xlsxScanDXFFont 扫描<dxf>内部的<font>差分覆写属性并保持未显式声明字段为nil
 // 入参: sc XML扫描器, theme 主题配色数据, pal 64色索引调色板, dxf 目标差分格式样式指针
-func xlsxScanDxfFont(sc *xmlScanner, theme *themeData, pal *[64][3]uint8, dxf *ConditionalFormatStyle) {
+func xlsxScanDXFFont(sc *xmlScanner, theme *themeData, pal *[64][3]uint8, dxf *ConditionalFormatStyle) {
 	black := gfxgo.Black
 	depth := 1
 	for depth > 0 && sc.next() {
@@ -12185,7 +12185,7 @@ func xlsxScanX14CFRule(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) Cond
 				}
 			case "dxf":
 				if sc.kind == xmlStart {
-					d := xlsxScanDxf(sc, theme, pal)
+					d := xlsxScanDXF(sc, theme, pal)
 					rule.Style = &d
 					continue
 				}
@@ -12387,9 +12387,9 @@ func xlsxMergeX14ConditionalFormats(base []ConditionalFormatting, x14 []Conditio
 	return base
 }
 
-// xlsxApplyDxfToOverlay 将单条DXF差分样式的完整字体、填充、边框与数字格式叠加至表格样式覆盖层
+// xlsxApplyDXFToOverlay 将单条DXF差分样式的完整字体、填充、边框与数字格式叠加至表格样式覆盖层
 // 入参: ov 目标样式覆盖层指针, d 差分格式样式定义
-func xlsxApplyDxfToOverlay(ov *xlsxTableOverlay, d ConditionalFormatStyle) {
+func xlsxApplyDXFToOverlay(ov *xlsxTableOverlay, d ConditionalFormatStyle) {
 	if ov == nil {
 		return
 	}
@@ -12456,9 +12456,9 @@ func xlsxApplyDxfToOverlay(ov *xlsxTableOverlay, d ConditionalFormatStyle) {
 	}
 }
 
-// xlsxApplyDxfToOverlayRegion 按区域边界将单条DXF差分样式叠加至表格样式覆盖层（支持外框与水平/垂直内框）
+// xlsxApplyDXFToOverlayRegion 按区域边界将单条DXF差分样式叠加至表格样式覆盖层（支持外框与水平/垂直内框）
 // 入参: ov 目标样式覆盖层指针, d 差分格式样式定义, onTop 是否位于区域顶边, onRight 是否位于区域右边, onBottom 是否位于区域底边, onLeft 是否位于区域左边
-func xlsxApplyDxfToOverlayRegion(ov *xlsxTableOverlay, d ConditionalFormatStyle, onTop, onRight, onBottom, onLeft bool) {
+func xlsxApplyDXFToOverlayRegion(ov *xlsxTableOverlay, d ConditionalFormatStyle, onTop, onRight, onBottom, onLeft bool) {
 	if ov == nil {
 		return
 	}
@@ -12600,7 +12600,7 @@ func xlsxResolveTableOverlay(s *Sheet, row, col int, theme *themeData, styles *x
 					o := ensureOv()
 					applyDxfRegion = func(elem string, onTop, onRight, onBottom, onLeft bool) {
 						if id, eok := custom.elements[elem]; eok && id >= 0 && id < len(styles.dxfs) {
-							xlsxApplyDxfToOverlayRegion(o, styles.dxfs[id], onTop, onRight, onBottom, onLeft)
+							xlsxApplyDXFToOverlayRegion(o, styles.dxfs[id], onTop, onRight, onBottom, onLeft)
 						}
 					}
 					stripeSize = func(elem string) int {
@@ -12629,7 +12629,7 @@ func xlsxResolveTableOverlay(s *Sheet, row, col int, theme *themeData, styles *x
 						}
 						applyDxfRegion = func(elem string, onTop, onRight, onBottom, onLeft bool) {
 							if d, eok := elemMap[elem]; eok {
-								xlsxApplyDxfToOverlayRegion(o, d, onTop, onRight, onBottom, onLeft)
+								xlsxApplyDXFToOverlayRegion(o, d, onTop, onRight, onBottom, onLeft)
 							}
 						}
 						stripeSize = func(elem string) int {
@@ -12830,11 +12830,11 @@ func xlsxResolveTableOverlay(s *Sheet, row, col int, theme *themeData, styles *x
 		if styles != nil && colIdx >= 0 && colIdx < len(tbl.Columns) {
 			cd := tbl.Columns[colIdx]
 			if isHeader && cd.HasHeaderRowDXFID && cd.HeaderRowDXFID >= 0 && cd.HeaderRowDXFID < len(styles.dxfs) {
-				xlsxApplyDxfToOverlay(ensureOv(), styles.dxfs[cd.HeaderRowDXFID])
+				xlsxApplyDXFToOverlay(ensureOv(), styles.dxfs[cd.HeaderRowDXFID])
 			} else if isTotal && cd.HasTotalsRowDXFID && cd.TotalsRowDXFID >= 0 && cd.TotalsRowDXFID < len(styles.dxfs) {
-				xlsxApplyDxfToOverlay(ensureOv(), styles.dxfs[cd.TotalsRowDXFID])
+				xlsxApplyDXFToOverlay(ensureOv(), styles.dxfs[cd.TotalsRowDXFID])
 			} else if !isHeader && !isTotal && cd.HasDataDXFID && cd.DataDXFID >= 0 && cd.DataDXFID < len(styles.dxfs) {
-				xlsxApplyDxfToOverlay(ensureOv(), styles.dxfs[cd.DataDXFID])
+				xlsxApplyDXFToOverlay(ensureOv(), styles.dxfs[cd.DataDXFID])
 			}
 		}
 		if ov != nil {
@@ -16646,7 +16646,7 @@ func xlsxMeasureBiDiScriptTextOT(fonts *fontCatalog, latin, ea, cs string, bold,
 		_, totalW := fonts.shapeBiDiTextRuns(latin, 0, bold, italic, fontSize, xlsxMapSymbolText(latin, text), paragraphRTL)
 		return totalW
 	}
-	spans := reorderBidiRuns([]string{text}, []bool{paragraphRTL}, paragraphRTL)
+	spans := reorderBIDIRuns([]string{text}, []bool{paragraphRTL}, paragraphRTL)
 	total := 0.0
 	for _, sp := range spans {
 		sub := text[sp.start:sp.end]
@@ -16685,7 +16685,7 @@ func xlsxBuildBiDiScriptTextsOT(fonts *fontCatalog, x, y, fontSize float64, lati
 		st := buildBiDiSceneText(fonts, x, y, fontSize, latin, 0, bold, italic, color, xlsxMapSymbolText(latin, text), paragraphRTL)
 		return []*SceneText{st}
 	}
-	spans := reorderBidiRuns([]string{text}, []bool{paragraphRTL}, paragraphRTL)
+	spans := reorderBIDIRuns([]string{text}, []bool{paragraphRTL}, paragraphRTL)
 	out := make([]*SceneText, 0, len(spans))
 	curX := x
 	for _, sp := range spans {
@@ -21548,10 +21548,10 @@ func xlsxCollectSparklineValuesOpts(formula string, curSheet *Sheet, allSheets [
 		var fallback string
 		for _, dn := range definedNames {
 			if strings.EqualFold(strings.TrimSpace(dn.Name), clean) && strings.TrimSpace(dn.Formula) != "" {
-				if dn.HasLocalID && dn.LocalSheetID == sheetIdx {
+				if dn.HasLocalSheetID && dn.LocalSheetID == sheetIdx {
 					return strings.TrimPrefix(strings.TrimSpace(dn.Formula), "=")
 				}
-				if !dn.HasLocalID && fallback == "" {
+				if !dn.HasLocalSheetID && fallback == "" {
 					fallback = strings.TrimPrefix(strings.TrimSpace(dn.Formula), "=")
 				}
 			}
@@ -22281,7 +22281,7 @@ func xlsxResolvePivotOverlay(s *Sheet, row, col int, theme *themeData, styles *x
 				matchedCustom = true
 				applyElem := func(elem string) {
 					if id, eok := custom.elements[elem]; eok && id >= 0 && id < len(styles.dxfs) {
-						xlsxApplyDxfToOverlay(ov, styles.dxfs[id])
+						xlsxApplyDXFToOverlay(ov, styles.dxfs[id])
 					}
 				}
 				applyElem("wholetable")
@@ -22596,7 +22596,7 @@ func xlsxResolvePivotOverlay(s *Sheet, row, col int, theme *themeData, styles *x
 						continue
 					}
 				}
-				xlsxApplyDxfToOverlay(ov, styles.dxfs[fr.DXFID])
+				xlsxApplyDXFToOverlay(ov, styles.dxfs[fr.DXFID])
 			}
 		}
 		return ov
@@ -33074,7 +33074,7 @@ func (p *xlsxProvider) parseWorkbookXML(data []byte) error {
 			}
 			if lid, ok := parseIntBytes(attrOrEmpty(sc, "localSheetId")); ok {
 				dn.LocalSheetID = int(lid)
-				dn.HasLocalID = true
+				dn.HasLocalSheetID = true
 			}
 			if sc.kind == xmlStart {
 				dn.Formula = strings.TrimSpace(decodeXString(sc.readElementText()))
@@ -33092,7 +33092,7 @@ func (p *xlsxProvider) parseWorkbookXML(data []byte) error {
 			continue
 		}
 		sheetIdx := -1
-		if dn.HasLocalID && dn.LocalSheetID >= 0 && dn.LocalSheetID < len(p.sheets) {
+		if dn.HasLocalSheetID && dn.LocalSheetID >= 0 && dn.LocalSheetID < len(p.sheets) {
 			sheetIdx = dn.LocalSheetID
 		} else {
 			firstSeg := dn.Formula
@@ -35488,7 +35488,7 @@ func (p *xlsxProvider) buildWorkbookContext(ctx context.Context, props DocumentP
 		if len(wb.DefinedNames) > 0 {
 			filteredNames := make([]DefinedName, 0, len(wb.DefinedNames))
 			for _, dn := range wb.DefinedNames {
-				if dn.HasLocalID {
+				if dn.HasLocalSheetID {
 					mapped, ok := origToNew[dn.LocalSheetID]
 					if !ok {
 						continue

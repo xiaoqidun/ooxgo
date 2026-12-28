@@ -2191,9 +2191,9 @@ func bidiStrongForNeutral(t bidiType) bidiType {
 	}
 }
 
-// resolveBidiIRS 对UAX #9 X10单个隔离运行序列(IRS)依次执行W1-W7、N0配对括号与N1-N2解析
+// resolveBIDIIRS 对UAX #9 X10单个隔离运行序列(IRS)依次执行W1-W7、N0配对括号与N1-N2解析
 // 入参: items 双向字形簇元素切片, seq 当前IRS对应的元素下标切片, level 当前嵌入层级, sos 序列起始强方向, eos 序列结束强方向
-func resolveBidiIRS(items []bidiClusterItem, seq []int, level int, sos, eos bidiType) {
+func resolveBIDIIRS(items []bidiClusterItem, seq []int, level int, sos, eos bidiType) {
 	m := len(seq)
 	if m == 0 {
 		return
@@ -2390,9 +2390,9 @@ func resolveBidiIRS(items []bidiClusterItem, seq []int, level int, sos, eos bidi
 	}
 }
 
-// resolveBidiItems 对逻辑顺序元素切片执行完整UAX #9(X1-X10,W1-W7,N0-N2,I1-I2,L1)层级解析
+// resolveBIDIItems 对逻辑顺序元素切片执行完整UAX #9(X1-X10,W1-W7,N0-N2,I1-I2,L1)层级解析
 // 入参: items 逻辑顺序双向字形簇切片, baseLevel 段落基础嵌入层级(0为LTR、1为RTL)
-func resolveBidiItems(items []bidiClusterItem, baseLevel int) {
+func resolveBIDIItems(items []bidiClusterItem, baseLevel int) {
 	n := len(items)
 	if n == 0 {
 		return
@@ -2575,7 +2575,7 @@ func resolveBidiItems(items []bidiClusterItem, baseLevel int) {
 		if eosLvl%2 == 1 {
 			eos = bidiR
 		}
-		resolveBidiIRS(items, seq, lr.level, sos, eos)
+		resolveBIDIIRS(items, seq, lr.level, sos, eos)
 	}
 	for i := 0; i < n; i++ {
 		if isBiDiX9Removed(items[i].origT) {
@@ -2642,9 +2642,9 @@ func resolveBidiItems(items []bidiClusterItem, baseLevel int) {
 	}
 }
 
-// reorderBidiItemsL2 按UAX #9 L2规则将已定级切片按视觉从左到右顺序原地重排
+// reorderBIDIItemsL2 按UAX #9 L2规则将已定级切片按视觉从左到右顺序原地重排
 // 入参: items 已定级的双向字形簇切片
-func reorderBidiItemsL2(items []bidiClusterItem) {
+func reorderBIDIItemsL2(items []bidiClusterItem) {
 	n := len(items)
 	if n <= 1 {
 		return
@@ -2707,13 +2707,13 @@ func shapeBiDiText(text string, paragraphRTL bool) []bidiRun {
 		bt := classifyBiDiRune(r0)
 		items[i] = bidiClusterItem{text: cl, firstRune: r0, origT: bt, curT: bt, level: baseLevel}
 	}
-	resolveBidiItems(items, baseLevel)
+	resolveBIDIItems(items, baseLevel)
 	for i := 0; i < n; i++ {
 		if items[i].level%2 == 1 {
 			items[i].text = mirrorBiDiBrackets(items[i].text)
 		}
 	}
-	reorderBidiItemsL2(items)
+	reorderBIDIItemsL2(items)
 	var runs []bidiRun
 	var sb strings.Builder
 	curLevel := -1
@@ -2739,10 +2739,10 @@ func shapeBiDiText(text string, paragraphRTL bool) []bidiRun {
 	return runs
 }
 
-// reorderBidiRuns 按UAX #9段落级双向算法重排多个逻辑Run并回溯精确视觉切片区间
+// reorderBIDIRuns 按UAX #9段落级双向算法重排多个逻辑Run并回溯精确视觉切片区间
 // 入参: texts 逻辑顺序文本片段切片, runRTL 各文本片段显式RTL标志切片, paraRTL 段落基础方向是否为RTL
 // 返回: []bidiVisualSpan 视觉顺序回溯切片列表
-func reorderBidiRuns(texts []string, runRTL []bool, paraRTL bool) []bidiVisualSpan {
+func reorderBIDIRuns(texts []string, runRTL []bool, paraRTL bool) []bidiVisualSpan {
 	if len(texts) == 0 {
 		return nil
 	}
@@ -2836,8 +2836,8 @@ func reorderBidiRuns(texts []string, runRTL []bool, paraRTL bool) []bidiVisualSp
 	if len(items) == 0 {
 		return nil
 	}
-	resolveBidiItems(items, baseLevel)
-	reorderBidiItemsL2(items)
+	resolveBIDIItems(items, baseLevel)
+	reorderBIDIItemsL2(items)
 	spans := make([]bidiVisualSpan, 0, len(texts))
 	for _, it := range items {
 		if it.isVirtual || it.runIdx < 0 {
@@ -6958,7 +6958,7 @@ func (c *fontCatalog) shapeBiDiTextRuns(family string, weight int, bold, italic 
 	if text == "" || sizePt <= 0 {
 		return nil, 0
 	}
-	spans := reorderBidiRuns([]string{text}, []bool{paraRTL}, paraRTL)
+	spans := reorderBIDIRuns([]string{text}, []bool{paraRTL}, paraRTL)
 	if len(spans) == 0 {
 		return nil, 0
 	}

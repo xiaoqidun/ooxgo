@@ -358,7 +358,7 @@ type ommlNode struct {
 	PlcHide         bool
 	MaxDist         bool
 	ObjDist         bool
-	OpEmu           bool
+	OpEMU           bool
 	NoBreak         bool
 	Diff            bool
 	HasBrk          bool
@@ -1783,9 +1783,9 @@ func appendOMMLNodeXML(buf []byte, n *ommlNode, isRoot, includeWordNS bool) []by
 		return append(buf, `</m:groupChr>`...)
 	case ommlKindBox:
 		buf = append(buf, `<m:box>`...)
-		if n.OpEmu || n.NoBreak || n.Diff || n.HasBrk || n.HasAln || n.CtrlProps != nil {
+		if n.OpEMU || n.NoBreak || n.Diff || n.HasBrk || n.HasAln || n.CtrlProps != nil {
 			buf = append(buf, `<m:boxPr>`...)
-			if n.OpEmu {
+			if n.OpEMU {
 				buf = appendOMMLBoolTag(buf, "m:opEmu", true)
 			}
 			if n.NoBreak {
@@ -3716,7 +3716,7 @@ func parseOMMLBox(sc *xmlScanner, parseDepth int) *ommlNode {
 							case xmlStart, xmlSelfClose:
 								switch string(sc.local) {
 								case "opEmu":
-									n.OpEmu = ommlAttrBool(sc)
+									n.OpEMU = ommlAttrBool(sc)
 								case "noBreak":
 									n.NoBreak = ommlAttrBool(sc)
 								case "diff":
@@ -5306,7 +5306,7 @@ func layoutOMMLNode(n *ommlNode, ctx ommlLayoutCtx) ommlBoxLayout {
 		return layoutOMMLGroupChr(n, ctx)
 	case ommlKindBox:
 		b := layoutOMMLNode(n.Base, ctx)
-		if n.OpEmu {
+		if n.OpEMU {
 			pad := ctx.fontSize * 0.14
 			b.Elems = shiftOMMLElems(b.Elems, pad, 0)
 			b.W += pad * 2

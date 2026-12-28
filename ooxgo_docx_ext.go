@@ -7242,7 +7242,7 @@ func (p *docxParser) loadComments() []WordComment {
 		}
 	}
 	idsPart := ""
-	if rel, ok := p.pkg.firstRelByType(p.mainPart, docxRelTypeCommentsIds); ok {
+	if rel, ok := p.pkg.firstRelByType(p.mainPart, docxRelTypeCommentsIDs); ok {
 		idsPart = p.pkg.resolveTarget(p.mainPart, rel.Target)
 	}
 	if idsPart == "" && p.pkg.hasPart("word/commentsIds.xml") {
@@ -12994,17 +12994,17 @@ func (e *docxLayoutEngine) rebuildDynamicSceneText(t *SceneText, rec docxDynamic
 	if scaleX <= 0 {
 		scaleX = 1.0
 	}
-	hasSlotFonts := rec.runFontAscii != "" || rec.runFontHAnsi != "" || rec.runFontEastAsia != "" || rec.runFontCS != ""
+	hasSlotFonts := rec.runFontASCII != "" || rec.runFontHighANSI != "" || rec.runFontEastAsia != "" || rec.runFontCS != ""
 	var glyphs []SceneGlyph
 	curX := 0.0
 	seenBase := false
 	useRTL := rec.runRTL || containsRTLRune(newText)
 	if hasSlotFonts {
-		asciiF := rec.runFontAscii
+		asciiF := rec.runFontASCII
 		if asciiF == "" {
 			asciiF = t.FontFamily
 		}
-		hAnsiF := rec.runFontHAnsi
+		hAnsiF := rec.runFontHighANSI
 		if hAnsiF == "" {
 			hAnsiF = asciiF
 		}

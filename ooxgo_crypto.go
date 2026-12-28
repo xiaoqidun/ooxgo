@@ -191,8 +191,8 @@ type agileKeyDataXML struct {
 
 // agileIntegrityXML 映射EncryptedPackage完整性HMAC密文描述
 type agileIntegrityXML struct {
-	EncryptedHmacKey   string `xml:"encryptedHmacKey,attr"`
-	EncryptedHmacValue string `xml:"encryptedHmacValue,attr"`
+	EncryptedHMACKey   string `xml:"encryptedHmacKey,attr"`
+	EncryptedHMACValue string `xml:"encryptedHmacValue,attr"`
 }
 
 // agileKeyEncXML 映射单个密钥加密器外层节点
@@ -2186,7 +2186,7 @@ func decryptAgileOOXMLWithKey(ctx context.Context, xmlRaw []byte, pkgRA io.Reade
 // 入参: di XML数据完整性节点
 // 返回: bool 是否包含有效的HMAC密钥与摘要密文字段
 func hasAgileDataIntegrity(di *agileIntegrityXML) bool {
-	return di != nil && strings.TrimSpace(di.EncryptedHmacKey) != "" && strings.TrimSpace(di.EncryptedHmacValue) != ""
+	return di != nil && strings.TrimSpace(di.EncryptedHMACKey) != "" && strings.TrimSpace(di.EncryptedHMACValue) != ""
 }
 
 // decryptAgileCertKey 使用X.509私钥解密器尝试解密Agile证书型keyEncryptor的加密文档主密钥
@@ -2411,11 +2411,11 @@ func decryptAgileCertKey(ctx context.Context, certEncryptors []*agileEncryptedKe
 // 入参: ctx 取消上下文, di XML数据完整性节点, cipherAlg 对称加密算法名, keyBits 密钥位宽, secretKey 主解密密钥, kdSalt 密文包盐值, saltSize 声明盐值长度, blockSize 分组字节大小, hashSize 摘要字节大小, chaining 分组链接模式, hashNew 哈希构造器, pkgRA EncryptedPackage随机读取器, pkgSize 密文包字节长度
 // 返回: error 完整性校验或取消错误
 func verifyAgileIntegrity(ctx context.Context, di *agileIntegrityXML, cipherAlg string, keyBits int, secretKey, kdSalt []byte, saltSize, blockSize, hashSize int, chaining string, hashNew func() hash.Hash, pkgRA io.ReaderAt, pkgSize int64) error {
-	encHmacKey, err := decodeBase64Flexible(di.EncryptedHmacKey)
+	encHmacKey, err := decodeBase64Flexible(di.EncryptedHMACKey)
 	if err != nil {
 		return fmt.Errorf("%w: invalid data integrity hmac key: %w", ErrIntegrity, err)
 	}
-	encHmacVal, err := decodeBase64Flexible(di.EncryptedHmacValue)
+	encHmacVal, err := decodeBase64Flexible(di.EncryptedHMACValue)
 	if err != nil {
 		return fmt.Errorf("%w: invalid data integrity hmac value: %w", ErrIntegrity, err)
 	}

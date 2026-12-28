@@ -399,7 +399,7 @@ func docxStreamScanTemplateCommentIDs(pkg *opcPackage, docPart string, st *docxW
 	parts := []string{
 		docxStreamResolveAuxPart(pkg, docPart, relTypeComments, "word/comments.xml"),
 		docxStreamResolveAuxPart(pkg, docPart, docxRelTypeCommentsExtended, "word/commentsExtended.xml"),
-		docxStreamResolveAuxPart(pkg, docPart, docxRelTypeCommentsIds, "word/commentsIds.xml"),
+		docxStreamResolveAuxPart(pkg, docPart, docxRelTypeCommentsIDs, "word/commentsIds.xml"),
 		docxStreamResolveAuxPart(pkg, docPart, docxRelTypeCommentsExtensible, "word/commentsExtensible.xml"),
 	}
 	for _, part := range parts {
@@ -7652,7 +7652,7 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 				NoLineBreaksAfter:                tplP.noLineBreaksAfter,
 				ThemeFontLang:                    tplP.themeFontLangVal,
 				ThemeFontLangEastAsia:            tplP.themeFontLangEA,
-				ThemeFontLangBIDI:                tplP.themeFontLangBidi,
+				ThemeFontLangBIDI:                tplP.themeFontLangBIDI,
 				DocVars:                          tplP.docVars,
 				MailMerge:                        tplP.mailMerge,
 				MathProperties:                   tplP.mathProps,
@@ -7827,7 +7827,7 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 		w.st.writeCommentsPart(docPart, w.comments, w.secAvailWidth())
 		srcCMPart := w.st.resolveAuxPartPath(docPart, relTypeComments, "word/comments.xml")
 		srcCMExtPart := w.st.resolveAuxPartPath(docPart, docxRelTypeCommentsExtended, "word/commentsExtended.xml")
-		srcCMIdsPart := w.st.resolveAuxPartPath(docPart, docxRelTypeCommentsIds, "word/commentsIds.xml")
+		srcCMIdsPart := w.st.resolveAuxPartPath(docPart, docxRelTypeCommentsIDs, "word/commentsIds.xml")
 		srcCMExtsPart := w.st.resolveAuxPartPath(docPart, docxRelTypeCommentsExtensible, "word/commentsExtensible.xml")
 		srcPplPart := w.st.resolveAuxPartPath(docPart, docxRelTypePeople, "word/people.xml")
 		if w.srcPkg != nil {
@@ -7868,7 +7868,7 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 			replacedDocRelTypes[docxRelTypeCommentsExtensible] = true
 		}
 		if w.st.ow.hasPart(srcCMIdsPart) {
-			replacedDocRelTypes[docxRelTypeCommentsIds] = true
+			replacedDocRelTypes[docxRelTypeCommentsIDs] = true
 		}
 		if w.st.ow.hasPart(srcPplPart) {
 			replacedDocRelTypes[docxRelTypePeople] = true

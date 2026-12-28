@@ -73,7 +73,7 @@ type varItemData struct {
 	itemCount     int
 	shortCount    int
 	longWords     bool
-	regionIndexes []uint16
+	regionIndices []uint16
 	deltaSets     []byte
 	rowBytes      int
 }
@@ -457,7 +457,7 @@ func parseItemVariationStore(data []byte) *itemVariationStore {
 			itemCount:     itemCount,
 			shortCount:    shortCount,
 			longWords:     longWords,
-			regionIndexes: regIdxs,
+			regionIndices: regIdxs,
 			deltaSets:     deltaSets,
 			rowBytes:      int(rowBytes),
 		}
@@ -895,7 +895,7 @@ func (s *itemVariationStore) delta(outer, inner int, coords []float64) (float64,
 	row := d.deltaSets[rowOff : rowOff+uint64(d.rowBytes)]
 	pos := 0
 	sum := 0.0
-	for i, regIdx := range d.regionIndexes {
+	for i, regIdx := range d.regionIndices {
 		var val int32
 		if d.longWords {
 			if i < d.shortCount {

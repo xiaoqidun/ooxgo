@@ -1596,7 +1596,7 @@ func xlsxRewriteWorkbookFormulasWithFn(s *Sheet, defaultRow int, rewriteFn func(
 			if dn.Formula == "" {
 				continue
 			}
-			sameSheet := dn.HasLocalID && dn.LocalSheetID == tblSheetIdx
+			sameSheet := dn.HasLocalSheetID && dn.LocalSheetID == tblSheetIdx
 			dn.Formula = rewriteFn(dn.Formula, sameSheet, defaultRow, false)
 		}
 	}
@@ -3266,7 +3266,7 @@ func (wb *Workbook) UpdateDefinedName(dn DefinedName) error {
 		if !strings.EqualFold(cur.Name, dn.Name) {
 			continue
 		}
-		if dn.HasLocalID && (!cur.HasLocalID || cur.LocalSheetID != dn.LocalSheetID) {
+		if dn.HasLocalSheetID && (!cur.HasLocalSheetID || cur.LocalSheetID != dn.LocalSheetID) {
 			continue
 		}
 		wb.DefinedNames[i] = dn

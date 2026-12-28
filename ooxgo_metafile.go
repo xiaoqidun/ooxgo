@@ -91,7 +91,7 @@ const (
 	emfBkOpaque                uint32 = 2
 	emfClipAnd                 uint32 = 1
 	emfClipOr                  uint32 = 2
-	emfClipXor                 uint32 = 3
+	emfClipXOR                 uint32 = 3
 	emfClipDiff                uint32 = 4
 	emfClipCopy                uint32 = 5
 	emfEtoOpaque               uint32 = 0x0002
@@ -4655,7 +4655,7 @@ func parseClassicEMFToSceneBudget(data []byte, headerBounds gfxgo.Rect, targetW,
 				setFiniteClip(clipPath, dc.polyFillMode)
 			case emfClipOr:
 				return
-			case emfClipDiff, emfClipXor:
+			case emfClipDiff, emfClipXOR:
 				if !headerBounds.Empty() {
 					var basePB gfxgo.PathBuilder
 					basePB.AddRect(headerBounds)
@@ -4679,7 +4679,7 @@ func parseClassicEMFToSceneBudget(data []byte, headerBounds gfxgo.Rect, targetW,
 			return
 		}
 		if dc.clipEmpty {
-			if mode == emfClipOr || mode == emfClipXor {
+			if mode == emfClipOr || mode == emfClipXOR {
 				setFiniteClip(clipPath, dc.polyFillMode)
 			}
 			return
@@ -4714,7 +4714,7 @@ func parseClassicEMFToSceneBudget(data []byte, headerBounds gfxgo.Rect, targetW,
 					dc.clipComplement = false
 					syncClips()
 				}
-			case emfClipXor:
+			case emfClipXOR:
 				if comb, err := gfxgo.Combine(dc.clipPath, clipPath, gfxgo.BoolXor, 0.25); err == nil {
 					setComplementClip(comb)
 				}
@@ -4749,7 +4749,7 @@ func parseClassicEMFToSceneBudget(data []byte, headerBounds gfxgo.Rect, targetW,
 		switch mode {
 		case emfClipOr:
 			op = gfxgo.BoolUnion
-		case emfClipXor:
+		case emfClipXOR:
 			op = gfxgo.BoolXor
 		case emfClipDiff:
 			op = gfxgo.BoolSubtract

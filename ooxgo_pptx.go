@@ -525,14 +525,14 @@ type GeometryTextRect struct {
 	Bottom string
 }
 
-// CustomGeometryCmd 表示DrawingML自定义几何子路径中的单条矢量绘图指令
-type CustomGeometryCmd struct {
-	Kind       string
-	Points     [][2]string
-	WR         string
-	HR         string
-	StartAngle string
-	SwingAngle string
+// CustomGeometryCommand 表示DrawingML自定义几何子路径中的单条矢量绘图指令
+type CustomGeometryCommand struct {
+	Kind         string
+	Points       [][2]string
+	WidthRadius  string
+	HeightRadius string
+	StartAngle   string
+	SwingAngle   string
 }
 
 // CustomGeometryPath 表示DrawingML自定义几何<a:pathLst>中的单条子路径定义
@@ -542,7 +542,7 @@ type CustomGeometryPath struct {
 	Fill        string
 	Stroke      bool
 	ExtrusionOK bool
-	Commands    []CustomGeometryCmd
+	Commands    []CustomGeometryCommand
 }
 
 // GeometryAdjustHandle 表示DrawingML自定义几何<a:ahLst>中的二维直角或极坐标调整手柄定义
@@ -11216,7 +11216,7 @@ func pptxApplyLineBiDi(vl *pptxVisualLine, fonts *fontCatalog) {
 			texts[i] = vr.text
 		}
 	}
-	spans := reorderBidiRuns(texts, runRTL, vl.rtl)
+	spans := reorderBIDIRuns(texts, runRTL, vl.rtl)
 	if len(spans) == 0 {
 		return
 	}
@@ -19409,21 +19409,21 @@ func pptxCustomGeometryToPublic(cg *dmlCustomGeom) *CustomGeometry {
 		for i, p := range cg.Paths {
 			cp := CustomGeometryPath{Width: p.W, Height: p.H, Fill: p.Fill, Stroke: p.Stroke, ExtrusionOK: p.ExtrusionOK}
 			if len(p.Cmds) > 0 {
-				cp.Commands = make([]CustomGeometryCmd, 0, len(p.Cmds))
+				cp.Commands = make([]CustomGeometryCommand, 0, len(p.Cmds))
 				for _, cmd := range p.Cmds {
 					switch cmd.Kind {
 					case dmlCmdMoveTo:
-						cp.Commands = append(cp.Commands, CustomGeometryCmd{Kind: "moveTo", Points: [][2]string{cmd.Pts[0]}})
+						cp.Commands = append(cp.Commands, CustomGeometryCommand{Kind: "moveTo", Points: [][2]string{cmd.Pts[0]}})
 					case dmlCmdLnTo:
-						cp.Commands = append(cp.Commands, CustomGeometryCmd{Kind: "lnTo", Points: [][2]string{cmd.Pts[0]}})
+						cp.Commands = append(cp.Commands, CustomGeometryCommand{Kind: "lnTo", Points: [][2]string{cmd.Pts[0]}})
 					case dmlCmdCubicBezTo:
-						cp.Commands = append(cp.Commands, CustomGeometryCmd{Kind: "cubicBezTo", Points: [][2]string{cmd.Pts[0], cmd.Pts[1], cmd.Pts[2]}})
+						cp.Commands = append(cp.Commands, CustomGeometryCommand{Kind: "cubicBezTo", Points: [][2]string{cmd.Pts[0], cmd.Pts[1], cmd.Pts[2]}})
 					case dmlCmdQuadBezTo:
-						cp.Commands = append(cp.Commands, CustomGeometryCmd{Kind: "quadBezTo", Points: [][2]string{cmd.Pts[0], cmd.Pts[1]}})
+						cp.Commands = append(cp.Commands, CustomGeometryCommand{Kind: "quadBezTo", Points: [][2]string{cmd.Pts[0], cmd.Pts[1]}})
 					case dmlCmdArcTo:
-						cp.Commands = append(cp.Commands, CustomGeometryCmd{Kind: "arcTo", WR: cmd.WR, HR: cmd.HR, StartAngle: cmd.StAng, SwingAngle: cmd.SwAng})
+						cp.Commands = append(cp.Commands, CustomGeometryCommand{Kind: "arcTo", WidthRadius: cmd.WR, HeightRadius: cmd.HR, StartAngle: cmd.StAng, SwingAngle: cmd.SwAng})
 					case dmlCmdClose:
-						cp.Commands = append(cp.Commands, CustomGeometryCmd{Kind: "close"})
+						cp.Commands = append(cp.Commands, CustomGeometryCommand{Kind: "close"})
 					}
 				}
 			}
@@ -19515,7 +19515,7 @@ func pptxCustomGeometryFromPublic(cg *CustomGeometry) *dmlCustomGeom {
 						}
 					case "arcto":
 						dc.Kind = dmlCmdArcTo
-						dc.WR, dc.HR, dc.StAng, dc.SwAng = cmd.WR, cmd.HR, cmd.StartAngle, cmd.SwingAngle
+						dc.WR, dc.HR, dc.StAng, dc.SwAng = cmd.WidthRadius, cmd.HeightRadius, cmd.StartAngle, cmd.SwingAngle
 					case "close":
 						dc.Kind = dmlCmdClose
 					default:
@@ -19559,7 +19559,7 @@ func pptxCloneCustomGeometry(src *CustomGeometry) *CustomGeometry {
 		for i, p := range src.Paths {
 			cp := p
 			if len(p.Commands) > 0 {
-				cp.Commands = make([]CustomGeometryCmd, len(p.Commands))
+				cp.Commands = make([]CustomGeometryCommand, len(p.Commands))
 				for j, c := range p.Commands {
 					cc := c
 					if len(c.Points) > 0 {
@@ -21269,8 +21269,8 @@ func pptxSlideFingerprint(s *Slide) [32]byte {
 						wStr(pt[0])
 						wStr(pt[1])
 					}
-					wStr(cmd.WR)
-					wStr(cmd.HR)
+					wStr(cmd.WidthRadius)
+					wStr(cmd.HeightRadius)
 					wStr(cmd.StartAngle)
 					wStr(cmd.SwingAngle)
 				}

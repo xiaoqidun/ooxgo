@@ -701,7 +701,7 @@ func bakeCFF2PrivateDict(raw []byte, vstore *itemVariationStore, coords []float6
 			}
 			numBlends := int(rawBlends)
 			d := &vstore.datas[vsIndex]
-			k := len(d.regionIndexes)
+			k := len(d.regionIndices)
 			if numBlends < 1 || numBlends > len(operands) || k > len(operands)-1 || numBlends > len(operands)/(k+1) {
 				return nil, fmt.Errorf("CFF2 Private DICT blend operand underflow")
 			}
@@ -709,7 +709,7 @@ func bakeCFF2PrivateDict(raw []byte, vstore *itemVariationStore, coords []float6
 			deltaStart := base + numBlends
 			if len(coords) > 0 && k > 0 {
 				scalars := make([]float64, k)
-				for r, regIdx := range d.regionIndexes {
+				for r, regIdx := range d.regionIndices {
 					if int(regIdx) < len(vstore.regions) {
 						scalars[r] = evalVariationRegionScalar(vstore.regions[regIdx], coords)
 					}

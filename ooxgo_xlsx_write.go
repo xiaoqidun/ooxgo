@@ -1711,10 +1711,10 @@ func xlsxAppendChartSheetProtectionXML(buf []byte, prot *SheetProtection) ([]byt
 	return append(buf, `/>`...), nil
 }
 
-// xlsxRemapDxfID 将源styles.xml的dxfId重映射到当前重建样式构建器的有效dxf索引
+// xlsxRemapDXFID 将源styles.xml的dxfId重映射到当前重建样式构建器的有效dxf索引
 // 入参: sb 目标样式构建器, srcDxfs 源工作簿原始dxf切片, has 是否声明了dxfId, origID 原dxfId
 // 返回: int 重映射后的dxf索引, bool 是否有效可写出
-func xlsxRemapDxfID(sb *xlsxStyleBuilder, srcDxfs []ConditionalFormatStyle, has bool, origID int) (int, bool) {
+func xlsxRemapDXFID(sb *xlsxStyleBuilder, srcDxfs []ConditionalFormatStyle, has bool, origID int) (int, bool) {
 	if !has || origID < 0 {
 		return 0, false
 	}
@@ -1722,7 +1722,7 @@ func xlsxRemapDxfID(sb *xlsxStyleBuilder, srcDxfs []ConditionalFormatStyle, has 
 		if origID >= len(srcDxfs) {
 			return 0, false
 		}
-		return sb.addDxf(srcDxfs[origID]), true
+		return sb.addDXF(srcDxfs[origID]), true
 	}
 	if sb != nil && origID < len(sb.dxfs) {
 		return origID, true
@@ -1973,7 +1973,7 @@ func xlsxAppendSortStateXML(buf []byte, ss *SheetSortState, sb *xlsxStyleBuilder
 			buf = xlsxAppendXStringXML(buf, sc.CustomList)
 			buf = append(buf, '"')
 		}
-		if mapped, ok := xlsxRemapDxfID(sb, srcDxfs, sc.HasDXFID, sc.DXFID); ok {
+		if mapped, ok := xlsxRemapDXFID(sb, srcDxfs, sc.HasDXFID, sc.DXFID); ok {
 			buf = append(buf, ` dxfId="`...)
 			buf = strconv.AppendInt(buf, int64(mapped), 10)
 			buf = append(buf, '"')
@@ -1985,7 +1985,7 @@ func xlsxAppendSortStateXML(buf []byte, ss *SheetSortState, sb *xlsxStyleBuilder
 			} else {
 				dxf.FillColor = &cCopy
 			}
-			dxfID := sb.addDxf(dxf)
+			dxfID := sb.addDXF(dxf)
 			buf = append(buf, ` dxfId="`...)
 			buf = strconv.AppendInt(buf, int64(dxfID), 10)
 			buf = append(buf, '"')
@@ -2160,7 +2160,7 @@ func xlsxAppendAutoFilterXML(buf []byte, af *SheetAutoFilter, sb *xlsxStyleBuild
 		} else if fc.ColorFilter != nil {
 			cf := fc.ColorFilter
 			buf = append(buf, `<colorFilter`...)
-			if mapped, ok := xlsxRemapDxfID(sb, srcDxfs, cf.HasDXFID || cf.DXFID > 0, cf.DXFID); ok {
+			if mapped, ok := xlsxRemapDXFID(sb, srcDxfs, cf.HasDXFID || cf.DXFID > 0, cf.DXFID); ok {
 				buf = append(buf, ` dxfId="`...)
 				buf = strconv.AppendInt(buf, int64(mapped), 10)
 				buf = append(buf, '"')
@@ -2172,7 +2172,7 @@ func xlsxAppendAutoFilterXML(buf []byte, af *SheetAutoFilter, sb *xlsxStyleBuild
 				} else {
 					dxf.FontColor = &cCopy
 				}
-				dxfID := sb.addDxf(dxf)
+				dxfID := sb.addDXF(dxf)
 				buf = append(buf, ` dxfId="`...)
 				buf = strconv.AppendInt(buf, int64(dxfID), 10)
 				buf = append(buf, '"')
@@ -2459,7 +2459,7 @@ func xlsxAppendSheetExtLstXMLFull(buf []byte, groups []SparklineGroup, dvs []Dat
 				buf = append(buf, `</x14:iconSet>`...)
 			}
 			if item.isX14Only && rl.Style != nil {
-				buf = xlsxAppendDxfBodyXML(buf, "x14:dxf", *rl.Style)
+				buf = xlsxAppendDXFBodyXML(buf, "x14:dxf", *rl.Style)
 			}
 			buf = append(buf, `</x14:cfRule><xm:sqref>`...)
 			buf = appendXMLEscaped(buf, item.sqRef)
@@ -2822,7 +2822,7 @@ func xlsxBuildWorkbookXML(sheets []*Sheet, names []string, definedNames []Define
 		dnBuf = append(dnBuf, `<definedName name="`...)
 		dnBuf = xlsxAppendXStringXML(dnBuf, dn.Name)
 		dnBuf = append(dnBuf, '"')
-		if dn.HasLocalID && dn.LocalSheetID >= 0 && dn.LocalSheetID < len(sheets) {
+		if dn.HasLocalSheetID && dn.LocalSheetID >= 0 && dn.LocalSheetID < len(sheets) {
 			dnBuf = append(dnBuf, ` localSheetId="`...)
 			dnBuf = strconv.AppendInt(dnBuf, int64(dn.LocalSheetID), 10)
 			dnBuf = append(dnBuf, '"')
@@ -3088,7 +3088,7 @@ func xlsxBuildTableXML(tbl SheetTable, id int, sb *xlsxStyleBuilder, srcDxfs []C
 			if origID >= len(srcDxfs) {
 				return 0, false
 			}
-			return sb.addDxf(srcDxfs[origID]), true
+			return sb.addDXF(srcDxfs[origID]), true
 		}
 		if sb != nil && origID < len(sb.dxfs) {
 			return origID, true
@@ -6695,10 +6695,10 @@ func xlsxRuleNeedsX14Only(rl ConditionalFormatRule) bool {
 	return false
 }
 
-// xlsxAppendDxfBodyXML 将ConditionalFormatStyle序列化为指定标签名（如dxf或x14:dxf）的差分样式XML节点
+// xlsxAppendDXFBodyXML 将ConditionalFormatStyle序列化为指定标签名（如dxf或x14:dxf）的差分样式XML节点
 // 入参: buf 目标字节缓冲, tag 外层XML元素名, d 差分样式定义
 // 返回: []byte 追加差分样式XML后的字节切片
-func xlsxAppendDxfBodyXML(buf []byte, tag string, d ConditionalFormatStyle) []byte {
+func xlsxAppendDXFBodyXML(buf []byte, tag string, d ConditionalFormatStyle) []byte {
 	sideOrder := [4]int{3, 1, 0, 2}
 	sideTags := [4]string{"left", "right", "top", "bottom"}
 	buf = append(buf, '<')
@@ -7927,7 +7927,7 @@ func xlsxBuildPivotParts(wb *Workbook, pt PivotTable, cacheID int, recRelID stri
 			if fm.DXFID >= 0 && sb != nil {
 				if wb != nil && len(wb.srcDxfs) > 0 {
 					if fm.DXFID < len(wb.srcDxfs) {
-						dxfID = sb.addDxf(wb.srcDxfs[fm.DXFID])
+						dxfID = sb.addDXF(wb.srcDxfs[fm.DXFID])
 					}
 				} else if fm.DXFID < len(sb.dxfs) {
 					dxfID = fm.DXFID
@@ -10264,7 +10264,7 @@ func xlsxBuildOPC(wb *Workbook, cfg writeConfig) (*opcWriter, error) {
 			if len(definedNames) > 0 {
 				filteredDNs := make([]DefinedName, 0, len(definedNames))
 				for _, dn := range definedNames {
-					if dn.HasLocalID {
+					if dn.HasLocalSheetID {
 						if mapped, ok := sheetRemap[dn.LocalSheetID]; ok {
 							dn.LocalSheetID = mapped
 							filteredDNs = append(filteredDNs, dn)
@@ -13248,13 +13248,13 @@ func xlsxCloneBorder(b *CellBorder) *CellBorder {
 // 入参: buf 目标字节缓冲, cfs 条件格式规则切片, sb 样式构建器
 // 返回: []byte 追加条件格式XML后的字节切片, []xlsxX14DataBarItem 收集到的x14增强数据条切片
 func xlsxAppendConditionalFormattingsXML(buf []byte, cfs []ConditionalFormatting, sb *xlsxStyleBuilder) ([]byte, []xlsxX14DataBarItem) {
-	return xlsxAppendConditionalFormattingsXMLWithDxfOffset(buf, cfs, sb, 0)
+	return xlsxAppendConditionalFormattingsXMLWithDXFOffset(buf, cfs, sb, 0)
 }
 
-// xlsxAppendConditionalFormattingsXMLWithDxfOffset 按指定dxf索引偏移将条件格式规则切片序列化为<conditionalFormatting>节点并收集x14扩展数据条
+// xlsxAppendConditionalFormattingsXMLWithDXFOffset 按指定dxf索引偏移将条件格式规则切片序列化为<conditionalFormatting>节点并收集x14扩展数据条
 // 入参: buf 目标字节缓冲, cfs 条件格式规则切片, sb 样式构建器, dxfOffset 模板模式下的原dxf数量偏移
 // 返回: []byte 追加条件格式XML后的字节切片, []xlsxX14DataBarItem 收集到的x14增强数据条切片
-func xlsxAppendConditionalFormattingsXMLWithDxfOffset(buf []byte, cfs []ConditionalFormatting, sb *xlsxStyleBuilder, dxfOffset int) ([]byte, []xlsxX14DataBarItem) {
+func xlsxAppendConditionalFormattingsXMLWithDXFOffset(buf []byte, cfs []ConditionalFormatting, sb *xlsxStyleBuilder, dxfOffset int) ([]byte, []xlsxX14DataBarItem) {
 	nextPrio := 1
 	var x14Bars []xlsxX14DataBarItem
 	for _, cf := range cfs {
@@ -13305,7 +13305,7 @@ func xlsxAppendConditionalFormattingsXMLWithDxfOffset(buf []byte, cfs []Conditio
 			buf = strconv.AppendInt(buf, int64(prio), 10)
 			buf = append(buf, '"')
 			if rl.Style != nil && sb != nil {
-				dxfID := dxfOffset + sb.addDxf(*rl.Style)
+				dxfID := dxfOffset + sb.addDXF(*rl.Style)
 				buf = append(buf, ` dxfId="`...)
 				buf = strconv.AppendInt(buf, int64(dxfID), 10)
 				buf = append(buf, '"')
@@ -16096,10 +16096,10 @@ func xlsxCloneConditionalFormat(cf ConditionalFormatting) ConditionalFormatting 
 	return cp
 }
 
-// xlsxResolveColorFromDxfOrDirect 解析排序或筛选条件中的目标颜色（优先直接Color，其次查工作簿srcDxfs的填充色或字体色）
+// xlsxResolveColorFromDXFOrDirect 解析排序或筛选条件中的目标颜色（优先直接Color，其次查工作簿srcDxfs的填充色或字体色）
 // 入参: s 目标工作表, direct 直接指定颜色指针, dxfID 差分样式索引, hasDxf 是否显式指定dxfId, fillColor true查填充色false查字体色
 // 返回: *gfxgo.Color 解析得到的目标颜色指针（nil表示无填充或自动色）
-func xlsxResolveColorFromDxfOrDirect(s *Sheet, direct *gfxgo.Color, dxfID int, hasDxf, fillColor bool) *gfxgo.Color {
+func xlsxResolveColorFromDXFOrDirect(s *Sheet, direct *gfxgo.Color, dxfID int, hasDxf, fillColor bool) *gfxgo.Color {
 	if direct != nil {
 		cp := *direct
 		return &cp
@@ -16593,7 +16593,7 @@ func xlsxApplyOneAutoFilter(s *Sheet, af *SheetAutoFilter, cfMap *map[xlsxMergeK
 			}
 			if fc.ColorFilter != nil {
 				hasDxf := fc.ColorFilter.HasDXFID || fc.ColorFilter.DXFID > 0
-				wantClr := xlsxResolveColorFromDxfOrDirect(s, fc.ColorFilter.Color, fc.ColorFilter.DXFID, hasDxf, fc.ColorFilter.CellColor)
+				wantClr := xlsxResolveColorFromDXFOrDirect(s, fc.ColorFilter.Color, fc.ColorFilter.DXFID, hasDxf, fc.ColorFilter.CellColor)
 				var eff *xlsxCFCellEffect
 				if *cfMap != nil {
 					eff = (*cfMap)[xlsxMergeKey{r, col}]
@@ -17920,10 +17920,10 @@ func (b *xlsxStyleBuilder) dxfKey(dxf ConditionalFormatStyle) string {
 	return kb.String()
 }
 
-// addDxf 将条件格式差分样式去重加入dxfs表并返回其零基索引
+// addDXF 将条件格式差分样式去重加入dxfs表并返回其零基索引
 // 入参: dxf 条件格式差分样式
 // 返回: int 差分样式表零基索引
-func (b *xlsxStyleBuilder) addDxf(dxf ConditionalFormatStyle) int {
+func (b *xlsxStyleBuilder) addDXF(dxf ConditionalFormatStyle) int {
 	key := b.dxfKey(dxf)
 	if idx, ok := b.dxfIndex[key]; ok {
 		return idx
@@ -18156,7 +18156,7 @@ func (b *xlsxStyleBuilder) buildXML() []byte {
 					}
 				}
 			}
-			tb.elems = append(tb.elems, tableStyleElemRef{elemType: canonK, dxfID: b.addDxf(ts.Elements[k]), size: sz})
+			tb.elems = append(tb.elems, tableStyleElemRef{elemType: canonK, dxfID: b.addDXF(ts.Elements[k]), size: sz})
 		}
 		builtTableStyles = append(builtTableStyles, tb)
 	}
@@ -18278,7 +18278,7 @@ func (b *xlsxStyleBuilder) buildXML() []byte {
 	buf = strconv.AppendInt(buf, int64(len(b.dxfs)), 10)
 	buf = append(buf, `">`...)
 	for _, d := range b.dxfs {
-		buf = xlsxAppendDxfBodyXML(buf, "dxf", d)
+		buf = xlsxAppendDXFBodyXML(buf, "dxf", d)
 	}
 	buf = append(buf, `</dxfs>`...)
 	if len(builtTableStyles) > 0 {
@@ -18418,7 +18418,7 @@ func (wb *Workbook) DeleteSheet(name string) error {
 	if len(wb.DefinedNames) > 0 {
 		kept := wb.DefinedNames[:0]
 		for _, dn := range wb.DefinedNames {
-			if dn.HasLocalID {
+			if dn.HasLocalSheetID {
 				if dn.LocalSheetID == idx {
 					continue
 				}
@@ -18880,7 +18880,7 @@ func (wb *Workbook) MoveSheet(fromIdx, toIdx int) error {
 	}
 	wb.ActiveSheet = remapIdx(wb.ActiveSheet)
 	for i := range wb.DefinedNames {
-		if wb.DefinedNames[i].HasLocalID {
+		if wb.DefinedNames[i].HasLocalSheetID {
 			wb.DefinedNames[i].LocalSheetID = remapIdx(wb.DefinedNames[i].LocalSheetID)
 		}
 	}
@@ -24827,7 +24827,7 @@ func (s *Sheet) shiftAxisMetadata(isRow bool, at, delta int) {
 		for i := range s.wb.DefinedNames {
 			if s.wb.DefinedNames[i].Formula != "" {
 				curCtx := ""
-				if s.wb.DefinedNames[i].HasLocalID && s.wb.DefinedNames[i].LocalSheetID >= 0 && s.wb.DefinedNames[i].LocalSheetID < len(s.wb.Sheets) && s.wb.Sheets[s.wb.DefinedNames[i].LocalSheetID] != nil {
+				if s.wb.DefinedNames[i].HasLocalSheetID && s.wb.DefinedNames[i].LocalSheetID >= 0 && s.wb.DefinedNames[i].LocalSheetID < len(s.wb.Sheets) && s.wb.Sheets[s.wb.DefinedNames[i].LocalSheetID] != nil {
 					curCtx = s.wb.Sheets[s.wb.DefinedNames[i].LocalSheetID].Name
 				}
 				s.wb.DefinedNames[i].Formula = xlsxAdjustFormulaForInsertDeleteSheetWithCtx(s.wb.DefinedNames[i].Formula, curCtx, targetName, isRow, at, delta, rewriteCtx)
@@ -25702,7 +25702,7 @@ func (s *Sheet) MoveRange(srcStartRow, srcStartCol, srcEndRow, srcEndCol, dstRow
 		for i := range s.wb.DefinedNames {
 			if s.wb.DefinedNames[i].Formula != "" {
 				curCtx := ""
-				if s.wb.DefinedNames[i].HasLocalID && s.wb.DefinedNames[i].LocalSheetID >= 0 && s.wb.DefinedNames[i].LocalSheetID < len(s.wb.Sheets) && s.wb.Sheets[s.wb.DefinedNames[i].LocalSheetID] != nil {
+				if s.wb.DefinedNames[i].HasLocalSheetID && s.wb.DefinedNames[i].LocalSheetID >= 0 && s.wb.DefinedNames[i].LocalSheetID < len(s.wb.Sheets) && s.wb.Sheets[s.wb.DefinedNames[i].LocalSheetID] != nil {
 					curCtx = s.wb.Sheets[s.wb.DefinedNames[i].LocalSheetID].Name
 				}
 				s.wb.DefinedNames[i].Formula = xlsxRedirectMovedFormulaRefsWithCtx(s.wb.DefinedNames[i].Formula, curCtx, targetName, srcRect, dRow, dCol, moveCtx)
@@ -25810,7 +25810,7 @@ func (s *Sheet) SortRangeWithState(startRow, startCol, endRow, endCol int, state
 		if sb == "cellcolor" || sb == "fontcolor" {
 			needCF = true
 			sk.hasTarget = k.Color != nil || k.HasDXFID
-			sk.targetClr = xlsxResolveColorFromDxfOrDirect(s, k.Color, k.DXFID, k.HasDXFID, sb == "cellcolor")
+			sk.targetClr = xlsxResolveColorFromDXFOrDirect(s, k.Color, k.DXFID, k.HasDXFID, sb == "cellcolor")
 		} else if sb == "icon" {
 			needCF = true
 		}

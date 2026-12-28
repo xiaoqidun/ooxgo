@@ -74,7 +74,7 @@ const (
 	docxRelTypeFooter                = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer"
 	docxRelTypeCommentsExtended      = "http://schemas.microsoft.com/office/2011/relationships/commentsExtended"
 	docxRelTypeCommentsExtensible    = "http://schemas.microsoft.com/office/2018/08/relationships/commentsExtensible"
-	docxRelTypeCommentsIds           = "http://schemas.microsoft.com/office/2016/09/relationships/commentsIds"
+	docxRelTypeCommentsIDs           = "http://schemas.microsoft.com/office/2016/09/relationships/commentsIds"
 	docxRelTypePeople                = "http://schemas.microsoft.com/office/2011/relationships/people"
 	docxRelTypeControl               = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/control"
 	docxRelTypeGlossary              = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/glossaryDocument"
@@ -787,7 +787,7 @@ type WordColumns struct {
 	Space      float64
 	HasSpace   bool
 	EqualWidth bool
-	Sep        bool
+	Separator  bool
 	Cols       []WordColumn
 }
 
@@ -1260,8 +1260,8 @@ type WordRun struct {
 	directFontSize           bool
 	directFontSizeCS         bool
 	directColor              bool
-	directFontAscii          bool
-	directFontHAnsi          bool
+	directFontASCII          bool
+	directFontHighANSI       bool
 	directFontEA             bool
 	directFontCS             bool
 	parsedFontSize           float64
@@ -1480,18 +1480,18 @@ type docxBorderSpec struct {
 // docxRPr 表示带显式标记的Word字符样式属性集合
 type docxRPr struct {
 	styleID           string
-	hasFontAscii      bool
-	fontAscii         string
-	hasFontHAnsi      bool
-	fontHAnsi         string
+	hasFontASCII      bool
+	fontASCII         string
+	hasFontHighANSI   bool
+	fontHighANSI      string
 	hasFontEA         bool
 	fontEA            string
 	hasFontCS         bool
 	fontCS            string
-	hasAsciiTheme     bool
+	hasASCIITheme     bool
 	asciiTheme        string
-	hasHAnsiTheme     bool
-	hAnsiTheme        string
+	hasHighANSITheme  bool
+	highANSITheme     string
 	hasEATheme        bool
 	eaTheme           string
 	hasCSTheme        bool
@@ -1499,7 +1499,7 @@ type docxRPr struct {
 	hint              string
 	langVal           string
 	langEA            string
-	langBidi          string
+	langBIDI          string
 	hasSize           bool
 	sizePt            float64
 	hasSizeCS         bool
@@ -1668,7 +1668,7 @@ type docxPPr struct {
 	widowControl         bool
 	hasSnapToGrid        bool
 	snapToGrid           bool
-	hasBidi              bool
+	hasBIDI              bool
 	bidi                 bool
 	hasKinsoku           bool
 	kinsoku              bool
@@ -1731,7 +1731,7 @@ type docxTblPr struct {
 	hasShading     bool
 	shading        *gfxgo.Color
 	shadingPaint   *ScenePaint
-	hasBidiVisual  bool
+	hasBIDIVisual  bool
 	bidiVisual     bool
 	caption        string
 	description    string
@@ -2076,7 +2076,7 @@ type docxParser struct {
 	pageBgFill                                       *ScenePaint
 	themeFontLangVal                                 string
 	themeFontLangEA                                  string
-	themeFontLangBidi                                string
+	themeFontLangBIDI                                string
 	dontUseHTMLAutoSpacing                           bool
 	doNotExpandShiftReturn                           bool
 	compatNoColumnBalance                            bool
@@ -2406,8 +2406,8 @@ type docxDynamicTextRec struct {
 	fieldFmt        string
 	fieldLocked     bool
 	fieldDirty      bool
-	runFontAscii    string
-	runFontHAnsi    string
+	runFontASCII    string
+	runFontHighANSI string
 	runFontEastAsia string
 	runFontCS       string
 	runRTL          bool
@@ -2808,8 +2808,8 @@ type docxRunDirectSnap struct {
 	hasTextFill       bool
 	hasTextStroke     bool
 	hasTextEffects    bool
-	hasAsciiTheme     bool
-	hasHAnsiTheme     bool
+	hasASCIITheme     bool
+	hasHighANSITheme  bool
 	hasEATheme        bool
 	hasCSTheme        bool
 	bold              bool
@@ -2860,8 +2860,8 @@ type docxRunDirectSnap struct {
 	textStroke        *SceneStroke
 	textEffects       *SceneEffects
 	openType          *OpenTypeFeatures
-	fontAsciiTheme    string
-	fontHAnsiTheme    string
+	fontASCIITheme    string
+	fontHighANSITheme string
 	fontEastAsiaTheme string
 	fontCSTheme       string
 }
@@ -3259,17 +3259,17 @@ func docxMergeRPr(dst *docxRPr, src docxRPr) {
 	if src.styleID != "" {
 		dst.styleID = src.styleID
 	}
-	if src.hasFontAscii || src.hasAsciiTheme {
-		dst.hasFontAscii = src.hasFontAscii
-		dst.fontAscii = src.fontAscii
-		dst.hasAsciiTheme = src.hasAsciiTheme
+	if src.hasFontASCII || src.hasASCIITheme {
+		dst.hasFontASCII = src.hasFontASCII
+		dst.fontASCII = src.fontASCII
+		dst.hasASCIITheme = src.hasASCIITheme
 		dst.asciiTheme = src.asciiTheme
 	}
-	if src.hasFontHAnsi || src.hasHAnsiTheme {
-		dst.hasFontHAnsi = src.hasFontHAnsi
-		dst.fontHAnsi = src.fontHAnsi
-		dst.hasHAnsiTheme = src.hasHAnsiTheme
-		dst.hAnsiTheme = src.hAnsiTheme
+	if src.hasFontHighANSI || src.hasHighANSITheme {
+		dst.hasFontHighANSI = src.hasFontHighANSI
+		dst.fontHighANSI = src.fontHighANSI
+		dst.hasHighANSITheme = src.hasHighANSITheme
+		dst.highANSITheme = src.highANSITheme
 	}
 	if src.hasFontEA || src.hasEATheme {
 		dst.hasFontEA = src.hasFontEA
@@ -3292,8 +3292,8 @@ func docxMergeRPr(dst *docxRPr, src docxRPr) {
 	if src.langEA != "" {
 		dst.langEA = src.langEA
 	}
-	if src.langBidi != "" {
-		dst.langBidi = src.langBidi
+	if src.langBIDI != "" {
+		dst.langBIDI = src.langBIDI
 	}
 	if src.hasSize {
 		dst.hasSize = true
@@ -3762,8 +3762,8 @@ func docxMergePPr(dst *docxPPr, src docxPPr) {
 		dst.hasSnapToGrid = true
 		dst.snapToGrid = src.snapToGrid
 	}
-	if src.hasBidi {
-		dst.hasBidi = true
+	if src.hasBIDI {
+		dst.hasBIDI = true
 		dst.bidi = src.bidi
 	}
 	if src.hasKinsoku {
@@ -3875,8 +3875,8 @@ func docxMergeTblPr(dst *docxTblPr, src docxTblPr) {
 	if src.description != "" {
 		dst.description = src.description
 	}
-	if src.hasBidiVisual {
-		dst.hasBidiVisual = true
+	if src.hasBIDIVisual {
+		dst.hasBIDIVisual = true
 		dst.bidiVisual = src.bidiVisual
 	}
 	if src.hasCellSpacing {
@@ -4329,21 +4329,21 @@ func docxResolveFontSlots(rPr docxRPr, theme *themeData, defLangVal, defLangEA, 
 	if langEA == "" {
 		langEA = defLangEA
 	}
-	langBidi := rPr.langBidi
+	langBidi := rPr.langBIDI
 	if langBidi == "" {
 		langBidi = defLangBidi
 	}
-	if rPr.hasAsciiTheme && rPr.asciiTheme != "" {
+	if rPr.hasASCIITheme && rPr.asciiTheme != "" {
 		ascii = theme.resolveThemeFontForLang(rPr.asciiTheme, langVal)
 	}
-	if ascii == "" && rPr.hasFontAscii && rPr.fontAscii != "" {
-		ascii = theme.resolveThemeFontForLang(rPr.fontAscii, langVal)
+	if ascii == "" && rPr.hasFontASCII && rPr.fontASCII != "" {
+		ascii = theme.resolveThemeFontForLang(rPr.fontASCII, langVal)
 	}
-	if rPr.hasHAnsiTheme && rPr.hAnsiTheme != "" {
-		hAnsi = theme.resolveThemeFontForLang(rPr.hAnsiTheme, langVal)
+	if rPr.hasHighANSITheme && rPr.highANSITheme != "" {
+		hAnsi = theme.resolveThemeFontForLang(rPr.highANSITheme, langVal)
 	}
-	if hAnsi == "" && rPr.hasFontHAnsi && rPr.fontHAnsi != "" {
-		hAnsi = theme.resolveThemeFontForLang(rPr.fontHAnsi, langVal)
+	if hAnsi == "" && rPr.hasFontHighANSI && rPr.fontHighANSI != "" {
+		hAnsi = theme.resolveThemeFontForLang(rPr.fontHighANSI, langVal)
 	}
 	if rPr.hasEATheme && rPr.eaTheme != "" {
 		ea = theme.resolveThemeFontForLang(rPr.eaTheme, langEA)
@@ -4370,7 +4370,7 @@ func docxResolveFontSlots(rPr docxRPr, theme *themeData, defLangVal, defLangEA, 
 		hAnsi = ascii
 	}
 	if ea == "" {
-		if (rPr.hasFontAscii || rPr.hasFontHAnsi) && docxIsEastAsiaFontName(hAnsi) {
+		if (rPr.hasFontASCII || rPr.hasFontHighANSI) && docxIsEastAsiaFontName(hAnsi) {
 			ea = hAnsi
 		} else {
 			ea = theme.resolveThemeFontForLang("+mn-ea", langEA)
@@ -4380,7 +4380,7 @@ func docxResolveFontSlots(rPr docxRPr, theme *themeData, defLangVal, defLangEA, 
 		}
 	}
 	if cs == "" {
-		if rPr.hasFontAscii || rPr.hasFontHAnsi {
+		if rPr.hasFontASCII || rPr.hasFontHighANSI {
 			cs = ascii
 		} else {
 			cs = theme.resolveThemeFontForLang("+mn-cs", langBidi)
@@ -9684,8 +9684,8 @@ func docxRestoreRunFromPrev(dst, prev *WordRun) {
 	dst.Stroke = cloneSceneStrokePtr(prev.Stroke)
 	dst.Effects = cloneSceneEffectsPtr(prev.Effects)
 	dst.RTL = prev.RTL
-	dst.directFontAscii = prev.directFontAscii
-	dst.directFontHAnsi = prev.directFontHAnsi
+	dst.directFontASCII = prev.directFontASCII
+	dst.directFontHighANSI = prev.directFontHighANSI
 	dst.directFontEA = prev.directFontEA
 	dst.directFontCS = prev.directFontCS
 	if prev.parsedFontFamily != "" {
@@ -11458,8 +11458,8 @@ func docxApplyWordRunDirectFlags(wr *WordRun, direct docxRPr) {
 	wr.directFontSize = direct.hasSize
 	wr.directFontSizeCS = direct.hasSizeCS
 	wr.directColor = direct.hasColor
-	wr.directFontAscii = direct.hasFontAscii
-	wr.directFontHAnsi = direct.hasFontHAnsi
+	wr.directFontASCII = direct.hasFontASCII
+	wr.directFontHighANSI = direct.hasFontHighANSI
 	wr.directFontEA = direct.hasFontEA
 	wr.directFontCS = direct.hasFontCS
 	wr.parsedFontSize = wr.FontSize
@@ -11475,13 +11475,13 @@ func docxApplyWordRunDirectFlags(wr *WordRun, direct docxRPr) {
 		wr.ThemeTint = ""
 		wr.ThemeShade = ""
 	}
-	if direct.hasAsciiTheme {
+	if direct.hasASCIITheme {
 		wr.FontASCIITheme = direct.asciiTheme
 	} else {
 		wr.FontASCIITheme = ""
 	}
-	if direct.hasHAnsiTheme {
-		wr.FontHighANSITheme = direct.hAnsiTheme
+	if direct.hasHighANSITheme {
+		wr.FontHighANSITheme = direct.highANSITheme
 	} else {
 		wr.FontHighANSITheme = ""
 	}
@@ -11527,12 +11527,12 @@ func docxApplyWordRunDirectFlags(wr *WordRun, direct docxRPr) {
 		hasHighlight:      direct.hasHighlight,
 		hasShading:        direct.hasShading,
 		hasRTL:            direct.hasRTL,
-		hasLang:           direct.langVal != "" || direct.langEA != "" || direct.langBidi != "",
+		hasLang:           direct.langVal != "" || direct.langEA != "" || direct.langBIDI != "",
 		hasTextFill:       direct.hasTextFill,
 		hasTextStroke:     direct.hasTextStroke,
 		hasTextEffects:    direct.hasTextEffects,
-		hasAsciiTheme:     direct.hasAsciiTheme,
-		hasHAnsiTheme:     direct.hasHAnsiTheme,
+		hasASCIITheme:     direct.hasASCIITheme,
+		hasHighANSITheme:  direct.hasHighANSITheme,
 		hasEATheme:        direct.hasEATheme,
 		hasCSTheme:        direct.hasCSTheme,
 		bold:              wr.Bold,
@@ -11575,8 +11575,8 @@ func docxApplyWordRunDirectFlags(wr *WordRun, direct docxRPr) {
 		textStroke:        wr.Stroke,
 		textEffects:       wr.Effects,
 		openType:          wr.OpenType,
-		fontAsciiTheme:    wr.FontASCIITheme,
-		fontHAnsiTheme:    wr.FontHighANSITheme,
+		fontASCIITheme:    wr.FontASCIITheme,
+		fontHighANSITheme: wr.FontHighANSITheme,
 		fontEastAsiaTheme: wr.FontEastAsiaTheme,
 		fontCSTheme:       wr.FontCSTheme,
 	}
@@ -11635,7 +11635,7 @@ func docxApplyWordParaDirectFlags(para *WordParagraph, direct docxPPr) {
 		hasContextualSp:     direct.hasContextualSpacing,
 		hasWidowControl:     direct.hasWidowControl,
 		hasSnapToGrid:       direct.hasSnapToGrid,
-		hasRTL:              direct.hasBidi,
+		hasRTL:              direct.hasBIDI,
 		hasKinsoku:          direct.hasKinsoku,
 		hasWordWrap:         direct.hasWordWrap,
 		hasAutoSpaceDE:      direct.hasAutoSpaceDE,
@@ -18520,7 +18520,7 @@ func (p *docxParser) parse() (*WordDocument, error) {
 		LastPrinted:                            p.lastPrinted,
 		ThemeFontLang:                          p.themeFontLangVal,
 		ThemeFontLangEastAsia:                  p.themeFontLangEA,
-		ThemeFontLangBIDI:                      p.themeFontLangBidi,
+		ThemeFontLangBIDI:                      p.themeFontLangBIDI,
 		AutoHyphenation:                        p.autoHyphenation,
 		HyphenationZone:                        p.hyphenationZone,
 		ConsecutiveHyphenLimit:                 p.consecutiveHyphenLimit,
@@ -18671,10 +18671,10 @@ func (p *docxParser) parse() (*WordDocument, error) {
 func (p *docxParser) exportNumLevel(lvl *docxNumLvl, start int) WordListLevel {
 	fam := lvl.rPr.fontEA
 	if fam == "" {
-		fam = lvl.rPr.fontAscii
+		fam = lvl.rPr.fontASCII
 	}
 	if fam == "" {
-		fam = lvl.rPr.fontHAnsi
+		fam = lvl.rPr.fontHighANSI
 	}
 	wl := WordListLevel{
 		Level:            lvl.ilvl,
@@ -18806,7 +18806,7 @@ func (p *docxParser) exportListDefs() []WordListDef {
 // 入参: pp 段落样式属性
 // 返回: bool 是否包含任意显式属性
 func (p *docxParser) hasStylePPr(pp docxPPr) bool {
-	if pp.hasAlign || pp.hasTextAlign || pp.hasSpaceBefore || pp.hasSpaceBeforeLines || pp.hasBeforeAutoSpacing || pp.hasSpaceAfter || pp.hasSpaceAfterLines || pp.hasAfterAutoSpacing || pp.hasLine || pp.hasIndentLeft || pp.hasIndentLeftChars || pp.hasIndentStart || pp.hasIndentStartChars || pp.hasIndentRight || pp.hasIndentRightChars || pp.hasIndentEnd || pp.hasIndentEndChars || pp.hasFirstLine || pp.hasFirstLineChars || pp.hasHangingChars || pp.hasMirrorIndents || pp.hasAdjustRightIndent || pp.hasCollapsed || pp.hasOutlineLvl || pp.hasKeepNext || pp.hasKeepLines || pp.hasPageBreakBefore || pp.hasSuppressLineNums || pp.hasSuppressAutoHyph || pp.hasTextBoxTightWrap || pp.hasContextualSpacing || pp.hasWidowControl || pp.hasSnapToGrid || pp.hasBidi || pp.hasKinsoku || pp.hasWordWrap || pp.hasAutoSpaceDE || pp.hasAutoSpaceDN || pp.hasOverflowPunct || pp.hasTopLinePunct || pp.hasShading || pp.hasNum || len(pp.tabs) > 0 || pp.dropCap != nil || pp.frame != nil || pp.borderBetween.set {
+	if pp.hasAlign || pp.hasTextAlign || pp.hasSpaceBefore || pp.hasSpaceBeforeLines || pp.hasBeforeAutoSpacing || pp.hasSpaceAfter || pp.hasSpaceAfterLines || pp.hasAfterAutoSpacing || pp.hasLine || pp.hasIndentLeft || pp.hasIndentLeftChars || pp.hasIndentStart || pp.hasIndentStartChars || pp.hasIndentRight || pp.hasIndentRightChars || pp.hasIndentEnd || pp.hasIndentEndChars || pp.hasFirstLine || pp.hasFirstLineChars || pp.hasHangingChars || pp.hasMirrorIndents || pp.hasAdjustRightIndent || pp.hasCollapsed || pp.hasOutlineLvl || pp.hasKeepNext || pp.hasKeepLines || pp.hasPageBreakBefore || pp.hasSuppressLineNums || pp.hasSuppressAutoHyph || pp.hasTextBoxTightWrap || pp.hasContextualSpacing || pp.hasWidowControl || pp.hasSnapToGrid || pp.hasBIDI || pp.hasKinsoku || pp.hasWordWrap || pp.hasAutoSpaceDE || pp.hasAutoSpaceDN || pp.hasOverflowPunct || pp.hasTopLinePunct || pp.hasShading || pp.hasNum || len(pp.tabs) > 0 || pp.dropCap != nil || pp.frame != nil || pp.borderBetween.set {
 		return true
 	}
 	for i := 0; i < 4; i++ {
@@ -18821,7 +18821,7 @@ func (p *docxParser) hasStylePPr(pp docxPPr) bool {
 // 入参: rp 字符样式属性
 // 返回: bool 是否包含任意显式属性
 func (p *docxParser) hasStyleRPr(rp docxRPr) bool {
-	return rp.hasSize || rp.hasSizeCS || rp.hasBold || rp.hasBoldCS || rp.hasItalic || rp.hasItalicCS || rp.hasUnderline || rp.hasUnderColor || rp.hasStrike || rp.hasDoubleStrike || rp.hasEm || rp.hasColor || rp.hasFontAscii || rp.hasFontHAnsi || rp.hasFontEA || rp.hasFontCS || rp.hasAsciiTheme || rp.hasHAnsiTheme || rp.hasEATheme || rp.hasCSTheme || rp.hasShading || rp.hasHighlight || rp.hasCharSpacing || rp.hasCharScaleX || rp.hasPosition || rp.hasCaps || rp.hasSmallCaps || rp.hasHidden || rp.hasWebHidden || rp.hasShadow || rp.hasOutline || rp.hasEmboss || rp.hasImprint || rp.hasKern || rp.hasSnapToGrid || rp.hasFitText || rp.hasLigatures || rp.hasNumForm || rp.hasNumSpacing || rp.hasStylisticSets || rp.hasContextualAlts || rp.hasVertAlign || rp.hasBorder || rp.hasRTL || rp.hasEALayout || rp.hasTextFill || rp.hasTextStroke || rp.hasTextEffects
+	return rp.hasSize || rp.hasSizeCS || rp.hasBold || rp.hasBoldCS || rp.hasItalic || rp.hasItalicCS || rp.hasUnderline || rp.hasUnderColor || rp.hasStrike || rp.hasDoubleStrike || rp.hasEm || rp.hasColor || rp.hasFontASCII || rp.hasFontHighANSI || rp.hasFontEA || rp.hasFontCS || rp.hasASCIITheme || rp.hasHighANSITheme || rp.hasEATheme || rp.hasCSTheme || rp.hasShading || rp.hasHighlight || rp.hasCharSpacing || rp.hasCharScaleX || rp.hasPosition || rp.hasCaps || rp.hasSmallCaps || rp.hasHidden || rp.hasWebHidden || rp.hasShadow || rp.hasOutline || rp.hasEmboss || rp.hasImprint || rp.hasKern || rp.hasSnapToGrid || rp.hasFitText || rp.hasLigatures || rp.hasNumForm || rp.hasNumSpacing || rp.hasStylisticSets || rp.hasContextualAlts || rp.hasVertAlign || rp.hasBorder || rp.hasRTL || rp.hasEALayout || rp.hasTextFill || rp.hasTextStroke || rp.hasTextEffects
 }
 
 // exportStylePPr 将docxPPr完整导出为可序列化的WordParagraph结构
@@ -18969,17 +18969,17 @@ func (p *docxParser) exportStyleRPr(rp docxRPr) *WordRun {
 	if !rp.hasSizeCS {
 		wr.FontSizeCS = 0
 	}
-	if !rp.hasFontAscii && !rp.hasFontHAnsi && !rp.hasFontEA && !rp.hasFontCS && !rp.hasAsciiTheme && !rp.hasHAnsiTheme && !rp.hasEATheme && !rp.hasCSTheme {
+	if !rp.hasFontASCII && !rp.hasFontHighANSI && !rp.hasFontEA && !rp.hasFontCS && !rp.hasASCIITheme && !rp.hasHighANSITheme && !rp.hasEATheme && !rp.hasCSTheme {
 		wr.FontFamily = ""
 		wr.FontASCII = ""
 		wr.FontHighANSI = ""
 		wr.FontEastAsia = ""
 		wr.FontCS = ""
 	} else {
-		if !rp.hasFontAscii && !rp.hasAsciiTheme {
+		if !rp.hasFontASCII && !rp.hasASCIITheme {
 			wr.FontASCII = ""
 		}
-		if !rp.hasFontHAnsi && !rp.hasHAnsiTheme {
+		if !rp.hasFontHighANSI && !rp.hasHighANSITheme {
 			wr.FontHighANSI = ""
 		}
 		if !rp.hasFontEA && !rp.hasEATheme {
@@ -18996,7 +18996,7 @@ func (p *docxParser) exportStyleRPr(rp docxRPr) *WordRun {
 // 入参: tp 表格样式属性
 // 返回: *WordTable 导出后的表格样式结构指针
 func (p *docxParser) exportStyleTblPr(tp docxTblPr) *WordTable {
-	hasAny := tp.hasAlign || tp.hasIndent || tp.hasWidth || tp.hasLayoutFixed || tp.hasCellSpacing || tp.hasShading || tp.hasBidiVisual || tp.hasLook || tp.hasCellMar[0] || tp.hasCellMar[1] || tp.hasCellMar[2] || tp.hasCellMar[3]
+	hasAny := tp.hasAlign || tp.hasIndent || tp.hasWidth || tp.hasLayoutFixed || tp.hasCellSpacing || tp.hasShading || tp.hasBIDIVisual || tp.hasLook || tp.hasCellMar[0] || tp.hasCellMar[1] || tp.hasCellMar[2] || tp.hasCellMar[3]
 	if !hasAny {
 		for i := 0; i < 6; i++ {
 			if tp.borders[i].set {
@@ -19300,7 +19300,7 @@ func (p *docxParser) loadSettings() {
 				p.themeFontLangEA = v
 			}
 			if v := strings.TrimSpace(sc.attrValue("bidi")); v != "" {
-				p.themeFontLangBidi = v
+				p.themeFontLangBIDI = v
 			}
 		case "doNotUseHTMLParagraphAutoSpacing", "dontUseHTMLParagraphAutoSpacing":
 			p.dontUseHTMLAutoSpacing = docxParseOnOff(sc)
@@ -20318,9 +20318,9 @@ func (p *docxParser) nextListLabel(numID, ilvl int) (string, string, string, str
 	if picBullet != nil && (lvl.numFmt == "" || lvl.numFmt == "bullet") {
 		label = ""
 	} else if lvl.numFmt == "bullet" {
-		symFont := lvl.rPr.fontAscii
+		symFont := lvl.rPr.fontASCII
 		if symFont == "" {
-			symFont = lvl.rPr.fontHAnsi
+			symFont = lvl.rPr.fontHighANSI
 		}
 		label = docxNormalizeBullet(lvl.lvlText, symFont)
 	} else {
@@ -20475,12 +20475,12 @@ func (p *docxParser) parseRPrChild(sc *xmlScanner, r *docxRPr) bool {
 		r.styleID = sc.attrValue("val")
 	case "rFonts":
 		if v, ok := sc.attrString("ascii"); ok && v != "" {
-			r.hasFontAscii = true
-			r.fontAscii = v
+			r.hasFontASCII = true
+			r.fontASCII = v
 		}
 		if v, ok := sc.attrString("hAnsi"); ok && v != "" {
-			r.hasFontHAnsi = true
-			r.fontHAnsi = v
+			r.hasFontHighANSI = true
+			r.fontHighANSI = v
 		}
 		if v, ok := sc.attrString("eastAsia"); ok && v != "" {
 			r.hasFontEA = true
@@ -20491,12 +20491,12 @@ func (p *docxParser) parseRPrChild(sc *xmlScanner, r *docxRPr) bool {
 			r.fontCS = v
 		}
 		if v, ok := sc.attrString("asciiTheme"); ok && v != "" {
-			r.hasAsciiTheme = true
+			r.hasASCIITheme = true
 			r.asciiTheme = v
 		}
 		if v, ok := sc.attrString("hAnsiTheme"); ok && v != "" {
-			r.hasHAnsiTheme = true
-			r.hAnsiTheme = v
+			r.hasHighANSITheme = true
+			r.highANSITheme = v
 		}
 		if v, ok := sc.attrString("eastAsiaTheme"); ok && v != "" {
 			r.hasEATheme = true
@@ -20517,7 +20517,7 @@ func (p *docxParser) parseRPrChild(sc *xmlScanner, r *docxRPr) bool {
 			r.langEA = v
 		}
 		if v, ok := sc.attrString("bidi"); ok && v != "" {
-			r.langBidi = v
+			r.langBIDI = v
 		}
 	case "sz":
 		if v, ok := parseFloatBytes(attrOrEmpty(sc, "val")); ok && v > 0 {
@@ -21047,7 +21047,7 @@ func (p *docxParser) parsePPr(sc *xmlScanner, sectOut **docxSectSpec) docxPPr {
 					pp.hasSnapToGrid = true
 					pp.snapToGrid = docxParseOnOff(sc)
 				case "bidi":
-					pp.hasBidi = true
+					pp.hasBIDI = true
 					pp.bidi = docxParseOnOff(sc)
 				case "kinsoku":
 					pp.hasKinsoku = true
@@ -21591,7 +21591,7 @@ func (p *docxParser) parseTblPr(sc *xmlScanner) docxTblPr {
 					tp.hasLayoutFixed = true
 					tp.layoutFixed = strings.EqualFold(sc.attrValue("type"), "fixed")
 				case "bidiVisual":
-					tp.hasBidiVisual = true
+					tp.hasBIDIVisual = true
 					tp.bidiVisual = docxParseOnOff(sc)
 				case "shd":
 					if c, pt, ok := docxParseShading(sc, p.theme); ok {
@@ -21923,7 +21923,7 @@ func (p *docxParser) parseSectPr(sc *xmlScanner) docxSectSpec {
 						cols.EqualWidth = parseXMLBoolAttr(v)
 					}
 					if v, ok := sc.attrString("sep"); ok {
-						cols.Sep = parseXMLBoolAttr(v)
+						cols.Separator = parseXMLBoolAttr(v)
 					}
 					if sc.kind == xmlStart {
 						cDepth := 1
@@ -23419,7 +23419,7 @@ func (p *docxParser) buildWordRuns(rPr docxRPr, text, linkURI string) []WordRun 
 		}
 		hasExpClr = true
 	}
-	ascii, hAnsi, ea, cs := docxResolveFontSlots(rPr, p.theme, p.themeFontLangVal, p.themeFontLangEA, p.themeFontLangBidi)
+	ascii, hAnsi, ea, cs := docxResolveFontSlots(rPr, p.theme, p.themeFontLangVal, p.themeFontLangEA, p.themeFontLangBIDI)
 	lang := rPr.langVal
 	if lang == "" {
 		lang = p.themeFontLangVal
@@ -23428,9 +23428,9 @@ func (p *docxParser) buildWordRuns(rPr docxRPr, text, linkURI string) []WordRun 
 	if langEA == "" {
 		langEA = p.themeFontLangEA
 	}
-	langBidi := rPr.langBidi
+	langBidi := rPr.langBIDI
 	if langBidi == "" {
-		langBidi = p.themeFontLangBidi
+		langBidi = p.themeFontLangBIDI
 	}
 	var bdr *SceneStroke
 	if rPr.hasBorder && rPr.border.set && !rPr.border.none {
@@ -23470,7 +23470,7 @@ func (p *docxParser) buildWordRuns(rPr docxRPr, text, linkURI string) []WordRun 
 			FontEastAsia:             ea,
 			FontCS:                   cs,
 			FontASCIITheme:           rPr.asciiTheme,
-			FontHighANSITheme:        rPr.hAnsiTheme,
+			FontHighANSITheme:        rPr.highANSITheme,
 			FontEastAsiaTheme:        rPr.eaTheme,
 			FontCSTheme:              rPr.csTheme,
 			ThemeColor:               rPr.themeColor,
@@ -23541,7 +23541,7 @@ func (p *docxParser) buildWordRuns(rPr docxRPr, text, linkURI string) []WordRun 
 		}
 	}
 	if text == "" || (ascii == hAnsi && ascii == ea && ascii == cs) {
-		return []WordRun{makeRun(text, docxResolveRunFont(rPr, text, p.theme, p.themeFontLangVal, p.themeFontLangEA, p.themeFontLangBidi))}
+		return []WordRun{makeRun(text, docxResolveRunFont(rPr, text, p.theme, p.themeFontLangVal, p.themeFontLangEA, p.themeFontLangBIDI))}
 	}
 	segs := docxSplitTextBySlots(text, ascii, hAnsi, ea, cs, rPr.hint)
 	if len(segs) <= 1 {
@@ -24123,8 +24123,8 @@ func (p *docxParser) parseSingleRun(runSc *xmlScanner, part, linkURI string, raw
 					}
 					srPr := rPr
 					if symFont != "" && !isSymbolFontFamily(symFont) {
-						srPr.hasFontAscii = true
-						srPr.fontAscii = symFont
+						srPr.hasFontASCII = true
+						srPr.fontASCII = symFont
 					}
 					*rawRuns = append(*rawRuns, docxRawChild{rPr: srPr, text: string(r), linkURI: effLink()})
 				}
@@ -27167,7 +27167,7 @@ func (e *docxLayoutEngine) buildSectionColumns(pb *docxPageBuilder, sec *WordSec
 				bounds = append(bounds, [2]float64{x - w, x})
 				x -= w + sp*scale
 			}
-			return bounds, cols.Sep
+			return bounds, cols.Separator
 		}
 		x := contentL
 		for _, c := range colList {
@@ -27183,7 +27183,7 @@ func (e *docxLayoutEngine) buildSectionColumns(pb *docxPageBuilder, sec *WordSec
 			bounds = append(bounds, [2]float64{x, x + w})
 			x += w + sp*scale
 		}
-		return bounds, cols.Sep
+		return bounds, cols.Separator
 	}
 	n := cols.Count
 	gap := cols.Space
@@ -27208,7 +27208,7 @@ func (e *docxLayoutEngine) buildSectionColumns(pb *docxPageBuilder, sec *WordSec
 			bounds[l], bounds[r] = bounds[r], bounds[l]
 		}
 	}
-	return bounds, cols.Sep
+	return bounds, cols.Separator
 }
 
 // initColRegionSnap 记录当前页活跃多栏区域完整状态快照以支持连续分节前多栏等高平衡
@@ -28442,7 +28442,7 @@ func (e *docxLayoutEngine) layoutVerticalSectionBlocks(ctx context.Context, sec 
 	bandIdx := 0
 	bandUsed := make([]bool, bandCount)
 	emitBandSeps := func(page *docxPageBuilder) {
-		if page == nil || sec.Columns == nil || !sec.Columns.Sep || len(bandRanges) <= 1 {
+		if page == nil || sec.Columns == nil || !sec.Columns.Separator || len(bandRanges) <= 1 {
 			return
 		}
 		cL, cR := e.pageContentX(page)
@@ -34617,7 +34617,7 @@ func (e *docxLayoutEngine) breakParagraphItems(p *WordParagraph, origItems []doc
 	return lines, totalH
 }
 
-// shapeLineBiDiItems 接入reorderBidiRuns与底座OpenType RTL塑形对含RTL或p.RTL段落的单行跨Run执行UAX#9视觉重排（保留中西文自动间距边界）
+// shapeLineBiDiItems 接入reorderBIDIRuns与底座OpenType RTL塑形对含RTL或p.RTL段落的单行跨Run执行UAX#9视觉重排（保留中西文自动间距边界）
 // 入参: p 段落指针, items 单行内联原子切片
 // 返回: []docxInlineItem 视觉重排后的内联原子切片
 func (e *docxLayoutEngine) shapeLineBiDiItems(p *WordParagraph, items []docxInlineItem) []docxInlineItem {
@@ -34719,7 +34719,7 @@ func (e *docxLayoutEngine) shapeLineBiDiItems(p *WordParagraph, items []docxInli
 			texts[i] = sg.text
 			runRTLs[i] = sg.runRTL
 		}
-		vSpans := reorderBidiRuns(texts, runRTLs, p.RTL)
+		vSpans := reorderBIDIRuns(texts, runRTLs, p.RTL)
 		if len(vSpans) == 0 {
 			return span
 		}
@@ -36050,8 +36050,8 @@ func (e *docxLayoutEngine) emitLineElements(p *WordParagraph, ln docxLineBox, ba
 					fieldFmt:        r.FieldFormat,
 					fieldLocked:     r.FieldLocked,
 					fieldDirty:      r.FieldDirty,
-					runFontAscii:    r.FontASCII,
-					runFontHAnsi:    r.FontHighANSI,
+					runFontASCII:    r.FontASCII,
+					runFontHighANSI: r.FontHighANSI,
 					runFontEastAsia: r.FontEastAsia,
 					runFontCS:       r.FontCS,
 					runRTL:          r.RTL,

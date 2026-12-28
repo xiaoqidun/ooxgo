@@ -15539,10 +15539,10 @@ func (e *xlsxFormulaEval) lookupDefinedName(name string, sheetIdx int) *DefinedN
 		if !strings.EqualFold(dn.Name, name) {
 			continue
 		}
-		if dn.HasLocalID && dn.LocalSheetID == sheetIdx {
+		if dn.HasLocalSheetID && dn.LocalSheetID == sheetIdx {
 			return dn
 		}
-		if !dn.HasLocalID && match == nil {
+		if !dn.HasLocalSheetID && match == nil {
 			match = dn
 		}
 	}
@@ -16027,7 +16027,7 @@ func (e *xlsxFormulaEval) evalDefinedName(name string, sheetIdx, curRow, curCol 
 	}
 	matchName := strings.TrimSpace(match.Name)
 	for _, active := range e.activeNames {
-		if active == match || (active.HasLocalID == match.HasLocalID && (!active.HasLocalID || active.LocalSheetID == match.LocalSheetID) && strings.EqualFold(strings.TrimSpace(active.Name), matchName)) {
+		if active == match || (active.HasLocalSheetID == match.HasLocalSheetID && (!active.HasLocalSheetID || active.LocalSheetID == match.LocalSheetID) && strings.EqualFold(strings.TrimSpace(active.Name), matchName)) {
 			return xlsxFormulaErrVal(xlsxErrRef)
 		}
 	}
