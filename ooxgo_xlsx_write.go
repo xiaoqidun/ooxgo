@@ -26468,6 +26468,63 @@ func (s *Sheet) ApplyAutoFilter() error {
 			}
 		}
 	}
+	if s.AutoFilter != nil && strings.TrimSpace(s.AutoFilter.Ref) != "" {
+		if afRng, ok := xlsxParseRangeRef(s.AutoFilter.Ref); ok && afRng.EndRow > afRng.StartRow {
+			for _, sl := range s.Slicers {
+				if sl.TableName != "" || len(sl.PivotNames) > 0 || len(sl.Items) == 0 {
+					continue
+				}
+				allow := make(map[string]bool)
+				allSelected := true
+				for _, it := range sl.Items {
+					if it.Selected {
+						allow[strings.ToLower(strings.TrimSpace(it.Value))] = true
+					} else {
+						allSelected = false
+					}
+				}
+				if allSelected {
+					continue
+				}
+				srcField := strings.TrimSpace(sl.SourceField)
+				if srcField == "" {
+					srcField = strings.TrimSpace(sl.Caption)
+				}
+				if srcField == "" {
+					srcField = strings.TrimSpace(sl.Name)
+				}
+				if srcField == "" {
+					continue
+				}
+				targetCol := -1
+				for c := afRng.StartCol; c <= afRng.EndCol; c++ {
+					hc := s.Cell(afRng.StartRow, c)
+					ht := strings.TrimSpace(hc.Text)
+					if ht == "" {
+						ht = strings.TrimSpace(hc.Raw)
+					}
+					if strings.EqualFold(ht, srcField) {
+						targetCol = c
+						break
+					}
+				}
+				if targetCol < 0 {
+					continue
+				}
+				for r := afRng.StartRow + 1; r <= afRng.EndRow; r++ {
+					rowTouched[r] = true
+					cell := s.Cell(r, targetCol)
+					txt := strings.TrimSpace(cell.Text)
+					if txt == "" {
+						txt = strings.TrimSpace(cell.Raw)
+					}
+					if !allow[strings.ToLower(txt)] {
+						rowHiddenByAny[r] = true
+					}
+				}
+			}
+		}
+	}
 	if s.HiddenRows == nil {
 		s.HiddenRows = make(map[int]bool)
 	}

@@ -260,7 +260,7 @@ type SceneImageEffects struct {
 	Ops                   []SceneImageEffectOp
 }
 
-// SceneEffect 描述单个阴影、发光、柔边、倒影或模糊视觉效果参数
+// SceneEffect 描述单个阴影、发光、柔边、倒影或模糊视觉效果参数，RotateWithShape缺省时OuterShadow为true而InnerShadow与Reflection为false以匹配Office实机表现
 type SceneEffect struct {
 	Blur             float64
 	Distance         float64
@@ -586,11 +586,10 @@ type SceneTable struct {
 	Cells      []SceneTableCell
 }
 
-// OutlineItem 描述文档大纲目录树中的单个导航条目
+// OutlineItem 描述文档大纲目录树中的单个导航条目（Page为0基页码索引）
 type OutlineItem struct {
-	Title string `json:"title"`
-	Level int    `json:"level"`
-	// Page 表示目标页面的0基页码索引
+	Title    string        `json:"title"`
+	Level    int           `json:"level"`
 	Page     int           `json:"page"`
 	Top      float64       `json:"top"`
 	Children []OutlineItem `json:"children,omitempty"`
@@ -608,9 +607,8 @@ type PageTextRun struct {
 	LinkURI    string       `json:"linkUri,omitempty"`
 }
 
-// PageText 描述单页结构化文本与定位片段集合
+// PageText 描述单页结构化文本与定位片段集合（Page为0基页码索引）
 type PageText struct {
-	// Page 表示当前页面的0基页码索引
 	Page   int           `json:"page"`
 	Width  float64       `json:"width"`
 	Height float64       `json:"height"`
@@ -618,9 +616,8 @@ type PageText struct {
 	Runs   []PageTextRun `json:"runs,omitempty"`
 }
 
-// PageScene 描述单页统一矢量与语义场景（坐标统一采用标准pt，原点左上角、Y轴向下）
+// PageScene 描述单页统一矢量与语义场景（Index为0基页码索引，坐标统一采用标准pt，原点左上角、Y轴向下）
 type PageScene struct {
-	// Index 表示当前页面的0基页码索引
 	Index      int
 	Width      float64
 	Height     float64

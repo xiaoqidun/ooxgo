@@ -2376,6 +2376,8 @@ func emfpUnitScaleFactor(unit uint32, dpi float64) float64 {
 		dpi = 96.0
 	}
 	switch unit {
+	case emfpUnitPixel:
+		return 1.0
 	case emfpUnitPoint:
 		return dpi / 72.0
 	case emfpUnitInch:
@@ -9836,14 +9838,6 @@ func (dc *mfDC) advanceTextCP(refX, refY, advDevX, advDevY float64) {
 	}
 }
 
-// buildGDITextElement 从EMF逻辑坐标、字距数组与对齐方式构造高保真SceneText图元
-// 入参: fonts 字体目录, refX 参考点逻辑横坐标, refY 参考点逻辑纵坐标, scaleY 垂直缩放系数, text 待绘制文本, dxArr 可选逐字间距数组
-// 返回: *SceneText 构造的场景文本元素
-func (dc *mfDC) buildGDITextElement(fonts *fontCatalog, refX, refY, scaleY float64, text string, dxArr []float64) *SceneText {
-	pt := dc.mapPoint(refX, refY)
-	return dc.buildGDITextAtPoint(fonts, pt, scaleY, text, dxArr)
-}
-
 // buildGDITextAtPoint 从设备坐标点、字距数组、对齐与旋转角度构造完整SceneText图元
 // 入参: fonts 字体目录, pt 参考点设备坐标, scaleY 垂直缩放系数, text 待绘制文本, dxArr 可选逐字间距数组
 // 返回: *SceneText 构造的场景文本元素
@@ -9918,14 +9912,6 @@ func (dc *mfDC) buildGDITextAtPointWithDy(fonts *fontCatalog, pt gfxgo.Point, sc
 		st.Matrix = gfxgo.Translate(pt.X, pt.Y).Mul(gfxgo.Rotate(rad)).Mul(gfxgo.Translate(-pt.X, -pt.Y))
 	}
 	return st, advX, advY
-}
-
-// buildGDIGlyphIndexText 按ETO_GLYPH_INDEX字形编号调用底层字体Face提取轮廓与步进构造SceneText图元
-// 入参: fonts 字体目录, pt 参考点设备坐标, scaleY 垂直缩放系数, gids 字形索引切片, dxArr 可选逐字间距数组
-// 返回: *SceneText 构造的字形索引场景文本元素
-func (dc *mfDC) buildGDIGlyphIndexText(fonts *fontCatalog, pt gfxgo.Point, scaleY float64, gids []uint16, dxArr []float64) *SceneText {
-	st, _, _ := dc.buildGDIGlyphIndexTextWithDy(fonts, pt, scaleY, gids, dxArr, nil, false)
-	return st
 }
 
 // buildGDIGlyphIndexTextWithDy 按ETO_GLYPH_INDEX字形编号与可选垂直位移数组构造SceneText图元并返回总步进向量

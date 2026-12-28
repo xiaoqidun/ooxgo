@@ -1098,7 +1098,11 @@ func decodeTIFFStripsWithLimits(ctx context.Context, data []byte, dir *tiffDir, 
 		return nil, fmt.Errorf("%w: tiff buffer size exceeds limit", ErrLimitExceeded)
 	}
 	if lim.isDefault {
-		if err := checkTIFFChunksCapacity(data, dir.compression, dir.stripOffsets, dir.stripCounts, maxIdx, totalPlaneBytes64); err != nil {
+		needCapBytes := totalPlaneBytes64
+		if subNeed, ok := tiffSubsampledYCbCrStripNeedBytes(dir, samplesPerPlane, bps, usedPlanes, planeBytes64); ok {
+			needCapBytes = subNeed
+		}
+		if err := checkTIFFChunksCapacity(data, dir.compression, dir.stripOffsets, dir.stripCounts, maxIdx, needCapBytes); err != nil {
 			return nil, err
 		}
 	}
@@ -1129,7 +1133,7 @@ func decodeTIFFStripsWithLimits(ctx context.Context, data []byte, dir *tiffDir, 
 		if idx64 < uint64(len(dir.stripCounts)) && dir.stripCounts[idx64] < count {
 			count = dir.stripCounts[idx64]
 		}
-		dec, err := decodeTIFFChunkPixels(dir, data[off:off+count], dir.width, rowsInStrip, samplesPerPlane, bps, p, expected)
+		dec, err := decodeTIFFChunkPixels(dir, data[off:off+count], dir.width, rowsInStrip, samplesPerPlane, bps, p, expected, lim)
 		if err != nil {
 			return nil, err
 		}
@@ -1210,6 +1214,9 @@ func decodeTIFFTilesWithLimits(ctx context.Context, data []byte, dir *tiffDir, b
 		if totalWorkBytes64 > needCapBytes {
 			needCapBytes = totalWorkBytes64
 		}
+		if subNeed, ok := tiffSubsampledYCbCrTileNeedBytes(dir, samplesPerPlane, bps, usedPlanes, tilesPerPlane64, tileBytes64); ok {
+			needCapBytes = subNeed
+		}
 		if err := checkTIFFChunksCapacity(data, dir.compression, dir.tileOffsets, dir.tileCounts, maxIdx, needCapBytes); err != nil {
 			return nil, err
 		}
@@ -1239,10 +1246,14 @@ func decodeTIFFTilesWithLimits(ctx context.Context, data []byte, dir *tiffDir, b
 		if idx64 < uint64(len(dir.tileCounts)) && dir.tileCounts[idx64] < count {
 			count = dir.tileCounts[idx64]
 		}
-		if lim.isDefault && tileBytes64 > maxUncheckedAllocBytes && tiffMaxExpandedBytes(dir.compression, count) < tileBytes64 {
+		needTileBytes := tileBytes64
+		if rawTile, ok := tiffSubsampledYCbCrChunkBytes(dir, dir.tileWidth, dir.tileLength, samplesPerPlane, bps, p); ok {
+			needTileBytes = rawTile
+		}
+		if lim.isDefault && tileBytes64 > maxUncheckedAllocBytes && tiffMaxExpandedBytes(dir.compression, count) < needTileBytes {
 			return nil, fmt.Errorf("truncated tiff tile data")
 		}
-		dec, err := decodeTIFFChunkPixels(dir, data[off:off+count], dir.tileWidth, dir.tileLength, samplesPerPlane, bps, p, expected)
+		dec, err := decodeTIFFChunkPixels(dir, data[off:off+count], dir.tileWidth, dir.tileLength, samplesPerPlane, bps, p, expected, lim)
 		if err != nil {
 			return nil, err
 		}

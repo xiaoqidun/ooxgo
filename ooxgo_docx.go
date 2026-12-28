@@ -904,10 +904,9 @@ type WordSmartArt struct {
 	theme         *themeData
 }
 
-// WordVML 表示<w:pict>VML矢量/图片/水印/文本框或<w:object>OLE嵌入对象
+// WordVML 表示<w:pict>VML矢量/图片/水印/文本框或<w:object>OLE嵌入对象，RawXML用于原样透传与扩展
 type WordVML struct {
-	PartPath string
-	// RawXML 保存原始VML或OLE对象XML字节以供原样透传与高级原始XML扩展
+	PartPath       string
 	RawXML         []byte
 	Inline         bool
 	Width          float64
@@ -1043,13 +1042,12 @@ type WordListDef struct {
 	Overrides     []WordListLevelOverride
 }
 
-// WordParagraph 表示解析与继承完成后的段落结构及样式属性
+// WordParagraph 表示解析与继承完成后的段落结构及样式属性，TextVerticalAlign对应<w:textAlignment>（支持top/center/baseline/bottom/auto）
 type WordParagraph struct {
-	StyleID              string
-	OutlineLevel         int
-	ExplicitOutlineLevel bool
-	Align                string
-	// TextVerticalAlign 表示行内文字垂直对齐方式（对应OOXML<w:textAlignment>，支持top/center/baseline/bottom/auto）
+	StyleID                   string
+	OutlineLevel              int
+	ExplicitOutlineLevel      bool
+	Align                     string
 	TextVerticalAlign         string
 	SpaceBefore               float64
 	SpaceAfter                float64
@@ -2043,6 +2041,8 @@ type docxParser struct {
 	defaultNumID                                     string
 	abstractNums                                     map[int]*docxAbstractNum
 	nums                                             map[int]*docxNumDef
+	maxOvLevelByAbs                                  map[int]int
+	maxOvLevelNumsLen                                int
 	picBullets                                       map[int]*WordImage
 	numState                                         docxNumState
 	evenOddHeaders                                   bool
@@ -14694,6 +14694,7 @@ func resolveDocumentForLayout(d *WordDocument) *WordDocument {
 	}
 	listByID := make(map[int]*WordListDef, len(out.Lists))
 	abstractByID := make(map[int]*WordListDef, len(out.Lists))
+	maxOvLevelByAbs := make(map[int]int, len(out.Lists))
 	for i := range out.Lists {
 		ld := &out.Lists[i]
 		if ld.ID > 0 {
@@ -14702,6 +14703,17 @@ func resolveDocumentForLayout(d *WordDocument) *WordDocument {
 		if ld.HasAbstractID && len(ld.Levels) > 0 {
 			if _, exists := abstractByID[ld.AbstractID]; !exists {
 				abstractByID[ld.AbstractID] = ld
+			}
+		}
+		if ld.HasAbstractID && ld.AbstractID >= 0 {
+			if _, exists := maxOvLevelByAbs[ld.AbstractID]; !exists {
+				maxOvLevelByAbs[ld.AbstractID] = -1
+			}
+			for j := range ld.Overrides {
+				ov := &ld.Overrides[j]
+				if (ov.StartOverride != nil || ov.LevelDef != nil) && ov.Level > maxOvLevelByAbs[ld.AbstractID] {
+					maxOvLevelByAbs[ld.AbstractID] = ov.Level
+				}
 			}
 		}
 	}
@@ -14765,19 +14777,8 @@ func resolveDocumentForLayout(d *WordDocument) *WordDocument {
 		if !hasAbs || absID < 0 {
 			return false
 		}
-		for i := range out.Lists {
-			ld := &out.Lists[i]
-			if !ld.HasAbstractID || ld.AbstractID != absID {
-				continue
-			}
-			for j := range ld.Overrides {
-				ov := &ld.Overrides[j]
-				if ov.Level > lv && (ov.StartOverride != nil || ov.LevelDef != nil) {
-					return true
-				}
-			}
-		}
-		return false
+		maxLv, ok := maxOvLevelByAbs[absID]
+		return ok && maxLv > lv
 	}
 	memCounterKey := func(numID, absID int, hasAbs, hasOv bool, lv int) int {
 		return docxNumCounterKey(numID, absID, hasAbs && absSharesLevel(absID, hasAbs, lv), hasOv)
@@ -20191,6 +20192,31 @@ func (p *docxParser) loadNumbering() {
 			}
 		}
 	}
+	p.maxOvLevelByAbs = nil
+	p.ensureMaxOvLevelByAbs()
+}
+
+// ensureMaxOvLevelByAbs 一次性预计算各abstractNumId的最大有效覆盖层级（无覆盖记-1），并在nums变化时同步刷新
+func (p *docxParser) ensureMaxOvLevelByAbs() {
+	if p.maxOvLevelByAbs != nil && p.maxOvLevelNumsLen == len(p.nums) {
+		return
+	}
+	maxOv := make(map[int]int, len(p.nums))
+	for _, nd := range p.nums {
+		if nd == nil || nd.abstractNumID < 0 {
+			continue
+		}
+		if _, exists := maxOv[nd.abstractNumID]; !exists {
+			maxOv[nd.abstractNumID] = -1
+		}
+		for ovLv, ov := range nd.overrides {
+			if ov != nil && (ov.hasStartOverride || ov.lvl != nil) && ovLv > maxOv[nd.abstractNumID] {
+				maxOv[nd.abstractNumID] = ovLv
+			}
+		}
+	}
+	p.maxOvLevelByAbs = maxOv
+	p.maxOvLevelNumsLen = len(p.nums)
 }
 
 // withIsolatedNumState 在独立列表计数器上下文中执行解析回调并在退出后还原正文计数器
@@ -20414,21 +20440,13 @@ func (p *docxParser) nextListLabel(numID, ilvl int) (string, string, string, str
 	if lvl == nil {
 		return "", "", "", "", docxPPr{}, docxRPr{}, nil
 	}
+	p.ensureMaxOvLevelByAbs()
 	absSharesLevel := func(absID, lv int) bool {
 		if absID < 0 {
 			return false
 		}
-		for _, other := range p.nums {
-			if other == nil || other.abstractNumID != absID {
-				continue
-			}
-			for ovLv, ov := range other.overrides {
-				if ovLv > lv && ov != nil && (ov.hasStartOverride || ov.lvl != nil) {
-					return true
-				}
-			}
-		}
-		return false
+		maxLv, ok := p.maxOvLevelByAbs[absID]
+		return ok && maxLv > lv
 	}
 	counterKeyFor := func(nID, lv int) int {
 		nd, ok := p.nums[nID]

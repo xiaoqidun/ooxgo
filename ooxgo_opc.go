@@ -5814,28 +5814,12 @@ func verifyCMSSignerInfo(siBytes, tstInfoDER []byte, tsaCerts []*x509.Certificat
 	if err != nil || len(sigBytes) == 0 {
 		return false
 	}
-	var fallbackCerts []*x509.Certificate
-	seenFallback := make(map[string]bool)
-	addFallback := func(list []*x509.Certificate) {
-		for _, c := range list {
-			if c == nil || len(c.Raw) == 0 {
-				continue
-			}
-			k := string(c.Raw)
-			if seenFallback[k] {
-				continue
-			}
-			seenFallback[k] = true
-			fallbackCerts = append(fallbackCerts, c)
-		}
-	}
-	addFallback(extraCerts)
-	if opts != nil && opts.Intermediates != nil {
-		addFallback(extractCertsFromCertPool(opts.Intermediates))
-	}
 	candidates := findCMSSignerCerts(sid, tsaCerts)
-	if len(candidates) == 0 && len(fallbackCerts) > 0 {
-		candidates = findCMSSignerCerts(sid, fallbackCerts)
+	if len(candidates) == 0 && len(extraCerts) > 0 {
+		candidates = findCMSSignerCerts(sid, extraCerts)
+	}
+	if len(candidates) == 0 && opts != nil && opts.Intermediates != nil {
+		candidates = findCMSSignerCerts(sid, extractCertsFromCertPool(opts.Intermediates))
 	}
 	if len(candidates) == 0 {
 		return false
@@ -5905,10 +5889,14 @@ func verifyCMSSignerInfo(siBytes, tstInfoDER []byte, tsaCerts []*x509.Certificat
 		msgCandidates = [][]byte{tstInfoDER}
 	}
 	chainCerts := tsaCerts
-	if len(fallbackCerts) > 0 {
-		chainCerts = make([]*x509.Certificate, 0, len(tsaCerts)+len(fallbackCerts))
+	if len(extraCerts) > 0 {
+		chainCerts = make([]*x509.Certificate, 0, len(tsaCerts)+len(extraCerts))
 		chainCerts = append(chainCerts, tsaCerts...)
-		chainCerts = append(chainCerts, fallbackCerts...)
+		for _, c := range extraCerts {
+			if c != nil && len(c.Raw) > 0 {
+				chainCerts = append(chainCerts, c)
+			}
+		}
 	}
 	for _, cert := range candidates {
 		sigOK := false
@@ -17857,15 +17845,6 @@ func (s *xmlScanner) applyMaxDepth(maxDepth int) {
 	}
 }
 
-// applyOPCPackageLimits 按已打开OPC容器的嵌套深度配置同步扫描器安全上限
-// 入参: pkg 只读OPC容器包（可为nil）
-func (s *xmlScanner) applyOPCPackageLimits(pkg *opcPackage) {
-	if s == nil || pkg == nil {
-		return
-	}
-	s.applyMaxDepth(pkg.maxDepth)
-}
-
 // reset 重置XML扫描器至新的输入字节切片
 // 入参: data XML原始字节切片
 func (s *xmlScanner) reset(data []byte) {
@@ -19545,20 +19524,6 @@ func (p *OPCPackage) Properties() (DocumentProperties, error) {
 	return p.propertiesLocked()
 }
 
-// syncCustomPropsRelLocked 在持有p.mu写锁前提下确保包根存在且仅存在指向customPath的合法内部自定义属性关系
-// 入参: rels 当前包根关系快照, customPath 实际写出的内部自定义属性部件路径
-// 返回: error 关系更新失败错误
-func (p *OPCPackage) syncCustomPropsRelLocked(_ []OPCRelationship, customPath string) error {
-	return p.syncPropRelLocked(relTypeCustomProps, customPath)
-}
-
-// syncCustomPropsRel 确保独立OPC容器包根存在且仅存在指向customPath的合法内部自定义属性关系
-// 入参: rels 当前包根关系快照, customPath 实际写出的内部自定义属性部件路径
-// 返回: error 关系更新失败错误
-func (p *OPCPackage) syncCustomPropsRel(_ []OPCRelationship, customPath string) error {
-	return p.syncPropRel(relTypeCustomProps, customPath)
-}
-
 // SetProperties 将核心、扩展及自定义文档属性写入独立OPC容器（props.Custom为nil时保留既有自定义属性）
 // 入参: props 待写入的文档属性结构
 // 返回: error 空指针、关闭或写入错误
@@ -19639,7 +19604,7 @@ func (p *OPCPackage) SetProperties(props DocumentProperties) error {
 			if err := p.setPartLocked(customPath, ctCustomProps, buildCustomPropsXML(props.Custom)); err != nil {
 				return err
 			}
-			if err := p.syncCustomPropsRelLocked(propRels, customPath); err != nil {
+			if err := p.syncPropRelLocked(relTypeCustomProps, customPath); err != nil {
 				return err
 			}
 		} else {
@@ -19705,7 +19670,7 @@ func (p *OPCPackage) SetCustomProperty(prop DocumentCustomProperty) error {
 	if err := p.setPartLocked(customPath, ctCustomProps, buildCustomPropsXML(existing)); err != nil {
 		return err
 	}
-	return p.syncCustomPropsRelLocked(rels, customPath)
+	return p.syncPropRelLocked(relTypeCustomProps, customPath)
 }
 
 // DeleteCustomProperty 按名称从独立OPC容器的docProps/custom.xml中删除单条自定义属性
@@ -19830,7 +19795,7 @@ func (p *OPCPackage) SetSensitivityLabels(labels ...SensitivityLabel) error {
 		if err := p.setPartLocked(customPath, ctCustomProps, buildCustomPropsXML(merged)); err != nil {
 			return err
 		}
-		if err := p.syncCustomPropsRelLocked(rels, customPath); err != nil {
+		if err := p.syncPropRelLocked(relTypeCustomProps, customPath); err != nil {
 			return err
 		}
 	}
@@ -20633,7 +20598,7 @@ func (p *OPCPackage) applyPostProcess(cfg writeConfig) error {
 			if err := p.SetPart(customPath, ctCustomProps, buildCustomPropsXML(mergedCustom)); err != nil {
 				return err
 			}
-			if err := p.syncCustomPropsRel(customRels, customPath); err != nil {
+			if err := p.syncPropRel(relTypeCustomProps, customPath); err != nil {
 				return err
 			}
 		} else if cfg.hasProps && cfg.props.Custom != nil && len(cfg.props.Custom) == 0 {

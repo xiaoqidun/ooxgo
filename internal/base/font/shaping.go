@@ -4755,13 +4755,6 @@ func (s *sfntShaping) markOffsetForScriptWithCoords(script string, baseGID, mark
 	return 0, 0, false
 }
 
-// applyGPOSLookupAt 在指定字形位置执行单个GPOS查找表并叠加GDEF v1.3可变增量更新设计空间状态数组（受跨递归共享步数预算约束）
-// 入参: gids 字形编号序列, compIdxs 连字分量索引（可为nil）, state 设计空间定位状态数组, pos 目标位置下标, lkIdx 查找表索引, coords 归一化可变轴坐标切片, depth 递归深度, budget 跨递归共享剩余查找步数指针
-// 返回: int 位置推进步长, bool 是否命中调整
-func (s *sfntShaping) applyGPOSLookupAt(gids []uint16, compIdxs []int, state []gposRunState, pos int, lkIdx uint16, coords []float64, depth int, budget *int) (int, bool) {
-	return s.applyGPOSLookupAtDir(gids, compIdxs, state, pos, lkIdx, coords, depth, budget, false)
-}
-
 // applyGPOSLookupAtDir 按文本方向在指定字形位置执行单个GPOS查找表并叠加GDEF v1.3可变增量更新设计空间状态数组（受跨递归共享步数预算约束）
 // 入参: gids 字形编号序列, compIdxs 连字分量索引（可为nil）, state 设计空间定位状态数组, pos 目标位置下标, lkIdx 查找表索引, coords 归一化可变轴坐标切片, depth 递归深度, budget 跨递归共享剩余查找步数指针, rtl 是否为从右到左段落
 // 返回: int 位置推进步长, bool 是否命中调整
@@ -5009,13 +5002,6 @@ func (s *sfntShaping) applyGPOSLookupAtDir(gids []uint16, compIdxs []int, state 
 		}
 	}
 	return 1, false
-}
-
-// applyGPOSWithFeaturesForLangCoordsInto 按脚本、语言系统标签与可变轴坐标执行GPOS定位（含FeatureVariations与VariationIndex增量）
-// 入参: dst 可复用输出缓冲, script OpenType脚本标签, lang 语言标签或BCP47语言码, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引, unitsPerEm 每EM设计单位数, enableKern 是否启用字偶距, coords 归一化可变轴坐标切片, extraFeatures 额外启用的GPOS特性标签列表
-// 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
-func (s *sfntShaping) applyGPOSWithFeaturesForLangCoordsInto(dst []GlyphPos, script, lang string, gids []uint16, advances []float64, compIdxs []int, unitsPerEm float64, enableKern bool, coords []float64, extraFeatures ...string) []GlyphPos {
-	return s.applyGPOSWithFeaturesForLangCoordsDirInto(dst, script, lang, gids, advances, compIdxs, unitsPerEm, enableKern, false, coords, extraFeatures...)
 }
 
 // applyGPOSWithFeaturesForLangCoordsDirInto 按脚本、语言系统标签、文本方向与可变轴坐标执行GPOS定位（含FeatureVariations、VariationIndex与RTL视觉侧xAdvance偏移）

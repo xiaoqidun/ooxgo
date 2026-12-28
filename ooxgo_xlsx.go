@@ -14049,7 +14049,14 @@ func xlsxEvaluateAutoFilterRows(s *Sheet, styles *xlsxStyles, cfEffects map[xlsx
 			hdrRows = 1
 		}
 		dMin := rng.StartRow + hdrRows
-		dMax := rng.EndRow - totRows
+		dMax := rng.EndRow
+		if totRows > 0 {
+			if fallbackRng.EndRow > fallbackRng.StartRow {
+				dMax = min(rng.EndRow, fallbackRng.EndRow-totRows)
+			} else {
+				dMax = rng.EndRow - totRows
+			}
+		}
 		if dMax < dMin {
 			return
 		}
@@ -14068,389 +14075,535 @@ func xlsxEvaluateAutoFilterRows(s *Sheet, styles *xlsxStyles, cfEffects map[xlsx
 			addJob(tbl.AutoFilter, tbl.Ref, hdr, tbl.TotalsRowCount)
 		}
 	}
-	if len(jobs) == 0 {
-		return nil
-	}
-	nowT := time.Now()
-	if clock != nil {
-		nowT = clock()
-	}
-	todayUTC := time.Date(nowT.Year(), nowT.Month(), nowT.Day(), 0, 0, 0, 0, time.UTC)
-	todaySerial := xlsxTimeToSerial(todayUTC, s.date1904)
-	cellNum := func(c Cell) (float64, bool) {
-		if c.Type == CellNumber || c.Type == CellDate {
-			if fv, err := strconv.ParseFloat(strings.TrimSpace(c.Raw), 64); err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0) {
-				return fv, true
+	hidden := make(map[int]bool)
+	if len(jobs) > 0 {
+		nowT := time.Now()
+		if clock != nil {
+			nowT = clock()
+		}
+		todayUTC := time.Date(nowT.Year(), nowT.Month(), nowT.Day(), 0, 0, 0, 0, time.UTC)
+		todaySerial := xlsxTimeToSerial(todayUTC, s.date1904)
+		cellNum := func(c Cell) (float64, bool) {
+			if c.Type == CellNumber || c.Type == CellDate {
+				if fv, err := strconv.ParseFloat(strings.TrimSpace(c.Raw), 64); err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0) {
+					return fv, true
+				}
 			}
+			return 0, false
 		}
-		return 0, false
-	}
-	cellTime := func(c Cell) (time.Time, bool) {
-		if v, ok := cellNum(c); ok && v >= 0 {
-			return xlsxSerialToTime(v, s.date1904), true
-		}
-		txt := strings.TrimSpace(c.Text)
-		if txt == "" {
+		cellTime := func(c Cell) (time.Time, bool) {
+			if v, ok := cellNum(c); ok && v >= 0 {
+				return xlsxSerialToTime(v, s.date1904), true
+			}
+			txt := strings.TrimSpace(c.Text)
+			if txt == "" {
+				return time.Time{}, false
+			}
+			for _, layout := range []string{"2006-01-02T15:04:05", "2006-01-02 15:04:05", "2006-01-02", "2006/1/2", "1/2/2006"} {
+				if t, err := time.Parse(layout, txt); err == nil {
+					return t, true
+				}
+			}
 			return time.Time{}, false
 		}
-		for _, layout := range []string{"2006-01-02T15:04:05", "2006-01-02 15:04:05", "2006-01-02", "2006/1/2", "1/2/2006"} {
-			if t, err := time.Parse(layout, txt); err == nil {
-				return t, true
+		colorEq := func(a, b gfxgo.Color) bool {
+			return a.R == b.R && a.G == b.G && a.B == b.B && a.A == b.A
+		}
+		matchCustom := func(c Cell, cr SheetFilterCustomCriterion) bool {
+			op := strings.ToLower(strings.TrimSpace(cr.Operator))
+			if op == "" {
+				op = "equal"
 			}
-		}
-		return time.Time{}, false
-	}
-	colorEq := func(a, b gfxgo.Color) bool {
-		return a.R == b.R && a.G == b.G && a.B == b.B && a.A == b.A
-	}
-	matchCustom := func(c Cell, cr SheetFilterCustomCriterion) bool {
-		op := strings.ToLower(strings.TrimSpace(cr.Operator))
-		if op == "" {
-			op = "equal"
-		}
-		wantStr := cr.Value
-		cNum, cIsNum := cellNum(c)
-		wNum, wErr := strconv.ParseFloat(strings.TrimSpace(wantStr), 64)
-		wIsNum := wErr == nil && !math.IsNaN(wNum) && !math.IsInf(wNum, 0)
-		if cIsNum && wIsNum {
+			wantStr := cr.Value
+			cNum, cIsNum := cellNum(c)
+			wNum, wErr := strconv.ParseFloat(strings.TrimSpace(wantStr), 64)
+			wIsNum := wErr == nil && !math.IsNaN(wNum) && !math.IsInf(wNum, 0)
+			if cIsNum && wIsNum {
+				switch op {
+				case "equal":
+					return math.Abs(cNum-wNum) <= 1e-12
+				case "notequal":
+					return math.Abs(cNum-wNum) > 1e-12
+				case "greaterthan":
+					return cNum > wNum+1e-12
+				case "greaterthanorequal":
+					return cNum >= wNum-1e-12
+				case "lessthan":
+					return cNum < wNum-1e-12
+				case "lessthanorequal":
+					return cNum <= wNum+1e-12
+				}
+			}
+			cTxt := c.Text
+			if c.Type == CellEmpty {
+				cTxt = ""
+			}
+			if op == "equal" {
+				return xlsxWildcardMatch(wantStr, cTxt)
+			}
+			if op == "notequal" {
+				return !xlsxWildcardMatch(wantStr, cTxt)
+			}
+			if c.Type == CellEmpty {
+				return false
+			}
+			if cIsNum != wIsNum {
+				return false
+			}
+			cmp := strings.Compare(strings.ToLower(cTxt), strings.ToLower(wantStr))
 			switch op {
-			case "equal":
-				return math.Abs(cNum-wNum) <= 1e-12
-			case "notequal":
-				return math.Abs(cNum-wNum) > 1e-12
 			case "greaterthan":
-				return cNum > wNum+1e-12
+				return cmp > 0
 			case "greaterthanorequal":
-				return cNum >= wNum-1e-12
+				return cmp >= 0
 			case "lessthan":
-				return cNum < wNum-1e-12
+				return cmp < 0
 			case "lessthanorequal":
-				return cNum <= wNum+1e-12
+				return cmp <= 0
 			}
-		}
-		cTxt := c.Text
-		if c.Type == CellEmpty {
-			cTxt = ""
-		}
-		if op == "equal" {
-			return xlsxWildcardMatch(wantStr, cTxt)
-		}
-		if op == "notequal" {
-			return !xlsxWildcardMatch(wantStr, cTxt)
-		}
-		if c.Type == CellEmpty {
 			return false
 		}
-		if cIsNum != wIsNum {
-			return false
-		}
-		cmp := strings.Compare(strings.ToLower(cTxt), strings.ToLower(wantStr))
-		switch op {
-		case "greaterthan":
-			return cmp > 0
-		case "greaterthanorequal":
-			return cmp >= 0
-		case "lessthan":
-			return cmp < 0
-		case "lessthanorequal":
-			return cmp <= 0
-		}
-		return false
-	}
-	matchDateGroup := func(c Cell, dg SheetFilterDateGroup) bool {
-		t, ok := cellTime(c)
-		if !ok {
-			return false
-		}
-		grp := strings.ToLower(strings.TrimSpace(dg.DateTimeGrouping))
-		if dg.Year > 0 && t.Year() != dg.Year {
-			return false
-		}
-		if grp == "year" {
-			return true
-		}
-		if dg.Month > 0 && int(t.Month()) != dg.Month {
-			return false
-		}
-		if grp == "month" {
-			return true
-		}
-		if dg.Day > 0 && t.Day() != dg.Day {
-			return false
-		}
-		if grp == "day" {
-			return true
-		}
-		if t.Hour() != dg.Hour {
-			return false
-		}
-		if grp == "hour" {
-			return true
-		}
-		if t.Minute() != dg.Minute {
-			return false
-		}
-		if grp == "minute" {
-			return true
-		}
-		return t.Second() == dg.Second
-	}
-	hidden := make(map[int]bool)
-	for _, job := range jobs {
-		for _, fc := range job.af.FilterColumns {
-			col := job.rng.StartCol + fc.ColID
-			if col < job.rng.StartCol || col > job.rng.EndCol {
-				continue
+		matchDateGroup := func(c Cell, dg SheetFilterDateGroup) bool {
+			t, ok := cellTime(c)
+			if !ok {
+				return false
 			}
-			hasValFilter := len(fc.Values) > 0 || fc.Blank || len(fc.DateGroups) > 0
-			hasCustom := len(fc.CustomFilters) > 0
-			hasTop10 := fc.Top10 != nil
-			hasDyn := fc.DynamicFilter != nil && strings.TrimSpace(fc.DynamicFilter.Type) != ""
-			hasColor := fc.ColorFilter != nil
-			hasIcon := fc.IconFilter != nil
-			if !hasValFilter && !hasCustom && !hasTop10 && !hasDyn && !hasColor && !hasIcon {
-				continue
+			grp := strings.ToLower(strings.TrimSpace(dg.DateTimeGrouping))
+			if dg.Year > 0 && t.Year() != dg.Year {
+				return false
 			}
-			var colNums []float64
-			if hasTop10 || (hasDyn && (strings.EqualFold(fc.DynamicFilter.Type, "aboveAverage") || strings.EqualFold(fc.DynamicFilter.Type, "belowAverage"))) {
-				for r := job.dataMinR; r <= job.dataMaxR; r++ {
-					if v, ok := cellNum(s.Cell(r, col)); ok {
-						colNums = append(colNums, v)
-					}
+			if grp == "year" {
+				return true
+			}
+			if dg.Month > 0 && int(t.Month()) != dg.Month {
+				return false
+			}
+			if grp == "month" {
+				return true
+			}
+			if dg.Day > 0 && t.Day() != dg.Day {
+				return false
+			}
+			if grp == "day" {
+				return true
+			}
+			if t.Hour() != dg.Hour {
+				return false
+			}
+			if grp == "hour" {
+				return true
+			}
+			if t.Minute() != dg.Minute {
+				return false
+			}
+			if grp == "minute" {
+				return true
+			}
+			return t.Second() == dg.Second
+		}
+		for _, job := range jobs {
+			for _, fc := range job.af.FilterColumns {
+				col := job.rng.StartCol + fc.ColID
+				if col < job.rng.StartCol || col > job.rng.EndCol {
+					continue
 				}
-				sort.Float64s(colNums)
-			}
-			avgVal := 0.0
-			if len(colNums) > 0 {
-				sum := 0.0
-				for _, v := range colNums {
-					sum += v
+				hasValFilter := len(fc.Values) > 0 || fc.Blank || len(fc.DateGroups) > 0
+				hasCustom := len(fc.CustomFilters) > 0
+				hasTop10 := fc.Top10 != nil
+				hasDyn := fc.DynamicFilter != nil && strings.TrimSpace(fc.DynamicFilter.Type) != ""
+				hasColor := fc.ColorFilter != nil
+				hasIcon := fc.IconFilter != nil
+				if !hasValFilter && !hasCustom && !hasTop10 && !hasDyn && !hasColor && !hasIcon {
+					continue
 				}
-				avgVal = sum / float64(len(colNums))
-			}
-			if hasDyn && fc.DynamicFilter.HasValue && (strings.EqualFold(fc.DynamicFilter.Type, "aboveAverage") || strings.EqualFold(fc.DynamicFilter.Type, "belowAverage")) {
-				avgVal = fc.DynamicFilter.Value
-			}
-			topThreshold := 0.0
-			if hasTop10 && len(colNums) > 0 {
-				if fc.Top10.FilterValue != 0 {
-					topThreshold = fc.Top10.FilterValue
-				} else {
-					k := int(math.Floor(fc.Top10.Value))
-					if fc.Top10.Percent {
-						k = max(1, int(math.Floor(float64(len(colNums))*fc.Top10.Value/100.0)))
+				var colNums []float64
+				if hasTop10 || (hasDyn && (strings.EqualFold(fc.DynamicFilter.Type, "aboveAverage") || strings.EqualFold(fc.DynamicFilter.Type, "belowAverage"))) {
+					for r := job.dataMinR; r <= job.dataMaxR; r++ {
+						if v, ok := cellNum(s.Cell(r, col)); ok {
+							colNums = append(colNums, v)
+						}
 					}
-					if k <= 0 {
-						k = 1
+					sort.Float64s(colNums)
+				}
+				avgVal := 0.0
+				if len(colNums) > 0 {
+					sum := 0.0
+					for _, v := range colNums {
+						sum += v
 					}
-					if k > len(colNums) {
-						k = len(colNums)
-					}
-					if fc.Top10.Top {
-						topThreshold = colNums[len(colNums)-k]
+					avgVal = sum / float64(len(colNums))
+				}
+				if hasDyn && fc.DynamicFilter.HasValue && (strings.EqualFold(fc.DynamicFilter.Type, "aboveAverage") || strings.EqualFold(fc.DynamicFilter.Type, "belowAverage")) {
+					avgVal = fc.DynamicFilter.Value
+				}
+				topThreshold := 0.0
+				if hasTop10 && len(colNums) > 0 {
+					if fc.Top10.FilterValue != 0 {
+						topThreshold = fc.Top10.FilterValue
 					} else {
-						topThreshold = colNums[k-1]
+						k := int(math.Floor(fc.Top10.Value))
+						if fc.Top10.Percent {
+							k = max(1, int(math.Floor(float64(len(colNums))*fc.Top10.Value/100.0)))
+						}
+						if k <= 0 {
+							k = 1
+						}
+						if k > len(colNums) {
+							k = len(colNums)
+						}
+						if fc.Top10.Top {
+							topThreshold = colNums[len(colNums)-k]
+						} else {
+							topThreshold = colNums[k-1]
+						}
 					}
 				}
-			}
-			var targetColor *gfxgo.Color
-			if hasColor {
-				if fc.ColorFilter.Color != nil {
-					cp := *fc.ColorFilter.Color
-					targetColor = &cp
-				} else if fc.ColorFilter.HasDXFID && styles != nil && fc.ColorFilter.DXFID >= 0 && fc.ColorFilter.DXFID < len(styles.dxfs) {
-					dxf := styles.dxfs[fc.ColorFilter.DXFID]
-					if fc.ColorFilter.CellColor {
-						if dxf.FillColor != nil {
-							cp := *dxf.FillColor
+				var targetColor *gfxgo.Color
+				if hasColor {
+					if fc.ColorFilter.Color != nil {
+						cp := *fc.ColorFilter.Color
+						targetColor = &cp
+					} else if fc.ColorFilter.HasDXFID && styles != nil && fc.ColorFilter.DXFID >= 0 && fc.ColorFilter.DXFID < len(styles.dxfs) {
+						dxf := styles.dxfs[fc.ColorFilter.DXFID]
+						if fc.ColorFilter.CellColor {
+							if dxf.FillColor != nil {
+								cp := *dxf.FillColor
+								targetColor = &cp
+							}
+						} else if dxf.FontColor != nil {
+							cp := *dxf.FontColor
 							targetColor = &cp
 						}
-					} else if dxf.FontColor != nil {
-						cp := *dxf.FontColor
-						targetColor = &cp
+					}
+				}
+				valSet := make(map[string]bool, len(fc.Values))
+				for _, v := range fc.Values {
+					valSet[strings.ToLower(strings.TrimSpace(v))] = true
+				}
+				for r := job.dataMinR; r <= job.dataMaxR; r++ {
+					if hidden[r] {
+						continue
+					}
+					cell := s.Cell(r, col)
+					pass := true
+					if hasValFilter {
+						matched := false
+						isBlank := cell.Type == CellEmpty || (strings.TrimSpace(cell.Text) == "" && strings.TrimSpace(cell.Raw) == "")
+						if fc.Blank && isBlank {
+							matched = true
+						}
+						if !matched && len(valSet) > 0 {
+							if valSet[strings.ToLower(strings.TrimSpace(cell.Text))] || (cell.Raw != "" && valSet[strings.ToLower(strings.TrimSpace(cell.Raw))]) {
+								matched = true
+							}
+						}
+						if !matched && len(fc.DateGroups) > 0 {
+							for _, dg := range fc.DateGroups {
+								if matchDateGroup(cell, dg) {
+									matched = true
+									break
+								}
+							}
+						}
+						if !matched {
+							pass = false
+						}
+					}
+					if pass && hasCustom {
+						if fc.CustomAnd {
+							for _, cr := range fc.CustomFilters {
+								if !matchCustom(cell, cr) {
+									pass = false
+									break
+								}
+							}
+						} else {
+							anyHit := false
+							for _, cr := range fc.CustomFilters {
+								if matchCustom(cell, cr) {
+									anyHit = true
+									break
+								}
+							}
+							if !anyHit {
+								pass = false
+							}
+						}
+					}
+					if pass && hasTop10 {
+						v, ok := cellNum(cell)
+						if !ok || len(colNums) == 0 {
+							pass = false
+						} else if fc.Top10.Top {
+							pass = v >= topThreshold-1e-12
+						} else {
+							pass = v <= topThreshold+1e-12
+						}
+					}
+					if pass && hasDyn {
+						dt := strings.ToLower(strings.TrimSpace(fc.DynamicFilter.Type))
+						switch dt {
+						case "aboveaverage":
+							v, ok := cellNum(cell)
+							pass = ok && v > avgVal+1e-12
+						case "belowaverage":
+							v, ok := cellNum(cell)
+							pass = ok && v < avgVal-1e-12
+						case "today", "yesterday", "tomorrow", "thisweek", "lastweek", "nextweek", "thismonth", "lastmonth", "nextmonth", "thisquarter", "lastquarter", "nextquarter", "thisyear", "lastyear", "nextyear", "yeartodate", "q1", "q2", "q3", "q4", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9", "m10", "m11", "m12":
+							tCell, ok := cellTime(cell)
+							if !ok {
+								pass = false
+							} else {
+								dayV := math.Floor(xlsxTimeToSerial(time.Date(tCell.Year(), tCell.Month(), tCell.Day(), 0, 0, 0, 0, time.UTC), s.date1904))
+								curQ := (int(todayUTC.Month())-1)/3 + 1
+								cellQ := (int(tCell.Month())-1)/3 + 1
+								switch dt {
+								case "today":
+									pass = dayV == todaySerial
+								case "yesterday":
+									pass = dayV == todaySerial-1
+								case "tomorrow":
+									pass = dayV == todaySerial+1
+								case "thisweek":
+									ws := todaySerial - float64(todayUTC.Weekday())
+									pass = dayV >= ws && dayV < ws+7
+								case "lastweek":
+									ws := todaySerial - float64(todayUTC.Weekday()) - 7
+									pass = dayV >= ws && dayV < ws+7
+								case "nextweek":
+									ws := todaySerial - float64(todayUTC.Weekday()) + 7
+									pass = dayV >= ws && dayV < ws+7
+								case "thismonth":
+									pass = tCell.Year() == todayUTC.Year() && tCell.Month() == todayUTC.Month()
+								case "lastmonth":
+									prev := time.Date(todayUTC.Year(), todayUTC.Month(), 1, 0, 0, 0, 0, time.UTC).AddDate(0, -1, 0)
+									pass = tCell.Year() == prev.Year() && tCell.Month() == prev.Month()
+								case "nextmonth":
+									next := time.Date(todayUTC.Year(), todayUTC.Month(), 1, 0, 0, 0, 0, time.UTC).AddDate(0, 1, 0)
+									pass = tCell.Year() == next.Year() && tCell.Month() == next.Month()
+								case "thisquarter":
+									pass = tCell.Year() == todayUTC.Year() && cellQ == curQ
+								case "lastquarter":
+									ly, lq := todayUTC.Year(), curQ-1
+									if lq <= 0 {
+										ly--
+										lq = 4
+									}
+									pass = tCell.Year() == ly && cellQ == lq
+								case "nextquarter":
+									ny, nq := todayUTC.Year(), curQ+1
+									if nq > 4 {
+										ny++
+										nq = 1
+									}
+									pass = tCell.Year() == ny && cellQ == nq
+								case "thisyear":
+									pass = tCell.Year() == todayUTC.Year()
+								case "lastyear":
+									pass = tCell.Year() == todayUTC.Year()-1
+								case "nextyear":
+									pass = tCell.Year() == todayUTC.Year()+1
+								case "yeartodate":
+									pass = tCell.Year() == todayUTC.Year() && dayV <= todaySerial
+								case "q1", "q2", "q3", "q4":
+									pass = cellQ == int(dt[1]-'0')
+								default:
+									if mNum, merr := strconv.Atoi(dt[1:]); merr == nil {
+										pass = int(tCell.Month()) == mNum
+									}
+								}
+							}
+						}
+					}
+					if pass && hasColor {
+						st := s.effectiveCellStyle(r, col)
+						var actual *gfxgo.Color
+						if fc.ColorFilter.CellColor {
+							if ef := cfEffects[xlsxMergeKey{row: r, col: col}]; ef != nil {
+								if ef.style != nil && ef.style.FillColor != nil {
+									actual = ef.style.FillColor
+								} else if ef.colorScaleBg != nil {
+									actual = ef.colorScaleBg
+								}
+							}
+							if actual == nil && st != nil && st.FillColor != nil {
+								actual = st.FillColor
+							}
+						} else {
+							if ef := cfEffects[xlsxMergeKey{row: r, col: col}]; ef != nil && ef.style != nil && ef.style.FontColor != nil {
+								actual = ef.style.FontColor
+							}
+							if actual == nil && st != nil && st.FontColor != nil {
+								actual = st.FontColor
+							}
+						}
+						if targetColor == nil {
+							pass = actual == nil
+						} else {
+							pass = actual != nil && colorEq(*actual, *targetColor)
+						}
+					}
+					if pass && hasIcon {
+						ef := cfEffects[xlsxMergeKey{row: r, col: col}]
+						if strings.EqualFold(fc.IconFilter.IconSet, "NoIcons") || fc.IconFilter.IconSet == "" {
+							pass = ef == nil || ef.iconSet == nil || strings.EqualFold(ef.iconSet.setName, "NoIcons")
+						} else {
+							pass = ef != nil && ef.iconSet != nil && strings.EqualFold(ef.iconSet.setName, fc.IconFilter.IconSet) && ef.iconSet.index == fc.IconFilter.IconID
+						}
+					}
+					if !pass {
+						hidden[r] = true
 					}
 				}
 			}
-			valSet := make(map[string]bool, len(fc.Values))
-			for _, v := range fc.Values {
-				valSet[strings.ToLower(strings.TrimSpace(v))] = true
+		}
+	}
+	var allSlicers []SheetSlicer
+	if s.wb != nil {
+		for _, sh := range s.wb.Sheets {
+			if sh != nil && len(sh.Slicers) > 0 {
+				allSlicers = append(allSlicers, sh.Slicers...)
 			}
-			for r := job.dataMinR; r <= job.dataMaxR; r++ {
+		}
+	} else {
+		allSlicers = s.Slicers
+	}
+	for _, sl := range allSlicers {
+		if sl.TableName == "" || len(sl.Items) == 0 {
+			continue
+		}
+		allow := make(map[string]bool)
+		allSelected := true
+		for _, it := range sl.Items {
+			if it.Selected {
+				allow[strings.ToLower(strings.TrimSpace(it.Value))] = true
+			} else {
+				allSelected = false
+			}
+		}
+		if allSelected {
+			continue
+		}
+		srcField := strings.TrimSpace(sl.SourceField)
+		if srcField == "" {
+			srcField = strings.TrimSpace(sl.Caption)
+		}
+		if srcField == "" {
+			srcField = strings.TrimSpace(sl.Name)
+		}
+		if srcField == "" {
+			continue
+		}
+		for ti := range s.Tables {
+			tbl := &s.Tables[ti]
+			if !strings.EqualFold(tbl.Name, sl.TableName) && !strings.EqualFold(tbl.DisplayName, sl.TableName) {
+				continue
+			}
+			colOffset := -1
+			for ci, cd := range tbl.Columns {
+				if strings.EqualFold(strings.TrimSpace(cd.Name), srcField) {
+					colOffset = ci
+					break
+				}
+			}
+			if colOffset < 0 && tbl.HeaderRowCount > 0 {
+				for c := tbl.Ref.StartCol; c <= tbl.Ref.EndCol; c++ {
+					hc := s.Cell(tbl.Ref.StartRow, c)
+					ht := strings.TrimSpace(hc.Text)
+					if ht == "" {
+						ht = strings.TrimSpace(hc.Raw)
+					}
+					if strings.EqualFold(ht, srcField) {
+						colOffset = c - tbl.Ref.StartCol
+						break
+					}
+				}
+			}
+			if colOffset < 0 {
+				continue
+			}
+			targetCol := tbl.Ref.StartCol + colOffset
+			dataStart := tbl.Ref.StartRow + max(0, tbl.HeaderRowCount)
+			dataEnd := tbl.Ref.EndRow
+			if tbl.TotalsRowShown && tbl.TotalsRowCount > 0 {
+				dataEnd -= tbl.TotalsRowCount
+			}
+			for r := dataStart; r <= dataEnd; r++ {
 				if hidden[r] {
 					continue
 				}
-				cell := s.Cell(r, col)
-				pass := true
-				if hasValFilter {
-					matched := false
-					isBlank := cell.Type == CellEmpty || (strings.TrimSpace(cell.Text) == "" && strings.TrimSpace(cell.Raw) == "")
-					if fc.Blank && isBlank {
-						matched = true
-					}
-					if !matched && len(valSet) > 0 {
-						if valSet[strings.ToLower(strings.TrimSpace(cell.Text))] || (cell.Raw != "" && valSet[strings.ToLower(strings.TrimSpace(cell.Raw))]) {
-							matched = true
-						}
-					}
-					if !matched && len(fc.DateGroups) > 0 {
-						for _, dg := range fc.DateGroups {
-							if matchDateGroup(cell, dg) {
-								matched = true
-								break
-							}
-						}
-					}
-					if !matched {
-						pass = false
-					}
+				cell := s.Cell(r, targetCol)
+				txt := strings.TrimSpace(cell.Text)
+				if txt == "" {
+					txt = strings.TrimSpace(cell.Raw)
 				}
-				if pass && hasCustom {
-					if fc.CustomAnd {
-						for _, cr := range fc.CustomFilters {
-							if !matchCustom(cell, cr) {
-								pass = false
-								break
-							}
-						}
-					} else {
-						anyHit := false
-						for _, cr := range fc.CustomFilters {
-							if matchCustom(cell, cr) {
-								anyHit = true
-								break
-							}
-						}
-						if !anyHit {
-							pass = false
-						}
-					}
-				}
-				if pass && hasTop10 {
-					v, ok := cellNum(cell)
-					if !ok || len(colNums) == 0 {
-						pass = false
-					} else if fc.Top10.Top {
-						pass = v >= topThreshold-1e-12
-					} else {
-						pass = v <= topThreshold+1e-12
-					}
-				}
-				if pass && hasDyn {
-					dt := strings.ToLower(strings.TrimSpace(fc.DynamicFilter.Type))
-					switch dt {
-					case "aboveaverage":
-						v, ok := cellNum(cell)
-						pass = ok && v > avgVal+1e-12
-					case "belowaverage":
-						v, ok := cellNum(cell)
-						pass = ok && v < avgVal-1e-12
-					case "today", "yesterday", "tomorrow", "thisweek", "lastweek", "nextweek", "thismonth", "lastmonth", "nextmonth", "thisquarter", "lastquarter", "nextquarter", "thisyear", "lastyear", "nextyear", "yeartodate", "q1", "q2", "q3", "q4", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9", "m10", "m11", "m12":
-						tCell, ok := cellTime(cell)
-						if !ok {
-							pass = false
-						} else {
-							dayV := math.Floor(xlsxTimeToSerial(time.Date(tCell.Year(), tCell.Month(), tCell.Day(), 0, 0, 0, 0, time.UTC), s.date1904))
-							curQ := (int(todayUTC.Month())-1)/3 + 1
-							cellQ := (int(tCell.Month())-1)/3 + 1
-							switch dt {
-							case "today":
-								pass = dayV == todaySerial
-							case "yesterday":
-								pass = dayV == todaySerial-1
-							case "tomorrow":
-								pass = dayV == todaySerial+1
-							case "thisweek":
-								ws := todaySerial - float64(todayUTC.Weekday())
-								pass = dayV >= ws && dayV < ws+7
-							case "lastweek":
-								ws := todaySerial - float64(todayUTC.Weekday()) - 7
-								pass = dayV >= ws && dayV < ws+7
-							case "nextweek":
-								ws := todaySerial - float64(todayUTC.Weekday()) + 7
-								pass = dayV >= ws && dayV < ws+7
-							case "thismonth":
-								pass = tCell.Year() == todayUTC.Year() && tCell.Month() == todayUTC.Month()
-							case "lastmonth":
-								prev := time.Date(todayUTC.Year(), todayUTC.Month(), 1, 0, 0, 0, 0, time.UTC).AddDate(0, -1, 0)
-								pass = tCell.Year() == prev.Year() && tCell.Month() == prev.Month()
-							case "nextmonth":
-								next := time.Date(todayUTC.Year(), todayUTC.Month(), 1, 0, 0, 0, 0, time.UTC).AddDate(0, 1, 0)
-								pass = tCell.Year() == next.Year() && tCell.Month() == next.Month()
-							case "thisquarter":
-								pass = tCell.Year() == todayUTC.Year() && cellQ == curQ
-							case "lastquarter":
-								ly, lq := todayUTC.Year(), curQ-1
-								if lq <= 0 {
-									ly--
-									lq = 4
-								}
-								pass = tCell.Year() == ly && cellQ == lq
-							case "nextquarter":
-								ny, nq := todayUTC.Year(), curQ+1
-								if nq > 4 {
-									ny++
-									nq = 1
-								}
-								pass = tCell.Year() == ny && cellQ == nq
-							case "thisyear":
-								pass = tCell.Year() == todayUTC.Year()
-							case "lastyear":
-								pass = tCell.Year() == todayUTC.Year()-1
-							case "nextyear":
-								pass = tCell.Year() == todayUTC.Year()+1
-							case "yeartodate":
-								pass = tCell.Year() == todayUTC.Year() && dayV <= todaySerial
-							case "q1", "q2", "q3", "q4":
-								pass = cellQ == int(dt[1]-'0')
-							default:
-								if mNum, merr := strconv.Atoi(dt[1:]); merr == nil {
-									pass = int(tCell.Month()) == mNum
-								}
-							}
-						}
-					}
-				}
-				if pass && hasColor {
-					st := s.effectiveCellStyle(r, col)
-					var actual *gfxgo.Color
-					if fc.ColorFilter.CellColor {
-						if ef := cfEffects[xlsxMergeKey{row: r, col: col}]; ef != nil {
-							if ef.style != nil && ef.style.FillColor != nil {
-								actual = ef.style.FillColor
-							} else if ef.colorScaleBg != nil {
-								actual = ef.colorScaleBg
-							}
-						}
-						if actual == nil && st != nil && st.FillColor != nil {
-							actual = st.FillColor
-						}
-					} else {
-						if ef := cfEffects[xlsxMergeKey{row: r, col: col}]; ef != nil && ef.style != nil && ef.style.FontColor != nil {
-							actual = ef.style.FontColor
-						}
-						if actual == nil && st != nil && st.FontColor != nil {
-							actual = st.FontColor
-						}
-					}
-					if targetColor == nil {
-						pass = actual == nil
-					} else {
-						pass = actual != nil && colorEq(*actual, *targetColor)
-					}
-				}
-				if pass && hasIcon {
-					ef := cfEffects[xlsxMergeKey{row: r, col: col}]
-					if strings.EqualFold(fc.IconFilter.IconSet, "NoIcons") || fc.IconFilter.IconSet == "" {
-						pass = ef == nil || ef.iconSet == nil || strings.EqualFold(ef.iconSet.setName, "NoIcons")
-					} else {
-						pass = ef != nil && ef.iconSet != nil && strings.EqualFold(ef.iconSet.setName, fc.IconFilter.IconSet) && ef.iconSet.index == fc.IconFilter.IconID
-					}
-				}
-				if !pass {
+				if !allow[strings.ToLower(txt)] {
 					hidden[r] = true
 				}
 			}
 		}
+	}
+	if s.AutoFilter != nil && strings.TrimSpace(s.AutoFilter.Ref) != "" {
+		if afRng, ok := xlsxParseRangeRef(s.AutoFilter.Ref); ok && afRng.EndRow > afRng.StartRow {
+			for _, sl := range s.Slicers {
+				if sl.TableName != "" || len(sl.PivotNames) > 0 || len(sl.Items) == 0 {
+					continue
+				}
+				allow := make(map[string]bool)
+				allSelected := true
+				for _, it := range sl.Items {
+					if it.Selected {
+						allow[strings.ToLower(strings.TrimSpace(it.Value))] = true
+					} else {
+						allSelected = false
+					}
+				}
+				if allSelected {
+					continue
+				}
+				srcField := strings.TrimSpace(sl.SourceField)
+				if srcField == "" {
+					srcField = strings.TrimSpace(sl.Caption)
+				}
+				if srcField == "" {
+					srcField = strings.TrimSpace(sl.Name)
+				}
+				if srcField == "" {
+					continue
+				}
+				targetCol := -1
+				for c := afRng.StartCol; c <= afRng.EndCol; c++ {
+					hc := s.Cell(afRng.StartRow, c)
+					ht := strings.TrimSpace(hc.Text)
+					if ht == "" {
+						ht = strings.TrimSpace(hc.Raw)
+					}
+					if strings.EqualFold(ht, srcField) {
+						targetCol = c
+						break
+					}
+				}
+				if targetCol < 0 {
+					continue
+				}
+				for r := afRng.StartRow + 1; r <= afRng.EndRow; r++ {
+					if hidden[r] {
+						continue
+					}
+					cell := s.Cell(r, targetCol)
+					txt := strings.TrimSpace(cell.Text)
+					if txt == "" {
+						txt = strings.TrimSpace(cell.Raw)
+					}
+					if !allow[strings.ToLower(txt)] {
+						hidden[r] = true
+					}
+				}
+			}
+		}
+	}
+	if len(hidden) == 0 {
+		return nil
 	}
 	return hidden
 }

@@ -459,73 +459,66 @@ type ChartSeries struct {
 }
 
 // Chart 表示DOCX/XLSX/PPTX三格式通用的原生DrawingML与ChartEx图表模型
-// 支持结构化构建序列化以及从原始图表XML无损反序列化往返读写
+// 支持结构化构建序列化以及从原始图表XML无损反序列化往返读写；RawXML/RawExtXML/UserShapesXML/StyleXML/ColorStyleXML/ExternalWorkbook用于保真透传与扩展，EmbedWorkbook为nil时默认开启内嵌工作簿写出
 type Chart struct {
-	Type                  ChartType
-	IsChartEx             bool
-	Date1904              bool
-	DisplayBlanksAs       string
-	PlotVisibleOnly       *bool
-	RoundedCorners        *bool
-	Title                 string
-	TitleFormula          string
-	TitleRichText         []ChartRichRun
-	TitleStyle            *ChartTextStyle
-	Grouping              string
-	StyleID               int
-	Legend                ChartLegend
-	CategoryAxis          ChartAxis
-	ValueAxis             ChartAxis
-	SecondaryCategoryAxis *ChartAxis
-	SecondaryValueAxis    *ChartAxis
-	DepthAxis             *ChartAxis
-	Series                []ChartSeries
-	DataLabels            *ChartDataLabels
-	DataTable             *ChartDataTable
-	VaryColors            *bool
-	GapWidth              *int
-	Overlap               *int
-	Bar3DShape            string
-	HoleSize              int
-	FirstSliceAngle       int
-	OfPieType             string
-	SplitType             string
-	SplitPosition         float64
-	SecondPiePoints       []int
-	SecondPieSize         int
-	Wireframe             bool
-	DropLines             *ChartLines
-	HighLowLines          *ChartLines
-	SeriesLines           *ChartLines
-	SizeRepresents        string
-	BubbleScale           *int
-	ShowNegativeBubbles   *bool
-	Background            *ScenePaint
-	Border                *SceneStroke
-	PlotBackground        *ScenePaint
-	PlotBorder            *SceneStroke
-	View3D                *ChartView3D
-	Floor                 *ChartSurfaceStyle
-	SideWall              *ChartSurfaceStyle
-	BackWall              *ChartSurfaceStyle
-	UpDownBars            *ChartUpDownBars
-	ManualLayout          *ChartManualLayout
-	TitleLayout           *ChartManualLayout
-	RegionMap             *ChartRegionMapConfig
-	PivotSource           *ChartPivotSource
-	// UserShapesXML 保存图表中嵌套的userShapes绘图部件XML；非空时写出自动关联<c:userShapes>关系部件
-	UserShapesXML []byte
-	// StyleXML 保存配套chartStyle样式部件XML；非空时写出直接透传，ChartEx缺省时自动补齐Office默认样式
-	StyleXML []byte
-	// ColorStyleXML 保存配套chartColorStyle配色部件XML；非空时写出直接透传，ChartEx缺省时自动补齐Office默认配色
-	ColorStyleXML []byte
-	// ExternalWorkbook 保存自定义嵌入Excel工作簿字节；解析后若Series数据未变化时直接嵌入，Series修改后自动按最新数据重建工作簿
-	ExternalWorkbook []byte
-	// EmbedWorkbook 控制DOCX/PPTX写出时是否自动生成标准内嵌工作簿(nil默认开启)
-	EmbedWorkbook *bool
-	// RawXML 保存原始c:chartSpace或cx:chartSpace XML；解析后模型零修改或Series为空时完整无损透传，结构修改后按最新模型重建XML
-	RawXML []byte
-	// RawExtXML 预留顶层c:extLst或cx:extLst扩展原始XML片段，重建图表XML时若良构则原样保真输出
+	Type                     ChartType
+	IsChartEx                bool
+	Date1904                 bool
+	DisplayBlanksAs          string
+	PlotVisibleOnly          *bool
+	RoundedCorners           *bool
+	Title                    string
+	TitleFormula             string
+	TitleRichText            []ChartRichRun
+	TitleStyle               *ChartTextStyle
+	Grouping                 string
+	StyleID                  int
+	Legend                   ChartLegend
+	CategoryAxis             ChartAxis
+	ValueAxis                ChartAxis
+	SecondaryCategoryAxis    *ChartAxis
+	SecondaryValueAxis       *ChartAxis
+	DepthAxis                *ChartAxis
+	Series                   []ChartSeries
+	DataLabels               *ChartDataLabels
+	DataTable                *ChartDataTable
+	VaryColors               *bool
+	GapWidth                 *int
+	Overlap                  *int
+	Bar3DShape               string
+	HoleSize                 int
+	FirstSliceAngle          int
+	OfPieType                string
+	SplitType                string
+	SplitPosition            float64
+	SecondPiePoints          []int
+	SecondPieSize            int
+	Wireframe                bool
+	DropLines                *ChartLines
+	HighLowLines             *ChartLines
+	SeriesLines              *ChartLines
+	SizeRepresents           string
+	BubbleScale              *int
+	ShowNegativeBubbles      *bool
+	Background               *ScenePaint
+	Border                   *SceneStroke
+	PlotBackground           *ScenePaint
+	PlotBorder               *SceneStroke
+	View3D                   *ChartView3D
+	Floor                    *ChartSurfaceStyle
+	SideWall                 *ChartSurfaceStyle
+	BackWall                 *ChartSurfaceStyle
+	UpDownBars               *ChartUpDownBars
+	ManualLayout             *ChartManualLayout
+	TitleLayout              *ChartManualLayout
+	RegionMap                *ChartRegionMapConfig
+	PivotSource              *ChartPivotSource
+	UserShapesXML            []byte
+	StyleXML                 []byte
+	ColorStyleXML            []byte
+	ExternalWorkbook         []byte
+	EmbedWorkbook            *bool
+	RawXML                   []byte
 	RawExtXML                []byte
 	origFingerprint          [32]byte
 	hasOrigFingerprint       bool

@@ -210,10 +210,14 @@ func parseBareCFFFace(data []byte) (*Face, error) {
 		mat = [6]float64{0.001, 0, 0, 0.001, 0, 0}
 	}
 	upmMat := mat
-	if prog.cid && !prog.hasTopMatrix {
+	if prog.cid {
 		for _, entry := range prog.fontDicts {
 			if entry.hasMat {
-				upmMat = entry.matrix
+				if prog.hasTopMatrix {
+					upmMat = mulAffine(mat, entry.matrix)
+				} else {
+					upmMat = entry.matrix
+				}
 				break
 			}
 		}
@@ -312,7 +316,9 @@ func parseCFFProgram(data []byte) (*cffProgram, error) {
 	sids := parseCFFCharset(data, charsetOff, len(charStrings))
 	if prog.cid {
 		for gid, cid := range sids {
-			prog.cidToGID[cid] = uint16(gid)
+			if _, exists := prog.cidToGID[cid]; !exists {
+				prog.cidToGID[cid] = uint16(gid)
+			}
 		}
 		if fdArrOff, ok := cffDictInt(topDict, 1236); ok && fdArrOff > 0 && fdArrOff < len(data) {
 			fdRaw, _, err := readCFFIndex(data, fdArrOff)

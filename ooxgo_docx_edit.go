@@ -2395,7 +2395,7 @@ func docxTokenizeRunsByGranularity(runs []WordRun, opt WordCompareOptions) ([]st
 		var keys []string
 		var units []WordRun
 		for _, r := range runs {
-			if r.Text == "" || r.Image != nil || r.Shape != nil || r.Math != nil || r.Chart != nil || r.SmartArt != nil || r.VML != nil || r.Tab || r.Break || r.PageBreak || r.ColumnBreak || r.FootnoteID > 0 || r.EndnoteID > 0 {
+			if r.Text == "" || r.Image != nil || r.Shape != nil || r.Math != nil || r.Chart != nil || r.SmartArt != nil || r.VML != nil || r.SDT != nil || r.Tab || r.Break || r.PageBreak || r.ColumnBreak || r.FootnoteID > 0 || r.EndnoteID > 0 {
 				k, u := docxTokenizeCompareRuns([]WordRun{r})
 				for i := range k {
 					keys = append(keys, docxNormalizeCompareKey(k[i], opt))
@@ -3634,12 +3634,22 @@ func docxMergeParaNonConflictProps(dst, baseP, oursP, theirsP *WordParagraph) {
 	if oursP.PageBreakBefore == baseP.PageBreakBefore && theirsP.PageBreakBefore != baseP.PageBreakBefore {
 		dst.PageBreakBefore = theirsP.PageBreakBefore
 	}
+	if oursP.ListID == baseP.ListID && theirsP.ListID != baseP.ListID {
+		dst.ListID = theirsP.ListID
+	}
+	if oursP.ListLevel == baseP.ListLevel && theirsP.ListLevel != baseP.ListLevel {
+		dst.ListLevel = theirsP.ListLevel
+	}
 	if oursP.RTL == baseP.RTL && theirsP.RTL != baseP.RTL {
 		dst.RTL = theirsP.RTL
 	}
 	if oursP.OutlineLevel == baseP.OutlineLevel && theirsP.OutlineLevel != baseP.OutlineLevel {
 		dst.OutlineLevel = theirsP.OutlineLevel
 		dst.ExplicitOutlineLevel = theirsP.ExplicitOutlineLevel
+	}
+	if oursP.ContextualSpacing == baseP.ContextualSpacing && theirsP.ContextualSpacing != baseP.ContextualSpacing {
+		dst.ContextualSpacing = theirsP.ContextualSpacing
+		dst.ExplicitContextualSpacing = theirsP.ExplicitContextualSpacing || theirsP.ContextualSpacing
 	}
 	if docxColorPtrEqual(oursP.Shading, baseP.Shading) && !docxColorPtrEqual(theirsP.Shading, baseP.Shading) {
 		dst.Shading = cloneColorPtr(theirsP.Shading)
@@ -3654,6 +3664,24 @@ func docxMergeParaNonConflictProps(dst, baseP, oursP, theirsP *WordParagraph) {
 				dst.BorderStyles[i] = theirsP.BorderStyles[i]
 				dst.ExplicitBorders[i] = theirsP.ExplicitBorders[i]
 			}
+		}
+	}
+	tabStopsEq := func(a, b []WordTabStop) bool {
+		if len(a) != len(b) {
+			return false
+		}
+		for i := range a {
+			if math.Abs(a[i].Pos-b[i].Pos) > 0.01 || a[i].Align != b[i].Align || a[i].Leader != b[i].Leader {
+				return false
+			}
+		}
+		return true
+	}
+	if tabStopsEq(oursP.TabStops, baseP.TabStops) && !tabStopsEq(theirsP.TabStops, baseP.TabStops) {
+		if len(theirsP.TabStops) == 0 {
+			dst.TabStops = nil
+		} else {
+			dst.TabStops = append([]WordTabStop(nil), theirsP.TabStops...)
 		}
 	}
 }
@@ -3682,11 +3710,26 @@ func docxMergeRunNonConflictProps(dst *WordRun, baseR, oursR, theirsR WordRun) {
 	if oursR.FontCS == baseR.FontCS && theirsR.FontCS != baseR.FontCS {
 		dst.FontCS = theirsR.FontCS
 	}
+	if oursR.Lang == baseR.Lang && theirsR.Lang != baseR.Lang {
+		dst.Lang = theirsR.Lang
+	}
+	if oursR.EmphasisMark == baseR.EmphasisMark && theirsR.EmphasisMark != baseR.EmphasisMark {
+		dst.EmphasisMark = theirsR.EmphasisMark
+	}
 	if math.Abs(oursR.FontSize-baseR.FontSize) <= 0.01 && math.Abs(theirsR.FontSize-baseR.FontSize) > 0.01 {
 		dst.FontSize = theirsR.FontSize
 	}
 	if math.Abs(oursR.FontSizeCS-baseR.FontSizeCS) <= 0.01 && math.Abs(theirsR.FontSizeCS-baseR.FontSizeCS) > 0.01 {
 		dst.FontSizeCS = theirsR.FontSizeCS
+	}
+	if math.Abs(oursR.CharSpacing-baseR.CharSpacing) <= 0.01 && math.Abs(theirsR.CharSpacing-baseR.CharSpacing) > 0.01 {
+		dst.CharSpacing = theirsR.CharSpacing
+	}
+	if math.Abs(oursR.CharScaleX-baseR.CharScaleX) <= 0.01 && math.Abs(theirsR.CharScaleX-baseR.CharScaleX) > 0.01 {
+		dst.CharScaleX = theirsR.CharScaleX
+	}
+	if math.Abs(oursR.Position-baseR.Position) <= 0.01 && math.Abs(theirsR.Position-baseR.Position) > 0.01 {
+		dst.Position = theirsR.Position
 	}
 	if oursR.Bold == baseR.Bold && theirsR.Bold != baseR.Bold {
 		dst.Bold = theirsR.Bold
@@ -3729,6 +3772,27 @@ func docxMergeRunNonConflictProps(dst *WordRun, baseR, oursR, theirsR WordRun) {
 		dst.Hidden = theirsR.Hidden
 		dst.ExplicitHidden = theirsR.ExplicitHidden || theirsR.Hidden
 	}
+	if oursR.WebHidden == baseR.WebHidden && theirsR.WebHidden != baseR.WebHidden {
+		dst.WebHidden = theirsR.WebHidden
+		dst.ExplicitWebHidden = theirsR.ExplicitWebHidden || theirsR.WebHidden
+	}
+	if oursR.Shadow == baseR.Shadow && theirsR.Shadow != baseR.Shadow {
+		dst.Shadow = theirsR.Shadow
+	}
+	if oursR.Outline == baseR.Outline && theirsR.Outline != baseR.Outline {
+		dst.Outline = theirsR.Outline
+	}
+	if oursR.Emboss == baseR.Emboss && theirsR.Emboss != baseR.Emboss {
+		dst.Emboss = theirsR.Emboss
+		dst.ExplicitEmboss = theirsR.ExplicitEmboss || theirsR.Emboss
+	}
+	if oursR.Imprint == baseR.Imprint && theirsR.Imprint != baseR.Imprint {
+		dst.Imprint = theirsR.Imprint
+		dst.ExplicitImprint = theirsR.ExplicitImprint || theirsR.Imprint
+	}
+	if oursR.RTL == baseR.RTL && theirsR.RTL != baseR.RTL {
+		dst.RTL = theirsR.RTL
+	}
 	if oursR.Superscript == baseR.Superscript && theirsR.Superscript != baseR.Superscript {
 		dst.Superscript = theirsR.Superscript
 	}
@@ -3744,6 +3808,9 @@ func docxMergeRunNonConflictProps(dst *WordRun, baseR, oursR, theirsR WordRun) {
 	}
 	if docxColorPtrEqual(oursR.Shading, baseR.Shading) && !docxColorPtrEqual(theirsR.Shading, baseR.Shading) {
 		dst.Shading = cloneColorPtr(theirsR.Shading)
+	}
+	if docxColorPtrEqual(oursR.UnderlineColor, baseR.UnderlineColor) && !docxColorPtrEqual(theirsR.UnderlineColor, baseR.UnderlineColor) {
+		dst.UnderlineColor = cloneColorPtr(theirsR.UnderlineColor)
 	}
 	if docxPaintPtrEqual(oursR.ShadingPaint, baseR.ShadingPaint) && !docxPaintPtrEqual(theirsR.ShadingPaint, baseR.ShadingPaint) {
 		dst.ShadingPaint = cloneScenePaintPtr(theirsR.ShadingPaint)
@@ -3798,10 +3865,6 @@ func docxCombineFormattedParagraph(bP, oP, tP *WordParagraph, oursAuthor, oursDa
 	tKeys, tUnits := docxTokenizeRunsByGranularity(tP.Runs, charOpt)
 	boPairs := docxLCSPairs(bKeys, oKeys)
 	btPairs := docxLCSPairs(bKeys, tKeys)
-	bToO := make(map[int]int, len(boPairs))
-	for _, pr := range boPairs {
-		bToO[pr[0]] = pr[1]
-	}
 	bToT := make(map[int]int, len(btPairs))
 	for _, pr := range btPairs {
 		bToT[pr[0]] = pr[1]
@@ -3839,6 +3902,9 @@ func docxCombineFormattedParagraph(bP, oP, tP *WordParagraph, oursAuthor, oursDa
 		bU := bUnits[bi]
 		ti, okT := bToT[bi]
 		if !okT {
+			if bU.SDT != nil && oU.SDT != nil && !docxSDTFormatEqual(bU.SDT, oU.SDT) {
+				cur.SDT = docxCombineFormattedSDT(bU.SDT, oU.SDT, bU.SDT, oursAuthor, oursDate, theirsAuthor, theirsDate, nextID, opt)
+			}
 			if !docxRunFormatEqual(bU, oU) {
 				cur.FormatRevision = allocFmtRev(oursAuthor, oursDate, docxCloneRun(bU))
 			} else {
@@ -3849,6 +3915,9 @@ func docxCombineFormattedParagraph(bP, oP, tP *WordParagraph, oursAuthor, oursDa
 			continue
 		}
 		tU := tUnits[ti]
+		if bU.SDT != nil && oU.SDT != nil && tU.SDT != nil {
+			cur.SDT = docxCombineFormattedSDT(bU.SDT, oU.SDT, tU.SDT, oursAuthor, oursDate, theirsAuthor, theirsDate, nextID, opt)
+		}
 		oDiff := !docxRunFormatEqual(bU, oU)
 		tDiff := !docxRunFormatEqual(bU, tU)
 		if oDiff && !tDiff {
@@ -3985,6 +4054,12 @@ func docxCombineFormattedTable(bT, oT, tT *WordTable, oursAuthor, oursDate, thei
 			row.ExactHeight = tR.ExactHeight
 			row.CantSplit = tR.CantSplit
 			row.IsHeader = tR.IsHeader
+			row.GridBefore = tR.GridBefore
+			row.GridAfter = tR.GridAfter
+			row.WidthBefore = tR.WidthBefore
+			row.WidthAfter = tR.WidthAfter
+			row.HasConditionalStyle = tR.HasConditionalStyle
+			row.ConditionalStyle = tR.ConditionalStyle
 			id := *nextID
 			*nextID++
 			prev := *docxCloneTableRow(&bR)
@@ -3994,6 +4069,8 @@ func docxCombineFormattedTable(bT, oT, tT *WordTable, oursAuthor, oursDate, thei
 		} else if oRowDiff && tRowDiff {
 			if math.Abs(oR.Height-bR.Height) <= 0.01 && math.Abs(tR.Height-bR.Height) > 0.01 {
 				row.Height = tR.Height
+			}
+			if oR.ExactHeight == bR.ExactHeight && tR.ExactHeight != bR.ExactHeight {
 				row.ExactHeight = tR.ExactHeight
 			}
 			if oR.CantSplit == bR.CantSplit && tR.CantSplit != bR.CantSplit {
@@ -4001,6 +4078,22 @@ func docxCombineFormattedTable(bT, oT, tT *WordTable, oursAuthor, oursDate, thei
 			}
 			if oR.IsHeader == bR.IsHeader && tR.IsHeader != bR.IsHeader {
 				row.IsHeader = tR.IsHeader
+			}
+			if oR.GridBefore == bR.GridBefore && tR.GridBefore != bR.GridBefore {
+				row.GridBefore = tR.GridBefore
+			}
+			if oR.GridAfter == bR.GridAfter && tR.GridAfter != bR.GridAfter {
+				row.GridAfter = tR.GridAfter
+			}
+			if math.Abs(oR.WidthBefore-bR.WidthBefore) <= 0.01 && math.Abs(tR.WidthBefore-bR.WidthBefore) > 0.01 {
+				row.WidthBefore = tR.WidthBefore
+			}
+			if math.Abs(oR.WidthAfter-bR.WidthAfter) <= 0.01 && math.Abs(tR.WidthAfter-bR.WidthAfter) > 0.01 {
+				row.WidthAfter = tR.WidthAfter
+			}
+			if oR.HasConditionalStyle == bR.HasConditionalStyle && oR.ConditionalStyle == bR.ConditionalStyle && (tR.HasConditionalStyle != bR.HasConditionalStyle || tR.ConditionalStyle != bR.ConditionalStyle) {
+				row.HasConditionalStyle = tR.HasConditionalStyle
+				row.ConditionalStyle = tR.ConditionalStyle
 			}
 			id := *nextID
 			*nextID++
@@ -4101,6 +4194,95 @@ func docxCombineFormattedTable(bT, oT, tT *WordTable, oursAuthor, oursDate, thei
 	return res
 }
 
+// docxCombineFormattedSDT 对同签名内容控件递归执行属性（含OuterSDT链）及内部Blocks与Runs的三方格式合并
+// 入参: bS 基准内容控件, oS 我方内容控件, tS 对方内容控件, oursAuthor 我方作者, oursDate 我方日期, theirsAuthor 对方作者, theirsDate 对方日期, nextID 自增修订ID指针, opt 比对选项
+// 返回: *WordSDT 合并后的内容控件指针
+func docxCombineFormattedSDT(bS, oS, tS *WordSDT, oursAuthor, oursDate, theirsAuthor, theirsDate string, nextID *int, opt WordCompareOptions) *WordSDT {
+	ns := docxCloneSDT(oS)
+	seen := make(map[*WordSDT]bool)
+	for curD, curB, curO, curT := ns, bS, oS, tS; curD != nil && curB != nil && curO != nil && curT != nil; {
+		if seen[curD] {
+			break
+		}
+		seen[curD] = true
+		if curO.Tag == curB.Tag && curT.Tag != curB.Tag {
+			curD.Tag = curT.Tag
+		}
+		if curO.Alias == curB.Alias && curT.Alias != curB.Alias {
+			curD.Alias = curT.Alias
+		}
+		if curO.Type == curB.Type && curT.Type != curB.Type {
+			curD.Type = curT.Type
+		}
+		if curO.Appearance == curB.Appearance && curT.Appearance != curB.Appearance {
+			curD.Appearance = curT.Appearance
+		}
+		if curO.Lock == curB.Lock && curT.Lock != curB.Lock {
+			curD.Lock = curT.Lock
+		}
+		if curO.Checked == curB.Checked && curT.Checked != curB.Checked {
+			curD.Checked = curT.Checked
+		}
+		if curO.DateFormat == curB.DateFormat && curT.DateFormat != curB.DateFormat {
+			curD.DateFormat = curT.DateFormat
+		}
+		if curO.DateLocale == curB.DateLocale && curT.DateLocale != curB.DateLocale {
+			curD.DateLocale = curT.DateLocale
+		}
+		if curO.DateCalendar == curB.DateCalendar && curT.DateCalendar != curB.DateCalendar {
+			curD.DateCalendar = curT.DateCalendar
+		}
+		if curO.FullDate == curB.FullDate && curT.FullDate != curB.FullDate {
+			curD.FullDate = curT.FullDate
+		}
+		if curO.Placeholder == curB.Placeholder && curT.Placeholder != curB.Placeholder {
+			curD.Placeholder = curT.Placeholder
+		}
+		if curO.ShowingPlaceholder == curB.ShowingPlaceholder && curT.ShowingPlaceholder != curB.ShowingPlaceholder {
+			curD.ShowingPlaceholder = curT.ShowingPlaceholder
+		}
+		if curO.RepeatingSectionTitle == curB.RepeatingSectionTitle && curT.RepeatingSectionTitle != curB.RepeatingSectionTitle {
+			curD.RepeatingSectionTitle = curT.RepeatingSectionTitle
+		}
+		if curO.DoNotAllowInsertDelete == curB.DoNotAllowInsertDelete && curT.DoNotAllowInsertDelete != curB.DoNotAllowInsertDelete {
+			curD.DoNotAllowInsertDelete = curT.DoNotAllowInsertDelete
+		}
+		if curO.TOCInstr == curB.TOCInstr && curT.TOCInstr != curB.TOCInstr {
+			curD.TOCInstr = curT.TOCInstr
+		}
+		curD = curD.OuterSDT
+		curB = curB.OuterSDT
+		curO = curO.OuterSDT
+		curT = curT.OuterSDT
+	}
+	if len(bS.Blocks) == len(oS.Blocks) && len(bS.Blocks) == len(tS.Blocks) {
+		blks := make([]WordBlock, 0, len(bS.Blocks))
+		for i := range bS.Blocks {
+			oDiff := docxBlockFormatChanged(bS.Blocks[i], oS.Blocks[i])
+			tDiff := docxBlockFormatChanged(bS.Blocks[i], tS.Blocks[i])
+			if oDiff && !tDiff {
+				blks = append(blks, docxDiffBlocksWithOptions(bS.Blocks[i:i+1], oS.Blocks[i:i+1], oursAuthor, oursDate, nextID, opt)...)
+			} else if !oDiff && tDiff {
+				blks = append(blks, docxDiffBlocksWithOptions(bS.Blocks[i:i+1], tS.Blocks[i:i+1], theirsAuthor, theirsDate, nextID, opt)...)
+			} else if oDiff && tDiff {
+				if !docxBlockFormatChanged(oS.Blocks[i], tS.Blocks[i]) {
+					blks = append(blks, docxDiffBlocksWithOptions(bS.Blocks[i:i+1], oS.Blocks[i:i+1], oursAuthor, oursDate, nextID, opt)...)
+				} else {
+					blks = append(blks, docxCombineFormattedBlock(bS.Blocks[i], oS.Blocks[i], tS.Blocks[i], oursAuthor, oursDate, theirsAuthor, theirsDate, nextID, opt))
+				}
+			} else {
+				blks = append(blks, bS.Blocks[i].Clone())
+			}
+		}
+		ns.Blocks = blks
+	}
+	if len(bS.Runs) > 0 || len(oS.Runs) > 0 || len(tS.Runs) > 0 {
+		dp := docxCombineFormattedParagraph(&WordParagraph{Runs: bS.Runs}, &WordParagraph{Runs: oS.Runs}, &WordParagraph{Runs: tS.Runs}, oursAuthor, oursDate, theirsAuthor, theirsDate, nextID, opt)
+		ns.Runs = dp.Runs
+	}
+	return ns
+}
+
 // docxCombineFormattedBlock 对同签名但双侧修改格式的锚点块执行三方格式融合与双侧修订保留
 // 入参: baseBlk 基准块, oursBlk 我方块, theirsBlk 对方块, oursAuthor 我方作者, oursDate 我方日期, theirsAuthor 对方作者, theirsDate 对方日期, nextID 自增修订ID指针, opt 比对选项
 // 返回: WordBlock 保留双侧格式修订的合并块
@@ -4113,38 +4295,7 @@ func docxCombineFormattedBlock(baseBlk, oursBlk, theirsBlk WordBlock, oursAuthor
 		return WordBlock{Kind: "table", Table: docxCombineFormattedTable(baseBlk.Table, oursBlk.Table, theirsBlk.Table, oursAuthor, oursDate, theirsAuthor, theirsDate, nextID, opt)}
 	}
 	if kb == "sdt" && baseBlk.SDT != nil && oursBlk.SDT != nil && theirsBlk.SDT != nil {
-		ns := docxCloneSDT(oursBlk.SDT)
-		if oursBlk.SDT.Alias == baseBlk.SDT.Alias && theirsBlk.SDT.Alias != baseBlk.SDT.Alias {
-			ns.Alias = theirsBlk.SDT.Alias
-		}
-		if oursBlk.SDT.Appearance == baseBlk.SDT.Appearance && theirsBlk.SDT.Appearance != baseBlk.SDT.Appearance {
-			ns.Appearance = theirsBlk.SDT.Appearance
-		}
-		if oursBlk.SDT.Lock == baseBlk.SDT.Lock && theirsBlk.SDT.Lock != baseBlk.SDT.Lock {
-			ns.Lock = theirsBlk.SDT.Lock
-		}
-		if len(baseBlk.SDT.Blocks) == len(oursBlk.SDT.Blocks) && len(baseBlk.SDT.Blocks) == len(theirsBlk.SDT.Blocks) {
-			blks := make([]WordBlock, 0, len(baseBlk.SDT.Blocks))
-			for i := range baseBlk.SDT.Blocks {
-				oDiff := docxBlockFormatChanged(baseBlk.SDT.Blocks[i], oursBlk.SDT.Blocks[i])
-				tDiff := docxBlockFormatChanged(baseBlk.SDT.Blocks[i], theirsBlk.SDT.Blocks[i])
-				if oDiff && !tDiff {
-					blks = append(blks, docxDiffBlocksWithOptions(baseBlk.SDT.Blocks[i:i+1], oursBlk.SDT.Blocks[i:i+1], oursAuthor, oursDate, nextID, opt)...)
-				} else if !oDiff && tDiff {
-					blks = append(blks, docxDiffBlocksWithOptions(baseBlk.SDT.Blocks[i:i+1], theirsBlk.SDT.Blocks[i:i+1], theirsAuthor, theirsDate, nextID, opt)...)
-				} else if oDiff && tDiff {
-					blks = append(blks, docxCombineFormattedBlock(baseBlk.SDT.Blocks[i], oursBlk.SDT.Blocks[i], theirsBlk.SDT.Blocks[i], oursAuthor, oursDate, theirsAuthor, theirsDate, nextID, opt))
-				} else {
-					blks = append(blks, baseBlk.SDT.Blocks[i].Clone())
-				}
-			}
-			ns.Blocks = blks
-		}
-		if len(baseBlk.SDT.Runs) > 0 || len(oursBlk.SDT.Runs) > 0 || len(theirsBlk.SDT.Runs) > 0 {
-			dp := docxCombineFormattedParagraph(&WordParagraph{Runs: baseBlk.SDT.Runs}, &WordParagraph{Runs: oursBlk.SDT.Runs}, &WordParagraph{Runs: theirsBlk.SDT.Runs}, oursAuthor, oursDate, theirsAuthor, theirsDate, nextID, opt)
-			ns.Runs = dp.Runs
-		}
-		return WordBlock{Kind: "sdt", SDT: ns}
+		return WordBlock{Kind: "sdt", SDT: docxCombineFormattedSDT(baseBlk.SDT, oursBlk.SDT, theirsBlk.SDT, oursAuthor, oursDate, theirsAuthor, theirsDate, nextID, opt)}
 	}
 	diffed := docxDiffBlocksWithOptions([]WordBlock{baseBlk}, []WordBlock{oursBlk}, oursAuthor, oursDate, nextID, opt)
 	if len(diffed) > 0 {
@@ -4753,10 +4904,25 @@ func docxResolveEffectiveListLevel(ld *WordListDef, ilvl int) (*WordListLevel, i
 // 入参: blks 待刷新块切片, listByID 列表定义映射表, counters 多级计数器表, started 层级启动标记表, updated 刷新段落计数指针
 func docxRefreshBlocksListLabels(blks []WordBlock, listByID map[int]*WordListDef, counters map[int][9]int, started map[int][9]bool, updated *int) {
 	abstractByID := make(map[int]*WordListDef)
+	maxOvLevelByAbs := make(map[int]int)
 	for _, ld := range listByID {
-		if ld != nil && ld.HasAbstractID && len(ld.Levels) > 0 {
-			if _, exists := abstractByID[ld.AbstractID]; !exists {
+		if ld == nil || !ld.HasAbstractID {
+			continue
+		}
+		if len(ld.Levels) > 0 {
+			if cur, exists := abstractByID[ld.AbstractID]; !exists || ld.ID < cur.ID {
 				abstractByID[ld.AbstractID] = ld
+			}
+		}
+		if ld.AbstractID >= 0 {
+			if _, exists := maxOvLevelByAbs[ld.AbstractID]; !exists {
+				maxOvLevelByAbs[ld.AbstractID] = -1
+			}
+			for j := range ld.Overrides {
+				ov := &ld.Overrides[j]
+				if (ov.StartOverride != nil || ov.LevelDef != nil) && ov.Level > maxOvLevelByAbs[ld.AbstractID] {
+					maxOvLevelByAbs[ld.AbstractID] = ov.Level
+				}
 			}
 		}
 	}
@@ -4782,179 +4948,173 @@ func docxRefreshBlocksListLabels(blks []WordBlock, listByID map[int]*WordListDef
 		if !hasAbs || absID < 0 {
 			return false
 		}
-		for _, other := range listByID {
-			if other == nil || !other.HasAbstractID || other.AbstractID != absID {
-				continue
-			}
-			for j := range other.Overrides {
-				ov := &other.Overrides[j]
-				if ov.Level > lv && (ov.StartOverride != nil || ov.LevelDef != nil) {
-					return true
-				}
-			}
-		}
-		return false
+		maxLv, ok := maxOvLevelByAbs[absID]
+		return ok && maxLv > lv
 	}
 	counterKey := func(ld *WordListDef, ilvl int) int {
 		_, _, hasOv := resolveLvl(ld, ilvl)
 		return docxNumCounterKey(ld.ID, ld.AbstractID, ld.HasAbstractID && absSharesLevel(ld.AbstractID, ld.HasAbstractID, ilvl), hasOv)
 	}
-	for bi := range blks {
-		switch docxNormalizeBlockKind(blks[bi]) {
-		case "paragraph":
-			p := blks[bi].Paragraph
-			if p == nil {
-				continue
-			}
-			for ri := range p.Runs {
-				if sh := p.Runs[ri].Shape; sh != nil && len(sh.Blocks) > 0 {
-					docxRefreshBlocksListLabels(sh.Blocks, listByID, counters, started, updated)
+	var walk func(curBlks []WordBlock)
+	walk = func(curBlks []WordBlock) {
+		for bi := range curBlks {
+			switch docxNormalizeBlockKind(curBlks[bi]) {
+			case "paragraph":
+				p := curBlks[bi].Paragraph
+				if p == nil {
+					continue
 				}
-			}
-			if p.ListID <= 0 {
-				continue
-			}
-			ld := listByID[p.ListID]
-			if ld == nil {
-				continue
-			}
-			ilvl := max(0, min(p.ListLevel, 8))
-			lvl, start, _ := resolveLvl(ld, ilvl)
-			if lvl == nil {
-				continue
-			}
-			ck := counterKey(ld, ilvl)
-			cnts := counters[ck]
-			st := started[ck]
-			if !st[ilvl] {
-				cnts[ilvl] = start
-				st[ilvl] = true
-			} else {
-				cnts[ilvl]++
-			}
-			counters[ck] = cnts
-			started[ck] = st
-			resetSub := func(targetLD *WordListDef) {
-				for d := ilvl + 1; d < 9; d++ {
-					dLvl, _, _ := resolveLvl(targetLD, d)
-					shouldRestart := true
-					if dLvl != nil && dLvl.RestartLevel != nil {
-						if *dLvl.RestartLevel == 0 || ilvl >= *dLvl.RestartLevel {
-							shouldRestart = false
+				for ri := range p.Runs {
+					if sh := p.Runs[ri].Shape; sh != nil && len(sh.Blocks) > 0 {
+						walk(sh.Blocks)
+					}
+				}
+				if p.ListID <= 0 {
+					continue
+				}
+				ld := listByID[p.ListID]
+				if ld == nil {
+					continue
+				}
+				ilvl := max(0, min(p.ListLevel, 8))
+				lvl, start, _ := resolveLvl(ld, ilvl)
+				if lvl == nil {
+					continue
+				}
+				ck := counterKey(ld, ilvl)
+				cnts := counters[ck]
+				st := started[ck]
+				if !st[ilvl] {
+					cnts[ilvl] = start
+					st[ilvl] = true
+				} else {
+					cnts[ilvl]++
+				}
+				counters[ck] = cnts
+				started[ck] = st
+				resetSub := func(targetLD *WordListDef) {
+					for d := ilvl + 1; d < 9; d++ {
+						dLvl, _, _ := resolveLvl(targetLD, d)
+						shouldRestart := true
+						if dLvl != nil && dLvl.RestartLevel != nil {
+							if *dLvl.RestartLevel == 0 || ilvl >= *dLvl.RestartLevel {
+								shouldRestart = false
+							}
+						}
+						if shouldRestart {
+							dk := counterKey(targetLD, d)
+							dc := counters[dk]
+							ds := started[dk]
+							ds[d] = false
+							dc[d] = 0
+							counters[dk] = dc
+							started[dk] = ds
 						}
 					}
-					if shouldRestart {
-						dk := counterKey(targetLD, d)
-						dc := counters[dk]
-						ds := started[dk]
-						ds[d] = false
-						dc[d] = 0
-						counters[dk] = dc
-						started[dk] = ds
+				}
+				resetSub(ld)
+				if ck < 0 && ld.HasAbstractID {
+					for _, other := range listByID {
+						if other != nil && other.ID != ld.ID && other.HasAbstractID && other.AbstractID == ld.AbstractID {
+							resetSub(other)
+						}
 					}
 				}
-			}
-			resetSub(ld)
-			if ck < 0 && ld.HasAbstractID {
-				for _, other := range listByID {
-					if other != nil && other.ID != ld.ID && other.HasAbstractID && other.AbstractID == ld.AbstractID {
-						resetSub(other)
+				var label, fullLabel string
+				if lvl.PictureBullet != nil && (lvl.Format == "" || lvl.Format == "bullet") {
+					label = ""
+				} else if lvl.Format == "bullet" {
+					label = docxNormalizeBullet(lvl.Text, lvl.FontFamily)
+				} else {
+					tmpl := lvl.Text
+					if tmpl == "" && lvl.Format != "none" {
+						tmpl = "%" + strconv.Itoa(ilvl+1) + "."
 					}
-				}
-			}
-			var label, fullLabel string
-			if lvl.PictureBullet != nil && (lvl.Format == "" || lvl.Format == "bullet") {
-				label = ""
-			} else if lvl.Format == "bullet" {
-				label = docxNormalizeBullet(lvl.Text, lvl.FontFamily)
-			} else {
-				tmpl := lvl.Text
-				if tmpl == "" && lvl.Format != "none" {
-					tmpl = "%" + strconv.Itoa(ilvl+1) + "."
-				}
-				hasParentRef := false
-				for k := 0; k < 9; k++ {
-					tok := "%" + strconv.Itoa(k+1)
-					if !strings.Contains(tmpl, tok) {
-						continue
-					}
-					if k < ilvl {
-						hasParentRef = true
-					}
-					kLvl, kStart, _ := resolveLvl(ld, k)
-					kk := counterKey(ld, k)
-					kCnts := counters[kk]
-					kSt := started[kk]
-					val := kCnts[k]
-					if !kSt[k] {
-						val = kStart
-					}
-					fmtName := "decimal"
-					if lvl.IsLegal && k < ilvl {
-						fmtName = "decimal"
-					} else if kLvl != nil && kLvl.Format != "" {
-						fmtName = kLvl.Format
-					}
-					tmpl = strings.ReplaceAll(tmpl, tok, docxFormatNumberExt(fmtName, val))
-				}
-				label = tmpl
-				fullLabel = label
-				if ilvl > 0 && !hasParentRef && lvl.Format != "none" {
-					var fb strings.Builder
-					for k := 0; k < ilvl; k++ {
+					hasParentRef := false
+					for k := 0; k < 9; k++ {
+						tok := "%" + strconv.Itoa(k+1)
+						if !strings.Contains(tmpl, tok) {
+							continue
+						}
+						if k < ilvl {
+							hasParentRef = true
+						}
 						kLvl, kStart, _ := resolveLvl(ld, k)
 						kk := counterKey(ld, k)
 						kCnts := counters[kk]
 						kSt := started[kk]
-						if !kSt[k] {
-							continue
-						}
 						val := kCnts[k]
-						if val == 0 {
+						if !kSt[k] {
 							val = kStart
 						}
 						fmtName := "decimal"
-						if lvl.IsLegal {
+						if lvl.IsLegal && k < ilvl {
 							fmtName = "decimal"
 						} else if kLvl != nil && kLvl.Format != "" {
 							fmtName = kLvl.Format
 						}
-						fb.WriteString(docxFormatNumberExt(fmtName, val))
-						fb.WriteByte('.')
+						tmpl = strings.ReplaceAll(tmpl, tok, docxFormatNumberExt(fmtName, val))
 					}
-					if fb.Len() > 0 {
-						fb.WriteString(label)
-						fullLabel = fb.String()
+					label = tmpl
+					fullLabel = label
+					if ilvl > 0 && !hasParentRef && lvl.Format != "none" {
+						var fb strings.Builder
+						for k := 0; k < ilvl; k++ {
+							kLvl, kStart, _ := resolveLvl(ld, k)
+							kk := counterKey(ld, k)
+							kCnts := counters[kk]
+							kSt := started[kk]
+							if !kSt[k] {
+								continue
+							}
+							val := kCnts[k]
+							if val == 0 {
+								val = kStart
+							}
+							fmtName := "decimal"
+							if lvl.IsLegal {
+								fmtName = "decimal"
+							} else if kLvl != nil && kLvl.Format != "" {
+								fmtName = kLvl.Format
+							}
+							fb.WriteString(docxFormatNumberExt(fmtName, val))
+							fb.WriteByte('.')
+						}
+						if fb.Len() > 0 {
+							fb.WriteString(label)
+							fullLabel = fb.String()
+						}
 					}
 				}
-			}
-			p.ListLabel = label
-			if fullLabel != "" {
-				p.FullListLabel = fullLabel
-			} else {
-				p.FullListLabel = label
-			}
-			if lvl.Suffix != "" {
-				p.ListSuffix = lvl.Suffix
-			}
-			if lvl.Align != "" {
-				p.ListAlign = lvl.Align
-			}
-			*updated++
-		case "table":
-			if blks[bi].Table != nil {
-				for ri := range blks[bi].Table.Rows {
-					for ci := range blks[bi].Table.Rows[ri].Cells {
-						docxRefreshBlocksListLabels(blks[bi].Table.Rows[ri].Cells[ci].Blocks, listByID, counters, started, updated)
+				p.ListLabel = label
+				if fullLabel != "" {
+					p.FullListLabel = fullLabel
+				} else {
+					p.FullListLabel = label
+				}
+				if lvl.Suffix != "" {
+					p.ListSuffix = lvl.Suffix
+				}
+				if lvl.Align != "" {
+					p.ListAlign = lvl.Align
+				}
+				*updated++
+			case "table":
+				if curBlks[bi].Table != nil {
+					for ri := range curBlks[bi].Table.Rows {
+						for ci := range curBlks[bi].Table.Rows[ri].Cells {
+							walk(curBlks[bi].Table.Rows[ri].Cells[ci].Blocks)
+						}
 					}
 				}
-			}
-		case "sdt":
-			if blks[bi].SDT != nil {
-				docxRefreshBlocksListLabels(blks[bi].SDT.Blocks, listByID, counters, started, updated)
+			case "sdt":
+				if curBlks[bi].SDT != nil {
+					walk(curBlks[bi].SDT.Blocks)
+				}
 			}
 		}
 	}
+	walk(blks)
 }
 
 // parseGlossaryDocument 从word/glossary/document.xml解析全部结构化构建基块条目

@@ -722,7 +722,7 @@ type SlideComment struct {
 	origParasSnap   string
 }
 
-// SlideTransition 表示幻灯片切换效果（支持标准ECMA-376切换、p14/p15/p159平滑Morph与预设切换、全量方向/辐条/黑场/分割/缩放/碎纸/棱镜参数与切换音效）
+// SlideTransition 表示幻灯片切换效果（支持标准ECMA-376切换、p14/p15/p159平滑Morph与预设切换、全量方向/辐条/黑场/分割/缩放/碎纸/棱镜参数与切换音效），RawXML用于未修改时无损透传
 type SlideTransition struct {
 	Type            string
 	Preset          string
@@ -744,10 +744,9 @@ type SlideTransition struct {
 	SoundFormat     string
 	LoopSound       bool
 	EndSound        bool
-	// RawXML 保存原始幻灯片切换XML字节以供未修改时原样透传与高级原始XML扩展
-	RawXML   []byte
-	rawSnap  string
-	soundRID string
+	RawXML          []byte
+	rawSnap         string
+	soundRID        string
 }
 
 // pptxDirectFontState 保存内存直连渲染复用的并发安全字体目录缓存状态
@@ -806,7 +805,7 @@ type Presentation struct {
 	extParts                            map[string]OPCPart
 }
 
-// Slide 表示演示文稿中的单张幻灯片
+// Slide 表示演示文稿中的单张幻灯片，TimingRawXML与ControlsXML分别保存原始动画计时与ActiveX控件XML以供无损透传
 type Slide struct {
 	Name                            string
 	LayoutName                      string
@@ -829,50 +828,48 @@ type Slide struct {
 	Animations                      []SlideAnimation
 	TimingRoot                      *SlideTimeNode
 	BuildList                       []SlideBuildEntry
-	// TimingRawXML 保存原始<p:timing>动画与计时XML字节以供原样透传与高级原始XML扩展
-	TimingRawXML []byte
-	// ControlsXML 保存原始<p:cSld>/<p:controls>ActiveX控件XML字节以供无损透传
-	ControlsXML           []byte
-	Background            *ScenePaint
-	BackgroundRef         *SlideBackgroundRef
-	BackgroundImage       []byte
-	BackgroundImageFormat string
-	BackgroundCrop        gfxgo.Rect
-	BackgroundTile        bool
-	BackgroundEffects     *SceneEffects
-	Elements              []*SlideElement
-	layoutRef             *SlideLayout
-	layoutPath            string
-	srcPartPath           string
-	jumpPartPath          string
-	notesPartPath         string
-	notesRawXML           []byte
-	notesRawRels          []opcRel
-	notesRawParts         map[string]OPCPart
-	notesSnap             string
-	notesElemsSnap        [32]byte
-	notesBgSnap           [32]byte
-	hasNotesCustomSnap    bool
-	timingRels            []opcRel
-	timingParts           map[string]OPCPart
-	controlsRels          []opcRel
-	controlsParts         map[string]OPCPart
-	controlsSubRels       map[string][]opcRel
-	extLstXML             []byte
-	cSldExtLstXML         []byte
-	extRels               []opcRel
-	extParts              map[string]OPCPart
-	creationID            string
-	rootNS                map[string]string
-	origAnimSnap          string
-	origSnap              [32]byte
-	hasOrigSnap           bool
-	origSlideIdx          int
-	hasOrigSlideIdx       bool
-	owner                 *Presentation
+	TimingRawXML                    []byte
+	ControlsXML                     []byte
+	Background                      *ScenePaint
+	BackgroundRef                   *SlideBackgroundRef
+	BackgroundImage                 []byte
+	BackgroundImageFormat           string
+	BackgroundCrop                  gfxgo.Rect
+	BackgroundTile                  bool
+	BackgroundEffects               *SceneEffects
+	Elements                        []*SlideElement
+	layoutRef                       *SlideLayout
+	layoutPath                      string
+	srcPartPath                     string
+	jumpPartPath                    string
+	notesPartPath                   string
+	notesRawXML                     []byte
+	notesRawRels                    []opcRel
+	notesRawParts                   map[string]OPCPart
+	notesSnap                       string
+	notesElemsSnap                  [32]byte
+	notesBgSnap                     [32]byte
+	hasNotesCustomSnap              bool
+	timingRels                      []opcRel
+	timingParts                     map[string]OPCPart
+	controlsRels                    []opcRel
+	controlsParts                   map[string]OPCPart
+	controlsSubRels                 map[string][]opcRel
+	extLstXML                       []byte
+	cSldExtLstXML                   []byte
+	extRels                         []opcRel
+	extParts                        map[string]OPCPart
+	creationID                      string
+	rootNS                          map[string]string
+	origAnimSnap                    string
+	origSnap                        [32]byte
+	hasOrigSnap                     bool
+	origSlideIdx                    int
+	hasOrigSlideIdx                 bool
+	owner                           *Presentation
 }
 
-// SlideElement 表示幻灯片中的矢量形状、文本框、图像、表格、图表、SmartArt、OLE、未知图形框架或组合元素
+// SlideElement 表示幻灯片中的矢量形状、文本框、图像、表格、图表、SmartArt、OLE、未知图形框架或组合元素，RawGraphicXML用于无损透传未知扩展图形框架
 type SlideElement struct {
 	ShapeID                     uint32
 	Kind                        string
@@ -954,20 +951,19 @@ type SlideElement struct {
 	Chart                       *Chart
 	SmartArt                    *SmartArtParts
 	Media                       *SlideMedia
-	// RawGraphicXML 保存原始<p:graphicFrame>、<p:contentPart>或现代扩展图形XML字节以供无损往返
-	RawGraphicXML       []byte
-	Children            []SlideElement
-	rawRels             []opcRel
-	rawParts            map[string]OPCPart
-	extLstXML           []byte
-	srcPartPath         string
-	oleFallbackElems    []SceneElement
-	gradFlip            string
-	hasXMLAutofitScale  bool
-	hasExplicitLnSpcRed bool
-	xmlParasTextSnap    string
-	spTreeOrder         int
-	hasSpTreeOrder      bool
+	RawGraphicXML               []byte
+	Children                    []SlideElement
+	rawRels                     []opcRel
+	rawParts                    map[string]OPCPart
+	extLstXML                   []byte
+	srcPartPath                 string
+	oleFallbackElems            []SceneElement
+	gradFlip                    string
+	hasXMLAutofitScale          bool
+	hasExplicitLnSpcRed         bool
+	xmlParasTextSnap            string
+	spTreeOrder                 int
+	hasSpTreeOrder              bool
 }
 
 // SlideTextMatch 表示幻灯片跨Run文本搜索命中的位置与片段，SlideIndex、ElementIndex与ParagraphIndex均为0基索引（单张Slide.FindText调用时SlideIndex为0，演讲者备注场景下ElementIndex为-1）

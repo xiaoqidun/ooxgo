@@ -109,6 +109,7 @@ type htmlL10n struct {
 	slideNotesFmt    string
 	notesSuffix      string
 	attachmentAction string
+	sparklineLabel   string
 }
 
 // htmlNamedPageSize 保存按页面尺寸去重后的CSS命名@page规则参数
@@ -548,6 +549,7 @@ func htmlStringsForLang(lang string) htmlL10n {
 			slideNotesFmt:    "第%d页备注",
 			notesSuffix:      "（备注）",
 			attachmentAction: "下载",
+			sparklineLabel:   "迷你图",
 		}
 	}
 	return htmlL10n{
@@ -570,6 +572,7 @@ func htmlStringsForLang(lang string) htmlL10n {
 		slideNotesFmt:    "Slide %d Notes",
 		notesSuffix:      " (Notes)",
 		attachmentAction: "Download",
+		sparklineLabel:   "Sparkline",
 	}
 }
 
@@ -2448,7 +2451,7 @@ func htmlWriteDocumentCoreWithMedia(ctx context.Context, scenes []*PageScene, me
 			_, _ = bw.WriteString(`.oox-toggle{position:fixed;bottom:10px;left:10px;z-index:30;width:32px;height:32px;border-radius:8px;border:1px solid var(--border);background:var(--glass);backdrop-filter:blur(10px);color:var(--ink);display:none;align-items:center;justify-content:center;cursor:pointer;opacity:.85;transition:opacity .22s,box-shadow .15s}.oox-toggle.show{display:inline-flex}.oox-toggle.idle{opacity:0;pointer-events:none}.oox-toggle:hover,.oox-toggle:focus-visible{opacity:1;pointer-events:auto;box-shadow:0 4px 12px rgba(15,23,42,.1)}`)
 			_, _ = bw.WriteString(`.oox-backdrop{position:fixed;inset:0;z-index:35;background:rgba(15,23,42,.16);opacity:0;pointer-events:none;transition:opacity .18s}.oox-backdrop.open{opacity:1;pointer-events:auto}`)
 			_, _ = bw.WriteString(`.oox-pill{position:fixed;right:10px;bottom:10px;z-index:25;padding:3px 9px;border-radius:999px;border:1px solid var(--border);background:var(--glass);backdrop-filter:blur(10px);color:var(--muted);font-size:11.5px;font-variant-numeric:tabular-nums;white-space:nowrap;opacity:0;pointer-events:none;transition:opacity .22s}.oox-pill.show{opacity:1}`)
-			_, _ = bw.WriteString(`@media(max-width:1040px){.oox-side{position:fixed;top:0;left:0;bottom:0;height:auto;z-index:40;width:min(248px,80vw);min-width:0;background:var(--glass);backdrop-filter:blur(18px);border-right:1px solid var(--border);box-shadow:8px 0 30px rgba(15,23,42,.12);transform:translateX(-100%);opacity:1;padding:8px;overflow:auto;pointer-events:auto}.oox-side.collapsed{width:min(248px,80vw);min-width:0;padding:8px;border-right-width:1px;opacity:1;overflow:auto;pointer-events:auto}.oox-side.open{transform:translateX(0)}.oox-toggle{display:inline-flex}}`)
+			_, _ = bw.WriteString(`@media(max-width:1040px){.oox-side{position:fixed;top:0;left:0;bottom:0;height:auto;z-index:40;width:min(248px,80vw);min-width:0;background:var(--glass);backdrop-filter:blur(18px);border-right:1px solid var(--border);box-shadow:8px 0 30px rgba(15,23,42,.12);transform:translateX(-100%);opacity:1;padding:8px;overflow:auto;pointer-events:auto}.oox-side.collapsed{width:min(248px,80vw);min-width:0;padding:8px;border-right-width:1px;opacity:1;overflow:auto;pointer-events:auto}.oox-side:not(.open){visibility:hidden}.oox-side.open{transform:translateX(0)}.oox-side.open{visibility:visible}.oox-toggle{display:inline-flex}}`)
 			_, _ = bw.WriteString(`html[data-embed="1"] .oox-side,html[data-embed="1"] .oox-toggle,html[data-embed="1"] .oox-pill{display:none!important}`)
 		}
 		pageMaxW := "min(100%,1000px)"
@@ -2650,7 +2653,7 @@ func htmlWriteDocumentCoreWithMedia(ctx context.Context, scenes []*PageScene, me
 		if showOutline {
 			_, _ = bw.WriteString(`</div><div id="ooxPill" class="oox-pill">1 / `)
 			_, _ = bw.WriteString(strconv.Itoa(max(len(rendered), 1)))
-			_, _ = bw.WriteString(`</div><script>(function(){var pages=Array.from(document.querySelectorAll('.oox-page')),b=document.getElementById('ooxToggle'),c=document.getElementById('ooxCollapse'),s=document.getElementById('ooxSide'),k=document.getElementById('ooxBackdrop'),pill=document.getElementById('ooxPill'),links=Array.from(document.querySelectorAll('.oox-ol-item')),mq=window.matchMedia('(max-width:1040px)'),hideT=0,btnT=0;function hideBtn(force){if(!b)return;clearTimeout(btnT);if(!force&&((b.matches&&(b.matches(':hover')||b.matches(':focus-visible')))||(s&&s.classList.contains('open'))))return;b.classList.add('idle');}function wakeBtn(){if(!b)return;b.classList.remove('idle');clearTimeout(btnT);btnT=setTimeout(function(){hideBtn(false);},1200);}function sync(){if(!s)return;if(mq.matches){s.classList.remove('collapsed');if(k)k.classList.toggle('open',s.classList.contains('open'));}else{if(k)k.classList.remove('open');s.classList.remove('open');if(b)b.classList.toggle('show',s.classList.contains('collapsed'));}wakeBtn();}function toggle(f){if(!s)return;if(mq.matches){var v=typeof f==='boolean'?f:!s.classList.contains('open');s.classList.toggle('open',v);}else{var col=typeof f==='boolean'?!f:!s.classList.contains('collapsed');s.classList.toggle('collapsed',col);}sync();}if(b){b.onclick=function(){toggle(true);};b.addEventListener('mouseleave',wakeBtn);b.addEventListener('focus',wakeBtn);}if(c)c.onclick=function(){toggle(false);};if(k)k.onclick=function(){toggle(false);};links.forEach(function(a){a.addEventListener('click',function(){if(mq.matches)toggle(false);});});function setCur(i){if(i<0||i>=pages.length)return;if(pill)pill.textContent=(i+1)+' / '+pages.length;links.forEach(function(a){a.classList.toggle('active',Number(a.getAttribute('data-target-page'))===i);});}document.addEventListener('pointermove',wakeBtn,{passive:true});document.addEventListener('pointerdown',wakeBtn,{passive:true});document.addEventListener('mouseleave',function(){hideBtn(false);});window.addEventListener('blur',function(){hideBtn(true);if(pill){clearTimeout(hideT);pill.classList.remove('show');}});window.addEventListener('scroll',function(){wakeBtn();if(pill&&pages.length>1){pill.classList.add('show');clearTimeout(hideT);hideT=setTimeout(function(){pill.classList.remove('show');},1200);}var mid=window.innerHeight*0.35;pages.forEach(function(p,i){var r=p.getBoundingClientRect();if(r.top<=mid&&r.bottom>mid)setCur(i);});},{passive:true});mq.addEventListener&&mq.addEventListener('change',sync);sync();})();</script>`)
+			_, _ = bw.WriteString(`</div><script>(function(){var pages=Array.from(document.querySelectorAll('.oox-page')),b=document.getElementById('ooxToggle'),c=document.getElementById('ooxCollapse'),s=document.getElementById('ooxSide'),k=document.getElementById('ooxBackdrop'),pill=document.getElementById('ooxPill'),links=Array.from(document.querySelectorAll('.oox-ol-item')),mq=window.matchMedia('(max-width:1040px)'),hideT=0,btnT=0;function hideBtn(force){if(!b)return;clearTimeout(btnT);if(!force&&((b.matches&&(b.matches(':hover')||b.matches(':focus-visible')))||(s&&s.classList.contains('open'))))return;b.classList.add('idle');}function wakeBtn(){if(!b)return;b.classList.remove('idle');clearTimeout(btnT);btnT=setTimeout(function(){hideBtn(false);},1200);}function sync(){if(!s)return;if(mq.matches){s.classList.remove('collapsed');if(k)k.classList.toggle('open',s.classList.contains('open'));}else{if(k)k.classList.remove('open');s.classList.remove('open');if(b)b.classList.toggle('show',s.classList.contains('collapsed'));}var vis=mq.matches?s.classList.contains('open'):!s.classList.contains('collapsed');s.inert=!vis;s.setAttribute('aria-hidden',vis?'false':'true');if(b)b.setAttribute('aria-expanded',vis?'true':'false');if(c)c.setAttribute('aria-expanded',vis?'true':'false');wakeBtn();}function toggle(f){if(!s)return;if(mq.matches){var v=typeof f==='boolean'?f:!s.classList.contains('open');s.classList.toggle('open',v);}else{var col=typeof f==='boolean'?!f:!s.classList.contains('collapsed');s.classList.toggle('collapsed',col);}sync();}if(b){b.onclick=function(){toggle(true);};b.addEventListener('mouseleave',wakeBtn);b.addEventListener('focus',wakeBtn);}if(c)c.onclick=function(){toggle(false);};if(k)k.onclick=function(){toggle(false);};links.forEach(function(a){a.addEventListener('click',function(){if(mq.matches)toggle(false);});});function setCur(i){if(i<0||i>=pages.length)return;if(pill)pill.textContent=(i+1)+' / '+pages.length;links.forEach(function(a){a.classList.toggle('active',Number(a.getAttribute('data-target-page'))===i);});}document.addEventListener('pointermove',wakeBtn,{passive:true});document.addEventListener('pointerdown',wakeBtn,{passive:true});document.addEventListener('mouseleave',function(){hideBtn(false);});document.addEventListener('keydown',function(e){if(e.ctrlKey||e.metaKey||e.altKey)return;if(e.key==='Escape'&&s&&s.classList.contains('open')){var t=e.target;if(t&&(t.isContentEditable||(t.closest&&t.closest('input,textarea,select,[contenteditable="true"]'))))return;e.preventDefault();toggle(false);}});window.addEventListener('blur',function(){hideBtn(true);if(pill){clearTimeout(hideT);pill.classList.remove('show');}});window.addEventListener('scroll',function(){wakeBtn();if(pill&&pages.length>1){pill.classList.add('show');clearTimeout(hideT);hideT=setTimeout(function(){pill.classList.remove('show');},1200);}var mid=window.innerHeight*0.35;pages.forEach(function(p,i){var r=p.getBoundingClientRect();if(r.top<=mid&&r.bottom>mid)setCur(i);});},{passive:true});mq.addEventListener&&mq.addEventListener('change',sync);sync();})();</script>`)
 		}
 	}
 	_, _ = bw.WriteString(`</body></html>`)
@@ -2750,7 +2753,7 @@ func htmlFlowWriteDocumentHeadWithOpts(bw *bufio.Writer, title, lang, gen string
 			_, _ = bw.WriteString(`.oox-shell{height:100%}`)
 		}
 		_, _ = bw.WriteString(`.oox-side{width:240px;min-width:240px;flex-shrink:0;background:var(--surface);border-right:1px solid var(--border);position:sticky;top:0;height:100dvh;padding:8px;overflow:auto;scrollbar-width:thin;display:flex;flex-direction:column;gap:2px;transition:width .18s ease,min-width .18s ease,padding .18s ease,border-width .18s ease,opacity .18s ease}`)
-		_, _ = bw.WriteString(`.oox-side.collapsed{width:0;min-width:0;padding:0;border-right-width:0;opacity:0;overflow:hidden;pointer-events:none}`)
+		_, _ = bw.WriteString(`.oox-side.collapsed{width:0;min-width:0;padding:0;border-right-width:0;opacity:0;visibility:hidden;overflow:hidden;pointer-events:none}`)
 		_, _ = bw.WriteString(`.oox-side-hd{display:flex;align-items:center;justify-content:space-between;padding:0 0 6px 8px;font-size:12px;font-weight:600;color:var(--muted);letter-spacing:.04em}`)
 		_, _ = bw.WriteString(`.oox-icon-btn{width:26px;height:26px;border:none;border-radius:6px;background:transparent;color:var(--muted);display:inline-flex;align-items:center;justify-content:center;cursor:pointer}.oox-icon-btn:hover{background:var(--hover);color:var(--ink)}`)
 		_, _ = bw.WriteString(`.oox-ol-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:1px}.oox-ol-item{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:5px 8px;border-radius:6px;color:var(--muted);text-decoration:none;font-size:13px;line-height:1.45;white-space:nowrap;transition:background .15s,color .15s}.oox-ol-item span:first-child{overflow:hidden;text-overflow:ellipsis}.oox-ol-item:hover,.oox-ol-item.active{background:var(--soft);color:var(--ink)}.oox-ol-pg{font-size:11px;opacity:.6;font-variant-numeric:tabular-nums}`)
@@ -2843,7 +2846,7 @@ func htmlFlowWriteDocumentHeadWithOpts(bw *bufio.Writer, title, lang, gen string
 		_, _ = bw.WriteString(`.oox-page-break{height:0;margin:2em 0;border:none;border-top:1px dashed var(--border)}`)
 	}
 	if showOutline {
-		_, _ = bw.WriteString(`@media(max-width:1040px){.oox-side{position:fixed;top:0;left:0;bottom:0;height:auto;z-index:40;width:min(248px,80vw);min-width:0;background:var(--glass);backdrop-filter:blur(18px);border-right:1px solid var(--border);box-shadow:8px 0 30px rgba(15,23,42,.12);transform:translateX(-100%);opacity:1;padding:8px;overflow:auto;pointer-events:auto}.oox-side.collapsed{width:min(248px,80vw);min-width:0;padding:8px;border-right-width:1px;opacity:1;overflow:auto;pointer-events:auto}.oox-side.open{transform:translateX(0)}.oox-toggle{display:inline-flex}`)
+		_, _ = bw.WriteString(`@media(max-width:1040px){.oox-side{position:fixed;top:0;left:0;bottom:0;height:auto;z-index:40;width:min(248px,80vw);min-width:0;background:var(--glass);backdrop-filter:blur(18px);border-right:1px solid var(--border);box-shadow:8px 0 30px rgba(15,23,42,.12);transform:translateX(-100%);opacity:1;padding:8px;overflow:auto;pointer-events:auto}.oox-side.collapsed{width:min(248px,80vw);min-width:0;padding:8px;border-right-width:1px;opacity:1;overflow:auto;pointer-events:auto}.oox-side:not(.open){visibility:hidden}.oox-side.open{transform:translateX(0)}.oox-side.open{visibility:visible}.oox-toggle{display:inline-flex}`)
 		if !feats.isPureSheet && !feats.hasSheetTabs {
 			_, _ = bw.WriteString(`.oox-flow-wrap{padding:14px 16px 32px}`)
 		}
@@ -2866,13 +2869,17 @@ func htmlFlowWriteDocumentHeadWithOpts(bw *bufio.Writer, title, lang, gen string
 	if showOutline {
 		_, _ = bw.WriteString(`<button id="ooxToggle" class="oox-toggle" type="button" title="`)
 		_, _ = bw.WriteString(html.EscapeString(l10n.expandBtn))
-		_, _ = bw.WriteString(`">`)
+		_, _ = bw.WriteString(`" aria-label="`)
+		_, _ = bw.WriteString(html.EscapeString(l10n.expandBtn))
+		_, _ = bw.WriteString(`" aria-expanded="false" aria-controls="ooxSide">`)
 		_, _ = bw.WriteString(htmlIconSide)
 		_, _ = bw.WriteString(`</button><div id="ooxBackdrop" class="oox-backdrop"></div><div class="oox-shell"><aside id="ooxSide" class="oox-side"><div class="oox-side-hd"><span>`)
 		_, _ = bw.WriteString(html.EscapeString(l10n.outlineBtn))
 		_, _ = bw.WriteString(`</span><button id="ooxCollapse" class="oox-icon-btn" type="button" title="`)
 		_, _ = bw.WriteString(html.EscapeString(l10n.collapseBtn))
-		_, _ = bw.WriteString(`">`)
+		_, _ = bw.WriteString(`" aria-label="`)
+		_, _ = bw.WriteString(html.EscapeString(l10n.collapseBtn))
+		_, _ = bw.WriteString(`" aria-expanded="true" aria-controls="ooxSide">`)
 		_, _ = bw.WriteString(htmlIconSide)
 		_, _ = bw.WriteString(`</button></div><ul class="oox-ol-list">`)
 		for _, node := range outlines {
@@ -2898,11 +2905,11 @@ func htmlFlowWriteDocumentHeadWithOpts(bw *bufio.Writer, title, lang, gen string
 func htmlFlowWriteDocumentTailWithOpts(bw *bufio.Writer, hasOutline, hasSheetTabs, hasSheetLinks bool) {
 	_, _ = bw.WriteString(`</article></main>`)
 	if hasOutline {
-		_, _ = bw.WriteString(`</div><script>(function(){var b=document.getElementById('ooxToggle'),c=document.getElementById('ooxCollapse'),s=document.getElementById('ooxSide'),k=document.getElementById('ooxBackdrop'),links=Array.from(document.querySelectorAll('.oox-ol-item')),mq=window.matchMedia('(max-width:1040px)'),btnT=0;function hideBtn(force){if(!b)return;clearTimeout(btnT);if(!force&&((b.matches&&(b.matches(':hover')||b.matches(':focus-visible')))||(s&&s.classList.contains('open'))))return;b.classList.add('idle');}function wakeBtn(){if(!b)return;b.classList.remove('idle');clearTimeout(btnT);btnT=setTimeout(function(){hideBtn(false);},1200);}function sync(){if(!s)return;if(mq.matches){s.classList.remove('collapsed');if(k)k.classList.toggle('open',s.classList.contains('open'));}else{if(k)k.classList.remove('open');s.classList.remove('open');if(b)b.classList.toggle('show',s.classList.contains('collapsed'));}wakeBtn();}function toggle(f){if(!s)return;if(mq.matches){var v=typeof f==='boolean'?f:!s.classList.contains('open');s.classList.toggle('open',v);}else{var col=typeof f==='boolean'?!f:!s.classList.contains('collapsed');s.classList.toggle('collapsed',col);}sync();}if(b){b.onclick=function(){toggle(true);};b.addEventListener('mouseleave',wakeBtn);b.addEventListener('focus',wakeBtn);}if(c)c.onclick=function(){toggle(false);};if(k)k.onclick=function(){toggle(false);};links.forEach(function(a){a.addEventListener('click',function(){links.forEach(function(x){x.classList.remove('active');});a.classList.add('active');`)
+		_, _ = bw.WriteString(`</div><script>(function(){var b=document.getElementById('ooxToggle'),c=document.getElementById('ooxCollapse'),s=document.getElementById('ooxSide'),k=document.getElementById('ooxBackdrop'),links=Array.from(document.querySelectorAll('.oox-ol-item')),mq=window.matchMedia('(max-width:1040px)'),btnT=0;function hideBtn(force){if(!b)return;clearTimeout(btnT);if(!force&&((b.matches&&(b.matches(':hover')||b.matches(':focus-visible')))||(s&&s.classList.contains('open'))))return;b.classList.add('idle');}function wakeBtn(){if(!b)return;b.classList.remove('idle');clearTimeout(btnT);btnT=setTimeout(function(){hideBtn(false);},1200);}function sync(){if(!s)return;if(mq.matches){s.classList.remove('collapsed');if(k)k.classList.toggle('open',s.classList.contains('open'));}else{if(k)k.classList.remove('open');s.classList.remove('open');if(b)b.classList.toggle('show',s.classList.contains('collapsed'));}var vis=mq.matches?s.classList.contains('open'):!s.classList.contains('collapsed');s.inert=!vis;s.setAttribute('aria-hidden',vis?'false':'true');if(b)b.setAttribute('aria-expanded',vis?'true':'false');if(c)c.setAttribute('aria-expanded',vis?'true':'false');wakeBtn();}function toggle(f){if(!s)return;if(mq.matches){var v=typeof f==='boolean'?f:!s.classList.contains('open');s.classList.toggle('open',v);}else{var col=typeof f==='boolean'?!f:!s.classList.contains('collapsed');s.classList.toggle('collapsed',col);}sync();}if(b){b.onclick=function(){toggle(true);};b.addEventListener('mouseleave',wakeBtn);b.addEventListener('focus',wakeBtn);}if(c)c.onclick=function(){toggle(false);};if(k)k.onclick=function(){toggle(false);};links.forEach(function(a){a.addEventListener('click',function(){links.forEach(function(x){x.classList.remove('active');});a.classList.add('active');`)
 		if hasSheetTabs {
 			_, _ = bw.WriteString(`var href=a.getAttribute('href')||'';if(href.indexOf('#sheet-')===0){var idx=Number(href.slice(7))-1;var r=document.getElementById('ooxSheet'+idx);if(r)r.checked=true;}`)
 		}
-		_, _ = bw.WriteString(`if(mq.matches)toggle(false);});});document.addEventListener('pointermove',wakeBtn,{passive:true});document.addEventListener('pointerdown',wakeBtn,{passive:true});document.addEventListener('mouseleave',function(){hideBtn(false);});window.addEventListener('blur',function(){hideBtn(true);});window.addEventListener('scroll',wakeBtn,{passive:true});mq.addEventListener&&mq.addEventListener('change',sync);sync();})();</script>`)
+		_, _ = bw.WriteString(`if(mq.matches)toggle(false);});});document.addEventListener('pointermove',wakeBtn,{passive:true});document.addEventListener('pointerdown',wakeBtn,{passive:true});document.addEventListener('mouseleave',function(){hideBtn(false);});document.addEventListener('keydown',function(e){if(e.ctrlKey||e.metaKey||e.altKey)return;if(e.key==='Escape'&&s&&s.classList.contains('open')){var t=e.target;if(t&&(t.isContentEditable||(t.closest&&t.closest('input,textarea,select,[contenteditable="true"]'))))return;e.preventDefault();toggle(false);}});window.addEventListener('blur',function(){hideBtn(true);});window.addEventListener('scroll',wakeBtn,{passive:true});mq.addEventListener&&mq.addEventListener('change',sync);sync();})();</script>`)
 	}
 	if hasSheetTabs && hasSheetLinks {
 		_, _ = bw.WriteString(`<script>(function(){document.addEventListener('click',function(e){var a=e.target&&e.target.closest?e.target.closest('a[data-sheet-target]'):null;if(!a)return;var idx=a.getAttribute('data-sheet-target');var r=document.getElementById('ooxSheet'+idx);if(r)r.checked=true;var href=a.getAttribute('href')||'';if(href.charAt(0)==='#'){var el=document.getElementById(href.slice(1));if(el)setTimeout(function(){el.scrollIntoView({block:'center',inline:'nearest'});},0);}});})();</script>`)
@@ -8292,9 +8299,9 @@ func htmlWriteXLSXHeaderFooter(ctx context.Context, dst *bufio.Writer, tag, cls,
 }
 
 // htmlRenderSparklineInlineSVG 将单条Excel迷你图数值序列渲染为轻量自包含内联SVG
-// 入参: grp 所属迷你图组样式配置, vals 数据值切片, valid 对应位置是否有效
+// 入参: grp 所属迷你图组样式配置, vals 数据值切片, valid 对应位置是否有效, label 本地化无障碍标签文案
 // 返回: string 内联SVG字符串，无有效数据时返回空串
-func htmlRenderSparklineInlineSVG(grp SparklineGroup, vals []float64, valid []bool) string {
+func htmlRenderSparklineInlineSVG(grp SparklineGroup, vals []float64, valid []bool, label string) string {
 	n := len(vals)
 	if n == 0 {
 		return ""
@@ -8388,8 +8395,13 @@ func htmlRenderSparklineInlineSVG(grp SparklineGroup, vals []float64, valid []bo
 		}
 		return padX + (float64(idx)/float64(n-1))*plotW
 	}
+	if label == "" {
+		label = "Sparkline"
+	}
 	var sb strings.Builder
-	sb.WriteString(`<svg class="oox-sparkline" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 24" width="80" height="24" role="img" aria-label="sparkline">`)
+	sb.WriteString(`<svg class="oox-sparkline" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 24" width="80" height="24" role="img" aria-label="`)
+	sb.WriteString(html.EscapeString(label))
+	sb.WriteString(`">`)
 	zeroY := mapY(0)
 	if grp.DisplayXAxis || (minV < 0 && maxV > 0) {
 		fmt.Fprintf(&sb, `<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="%s" stroke-width="0.6"/>`, padX, zeroY, w-padX, zeroY, axHex)
@@ -9751,7 +9763,7 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 					}
 					if spEntry, hasSp := sparklineAt[[2]int{r, c}]; hasSp {
 						sVals, sValid := xlsxCollectSparklineValuesOpts(spEntry.sp.Formula, sh, wb.Sheets, si, wb.DefinedNames, spEntry.grp.DisplayHidden)
-						if spSVG := htmlRenderSparklineInlineSVG(spEntry.grp, sVals, sValid); spSVG != "" {
+						if spSVG := htmlRenderSparklineInlineSVG(spEntry.grp, sVals, sValid, l10n.sparklineLabel); spSVG != "" {
 							feats.hasSparkline = true
 							_, _ = bodyW.WriteString(spSVG)
 						}

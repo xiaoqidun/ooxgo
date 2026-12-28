@@ -32,77 +32,75 @@ import (
 
 // TIFF压缩算法、色彩空间、预测器、Tag编号与IFD防护上限常量
 const (
-	tiffCompNone               = 1
-	tiffCompCCITTRLE           = 2
-	tiffCompCCITTGroup3        = 3
-	tiffCompCCITTGroup4        = 4
-	tiffCompLZW                = 5
-	tiffCompJPEG               = 7
-	tiffCompDeflate            = 8
-	tiffCompOldDeflate         = 32946
-	tiffCompPackBits           = 32773
-	tiffPhotoWhiteIsZero       = 0
-	tiffPhotoBlackIsZero       = 1
-	tiffPhotoRGB               = 2
-	tiffPhotoPalette           = 3
-	tiffPhotoCMYK              = 5
-	tiffPhotoYCbCr             = 6
-	tiffPlanarChunky           = 1
-	tiffPlanarSeparate         = 2
-	tiffPredNone               = 1
-	tiffPredHorizontal         = 2
-	tiffTagSubfileType         = 254
-	tiffTagImageWidth          = 256
-	tiffTagImageLength         = 257
-	tiffTagBitsPerSample       = 258
-	tiffTagCompression         = 259
-	tiffTagPhotometric         = 262
-	tiffTagFillOrder           = 266
-	tiffTagStripOffsets        = 273
-	tiffTagOrientation         = 274
-	tiffTagSamplesPerPix       = 277
-	tiffTagRowsPerStrip        = 278
-	tiffTagStripCounts         = 279
-	tiffTagXResolution         = 282
-	tiffTagYResolution         = 283
-	tiffTagPlanarConfig        = 284
-	tiffTagT4Options           = 292
-	tiffTagT6Options           = 293
-	tiffTagResUnit             = 296
-	tiffTagPredictor           = 317
-	tiffTagColorMap            = 320
-	tiffTagTileWidth           = 322
-	tiffTagTileLength          = 323
-	tiffTagTileOffsets         = 324
-	tiffTagTileCounts          = 325
-	tiffTagExtraSamples        = 338
-	tiffTagJPEGTables          = 347
-	tiffTagYCbCrCoeffs         = 529
-	tiffTagYCbCrSubSampling    = 530
-	tiffTagYCbCrPositioning    = 531
-	tiffTagReferenceBlackWhite = 532
-	ccittSymInternal           = -1
-	ccittSymZeroPrefix         = -2
-	ccittSymEOL                = -3
-	ccittSymEOF                = -4
-	ccittModePass              = 0
-	ccittModeHoriz             = 1
-	ccittModeV0                = 2
-	ccittModeVR1               = 3
-	ccittModeVR2               = 4
-	ccittModeVR3               = 5
-	ccittModeVL1               = 6
-	ccittModeVL2               = 7
-	ccittModeVL3               = 8
-	maxTIFFIFDCount            = 1024
-	maxTIFFEntryCount          = 65536
-	maxTIFFTotalEntries        = 65536
-	maxTIFFColorMapEntries     = 196608
-	maxTIFFArrayElems          = 1 << 20
-	maxTIFFTotalArrayElems     = 2 << 20
-	maxTIFFSamplesPerPix       = 64
-	maxTIFFTilePixels          = uint64(16) << 20
-	maxTIFFTileBytes           = uint64(64) << 20
+	tiffCompNone            = 1
+	tiffCompCCITTRLE        = 2
+	tiffCompCCITTGroup3     = 3
+	tiffCompCCITTGroup4     = 4
+	tiffCompLZW             = 5
+	tiffCompJPEG            = 7
+	tiffCompDeflate         = 8
+	tiffCompOldDeflate      = 32946
+	tiffCompPackBits        = 32773
+	tiffPhotoWhiteIsZero    = 0
+	tiffPhotoBlackIsZero    = 1
+	tiffPhotoRGB            = 2
+	tiffPhotoPalette        = 3
+	tiffPhotoCMYK           = 5
+	tiffPhotoYCbCr          = 6
+	tiffPlanarChunky        = 1
+	tiffPlanarSeparate      = 2
+	tiffPredNone            = 1
+	tiffPredHorizontal      = 2
+	tiffTagSubfileType      = 254
+	tiffTagImageWidth       = 256
+	tiffTagImageLength      = 257
+	tiffTagBitsPerSample    = 258
+	tiffTagCompression      = 259
+	tiffTagPhotometric      = 262
+	tiffTagFillOrder        = 266
+	tiffTagStripOffsets     = 273
+	tiffTagOrientation      = 274
+	tiffTagSamplesPerPix    = 277
+	tiffTagRowsPerStrip     = 278
+	tiffTagStripCounts      = 279
+	tiffTagXResolution      = 282
+	tiffTagYResolution      = 283
+	tiffTagPlanarConfig     = 284
+	tiffTagT4Options        = 292
+	tiffTagT6Options        = 293
+	tiffTagResUnit          = 296
+	tiffTagPredictor        = 317
+	tiffTagColorMap         = 320
+	tiffTagTileWidth        = 322
+	tiffTagTileLength       = 323
+	tiffTagTileOffsets      = 324
+	tiffTagTileCounts       = 325
+	tiffTagExtraSamples     = 338
+	tiffTagJPEGTables       = 347
+	tiffTagYCbCrCoeffs      = 529
+	tiffTagYCbCrSubSampling = 530
+	ccittSymInternal        = -1
+	ccittSymZeroPrefix      = -2
+	ccittSymEOL             = -3
+	ccittSymEOF             = -4
+	ccittModePass           = 0
+	ccittModeHoriz          = 1
+	ccittModeV0             = 2
+	ccittModeVR1            = 3
+	ccittModeVR2            = 4
+	ccittModeVR3            = 5
+	ccittModeVL1            = 6
+	ccittModeVL2            = 7
+	ccittModeVL3            = 8
+	maxTIFFIFDCount         = 1024
+	maxTIFFEntryCount       = 65536
+	maxTIFFTotalEntries     = 65536
+	maxTIFFColorMapEntries  = 196608
+	maxTIFFArrayElems       = 1 << 20
+	maxTIFFTotalArrayElems  = 2 << 20
+	maxTIFFSamplesPerPix    = 64
+	maxTIFFTilePixels       = uint64(16) << 20
+	maxTIFFTileBytes        = uint64(64) << 20
 )
 
 // tiffFieldTypeSize与CCITT霍夫曼解码树表定义
@@ -446,10 +444,6 @@ func tiffKnownTagBit(tag uint16) uint32 {
 		return 1 << 26
 	case tiffTagYCbCrSubSampling:
 		return 1 << 27
-	case tiffTagYCbCrPositioning:
-		return 1 << 28
-	case tiffTagReferenceBlackWhite:
-		return 1 << 29
 	default:
 		return 0
 	}
@@ -1333,13 +1327,20 @@ func mergeTIFFJPEGStream(tables, src []byte) []byte {
 }
 
 // decodeTIFFJPEGChunk 解码JPEG-in-TIFF(Compression 7)条带或瓦片为标准8位交错像素字节
-// 入参: dir 已解析的TIFF图像目录, src 压缩JPEG载荷切片, chunkW 块像素宽度, chunkH 块像素高度, samplesPerPlane 单平面每像素通道数
-// 返回: []byte 解码后的8位像素缓冲, error JPEG解码错误
-func decodeTIFFJPEGChunk(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerPlane int) ([]byte, error) {
+// 入参: dir 已解析的TIFF图像目录, src 压缩JPEG载荷切片, chunkW 块像素宽度, chunkH 块像素高度, samplesPerPlane 单平面每像素通道数, lim 规范化后的资源上限
+// 返回: []byte 解码后的8位像素缓冲, error JPEG解码或超限错误
+func decodeTIFFJPEGChunk(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerPlane int, lim resolvedLimits) ([]byte, error) {
 	if chunkW <= 0 || chunkH <= 0 || samplesPerPlane <= 0 {
 		return nil, fmt.Errorf("invalid tiff jpeg chunk dimensions")
 	}
 	stream := mergeTIFFJPEGStream(dir.jpegTables, src)
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(stream))
+	if err != nil {
+		return nil, err
+	}
+	if err := checkDecodeDimensionsWithLimits(cfg.Width, cfg.Height, lim); err != nil {
+		return nil, err
+	}
 	img, err := jpeg.Decode(bytes.NewReader(stream))
 	if err != nil {
 		return nil, err
@@ -1366,6 +1367,31 @@ func decodeTIFFJPEGChunk(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerPla
 			}
 		}
 		return out, nil
+	case 2:
+		if g, ok := img.(*stdimg.Gray); ok {
+			for y := 0; y < copyH; y++ {
+				srcRow := g.Pix[y*g.Stride:]
+				dstRow := out[y*rowStride:]
+				for x := 0; x < copyW; x++ {
+					o := x * 2
+					dstRow[o] = srcRow[x]
+					dstRow[o+1] = 255
+				}
+			}
+			return out, nil
+		}
+		for y := 0; y < copyH; y++ {
+			dstRow := out[y*rowStride:]
+			for x := 0; x < copyW; x++ {
+				c := img.At(b.Min.X+x, b.Min.Y+y)
+				gc := color.GrayModel.Convert(c).(color.Gray)
+				_, _, _, a := c.RGBA()
+				o := x * 2
+				dstRow[o] = gc.Y
+				dstRow[o+1] = uint8(a >> 8)
+			}
+		}
+		return out, nil
 	case 4:
 		if dir.photometric == tiffPhotoCMYK {
 			if cm, ok := img.(*stdimg.CMYK); ok {
@@ -1386,6 +1412,9 @@ func decodeTIFFJPEGChunk(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerPla
 		}
 		return out, nil
 	default:
+		if samplesPerPlane < 3 {
+			return nil, fmt.Errorf("unsupported tiff jpeg samples per plane %d", samplesPerPlane)
+		}
 		if yc, ok := img.(*stdimg.YCbCr); ok {
 			for y := 0; y < copyH; y++ {
 				dstRow := out[y*rowStride:]
@@ -1542,9 +1571,9 @@ func upsampleTIFFChromaPlane(raw []byte, subW, subH, chunkW, chunkH, sh, sv, bps
 }
 
 // decodeTIFFChunkPixels 按TIFF目录参数解压并解包单个条带或瓦片载荷（支持CCITT G3/G4、JPEG-in-TIFF与YCbCr子采样）
-// 入参: dir 已解析的TIFF图像目录, src 压缩载荷字节切片, chunkW 块像素宽度, chunkH 块像素高度, samplesPerPlane 单平面每像素通道数, bps 单通道位深, planeIdx 当前平面索引, expectedLen 目标展开后字节长度
-// 返回: []byte 解压与解包后的像素缓冲, error 解码或不支持算法错误
-func decodeTIFFChunkPixels(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerPlane, bps, planeIdx, expectedLen int) ([]byte, error) {
+// 入参: dir 已解析的TIFF图像目录, src 压缩载荷字节切片, chunkW 块像素宽度, chunkH 块像素高度, samplesPerPlane 单平面每像素通道数, bps 单通道位深, planeIdx 当前平面索引, expectedLen 目标展开后字节长度, lim 规范化后的资源上限
+// 返回: []byte 解压与解包后的像素缓冲, error 解码、超限或不支持算法错误
+func decodeTIFFChunkPixels(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerPlane, bps, planeIdx, expectedLen int, lim resolvedLimits) ([]byte, error) {
 	if isTIFFCCITTCompression(dir.compression) {
 		if bps != 1 || samplesPerPlane != 1 {
 			return nil, fmt.Errorf("invalid ccitt tiff bps=%d samples=%d", bps, samplesPerPlane)
@@ -1555,7 +1584,7 @@ func decodeTIFFChunkPixels(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerP
 		if bps != 8 {
 			return nil, fmt.Errorf("unsupported jpeg tiff bits per sample %d", bps)
 		}
-		return decodeTIFFJPEGChunk(dir, src, chunkW, chunkH, samplesPerPlane)
+		return decodeTIFFJPEGChunk(dir, src, chunkW, chunkH, samplesPerPlane, lim)
 	}
 	sh, sv := dir.ycbcrSubSampleH, dir.ycbcrSubSampleV
 	if dir.photometric == tiffPhotoYCbCr && (sh > 1 || sv > 1) && (bps == 8 || bps == 16) {
@@ -1895,6 +1924,109 @@ func tiffMaxExpandedBytes(comp uint32, compBytes uint64) uint64 {
 	default:
 		return 0
 	}
+}
+
+// tiffSubsampledYCbCrChunkBytes 计算未压缩子采样YCbCr单个条带或瓦片的实际编码字节数
+// 入参: dir 已解析的TIFF图像目录, chunkW 块像素宽度, chunkH 块像素高度, samplesPerPlane 单平面每像素通道数, bps 单通道位深, planeIdx 当前平面索引
+// 返回: uint64 实际子采样编码字节数, bool 是否命中未压缩子采样YCbCr块
+func tiffSubsampledYCbCrChunkBytes(dir *tiffDir, chunkW, chunkH, samplesPerPlane, bps, planeIdx int) (uint64, bool) {
+	if dir.compression != tiffCompNone || dir.photometric != tiffPhotoYCbCr || (dir.ycbcrSubSampleH <= 1 && dir.ycbcrSubSampleV <= 1) || (bps != 8 && bps != 16) || chunkW <= 0 || chunkH <= 0 {
+		return 0, false
+	}
+	sh, sv := uint64(dir.ycbcrSubSampleH), uint64(dir.ycbcrSubSampleV)
+	sampleBytes := uint64(bps / 8)
+	if dir.planarConfig == tiffPlanarChunky && samplesPerPlane == 3 {
+		blocksX := (uint64(chunkW) + sh - 1) / sh
+		blocksY := (uint64(chunkH) + sv - 1) / sv
+		blocks, ok1 := mulUint64(blocksX, blocksY)
+		samples, ok2 := mulUint64(blocks, sh*sv+2)
+		total, ok3 := mulUint64(samples, sampleBytes)
+		if !ok1 || !ok2 || !ok3 {
+			return math.MaxUint64, true
+		}
+		return total, true
+	}
+	if dir.planarConfig == tiffPlanarSeparate && (planeIdx == 1 || planeIdx == 2) && samplesPerPlane == 1 {
+		subW := (uint64(chunkW) + sh - 1) / sh
+		subH := (uint64(chunkH) + sv - 1) / sv
+		subPx, ok1 := mulUint64(subW, subH)
+		total, ok2 := mulUint64(subPx, sampleBytes)
+		if !ok1 || !ok2 {
+			return math.MaxUint64, true
+		}
+		return total, true
+	}
+	return 0, false
+}
+
+// tiffSubsampledYCbCrStripNeedBytes 汇总未压缩子采样YCbCr条带布局下全部有效平面所需的实际编码字节总数
+// 入参: dir 已解析的TIFF图像目录, samplesPerPlane 单平面每像素通道数, bps 单通道位深, usedPlanes 有效平面数量, planeBytes64 未子采样单平面字节数
+// 返回: uint64 实际子采样编码总字节数, bool 是否适用未压缩子采样YCbCr计算
+func tiffSubsampledYCbCrStripNeedBytes(dir *tiffDir, samplesPerPlane, bps, usedPlanes int, planeBytes64 uint64) (uint64, bool) {
+	if dir.compression != tiffCompNone || dir.photometric != tiffPhotoYCbCr || (dir.ycbcrSubSampleH <= 1 && dir.ycbcrSubSampleV <= 1) || (bps != 8 && bps != 16) {
+		return 0, false
+	}
+	isChunky := dir.planarConfig == tiffPlanarChunky && samplesPerPlane == 3
+	isSep := dir.planarConfig == tiffPlanarSeparate && samplesPerPlane == 1
+	if !isChunky && !isSep {
+		return 0, false
+	}
+	fullStrips := uint64(dir.height / dir.rowsPerStrip)
+	remRows := dir.height % dir.rowsPerStrip
+	var total uint64
+	for p := 0; p < usedPlanes; p++ {
+		var planeNeed uint64
+		if fullNeed, ok := tiffSubsampledYCbCrChunkBytes(dir, dir.width, dir.rowsPerStrip, samplesPerPlane, bps, p); ok {
+			if fullStrips > 0 {
+				v, vok := mulUint64(fullNeed, fullStrips)
+				if !vok {
+					return math.MaxUint64, true
+				}
+				planeNeed = v
+			}
+			if remRows > 0 {
+				remNeed, _ := tiffSubsampledYCbCrChunkBytes(dir, dir.width, remRows, samplesPerPlane, bps, p)
+				if remNeed > math.MaxUint64-planeNeed {
+					return math.MaxUint64, true
+				}
+				planeNeed += remNeed
+			}
+		} else {
+			planeNeed = planeBytes64
+		}
+		if planeNeed > math.MaxUint64-total {
+			return math.MaxUint64, true
+		}
+		total += planeNeed
+	}
+	return total, true
+}
+
+// tiffSubsampledYCbCrTileNeedBytes 汇总未压缩子采样YCbCr瓦片布局下全部有效平面所需的实际编码字节总数
+// 入参: dir 已解析的TIFF图像目录, samplesPerPlane 单平面每像素通道数, bps 单通道位深, usedPlanes 有效平面数量, tilesPerPlane64 单平面瓦片总数, tileBytes64 未子采样单瓦片字节数
+// 返回: uint64 实际子采样编码总字节数, bool 是否适用未压缩子采样YCbCr计算
+func tiffSubsampledYCbCrTileNeedBytes(dir *tiffDir, samplesPerPlane, bps, usedPlanes int, tilesPerPlane64, tileBytes64 uint64) (uint64, bool) {
+	if dir.compression != tiffCompNone || dir.photometric != tiffPhotoYCbCr || (dir.ycbcrSubSampleH <= 1 && dir.ycbcrSubSampleV <= 1) || (bps != 8 && bps != 16) {
+		return 0, false
+	}
+	isChunky := dir.planarConfig == tiffPlanarChunky && samplesPerPlane == 3
+	isSep := dir.planarConfig == tiffPlanarSeparate && samplesPerPlane == 1
+	if !isChunky && !isSep {
+		return 0, false
+	}
+	var total uint64
+	for p := 0; p < usedPlanes; p++ {
+		perTile := tileBytes64
+		if rawTile, ok := tiffSubsampledYCbCrChunkBytes(dir, dir.tileWidth, dir.tileLength, samplesPerPlane, bps, p); ok {
+			perTile = rawTile
+		}
+		planeNeed, ok := mulUint64(perTile, tilesPerPlane64)
+		if !ok || planeNeed > math.MaxUint64-total {
+			return math.MaxUint64, true
+		}
+		total += planeNeed
+	}
+	return total, true
 }
 
 // checkTIFFChunksCapacity 校验条带或瓦片载荷无重叠偏移并评估理论解压容量上界

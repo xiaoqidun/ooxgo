@@ -3931,17 +3931,6 @@ func computeReflectionGradientLine(bounds gfxgo.Rect, rf *SceneEffect, localMat 
 	return p0, p1, stPos, endPos
 }
 
-// hasScaledOuterShadow 判断视觉效果是否启用了非单位缩放、错切、随形旋转或透视预设的外阴影
-// 入参: eff 视觉效果集合
-// 返回: bool 是否需要独立变换层渲染外阴影
-func hasScaledOuterShadow(eff *SceneEffects) bool {
-	if eff == nil || eff.OuterShadow == nil {
-		return false
-	}
-	sh := eff.OuterShadow
-	return hasOuterShadowGeomTransform(sh) || sh.RotateWithShape == nil || *sh.RotateWithShape
-}
-
 // stripOuterShadowAndReflection 构造不含外阴影与倒影的剩余效果副本用于SVG分层导出
 // 入参: eff 源视觉效果集合, stripOuter 是否同时剥离外阴影
 // 返回: *SceneEffects 剩余生效效果副本，无剩余效果时返回nil
@@ -6564,13 +6553,6 @@ func buildTextRenderData(t *SceneText, fonts *fontCatalog) textBuildResult {
 	return buildTextRenderDataCore(t, fonts, nil, 0)
 }
 
-// buildTextRenderDataWithDPI 按目标回退DPI构建SceneText的合并单色字形轮廓、彩色图层、位图字形与装饰线路径
-// 入参: t 场景文本图元, fonts 字体目录, fallbackDPI 位图字形PPEM计算采用的回退DPI（0采用默认倍率）
-// 返回: textBuildResult 展开后的文本渲染数据汇总
-func buildTextRenderDataWithDPI(t *SceneText, fonts *fontCatalog, fallbackDPI float64) textBuildResult {
-	return buildTextRenderDataCore(t, fonts, nil, fallbackDPI)
-}
-
 // buildTextRenderDataCore 按目标字体目录、共享渲染缓存与回退DPI展开SceneText的全部矢量与位图字形数据
 // 入参: t 场景文本图元, fonts 字体目录, imgCache 共享渲染缓存（fonts为空时提供字体切片去重缓存）, fallbackDPI 回退DPI
 // 返回: textBuildResult 展开后的文本渲染数据汇总
@@ -8218,10 +8200,29 @@ func recordSceneImage(rec *gfxgo.Recorder, img *SceneImage, rc *renderContext) {
 		}
 		drawBody(rec)
 	} else {
-		worldBounds := transformRectBounds(img.Bounds, img.Matrix)
-		distScale := matrixScale(img.Matrix)
-		filterScale := effectiveRenderScale(rc, img.Matrix)
-		recordWithEffectsMatrix(rec, img.Effects, worldBounds, img.Matrix, distScale, filterScale, func(r *gfxgo.Recorder) {
+		effMat := img.Matrix
+		if has3DProj && quad3DMat.IsAffine() {
+			if effMat.IsZero() || effMat.IsIdentity() {
+				effMat = quad3DMat
+			} else {
+				effMat = effMat.Mul(quad3DMat)
+			}
+		}
+		var worldBounds gfxgo.Rect
+		if has3DProj && quad3DMat.IsAffine() {
+			worldBounds = transformRectBounds(img.Bounds, effMat)
+		} else {
+			srcB := img.Bounds
+			if has3DProj {
+				if pb3D := transformRectBounds(img.Bounds, quad3DMat); !pb3D.Empty() {
+					srcB = pb3D
+				}
+			}
+			worldBounds = transformRectBounds(srcB, img.Matrix)
+		}
+		distScale := matrixScale(effMat)
+		filterScale := effectiveRenderScale(rc, effMat)
+		recordWithEffectsMatrix(rec, img.Effects, worldBounds, effMat, distScale, filterScale, func(r *gfxgo.Recorder) {
 			if hasMat {
 				r.Save()
 				r.Concat(img.Matrix)
@@ -12207,13 +12208,6 @@ func (w *svgSceneWriter) wrapSVGGradientTilePattern(innerID string, tx, ty, tw, 
 	return "url(#" + pid + ")"
 }
 
-// resolveSVGPaint 将ScenePaint（含纯色、线性、径向、扫描、路径渐变、图案与图片）转换为SVG颜色或url(#id)引用
-// 入参: p 场景画刷配置
-// 返回: string SVG fill/stroke属性值, float64 关联不透明度[0,1]
-func (w *svgSceneWriter) resolveSVGPaint(p ScenePaint) (string, float64) {
-	return w.resolveSVGPaintForPath(p, nil)
-}
-
 // resolveSVGPaintForPath 携带可选目标矢量轮廓路径将ScenePaint（完整支持Homography、TileRect与GradientFlip）转换为SVG颜色或url(#id)引用
 // 入参: p 场景画刷配置, shapePath 可选目标矢量轮廓路径
 // 返回: string SVG fill/stroke属性值, float64 关联不透明度[0,1]
@@ -13585,6 +13579,25 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 			break
 		}
 	}
+	if !w.opts.TextAsPath && !hasColorGlyph {
+		if len(t.Glyphs) > 0 {
+			gfr := glyphFaceResolver{fonts: w.fonts, imgCache: w.imgCache}
+			for i := range t.Glyphs {
+				face, gid := resolveSceneGlyphFaceAndGIDFast(&t.Glyphs[i], t, &gfr)
+				if face != nil && gid != 0 && face.HasColorTable() {
+					hasColorGlyph = true
+					break
+				}
+			}
+		} else if t.Text != "" && w.fonts != nil {
+			for _, r := range t.Text {
+				if rf, rgid := w.fonts.resolveGlyphWithWeight(t.FontFamily, t.Weight, t.Bold, t.Italic, r); rf != nil && rgid != 0 && rf.HasColorTable() {
+					hasColorGlyph = true
+					break
+				}
+			}
+		}
+	}
 	if w.opts.TextAsPath || hasColorGlyph || t.Emboss || t.Imprint || (t.Text == "" && len(t.Glyphs) > 0) {
 		w.writeTextAsPaths(t, size, baseY)
 	} else if t.Text != "" {
@@ -13824,7 +13837,13 @@ func (w *svgSceneWriter) writeTextStrokeDecor(sd textStrokeDecor) {
 // writeTextAsPaths 将文本所有单色字形、彩色字形图层、位图Emoji及装饰线展开为SVG矢量与内嵌图像
 // 入参: t 场景文本图元, size 生效字号pt, _ 保留基线纵坐标参数
 func (w *svgSceneWriter) writeTextAsPaths(t *SceneText, size, _ float64) {
-	tr := buildTextRenderDataWithDPI(t, w.fonts, w.fallbackDPI)
+	tr := buildTextRenderDataWithContext(w.ctx, t, w.fonts, w.imgCache, w.fallbackDPI, false, w.opts.Limits)
+	if w.ctxErr == nil && w.ctx != nil {
+		w.ctxErr = w.ctx.Err()
+	}
+	if w.ctxErr != nil {
+		return
+	}
 	fillAttr, fillOp := svgHexColor(t.Color), float64(t.Color.A)
 	if t.Fill != nil && t.Fill.Kind != ScenePaintNone {
 		fp, paintPath := resolveTextPaintTarget(*t.Fill, &tr)

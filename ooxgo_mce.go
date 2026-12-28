@@ -1695,6 +1695,15 @@ func (r *mceXMLReader) readFast(p []byte) (int, error, bool) {
 	}
 }
 
+// setFastEOFErr 在快路径触达流尾且词法未闭合时优先透传底层读取错误，否则记录io.ErrUnexpectedEOF
+func (r *mceXMLReader) setFastEOFErr() {
+	if r.fastSrcErr != nil {
+		r.err = r.fastSrcErr
+		return
+	}
+	r.err = io.ErrUnexpectedEOF
+}
+
 // advanceFastScan 按XML词法边界推进流式快路径缓冲区，维护祖先命名空间栈并在命中MCE命名空间或超长标签时触发安全切换
 // 返回: bool 是否已立即切换至完整MCE状态机
 func (r *mceXMLReader) advanceFastScan() bool {
@@ -1709,7 +1718,7 @@ func (r *mceXMLReader) advanceFastScan() bool {
 				r.fastScanPos = n
 				r.fastReady = n
 				if r.fastEOF && len(r.fastAncestors) > 0 {
-					r.err = io.ErrUnexpectedEOF
+					r.setFastEOFErr()
 				}
 				return false
 			}
@@ -1718,7 +1727,7 @@ func (r *mceXMLReader) advanceFastScan() bool {
 				r.fastScanPos = pos
 				r.fastReady = pos
 				if r.fastEOF {
-					r.err = io.ErrUnexpectedEOF
+					r.setFastEOFErr()
 				}
 				return false
 			}
@@ -1761,7 +1770,7 @@ func (r *mceXMLReader) advanceFastScan() bool {
 					if r.fastEOF {
 						r.fastScanPos = pos
 						r.fastReady = pos
-						r.err = io.ErrUnexpectedEOF
+						r.setFastEOFErr()
 						return false
 					}
 					if r.fastMaxTokenBuf > 0 && n-pos > r.fastMaxTokenBuf {
@@ -1816,7 +1825,7 @@ func (r *mceXMLReader) advanceFastScan() bool {
 				if r.fastEOF {
 					r.fastScanPos = pos
 					r.fastReady = pos
-					r.err = io.ErrUnexpectedEOF
+					r.setFastEOFErr()
 					return false
 				}
 				if r.fastMaxTokenBuf > 0 && n-pos > r.fastMaxTokenBuf {
@@ -1916,7 +1925,7 @@ func (r *mceXMLReader) advanceFastScan() bool {
 			if r.fastEOF {
 				r.fastScanPos = pos
 				r.fastReady = pos
-				r.err = io.ErrUnexpectedEOF
+				r.setFastEOFErr()
 				return false
 			}
 			safe := n - 2
@@ -1936,7 +1945,7 @@ func (r *mceXMLReader) advanceFastScan() bool {
 			if r.fastEOF {
 				r.fastScanPos = pos
 				r.fastReady = pos
-				r.err = io.ErrUnexpectedEOF
+				r.setFastEOFErr()
 				return false
 			}
 			safe := n - 2
@@ -1956,7 +1965,7 @@ func (r *mceXMLReader) advanceFastScan() bool {
 			if r.fastEOF {
 				r.fastScanPos = pos
 				r.fastReady = pos
-				r.err = io.ErrUnexpectedEOF
+				r.setFastEOFErr()
 				return false
 			}
 			safe := n - 1
@@ -1977,7 +1986,7 @@ func (r *mceXMLReader) advanceFastScan() bool {
 				if r.fastEOF {
 					r.fastScanPos = pos
 					r.fastReady = pos
-					r.err = io.ErrUnexpectedEOF
+					r.setFastEOFErr()
 					return false
 				}
 				safe := n - 2
@@ -1998,7 +2007,7 @@ func (r *mceXMLReader) advanceFastScan() bool {
 				if r.fastEOF {
 					r.fastScanPos = pos
 					r.fastReady = pos
-					r.err = io.ErrUnexpectedEOF
+					r.setFastEOFErr()
 					return false
 				}
 				safe := n - 1
@@ -2019,7 +2028,7 @@ func (r *mceXMLReader) advanceFastScan() bool {
 				if r.fastEOF {
 					r.fastScanPos = pos
 					r.fastReady = pos
-					r.err = io.ErrUnexpectedEOF
+					r.setFastEOFErr()
 					return false
 				}
 				r.fastScanPos = n
@@ -2077,7 +2086,7 @@ func (r *mceXMLReader) advanceFastScan() bool {
 	r.fastScanPos = pos
 	r.fastReady = pos
 	if r.fastEOF && !r.pendingSwitch && (len(r.fastAncestors) > 0 || r.fastState != mceFastText) {
-		r.err = io.ErrUnexpectedEOF
+		r.setFastEOFErr()
 	}
 	return false
 }
