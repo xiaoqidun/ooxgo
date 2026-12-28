@@ -1934,7 +1934,7 @@ func timelineResamplePolyline(pts []gfxgo.Point, closed bool, count int) []gfxgo
 func timelineCompileAttrTracks(anim SlideAnimation) []SlideTimelineAttrTrack {
 	srcTracks := anim.Tracks
 	if len(srcTracks) == 0 && (len(anim.Keyframes) > 0 || anim.AttrName != "") {
-		srcTracks = []SlideAnimTrack{{
+		srcTracks = []SlideAnimationTrack{{
 			AttrName:  anim.AttrName,
 			CalcMode:  anim.CalcMode,
 			ValueType: anim.ValueType,

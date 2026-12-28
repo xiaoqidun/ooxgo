@@ -1809,42 +1809,42 @@ type ConditionalFormatValue struct {
 
 // ConditionalFormatRule 描述单条条件格式求值规则与关联样式或可视化参数
 type ConditionalFormatRule struct {
-	Type                           string
-	Priority                       int
-	StopIfTrue                     bool
-	Operator                       string
-	Formulas                       []string
-	Text                           string
-	TimePeriod                     string
-	Rank                           int
-	Percent                        bool
-	Bottom                         bool
-	AboveAverage                   *bool
-	EqualAverage                   bool
-	StdDev                         int
-	Style                          *ConditionalFormatStyle
-	Values                         []ConditionalFormatValue
-	Colors                         []gfxgo.Color
-	DataBarMinLen                  int
-	DataBarMaxLen                  int
-	DataBarShowValue               *bool
-	DataBarGradient                bool
-	DataBarBorder                  *bool
-	DataBarBorderColor             *gfxgo.Color
-	DataBarNegColor                *gfxgo.Color
-	DataBarNegBorderColor          *gfxgo.Color
-	DataBarNegColorSameAsPositive  *bool
-	DataBarNegBorderSameAsPositive *bool
-	DataBarAxisColor               *gfxgo.Color
-	DataBarAxisPosition            string
-	DataBarDirection               string
-	IconSetName                    string
-	IconSetShowValue               *bool
-	IconSetReverse                 bool
-	CustomIcons                    []ConditionalFormatIcon
-	x14ID                          string
-	isX14                          bool
-	hasDataBarLen                  bool
+	Type                                string
+	Priority                            int
+	StopIfTrue                          bool
+	Operator                            string
+	Formulas                            []string
+	Text                                string
+	TimePeriod                          string
+	Rank                                int
+	Percent                             bool
+	Bottom                              bool
+	AboveAverage                        *bool
+	EqualAverage                        bool
+	StdDev                              int
+	Style                               *ConditionalFormatStyle
+	Values                              []ConditionalFormatValue
+	Colors                              []gfxgo.Color
+	DataBarMinLen                       int
+	DataBarMaxLen                       int
+	DataBarShowValue                    *bool
+	DataBarGradient                     bool
+	DataBarBorder                       *bool
+	DataBarBorderColor                  *gfxgo.Color
+	DataBarNegativeColor                *gfxgo.Color
+	DataBarNegativeBorderColor          *gfxgo.Color
+	DataBarNegativeColorSameAsPositive  *bool
+	DataBarNegativeBorderSameAsPositive *bool
+	DataBarAxisColor                    *gfxgo.Color
+	DataBarAxisPosition                 string
+	DataBarDirection                    string
+	IconSetName                         string
+	IconSetShowValue                    *bool
+	IconSetReverse                      bool
+	CustomIcons                         []ConditionalFormatIcon
+	x14ID                               string
+	isX14                               bool
+	hasDataBarLen                       bool
 }
 
 // ConditionalFormatting 描述绑定到一组sqref区域的条件格式规则集合
@@ -12214,11 +12214,11 @@ func xlsxScanX14CFRule(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) Cond
 				}
 				if s, ok := sc.attrString("negativeBarColorSameAsPositive"); ok {
 					bv := parseXMLBoolAttr(s)
-					rule.DataBarNegColorSameAsPositive = &bv
+					rule.DataBarNegativeColorSameAsPositive = &bv
 				}
 				if s, ok := sc.attrString("negativeBarBorderColorSameAsPositive"); ok {
 					bv := parseXMLBoolAttr(s)
-					rule.DataBarNegBorderSameAsPositive = &bv
+					rule.DataBarNegativeBorderSameAsPositive = &bv
 				}
 				rule.DataBarAxisPosition = sc.attrValue("axisPosition")
 				rule.DataBarDirection = sc.attrValue("direction")
@@ -12258,11 +12258,11 @@ func xlsxScanX14CFRule(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) Cond
 				}
 			case "negativeFillColor":
 				if inDataBar {
-					rule.DataBarNegColor = xlsxScanColorAttrWithPalette(sc, theme, nil, pal)
+					rule.DataBarNegativeColor = xlsxScanColorAttrWithPalette(sc, theme, nil, pal)
 				}
 			case "negativeBorderColor":
 				if inDataBar {
-					rule.DataBarNegBorderColor = xlsxScanColorAttrWithPalette(sc, theme, nil, pal)
+					rule.DataBarNegativeBorderColor = xlsxScanColorAttrWithPalette(sc, theme, nil, pal)
 				}
 			case "axisColor":
 				if inDataBar {
@@ -12316,17 +12316,17 @@ func xlsxMergeX14ConditionalFormats(base []ConditionalFormatting, x14 []Conditio
 								if xr.DataBarBorder != nil {
 									br.DataBarBorder = xr.DataBarBorder
 								}
-								if xr.DataBarNegColor != nil {
-									br.DataBarNegColor = xr.DataBarNegColor
+								if xr.DataBarNegativeColor != nil {
+									br.DataBarNegativeColor = xr.DataBarNegativeColor
 								}
-								if xr.DataBarNegBorderColor != nil {
-									br.DataBarNegBorderColor = xr.DataBarNegBorderColor
+								if xr.DataBarNegativeBorderColor != nil {
+									br.DataBarNegativeBorderColor = xr.DataBarNegativeBorderColor
 								}
-								if xr.DataBarNegColorSameAsPositive != nil {
-									br.DataBarNegColorSameAsPositive = xr.DataBarNegColorSameAsPositive
+								if xr.DataBarNegativeColorSameAsPositive != nil {
+									br.DataBarNegativeColorSameAsPositive = xr.DataBarNegativeColorSameAsPositive
 								}
-								if xr.DataBarNegBorderSameAsPositive != nil {
-									br.DataBarNegBorderSameAsPositive = xr.DataBarNegBorderSameAsPositive
+								if xr.DataBarNegativeBorderSameAsPositive != nil {
+									br.DataBarNegativeBorderSameAsPositive = xr.DataBarNegativeBorderSameAsPositive
 								}
 								if xr.DataBarAxisColor != nil {
 									br.DataBarAxisColor = xr.DataBarAxisColor
@@ -13459,15 +13459,15 @@ func xlsxEvaluateConditionalFormats(s *Sheet, sheetIdx int, allSheets []*Sheet, 
 					fillClr = rl.Colors[0]
 				}
 				negClr := rgb8Color(0xFF, 0x55, 0x5A)
-				if rl.DataBarNegColorSameAsPositive != nil && *rl.DataBarNegColorSameAsPositive {
+				if rl.DataBarNegativeColorSameAsPositive != nil && *rl.DataBarNegativeColorSameAsPositive {
 					negClr = fillClr
-				} else if rl.DataBarNegColor != nil {
-					negClr = *rl.DataBarNegColor
+				} else if rl.DataBarNegativeColor != nil {
+					negClr = *rl.DataBarNegativeColor
 				}
 				minLenPct := float64(rl.DataBarMinLen)
 				maxLenPct := float64(rl.DataBarMaxLen)
 				if !rl.hasDataBarLen && rl.DataBarMinLen == 0 && rl.DataBarMaxLen == 0 {
-					isX14Bar := rl.isX14 || rl.DataBarGradient || rl.DataBarBorder != nil || rl.DataBarBorderColor != nil || rl.DataBarNegColor != nil || rl.DataBarNegBorderColor != nil || rl.DataBarNegColorSameAsPositive != nil || rl.DataBarNegBorderSameAsPositive != nil || rl.DataBarAxisColor != nil || rl.DataBarAxisPosition != "" || rl.DataBarDirection != ""
+					isX14Bar := rl.isX14 || rl.DataBarGradient || rl.DataBarBorder != nil || rl.DataBarBorderColor != nil || rl.DataBarNegativeColor != nil || rl.DataBarNegativeBorderColor != nil || rl.DataBarNegativeColorSameAsPositive != nil || rl.DataBarNegativeBorderSameAsPositive != nil || rl.DataBarAxisColor != nil || rl.DataBarAxisPosition != "" || rl.DataBarDirection != ""
 					if !isX14Bar {
 						for _, vo := range rl.Values {
 							vt := strings.ToLower(strings.TrimSpace(vo.Type))
@@ -13580,10 +13580,10 @@ func xlsxEvaluateConditionalFormats(s *Sheet, sheetIdx int, allSheets []*Sheet, 
 				if rl.DataBarBorder != nil && !*rl.DataBarBorder {
 					effBorderClr = nil
 				} else if isNeg {
-					if rl.DataBarNegBorderSameAsPositive != nil && *rl.DataBarNegBorderSameAsPositive {
+					if rl.DataBarNegativeBorderSameAsPositive != nil && *rl.DataBarNegativeBorderSameAsPositive {
 						effBorderClr = rl.DataBarBorderColor
-					} else if rl.DataBarNegBorderColor != nil {
-						effBorderClr = rl.DataBarNegBorderColor
+					} else if rl.DataBarNegativeBorderColor != nil {
+						effBorderClr = rl.DataBarNegativeBorderColor
 					}
 				}
 				ef := getEff(k)
@@ -31029,21 +31029,21 @@ func xlsxCloneSheetWithOrigin(s *Sheet, preserveOrig bool) *Sheet {
 				v := *rl.DataBarBorder
 				rc.DataBarBorder = &v
 			}
-			if rl.DataBarNegColor != nil {
-				c := *rl.DataBarNegColor
-				rc.DataBarNegColor = &c
+			if rl.DataBarNegativeColor != nil {
+				c := *rl.DataBarNegativeColor
+				rc.DataBarNegativeColor = &c
 			}
-			if rl.DataBarNegBorderColor != nil {
-				c := *rl.DataBarNegBorderColor
-				rc.DataBarNegBorderColor = &c
+			if rl.DataBarNegativeBorderColor != nil {
+				c := *rl.DataBarNegativeBorderColor
+				rc.DataBarNegativeBorderColor = &c
 			}
-			if rl.DataBarNegColorSameAsPositive != nil {
-				v := *rl.DataBarNegColorSameAsPositive
-				rc.DataBarNegColorSameAsPositive = &v
+			if rl.DataBarNegativeColorSameAsPositive != nil {
+				v := *rl.DataBarNegativeColorSameAsPositive
+				rc.DataBarNegativeColorSameAsPositive = &v
 			}
-			if rl.DataBarNegBorderSameAsPositive != nil {
-				v := *rl.DataBarNegBorderSameAsPositive
-				rc.DataBarNegBorderSameAsPositive = &v
+			if rl.DataBarNegativeBorderSameAsPositive != nil {
+				v := *rl.DataBarNegativeBorderSameAsPositive
+				rc.DataBarNegativeBorderSameAsPositive = &v
 			}
 			if rl.DataBarAxisColor != nil {
 				c := *rl.DataBarAxisColor

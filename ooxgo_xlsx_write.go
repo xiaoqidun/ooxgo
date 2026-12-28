@@ -2309,22 +2309,22 @@ func xlsxAppendSheetExtLstXMLFull(buf []byte, groups []SparklineGroup, dvs []Dat
 				} else if rl.DataBarBorderColor != nil {
 					buf = append(buf, ` border="1"`...)
 				}
-				if rl.DataBarNegColorSameAsPositive != nil {
-					if *rl.DataBarNegColorSameAsPositive {
+				if rl.DataBarNegativeColorSameAsPositive != nil {
+					if *rl.DataBarNegativeColorSameAsPositive {
 						buf = append(buf, ` negativeBarColorSameAsPositive="1"`...)
 					} else {
 						buf = append(buf, ` negativeBarColorSameAsPositive="0"`...)
 					}
-				} else if rl.DataBarNegColor != nil {
+				} else if rl.DataBarNegativeColor != nil {
 					buf = append(buf, ` negativeBarColorSameAsPositive="0"`...)
 				}
-				if rl.DataBarNegBorderSameAsPositive != nil {
-					if *rl.DataBarNegBorderSameAsPositive {
+				if rl.DataBarNegativeBorderSameAsPositive != nil {
+					if *rl.DataBarNegativeBorderSameAsPositive {
 						buf = append(buf, ` negativeBarBorderColorSameAsPositive="1"`...)
 					} else {
 						buf = append(buf, ` negativeBarBorderColorSameAsPositive="0"`...)
 					}
-				} else if rl.DataBarNegBorderColor != nil {
+				} else if rl.DataBarNegativeBorderColor != nil {
 					buf = append(buf, ` negativeBarBorderColorSameAsPositive="0"`...)
 				}
 				if rl.DataBarShowValue != nil && !*rl.DataBarShowValue {
@@ -2373,14 +2373,14 @@ func xlsxAppendSheetExtLstXMLFull(buf []byte, groups []SparklineGroup, dvs []Dat
 					buf = append(buf, xlsxColorToARGBHex(*rl.DataBarBorderColor)...)
 					buf = append(buf, `"/>`...)
 				}
-				if rl.DataBarNegColor != nil {
+				if rl.DataBarNegativeColor != nil {
 					buf = append(buf, `<x14:negativeFillColor rgb="`...)
-					buf = append(buf, xlsxColorToARGBHex(*rl.DataBarNegColor)...)
+					buf = append(buf, xlsxColorToARGBHex(*rl.DataBarNegativeColor)...)
 					buf = append(buf, `"/>`...)
 				}
-				if rl.DataBarNegBorderColor != nil {
+				if rl.DataBarNegativeBorderColor != nil {
 					buf = append(buf, `<x14:negativeBorderColor rgb="`...)
-					buf = append(buf, xlsxColorToARGBHex(*rl.DataBarNegBorderColor)...)
+					buf = append(buf, xlsxColorToARGBHex(*rl.DataBarNegativeBorderColor)...)
 					buf = append(buf, `"/>`...)
 				}
 				if rl.DataBarAxisColor != nil {
@@ -13407,7 +13407,7 @@ func xlsxAppendConditionalFormattingsXMLWithDxfOffset(buf []byte, cfs []Conditio
 					buf = append(buf, `"/>`...)
 				}
 				buf = append(buf, `</dataBar>`...)
-				needX14 := rl.DataBarGradient || rl.DataBarBorder != nil || rl.DataBarBorderColor != nil || rl.DataBarNegColor != nil || rl.DataBarNegBorderColor != nil || rl.DataBarNegColorSameAsPositive != nil || rl.DataBarNegBorderSameAsPositive != nil || rl.DataBarAxisColor != nil || rl.DataBarAxisPosition != "" || rl.DataBarDirection != "" || hasAutoVO
+				needX14 := rl.DataBarGradient || rl.DataBarBorder != nil || rl.DataBarBorderColor != nil || rl.DataBarNegativeColor != nil || rl.DataBarNegativeBorderColor != nil || rl.DataBarNegativeColorSameAsPositive != nil || rl.DataBarNegativeBorderSameAsPositive != nil || rl.DataBarAxisColor != nil || rl.DataBarAxisPosition != "" || rl.DataBarDirection != "" || hasAutoVO
 				if needX14 {
 					x14ID := strings.TrimSpace(rl.x14ID)
 					if x14ID == "" {
@@ -16056,21 +16056,21 @@ func xlsxCloneConditionalFormat(cf ConditionalFormatting) ConditionalFormatting 
 			c := *r.DataBarBorderColor
 			rc.DataBarBorderColor = &c
 		}
-		if r.DataBarNegColor != nil {
-			c := *r.DataBarNegColor
-			rc.DataBarNegColor = &c
+		if r.DataBarNegativeColor != nil {
+			c := *r.DataBarNegativeColor
+			rc.DataBarNegativeColor = &c
 		}
-		if r.DataBarNegBorderColor != nil {
-			c := *r.DataBarNegBorderColor
-			rc.DataBarNegBorderColor = &c
+		if r.DataBarNegativeBorderColor != nil {
+			c := *r.DataBarNegativeBorderColor
+			rc.DataBarNegativeBorderColor = &c
 		}
-		if r.DataBarNegColorSameAsPositive != nil {
-			v := *r.DataBarNegColorSameAsPositive
-			rc.DataBarNegColorSameAsPositive = &v
+		if r.DataBarNegativeColorSameAsPositive != nil {
+			v := *r.DataBarNegativeColorSameAsPositive
+			rc.DataBarNegativeColorSameAsPositive = &v
 		}
-		if r.DataBarNegBorderSameAsPositive != nil {
-			v := *r.DataBarNegBorderSameAsPositive
-			rc.DataBarNegBorderSameAsPositive = &v
+		if r.DataBarNegativeBorderSameAsPositive != nil {
+			v := *r.DataBarNegativeBorderSameAsPositive
+			rc.DataBarNegativeBorderSameAsPositive = &v
 		}
 		if r.DataBarAxisColor != nil {
 			c := *r.DataBarAxisColor

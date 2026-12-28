@@ -909,30 +909,16 @@ func SignContext(ctx context.Context, r io.ReaderAt, size int64, w io.Writer, op
 }
 
 // SignMulti 对指定OPC文档包一次性追加签发多条XML-DSig/XAdES数字签名而不破坏既有签名
-// 入参: r 源OPC包随机读取器, size 源OPC包字节长度, w 目标输出流, sigs 待追加签发的多条签名配置
+// 入参: r 源OPC包随机读取器, size 源OPC包字节长度, w 目标输出流, sigs 待追加签发的多条签名配置列表, limits 可选容器安全限额配置
 // 返回: error 签发或写出错误
-func SignMulti(r io.ReaderAt, size int64, w io.Writer, sigs ...DigitalSignatureOptions) error {
-	return SignMultiContext(context.Background(), r, size, w, sigs...)
+func SignMulti(r io.ReaderAt, size int64, w io.Writer, sigs []DigitalSignatureOptions, limits ...ContainerLimits) error {
+	return SignMultiContext(context.Background(), r, size, w, sigs, limits...)
 }
 
 // SignMultiContext 携带上下文对指定OPC文档包一次性追加签发多条XML-DSig/XAdES数字签名而不破坏既有签名
-// 入参: ctx 取消上下文, r 源OPC包随机读取器, size 源OPC包字节长度, w 目标输出流, sigs 待追加签发的多条签名配置
-// 返回: error 签发、写出或取消错误
-func SignMultiContext(ctx context.Context, r io.ReaderAt, size int64, w io.Writer, sigs ...DigitalSignatureOptions) error {
-	return SignMultiContextWithLimits(ctx, r, size, w, sigs)
-}
-
-// SignMultiWithLimits 携带容器安全限额对指定OPC文档包一次性追加签发多条XML-DSig/XAdES数字签名而不破坏既有签名
-// 入参: r 源OPC包随机读取器, size 源OPC包字节长度, w 目标输出流, sigs 待追加签发的多条签名配置列表, limits 可选容器安全限额配置
-// 返回: error 签发或写出错误
-func SignMultiWithLimits(r io.ReaderAt, size int64, w io.Writer, sigs []DigitalSignatureOptions, limits ...ContainerLimits) error {
-	return SignMultiContextWithLimits(context.Background(), r, size, w, sigs, limits...)
-}
-
-// SignMultiContextWithLimits 携带上下文与容器安全限额对指定OPC文档包一次性追加签发多条XML-DSig/XAdES数字签名而不破坏既有签名
 // 入参: ctx 取消上下文, r 源OPC包随机读取器, size 源OPC包字节长度, w 目标输出流, sigs 待追加签发的多条签名配置列表, limits 可选容器安全限额配置
 // 返回: error 签发、写出或取消错误
-func SignMultiContextWithLimits(ctx context.Context, r io.ReaderAt, size int64, w io.Writer, sigs []DigitalSignatureOptions, limits ...ContainerLimits) error {
+func SignMultiContext(ctx context.Context, r io.ReaderAt, size int64, w io.Writer, sigs []DigitalSignatureOptions, limits ...ContainerLimits) error {
 	var lim ContainerLimits
 	if len(limits) > 0 {
 		lim = limits[0]
@@ -959,32 +945,18 @@ func SignBytesContext(ctx context.Context, data []byte, opts DigitalSignatureOpt
 }
 
 // SignMultiBytes 对OPC文档字节切片一次性追加签发多条XML-DSig/XAdES数字签名而不破坏既有签名
-// 入参: data 源OPC文档字节切片, sigs 待追加签发的多条签名配置
+// 入参: data 源OPC文档字节切片, sigs 待追加签发的多条签名配置列表, limits 可选容器安全限额配置
 // 返回: []byte 签名后的文档字节切片, error 签发或写出错误
-func SignMultiBytes(data []byte, sigs ...DigitalSignatureOptions) ([]byte, error) {
-	return SignMultiBytesContext(context.Background(), data, sigs...)
+func SignMultiBytes(data []byte, sigs []DigitalSignatureOptions, limits ...ContainerLimits) ([]byte, error) {
+	return SignMultiBytesContext(context.Background(), data, sigs, limits...)
 }
 
 // SignMultiBytesContext 携带上下文对OPC文档字节切片一次性追加签发多条XML-DSig/XAdES数字签名而不破坏既有签名
-// 入参: ctx 取消上下文, data 源OPC文档字节切片, sigs 待追加签发的多条签名配置
-// 返回: []byte 签名后的文档字节切片, error 签发、写出或取消错误
-func SignMultiBytesContext(ctx context.Context, data []byte, sigs ...DigitalSignatureOptions) ([]byte, error) {
-	return SignMultiBytesContextWithLimits(ctx, data, sigs)
-}
-
-// SignMultiBytesWithLimits 携带容器安全限额对OPC文档字节切片一次性追加签发多条XML-DSig/XAdES数字签名而不破坏既有签名
-// 入参: data 源OPC文档字节切片, sigs 待追加签发的多条签名配置列表, limits 可选容器安全限额配置
-// 返回: []byte 签名后的文档字节切片, error 签发或写出错误
-func SignMultiBytesWithLimits(data []byte, sigs []DigitalSignatureOptions, limits ...ContainerLimits) ([]byte, error) {
-	return SignMultiBytesContextWithLimits(context.Background(), data, sigs, limits...)
-}
-
-// SignMultiBytesContextWithLimits 携带上下文与容器安全限额对OPC文档字节切片一次性追加签发多条XML-DSig/XAdES数字签名而不破坏既有签名
 // 入参: ctx 取消上下文, data 源OPC文档字节切片, sigs 待追加签发的多条签名配置列表, limits 可选容器安全限额配置
 // 返回: []byte 签名后的文档字节切片, error 签发、写出或取消错误
-func SignMultiBytesContextWithLimits(ctx context.Context, data []byte, sigs []DigitalSignatureOptions, limits ...ContainerLimits) ([]byte, error) {
+func SignMultiBytesContext(ctx context.Context, data []byte, sigs []DigitalSignatureOptions, limits ...ContainerLimits) ([]byte, error) {
 	var out bytes.Buffer
-	if err := SignMultiContextWithLimits(ctx, bytes.NewReader(data), int64(len(data)), &out, sigs, limits...); err != nil {
+	if err := SignMultiContext(ctx, bytes.NewReader(data), int64(len(data)), &out, sigs, limits...); err != nil {
 		return nil, err
 	}
 	return out.Bytes(), nil

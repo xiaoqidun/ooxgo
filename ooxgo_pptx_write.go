@@ -7061,15 +7061,15 @@ func pptxAppendStructuredAnimInnerParXML(buf []byte, anim SlideAnimation, nextID
 	if pClass == "entr" {
 		appendVisibilitySet("visible", 0)
 	}
-	topTrack := SlideAnimTrack{
+	topTrack := SlideAnimationTrack{
 		AttrName:  anim.AttrName,
 		CalcMode:  anim.CalcMode,
 		ValueType: anim.ValueType,
 		Keyframes: anim.Keyframes,
 	}
-	var effTracks []SlideAnimTrack
+	var effTracks []SlideAnimationTrack
 	if len(anim.Tracks) > 0 {
-		effTracks = append([]SlideAnimTrack(nil), anim.Tracks...)
+		effTracks = append([]SlideAnimationTrack(nil), anim.Tracks...)
 		if anim.origTracksSig != "" && pptxAnimTracksSignature(anim.Tracks) == anim.origTracksSig && pptxAnimTrackSignature(topTrack) != anim.origTopTrackSig {
 			if len(topTrack.Keyframes) == 0 && len(effTracks) == 1 {
 				effTracks = nil
@@ -7078,7 +7078,7 @@ func pptxAppendStructuredAnimInnerParXML(buf []byte, anim SlideAnimation, nextID
 			}
 		}
 	} else if len(anim.Keyframes) > 0 {
-		effTracks = []SlideAnimTrack{topTrack}
+		effTracks = []SlideAnimationTrack{topTrack}
 	}
 	hasExplicitPath := pClass == "path" || strings.TrimSpace(anim.PathData) != ""
 	dirChanged := anim.origDirKey != "" && pptxAnimDirectionKey(anim) != anim.origDirKey

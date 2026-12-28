@@ -250,8 +250,8 @@ type SlideTextStyle struct {
 	Levels  [9]*SlideTextLevelStyle
 }
 
-// SlideAnimKeyframe 表示<p:anim>关键帧列表<p:tavLst>中的单个时间值点
-type SlideAnimKeyframe struct {
+// SlideAnimationKeyframe 表示<p:anim>关键帧列表<p:tavLst>中的单个时间值点
+type SlideAnimationKeyframe struct {
 	Time        string
 	Formula     string
 	Value       string
@@ -259,12 +259,12 @@ type SlideAnimKeyframe struct {
 	SchemeColor string
 }
 
-// SlideAnimTrack 表示单个<p:anim>属性动画轨道及其关键帧列表
-type SlideAnimTrack struct {
+// SlideAnimationTrack 表示单个<p:anim>属性动画轨道及其关键帧列表
+type SlideAnimationTrack struct {
 	AttrName  string
 	CalcMode  string
 	ValueType string
-	Keyframes []SlideAnimKeyframe
+	Keyframes []SlideAnimationKeyframe
 }
 
 // SlideTimeCond 表示<p:timing>中单个时间触发或终止条件（支持evt/delay/spTgt/tn/sldTgt与onMediaBookmark）
@@ -378,8 +378,8 @@ type SlideAnimation struct {
 	AttrName               string
 	CalcMode               string
 	ValueType              string
-	Keyframes              []SlideAnimKeyframe
-	Tracks                 []SlideAnimTrack
+	Keyframes              []SlideAnimationKeyframe
+	Tracks                 []SlideAnimationTrack
 	Transition             string
 	Filter                 string
 	CommandType            string
@@ -4434,9 +4434,9 @@ func pptxScanTimingWithLimits(sc *xmlScanner, lim *pptxParseLimits) (map[string]
 		setAttr      string
 		setTo        bool
 		inAnim       bool
-		curTrack     SlideAnimTrack
+		curTrack     SlideAnimationTrack
 		inTavLst     bool
-		curTav       SlideAnimKeyframe
+		curTav       SlideAnimationKeyframe
 		inTav        bool
 		inClrVal     bool
 		inSpTgt      bool
@@ -5023,7 +5023,7 @@ func pptxScanTimingWithLimits(sc *xmlScanner, lim *pptxParseLimits) (map[string]
 							top.inTavLst = false
 							top.inTav = false
 							top.inClrVal = false
-							top.curTrack = SlideAnimTrack{
+							top.curTrack = SlideAnimationTrack{
 								CalcMode:  sc.attrValue("calcmode"),
 								ValueType: sc.attrValue("valueType"),
 							}
@@ -5034,7 +5034,7 @@ func pptxScanTimingWithLimits(sc *xmlScanner, lim *pptxParseLimits) (map[string]
 						}
 					case "tav":
 						if top.inTavLst {
-							top.curTav = SlideAnimKeyframe{
+							top.curTav = SlideAnimationKeyframe{
 								Time:    sc.attrValue("tm"),
 								Formula: sc.attrValue("fmla"),
 							}
@@ -5348,11 +5348,11 @@ func pptxScanTimingWithLimits(sc *xmlScanner, lim *pptxParseLimits) (map[string]
 									top.anim.ValueType = tr.ValueType
 								}
 								if len(tr.Keyframes) > 0 {
-									top.anim.Keyframes = append([]SlideAnimKeyframe(nil), tr.Keyframes...)
+									top.anim.Keyframes = append([]SlideAnimationKeyframe(nil), tr.Keyframes...)
 								}
 							}
 						}
-						top.curTrack = SlideAnimTrack{}
+						top.curTrack = SlideAnimationTrack{}
 						top.inAnim = false
 						top.inTavLst = false
 						top.inTav = false
@@ -5434,7 +5434,7 @@ func pptxScanTimingWithLimits(sc *xmlScanner, lim *pptxParseLimits) (map[string]
 			}
 		}
 		anims[i].origDirKey = pptxAnimDirectionKey(anims[i])
-		anims[i].origTopTrackSig = pptxAnimTrackSignature(SlideAnimTrack{
+		anims[i].origTopTrackSig = pptxAnimTrackSignature(SlideAnimationTrack{
 			AttrName:  anims[i].AttrName,
 			CalcMode:  anims[i].CalcMode,
 			ValueType: anims[i].ValueType,
@@ -5460,7 +5460,7 @@ func pptxAnimDirectionKey(a SlideAnimation) string {
 // pptxAnimTrackSignature 计算单条属性动画轨道的语义签名
 // 入参: tr 单条属性动画轨道
 // 返回: string 轨道语义签名
-func pptxAnimTrackSignature(tr SlideAnimTrack) string {
+func pptxAnimTrackSignature(tr SlideAnimationTrack) string {
 	var sb strings.Builder
 	sb.WriteString(tr.AttrName)
 	sb.WriteByte('|')
@@ -5486,7 +5486,7 @@ func pptxAnimTrackSignature(tr SlideAnimTrack) string {
 // pptxAnimTracksSignature 计算多条属性动画轨道切片的语义签名
 // 入参: tracks 属性动画轨道列表
 // 返回: string 多轨语义签名
-func pptxAnimTracksSignature(tracks []SlideAnimTrack) string {
+func pptxAnimTracksSignature(tracks []SlideAnimationTrack) string {
 	if len(tracks) == 0 {
 		return ""
 	}
@@ -18972,18 +18972,18 @@ func pptxCloneAnimations(src []SlideAnimation) []SlideAnimation {
 			cp.SubTargetCategoryIndex = &v
 		}
 		if len(a.Keyframes) > 0 {
-			cp.Keyframes = append([]SlideAnimKeyframe(nil), a.Keyframes...)
+			cp.Keyframes = append([]SlideAnimationKeyframe(nil), a.Keyframes...)
 		}
 		if len(a.Tracks) > 0 {
-			cp.Tracks = make([]SlideAnimTrack, len(a.Tracks))
+			cp.Tracks = make([]SlideAnimationTrack, len(a.Tracks))
 			for ti, tr := range a.Tracks {
-				cp.Tracks[ti] = SlideAnimTrack{
+				cp.Tracks[ti] = SlideAnimationTrack{
 					AttrName:  tr.AttrName,
 					CalcMode:  tr.CalcMode,
 					ValueType: tr.ValueType,
 				}
 				if len(tr.Keyframes) > 0 {
-					cp.Tracks[ti].Keyframes = append([]SlideAnimKeyframe(nil), tr.Keyframes...)
+					cp.Tracks[ti].Keyframes = append([]SlideAnimationKeyframe(nil), tr.Keyframes...)
 				}
 			}
 		}
@@ -30022,7 +30022,7 @@ func (p *pptxProvider) pptxParseSlideUncached(ctx context.Context, index int) (*
 				}
 			}
 			animations[i].origDirKey = pptxAnimDirectionKey(animations[i])
-			animations[i].origTopTrackSig = pptxAnimTrackSignature(SlideAnimTrack{
+			animations[i].origTopTrackSig = pptxAnimTrackSignature(SlideAnimationTrack{
 				AttrName:  animations[i].AttrName,
 				CalcMode:  animations[i].CalcMode,
 				ValueType: animations[i].ValueType,
