@@ -3516,7 +3516,7 @@ func convertBaseColorLayer(fonts *fontCatalog, face *basefont.Face, cl basefont.
 			sp.EndAngle = cl.EndAngle
 		}
 		layer.Paint = sp
-		layer.StopUseFg = useFg
+		layer.StopUseForeground = useFg
 	}
 	return layer, true
 }

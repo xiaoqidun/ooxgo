@@ -1635,14 +1635,14 @@ func htmlBuildWordShapeOwnSceneElements(sh *WordShape, ox, oy float64, out *[]Sc
 		}
 		mat = m.Mul(gfxgo.Translate(-cx, -cy))
 	}
-	if len(sh.BlipData) > 0 {
+	if len(sh.ImageData) > 0 {
 		*out = append(*out, SceneElement{
 			Kind: SceneElementImage,
 			Image: &SceneImage{
-				Data:         sh.BlipData,
-				Format:       sh.BlipFormat,
+				Data:         sh.ImageData,
+				Format:       sh.ImageFormat,
 				Bounds:       rect,
-				Crop:         sh.BlipCrop,
+				Crop:         sh.Crop,
 				Matrix:       mat,
 				Opacity:      1,
 				ImageEffects: sh.ImageEffects,
@@ -3804,7 +3804,7 @@ func htmlWriteSceneTableHTML(dst *bytes.Buffer, tbl SceneTable) {
 					st.WriteString(al)
 					st.WriteByte(';')
 				}
-				if va := htmlVAlignCSS(cell.VAlign); va != "" {
+				if va := htmlVAlignCSS(cell.VerticalAlign); va != "" {
 					st.WriteString("vertical-align:")
 					st.WriteString(va)
 					st.WriteByte(';')
@@ -4403,7 +4403,7 @@ func htmlDocxRunsHaveVisible(runs []WordRun, revMode string) (bool, int, int) {
 		}
 		if run.Ruby != nil {
 			bh, bi, bn := htmlDocxRunsHaveVisible(run.Ruby.Base, revMode)
-			rh, ri, rn := htmlDocxRunsHaveVisible(run.Ruby.RT, revMode)
+			rh, ri, rn := htmlDocxRunsHaveVisible(run.Ruby.RubyText, revMode)
 			if bh || rh {
 				has = true
 				imgCnt += bi + ri
@@ -5085,10 +5085,10 @@ func htmlDocxMergeRunStyle(dst *htmlDocxStyleResolved, src *WordRun, th *themeDa
 	if f := strings.TrimSpace(src.FontFamily); f != "" {
 		dst.fontFamily = f
 	}
-	if f := strings.TrimSpace(src.FontAscii); f != "" {
+	if f := strings.TrimSpace(src.FontASCII); f != "" {
 		dst.fontAscii = f
-	} else if src.FontAsciiTheme != "" && th != nil {
-		if tf := th.resolveThemeFontForLang(src.FontAsciiTheme, ""); tf != "" {
+	} else if src.FontASCIITheme != "" && th != nil {
+		if tf := th.resolveThemeFontForLang(src.FontASCIITheme, ""); tf != "" {
 			dst.fontAscii = tf
 		}
 	}
@@ -5627,8 +5627,8 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 		if sh == nil {
 			return
 		}
-		if len(sh.BlipData) > 0 {
-			emittedImgHashes[sha256.Sum256(sh.BlipData)] = true
+		if len(sh.ImageData) > 0 {
+			emittedImgHashes[sha256.Sum256(sh.ImageData)] = true
 		}
 		for _, cim := range sh.ChildImages {
 			markImgHash(cim)
@@ -5657,7 +5657,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 			for _, rr := range run.Ruby.Base {
 				markRunImages(rr)
 			}
-			for _, rr := range run.Ruby.RT {
+			for _, rr := range run.Ruby.RubyText {
 				markRunImages(rr)
 			}
 		}
@@ -5842,16 +5842,16 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 		if sh == nil {
 			return nil
 		}
-		if len(sh.BlipData) > 0 {
-			emittedImgHashes[sha256.Sum256(sh.BlipData)] = true
+		if len(sh.ImageData) > 0 {
+			emittedImgHashes[sha256.Sum256(sh.ImageData)] = true
 		}
 		var regShapeBlips func(s *WordShape)
 		regShapeBlips = func(s *WordShape) {
 			if s == nil {
 				return
 			}
-			if len(s.BlipData) > 0 {
-				emittedImgHashes[sha256.Sum256(s.BlipData)] = true
+			if len(s.ImageData) > 0 {
+				emittedImgHashes[sha256.Sum256(s.ImageData)] = true
 			}
 			for _, c := range s.Children {
 				regShapeBlips(c)
@@ -5861,12 +5861,12 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 		hasBlocks := len(sh.Blocks) > 0
 		var ownElems []SceneElement
 		htmlBuildWordShapeOwnSceneElements(sh, 0, 0, &ownElems)
-		hasVisual := len(ownElems) > 0 && (!hasBlocks || sh.PresetGeom != "" || sh.CustomPath != nil || sh.Fill != nil || sh.Stroke != nil || len(sh.BlipData) > 0)
+		hasVisual := len(ownElems) > 0 && (!hasBlocks || sh.PresetGeom != "" || sh.CustomPath != nil || sh.Fill != nil || sh.Stroke != nil || len(sh.ImageData) > 0)
 		if hasBlocks && hasVisual {
 			hasVisFill := sh.Fill != nil && sh.Fill.Kind != ScenePaintNone && (sh.Fill.Kind != ScenePaintSolid || sh.Fill.Color.A > 0)
 			hasVisStroke := sh.Stroke != nil && sh.Stroke.Paint.Kind != ScenePaintNone && sh.Stroke.Width > 0
 			hasNonPlainGeom := sh.CustomPath != nil || (sh.PresetGeom != "" && sh.PresetGeom != "rect" && sh.PresetGeom != "textBox" && sh.PresetGeom != "roundRect")
-			isSimpleRect := !hasNonPlainGeom && (!hasVisFill || sh.Fill.Kind == ScenePaintSolid) && len(sh.BlipData) == 0 && sh.Rotation == 0 && !sh.FlipH && !sh.FlipV && sh.Effects == nil
+			isSimpleRect := !hasNonPlainGeom && (!hasVisFill || sh.Fill.Kind == ScenePaintSolid) && len(sh.ImageData) == 0 && sh.Rotation == 0 && !sh.FlipH && !sh.FlipV && sh.Effects == nil
 			if isSimpleRect {
 				feats.hasVector = true
 				var boxCSS strings.Builder
@@ -6145,7 +6145,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 				return err
 			}
 			_, _ = dst.WriteString(`<rp>(</rp><rt>`)
-			if err := renderRuns(dst, run.Ruby.RT, false, false, pStyleID); err != nil {
+			if err := renderRuns(dst, run.Ruby.RubyText, false, false, pStyleID); err != nil {
 				return err
 			}
 			_, _ = dst.WriteString(`</rt><rp>)</rp></ruby>`)
@@ -6211,7 +6211,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 			if effSize <= 0 {
 				effSize = inherited.fontSize
 			}
-			runFam := htmlDocxPickFontForText(run.FontFamily, run.FontAscii, run.FontHAnsi, run.FontEastAsia, run.FontCS, resolvedText)
+			runFam := htmlDocxPickFontForText(run.FontFamily, run.FontASCII, run.FontHAnsi, run.FontEastAsia, run.FontCS, resolvedText)
 			inhFam := htmlDocxPickFontForText(inherited.fontFamily, inherited.fontAscii, inherited.fontHAnsi, inherited.fontEastAsia, inherited.fontCS, resolvedText)
 			effFam := runFam
 			if effFam == "" {
@@ -6672,7 +6672,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 						st.WriteByte(';')
 					}
 				}
-				if va := htmlVAlignCSS(cell.VAlign); va != "" {
+				if va := htmlVAlignCSS(cell.VerticalAlign); va != "" {
 					st.WriteString("vertical-align:")
 					st.WriteString(va)
 					st.WriteByte(';')
@@ -8027,7 +8027,7 @@ func htmlXLSXSheetHasHeaderRow(wb *Workbook, sh *Sheet, sheetIdx int, visibleRow
 		if st == nil || htmlCellBorderToCSS(st.Borders[2]) == "" {
 			allBottomBorder = false
 		}
-		if st == nil || !strings.EqualFold(strings.TrimSpace(st.HAlign), "center") {
+		if st == nil || !strings.EqualFold(strings.TrimSpace(st.Align), "center") {
 			allCentered = false
 		}
 	}
@@ -8083,7 +8083,7 @@ func htmlXLSXSheetHasHeaderRow(wb *Workbook, sh *Sheet, sheetIdx int, visibleRow
 					break
 				}
 			}
-			if allCentered && (st == nil || !strings.EqualFold(strings.TrimSpace(st.HAlign), "center")) {
+			if allCentered && (st == nil || !strings.EqualFold(strings.TrimSpace(st.Align), "center")) {
 				nextHasDistinctStyle = true
 				break
 			}
@@ -8740,14 +8740,14 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 						css.WriteString("text-decoration:line-through;")
 					}
 					if st != nil {
-						if al := htmlParagraphAlignCSS(st.HAlign); al != "" {
+						if al := htmlParagraphAlignCSS(st.Align); al != "" {
 							css.WriteString("text-align:")
 							css.WriteString(al)
 							css.WriteByte(';')
 						} else if cell.Type == CellNumber && !asHeader {
 							css.WriteString("text-align:right;")
 						}
-						if va := htmlVAlignCSS(st.VAlign); va != "" {
+						if va := htmlVAlignCSS(st.VerticalAlign); va != "" {
 							css.WriteString("vertical-align:")
 							css.WriteString(va)
 							css.WriteByte(';')
@@ -8865,15 +8865,15 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 								if rt.Strikeout {
 									_, _ = bodyW.WriteString(`<s>`)
 								}
-								if strings.EqualFold(rt.VertAlign, "superscript") {
+								if strings.EqualFold(rt.FontBaseline, "superscript") {
 									_, _ = bodyW.WriteString(`<sup>`)
-								} else if strings.EqualFold(rt.VertAlign, "subscript") {
+								} else if strings.EqualFold(rt.FontBaseline, "subscript") {
 									_, _ = bodyW.WriteString(`<sub>`)
 								}
 								_, _ = bodyW.WriteString(strings.ReplaceAll(html.EscapeString(rt.Text), "\n", "<br>"))
-								if strings.EqualFold(rt.VertAlign, "subscript") {
+								if strings.EqualFold(rt.FontBaseline, "subscript") {
 									_, _ = bodyW.WriteString(`</sub>`)
-								} else if strings.EqualFold(rt.VertAlign, "superscript") {
+								} else if strings.EqualFold(rt.FontBaseline, "superscript") {
 									_, _ = bodyW.WriteString(`</sup>`)
 								}
 								if rt.Strikeout {
@@ -10184,7 +10184,7 @@ func htmlWritePPTXFlowCore(ctx context.Context, pres *Presentation, snap *htmlFl
 							css.WriteString(svgHexColor(*cell.Fill))
 							css.WriteByte(';')
 						}
-						if va := htmlVAlignCSS(cell.VAlign); va != "" {
+						if va := htmlVAlignCSS(cell.VerticalAlign); va != "" {
 							css.WriteString("vertical-align:")
 							css.WriteString(va)
 							css.WriteByte(';')
@@ -11717,7 +11717,7 @@ func (wb *Workbook) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOption
 			rOpts = append(rOpts, WithFonts(*effOpts.SVGOptions.Fonts))
 		}
 		if effOpts.SVGOptions.Warning != nil {
-			rOpts = append(rOpts, WithWarning(effOpts.SVGOptions.Warning))
+			rOpts = append(rOpts, WithReadWarning(effOpts.SVGOptions.Warning))
 		}
 		scenes, lerr := wb.Layout(ctx, rOpts...)
 		if lerr != nil {
@@ -11826,7 +11826,7 @@ func (p *Presentation) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOpt
 			rOpts = append(rOpts, WithFonts(*effOpts.SVGOptions.Fonts))
 		}
 		if effOpts.SVGOptions.Warning != nil {
-			rOpts = append(rOpts, WithWarning(effOpts.SVGOptions.Warning))
+			rOpts = append(rOpts, WithReadWarning(effOpts.SVGOptions.Warning))
 		}
 		scenes, lerr := p.Layout(ctx, rOpts...)
 		if lerr != nil {

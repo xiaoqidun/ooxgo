@@ -3495,6 +3495,13 @@ func aesCFB8Decrypt(block cipher.Block, iv, dst, src []byte) {
 	clear(outBuf[:])
 }
 
+// VerifyPassword 校验给定口令是否匹配当前ECMA-376保护哈希
+// 入参: password 待校验口令字节切片
+// 返回: bool 口令是否匹配, error 超限或不支持算法错误
+func (p ProtectionHash) VerifyPassword(password []byte) (bool, error) {
+	return p.VerifyPasswordContext(context.Background(), password)
+}
+
 // VerifyPasswordContext 携带上下文校验给定口令是否匹配当前ECMA-376保护哈希
 // 入参: ctx 取消上下文, password 待校验口令字节切片
 // 返回: bool 口令是否匹配, error 超限、不支持算法或取消错误

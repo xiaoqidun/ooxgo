@@ -120,20 +120,20 @@ type xlsxStreamSheetConfig struct {
 
 // SheetStreamCell 描述流式写入单行中的单个单元格数据、公式（含数组/动态数组/共享）、预注册样式、富文本、注音、内嵌图片、复选框与内外超链接
 type SheetStreamCell struct {
-	Value            any
-	Formula          string
-	FormulaType      string
-	FormulaRef       string
-	FormulaSharedIdx int
-	DynamicArray     bool
-	StyleID          int
-	RichText         []CellRichRun
-	Phonetic         string
-	Image            *CellImage
-	IsCheckbox       bool
-	LinkURI          string
-	LinkLocation     string
-	LinkTooltip      string
+	Value              any
+	Formula            string
+	FormulaType        string
+	FormulaRef         string
+	FormulaSharedIndex int
+	DynamicArray       bool
+	StyleID            int
+	RichText           []CellRichRun
+	Phonetic           string
+	Image              *CellImage
+	IsCheckbox         bool
+	LinkURI            string
+	LinkLocation       string
+	LinkTooltip        string
 }
 
 // SheetColumnMeta 描述流式读取工作表<cols>节点解析出的列区间宽度、隐藏、折叠、大纲层级与样式元数据
@@ -317,7 +317,7 @@ type WorkbookStreamWriter struct {
 	wpsHashByID            map[string][32]byte
 	wpsAnonByHash          map[[32]byte]string
 	wpsPairID              map[string]string
-	allPersons             []WorkbookCommentPerson
+	allPersons             []WorkbookPerson
 	personIDByAuthor       map[string]string
 	personSeenID           map[string]bool
 	personSeenUpper        map[string]bool
@@ -789,10 +789,10 @@ func WithSheetRowMaxDenseCols(maxCols int) SheetRowOption {
 	}
 }
 
-// WithPatchVars 配置模板工作表流式修补器要替换的{{key}}模板变量映射
+// WithSheetStreamPatchVars 配置模板工作表流式修补器要替换的{{key}}模板变量映射
 // 入参: vars 变量名到替换值的映射(整格纯占位符支持原生数值、布尔与时间类型)
 // 返回: SheetStreamPatchOption 修补器配置选项
-func WithPatchVars(vars map[string]any) SheetStreamPatchOption {
+func WithSheetStreamPatchVars(vars map[string]any) SheetStreamPatchOption {
 	cp := make(map[string]any, len(vars))
 	for k, v := range vars {
 		cp[k] = v
@@ -802,10 +802,10 @@ func WithPatchVars(vars map[string]any) SheetStreamPatchOption {
 	}
 }
 
-// WithPatchInheritRowStyle 配置模板修补器在覆写或追加数据行时按列继承指定模板0基行的单元格样式
+// WithSheetStreamPatchInheritRowStyle 配置模板修补器在覆写或追加数据行时按列继承指定模板0基行的单元格样式
 // 入参: row 模板样式参考0基行号
 // 返回: SheetStreamPatchOption 修补器配置选项
-func WithPatchInheritRowStyle(row int) SheetStreamPatchOption {
+func WithSheetStreamPatchInheritRowStyle(row int) SheetStreamPatchOption {
 	return func(c *xlsxStreamPatchConfig) {
 		if row >= 0 {
 			c.hasInheritRow = true
@@ -814,10 +814,10 @@ func WithPatchInheritRowStyle(row int) SheetStreamPatchOption {
 	}
 }
 
-// WithPatchSharedStrings 配置模板修补器写出新增字符串单元格时是否使用共享字符串表
+// WithSheetStreamPatchSharedStrings 配置模板修补器写出新增字符串单元格时是否使用共享字符串表
 // 入参: use 是否使用共享字符串表
 // 返回: SheetStreamPatchOption 修补器配置选项
-func WithPatchSharedStrings(use bool) SheetStreamPatchOption {
+func WithSheetStreamPatchSharedStrings(use bool) SheetStreamPatchOption {
 	return func(c *xlsxStreamPatchConfig) {
 		c.useSharedStr = use
 	}
@@ -2694,7 +2694,7 @@ func xlsxStreamFindNextSharedCutRow(startRow, endRow, startCol, endCol, si int, 
 		if pr.isSparse {
 			for col, sc := range pr.sparse {
 				if col >= startCol && col <= endCol {
-					if !(strings.EqualFold(sc.FormulaType, "shared") && sc.FormulaSharedIdx == si) {
+					if !(strings.EqualFold(sc.FormulaType, "shared") && sc.FormulaSharedIndex == si) {
 						return r
 					}
 				}
@@ -2706,7 +2706,7 @@ func xlsxStreamFindNextSharedCutRow(startRow, endRow, startCol, endCol, si int, 
 				return r
 			}
 			oc := pr.cells[col]
-			if !(strings.EqualFold(oc.FormulaType, "shared") && oc.FormulaSharedIdx == si) {
+			if !(strings.EqualFold(oc.FormulaType, "shared") && oc.FormulaSharedIndex == si) {
 				return r
 			}
 		}
@@ -2836,7 +2836,7 @@ func xlsxStreamPromoteOrphanedSharedInRow(rowXML []byte, rowIdx int, tagPfx stri
 			return false
 		}
 		sc, touched := prCur.sparse[col]
-		return touched && !(strings.EqualFold(sc.FormulaType, "shared") && sc.FormulaSharedIdx == si)
+		return touched && !(strings.EqualFold(sc.FormulaType, "shared") && sc.FormulaSharedIndex == si)
 	}
 	rowHasSparseConflict := func(m xlsxStreamOrphanShared, si int) bool {
 		if !curIsSparse {
@@ -2846,7 +2846,7 @@ func xlsxStreamPromoteOrphanedSharedInRow(rowXML []byte, rowIdx int, tagPfx stri
 			if m.hasRef && (col < m.refRng.StartCol || col > m.refRng.EndCol) {
 				continue
 			}
-			if !(strings.EqualFold(sc.FormulaType, "shared") && sc.FormulaSharedIdx == si) {
+			if !(strings.EqualFold(sc.FormulaType, "shared") && sc.FormulaSharedIndex == si) {
 				return true
 			}
 		}
@@ -5036,8 +5036,8 @@ func xlsxEncodeSSTItem(dst []byte, it xlsxSharedStringItem) []byte {
 		dst = append(dst, flags)
 		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(r.UnderlineStyle)))
 		dst = append(dst, r.UnderlineStyle...)
-		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(r.VertAlign)))
-		dst = append(dst, r.VertAlign...)
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(r.FontBaseline)))
+		dst = append(dst, r.FontBaseline...)
 		if r.Color != nil {
 			dst = binary.LittleEndian.AppendUint32(dst, math.Float32bits(r.Color.R))
 			dst = binary.LittleEndian.AppendUint32(dst, math.Float32bits(r.Color.G))
@@ -5129,7 +5129,7 @@ func xlsxDecodeSSTItem(b []byte) (xlsxSharedStringItem, bool) {
 				Underline:      flags&(1<<2) != 0,
 				UnderlineStyle: ulStyle,
 				Strikeout:      flags&(1<<3) != 0,
-				VertAlign:      va,
+				FontBaseline:   va,
 				Color:          clr,
 			}
 		}
@@ -5150,7 +5150,7 @@ func xlsxDecodeSSTItem(b []byte) (xlsxSharedStringItem, bool) {
 func xlsxEstimateSSTItemBytes(it xlsxSharedStringItem) int64 {
 	sz := int64(32 + len(it.text) + len(it.phonetic))
 	for _, r := range it.runs {
-		sz += int64(80 + len(r.Text) + len(r.FontFamily) + len(r.UnderlineStyle) + len(r.VertAlign))
+		sz += int64(80 + len(r.Text) + len(r.FontFamily) + len(r.UnderlineStyle) + len(r.FontBaseline))
 	}
 	return sz
 }
@@ -5671,7 +5671,7 @@ func xlsxStreamScanRichRunPr(sc *xmlStreamScanner, theme *themeData, pal *[64][3
 					v, has := sc.attrString("val")
 					run.Strikeout = !has || parseXMLBoolAttr(v)
 				case "vertAlign":
-					run.VertAlign = strings.ToLower(strings.TrimSpace(sc.attrValue("val")))
+					run.FontBaseline = strings.ToLower(strings.TrimSpace(sc.attrValue("val")))
 				case "color":
 					run.Color = xlsxStreamScanColorAttr(sc, theme, &black, pal)
 				}
@@ -6579,7 +6579,7 @@ func (b *xlsxStreamWriteSST) addRichWithPhonetic(runs []CellRichRun, phonetic st
 			if r.Strikeout {
 				kb.WriteByte('S')
 			}
-			kb.WriteString(r.VertAlign)
+			kb.WriteString(r.FontBaseline)
 			if r.Color != nil {
 				kb.WriteString(xlsxColorToARGBHex(*r.Color))
 			}
@@ -7702,7 +7702,7 @@ func (w *WorkbookStreamWriter) ensurePerson(author, pid string) string {
 			if dn == "" {
 				dn = "User"
 			}
-			w.allPersons = append(w.allPersons, WorkbookCommentPerson{ID: pid, DisplayName: dn, ProviderID: "None"})
+			w.allPersons = append(w.allPersons, WorkbookPerson{ID: pid, DisplayName: dn, ProviderID: "None"})
 			if author != "" {
 				if _, exists := w.personIDByAuthor[author]; !exists {
 					w.personIDByAuthor[author] = pid
@@ -7731,7 +7731,7 @@ func (w *WorkbookStreamWriter) ensurePerson(author, pid string) string {
 		}
 	}
 	w.personIDByAuthor[author] = newID
-	w.allPersons = append(w.allPersons, WorkbookCommentPerson{ID: newID, DisplayName: author, ProviderID: "None"})
+	w.allPersons = append(w.allPersons, WorkbookPerson{ID: newID, DisplayName: author, ProviderID: "None"})
 	return newID
 }
 
@@ -7984,12 +7984,12 @@ func (w *WorkbookStreamWriter) uniqueSheetName(name string, idx int) string {
 func (w *WorkbookStreamWriter) defaultDateStyleID(withTime bool) int {
 	if withTime {
 		if w.dateTimeStyleID < 0 {
-			w.dateTimeStyleID = w.sb.addStyle(&CellStyle{NumFmt: "yyyy-mm-dd hh:mm:ss"})
+			w.dateTimeStyleID = w.sb.addStyle(&CellStyle{NumberFormat: "yyyy-mm-dd hh:mm:ss"})
 		}
 		return w.dateTimeStyleID
 	}
 	if w.dateStyleID < 0 {
-		w.dateStyleID = w.sb.addStyle(&CellStyle{NumFmt: "yyyy-mm-dd"})
+		w.dateStyleID = w.sb.addStyle(&CellStyle{NumberFormat: "yyyy-mm-dd"})
 	}
 	return w.dateStyleID
 }
@@ -8018,7 +8018,7 @@ func (w *WorkbookStreamWriter) ensureDateStyleID(styleID int, withTime bool) int
 				st, nfID := w.tplStyles.styleAt(styleID)
 				code := ""
 				if st != nil {
-					code = st.NumFmt
+					code = st.NumberFormat
 				}
 				if xlsxIsDateFormat(nfID, code) {
 					w.dateCustomStyleCache[cacheKey] = styleID
@@ -8028,8 +8028,8 @@ func (w *WorkbookStreamWriter) ensureDateStyleID(styleID int, withTime bool) int
 				if st != nil {
 					cloned = *st
 				}
-				cloned.NumFmt = dateFmt
-				cloned.NumFmtID = 0
+				cloned.NumberFormat = dateFmt
+				cloned.NumberFormatID = 0
 				newID := w.mapStyleID(w.sb.addStyle(&cloned))
 				w.dateCustomStyleCache[cacheKey] = newID
 				return newID
@@ -8526,10 +8526,10 @@ func (w *WorkbookStreamWriter) RenameSheet(oldName, newName string) error {
 	return nil
 }
 
-// CopySheet 克隆指定名称的源工作表（支持模板原表、已修补表、已替换表与流式新建表），独立克隆全部独占子部件并保留路径大小写
+// DuplicateSheet 克隆指定名称的源工作表（支持模板原表、已修补表、已替换表与流式新建表），独立克隆全部独占子部件并保留路径大小写
 // 入参: srcName 源工作表名称, dstName 目标新工作表名称
 // 返回: error 参数无效、已关闭、未找到、重名冲突或读写错误
-func (w *WorkbookStreamWriter) CopySheet(srcName, dstName string) error {
+func (w *WorkbookStreamWriter) DuplicateSheet(srcName, dstName string) error {
 	if w == nil {
 		return fmt.Errorf("%w: workbook stream writer", ErrNilArgument)
 	}
@@ -8743,7 +8743,7 @@ func (w *WorkbookStreamWriter) WriteSheet(sheet *Sheet) error {
 		if len(ch.Series) == 0 && len(ch.RawXML) == 0 {
 			return w.fail(fmt.Errorf("%w: chart sheet %q has no chart", ErrInvalidArgument, sheet.Name))
 		}
-		if err := w.NewChartSheet(sheet.Name, ch); err != nil {
+		if err := w.WriteChartSheet(sheet.Name, ch); err != nil {
 			return err
 		}
 		if len(w.sheets) > 0 && (sheet.Hidden || sheet.VeryHidden) {
@@ -8978,18 +8978,18 @@ func (w *WorkbookStreamWriter) WriteSheet(sheet *Sheet) error {
 			for _, c := range srcColKeys {
 				cell := srcCols[c]
 				sc := SheetStreamCell{
-					Formula:          cell.Formula,
-					FormulaType:      cell.FormulaType,
-					FormulaRef:       cell.FormulaRef,
-					FormulaSharedIdx: cell.FormulaSharedIdx,
-					DynamicArray:     cell.DynamicArray,
-					StyleID:          regStyle(cell.Style),
-					RichText:         xlsxCloneRichRuns(cell.RichText),
-					Phonetic:         cell.Phonetic,
-					IsCheckbox:       cell.IsCheckbox,
-					LinkURI:          cell.LinkURI,
-					LinkLocation:     cell.LinkLocation,
-					LinkTooltip:      cell.LinkTooltip,
+					Formula:            cell.Formula,
+					FormulaType:        cell.FormulaType,
+					FormulaRef:         cell.FormulaRef,
+					FormulaSharedIndex: cell.FormulaSharedIndex,
+					DynamicArray:       cell.DynamicArray,
+					StyleID:            regStyle(cell.Style),
+					RichText:           xlsxCloneRichRuns(cell.RichText),
+					Phonetic:           cell.Phonetic,
+					IsCheckbox:         cell.IsCheckbox,
+					LinkURI:            cell.LinkURI,
+					LinkLocation:       cell.LinkLocation,
+					LinkTooltip:        cell.LinkTooltip,
 				}
 				if cell.Image != nil {
 					imgCopy := *cell.Image
@@ -9132,10 +9132,10 @@ func (w *WorkbookStreamWriter) WriteSheet(sheet *Sheet) error {
 	return sw.Flush()
 }
 
-// NewChartSheet 向流式工作簿写入一张独立的图表工作表（xl/chartsheets/sheetN.xml）
+// WriteChartSheet 向流式工作簿写入一张独立的图表工作表（xl/chartsheets/sheetN.xml）
 // 入参: name 图表工作表名称, ch 图表定义
 // 返回: error 空参数、已关闭、空图表或写出部件错误
-func (w *WorkbookStreamWriter) NewChartSheet(name string, ch Chart) error {
+func (w *WorkbookStreamWriter) WriteChartSheet(name string, ch Chart) error {
 	if w == nil {
 		return fmt.Errorf("%w: workbook stream writer", ErrNilArgument)
 	}
@@ -9594,7 +9594,7 @@ func (p *SheetStreamPatcher) PatchCell(row, col int, cell SheetStreamCell) error
 	return p.WriteSparseRow(row, map[int]SheetStreamCell{col: cell})
 }
 
-// AppendRow 登记向原模板工作表已有末行之后追加一行流式数据（未显式设StyleID的列按WithPatchInheritRowStyle自动继承模板列样式）
+// AppendRow 登记向原模板工作表已有末行之后追加一行流式数据（未显式设StyleID的列按WithSheetStreamPatchInheritRowStyle自动继承模板列样式）
 // 入参: cells 该行单元格切片, opts 可选行级选项
 // 返回: error 关闭或行列坐标越界错误
 func (p *SheetStreamPatcher) AppendRow(cells []SheetStreamCell, opts ...SheetStreamRowOptions) error {
@@ -10047,7 +10047,7 @@ func (p *SheetStreamPatcher) mergeToWriter(dst io.Writer, finalActiveIdx int, ne
 								if m.hasRef {
 									for col, spc := range ovRow.sparse {
 										if col >= m.refRng.StartCol && col <= m.refRng.EndCol {
-											if !(strings.EqualFold(spc.FormulaType, "shared") && spc.FormulaSharedIdx == si) {
+											if !(strings.EqualFold(spc.FormulaType, "shared") && spc.FormulaSharedIndex == si) {
 												conflict = true
 												break
 											}
@@ -10057,14 +10057,14 @@ func (p *SheetStreamPatcher) mergeToWriter(dst io.Writer, finalActiveIdx int, ne
 								if !conflict {
 									keptSI[si] = true
 								}
-							} else if strings.EqualFold(sc.FormulaType, "shared") && sc.FormulaSharedIdx == si && strings.TrimSpace(sc.Formula) != "" {
+							} else if strings.EqualFold(sc.FormulaType, "shared") && sc.FormulaSharedIndex == si && strings.TrimSpace(sc.Formula) != "" {
 								keptSI[si] = true
 							}
 						}
 					} else {
 						for _, oc := range ovRow.cells {
-							if strings.EqualFold(oc.FormulaType, "shared") && oc.FormulaSharedIdx >= 0 && strings.TrimSpace(oc.Formula) != "" {
-								keptSI[oc.FormulaSharedIdx] = true
+							if strings.EqualFold(oc.FormulaType, "shared") && oc.FormulaSharedIndex >= 0 && strings.TrimSpace(oc.Formula) != "" {
+								keptSI[oc.FormulaSharedIndex] = true
 							}
 						}
 					}
@@ -11935,7 +11935,7 @@ func (s *SheetStreamWriter) appendStreamCellXMLRaw(buf []byte, row, col int, cel
 				buf = append(buf, '"')
 			}
 			buf = append(buf, ` si="`...)
-			buf = strconv.AppendInt(buf, int64(max(0, cell.FormulaSharedIdx)), 10)
+			buf = strconv.AppendInt(buf, int64(max(0, cell.FormulaSharedIndex)), 10)
 			buf = append(buf, '"')
 			if formula == "" {
 				buf = append(buf, `/>`...)
@@ -12545,7 +12545,7 @@ func (s *SheetStreamWriter) AddDataValidation(dv DataValidation) error {
 	if err := s.checkOpen(); err != nil {
 		return err
 	}
-	sq := strings.TrimSpace(dv.SqRef)
+	sq := strings.TrimSpace(dv.RangeRef)
 	if sq == "" && len(dv.Ranges) == 0 {
 		return s.fail(fmt.Errorf("%w: data validation sqref", ErrNilArgument))
 	}
@@ -12566,14 +12566,14 @@ func (s *SheetStreamWriter) AddConditionalFormatting(cf ConditionalFormatting) e
 	if err := s.checkOpen(); err != nil {
 		return err
 	}
-	if len(cf.Rules) == 0 || (strings.TrimSpace(cf.SqRef) == "" && len(cf.Ranges) == 0) {
+	if len(cf.Rules) == 0 || (strings.TrimSpace(cf.RangeRef) == "" && len(cf.Ranges) == 0) {
 		return s.fail(fmt.Errorf("%w: conditional formatting", ErrNilArgument))
 	}
 	cp := cf
 	if len(cf.Ranges) > 0 {
 		cp.Ranges = append([]CellRange(nil), cf.Ranges...)
 	} else {
-		cp.Ranges = xlsxParseSqRef(cf.SqRef)
+		cp.Ranges = xlsxParseSqRef(cf.RangeRef)
 	}
 	cp.Rules = append([]ConditionalFormatRule(nil), cf.Rules...)
 	s.conditionalFormats = append(s.conditionalFormats, cp)
@@ -12759,7 +12759,7 @@ func (s *SheetStreamWriter) AddIgnoredError(ie SheetIgnoredError) error {
 	if err := s.checkOpen(); err != nil {
 		return err
 	}
-	if strings.TrimSpace(ie.SqRef) == "" {
+	if strings.TrimSpace(ie.RangeRef) == "" {
 		return s.fail(fmt.Errorf("%w: ignored error sqref", ErrInvalidArgument))
 	}
 	s.ignoredErrors = append(s.ignoredErrors, ie)
@@ -12869,11 +12869,11 @@ func (s *SheetStreamWriter) Flush() error {
 	if len(s.ignoredErrors) > 0 {
 		buf = append(buf, `<ignoredErrors>`...)
 		for _, ie := range s.ignoredErrors {
-			if ie.SqRef == "" {
+			if ie.RangeRef == "" {
 				continue
 			}
 			buf = append(buf, `<ignoredError sqref="`...)
-			buf = appendXMLEscaped(buf, ie.SqRef)
+			buf = appendXMLEscaped(buf, ie.RangeRef)
 			buf = append(buf, '"')
 			if ie.EvalError {
 				buf = append(buf, ` evalError="1"`...)
@@ -14100,7 +14100,7 @@ func (sr *SheetRowReader) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 				cell.Formula = formula
 				cell.FormulaType = fType
 				cell.FormulaRef = fRef
-				cell.FormulaSharedIdx = fSI
+				cell.FormulaSharedIndex = fSI
 				cell.hasCachedValue = hasCachedVal
 				if cmIdx > 0 {
 					if !sr.metaLoaded && sr.xp != nil {
@@ -14184,7 +14184,7 @@ func (sr *SheetRowReader) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 				}
 				numFmtCode := ""
 				if st != nil {
-					numFmtCode = st.NumFmt
+					numFmtCode = st.NumberFormat
 				}
 				switch cTypeCode {
 				case 's':
@@ -14374,7 +14374,7 @@ func (sr *SheetRowReader) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 			return sr.curSparse[i].col >= col
 		})
 		if idx < len(sr.curSparse) && sr.curSparse[idx].col == col {
-			fSI := sr.curSparse[idx].cell.FormulaSharedIdx
+			fSI := sr.curSparse[idx].cell.FormulaSharedIndex
 			if master, ok := sr.sharedMasters[fSI]; ok {
 				sr.curSparse[idx].cell.Formula = xlsxShiftFormula(master.formula, rowIdx-master.row, col-master.col)
 			}

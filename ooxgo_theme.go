@@ -394,7 +394,7 @@ type ThemeColorTransform struct {
 
 // ThemeGradientStop 表示主题格式方案渐变填充中的单个色标配置
 type ThemeGradientStop struct {
-	Pos             float64
+	Offset          float64
 	Color           gfxgo.Color
 	SchemeColor     string
 	HasColor        bool
@@ -1186,7 +1186,7 @@ func themeFillStyleEqual(a, b ThemeFillStyle) bool {
 	}
 	for i := range a.GradStops {
 		sa, sb := a.GradStops[i], b.GradStops[i]
-		if sa.Pos != sb.Pos || sa.SchemeColor != sb.SchemeColor || !themeColorTransformsEqual(sa.ColorTransforms, sb.ColorTransforms) {
+		if sa.Offset != sb.Offset || sa.SchemeColor != sb.SchemeColor || !themeColorTransformsEqual(sa.ColorTransforms, sb.ColorTransforms) {
 			return false
 		}
 		if sa.SchemeColor == "" && (sa.HasColor != sb.HasColor || sa.Color != sb.Color) {
@@ -1580,7 +1580,7 @@ func publicThemeFillFromDML(f dmlFill, raw []byte, td *themeData) ThemeFillStyle
 			for i, gs := range f.GradStops {
 				cp, scheme, mods := resolveSpec(gs.Color)
 				st := ThemeGradientStop{
-					Pos:             gs.Pos,
+					Offset:          gs.Pos,
 					SchemeColor:     scheme,
 					ColorTransforms: mods,
 				}
@@ -1663,7 +1663,7 @@ func dmlFillFromPublicTheme(f ThemeFillStyle) dmlFill {
 					cp := gs.Color
 					cPtr = &cp
 				}
-				out.GradStops[i] = dmlGradStop{Pos: clamp01(gs.Pos), Color: makeColor(gs.SchemeColor, cPtr, gs.ColorTransforms)}
+				out.GradStops[i] = dmlGradStop{Pos: clamp01(gs.Offset), Color: makeColor(gs.SchemeColor, cPtr, gs.ColorTransforms)}
 			}
 		}
 	case "pattern":
@@ -3829,7 +3829,7 @@ func appendThemeFillStyleXML(dst []byte, pfx string, f ThemeFillStyle) []byte {
 			dst = append(dst, '<')
 			dst = appendThemeTagPrefix(dst, pfx, "gs")
 			dst = append(dst, ` pos="`...)
-			dst = strconv.AppendInt(dst, int64(math.Round(clamp01(gs.Pos)*100000.0)), 10)
+			dst = strconv.AppendInt(dst, int64(math.Round(clamp01(gs.Offset)*100000.0)), 10)
 			dst = append(dst, `">`...)
 			var cp *gfxgo.Color
 			if gs.HasColor || !isZeroThemeColor(gs.Color) {

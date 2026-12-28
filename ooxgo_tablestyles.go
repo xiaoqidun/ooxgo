@@ -27,154 +27,154 @@ import (
 
 // PowerPoint全部74种内置标准表格样式GUID常量
 const (
-	// TableStyleNoStyleNoGrid 表示无样式无网格表格样式
-	TableStyleNoStyleNoGrid = "{2D5ABB26-0587-4C30-8999-92F81FD0307C}"
-	// TableStyleNoStyleTableGrid 表示无样式普通网格表格样式
-	TableStyleNoStyleTableGrid = "{5940675A-B579-460E-94D1-54222C63F5DA}"
-	// TableStyleThemedStyle1Accent1 表示主题样式1-强调色1
-	TableStyleThemedStyle1Accent1 = "{3C2FFA5D-87B4-456A-9821-1D502468CF0F}"
-	// TableStyleThemedStyle1Accent2 表示主题样式1-强调色2
-	TableStyleThemedStyle1Accent2 = "{284E427A-3D55-4303-BF80-6455036E1DE7}"
-	// TableStyleThemedStyle1Accent3 表示主题样式1-强调色3
-	TableStyleThemedStyle1Accent3 = "{69C7853C-536D-4A76-A0AE-DD22124D55A5}"
-	// TableStyleThemedStyle1Accent4 表示主题样式1-强调色4
-	TableStyleThemedStyle1Accent4 = "{775DCB02-9BB8-47FD-8907-85C794F793BA}"
-	// TableStyleThemedStyle1Accent5 表示主题样式1-强调色5
-	TableStyleThemedStyle1Accent5 = "{35758FB7-9AC5-4552-8A53-C91805E547FA}"
-	// TableStyleThemedStyle1Accent6 表示主题样式1-强调色6
-	TableStyleThemedStyle1Accent6 = "{08FB837D-C827-4EFA-A057-4D05807E0F7C}"
-	// TableStyleThemedStyle2Accent1 表示主题样式2-强调色1
-	TableStyleThemedStyle2Accent1 = "{D113A9D2-9D6B-4929-AA2D-F23B5EE8CBE7}"
-	// TableStyleThemedStyle2Accent2 表示主题样式2-强调色2
-	TableStyleThemedStyle2Accent2 = "{18603FDC-E32A-4AB5-989C-0864C3EAD2B8}"
-	// TableStyleThemedStyle2Accent3 表示主题样式2-强调色3
-	TableStyleThemedStyle2Accent3 = "{306799F8-075E-4A3A-A7F6-7FBC6576F1A4}"
-	// TableStyleThemedStyle2Accent4 表示主题样式2-强调色4
-	TableStyleThemedStyle2Accent4 = "{E269D01E-BC32-4049-B463-5C60D7B0CCD2}"
-	// TableStyleThemedStyle2Accent5 表示主题样式2-强调色5
-	TableStyleThemedStyle2Accent5 = "{327F97BB-C833-4FB7-BDE5-3F7075034690}"
-	// TableStyleThemedStyle2Accent6 表示主题样式2-强调色6
-	TableStyleThemedStyle2Accent6 = "{638B1855-1B75-4FBE-930C-398BA8C253C6}"
-	// TableStyleLightStyle1 表示浅色样式1
-	TableStyleLightStyle1 = "{9D7B26C5-4107-4FEC-AEDC-1716B250A1EF}"
-	// TableStyleLightStyle1Accent1 表示浅色样式1-强调色1
-	TableStyleLightStyle1Accent1 = "{3B4B98B0-60AC-42C2-AFA5-B58CD77FA1E5}"
-	// TableStyleLightStyle1Accent2 表示浅色样式1-强调色2
-	TableStyleLightStyle1Accent2 = "{0E3FDE45-AF77-4B5C-9715-49D594BDF05E}"
-	// TableStyleLightStyle1Accent3 表示浅色样式1-强调色3
-	TableStyleLightStyle1Accent3 = "{C083E6E3-FA7D-4D7B-A595-EF9225AFEA82}"
-	// TableStyleLightStyle1Accent4 表示浅色样式1-强调色4
-	TableStyleLightStyle1Accent4 = "{D27102A9-8310-4765-A935-A1911B00CA55}"
-	// TableStyleLightStyle1Accent5 表示浅色样式1-强调色5
-	TableStyleLightStyle1Accent5 = "{5FD0F851-EC5A-4D38-B0AD-8093EC10F338}"
-	// TableStyleLightStyle1Accent6 表示浅色样式1-强调色6
-	TableStyleLightStyle1Accent6 = "{68D230F3-CF80-4859-8CE7-A43EE81993B5}"
-	// TableStyleLightStyle2 表示浅色样式2
-	TableStyleLightStyle2 = "{7E9639D4-E3E2-4D34-9284-5A2195B3D0D7}"
-	// TableStyleLightStyle2Accent1 表示浅色样式2-强调色1
-	TableStyleLightStyle2Accent1 = "{69012ECD-51FC-41F1-AA8D-1B2483CD663E}"
-	// TableStyleLightStyle2Accent2 表示浅色样式2-强调色2
-	TableStyleLightStyle2Accent2 = "{72833802-FEF1-4C79-8D5D-14CF1EAF98D9}"
-	// TableStyleLightStyle2Accent3 表示浅色样式2-强调色3
-	TableStyleLightStyle2Accent3 = "{F2DE63D5-997A-4646-A377-4702673A728D}"
-	// TableStyleLightStyle2Accent4 表示浅色样式2-强调色4
-	TableStyleLightStyle2Accent4 = "{17292A2E-F333-43FB-9621-5CBBE7FDCDCB}"
-	// TableStyleLightStyle2Accent5 表示浅色样式2-强调色5
-	TableStyleLightStyle2Accent5 = "{5A111915-BE36-4E01-A7E5-04B1672EAD32}"
-	// TableStyleLightStyle2Accent6 表示浅色样式2-强调色6
-	TableStyleLightStyle2Accent6 = "{912C8C85-51F0-491E-9774-3900AFEF0FD7}"
-	// TableStyleLightStyle3 表示浅色样式3
-	TableStyleLightStyle3 = "{616DA210-FB5B-4158-B5E0-FEB733F419BA}"
-	// TableStyleLightStyle3Accent1 表示浅色样式3-强调色1
-	TableStyleLightStyle3Accent1 = "{BC89EF96-8CEA-46FF-86C4-4CE0E7609802}"
-	// TableStyleLightStyle3Accent2 表示浅色样式3-强调色2
-	TableStyleLightStyle3Accent2 = "{5DA37D80-6434-44D0-A028-1B22A696006F}"
-	// TableStyleLightStyle3Accent3 表示浅色样式3-强调色3
-	TableStyleLightStyle3Accent3 = "{8799B23B-EC83-4686-B30A-512413B5E67A}"
-	// TableStyleLightStyle3Accent4 表示浅色样式3-强调色4
-	TableStyleLightStyle3Accent4 = "{ED083AE6-46FA-4A59-8FB0-9F97EB10719F}"
-	// TableStyleLightStyle3Accent5 表示浅色样式3-强调色5
-	TableStyleLightStyle3Accent5 = "{BDBED569-4797-4DF1-A0F4-6AAB3CD982D8}"
-	// TableStyleLightStyle3Accent6 表示浅色样式3-强调色6
-	TableStyleLightStyle3Accent6 = "{E8B1032C-EA38-4F05-BA0D-38AFFFC7BED3}"
-	// TableStyleMediumStyle1 表示中等深浅样式1
-	TableStyleMediumStyle1 = "{793D81CF-94F2-401A-BA57-92F5A7B2D0C5}"
-	// TableStyleMediumStyle1Accent1 表示中等深浅样式1-强调色1
-	TableStyleMediumStyle1Accent1 = "{B301B821-A1FF-4177-AEE7-76D212191A09}"
-	// TableStyleMediumStyle1Accent2 表示中等深浅样式1-强调色2
-	TableStyleMediumStyle1Accent2 = "{9DCAF9ED-07DC-4A11-8D7F-57B35C25682E}"
-	// TableStyleMediumStyle1Accent3 表示中等深浅样式1-强调色3
-	TableStyleMediumStyle1Accent3 = "{1FECB4D8-DB02-4DC6-A0A2-4F2EBAE1DC90}"
-	// TableStyleMediumStyle1Accent4 表示中等深浅样式1-强调色4
-	TableStyleMediumStyle1Accent4 = "{1E171933-4619-4E11-9A3F-F7608DF75F80}"
-	// TableStyleMediumStyle1Accent5 表示中等深浅样式1-强调色5
-	TableStyleMediumStyle1Accent5 = "{FABFCF23-3B69-468F-B69F-88F6DE6A72F2}"
-	// TableStyleMediumStyle1Accent6 表示中等深浅样式1-强调色6
-	TableStyleMediumStyle1Accent6 = "{10A1B5D5-9B99-4C35-A422-299274C87663}"
-	// TableStyleMediumStyle2 表示中等深浅样式2
-	TableStyleMediumStyle2 = "{073A0DAA-6AF3-43AB-8588-CEC1D06C72B9}"
-	// TableStyleMediumStyle2Accent1 表示中等深浅样式2-强调色1
-	TableStyleMediumStyle2Accent1 = "{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}"
-	// TableStyleMediumStyle2Accent2 表示中等深浅样式2-强调色2
-	TableStyleMediumStyle2Accent2 = "{21E4AEA4-8DFA-4A89-87EB-49C32662AFE0}"
-	// TableStyleMediumStyle2Accent3 表示中等深浅样式2-强调色3
-	TableStyleMediumStyle2Accent3 = "{F5AB1C69-6EDB-4FF4-983F-18BD219EF322}"
-	// TableStyleMediumStyle2Accent4 表示中等深浅样式2-强调色4
-	TableStyleMediumStyle2Accent4 = "{00A15C55-8517-42AA-B614-E9B94910E393}"
-	// TableStyleMediumStyle2Accent5 表示中等深浅样式2-强调色5
-	TableStyleMediumStyle2Accent5 = "{7DF18680-E054-41AD-8BC1-D1AEF772440D}"
-	// TableStyleMediumStyle2Accent6 表示中等深浅样式2-强调色6
-	TableStyleMediumStyle2Accent6 = "{93296810-A885-4BE3-A3E7-6D5BEEA58F35}"
-	// TableStyleMediumStyle3 表示中等深浅样式3
-	TableStyleMediumStyle3 = "{8EC20E35-A176-4012-BC5E-935CFFF8708E}"
-	// TableStyleMediumStyle3Accent1 表示中等深浅样式3-强调色1
-	TableStyleMediumStyle3Accent1 = "{6E25E649-3F16-4E02-A733-19D2CDBF48F0}"
-	// TableStyleMediumStyle3Accent2 表示中等深浅样式3-强调色2
-	TableStyleMediumStyle3Accent2 = "{85BE263C-DBD7-4A20-BB59-AAB30ACAA65A}"
-	// TableStyleMediumStyle3Accent3 表示中等深浅样式3-强调色3
-	TableStyleMediumStyle3Accent3 = "{EB344D84-9AFB-497E-A393-DC336BA19D2E}"
-	// TableStyleMediumStyle3Accent4 表示中等深浅样式3-强调色4
-	TableStyleMediumStyle3Accent4 = "{EB9631B5-78F2-41C9-869B-9F39066F8104}"
-	// TableStyleMediumStyle3Accent5 表示中等深浅样式3-强调色5
-	TableStyleMediumStyle3Accent5 = "{74C1A8A3-306A-4EB7-A6B1-4F7E0EB9C5D6}"
-	// TableStyleMediumStyle3Accent6 表示中等深浅样式3-强调色6
-	TableStyleMediumStyle3Accent6 = "{2A488322-F2BA-4B5B-9748-0D474271808F}"
-	// TableStyleMediumStyle4 表示中等深浅样式4
-	TableStyleMediumStyle4 = "{D7AC3CCA-C797-4891-BE02-D94E43425B78}"
-	// TableStyleMediumStyle4Accent1 表示中等深浅样式4-强调色1
-	TableStyleMediumStyle4Accent1 = "{69CF1AB2-1976-4502-BF36-3FF5EA218861}"
-	// TableStyleMediumStyle4Accent2 表示中等深浅样式4-强调色2
-	TableStyleMediumStyle4Accent2 = "{8A107856-5554-42FB-B03E-39F5DBC370BA}"
-	// TableStyleMediumStyle4Accent3 表示中等深浅样式4-强调色3
-	TableStyleMediumStyle4Accent3 = "{0505E3EF-67EA-436B-97B2-0124C06EBD24}"
-	// TableStyleMediumStyle4Accent4 表示中等深浅样式4-强调色4
-	TableStyleMediumStyle4Accent4 = "{C4B1156A-380E-4F78-BDF5-A606A8083BF9}"
-	// TableStyleMediumStyle4Accent5 表示中等深浅样式4-强调色5
-	TableStyleMediumStyle4Accent5 = "{22838BEF-8BB2-4498-84A7-C5851F593DF1}"
-	// TableStyleMediumStyle4Accent6 表示中等深浅样式4-强调色6
-	TableStyleMediumStyle4Accent6 = "{16D9F66E-5EB9-4882-86FB-DCBF35E3C3E4}"
-	// TableStyleDarkStyle1 表示深色样式1
-	TableStyleDarkStyle1 = "{E8034E78-7F5D-4C2E-B375-FC64B27BC917}"
-	// TableStyleDarkStyle1Accent1 表示深色样式1-强调色1
-	TableStyleDarkStyle1Accent1 = "{125E5076-3810-47DD-B79F-674D7AD40C01}"
-	// TableStyleDarkStyle1Accent2 表示深色样式1-强调色2
-	TableStyleDarkStyle1Accent2 = "{37CE84F3-28C3-443E-9E96-99CF82512B78}"
-	// TableStyleDarkStyle1Accent3 表示深色样式1-强调色3
-	TableStyleDarkStyle1Accent3 = "{D03447BB-5D67-496B-8E87-E561075AD55C}"
-	// TableStyleDarkStyle1Accent4 表示深色样式1-强调色4
-	TableStyleDarkStyle1Accent4 = "{E929F9F4-4A8F-4326-A1B4-22849713DDAB}"
-	// TableStyleDarkStyle1Accent5 表示深色样式1-强调色5
-	TableStyleDarkStyle1Accent5 = "{8FD4443E-F989-4FC4-A0C8-D5A2AF1F390B}"
-	// TableStyleDarkStyle1Accent6 表示深色样式1-强调色6
-	TableStyleDarkStyle1Accent6 = "{AF606853-7671-496A-8E4F-DF71F8EC918B}"
-	// TableStyleDarkStyle2 表示深色样式2
-	TableStyleDarkStyle2 = "{5202B0CA-FC54-4496-8BCA-5EF66A818D29}"
-	// TableStyleDarkStyle2Accent1Accent2 表示深色样式2-强调色1/强调色2
-	TableStyleDarkStyle2Accent1Accent2 = "{0660B408-B3CF-4A94-85FC-2B1E0A45F4A2}"
-	// TableStyleDarkStyle2Accent3Accent4 表示深色样式2-强调色3/强调色4
-	TableStyleDarkStyle2Accent3Accent4 = "{91EBBBCC-DAD2-459C-BE2E-F6DE35CF9A28}"
-	// TableStyleDarkStyle2Accent5Accent6 表示深色样式2-强调色5/强调色6
-	TableStyleDarkStyle2Accent5Accent6 = "{46F890A9-2807-4EBB-B81D-B2AA78EC7F39}"
+	// SlideTableStyleNoStyleNoGrid 表示无样式无网格表格样式
+	SlideTableStyleNoStyleNoGrid = "{2D5ABB26-0587-4C30-8999-92F81FD0307C}"
+	// SlideTableStyleNoStyleTableGrid 表示无样式普通网格表格样式
+	SlideTableStyleNoStyleTableGrid = "{5940675A-B579-460E-94D1-54222C63F5DA}"
+	// SlideTableStyleThemedStyle1Accent1 表示主题样式1-强调色1
+	SlideTableStyleThemedStyle1Accent1 = "{3C2FFA5D-87B4-456A-9821-1D502468CF0F}"
+	// SlideTableStyleThemedStyle1Accent2 表示主题样式1-强调色2
+	SlideTableStyleThemedStyle1Accent2 = "{284E427A-3D55-4303-BF80-6455036E1DE7}"
+	// SlideTableStyleThemedStyle1Accent3 表示主题样式1-强调色3
+	SlideTableStyleThemedStyle1Accent3 = "{69C7853C-536D-4A76-A0AE-DD22124D55A5}"
+	// SlideTableStyleThemedStyle1Accent4 表示主题样式1-强调色4
+	SlideTableStyleThemedStyle1Accent4 = "{775DCB02-9BB8-47FD-8907-85C794F793BA}"
+	// SlideTableStyleThemedStyle1Accent5 表示主题样式1-强调色5
+	SlideTableStyleThemedStyle1Accent5 = "{35758FB7-9AC5-4552-8A53-C91805E547FA}"
+	// SlideTableStyleThemedStyle1Accent6 表示主题样式1-强调色6
+	SlideTableStyleThemedStyle1Accent6 = "{08FB837D-C827-4EFA-A057-4D05807E0F7C}"
+	// SlideTableStyleThemedStyle2Accent1 表示主题样式2-强调色1
+	SlideTableStyleThemedStyle2Accent1 = "{D113A9D2-9D6B-4929-AA2D-F23B5EE8CBE7}"
+	// SlideTableStyleThemedStyle2Accent2 表示主题样式2-强调色2
+	SlideTableStyleThemedStyle2Accent2 = "{18603FDC-E32A-4AB5-989C-0864C3EAD2B8}"
+	// SlideTableStyleThemedStyle2Accent3 表示主题样式2-强调色3
+	SlideTableStyleThemedStyle2Accent3 = "{306799F8-075E-4A3A-A7F6-7FBC6576F1A4}"
+	// SlideTableStyleThemedStyle2Accent4 表示主题样式2-强调色4
+	SlideTableStyleThemedStyle2Accent4 = "{E269D01E-BC32-4049-B463-5C60D7B0CCD2}"
+	// SlideTableStyleThemedStyle2Accent5 表示主题样式2-强调色5
+	SlideTableStyleThemedStyle2Accent5 = "{327F97BB-C833-4FB7-BDE5-3F7075034690}"
+	// SlideTableStyleThemedStyle2Accent6 表示主题样式2-强调色6
+	SlideTableStyleThemedStyle2Accent6 = "{638B1855-1B75-4FBE-930C-398BA8C253C6}"
+	// SlideTableStyleLightStyle1 表示浅色样式1
+	SlideTableStyleLightStyle1 = "{9D7B26C5-4107-4FEC-AEDC-1716B250A1EF}"
+	// SlideTableStyleLightStyle1Accent1 表示浅色样式1-强调色1
+	SlideTableStyleLightStyle1Accent1 = "{3B4B98B0-60AC-42C2-AFA5-B58CD77FA1E5}"
+	// SlideTableStyleLightStyle1Accent2 表示浅色样式1-强调色2
+	SlideTableStyleLightStyle1Accent2 = "{0E3FDE45-AF77-4B5C-9715-49D594BDF05E}"
+	// SlideTableStyleLightStyle1Accent3 表示浅色样式1-强调色3
+	SlideTableStyleLightStyle1Accent3 = "{C083E6E3-FA7D-4D7B-A595-EF9225AFEA82}"
+	// SlideTableStyleLightStyle1Accent4 表示浅色样式1-强调色4
+	SlideTableStyleLightStyle1Accent4 = "{D27102A9-8310-4765-A935-A1911B00CA55}"
+	// SlideTableStyleLightStyle1Accent5 表示浅色样式1-强调色5
+	SlideTableStyleLightStyle1Accent5 = "{5FD0F851-EC5A-4D38-B0AD-8093EC10F338}"
+	// SlideTableStyleLightStyle1Accent6 表示浅色样式1-强调色6
+	SlideTableStyleLightStyle1Accent6 = "{68D230F3-CF80-4859-8CE7-A43EE81993B5}"
+	// SlideTableStyleLightStyle2 表示浅色样式2
+	SlideTableStyleLightStyle2 = "{7E9639D4-E3E2-4D34-9284-5A2195B3D0D7}"
+	// SlideTableStyleLightStyle2Accent1 表示浅色样式2-强调色1
+	SlideTableStyleLightStyle2Accent1 = "{69012ECD-51FC-41F1-AA8D-1B2483CD663E}"
+	// SlideTableStyleLightStyle2Accent2 表示浅色样式2-强调色2
+	SlideTableStyleLightStyle2Accent2 = "{72833802-FEF1-4C79-8D5D-14CF1EAF98D9}"
+	// SlideTableStyleLightStyle2Accent3 表示浅色样式2-强调色3
+	SlideTableStyleLightStyle2Accent3 = "{F2DE63D5-997A-4646-A377-4702673A728D}"
+	// SlideTableStyleLightStyle2Accent4 表示浅色样式2-强调色4
+	SlideTableStyleLightStyle2Accent4 = "{17292A2E-F333-43FB-9621-5CBBE7FDCDCB}"
+	// SlideTableStyleLightStyle2Accent5 表示浅色样式2-强调色5
+	SlideTableStyleLightStyle2Accent5 = "{5A111915-BE36-4E01-A7E5-04B1672EAD32}"
+	// SlideTableStyleLightStyle2Accent6 表示浅色样式2-强调色6
+	SlideTableStyleLightStyle2Accent6 = "{912C8C85-51F0-491E-9774-3900AFEF0FD7}"
+	// SlideTableStyleLightStyle3 表示浅色样式3
+	SlideTableStyleLightStyle3 = "{616DA210-FB5B-4158-B5E0-FEB733F419BA}"
+	// SlideTableStyleLightStyle3Accent1 表示浅色样式3-强调色1
+	SlideTableStyleLightStyle3Accent1 = "{BC89EF96-8CEA-46FF-86C4-4CE0E7609802}"
+	// SlideTableStyleLightStyle3Accent2 表示浅色样式3-强调色2
+	SlideTableStyleLightStyle3Accent2 = "{5DA37D80-6434-44D0-A028-1B22A696006F}"
+	// SlideTableStyleLightStyle3Accent3 表示浅色样式3-强调色3
+	SlideTableStyleLightStyle3Accent3 = "{8799B23B-EC83-4686-B30A-512413B5E67A}"
+	// SlideTableStyleLightStyle3Accent4 表示浅色样式3-强调色4
+	SlideTableStyleLightStyle3Accent4 = "{ED083AE6-46FA-4A59-8FB0-9F97EB10719F}"
+	// SlideTableStyleLightStyle3Accent5 表示浅色样式3-强调色5
+	SlideTableStyleLightStyle3Accent5 = "{BDBED569-4797-4DF1-A0F4-6AAB3CD982D8}"
+	// SlideTableStyleLightStyle3Accent6 表示浅色样式3-强调色6
+	SlideTableStyleLightStyle3Accent6 = "{E8B1032C-EA38-4F05-BA0D-38AFFFC7BED3}"
+	// SlideTableStyleMediumStyle1 表示中等深浅样式1
+	SlideTableStyleMediumStyle1 = "{793D81CF-94F2-401A-BA57-92F5A7B2D0C5}"
+	// SlideTableStyleMediumStyle1Accent1 表示中等深浅样式1-强调色1
+	SlideTableStyleMediumStyle1Accent1 = "{B301B821-A1FF-4177-AEE7-76D212191A09}"
+	// SlideTableStyleMediumStyle1Accent2 表示中等深浅样式1-强调色2
+	SlideTableStyleMediumStyle1Accent2 = "{9DCAF9ED-07DC-4A11-8D7F-57B35C25682E}"
+	// SlideTableStyleMediumStyle1Accent3 表示中等深浅样式1-强调色3
+	SlideTableStyleMediumStyle1Accent3 = "{1FECB4D8-DB02-4DC6-A0A2-4F2EBAE1DC90}"
+	// SlideTableStyleMediumStyle1Accent4 表示中等深浅样式1-强调色4
+	SlideTableStyleMediumStyle1Accent4 = "{1E171933-4619-4E11-9A3F-F7608DF75F80}"
+	// SlideTableStyleMediumStyle1Accent5 表示中等深浅样式1-强调色5
+	SlideTableStyleMediumStyle1Accent5 = "{FABFCF23-3B69-468F-B69F-88F6DE6A72F2}"
+	// SlideTableStyleMediumStyle1Accent6 表示中等深浅样式1-强调色6
+	SlideTableStyleMediumStyle1Accent6 = "{10A1B5D5-9B99-4C35-A422-299274C87663}"
+	// SlideTableStyleMediumStyle2 表示中等深浅样式2
+	SlideTableStyleMediumStyle2 = "{073A0DAA-6AF3-43AB-8588-CEC1D06C72B9}"
+	// SlideTableStyleMediumStyle2Accent1 表示中等深浅样式2-强调色1
+	SlideTableStyleMediumStyle2Accent1 = "{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}"
+	// SlideTableStyleMediumStyle2Accent2 表示中等深浅样式2-强调色2
+	SlideTableStyleMediumStyle2Accent2 = "{21E4AEA4-8DFA-4A89-87EB-49C32662AFE0}"
+	// SlideTableStyleMediumStyle2Accent3 表示中等深浅样式2-强调色3
+	SlideTableStyleMediumStyle2Accent3 = "{F5AB1C69-6EDB-4FF4-983F-18BD219EF322}"
+	// SlideTableStyleMediumStyle2Accent4 表示中等深浅样式2-强调色4
+	SlideTableStyleMediumStyle2Accent4 = "{00A15C55-8517-42AA-B614-E9B94910E393}"
+	// SlideTableStyleMediumStyle2Accent5 表示中等深浅样式2-强调色5
+	SlideTableStyleMediumStyle2Accent5 = "{7DF18680-E054-41AD-8BC1-D1AEF772440D}"
+	// SlideTableStyleMediumStyle2Accent6 表示中等深浅样式2-强调色6
+	SlideTableStyleMediumStyle2Accent6 = "{93296810-A885-4BE3-A3E7-6D5BEEA58F35}"
+	// SlideTableStyleMediumStyle3 表示中等深浅样式3
+	SlideTableStyleMediumStyle3 = "{8EC20E35-A176-4012-BC5E-935CFFF8708E}"
+	// SlideTableStyleMediumStyle3Accent1 表示中等深浅样式3-强调色1
+	SlideTableStyleMediumStyle3Accent1 = "{6E25E649-3F16-4E02-A733-19D2CDBF48F0}"
+	// SlideTableStyleMediumStyle3Accent2 表示中等深浅样式3-强调色2
+	SlideTableStyleMediumStyle3Accent2 = "{85BE263C-DBD7-4A20-BB59-AAB30ACAA65A}"
+	// SlideTableStyleMediumStyle3Accent3 表示中等深浅样式3-强调色3
+	SlideTableStyleMediumStyle3Accent3 = "{EB344D84-9AFB-497E-A393-DC336BA19D2E}"
+	// SlideTableStyleMediumStyle3Accent4 表示中等深浅样式3-强调色4
+	SlideTableStyleMediumStyle3Accent4 = "{EB9631B5-78F2-41C9-869B-9F39066F8104}"
+	// SlideTableStyleMediumStyle3Accent5 表示中等深浅样式3-强调色5
+	SlideTableStyleMediumStyle3Accent5 = "{74C1A8A3-306A-4EB7-A6B1-4F7E0EB9C5D6}"
+	// SlideTableStyleMediumStyle3Accent6 表示中等深浅样式3-强调色6
+	SlideTableStyleMediumStyle3Accent6 = "{2A488322-F2BA-4B5B-9748-0D474271808F}"
+	// SlideTableStyleMediumStyle4 表示中等深浅样式4
+	SlideTableStyleMediumStyle4 = "{D7AC3CCA-C797-4891-BE02-D94E43425B78}"
+	// SlideTableStyleMediumStyle4Accent1 表示中等深浅样式4-强调色1
+	SlideTableStyleMediumStyle4Accent1 = "{69CF1AB2-1976-4502-BF36-3FF5EA218861}"
+	// SlideTableStyleMediumStyle4Accent2 表示中等深浅样式4-强调色2
+	SlideTableStyleMediumStyle4Accent2 = "{8A107856-5554-42FB-B03E-39F5DBC370BA}"
+	// SlideTableStyleMediumStyle4Accent3 表示中等深浅样式4-强调色3
+	SlideTableStyleMediumStyle4Accent3 = "{0505E3EF-67EA-436B-97B2-0124C06EBD24}"
+	// SlideTableStyleMediumStyle4Accent4 表示中等深浅样式4-强调色4
+	SlideTableStyleMediumStyle4Accent4 = "{C4B1156A-380E-4F78-BDF5-A606A8083BF9}"
+	// SlideTableStyleMediumStyle4Accent5 表示中等深浅样式4-强调色5
+	SlideTableStyleMediumStyle4Accent5 = "{22838BEF-8BB2-4498-84A7-C5851F593DF1}"
+	// SlideTableStyleMediumStyle4Accent6 表示中等深浅样式4-强调色6
+	SlideTableStyleMediumStyle4Accent6 = "{16D9F66E-5EB9-4882-86FB-DCBF35E3C3E4}"
+	// SlideTableStyleDarkStyle1 表示深色样式1
+	SlideTableStyleDarkStyle1 = "{E8034E78-7F5D-4C2E-B375-FC64B27BC917}"
+	// SlideTableStyleDarkStyle1Accent1 表示深色样式1-强调色1
+	SlideTableStyleDarkStyle1Accent1 = "{125E5076-3810-47DD-B79F-674D7AD40C01}"
+	// SlideTableStyleDarkStyle1Accent2 表示深色样式1-强调色2
+	SlideTableStyleDarkStyle1Accent2 = "{37CE84F3-28C3-443E-9E96-99CF82512B78}"
+	// SlideTableStyleDarkStyle1Accent3 表示深色样式1-强调色3
+	SlideTableStyleDarkStyle1Accent3 = "{D03447BB-5D67-496B-8E87-E561075AD55C}"
+	// SlideTableStyleDarkStyle1Accent4 表示深色样式1-强调色4
+	SlideTableStyleDarkStyle1Accent4 = "{E929F9F4-4A8F-4326-A1B4-22849713DDAB}"
+	// SlideTableStyleDarkStyle1Accent5 表示深色样式1-强调色5
+	SlideTableStyleDarkStyle1Accent5 = "{8FD4443E-F989-4FC4-A0C8-D5A2AF1F390B}"
+	// SlideTableStyleDarkStyle1Accent6 表示深色样式1-强调色6
+	SlideTableStyleDarkStyle1Accent6 = "{AF606853-7671-496A-8E4F-DF71F8EC918B}"
+	// SlideTableStyleDarkStyle2 表示深色样式2
+	SlideTableStyleDarkStyle2 = "{5202B0CA-FC54-4496-8BCA-5EF66A818D29}"
+	// SlideTableStyleDarkStyle2Accent1Accent2 表示深色样式2-强调色1/强调色2
+	SlideTableStyleDarkStyle2Accent1Accent2 = "{0660B408-B3CF-4A94-85FC-2B1E0A45F4A2}"
+	// SlideTableStyleDarkStyle2Accent3Accent4 表示深色样式2-强调色3/强调色4
+	SlideTableStyleDarkStyle2Accent3Accent4 = "{91EBBBCC-DAD2-459C-BE2E-F6DE35CF9A28}"
+	// SlideTableStyleDarkStyle2Accent5Accent6 表示深色样式2-强调色5/强调色6
+	SlideTableStyleDarkStyle2Accent5Accent6 = "{46F890A9-2807-4EBB-B81D-B2AA78EC7F39}"
 )
 
 // PowerPoint内置标准表格样式族枚举
@@ -197,80 +197,80 @@ const (
 // PowerPoint完整74种标准内置表格样式GUID映射表及缓存
 var (
 	pptBuiltinTableStyleSpecs = map[string]pptBuiltinTableStyleSpec{
-		TableStyleNoStyleNoGrid:            {ID: TableStyleNoStyleNoGrid, Name: "No Style, No Grid", Kind: pptTblKindNoGrid},
-		TableStyleNoStyleTableGrid:         {ID: TableStyleNoStyleTableGrid, Name: "No Style, Table Grid", Kind: pptTblKindTableGrid, Accent: "tx1"},
-		TableStyleThemedStyle1Accent1:      {ID: TableStyleThemedStyle1Accent1, Name: "Themed Style 1 - Accent 1", Kind: pptTblKindThemed1, Accent: "accent1"},
-		TableStyleThemedStyle1Accent2:      {ID: TableStyleThemedStyle1Accent2, Name: "Themed Style 1 - Accent 2", Kind: pptTblKindThemed1, Accent: "accent2"},
-		TableStyleThemedStyle1Accent3:      {ID: TableStyleThemedStyle1Accent3, Name: "Themed Style 1 - Accent 3", Kind: pptTblKindThemed1, Accent: "accent3"},
-		TableStyleThemedStyle1Accent4:      {ID: TableStyleThemedStyle1Accent4, Name: "Themed Style 1 - Accent 4", Kind: pptTblKindThemed1, Accent: "accent4"},
-		TableStyleThemedStyle1Accent5:      {ID: TableStyleThemedStyle1Accent5, Name: "Themed Style 1 - Accent 5", Kind: pptTblKindThemed1, Accent: "accent5"},
-		TableStyleThemedStyle1Accent6:      {ID: TableStyleThemedStyle1Accent6, Name: "Themed Style 1 - Accent 6", Kind: pptTblKindThemed1, Accent: "accent6"},
-		TableStyleThemedStyle2Accent1:      {ID: TableStyleThemedStyle2Accent1, Name: "Themed Style 2 - Accent 1", Kind: pptTblKindThemed2, Accent: "accent1"},
-		TableStyleThemedStyle2Accent2:      {ID: TableStyleThemedStyle2Accent2, Name: "Themed Style 2 - Accent 2", Kind: pptTblKindThemed2, Accent: "accent2"},
-		TableStyleThemedStyle2Accent3:      {ID: TableStyleThemedStyle2Accent3, Name: "Themed Style 2 - Accent 3", Kind: pptTblKindThemed2, Accent: "accent3"},
-		TableStyleThemedStyle2Accent4:      {ID: TableStyleThemedStyle2Accent4, Name: "Themed Style 2 - Accent 4", Kind: pptTblKindThemed2, Accent: "accent4"},
-		TableStyleThemedStyle2Accent5:      {ID: TableStyleThemedStyle2Accent5, Name: "Themed Style 2 - Accent 5", Kind: pptTblKindThemed2, Accent: "accent5"},
-		TableStyleThemedStyle2Accent6:      {ID: TableStyleThemedStyle2Accent6, Name: "Themed Style 2 - Accent 6", Kind: pptTblKindThemed2, Accent: "accent6"},
-		TableStyleLightStyle1:              {ID: TableStyleLightStyle1, Name: "Light Style 1", Kind: pptTblKindLight1, Accent: "tx1"},
-		TableStyleLightStyle1Accent1:       {ID: TableStyleLightStyle1Accent1, Name: "Light Style 1 - Accent 1", Kind: pptTblKindLight1, Accent: "accent1"},
-		TableStyleLightStyle1Accent2:       {ID: TableStyleLightStyle1Accent2, Name: "Light Style 1 - Accent 2", Kind: pptTblKindLight1, Accent: "accent2"},
-		TableStyleLightStyle1Accent3:       {ID: TableStyleLightStyle1Accent3, Name: "Light Style 1 - Accent 3", Kind: pptTblKindLight1, Accent: "accent3"},
-		TableStyleLightStyle1Accent4:       {ID: TableStyleLightStyle1Accent4, Name: "Light Style 1 - Accent 4", Kind: pptTblKindLight1, Accent: "accent4"},
-		TableStyleLightStyle1Accent5:       {ID: TableStyleLightStyle1Accent5, Name: "Light Style 1 - Accent 5", Kind: pptTblKindLight1, Accent: "accent5"},
-		TableStyleLightStyle1Accent6:       {ID: TableStyleLightStyle1Accent6, Name: "Light Style 1 - Accent 6", Kind: pptTblKindLight1, Accent: "accent6"},
-		TableStyleLightStyle2:              {ID: TableStyleLightStyle2, Name: "Light Style 2", Kind: pptTblKindLight2, Accent: "tx1"},
-		TableStyleLightStyle2Accent1:       {ID: TableStyleLightStyle2Accent1, Name: "Light Style 2 - Accent 1", Kind: pptTblKindLight2, Accent: "accent1"},
-		TableStyleLightStyle2Accent2:       {ID: TableStyleLightStyle2Accent2, Name: "Light Style 2 - Accent 2", Kind: pptTblKindLight2, Accent: "accent2"},
-		TableStyleLightStyle2Accent3:       {ID: TableStyleLightStyle2Accent3, Name: "Light Style 2 - Accent 3", Kind: pptTblKindLight2, Accent: "accent3"},
-		TableStyleLightStyle2Accent4:       {ID: TableStyleLightStyle2Accent4, Name: "Light Style 2 - Accent 4", Kind: pptTblKindLight2, Accent: "accent4"},
-		TableStyleLightStyle2Accent5:       {ID: TableStyleLightStyle2Accent5, Name: "Light Style 2 - Accent 5", Kind: pptTblKindLight2, Accent: "accent5"},
-		TableStyleLightStyle2Accent6:       {ID: TableStyleLightStyle2Accent6, Name: "Light Style 2 - Accent 6", Kind: pptTblKindLight2, Accent: "accent6"},
-		TableStyleLightStyle3:              {ID: TableStyleLightStyle3, Name: "Light Style 3", Kind: pptTblKindLight3, Accent: "tx1"},
-		TableStyleLightStyle3Accent1:       {ID: TableStyleLightStyle3Accent1, Name: "Light Style 3 - Accent 1", Kind: pptTblKindLight3, Accent: "accent1"},
-		TableStyleLightStyle3Accent2:       {ID: TableStyleLightStyle3Accent2, Name: "Light Style 3 - Accent 2", Kind: pptTblKindLight3, Accent: "accent2"},
-		TableStyleLightStyle3Accent3:       {ID: TableStyleLightStyle3Accent3, Name: "Light Style 3 - Accent 3", Kind: pptTblKindLight3, Accent: "accent3"},
-		TableStyleLightStyle3Accent4:       {ID: TableStyleLightStyle3Accent4, Name: "Light Style 3 - Accent 4", Kind: pptTblKindLight3, Accent: "accent4"},
-		TableStyleLightStyle3Accent5:       {ID: TableStyleLightStyle3Accent5, Name: "Light Style 3 - Accent 5", Kind: pptTblKindLight3, Accent: "accent5"},
-		TableStyleLightStyle3Accent6:       {ID: TableStyleLightStyle3Accent6, Name: "Light Style 3 - Accent 6", Kind: pptTblKindLight3, Accent: "accent6"},
-		TableStyleMediumStyle1:             {ID: TableStyleMediumStyle1, Name: "Medium Style 1", Kind: pptTblKindMedium1, Accent: "tx1"},
-		TableStyleMediumStyle1Accent1:      {ID: TableStyleMediumStyle1Accent1, Name: "Medium Style 1 - Accent 1", Kind: pptTblKindMedium1, Accent: "accent1"},
-		TableStyleMediumStyle1Accent2:      {ID: TableStyleMediumStyle1Accent2, Name: "Medium Style 1 - Accent 2", Kind: pptTblKindMedium1, Accent: "accent2"},
-		TableStyleMediumStyle1Accent3:      {ID: TableStyleMediumStyle1Accent3, Name: "Medium Style 1 - Accent 3", Kind: pptTblKindMedium1, Accent: "accent3"},
-		TableStyleMediumStyle1Accent4:      {ID: TableStyleMediumStyle1Accent4, Name: "Medium Style 1 - Accent 4", Kind: pptTblKindMedium1, Accent: "accent4"},
-		TableStyleMediumStyle1Accent5:      {ID: TableStyleMediumStyle1Accent5, Name: "Medium Style 1 - Accent 5", Kind: pptTblKindMedium1, Accent: "accent5"},
-		TableStyleMediumStyle1Accent6:      {ID: TableStyleMediumStyle1Accent6, Name: "Medium Style 1 - Accent 6", Kind: pptTblKindMedium1, Accent: "accent6"},
-		TableStyleMediumStyle2:             {ID: TableStyleMediumStyle2, Name: "Medium Style 2", Kind: pptTblKindMedium2, Accent: "tx1"},
-		TableStyleMediumStyle2Accent1:      {ID: TableStyleMediumStyle2Accent1, Name: "Medium Style 2 - Accent 1", Kind: pptTblKindMedium2, Accent: "accent1"},
-		TableStyleMediumStyle2Accent2:      {ID: TableStyleMediumStyle2Accent2, Name: "Medium Style 2 - Accent 2", Kind: pptTblKindMedium2, Accent: "accent2"},
-		TableStyleMediumStyle2Accent3:      {ID: TableStyleMediumStyle2Accent3, Name: "Medium Style 2 - Accent 3", Kind: pptTblKindMedium2, Accent: "accent3"},
-		TableStyleMediumStyle2Accent4:      {ID: TableStyleMediumStyle2Accent4, Name: "Medium Style 2 - Accent 4", Kind: pptTblKindMedium2, Accent: "accent4"},
-		TableStyleMediumStyle2Accent5:      {ID: TableStyleMediumStyle2Accent5, Name: "Medium Style 2 - Accent 5", Kind: pptTblKindMedium2, Accent: "accent5"},
-		TableStyleMediumStyle2Accent6:      {ID: TableStyleMediumStyle2Accent6, Name: "Medium Style 2 - Accent 6", Kind: pptTblKindMedium2, Accent: "accent6"},
-		TableStyleMediumStyle3:             {ID: TableStyleMediumStyle3, Name: "Medium Style 3", Kind: pptTblKindMedium3, Accent: "tx1"},
-		TableStyleMediumStyle3Accent1:      {ID: TableStyleMediumStyle3Accent1, Name: "Medium Style 3 - Accent 1", Kind: pptTblKindMedium3, Accent: "accent1"},
-		TableStyleMediumStyle3Accent2:      {ID: TableStyleMediumStyle3Accent2, Name: "Medium Style 3 - Accent 2", Kind: pptTblKindMedium3, Accent: "accent2"},
-		TableStyleMediumStyle3Accent3:      {ID: TableStyleMediumStyle3Accent3, Name: "Medium Style 3 - Accent 3", Kind: pptTblKindMedium3, Accent: "accent3"},
-		TableStyleMediumStyle3Accent4:      {ID: TableStyleMediumStyle3Accent4, Name: "Medium Style 3 - Accent 4", Kind: pptTblKindMedium3, Accent: "accent4"},
-		TableStyleMediumStyle3Accent5:      {ID: TableStyleMediumStyle3Accent5, Name: "Medium Style 3 - Accent 5", Kind: pptTblKindMedium3, Accent: "accent5"},
-		TableStyleMediumStyle3Accent6:      {ID: TableStyleMediumStyle3Accent6, Name: "Medium Style 3 - Accent 6", Kind: pptTblKindMedium3, Accent: "accent6"},
-		TableStyleMediumStyle4:             {ID: TableStyleMediumStyle4, Name: "Medium Style 4", Kind: pptTblKindMedium4, Accent: "tx1"},
-		TableStyleMediumStyle4Accent1:      {ID: TableStyleMediumStyle4Accent1, Name: "Medium Style 4 - Accent 1", Kind: pptTblKindMedium4, Accent: "accent1"},
-		TableStyleMediumStyle4Accent2:      {ID: TableStyleMediumStyle4Accent2, Name: "Medium Style 4 - Accent 2", Kind: pptTblKindMedium4, Accent: "accent2"},
-		TableStyleMediumStyle4Accent3:      {ID: TableStyleMediumStyle4Accent3, Name: "Medium Style 4 - Accent 3", Kind: pptTblKindMedium4, Accent: "accent3"},
-		TableStyleMediumStyle4Accent4:      {ID: TableStyleMediumStyle4Accent4, Name: "Medium Style 4 - Accent 4", Kind: pptTblKindMedium4, Accent: "accent4"},
-		TableStyleMediumStyle4Accent5:      {ID: TableStyleMediumStyle4Accent5, Name: "Medium Style 4 - Accent 5", Kind: pptTblKindMedium4, Accent: "accent5"},
-		TableStyleMediumStyle4Accent6:      {ID: TableStyleMediumStyle4Accent6, Name: "Medium Style 4 - Accent 6", Kind: pptTblKindMedium4, Accent: "accent6"},
-		TableStyleDarkStyle1:               {ID: TableStyleDarkStyle1, Name: "Dark Style 1", Kind: pptTblKindDark1, Accent: "tx1"},
-		TableStyleDarkStyle1Accent1:        {ID: TableStyleDarkStyle1Accent1, Name: "Dark Style 1 - Accent 1", Kind: pptTblKindDark1, Accent: "accent1"},
-		TableStyleDarkStyle1Accent2:        {ID: TableStyleDarkStyle1Accent2, Name: "Dark Style 1 - Accent 2", Kind: pptTblKindDark1, Accent: "accent2"},
-		TableStyleDarkStyle1Accent3:        {ID: TableStyleDarkStyle1Accent3, Name: "Dark Style 1 - Accent 3", Kind: pptTblKindDark1, Accent: "accent3"},
-		TableStyleDarkStyle1Accent4:        {ID: TableStyleDarkStyle1Accent4, Name: "Dark Style 1 - Accent 4", Kind: pptTblKindDark1, Accent: "accent4"},
-		TableStyleDarkStyle1Accent5:        {ID: TableStyleDarkStyle1Accent5, Name: "Dark Style 1 - Accent 5", Kind: pptTblKindDark1, Accent: "accent5"},
-		TableStyleDarkStyle1Accent6:        {ID: TableStyleDarkStyle1Accent6, Name: "Dark Style 1 - Accent 6", Kind: pptTblKindDark1, Accent: "accent6"},
-		TableStyleDarkStyle2:               {ID: TableStyleDarkStyle2, Name: "Dark Style 2", Kind: pptTblKindDark2, Accent: "tx1", Accent2: "dk2"},
-		TableStyleDarkStyle2Accent1Accent2: {ID: TableStyleDarkStyle2Accent1Accent2, Name: "Dark Style 2 - Accent 1/Accent 2", Kind: pptTblKindDark2, Accent: "accent1", Accent2: "accent2"},
-		TableStyleDarkStyle2Accent3Accent4: {ID: TableStyleDarkStyle2Accent3Accent4, Name: "Dark Style 2 - Accent 3/Accent 4", Kind: pptTblKindDark2, Accent: "accent3", Accent2: "accent4"},
-		TableStyleDarkStyle2Accent5Accent6: {ID: TableStyleDarkStyle2Accent5Accent6, Name: "Dark Style 2 - Accent 5/Accent 6", Kind: pptTblKindDark2, Accent: "accent5", Accent2: "accent6"},
+		SlideTableStyleNoStyleNoGrid:            {ID: SlideTableStyleNoStyleNoGrid, Name: "No Style, No Grid", Kind: pptTblKindNoGrid},
+		SlideTableStyleNoStyleTableGrid:         {ID: SlideTableStyleNoStyleTableGrid, Name: "No Style, Table Grid", Kind: pptTblKindTableGrid, Accent: "tx1"},
+		SlideTableStyleThemedStyle1Accent1:      {ID: SlideTableStyleThemedStyle1Accent1, Name: "Themed Style 1 - Accent 1", Kind: pptTblKindThemed1, Accent: "accent1"},
+		SlideTableStyleThemedStyle1Accent2:      {ID: SlideTableStyleThemedStyle1Accent2, Name: "Themed Style 1 - Accent 2", Kind: pptTblKindThemed1, Accent: "accent2"},
+		SlideTableStyleThemedStyle1Accent3:      {ID: SlideTableStyleThemedStyle1Accent3, Name: "Themed Style 1 - Accent 3", Kind: pptTblKindThemed1, Accent: "accent3"},
+		SlideTableStyleThemedStyle1Accent4:      {ID: SlideTableStyleThemedStyle1Accent4, Name: "Themed Style 1 - Accent 4", Kind: pptTblKindThemed1, Accent: "accent4"},
+		SlideTableStyleThemedStyle1Accent5:      {ID: SlideTableStyleThemedStyle1Accent5, Name: "Themed Style 1 - Accent 5", Kind: pptTblKindThemed1, Accent: "accent5"},
+		SlideTableStyleThemedStyle1Accent6:      {ID: SlideTableStyleThemedStyle1Accent6, Name: "Themed Style 1 - Accent 6", Kind: pptTblKindThemed1, Accent: "accent6"},
+		SlideTableStyleThemedStyle2Accent1:      {ID: SlideTableStyleThemedStyle2Accent1, Name: "Themed Style 2 - Accent 1", Kind: pptTblKindThemed2, Accent: "accent1"},
+		SlideTableStyleThemedStyle2Accent2:      {ID: SlideTableStyleThemedStyle2Accent2, Name: "Themed Style 2 - Accent 2", Kind: pptTblKindThemed2, Accent: "accent2"},
+		SlideTableStyleThemedStyle2Accent3:      {ID: SlideTableStyleThemedStyle2Accent3, Name: "Themed Style 2 - Accent 3", Kind: pptTblKindThemed2, Accent: "accent3"},
+		SlideTableStyleThemedStyle2Accent4:      {ID: SlideTableStyleThemedStyle2Accent4, Name: "Themed Style 2 - Accent 4", Kind: pptTblKindThemed2, Accent: "accent4"},
+		SlideTableStyleThemedStyle2Accent5:      {ID: SlideTableStyleThemedStyle2Accent5, Name: "Themed Style 2 - Accent 5", Kind: pptTblKindThemed2, Accent: "accent5"},
+		SlideTableStyleThemedStyle2Accent6:      {ID: SlideTableStyleThemedStyle2Accent6, Name: "Themed Style 2 - Accent 6", Kind: pptTblKindThemed2, Accent: "accent6"},
+		SlideTableStyleLightStyle1:              {ID: SlideTableStyleLightStyle1, Name: "Light Style 1", Kind: pptTblKindLight1, Accent: "tx1"},
+		SlideTableStyleLightStyle1Accent1:       {ID: SlideTableStyleLightStyle1Accent1, Name: "Light Style 1 - Accent 1", Kind: pptTblKindLight1, Accent: "accent1"},
+		SlideTableStyleLightStyle1Accent2:       {ID: SlideTableStyleLightStyle1Accent2, Name: "Light Style 1 - Accent 2", Kind: pptTblKindLight1, Accent: "accent2"},
+		SlideTableStyleLightStyle1Accent3:       {ID: SlideTableStyleLightStyle1Accent3, Name: "Light Style 1 - Accent 3", Kind: pptTblKindLight1, Accent: "accent3"},
+		SlideTableStyleLightStyle1Accent4:       {ID: SlideTableStyleLightStyle1Accent4, Name: "Light Style 1 - Accent 4", Kind: pptTblKindLight1, Accent: "accent4"},
+		SlideTableStyleLightStyle1Accent5:       {ID: SlideTableStyleLightStyle1Accent5, Name: "Light Style 1 - Accent 5", Kind: pptTblKindLight1, Accent: "accent5"},
+		SlideTableStyleLightStyle1Accent6:       {ID: SlideTableStyleLightStyle1Accent6, Name: "Light Style 1 - Accent 6", Kind: pptTblKindLight1, Accent: "accent6"},
+		SlideTableStyleLightStyle2:              {ID: SlideTableStyleLightStyle2, Name: "Light Style 2", Kind: pptTblKindLight2, Accent: "tx1"},
+		SlideTableStyleLightStyle2Accent1:       {ID: SlideTableStyleLightStyle2Accent1, Name: "Light Style 2 - Accent 1", Kind: pptTblKindLight2, Accent: "accent1"},
+		SlideTableStyleLightStyle2Accent2:       {ID: SlideTableStyleLightStyle2Accent2, Name: "Light Style 2 - Accent 2", Kind: pptTblKindLight2, Accent: "accent2"},
+		SlideTableStyleLightStyle2Accent3:       {ID: SlideTableStyleLightStyle2Accent3, Name: "Light Style 2 - Accent 3", Kind: pptTblKindLight2, Accent: "accent3"},
+		SlideTableStyleLightStyle2Accent4:       {ID: SlideTableStyleLightStyle2Accent4, Name: "Light Style 2 - Accent 4", Kind: pptTblKindLight2, Accent: "accent4"},
+		SlideTableStyleLightStyle2Accent5:       {ID: SlideTableStyleLightStyle2Accent5, Name: "Light Style 2 - Accent 5", Kind: pptTblKindLight2, Accent: "accent5"},
+		SlideTableStyleLightStyle2Accent6:       {ID: SlideTableStyleLightStyle2Accent6, Name: "Light Style 2 - Accent 6", Kind: pptTblKindLight2, Accent: "accent6"},
+		SlideTableStyleLightStyle3:              {ID: SlideTableStyleLightStyle3, Name: "Light Style 3", Kind: pptTblKindLight3, Accent: "tx1"},
+		SlideTableStyleLightStyle3Accent1:       {ID: SlideTableStyleLightStyle3Accent1, Name: "Light Style 3 - Accent 1", Kind: pptTblKindLight3, Accent: "accent1"},
+		SlideTableStyleLightStyle3Accent2:       {ID: SlideTableStyleLightStyle3Accent2, Name: "Light Style 3 - Accent 2", Kind: pptTblKindLight3, Accent: "accent2"},
+		SlideTableStyleLightStyle3Accent3:       {ID: SlideTableStyleLightStyle3Accent3, Name: "Light Style 3 - Accent 3", Kind: pptTblKindLight3, Accent: "accent3"},
+		SlideTableStyleLightStyle3Accent4:       {ID: SlideTableStyleLightStyle3Accent4, Name: "Light Style 3 - Accent 4", Kind: pptTblKindLight3, Accent: "accent4"},
+		SlideTableStyleLightStyle3Accent5:       {ID: SlideTableStyleLightStyle3Accent5, Name: "Light Style 3 - Accent 5", Kind: pptTblKindLight3, Accent: "accent5"},
+		SlideTableStyleLightStyle3Accent6:       {ID: SlideTableStyleLightStyle3Accent6, Name: "Light Style 3 - Accent 6", Kind: pptTblKindLight3, Accent: "accent6"},
+		SlideTableStyleMediumStyle1:             {ID: SlideTableStyleMediumStyle1, Name: "Medium Style 1", Kind: pptTblKindMedium1, Accent: "tx1"},
+		SlideTableStyleMediumStyle1Accent1:      {ID: SlideTableStyleMediumStyle1Accent1, Name: "Medium Style 1 - Accent 1", Kind: pptTblKindMedium1, Accent: "accent1"},
+		SlideTableStyleMediumStyle1Accent2:      {ID: SlideTableStyleMediumStyle1Accent2, Name: "Medium Style 1 - Accent 2", Kind: pptTblKindMedium1, Accent: "accent2"},
+		SlideTableStyleMediumStyle1Accent3:      {ID: SlideTableStyleMediumStyle1Accent3, Name: "Medium Style 1 - Accent 3", Kind: pptTblKindMedium1, Accent: "accent3"},
+		SlideTableStyleMediumStyle1Accent4:      {ID: SlideTableStyleMediumStyle1Accent4, Name: "Medium Style 1 - Accent 4", Kind: pptTblKindMedium1, Accent: "accent4"},
+		SlideTableStyleMediumStyle1Accent5:      {ID: SlideTableStyleMediumStyle1Accent5, Name: "Medium Style 1 - Accent 5", Kind: pptTblKindMedium1, Accent: "accent5"},
+		SlideTableStyleMediumStyle1Accent6:      {ID: SlideTableStyleMediumStyle1Accent6, Name: "Medium Style 1 - Accent 6", Kind: pptTblKindMedium1, Accent: "accent6"},
+		SlideTableStyleMediumStyle2:             {ID: SlideTableStyleMediumStyle2, Name: "Medium Style 2", Kind: pptTblKindMedium2, Accent: "tx1"},
+		SlideTableStyleMediumStyle2Accent1:      {ID: SlideTableStyleMediumStyle2Accent1, Name: "Medium Style 2 - Accent 1", Kind: pptTblKindMedium2, Accent: "accent1"},
+		SlideTableStyleMediumStyle2Accent2:      {ID: SlideTableStyleMediumStyle2Accent2, Name: "Medium Style 2 - Accent 2", Kind: pptTblKindMedium2, Accent: "accent2"},
+		SlideTableStyleMediumStyle2Accent3:      {ID: SlideTableStyleMediumStyle2Accent3, Name: "Medium Style 2 - Accent 3", Kind: pptTblKindMedium2, Accent: "accent3"},
+		SlideTableStyleMediumStyle2Accent4:      {ID: SlideTableStyleMediumStyle2Accent4, Name: "Medium Style 2 - Accent 4", Kind: pptTblKindMedium2, Accent: "accent4"},
+		SlideTableStyleMediumStyle2Accent5:      {ID: SlideTableStyleMediumStyle2Accent5, Name: "Medium Style 2 - Accent 5", Kind: pptTblKindMedium2, Accent: "accent5"},
+		SlideTableStyleMediumStyle2Accent6:      {ID: SlideTableStyleMediumStyle2Accent6, Name: "Medium Style 2 - Accent 6", Kind: pptTblKindMedium2, Accent: "accent6"},
+		SlideTableStyleMediumStyle3:             {ID: SlideTableStyleMediumStyle3, Name: "Medium Style 3", Kind: pptTblKindMedium3, Accent: "tx1"},
+		SlideTableStyleMediumStyle3Accent1:      {ID: SlideTableStyleMediumStyle3Accent1, Name: "Medium Style 3 - Accent 1", Kind: pptTblKindMedium3, Accent: "accent1"},
+		SlideTableStyleMediumStyle3Accent2:      {ID: SlideTableStyleMediumStyle3Accent2, Name: "Medium Style 3 - Accent 2", Kind: pptTblKindMedium3, Accent: "accent2"},
+		SlideTableStyleMediumStyle3Accent3:      {ID: SlideTableStyleMediumStyle3Accent3, Name: "Medium Style 3 - Accent 3", Kind: pptTblKindMedium3, Accent: "accent3"},
+		SlideTableStyleMediumStyle3Accent4:      {ID: SlideTableStyleMediumStyle3Accent4, Name: "Medium Style 3 - Accent 4", Kind: pptTblKindMedium3, Accent: "accent4"},
+		SlideTableStyleMediumStyle3Accent5:      {ID: SlideTableStyleMediumStyle3Accent5, Name: "Medium Style 3 - Accent 5", Kind: pptTblKindMedium3, Accent: "accent5"},
+		SlideTableStyleMediumStyle3Accent6:      {ID: SlideTableStyleMediumStyle3Accent6, Name: "Medium Style 3 - Accent 6", Kind: pptTblKindMedium3, Accent: "accent6"},
+		SlideTableStyleMediumStyle4:             {ID: SlideTableStyleMediumStyle4, Name: "Medium Style 4", Kind: pptTblKindMedium4, Accent: "tx1"},
+		SlideTableStyleMediumStyle4Accent1:      {ID: SlideTableStyleMediumStyle4Accent1, Name: "Medium Style 4 - Accent 1", Kind: pptTblKindMedium4, Accent: "accent1"},
+		SlideTableStyleMediumStyle4Accent2:      {ID: SlideTableStyleMediumStyle4Accent2, Name: "Medium Style 4 - Accent 2", Kind: pptTblKindMedium4, Accent: "accent2"},
+		SlideTableStyleMediumStyle4Accent3:      {ID: SlideTableStyleMediumStyle4Accent3, Name: "Medium Style 4 - Accent 3", Kind: pptTblKindMedium4, Accent: "accent3"},
+		SlideTableStyleMediumStyle4Accent4:      {ID: SlideTableStyleMediumStyle4Accent4, Name: "Medium Style 4 - Accent 4", Kind: pptTblKindMedium4, Accent: "accent4"},
+		SlideTableStyleMediumStyle4Accent5:      {ID: SlideTableStyleMediumStyle4Accent5, Name: "Medium Style 4 - Accent 5", Kind: pptTblKindMedium4, Accent: "accent5"},
+		SlideTableStyleMediumStyle4Accent6:      {ID: SlideTableStyleMediumStyle4Accent6, Name: "Medium Style 4 - Accent 6", Kind: pptTblKindMedium4, Accent: "accent6"},
+		SlideTableStyleDarkStyle1:               {ID: SlideTableStyleDarkStyle1, Name: "Dark Style 1", Kind: pptTblKindDark1, Accent: "tx1"},
+		SlideTableStyleDarkStyle1Accent1:        {ID: SlideTableStyleDarkStyle1Accent1, Name: "Dark Style 1 - Accent 1", Kind: pptTblKindDark1, Accent: "accent1"},
+		SlideTableStyleDarkStyle1Accent2:        {ID: SlideTableStyleDarkStyle1Accent2, Name: "Dark Style 1 - Accent 2", Kind: pptTblKindDark1, Accent: "accent2"},
+		SlideTableStyleDarkStyle1Accent3:        {ID: SlideTableStyleDarkStyle1Accent3, Name: "Dark Style 1 - Accent 3", Kind: pptTblKindDark1, Accent: "accent3"},
+		SlideTableStyleDarkStyle1Accent4:        {ID: SlideTableStyleDarkStyle1Accent4, Name: "Dark Style 1 - Accent 4", Kind: pptTblKindDark1, Accent: "accent4"},
+		SlideTableStyleDarkStyle1Accent5:        {ID: SlideTableStyleDarkStyle1Accent5, Name: "Dark Style 1 - Accent 5", Kind: pptTblKindDark1, Accent: "accent5"},
+		SlideTableStyleDarkStyle1Accent6:        {ID: SlideTableStyleDarkStyle1Accent6, Name: "Dark Style 1 - Accent 6", Kind: pptTblKindDark1, Accent: "accent6"},
+		SlideTableStyleDarkStyle2:               {ID: SlideTableStyleDarkStyle2, Name: "Dark Style 2", Kind: pptTblKindDark2, Accent: "tx1", Accent2: "dk2"},
+		SlideTableStyleDarkStyle2Accent1Accent2: {ID: SlideTableStyleDarkStyle2Accent1Accent2, Name: "Dark Style 2 - Accent 1/Accent 2", Kind: pptTblKindDark2, Accent: "accent1", Accent2: "accent2"},
+		SlideTableStyleDarkStyle2Accent3Accent4: {ID: SlideTableStyleDarkStyle2Accent3Accent4, Name: "Dark Style 2 - Accent 3/Accent 4", Kind: pptTblKindDark2, Accent: "accent3", Accent2: "accent4"},
+		SlideTableStyleDarkStyle2Accent5Accent6: {ID: SlideTableStyleDarkStyle2Accent5Accent6, Name: "Dark Style 2 - Accent 5/Accent 6", Kind: pptTblKindDark2, Accent: "accent5", Accent2: "accent6"},
 	}
 	pptBuiltinTableStyleOnce  sync.Once
 	pptBuiltinTableStyleCache map[string]*pptTableStyle
@@ -279,7 +279,7 @@ var (
 
 // TableStyleRefDef 表示自定义表格样式中的主题fillRef或lnRef格式方案索引与基准色引用
 type TableStyleRefDef struct {
-	Idx         int
+	Index       int
 	Color       *gfxgo.Color
 	SchemeColor string
 }
@@ -310,26 +310,26 @@ type TableCell3DDef struct {
 
 // TableStylePartDef 表示自定义表格样式单个分区的填充（纯色/渐变/图案/图片/fillRef）、八向边框（含对角斜线）、三维倒角、文字色、字族与粗斜体定义
 type TableStylePartDef struct {
-	Fill      *gfxgo.Color
-	FillPaint *ScenePaint
-	FillRef   *TableStyleRefDef
-	NoFill    bool
-	Left      *TableStyleBorderDef
-	Right     *TableStyleBorderDef
-	Top       *TableStyleBorderDef
-	Bottom    *TableStyleBorderDef
-	InsideH   *TableStyleBorderDef
-	InsideV   *TableStyleBorderDef
-	DiagTLBR  *TableStyleBorderDef
-	DiagBLTR  *TableStyleBorderDef
-	Cell3D    *TableCell3DDef
-	TextColor *gfxgo.Color
-	Bold      *bool
-	Italic    *bool
-	FontRef   string
-	FontLatin string
-	FontEA    string
-	FontCS    string
+	Fill         *gfxgo.Color
+	FillPaint    *ScenePaint
+	FillRef      *TableStyleRefDef
+	NoFill       bool
+	Left         *TableStyleBorderDef
+	Right        *TableStyleBorderDef
+	Top          *TableStyleBorderDef
+	Bottom       *TableStyleBorderDef
+	InsideH      *TableStyleBorderDef
+	InsideV      *TableStyleBorderDef
+	DiagTLBR     *TableStyleBorderDef
+	DiagBLTR     *TableStyleBorderDef
+	Cell3D       *TableCell3DDef
+	TextColor    *gfxgo.Color
+	Bold         *bool
+	Italic       *bool
+	FontRef      string
+	FontLatin    string
+	FontEastAsia string
+	FontCS       string
 }
 
 // TableStyleDef 表示PowerPoint自定义表格样式定义及全部13个条件分区样式
@@ -557,7 +557,7 @@ func MarshalTableStylesXML(styles []TableStyleDef, defaultStyleID string) ([]byt
 		}
 	}
 	if defID == "" {
-		defID = TableStyleMediumStyle2Accent1
+		defID = SlideTableStyleMediumStyle2Accent1
 	}
 	buf := make([]byte, 0, 256+len(styles)*512)
 	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`...)
@@ -668,7 +668,7 @@ func tableStyleRefDefFromInternal(ref pptTableStyleRef, th *themeData) *TableSty
 	if !ref.Has {
 		return nil
 	}
-	out := &TableStyleRefDef{Idx: ref.Idx}
+	out := &TableStyleRefDef{Index: ref.Idx}
 	if ref.Color.Kind == dmlColorScheme && ref.Color.Scheme != "" {
 		out.SchemeColor = ref.Color.Scheme
 	}
@@ -738,19 +738,19 @@ func tableStylePartDefFromInternal(ps *pptTablePartStyle, th *themeData) *TableS
 	}
 	unitRect := gfxgo.RectXYWH(0, 0, 100, 100)
 	out := &TableStylePartDef{
-		Left:      tableStyleBorderDefFromStroke(ps.Left, ps.BorderRefs[3], th),
-		Right:     tableStyleBorderDefFromStroke(ps.Right, ps.BorderRefs[1], th),
-		Top:       tableStyleBorderDefFromStroke(ps.Top, ps.BorderRefs[0], th),
-		Bottom:    tableStyleBorderDefFromStroke(ps.Bottom, ps.BorderRefs[2], th),
-		InsideH:   tableStyleBorderDefFromStroke(ps.InsideH, ps.BorderRefs[4], th),
-		InsideV:   tableStyleBorderDefFromStroke(ps.InsideV, ps.BorderRefs[5], th),
-		DiagTLBR:  tableStyleBorderDefFromStroke(ps.DiagTLBR, ps.BorderRefs[6], th),
-		DiagBLTR:  tableStyleBorderDefFromStroke(ps.DiagBLTR, ps.BorderRefs[7], th),
-		Cell3D:    cloneTableCell3D(ps.Cell3D),
-		FontRef:   ps.FontRef,
-		FontLatin: ps.FontLatin,
-		FontEA:    ps.FontEA,
-		FontCS:    ps.FontCS,
+		Left:         tableStyleBorderDefFromStroke(ps.Left, ps.BorderRefs[3], th),
+		Right:        tableStyleBorderDefFromStroke(ps.Right, ps.BorderRefs[1], th),
+		Top:          tableStyleBorderDefFromStroke(ps.Top, ps.BorderRefs[0], th),
+		Bottom:       tableStyleBorderDefFromStroke(ps.Bottom, ps.BorderRefs[2], th),
+		InsideH:      tableStyleBorderDefFromStroke(ps.InsideH, ps.BorderRefs[4], th),
+		InsideV:      tableStyleBorderDefFromStroke(ps.InsideV, ps.BorderRefs[5], th),
+		DiagTLBR:     tableStyleBorderDefFromStroke(ps.DiagTLBR, ps.BorderRefs[6], th),
+		DiagBLTR:     tableStyleBorderDefFromStroke(ps.DiagBLTR, ps.BorderRefs[7], th),
+		Cell3D:       cloneTableCell3D(ps.Cell3D),
+		FontRef:      ps.FontRef,
+		FontLatin:    ps.FontLatin,
+		FontEastAsia: ps.FontEA,
+		FontCS:       ps.FontCS,
 	}
 	if ps.Fill.Kind == dmlFillNone || (ps.FillRef.Has && ps.FillRef.Idx == 0) {
 		out.NoFill = true
@@ -869,7 +869,7 @@ func appendTableStyleRefXML(dst []byte, tag string, ref *TableStyleRefDef) []byt
 	dst = append(dst, `<a:`...)
 	dst = append(dst, tag...)
 	dst = append(dst, ` idx="`...)
-	dst = strconv.AppendInt(dst, int64(ref.Idx), 10)
+	dst = strconv.AppendInt(dst, int64(ref.Index), 10)
 	dst = append(dst, `">`...)
 	if ref.SchemeColor != "" {
 		dst = append(dst, `<a:schemeClr val="`...)
@@ -1051,7 +1051,7 @@ func appendTableStylePartXML(dst []byte, tag string, part *TableStylePartDef) []
 	if part == nil {
 		return dst
 	}
-	hasTx := part.TextColor != nil || part.Bold != nil || part.Italic != nil || part.FontRef != "" || part.FontLatin != "" || part.FontEA != "" || part.FontCS != ""
+	hasTx := part.TextColor != nil || part.Bold != nil || part.Italic != nil || part.FontRef != "" || part.FontLatin != "" || part.FontEastAsia != "" || part.FontCS != ""
 	hasBdr := part.Left != nil || part.Right != nil || part.Top != nil || part.Bottom != nil || part.InsideH != nil || part.InsideV != nil || part.DiagTLBR != nil || part.DiagBLTR != nil
 	hasFill := part.NoFill || part.Fill != nil || (part.FillPaint != nil && part.FillPaint.Kind != ScenePaintNone) || part.FillRef != nil
 	has3D := part.Cell3D != nil
@@ -1078,11 +1078,11 @@ func appendTableStylePartXML(dst []byte, tag string, part *TableStylePartDef) []
 			}
 		}
 		dst = append(dst, `>`...)
-		if part.FontLatin != "" || part.FontEA != "" || part.FontCS != "" {
+		if part.FontLatin != "" || part.FontEastAsia != "" || part.FontCS != "" {
 			dst = append(dst, `<a:font><a:latin typeface="`...)
 			dst = appendXMLEscaped(dst, part.FontLatin)
 			dst = append(dst, `"/><a:ea typeface="`...)
-			dst = appendXMLEscaped(dst, part.FontEA)
+			dst = appendXMLEscaped(dst, part.FontEastAsia)
 			dst = append(dst, `"/><a:cs typeface="`...)
 			dst = appendXMLEscaped(dst, part.FontCS)
 			dst = append(dst, `"/></a:font>`...)

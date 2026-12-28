@@ -4959,7 +4959,7 @@ func docxEvalDocumentFormulasContext(ctx context.Context, d *WordDocument, bmTex
 	for i := range d.Comments {
 		collectBlocks(d.Comments[i].Blocks, -1, -1, -1, 0, 0)
 	}
-	for _, extra := range []*[]WordBlock{&d.FootnoteSeparator, &d.FootnoteContSeparator, &d.FootnoteContNotice, &d.EndnoteSeparator, &d.EndnoteContSeparator, &d.EndnoteContNotice} {
+	for _, extra := range []*[]WordBlock{&d.FootnoteSeparator, &d.FootnoteContinuationSeparator, &d.FootnoteContinuationNotice, &d.EndnoteSeparator, &d.EndnoteContinuationSeparator, &d.EndnoteContinuationNotice} {
 		if len(*extra) > 0 {
 			collectBlocks(*extra, -1, -1, -1, 0, 0)
 		}
@@ -5251,7 +5251,7 @@ func docxResolveAnchorRect(anc *WordAnchor, w, h, pageW, pageH, minY, maxY, page
 		refL, refR = baseL, baseR
 	case "character":
 		if anchorX > 0 {
-			if anc.AlignH != "" {
+			if anc.HorizontalAlign != "" {
 				refL, refR = anchorX, anchorX
 			} else {
 				refL, refR = anchorX, baseR
@@ -5277,8 +5277,8 @@ func docxResolveAnchorRect(anc *WordAnchor, w, h, pageW, pageH, minY, maxY, page
 		}
 	}
 	var x float64
-	if anc.AlignH != "" {
-		al := strings.ToLower(strings.TrimSpace(anc.AlignH))
+	if anc.HorizontalAlign != "" {
+		al := strings.ToLower(strings.TrimSpace(anc.HorizontalAlign))
 		if al == "inside" {
 			if isEven {
 				al = "right"
@@ -5339,8 +5339,8 @@ func docxResolveAnchorRect(anc *WordAnchor, w, h, pageW, pageH, minY, maxY, page
 		refT, refB = curY, curY+lh
 	}
 	var y float64
-	if anc.AlignV != "" {
-		al := strings.ToLower(strings.TrimSpace(anc.AlignV))
+	if anc.VerticalAlign != "" {
+		al := strings.ToLower(strings.TrimSpace(anc.VerticalAlign))
 		if al == "inside" {
 			if isEven {
 				al = "bottom"
@@ -6150,7 +6150,7 @@ func docxParseSignatureLineAttrs(sc *xmlScanner) *WordSignatureLine {
 		SigningInstructions:  sc.attrValue("signinginstructions"),
 		ShowSignDate:         parseXMLBoolAttr(sc.attrValue("showsigndate")),
 		AllowComments:        parseXMLBoolAttr(sc.attrValue("allowcomments")),
-		ProvID:               sc.attrValue("provid"),
+		ProviderID:           sc.attrValue("provid"),
 	}
 	if sl.SuggestedSigner == "" {
 		sl.SuggestedSigner = sc.attrValue("suggestedSigner")
@@ -6164,8 +6164,8 @@ func docxParseSignatureLineAttrs(sc *xmlScanner) *WordSignatureLine {
 	if sl.SigningInstructions == "" {
 		sl.SigningInstructions = sc.attrValue("signingInstructions")
 	}
-	if sl.ProvID == "" {
-		sl.ProvID = sc.attrValue("provId")
+	if sl.ProviderID == "" {
+		sl.ProviderID = sc.attrValue("provId")
 	}
 	if v, ok := sc.attrString("showSignDate"); ok {
 		sl.ShowSignDate = parseXMLBoolAttr(v)
@@ -8046,9 +8046,9 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 				if sc.kind == xmlStart {
 					raw := strings.TrimSpace(sc.readElementText())
 					if inPosH {
-						anc.AlignH = raw
+						anc.HorizontalAlign = raw
 					} else if inPosV {
-						anc.AlignV = raw
+						anc.VerticalAlign = raw
 					}
 					continue
 				}
@@ -8597,41 +8597,41 @@ func (p *docxParser) parseWSPShape(sc *xmlScanner, part string, w, h float64, is
 	}
 	spCopy := spPr
 	sh := &WordShape{
-		PresetGeom:         preset,
-		Width:              w,
-		Height:             h,
-		X:                  spPr.Transform.X,
-		Y:                  spPr.Transform.Y,
-		Rotation:           spPr.Transform.Rot,
-		FlipH:              spPr.Transform.FlipH,
-		FlipV:              spPr.Transform.FlipV,
-		Fill:               fillPtr,
-		Stroke:             dmlStrokeToSceneStroke(spPr.Stroke, bounds, p.theme, nil, nil),
-		Blocks:             blocks,
-		AdjustValues:       spPr.AdjustValues,
-		CustomPath:         customPath,
-		CustomTextRect:     customTextRect,
-		Scene3D:            dmlScene3DToPublic(spPr.Scene3D),
-		Shape3D:            dmlShape3DToPublic(spPr.Shape3D, p.theme, nil),
-		TextWarp:           bodyPr.textWarp,
-		TextWarpAdjusts:    bodyPr.textWarpAdjusts,
-		TxbxID:             txbxID,
-		TxbxSeq:            txbxSeq,
-		IsLinkedTxbx:       isLinkedTxbx,
-		Effects:            dmlEffectsToSceneEffects(spPr.Effects, p.theme, nil, nil),
-		TextPadding:        bodyPr.inset,
-		HasTextPadding:     bodyPr.hasInset,
-		TextVAlign:         bodyPr.anchor,
-		TextVert:           bodyPr.vert,
-		TextWrap:           bodyPr.wrap,
-		TextAutoFit:        bodyPr.autoFit,
-		TextFontScale:      bodyPr.fontScale,
-		TextLnSpcReduction: bodyPr.lnSpcReduction,
-		IsConnector:        isCxn,
-		rawProps:           &spCopy,
-		pkg:                p.pkg,
-		theme:              p.theme,
-		part:               part,
+		PresetGeom:               preset,
+		Width:                    w,
+		Height:                   h,
+		X:                        spPr.Transform.X,
+		Y:                        spPr.Transform.Y,
+		Rotation:                 spPr.Transform.Rot,
+		FlipH:                    spPr.Transform.FlipH,
+		FlipV:                    spPr.Transform.FlipV,
+		Fill:                     fillPtr,
+		Stroke:                   dmlStrokeToSceneStroke(spPr.Stroke, bounds, p.theme, nil, nil),
+		Blocks:                   blocks,
+		AdjustValues:             spPr.AdjustValues,
+		CustomPath:               customPath,
+		CustomTextRect:           customTextRect,
+		Scene3D:                  dmlScene3DToPublic(spPr.Scene3D),
+		Shape3D:                  dmlShape3DToPublic(spPr.Shape3D, p.theme, nil),
+		TextWarp:                 bodyPr.textWarp,
+		TextWarpAdjusts:          bodyPr.textWarpAdjusts,
+		TextBoxID:                txbxID,
+		TextBoxSeq:               txbxSeq,
+		IsLinkedTextBox:          isLinkedTxbx,
+		Effects:                  dmlEffectsToSceneEffects(spPr.Effects, p.theme, nil, nil),
+		TextPadding:              bodyPr.inset,
+		HasTextPadding:           bodyPr.hasInset,
+		TextVerticalAlign:        bodyPr.anchor,
+		TextDirection:            bodyPr.vert,
+		TextWrap:                 bodyPr.wrap,
+		TextAutoFit:              bodyPr.autoFit,
+		TextFontScale:            bodyPr.fontScale,
+		TextLineSpacingReduction: bodyPr.lnSpcReduction,
+		IsConnector:              isCxn,
+		rawProps:                 &spCopy,
+		pkg:                      p.pkg,
+		theme:                    p.theme,
+		part:                     part,
 	}
 	if spPr.Fill.Kind == dmlFillBlip {
 		svgRID := spPr.Fill.BlipSVGRID
@@ -8641,20 +8641,20 @@ func (p *docxParser) parseWSPShape(sc *xmlScanner, part string, w, h float64, is
 		if svgRID != "" {
 			if target, ok := p.pkg.resolveRel(part, svgRID); ok {
 				if raw, err := p.pkg.readPart(target); err == nil && len(raw) > 0 {
-					sh.BlipData = raw
-					sh.BlipFormat = "svg"
+					sh.ImageData = raw
+					sh.ImageFormat = "svg"
 				}
 			}
 		}
-		if len(sh.BlipData) == 0 && spPr.Fill.BlipRID != "" {
+		if len(sh.ImageData) == 0 && spPr.Fill.BlipRID != "" {
 			if target, ok := p.pkg.resolveRel(part, spPr.Fill.BlipRID); ok {
 				if raw, err := p.pkg.readPart(target); err == nil && len(raw) > 0 {
-					sh.BlipData = raw
-					sh.BlipFormat = baseimg.Detect(raw)
+					sh.ImageData = raw
+					sh.ImageFormat = baseimg.Detect(raw)
 				}
 			}
 		}
-		sh.BlipCrop = dmlSrcRectToCrop(spPr.Fill.SrcRect)
+		sh.Crop = dmlSrcRectToCrop(spPr.Fill.SrcRect)
 		sh.ImageEffects = dmlBlipEffectsToSceneImageEffects(spPr.Fill, p.theme, nil, nil)
 	}
 	return sh
@@ -9625,18 +9625,18 @@ func (e *docxLayoutEngine) buildShapeElementsEx(sh *WordShape, x, y float64) ([]
 	var tElems []SceneElement
 	var tLinks []SceneLink
 	var innerX, innerY, innerW, innerH float64
-	isLinkedChain := sh.TxbxID > 0 && (e.linkedTxbxCounts[sh.TxbxID] > 1 || sh.IsLinkedTxbx)
+	isLinkedChain := sh.TextBoxID > 0 && (e.linkedTxbxCounts[sh.TextBoxID] > 1 || sh.IsLinkedTextBox)
 	if isLinkedChain {
 		textRect := resolveTextRect(w, h)
 		innerX = textRect.Min.X + insL
 		innerY = textRect.Min.Y + insT
 		innerW = math.Max(8.0, textRect.Width()-insL-insR)
 		innerH = math.Max(8.0, textRect.Height()-insT-insB)
-		if !sh.IsLinkedTxbx && len(blocks) > 0 {
+		if !sh.IsLinkedTextBox && len(blocks) > 0 {
 			if e.linkedTxbxStories == nil {
 				e.linkedTxbxStories = make(map[int][]WordBlock)
 			}
-			e.linkedTxbxStories[sh.TxbxID] = blocks
+			e.linkedTxbxStories[sh.TextBoxID] = blocks
 		}
 		targetPage := e.curPage
 		isFloat, behind, relH := false, sh.BehindDoc, 0
@@ -9648,8 +9648,8 @@ func (e *docxLayoutEngine) buildShapeElementsEx(sh *WordShape, x, y float64) ([]
 		}
 		if targetPage != nil {
 			slot := &docxLinkedTxbxSlot{
-				storyID:   sh.TxbxID,
-				seq:       sh.TxbxSeq,
+				storyID:   sh.TextBoxID,
+				seq:       sh.TextBoxSeq,
 				order:     len(e.linkedTxbxAll),
 				page:      targetPage,
 				isFloat:   isFloat,
@@ -9664,8 +9664,8 @@ func (e *docxLayoutEngine) buildShapeElementsEx(sh *WordShape, x, y float64) ([]
 				innerW:    innerW,
 				innerH:    innerH,
 				rotation:  sh.Rotation,
-				vAlign:    sh.TextVAlign,
-				textVert:  sh.TextVert,
+				vAlign:    sh.TextVerticalAlign,
+				textVert:  sh.TextDirection,
 				textWrap:  sh.TextWrap,
 				textWarp:  sh.TextWarp,
 				warpAdj:   sh.TextWarpAdjusts,
@@ -9673,7 +9673,7 @@ func (e *docxLayoutEngine) buildShapeElementsEx(sh *WordShape, x, y float64) ([]
 			if e.linkedTxbxSlots == nil {
 				e.linkedTxbxSlots = make(map[int][]*docxLinkedTxbxSlot)
 			}
-			e.linkedTxbxSlots[sh.TxbxID] = append(e.linkedTxbxSlots[sh.TxbxID], slot)
+			e.linkedTxbxSlots[sh.TextBoxID] = append(e.linkedTxbxSlots[sh.TextBoxID], slot)
 			e.linkedTxbxAll = append(e.linkedTxbxAll, slot)
 		}
 		blocks = nil
@@ -9695,15 +9695,15 @@ func (e *docxLayoutEngine) buildShapeElementsEx(sh *WordShape, x, y float64) ([]
 			initScale = sh.TextFontScale
 		}
 		lnRed := 0.0
-		if isNormAutoFit && sh.TextLnSpcReduction > 0 {
-			lnRed = sh.TextLnSpcReduction
+		if isNormAutoFit && sh.TextLineSpacingReduction > 0 {
+			lnRed = sh.TextLineSpacingReduction
 		}
 		if initScale < 0.999 || lnRed > 0 {
 			layoutBlocks = docxScaleBlocksNorm(blocks, initScale, lnRed)
 		}
-		if sh.TextVert == "eaVert" || sh.TextVert == "wordArtVert" || sh.TextVert == "vert" || sh.TextVert == "vert270" {
+		if sh.TextDirection == "eaVert" || sh.TextDirection == "wordArtVert" || sh.TextDirection == "vert" || sh.TextDirection == "vert270" {
 			if isSpAutoFit {
-				needH := e.measureVerticalBlocksHeight(layoutBlocks, innerW, sh.TextVert)
+				needH := e.measureVerticalBlocksHeight(layoutBlocks, innerW, sh.TextDirection)
 				if math.Abs(needH-innerH) > 0.5 {
 					h = math.Max(4.0, h+(needH-innerH))
 					textRect = resolveTextRect(w, h)
@@ -9713,7 +9713,7 @@ func (e *docxLayoutEngine) buildShapeElementsEx(sh *WordShape, x, y float64) ([]
 					innerH = math.Max(4.0, textRect.Height()-insT-insB)
 				}
 			}
-			tH, tElems, tLinks = e.layoutVerticalBlocks(layoutBlocks, innerW, innerH, sh.TextVert)
+			tH, tElems, tLinks = e.layoutVerticalBlocks(layoutBlocks, innerW, innerH, sh.TextDirection)
 		} else {
 			effW := innerW
 			if strings.EqualFold(strings.TrimSpace(sh.TextWrap), "none") {
@@ -9787,9 +9787,9 @@ func (e *docxLayoutEngine) buildShapeElementsEx(sh *WordShape, x, y float64) ([]
 				}
 				return nil, "", false
 			}
-		} else if len(sh.BlipData) > 0 {
+		} else if len(sh.ImageData) > 0 {
 			resolveBlip = func(_ string) ([]byte, string, bool) {
-				return sh.BlipData, sh.BlipFormat, true
+				return sh.ImageData, sh.ImageFormat, true
 			}
 		}
 		out = append(out, dmlShapeToSceneElements(sp, sh.theme, nil, nil, resolveBlip)...)
@@ -9848,7 +9848,7 @@ func (e *docxLayoutEngine) buildShapeElementsEx(sh *WordShape, x, y float64) ([]
 			tElems = dmlWarpTextElements(tElems, gfxgo.RectXYWH(0, 0, innerW, math.Max(tH, innerH)), sh.TextWarp, sh.TextWarpAdjusts, e.fonts)
 		}
 		vOff := 0.0
-		switch strings.ToLower(sh.TextVAlign) {
+		switch strings.ToLower(sh.TextVerticalAlign) {
 		case "ctr", "center":
 			if innerH > tH {
 				vOff = (innerH - tH) * 0.5
@@ -10026,7 +10026,7 @@ func (e *docxLayoutEngine) resolveShapeAutoFitSize(sh *WordShape, initW, initH f
 	if sh == nil || sh.IsGroup || sh.IsCanvas {
 		return initW, initH
 	}
-	if sh.TxbxID > 0 && (e.linkedTxbxCounts[sh.TxbxID] > 1 || sh.IsLinkedTxbx) {
+	if sh.TextBoxID > 0 && (e.linkedTxbxCounts[sh.TextBoxID] > 1 || sh.IsLinkedTextBox) {
 		return initW, initH
 	}
 	autoFit := strings.ToLower(strings.TrimSpace(sh.TextAutoFit))
@@ -10060,9 +10060,9 @@ func (e *docxLayoutEngine) resolveShapeAutoFitSize(sh *WordShape, initW, initH f
 			extraY = math.Max(0, initH-tr.Height())
 		}
 	}
-	if sh.TextVert == "eaVert" || sh.TextVert == "wordArtVert" || sh.TextVert == "vert" || sh.TextVert == "vert270" {
+	if sh.TextDirection == "eaVert" || sh.TextDirection == "wordArtVert" || sh.TextDirection == "vert" || sh.TextDirection == "vert270" {
 		innerW := math.Max(8.0, initW-extraX-insL-insR)
-		needH := e.measureVerticalBlocksHeight(blocks, innerW, sh.TextVert)
+		needH := e.measureVerticalBlocksHeight(blocks, innerW, sh.TextDirection)
 		newH := math.Max(4.0, needH+insT+insB+extraY)
 		return initW, newH
 	}
@@ -10222,10 +10222,10 @@ func (e *docxLayoutEngine) prescanLinkedTextBoxes() {
 		if sh == nil {
 			return
 		}
-		if sh.TxbxID > 0 {
-			e.linkedTxbxCounts[sh.TxbxID]++
-			if !sh.IsLinkedTxbx && len(sh.Blocks) > 0 {
-				e.linkedTxbxStories[sh.TxbxID] = sh.Blocks
+		if sh.TextBoxID > 0 {
+			e.linkedTxbxCounts[sh.TextBoxID]++
+			if !sh.IsLinkedTextBox && len(sh.Blocks) > 0 {
+				e.linkedTxbxStories[sh.TextBoxID] = sh.Blocks
 			}
 		}
 		for _, ch := range sh.Children {
@@ -10937,7 +10937,7 @@ func (e *docxLayoutEngine) layoutVerticalBlocksEx(blocks []WordBlock, width, hei
 					}
 				}
 				rtH := 0.0
-				for _, rr := range r.Ruby.RT {
+				for _, rr := range r.Ruby.RubyText {
 					rs := rr.FontSize
 					if rs <= 0 {
 						rs = rtSz
@@ -11188,7 +11188,7 @@ func (e *docxLayoutEngine) layoutVerticalBlocksEx(blocks []WordBlock, width, hei
 						}
 					}
 					rtTotalH := 0.0
-					for _, rr := range rb.RT {
+					for _, rr := range rb.RubyText {
 						rs := rr.FontSize
 						if rs <= 0 {
 							rs = rtSz
@@ -11202,7 +11202,7 @@ func (e *docxLayoutEngine) layoutVerticalBlocksEx(blocks []WordBlock, width, hei
 						ry = y + (it.stepH-rtTotalH)*0.5
 					}
 					rx := drawColX + it.size*0.95
-					for _, rr := range rb.RT {
+					for _, rr := range rb.RubyText {
 						rs := rr.FontSize
 						if rs <= 0 {
 							rs = rtSz
@@ -11649,8 +11649,8 @@ func (e *docxLayoutEngine) enqueueFootnote(pb *docxPageBuilder, noteID int) int 
 		sepExtra = e.footnoteSeparatorHeight(pb, false)
 	}
 	noticeH := 0.0
-	if e.doc != nil && len(e.doc.FootnoteContNotice) > 0 {
-		noticeH = e.measureNoteNoticeHeight(e.doc.FootnoteContNotice, availW)
+	if e.doc != nil && len(e.doc.FootnoteContinuationNotice) > 0 {
+		noticeH = e.measureNoteNoticeHeight(e.doc.FootnoteContinuationNotice, availW)
 	}
 	usedBottom := pb.curY
 	if pb.colCount > 1 && pb.colMaxBottom > usedBottom {
@@ -11809,7 +11809,7 @@ func (e *docxLayoutEngine) renderFootnotesForPage(pb *docxPageBuilder) {
 		}
 	}
 	nextHasCont := false
-	if e.doc != nil && len(e.doc.FootnoteContNotice) > 0 && pb.index+1 < len(e.pages) && e.pages[pb.index+1] != nil {
+	if e.doc != nil && len(e.doc.FootnoteContinuationNotice) > 0 && pb.index+1 < len(e.pages) && e.pages[pb.index+1] != nil {
 		for _, nfn := range e.pages[pb.index+1].footnotes {
 			if nfn.continued {
 				nextHasCont = true
@@ -11819,12 +11819,12 @@ func (e *docxLayoutEngine) renderFootnotesForPage(pb *docxPageBuilder) {
 	}
 	noticeH := 0.0
 	if nextHasCont {
-		noticeH = e.measureNoteNoticeHeight(e.doc.FootnoteContNotice, availW)
+		noticeH = e.measureNoteNoticeHeight(e.doc.FootnoteContinuationNotice, availW)
 	}
 	var customSep []WordBlock
 	if e.doc != nil {
-		if hasCont && len(e.doc.FootnoteContSeparator) > 0 {
-			customSep = e.doc.FootnoteContSeparator
+		if hasCont && len(e.doc.FootnoteContinuationSeparator) > 0 {
+			customSep = e.doc.FootnoteContinuationSeparator
 		} else if len(e.doc.FootnoteSeparator) > 0 {
 			customSep = e.doc.FootnoteSeparator
 		}
@@ -11913,7 +11913,7 @@ func (e *docxLayoutEngine) renderFootnotesForPage(pb *docxPageBuilder) {
 		}
 	}
 	if nextHasCont {
-		_, ne, nl, _ := e.layoutConstrainedBlocks(e.doc.FootnoteContNotice, availW, "", 0, 0)
+		_, ne, nl, _ := e.layoutConstrainedBlocks(e.doc.FootnoteContinuationNotice, availW, "", 0, 0)
 		noticeY := math.Min(y, pb.origMaxY-noticeH)
 		pb.bodyElements = append(pb.bodyElements, e.translateElementsForPage(pb, ne, contentL, noticeY, false)...)
 		for _, lk := range nl {
@@ -11935,12 +11935,12 @@ func (e *docxLayoutEngine) renderEndnoteListWithContinuations(ctx context.Contex
 	}
 	_, availW := e.currentColSpan(pb)
 	noticeH := 0.0
-	if e.doc != nil && len(e.doc.EndnoteContNotice) > 0 {
-		noticeH = e.measureNoteNoticeHeight(e.doc.EndnoteContNotice, availW)
+	if e.doc != nil && len(e.doc.EndnoteContinuationNotice) > 0 {
+		noticeH = e.measureNoteNoticeHeight(e.doc.EndnoteContinuationNotice, availW)
 	}
 	contSepH := 8.0
-	if e.doc != nil && len(e.doc.EndnoteContSeparator) > 0 {
-		sh, _, _, _ := e.layoutConstrainedBlocks(e.doc.EndnoteContSeparator, availW, "", 0, 0)
+	if e.doc != nil && len(e.doc.EndnoteContinuationSeparator) > 0 {
+		sh, _, _, _ := e.layoutConstrainedBlocks(e.doc.EndnoteContinuationSeparator, availW, "", 0, 0)
 		contSepH = math.Max(sh, 8.0)
 	}
 	drawEndnoteSep := func(target *docxPageBuilder, cont bool) {
@@ -11951,8 +11951,8 @@ func (e *docxLayoutEngine) renderEndnoteListWithContinuations(ctx context.Contex
 		}
 		var customSep []WordBlock
 		if e.doc != nil {
-			if cont && len(e.doc.EndnoteContSeparator) > 0 {
-				customSep = e.doc.EndnoteContSeparator
+			if cont && len(e.doc.EndnoteContinuationSeparator) > 0 {
+				customSep = e.doc.EndnoteContinuationSeparator
 			} else if !cont && len(e.doc.EndnoteSeparator) > 0 {
 				customSep = e.doc.EndnoteSeparator
 			}
@@ -12039,8 +12039,8 @@ func (e *docxLayoutEngine) renderEndnoteListWithContinuations(ctx context.Contex
 			sepH := 8.0
 			var sepElems []SceneElement
 			var sepLinks []SceneLink
-			if e.doc != nil && len(e.doc.EndnoteContSeparator) > 0 {
-				sh, se, sl, _ := e.layoutConstrainedBlocks(e.doc.EndnoteContSeparator, aW, "", 0, 0)
+			if e.doc != nil && len(e.doc.EndnoteContinuationSeparator) > 0 {
+				sh, se, sl, _ := e.layoutConstrainedBlocks(e.doc.EndnoteContinuationSeparator, aW, "", 0, 0)
 				sepH = math.Max(sh, 8.0)
 				sepElems = e.translateElementsForPage(tp, se, cL, tp.minY, false)
 				for _, lk := range sl {
@@ -12099,14 +12099,14 @@ func (e *docxLayoutEngine) renderEndnoteListWithContinuations(ctx context.Contex
 			}
 			tp.links = append(sepLinks, tp.links...)
 		}
-		if noticeH > 0 && e.doc != nil && len(e.doc.EndnoteContNotice) > 0 {
+		if noticeH > 0 && e.doc != nil && len(e.doc.EndnoteContinuationNotice) > 0 {
 			for pi := startPageIdx; pi < e.curPage.index && pi < len(e.pages); pi++ {
 				cp := e.pages[pi]
 				if cp == nil {
 					continue
 				}
 				cL, cR := e.pageContentX(cp)
-				_, ne, nl, _ := e.layoutConstrainedBlocks(e.doc.EndnoteContNotice, cR-cL, "", 0, 0)
+				_, ne, nl, _ := e.layoutConstrainedBlocks(e.doc.EndnoteContinuationNotice, cR-cL, "", 0, 0)
 				ny := math.Max(cp.curY+2.0, cp.origMaxY-noticeH)
 				cp.bodyElements = append(cp.bodyElements, e.translateElementsForPage(cp, ne, cL, ny, false)...)
 				for _, lk := range nl {

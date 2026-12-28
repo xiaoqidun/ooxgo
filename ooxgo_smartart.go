@@ -3342,17 +3342,17 @@ func renderSmartArtTextBodyPrimary(tb *smartArtTextBody, normParas []smartArtTex
 			IndentLeft:     indentL,
 			IndentRight:    np.indentRight,
 			FirstLine:      np.firstLine,
-			DefTabSize:     np.defTabSize,
+			DefaultTabSize: np.defTabSize,
 			RTL:            np.rtl,
 			HangingPunct:   np.hangingPunct,
 			LatinLineBreak: np.latinLnBrk,
 			LineSpacing:    np.lineSpacing,
-			LineSpacingPts: np.lineSpacingPts,
+			LineSpacingPt:  np.lineSpacingPts,
 			SpaceBefore:    np.spaceBefore,
 			SpaceAfter:     np.spaceAfter,
 			BulletFont:     np.buFont,
 			BulletSizePct:  np.buSizePct,
-			BulletSizePts:  np.buSizePts,
+			BulletSizePt:   np.buSizePts,
 			BulletNone:     np.hasBuNone,
 		}
 		if np.hasBuColor {
@@ -3386,7 +3386,7 @@ func renderSmartArtTextBodyPrimary(tb *smartArtTextBody, normParas []smartArtTex
 				sp.Bullet = pptxFormatAutoNum(np.buAutoNum, autoNumByLvl[np.lvl])
 			}
 		}
-		if sp.LineSpacing <= 0 && sp.LineSpacingPts <= 0 {
+		if sp.LineSpacing <= 0 && sp.LineSpacingPt <= 0 {
 			sp.LineSpacing = 1.0
 		}
 		if np.hasEALnBrk {
@@ -7085,7 +7085,7 @@ func smartArtSubtreeContains(root, target *SmartArtNode) bool {
 func smartArtAppendRichParagraphsXML(dst []byte, paras []SlideParagraph) []byte {
 	for _, p := range paras {
 		dst = append(dst, `<a:p>`...)
-		hasPPr := p.Align != "" || p.Level > 0 || p.RTL || p.IndentLeft != 0 || p.IndentRight != 0 || p.FirstLine != 0 || p.DefTabSize > 0 || p.LineSpacing > 0 || p.LineSpacingPts > 0 || p.SpaceBefore > 0 || p.SpaceAfter > 0 || p.Bullet != "" || p.BulletAutoType != "" || p.BulletNone || len(p.TabStops) > 0
+		hasPPr := p.Align != "" || p.Level > 0 || p.RTL || p.IndentLeft != 0 || p.IndentRight != 0 || p.FirstLine != 0 || p.DefaultTabSize > 0 || p.LineSpacing > 0 || p.LineSpacingPt > 0 || p.SpaceBefore > 0 || p.SpaceAfter > 0 || p.Bullet != "" || p.BulletAutoType != "" || p.BulletNone || len(p.TabStops) > 0
 		if hasPPr {
 			dst = append(dst, `<a:pPr`...)
 			if p.IndentLeft != 0 {
@@ -7124,18 +7124,18 @@ func smartArtAppendRichParagraphsXML(dst []byte, paras []SlideParagraph) []byte 
 				dst = appendXMLEscaped(dst, al)
 				dst = append(dst, '"')
 			}
-			if p.DefTabSize > 0 {
+			if p.DefaultTabSize > 0 {
 				dst = append(dst, ` defTabSz="`...)
-				dst = strconv.AppendInt(dst, ptToEMU(p.DefTabSize), 10)
+				dst = strconv.AppendInt(dst, ptToEMU(p.DefaultTabSize), 10)
 				dst = append(dst, '"')
 			}
 			if p.RTL {
 				dst = append(dst, ` rtl="1"`...)
 			}
 			dst = append(dst, '>')
-			if p.LineSpacingPts > 0 {
+			if p.LineSpacingPt > 0 {
 				dst = append(dst, `<a:lnSpc><a:spcPts val="`...)
-				dst = strconv.AppendInt(dst, int64(math.Round(p.LineSpacingPts*100)), 10)
+				dst = strconv.AppendInt(dst, int64(math.Round(p.LineSpacingPt*100)), 10)
 				dst = append(dst, `"/></a:lnSpc>`...)
 			} else if p.LineSpacing > 0 {
 				dst = append(dst, `<a:lnSpc><a:spcPct val="`...)
@@ -7157,9 +7157,9 @@ func smartArtAppendRichParagraphsXML(dst []byte, paras []SlideParagraph) []byte 
 				dst = append(dst, formatHexRGB(*p.BulletColor)...)
 				dst = append(dst, `"/></a:buClr>`...)
 			}
-			if p.BulletSizePts > 0 {
+			if p.BulletSizePt > 0 {
 				dst = append(dst, `<a:buSzPts val="`...)
-				dst = strconv.AppendInt(dst, int64(math.Round(p.BulletSizePts*100)), 10)
+				dst = strconv.AppendInt(dst, int64(math.Round(p.BulletSizePt*100)), 10)
 				dst = append(dst, `"/>`...)
 			} else if p.BulletSizePct > 0 {
 				dst = append(dst, `<a:buSzPct val="`...)
@@ -11037,14 +11037,14 @@ func smartArtTextBodyToSlideParagraphs(tb *smartArtTextBody, theme *themeData) [
 			BulletStartAt:  p.buStartAt,
 			BulletFont:     p.buFont,
 			BulletSizePct:  p.buSizePct,
-			BulletSizePts:  p.buSizePts,
+			BulletSizePt:   p.buSizePts,
 			BulletNone:     p.hasBuNone,
 			IndentLeft:     p.indentLeft,
 			IndentRight:    p.indentRight,
 			FirstLine:      p.firstLine,
-			DefTabSize:     p.defTabSize,
+			DefaultTabSize: p.defTabSize,
 			LineSpacing:    p.lineSpacing,
-			LineSpacingPts: p.lineSpacingPts,
+			LineSpacingPt:  p.lineSpacingPts,
 			SpaceBefore:    p.spaceBefore,
 			SpaceAfter:     p.spaceAfter,
 			HangingPunct:   p.hangingPunct,

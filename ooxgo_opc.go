@@ -12537,7 +12537,7 @@ func (p *opcPackage) hasPartResolved(target string) bool {
 	return ok
 }
 
-// validateStrict 按WithStrict(true)严格校验重复ZIP条目、[Content_Types].xml、根主部件及全部内部关系目标完整性
+// validateStrict 按WithStrictValidation(true)严格校验重复ZIP条目、[Content_Types].xml、根主部件及全部内部关系目标完整性
 // 返回: error 严格校验发现的结构或缺失部件错误
 func (p *opcPackage) validateStrict() error {
 	if len(p.duplicateEntries) > 0 {

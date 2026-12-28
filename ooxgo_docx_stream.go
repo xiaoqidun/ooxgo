@@ -2372,14 +2372,14 @@ func docxStreamWriteTableHeader(s *docxWriterState, b *bytes.Buffer, tbl *WordTa
 			docxWriteInt(b, docxPtToTwips(tf.Y))
 			b.WriteByte('"')
 		}
-		if tf.AlignH != "" {
+		if tf.HorizontalAlign != "" {
 			b.WriteString(` w:tblpXSpec="`)
-			writeXMLEscaped(b, tf.AlignH)
+			writeXMLEscaped(b, tf.HorizontalAlign)
 			b.WriteByte('"')
 		}
-		if tf.AlignV != "" {
+		if tf.VerticalAlign != "" {
 			b.WriteString(` w:tblpYSpec="`)
-			writeXMLEscaped(b, tf.AlignV)
+			writeXMLEscaped(b, tf.VerticalAlign)
 			b.WriteByte('"')
 		}
 		if tf.HasLeftFromText || tf.LeftFromText > 0 {
@@ -2551,11 +2551,11 @@ func docxStreamWriteTableRow(s *docxWriterState, b *bytes.Buffer, part string, r
 		syncOpenSDTs(openRowSDTs, sdtChain(row.SDT))
 	}
 	b.WriteString(`<w:tr>`)
-	if row.HasCnfStyle || row.Height > 0 || row.CantSplit || row.IsHeader || row.GridBefore > 0 || row.GridAfter > 0 || row.WidthBefore > 0 || row.WidthAfter > 0 || row.Revision != nil {
+	if row.HasConditionalStyle || row.Height > 0 || row.CantSplit || row.IsHeader || row.GridBefore > 0 || row.GridAfter > 0 || row.WidthBefore > 0 || row.WidthAfter > 0 || row.Revision != nil {
 		b.WriteString(`<w:trPr>`)
-		if row.HasCnfStyle {
+		if row.HasConditionalStyle {
 			b.WriteString(`<w:cnfStyle w:val="`)
-			b.WriteString(docxFormatCnfStyleBits(row.CnfStyle))
+			b.WriteString(docxFormatCnfStyleBits(row.ConditionalStyle))
 			b.WriteString(`"/>`)
 		}
 		if row.GridBefore > 0 {
@@ -2643,9 +2643,9 @@ func docxStreamWriteTableRow(s *docxWriterState, b *bytes.Buffer, part string, r
 		}
 		syncOpenSDTs(&openCellSDTs, sdtChain(cell.SDT))
 		b.WriteString(`<w:tc><w:tcPr>`)
-		if cell.HasCnfStyle {
+		if cell.HasConditionalStyle {
 			b.WriteString(`<w:cnfStyle w:val="`)
-			b.WriteString(docxFormatCnfStyleBits(cell.CnfStyle))
+			b.WriteString(docxFormatCnfStyleBits(cell.ConditionalStyle))
 			b.WriteString(`"/>`)
 		}
 		if strings.EqualFold(cell.WidthType, "auto") {
@@ -2726,9 +2726,9 @@ func docxStreamWriteTableRow(s *docxWriterState, b *bytes.Buffer, part string, r
 			writeXMLEscaped(b, cell.TextDirection)
 			b.WriteString(`"/>`)
 		}
-		if cell.VAlign != "" {
+		if cell.VerticalAlign != "" {
 			b.WriteString(`<w:vAlign w:val="`)
-			writeXMLEscaped(b, cell.VAlign)
+			writeXMLEscaped(b, cell.VerticalAlign)
 			b.WriteString(`"/>`)
 		}
 		if cell.CellRevision != nil {
@@ -4983,7 +4983,7 @@ func (w *WordStreamWriter) collectRunsRunes(runs []WordRun) {
 		}
 		if r.Ruby != nil {
 			w.collectRunsRunes(r.Ruby.Base)
-			w.collectRunsRunes(r.Ruby.RT)
+			w.collectRunsRunes(r.Ruby.RubyText)
 		}
 		if r.Math != nil {
 			w.collectStringRunes(r.Math.PlainText())
@@ -7633,7 +7633,7 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 				NoLineBreaksAfter:       tplP.noLineBreaksAfter,
 				ThemeFontLang:           tplP.themeFontLangVal,
 				ThemeFontLangEastAsia:   tplP.themeFontLangEA,
-				ThemeFontLangBidi:       tplP.themeFontLangBidi,
+				ThemeFontLangBIDI:       tplP.themeFontLangBidi,
 				DocVars:                 tplP.docVars,
 				MailMerge:               tplP.mailMerge,
 				MathProperties:          tplP.mathProps,
@@ -9585,7 +9585,7 @@ func (r *WordBlockReader) Close() error {
 // ExecuteMailMergeStream 以常数内存流式执行多记录邮件合并并将结果DOCX直接写出至目标输出流
 // 入参: ctx 取消上下文，nil采用Background, w 目标输出流, records 记录切片, mergeOpts 邮件合并选项, writeOpts 可选写出选项
 // 返回: int64 写入字节总数, error 合并或写出错误
-func (d *WordDocument) ExecuteMailMergeStream(ctx context.Context, w io.Writer, records []map[string]any, mergeOpts MailMergeOptions, writeOpts ...WriteOption) (int64, error) {
+func (d *WordDocument) ExecuteMailMergeStream(ctx context.Context, w io.Writer, records []map[string]any, mergeOpts WordMailMergeOptions, writeOpts ...WriteOption) (int64, error) {
 	idx := 0
 	return d.ExecuteMailMergeStreamFunc(ctx, w, func() (map[string]any, bool, error) {
 		if idx >= len(records) {
@@ -9600,7 +9600,7 @@ func (d *WordDocument) ExecuteMailMergeStream(ctx context.Context, w io.Writer, 
 // ExecuteMailMergeStreamFunc 按迭代器拉取数据记录以常数内存流式执行邮件合并并直接写出标准DOCX
 // 入参: ctx 取消上下文，nil采用Background, w 目标输出流, next 记录迭代回调（返回record, ok, err）, mergeOpts 邮件合并选项, writeOpts 可选写出选项
 // 返回: int64 写入字节总数, error 合并或写出错误
-func (d *WordDocument) ExecuteMailMergeStreamFunc(ctx context.Context, w io.Writer, next func() (map[string]any, bool, error), mergeOpts MailMergeOptions, writeOpts ...WriteOption) (int64, error) {
+func (d *WordDocument) ExecuteMailMergeStreamFunc(ctx context.Context, w io.Writer, next func() (map[string]any, bool, error), mergeOpts WordMailMergeOptions, writeOpts ...WriteOption) (int64, error) {
 	if d == nil || w == nil || next == nil {
 		return 0, ErrNilArgument
 	}

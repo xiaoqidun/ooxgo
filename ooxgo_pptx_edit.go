@@ -111,7 +111,7 @@ type SlideBulletStyle struct {
 	Bold        *bool
 	Italic      *bool
 	SizePct     float64
-	SizePts     float64
+	SizePt      float64
 	Image       []byte
 	ImageFormat string
 	None        bool
@@ -124,7 +124,7 @@ type SlideSpacingStyle struct {
 	SpaceAfter     *float64
 	SpaceAfterPct  *float64
 	LineSpacing    *float64
-	LineSpacingPts *float64
+	LineSpacingPt  *float64
 	IndentLeft     *float64
 	IndentRight    *float64
 	FirstLine      *float64
@@ -567,7 +567,7 @@ func pptxBuildMergedElement(tmpl *SlideElement, worldPath gfxgo.Path, shapeID ui
 	el.ShapeID = shapeID
 	el.Kind = "shape"
 	el.Placeholder = ""
-	el.PlaceholderIdx = ""
+	el.PlaceholderIndex = ""
 	el.IsConnector = false
 	el.StartConnID = 0
 	el.EndConnID = 0
@@ -765,17 +765,17 @@ func pptxMatchLayoutPlaceholder(src *SlideElement, layoutPHs []*SlideElement, us
 		return -1
 	}
 	st := strings.ToLower(strings.TrimSpace(src.Placeholder))
-	si := strings.TrimSpace(src.PlaceholderIdx)
+	si := strings.TrimSpace(src.PlaceholderIndex)
 	if st != "" && si != "" {
 		for i, ph := range layoutPHs {
-			if ph != nil && !used[i] && strings.EqualFold(strings.TrimSpace(ph.Placeholder), st) && strings.TrimSpace(ph.PlaceholderIdx) == si {
+			if ph != nil && !used[i] && strings.EqualFold(strings.TrimSpace(ph.Placeholder), st) && strings.TrimSpace(ph.PlaceholderIndex) == si {
 				return i
 			}
 		}
 	}
 	if si != "" {
 		for i, ph := range layoutPHs {
-			if ph != nil && !used[i] && strings.TrimSpace(ph.PlaceholderIdx) == si && (st == "" || pptxPHTypeCompatGroup(ph.Placeholder) == pptxPHTypeCompatGroup(st)) {
+			if ph != nil && !used[i] && strings.TrimSpace(ph.PlaceholderIndex) == si && (st == "" || pptxPHTypeCompatGroup(ph.Placeholder) == pptxPHTypeCompatGroup(st)) {
 				return i
 			}
 		}
@@ -795,7 +795,7 @@ func pptxMatchLayoutPlaceholder(src *SlideElement, layoutPHs []*SlideElement, us
 	}
 	if si != "" {
 		for i, ph := range layoutPHs {
-			if ph != nil && !used[i] && strings.TrimSpace(ph.PlaceholderIdx) == si {
+			if ph != nil && !used[i] && strings.TrimSpace(ph.PlaceholderIndex) == si {
 				return i
 			}
 		}
@@ -819,9 +819,9 @@ func pptxRecalculateElementAutoFit(el *SlideElement, fonts *fontCatalog) (float6
 	if el.HasExplicitTextPadding || el.TextPadding != [4]float64{} {
 		padT, padR, padB, padL = el.TextPadding[0], el.TextPadding[1], el.TextPadding[2], el.TextPadding[3]
 	}
-	if el.TextVert == "vert" || el.TextVert == "vert270" {
+	if el.TextDirection == "vert" || el.TextDirection == "vert270" {
 		boxW, boxH = boxH, boxW
-		if el.TextVert == "vert" {
+		if el.TextDirection == "vert" {
 			padT, padR, padB, padL = padR, padB, padL, padT
 		} else {
 			padT, padR, padB, padL = padL, padT, padR, padB
@@ -837,8 +837,8 @@ func pptxRecalculateElementAutoFit(el *SlideElement, fonts *fontCatalog) (float6
 	if el.TextSpaceFirstLastPara != nil {
 		spcFirstLast = *el.TextSpaceFirstLastPara
 	}
-	numCol := pptxClampNumCol(el.TextNumCol)
-	spcCol := math.Max(el.TextSpcCol, 0)
+	numCol := pptxClampNumCol(el.TextColumnCount)
+	spcCol := math.Max(el.TextColumnSpacing, 0)
 	colW := innerW
 	if numCol > 1 {
 		colW = math.Max((innerW-spcCol*float64(numCol-1))/float64(numCol), 8.0)
@@ -854,10 +854,10 @@ func pptxRecalculateElementAutoFit(el *SlideElement, fonts *fontCatalog) (float6
 			}
 		}
 	}
-	if el.TextVert == "eaVert" || el.TextVert == "mongolianVert" || el.TextVert == "wordArtVert" || el.TextVert == "wordArtVertRtl" {
-		baseVert := pptxBuildBaseVertParas(paras, el.TextVert, fonts)
+	if el.TextDirection == "eaVert" || el.TextDirection == "mongolianVert" || el.TextDirection == "wordArtVert" || el.TextDirection == "wordArtVertRtl" {
+		baseVert := pptxBuildBaseVertParas(paras, el.TextDirection, fonts)
 		fitsVert := func(scale, red float64) bool {
-			cols, totalW := pptxLayoutVerticalColsCore(paras, baseVert, scale, red, innerH, wrap, spcFirstLast, el.TextVert, fonts)
+			cols, totalW := pptxLayoutVerticalColsCore(paras, baseVert, scale, red, innerH, wrap, spcFirstLast, el.TextDirection, fonts)
 			if len(cols) == 0 {
 				return true
 			}
@@ -1135,13 +1135,13 @@ func pptxRerouteConnectorOrthogonal(el *SlideElement, shapes map[uint32]pptxConn
 	hasStart, hasEnd := false, false
 	if el.StartConnID != 0 {
 		if info, ok := shapes[el.StartConnID]; ok {
-			p0, dir0 = pptxConnSitePointAndDir(info, el.StartConnIdx)
+			p0, dir0 = pptxConnSitePointAndDir(info, el.StartConnIndex)
 			hasStart = true
 		}
 	}
 	if el.EndConnID != 0 {
 		if info, ok := shapes[el.EndConnID]; ok {
-			p1, dir1 = pptxConnSitePointAndDir(info, el.EndConnIdx)
+			p1, dir1 = pptxConnSitePointAndDir(info, el.EndConnIndex)
 			hasEnd = true
 		}
 	}
@@ -1932,10 +1932,10 @@ func (p *SlideParagraph) SetBullet(style SlideBulletStyle) *SlideParagraph {
 	}
 	if style.SizePct > 0 {
 		p.BulletSizePct = style.SizePct
-		p.BulletSizePts = 0
+		p.BulletSizePt = 0
 	}
-	if style.SizePts > 0 {
-		p.BulletSizePts = style.SizePts
+	if style.SizePt > 0 {
+		p.BulletSizePt = style.SizePt
 		p.BulletSizePct = 0
 	}
 	return p
@@ -1970,10 +1970,10 @@ func (p *SlideParagraph) SetSpacing(style SlideSpacingStyle) *SlideParagraph {
 	}
 	if style.LineSpacing != nil && pptxIsFinite(*style.LineSpacing) {
 		p.LineSpacing = *style.LineSpacing
-		p.LineSpacingPts = 0
+		p.LineSpacingPt = 0
 	}
-	if style.LineSpacingPts != nil && pptxIsFinite(*style.LineSpacingPts) {
-		p.LineSpacingPts = *style.LineSpacingPts
+	if style.LineSpacingPt != nil && pptxIsFinite(*style.LineSpacingPt) {
+		p.LineSpacingPt = *style.LineSpacingPt
 		p.LineSpacing = 0
 	}
 	if style.IndentLeft != nil && pptxIsFinite(*style.IndentLeft) {
@@ -2003,7 +2003,7 @@ func (p *SlideParagraph) ClearFormatting() *SlideParagraph {
 	p.spaceBeforeSnap = 0
 	p.spaceAfterSnap = 0
 	p.LineSpacing = 0
-	p.LineSpacingPts = 0
+	p.LineSpacingPt = 0
 	p.IndentLeft = 0
 	p.IndentRight = 0
 	p.FirstLine = 0
@@ -2016,7 +2016,7 @@ func (p *SlideParagraph) ClearFormatting() *SlideParagraph {
 	p.BulletBold = nil
 	p.BulletItalic = nil
 	p.BulletSizePct = 0
-	p.BulletSizePts = 0
+	p.BulletSizePt = 0
 	p.BulletImage = nil
 	p.BulletImageFormat = ""
 	p.BulletNone = false
@@ -2153,7 +2153,7 @@ func (el *SlideElement) ClearFormatting() *SlideElement {
 		el.Paragraphs[i].ClearFormatting()
 	}
 	el.TextFontScale = 1.0
-	el.TextLnSpcReduction = 0
+	el.TextLineSpacingReduction = 0
 	return el
 }
 
@@ -2173,7 +2173,7 @@ func (el *SlideElement) RecalculateAutoFit(fonts *FontOptions) (float64, float64
 	scale, red := pptxRecalculateElementAutoFit(el, cat)
 	el.TextAutoFit = "norm"
 	el.TextFontScale = scale
-	el.TextLnSpcReduction = red
+	el.TextLineSpacingReduction = red
 	el.hasXMLAutofitScale = true
 	return scale, red
 }
@@ -2378,7 +2378,7 @@ func (s *Slide) ApplyLayout(layout *SlideLayout) error {
 		if el == nil {
 			continue
 		}
-		isPH := el.Placeholder != "" || el.PlaceholderIdx != ""
+		isPH := el.Placeholder != "" || el.PlaceholderIndex != ""
 		if !isPH {
 			customElems = append(customElems, el)
 			continue
@@ -2388,7 +2388,7 @@ func (s *Slide) ApplyLayout(layout *SlideLayout) error {
 			usedLayoutPH[matchIdx] = true
 			tpl := layout.Placeholders[matchIdx]
 			el.Placeholder = tpl.Placeholder
-			el.PlaceholderIdx = tpl.PlaceholderIdx
+			el.PlaceholderIndex = tpl.PlaceholderIndex
 			if !tpl.Bounds.Empty() {
 				el.Bounds = tpl.Bounds
 			}
@@ -2401,8 +2401,8 @@ func (s *Slide) ApplyLayout(layout *SlideLayout) error {
 			if tpl.ListStyle != nil {
 				el.ListStyle = pptxCloneTextStylePtr(tpl.ListStyle)
 			}
-			if tpl.TextVAlign != "" {
-				el.TextVAlign = tpl.TextVAlign
+			if tpl.TextVerticalAlign != "" {
+				el.TextVerticalAlign = tpl.TextVerticalAlign
 			}
 			if tpl.HasExplicitTextPadding {
 				el.TextPadding = tpl.TextPadding
@@ -2414,7 +2414,7 @@ func (s *Slide) ApplyLayout(layout *SlideLayout) error {
 			mappedByLayoutIdx[matchIdx] = el
 		} else if pptxElementHasContent(el) {
 			el.Placeholder = ""
-			el.PlaceholderIdx = ""
+			el.PlaceholderIndex = ""
 			orphanContent = append(orphanContent, el)
 		}
 	}
@@ -2486,7 +2486,7 @@ func (s *Slide) ResetLayout() error {
 	}
 	usedLayoutPH := make(map[int]bool, len(layout.Placeholders))
 	for _, el := range s.Elements {
-		if el == nil || (el.Placeholder == "" && el.PlaceholderIdx == "") {
+		if el == nil || (el.Placeholder == "" && el.PlaceholderIndex == "") {
 			continue
 		}
 		matchIdx := pptxMatchLayoutPlaceholder(el, layout.Placeholders, usedLayoutPH)
@@ -2509,12 +2509,12 @@ func (s *Slide) ResetLayout() error {
 		el.Effects = cloneSceneEffectsPtr(tpl.Effects)
 		el.StyleRef = pptxCloneShapeStyleRefPtr(tpl.StyleRef)
 		el.ListStyle = pptxCloneTextStylePtr(tpl.ListStyle)
-		el.TextVAlign = tpl.TextVAlign
+		el.TextVerticalAlign = tpl.TextVerticalAlign
 		el.TextPadding = tpl.TextPadding
 		el.HasExplicitTextPadding = tpl.HasExplicitTextPadding
 		el.TextAutoFit = tpl.TextAutoFit
 		el.TextFontScale = 1.0
-		el.TextLnSpcReduction = 0
+		el.TextLineSpacingReduction = 0
 	}
 	return nil
 }
@@ -2534,10 +2534,10 @@ func (s *Slide) ElementIndex(el *SlideElement) int {
 	return -1
 }
 
-// BringElementToFront 按元素指针将指定顶层元素置于幻灯片Z序最顶层
+// BringToFront 按元素指针将指定顶层元素置于幻灯片Z序最顶层
 // 入参: el 目标幻灯片元素指针
 // 返回: error 参数非法或元素不在当前幻灯片错误
-func (s *Slide) BringElementToFront(el *SlideElement) error {
+func (s *Slide) BringToFront(el *SlideElement) error {
 	if s == nil || el == nil {
 		return ErrNilArgument
 	}
@@ -2545,13 +2545,13 @@ func (s *Slide) BringElementToFront(el *SlideElement) error {
 	if idx < 0 {
 		return fmt.Errorf("%w: element not found in slide", ErrNotFound)
 	}
-	return s.BringToFront(idx)
+	return s.BringToFrontAt(idx)
 }
 
-// SendElementToBack 按元素指针将指定顶层元素置于幻灯片Z序最底层
+// SendToBack 按元素指针将指定顶层元素置于幻灯片Z序最底层
 // 入参: el 目标幻灯片元素指针
 // 返回: error 参数非法或元素不在当前幻灯片错误
-func (s *Slide) SendElementToBack(el *SlideElement) error {
+func (s *Slide) SendToBack(el *SlideElement) error {
 	if s == nil || el == nil {
 		return ErrNilArgument
 	}
@@ -2559,7 +2559,7 @@ func (s *Slide) SendElementToBack(el *SlideElement) error {
 	if idx < 0 {
 		return fmt.Errorf("%w: element not found in slide", ErrNotFound)
 	}
-	return s.SendToBack(idx)
+	return s.SendToBackAt(idx)
 }
 
 // BringForwardAt 按0基索引将指定顶层元素在Z序中向上移动一步（已处顶层则保持不变）
@@ -2980,10 +2980,10 @@ func (t *SlideTable) SplitCell(r, c, rows, cols int) error {
 	for rr := range t.Rows {
 		for len(t.Rows[rr]) < nCols {
 			t.Rows[rr] = append(t.Rows[rr], SlideTableCell{
-				RowSpan: 1,
-				ColSpan: 1,
-				VAlign:  "middle",
-				Padding: [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
+				RowSpan:       1,
+				ColSpan:       1,
+				VerticalAlign: "middle",
+				Padding:       [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
 			})
 		}
 	}
@@ -3155,13 +3155,13 @@ func (t *SlideTable) SplitCell(r, c, rows, cols int) error {
 	}
 	cloneCellStyle := func() SlideTableCell {
 		nc := SlideTableCell{
-			RowSpan:   1,
-			ColSpan:   1,
-			VAlign:    origCell.VAlign,
-			Padding:   origCell.Padding,
-			Fill:      cloneColorPtr(origCell.Fill),
-			FillPaint: cloneScenePaintPtr(origCell.FillPaint),
-			NoFill:    origCell.NoFill,
+			RowSpan:       1,
+			ColSpan:       1,
+			VerticalAlign: origCell.VerticalAlign,
+			Padding:       origCell.Padding,
+			Fill:          cloneColorPtr(origCell.Fill),
+			FillPaint:     cloneScenePaintPtr(origCell.FillPaint),
+			NoFill:        origCell.NoFill,
 		}
 		for b := 0; b < 4; b++ {
 			nc.Borders[b] = cloneSceneStrokePtr(origCell.Borders[b])

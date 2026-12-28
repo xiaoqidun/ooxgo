@@ -72,15 +72,15 @@ type PresentationStreamWriter struct {
 	theme                  *Theme
 	masters                []*SlideMaster
 	layoutTargets          map[*SlideLayout]string
-	notesMaster            *NotesMaster
-	handoutMaster          *HandoutMaster
+	notesMaster            *SlideNotesMaster
+	handoutMaster          *SlideHandoutMaster
 	defaultTextStyle       *SlideTextStyle
 	presProps              *PresentationProperties
-	viewProps              *ViewProperties
+	viewProps              *PresentationViewProperties
 	tableStyles            []TableStyleDef
 	defaultTableStyleID    string
 	sections               []SlideSection
-	customShows            []CustomShow
+	customShows            []PresentationCustomShow
 	embeddedFonts          []PresentationEmbeddedFont
 	usedRunes              map[rune]bool
 	protection             *PresentationProtection
@@ -556,9 +556,9 @@ func NewPresentationStreamWriterFromReader(w io.Writer, src *Reader, opts ...Wri
 		}
 		tplSections = append(tplSections, sec)
 	}
-	var tplCustShows []CustomShow
+	var tplCustShows []PresentationCustomShow
 	for _, rc := range rawShows {
-		cs := CustomShow{ID: rc.id, Name: rc.nm}
+		cs := PresentationCustomShow{ID: rc.id, Name: rc.nm}
 		for _, rid := range rc.rids {
 			if idx, ok := tplRIDToIdx[rid]; ok {
 				cs.SlideIndices = append(cs.SlideIndices, idx)
@@ -1983,7 +1983,7 @@ func (w *PresentationStreamWriter) SetMasters(masters []*SlideMaster) error {
 // SetNotesMaster 设置流式演示文稿备注母版（新建模式须在写首张幻灯片前调用，模板模式写页后禁止置nil破坏已写页关系）
 // 入参: nm 备注母版模型指针
 // 返回: error 关闭或写页后状态错误
-func (w *PresentationStreamWriter) SetNotesMaster(nm *NotesMaster) error {
+func (w *PresentationStreamWriter) SetNotesMaster(nm *SlideNotesMaster) error {
 	if w.isClosedOrUninit() {
 		return os.ErrClosed
 	}
@@ -2017,7 +2017,7 @@ func (w *PresentationStreamWriter) SetNotesMaster(nm *NotesMaster) error {
 // SetHandoutMaster 设置流式演示文稿讲义母版（新建与模板模式均支持）
 // 入参: hm 讲义母版模型指针
 // 返回: error 关闭或状态错误
-func (w *PresentationStreamWriter) SetHandoutMaster(hm *HandoutMaster) error {
+func (w *PresentationStreamWriter) SetHandoutMaster(hm *SlideHandoutMaster) error {
 	if w.isClosedOrUninit() {
 		return os.ErrClosed
 	}
@@ -2068,7 +2068,7 @@ func (w *PresentationStreamWriter) SetPresentationProperties(pp *PresentationPro
 // SetViewProperties 设置流式演示文稿视图属性(ppt/viewProps.xml，新建与模板模式均支持)
 // 入参: vp 视图属性模型指针
 // 返回: error 状态错误
-func (w *PresentationStreamWriter) SetViewProperties(vp *ViewProperties) error {
+func (w *PresentationStreamWriter) SetViewProperties(vp *PresentationViewProperties) error {
 	if w.isClosedOrUninit() {
 		return os.ErrClosed
 	}
@@ -2189,7 +2189,7 @@ func (w *PresentationStreamWriter) AddCustomShow(name string, slideIndices ...in
 	}
 	idxCopy := make([]int, len(slideIndices))
 	copy(idxCopy, slideIndices)
-	w.customShows = append(w.customShows, CustomShow{
+	w.customShows = append(w.customShows, PresentationCustomShow{
 		ID:           nextID,
 		Name:         name,
 		SlideIndices: idxCopy,

@@ -697,9 +697,9 @@ func fontEmbedCollectPPTXElemByFamily(byFam map[string]map[rune]bool, el *SlideE
 	}
 	elemDef := defFont
 	if el.StyleRef != nil && el.StyleRef.FontRef != nil && th != nil {
-		if strings.EqualFold(el.StyleRef.FontRef.FontIdx, "major") && th.Fonts.Major.Latin != "" {
+		if strings.EqualFold(el.StyleRef.FontRef.FontIndex, "major") && th.Fonts.Major.Latin != "" {
 			elemDef = th.Fonts.Major.Latin
-		} else if strings.EqualFold(el.StyleRef.FontRef.FontIdx, "minor") && th.Fonts.Minor.Latin != "" {
+		} else if strings.EqualFold(el.StyleRef.FontRef.FontIndex, "minor") && th.Fonts.Minor.Latin != "" {
 			elemDef = th.Fonts.Minor.Latin
 		}
 	}
@@ -888,7 +888,7 @@ func fontEmbedCollectWordRunesByFamily(d *WordDocument) map[string]map[rune]bool
 			rn := &p.Runs[ri]
 			latin := rn.FontFamily
 			if latin == "" {
-				latin = rn.FontAscii
+				latin = rn.FontASCII
 			}
 			if latin == "" {
 				latin = defFont

@@ -925,7 +925,7 @@ func xlsxWriteRichRunsXML(buf []byte, runs []CellRichRun) []byte {
 		buf = append(buf, `<r>`...)
 		hasValidSz := isFiniteFloat(r.FontSize) && r.FontSize > 0
 		hasExplicitOff := (!r.Bold && r.explicitBold) || (!r.Italic && r.explicitItalic) || (!r.Strikeout && r.explicitStrikeout) || (!r.Underline && r.explicitUnderline)
-		hasPr := r.hasRPr || hasExplicitOff || r.FontFamily != "" || r.FontScheme != "" || hasValidSz || r.Bold || r.Italic || r.Underline || r.Strikeout || r.VertAlign != "" || r.Color != nil || r.ThemeColor != nil
+		hasPr := r.hasRPr || hasExplicitOff || r.FontFamily != "" || r.FontScheme != "" || hasValidSz || r.Bold || r.Italic || r.Underline || r.Strikeout || r.FontBaseline != "" || r.Color != nil || r.ThemeColor != nil
 		if hasPr {
 			buf = append(buf, `<rPr>`...)
 			if r.Bold {
@@ -954,9 +954,9 @@ func xlsxWriteRichRunsXML(buf []byte, runs []CellRichRun) []byte {
 			} else if r.explicitUnderline {
 				buf = append(buf, `<u val="none"/>`...)
 			}
-			if r.VertAlign != "" && r.VertAlign != "baseline" {
+			if r.FontBaseline != "" && r.FontBaseline != "baseline" {
 				buf = append(buf, `<vertAlign val="`...)
-				buf = appendXMLEscaped(buf, r.VertAlign)
+				buf = appendXMLEscaped(buf, r.FontBaseline)
 				buf = append(buf, `"/>`...)
 			}
 			if hasValidSz {
@@ -1202,7 +1202,7 @@ func xlsxAppendProtectedRangesXML(buf []byte, ranges []SheetProtectedRange) ([]b
 	}
 	var valid []validPR
 	for i, pr := range ranges {
-		sqref := strings.TrimSpace(pr.SqRef)
+		sqref := strings.TrimSpace(pr.RangeRef)
 		if sqref == "" && len(pr.Ranges) > 0 {
 			parts := make([]string, len(pr.Ranges))
 			for ri, rg := range pr.Ranges {
@@ -1311,9 +1311,9 @@ func xlsxAppendScenariosXML(buf []byte, scenarios []SheetScenario, curIdx, showI
 				buf = xlsxAppendXStringXML(buf, ic.Val)
 				buf = append(buf, '"')
 			}
-			if ic.NumFmt != "" {
+			if ic.NumberFormat != "" {
 				buf = append(buf, ` numFmtId="`...)
-				buf = appendXMLEscaped(buf, ic.NumFmt)
+				buf = appendXMLEscaped(buf, ic.NumberFormat)
 				buf = append(buf, '"')
 			}
 			buf = append(buf, `/>`...)
@@ -1817,7 +1817,7 @@ func xlsxDataValidationIsCrossSheet(dv DataValidation) bool {
 func xlsxNormalizeDataValidations(dvs []DataValidation) []DataValidation {
 	var valid []DataValidation
 	for _, dv := range dvs {
-		sq := strings.TrimSpace(dv.SqRef)
+		sq := strings.TrimSpace(dv.RangeRef)
 		if sq == "" && len(dv.Ranges) > 0 {
 			parts := make([]string, len(dv.Ranges))
 			for i, r := range dv.Ranges {
@@ -1828,7 +1828,7 @@ func xlsxNormalizeDataValidations(dvs []DataValidation) []DataValidation {
 		if sq == "" {
 			continue
 		}
-		dv.SqRef = sq
+		dv.RangeRef = sq
 		valid = append(valid, dv)
 	}
 	return valid
@@ -1901,7 +1901,7 @@ func xlsxAppendDataValidationsXML(buf []byte, dvs []DataValidation) []byte {
 			buf = append(buf, '"')
 		}
 		buf = append(buf, ` sqref="`...)
-		buf = appendXMLEscaped(buf, dv.SqRef)
+		buf = appendXMLEscaped(buf, dv.RangeRef)
 		buf = append(buf, '"')
 		if dv.Formula1 == "" && dv.Formula2 == "" {
 			buf = append(buf, `/>`...)
@@ -1973,7 +1973,7 @@ func xlsxAppendSortStateXML(buf []byte, ss *SheetSortState, sb *xlsxStyleBuilder
 			buf = xlsxAppendXStringXML(buf, sc.CustomList)
 			buf = append(buf, '"')
 		}
-		if mapped, ok := xlsxRemapDxfID(sb, srcDxfs, sc.HasDxfID, sc.DxfID); ok {
+		if mapped, ok := xlsxRemapDxfID(sb, srcDxfs, sc.HasDXFID, sc.DXFID); ok {
 			buf = append(buf, ` dxfId="`...)
 			buf = strconv.AppendInt(buf, int64(mapped), 10)
 			buf = append(buf, '"')
@@ -2160,7 +2160,7 @@ func xlsxAppendAutoFilterXML(buf []byte, af *SheetAutoFilter, sb *xlsxStyleBuild
 		} else if fc.ColorFilter != nil {
 			cf := fc.ColorFilter
 			buf = append(buf, `<colorFilter`...)
-			if mapped, ok := xlsxRemapDxfID(sb, srcDxfs, cf.HasDxfID || cf.DxfID > 0, cf.DxfID); ok {
+			if mapped, ok := xlsxRemapDxfID(sb, srcDxfs, cf.HasDXFID || cf.DXFID > 0, cf.DXFID); ok {
 				buf = append(buf, ` dxfId="`...)
 				buf = strconv.AppendInt(buf, int64(mapped), 10)
 				buf = append(buf, '"')
@@ -2647,7 +2647,7 @@ func xlsxAppendSheetExtLstXMLFull(buf []byte, groups []SparklineGroup, dvs []Dat
 				buf = append(buf, `</xm:f></x14:formula2>`...)
 			}
 			buf = append(buf, `<xm:sqref>`...)
-			buf = appendXMLEscaped(buf, dv.SqRef)
+			buf = appendXMLEscaped(buf, dv.RangeRef)
 			buf = append(buf, `</xm:sqref></x14:dataValidation>`...)
 		}
 		buf = append(buf, `</x14:dataValidations></ext>`...)
@@ -3172,17 +3172,17 @@ func xlsxBuildTableXML(tbl SheetTable, id int, sb *xlsxStyleBuilder, srcDxfs []C
 			buf = appendXMLEscaped(buf, colDef.TotalsRowFunction)
 			buf = append(buf, '"')
 		}
-		if mapped, ok := remapDxf(colDef.HasHeaderRowDxfID, colDef.HeaderRowDxfID); ok {
+		if mapped, ok := remapDxf(colDef.HasHeaderRowDXFID, colDef.HeaderRowDXFID); ok {
 			buf = append(buf, ` headerRowDxfId="`...)
 			buf = strconv.AppendInt(buf, int64(mapped), 10)
 			buf = append(buf, '"')
 		}
-		if mapped, ok := remapDxf(colDef.HasDataDxfID, colDef.DataDxfID); ok {
+		if mapped, ok := remapDxf(colDef.HasDataDXFID, colDef.DataDXFID); ok {
 			buf = append(buf, ` dataDxfId="`...)
 			buf = strconv.AppendInt(buf, int64(mapped), 10)
 			buf = append(buf, '"')
 		}
-		if mapped, ok := remapDxf(colDef.HasTotalsRowDxfID, colDef.TotalsRowDxfID); ok {
+		if mapped, ok := remapDxf(colDef.HasTotalsRowDXFID, colDef.TotalsRowDXFID); ok {
 			buf = append(buf, ` totalsRowDxfId="`...)
 			buf = strconv.AppendInt(buf, int64(mapped), 10)
 			buf = append(buf, '"')
@@ -4828,9 +4828,9 @@ func xlsxBuildSheetXML(s *Sheet, sheetIdx, activeSheet int, ss *xlsxSSBuilder, s
 		sort.Ints(colKeys)
 		for _, c := range colKeys {
 			cell := cols[c]
-			if strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0 && cell.FormulaRef != "" && cell.Formula != "" {
-				if _, exists := sharedMasters[cell.FormulaSharedIdx]; !exists {
-					sharedMasters[cell.FormulaSharedIdx] = xlsxSharedFormulaMaster{row: r, col: c, formula: cell.Formula}
+			if strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0 && cell.FormulaRef != "" && cell.Formula != "" {
+				if _, exists := sharedMasters[cell.FormulaSharedIndex]; !exists {
+					sharedMasters[cell.FormulaSharedIndex] = xlsxSharedFormulaMaster{row: r, col: c, formula: cell.Formula}
 				}
 			}
 		}
@@ -4928,8 +4928,8 @@ func xlsxBuildSheetXML(s *Sheet, sheetIdx, activeSheet int, ss *xlsxSSBuilder, s
 				nfID := 0
 				nfCode := ""
 				if cellStyle != nil {
-					nfID = cellStyle.NumFmtID
-					nfCode = cellStyle.NumFmt
+					nfID = cellStyle.NumberFormatID
+					nfCode = cellStyle.NumberFormat
 				}
 				if !xlsxIsDateFormat(nfID, nfCode) {
 					dateFmt := "yyyy-mm-dd"
@@ -4941,11 +4941,11 @@ func xlsxBuildSheetXML(s *Sheet, sheetIdx, activeSheet int, ss *xlsxSSBuilder, s
 					}
 					if cellStyle != nil {
 						stCopy := cellStyle.Clone()
-						stCopy.NumFmt = dateFmt
-						stCopy.NumFmtID = 0
+						stCopy.NumberFormat = dateFmt
+						stCopy.NumberFormatID = 0
 						cellStyle = stCopy
 					} else {
-						cellStyle = &CellStyle{NumFmt: dateFmt}
+						cellStyle = &CellStyle{NumberFormat: dateFmt}
 					}
 				}
 			}
@@ -5000,13 +5000,13 @@ func xlsxBuildSheetXML(s *Sheet, sheetIdx, activeSheet int, ss *xlsxSSBuilder, s
 						fRef = xlsxFormatCellRef(r, c)
 					}
 				}
-				if strings.EqualFold(fType, "shared") && cell.FormulaSharedIdx >= 0 {
-					master, hasMaster := sharedMasters[cell.FormulaSharedIdx]
+				if strings.EqualFold(fType, "shared") && cell.FormulaSharedIndex >= 0 {
+					master, hasMaster := sharedMasters[cell.FormulaSharedIndex]
 					if hasMaster && master.row == r && master.col == c {
 						buf = append(buf, `<f t="shared" ref="`...)
 						buf = appendXMLEscaped(buf, fRef)
 						buf = append(buf, `" si="`...)
-						buf = strconv.AppendInt(buf, int64(cell.FormulaSharedIdx), 10)
+						buf = strconv.AppendInt(buf, int64(cell.FormulaSharedIndex), 10)
 						buf = append(buf, `">`...)
 						buf = xlsxAppendXStringXML(buf, xlsxNormalizeExcelFormulaForWrite(cell.Formula))
 						buf = append(buf, `</f>`...)
@@ -5014,7 +5014,7 @@ func xlsxBuildSheetXML(s *Sheet, sheetIdx, activeSheet int, ss *xlsxSSBuilder, s
 					}
 					if hasMaster && fRef == "" && (cell.Formula == "" || xlsxShiftFormula(master.formula, r-master.row, c-master.col) == cell.Formula) {
 						buf = append(buf, `<f t="shared" si="`...)
-						buf = strconv.AppendInt(buf, int64(cell.FormulaSharedIdx), 10)
+						buf = strconv.AppendInt(buf, int64(cell.FormulaSharedIndex), 10)
 						buf = append(buf, `"/>`...)
 						return
 					}
@@ -5184,7 +5184,7 @@ func xlsxBuildSheetXML(s *Sheet, sheetIdx, activeSheet int, ss *xlsxSSBuilder, s
 	if err != nil {
 		return nil, err
 	}
-	buf = xlsxAppendScenariosXML(buf, s.Scenarios, s.ScenariosCurrent, s.ScenariosShow, s.ScenariosSqRef)
+	buf = xlsxAppendScenariosXML(buf, s.Scenarios, s.ScenariosCurrent, s.ScenariosShow, s.ScenariosRangeRef)
 	if s.AutoFilter != nil && s.AutoFilter.Ref != "" {
 		buf = xlsxAppendAutoFilterXML(buf, s.AutoFilter, sb, srcDxfs)
 	}
@@ -5436,11 +5436,11 @@ func xlsxBuildSheetXML(s *Sheet, sheetIdx, activeSheet int, ss *xlsxSSBuilder, s
 	if len(s.IgnoredErrors) > 0 {
 		buf = append(buf, `<ignoredErrors>`...)
 		for _, ie := range s.IgnoredErrors {
-			if ie.SqRef == "" {
+			if ie.RangeRef == "" {
 				continue
 			}
 			buf = append(buf, `<ignoredError sqref="`...)
-			buf = appendXMLEscaped(buf, ie.SqRef)
+			buf = appendXMLEscaped(buf, ie.RangeRef)
 			buf = append(buf, '"')
 			if ie.EvalError {
 				buf = append(buf, ` evalError="1"`...)
@@ -5950,7 +5950,7 @@ func xlsxBuildHeaderFooterVML(hfImages map[string]SheetHeaderFooterImage, rids m
 		if img.HasGain && isFiniteFloat(img.Gain) {
 			buf = append(buf, ` gain="`+xlsxFormatFloatTrim(img.Gain*65536.0, 0)+`f"`...)
 		}
-		if img.HasBlack && isFiniteFloat(img.BlackLevel) {
+		if img.HasBlackLevel && isFiniteFloat(img.BlackLevel) {
 			buf = append(buf, ` blacklevel="`+xlsxFormatFloatTrim(img.BlackLevel*65536.0, 0)+`f"`...)
 		}
 		buf = append(buf, `/></v:shape>`...)
@@ -5961,7 +5961,7 @@ func xlsxBuildHeaderFooterVML(hfImages map[string]SheetHeaderFooterImage, rids m
 // xlsxBuildPersonsXML 生成Office 365现代线程批注作者目录xl/persons/person.xml
 // 入参: persons 批注作者档案切片
 // 返回: []byte 作者目录XML字节切片
-func xlsxBuildPersonsXML(persons []WorkbookCommentPerson) []byte {
+func xlsxBuildPersonsXML(persons []WorkbookPerson) []byte {
 	var buf []byte
 	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`...)
 	buf = append(buf, `<personList xmlns="`+xlsxNSThreaded+`">`...)
@@ -6758,9 +6758,9 @@ func xlsxAppendDxfBodyXML(buf []byte, tag string, d ConditionalFormatStyle) []by
 		}
 		buf = append(buf, `</font>`...)
 	}
-	if d.NumFmt != "" {
+	if d.NumberFormat != "" {
 		buf = append(buf, `<numFmt numFmtId="0" formatCode="`...)
-		buf = xlsxAppendXStringXML(buf, d.NumFmt)
+		buf = xlsxAppendXStringXML(buf, d.NumberFormat)
 		buf = append(buf, `"/>`...)
 	}
 	if d.GradientFill != nil && len(d.GradientFill.Stops) > 0 {
@@ -6784,7 +6784,7 @@ func xlsxAppendDxfBodyXML(buf []byte, tag string, d ConditionalFormatStyle) []by
 		buf = append(buf, '>')
 		for _, st := range g.Stops {
 			buf = append(buf, `<stop position="`...)
-			buf = append(buf, xlsxFormatFloatTrim(clamp01(st.Position), 4)...)
+			buf = append(buf, xlsxFormatFloatTrim(clamp01(st.Offset), 4)...)
 			buf = append(buf, `"><color rgb="`...)
 			buf = append(buf, xlsxColorToARGBHex(st.Color)...)
 			buf = append(buf, `"/></stop>`...)
@@ -7223,7 +7223,7 @@ func xlsxBuildPivotParts(wb *Workbook, pt PivotTable, cacheID int, recRelID stri
 	calcItemShareIdx := make([]int, len(pt.CalculatedItems))
 	for ciIdx, ci := range pt.CalculatedItems {
 		calcItemShareIdx[ciIdx] = -1
-		fldIdx := ci.FieldIdx
+		fldIdx := ci.FieldIndex
 		if fldIdx < 0 && ci.Field != "" {
 			for fi, fn := range fieldNames {
 				if strings.EqualFold(fn, ci.Field) {
@@ -7288,8 +7288,8 @@ func xlsxBuildPivotParts(wb *Workbook, pt PivotTable, cacheID int, recRelID stri
 		if fi >= calcOffset && fi-calcOffset < len(pt.CalculatedFields) {
 			cf := pt.CalculatedFields[fi-calcOffset]
 			nfID := 0
-			if cf.NumFmt != "" && sb != nil {
-				nfID = sb.addNumFmt(cf.NumFmt)
+			if cf.NumberFormat != "" && sb != nil {
+				nfID = sb.addNumFmt(cf.NumberFormat)
 			}
 			defBuf = append(defBuf, `" numFmtId="`...)
 			defBuf = strconv.AppendInt(defBuf, int64(nfID), 10)
@@ -7408,7 +7408,7 @@ func xlsxBuildPivotParts(wb *Workbook, pt PivotTable, cacheID int, recRelID stri
 		defBuf = strconv.AppendInt(defBuf, int64(len(pt.CalculatedItems)), 10)
 		defBuf = append(defBuf, `">`...)
 		for ciIdx, ci := range pt.CalculatedItems {
-			fldIdx := ci.FieldIdx
+			fldIdx := ci.FieldIndex
 			if fldIdx < 0 && ci.Field != "" {
 				for fi, fn := range fieldNames {
 					if strings.EqualFold(fn, ci.Field) {
@@ -7474,7 +7474,7 @@ func xlsxBuildPivotParts(wb *Workbook, pt PivotTable, cacheID int, recRelID stri
 	}
 	dataFieldSet := make(map[int]bool, len(pt.DataFields))
 	for _, df := range pt.DataFields {
-		dataFieldSet[df.FieldIdx] = true
+		dataFieldSet[df.FieldIndex] = true
 	}
 	ptName := pt.Name
 	if ptName == "" {
@@ -7812,7 +7812,7 @@ func xlsxBuildPivotParts(wb *Workbook, pt PivotTable, cacheID int, recRelID stri
 				ptBuf = append(ptBuf, '"')
 			}
 			ptBuf = append(ptBuf, ` fld="`...)
-			ptBuf = strconv.AppendInt(ptBuf, int64(df.FieldIdx), 10)
+			ptBuf = strconv.AppendInt(ptBuf, int64(df.FieldIndex), 10)
 			ptBuf = append(ptBuf, '"')
 			if df.Subtotal != "" && !strings.EqualFold(df.Subtotal, "sum") {
 				ptBuf = append(ptBuf, ` subtotal="`...)
@@ -7845,8 +7845,8 @@ func xlsxBuildPivotParts(wb *Workbook, pt PivotTable, cacheID int, recRelID stri
 					ptBuf = append(ptBuf, '"')
 				}
 			}
-			if df.NumFmt != "" && sb != nil {
-				nfID := sb.addNumFmt(df.NumFmt)
+			if df.NumberFormat != "" && sb != nil {
+				nfID := sb.addNumFmt(df.NumberFormat)
 				ptBuf = append(ptBuf, ` numFmtId="`...)
 				ptBuf = strconv.AppendInt(ptBuf, int64(nfID), 10)
 				ptBuf = append(ptBuf, '"')
@@ -7924,13 +7924,13 @@ func xlsxBuildPivotParts(wb *Workbook, pt PivotTable, cacheID int, recRelID stri
 				ptBuf = append(ptBuf, '"')
 			}
 			dxfID := -1
-			if fm.DxfID >= 0 && sb != nil {
+			if fm.DXFID >= 0 && sb != nil {
 				if wb != nil && len(wb.srcDxfs) > 0 {
-					if fm.DxfID < len(wb.srcDxfs) {
-						dxfID = sb.addDxf(wb.srcDxfs[fm.DxfID])
+					if fm.DXFID < len(wb.srcDxfs) {
+						dxfID = sb.addDxf(wb.srcDxfs[fm.DXFID])
 					}
-				} else if fm.DxfID < len(sb.dxfs) {
-					dxfID = fm.DxfID
+				} else if fm.DXFID < len(sb.dxfs) {
+					dxfID = fm.DXFID
 				}
 			}
 			if dxfID >= 0 {
@@ -8041,7 +8041,7 @@ func xlsxBuildPivotParts(wb *Workbook, pt PivotTable, cacheID int, recRelID stri
 			ptBuf = append(ptBuf, '"')
 			if ftLow == "count" || ftLow == "percent" || ftLow == "sum" || strings.HasPrefix(ftLow, "value") {
 				ptBuf = append(ptBuf, ` iMeasureFld="`...)
-				ptBuf = strconv.AppendInt(ptBuf, int64(max(0, flt.DataFieldIdx)), 10)
+				ptBuf = strconv.AppendInt(ptBuf, int64(max(0, flt.DataFieldIndex)), 10)
 				ptBuf = append(ptBuf, '"')
 			}
 			if flt.StringValue1 != "" {
@@ -8928,15 +8928,15 @@ func xlsxAppendSheetShapeNodeXML(buf []byte, sh SheetShape, seqIdx int, objID *i
 		buf = strconv.AppendInt(buf, cx, 10)
 		buf = append(buf, `" cy="`...)
 		buf = strconv.AppendInt(buf, cy, 10)
-		chOffX := int64(math.Round(xlsxFiniteOr(sh.ChOffX, 0) * emuPerPt))
-		chOffY := int64(math.Round(xlsxFiniteOr(sh.ChOffY, 0) * emuPerPt))
+		chOffX := int64(math.Round(xlsxFiniteOr(sh.ChildOffsetX, 0) * emuPerPt))
+		chOffY := int64(math.Round(xlsxFiniteOr(sh.ChildOffsetY, 0) * emuPerPt))
 		chExtW := cx
 		chExtH := cy
-		if sh.ChExtW > 0 {
-			chExtW = int64(math.Round(sh.ChExtW * emuPerPt))
+		if sh.ChildExtentWidth > 0 {
+			chExtW = int64(math.Round(sh.ChildExtentWidth * emuPerPt))
 		}
-		if sh.ChExtH > 0 {
-			chExtH = int64(math.Round(sh.ChExtH * emuPerPt))
+		if sh.ChildExtentHeight > 0 {
+			chExtH = int64(math.Round(sh.ChildExtentHeight * emuPerPt))
 		}
 		buf = append(buf, `"/><a:chOff x="`...)
 		buf = strconv.AppendInt(buf, chOffX, 10)
@@ -8998,20 +8998,20 @@ func xlsxAppendSheetShapeNodeXML(buf []byte, sh SheetShape, seqIdx int, objID *i
 	if isCxn {
 		buf = append(buf, `<xdr:cxnSp><xdr:nvCxnSpPr>`...)
 		buf = appendCNvPr(buf)
-		if sh.StCxn != nil || sh.EndCxn != nil {
+		if sh.StartConnection != nil || sh.EndConnection != nil {
 			buf = append(buf, `<xdr:cNvCxnSpPr>`...)
-			if sh.StCxn != nil {
+			if sh.StartConnection != nil {
 				buf = append(buf, `<a:stCxn id="`...)
-				buf = strconv.AppendInt(buf, int64(sh.StCxn.ShapeID), 10)
+				buf = strconv.AppendInt(buf, int64(sh.StartConnection.ShapeID), 10)
 				buf = append(buf, `" idx="`...)
-				buf = strconv.AppendInt(buf, int64(sh.StCxn.SiteIndex), 10)
+				buf = strconv.AppendInt(buf, int64(sh.StartConnection.SiteIndex), 10)
 				buf = append(buf, `"/>`...)
 			}
-			if sh.EndCxn != nil {
+			if sh.EndConnection != nil {
 				buf = append(buf, `<a:endCxn id="`...)
-				buf = strconv.AppendInt(buf, int64(sh.EndCxn.ShapeID), 10)
+				buf = strconv.AppendInt(buf, int64(sh.EndConnection.ShapeID), 10)
 				buf = append(buf, `" idx="`...)
-				buf = strconv.AppendInt(buf, int64(sh.EndCxn.SiteIndex), 10)
+				buf = strconv.AppendInt(buf, int64(sh.EndConnection.SiteIndex), 10)
 				buf = append(buf, `"/>`...)
 			}
 			buf = append(buf, `</xdr:cNvCxnSpPr>`...)
@@ -9148,11 +9148,11 @@ func xlsxAppendSheetShapeNodeXML(buf []byte, sh SheetShape, seqIdx int, objID *i
 	buf = append(buf, `</xdr:spPr>`...)
 	if !isCxn && (len(sh.Paragraphs) > 0 || sh.Text != "" || sh.MathFormula != nil || sh.TextWarp != "") {
 		buf = append(buf, `<xdr:txBody><a:bodyPr wrap="square"`...)
-		if sh.VAlign != "" {
+		if sh.VerticalAlign != "" {
 			anc := "t"
-			if strings.EqualFold(sh.VAlign, "center") {
+			if strings.EqualFold(sh.VerticalAlign, "center") {
 				anc = "ctr"
-			} else if strings.EqualFold(sh.VAlign, "bottom") {
+			} else if strings.EqualFold(sh.VerticalAlign, "bottom") {
 				anc = "b"
 			}
 			buf = append(buf, ` anchor="`+anc+`"`...)
@@ -9271,11 +9271,11 @@ func xlsxAppendSheetShapeNodeXML(buf []byte, sh SheetShape, seqIdx int, objID *i
 			normTxt := strings.ReplaceAll(strings.ReplaceAll(sh.Text, "\r\n", "\n"), "\r", "\n")
 			paras := strings.Split(normTxt, "\n")
 			algn := ""
-			if sh.HAlign != "" {
+			if sh.Align != "" {
 				algn = "l"
-				if strings.EqualFold(sh.HAlign, "center") {
+				if strings.EqualFold(sh.Align, "center") {
 					algn = "ctr"
-				} else if strings.EqualFold(sh.HAlign, "right") {
+				} else if strings.EqualFold(sh.Align, "right") {
 					algn = "r"
 				}
 			}
@@ -9851,7 +9851,7 @@ func xlsxSheetShapesEqual(a, b []SheetShape) bool {
 	}
 	for i := range a {
 		x, y := a[i], b[i]
-		if x.ID != y.ID || x.Kind != y.Kind || x.Name != y.Name || x.PresetGeom != y.PresetGeom || x.FromCol != y.FromCol || x.FromRow != y.FromRow || x.FromColOff != y.FromColOff || x.FromRowOff != y.FromRowOff || x.ToCol != y.ToCol || x.ToRow != y.ToRow || x.ToColOff != y.ToColOff || x.ToRowOff != y.ToRowOff || x.Width != y.Width || x.Height != y.Height || x.OneCell != y.OneCell || x.Absolute != y.Absolute || x.AbsX != y.AbsX || x.AbsY != y.AbsY || x.ChildX != y.ChildX || x.ChildY != y.ChildY || x.ChildW != y.ChildW || x.ChildH != y.ChildH || x.ChOffX != y.ChOffX || x.ChOffY != y.ChOffY || x.ChExtW != y.ChExtW || x.ChExtH != y.ChExtH || x.Rotation != y.Rotation || x.FlipH != y.FlipH || x.FlipV != y.FlipV || x.LineWidthPt != y.LineWidthPt || x.LineDash != y.LineDash || x.Text != y.Text || x.FontFamily != y.FontFamily || x.FontSize != y.FontSize || x.Bold != y.Bold || x.HAlign != y.HAlign || x.VAlign != y.VAlign || x.TextWarp != y.TextWarp || x.LinkURI != y.LinkURI || x.ImageFormat != y.ImageFormat || !bytes.Equal(x.ImageData, y.ImageData) || !bytes.Equal(x.CustomGeomXML, y.CustomGeomXML) || !xlsxColorPtrEqual(x.FillColor, y.FillColor) || !chartPaintEqual(x.FillPaint, y.FillPaint) || !xlsxBorderPtrEqual(x.Stroke, y.Stroke) || !xlsxColorPtrEqual(x.TextColor, y.TextColor) || !chartLineEndEqual(x.HeadEnd, y.HeadEnd) || !chartLineEndEqual(x.TailEnd, y.TailEnd) {
+		if x.ID != y.ID || x.Kind != y.Kind || x.Name != y.Name || x.PresetGeom != y.PresetGeom || x.FromCol != y.FromCol || x.FromRow != y.FromRow || x.FromColOff != y.FromColOff || x.FromRowOff != y.FromRowOff || x.ToCol != y.ToCol || x.ToRow != y.ToRow || x.ToColOff != y.ToColOff || x.ToRowOff != y.ToRowOff || x.Width != y.Width || x.Height != y.Height || x.OneCell != y.OneCell || x.Absolute != y.Absolute || x.AbsX != y.AbsX || x.AbsY != y.AbsY || x.ChildX != y.ChildX || x.ChildY != y.ChildY || x.ChildW != y.ChildW || x.ChildH != y.ChildH || x.ChildOffsetX != y.ChildOffsetX || x.ChildOffsetY != y.ChildOffsetY || x.ChildExtentWidth != y.ChildExtentWidth || x.ChildExtentHeight != y.ChildExtentHeight || x.Rotation != y.Rotation || x.FlipH != y.FlipH || x.FlipV != y.FlipV || x.LineWidthPt != y.LineWidthPt || x.LineDash != y.LineDash || x.Text != y.Text || x.FontFamily != y.FontFamily || x.FontSize != y.FontSize || x.Bold != y.Bold || x.Align != y.Align || x.VerticalAlign != y.VerticalAlign || x.TextWarp != y.TextWarp || x.LinkURI != y.LinkURI || x.ImageFormat != y.ImageFormat || !bytes.Equal(x.ImageData, y.ImageData) || !bytes.Equal(x.CustomGeomXML, y.CustomGeomXML) || !xlsxColorPtrEqual(x.FillColor, y.FillColor) || !chartPaintEqual(x.FillPaint, y.FillPaint) || !xlsxBorderPtrEqual(x.Stroke, y.Stroke) || !xlsxColorPtrEqual(x.TextColor, y.TextColor) || !chartLineEndEqual(x.HeadEnd, y.HeadEnd) || !chartLineEndEqual(x.TailEnd, y.TailEnd) {
 			return false
 		}
 		if (x.Effects == nil) != (y.Effects == nil) {
@@ -9873,10 +9873,10 @@ func xlsxSheetShapesEqual(a, b []SheetShape) bool {
 				return false
 			}
 		}
-		if (x.StCxn == nil) != (y.StCxn == nil) || (x.StCxn != nil && *x.StCxn != *y.StCxn) {
+		if (x.StartConnection == nil) != (y.StartConnection == nil) || (x.StartConnection != nil && *x.StartConnection != *y.StartConnection) {
 			return false
 		}
-		if (x.EndCxn == nil) != (y.EndCxn == nil) || (x.EndCxn != nil && *x.EndCxn != *y.EndCxn) {
+		if (x.EndConnection == nil) != (y.EndConnection == nil) || (x.EndConnection != nil && *x.EndConnection != *y.EndConnection) {
 			return false
 		}
 		if len(x.Paragraphs) != len(y.Paragraphs) {
@@ -10727,12 +10727,12 @@ func xlsxBuildOPC(wb *Workbook, cfg writeConfig) (*opcWriter, error) {
 	var generatedPivotCaches []xlsxPivotCacheWriteRef
 	var slicerCacheTargets []string
 	var timelineCacheTargets []string
-	var allPersons []WorkbookCommentPerson
+	var allPersons []WorkbookPerson
 	personIDByAuthor := make(map[string]string)
 	personSeenID := make(map[string]bool)
 	usedPersonUpper := make(map[string]bool)
-	knownPersonByID := make(map[string]WorkbookCommentPerson, len(wb.People))
-	knownPersonByAuthor := make(map[string]WorkbookCommentPerson, len(wb.People))
+	knownPersonByID := make(map[string]WorkbookPerson, len(wb.People))
+	knownPersonByAuthor := make(map[string]WorkbookPerson, len(wb.People))
 	for _, p := range wb.People {
 		if p.ID != "" {
 			usedPersonUpper[strings.ToUpper(p.ID)] = true
@@ -10787,7 +10787,7 @@ func xlsxBuildOPC(wb *Workbook, cfg writeConfig) (*opcWriter, error) {
 					if dn == "" {
 						dn = "User"
 					}
-					p = WorkbookCommentPerson{ID: pid, DisplayName: dn, ProviderID: "None"}
+					p = WorkbookPerson{ID: pid, DisplayName: dn, ProviderID: "None"}
 				}
 				allPersons = append(allPersons, p)
 				if p.DisplayName != "" {
@@ -10827,7 +10827,7 @@ func xlsxBuildOPC(wb *Workbook, cfg writeConfig) (*opcWriter, error) {
 			}
 		}
 		personIDByAuthor[author] = newID
-		allPersons = append(allPersons, WorkbookCommentPerson{ID: newID, DisplayName: author, ProviderID: "None"})
+		allPersons = append(allPersons, WorkbookPerson{ID: newID, DisplayName: author, ProviderID: "None"})
 		return newID
 	}
 	if activeSheet < 0 || activeSheet >= len(sheets) {
@@ -13087,14 +13087,14 @@ func xlsxApplyReplacedCell(cell Cell, plain string, rich []CellRichRun) Cell {
 	cell.Formula = ""
 	cell.FormulaType = ""
 	cell.FormulaRef = ""
-	cell.FormulaSharedIdx = -1
+	cell.FormulaSharedIndex = -1
 	cell.DynamicArray = false
 	cell.SpillRef = ""
 	cell.IsSpill = false
 	cell.IsCheckbox = false
 	cell.NumColor = nil
-	if len(rich) == 0 && cell.Style != nil && cell.Style.NumFmt != "" {
-		fv := xlsxFormatTextValue(plain, cell.Style.NumFmt, nil)
+	if len(rich) == 0 && cell.Style != nil && cell.Style.NumberFormat != "" {
+		fv := xlsxFormatTextValue(plain, cell.Style.NumberFormat, nil)
 		cell.Text = fv.text
 		cell.NumColor = fv.color
 	} else {
@@ -13258,7 +13258,7 @@ func xlsxAppendConditionalFormattingsXMLWithDxfOffset(buf []byte, cfs []Conditio
 	nextPrio := 1
 	var x14Bars []xlsxX14DataBarItem
 	for _, cf := range cfs {
-		sq := strings.TrimSpace(cf.SqRef)
+		sq := strings.TrimSpace(cf.RangeRef)
 		if sq == "" && len(cf.Ranges) > 0 {
 			parts := make([]string, len(cf.Ranges))
 			for i, m := range cf.Ranges {
@@ -13600,9 +13600,9 @@ func xlsxAutoFitMeasureCell(s *Sheet, ctx *xlsxAutoFitCtx, r, c int, cell Cell) 
 		italic = st.Italic
 		indent = st.Indent
 		rot = xlsxSanitizeTextRotation(st.TextRotation)
-		hAlign = strings.ToLower(strings.TrimSpace(st.HAlign))
-		numFmt = st.NumFmt
-		numFmtID = st.NumFmtID
+		hAlign = strings.ToLower(strings.TrimSpace(st.Align))
+		numFmt = st.NumberFormat
+		numFmtID = st.NumberFormatID
 		if numFmt == "" && numFmtID > 0 {
 			numFmt = xlsxBuiltinNumFmts[numFmtID]
 		}
@@ -13620,9 +13620,9 @@ func xlsxAutoFitMeasureCell(s *Sheet, ctx *xlsxAutoFitCtx, r, c int, cell Cell) 
 			if run.FontSize > 0 {
 				rFS = run.FontSize
 			}
-			va := strings.ToLower(strings.TrimSpace(run.VertAlign))
+			va := strings.ToLower(strings.TrimSpace(run.FontBaseline))
 			if va == "" && st != nil {
-				va = strings.ToLower(strings.TrimSpace(st.VertAlign))
+				va = strings.ToLower(strings.TrimSpace(st.FontBaseline))
 			}
 			if va == "superscript" || va == "subscript" {
 				rFS *= 0.65
@@ -14020,13 +14020,13 @@ func xlsxCollectSharedFormulaMasters(s *Sheet) map[int]xlsxSharedFormulaMaster {
 	var masters map[int]xlsxSharedFormulaMaster
 	for r, cols := range s.Rows {
 		for c, cell := range cols {
-			if !strings.EqualFold(cell.FormulaType, "shared") || cell.FormulaSharedIdx < 0 || cell.Formula == "" {
+			if !strings.EqualFold(cell.FormulaType, "shared") || cell.FormulaSharedIndex < 0 || cell.Formula == "" {
 				continue
 			}
 			if masters == nil {
 				masters = make(map[int]xlsxSharedFormulaMaster)
 			}
-			si := cell.FormulaSharedIdx
+			si := cell.FormulaSharedIndex
 			isMaster := cell.FormulaRef != ""
 			if isMaster {
 				if rng, ok := xlsxParseRangeRef(cell.FormulaRef); ok && (rng.StartRow != r || rng.StartCol != c) {
@@ -14050,12 +14050,12 @@ func xlsxCollectSharedFormulaMasters(s *Sheet) map[int]xlsxSharedFormulaMaster {
 // 入参: masters 工作表共享主格映射, row 零基行号, col 零基列号, cell 目标单元格结构
 // 返回: string 展开后的公式文本, bool 是否原本属于共享公式
 func xlsxResolveSharedCellFormula(masters map[int]xlsxSharedFormulaMaster, row, col int, cell Cell) (string, bool) {
-	isShared := strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0
+	isShared := strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0
 	if cell.Formula != "" {
 		return cell.Formula, isShared
 	}
 	if isShared && masters != nil {
-		if m, ok := masters[cell.FormulaSharedIdx]; ok && m.formula != "" {
+		if m, ok := masters[cell.FormulaSharedIndex]; ok && m.formula != "" {
 			return xlsxShiftFormula(m.formula, row-m.row, col-m.col), true
 		}
 	}
@@ -14140,7 +14140,7 @@ func xlsxAppendStyleFillXML(buf []byte, fl xlsxFillEntry) []byte {
 		buf = append(buf, '>')
 		for _, st := range g.Stops {
 			buf = append(buf, `<stop position="`...)
-			buf = append(buf, xlsxFormatFloatTrim(clamp01(st.Position), 4)...)
+			buf = append(buf, xlsxFormatFloatTrim(clamp01(st.Offset), 4)...)
 			buf = append(buf, `"><color rgb="`...)
 			buf = append(buf, xlsxColorToARGBHex(st.Color)...)
 			buf = append(buf, `"/></stop>`...)
@@ -14492,7 +14492,7 @@ func xlsxResolvePivotSource(wb *Workbook, pt *PivotTable) (*Sheet, CellRange, bo
 			}
 		}
 	}
-	srcSheet := wb.SheetByName(pt.SourceSheet)
+	srcSheet := wb.FindSheet(pt.SourceSheet)
 	if srcSheet == nil {
 		return nil, CellRange{}, false
 	}
@@ -14512,7 +14512,7 @@ func xlsxPivotExtractCellDate(cell Cell, date1904 bool) (time.Time, bool) {
 			return xlsxSerialToTime(fv, date1904), true
 		}
 	}
-	if cell.Type == CellNumber && cell.Style != nil && xlsxIsDateFormat(cell.Style.NumFmtID, cell.Style.NumFmt) {
+	if cell.Type == CellNumber && cell.Style != nil && xlsxIsDateFormat(cell.Style.NumberFormatID, cell.Style.NumberFormat) {
 		if fv, ok := xlsxCellSortNumeric(cell); ok {
 			return xlsxSerialToTime(fv, date1904), true
 		}
@@ -14644,9 +14644,9 @@ func xlsxEvalPivotCalcFormulaWithLookup(formula string, resolve func(name string
 // 返回: float64 聚合结果数值, bool 是否产出有效数值
 func xlsxPivotEvalDataField(recs []*xlsxPivotRecord, df PivotDataField, baseFieldNames []string, calcFields []PivotCalculatedField, nBase int) (float64, bool) {
 	calcIdx := -1
-	if df.FieldIdx >= nBase && df.FieldIdx-nBase < len(calcFields) {
-		calcIdx = df.FieldIdx - nBase
-	} else if df.FieldIdx < 0 && df.Name != "" {
+	if df.FieldIndex >= nBase && df.FieldIndex-nBase < len(calcFields) {
+		calcIdx = df.FieldIndex - nBase
+	} else if df.FieldIndex < 0 && df.Name != "" {
 		for ci, cf := range calcFields {
 			if strings.EqualFold(cf.Name, df.Name) {
 				calcIdx = ci
@@ -14729,11 +14729,11 @@ func xlsxPivotEvalDataField(recs []*xlsxPivotRecord, df PivotDataField, baseFiel
 		}
 		uniq := make(map[string]struct{}, len(recs))
 		for _, rec := range recs {
-			if df.FieldIdx >= 0 && df.FieldIdx < len(rec.sharedKeys) {
-				if rec.sharedKinds[df.FieldIdx] == "m" || (rec.texts[df.FieldIdx] == "" && !rec.isNum[df.FieldIdx]) {
+			if df.FieldIndex >= 0 && df.FieldIndex < len(rec.sharedKeys) {
+				if rec.sharedKinds[df.FieldIndex] == "m" || (rec.texts[df.FieldIndex] == "" && !rec.isNum[df.FieldIndex]) {
 					continue
 				}
-				uniq[rec.sharedKeys[df.FieldIdx]] = struct{}{}
+				uniq[rec.sharedKeys[df.FieldIndex]] = struct{}{}
 			}
 		}
 		return float64(len(uniq)), true
@@ -14741,11 +14741,11 @@ func xlsxPivotEvalDataField(recs []*xlsxPivotRecord, df PivotDataField, baseFiel
 	nums := make([]float64, 0, len(recs))
 	cnt := 0
 	for _, rec := range recs {
-		if df.FieldIdx >= 0 && df.FieldIdx < len(rec.nums) {
-			if rec.isNum[df.FieldIdx] {
-				nums = append(nums, rec.nums[df.FieldIdx])
+		if df.FieldIndex >= 0 && df.FieldIndex < len(rec.nums) {
+			if rec.isNum[df.FieldIndex] {
+				nums = append(nums, rec.nums[df.FieldIndex])
 				cnt++
-			} else if rec.texts[df.FieldIdx] != "" {
+			} else if rec.texts[df.FieldIndex] != "" {
 				cnt++
 			}
 		}
@@ -14805,7 +14805,7 @@ func xlsxPivotApplyNodeFilters(nodes []*xlsxPivotAxisNode, filters []PivotFilter
 			break
 		}
 		ft := strings.ToLower(strings.TrimSpace(flt.Type))
-		dfIdx := flt.DataFieldIdx
+		dfIdx := flt.DataFieldIndex
 		if dfIdx < 0 || dfIdx >= len(dataFields) {
 			dfIdx = 0
 		}
@@ -15488,7 +15488,7 @@ func xlsxParseChartFormulaRef(wb *Workbook, defaultSheet *Sheet, formula string)
 			shName = strings.ReplaceAll(shName[1:len(shName)-1], "''", "'")
 		}
 		if wb != nil && shName != "" {
-			if found := wb.SheetByName(shName); found != nil {
+			if found := wb.FindSheet(shName); found != nil {
 				targetSheet = found
 			} else {
 				return nil, CellRange{}, false
@@ -15656,9 +15656,9 @@ func xlsxAppendPhoneticFullXML(buf []byte, phonetic string, runs []CellPhoneticR
 			buf = appendXMLEscaped(buf, props.Type)
 			buf = append(buf, '"')
 		}
-		if props.Alignment != "" {
+		if props.Align != "" {
 			buf = append(buf, ` alignment="`...)
-			buf = appendXMLEscaped(buf, props.Alignment)
+			buf = appendXMLEscaped(buf, props.Align)
 			buf = append(buf, '"')
 		}
 		buf = append(buf, `/>`...)
@@ -15695,8 +15695,8 @@ func xlsxExpandSharedFormulasOutsideRange(s *Sheet, r0, c0, r1, c1 int) {
 			continue
 		}
 		for c := c0; c <= c1; c++ {
-			if cell, ok := rowMap[c]; ok && strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0 {
-				affected[cell.FormulaSharedIdx] = true
+			if cell, ok := rowMap[c]; ok && strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0 {
+				affected[cell.FormulaSharedIndex] = true
 			}
 		}
 	}
@@ -15708,7 +15708,7 @@ func xlsxExpandSharedFormulasOutsideRange(s *Sheet, r0, c0, r1, c1 int) {
 			if r >= r0 && r <= r1 && c >= c0 && c <= c1 {
 				continue
 			}
-			if !strings.EqualFold(cell.FormulaType, "shared") || !affected[cell.FormulaSharedIdx] {
+			if !strings.EqualFold(cell.FormulaType, "shared") || !affected[cell.FormulaSharedIndex] {
 				continue
 			}
 			if resolved, _ := xlsxResolveSharedCellFormula(masters, r, c, cell); resolved != "" {
@@ -15716,7 +15716,7 @@ func xlsxExpandSharedFormulasOutsideRange(s *Sheet, r0, c0, r1, c1 int) {
 			}
 			cell.FormulaType = ""
 			cell.FormulaRef = ""
-			cell.FormulaSharedIdx = -1
+			cell.FormulaSharedIndex = -1
 			cell.sharedShiftedFormula = ""
 			cols[c] = cell
 		}
@@ -16592,8 +16592,8 @@ func xlsxApplyOneAutoFilter(s *Sheet, af *SheetAutoFilter, cfMap *map[xlsxMergeK
 				}
 			}
 			if fc.ColorFilter != nil {
-				hasDxf := fc.ColorFilter.HasDxfID || fc.ColorFilter.DxfID > 0
-				wantClr := xlsxResolveColorFromDxfOrDirect(s, fc.ColorFilter.Color, fc.ColorFilter.DxfID, hasDxf, fc.ColorFilter.CellColor)
+				hasDxf := fc.ColorFilter.HasDXFID || fc.ColorFilter.DXFID > 0
+				wantClr := xlsxResolveColorFromDxfOrDirect(s, fc.ColorFilter.Color, fc.ColorFilter.DXFID, hasDxf, fc.ColorFilter.CellColor)
 				var eff *xlsxCFCellEffect
 				if *cfMap != nil {
 					eff = (*cfMap)[xlsxMergeKey{r, col}]
@@ -17012,7 +17012,7 @@ func xlsxWritePhoneticKey(kb *strings.Builder, phonetic string, runs []CellPhone
 		kb.WriteByte(':')
 		kb.WriteString(props.Type)
 		kb.WriteByte(':')
-		kb.WriteString(props.Alignment)
+		kb.WriteString(props.Align)
 	}
 }
 
@@ -17619,9 +17619,9 @@ func (b *xlsxSSBuilder) addRichWithPhoneticFull(runs []CellRichRun, phonetic str
 		} else if r.explicitStrikeout {
 			kb.WriteByte('s')
 		}
-		kb.WriteString(strconv.Itoa(len(r.VertAlign)))
+		kb.WriteString(strconv.Itoa(len(r.FontBaseline)))
 		kb.WriteByte(':')
-		kb.WriteString(r.VertAlign)
+		kb.WriteString(r.FontBaseline)
 		if r.ThemeColor != nil {
 			kb.WriteString("TC:")
 			kb.WriteString(strconv.Itoa(r.ThemeColor.Theme))
@@ -17747,7 +17747,7 @@ func (b *xlsxStyleBuilder) addFill(e xlsxFillEntry) int {
 		kb.WriteString(xlsxFormatFloatTrim(xlsxFiniteOr(e.grad.Bottom, 0), 4))
 		for _, st := range e.grad.Stops {
 			kb.WriteByte('|')
-			kb.WriteString(xlsxFormatFloatTrim(clamp01(st.Position), 4))
+			kb.WriteString(xlsxFormatFloatTrim(clamp01(st.Offset), 4))
 			kb.WriteByte('=')
 			kb.WriteString(xlsxColorToARGBHex(st.Color))
 		}
@@ -17880,13 +17880,13 @@ func (b *xlsxStyleBuilder) dxfKey(dxf ConditionalFormatStyle) string {
 		kb.WriteString(xlsxFormatFloatTrim(xlsxFiniteOr(g.Bottom, 0), 4))
 		for _, st := range g.Stops {
 			kb.WriteByte('|')
-			kb.WriteString(xlsxFormatFloatTrim(clamp01(st.Position), 4))
+			kb.WriteString(xlsxFormatFloatTrim(clamp01(st.Offset), 4))
 			kb.WriteByte('=')
 			kb.WriteString(xlsxColorToARGBHex(st.Color))
 		}
 	}
 	kb.WriteString("NF:")
-	kb.WriteString(dxf.NumFmt)
+	kb.WriteString(dxf.NumberFormat)
 	writeBorderKey := func(tag string, bd *CellBorder) {
 		if bd == nil {
 			return
@@ -17952,9 +17952,9 @@ func (b *xlsxStyleBuilder) addStyleWithCheckbox(st *CellStyle, isCheckbox bool) 
 	if st != nil {
 		base = *st
 	}
-	numID := b.addNumFmt(base.NumFmt)
-	if numID == 0 && base.NumFmt == "" && base.NumFmtID > 0 {
-		numID = base.NumFmtID
+	numID := b.addNumFmt(base.NumberFormat)
+	if numID == 0 && base.NumberFormat == "" && base.NumberFormatID > 0 {
+		numID = base.NumberFormatID
 	}
 	fam := strings.TrimSpace(base.FontFamily)
 	scheme := strings.ToLower(strings.TrimSpace(base.FontScheme))
@@ -17978,7 +17978,7 @@ func (b *xlsxStyleBuilder) addStyleWithCheckbox(st *CellStyle, isCheckbox bool) 
 		underline:      base.Underline,
 		underlineStyle: base.UnderlineStyle,
 		strikeout:      base.Strikeout,
-		vertAlign:      strings.ToLower(strings.TrimSpace(base.VertAlign)),
+		vertAlign:      strings.ToLower(strings.TrimSpace(base.FontBaseline)),
 		colorHex:       fontColorHex,
 	}
 	if base.FontThemeColor != nil {
@@ -18055,8 +18055,8 @@ func (b *xlsxStyleBuilder) addStyleWithCheckbox(st *CellStyle, isCheckbox bool) 
 		fillID:          fillID,
 		borderID:        borderID,
 		styleXfID:       styleXfID,
-		hAlign:          strings.TrimSpace(base.HAlign),
-		vAlign:          strings.TrimSpace(base.VAlign),
+		hAlign:          strings.TrimSpace(base.Align),
+		vAlign:          strings.TrimSpace(base.VerticalAlign),
 		wrapText:        base.WrapText,
 		textRot:         xlsxSanitizeTextRotation(base.TextRotation),
 		indent:          base.Indent,
@@ -18381,10 +18381,10 @@ func (wb *Workbook) SheetIndex(name string) int {
 	return -1
 }
 
-// SheetByName 按名称查找工作表并返回其指针视图，未命中返回nil
+// FindSheet 按名称查找工作表并返回其指针视图，未命中返回nil
 // 入参: name 工作表名称
 // 返回: *Sheet 命中的工作表指针
-func (wb *Workbook) SheetByName(name string) *Sheet {
+func (wb *Workbook) FindSheet(name string) *Sheet {
 	idx := wb.SheetIndex(name)
 	if idx < 0 {
 		return nil
@@ -18603,10 +18603,10 @@ func (wb *Workbook) RenameSheet(oldName, newName string) error {
 	return nil
 }
 
-// CopySheet 深拷贝指定源工作表全部数据、样式、绘图、批注、验证与保护配置，独立克隆透视表部件并全局唯一重命名超级表、透视表、切片器与时间线
+// DuplicateSheet 深拷贝指定源工作表全部数据、样式、绘图、批注、验证与保护配置，独立克隆透视表部件并全局唯一重命名超级表、透视表、切片器与时间线
 // 入参: srcName 源工作表名称, dstName 新目标工作表名称
 // 返回: *Sheet 拷贝生成的新工作表指针, error 参数非法、未找到或重名错误
-func (wb *Workbook) CopySheet(srcName, dstName string) (*Sheet, error) {
+func (wb *Workbook) DuplicateSheet(srcName, dstName string) (*Sheet, error) {
 	if wb == nil {
 		return nil, fmt.Errorf("%w: workbook", ErrNilArgument)
 	}
@@ -19198,10 +19198,10 @@ func (wb *Workbook) DeleteDefinedName(name string) error {
 	return nil
 }
 
-// DefinedNameByName 按名称查找工作簿中的定义名称（大小写不敏感）
+// FindDefinedName 按名称查找工作簿中的定义名称（大小写不敏感）
 // 入参: name 定义名称
 // 返回: *DefinedName 命中的定义名称指针, bool 是否命中
-func (wb *Workbook) DefinedNameByName(name string) (*DefinedName, bool) {
+func (wb *Workbook) FindDefinedName(name string) (*DefinedName, bool) {
 	if wb == nil || strings.TrimSpace(name) == "" {
 		return nil, false
 	}
@@ -19582,7 +19582,7 @@ func (wb *Workbook) RefreshPivotTablesContext(ctx context.Context) error {
 			}
 			dataFields := pt.DataFields
 			if len(dataFields) == 0 {
-				dataFields = []PivotDataField{{Name: "Count", FieldIdx: 0, Subtotal: "count"}}
+				dataFields = []PivotDataField{{Name: "Count", FieldIndex: 0, Subtotal: "count"}}
 			}
 			var rowFields []int
 			for _, fi := range pt.RowFields {
@@ -19614,7 +19614,7 @@ func (wb *Workbook) RefreshPivotTablesContext(ctx context.Context) error {
 			var calcSpecs []calcItemSpec
 			calcSpecIdx := make(map[string]int)
 			for ciIdx, calcIt := range pt.CalculatedItems {
-				fldIdx := calcIt.FieldIdx
+				fldIdx := calcIt.FieldIndex
 				if fldIdx < 0 && calcIt.Field != "" {
 					fldIdx = findFieldByName(calcIt.Field)
 				}
@@ -20600,8 +20600,8 @@ func (wb *Workbook) RefreshPivotTablesContext(ctx context.Context) error {
 					return df.Name
 				}
 				fname := ""
-				if df.FieldIdx >= 0 && df.FieldIdx < len(pt.Fields) {
-					fname = pt.Fields[df.FieldIdx].Name
+				if df.FieldIndex >= 0 && df.FieldIndex < len(pt.Fields) {
+					fname = pt.Fields[df.FieldIndex].Name
 				}
 				sub := df.Subtotal
 				if sub == "" {
@@ -20813,11 +20813,11 @@ func (wb *Workbook) RefreshPivotTablesContext(ctx context.Context) error {
 						for ci := 0; ci < nColLeaves; ci++ {
 							if val, errCode, okShow := applyShowAs(ri, ci, di, df); okShow {
 								if errCode != "" {
-									dstSheet.SetCell(curR, cc, Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIdx: -1})
+									dstSheet.SetCell(curR, cc, Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIndex: -1})
 								} else {
 									dstSheet.SetCellValue(curR, cc, val)
-									if df.NumFmt != "" {
-										_ = dstSheet.UpdateCellStyle(curR, cc, &CellStyle{NumFmt: df.NumFmt})
+									if df.NumberFormat != "" {
+										_ = dstSheet.UpdateCellStyle(curR, cc, &CellStyle{NumberFormat: df.NumberFormat})
 									}
 								}
 							}
@@ -20842,11 +20842,11 @@ func (wb *Workbook) RefreshPivotTablesContext(ctx context.Context) error {
 									}
 								}
 								if errCode != "" {
-									dstSheet.SetCell(curR, cc, Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIdx: -1})
+									dstSheet.SetCell(curR, cc, Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIndex: -1})
 								} else {
 									dstSheet.SetCellValue(curR, cc, val)
-									if df.NumFmt != "" {
-										_ = dstSheet.UpdateCellStyle(curR, cc, &CellStyle{NumFmt: df.NumFmt})
+									if df.NumberFormat != "" {
+										_ = dstSheet.UpdateCellStyle(curR, cc, &CellStyle{NumberFormat: df.NumberFormat})
 									}
 								}
 							}
@@ -20888,11 +20888,11 @@ func (wb *Workbook) RefreshPivotTablesContext(ctx context.Context) error {
 									}
 								}
 								if errCode != "" {
-									dstSheet.SetCell(curR, cc, Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIdx: -1})
+									dstSheet.SetCell(curR, cc, Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIndex: -1})
 								} else {
 									dstSheet.SetCellValue(curR, cc, val)
-									if df.NumFmt != "" {
-										_ = dstSheet.UpdateCellStyle(curR, cc, &CellStyle{NumFmt: df.NumFmt})
+									if df.NumberFormat != "" {
+										_ = dstSheet.UpdateCellStyle(curR, cc, &CellStyle{NumberFormat: df.NumberFormat})
 									}
 								}
 							}
@@ -20910,11 +20910,11 @@ func (wb *Workbook) RefreshPivotTablesContext(ctx context.Context) error {
 									}
 								}
 								if errCode != "" {
-									dstSheet.SetCell(curR, cc, Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIdx: -1})
+									dstSheet.SetCell(curR, cc, Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIndex: -1})
 								} else {
 									dstSheet.SetCellValue(curR, cc, val)
-									if df.NumFmt != "" {
-										_ = dstSheet.UpdateCellStyle(curR, cc, &CellStyle{NumFmt: df.NumFmt})
+									if df.NumberFormat != "" {
+										_ = dstSheet.UpdateCellStyle(curR, cc, &CellStyle{NumberFormat: df.NumberFormat})
 									}
 								}
 							}
@@ -20947,11 +20947,11 @@ func (wb *Workbook) RefreshPivotTablesContext(ctx context.Context) error {
 						for di, df := range dataFields {
 							if val, errCode, okShow := applyShowAs(ri, ci, di, df); okShow {
 								if errCode != "" {
-									dstSheet.SetCell(curR, cc, Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIdx: -1})
+									dstSheet.SetCell(curR, cc, Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIndex: -1})
 								} else {
 									dstSheet.SetCellValue(curR, cc, val)
-									if df.NumFmt != "" {
-										_ = dstSheet.UpdateCellStyle(curR, cc, &CellStyle{NumFmt: df.NumFmt})
+									if df.NumberFormat != "" {
+										_ = dstSheet.UpdateCellStyle(curR, cc, &CellStyle{NumberFormat: df.NumberFormat})
 									}
 								}
 							}
@@ -20978,11 +20978,11 @@ func (wb *Workbook) RefreshPivotTablesContext(ctx context.Context) error {
 									}
 								}
 								if errCode != "" {
-									dstSheet.SetCell(curR, cc, Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIdx: -1})
+									dstSheet.SetCell(curR, cc, Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIndex: -1})
 								} else {
 									dstSheet.SetCellValue(curR, cc, val)
-									if df.NumFmt != "" {
-										_ = dstSheet.UpdateCellStyle(curR, cc, &CellStyle{NumFmt: df.NumFmt})
+									if df.NumberFormat != "" {
+										_ = dstSheet.UpdateCellStyle(curR, cc, &CellStyle{NumberFormat: df.NumberFormat})
 									}
 								}
 							}
@@ -21019,11 +21019,11 @@ func (wb *Workbook) RefreshPivotTablesContext(ctx context.Context) error {
 									}
 								}
 								if errCode != "" {
-									dstSheet.SetCell(curR, cc, Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIdx: -1})
+									dstSheet.SetCell(curR, cc, Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIndex: -1})
 								} else {
 									dstSheet.SetCellValue(curR, cc, val)
-									if df.NumFmt != "" {
-										_ = dstSheet.UpdateCellStyle(curR, cc, &CellStyle{NumFmt: df.NumFmt})
+									if df.NumberFormat != "" {
+										_ = dstSheet.UpdateCellStyle(curR, cc, &CellStyle{NumberFormat: df.NumberFormat})
 									}
 								}
 							}
@@ -21043,11 +21043,11 @@ func (wb *Workbook) RefreshPivotTablesContext(ctx context.Context) error {
 									}
 								}
 								if errCode != "" {
-									dstSheet.SetCell(curR, cc, Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIdx: -1})
+									dstSheet.SetCell(curR, cc, Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIndex: -1})
 								} else {
 									dstSheet.SetCellValue(curR, cc, val)
-									if df.NumFmt != "" {
-										_ = dstSheet.UpdateCellStyle(curR, cc, &CellStyle{NumFmt: df.NumFmt})
+									if df.NumberFormat != "" {
+										_ = dstSheet.UpdateCellStyle(curR, cc, &CellStyle{NumberFormat: df.NumberFormat})
 									}
 								}
 							}
@@ -21091,7 +21091,7 @@ func (wb *Workbook) RefreshPivotTablesContext(ctx context.Context) error {
 					}
 					if matchedOld {
 						cf.Ranges = []CellRange{dataRng}
-						cf.SqRef = xlsxFormatRangeRef(dataRng)
+						cf.RangeRef = xlsxFormatRangeRef(dataRng)
 					}
 				}
 			}
@@ -21397,11 +21397,11 @@ func (s *Sheet) ensureSharedIndex() {
 	s.sharedGroupSpans = nil
 	for r, cols := range s.Rows {
 		for c, cell := range cols {
-			if cell.FormulaSharedIdx > s.maxSharedSI {
-				s.maxSharedSI = cell.FormulaSharedIdx
+			if cell.FormulaSharedIndex > s.maxSharedSI {
+				s.maxSharedSI = cell.FormulaSharedIndex
 			}
-			if strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0 {
-				s.recordSharedCellSpan(cell.FormulaSharedIdx, r, c, cell.FormulaRef)
+			if strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0 {
+				s.recordSharedCellSpan(cell.FormulaSharedIndex, r, c, cell.FormulaRef)
 			}
 		}
 	}
@@ -21433,12 +21433,12 @@ func (s *Sheet) clearSpillRefOutside(row, col int, spillRef string, skipRect *Ce
 			delete(cols, cc)
 		} else {
 			cols[cc] = Cell{
-				Type:             CellEmpty,
-				FormulaSharedIdx: -1,
-				Style:            ex.Style,
-				LinkURI:          ex.LinkURI,
-				LinkLocation:     ex.LinkLocation,
-				LinkTooltip:      ex.LinkTooltip,
+				Type:               CellEmpty,
+				FormulaSharedIndex: -1,
+				Style:              ex.Style,
+				LinkURI:            ex.LinkURI,
+				LinkLocation:       ex.LinkLocation,
+				LinkTooltip:        ex.LinkTooltip,
 			}
 		}
 	}
@@ -21589,7 +21589,7 @@ func (s *Sheet) detachSharedGroup(si int, skipRect *CellRange, hintRow, hintCol 
 	masterRow, masterCol, masterFormula := hintRow, hintCol, hintFormula
 	if hintRef == "" {
 		visitRange(func(rr int, _ map[int]Cell, cc int, c Cell) bool {
-			if strings.EqualFold(c.FormulaType, "shared") && c.FormulaSharedIdx == si && c.FormulaRef != "" && c.Formula != "" {
+			if strings.EqualFold(c.FormulaType, "shared") && c.FormulaSharedIndex == si && c.FormulaRef != "" && c.Formula != "" {
 				masterRow, masterCol, masterFormula = rr, cc, c.Formula
 				return false
 			}
@@ -21600,7 +21600,7 @@ func (s *Sheet) detachSharedGroup(si int, skipRect *CellRange, hintRow, hintCol 
 		if skipRect != nil && rr >= skipRect.StartRow && rr <= skipRect.EndRow && cc >= skipRect.StartCol && cc <= skipRect.EndCol {
 			return true
 		}
-		if !strings.EqualFold(c.FormulaType, "shared") || c.FormulaSharedIdx != si {
+		if !strings.EqualFold(c.FormulaType, "shared") || c.FormulaSharedIndex != si {
 			return true
 		}
 		if c.Formula == "" && masterFormula != "" {
@@ -21608,7 +21608,7 @@ func (s *Sheet) detachSharedGroup(si int, skipRect *CellRange, hintRow, hintCol 
 		}
 		c.FormulaType = ""
 		c.FormulaRef = ""
-		c.FormulaSharedIdx = -1
+		c.FormulaSharedIndex = -1
 		c.sharedShiftedFormula = ""
 		cols[cc] = c
 		return true
@@ -21625,9 +21625,9 @@ func (s *Sheet) detachCellFormulaDeps(row, col int, existing Cell, keepSpillRef 
 	if !keepSpillRef && existing.SpillRef != "" {
 		s.clearSpillRefOutside(row, col, existing.SpillRef, nil)
 	}
-	if strings.EqualFold(existing.FormulaType, "shared") && existing.FormulaSharedIdx >= 0 && existing.FormulaSharedIdx != keepSharedIdx {
+	if strings.EqualFold(existing.FormulaType, "shared") && existing.FormulaSharedIndex >= 0 && existing.FormulaSharedIndex != keepSharedIdx {
 		skip := CellRange{StartRow: row, StartCol: col, EndRow: row, EndCol: col}
-		s.detachSharedGroup(existing.FormulaSharedIdx, &skip, row, col, existing.Formula, existing.FormulaRef)
+		s.detachSharedGroup(existing.FormulaSharedIndex, &skip, row, col, existing.Formula, existing.FormulaRef)
 	}
 }
 
@@ -21648,8 +21648,8 @@ func (s *Sheet) SetCell(row, col int, cell Cell) {
 			hadPrev = true
 			keepSpill := cell.SpillRef != "" && cell.SpillRef == prev.SpillRef
 			keepSI := -1
-			if strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0 && cell.Formula != "" && cell.FormulaSharedIdx == prev.FormulaSharedIdx && cell.Formula == prev.Formula {
-				keepSI = cell.FormulaSharedIdx
+			if strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0 && cell.Formula != "" && cell.FormulaSharedIndex == prev.FormulaSharedIndex && cell.Formula == prev.Formula {
+				keepSI = cell.FormulaSharedIndex
 			}
 			s.detachCellFormulaDeps(row, col, prev, keepSpill, keepSI)
 		}
@@ -21660,8 +21660,8 @@ func (s *Sheet) SetCell(row, col int, cell Cell) {
 		s.Rows[row] = rowMap
 	}
 	rowMap[col] = cell
-	if s.sharedIndexBuilt && strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0 {
-		s.recordSharedCellSpan(cell.FormulaSharedIdx, row, col, cell.FormulaRef)
+	if s.sharedIndexBuilt && strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0 {
+		s.recordSharedCellSpan(cell.FormulaSharedIndex, row, col, cell.FormulaRef)
 	}
 	if row > s.MaxRow {
 		s.MaxRow = row
@@ -21671,7 +21671,7 @@ func (s *Sheet) SetCell(row, col int, cell Cell) {
 	}
 	if s.wb != nil {
 		fChanged := xlsxCellHasFormula(cell) || (hadPrev && xlsxCellHasFormula(prevCell))
-		if fChanged && hadPrev && prevCell.Formula == cell.Formula && prevCell.FormulaType == cell.FormulaType && prevCell.FormulaRef == cell.FormulaRef && prevCell.FormulaSharedIdx == cell.FormulaSharedIdx && prevCell.DataTable2D == cell.DataTable2D && prevCell.DataTableRow == cell.DataTableRow && prevCell.DataTableR1 == cell.DataTableR1 && prevCell.DataTableR2 == cell.DataTableR2 {
+		if fChanged && hadPrev && prevCell.Formula == cell.Formula && prevCell.FormulaType == cell.FormulaType && prevCell.FormulaRef == cell.FormulaRef && prevCell.FormulaSharedIndex == cell.FormulaSharedIndex && prevCell.DataTable2D == cell.DataTable2D && prevCell.DataTableRow == cell.DataTableRow && prevCell.DataTableR1 == cell.DataTableR1 && prevCell.DataTableR2 == cell.DataTableR2 {
 			fChanged = false
 		}
 		s.wb.markCellDirty(s, row, col, fChanged)
@@ -21686,18 +21686,18 @@ func (s *Sheet) SetCellValue(row, col int, val any) {
 	}
 	existing := s.Cell(row, col)
 	cell := Cell{
-		FormulaSharedIdx: -1,
-		LinkURI:          existing.LinkURI,
-		LinkLocation:     existing.LinkLocation,
-		LinkTooltip:      existing.LinkTooltip,
-		Style:            existing.Style,
+		FormulaSharedIndex: -1,
+		LinkURI:            existing.LinkURI,
+		LinkLocation:       existing.LinkLocation,
+		LinkTooltip:        existing.LinkTooltip,
+		Style:              existing.Style,
 	}
 	date1904 := s.isDate1904()
 	numFmt := ""
 	numFmtID := 0
 	if cell.Style != nil {
-		numFmt = cell.Style.NumFmt
-		numFmtID = cell.Style.NumFmtID
+		numFmt = cell.Style.NumberFormat
+		numFmtID = cell.Style.NumberFormatID
 	}
 	applyNum := func(f float64, raw string) {
 		cell.Type = CellNumber
@@ -21797,10 +21797,10 @@ func (s *Sheet) SetCellValue(row, col int, val any) {
 					} else {
 						numFmt = "yyyy-mm-dd"
 					}
-					stCopy := &CellStyle{NumFmt: numFmt}
+					stCopy := &CellStyle{NumberFormat: numFmt}
 					if cell.Style != nil {
 						stCopy = cell.Style.Clone()
-						stCopy.NumFmt = numFmt
+						stCopy.NumberFormat = numFmt
 					}
 					cell.Style = stCopy
 				}
@@ -21830,15 +21830,15 @@ func (s *Sheet) SetCellFormula(row, col int, formula string) {
 	f := strings.TrimSpace(formula)
 	f = strings.TrimPrefix(f, "=")
 	cell := Cell{
-		Type:             CellEmpty,
-		Formula:          f,
-		FormulaSharedIdx: -1,
-		DynamicArray:     xlsxFormulaHasDynamicArrayFunc(f),
-		isPython:         xlsxFormulaHasPythonCall(f),
-		LinkURI:          existing.LinkURI,
-		LinkLocation:     existing.LinkLocation,
-		LinkTooltip:      existing.LinkTooltip,
-		Style:            existing.Style,
+		Type:               CellEmpty,
+		Formula:            f,
+		FormulaSharedIndex: -1,
+		DynamicArray:       xlsxFormulaHasDynamicArrayFunc(f),
+		isPython:           xlsxFormulaHasPythonCall(f),
+		LinkURI:            existing.LinkURI,
+		LinkLocation:       existing.LinkLocation,
+		LinkTooltip:        existing.LinkTooltip,
+		Style:              existing.Style,
 	}
 	s.SetCell(row, col, cell)
 }
@@ -21856,13 +21856,13 @@ func (s *Sheet) SetCellImage(row, col int, img CellImage) {
 		cp.Format, _ = detectMediaExtAndMIME(cp.Data, "png")
 	}
 	cell := Cell{
-		Type:             CellEmpty,
-		FormulaSharedIdx: -1,
-		Image:            &cp,
-		LinkURI:          existing.LinkURI,
-		LinkLocation:     existing.LinkLocation,
-		LinkTooltip:      existing.LinkTooltip,
-		Style:            existing.Style,
+		Type:               CellEmpty,
+		FormulaSharedIndex: -1,
+		Image:              &cp,
+		LinkURI:            existing.LinkURI,
+		LinkLocation:       existing.LinkLocation,
+		LinkTooltip:        existing.LinkTooltip,
+		Style:              existing.Style,
 	}
 	s.SetCell(row, col, cell)
 }
@@ -21879,15 +21879,15 @@ func (s *Sheet) SetCellCheckbox(row, col int, checked bool) {
 		raw, txt = "1", "TRUE"
 	}
 	cell := Cell{
-		Type:             CellBool,
-		Raw:              raw,
-		Text:             txt,
-		IsCheckbox:       true,
-		FormulaSharedIdx: -1,
-		LinkURI:          existing.LinkURI,
-		LinkLocation:     existing.LinkLocation,
-		LinkTooltip:      existing.LinkTooltip,
-		Style:            existing.Style,
+		Type:               CellBool,
+		Raw:                raw,
+		Text:               txt,
+		IsCheckbox:         true,
+		FormulaSharedIndex: -1,
+		LinkURI:            existing.LinkURI,
+		LinkLocation:       existing.LinkLocation,
+		LinkTooltip:        existing.LinkTooltip,
+		Style:              existing.Style,
 	}
 	s.SetCell(row, col, cell)
 }
@@ -21905,15 +21905,15 @@ func (s *Sheet) SetCellRichText(row, col int, runs []CellRichRun) {
 	}
 	plain := sb.String()
 	cell := Cell{
-		Type:             CellString,
-		Raw:              plain,
-		Text:             plain,
-		FormulaSharedIdx: -1,
-		RichText:         xlsxCloneRichRuns(runs),
-		LinkURI:          existing.LinkURI,
-		LinkLocation:     existing.LinkLocation,
-		LinkTooltip:      existing.LinkTooltip,
-		Style:            existing.Style,
+		Type:               CellString,
+		Raw:                plain,
+		Text:               plain,
+		FormulaSharedIndex: -1,
+		RichText:           xlsxCloneRichRuns(runs),
+		LinkURI:            existing.LinkURI,
+		LinkLocation:       existing.LinkLocation,
+		LinkTooltip:        existing.LinkTooltip,
+		Style:              existing.Style,
 	}
 	s.SetCell(row, col, cell)
 }
@@ -21932,17 +21932,17 @@ func (s *Sheet) SetCellStyle(row, col int, style *CellStyle) {
 	date1904 := s.isDate1904()
 	if (cell.Type == CellNumber || cell.Type == CellDate) && cell.Raw != "" && cell.Style != nil {
 		if fv, err := strconv.ParseFloat(strings.TrimSpace(cell.Raw), 64); err == nil {
-			if xlsxIsDateFormat(cell.Style.NumFmtID, cell.Style.NumFmt) {
+			if xlsxIsDateFormat(cell.Style.NumberFormatID, cell.Style.NumberFormat) {
 				cell.Type = CellDate
 			} else {
 				cell.Type = CellNumber
 			}
-			res := xlsxFormatNumberFull(fv, cell.Style.NumFmtID, cell.Style.NumFmt, date1904, nil)
+			res := xlsxFormatNumberFull(fv, cell.Style.NumberFormatID, cell.Style.NumberFormat, date1904, nil)
 			cell.Text = res.text
 			cell.NumColor = res.color
 		}
-	} else if cell.Type == CellString && len(cell.RichText) == 0 && cell.Style != nil && cell.Style.NumFmt != "" {
-		res := xlsxFormatTextValue(cell.Raw, cell.Style.NumFmt, nil)
+	} else if cell.Type == CellString && len(cell.RichText) == 0 && cell.Style != nil && cell.Style.NumberFormat != "" {
+		res := xlsxFormatTextValue(cell.Raw, cell.Style.NumberFormat, nil)
 		cell.Text = res.text
 		cell.NumColor = res.color
 	}
@@ -22554,8 +22554,8 @@ func (s *Sheet) AddConditionalFormatting(cf ConditionalFormatting) {
 	if s == nil || len(cf.Rules) == 0 {
 		return
 	}
-	if len(cf.Ranges) == 0 && cf.SqRef != "" {
-		cf.Ranges = xlsxParseSqRef(cf.SqRef)
+	if len(cf.Ranges) == 0 && cf.RangeRef != "" {
+		cf.Ranges = xlsxParseSqRef(cf.RangeRef)
 	}
 	s.ConditionalFormats = append(s.ConditionalFormats, cf)
 }
@@ -22733,12 +22733,12 @@ func (s *Sheet) ClearCellValue(row, col int) error {
 		return nil
 	}
 	cols[col] = Cell{
-		Type:             CellEmpty,
-		FormulaSharedIdx: -1,
-		Style:            existing.Style,
-		LinkURI:          existing.LinkURI,
-		LinkLocation:     existing.LinkLocation,
-		LinkTooltip:      existing.LinkTooltip,
+		Type:               CellEmpty,
+		FormulaSharedIndex: -1,
+		Style:              existing.Style,
+		LinkURI:            existing.LinkURI,
+		LinkLocation:       existing.LinkLocation,
+		LinkTooltip:        existing.LinkTooltip,
 	}
 	s.detachCellFormulaDeps(row, col, existing, false, -1)
 	xlsxRemoveCalcChainCell(s, row, col)
@@ -23141,7 +23141,7 @@ func (s *Sheet) AutoFitRowHeight(row int) error {
 			wrap = st.WrapText
 			rot = xlsxSanitizeTextRotation(st.TextRotation)
 			indent = st.Indent
-			hAlign = strings.ToLower(strings.TrimSpace(st.HAlign))
+			hAlign = strings.ToLower(strings.TrimSpace(st.Align))
 			if hAlign == "justify" || hAlign == "distributed" {
 				wrap = true
 			}
@@ -23160,7 +23160,7 @@ func (s *Sheet) AutoFitRowHeight(row int) error {
 				if nst == nil {
 					nst = colStyleAt(nc)
 				}
-				if nst == nil || !strings.EqualFold(strings.TrimSpace(nst.HAlign), "centerContinuous") {
+				if nst == nil || !strings.EqualFold(strings.TrimSpace(nst.Align), "centerContinuous") {
 					break
 				}
 				spanEndCol = nc
@@ -23542,14 +23542,14 @@ func (s *Sheet) AddDataValidation(dv DataValidation) {
 		return
 	}
 	cp := xlsxCloneDataValidation(dv)
-	if len(cp.Ranges) == 0 && cp.SqRef != "" {
-		cp.Ranges = xlsxParseSqRef(cp.SqRef)
-	} else if cp.SqRef == "" && len(cp.Ranges) > 0 {
+	if len(cp.Ranges) == 0 && cp.RangeRef != "" {
+		cp.Ranges = xlsxParseSqRef(cp.RangeRef)
+	} else if cp.RangeRef == "" && len(cp.Ranges) > 0 {
 		parts := make([]string, len(cp.Ranges))
 		for i, r := range cp.Ranges {
 			parts[i] = xlsxFormatRangeRef(r)
 		}
-		cp.SqRef = strings.Join(parts, " ")
+		cp.RangeRef = strings.Join(parts, " ")
 	}
 	s.DataValidations = append(s.DataValidations, cp)
 }
@@ -23836,16 +23836,16 @@ func (s *Sheet) AddProtectedRange(pr SheetProtectedRange) error {
 	}
 	cp := pr
 	cp.Ranges = append([]CellRange(nil), pr.Ranges...)
-	if len(cp.Ranges) == 0 && cp.SqRef != "" {
-		cp.Ranges = xlsxParseSqRef(cp.SqRef)
-	} else if cp.SqRef == "" && len(cp.Ranges) > 0 {
+	if len(cp.Ranges) == 0 && cp.RangeRef != "" {
+		cp.Ranges = xlsxParseSqRef(cp.RangeRef)
+	} else if cp.RangeRef == "" && len(cp.Ranges) > 0 {
 		parts := make([]string, len(cp.Ranges))
 		for i, rg := range cp.Ranges {
 			parts[i] = xlsxFormatRangeRef(rg)
 		}
-		cp.SqRef = strings.Join(parts, " ")
+		cp.RangeRef = strings.Join(parts, " ")
 	}
-	if strings.TrimSpace(cp.SqRef) == "" {
+	if strings.TrimSpace(cp.RangeRef) == "" {
 		return fmt.Errorf("%w: protected range sqref", ErrInvalidArgument)
 	}
 	if cp.Name == "" {
@@ -24072,7 +24072,7 @@ func (s *Sheet) shiftAxisMetadata(isRow bool, at, delta int) {
 			if wasShared {
 				cell.FormulaType = ""
 				cell.FormulaRef = ""
-				cell.FormulaSharedIdx = -1
+				cell.FormulaSharedIndex = -1
 				cell.sharedShiftedFormula = ""
 			}
 		}
@@ -24471,11 +24471,11 @@ func (s *Sheet) shiftAxisMetadata(isRow bool, at, delta int) {
 	if len(s.ConditionalFormats) > 0 {
 		kept := s.ConditionalFormats[:0]
 		for _, cf := range s.ConditionalFormats {
-			sq, rngs, ok := xlsxAdjustSqRef(cf.SqRef, cf.Ranges, isRow, at, delta)
+			sq, rngs, ok := xlsxAdjustSqRef(cf.RangeRef, cf.Ranges, isRow, at, delta)
 			if !ok {
 				continue
 			}
-			cf.SqRef = sq
+			cf.RangeRef = sq
 			cf.Ranges = rngs
 			for ri := range cf.Rules {
 				for fi := range cf.Rules[ri].Formulas {
@@ -24494,11 +24494,11 @@ func (s *Sheet) shiftAxisMetadata(isRow bool, at, delta int) {
 	if len(s.DataValidations) > 0 {
 		kept := s.DataValidations[:0]
 		for _, dv := range s.DataValidations {
-			sq, rngs, ok := xlsxAdjustSqRef(dv.SqRef, dv.Ranges, isRow, at, delta)
+			sq, rngs, ok := xlsxAdjustSqRef(dv.RangeRef, dv.Ranges, isRow, at, delta)
 			if !ok {
 				continue
 			}
-			dv.SqRef = sq
+			dv.RangeRef = sq
 			dv.Ranges = rngs
 			if dv.Formula1 != "" {
 				dv.Formula1 = xlsxAdjustFormulaForInsertDeleteSheetWithCtx(dv.Formula1, targetName, targetName, isRow, at, delta, rewriteCtx)
@@ -24690,20 +24690,20 @@ func (s *Sheet) shiftAxisMetadata(isRow bool, at, delta int) {
 	if len(s.ProtectedRanges) > 0 {
 		keptPR := s.ProtectedRanges[:0]
 		for _, pr := range s.ProtectedRanges {
-			if sq, rngs, ok := xlsxAdjustSqRef(pr.SqRef, pr.Ranges, isRow, at, delta); ok {
-				pr.SqRef = sq
+			if sq, rngs, ok := xlsxAdjustSqRef(pr.RangeRef, pr.Ranges, isRow, at, delta); ok {
+				pr.RangeRef = sq
 				pr.Ranges = rngs
 				keptPR = append(keptPR, pr)
 			}
 		}
 		s.ProtectedRanges = keptPR
 	}
-	if len(s.Scenarios) > 0 || s.ScenariosSqRef != "" {
-		if s.ScenariosSqRef != "" {
-			if sq, _, ok := xlsxAdjustSqRef(s.ScenariosSqRef, nil, isRow, at, delta); ok {
-				s.ScenariosSqRef = sq
+	if len(s.Scenarios) > 0 || s.ScenariosRangeRef != "" {
+		if s.ScenariosRangeRef != "" {
+			if sq, _, ok := xlsxAdjustSqRef(s.ScenariosRangeRef, nil, isRow, at, delta); ok {
+				s.ScenariosRangeRef = sq
 			} else {
-				s.ScenariosSqRef = ""
+				s.ScenariosRangeRef = ""
 			}
 		}
 		for si := range s.Scenarios {
@@ -24731,8 +24731,8 @@ func (s *Sheet) shiftAxisMetadata(isRow bool, at, delta int) {
 	if len(s.IgnoredErrors) > 0 {
 		keptIE := s.IgnoredErrors[:0]
 		for _, ie := range s.IgnoredErrors {
-			if sq, _, ok := xlsxAdjustSqRef(ie.SqRef, nil, isRow, at, delta); ok {
-				ie.SqRef = sq
+			if sq, _, ok := xlsxAdjustSqRef(ie.RangeRef, nil, isRow, at, delta); ok {
+				ie.RangeRef = sq
 				keptIE = append(keptIE, ie)
 			}
 		}
@@ -24850,7 +24850,7 @@ func (s *Sheet) shiftAxisMetadata(isRow bool, at, delta int) {
 							if wasShared {
 								cell.FormulaType = ""
 								cell.FormulaRef = ""
-								cell.FormulaSharedIdx = -1
+								cell.FormulaSharedIndex = -1
 								cell.sharedShiftedFormula = ""
 							}
 							changed = true
@@ -25202,7 +25202,7 @@ func (s *Sheet) CopyRange(srcStartRow, srcStartCol, srcEndRow, srcEndCol, dstRow
 					if wasShared {
 						cp.FormulaType = ""
 						cp.FormulaRef = ""
-						cp.FormulaSharedIdx = -1
+						cp.FormulaSharedIndex = -1
 						cp.sharedShiftedFormula = ""
 					}
 				}
@@ -25253,8 +25253,8 @@ func (s *Sheet) CopyRange(srcStartRow, srcStartCol, srcEndRow, srcEndCol, dstRow
 	var srcCFs []ConditionalFormatting
 	for _, cf := range s.ConditionalFormats {
 		rngs := cf.Ranges
-		if len(rngs) == 0 && cf.SqRef != "" {
-			rngs = xlsxParseSqRef(cf.SqRef)
+		if len(rngs) == 0 && cf.RangeRef != "" {
+			rngs = xlsxParseSqRef(cf.RangeRef)
 		}
 		origAR, origAC := xlsxRangesAnchor(rngs)
 		var shiftedRngs []CellRange
@@ -25268,7 +25268,7 @@ func (s *Sheet) CopyRange(srcStartRow, srcStartCol, srcEndRow, srcEndCol, dstRow
 			newAR, newAC := xlsxRangesAnchor(shiftedRngs)
 			cp := xlsxCloneConditionalFormat(cf)
 			cp.Ranges = shiftedRngs
-			cp.SqRef = xlsxFormatSqRef(shiftedRngs)
+			cp.RangeRef = xlsxFormatSqRef(shiftedRngs)
 			xlsxShiftCFFormulas(&cp, newAR-origAR, newAC-origAC)
 			srcCFs = append(srcCFs, cp)
 		}
@@ -25276,8 +25276,8 @@ func (s *Sheet) CopyRange(srcStartRow, srcStartCol, srcEndRow, srcEndCol, dstRow
 	var srcDVs []DataValidation
 	for _, dv := range s.DataValidations {
 		rngs := dv.Ranges
-		if len(rngs) == 0 && dv.SqRef != "" {
-			rngs = xlsxParseSqRef(dv.SqRef)
+		if len(rngs) == 0 && dv.RangeRef != "" {
+			rngs = xlsxParseSqRef(dv.RangeRef)
 		}
 		origAR, origAC := xlsxRangesAnchor(rngs)
 		var shiftedRngs []CellRange
@@ -25291,7 +25291,7 @@ func (s *Sheet) CopyRange(srcStartRow, srcStartCol, srcEndRow, srcEndCol, dstRow
 			newAR, newAC := xlsxRangesAnchor(shiftedRngs)
 			cp := xlsxCloneDataValidation(dv)
 			cp.Ranges = shiftedRngs
-			cp.SqRef = xlsxFormatSqRef(shiftedRngs)
+			cp.RangeRef = xlsxFormatSqRef(shiftedRngs)
 			xlsxShiftDVFormulas(&cp, newAR-origAR, newAC-origAC)
 			srcDVs = append(srcDVs, cp)
 		}
@@ -25309,7 +25309,7 @@ func (s *Sheet) CopyRange(srcStartRow, srcStartCol, srcEndRow, srcEndCol, dstRow
 				cp.Formula = xlsxShiftFormulaWithCtx(cp.Formula, dRow, dCol, copyCtx)
 				cp.FormulaType = ""
 				cp.FormulaRef = ""
-				cp.FormulaSharedIdx = -1
+				cp.FormulaSharedIndex = -1
 				cp.sharedShiftedFormula = ""
 			}
 			cp.IsSpill = false
@@ -25340,8 +25340,8 @@ func (s *Sheet) CopyRange(srcStartRow, srcStartCol, srcEndRow, srcEndCol, dstRow
 		nextCFs := make([]ConditionalFormatting, 0, len(s.ConditionalFormats)+len(srcCFs))
 		for _, cf := range s.ConditionalFormats {
 			rngs := cf.Ranges
-			if len(rngs) == 0 && cf.SqRef != "" {
-				rngs = xlsxParseSqRef(cf.SqRef)
+			if len(rngs) == 0 && cf.RangeRef != "" {
+				rngs = xlsxParseSqRef(cf.RangeRef)
 			}
 			origAR, origAC := xlsxRangesAnchor(rngs)
 			var keptRngs []CellRange
@@ -25352,7 +25352,7 @@ func (s *Sheet) CopyRange(srcStartRow, srcStartCol, srcEndRow, srcEndCol, dstRow
 			if len(keptRngs) > 0 {
 				cp := xlsxCloneConditionalFormat(cf)
 				cp.Ranges = keptRngs
-				cp.SqRef = xlsxFormatSqRef(keptRngs)
+				cp.RangeRef = xlsxFormatSqRef(keptRngs)
 				newAR, newAC := xlsxRangesAnchor(keptRngs)
 				xlsxShiftCFFormulas(&cp, newAR-origAR, newAC-origAC)
 				nextCFs = append(nextCFs, cp)
@@ -25364,8 +25364,8 @@ func (s *Sheet) CopyRange(srcStartRow, srcStartCol, srcEndRow, srcEndCol, dstRow
 		nextDVs := make([]DataValidation, 0, len(s.DataValidations)+len(srcDVs))
 		for _, dv := range s.DataValidations {
 			rngs := dv.Ranges
-			if len(rngs) == 0 && dv.SqRef != "" {
-				rngs = xlsxParseSqRef(dv.SqRef)
+			if len(rngs) == 0 && dv.RangeRef != "" {
+				rngs = xlsxParseSqRef(dv.RangeRef)
 			}
 			origAR, origAC := xlsxRangesAnchor(rngs)
 			var keptRngs []CellRange
@@ -25376,7 +25376,7 @@ func (s *Sheet) CopyRange(srcStartRow, srcStartCol, srcEndRow, srcEndCol, dstRow
 			if len(keptRngs) > 0 {
 				cp := xlsxCloneDataValidation(dv)
 				cp.Ranges = keptRngs
-				cp.SqRef = xlsxFormatSqRef(keptRngs)
+				cp.RangeRef = xlsxFormatSqRef(keptRngs)
 				newAR, newAC := xlsxRangesAnchor(keptRngs)
 				xlsxShiftDVFormulas(&cp, newAR-origAR, newAC-origAC)
 				nextDVs = append(nextDVs, cp)
@@ -25441,7 +25441,7 @@ func (s *Sheet) MoveRange(srcStartRow, srcStartCol, srcEndRow, srcEndCol, dstRow
 					if wasShared {
 						cp.FormulaType = ""
 						cp.FormulaRef = ""
-						cp.FormulaSharedIdx = -1
+						cp.FormulaSharedIndex = -1
 						cp.sharedShiftedFormula = ""
 					}
 				}
@@ -25503,8 +25503,8 @@ func (s *Sheet) MoveRange(srcStartRow, srcStartCol, srcEndRow, srcEndCol, dstRow
 		nextCFs := make([]ConditionalFormatting, 0, len(s.ConditionalFormats))
 		for _, cf := range s.ConditionalFormats {
 			rngs := cf.Ranges
-			if len(rngs) == 0 && cf.SqRef != "" {
-				rngs = xlsxParseSqRef(cf.SqRef)
+			if len(rngs) == 0 && cf.RangeRef != "" {
+				rngs = xlsxParseSqRef(cf.RangeRef)
 			}
 			origAR, origAC := xlsxRangesAnchor(rngs)
 			var remRngs []CellRange
@@ -25523,7 +25523,7 @@ func (s *Sheet) MoveRange(srcStartRow, srcStartCol, srcEndRow, srcEndCol, dstRow
 				remAR, remAC := xlsxRangesAnchor(remRngs)
 				cp := xlsxCloneConditionalFormat(cf)
 				cp.Ranges = remRngs
-				cp.SqRef = xlsxFormatSqRef(remRngs)
+				cp.RangeRef = xlsxFormatSqRef(remRngs)
 				xlsxShiftCFFormulas(&cp, remAR-origAR, remAC-origAC)
 				nextCFs = append(nextCFs, cp)
 			}
@@ -25531,7 +25531,7 @@ func (s *Sheet) MoveRange(srcStartRow, srcStartCol, srcEndRow, srcEndCol, dstRow
 				movAR, movAC := xlsxRangesAnchor(movedRngs)
 				cp := xlsxCloneConditionalFormat(cf)
 				cp.Ranges = movedRngs
-				cp.SqRef = xlsxFormatSqRef(movedRngs)
+				cp.RangeRef = xlsxFormatSqRef(movedRngs)
 				xlsxShiftCFFormulas(&cp, movAR-origAR, movAC-origAC)
 				nextCFs = append(nextCFs, cp)
 			}
@@ -25542,8 +25542,8 @@ func (s *Sheet) MoveRange(srcStartRow, srcStartCol, srcEndRow, srcEndCol, dstRow
 		nextDVs := make([]DataValidation, 0, len(s.DataValidations))
 		for _, dv := range s.DataValidations {
 			rngs := dv.Ranges
-			if len(rngs) == 0 && dv.SqRef != "" {
-				rngs = xlsxParseSqRef(dv.SqRef)
+			if len(rngs) == 0 && dv.RangeRef != "" {
+				rngs = xlsxParseSqRef(dv.RangeRef)
 			}
 			origAR, origAC := xlsxRangesAnchor(rngs)
 			var remRngs []CellRange
@@ -25562,7 +25562,7 @@ func (s *Sheet) MoveRange(srcStartRow, srcStartCol, srcEndRow, srcEndCol, dstRow
 				remAR, remAC := xlsxRangesAnchor(remRngs)
 				cp := xlsxCloneDataValidation(dv)
 				cp.Ranges = remRngs
-				cp.SqRef = xlsxFormatSqRef(remRngs)
+				cp.RangeRef = xlsxFormatSqRef(remRngs)
 				xlsxShiftDVFormulas(&cp, remAR-origAR, remAC-origAC)
 				nextDVs = append(nextDVs, cp)
 			}
@@ -25570,7 +25570,7 @@ func (s *Sheet) MoveRange(srcStartRow, srcStartCol, srcEndRow, srcEndCol, dstRow
 				movAR, movAC := xlsxRangesAnchor(movedRngs)
 				cp := xlsxCloneDataValidation(dv)
 				cp.Ranges = movedRngs
-				cp.SqRef = xlsxFormatSqRef(movedRngs)
+				cp.RangeRef = xlsxFormatSqRef(movedRngs)
 				xlsxShiftDVFormulas(&cp, movAR-origAR, movAC-origAC)
 				nextDVs = append(nextDVs, cp)
 			}
@@ -25629,7 +25629,7 @@ func (s *Sheet) MoveRange(srcStartRow, srcStartCol, srcEndRow, srcEndCol, dstRow
 						if wasShared {
 							cell.FormulaType = ""
 							cell.FormulaRef = ""
-							cell.FormulaSharedIdx = -1
+							cell.FormulaSharedIndex = -1
 							cell.sharedShiftedFormula = ""
 						}
 						changed = true
@@ -25809,8 +25809,8 @@ func (s *Sheet) SortRangeWithState(startRow, startCol, endRow, endCol int, state
 		sk := sortKey{axisIdx: axisIdx, desc: k.Descending, sortBy: sb, iconSet: strings.TrimSpace(k.IconSet), iconID: k.IconID}
 		if sb == "cellcolor" || sb == "fontcolor" {
 			needCF = true
-			sk.hasTarget = k.Color != nil || k.HasDxfID
-			sk.targetClr = xlsxResolveColorFromDxfOrDirect(s, k.Color, k.DxfID, k.HasDxfID, sb == "cellcolor")
+			sk.hasTarget = k.Color != nil || k.HasDXFID
+			sk.targetClr = xlsxResolveColorFromDxfOrDirect(s, k.Color, k.DXFID, k.HasDXFID, sb == "cellcolor")
 		} else if sb == "icon" {
 			needCF = true
 		}
@@ -25861,7 +25861,7 @@ func (s *Sheet) SortRangeWithState(startRow, startCol, endRow, endCol int, state
 							if wasShared {
 								cp.FormulaType = ""
 								cp.FormulaRef = ""
-								cp.FormulaSharedIdx = -1
+								cp.FormulaSharedIndex = -1
 								cp.sharedShiftedFormula = ""
 							}
 						}
@@ -25886,7 +25886,7 @@ func (s *Sheet) SortRangeWithState(startRow, startCol, endRow, endCol int, state
 							if wasShared {
 								cp.FormulaType = ""
 								cp.FormulaRef = ""
-								cp.FormulaSharedIdx = -1
+								cp.FormulaSharedIndex = -1
 								cp.sharedShiftedFormula = ""
 							}
 						}
@@ -26047,7 +26047,7 @@ func (s *Sheet) SortRangeWithState(startRow, startCol, endRow, endCol int, state
 					cell.Formula = xlsxShiftFormulaWithCtx(cell.Formula, 0, dCol, sortCtx)
 					cell.FormulaType = ""
 					cell.FormulaRef = ""
-					cell.FormulaSharedIdx = -1
+					cell.FormulaSharedIndex = -1
 					cell.sharedShiftedFormula = ""
 				} else if dCol != 0 && cell.FormulaRef != "" {
 					cell.FormulaRef = ""
@@ -26073,7 +26073,7 @@ func (s *Sheet) SortRangeWithState(startRow, startCol, endRow, endCol int, state
 					cell.Formula = xlsxShiftFormulaWithCtx(cell.Formula, dRow, 0, sortCtx)
 					cell.FormulaType = ""
 					cell.FormulaRef = ""
-					cell.FormulaSharedIdx = -1
+					cell.FormulaSharedIndex = -1
 					cell.sharedShiftedFormula = ""
 				} else if dRow != 0 && cell.FormulaRef != "" {
 					cell.FormulaRef = ""
@@ -26203,8 +26203,8 @@ func (s *Sheet) SortRangeWithState(startRow, startCol, endRow, endCol int, state
 		nextDVs := make([]DataValidation, 0, len(s.DataValidations))
 		for _, dv := range s.DataValidations {
 			rngs := dv.Ranges
-			if len(rngs) == 0 && dv.SqRef != "" {
-				rngs = xlsxParseSqRef(dv.SqRef)
+			if len(rngs) == 0 && dv.RangeRef != "" {
+				rngs = xlsxParseSqRef(dv.RangeRef)
 			}
 			origAR, origAC := xlsxRangesAnchor(rngs)
 			remRngs, movedRngs, ch := remapRanges(rngs)
@@ -26218,7 +26218,7 @@ func (s *Sheet) SortRangeWithState(startRow, startCol, endRow, endCol int, state
 				if len(allRngs) > 0 {
 					cp := xlsxCloneDataValidation(dv)
 					cp.Ranges = allRngs
-					cp.SqRef = xlsxFormatSqRef(allRngs)
+					cp.RangeRef = xlsxFormatSqRef(allRngs)
 					nextDVs = append(nextDVs, cp)
 				}
 				continue
@@ -26227,7 +26227,7 @@ func (s *Sheet) SortRangeWithState(startRow, startCol, endRow, endCol int, state
 				remAR, remAC := xlsxRangesAnchor(remRngs)
 				cp := xlsxCloneDataValidation(dv)
 				cp.Ranges = remRngs
-				cp.SqRef = xlsxFormatSqRef(remRngs)
+				cp.RangeRef = xlsxFormatSqRef(remRngs)
 				xlsxShiftDVFormulas(&cp, remAR-origAR, remAC-origAC)
 				nextDVs = append(nextDVs, cp)
 			}
@@ -26235,7 +26235,7 @@ func (s *Sheet) SortRangeWithState(startRow, startCol, endRow, endCol int, state
 				movAR, movAC := xlsxRangesAnchor(movedRngs)
 				cp := xlsxCloneDataValidation(dv)
 				cp.Ranges = movedRngs
-				cp.SqRef = xlsxFormatSqRef(movedRngs)
+				cp.RangeRef = xlsxFormatSqRef(movedRngs)
 				xlsxShiftDVFormulas(&cp, movAR-origAR, movAC-origAC)
 				nextDVs = append(nextDVs, cp)
 			}
@@ -26246,8 +26246,8 @@ func (s *Sheet) SortRangeWithState(startRow, startCol, endRow, endCol int, state
 		nextCFs := make([]ConditionalFormatting, 0, len(s.ConditionalFormats))
 		for _, cf := range s.ConditionalFormats {
 			rngs := cf.Ranges
-			if len(rngs) == 0 && cf.SqRef != "" {
-				rngs = xlsxParseSqRef(cf.SqRef)
+			if len(rngs) == 0 && cf.RangeRef != "" {
+				rngs = xlsxParseSqRef(cf.RangeRef)
 			}
 			origAR, origAC := xlsxRangesAnchor(rngs)
 			remRngs, movedRngs, ch := remapRanges(rngs)
@@ -26260,7 +26260,7 @@ func (s *Sheet) SortRangeWithState(startRow, startCol, endRow, endCol int, state
 				if len(allRngs) > 0 {
 					cp := xlsxCloneConditionalFormat(cf)
 					cp.Ranges = allRngs
-					cp.SqRef = xlsxFormatSqRef(allRngs)
+					cp.RangeRef = xlsxFormatSqRef(allRngs)
 					nextCFs = append(nextCFs, cp)
 				}
 				continue
@@ -26269,7 +26269,7 @@ func (s *Sheet) SortRangeWithState(startRow, startCol, endRow, endCol int, state
 				remAR, remAC := xlsxRangesAnchor(remRngs)
 				cp := xlsxCloneConditionalFormat(cf)
 				cp.Ranges = remRngs
-				cp.SqRef = xlsxFormatSqRef(remRngs)
+				cp.RangeRef = xlsxFormatSqRef(remRngs)
 				xlsxShiftCFFormulas(&cp, remAR-origAR, remAC-origAC)
 				nextCFs = append(nextCFs, cp)
 			}
@@ -26277,7 +26277,7 @@ func (s *Sheet) SortRangeWithState(startRow, startCol, endRow, endCol int, state
 				movAR, movAC := xlsxRangesAnchor(movedRngs)
 				cp := xlsxCloneConditionalFormat(cf)
 				cp.Ranges = movedRngs
-				cp.SqRef = xlsxFormatSqRef(movedRngs)
+				cp.RangeRef = xlsxFormatSqRef(movedRngs)
 				xlsxShiftCFFormulas(&cp, movAR-origAR, movAC-origAC)
 				nextCFs = append(nextCFs, cp)
 			}
@@ -27156,8 +27156,8 @@ func (s *Sheet) ValidateData(startRow, startCol, endRow, endCol int) []CellValid
 	var errs []CellValidationError
 	for _, dv := range xlsxNormalizeDataValidations(s.DataValidations) {
 		rngs := dv.Ranges
-		if len(rngs) == 0 && dv.SqRef != "" {
-			rngs = xlsxParseSqRef(dv.SqRef)
+		if len(rngs) == 0 && dv.RangeRef != "" {
+			rngs = xlsxParseSqRef(dv.RangeRef)
 		}
 		if len(rngs) == 0 {
 			continue
@@ -27209,7 +27209,7 @@ func (s *Sheet) ValidateData(startRow, startCol, endRow, endCol int) []CellValid
 				evalNum := 0.0
 				hasEvalNum := false
 				isBlank := cell.Type == CellEmpty && txt == "" && cell.Formula == ""
-				if cell.Formula != "" || (strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0) {
+				if cell.Formula != "" || (strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0) {
 					fv := evLive.evalCell(sheetIdx, r, c)
 					switch fv.kind {
 					case xlsxValEmpty:
@@ -27350,7 +27350,7 @@ func (s *Sheet) FlattenFormulas() int {
 			cell.Formula = ""
 			cell.FormulaType = ""
 			cell.FormulaRef = ""
-			cell.FormulaSharedIdx = -1
+			cell.FormulaSharedIndex = -1
 			cell.DataTable2D = false
 			cell.DataTableRow = false
 			cell.DataTableR1 = ""
@@ -27410,16 +27410,16 @@ func (s *Sheet) SetArrayFormula(startRow, startCol, endRow, endCol int, formula 
 	ref := xlsxFormatRangeRef(CellRange{StartRow: startRow, StartCol: startCol, EndRow: endRow, EndCol: endCol})
 	existing := s.Cell(startRow, startCol)
 	cell := Cell{
-		Type:             CellEmpty,
-		Formula:          clean,
-		FormulaType:      "array",
-		FormulaRef:       ref,
-		FormulaSharedIdx: -1,
-		isPython:         xlsxFormulaHasPythonCall(clean),
-		LinkURI:          existing.LinkURI,
-		LinkLocation:     existing.LinkLocation,
-		LinkTooltip:      existing.LinkTooltip,
-		Style:            existing.Style,
+		Type:               CellEmpty,
+		Formula:            clean,
+		FormulaType:        "array",
+		FormulaRef:         ref,
+		FormulaSharedIndex: -1,
+		isPython:           xlsxFormulaHasPythonCall(clean),
+		LinkURI:            existing.LinkURI,
+		LinkLocation:       existing.LinkLocation,
+		LinkTooltip:        existing.LinkTooltip,
+		Style:              existing.Style,
 	}
 	s.SetCell(startRow, startCol, cell)
 	for r := startRow; r <= endRow; r++ {
@@ -27429,12 +27429,12 @@ func (s *Sheet) SetArrayFormula(startRow, startCol, endRow, endCol int, formula 
 			}
 			exSub := s.Cell(r, c)
 			sub := Cell{
-				Type:             CellEmpty,
-				FormulaSharedIdx: -1,
-				LinkURI:          exSub.LinkURI,
-				LinkLocation:     exSub.LinkLocation,
-				LinkTooltip:      exSub.LinkTooltip,
-				Style:            exSub.Style,
+				Type:               CellEmpty,
+				FormulaSharedIndex: -1,
+				LinkURI:            exSub.LinkURI,
+				LinkLocation:       exSub.LinkLocation,
+				LinkTooltip:        exSub.LinkTooltip,
+				Style:              exSub.Style,
 			}
 			s.SetCell(r, c, sub)
 		}
@@ -27458,19 +27458,19 @@ func (s *Sheet) SetDynamicArrayFormula(row, col int, formula string) error {
 	}
 	existing := s.Cell(row, col)
 	cell := Cell{
-		Type:             CellEmpty,
-		Formula:          clean,
-		FormulaType:      "array",
-		FormulaRef:       xlsxFormatCellRef(row, col),
-		FormulaSharedIdx: -1,
-		DynamicArray:     true,
-		daHasProps:       true,
-		daDynamic:        true,
-		isPython:         xlsxFormulaHasPythonCall(clean),
-		LinkURI:          existing.LinkURI,
-		LinkLocation:     existing.LinkLocation,
-		LinkTooltip:      existing.LinkTooltip,
-		Style:            existing.Style,
+		Type:               CellEmpty,
+		Formula:            clean,
+		FormulaType:        "array",
+		FormulaRef:         xlsxFormatCellRef(row, col),
+		FormulaSharedIndex: -1,
+		DynamicArray:       true,
+		daHasProps:         true,
+		daDynamic:          true,
+		isPython:           xlsxFormulaHasPythonCall(clean),
+		LinkURI:            existing.LinkURI,
+		LinkLocation:       existing.LinkLocation,
+		LinkTooltip:        existing.LinkTooltip,
+		Style:              existing.Style,
 	}
 	s.SetCell(row, col, cell)
 	return nil
@@ -27514,13 +27514,13 @@ func (s *Sheet) SetSharedFormula(startRow, startCol, endRow, endCol int, formula
 		if ex.SpillRef != "" {
 			oldSpills = append(oldSpills, oldSpill{row: rr, col: cc, ref: ex.SpillRef})
 		}
-		if strings.EqualFold(ex.FormulaType, "shared") && ex.FormulaSharedIdx >= 0 {
+		if strings.EqualFold(ex.FormulaType, "shared") && ex.FormulaSharedIndex >= 0 {
 			if oldShared == nil {
 				oldShared = make(map[int]oldSharedHint)
 			}
-			prev, ok := oldShared[ex.FormulaSharedIdx]
+			prev, ok := oldShared[ex.FormulaSharedIndex]
 			if !ok || (prev.ref == "" && ex.FormulaRef != "") || (prev.formula == "" && ex.Formula != "") {
-				oldShared[ex.FormulaSharedIdx] = oldSharedHint{row: rr, col: cc, formula: ex.Formula, ref: ex.FormulaRef}
+				oldShared[ex.FormulaSharedIndex] = oldSharedHint{row: rr, col: cc, formula: ex.Formula, ref: ex.FormulaRef}
 			}
 		}
 	}
@@ -27578,16 +27578,16 @@ func (s *Sheet) SetSharedFormula(startRow, startCol, endRow, endCol int, formula
 			ex := rowMap[c]
 			if r == startRow && c == startCol {
 				rowMap[c] = Cell{
-					Type:             CellEmpty,
-					Formula:          clean,
-					FormulaType:      "shared",
-					FormulaRef:       ref,
-					FormulaSharedIdx: si,
-					isPython:         isPy,
-					LinkURI:          ex.LinkURI,
-					LinkLocation:     ex.LinkLocation,
-					LinkTooltip:      ex.LinkTooltip,
-					Style:            ex.Style,
+					Type:               CellEmpty,
+					Formula:            clean,
+					FormulaType:        "shared",
+					FormulaRef:         ref,
+					FormulaSharedIndex: si,
+					isPython:           isPy,
+					LinkURI:            ex.LinkURI,
+					LinkLocation:       ex.LinkLocation,
+					LinkTooltip:        ex.LinkTooltip,
+					Style:              ex.Style,
 				}
 				continue
 			}
@@ -27596,7 +27596,7 @@ func (s *Sheet) SetSharedFormula(startRow, startCol, endRow, endCol int, formula
 				Type:                 CellEmpty,
 				Formula:              shifted,
 				FormulaType:          "shared",
-				FormulaSharedIdx:     si,
+				FormulaSharedIndex:   si,
 				sharedShiftedFormula: shifted,
 				isPython:             isPy,
 				LinkURI:              ex.LinkURI,

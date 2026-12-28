@@ -256,16 +256,16 @@ var docxSettingsElementOrder = map[string]int{
 	"listSeparator":                       990,
 }
 
-// MailMergeCleanupOptions 配置高级邮件合并执行后的空段、未用区域、未用域与容器域自动清理策略
-type MailMergeCleanupOptions struct {
+// WordMailMergeCleanupOptions 配置高级邮件合并执行后的空段、未用区域、未用域与容器域自动清理策略
+type WordMailMergeCleanupOptions struct {
 	RemoveEmptyParagraphs  bool
 	RemoveUnusedRegions    bool
 	RemoveUnusedFields     bool
 	RemoveContainingFields bool
 }
 
-// FieldMergingArgs 封装高级邮件合并单字段回调的上下文与自定义替换输出
-type FieldMergingArgs struct {
+// WordFieldMergingArgs 封装高级邮件合并单字段回调的上下文与自定义替换输出
+type WordFieldMergingArgs struct {
 	FieldName         string
 	DocumentFieldName string
 	FieldValue        any
@@ -276,13 +276,13 @@ type FieldMergingArgs struct {
 	Handled           bool
 }
 
-// FieldMergingFunc 定义高级邮件合并过程中拦截并定制单字段合并结果的回调函数类型
-type FieldMergingFunc func(args *FieldMergingArgs)
+// WordFieldMergingFunc 定义高级邮件合并过程中拦截并定制单字段合并结果的回调函数类型
+type WordFieldMergingFunc func(args *WordFieldMergingArgs)
 
-// MailMergeOptions 配置ExecuteMailMergeWithRegions的清理策略与字段合并回调
-type MailMergeOptions struct {
-	Cleanup MailMergeCleanupOptions
-	OnField FieldMergingFunc
+// WordMailMergeOptions 配置ExecuteMailMergeWithRegions的清理策略与字段合并回调
+type WordMailMergeOptions struct {
+	Cleanup WordMailMergeCleanupOptions
+	OnField WordFieldMergingFunc
 }
 
 // docxWriteFieldPart 表示拆分后的纯文本片段或动态域指令片段
@@ -1632,7 +1632,7 @@ func docxWriteSectPrBodyNodes(b *bytes.Buffer, sec WordSection) {
 			b.WriteString(`/>`)
 		}
 	}
-	if sec.FormProt {
+	if sec.FormProtection {
 		b.WriteString(`<w:formProt/>`)
 	}
 	if sec.VerticalAlign != "" {
@@ -2185,7 +2185,7 @@ func docxCollectRunesFromBlocks(blocks []WordBlock, used map[rune]bool) {
 			}
 			if r.Ruby != nil {
 				collectRuns(r.Ruby.Base)
-				collectRuns(r.Ruby.RT)
+				collectRuns(r.Ruby.RubyText)
 			}
 			if r.Math != nil {
 				addStr(r.Math.PlainText())
@@ -2842,16 +2842,16 @@ func docxWriteDMLBlipEffectsWithSVG(b *bytes.Buffer, ie *SceneImageEffects, svgR
 			docxWriteInt(b, docxRoundInt64(ie.HSLLum*100000.0))
 			b.WriteString(`"/>`)
 		}
-		if ie.Luminance != 0 || ie.Contrast != 0 {
+		if ie.Luminance != 0 || ie.LuminanceContrast != 0 {
 			b.WriteString(`<a:lum`)
 			if ie.Luminance != 0 {
 				b.WriteString(` bright="`)
 				docxWriteInt(b, docxRoundInt64(ie.Luminance*100000.0))
 				b.WriteByte('"')
 			}
-			if ie.Contrast != 0 {
+			if ie.LuminanceContrast != 0 {
 				b.WriteString(` contrast="`)
-				docxWriteInt(b, docxRoundInt64(ie.Contrast*100000.0))
+				docxWriteInt(b, docxRoundInt64(ie.LuminanceContrast*100000.0))
 				b.WriteByte('"')
 			}
 			b.WriteString(`/>`)
@@ -2875,16 +2875,16 @@ func docxWriteDMLBlipEffectsWithSVG(b *bytes.Buffer, ie *SceneImageEffects, svgR
 			}
 		}
 	}
-	hasA14 := ie != nil && (ie.HasBrightContrast || ie.HasSaturation || ie.HasColorTemp || ie.HasSharpenSoften || ie.HasBgRemoval || validArt)
+	hasA14 := ie != nil && (ie.HasBrightnessContrast || ie.HasSaturation || ie.HasColorTemp || ie.HasSharpenSoften || ie.HasBgRemoval || validArt)
 	if hasA14 || svgRID != "" {
 		b.WriteString(`<a:extLst>`)
 		if hasA14 {
 			b.WriteString(`<a:ext uri="{BEBA8EAE-BF5A-486C-A8C5-ECC9F3942E4B}"><a14:imgProps xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"><a14:imgLayer>`)
-			if ie.HasBrightContrast {
+			if ie.HasBrightnessContrast {
 				b.WriteString(`<a14:imgEffect><a14:brightnessContrast bright="`)
 				docxWriteInt(b, docxRoundInt64(ie.Brightness*100000.0))
 				b.WriteString(`" contrast="`)
-				docxWriteInt(b, docxRoundInt64(ie.ImgContrast*100000.0))
+				docxWriteInt(b, docxRoundInt64(ie.BrightnessContrast*100000.0))
 				b.WriteString(`"/></a14:imgEffect>`)
 			}
 			if ie.HasSaturation {
@@ -2916,9 +2916,9 @@ func docxWriteDMLBlipEffectsWithSVG(b *bytes.Buffer, ie *SceneImageEffects, svgR
 			if validArt {
 				b.WriteString(`<a14:imgEffect><a14:`)
 				b.WriteString(ie.ArtisticEffect)
-				if ie.ArtisticTrans > 0 {
+				if ie.ArtisticTransparency > 0 {
 					b.WriteString(` trans="`)
-					docxWriteInt(b, docxRoundInt64(clamp01(ie.ArtisticTrans)*100000.0))
+					docxWriteInt(b, docxRoundInt64(clamp01(ie.ArtisticTransparency)*100000.0))
 					b.WriteByte('"')
 				}
 				if ie.ArtisticRadius > 0 {
@@ -3258,9 +3258,9 @@ func docxWritePPrBody(ppr *bytes.Buffer, p *WordParagraph, includeStyleID bool, 
 			docxWriteInt(ppr, docxPtToTwips(fr.X))
 			ppr.WriteByte('"')
 		}
-		if fr.AlignX != "" {
+		if fr.HorizontalAlign != "" {
 			ppr.WriteString(` w:xAlign="`)
-			writeXMLEscaped(ppr, fr.AlignX)
+			writeXMLEscaped(ppr, fr.HorizontalAlign)
 			ppr.WriteByte('"')
 		}
 		if fr.HasY {
@@ -3268,9 +3268,9 @@ func docxWritePPrBody(ppr *bytes.Buffer, p *WordParagraph, includeStyleID bool, 
 			docxWriteInt(ppr, docxPtToTwips(fr.Y))
 			ppr.WriteByte('"')
 		}
-		if fr.AlignY != "" {
+		if fr.VerticalAlign != "" {
 			ppr.WriteString(` w:yAlign="`)
-			writeXMLEscaped(ppr, fr.AlignY)
+			writeXMLEscaped(ppr, fr.VerticalAlign)
 			ppr.WriteByte('"')
 		}
 		if fr.LockAnchor {
@@ -3550,9 +3550,9 @@ func docxWritePPrBody(ppr *bytes.Buffer, p *WordParagraph, includeStyleID bool, 
 		writeXMLEscaped(ppr, jc)
 		ppr.WriteString(`"/>`)
 	}
-	if p.TextVAlign != "" && (pd == nil || pd.hasTextVAlign || p.TextVAlign != pd.textVAlign) {
+	if p.TextVerticalAlign != "" && (pd == nil || pd.hasTextVAlign || p.TextVerticalAlign != pd.textVAlign) {
 		ppr.WriteString(`<w:textAlignment w:val="`)
-		writeXMLEscaped(ppr, p.TextVAlign)
+		writeXMLEscaped(ppr, p.TextVerticalAlign)
 		ppr.WriteString(`"/>`)
 	}
 	if p.TextBoxTightWrap != "" && (pd == nil || pd.hasTextBoxTightWrap || p.TextBoxTightWrap != pd.textBoxTightWrap) {
@@ -3755,9 +3755,9 @@ func docxWriteStyleTcPr(b *bytes.Buffer, cell *WordTableCell) {
 	if cell.FitText {
 		tcpr.WriteString(`<w:tcFitText/>`)
 	}
-	if cell.VAlign != "" {
+	if cell.VerticalAlign != "" {
 		tcpr.WriteString(`<w:vAlign w:val="`)
-		writeXMLEscaped(&tcpr, cell.VAlign)
+		writeXMLEscaped(&tcpr, cell.VerticalAlign)
 		tcpr.WriteString(`"/>`)
 	}
 	if cell.HideMark {
@@ -3828,15 +3828,15 @@ func docxWriteLatentStylesXML(b *bytes.Buffer, ls *WordLatentStyles) {
 		return "0"
 	}
 	b.WriteString(`<w:latentStyles w:defLockedState="`)
-	b.WriteString(b01(ls.DefLockedState))
+	b.WriteString(b01(ls.DefaultLockedState))
 	b.WriteString(`" w:defUIPriority="`)
-	docxWriteInt(b, int64(ls.DefUIPriority))
+	docxWriteInt(b, int64(ls.DefaultUIPriority))
 	b.WriteString(`" w:defSemiHidden="`)
-	b.WriteString(b01(ls.DefSemiHidden))
+	b.WriteString(b01(ls.DefaultSemiHidden))
 	b.WriteString(`" w:defUnhideWhenUsed="`)
-	b.WriteString(b01(ls.DefUnhideWhenUsed))
+	b.WriteString(b01(ls.DefaultUnhideWhenUsed))
 	b.WriteString(`" w:defQFormat="`)
-	b.WriteString(b01(ls.DefQFormat))
+	b.WriteString(b01(ls.DefaultQuickFormat))
 	b.WriteByte('"')
 	if ls.Count > 0 {
 		b.WriteString(` w:count="`)
@@ -4995,7 +4995,7 @@ func docxWriteSettingsBodyNodesWithRel(b *bytes.Buffer, d *WordDocument, evenOdd
 			b.Write(raw)
 		}
 	}
-	if d != nil && (d.ThemeFontLang != "" || d.ThemeFontLangEastAsia != "" || d.ThemeFontLangBidi != "") {
+	if d != nil && (d.ThemeFontLang != "" || d.ThemeFontLangEastAsia != "" || d.ThemeFontLangBIDI != "") {
 		b.WriteString(`<w:themeFontLang`)
 		if d.ThemeFontLang != "" {
 			b.WriteString(` w:val="`)
@@ -5007,9 +5007,9 @@ func docxWriteSettingsBodyNodesWithRel(b *bytes.Buffer, d *WordDocument, evenOdd
 			writeXMLEscaped(b, d.ThemeFontLangEastAsia)
 			b.WriteByte('"')
 		}
-		if d.ThemeFontLangBidi != "" {
+		if d.ThemeFontLangBIDI != "" {
 			b.WriteString(` w:bidi="`)
-			writeXMLEscaped(b, d.ThemeFontLangBidi)
+			writeXMLEscaped(b, d.ThemeFontLangBIDI)
 			b.WriteByte('"')
 		}
 		b.WriteString(`/>`)
@@ -5428,7 +5428,7 @@ func docxWriteRPr(b *bytes.Buffer, r WordRun) {
 		inner.WriteString(`"/>`)
 	}
 	fontModified := !r.fromParsedStyle || (r.FontFamily != "" && r.FontFamily != r.parsedFontFamily)
-	hasThemeFont := (r.FontAsciiTheme != "" && (pd == nil || pd.hasAsciiTheme || r.FontAsciiTheme != pd.fontAsciiTheme)) ||
+	hasThemeFont := (r.FontASCIITheme != "" && (pd == nil || pd.hasAsciiTheme || r.FontASCIITheme != pd.fontAsciiTheme)) ||
 		(r.FontHAnsiTheme != "" && (pd == nil || pd.hasHAnsiTheme || r.FontHAnsiTheme != pd.fontHAnsiTheme)) ||
 		(r.FontEastAsiaTheme != "" && (pd == nil || pd.hasEATheme || r.FontEastAsiaTheme != pd.fontEastAsiaTheme)) ||
 		(r.FontCSTheme != "" && (pd == nil || pd.hasCSTheme || r.FontCSTheme != pd.fontCSTheme))
@@ -5436,7 +5436,7 @@ func docxWriteRPr(b *bytes.Buffer, r WordRun) {
 	if fontModified || hasThemeFont || hasDirectFont {
 		var fa, fha, fea, fcs string
 		if fontModified {
-			fa = r.FontAscii
+			fa = r.FontASCII
 			if fa == "" {
 				fa = r.FontFamily
 			}
@@ -5454,7 +5454,7 @@ func docxWriteRPr(b *bytes.Buffer, r WordRun) {
 			}
 		} else {
 			if r.directFontAscii {
-				fa = r.FontAscii
+				fa = r.FontASCII
 			}
 			if r.directFontHAnsi {
 				fha = r.FontHAnsi
@@ -5466,7 +5466,7 @@ func docxWriteRPr(b *bytes.Buffer, r WordRun) {
 				fcs = r.FontCS
 			}
 		}
-		if r.FontAsciiTheme != "" {
+		if r.FontASCIITheme != "" {
 			fa = ""
 		}
 		if r.FontHAnsiTheme != "" {
@@ -5485,9 +5485,9 @@ func docxWriteRPr(b *bytes.Buffer, r WordRun) {
 				writeXMLEscaped(&inner, fa)
 				inner.WriteByte('"')
 			}
-			if r.FontAsciiTheme != "" && (pd == nil || pd.hasAsciiTheme || r.FontAsciiTheme != pd.fontAsciiTheme) {
+			if r.FontASCIITheme != "" && (pd == nil || pd.hasAsciiTheme || r.FontASCIITheme != pd.fontAsciiTheme) {
 				inner.WriteString(` w:asciiTheme="`)
-				writeXMLEscaped(&inner, r.FontAsciiTheme)
+				writeXMLEscaped(&inner, r.FontASCIITheme)
 				inner.WriteByte('"')
 			}
 			if fha != "" {
@@ -5926,7 +5926,7 @@ func docxCollectAllSDTs(d *WordDocument) []*WordSDT {
 	for i := range d.Comments {
 		walkBlocks(d.Comments[i].Blocks)
 	}
-	for _, sep := range [][]WordBlock{d.FootnoteSeparator, d.FootnoteContSeparator, d.FootnoteContNotice, d.EndnoteSeparator, d.EndnoteContSeparator, d.EndnoteContNotice} {
+	for _, sep := range [][]WordBlock{d.FootnoteSeparator, d.FootnoteContinuationSeparator, d.FootnoteContinuationNotice, d.EndnoteSeparator, d.EndnoteContinuationSeparator, d.EndnoteContinuationNotice} {
 		walkBlocks(sep)
 	}
 	return out
@@ -6557,14 +6557,14 @@ func docxStripWatermarkBlocks(blocks []WordBlock) []WordBlock {
 // 入参: r 待检查Run
 // 返回: bool 是否具备应保留的内容或功能语义
 func docxRunHasPreservableContent(r WordRun) bool {
-	return strings.TrimSpace(r.Text) != "" || r.Image != nil || r.Shape != nil || r.Chart != nil || r.Math != nil || r.VML != nil || r.Ruby != nil || r.SmartArt != nil || r.SDT != nil || r.FormField != nil || r.Control != nil || r.SignatureLine != nil || r.Tab || r.PTab != nil || r.Break || r.PageBreak || r.ColumnBreak || r.FootnoteID > 0 || r.EndnoteID > 0 || r.IsFootnoteRef || r.IsEndnoteRef || len(r.BookmarkNames) > 0 || len(r.CommentIDs) > 0 || len(r.MoveRanges) > 0 || len(r.PermRanges) > 0 || r.FieldInstr != "" || r.DeletedFieldInstr || len(r.IfTrueRuns) > 0 || len(r.IfFalseRuns) > 0 || r.tocFieldRole != "" || r.contentPartRelID != "" || len(r.contentPartData) > 0 || r.pointBookmark
+	return strings.TrimSpace(r.Text) != "" || r.Image != nil || r.Shape != nil || r.Chart != nil || r.Math != nil || r.VML != nil || r.Ruby != nil || r.SmartArt != nil || r.SDT != nil || r.FormField != nil || r.Control != nil || r.SignatureLine != nil || r.Tab || r.PosTab != nil || r.Break || r.PageBreak || r.ColumnBreak || r.FootnoteID > 0 || r.EndnoteID > 0 || r.IsFootnoteRef || r.IsEndnoteRef || len(r.BookmarkNames) > 0 || len(r.CommentIDs) > 0 || len(r.MoveRanges) > 0 || len(r.EditableRanges) > 0 || r.FieldInstr != "" || r.DeletedFieldInstr || len(r.IfTrueRuns) > 0 || len(r.IfFalseRuns) > 0 || r.tocFieldRole != "" || r.contentPartRelID != "" || len(r.contentPartData) > 0 || r.pointBookmark
 }
 
 // docxRunIsPlainPlaceholderText 判断Run是否为可参与跨Run连续占位符拼接的纯文本Run（排除Tab/Break/Image等功能元素）
 // 入参: r 待检查Run
 // 返回: bool 是否为纯文本Run
 func docxRunIsPlainPlaceholderText(r WordRun) bool {
-	return !r.Tab && r.PTab == nil && !r.Break && !r.PageBreak && !r.ColumnBreak && r.Image == nil && r.Shape == nil && r.Math == nil && r.Ruby == nil && r.Chart == nil && r.SmartArt == nil && r.VML == nil && r.SDT == nil && r.FormField == nil && r.Control == nil && r.SignatureLine == nil && r.contentPartRelID == "" && len(r.contentPartData) == 0 && !r.pointBookmark && r.FootnoteID == 0 && r.EndnoteID == 0 && !r.IsFootnoteRef && !r.IsEndnoteRef && r.FieldInstr == "" && !r.DeletedFieldInstr && len(r.IfTrueRuns) == 0 && len(r.IfFalseRuns) == 0 && r.tocFieldRole == ""
+	return !r.Tab && r.PosTab == nil && !r.Break && !r.PageBreak && !r.ColumnBreak && r.Image == nil && r.Shape == nil && r.Math == nil && r.Ruby == nil && r.Chart == nil && r.SmartArt == nil && r.VML == nil && r.SDT == nil && r.FormField == nil && r.Control == nil && r.SignatureLine == nil && r.contentPartRelID == "" && len(r.contentPartData) == 0 && !r.pointBookmark && r.FootnoteID == 0 && r.EndnoteID == 0 && !r.IsFootnoteRef && !r.IsEndnoteRef && r.FieldInstr == "" && !r.DeletedFieldInstr && len(r.IfTrueRuns) == 0 && len(r.IfFalseRuns) == 0 && r.tocFieldRole == ""
 }
 
 // docxIsKnownNestedFieldInstr 判断花括号内部指令文本是否为标准Word嵌套子域指令
@@ -6638,7 +6638,7 @@ func docxSplitParagraphByPlaceholder(p *WordParagraph, placeholder string) (*Wor
 					sr := docxCloneRun(r)
 					sr.Text = r.Text[endPos:]
 					sr.Tab = false
-					sr.PTab = nil
+					sr.PosTab = nil
 					sr.FootnoteID = 0
 					sr.EndnoteID = 0
 					sr.IsFootnoteRef = false
@@ -6654,7 +6654,7 @@ func docxSplitParagraphByPlaceholder(p *WordParagraph, placeholder string) (*Wor
 					sr.BookmarkNames = nil
 					sr.CommentIDs = nil
 					sr.MoveRanges = nil
-					sr.PermRanges = nil
+					sr.EditableRanges = nil
 					if docxRunHasPreservableContent(sr) {
 						sufRuns = append(sufRuns, sr)
 					}
@@ -6708,7 +6708,7 @@ func docxSplitParagraphByPlaceholder(p *WordParagraph, placeholder string) (*Wor
 					pr := docxCloneRun(r)
 					pr.Text = r.Text[:pos-sp.start]
 					preRuns = append(preRuns, pr)
-				} else if len(r.BookmarkNames) > 0 || len(r.CommentIDs) > 0 || len(r.MoveRanges) > 0 || len(r.PermRanges) > 0 {
+				} else if len(r.BookmarkNames) > 0 || len(r.CommentIDs) > 0 || len(r.MoveRanges) > 0 || len(r.EditableRanges) > 0 {
 					pr := docxCloneRun(r)
 					pr.Text = ""
 					preRuns = append(preRuns, pr)
@@ -7160,7 +7160,7 @@ func docxFormatCnfStyleBits(bits uint16) string {
 
 // docxWritePermRanges 序列化<w:permStart>与<w:permEnd>区域编辑权限标签
 // 入参: b 目标缓冲区, ranges 权限范围标记切片
-func docxWritePermRanges(b *bytes.Buffer, ranges []WordPermRange) {
+func docxWritePermRanges(b *bytes.Buffer, ranges []WordEditableRange) {
 	for _, pr := range ranges {
 		if pr.End {
 			b.WriteString(`<w:permEnd w:id="`)
@@ -7171,14 +7171,14 @@ func docxWritePermRanges(b *bytes.Buffer, ranges []WordPermRange) {
 		b.WriteString(`<w:permStart w:id="`)
 		docxWriteInt(b, int64(pr.ID))
 		b.WriteByte('"')
-		if pr.EdGrp != "" {
+		if pr.EditorGroup != "" {
 			b.WriteString(` w:edGrp="`)
-			writeXMLEscaped(b, pr.EdGrp)
+			writeXMLEscaped(b, pr.EditorGroup)
 			b.WriteByte('"')
 		}
-		if pr.Ed != "" {
+		if pr.Editor != "" {
 			b.WriteString(` w:ed="`)
-			writeXMLEscaped(b, pr.Ed)
+			writeXMLEscaped(b, pr.Editor)
 			b.WriteByte('"')
 		}
 		if pr.ColFirst > 0 {
@@ -7207,9 +7207,9 @@ func docxWriteSignatureLineRun(b *bytes.Buffer, sl *WordSignatureLine) {
 		writeXMLEscaped(b, sl.ID)
 		b.WriteByte('"')
 	}
-	if sl.ProvID != "" {
+	if sl.ProviderID != "" {
 		b.WriteString(` provid="`)
-		writeXMLEscaped(b, sl.ProvID)
+		writeXMLEscaped(b, sl.ProviderID)
 		b.WriteByte('"')
 	}
 	if sl.SuggestedSigner != "" {
@@ -7377,7 +7377,7 @@ func docxTokenizeCompareRuns(runs []WordRun) ([]string, []WordRun) {
 	var keys []string
 	var units []WordRun
 	for _, r := range runs {
-		isSpecial := r.Tab || r.PTab != nil || r.Break || r.PageBreak || r.ColumnBreak ||
+		isSpecial := r.Tab || r.PosTab != nil || r.Break || r.PageBreak || r.ColumnBreak ||
 			r.Image != nil || r.Shape != nil || r.Math != nil || r.Chart != nil ||
 			r.SmartArt != nil || r.VML != nil || r.SDT != nil || r.Ruby != nil ||
 			r.FormField != nil || r.Control != nil || r.SignatureLine != nil ||
@@ -7389,13 +7389,13 @@ func docxTokenizeCompareRuns(runs []WordRun) ([]string, []WordRun) {
 			if r.Tab {
 				kb.WriteString("TAB;")
 			}
-			if r.PTab != nil {
+			if r.PosTab != nil {
 				kb.WriteString("PTAB:")
-				kb.WriteString(r.PTab.Align)
+				kb.WriteString(r.PosTab.Align)
 				kb.WriteByte(':')
-				kb.WriteString(r.PTab.RelativeTo)
+				kb.WriteString(r.PosTab.RelativeTo)
 				kb.WriteByte(':')
-				kb.WriteString(r.PTab.Leader)
+				kb.WriteString(r.PosTab.Leader)
 				kb.WriteByte(';')
 			}
 			if r.Break {
@@ -7488,7 +7488,7 @@ func docxTokenizeCompareRuns(runs []WordRun) ([]string, []WordRun) {
 					kb.WriteString(br.Text)
 				}
 				kb.WriteByte(':')
-				for _, tr := range r.Ruby.RT {
+				for _, tr := range r.Ruby.RubyText {
 					kb.WriteString(tr.Text)
 				}
 				kb.WriteByte(';')
@@ -7573,7 +7573,7 @@ func docxTokenizeCompareRuns(runs []WordRun) ([]string, []WordRun) {
 			continue
 		}
 		if r.Text == "" {
-			if r.FieldInstr != "" || r.LinkURI != "" || len(r.BookmarkNames) > 0 || len(r.CommentIDs) > 0 || len(r.MoveRanges) > 0 || len(r.PermRanges) > 0 {
+			if r.FieldInstr != "" || r.LinkURI != "" || len(r.BookmarkNames) > 0 || len(r.CommentIDs) > 0 || len(r.MoveRanges) > 0 || len(r.EditableRanges) > 0 {
 				key := "\x00META:" + r.FieldInstr + "|" + r.LinkURI + "|" + strings.Join(r.BookmarkNames, ",")
 				keys = append(keys, key)
 				units = append(units, docxCloneRun(r))
@@ -7963,7 +7963,7 @@ func docxEqualListDef(a, b WordListDef) bool {
 	}
 	for i := range a.Levels {
 		la, lb := a.Levels[i], b.Levels[i]
-		if la.Level != lb.Level || la.Start != lb.Start || la.Format != lb.Format || la.Text != lb.Text || la.Suffix != lb.Suffix || la.IndentLeft != lb.IndentLeft || la.FirstLine != lb.FirstLine || la.FontFamily != lb.FontFamily || la.IsLegal != lb.IsLegal || la.Align != lb.Align || la.PStyle != lb.PStyle {
+		if la.Level != lb.Level || la.Start != lb.Start || la.Format != lb.Format || la.Text != lb.Text || la.Suffix != lb.Suffix || la.IndentLeft != lb.IndentLeft || la.FirstLine != lb.FirstLine || la.FontFamily != lb.FontFamily || la.IsLegal != lb.IsLegal || la.Align != lb.Align || la.ParagraphStyleID != lb.ParagraphStyleID {
 			return false
 		}
 	}
@@ -8575,7 +8575,7 @@ func docxCloneRunTextStyleTemplate(r WordRun) WordRun {
 	cp.BookmarkNames = nil
 	cp.CommentIDs = nil
 	cp.MoveRanges = nil
-	cp.PermRanges = nil
+	cp.EditableRanges = nil
 	cp.AdvanceX = 0
 	cp.AdvanceY = 0
 	return cp
@@ -8691,7 +8691,7 @@ func docxStripRunPrefixObjects(r *WordRun) {
 		return
 	}
 	r.Tab = false
-	r.PTab = nil
+	r.PosTab = nil
 	r.FootnoteID = 0
 	r.EndnoteID = 0
 	r.NoteCustomMark = ""
@@ -9119,7 +9119,7 @@ func docxReplaceRunSpanWithRuns(runs []WordRun, target string, repl []WordRun, t
 // 返回: int 实际替换总次数
 func docxReplaceBlocksWithRuns(blocks []WordBlock, target string, repl []WordRun, tracked bool, author, date string, nextID *int) int {
 	isTextRun := func(r WordRun) bool {
-		return !r.Tab && r.PTab == nil && !r.Break && !r.PageBreak && !r.ColumnBreak && r.Image == nil && r.Shape == nil && r.Math == nil && r.Ruby == nil && r.Chart == nil && r.SmartArt == nil && r.VML == nil && r.SDT == nil && r.FormField == nil && r.Control == nil && r.SignatureLine == nil && r.FootnoteID == 0 && r.EndnoteID == 0 && !r.IsFootnoteRef && !r.IsEndnoteRef && r.FieldInstr == "" && !r.DeletedFieldInstr && len(r.IfTrueRuns) == 0 && len(r.IfFalseRuns) == 0 && r.tocFieldRole == ""
+		return !r.Tab && r.PosTab == nil && !r.Break && !r.PageBreak && !r.ColumnBreak && r.Image == nil && r.Shape == nil && r.Math == nil && r.Ruby == nil && r.Chart == nil && r.SmartArt == nil && r.VML == nil && r.SDT == nil && r.FormField == nil && r.Control == nil && r.SignatureLine == nil && r.FootnoteID == 0 && r.EndnoteID == 0 && !r.IsFootnoteRef && !r.IsEndnoteRef && r.FieldInstr == "" && !r.DeletedFieldInstr && len(r.IfTrueRuns) == 0 && len(r.IfFalseRuns) == 0 && r.tocFieldRole == ""
 	}
 	var replacePara func(p *WordParagraph) int
 	var replaceShape func(sh *WordShape) int
@@ -9943,12 +9943,42 @@ func (d *WordDocument) docxEnsureLastSection() *WordSection {
 	return d.Sections[len(d.Sections)-1]
 }
 
-// AddSection 向文档追加新节（自动补全零值默认A4几何与页边距）并返回稳定堆指针
+// AddSection 向文档追加新节并返回稳定堆指针（首节补全默认A4几何与页边距，后续节未设尺寸或边距时继承上一节几何属性，空SectionType默认"nextPage"）
 // 入参: sec 新节配置
 // 返回: *WordSection 追加后的节指针
 func (d *WordDocument) AddSection(sec WordSection) *WordSection {
 	if d == nil {
 		return nil
+	}
+	if len(d.Sections) > 0 && d.Sections[len(d.Sections)-1] != nil {
+		prev := d.Sections[len(d.Sections)-1]
+		if sec.SectionType == "" {
+			sec.SectionType = "nextPage"
+		}
+		if sec.PageWidth <= 0 {
+			sec.PageWidth = prev.PageWidth
+		}
+		if sec.PageHeight <= 0 {
+			sec.PageHeight = prev.PageHeight
+		}
+		if sec.MarginTop <= 0 {
+			sec.MarginTop = prev.MarginTop
+		}
+		if sec.MarginBottom <= 0 {
+			sec.MarginBottom = prev.MarginBottom
+		}
+		if sec.MarginLeft <= 0 {
+			sec.MarginLeft = prev.MarginLeft
+		}
+		if sec.MarginRight <= 0 {
+			sec.MarginRight = prev.MarginRight
+		}
+		if sec.HeaderDist <= 0 {
+			sec.HeaderDist = prev.HeaderDist
+		}
+		if sec.FooterDist <= 0 {
+			sec.FooterDist = prev.FooterDist
+		}
 	}
 	norm := docxNormalizeSection(sec)
 	d.Sections = append(d.Sections, &norm)
@@ -11194,46 +11224,6 @@ func (d *WordDocument) AddMath(expr string, display bool) *WordParagraph {
 	return d.AddParagraph(WordParagraph{Runs: []WordRun{{Math: wm}}})
 }
 
-// AddSectionBreak 显式追加分节并返回新节指针（未设页面尺寸与边距时继承上一节几何属性，空SectionType默认"nextPage"）
-// 入参: sec 新节配置
-// 返回: *WordSection 新追加的节指针
-func (d *WordDocument) AddSectionBreak(sec WordSection) *WordSection {
-	if d == nil {
-		return nil
-	}
-	if sec.SectionType == "" {
-		sec.SectionType = "nextPage"
-	}
-	if len(d.Sections) > 0 && d.Sections[len(d.Sections)-1] != nil {
-		prev := d.Sections[len(d.Sections)-1]
-		if sec.PageWidth <= 0 {
-			sec.PageWidth = prev.PageWidth
-		}
-		if sec.PageHeight <= 0 {
-			sec.PageHeight = prev.PageHeight
-		}
-		if sec.MarginTop <= 0 {
-			sec.MarginTop = prev.MarginTop
-		}
-		if sec.MarginBottom <= 0 {
-			sec.MarginBottom = prev.MarginBottom
-		}
-		if sec.MarginLeft <= 0 {
-			sec.MarginLeft = prev.MarginLeft
-		}
-		if sec.MarginRight <= 0 {
-			sec.MarginRight = prev.MarginRight
-		}
-		if sec.HeaderDist <= 0 {
-			sec.HeaderDist = prev.HeaderDist
-		}
-		if sec.FooterDist <= 0 {
-			sec.FooterDist = prev.FooterDist
-		}
-	}
-	return d.AddSection(sec)
-}
-
 // InsertParagraphBefore 在指定目标段落之前插入新段落并返回新段落指针（开启TrackRevisions时自动生成w:ins修订）
 // 入参: target 目标锚点段落指针, p 待插入段落定义
 // 返回: *WordParagraph 新段落指针, error 参数为空或目标段落未找到错误
@@ -11909,19 +11899,6 @@ func (d *WordDocument) SetWatermark(opts WordWatermarkOptions) {
 	}
 }
 
-// SetImageWatermark 在文档所有节页眉背景层设置居中图片水印并可选启用冲蚀淡化效果
-// 入参: img 水印图像定义, washout 是否启用冲蚀淡化效果
-func (d *WordDocument) SetImageWatermark(img WordImage, washout bool) {
-	if d == nil {
-		return
-	}
-	cp := img
-	d.SetWatermark(WordWatermarkOptions{
-		Image:   &cp,
-		Washout: washout,
-	})
-}
-
 // ClearWatermark 清除文档全部节及首页/偶数页页眉中的文字水印与图片水印对象
 func (d *WordDocument) ClearWatermark() {
 	if d == nil {
@@ -11941,17 +11918,17 @@ func (d *WordDocument) ClearWatermark() {
 	}
 }
 
-// ExecuteMailMerge 按记录切片执行标准邮件合并，将全部MERGEFIELD/ADDRESSBLOCK/GREETINGLINE域替换为对应记录值并在记录间插入分节符生成新文档，支持可选MailMergeOptions
+// ExecuteMailMerge 按记录切片执行标准邮件合并，将全部MERGEFIELD/ADDRESSBLOCK/GREETINGLINE域替换为对应记录值并在记录间插入分节符生成新文档，支持可选WordMailMergeOptions
 // 入参: records 待合并的数据记录切片，每条记录为字段名至字段值的映射, opts 可选清理策略与单字段回调配置
 // 返回: *WordDocument 合并生成的新文档实例, error 空文档错误
-func (d *WordDocument) ExecuteMailMerge(records []map[string]string, opts ...MailMergeOptions) (*WordDocument, error) {
+func (d *WordDocument) ExecuteMailMerge(records []map[string]string, opts ...WordMailMergeOptions) (*WordDocument, error) {
 	return d.ExecuteMailMergeContext(context.Background(), records, opts...)
 }
 
-// ExecuteMailMergeContext 携带上下文按记录切片执行标准邮件合并并在记录间插入分节符生成新文档，支持统一MailMergeOptions
+// ExecuteMailMergeContext 携带上下文按记录切片执行标准邮件合并并在记录间插入分节符生成新文档，支持统一WordMailMergeOptions
 // 入参: ctx 取消上下文，nil采用Background, records 待合并的数据记录切片, opts 可选清理策略与单字段回调配置
 // 返回: *WordDocument 合并生成的新文档实例, error 空文档或取消错误
-func (d *WordDocument) ExecuteMailMergeContext(ctx context.Context, records []map[string]string, opts ...MailMergeOptions) (*WordDocument, error) {
+func (d *WordDocument) ExecuteMailMergeContext(ctx context.Context, records []map[string]string, opts ...WordMailMergeOptions) (*WordDocument, error) {
 	if d == nil {
 		return nil, ErrNilArgument
 	}
@@ -12033,14 +12010,14 @@ func (d *WordDocument) ExecuteMailMergeContext(ctx context.Context, records []ma
 // ExecuteMailMergeWithRegions 按结构化层次数据执行支持嵌套TableStart/TableEnd区域循环、Image图片合并、NEXT/NEXTIF/SKIPIF/MERGEREC/MERGESEQ、嵌套IF与格式开关的高级邮件合并
 // 入参: data 顶层字段及嵌套区域记录切片映射, opts 可选清理策略与单字段回调配置
 // 返回: *WordDocument 合并生成的新文档实例, error 空文档错误
-func (d *WordDocument) ExecuteMailMergeWithRegions(data map[string]any, opts ...MailMergeOptions) (*WordDocument, error) {
+func (d *WordDocument) ExecuteMailMergeWithRegions(data map[string]any, opts ...WordMailMergeOptions) (*WordDocument, error) {
 	return d.ExecuteMailMergeWithRegionsContext(context.Background(), data, opts...)
 }
 
 // ExecuteMailMergeWithRegionsContext 携带上下文按结构化层次数据执行支持区域循环、嵌套组合形状、VML文本框与内嵌图表替换的高级邮件合并
 // 入参: ctx 取消上下文，nil采用Background, data 顶层字段及嵌套区域记录切片映射, opts 可选清理策略与单字段回调配置
 // 返回: *WordDocument 合并生成的新文档实例, error 空文档或取消错误
-func (d *WordDocument) ExecuteMailMergeWithRegionsContext(ctx context.Context, data map[string]any, opts ...MailMergeOptions) (*WordDocument, error) {
+func (d *WordDocument) ExecuteMailMergeWithRegionsContext(ctx context.Context, data map[string]any, opts ...WordMailMergeOptions) (*WordDocument, error) {
 	if d == nil {
 		return nil, ErrNilArgument
 	}
@@ -12050,7 +12027,7 @@ func (d *WordDocument) ExecuteMailMergeWithRegionsContext(ctx context.Context, d
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var opt MailMergeOptions
+	var opt WordMailMergeOptions
 	if len(opts) > 0 {
 		opt = opts[0]
 	}
@@ -12622,7 +12599,7 @@ func (d *WordDocument) ExecuteMailMergeWithRegionsContext(ctx context.Context, d
 							val, ok = lookupAny(scope, docField)
 						}
 						if opt.OnField != nil {
-							args := &FieldMergingArgs{
+							args := &WordFieldMergingArgs{
 								FieldName:         fieldName,
 								DocumentFieldName: docField,
 								FieldValue:        val,
@@ -16087,11 +16064,11 @@ func (s *docxWriterState) buildNumberingXML() []byte {
 	picBulletIDByLvl := make(map[*WordListLevel]int)
 	nextPBID := 0
 	registerPicBullet := func(lv *WordListLevel) {
-		if lv == nil || lv.PicBullet == nil || (len(lv.PicBullet.Data) == 0 && len(lv.PicBullet.SVGData) == 0) {
+		if lv == nil || lv.PictureBullet == nil || (len(lv.PictureBullet.Data) == 0 && len(lv.PictureBullet.SVGData) == 0) {
 			return
 		}
-		rid, _ := s.registerImagePair(numPart, lv.PicBullet)
-		pbid := lv.PicBulletID
+		rid, _ := s.registerImagePair(numPart, lv.PictureBullet)
+		pbid := lv.PictureBulletID
 		if pbid < 0 {
 			pbid = nextPBID
 		}
@@ -16104,7 +16081,7 @@ func (s *docxWriterState) buildNumberingXML() []byte {
 		if pbid >= nextPBID {
 			nextPBID = pbid + 1
 		}
-		wPt, hPt := lv.PicBullet.Width, lv.PicBullet.Height
+		wPt, hPt := lv.PictureBullet.Width, lv.PictureBullet.Height
 		if wPt <= 0 {
 			wPt = 9.0
 		}
@@ -16160,9 +16137,9 @@ func (s *docxWriterState) buildNumberingXML() []byte {
 			docxWriteInt(b, int64(*lv.RestartLevel))
 			b.WriteString(`"/>`)
 		}
-		if lv.PStyle != "" {
+		if lv.ParagraphStyleID != "" {
 			b.WriteString(`<w:pStyle w:val="`)
-			writeXMLEscaped(b, lv.PStyle)
+			writeXMLEscaped(b, lv.ParagraphStyleID)
 			b.WriteString(`"/>`)
 		}
 		if lv.IsLegal {
@@ -17381,8 +17358,8 @@ func (s *docxWriterState) buildPackageWithPart(d *WordDocument, docPart, mainCT 
 	}
 	s.commentEndPara, s.bookmarkEndPara = savedCEnd, savedBEnd
 	docBuf.WriteString(`</w:body></w:document>`)
-	s.writeNotesPart(docPart, true, d.Footnotes, d.FootnoteSeparator, d.FootnoteContSeparator, d.FootnoteContNotice, firstAvailW)
-	s.writeNotesPart(docPart, false, d.Endnotes, d.EndnoteSeparator, d.EndnoteContSeparator, d.EndnoteContNotice, firstAvailW)
+	s.writeNotesPart(docPart, true, d.Footnotes, d.FootnoteSeparator, d.FootnoteContinuationSeparator, d.FootnoteContinuationNotice, firstAvailW)
+	s.writeNotesPart(docPart, false, d.Endnotes, d.EndnoteSeparator, d.EndnoteContinuationSeparator, d.EndnoteContinuationNotice, firstAvailW)
 	s.writeCommentsPart(docPart, d.Comments, firstAvailW)
 	peoplePart := resolveSrcPart(docxRelTypePeople, "word/people.xml")
 	if len(d.People) > 0 && !s.ow.hasPart(peoplePart) {
@@ -17691,7 +17668,7 @@ func (s *docxWriterState) buildSectPrXMLWithPrev(docPart string, sec WordSection
 			b.WriteString(`/>`)
 		}
 	}
-	if sec.FormProt {
+	if sec.FormProtection {
 		b.WriteString(`<w:formProt/>`)
 	}
 	if sec.VerticalAlign != "" {
@@ -18560,8 +18537,8 @@ func (s *docxWriterState) writeParagraphWithParaID(b *bytes.Buffer, part string,
 	for k := range runFirstCmt {
 		managedRunCmtSet[k] = true
 	}
-	if len(p.PermRanges) > 0 {
-		docxWritePermRanges(b, p.PermRanges)
+	if len(p.EditableRanges) > 0 {
+		docxWritePermRanges(b, p.EditableRanges)
 	}
 	if p.MathPara != nil {
 		if raw := docxMarshalWordMath(p.MathPara, true); len(raw) > 0 {
@@ -18732,8 +18709,8 @@ func (s *docxWriterState) writeRunScopedWithBookmarks(b *bytes.Buffer, part stri
 		localBmIDs = append(localBmIDs, s.nextBookmarkID)
 		s.writeBookmarkStartTag(b, s.nextBookmarkID, bm)
 	}
-	if len(r.PermRanges) > 0 {
-		docxWritePermRanges(b, r.PermRanges)
+	if len(r.EditableRanges) > 0 {
+		docxWritePermRanges(b, r.EditableRanges)
 	}
 	writeMoveRangeTag := func(mr WordMoveRange) {
 		tag := "moveFromRangeStart"
@@ -19020,16 +18997,16 @@ func (s *docxWriterState) writeRunCore(b *bytes.Buffer, part string, r WordRun, 
 		docxWriteRPr(b, r)
 		b.WriteString(`<w:tab/></w:r>`)
 	}
-	if r.PTab != nil {
-		al := r.PTab.Align
+	if r.PosTab != nil {
+		al := r.PosTab.Align
 		if al == "" {
 			al = "right"
 		}
-		relTo := r.PTab.RelativeTo
+		relTo := r.PosTab.RelativeTo
 		if relTo == "" {
 			relTo = "margin"
 		}
-		ldr := r.PTab.Leader
+		ldr := r.PosTab.Leader
 		if ldr == "" {
 			ldr = "none"
 		}
@@ -20002,7 +19979,7 @@ func (s *docxWriterState) writeRubyRun(b *bytes.Buffer, part string, rb *WordRub
 	b.WriteString(`"/><w:hpsBaseText w:val="`)
 	docxWriteInt(b, baseHps)
 	b.WriteString(`"/></w:rubyPr><w:rt>`)
-	for _, rr := range rb.RT {
+	for _, rr := range rb.RubyText {
 		s.writeRun(b, part, rr, secAvailW)
 	}
 	b.WriteString(`</w:rt><w:rubyBase>`)
@@ -20045,8 +20022,8 @@ func (s *docxWriterState) writeAnchorPrefix(b *bytes.Buffer, part, cx, cy, docPr
 		if anc.WrapText != "" {
 			wrapText = anc.WrapText
 		}
-		alignH = anc.AlignH
-		alignV = anc.AlignV
+		alignH = anc.HorizontalAlign
+		alignV = anc.VerticalAlign
 		simplePos = anc.SimplePos
 		hasPctH = anc.HasPctPosH
 		hasPctV = anc.HasPctPosV
@@ -20635,8 +20612,8 @@ func (s *docxWriterState) writeWSPShapeBody(b *bytes.Buffer, part string, sh *Wo
 		docxWriteDMLAdjustValues(b, sh.AdjustValues)
 		b.WriteString(`</a:prstGeom>`)
 	}
-	if len(sh.BlipData) > 0 {
-		rid := s.registerMediaBytes(part, sh.BlipFormat, sh.BlipData)
+	if len(sh.ImageData) > 0 {
+		rid := s.registerMediaBytes(part, sh.ImageFormat, sh.ImageData)
 		var blipInner bytes.Buffer
 		docxWriteDMLBlipEffects(&blipInner, sh.ImageEffects)
 		b.WriteString(`<a:blipFill><a:blip r:embed="`)
@@ -20648,15 +20625,15 @@ func (s *docxWriterState) writeWSPShapeBody(b *bytes.Buffer, part string, sh *Wo
 		} else {
 			b.WriteString(`"/>`)
 		}
-		if !sh.BlipCrop.Empty() && (sh.BlipCrop.Min.X > 0 || sh.BlipCrop.Min.Y > 0 || sh.BlipCrop.Max.X < 1 || sh.BlipCrop.Max.Y < 1) {
+		if !sh.Crop.Empty() && (sh.Crop.Min.X > 0 || sh.Crop.Min.Y > 0 || sh.Crop.Max.X < 1 || sh.Crop.Max.Y < 1) {
 			b.WriteString(`<a:srcRect l="`)
-			docxWriteInt(b, docxRoundInt64(clamp01(sh.BlipCrop.Min.X)*100000))
+			docxWriteInt(b, docxRoundInt64(clamp01(sh.Crop.Min.X)*100000))
 			b.WriteString(`" t="`)
-			docxWriteInt(b, docxRoundInt64(clamp01(sh.BlipCrop.Min.Y)*100000))
+			docxWriteInt(b, docxRoundInt64(clamp01(sh.Crop.Min.Y)*100000))
 			b.WriteString(`" r="`)
-			docxWriteInt(b, docxRoundInt64(clamp01(1-sh.BlipCrop.Max.X)*100000))
+			docxWriteInt(b, docxRoundInt64(clamp01(1-sh.Crop.Max.X)*100000))
 			b.WriteString(`" b="`)
-			docxWriteInt(b, docxRoundInt64(clamp01(1-sh.BlipCrop.Max.Y)*100000))
+			docxWriteInt(b, docxRoundInt64(clamp01(1-sh.Crop.Max.Y)*100000))
 			b.WriteString(`"/>`)
 		}
 		b.WriteString(`<a:stretch><a:fillRect/></a:stretch></a:blipFill>`)
@@ -20670,28 +20647,28 @@ func (s *docxWriterState) writeWSPShapeBody(b *bytes.Buffer, part string, sh *Wo
 	}
 	b.WriteString(`</wps:spPr>`)
 	if !sh.IsConnector {
-		if sh.IsLinkedTxbx && sh.TxbxID > 0 {
+		if sh.IsLinkedTextBox && sh.TextBoxID > 0 {
 			b.WriteString(`<wps:linkedTxbx id="`)
-			docxWriteInt(b, int64(sh.TxbxID))
+			docxWriteInt(b, int64(sh.TextBoxID))
 			b.WriteString(`" seq="`)
-			docxWriteInt(b, int64(sh.TxbxSeq))
+			docxWriteInt(b, int64(sh.TextBoxSeq))
 			b.WriteString(`"/>`)
 		} else if len(sh.Blocks) > 0 {
 			savedKey, savedNum := s.activeAutoListKey, s.activeAutoListNumID
 			s.activeAutoListKey, s.activeAutoListNumID = "", 0
 			b.WriteString(`<wps:txbx`)
-			if sh.TxbxID > 0 {
+			if sh.TextBoxID > 0 {
 				b.WriteString(` id="`)
-				docxWriteInt(b, int64(sh.TxbxID))
+				docxWriteInt(b, int64(sh.TextBoxID))
 				b.WriteByte('"')
 			}
 			b.WriteString(`><w:txbxContent>`)
 			s.writeBlocks(b, part, sh.Blocks, "", math.Max(w-14.4, 24.0))
 			b.WriteString(`</w:txbxContent></wps:txbx>`)
 			s.activeAutoListKey, s.activeAutoListNumID = savedKey, savedNum
-		} else if sh.TxbxID > 0 {
+		} else if sh.TextBoxID > 0 {
 			b.WriteString(`<wps:txbx id="`)
-			docxWriteInt(b, int64(sh.TxbxID))
+			docxWriteInt(b, int64(sh.TextBoxID))
 			b.WriteString(`"><w:txbxContent><w:p/></w:txbxContent></wps:txbx>`)
 		}
 		b.WriteString(`<wps:bodyPr`)
@@ -20715,14 +20692,14 @@ func (s *docxWriterState) writeWSPShapeBody(b *bytes.Buffer, part string, sh *Wo
 			docxWriteInt(b, ptToEMU(sh.TextPadding[2]))
 			b.WriteByte('"')
 		}
-		if sh.TextVAlign != "" {
+		if sh.TextVerticalAlign != "" {
 			b.WriteString(` anchor="`)
-			writeXMLEscaped(b, sh.TextVAlign)
+			writeXMLEscaped(b, sh.TextVerticalAlign)
 			b.WriteByte('"')
 		}
-		if sh.TextVert != "" {
+		if sh.TextDirection != "" {
 			b.WriteString(` vert="`)
-			writeXMLEscaped(b, sh.TextVert)
+			writeXMLEscaped(b, sh.TextDirection)
 			b.WriteByte('"')
 		}
 		if sh.TextWrap != "" {
@@ -20743,16 +20720,16 @@ func (s *docxWriterState) writeWSPShapeBody(b *bytes.Buffer, part string, sh *Wo
 			bodyInner.WriteString(`<a:spAutoFit/>`)
 		} else if af == "none" || af == "noautofit" {
 			bodyInner.WriteString(`<a:noAutofit/>`)
-		} else if af == "norm" || af == "normautofit" || (sh.TextFontScale > 0 && sh.TextFontScale < 0.999) || sh.TextLnSpcReduction > 0 {
+		} else if af == "norm" || af == "normautofit" || (sh.TextFontScale > 0 && sh.TextFontScale < 0.999) || sh.TextLineSpacingReduction > 0 {
 			bodyInner.WriteString(`<a:normAutofit`)
 			if sh.TextFontScale > 0 && sh.TextFontScale < 0.999 {
 				bodyInner.WriteString(` fontScale="`)
 				docxWriteInt(&bodyInner, docxRoundInt64(sh.TextFontScale*100000.0))
 				bodyInner.WriteByte('"')
 			}
-			if sh.TextLnSpcReduction > 0 {
+			if sh.TextLineSpacingReduction > 0 {
 				bodyInner.WriteString(` lnSpcReduction="`)
-				docxWriteInt(&bodyInner, docxRoundInt64(sh.TextLnSpcReduction*100000.0))
+				docxWriteInt(&bodyInner, docxRoundInt64(sh.TextLineSpacingReduction*100000.0))
 				bodyInner.WriteByte('"')
 			}
 			bodyInner.WriteString(`/>`)
@@ -21235,14 +21212,14 @@ func (s *docxWriterState) writeTable(b *bytes.Buffer, part string, tbl *WordTabl
 			docxWriteInt(b, docxPtToTwips(tf.Y))
 			b.WriteByte('"')
 		}
-		if tf.AlignH != "" {
+		if tf.HorizontalAlign != "" {
 			b.WriteString(` w:tblpXSpec="`)
-			writeXMLEscaped(b, tf.AlignH)
+			writeXMLEscaped(b, tf.HorizontalAlign)
 			b.WriteByte('"')
 		}
-		if tf.AlignV != "" {
+		if tf.VerticalAlign != "" {
 			b.WriteString(` w:tblpYSpec="`)
-			writeXMLEscaped(b, tf.AlignV)
+			writeXMLEscaped(b, tf.VerticalAlign)
 			b.WriteByte('"')
 		}
 		if tf.HasLeftFromText || tf.LeftFromText > 0 {
@@ -21484,11 +21461,11 @@ func (s *docxWriterState) writeTable(b *bytes.Buffer, part string, tbl *WordTabl
 			b.WriteByte('"')
 		}
 		b.WriteByte('>')
-		if row.HasCnfStyle || row.Height > 0 || row.CantSplit || row.IsHeader || row.GridBefore > 0 || row.GridAfter > 0 || row.WidthBefore > 0 || row.WidthAfter > 0 || row.Revision != nil || len(row.rawExtLstXML) > 0 {
+		if row.HasConditionalStyle || row.Height > 0 || row.CantSplit || row.IsHeader || row.GridBefore > 0 || row.GridAfter > 0 || row.WidthBefore > 0 || row.WidthAfter > 0 || row.Revision != nil || len(row.rawExtLstXML) > 0 {
 			b.WriteString(`<w:trPr>`)
-			if row.HasCnfStyle {
+			if row.HasConditionalStyle {
 				b.WriteString(`<w:cnfStyle w:val="`)
-				b.WriteString(docxFormatCnfStyleBits(row.CnfStyle))
+				b.WriteString(docxFormatCnfStyleBits(row.ConditionalStyle))
 				b.WriteString(`"/>`)
 			}
 			if row.GridBefore > 0 {
@@ -21575,9 +21552,9 @@ func (s *docxWriterState) writeTable(b *bytes.Buffer, part string, tbl *WordTabl
 			}
 			syncOpenSDTs(&openCellSDTs, sdtChain(cell.SDT))
 			b.WriteString(`<w:tc><w:tcPr>`)
-			if cell.HasCnfStyle {
+			if cell.HasConditionalStyle {
 				b.WriteString(`<w:cnfStyle w:val="`)
-				b.WriteString(docxFormatCnfStyleBits(cell.CnfStyle))
+				b.WriteString(docxFormatCnfStyleBits(cell.ConditionalStyle))
 				b.WriteString(`"/>`)
 			}
 			if strings.EqualFold(cell.WidthType, "auto") {
@@ -21661,9 +21638,9 @@ func (s *docxWriterState) writeTable(b *bytes.Buffer, part string, tbl *WordTabl
 			if cell.FitText {
 				b.WriteString(`<w:tcFitText/>`)
 			}
-			if cell.VAlign != "" {
+			if cell.VerticalAlign != "" {
 				b.WriteString(`<w:vAlign w:val="`)
-				writeXMLEscaped(b, cell.VAlign)
+				writeXMLEscaped(b, cell.VerticalAlign)
 				b.WriteString(`"/>`)
 			}
 			if cell.HideMark {

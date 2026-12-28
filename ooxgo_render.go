@@ -1032,7 +1032,7 @@ func hashImageEffects(eff *SceneImageEffects) [32]byte {
 	writeF(eff.AlphaModFix)
 	writeB(eff.HasAlphaMod)
 	writeF(eff.Luminance)
-	writeF(eff.Contrast)
+	writeF(eff.LuminanceContrast)
 	writeB(eff.Grayscale)
 	writeF(eff.BiLevel)
 	writeB(eff.HasBiLevel)
@@ -1070,9 +1070,9 @@ func hashImageEffects(eff *SceneImageEffects) [32]byte {
 	writeF(eff.AlphaRepl)
 	writeB(eff.AlphaCeiling)
 	writeB(eff.AlphaFloor)
-	writeB(eff.HasBrightContrast)
+	writeB(eff.HasBrightnessContrast)
 	writeF(eff.Brightness)
-	writeF(eff.ImgContrast)
+	writeF(eff.BrightnessContrast)
 	writeB(eff.HasSaturation)
 	writeF(eff.Saturation)
 	writeB(eff.HasColorTemp)
@@ -1085,7 +1085,7 @@ func hashImageEffects(eff *SceneImageEffects) [32]byte {
 	writeF(eff.BgRemovalRect.Max.X)
 	writeF(eff.BgRemovalRect.Max.Y)
 	writeS(eff.ArtisticEffect)
-	writeF(eff.ArtisticTrans)
+	writeF(eff.ArtisticTransparency)
 	writeF(eff.ArtisticRadius)
 	writeF(eff.ArtisticAmount)
 	writeF(eff.ArtisticScale)
@@ -1122,7 +1122,7 @@ func hashImageEffects(eff *SceneImageEffects) [32]byte {
 		writeF(op.Rect.Max.X)
 		writeF(op.Rect.Max.Y)
 		writeS(op.ArtisticEffect)
-		writeF(op.ArtisticTrans)
+		writeF(op.ArtisticTransparency)
 		writeF(op.ArtisticRadius)
 		writeF(op.ArtisticAmount)
 		writeF(op.ArtisticScale)
@@ -1141,7 +1141,7 @@ func hasPixelImageEffects(eff *SceneImageEffects) bool {
 	if len(eff.Ops) > 0 {
 		return true
 	}
-	return eff.HasAlphaMod || eff.AlphaModFix > 0 || eff.Luminance != 0 || eff.Contrast != 0 || eff.Grayscale || eff.HasBiLevel || (eff.ColorFrom != nil && eff.ColorTo != nil) || eff.HasDuotone || eff.ColorReplace != nil || eff.ColorMatrix != nil || eff.HasTint || eff.HasHSL || eff.BlurRadius > 0 || eff.FillOverlayColor != nil || eff.HasAlphaBiLevel || eff.AlphaInv || eff.HasAlphaRepl || eff.AlphaCeiling || eff.AlphaFloor || (eff.HasBrightContrast && (eff.Brightness != 0 || eff.ImgContrast != 0)) || eff.HasSaturation || eff.HasColorTemp || (eff.HasSharpenSoften && eff.SharpenSoften != 0) || eff.HasBgRemoval || eff.ArtisticEffect != ""
+	return eff.HasAlphaMod || eff.AlphaModFix > 0 || eff.Luminance != 0 || eff.LuminanceContrast != 0 || eff.Grayscale || eff.HasBiLevel || (eff.ColorFrom != nil && eff.ColorTo != nil) || eff.HasDuotone || eff.ColorReplace != nil || eff.ColorMatrix != nil || eff.HasTint || eff.HasHSL || eff.BlurRadius > 0 || eff.FillOverlayColor != nil || eff.HasAlphaBiLevel || eff.AlphaInv || eff.HasAlphaRepl || eff.AlphaCeiling || eff.AlphaFloor || (eff.HasBrightnessContrast && (eff.Brightness != 0 || eff.BrightnessContrast != 0)) || eff.HasSaturation || eff.HasColorTemp || (eff.HasSharpenSoften && eff.SharpenSoften != 0) || eff.HasBgRemoval || eff.ArtisticEffect != ""
 }
 
 // hasAdvancedImageEffects 判断图像特效是否包含现代调色、扩展Alpha或空间卷积艺术滤镜
@@ -1154,7 +1154,7 @@ func hasAdvancedImageEffects(eff *SceneImageEffects) bool {
 	if len(eff.Ops) > 0 {
 		return true
 	}
-	return eff.ColorKeyHigh != nil || eff.ColorMatrix != nil || eff.HasTint || eff.HasHSL || eff.BlurRadius > 0 || eff.FillOverlayColor != nil || eff.HasAlphaBiLevel || eff.AlphaInv || eff.HasAlphaRepl || eff.AlphaCeiling || eff.AlphaFloor || (eff.HasBrightContrast && (eff.Brightness != 0 || eff.ImgContrast != 0)) || eff.HasSaturation || eff.HasColorTemp || (eff.HasSharpenSoften && eff.SharpenSoften != 0) || eff.HasBgRemoval || eff.ArtisticEffect != ""
+	return eff.ColorKeyHigh != nil || eff.ColorMatrix != nil || eff.HasTint || eff.HasHSL || eff.BlurRadius > 0 || eff.FillOverlayColor != nil || eff.HasAlphaBiLevel || eff.AlphaInv || eff.HasAlphaRepl || eff.AlphaCeiling || eff.AlphaFloor || (eff.HasBrightnessContrast && (eff.Brightness != 0 || eff.BrightnessContrast != 0)) || eff.HasSaturation || eff.HasColorTemp || (eff.HasSharpenSoften && eff.SharpenSoften != 0) || eff.HasBgRemoval || eff.ArtisticEffect != ""
 }
 
 // hasSpatialImageEffects 判断图像特效是否包含依赖邻域卷积的空间模糊、锐化或艺术滤镜
@@ -1435,7 +1435,7 @@ func applyArtisticEffectRGBA(ctx context.Context, src *image.RGBA, eff *SceneIma
 	if w <= 0 || h <= 0 {
 		return src, nil
 	}
-	trans := clamp01(eff.ArtisticTrans)
+	trans := clamp01(eff.ArtisticTransparency)
 	rad := eff.ArtisticRadius
 	if rad <= 0 {
 		rad = 4.0
@@ -1895,9 +1895,9 @@ func residualTopLevelImageEffects(eff *SceneImageEffects) *SceneImageEffects {
 		rem.AlphaModFix = eff.AlphaModFix
 		anyRem = true
 	}
-	if (eff.Luminance != 0 || eff.Contrast != 0) && !hasLum {
+	if (eff.Luminance != 0 || eff.LuminanceContrast != 0) && !hasLum {
 		rem.Luminance = eff.Luminance
-		rem.Contrast = eff.Contrast
+		rem.LuminanceContrast = eff.LuminanceContrast
 		anyRem = true
 	}
 	if eff.Grayscale && !hasGray {
@@ -1973,10 +1973,10 @@ func residualTopLevelImageEffects(eff *SceneImageEffects) *SceneImageEffects {
 		rem.AlphaFloor = true
 		anyRem = true
 	}
-	if eff.HasBrightContrast && (eff.Brightness != 0 || eff.ImgContrast != 0) && !hasBrightContrast {
-		rem.HasBrightContrast = true
+	if eff.HasBrightnessContrast && (eff.Brightness != 0 || eff.BrightnessContrast != 0) && !hasBrightContrast {
+		rem.HasBrightnessContrast = true
 		rem.Brightness = eff.Brightness
-		rem.ImgContrast = eff.ImgContrast
+		rem.BrightnessContrast = eff.BrightnessContrast
 		anyRem = true
 	}
 	if eff.HasSaturation && !hasSaturation {
@@ -2001,7 +2001,7 @@ func residualTopLevelImageEffects(eff *SceneImageEffects) *SceneImageEffects {
 	}
 	if eff.ArtisticEffect != "" && !hasArtistic {
 		rem.ArtisticEffect = eff.ArtisticEffect
-		rem.ArtisticTrans = eff.ArtisticTrans
+		rem.ArtisticTransparency = eff.ArtisticTransparency
 		rem.ArtisticRadius = eff.ArtisticRadius
 		rem.ArtisticAmount = eff.ArtisticAmount
 		rem.ArtisticScale = eff.ArtisticScale
@@ -2036,13 +2036,13 @@ func compileImageEffectsColorMatrix(eff *SceneImageEffects) ([20]float64, bool) 
 	if eff == nil || (eff.ColorFrom != nil && eff.ColorTo != nil) || eff.ColorReplace != nil || eff.HasBiLevel || hasSpatialImageEffects(eff) {
 		return [20]float64{}, false
 	}
-	if eff.HasTint || eff.HasHSL || eff.FillOverlayColor != nil || eff.HasAlphaBiLevel || eff.AlphaInv || eff.HasAlphaRepl || eff.AlphaCeiling || eff.AlphaFloor || eff.HasBrightContrast {
+	if eff.HasTint || eff.HasHSL || eff.FillOverlayColor != nil || eff.HasAlphaBiLevel || eff.AlphaInv || eff.HasAlphaRepl || eff.AlphaCeiling || eff.AlphaFloor || eff.HasBrightnessContrast {
 		return [20]float64{}, false
 	}
-	if eff.HasDuotone && (eff.Contrast != 0 || eff.Luminance != 0 || eff.HasSaturation || eff.HasColorTemp || eff.ColorMatrix != nil) {
+	if eff.HasDuotone && (eff.LuminanceContrast != 0 || eff.Luminance != 0 || eff.HasSaturation || eff.HasColorTemp || eff.ColorMatrix != nil) {
 		return [20]float64{}, false
 	}
-	if eff.Contrast != 0 && eff.Luminance != 0 {
+	if eff.LuminanceContrast != 0 && eff.Luminance != 0 {
 		return [20]float64{}, false
 	}
 	m := [20]float64{
@@ -2081,8 +2081,8 @@ func compileImageEffectsColorMatrix(eff *SceneImageEffects) ([20]float64, bool) 
 			0, 0, 0, 1, 0,
 		}, m)
 	}
-	if eff.Contrast != 0 {
-		c := math.Max(-0.99, math.Min(0.99, eff.Contrast))
+	if eff.LuminanceContrast != 0 {
+		c := math.Max(-0.99, math.Min(0.99, eff.LuminanceContrast))
 		cf := (1.0 + c) / (1.0 - c)
 		off := 0.5 - 0.5*cf
 		m = mulColorMatrix5x4([20]float64{
@@ -2179,8 +2179,8 @@ func applyImageColorEffectsLUT(ctx context.Context, src *image.RGBA, eff *SceneI
 	w, h := b.Dx(), b.Dy()
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
 	contrastFactor := 1.0
-	if eff.Contrast != 0 {
-		c := math.Max(-0.99, math.Min(0.99, eff.Contrast))
+	if eff.LuminanceContrast != 0 {
+		c := math.Max(-0.99, math.Min(0.99, eff.LuminanceContrast))
 		contrastFactor = (1.0 + c) / (1.0 - c)
 	}
 	useAlphaMod := eff.HasAlphaMod || eff.AlphaModFix > 0
@@ -2197,7 +2197,7 @@ func applyImageColorEffectsLUT(ctx context.Context, src *image.RGBA, eff *SceneI
 	}
 	for i := 0; i < 256; i++ {
 		v := float64(i) / 255.0
-		if eff.Contrast != 0 {
+		if eff.LuminanceContrast != 0 {
 			v = clamp01((v-0.5)*contrastFactor + 0.5)
 		}
 		if eff.Luminance != 0 {
@@ -2245,7 +2245,7 @@ func applyImageColorEffectsLUT(ctx context.Context, src *image.RGBA, eff *SceneI
 				r := clamp01(float64(sPix[so]) * invA)
 				g := clamp01(float64(sPix[so+1]) * invA)
 				bl := clamp01(float64(sPix[so+2]) * invA)
-				if eff.Contrast != 0 {
+				if eff.LuminanceContrast != 0 {
 					r = clamp01((r-0.5)*contrastFactor + 0.5)
 					g = clamp01((g-0.5)*contrastFactor + 0.5)
 					bl = clamp01((bl-0.5)*contrastFactor + 0.5)
@@ -2278,13 +2278,13 @@ func applyImageColorEffectsGeneral(ctx context.Context, src *image.RGBA, eff *Sc
 	w, h := b.Dx(), b.Dy()
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
 	contrastFactor := 1.0
-	if eff.Contrast != 0 {
-		c := math.Max(-0.99, math.Min(0.99, eff.Contrast))
+	if eff.LuminanceContrast != 0 {
+		c := math.Max(-0.99, math.Min(0.99, eff.LuminanceContrast))
 		contrastFactor = (1.0 + c) / (1.0 - c)
 	}
 	imgContrastFactor := 1.0
-	if eff.HasBrightContrast && eff.ImgContrast != 0 {
-		c := math.Max(-0.99, math.Min(0.99, eff.ImgContrast))
+	if eff.HasBrightnessContrast && eff.BrightnessContrast != 0 {
+		c := math.Max(-0.99, math.Min(0.99, eff.BrightnessContrast))
 		imgContrastFactor = (1.0 + c) / (1.0 - c)
 	}
 	useAlphaMod := eff.HasAlphaMod || eff.AlphaModFix > 0
@@ -2372,7 +2372,7 @@ func applyImageColorEffectsGeneral(ctx context.Context, src *image.RGBA, eff *Sc
 						r, g, bl = 0, 0, 0
 					}
 				}
-				if eff.Contrast != 0 {
+				if eff.LuminanceContrast != 0 {
 					r = clamp01((r-0.5)*contrastFactor + 0.5)
 					g = clamp01((g-0.5)*contrastFactor + 0.5)
 					bl = clamp01((bl-0.5)*contrastFactor + 0.5)
@@ -2382,8 +2382,8 @@ func applyImageColorEffectsGeneral(ctx context.Context, src *image.RGBA, eff *Sc
 					g = clamp01(g + eff.Luminance)
 					bl = clamp01(bl + eff.Luminance)
 				}
-				if eff.HasBrightContrast {
-					if eff.ImgContrast != 0 {
+				if eff.HasBrightnessContrast {
+					if eff.BrightnessContrast != 0 {
 						r = clamp01((r-0.5)*imgContrastFactor + 0.5)
 						g = clamp01((g-0.5)*imgContrastFactor + 0.5)
 						bl = clamp01((bl-0.5)*imgContrastFactor + 0.5)
@@ -2699,7 +2699,7 @@ func applyImageEffectOps(ctx context.Context, src *image.RGBA, ops []SceneImageE
 			tmp.BgRemovalRect = op.Rect
 		case "artistic":
 			tmp.ArtisticEffect = op.ArtisticEffect
-			tmp.ArtisticTrans = op.ArtisticTrans
+			tmp.ArtisticTransparency = op.ArtisticTransparency
 			tmp.ArtisticRadius = op.ArtisticRadius
 			tmp.ArtisticAmount = op.ArtisticAmount
 			tmp.ArtisticScale = op.ArtisticScale
@@ -6648,7 +6648,7 @@ func buildTextRenderDataEx(t *SceneText, fonts *fontCatalog, imgCache *renderIma
 				}
 				var layerPaint *ScenePaint
 				if cl.Paint != nil {
-					layerPaint = transformScenePaintForGlyph(cl.Paint, cl.StopUseFg, t.Color, gm)
+					layerPaint = transformScenePaintForGlyph(cl.Paint, cl.StopUseForeground, t.Color, gm)
 				}
 				al := cl.Alpha
 				if al == 0 && !cl.UseForeground && cl.Color.A > 0 {
@@ -9326,7 +9326,7 @@ func (r *Renderer) presentationReaderOptions(rd *Reader) ([]ReaderOption, error)
 		warn = rOpts.Warning
 	}
 	if warn != nil {
-		opts = append(opts, WithWarning(warn))
+		opts = append(opts, WithReadWarning(warn))
 	}
 	if mode := r.effectiveSceneOutlineMode(rd); mode != SceneOutlineAuto {
 		opts = append(opts, WithSceneOutlineMode(mode))

@@ -4214,7 +4214,7 @@ func buildVMLSceneImage(img *vmlImageData, data []byte, format string, bounds gf
 		}
 		if img.HasGain && math.Abs(img.Gain-1.0) > 1e-4 {
 			g := math.Max(img.Gain, 0.01)
-			eff.Contrast = math.Max(-0.95, math.Min(0.95, (g-1.0)/(g+1.0)))
+			eff.LuminanceContrast = math.Max(-0.95, math.Min(0.95, (g-1.0)/(g+1.0)))
 		}
 		if img.HasBlack && math.Abs(img.BlackLevel) > 1e-4 {
 			eff.Luminance = img.BlackLevel

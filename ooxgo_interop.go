@@ -195,11 +195,11 @@ func CopySheetRangeToWordTable(sheet *Sheet, rng CellRange, opts ...InteropOptio
 			}
 			if !opt.ExcludeStyles {
 				vaSrc := st
-				if vaSrc == nil || strings.TrimSpace(vaSrc.VAlign) == "" {
+				if vaSrc == nil || strings.TrimSpace(vaSrc.VerticalAlign) == "" {
 					vaSrc = headSt
 				}
 				if vaSrc != nil {
-					wCell.VAlign = interopExcelVAlignToWord(vaSrc.VAlign)
+					wCell.VerticalAlign = interopExcelVAlignToWord(vaSrc.VerticalAlign)
 				}
 				applySheetFill := func(fillSt *CellStyle) bool {
 					if fillSt == nil {
@@ -373,10 +373,10 @@ func CopySheetRangeToSlideTable(sheet *Sheet, rng CellRange, opts ...InteropOpti
 			cell := sheet.Cell(srcR, srcC)
 			st := sheet.effectiveCellStyle(srcR, srcC)
 			sCell := SlideTableCell{
-				RowSpan: 1,
-				ColSpan: 1,
-				VAlign:  "middle",
-				Padding: [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
+				RowSpan:       1,
+				ColSpan:       1,
+				VerticalAlign: "middle",
+				Padding:       [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
 			}
 			if m.isHead {
 				sCell.RowSpan = max(m.rowSpan, 1)
@@ -391,7 +391,7 @@ func CopySheetRangeToSlideTable(sheet *Sheet, rng CellRange, opts ...InteropOpti
 				cellH += rowHeights[r+dr]
 			}
 			if st != nil && !opt.ExcludeStyles {
-				sCell.VAlign = interopExcelVAlignToSlide(st.VAlign)
+				sCell.VerticalAlign = interopExcelVAlignToSlide(st.VerticalAlign)
 				if fp, ok := xlsxMakeCellFillPaint(gfxgo.RectXYWH(0, 0, cellW, cellH), st.GradientFill, st.FillPattern, st.FillColor, st.FillBgColor, false); ok {
 					sCell.FillPaint = &fp
 					if st.FillColor != nil {
@@ -751,10 +751,10 @@ func CopyWordTableToSlideTable(src *WordTable, opts ...InteropOptions) (*SlideTa
 				continue
 			}
 			rows[r][c] = SlideTableCell{
-				RowSpan: 1,
-				ColSpan: 1,
-				VAlign:  "middle",
-				Padding: [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
+				RowSpan:       1,
+				ColSpan:       1,
+				VerticalAlign: "middle",
+				Padding:       [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
 			}
 		}
 	}
@@ -889,11 +889,11 @@ func CopySlideTableToWordTable(src *SlideTable, opts ...InteropOptions) (*WordTa
 				HasPadding:     hasPad,
 			}
 			if !opt.ExcludeStyles {
-				va := sCell.VAlign
+				va := sCell.VerticalAlign
 				if va == "" && headCell != nil {
-					va = headCell.VAlign
+					va = headCell.VerticalAlign
 				}
-				wCell.VAlign = interopNormalizeVAlignWord(va)
+				wCell.VerticalAlign = interopNormalizeVAlignWord(va)
 				applySlideFill := func(srcCell SlideTableCell) bool {
 					if srcCell.NoFill {
 						return false
@@ -1978,7 +1978,7 @@ func interopBuildWordCellBlocks(sheet *Sheet, cell Cell, st *CellStyle, opt Inte
 	defColor := gfxgo.Black
 	hasDefColor := false
 	if st != nil {
-		align = interopExcelHAlignToAlign(st.HAlign, cell.Type)
+		align = interopExcelHAlignToAlign(st.Align, cell.Type)
 		if st.FontFamily != "" {
 			defFam = st.FontFamily
 		}
@@ -2022,8 +2022,8 @@ func interopBuildWordCellBlocks(sheet *Sheet, cell Cell, st *CellStyle, opt Inte
 				Underline:      rr.Underline,
 				UnderlineStyle: rr.UnderlineStyle,
 				Strikeout:      rr.Strikeout,
-				Superscript:    strings.EqualFold(rr.VertAlign, "superscript"),
-				Subscript:      strings.EqualFold(rr.VertAlign, "subscript"),
+				Superscript:    strings.EqualFold(rr.FontBaseline, "superscript"),
+				Subscript:      strings.EqualFold(rr.FontBaseline, "subscript"),
 				Color:          col,
 				LinkURI:        cell.LinkURI,
 			}
@@ -2123,7 +2123,7 @@ func interopBuildSlideCellParagraphs(sheet *Sheet, cell Cell, st *CellStyle, opt
 	defBold, defItalic, defUnder, defStrike := false, false, false, false
 	defColor := gfxgo.Black
 	if st != nil {
-		align = interopExcelHAlignToAlign(st.HAlign, cell.Type)
+		align = interopExcelHAlignToAlign(st.Align, cell.Type)
 		if st.FontFamily != "" {
 			defFam = st.FontFamily
 		}
@@ -2156,9 +2156,9 @@ func interopBuildSlideCellParagraphs(sheet *Sheet, cell Cell, st *CellStyle, opt
 				col = *rr.Color
 			}
 			base := 0.0
-			if strings.EqualFold(rr.VertAlign, "superscript") {
+			if strings.EqualFold(rr.FontBaseline, "superscript") {
 				base = 0.3
-			} else if strings.EqualFold(rr.VertAlign, "subscript") {
+			} else if strings.EqualFold(rr.FontBaseline, "subscript") {
 				base = -0.25
 			}
 			runs = append(runs, SlideRun{
@@ -2512,7 +2512,7 @@ func interopWordCellToSheetCell(wCell WordTableCell, opt InteropOptions) Cell {
 					Underline:      rn.Underline,
 					UnderlineStyle: rn.UnderlineStyle,
 					Strikeout:      rn.Strikeout,
-					VertAlign:      va,
+					FontBaseline:   va,
 					Color:          colPtr,
 				})
 			}
@@ -2546,15 +2546,15 @@ func interopWordCellToSheetCell(wCell WordTableCell, opt InteropOptions) Cell {
 			}
 		}
 		if ha := interopNormalizeHAlign(align); ha != "" {
-			s.HAlign = ha
+			s.Align = ha
 		}
-		switch strings.ToLower(strings.TrimSpace(wCell.VAlign)) {
+		switch strings.ToLower(strings.TrimSpace(wCell.VerticalAlign)) {
 		case "top":
-			s.VAlign = "top"
+			s.VerticalAlign = "top"
 		case "bottom":
-			s.VAlign = "bottom"
+			s.VerticalAlign = "bottom"
 		case "center", "middle":
-			s.VAlign = "center"
+			s.VerticalAlign = "center"
 		}
 		if wCell.Shading != nil {
 			fc := *wCell.Shading
@@ -2600,7 +2600,7 @@ func interopWordCellToSheetCell(wCell WordTableCell, opt InteropOptions) Cell {
 	}
 	if opt.CopyFormulas && formulaCount == 1 && !hasNonFormulaText && formulaExpr != "" {
 		cell.Formula = formulaExpr
-		cell.FormulaSharedIdx = -1
+		cell.FormulaSharedIndex = -1
 		cell.DynamicArray = xlsxFormulaHasDynamicArrayFunc(formulaExpr)
 		trimmed := strings.TrimSpace(fullText)
 		if trimmed == "" || strings.HasPrefix(trimmed, "=") || strings.Contains(fullText, "\n") {
@@ -2620,7 +2620,7 @@ func interopWordCellToSheetCell(wCell WordTableCell, opt InteropOptions) Cell {
 			cell.Raw = ""
 			cell.Text = ""
 			cell.Formula = expr
-			cell.FormulaSharedIdx = -1
+			cell.FormulaSharedIndex = -1
 			cell.DynamicArray = xlsxFormulaHasDynamicArrayFunc(expr)
 			return cell
 		}
@@ -2703,7 +2703,7 @@ func interopSlideCellToSheetCell(sCell SlideTableCell, opt InteropOptions) Cell 
 					Underline:      rn.Underline,
 					UnderlineStyle: rn.UnderlineStyle,
 					Strikeout:      rn.Strikeout,
-					VertAlign:      va,
+					FontBaseline:   va,
 					Color:          colPtr,
 				})
 			}
@@ -2741,15 +2741,15 @@ func interopSlideCellToSheetCell(sCell SlideTableCell, opt InteropOptions) Cell 
 			}
 		}
 		if ha := interopNormalizeHAlign(align); ha != "" {
-			s.HAlign = ha
+			s.Align = ha
 		}
-		switch strings.ToLower(strings.TrimSpace(sCell.VAlign)) {
+		switch strings.ToLower(strings.TrimSpace(sCell.VerticalAlign)) {
 		case "t", "top":
-			s.VAlign = "top"
+			s.VerticalAlign = "top"
 		case "b", "bottom":
-			s.VAlign = "bottom"
+			s.VerticalAlign = "bottom"
 		case "ctr", "center", "middle":
-			s.VAlign = "center"
+			s.VerticalAlign = "center"
 		}
 		if !sCell.NoFill {
 			if sCell.Fill != nil {
@@ -2807,7 +2807,7 @@ func interopSlideCellToSheetCell(sCell SlideTableCell, opt InteropOptions) Cell 
 			cell.Raw = ""
 			cell.Text = ""
 			cell.Formula = expr
-			cell.FormulaSharedIdx = -1
+			cell.FormulaSharedIndex = -1
 			cell.DynamicArray = xlsxFormulaHasDynamicArrayFunc(expr)
 			return cell
 		}
@@ -2834,13 +2834,13 @@ func interopWordCellToSlideCell(wCell WordTableCell, opt InteropOptions) SlideTa
 		}
 	}
 	sCell := SlideTableCell{
-		RowSpan: 1,
-		ColSpan: 1,
-		VAlign:  "middle",
-		Padding: pad,
+		RowSpan:       1,
+		ColSpan:       1,
+		VerticalAlign: "middle",
+		Padding:       pad,
 	}
 	if !opt.ExcludeStyles {
-		sCell.VAlign = interopNormalizeVAlignSlide(wCell.VAlign)
+		sCell.VerticalAlign = interopNormalizeVAlignSlide(wCell.VerticalAlign)
 		if wCell.ShadingPaint != nil && wCell.ShadingPaint.Kind != ScenePaintNone {
 			sCell.FillPaint = cloneScenePaintPtr(wCell.ShadingPaint)
 			if wCell.Shading != nil {

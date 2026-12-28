@@ -36,16 +36,16 @@ const (
 	xlsxRangeMaxDenseCells     = 4 << 20
 )
 
-// CellRangeDirUp 等常量定义CellRange边界跳跃的四个方向
+// CellRangeDirectionUp 等常量定义CellRange边界跳跃的四个方向
 const (
-	// CellRangeDirUp 表示向上跳跃至数据块边界
-	CellRangeDirUp CellRangeDirection = iota
-	// CellRangeDirDown 表示向下跳跃至数据块边界
-	CellRangeDirDown
-	// CellRangeDirLeft 表示向左跳跃至数据块边界
-	CellRangeDirLeft
-	// CellRangeDirRight 表示向右跳跃至数据块边界
-	CellRangeDirRight
+	// CellRangeDirectionUp 表示向上跳跃至数据块边界
+	CellRangeDirectionUp CellRangeDirection = iota
+	// CellRangeDirectionDown 表示向下跳跃至数据块边界
+	CellRangeDirectionDown
+	// CellRangeDirectionLeft 表示向左跳跃至数据块边界
+	CellRangeDirectionLeft
+	// CellRangeDirectionRight 表示向右跳跃至数据块边界
+	CellRangeDirectionRight
 )
 
 // CellSpecialBlanks 等常量定义SpecialCells筛选目标单元格语义类别
@@ -205,16 +205,16 @@ type SheetFillDateUnit uint8
 // SheetSubtotalFunc 表示SUBTOTAL分类汇总聚合函数编号
 type SheetSubtotalFunc int
 
-// PasteSpecialOptions 配置PasteSpecial的内容模式、算术运算、转置与跳过空单元格选项
-type PasteSpecialOptions struct {
+// SheetPasteSpecialOptions 配置PasteSpecial的内容模式、算术运算、转置与跳过空单元格选项
+type SheetPasteSpecialOptions struct {
 	Mode       SheetPasteMode
 	Operation  SheetPasteOp
 	Transpose  bool
 	SkipBlanks bool
 }
 
-// FillSeriesOptions 配置FillSeries的序列类型、日期单位、步长、终止值、按行方向与趋势拟合选项
-type FillSeriesOptions struct {
+// SheetFillSeriesOptions 配置FillSeries的序列类型、日期单位、步长、终止值、按行方向与趋势拟合选项
+type SheetFillSeriesOptions struct {
 	Type     SheetFillType
 	DateUnit SheetFillDateUnit
 	Step     float64
@@ -223,8 +223,8 @@ type FillSeriesOptions struct {
 	Trend    bool
 }
 
-// TextToColumnsOptions 配置TextToColumns的分隔符分列或固定宽度分列选项与目标起始区域
-type TextToColumnsOptions struct {
+// SheetTextToColumnsOptions 配置TextToColumns的分隔符分列或固定宽度分列选项与目标起始区域
+type SheetTextToColumnsOptions struct {
 	FixedWidths          []int
 	Delimiters           string
 	Tab                  bool
@@ -236,8 +236,8 @@ type TextToColumnsOptions struct {
 	Destination          *CellRange
 }
 
-// SubtotalOptions 配置工作表级分类汇总的替换已有汇总、汇总行位置与组间分页符选项
-type SubtotalOptions struct {
+// SheetSubtotalOptions 配置工作表级分类汇总的替换已有汇总、汇总行位置与组间分页符选项
+type SheetSubtotalOptions struct {
 	Replace          bool
 	SummaryBelowData *bool
 	PageBreaks       bool
@@ -512,7 +512,7 @@ func xlsxResetClonedFormulaMeta(c *Cell) {
 	}
 	c.FormulaType = ""
 	c.FormulaRef = ""
-	c.FormulaSharedIdx = -1
+	c.FormulaSharedIndex = -1
 	c.sharedShiftedFormula = ""
 	c.DynamicArray = false
 	c.SpillRef = ""
@@ -2134,7 +2134,7 @@ func (r *CellRange) Resize(rows, cols int) *CellRange {
 }
 
 // End 模拟Excel Ctrl+方向键从区域左上角沿指定方向跳跃至连续数据块或非空边界单元格
-// 入参: dir 跳跃方向(CellRangeDirUp/Down/Left/Right)
+// 入参: dir 跳跃方向(CellRangeDirectionUp/Down/Left/Right)
 // 返回: *CellRange 落点单格CellRange指针
 func (r *CellRange) End(dir CellRangeDirection) *CellRange {
 	if r == nil || r.sheet == nil {
@@ -2143,13 +2143,13 @@ func (r *CellRange) End(dir CellRangeDirection) *CellRange {
 	s := r.sheet
 	dr, dc := 0, 0
 	switch dir {
-	case CellRangeDirUp:
+	case CellRangeDirectionUp:
 		dr = -1
-	case CellRangeDirDown:
+	case CellRangeDirectionDown:
 		dr = 1
-	case CellRangeDirLeft:
+	case CellRangeDirectionLeft:
 		dc = -1
-	case CellRangeDirRight:
+	case CellRangeDirectionRight:
 		dc = 1
 	}
 	maxR := max(s.MaxRow, r.StartRow)
@@ -2577,13 +2577,13 @@ func (r *CellRange) CopyTo(dst *CellRange) error {
 	if r.sheet == dst.sheet {
 		return r.sheet.CopyRange(r.StartRow, r.StartCol, r.EndRow, r.EndCol, dst.StartRow, dst.StartCol)
 	}
-	return r.PasteSpecial(dst, PasteSpecialOptions{Mode: SheetPasteAll})
+	return r.PasteSpecial(dst, SheetPasteSpecialOptions{Mode: SheetPasteAll})
 }
 
 // PasteSpecial 按选择性粘贴选项将当前区域粘贴到目标区域（支持同表与跨表、转置、算术运算与跳过空白）
 // 入参: dst 目标CellRange指针, opts 选择性粘贴配置选项
 // 返回: error 空区域或越界错误
-func (r *CellRange) PasteSpecial(dst *CellRange, opts PasteSpecialOptions) error {
+func (r *CellRange) PasteSpecial(dst *CellRange, opts SheetPasteSpecialOptions) error {
 	if r == nil || r.sheet == nil || dst == nil || dst.sheet == nil {
 		return fmt.Errorf("%w: range", ErrNilArgument)
 	}
@@ -2694,10 +2694,10 @@ func (r *CellRange) PasteSpecial(dst *CellRange, opts PasteSpecialOptions) error
 			var next Cell
 			if res, errCode, okOp := xlsxApplyPasteOp(dc, sc, opts.Operation); okOp {
 				if errCode != "" {
-					next = Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIdx: -1}
+					next = Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIndex: -1}
 				} else {
 					raw := strconv.FormatFloat(res, 'g', 15, 64)
-					next = Cell{Type: CellNumber, Raw: raw, Text: raw, FormulaSharedIdx: -1}
+					next = Cell{Type: CellNumber, Raw: raw, Text: raw, FormulaSharedIndex: -1}
 				}
 			} else {
 				next = xlsxCloneCell(sc)
@@ -2709,12 +2709,12 @@ func (r *CellRange) PasteSpecial(dst *CellRange, opts PasteSpecialOptions) error
 			} else {
 				next.Style = nil
 			}
-			if opts.Mode == SheetPasteValuesAndNumberFormats && sc.Style != nil && (sc.Style.NumFmt != "" || sc.Style.NumFmtID > 0) {
+			if opts.Mode == SheetPasteValuesAndNumberFormats && sc.Style != nil && (sc.Style.NumberFormat != "" || sc.Style.NumberFormatID > 0) {
 				if next.Style == nil {
 					next.Style = &CellStyle{}
 				}
-				next.Style.NumFmt = sc.Style.NumFmt
-				next.Style.NumFmtID = sc.Style.NumFmtID
+				next.Style.NumberFormat = sc.Style.NumberFormat
+				next.Style.NumberFormatID = sc.Style.NumberFormatID
 			}
 			reformatPastedCell(tr, tc, &next)
 			dstSheet.SetCell(tr, tc, next)
@@ -2723,10 +2723,10 @@ func (r *CellRange) PasteSpecial(dst *CellRange, opts PasteSpecialOptions) error
 			if opts.Operation != SheetPasteOpNone && sc.Formula == "" {
 				if res, errCode, okOp := xlsxApplyPasteOp(dc, sc, opts.Operation); okOp {
 					if errCode != "" {
-						next = Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIdx: -1}
+						next = Cell{Type: CellError, Raw: errCode, Text: errCode, FormulaSharedIndex: -1}
 					} else {
 						raw := strconv.FormatFloat(res, 'g', 15, 64)
-						next = Cell{Type: CellNumber, Raw: raw, Text: raw, FormulaSharedIdx: -1}
+						next = Cell{Type: CellNumber, Raw: raw, Text: raw, FormulaSharedIndex: -1}
 					}
 				} else {
 					next = xlsxCloneCell(sc)
@@ -2746,12 +2746,12 @@ func (r *CellRange) PasteSpecial(dst *CellRange, opts PasteSpecialOptions) error
 			} else {
 				next.Style = nil
 			}
-			if opts.Mode == SheetPasteFormulasAndNumberFormats && sc.Style != nil && (sc.Style.NumFmt != "" || sc.Style.NumFmtID > 0) {
+			if opts.Mode == SheetPasteFormulasAndNumberFormats && sc.Style != nil && (sc.Style.NumberFormat != "" || sc.Style.NumberFormatID > 0) {
 				if next.Style == nil {
 					next.Style = &CellStyle{}
 				}
-				next.Style.NumFmt = sc.Style.NumFmt
-				next.Style.NumFmtID = sc.Style.NumFmtID
+				next.Style.NumberFormat = sc.Style.NumberFormat
+				next.Style.NumberFormatID = sc.Style.NumberFormatID
 			}
 			reformatPastedCell(tr, tc, &next)
 			dstSheet.SetCell(tr, tc, next)
@@ -2760,10 +2760,10 @@ func (r *CellRange) PasteSpecial(dst *CellRange, opts PasteSpecialOptions) error
 			if opts.Operation != SheetPasteOpNone && sc.Formula == "" {
 				if res, errCode, okOp := xlsxApplyPasteOp(dc, sc, opts.Operation); okOp {
 					if errCode != "" {
-						next = Cell{Type: CellError, Raw: errCode, Text: errCode, Style: sc.Style.Clone(), FormulaSharedIdx: -1}
+						next = Cell{Type: CellError, Raw: errCode, Text: errCode, Style: sc.Style.Clone(), FormulaSharedIndex: -1}
 					} else {
 						raw := strconv.FormatFloat(res, 'g', 15, 64)
-						next = Cell{Type: CellNumber, Raw: raw, Text: raw, Style: sc.Style.Clone(), FormulaSharedIdx: -1}
+						next = Cell{Type: CellNumber, Raw: raw, Text: raw, Style: sc.Style.Clone(), FormulaSharedIndex: -1}
 					}
 				} else {
 					next = xlsxCloneCell(sc)
@@ -2808,7 +2808,7 @@ func (r *CellRange) PasteSpecial(dst *CellRange, opts PasteSpecialOptions) error
 			}
 			return clearTargets[i].c < clearTargets[j].c
 		})
-		emptyCell := Cell{Type: CellEmpty, FormulaSharedIdx: -1}
+		emptyCell := Cell{Type: CellEmpty, FormulaSharedIndex: -1}
 		for _, t := range clearTargets {
 			di, dj := t.r-dst.StartRow, t.c-dst.StartCol
 			si, sj := di, dj
@@ -2859,7 +2859,7 @@ func (r *CellRange) AutoFill(dst *CellRange, fillType ...SheetFillType) error {
 // FillSeries 按等差、等比或日期步长配置填充当前区域
 // 入参: opts 序列填充配置选项
 // 返回: error 空区域或参数错误
-func (r *CellRange) FillSeries(opts FillSeriesOptions) error {
+func (r *CellRange) FillSeries(opts SheetFillSeriesOptions) error {
 	if r == nil || r.sheet == nil {
 		return fmt.Errorf("%w: range", ErrNilArgument)
 	}
@@ -2879,7 +2879,7 @@ func (r *CellRange) RemoveDuplicates(colIndexes []int, hasHeader bool) (int, err
 // TextToColumns 将当前单列区域按分隔符或固定宽度拆分为多列
 // 入参: opts 分列配置选项
 // 返回: error 空区域错误
-func (r *CellRange) TextToColumns(opts TextToColumnsOptions) error {
+func (r *CellRange) TextToColumns(opts SheetTextToColumnsOptions) error {
 	if r == nil || r.sheet == nil {
 		return fmt.Errorf("%w: range", ErrNilArgument)
 	}
@@ -3020,7 +3020,7 @@ func (wb *Workbook) UpdateNamedStyle(name string, style *CellStyle) error {
 			return false
 		}
 		for i := range a.Stops {
-			if math.Abs(a.Stops[i].Position-b.Stops[i].Position) > 1e-9 || a.Stops[i].Color != b.Stops[i].Color {
+			if math.Abs(a.Stops[i].Offset-b.Stops[i].Offset) > 1e-9 || a.Stops[i].Color != b.Stops[i].Color {
 				return false
 			}
 		}
@@ -3100,8 +3100,8 @@ func (wb *Workbook) UpdateNamedStyle(name string, style *CellStyle) error {
 				if (!cs.Strikeout && (oldSt == nil || !oldSt.Strikeout)) || (oldSt != nil && cs.Strikeout == oldSt.Strikeout) {
 					updated.Strikeout = nsRef.Strikeout
 				}
-				if cs.VertAlign == "" || (oldSt != nil && cs.VertAlign == oldSt.VertAlign) {
-					updated.VertAlign = nsRef.VertAlign
+				if cs.FontBaseline == "" || (oldSt != nil && cs.FontBaseline == oldSt.FontBaseline) {
+					updated.FontBaseline = nsRef.FontBaseline
 				}
 				if cs.FontColor == nil || (oldSt != nil && colorEq(cs.FontColor, oldSt.FontColor)) {
 					updated.FontColor = cloneColorPtr(nsRef.FontColor)
@@ -3124,11 +3124,11 @@ func (wb *Workbook) UpdateNamedStyle(name string, style *CellStyle) error {
 				if cs.GradientFill == nil || (oldSt != nil && gradEq(cs.GradientFill, oldSt.GradientFill)) {
 					updated.GradientFill = cloneGradPtr(nsRef.GradientFill)
 				}
-				if cs.HAlign == "" || (oldSt != nil && strings.EqualFold(cs.HAlign, oldSt.HAlign)) {
-					updated.HAlign = nsRef.HAlign
+				if cs.Align == "" || (oldSt != nil && strings.EqualFold(cs.Align, oldSt.Align)) {
+					updated.Align = nsRef.Align
 				}
-				if cs.VAlign == "" || (oldSt != nil && strings.EqualFold(cs.VAlign, oldSt.VAlign)) {
-					updated.VAlign = nsRef.VAlign
+				if cs.VerticalAlign == "" || (oldSt != nil && strings.EqualFold(cs.VerticalAlign, oldSt.VerticalAlign)) {
+					updated.VerticalAlign = nsRef.VerticalAlign
 				}
 				if (!cs.WrapText && (oldSt == nil || !oldSt.WrapText)) || (oldSt != nil && cs.WrapText == oldSt.WrapText) {
 					updated.WrapText = nsRef.WrapText
@@ -3148,9 +3148,9 @@ func (wb *Workbook) UpdateNamedStyle(name string, style *CellStyle) error {
 				if cs.ReadingOrder == 0 || (oldSt != nil && cs.ReadingOrder == oldSt.ReadingOrder) {
 					updated.ReadingOrder = nsRef.ReadingOrder
 				}
-				if (cs.NumFmt == "" && cs.NumFmtID == 0) || (oldSt != nil && cs.NumFmt == oldSt.NumFmt && cs.NumFmtID == oldSt.NumFmtID) {
-					updated.NumFmt = nsRef.NumFmt
-					updated.NumFmtID = nsRef.NumFmtID
+				if (cs.NumberFormat == "" && cs.NumberFormatID == 0) || (oldSt != nil && cs.NumberFormat == oldSt.NumberFormat && cs.NumberFormatID == oldSt.NumberFormatID) {
+					updated.NumberFormat = nsRef.NumberFormat
+					updated.NumberFormatID = nsRef.NumberFormatID
 				}
 				for bi := 0; bi < 4; bi++ {
 					if cs.Borders[bi] == nil || (oldSt != nil && borderEq(cs.Borders[bi], oldSt.Borders[bi])) {
@@ -3187,8 +3187,8 @@ func (wb *Workbook) UpdateNamedStyle(name string, style *CellStyle) error {
 
 // AddPerson 向工作簿添加现代线程批注作者档案并在ID缺失时自动生成唯一GUID
 // 入参: person 作者档案信息
-// 返回: WorkbookCommentPerson 实际注册后的作者档案
-func (wb *Workbook) AddPerson(person WorkbookCommentPerson) WorkbookCommentPerson {
+// 返回: WorkbookPerson 实际注册后的作者档案
+func (wb *Workbook) AddPerson(person WorkbookPerson) WorkbookPerson {
 	if wb == nil {
 		return person
 	}
@@ -3541,7 +3541,7 @@ func (s *Sheet) CurrentRegion(row, col int) *CellRange {
 // PasteSpecial 在当前工作表内按指定选择性粘贴选项将源区域粘贴至目标区域
 // 入参: src 源零基区域, dst 目标起始零基区域, opts 选择性粘贴配置选项
 // 返回: error 空工作表或越界错误
-func (s *Sheet) PasteSpecial(src, dst CellRange, opts PasteSpecialOptions) error {
+func (s *Sheet) PasteSpecial(src, dst CellRange, opts SheetPasteSpecialOptions) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
 	}
@@ -3666,7 +3666,7 @@ func (s *Sheet) AutoFill(src, dst CellRange, fillType ...SheetFillType) error {
 		var dateTimes []time.Time
 		for _, sc := range seeds {
 			fv, okF := xlsxRangeCellToFloat(sc)
-			isDt := sc.Type == CellDate || (sc.Style != nil && xlsxIsDateFormat(sc.Style.NumFmtID, sc.Style.NumFmt))
+			isDt := sc.Type == CellDate || (sc.Style != nil && xlsxIsDateFormat(sc.Style.NumberFormatID, sc.Style.NumberFormat))
 			if !okF || !isDt {
 				isDateSeed = false
 				break
@@ -3707,12 +3707,12 @@ func (s *Sheet) AutoFill(src, dst CellRange, fillType ...SheetFillType) error {
 				raw := strconv.FormatFloat(serial, 'g', 15, 64)
 				st := baseStyle.Clone()
 				if st == nil {
-					st = &CellStyle{NumFmt: "yyyy-mm-dd"}
-				} else if st.NumFmt == "" && st.NumFmtID == 0 {
-					st.NumFmt = "yyyy-mm-dd"
+					st = &CellStyle{NumberFormat: "yyyy-mm-dd"}
+				} else if st.NumberFormat == "" && st.NumberFormatID == 0 {
+					st.NumberFormat = "yyyy-mm-dd"
 				}
-				txt := xlsxFormatNumberFull(serial, st.NumFmtID, st.NumFmt, date1904, nil).text
-				cell := Cell{Type: CellDate, Raw: raw, Text: txt, Style: st, FormulaSharedIdx: -1}
+				txt := xlsxFormatNumberFull(serial, st.NumberFormatID, st.NumberFormat, date1904, nil).text
+				cell := Cell{Type: CellDate, Raw: raw, Text: txt, Style: st, FormulaSharedIndex: -1}
 				if isRowDir {
 					s.SetCell(baseR, baseC+idx, cell)
 				} else {
@@ -3753,10 +3753,10 @@ func (s *Sheet) AutoFill(src, dst CellRange, fillType ...SheetFillType) error {
 				raw := strconv.FormatFloat(v, 'g', 15, 64)
 				txt := raw
 				st := baseStyle.Clone()
-				if st != nil && (st.NumFmt != "" || st.NumFmtID > 0) {
-					txt = xlsxFormatNumberFull(v, st.NumFmtID, st.NumFmt, date1904, nil).text
+				if st != nil && (st.NumberFormat != "" || st.NumberFormatID > 0) {
+					txt = xlsxFormatNumberFull(v, st.NumberFormatID, st.NumberFormat, date1904, nil).text
 				}
-				cell := Cell{Type: CellNumber, Raw: raw, Text: txt, Style: st, FormulaSharedIdx: -1}
+				cell := Cell{Type: CellNumber, Raw: raw, Text: txt, Style: st, FormulaSharedIndex: -1}
 				if isRowDir {
 					s.SetCell(baseR, baseC+idx, cell)
 				} else {
@@ -3779,7 +3779,7 @@ func (s *Sheet) AutoFill(src, dst CellRange, fillType ...SheetFillType) error {
 			baseStyle := seeds[nSeed-1].Style
 			for idx := nSeed; idx < totalLen; idx++ {
 				txt := lst[(startPos+idx*step)%n]
-				cell := Cell{Type: CellString, Raw: txt, Text: txt, Style: baseStyle.Clone(), FormulaSharedIdx: -1}
+				cell := Cell{Type: CellString, Raw: txt, Text: txt, Style: baseStyle.Clone(), FormulaSharedIndex: -1}
 				if isRowDir {
 					s.SetCell(baseR, baseC+idx, cell)
 				} else {
@@ -3812,7 +3812,7 @@ func (s *Sheet) AutoFill(src, dst CellRange, fillType ...SheetFillType) error {
 				baseStyle := seeds[nSeed-1].Style
 				for idx := nSeed; idx < totalLen; idx++ {
 					txt := xlsxFormatTextSequence(pref0, seqNums[0]+idx*step, w0, suf0)
-					cell := Cell{Type: CellString, Raw: txt, Text: txt, Style: baseStyle.Clone(), FormulaSharedIdx: -1}
+					cell := Cell{Type: CellString, Raw: txt, Text: txt, Style: baseStyle.Clone(), FormulaSharedIndex: -1}
 					if isRowDir {
 						s.SetCell(baseR, baseC+idx, cell)
 					} else {
@@ -3879,7 +3879,7 @@ func (s *Sheet) AutoFill(src, dst CellRange, fillType ...SheetFillType) error {
 // FillSeries 按线性等差、几何等比或日期序列步长配置填充指定区域
 // 入参: rng 待填充零基区域, opts 序列填充选项
 // 返回: error 空工作表或区域越界错误
-func (s *Sheet) FillSeries(rng CellRange, opts FillSeriesOptions) error {
+func (s *Sheet) FillSeries(rng CellRange, opts SheetFillSeriesOptions) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
 	}
@@ -3936,7 +3936,7 @@ func (s *Sheet) FillSeries(rng CellRange, opts FillSeriesOptions) error {
 				if v, ok := xlsxRangeCellToFloat(c); ok && !math.IsNaN(v) && !math.IsInf(v, 0) {
 					if len(xs) == 0 {
 						baseStyle = c.Style
-						if c.Type == CellDate || (c.Style != nil && xlsxIsDateFormat(c.Style.NumFmtID, c.Style.NumFmt)) {
+						if c.Type == CellDate || (c.Style != nil && xlsxIsDateFormat(c.Style.NumberFormatID, c.Style.NumberFormat)) {
 							isDateTrend = true
 						}
 					}
@@ -4001,15 +4001,15 @@ func (s *Sheet) FillSeries(rng CellRange, opts FillSeriesOptions) error {
 				if isDateTrend && !isGrowth {
 					ct = CellDate
 					if st == nil {
-						st = &CellStyle{NumFmt: "yyyy-mm-dd"}
-					} else if st.NumFmt == "" && st.NumFmtID == 0 {
-						st.NumFmt = "yyyy-mm-dd"
+						st = &CellStyle{NumberFormat: "yyyy-mm-dd"}
+					} else if st.NumberFormat == "" && st.NumberFormatID == 0 {
+						st.NumberFormat = "yyyy-mm-dd"
 					}
-					txt = xlsxFormatNumberFull(v, st.NumFmtID, st.NumFmt, date1904, nil).text
-				} else if st != nil && (st.NumFmt != "" || st.NumFmtID > 0) {
-					txt = xlsxFormatNumberFull(v, st.NumFmtID, st.NumFmt, date1904, nil).text
+					txt = xlsxFormatNumberFull(v, st.NumberFormatID, st.NumberFormat, date1904, nil).text
+				} else if st != nil && (st.NumberFormat != "" || st.NumberFormatID > 0) {
+					txt = xlsxFormatNumberFull(v, st.NumberFormatID, st.NumberFormat, date1904, nil).text
 				}
-				s.SetCell(tr, tc, Cell{Type: ct, Raw: raw, Text: txt, Style: st, FormulaSharedIdx: -1})
+				s.SetCell(tr, tc, Cell{Type: ct, Raw: raw, Text: txt, Style: st, FormulaSharedIndex: -1})
 			}
 			return
 		}
@@ -4019,7 +4019,7 @@ func (s *Sheet) FillSeries(rng CellRange, opts FillSeriesOptions) error {
 			return
 		}
 		baseStyle := first.Style
-		isDateCell := isDateMode || first.Type == CellDate || (baseStyle != nil && xlsxIsDateFormat(baseStyle.NumFmtID, baseStyle.NumFmt))
+		isDateCell := isDateMode || first.Type == CellDate || (baseStyle != nil && xlsxIsDateFormat(baseStyle.NumberFormatID, baseStyle.NumberFormat))
 		if isDateCell && isDateMode {
 			startTime := xlsxSerialToTime(startVal, date1904)
 			stepRound := math.Round(step)
@@ -4040,12 +4040,12 @@ func (s *Sheet) FillSeries(rng CellRange, opts FillSeriesOptions) error {
 				raw := strconv.FormatFloat(ser, 'g', 15, 64)
 				st := baseStyle.Clone()
 				if st == nil {
-					st = &CellStyle{NumFmt: "yyyy-mm-dd"}
-				} else if st.NumFmt == "" && st.NumFmtID == 0 {
-					st.NumFmt = "yyyy-mm-dd"
+					st = &CellStyle{NumberFormat: "yyyy-mm-dd"}
+				} else if st.NumberFormat == "" && st.NumberFormatID == 0 {
+					st.NumberFormat = "yyyy-mm-dd"
 				}
-				txt := xlsxFormatNumberFull(ser, st.NumFmtID, st.NumFmt, date1904, nil).text
-				cell := Cell{Type: CellDate, Raw: raw, Text: txt, Style: st, FormulaSharedIdx: -1}
+				txt := xlsxFormatNumberFull(ser, st.NumberFormatID, st.NumberFormat, date1904, nil).text
+				cell := Cell{Type: CellDate, Raw: raw, Text: txt, Style: st, FormulaSharedIndex: -1}
 				if byRow {
 					s.SetCell(baseR, baseC+i, cell)
 				} else {
@@ -4081,10 +4081,10 @@ func (s *Sheet) FillSeries(rng CellRange, opts FillSeriesOptions) error {
 			raw := strconv.FormatFloat(cur, 'g', 15, 64)
 			txt := raw
 			st := baseStyle.Clone()
-			if st != nil && (st.NumFmt != "" || st.NumFmtID > 0) {
-				txt = xlsxFormatNumberFull(cur, st.NumFmtID, st.NumFmt, date1904, nil).text
+			if st != nil && (st.NumberFormat != "" || st.NumberFormatID > 0) {
+				txt = xlsxFormatNumberFull(cur, st.NumberFormatID, st.NumberFormat, date1904, nil).text
 			}
-			cell := Cell{Type: CellNumber, Raw: raw, Text: txt, Style: st, FormulaSharedIdx: -1}
+			cell := Cell{Type: CellNumber, Raw: raw, Text: txt, Style: st, FormulaSharedIndex: -1}
 			if byRow {
 				s.SetCell(baseR, baseC+i, cell)
 			} else {
@@ -4206,7 +4206,7 @@ func (s *Sheet) RemoveDuplicates(rng CellRange, colIndexes []int, hasHeader bool
 // TextToColumns 将单列单元格文本按分隔符模式或固定宽度模式拆分为多列并按类型写入目标区域
 // 入参: colRange 源单列零基区域, opts 分列选项配置
 // 返回: error 空工作表或区域越界错误
-func (s *Sheet) TextToColumns(colRange CellRange, opts TextToColumnsOptions) error {
+func (s *Sheet) TextToColumns(colRange CellRange, opts SheetTextToColumnsOptions) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
 	}
@@ -4596,8 +4596,8 @@ func (s *Sheet) shiftLocalRangeWithSkip(rng CellRange, shiftAxisRow bool, delta,
 		kept := s.DataValidations[:0]
 		for _, dv := range s.DataValidations {
 			rngs := dv.Ranges
-			if len(rngs) == 0 && dv.SqRef != "" {
-				rngs = xlsxParseSqRef(dv.SqRef)
+			if len(rngs) == 0 && dv.RangeRef != "" {
+				rngs = xlsxParseSqRef(dv.RangeRef)
 			}
 			var nextRngs []CellRange
 			for _, rg := range rngs {
@@ -4608,7 +4608,7 @@ func (s *Sheet) shiftLocalRangeWithSkip(rng CellRange, shiftAxisRow bool, delta,
 				continue
 			}
 			dv.Ranges = nextRngs
-			dv.SqRef = xlsxFormatSqRef(nextRngs)
+			dv.RangeRef = xlsxFormatSqRef(nextRngs)
 			if dv.Formula1 != "" {
 				dv.Formula1 = xlsxRewriteFormulaForRangeShiftWithSheetsCtx(dv.Formula1, s.Name, s.Name, sheetNames, rng, shiftAxisRow, delta, rewriteCtx)
 			}
@@ -4623,8 +4623,8 @@ func (s *Sheet) shiftLocalRangeWithSkip(rng CellRange, shiftAxisRow bool, delta,
 		kept := s.ConditionalFormats[:0]
 		for _, cf := range s.ConditionalFormats {
 			rngs := cf.Ranges
-			if len(rngs) == 0 && cf.SqRef != "" {
-				rngs = xlsxParseSqRef(cf.SqRef)
+			if len(rngs) == 0 && cf.RangeRef != "" {
+				rngs = xlsxParseSqRef(cf.RangeRef)
 			}
 			var nextRngs []CellRange
 			for _, rg := range rngs {
@@ -4635,7 +4635,7 @@ func (s *Sheet) shiftLocalRangeWithSkip(rng CellRange, shiftAxisRow bool, delta,
 				continue
 			}
 			cf.Ranges = nextRngs
-			cf.SqRef = xlsxFormatSqRef(nextRngs)
+			cf.RangeRef = xlsxFormatSqRef(nextRngs)
 			for ri := range cf.Rules {
 				for fi := range cf.Rules[ri].Formulas {
 					cf.Rules[ri].Formulas[fi] = xlsxRewriteFormulaForRangeShiftWithSheetsCtx(cf.Rules[ri].Formulas[fi], s.Name, s.Name, sheetNames, rng, shiftAxisRow, delta, rewriteCtx)
@@ -4822,7 +4822,7 @@ func (s *Sheet) DeleteRangeShiftUp(rng CellRange) error {
 // Subtotal 对指定数据区域按分组列值变化自动插入分组小计行与总计行、写入SUBTOTAL公式并建立多级行大纲分组
 // 入参: rng 包含表头的源数据区域, groupByCol 相对rng.StartCol的0基分组列索引, aggFunc SUBTOTAL聚合函数码, totalCols 相对rng.StartCol的0基汇总列索引列表, opts 分类汇总选项
 // 返回: error 空工作表或参数越界错误
-func (s *Sheet) Subtotal(rng CellRange, groupByCol int, aggFunc SheetSubtotalFunc, totalCols []int, opts SubtotalOptions) error {
+func (s *Sheet) Subtotal(rng CellRange, groupByCol int, aggFunc SheetSubtotalFunc, totalCols []int, opts SheetSubtotalOptions) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
 	}
@@ -5772,41 +5772,56 @@ func (s *Sheet) AddCommentMention(row, col int, commentID, personID string, star
 	return fmt.Errorf("%w: threaded comment at (%d,%d)", ErrNotFound, row, col)
 }
 
-// UpdateThreadedComment 编辑指定线程批注的文本内容并自动修正已有Mentions的偏移位置与长度
-// 入参: row 零基行号, col 零基列号, commentID 线程批注ID(空串匹配该格首条线程批注), newText 编辑后的新文本
-// 返回: error 空工作表或目标线程批注未找到错误
-func (s *Sheet) UpdateThreadedComment(row, col int, commentID, newText string) error {
+// UpdateComment 编辑指定批注的文本内容并自动修正已有Mentions的偏移位置与长度
+// 入参: row 零基行号, col 零基列号, commentID 批注ID(空串优先匹配该格首条线程批注，否则匹配首条普通批注), newText 编辑后的新文本
+// 返回: error 空工作表或目标批注未找到错误
+func (s *Sheet) UpdateComment(row, col int, commentID, newText string) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
 	}
+	target := -1
 	for i := range s.Comments {
 		cm := &s.Comments[i]
-		if cm.Row != row || cm.Col != col || !cm.Threaded {
+		if cm.Row != row || cm.Col != col {
 			continue
 		}
-		if commentID != "" && !strings.EqualFold(cm.ID, commentID) {
-			continue
-		}
-		oldText := cm.Text
-		cm.Text = newText
-		if len(cm.Mentions) > 0 {
-			kept := cm.Mentions[:0]
-			for _, mt := range cm.Mentions {
-				ns, nl, ok := xlsxRuneOffsetAdjust(oldText, newText, mt.StartIndex, mt.Length)
-				if ok {
-					mt.StartIndex = ns
-					mt.Length = nl
-					kept = append(kept, mt)
-				}
+		if commentID != "" {
+			if strings.EqualFold(cm.ID, commentID) {
+				target = i
+				break
 			}
-			cm.Mentions = kept
+			continue
 		}
-		if s.wb != nil {
-			s.wb.dirtyData = true
+		if cm.Threaded {
+			target = i
+			break
 		}
-		return nil
+		if target < 0 {
+			target = i
+		}
 	}
-	return fmt.Errorf("%w: threaded comment at (%d,%d)", ErrNotFound, row, col)
+	if target < 0 {
+		return fmt.Errorf("%w: comment at (%d,%d)", ErrNotFound, row, col)
+	}
+	cm := &s.Comments[target]
+	oldText := cm.Text
+	cm.Text = newText
+	if len(cm.Mentions) > 0 {
+		kept := cm.Mentions[:0]
+		for _, mt := range cm.Mentions {
+			ns, nl, ok := xlsxRuneOffsetAdjust(oldText, newText, mt.StartIndex, mt.Length)
+			if ok {
+				mt.StartIndex = ns
+				mt.Length = nl
+				kept = append(kept, mt)
+			}
+		}
+		cm.Mentions = kept
+	}
+	if s.wb != nil {
+		s.wb.dirtyData = true
+	}
+	return nil
 }
 
 // SetRangeHyperlink 为整个矩形单元格区域绑定统一的区域超链接并支持写出与回读
@@ -6127,7 +6142,7 @@ func (s *Sheet) AddPivotChart(anchor SheetChart, pivotTableName string, chartTyp
 		Type: chartType,
 		PivotSource: &ChartPivotSource{
 			Name:             srcName,
-			FmtID:            1,
+			FormatID:         1,
 			ShowFieldButtons: &showBtns,
 		},
 		Series: xlsxExtractPivotChartSeries(ptSheet, pt),
@@ -6814,8 +6829,8 @@ func (s *Sheet) ApplyScenario(name string) error {
 		} else {
 			s.SetCellValue(r, c, ic.Val)
 		}
-		if ic.NumFmt != "" {
-			_ = s.UpdateCellStyle(r, c, &CellStyle{NumFmt: ic.NumFmt})
+		if ic.NumberFormat != "" {
+			_ = s.UpdateCellStyle(r, c, &CellStyle{NumberFormat: ic.NumberFormat})
 		}
 		if s.wb != nil {
 			s.wb.markCellDirty(s, r, c, false)
@@ -6853,12 +6868,12 @@ func (s *Sheet) SetCellRichValue(row, col int, rv *CellRichValue) error {
 		}
 	}
 	cell := Cell{
-		Type:             cellType,
-		Raw:              disp,
-		Text:             disp,
-		Style:            existing.Style.Clone(),
-		RichValue:        cp,
-		FormulaSharedIdx: -1,
+		Type:               cellType,
+		Raw:                disp,
+		Text:               disp,
+		Style:              existing.Style.Clone(),
+		RichValue:          cp,
+		FormulaSharedIndex: -1,
 	}
 	s.SetCell(row, col, cell)
 	return nil

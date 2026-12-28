@@ -233,7 +233,7 @@ type DocumentOverview struct {
 type SearchOptions struct {
 	CaseSensitive bool `json:"caseSensitive,omitempty"`
 	WholeWord     bool `json:"wholeWord,omitempty"`
-	Regex         bool `json:"regex,omitempty"`
+	Regexp        bool `json:"regex,omitempty"`
 	StartPage     int  `json:"startPage,omitempty"`
 	EndPage       int  `json:"endPage,omitempty"`
 	MaxMatches    int  `json:"maxMatches,omitempty"`
@@ -498,19 +498,19 @@ func WithFontCache(cache *FontCache) ReaderOption {
 	}
 }
 
-// WithWarning 配置解析、字体回退与布局过程中的非致命诊断回调函数
+// WithReadWarning 配置解析、字体回退与布局过程中的非致命诊断回调函数
 // 入参: fn 非致命诊断回调函数
 // 返回: ReaderOption 阅读器配置项
-func WithWarning(fn WarningFunc) ReaderOption {
+func WithReadWarning(fn WarningFunc) ReaderOption {
 	return func(c *readerConfig) {
 		c.warning = fn
 	}
 }
 
-// WithStrict 配置是否启用严格OOXML解析校验模式
+// WithStrictValidation 配置是否启用严格OOXML解析校验模式
 // 入参: strict 是否启用严格校验模式
 // 返回: ReaderOption 阅读器配置项
-func WithStrict(strict bool) ReaderOption {
+func WithStrictValidation(strict bool) ReaderOption {
 	return func(c *readerConfig) {
 		c.strict = strict
 	}
@@ -654,18 +654,18 @@ func WithContainerLimits(limits ContainerLimits) ReaderOption {
 	}
 }
 
-// WithReaderTempDir 配置流式打开OOXML文档溢盘时使用的临时文件目录
+// WithReadTempDir 配置流式打开OOXML文档溢盘时使用的临时文件目录
 // 入参: dir 临时文件目录路径
 // 返回: ReaderOption 阅读器配置项
-func WithReaderTempDir(dir string) ReaderOption {
+func WithReadTempDir(dir string) ReaderOption {
 	return func(c *readerConfig) {
 		c.tempDir = dir
 	}
 }
 
-// WithReaderDisableTempFiles 配置流式打开OOXML文档时禁止创建磁盘临时文件并受控使用内存缓冲
+// WithReadDisableTempFiles 配置流式打开OOXML文档时禁止创建磁盘临时文件并受控使用内存缓冲
 // 返回: ReaderOption 阅读器配置项
-func WithReaderDisableTempFiles() ReaderOption {
+func WithReadDisableTempFiles() ReaderOption {
 	return func(c *readerConfig) {
 		c.disableTempFiles = true
 	}
@@ -2267,7 +2267,7 @@ func docxParagraphNonMathTextWithMode(p *WordParagraph, revMode string) (string,
 				visitRuns(r.SDT.Runs)
 				continue
 			}
-			if r.Tab || r.PTab != nil {
+			if r.Tab || r.PosTab != nil {
 				sb.WriteByte('\t')
 			}
 			if r.Text != "" {
@@ -3709,7 +3709,7 @@ func (r *Reader) Search(ctx context.Context, query string, opts ...SearchOptions
 	}
 	var re *regexp.Regexp
 	var qRunes []rune
-	if opt.Regex {
+	if opt.Regexp {
 		pat := query
 		if !opt.CaseSensitive {
 			pat = "(?i)" + pat

@@ -129,8 +129,8 @@ type TimelineTrack struct {
 	BuildParagraphLevel int
 	AnimateBackground   *bool
 	ReverseOrder        bool
-	AdvanceAutoMs       int
-	HasAdvanceAuto      bool
+	AutoAdvanceMs       int
+	HasAutoAdvance      bool
 }
 
 // TimelineClickStep 表示单个点击步进（0为自动进场步，1..N为每次点击触发的并发或顺序轨道组）
@@ -210,10 +210,10 @@ type timelinePathPoly struct {
 	closed bool
 }
 
-// LookupAnimationPreset 按动画类别与预设编号查询内置150+PowerPoint动画预设元数据
+// FindAnimationPreset 按动画类别与预设编号查询内置150+PowerPoint动画预设元数据
 // 入参: effectClass 动画类别(entr/exit/emph/path或其全称), presetID PowerPoint预设编号
 // 返回: AnimationPresetInfo 预设元数据, bool 是否命中内置预设表
-func LookupAnimationPreset(effectClass string, presetID int) (AnimationPresetInfo, bool) {
+func FindAnimationPreset(effectClass string, presetID int) (AnimationPresetInfo, bool) {
 	cls := timelineNormalizeEffectClass(effectClass)
 	if cls == "" || presetID <= 0 {
 		return AnimationPresetInfo{}, false
@@ -303,9 +303,9 @@ func pptxInheritPlaceholderAnimations(animations []SlideAnimation, buildList []S
 				continue
 			}
 			m := el.model
-			if m.ShapeID > 0 && (m.Placeholder != "" || m.PlaceholderIdx != "") {
+			if m.ShapeID > 0 && (m.Placeholder != "" || m.PlaceholderIndex != "") {
 				pt := strings.ToLower(strings.TrimSpace(m.Placeholder))
-				pi := strings.TrimSpace(m.PlaceholderIdx)
+				pi := strings.TrimSpace(m.PlaceholderIndex)
 				if pt != "" && pi != "" {
 					byTypeIdx[pt+"#"+pi] = m.ShapeID
 				}
@@ -407,9 +407,9 @@ func pptxInheritPlaceholderAnimations(animations []SlideAnimation, buildList []S
 			}
 			cp := b
 			cp.ShapeID = dstID
-			if b.AnimBg != nil {
-				v := *b.AnimBg
-				cp.AnimBg = &v
+			if b.AnimateBackground != nil {
+				v := *b.AnimateBackground
+				cp.AnimateBackground = &v
 			}
 			inheritedBlds = append(inheritedBlds, cp)
 			hasOwnBld[dstID] = true
@@ -518,7 +518,7 @@ func CompileSlideTimeline(slide *Slide) *SlideTimeline {
 				presetID = 10
 			}
 		}
-		pInfo, hasPreset := LookupAnimationPreset(cls, presetID)
+		pInfo, hasPreset := FindAnimationPreset(cls, presetID)
 		behKind := pInfo.Kind
 		filter := anim.Filter
 		defDir := pInfo.DefaultDir
@@ -618,8 +618,8 @@ func CompileSlideTimeline(slide *Slide) *SlideTimeline {
 		bldParaLvl := anim.BuildParagraphLevel
 		animBg := anim.AnimateBackground
 		revOrder := anim.ReverseOrder
-		advAutoMs := anim.AdvanceAutoMs
-		hasAdvAuto := anim.HasAdvanceAuto
+		advAutoMs := anim.AutoAdvanceMs
+		hasAdvAuto := anim.HasAutoAdvance
 		if hasBld {
 			if bldLvl == "" {
 				bldLvl = bldEntry.Build
@@ -627,8 +627,8 @@ func CompileSlideTimeline(slide *Slide) *SlideTimeline {
 			if bldParaLvl == 0 {
 				bldParaLvl = bldEntry.BuildLevel
 			}
-			if animBg == nil && bldEntry.AnimBg != nil {
-				v := *bldEntry.AnimBg
+			if animBg == nil && bldEntry.AnimateBackground != nil {
+				v := *bldEntry.AnimateBackground
 				animBg = &v
 			}
 			if !revOrder && bldEntry.Reverse {
@@ -696,8 +696,8 @@ func CompileSlideTimeline(slide *Slide) *SlideTimeline {
 			BuildParagraphLevel: bldParaLvl,
 			AnimateBackground:   animBg,
 			ReverseOrder:        revOrder,
-			AdvanceAutoMs:       advAutoMs,
-			HasAdvanceAuto:      hasAdvAuto,
+			AutoAdvanceMs:       advAutoMs,
+			HasAutoAdvance:      hasAdvAuto,
 		}
 		if anim.TriggerShapeID > 0 {
 			track.TriggerShapeID = strconv.FormatUint(uint64(anim.TriggerShapeID), 10)
@@ -1186,8 +1186,8 @@ func EvaluateSlideTransition(fromScene, toScene *PageScene, tr *SlideTransition,
 	zoomDir := "in"
 	if tr != nil {
 		dir = strings.ToLower(strings.TrimSpace(tr.Direction))
-		if tr.ThruBlk != nil {
-			thruBlk = *tr.ThruBlk
+		if tr.ThroughBlack != nil {
+			thruBlk = *tr.ThroughBlack
 		}
 		if tr.WheelSpokes > 0 {
 			spokes = tr.WheelSpokes

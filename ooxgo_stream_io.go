@@ -3320,7 +3320,7 @@ func (s *ooxmlStreamSink) FinishContext(ctx context.Context) (int64, error) {
 		} else {
 			srcRA = bytes.NewReader(curMem)
 		}
-		editPkg, perr := OpenOPCPackageContext(ctx, srcRA, curSize, WithContainerLimits(postLimits), WithWarning(s.warning))
+		editPkg, perr := OpenOPCPackageContext(ctx, srcRA, curSize, WithContainerLimits(postLimits), WithReadWarning(s.warning))
 		if perr != nil {
 			s.finishErr = perr
 			return s.outCW.n, perr

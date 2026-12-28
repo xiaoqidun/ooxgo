@@ -206,29 +206,29 @@ type OMMLNodeKind string
 
 // OMMLNode 表示用于结构化构造标准OMML数学公式的公开AST节点
 type OMMLNode struct {
-	Kind      OMMLNodeKind `json:"kind"`
-	Text      string       `json:"text,omitempty"`
-	Operator  string       `json:"operator,omitempty"`
-	BeginChar string       `json:"beginChar,omitempty"`
-	EndChar   string       `json:"endChar,omitempty"`
-	SepChar   string       `json:"sepChar,omitempty"`
-	BarType   string       `json:"barType,omitempty"`
-	Sub       *OMMLNode    `json:"sub,omitempty"`
-	Sup       *OMMLNode    `json:"sup,omitempty"`
-	Num       *OMMLNode    `json:"num,omitempty"`
-	Den       *OMMLNode    `json:"den,omitempty"`
-	Deg       *OMMLNode    `json:"deg,omitempty"`
-	Base      *OMMLNode    `json:"base,omitempty"`
-	Children  []OMMLNode   `json:"children,omitempty"`
-	Rows      [][]OMMLNode `json:"rows,omitempty"`
-	Italic    bool         `json:"italic,omitempty"`
-	Bold      bool         `json:"bold,omitempty"`
-	Normal    bool         `json:"normal,omitempty"`
-	Script    string       `json:"script,omitempty"`
-	Hidden    bool         `json:"hidden,omitempty"`
-	ZeroWid   bool         `json:"zeroWid,omitempty"`
-	ZeroAsc   bool         `json:"zeroAsc,omitempty"`
-	ZeroDesc  bool         `json:"zeroDesc,omitempty"`
+	Kind        OMMLNodeKind `json:"kind"`
+	Text        string       `json:"text,omitempty"`
+	Operator    string       `json:"operator,omitempty"`
+	BeginChar   string       `json:"beginChar,omitempty"`
+	EndChar     string       `json:"endChar,omitempty"`
+	SepChar     string       `json:"sepChar,omitempty"`
+	BarType     string       `json:"barType,omitempty"`
+	Sub         *OMMLNode    `json:"sub,omitempty"`
+	Sup         *OMMLNode    `json:"sup,omitempty"`
+	Num         *OMMLNode    `json:"num,omitempty"`
+	Den         *OMMLNode    `json:"den,omitempty"`
+	Deg         *OMMLNode    `json:"deg,omitempty"`
+	Base        *OMMLNode    `json:"base,omitempty"`
+	Children    []OMMLNode   `json:"children,omitempty"`
+	Rows        [][]OMMLNode `json:"rows,omitempty"`
+	Italic      bool         `json:"italic,omitempty"`
+	Bold        bool         `json:"bold,omitempty"`
+	Normal      bool         `json:"normal,omitempty"`
+	Script      string       `json:"script,omitempty"`
+	Hidden      bool         `json:"hidden,omitempty"`
+	ZeroWidth   bool         `json:"zeroWidth,omitempty"`
+	ZeroAscent  bool         `json:"zeroAscent,omitempty"`
+	ZeroDescent bool         `json:"zeroDescent,omitempty"`
 }
 
 // MathFormula 表示可跨DOCX/XLSX/PPTX复用的公开OMML数学公式模型
@@ -287,17 +287,17 @@ type ommlRunProps struct {
 
 // WordMathProperties 表示Word文档settings.xml中<m:mathPr>全局数学公式排版属性
 type WordMathProperties struct {
-	MathFont   string
-	DefJc      string
-	LMargin    float64
-	RMargin    float64
-	BrkBin     string
-	BrkBinSub  string
-	WrapIndent float64
-	WrapRight  bool
-	IntLim     string
-	NaryLim    string
-	SmallFrac  bool
+	MathFont       string
+	DefaultAlign   string
+	LeftMargin     float64
+	RightMargin    float64
+	BreakBinary    string
+	BreakBinarySub string
+	WrapIndent     float64
+	WrapRight      bool
+	IntegralLimit  string
+	NaryLimit      string
+	SmallFrac      bool
 }
 
 // ommlMatrixColSpan 表示矩阵<m:mc>连续列对齐游程配置
@@ -960,9 +960,9 @@ func convertPublicOMMLNode(n *OMMLNode, depth int) (*ommlNode, error) {
 			Kind:     ommlKindPhant,
 			Show:     !n.Hidden,
 			HasShow:  n.Hidden,
-			ZeroWid:  n.ZeroWid,
-			ZeroAsc:  n.ZeroAsc,
-			ZeroDesc: n.ZeroDesc,
+			ZeroWid:  n.ZeroWidth,
+			ZeroAsc:  n.ZeroAscent,
+			ZeroDesc: n.ZeroDescent,
 			Base:     base,
 		}, nil
 	case OMMLNodeBreak:
@@ -1094,19 +1094,19 @@ func ParseOMMLPropertiesXML(data []byte) (*WordMathProperties, error) {
 							case "mathFont":
 								p.MathFont = ommlAttrVal(sc)
 							case "defJc":
-								p.DefJc = ommlAttrVal(sc)
+								p.DefaultAlign = ommlAttrVal(sc)
 							case "lMargin":
 								if v, ok := parseOMMLFiniteFloat(ommlAttrVal(sc)); ok && v >= 0 {
-									p.LMargin = twipsToPt(v)
+									p.LeftMargin = twipsToPt(v)
 								}
 							case "rMargin":
 								if v, ok := parseOMMLFiniteFloat(ommlAttrVal(sc)); ok && v >= 0 {
-									p.RMargin = twipsToPt(v)
+									p.RightMargin = twipsToPt(v)
 								}
 							case "brkBin":
-								p.BrkBin = ommlAttrVal(sc)
+								p.BreakBinary = ommlAttrVal(sc)
 							case "brkBinSub":
-								p.BrkBinSub = ommlAttrVal(sc)
+								p.BreakBinarySub = ommlAttrVal(sc)
 							case "wrapIndent":
 								if v, ok := parseOMMLFiniteFloat(ommlAttrVal(sc)); ok && v >= 0 {
 									p.WrapIndent = twipsToPt(v)
@@ -1114,9 +1114,9 @@ func ParseOMMLPropertiesXML(data []byte) (*WordMathProperties, error) {
 							case "wrapRight":
 								p.WrapRight = ommlAttrBool(sc)
 							case "intLim":
-								p.IntLim = ommlAttrVal(sc)
+								p.IntegralLimit = ommlAttrVal(sc)
 							case "naryLim":
-								p.NaryLim = ommlAttrVal(sc)
+								p.NaryLimit = ommlAttrVal(sc)
 							case "smallFrac":
 								p.SmallFrac = ommlAttrBool(sc)
 							}
@@ -1148,23 +1148,23 @@ func MarshalOMMLPropertiesXML(props *WordMathProperties) []byte {
 	if props.MathFont != "" {
 		buf = appendOMMLValTag(buf, "m:mathFont", props.MathFont)
 	}
-	if props.BrkBin != "" {
-		buf = appendOMMLValTag(buf, "m:brkBin", props.BrkBin)
+	if props.BreakBinary != "" {
+		buf = appendOMMLValTag(buf, "m:brkBin", props.BreakBinary)
 	}
-	if props.BrkBinSub != "" {
-		buf = appendOMMLValTag(buf, "m:brkBinSub", props.BrkBinSub)
+	if props.BreakBinarySub != "" {
+		buf = appendOMMLValTag(buf, "m:brkBinSub", props.BreakBinarySub)
 	}
 	if props.SmallFrac {
 		buf = appendOMMLBoolTag(buf, "m:smallFrac", true)
 	}
-	if props.LMargin > 0 && isFiniteFloat(props.LMargin) {
-		buf = appendOMMLValTag(buf, "m:lMargin", strconv.FormatInt(scaleFloatToInt64Sat(props.LMargin, twipsPerPt), 10))
+	if props.LeftMargin > 0 && isFiniteFloat(props.LeftMargin) {
+		buf = appendOMMLValTag(buf, "m:lMargin", strconv.FormatInt(scaleFloatToInt64Sat(props.LeftMargin, twipsPerPt), 10))
 	}
-	if props.RMargin > 0 && isFiniteFloat(props.RMargin) {
-		buf = appendOMMLValTag(buf, "m:rMargin", strconv.FormatInt(scaleFloatToInt64Sat(props.RMargin, twipsPerPt), 10))
+	if props.RightMargin > 0 && isFiniteFloat(props.RightMargin) {
+		buf = appendOMMLValTag(buf, "m:rMargin", strconv.FormatInt(scaleFloatToInt64Sat(props.RightMargin, twipsPerPt), 10))
 	}
-	if props.DefJc != "" {
-		buf = appendOMMLValTag(buf, "m:defJc", props.DefJc)
+	if props.DefaultAlign != "" {
+		buf = appendOMMLValTag(buf, "m:defJc", props.DefaultAlign)
 	}
 	if props.WrapRight {
 		buf = appendOMMLBoolTag(buf, "m:wrapRight", true)
@@ -1172,11 +1172,11 @@ func MarshalOMMLPropertiesXML(props *WordMathProperties) []byte {
 	if props.WrapIndent > 0 && isFiniteFloat(props.WrapIndent) {
 		buf = appendOMMLValTag(buf, "m:wrapIndent", strconv.FormatInt(scaleFloatToInt64Sat(props.WrapIndent, twipsPerPt), 10))
 	}
-	if props.IntLim != "" {
-		buf = appendOMMLValTag(buf, "m:intLim", props.IntLim)
+	if props.IntegralLimit != "" {
+		buf = appendOMMLValTag(buf, "m:intLim", props.IntegralLimit)
 	}
-	if props.NaryLim != "" {
-		buf = appendOMMLValTag(buf, "m:naryLim", props.NaryLim)
+	if props.NaryLimit != "" {
+		buf = appendOMMLValTag(buf, "m:naryLim", props.NaryLimit)
 	}
 	return append(buf, `</m:mathPr>`...)
 }
@@ -4593,11 +4593,11 @@ func wrapOMMLMathLine(node *ommlNode, ctx ommlLayoutCtx, maxWidth, contAvailW fl
 	brkBin := "before"
 	brkBinSub := "--"
 	if ctx.props != nil {
-		if ctx.props.BrkBin != "" {
-			brkBin = ctx.props.BrkBin
+		if ctx.props.BreakBinary != "" {
+			brkBin = ctx.props.BreakBinary
 		}
-		if ctx.props.BrkBinSub != "" {
-			brkBinSub = ctx.props.BrkBinSub
+		if ctx.props.BreakBinarySub != "" {
+			brkBinSub = ctx.props.BreakBinarySub
 		}
 	}
 	var lines []ommlWrappedLine
@@ -4798,8 +4798,8 @@ func layoutOMMLMathPara(node *ommlNode, ctx ommlLayoutCtx) ommlBoxLayout {
 // 返回: string 归一化后的对齐模式(left/right/center)
 func ommlResolveParaJC(node *ommlNode, props *WordMathProperties) string {
 	jc := node.JC
-	if !node.HasJC && props != nil && props.DefJc != "" {
-		jc = props.DefJc
+	if !node.HasJC && props != nil && props.DefaultAlign != "" {
+		jc = props.DefaultAlign
 	}
 	switch jc {
 	case "left", "right":
@@ -4924,8 +4924,8 @@ func layoutOMMLMathParaLines(node *ommlNode, fonts *fontCatalog, fontSize float6
 	lOff := 0.0
 	effMaxW := maxWidth
 	if props != nil && effMaxW > 0 {
-		lM := math.Max(props.LMargin, 0)
-		rM := math.Max(props.RMargin, 0)
+		lM := math.Max(props.LeftMargin, 0)
+		rM := math.Max(props.RightMargin, 0)
 		if effMaxW > lM+rM+fontSize {
 			lOff = lM
 			effMaxW -= lM + rM
@@ -6383,9 +6383,9 @@ func layoutOMMLNary(n *ommlNode, ctx ommlLayoutCtx) ommlBoxLayout {
 	limLoc := n.LimLoc
 	if limLoc == "" && ctx.props != nil {
 		if isInt {
-			limLoc = ctx.props.IntLim
+			limLoc = ctx.props.IntegralLimit
 		} else {
-			limLoc = ctx.props.NaryLim
+			limLoc = ctx.props.NaryLimit
 		}
 	}
 	if limLoc == "" {

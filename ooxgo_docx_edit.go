@@ -76,7 +76,7 @@ type WordCombineOptions struct {
 type WordFindOptions struct {
 	CaseSensitive bool
 	WholeWord     bool
-	UseRegexp     bool
+	Regexp        bool
 	UseWildcards  bool
 	StyleID       string
 	Color         *gfxgo.Color
@@ -1225,21 +1225,21 @@ func docxBuildWatermarkBlock(sec *WordSection, opts WordWatermarkOptions) WordBl
 		img.Wrap = "none"
 		img.Alt = "WordPictureWatermark"
 		img.Anchor = &WordAnchor{
-			RelFromH:       "margin",
-			RelFromV:       "margin",
-			AlignH:         "center",
-			AlignV:         "center",
-			BehindDoc:      true,
-			AllowOverlap:   true,
-			LayoutInCell:   true,
-			RelativeHeight: 251657216,
+			RelFromH:        "margin",
+			RelFromV:        "margin",
+			HorizontalAlign: "center",
+			VerticalAlign:   "center",
+			BehindDoc:       true,
+			AllowOverlap:    true,
+			LayoutInCell:    true,
+			RelativeHeight:  251657216,
 		}
 		if opts.Washout {
 			if img.ImageEffects == nil {
 				img.ImageEffects = &SceneImageEffects{}
 			}
 			img.ImageEffects.Luminance = 0.70
-			img.ImageEffects.Contrast = -0.70
+			img.ImageEffects.LuminanceContrast = -0.70
 		}
 		if opts.Opacity > 0 && opts.Opacity < 0.999 {
 			if img.ImageEffects == nil {
@@ -1405,7 +1405,7 @@ func docxParseWatermarkFromBlocks(blocks []WordBlock) *WordWatermarkOptions {
 			Image: docxCloneImage(first.Image),
 		}
 		if first.Image.ImageEffects != nil {
-			if first.Image.ImageEffects.Luminance > 0.5 && first.Image.ImageEffects.Contrast < -0.5 {
+			if first.Image.ImageEffects.Luminance > 0.5 && first.Image.ImageEffects.LuminanceContrast < -0.5 {
 				opt.Washout = true
 			}
 			if first.Image.ImageEffects.HasAlphaMod {
@@ -1577,7 +1577,7 @@ func docxReplaceRunSpanRegexpTracked(runs []WordRun, re *regexp.Regexp, repl, au
 func docxReplaceBlocksRegexpTracked(blocks []WordBlock, re *regexp.Regexp, repl, author, date string, nextID *int) int {
 	total := 0
 	isTextRun := func(r WordRun) bool {
-		return r.Image == nil && r.Shape == nil && r.Math == nil && r.Ruby == nil && r.Chart == nil && r.SmartArt == nil && r.VML == nil && r.Control == nil && r.SignatureLine == nil && r.SDT == nil && r.FormField == nil && !r.Tab && r.PTab == nil && !r.Break && !r.PageBreak && !r.ColumnBreak && r.FootnoteID == 0 && r.EndnoteID == 0
+		return r.Image == nil && r.Shape == nil && r.Math == nil && r.Ruby == nil && r.Chart == nil && r.SmartArt == nil && r.VML == nil && r.Control == nil && r.SignatureLine == nil && r.SDT == nil && r.FormField == nil && !r.Tab && r.PosTab == nil && !r.Break && !r.PageBreak && !r.ColumnBreak && r.FootnoteID == 0 && r.EndnoteID == 0
 	}
 	for i := range blocks {
 		if blocks[i].Paragraph != nil {
@@ -1683,7 +1683,7 @@ func docxCompileFindRegexp(query string, opts WordFindOptions) (*regexp.Regexp, 
 	expr := query
 	if opts.UseWildcards {
 		expr = docxWildcardToRegexp(query)
-	} else if !opts.UseRegexp {
+	} else if !opts.Regexp {
 		expr = regexp.QuoteMeta(query)
 	}
 	if !opts.CaseSensitive {
@@ -1839,7 +1839,7 @@ func docxDistributeSplitRunPayload(orig WordRun, parts []*WordRun) {
 			docxStripRunSuffixObjects(parts[i])
 		}
 		parts[i].MoveRanges = nil
-		parts[i].PermRanges = nil
+		parts[i].EditableRanges = nil
 	}
 	for _, mr := range orig.MoveRanges {
 		if mr.End {
@@ -1848,11 +1848,11 @@ func docxDistributeSplitRunPayload(orig WordRun, parts []*WordRun) {
 			parts[0].MoveRanges = append(parts[0].MoveRanges, mr)
 		}
 	}
-	for _, pr := range orig.PermRanges {
+	for _, pr := range orig.EditableRanges {
 		if pr.End {
-			parts[last].PermRanges = append(parts[last].PermRanges, pr)
+			parts[last].EditableRanges = append(parts[last].EditableRanges, pr)
 		} else {
-			parts[0].PermRanges = append(parts[0].PermRanges, pr)
+			parts[0].EditableRanges = append(parts[0].EditableRanges, pr)
 		}
 	}
 }
@@ -1861,7 +1861,7 @@ func docxDistributeSplitRunPayload(orig WordRun, parts []*WordRun) {
 // 入参: r 待检测WordRun
 // 返回: bool 是否含非文本对象
 func docxRunHasNonTextObject(r WordRun) bool {
-	return r.Tab || r.PTab != nil || r.Break || r.PageBreak || r.ColumnBreak ||
+	return r.Tab || r.PosTab != nil || r.Break || r.PageBreak || r.ColumnBreak ||
 		r.Image != nil || r.Shape != nil || r.Math != nil || r.Ruby != nil ||
 		r.Chart != nil || r.SmartArt != nil || r.VML != nil || r.SDT != nil ||
 		r.FormField != nil || r.Control != nil || r.SignatureLine != nil ||
@@ -2010,14 +2010,14 @@ func docxSplitParaRunsAtRuneOffsets(p *WordParagraph, startOff, endOff int) (int
 // 返回: bool 是否可合并
 func docxRunsCanMerge(a, b WordRun) bool {
 	isPlain := func(r WordRun) bool {
-		return !r.Tab && r.PTab == nil && !r.Break && !r.PageBreak && !r.ColumnBreak &&
+		return !r.Tab && r.PosTab == nil && !r.Break && !r.PageBreak && !r.ColumnBreak &&
 			r.Image == nil && r.Shape == nil && r.Math == nil && r.Ruby == nil &&
 			r.Chart == nil && r.SmartArt == nil && r.VML == nil && r.SDT == nil &&
 			r.FormField == nil && r.Control == nil && r.SignatureLine == nil &&
 			r.FootnoteID == 0 && r.EndnoteID == 0 && !r.IsFootnoteRef && !r.IsEndnoteRef &&
 			r.FieldInstr == "" && !r.DeletedFieldInstr && r.tocFieldRole == "" && !r.pointBookmark &&
 			len(r.IfTrueRuns) == 0 && len(r.IfFalseRuns) == 0 &&
-			len(r.MoveRanges) == 0 && len(r.PermRanges) == 0 &&
+			len(r.MoveRanges) == 0 && len(r.EditableRanges) == 0 &&
 			r.AdvanceX == 0 && r.AdvanceY == 0
 	}
 	if !isPlain(a) || !isPlain(b) {
@@ -2030,8 +2030,8 @@ func docxRunsCanMerge(a, b WordRun) bool {
 		a.Color != b.Color || a.ColorAuto != b.ColorAuto ||
 		a.ThemeColor != b.ThemeColor || a.ThemeTint != b.ThemeTint || a.ThemeShade != b.ThemeShade ||
 		!docxSameHyperlinkRun(a, b) || a.Lang != b.Lang ||
-		a.FontAscii != b.FontAscii || a.FontHAnsi != b.FontHAnsi || a.FontEastAsia != b.FontEastAsia || a.FontCS != b.FontCS ||
-		a.FontAsciiTheme != b.FontAsciiTheme || a.FontHAnsiTheme != b.FontHAnsiTheme || a.FontEastAsiaTheme != b.FontEastAsiaTheme || a.FontCSTheme != b.FontCSTheme ||
+		a.FontASCII != b.FontASCII || a.FontHAnsi != b.FontHAnsi || a.FontEastAsia != b.FontEastAsia || a.FontCS != b.FontCS ||
+		a.FontASCIITheme != b.FontASCIITheme || a.FontHAnsiTheme != b.FontHAnsiTheme || a.FontEastAsiaTheme != b.FontEastAsiaTheme || a.FontCSTheme != b.FontCSTheme ||
 		a.EmphasisMark != b.EmphasisMark || math.Abs(a.CharSpacing-b.CharSpacing) > 0.01 || a.CharScaleX != b.CharScaleX ||
 		a.Position != b.Position || a.Kern != b.Kern || a.FitText != b.FitText || a.FitTextID != b.FitTextID ||
 		a.Caps != b.Caps || a.SmallCaps != b.SmallCaps || a.Hidden != b.Hidden || a.WebHidden != b.WebHidden ||
@@ -2404,7 +2404,7 @@ func docxDiffTablesWithOptions(oldTbl, newTbl *WordTable, author, date string, n
 		for ci := 0; ci < maxC; ci++ {
 			if ci < len(rA.Cells) && ci < len(rB.Cells) {
 				c := docxCloneTableCell(rB.Cells[ci])
-				if opt.CompareFormatting && (rA.Cells[ci].VAlign != rB.Cells[ci].VAlign || (rA.Cells[ci].Shading == nil) != (rB.Cells[ci].Shading == nil) || (rA.Cells[ci].Shading != nil && formatHexRGB(*rA.Cells[ci].Shading) != formatHexRGB(*rB.Cells[ci].Shading))) {
+				if opt.CompareFormatting && (rA.Cells[ci].VerticalAlign != rB.Cells[ci].VerticalAlign || (rA.Cells[ci].Shading == nil) != (rB.Cells[ci].Shading == nil) || (rA.Cells[ci].Shading != nil && formatHexRGB(*rA.Cells[ci].Shading) != formatHexRGB(*rB.Cells[ci].Shading))) {
 					id := *nextID
 					*nextID++
 					prevC := docxCloneTableCell(rA.Cells[ci])
@@ -2933,8 +2933,8 @@ func docxRewriteDocStyleRefs(d *WordDocument, remap map[string]string) int {
 	}
 	for i := range d.Lists {
 		for li := range d.Lists[i].Levels {
-			if nv, ok := lookup(d.Lists[i].Levels[li].PStyle); ok {
-				d.Lists[i].Levels[li].PStyle = nv
+			if nv, ok := lookup(d.Lists[i].Levels[li].ParagraphStyleID); ok {
+				d.Lists[i].Levels[li].ParagraphStyleID = nv
 				count++
 			}
 		}
@@ -3467,7 +3467,7 @@ func docxWalkAllDocBlockSlices(d *WordDocument, fn func(blks *[]WordBlock) bool)
 			return true
 		}
 	}
-	for _, extra := range []*[]WordBlock{&d.FootnoteSeparator, &d.FootnoteContSeparator, &d.FootnoteContNotice, &d.EndnoteSeparator, &d.EndnoteContSeparator, &d.EndnoteContNotice} {
+	for _, extra := range []*[]WordBlock{&d.FootnoteSeparator, &d.FootnoteContinuationSeparator, &d.FootnoteContinuationNotice, &d.EndnoteSeparator, &d.EndnoteContinuationSeparator, &d.EndnoteContinuationNotice} {
 		if len(*extra) > 0 && fn(extra) {
 			return true
 		}
@@ -3977,7 +3977,7 @@ func docxRefreshBlocksListLabels(blks []WordBlock, listByID map[int]*WordListDef
 				}
 			}
 			var label, fullLabel string
-			if lvl.PicBullet != nil && (lvl.Format == "" || lvl.Format == "bullet") {
+			if lvl.PictureBullet != nil && (lvl.Format == "" || lvl.Format == "bullet") {
 				label = ""
 			} else if lvl.Format == "bullet" {
 				label = docxNormalizeBullet(lvl.Text, lvl.FontFamily)
@@ -4475,11 +4475,11 @@ func (r *WordRun) SetFontFamily(family string) *WordRun {
 		return nil
 	}
 	r.FontFamily = family
-	r.FontAscii = family
+	r.FontASCII = family
 	r.FontHAnsi = family
 	r.FontEastAsia = family
 	r.FontCS = family
-	r.FontAsciiTheme = ""
+	r.FontASCIITheme = ""
 	r.FontHAnsiTheme = ""
 	r.FontEastAsiaTheme = ""
 	r.FontCSTheme = ""
@@ -4688,11 +4688,11 @@ func (r *WordRun) ClearFormatting() *WordRun {
 	r.ShadingPaint = nil
 	r.UnderlineStyle = ""
 	r.UnderlineColor = nil
-	r.FontAscii = ""
+	r.FontASCII = ""
 	r.FontHAnsi = ""
 	r.FontEastAsia = ""
 	r.FontCS = ""
-	r.FontAsciiTheme = ""
+	r.FontASCIITheme = ""
 	r.FontHAnsiTheme = ""
 	r.FontEastAsiaTheme = ""
 	r.FontCSTheme = ""
@@ -4809,7 +4809,7 @@ func (p *WordParagraph) SetText(text string) *WordParagraph {
 		base.SDT = nil
 		base.FormField = nil
 		base.Tab = false
-		base.PTab = nil
+		base.PosTab = nil
 		base.Break = false
 		base.PageBreak = false
 		base.ColumnBreak = false
@@ -4836,10 +4836,10 @@ func (p *WordParagraph) AddTab() *WordRun {
 	return &p.Runs[len(p.Runs)-1]
 }
 
-// AddPTab 向段落末尾追加绝对定位制表符<w:ptab> Run并返回其指针
+// AddPosTab 向段落末尾追加绝对定位制表符<w:ptab> Run并返回其指针
 // 入参: align 对齐方式（"left"/"center"/"right"，默认"right"）, relativeTo 相对基准（"margin"/"indent"，默认"margin"）, leader 前导符（"none"/"dot"/"hyphen"/"underscore"）
 // 返回: *WordRun 新追加的PTab Run指针
-func (p *WordParagraph) AddPTab(align, relativeTo, leader string) *WordRun {
+func (p *WordParagraph) AddPosTab(align, relativeTo, leader string) *WordRun {
 	if p == nil {
 		return nil
 	}
@@ -4852,7 +4852,7 @@ func (p *WordParagraph) AddPTab(align, relativeTo, leader string) *WordRun {
 	if strings.TrimSpace(leader) == "" {
 		leader = "none"
 	}
-	p.Runs = append(p.Runs, WordRun{PTab: &WordPosTab{Align: align, RelativeTo: relativeTo, Leader: leader}})
+	p.Runs = append(p.Runs, WordRun{PosTab: &WordPosTab{Align: align, RelativeTo: relativeTo, Leader: leader}})
 	return &p.Runs[len(p.Runs)-1]
 }
 
@@ -5005,7 +5005,7 @@ func (p *WordParagraph) AddRuby(base, ruby string, opts ...WordRubyOptions) *Wor
 	}
 	rb := &WordRuby{
 		Base:     []WordRun{{Text: base, FontSize: baseSize}},
-		RT:       []WordRun{{Text: ruby, FontSize: rubySize}},
+		RubyText: []WordRun{{Text: ruby, FontSize: rubySize}},
 		Align:    align,
 		FontSize: rubySize,
 		BaseSize: baseSize,
@@ -5120,7 +5120,7 @@ func (p *WordParagraph) ClearFormatting() *WordParagraph {
 	p.ExplicitOutlineLevel = false
 	p.Align = ""
 	p.ExplicitAlign = false
-	p.TextVAlign = ""
+	p.TextVerticalAlign = ""
 	p.SpaceBefore = 0
 	p.SpaceAfter = 0
 	p.SpaceBeforeLines = 0
@@ -8356,14 +8356,14 @@ func (d *WordDocument) AllBookmarks() []WordBookmark {
 }
 
 // EditableRanges 返回文档中全部<w:permStart>可编辑权限区域列表
-// 返回: []WordPermRange 可编辑权限范围切片
-func (d *WordDocument) EditableRanges() []WordPermRange {
+// 返回: []WordEditableRange 可编辑权限范围切片
+func (d *WordDocument) EditableRanges() []WordEditableRange {
 	if d == nil {
 		return nil
 	}
 	seen := make(map[int]bool)
-	var out []WordPermRange
-	add := func(pr WordPermRange) {
+	var out []WordEditableRange
+	add := func(pr WordEditableRange) {
 		if pr.End || seen[pr.ID] {
 			return
 		}
@@ -8372,11 +8372,11 @@ func (d *WordDocument) EditableRanges() []WordPermRange {
 	}
 	d.Walk(func(node WordNode) bool {
 		if node.Kind == "paragraph" && node.Paragraph != nil {
-			for _, pr := range node.Paragraph.PermRanges {
+			for _, pr := range node.Paragraph.EditableRanges {
 				add(pr)
 			}
 		} else if node.Kind == "run" && node.Run != nil {
-			for _, pr := range node.Run.PermRanges {
+			for _, pr := range node.Run.EditableRanges {
 				add(pr)
 			}
 		}
@@ -9235,8 +9235,8 @@ func (d *WordDocument) ResolveEffectiveStyle(para *WordParagraph, run *WordRun) 
 		if src.FontFamily != "" {
 			dst.FontFamily = src.FontFamily
 		}
-		if src.FontAscii != "" {
-			dst.FontAscii = src.FontAscii
+		if src.FontASCII != "" {
+			dst.FontASCII = src.FontASCII
 		}
 		if src.FontHAnsi != "" {
 			dst.FontHAnsi = src.FontHAnsi
@@ -10554,32 +10554,32 @@ func (d *WordDocument) AddEditableRange(edGrp, ed string, startPara *WordParagra
 		}
 	}
 	permID := maxID + 1
-	startPR := WordPermRange{ID: permID, EdGrp: strings.TrimSpace(edGrp), Ed: strings.TrimSpace(ed), End: false}
+	startPR := WordEditableRange{ID: permID, EditorGroup: strings.TrimSpace(edGrp), Editor: strings.TrimSpace(ed), End: false}
 	if len(colSpan) >= 1 {
 		startPR.ColFirst = colSpan[0]
 	}
 	if len(colSpan) >= 2 {
 		startPR.ColLast = colSpan[1]
 	}
-	endPR := WordPermRange{ID: permID, End: true}
+	endPR := WordEditableRange{ID: permID, End: true}
 	if startPara == endPara {
 		rsIdx, reIdx, err := docxSplitParaRunsAtRuneOffsets(startPara, startOffset, endOffset)
 		if err != nil {
 			return 0, err
 		}
 		if len(startPara.Runs) == 0 {
-			startPara.PermRanges = append(startPara.PermRanges, startPR, endPR)
+			startPara.EditableRanges = append(startPara.EditableRanges, startPR, endPR)
 			return permID, nil
 		}
 		if reIdx > rsIdx {
-			startPara.Runs[rsIdx].PermRanges = append([]WordPermRange{startPR}, startPara.Runs[rsIdx].PermRanges...)
+			startPara.Runs[rsIdx].EditableRanges = append([]WordEditableRange{startPR}, startPara.Runs[rsIdx].EditableRanges...)
 			if reIdx < len(startPara.Runs) {
-				startPara.Runs[reIdx].PermRanges = append([]WordPermRange{endPR}, startPara.Runs[reIdx].PermRanges...)
+				startPara.Runs[reIdx].EditableRanges = append([]WordEditableRange{endPR}, startPara.Runs[reIdx].EditableRanges...)
 			} else {
-				startPara.Runs = append(startPara.Runs, WordRun{PermRanges: []WordPermRange{endPR}})
+				startPara.Runs = append(startPara.Runs, WordRun{EditableRanges: []WordEditableRange{endPR}})
 			}
 		} else {
-			startPara.PermRanges = append(startPara.PermRanges, startPR, endPR)
+			startPara.EditableRanges = append(startPara.EditableRanges, startPR, endPR)
 		}
 		return permID, nil
 	}
@@ -10592,14 +10592,14 @@ func (d *WordDocument) AddEditableRange(edGrp, ed string, startPara *WordParagra
 		return 0, err
 	}
 	if sIdx < len(startPara.Runs) {
-		startPara.Runs[sIdx].PermRanges = append([]WordPermRange{startPR}, startPara.Runs[sIdx].PermRanges...)
+		startPara.Runs[sIdx].EditableRanges = append([]WordEditableRange{startPR}, startPara.Runs[sIdx].EditableRanges...)
 	} else {
-		startPara.Runs = append(startPara.Runs, WordRun{PermRanges: []WordPermRange{startPR}})
+		startPara.Runs = append(startPara.Runs, WordRun{EditableRanges: []WordEditableRange{startPR}})
 	}
 	if eIdx < len(endPara.Runs) {
-		endPara.Runs[eIdx].PermRanges = append([]WordPermRange{endPR}, endPara.Runs[eIdx].PermRanges...)
+		endPara.Runs[eIdx].EditableRanges = append([]WordEditableRange{endPR}, endPara.Runs[eIdx].EditableRanges...)
 	} else {
-		endPara.Runs = append(endPara.Runs, WordRun{PermRanges: []WordPermRange{endPR}})
+		endPara.Runs = append(endPara.Runs, WordRun{EditableRanges: []WordEditableRange{endPR}})
 	}
 	return permID, nil
 }
@@ -10612,7 +10612,7 @@ func (d *WordDocument) DeleteEditableRange(id int) error {
 		return ErrNilArgument
 	}
 	found := false
-	strip := func(list []WordPermRange) []WordPermRange {
+	strip := func(list []WordEditableRange) []WordEditableRange {
 		if len(list) == 0 {
 			return list
 		}
@@ -10628,9 +10628,9 @@ func (d *WordDocument) DeleteEditableRange(id int) error {
 	}
 	d.Walk(func(node WordNode) bool {
 		if node.Kind == "paragraph" && node.Paragraph != nil {
-			node.Paragraph.PermRanges = strip(node.Paragraph.PermRanges)
+			node.Paragraph.EditableRanges = strip(node.Paragraph.EditableRanges)
 		} else if node.Kind == "run" && node.Run != nil {
-			node.Run.PermRanges = strip(node.Run.PermRanges)
+			node.Run.EditableRanges = strip(node.Run.EditableRanges)
 		}
 		return true
 	})
@@ -10998,7 +10998,7 @@ func (d *WordDocument) FindTextRegexp(re *regexp.Regexp) []WordTextMatch {
 	var out []WordTextMatch
 	d.Walk(func(node WordNode) bool {
 		if node.Kind == "paragraph" && node.Paragraph != nil {
-			out = append(out, docxFindInParagraphWithOptions(node.Paragraph, re, WordFindOptions{UseRegexp: true}, node.SectionIndex, node.BlockIndex, node.Location)...)
+			out = append(out, docxFindInParagraphWithOptions(node.Paragraph, re, WordFindOptions{Regexp: true}, node.SectionIndex, node.BlockIndex, node.Location)...)
 		}
 		return true
 	})
@@ -11979,7 +11979,7 @@ func (c *WordTableCell) SetVAlign(vAlign string) *WordTableCell {
 	if c == nil {
 		return nil
 	}
-	c.VAlign = strings.TrimSpace(vAlign)
+	c.VerticalAlign = strings.TrimSpace(vAlign)
 	return c
 }
 
@@ -12685,9 +12685,9 @@ func (d *WordDocument) CrossReferences() []WordCrossReference {
 	return out
 }
 
-// RecalculateTableFormulas 按依赖拓扑序重新计算文档内全部表格公式域并回填显示文本，返回参与重算的表格公式数量
+// EvaluateTableFormulas 按依赖拓扑序重新计算文档内全部表格公式域并回填显示文本，返回参与重算的表格公式数量
 // 返回: int 重算的表格公式域数量
-func (d *WordDocument) RecalculateTableFormulas() int {
+func (d *WordDocument) EvaluateTableFormulas() int {
 	if d == nil {
 		return 0
 	}
@@ -12861,7 +12861,7 @@ func (d *WordDocument) RecalculateTableFormulas() int {
 	for i := range d.Comments {
 		walkCount(d.Comments[i].Blocks, false)
 	}
-	for _, extra := range []*[]WordBlock{&d.FootnoteSeparator, &d.FootnoteContSeparator, &d.FootnoteContNotice, &d.EndnoteSeparator, &d.EndnoteContSeparator, &d.EndnoteContNotice} {
+	for _, extra := range []*[]WordBlock{&d.FootnoteSeparator, &d.FootnoteContinuationSeparator, &d.FootnoteContinuationNotice, &d.EndnoteSeparator, &d.EndnoteContinuationSeparator, &d.EndnoteContinuationNotice} {
 		if len(*extra) > 0 {
 			walkCount(*extra, false)
 		}

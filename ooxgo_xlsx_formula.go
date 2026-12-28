@@ -901,10 +901,10 @@ type xlsxRefRewriteCtx struct {
 	targetMaxCol   int
 }
 
-// WithFormulaResolver 为公式求值注入纯只读外部数据回调FormulaResolver
+// WithEvalFormulaResolver 为公式求值注入纯只读外部数据回调FormulaResolver
 // 入参: r 外部数据公式回调接口
 // 返回: EvalOption 公式求值选项函数
-func WithFormulaResolver(r FormulaResolver) EvalOption {
+func WithEvalFormulaResolver(r FormulaResolver) EvalOption {
 	return func(cfg *evalConfig) {
 		cfg.resolver = r
 	}
@@ -3334,7 +3334,7 @@ func xlsxNewFormulaEvalWithLinks(sheets []*Sheet, definedNames []DefinedName, ex
 // 入参: c 目标单元格结构
 // 返回: bool 单元格是否具备公式
 func xlsxCellHasFormula(c Cell) bool {
-	return c.Formula != "" || (strings.EqualFold(c.FormulaType, "shared") && c.FormulaSharedIdx >= 0) || (strings.EqualFold(c.FormulaType, "dataTable") && c.FormulaRef != "")
+	return c.Formula != "" || (strings.EqualFold(c.FormulaType, "shared") && c.FormulaSharedIndex >= 0) || (strings.EqualFold(c.FormulaType, "dataTable") && c.FormulaRef != "")
 }
 
 // xlsxRangeAreaExceeds 无溢出判断CellRange矩形单元格总数是否超过阈值
@@ -3417,12 +3417,12 @@ func xlsxClearCellOldSpill(ev *xlsxFormulaEval, s *Sheet, si, r, c int, spillRef
 			delete(rm, sc)
 		} else {
 			rm[sc] = Cell{
-				Type:             CellEmpty,
-				FormulaSharedIdx: -1,
-				Style:            ex.Style,
-				LinkURI:          ex.LinkURI,
-				LinkLocation:     ex.LinkLocation,
-				LinkTooltip:      ex.LinkTooltip,
+				Type:               CellEmpty,
+				FormulaSharedIndex: -1,
+				Style:              ex.Style,
+				LinkURI:            ex.LinkURI,
+				LinkLocation:       ex.LinkLocation,
+				LinkTooltip:        ex.LinkTooltip,
 			}
 		}
 		if ev != nil {
@@ -3599,12 +3599,12 @@ func xlsxEvalWorkbookContextWithConfig(ctx context.Context, sheets []*Sheet, def
 							delete(cols, c)
 						} else {
 							cols[c] = Cell{
-								Type:             CellEmpty,
-								FormulaSharedIdx: -1,
-								Style:            cell.Style,
-								LinkURI:          cell.LinkURI,
-								LinkLocation:     cell.LinkLocation,
-								LinkTooltip:      cell.LinkTooltip,
+								Type:               CellEmpty,
+								FormulaSharedIndex: -1,
+								Style:              cell.Style,
+								LinkURI:            cell.LinkURI,
+								LinkLocation:       cell.LinkLocation,
+								LinkTooltip:        cell.LinkTooltip,
 							}
 						}
 					}
@@ -4277,7 +4277,7 @@ func xlsxEvalWorkbookLevelizedDAG(ctx context.Context, ev *xlsxFormulaEval, shee
 			sort.Ints(colKeys)
 			for _, c := range colKeys {
 				cell, ok := cols[c]
-				hasShared := ok && strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0
+				hasShared := ok && strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0
 				if !ok || (cell.Formula == "" && !hasShared) {
 					continue
 				}
@@ -5241,14 +5241,14 @@ func xlsxApplyDynamicSpill(ev *xlsxFormulaEval, s *Sheet, si, r, c int, arr xlsx
 	spillRng := xlsxCellRange{sheet: si, startRow: r, startCol: c, endRow: rEnd, endCol: cEnd}
 	defer ev.invalidateSheetVecIndices(si)
 	spillRef := xlsxFormatRangeRef(CellRange{StartRow: spillRng.startRow, StartCol: spillRng.startCol, EndRow: spillRng.endRow, EndCol: spillRng.endCol})
-	if strings.EqualFold(anchor.FormulaType, "shared") && anchor.FormulaSharedIdx >= 0 {
+	if strings.EqualFold(anchor.FormulaType, "shared") && anchor.FormulaSharedIndex >= 0 {
 		ev.ensureSharedTemplates(si)
 		if anchor.Formula == "" {
-			if tmpl := ev.sharedTemplates[xlsxSharedKey{sheet: si, si: anchor.FormulaSharedIdx}]; tmpl != nil && tmpl.masterFormula != "" {
+			if tmpl := ev.sharedTemplates[xlsxSharedKey{sheet: si, si: anchor.FormulaSharedIndex}]; tmpl != nil && tmpl.masterFormula != "" {
 				anchor.Formula = xlsxShiftFormulaWithCtx(tmpl.masterFormula, r-tmpl.masterRow, c-tmpl.masterCol, ev.rewriteCtxForSheet(si))
 			}
 		}
-		anchor.FormulaSharedIdx = -1
+		anchor.FormulaSharedIndex = -1
 	}
 	anchor.FormulaType = "array"
 	anchor.FormulaRef = spillRef
@@ -5276,12 +5276,12 @@ func xlsxApplyDynamicSpill(ev *xlsxFormulaEval, s *Sheet, si, r, c int, arr xlsx
 			}
 			ex := s.Cell(r+dr, c+dc)
 			scCell := Cell{
-				FormulaSharedIdx: -1,
-				IsSpill:          true,
-				Style:            ex.Style,
-				LinkURI:          ex.LinkURI,
-				LinkLocation:     ex.LinkLocation,
-				LinkTooltip:      ex.LinkTooltip,
+				FormulaSharedIndex: -1,
+				IsSpill:            true,
+				Style:              ex.Style,
+				LinkURI:            ex.LinkURI,
+				LinkLocation:       ex.LinkLocation,
+				LinkTooltip:        ex.LinkTooltip,
 			}
 			xlsxWriteFormulaResultToCell(s, r+dr, c+dc, &scCell, iv, date1904, ev.palette)
 			xlsxPutCellDirect(s, r+dr, c+dc, scCell)
@@ -5298,25 +5298,25 @@ func xlsxResolveCellNumFormat(s *Sheet, r, c int, cell *Cell, fallbackPal *[64][
 	if s != nil && s.wb != nil && s.wb.IndexedColors != nil {
 		pal = s.wb.IndexedColors
 	}
-	if cell != nil && cell.Style != nil && (cell.Style.NumFmt != "" || cell.Style.NumFmtID > 0) {
-		return cell.Style.NumFmtID, cell.Style.NumFmt, pal
+	if cell != nil && cell.Style != nil && (cell.Style.NumberFormat != "" || cell.Style.NumberFormatID > 0) {
+		return cell.Style.NumberFormatID, cell.Style.NumberFormat, pal
 	}
 	if s != nil {
-		if rs := s.RowStyles[r]; rs != nil && (rs.NumFmt != "" || rs.NumFmtID > 0) {
-			return rs.NumFmtID, rs.NumFmt, pal
+		if rs := s.RowStyles[r]; rs != nil && (rs.NumberFormat != "" || rs.NumberFormatID > 0) {
+			return rs.NumberFormatID, rs.NumberFormat, pal
 		}
-		if cs := s.ColStyles[c]; cs != nil && (cs.NumFmt != "" || cs.NumFmtID > 0) {
-			return cs.NumFmtID, cs.NumFmt, pal
+		if cs := s.ColStyles[c]; cs != nil && (cs.NumberFormat != "" || cs.NumberFormatID > 0) {
+			return cs.NumberFormatID, cs.NumberFormat, pal
 		}
 		for i := len(s.colStyleRanges) - 1; i >= 0; i-- {
 			rng := s.colStyleRanges[i]
-			if c >= rng.minCol && c <= rng.maxCol && rng.style != nil && (rng.style.NumFmt != "" || rng.style.NumFmtID > 0) {
-				return rng.style.NumFmtID, rng.style.NumFmt, pal
+			if c >= rng.minCol && c <= rng.maxCol && rng.style != nil && (rng.style.NumberFormat != "" || rng.style.NumberFormatID > 0) {
+				return rng.style.NumberFormatID, rng.style.NumberFormat, pal
 			}
 		}
 	}
 	if cell != nil && cell.Style != nil {
-		return cell.Style.NumFmtID, cell.Style.NumFmt, pal
+		return cell.Style.NumberFormatID, cell.Style.NumberFormat, pal
 	}
 	return 0, "", pal
 }
@@ -11298,7 +11298,7 @@ func xlsxEvalDataTables(ev *xlsxFormulaEval, sheets []*Sheet, date1904 bool, for
 				cc := rng.StartCol + ci
 				ex, existed := cols[cc]
 				if !existed {
-					ex = Cell{FormulaSharedIdx: -1}
+					ex = Cell{FormulaSharedIndex: -1}
 				}
 				xlsxWriteFormulaResultToCell(s, rr, cc, &ex, results[ri][ci], date1904, ev.palette)
 				ex.hasCachedValue = true
@@ -11497,7 +11497,7 @@ func xlsxCollectCellPrecedentRanges(ev *xlsxFormulaEval, si, r, c int, cell Cell
 	}
 	var ast *xlsxExpr
 	dr, dc := 0, 0
-	if strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0 {
+	if strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0 {
 		if sAST, sDR, sDC, ok := ev.resolveSharedTemplate(si, r, c, cell); ok {
 			ast, dr, dc = sAST, sDR, sDC
 		}
@@ -12186,17 +12186,17 @@ func (wb *Workbook) EvaluateFormulasContext(ctx context.Context, opts ...EvalOpt
 	return err
 }
 
-// CalcCellValue 构建有向依赖图、检测循环引用并仅按需重算目标单元格及其上游依赖子树后返回格式化显示文本
+// EvaluateCellValue 构建有向依赖图、检测循环引用并仅按需重算目标单元格及其上游依赖子树后返回格式化显示文本
 // 入参: sheetName 目标工作表名称, ref 目标单元格A1引用, opts 可选公式求值选项
 // 返回: string 重算后的格式化显示文本, error 参数、未找到或引用非法错误
-func (wb *Workbook) CalcCellValue(sheetName, ref string, opts ...EvalOption) (string, error) {
-	return wb.CalcCellValueContext(context.Background(), sheetName, ref, opts...)
+func (wb *Workbook) EvaluateCellValue(sheetName, ref string, opts ...EvalOption) (string, error) {
+	return wb.EvaluateCellValueContext(context.Background(), sheetName, ref, opts...)
 }
 
-// CalcCellValueContext 在支持上下文取消与可选求值配置的前提下构建依赖图并按需重算目标单元格及其上游依赖子树
+// EvaluateCellValueContext 在支持上下文取消与可选求值配置的前提下构建依赖图并按需重算目标单元格及其上游依赖子树
 // 入参: ctx 取消上下文，nil不检查取消, sheetName 目标工作表名称, ref 目标单元格A1引用, opts 可选公式求值选项
 // 返回: string 重算后的格式化显示文本, error 参数、取消、未找到或引用非法错误
-func (wb *Workbook) CalcCellValueContext(ctx context.Context, sheetName, ref string, opts ...EvalOption) (string, error) {
+func (wb *Workbook) EvaluateCellValueContext(ctx context.Context, sheetName, ref string, opts ...EvalOption) (string, error) {
 	if wb == nil {
 		return "", fmt.Errorf("%w: workbook", ErrNilArgument)
 	}
@@ -12276,7 +12276,7 @@ func (wb *Workbook) calcCellAtContext(ctx context.Context, si, r, c int, opts ..
 					isDyn := cell.DynamicArray || cell.SpillRef != ""
 					if !isDyn {
 						var ast *xlsxExpr
-						if strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0 {
+						if strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0 {
 							if sAST, _, _, sok := ev.resolveSharedTemplate(sIdx, sr, sc, cell); sok {
 								ast = sAST
 							}
@@ -12364,7 +12364,7 @@ func (wb *Workbook) calcCellAtContext(ctx context.Context, si, r, c int, opts ..
 					if xlsxCellHasFormula(uCell) {
 						var ast *xlsxExpr
 						dr, dc := 0, 0
-						if strings.EqualFold(uCell.FormulaType, "shared") && uCell.FormulaSharedIdx >= 0 {
+						if strings.EqualFold(uCell.FormulaType, "shared") && uCell.FormulaSharedIndex >= 0 {
 							if sAST, sdr, sdc, sok := ev.resolveSharedTemplate(u.sheet, u.row, u.col, uCell); sok {
 								ast = sAST
 								dr, dc = sdr, sdc
@@ -12606,17 +12606,17 @@ func (wb *Workbook) calcCellAtContext(ctx context.Context, si, r, c int, opts ..
 	return xlsxCloneCell(sh.Cell(r, c)), nil
 }
 
-// CalcCell 按需重算当前工作表指定零基坐标单元格及其上游依赖子树并返回类型化Cell副本
+// EvaluateCell 按需重算当前工作表指定零基坐标单元格及其上游依赖子树并返回类型化Cell副本
 // 入参: row 零基行号, col 零基列号, opts 可选公式求值选项
 // 返回: Cell 重算后的类型化单元格深拷贝, error 参数或计算错误
-func (s *Sheet) CalcCell(row, col int, opts ...EvalOption) (Cell, error) {
-	return s.CalcCellContext(context.Background(), row, col, opts...)
+func (s *Sheet) EvaluateCell(row, col int, opts ...EvalOption) (Cell, error) {
+	return s.EvaluateCellContext(context.Background(), row, col, opts...)
 }
 
-// CalcCellContext 携带上下文按需重算当前工作表指定零基坐标单元格及其上游依赖子树并返回类型化Cell副本
+// EvaluateCellContext 携带上下文按需重算当前工作表指定零基坐标单元格及其上游依赖子树并返回类型化Cell副本
 // 入参: ctx 取消上下文，nil不检查取消, row 零基行号, col 零基列号, opts 可选公式求值选项
 // 返回: Cell 重算后的类型化单元格深拷贝, error 参数、取消或计算错误
-func (s *Sheet) CalcCellContext(ctx context.Context, row, col int, opts ...EvalOption) (Cell, error) {
+func (s *Sheet) EvaluateCellContext(ctx context.Context, row, col int, opts ...EvalOption) (Cell, error) {
 	if s == nil {
 		return Cell{}, fmt.Errorf("%w: sheet", ErrNilArgument)
 	}
@@ -13447,10 +13447,10 @@ func (e *xlsxFormulaEval) ensureSharedTemplates(sheetIdx int) {
 	sh := e.sheets[sheetIdx]
 	for r, cols := range sh.Rows {
 		for c, cell := range cols {
-			if !strings.EqualFold(cell.FormulaType, "shared") || cell.FormulaSharedIdx < 0 || cell.Formula == "" {
+			if !strings.EqualFold(cell.FormulaType, "shared") || cell.FormulaSharedIndex < 0 || cell.Formula == "" {
 				continue
 			}
-			sk := xlsxSharedKey{sheet: sheetIdx, si: cell.FormulaSharedIdx}
+			sk := xlsxSharedKey{sheet: sheetIdx, si: cell.FormulaSharedIndex}
 			isMaster := cell.FormulaRef != ""
 			if isMaster {
 				if rng, ok := xlsxParseRangeRef(cell.FormulaRef); ok && (rng.StartRow != r || rng.StartCol != c) {
@@ -13478,9 +13478,9 @@ func (e *xlsxFormulaEval) resolveCellFormulaText(sheetIdx, row, col int, cell Ce
 	if cell.Formula != "" {
 		return cell.Formula, true
 	}
-	if strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0 {
+	if strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0 {
 		e.ensureSharedTemplates(sheetIdx)
-		if tmpl := e.sharedTemplates[xlsxSharedKey{sheet: sheetIdx, si: cell.FormulaSharedIdx}]; tmpl != nil && tmpl.masterFormula != "" {
+		if tmpl := e.sharedTemplates[xlsxSharedKey{sheet: sheetIdx, si: cell.FormulaSharedIndex}]; tmpl != nil && tmpl.masterFormula != "" {
 			return xlsxShiftFormulaWithCtx(tmpl.masterFormula, row-tmpl.masterRow, col-tmpl.masterCol, e.rewriteCtxForSheet(sheetIdx)), true
 		}
 	}
@@ -13569,11 +13569,11 @@ func (e *xlsxFormulaEval) resolveBareOverflowA1(name string, sheetIdx int) (xlsx
 // 入参: sheetIdx 工作表0基索引, row 零基行号, col 零基列号, cell 目标单元格结构
 // 返回: *xlsxExpr 可复用的主公式AST, int 行偏移增量, int 列偏移增量, bool 是否命中共享模板
 func (e *xlsxFormulaEval) resolveSharedTemplate(sheetIdx, row, col int, cell Cell) (*xlsxExpr, int, int, bool) {
-	if !strings.EqualFold(cell.FormulaType, "shared") || cell.FormulaSharedIdx < 0 {
+	if !strings.EqualFold(cell.FormulaType, "shared") || cell.FormulaSharedIndex < 0 {
 		return nil, 0, 0, false
 	}
 	e.ensureSharedTemplates(sheetIdx)
-	tmpl := e.sharedTemplates[xlsxSharedKey{sheet: sheetIdx, si: cell.FormulaSharedIdx}]
+	tmpl := e.sharedTemplates[xlsxSharedKey{sheet: sheetIdx, si: cell.FormulaSharedIndex}]
 	if tmpl == nil || tmpl.masterFormula == "" {
 		return nil, 0, 0, false
 	}
@@ -13866,7 +13866,7 @@ func (e *xlsxFormulaEval) getVecIndex(key xlsxVecKey) *xlsxVecIndex {
 				}
 				var v xlsxFormulaValue
 				if cell, exists := rowMap[col]; exists {
-					hasShared := strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0
+					hasShared := strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0
 					if cell.Formula == "" && !hasShared {
 						v = e.cellToValue(cell)
 					} else {
@@ -13911,7 +13911,7 @@ func (e *xlsxFormulaEval) getVecIndex(key xlsxVecKey) *xlsxVecIndex {
 				}
 				var v xlsxFormulaValue
 				if cell, exists := rowMap[c]; exists {
-					hasShared := strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0
+					hasShared := strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0
 					if cell.Formula == "" && !hasShared {
 						v = e.cellToValue(cell)
 					} else {
@@ -14074,7 +14074,7 @@ func (e *xlsxFormulaEval) evalCellRaw(sheetIdx, row, col int) xlsxFormulaValue {
 	if rowMap != nil {
 		cell, exists = rowMap[col]
 	}
-	hasShared := exists && strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0
+	hasShared := exists && strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0
 	if !exists || (cell.Formula == "" && !hasShared) {
 		if !exists {
 			return xlsxFormulaValue{kind: xlsxValEmpty}
@@ -14217,7 +14217,7 @@ func (e *xlsxFormulaEval) evalCell(sheetIdx, row, col int) xlsxFormulaValue {
 	if !exists {
 		return xlsxFormulaValue{kind: xlsxValEmpty}
 	}
-	if cell.Formula == "" && !(strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0) {
+	if cell.Formula == "" && !(strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0) {
 		return e.cellToValue(cell)
 	}
 	if cached, ok := e.cache[key]; ok {
@@ -16237,7 +16237,7 @@ func (e *xlsxFormulaEval) visitNumbersOpt(args []*xlsxExpr, sheetIdx, curRow, cu
 						stepCnt++
 						cell := rowMap[c]
 						var cv xlsxFormulaValue
-						if cell.Formula == "" && !(strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0) {
+						if cell.Formula == "" && !(strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0) {
 							cv = e.cellToValue(cell)
 						} else {
 							cv = e.evalCell(si, r, c)
@@ -16267,7 +16267,7 @@ func (e *xlsxFormulaEval) visitNumbersOpt(args []*xlsxExpr, sheetIdx, curRow, cu
 						continue
 					}
 					var cv xlsxFormulaValue
-					if cell.Formula == "" && !(strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0) {
+					if cell.Formula == "" && !(strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0) {
 						cv = e.cellToValue(cell)
 					} else {
 						cv = e.evalCell(si, r, c)
@@ -16440,9 +16440,9 @@ func (e *xlsxFormulaEval) cellHasNestedSubtotal(sheetIdx int, cell Cell, checkAg
 	if cell.Formula != "" {
 		return xlsxFormulaHasNestedSubtotal(cell.Formula, checkAggregate)
 	}
-	if strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0 {
+	if strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0 {
 		e.ensureSharedTemplates(sheetIdx)
-		if tmpl := e.sharedTemplates[xlsxSharedKey{sheet: sheetIdx, si: cell.FormulaSharedIdx}]; tmpl != nil && tmpl.masterFormula != "" {
+		if tmpl := e.sharedTemplates[xlsxSharedKey{sheet: sheetIdx, si: cell.FormulaSharedIndex}]; tmpl != nil && tmpl.masterFormula != "" {
 			return xlsxFormulaHasNestedSubtotal(tmpl.masterFormula, checkAggregate)
 		}
 	}
@@ -16561,7 +16561,7 @@ func (e *xlsxFormulaEval) visitNumbersFiltered(args []*xlsxExpr, sheetIdx, curRo
 							continue
 						}
 						var cv xlsxFormulaValue
-						if cell.Formula == "" && !(strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0) {
+						if cell.Formula == "" && !(strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0) {
 							cv = e.cellToValue(cell)
 						} else {
 							cv = e.evalCell(si, r, c)
@@ -16594,7 +16594,7 @@ func (e *xlsxFormulaEval) visitNumbersFiltered(args []*xlsxExpr, sheetIdx, curRo
 						continue
 					}
 					var cv xlsxFormulaValue
-					if cell.Formula == "" && !(strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0) {
+					if cell.Formula == "" && !(strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0) {
 						cv = e.cellToValue(cell)
 					} else {
 						cv = e.evalCell(si, r, c)
@@ -16800,7 +16800,7 @@ func (e *xlsxFormulaEval) fnCountAFiltered(args []*xlsxExpr, sheetIdx, curRow, c
 						continue
 					}
 					var cv xlsxFormulaValue
-					if cell.Formula == "" && !(strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0) {
+					if cell.Formula == "" && !(strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0) {
 						cv = e.cellToValue(cell)
 					} else {
 						cv = e.evalCell(si, r, c)
@@ -18077,7 +18077,7 @@ func (e *xlsxFormulaEval) fnCountAOpt(args []*xlsxExpr, sheetIdx, curRow, curCol
 					}
 					stepCnt++
 					var cv xlsxFormulaValue
-					if cell.Formula == "" && !(strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0) {
+					if cell.Formula == "" && !(strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0) {
 						cv = e.cellToValue(cell)
 					} else {
 						cv = e.evalCell(si, r, c)
@@ -18267,7 +18267,7 @@ func (e *xlsxFormulaEval) fnCountBlank(args []*xlsxExpr, sheetIdx, curRow, curCo
 					}
 					stepCnt++
 					var cv xlsxFormulaValue
-					if cell.Formula == "" && !(strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIdx >= 0) {
+					if cell.Formula == "" && !(strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0) {
 						cv = e.cellToValue(cell)
 					} else {
 						cv = e.evalCell(si, r, c)
@@ -22649,7 +22649,7 @@ func (e *xlsxFormulaEval) fnInfo(fn string, args []*xlsxExpr, sheetIdx, curRow, 
 			}
 			h := ""
 			if st != nil {
-				h = strings.ToLower(strings.TrimSpace(st.HAlign))
+				h = strings.ToLower(strings.TrimSpace(st.Align))
 			}
 			switch h {
 			case "right":
@@ -22673,18 +22673,18 @@ func (e *xlsxFormulaEval) fnInfo(fn string, args []*xlsxExpr, sheetIdx, curRow, 
 		case "format":
 			code := ""
 			if st != nil {
-				code = st.NumFmt
-				if code == "" && st.NumFmtID > 0 {
-					code = xlsxBuiltinNumFmts[st.NumFmtID]
+				code = st.NumberFormat
+				if code == "" && st.NumberFormatID > 0 {
+					code = xlsxBuiltinNumFmts[st.NumberFormatID]
 				}
 			}
 			return xlsxFormulaStrVal(xlsxCellFormatCodeForCELL(code))
 		case "color":
 			code := ""
 			if st != nil {
-				code = st.NumFmt
-				if code == "" && st.NumFmtID > 0 {
-					code = xlsxBuiltinNumFmts[st.NumFmtID]
+				code = st.NumberFormat
+				if code == "" && st.NumberFormatID > 0 {
+					code = xlsxBuiltinNumFmts[st.NumberFormatID]
 				}
 			}
 			secs := xlsxSplitFormatSections(code)
@@ -22698,9 +22698,9 @@ func (e *xlsxFormulaEval) fnInfo(fn string, args []*xlsxExpr, sheetIdx, curRow, 
 		case "parentheses":
 			code := ""
 			if st != nil {
-				code = st.NumFmt
-				if code == "" && st.NumFmtID > 0 {
-					code = xlsxBuiltinNumFmts[st.NumFmtID]
+				code = st.NumberFormat
+				if code == "" && st.NumberFormatID > 0 {
+					code = xlsxBuiltinNumFmts[st.NumberFormatID]
 				}
 			}
 			secs := xlsxSplitFormatSections(code)
@@ -30634,8 +30634,8 @@ func (e *xlsxFormulaEval) fnChineseReport(fn string, args []*xlsxExpr, sheetIdx,
 		for i := range targetPT.DataFields {
 			df := &targetPT.DataFields[i]
 			fName := ""
-			if df.FieldIdx >= 0 && df.FieldIdx < len(targetPT.Fields) {
-				fName = targetPT.Fields[df.FieldIdx].Name
+			if df.FieldIndex >= 0 && df.FieldIndex < len(targetPT.Fields) {
+				fName = targetPT.Fields[df.FieldIndex].Name
 			}
 			if strings.EqualFold(df.Name, dataFieldName) || (fName != "" && strings.EqualFold(fName, dataFieldName)) || strings.EqualFold(stripAggPrefix(df.Name), dataFieldName) {
 				matchedDF = df
@@ -30649,8 +30649,8 @@ func (e *xlsxFormulaEval) fnChineseReport(fn string, args []*xlsxExpr, sheetIdx,
 					} else if colIdx, exists := headers[strings.ToLower(fName)]; exists {
 						valCol = colIdx
 					}
-				} else if df.FieldIdx >= 0 && srcRng.StartCol+df.FieldIdx <= srcRng.EndCol {
-					valCol = srcRng.StartCol + df.FieldIdx
+				} else if df.FieldIndex >= 0 && srcRng.StartCol+df.FieldIndex <= srcRng.EndCol {
+					valCol = srcRng.StartCol + df.FieldIndex
 				}
 				break
 			}
