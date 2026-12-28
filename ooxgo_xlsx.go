@@ -15238,7 +15238,7 @@ func xlsxScanDrawingAnchor(sc *xmlScanner, pkg *opcPackage, drawingPath string, 
 			FlipH:          obj.props.Transform.FlipH,
 			FlipV:          obj.props.Transform.FlipV,
 			Crop:           dmlSrcRectToCrop(obj.props.Fill.SrcRect),
-			PresetGeometry: obj.props.PresetGeom,
+			PresetGeometry: obj.props.PresetGeometry,
 			LinkURI:        obj.linkURI,
 		}
 		return img, obj, true, true
@@ -15375,7 +15375,7 @@ func xlsxScanDrawingNode(sc *xmlScanner, pkg *opcPackage, drawingPath string, ta
 								break
 							}
 						}
-						if obj.props.CustomGeom != nil {
+						if obj.props.CustomGeometry != nil {
 							cgSc := newXMLScanner(rawSP)
 							for cgSc.next() {
 								if cgSc.kind == xmlStart && cgSc.isLocal("custGeom") {
@@ -15468,8 +15468,8 @@ func xlsxScanDrawingNode(sc *xmlScanner, pkg *opcPackage, drawingPath string, ta
 		if hasBlipFill {
 			obj.props.Fill = blipFill
 		}
-		if obj.props.PresetGeom == "" {
-			obj.props.PresetGeom = "rect"
+		if obj.props.PresetGeometry == "" {
+			obj.props.PresetGeometry = "rect"
 		}
 		rid := obj.props.Fill.BlipSVGRID
 		if rid == "" {
@@ -15864,8 +15864,8 @@ func xlsxRenderDrawingObject(obj xlsxDrawingObject, dst gfxgo.Rect, parentMat gf
 		sp.Transform.Y = dst.Min.Y
 		sp.Transform.W = dst.Width()
 		sp.Transform.H = dst.Height()
-		if sp.PresetGeom == "" {
-			sp.PresetGeom = "rect"
+		if sp.PresetGeometry == "" {
+			sp.PresetGeometry = "rect"
 		}
 		if sp.Fill.Kind == dmlFillBlip && pkg != nil && obj.drawingPart != "" {
 			phClr := xlsxApplyShapeStyleRef(&sp, obj.styleRef, ts)
@@ -15897,11 +15897,11 @@ func xlsxRenderDrawingObject(obj xlsxDrawingObject, dst gfxgo.Rect, parentMat gf
 		sp.Transform.Y = dst.Min.Y
 		sp.Transform.W = dst.Width()
 		sp.Transform.H = dst.Height()
-		if sp.PresetGeom == "" && sp.CustomGeom == nil {
+		if sp.PresetGeometry == "" && sp.CustomGeometry == nil {
 			if obj.kind == xlsxDrawCxn {
-				sp.PresetGeom = "line"
+				sp.PresetGeometry = "line"
 			} else {
-				sp.PresetGeom = "rect"
+				sp.PresetGeometry = "rect"
 			}
 		}
 		phClr := xlsxApplyShapeStyleRef(&sp, obj.styleRef, ts)
@@ -28648,11 +28648,11 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 					pg = "rect"
 				}
 				sp := dmlShapeProps{
-					HasTransform: true,
-					Transform:    xf,
-					PresetGeom:   pg,
-					Fill:         dmlFill{Kind: dmlFillNone},
-					Stroke:       dmlStroke{HasLine: true, Width: w, Fill: dmlFill{Kind: dmlFillSolid, Color: dmlColorSpec{Kind: dmlColorSRGB, RGB: sc}}},
+					HasTransform:   true,
+					Transform:      xf,
+					PresetGeometry: pg,
+					Fill:           dmlFill{Kind: dmlFillNone},
+					Stroke:         dmlStroke{HasLine: true, Width: w, Fill: dmlFill{Kind: dmlFillSolid, Color: dmlColorSpec{Kind: dmlColorSRGB, RGB: sc}}},
 				}
 				scene.Elements = append(scene.Elements, dmlShapeToSceneElements(sp, theme, nil, nil, nil)...)
 			}
@@ -29114,11 +29114,11 @@ func xlsxRenderPublicSheetShape(sh SheetShape, dst gfxgo.Rect, parentMat gfxgo.M
 	}
 	xf := dmlTransform{X: dst.Min.X, Y: dst.Min.Y, W: dst.Width(), H: dst.Height(), Rot: sh.Rotation, FlipH: sh.FlipH, FlipV: sh.FlipV}
 	sp := dmlShapeProps{
-		HasTransform: true,
-		Transform:    xf,
-		PresetGeom:   sh.PresetGeometry,
-		Scene3D:      dmlScene3DFromPublic(sh.Scene3D),
-		Shape3D:      dmlShape3DFromPublic(sh.Shape3D),
+		HasTransform:   true,
+		Transform:      xf,
+		PresetGeometry: sh.PresetGeometry,
+		Scene3D:        dmlScene3DFromPublic(sh.Scene3D),
+		Shape3D:        dmlShape3DFromPublic(sh.Shape3D),
 	}
 	if len(sh.AdjustValues) > 0 {
 		sp.AdjustValues = make(map[string]float64, len(sh.AdjustValues))
@@ -29130,26 +29130,26 @@ func xlsxRenderPublicSheetShape(sh SheetShape, dst gfxgo.Rect, parentMat gfxgo.M
 		cgSc := newXMLScanner(sh.CustomGeometryXML)
 		for cgSc.next() {
 			if cgSc.kind == xmlStart && cgSc.isLocal("custGeom") {
-				sp.CustomGeom = scanDMLCustomGeom(cgSc)
+				sp.CustomGeometry = scanDMLCustomGeom(cgSc)
 				break
 			}
 		}
 	}
-	if sp.PresetGeom == "" && sp.CustomGeom == nil {
+	if sp.PresetGeometry == "" && sp.CustomGeometry == nil {
 		if sh.Kind == SheetShapeConnector {
-			sp.PresetGeom = "line"
+			sp.PresetGeometry = "line"
 		} else {
-			sp.PresetGeom = "rect"
+			sp.PresetGeometry = "rect"
 		}
 	}
 	var elems []SceneElement
 	if sh.FillPaint != nil && sh.FillPaint.Kind != ScenePaintNone {
 		mat := dmlTransformMatrix(xf)
 		var gp gfxgo.Path
-		if sp.CustomGeom != nil {
-			gp = buildCustomGeometry(*sp.CustomGeom, xf.W, xf.H)
+		if sp.CustomGeometry != nil {
+			gp = buildCustomGeometry(*sp.CustomGeometry, xf.W, xf.H)
 		} else {
-			gp = buildPresetGeometry(sp.PresetGeom, xf.W, xf.H, sp.AdjustValues)
+			gp = buildPresetGeometry(sp.PresetGeometry, xf.W, xf.H, sp.AdjustValues)
 		}
 		if !gp.Empty() {
 			paint := *sh.FillPaint
@@ -30124,7 +30124,7 @@ func xlsxExtractSheetShapesFromDrawings(pkg *opcPackage, objs []xlsxDrawingObjec
 		} else {
 			sh.Kind = SheetShapeStandard
 		}
-		sh.PresetGeometry = sp.PresetGeom
+		sh.PresetGeometry = sp.PresetGeometry
 		sh.Rotation = sp.Transform.Rot
 		sh.FlipH = sp.Transform.FlipH
 		sh.FlipV = sp.Transform.FlipV

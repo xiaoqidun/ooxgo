@@ -2912,11 +2912,11 @@ func renderSmartArtDrawNodesDepthWithLimits(nodes []*smartArtDrawNode, parentMat
 			continue
 		}
 		sp := n.spPr
-		if sp.PresetGeom == "" && sp.CustomGeom == nil {
+		if sp.PresetGeometry == "" && sp.CustomGeometry == nil {
 			if n.isCxn {
-				sp.PresetGeom = "line"
+				sp.PresetGeometry = "line"
 			} else {
-				sp.PresetGeom = "rect"
+				sp.PresetGeometry = "rect"
 			}
 		}
 		if sp.Fill.Kind == dmlFillInherit && !n.isCxn && n.style.fillIdx > 0 && n.style.fillColor.Kind != dmlColorNone {

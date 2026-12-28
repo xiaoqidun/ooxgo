@@ -3466,9 +3466,9 @@ func pptxScanRunProps(sc *xmlScanner) pptxRunStyleSpec {
 									if uf.Kind == dmlFillSolid && uf.Color.Kind != dmlColorNone {
 										rs.hasULColor = true
 										rs.ulColor = uf.Color
-									} else if len(uf.GradStops) > 0 && uf.GradStops[0].Color.Kind != dmlColorNone {
+									} else if len(uf.GradientStops) > 0 && uf.GradientStops[0].Color.Kind != dmlColorNone {
 										rs.hasULColor = true
-										rs.ulColor = uf.GradStops[0].Color
+										rs.ulColor = uf.GradientStops[0].Color
 									}
 									continue
 								}
@@ -6462,14 +6462,14 @@ func pptxScanShapeProps(sc *xmlScanner) (dmlShapeProps, pptxTransformSpec, bool,
 						found = true
 						continue
 					case "prstGeom":
-						sp.PresetGeom = s.attrValue("prst")
+						sp.PresetGeometry = s.attrValue("prst")
 						if s.kind == xmlStart {
 							sp.AdjustValues = scanPresetAdjustValues(s)
 						}
 						found = true
 						continue
 					case "custGeom":
-						sp.CustomGeom = scanDMLCustomGeom(s)
+						sp.CustomGeometry = scanDMLCustomGeom(s)
 						found = true
 						continue
 					case "noFill", "solidFill", "gradFill", "pattFill", "grpFill":
@@ -6562,8 +6562,8 @@ func pptxScanShapeElement(sc *xmlScanner, partPath string, isCxn bool) *pptxRawE
 			depth--
 		}
 	}
-	if isCxn && el.shapeProps.PresetGeom == "" && el.shapeProps.CustomGeom == nil {
-		el.shapeProps.PresetGeom = "straightConnector1"
+	if isCxn && el.shapeProps.PresetGeometry == "" && el.shapeProps.CustomGeometry == nil {
+		el.shapeProps.PresetGeometry = "straightConnector1"
 	}
 	return el
 }
@@ -7212,8 +7212,8 @@ func pptxScanFieldRun(sc *xmlScanner) pptxRawRun {
 func pptxScanBlipFill(sc *xmlScanner) dmlFill {
 	fill := dmlFill{Kind: dmlFillBlip}
 	if rv, ok := sc.attrString("rotWithShape"); ok {
-		fill.HasRotWithShape = true
-		fill.RotWithShape = parseXMLBoolAttr(rv)
+		fill.HasRotateWithShape = true
+		fill.RotateWithShape = parseXMLBoolAttr(rv)
 	}
 	if sc.kind != xmlStart {
 		return fill
@@ -7266,10 +7266,10 @@ func pptxScanBlipFill(sc *xmlScanner) dmlFill {
 					fill.FillRect = scanDMLSrcRectAttrs(s)
 				} else if s.isLocal("brightnessContrast") {
 					if br, ok := parseDMLPercentBytes(attrOrEmpty(s, "bright")); ok {
-						fill.BlipEffects.LumBright = br
+						fill.BlipEffects.Luminance = br
 					}
 					if ct, ok := parseDMLPercentBytes(attrOrEmpty(s, "contrast")); ok {
-						fill.BlipEffects.LumContrast = ct
+						fill.BlipEffects.Contrast = ct
 					}
 				} else if s.isLocal("saturation") {
 					if sat, ok := parseDMLPercentBytes(attrOrEmpty(s, "sat")); ok && sat <= 0.01 {
@@ -8768,13 +8768,13 @@ func pptxMergeShapeProps(base dmlShapeProps, baseXF pptxTransformSpec, ovr dmlSh
 		out.HasTransform = true
 		out.Transform = outXF.xf
 	}
-	if ovr.CustomGeom != nil {
-		out.CustomGeom = ovr.CustomGeom
-		out.PresetGeom = ""
-	} else if ovr.PresetGeom != "" {
-		out.PresetGeom = ovr.PresetGeom
+	if ovr.CustomGeometry != nil {
+		out.CustomGeometry = ovr.CustomGeometry
+		out.PresetGeometry = ""
+	} else if ovr.PresetGeometry != "" {
+		out.PresetGeometry = ovr.PresetGeometry
 		out.AdjustValues = ovr.AdjustValues
-		out.CustomGeom = nil
+		out.CustomGeometry = nil
 	}
 	if ovr.Fill.Kind != dmlFillInherit {
 		out.Fill = ovr.Fill
@@ -8992,9 +8992,9 @@ func pptxMergeRunStyle(base, ovr pptxRunStyleSpec) pptxRunStyleSpec {
 		} else if hasActiveUFill && out.uFill.Kind == dmlFillSolid && out.uFill.Color.Kind != dmlColorNone {
 			out.hasULColor = true
 			out.ulColor = out.uFill.Color
-		} else if hasActiveUFill && len(out.uFill.GradStops) > 0 && out.uFill.GradStops[0].Color.Kind != dmlColorNone {
+		} else if hasActiveUFill && len(out.uFill.GradientStops) > 0 && out.uFill.GradientStops[0].Color.Kind != dmlColorNone {
 			out.hasULColor = true
-			out.ulColor = out.uFill.GradStops[0].Color
+			out.ulColor = out.uFill.GradientStops[0].Color
 		} else if hasActiveULn && out.uLn.Fill.Kind == dmlFillSolid && out.uLn.Fill.Color.Kind != dmlColorNone {
 			out.hasULColor = true
 			out.ulColor = out.uLn.Fill.Color
@@ -9329,18 +9329,18 @@ func pptxBindPHColorFill(fill dmlFill, phClr *gfxgo.Color) dmlFill {
 	}
 	out := fill
 	out.Color = pptxBindPHColorSpec(fill.Color, phClr)
-	out.BgColor = pptxBindPHColorSpec(fill.BgColor, phClr)
-	if len(fill.GradStops) > 0 {
-		out.GradStops = make([]dmlGradStop, len(fill.GradStops))
-		for i, s := range fill.GradStops {
-			out.GradStops[i] = dmlGradStop{Pos: s.Pos, Color: pptxBindPHColorSpec(s.Color, phClr)}
+	out.BackgroundColor = pptxBindPHColorSpec(fill.BackgroundColor, phClr)
+	if len(fill.GradientStops) > 0 {
+		out.GradientStops = make([]dmlGradStop, len(fill.GradientStops))
+		for i, s := range fill.GradientStops {
+			out.GradientStops[i] = dmlGradStop{Pos: s.Pos, Color: pptxBindPHColorSpec(s.Color, phClr)}
 		}
 	}
-	out.BlipEffects.ClrFrom = pptxBindPHColorSpec(fill.BlipEffects.ClrFrom, phClr)
-	out.BlipEffects.ClrTo = pptxBindPHColorSpec(fill.BlipEffects.ClrTo, phClr)
+	out.BlipEffects.ColorFrom = pptxBindPHColorSpec(fill.BlipEffects.ColorFrom, phClr)
+	out.BlipEffects.ColorTo = pptxBindPHColorSpec(fill.BlipEffects.ColorTo, phClr)
 	out.BlipEffects.Duotone[0] = pptxBindPHColorSpec(fill.BlipEffects.Duotone[0], phClr)
 	out.BlipEffects.Duotone[1] = pptxBindPHColorSpec(fill.BlipEffects.Duotone[1], phClr)
-	out.BlipEffects.ClrRepl = pptxBindPHColorSpec(fill.BlipEffects.ClrRepl, phClr)
+	out.BlipEffects.ColorReplace = pptxBindPHColorSpec(fill.BlipEffects.ColorReplace, phClr)
 	if len(fill.BlipEffects.Ops) > 0 {
 		ops := make([]dmlBlipEffectOp, len(fill.BlipEffects.Ops))
 		for i, op := range fill.BlipEffects.Ops {
@@ -17135,14 +17135,14 @@ func pptxApplyShapeAutoFit(xf dmlTransform, sp dmlShapeProps, m SlideElement, fo
 	tr := gfxgo.RectXYWH(0, 0, xf.W, xf.H)
 	isNonRect := false
 	isCustomRect := false
-	if sp.CustomGeom != nil {
-		if pr, ok := sp.CustomGeom.textRect(xf.W, xf.H); ok && !pr.Empty() {
+	if sp.CustomGeometry != nil {
+		if pr, ok := sp.CustomGeometry.textRect(xf.W, xf.H); ok && !pr.Empty() {
 			tr = pr
 			isNonRect = true
 			isCustomRect = true
 		}
-	} else if sp.PresetGeom != "" && sp.PresetGeom != "rect" {
-		if pr := presetTextRect(sp.PresetGeom, xf.W, xf.H, sp.AdjustValues); !pr.Empty() {
+	} else if sp.PresetGeometry != "" && sp.PresetGeometry != "rect" {
+		if pr := presetTextRect(sp.PresetGeometry, xf.W, xf.H, sp.AdjustValues); !pr.Empty() {
 			tr = pr
 			isNonRect = true
 		}
@@ -17172,11 +17172,11 @@ func pptxApplyShapeAutoFit(xf dmlTransform, sp dmlShapeProps, m SlideElement, fo
 		for iter := 0; iter < 3; iter++ {
 			var pr gfxgo.Rect
 			if isCustomRect {
-				if cr, ok := sp.CustomGeom.textRect(w, h); ok {
+				if cr, ok := sp.CustomGeometry.textRect(w, h); ok {
 					pr = cr
 				}
 			} else {
-				pr = presetTextRect(sp.PresetGeom, w, h, sp.AdjustValues)
+				pr = presetTextRect(sp.PresetGeometry, w, h, sp.AdjustValues)
 			}
 			if pr.Empty() {
 				break
@@ -17205,10 +17205,10 @@ func pptxApplyShapeAutoFit(xf dmlTransform, sp dmlShapeProps, m SlideElement, fo
 			return gfxgo.RectXYWH(0, 0, w, h)
 		}
 		if isCustomRect {
-			if cr, ok := sp.CustomGeom.textRect(w, h); ok && !cr.Empty() {
+			if cr, ok := sp.CustomGeometry.textRect(w, h); ok && !cr.Empty() {
 				return cr
 			}
-		} else if pr := presetTextRect(sp.PresetGeom, w, h, sp.AdjustValues); !pr.Empty() {
+		} else if pr := presetTextRect(sp.PresetGeometry, w, h, sp.AdjustValues); !pr.Empty() {
 			return pr
 		}
 		return gfxgo.RectXYWH(0, 0, w, h)
@@ -19380,25 +19380,25 @@ func pptxCustomGeometryToPublic(cg *dmlCustomGeom) *CustomGeometry {
 				Kind:          h.Kind,
 				PosX:          h.PosX,
 				PosY:          h.PosY,
-				GuideRefX:     h.GdRefX,
+				GuideRefX:     h.GuideRefX,
 				MinX:          h.MinX,
 				MaxX:          h.MaxX,
-				GuideRefY:     h.GdRefY,
+				GuideRefY:     h.GuideRefY,
 				MinY:          h.MinY,
 				MaxY:          h.MaxY,
-				GuideRefR:     h.GdRefR,
+				GuideRefR:     h.GuideRefR,
 				MinR:          h.MinR,
 				MaxR:          h.MaxR,
-				GuideRefAngle: h.GdRefAng,
-				MinAngle:      h.MinAng,
-				MaxAngle:      h.MaxAng,
+				GuideRefAngle: h.GuideRefAngle,
+				MinAngle:      h.MinAngle,
+				MaxAngle:      h.MaxAngle,
 			}
 		}
 	}
 	if len(cg.CxnLst) > 0 {
 		out.ConnectionSites = make([]GeometryConnectionSite, len(cg.CxnLst))
 		for i, c := range cg.CxnLst {
-			out.ConnectionSites[i] = GeometryConnectionSite{Angle: c.Ang, PosX: c.PosX, PosY: c.PosY}
+			out.ConnectionSites[i] = GeometryConnectionSite{Angle: c.Angle, PosX: c.PosX, PosY: c.PosY}
 		}
 	}
 	if cg.TextRect.Has {
@@ -19457,28 +19457,28 @@ func pptxCustomGeometryFromPublic(cg *CustomGeometry) *dmlCustomGeom {
 		out.AhLst = make([]dmlGeomAdjustHandle, len(cg.AdjustHandles))
 		for i, h := range cg.AdjustHandles {
 			out.AhLst[i] = dmlGeomAdjustHandle{
-				Kind:     h.Kind,
-				PosX:     h.PosX,
-				PosY:     h.PosY,
-				GdRefX:   h.GuideRefX,
-				MinX:     h.MinX,
-				MaxX:     h.MaxX,
-				GdRefY:   h.GuideRefY,
-				MinY:     h.MinY,
-				MaxY:     h.MaxY,
-				GdRefR:   h.GuideRefR,
-				MinR:     h.MinR,
-				MaxR:     h.MaxR,
-				GdRefAng: h.GuideRefAngle,
-				MinAng:   h.MinAngle,
-				MaxAng:   h.MaxAngle,
+				Kind:          h.Kind,
+				PosX:          h.PosX,
+				PosY:          h.PosY,
+				GuideRefX:     h.GuideRefX,
+				MinX:          h.MinX,
+				MaxX:          h.MaxX,
+				GuideRefY:     h.GuideRefY,
+				MinY:          h.MinY,
+				MaxY:          h.MaxY,
+				GuideRefR:     h.GuideRefR,
+				MinR:          h.MinR,
+				MaxR:          h.MaxR,
+				GuideRefAngle: h.GuideRefAngle,
+				MinAngle:      h.MinAngle,
+				MaxAngle:      h.MaxAngle,
 			}
 		}
 	}
 	if len(cg.ConnectionSites) > 0 {
 		out.CxnLst = make([]dmlGeomConnectionSite, len(cg.ConnectionSites))
 		for i, c := range cg.ConnectionSites {
-			out.CxnLst[i] = dmlGeomConnectionSite{Ang: c.Angle, PosX: c.PosX, PosY: c.PosY}
+			out.CxnLst[i] = dmlGeomConnectionSite{Angle: c.Angle, PosX: c.PosX, PosY: c.PosY}
 		}
 	}
 	if cg.TextRect != nil {
@@ -19663,13 +19663,13 @@ func pptxFillToScenePaint(fill dmlFill, gradFlip string, bounds gfxgo.Rect, them
 		return dmlFillToScenePaint(fill, bounds, theme, clrMap, phColor)
 	}
 	applyRotFlag := func(p ScenePaint) ScenePaint {
-		if fill.HasRotWithShape && p.Kind != ScenePaintNone && p.Kind != ScenePaintSolid {
-			rw := fill.RotWithShape
+		if fill.HasRotateWithShape && p.Kind != ScenePaintNone && p.Kind != ScenePaintSolid {
+			rw := fill.RotateWithShape
 			p.RotateWithShape = &rw
 		}
 		return p
 	}
-	stops := resolveDMLGradStops(fill.GradStops, theme, clrMap, phColor)
+	stops := resolveDMLGradStops(fill.GradientStops, theme, clrMap, phColor)
 	if len(stops) == 0 {
 		return ScenePaint{Kind: ScenePaintNone}
 	}
@@ -19679,7 +19679,7 @@ func pptxFillToScenePaint(fill dmlFill, gradFlip string, bounds gfxgo.Rect, them
 	hasTileRect := fill.TileRect.L != 0 || fill.TileRect.T != 0 || fill.TileRect.R != 0 || fill.TileRect.B != 0
 	flipMode := strings.ToLower(strings.TrimSpace(gradFlip))
 	if flipMode == "" {
-		flipMode = strings.ToLower(strings.TrimSpace(fill.GradFlip))
+		flipMode = strings.ToLower(strings.TrimSpace(fill.GradientFlip))
 	}
 	gb := bounds
 	if hasTileRect {
@@ -19701,9 +19701,9 @@ func pptxFillToScenePaint(fill dmlFill, gradFlip string, bounds gfxgo.Rect, them
 			h = 1
 		}
 		cx, cy := gb.Center().X, gb.Center().Y
-		rad := fill.GradAngle * math.Pi / 180.0
+		rad := fill.GradientAngle * math.Pi / 180.0
 		dx, dy := math.Cos(rad), math.Sin(rad)
-		if !fill.HasGradScaled || fill.GradScaled {
+		if !fill.HasGradientScaled || fill.GradientScaled {
 			sx, sy := dx/w, dy/h
 			norm := math.Hypot(sx, sy)
 			if norm > 1e-9 {
@@ -22954,13 +22954,13 @@ func pptxRenderDirectElement(scene *PageScene, fonts *fontCatalog, slideIdx int,
 			return
 		}
 		sp := dmlShapeProps{
-			HasTransform: true,
-			Transform:    xf,
-			PresetGeom:   el.PresetGeometry,
-			AdjustValues: el.AdjustValues,
-			CustomGeom:   pptxCustomGeometryFromPublic(el.CustomGeometry),
-			Scene3D:      dmlScene3DFromPublic(el.Scene3D),
-			Shape3D:      dmlShape3DFromPublic(el.Shape3D),
+			HasTransform:   true,
+			Transform:      xf,
+			PresetGeometry: el.PresetGeometry,
+			AdjustValues:   el.AdjustValues,
+			CustomGeometry: pptxCustomGeometryFromPublic(el.CustomGeometry),
+			Scene3D:        dmlScene3DFromPublic(el.Scene3D),
+			Shape3D:        dmlShape3DFromPublic(el.Shape3D),
 		}
 		if el.TextAutoFit == "shape" && len(el.Paragraphs) > 0 {
 			xf = pptxApplyShapeAutoFit(xf, sp, el, fonts)
@@ -23007,8 +23007,8 @@ func pptxRenderDirectElement(scene *PageScene, fonts *fontCatalog, slideIdx int,
 		hasStroke := el.Stroke != nil && el.Stroke.Paint.Kind != ScenePaintNone && el.Stroke.Width > 0
 		if hasFill || hasStroke || el.Effects != nil || dmlHas3DSceneOrShape(sp.Scene3D, sp.Shape3D) {
 			var parts []dmlGeomPathPart
-			if sp.CustomGeom != nil {
-				parts = buildCustomGeometryParts(*sp.CustomGeom, xf.W, xf.H)
+			if sp.CustomGeometry != nil {
+				parts = buildCustomGeometryParts(*sp.CustomGeometry, xf.W, xf.H)
 			} else if el.CustomPath != nil && !el.CustomPath.Empty() {
 				parts = []dmlGeomPathPart{{Path: *el.CustomPath, FillMode: "norm", Stroke: true}}
 			} else {
@@ -23158,8 +23158,8 @@ func pptxRenderDirectElement(scene *PageScene, fonts *fontCatalog, slideIdx int,
 		}
 		if len(el.Paragraphs) > 0 {
 			textRect := gfxgo.RectXYWH(0, 0, xf.W, xf.H)
-			if sp.CustomGeom != nil {
-				if tr, ok := sp.CustomGeom.textRect(xf.W, xf.H); ok && !tr.Empty() {
+			if sp.CustomGeometry != nil {
+				if tr, ok := sp.CustomGeometry.textRect(xf.W, xf.H); ok && !tr.Empty() {
 					textRect = tr
 				}
 			} else if el.PresetGeometry != "" && el.PresetGeometry != "rect" && el.CustomPath == nil {
@@ -24586,11 +24586,11 @@ func pptxRenderDirectSlideWithZoomDepth(ctx context.Context, p *Presentation, in
 		if ev.ShapeID > 0 && !ev.Hidden && !ev.IsConnector && ev.Kind != "group" && ev.Kind != "table" && ev.Kind != "chart" && ev.Kind != "smartart" {
 			origXF := dmlTransform{X: ev.Bounds.Min.X, Y: ev.Bounds.Min.Y, W: ev.Bounds.Width(), H: ev.Bounds.Height(), Rot: ev.Rotation, FlipH: ev.FlipH, FlipV: ev.FlipV}
 			sp := dmlShapeProps{
-				HasTransform: true,
-				Transform:    origXF,
-				PresetGeom:   ev.PresetGeometry,
-				AdjustValues: ev.AdjustValues,
-				CustomGeom:   pptxCustomGeometryFromPublic(ev.CustomGeometry),
+				HasTransform:   true,
+				Transform:      origXF,
+				PresetGeometry: ev.PresetGeometry,
+				AdjustValues:   ev.AdjustValues,
+				CustomGeometry: pptxCustomGeometryFromPublic(ev.CustomGeometry),
 			}
 			expXF := origXF
 			expanded := false
@@ -25280,9 +25280,9 @@ func pptxRenderModernGraphicFrame(scene *PageScene, fonts *fontCatalog, el Slide
 // 返回: gfxgo.Point 页面坐标空间下的连接点坐标
 func pptxComputeShapeConnectionPoint(xf dmlTransform, sp dmlShapeProps, connIdx int) gfxgo.Point {
 	local := gfxgo.Pt(xf.W*0.5, xf.H*0.5)
-	if sp.CustomGeom != nil && connIdx >= 0 && connIdx < len(sp.CustomGeom.CxnLst) {
-		cxn := sp.CustomGeom.CxnLst[connIdx]
-		env, _ := evalDMLCustomGeomEnvWithUnit(*sp.CustomGeom, xf.W*emuPerPt, xf.H*emuPerPt)
+	if sp.CustomGeometry != nil && connIdx >= 0 && connIdx < len(sp.CustomGeometry.CxnLst) {
+		cxn := sp.CustomGeometry.CxnLst[connIdx]
+		env, _ := evalDMLCustomGeomEnvWithUnit(*sp.CustomGeometry, xf.W*emuPerPt, xf.H*emuPerPt)
 		px := evalDMLGeomArg(cxn.PosX, env) / emuPerPt
 		py := evalDMLGeomArg(cxn.PosY, env) / emuPerPt
 		local = gfxgo.Pt(px, py)
@@ -29604,8 +29604,8 @@ func (p *pptxProvider) pptxResolveBlipPaint(fill dmlFill, partPath string, bound
 	paint.TileFlip = fill.TileSpec.Flip
 	paint.TileAlign = fill.TileSpec.Align
 	paint.ImageEffects = dmlBlipEffectsToSceneImageEffects(fill, th, clrMap, phClr)
-	if fill.HasRotWithShape {
-		rw := fill.RotWithShape
+	if fill.HasRotateWithShape {
+		rw := fill.RotateWithShape
 		paint.RotateWithShape = &rw
 	}
 	return paint, data, format, crop, true
@@ -30582,8 +30582,8 @@ func (p *pptxProvider) pptxResolveOLEElement(slideIdx int, el *pptxRawElement, s
 			res.model.FallbackImageData = fbData
 			res.model.FallbackImageFormat = fbFmt
 			res.model.Crop = dmlSrcRectToCrop(pic.srcRect)
-			if pic.shapeProps.PresetGeom != "" {
-				res.model.PresetGeometry = pic.shapeProps.PresetGeom
+			if pic.shapeProps.PresetGeometry != "" {
+				res.model.PresetGeometry = pic.shapeProps.PresetGeometry
 			}
 			if pic.xfrm.hasOff || pic.xfrm.hasExt {
 				pxf := pptxMergeTransform(pptxTransformSpec{xf: xf, hasOff: true, hasExt: true}, pic.xfrm).xf
@@ -30830,8 +30830,8 @@ func (p *pptxProvider) pptxResolveElementDepth(slideIdx int, el *pptxRawElement,
 		effects := dmlEffectsToSceneEffects(sp.Effects, th, clrMap, nil)
 		imgEff := dmlBlipEffectsToSceneImageEffects(el.blipFill, th, clrMap, nil)
 		var custPath *gfxgo.Path
-		if sp.CustomGeom != nil && xf.W > 0 && xf.H > 0 {
-			cp := buildCustomGeometry(*sp.CustomGeom, xf.W, xf.H)
+		if sp.CustomGeometry != nil && xf.W > 0 && xf.H > 0 {
+			cp := buildCustomGeometry(*sp.CustomGeometry, xf.W, xf.H)
 			if !cp.Empty() {
 				custPath = &cp
 			}
@@ -30993,10 +30993,10 @@ func (p *pptxProvider) pptxResolveElementDepth(slideIdx int, el *pptxRawElement,
 				Effects:             effects,
 				Scene3D:             dmlScene3DToPublic(sp.Scene3D),
 				Shape3D:             dmlShape3DToPublic(sp.Shape3D, th, clrMap),
-				PresetGeometry:      sp.PresetGeom,
+				PresetGeometry:      sp.PresetGeometry,
 				AdjustValues:        sp.AdjustValues,
 				CustomPath:          custPath,
-				CustomGeometry:      pptxCustomGeometryToPublic(sp.CustomGeom),
+				CustomGeometry:      pptxCustomGeometryToPublic(sp.CustomGeometry),
 				LinkURI:             elemLink,
 				Action:              clickAct,
 				HoverAction:         hoverAct,
@@ -31238,8 +31238,8 @@ func (p *pptxProvider) pptxResolveElementDepth(slideIdx int, el *pptxRawElement,
 		strokePtr := dmlStrokeToSceneStroke(sp.Stroke, localBounds, th, clrMap, nil)
 		effectsPtr := dmlEffectsToSceneEffects(sp.Effects, th, clrMap, nil)
 		var custPath *gfxgo.Path
-		if sp.CustomGeom != nil && xf.W > 0 && xf.H > 0 {
-			cp := buildCustomGeometry(*sp.CustomGeom, xf.W, xf.H)
+		if sp.CustomGeometry != nil && xf.W > 0 && xf.H > 0 {
+			cp := buildCustomGeometry(*sp.CustomGeometry, xf.W, xf.H)
 			if !cp.Empty() {
 				custPath = &cp
 			}
@@ -31278,7 +31278,7 @@ func (p *pptxProvider) pptxResolveElementDepth(slideIdx int, el *pptxRawElement,
 		hfTexts := pptxExtractHFTextMap(master, layout)
 		paras := pptxResolveParagraphs(p.pkg, el.partPath, slideNum, el.paras, listChain, styleRef, effPHType, ts, clrMap, nil, hfTexts)
 		kind := "shape"
-		if el.isTextBox || (fillPtr == nil && strokePtr == nil && sp.CustomGeom == nil && (sp.PresetGeom == "" || sp.PresetGeom == "rect") && (el.hasTxBody || len(paras) > 0)) {
+		if el.isTextBox || (fillPtr == nil && strokePtr == nil && sp.CustomGeometry == nil && (sp.PresetGeometry == "" || sp.PresetGeometry == "rect") && (el.hasTxBody || len(paras) > 0)) {
 			kind = "textbox"
 		}
 		var spcFirstLastPtr *bool
@@ -31339,10 +31339,10 @@ func (p *pptxProvider) pptxResolveElementDepth(slideIdx int, el *pptxRawElement,
 				Scene3D:                     dmlScene3DToPublic(sp.Scene3D),
 				Shape3D:                     dmlShape3DToPublic(sp.Shape3D, th, clrMap),
 				StyleRef:                    pptxStyleRefToPublic(styleRef, th, clrMap),
-				PresetGeometry:              sp.PresetGeom,
+				PresetGeometry:              sp.PresetGeometry,
 				AdjustValues:                sp.AdjustValues,
 				CustomPath:                  custPath,
-				CustomGeometry:              pptxCustomGeometryToPublic(sp.CustomGeom),
+				CustomGeometry:              pptxCustomGeometryToPublic(sp.CustomGeometry),
 				ListStyle:                   pptxListStyleToPublicWithPkg(el.lstStyle, th, clrMap, p.pkg, el.partPath),
 				Paragraphs:                  paras,
 				TextPadding:                 [4]float64{padTop, padRight, padBottom, padLeft},
@@ -31742,9 +31742,9 @@ func (p *pptxProvider) pptxResolveTable(slideIdx int, partPath string, raw *pptx
 					hasCSDef = true
 					csDef.defRun.latinFont = styRes.FontLatin
 				}
-				if styRes.FontEA != "" {
+				if styRes.FontEastAsia != "" {
 					hasCSDef = true
-					csDef.defRun.eaFont = styRes.FontEA
+					csDef.defRun.eaFont = styRes.FontEastAsia
 				}
 				if styRes.FontCS != "" {
 					hasCSDef = true
@@ -31949,8 +31949,8 @@ func (p *pptxProvider) pptxRenderResolvedElementDepth(scene *PageScene, fonts *f
 			return
 		}
 		var shapePath gfxgo.Path
-		if el.shapeProps.CustomGeom != nil {
-			shapePath = buildCustomGeometry(*el.shapeProps.CustomGeom, xf.W, xf.H)
+		if el.shapeProps.CustomGeometry != nil {
+			shapePath = buildCustomGeometry(*el.shapeProps.CustomGeometry, xf.W, xf.H)
 		} else if m.PresetGeometry != "" && m.PresetGeometry != "rect" {
 			shapePath = buildPresetGeometry(m.PresetGeometry, xf.W, xf.H, el.shapeProps.AdjustValues)
 		}
@@ -32217,10 +32217,10 @@ func (p *pptxProvider) pptxRenderResolvedElementDepth(scene *PageScene, fonts *f
 			if sp.Fill.Kind == dmlFillLinearGrad || sp.Fill.Kind == dmlFillPathGrad {
 				customGrad := pptxFillToScenePaint(sp.Fill, el.gradFlip, localB, th, el.clrMap, nil)
 				var geomParts []dmlGeomPathPart
-				if sp.CustomGeom != nil {
-					geomParts = buildCustomGeometryParts(*sp.CustomGeom, xf.W, xf.H)
+				if sp.CustomGeometry != nil {
+					geomParts = buildCustomGeometryParts(*sp.CustomGeometry, xf.W, xf.H)
 				} else {
-					geomParts = buildPresetGeometryParts(sp.PresetGeom, xf.W, xf.H, sp.AdjustValues)
+					geomParts = buildPresetGeometryParts(sp.PresetGeometry, xf.W, xf.H, sp.AdjustValues)
 				}
 				effStroke := sp.Stroke
 				if effStroke.Fill.Kind == dmlFillGroup && grpScale.hasGrpFill {
@@ -32275,12 +32275,12 @@ func (p *pptxProvider) pptxRenderResolvedElementDepth(scene *PageScene, fonts *f
 		}
 		if len(m.Paragraphs) > 0 {
 			textRect := gfxgo.RectXYWH(0, 0, xf.W, xf.H)
-			if sp.CustomGeom != nil {
-				if tr, ok := sp.CustomGeom.textRect(xf.W, xf.H); ok && !tr.Empty() {
+			if sp.CustomGeometry != nil {
+				if tr, ok := sp.CustomGeometry.textRect(xf.W, xf.H); ok && !tr.Empty() {
 					textRect = tr
 				}
-			} else if sp.PresetGeom != "" && sp.PresetGeom != "rect" {
-				if tr := presetTextRect(sp.PresetGeom, xf.W, xf.H, sp.AdjustValues); !tr.Empty() {
+			} else if sp.PresetGeometry != "" && sp.PresetGeometry != "rect" {
+				if tr := presetTextRect(sp.PresetGeometry, xf.W, xf.H, sp.AdjustValues); !tr.Empty() {
 					textRect = tr
 				}
 			}

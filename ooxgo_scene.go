@@ -783,8 +783,8 @@ func dmlSrcRectToCrop(sr dmlSrcRect) gfxgo.Rect {
 // 返回: ScenePaint 求值后的场景画刷
 func dmlFillToScenePaint(fill dmlFill, bounds gfxgo.Rect, theme *themeData, clrMap map[string]string, phColor *gfxgo.Color) ScenePaint {
 	applyRotFlag := func(p ScenePaint) ScenePaint {
-		if fill.HasRotWithShape && p.Kind != ScenePaintNone && p.Kind != ScenePaintSolid {
-			rw := fill.RotWithShape
+		if fill.HasRotateWithShape && p.Kind != ScenePaintNone && p.Kind != ScenePaintSolid {
+			rw := fill.RotateWithShape
 			p.RotateWithShape = &rw
 		}
 		return p
@@ -798,7 +798,7 @@ func dmlFillToScenePaint(fill dmlFill, bounds gfxgo.Rect, theme *themeData, clrM
 		}
 		return ScenePaint{Kind: ScenePaintNone}
 	case dmlFillLinearGrad:
-		stops := resolveDMLGradStops(fill.GradStops, theme, clrMap, phColor)
+		stops := resolveDMLGradStops(fill.GradientStops, theme, clrMap, phColor)
 		if len(stops) == 0 {
 			return ScenePaint{Kind: ScenePaintNone}
 		}
@@ -825,9 +825,9 @@ func dmlFillToScenePaint(fill dmlFill, bounds gfxgo.Rect, theme *themeData, clrM
 		if h <= 0 {
 			h = 1
 		}
-		rad := fill.GradAngle * math.Pi / 180.0
+		rad := fill.GradientAngle * math.Pi / 180.0
 		dx, dy := math.Cos(rad), math.Sin(rad)
-		if !fill.HasGradScaled || fill.GradScaled {
+		if !fill.HasGradientScaled || fill.GradientScaled {
 			sx, sy := dx/w, dy/h
 			norm := math.Hypot(sx, sy)
 			if norm > 1e-9 {
@@ -847,7 +847,7 @@ func dmlFillToScenePaint(fill dmlFill, bounds gfxgo.Rect, theme *themeData, clrM
 		if hasTileRect {
 			p.TileRect = gb
 		}
-		flipMode := strings.ToLower(strings.TrimSpace(fill.GradFlip))
+		flipMode := strings.ToLower(strings.TrimSpace(fill.GradientFlip))
 		if flipMode == "x" || flipMode == "y" || flipMode == "xy" {
 			p.GradientFlip = flipMode
 			p.Spread = gfxgo.SpreadReflect
@@ -856,7 +856,7 @@ func dmlFillToScenePaint(fill dmlFill, bounds gfxgo.Rect, theme *themeData, clrM
 		}
 		return applyRotFlag(p)
 	case dmlFillPathGrad:
-		stops := resolveDMLGradStops(fill.GradStops, theme, clrMap, phColor)
+		stops := resolveDMLGradStops(fill.GradientStops, theme, clrMap, phColor)
 		if len(stops) == 0 {
 			return ScenePaint{Kind: ScenePaintNone}
 		}
@@ -875,7 +875,7 @@ func dmlFillToScenePaint(fill dmlFill, bounds gfxgo.Rect, theme *themeData, clrM
 				gb = gfxgo.Rect{Min: gfxgo.Pt(x0, y0), Max: gfxgo.Pt(x1, y1)}
 			}
 		}
-		flipMode := strings.ToLower(strings.TrimSpace(fill.GradFlip))
+		flipMode := strings.ToLower(strings.TrimSpace(fill.GradientFlip))
 		ft := fill.FillToRect
 		if fill.PathType == "rect" || fill.PathType == "shape" {
 			p := PathGradientScenePaint(bounds, [4]float64{ft.L, ft.T, ft.R, ft.B}, fill.PathType, stops)
@@ -923,7 +923,7 @@ func dmlFillToScenePaint(fill dmlFill, bounds gfxgo.Rect, theme *themeData, clrM
 		return applyRotFlag(p)
 	case dmlFillPattern:
 		fg, hasFG := theme.resolveColor(fill.Color, clrMap, phColor)
-		bg, hasBG := theme.resolveColor(fill.BgColor, clrMap, phColor)
+		bg, hasBG := theme.resolveColor(fill.BackgroundColor, clrMap, phColor)
 		if !hasFG && !hasBG {
 			return ScenePaint{Kind: ScenePaintNone}
 		}
@@ -1013,46 +1013,46 @@ func dmlStrokeToSceneStroke(st dmlStroke, bounds gfxgo.Rect, theme *themeData, c
 // 返回: *SceneImageEffects 场景图像特效配置，无特效且不平铺时返回nil
 func dmlBlipEffectsToSceneImageEffects(fill dmlFill, theme *themeData, clrMap map[string]string, phColor *gfxgo.Color) *SceneImageEffects {
 	be := fill.BlipEffects
-	has := len(be.Ops) > 0 || be.HasAlphaMod || be.LumBright != 0 || be.LumContrast != 0 || be.Grayscale || be.HasBiLevel || be.HasClrChange || be.HasDuotone || be.HasClrRepl || be.HasTint || be.HasHSL || be.BlurRad > 0 || be.HasFillOverlay || be.HasAlphaBiLevel || be.AlphaInv || be.HasAlphaRepl || be.AlphaCeiling || be.AlphaFloor || be.HasBrightContrast || be.HasSaturation || be.HasColorTemp || be.HasSharpenSoften || be.HasBgRemoval || be.ArtisticEffect != "" || fill.Tile
+	has := len(be.Ops) > 0 || be.HasAlphaModulate || be.Luminance != 0 || be.Contrast != 0 || be.Grayscale || be.HasBiLevel || be.HasColorChange || be.HasDuotone || be.HasColorReplace || be.HasTint || be.HasHSL || be.BlurRadius > 0 || be.HasFillOverlay || be.HasAlphaBiLevel || be.AlphaInvert || be.HasAlphaReplace || be.AlphaCeiling || be.AlphaFloor || be.HasBrightnessContrast || be.HasSaturation || be.HasColorTemperature || be.HasSharpenSoften || be.HasBackgroundRemoval || be.ArtisticEffect != "" || fill.Tile
 	if !has {
 		return nil
 	}
 	eff := &SceneImageEffects{
-		AlphaModulateFixed:    be.AlphaModFix,
-		HasAlphaModulate:      be.HasAlphaMod,
-		Luminance:             be.LumBright,
-		Contrast:              be.LumContrast,
+		AlphaModulateFixed:    be.AlphaModulateFixed,
+		HasAlphaModulate:      be.HasAlphaModulate,
+		Luminance:             be.Luminance,
+		Contrast:              be.Contrast,
 		Grayscale:             be.Grayscale,
 		BiLevel:               be.BiLevel,
 		HasBiLevel:            be.HasBiLevel,
 		HasTint:               be.HasTint,
 		TintHue:               be.TintHue,
-		TintAmount:            be.TintAmt,
+		TintAmount:            be.TintAmount,
 		HasHSL:                be.HasHSL,
 		HSLHue:                be.HSLHue,
-		HSLSaturation:         be.HSLSat,
-		HSLLuminance:          be.HSLLum,
-		BlurRadius:            be.BlurRad,
+		HSLSaturation:         be.HSLSaturation,
+		HSLLuminance:          be.HSLLuminance,
+		BlurRadius:            be.BlurRadius,
 		HasAlphaBiLevel:       be.HasAlphaBiLevel,
 		AlphaBiLevel:          be.AlphaBiLevel,
-		AlphaInvert:           be.AlphaInv,
-		HasAlphaReplace:       be.HasAlphaRepl,
-		AlphaReplace:          be.AlphaRepl,
+		AlphaInvert:           be.AlphaInvert,
+		HasAlphaReplace:       be.HasAlphaReplace,
+		AlphaReplace:          be.AlphaReplace,
 		AlphaCeiling:          be.AlphaCeiling,
 		AlphaFloor:            be.AlphaFloor,
-		Brightness:            be.BrightContrastB,
-		BrightnessContrast:    be.BrightContrastC,
-		HasBrightnessContrast: be.HasBrightContrast,
+		Brightness:            be.Brightness,
+		BrightnessContrast:    be.BrightnessContrast,
+		HasBrightnessContrast: be.HasBrightnessContrast,
 		HasSaturation:         be.HasSaturation,
 		Saturation:            be.Saturation,
-		HasColorTemperature:   be.HasColorTemp,
-		ColorTemperature:      be.ColorTemp,
+		HasColorTemperature:   be.HasColorTemperature,
+		ColorTemperature:      be.ColorTemperature,
 		HasSharpenSoften:      be.HasSharpenSoften,
 		SharpenSoften:         be.SharpenSoften,
-		HasBackgroundRemoval:  be.HasBgRemoval,
-		BackgroundRemovalRect: dmlSrcRectToCrop(be.BgRemovalRect),
+		HasBackgroundRemoval:  be.HasBackgroundRemoval,
+		BackgroundRemovalRect: dmlSrcRectToCrop(be.BackgroundRemovalRect),
 		ArtisticEffect:        be.ArtisticEffect,
-		ArtisticTransparency:  be.ArtisticTrans,
+		ArtisticTransparency:  be.ArtisticTransparency,
 		ArtisticRadius:        be.ArtisticRadius,
 		ArtisticAmount:        be.ArtisticAmount,
 		ArtisticScale:         be.ArtisticScale,
@@ -1075,9 +1075,9 @@ func dmlBlipEffectsToSceneImageEffects(fill dmlFill, theme *themeData, clrMap ma
 			eff.FillOverlayColor = &fc
 		}
 	}
-	if be.HasClrChange {
-		cf, okF := theme.resolveColor(be.ClrFrom, clrMap, phColor)
-		ct, okT := theme.resolveColor(be.ClrTo, clrMap, phColor)
+	if be.HasColorChange {
+		cf, okF := theme.resolveColor(be.ColorFrom, clrMap, phColor)
+		ct, okT := theme.resolveColor(be.ColorTo, clrMap, phColor)
 		if okF && okT {
 			eff.ColorFrom = &cf
 			eff.ColorTo = &ct
@@ -1091,8 +1091,8 @@ func dmlBlipEffectsToSceneImageEffects(fill dmlFill, theme *themeData, clrMap ma
 			eff.HasDuotone = true
 		}
 	}
-	if be.HasClrRepl {
-		if cr, ok := theme.resolveColor(be.ClrRepl, clrMap, phColor); ok {
+	if be.HasColorReplace {
+		if cr, ok := theme.resolveColor(be.ColorReplace, clrMap, phColor); ok {
 			eff.ColorReplace = &cr
 		}
 	}
@@ -1105,15 +1105,15 @@ func dmlBlipEffectsToSceneImageEffects(fill dmlFill, theme *themeData, clrMap ma
 				Luminance:            rawOp.Luminance,
 				Contrast:             rawOp.Contrast,
 				Threshold:            rawOp.Threshold,
-				HSLHue:               rawOp.Hue,
-				HSLSaturation:        rawOp.Sat,
-				HSLLuminance:         rawOp.Lum,
+				HSLHue:               rawOp.HSLHue,
+				HSLSaturation:        rawOp.HSLSaturation,
+				HSLLuminance:         rawOp.HSLLuminance,
 				Amount:               rawOp.Amount,
 				Radius:               rawOp.Radius,
 				Blend:                rawOp.Blend,
 				Rect:                 dmlSrcRectToCrop(rawOp.Rect),
 				ArtisticEffect:       rawOp.ArtisticEffect,
-				ArtisticTransparency: rawOp.ArtisticTrans,
+				ArtisticTransparency: rawOp.ArtisticTransparency,
 				ArtisticRadius:       rawOp.ArtisticRadius,
 				ArtisticAmount:       rawOp.ArtisticAmount,
 				ArtisticScale:        rawOp.ArtisticScale,
@@ -1177,8 +1177,8 @@ func dmlEffectsToSceneEffects(eff dmlEffects, theme *themeData, clrMap map[strin
 		}
 		sh := &SceneEffect{
 			Blur:      eff.OuterShadow.BlurRad,
-			Distance:  eff.OuterShadow.Dist,
-			Direction: eff.OuterShadow.Dir,
+			Distance:  eff.OuterShadow.Distance,
+			Direction: eff.OuterShadow.Direction,
 			Color:     c,
 			ScaleX:    sx,
 			ScaleY:    sy,
@@ -1186,8 +1186,8 @@ func dmlEffectsToSceneEffects(eff dmlEffects, theme *themeData, clrMap map[strin
 			SkewY:     eff.OuterShadow.KY,
 			Align:     eff.OuterShadow.Align,
 		}
-		if eff.OuterShadow.HasRotWithShape {
-			rw := eff.OuterShadow.RotWithShape
+		if eff.OuterShadow.HasRotateWithShape {
+			rw := eff.OuterShadow.RotateWithShape
 			sh.RotateWithShape = &rw
 		}
 		out.OuterShadow = sh
@@ -1202,8 +1202,8 @@ func dmlEffectsToSceneEffects(eff dmlEffects, theme *themeData, clrMap map[strin
 		}
 		out.OuterShadow = &SceneEffect{
 			Blur:      blur,
-			Distance:  eff.PrstShadow.Dist,
-			Direction: eff.PrstShadow.Dir,
+			Distance:  eff.PrstShadow.Distance,
+			Direction: eff.PrstShadow.Direction,
 			Color:     c,
 			ScaleX:    1,
 			ScaleY:    1,
@@ -1217,8 +1217,8 @@ func dmlEffectsToSceneEffects(eff dmlEffects, theme *themeData, clrMap map[strin
 		}
 		out.InnerShadow = &SceneEffect{
 			Blur:      eff.InnerShadow.BlurRad,
-			Distance:  eff.InnerShadow.Dist,
-			Direction: eff.InnerShadow.Dir,
+			Distance:  eff.InnerShadow.Distance,
+			Direction: eff.InnerShadow.Direction,
 			Color:     c,
 		}
 	}
@@ -1244,28 +1244,28 @@ func dmlEffectsToSceneEffects(eff dmlEffects, theme *themeData, clrMap map[strin
 		if sy == 0 {
 			sy = -1
 		}
-		endPos := eff.Reflection.EndPos
-		if !eff.Reflection.HasEndPos && endPos == 0 {
+		endPos := eff.Reflection.EndPosition
+		if !eff.Reflection.HasEndPosition && endPos == 0 {
 			endPos = 1
 		}
 		rf := &SceneEffect{
 			Blur:           eff.Reflection.BlurRad,
-			Distance:       eff.Reflection.Dist,
-			Direction:      eff.Reflection.Dir,
+			Distance:       eff.Reflection.Distance,
+			Direction:      eff.Reflection.Direction,
 			StartAlpha:     eff.Reflection.StA,
 			EndAlpha:       eff.Reflection.EndA,
-			StartPosition:  eff.Reflection.StPos,
+			StartPosition:  eff.Reflection.StartPosition,
 			EndPosition:    endPos,
-			HasEndPosition: eff.Reflection.HasEndPos,
-			FadeDirection:  eff.Reflection.FadeDir,
+			HasEndPosition: eff.Reflection.HasEndPosition,
+			FadeDirection:  eff.Reflection.FadeDirection,
 			ScaleX:         sx,
 			ScaleY:         sy,
 			SkewX:          eff.Reflection.KX,
 			SkewY:          eff.Reflection.KY,
 			Align:          eff.Reflection.Align,
 		}
-		if eff.Reflection.HasRotWithShape {
-			rw := eff.Reflection.RotWithShape
+		if eff.Reflection.HasRotateWithShape {
+			rw := eff.Reflection.RotateWithShape
 			rf.RotateWithShape = &rw
 		}
 		out.Reflection = rf
@@ -1286,9 +1286,9 @@ func dmlEffectsToSceneEffects(eff dmlEffects, theme *themeData, clrMap map[strin
 				Blend:      op.Blend,
 				Radius:     op.Radius,
 				Hue:        op.Hue,
-				Saturation: op.Sat,
-				Luminance:  op.Lum,
-				Brightness: op.Bright,
+				Saturation: op.Saturation,
+				Luminance:  op.Luminance,
+				Brightness: op.Brightness,
 				Contrast:   op.Contrast,
 				Amount:     op.Amount,
 			}
@@ -1471,10 +1471,10 @@ func dmlShapeToSceneElementsWithGroup(sp dmlShapeProps, grpFill dmlFill, childTo
 		return nil
 	}
 	var parts []dmlGeomPathPart
-	if sp.CustomGeom != nil {
-		parts = buildCustomGeometryParts(*sp.CustomGeom, w, h)
+	if sp.CustomGeometry != nil {
+		parts = buildCustomGeometryParts(*sp.CustomGeometry, w, h)
 	} else {
-		parts = buildPresetGeometryParts(sp.PresetGeom, w, h, sp.AdjustValues)
+		parts = buildPresetGeometryParts(sp.PresetGeometry, w, h, sp.AdjustValues)
 	}
 	if len(parts) == 0 {
 		return nil
@@ -1511,7 +1511,7 @@ func dmlShapeToSceneElementsWithGroup(sp dmlShapeProps, grpFill dmlFill, childTo
 		}
 		if ok && len(data) > 0 {
 			imgEff := dmlBlipEffectsToSceneImageEffects(effFill, theme, clrMap, phColor)
-			noRotImg := effFill.HasRotWithShape && !effFill.RotWithShape && (sp.Transform.Rot != 0 || sp.Transform.FlipH || sp.Transform.FlipV)
+			noRotImg := effFill.HasRotateWithShape && !effFill.RotateWithShape && (sp.Transform.Rot != 0 || sp.Transform.FlipH || sp.Transform.FlipV)
 			imgBounds := localBounds
 			imgMat := mat
 			grpBlipClip := false
@@ -1539,7 +1539,7 @@ func dmlShapeToSceneElementsWithGroup(sp dmlShapeProps, grpFill dmlFill, childTo
 					imgBounds = gfxgo.Rect{Min: gfxgo.Pt(x0, y0), Max: gfxgo.Pt(x1, y1)}
 				}
 			}
-			needClip := grpBlipClip || noRotImg || hasOverflowFillRect || sp.CustomGeom != nil || (sp.PresetGeom != "" && sp.PresetGeom != "rect")
+			needClip := grpBlipClip || noRotImg || hasOverflowFillRect || sp.CustomGeometry != nil || (sp.PresetGeometry != "" && sp.PresetGeometry != "rect")
 			has3D := dmlHas3DSceneOrShape(sp.Scene3D, sp.Shape3D)
 			has3DExtrude := dmlHas3D(sp.Shape3D)
 			var imgSc3 *Drawing3DScene

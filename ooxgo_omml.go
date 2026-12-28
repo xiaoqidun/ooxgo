@@ -2705,15 +2705,15 @@ func ommlResolveThemeFontAlias(alias string, theme *themeData) string {
 			return theme.MajorFont.Latin
 		}
 	case "+mj-ea", "majoreastasia":
-		if theme.MajorFont.EA != "" {
-			return theme.MajorFont.EA
+		if theme.MajorFont.EastAsia != "" {
+			return theme.MajorFont.EastAsia
 		}
 		if theme.MajorFont.Latin != "" {
 			return theme.MajorFont.Latin
 		}
 	case "+mj-cs", "majorbidi":
-		if theme.MajorFont.CS != "" {
-			return theme.MajorFont.CS
+		if theme.MajorFont.ComplexScript != "" {
+			return theme.MajorFont.ComplexScript
 		}
 		if theme.MajorFont.Latin != "" {
 			return theme.MajorFont.Latin
@@ -2723,15 +2723,15 @@ func ommlResolveThemeFontAlias(alias string, theme *themeData) string {
 			return theme.MinorFont.Latin
 		}
 	case "+mn-ea", "minoreastasia":
-		if theme.MinorFont.EA != "" {
-			return theme.MinorFont.EA
+		if theme.MinorFont.EastAsia != "" {
+			return theme.MinorFont.EastAsia
 		}
 		if theme.MinorFont.Latin != "" {
 			return theme.MinorFont.Latin
 		}
 	case "+mn-cs", "minorbidi":
-		if theme.MinorFont.CS != "" {
-			return theme.MinorFont.CS
+		if theme.MinorFont.ComplexScript != "" {
+			return theme.MinorFont.ComplexScript
 		}
 		if theme.MinorFont.Latin != "" {
 			return theme.MinorFont.Latin

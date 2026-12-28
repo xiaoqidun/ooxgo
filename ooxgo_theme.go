@@ -332,14 +332,14 @@ type dmlColorSpec struct {
 
 // dmlFontCollection 表示主题字体的主要或次要字族集合
 type dmlFontCollection struct {
-	Latin   string
-	EA      string
-	CS      string
-	Hans    string
-	Hant    string
-	Jpan    string
-	Hang    string
-	Scripts map[string]string
+	Latin         string
+	EastAsia      string
+	ComplexScript string
+	Hans          string
+	Hant          string
+	Jpan          string
+	Hang          string
+	Scripts       map[string]string
 }
 
 // themeObjectDefault 表示主题objectDefaults中的单个对象默认样式原始XML与分解子元素
@@ -594,10 +594,10 @@ func isZeroThemeColor(c gfxgo.Color) bool {
 // 返回: dmlFontCollection 内部字体集合
 func themeFontCollectionFromSpec(spec ThemeFontSpec) dmlFontCollection {
 	fc := dmlFontCollection{
-		Latin:   spec.Latin,
-		EA:      spec.EastAsia,
-		CS:      spec.ComplexScript,
-		Scripts: make(map[string]string, len(spec.Scripts)),
+		Latin:         spec.Latin,
+		EastAsia:      spec.EastAsia,
+		ComplexScript: spec.ComplexScript,
+		Scripts:       make(map[string]string, len(spec.Scripts)),
 	}
 	for k, v := range spec.Scripts {
 		if k == "" || v == "" {
@@ -624,8 +624,8 @@ func themeFontCollectionFromSpec(spec ThemeFontSpec) dmlFontCollection {
 func themeFontSpecFromCollection(fc dmlFontCollection) ThemeFontSpec {
 	spec := ThemeFontSpec{
 		Latin:         fc.Latin,
-		EastAsia:      fc.EA,
-		ComplexScript: fc.CS,
+		EastAsia:      fc.EastAsia,
+		ComplexScript: fc.ComplexScript,
 	}
 	if len(fc.Scripts) > 0 || fc.Hans != "" || fc.Hant != "" || fc.Jpan != "" || fc.Hang != "" {
 		scripts := make(map[string]string, len(fc.Scripts)+4)
@@ -1542,8 +1542,8 @@ func rewriteDrawingMLPrefix(raw []byte, targetPfx string) []byte {
 // 返回: ThemeFillStyle 公开主题填充样式
 func publicThemeFillFromDML(f dmlFill, raw []byte, td *themeData) ThemeFillStyle {
 	out := ThemeFillStyle{RawXML: bytes.Clone(raw)}
-	if f.HasRotWithShape {
-		rw := f.RotWithShape
+	if f.HasRotateWithShape {
+		rw := f.RotateWithShape
 		out.RotateWithShape = &rw
 	}
 	resolveSpec := func(spec dmlColorSpec) (*gfxgo.Color, string, []ThemeColorTransform) {
@@ -1567,17 +1567,17 @@ func publicThemeFillFromDML(f dmlFill, raw []byte, td *themeData) ThemeFillStyle
 		out.Color, out.SchemeColor, out.ColorTransforms = resolveSpec(f.Color)
 	case dmlFillLinearGrad, dmlFillPathGrad:
 		out.Kind = "gradient"
-		out.GradientAngle = f.GradAngle
-		if f.HasGradScaled {
-			sc := f.GradScaled
+		out.GradientAngle = f.GradientAngle
+		if f.HasGradientScaled {
+			sc := f.GradientScaled
 			out.GradientScaled = &sc
 		}
 		if f.Kind == dmlFillPathGrad {
 			out.PathType = f.PathType
 		}
-		if len(f.GradStops) > 0 {
-			out.GradientStops = make([]ThemeGradientStop, len(f.GradStops))
-			for i, gs := range f.GradStops {
+		if len(f.GradientStops) > 0 {
+			out.GradientStops = make([]ThemeGradientStop, len(f.GradientStops))
+			for i, gs := range f.GradientStops {
 				cp, scheme, mods := resolveSpec(gs.Color)
 				st := ThemeGradientStop{
 					Offset:          gs.Pos,
@@ -1595,7 +1595,7 @@ func publicThemeFillFromDML(f dmlFill, raw []byte, td *themeData) ThemeFillStyle
 		out.Kind = "pattern"
 		out.Pattern = f.Pattern
 		out.Color, out.SchemeColor, out.ColorTransforms = resolveSpec(f.Color)
-		out.BackgroundColor, out.BackgroundSchemeColor, out.BackgroundColorTransforms = resolveSpec(f.BgColor)
+		out.BackgroundColor, out.BackgroundSchemeColor, out.BackgroundColorTransforms = resolveSpec(f.BackgroundColor)
 	}
 	return out
 }
@@ -1613,8 +1613,8 @@ func dmlFillFromPublicTheme(f ThemeFillStyle) dmlFill {
 	}
 	var out dmlFill
 	if f.RotateWithShape != nil {
-		out.HasRotWithShape = true
-		out.RotWithShape = *f.RotateWithShape
+		out.HasRotateWithShape = true
+		out.RotateWithShape = *f.RotateWithShape
 	}
 	makeColor := func(scheme string, c *gfxgo.Color, mods []ThemeColorTransform) dmlColorSpec {
 		dMods := dmlColorModsFromTheme(mods)
@@ -1649,21 +1649,21 @@ func dmlFillFromPublicTheme(f ThemeFillStyle) dmlFill {
 			out.PathType = f.PathType
 		} else {
 			out.Kind = dmlFillLinearGrad
-			out.GradAngle = mod360(f.GradientAngle)
+			out.GradientAngle = mod360(f.GradientAngle)
 			if f.GradientScaled != nil {
-				out.HasGradScaled = true
-				out.GradScaled = *f.GradientScaled
+				out.HasGradientScaled = true
+				out.GradientScaled = *f.GradientScaled
 			}
 		}
 		if len(f.GradientStops) > 0 {
-			out.GradStops = make([]dmlGradStop, len(f.GradientStops))
+			out.GradientStops = make([]dmlGradStop, len(f.GradientStops))
 			for i, gs := range f.GradientStops {
 				var cPtr *gfxgo.Color
 				if gs.HasColor || !isZeroThemeColor(gs.Color) {
 					cp := gs.Color
 					cPtr = &cp
 				}
-				out.GradStops[i] = dmlGradStop{Pos: clamp01(gs.Offset), Color: makeColor(gs.SchemeColor, cPtr, gs.ColorTransforms)}
+				out.GradientStops[i] = dmlGradStop{Pos: clamp01(gs.Offset), Color: makeColor(gs.SchemeColor, cPtr, gs.ColorTransforms)}
 			}
 		}
 	case "pattern":
@@ -1674,7 +1674,7 @@ func dmlFillFromPublicTheme(f ThemeFillStyle) dmlFill {
 		}
 		out.Color = makeColor(f.SchemeColor, f.Color, f.ColorTransforms)
 		if f.BackgroundSchemeColor != "" || f.BackgroundColor != nil || len(f.BackgroundColorTransforms) > 0 {
-			out.BgColor = makeColor(f.BackgroundSchemeColor, f.BackgroundColor, f.BackgroundColorTransforms)
+			out.BackgroundColor = makeColor(f.BackgroundSchemeColor, f.BackgroundColor, f.BackgroundColorTransforms)
 		}
 	}
 	return out
@@ -1922,18 +1922,18 @@ func dmlEffectsFromPublic(eff *SceneEffects) dmlEffects {
 	if eff.OuterShadow != nil {
 		sh := eff.OuterShadow
 		if sh.Preset != "" {
-			out.PrstShadow = dmlEffectSpec{Has: true, Prst: sh.Preset, BlurRad: sh.Blur, Dist: sh.Distance, Dir: sh.Direction, Color: mkColor(sh.Color)}
+			out.PrstShadow = dmlEffectSpec{Has: true, Prst: sh.Preset, BlurRad: sh.Blur, Distance: sh.Distance, Direction: sh.Direction, Color: mkColor(sh.Color)}
 		} else {
-			spec := dmlEffectSpec{Has: true, BlurRad: sh.Blur, Dist: sh.Distance, Dir: sh.Direction, Color: mkColor(sh.Color), SX: sh.ScaleX, SY: sh.ScaleY, KX: sh.SkewX, KY: sh.SkewY, Align: sh.Align}
+			spec := dmlEffectSpec{Has: true, BlurRad: sh.Blur, Distance: sh.Distance, Direction: sh.Direction, Color: mkColor(sh.Color), SX: sh.ScaleX, SY: sh.ScaleY, KX: sh.SkewX, KY: sh.SkewY, Align: sh.Align}
 			if sh.RotateWithShape != nil {
-				spec.HasRotWithShape = true
-				spec.RotWithShape = *sh.RotateWithShape
+				spec.HasRotateWithShape = true
+				spec.RotateWithShape = *sh.RotateWithShape
 			}
 			out.OuterShadow = spec
 		}
 	}
 	if eff.InnerShadow != nil {
-		out.InnerShadow = dmlEffectSpec{Has: true, BlurRad: eff.InnerShadow.Blur, Dist: eff.InnerShadow.Distance, Dir: eff.InnerShadow.Direction, Color: mkColor(eff.InnerShadow.Color)}
+		out.InnerShadow = dmlEffectSpec{Has: true, BlurRad: eff.InnerShadow.Blur, Distance: eff.InnerShadow.Distance, Direction: eff.InnerShadow.Direction, Color: mkColor(eff.InnerShadow.Color)}
 	}
 	if eff.Glow != nil {
 		out.Glow = dmlEffectSpec{Has: true, Rad: eff.Glow.Radius, Color: mkColor(eff.Glow.Color)}
@@ -1943,10 +1943,10 @@ func dmlEffectsFromPublic(eff *SceneEffects) dmlEffects {
 	}
 	if eff.Reflection != nil {
 		rf := eff.Reflection
-		spec := dmlEffectSpec{Has: true, BlurRad: rf.Blur, Dist: rf.Distance, Dir: rf.Direction, StA: rf.StartAlpha, EndA: rf.EndAlpha, StPos: rf.StartPosition, EndPos: rf.EndPosition, HasEndPos: rf.HasEndPosition, FadeDir: rf.FadeDirection, SX: rf.ScaleX, SY: rf.ScaleY, KX: rf.SkewX, KY: rf.SkewY, Align: rf.Align}
+		spec := dmlEffectSpec{Has: true, BlurRad: rf.Blur, Distance: rf.Distance, Direction: rf.Direction, StA: rf.StartAlpha, EndA: rf.EndAlpha, StartPosition: rf.StartPosition, EndPosition: rf.EndPosition, HasEndPosition: rf.HasEndPosition, FadeDirection: rf.FadeDirection, SX: rf.ScaleX, SY: rf.ScaleY, KX: rf.SkewX, KY: rf.SkewY, Align: rf.Align}
 		if rf.RotateWithShape != nil {
-			spec.HasRotWithShape = true
-			spec.RotWithShape = *rf.RotateWithShape
+			spec.HasRotateWithShape = true
+			spec.RotateWithShape = *rf.RotateWithShape
 		}
 		out.Reflection = spec
 	}
@@ -2415,22 +2415,22 @@ func defaultTheme() *themeData {
 			FillStyles: []dmlFill{
 				solidPH,
 				{
-					Kind:            dmlFillLinearGrad,
-					GradAngle:       90,
-					HasRotWithShape: true,
-					RotWithShape:    true,
-					GradStops: []dmlGradStop{
+					Kind:               dmlFillLinearGrad,
+					GradientAngle:      90,
+					HasRotateWithShape: true,
+					RotateWithShape:    true,
+					GradientStops: []dmlGradStop{
 						{Pos: 0, Color: phMod(dmlColorMod{Kind: dmlModLumMod, Value: 1.1}, dmlColorMod{Kind: dmlModSatMod, Value: 1.05}, dmlColorMod{Kind: dmlModTint, Value: 0.67})},
 						{Pos: 0.5, Color: phMod(dmlColorMod{Kind: dmlModLumMod, Value: 1.05}, dmlColorMod{Kind: dmlModSatMod, Value: 1.03}, dmlColorMod{Kind: dmlModTint, Value: 0.73})},
 						{Pos: 1, Color: phMod(dmlColorMod{Kind: dmlModLumMod, Value: 1.05}, dmlColorMod{Kind: dmlModSatMod, Value: 1.09}, dmlColorMod{Kind: dmlModTint, Value: 0.81})},
 					},
 				},
 				{
-					Kind:            dmlFillLinearGrad,
-					GradAngle:       90,
-					HasRotWithShape: true,
-					RotWithShape:    true,
-					GradStops: []dmlGradStop{
+					Kind:               dmlFillLinearGrad,
+					GradientAngle:      90,
+					HasRotateWithShape: true,
+					RotateWithShape:    true,
+					GradientStops: []dmlGradStop{
 						{Pos: 0, Color: phMod(dmlColorMod{Kind: dmlModSatMod, Value: 1.03}, dmlColorMod{Kind: dmlModLumMod, Value: 1.02}, dmlColorMod{Kind: dmlModTint, Value: 0.94})},
 						{Pos: 0.5, Color: phMod(dmlColorMod{Kind: dmlModSatMod, Value: 1.1}, dmlColorMod{Kind: dmlModLumMod, Value: 1.0}, dmlColorMod{Kind: dmlModShade, Value: 1.0})},
 						{Pos: 1, Color: phMod(dmlColorMod{Kind: dmlModLumMod, Value: 0.99}, dmlColorMod{Kind: dmlModSatMod, Value: 1.2}, dmlColorMod{Kind: dmlModShade, Value: 0.78})},
@@ -2444,11 +2444,11 @@ func defaultTheme() *themeData {
 				solidPH,
 				{Kind: dmlFillSolid, Color: phMod(dmlColorMod{Kind: dmlModTint, Value: 0.95}, dmlColorMod{Kind: dmlModSatMod, Value: 1.7})},
 				{
-					Kind:            dmlFillLinearGrad,
-					GradAngle:       90,
-					HasRotWithShape: true,
-					RotWithShape:    true,
-					GradStops: []dmlGradStop{
+					Kind:               dmlFillLinearGrad,
+					GradientAngle:      90,
+					HasRotateWithShape: true,
+					RotateWithShape:    true,
+					GradientStops: []dmlGradStop{
 						{Pos: 0, Color: phMod(dmlColorMod{Kind: dmlModTint, Value: 0.93}, dmlColorMod{Kind: dmlModSatMod, Value: 1.5}, dmlColorMod{Kind: dmlModShade, Value: 0.98}, dmlColorMod{Kind: dmlModLumMod, Value: 1.02})},
 						{Pos: 0.5, Color: phMod(dmlColorMod{Kind: dmlModTint, Value: 0.98}, dmlColorMod{Kind: dmlModSatMod, Value: 1.3}, dmlColorMod{Kind: dmlModShade, Value: 0.9}, dmlColorMod{Kind: dmlModLumMod, Value: 1.03})},
 						{Pos: 1, Color: phMod(dmlColorMod{Kind: dmlModShade, Value: 0.63}, dmlColorMod{Kind: dmlModSatMod, Value: 1.2})},
@@ -2807,9 +2807,9 @@ func parseThemeFontCollection(sc *xmlScanner) dmlFontCollection {
 				case "latin":
 					fc.Latin = sc.attrValue("typeface")
 				case "ea":
-					fc.EA = sc.attrValue("typeface")
+					fc.EastAsia = sc.attrValue("typeface")
 				case "cs":
-					fc.CS = sc.attrValue("typeface")
+					fc.ComplexScript = sc.attrValue("typeface")
 				case "font":
 					script := sc.attrValue("script")
 					tf := sc.attrValue("typeface")
@@ -4703,8 +4703,8 @@ func (t *themeData) resolveThemeFontForLang(slot, lang string) string {
 	}
 	switch defaultKind {
 	case "ea":
-		if fc.EA != "" {
-			return fc.EA
+		if fc.EastAsia != "" {
+			return fc.EastAsia
 		}
 		if fc.Hans != "" {
 			return fc.Hans
@@ -4720,17 +4720,17 @@ func (t *themeData) resolveThemeFontForLang(slot, lang string) string {
 		}
 		return fc.Latin
 	case "cs":
-		if fc.CS != "" {
-			return fc.CS
+		if fc.ComplexScript != "" {
+			return fc.ComplexScript
 		}
 		return fc.Latin
 	default:
 		if fc.Latin != "" {
 			return fc.Latin
 		}
-		if fc.EA != "" {
-			return fc.EA
+		if fc.EastAsia != "" {
+			return fc.EastAsia
 		}
-		return fc.CS
+		return fc.ComplexScript
 	}
 }

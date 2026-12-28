@@ -150,126 +150,126 @@ type dmlTileSpec struct {
 
 // dmlBlipEffectOp 表示<a:blip>或<a14:imgEffect>中按XML声明顺序出现的单个图像色效操作
 type dmlBlipEffectOp struct {
-	Kind               string
-	Alpha              float64
-	Luminance          float64
-	Contrast           float64
-	Threshold          float64
-	ColorFrom          dmlColorSpec
-	ColorTo            dmlColorSpec
-	Duotone            [2]dmlColorSpec
-	Color              dmlColorSpec
-	Hue                float64
-	Sat                float64
-	Lum                float64
-	Amount             float64
-	Radius             float64
-	HasGrow            bool
-	Grow               bool
-	Blend              string
-	Rect               dmlSrcRect
-	ArtisticEffect     string
-	ArtisticTrans      float64
-	ArtisticRadius     float64
-	ArtisticAmount     float64
-	ArtisticScale      float64
-	ArtisticCrackSpace float64
+	Kind                 string
+	Alpha                float64
+	Luminance            float64
+	Contrast             float64
+	Threshold            float64
+	ColorFrom            dmlColorSpec
+	ColorTo              dmlColorSpec
+	Duotone              [2]dmlColorSpec
+	Color                dmlColorSpec
+	HSLHue               float64
+	HSLSaturation        float64
+	HSLLuminance         float64
+	Amount               float64
+	Radius               float64
+	HasGrow              bool
+	Grow                 bool
+	Blend                string
+	Rect                 dmlSrcRect
+	ArtisticEffect       string
+	ArtisticTransparency float64
+	ArtisticRadius       float64
+	ArtisticAmount       float64
+	ArtisticScale        float64
+	ArtisticCrackSpace   float64
 }
 
 // dmlBlipEffects 表示<a:blip>及<a14:imgProps>内部声明的图像颜色、透明度与艺术特效集合
 type dmlBlipEffects struct {
-	AlphaModFix        float64
-	HasAlphaMod        bool
-	LumBright          float64
-	LumContrast        float64
-	Grayscale          bool
-	BiLevel            float64
-	HasBiLevel         bool
-	ClrFrom            dmlColorSpec
-	ClrTo              dmlColorSpec
-	HasClrChange       bool
-	Duotone            [2]dmlColorSpec
-	HasDuotone         bool
-	ClrRepl            dmlColorSpec
-	HasClrRepl         bool
-	HasTint            bool
-	TintHue            float64
-	TintAmt            float64
-	HasHSL             bool
-	HSLHue             float64
-	HSLSat             float64
-	HSLLum             float64
-	BlurRad            float64
-	HasBlurGrow        bool
-	BlurGrow           bool
-	HasFillOverlay     bool
-	FillOverlayBlend   string
-	FillOverlayColor   dmlColorSpec
-	HasAlphaBiLevel    bool
-	AlphaBiLevel       float64
-	AlphaInv           bool
-	HasAlphaRepl       bool
-	AlphaRepl          float64
-	AlphaCeiling       bool
-	AlphaFloor         bool
-	BrightContrastB    float64
-	BrightContrastC    float64
-	HasBrightContrast  bool
-	HasSaturation      bool
-	Saturation         float64
-	HasColorTemp       bool
-	ColorTemp          float64
-	HasSharpenSoften   bool
-	SharpenSoften      float64
-	HasBgRemoval       bool
-	BgRemovalRect      dmlSrcRect
-	ArtisticEffect     string
-	ArtisticTrans      float64
-	ArtisticRadius     float64
-	ArtisticAmount     float64
-	ArtisticScale      float64
-	ArtisticCrackSpace float64
-	Ops                []dmlBlipEffectOp
+	AlphaModulateFixed    float64
+	HasAlphaModulate      bool
+	Luminance             float64
+	Contrast              float64
+	Grayscale             bool
+	BiLevel               float64
+	HasBiLevel            bool
+	ColorFrom             dmlColorSpec
+	ColorTo               dmlColorSpec
+	HasColorChange        bool
+	Duotone               [2]dmlColorSpec
+	HasDuotone            bool
+	ColorReplace          dmlColorSpec
+	HasColorReplace       bool
+	HasTint               bool
+	TintHue               float64
+	TintAmount            float64
+	HasHSL                bool
+	HSLHue                float64
+	HSLSaturation         float64
+	HSLLuminance          float64
+	BlurRadius            float64
+	HasBlurGrow           bool
+	BlurGrow              bool
+	HasFillOverlay        bool
+	FillOverlayBlend      string
+	FillOverlayColor      dmlColorSpec
+	HasAlphaBiLevel       bool
+	AlphaBiLevel          float64
+	AlphaInvert           bool
+	HasAlphaReplace       bool
+	AlphaReplace          float64
+	AlphaCeiling          bool
+	AlphaFloor            bool
+	Brightness            float64
+	BrightnessContrast    float64
+	HasBrightnessContrast bool
+	HasSaturation         bool
+	Saturation            float64
+	HasColorTemperature   bool
+	ColorTemperature      float64
+	HasSharpenSoften      bool
+	SharpenSoften         float64
+	HasBackgroundRemoval  bool
+	BackgroundRemovalRect dmlSrcRect
+	ArtisticEffect        string
+	ArtisticTransparency  float64
+	ArtisticRadius        float64
+	ArtisticAmount        float64
+	ArtisticScale         float64
+	ArtisticCrackSpace    float64
+	Ops                   []dmlBlipEffectOp
 }
 
 // dmlEffectSpec 表示单个DrawingML效果（阴影、发光、柔边、倒影或模糊）解析参数
 type dmlEffectSpec struct {
-	Has             bool
-	BlurRad         float64
-	Dist            float64
-	Dir             float64
-	Rad             float64
-	Color           dmlColorSpec
-	SX              float64
-	SY              float64
-	KX              float64
-	KY              float64
-	Align           string
-	StA             float64
-	EndA            float64
-	StPos           float64
-	EndPos          float64
-	HasEndPos       bool
-	FadeDir         float64
-	Prst            string
-	HasRotWithShape bool
-	RotWithShape    bool
-	HasGrow         bool
-	Grow            bool
+	Has                bool
+	BlurRad            float64
+	Distance           float64
+	Direction          float64
+	Rad                float64
+	Color              dmlColorSpec
+	SX                 float64
+	SY                 float64
+	KX                 float64
+	KY                 float64
+	Align              string
+	StA                float64
+	EndA               float64
+	StartPosition      float64
+	EndPosition        float64
+	HasEndPosition     bool
+	FadeDirection      float64
+	Prst               string
+	HasRotateWithShape bool
+	RotateWithShape    bool
+	HasGrow            bool
+	Grow               bool
 }
 
 // dmlDAGFilterOp 表示<a:effectDag>中按声明顺序解析出的扩展滤镜操作
 type dmlDAGFilterOp struct {
-	Kind     string
-	Blend    string
-	Color    dmlColorSpec
-	Radius   float64
-	Hue      float64
-	Sat      float64
-	Lum      float64
-	Bright   float64
-	Contrast float64
-	Amount   float64
+	Kind       string
+	Blend      string
+	Color      dmlColorSpec
+	Radius     float64
+	Hue        float64
+	Saturation float64
+	Luminance  float64
+	Brightness float64
+	Contrast   float64
+	Amount     float64
 }
 
 // dmlEffects 表示<a:effectLst>或<a:effectDag>容器解析得到的全部视觉效果集合
@@ -286,28 +286,28 @@ type dmlEffects struct {
 
 // dmlFill 表示DrawingML完整填充样式
 type dmlFill struct {
-	Kind            dmlFillKind
-	Color           dmlColorSpec
-	BgColor         dmlColorSpec
-	GradStops       []dmlGradStop
-	GradAngle       float64
-	GradScaled      bool
-	HasGradScaled   bool
-	GradFlip        string
-	PathType        string
-	FillToRect      dmlSrcRect
-	TileRect        dmlSrcRect
-	BlipRID         string
-	BlipSVGRID      string
-	BlipEffects     dmlBlipEffects
-	Stretch         bool
-	FillRect        dmlSrcRect
-	Tile            bool
-	TileSpec        dmlTileSpec
-	SrcRect         dmlSrcRect
-	Pattern         string
-	RotWithShape    bool
-	HasRotWithShape bool
+	Kind               dmlFillKind
+	Color              dmlColorSpec
+	BackgroundColor    dmlColorSpec
+	GradientStops      []dmlGradStop
+	GradientAngle      float64
+	GradientScaled     bool
+	HasGradientScaled  bool
+	GradientFlip       string
+	PathType           string
+	FillToRect         dmlSrcRect
+	TileRect           dmlSrcRect
+	BlipRID            string
+	BlipSVGRID         string
+	BlipEffects        dmlBlipEffects
+	Stretch            bool
+	FillRect           dmlSrcRect
+	Tile               bool
+	TileSpec           dmlTileSpec
+	SrcRect            dmlSrcRect
+	Pattern            string
+	RotateWithShape    bool
+	HasRotateWithShape bool
 }
 
 // dmlLineEnd 表示线条起止箭头端点规格
@@ -434,28 +434,28 @@ type dmlGeomRect struct {
 
 // dmlGeomAdjustHandle 表示自定义几何<a:ahLst>中的二维直角(ahXY)或极坐标(ahPolar)调整手柄定义
 type dmlGeomAdjustHandle struct {
-	Kind     string
-	PosX     string
-	PosY     string
-	GdRefX   string
-	MinX     string
-	MaxX     string
-	GdRefY   string
-	MinY     string
-	MaxY     string
-	GdRefR   string
-	MinR     string
-	MaxR     string
-	GdRefAng string
-	MinAng   string
-	MaxAng   string
+	Kind          string
+	PosX          string
+	PosY          string
+	GuideRefX     string
+	MinX          string
+	MaxX          string
+	GuideRefY     string
+	MinY          string
+	MaxY          string
+	GuideRefR     string
+	MinR          string
+	MaxR          string
+	GuideRefAngle string
+	MinAngle      string
+	MaxAngle      string
 }
 
 // dmlGeomConnectionSite 表示自定义几何<a:cxnLst>中的单个连接点角度与坐标表达式
 type dmlGeomConnectionSite struct {
-	Ang  string
-	PosX string
-	PosY string
+	Angle string
+	PosX  string
+	PosY  string
 }
 
 // dmlCustomGeom 表示ECMA-376<a:custGeom>完整自定义几何定义
@@ -485,21 +485,21 @@ type dmlBackdrop3D struct {
 
 // dmlScene3D 表示<a:scene3d>三维相机视角、旋转角度与光照方向配置
 type dmlScene3D struct {
-	Has         bool
-	Camera      string
-	HasRot      bool
-	Lat         float64
-	Lon         float64
-	Rev         float64
-	FOV         float64
-	Zoom        float64
-	LightRig    string
-	LightDir    string
-	HasLightRot bool
-	LightLat    float64
-	LightLon    float64
-	LightRev    float64
-	Backdrop    dmlBackdrop3D
+	Has            bool
+	Camera         string
+	HasRot         bool
+	Lat            float64
+	Lon            float64
+	Rev            float64
+	FOV            float64
+	Zoom           float64
+	LightRig       string
+	LightDirection string
+	HasLightRot    bool
+	LightLat       float64
+	LightLon       float64
+	LightRev       float64
+	Backdrop       dmlBackdrop3D
 }
 
 // dmlBevel3D 表示<a:bevelT>或<a:bevelB>三维倒角预设、宽度与高度配置
@@ -514,8 +514,8 @@ type dmlBevel3D struct {
 type dmlShape3D struct {
 	Has             bool
 	Z               float64
-	ExtrusionH      float64
-	ContourW        float64
+	ExtrusionHeight float64
+	ContourWidth    float64
 	Material        string
 	BevelT          dmlBevel3D
 	BevelB          dmlBevel3D
@@ -527,17 +527,17 @@ type dmlShape3D struct {
 
 // dmlShapeProps 表示DrawingML完整图形属性集合
 type dmlShapeProps struct {
-	HasTransform bool
-	Transform    dmlTransform
-	PresetGeom   string
-	AdjustValues map[string]float64
-	CustomGeom   *dmlCustomGeom
-	Fill         dmlFill
-	Stroke       dmlStroke
-	Effects      dmlEffects
-	Scene3D      dmlScene3D
-	Shape3D      dmlShape3D
-	BlipSVGRID   string
+	HasTransform   bool
+	Transform      dmlTransform
+	PresetGeometry string
+	AdjustValues   map[string]float64
+	CustomGeometry *dmlCustomGeom
+	Fill           dmlFill
+	Stroke         dmlStroke
+	Effects        dmlEffects
+	Scene3D        dmlScene3D
+	Shape3D        dmlShape3D
+	BlipSVGRID     string
 }
 
 // isDMLFillTag 判断XML本地标签名是否为DrawingML填充元素
@@ -571,20 +571,20 @@ func dmlParseBlipEffects(sc *xmlScanner, fill *dmlFill) {
 				case "alphaModFix":
 					if amt, ok := parseDMLPercentBytes(attrOrEmpty(sc, "amt")); ok {
 						v := clamp01(amt)
-						fill.BlipEffects.HasAlphaMod = true
-						fill.BlipEffects.AlphaModFix = v
+						fill.BlipEffects.HasAlphaModulate = true
+						fill.BlipEffects.AlphaModulateFixed = v
 						fill.BlipEffects.Ops = append(fill.BlipEffects.Ops, dmlBlipEffectOp{Kind: "alphaModFix", Alpha: v})
 					}
 				case "lum":
 					var br, ct float64
 					hasLum := false
 					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "bright")); ok {
-						fill.BlipEffects.LumBright = v
+						fill.BlipEffects.Luminance = v
 						br = v
 						hasLum = true
 					}
 					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "contrast")); ok {
-						fill.BlipEffects.LumContrast = v
+						fill.BlipEffects.Contrast = v
 						ct = v
 						hasLum = true
 					}
@@ -609,10 +609,10 @@ func dmlParseBlipEffects(sc *xmlScanner, fill *dmlFill) {
 						hue = v
 					}
 					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "amt")); ok {
-						fill.BlipEffects.TintAmt = v
+						fill.BlipEffects.TintAmount = v
 						amt = v
 					}
-					fill.BlipEffects.Ops = append(fill.BlipEffects.Ops, dmlBlipEffectOp{Kind: "tint", Hue: hue, Amount: amt})
+					fill.BlipEffects.Ops = append(fill.BlipEffects.Ops, dmlBlipEffectOp{Kind: "tint", HSLHue: hue, Amount: amt})
 				case "hsl":
 					var hue, sat, lum float64
 					fill.BlipEffects.HasHSL = true
@@ -621,20 +621,20 @@ func dmlParseBlipEffects(sc *xmlScanner, fill *dmlFill) {
 						hue = v
 					}
 					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "sat")); ok {
-						fill.BlipEffects.HSLSat = v
+						fill.BlipEffects.HSLSaturation = v
 						sat = v
 					}
 					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "lum")); ok {
-						fill.BlipEffects.HSLLum = v
+						fill.BlipEffects.HSLLuminance = v
 						lum = v
 					}
-					fill.BlipEffects.Ops = append(fill.BlipEffects.Ops, dmlBlipEffectOp{Kind: "hsl", Hue: hue, Sat: sat, Lum: lum})
+					fill.BlipEffects.Ops = append(fill.BlipEffects.Ops, dmlBlipEffectOp{Kind: "hsl", HSLHue: hue, HSLSaturation: sat, HSLLuminance: lum})
 				case "blur":
 					var op dmlBlipEffectOp
 					op.Kind = "blur"
 					if rad, ok := parseFloatBytes(attrOrEmpty(sc, "rad")); ok && rad > 0 {
 						ptRad := emuToPt(rad)
-						fill.BlipEffects.BlurRad = ptRad
+						fill.BlipEffects.BlurRadius = ptRad
 						op.Radius = ptRad
 					}
 					if gv, ok := sc.attrString("grow"); ok {
@@ -695,13 +695,13 @@ func dmlParseBlipEffects(sc *xmlScanner, fill *dmlFill) {
 						fill.BlipEffects.Ops = append(fill.BlipEffects.Ops, dmlBlipEffectOp{Kind: "alphaBiLevel", Threshold: v})
 					}
 				case "alphaInv":
-					fill.BlipEffects.AlphaInv = true
+					fill.BlipEffects.AlphaInvert = true
 					fill.BlipEffects.Ops = append(fill.BlipEffects.Ops, dmlBlipEffectOp{Kind: "alphaInv"})
 				case "alphaRepl":
 					if a, ok := parseDMLPercentBytes(attrOrEmpty(sc, "a")); ok {
 						v := clamp01(a)
-						fill.BlipEffects.HasAlphaRepl = true
-						fill.BlipEffects.AlphaRepl = v
+						fill.BlipEffects.HasAlphaReplace = true
+						fill.BlipEffects.AlphaReplace = v
 						fill.BlipEffects.Ops = append(fill.BlipEffects.Ops, dmlBlipEffectOp{Kind: "alphaRepl", Alpha: v})
 					}
 				case "alphaCeiling":
@@ -733,9 +733,9 @@ func dmlParseBlipEffects(sc *xmlScanner, fill *dmlFill) {
 							}
 						}
 						if cf.Kind != dmlColorNone && ct.Kind != dmlColorNone {
-							fill.BlipEffects.ClrFrom = cf
-							fill.BlipEffects.ClrTo = ct
-							fill.BlipEffects.HasClrChange = true
+							fill.BlipEffects.ColorFrom = cf
+							fill.BlipEffects.ColorTo = ct
+							fill.BlipEffects.HasColorChange = true
 							fill.BlipEffects.Ops = append(fill.BlipEffects.Ops, dmlBlipEffectOp{Kind: "clrChange", ColorFrom: cf, ColorTo: ct})
 						}
 						continue
@@ -774,8 +774,8 @@ func dmlParseBlipEffects(sc *xmlScanner, fill *dmlFill) {
 					if sc.kind == xmlStart {
 						cr := scanChildDMLColor(sc)
 						if cr.Kind != dmlColorNone {
-							fill.BlipEffects.ClrRepl = cr
-							fill.BlipEffects.HasClrRepl = true
+							fill.BlipEffects.ColorReplace = cr
+							fill.BlipEffects.HasColorReplace = true
 							fill.BlipEffects.Ops = append(fill.BlipEffects.Ops, dmlBlipEffectOp{Kind: "clrRepl", Color: cr})
 						}
 						continue
@@ -851,13 +851,13 @@ func dmlScanImgEffectChildren(sc *xmlScanner, be *dmlBlipEffects) {
 			switch name {
 			case "brightnessContrast":
 				var br, ct float64
-				be.HasBrightContrast = true
+				be.HasBrightnessContrast = true
 				if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "bright")); ok {
-					be.BrightContrastB = v
+					be.Brightness = v
 					br = v
 				}
 				if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "contrast")); ok {
-					be.BrightContrastC = v
+					be.BrightnessContrast = v
 					ct = v
 				}
 				be.Ops = append(be.Ops, dmlBlipEffectOp{Kind: "brightnessContrast", Luminance: br, Contrast: ct})
@@ -866,12 +866,12 @@ func dmlScanImgEffectChildren(sc *xmlScanner, be *dmlBlipEffects) {
 					v := math.Max(0, sat)
 					be.HasSaturation = true
 					be.Saturation = v
-					be.Ops = append(be.Ops, dmlBlipEffectOp{Kind: "saturation", Sat: v})
+					be.Ops = append(be.Ops, dmlBlipEffectOp{Kind: "saturation", HSLSaturation: v})
 				}
 			case "colorTemperature":
 				if ct, ok := parseFloatBytes(attrOrEmpty(sc, "colorTemp")); ok && ct > 0 {
-					be.HasColorTemp = true
-					be.ColorTemp = ct
+					be.HasColorTemperature = true
+					be.ColorTemperature = ct
 					be.Ops = append(be.Ops, dmlBlipEffectOp{Kind: "colorTemperature", Amount: ct})
 				}
 			case "sharpenSoften":
@@ -882,19 +882,19 @@ func dmlScanImgEffectChildren(sc *xmlScanner, be *dmlBlipEffects) {
 				}
 			case "backgroundRemoval":
 				rc := scanDMLSrcRectAttrs(sc)
-				be.HasBgRemoval = true
-				be.BgRemovalRect = rc
+				be.HasBackgroundRemoval = true
+				be.BackgroundRemovalRect = rc
 				be.Ops = append(be.Ops, dmlBlipEffectOp{Kind: "backgroundRemoval", Rect: rc})
 			case "backgroundMark":
-				be.HasBgRemoval = true
+				be.HasBackgroundRemoval = true
 			default:
 				if strings.HasPrefix(name, "artistic") {
 					op := dmlBlipEffectOp{Kind: "artistic", ArtisticEffect: name}
 					be.ArtisticEffect = name
 					if tr, ok := parseDMLPercentBytes(attrOrEmpty(sc, "trans")); ok {
 						v := clamp01(tr)
-						be.ArtisticTrans = v
-						op.ArtisticTrans = v
+						be.ArtisticTransparency = v
+						op.ArtisticTransparency = v
 					}
 					if rad, ok := parseFloatBytes(attrOrEmpty(sc, "radius")); ok && rad > 0 {
 						be.ArtisticRadius = rad
@@ -1003,11 +1003,11 @@ func scanDMLFill(sc *xmlScanner) dmlFill {
 	case "gradFill":
 		fill.Kind = dmlFillLinearGrad
 		if rv, ok := sc.attrString("rotWithShape"); ok {
-			fill.HasRotWithShape = true
-			fill.RotWithShape = parseXMLBoolAttr(rv)
+			fill.HasRotateWithShape = true
+			fill.RotateWithShape = parseXMLBoolAttr(rv)
 		}
 		if fv, ok := sc.attrString("flip"); ok {
-			fill.GradFlip = fv
+			fill.GradientFlip = fv
 		}
 		if sc.kind != xmlStart {
 			return fill
@@ -1037,16 +1037,16 @@ func scanDMLFill(sc *xmlScanner) dmlFill {
 							}
 						}
 					}
-					fill.GradStops = append(fill.GradStops, dmlGradStop{Pos: clamp01(pos), Color: stopColor})
+					fill.GradientStops = append(fill.GradientStops, dmlGradStop{Pos: clamp01(pos), Color: stopColor})
 					continue
 				case "lin":
 					fill.Kind = dmlFillLinearGrad
 					if ang, ok := parseDMLAngleDegBytes(attrOrEmpty(sc, "ang")); ok {
-						fill.GradAngle = ang
+						fill.GradientAngle = ang
 					}
 					if sv, ok := sc.attrString("scaled"); ok {
-						fill.HasGradScaled = true
-						fill.GradScaled = parseXMLBoolAttr(sv)
+						fill.HasGradientScaled = true
+						fill.GradientScaled = parseXMLBoolAttr(sv)
 					}
 				case "path":
 					fill.Kind = dmlFillPathGrad
@@ -1066,17 +1066,17 @@ func scanDMLFill(sc *xmlScanner) dmlFill {
 				depth--
 			}
 		}
-		if len(fill.GradStops) > 1 {
-			sort.SliceStable(fill.GradStops, func(i, j int) bool {
-				return fill.GradStops[i].Pos < fill.GradStops[j].Pos
+		if len(fill.GradientStops) > 1 {
+			sort.SliceStable(fill.GradientStops, func(i, j int) bool {
+				return fill.GradientStops[i].Pos < fill.GradientStops[j].Pos
 			})
 		}
 		return fill
 	case "blipFill":
 		fill.Kind = dmlFillBlip
 		if rv, ok := sc.attrString("rotWithShape"); ok {
-			fill.HasRotWithShape = true
-			fill.RotWithShape = parseXMLBoolAttr(rv)
+			fill.HasRotateWithShape = true
+			fill.RotateWithShape = parseXMLBoolAttr(rv)
 		}
 		if sc.kind != xmlStart {
 			return fill
@@ -1134,7 +1134,7 @@ func scanDMLFill(sc *xmlScanner) dmlFill {
 					continue
 				}
 				if sc.isLocal("bgClr") && sc.kind == xmlStart {
-					fill.BgColor = scanChildDMLColor(sc)
+					fill.BackgroundColor = scanChildDMLColor(sc)
 					continue
 				}
 				if sc.kind == xmlStart {
@@ -1170,10 +1170,10 @@ func dmlScanEffects(sc *xmlScanner) dmlEffects {
 						spec.BlurRad = emuToPt(v)
 					}
 					if v, ok := parseFloatBytes(attrOrEmpty(sc, "dist")); ok && v >= 0 {
-						spec.Dist = emuToPt(v)
+						spec.Distance = emuToPt(v)
 					}
 					if v, ok := parseDMLAngleDegBytes(attrOrEmpty(sc, "dir")); ok {
-						spec.Dir = v
+						spec.Direction = v
 					}
 					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "sx")); ok && v != 0 {
 						spec.SX = v
@@ -1188,8 +1188,8 @@ func dmlScanEffects(sc *xmlScanner) dmlEffects {
 						spec.KY = v
 					}
 					if rv, ok := sc.attrString("rotWithShape"); ok {
-						spec.HasRotWithShape = true
-						spec.RotWithShape = parseXMLBoolAttr(rv)
+						spec.HasRotateWithShape = true
+						spec.RotateWithShape = parseXMLBoolAttr(rv)
 					}
 					if sc.kind == xmlStart {
 						spec.Color = scanChildDMLColor(sc)
@@ -1202,10 +1202,10 @@ func dmlScanEffects(sc *xmlScanner) dmlEffects {
 						spec.BlurRad = emuToPt(v)
 					}
 					if v, ok := parseFloatBytes(attrOrEmpty(sc, "dist")); ok && v >= 0 {
-						spec.Dist = emuToPt(v)
+						spec.Distance = emuToPt(v)
 					}
 					if v, ok := parseDMLAngleDegBytes(attrOrEmpty(sc, "dir")); ok {
-						spec.Dir = v
+						spec.Direction = v
 					}
 					if sc.kind == xmlStart {
 						spec.Color = scanChildDMLColor(sc)
@@ -1215,10 +1215,10 @@ func dmlScanEffects(sc *xmlScanner) dmlEffects {
 				case "prstShdw":
 					spec := dmlEffectSpec{Has: true, Prst: sc.attrValue("prst"), BlurRad: 3.0}
 					if v, ok := parseFloatBytes(attrOrEmpty(sc, "dist")); ok && v >= 0 {
-						spec.Dist = emuToPt(v)
+						spec.Distance = emuToPt(v)
 					}
 					if v, ok := parseDMLAngleDegBytes(attrOrEmpty(sc, "dir")); ok {
-						spec.Dir = v
+						spec.Direction = v
 					}
 					if sc.kind == xmlStart {
 						spec.Color = scanChildDMLColor(sc)
@@ -1246,15 +1246,15 @@ func dmlScanEffects(sc *xmlScanner) dmlEffects {
 					eff.SoftEdge = spec
 					continue
 				case "reflection":
-					spec := dmlEffectSpec{Has: true, StA: 1.0, EndA: 0.0, StPos: 0.0, EndPos: 1.0, FadeDir: 90.0, Dir: 90.0, SX: 1.0, SY: -1.0, Align: sc.attrValue("algn")}
+					spec := dmlEffectSpec{Has: true, StA: 1.0, EndA: 0.0, StartPosition: 0.0, EndPosition: 1.0, FadeDirection: 90.0, Direction: 90.0, SX: 1.0, SY: -1.0, Align: sc.attrValue("algn")}
 					if v, ok := parseFloatBytes(attrOrEmpty(sc, "blurRad")); ok && v > 0 {
 						spec.BlurRad = emuToPt(v)
 					}
 					if v, ok := parseFloatBytes(attrOrEmpty(sc, "dist")); ok && v >= 0 {
-						spec.Dist = emuToPt(v)
+						spec.Distance = emuToPt(v)
 					}
 					if v, ok := parseDMLAngleDegBytes(attrOrEmpty(sc, "dir")); ok {
-						spec.Dir = v
+						spec.Direction = v
 					}
 					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "stA")); ok {
 						spec.StA = clamp01(v)
@@ -1263,14 +1263,14 @@ func dmlScanEffects(sc *xmlScanner) dmlEffects {
 						spec.EndA = clamp01(v)
 					}
 					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "stPos")); ok {
-						spec.StPos = clamp01(v)
+						spec.StartPosition = clamp01(v)
 					}
 					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "endPos")); ok {
-						spec.EndPos = clamp01(v)
-						spec.HasEndPos = true
+						spec.EndPosition = clamp01(v)
+						spec.HasEndPosition = true
 					}
 					if v, ok := parseDMLAngleDegBytes(attrOrEmpty(sc, "fadeDir")); ok {
-						spec.FadeDir = v
+						spec.FadeDirection = v
 					}
 					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "sx")); ok && v != 0 {
 						spec.SX = v
@@ -1285,8 +1285,8 @@ func dmlScanEffects(sc *xmlScanner) dmlEffects {
 						spec.KY = v
 					}
 					if rv, ok := sc.attrString("rotWithShape"); ok {
-						spec.HasRotWithShape = true
-						spec.RotWithShape = parseXMLBoolAttr(rv)
+						spec.HasRotateWithShape = true
+						spec.RotateWithShape = parseXMLBoolAttr(rv)
 					}
 					if sc.kind == xmlStart {
 						sc.skipElement()
@@ -1338,8 +1338,8 @@ func dmlScanEffects(sc *xmlScanner) dmlEffects {
 									f := scanDMLFill(sc)
 									if f.Kind == dmlFillSolid {
 										op.Color = f.Color
-									} else if len(f.GradStops) > 0 {
-										op.Color = f.GradStops[0].Color
+									} else if len(f.GradientStops) > 0 {
+										op.Color = f.GradientStops[0].Color
 									}
 									continue
 								}
@@ -1377,22 +1377,22 @@ func dmlScanEffects(sc *xmlScanner) dmlEffects {
 						op.Hue = v
 					}
 					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "sat")); ok {
-						op.Sat = v
+						op.Saturation = v
 					}
 					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "lum")); ok {
-						op.Lum = v
+						op.Luminance = v
 					}
 					if sc.kind == xmlStart {
 						sc.skipElement()
 					}
-					if op.Hue != 0 || op.Sat != 0 || op.Lum != 0 {
+					if op.Hue != 0 || op.Saturation != 0 || op.Luminance != 0 {
 						eff.DAGOps = append(eff.DAGOps, op)
 					}
 					continue
 				case "lum":
 					op := dmlDAGFilterOp{Kind: "lum"}
 					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "bright")); ok {
-						op.Bright = v
+						op.Brightness = v
 					}
 					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "contrast")); ok {
 						op.Contrast = v
@@ -1400,7 +1400,7 @@ func dmlScanEffects(sc *xmlScanner) dmlEffects {
 					if sc.kind == xmlStart {
 						sc.skipElement()
 					}
-					if op.Bright != 0 || op.Contrast != 0 {
+					if op.Brightness != 0 || op.Contrast != 0 {
 						eff.DAGOps = append(eff.DAGOps, op)
 					}
 					continue
@@ -1684,18 +1684,18 @@ func scanDMLCustomGeom(sc *xmlScanner) *dmlCustomGeom {
 					}
 				} else if section == "ahLst" && (sc.isLocal("ahXY") || sc.isLocal("ahPolar")) {
 					h := dmlGeomAdjustHandle{
-						GdRefX:   sc.attrValue("gdRefX"),
-						MinX:     sc.attrValue("minX"),
-						MaxX:     sc.attrValue("maxX"),
-						GdRefY:   sc.attrValue("gdRefY"),
-						MinY:     sc.attrValue("minY"),
-						MaxY:     sc.attrValue("maxY"),
-						GdRefR:   sc.attrValue("gdRefR"),
-						MinR:     sc.attrValue("minR"),
-						MaxR:     sc.attrValue("maxR"),
-						GdRefAng: sc.attrValue("gdRefAng"),
-						MinAng:   sc.attrValue("minAng"),
-						MaxAng:   sc.attrValue("maxAng"),
+						GuideRefX:     sc.attrValue("gdRefX"),
+						MinX:          sc.attrValue("minX"),
+						MaxX:          sc.attrValue("maxX"),
+						GuideRefY:     sc.attrValue("gdRefY"),
+						MinY:          sc.attrValue("minY"),
+						MaxY:          sc.attrValue("maxY"),
+						GuideRefR:     sc.attrValue("gdRefR"),
+						MinR:          sc.attrValue("minR"),
+						MaxR:          sc.attrValue("maxR"),
+						GuideRefAngle: sc.attrValue("gdRefAng"),
+						MinAngle:      sc.attrValue("minAng"),
+						MaxAngle:      sc.attrValue("maxAng"),
 					}
 					if sc.isLocal("ahPolar") {
 						h.Kind = "polar"
@@ -1707,7 +1707,7 @@ func scanDMLCustomGeom(sc *xmlScanner) *dmlCustomGeom {
 						activeHandleIdx = len(cg.AhLst) - 1
 					}
 				} else if section == "cxnLst" && sc.isLocal("cxn") {
-					c := dmlGeomConnectionSite{Ang: sc.attrValue("ang")}
+					c := dmlGeomConnectionSite{Angle: sc.attrValue("ang")}
 					cg.CxnLst = append(cg.CxnLst, c)
 					if sc.kind == xmlStart {
 						activeCxnIdx = len(cg.CxnLst) - 1
@@ -1866,13 +1866,13 @@ func scanDMLShapeProps(sc *xmlScanner) dmlShapeProps {
 					sp.Transform = scanDMLTransform(sc)
 					continue
 				case "prstGeom":
-					sp.PresetGeom = sc.attrValue("prst")
+					sp.PresetGeometry = sc.attrValue("prst")
 					if sc.kind == xmlStart {
 						sp.AdjustValues = scanPresetAdjustValues(sc)
 					}
 					continue
 				case "custGeom":
-					sp.CustomGeom = scanDMLCustomGeom(sc)
+					sp.CustomGeometry = scanDMLCustomGeom(sc)
 					continue
 				case "noFill", "solidFill", "gradFill", "blipFill", "pattFill", "grpFill":
 					sp.Fill = scanDMLFill(sc)
@@ -1934,7 +1934,7 @@ func scanDMLScene3D(sc *xmlScanner) dmlScene3D {
 					}
 				case "lightRig":
 					s3.LightRig = sc.attrValue("rig")
-					s3.LightDir = sc.attrValue("dir")
+					s3.LightDirection = sc.attrValue("dir")
 					if sc.kind == xmlStart {
 						inLightRig = true
 					}
@@ -2009,10 +2009,10 @@ func scanDMLShape3D(sc *xmlScanner) dmlShape3D {
 		sp3.Z = emuToPt(zv)
 	}
 	if eh, ok := parseFloatBytes(attrOrEmpty(sc, "extrusionH")); ok && eh > 0 {
-		sp3.ExtrusionH = emuToPt(eh)
+		sp3.ExtrusionHeight = emuToPt(eh)
 	}
 	if cw, ok := parseFloatBytes(attrOrEmpty(sc, "contourW")); ok && cw > 0 {
-		sp3.ContourW = emuToPt(cw)
+		sp3.ContourWidth = emuToPt(cw)
 	}
 	if sc.kind != xmlStart {
 		return sp3
@@ -2077,20 +2077,20 @@ func dmlScene3DFromPublic(sc3 *Drawing3DScene) dmlScene3D {
 	hasRot := sc3.Lon != 0 || sc3.Lat != 0 || sc3.Rev != 0
 	hasLightRot := sc3.LightLon != 0 || sc3.LightLat != 0 || sc3.LightRev != 0
 	out := dmlScene3D{
-		Has:         true,
-		Camera:      sc3.Camera,
-		HasRot:      hasRot,
-		Lat:         sc3.Lat,
-		Lon:         sc3.Lon,
-		Rev:         sc3.Rev,
-		FOV:         sc3.FOV,
-		Zoom:        sc3.Zoom,
-		LightRig:    sc3.LightRig,
-		LightDir:    sc3.LightDirection,
-		HasLightRot: hasLightRot,
-		LightLat:    sc3.LightLat,
-		LightLon:    sc3.LightLon,
-		LightRev:    sc3.LightRev,
+		Has:            true,
+		Camera:         sc3.Camera,
+		HasRot:         hasRot,
+		Lat:            sc3.Lat,
+		Lon:            sc3.Lon,
+		Rev:            sc3.Rev,
+		FOV:            sc3.FOV,
+		Zoom:           sc3.Zoom,
+		LightRig:       sc3.LightRig,
+		LightDirection: sc3.LightDirection,
+		HasLightRot:    hasLightRot,
+		LightLat:       sc3.LightLat,
+		LightLon:       sc3.LightLon,
+		LightRev:       sc3.LightRev,
 	}
 	if sc3.Backdrop != nil {
 		out.Backdrop = dmlBackdrop3D{
@@ -2110,13 +2110,13 @@ func dmlScene3DToPublic(s3 dmlScene3D) *Drawing3DScene {
 	if !s3.Has {
 		return nil
 	}
-	if s3.Camera == "" && s3.LightRig == "" && s3.LightDir == "" && !s3.HasRot && !s3.HasLightRot && s3.FOV <= 0 && s3.Zoom <= 0 && !s3.Backdrop.Has {
+	if s3.Camera == "" && s3.LightRig == "" && s3.LightDirection == "" && !s3.HasRot && !s3.HasLightRot && s3.FOV <= 0 && s3.Zoom <= 0 && !s3.Backdrop.Has {
 		return nil
 	}
 	out := &Drawing3DScene{
 		Camera:         s3.Camera,
 		LightRig:       s3.LightRig,
-		LightDirection: s3.LightDir,
+		LightDirection: s3.LightDirection,
 		LightLon:       s3.LightLon,
 		LightLat:       s3.LightLat,
 		LightRev:       s3.LightRev,
@@ -2144,11 +2144,11 @@ func dmlShape3DFromPublic(sp3 *Drawing3DShape) dmlShape3D {
 		return dmlShape3D{}
 	}
 	out := dmlShape3D{
-		Has:        true,
-		Z:          sp3.Z,
-		Material:   sp3.Material,
-		ExtrusionH: sp3.ExtrusionHeight,
-		ContourW:   sp3.ContourWidth,
+		Has:             true,
+		Z:               sp3.Z,
+		Material:        sp3.Material,
+		ExtrusionHeight: sp3.ExtrusionHeight,
+		ContourWidth:    sp3.ContourWidth,
 	}
 	if sp3.BevelTopPreset != "" || sp3.BevelTopWidth > 0 || sp3.BevelTopHeight > 0 {
 		w, h := sp3.BevelTopWidth, sp3.BevelTopHeight
@@ -2182,7 +2182,7 @@ func dmlShape3DToPublic(sp3 dmlShape3D, theme *themeData, clrMap map[string]stri
 	if !sp3.Has {
 		return nil
 	}
-	if sp3.Z == 0 && sp3.Material == "" && sp3.ExtrusionH <= 0 && sp3.ContourW <= 0 && !sp3.BevelT.Has && !sp3.BevelB.Has && !sp3.HasExtrusionClr && !sp3.HasContourClr {
+	if sp3.Z == 0 && sp3.Material == "" && sp3.ExtrusionHeight <= 0 && sp3.ContourWidth <= 0 && !sp3.BevelT.Has && !sp3.BevelB.Has && !sp3.HasExtrusionClr && !sp3.HasContourClr {
 		return nil
 	}
 	th := theme
@@ -2192,8 +2192,8 @@ func dmlShape3DToPublic(sp3 dmlShape3D, theme *themeData, clrMap map[string]stri
 	out := &Drawing3DShape{
 		Z:               sp3.Z,
 		Material:        sp3.Material,
-		ExtrusionHeight: sp3.ExtrusionH,
-		ContourWidth:    sp3.ContourW,
+		ExtrusionHeight: sp3.ExtrusionHeight,
+		ContourWidth:    sp3.ContourWidth,
 	}
 	if sp3.BevelT.Has {
 		out.BevelTopPreset = sp3.BevelT.Preset
@@ -2435,7 +2435,7 @@ func dmlHas3D(sp3 dmlShape3D) bool {
 	if !sp3.Has {
 		return false
 	}
-	return sp3.ExtrusionH > 0.1 || sp3.ContourW > 0.1 || (sp3.BevelT.Has && (sp3.BevelT.W > 0.1 || sp3.BevelT.H > 0.1)) || (sp3.BevelB.Has && (sp3.BevelB.W > 0.1 || sp3.BevelB.H > 0.1))
+	return sp3.ExtrusionHeight > 0.1 || sp3.ContourWidth > 0.1 || (sp3.BevelT.Has && (sp3.BevelT.W > 0.1 || sp3.BevelT.H > 0.1)) || (sp3.BevelB.Has && (sp3.BevelB.W > 0.1 || sp3.BevelB.H > 0.1))
 }
 
 // dmlHas3DSceneOrShape 判断图形、图片或文本是否启用了三维场景旋转或三维形状效果
@@ -3041,7 +3041,7 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 	latDeg, lonDeg, revDeg, _ := dmlResolve3DRotAngles(scene3d)
 	bdOffX, bdOffY, bdOffZ, bdLat, bdLon := dmlResolve3DBackdropAdjust(scene3d.Backdrop)
 	rot := dmlBuild3DRotMatrix(latDeg+bdLat, lonDeg+bdLon, revDeg)
-	ambient, lights := dmlResolve3DLightRig(scene3d.LightRig, scene3d.LightDir, scene3d.HasLightRot, scene3d.LightLat, scene3d.LightLon, scene3d.LightRev)
+	ambient, lights := dmlResolve3DLightRig(scene3d.LightRig, scene3d.LightDirection, scene3d.HasLightRot, scene3d.LightLat, scene3d.LightLon, scene3d.LightRev)
 	if scene3d.HasRot && revDeg != 0 && !scene3d.HasLightRot {
 		revRad := revDeg * math.Pi / 180.0
 		cs, sn := math.Cos(revRad), math.Sin(revRad)
@@ -3052,7 +3052,7 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 	}
 	light2D := gfxgo.Pt(lights[0].dir[0], lights[0].dir[1])
 	if light2D.LenSq() <= 1e-6 {
-		light2D = dmlResolve3DLightDir(scene3d.LightDir)
+		light2D = dmlResolve3DLightDir(scene3d.LightDirection)
 	} else {
 		light2D = light2D.Norm()
 	}
@@ -3065,8 +3065,8 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 	viewDir := [3]float64{0, 0, 1}
 	var backElems, frontElems []SceneElement
 	baseCol := dmlExtractPaintBaseColor(baseFill)
-	if sp3.ExtrusionH > 0.1 {
-		depth := sp3.ExtrusionH
+	if sp3.ExtrusionHeight > 0.1 {
+		depth := sp3.ExtrusionHeight
 		off := dmlResolve3DExtrusionOffset(scene3d, depth)
 		perspScale := 1.0
 		if isPersp {
@@ -3331,7 +3331,7 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 		}
 		frontElems = append(frontElems, SceneElement{Kind: SceneElementClipPop})
 	}
-	if sp3.ContourW > 0.1 {
+	if sp3.ContourWidth > 0.1 {
 		cCol := adjustColorForGeomFillMode(baseCol, "darkenLess")
 		if sp3.HasContourClr {
 			if c, ok := theme.resolveColor(sp3.ContourClr, clrMap, phColor); ok {
@@ -3342,7 +3342,7 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 			Kind: SceneElementPath,
 			Path: &ScenePath{
 				Path:    frontBase,
-				Stroke:  &SceneStroke{Paint: SolidScenePaint(cCol), Width: sp3.ContourW, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8},
+				Stroke:  &SceneStroke{Paint: SolidScenePaint(cCol), Width: sp3.ContourWidth, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8},
 				Matrix:  mat,
 				Opacity: 1,
 			},
@@ -3390,10 +3390,10 @@ func dmlShape3DElements(sp dmlShapeProps, theme *themeData, clrMap map[string]st
 		return nil, nil
 	}
 	var parts []dmlGeomPathPart
-	if sp.CustomGeom != nil {
-		parts = buildCustomGeometryParts(*sp.CustomGeom, w, h)
+	if sp.CustomGeometry != nil {
+		parts = buildCustomGeometryParts(*sp.CustomGeometry, w, h)
 	} else {
-		parts = buildPresetGeometryParts(sp.PresetGeom, w, h, sp.AdjustValues)
+		parts = buildPresetGeometryParts(sp.PresetGeometry, w, h, sp.AdjustValues)
 	}
 	merged := mergeGeomPartsPathForExtrusion(parts)
 	if merged.Empty() {

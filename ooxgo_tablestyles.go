@@ -369,7 +369,7 @@ type pptBuiltinTableStyleSpec struct {
 // pptTableStyleRef 表示表格样式中的fillRef或lnRef主题格式方案索引与基准色
 type pptTableStyleRef struct {
 	Has   bool
-	Idx   int
+	Index int
 	Color dmlColorSpec
 }
 
@@ -397,7 +397,7 @@ type pptTablePartStyle struct {
 	Italic          bool
 	FontRef         string
 	FontLatin       string
-	FontEA          string
+	FontEastAsia    string
 	FontCS          string
 }
 
@@ -442,7 +442,7 @@ type pptTableCellResolvedStyle struct {
 	HasFontRefColor bool
 	FontRefColor    gfxgo.Color
 	FontLatin       string
-	FontEA          string
+	FontEastAsia    string
 	FontCS          string
 }
 
@@ -668,7 +668,7 @@ func tableStyleRefDefFromInternal(ref pptTableStyleRef, th *themeData) *SlideTab
 	if !ref.Has {
 		return nil
 	}
-	out := &SlideTableStyleRefDef{Index: ref.Idx}
+	out := &SlideTableStyleRefDef{Index: ref.Index}
 	if ref.Color.Kind == dmlColorScheme && ref.Color.Scheme != "" {
 		out.SchemeColor = ref.Color.Scheme
 	}
@@ -749,10 +749,10 @@ func tableStylePartDefFromInternal(ps *pptTablePartStyle, th *themeData) *SlideT
 		Cell3D:       cloneTableCell3D(ps.Cell3D),
 		FontRef:      ps.FontRef,
 		FontLatin:    ps.FontLatin,
-		FontEastAsia: ps.FontEA,
+		FontEastAsia: ps.FontEastAsia,
 		FontCS:       ps.FontCS,
 	}
-	if ps.Fill.Kind == dmlFillNone || (ps.FillRef.Has && ps.FillRef.Idx == 0) {
+	if ps.Fill.Kind == dmlFillNone || (ps.FillRef.Has && ps.FillRef.Index == 0) {
 		out.NoFill = true
 	} else if ps.FillRef.Has {
 		out.FillRef = tableStyleRefDefFromInternal(ps.FillRef, th)
@@ -801,13 +801,13 @@ func tableStyleBorderDefFromStroke(st dmlStroke, ref pptTableStyleRef, th *theme
 	}
 	unitRect := gfxgo.RectXYWH(0, 0, 100, 100)
 	if ref.Has {
-		if ref.Idx == 0 {
+		if ref.Index == 0 {
 			return &SlideTableStyleBorderDef{NoLine: true, LineRef: tableStyleRefDefFromInternal(ref, th)}
 		}
 		w := 0.5
-		if ref.Idx == 2 {
+		if ref.Index == 2 {
 			w = 1.0
-		} else if ref.Idx >= 3 {
+		} else if ref.Index >= 3 {
 			w = 1.5
 		}
 		lref := tableStyleRefDefFromInternal(ref, th)
@@ -1381,7 +1381,7 @@ func scanPPTTableCellTextStyle(sc *xmlScanner, ps *pptTablePartStyle) {
 								case "latin":
 									ps.FontLatin = sc.attrValue("typeface")
 								case "ea":
-									ps.FontEA = sc.attrValue("typeface")
+									ps.FontEastAsia = sc.attrValue("typeface")
 								case "cs":
 									ps.FontCS = sc.attrValue("typeface")
 								}
@@ -1664,7 +1664,7 @@ func scanPPTTableFillRef(sc *xmlScanner) pptTableStyleRef {
 	if sc.kind == xmlStart {
 		c = scanChildDMLColor(sc)
 	}
-	return pptTableStyleRef{Has: true, Idx: int(idx), Color: c}
+	return pptTableStyleRef{Has: true, Index: int(idx), Color: c}
 }
 
 // scanPPTTableLineRef 扫描<a:lnRef>主题格式方案描边索引与phClr基准色
@@ -1676,7 +1676,7 @@ func scanPPTTableLineRef(sc *xmlScanner) pptTableStyleRef {
 	if sc.kind == xmlStart {
 		c = scanChildDMLColor(sc)
 	}
-	return pptTableStyleRef{Has: true, Idx: int(idx), Color: c}
+	return pptTableStyleRef{Has: true, Index: int(idx), Color: c}
 }
 
 // ensurePPTBuiltinTableStyles 按需构建并缓存全部74种PowerPoint标准内置表格样式
@@ -1747,14 +1747,14 @@ func resolvePPTTableFillWithBlip(fill dmlFill, ref pptTableStyleRef, bounds gfxg
 		p.TileFlip = f.TileSpec.Flip
 		p.TileAlign = f.TileSpec.Align
 		p.ImageEffects = dmlBlipEffectsToSceneImageEffects(f, theme, clrMap, phColor)
-		if f.HasRotWithShape {
-			rw := f.RotWithShape
+		if f.HasRotateWithShape {
+			rw := f.RotateWithShape
 			p.RotateWithShape = &rw
 		}
 		return p, true
 	}
 	if ref.Has {
-		if ref.Idx == 0 {
+		if ref.Index == 0 {
 			return ScenePaint{}, false, true
 		}
 		var phColor *gfxgo.Color
@@ -1763,7 +1763,7 @@ func resolvePPTTableFillWithBlip(fill dmlFill, ref pptTableStyleRef, bounds gfxg
 				phColor = &c
 			}
 		}
-		if tmpl, ok := theme.lookupFmtFill(ref.Idx); ok {
+		if tmpl, ok := theme.lookupFmtFill(ref.Index); ok {
 			if tmpl.Kind == dmlFillNone {
 				return ScenePaint{}, false, true
 			}
@@ -1805,7 +1805,7 @@ func resolvePPTTableFillWithBlip(fill dmlFill, ref pptTableStyleRef, bounds gfxg
 // 返回: *SceneStroke 求值后的描边, bool 是否有有效描边, bool 是否显式清除描边
 func resolvePPTTableStroke(st dmlStroke, ref pptTableStyleRef, bounds gfxgo.Rect, theme *themeData, clrMap map[string]string) (*SceneStroke, bool, bool) {
 	if ref.Has {
-		if ref.Idx == 0 {
+		if ref.Index == 0 {
 			return nil, false, true
 		}
 		var phColor *gfxgo.Color
@@ -1814,7 +1814,7 @@ func resolvePPTTableStroke(st dmlStroke, ref pptTableStyleRef, bounds gfxgo.Rect
 				phColor = &c
 			}
 		}
-		if tmpl, ok := theme.lookupFmtLine(ref.Idx); ok {
+		if tmpl, ok := theme.lookupFmtLine(ref.Index); ok {
 			if tmpl.NoFill {
 				return nil, false, true
 			}
@@ -1824,9 +1824,9 @@ func resolvePPTTableStroke(st dmlStroke, ref pptTableStyleRef, bounds gfxgo.Rect
 		}
 		if phColor != nil {
 			w := 0.5
-			if ref.Idx == 2 {
+			if ref.Index == 2 {
 				w = 1.0
-			} else if ref.Idx >= 3 {
+			} else if ref.Index >= 3 {
 				w = 1.5
 			}
 			return &SceneStroke{
@@ -2049,8 +2049,8 @@ func applyPPTTablePartToCell(dst *pptTableCellResolvedStyle, part *pptTablePartS
 	if part.FontLatin != "" {
 		dst.FontLatin = part.FontLatin
 	}
-	if part.FontEA != "" {
-		dst.FontEA = part.FontEA
+	if part.FontEastAsia != "" {
+		dst.FontEastAsia = part.FontEastAsia
 	}
 	if part.FontCS != "" {
 		dst.FontCS = part.FontCS
@@ -3366,7 +3366,7 @@ func docxBuiltinTableStyle(styleID string, theme *themeData) *docxStyle {
 // 入参: theme 文档主题数据, lang BCP-47语言标签或脚本标识
 // 返回: string 拉丁字族名, string 东亚字族名, string 复杂脚本字族名
 func (s pptTableCellResolvedStyle) resolveFonts(theme *themeData, lang string) (string, string, string) {
-	latin, ea, cs := s.FontLatin, s.FontEA, s.FontCS
+	latin, ea, cs := s.FontLatin, s.FontEastAsia, s.FontCS
 	if s.HasFontRef && s.FontRef != "" && !strings.EqualFold(s.FontRef, "none") {
 		ltSlot, eaSlot, csSlot := "+mn-lt", "+mn-ea", "+mn-cs"
 		if strings.EqualFold(s.FontRef, "major") {

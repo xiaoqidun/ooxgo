@@ -8456,7 +8456,7 @@ func (p *docxParser) parseDMLPic(sc *xmlScanner, part string, w, h float64) *Wor
 		Rotation:       spPr.Transform.Rot,
 		FlipH:          spPr.Transform.FlipH,
 		FlipV:          spPr.Transform.FlipV,
-		PresetGeometry: spPr.PresetGeom,
+		PresetGeometry: spPr.PresetGeometry,
 		AdjustValues:   spPr.AdjustValues,
 		Stroke:         dmlStrokeToSceneStroke(spPr.Stroke, bounds, p.theme, nil, nil),
 		ImageEffects:   dmlBlipEffectsToSceneImageEffects(fill, p.theme, nil, nil),
@@ -8554,22 +8554,22 @@ func (p *docxParser) parseWSPShape(sc *xmlScanner, part string, w, h float64, is
 	if spPr.Transform.H <= 0 {
 		spPr.Transform.H = h
 	}
-	preset := spPr.PresetGeom
-	if preset == "" && spPr.CustomGeom == nil {
+	preset := spPr.PresetGeometry
+	if preset == "" && spPr.CustomGeometry == nil {
 		if isCxn {
 			preset = "line"
 		} else {
 			preset = "rect"
 		}
-		spPr.PresetGeom = preset
+		spPr.PresetGeometry = preset
 	}
 	var customPath *gfxgo.Path
 	var customTextRect *gfxgo.Rect
-	if spPr.CustomGeom != nil {
-		if cp := buildCustomGeometry(*spPr.CustomGeom, w, h); !cp.Empty() {
+	if spPr.CustomGeometry != nil {
+		if cp := buildCustomGeometry(*spPr.CustomGeometry, w, h); !cp.Empty() {
 			customPath = &cp
 		}
-		if tr, ok := spPr.CustomGeom.textRect(w, h); ok && !tr.Empty() {
+		if tr, ok := spPr.CustomGeometry.textRect(w, h); ok && !tr.Empty() {
 			customTextRect = &tr
 		}
 	}
@@ -9602,8 +9602,8 @@ func (e *docxLayoutEngine) buildShapeElementsEx(sh *WordShape, x, y float64) ([]
 			}
 			return *sh.CustomTextRect
 		}
-		if sh.rawProps != nil && sh.rawProps.CustomGeom != nil {
-			if tr, ok := sh.rawProps.CustomGeom.textRect(cw, ch); ok && !tr.Empty() {
+		if sh.rawProps != nil && sh.rawProps.CustomGeometry != nil {
+			if tr, ok := sh.rawProps.CustomGeometry.textRect(cw, ch); ok && !tr.Empty() {
 				return tr
 			}
 		}
@@ -10044,8 +10044,8 @@ func (e *docxLayoutEngine) resolveShapeAutoFitSize(sh *WordShape, initW, initH f
 		var tr gfxgo.Rect
 		if sh.CustomTextRect != nil && !sh.CustomTextRect.Empty() {
 			tr = *sh.CustomTextRect
-		} else if sh.rawProps != nil && sh.rawProps.CustomGeom != nil {
-			if ctr, ok := sh.rawProps.CustomGeom.textRect(initW, initH); ok && !ctr.Empty() {
+		} else if sh.rawProps != nil && sh.rawProps.CustomGeometry != nil {
+			if ctr, ok := sh.rawProps.CustomGeometry.textRect(initW, initH); ok && !ctr.Empty() {
 				tr = ctr
 			}
 		}

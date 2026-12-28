@@ -1439,19 +1439,19 @@ func chartRemapColorSpecByClrMap(spec dmlColorSpec, clrMap map[string]string) dm
 // 返回: dmlFill 重映射后的填充样式
 func chartRemapFillByClrMap(fill dmlFill, clrMap map[string]string) dmlFill {
 	fill.Color = chartRemapColorSpecByClrMap(fill.Color, clrMap)
-	fill.BgColor = chartRemapColorSpecByClrMap(fill.BgColor, clrMap)
-	if len(fill.GradStops) > 0 {
-		stops := append([]dmlGradStop(nil), fill.GradStops...)
+	fill.BackgroundColor = chartRemapColorSpecByClrMap(fill.BackgroundColor, clrMap)
+	if len(fill.GradientStops) > 0 {
+		stops := append([]dmlGradStop(nil), fill.GradientStops...)
 		for i := range stops {
 			stops[i].Color = chartRemapColorSpecByClrMap(stops[i].Color, clrMap)
 		}
-		fill.GradStops = stops
+		fill.GradientStops = stops
 	}
 	fill.BlipEffects.Duotone[0] = chartRemapColorSpecByClrMap(fill.BlipEffects.Duotone[0], clrMap)
 	fill.BlipEffects.Duotone[1] = chartRemapColorSpecByClrMap(fill.BlipEffects.Duotone[1], clrMap)
-	fill.BlipEffects.ClrFrom = chartRemapColorSpecByClrMap(fill.BlipEffects.ClrFrom, clrMap)
-	fill.BlipEffects.ClrTo = chartRemapColorSpecByClrMap(fill.BlipEffects.ClrTo, clrMap)
-	fill.BlipEffects.ClrRepl = chartRemapColorSpecByClrMap(fill.BlipEffects.ClrRepl, clrMap)
+	fill.BlipEffects.ColorFrom = chartRemapColorSpecByClrMap(fill.BlipEffects.ColorFrom, clrMap)
+	fill.BlipEffects.ColorTo = chartRemapColorSpecByClrMap(fill.BlipEffects.ColorTo, clrMap)
+	fill.BlipEffects.ColorReplace = chartRemapColorSpecByClrMap(fill.BlipEffects.ColorReplace, clrMap)
 	fill.BlipEffects.FillOverlayColor = chartRemapColorSpecByClrMap(fill.BlipEffects.FillOverlayColor, clrMap)
 	return fill
 }
@@ -5060,8 +5060,8 @@ func chartResolveFillColor(hasSP bool, sp dmlShapeProps, fallback gfxgo.Color, t
 			return c, true
 		}
 	case dmlFillLinearGrad, dmlFillPathGrad:
-		if len(sp.Fill.GradStops) > 0 {
-			if c, ok := theme.resolveColor(sp.Fill.GradStops[0].Color, clrMap, nil); ok {
+		if len(sp.Fill.GradientStops) > 0 {
+			if c, ok := theme.resolveColor(sp.Fill.GradientStops[0].Color, clrMap, nil); ok {
 				return c, true
 			}
 		}
