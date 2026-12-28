@@ -251,6 +251,7 @@ type mceConfig struct {
 	preserveAttrs  []mceQName
 	preserveAC     func(raw []byte) bool
 	maxDepth       int
+	maxTokenBuf    int
 	mustUnderstand bool
 	keepMCEAttrs   bool
 }
@@ -389,6 +390,23 @@ func mceWithMaxDepth(maxDepth int) mceOption {
 	}
 }
 
+// mceWithMaxTokenBuf 配置流式MCE扫描器单标签与元素缓冲字节上限（0采用默认值，负值表示不限）
+// 入参: maxBytes 单标签与元素缓冲字节上限
+// 返回: mceOption 配置选项
+func mceWithMaxTokenBuf(maxBytes int64) mceOption {
+	return func(c *mceConfig) {
+		if maxBytes < 0 {
+			c.maxTokenBuf = -1
+		} else if maxBytes > 0 {
+			maxInt := int64(int(^uint(0) >> 1))
+			if maxBytes > maxInt {
+				maxBytes = maxInt
+			}
+			c.maxTokenBuf = int(maxBytes)
+		}
+	}
+}
+
 // newMCEConfig 按默认策略与可选配置列表构建生效的MCE配置
 // 入参: opts 可选配置函数列表
 // 返回: mceConfig 合并后的配置结构
@@ -495,12 +513,13 @@ func mceWriteStartTag(buf *bytes.Buffer, rawName string, res mceStartResult, sel
 	}
 }
 
-// mceValidatePreservedAC 在继承父级作用域与命名空间前提下校验保真AlternateContent片段的MustUnderstand与深度合法性
+// mceValidatePreservedAC 在继承父级作用域与命名空间前提下校验保真AlternateContent片段的MustUnderstand、标签闭合与深度合法性
 // 入参: parent 当前外层MCE状态机, rawAC 原始AlternateContent完整字节切片
-// 返回: error MustUnderstand不支持、深度超限或语法错误
+// 返回: error MustUnderstand不支持、深度超限、未闭合或语法错误
 func mceValidatePreservedAC(parent *mceState, rawAC []byte) error {
 	cloneCfg := parent.cfg
 	cloneCfg.preserveAC = nil
+	baseScopes := len(parent.scopes)
 	clone := &mceState{
 		cfg:     cloneCfg,
 		nsStack: append([]mceNSBinding(nil), parent.nsStack...),
@@ -514,11 +533,17 @@ func mceValidatePreservedAC(parent *mceState, rawAC []byte) error {
 		sub.applyMaxDepth(parent.cfg.maxDepth)
 	}
 	var rawAttrs []mceRawAttr
+	var tagStack []string
+	hasRoot := false
 	for sub.next() {
 		switch sub.kind {
 		case xmlStart, xmlSelfClose:
+			hasRoot = true
 			selfClose := sub.kind == xmlSelfClose
 			rawName := string(sub.rawName)
+			if !selfClose {
+				tagStack = append(tagStack, rawName)
+			}
 			pfx, loc := mceSplitQName(rawName)
 			rawAttrs = rawAttrs[:0]
 			for i := range sub.attrs {
@@ -536,11 +561,19 @@ func mceValidatePreservedAC(parent *mceState, rawAC []byte) error {
 				return err
 			}
 		case xmlEnd:
+			endName := string(sub.rawName)
+			if len(tagStack) == 0 || tagStack[len(tagStack)-1] != endName {
+				return fmt.Errorf("%w: malformed xml: mismatched closing tag </%s>", ErrUnsupportedFormat, endName)
+			}
+			tagStack = tagStack[:len(tagStack)-1]
 			clone.leaveEnd()
 		}
 	}
 	if sub.strictErr != nil {
 		return sub.strictErr
+	}
+	if !hasRoot || len(tagStack) > 0 || clone.skipDepth > 0 || len(clone.scopes) != baseScopes {
+		return fmt.Errorf("%w: unclosed preserved AlternateContent element", io.ErrUnexpectedEOF)
 	}
 	return nil
 }
@@ -963,6 +996,9 @@ func preprocessMCEXML(data []byte, opts ...mceOption) ([]byte, error) {
 						}
 						if sub.next() && sub.kind == xmlStart {
 							sub.skipElement()
+							if sub.strictErr != nil {
+								return nil, sub.strictErr
+							}
 							rawAC := data[sc.tagStart : sc.tagStart+sub.pos]
 							if st.cfg.preserveAC(rawAC) {
 								if verr := mceValidatePreservedAC(st, rawAC); verr != nil {
@@ -971,8 +1007,13 @@ func preprocessMCEXML(data []byte, opts ...mceOption) ([]byte, error) {
 								pending := mceCollectMissingNSForRaw(st, rawAC)
 								mceWritePreservedAC(&out, rawAC, pending)
 								sc.skipElement()
+								if sc.strictErr != nil {
+									return nil, sc.strictErr
+								}
 								continue
 							}
+						} else if sub.strictErr != nil {
+							return nil, sub.strictErr
 						}
 					}
 				}
@@ -1503,16 +1544,6 @@ func (s *mceState) leaveEnd() (bool, string) {
 	return top.action == mceActionEmit, top.rawName
 }
 
-// currentEndNS 返回栈顶元素解析后的命名空间URI与本地名（供Token模式构造EndElement）
-// 返回: string 命名空间URI, string 本地名
-func (s *mceState) currentEndNS() (string, string) {
-	if s.skipDepth > 0 || len(s.scopes) == 0 {
-		return "", ""
-	}
-	top := s.scopes[len(s.scopes)-1]
-	return top.nsURI, top.local
-}
-
 // Read 以常数内存流式读取经ECMA-376 Part 3 MCE预处理后的XML字节切片（不含MCE命名空间时走零双重解析块透传）
 // 入参: p 目标接收字节切片
 // 返回: int 实际写入字节数, error 读取、语法、闭合错配或MCE错误
@@ -2007,6 +2038,15 @@ func (r *mceXMLReader) switchToMCE(offset int) {
 		if r.st.cfg.maxDepth > xmlStreamMaxNSStack/2 {
 			r.sc.maxNSStack = r.st.cfg.maxDepth * 2
 		}
+	}
+	if r.st.cfg.maxTokenBuf < 0 {
+		r.sc.maxTokenBuf = -1
+		r.sc.maxElemText = -1
+		r.sc.maxCapture = -1
+	} else if r.st.cfg.maxTokenBuf > 0 {
+		r.sc.maxTokenBuf = r.st.cfg.maxTokenBuf
+		r.sc.maxElemText = r.st.cfg.maxTokenBuf
+		r.sc.maxCapture = r.st.cfg.maxTokenBuf
 	}
 	if r.everEmitted {
 		for _, anc := range r.fastAncestors {

@@ -1784,7 +1784,7 @@ func xlsxSubtotalFuncLabel(fn SheetSubtotalFunc) string {
 // xlsxExtractPivotChartSeries 从透视表已刷新的单元格结果区域提取透视图分类标签、系列名称、数值与精确公式引用
 // 入参: ptSheet 透视表所在工作表, pt 透视表指针
 // 返回: []ChartSeries 提取得到的图表系列切片
-func xlsxExtractPivotChartSeries(ptSheet *Sheet, pt *PivotTable) []ChartSeries {
+func xlsxExtractPivotChartSeries(ptSheet *Sheet, pt *SheetPivotTable) []ChartSeries {
 	if ptSheet == nil || pt == nil {
 		return nil
 	}
@@ -2867,13 +2867,13 @@ func (r *CellRange) FillSeries(opts SheetFillSeriesOptions) error {
 }
 
 // RemoveDuplicates 对当前区域按指定相对列索引组合去重并压缩空行，返回移除行数
-// 入参: colIndexes 相对区域左边界的0基列索引切片(空则按全部列去重), hasHeader 首行是否为表头
+// 入参: colIndices 相对区域左边界的0基列索引切片(空则按全部列去重), hasHeader 首行是否为表头
 // 返回: int 实际移除的重复行数, error 空区域错误
-func (r *CellRange) RemoveDuplicates(colIndexes []int, hasHeader bool) (int, error) {
+func (r *CellRange) RemoveDuplicates(colIndices []int, hasHeader bool) (int, error) {
 	if r == nil || r.sheet == nil {
 		return 0, fmt.Errorf("%w: range", ErrNilArgument)
 	}
-	return r.sheet.RemoveDuplicates(*r, colIndexes, hasHeader)
+	return r.sheet.RemoveDuplicates(*r, colIndices, hasHeader)
 }
 
 // TextToColumns 将当前单列区域按分隔符或固定宽度拆分为多列
@@ -3115,8 +3115,8 @@ func (wb *Workbook) UpdateNamedStyle(name string, style *CellStyle) error {
 				if cs.FillThemeColor == nil || (oldSt != nil && themeEq(cs.FillThemeColor, oldSt.FillThemeColor)) {
 					updated.FillThemeColor = cloneThemePtr(nsRef.FillThemeColor)
 				}
-				if cs.FillBgColor == nil || (oldSt != nil && colorEq(cs.FillBgColor, oldSt.FillBgColor)) {
-					updated.FillBgColor = cloneColorPtr(nsRef.FillBgColor)
+				if cs.FillBackgroundColor == nil || (oldSt != nil && colorEq(cs.FillBackgroundColor, oldSt.FillBackgroundColor)) {
+					updated.FillBackgroundColor = cloneColorPtr(nsRef.FillBackgroundColor)
 				}
 				if cs.FillPattern == "" || (oldSt != nil && cs.FillPattern == oldSt.FillPattern) {
 					updated.FillPattern = nsRef.FillPattern
@@ -3254,7 +3254,7 @@ func (wb *Workbook) DeletePerson(id string) error {
 // UpdateDefinedName 按名称（及可选作用域LocalSheetID）更新工作簿已有定义名称的公式、注释、函数与隐藏属性
 // 入参: dn 更新后的定义名称配置
 // 返回: error 空工作簿、无效名称或未找到错误
-func (wb *Workbook) UpdateDefinedName(dn DefinedName) error {
+func (wb *Workbook) UpdateDefinedName(dn WorkbookDefinedName) error {
 	if wb == nil {
 		return fmt.Errorf("%w: workbook", ErrNilArgument)
 	}
@@ -3281,7 +3281,7 @@ func (wb *Workbook) syncPivotCharts() {
 	if wb == nil {
 		return
 	}
-	findPivot := func(raw string) (*Sheet, *PivotTable) {
+	findPivot := func(raw string) (*Sheet, *SheetPivotTable) {
 		wantSheet, wantPT := xlsxNormalizePivotSourceName(raw)
 		if wantPT == "" {
 			return nil, nil
@@ -3349,7 +3349,7 @@ func (wb *Workbook) syncPivotCharts() {
 // SetItemCollapsed 设置透视表指定字段与成员项的展开或折叠状态
 // 入参: field 字段名称（大小写不敏感）, item 成员项文本标签, collapsed true表示折叠收起，false表示展开
 // 返回: error 空透视表或字段未找到错误
-func (pt *PivotTable) SetItemCollapsed(field, item string, collapsed bool) error {
+func (pt *SheetPivotTable) SetItemCollapsed(field, item string, collapsed bool) error {
 	if pt == nil {
 		return fmt.Errorf("%w: pivot table", ErrNilArgument)
 	}
@@ -4107,9 +4107,9 @@ func (s *Sheet) FillSeries(rng CellRange, opts SheetFillSeriesOptions) error {
 }
 
 // RemoveDuplicates 对指定区域按多列相对索引组合去重、上移压缩保留行并清空尾部空出区域，返回移除的重复条数
-// 入参: rng 目标区域, colIndexes 相对rng.StartCol的0基列索引列表（空则使用全部列）, hasHeader 首行是否为表头
+// 入参: rng 目标区域, colIndices 相对rng.StartCol的0基列索引列表（空则使用全部列）, hasHeader 首行是否为表头
 // 返回: int 实际移除的重复行数, error 空工作表或区域越界错误
-func (s *Sheet) RemoveDuplicates(rng CellRange, colIndexes []int, hasHeader bool) (int, error) {
+func (s *Sheet) RemoveDuplicates(rng CellRange, colIndices []int, hasHeader bool) (int, error) {
 	if s == nil {
 		return 0, fmt.Errorf("%w: sheet", ErrNilArgument)
 	}
@@ -4118,13 +4118,13 @@ func (s *Sheet) RemoveDuplicates(rng CellRange, colIndexes []int, hasHeader bool
 	}
 	nCols := rng.EndCol - rng.StartCol + 1
 	var keyCols []int
-	if len(colIndexes) == 0 {
+	if len(colIndices) == 0 {
 		keyCols = make([]int, nCols)
 		for i := 0; i < nCols; i++ {
 			keyCols[i] = i
 		}
 	} else {
-		for _, ci := range colIndexes {
+		for _, ci := range colIndices {
 			if ci >= 0 && ci < nCols {
 				keyCols = append(keyCols, ci)
 			}
@@ -5806,6 +5806,7 @@ func (s *Sheet) UpdateComment(row, col int, commentID, newText string) error {
 	cm := &s.Comments[target]
 	oldText := cm.Text
 	cm.Text = newText
+	cm.RichText = nil
 	if len(cm.Mentions) > 0 {
 		kept := cm.Mentions[:0]
 		for _, mt := range cm.Mentions {
@@ -6102,7 +6103,7 @@ func (s *Sheet) AddPivotChart(anchor SheetChart, pivotTableName string, chartTyp
 		return fmt.Errorf("%w: pivot table name", ErrInvalidReference)
 	}
 	var ptSheet *Sheet
-	var pt *PivotTable
+	var pt *SheetPivotTable
 	for pi := range s.PivotTables {
 		if strings.EqualFold(s.PivotTables[pi].Name, want) {
 			ptSheet = s
@@ -6191,7 +6192,7 @@ func (s *Sheet) DrillDownPivotCell(row, col int, destSheetName string) (*Sheet, 
 	if s == nil || s.wb == nil {
 		return nil, fmt.Errorf("%w: sheet or workbook", ErrNilArgument)
 	}
-	var pt *PivotTable
+	var pt *SheetPivotTable
 	for i := range s.PivotTables {
 		loc := s.PivotTables[i].Location
 		if row >= loc.StartRow && row <= loc.EndRow && col >= loc.StartCol && col <= loc.EndCol {

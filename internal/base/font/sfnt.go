@@ -17,6 +17,7 @@ package font
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -1141,10 +1142,68 @@ func (s *sfntFace) appendGlyph(pb *gfxgo.PathBuilder, gid uint16, compMat, fontM
 	return s.decodeCompositeGlyph(pb, gid, raw[10:], compMat, fontMat, depth, budget, v, coords)
 }
 
-// decodeCompositeGlyph 解码TrueType复合字形并递归绘制子组件（支持gvar组件平移增量）
+// decodeCompositeGlyph 解码TrueType复合字形并递归绘制子组件（支持控制点索引对齐与gvar组件平移增量）
 // 入参: pb 目标路径构建器, gid 当前复合字形编号, raw 复合字形组件字节流, parentMat 父组件累积仿射矩阵, fontMat 字体归一化矩阵, depth 当前递归深度, budget 递归与点数预算, v 可变字体表, coords 当前归一化轴坐标
 // 返回: error 解码或超限错误
 func (s *sfntFace) decodeCompositeGlyph(pb *gfxgo.PathBuilder, gid uint16, raw []byte, parentMat, fontMat [6]float64, depth int, budget *ttBudget, v *sfntVariation, coords []float64) error {
+	pts, endPts, err := s.decodeCompositePoints(gid, raw, parentMat, depth, budget, v, coords)
+	if err != nil {
+		return err
+	}
+	if len(pts) > 0 && len(endPts) > 0 {
+		emitTrueTypeContours(pb, pts, endPts, [6]float64{1, 0, 0, 1, 0, 0}, fontMat)
+	}
+	return nil
+}
+
+// decodeGlyphPoints 递归收集简单或复合TrueType字形的原始轮廓控制点与轮廓终点索引
+// 入参: gid 字形编号, compMat 组件累积仿射矩阵, depth 当前递归深度, budget 递归与点数预算, v 可变字体表, coords 当前归一化轴坐标
+// 返回: []ttPoint 变换后的控制点切片, []int 各轮廓终点索引, error 解码或超限错误
+func (s *sfntFace) decodeGlyphPoints(gid uint16, compMat [6]float64, depth int, budget *ttBudget, v *sfntVariation, coords []float64) ([]ttPoint, []int, error) {
+	if depth >= ttMaxDepth || budget.hasActive(gid) {
+		return nil, nil, nil
+	}
+	if int(gid)+1 >= len(s.loca) {
+		return nil, nil, nil
+	}
+	start := s.loca[gid]
+	end := s.loca[gid+1]
+	if end <= start || uint64(end) > uint64(len(s.glyf)) || end-start < 10 {
+		return nil, nil, nil
+	}
+	raw := s.glyf[start:end]
+	numContours := int(int16(binary.BigEndian.Uint16(raw[0:2])))
+	if numContours == 0 {
+		return nil, nil, nil
+	}
+	if numContours > 0 {
+		pts, endPts, err := decodeSimpleGlyph(raw, numContours, budget)
+		if err != nil {
+			return nil, nil, err
+		}
+		if v != nil && v.gvar != nil && len(coords) > 0 {
+			v.gvar.applySimpleDeltas(gid, pts, endPts, coords)
+		}
+		if compMat != ([6]float64{1, 0, 0, 1, 0, 0}) {
+			for i := range pts {
+				nx := compMat[0]*pts[i].x + compMat[2]*pts[i].y + compMat[4]
+				ny := compMat[1]*pts[i].x + compMat[3]*pts[i].y + compMat[5]
+				pts[i].x = nx
+				pts[i].y = ny
+			}
+		}
+		return pts, endPts, nil
+	}
+	budget.active[budget.activeLen] = gid
+	budget.activeLen++
+	defer func() { budget.activeLen-- }()
+	return s.decodeCompositePoints(gid, raw[10:], compMat, depth, budget, v, coords)
+}
+
+// decodeCompositePoints 展开复合TrueType字形全部子组件点列并执行XY偏移或控制点索引对齐
+// 入参: gid 当前复合字形编号, raw 复合字形组件字节流, parentMat 父组件累积仿射矩阵, depth 当前递归深度, budget 递归与点数预算, v 可变字体表, coords 当前归一化轴坐标
+// 返回: []ttPoint 合并变换后的控制点切片, []int 合并后的轮廓终点索引, error 解码或超限错误
+func (s *sfntFace) decodeCompositePoints(gid uint16, raw []byte, parentMat [6]float64, depth int, budget *ttBudget, v *sfntVariation, coords []float64) ([]ttPoint, []int, error) {
 	var compDeltas [][2]float64
 	if v != nil && v.gvar != nil && len(coords) > 0 {
 		compCnt := len(collectCompositeComponentGIDs(s.glyf, s.loca, gid))
@@ -1152,15 +1211,17 @@ func (s *sfntFace) decodeCompositeGlyph(pb *gfxgo.PathBuilder, gid uint16, raw [
 			compDeltas = d
 		}
 	}
+	var accPts []ttPoint
+	var accEndPts []int
 	pos := 0
 	compIdx := 0
 	for {
 		if pos+4 > len(raw) {
-			return nil
+			break
 		}
 		budget.components++
 		if budget.components > ttMaxComponents {
-			return fmt.Errorf("TrueType component limit exceeded")
+			return nil, nil, fmt.Errorf("TrueType component limit exceeded")
 		}
 		flags := binary.BigEndian.Uint16(raw[pos:])
 		subGID := binary.BigEndian.Uint16(raw[pos+2:])
@@ -1168,14 +1229,19 @@ func (s *sfntFace) decodeCompositeGlyph(pb *gfxgo.PathBuilder, gid uint16, raw [
 		var arg1, arg2 int
 		if flags&0x0001 != 0 {
 			if pos+4 > len(raw) {
-				return nil
+				break
 			}
-			arg1 = int(int16(binary.BigEndian.Uint16(raw[pos:])))
-			arg2 = int(int16(binary.BigEndian.Uint16(raw[pos+2:])))
+			if flags&0x0002 != 0 {
+				arg1 = int(int16(binary.BigEndian.Uint16(raw[pos:])))
+				arg2 = int(int16(binary.BigEndian.Uint16(raw[pos+2:])))
+			} else {
+				arg1 = int(binary.BigEndian.Uint16(raw[pos:]))
+				arg2 = int(binary.BigEndian.Uint16(raw[pos+2:]))
+			}
 			pos += 4
 		} else {
 			if pos+2 > len(raw) {
-				return nil
+				break
 			}
 			if flags&0x0002 != 0 {
 				arg1 = int(int8(raw[pos]))
@@ -1187,32 +1253,28 @@ func (s *sfntFace) decodeCompositeGlyph(pb *gfxgo.PathBuilder, gid uint16, raw [
 			pos += 2
 		}
 		m := [6]float64{1, 0, 0, 1, 0, 0}
-		if flags&0x0002 != 0 {
-			m[4] = float64(arg1)
-			m[5] = float64(arg2)
-			if compIdx < len(compDeltas) {
-				m[4] += compDeltas[compIdx][0]
-				m[5] += compDeltas[compIdx][1]
-			}
-		}
+		truncated := false
 		switch {
 		case flags&0x0008 != 0:
 			if pos+2 > len(raw) {
-				return nil
+				truncated = true
+				break
 			}
 			sc := float64(int16(binary.BigEndian.Uint16(raw[pos:]))) / 16384.0
 			pos += 2
 			m[0], m[3] = sc, sc
 		case flags&0x0040 != 0:
 			if pos+4 > len(raw) {
-				return nil
+				truncated = true
+				break
 			}
 			m[0] = float64(int16(binary.BigEndian.Uint16(raw[pos:]))) / 16384.0
 			m[3] = float64(int16(binary.BigEndian.Uint16(raw[pos+2:]))) / 16384.0
 			pos += 4
 		case flags&0x0080 != 0:
 			if pos+8 > len(raw) {
-				return nil
+				truncated = true
+				break
 			}
 			m[0] = float64(int16(binary.BigEndian.Uint16(raw[pos:]))) / 16384.0
 			m[1] = float64(int16(binary.BigEndian.Uint16(raw[pos+2:]))) / 16384.0
@@ -1220,21 +1282,58 @@ func (s *sfntFace) decodeCompositeGlyph(pb *gfxgo.PathBuilder, gid uint16, raw [
 			m[3] = float64(int16(binary.BigEndian.Uint16(raw[pos+6:]))) / 16384.0
 			pos += 8
 		}
-		if flags&0x0800 != 0 && flags&0x0002 != 0 {
-			tx, ty := m[4], m[5]
-			m[4] = m[0]*tx + m[2]*ty
-			m[5] = m[1]*tx + m[3]*ty
+		if truncated {
+			break
 		}
-		combined := mulAffine(parentMat, m)
-		if err := s.appendGlyph(pb, subGID, combined, fontMat, depth+1, budget, v, coords); err != nil {
-			return err
+		var subPts []ttPoint
+		var subEndPts []int
+		var err error
+		if flags&0x0002 != 0 {
+			tx, ty := float64(arg1), float64(arg2)
+			if flags&0x0800 != 0 {
+				tx, ty = m[0]*tx+m[2]*ty, m[1]*tx+m[3]*ty
+			}
+			if compIdx < len(compDeltas) {
+				tx += math.Round(compDeltas[compIdx][0])
+				ty += math.Round(compDeltas[compIdx][1])
+			}
+			m[4], m[5] = tx, ty
+			subPts, subEndPts, err = s.decodeGlyphPoints(subGID, m, depth+1, budget, v, coords)
+		} else {
+			subPts, subEndPts, err = s.decodeGlyphPoints(subGID, m, depth+1, budget, v, coords)
+			if err == nil && arg1 >= 0 && arg1 < len(accPts) && arg2 >= 0 && arg2 < len(subPts) {
+				dx := accPts[arg1].x - subPts[arg2].x
+				dy := accPts[arg1].y - subPts[arg2].y
+				for i := range subPts {
+					subPts[i].x += dx
+					subPts[i].y += dy
+				}
+			}
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(subPts) > 0 && len(subEndPts) > 0 {
+			basePt := len(accPts)
+			accPts = append(accPts, subPts...)
+			for _, e := range subEndPts {
+				accEndPts = append(accEndPts, basePt+e)
+			}
 		}
 		compIdx++
 		if flags&0x0020 == 0 {
 			break
 		}
 	}
-	return nil
+	if parentMat != ([6]float64{1, 0, 0, 1, 0, 0}) {
+		for i := range accPts {
+			nx := parentMat[0]*accPts[i].x + parentMat[2]*accPts[i].y + parentMat[4]
+			ny := parentMat[1]*accPts[i].x + parentMat[3]*accPts[i].y + parentMat[5]
+			accPts[i].x = nx
+			accPts[i].y = ny
+		}
+	}
+	return accPts, accEndPts, nil
 }
 
 // hasActive 判断字形编号是否已在当前递归调用链中

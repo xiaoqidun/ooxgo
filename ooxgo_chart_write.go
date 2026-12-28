@@ -162,14 +162,14 @@ type ChartType string
 // ChartManualLayout 表示绘图区、标题或图例的归一化手动布局矩形
 // X与Y为相对图表左上角的归一化偏移比例，W与H为归一化宽高比例
 type ChartManualLayout struct {
-	X float64
-	Y float64
-	W float64
-	H float64
+	X      float64
+	Y      float64
+	Width  float64
+	Height float64
 }
 
 // ChartView3D 表示三维图表的旋转视角、透视与正交轴配置
-// RotX范围为-90至90度，RotY范围为0至359度，Perspective范围为0至240，DepthPercent为20至2000，HPercent为5至500
+// RotationX范围为-90至90度，RotationY范围为0至359度，Perspective范围为0至240，DepthPercent为20至2000，HeightPercent为5至500
 type ChartView3D struct {
 	RotationX      int
 	RotationY      int
@@ -192,10 +192,10 @@ type ChartUpDownBars struct {
 // ChartErrorBars 表示数据系列的误差线方向、正负模式、取值方式与描边样式
 // Dir取"x"/"y"，BarType取"both"/"plus"/"minus"，ValType取"cust"/"fixedVal"/"percentage"/"stdDev"/"stdErr"
 type ChartErrorBars struct {
-	Dir          string
+	Direction    string
 	BarType      string
-	ValType      string
-	Val          float64
+	ValueType    string
+	Value        float64
 	NoEndCap     bool
 	Plus         []float64
 	Minus        []float64
@@ -375,7 +375,7 @@ type ChartAxis struct {
 	CrossBetween          string
 	MajorTickMark         string
 	MinorTickMark         string
-	TickLabelPos          string
+	TickLabelPosition     string
 	DisplayUnits          string
 	CustomDisplayUnit     float64
 	ShowDisplayUnitsLabel *bool
@@ -490,7 +490,7 @@ type Chart struct {
 	FirstSliceAngle       int
 	OfPieType             string
 	SplitType             string
-	SplitPos              float64
+	SplitPosition         float64
 	SecondPiePoints       []int
 	SecondPieSize         int
 	Wireframe             bool
@@ -499,7 +499,7 @@ type Chart struct {
 	SeriesLines           *ChartLines
 	SizeRepresents        string
 	BubbleScale           *int
-	ShowNegBubbles        *bool
+	ShowNegativeBubbles   *bool
 	Background            *ScenePaint
 	Border                *SceneStroke
 	PlotBackground        *ScenePaint
@@ -1465,7 +1465,7 @@ func buildChartSpaceXMLWithRels(c *Chart, externalRelID, userShapesRID string) [
 				buf = append(buf, `</c:legendEntry>`...)
 			}
 		}
-		if work.Legend.ManualLayout != nil && work.Legend.ManualLayout.W > 0 && work.Legend.ManualLayout.H > 0 {
+		if work.Legend.ManualLayout != nil && work.Legend.ManualLayout.Width > 0 && work.Legend.ManualLayout.Height > 0 {
 			buf = chartAppendLayoutXML(buf, work.Legend.ManualLayout, false)
 		}
 		buf = chartAppendBoolTag(buf, "c:overlay", work.Legend.Overlay)
@@ -2977,7 +2977,7 @@ func parsePublicChartXMLWithThemeAndPkg(data []byte, theme *themeData, pkg *opcP
 			}
 			if pl.showNegBubbles {
 				sn := true
-				out.ShowNegBubbles = &sn
+				out.ShowNegativeBubbles = &sn
 			}
 		}
 		if !hasBarProps && (pType == ChartBar || pType == ChartBarHorizontal || pType == ChartBar3D || pType == ChartBar3DHorizontal) {
@@ -3002,7 +3002,7 @@ func parsePublicChartXMLWithThemeAndPkg(data []byte, theme *themeData, pkg *opcP
 			if pType == ChartOfPie {
 				out.OfPieType = pl.ofPieType
 				out.SplitType = pl.splitType
-				out.SplitPos = pl.splitPos
+				out.SplitPosition = pl.splitPos
 				if len(pl.custSplit) > 0 {
 					out.SecondPiePoints = append([]int(nil), pl.custSplit...)
 				}
@@ -3829,7 +3829,7 @@ func chartResolveGroupGrouping(c *Chart, grp chartWritePlotGroup) string {
 // 入参: buf 目标XML字节缓冲, ml 手动布局配置, isPlotArea 是否用于绘图区
 // 返回: []byte 追加完成后的XML字节缓冲
 func chartAppendLayoutXML(buf []byte, ml *ChartManualLayout, isPlotArea bool) []byte {
-	if ml == nil || ml.W <= 0 || ml.H <= 0 {
+	if ml == nil || ml.Width <= 0 || ml.Height <= 0 {
 		return append(buf, `<c:layout/>`...)
 	}
 	buf = append(buf, `<c:layout><c:manualLayout>`...)
@@ -3841,9 +3841,9 @@ func chartAppendLayoutXML(buf []byte, ml *ChartManualLayout, isPlotArea bool) []
 	buf = append(buf, `"/><c:y val="`...)
 	buf = chartAppendFloat(buf, ml.Y)
 	buf = append(buf, `"/><c:w val="`...)
-	buf = chartAppendFloat(buf, ml.W)
+	buf = chartAppendFloat(buf, ml.Width)
 	buf = append(buf, `"/><c:h val="`...)
-	buf = chartAppendFloat(buf, ml.H)
+	buf = chartAppendFloat(buf, ml.Height)
 	return append(buf, `"/></c:manualLayout></c:layout>`...)
 }
 
@@ -4010,7 +4010,7 @@ func chartAppendDataPointLabelXML(buf []byte, pt ChartDataPointLabel, plotType C
 	if pt.Delete {
 		return append(buf, `<c:delete val="1"/></c:dLbl>`...)
 	}
-	if pt.ManualLayout != nil && pt.ManualLayout.W > 0 && pt.ManualLayout.H > 0 {
+	if pt.ManualLayout != nil && pt.ManualLayout.Width > 0 && pt.ManualLayout.Height > 0 {
 		buf = chartAppendLayoutXML(buf, pt.ManualLayout, false)
 	}
 	if pt.Text != "" || len(pt.RichText) > 0 {
@@ -4188,14 +4188,14 @@ func chartAppendTrendlineXML(buf []byte, spec *ChartTrendline) []byte {
 			buf = append(buf, `"/><c:y val="`...)
 			buf = chartAppendFloat(buf, ml.Y)
 			buf = append(buf, `"/>`...)
-			if ml.W > 0 {
+			if ml.Width > 0 {
 				buf = append(buf, `<c:w val="`...)
-				buf = chartAppendFloat(buf, ml.W)
+				buf = chartAppendFloat(buf, ml.Width)
 				buf = append(buf, `"/>`...)
 			}
-			if ml.H > 0 {
+			if ml.Height > 0 {
 				buf = append(buf, `<c:h val="`...)
-				buf = chartAppendFloat(buf, ml.H)
+				buf = chartAppendFloat(buf, ml.Height)
 				buf = append(buf, `"/>`...)
 			}
 			buf = append(buf, `</c:manualLayout></c:layout>`...)
@@ -4226,7 +4226,7 @@ func chartAppendErrorBarsXML(buf []byte, eb *ChartErrorBars) []byte {
 	if eb == nil {
 		return buf
 	}
-	dir := strings.TrimSpace(eb.Dir)
+	dir := strings.TrimSpace(eb.Direction)
 	if dir != "x" && dir != "y" {
 		dir = "y"
 	}
@@ -4234,7 +4234,7 @@ func chartAppendErrorBarsXML(buf []byte, eb *ChartErrorBars) []byte {
 	if barType != "both" && barType != "minus" && barType != "plus" {
 		barType = "both"
 	}
-	valType := strings.TrimSpace(eb.ValType)
+	valType := strings.TrimSpace(eb.ValueType)
 	switch valType {
 	case "cust", "fixedVal", "percentage", "stdDev", "stdErr":
 	default:
@@ -4253,9 +4253,9 @@ func chartAppendErrorBarsXML(buf []byte, eb *ChartErrorBars) []byte {
 	if valType == "cust" {
 		buf = chartAppendNumericXML(buf, "c:plus", eb.PlusFormula, eb.Plus, "General")
 		buf = chartAppendNumericXML(buf, "c:minus", eb.MinusFormula, eb.Minus, "General")
-	} else if valType != "stdErr" || eb.Val > 0 {
+	} else if valType != "stdErr" || eb.Value > 0 {
 		buf = append(buf, `<c:val val="`...)
-		buf = chartAppendFloat(buf, eb.Val)
+		buf = chartAppendFloat(buf, eb.Value)
 		buf = append(buf, `"/>`...)
 	}
 	if eb.Stroke != nil {
@@ -4788,7 +4788,7 @@ func chartAppendPlotGroupXMLWithSerAx(buf []byte, c *Chart, grp chartWritePlotGr
 				splitType = "pos"
 			}
 		}
-		splitPos := c.SplitPos
+		splitPos := c.SplitPosition
 		if splitPos <= 0 && splitType == "pos" {
 			splitPos = 2
 		}
@@ -4879,8 +4879,8 @@ func chartAppendPlotGroupXMLWithSerAx(buf []byte, c *Chart, grp chartWritePlotGr
 			}
 		}
 		showNeg := false
-		if c.ShowNegBubbles != nil {
-			showNeg = *c.ShowNegBubbles
+		if c.ShowNegativeBubbles != nil {
+			showNeg = *c.ShowNegativeBubbles
 		}
 		sizeRep := strings.TrimSpace(c.SizeRepresents)
 		if sizeRep != "w" && sizeRep != "area" {
@@ -5159,7 +5159,7 @@ func chartAppendAxisXML(buf []byte, kind string, id, crossAx int64, pos string, 
 	buf = append(buf, `"/><c:minorTickMark val="`...)
 	buf = append(buf, minorTM...)
 	buf = append(buf, `"/>`...)
-	tickLbl := strings.TrimSpace(ax.TickLabelPos)
+	tickLbl := strings.TrimSpace(ax.TickLabelPosition)
 	if hidden {
 		tickLbl = "none"
 	} else if tickLbl != "nextTo" && tickLbl != "low" && tickLbl != "high" && tickLbl != "none" {
@@ -5359,7 +5359,7 @@ func chartAxisToPublic(ax *chartAxis, theme *themeData) ChartAxis {
 		CrossBetween:       ax.crossBetween,
 		MajorTickMark:      ax.majorTickMark,
 		MinorTickMark:      ax.minorTickMark,
-		TickLabelPos:       ax.tickLblPos,
+		TickLabelPosition:  ax.tickLblPos,
 		DisplayUnits:       ax.dispUnit,
 		CustomDisplayUnit:  ax.custDispUnit,
 		IsDateAxis:         ax.kind == "dateAx",
@@ -5513,7 +5513,7 @@ func chartManualLayoutToPublic(ml chartManualLayout) *ChartManualLayout {
 	if !ml.has || ml.w <= 0 || ml.h <= 0 {
 		return nil
 	}
-	return &ChartManualLayout{X: ml.x, Y: ml.y, W: ml.w, H: ml.h}
+	return &ChartManualLayout{X: ml.x, Y: ml.y, Width: ml.w, Height: ml.h}
 }
 
 // chartView3DToPublic 将内部chartView3D转换为公开ChartView3D指针
@@ -5584,7 +5584,7 @@ func chartTrendlineToPublic(tr *chartTrendline, theme *themeData) *ChartTrendlin
 			NumberFormat: tr.label.numFmt,
 		}
 		if tr.label.layout.has {
-			lbl.ManualLayout = &ChartManualLayout{X: tr.label.layout.x, Y: tr.label.layout.y, W: tr.label.layout.w, H: tr.label.layout.h}
+			lbl.ManualLayout = &ChartManualLayout{X: tr.label.layout.x, Y: tr.label.layout.y, Width: tr.label.layout.w, Height: tr.label.layout.h}
 		}
 		if tr.label.hasSP {
 			lbl.Fill, lbl.Stroke = chartDMLSPToPublic(tr.label.spPr, theme)
@@ -5609,10 +5609,10 @@ func chartErrBarsToPublic(eb *chartErrBars, theme *themeData) *ChartErrorBars {
 		return nil
 	}
 	out := &ChartErrorBars{
-		Dir:          eb.dir,
+		Direction:    eb.dir,
 		BarType:      eb.barType,
-		ValType:      eb.valType,
-		Val:          eb.val,
+		ValueType:    eb.valType,
+		Value:        eb.val,
 		NoEndCap:     eb.noEndCap,
 		PlusFormula:  eb.plusFormula,
 		MinusFormula: eb.minusFormula,
@@ -5933,10 +5933,10 @@ func chartPaintEqual(a, b *ScenePaint) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	rotEq := (a.RotWithShape == nil && b.RotWithShape == nil) || (a.RotWithShape != nil && b.RotWithShape != nil && *a.RotWithShape == *b.RotWithShape)
+	rotEq := (a.RotateWithShape == nil && b.RotateWithShape == nil) || (a.RotateWithShape != nil && b.RotateWithShape != nil && *a.RotateWithShape == *b.RotateWithShape)
 	homEq := (a.Homography == nil && b.Homography == nil) || (a.Homography != nil && b.Homography != nil && *a.Homography == *b.Homography)
 	effEq := (a.ImageEffects == nil && b.ImageEffects == nil) || (a.ImageEffects != nil && b.ImageEffects != nil && len(a.ImageEffects.Ops) == len(b.ImageEffects.Ops))
-	return a.Kind == b.Kind && a.Color == b.Color && a.BgColor == b.BgColor && a.Start == b.Start && a.End == b.End && a.StartRadius == b.StartRadius && a.Radius == b.Radius && a.StartAngle == b.StartAngle && a.EndAngle == b.EndAngle && a.Spread == b.Spread && chartGradStopsEqual(a.Stops, b.Stops) && a.Bounds == b.Bounds && a.FillToRect == b.FillToRect && a.TileRect == b.TileRect && a.GradFlip == b.GradFlip && a.PathType == b.PathType && a.Pattern == b.Pattern && bytes.Equal(a.ImageData, b.ImageData) && a.ImageFormat == b.ImageFormat && a.Tile == b.Tile && a.TileScaleX == b.TileScaleX && a.TileScaleY == b.TileScaleY && a.TileOffsetX == b.TileOffsetX && a.TileOffsetY == b.TileOffsetY && a.TileFlip == b.TileFlip && a.TileAlign == b.TileAlign && a.Crop == b.Crop && rotEq && homEq && effEq
+	return a.Kind == b.Kind && a.Color == b.Color && a.BackgroundColor == b.BackgroundColor && a.Start == b.Start && a.End == b.End && a.StartRadius == b.StartRadius && a.Radius == b.Radius && a.StartAngle == b.StartAngle && a.EndAngle == b.EndAngle && a.Spread == b.Spread && chartGradStopsEqual(a.Stops, b.Stops) && a.Bounds == b.Bounds && a.FillToRect == b.FillToRect && a.TileRect == b.TileRect && a.GradFlip == b.GradFlip && a.PathType == b.PathType && a.Pattern == b.Pattern && bytes.Equal(a.ImageData, b.ImageData) && a.ImageFormat == b.ImageFormat && a.Tile == b.Tile && a.TileScaleX == b.TileScaleX && a.TileScaleY == b.TileScaleY && a.TileOffsetX == b.TileOffsetX && a.TileOffsetY == b.TileOffsetY && a.TileFlip == b.TileFlip && a.TileAlign == b.TileAlign && a.Crop == b.Crop && rotEq && homEq && effEq
 }
 
 // chartFlattenCategoryLevels 将多级分类切片展平为经典图表可读的单级分类标签切片
@@ -6241,7 +6241,7 @@ func chartHashPaint(h hash.Hash, p *ScenePaint) {
 	chartHashTag(h, 1)
 	chartHashInt(h, int(p.Kind))
 	chartHashColor(h, p.Color)
-	chartHashColor(h, p.BgColor)
+	chartHashColor(h, p.BackgroundColor)
 	chartHashStr(h, p.Pattern)
 	chartHashInt(h, int(p.Spread))
 	chartHashFloat(h, p.Start.X)
@@ -6327,8 +6327,8 @@ func chartHashManualLayout(h hash.Hash, ml *ChartManualLayout) {
 	chartHashTag(h, 1)
 	chartHashFloat(h, ml.X)
 	chartHashFloat(h, ml.Y)
-	chartHashFloat(h, ml.W)
-	chartHashFloat(h, ml.H)
+	chartHashFloat(h, ml.Width)
+	chartHashFloat(h, ml.Height)
 }
 
 // chartHashRichRuns 向哈希器写入ChartRichRun富文本切片
@@ -6378,7 +6378,7 @@ func chartHashAxis(h hash.Hash, ax ChartAxis) {
 	chartHashStr(h, ax.CrossBetween)
 	chartHashStr(h, ax.MajorTickMark)
 	chartHashStr(h, ax.MinorTickMark)
-	chartHashStr(h, ax.TickLabelPos)
+	chartHashStr(h, ax.TickLabelPosition)
 	chartHashStr(h, ax.DisplayUnits)
 	chartHashFloat(h, ax.CustomDisplayUnit)
 	chartHashBoolPtr(h, ax.ShowDisplayUnitsLabel)
@@ -6466,10 +6466,10 @@ func chartHashTrendline(h hash.Hash, tr ChartTrendline) {
 // chartHashErrorBars 向哈希器写入单个ChartErrorBars配置
 // 入参: h 目标哈希器, eb 误差线配置
 func chartHashErrorBars(h hash.Hash, eb ChartErrorBars) {
-	chartHashStr(h, eb.Dir)
+	chartHashStr(h, eb.Direction)
 	chartHashStr(h, eb.BarType)
-	chartHashStr(h, eb.ValType)
-	chartHashFloat(h, eb.Val)
+	chartHashStr(h, eb.ValueType)
+	chartHashFloat(h, eb.Value)
 	chartHashBool(h, eb.NoEndCap)
 	chartHashInt(h, len(eb.Plus))
 	for _, v := range eb.Plus {
@@ -6617,7 +6617,7 @@ func chartStructFingerprint(c *Chart) [32]byte {
 	chartHashInt(h, c.FirstSliceAngle)
 	chartHashStr(h, c.OfPieType)
 	chartHashStr(h, c.SplitType)
-	chartHashFloat(h, c.SplitPos)
+	chartHashFloat(h, c.SplitPosition)
 	chartHashInt(h, len(c.SecondPiePoints))
 	for _, idx := range c.SecondPiePoints {
 		chartHashInt(h, idx)
@@ -6629,7 +6629,7 @@ func chartStructFingerprint(c *Chart) [32]byte {
 	chartHashLines(h, c.SeriesLines)
 	chartHashStr(h, c.SizeRepresents)
 	chartHashIntPtr(h, c.BubbleScale)
-	chartHashBoolPtr(h, c.ShowNegBubbles)
+	chartHashBoolPtr(h, c.ShowNegativeBubbles)
 	if c.PivotSource != nil {
 		chartHashTag(h, 1)
 		chartHashStr(h, c.PivotSource.Name)
@@ -6949,7 +6949,7 @@ func cloneChartPtr(src *Chart) *Chart {
 	cp.HighLowLines = cloneLines(src.HighLowLines)
 	cp.SeriesLines = cloneLines(src.SeriesLines)
 	cp.BubbleScale = cloneInt(src.BubbleScale)
-	cp.ShowNegBubbles = cloneBool(src.ShowNegBubbles)
+	cp.ShowNegativeBubbles = cloneBool(src.ShowNegativeBubbles)
 	cp.Background = cloneScenePaintPtr(src.Background)
 	cp.Border = cloneSceneStrokePtr(src.Border)
 	cp.PlotBackground = cloneScenePaintPtr(src.PlotBackground)
@@ -7119,9 +7119,12 @@ func (c *Chart) UpdateSeriesData(index int, cats []string, vals []float64) *Char
 	}
 	if cats != nil {
 		c.Series[index].Categories = append([]string(nil), cats...)
+		c.Series[index].CategoryLevels = nil
+		c.Series[index].CategoryFormula = ""
 	}
 	if vals != nil {
 		c.Series[index].Values = append([]float64(nil), vals...)
+		c.Series[index].ValueFormula = ""
 	}
 	c.ExternalWorkbook = nil
 	c.RawXML = nil

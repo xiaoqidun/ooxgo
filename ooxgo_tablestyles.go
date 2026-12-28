@@ -277,15 +277,15 @@ var (
 	xlsxTableAccentOrder      = [7]string{"dk1", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6"}
 )
 
-// TableStyleRefDef 表示自定义表格样式中的主题fillRef或lnRef格式方案索引与基准色引用
-type TableStyleRefDef struct {
+// SlideTableStyleRefDef 表示自定义表格样式中的主题fillRef或lnRef格式方案索引与基准色引用
+type SlideTableStyleRefDef struct {
 	Index       int
 	Color       *gfxgo.Color
 	SchemeColor string
 }
 
-// TableStyleBorderDef 表示自定义表格样式分区中单条边框的颜色、画刷、线宽、虚线、复合线型、主题引用与无边框配置
-type TableStyleBorderDef struct {
+// SlideTableStyleBorderDef 表示自定义表格样式分区中单条边框的颜色、画刷、线宽、虚线、复合线型、主题引用与无边框配置
+type SlideTableStyleBorderDef struct {
 	Color      *gfxgo.Color
 	Paint      *ScenePaint
 	Width      float64
@@ -295,11 +295,11 @@ type TableStyleBorderDef struct {
 	Compound   string
 	Cap        string
 	Join       string
-	LineRef    *TableStyleRefDef
+	LineRef    *SlideTableStyleRefDef
 }
 
-// TableCell3DDef 表示表格样式或单元格<a:cell3D>三维倒角与光照配置
-type TableCell3DDef struct {
+// SlideTableCell3DDef 表示表格样式或单元格<a:cell3D>三维倒角与光照配置
+type SlideTableCell3DDef struct {
 	Material    string
 	BevelPreset string
 	BevelWidth  float64
@@ -308,21 +308,21 @@ type TableCell3DDef struct {
 	LightDir    string
 }
 
-// TableStylePartDef 表示自定义表格样式单个分区的填充（纯色/渐变/图案/图片/fillRef）、八向边框（含对角斜线）、三维倒角、文字色、字族与粗斜体定义
-type TableStylePartDef struct {
+// SlideTableStylePartDef 表示自定义表格样式单个分区的填充（纯色/渐变/图案/图片/fillRef）、八向边框（含对角斜线）、三维倒角、文字色、字族与粗斜体定义
+type SlideTableStylePartDef struct {
 	Fill         *gfxgo.Color
 	FillPaint    *ScenePaint
-	FillRef      *TableStyleRefDef
+	FillRef      *SlideTableStyleRefDef
 	NoFill       bool
-	Left         *TableStyleBorderDef
-	Right        *TableStyleBorderDef
-	Top          *TableStyleBorderDef
-	Bottom       *TableStyleBorderDef
-	InsideH      *TableStyleBorderDef
-	InsideV      *TableStyleBorderDef
-	DiagTLBR     *TableStyleBorderDef
-	DiagBLTR     *TableStyleBorderDef
-	Cell3D       *TableCell3DDef
+	Left         *SlideTableStyleBorderDef
+	Right        *SlideTableStyleBorderDef
+	Top          *SlideTableStyleBorderDef
+	Bottom       *SlideTableStyleBorderDef
+	InsideH      *SlideTableStyleBorderDef
+	InsideV      *SlideTableStyleBorderDef
+	DiagTLBR     *SlideTableStyleBorderDef
+	DiagBLTR     *SlideTableStyleBorderDef
+	Cell3D       *SlideTableCell3DDef
 	TextColor    *gfxgo.Color
 	Bold         *bool
 	Italic       *bool
@@ -332,26 +332,26 @@ type TableStylePartDef struct {
 	FontCS       string
 }
 
-// TableStyleDef 表示PowerPoint自定义表格样式定义及全部13个条件分区样式
-type TableStyleDef struct {
+// SlideTableStyleDef 表示PowerPoint自定义表格样式定义及全部13个条件分区样式
+type SlideTableStyleDef struct {
 	ID              string
 	Name            string
 	Background      *gfxgo.Color
 	BackgroundPaint *ScenePaint
-	BackgroundRef   *TableStyleRefDef
-	WholeTable      *TableStylePartDef
-	FirstRow        *TableStylePartDef
-	LastRow         *TableStylePartDef
-	FirstCol        *TableStylePartDef
-	LastCol         *TableStylePartDef
-	Band1H          *TableStylePartDef
-	Band2H          *TableStylePartDef
-	Band1V          *TableStylePartDef
-	Band2V          *TableStylePartDef
-	NWCell          *TableStylePartDef
-	NECell          *TableStylePartDef
-	SWCell          *TableStylePartDef
-	SECell          *TableStylePartDef
+	BackgroundRef   *SlideTableStyleRefDef
+	WholeTable      *SlideTableStylePartDef
+	FirstRow        *SlideTableStylePartDef
+	LastRow         *SlideTableStylePartDef
+	FirstCol        *SlideTableStylePartDef
+	LastCol         *SlideTableStylePartDef
+	Band1H          *SlideTableStylePartDef
+	Band2H          *SlideTableStylePartDef
+	Band1V          *SlideTableStylePartDef
+	Band2V          *SlideTableStylePartDef
+	NWCell          *SlideTableStylePartDef
+	NECell          *SlideTableStylePartDef
+	SWCell          *SlideTableStylePartDef
+	SECell          *SlideTableStylePartDef
 }
 
 // pptBuiltinTableKind 表示PowerPoint内置表格样式所属视觉家族
@@ -386,7 +386,7 @@ type pptTablePartStyle struct {
 	DiagTLBR        dmlStroke
 	DiagBLTR        dmlStroke
 	BorderRefs      [8]pptTableStyleRef
-	Cell3D          *TableCell3DDef
+	Cell3D          *SlideTableCell3DDef
 	HasTextColor    bool
 	TextColor       dmlColorSpec
 	HasFontRefColor bool
@@ -430,7 +430,7 @@ type pptTableCellResolvedStyle struct {
 	BorderPriority  [4]uint8
 	DiagTLBR        *SceneStroke
 	DiagBLTR        *SceneStroke
-	Cell3D          *TableCell3DDef
+	Cell3D          *SlideTableCell3DDef
 	HasTextColor    bool
 	TextColor       gfxgo.Color
 	HasBold         bool
@@ -493,24 +493,24 @@ type xlsxBuiltinTableStyle struct {
 	TotalBottomBorder     gfxgo.Color
 }
 
-// ParseTableStylesXML 解析ppt/tableStyles.xml为有序自定义表格样式定义列表
+// ParseSlideTableStylesXML 解析ppt/tableStyles.xml为有序自定义表格样式定义列表
 // 入参: data tableStyles.xml原始字节切片
-// 返回: []TableStyleDef 解析后的自定义表格样式列表, error 解析或格式错误
-func ParseTableStylesXML(data []byte) ([]TableStyleDef, error) {
+// 返回: []SlideTableStyleDef 解析后的自定义表格样式列表, error 解析或格式错误
+func ParseSlideTableStylesXML(data []byte) ([]SlideTableStyleDef, error) {
 	return parseTableStylesDefWithTheme(data, nil)
 }
 
 // parseTableStylesDefWithTheme 使用指定主题配色解析ppt/tableStyles.xml为有序自定义表格样式定义列表
 // 入参: data tableStyles.xml原始字节切片, th 文档主题数据（nil时使用默认主题）
-// 返回: []TableStyleDef 解析后的自定义表格样式列表, error 解析或格式错误
-func parseTableStylesDefWithTheme(data []byte, th *themeData) ([]TableStyleDef, error) {
+// 返回: []SlideTableStyleDef 解析后的自定义表格样式列表, error 解析或格式错误
+func parseTableStylesDefWithTheme(data []byte, th *themeData) ([]SlideTableStyleDef, error) {
 	return parseTableStylesDefWithThemeOpts(data, th)
 }
 
 // parseTableStylesDefWithThemeOpts 按可选MCE配置与指定主题配色解析ppt/tableStyles.xml为有序自定义表格样式定义列表
 // 入参: data tableStyles.xml原始字节切片, th 文档主题数据（nil时使用默认主题）, opts 可选MCE配置项
-// 返回: []TableStyleDef 解析后的自定义表格样式列表, error 解析或格式错误
-func parseTableStylesDefWithThemeOpts(data []byte, th *themeData, opts ...mceOption) ([]TableStyleDef, error) {
+// 返回: []SlideTableStyleDef 解析后的自定义表格样式列表, error 解析或格式错误
+func parseTableStylesDefWithThemeOpts(data []byte, th *themeData, opts ...mceOption) ([]SlideTableStyleDef, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, fmt.Errorf("%w: empty tableStyles xml", ErrUnsupportedFormat)
 	}
@@ -520,7 +520,7 @@ func parseTableStylesDefWithThemeOpts(data []byte, th *themeData, opts ...mceOpt
 	}
 	sc := newXMLScanner(processed)
 	hasRoot := false
-	var out []TableStyleDef
+	var out []SlideTableStyleDef
 	for sc.next() {
 		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
 			continue
@@ -543,10 +543,10 @@ func parseTableStylesDefWithThemeOpts(data []byte, th *themeData, opts ...mceOpt
 	return out, nil
 }
 
-// MarshalTableStylesXML 将自定义表格样式列表序列化为标准DrawingML ppt/tableStyles.xml字节切片
+// MarshalSlideTableStylesXML 将自定义表格样式列表序列化为标准DrawingML ppt/tableStyles.xml字节切片
 // 入参: styles 自定义表格样式定义切片, defaultStyleID 默认样式GUID（为空时取首个样式ID或内置默认样式）
 // 返回: []byte 序列化后的tableStyles.xml字节切片, error 序列化错误
-func MarshalTableStylesXML(styles []TableStyleDef, defaultStyleID string) ([]byte, error) {
+func MarshalSlideTableStylesXML(styles []SlideTableStyleDef, defaultStyleID string) ([]byte, error) {
 	defID := normalizeTableStyleGUID(defaultStyleID)
 	if defID == "" {
 		for _, st := range styles {
@@ -571,10 +571,10 @@ func MarshalTableStylesXML(styles []TableStyleDef, defaultStyleID string) ([]byt
 	return buf, nil
 }
 
-// appendTableStyleXMLWithTag 按指定标签名序列化单个TableStyleDef（deterministic为true时不生成随机UUID）
+// appendTableStyleXMLWithTag 按指定标签名序列化单个SlideTableStyleDef（deterministic为true时不生成随机UUID）
 // 入参: dst 目标字节缓冲, tag 外层XML标签名, st 表格样式定义, deterministic 是否禁止生成随机GUID
 // 返回: []byte 追加后的字节缓冲
-func appendTableStyleXMLWithTag(dst []byte, tag string, st TableStyleDef, deterministic bool) []byte {
+func appendTableStyleXMLWithTag(dst []byte, tag string, st SlideTableStyleDef, deterministic bool) []byte {
 	id := normalizeTableStyleGUID(st.ID)
 	if id == "" && !deterministic {
 		id = generateOPCItemUUID()
@@ -617,31 +617,31 @@ func appendTableStyleXMLWithTag(dst []byte, tag string, st TableStyleDef, determ
 	return append(dst, '>')
 }
 
-// appendTableStyleXML 将单个TableStyleDef序列化为DrawingML <a:tblStyle>节点供tableStyles.xml使用
+// appendTableStyleXML 将单个SlideTableStyleDef序列化为DrawingML <a:tblStyle>节点供tableStyles.xml使用
 // 入参: dst 目标字节缓冲, st 表格样式定义
 // 返回: []byte 追加后的字节缓冲
-func appendTableStyleXML(dst []byte, st TableStyleDef) []byte {
+func appendTableStyleXML(dst []byte, st SlideTableStyleDef) []byte {
 	return appendTableStyleXMLWithTag(dst, "a:tblStyle", st, false)
 }
 
-// appendInlineTableStyleXML 将单个TableStyleDef序列化为标准ECMA-376 <a:tableStyle>内联表样式节点
+// appendInlineTableStyleXML 将单个SlideTableStyleDef序列化为标准ECMA-376 <a:tableStyle>内联表样式节点
 // 入参: dst 目标字节缓冲, st 表格样式定义
 // 返回: []byte 追加后的字节缓冲
-func appendInlineTableStyleXML(dst []byte, st TableStyleDef) []byte {
+func appendInlineTableStyleXML(dst []byte, st SlideTableStyleDef) []byte {
 	return appendTableStyleXMLWithTag(dst, "a:tableStyle", st, false)
 }
 
-// appendTableStyleFingerprintXML 确定性序列化单个TableStyleDef用于指纹计算（禁止生成随机GUID）
+// appendTableStyleFingerprintXML 确定性序列化单个SlideTableStyleDef用于指纹计算（禁止生成随机GUID）
 // 入参: dst 目标字节缓冲, st 表格样式定义
 // 返回: []byte 追加后的字节缓冲
-func appendTableStyleFingerprintXML(dst []byte, st TableStyleDef) []byte {
+func appendTableStyleFingerprintXML(dst []byte, st SlideTableStyleDef) []byte {
 	return appendTableStyleXMLWithTag(dst, "a:tableStyle", st, true)
 }
 
 // marshalTableStylesFingerprintBytes 确定性序列化表样式集合与默认样式ID用于指纹计算（禁止生成随机GUID）
 // 入参: styles 自定义表格样式定义切片, defaultStyleID 默认样式GUID
 // 返回: []byte 确定性序列化字节切片
-func marshalTableStylesFingerprintBytes(styles []TableStyleDef, defaultStyleID string) []byte {
+func marshalTableStylesFingerprintBytes(styles []SlideTableStyleDef, defaultStyleID string) []byte {
 	defID := normalizeTableStyleGUID(defaultStyleID)
 	if defID == "" {
 		for _, st := range styles {
@@ -661,14 +661,14 @@ func marshalTableStylesFingerprintBytes(styles []TableStyleDef, defaultStyleID s
 	return append(buf, `</a:tblStyleLst>`...)
 }
 
-// tableStyleRefDefFromInternal 将内部pptTableStyleRef转换为公开*TableStyleRefDef
+// tableStyleRefDefFromInternal 将内部pptTableStyleRef转换为公开*SlideTableStyleRefDef
 // 入参: ref 内部主题填充或线条引用, th 文档主题数据
-// 返回: *TableStyleRefDef 公开主题引用指针，未声明时返回nil
-func tableStyleRefDefFromInternal(ref pptTableStyleRef, th *themeData) *TableStyleRefDef {
+// 返回: *SlideTableStyleRefDef 公开主题引用指针，未声明时返回nil
+func tableStyleRefDefFromInternal(ref pptTableStyleRef, th *themeData) *SlideTableStyleRefDef {
 	if !ref.Has {
 		return nil
 	}
-	out := &TableStyleRefDef{Index: ref.Idx}
+	out := &SlideTableStyleRefDef{Index: ref.Idx}
 	if ref.Color.Kind == dmlColorScheme && ref.Color.Scheme != "" {
 		out.SchemeColor = ref.Color.Scheme
 	}
@@ -680,15 +680,15 @@ func tableStyleRefDefFromInternal(ref pptTableStyleRef, th *themeData) *TableSty
 	return out
 }
 
-// tableStyleDefFromInternal 将内部*pptTableStyle转换为公开TableStyleDef结构
+// tableStyleDefFromInternal 将内部*pptTableStyle转换为公开SlideTableStyleDef结构
 // 入参: ts 内部PowerPoint表格样式指针, th 文档主题数据
-// 返回: TableStyleDef 公开表格样式定义
-func tableStyleDefFromInternal(ts *pptTableStyle, th *themeData) TableStyleDef {
+// 返回: SlideTableStyleDef 公开表格样式定义
+func tableStyleDefFromInternal(ts *pptTableStyle, th *themeData) SlideTableStyleDef {
 	if th == nil {
 		th = builtinDefaultTheme
 	}
 	unitRect := gfxgo.RectXYWH(0, 0, 100, 100)
-	def := TableStyleDef{
+	def := SlideTableStyleDef{
 		ID:         ts.ID,
 		Name:       ts.Name,
 		WholeTable: tableStylePartDefFromInternal(ts.WholeTbl, th),
@@ -726,10 +726,10 @@ func tableStyleDefFromInternal(ts *pptTableStyle, th *themeData) TableStyleDef {
 	return def
 }
 
-// tableStylePartDefFromInternal 将内部*pptTablePartStyle转换为公开*TableStylePartDef结构
+// tableStylePartDefFromInternal 将内部*pptTablePartStyle转换为公开*SlideTableStylePartDef结构
 // 入参: ps 内部表格分区样式指针, th 文档主题数据
-// 返回: *TableStylePartDef 公开表格分区样式指针
-func tableStylePartDefFromInternal(ps *pptTablePartStyle, th *themeData) *TableStylePartDef {
+// 返回: *SlideTableStylePartDef 公开表格分区样式指针
+func tableStylePartDefFromInternal(ps *pptTablePartStyle, th *themeData) *SlideTableStylePartDef {
 	if ps == nil {
 		return nil
 	}
@@ -737,7 +737,7 @@ func tableStylePartDefFromInternal(ps *pptTablePartStyle, th *themeData) *TableS
 		th = builtinDefaultTheme
 	}
 	unitRect := gfxgo.RectXYWH(0, 0, 100, 100)
-	out := &TableStylePartDef{
+	out := &SlideTableStylePartDef{
 		Left:         tableStyleBorderDefFromStroke(ps.Left, ps.BorderRefs[3], th),
 		Right:        tableStyleBorderDefFromStroke(ps.Right, ps.BorderRefs[1], th),
 		Top:          tableStyleBorderDefFromStroke(ps.Top, ps.BorderRefs[0], th),
@@ -792,17 +792,17 @@ func tableStylePartDefFromInternal(ps *pptTablePartStyle, th *themeData) *TableS
 	return out
 }
 
-// tableStyleBorderDefFromStroke 将内部表格边框描边或lnRef转换为公开*TableStyleBorderDef
+// tableStyleBorderDefFromStroke 将内部表格边框描边或lnRef转换为公开*SlideTableStyleBorderDef
 // 入参: st 直接描边样式, ref 主题线条引用, th 文档主题数据
-// 返回: *TableStyleBorderDef 公开边框样式指针，未定义返回nil
-func tableStyleBorderDefFromStroke(st dmlStroke, ref pptTableStyleRef, th *themeData) *TableStyleBorderDef {
+// 返回: *SlideTableStyleBorderDef 公开边框样式指针，未定义返回nil
+func tableStyleBorderDefFromStroke(st dmlStroke, ref pptTableStyleRef, th *themeData) *SlideTableStyleBorderDef {
 	if th == nil {
 		th = builtinDefaultTheme
 	}
 	unitRect := gfxgo.RectXYWH(0, 0, 100, 100)
 	if ref.Has {
 		if ref.Idx == 0 {
-			return &TableStyleBorderDef{NoLine: true, LineRef: tableStyleRefDefFromInternal(ref, th)}
+			return &SlideTableStyleBorderDef{NoLine: true, LineRef: tableStyleRefDefFromInternal(ref, th)}
 		}
 		w := 0.5
 		if ref.Idx == 2 {
@@ -811,7 +811,7 @@ func tableStyleBorderDefFromStroke(st dmlStroke, ref pptTableStyleRef, th *theme
 			w = 1.5
 		}
 		lref := tableStyleRefDefFromInternal(ref, th)
-		b := &TableStyleBorderDef{Width: w, LineRef: lref}
+		b := &SlideTableStyleBorderDef{Width: w, LineRef: lref}
 		if lref != nil && lref.Color != nil {
 			b.Color = cloneColorPtr(lref.Color)
 		}
@@ -821,9 +821,9 @@ func tableStyleBorderDefFromStroke(st dmlStroke, ref pptTableStyleRef, th *theme
 		return nil
 	}
 	if st.NoFill {
-		return &TableStyleBorderDef{NoLine: true}
+		return &SlideTableStyleBorderDef{NoLine: true}
 	}
-	b := &TableStyleBorderDef{
+	b := &SlideTableStyleBorderDef{
 		Width:    st.Width,
 		Dash:     st.PrstDash,
 		Compound: st.Compound,
@@ -862,7 +862,7 @@ func tableStyleBorderDefFromStroke(st dmlStroke, ref pptTableStyleRef, th *theme
 // appendTableStyleRefXML 序列化表格样式中的<a:fillRef>或<a:lnRef>主题格式方案引用元素
 // 入参: dst 目标字节缓冲, tag 标签名（fillRef或lnRef）, ref 主题引用定义
 // 返回: []byte 追加后的字节缓冲
-func appendTableStyleRefXML(dst []byte, tag string, ref *TableStyleRefDef) []byte {
+func appendTableStyleRefXML(dst []byte, tag string, ref *SlideTableStyleRefDef) []byte {
 	if ref == nil {
 		return dst
 	}
@@ -954,7 +954,7 @@ func appendTableStylePaintXML(dst []byte, p ScenePaint) []byte {
 		dst = append(dst, `"><a:fgClr>`...)
 		dst = appendTableStyleColorXML(dst, p.Color)
 		dst = append(dst, `</a:fgClr><a:bgClr>`...)
-		dst = appendTableStyleColorXML(dst, p.BgColor)
+		dst = appendTableStyleColorXML(dst, p.BackgroundColor)
 		return append(dst, `</a:bgClr></a:pattFill>`...)
 	}
 	return dst
@@ -979,7 +979,7 @@ func appendTableStyleColorXML(dst []byte, c gfxgo.Color) []byte {
 // appendTableStyleBorderXML 序列化表格分区中的单条边框元素（支持lnRef、渐变/图案画刷、prstDash/custDash与cmpd复合线型）
 // 入参: dst 目标字节缓冲, tag 边框方向标签名, b 边框样式指针
 // 返回: []byte 追加后的字节缓冲
-func appendTableStyleBorderXML(dst []byte, tag string, b *TableStyleBorderDef) []byte {
+func appendTableStyleBorderXML(dst []byte, tag string, b *SlideTableStyleBorderDef) []byte {
 	if b == nil {
 		return dst
 	}
@@ -1047,7 +1047,7 @@ func appendTableStyleBorderXML(dst []byte, tag string, b *TableStyleBorderDef) [
 // appendTableStylePartXML 序列化单个表格条件分区元素及其tcTxStyle与tcStyle定义
 // 入参: dst 目标字节缓冲, tag 分区标签名, part 分区样式指针
 // 返回: []byte 追加后的字节缓冲
-func appendTableStylePartXML(dst []byte, tag string, part *TableStylePartDef) []byte {
+func appendTableStylePartXML(dst []byte, tag string, part *SlideTableStylePartDef) []byte {
 	if part == nil {
 		return dst
 	}
@@ -1414,8 +1414,8 @@ func scanPPTTableCellTextStyle(sc *xmlScanner, ps *pptTablePartStyle) {
 
 // cloneTableCell3D 深拷贝表格单元格三维倒角配置指针
 // 入参: c3 源三维倒角配置指针
-// 返回: *TableCell3DDef 拷贝后的指针，源为nil返回nil
-func cloneTableCell3D(c3 *TableCell3DDef) *TableCell3DDef {
+// 返回: *SlideTableCell3DDef 拷贝后的指针，源为nil返回nil
+func cloneTableCell3D(c3 *SlideTableCell3DDef) *SlideTableCell3DDef {
 	if c3 == nil {
 		return nil
 	}
@@ -1426,7 +1426,7 @@ func cloneTableCell3D(c3 *TableCell3DDef) *TableCell3DDef {
 // appendTableCell3DXML 序列化DrawingML <a:cell3D>三维倒角与光照配置XML片段
 // 入参: dst 目标字节缓冲, c3 单元格三维倒角配置指针
 // 返回: []byte 追加后的字节缓冲
-func appendTableCell3DXML(dst []byte, c3 *TableCell3DDef) []byte {
+func appendTableCell3DXML(dst []byte, c3 *SlideTableCell3DDef) []byte {
 	if c3 == nil {
 		return dst
 	}
@@ -1473,9 +1473,9 @@ func appendTableCell3DXML(dst []byte, c3 *TableCell3DDef) []byte {
 
 // scanPPTTableCell3D 扫描<a:cell3D>内的材质、倒角与光照组配置
 // 入参: sc 处于cell3D事件的XML扫描器
-// 返回: *TableCell3DDef 解析后的三维倒角配置
-func scanPPTTableCell3D(sc *xmlScanner) *TableCell3DDef {
-	c3 := &TableCell3DDef{
+// 返回: *SlideTableCell3DDef 解析后的三维倒角配置
+func scanPPTTableCell3D(sc *xmlScanner) *SlideTableCell3DDef {
+	c3 := &SlideTableCell3DDef{
 		Material: sc.attrValue("prstMaterial"),
 	}
 	if sc.kind != xmlStart {
@@ -1749,7 +1749,7 @@ func resolvePPTTableFillWithBlip(fill dmlFill, ref pptTableStyleRef, bounds gfxg
 		p.ImageEffects = dmlBlipEffectsToSceneImageEffects(f, theme, clrMap, phColor)
 		if f.HasRotWithShape {
 			rw := f.RotWithShape
-			p.RotWithShape = &rw
+			p.RotateWithShape = &rw
 		}
 		return p, true
 	}

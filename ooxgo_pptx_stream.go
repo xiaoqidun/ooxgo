@@ -77,7 +77,7 @@ type PresentationStreamWriter struct {
 	defaultTextStyle       *SlideTextStyle
 	presProps              *PresentationProperties
 	viewProps              *PresentationViewProperties
-	tableStyles            []TableStyleDef
+	tableStyles            []SlideTableStyleDef
 	defaultTableStyleID    string
 	sections               []SlideSection
 	customShows            []PresentationCustomShow
@@ -2085,7 +2085,7 @@ func (w *PresentationStreamWriter) SetViewProperties(vp *PresentationViewPropert
 // SetTableStyles 设置流式演示文稿自定义表格样式列表与默认表格样式GUID
 // 入参: styles 自定义表样式列表, defaultID 默认表格样式GUID
 // 返回: error 状态或模板模式不支持错误
-func (w *PresentationStreamWriter) SetTableStyles(styles []TableStyleDef, defaultID string) error {
+func (w *PresentationStreamWriter) SetTableStyles(styles []SlideTableStyleDef, defaultID string) error {
 	if w.isClosedOrUninit() {
 		return os.ErrClosed
 	}

@@ -2352,14 +2352,14 @@ func docxStreamWriteTableHeader(s *docxWriterState, b *bytes.Buffer, tbl *WordTa
 	if tbl.Floating != nil {
 		tf := tbl.Floating
 		b.WriteString(`<w:tblpPr`)
-		if tf.HorzAnchor != "" {
+		if tf.HorizontalAnchor != "" {
 			b.WriteString(` w:horzAnchor="`)
-			writeXMLEscaped(b, tf.HorzAnchor)
+			writeXMLEscaped(b, tf.HorizontalAnchor)
 			b.WriteByte('"')
 		}
-		if tf.VertAnchor != "" {
+		if tf.VerticalAnchor != "" {
 			b.WriteString(` w:vertAnchor="`)
-			writeXMLEscaped(b, tf.VertAnchor)
+			writeXMLEscaped(b, tf.VerticalAnchor)
 			b.WriteByte('"')
 		}
 		if tf.HasX {
@@ -5357,7 +5357,7 @@ func (w *WordStreamWriter) SetLatentStyles(ls *WordLatentStyles) error {
 			ec.Locked = docxCloneBoolPtr(ex.Locked)
 			ec.SemiHidden = docxCloneBoolPtr(ex.SemiHidden)
 			ec.UnhideWhenUsed = docxCloneBoolPtr(ex.UnhideWhenUsed)
-			ec.QFormat = docxCloneBoolPtr(ex.QFormat)
+			ec.QuickFormat = docxCloneBoolPtr(ex.QuickFormat)
 			if ex.UIPriority != nil {
 				v := *ex.UIPriority
 				ec.UIPriority = &v
@@ -5419,28 +5419,28 @@ func (w *WordStreamWriter) SetEndnoteProperties(props *WordNoteProperties) error
 }
 
 // SetFootnoteSeparators 设置流式DOCX自定义脚注分隔线、续页分隔线与续注提示块
-// 入参: sep 脚注分隔线块, contSep 续页分隔线块, contNotice 续注提示块
+// 入参: separator 脚注分隔线块, continuationSeparator 续页分隔线块, continuationNotice 续注提示块
 // 返回: error 关闭或粘性错误
-func (w *WordStreamWriter) SetFootnoteSeparators(sep, contSep, contNotice []WordBlock) error {
+func (w *WordStreamWriter) SetFootnoteSeparators(separator, continuationSeparator, continuationNotice []WordBlock) error {
 	if err := w.checkWritable(); err != nil {
 		return err
 	}
-	w.footnoteSep = docxCloneBlocks(sep)
-	w.footnoteContSep = docxCloneBlocks(contSep)
-	w.footnoteContNotice = docxCloneBlocks(contNotice)
+	w.footnoteSep = docxCloneBlocks(separator)
+	w.footnoteContSep = docxCloneBlocks(continuationSeparator)
+	w.footnoteContNotice = docxCloneBlocks(continuationNotice)
 	return nil
 }
 
 // SetEndnoteSeparators 设置流式DOCX自定义尾注分隔线、续页分隔线与续注提示块
-// 入参: sep 尾注分隔线块, contSep 续页分隔线块, contNotice 续注提示块
+// 入参: separator 尾注分隔线块, continuationSeparator 续页分隔线块, continuationNotice 续注提示块
 // 返回: error 关闭或粘性错误
-func (w *WordStreamWriter) SetEndnoteSeparators(sep, contSep, contNotice []WordBlock) error {
+func (w *WordStreamWriter) SetEndnoteSeparators(separator, continuationSeparator, continuationNotice []WordBlock) error {
 	if err := w.checkWritable(); err != nil {
 		return err
 	}
-	w.endnoteSep = docxCloneBlocks(sep)
-	w.endnoteContSep = docxCloneBlocks(contSep)
-	w.endnoteContNotice = docxCloneBlocks(contNotice)
+	w.endnoteSep = docxCloneBlocks(separator)
+	w.endnoteContSep = docxCloneBlocks(continuationSeparator)
+	w.endnoteContNotice = docxCloneBlocks(continuationNotice)
 	return nil
 }
 
@@ -7618,28 +7618,30 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 			}
 			tplP.loadSettings()
 			mergedDoc := &WordDocument{
-				Protection:              tplP.protection,
-				DefaultTabStop:          tplP.defaultTabStop,
-				MirrorMargins:           tplP.mirrorMargins,
-				DisplayBackgroundShape:  docxCloneBoolPtr(tplP.displayBgShape),
-				FootnoteProperties:      tplP.footnoteProps,
-				EndnoteProperties:       tplP.endnoteProps,
-				AutoHyphenation:         tplP.autoHyphenation,
-				HyphenationZone:         tplP.hyphenationZone,
-				ConsecutiveHyphenLimit:  tplP.consecutiveHyphenLimit,
-				DoNotHyphenateCaps:      tplP.doNotHyphenateCaps,
-				CharacterSpacingControl: tplP.characterSpacingControl,
-				NoLineBreaksBefore:      tplP.noLineBreaksBefore,
-				NoLineBreaksAfter:       tplP.noLineBreaksAfter,
-				ThemeFontLang:           tplP.themeFontLangVal,
-				ThemeFontLangEastAsia:   tplP.themeFontLangEA,
-				ThemeFontLangBIDI:       tplP.themeFontLangBidi,
-				DocVars:                 tplP.docVars,
-				MailMerge:               tplP.mailMerge,
-				MathProperties:          tplP.mathProps,
-				TrackRevisions:          tplP.trackRevisions,
-				UpdateFieldsOnOpen:      tplP.updateFields,
-				EmbeddedFonts:           w.embeddedFonts,
+				Protection:                       tplP.protection,
+				DefaultTabStop:                   tplP.defaultTabStop,
+				MirrorMargins:                    tplP.mirrorMargins,
+				compatBordersDoNotSurroundHeader: tplP.compatBordersDoNotSurroundHeader,
+				compatBordersDoNotSurroundFooter: tplP.compatBordersDoNotSurroundFooter,
+				DisplayBackgroundShape:           docxCloneBoolPtr(tplP.displayBgShape),
+				FootnoteProperties:               tplP.footnoteProps,
+				EndnoteProperties:                tplP.endnoteProps,
+				AutoHyphenation:                  tplP.autoHyphenation,
+				HyphenationZone:                  tplP.hyphenationZone,
+				ConsecutiveHyphenLimit:           tplP.consecutiveHyphenLimit,
+				DoNotHyphenateCaps:               tplP.doNotHyphenateCaps,
+				CharacterSpacingControl:          tplP.characterSpacingControl,
+				NoLineBreaksBefore:               tplP.noLineBreaksBefore,
+				NoLineBreaksAfter:                tplP.noLineBreaksAfter,
+				ThemeFontLang:                    tplP.themeFontLangVal,
+				ThemeFontLangEastAsia:            tplP.themeFontLangEA,
+				ThemeFontLangBIDI:                tplP.themeFontLangBidi,
+				DocVars:                          tplP.docVars,
+				MailMerge:                        tplP.mailMerge,
+				MathProperties:                   tplP.mathProps,
+				TrackRevisions:                   tplP.trackRevisions,
+				UpdateFieldsOnOpen:               tplP.updateFields,
+				EmbeddedFonts:                    w.embeddedFonts,
 			}
 			effEvenOdd := tplP.evenOddHeaders
 			effGutterTop := tplP.gutterAtTop
@@ -9583,11 +9585,18 @@ func (r *WordBlockReader) Close() error {
 }
 
 // ExecuteMailMergeStream 以常数内存流式执行多记录邮件合并并将结果DOCX直接写出至目标输出流
+// 入参: w 目标输出流, records 记录切片, mergeOpts 邮件合并选项, writeOpts 可选写出选项
+// 返回: int64 写入字节总数, error 合并或写出错误
+func (d *WordDocument) ExecuteMailMergeStream(w io.Writer, records []map[string]any, mergeOpts WordMailMergeOptions, writeOpts ...WriteOption) (int64, error) {
+	return d.ExecuteMailMergeStreamContext(context.Background(), w, records, mergeOpts, writeOpts...)
+}
+
+// ExecuteMailMergeStreamContext 以常数内存流式执行多记录邮件合并并将结果DOCX直接写出至目标输出流
 // 入参: ctx 取消上下文，nil采用Background, w 目标输出流, records 记录切片, mergeOpts 邮件合并选项, writeOpts 可选写出选项
 // 返回: int64 写入字节总数, error 合并或写出错误
-func (d *WordDocument) ExecuteMailMergeStream(ctx context.Context, w io.Writer, records []map[string]any, mergeOpts WordMailMergeOptions, writeOpts ...WriteOption) (int64, error) {
+func (d *WordDocument) ExecuteMailMergeStreamContext(ctx context.Context, w io.Writer, records []map[string]any, mergeOpts WordMailMergeOptions, writeOpts ...WriteOption) (int64, error) {
 	idx := 0
-	return d.ExecuteMailMergeStreamFunc(ctx, w, func() (map[string]any, bool, error) {
+	return d.ExecuteMailMergeStreamFuncContext(ctx, w, func() (map[string]any, bool, error) {
 		if idx >= len(records) {
 			return nil, false, nil
 		}
@@ -9598,9 +9607,16 @@ func (d *WordDocument) ExecuteMailMergeStream(ctx context.Context, w io.Writer, 
 }
 
 // ExecuteMailMergeStreamFunc 按迭代器拉取数据记录以常数内存流式执行邮件合并并直接写出标准DOCX
+// 入参: w 目标输出流, next 记录迭代回调（返回record, ok, err）, mergeOpts 邮件合并选项, writeOpts 可选写出选项
+// 返回: int64 写入字节总数, error 合并或写出错误
+func (d *WordDocument) ExecuteMailMergeStreamFunc(w io.Writer, next func() (map[string]any, bool, error), mergeOpts WordMailMergeOptions, writeOpts ...WriteOption) (int64, error) {
+	return d.ExecuteMailMergeStreamFuncContext(context.Background(), w, next, mergeOpts, writeOpts...)
+}
+
+// ExecuteMailMergeStreamFuncContext 按迭代器拉取数据记录以常数内存流式执行邮件合并并直接写出标准DOCX
 // 入参: ctx 取消上下文，nil采用Background, w 目标输出流, next 记录迭代回调（返回record, ok, err）, mergeOpts 邮件合并选项, writeOpts 可选写出选项
 // 返回: int64 写入字节总数, error 合并或写出错误
-func (d *WordDocument) ExecuteMailMergeStreamFunc(ctx context.Context, w io.Writer, next func() (map[string]any, bool, error), mergeOpts WordMailMergeOptions, writeOpts ...WriteOption) (int64, error) {
+func (d *WordDocument) ExecuteMailMergeStreamFuncContext(ctx context.Context, w io.Writer, next func() (map[string]any, bool, error), mergeOpts WordMailMergeOptions, writeOpts ...WriteOption) (int64, error) {
 	if d == nil || w == nil || next == nil {
 		return 0, ErrNilArgument
 	}

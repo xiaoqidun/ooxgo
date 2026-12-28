@@ -241,8 +241,10 @@ const (
 	metafileMinFontSizePt                  = 0.5
 	metafileMaxFontSizePt                  = 4096.0
 	metafileMaxGzipBytes                   = 64 << 20
+	dibCompBitfields                uint32 = 3
 	dibCompJPEG                     uint32 = 4
 	dibCompPNG                      uint32 = 5
+	dibCompAlphaBitfields           uint32 = 6
 	mfCharSetANSI                   uint8  = 0
 	mfCharSetDefault                uint8  = 1
 	mfCharSetSymbol                 uint8  = 2
@@ -3394,7 +3396,8 @@ func emfpParseImageObjectBudget(b []byte, budget *mfSurfaceBudget) (emfpImage, b
 		bmType := binary.LittleEndian.Uint32(b[24:28])
 		payload := b[28:]
 		if bmType == 2 {
-			fmtName := baseimg.Detect(payload)
+			_, maxMem := mfBaseImageLimits(budget)
+			fmtName := baseimg.DetectWithLimits(payload, maxMem)
 			if fmtName == "" {
 				fmtName = "png"
 			}
@@ -4408,8 +4411,10 @@ func dibToImageBytes(bmi, bits []byte) ([]byte, string, bool) {
 				entriesU = uint64(1) << bpp
 			}
 			palBytesU = entriesU * 4
-		} else if comp == 3 && hdrSize == 40 {
+		} else if comp == dibCompBitfields && hdrSize == 40 {
 			palBytesU = 12
+		} else if comp == dibCompAlphaBitfields && hdrSize == 40 {
+			palBytesU = 16
 		}
 		availPal := uint64(len(bmi) - hdrSize)
 		if palBytesU > availPal {
@@ -7879,8 +7884,10 @@ func splitWMFDIBParts(dib []byte) ([]byte, []byte, bool) {
 					entriesU = uint64(1) << bpp
 				}
 				palBytesU = entriesU * 4
-			} else if comp == 3 && hdrSizeU == 40 {
+			} else if comp == dibCompBitfields && hdrSizeU == 40 {
 				palBytesU = 12
+			} else if comp == dibCompAlphaBitfields && hdrSizeU == 40 {
+				palBytesU = 16
 			}
 		}
 	}
@@ -7921,6 +7928,38 @@ func buildMonoBrushBMP(bmi, bits []byte, fgCol, bgCol gfxgo.Color) ([]byte, bool
 	return dibToBMPBytes(bmi, bits)
 }
 
+// mfBaseImageLimits 从元文件预算对象提取透传给底层图像解码器的像素与内存上限（0默认，负值不限）
+// 入参: budget 共享表面预算指针
+// 返回: int64 像素上限, int64 内存字节上限
+func mfBaseImageLimits(budget *mfSurfaceBudget) (int64, int64) {
+	if budget == nil {
+		return 0, 0
+	}
+	if budget.limits != nil {
+		return budget.limits.MaxPixels, budget.limits.MaxMemoryBytes
+	}
+	var maxPx, maxMem int64
+	if budget.unlimitedPixels {
+		maxPx = -1
+	} else if budget.maxSurfacePixels > 0 {
+		if budget.maxSurfacePixels > math.MaxInt64 {
+			maxPx = math.MaxInt64
+		} else {
+			maxPx = int64(budget.maxSurfacePixels)
+		}
+	}
+	if budget.unlimitedSurfaceMem {
+		maxMem = -1
+	} else if budget.maxSurfaceAllocBytes > 0 {
+		if budget.maxSurfaceAllocBytes > math.MaxInt64 {
+			maxMem = math.MaxInt64
+		} else {
+			maxMem = int64(budget.maxSurfaceAllocBytes)
+		}
+	}
+	return maxPx, maxMem
+}
+
 // decodeDIBToSurfaceBudget 按统一限额与共享表面预算将DIB头与像素字节解码为预乘RGBA8像素表面
 // 入参: bmi BITMAPINFO头字节, bits 像素字节, budget 共享表面预算指针
 // 返回: *gfxgo.Surface 解码后的像素表面, bool 是否解码成功
@@ -7929,7 +7968,8 @@ func decodeDIBToSurfaceBudget(bmi, bits []byte, budget *mfSurfaceBudget) (*gfxgo
 	if !ok {
 		return nil, false
 	}
-	rgba, _, err := baseimg.Decode(bmp)
+	maxPx, maxMem := mfBaseImageLimits(budget)
+	rgba, _, err := baseimg.DecodeWithLimits(context.Background(), bmp, maxPx, maxMem)
 	if err != nil || rgba == nil {
 		return nil, false
 	}
@@ -9281,7 +9321,8 @@ func resolveEMFPImageSurfaceBudget(im emfpImage, fonts *fontCatalog, depth int, 
 	if len(im.Data) == 0 {
 		return nil, false
 	}
-	rgba, _, err := baseimg.Decode(im.Data)
+	maxPx, maxMem := mfBaseImageLimits(budget)
+	rgba, _, err := baseimg.DecodeWithLimits(context.Background(), im.Data, maxPx, maxMem)
 	if err != nil || rgba == nil {
 		return nil, false
 	}

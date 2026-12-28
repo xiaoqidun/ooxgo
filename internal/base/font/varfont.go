@@ -1200,7 +1200,11 @@ func (g *gvarTable) compositeDeltas(gid uint16, compCount int, coords []float64)
 			}
 		}
 	}
-	advDelta := acc[compCount+1][0] - acc[compCount][0]
+	lsbShift := acc[compCount][0]
+	for i := 0; i < compCount; i++ {
+		acc[i][0] -= lsbShift
+	}
+	advDelta := acc[compCount+1][0] - lsbShift
 	return acc[:compCount], advDelta, true
 }
 

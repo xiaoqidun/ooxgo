@@ -215,6 +215,9 @@ type SmartArtNode struct {
 	IsAssistant bool
 	Children    []*SmartArtNode
 	origSpPrXML []byte
+	origText    string
+	origDetails []string
+	hasOrigText bool
 }
 
 // SmartArtModel 提供构建与编辑结构化SmartArt图示的公开数据模型
@@ -11145,6 +11148,47 @@ func smartArtTextBodyToSlideParagraphs(tb *smartArtTextBody, theme *themeData) [
 	return out
 }
 
+// smartArtStringsEqual 比较两个字符串切片长度与各元素是否完全一致
+// 入参: a 字符串切片A, b 字符串切片B
+// 返回: bool 两者是否相等
+func smartArtStringsEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// smartArtParagraphsMatchTextDetails 校验节点富文本段落的纯文本行序列是否与当前Text和Details一致
+// 入参: paras 节点富文本段落切片, text 节点主标题文本, details 节点明细文本列表
+// 返回: bool 段落纯文本是否与Text/Details完全匹配
+func smartArtParagraphsMatchTextDetails(paras []SlideParagraph, text string, details []string) bool {
+	want := make([]string, 0, 1+len(details))
+	if text != "" {
+		want = append(want, text)
+	}
+	for _, d := range details {
+		if d != "" {
+			want = append(want, d)
+		}
+	}
+	got := make([]string, 0, len(paras))
+	for _, p := range paras {
+		var sb strings.Builder
+		for _, r := range p.Runs {
+			sb.WriteString(r.Text)
+		}
+		if line := sb.String(); line != "" {
+			got = append(got, line)
+		}
+	}
+	return smartArtStringsEqual(got, want)
+}
+
 // smartArtColorsEqual 比较两组配色方案切片是否完全一致
 // 入参: a 配色切片A, b 配色切片B
 // 返回: bool 两者是否相等
@@ -11336,6 +11380,9 @@ func ParseSmartArtModel(parts *SmartArtParts) (*SmartArtModel, error) {
 			} else {
 				sn.Text = nd.text
 			}
+			sn.origText = sn.Text
+			sn.origDetails = append([]string(nil), sn.Details...)
+			sn.hasOrigText = true
 			if nd.blipRID != "" && len(parts.Images) > 0 {
 				key := nd.blipRID
 				if mapped, ok := parts.ImageRels[nd.blipRID]; ok && mapped != "" {
@@ -11513,10 +11560,10 @@ func (ctx *smartArtStyleContext) resolveNodeVisual(styleLbl string, idx, total i
 		if eff == nil {
 			eff = &SceneEffects{
 				OuterShadow: &SceneEffect{
-					Color: gfxgo.Color{R: 0, G: 0, B: 0, A: 0.24},
-					Blur:  3.0,
-					Dist:  2.0,
-					Dir:   45,
+					Color:     gfxgo.Color{R: 0, G: 0, B: 0, A: 0.24},
+					Blur:      3.0,
+					Distance:  2.0,
+					Direction: 45,
 				},
 			}
 		}
@@ -11723,7 +11770,11 @@ func (m *SmartArtModel) BuildParts() (*SmartArtParts, error) {
 				ptBuf = append(ptBuf, `<dgm:spPr/>`...)
 			}
 			ptBuf = append(ptBuf, `<dgm:t><a:bodyPr/><a:lstStyle/>`...)
-			if len(n.Paragraphs) > 0 {
+			useRichParas := len(n.Paragraphs) > 0
+			if useRichParas && n.hasOrigText && (n.Text != n.origText || !smartArtStringsEqual(n.Details, n.origDetails)) && !smartArtParagraphsMatchTextDetails(n.Paragraphs, n.Text, n.Details) {
+				useRichParas = false
+			}
+			if useRichParas {
 				ptBuf = smartArtAppendRichParagraphsXML(ptBuf, n.Paragraphs)
 			} else {
 				lines := make([]string, 0, 1+len(n.Details))
@@ -11974,6 +12025,9 @@ func (m *SmartArtModel) SetNodeRichText(id string, paras []SlideParagraph) bool 
 			node.Details = append(node.Details, line)
 		}
 	}
+	node.origText = node.Text
+	node.origDetails = append([]string(nil), node.Details...)
+	node.hasOrigText = true
 	return true
 }
 

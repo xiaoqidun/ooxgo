@@ -205,7 +205,7 @@ func CopySheetRangeToWordTable(sheet *Sheet, rng CellRange, opts ...InteropOptio
 					if fillSt == nil {
 						return false
 					}
-					fp, ok := xlsxMakeCellFillPaint(gfxgo.RectXYWH(0, 0, cellW, rowH), fillSt.GradientFill, fillSt.FillPattern, fillSt.FillColor, fillSt.FillBgColor, false)
+					fp, ok := xlsxMakeCellFillPaint(gfxgo.RectXYWH(0, 0, cellW, rowH), fillSt.GradientFill, fillSt.FillPattern, fillSt.FillColor, fillSt.FillBackgroundColor, false)
 					if !ok {
 						return false
 					}
@@ -373,10 +373,10 @@ func CopySheetRangeToSlideTable(sheet *Sheet, rng CellRange, opts ...InteropOpti
 			cell := sheet.Cell(srcR, srcC)
 			st := sheet.effectiveCellStyle(srcR, srcC)
 			sCell := SlideTableCell{
-				RowSpan:       1,
-				ColSpan:       1,
-				VerticalAlign: "middle",
-				Padding:       [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
+				RowSpan:           1,
+				ColSpan:           1,
+				TextVerticalAlign: "middle",
+				Padding:           [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
 			}
 			if m.isHead {
 				sCell.RowSpan = max(m.rowSpan, 1)
@@ -391,8 +391,8 @@ func CopySheetRangeToSlideTable(sheet *Sheet, rng CellRange, opts ...InteropOpti
 				cellH += rowHeights[r+dr]
 			}
 			if st != nil && !opt.ExcludeStyles {
-				sCell.VerticalAlign = interopExcelVAlignToSlide(st.VerticalAlign)
-				if fp, ok := xlsxMakeCellFillPaint(gfxgo.RectXYWH(0, 0, cellW, cellH), st.GradientFill, st.FillPattern, st.FillColor, st.FillBgColor, false); ok {
+				sCell.TextVerticalAlign = interopExcelVAlignToSlide(st.VerticalAlign)
+				if fp, ok := xlsxMakeCellFillPaint(gfxgo.RectXYWH(0, 0, cellW, cellH), st.GradientFill, st.FillPattern, st.FillColor, st.FillBackgroundColor, false); ok {
 					sCell.FillPaint = &fp
 					if st.FillColor != nil {
 						fc := *st.FillColor
@@ -751,10 +751,10 @@ func CopyWordTableToSlideTable(src *WordTable, opts ...InteropOptions) (*SlideTa
 				continue
 			}
 			rows[r][c] = SlideTableCell{
-				RowSpan:       1,
-				ColSpan:       1,
-				VerticalAlign: "middle",
-				Padding:       [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
+				RowSpan:           1,
+				ColSpan:           1,
+				TextVerticalAlign: "middle",
+				Padding:           [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
 			}
 		}
 	}
@@ -889,9 +889,9 @@ func CopySlideTableToWordTable(src *SlideTable, opts ...InteropOptions) (*WordTa
 				HasPadding:     hasPad,
 			}
 			if !opt.ExcludeStyles {
-				va := sCell.VerticalAlign
+				va := sCell.TextVerticalAlign
 				if va == "" && headCell != nil {
-					va = headCell.VerticalAlign
+					va = headCell.TextVerticalAlign
 				}
 				wCell.VerticalAlign = interopNormalizeVAlignWord(va)
 				applySlideFill := func(srcCell SlideTableCell) bool {
@@ -2743,7 +2743,7 @@ func interopSlideCellToSheetCell(sCell SlideTableCell, opt InteropOptions) Cell 
 		if ha := interopNormalizeHAlign(align); ha != "" {
 			s.Align = ha
 		}
-		switch strings.ToLower(strings.TrimSpace(sCell.VerticalAlign)) {
+		switch strings.ToLower(strings.TrimSpace(sCell.TextVerticalAlign)) {
 		case "t", "top":
 			s.VerticalAlign = "top"
 		case "b", "bottom":
@@ -2834,13 +2834,13 @@ func interopWordCellToSlideCell(wCell WordTableCell, opt InteropOptions) SlideTa
 		}
 	}
 	sCell := SlideTableCell{
-		RowSpan:       1,
-		ColSpan:       1,
-		VerticalAlign: "middle",
-		Padding:       pad,
+		RowSpan:           1,
+		ColSpan:           1,
+		TextVerticalAlign: "middle",
+		Padding:           pad,
 	}
 	if !opt.ExcludeStyles {
-		sCell.VerticalAlign = interopNormalizeVAlignSlide(wCell.VerticalAlign)
+		sCell.TextVerticalAlign = interopNormalizeVAlignSlide(wCell.VerticalAlign)
 		if wCell.ShadingPaint != nil && wCell.ShadingPaint.Kind != ScenePaintNone {
 			sCell.FillPaint = cloneScenePaintPtr(wCell.ShadingPaint)
 			if wCell.Shading != nil {

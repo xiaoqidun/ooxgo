@@ -37,8 +37,8 @@ const (
 	timelineFallbackParagraphCap = 65536
 )
 
-// AnimationPresetInfo 描述单个PowerPoint动画预设的类别、编号、名称、行为种类、滤镜、默认方向与默认运动路径
-type AnimationPresetInfo struct {
+// SlideAnimationPresetInfo 描述单个PowerPoint动画预设的类别、编号、名称、行为种类、滤镜、默认方向与默认运动路径
+type SlideAnimationPresetInfo struct {
 	EffectClass string
 	PresetID    int
 	Name        string
@@ -49,15 +49,15 @@ type AnimationPresetInfo struct {
 	AttrName    string
 }
 
-// TimelineMotionSample 表示运动路径上的单个归一化采样点与进度参数
-type TimelineMotionSample struct {
+// SlideTimelineMotionSample 表示运动路径上的单个归一化采样点与进度参数
+type SlideTimelineMotionSample struct {
 	T float64
 	X float64
 	Y float64
 }
 
-// TimelineKeyframe 表示时间轴属性轨道中的单个关键帧（含数值、公式与颜色）
-type TimelineKeyframe struct {
+// SlideTimelineKeyframe 表示时间轴属性轨道中的单个关键帧（含数值、公式与颜色）
+type SlideTimelineKeyframe struct {
 	Progress    float64
 	Formula     string
 	Value       string
@@ -68,16 +68,16 @@ type TimelineKeyframe struct {
 	SchemeColor string
 }
 
-// TimelineAttrTrack 表示针对单个属性的已编译关键帧曲线
-type TimelineAttrTrack struct {
+// SlideTimelineAttrTrack 表示针对单个属性的已编译关键帧曲线
+type SlideTimelineAttrTrack struct {
 	AttrName  string
 	CalcMode  string
 	ValueType string
-	Keyframes []TimelineKeyframe
+	Keyframes []SlideTimelineKeyframe
 }
 
-// TimelineTrigger 描述交互触发器（点击指定形状或命中媒体书签）及其关联轨道索引
-type TimelineTrigger struct {
+// SlideTimelineTrigger 描述交互触发器（点击指定形状或命中媒体书签）及其关联轨道索引
+type SlideTimelineTrigger struct {
 	Kind          string
 	Event         string
 	TargetShapeID string
@@ -85,8 +85,8 @@ type TimelineTrigger struct {
 	TrackIndices  []int
 }
 
-// TimelineTrack 表示已编译的单条对象或段落动画轨道
-type TimelineTrack struct {
+// SlideTimelineTrack 表示已编译的单条对象或段落动画轨道
+type SlideTimelineTrack struct {
 	Index               int
 	ClickStep           int
 	ShapeID             string
@@ -120,10 +120,10 @@ type TimelineTrack struct {
 	Angle               float64
 	FromColor           *gfxgo.Color
 	TargetColor         *gfxgo.Color
-	AttrTracks          []TimelineAttrTrack
+	AttrTracks          []SlideTimelineAttrTrack
 	MotionPath          string
 	MotionOrigin        string
-	MotionSamples       []TimelineMotionSample
+	MotionSamples       []SlideTimelineMotionSample
 	EndConds            []SlideTimeCond
 	BuildLevel          string
 	BuildParagraphLevel int
@@ -133,21 +133,21 @@ type TimelineTrack struct {
 	HasAutoAdvance      bool
 }
 
-// TimelineClickStep 表示单个点击步进（0为自动进场步，1..N为每次点击触发的并发或顺序轨道组）
-type TimelineClickStep struct {
-	Step         int
-	TrackIndices []int
-	DurationMs   float64
-	AutoAdvance  bool
-	AdvanceMs    float64
+// SlideTimelineClickStep 表示单个点击步进（0为自动进场步，1..N为每次点击触发的并发或顺序轨道组）
+type SlideTimelineClickStep struct {
+	Step          int
+	TrackIndices  []int
+	DurationMs    float64
+	AutoAdvance   bool
+	AutoAdvanceMs int
 }
 
 // SlideTimeline 表示单张幻灯片编译后的完整确定性动态时间轴模型
 type SlideTimeline struct {
 	SlideName        string
-	ClickSteps       []TimelineClickStep
-	Tracks           []TimelineTrack
-	Triggers         []TimelineTrigger
+	ClickSteps       []SlideTimelineClickStep
+	Tracks           []SlideTimelineTrack
+	Triggers         []SlideTimelineTrigger
 	Transition       *SlideTransition
 	BuildList        []SlideBuildEntry
 	TimingRoot       *SlideTimeNode
@@ -210,19 +210,19 @@ type timelinePathPoly struct {
 	closed bool
 }
 
-// FindAnimationPreset 按动画类别与预设编号查询内置150+PowerPoint动画预设元数据
+// FindSlideAnimationPreset 按动画类别与预设编号查询内置150+PowerPoint动画预设元数据
 // 入参: effectClass 动画类别(entr/exit/emph/path或其全称), presetID PowerPoint预设编号
-// 返回: AnimationPresetInfo 预设元数据, bool 是否命中内置预设表
-func FindAnimationPreset(effectClass string, presetID int) (AnimationPresetInfo, bool) {
+// 返回: SlideAnimationPresetInfo 预设元数据, bool 是否命中内置预设表
+func FindSlideAnimationPreset(effectClass string, presetID int) (SlideAnimationPresetInfo, bool) {
 	cls := timelineNormalizeEffectClass(effectClass)
 	if cls == "" || presetID <= 0 {
-		return AnimationPresetInfo{}, false
+		return SlideAnimationPresetInfo{}, false
 	}
 	spec, ok := pptxAnimPresets[cls+":"+strconv.Itoa(presetID)]
 	if !ok {
-		return AnimationPresetInfo{}, false
+		return SlideAnimationPresetInfo{}, false
 	}
-	return AnimationPresetInfo{
+	return SlideAnimationPresetInfo{
 		EffectClass: cls,
 		PresetID:    presetID,
 		Name:        spec.name,
@@ -234,10 +234,10 @@ func FindAnimationPreset(effectClass string, presetID int) (AnimationPresetInfo,
 	}, true
 }
 
-// ListAnimationPresets 返回按类别与编号有序排列的全部内置动画预设元数据列表
-// 返回: []AnimationPresetInfo 完整内置动画预设切片
-func ListAnimationPresets() []AnimationPresetInfo {
-	out := make([]AnimationPresetInfo, 0, len(pptxAnimPresets))
+// ListSlideAnimationPresets 返回按类别与编号有序排列的全部内置动画预设元数据列表
+// 返回: []SlideAnimationPresetInfo 完整内置动画预设切片
+func ListSlideAnimationPresets() []SlideAnimationPresetInfo {
+	out := make([]SlideAnimationPresetInfo, 0, len(pptxAnimPresets))
 	for k, spec := range pptxAnimPresets {
 		colon := strings.IndexByte(k, ':')
 		if colon <= 0 {
@@ -248,7 +248,7 @@ func ListAnimationPresets() []AnimationPresetInfo {
 		if err != nil {
 			continue
 		}
-		out = append(out, AnimationPresetInfo{
+		out = append(out, SlideAnimationPresetInfo{
 			EffectClass: cls,
 			PresetID:    id,
 			Name:        spec.name,
@@ -475,11 +475,11 @@ func CompileSlideTimeline(slide *Slide) *SlideTimeline {
 	trigMap := make(map[string]int)
 	stepCursor := make(map[int]float64)
 	stepLastStart := make(map[int]float64)
-	stepMap := make(map[int]*TimelineClickStep)
-	ensureStep := func(step int) *TimelineClickStep {
+	stepMap := make(map[int]*SlideTimelineClickStep)
+	ensureStep := func(step int) *SlideTimelineClickStep {
 		st, ok := stepMap[step]
 		if !ok {
-			st = &TimelineClickStep{Step: step}
+			st = &SlideTimelineClickStep{Step: step}
 			stepMap[step] = st
 		}
 		return st
@@ -518,7 +518,7 @@ func CompileSlideTimeline(slide *Slide) *SlideTimeline {
 				presetID = 10
 			}
 		}
-		pInfo, hasPreset := FindAnimationPreset(cls, presetID)
+		pInfo, hasPreset := FindSlideAnimationPreset(cls, presetID)
 		behKind := pInfo.Kind
 		filter := anim.Filter
 		defDir := pInfo.DefaultDir
@@ -642,19 +642,19 @@ func CompileSlideTimeline(slide *Slide) *SlideTimeline {
 		if !isTrig && hasAdvAuto && assignedStep >= 0 {
 			st := ensureStep(assignedStep)
 			st.AutoAdvance = true
-			st.AdvanceMs = float64(advAutoMs)
+			st.AutoAdvanceMs = advAutoMs
 		}
 		motionPath := strings.TrimSpace(anim.PathData)
 		if motionPath == "" && cls == "path" {
 			motionPath = pInfo.DefaultPath
 		}
-		var motionSamples []TimelineMotionSample
+		var motionSamples []SlideTimelineMotionSample
 		if motionPath != "" {
 			motionSamples = samplePPTXMotionPath(motionPath, timelineDefaultMotionSamples)
 		}
 		attrTracks := timelineCompileAttrTracks(anim)
 		shapeIDStr := strconv.FormatUint(uint64(anim.TargetShapeID), 10)
-		track := TimelineTrack{
+		track := SlideTimelineTrack{
 			Index:               trackIdx,
 			ClickStep:           assignedStep,
 			ShapeID:             shapeIDStr,
@@ -717,7 +717,7 @@ func CompileSlideTimeline(slide *Slide) *SlideTimeline {
 			if !exists {
 				tIdx = len(tl.Triggers)
 				trigMap[tKey] = tIdx
-				tl.Triggers = append(tl.Triggers, TimelineTrigger{
+				tl.Triggers = append(tl.Triggers, SlideTimelineTrigger{
 					Kind:          trigKind,
 					Event:         trigEvt,
 					TargetShapeID: track.TriggerShapeID,
@@ -755,7 +755,7 @@ func CompileSlideTimeline(slide *Slide) *SlideTimeline {
 			keys = append(keys, k)
 		}
 		sort.Ints(keys)
-		tl.ClickSteps = make([]TimelineClickStep, 0, len(keys))
+		tl.ClickSteps = make([]SlideTimelineClickStep, 0, len(keys))
 		maxStep := 0
 		for _, k := range keys {
 			tl.ClickSteps = append(tl.ClickSteps, *stepMap[k])
@@ -1928,10 +1928,10 @@ func timelineResamplePolyline(pts []gfxgo.Point, closed bool, count int) []gfxgo
 	return out
 }
 
-// timelineCompileAttrTracks 将SlideAnimation中的多轨道或顶层关键帧编译为标准化TimelineAttrTrack切片
+// timelineCompileAttrTracks 将SlideAnimation中的多轨道或顶层关键帧编译为标准化SlideTimelineAttrTrack切片
 // 入参: anim 源结构化动画
-// 返回: []TimelineAttrTrack 已编译属性轨道切片
-func timelineCompileAttrTracks(anim SlideAnimation) []TimelineAttrTrack {
+// 返回: []SlideTimelineAttrTrack 已编译属性轨道切片
+func timelineCompileAttrTracks(anim SlideAnimation) []SlideTimelineAttrTrack {
 	srcTracks := anim.Tracks
 	if len(srcTracks) == 0 && (len(anim.Keyframes) > 0 || anim.AttrName != "") {
 		srcTracks = []SlideAnimTrack{{
@@ -1944,12 +1944,12 @@ func timelineCompileAttrTracks(anim SlideAnimation) []TimelineAttrTrack {
 	if len(srcTracks) == 0 {
 		return nil
 	}
-	out := make([]TimelineAttrTrack, 0, len(srcTracks))
+	out := make([]SlideTimelineAttrTrack, 0, len(srcTracks))
 	for _, st := range srcTracks {
 		if len(st.Keyframes) == 0 {
 			continue
 		}
-		kfs := make([]TimelineKeyframe, 0, len(st.Keyframes))
+		kfs := make([]SlideTimelineKeyframe, 0, len(st.Keyframes))
 		for idx, kf := range st.Keyframes {
 			prog := 0.0
 			if kf.Time == "" {
@@ -1965,7 +1965,7 @@ func timelineCompileAttrTracks(anim SlideAnimation) []TimelineAttrTrack {
 					prog = clamp01(tv)
 				}
 			}
-			tkf := TimelineKeyframe{
+			tkf := SlideTimelineKeyframe{
 				Progress:    prog,
 				Formula:     strings.TrimSpace(kf.Formula),
 				Value:       strings.TrimSpace(kf.Value),
@@ -1986,7 +1986,7 @@ func timelineCompileAttrTracks(anim SlideAnimation) []TimelineAttrTrack {
 		sort.SliceStable(kfs, func(i, j int) bool {
 			return kfs[i].Progress < kfs[j].Progress
 		})
-		out = append(out, TimelineAttrTrack{
+		out = append(out, SlideTimelineAttrTrack{
 			AttrName:  strings.TrimSpace(st.AttrName),
 			CalcMode:  strings.ToLower(strings.TrimSpace(st.CalcMode)),
 			ValueType: strings.ToLower(strings.TrimSpace(st.ValueType)),
@@ -2025,14 +2025,14 @@ func timelineCollectSlideParaCounts(slide *Slide) map[string]int {
 // timelineTrackAnchorKeys 生成时间轴轨道的目标锚点唯一键列表（支持背景、单段落与多段落范围展开）
 // 入参: tr 已编译动画轨道
 // 返回: []string 目标锚点唯一键切片
-func timelineTrackAnchorKeys(tr TimelineTrack) []string {
+func timelineTrackAnchorKeys(tr SlideTimelineTrack) []string {
 	return timelineTrackAnchorKeysWithCounts(tr, nil)
 }
 
 // timelineTrackAnchorKeysWithCounts 结合形状实际段落数生成时间轴轨道的目标锚点唯一键列表
 // 入参: tr 已编译动画轨道, paraCounts 形状ShapeID到实际段落数映射（可为nil）
 // 返回: []string 目标锚点唯一键切片
-func timelineTrackAnchorKeysWithCounts(tr TimelineTrack, paraCounts map[string]int) []string {
+func timelineTrackAnchorKeysWithCounts(tr SlideTimelineTrack, paraCounts map[string]int) []string {
 	if tr.BuildTarget == "bg" {
 		return []string{tr.ShapeID + "#bg"}
 	}
@@ -2073,7 +2073,7 @@ func timelineTrackAnchorKeysWithCounts(tr TimelineTrack, paraCounts map[string]i
 // timelineResolveTrackTargets 将单条轨道解析为所影响的页面锚点键列表（支持段落范围展开）
 // 入参: tr 已编译动画轨道, anchorBounds 页面所有锚点包围盒映射
 // 返回: []string 受影响锚点键切片
-func timelineResolveTrackTargets(tr TimelineTrack, anchorBounds map[string]gfxgo.Rect) []string {
+func timelineResolveTrackTargets(tr SlideTimelineTrack, anchorBounds map[string]gfxgo.Rect) []string {
 	if tr.BuildTarget == "bg" {
 		return []string{tr.ShapeID + "#bg"}
 	}
@@ -2232,7 +2232,7 @@ func timelineMatchElementState(el SceneElement, states map[string]*timelineTarge
 // timelineEvalTrackProgress 按持续时长、重复次数、自动反向与Accel/Decel曲线计算轨道归一化有效进度
 // 入参: tr 动画轨道, localMs 自轨道开始起流逝的毫秒数
 // 返回: float64 经缓动后的有效进度[0,1], bool 轨道是否已完全结束
-func timelineEvalTrackProgress(tr TimelineTrack, localMs float64) (float64, bool) {
+func timelineEvalTrackProgress(tr SlideTimelineTrack, localMs float64) (float64, bool) {
 	dur := tr.DurationMs
 	if !isFiniteFloat(dur) || dur <= 0 {
 		return 1.0, true
@@ -2309,7 +2309,7 @@ func pptxAnimEase(t, accel, decel float64) float64 {
 
 // timelineApplyTrackState 将单条轨道在进度p处的位移、缩放、旋转、不透明度、裁剪与变色状态叠加到目标状态
 // 入参: st 目标状态指针, tr 动画轨道, p 缓动后进度[0,1], done 轨道是否结束, pageW/pageH 页面尺寸pt
-func timelineApplyTrackState(st *timelineTargetState, tr TimelineTrack, p float64, done bool, pageW, pageH float64) {
+func timelineApplyTrackState(st *timelineTargetState, tr SlideTimelineTrack, p float64, done bool, pageW, pageH float64) {
 	if !isFiniteFloat(p) {
 		p = 0
 	}
@@ -2486,7 +2486,7 @@ func timelineApplyTrackState(st *timelineTargetState, tr TimelineTrack, p float6
 
 // timelineApplyAttrTracks 求值轨道上的自定义关键帧属性并更新目标瞬时状态
 // 入参: st 目标状态指针, tracks 属性轨道切片, p 进度[0,1], vars 公式变量表, pageW/pageH 页面尺寸pt, rect 目标包围盒
-func timelineApplyAttrTracks(st *timelineTargetState, tracks []TimelineAttrTrack, p float64, vars map[string]float64, pageW, pageH float64, rect gfxgo.Rect) {
+func timelineApplyAttrTracks(st *timelineTargetState, tracks []SlideTimelineAttrTrack, p float64, vars map[string]float64, pageW, pageH float64, rect gfxgo.Rect) {
 	for _, at := range tracks {
 		if len(at.Keyframes) == 0 {
 			continue
@@ -2550,7 +2550,7 @@ func timelineApplyAttrTracks(st *timelineTargetState, tracks []TimelineAttrTrack
 // timelineEvalAttrTrack 在进度p处插值单条属性轨道关键帧并支持fmla公式求值
 // 入参: at 属性轨道, p 进度[0,1], vars 公式变量表
 // 返回: float64 插值数值, string 字符串值, *gfxgo.Color 颜色值, bool 是否产生有效数值
-func timelineEvalAttrTrack(at TimelineAttrTrack, p float64, vars map[string]float64) (float64, string, *gfxgo.Color, bool) {
+func timelineEvalAttrTrack(at SlideTimelineAttrTrack, p float64, vars map[string]float64) (float64, string, *gfxgo.Color, bool) {
 	kfs := at.Keyframes
 	if len(kfs) == 0 {
 		return 0, "", nil, false
@@ -2559,7 +2559,7 @@ func timelineEvalAttrTrack(at TimelineAttrTrack, p float64, vars map[string]floa
 		p = 0
 	}
 	p = clamp01(p)
-	evalKF := func(kf TimelineKeyframe) (float64, bool) {
+	evalKF := func(kf SlideTimelineKeyframe) (float64, bool) {
 		if kf.Formula != "" {
 			if v, ok := evalPPTXAnimFormula(kf.Formula, vars); ok && isFiniteFloat(v) {
 				return v, true
@@ -2575,7 +2575,7 @@ func timelineEvalAttrTrack(at TimelineAttrTrack, p float64, vars map[string]floa
 		}
 		return 0, false
 	}
-	kfProg := func(kf TimelineKeyframe) float64 {
+	kfProg := func(kf SlideTimelineKeyframe) float64 {
 		if !isFiniteFloat(kf.Progress) {
 			return 0
 		}
@@ -2652,8 +2652,8 @@ func evalPPTXAnimFormula(fmla string, vars map[string]float64) (float64, bool) {
 
 // samplePPTXMotionPath 解析ECMA-376动画运动路径字符串并按弧长均匀采样为归一化点列
 // 入参: pathData VML/PPTX运动路径指令串, steps 期望采样段数
-// 返回: []TimelineMotionSample 均匀采样后的运动路径点列表
-func samplePPTXMotionPath(pathData string, steps int) []TimelineMotionSample {
+// 返回: []SlideTimelineMotionSample 均匀采样后的运动路径点列表
+func samplePPTXMotionPath(pathData string, steps int) []SlideTimelineMotionSample {
 	tokens := timelineTokenizeMotionPath(pathData)
 	if len(tokens) == 0 {
 		return nil
@@ -2816,9 +2816,9 @@ parseLoop:
 		return nil
 	}
 	resampled := timelineResamplePolyline(rawPts, false, steps+1)
-	out := make([]TimelineMotionSample, len(resampled))
+	out := make([]SlideTimelineMotionSample, len(resampled))
 	for idx, pt := range resampled {
-		out[idx] = TimelineMotionSample{
+		out[idx] = SlideTimelineMotionSample{
 			T: float64(idx) / float64(len(resampled)-1),
 			X: pt.X,
 			Y: pt.Y,
@@ -2911,7 +2911,7 @@ func timelineTokenizeMotionPath(s string) []string {
 // timelineSampleMotionAt 按归一化进度t在已采样运动路径点列中线性插值归一化位移
 // 入参: samples 运动路径采样点列, t 进度[0,1]
 // 返回: float64 归一化水平位移, float64 归一化垂直位移
-func timelineSampleMotionAt(samples []TimelineMotionSample, t float64) (float64, float64) {
+func timelineSampleMotionAt(samples []SlideTimelineMotionSample, t float64) (float64, float64) {
 	if len(samples) == 0 {
 		return 0, 0
 	}
@@ -2919,7 +2919,7 @@ func timelineSampleMotionAt(samples []TimelineMotionSample, t float64) (float64,
 		t = 0
 	}
 	t = clamp01(t)
-	safePt := func(s TimelineMotionSample) (float64, float64) {
+	safePt := func(s SlideTimelineMotionSample) (float64, float64) {
 		if !isFiniteFloat(s.X) || !isFiniteFloat(s.Y) {
 			return 0, 0
 		}
@@ -3291,9 +3291,16 @@ func timelineFilterNonTextElems(elems []SceneElement) []SceneElement {
 }
 
 // SlideTimeline 编译并返回指定0基幻灯片索引的动态时间轴模型
+// 入参: slideIndex 0基幻灯片索引
+// 返回: *SlideTimeline 已编译动态时间轴, error 非PPTX、越界或解析错误
+func (r *Reader) SlideTimeline(slideIndex int) (*SlideTimeline, error) {
+	return r.SlideTimelineContext(context.Background(), slideIndex)
+}
+
+// SlideTimelineContext 编译并返回指定0基幻灯片索引的动态时间轴模型
 // 入参: ctx 取消上下文, slideIndex 0基幻灯片索引
 // 返回: *SlideTimeline 已编译动态时间轴, error 取消、非PPTX、越界或解析错误
-func (r *Reader) SlideTimeline(ctx context.Context, slideIndex int) (*SlideTimeline, error) {
+func (r *Reader) SlideTimelineContext(ctx context.Context, slideIndex int) (*SlideTimeline, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -3400,7 +3407,7 @@ func (p *Presentation) SlideTimelineContext(ctx context.Context, slideIdx int) (
 // ExpandSlideBuildSteps 将内存Presentation中指定0基幻灯片的点击构建步骤展开为多帧静态PageScene切片
 // 入参: ctx 取消上下文, slideIndex 0基幻灯片索引, opts 可选字体与渲染读取配置
 // 返回: []*PageScene 逐步展开的静态页面场景切片, error 取消、越界或渲染错误
-func (p *Presentation) ExpandSlideBuildSteps(ctx context.Context, slideIndex int, opts ...ReaderOption) ([]*PageScene, error) {
+func (p *Presentation) ExpandSlideBuildSteps(ctx context.Context, slideIndex int, opts ...ReadOption) ([]*PageScene, error) {
 	if p == nil {
 		return nil, ErrInvalidArgument
 	}

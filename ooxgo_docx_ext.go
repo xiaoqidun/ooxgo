@@ -5174,10 +5174,10 @@ func docxResolveAnchorRect(anc *WordAnchor, w, h, pageW, pageH, minY, maxY, page
 		y := curY + fallbackY
 		return gfxgo.RectXYWH(x, y, w, h)
 	}
-	if anc.PctWidth > 0 {
-		sizeRelH := strings.ToLower(strings.TrimSpace(anc.SizeRelFromH))
+	if anc.PercentWidth > 0 {
+		sizeRelH := strings.ToLower(strings.TrimSpace(anc.SizeRelativeFromHorizontal))
 		if sizeRelH == "" {
-			sizeRelH = strings.ToLower(strings.TrimSpace(anc.RelFromH))
+			sizeRelH = strings.ToLower(strings.TrimSpace(anc.RelativeFromHorizontal))
 		}
 		refW := baseR - baseL
 		switch sizeRelH {
@@ -5202,14 +5202,14 @@ func docxResolveAnchorRect(anc *WordAnchor, w, h, pageW, pageH, minY, maxY, page
 				refW = pageW - pageContentR
 			}
 		}
-		if nw := refW * anc.PctWidth; nw > 1 {
+		if nw := refW * anc.PercentWidth; nw > 1 {
 			w = nw
 		}
 	}
-	if anc.PctHeight > 0 {
-		sizeRelV := strings.ToLower(strings.TrimSpace(anc.SizeRelFromV))
+	if anc.PercentHeight > 0 {
+		sizeRelV := strings.ToLower(strings.TrimSpace(anc.SizeRelativeFromVertical))
 		if sizeRelV == "" {
-			sizeRelV = strings.ToLower(strings.TrimSpace(anc.RelFromV))
+			sizeRelV = strings.ToLower(strings.TrimSpace(anc.RelativeFromVertical))
 		}
 		refH := maxY - minY
 		switch sizeRelV {
@@ -5234,15 +5234,15 @@ func docxResolveAnchorRect(anc *WordAnchor, w, h, pageW, pageH, minY, maxY, page
 				refH = pageH - maxY
 			}
 		}
-		if nh := refH * anc.PctHeight; nh > 1 {
+		if nh := refH * anc.PercentHeight; nh > 1 {
 			h = nh
 		}
 	}
-	if anc.SimplePos && (anc.HasPosX || anc.HasPosY) {
-		return gfxgo.RectXYWH(anc.PosX, anc.PosY, w, h)
+	if anc.SimplePos && (anc.HasPositionX || anc.HasPositionY) {
+		return gfxgo.RectXYWH(anc.PositionX, anc.PositionY, w, h)
 	}
 	refL, refR := baseL, baseR
-	switch strings.ToLower(strings.TrimSpace(anc.RelFromH)) {
+	switch strings.ToLower(strings.TrimSpace(anc.RelativeFromHorizontal)) {
 	case "page":
 		refL, refR = 0, pageW
 	case "margin":
@@ -5300,15 +5300,15 @@ func docxResolveAnchorRect(anc *WordAnchor, w, h, pageW, pageH, minY, maxY, page
 		default:
 			x = refL
 		}
-	} else if anc.HasPctPosH {
-		x = refL + (refR-refL)*anc.PctPosH
-	} else if anc.HasPosX {
-		x = refL + anc.PosX
+	} else if anc.HasPercentPositionHorizontal {
+		x = refL + (refR-refL)*anc.PercentPositionHorizontal
+	} else if anc.HasPositionX {
+		x = refL + anc.PositionX
 	} else {
 		x = refL + fallbackX
 	}
 	refT, refB := curY, maxY
-	switch strings.ToLower(strings.TrimSpace(anc.RelFromV)) {
+	switch strings.ToLower(strings.TrimSpace(anc.RelativeFromVertical)) {
 	case "page":
 		refT, refB = 0, pageH
 	case "margin":
@@ -5362,10 +5362,10 @@ func docxResolveAnchorRect(anc *WordAnchor, w, h, pageW, pageH, minY, maxY, page
 		default:
 			y = refT
 		}
-	} else if anc.HasPctPosV {
-		y = refT + (refB-refT)*anc.PctPosV
-	} else if anc.HasPosY {
-		y = refT + anc.PosY
+	} else if anc.HasPercentPositionVertical {
+		y = refT + (refB-refT)*anc.PercentPositionVertical
+	} else if anc.HasPositionY {
+		y = refT + anc.PositionY
 	} else {
 		y = refT + fallbackY
 	}
@@ -6688,7 +6688,7 @@ func docxBuildShapeWrapPolygon(sh *WordShape, bounds gfxgo.Rect, rotDeg float64,
 	if sh.CustomPath != nil && !sh.CustomPath.Empty() {
 		p = *sh.CustomPath
 	} else {
-		preset := sh.PresetGeom
+		preset := sh.PresetGeometry
 		if preset == "" || preset == "rect" {
 			return nil
 		}
@@ -6807,7 +6807,7 @@ func docxTrimTrailingEmptyHideMarkBlock(blocks []WordBlock) []WordBlock {
 		return blocks
 	}
 	last := blocks[len(blocks)-1]
-	if last.Kind != "paragraph" || last.Paragraph == nil {
+	if docxNormalizeBlockKind(last) != "paragraph" || last.Paragraph == nil {
 		return blocks
 	}
 	p := last.Paragraph
@@ -7897,29 +7897,29 @@ func (p *docxParser) parseDrawingItems(sc *xmlScanner, part string) []docxDrawin
 // 返回: []docxDrawingItem 解析产出的图形条目切片
 func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline bool) []docxDrawingItem {
 	anc := &WordAnchor{
-		BehindDoc:    parseXMLBoolAttr(sc.attrValue("behindDoc")),
-		SimplePos:    parseXMLBoolAttr(sc.attrValue("simplePos")),
-		LayoutInCell: true,
-		AllowOverlap: true,
-		DistLeft:     docxDefaultFloatDistLR,
-		DistRight:    docxDefaultFloatDistLR,
-		DistTop:      docxDefaultFloatDistTB,
-		DistBottom:   docxDefaultFloatDistTB,
+		BehindDoc:      parseXMLBoolAttr(sc.attrValue("behindDoc")),
+		SimplePos:      parseXMLBoolAttr(sc.attrValue("simplePos")),
+		LayoutInCell:   true,
+		AllowOverlap:   true,
+		DistanceLeft:   docxDefaultFloatDistLR,
+		DistanceRight:  docxDefaultFloatDistLR,
+		DistanceTop:    docxDefaultFloatDistTB,
+		DistanceBottom: docxDefaultFloatDistTB,
 	}
 	if v, ok := parseIntBytes(attrOrEmpty(sc, "relativeHeight")); ok {
 		anc.RelativeHeight = int(v)
 	}
 	if v, ok := parseFloatBytes(attrOrEmpty(sc, "distT")); ok {
-		anc.DistTop = emuToPt(v)
+		anc.DistanceTop = emuToPt(v)
 	}
 	if v, ok := parseFloatBytes(attrOrEmpty(sc, "distB")); ok {
-		anc.DistBottom = emuToPt(v)
+		anc.DistanceBottom = emuToPt(v)
 	}
 	if v, ok := parseFloatBytes(attrOrEmpty(sc, "distL")); ok {
-		anc.DistLeft = emuToPt(v)
+		anc.DistanceLeft = emuToPt(v)
 	}
 	if v, ok := parseFloatBytes(attrOrEmpty(sc, "distR")); ok {
-		anc.DistRight = emuToPt(v)
+		anc.DistanceRight = emuToPt(v)
 	}
 	if v, ok := sc.attrString("layoutInCell"); ok {
 		anc.LayoutInCell = parseXMLBoolAttr(v)
@@ -7945,12 +7945,12 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 			case "simplePos":
 				if anc.SimplePos {
 					if x, ok := parseFloatBytes(attrOrEmpty(sc, "x")); ok {
-						anc.PosX = emuToPt(x)
-						anc.HasPosX = true
+						anc.PositionX = emuToPt(x)
+						anc.HasPositionX = true
 					}
 					if y, ok := parseFloatBytes(attrOrEmpty(sc, "y")); ok {
-						anc.PosY = emuToPt(y)
-						anc.HasPosY = true
+						anc.PositionY = emuToPt(y)
+						anc.HasPositionY = true
 					}
 				}
 			case "extent":
@@ -8009,22 +8009,22 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 					continue
 				}
 			case "positionH":
-				anc.RelFromH = sc.attrValue("relativeFrom")
+				anc.RelativeFromHorizontal = sc.attrValue("relativeFrom")
 				if sc.kind == xmlStart {
 					inPosH = true
 				}
 			case "positionV":
-				anc.RelFromV = sc.attrValue("relativeFrom")
+				anc.RelativeFromVertical = sc.attrValue("relativeFrom")
 				if sc.kind == xmlStart {
 					inPosV = true
 				}
 			case "sizeRelH":
-				anc.SizeRelFromH = sc.attrValue("relativeFrom")
+				anc.SizeRelativeFromHorizontal = sc.attrValue("relativeFrom")
 				if sc.kind == xmlStart {
 					inSizeH = true
 				}
 			case "sizeRelV":
-				anc.SizeRelFromV = sc.attrValue("relativeFrom")
+				anc.SizeRelativeFromVertical = sc.attrValue("relativeFrom")
 				if sc.kind == xmlStart {
 					inSizeV = true
 				}
@@ -8033,11 +8033,11 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 					raw := strings.TrimSpace(sc.readElementText())
 					if v, err := strconv.ParseFloat(raw, 64); err == nil {
 						if inPosH {
-							anc.PosX = emuToPt(v)
-							anc.HasPosX = true
+							anc.PositionX = emuToPt(v)
+							anc.HasPositionX = true
 						} else if inPosV {
-							anc.PosY = emuToPt(v)
-							anc.HasPosY = true
+							anc.PositionY = emuToPt(v)
+							anc.HasPositionY = true
 						}
 					}
 					continue
@@ -8056,8 +8056,8 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 				if sc.kind == xmlStart {
 					raw := strings.TrimSpace(sc.readElementText())
 					if v, err := strconv.ParseFloat(raw, 64); err == nil {
-						anc.PctPosH = v / 100000.0
-						anc.HasPctPosH = true
+						anc.PercentPositionHorizontal = v / 100000.0
+						anc.HasPercentPositionHorizontal = true
 					}
 					continue
 				}
@@ -8065,8 +8065,8 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 				if sc.kind == xmlStart {
 					raw := strings.TrimSpace(sc.readElementText())
 					if v, err := strconv.ParseFloat(raw, 64); err == nil {
-						anc.PctPosV = v / 100000.0
-						anc.HasPctPosV = true
+						anc.PercentPositionVertical = v / 100000.0
+						anc.HasPercentPositionVertical = true
 					}
 					continue
 				}
@@ -8074,7 +8074,7 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 				if sc.kind == xmlStart && inSizeH {
 					raw := strings.TrimSpace(sc.readElementText())
 					if v, err := strconv.ParseFloat(raw, 64); err == nil && v > 0 {
-						anc.PctWidth = v / 100000.0
+						anc.PercentWidth = v / 100000.0
 					}
 					continue
 				}
@@ -8082,7 +8082,7 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 				if sc.kind == xmlStart && inSizeV {
 					raw := strings.TrimSpace(sc.readElementText())
 					if v, err := strconv.ParseFloat(raw, 64); err == nil && v > 0 {
-						anc.PctHeight = v / 100000.0
+						anc.PercentHeight = v / 100000.0
 					}
 					continue
 				}
@@ -8155,8 +8155,8 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 				items[i].image.Height = h
 			}
 			items[i].image.Inline = inline
-			items[i].image.X = anc.PosX
-			items[i].image.Y = anc.PosY
+			items[i].image.X = anc.PositionX
+			items[i].image.Y = anc.PositionY
 			items[i].image.Wrap = wrap
 			items[i].image.BehindDoc = anc.BehindDoc
 			items[i].image.Alt = alt
@@ -8176,8 +8176,8 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 				items[i].shape.Height = h
 			}
 			items[i].shape.Inline = inline
-			items[i].shape.X = anc.PosX
-			items[i].shape.Y = anc.PosY
+			items[i].shape.X = anc.PositionX
+			items[i].shape.Y = anc.PositionY
 			items[i].shape.Wrap = wrap
 			items[i].shape.BehindDoc = anc.BehindDoc
 			if docPrName != "" && items[i].shape.Name == "" {
@@ -8195,8 +8195,8 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 			items[i].chart.Width = w
 			items[i].chart.Height = h
 			items[i].chart.Inline = inline
-			items[i].chart.X = anc.PosX
-			items[i].chart.Y = anc.PosY
+			items[i].chart.X = anc.PositionX
+			items[i].chart.Y = anc.PositionY
 			items[i].chart.Wrap = wrap
 			items[i].chart.BehindDoc = anc.BehindDoc
 			items[i].chart.Alt = alt
@@ -8209,8 +8209,8 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 			items[i].smartArt.Width = w
 			items[i].smartArt.Height = h
 			items[i].smartArt.Inline = inline
-			items[i].smartArt.X = anc.PosX
-			items[i].smartArt.Y = anc.PosY
+			items[i].smartArt.X = anc.PositionX
+			items[i].smartArt.Y = anc.PositionY
 			items[i].smartArt.Wrap = wrap
 			items[i].smartArt.BehindDoc = anc.BehindDoc
 			items[i].smartArt.Alt = alt
@@ -8227,16 +8227,16 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 // 入参: sc 指向环绕元素的XML扫描器, anc 目标锚点定位配置指针
 func (p *docxParser) parseWrapDistAttrs(sc *xmlScanner, anc *WordAnchor) {
 	if v, ok := parseFloatBytes(attrOrEmpty(sc, "distT")); ok {
-		anc.DistTop = emuToPt(v)
+		anc.DistanceTop = emuToPt(v)
 	}
 	if v, ok := parseFloatBytes(attrOrEmpty(sc, "distB")); ok {
-		anc.DistBottom = emuToPt(v)
+		anc.DistanceBottom = emuToPt(v)
 	}
 	if v, ok := parseFloatBytes(attrOrEmpty(sc, "distL")); ok {
-		anc.DistLeft = emuToPt(v)
+		anc.DistanceLeft = emuToPt(v)
 	}
 	if v, ok := parseFloatBytes(attrOrEmpty(sc, "distR")); ok {
-		anc.DistRight = emuToPt(v)
+		anc.DistanceRight = emuToPt(v)
 	}
 }
 
@@ -8597,7 +8597,7 @@ func (p *docxParser) parseWSPShape(sc *xmlScanner, part string, w, h float64, is
 	}
 	spCopy := spPr
 	sh := &WordShape{
-		PresetGeom:               preset,
+		PresetGeometry:           preset,
 		Width:                    w,
 		Height:                   h,
 		X:                        spPr.Transform.X,
@@ -8616,7 +8616,7 @@ func (p *docxParser) parseWSPShape(sc *xmlScanner, part string, w, h float64, is
 		TextWarp:                 bodyPr.textWarp,
 		TextWarpAdjusts:          bodyPr.textWarpAdjusts,
 		TextBoxID:                txbxID,
-		TextBoxSeq:               txbxSeq,
+		TextBoxSequence:          txbxSeq,
 		IsLinkedTextBox:          isLinkedTxbx,
 		Effects:                  dmlEffectsToSceneEffects(spPr.Effects, p.theme, nil, nil),
 		TextPadding:              bodyPr.inset,
@@ -8698,13 +8698,13 @@ func (p *docxParser) parseWPGGroup(sc *xmlScanner, part string, w, h float64) *W
 		p.parseDepth--
 	}()
 	grp := &WordShape{
-		PresetGeom: "rect",
-		Width:      w,
-		Height:     h,
-		IsGroup:    true,
-		pkg:        p.pkg,
-		theme:      p.theme,
-		part:       part,
+		PresetGeometry: "rect",
+		Width:          w,
+		Height:         h,
+		IsGroup:        true,
+		pkg:            p.pkg,
+		theme:          p.theme,
+		part:           part,
 	}
 	var grpSpPr dmlShapeProps
 	depth := 1
@@ -8784,13 +8784,13 @@ func (p *docxParser) parseWPCCanvas(sc *xmlScanner, part string, w, h float64) *
 		p.parseDepth--
 	}()
 	cnv := &WordShape{
-		PresetGeom: "rect",
-		Width:      w,
-		Height:     h,
-		IsCanvas:   true,
-		pkg:        p.pkg,
-		theme:      p.theme,
-		part:       part,
+		PresetGeometry: "rect",
+		Width:          w,
+		Height:         h,
+		IsCanvas:       true,
+		pkg:            p.pkg,
+		theme:          p.theme,
+		part:           part,
 	}
 	bounds := gfxgo.RectXYWH(0, 0, w, h)
 	depth := 1
@@ -9607,7 +9607,7 @@ func (e *docxLayoutEngine) buildShapeElementsEx(sh *WordShape, x, y float64) ([]
 				return tr
 			}
 		}
-		tr := presetTextRect(sh.PresetGeom, cw, ch, sh.AdjustValues)
+		tr := presetTextRect(sh.PresetGeometry, cw, ch, sh.AdjustValues)
 		if tr.Empty() {
 			return gfxgo.RectXYWH(0, 0, cw, ch)
 		}
@@ -9649,7 +9649,7 @@ func (e *docxLayoutEngine) buildShapeElementsEx(sh *WordShape, x, y float64) ([]
 		if targetPage != nil {
 			slot := &docxLinkedTxbxSlot{
 				storyID:   sh.TextBoxID,
-				seq:       sh.TextBoxSeq,
+				seq:       sh.TextBoxSequence,
 				order:     len(e.linkedTxbxAll),
 				page:      targetPage,
 				isFloat:   isFloat,
@@ -9798,7 +9798,7 @@ func (e *docxLayoutEngine) buildShapeElementsEx(sh *WordShape, x, y float64) ([]
 		if sh.CustomPath != nil && !sh.CustomPath.Empty() {
 			path = *sh.CustomPath
 		} else {
-			preset := sh.PresetGeom
+			preset := sh.PresetGeometry
 			if preset == "" {
 				preset = "rect"
 			}
@@ -9988,12 +9988,9 @@ func (e *docxLayoutEngine) measureBlocksNaturalWidth(blocks []WordBlock) float64
 			if p.Borders[3] != nil {
 				bdrExtra += p.BorderSpace[3] + p.Borders[3].Width*0.5
 			}
-			if p.MathPara != nil {
-				docxEnsureMathNode(p.MathPara)
-			}
-			if p.MathPara != nil && p.MathPara.node != nil && len(p.Runs) == 0 {
+			if mpNode := docxEnsureMathNode(p.MathPara); mpNode != nil && len(p.Runs) == 0 {
 				mSz, mClr := e.paragraphDefaultMathStyle(p)
-				mw, _, _ := measureOMMLWithPropsMaxWidth(e.resolveOMMLNode(p.MathPara.node), e.fonts, mSz, mClr, 4000.0, e.doc.MathProperties)
+				mw, _, _ := measureOMMLWithPropsMaxWidth(e.resolveOMMLNode(mpNode), e.fonts, mSz, mClr, 4000.0, e.doc.MathProperties)
 				if tot := mw + indL + indR + bdrExtra; tot > maxW {
 					maxW = tot
 				}
@@ -10053,7 +10050,7 @@ func (e *docxLayoutEngine) resolveShapeAutoFitSize(sh *WordShape, initW, initH f
 			}
 		}
 		if tr.Empty() {
-			tr = presetTextRect(sh.PresetGeom, initW, initH, sh.AdjustValues)
+			tr = presetTextRect(sh.PresetGeometry, initW, initH, sh.AdjustValues)
 		}
 		if !tr.Empty() {
 			extraX = math.Max(0, initW-tr.Width())
@@ -10204,7 +10201,7 @@ func (e *docxLayoutEngine) buildVMLElements(v *WordVML, pageW, pageH float64) ([
 	return renderVMLShapesToScene(v.shapes, ctx)
 }
 
-// prescanLinkedTextBoxes 预扫描全文档DrawingML与VML链接文本框故事链，建立TxbxID计数与VML续框序号映射
+// prescanLinkedTextBoxes 预扫描全文档DrawingML与VML链接文本框故事链，建立TextBoxID计数与VML续框序号映射
 func (e *docxLayoutEngine) prescanLinkedTextBoxes() {
 	if e.doc == nil {
 		return
@@ -10259,7 +10256,7 @@ func (e *docxLayoutEngine) prescanLinkedTextBoxes() {
 	walkBlocks = func(blks []WordBlock) {
 		for i := range blks {
 			blk := &blks[i]
-			switch blk.Kind {
+			switch docxNormalizeBlockKind(*blk) {
 			case "paragraph":
 				if blk.Paragraph != nil {
 					for ri := range blk.Paragraph.Runs {
@@ -10326,7 +10323,7 @@ func (e *docxLayoutEngine) prescanLinkedTextBoxes() {
 	}
 }
 
-// flushLinkedTextBoxes 按storyID与TxbxSeq升序共享块级分页状态，将链接文本框正文流转并延迟填充至各页对应续框
+// flushLinkedTextBoxes 按storyID与TextBoxSequence升序共享块级分页状态，将链接文本框正文流转并延迟填充至各页对应续框
 func (e *docxLayoutEngine) flushLinkedTextBoxes() {
 	if len(e.linkedTxbxSlots) == 0 {
 		return
@@ -10525,13 +10522,12 @@ func (e *docxLayoutEngine) measureVerticalBlocksHeight(blocks []WordBlock, width
 		paraH := p.IndentLeft + p.IndentRight + math.Max(0, p.FirstLine)
 		paraMaxSz := docxDefaultFontSize
 		if p.MathPara != nil {
-			docxEnsureMathNode(p.MathPara)
-			if p.MathPara.node != nil {
+			if mpNode := docxEnsureMathNode(p.MathPara); mpNode != nil {
 				mSz, mClr := e.paragraphDefaultMathStyle(p)
 				if mSz > paraMaxSz {
 					paraMaxSz = mSz
 				}
-				_, mAsc, mDesc := measureOMMLWithProps(e.resolveOMMLNode(p.MathPara.node), e.fonts, mSz, mClr, e.doc.MathProperties)
+				_, mAsc, mDesc := measureOMMLWithProps(e.resolveOMMLNode(mpNode), e.fonts, mSz, mClr, e.doc.MathProperties)
 				paraH += math.Max(mAsc+mDesc+2.0, mSz)
 			}
 		}
@@ -10547,9 +10543,8 @@ func (e *docxLayoutEngine) measureVerticalBlocksHeight(blocks []WordBlock, width
 				paraMaxSz = sz
 			}
 			if r.Math != nil {
-				docxEnsureMathNode(r.Math)
-				if r.Math.node != nil {
-					_, mAsc, mDesc := measureOMMLWithProps(e.resolveOMMLNode(r.Math.node), e.fonts, sz, docxEffectiveColor(r.Color), e.doc.MathProperties)
+				if rmNode := docxEnsureMathNode(r.Math); rmNode != nil {
+					_, mAsc, mDesc := measureOMMLWithProps(e.resolveOMMLNode(rmNode), e.fonts, sz, docxEffectiveColor(r.Color), e.doc.MathProperties)
 					paraH += math.Max(mAsc+mDesc+2.0, sz)
 				}
 			}
@@ -10817,10 +10812,10 @@ func (e *docxLayoutEngine) layoutVerticalBlocksEx(blocks []WordBlock, width, hei
 			colX -= gap
 			rawColX -= gap
 		}
+		mpNode := docxEnsureMathNode(p.MathPara)
 		if p.MathPara != nil {
-			docxEnsureMathNode(p.MathPara)
-			if p.MathPara.node != nil && len(p.Runs) == 0 {
-				mNode := e.resolveOMMLNode(p.MathPara.node)
+			if mpNode != nil && len(p.Runs) == 0 {
+				mNode := e.resolveOMMLNode(mpNode)
 				mSz, mClr := e.paragraphDefaultMathStyle(p)
 				mw, mAsc, mDesc := measureOMMLWithPropsMaxWidth(mNode, e.fonts, mSz, mClr, math.Max(24.0, colStep), e.doc.MathProperties)
 				colW := math.Max(colStep, mw+2.0)
@@ -10855,7 +10850,7 @@ func (e *docxLayoutEngine) layoutVerticalBlocksEx(blocks []WordBlock, width, hei
 			}
 			allRuns = append(allRuns, lr)
 		}
-		if p.MathPara != nil && p.MathPara.node != nil && len(p.Runs) > 0 {
+		if p.MathPara != nil && mpNode != nil && len(p.Runs) > 0 {
 			mSz, mClr := e.paragraphDefaultMathStyle(p)
 			allRuns = append(allRuns, WordRun{Math: p.MathPara, FontSize: mSz, Color: mClr})
 		}
@@ -10959,14 +10954,13 @@ func (e *docxLayoutEngine) layoutVerticalBlocksEx(blocks []WordBlock, width, hei
 				continue
 			}
 			if r.Math != nil {
-				docxEnsureMathNode(r.Math)
-				if r.Math.node != nil {
+				if rmNode := docxEnsureMathNode(r.Math); rmNode != nil {
 					sz := r.FontSize
 					if sz <= 0 {
 						sz = docxDefaultFontSize
 					}
 					mc := docxEffectiveColor(r.Color)
-					mNode := e.resolveOMMLNode(r.Math.node)
+					mNode := e.resolveOMMLNode(rmNode)
 					mw, mAsc, mDesc := measureOMMLWithProps(mNode, e.fonts, sz, mc, e.doc.MathProperties)
 					mh := math.Max(mAsc+mDesc+2.0, sz)
 					if len(curCol) > 0 && curY+mh > colMaxY+0.5 {
@@ -11923,7 +11917,7 @@ func (e *docxLayoutEngine) renderFootnotesForPage(pb *docxPageBuilder) {
 	}
 }
 
-// renderEndnoteListWithContinuations 统一输出尾注条目列表并在尾注跨多页时在续页顶预留并绘制EndnoteContSeparator、在所有非末页底绘制EndnoteContNotice
+// renderEndnoteListWithContinuations 统一输出尾注条目列表并在尾注跨多页时在续页顶预留并绘制EndnoteContinuationSeparator、在所有非末页底绘制EndnoteContinuationNotice
 // 入参: ctx 取消上下文, sec 所属节指针, ids 待输出的尾注ID列表
 func (e *docxLayoutEngine) renderEndnoteListWithContinuations(ctx context.Context, sec *WordSection, ids []int) {
 	if len(ids) == 0 || e.curPage == nil {
@@ -12021,9 +12015,9 @@ func (e *docxLayoutEngine) renderEndnoteListWithContinuations(ctx context.Contex
 				e.curPage.maxY = math.Max(e.curPage.minY+24.0, e.curPage.origMaxY-noticeH-4.0)
 			}
 			cL, aW := e.currentColSpan(e.curPage)
-			if prefixed[bi].Kind == "paragraph" && prefixed[bi].Paragraph != nil {
+			if docxNormalizeBlockKind(prefixed[bi]) == "paragraph" && prefixed[bi].Paragraph != nil {
 				e.layoutFlowParagraph(prefixed[bi].Paragraph, cL, aW, 0)
-			} else if prefixed[bi].Kind == "table" && prefixed[bi].Table != nil {
+			} else if docxNormalizeBlockKind(prefixed[bi]) == "table" && prefixed[bi].Table != nil {
 				e.layoutFlowTable(prefixed[bi].Table, cL, aW)
 			}
 		}

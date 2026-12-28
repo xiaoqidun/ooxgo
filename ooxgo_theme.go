@@ -403,20 +403,20 @@ type ThemeGradientStop struct {
 
 // ThemeFillStyle 表示主题格式方案fillStyleLst或bgFillStyleLst中的单个填充样式定义
 type ThemeFillStyle struct {
-	Kind              string
-	Color             *gfxgo.Color
-	BgColor           *gfxgo.Color
-	SchemeColor       string
-	ColorTransforms   []ThemeColorTransform
-	BgSchemeColor     string
-	BgColorTransforms []ThemeColorTransform
-	GradAngle         float64
-	GradScaled        *bool
-	PathType          string
-	GradStops         []ThemeGradientStop
-	Pattern           string
-	RotWithShape      *bool
-	RawXML            []byte
+	Kind                      string
+	Color                     *gfxgo.Color
+	BackgroundColor           *gfxgo.Color
+	SchemeColor               string
+	ColorTransforms           []ThemeColorTransform
+	BackgroundSchemeColor     string
+	BackgroundColorTransforms []ThemeColorTransform
+	GradAngle                 float64
+	GradScaled                *bool
+	PathType                  string
+	GradStops                 []ThemeGradientStop
+	Pattern                   string
+	RotateWithShape           *bool
+	RawXML                    []byte
 }
 
 // ThemeLineStyle 表示主题格式方案lnStyleLst中的单个线条描边样式定义
@@ -443,11 +443,11 @@ type ThemeEffectStyle struct {
 
 // ThemeFormatScheme 表示DrawingML主题<a:fmtScheme>的公开结构化格式方案
 type ThemeFormatScheme struct {
-	Name         string
-	FillStyles   []ThemeFillStyle
-	LineStyles   []ThemeLineStyle
-	EffectStyles []ThemeEffectStyle
-	BgFillStyles []ThemeFillStyle
+	Name                 string
+	FillStyles           []ThemeFillStyle
+	LineStyles           []ThemeLineStyle
+	EffectStyles         []ThemeEffectStyle
+	BackgroundFillStyles []ThemeFillStyle
 }
 
 // ThemeObjectDefault 表示DrawingML主题<a:objectDefaults>中的单个默认对象（形状、线条或文本框）样式定义
@@ -1166,19 +1166,19 @@ func themeColorTransformsEqual(a, b []ThemeColorTransform) bool {
 // 入参: a 首个主题填充样式, b 第二个主题填充样式
 // 返回: bool 两者结构化配置是否等价
 func themeFillStyleEqual(a, b ThemeFillStyle) bool {
-	if a.Kind != b.Kind || a.SchemeColor != b.SchemeColor || a.BgSchemeColor != b.BgSchemeColor || a.GradAngle != b.GradAngle || a.PathType != b.PathType || a.Pattern != b.Pattern {
+	if a.Kind != b.Kind || a.SchemeColor != b.SchemeColor || a.BackgroundSchemeColor != b.BackgroundSchemeColor || a.GradAngle != b.GradAngle || a.PathType != b.PathType || a.Pattern != b.Pattern {
 		return false
 	}
-	if !themeBoolPtrEqual(a.GradScaled, b.GradScaled) || !themeBoolPtrEqual(a.RotWithShape, b.RotWithShape) {
+	if !themeBoolPtrEqual(a.GradScaled, b.GradScaled) || !themeBoolPtrEqual(a.RotateWithShape, b.RotateWithShape) {
 		return false
 	}
-	if !themeColorTransformsEqual(a.ColorTransforms, b.ColorTransforms) || !themeColorTransformsEqual(a.BgColorTransforms, b.BgColorTransforms) {
+	if !themeColorTransformsEqual(a.ColorTransforms, b.ColorTransforms) || !themeColorTransformsEqual(a.BackgroundColorTransforms, b.BackgroundColorTransforms) {
 		return false
 	}
 	if a.SchemeColor == "" && !themeColorPtrEqual(a.Color, b.Color) {
 		return false
 	}
-	if a.BgSchemeColor == "" && !themeColorPtrEqual(a.BgColor, b.BgColor) {
+	if a.BackgroundSchemeColor == "" && !themeColorPtrEqual(a.BackgroundColor, b.BackgroundColor) {
 		return false
 	}
 	if len(a.GradStops) != len(b.GradStops) {
@@ -1222,7 +1222,7 @@ func themeSceneEffectPtrEqual(a, b *SceneEffect) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return a.Blur == b.Blur && a.Dist == b.Dist && a.Dir == b.Dir && a.Radius == b.Radius && a.Color == b.Color && a.ScaleX == b.ScaleX && a.ScaleY == b.ScaleY && a.SkewX == b.SkewX && a.SkewY == b.SkewY && a.Align == b.Align && a.Preset == b.Preset && a.StartAlpha == b.StartAlpha && a.EndAlpha == b.EndAlpha && a.StartPos == b.StartPos && a.EndPos == b.EndPos && a.HasEndPos == b.HasEndPos && a.FadeDir == b.FadeDir && themeBoolPtrEqual(a.RotWithShape, b.RotWithShape) && themeBoolPtrEqual(a.Grow, b.Grow)
+	return a.Blur == b.Blur && a.Distance == b.Distance && a.Direction == b.Direction && a.Radius == b.Radius && a.Color == b.Color && a.ScaleX == b.ScaleX && a.ScaleY == b.ScaleY && a.SkewX == b.SkewX && a.SkewY == b.SkewY && a.Align == b.Align && a.Preset == b.Preset && a.StartAlpha == b.StartAlpha && a.EndAlpha == b.EndAlpha && a.StartPosition == b.StartPosition && a.EndPosition == b.EndPosition && a.HasEndPosition == b.HasEndPosition && a.FadeDirection == b.FadeDirection && themeBoolPtrEqual(a.RotateWithShape, b.RotateWithShape) && themeBoolPtrEqual(a.Grow, b.Grow)
 }
 
 // themeSceneEffectsEqual 比较两个可选SceneEffects指针是否值等价
@@ -1287,7 +1287,7 @@ func themeFormatSchemeEqual(a, b *ThemeFormatScheme) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	if a.Name != b.Name || len(a.FillStyles) != len(b.FillStyles) || len(a.LineStyles) != len(b.LineStyles) || len(a.EffectStyles) != len(b.EffectStyles) || len(a.BgFillStyles) != len(b.BgFillStyles) {
+	if a.Name != b.Name || len(a.FillStyles) != len(b.FillStyles) || len(a.LineStyles) != len(b.LineStyles) || len(a.EffectStyles) != len(b.EffectStyles) || len(a.BackgroundFillStyles) != len(b.BackgroundFillStyles) {
 		return false
 	}
 	for i := range a.FillStyles {
@@ -1305,8 +1305,8 @@ func themeFormatSchemeEqual(a, b *ThemeFormatScheme) bool {
 			return false
 		}
 	}
-	for i := range a.BgFillStyles {
-		if !themeFillStyleEqual(a.BgFillStyles[i], b.BgFillStyles[i]) {
+	for i := range a.BackgroundFillStyles {
+		if !themeFillStyleEqual(a.BackgroundFillStyles[i], b.BackgroundFillStyles[i]) {
 			return false
 		}
 	}
@@ -1544,7 +1544,7 @@ func publicThemeFillFromDML(f dmlFill, raw []byte, td *themeData) ThemeFillStyle
 	out := ThemeFillStyle{RawXML: bytes.Clone(raw)}
 	if f.HasRotWithShape {
 		rw := f.RotWithShape
-		out.RotWithShape = &rw
+		out.RotateWithShape = &rw
 	}
 	resolveSpec := func(spec dmlColorSpec) (*gfxgo.Color, string, []ThemeColorTransform) {
 		if spec.Kind == dmlColorScheme {
@@ -1595,7 +1595,7 @@ func publicThemeFillFromDML(f dmlFill, raw []byte, td *themeData) ThemeFillStyle
 		out.Kind = "pattern"
 		out.Pattern = f.Pattern
 		out.Color, out.SchemeColor, out.ColorTransforms = resolveSpec(f.Color)
-		out.BgColor, out.BgSchemeColor, out.BgColorTransforms = resolveSpec(f.BgColor)
+		out.BackgroundColor, out.BackgroundSchemeColor, out.BackgroundColorTransforms = resolveSpec(f.BgColor)
 	}
 	return out
 }
@@ -1612,9 +1612,9 @@ func dmlFillFromPublicTheme(f ThemeFillStyle) dmlFill {
 		}
 	}
 	var out dmlFill
-	if f.RotWithShape != nil {
+	if f.RotateWithShape != nil {
 		out.HasRotWithShape = true
-		out.RotWithShape = *f.RotWithShape
+		out.RotWithShape = *f.RotateWithShape
 	}
 	makeColor := func(scheme string, c *gfxgo.Color, mods []ThemeColorTransform) dmlColorSpec {
 		dMods := dmlColorModsFromTheme(mods)
@@ -1673,8 +1673,8 @@ func dmlFillFromPublicTheme(f ThemeFillStyle) dmlFill {
 			out.Pattern = "pct50"
 		}
 		out.Color = makeColor(f.SchemeColor, f.Color, f.ColorTransforms)
-		if f.BgSchemeColor != "" || f.BgColor != nil || len(f.BgColorTransforms) > 0 {
-			out.BgColor = makeColor(f.BgSchemeColor, f.BgColor, f.BgColorTransforms)
+		if f.BackgroundSchemeColor != "" || f.BackgroundColor != nil || len(f.BackgroundColorTransforms) > 0 {
+			out.BgColor = makeColor(f.BackgroundSchemeColor, f.BackgroundColor, f.BackgroundColorTransforms)
 		}
 	}
 	return out
@@ -1821,13 +1821,13 @@ func publicThemeFormatSchemeFromInternal(fs themeFmtScheme, td *themeData) *Them
 		}
 	}
 	if len(fs.BgFillStyles) > 0 {
-		out.BgFillStyles = make([]ThemeFillStyle, len(fs.BgFillStyles))
+		out.BackgroundFillStyles = make([]ThemeFillStyle, len(fs.BgFillStyles))
 		for i, f := range fs.BgFillStyles {
 			var raw []byte
 			if i < len(fs.BgFillRawXML) {
 				raw = fs.BgFillRawXML[i]
 			}
-			out.BgFillStyles[i] = publicThemeFillFromDML(f, raw, td)
+			out.BackgroundFillStyles[i] = publicThemeFillFromDML(f, raw, td)
 		}
 	}
 	return out
@@ -1886,10 +1886,10 @@ func themeFmtSchemeFromPublicWithThemes(fs *ThemeFormatScheme, themes ...*themeD
 			out.EffectEntries[i] = entry
 		}
 	}
-	if len(fs.BgFillStyles) > 0 {
-		out.BgFillStyles = make([]dmlFill, len(fs.BgFillStyles))
-		out.BgFillRawXML = make([][]byte, len(fs.BgFillStyles))
-		for i, f := range fs.BgFillStyles {
+	if len(fs.BackgroundFillStyles) > 0 {
+		out.BgFillStyles = make([]dmlFill, len(fs.BackgroundFillStyles))
+		out.BgFillRawXML = make([][]byte, len(fs.BackgroundFillStyles))
+		for i, f := range fs.BackgroundFillStyles {
 			out.BgFillStyles[i] = dmlFillFromPublicTheme(f)
 			out.BgFillRawXML[i] = bytes.Clone(f.RawXML)
 		}
@@ -1922,18 +1922,18 @@ func dmlEffectsFromPublic(eff *SceneEffects) dmlEffects {
 	if eff.OuterShadow != nil {
 		sh := eff.OuterShadow
 		if sh.Preset != "" {
-			out.PrstShadow = dmlEffectSpec{Has: true, Prst: sh.Preset, BlurRad: sh.Blur, Dist: sh.Dist, Dir: sh.Dir, Color: mkColor(sh.Color)}
+			out.PrstShadow = dmlEffectSpec{Has: true, Prst: sh.Preset, BlurRad: sh.Blur, Dist: sh.Distance, Dir: sh.Direction, Color: mkColor(sh.Color)}
 		} else {
-			spec := dmlEffectSpec{Has: true, BlurRad: sh.Blur, Dist: sh.Dist, Dir: sh.Dir, Color: mkColor(sh.Color), SX: sh.ScaleX, SY: sh.ScaleY, KX: sh.SkewX, KY: sh.SkewY, Align: sh.Align}
-			if sh.RotWithShape != nil {
+			spec := dmlEffectSpec{Has: true, BlurRad: sh.Blur, Dist: sh.Distance, Dir: sh.Direction, Color: mkColor(sh.Color), SX: sh.ScaleX, SY: sh.ScaleY, KX: sh.SkewX, KY: sh.SkewY, Align: sh.Align}
+			if sh.RotateWithShape != nil {
 				spec.HasRotWithShape = true
-				spec.RotWithShape = *sh.RotWithShape
+				spec.RotWithShape = *sh.RotateWithShape
 			}
 			out.OuterShadow = spec
 		}
 	}
 	if eff.InnerShadow != nil {
-		out.InnerShadow = dmlEffectSpec{Has: true, BlurRad: eff.InnerShadow.Blur, Dist: eff.InnerShadow.Dist, Dir: eff.InnerShadow.Dir, Color: mkColor(eff.InnerShadow.Color)}
+		out.InnerShadow = dmlEffectSpec{Has: true, BlurRad: eff.InnerShadow.Blur, Dist: eff.InnerShadow.Distance, Dir: eff.InnerShadow.Direction, Color: mkColor(eff.InnerShadow.Color)}
 	}
 	if eff.Glow != nil {
 		out.Glow = dmlEffectSpec{Has: true, Rad: eff.Glow.Radius, Color: mkColor(eff.Glow.Color)}
@@ -1943,10 +1943,10 @@ func dmlEffectsFromPublic(eff *SceneEffects) dmlEffects {
 	}
 	if eff.Reflection != nil {
 		rf := eff.Reflection
-		spec := dmlEffectSpec{Has: true, BlurRad: rf.Blur, Dist: rf.Dist, Dir: rf.Dir, StA: rf.StartAlpha, EndA: rf.EndAlpha, StPos: rf.StartPos, EndPos: rf.EndPos, HasEndPos: rf.HasEndPos, FadeDir: rf.FadeDir, SX: rf.ScaleX, SY: rf.ScaleY, KX: rf.SkewX, KY: rf.SkewY, Align: rf.Align}
-		if rf.RotWithShape != nil {
+		spec := dmlEffectSpec{Has: true, BlurRad: rf.Blur, Dist: rf.Distance, Dir: rf.Direction, StA: rf.StartAlpha, EndA: rf.EndAlpha, StPos: rf.StartPosition, EndPos: rf.EndPosition, HasEndPos: rf.HasEndPosition, FadeDir: rf.FadeDirection, SX: rf.ScaleX, SY: rf.ScaleY, KX: rf.SkewX, KY: rf.SkewY, Align: rf.Align}
+		if rf.RotateWithShape != nil {
 			spec.HasRotWithShape = true
-			spec.RotWithShape = *rf.RotWithShape
+			spec.RotWithShape = *rf.RotateWithShape
 		}
 		out.Reflection = spec
 	}
@@ -3815,8 +3815,8 @@ func appendThemeFillStyleXML(dst []byte, pfx string, f ThemeFillStyle) []byte {
 		}
 		dst = append(dst, '<')
 		dst = appendThemeTagPrefix(dst, pfx, "gradFill")
-		if f.RotWithShape != nil {
-			if *f.RotWithShape {
+		if f.RotateWithShape != nil {
+			if *f.RotateWithShape {
 				dst = append(dst, ` rotWithShape="1"`...)
 			} else {
 				dst = append(dst, ` rotWithShape="0"`...)
@@ -3887,13 +3887,13 @@ func appendThemeFillStyleXML(dst []byte, pfx string, f ThemeFillStyle) []byte {
 		dst = appendThemeTagPrefix(dst, pfx, "bgClr")
 		dst = append(dst, '>')
 		var bgPtr *gfxgo.Color
-		if f.BgColor != nil {
-			bgPtr = f.BgColor
-		} else if f.BgSchemeColor == "" {
+		if f.BackgroundColor != nil {
+			bgPtr = f.BackgroundColor
+		} else if f.BackgroundSchemeColor == "" {
 			bg := gfxgo.White
 			bgPtr = &bg
 		}
-		dst = appendClr(dst, f.BgSchemeColor, bgPtr, f.BgColorTransforms)
+		dst = appendClr(dst, f.BackgroundSchemeColor, bgPtr, f.BackgroundColorTransforms)
 		dst = append(dst, "</"...)
 		dst = appendThemeTagPrefix(dst, pfx, "bgClr")
 		dst = append(dst, `></`...)
@@ -4120,12 +4120,12 @@ func buildThemeFmtSchemeXMLWithThemes(pfx string, fs *ThemeFormatScheme, themes 
 	buf = append(buf, `><`...)
 	buf = appendThemeTagPrefix(buf, pfx, "bgFillStyleLst")
 	buf = append(buf, '>')
-	if len(fs.BgFillStyles) > 0 {
-		for _, f := range fs.BgFillStyles {
+	if len(fs.BackgroundFillStyles) > 0 {
+		for _, f := range fs.BackgroundFillStyles {
 			buf = appendThemeFillStyleXML(buf, pfx, f)
 		}
-		for i := len(fs.BgFillStyles); i < 3; i++ {
-			buf = appendThemeFillStyleXML(buf, pfx, fs.BgFillStyles[len(fs.BgFillStyles)-1])
+		for i := len(fs.BackgroundFillStyles); i < 3; i++ {
+			buf = appendThemeFillStyleXML(buf, pfx, fs.BackgroundFillStyles[len(fs.BackgroundFillStyles)-1])
 		}
 	} else {
 		for i := 0; i < 3; i++ {

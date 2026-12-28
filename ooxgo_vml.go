@@ -4397,10 +4397,10 @@ func buildVMLShadowEffects(sh vmlShape, fillPath gfxgo.Path, bounds gfxgo.Rect, 
 	}
 	eff := &SceneEffects{
 		OuterShadow: &SceneEffect{
-			Blur:  2.0,
-			Dist:  dist,
-			Dir:   dir,
-			Color: col,
+			Blur:      2.0,
+			Distance:  dist,
+			Direction: dir,
+			Color:     col,
 		},
 	}
 	return eff, extra

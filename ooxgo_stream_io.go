@@ -593,13 +593,24 @@ func (s *xmlStreamScanner) applyOPCPackageLimits(pkg *opcPackage) {
 	if s == nil || pkg == nil {
 		return
 	}
-	if pkg.rawMaxPartBytes < 0 {
+	if pkg.rawMaxPartBytes < 0 || pkg.maxStreamBytes < 0 {
 		s.maxTokenBuf = -1
 		s.maxElemText = -1
 		s.maxCapture = -1
 	} else if pkg.rawMaxPartBytes > 0 {
 		maxInt := int64(int(^uint(0) >> 1))
 		lim := pkg.rawMaxPartBytes
+		if lim > maxInt {
+			lim = maxInt
+		}
+		if int(lim) > 0 {
+			s.maxTokenBuf = int(lim)
+			s.maxElemText = int(lim)
+			s.maxCapture = int(lim)
+		}
+	} else if pkg.maxStreamBytes > 0 {
+		maxInt := int64(int(^uint(0) >> 1))
+		lim := pkg.maxStreamBytes
 		if lim > maxInt {
 			lim = maxInt
 		}
@@ -2122,6 +2133,13 @@ func (w *opcStreamWriter) validatePreservedXMLZipFile(zf *zip.File, partPath str
 	if maxDepth != 0 {
 		mceOpts = append(mceOpts, mceWithMaxDepth(maxDepth))
 	}
+	if explicitStream < 0 || (srcPkg != nil && srcPkg.rawMaxPartBytes < 0) {
+		mceOpts = append(mceOpts, mceWithMaxTokenBuf(-1))
+	} else if srcPkg != nil && srcPkg.rawMaxPartBytes > 0 {
+		mceOpts = append(mceOpts, mceWithMaxTokenBuf(srcPkg.rawMaxPartBytes))
+	} else if explicitStream > 0 {
+		mceOpts = append(mceOpts, mceWithMaxTokenBuf(explicitStream))
+	}
 	mr := newMCEXMLReader(rc, mceOpts...)
 	_, copyErr := io.Copy(io.Discard, mr)
 	closeErr := rc.Close()
@@ -2353,11 +2371,8 @@ func (w *opcStreamWriter) mergePreservedPartRels(srcPkg *opcPackage, partName st
 		if w.stripExternalLinks && isOPCExternalLinkRel(r) {
 			continue
 		}
-		if cleaned == "" && w.hasProps {
-			if matchRelType(r.Type, relTypeCoreProps) {
-				continue
-			}
-			if w.props.isZero() && (matchRelType(r.Type, relTypeExtProps) || matchRelType(r.Type, relTypeCustomProps)) {
+		if cleaned == "" && w.hasProps && w.props.isZero() {
+			if matchRelType(r.Type, relTypeCoreProps) || matchRelType(r.Type, relTypeExtProps) || matchRelType(r.Type, relTypeCustomProps) {
 				continue
 			}
 		}
@@ -2843,33 +2858,30 @@ func (w *opcStreamWriter) FinishContext(ctx context.Context) error {
 		}
 		if w.props.isZero() {
 			kept := w.rootRels[:0]
+			hasWrittenCoreRel := false
 			for _, r := range w.rootRels {
-				if !w.written["docprops/core.xml"] && matchRelType(r.Type, relTypeCoreProps) {
-					continue
-				}
-				if !w.written["docprops/app.xml"] && matchRelType(r.Type, relTypeExtProps) {
-					continue
-				}
-				if !w.written["docprops/custom.xml"] && matchRelType(r.Type, relTypeCustomProps) {
-					continue
+				if matchRelType(r.Type, relTypeCoreProps) || matchRelType(r.Type, relTypeExtProps) || matchRelType(r.Type, relTypeCustomProps) {
+					tgt := ""
+					if !strings.EqualFold(r.TargetMode, "External") && !isOPCEscapingPath(r.Target) {
+						tgt = normalizeOPCPartName(r.Target)
+					}
+					if tgt == "" || !w.written[tgt] {
+						continue
+					}
+					if matchRelType(r.Type, relTypeCoreProps) {
+						hasWrittenCoreRel = true
+					}
 				}
 				kept = append(kept, r)
 			}
 			w.rootRels = kept
-			hasCoreRel := false
-			for _, r := range w.rootRels {
-				if matchRelType(r.Type, relTypeCoreProps) {
-					hasCoreRel = true
-					break
+			if !hasWrittenCoreRel {
+				if !w.written["docprops/core.xml"] {
+					if err := w.AddPart("docProps/core.xml", ctCoreProps, buildCorePropsXML(w.props)); err != nil {
+						return fail(err)
+					}
 				}
-			}
-			if !w.written["docprops/core.xml"] {
-				if err := w.AddPart("docProps/core.xml", ctCoreProps, buildCorePropsXML(w.props)); err != nil {
-					return fail(err)
-				}
-				if !hasCoreRel {
-					w.rootRels = append(w.rootRels, opcRel{ID: nextRID(), Type: relTypeCoreProps, Target: "docProps/core.xml"})
-				}
+				w.rootRels = append(w.rootRels, opcRel{ID: nextRID(), Type: relTypeCoreProps, Target: "docProps/core.xml"})
 			}
 			w.rebuildRootRelIdx()
 		} else {
@@ -3311,6 +3323,7 @@ func (s *ooxmlStreamSink) FinishContext(ctx context.Context) (int64, error) {
 		MaxTotalBytes:      -1,
 		MaxStreamPartBytes: -1,
 		MaxRelsBytes:       -1,
+		MaxDepth:           -1,
 	}
 	detMod := s.cfg.effectiveDeterministicModTime()
 	if needsPost {

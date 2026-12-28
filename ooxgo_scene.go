@@ -89,8 +89,8 @@ const (
 	ColorGlyphCompositeSrcAtop ColorGlyphCompositeMode = 9
 	// ColorGlyphCompositeDestAtop 表示目标叠加于源不透明区域
 	ColorGlyphCompositeDestAtop ColorGlyphCompositeMode = 10
-	// ColorGlyphCompositeXor 表示源与目标异或合成
-	ColorGlyphCompositeXor ColorGlyphCompositeMode = 11
+	// ColorGlyphCompositeXOR 表示源与目标异或合成
+	ColorGlyphCompositeXOR ColorGlyphCompositeMode = 11
 	// ColorGlyphCompositePlus 表示线性相加合成
 	ColorGlyphCompositePlus ColorGlyphCompositeMode = 12
 	// ColorGlyphCompositeScreen 表示滤色混合
@@ -183,9 +183,9 @@ type SceneImageEffectOp struct {
 	Duotone              [2]gfxgo.Color
 	Color                *gfxgo.Color
 	ColorMatrix          *[20]float64
-	Hue                  float64
-	Sat                  float64
-	Lum                  float64
+	HSLHue               float64
+	HSLSaturation        float64
+	HSLLuminance         float64
 	Amount               float64
 	Radius               float64
 	Grow                 *bool
@@ -201,8 +201,8 @@ type SceneImageEffectOp struct {
 
 // SceneImageEffects 描述图片的颜色调节、透明色替换、双色调、现代调色、艺术滤镜与平铺参数
 type SceneImageEffects struct {
-	AlphaModFix           float64
-	HasAlphaMod           bool
+	AlphaModulateFixed    float64
+	HasAlphaModulate      bool
 	Luminance             float64
 	LuminanceContrast     float64
 	Grayscale             bool
@@ -217,20 +217,20 @@ type SceneImageEffects struct {
 	ColorMatrix           *[20]float64
 	HasTint               bool
 	TintHue               float64
-	TintAmt               float64
+	TintAmount            float64
 	HasHSL                bool
 	HSLHue                float64
-	HSLSat                float64
-	HSLLum                float64
+	HSLSaturation         float64
+	HSLLuminance          float64
 	BlurRadius            float64
 	BlurGrow              *bool
 	FillOverlayBlend      string
 	FillOverlayColor      *gfxgo.Color
 	HasAlphaBiLevel       bool
 	AlphaBiLevel          float64
-	AlphaInv              bool
-	HasAlphaRepl          bool
-	AlphaRepl             float64
+	AlphaInvert           bool
+	HasAlphaReplace       bool
+	AlphaReplace          float64
 	AlphaCeiling          bool
 	AlphaFloor            bool
 	Brightness            float64
@@ -238,12 +238,12 @@ type SceneImageEffects struct {
 	HasBrightnessContrast bool
 	HasSaturation         bool
 	Saturation            float64
-	HasColorTemp          bool
-	ColorTemp             float64
+	HasColorTemperature   bool
+	ColorTemperature      float64
 	HasSharpenSoften      bool
 	SharpenSoften         float64
-	HasBgRemoval          bool
-	BgRemovalRect         gfxgo.Rect
+	HasBackgroundRemoval  bool
+	BackgroundRemovalRect gfxgo.Rect
 	ArtisticEffect        string
 	ArtisticTransparency  float64
 	ArtisticRadius        float64
@@ -262,39 +262,39 @@ type SceneImageEffects struct {
 
 // SceneEffect 描述单个阴影、发光、柔边、倒影或模糊视觉效果参数
 type SceneEffect struct {
-	Blur         float64
-	Dist         float64
-	Dir          float64
-	Radius       float64
-	Color        gfxgo.Color
-	ScaleX       float64
-	ScaleY       float64
-	SkewX        float64
-	SkewY        float64
-	Align        string
-	Preset       string
-	StartAlpha   float64
-	EndAlpha     float64
-	StartPos     float64
-	EndPos       float64
-	HasEndPos    bool
-	FadeDir      float64
-	RotWithShape *bool
-	Grow         *bool
+	Blur            float64
+	Distance        float64
+	Direction       float64
+	Radius          float64
+	Color           gfxgo.Color
+	ScaleX          float64
+	ScaleY          float64
+	SkewX           float64
+	SkewY           float64
+	Align           string
+	Preset          string
+	StartAlpha      float64
+	EndAlpha        float64
+	StartPosition   float64
+	EndPosition     float64
+	HasEndPosition  bool
+	FadeDirection   float64
+	RotateWithShape *bool
+	Grow            *bool
 }
 
 // SceneEffectOp 描述<a:effectDag>中按声明顺序执行的扩展色彩、混合或轮廓滤镜节点
 type SceneEffectOp struct {
-	Kind     string
-	Blend    string
-	Color    *gfxgo.Color
-	Radius   float64
-	Hue      float64
-	Sat      float64
-	Lum      float64
-	Bright   float64
-	Contrast float64
-	Amount   float64
+	Kind       string
+	Blend      string
+	Color      *gfxgo.Color
+	Radius     float64
+	Hue        float64
+	Saturation float64
+	Luminance  float64
+	Brightness float64
+	Contrast   float64
+	Amount     float64
 }
 
 // SceneEffects 描述图元或合成组挂载的视觉效果集合
@@ -310,36 +310,36 @@ type SceneEffects struct {
 
 // ScenePaint 描述纯色、线性渐变、径向渐变、扫描渐变、路径渐变、图案与图片画刷
 type ScenePaint struct {
-	Kind         ScenePaintKind
-	Color        gfxgo.Color
-	BgColor      gfxgo.Color
-	Start        gfxgo.Point
-	End          gfxgo.Point
-	StartRadius  float64
-	Radius       float64
-	StartAngle   float64
-	EndAngle     float64
-	Spread       gfxgo.SpreadMode
-	Stops        []SceneGradientStop
-	Bounds       gfxgo.Rect
-	FillToRect   [4]float64
-	TileRect     gfxgo.Rect
-	GradFlip     string
-	PathType     string
-	Pattern      string
-	ImageData    []byte
-	ImageFormat  string
-	Tile         bool
-	TileScaleX   float64
-	TileScaleY   float64
-	TileOffsetX  float64
-	TileOffsetY  float64
-	TileFlip     string
-	TileAlign    string
-	Crop         gfxgo.Rect
-	ImageEffects *SceneImageEffects
-	RotWithShape *bool
-	Homography   *gfxgo.Matrix
+	Kind            ScenePaintKind
+	Color           gfxgo.Color
+	BackgroundColor gfxgo.Color
+	Start           gfxgo.Point
+	End             gfxgo.Point
+	StartRadius     float64
+	Radius          float64
+	StartAngle      float64
+	EndAngle        float64
+	Spread          gfxgo.SpreadMode
+	Stops           []SceneGradientStop
+	Bounds          gfxgo.Rect
+	FillToRect      [4]float64
+	TileRect        gfxgo.Rect
+	GradFlip        string
+	PathType        string
+	Pattern         string
+	ImageData       []byte
+	ImageFormat     string
+	Tile            bool
+	TileScaleX      float64
+	TileScaleY      float64
+	TileOffsetX     float64
+	TileOffsetY     float64
+	TileFlip        string
+	TileAlign       string
+	Crop            gfxgo.Rect
+	ImageEffects    *SceneImageEffects
+	RotateWithShape *bool
+	Homography      *gfxgo.Matrix
 }
 
 // SceneLineEnd 描述矢量描边起止端点的箭头类型与宽高档位
@@ -702,10 +702,10 @@ func SweepScenePaint(center gfxgo.Point, startAngle, endAngle float64, stops []S
 // 返回: ScenePaint 预置图案场景画刷
 func PatternScenePaint(pattern string, fg, bg gfxgo.Color) ScenePaint {
 	return ScenePaint{
-		Kind:    ScenePaintPattern,
-		Pattern: pattern,
-		Color:   fg,
-		BgColor: bg,
+		Kind:            ScenePaintPattern,
+		Pattern:         pattern,
+		Color:           fg,
+		BackgroundColor: bg,
 	}
 }
 
@@ -785,7 +785,7 @@ func dmlFillToScenePaint(fill dmlFill, bounds gfxgo.Rect, theme *themeData, clrM
 	applyRotFlag := func(p ScenePaint) ScenePaint {
 		if fill.HasRotWithShape && p.Kind != ScenePaintNone && p.Kind != ScenePaintSolid {
 			rw := fill.RotWithShape
-			p.RotWithShape = &rw
+			p.RotateWithShape = &rw
 		}
 		return p
 	}
@@ -1018,8 +1018,8 @@ func dmlBlipEffectsToSceneImageEffects(fill dmlFill, theme *themeData, clrMap ma
 		return nil
 	}
 	eff := &SceneImageEffects{
-		AlphaModFix:           be.AlphaModFix,
-		HasAlphaMod:           be.HasAlphaMod,
+		AlphaModulateFixed:    be.AlphaModFix,
+		HasAlphaModulate:      be.HasAlphaMod,
 		Luminance:             be.LumBright,
 		LuminanceContrast:     be.LumContrast,
 		Grayscale:             be.Grayscale,
@@ -1027,17 +1027,17 @@ func dmlBlipEffectsToSceneImageEffects(fill dmlFill, theme *themeData, clrMap ma
 		HasBiLevel:            be.HasBiLevel,
 		HasTint:               be.HasTint,
 		TintHue:               be.TintHue,
-		TintAmt:               be.TintAmt,
+		TintAmount:            be.TintAmt,
 		HasHSL:                be.HasHSL,
 		HSLHue:                be.HSLHue,
-		HSLSat:                be.HSLSat,
-		HSLLum:                be.HSLLum,
+		HSLSaturation:         be.HSLSat,
+		HSLLuminance:          be.HSLLum,
 		BlurRadius:            be.BlurRad,
 		HasAlphaBiLevel:       be.HasAlphaBiLevel,
 		AlphaBiLevel:          be.AlphaBiLevel,
-		AlphaInv:              be.AlphaInv,
-		HasAlphaRepl:          be.HasAlphaRepl,
-		AlphaRepl:             be.AlphaRepl,
+		AlphaInvert:           be.AlphaInv,
+		HasAlphaReplace:       be.HasAlphaRepl,
+		AlphaReplace:          be.AlphaRepl,
 		AlphaCeiling:          be.AlphaCeiling,
 		AlphaFloor:            be.AlphaFloor,
 		Brightness:            be.BrightContrastB,
@@ -1045,12 +1045,12 @@ func dmlBlipEffectsToSceneImageEffects(fill dmlFill, theme *themeData, clrMap ma
 		HasBrightnessContrast: be.HasBrightContrast,
 		HasSaturation:         be.HasSaturation,
 		Saturation:            be.Saturation,
-		HasColorTemp:          be.HasColorTemp,
-		ColorTemp:             be.ColorTemp,
+		HasColorTemperature:   be.HasColorTemp,
+		ColorTemperature:      be.ColorTemp,
 		HasSharpenSoften:      be.HasSharpenSoften,
 		SharpenSoften:         be.SharpenSoften,
-		HasBgRemoval:          be.HasBgRemoval,
-		BgRemovalRect:         dmlSrcRectToCrop(be.BgRemovalRect),
+		HasBackgroundRemoval:  be.HasBgRemoval,
+		BackgroundRemovalRect: dmlSrcRectToCrop(be.BgRemovalRect),
 		ArtisticEffect:        be.ArtisticEffect,
 		ArtisticTransparency:  be.ArtisticTrans,
 		ArtisticRadius:        be.ArtisticRadius,
@@ -1105,9 +1105,9 @@ func dmlBlipEffectsToSceneImageEffects(fill dmlFill, theme *themeData, clrMap ma
 				Luminance:            rawOp.Luminance,
 				Contrast:             rawOp.Contrast,
 				Threshold:            rawOp.Threshold,
-				Hue:                  rawOp.Hue,
-				Sat:                  rawOp.Sat,
-				Lum:                  rawOp.Lum,
+				HSLHue:               rawOp.Hue,
+				HSLSaturation:        rawOp.Sat,
+				HSLLuminance:         rawOp.Lum,
 				Amount:               rawOp.Amount,
 				Radius:               rawOp.Radius,
 				Blend:                rawOp.Blend,
@@ -1176,19 +1176,19 @@ func dmlEffectsToSceneEffects(eff dmlEffects, theme *themeData, clrMap map[strin
 			sy = 1
 		}
 		sh := &SceneEffect{
-			Blur:   eff.OuterShadow.BlurRad,
-			Dist:   eff.OuterShadow.Dist,
-			Dir:    eff.OuterShadow.Dir,
-			Color:  c,
-			ScaleX: sx,
-			ScaleY: sy,
-			SkewX:  eff.OuterShadow.KX,
-			SkewY:  eff.OuterShadow.KY,
-			Align:  eff.OuterShadow.Align,
+			Blur:      eff.OuterShadow.BlurRad,
+			Distance:  eff.OuterShadow.Dist,
+			Direction: eff.OuterShadow.Dir,
+			Color:     c,
+			ScaleX:    sx,
+			ScaleY:    sy,
+			SkewX:     eff.OuterShadow.KX,
+			SkewY:     eff.OuterShadow.KY,
+			Align:     eff.OuterShadow.Align,
 		}
 		if eff.OuterShadow.HasRotWithShape {
 			rw := eff.OuterShadow.RotWithShape
-			sh.RotWithShape = &rw
+			sh.RotateWithShape = &rw
 		}
 		out.OuterShadow = sh
 	} else if eff.PrstShadow.Has {
@@ -1201,13 +1201,13 @@ func dmlEffectsToSceneEffects(eff dmlEffects, theme *themeData, clrMap map[strin
 			blur = 3.0
 		}
 		out.OuterShadow = &SceneEffect{
-			Blur:   blur,
-			Dist:   eff.PrstShadow.Dist,
-			Dir:    eff.PrstShadow.Dir,
-			Color:  c,
-			ScaleX: 1,
-			ScaleY: 1,
-			Preset: eff.PrstShadow.Prst,
+			Blur:      blur,
+			Distance:  eff.PrstShadow.Dist,
+			Direction: eff.PrstShadow.Dir,
+			Color:     c,
+			ScaleX:    1,
+			ScaleY:    1,
+			Preset:    eff.PrstShadow.Prst,
 		}
 	}
 	if eff.InnerShadow.Has {
@@ -1216,10 +1216,10 @@ func dmlEffectsToSceneEffects(eff dmlEffects, theme *themeData, clrMap map[strin
 			c = gfxgo.Color{R: 0, G: 0, B: 0, A: 0.5}
 		}
 		out.InnerShadow = &SceneEffect{
-			Blur:  eff.InnerShadow.BlurRad,
-			Dist:  eff.InnerShadow.Dist,
-			Dir:   eff.InnerShadow.Dir,
-			Color: c,
+			Blur:      eff.InnerShadow.BlurRad,
+			Distance:  eff.InnerShadow.Dist,
+			Direction: eff.InnerShadow.Dir,
+			Color:     c,
 		}
 	}
 	if eff.Glow.Has && eff.Glow.Rad > 0 {
@@ -1249,24 +1249,24 @@ func dmlEffectsToSceneEffects(eff dmlEffects, theme *themeData, clrMap map[strin
 			endPos = 1
 		}
 		rf := &SceneEffect{
-			Blur:       eff.Reflection.BlurRad,
-			Dist:       eff.Reflection.Dist,
-			Dir:        eff.Reflection.Dir,
-			StartAlpha: eff.Reflection.StA,
-			EndAlpha:   eff.Reflection.EndA,
-			StartPos:   eff.Reflection.StPos,
-			EndPos:     endPos,
-			HasEndPos:  eff.Reflection.HasEndPos,
-			FadeDir:    eff.Reflection.FadeDir,
-			ScaleX:     sx,
-			ScaleY:     sy,
-			SkewX:      eff.Reflection.KX,
-			SkewY:      eff.Reflection.KY,
-			Align:      eff.Reflection.Align,
+			Blur:           eff.Reflection.BlurRad,
+			Distance:       eff.Reflection.Dist,
+			Direction:      eff.Reflection.Dir,
+			StartAlpha:     eff.Reflection.StA,
+			EndAlpha:       eff.Reflection.EndA,
+			StartPosition:  eff.Reflection.StPos,
+			EndPosition:    endPos,
+			HasEndPosition: eff.Reflection.HasEndPos,
+			FadeDirection:  eff.Reflection.FadeDir,
+			ScaleX:         sx,
+			ScaleY:         sy,
+			SkewX:          eff.Reflection.KX,
+			SkewY:          eff.Reflection.KY,
+			Align:          eff.Reflection.Align,
 		}
 		if eff.Reflection.HasRotWithShape {
 			rw := eff.Reflection.RotWithShape
-			rf.RotWithShape = &rw
+			rf.RotateWithShape = &rw
 		}
 		out.Reflection = rf
 	}
@@ -1282,15 +1282,15 @@ func dmlEffectsToSceneEffects(eff dmlEffects, theme *themeData, clrMap map[strin
 		ops := make([]SceneEffectOp, 0, len(eff.DAGOps))
 		for _, op := range eff.DAGOps {
 			so := SceneEffectOp{
-				Kind:     op.Kind,
-				Blend:    op.Blend,
-				Radius:   op.Radius,
-				Hue:      op.Hue,
-				Sat:      op.Sat,
-				Lum:      op.Lum,
-				Bright:   op.Bright,
-				Contrast: op.Contrast,
-				Amount:   op.Amount,
+				Kind:       op.Kind,
+				Blend:      op.Blend,
+				Radius:     op.Radius,
+				Hue:        op.Hue,
+				Saturation: op.Sat,
+				Luminance:  op.Lum,
+				Brightness: op.Bright,
+				Contrast:   op.Contrast,
+				Amount:     op.Amount,
 			}
 			if op.Color.Kind != dmlColorNone {
 				if c, ok := theme.resolveColor(op.Color, clrMap, phColor); ok {
@@ -1415,7 +1415,7 @@ func applyGeomPartFillMode(paint ScenePaint, mode string) ScenePaint {
 		}
 	case ScenePaintPattern:
 		out.Color = adjustColorForGeomFillMode(paint.Color, mode)
-		out.BgColor = adjustColorForGeomFillMode(paint.BgColor, mode)
+		out.BackgroundColor = adjustColorForGeomFillMode(paint.BackgroundColor, mode)
 	}
 	return out
 }
@@ -1861,9 +1861,9 @@ func cloneSceneEffectPtr(e *SceneEffect) *SceneEffect {
 		return nil
 	}
 	cp := *e
-	if e.RotWithShape != nil {
-		v := *e.RotWithShape
-		cp.RotWithShape = &v
+	if e.RotateWithShape != nil {
+		v := *e.RotateWithShape
+		cp.RotateWithShape = &v
 	}
 	if e.Grow != nil {
 		v := *e.Grow
@@ -1885,9 +1885,9 @@ func cloneScenePaint(p ScenePaint) ScenePaint {
 		p.ImageData = bytes.Clone(p.ImageData)
 	}
 	p.ImageEffects = cloneSceneImageEffectsPtr(p.ImageEffects)
-	if p.RotWithShape != nil {
-		v := *p.RotWithShape
-		p.RotWithShape = &v
+	if p.RotateWithShape != nil {
+		v := *p.RotateWithShape
+		p.RotateWithShape = &v
 	}
 	if p.Homography != nil {
 		m := *p.Homography

@@ -24,6 +24,8 @@ import (
 	"math"
 	"strconv"
 	"strings"
+
+	baseimg "github.com/xiaoqidun/ooxgo/internal/base/image"
 )
 
 // 彩色字形解析安全上限与COLR画刷类型常量
@@ -2535,10 +2537,16 @@ func (s *sbixStrike) lookup(gid uint16, depth int) ([]byte, string, ColorGlyphMe
 			OriginY:      origY,
 			IsOriginOnly: true,
 		}
-		if w, h, ok := parsePNGDimensions(payload); ok && s.ppem > 0 {
-			m.Width = float64(w)
-			m.Height = float64(h)
-			m.HasMetrics = true
+		if s.ppem > 0 {
+			if w, h, ok := parsePNGDimensions(payload); ok {
+				m.Width = float64(w)
+				m.Height = float64(h)
+				m.HasMetrics = true
+			} else if info, err := baseimg.Probe(payload); err == nil && info.Width > 0 && info.Height > 0 {
+				m.Width = float64(info.Width)
+				m.Height = float64(info.Height)
+				m.HasMetrics = true
+			}
 		}
 		return payload, gtype, m, true
 	}

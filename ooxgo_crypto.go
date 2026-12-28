@@ -51,7 +51,6 @@ import (
 const (
 	offCryptoDefaultSpinCount    = 100000
 	offCryptoMaxSpinCount        = 10000000
-	offCryptoMaxCertEncryptors   = 256
 	offCryptoMaxEncInfoSize      = int64(16 << 20)
 	offCryptoSegmentSize         = 4096
 	offCryptoCacheSlots          = 16
@@ -332,16 +331,16 @@ func newSealedSecret(raw []byte) *sealedSecret {
 }
 
 // DetectEncryption 探测输入流是否经MS-OFFCRYPTO加密并在加密时返回完整加密方式元数据（未加密返回nil,nil，IRM返回ErrIRMProtected）
-// 入参: r 随机读取器, size 输入字节总长度
+// 入参: r 随机读取器, size 输入字节总长度, limits 可选容器安全限额配置
 // 返回: *EncryptionInfo 加密元数据（未加密时为nil）, error 探测、IRM或不支持加密格式错误
-func DetectEncryption(r io.ReaderAt, size int64) (*EncryptionInfo, error) {
-	return DetectEncryptionContext(context.Background(), r, size)
+func DetectEncryption(r io.ReaderAt, size int64, limits ...ContainerLimits) (*EncryptionInfo, error) {
+	return DetectEncryptionContext(context.Background(), r, size, limits...)
 }
 
 // DetectEncryptionContext 携带上下文探测输入流是否经MS-OFFCRYPTO加密并返回口令/证书加密元数据
-// 入参: ctx 取消上下文, r 随机读取器, size 输入字节总长度
+// 入参: ctx 取消上下文, r 随机读取器, size 输入字节总长度, limits 可选容器安全限额配置
 // 返回: *EncryptionInfo 加密元数据（未加密时为nil）, error 探测、IRM、取消或参数错误
-func DetectEncryptionContext(ctx context.Context, r io.ReaderAt, size int64) (*EncryptionInfo, error) {
+func DetectEncryptionContext(ctx context.Context, r io.ReaderAt, size int64, limits ...ContainerLimits) (*EncryptionInfo, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -357,6 +356,10 @@ func DetectEncryptionContext(ctx context.Context, r io.ReaderAt, size int64) (*E
 	if size < 512 {
 		return nil, nil
 	}
+	var lim ContainerLimits
+	if len(limits) > 0 {
+		lim = limits[0]
+	}
 	var sig [8]byte
 	if n, err := r.ReadAt(sig[:], 0); err != nil && !(errors.Is(err, io.EOF) && n == len(sig)) {
 		return nil, err
@@ -369,14 +372,23 @@ func DetectEncryptionContext(ctx context.Context, r io.ReaderAt, size int64) (*E
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	cfb, err := openCFB(r, size)
+	cfb, err := openCFBContextWithLimits(ctx, r, size, lim)
 	if err != nil {
 		if errors.Is(err, ErrLimitExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
 		}
 		return nil, fmt.Errorf("%w: %w", ErrUnsupportedFormat, err)
 	}
-	if irmInfo, isIRM, ierr := detectIRMCFBContext(ctx, cfb); ierr != nil {
+	if maxEntries := resolveCFBMaxEntries(lim); maxEntries > 0 && len(cfb.byName) > maxEntries {
+		return nil, fmt.Errorf("%w: cfb stream count %d exceeds limit %d", ErrLimitExceeded, len(cfb.byName), maxEntries)
+	}
+	irmMaxScan := int64(0)
+	if lim.MaxPartBytes < 0 {
+		irmMaxScan = -1
+	} else if lim.MaxPartBytes > 0 {
+		irmMaxScan = lim.MaxPartBytes
+	}
+	if irmInfo, isIRM, ierr := detectIRMCFBContext(ctx, cfb, irmMaxScan); ierr != nil {
 		return nil, ierr
 	} else if isIRM {
 		return nil, &irmProtectedError{info: irmInfo}
@@ -387,7 +399,14 @@ func DetectEncryptionContext(ctx context.Context, r io.ReaderAt, size int64) (*E
 	if _, hasPkg := cfb.lookupStream("EncryptedPackage"); !hasPkg {
 		return nil, nil
 	}
-	encInfo, err := cfb.readStreamLimited("EncryptionInfo", offCryptoMaxEncInfoSize)
+	encInfoLimit := resolveSubPartLimit(lim.MaxPartBytes, offCryptoMaxEncInfoSize)
+	if lim.MaxReaderMemoryBytes > 0 && (encInfoLimit == 0 || lim.MaxReaderMemoryBytes < encInfoLimit) {
+		encInfoLimit = lim.MaxReaderMemoryBytes
+	}
+	if encInfoLimit <= 0 {
+		encInfoLimit = math.MaxInt64
+	}
+	encInfo, err := cfb.readStreamLimited("EncryptionInfo", encInfoLimit)
 	if err != nil {
 		if errors.Is(err, ErrLimitExceeded) {
 			return nil, err
@@ -398,17 +417,17 @@ func DetectEncryptionContext(ctx context.Context, r io.ReaderAt, size int64) (*E
 }
 
 // DetectEncryptionBytes 探测字节切片是否经MS-OFFCRYPTO加密并返回加密元数据（未加密返回nil,nil，IRM返回ErrIRMProtected）
-// 入参: data 文档原始字节切片
+// 入参: data 文档原始字节切片, limits 可选容器安全限额配置
 // 返回: *EncryptionInfo 加密元数据（未加密时为nil）, error 探测、IRM或不支持加密格式错误
-func DetectEncryptionBytes(data []byte) (*EncryptionInfo, error) {
-	return DetectEncryptionBytesContext(context.Background(), data)
+func DetectEncryptionBytes(data []byte, limits ...ContainerLimits) (*EncryptionInfo, error) {
+	return DetectEncryptionBytesContext(context.Background(), data, limits...)
 }
 
 // DetectEncryptionBytesContext 携带上下文探测字节切片是否经MS-OFFCRYPTO加密并返回加密元数据
-// 入参: ctx 取消上下文, data 文档原始字节切片
+// 入参: ctx 取消上下文, data 文档原始字节切片, limits 可选容器安全限额配置
 // 返回: *EncryptionInfo 加密元数据（未加密时为nil）, error 探测、IRM、取消或参数错误
-func DetectEncryptionBytesContext(ctx context.Context, data []byte) (*EncryptionInfo, error) {
-	return DetectEncryptionContext(ctx, bytes.NewReader(data), int64(len(data)))
+func DetectEncryptionBytesContext(ctx context.Context, data []byte, limits ...ContainerLimits) (*EncryptionInfo, error) {
+	return DetectEncryptionContext(ctx, bytes.NewReader(data), int64(len(data)), limits...)
 }
 
 // readAtExact 从随机读取器精确读取填满buf并容忍读满末尾时同时返回io.EOF
@@ -450,84 +469,65 @@ func parseEncryptionInfoStream(encInfo []byte) (*EncryptionInfo, error) {
 		if !isSupportedAgileCipher(cipherAlg, chaining, doc.KeyData.KeyBits, doc.KeyData.BlockSize) {
 			return nil, ErrUnsupportedFormat
 		}
-		kdSalt, err := base64.StdEncoding.DecodeString(strings.TrimSpace(doc.KeyData.SaltValue))
+		kdSalt, err := decodeBase64Flexible(doc.KeyData.SaltValue)
 		if err != nil || len(kdSalt) == 0 {
 			return nil, ErrUnsupportedFormat
 		}
-		if doc.DataIntegrity != nil {
-			if rawKey := strings.TrimSpace(doc.DataIntegrity.EncryptedHmacKey); rawKey != "" {
-				decKey, derr := base64.StdEncoding.DecodeString(rawKey)
-				if derr != nil || len(decKey) == 0 || len(decKey)%doc.KeyData.BlockSize != 0 {
-					return nil, ErrUnsupportedFormat
-				}
-			}
-			if rawVal := strings.TrimSpace(doc.DataIntegrity.EncryptedHmacValue); rawVal != "" {
-				decVal, derr := base64.StdEncoding.DecodeString(rawVal)
-				if derr != nil || len(decVal) == 0 || len(decVal)%doc.KeyData.BlockSize != 0 {
-					return nil, ErrUnsupportedFormat
-				}
-			}
-		}
-		var pwEncryptor *agileEncryptedKeyXML
+		pwValid := false
+		spinCount := 0
 		certCount := 0
 		for i := range doc.KeyEncryptors {
 			ke := doc.KeyEncryptors[i].EncryptedKey
 			if ke == nil {
 				continue
 			}
-			if doc.KeyEncryptors[i].URI == offCryptoPasswordURI && pwEncryptor == nil {
-				pwEncryptor = ke
-			} else if doc.KeyEncryptors[i].URI == offCryptoCertURI {
-				certCount++
-				if certCount > offCryptoMaxCertEncryptors {
-					return nil, ErrUnsupportedFormat
+			if doc.KeyEncryptors[i].URI == offCryptoPasswordURI && !pwValid {
+				if ke.SpinCount < 0 || ke.SpinCount > offCryptoMaxSpinCount {
+					continue
 				}
+				if _, _, herr := offCryptoHashFunc(ke.HashAlgorithm); herr != nil {
+					continue
+				}
+				if !isSupportedAgileCipher(ke.CipherAlgorithm, strings.TrimSpace(ke.CipherChaining), ke.KeyBits, ke.BlockSize) {
+					continue
+				}
+				keSalt, serr := decodeBase64Flexible(ke.SaltValue)
+				if serr != nil || len(keSalt) == 0 {
+					continue
+				}
+				encVHI, err1 := decodeBase64Flexible(ke.EncryptedVerifierHashInput)
+				encVHV, err2 := decodeBase64Flexible(ke.EncryptedVerifierHashValue)
+				encEKV, err3 := decodeBase64Flexible(ke.EncryptedKeyValue)
+				bs := ke.BlockSize
+				if err1 != nil || err2 != nil || err3 != nil || len(encVHI) == 0 || len(encVHV) == 0 || len(encEKV) == 0 || len(encVHI)%bs != 0 || len(encVHV)%bs != 0 || len(encEKV)%bs != 0 {
+					continue
+				}
+				pwValid = true
+				spinCount = int(ke.SpinCount)
+			} else if doc.KeyEncryptors[i].URI == offCryptoCertURI {
 				encKeyBytes, kerr := decodeBase64Flexible(ke.EncryptedKeyValue)
 				if kerr != nil || len(encKeyBytes) == 0 {
-					return nil, ErrUnsupportedFormat
+					continue
 				}
 				hasCertDER := false
-				if ke.X509Certificate != nil {
+				if ke.X509Certificate != nil && strings.TrimSpace(*ke.X509Certificate) != "" {
 					certDER, cerr := decodeBase64Flexible(*ke.X509Certificate)
 					if cerr != nil || len(certDER) == 0 {
-						return nil, ErrUnsupportedFormat
+						continue
 					}
 					hasCertDER = true
 				}
-				if ke.CertVerifier != nil {
+				if ke.CertVerifier != nil && strings.TrimSpace(*ke.CertVerifier) != "" {
 					cv, verr := decodeBase64Flexible(*ke.CertVerifier)
 					if verr != nil || len(cv) == 0 || !hasCertDER {
-						return nil, ErrUnsupportedFormat
+						continue
 					}
 				}
+				certCount++
 			}
 		}
-		if pwEncryptor == nil && certCount == 0 {
+		if !pwValid && certCount == 0 {
 			return nil, ErrUnsupportedFormat
-		}
-		spinCount := 0
-		if pwEncryptor != nil {
-			if pwEncryptor.SpinCount < 0 || pwEncryptor.SpinCount > offCryptoMaxSpinCount {
-				return nil, ErrUnsupportedFormat
-			}
-			if _, _, err := offCryptoHashFunc(pwEncryptor.HashAlgorithm); err != nil {
-				return nil, err
-			}
-			if !isSupportedAgileCipher(pwEncryptor.CipherAlgorithm, strings.TrimSpace(pwEncryptor.CipherChaining), pwEncryptor.KeyBits, pwEncryptor.BlockSize) {
-				return nil, ErrUnsupportedFormat
-			}
-			keSalt, serr := base64.StdEncoding.DecodeString(strings.TrimSpace(pwEncryptor.SaltValue))
-			if serr != nil || len(keSalt) == 0 {
-				return nil, ErrUnsupportedFormat
-			}
-			encVHI, err1 := base64.StdEncoding.DecodeString(strings.TrimSpace(pwEncryptor.EncryptedVerifierHashInput))
-			encVHV, err2 := base64.StdEncoding.DecodeString(strings.TrimSpace(pwEncryptor.EncryptedVerifierHashValue))
-			encEKV, err3 := base64.StdEncoding.DecodeString(strings.TrimSpace(pwEncryptor.EncryptedKeyValue))
-			bs := pwEncryptor.BlockSize
-			if err1 != nil || err2 != nil || err3 != nil || len(encVHI) == 0 || len(encVHV) == 0 || len(encEKV) == 0 || len(encVHI)%bs != 0 || len(encVHV)%bs != 0 || len(encEKV)%bs != 0 {
-				return nil, ErrUnsupportedFormat
-			}
-			spinCount = int(pwEncryptor.SpinCount)
 		}
 		return &EncryptionInfo{
 			Mode:                 "agile",
@@ -536,7 +536,7 @@ func parseEncryptionInfoStream(encInfo []byte) (*EncryptionInfo, error) {
 			Hash:                 hashAlg,
 			KeyBits:              doc.KeyData.KeyBits,
 			SpinCount:            spinCount,
-			PasswordProtected:    pwEncryptor != nil,
+			PasswordProtected:    pwValid,
 			CertificateProtected: certCount > 0,
 		}, nil
 	case (major == 2 || major == 3 || major == 4) && minor == 2:
@@ -785,14 +785,14 @@ func EncryptBytesContext(ctx context.Context, data []byte, opts EncryptionOption
 // DecryptStream 直接对密文或明文OOXML流执行无DOM往返流式解密（未加密时原样透传并返回nil元数据）
 // 入参: dst 解密明文输出流, src 源文档随机读取器, size 源文档字节总长度, opts 可选解密配置项
 // 返回: *EncryptionInfo 已解密文档的加密元数据（未加密为nil）, error 参数、解密、限额、校验或IRM错误
-func DecryptStream(dst io.Writer, src io.ReaderAt, size int64, opts ...ReaderOption) (*EncryptionInfo, error) {
+func DecryptStream(dst io.Writer, src io.ReaderAt, size int64, opts ...ReadOption) (*EncryptionInfo, error) {
 	return DecryptStreamContext(context.Background(), dst, src, size, opts...)
 }
 
 // DecryptStreamContext 携带上下文直接对密文或明文OOXML流执行无DOM往返流式解密（未加密时原样透传并返回nil元数据）
 // 入参: ctx 取消上下文, dst 解密明文输出流, src 源文档随机读取器, size 源文档字节总长度, opts 可选解密配置项
 // 返回: *EncryptionInfo 已解密文档的加密元数据（未加密为nil）, error 参数、解密、限额、校验、IRM或取消错误
-func DecryptStreamContext(ctx context.Context, dst io.Writer, src io.ReaderAt, size int64, opts ...ReaderOption) (*EncryptionInfo, error) {
+func DecryptStreamContext(ctx context.Context, dst io.Writer, src io.ReaderAt, size int64, opts ...ReadOption) (*EncryptionInfo, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -880,14 +880,14 @@ func DecryptStreamContext(ctx context.Context, dst io.Writer, src io.ReaderAt, s
 // DecryptBytes 直接对密文或明文OOXML字节切片执行解密并返回明文字节切片与加密元数据（未加密原样返回副本且元数据为nil）
 // 入参: data 源文档字节切片, opts 可选解密配置项
 // 返回: []byte 解密后的明文字节切片, *EncryptionInfo 已解密文档加密元数据（未加密为nil）, error 解密、限额、校验或IRM错误
-func DecryptBytes(data []byte, opts ...ReaderOption) ([]byte, *EncryptionInfo, error) {
+func DecryptBytes(data []byte, opts ...ReadOption) ([]byte, *EncryptionInfo, error) {
 	return DecryptBytesContext(context.Background(), data, opts...)
 }
 
 // DecryptBytesContext 携带上下文直接对密文或明文OOXML字节切片执行解密并返回明文字节切片与加密元数据
 // 入参: ctx 取消上下文, data 源文档字节切片, opts 可选解密配置项
 // 返回: []byte 解密后的明文字节切片, *EncryptionInfo 已解密文档加密元数据（未加密为nil）, error 解密、限额、校验、IRM或取消错误
-func DecryptBytesContext(ctx context.Context, data []byte, opts ...ReaderOption) ([]byte, *EncryptionInfo, error) {
+func DecryptBytesContext(ctx context.Context, data []byte, opts ...ReadOption) ([]byte, *EncryptionInfo, error) {
 	var out bytes.Buffer
 	info, err := DecryptStreamContext(ctx, &out, bytes.NewReader(data), int64(len(data)), opts...)
 	if err != nil {
@@ -897,16 +897,16 @@ func DecryptBytesContext(ctx context.Context, data []byte, opts ...ReaderOption)
 }
 
 // DetectIRM 探测输入流是否为受信息权限管理(IRM/DRM)保护的MS-CFB文档并提取元数据
-// 入参: r 随机读取器, size 输入字节总长度
+// 入参: r 随机读取器, size 输入字节总长度, limits 可选容器安全限额配置
 // 返回: *IRMInfo IRM元数据（非IRM文档返回nil）, error 读取、参数、限额或解析错误
-func DetectIRM(r io.ReaderAt, size int64) (*IRMInfo, error) {
-	return DetectIRMContext(context.Background(), r, size)
+func DetectIRM(r io.ReaderAt, size int64, limits ...ContainerLimits) (*IRMInfo, error) {
+	return DetectIRMContext(context.Background(), r, size, limits...)
 }
 
 // DetectIRMContext 携带上下文探测输入流是否为受信息权限管理(IRM/DRM)保护的MS-CFB文档并提取元数据
-// 入参: ctx 取消上下文, r 随机读取器, size 输入字节总长度
+// 入参: ctx 取消上下文, r 随机读取器, size 输入字节总长度, limits 可选容器安全限额配置
 // 返回: *IRMInfo IRM元数据（非IRM文档返回nil）, error 读取、参数、限额、取消或解析错误
-func DetectIRMContext(ctx context.Context, r io.ReaderAt, size int64) (*IRMInfo, error) {
+func DetectIRMContext(ctx context.Context, r io.ReaderAt, size int64, limits ...ContainerLimits) (*IRMInfo, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -922,6 +922,10 @@ func DetectIRMContext(ctx context.Context, r io.ReaderAt, size int64) (*IRMInfo,
 	if size < 512 {
 		return nil, nil
 	}
+	var lim ContainerLimits
+	if len(limits) > 0 {
+		lim = limits[0]
+	}
 	var sig [8]byte
 	if n, err := r.ReadAt(sig[:], 0); err != nil && !(errors.Is(err, io.EOF) && n == len(sig)) {
 		return nil, err
@@ -934,14 +938,23 @@ func DetectIRMContext(ctx context.Context, r io.ReaderAt, size int64) (*IRMInfo,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	cfb, err := openCFB(r, size)
+	cfb, err := openCFBContextWithLimits(ctx, r, size, lim)
 	if err != nil {
 		if errors.Is(err, ErrLimitExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
 		}
 		return nil, fmt.Errorf("%w: %w", ErrUnsupportedFormat, err)
 	}
-	info, ok, derr := detectIRMCFBContext(ctx, cfb)
+	if maxEntries := resolveCFBMaxEntries(lim); maxEntries > 0 && len(cfb.byName) > maxEntries {
+		return nil, fmt.Errorf("%w: cfb stream count %d exceeds limit %d", ErrLimitExceeded, len(cfb.byName), maxEntries)
+	}
+	irmMaxScan := int64(0)
+	if lim.MaxPartBytes < 0 {
+		irmMaxScan = -1
+	} else if lim.MaxPartBytes > 0 {
+		irmMaxScan = lim.MaxPartBytes
+	}
+	info, ok, derr := detectIRMCFBContext(ctx, cfb, irmMaxScan)
 	if derr != nil {
 		return nil, derr
 	}
@@ -952,16 +965,16 @@ func DetectIRMContext(ctx context.Context, r io.ReaderAt, size int64) (*IRMInfo,
 }
 
 // DetectIRMBytes 探测字节切片是否为受信息权限管理(IRM/DRM)保护的文档并提取元数据
-// 入参: data 文档原始字节切片
+// 入参: data 文档原始字节切片, limits 可选容器安全限额配置
 // 返回: *IRMInfo IRM元数据（非IRM文档返回nil）, error 解析错误
-func DetectIRMBytes(data []byte) (*IRMInfo, error) {
-	return DetectIRMBytesContext(context.Background(), data)
+func DetectIRMBytes(data []byte, limits ...ContainerLimits) (*IRMInfo, error) {
+	return DetectIRMBytesContext(context.Background(), data, limits...)
 }
 
 // DetectIRMBytesContext 携带上下文探测字节切片是否为受信息权限管理(IRM/DRM)保护的文档并提取元数据
-// 入参: ctx 取消上下文, data 文档原始字节切片
+// 入参: ctx 取消上下文, data 文档原始字节切片, limits 可选容器安全限额配置
 // 返回: *IRMInfo IRM元数据（非IRM文档返回nil）, error 取消或解析错误
-func DetectIRMBytesContext(ctx context.Context, data []byte) (*IRMInfo, error) {
+func DetectIRMBytesContext(ctx context.Context, data []byte, limits ...ContainerLimits) (*IRMInfo, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -971,7 +984,7 @@ func DetectIRMBytesContext(ctx context.Context, data []byte) (*IRMInfo, error) {
 	if len(data) < 512 {
 		return nil, nil
 	}
-	return DetectIRMContext(ctx, bytes.NewReader(data), int64(len(data)))
+	return DetectIRMContext(ctx, bytes.NewReader(data), int64(len(data)), limits...)
 }
 
 // IRMInfoFromError 从ErrIRMProtected错误链中提取IRM元数据副本
@@ -1104,10 +1117,13 @@ func extractIRMXMLFromStreamContext(ctx context.Context, cfb *cfbReader, name st
 		return "", nil
 	}
 	scanCap := irmMaxStreamScanBytes
+	fragCap := irmLicenseDirectReadLimit
 	if maxScan < 0 {
 		scanCap = sz
+		fragCap = sz
 	} else if maxScan > 0 {
 		scanCap = maxScan
+		fragCap = maxScan
 	}
 	limit := sz
 	if scanCap > 0 && limit > scanCap {
@@ -1187,8 +1203,8 @@ func extractIRMXMLFromStreamContext(ctx context.Context, cfb *cfbReader, name st
 		return "", nil
 	}
 	endScanLimit := limit
-	if rem := limit - startOff; rem > irmLicenseDirectReadLimit {
-		endScanLimit = startOff + irmLicenseDirectReadLimit
+	if fragCap > 0 && limit-startOff > fragCap {
+		endScanLimit = startOff + fragCap
 	}
 	endOff, _, cerr := findMarker(startOff, endScanLimit, [][]byte{markers[mIdx].end})
 	if cerr != nil {
@@ -1200,8 +1216,8 @@ func extractIRMXMLFromStreamContext(ctx context.Context, cfb *cfbReader, name st
 	} else {
 		fragLen = limit - startOff
 	}
-	if fragLen > irmLicenseDirectReadLimit {
-		fragLen = irmLicenseDirectReadLimit
+	if fragCap > 0 && fragLen > fragCap {
+		fragLen = fragCap
 	}
 	if fragLen <= 0 || uint64(fragLen) > uint64(math.MaxInt) {
 		return "", nil
@@ -1235,7 +1251,7 @@ func detectIRMCFBContext(ctx context.Context, cfb *cfbReader, maxScan ...int64) 
 	if len(maxScan) > 0 {
 		scanLimit = maxScan[0]
 	}
-	primaryLimit := irmMaxStreamScanBytes
+	primaryLimit := int64(0)
 	drmContentLimit := irmDRMContentPrefixLimit
 	if scanLimit < 0 {
 		primaryLimit = -1
@@ -1384,7 +1400,7 @@ func isEncryptedCFBContextWithLimits(ctx context.Context, r io.ReaderAt, size in
 	if !isCFBHeader(sig[:]) {
 		return false, nil
 	}
-	cfb, err := openCFB(r, size)
+	cfb, err := openCFBContextWithLimits(ctx, r, size, limits)
 	if err != nil {
 		return false, err
 	}
@@ -1417,7 +1433,7 @@ func decryptOOXMLWithKeyContextWithLimits(ctx context.Context, r io.ReaderAt, si
 	if err := ctx.Err(); err != nil {
 		return nil, 0, nil, err
 	}
-	cfb, err := openCFB(r, size)
+	cfb, err := openCFBContextWithLimits(ctx, r, size, limits)
 	if err != nil {
 		return nil, 0, nil, err
 	}
@@ -1548,9 +1564,6 @@ func encryptAgileOOXMLStreamContextWithConfig(ctx context.Context, w io.Writer, 
 		return err
 	}
 	if opts.SpinCount < 0 || opts.SpinCount > offCryptoMaxSpinCount {
-		return ErrInvalidArgument
-	}
-	if len(opts.Certificates) > offCryptoMaxCertEncryptors {
 		return ErrInvalidArgument
 	}
 	for _, cert := range opts.Certificates {
@@ -1948,7 +1961,7 @@ func decryptAgileOOXMLWithKey(ctx context.Context, xmlRaw []byte, pkgRA io.Reade
 	if !isSupportedAgileCipher(doc.KeyData.CipherAlgorithm, doc.KeyData.CipherChaining, doc.KeyData.KeyBits, doc.KeyData.BlockSize) {
 		return nil, 0, nil, ErrUnsupportedFormat
 	}
-	kdSalt, err := base64.StdEncoding.DecodeString(strings.TrimSpace(doc.KeyData.SaltValue))
+	kdSalt, err := decodeBase64Flexible(doc.KeyData.SaltValue)
 	if err != nil {
 		return nil, 0, nil, ErrUnsupportedFormat
 	}
@@ -2051,19 +2064,19 @@ func decryptAgileOOXMLWithKey(ctx context.Context, xmlRaw []byte, pkgRA io.Reade
 	if !isSupportedAgileCipher(ke.CipherAlgorithm, ke.CipherChaining, ke.KeyBits, ke.BlockSize) {
 		return nil, 0, nil, ErrUnsupportedFormat
 	}
-	keSalt, err := base64.StdEncoding.DecodeString(strings.TrimSpace(ke.SaltValue))
+	keSalt, err := decodeBase64Flexible(ke.SaltValue)
 	if err != nil {
 		return nil, 0, nil, ErrUnsupportedFormat
 	}
-	encVHI, err := base64.StdEncoding.DecodeString(strings.TrimSpace(ke.EncryptedVerifierHashInput))
+	encVHI, err := decodeBase64Flexible(ke.EncryptedVerifierHashInput)
 	if err != nil {
 		return nil, 0, nil, ErrUnsupportedFormat
 	}
-	encVHV, err := base64.StdEncoding.DecodeString(strings.TrimSpace(ke.EncryptedVerifierHashValue))
+	encVHV, err := decodeBase64Flexible(ke.EncryptedVerifierHashValue)
 	if err != nil {
 		return nil, 0, nil, ErrUnsupportedFormat
 	}
-	encEKV, err := base64.StdEncoding.DecodeString(strings.TrimSpace(ke.EncryptedKeyValue))
+	encEKV, err := decodeBase64Flexible(ke.EncryptedKeyValue)
 	if err != nil {
 		return nil, 0, nil, ErrUnsupportedFormat
 	}
@@ -2140,9 +2153,6 @@ func decryptAgileCertKey(ctx context.Context, certEncryptors []*agileEncryptedKe
 	if decKey == nil || len(certEncryptors) == 0 {
 		return nil, false, ErrInvalidPassword
 	}
-	if len(certEncryptors) > offCryptoMaxCertEncryptors {
-		return nil, false, ErrUnsupportedFormat
-	}
 	ordered := make([]*agileEncryptedKeyXML, 0, len(certEncryptors))
 	rest := make([]*agileEncryptedKeyXML, 0, len(certEncryptors))
 	pubKey := decKey.Public()
@@ -2156,7 +2166,7 @@ func decryptAgileCertKey(ctx context.Context, certEncryptors []*agileEncryptedKe
 			}
 		}
 		matchedPub := false
-		if ce.X509Certificate != nil && *ce.X509Certificate != "" && pubKey != nil {
+		if ce.X509Certificate != nil && strings.TrimSpace(*ce.X509Certificate) != "" && pubKey != nil {
 			if der, derr := decodeBase64Flexible(*ce.X509Certificate); derr == nil {
 				if cert, cerr := x509.ParseCertificate(der); cerr == nil {
 					if eq, ok := cert.PublicKey.(pubEqual); ok && eq.Equal(pubKey) {
@@ -2207,7 +2217,7 @@ func decryptAgileCertKey(ctx context.Context, certEncryptors []*agileEncryptedKe
 			continue
 		}
 		var certDER []byte
-		if ce.X509Certificate != nil {
+		if ce.X509Certificate != nil && strings.TrimSpace(*ce.X509Certificate) != "" {
 			var cdErr error
 			certDER, cdErr = decodeBase64Flexible(*ce.X509Certificate)
 			if cdErr != nil || len(certDER) == 0 {
@@ -2215,7 +2225,7 @@ func decryptAgileCertKey(ctx context.Context, certEncryptors []*agileEncryptedKe
 			}
 		}
 		var wantCV []byte
-		if ce.CertVerifier != nil {
+		if ce.CertVerifier != nil && strings.TrimSpace(*ce.CertVerifier) != "" {
 			var cvErr error
 			wantCV, cvErr = decodeBase64Flexible(*ce.CertVerifier)
 			if cvErr != nil || len(wantCV) == 0 || len(certDER) == 0 {
@@ -2358,11 +2368,11 @@ func decryptAgileCertKey(ctx context.Context, certEncryptors []*agileEncryptedKe
 // 入参: ctx 取消上下文, di XML数据完整性节点, cipherAlg 对称加密算法名, keyBits 密钥位宽, secretKey 主解密密钥, kdSalt 密文包盐值, saltSize 声明盐值长度, blockSize 分组字节大小, hashSize 摘要字节大小, chaining 分组链接模式, hashNew 哈希构造器, pkgRA EncryptedPackage随机读取器, pkgSize 密文包字节长度
 // 返回: error 完整性校验或取消错误
 func verifyAgileIntegrity(ctx context.Context, di *agileIntegrityXML, cipherAlg string, keyBits int, secretKey, kdSalt []byte, saltSize, blockSize, hashSize int, chaining string, hashNew func() hash.Hash, pkgRA io.ReaderAt, pkgSize int64) error {
-	encHmacKey, err := base64.StdEncoding.DecodeString(strings.TrimSpace(di.EncryptedHmacKey))
+	encHmacKey, err := decodeBase64Flexible(di.EncryptedHmacKey)
 	if err != nil {
 		return fmt.Errorf("%w: invalid data integrity hmac key: %w", ErrIntegrity, err)
 	}
-	encHmacVal, err := base64.StdEncoding.DecodeString(strings.TrimSpace(di.EncryptedHmacValue))
+	encHmacVal, err := decodeBase64Flexible(di.EncryptedHmacValue)
 	if err != nil {
 		return fmt.Errorf("%w: invalid data integrity hmac value: %w", ErrIntegrity, err)
 	}
@@ -3497,9 +3507,10 @@ func aesCFB8Decrypt(block cipher.Block, iv, dst, src []byte) {
 
 // VerifyPassword 校验给定口令是否匹配当前ECMA-376保护哈希
 // 入参: password 待校验口令字节切片
-// 返回: bool 口令是否匹配, error 超限或不支持算法错误
-func (p ProtectionHash) VerifyPassword(password []byte) (bool, error) {
-	return p.VerifyPasswordContext(context.Background(), password)
+// 返回: bool 口令是否匹配
+func (p ProtectionHash) VerifyPassword(password []byte) bool {
+	ok, err := p.VerifyPasswordContext(context.Background(), password)
+	return err == nil && ok
 }
 
 // VerifyPasswordContext 携带上下文校验给定口令是否匹配当前ECMA-376保护哈希

@@ -797,13 +797,18 @@ func surfaceToRGBA(surf *gfxgo.Surface) *image.RGBA {
 // 返回: bitmapFlightKey 限额隔离的并发加载键
 func makeBitmapFlightKey(sum [32]byte, limits *gfxgo.Limits) bitmapFlightKey {
 	key := bitmapFlightKey{sum: sum}
-	if limits != nil {
-		if limits.MaxPixels > 0 {
-			key.maxPixels = limits.MaxPixels
-		}
-		if limits.MaxMemoryBytes > 0 {
-			key.maxMemoryBytes = limits.MaxMemoryBytes
-		}
+	if limits == nil || (limits.MaxPixels == 0 && limits.MaxMemoryBytes == 0) {
+		return key
+	}
+	if limits.MaxPixels > 0 {
+		key.maxPixels = limits.MaxPixels
+	} else {
+		key.maxPixels = -1
+	}
+	if limits.MaxMemoryBytes > 0 {
+		key.maxMemoryBytes = limits.MaxMemoryBytes
+	} else {
+		key.maxMemoryBytes = -1
 	}
 	return key
 }
@@ -812,29 +817,26 @@ func makeBitmapFlightKey(sum [32]byte, limits *gfxgo.Limits) bitmapFlightKey {
 // 入参: limits 可选渲染资源上限, defaultPixels 默认安全像素上限
 // 返回: uint64 生效像素上限, bool 是否启用上限检查
 func resolveRenderPixelLimit(limits *gfxgo.Limits, defaultPixels uint64) (uint64, bool) {
-	if limits == nil {
+	if limits == nil || (limits.MaxPixels == 0 && limits.MaxMemoryBytes == 0) {
 		return defaultPixels, true
 	}
-	if limits.MaxPixels < 0 {
-		if limits.MaxMemoryBytes > 0 {
-			return uint64(limits.MaxMemoryBytes / 4), true
-		}
-		return 0, false
-	}
-	lim := defaultPixels
+	hasLim := false
+	var lim uint64
 	if limits.MaxPixels > 0 {
 		lim = uint64(limits.MaxPixels)
+		hasLim = true
 	}
 	if limits.MaxMemoryBytes > 0 {
 		memPx := uint64(limits.MaxMemoryBytes / 4)
-		if memPx < lim {
+		if !hasLim || memPx < lim {
 			lim = memPx
 		}
+		hasLim = true
 	}
-	return lim, true
+	return lim, hasLim
 }
 
-// checkBitmapDecodeLimits 校验位图像素尺寸与RGBA字节数是否超出平台默认防OOM边界或调用方Limits（负值字段表示不限）
+// checkBitmapDecodeLimits 校验位图像素尺寸与RGBA字节数是否超出平台默认防OOM边界或调用方Limits（负值字段或单侧显式配置不启用另一侧默认上限）
 // 入参: w 位图宽度, h 位图高度, limits 可选渲染资源上限
 // 返回: error 尺寸非法或超限错误
 func checkBitmapDecodeLimits(w, h int, limits *gfxgo.Limits) error {
@@ -845,20 +847,21 @@ func checkBitmapDecodeLimits(w, h int, limits *gfxgo.Limits) error {
 	if hi != 0 || pixels > math.MaxUint64/4 {
 		return fmt.Errorf("%w: %w: decoded image %dx%d exceeds pixel or memory limit", ErrLimitExceeded, gfxgo.ErrLimit, w, h)
 	}
-	maxPx := renderMaxDecodePixels
-	checkPx := true
-	maxMem := renderMaxDecodeAllocBytes
-	checkMem := true
-	if limits != nil {
-		if limits.MaxPixels < 0 {
-			checkPx = false
-		} else if limits.MaxPixels > 0 {
+	var maxPx, maxMem uint64
+	var checkPx, checkMem bool
+	if limits == nil || (limits.MaxPixels == 0 && limits.MaxMemoryBytes == 0) {
+		maxPx = renderMaxDecodePixels
+		checkPx = true
+		maxMem = renderMaxDecodeAllocBytes
+		checkMem = true
+	} else {
+		if limits.MaxPixels > 0 {
 			maxPx = uint64(limits.MaxPixels)
+			checkPx = true
 		}
-		if limits.MaxMemoryBytes < 0 {
-			checkMem = false
-		} else if limits.MaxMemoryBytes > 0 {
+		if limits.MaxMemoryBytes > 0 {
 			maxMem = uint64(limits.MaxMemoryBytes)
+			checkMem = true
 		}
 	}
 	if (checkPx && pixels > maxPx) || (checkMem && pixels*4 > maxMem) {
@@ -870,14 +873,24 @@ func checkBitmapDecodeLimits(w, h int, limits *gfxgo.Limits) error {
 	return nil
 }
 
-// decodeBitmapDirect 优先使用gfxgo直解PNG/JPEG至Surface并支持EXIF方向校正，其余格式无缝回退baseimg.Decode
+// extractBaseImageLimits 将gfxgo.Limits转换为透传给底层baseimg解码器的像素与内存限额对
+// 入参: limits 可选渲染资源上限
+// 返回: int64 像素上限, int64 内存字节上限
+func extractBaseImageLimits(limits *gfxgo.Limits) (int64, int64) {
+	if limits == nil {
+		return 0, 0
+	}
+	return limits.MaxPixels, limits.MaxMemoryBytes
+}
+
+// decodeBitmapDirect 优先使用gfxgo直解PNG/JPEG至Surface并支持EXIF方向校正，其余格式无缝回退baseimg.DecodeWithLimits
 // 入参: ctx 取消上下文, data 位图原始编码字节
 // 返回: *cachedBitmap 解码后的缓存位图条目, error 解码、限额或取消错误
 func decodeBitmapDirect(ctx context.Context, data []byte) (*cachedBitmap, error) {
 	return decodeBitmapDirectWithLimits(ctx, data, nil)
 }
 
-// decodeBitmapDirectWithLimits 在解码前预探测尺寸并执行像素与内存上限校验后直解PNG/JPEG或回退baseimg.Decode
+// decodeBitmapDirectWithLimits 在解码前预探测尺寸并执行像素与内存上限校验后直解PNG/JPEG或透传限额与取消至baseimg.DecodeWithLimits
 // 入参: ctx 取消上下文, data 位图原始编码字节, limits 可选渲染资源上限
 // 返回: *cachedBitmap 解码后的缓存位图条目, error 解码、限额或取消错误
 func decodeBitmapDirectWithLimits(ctx context.Context, data []byte, limits *gfxgo.Limits) (*cachedBitmap, error) {
@@ -887,14 +900,21 @@ func decodeBitmapDirectWithLimits(ctx context.Context, data []byte, limits *gfxg
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	format := baseimg.Detect(data)
+	maxPx, maxMem := extractBaseImageLimits(limits)
+	format := baseimg.DetectWithLimits(data, maxMem)
 	switch format {
 	case "png":
-		if info, perr := baseimg.Probe(data); perr == nil && info.Width > 0 && info.Height > 0 {
+		if info, perr := baseimg.ProbeWithLimits(ctx, data, maxPx, maxMem); perr == nil && info.Width > 0 && info.Height > 0 {
 			if lerr := checkBitmapDecodeLimits(info.Width, info.Height, limits); lerr != nil {
 				return nil, lerr
 			}
 		} else if perr != nil {
+			if isContextCancelErr(perr, ctx) {
+				return nil, contextCancelErr(perr, ctx)
+			}
+			if errors.Is(perr, baseimg.ErrLimitExceeded) {
+				return nil, fmt.Errorf("%w: %w: %w", ErrLimitExceeded, gfxgo.ErrLimit, perr)
+			}
 			var pngUnsupported png.UnsupportedError
 			if errors.As(perr, &pngUnsupported) && string(pngUnsupported) == "dimension overflow" {
 				return nil, fmt.Errorf("%w: %w: %w", ErrLimitExceeded, gfxgo.ErrLimit, perr)
@@ -914,9 +934,16 @@ func decodeBitmapDirectWithLimits(ctx context.Context, data []byte, limits *gfxg
 			return nil, ctx.Err()
 		}
 	case "jpeg":
-		if info, perr := baseimg.Probe(data); perr == nil && info.Width > 0 && info.Height > 0 {
+		if info, perr := baseimg.ProbeWithLimits(ctx, data, maxPx, maxMem); perr == nil && info.Width > 0 && info.Height > 0 {
 			if lerr := checkBitmapDecodeLimits(info.Width, info.Height, limits); lerr != nil {
 				return nil, lerr
+			}
+		} else if perr != nil {
+			if isContextCancelErr(perr, ctx) {
+				return nil, contextCancelErr(perr, ctx)
+			}
+			if errors.Is(perr, baseimg.ErrLimitExceeded) {
+				return nil, fmt.Errorf("%w: %w: %w", ErrLimitExceeded, gfxgo.ErrLimit, perr)
 			}
 		}
 		orient := baseimg.JPEGOrientation(data)
@@ -949,14 +976,27 @@ func decodeBitmapDirectWithLimits(ctx context.Context, data []byte, limits *gfxg
 			return nil, ctx.Err()
 		}
 	default:
-		if info, perr := baseimg.Probe(data); perr == nil && info.Width > 0 && info.Height > 0 {
+		if info, perr := baseimg.ProbeWithLimits(ctx, data, maxPx, maxMem); perr == nil && info.Width > 0 && info.Height > 0 {
 			if lerr := checkBitmapDecodeLimits(info.Width, info.Height, limits); lerr != nil {
 				return nil, lerr
 			}
+		} else if perr != nil {
+			if isContextCancelErr(perr, ctx) {
+				return nil, contextCancelErr(perr, ctx)
+			}
+			if errors.Is(perr, baseimg.ErrLimitExceeded) {
+				return nil, fmt.Errorf("%w: %w: %w", ErrLimitExceeded, gfxgo.ErrLimit, perr)
+			}
 		}
 	}
-	rgba, info, err := baseimg.Decode(data)
+	rgba, info, err := baseimg.DecodeWithLimits(ctx, data, maxPx, maxMem)
 	if err != nil {
+		if isContextCancelErr(err, ctx) {
+			return nil, contextCancelErr(err, ctx)
+		}
+		if errors.Is(err, baseimg.ErrLimitExceeded) {
+			return nil, fmt.Errorf("%w: %w: %w", ErrLimitExceeded, gfxgo.ErrLimit, err)
+		}
 		return nil, err
 	}
 	if lerr := checkBitmapDecodeLimits(rgba.Bounds().Dx(), rgba.Bounds().Dy(), limits); lerr != nil {
@@ -1029,8 +1069,8 @@ func hashImageEffects(eff *SceneImageEffects) [32]byte {
 		buf.Write(b[:])
 		buf.WriteString(s)
 	}
-	writeF(eff.AlphaModFix)
-	writeB(eff.HasAlphaMod)
+	writeF(eff.AlphaModulateFixed)
+	writeB(eff.HasAlphaModulate)
 	writeF(eff.Luminance)
 	writeF(eff.LuminanceContrast)
 	writeB(eff.Grayscale)
@@ -1054,20 +1094,20 @@ func hashImageEffects(eff *SceneImageEffects) [32]byte {
 	}
 	writeB(eff.HasTint)
 	writeF(eff.TintHue)
-	writeF(eff.TintAmt)
+	writeF(eff.TintAmount)
 	writeB(eff.HasHSL)
 	writeF(eff.HSLHue)
-	writeF(eff.HSLSat)
-	writeF(eff.HSLLum)
+	writeF(eff.HSLSaturation)
+	writeF(eff.HSLLuminance)
 	writeF(eff.BlurRadius)
 	writeBPtr(eff.BlurGrow)
 	writeS(eff.FillOverlayBlend)
 	writeC(eff.FillOverlayColor)
 	writeB(eff.HasAlphaBiLevel)
 	writeF(eff.AlphaBiLevel)
-	writeB(eff.AlphaInv)
-	writeB(eff.HasAlphaRepl)
-	writeF(eff.AlphaRepl)
+	writeB(eff.AlphaInvert)
+	writeB(eff.HasAlphaReplace)
+	writeF(eff.AlphaReplace)
 	writeB(eff.AlphaCeiling)
 	writeB(eff.AlphaFloor)
 	writeB(eff.HasBrightnessContrast)
@@ -1075,15 +1115,15 @@ func hashImageEffects(eff *SceneImageEffects) [32]byte {
 	writeF(eff.BrightnessContrast)
 	writeB(eff.HasSaturation)
 	writeF(eff.Saturation)
-	writeB(eff.HasColorTemp)
-	writeF(eff.ColorTemp)
+	writeB(eff.HasColorTemperature)
+	writeF(eff.ColorTemperature)
 	writeB(eff.HasSharpenSoften)
 	writeF(eff.SharpenSoften)
-	writeB(eff.HasBgRemoval)
-	writeF(eff.BgRemovalRect.Min.X)
-	writeF(eff.BgRemovalRect.Min.Y)
-	writeF(eff.BgRemovalRect.Max.X)
-	writeF(eff.BgRemovalRect.Max.Y)
+	writeB(eff.HasBackgroundRemoval)
+	writeF(eff.BackgroundRemovalRect.Min.X)
+	writeF(eff.BackgroundRemovalRect.Min.Y)
+	writeF(eff.BackgroundRemovalRect.Max.X)
+	writeF(eff.BackgroundRemovalRect.Max.Y)
 	writeS(eff.ArtisticEffect)
 	writeF(eff.ArtisticTransparency)
 	writeF(eff.ArtisticRadius)
@@ -1110,9 +1150,9 @@ func hashImageEffects(eff *SceneImageEffects) [32]byte {
 				writeF(v)
 			}
 		}
-		writeF(op.Hue)
-		writeF(op.Sat)
-		writeF(op.Lum)
+		writeF(op.HSLHue)
+		writeF(op.HSLSaturation)
+		writeF(op.HSLLuminance)
 		writeF(op.Amount)
 		writeF(op.Radius)
 		writeBPtr(op.Grow)
@@ -1141,7 +1181,7 @@ func hasPixelImageEffects(eff *SceneImageEffects) bool {
 	if len(eff.Ops) > 0 {
 		return true
 	}
-	return eff.HasAlphaMod || eff.AlphaModFix > 0 || eff.Luminance != 0 || eff.LuminanceContrast != 0 || eff.Grayscale || eff.HasBiLevel || (eff.ColorFrom != nil && eff.ColorTo != nil) || eff.HasDuotone || eff.ColorReplace != nil || eff.ColorMatrix != nil || eff.HasTint || eff.HasHSL || eff.BlurRadius > 0 || eff.FillOverlayColor != nil || eff.HasAlphaBiLevel || eff.AlphaInv || eff.HasAlphaRepl || eff.AlphaCeiling || eff.AlphaFloor || (eff.HasBrightnessContrast && (eff.Brightness != 0 || eff.BrightnessContrast != 0)) || eff.HasSaturation || eff.HasColorTemp || (eff.HasSharpenSoften && eff.SharpenSoften != 0) || eff.HasBgRemoval || eff.ArtisticEffect != ""
+	return eff.HasAlphaModulate || eff.AlphaModulateFixed > 0 || eff.Luminance != 0 || eff.LuminanceContrast != 0 || eff.Grayscale || eff.HasBiLevel || (eff.ColorFrom != nil && eff.ColorTo != nil) || eff.HasDuotone || eff.ColorReplace != nil || eff.ColorMatrix != nil || eff.HasTint || eff.HasHSL || eff.BlurRadius > 0 || eff.FillOverlayColor != nil || eff.HasAlphaBiLevel || eff.AlphaInvert || eff.HasAlphaReplace || eff.AlphaCeiling || eff.AlphaFloor || (eff.HasBrightnessContrast && (eff.Brightness != 0 || eff.BrightnessContrast != 0)) || eff.HasSaturation || eff.HasColorTemperature || (eff.HasSharpenSoften && eff.SharpenSoften != 0) || eff.HasBackgroundRemoval || eff.ArtisticEffect != ""
 }
 
 // hasAdvancedImageEffects 判断图像特效是否包含现代调色、扩展Alpha或空间卷积艺术滤镜
@@ -1154,7 +1194,7 @@ func hasAdvancedImageEffects(eff *SceneImageEffects) bool {
 	if len(eff.Ops) > 0 {
 		return true
 	}
-	return eff.ColorKeyHigh != nil || eff.ColorMatrix != nil || eff.HasTint || eff.HasHSL || eff.BlurRadius > 0 || eff.FillOverlayColor != nil || eff.HasAlphaBiLevel || eff.AlphaInv || eff.HasAlphaRepl || eff.AlphaCeiling || eff.AlphaFloor || (eff.HasBrightnessContrast && (eff.Brightness != 0 || eff.BrightnessContrast != 0)) || eff.HasSaturation || eff.HasColorTemp || (eff.HasSharpenSoften && eff.SharpenSoften != 0) || eff.HasBgRemoval || eff.ArtisticEffect != ""
+	return eff.ColorKeyHigh != nil || eff.ColorMatrix != nil || eff.HasTint || eff.HasHSL || eff.BlurRadius > 0 || eff.FillOverlayColor != nil || eff.HasAlphaBiLevel || eff.AlphaInvert || eff.HasAlphaReplace || eff.AlphaCeiling || eff.AlphaFloor || (eff.HasBrightnessContrast && (eff.Brightness != 0 || eff.BrightnessContrast != 0)) || eff.HasSaturation || eff.HasColorTemperature || (eff.HasSharpenSoften && eff.SharpenSoften != 0) || eff.HasBackgroundRemoval || eff.ArtisticEffect != ""
 }
 
 // hasSpatialImageEffects 判断图像特效是否包含依赖邻域卷积的空间模糊、锐化或艺术滤镜
@@ -1170,7 +1210,7 @@ func hasSpatialImageEffects(eff *SceneImageEffects) bool {
 			return true
 		}
 	}
-	return eff.BlurRadius > 0 || (eff.HasSharpenSoften && eff.SharpenSoften != 0) || eff.HasBgRemoval || eff.ArtisticEffect != ""
+	return eff.BlurRadius > 0 || (eff.HasSharpenSoften && eff.SharpenSoften != 0) || eff.HasBackgroundRemoval || eff.ArtisticEffect != ""
 }
 
 // rgbToHSLNorm 将归一化[0,1]RGB颜色转换为HSL（H为度[0,360)，S和L为[0,1]）
@@ -1398,14 +1438,14 @@ func applyImageSpatialEffects(ctx context.Context, src *image.RGBA, eff *SceneIm
 			cur = dst
 		}
 	}
-	if eff.HasBgRemoval && !eff.BgRemovalRect.Empty() {
+	if eff.HasBackgroundRemoval && !eff.BackgroundRemovalRect.Empty() {
 		b := cur.Bounds()
 		w, h := b.Dx(), b.Dy()
 		dst := image.NewRGBA(image.Rect(0, 0, w, h))
-		x0 := max(0, int(math.Floor(clamp01(eff.BgRemovalRect.Min.X)*float64(w))))
-		y0 := max(0, int(math.Floor(clamp01(eff.BgRemovalRect.Min.Y)*float64(h))))
-		x1 := min(w, int(math.Ceil(clamp01(eff.BgRemovalRect.Max.X)*float64(w))))
-		y1 := min(h, int(math.Ceil(clamp01(eff.BgRemovalRect.Max.Y)*float64(h))))
+		x0 := max(0, int(math.Floor(clamp01(eff.BackgroundRemovalRect.Min.X)*float64(w))))
+		y0 := max(0, int(math.Floor(clamp01(eff.BackgroundRemovalRect.Min.Y)*float64(h))))
+		x1 := min(w, int(math.Ceil(clamp01(eff.BackgroundRemovalRect.Max.X)*float64(w))))
+		y1 := min(h, int(math.Ceil(clamp01(eff.BackgroundRemovalRect.Max.Y)*float64(h))))
 		if x1 > x0 && y1 > y0 {
 			spanBytes := (x1 - x0) * 4
 			for y := y0; y < y1; y++ {
@@ -1890,9 +1930,9 @@ func residualTopLevelImageEffects(eff *SceneImageEffects) *SceneImageEffects {
 	}
 	rem := &SceneImageEffects{}
 	anyRem := false
-	if (eff.HasAlphaMod || eff.AlphaModFix > 0) && !hasAlphaMod {
-		rem.HasAlphaMod = eff.HasAlphaMod
-		rem.AlphaModFix = eff.AlphaModFix
+	if (eff.HasAlphaModulate || eff.AlphaModulateFixed > 0) && !hasAlphaMod {
+		rem.HasAlphaModulate = eff.HasAlphaModulate
+		rem.AlphaModulateFixed = eff.AlphaModulateFixed
 		anyRem = true
 	}
 	if (eff.Luminance != 0 || eff.LuminanceContrast != 0) && !hasLum {
@@ -1931,14 +1971,14 @@ func residualTopLevelImageEffects(eff *SceneImageEffects) *SceneImageEffects {
 	if eff.HasTint && !hasTint {
 		rem.HasTint = true
 		rem.TintHue = eff.TintHue
-		rem.TintAmt = eff.TintAmt
+		rem.TintAmount = eff.TintAmount
 		anyRem = true
 	}
 	if eff.HasHSL && !hasHSL {
 		rem.HasHSL = true
 		rem.HSLHue = eff.HSLHue
-		rem.HSLSat = eff.HSLSat
-		rem.HSLLum = eff.HSLLum
+		rem.HSLSaturation = eff.HSLSaturation
+		rem.HSLLuminance = eff.HSLLuminance
 		anyRem = true
 	}
 	if eff.BlurRadius > 0 && !hasBlur {
@@ -1956,13 +1996,13 @@ func residualTopLevelImageEffects(eff *SceneImageEffects) *SceneImageEffects {
 		rem.AlphaBiLevel = eff.AlphaBiLevel
 		anyRem = true
 	}
-	if eff.AlphaInv && !hasAlphaInv {
-		rem.AlphaInv = true
+	if eff.AlphaInvert && !hasAlphaInv {
+		rem.AlphaInvert = true
 		anyRem = true
 	}
-	if eff.HasAlphaRepl && !hasAlphaRepl {
-		rem.HasAlphaRepl = true
-		rem.AlphaRepl = eff.AlphaRepl
+	if eff.HasAlphaReplace && !hasAlphaRepl {
+		rem.HasAlphaReplace = true
+		rem.AlphaReplace = eff.AlphaReplace
 		anyRem = true
 	}
 	if eff.AlphaCeiling && !hasAlphaCeiling {
@@ -1984,9 +2024,9 @@ func residualTopLevelImageEffects(eff *SceneImageEffects) *SceneImageEffects {
 		rem.Saturation = eff.Saturation
 		anyRem = true
 	}
-	if eff.HasColorTemp && !hasColorTemp {
-		rem.HasColorTemp = true
-		rem.ColorTemp = eff.ColorTemp
+	if eff.HasColorTemperature && !hasColorTemp {
+		rem.HasColorTemperature = true
+		rem.ColorTemperature = eff.ColorTemperature
 		anyRem = true
 	}
 	if eff.HasSharpenSoften && eff.SharpenSoften != 0 && !hasSharpenSoften {
@@ -1994,9 +2034,9 @@ func residualTopLevelImageEffects(eff *SceneImageEffects) *SceneImageEffects {
 		rem.SharpenSoften = eff.SharpenSoften
 		anyRem = true
 	}
-	if eff.HasBgRemoval && !hasBgRemoval {
-		rem.HasBgRemoval = true
-		rem.BgRemovalRect = eff.BgRemovalRect
+	if eff.HasBackgroundRemoval && !hasBgRemoval {
+		rem.HasBackgroundRemoval = true
+		rem.BackgroundRemovalRect = eff.BackgroundRemovalRect
 		anyRem = true
 	}
 	if eff.ArtisticEffect != "" && !hasArtistic {
@@ -2036,10 +2076,10 @@ func compileImageEffectsColorMatrix(eff *SceneImageEffects) ([20]float64, bool) 
 	if eff == nil || (eff.ColorFrom != nil && eff.ColorTo != nil) || eff.ColorReplace != nil || eff.HasBiLevel || hasSpatialImageEffects(eff) {
 		return [20]float64{}, false
 	}
-	if eff.HasTint || eff.HasHSL || eff.FillOverlayColor != nil || eff.HasAlphaBiLevel || eff.AlphaInv || eff.HasAlphaRepl || eff.AlphaCeiling || eff.AlphaFloor || eff.HasBrightnessContrast {
+	if eff.HasTint || eff.HasHSL || eff.FillOverlayColor != nil || eff.HasAlphaBiLevel || eff.AlphaInvert || eff.HasAlphaReplace || eff.AlphaCeiling || eff.AlphaFloor || eff.HasBrightnessContrast {
 		return [20]float64{}, false
 	}
-	if eff.HasDuotone && (eff.LuminanceContrast != 0 || eff.Luminance != 0 || eff.HasSaturation || eff.HasColorTemp || eff.ColorMatrix != nil) {
+	if eff.HasDuotone && (eff.LuminanceContrast != 0 || eff.Luminance != 0 || eff.HasSaturation || eff.HasColorTemperature || eff.ColorMatrix != nil) {
 		return [20]float64{}, false
 	}
 	if eff.LuminanceContrast != 0 && eff.Luminance != 0 {
@@ -2072,8 +2112,8 @@ func compileImageEffectsColorMatrix(eff *SceneImageEffects) ([20]float64, bool) 
 			0, 0, 0, 1, 0,
 		}, m)
 	}
-	if eff.HasColorTemp {
-		rg, gg, bg := colorTempBalanceGains(eff.ColorTemp)
+	if eff.HasColorTemperature {
+		rg, gg, bg := colorTempBalanceGains(eff.ColorTemperature)
 		m = mulColorMatrix5x4([20]float64{
 			rg, 0, 0, 0, 0,
 			0, gg, 0, 0, 0,
@@ -2110,8 +2150,8 @@ func compileImageEffectsColorMatrix(eff *SceneImageEffects) ([20]float64, bool) 
 			0, 0, 0, 1, 0,
 		}, m)
 	}
-	if eff.HasAlphaMod || eff.AlphaModFix > 0 {
-		am := sanitizeNonNegFactor(eff.AlphaModFix)
+	if eff.HasAlphaModulate || eff.AlphaModulateFixed > 0 {
+		am := sanitizeNonNegFactor(eff.AlphaModulateFixed)
 		m[15] *= am
 		m[16] *= am
 		m[17] *= am
@@ -2183,10 +2223,10 @@ func applyImageColorEffectsLUT(ctx context.Context, src *image.RGBA, eff *SceneI
 		c := math.Max(-0.99, math.Min(0.99, eff.LuminanceContrast))
 		contrastFactor = (1.0 + c) / (1.0 - c)
 	}
-	useAlphaMod := eff.HasAlphaMod || eff.AlphaModFix > 0
+	useAlphaMod := eff.HasAlphaModulate || eff.AlphaModulateFixed > 0
 	alphaMod := 1.0
 	if useAlphaMod {
-		alphaMod = sanitizeNonNegFactor(eff.AlphaModFix)
+		alphaMod = sanitizeNonNegFactor(eff.AlphaModulateFixed)
 	}
 	var opaquePremulLUT [256]uint8
 	var alphaByteLUT [256]uint8
@@ -2287,14 +2327,14 @@ func applyImageColorEffectsGeneral(ctx context.Context, src *image.RGBA, eff *Sc
 		c := math.Max(-0.99, math.Min(0.99, eff.BrightnessContrast))
 		imgContrastFactor = (1.0 + c) / (1.0 - c)
 	}
-	useAlphaMod := eff.HasAlphaMod || eff.AlphaModFix > 0
-	alphaMod := eff.AlphaModFix
+	useAlphaMod := eff.HasAlphaModulate || eff.AlphaModulateFixed > 0
+	alphaMod := eff.AlphaModulateFixed
 	if useAlphaMod {
 		alphaMod = sanitizeNonNegFactor(alphaMod)
 	}
 	tempRG, tempGG, tempBG := 1.0, 1.0, 1.0
-	if eff.HasColorTemp {
-		tempRG, tempGG, tempBG = colorTempBalanceGains(eff.ColorTemp)
+	if eff.HasColorTemperature {
+		tempRG, tempGG, tempBG = colorTempBalanceGains(eff.ColorTemperature)
 	}
 	tintR, tintG, tintB := 0.0, 0.0, 0.0
 	if eff.HasTint {
@@ -2396,11 +2436,11 @@ func applyImageColorEffectsGeneral(ctx context.Context, src *image.RGBA, eff *Sc
 				}
 				if eff.HasHSL {
 					hh, hs, hl := rgbToHSLNorm(r, g, bl)
-					r, g, bl = hslNormToRGB(hh+eff.HSLHue, clamp01(hs+eff.HSLSat), clamp01(hl+eff.HSLLum))
+					r, g, bl = hslNormToRGB(hh+eff.HSLHue, clamp01(hs+eff.HSLSaturation), clamp01(hl+eff.HSLLuminance))
 				}
-				if eff.HasTint && eff.TintAmt != 0 {
-					t := clamp01(math.Abs(eff.TintAmt))
-					if eff.TintAmt > 0 {
+				if eff.HasTint && eff.TintAmount != 0 {
+					t := clamp01(math.Abs(eff.TintAmount))
+					if eff.TintAmount > 0 {
 						r = clamp01(r*(1-t) + tintR*t)
 						g = clamp01(g*(1-t) + tintG*t)
 						bl = clamp01(bl*(1-t) + tintB*t)
@@ -2417,7 +2457,7 @@ func applyImageColorEffectsGeneral(ctx context.Context, src *image.RGBA, eff *Sc
 					g = clamp01(l + (g-l)*s)
 					bl = clamp01(l + (bl-l)*s)
 				}
-				if eff.HasColorTemp {
+				if eff.HasColorTemperature {
 					r = clamp01(r * tempRG)
 					g = clamp01(g * tempGG)
 					bl = clamp01(bl * tempBG)
@@ -2446,11 +2486,11 @@ func applyImageColorEffectsGeneral(ctx context.Context, src *image.RGBA, eff *Sc
 						a = 0
 					}
 				}
-				if eff.AlphaInv {
+				if eff.AlphaInvert {
 					a = clamp01(1.0 - a)
 				}
-				if eff.HasAlphaRepl {
-					a = clamp01(eff.AlphaRepl)
+				if eff.HasAlphaReplace {
+					a = clamp01(eff.AlphaReplace)
 				}
 				if eff.AlphaCeiling {
 					if a > 0 {
@@ -2587,10 +2627,10 @@ func applyImageEffectOps(ctx context.Context, src *image.RGBA, ops []SceneImageE
 							}
 						case "hsl":
 							hh, hs, hl := rgbToHSLNorm(r, g, bl)
-							r, g, bl = hslNormToRGB(hh+op.Hue, clamp01(hs+op.Sat), clamp01(hl+op.Lum))
+							r, g, bl = hslNormToRGB(hh+op.HSLHue, clamp01(hs+op.HSLSaturation), clamp01(hl+op.HSLLuminance))
 						case "tint":
 							if op.Amount != 0 {
-								tr, tg, tb := hslNormToRGB(op.Hue, 1.0, 0.5)
+								tr, tg, tb := hslNormToRGB(op.HSLHue, 1.0, 0.5)
 								t := clamp01(math.Abs(op.Amount))
 								if op.Amount > 0 {
 									r = clamp01(r*(1-t) + tr*t)
@@ -2604,7 +2644,7 @@ func applyImageEffectOps(ctx context.Context, src *image.RGBA, ops []SceneImageE
 							}
 						case "saturation":
 							l := 0.2126*r + 0.7152*g + 0.0722*bl
-							s := math.Max(0, op.Sat)
+							s := math.Max(0, op.HSLSaturation)
 							r = clamp01(l + (r-l)*s)
 							g = clamp01(l + (g-l)*s)
 							bl = clamp01(l + (bl-l)*s)
@@ -2695,8 +2735,8 @@ func applyImageEffectOps(ctx context.Context, src *image.RGBA, ops []SceneImageE
 			tmp.HasSharpenSoften = true
 			tmp.SharpenSoften = op.Amount
 		case "backgroundRemoval":
-			tmp.HasBgRemoval = true
-			tmp.BgRemovalRect = op.Rect
+			tmp.HasBackgroundRemoval = true
+			tmp.BackgroundRemovalRect = op.Rect
 		case "artistic":
 			tmp.ArtisticEffect = op.ArtisticEffect
 			tmp.ArtisticTransparency = op.ArtisticTransparency
@@ -3325,7 +3365,7 @@ func colrCompositeToGFXBlend(mode ColorGlyphCompositeMode) gfxgo.BlendMode {
 		return gfxgo.BlendSrcAtop
 	case ColorGlyphCompositeDestAtop:
 		return gfxgo.BlendDstAtop
-	case ColorGlyphCompositeXor:
+	case ColorGlyphCompositeXOR:
 		return gfxgo.BlendXor
 	case ColorGlyphCompositePlus:
 		return gfxgo.BlendPlus
@@ -3750,13 +3790,13 @@ func computeShadowTransformMatrix(sh *SceneEffect, bounds gfxgo.Rect, localMat g
 	if distScale <= 0 {
 		distScale = 1
 	}
-	effDir := sh.Dir
-	if sh.RotWithShape != nil && *sh.RotWithShape {
+	effDir := sh.Direction
+	if sh.RotateWithShape != nil && *sh.RotateWithShape {
 		effDir += matrixRotationDeg(localMat)
 	}
 	rad := effDir * math.Pi / 180.0
-	dx := sh.Dist * distScale * math.Cos(rad)
-	dy := sh.Dist * distScale * math.Sin(rad)
+	dx := sh.Distance * distScale * math.Cos(rad)
+	dy := sh.Distance * distScale * math.Sin(rad)
 	sx, sy := sh.ScaleX, sh.ScaleY
 	if sx == 0 {
 		sx = 1
@@ -3811,13 +3851,13 @@ func computeReflectionTransformMatrix(rf *SceneEffect, bounds gfxgo.Rect, distSc
 	if sy == 0 {
 		sy = -1
 	}
-	dir := rf.Dir
-	if dir == 0 && rf.Dist > 0 {
+	dir := rf.Direction
+	if dir == 0 && rf.Distance > 0 {
 		dir = 90.0
 	}
 	rad := dir * math.Pi / 180.0
-	dx := rf.Dist * distScale * math.Cos(rad)
-	dy := rf.Dist * distScale * math.Sin(rad)
+	dx := rf.Distance * distScale * math.Cos(rad)
+	dy := rf.Distance * distScale * math.Sin(rad)
 	ax, ay := resolveAnchorPoint(bounds, rf.Align, "b")
 	localT := gfxgo.Identity()
 	if math.Abs(rf.SkewX) > 1e-4 || math.Abs(rf.SkewY) > 1e-4 {
@@ -3834,7 +3874,7 @@ func computeReflectionTransformMatrix(rf *SceneEffect, bounds gfxgo.Rect, distSc
 // 入参: bounds 倒影覆盖包围盒, rf 倒影效果参数
 // 返回: p0 渐变起点, p1 渐变终点, stPos 起始色标位置, endPos 终止色标位置
 func computeReflectionGradientLine(bounds gfxgo.Rect, rf *SceneEffect) (gfxgo.Point, gfxgo.Point, float64, float64) {
-	fadeDir := rf.FadeDir
+	fadeDir := rf.FadeDirection
 	if fadeDir == 0 && rf.StartAlpha == 0 && rf.EndAlpha == 0 {
 		fadeDir = 90.0
 	}
@@ -3847,9 +3887,9 @@ func computeReflectionGradientLine(bounds gfxgo.Rect, rf *SceneEffect) (gfxgo.Po
 	}
 	p0 := gfxgo.Pt(cx-ux*halfLen, cy-uy*halfLen)
 	p1 := gfxgo.Pt(cx+ux*halfLen, cy+uy*halfLen)
-	stPos := clamp01(rf.StartPos)
-	endPos := rf.EndPos
-	if !rf.HasEndPos && endPos == 0 {
+	stPos := clamp01(rf.StartPosition)
+	endPos := rf.EndPosition
+	if !rf.HasEndPosition && endPos == 0 {
 		endPos = 1.0
 	}
 	endPos = clamp01(endPos)
@@ -3868,7 +3908,7 @@ func hasScaledOuterShadow(eff *SceneEffects) bool {
 	}
 	sh := eff.OuterShadow
 	sx, sy := sh.ScaleX, sh.ScaleY
-	return (sx != 0 && math.Abs(sx-1) > 1e-4) || (sy != 0 && math.Abs(sy-1) > 1e-4) || math.Abs(sh.SkewX) > 1e-4 || math.Abs(sh.SkewY) > 1e-4 || sh.Preset != "" || (sh.RotWithShape != nil && *sh.RotWithShape)
+	return (sx != 0 && math.Abs(sx-1) > 1e-4) || (sy != 0 && math.Abs(sy-1) > 1e-4) || math.Abs(sh.SkewX) > 1e-4 || math.Abs(sh.SkewY) > 1e-4 || sh.Preset != "" || (sh.RotateWithShape != nil && *sh.RotateWithShape)
 }
 
 // stripOuterShadowAndReflection 构造不含外阴影与倒影的剩余效果副本用于SVG分层导出
@@ -3939,13 +3979,13 @@ func scenePaintToGFX(ctx context.Context, p ScenePaint, imgCache *renderImageCac
 // 入参: ctx 取消上下文, p 带Homography透视矩阵的场景画刷, shapePath 可选投影后的矢量轮廓路径, imgCache 共享图像缓存
 // 返回: gfxgo.Paint 透视映射后的着色器画刷, bool 是否成功构造透视着色器
 func sampleHomographyPaint(ctx context.Context, p ScenePaint, shapePath *gfxgo.Path, imgCache *renderImageCache) (gfxgo.Paint, bool) {
-	return sampleHomographyPaintCore(ctx, p, shapePath, imgCache, nil, 1.0, nil, nil)
+	return sampleHomographyPaintCore(ctx, p, shapePath, imgCache, nil, 1.0, nil, nil, nil)
 }
 
-// sampleHomographyPaintCore 携带字体目录、缩放倍率、限额与诊断回调对透视单应画刷执行精确逆映射采样
-// 入参: ctx 取消上下文, p 带Homography透视矩阵的场景画刷, shapePath 可选投影后的矢量轮廓路径, imgCache 共享图像缓存, fonts 字体目录, scale 像素缩放倍率, limits 可选资源限额, warn 可选诊断回调
+// sampleHomographyPaintCore 携带字体目录、缩放倍率、限额、诊断回调与错误回传槽对透视单应画刷执行精确逆映射采样
+// 入参: ctx 取消上下文, p 带Homography透视矩阵的场景画刷, shapePath 可选投影后的矢量轮廓路径, imgCache 共享图像缓存, fonts 字体目录, scale 像素缩放倍率, limits 可选资源限额, warn 可选诊断回调, errOut 可选错误回传槽
 // 返回: gfxgo.Paint 透视映射后的着色器画刷, bool 是否成功构造透视着色器
-func sampleHomographyPaintCore(ctx context.Context, p ScenePaint, shapePath *gfxgo.Path, imgCache *renderImageCache, fonts *fontCatalog, scale float64, limits *gfxgo.Limits, warn WarningFunc) (gfxgo.Paint, bool) {
+func sampleHomographyPaintCore(ctx context.Context, p ScenePaint, shapePath *gfxgo.Path, imgCache *renderImageCache, fonts *fontCatalog, scale float64, limits *gfxgo.Limits, warn WarningFunc, errOut *error) (gfxgo.Paint, bool) {
 	if p.Homography == nil || p.Homography.IsZero() || p.Homography.IsIdentity() {
 		return gfxgo.Paint{}, false
 	}
@@ -4064,11 +4104,11 @@ func sampleHomographyPaintCore(ctx context.Context, p ScenePaint, shapePath *gfx
 			return sampleSceneStops(stops, applySpreadOffset(t, spread))
 		}, gfxgo.Identity()), true
 	case ScenePaintPattern:
-		bits, ok := dmlPatternBits[base.Pattern]
+		bits, ok := PatternBits(base.Pattern)
 		if !ok {
 			bits = dmlPatternBits["pct50"]
 		}
-		fg, bg := base.Color, base.BgColor
+		fg, bg := base.Color, base.BackgroundColor
 		return gfxgo.ShaderPaint(func(pt gfxgo.Point) gfxgo.Color {
 			sp := invH.TransformPoint(pt)
 			ix := int(math.Floor(sp.X/0.75)) & 7
@@ -4087,6 +4127,9 @@ func sampleHomographyPaintCore(ctx context.Context, p ScenePaint, shapePath *gfx
 		}
 		bm, natPxW, natPxH, err := loadScenePaintBitmap(ctx, base, unprojPath, imgCache, fonts, scale, limits, warn)
 		if err != nil || bm == nil {
+			if err != nil && errOut != nil && *errOut == nil && (isContextCancelErr(err, ctx) || errors.Is(err, ErrLimitExceeded) || errors.Is(err, gfxgo.ErrLimit)) {
+				*errOut = err
+			}
 			return gfxgo.Solid(gfxgo.Transparent), true
 		}
 		rgba := bm.ensureRGBA()
@@ -4547,7 +4590,7 @@ func scenePaintToGFXForPathWithContext(rc *renderContext, p ScenePaint, shapePat
 // 返回: gfxgo.Paint 转换后的gfxgo画刷
 func scenePaintToGFXForPathCore(ctx context.Context, p ScenePaint, shapePath *gfxgo.Path, imgCache *renderImageCache, fonts *fontCatalog, scale float64, limits *gfxgo.Limits, warn WarningFunc, errOut *error) gfxgo.Paint {
 	if p.Homography != nil && p.Kind != ScenePaintNone && p.Kind != ScenePaintSolid {
-		if hp, ok := sampleHomographyPaintCore(ctx, p, shapePath, imgCache, fonts, scale, limits, warn); ok {
+		if hp, ok := sampleHomographyPaintCore(ctx, p, shapePath, imgCache, fonts, scale, limits, warn, errOut); ok {
 			return hp
 		}
 	}
@@ -4628,7 +4671,7 @@ func scenePaintToGFXForPathCore(ctx context.Context, p ScenePaint, shapePath *gf
 		if imgCache == nil {
 			imgCache = newRenderImageCache()
 		}
-		surf := imgCache.loadPatternSurface(p.Pattern, p.Color, p.BgColor)
+		surf := imgCache.loadPatternSurface(p.Pattern, p.Color, p.BackgroundColor)
 		if surf == nil {
 			return gfxgo.Solid(p.Color)
 		}
@@ -4966,7 +5009,7 @@ func buildSceneEffectDAGColorMatrix(ops []SceneEffectOp) ([20]float64, bool) {
 			if c > 0 {
 				scale = 1.0 / (1.0 - c)
 			}
-			off := op.Bright + 0.5*(1.0-scale)
+			off := op.Brightness + 0.5*(1.0-scale)
 			m := [20]float64{
 				scale, 0, 0, 0, off,
 				0, scale, 0, 0, off,
@@ -4989,8 +5032,8 @@ func buildSceneEffectDAGColorMatrix(ops []SceneEffectOp) ([20]float64, bool) {
 				mat = mulColorMatrix5x4(hm, mat)
 				active = true
 			}
-			if math.Abs(op.Sat) > 1e-4 {
-				s := math.Max(0, 1.0+op.Sat)
+			if math.Abs(op.Saturation) > 1e-4 {
+				s := math.Max(0, 1.0+op.Saturation)
 				sr := (1.0 - s) * 0.2126
 				sg := (1.0 - s) * 0.7152
 				sb := (1.0 - s) * 0.0722
@@ -5003,11 +5046,11 @@ func buildSceneEffectDAGColorMatrix(ops []SceneEffectOp) ([20]float64, bool) {
 				mat = mulColorMatrix5x4(sm, mat)
 				active = true
 			}
-			if math.Abs(op.Lum) > 1e-4 {
+			if math.Abs(op.Luminance) > 1e-4 {
 				lm := [20]float64{
-					1, 0, 0, 0, op.Lum,
-					0, 1, 0, 0, op.Lum,
-					0, 0, 1, 0, op.Lum,
+					1, 0, 0, 0, op.Luminance,
+					0, 1, 0, 0, op.Luminance,
+					0, 0, 1, 0, op.Luminance,
 					0, 0, 0, 1, 0,
 				}
 				mat = mulColorMatrix5x4(lm, mat)
@@ -5071,9 +5114,9 @@ func buildSceneEffectDAGColorMatrix(ops []SceneEffectOp) ([20]float64, bool) {
 // 入参: is 内阴影效果参数, localMat 对象局部变换矩阵, filterScale 滤镜像素缩放倍率
 // 返回: float64 水平偏移像素, float64 垂直偏移像素
 func computeInnerShadowOffset(is *SceneEffect, localMat gfxgo.Matrix, filterScale float64) (float64, float64) {
-	rad := is.Dir * math.Pi / 180.0
+	rad := is.Direction * math.Pi / 180.0
 	vx, vy := math.Cos(rad), math.Sin(rad)
-	rotWithShape := is.RotWithShape == nil || *is.RotWithShape
+	rotWithShape := is.RotateWithShape == nil || *is.RotateWithShape
 	if rotWithShape && !localMat.IsZero() && !localMat.IsIdentity() {
 		a := localMat.AffineParams()
 		tx := a[0]*vx + a[2]*vy
@@ -5082,7 +5125,7 @@ func computeInnerShadowOffset(is *SceneEffect, localMat gfxgo.Matrix, filterScal
 			vx, vy = tx/norm, ty/norm
 		}
 	}
-	return is.Dist * vx * filterScale, is.Dist * vy * filterScale
+	return is.Distance * vx * filterScale, is.Distance * vy * filterScale
 }
 
 // EstimateSceneEffectsBounds 估算对世界包围盒施加SceneEffects后所需的扩展包围盒（单位pt）
@@ -5634,7 +5677,7 @@ func findMatchingGroupPop(elems []SceneElement, startIdx int) int {
 // 入参: p 源场景画刷, path 局部矢量路径, mat 元素局部变换矩阵
 // 返回: ScenePaint 世界空间画刷, gfxgo.Path 变换后的世界空间路径, bool 是否执行了世界空间展开
 func paintNoRotateWithShape(p ScenePaint, path gfxgo.Path, mat gfxgo.Matrix) (ScenePaint, gfxgo.Path, bool) {
-	if p.RotWithShape == nil || *p.RotWithShape {
+	if p.RotateWithShape == nil || *p.RotateWithShape {
 		return p, path, false
 	}
 	if p.Kind == ScenePaintNone || p.Kind == ScenePaintSolid || mat.IsZero() || mat.IsIdentity() {
@@ -5650,7 +5693,7 @@ func paintNoRotateWithShape(p ScenePaint, path gfxgo.Path, mat gfxgo.Matrix) (Sc
 		return p, path, false
 	}
 	wp := p
-	wp.RotWithShape = nil
+	wp.RotateWithShape = nil
 	if !p.TileRect.Empty() {
 		lb := p.Bounds
 		if lb.Empty() {
@@ -6069,7 +6112,7 @@ func buildTextDecorOnly(t *SceneText, fonts *fontCatalog) (gfxgo.Path, []textStr
 			}
 			glyphs[i] = decorGlyph{r: sg.Rune, gid: gid, x: sg.X, advance: sg.Advance, face: face}
 		}
-	} else if needSlots && t.Text != "" && fonts != nil {
+	} else if (needSlots || (t.Width <= 0 && t.CharSpacing != 0) || isKumimojiHorz) && t.Text != "" && fonts != nil {
 		posGlyphs, _ := fonts.measureRunesWithOpenType(t.FontFamily, t.Weight, t.Bold, t.Italic, size, t.Text, false, t.OpenType)
 		glyphs = make([]decorGlyph, len(posGlyphs))
 		for i, pg := range posGlyphs {
@@ -6104,7 +6147,7 @@ func buildTextDecorOnly(t *SceneText, fonts *fontCatalog) (gfxgo.Path, []textStr
 	measuredEnd := 0.0
 	var isMarkFlags []bool
 	var glyphVisualX []float64
-	if len(glyphs) > 0 && (needSlots || t.Width <= 0) {
+	if len(glyphs) > 0 && (needSlots || t.Width <= 0 || isKumimojiHorz) {
 		isMarkFlags = make([]bool, len(glyphs))
 		glyphVisualX = make([]float64, len(glyphs))
 		spacingAcc := 0.0
@@ -6141,6 +6184,13 @@ func buildTextDecorOnly(t *SceneText, fonts *fontCatalog) (gfxgo.Path, []textStr
 		}
 	}
 	lineW := t.Width
+	if isKumimojiHorz {
+		if measuredEnd > 0 {
+			lineW = measuredEnd
+		} else if lineW > 0 {
+			lineW *= scaleX
+		}
+	}
 	if lineW <= 0 {
 		lineW = measuredEnd
 	}
@@ -6722,6 +6772,13 @@ func buildTextRenderDataEx(t *SceneText, fonts *fontCatalog, imgCache *renderIma
 	res.glyphPath = gpB.Build()
 	res.synBoldPath = sbB.Build()
 	lineW := t.Width
+	if isKumimojiHorz {
+		if measuredEnd > 0 {
+			lineW = measuredEnd
+		} else if lineW > 0 {
+			lineW *= scaleX
+		}
+	}
 	if lineW <= 0 {
 		lineW = measuredEnd
 	}
@@ -6951,9 +7008,9 @@ func recordSceneText(rec *gfxgo.Recorder, t *SceneText, rc *renderContext) {
 	if size <= 0 {
 		size = 11
 	}
-	fillPaint := gfxgo.Solid(t.Color)
+	fillIsOpaqueSolid := t.Color.A >= 1.0-1e-6
 	if t.Fill != nil && t.Fill.Kind != ScenePaintNone {
-		fillPaint = scenePaintToGFX(rc.ctx, *t.Fill, rc.imgCache)
+		fillIsOpaqueSolid = t.Fill.Kind == ScenePaintSolid && t.Fill.Color.A >= 1.0-1e-6
 	}
 	vMode := t.VerticalMode
 	if t.Vertical && vMode == "" {
@@ -6962,10 +7019,18 @@ func recordSceneText(rec *gfxgo.Recorder, t *SceneText, rc *renderContext) {
 	allowGlyphRuns := !t.Emboss && !t.Imprint &&
 		!hasActiveEffects(t.Effects) &&
 		(t.Stroke == nil || t.Stroke.Paint.Kind == ScenePaintNone || t.Stroke.Width <= 0) &&
-		fillPaint.Kind == gfxgo.PaintSolid &&
-		!(t.Vertical && isVerticalStackMode(vMode)) &&
-		fillPaint.Color.A >= 1.0-1e-6
+		fillIsOpaqueSolid &&
+		!(t.Vertical && isVerticalStackMode(vMode))
 	tr := buildTextRenderDataEx(t, rc.fonts, rc.imgCache, 0, allowGlyphRuns)
+	effScale := effectiveRenderScale(rc, localMat)
+	fillPaint := gfxgo.Solid(t.Color)
+	if t.Fill != nil && t.Fill.Kind != ScenePaintNone {
+		fillPaint = scenePaintToGFXForPathCore(rc.ctx, *t.Fill, &tr.glyphPath, rc.imgCache, rc.fonts, effScale, rc.limits, rc.warning, &rc.err)
+		if rc.err != nil {
+			rec.Restore()
+			return
+		}
+	}
 	drawCore := func(r *gfxgo.Recorder) {
 		for i := range tr.glyphRuns {
 			r.DrawGlyphRunOwned(tr.glyphRuns[i], fillPaint)
@@ -7076,6 +7141,29 @@ func recordSceneText(rec *gfxgo.Recorder, t *SceneText, rc *renderContext) {
 					if cl.path.Empty() {
 						continue
 					}
+					var lp gfxgo.Paint
+					fgLayerOpacity := 1.0
+					if cl.paint != nil {
+						lp = scenePaintToGFXForPathCore(rc.ctx, *cl.paint, &cl.path, rc.imgCache, rc.fonts, effScale, rc.limits, rc.warning, &rc.err)
+						if rc.err != nil {
+							break
+						}
+					} else if cl.useForeground {
+						al := clamp01(cl.alpha)
+						if al <= 1e-6 {
+							continue
+						}
+						lp = fillPaint
+						if al < 1-1e-4 {
+							if lp.Kind == gfxgo.PaintSolid {
+								lp.Color.A *= float32(al)
+							} else {
+								fgLayerOpacity = al
+							}
+						}
+					} else {
+						lp = gfxgo.Solid(cl.color)
+					}
 					clips := 0
 					if !cl.clipBoxPath.Empty() {
 						r.PushClip(cl.clipBoxPath, gfxgo.FillNonZero)
@@ -7086,24 +7174,20 @@ func recordSceneText(rec *gfxgo.Recorder, t *SceneText, rc *renderContext) {
 						clips++
 					}
 					useBlend := cl.hasComposite && cl.compositeMode != ColorGlyphCompositeSrcOver
-					if useBlend {
-						r.PushLayer(gfxgo.LayerSpec{Blend: colrCompositeToGFXBlend(cl.compositeMode)})
-					}
-					var lp gfxgo.Paint
-					if cl.paint != nil {
-						lp = scenePaintToGFX(rc.ctx, *cl.paint, rc.imgCache)
-					} else if cl.useForeground {
-						lp = fillPaint
-						if cl.alpha > 0 && cl.alpha < 1-1e-4 && t.Fill == nil {
-							fc := t.Color
-							fc.A *= float32(cl.alpha)
-							lp = gfxgo.Solid(fc)
+					useOpLayer := fgLayerOpacity < 1-1e-4
+					if useBlend || useOpLayer {
+						spec := gfxgo.LayerSpec{}
+						if useBlend {
+							spec.Blend = colrCompositeToGFXBlend(cl.compositeMode)
 						}
-					} else {
-						lp = gfxgo.Solid(cl.color)
+						if useOpLayer {
+							op := float32(fgLayerOpacity)
+							spec.Opacity = &op
+						}
+						r.PushLayer(spec)
 					}
 					r.Fill(cl.path, gfxgo.FillNonZero, lp)
-					if useBlend {
+					if useBlend || useOpLayer {
 						r.PopLayer()
 					}
 					for clips > 0 {
@@ -7143,7 +7227,10 @@ func recordSceneText(rec *gfxgo.Recorder, t *SceneText, rc *renderContext) {
 			}, rc)
 		}
 		if t.Stroke != nil && t.Stroke.Paint.Kind != ScenePaintNone && t.Stroke.Width > 0 && !tr.glyphPath.Empty() {
-			recordStrokeWithCompound(r, tr.glyphPath, t.Stroke, scenePaintToGFX(rc.ctx, t.Stroke.Paint, rc.imgCache))
+			sp := scenePaintToGFXForPathCore(rc.ctx, t.Stroke.Paint, &tr.glyphPath, rc.imgCache, rc.fonts, effScale, rc.limits, rc.warning, &rc.err)
+			if rc.err == nil {
+				recordStrokeWithCompound(r, tr.glyphPath, t.Stroke, sp)
+			}
 		}
 		if !tr.fillDecor.Empty() {
 			r.Fill(tr.fillDecor, gfxgo.FillNonZero, fillPaint)
@@ -7713,7 +7800,92 @@ func recordSceneImage(rec *gfxgo.Recorder, img *SceneImage, rc *renderContext) {
 			}
 		case "emf", "wmf", "emz", "wmz":
 			drawRect, needClip := computeImageCropRect(img.Bounds, img.Crop)
-			if elems, ok := parseMetafileToSceneElementsWithLimits(img.Data, drawRect.Width(), drawRect.Height(), rc.fonts, rc.limits, rc.warning); ok && len(elems) > 0 {
+			needRasterFX := hasPixelImageEffects(img.ImageEffects) || (img.ImageEffects != nil && img.ImageEffects.Tile)
+			if needRasterFX {
+				effScale := math.Max(effectiveRenderScale(rc, img.Matrix), 1.0)
+				isTile := img.ImageEffects != nil && img.ImageEffects.Tile
+				var targetWPt, targetHPt, tileOX, tileOY, tileW, tileH float64
+				if isTile {
+					natWPt, natHPt, ok := metafileNaturalSizePt(img.Data)
+					if !ok {
+						if !img.Bounds.Empty() {
+							natWPt, natHPt = img.Bounds.Width(), img.Bounds.Height()
+						} else {
+							natWPt, natHPt = 64, 64
+						}
+					}
+					natPxW := max(1, int(math.Round(natWPt*96.0/72.0)))
+					natPxH := max(1, int(math.Round(natHPt*96.0/72.0)))
+					tileOX, tileOY, tileW, tileH, _, _ = computeTilePatternBox(img.Bounds, natPxW, natPxH, img.ImageEffects.TileScaleX, img.ImageEffects.TileScaleY, img.ImageEffects.TileOffsetX, img.ImageEffects.TileOffsetY, img.ImageEffects.TileAlign)
+					targetWPt = math.Max(tileW, 1)
+					targetHPt = math.Max(tileH, 1)
+				} else {
+					targetWPt = math.Max(drawRect.Width(), 1)
+					targetHPt = math.Max(drawRect.Height(), 1)
+				}
+				if rgbaMF, rerr := rasterizeMetafileToRGBAWithLimits(rc.ctx, img.Data, targetWPt, targetHPt, effScale, rc.fonts, rc.imgCache, rc.limits, rc.warning); rerr == nil && rgbaMF != nil {
+					if sf, serr := gfxgo.SurfaceFromRGBA(rgbaMF, gfxgo.SRGB()); serr == nil && sf != nil {
+						effOK := true
+						if hasPixelImageEffects(img.ImageEffects) {
+							if effSF, _, ferr := applyImageColorEffectsSurface(rc.ctx, sf, img.ImageEffects); ferr == nil && effSF != nil {
+								sf = effSF
+							} else if ferr != nil && isContextCancelErr(ferr, rc.ctx) {
+								if rc.err == nil {
+									rc.err = contextCancelErr(ferr, rc.ctx)
+								}
+								effOK = false
+							}
+						}
+						if effOK {
+							if isTile {
+								flip := img.ImageEffects.TileFlip
+								if flip == "x" || flip == "y" || flip == "xy" {
+									flipped, ferr := buildFlippedTileRGBAWithLimits(surfaceToRGBA(sf), flip, rc.limits)
+									if ferr != nil {
+										if rc.err == nil {
+											rc.err = ferr
+										}
+										effOK = false
+									} else if flipped != nil {
+										if fs, serr := gfxgo.SurfaceFromRGBA(flipped, gfxgo.SRGB()); serr == nil {
+											sf = fs
+											if flip == "x" || flip == "xy" {
+												tileW *= 2
+											}
+											if flip == "y" || flip == "xy" {
+												tileH *= 2
+											}
+										}
+									}
+								}
+								if effOK {
+									m := gfxgo.Translate(tileOX, tileOY).Mul(gfxgo.Scale(tileW/math.Max(float64(sf.Width), 1), tileH/math.Max(float64(sf.Height), 1)))
+									paint := gfxgo.ImagePaint(sf, m, gfxgo.FilterBilinear)
+									paint.Image.Spread = gfxgo.SpreadRepeat
+									paint.Image.Opacity = float32(opacity)
+									r.Fill(rectToPath(img.Bounds), gfxgo.FillNonZero, paint)
+								}
+							} else {
+								r.PushClip(rectToPath(img.Bounds), gfxgo.FillNonZero)
+								r.DrawImage(sf, drawRect, gfxgo.FilterBilinear, float32(opacity))
+								r.PopClip()
+							}
+						}
+					}
+				} else if rerr != nil {
+					if isContextCancelErr(rerr, rc.ctx) {
+						if rc.err == nil {
+							rc.err = contextCancelErr(rerr, rc.ctx)
+						}
+					} else if errors.Is(rerr, ErrLimitExceeded) || errors.Is(rerr, gfxgo.ErrLimit) {
+						if rc.err == nil {
+							rc.err = rerr
+						}
+					} else if rc.warning != nil {
+						rc.warning(Diagnostic{Stage: "render", Code: "metafileDecodeFailed", Message: rerr.Error()})
+					}
+				}
+			} else if elems, ok := parseMetafileToSceneElementsWithLimits(img.Data, drawRect.Width(), drawRect.Height(), rc.fonts, rc.limits, rc.warning); ok && len(elems) > 0 {
 				if needClip {
 					var clipPB gfxgo.PathBuilder
 					clipPB.AddRect(img.Bounds)
@@ -8397,7 +8569,7 @@ func svgFilterPadding(eff *SceneEffects, strokePad float64) float64 {
 		return pad
 	}
 	if sh := eff.OuterShadow; sh != nil {
-		if v := math.Abs(sh.Dist) + sh.Blur*3.0 + 8.0; v > pad {
+		if v := math.Abs(sh.Distance) + sh.Blur*3.0 + 8.0; v > pad {
 			pad = v
 		}
 	}
@@ -8417,7 +8589,7 @@ func svgFilterPadding(eff *SceneEffects, strokePad float64) float64 {
 		}
 	}
 	if is := eff.InnerShadow; is != nil {
-		if v := math.Abs(is.Dist) + is.Blur*3.0 + 8.0; v > pad {
+		if v := math.Abs(is.Distance) + is.Blur*3.0 + 8.0; v > pad {
 			pad = v
 		}
 	}
@@ -9300,12 +9472,12 @@ func (r *Renderer) ViewPageScene(ctx context.Context, pageIndex int, fn func(*Pa
 
 // presentationReaderOptions 合并Renderer覆盖的FontCache、Fonts、SceneOutlineMode与Warning配置生成Presentation渲染选项
 // 入参: rd 底层只读阅读器
-// 返回: []ReaderOption 合并后的渲染配置切片, error FontCache已关闭时返回os.ErrClosed
-func (r *Renderer) presentationReaderOptions(rd *Reader) ([]ReaderOption, error) {
+// 返回: []ReadOption 合并后的渲染配置切片, error FontCache已关闭时返回os.ErrClosed
+func (r *Renderer) presentationReaderOptions(rd *Reader) ([]ReadOption, error) {
 	r.mu.Lock()
 	rOpts := r.opts
 	r.mu.Unlock()
-	opts := make([]ReaderOption, 0, 4)
+	opts := make([]ReadOption, 0, 4)
 	if rOpts.FontCache != nil {
 		if rOpts.FontCache.catalogFor(nil) == nil {
 			return nil, os.ErrClosed
@@ -10333,9 +10505,17 @@ func (c *renderImageCache) loadBitmapWithSumLimits(ctx context.Context, data []b
 	}
 	c.mu.Unlock()
 	if limits != nil {
-		if info, perr := baseimg.Probe(data); perr == nil && info.Width > 0 && info.Height > 0 {
+		maxPx, maxMem := extractBaseImageLimits(limits)
+		if info, perr := baseimg.ProbeWithLimits(ctx, data, maxPx, maxMem); perr == nil && info.Width > 0 && info.Height > 0 {
 			if lerr := checkBitmapDecodeLimits(info.Width, info.Height, limits); lerr != nil {
 				return nil, sum, lerr
+			}
+		} else if perr != nil {
+			if isContextCancelErr(perr, ctx) {
+				return nil, sum, contextCancelErr(perr, ctx)
+			}
+			if errors.Is(perr, baseimg.ErrLimitExceeded) {
+				return nil, sum, fmt.Errorf("%w: %w: %w", ErrLimitExceeded, gfxgo.ErrLimit, perr)
 			}
 		}
 	}
@@ -10538,14 +10718,15 @@ func (c *renderImageCache) loadBitmapWithEffectsLimits(ctx context.Context, data
 // 入参: pattern 预置图案名称, fg 前景色, bg 背景色
 // 返回: *gfxgo.Surface 8x8预乘图案表面，创建失败返回nil
 func (c *renderImageCache) loadPatternSurface(pattern string, fg, bg gfxgo.Color) *gfxgo.Surface {
-	key := patternCacheKey{pattern: pattern, fg: packColorRGBA8(fg), bg: packColorRGBA8(bg)}
+	normPattern := strings.ToLower(strings.TrimSpace(pattern))
+	key := patternCacheKey{pattern: normPattern, fg: packColorRGBA8(fg), bg: packColorRGBA8(bg)}
 	c.mu.Lock()
 	if surf, ok := c.patterns[key]; ok {
 		c.mu.Unlock()
 		return surf
 	}
 	c.mu.Unlock()
-	bits, ok := dmlPatternBits[pattern]
+	bits, ok := PatternBits(pattern)
 	if !ok {
 		bits = dmlPatternBits["pct50"]
 	}
@@ -11335,9 +11516,9 @@ func (w *svgSceneWriter) addEffectFilterDef(eff *SceneEffects, bounds gfxgo.Rect
 	}
 	mergeNodes := make([]string, 0, 3)
 	if sh := eff.OuterShadow; sh != nil {
-		rad := sh.Dir * math.Pi / 180.0
-		dx := sh.Dist * math.Cos(rad)
-		dy := sh.Dist * math.Sin(rad)
+		rad := sh.Direction * math.Pi / 180.0
+		dx := sh.Distance * math.Cos(rad)
+		dy := sh.Distance * math.Sin(rad)
 		w.defs.WriteString(`<feGaussianBlur in="SourceAlpha" stdDeviation="`)
 		w.writeNum(&w.defs, math.Max(sh.Blur*0.5, 0))
 		w.defs.WriteString(`" result="shBlur"/><feOffset in="shBlur" dx="`)
@@ -11362,9 +11543,9 @@ func (w *svgSceneWriter) addEffectFilterDef(eff *SceneEffects, bounds gfxgo.Rect
 		mergeNodes = append(mergeNodes, "glOut")
 	}
 	if is := eff.InnerShadow; is != nil {
-		rad := is.Dir * math.Pi / 180.0
-		dx := is.Dist * math.Cos(rad)
-		dy := is.Dist * math.Sin(rad)
+		rad := is.Direction * math.Pi / 180.0
+		dx := is.Distance * math.Cos(rad)
+		dy := is.Distance * math.Sin(rad)
 		w.defs.WriteString(`<feOffset in="SourceAlpha" dx="`)
 		w.writeNum(&w.defs, dx)
 		w.defs.WriteString(`" dy="`)
@@ -11418,6 +11599,7 @@ func (w *svgSceneWriter) writePerspectiveShadowRaster(sh *SceneEffect, shMat gfx
 	if !isFiniteFloat(scale) || scale <= 0 {
 		scale = 1.0
 	}
+	clampedScale := false
 	if limPx, hasLim := resolveRenderPixelLimit(w.opts.Limits, renderMaxDecodePixels); hasLim {
 		maxPixels := float64(limPx)
 		if area := (dw * scale) * (dh * scale); !isFiniteFloat(area) || area > maxPixels {
@@ -11425,16 +11607,24 @@ func (w *svgSceneWriter) writePerspectiveShadowRaster(sh *SceneEffect, shMat gfx
 				return false
 			}
 			scale *= math.Sqrt(maxPixels / area)
+			clampedScale = true
 		}
 	}
-	pxWF := math.Ceil(dw * scale)
-	pxHF := math.Ceil(dh * scale)
-	if !isFiniteFloat(pxWF) || !isFiniteFloat(pxHF) || pxWF <= 0 || pxHF <= 0 || pxWF > math.MaxInt32 || pxHF > math.MaxInt32 {
+	var pxWF, pxHF float64
+	if clampedScale {
+		pxWF = math.Floor(dw * scale)
+		pxHF = math.Floor(dh * scale)
+	} else {
+		pxWF = math.Ceil(dw * scale)
+		pxHF = math.Ceil(dh * scale)
+	}
+	if !isFiniteFloat(pxWF) || !isFiniteFloat(pxHF) || pxWF > math.MaxInt32 || pxHF > math.MaxInt32 {
 		return false
 	}
 	pxW := max(1, int(pxWF))
 	pxH := max(1, int(pxHF))
 	if err := checkBitmapDecodeLimits(pxW, pxH, w.opts.Limits); err != nil {
+		w.warn("svg", "fallbackRasterFailed", err.Error())
 		return false
 	}
 	ic := w.imgCache
@@ -11457,6 +11647,7 @@ func (w *svgSceneWriter) writePerspectiveShadowRaster(sh *SceneEffect, shMat gfx
 		ctx:         w.ctx,
 		fonts:       w.fonts,
 		imgCache:    ic,
+		limits:      w.opts.Limits,
 		warning:     w.warning,
 		scale:       scale,
 		ctm:         gfxgo.Identity(),
@@ -11465,19 +11656,27 @@ func (w *svgSceneWriter) writePerspectiveShadowRaster(sh *SceneEffect, shMat gfx
 	if err := recordSceneElements(rec, bodyElems, rc); err != nil {
 		if isContextCancelErr(err, w.ctx) && w.ctxErr == nil {
 			w.ctxErr = contextCancelErr(err, w.ctx)
+		} else if !isContextCancelErr(err, w.ctx) {
+			w.warn("svg", "fallbackRasterFailed", err.Error())
 		}
 		return false
 	}
 	rec.PopLayer()
 	rec.Restore()
 	bg := gfxgo.Transparent
-	rgba, rerr := gfxgo.RenderImage(w.ctx, rec.Finish(), pxW, pxH, gfxgo.RenderOptions{
+	renderOpts := gfxgo.RenderOptions{
 		Transform:  gfxgo.Scale(float64(pxW)/dw, float64(pxH)/dh),
 		Background: &bg,
-	})
+	}
+	if w.opts.Limits != nil {
+		renderOpts.Limits = *w.opts.Limits
+	}
+	rgba, rerr := gfxgo.RenderImage(w.ctx, rec.Finish(), pxW, pxH, renderOpts)
 	if rerr != nil {
 		if isContextCancelErr(rerr, w.ctx) && w.ctxErr == nil {
 			w.ctxErr = contextCancelErr(rerr, w.ctx)
+		} else if !isContextCancelErr(rerr, w.ctx) {
+			w.warn("svg", "fallbackRasterFailed", rerr.Error())
 		}
 		return false
 	}
@@ -12082,7 +12281,7 @@ func (w *svgSceneWriter) resolveSVGPaintForPath(p ScenePaint, shapePath *gfxgo.P
 		w.defs.WriteString(`</radialGradient>`)
 		return "url(#" + id + ")", 1
 	case ScenePaintPattern:
-		bits, ok := dmlPatternBits[p.Pattern]
+		bits, ok := PatternBits(p.Pattern)
 		if !ok {
 			bits = dmlPatternBits["pct50"]
 		}
@@ -12094,13 +12293,13 @@ func (w *svgSceneWriter) resolveSVGPaintForPath(p ScenePaint, shapePath *gfxgo.P
 			w.writeNamedMatrixAttr(&w.defs, "patternTransform", *affineMat)
 		}
 		w.defs.WriteByte('>')
-		if p.BgColor.A > 1e-4 {
+		if p.BackgroundColor.A > 1e-4 {
 			w.defs.WriteString(`<rect width="8" height="8" fill="`)
-			w.writeHexColor(&w.defs, p.BgColor)
+			w.writeHexColor(&w.defs, p.BackgroundColor)
 			w.defs.WriteByte('"')
-			if p.BgColor.A < 1-1e-4 {
+			if p.BackgroundColor.A < 1-1e-4 {
 				w.defs.WriteString(` fill-opacity="`)
-				w.writeNum(&w.defs, float64(p.BgColor.A))
+				w.writeNum(&w.defs, float64(p.BackgroundColor.A))
 				w.defs.WriteByte('"')
 			}
 			w.defs.WriteString(`/>`)
@@ -12285,11 +12484,11 @@ func (w *svgSceneWriter) resolveSVGPaintForPath(p ScenePaint, shapePath *gfxgo.P
 				return "url(#" + id + ")", 1
 			}
 		}
-		rawBytes, rgbaImg, mime := w.prepareImagePayload(p.ImageData, fmtLow, b, p.ImageEffects)
+		drawRect, _ := computeImageCropRect(b, p.Crop)
+		rawBytes, rgbaImg, mime := w.prepareImagePayload(p.ImageData, fmtLow, drawRect, p.ImageEffects)
 		if mime == "" {
 			return "none", 0
 		}
-		drawRect, _ := computeImageCropRect(b, p.Crop)
 		id := w.allocID("p")
 		mark := w.defs.Len()
 		w.defs.WriteString(`<pattern id="`)
@@ -13516,9 +13715,13 @@ func (w *svgSceneWriter) writeTextAsPaths(t *SceneText, size, _ float64) {
 			p.Bounds = cl.path.Bounds()
 			lAttr, lOp = w.resolveSVGPaint(p)
 		} else if cl.useForeground {
-			lAttr, lOp = fillAttr, fillOp
-			if cl.alpha > 0 && cl.alpha < 1-1e-4 {
-				lOp *= cl.alpha
+			lAttr, lOp = fillAttr, fillOp*clamp01(cl.alpha)
+			if lOp <= 1e-6 {
+				for clips > 0 {
+					w.body.WriteString(`</g>`)
+					clips--
+				}
+				continue
 			}
 		}
 		w.body.WriteString(`<path d="`)
@@ -13626,47 +13829,8 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 		format = strings.ToLower(strings.TrimSpace(img.Format))
 	}
 	fid := w.addEffectFilterDef(img.Effects, img.Bounds, 0)
-	if format == "emf" || format == "wmf" || format == "emz" || format == "wmz" {
-		drawRect, needClip := computeImageCropRect(img.Bounds, img.Crop)
-		if elems, ok := parseMetafileToSceneElementsWithLimits(imgData, drawRect.Width(), drawRect.Height(), w.fonts, w.opts.Limits, w.warning); ok && len(elems) > 0 {
-			w.body.WriteString(`<g`)
-			if img.Opacity > 0 && img.Opacity < 1-1e-4 {
-				w.body.WriteString(` opacity="`)
-				w.writeNum(&w.body, img.Opacity)
-				w.body.WriteByte('"')
-			}
-			if fid != "" {
-				w.body.WriteString(` filter="url(#`)
-				w.body.WriteString(fid)
-				w.body.WriteString(`)"`)
-			}
-			w.writeMatrixAttr(&w.body, img.Matrix)
-			w.body.WriteByte('>')
-			if needClip {
-				var pb gfxgo.PathBuilder
-				pb.AddRect(img.Bounds)
-				cid := w.addClipDef(pb.Build(), gfxgo.FillNonZero)
-				w.body.WriteString(`<g clip-path="url(#`)
-				w.body.WriteString(cid)
-				w.body.WriteString(`)">`)
-			}
-			w.body.WriteString(`<g`)
-			w.writeMatrixAttr(&w.body, gfxgo.Translate(drawRect.Min.X, drawRect.Min.Y))
-			w.body.WriteByte('>')
-			if err := w.writeElements(w.ctx, elems); err != nil && w.ctxErr == nil {
-				w.ctxErr = err
-			}
-			w.body.WriteString(`</g>`)
-			if needClip {
-				w.body.WriteString(`</g>`)
-			}
-			w.body.WriteString(`</g>`)
-		} else {
-			w.warn("svg", "metafileDecodeFailed", "failed to decode embedded metafile")
-		}
-		return
-	}
-	if w.opts.OmitImages {
+	isVectorMetafile := isMetafileFormat(format) && !hasPixelImageEffects(img.ImageEffects) && (img.ImageEffects == nil || !img.ImageEffects.Tile)
+	if w.opts.OmitImages && !isVectorMetafile {
 		return
 	}
 	sc3 := dmlScene3DFromPublic(img.Scene3D)
@@ -13684,7 +13848,7 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 		}
 	}
 	quad3DMat, has3DProj := dmlProject3DQuadMatrix(img.Bounds, sc3, sp3.Z)
-	if has3DProj && !quad3DMat.IsAffine() {
+	if has3DProj && !quad3DMat.IsAffine() && !w.opts.OmitImages {
 		projB := transformRectBounds(img.Bounds, quad3DMat)
 		wPt, hPt := projB.Width(), projB.Height()
 		if !projB.Empty() && isFiniteFloat(wPt) && isFiniteFloat(hPt) {
@@ -13775,17 +13939,101 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 			effMat = effMat.Mul(quad3DMat)
 		}
 	}
+	if isVectorMetafile {
+		drawRect, needClip := computeImageCropRect(img.Bounds, img.Crop)
+		if elems, ok := parseMetafileToSceneElementsWithLimits(imgData, drawRect.Width(), drawRect.Height(), w.fonts, w.opts.Limits, w.warning); ok && len(elems) > 0 {
+			w.body.WriteString(`<g`)
+			if img.Opacity > 0 && img.Opacity < 1-1e-4 {
+				w.body.WriteString(` opacity="`)
+				w.writeNum(&w.body, img.Opacity)
+				w.body.WriteByte('"')
+			}
+			if fid != "" {
+				w.body.WriteString(` filter="url(#`)
+				w.body.WriteString(fid)
+				w.body.WriteString(`)"`)
+			}
+			w.writeMatrixAttr(&w.body, effMat)
+			w.body.WriteByte('>')
+			if needClip {
+				var pb gfxgo.PathBuilder
+				pb.AddRect(img.Bounds)
+				cid := w.addClipDef(pb.Build(), gfxgo.FillNonZero)
+				w.body.WriteString(`<g clip-path="url(#`)
+				w.body.WriteString(cid)
+				w.body.WriteString(`)">`)
+			}
+			w.body.WriteString(`<g`)
+			w.writeMatrixAttr(&w.body, gfxgo.Translate(drawRect.Min.X, drawRect.Min.Y))
+			w.body.WriteByte('>')
+			if err := w.writeElements(w.ctx, elems); err != nil && w.ctxErr == nil {
+				w.ctxErr = err
+			}
+			w.body.WriteString(`</g>`)
+			if needClip {
+				w.body.WriteString(`</g>`)
+			}
+			w.body.WriteString(`</g>`)
+		} else {
+			w.warn("svg", "metafileDecodeFailed", "failed to decode embedded metafile")
+		}
+		if len(front3D) > 0 {
+			if err := w.writeElements(w.ctx, front3D); err != nil && w.ctxErr == nil {
+				w.ctxErr = err
+			}
+		}
+		return
+	}
 	if img.ImageEffects != nil && img.ImageEffects.Tile {
-		tileRGBA := w.decodeImageToRGBA(imgData, format, img.Bounds, img.ImageEffects)
+		tileRef := img.Bounds
+		hasNatPx := false
+		natPxW, natPxH := 0, 0
+		if format == "svg" {
+			ic := w.imgCache
+			if ic == nil {
+				ic = newRenderImageCache()
+				w.imgCache = ic
+			}
+			if cached, cerr := ic.loadSVG(w.ctx, imgData, w.fonts); cerr == nil && cached != nil && cached.scene != nil {
+				sw, sh := cached.w, cached.h
+				if !isFiniteFloat(sw) || sw <= 0 || !isFiniteFloat(sh) || sh <= 0 {
+					sb := cached.scene.Bounds()
+					sw, sh = sb.Width(), sb.Height()
+				}
+				if isFiniteFloat(sw) && sw > 0 && isFiniteFloat(sh) && sh > 0 {
+					natPxW = max(1, int(math.Round(sw)))
+					natPxH = max(1, int(math.Round(sh)))
+					hasNatPx = true
+					_, _, stw, sth, _, _ := computeTilePatternBox(img.Bounds, natPxW, natPxH, img.ImageEffects.TileScaleX, img.ImageEffects.TileScaleY, img.ImageEffects.TileOffsetX, img.ImageEffects.TileOffsetY, img.ImageEffects.TileAlign)
+					tileRef = gfxgo.RectXYWH(0, 0, stw, sth)
+				}
+			}
+		} else if isMetafileFormat(format) {
+			if nw, nh, ok := metafileNaturalSizePt(imgData); ok {
+				natPxW = max(1, int(math.Round(nw*96.0/72.0)))
+				natPxH = max(1, int(math.Round(nh*96.0/72.0)))
+				hasNatPx = true
+				_, _, stw, sth, _, _ := computeTilePatternBox(img.Bounds, natPxW, natPxH, img.ImageEffects.TileScaleX, img.ImageEffects.TileScaleY, img.ImageEffects.TileOffsetX, img.ImageEffects.TileOffsetY, img.ImageEffects.TileAlign)
+				tileRef = gfxgo.RectXYWH(0, 0, stw, sth)
+			}
+		}
+		tileRGBA := w.decodeImageToRGBA(imgData, format, tileRef, img.ImageEffects)
 		if w.ctxErr != nil {
 			return
 		}
 		if tileRGBA != nil {
 			origW, origH := tileRGBA.Bounds().Dx(), tileRGBA.Bounds().Dy()
+			if hasNatPx {
+				origW, origH = natPxW, natPxH
+			}
 			ox, oy, singleTW, singleTH, _, _ := computeTilePatternBox(img.Bounds, origW, origH, img.ImageEffects.TileScaleX, img.ImageEffects.TileScaleY, img.ImageEffects.TileOffsetX, img.ImageEffects.TileOffsetY, img.ImageEffects.TileAlign)
 			tw, th := singleTW, singleTH
+			tileFlipOK := true
 			if img.ImageEffects.TileFlip == "x" || img.ImageEffects.TileFlip == "y" || img.ImageEffects.TileFlip == "xy" {
-				if flipped := buildFlippedTileRGBA(tileRGBA, img.ImageEffects.TileFlip); flipped != nil {
+				if flipped, ferr := buildFlippedTileRGBAWithLimits(tileRGBA, img.ImageEffects.TileFlip, w.opts.Limits); ferr != nil {
+					w.warn("svg", "imageDecodeFailed", ferr.Error())
+					tileFlipOK = false
+				} else if flipped != nil {
 					tileRGBA = flipped
 					if img.ImageEffects.TileFlip == "x" || img.ImageEffects.TileFlip == "xy" {
 						tw = singleTW * 2
@@ -13795,66 +14043,69 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 					}
 				}
 			}
-			pid := w.allocID("p")
-			mark := w.defs.Len()
-			w.defs.WriteString(`<pattern id="`)
-			w.defs.WriteString(pid)
-			w.defs.WriteString(`" patternUnits="userSpaceOnUse" x="`)
-			w.writeNum(&w.defs, ox)
-			w.defs.WriteString(`" y="`)
-			w.writeNum(&w.defs, oy)
-			w.defs.WriteString(`" width="`)
-			w.writeNum(&w.defs, tw)
-			w.defs.WriteString(`" height="`)
-			w.writeNum(&w.defs, th)
-			w.defs.WriteString(`"><image width="`)
-			w.writeNum(&w.defs, tw)
-			w.defs.WriteString(`" height="`)
-			w.writeNum(&w.defs, th)
-			w.defs.WriteString(`" preserveAspectRatio="none" href="data:image/png;base64,`)
-			if err := w.writePNGDataBase64(&w.defs, tileRGBA); err == nil {
-				w.defs.WriteString(`"/></pattern>`)
-				w.body.WriteString(`<rect x="`)
-				w.writeNum(&w.body, img.Bounds.Min.X)
-				w.body.WriteString(`" y="`)
-				w.writeNum(&w.body, img.Bounds.Min.Y)
-				w.body.WriteString(`" width="`)
-				w.writeNum(&w.body, img.Bounds.Width())
-				w.body.WriteString(`" height="`)
-				w.writeNum(&w.body, img.Bounds.Height())
-				w.body.WriteString(`" fill="url(#`)
-				w.body.WriteString(pid)
-				w.body.WriteString(`)"`)
-				if img.Opacity > 0 && img.Opacity < 1-1e-4 {
-					w.body.WriteString(` opacity="`)
-					w.writeNum(&w.body, img.Opacity)
-					w.body.WriteByte('"')
-				}
-				if fid != "" {
-					w.body.WriteString(` filter="url(#`)
-					w.body.WriteString(fid)
+			if tileFlipOK {
+				pid := w.allocID("p")
+				mark := w.defs.Len()
+				w.defs.WriteString(`<pattern id="`)
+				w.defs.WriteString(pid)
+				w.defs.WriteString(`" patternUnits="userSpaceOnUse" x="`)
+				w.writeNum(&w.defs, ox)
+				w.defs.WriteString(`" y="`)
+				w.writeNum(&w.defs, oy)
+				w.defs.WriteString(`" width="`)
+				w.writeNum(&w.defs, tw)
+				w.defs.WriteString(`" height="`)
+				w.writeNum(&w.defs, th)
+				w.defs.WriteString(`"><image width="`)
+				w.writeNum(&w.defs, tw)
+				w.defs.WriteString(`" height="`)
+				w.writeNum(&w.defs, th)
+				w.defs.WriteString(`" preserveAspectRatio="none" href="data:image/png;base64,`)
+				if err := w.writePNGDataBase64(&w.defs, tileRGBA); err == nil {
+					w.defs.WriteString(`"/></pattern>`)
+					w.body.WriteString(`<rect x="`)
+					w.writeNum(&w.body, img.Bounds.Min.X)
+					w.body.WriteString(`" y="`)
+					w.writeNum(&w.body, img.Bounds.Min.Y)
+					w.body.WriteString(`" width="`)
+					w.writeNum(&w.body, img.Bounds.Width())
+					w.body.WriteString(`" height="`)
+					w.writeNum(&w.body, img.Bounds.Height())
+					w.body.WriteString(`" fill="url(#`)
+					w.body.WriteString(pid)
 					w.body.WriteString(`)"`)
-				}
-				w.writeMatrixAttr(&w.body, effMat)
-				w.body.WriteString(`/>`)
-				if len(front3D) > 0 {
-					if err := w.writeElements(w.ctx, front3D); err != nil && w.ctxErr == nil {
-						w.ctxErr = err
+					if img.Opacity > 0 && img.Opacity < 1-1e-4 {
+						w.body.WriteString(` opacity="`)
+						w.writeNum(&w.body, img.Opacity)
+						w.body.WriteByte('"')
 					}
+					if fid != "" {
+						w.body.WriteString(` filter="url(#`)
+						w.body.WriteString(fid)
+						w.body.WriteString(`)"`)
+					}
+					w.writeMatrixAttr(&w.body, effMat)
+					w.body.WriteString(`/>`)
+					if len(front3D) > 0 {
+						if err := w.writeElements(w.ctx, front3D); err != nil && w.ctxErr == nil {
+							w.ctxErr = err
+						}
+					}
+					return
+				} else if isContextCancelErr(err, w.ctx) {
+					w.defs.Truncate(mark)
+					if w.ctxErr == nil {
+						w.ctxErr = contextCancelErr(err, w.ctx)
+					}
+					return
 				}
-				return
-			} else if isContextCancelErr(err, w.ctx) {
 				w.defs.Truncate(mark)
-				if w.ctxErr == nil {
-					w.ctxErr = contextCancelErr(err, w.ctx)
-				}
-				return
 			}
-			w.defs.Truncate(mark)
 		}
 	}
 	w.lastDecodeWarned = false
-	rawBytes, rgbaImg, mime := w.prepareImagePayload(imgData, format, img.Bounds, img.ImageEffects)
+	drawRect, needClip := computeImageCropRect(img.Bounds, img.Crop)
+	rawBytes, rgbaImg, mime := w.prepareImagePayload(imgData, format, drawRect, img.ImageEffects)
 	if w.ctxErr != nil {
 		return
 	}
@@ -13864,7 +14115,6 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 		}
 		return
 	}
-	drawRect, needClip := computeImageCropRect(img.Bounds, img.Crop)
 	bodyMark := w.body.Len()
 	if needClip {
 		var pb gfxgo.PathBuilder
@@ -13916,9 +14166,12 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 				if rgbaImg != nil {
 					natW = float64(rgbaImg.Bounds().Dx())
 					natH = float64(rgbaImg.Bounds().Dy())
-				} else if info, perr := baseimg.Probe(payload); perr == nil && info.Width > 0 && info.Height > 0 {
-					natW = float64(info.Width)
-					natH = float64(info.Height)
+				} else {
+					maxPx, maxMem := extractBaseImageLimits(w.opts.Limits)
+					if info, perr := baseimg.ProbeWithLimits(w.ctx, payload, maxPx, maxMem); perr == nil && info.Width > 0 && info.Height > 0 {
+						natW = float64(info.Width)
+						natH = float64(info.Height)
+					}
 				}
 				if !isFiniteFloat(natW) || !isFiniteFloat(natH) || natW <= 0 || natH <= 0 {
 					natW = math.Max(drawRect.Width(), 1)

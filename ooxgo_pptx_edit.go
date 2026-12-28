@@ -142,7 +142,7 @@ type SlideTableStyleOptions struct {
 	BandColSize  int
 	Theme        *Theme
 	ColorMap     map[string]string
-	CustomStyles []TableStyleDef
+	CustomStyles []SlideTableStyleDef
 }
 
 // pptxPathContour 保存单个闭合子轮廓路径、有向面积与包围盒用于拆分碎片聚类
@@ -313,8 +313,8 @@ func pptxElementWorldPath(el *SlideElement) gfxgo.Path {
 		return gfxgo.Path{}
 	}
 	var local gfxgo.Path
-	if el.CustomGeom != nil {
-		if dg := pptxCustomGeometryFromPublic(el.CustomGeom); dg != nil {
+	if el.CustomGeometry != nil {
+		if dg := pptxCustomGeometryFromPublic(el.CustomGeometry); dg != nil {
 			local = buildCustomGeometry(*dg, w, h)
 		}
 	}
@@ -322,7 +322,7 @@ func pptxElementWorldPath(el *SlideElement) gfxgo.Path {
 		local = *el.CustomPath
 	}
 	if local.Empty() {
-		preset := el.PresetGeom
+		preset := el.PresetGeometry
 		if preset == "" {
 			preset = "rect"
 		}
@@ -502,8 +502,8 @@ func pptxSplitPathToComponents(p gfxgo.Path) []gfxgo.Path {
 
 // pptxPathToCustomGeometry 将局部坐标系矢量路径转换为完整可往返ECMA-376<a:custGeom>结构
 // 入参: localPath 局部坐标路径（原点位于包围盒左上角）, bounds 形状外包围盒(pt)
-// 返回: *CustomGeometry 公开自定义几何定义指针
-func pptxPathToCustomGeometry(localPath gfxgo.Path, bounds gfxgo.Rect) *CustomGeometry {
+// 返回: *SlideCustomGeometry 公开自定义几何定义指针
+func pptxPathToCustomGeometry(localPath gfxgo.Path, bounds gfxgo.Rect) *SlideCustomGeometry {
 	wPt := math.Max(bounds.Width(), 0.01)
 	hPt := math.Max(bounds.Height(), 0.01)
 	wGrid := math.Max(math.Round(wPt*emuPerPt), 1)
@@ -513,40 +513,40 @@ func pptxPathToCustomGeometry(localPath gfxgo.Path, bounds gfxgo.Rect) *CustomGe
 		gy := math.Round(pt.Y * emuPerPt)
 		return [2]string{strconv.FormatInt(int64(gx), 10), strconv.FormatInt(int64(gy), 10)}
 	}
-	var cmds []CustomGeometryCmd
+	var cmds []SlideCustomGeometryCmd
 	var cur, subStart gfxgo.Point
 	for seg := range localPath.Segments() {
 		switch seg.Verb {
 		case gfxgo.VerbMove:
-			cmds = append(cmds, CustomGeometryCmd{Kind: "moveTo", Points: [][2]string{fmtPt(seg.P0)}})
+			cmds = append(cmds, SlideCustomGeometryCmd{Kind: "moveTo", Points: [][2]string{fmtPt(seg.P0)}})
 			cur = seg.P0
 			subStart = seg.P0
 		case gfxgo.VerbLine:
-			cmds = append(cmds, CustomGeometryCmd{Kind: "lnTo", Points: [][2]string{fmtPt(seg.P0)}})
+			cmds = append(cmds, SlideCustomGeometryCmd{Kind: "lnTo", Points: [][2]string{fmtPt(seg.P0)}})
 			cur = seg.P0
 		case gfxgo.VerbQuad:
-			cmds = append(cmds, CustomGeometryCmd{Kind: "quadBezTo", Points: [][2]string{fmtPt(seg.P0), fmtPt(seg.P1)}})
+			cmds = append(cmds, SlideCustomGeometryCmd{Kind: "quadBezTo", Points: [][2]string{fmtPt(seg.P0), fmtPt(seg.P1)}})
 			cur = seg.P1
 		case gfxgo.VerbCubic:
-			cmds = append(cmds, CustomGeometryCmd{Kind: "cubicBezTo", Points: [][2]string{fmtPt(seg.P0), fmtPt(seg.P1), fmtPt(seg.P2)}})
+			cmds = append(cmds, SlideCustomGeometryCmd{Kind: "cubicBezTo", Points: [][2]string{fmtPt(seg.P0), fmtPt(seg.P1), fmtPt(seg.P2)}})
 			cur = seg.P2
 		case gfxgo.VerbConic:
 			if !isFiniteFloat(seg.Weight) || seg.Weight <= 0 {
-				cmds = append(cmds, CustomGeometryCmd{Kind: "lnTo", Points: [][2]string{fmtPt(seg.P1)}})
+				cmds = append(cmds, SlideCustomGeometryCmd{Kind: "lnTo", Points: [][2]string{fmtPt(seg.P1)}})
 			} else {
 				gfxgo.ConicToCubics(cur, seg.P0, seg.P1, seg.Weight, 0.05, func(c1, c2, end gfxgo.Point) {
-					cmds = append(cmds, CustomGeometryCmd{Kind: "cubicBezTo", Points: [][2]string{fmtPt(c1), fmtPt(c2), fmtPt(end)}})
+					cmds = append(cmds, SlideCustomGeometryCmd{Kind: "cubicBezTo", Points: [][2]string{fmtPt(c1), fmtPt(c2), fmtPt(end)}})
 				})
 			}
 			cur = seg.P1
 		case gfxgo.VerbClose:
-			cmds = append(cmds, CustomGeometryCmd{Kind: "close"})
+			cmds = append(cmds, SlideCustomGeometryCmd{Kind: "close"})
 			cur = subStart
 		}
 	}
-	return &CustomGeometry{
-		TextRect: &GeometryTextRect{Left: "l", Top: "t", Right: "r", Bottom: "b"},
-		Paths: []CustomGeometryPath{{
+	return &SlideCustomGeometry{
+		TextRect: &SlideGeometryTextRect{Left: "l", Top: "t", Right: "r", Bottom: "b"},
+		Paths: []SlideCustomGeometryPath{{
 			Width:       wGrid,
 			Height:      hGrid,
 			Fill:        "norm",
@@ -569,8 +569,8 @@ func pptxBuildMergedElement(tmpl *SlideElement, worldPath gfxgo.Path, shapeID ui
 	el.Placeholder = ""
 	el.PlaceholderIndex = ""
 	el.IsConnector = false
-	el.StartConnID = 0
-	el.EndConnID = 0
+	el.StartConnectionID = 0
+	el.EndConnectionID = 0
 	el.Bounds = b
 	el.Rotation = 0
 	el.HasExplicitRotation = false
@@ -578,10 +578,10 @@ func pptxBuildMergedElement(tmpl *SlideElement, worldPath gfxgo.Path, shapeID ui
 	el.HasExplicitFlipH = false
 	el.FlipV = false
 	el.HasExplicitFlipV = false
-	el.PresetGeom = ""
+	el.PresetGeometry = ""
 	el.AdjustValues = nil
 	el.CustomPath = &local
-	el.CustomGeom = pptxPathToCustomGeometry(local, b)
+	el.CustomGeometry = pptxPathToCustomGeometry(local, b)
 	el.Children = nil
 	el.GroupChildBounds = nil
 	el.Table = nil
@@ -834,8 +834,8 @@ func pptxRecalculateElementAutoFit(el *SlideElement, fonts *fontCatalog) (float6
 		wrap = *el.TextWrap
 	}
 	spcFirstLast := false
-	if el.TextSpaceFirstLastPara != nil {
-		spcFirstLast = *el.TextSpaceFirstLastPara
+	if el.TextSpaceFirstLastParagraph != nil {
+		spcFirstLast = *el.TextSpaceFirstLastParagraph
 	}
 	numCol := pptxClampNumCol(el.TextColumnCount)
 	spcCol := math.Max(el.TextColumnSpacing, 0)
@@ -855,13 +855,18 @@ func pptxRecalculateElementAutoFit(el *SlideElement, fonts *fontCatalog) (float6
 		}
 	}
 	if el.TextDirection == "eaVert" || el.TextDirection == "mongolianVert" || el.TextDirection == "wordArtVert" || el.TextDirection == "wordArtVertRtl" {
-		baseVert := pptxBuildBaseVertParas(paras, el.TextDirection, fonts)
+		renderMode := "eaVert"
+		if el.TextDirection == "wordArtVert" || el.TextDirection == "wordArtVertRtl" {
+			renderMode = "wordArtVert"
+		}
+		bandH := innerH
+		if numCol > 1 {
+			bandH = math.Max((innerH-spcCol*float64(numCol-1))/float64(numCol), 12.0)
+		}
+		baseVert := pptxBuildBaseVertParas(paras, renderMode, fonts)
 		fitsVert := func(scale, red float64) bool {
-			cols, totalW := pptxLayoutVerticalColsCore(paras, baseVert, scale, red, innerH, wrap, spcFirstLast, el.TextDirection, fonts)
-			if len(cols) == 0 {
-				return true
-			}
-			return totalW <= innerW+0.5
+			cols, totalW := pptxLayoutVerticalColsCore(paras, baseVert, scale, red, bandH, wrap, spcFirstLast, renderMode, fonts)
+			return pptxFitsVertBands(cols, totalW, innerW, bandH, numCol, spcFirstLast)
 		}
 		if fitsVert(1.0, 0.0) {
 			return 1.0, 0.0
@@ -1127,21 +1132,21 @@ func pptxBuildOrthoRoutePath(p0, dir0, p1, dir1 gfxgo.Point, obstacles []gfxgo.R
 // pptxRerouteConnectorOrthogonal 针对straight/bent/elbow/curved连接线执行起止锚点更新与正交避障折线路由计算
 // 入参: el 连接线元素指针, shapes 同页全部形状ID到最新几何信息的映射表
 func pptxRerouteConnectorOrthogonal(el *SlideElement, shapes map[uint32]pptxConnShapeInfo) {
-	if el == nil || (!el.IsConnector && el.StartConnID == 0 && el.EndConnID == 0) {
+	if el == nil || (!el.IsConnector && el.StartConnectionID == 0 && el.EndConnectionID == 0) {
 		return
 	}
 	p0, p1 := pptxConnectorCurrentEndpoints(el)
 	var dir0, dir1 gfxgo.Point
 	hasStart, hasEnd := false, false
-	if el.StartConnID != 0 {
-		if info, ok := shapes[el.StartConnID]; ok {
-			p0, dir0 = pptxConnSitePointAndDir(info, el.StartConnIndex)
+	if el.StartConnectionID != 0 {
+		if info, ok := shapes[el.StartConnectionID]; ok {
+			p0, dir0 = pptxConnSitePointAndDir(info, el.StartConnectionIndex)
 			hasStart = true
 		}
 	}
-	if el.EndConnID != 0 {
-		if info, ok := shapes[el.EndConnID]; ok {
-			p1, dir1 = pptxConnSitePointAndDir(info, el.EndConnIndex)
+	if el.EndConnectionID != 0 {
+		if info, ok := shapes[el.EndConnectionID]; ok {
+			p1, dir1 = pptxConnSitePointAndDir(info, el.EndConnectionIndex)
 			hasEnd = true
 		}
 	}
@@ -1150,15 +1155,15 @@ func pptxRerouteConnectorOrthogonal(el *SlideElement, shapes map[uint32]pptxConn
 	}
 	dx := p1.X - p0.X
 	dy := p1.Y - p0.Y
-	preset := strings.TrimSpace(el.PresetGeom)
+	preset := strings.TrimSpace(el.PresetGeometry)
 	if preset == "" {
 		preset = "straightConnector1"
-		el.PresetGeom = preset
+		el.PresetGeometry = preset
 	}
 	isElbow := strings.EqualFold(preset, "elbowConnector")
 	if isElbow {
 		preset = "bentConnector3"
-		el.PresetGeom = preset
+		el.PresetGeometry = preset
 	}
 	isBent := strings.HasPrefix(preset, "bentConnector")
 	isCurved := strings.HasPrefix(preset, "curvedConnector")
@@ -1232,7 +1237,7 @@ func pptxRerouteConnectorOrthogonal(el *SlideElement, shapes map[uint32]pptxConn
 		}
 		if nativeClear {
 			el.CustomPath = nil
-			el.CustomGeom = nil
+			el.CustomGeometry = nil
 		} else {
 			routePts := pptxBuildOrthoRoutePath(p0, dir0, p1, dir1, obstacles)
 			if len(routePts) >= 2 {
@@ -1272,7 +1277,7 @@ func pptxRerouteConnectorOrthogonal(el *SlideElement, shapes map[uint32]pptxConn
 				if len(cg.Paths) > 0 {
 					cg.Paths[0].Fill = "none"
 				}
-				el.CustomGeom = cg
+				el.CustomGeometry = cg
 				if el.AdjustValues == nil {
 					el.AdjustValues = make(map[string]float64)
 				}
@@ -1355,6 +1360,38 @@ func pptxReplaceThemeFonts(th *Theme, oldFont, newFont string, count *int) {
 	}
 	replaceSpec(&th.Fonts.Major)
 	replaceSpec(&th.Fonts.Minor)
+	if th.ObjectDefaults != nil {
+		if th.ObjectDefaults.Shape != nil && len(th.ObjectDefaults.Shape.RawXML) > 0 {
+			th.ObjectDefaults.Shape.RawXML = pptxReplaceSmartArtXMLFonts(th.ObjectDefaults.Shape.RawXML, oldFont, newFont, count)
+		}
+		if th.ObjectDefaults.Line != nil && len(th.ObjectDefaults.Line.RawXML) > 0 {
+			th.ObjectDefaults.Line.RawXML = pptxReplaceSmartArtXMLFonts(th.ObjectDefaults.Line.RawXML, oldFont, newFont, count)
+		}
+		if th.ObjectDefaults.Text != nil && len(th.ObjectDefaults.Text.RawXML) > 0 {
+			th.ObjectDefaults.Text.RawXML = pptxReplaceSmartArtXMLFonts(th.ObjectDefaults.Text.RawXML, oldFont, newFont, count)
+		}
+	}
+}
+
+// pptxReplaceTableStyleFonts 替换单个表格样式全部条件分区中的拉丁、东亚与复杂脚本字体名
+// 入参: st 目标表格样式定义指针, oldFont 原字体名, newFont 新字体名, count 命中计数器指针
+func pptxReplaceTableStyleFonts(st *SlideTableStyleDef, oldFont, newFont string, count *int) {
+	if st == nil {
+		return
+	}
+	parts := []*SlideTableStylePartDef{
+		st.WholeTable, st.FirstRow, st.LastRow, st.FirstCol, st.LastCol,
+		st.Band1H, st.Band2H, st.Band1V, st.Band2V,
+		st.NWCell, st.NECell, st.SWCell, st.SECell,
+	}
+	for _, pt := range parts {
+		if pt == nil {
+			continue
+		}
+		pptxReplaceFontField(&pt.FontLatin, oldFont, newFont, count)
+		pptxReplaceFontField(&pt.FontEastAsia, oldFont, newFont, count)
+		pptxReplaceFontField(&pt.FontCS, oldFont, newFont, count)
+	}
 }
 
 // pptxReplaceTextStyleFonts 在SlideTextStyle默认及9级样式中替换匹配oldFont的字体名称
@@ -1582,6 +1619,7 @@ func pptxReplaceElementFonts(el *SlideElement, oldFont, newFont string, count *i
 	pptxReplaceTextStyleFonts(el.ListStyle, oldFont, newFont, count)
 	pptxReplaceParagraphsFonts(el.Paragraphs, oldFont, newFont, count)
 	if el.Table != nil {
+		pptxReplaceTableStyleFonts(el.Table.InlineStyle, oldFont, newFont, count)
 		for r := range el.Table.Rows {
 			for c := range el.Table.Rows[r] {
 				pptxReplaceParagraphsFonts(el.Table.Rows[r][c].Paragraphs, oldFont, newFont, count)
@@ -1613,7 +1651,7 @@ func pptxReplaceCommentsFonts(cmts []SlideComment, oldFont, newFont string, coun
 
 // pptxReapplyElementThemeRecursive 递归对元素及其组合子元素按新主题与颜色映射重新求值StyleRef与表样式
 // 入参: el 目标元素指针, theme 新公开主题, clrMap 颜色映射表, customStyles 文档自定义表样式切片
-func pptxReapplyElementThemeRecursive(el *SlideElement, theme *Theme, clrMap map[string]string, customStyles []TableStyleDef) {
+func pptxReapplyElementThemeRecursive(el *SlideElement, theme *Theme, clrMap map[string]string, customStyles []SlideTableStyleDef) {
 	if el == nil || theme == nil {
 		return
 	}
@@ -2157,7 +2195,7 @@ func (el *SlideElement) ClearFormatting() *SlideElement {
 	return el
 }
 
-// RecalculateAutoFit 按指定字体配置重算当前文本框normAutofit字号缩放与行距缩减比例并写回TextFontScale与TextLnSpcReduction
+// RecalculateAutoFit 按指定字体配置重算当前文本框normAutofit字号缩放与行距缩减比例并写回TextFontScale与TextLineSpacingReduction
 // 入参: fonts 可选字体配置指针（为nil时采用默认字体目录）
 // 返回: float64 新的字号缩放比(0,1], float64 新的行距缩减比[0,0.2]
 func (el *SlideElement) RecalculateAutoFit(fonts *FontOptions) (float64, float64) {
@@ -2980,10 +3018,10 @@ func (t *SlideTable) SplitCell(r, c, rows, cols int) error {
 	for rr := range t.Rows {
 		for len(t.Rows[rr]) < nCols {
 			t.Rows[rr] = append(t.Rows[rr], SlideTableCell{
-				RowSpan:       1,
-				ColSpan:       1,
-				VerticalAlign: "middle",
-				Padding:       [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
+				RowSpan:           1,
+				ColSpan:           1,
+				TextVerticalAlign: "middle",
+				Padding:           [4]float64{pptxDefaultInsetTB, pptxDefaultInsetLR, pptxDefaultInsetTB, pptxDefaultInsetLR},
 			})
 		}
 	}
@@ -3155,13 +3193,13 @@ func (t *SlideTable) SplitCell(r, c, rows, cols int) error {
 	}
 	cloneCellStyle := func() SlideTableCell {
 		nc := SlideTableCell{
-			RowSpan:       1,
-			ColSpan:       1,
-			VerticalAlign: origCell.VerticalAlign,
-			Padding:       origCell.Padding,
-			Fill:          cloneColorPtr(origCell.Fill),
-			FillPaint:     cloneScenePaintPtr(origCell.FillPaint),
-			NoFill:        origCell.NoFill,
+			RowSpan:           1,
+			ColSpan:           1,
+			TextVerticalAlign: origCell.TextVerticalAlign,
+			Padding:           origCell.Padding,
+			Fill:              cloneColorPtr(origCell.Fill),
+			FillPaint:         cloneScenePaintPtr(origCell.FillPaint),
+			NoFill:            origCell.NoFill,
 		}
 		for b := 0; b < 4; b++ {
 			nc.Borders[b] = cloneSceneStrokePtr(origCell.Borders[b])
@@ -3414,6 +3452,21 @@ func (p *Presentation) ReplaceFonts(oldFont, newFont string) int {
 	}
 	count := 0
 	pptxReplaceThemeFonts(p.Theme, oldTrim, newTrim, &count)
+	for i := range p.ThemeVariants {
+		v := &p.ThemeVariants[i]
+		if v.Theme != nil {
+			pptxReplaceThemeFonts(v.Theme, oldTrim, newTrim, &count)
+			if len(v.RawXML) > 0 {
+				var dummy int
+				v.RawXML = pptxReplaceSmartArtXMLFonts(v.RawXML, oldTrim, newTrim, &dummy)
+			}
+		} else if len(v.RawXML) > 0 {
+			v.RawXML = pptxReplaceSmartArtXMLFonts(v.RawXML, oldTrim, newTrim, &count)
+		}
+	}
+	for i := range p.TableStyles {
+		pptxReplaceTableStyleFonts(&p.TableStyles[i], oldTrim, newTrim, &count)
+	}
 	pptxReplaceTextStyleFonts(p.DefaultTextStyle, oldTrim, newTrim, &count)
 	for _, m := range p.Masters {
 		if m == nil {
@@ -3589,7 +3642,7 @@ func (p *Presentation) SectionSlideIndices(name string) ([]int, error) {
 // LayoutSlideIndices 仅渲染指定0基幻灯片索引列表的矢量PageScene切片（供自定义放映、分节与范围导出复用）
 // 入参: ctx 取消上下文, slideIndices 目标0基幻灯片索引列表, opts 可选阅读器与字体配置
 // 返回: []*PageScene 渲染后的页面场景切片, error 参数、取消或越界错误
-func (p *Presentation) LayoutSlideIndices(ctx context.Context, slideIndices []int, opts ...ReaderOption) ([]*PageScene, error) {
+func (p *Presentation) LayoutSlideIndices(ctx context.Context, slideIndices []int, opts ...ReadOption) ([]*PageScene, error) {
 	if p == nil {
 		return nil, ErrNilArgument
 	}
@@ -3632,7 +3685,7 @@ func (p *Presentation) LayoutSlideIndices(ctx context.Context, slideIndices []in
 // LayoutCustomShow 按自定义放映方案名称过滤并渲染对应的幻灯片PageScene列表
 // 入参: ctx 取消上下文, showName 自定义放映方案名称, opts 可选阅读器与字体配置
 // 返回: []*PageScene 自定义放映包含的页面场景切片, error 未找到或渲染错误
-func (p *Presentation) LayoutCustomShow(ctx context.Context, showName string, opts ...ReaderOption) ([]*PageScene, error) {
+func (p *Presentation) LayoutCustomShow(ctx context.Context, showName string, opts ...ReadOption) ([]*PageScene, error) {
 	indices, err := p.CustomShowSlideIndices(showName)
 	if err != nil {
 		return nil, err
@@ -3643,7 +3696,7 @@ func (p *Presentation) LayoutCustomShow(ctx context.Context, showName string, op
 // LayoutSection 按幻灯片分节名称过滤并渲染该分节包含的PageScene列表
 // 入参: ctx 取消上下文, sectionName 分节名称, opts 可选阅读器与字体配置
 // 返回: []*PageScene 分节包含的页面场景切片, error 未找到或渲染错误
-func (p *Presentation) LayoutSection(ctx context.Context, sectionName string, opts ...ReaderOption) ([]*PageScene, error) {
+func (p *Presentation) LayoutSection(ctx context.Context, sectionName string, opts ...ReadOption) ([]*PageScene, error) {
 	indices, err := p.SectionSlideIndices(sectionName)
 	if err != nil {
 		return nil, err

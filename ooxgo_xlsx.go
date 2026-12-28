@@ -112,6 +112,7 @@ const (
 	xlsxSheetStyleMaxRowGap       = 8
 	xlsxSheetStyleMaxColGap       = 2
 	xlsxSheetMaxOverflowExtraCols = 32
+	xlsxMaxSafeDateSerial         = 100000000.0
 	xlsxRelWorksheet              = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"
 	xlsxRelChartsheet             = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet"
 	xlsxRelStyles                 = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles"
@@ -605,43 +606,43 @@ type CellThemeColor struct {
 
 // CellStyle 描述电子表格单元格的字体、填充、对齐、旋转、缩进、数字格式与完整边框
 type CellStyle struct {
-	FontFamily      string
-	FontScheme      string
-	FontSize        float64
-	Bold            bool
-	Italic          bool
-	Underline       bool
-	UnderlineStyle  string
-	Strikeout       bool
-	FontBaseline    string
-	FontColor       *gfxgo.Color
-	FontThemeColor  *CellThemeColor
-	FillColor       *gfxgo.Color
-	FillThemeColor  *CellThemeColor
-	FillBgColor     *gfxgo.Color
-	FillPattern     string
-	GradientFill    *CellGradientFill
-	Align           string
-	VerticalAlign   string
-	WrapText        bool
-	TextRotation    int
-	Indent          int
-	ShrinkToFit     bool
-	JustifyLastLine bool
-	ReadingOrder    int
-	NumberFormat    string
-	NumberFormatID  int
-	Borders         [4]*CellBorder
-	Diagonal        *CellBorder
-	DiagonalUp      bool
-	DiagonalDown    bool
-	Locked          *bool
-	Hidden          *bool
-	StyleName       string
-	OpenType        *OpenTypeFeatures
-	Lang            string
-	hasExplicitFnt  bool
-	fontColorAuto   bool
+	FontFamily          string
+	FontScheme          string
+	FontSize            float64
+	Bold                bool
+	Italic              bool
+	Underline           bool
+	UnderlineStyle      string
+	Strikeout           bool
+	FontBaseline        string
+	FontColor           *gfxgo.Color
+	FontThemeColor      *CellThemeColor
+	FillColor           *gfxgo.Color
+	FillThemeColor      *CellThemeColor
+	FillBackgroundColor *gfxgo.Color
+	FillPattern         string
+	GradientFill        *CellGradientFill
+	Align               string
+	VerticalAlign       string
+	WrapText            bool
+	TextRotation        int
+	Indent              int
+	ShrinkToFit         bool
+	JustifyLastLine     bool
+	ReadingOrder        int
+	NumberFormat        string
+	NumberFormatID      int
+	Borders             [4]*CellBorder
+	Diagonal            *CellBorder
+	DiagonalUp          bool
+	DiagonalDown        bool
+	Locked              *bool
+	Hidden              *bool
+	StyleName           string
+	OpenType            *OpenTypeFeatures
+	Lang                string
+	hasExplicitFnt      bool
+	fontColorAuto       bool
 }
 
 // CellImage 描述Office 365(xl/richData或=IMAGE函数)或WPS(xl/cellimages.xml+DISPIMG)单元格内嵌图片媒体数据与元数据
@@ -724,8 +725,8 @@ type CellTextMatch struct {
 	Text       string `json:"text"`
 }
 
-// DefinedName 描述工作簿或工作表级命名常量与命名区域
-type DefinedName struct {
+// WorkbookDefinedName 描述工作簿或工作表级命名常量与命名区域
+type WorkbookDefinedName struct {
 	Name            string
 	Formula         string
 	Comment         string
@@ -868,13 +869,13 @@ type WorkbookTableStyle struct {
 	Name         string
 	Pivot        bool
 	Table        bool
-	Elements     map[string]ConditionalFormatStyle
+	Elements     map[string]SheetConditionalFormatStyle
 	ElementSizes map[string]int
 }
 
-// DataValidation 描述工作表单元格数据验证规则、下拉列表、输入提示与错误警告配置
+// SheetDataValidation 描述工作表单元格数据验证规则、下拉列表、输入提示与错误警告配置
 // HideDropDown遵循零值默认语义：false表示显示下拉箭头，true表示隐藏下拉箭头
-type DataValidation struct {
+type SheetDataValidation struct {
 	RangeRef         string
 	Ranges           []CellRange
 	Type             string
@@ -882,7 +883,7 @@ type DataValidation struct {
 	Formula1         string
 	Formula2         string
 	AllowBlank       bool
-	HideDropDown     bool
+	HideDropdown     bool
 	ShowInputMessage bool
 	PromptTitle      string
 	Prompt           string
@@ -954,14 +955,14 @@ type SheetChart struct {
 	Chart       *Chart
 }
 
-// Sparkline 描述单个工作表迷你图的数据源公式与宿主单元格引用
-type Sparkline struct {
+// SheetSparkline 描述单个工作表迷你图的数据源公式与宿主单元格引用
+type SheetSparkline struct {
 	Formula  string
 	Location string
 }
 
-// SparklineGroup 描述一组同类型同样式的工作表迷你图（折线、柱形或盈亏）配置
-type SparklineGroup struct {
+// SheetSparklineGroup 描述一组同类型同样式的工作表迷你图（折线、柱形或盈亏）配置
+type SheetSparklineGroup struct {
 	Type            string
 	LineWeight      float64
 	DisplayEmptyAs  string
@@ -988,7 +989,7 @@ type SparklineGroup struct {
 	LastColor       *gfxgo.Color
 	HighColor       *gfxgo.Color
 	LowColor        *gfxgo.Color
-	Sparklines      []Sparkline
+	Sparklines      []SheetSparkline
 }
 
 // SheetPageBreak 描述单个手动、自动或透视表行列分页符及生效跨度
@@ -1090,7 +1091,7 @@ type SheetShape struct {
 	ID                int
 	Kind              SheetShapeKind
 	Name              string
-	PresetGeom        string
+	PresetGeometry    string
 	FromCol           int
 	FromRow           int
 	FromColOff        float64
@@ -1110,8 +1111,8 @@ type SheetShape struct {
 	PrintObject       *bool
 	ChildX            float64
 	ChildY            float64
-	ChildW            float64
-	ChildH            float64
+	ChildWidth        float64
+	ChildHeight       float64
 	ChildOffsetX      float64
 	ChildOffsetY      float64
 	ChildExtentWidth  float64
@@ -1140,7 +1141,7 @@ type SheetShape struct {
 	Bold              bool
 	Align             string
 	VerticalAlign     string
-	CustomGeomXML     []byte
+	CustomGeometryXML []byte
 	AdjustValues      map[string]int64
 	StartConnection   *SheetShapeConnection
 	EndConnection     *SheetShapeConnection
@@ -1193,8 +1194,8 @@ type SheetComment struct {
 	ToRowOff   float64
 }
 
-// PivotFieldGrouping 描述数据透视表字段的日期粒度分组或数值区间分组配置
-type PivotFieldGrouping struct {
+// SheetPivotFieldGrouping 描述数据透视表字段的日期粒度分组或数值区间分组配置
+type SheetPivotFieldGrouping struct {
 	GroupBy   string
 	StartNum  float64
 	HasStart  bool
@@ -1205,8 +1206,8 @@ type PivotFieldGrouping struct {
 	Interval  float64
 }
 
-// PivotFilter 描述数据透视表字段的TopN、值条件或标签条件筛选规则
-type PivotFilter struct {
+// SheetPivotFilter 描述数据透视表字段的TopN、值条件或标签条件筛选规则
+type SheetPivotFilter struct {
 	Type           string
 	Top            bool
 	DataFieldIndex int
@@ -1216,31 +1217,31 @@ type PivotFilter struct {
 	StringValue2   string
 }
 
-// PivotCalculatedField 描述数据透视表缓存中的计算字段名称、公式表达式与数字格式
-type PivotCalculatedField struct {
+// SheetPivotCalculatedField 描述数据透视表缓存中的计算字段名称、公式表达式与数字格式
+type SheetPivotCalculatedField struct {
 	Name         string
 	Formula      string
 	NumberFormat string
 }
 
-// PivotCalculatedItem 描述数据透视表缓存中的计算项字段、名称与公式定义
-type PivotCalculatedItem struct {
+// SheetPivotCalculatedItem 描述数据透视表缓存中的计算项字段、名称与公式定义
+type SheetPivotCalculatedItem struct {
 	FieldIndex int
 	Field      string
 	Name       string
 	Formula    string
 }
 
-// PivotConditionalFormat 描述数据透视表<conditionalFormats>中的条件格式绑定规则
-type PivotConditionalFormat struct {
+// SheetPivotConditionalFormat 描述数据透视表<conditionalFormats>中的条件格式绑定规则
+type SheetPivotConditionalFormat struct {
 	Scope    string
 	Type     string
 	Priority int
-	Areas    []PivotFormatRule
+	Areas    []SheetPivotFormatRule
 }
 
-// PivotAxisItemMeta 描述数据透视表<rowItems>/<colItems>中的单条行列项语义元数据
-type PivotAxisItemMeta struct {
+// SheetPivotAxisItemMeta 描述数据透视表<rowItems>/<colItems>中的单条行列项语义元数据
+type SheetPivotAxisItemMeta struct {
 	Type      string
 	Repeat    int
 	DataIndex int
@@ -1248,8 +1249,8 @@ type PivotAxisItemMeta struct {
 	Collapsed bool
 }
 
-// PivotFormatRule 描述数据透视表<formats>中的局部格式规则与目标区域
-type PivotFormatRule struct {
+// SheetPivotFormatRule 描述数据透视表<formats>中的局部格式规则与目标区域
+type SheetPivotFormatRule struct {
 	DXFID      int
 	Action     string
 	Type       string
@@ -1262,8 +1263,8 @@ type PivotFormatRule struct {
 	ItemValues []int
 }
 
-// PivotField 描述数据透视表单个字段名称、所在轴位、排序、筛选隐藏项、分组规则与缓存项列表
-type PivotField struct {
+// SheetPivotField 描述数据透视表单个字段名称、所在轴位、排序、筛选隐藏项、分组规则与缓存项列表
+type SheetPivotField struct {
 	Name            string
 	Axis            string
 	Items           []string
@@ -1275,14 +1276,14 @@ type PivotField struct {
 	Subtotals       []string
 	ShowSubtotals   *bool
 	SubtotalTop     *bool
-	Grouping        *PivotFieldGrouping
-	Filters         []PivotFilter
+	Grouping        *SheetPivotFieldGrouping
+	Filters         []SheetPivotFilter
 	AutoShow        bool
 	itemSharedIdx   []int
 }
 
-// PivotDataField 描述数据透视表值汇总字段名称、源字段索引、聚合方式、显示模式与数字格式
-type PivotDataField struct {
+// SheetPivotDataField 描述数据透视表值汇总字段名称、源字段索引、聚合方式、显示模式与数字格式
+type SheetPivotDataField struct {
 	Name         string
 	FieldIndex   int
 	Subtotal     string
@@ -1294,8 +1295,8 @@ type PivotDataField struct {
 	hasBaseItem  bool
 }
 
-// PivotTable 描述工作表数据透视表的布局区域、数据源、行列筛选值字段、计算字段、总计开关与样式定义
-type PivotTable struct {
+// SheetPivotTable 描述工作表数据透视表的布局区域、数据源、行列筛选值字段、计算字段、总计开关与样式定义
+type SheetPivotTable struct {
 	Name                  string
 	Location              CellRange
 	SourceSheet           string
@@ -1308,17 +1309,17 @@ type PivotTable struct {
 	FirstHeaderRow        int
 	FirstDataRow          int
 	FirstDataCol          int
-	Fields                []PivotField
+	Fields                []SheetPivotField
 	RowFields             []int
 	ColFields             []int
 	PageFields            []int
-	DataFields            []PivotDataField
-	CalculatedFields      []PivotCalculatedField
-	CalculatedItems       []PivotCalculatedItem
-	RowItems              []PivotAxisItemMeta
-	ColItems              []PivotAxisItemMeta
-	Formats               []PivotFormatRule
-	ConditionalFormats    []PivotConditionalFormat
+	DataFields            []SheetPivotDataField
+	CalculatedFields      []SheetPivotCalculatedField
+	CalculatedItems       []SheetPivotCalculatedItem
+	RowItems              []SheetPivotAxisItemMeta
+	ColItems              []SheetPivotAxisItemMeta
+	Formats               []SheetPivotFormatRule
+	ConditionalFormats    []SheetPivotConditionalFormat
 	RowGrandTotals        *bool
 	ColGrandTotals        *bool
 	ShowRowHeaders        bool
@@ -1661,7 +1662,7 @@ type SheetOLEObject struct {
 	ProgID        string
 	ShapeID       int
 	Link          string
-	DVASpect      string
+	DVAspect      string
 	OLEUpdate     string
 	AutoLoad      bool
 	RelID         string
@@ -1736,7 +1737,7 @@ type WorkbookCustomView struct {
 	TabRatio             int
 	ActiveSheetID        int
 	ShowFormulaBar       *bool
-	ShowStatusbar        *bool
+	ShowStatusBar        *bool
 	ShowComments         string
 	ShowObjects          string
 }
@@ -1770,44 +1771,44 @@ type WorkbookCalcChainEntry struct {
 	NewDep     bool
 }
 
-// ConditionalFormatIcon 描述x14自定义混搭条件格式图标的单个图标集名称与图标索引
-type ConditionalFormatIcon struct {
+// SheetConditionalFormatIcon 描述x14自定义混搭条件格式图标的单个图标集名称与图标索引
+type SheetConditionalFormatIcon struct {
 	IconSet string
 	IconID  int
 }
 
-// ConditionalFormatStyle 描述styles.xml中<dxf>差分格式样式条目
-type ConditionalFormatStyle struct {
-	FontFamily     string
-	FontSize       float64
-	Bold           *bool
-	Italic         *bool
-	Underline      *bool
-	UnderlineStyle string
-	Strikeout      *bool
-	FontColor      *gfxgo.Color
-	FillColor      *gfxgo.Color
-	FillBgColor    *gfxgo.Color
-	FillPattern    string
-	GradientFill   *CellGradientFill
-	Borders        [4]*CellBorder
-	InsideH        *CellBorder
-	InsideV        *CellBorder
-	Diagonal       *CellBorder
-	DiagonalUp     bool
-	DiagonalDown   bool
-	NumberFormat   string
+// SheetConditionalFormatStyle 描述styles.xml中<dxf>差分格式样式条目
+type SheetConditionalFormatStyle struct {
+	FontFamily          string
+	FontSize            float64
+	Bold                *bool
+	Italic              *bool
+	Underline           *bool
+	UnderlineStyle      string
+	Strikeout           *bool
+	FontColor           *gfxgo.Color
+	FillColor           *gfxgo.Color
+	FillBackgroundColor *gfxgo.Color
+	FillPattern         string
+	GradientFill        *CellGradientFill
+	Borders             [4]*CellBorder
+	InsideH             *CellBorder
+	InsideV             *CellBorder
+	Diagonal            *CellBorder
+	DiagonalUp          bool
+	DiagonalDown        bool
+	NumberFormat        string
 }
 
-// ConditionalFormatValue 描述条件格式色阶、数据条或图标集的阈值对象定义
-type ConditionalFormatValue struct {
+// SheetConditionalFormatValue 描述条件格式色阶、数据条或图标集的阈值对象定义
+type SheetConditionalFormatValue struct {
 	Type  string
 	Value string
 	GTE   *bool
 }
 
-// ConditionalFormatRule 描述单条条件格式求值规则与关联样式或可视化参数
-type ConditionalFormatRule struct {
+// SheetConditionalFormatRule 描述单条条件格式求值规则与关联样式或可视化参数
+type SheetConditionalFormatRule struct {
 	Type                      string
 	Priority                  int
 	StopIfTrue                bool
@@ -1821,8 +1822,8 @@ type ConditionalFormatRule struct {
 	AboveAverage              *bool
 	EqualAverage              bool
 	StdDev                    int
-	Style                     *ConditionalFormatStyle
-	Values                    []ConditionalFormatValue
+	Style                     *SheetConditionalFormatStyle
+	Values                    []SheetConditionalFormatValue
 	Colors                    []gfxgo.Color
 	DataBarMinLen             int
 	DataBarMaxLen             int
@@ -1840,17 +1841,17 @@ type ConditionalFormatRule struct {
 	IconSetName               string
 	IconSetShowValue          *bool
 	IconSetReverse            bool
-	CustomIcons               []ConditionalFormatIcon
+	CustomIcons               []SheetConditionalFormatIcon
 	x14ID                     string
 	isX14                     bool
 	hasDataBarLen             bool
 }
 
-// ConditionalFormatting 描述绑定到一组sqref区域的条件格式规则集合
-type ConditionalFormatting struct {
+// SheetConditionalFormatting 描述绑定到一组sqref区域的条件格式规则集合
+type SheetConditionalFormatting struct {
 	RangeRef string
 	Ranges   []CellRange
-	Rules    []ConditionalFormatRule
+	Rules    []SheetConditionalFormatRule
 	Pivot    bool
 }
 
@@ -1891,10 +1892,10 @@ type Sheet struct {
 	Charts                 []SheetChart
 	Comments               []SheetComment
 	Tables                 []SheetTable
-	PivotTables            []PivotTable
-	ConditionalFormats     []ConditionalFormatting
-	DataValidations        []DataValidation
-	SparklineGroups        []SparklineGroup
+	PivotTables            []SheetPivotTable
+	ConditionalFormats     []SheetConditionalFormatting
+	DataValidations        []SheetDataValidation
+	SparklineGroups        []SheetSparklineGroup
 	Slicers                []SheetSlicer
 	Timelines              []SheetTimeline
 	FormControls           []SheetFormControl
@@ -1969,7 +1970,7 @@ type Workbook struct {
 	CustomViews            []WorkbookCustomView
 	CalcChain              []WorkbookCalcChainEntry
 	Sheets                 []*Sheet
-	DefinedNames           []DefinedName
+	DefinedNames           []WorkbookDefinedName
 	ExternalLinks          []WorkbookExternalLink
 	Connections            []WorkbookConnection
 	People                 []WorkbookPerson
@@ -1985,7 +1986,7 @@ type Workbook struct {
 	FileName               string
 	normalFontScheme       string
 	srcPkg                 *opcPackage
-	srcDxfs                []ConditionalFormatStyle
+	srcDxfs                []SheetConditionalFormatStyle
 	origExternalLinks      []WorkbookExternalLink
 	origConnections        []WorkbookConnection
 	origConnectionsOpenTag string
@@ -2137,7 +2138,7 @@ type xlsxStyles struct {
 	cellStyleXfs     []xlsxXfDef
 	cellXfs          []xlsxXfDef
 	cellStyles       []xlsxNamedStyleEntry
-	dxfs             []ConditionalFormatStyle
+	dxfs             []SheetConditionalFormatStyle
 	tableStyles      map[string]xlsxTableStyleDef
 	resolved         []*CellStyle
 	resolvedNumID    []int
@@ -2351,7 +2352,7 @@ type xlsxCFIconEval struct {
 
 // xlsxCFCellEffect 汇总单个单元格命中全部条件格式规则后的叠加渲染效果
 type xlsxCFCellEffect struct {
-	style        *ConditionalFormatStyle
+	style        *SheetConditionalFormatStyle
 	colorScaleBg *gfxgo.Color
 	dataBar      *xlsxCFDataBarEval
 	iconSet      *xlsxCFIconEval
@@ -2403,7 +2404,7 @@ type xlsxHeaderFooterSpan struct {
 	isImage    bool
 }
 
-// xlsxLayoutOptions 保存从ReaderOption与SheetRenderOptions透传的Excel分页渲染全局控制参数
+// xlsxLayoutOptions 保存从ReadOption与SheetRenderOptions透传的Excel分页渲染全局控制参数
 type xlsxLayoutOptions struct {
 	layoutMode            SheetLayoutMode
 	maxSheetPageHeightPt  float64
@@ -2610,7 +2611,7 @@ type xlsxProvider struct {
 	themePath            string
 	origThemeRaw         []byte
 	defaultFonts         *fontCatalog
-	definedNames         []DefinedName
+	definedNames         []WorkbookDefinedName
 	externalLinks        []WorkbookExternalLink
 	connections          []WorkbookConnection
 	connectionsOpenTag   string
@@ -4452,9 +4453,9 @@ func xlsxScanXf(sc *xmlScanner) xlsxXfDef {
 
 // xlsxScanDxf 从<dxf>节点扫描差分样式（字体、填充、边框与数字格式）
 // 入参: sc XML扫描器, theme 主题配色数据, pal 64色索引调色板
-// 返回: ConditionalFormatStyle 差分格式样式
-func xlsxScanDxf(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) ConditionalFormatStyle {
-	var dxf ConditionalFormatStyle
+// 返回: SheetConditionalFormatStyle 差分格式样式
+func xlsxScanDxf(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) SheetConditionalFormatStyle {
+	var dxf SheetConditionalFormatStyle
 	if sc.kind != xmlStart {
 		return dxf
 	}
@@ -4498,7 +4499,7 @@ func xlsxScanDxf(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) Conditiona
 							}
 							if fl.bg != nil {
 								c := *fl.bg
-								dxf.FillBgColor = &c
+								dxf.FillBackgroundColor = &c
 							}
 						}
 						continue
@@ -4532,7 +4533,7 @@ func xlsxScanDxf(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) Conditiona
 
 // xlsxScanDxfFont 扫描<dxf>内部的<font>差分覆写属性并保持未显式声明字段为nil
 // 入参: sc XML扫描器, theme 主题配色数据, pal 64色索引调色板, dxf 目标差分格式样式指针
-func xlsxScanDxfFont(sc *xmlScanner, theme *themeData, pal *[64][3]uint8, dxf *ConditionalFormatStyle) {
+func xlsxScanDxfFont(sc *xmlScanner, theme *themeData, pal *[64][3]uint8, dxf *SheetConditionalFormatStyle) {
 	black := gfxgo.Black
 	depth := 1
 	for depth > 0 && sc.next() {
@@ -4895,11 +4896,10 @@ func xlsxSerialDatePartsWithFrac(serial float64, fracDigits int, date1904 bool) 
 		}
 		return 1900, 1, 0, 6, 0, 0, 0, 0
 	}
-	const maxSafeDays = 100000000.0
-	if serial > maxSafeDays {
-		serial = maxSafeDays
-	} else if serial < -maxSafeDays {
-		serial = -maxSafeDays
+	if serial > xlsxMaxSafeDateSerial {
+		serial = xlsxMaxSafeDateSerial
+	} else if serial < -xlsxMaxSafeDateSerial {
+		serial = -xlsxMaxSafeDateSerial
 	}
 	scale := 1.0
 	for i := 0; i < fracDigits; i++ {
@@ -4918,10 +4918,10 @@ func xlsxSerialDatePartsWithFrac(serial float64, fracDigits int, date1904 bool) 
 	} else if totalUnits < 0 {
 		totalUnits = 0
 	}
-	if days > maxSafeDays {
-		days = maxSafeDays
-	} else if days < -maxSafeDays {
-		days = -maxSafeDays
+	if days > xlsxMaxSafeDateSerial {
+		days = xlsxMaxSafeDateSerial
+	} else if days < -xlsxMaxSafeDateSerial {
+		days = -xlsxMaxSafeDateSerial
 	}
 	secTotal := int(totalUnits / int64(scale))
 	fracInt = int(totalUnits % int64(scale))
@@ -5694,10 +5694,10 @@ func xlsxTryFormatGeneralWithLiteralsLocale(v float64, sec string, dbNum int, lo
 }
 
 // FormatNumber 按Excel数字与日期格式代码将浮点数值格式化为展示文本
-// 入参: val 待格式化数值, numFmt Excel数字格式码(空串按General处理), date1904 是否启用1904日期历法
+// 入参: val 待格式化数值, numberFormat Excel数字格式码(空串按General处理), date1904 是否启用1904日期历法
 // 返回: string 格式化后的文本字符串
-func FormatNumber(val float64, numFmt string, date1904 bool) string {
-	return xlsxFormatNumberFull(val, 0, numFmt, date1904, nil).text
+func FormatNumber(val float64, numberFormat string, date1904 bool) string {
+	return xlsxFormatNumberFull(val, 0, numberFormat, date1904, nil).text
 }
 
 // FormatCellValue 按单元格语义类型与附带样式的数字格式代码返回单元格最终展示文本
@@ -10598,7 +10598,7 @@ func xlsxScanCustomWorkbookViews(sc *xmlScanner) []WorkbookCustomView {
 				}
 				if s, ok := sc.attrString("showStatusbar"); ok {
 					b := parseXMLBoolAttr(s)
-					cv.ShowStatusbar = &b
+					cv.ShowStatusBar = &b
 				}
 				out = append(out, cv)
 			}
@@ -10899,7 +10899,7 @@ func xlsxBuildOLEObjectMeta(sc *xmlScanner, raw []byte, pkg *opcPackage, sheetPa
 	item := SheetOLEObject{
 		ProgID:    decodeXString(sc.attrValue("progId")),
 		Link:      decodeXString(sc.attrValue("link")),
-		DVASpect:  sc.attrValue("dvAspect"),
+		DVAspect:  sc.attrValue("dvAspect"),
 		OLEUpdate: sc.attrValue("oleUpdate"),
 		AutoLoad:  parseXMLBoolAttr(sc.attrValue("autoLoad")),
 		RelID:     xlsxAttrRelID(sc, "id"),
@@ -11017,29 +11017,29 @@ func xlsxScanControls(sc *xmlScanner, pkg *opcPackage, sheetPath string, ctrlRID
 	return out
 }
 
-// xlsxParsePivotTableXML 解析xl/pivotTables/*.xml及关联pivotCacheDefinition.xml为公开PivotTable模型
+// xlsxParsePivotTableXML 解析xl/pivotTables/*.xml及关联pivotCacheDefinition.xml为公开SheetPivotTable模型
 // 入参: pkg 只读OPC容器包, ptPath 数据透视表部件路径, styles 工作簿样式表（可选，用于解析自定义数字格式）
-// 返回: PivotTable 数据透视表模型, bool 是否解析成功
-func xlsxParsePivotTableXML(pkg *opcPackage, ptPath string, styles *xlsxStyles) (PivotTable, bool) {
+// 返回: SheetPivotTable 数据透视表模型, bool 是否解析成功
+func xlsxParsePivotTableXML(pkg *opcPackage, ptPath string, styles *xlsxStyles) (SheetPivotTable, bool) {
 	pt, ok, _ := xlsxParsePivotTableXMLChecked(pkg, ptPath, styles)
 	return pt, ok
 }
 
 // xlsxParsePivotTableXMLChecked 解析xl/pivotTables/*.xml及关联pivotCacheDefinition.xml并向上传播MCE预处理错误
 // 入参: pkg 只读OPC容器包, ptPath 数据透视表部件路径, styles 工作簿样式表（可选，用于解析自定义数字格式）
-// 返回: PivotTable 数据透视表模型, bool 是否解析成功, error MCE校验或超限错误
-func xlsxParsePivotTableXMLChecked(pkg *opcPackage, ptPath string, styles *xlsxStyles) (PivotTable, bool, error) {
+// 返回: SheetPivotTable 数据透视表模型, bool 是否解析成功, error MCE校验或超限错误
+func xlsxParsePivotTableXMLChecked(pkg *opcPackage, ptPath string, styles *xlsxStyles) (SheetPivotTable, bool, error) {
 	if pkg == nil || ptPath == "" {
-		return PivotTable{}, false, nil
+		return SheetPivotTable{}, false, nil
 	}
 	data, err := pkg.readXMLPartMCE(ptPath)
 	if xlsxIsMCEFatalErr(err) {
-		return PivotTable{}, false, err
+		return SheetPivotTable{}, false, err
 	}
 	if err != nil || len(data) == 0 {
-		return PivotTable{}, false, nil
+		return SheetPivotTable{}, false, nil
 	}
-	pt := PivotTable{origPartPath: ptPath}
+	pt := SheetPivotTable{origPartPath: ptPath}
 	sc := newXMLScanner(data)
 	found := false
 	section := ""
@@ -11054,16 +11054,16 @@ func xlsxParsePivotTableXMLChecked(pkg *opcPackage, ptPath string, styles *xlsxS
 	inFormatRef := false
 	inCondFmt := false
 	curFilterFld := -1
-	var curFilter PivotFilter
-	var curAxisItem PivotAxisItemMeta
-	var curFormat PivotFormatRule
-	var curCondFmt PivotConditionalFormat
+	var curFilter SheetPivotFilter
+	var curAxisItem SheetPivotAxisItemMeta
+	var curFormat SheetPivotFormatRule
+	var curCondFmt SheetPivotConditionalFormat
 	curCustomIdx := 0
 	var fieldHiddenIdx [][]int
 	var fieldCollapsedIdx [][]int
 	var fieldItemSharedIdx [][]int
-	var pendingFilters map[int][]PivotFilter
-	recordFilter := func(fld int, flt PivotFilter) {
+	var pendingFilters map[int][]SheetPivotFilter
+	recordFilter := func(fld int, flt SheetPivotFilter) {
 		if fld < 0 {
 			return
 		}
@@ -11072,7 +11072,7 @@ func xlsxParsePivotTableXMLChecked(pkg *opcPackage, ptPath string, styles *xlsxS
 			return
 		}
 		if pendingFilters == nil {
-			pendingFilters = make(map[int][]PivotFilter)
+			pendingFilters = make(map[int][]SheetPivotFilter)
 		}
 		pendingFilters[fld] = append(pendingFilters[fld], flt)
 	}
@@ -11133,7 +11133,7 @@ func xlsxParsePivotTableXMLChecked(pkg *opcPackage, ptPath string, styles *xlsxS
 				}
 			case "conditionalFormat":
 				if section == "conditionalFormats" {
-					curCondFmt = PivotConditionalFormat{
+					curCondFmt = SheetPivotConditionalFormat{
 						Scope: sc.attrValue("scope"),
 						Type:  sc.attrValue("type"),
 					}
@@ -11148,7 +11148,7 @@ func xlsxParsePivotTableXMLChecked(pkg *opcPackage, ptPath string, styles *xlsxS
 				}
 			case "i":
 				if section == "rowItems" || section == "colItems" {
-					curAxisItem = PivotAxisItemMeta{Type: sc.attrValue("t")}
+					curAxisItem = SheetPivotAxisItemMeta{Type: sc.attrValue("t")}
 					if rv, ok := parseIntBytes(attrOrEmpty(sc, "r")); ok && rv > 0 {
 						curAxisItem.Repeat = int(rv)
 					}
@@ -11165,7 +11165,7 @@ func xlsxParsePivotTableXMLChecked(pkg *opcPackage, ptPath string, styles *xlsxS
 				}
 			case "format":
 				if section == "formats" {
-					curFormat = PivotFormatRule{
+					curFormat = SheetPivotFormatRule{
 						DXFID:    -1,
 						Action:   sc.attrValue("action"),
 						DataOnly: true,
@@ -11184,7 +11184,7 @@ func xlsxParsePivotTableXMLChecked(pkg *opcPackage, ptPath string, styles *xlsxS
 			case "pivotArea":
 				if (section == "formats" && inFormat) || (section == "conditionalFormats" && inCondFmt) {
 					if section == "conditionalFormats" && inCondFmt {
-						curFormat = PivotFormatRule{DXFID: -1, DataOnly: true}
+						curFormat = SheetPivotFormatRule{DXFID: -1, DataOnly: true}
 					}
 					curFormat.Type = sc.attrValue("type")
 					sData, hasDataOnly := sc.attrString("dataOnly")
@@ -11222,7 +11222,7 @@ func xlsxParsePivotTableXMLChecked(pkg *opcPackage, ptPath string, styles *xlsxS
 					if parseXMLBoolAttr(sc.attrValue("dataField")) && axis == "" {
 						axis = "data"
 					}
-					pf := PivotField{
+					pf := SheetPivotField{
 						Name:     decodeXString(sc.attrValue("name")),
 						Axis:     axis,
 						SortType: sc.attrValue("sortType"),
@@ -11315,7 +11315,7 @@ func xlsxParsePivotTableXMLChecked(pkg *opcPackage, ptPath string, styles *xlsxS
 					fldVal, okFld := parseIntBytes(attrOrEmpty(sc, "fld"))
 					if okFld && fldVal >= 0 {
 						curFilterFld = int(fldVal)
-						curFilter = PivotFilter{
+						curFilter = SheetPivotFilter{
 							Type:         sc.attrValue("type"),
 							Top:          true,
 							StringValue1: decodeXString(sc.attrValue("stringValue1")),
@@ -11390,7 +11390,7 @@ func xlsxParsePivotTableXMLChecked(pkg *opcPackage, ptPath string, styles *xlsxS
 				}
 			case "dataField":
 				if section == "dataFields" {
-					df := PivotDataField{
+					df := SheetPivotDataField{
 						Name:       decodeXString(sc.attrValue("name")),
 						Subtotal:   sc.attrValue("subtotal"),
 						ShowDataAs: sc.attrValue("showDataAs"),
@@ -11484,7 +11484,7 @@ func xlsxParsePivotTableXMLChecked(pkg *opcPackage, ptPath string, styles *xlsxS
 		}
 	}
 	if !found {
-		return PivotTable{}, false, nil
+		return SheetPivotTable{}, false, nil
 	}
 	if r, ok := pkg.firstRelByType(ptPath, xlsxRelPivotCacheDef); ok {
 		cachePath := pkg.resolveTarget(ptPath, r.Target)
@@ -11494,7 +11494,7 @@ func xlsxParsePivotTableXMLChecked(pkg *opcPackage, ptPath string, styles *xlsxS
 		}
 		cData, cerr := pkg.readXMLPartMCE(cachePath)
 		if xlsxIsMCEFatalErr(cerr) {
-			return PivotTable{}, false, cerr
+			return SheetPivotTable{}, false, cerr
 		}
 		if cerr == nil && len(cData) > 0 {
 			csc := newXMLScanner(cData)
@@ -11504,7 +11504,7 @@ func xlsxParsePivotTableXMLChecked(pkg *opcPackage, ptPath string, styles *xlsxS
 			inCalcItem := false
 			inCalcItemRef := false
 			calcItemRefField := -1
-			var curCalcItem PivotCalculatedItem
+			var curCalcItem SheetPivotCalculatedItem
 			finalizeCalcItem := func() {
 				if curCalcItem.Formula == "" {
 					return
@@ -11547,13 +11547,13 @@ func xlsxParsePivotTableXMLChecked(pkg *opcPackage, ptPath string, styles *xlsxS
 						fname := decodeXString(csc.attrValue("name"))
 						formula := decodeXString(csc.attrValue("formula"))
 						for len(pt.Fields) <= fieldIdx {
-							pt.Fields = append(pt.Fields, PivotField{})
+							pt.Fields = append(pt.Fields, SheetPivotField{})
 						}
 						if pt.Fields[fieldIdx].Name == "" {
 							pt.Fields[fieldIdx].Name = fname
 						}
 						if formula != "" {
-							cf := PivotCalculatedField{Name: fname, Formula: formula}
+							cf := SheetPivotCalculatedField{Name: fname, Formula: formula}
 							if nfid, ok := parseIntBytes(attrOrEmpty(csc, "numFmtId")); ok {
 								if code, cok := xlsxBuiltinNumFmts[int(nfid)]; cok {
 									cf.NumberFormat = code
@@ -11567,7 +11567,7 @@ func xlsxParsePivotTableXMLChecked(pkg *opcPackage, ptPath string, styles *xlsxS
 						}
 					case "rangePr":
 						if fieldIdx >= 0 && fieldIdx < len(pt.Fields) {
-							g := &PivotFieldGrouping{
+							g := &SheetPivotFieldGrouping{
 								GroupBy:   csc.attrValue("groupBy"),
 								StartDate: csc.attrValue("startDate"),
 								EndDate:   csc.attrValue("endDate"),
@@ -11622,7 +11622,7 @@ func xlsxParsePivotTableXMLChecked(pkg *opcPackage, ptPath string, styles *xlsxS
 						}
 					case "calculatedItem":
 						if inCalcItems {
-							curCalcItem = PivotCalculatedItem{
+							curCalcItem = SheetPivotCalculatedItem{
 								FieldIndex: -1,
 								Name:       decodeXString(csc.attrValue("name")),
 								Formula:    decodeXString(csc.attrValue("formula")),
@@ -11942,10 +11942,10 @@ func xlsxParseExternalLinkXMLChecked(pkg *opcPackage, linkPath string, index int
 
 // xlsxScanConditionalFormatting 扫描工作表<conditionalFormatting>块内的全部条件格式规则
 // 入参: sc XML扫描器, theme 主题配色数据, pal 64色索引调色板, dxfs 样式表差分格式切片
-// 返回: ConditionalFormatting 条件格式规则集合
-func xlsxScanConditionalFormatting(sc *xmlScanner, theme *themeData, pal *[64][3]uint8, dxfs []ConditionalFormatStyle) ConditionalFormatting {
+// 返回: SheetConditionalFormatting 条件格式规则集合
+func xlsxScanConditionalFormatting(sc *xmlScanner, theme *themeData, pal *[64][3]uint8, dxfs []SheetConditionalFormatStyle) SheetConditionalFormatting {
 	sq := strings.TrimSpace(sc.attrValue("sqref"))
-	cf := ConditionalFormatting{
+	cf := SheetConditionalFormatting{
 		RangeRef: sq,
 		Ranges:   xlsxParseSqRef(sq),
 		Pivot:    parseXMLBoolAttr(sc.attrValue("pivot")),
@@ -11974,9 +11974,9 @@ func xlsxScanConditionalFormatting(sc *xmlScanner, theme *themeData, pal *[64][3
 
 // xlsxScanCFRule 扫描单条<cfRule>及其色阶、数据条、图标集、公式与x14扩展标识
 // 入参: sc XML扫描器, theme 主题配色数据, pal 64色索引调色板, dxfs 样式表差分格式切片
-// 返回: ConditionalFormatRule 单条条件格式规则
-func xlsxScanCFRule(sc *xmlScanner, theme *themeData, pal *[64][3]uint8, dxfs []ConditionalFormatStyle) ConditionalFormatRule {
-	rule := ConditionalFormatRule{
+// 返回: SheetConditionalFormatRule 单条条件格式规则
+func xlsxScanCFRule(sc *xmlScanner, theme *themeData, pal *[64][3]uint8, dxfs []SheetConditionalFormatStyle) SheetConditionalFormatRule {
+	rule := SheetConditionalFormatRule{
 		Type:          sc.attrValue("type"),
 		Operator:      sc.attrValue("operator"),
 		Text:          decodeXString(sc.attrValue("text")),
@@ -12043,7 +12043,7 @@ func xlsxScanCFRule(sc *xmlScanner, theme *themeData, pal *[64][3]uint8, dxfs []
 				}
 				rule.IconSetReverse = parseXMLBoolAttr(sc.attrValue("reverse"))
 			case "cfvo":
-				vo := ConditionalFormatValue{
+				vo := SheetConditionalFormatValue{
 					Type:  sc.attrValue("type"),
 					Value: sc.attrValue("val"),
 				}
@@ -12074,12 +12074,12 @@ func xlsxScanCFRule(sc *xmlScanner, theme *themeData, pal *[64][3]uint8, dxfs []
 
 // xlsxScanX14ConditionalFormattings 扫描工作表<extLst>中的<x14:conditionalFormattings>扩展条件格式
 // 入参: sc XML扫描器, theme 主题配色数据, pal 64色索引调色板
-// 返回: []ConditionalFormatting 扩展条件格式规则集合切片
-func xlsxScanX14ConditionalFormattings(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) []ConditionalFormatting {
+// 返回: []SheetConditionalFormatting 扩展条件格式规则集合切片
+func xlsxScanX14ConditionalFormattings(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) []SheetConditionalFormatting {
 	if sc.kind != xmlStart {
 		return nil
 	}
-	var out []ConditionalFormatting
+	var out []SheetConditionalFormatting
 	depth := 1
 	for depth > 0 && sc.next() {
 		switch sc.kind {
@@ -12103,9 +12103,9 @@ func xlsxScanX14ConditionalFormattings(sc *xmlScanner, theme *themeData, pal *[6
 
 // xlsxScanX14CFBlock 扫描单个<x14:conditionalFormatting>块（含渐变数据条、负值条、坐标轴与扩展图标集）
 // 入参: sc XML扫描器, theme 主题配色数据, pal 64色索引调色板
-// 返回: ConditionalFormatting 单个扩展条件格式块
-func xlsxScanX14CFBlock(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) ConditionalFormatting {
-	var cf ConditionalFormatting
+// 返回: SheetConditionalFormatting 单个扩展条件格式块
+func xlsxScanX14CFBlock(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) SheetConditionalFormatting {
+	var cf SheetConditionalFormatting
 	depth := 1
 	for depth > 0 && sc.next() {
 		switch sc.kind {
@@ -12133,9 +12133,9 @@ func xlsxScanX14CFBlock(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) Con
 
 // xlsxScanX14CFRule 扫描单条<x14:cfRule>扩展条件格式定义
 // 入参: sc XML扫描器, theme 主题配色数据, pal 64色索引调色板
-// 返回: ConditionalFormatRule 扩展条件格式规则
-func xlsxScanX14CFRule(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) ConditionalFormatRule {
-	rule := ConditionalFormatRule{
+// 返回: SheetConditionalFormatRule 扩展条件格式规则
+func xlsxScanX14CFRule(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) SheetConditionalFormatRule {
+	rule := SheetConditionalFormatRule{
 		Type:          sc.attrValue("type"),
 		Operator:      sc.attrValue("operator"),
 		Text:          decodeXString(sc.attrValue("text")),
@@ -12230,13 +12230,13 @@ func xlsxScanX14CFRule(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) Cond
 				}
 				rule.IconSetReverse = parseXMLBoolAttr(sc.attrValue("reverse"))
 			case "cfIcon":
-				ic := ConditionalFormatIcon{IconSet: sc.attrValue("iconSet")}
+				ic := SheetConditionalFormatIcon{IconSet: sc.attrValue("iconSet")}
 				if id, ok := parseIntBytes(attrOrEmpty(sc, "iconId")); ok {
 					ic.IconID = int(id)
 				}
 				rule.CustomIcons = append(rule.CustomIcons, ic)
 			case "cfvo":
-				vo := ConditionalFormatValue{
+				vo := SheetConditionalFormatValue{
 					Type:  sc.attrValue("type"),
 					Value: sc.attrValue("val"),
 				}
@@ -12290,10 +12290,10 @@ func xlsxScanX14CFRule(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) Cond
 
 // xlsxMergeX14ConditionalFormats 将x14扩展条件格式按ID合并回主规则或作为独立规则追加
 // 入参: base 基础条件格式集合切片, x14 x14扩展条件格式集合切片
-// 返回: []ConditionalFormatting 合并后的条件格式集合切片
-func xlsxMergeX14ConditionalFormats(base []ConditionalFormatting, x14 []ConditionalFormatting) []ConditionalFormatting {
+// 返回: []SheetConditionalFormatting 合并后的条件格式集合切片
+func xlsxMergeX14ConditionalFormats(base []SheetConditionalFormatting, x14 []SheetConditionalFormatting) []SheetConditionalFormatting {
 	for _, xcf := range x14 {
-		var unmatched []ConditionalFormatRule
+		var unmatched []SheetConditionalFormatRule
 		for _, xr := range xcf.Rules {
 			merged := false
 			if xr.x14ID != "" {
@@ -12389,7 +12389,7 @@ func xlsxMergeX14ConditionalFormats(base []ConditionalFormatting, x14 []Conditio
 
 // xlsxApplyDxfToOverlay 将单条DXF差分样式的完整字体、填充、边框与数字格式叠加至表格样式覆盖层
 // 入参: ov 目标样式覆盖层指针, d 差分格式样式定义
-func xlsxApplyDxfToOverlay(ov *xlsxTableOverlay, d ConditionalFormatStyle) {
+func xlsxApplyDxfToOverlay(ov *xlsxTableOverlay, d SheetConditionalFormatStyle) {
 	if ov == nil {
 		return
 	}
@@ -12407,8 +12407,8 @@ func xlsxApplyDxfToOverlay(ov *xlsxTableOverlay, d ConditionalFormatStyle) {
 		ov.hasFill = true
 		ov.fillColor = *d.FillColor
 	}
-	if d.FillBgColor != nil {
-		c := *d.FillBgColor
+	if d.FillBackgroundColor != nil {
+		c := *d.FillBackgroundColor
 		ov.fillBgColor = &c
 		ov.hasFill = true
 	}
@@ -12458,7 +12458,7 @@ func xlsxApplyDxfToOverlay(ov *xlsxTableOverlay, d ConditionalFormatStyle) {
 
 // xlsxApplyDxfToOverlayRegion 按区域边界将单条DXF差分样式叠加至表格样式覆盖层（支持外框与水平/垂直内框）
 // 入参: ov 目标样式覆盖层指针, d 差分格式样式定义, onTop 是否位于区域顶边, onRight 是否位于区域右边, onBottom 是否位于区域底边, onLeft 是否位于区域左边
-func xlsxApplyDxfToOverlayRegion(ov *xlsxTableOverlay, d ConditionalFormatStyle, onTop, onRight, onBottom, onLeft bool) {
+func xlsxApplyDxfToOverlayRegion(ov *xlsxTableOverlay, d SheetConditionalFormatStyle, onTop, onRight, onBottom, onLeft bool) {
 	if ov == nil {
 		return
 	}
@@ -12476,8 +12476,8 @@ func xlsxApplyDxfToOverlayRegion(ov *xlsxTableOverlay, d ConditionalFormatStyle,
 		ov.hasFill = true
 		ov.fillColor = *d.FillColor
 	}
-	if d.FillBgColor != nil {
-		c := *d.FillBgColor
+	if d.FillBackgroundColor != nil {
+		c := *d.FillBackgroundColor
 		ov.fillBgColor = &c
 		ov.hasFill = true
 	}
@@ -12619,7 +12619,7 @@ func xlsxResolveTableOverlay(s *Sheet, row, col int, theme *themeData, styles *x
 					if strings.EqualFold(cts.Name, tbl.StyleName) {
 						matchedCustom = true
 						o := ensureOv()
-						elemMap := make(map[string]ConditionalFormatStyle, len(cts.Elements))
+						elemMap := make(map[string]SheetConditionalFormatStyle, len(cts.Elements))
 						for ek, ev := range cts.Elements {
 							elemMap[strings.ToLower(ek)] = ev
 						}
@@ -12844,10 +12844,10 @@ func xlsxResolveTableOverlay(s *Sheet, row, col int, theme *themeData, styles *x
 	return nil
 }
 
-// xlsxPivotAreaCells 按数据透视表PivotFormatRule区域规则与作用域收集透视表位置内的命中单元格坐标集合
+// xlsxPivotAreaCells 按数据透视表SheetPivotFormatRule区域规则与作用域收集透视表位置内的命中单元格坐标集合
 // 入参: pt 目标数据透视表指针, areas 透视表条件格式区域规则切片, scope 规则作用域
 // 返回: []xlsxMergeKey 命中的零基单元格坐标切片
-func xlsxPivotAreaCells(pt *PivotTable, areas []PivotFormatRule, scope string) []xlsxMergeKey {
+func xlsxPivotAreaCells(pt *SheetPivotTable, areas []SheetPivotFormatRule, scope string) []xlsxMergeKey {
 	if pt == nil {
 		return nil
 	}
@@ -12879,7 +12879,7 @@ func xlsxPivotAreaCells(pt *PivotTable, areas []PivotFormatRule, scope string) [
 	if firstHdrRow < 0 {
 		firstHdrRow = 0
 	}
-	resolveAxisItemIdx := func(items []PivotAxisItemMeta, fields []int, idx, fPos int) (int, int, bool) {
+	resolveAxisItemIdx := func(items []SheetPivotAxisItemMeta, fields []int, idx, fPos int) (int, int, bool) {
 		if idx < 0 || idx >= len(items) || fPos < 0 || fPos >= len(fields) {
 			return -1, -1, false
 		}
@@ -13056,7 +13056,7 @@ func xlsxCFDuplicateKey(cell Cell) string {
 // xlsxEvaluateConditionalFormats 针对工作表与透视表条件格式在可选确定性时钟下执行求值并生成叠加渲染效果表
 // 入参: s 当前工作表, sheetIdx 当前工作表0基索引, allSheets 工作簿全部工作表切片, definedNames 命名定义切片, externalLinks 外部链接切片, date1904 是否启用1904日期历法, clock 确定性时钟函数
 // 返回: map[xlsxMergeKey]*xlsxCFCellEffect 按单元格坐标索引的条件格式叠加效果表
-func xlsxEvaluateConditionalFormats(s *Sheet, sheetIdx int, allSheets []*Sheet, definedNames []DefinedName, externalLinks []WorkbookExternalLink, date1904 bool, clock func() time.Time) map[xlsxMergeKey]*xlsxCFCellEffect {
+func xlsxEvaluateConditionalFormats(s *Sheet, sheetIdx int, allSheets []*Sheet, definedNames []WorkbookDefinedName, externalLinks []WorkbookExternalLink, date1904 bool, clock func() time.Time) map[xlsxMergeKey]*xlsxCFCellEffect {
 	if s == nil {
 		return nil
 	}
@@ -13081,7 +13081,7 @@ func xlsxEvaluateConditionalFormats(s *Sheet, sheetIdx int, allSheets []*Sheet, 
 		pivotCoords []xlsxMergeKey
 		baseRow     int
 		baseCol     int
-		rule        ConditionalFormatRule
+		rule        SheetConditionalFormatRule
 		order       int
 	}
 	var entries []ruleEntry
@@ -13152,7 +13152,7 @@ func xlsxEvaluateConditionalFormats(s *Sheet, sheetIdx int, allSheets []*Sheet, 
 		}
 		return 0, false
 	}
-	resolveValue := func(vo ConditionalFormatValue, nums []float64, minV, maxV float64, r, c, baseR, baseC int) float64 {
+	resolveValue := func(vo SheetConditionalFormatValue, nums []float64, minV, maxV float64, r, c, baseR, baseC int) float64 {
 		switch strings.ToLower(vo.Type) {
 		case "min":
 			return minV
@@ -13621,14 +13621,14 @@ func xlsxEvaluateConditionalFormats(s *Sheet, sheetIdx int, allSheets []*Sheet, 
 				if len(iconVals) == 0 {
 					switch cnt {
 					case 4:
-						iconVals = []ConditionalFormatValue{
+						iconVals = []SheetConditionalFormatValue{
 							{Type: "percent", Value: "0"},
 							{Type: "percent", Value: "25"},
 							{Type: "percent", Value: "50"},
 							{Type: "percent", Value: "75"},
 						}
 					case 5:
-						iconVals = []ConditionalFormatValue{
+						iconVals = []SheetConditionalFormatValue{
 							{Type: "percent", Value: "0"},
 							{Type: "percent", Value: "20"},
 							{Type: "percent", Value: "40"},
@@ -13636,7 +13636,7 @@ func xlsxEvaluateConditionalFormats(s *Sheet, sheetIdx int, allSheets []*Sheet, 
 							{Type: "percent", Value: "80"},
 						}
 					default:
-						iconVals = []ConditionalFormatValue{
+						iconVals = []SheetConditionalFormatValue{
 							{Type: "percent", Value: "0"},
 							{Type: "percent", Value: "33"},
 							{Type: "percent", Value: "67"},
@@ -13734,7 +13734,7 @@ func xlsxCompareCFCellIs(a, b xlsxFormulaValue) (int, string) {
 // xlsxEvalCFPredicate 判断单个单元格是否命中条件格式谓词规则
 // 入参: rl 条件格式规则, cell 当前单元格, row 当前0基行号, col 当前0基列号, baseRow 规则基准0基行号, baseCol 规则基准0基列号, sheetIdx 当前工作表0基索引, ev 公式求值器, sortedNums 区域升序数值切片, meanV 区域均值, stdDevV 区域标准差, freqMap 区域文本频次映射, todaySerial 当日日期序列号, date1904 是否启用1904日期历法
 // 返回: bool 单元格是否命中该规则
-func xlsxEvalCFPredicate(rl ConditionalFormatRule, cell Cell, row, col, baseRow, baseCol, sheetIdx int, ev *xlsxFormulaEval, sortedNums []float64, meanV, stdDevV float64, freqMap map[string]int, todaySerial float64, date1904 bool) bool {
+func xlsxEvalCFPredicate(rl SheetConditionalFormatRule, cell Cell, row, col, baseRow, baseCol, sheetIdx int, ev *xlsxFormulaEval, sortedNums []float64, meanV, stdDevV float64, freqMap map[string]int, todaySerial float64, date1904 bool) bool {
 	cellNum := func() (float64, bool) {
 		if cell.Type == CellNumber || cell.Type == CellDate {
 			if fv, err := strconv.ParseFloat(strings.TrimSpace(cell.Raw), 64); err == nil {
@@ -13959,8 +13959,8 @@ func xlsxEvalCFPredicate(rl ConditionalFormatRule, cell Cell, row, col, baseRow,
 
 // xlsxMergeCFStyles 按优先级自高向低合并两条条件格式差分样式（先命中者优先）
 // 入参: base 高优先级基础差分样式, next 次优先级差分样式
-// 返回: *ConditionalFormatStyle 合并后的差分样式指针
-func xlsxMergeCFStyles(base, next *ConditionalFormatStyle) *ConditionalFormatStyle {
+// 返回: *SheetConditionalFormatStyle 合并后的差分样式指针
+func xlsxMergeCFStyles(base, next *SheetConditionalFormatStyle) *SheetConditionalFormatStyle {
 	if base == nil {
 		cp := *next
 		return &cp
@@ -13992,7 +13992,7 @@ func xlsxMergeCFStyles(base, next *ConditionalFormatStyle) *ConditionalFormatSty
 	}
 	if cp.FillColor == nil && cp.GradientFill == nil && cp.FillPattern == "" {
 		cp.FillColor = next.FillColor
-		cp.FillBgColor = next.FillBgColor
+		cp.FillBackgroundColor = next.FillBackgroundColor
 		cp.FillPattern = next.FillPattern
 		cp.GradientFill = next.GradientFill
 	}
@@ -15251,6 +15251,27 @@ func xlsxScanDrawingNode(sc *xmlScanner, pkg *opcPackage, drawingPath string, ta
 				}
 				continue
 			}
+			if obj.kind == xlsxDrawGroup && depth == 1 && loc == "AlternateContent" && sc.kind == xmlStart {
+				sc.scanAlternateContent(func(prefix, uri string) bool {
+					lowP := strings.ToLower(prefix)
+					lowU := strings.ToLower(uri)
+					return strings.HasPrefix(lowP, "cx") || strings.Contains(lowU, "chartex") || strings.HasPrefix(lowP, "sle") || strings.Contains(lowU, "slicer") || strings.HasPrefix(lowP, "tle") || strings.Contains(lowU, "timeline") || mcKnownNamespaceSupported(prefix, uri)
+				}, func(inner *xmlScanner) {
+					for inner.next() {
+						if inner.kind != xmlStart {
+							continue
+						}
+						il := string(inner.local)
+						if il == "pic" || il == "sp" || il == "cxnSp" || il == "grpSp" || il == "graphicFrame" {
+							if child, ok := xlsxScanDrawingNode(inner, pkg, drawingPath, il); ok {
+								obj.children = append(obj.children, child)
+							}
+							return
+						}
+					}
+				})
+				continue
+			}
 			switch loc {
 			case "cNvPr":
 				if obj.id == 0 {
@@ -16378,7 +16399,7 @@ func xlsxApplyBWToSceneElements(elems []SceneElement, bw bool) []SceneElement {
 			}
 		case ScenePaintPattern:
 			p.Color = xlsxToGrayscaleColor(p.Color, false)
-			p.BgColor = xlsxToGrayscaleColor(p.BgColor, true)
+			p.BackgroundColor = xlsxToGrayscaleColor(p.BackgroundColor, true)
 		}
 		return p
 	}
@@ -18017,10 +18038,10 @@ func xlsxRenderHeaderFooter(scene *PageScene, raw string, isHeader bool, pageKin
 					if sp.shadow {
 						st.Effects = &SceneEffects{
 							OuterShadow: &SceneEffect{
-								Dist:  math.Max(0.8*hfScale, 0.5),
-								Dir:   45,
-								Blur:  0.5,
-								Color: rgb8Color(0x88, 0x88, 0x88),
+								Distance:  math.Max(0.8*hfScale, 0.5),
+								Direction: 45,
+								Blur:      0.5,
+								Color:     rgb8Color(0x88, 0x88, 0x88),
 							},
 						}
 					}
@@ -19535,7 +19556,7 @@ func xlsxBuildSheetModeRowPages(minRow, maxRow int, rowHeights, rowOff []float64
 // xlsxComputeSheetLayout 计算工作表的单/多打印区域、页眉页脚动态安全边距、多区统一一致缩放与多页分页方案
 // 入参: s 目标工作表, fonts 字体目录, theme 主题配色数据, sheetIdx 工作表0基索引, allSheets 工作簿全部工作表切片, definedNames 命名定义切片, externalLinks 外部链接切片, date1904 是否启用1904日期历法, pal 64色索引调色板, layOpts 全局分页渲染覆盖选项
 // 返回: *xlsxSheetLayout 工作表完整分页排版布局
-func xlsxComputeSheetLayout(s *Sheet, fonts *fontCatalog, theme *themeData, sheetIdx int, allSheets []*Sheet, definedNames []DefinedName, externalLinks []WorkbookExternalLink, date1904 bool, pal *[64][3]uint8, layOpts xlsxLayoutOptions) *xlsxSheetLayout {
+func xlsxComputeSheetLayout(s *Sheet, fonts *fontCatalog, theme *themeData, sheetIdx int, allSheets []*Sheet, definedNames []WorkbookDefinedName, externalLinks []WorkbookExternalLink, date1904 bool, pal *[64][3]uint8, layOpts xlsxLayoutOptions) *xlsxSheetLayout {
 	ps := xlsxNormalizePageSetup(s.PageSetup)
 	isSheetMode := layOpts.layoutMode == SheetLayoutSheet
 	if isSheetMode {
@@ -21441,7 +21462,7 @@ func xlsxAdjustTextXForCF(layoutRect gfxgo.Rect, hAlign string, lineW, padX, ico
 // xlsxCollectSparklineValuesOpts 按迷你图数据源公式提取数值序列并支持过滤隐藏行列单元格
 // 入参: formula 迷你图数据源区域公式, curSheet 当前工作表, allSheets 工作簿全部工作表切片, sheetIdx 当前工作表0基索引, definedNames 定义名称切片, includeHidden 是否包含隐藏行列数据
 // 返回: []float64 数值序列切片, []bool 对应位置有效数值标志切片
-func xlsxCollectSparklineValuesOpts(formula string, curSheet *Sheet, allSheets []*Sheet, sheetIdx int, definedNames []DefinedName, includeHidden bool) ([]float64, []bool) {
+func xlsxCollectSparklineValuesOpts(formula string, curSheet *Sheet, allSheets []*Sheet, sheetIdx int, definedNames []WorkbookDefinedName, includeHidden bool) ([]float64, []bool) {
 	ref := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(formula), "="))
 	if ref == "" {
 		return nil, nil
@@ -21570,7 +21591,7 @@ func xlsxCollectSparklineValuesOpts(formula string, curSheet *Sheet, allSheets [
 
 // xlsxRenderSparklines 在当前打印页网格单元格内渲染折线、柱形与盈亏工作表迷你图（支持命名区域、跨页合并格完整坐标系映射裁剪、日期轴排序、同组统一Y轴刻度与负柱显示开关）
 // 入参: scene 目标页面场景, s 当前工作表, sheetIdx 当前工作表0基索引, allSheets 工作簿全部工作表切片, definedNames 工作簿命名定义切片, sl 当前分页切片, colX 页内各列坐标边界切片, rowY 页内各行坐标边界切片, colWLookup 列宽查询回调, rowHLookup 行高查询回调, sheetRTL 工作表是否从右到左, scale 页面缩放因子, bw 是否黑白打印模式
-func xlsxRenderSparklines(scene *PageScene, s *Sheet, sheetIdx int, allSheets []*Sheet, definedNames []DefinedName, sl xlsxPageSlice, colX, rowY []float64, colWLookup, rowHLookup func(int) float64, sheetRTL bool, scale float64, bw bool) {
+func xlsxRenderSparklines(scene *PageScene, s *Sheet, sheetIdx int, allSheets []*Sheet, definedNames []WorkbookDefinedName, sl xlsxPageSlice, colX, rowY []float64, colWLookup, rowHLookup func(int) float64, sheetRTL bool, scale float64, bw bool) {
 	if len(s.SparklineGroups) == 0 {
 		return
 	}
@@ -22433,7 +22454,7 @@ func xlsxResolvePivotOverlay(s *Sheet, row, col int, theme *themeData, styles *x
 			}
 		}
 		if styles != nil && len(pt.Formats) > 0 {
-			resolveAxisItemIdx := func(items []PivotAxisItemMeta, fields []int, idx, fPos int) (int, int, bool) {
+			resolveAxisItemIdx := func(items []SheetPivotAxisItemMeta, fields []int, idx, fPos int) (int, int, bool) {
 				if idx < 0 || idx >= len(items) || fPos < 0 || fPos >= len(fields) {
 					return -1, -1, false
 				}
@@ -23286,7 +23307,7 @@ func xlsxRenderTimelines(scene *PageScene, timelines []SheetTimeline, theme *the
 // xlsxResolveFormControlItems 解析表单控件InputRange列表项与SelectedIndex/LinkedCell对应选中索引
 // 入参: fc 表单控件定义, s 当前工作表, allSheets 工作簿全部工作表切片, definedNames 工作簿命名定义切片
 // 返回: []string 选项文本切片, int 0基选中索引（无选中返回-1）
-func xlsxResolveFormControlItems(fc SheetFormControl, s *Sheet, allSheets []*Sheet, definedNames []DefinedName) ([]string, int) {
+func xlsxResolveFormControlItems(fc SheetFormControl, s *Sheet, allSheets []*Sheet, definedNames []WorkbookDefinedName) ([]string, int) {
 	resolveRef := func(expr string) (*Sheet, CellRange, bool) {
 		raw := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(expr), "="))
 		if raw == "" {
@@ -23350,7 +23371,7 @@ func xlsxResolveFormControlItems(fc SheetFormControl, s *Sheet, allSheets []*She
 
 // xlsxRenderFormControls 在页面场景上渲染完整传统表单控件（按钮、三态复选框、单选框、分组框、下拉框、列表框、滚动条、微调框、编辑框与标签并适配RTL）
 // 入参: scene 目标页面场景, controls 表单控件切片, s 当前工作表, allSheets 工作簿全部工作表切片, definedNames 工作簿命名定义切片, resolveRect 锚点矩形映射函数, pageOrigRect 当前页源区域矩形, mapBodyRect 页内坐标映射函数, fonts 字体目录, defLatin 默认拉丁字体, defEA 默认东亚字体, defCS 默认复杂脚本字体, scale 页面缩放因子, bw 是否黑白打印模式, sheetRTL 工作表是否从右到左
-func xlsxRenderFormControls(scene *PageScene, controls []SheetFormControl, s *Sheet, allSheets []*Sheet, definedNames []DefinedName, resolveRect func(uint8, int, int, float64, float64, int, int, float64, float64, float64, float64, float64, float64, string) gfxgo.Rect, pageOrigRect gfxgo.Rect, mapBodyRect func(gfxgo.Rect) gfxgo.Rect, fonts *fontCatalog, defLatin, defEA, defCS string, scale float64, bw bool, sheetRTL bool) {
+func xlsxRenderFormControls(scene *PageScene, controls []SheetFormControl, s *Sheet, allSheets []*Sheet, definedNames []WorkbookDefinedName, resolveRect func(uint8, int, int, float64, float64, int, int, float64, float64, float64, float64, float64, float64, string) gfxgo.Rect, pageOrigRect gfxgo.Rect, mapBodyRect func(gfxgo.Rect) gfxgo.Rect, fonts *fontCatalog, defLatin, defEA, defCS string, scale float64, bw bool, sheetRTL bool) {
 	if len(controls) == 0 {
 		return
 	}
@@ -23912,7 +23933,7 @@ func xlsxDrawAutoFilterArrows(scene *PageScene, s *Sheet, sl xlsxPageSlice, colX
 // xlsxBuildPageScene 将工作表单个分页切片排版为矢量、样式、条件格式、迷你图、绘图与语义完整的PageScene
 // 入参: pageIdx 全局0基页码, sheetIdx 工作表0基索引, sliceIdx 表内分页0基索引, s 当前工作表, layout 工作表排版布局, allLayouts 工作簿全部工作表布局映射, fonts 字体目录, ts 主题样式表, pkg 只读OPC容器包, styles 工作簿样式表, allSheets 全部工作表切片, definedNames 命名定义切片, externalLinks 外部链接切片, date1904 是否启用1904日期历法, sheetStart 各工作表首页全局页码映射, docTitle 文档标题, layOpts 全局分页渲染覆盖选项
 // 返回: *PageScene 排版完成的页面场景
-func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxSheetLayout, allLayouts map[int]*xlsxSheetLayout, fonts *fontCatalog, ts *xlsxThemeStyle, pkg *opcPackage, styles *xlsxStyles, allSheets []*Sheet, definedNames []DefinedName, externalLinks []WorkbookExternalLink, date1904 bool, sheetStart map[int]int, docTitle string, layOpts xlsxLayoutOptions) *PageScene {
+func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxSheetLayout, allLayouts map[int]*xlsxSheetLayout, fonts *fontCatalog, ts *xlsxThemeStyle, pkg *opcPackage, styles *xlsxStyles, allSheets []*Sheet, definedNames []WorkbookDefinedName, externalLinks []WorkbookExternalLink, date1904 bool, sheetStart map[int]int, docTitle string, layOpts xlsxLayoutOptions) *PageScene {
 	pageW, pageH := xlsxSlicePageSize(layout, sliceIdx)
 	scene := &PageScene{
 		Index:      pageIdx,
@@ -24431,9 +24452,9 @@ func xlsxBuildPageScene(pageIdx, sheetIdx, sliceIdx int, s *Sheet, layout *xlsxS
 				fillPaint = SolidScenePaint(cc)
 				hasFill = true
 			} else if cf != nil && cf.style != nil && (cf.style.GradientFill != nil || cf.style.FillPattern != "" || cf.style.FillColor != nil) {
-				fillPaint, hasFill = xlsxMakeCellFillPaint(fullRect, cf.style.GradientFill, cf.style.FillPattern, cf.style.FillColor, cf.style.FillBgColor, bw)
+				fillPaint, hasFill = xlsxMakeCellFillPaint(fullRect, cf.style.GradientFill, cf.style.FillPattern, cf.style.FillColor, cf.style.FillBackgroundColor, bw)
 			} else if st != nil && xlsxHasAnyFill(st) {
-				fillPaint, hasFill = xlsxMakeCellFillPaint(fullRect, st.GradientFill, st.FillPattern, st.FillColor, st.FillBgColor, bw)
+				fillPaint, hasFill = xlsxMakeCellFillPaint(fullRect, st.GradientFill, st.FillPattern, st.FillColor, st.FillBackgroundColor, bw)
 			} else if ov != nil && ov.hasFill {
 				if ov.gradientFill != nil || ov.fillPattern != "" || ov.fillBgColor != nil {
 					fg := ov.fillColor
@@ -29023,7 +29044,7 @@ func xlsxRenderPublicSheetShape(sh SheetShape, dst gfxgo.Rect, parentMat gfxgo.M
 		}
 		var out []SceneElement
 		for _, ch := range sh.Children {
-			chDst := gfxgo.RectXYWH(ch.ChildX, ch.ChildY, ch.ChildW, ch.ChildH)
+			chDst := gfxgo.RectXYWH(ch.ChildX, ch.ChildY, ch.ChildWidth, ch.ChildHeight)
 			if chDst.Width() <= 0 && ch.Width > 0 {
 				chDst = gfxgo.RectXYWH(ch.ChildX, ch.ChildY, ch.Width, ch.Height)
 			}
@@ -29051,7 +29072,7 @@ func xlsxRenderPublicSheetShape(sh SheetShape, dst gfxgo.Rect, parentMat gfxgo.M
 	sp := dmlShapeProps{
 		HasTransform: true,
 		Transform:    xf,
-		PresetGeom:   sh.PresetGeom,
+		PresetGeom:   sh.PresetGeometry,
 		Scene3D:      dmlScene3DFromPublic(sh.Scene3D),
 		Shape3D:      dmlShape3DFromPublic(sh.Shape3D),
 	}
@@ -29061,8 +29082,8 @@ func xlsxRenderPublicSheetShape(sh SheetShape, dst gfxgo.Rect, parentMat gfxgo.M
 			sp.AdjustValues[k] = float64(v)
 		}
 	}
-	if len(sh.CustomGeomXML) > 0 {
-		cgSc := newXMLScanner(sh.CustomGeomXML)
+	if len(sh.CustomGeometryXML) > 0 {
+		cgSc := newXMLScanner(sh.CustomGeometryXML)
 		for cgSc.next() {
 			if cgSc.kind == xmlStart && cgSc.isLocal("custGeom") {
 				sp.CustomGeom = scanDMLCustomGeom(cgSc)
@@ -29443,7 +29464,7 @@ func xlsxCloneSheetShape(sh SheetShape) SheetShape {
 		cp.MathFormula = &mf
 	}
 	cp.Paragraphs = pptxCloneParagraphs(sh.Paragraphs)
-	cp.CustomGeomXML = bytes.Clone(sh.CustomGeomXML)
+	cp.CustomGeometryXML = bytes.Clone(sh.CustomGeometryXML)
 	if len(sh.AdjustValues) > 0 {
 		cp.AdjustValues = make(map[string]int64, len(sh.AdjustValues))
 		for k, v := range sh.AdjustValues {
@@ -29562,16 +29583,16 @@ func xlsxCloneSheetChart(sc SheetChart) SheetChart {
 
 // xlsxCloneDataValidation 深拷贝工作表数据验证规则及其区域列表
 // 入参: dv 源数据验证规则
-// 返回: DataValidation 深拷贝后的数据验证规则
-func xlsxCloneDataValidation(dv DataValidation) DataValidation {
+// 返回: SheetDataValidation 深拷贝后的数据验证规则
+func xlsxCloneDataValidation(dv SheetDataValidation) SheetDataValidation {
 	dv.Ranges = append([]CellRange(nil), dv.Ranges...)
 	return dv
 }
 
 // xlsxCloneSparklineGroup 深拷贝工作表迷你图分组及其颜色指针与成员列表
 // 入参: sg 源迷你图分组配置
-// 返回: SparklineGroup 深拷贝后的迷你图分组配置
-func xlsxCloneSparklineGroup(sg SparklineGroup) SparklineGroup {
+// 返回: SheetSparklineGroup 深拷贝后的迷你图分组配置
+func xlsxCloneSparklineGroup(sg SheetSparklineGroup) SheetSparklineGroup {
 	cloneClr := func(c *gfxgo.Color) *gfxgo.Color {
 		if c == nil {
 			return nil
@@ -29595,7 +29616,7 @@ func xlsxCloneSparklineGroup(sg SparklineGroup) SparklineGroup {
 	sg.LastColor = cloneClr(sg.LastColor)
 	sg.HighColor = cloneClr(sg.HighColor)
 	sg.LowColor = cloneClr(sg.LowColor)
-	sg.Sparklines = append([]Sparkline(nil), sg.Sparklines...)
+	sg.Sparklines = append([]SheetSparkline(nil), sg.Sparklines...)
 	return sg
 }
 
@@ -29729,12 +29750,12 @@ func xlsxParseProtectionHashAttrs(sc *xmlScanner, algAttr, hashAttr, saltAttr, s
 
 // xlsxScanDataValidations 扫描标准<dataValidations>与跨表扩展<x14:dataValidations>节点列表
 // 入参: sc XML扫描器
-// 返回: []DataValidation 数据验证规则切片
-func xlsxScanDataValidations(sc *xmlScanner) []DataValidation {
+// 返回: []SheetDataValidation 数据验证规则切片
+func xlsxScanDataValidations(sc *xmlScanner) []SheetDataValidation {
 	if sc.kind != xmlStart {
 		return nil
 	}
-	var out []DataValidation
+	var out []SheetDataValidation
 	depth := 1
 	for depth > 0 && sc.next() {
 		switch sc.kind {
@@ -29758,9 +29779,9 @@ func xlsxScanDataValidations(sc *xmlScanner) []DataValidation {
 
 // xlsxScanDataValidationItem 扫描单个<dataValidation>或<x14:dataValidation>节点属性与公式子元素
 // 入参: sc XML扫描器
-// 返回: DataValidation 单条数据验证规则
-func xlsxScanDataValidationItem(sc *xmlScanner) DataValidation {
-	dv := DataValidation{
+// 返回: SheetDataValidation 单条数据验证规则
+func xlsxScanDataValidationItem(sc *xmlScanner) SheetDataValidation {
+	dv := SheetDataValidation{
 		RangeRef:         strings.TrimSpace(sc.attrValue("sqref")),
 		Type:             sc.attrValue("type"),
 		Operator:         sc.attrValue("operator"),
@@ -29774,7 +29795,7 @@ func xlsxScanDataValidationItem(sc *xmlScanner) DataValidation {
 		Error:            decodeXString(sc.attrValue("error")),
 	}
 	if sdd, hasSDD := sc.attrString("showDropDown"); hasSDD {
-		dv.HideDropDown = parseXMLBoolAttr(sdd)
+		dv.HideDropdown = parseXMLBoolAttr(sdd)
 	}
 	if sc.kind == xmlStart {
 		depth := 1
@@ -29819,12 +29840,12 @@ func xlsxScanDataValidationItem(sc *xmlScanner) DataValidation {
 
 // xlsxScanSparklineGroups 扫描<x14:sparklineGroups>中的全部迷你图分组配置与成员列表
 // 入参: sc XML扫描器, theme 主题配色数据, pal 64色索引调色板
-// 返回: []SparklineGroup 迷你图分组配置切片
-func xlsxScanSparklineGroups(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) []SparklineGroup {
+// 返回: []SheetSparklineGroup 迷你图分组配置切片
+func xlsxScanSparklineGroups(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) []SheetSparklineGroup {
 	if sc.kind != xmlStart {
 		return nil
 	}
-	var out []SparklineGroup
+	var out []SheetSparklineGroup
 	depth := 1
 	for depth > 0 && sc.next() {
 		switch sc.kind {
@@ -29848,9 +29869,9 @@ func xlsxScanSparklineGroups(sc *xmlScanner, theme *themeData, pal *[64][3]uint8
 
 // xlsxScanSparklineGroup 扫描单个<x14:sparklineGroup>节点属性、配色子节点与<x14:sparkline>列表
 // 入参: sc XML扫描器, theme 主题配色数据, pal 64色索引调色板
-// 返回: SparklineGroup 单个迷你图分组配置
-func xlsxScanSparklineGroup(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) SparklineGroup {
-	sg := SparklineGroup{
+// 返回: SheetSparklineGroup 单个迷你图分组配置
+func xlsxScanSparklineGroup(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) SheetSparklineGroup {
+	sg := SheetSparklineGroup{
 		Type:           sc.attrValue("type"),
 		DisplayEmptyAs: sc.attrValue("displayEmptyCellsAs"),
 		Markers:        parseXMLBoolAttr(sc.attrValue("markers")),
@@ -29885,7 +29906,7 @@ func xlsxScanSparklineGroup(sc *xmlScanner, theme *themeData, pal *[64][3]uint8)
 	}
 	depth := 1
 	inSparkline := false
-	var curSP Sparkline
+	var curSP SheetSparkline
 	for depth > 0 && sc.next() {
 		switch sc.kind {
 		case xmlStart, xmlSelfClose:
@@ -29915,7 +29936,7 @@ func xlsxScanSparklineGroup(sc *xmlScanner, theme *themeData, pal *[64][3]uint8)
 					}
 				}
 			} else if loc == "sparkline" {
-				curSP = Sparkline{}
+				curSP = SheetSparkline{}
 				if sc.kind == xmlStart {
 					inSparkline = true
 				}
@@ -30006,8 +30027,8 @@ func xlsxExtractSheetShapesFromDrawings(pkg *opcPackage, objs []xlsxDrawingObjec
 		if isChild {
 			baseShape.ChildX = obj.props.Transform.X
 			baseShape.ChildY = obj.props.Transform.Y
-			baseShape.ChildW = obj.props.Transform.W
-			baseShape.ChildH = obj.props.Transform.H
+			baseShape.ChildWidth = obj.props.Transform.W
+			baseShape.ChildHeight = obj.props.Transform.H
 		}
 		switch obj.kind {
 		case xlsxDrawSmartArt:
@@ -30031,6 +30052,9 @@ func xlsxExtractSheetShapesFromDrawings(pkg *opcPackage, objs []xlsxDrawingObjec
 				if sub, ok := extractOne(ch, true); ok {
 					baseShape.Children = append(baseShape.Children, sub)
 				}
+			}
+			if len(obj.children) > 0 && len(baseShape.Children) == 0 {
+				return SheetShape{}, false
 			}
 			return baseShape, true
 		case xlsxDrawPic:
@@ -30056,14 +30080,14 @@ func xlsxExtractSheetShapesFromDrawings(pkg *opcPackage, objs []xlsxDrawingObjec
 		} else {
 			sh.Kind = SheetShapeStandard
 		}
-		sh.PresetGeom = sp.PresetGeom
+		sh.PresetGeometry = sp.PresetGeom
 		sh.Rotation = sp.Transform.Rot
 		sh.FlipH = sp.Transform.FlipH
 		sh.FlipV = sp.Transform.FlipV
 		sh.Scene3D = dmlScene3DToPublic(sp.Scene3D)
 		sh.Shape3D = dmlShape3DToPublic(sp.Shape3D, th, nil)
 		sh.Text = obj.plainText
-		sh.CustomGeomXML = bytes.Clone(obj.customGeomXML)
+		sh.CustomGeometryXML = bytes.Clone(obj.customGeomXML)
 		if obj.stCxn != nil {
 			cx := *obj.stCxn
 			sh.StartConnection = &cx
@@ -30079,11 +30103,11 @@ func xlsxExtractSheetShapesFromDrawings(pkg *opcPackage, objs []xlsxDrawingObjec
 			}
 		}
 		sh.Effects = dmlEffectsToSceneEffects(sp.Effects, th, nil, phClr)
-		if sh.PresetGeom == "" && len(sh.CustomGeomXML) == 0 {
+		if sh.PresetGeometry == "" && len(sh.CustomGeometryXML) == 0 {
 			if obj.kind == xlsxDrawCxn {
-				sh.PresetGeom = "line"
+				sh.PresetGeometry = "line"
 			} else {
-				sh.PresetGeom = "rect"
+				sh.PresetGeometry = "rect"
 			}
 		}
 		if sp.Fill.Kind == dmlFillSolid {
@@ -30243,23 +30267,163 @@ func xlsxValidateShapesSmartArtMCE(shapes []SheetShape) error {
 // 入参: pkg 只读OPC容器包, objs 统一绘图对象切片, theme 主题配色数据
 // 返回: []SheetChart 公开锚定图表切片, error MCE校验或超限错误
 func xlsxExtractSheetChartsFromDrawings(pkg *opcPackage, objs []xlsxDrawingObject, theme *themeData) ([]SheetChart, error) {
+	return xlsxExtractSheetChartsFromDrawingsForSheet(pkg, nil, objs, theme)
+}
+
+// xlsxExtractSheetChartsFromDrawingsForSheet 结合工作表真实行列尺寸递归提取绘图对象树（含多级组合形状）中的图表并精确计算嵌套子区域定位
+// 入参: pkg 只读OPC容器包, sh 所属工作表指针（可为nil以回退默认行列尺寸）, objs 统一绘图对象切片, theme 主题配色数据
+// 返回: []SheetChart 公开锚定图表切片, error MCE校验或超限错误
+func xlsxExtractSheetChartsFromDrawingsForSheet(pkg *opcPackage, sh *Sheet, objs []xlsxDrawingObject, theme *themeData) ([]SheetChart, error) {
 	if pkg == nil || len(objs) == 0 {
 		return nil, nil
 	}
+	defColW := xlsxDefaultColWidthPt
+	defRowH := xlsxDefaultRowHeightPt
+	if sh != nil {
+		if sh.DefaultColWidth > 0 {
+			defColW = sh.DefaultColWidth
+		}
+		if sh.DefaultRowHeight > 0 {
+			defRowH = sh.DefaultRowHeight
+		}
+	}
+	colWAt := func(c int, ignoreHidden bool) float64 {
+		if sh != nil {
+			if !ignoreHidden && sh.HiddenCols[c] {
+				return 0
+			}
+			if w, ok := sh.ColWidths[c]; ok && w > 0 {
+				return w
+			}
+		}
+		return defColW
+	}
+	rowHAt := func(r int, ignoreHidden bool) float64 {
+		if sh != nil {
+			if !ignoreHidden && sh.HiddenRows[r] {
+				return 0
+			}
+			if h, ok := sh.RowHeights[r]; ok && h > 0 {
+				return h
+			}
+		}
+		return defRowH
+	}
+	colOffsetPt := func(col int, off float64, ignoreHidden bool) float64 {
+		sum := off
+		for c := 0; c < col; c++ {
+			sum += colWAt(c, ignoreHidden)
+		}
+		return sum
+	}
+	rowOffsetPt := func(row int, off float64, ignoreHidden bool) float64 {
+		sum := off
+		for r := 0; r < row; r++ {
+			sum += rowHAt(r, ignoreHidden)
+		}
+		return sum
+	}
+	ptToColAnchor := func(x float64, ignoreHidden bool) (int, float64) {
+		if !isFiniteFloat(x) || x <= 0 {
+			return 0, 0
+		}
+		rem := x
+		for c := 0; c < xlsxMaxSafeAnchorCol; c++ {
+			w := colWAt(c, ignoreHidden)
+			if w <= 0 {
+				continue
+			}
+			if rem < w-1e-9 {
+				if rem < 1e-9 {
+					rem = 0
+				}
+				return c, rem
+			}
+			rem -= w
+		}
+		return xlsxMaxSafeAnchorCol, rem
+	}
+	ptToRowAnchor := func(y float64, ignoreHidden bool) (int, float64) {
+		if !isFiniteFloat(y) || y <= 0 {
+			return 0, 0
+		}
+		rem := y
+		for r := 0; r < xlsxMaxSafeAnchorRow; r++ {
+			h := rowHAt(r, ignoreHidden)
+			if h <= 0 {
+				continue
+			}
+			if rem < h-1e-9 {
+				if rem < 1e-9 {
+					rem = 0
+				}
+				return r, rem
+			}
+			rem -= h
+		}
+		return xlsxMaxSafeAnchorRow, rem
+	}
+	anchorOuterRect := func(a xlsxDrawingObject) (gfxgo.Rect, bool) {
+		var r gfxgo.Rect
+		switch a.anchorMode {
+		case 2:
+			r = gfxgo.RectXYWH(a.absX, a.absY, a.width, a.height)
+		case 1:
+			x0 := colOffsetPt(a.fromCol, a.fromColOff, false)
+			y0 := rowOffsetPt(a.fromRow, a.fromRowOff, false)
+			r = gfxgo.RectXYWH(x0, y0, a.width, a.height)
+		case 0:
+			ign := strings.EqualFold(a.editAs, "oneCell") || strings.EqualFold(a.editAs, "absolute")
+			x0 := colOffsetPt(a.fromCol, a.fromColOff, ign)
+			y0 := rowOffsetPt(a.fromRow, a.fromRowOff, ign)
+			useSize := (a.width > 0 && a.height > 0 && a.toCol < 0 && a.toRow < 0) || (a.width > 0 && a.height > 0 && a.toCol == 0 && a.toRow == 0 && a.toColOff == 0 && a.toRowOff == 0 && (a.fromCol > 0 || a.fromRow > 0))
+			if useSize {
+				r = gfxgo.RectXYWH(x0, y0, a.width, a.height)
+			} else if a.toCol >= 0 && a.toRow >= 0 {
+				x1 := colOffsetPt(a.toCol, a.toColOff, ign)
+				y1 := rowOffsetPt(a.toRow, a.toRowOff, ign)
+				r = gfxgo.Rect{Min: gfxgo.Pt(x0, y0), Max: gfxgo.Pt(x1, y1)}
+			} else if a.width > 0 && a.height > 0 {
+				r = gfxgo.RectXYWH(x0, y0, a.width, a.height)
+			}
+		case 4:
+			r = gfxgo.RectXYWH(0, 0, a.width, a.height)
+		}
+		if (r.Width() <= 0 || r.Height() <= 0) && a.props.HasTransform && a.props.Transform.W > 0 && a.props.Transform.H > 0 {
+			r = gfxgo.RectXYWH(a.props.Transform.X, a.props.Transform.Y, a.props.Transform.W, a.props.Transform.H)
+		}
+		if r.Width() <= 0 || r.Height() <= 0 {
+			return gfxgo.Rect{}, false
+		}
+		return r, true
+	}
 	var out []SheetChart
-	var walk func(items []xlsxDrawingObject, anchor *xlsxDrawingObject, parentHidden, parentNoPrint bool) error
-	walk = func(items []xlsxDrawingObject, anchor *xlsxDrawingObject, parentHidden, parentNoPrint bool) error {
+	var walk func(items []xlsxDrawingObject, anchor *xlsxDrawingObject, grpMat gfxgo.Matrix, hasGrpMat bool, parentHidden, parentNoPrint bool) error
+	walk = func(items []xlsxDrawingObject, anchor *xlsxDrawingObject, grpMat gfxgo.Matrix, hasGrpMat bool, parentHidden, parentNoPrint bool) error {
 		for i := range items {
 			obj := items[i]
 			effHidden := parentHidden || obj.hidden
 			effNoPrint := parentNoPrint || obj.noPrint
 			if obj.kind == xlsxDrawGroup {
 				grpAnchor := anchor
+				nextMat := grpMat
+				nextHasMat := hasGrpMat
 				if grpAnchor == nil {
 					grpAnchor = &obj
+					if outerRect, ok := anchorOuterRect(obj); ok {
+						grpXF := obj.props.Transform
+						grpXF.X = outerRect.Min.X
+						grpXF.Y = outerRect.Min.Y
+						grpXF.W = outerRect.Width()
+						grpXF.H = outerRect.Height()
+						nextMat = dmlGroupChildMatrix(grpXF)
+						nextHasMat = true
+					}
+				} else if hasGrpMat && obj.props.HasTransform {
+					nextMat = grpMat.Mul(dmlGroupChildMatrix(obj.props.Transform))
 				}
 				if len(obj.children) > 0 {
-					if err := walk(obj.children, grpAnchor, effHidden, effNoPrint); err != nil {
+					if err := walk(obj.children, grpAnchor, nextMat, nextHasMat, effHidden, effNoPrint); err != nil {
 						return err
 					}
 				}
@@ -30333,7 +30497,7 @@ func xlsxExtractSheetChartsFromDrawings(pkg *opcPackage, objs []xlsxDrawingObjec
 				f := false
 				chPrintObj = &f
 			}
-			out = append(out, SheetChart{
+			sc := SheetChart{
 				Name:        name,
 				FromCol:     src.fromCol,
 				FromRow:     src.fromRow,
@@ -30353,11 +30517,77 @@ func xlsxExtractSheetChartsFromDrawings(pkg *opcPackage, objs []xlsxDrawingObjec
 				Hidden:      effHidden,
 				PrintObject: chPrintObj,
 				Chart:       ch,
-			})
+			}
+			if anchor != nil && hasGrpMat && obj.props.HasTransform && obj.props.Transform.W > 0 && obj.props.Transform.H > 0 {
+				finalMat := grpMat.Mul(dmlTransformMatrix(obj.props.Transform))
+				pts := [4]gfxgo.Point{
+					finalMat.TransformPoint(gfxgo.Pt(0, 0)),
+					finalMat.TransformPoint(gfxgo.Pt(obj.props.Transform.W, 0)),
+					finalMat.TransformPoint(gfxgo.Pt(obj.props.Transform.W, obj.props.Transform.H)),
+					finalMat.TransformPoint(gfxgo.Pt(0, obj.props.Transform.H)),
+				}
+				minX, minY := pts[0].X, pts[0].Y
+				maxX, maxY := pts[0].X, pts[0].Y
+				for _, pt := range pts[1:] {
+					if pt.X < minX {
+						minX = pt.X
+					}
+					if pt.Y < minY {
+						minY = pt.Y
+					}
+					if pt.X > maxX {
+						maxX = pt.X
+					}
+					if pt.Y > maxY {
+						maxY = pt.Y
+					}
+				}
+				if minX < 0 {
+					minX = 0
+				}
+				if minY < 0 {
+					minY = 0
+				}
+				cw, chH := maxX-minX, maxY-minY
+				if isFiniteFloat(minX) && isFiniteFloat(minY) && isFiniteFloat(cw) && isFiniteFloat(chH) && cw > 0 && chH > 0 {
+					switch src.anchorMode {
+					case 2, 3, 4:
+						sc.FromCol, sc.FromRow, sc.FromColOff, sc.FromRowOff = 0, 0, 0, 0
+						sc.ToCol, sc.ToRow, sc.ToColOff, sc.ToRowOff = 0, 0, 0, 0
+						sc.OneCell = false
+						sc.Absolute = true
+						sc.AbsX = minX
+						sc.AbsY = minY
+						sc.Width = cw
+						sc.Height = chH
+					case 1:
+						sc.FromCol, sc.FromColOff = ptToColAnchor(minX, false)
+						sc.FromRow, sc.FromRowOff = ptToRowAnchor(minY, false)
+						sc.ToCol, sc.ToRow, sc.ToColOff, sc.ToRowOff = 0, 0, 0, 0
+						sc.OneCell = true
+						sc.Absolute = false
+						sc.AbsX, sc.AbsY = 0, 0
+						sc.Width = cw
+						sc.Height = chH
+					default:
+						ign := strings.EqualFold(src.editAs, "oneCell") || strings.EqualFold(src.editAs, "absolute")
+						sc.FromCol, sc.FromColOff = ptToColAnchor(minX, ign)
+						sc.FromRow, sc.FromRowOff = ptToRowAnchor(minY, ign)
+						sc.ToCol, sc.ToColOff = ptToColAnchor(minX+cw, ign)
+						sc.ToRow, sc.ToRowOff = ptToRowAnchor(minY+chH, ign)
+						sc.OneCell = false
+						sc.Absolute = false
+						sc.AbsX, sc.AbsY = 0, 0
+						sc.Width = cw
+						sc.Height = chH
+					}
+				}
+			}
+			out = append(out, sc)
 		}
 		return nil
 	}
-	if err := walk(objs, nil, false, false); err != nil {
+	if err := walk(objs, nil, gfxgo.Identity(), false, false, false); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -30387,8 +30617,8 @@ func xlsxCloneRichRuns(runs []CellRichRun) []CellRichRun {
 
 // xlsxCloneConditionalFormatStyle 深拷贝条件格式差分样式及其全部指针字段
 // 入参: st 源差分样式指针
-// 返回: *ConditionalFormatStyle 深拷贝后的差分样式指针
-func xlsxCloneConditionalFormatStyle(st *ConditionalFormatStyle) *ConditionalFormatStyle {
+// 返回: *SheetConditionalFormatStyle 深拷贝后的差分样式指针
+func xlsxCloneConditionalFormatStyle(st *SheetConditionalFormatStyle) *SheetConditionalFormatStyle {
 	if st == nil {
 		return nil
 	}
@@ -30417,9 +30647,9 @@ func xlsxCloneConditionalFormatStyle(st *ConditionalFormatStyle) *ConditionalFor
 		c := *st.FillColor
 		cp.FillColor = &c
 	}
-	if st.FillBgColor != nil {
-		c := *st.FillBgColor
-		cp.FillBgColor = &c
+	if st.FillBackgroundColor != nil {
+		c := *st.FillBackgroundColor
+		cp.FillBackgroundColor = &c
 	}
 	if st.GradientFill != nil {
 		g := *st.GradientFill
@@ -30578,10 +30808,10 @@ func xlsxCloneSheetWithOrigin(s *Sheet, preserveOrig bool) *Sheet {
 		Charts:                 make([]SheetChart, len(s.Charts)),
 		Comments:               make([]SheetComment, len(s.Comments)),
 		Tables:                 make([]SheetTable, len(s.Tables)),
-		PivotTables:            make([]PivotTable, len(s.PivotTables)),
-		ConditionalFormats:     make([]ConditionalFormatting, len(s.ConditionalFormats)),
-		DataValidations:        make([]DataValidation, len(s.DataValidations)),
-		SparklineGroups:        make([]SparklineGroup, len(s.SparklineGroups)),
+		PivotTables:            make([]SheetPivotTable, len(s.PivotTables)),
+		ConditionalFormats:     make([]SheetConditionalFormatting, len(s.ConditionalFormats)),
+		DataValidations:        make([]SheetDataValidation, len(s.DataValidations)),
+		SparklineGroups:        make([]SheetSparklineGroup, len(s.SparklineGroups)),
 		Slicers:                make([]SheetSlicer, len(s.Slicers)),
 		Timelines:              make([]SheetTimeline, len(s.Timelines)),
 		FormControls:           make([]SheetFormControl, len(s.FormControls)),
@@ -30725,16 +30955,16 @@ func xlsxCloneSheetWithOrigin(s *Sheet, preserveOrig bool) *Sheet {
 		out.Charts[i] = xlsxCloneSheetChart(sc)
 	}
 	for i, cf := range s.ConditionalFormats {
-		cp := ConditionalFormatting{
+		cp := SheetConditionalFormatting{
 			RangeRef: cf.RangeRef,
 			Ranges:   append([]CellRange(nil), cf.Ranges...),
-			Rules:    make([]ConditionalFormatRule, len(cf.Rules)),
+			Rules:    make([]SheetConditionalFormatRule, len(cf.Rules)),
 			Pivot:    cf.Pivot,
 		}
 		for ri, rl := range cf.Rules {
 			rc := rl
 			rc.Formulas = append([]string(nil), rl.Formulas...)
-			rc.Values = make([]ConditionalFormatValue, len(rl.Values))
+			rc.Values = make([]SheetConditionalFormatValue, len(rl.Values))
 			for vi, vo := range rl.Values {
 				vc := vo
 				if vo.GTE != nil {
@@ -30744,7 +30974,7 @@ func xlsxCloneSheetWithOrigin(s *Sheet, preserveOrig bool) *Sheet {
 				rc.Values[vi] = vc
 			}
 			rc.Colors = append([]gfxgo.Color(nil), rl.Colors...)
-			rc.CustomIcons = append([]ConditionalFormatIcon(nil), rl.CustomIcons...)
+			rc.CustomIcons = append([]SheetConditionalFormatIcon(nil), rl.CustomIcons...)
 			rc.Style = xlsxCloneConditionalFormatStyle(rl.Style)
 			if rl.AboveAverage != nil {
 				v := *rl.AboveAverage
@@ -30881,7 +31111,7 @@ func xlsxCloneSheetWithOrigin(s *Sheet, preserveOrig bool) *Sheet {
 	}
 	for i, pt := range s.PivotTables {
 		cp := pt
-		cp.Fields = make([]PivotField, len(pt.Fields))
+		cp.Fields = make([]SheetPivotField, len(pt.Fields))
 		for fi, f := range pt.Fields {
 			fc := f
 			fc.Items = append([]string(nil), f.Items...)
@@ -30904,14 +31134,14 @@ func xlsxCloneSheetWithOrigin(s *Sheet, preserveOrig bool) *Sheet {
 				g := *f.Grouping
 				fc.Grouping = &g
 			}
-			fc.Filters = append([]PivotFilter(nil), f.Filters...)
+			fc.Filters = append([]SheetPivotFilter(nil), f.Filters...)
 			fc.itemSharedIdx = append([]int(nil), f.itemSharedIdx...)
 			cp.Fields[fi] = fc
 		}
-		cp.CalculatedFields = append([]PivotCalculatedField(nil), pt.CalculatedFields...)
-		cp.CalculatedItems = append([]PivotCalculatedItem(nil), pt.CalculatedItems...)
+		cp.CalculatedFields = append([]SheetPivotCalculatedField(nil), pt.CalculatedFields...)
+		cp.CalculatedItems = append([]SheetPivotCalculatedItem(nil), pt.CalculatedItems...)
 		if len(pt.RowItems) > 0 {
-			cp.RowItems = make([]PivotAxisItemMeta, len(pt.RowItems))
+			cp.RowItems = make([]SheetPivotAxisItemMeta, len(pt.RowItems))
 			for ri, item := range pt.RowItems {
 				ic := item
 				ic.ItemIDs = append([]int(nil), item.ItemIDs...)
@@ -30919,7 +31149,7 @@ func xlsxCloneSheetWithOrigin(s *Sheet, preserveOrig bool) *Sheet {
 			}
 		}
 		if len(pt.ColItems) > 0 {
-			cp.ColItems = make([]PivotAxisItemMeta, len(pt.ColItems))
+			cp.ColItems = make([]SheetPivotAxisItemMeta, len(pt.ColItems))
 			for ci, item := range pt.ColItems {
 				ic := item
 				ic.ItemIDs = append([]int(nil), item.ItemIDs...)
@@ -30927,7 +31157,7 @@ func xlsxCloneSheetWithOrigin(s *Sheet, preserveOrig bool) *Sheet {
 			}
 		}
 		if len(pt.Formats) > 0 {
-			cp.Formats = make([]PivotFormatRule, len(pt.Formats))
+			cp.Formats = make([]SheetPivotFormatRule, len(pt.Formats))
 			for fi, fr := range pt.Formats {
 				fc := fr
 				fc.ItemValues = append([]int(nil), fr.ItemValues...)
@@ -30935,11 +31165,11 @@ func xlsxCloneSheetWithOrigin(s *Sheet, preserveOrig bool) *Sheet {
 			}
 		}
 		if len(pt.ConditionalFormats) > 0 {
-			cp.ConditionalFormats = make([]PivotConditionalFormat, len(pt.ConditionalFormats))
+			cp.ConditionalFormats = make([]SheetPivotConditionalFormat, len(pt.ConditionalFormats))
 			for fi, cf := range pt.ConditionalFormats {
 				cfc := cf
 				if len(cf.Areas) > 0 {
-					cfc.Areas = make([]PivotFormatRule, len(cf.Areas))
+					cfc.Areas = make([]SheetPivotFormatRule, len(cf.Areas))
 					for ai, ar := range cf.Areas {
 						arc := ar
 						arc.ItemValues = append([]int(nil), ar.ItemValues...)
@@ -30952,7 +31182,7 @@ func xlsxCloneSheetWithOrigin(s *Sheet, preserveOrig bool) *Sheet {
 		cp.RowFields = append([]int(nil), pt.RowFields...)
 		cp.ColFields = append([]int(nil), pt.ColFields...)
 		cp.PageFields = append([]int(nil), pt.PageFields...)
-		cp.DataFields = append([]PivotDataField(nil), pt.DataFields...)
+		cp.DataFields = append([]SheetPivotDataField(nil), pt.DataFields...)
 		if pt.RowGrandTotals != nil {
 			v := *pt.RowGrandTotals
 			cp.RowGrandTotals = &v
@@ -31228,9 +31458,9 @@ func (st *CellStyle) Clone() *CellStyle {
 		tc := *st.FillThemeColor
 		cp.FillThemeColor = &tc
 	}
-	if st.FillBgColor != nil {
-		c := *st.FillBgColor
-		cp.FillBgColor = &c
+	if st.FillBackgroundColor != nil {
+		c := *st.FillBackgroundColor
+		cp.FillBackgroundColor = &c
 	}
 	if st.GradientFill != nil {
 		g := *st.GradientFill
@@ -31329,9 +31559,9 @@ func (st *CellStyle) Merge(override *CellStyle) *CellStyle {
 			out.GradientFill = nil
 		}
 	}
-	if override.FillBgColor != nil {
-		c := *override.FillBgColor
-		out.FillBgColor = &c
+	if override.FillBackgroundColor != nil {
+		c := *override.FillBackgroundColor
+		out.FillBackgroundColor = &c
 	}
 	if override.FillPattern != "" {
 		out.FillPattern = override.FillPattern
@@ -31561,7 +31791,7 @@ func (wb *Workbook) Clone() *Workbook {
 		Properties:             cloneDocProperties(wb.Properties),
 		FileName:               wb.FileName,
 		CodeName:               wb.CodeName,
-		DefinedNames:           append([]DefinedName(nil), wb.DefinedNames...),
+		DefinedNames:           append([]WorkbookDefinedName(nil), wb.DefinedNames...),
 		Connections:            xlsxCloneWorkbookConnections(wb.Connections),
 		origConnectionsOpenTag: wb.origConnectionsOpenTag,
 		People:                 append([]WorkbookPerson(nil), wb.People...),
@@ -31627,9 +31857,9 @@ func (wb *Workbook) Clone() *Workbook {
 				v := *cv.ShowFormulaBar
 				cp.ShowFormulaBar = &v
 			}
-			if cv.ShowStatusbar != nil {
-				v := *cv.ShowStatusbar
-				cp.ShowStatusbar = &v
+			if cv.ShowStatusBar != nil {
+				v := *cv.ShowStatusBar
+				cp.ShowStatusBar = &v
 			}
 			out.CustomViews[i] = cp
 		}
@@ -31687,7 +31917,7 @@ func (wb *Workbook) Clone() *Workbook {
 				Name:     ts.Name,
 				Pivot:    ts.Pivot,
 				Table:    ts.Table,
-				Elements: make(map[string]ConditionalFormatStyle, len(ts.Elements)),
+				Elements: make(map[string]SheetConditionalFormatStyle, len(ts.Elements)),
 			}
 			for k, v := range ts.Elements {
 				if cloned := xlsxCloneConditionalFormatStyle(&v); cloned != nil {
@@ -31720,7 +31950,7 @@ func (wb *Workbook) Clone() *Workbook {
 		out.FileSharing = &fs
 	}
 	if len(wb.srcDxfs) > 0 {
-		out.srcDxfs = make([]ConditionalFormatStyle, len(wb.srcDxfs))
+		out.srcDxfs = make([]SheetConditionalFormatStyle, len(wb.srcDxfs))
 		for i := range wb.srcDxfs {
 			if cloned := xlsxCloneConditionalFormatStyle(&wb.srcDxfs[i]); cloned != nil {
 				out.srcDxfs[i] = *cloned
@@ -31743,14 +31973,14 @@ func (wb *Workbook) Clone() *Workbook {
 // Layout 直接基于内存Workbook执行完整打印分页排版并返回所有可见工作表的PageScene（零ZIP往返，支持源包与内存编辑对象精准渲染）
 // 入参: ctx 取消上下文，nil采用Background, opts 字体、分页与诊断相关阅读选项
 // 返回: []*PageScene 全部可见工作表分页场景切片, error 参数、取消或排版错误
-func (wb *Workbook) Layout(ctx context.Context, opts ...ReaderOption) ([]*PageScene, error) {
+func (wb *Workbook) Layout(ctx context.Context, opts ...ReadOption) ([]*PageScene, error) {
 	return wb.LayoutWithOptions(ctx, SheetRenderOptions{}, opts...)
 }
 
 // LayoutWithOptions 使用显式SheetRenderOptions直接基于内存Workbook执行完整分页排版（支持视图大纲、连续页码、确定性时钟与文件名回退）
 // 入参: ctx 取消上下文，nil采用Background, renderOpts 电子表格场景渲染覆盖选项, opts 字体、分页与诊断相关阅读选项
 // 返回: []*PageScene 全部可见工作表分页场景切片, error 参数、取消或排版错误
-func (wb *Workbook) LayoutWithOptions(ctx context.Context, renderOpts SheetRenderOptions, opts ...ReaderOption) ([]*PageScene, error) {
+func (wb *Workbook) LayoutWithOptions(ctx context.Context, renderOpts SheetRenderOptions, opts ...ReadOption) ([]*PageScene, error) {
 	if wb == nil {
 		return nil, ErrNilArgument
 	}
@@ -31911,7 +32141,7 @@ func (wb *Workbook) LayoutWithOptions(ctx context.Context, renderOpts SheetRende
 			memStyles.hasIndexedColors = true
 		}
 		if len(wb.srcDxfs) > 0 {
-			memStyles.dxfs = make([]ConditionalFormatStyle, len(wb.srcDxfs))
+			memStyles.dxfs = make([]SheetConditionalFormatStyle, len(wb.srcDxfs))
 			for i := range wb.srcDxfs {
 				memStyles.dxfs[i] = *xlsxCloneConditionalFormatStyle(&wb.srcDxfs[i])
 			}
@@ -32423,7 +32653,7 @@ func (st *xlsxStyles) materializeXf(idx int, theme *themeData) (*CellStyle, int)
 					}
 					if fl.bg != nil {
 						c := *fl.bg
-						cs.FillBgColor = &c
+						cs.FillBackgroundColor = &c
 					}
 				}
 			}
@@ -32570,7 +32800,7 @@ func (st *xlsxStyles) materializeStyleXf(xfIdx int, theme *themeData) *CellStyle
 			}
 			if fl.bg != nil {
 				c := *fl.bg
-				cs.FillBgColor = &c
+				cs.FillBackgroundColor = &c
 			}
 		}
 	}
@@ -32665,7 +32895,7 @@ func (p *xlsxProvider) parseWorkbookXML(data []byte) error {
 			relMap[r.ID] = r
 		}
 	}
-	var defNames []DefinedName
+	var defNames []WorkbookDefinedName
 	for sc.next() {
 		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
 			continue
@@ -32796,7 +33026,7 @@ func (p *xlsxProvider) parseWorkbookXML(data []byte) error {
 				}
 			}
 		case "definedName":
-			dn := DefinedName{
+			dn := WorkbookDefinedName{
 				Name:     decodeXString(sc.attrValue("name")),
 				Comment:  decodeXString(sc.attrValue("comment")),
 				Function: parseXMLBoolAttr(sc.attrValue("function")),
@@ -33212,7 +33442,7 @@ func (p *xlsxProvider) loadChartSheet(sm *xlsxSheetMeta, data []byte) *Sheet {
 				return sh
 			}
 			sh.Shapes = append(sh.Shapes, extShapes...)
-			charts, cerr := xlsxExtractSheetChartsFromDrawings(p.pkg, objs, p.theme)
+			charts, cerr := xlsxExtractSheetChartsFromDrawingsForSheet(p.pkg, sh, objs, p.theme)
 			if cerr != nil {
 				p.recordMCEErr(cerr)
 				return sh
@@ -33237,7 +33467,7 @@ func (p *xlsxProvider) loadChartSheet(sm *xlsxSheetMeta, data []byte) *Sheet {
 					return sh
 				}
 				sh.Shapes = append(sh.Shapes, extShapes...)
-				charts, cerr := xlsxExtractSheetChartsFromDrawings(p.pkg, objs, p.theme)
+				charts, cerr := xlsxExtractSheetChartsFromDrawingsForSheet(p.pkg, sh, objs, p.theme)
 				if cerr != nil {
 					p.recordMCEErr(cerr)
 					return sh
@@ -33408,7 +33638,7 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 		var legacyHFRIDs []string
 		var tableRIDs []string
 		var bgPicRID string
-		var x14CFs []ConditionalFormatting
+		var x14CFs []SheetConditionalFormatting
 		ctrlRIDs := make(map[int]string)
 		sc := newXMLScanner(data)
 		curRow := -1
@@ -34138,7 +34368,7 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 						sh.SparklineGroups = append(sh.SparklineGroups, xlsxScanSparklineGroups(sc, p.theme, pal)...)
 					}
 				case "conditionalFormatting":
-					var dxfs []ConditionalFormatStyle
+					var dxfs []SheetConditionalFormatStyle
 					if styles != nil {
 						dxfs = styles.dxfs
 					}
@@ -34628,7 +34858,7 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 					return
 				}
 				sh.Shapes = append(sh.Shapes, extShapes...)
-				charts, cerr := xlsxExtractSheetChartsFromDrawings(p.pkg, objs, p.theme)
+				charts, cerr := xlsxExtractSheetChartsFromDrawingsForSheet(p.pkg, sh, objs, p.theme)
 				if cerr != nil {
 					p.recordMCEErr(cerr)
 					sm.err = cerr
@@ -34897,7 +35127,7 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 	return sm.sheet.Load(), nil
 }
 
-// sheetAllowed 判断指定工作表名称是否满足ReaderOption配置的sheetFilter过滤条件
+// sheetAllowed 判断指定工作表名称是否满足ReadOption配置的sheetFilter过滤条件
 // 入参: name 工作表名称
 // 返回: bool 是否纳入解析、渲染与提取
 func (p *xlsxProvider) sheetAllowed(name string) bool {
@@ -35008,7 +35238,7 @@ func (p *xlsxProvider) buildWorkbookContext(ctx context.Context, props DocumentP
 		Theme:                  pubTheme,
 		CodeName:               p.codeName,
 		Sheets:                 make([]*Sheet, 0, len(p.sheets)),
-		DefinedNames:           append([]DefinedName(nil), p.definedNames...),
+		DefinedNames:           append([]WorkbookDefinedName(nil), p.definedNames...),
 		Connections:            xlsxCloneWorkbookConnections(p.connections),
 		origConnections:        xlsxCloneWorkbookConnections(p.connections),
 		origConnectionsOpenTag: p.connectionsOpenTag,
@@ -35048,9 +35278,9 @@ func (p *xlsxProvider) buildWorkbookContext(ctx context.Context, props DocumentP
 			v := *cv.ShowFormulaBar
 			cp.ShowFormulaBar = &v
 		}
-		if cv.ShowStatusbar != nil {
-			v := *cv.ShowStatusbar
-			cp.ShowStatusbar = &v
+		if cv.ShowStatusBar != nil {
+			v := *cv.ShowStatusBar
+			cp.ShowStatusBar = &v
 		}
 		wb.CustomViews[i] = cp
 	}
@@ -35098,7 +35328,7 @@ func (p *xlsxProvider) buildWorkbookContext(ctx context.Context, props DocumentP
 			}
 		}
 		if len(st.dxfs) > 0 {
-			wb.srcDxfs = make([]ConditionalFormatStyle, len(st.dxfs))
+			wb.srcDxfs = make([]SheetConditionalFormatStyle, len(st.dxfs))
 			for i := range st.dxfs {
 				wb.srcDxfs[i] = *xlsxCloneConditionalFormatStyle(&st.dxfs[i])
 			}
@@ -35115,7 +35345,7 @@ func (p *xlsxProvider) buildWorkbookContext(ctx context.Context, props DocumentP
 					Name:     tsd.name,
 					Pivot:    tsd.pivot,
 					Table:    tsd.table,
-					Elements: make(map[string]ConditionalFormatStyle, len(tsd.elements)),
+					Elements: make(map[string]SheetConditionalFormatStyle, len(tsd.elements)),
 				}
 				for elemType, dxfID := range tsd.elements {
 					if dxfID >= 0 && dxfID < len(st.dxfs) {
@@ -35219,7 +35449,7 @@ func (p *xlsxProvider) buildWorkbookContext(ctx context.Context, props DocumentP
 			}
 		}
 		if len(wb.DefinedNames) > 0 {
-			filteredNames := make([]DefinedName, 0, len(wb.DefinedNames))
+			filteredNames := make([]WorkbookDefinedName, 0, len(wb.DefinedNames))
 			for _, dn := range wb.DefinedNames {
 				if dn.HasLocalID {
 					mapped, ok := origToNew[dn.LocalSheetID]
