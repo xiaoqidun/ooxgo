@@ -5174,10 +5174,10 @@ func docxResolveAnchorRect(anc *WordAnchor, w, h, pageW, pageH, minY, maxY, page
 		y := curY + fallbackY
 		return gfxgo.RectXYWH(x, y, w, h)
 	}
-	if anc.PercentWidth > 0 {
-		sizeRelH := strings.ToLower(strings.TrimSpace(anc.SizeRelativeFromHorizontal))
+	if anc.PctWidth > 0 {
+		sizeRelH := strings.ToLower(strings.TrimSpace(anc.SizeRelFromH))
 		if sizeRelH == "" {
-			sizeRelH = strings.ToLower(strings.TrimSpace(anc.RelativeFromHorizontal))
+			sizeRelH = strings.ToLower(strings.TrimSpace(anc.RelFromH))
 		}
 		refW := baseR - baseL
 		switch sizeRelH {
@@ -5202,14 +5202,14 @@ func docxResolveAnchorRect(anc *WordAnchor, w, h, pageW, pageH, minY, maxY, page
 				refW = pageW - pageContentR
 			}
 		}
-		if nw := refW * anc.PercentWidth; nw > 1 {
+		if nw := refW * anc.PctWidth; nw > 1 {
 			w = nw
 		}
 	}
-	if anc.PercentHeight > 0 {
-		sizeRelV := strings.ToLower(strings.TrimSpace(anc.SizeRelativeFromVertical))
+	if anc.PctHeight > 0 {
+		sizeRelV := strings.ToLower(strings.TrimSpace(anc.SizeRelFromV))
 		if sizeRelV == "" {
-			sizeRelV = strings.ToLower(strings.TrimSpace(anc.RelativeFromVertical))
+			sizeRelV = strings.ToLower(strings.TrimSpace(anc.RelFromV))
 		}
 		refH := maxY - minY
 		switch sizeRelV {
@@ -5234,15 +5234,15 @@ func docxResolveAnchorRect(anc *WordAnchor, w, h, pageW, pageH, minY, maxY, page
 				refH = pageH - maxY
 			}
 		}
-		if nh := refH * anc.PercentHeight; nh > 1 {
+		if nh := refH * anc.PctHeight; nh > 1 {
 			h = nh
 		}
 	}
-	if anc.SimplePos && (anc.HasPositionX || anc.HasPositionY) {
-		return gfxgo.RectXYWH(anc.PositionX, anc.PositionY, w, h)
+	if anc.SimplePos && (anc.HasPosX || anc.HasPosY) {
+		return gfxgo.RectXYWH(anc.PosX, anc.PosY, w, h)
 	}
 	refL, refR := baseL, baseR
-	switch strings.ToLower(strings.TrimSpace(anc.RelativeFromHorizontal)) {
+	switch strings.ToLower(strings.TrimSpace(anc.RelFromH)) {
 	case "page":
 		refL, refR = 0, pageW
 	case "margin":
@@ -5300,15 +5300,15 @@ func docxResolveAnchorRect(anc *WordAnchor, w, h, pageW, pageH, minY, maxY, page
 		default:
 			x = refL
 		}
-	} else if anc.HasPercentPositionHorizontal {
-		x = refL + (refR-refL)*anc.PercentPositionHorizontal
-	} else if anc.HasPositionX {
-		x = refL + anc.PositionX
+	} else if anc.HasPctPosH {
+		x = refL + (refR-refL)*anc.PctPosH
+	} else if anc.HasPosX {
+		x = refL + anc.PosX
 	} else {
 		x = refL + fallbackX
 	}
 	refT, refB := curY, maxY
-	switch strings.ToLower(strings.TrimSpace(anc.RelativeFromVertical)) {
+	switch strings.ToLower(strings.TrimSpace(anc.RelFromV)) {
 	case "page":
 		refT, refB = 0, pageH
 	case "margin":
@@ -5362,10 +5362,10 @@ func docxResolveAnchorRect(anc *WordAnchor, w, h, pageW, pageH, minY, maxY, page
 		default:
 			y = refT
 		}
-	} else if anc.HasPercentPositionVertical {
-		y = refT + (refB-refT)*anc.PercentPositionVertical
-	} else if anc.HasPositionY {
-		y = refT + anc.PositionY
+	} else if anc.HasPctPosV {
+		y = refT + (refB-refT)*anc.PctPosV
+	} else if anc.HasPosY {
+		y = refT + anc.PosY
 	} else {
 		y = refT + fallbackY
 	}
@@ -7897,29 +7897,29 @@ func (p *docxParser) parseDrawingItems(sc *xmlScanner, part string) []docxDrawin
 // 返回: []docxDrawingItem 解析产出的图形条目切片
 func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline bool) []docxDrawingItem {
 	anc := &WordAnchor{
-		BehindDoc:      parseXMLBoolAttr(sc.attrValue("behindDoc")),
-		SimplePos:      parseXMLBoolAttr(sc.attrValue("simplePos")),
-		LayoutInCell:   true,
-		AllowOverlap:   true,
-		DistanceLeft:   docxDefaultFloatDistLR,
-		DistanceRight:  docxDefaultFloatDistLR,
-		DistanceTop:    docxDefaultFloatDistTB,
-		DistanceBottom: docxDefaultFloatDistTB,
+		BehindDoc:    parseXMLBoolAttr(sc.attrValue("behindDoc")),
+		SimplePos:    parseXMLBoolAttr(sc.attrValue("simplePos")),
+		LayoutInCell: true,
+		AllowOverlap: true,
+		DistLeft:     docxDefaultFloatDistLR,
+		DistRight:    docxDefaultFloatDistLR,
+		DistTop:      docxDefaultFloatDistTB,
+		DistBottom:   docxDefaultFloatDistTB,
 	}
 	if v, ok := parseIntBytes(attrOrEmpty(sc, "relativeHeight")); ok {
 		anc.RelativeHeight = int(v)
 	}
 	if v, ok := parseFloatBytes(attrOrEmpty(sc, "distT")); ok {
-		anc.DistanceTop = emuToPt(v)
+		anc.DistTop = emuToPt(v)
 	}
 	if v, ok := parseFloatBytes(attrOrEmpty(sc, "distB")); ok {
-		anc.DistanceBottom = emuToPt(v)
+		anc.DistBottom = emuToPt(v)
 	}
 	if v, ok := parseFloatBytes(attrOrEmpty(sc, "distL")); ok {
-		anc.DistanceLeft = emuToPt(v)
+		anc.DistLeft = emuToPt(v)
 	}
 	if v, ok := parseFloatBytes(attrOrEmpty(sc, "distR")); ok {
-		anc.DistanceRight = emuToPt(v)
+		anc.DistRight = emuToPt(v)
 	}
 	if v, ok := sc.attrString("layoutInCell"); ok {
 		anc.LayoutInCell = parseXMLBoolAttr(v)
@@ -7945,12 +7945,12 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 			case "simplePos":
 				if anc.SimplePos {
 					if x, ok := parseFloatBytes(attrOrEmpty(sc, "x")); ok {
-						anc.PositionX = emuToPt(x)
-						anc.HasPositionX = true
+						anc.PosX = emuToPt(x)
+						anc.HasPosX = true
 					}
 					if y, ok := parseFloatBytes(attrOrEmpty(sc, "y")); ok {
-						anc.PositionY = emuToPt(y)
-						anc.HasPositionY = true
+						anc.PosY = emuToPt(y)
+						anc.HasPosY = true
 					}
 				}
 			case "extent":
@@ -8009,22 +8009,22 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 					continue
 				}
 			case "positionH":
-				anc.RelativeFromHorizontal = sc.attrValue("relativeFrom")
+				anc.RelFromH = sc.attrValue("relativeFrom")
 				if sc.kind == xmlStart {
 					inPosH = true
 				}
 			case "positionV":
-				anc.RelativeFromVertical = sc.attrValue("relativeFrom")
+				anc.RelFromV = sc.attrValue("relativeFrom")
 				if sc.kind == xmlStart {
 					inPosV = true
 				}
 			case "sizeRelH":
-				anc.SizeRelativeFromHorizontal = sc.attrValue("relativeFrom")
+				anc.SizeRelFromH = sc.attrValue("relativeFrom")
 				if sc.kind == xmlStart {
 					inSizeH = true
 				}
 			case "sizeRelV":
-				anc.SizeRelativeFromVertical = sc.attrValue("relativeFrom")
+				anc.SizeRelFromV = sc.attrValue("relativeFrom")
 				if sc.kind == xmlStart {
 					inSizeV = true
 				}
@@ -8033,11 +8033,11 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 					raw := strings.TrimSpace(sc.readElementText())
 					if v, err := strconv.ParseFloat(raw, 64); err == nil {
 						if inPosH {
-							anc.PositionX = emuToPt(v)
-							anc.HasPositionX = true
+							anc.PosX = emuToPt(v)
+							anc.HasPosX = true
 						} else if inPosV {
-							anc.PositionY = emuToPt(v)
-							anc.HasPositionY = true
+							anc.PosY = emuToPt(v)
+							anc.HasPosY = true
 						}
 					}
 					continue
@@ -8056,8 +8056,8 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 				if sc.kind == xmlStart {
 					raw := strings.TrimSpace(sc.readElementText())
 					if v, err := strconv.ParseFloat(raw, 64); err == nil {
-						anc.PercentPositionHorizontal = v / 100000.0
-						anc.HasPercentPositionHorizontal = true
+						anc.PctPosH = v / 100000.0
+						anc.HasPctPosH = true
 					}
 					continue
 				}
@@ -8065,8 +8065,8 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 				if sc.kind == xmlStart {
 					raw := strings.TrimSpace(sc.readElementText())
 					if v, err := strconv.ParseFloat(raw, 64); err == nil {
-						anc.PercentPositionVertical = v / 100000.0
-						anc.HasPercentPositionVertical = true
+						anc.PctPosV = v / 100000.0
+						anc.HasPctPosV = true
 					}
 					continue
 				}
@@ -8074,7 +8074,7 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 				if sc.kind == xmlStart && inSizeH {
 					raw := strings.TrimSpace(sc.readElementText())
 					if v, err := strconv.ParseFloat(raw, 64); err == nil && v > 0 {
-						anc.PercentWidth = v / 100000.0
+						anc.PctWidth = v / 100000.0
 					}
 					continue
 				}
@@ -8082,7 +8082,7 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 				if sc.kind == xmlStart && inSizeV {
 					raw := strings.TrimSpace(sc.readElementText())
 					if v, err := strconv.ParseFloat(raw, 64); err == nil && v > 0 {
-						anc.PercentHeight = v / 100000.0
+						anc.PctHeight = v / 100000.0
 					}
 					continue
 				}
@@ -8155,8 +8155,8 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 				items[i].image.Height = h
 			}
 			items[i].image.Inline = inline
-			items[i].image.X = anc.PositionX
-			items[i].image.Y = anc.PositionY
+			items[i].image.X = anc.PosX
+			items[i].image.Y = anc.PosY
 			items[i].image.Wrap = wrap
 			items[i].image.BehindDoc = anc.BehindDoc
 			items[i].image.Alt = alt
@@ -8176,8 +8176,8 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 				items[i].shape.Height = h
 			}
 			items[i].shape.Inline = inline
-			items[i].shape.X = anc.PositionX
-			items[i].shape.Y = anc.PositionY
+			items[i].shape.X = anc.PosX
+			items[i].shape.Y = anc.PosY
 			items[i].shape.Wrap = wrap
 			items[i].shape.BehindDoc = anc.BehindDoc
 			if docPrName != "" && items[i].shape.Name == "" {
@@ -8195,8 +8195,8 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 			items[i].chart.Width = w
 			items[i].chart.Height = h
 			items[i].chart.Inline = inline
-			items[i].chart.X = anc.PositionX
-			items[i].chart.Y = anc.PositionY
+			items[i].chart.X = anc.PosX
+			items[i].chart.Y = anc.PosY
 			items[i].chart.Wrap = wrap
 			items[i].chart.BehindDoc = anc.BehindDoc
 			items[i].chart.Alt = alt
@@ -8209,8 +8209,8 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 			items[i].smartArt.Width = w
 			items[i].smartArt.Height = h
 			items[i].smartArt.Inline = inline
-			items[i].smartArt.X = anc.PositionX
-			items[i].smartArt.Y = anc.PositionY
+			items[i].smartArt.X = anc.PosX
+			items[i].smartArt.Y = anc.PosY
 			items[i].smartArt.Wrap = wrap
 			items[i].smartArt.BehindDoc = anc.BehindDoc
 			items[i].smartArt.Alt = alt
@@ -8227,16 +8227,16 @@ func (p *docxParser) parseDrawingContainer(sc *xmlScanner, part string, inline b
 // 入参: sc 指向环绕元素的XML扫描器, anc 目标锚点定位配置指针
 func (p *docxParser) parseWrapDistAttrs(sc *xmlScanner, anc *WordAnchor) {
 	if v, ok := parseFloatBytes(attrOrEmpty(sc, "distT")); ok {
-		anc.DistanceTop = emuToPt(v)
+		anc.DistTop = emuToPt(v)
 	}
 	if v, ok := parseFloatBytes(attrOrEmpty(sc, "distB")); ok {
-		anc.DistanceBottom = emuToPt(v)
+		anc.DistBottom = emuToPt(v)
 	}
 	if v, ok := parseFloatBytes(attrOrEmpty(sc, "distL")); ok {
-		anc.DistanceLeft = emuToPt(v)
+		anc.DistLeft = emuToPt(v)
 	}
 	if v, ok := parseFloatBytes(attrOrEmpty(sc, "distR")); ok {
-		anc.DistanceRight = emuToPt(v)
+		anc.DistRight = emuToPt(v)
 	}
 }
 
@@ -8446,22 +8446,22 @@ func (p *docxParser) parseDMLPic(sc *xmlScanner, part string, w, h float64) *Wor
 	}
 	bounds := gfxgo.RectXYWH(0, 0, w, h)
 	return &WordImage{
-		Data:         rawData,
-		SVGData:      svgData,
-		Format:       format,
-		Width:        w,
-		Height:       h,
-		X:            spPr.Transform.X,
-		Y:            spPr.Transform.Y,
-		Rotation:     spPr.Transform.Rot,
-		FlipH:        spPr.Transform.FlipH,
-		FlipV:        spPr.Transform.FlipV,
-		PresetGeom:   spPr.PresetGeom,
-		AdjustValues: spPr.AdjustValues,
-		Stroke:       dmlStrokeToSceneStroke(spPr.Stroke, bounds, p.theme, nil, nil),
-		ImageEffects: dmlBlipEffectsToSceneImageEffects(fill, p.theme, nil, nil),
-		Effects:      dmlEffectsToSceneEffects(spPr.Effects, p.theme, nil, nil),
-		Crop:         dmlSrcRectToCrop(fill.SrcRect),
+		Data:           rawData,
+		SVGData:        svgData,
+		Format:         format,
+		Width:          w,
+		Height:         h,
+		X:              spPr.Transform.X,
+		Y:              spPr.Transform.Y,
+		Rotation:       spPr.Transform.Rot,
+		FlipH:          spPr.Transform.FlipH,
+		FlipV:          spPr.Transform.FlipV,
+		PresetGeometry: spPr.PresetGeom,
+		AdjustValues:   spPr.AdjustValues,
+		Stroke:         dmlStrokeToSceneStroke(spPr.Stroke, bounds, p.theme, nil, nil),
+		ImageEffects:   dmlBlipEffectsToSceneImageEffects(fill, p.theme, nil, nil),
+		Effects:        dmlEffectsToSceneEffects(spPr.Effects, p.theme, nil, nil),
+		Crop:           dmlSrcRectToCrop(fill.SrcRect),
 	}
 }
 
@@ -9455,7 +9455,7 @@ func (e *docxLayoutEngine) buildImageElementsEx(im *WordImage, x, y, w, h float6
 		return nil
 	}
 	hasXfrm := im.Rotation != 0 || im.FlipH || im.FlipV
-	needClip := im.PresetGeom != "" && im.PresetGeom != "rect"
+	needClip := im.PresetGeometry != "" && im.PresetGeometry != "rect"
 	if !hasXfrm && !needClip && im.Stroke == nil {
 		return []SceneElement{{
 			Kind: SceneElementImage,
@@ -9476,7 +9476,7 @@ func (e *docxLayoutEngine) buildImageElementsEx(im *WordImage, x, y, w, h float6
 	localBounds := gfxgo.RectXYWH(0, 0, w, h)
 	var clipPath gfxgo.Path
 	if needClip {
-		clipPath = buildPresetGeometry(im.PresetGeom, w, h, im.AdjustValues)
+		clipPath = buildPresetGeometry(im.PresetGeometry, w, h, im.AdjustValues)
 	}
 	if clipPath.Empty() {
 		clipPath = docxRectPath(localBounds)

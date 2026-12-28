@@ -1131,7 +1131,7 @@ func (s *sfntFace) appendGlyph(pb *gfxgo.PathBuilder, gid uint16, compMat, fontM
 			return err
 		}
 		if v != nil && v.gvar != nil && len(coords) > 0 {
-			v.gvar.applySimpleDeltas(gid, pts, endPts, coords)
+			v.gvar.applySimpleDeltasWithLSB(gid, pts, endPts, coords, depth == 0)
 		}
 		emitTrueTypeContours(pb, pts, endPts, compMat, fontMat)
 		return nil
@@ -1182,7 +1182,7 @@ func (s *sfntFace) decodeGlyphPoints(gid uint16, compMat [6]float64, depth int, 
 			return nil, nil, err
 		}
 		if v != nil && v.gvar != nil && len(coords) > 0 {
-			v.gvar.applySimpleDeltas(gid, pts, endPts, coords)
+			v.gvar.applySimpleDeltasWithLSB(gid, pts, endPts, coords, depth == 0)
 		}
 		if compMat != ([6]float64{1, 0, 0, 1, 0, 0}) {
 			for i := range pts {
@@ -1205,10 +1205,12 @@ func (s *sfntFace) decodeGlyphPoints(gid uint16, compMat [6]float64, depth int, 
 // 返回: []ttPoint 合并变换后的控制点切片, []int 合并后的轮廓终点索引, error 解码或超限错误
 func (s *sfntFace) decodeCompositePoints(gid uint16, raw []byte, parentMat [6]float64, depth int, budget *ttBudget, v *sfntVariation, coords []float64) ([]ttPoint, []int, error) {
 	var compDeltas [][2]float64
+	lsbShift := 0.0
 	if v != nil && v.gvar != nil && len(coords) > 0 {
 		compCnt := len(collectCompositeComponentGIDs(s.glyf, s.loca, gid))
-		if d, _, ok := v.gvar.compositeDeltas(gid, compCnt, coords); ok {
+		if d, lsb, _, ok := v.gvar.compositeDeltasRaw(gid, compCnt, coords); ok {
 			compDeltas = d
+			lsbShift = lsb
 		}
 	}
 	var accPts []ttPoint
@@ -1323,6 +1325,12 @@ func (s *sfntFace) decodeCompositePoints(gid uint16, raw []byte, parentMat [6]fl
 		compIdx++
 		if flags&0x0020 == 0 {
 			break
+		}
+	}
+	if depth == 0 && lsbShift != 0 {
+		shift := math.Round(lsbShift)
+		for i := range accPts {
+			accPts[i].x -= shift
 		}
 	}
 	if parentMat != ([6]float64{1, 0, 0, 1, 0, 0}) {

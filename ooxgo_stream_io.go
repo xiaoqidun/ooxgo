@@ -494,6 +494,22 @@ func xmlSafeTextCut(b []byte) int {
 	return cut
 }
 
+// resolveStreamXMLBufferLimit 按流式优先原则计算流式XML与MCE单标签缓冲上限（-1不限，0默认）
+// 入参: rawPartBytes 原始内存单部件上限, streamBytes 生效流式单部件上限
+// 返回: int64 生效流式XML/MCE缓冲上限（<0表示不限，>0表示显式上限，0表示维持默认）
+func resolveStreamXMLBufferLimit(rawPartBytes, streamBytes int64) int64 {
+	if streamBytes < 0 || rawPartBytes < 0 {
+		return -1
+	}
+	if streamBytes > 0 {
+		return streamBytes
+	}
+	if rawPartBytes > 0 {
+		return rawPartBytes
+	}
+	return 0
+}
+
 // xmlSafeUTF8Cut 计算流式CDATA分片的安全UTF-8字节截断点
 // 入参: b 待分片字节切片
 // 返回: int 安全UTF-8截断字节长度
@@ -587,19 +603,20 @@ func (s *xmlStreamScanner) nsStackLimit() int {
 	return xmlStreamMaxNSStack
 }
 
-// applyOPCPackageLimits 按已打开OPC容器的单部件与嵌套深度配置同步流式XML扫描器安全上限
+// applyOPCPackageLimits 按已打开OPC容器的流式单部件与嵌套深度配置同步流式XML扫描器安全上限
 // 入参: pkg 只读OPC容器包（可为nil）
 func (s *xmlStreamScanner) applyOPCPackageLimits(pkg *opcPackage) {
 	if s == nil || pkg == nil {
 		return
 	}
-	if pkg.rawMaxPartBytes < 0 || pkg.maxStreamBytes < 0 {
+	effBufLim := resolveStreamXMLBufferLimit(pkg.rawMaxPartBytes, pkg.maxStreamBytes)
+	if effBufLim < 0 {
 		s.maxTokenBuf = -1
 		s.maxElemText = -1
 		s.maxCapture = -1
-	} else if pkg.rawMaxPartBytes > 0 {
+	} else if effBufLim > 0 {
 		maxInt := int64(int(^uint(0) >> 1))
-		lim := pkg.rawMaxPartBytes
+		lim := effBufLim
 		if lim > maxInt {
 			lim = maxInt
 		}
@@ -607,17 +624,9 @@ func (s *xmlStreamScanner) applyOPCPackageLimits(pkg *opcPackage) {
 			s.maxTokenBuf = int(lim)
 			s.maxElemText = int(lim)
 			s.maxCapture = int(lim)
-		}
-	} else if pkg.maxStreamBytes > 0 {
-		maxInt := int64(int(^uint(0) >> 1))
-		lim := pkg.maxStreamBytes
-		if lim > maxInt {
-			lim = maxInt
-		}
-		if int(lim) > 0 {
-			s.maxTokenBuf = int(lim)
-			s.maxElemText = int(lim)
-			s.maxCapture = int(lim)
+			if s.end == 0 && s.maxTokenBuf < len(s.buf) {
+				s.buf = make([]byte, s.maxTokenBuf)
+			}
 		}
 	}
 	if pkg.maxDepth < 0 {
@@ -2133,12 +2142,14 @@ func (w *opcStreamWriter) validatePreservedXMLZipFile(zf *zip.File, partPath str
 	if maxDepth != 0 {
 		mceOpts = append(mceOpts, mceWithMaxDepth(maxDepth))
 	}
-	if explicitStream < 0 || (srcPkg != nil && srcPkg.rawMaxPartBytes < 0) {
+	var rawPart int64
+	if srcPkg != nil {
+		rawPart = srcPkg.rawMaxPartBytes
+	}
+	if effBufLim := resolveStreamXMLBufferLimit(rawPart, explicitStream); effBufLim < 0 {
 		mceOpts = append(mceOpts, mceWithMaxTokenBuf(-1))
-	} else if srcPkg != nil && srcPkg.rawMaxPartBytes > 0 {
-		mceOpts = append(mceOpts, mceWithMaxTokenBuf(srcPkg.rawMaxPartBytes))
-	} else if explicitStream > 0 {
-		mceOpts = append(mceOpts, mceWithMaxTokenBuf(explicitStream))
+	} else if effBufLim > 0 {
+		mceOpts = append(mceOpts, mceWithMaxTokenBuf(effBufLim))
 	}
 	mr := newMCEXMLReader(rc, mceOpts...)
 	_, copyErr := io.Copy(io.Discard, mr)
@@ -3333,7 +3344,7 @@ func (s *ooxmlStreamSink) FinishContext(ctx context.Context) (int64, error) {
 		} else {
 			srcRA = bytes.NewReader(curMem)
 		}
-		editPkg, perr := OpenOPCPackageContext(ctx, srcRA, curSize, WithContainerLimits(postLimits), WithReadWarning(s.warning))
+		editPkg, perr := OpenOPCPackageContext(ctx, srcRA, curSize, WithContainerLimits(postLimits), WithWarning(s.warning))
 		if perr != nil {
 			s.finishErr = perr
 			return s.outCW.n, perr

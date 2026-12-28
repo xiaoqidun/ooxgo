@@ -39,14 +39,14 @@ const (
 
 // SlideAnimationPresetInfo 描述单个PowerPoint动画预设的类别、编号、名称、行为种类、滤镜、默认方向与默认运动路径
 type SlideAnimationPresetInfo struct {
-	EffectClass string
-	PresetID    int
-	Name        string
-	Kind        string
-	Filter      string
-	DefaultDir  string
-	DefaultPath string
-	AttrName    string
+	EffectClass      string
+	PresetID         int
+	Name             string
+	Kind             string
+	Filter           string
+	DefaultDirection string
+	DefaultPath      string
+	AttrName         string
 }
 
 // SlideTimelineMotionSample 表示运动路径上的单个归一化采样点与进度参数
@@ -223,14 +223,14 @@ func FindSlideAnimationPreset(effectClass string, presetID int) (SlideAnimationP
 		return SlideAnimationPresetInfo{}, false
 	}
 	return SlideAnimationPresetInfo{
-		EffectClass: cls,
-		PresetID:    presetID,
-		Name:        spec.name,
-		Kind:        spec.kind,
-		Filter:      spec.filter,
-		DefaultDir:  spec.defaultDir,
-		DefaultPath: spec.defaultPath,
-		AttrName:    spec.attr,
+		EffectClass:      cls,
+		PresetID:         presetID,
+		Name:             spec.name,
+		Kind:             spec.kind,
+		Filter:           spec.filter,
+		DefaultDirection: spec.defaultDir,
+		DefaultPath:      spec.defaultPath,
+		AttrName:         spec.attr,
 	}, true
 }
 
@@ -249,14 +249,14 @@ func ListSlideAnimationPresets() []SlideAnimationPresetInfo {
 			continue
 		}
 		out = append(out, SlideAnimationPresetInfo{
-			EffectClass: cls,
-			PresetID:    id,
-			Name:        spec.name,
-			Kind:        spec.kind,
-			Filter:      spec.filter,
-			DefaultDir:  spec.defaultDir,
-			DefaultPath: spec.defaultPath,
-			AttrName:    spec.attr,
+			EffectClass:      cls,
+			PresetID:         id,
+			Name:             spec.name,
+			Kind:             spec.kind,
+			Filter:           spec.filter,
+			DefaultDirection: spec.defaultDir,
+			DefaultPath:      spec.defaultPath,
+			AttrName:         spec.attr,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -521,7 +521,7 @@ func CompileSlideTimeline(slide *Slide) *SlideTimeline {
 		pInfo, hasPreset := FindSlideAnimationPreset(cls, presetID)
 		behKind := pInfo.Kind
 		filter := anim.Filter
-		defDir := pInfo.DefaultDir
+		defDir := pInfo.DefaultDirection
 		if !hasPreset {
 			switch cls {
 			case "emph":
@@ -3291,16 +3291,9 @@ func timelineFilterNonTextElems(elems []SceneElement) []SceneElement {
 }
 
 // SlideTimeline 编译并返回指定0基幻灯片索引的动态时间轴模型
-// 入参: slideIndex 0基幻灯片索引
-// 返回: *SlideTimeline 已编译动态时间轴, error 非PPTX、越界或解析错误
-func (r *Reader) SlideTimeline(slideIndex int) (*SlideTimeline, error) {
-	return r.SlideTimelineContext(context.Background(), slideIndex)
-}
-
-// SlideTimelineContext 编译并返回指定0基幻灯片索引的动态时间轴模型
 // 入参: ctx 取消上下文, slideIndex 0基幻灯片索引
 // 返回: *SlideTimeline 已编译动态时间轴, error 取消、非PPTX、越界或解析错误
-func (r *Reader) SlideTimelineContext(ctx context.Context, slideIndex int) (*SlideTimeline, error) {
+func (r *Reader) SlideTimeline(ctx context.Context, slideIndex int) (*SlideTimeline, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -3407,7 +3400,7 @@ func (p *Presentation) SlideTimelineContext(ctx context.Context, slideIdx int) (
 // ExpandSlideBuildSteps 将内存Presentation中指定0基幻灯片的点击构建步骤展开为多帧静态PageScene切片
 // 入参: ctx 取消上下文, slideIndex 0基幻灯片索引, opts 可选字体与渲染读取配置
 // 返回: []*PageScene 逐步展开的静态页面场景切片, error 取消、越界或渲染错误
-func (p *Presentation) ExpandSlideBuildSteps(ctx context.Context, slideIndex int, opts ...ReadOption) ([]*PageScene, error) {
+func (p *Presentation) ExpandSlideBuildSteps(ctx context.Context, slideIndex int, opts ...ReaderOption) ([]*PageScene, error) {
 	if p == nil {
 		return nil, ErrInvalidArgument
 	}

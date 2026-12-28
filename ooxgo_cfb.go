@@ -180,7 +180,7 @@ func resolveCFBLimits(limits ContainerLimits) cfbLimits {
 	} else if limits.MaxDepth > 0 {
 		lim.maxDirDepth = limits.MaxDepth
 	}
-	if limits.MaxDepth < 0 || limits.MaxPartBytes < 0 || limits.MaxTotalBytes < 0 || limits.MaxReaderMemoryBytes < 0 {
+	if limits.MaxDepth < 0 || limits.MaxPartBytes < 0 || limits.MaxTotalBytes < 0 {
 		lim.maxPathBytes = 0
 	} else if lim.maxDirDepth > cfbMaxDirDepth {
 		maxInt := int(^uint(0) >> 1)
@@ -190,27 +190,19 @@ func resolveCFBLimits(limits ContainerLimits) cfbLimits {
 			lim.maxPathBytes = scaled
 		}
 	}
-	if limits.MaxDepth < 0 || limits.MaxTotalBytes < 0 || limits.MaxReaderMemoryBytes < 0 || limits.MaxEntries < 0 {
+	if limits.MaxDepth < 0 || limits.MaxTotalBytes < 0 || limits.MaxEntries < 0 {
 		lim.maxTotalPathBytes = 0
-	} else {
-		maxMem := limits.MaxReaderMemoryBytes
-		if limits.MaxTotalBytes > maxMem {
-			maxMem = limits.MaxTotalBytes
-		}
-		if maxMem > int64(lim.maxTotalPathBytes) {
-			maxInt := int64(int(^uint(0) >> 1))
-			if maxMem > maxInt {
-				lim.maxTotalPathBytes = 0
-			} else {
-				lim.maxTotalPathBytes = int(maxMem)
-			}
+	} else if limits.MaxTotalBytes > int64(lim.maxTotalPathBytes) {
+		maxInt := int64(int(^uint(0) >> 1))
+		if limits.MaxTotalBytes > maxInt {
+			lim.maxTotalPathBytes = 0
+		} else {
+			lim.maxTotalPathBytes = int(limits.MaxTotalBytes)
 		}
 	}
-	if limits.MaxReaderMemoryBytes < 0 || limits.MaxTotalBytes < 0 || limits.MaxEntries < 0 {
+	if limits.MaxTotalBytes < 0 || limits.MaxEntries < 0 {
 		lim.maxDirMemBytes = 0
-	} else if limits.MaxReaderMemoryBytes > 0 {
-		lim.maxDirMemBytes = uint64(limits.MaxReaderMemoryBytes)
-	} else if limits.MaxTotalBytes > int64(lim.maxDirMemBytes) {
+	} else if limits.MaxTotalBytes > 0 {
 		lim.maxDirMemBytes = uint64(limits.MaxTotalBytes)
 	}
 	return lim

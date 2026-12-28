@@ -394,16 +394,16 @@ type Drawing3DScene struct {
 type Drawing3DShape struct {
 	Z                 float64
 	Material          string
-	ExtrusionH        float64
+	ExtrusionHeight   float64
 	ExtrusionColor    *gfxgo.Color
-	ContourW          float64
+	ContourWidth      float64
 	ContourColor      *gfxgo.Color
 	BevelTopPreset    string
-	BevelTopW         float64
-	BevelTopH         float64
+	BevelTopWidth     float64
+	BevelTopHeight    float64
 	BevelBottomPreset string
-	BevelBottomW      float64
-	BevelBottomH      float64
+	BevelBottomWidth  float64
+	BevelBottomHeight float64
 }
 
 // dmlGeomPath 表示自定义几何中的单条子路径定义
@@ -2147,18 +2147,18 @@ func dmlShape3DFromPublic(sp3 *Drawing3DShape) dmlShape3D {
 		Has:        true,
 		Z:          sp3.Z,
 		Material:   sp3.Material,
-		ExtrusionH: sp3.ExtrusionH,
-		ContourW:   sp3.ContourW,
+		ExtrusionH: sp3.ExtrusionHeight,
+		ContourW:   sp3.ContourWidth,
 	}
-	if sp3.BevelTopPreset != "" || sp3.BevelTopW > 0 || sp3.BevelTopH > 0 {
-		w, h := sp3.BevelTopW, sp3.BevelTopH
+	if sp3.BevelTopPreset != "" || sp3.BevelTopWidth > 0 || sp3.BevelTopHeight > 0 {
+		w, h := sp3.BevelTopWidth, sp3.BevelTopHeight
 		if w <= 0 && h <= 0 {
 			w, h = 6.0, 6.0
 		}
 		out.BevelT = dmlBevel3D{Has: true, Preset: sp3.BevelTopPreset, W: w, H: h}
 	}
-	if sp3.BevelBottomPreset != "" || sp3.BevelBottomW > 0 || sp3.BevelBottomH > 0 {
-		w, h := sp3.BevelBottomW, sp3.BevelBottomH
+	if sp3.BevelBottomPreset != "" || sp3.BevelBottomWidth > 0 || sp3.BevelBottomHeight > 0 {
+		w, h := sp3.BevelBottomWidth, sp3.BevelBottomHeight
 		if w <= 0 && h <= 0 {
 			w, h = 6.0, 6.0
 		}
@@ -2190,20 +2190,20 @@ func dmlShape3DToPublic(sp3 dmlShape3D, theme *themeData, clrMap map[string]stri
 		th = builtinDefaultTheme
 	}
 	out := &Drawing3DShape{
-		Z:          sp3.Z,
-		Material:   sp3.Material,
-		ExtrusionH: sp3.ExtrusionH,
-		ContourW:   sp3.ContourW,
+		Z:               sp3.Z,
+		Material:        sp3.Material,
+		ExtrusionHeight: sp3.ExtrusionH,
+		ContourWidth:    sp3.ContourW,
 	}
 	if sp3.BevelT.Has {
 		out.BevelTopPreset = sp3.BevelT.Preset
-		out.BevelTopW = sp3.BevelT.W
-		out.BevelTopH = sp3.BevelT.H
+		out.BevelTopWidth = sp3.BevelT.W
+		out.BevelTopHeight = sp3.BevelT.H
 	}
 	if sp3.BevelB.Has {
 		out.BevelBottomPreset = sp3.BevelB.Preset
-		out.BevelBottomW = sp3.BevelB.W
-		out.BevelBottomH = sp3.BevelB.H
+		out.BevelBottomWidth = sp3.BevelB.W
+		out.BevelBottomHeight = sp3.BevelB.H
 	}
 	if sp3.HasExtrusionClr {
 		if c, ok := th.resolveColor(sp3.ExtrusionClr, clrMap, nil); ok {
@@ -2346,8 +2346,8 @@ func appendDML3DXML(buf []byte, sc3 *Drawing3DScene, sp3 *Drawing3DShape) []byte
 		buf = append(buf, `</a:scene3d>`...)
 	}
 	if sp3 != nil {
-		hasTop := sp3.BevelTopPreset != "" || (isFiniteFloat(sp3.BevelTopW) && sp3.BevelTopW > 0) || (isFiniteFloat(sp3.BevelTopH) && sp3.BevelTopH > 0)
-		hasBot := sp3.BevelBottomPreset != "" || (isFiniteFloat(sp3.BevelBottomW) && sp3.BevelBottomW > 0) || (isFiniteFloat(sp3.BevelBottomH) && sp3.BevelBottomH > 0)
+		hasTop := sp3.BevelTopPreset != "" || (isFiniteFloat(sp3.BevelTopWidth) && sp3.BevelTopWidth > 0) || (isFiniteFloat(sp3.BevelTopHeight) && sp3.BevelTopHeight > 0)
+		hasBot := sp3.BevelBottomPreset != "" || (isFiniteFloat(sp3.BevelBottomWidth) && sp3.BevelBottomWidth > 0) || (isFiniteFloat(sp3.BevelBottomHeight) && sp3.BevelBottomHeight > 0)
 		hasExtClr := sp3.ExtrusionColor != nil
 		hasCntClr := sp3.ContourColor != nil
 		buf = append(buf, `<a:sp3d`...)
@@ -2356,14 +2356,14 @@ func appendDML3DXML(buf []byte, sc3 *Drawing3DScene, sp3 *Drawing3DShape) []byte
 			buf = strconv.AppendInt(buf, ptToEMU(sp3.Z), 10)
 			buf = append(buf, `"`...)
 		}
-		if isFiniteFloat(sp3.ExtrusionH) && sp3.ExtrusionH > 0 {
+		if isFiniteFloat(sp3.ExtrusionHeight) && sp3.ExtrusionHeight > 0 {
 			buf = append(buf, ` extrusionH="`...)
-			buf = strconv.AppendInt(buf, ptToEMU(sp3.ExtrusionH), 10)
+			buf = strconv.AppendInt(buf, ptToEMU(sp3.ExtrusionHeight), 10)
 			buf = append(buf, `"`...)
 		}
-		if isFiniteFloat(sp3.ContourW) && sp3.ContourW > 0 {
+		if isFiniteFloat(sp3.ContourWidth) && sp3.ContourWidth > 0 {
 			buf = append(buf, ` contourW="`...)
-			buf = strconv.AppendInt(buf, ptToEMU(sp3.ContourW), 10)
+			buf = strconv.AppendInt(buf, ptToEMU(sp3.ContourWidth), 10)
 			buf = append(buf, `"`...)
 		}
 		if mat := strings.TrimSpace(sp3.Material); mat != "" {
@@ -2377,14 +2377,14 @@ func appendDML3DXML(buf []byte, sc3 *Drawing3DScene, sp3 *Drawing3DShape) []byte
 		buf = append(buf, `>`...)
 		if hasTop {
 			buf = append(buf, `<a:bevelT`...)
-			if isFiniteFloat(sp3.BevelTopW) && sp3.BevelTopW > 0 {
+			if isFiniteFloat(sp3.BevelTopWidth) && sp3.BevelTopWidth > 0 {
 				buf = append(buf, ` w="`...)
-				buf = strconv.AppendInt(buf, ptToEMU(sp3.BevelTopW), 10)
+				buf = strconv.AppendInt(buf, ptToEMU(sp3.BevelTopWidth), 10)
 				buf = append(buf, `"`...)
 			}
-			if isFiniteFloat(sp3.BevelTopH) && sp3.BevelTopH > 0 {
+			if isFiniteFloat(sp3.BevelTopHeight) && sp3.BevelTopHeight > 0 {
 				buf = append(buf, ` h="`...)
-				buf = strconv.AppendInt(buf, ptToEMU(sp3.BevelTopH), 10)
+				buf = strconv.AppendInt(buf, ptToEMU(sp3.BevelTopHeight), 10)
 				buf = append(buf, `"`...)
 			}
 			if pr := strings.TrimSpace(sp3.BevelTopPreset); pr != "" {
@@ -2396,14 +2396,14 @@ func appendDML3DXML(buf []byte, sc3 *Drawing3DScene, sp3 *Drawing3DShape) []byte
 		}
 		if hasBot {
 			buf = append(buf, `<a:bevelB`...)
-			if isFiniteFloat(sp3.BevelBottomW) && sp3.BevelBottomW > 0 {
+			if isFiniteFloat(sp3.BevelBottomWidth) && sp3.BevelBottomWidth > 0 {
 				buf = append(buf, ` w="`...)
-				buf = strconv.AppendInt(buf, ptToEMU(sp3.BevelBottomW), 10)
+				buf = strconv.AppendInt(buf, ptToEMU(sp3.BevelBottomWidth), 10)
 				buf = append(buf, `"`...)
 			}
-			if isFiniteFloat(sp3.BevelBottomH) && sp3.BevelBottomH > 0 {
+			if isFiniteFloat(sp3.BevelBottomHeight) && sp3.BevelBottomHeight > 0 {
 				buf = append(buf, ` h="`...)
-				buf = strconv.AppendInt(buf, ptToEMU(sp3.BevelBottomH), 10)
+				buf = strconv.AppendInt(buf, ptToEMU(sp3.BevelBottomHeight), 10)
 				buf = append(buf, `"`...)
 			}
 			if pr := strings.TrimSpace(sp3.BevelBottomPreset); pr != "" {

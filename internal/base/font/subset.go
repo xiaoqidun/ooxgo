@@ -394,9 +394,16 @@ func subsetTrueTypeSFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[
 	newLocaOffs := make([]uint32, newNumGlyphs+1)
 	var bakedXMin []int16
 	var hasBakedXMin []bool
+	var subLSBShifts map[uint16]float64
 	if bakeGvar {
 		bakedXMin = make([]int16, newNumGlyphs)
 		hasBakedXMin = make([]bool, newNumGlyphs)
+		subLSBShifts = make(map[uint16]float64, newNumGlyphs)
+		for _, og := range oldGIDs {
+			if sh := variation.gvar.glyphLSBShift(glyf, loca, og, varCoords); sh != 0 {
+				subLSBShifts[og] = sh
+			}
+		}
 	}
 	for newIdx, oldGID := range oldGIDs {
 		if uint64(len(newGlyf)) > 0xFFFFFFFF {
@@ -414,7 +421,7 @@ func subsetTrueTypeSFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[
 		var raw []byte
 		if bakeGvar {
 			var berr error
-			raw, berr = bakeTrueTypeGlyph(glyf[start:end], oldGID, variation.gvar, varCoords, oldToNew)
+			raw, berr = bakeTrueTypeGlyph(glyf[start:end], oldGID, variation.gvar, varCoords, oldToNew, subLSBShifts)
 			if berr != nil {
 				return nil, berr
 			}
@@ -857,9 +864,9 @@ func subsetDynamicVariableTables(tables map[string][]byte, origNumGlyphs int, ol
 }
 
 // bakeTrueTypeGlyph 对单个TrueType简单或复合字形应用gvar坐标插值并重新编码为静态字形字节（复合字形同步重映射GID）
-// 入参: raw 原始glyf字形字节, oldGID 源字形编号, gvar gvar表, coords 归一化轴坐标, oldToNew 旧GID到新GID映射
+// 入参: raw 原始glyf字形字节, oldGID 源字形编号, gvar gvar表, coords 归一化轴坐标, oldToNew 旧GID到新GID映射, subLSBShifts 子组件静态化扣减的左幽灵点偏移表
 // 返回: []byte 静态烘焙后的TrueType字形字节切片, error 编码越界错误
-func bakeTrueTypeGlyph(raw []byte, oldGID uint16, gvar *gvarTable, coords []float64, oldToNew map[uint16]uint16) ([]byte, error) {
+func bakeTrueTypeGlyph(raw []byte, oldGID uint16, gvar *gvarTable, coords []float64, oldToNew map[uint16]uint16, subLSBShifts map[uint16]float64) ([]byte, error) {
 	if len(raw) < 10 {
 		return bytes.Clone(raw), nil
 	}
@@ -874,7 +881,7 @@ func bakeTrueTypeGlyph(raw []byte, oldGID uint16, gvar *gvarTable, coords []floa
 		return encodeTrueTypeSimpleGlyph(pts, endPts)
 	}
 	if nc < 0 {
-		return bakeCompositeGlyph(raw, oldGID, gvar, coords, oldToNew), nil
+		return bakeCompositeGlyphWithSubShifts(raw, oldGID, gvar, coords, oldToNew, subLSBShifts), nil
 	}
 	return bytes.Clone(raw), nil
 }
@@ -1053,10 +1060,17 @@ func encodeTrueTypeSimpleGlyph(pts []ttPoint, endPts []int) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// bakeCompositeGlyph 对复合字形组件应用gvar平移增量、清除复合指令并重映射组件GID
+// bakeCompositeGlyph 对复合字形组件应用gvar平移增量、展开SCALED_COMPONENT_OFFSET、清除复合指令并重映射组件GID
 // 入参: raw 原始复合字形字节, oldGID 源字形编号, gvar gvar表, coords 归一化轴坐标, oldToNew 旧GID到新GID映射
 // 返回: []byte 烘焙并重映射后的复合字形字节切片
 func bakeCompositeGlyph(raw []byte, oldGID uint16, gvar *gvarTable, coords []float64, oldToNew map[uint16]uint16) []byte {
+	return bakeCompositeGlyphWithSubShifts(raw, oldGID, gvar, coords, oldToNew, nil)
+}
+
+// bakeCompositeGlyphWithSubShifts 对复合字形组件展开SCALED_COMPONENT_OFFSET、叠加gvar平移增量与子组件左幽灵点补偿并重映射GID
+// 入参: raw 原始复合字形字节, oldGID 源字形编号, gvar gvar表, coords 归一化轴坐标, oldToNew 旧GID到新GID映射, subLSBShifts 子组件静态化扣减的左幽灵点偏移表
+// 返回: []byte 烘焙并重映射后的复合字形字节切片
+func bakeCompositeGlyphWithSubShifts(raw []byte, oldGID uint16, gvar *gvarTable, coords []float64, oldToNew map[uint16]uint16, subLSBShifts map[uint16]float64) []byte {
 	comp := raw[10:]
 	compCnt := 0
 	for pos := 0; pos+4 <= len(comp); {
@@ -1102,8 +1116,13 @@ func bakeCompositeGlyph(raw []byte, oldGID uint16, gvar *gvarTable, coords []flo
 			if pos+4 > len(comp) {
 				break
 			}
-			arg1 = int(int16(binary.BigEndian.Uint16(comp[pos:])))
-			arg2 = int(int16(binary.BigEndian.Uint16(comp[pos+2:])))
+			if flags&0x0002 != 0 {
+				arg1 = int(int16(binary.BigEndian.Uint16(comp[pos:])))
+				arg2 = int(int16(binary.BigEndian.Uint16(comp[pos+2:])))
+			} else {
+				arg1 = int(binary.BigEndian.Uint16(comp[pos:]))
+				arg2 = int(binary.BigEndian.Uint16(comp[pos+2:]))
+			}
 			pos += 4
 		} else {
 			if pos+2 > len(comp) {
@@ -1118,30 +1137,88 @@ func bakeCompositeGlyph(raw []byte, oldGID uint16, gvar *gvarTable, coords []flo
 			}
 			pos += 2
 		}
+		var matRaw []byte
+		m00, m01, m10, m11 := 1.0, 0.0, 0.0, 1.0
+		truncated := false
+		switch {
+		case flags&0x0008 != 0:
+			if pos+2 > len(comp) {
+				truncated = true
+				break
+			}
+			matRaw = comp[pos : pos+2]
+			sc := float64(int16(binary.BigEndian.Uint16(matRaw))) / 16384.0
+			m00, m11 = sc, sc
+			pos += 2
+		case flags&0x0040 != 0:
+			if pos+4 > len(comp) {
+				truncated = true
+				break
+			}
+			matRaw = comp[pos : pos+4]
+			m00 = float64(int16(binary.BigEndian.Uint16(matRaw[0:2]))) / 16384.0
+			m11 = float64(int16(binary.BigEndian.Uint16(matRaw[2:4]))) / 16384.0
+			pos += 4
+		case flags&0x0080 != 0:
+			if pos+8 > len(comp) {
+				truncated = true
+				break
+			}
+			matRaw = comp[pos : pos+8]
+			m00 = float64(int16(binary.BigEndian.Uint16(matRaw[0:2]))) / 16384.0
+			m01 = float64(int16(binary.BigEndian.Uint16(matRaw[2:4]))) / 16384.0
+			m10 = float64(int16(binary.BigEndian.Uint16(matRaw[4:6]))) / 16384.0
+			m11 = float64(int16(binary.BigEndian.Uint16(matRaw[6:8]))) / 16384.0
+			pos += 8
+		}
+		if truncated {
+			break
+		}
 		outFlags := flags &^ 0x0100
-		if outFlags&0x0002 != 0 && compIdx < len(deltas) {
-			if d := deltas[compIdx][0]; !math.IsNaN(d) && !math.IsInf(d, 0) {
-				v := float64(arg1) + math.Round(d)
-				if v < math.MinInt16 {
+		if outFlags&0x0002 != 0 {
+			hasDelta := compIdx < len(deltas)
+			subShift := 0.0
+			if subLSBShifts != nil {
+				subShift = subLSBShifts[oldSub]
+			}
+			if hasDelta || subShift != 0 {
+				tx, ty := float64(arg1), float64(arg2)
+				if outFlags&0x0800 != 0 {
+					tx, ty = m00*tx+m10*ty, m01*tx+m11*ty
+					outFlags = (outFlags &^ 0x0800) | 0x1000
+				}
+				if hasDelta {
+					if d := deltas[compIdx][0]; !math.IsNaN(d) && !math.IsInf(d, 0) {
+						tx += math.Round(d)
+					}
+					if d := deltas[compIdx][1]; !math.IsNaN(d) && !math.IsInf(d, 0) {
+						ty += math.Round(d)
+					}
+				}
+				if subShift != 0 {
+					sr := math.Round(subShift)
+					tx += m00 * sr
+					ty += m01 * sr
+				}
+				rx := math.Round(tx)
+				if rx < math.MinInt16 {
 					arg1 = math.MinInt16
-				} else if v > math.MaxInt16 {
+				} else if rx > math.MaxInt16 {
 					arg1 = math.MaxInt16
 				} else {
-					arg1 = int(v)
+					arg1 = int(rx)
 				}
-			}
-			if d := deltas[compIdx][1]; !math.IsNaN(d) && !math.IsInf(d, 0) {
-				v := float64(arg2) + math.Round(d)
-				if v < math.MinInt16 {
+				ry := math.Round(ty)
+				if ry < math.MinInt16 {
 					arg2 = math.MinInt16
-				} else if v > math.MaxInt16 {
+				} else if ry > math.MaxInt16 {
 					arg2 = math.MaxInt16
 				} else {
-					arg2 = int(v)
+					arg2 = int(ry)
 				}
-			}
-			if arg1 < -128 || arg1 > 127 || arg2 < -128 || arg2 > 127 {
-				outFlags |= 0x0001
+				if arg1 < -128 || arg1 > 127 || arg2 < -128 || arg2 > 127 {
+					outFlags |= 0x0001
+				}
 			}
 		}
 		writeU16(outFlags)
@@ -1153,22 +1230,8 @@ func bakeCompositeGlyph(raw []byte, oldGID uint16, gvar *gvarTable, coords []flo
 			out.WriteByte(byte(arg1))
 			out.WriteByte(byte(arg2))
 		}
-		switch {
-		case outFlags&0x0008 != 0:
-			if pos+2 <= len(comp) {
-				out.Write(comp[pos : pos+2])
-			}
-			pos += 2
-		case outFlags&0x0040 != 0:
-			if pos+4 <= len(comp) {
-				out.Write(comp[pos : pos+4])
-			}
-			pos += 4
-		case outFlags&0x0080 != 0:
-			if pos+8 <= len(comp) {
-				out.Write(comp[pos : pos+8])
-			}
-			pos += 8
+		if len(matRaw) > 0 {
+			out.Write(matRaw)
 		}
 		compIdx++
 		if flags&0x0020 == 0 {

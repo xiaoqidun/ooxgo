@@ -204,7 +204,7 @@ type SceneImageEffects struct {
 	AlphaModulateFixed    float64
 	HasAlphaModulate      bool
 	Luminance             float64
-	LuminanceContrast     float64
+	Contrast              float64
 	Grayscale             bool
 	BiLevel               float64
 	HasBiLevel            bool
@@ -324,7 +324,7 @@ type ScenePaint struct {
 	Bounds          gfxgo.Rect
 	FillToRect      [4]float64
 	TileRect        gfxgo.Rect
-	GradFlip        string
+	GradientFlip    string
 	PathType        string
 	Pattern         string
 	ImageData       []byte
@@ -849,7 +849,7 @@ func dmlFillToScenePaint(fill dmlFill, bounds gfxgo.Rect, theme *themeData, clrM
 		}
 		flipMode := strings.ToLower(strings.TrimSpace(fill.GradFlip))
 		if flipMode == "x" || flipMode == "y" || flipMode == "xy" {
-			p.GradFlip = flipMode
+			p.GradientFlip = flipMode
 			p.Spread = gfxgo.SpreadReflect
 		} else if hasTileRect {
 			p.Spread = gfxgo.SpreadRepeat
@@ -884,7 +884,7 @@ func dmlFillToScenePaint(fill dmlFill, bounds gfxgo.Rect, theme *themeData, clrM
 				p.Spread = gfxgo.SpreadRepeat
 			}
 			if flipMode == "x" || flipMode == "y" || flipMode == "xy" {
-				p.GradFlip = flipMode
+				p.GradientFlip = flipMode
 				p.Spread = gfxgo.SpreadReflect
 			}
 			return applyRotFlag(p)
@@ -917,7 +917,7 @@ func dmlFillToScenePaint(fill dmlFill, bounds gfxgo.Rect, theme *themeData, clrM
 			p.Spread = gfxgo.SpreadRepeat
 		}
 		if flipMode == "x" || flipMode == "y" || flipMode == "xy" {
-			p.GradFlip = flipMode
+			p.GradientFlip = flipMode
 			p.Spread = gfxgo.SpreadReflect
 		}
 		return applyRotFlag(p)
@@ -1021,7 +1021,7 @@ func dmlBlipEffectsToSceneImageEffects(fill dmlFill, theme *themeData, clrMap ma
 		AlphaModulateFixed:    be.AlphaModFix,
 		HasAlphaModulate:      be.HasAlphaMod,
 		Luminance:             be.LumBright,
-		LuminanceContrast:     be.LumContrast,
+		Contrast:              be.LumContrast,
 		Grayscale:             be.Grayscale,
 		BiLevel:               be.BiLevel,
 		HasBiLevel:            be.HasBiLevel,

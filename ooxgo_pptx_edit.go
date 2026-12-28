@@ -159,7 +159,7 @@ type pptxOrthoSeg struct {
 	b gfxgo.Point
 }
 
-// MergeSlideShapes 对一组形状执行PowerPoint 5种布尔运算并返回继承首形状样式且包含CustomGeom的独立结果元素切片
+// MergeSlideShapes 对一组形状执行PowerPoint 5种布尔运算并返回继承首形状样式且包含CustomGeometry的独立结果元素切片
 // 入参: targets 参与布尔运算的形状切片（至少2个元素）, op 布尔运算类型
 // 返回: []*SlideElement 运算生成的结果形状切片（Fragment可能产生多块独立形状）, error 参数或运算错误
 func MergeSlideShapes(targets []*SlideElement, op SlideMergeShapesOp) ([]*SlideElement, error) {
@@ -502,8 +502,8 @@ func pptxSplitPathToComponents(p gfxgo.Path) []gfxgo.Path {
 
 // pptxPathToCustomGeometry 将局部坐标系矢量路径转换为完整可往返ECMA-376<a:custGeom>结构
 // 入参: localPath 局部坐标路径（原点位于包围盒左上角）, bounds 形状外包围盒(pt)
-// 返回: *SlideCustomGeometry 公开自定义几何定义指针
-func pptxPathToCustomGeometry(localPath gfxgo.Path, bounds gfxgo.Rect) *SlideCustomGeometry {
+// 返回: *CustomGeometry 公开自定义几何定义指针
+func pptxPathToCustomGeometry(localPath gfxgo.Path, bounds gfxgo.Rect) *CustomGeometry {
 	wPt := math.Max(bounds.Width(), 0.01)
 	hPt := math.Max(bounds.Height(), 0.01)
 	wGrid := math.Max(math.Round(wPt*emuPerPt), 1)
@@ -513,40 +513,40 @@ func pptxPathToCustomGeometry(localPath gfxgo.Path, bounds gfxgo.Rect) *SlideCus
 		gy := math.Round(pt.Y * emuPerPt)
 		return [2]string{strconv.FormatInt(int64(gx), 10), strconv.FormatInt(int64(gy), 10)}
 	}
-	var cmds []SlideCustomGeometryCmd
+	var cmds []CustomGeometryCmd
 	var cur, subStart gfxgo.Point
 	for seg := range localPath.Segments() {
 		switch seg.Verb {
 		case gfxgo.VerbMove:
-			cmds = append(cmds, SlideCustomGeometryCmd{Kind: "moveTo", Points: [][2]string{fmtPt(seg.P0)}})
+			cmds = append(cmds, CustomGeometryCmd{Kind: "moveTo", Points: [][2]string{fmtPt(seg.P0)}})
 			cur = seg.P0
 			subStart = seg.P0
 		case gfxgo.VerbLine:
-			cmds = append(cmds, SlideCustomGeometryCmd{Kind: "lnTo", Points: [][2]string{fmtPt(seg.P0)}})
+			cmds = append(cmds, CustomGeometryCmd{Kind: "lnTo", Points: [][2]string{fmtPt(seg.P0)}})
 			cur = seg.P0
 		case gfxgo.VerbQuad:
-			cmds = append(cmds, SlideCustomGeometryCmd{Kind: "quadBezTo", Points: [][2]string{fmtPt(seg.P0), fmtPt(seg.P1)}})
+			cmds = append(cmds, CustomGeometryCmd{Kind: "quadBezTo", Points: [][2]string{fmtPt(seg.P0), fmtPt(seg.P1)}})
 			cur = seg.P1
 		case gfxgo.VerbCubic:
-			cmds = append(cmds, SlideCustomGeometryCmd{Kind: "cubicBezTo", Points: [][2]string{fmtPt(seg.P0), fmtPt(seg.P1), fmtPt(seg.P2)}})
+			cmds = append(cmds, CustomGeometryCmd{Kind: "cubicBezTo", Points: [][2]string{fmtPt(seg.P0), fmtPt(seg.P1), fmtPt(seg.P2)}})
 			cur = seg.P2
 		case gfxgo.VerbConic:
 			if !isFiniteFloat(seg.Weight) || seg.Weight <= 0 {
-				cmds = append(cmds, SlideCustomGeometryCmd{Kind: "lnTo", Points: [][2]string{fmtPt(seg.P1)}})
+				cmds = append(cmds, CustomGeometryCmd{Kind: "lnTo", Points: [][2]string{fmtPt(seg.P1)}})
 			} else {
 				gfxgo.ConicToCubics(cur, seg.P0, seg.P1, seg.Weight, 0.05, func(c1, c2, end gfxgo.Point) {
-					cmds = append(cmds, SlideCustomGeometryCmd{Kind: "cubicBezTo", Points: [][2]string{fmtPt(c1), fmtPt(c2), fmtPt(end)}})
+					cmds = append(cmds, CustomGeometryCmd{Kind: "cubicBezTo", Points: [][2]string{fmtPt(c1), fmtPt(c2), fmtPt(end)}})
 				})
 			}
 			cur = seg.P1
 		case gfxgo.VerbClose:
-			cmds = append(cmds, SlideCustomGeometryCmd{Kind: "close"})
+			cmds = append(cmds, CustomGeometryCmd{Kind: "close"})
 			cur = subStart
 		}
 	}
-	return &SlideCustomGeometry{
-		TextRect: &SlideGeometryTextRect{Left: "l", Top: "t", Right: "r", Bottom: "b"},
-		Paths: []SlideCustomGeometryPath{{
+	return &CustomGeometry{
+		TextRect: &GeometryTextRect{Left: "l", Top: "t", Right: "r", Bottom: "b"},
+		Paths: []CustomGeometryPath{{
 			Width:       wGrid,
 			Height:      hGrid,
 			Fill:        "norm",
@@ -1341,7 +1341,69 @@ func pptxReplaceFontField(field *string, oldFont, newFont string, count *int) {
 	}
 }
 
-// pptxReplaceThemeFonts 在公开Theme中全量替换匹配oldFont的主副字体名称
+// pptxReplaceThemeObjectDefaultFonts 在单个ThemeObjectDefault的全部已解析子段与RawXML中同步替换匹配oldFont的字体名称
+// 入参: od 主题对象默认样式指针, oldFont 原字体名, newFont 新字体名, count 命中计数器指针
+func pptxReplaceThemeObjectDefaultFonts(od *ThemeObjectDefault, oldFont, newFont string, count *int) {
+	if od == nil {
+		return
+	}
+	hasSub := len(od.ShapePropsXML) > 0 || len(od.BodyPropsXML) > 0 || len(od.ListStyleXML) > 0 || len(od.StyleRefXML) > 0
+	if len(od.RawXML) > 0 && hasSub {
+		orig := parseThemeObjectDefaultItem(od.RawXML)
+		inSync := bytes.Equal(od.ShapePropsXML, orig.ShapePropsXML) &&
+			bytes.Equal(od.BodyPropsXML, orig.BodyPropsXML) &&
+			bytes.Equal(od.ListStyleXML, orig.ListStyleXML) &&
+			bytes.Equal(od.StyleRefXML, orig.StyleRefXML)
+		if inSync {
+			rawCount := 0
+			od.RawXML = pptxReplaceSmartArtXMLFonts(od.RawXML, oldFont, newFont, &rawCount)
+			if rawCount > 0 {
+				synced := parseThemeObjectDefaultItem(od.RawXML)
+				od.ShapePropsXML = synced.ShapePropsXML
+				od.BodyPropsXML = synced.BodyPropsXML
+				od.ListStyleXML = synced.ListStyleXML
+				od.StyleRefXML = synced.StyleRefXML
+				*count += rawCount
+			}
+			return
+		}
+		subCount := 0
+		if len(od.ShapePropsXML) > 0 {
+			od.ShapePropsXML = pptxReplaceSmartArtXMLFonts(od.ShapePropsXML, oldFont, newFont, &subCount)
+		}
+		if len(od.BodyPropsXML) > 0 {
+			od.BodyPropsXML = pptxReplaceSmartArtXMLFonts(od.BodyPropsXML, oldFont, newFont, &subCount)
+		}
+		if len(od.ListStyleXML) > 0 {
+			od.ListStyleXML = pptxReplaceSmartArtXMLFonts(od.ListStyleXML, oldFont, newFont, &subCount)
+		}
+		if len(od.StyleRefXML) > 0 {
+			od.StyleRefXML = pptxReplaceSmartArtXMLFonts(od.StyleRefXML, oldFont, newFont, &subCount)
+		}
+		rawDummy := 0
+		od.RawXML = pptxReplaceSmartArtXMLFonts(od.RawXML, oldFont, newFont, &rawDummy)
+		*count += subCount
+		return
+	}
+	if len(od.RawXML) > 0 {
+		od.RawXML = pptxReplaceSmartArtXMLFonts(od.RawXML, oldFont, newFont, count)
+		return
+	}
+	if len(od.ShapePropsXML) > 0 {
+		od.ShapePropsXML = pptxReplaceSmartArtXMLFonts(od.ShapePropsXML, oldFont, newFont, count)
+	}
+	if len(od.BodyPropsXML) > 0 {
+		od.BodyPropsXML = pptxReplaceSmartArtXMLFonts(od.BodyPropsXML, oldFont, newFont, count)
+	}
+	if len(od.ListStyleXML) > 0 {
+		od.ListStyleXML = pptxReplaceSmartArtXMLFonts(od.ListStyleXML, oldFont, newFont, count)
+	}
+	if len(od.StyleRefXML) > 0 {
+		od.StyleRefXML = pptxReplaceSmartArtXMLFonts(od.StyleRefXML, oldFont, newFont, count)
+	}
+}
+
+// pptxReplaceThemeFonts 在公开Theme中全量替换匹配oldFont的主副字体名称与对象默认样式字体
 // 入参: th 公开主题指针, oldFont 原字体名, newFont 新字体名, count 命中计数器指针
 func pptxReplaceThemeFonts(th *Theme, oldFont, newFont string, count *int) {
 	if th == nil {
@@ -1361,15 +1423,9 @@ func pptxReplaceThemeFonts(th *Theme, oldFont, newFont string, count *int) {
 	replaceSpec(&th.Fonts.Major)
 	replaceSpec(&th.Fonts.Minor)
 	if th.ObjectDefaults != nil {
-		if th.ObjectDefaults.Shape != nil && len(th.ObjectDefaults.Shape.RawXML) > 0 {
-			th.ObjectDefaults.Shape.RawXML = pptxReplaceSmartArtXMLFonts(th.ObjectDefaults.Shape.RawXML, oldFont, newFont, count)
-		}
-		if th.ObjectDefaults.Line != nil && len(th.ObjectDefaults.Line.RawXML) > 0 {
-			th.ObjectDefaults.Line.RawXML = pptxReplaceSmartArtXMLFonts(th.ObjectDefaults.Line.RawXML, oldFont, newFont, count)
-		}
-		if th.ObjectDefaults.Text != nil && len(th.ObjectDefaults.Text.RawXML) > 0 {
-			th.ObjectDefaults.Text.RawXML = pptxReplaceSmartArtXMLFonts(th.ObjectDefaults.Text.RawXML, oldFont, newFont, count)
-		}
+		pptxReplaceThemeObjectDefaultFonts(th.ObjectDefaults.Shape, oldFont, newFont, count)
+		pptxReplaceThemeObjectDefaultFonts(th.ObjectDefaults.Line, oldFont, newFont, count)
+		pptxReplaceThemeObjectDefaultFonts(th.ObjectDefaults.Text, oldFont, newFont, count)
 	}
 }
 
@@ -1415,7 +1471,240 @@ func pptxReplaceTextStyleFonts(ts *SlideTextStyle, oldFont, newFont string, coun
 	}
 }
 
-// pptxReplaceParagraphsFonts 在富文本段落切片中替换段落项目符号、末尾及Run的全部字体名称
+// pptxRewriteOMMLTagFonts 在单个OMML公式字体标签(latin/ea/cs/rFonts)字节内精准重写匹配的字体属性值
+// 入参: tag 单个XML标签完整字节切片, local 标签本地名, oldFont 原字体名, newFont 新字体名
+// 返回: []byte 重写后的标签字节切片, int 实际替换次数
+func pptxRewriteOMMLTagFonts(tag []byte, local, oldFont, newFont string) ([]byte, int) {
+	isTargetAttr := func(attrLocal []byte) bool {
+		if local == "rFonts" {
+			return bytes.Equal(attrLocal, []byte("ascii")) ||
+				bytes.Equal(attrLocal, []byte("hAnsi")) ||
+				bytes.Equal(attrLocal, []byte("eastAsia")) ||
+				bytes.Equal(attrLocal, []byte("cs"))
+		}
+		return bytes.Equal(attrLocal, []byte("typeface"))
+	}
+	isWS := func(b byte) bool {
+		return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+	}
+	i := 1
+	n := len(tag)
+	for i < n && !isWS(tag[i]) && tag[i] != '/' && tag[i] != '>' {
+		i++
+	}
+	var out []byte
+	lastCopied := 0
+	replaced := 0
+	for i < n {
+		for i < n && isWS(tag[i]) {
+			i++
+		}
+		if i >= n || tag[i] == '/' || tag[i] == '>' {
+			break
+		}
+		nameStart := i
+		for i < n && !isWS(tag[i]) && tag[i] != '=' && tag[i] != '/' && tag[i] != '>' {
+			i++
+		}
+		name := tag[nameStart:i]
+		for i < n && isWS(tag[i]) {
+			i++
+		}
+		if i >= n || tag[i] != '=' {
+			continue
+		}
+		i++
+		for i < n && isWS(tag[i]) {
+			i++
+		}
+		if i >= n || (tag[i] != '"' && tag[i] != '\'') {
+			break
+		}
+		quote := tag[i]
+		quoteStart := i
+		i++
+		valStart := i
+		for i < n && tag[i] != quote {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		valEnd := i
+		i++
+		attrLocal := name
+		if colon := bytes.IndexByte(attrLocal, ':'); colon >= 0 {
+			attrLocal = attrLocal[colon+1:]
+		}
+		if isTargetAttr(attrLocal) && strings.EqualFold(strings.TrimSpace(decodeXMLText(tag[valStart:valEnd])), oldFont) {
+			if replaced == 0 {
+				out = make([]byte, 0, len(tag)+len(newFont))
+			}
+			out = append(out, tag[lastCopied:quoteStart]...)
+			out = append(out, '"')
+			out = appendXMLEscaped(out, newFont)
+			out = append(out, '"')
+			lastCopied = valEnd + 1
+			replaced++
+		}
+	}
+	if replaced == 0 {
+		return tag, 0
+	}
+	out = append(out, tag[lastCopied:]...)
+	return out, replaced
+}
+
+// pptxReplaceOMMLXMLFonts 使用XML扫描器在OMML公式XML中精准替换latin/ea/cs与rFonts字体属性
+// 入参: raw 源OMML公式XML字节切片, oldFont 原字体名, newFont 新字体名, count 命中计数器指针
+// 返回: []byte 替换后的OMML公式XML字节切片
+func pptxReplaceOMMLXMLFonts(raw []byte, oldFont, newFont string, count *int) []byte {
+	if len(raw) == 0 {
+		return raw
+	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	sc := newXMLScanner(raw)
+	var out []byte
+	lastPos := 0
+	changed := false
+	for sc.next() {
+		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
+			continue
+		}
+		if sc.tagStart < lastPos || sc.pos <= sc.tagStart || sc.pos > len(raw) {
+			continue
+		}
+		local := string(sc.local)
+		if local != "latin" && local != "ea" && local != "cs" && local != "rFonts" {
+			continue
+		}
+		hasMatch := false
+		for _, attr := range sc.attrs {
+			name := attr.name
+			if colon := bytes.IndexByte(name, ':'); colon >= 0 {
+				name = name[colon+1:]
+			}
+			okAttr := false
+			if local == "rFonts" {
+				okAttr = bytes.Equal(name, []byte("ascii")) ||
+					bytes.Equal(name, []byte("hAnsi")) ||
+					bytes.Equal(name, []byte("eastAsia")) ||
+					bytes.Equal(name, []byte("cs"))
+			} else {
+				okAttr = bytes.Equal(name, []byte("typeface"))
+			}
+			if okAttr && strings.EqualFold(strings.TrimSpace(decodeXMLText(attr.value)), oldFont) {
+				hasMatch = true
+				break
+			}
+		}
+		if !hasMatch {
+			continue
+		}
+		rewritten, n := pptxRewriteOMMLTagFonts(raw[sc.tagStart:sc.pos], local, oldFont, newFont)
+		if n == 0 {
+			continue
+		}
+		if !changed {
+			out = make([]byte, 0, len(raw)+32)
+			changed = true
+		}
+		out = append(out, raw[lastPos:sc.tagStart]...)
+		out = append(out, rewritten...)
+		lastPos = sc.pos
+		*count += n
+	}
+	if !changed {
+		return raw
+	}
+	out = append(out, raw[lastPos:]...)
+	return out
+}
+
+// pptxReplaceOMMLNodeFonts 递归替换OMML语法树节点中全部运行样式与控制样式的字体名称
+// 入参: n 目标OMML节点指针, oldFont 原字体名, newFont 新字体名, count 命中计数器指针
+func pptxReplaceOMMLNodeFonts(n *ommlNode, oldFont, newFont string, count *int) {
+	if n == nil {
+		return
+	}
+	replaceRP := func(rp *ommlRunProps) {
+		if rp == nil {
+			return
+		}
+		hit := false
+		if rp.FontFamily != "" && strings.EqualFold(strings.TrimSpace(rp.FontFamily), oldFont) {
+			rp.FontFamily = newFont
+			hit = true
+		}
+		if rp.RawFontFamily != "" && strings.EqualFold(strings.TrimSpace(rp.RawFontFamily), oldFont) {
+			rp.RawFontFamily = newFont
+			hit = true
+		}
+		if hit {
+			*count++
+		}
+	}
+	replaceRP(&n.RunProps)
+	replaceRP(n.CtrlProps)
+	for _, ch := range n.Children {
+		pptxReplaceOMMLNodeFonts(ch, oldFont, newFont, count)
+	}
+	pptxReplaceOMMLNodeFonts(n.Num, oldFont, newFont, count)
+	pptxReplaceOMMLNodeFonts(n.Den, oldFont, newFont, count)
+	pptxReplaceOMMLNodeFonts(n.Deg, oldFont, newFont, count)
+	pptxReplaceOMMLNodeFonts(n.Base, oldFont, newFont, count)
+	pptxReplaceOMMLNodeFonts(n.Sub, oldFont, newFont, count)
+	pptxReplaceOMMLNodeFonts(n.Sup, oldFont, newFont, count)
+	pptxReplaceOMMLNodeFonts(n.Lim, oldFont, newFont, count)
+	pptxReplaceOMMLNodeFonts(n.FuncName, oldFont, newFont, count)
+}
+
+// pptxReplaceMathFormulaFonts 在MathFormula的OMML原始XML与缓存语法树中同步替换指定字体名称
+// 入参: mf 目标数学公式指针, oldFont 原字体名, newFont 新字体名, count 命中计数器指针
+func pptxReplaceMathFormulaFonts(mf *MathFormula, oldFont, newFont string, count *int) {
+	if mf == nil {
+		return
+	}
+	if len(mf.RawXML) > 0 {
+		xmlCount := 0
+		mf.RawXML = pptxReplaceOMMLXMLFonts(mf.RawXML, oldFont, newFont, &xmlCount)
+		if xmlCount > 0 {
+			*count += xmlCount
+			mf.origRawXML = nil
+			if mf.node != nil {
+				dummy := 0
+				pptxReplaceOMMLNodeFonts(mf.node, oldFont, newFont, &dummy)
+				mf.parsedRaw = bytes.Clone(mf.RawXML)
+			} else {
+				mf.parsedRaw = nil
+			}
+			return
+		}
+		if mf.node != nil {
+			nodeCount := 0
+			pptxReplaceOMMLNodeFonts(mf.node, oldFont, newFont, &nodeCount)
+			if nodeCount > 0 {
+				*count += nodeCount
+				mf.RawXML = marshalOMMLNode(mf.node)
+				mf.parsedRaw = bytes.Clone(mf.RawXML)
+				mf.origRawXML = nil
+			}
+		}
+		return
+	}
+	if mf.node != nil {
+		nodeCount := 0
+		pptxReplaceOMMLNodeFonts(mf.node, oldFont, newFont, &nodeCount)
+		if nodeCount > 0 {
+			*count += nodeCount
+			mf.RawXML = marshalOMMLNode(mf.node)
+			mf.parsedRaw = bytes.Clone(mf.RawXML)
+			mf.origRawXML = nil
+		}
+	}
+}
+
+// pptxReplaceParagraphsFonts 在富文本段落切片中替换段落项目符号、末尾、Run及OMML公式的全部字体名称
 // 入参: paras 段落切片, oldFont 原字体名, newFont 新字体名, count 命中计数器指针
 func pptxReplaceParagraphsFonts(paras []SlideParagraph, oldFont, newFont string, count *int) {
 	for pi := range paras {
@@ -1427,21 +1716,40 @@ func pptxReplaceParagraphsFonts(paras []SlideParagraph, oldFont, newFont string,
 			pptxReplaceFontField(&rn.FontEastAsia, oldFont, newFont, count)
 			pptxReplaceFontField(&rn.FontCS, oldFont, newFont, count)
 			pptxReplaceFontField(&rn.FontSymbol, oldFont, newFont, count)
+			if rn.Math != nil {
+				pptxReplaceMathFormulaFonts(rn.Math, oldFont, newFont, count)
+			}
 		}
 	}
 }
 
-// pptxReplaceChartFonts 在Chart模型标题、图例、坐标轴、系列数据标签与趋势线中替换字体名
+// pptxReplaceChartFonts 在Chart模型标题、图例与图例项、坐标轴、数据表、数据标签与单点标签、趋势线及附属XML中替换字体名
 // 入参: ch 图表模型指针, oldFont 原字体名, newFont 新字体名, count 命中计数器指针
 func pptxReplaceChartFonts(ch *Chart, oldFont, newFont string, count *int) {
 	if ch == nil {
 		return
 	}
+	before := *count
 	replaceStyle := func(st *ChartTextStyle) {
 		if st == nil {
 			return
 		}
 		pptxReplaceFontField(&st.FontFamily, oldFont, newFont, count)
+	}
+	replaceRich := func(runs []ChartRichRun) {
+		for i := range runs {
+			pptxReplaceFontField(&runs[i].FontFamily, oldFont, newFont, count)
+		}
+	}
+	replaceDataLabels := func(dl *ChartDataLabels) {
+		if dl == nil {
+			return
+		}
+		replaceStyle(dl.TextStyle)
+		for i := range dl.Points {
+			replaceStyle(dl.Points[i].TextStyle)
+			replaceRich(dl.Points[i].RichText)
+		}
 	}
 	replaceAxis := func(ax *ChartAxis) {
 		if ax == nil {
@@ -1449,21 +1757,18 @@ func pptxReplaceChartFonts(ch *Chart, oldFont, newFont string, count *int) {
 		}
 		replaceStyle(ax.TitleStyle)
 		replaceStyle(ax.TextStyle)
-		for i := range ax.TitleRichText {
-			pptxReplaceFontField(&ax.TitleRichText[i].FontFamily, oldFont, newFont, count)
-		}
+		replaceRich(ax.TitleRichText)
 	}
 	replaceStyle(ch.TitleStyle)
-	for i := range ch.TitleRichText {
-		pptxReplaceFontField(&ch.TitleRichText[i].FontFamily, oldFont, newFont, count)
-	}
+	replaceRich(ch.TitleRichText)
 	replaceStyle(ch.Legend.TextStyle)
+	for i := range ch.Legend.Entries {
+		replaceStyle(ch.Legend.Entries[i].TextStyle)
+	}
 	if ch.DataTable != nil {
 		replaceStyle(ch.DataTable.TextStyle)
 	}
-	if ch.DataLabels != nil {
-		replaceStyle(ch.DataLabels.TextStyle)
-	}
+	replaceDataLabels(ch.DataLabels)
 	replaceAxis(&ch.CategoryAxis)
 	replaceAxis(&ch.ValueAxis)
 	replaceAxis(ch.SecondaryCategoryAxis)
@@ -1471,13 +1776,25 @@ func pptxReplaceChartFonts(ch *Chart, oldFont, newFont string, count *int) {
 	replaceAxis(ch.DepthAxis)
 	for si := range ch.Series {
 		ser := &ch.Series[si]
-		if ser.DataLabels != nil {
-			replaceStyle(ser.DataLabels.TextStyle)
-		}
+		replaceDataLabels(ser.DataLabels)
 		for ti := range ser.Trendlines {
 			if ser.Trendlines[ti].Label != nil {
 				pptxReplaceFontField(&ser.Trendlines[ti].Label.FontFamily, oldFont, newFont, count)
 			}
+		}
+	}
+	if len(ch.UserShapesXML) > 0 {
+		ch.UserShapesXML = pptxReplaceSmartArtXMLFonts(ch.UserShapesXML, oldFont, newFont, count)
+	}
+	if len(ch.RawExtXML) > 0 {
+		ch.RawExtXML = pptxReplaceSmartArtXMLFonts(ch.RawExtXML, oldFont, newFont, count)
+	}
+	if len(ch.RawXML) > 0 {
+		if *count == before {
+			ch.RawXML = pptxReplaceSmartArtXMLFonts(ch.RawXML, oldFont, newFont, count)
+		} else {
+			dummy := 0
+			ch.RawXML = pptxReplaceSmartArtXMLFonts(ch.RawXML, oldFont, newFont, &dummy)
 		}
 	}
 }
@@ -3642,7 +3959,7 @@ func (p *Presentation) SectionSlideIndices(name string) ([]int, error) {
 // LayoutSlideIndices 仅渲染指定0基幻灯片索引列表的矢量PageScene切片（供自定义放映、分节与范围导出复用）
 // 入参: ctx 取消上下文, slideIndices 目标0基幻灯片索引列表, opts 可选阅读器与字体配置
 // 返回: []*PageScene 渲染后的页面场景切片, error 参数、取消或越界错误
-func (p *Presentation) LayoutSlideIndices(ctx context.Context, slideIndices []int, opts ...ReadOption) ([]*PageScene, error) {
+func (p *Presentation) LayoutSlideIndices(ctx context.Context, slideIndices []int, opts ...ReaderOption) ([]*PageScene, error) {
 	if p == nil {
 		return nil, ErrNilArgument
 	}
@@ -3685,7 +4002,7 @@ func (p *Presentation) LayoutSlideIndices(ctx context.Context, slideIndices []in
 // LayoutCustomShow 按自定义放映方案名称过滤并渲染对应的幻灯片PageScene列表
 // 入参: ctx 取消上下文, showName 自定义放映方案名称, opts 可选阅读器与字体配置
 // 返回: []*PageScene 自定义放映包含的页面场景切片, error 未找到或渲染错误
-func (p *Presentation) LayoutCustomShow(ctx context.Context, showName string, opts ...ReadOption) ([]*PageScene, error) {
+func (p *Presentation) LayoutCustomShow(ctx context.Context, showName string, opts ...ReaderOption) ([]*PageScene, error) {
 	indices, err := p.CustomShowSlideIndices(showName)
 	if err != nil {
 		return nil, err
@@ -3696,7 +4013,7 @@ func (p *Presentation) LayoutCustomShow(ctx context.Context, showName string, op
 // LayoutSection 按幻灯片分节名称过滤并渲染该分节包含的PageScene列表
 // 入参: ctx 取消上下文, sectionName 分节名称, opts 可选阅读器与字体配置
 // 返回: []*PageScene 分节包含的页面场景切片, error 未找到或渲染错误
-func (p *Presentation) LayoutSection(ctx context.Context, sectionName string, opts ...ReadOption) ([]*PageScene, error) {
+func (p *Presentation) LayoutSection(ctx context.Context, sectionName string, opts ...ReaderOption) ([]*PageScene, error) {
 	indices, err := p.SectionSlideIndices(sectionName)
 	if err != nil {
 		return nil, err

@@ -257,10 +257,10 @@ func NewCellRichValue(typeName, displayText string) *CellRichValue {
 	}
 }
 
-// NewErrorRichValue 构造携带结构化错误码、描述信息与子类型的错误富值对象
+// NewCellErrorRichValue 构造携带结构化错误码、描述信息与子类型的错误富值对象
 // 入参: errorCode Excel错误码(如"#FIELD!"/"#CALC!"/"#CONNECT!"), message 错误说明, subType 错误子类型标识
 // 返回: *CellRichValue 错误富值指针
-func NewErrorRichValue(errorCode, message, subType string) *CellRichValue {
+func NewCellErrorRichValue(errorCode, message, subType string) *CellRichValue {
 	if strings.TrimSpace(errorCode) == "" {
 		errorCode = "#VALUE!"
 	}
@@ -1784,7 +1784,7 @@ func xlsxSubtotalFuncLabel(fn SheetSubtotalFunc) string {
 // xlsxExtractPivotChartSeries 从透视表已刷新的单元格结果区域提取透视图分类标签、系列名称、数值与精确公式引用
 // 入参: ptSheet 透视表所在工作表, pt 透视表指针
 // 返回: []ChartSeries 提取得到的图表系列切片
-func xlsxExtractPivotChartSeries(ptSheet *Sheet, pt *SheetPivotTable) []ChartSeries {
+func xlsxExtractPivotChartSeries(ptSheet *Sheet, pt *PivotTable) []ChartSeries {
 	if ptSheet == nil || pt == nil {
 		return nil
 	}
@@ -3254,7 +3254,7 @@ func (wb *Workbook) DeletePerson(id string) error {
 // UpdateDefinedName 按名称（及可选作用域LocalSheetID）更新工作簿已有定义名称的公式、注释、函数与隐藏属性
 // 入参: dn 更新后的定义名称配置
 // 返回: error 空工作簿、无效名称或未找到错误
-func (wb *Workbook) UpdateDefinedName(dn WorkbookDefinedName) error {
+func (wb *Workbook) UpdateDefinedName(dn DefinedName) error {
 	if wb == nil {
 		return fmt.Errorf("%w: workbook", ErrNilArgument)
 	}
@@ -3281,7 +3281,7 @@ func (wb *Workbook) syncPivotCharts() {
 	if wb == nil {
 		return
 	}
-	findPivot := func(raw string) (*Sheet, *SheetPivotTable) {
+	findPivot := func(raw string) (*Sheet, *PivotTable) {
 		wantSheet, wantPT := xlsxNormalizePivotSourceName(raw)
 		if wantPT == "" {
 			return nil, nil
@@ -3349,7 +3349,7 @@ func (wb *Workbook) syncPivotCharts() {
 // SetItemCollapsed 设置透视表指定字段与成员项的展开或折叠状态
 // 入参: field 字段名称（大小写不敏感）, item 成员项文本标签, collapsed true表示折叠收起，false表示展开
 // 返回: error 空透视表或字段未找到错误
-func (pt *SheetPivotTable) SetItemCollapsed(field, item string, collapsed bool) error {
+func (pt *PivotTable) SetItemCollapsed(field, item string, collapsed bool) error {
 	if pt == nil {
 		return fmt.Errorf("%w: pivot table", ErrNilArgument)
 	}
@@ -4130,7 +4130,7 @@ func (s *Sheet) RemoveDuplicates(rng CellRange, colIndices []int, hasHeader bool
 			}
 		}
 		if len(keyCols) == 0 {
-			return 0, fmt.Errorf("%w: colIndexes", ErrOutOfRange)
+			return 0, fmt.Errorf("%w: colIndices", ErrOutOfRange)
 		}
 	}
 	dataStart := rng.StartRow
@@ -6103,7 +6103,7 @@ func (s *Sheet) AddPivotChart(anchor SheetChart, pivotTableName string, chartTyp
 		return fmt.Errorf("%w: pivot table name", ErrInvalidReference)
 	}
 	var ptSheet *Sheet
-	var pt *SheetPivotTable
+	var pt *PivotTable
 	for pi := range s.PivotTables {
 		if strings.EqualFold(s.PivotTables[pi].Name, want) {
 			ptSheet = s
@@ -6192,7 +6192,7 @@ func (s *Sheet) DrillDownPivotCell(row, col int, destSheetName string) (*Sheet, 
 	if s == nil || s.wb == nil {
 		return nil, fmt.Errorf("%w: sheet or workbook", ErrNilArgument)
 	}
-	var pt *SheetPivotTable
+	var pt *PivotTable
 	for i := range s.PivotTables {
 		loc := s.PivotTables[i].Location
 		if row >= loc.StartRow && row <= loc.EndRow && col >= loc.StartCol && col <= loc.EndCol {

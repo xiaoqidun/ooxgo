@@ -302,6 +302,37 @@ type sealedSecret struct {
 	bufs sealedSecretBufs
 }
 
+// parsedAgilePasswordEncryptor 保存已通过结构与算法校验的Agile口令型keyEncryptor参数
+type parsedAgilePasswordEncryptor struct {
+	cipherAlg string
+	chaining  string
+	keyBits   int
+	blockSize int
+	saltSize  int
+	spinCount int
+	hashNew   func() hash.Hash
+	hashSize  int
+	salt      []byte
+	encVHI    []byte
+	encVHV    []byte
+	encEKV    []byte
+}
+
+// parsedAgileEncryptionDoc 保存已通过主参数校验与加密器容错筛选的Agile加密描述结构
+type parsedAgileEncryptionDoc struct {
+	doc                  agileEncryptionXML
+	cipherAlg            string
+	chaining             string
+	hashAlg              string
+	kdHashNew            func() hash.Hash
+	kdHashSize           int
+	kdSalt               []byte
+	kdKeyLen             int
+	pwEncryptors         []parsedAgilePasswordEncryptor
+	certEncryptors       []*agileEncryptedKeyXML
+	hasCertEncryptorDecl bool
+}
+
 // newSealedSecret 构造不留存明文的随机掩码口令容器并在回收时自动擦除底层缓冲
 // 入参: raw 原始敏感字节切片（绝不修改调用方切片）
 // 返回: *sealedSecret 掩码保护的敏感字节容器
@@ -400,8 +431,8 @@ func DetectEncryptionContext(ctx context.Context, r io.ReaderAt, size int64, lim
 		return nil, nil
 	}
 	encInfoLimit := resolveSubPartLimit(lim.MaxPartBytes, offCryptoMaxEncInfoSize)
-	if lim.MaxReaderMemoryBytes > 0 && (encInfoLimit == 0 || lim.MaxReaderMemoryBytes < encInfoLimit) {
-		encInfoLimit = lim.MaxReaderMemoryBytes
+	if lim.MaxPartBytes == 0 && lim.MaxTotalBytes < 0 {
+		encInfoLimit = 0
 	}
 	if encInfoLimit <= 0 {
 		encInfoLimit = math.MaxInt64
@@ -444,6 +475,117 @@ func readAtExact(r io.ReaderAt, buf []byte, off int64) error {
 	return nil
 }
 
+// parseAgileEncryptionDoc 统一解析并容错筛选Agile加密描述中的全部有效口令加密器与证书加密器
+// 入参: xmlRaw EncryptionInfo流中偏移8字节起的XML原始字节切片
+// 返回: *parsedAgileEncryptionDoc 规范化后的Agile加密文档结构, error 不支持的加密算法或无有效加密器错误
+func parseAgileEncryptionDoc(xmlRaw []byte) (*parsedAgileEncryptionDoc, error) {
+	trimmed := bytes.TrimRight(xmlRaw, "\x00")
+	var doc agileEncryptionXML
+	if err := xml.Unmarshal(trimmed, &doc); err != nil {
+		return nil, ErrUnsupportedFormat
+	}
+	kdHashNew, kdHashSize, err := offCryptoHashFunc(doc.KeyData.HashAlgorithm)
+	if err != nil {
+		return nil, err
+	}
+	chaining := strings.TrimSpace(doc.KeyData.CipherChaining)
+	cipherAlg := strings.TrimSpace(doc.KeyData.CipherAlgorithm)
+	hashAlg := strings.TrimSpace(doc.KeyData.HashAlgorithm)
+	doc.KeyData.CipherChaining = chaining
+	doc.KeyData.CipherAlgorithm = cipherAlg
+	doc.KeyData.HashAlgorithm = hashAlg
+	if !isSupportedAgileCipher(cipherAlg, chaining, doc.KeyData.KeyBits, doc.KeyData.BlockSize) {
+		return nil, ErrUnsupportedFormat
+	}
+	kdSalt, err := decodeBase64Flexible(doc.KeyData.SaltValue)
+	if err != nil || len(kdSalt) == 0 {
+		return nil, ErrUnsupportedFormat
+	}
+	kdKeyLen := agileCipherKeyLen(cipherAlg, doc.KeyData.KeyBits)
+	var pwEncryptors []parsedAgilePasswordEncryptor
+	var certEncryptors []*agileEncryptedKeyXML
+	hasCertEncryptorDecl := false
+	for i := range doc.KeyEncryptors {
+		ke := doc.KeyEncryptors[i].EncryptedKey
+		if ke == nil {
+			continue
+		}
+		if doc.KeyEncryptors[i].URI == offCryptoPasswordURI {
+			if ke.SpinCount < 0 || ke.SpinCount > offCryptoMaxSpinCount {
+				continue
+			}
+			keHashNew, keHashSize, herr := offCryptoHashFunc(ke.HashAlgorithm)
+			if herr != nil {
+				continue
+			}
+			keChaining := strings.TrimSpace(ke.CipherChaining)
+			keCipherAlg := strings.TrimSpace(ke.CipherAlgorithm)
+			if !isSupportedAgileCipher(keCipherAlg, keChaining, ke.KeyBits, ke.BlockSize) {
+				continue
+			}
+			keSalt, serr := decodeBase64Flexible(ke.SaltValue)
+			if serr != nil || len(keSalt) == 0 {
+				continue
+			}
+			encVHI, err1 := decodeBase64Flexible(ke.EncryptedVerifierHashInput)
+			encVHV, err2 := decodeBase64Flexible(ke.EncryptedVerifierHashValue)
+			encEKV, err3 := decodeBase64Flexible(ke.EncryptedKeyValue)
+			bs := ke.BlockSize
+			if err1 != nil || err2 != nil || err3 != nil || len(encVHI) == 0 || len(encVHV) == 0 || len(encEKV) == 0 || len(encVHI)%bs != 0 || len(encVHV)%bs != 0 || len(encEKV)%bs != 0 || len(encVHV) < keHashSize || len(encEKV) < kdKeyLen {
+				continue
+			}
+			pwEncryptors = append(pwEncryptors, parsedAgilePasswordEncryptor{
+				cipherAlg: keCipherAlg,
+				chaining:  keChaining,
+				keyBits:   ke.KeyBits,
+				blockSize: bs,
+				saltSize:  ke.SaltSize,
+				spinCount: int(ke.SpinCount),
+				hashNew:   keHashNew,
+				hashSize:  keHashSize,
+				salt:      keSalt,
+				encVHI:    encVHI,
+				encVHV:    encVHV,
+				encEKV:    encEKV,
+			})
+		} else if doc.KeyEncryptors[i].URI == offCryptoCertURI {
+			hasCertEncryptorDecl = true
+			encKeyBytes, kerr := decodeBase64Flexible(ke.EncryptedKeyValue)
+			if kerr != nil || len(encKeyBytes) == 0 {
+				continue
+			}
+			hasCertDER := false
+			if ke.X509Certificate != nil && strings.TrimSpace(*ke.X509Certificate) != "" {
+				certDER, cerr := decodeBase64Flexible(*ke.X509Certificate)
+				if cerr != nil || len(certDER) == 0 {
+					continue
+				}
+				hasCertDER = true
+			}
+			if ke.CertVerifier != nil && strings.TrimSpace(*ke.CertVerifier) != "" {
+				cv, verr := decodeBase64Flexible(*ke.CertVerifier)
+				if verr != nil || len(cv) == 0 || !hasCertDER {
+					continue
+				}
+			}
+			certEncryptors = append(certEncryptors, ke)
+		}
+	}
+	return &parsedAgileEncryptionDoc{
+		doc:                  doc,
+		cipherAlg:            cipherAlg,
+		chaining:             chaining,
+		hashAlg:              hashAlg,
+		kdHashNew:            kdHashNew,
+		kdHashSize:           kdHashSize,
+		kdSalt:               kdSalt,
+		kdKeyLen:             kdKeyLen,
+		pwEncryptors:         pwEncryptors,
+		certEncryptors:       certEncryptors,
+		hasCertEncryptorDecl: hasCertEncryptorDecl,
+	}, nil
+}
+
 // parseEncryptionInfoStream 仅解析MS-OFFCRYPTO EncryptionInfo流元数据而不执行解密
 // 入参: encInfo EncryptionInfo流原始字节
 // 返回: *EncryptionInfo 解析出的完整加密元数据, error 不支持的加密版本或结构错误
@@ -455,89 +597,26 @@ func parseEncryptionInfoStream(encInfo []byte) (*EncryptionInfo, error) {
 	minor := binary.LittleEndian.Uint16(encInfo[2:4])
 	switch {
 	case major == 4 && minor == 4:
-		trimmed := bytes.TrimRight(encInfo[8:], "\x00")
-		var doc agileEncryptionXML
-		if err := xml.Unmarshal(trimmed, &doc); err != nil {
-			return nil, ErrUnsupportedFormat
-		}
-		if _, _, err := offCryptoHashFunc(doc.KeyData.HashAlgorithm); err != nil {
+		parsed, err := parseAgileEncryptionDoc(encInfo[8:])
+		if err != nil {
 			return nil, err
 		}
-		chaining := strings.TrimSpace(doc.KeyData.CipherChaining)
-		cipherAlg := strings.TrimSpace(doc.KeyData.CipherAlgorithm)
-		hashAlg := strings.TrimSpace(doc.KeyData.HashAlgorithm)
-		if !isSupportedAgileCipher(cipherAlg, chaining, doc.KeyData.KeyBits, doc.KeyData.BlockSize) {
+		if len(parsed.pwEncryptors) == 0 && len(parsed.certEncryptors) == 0 {
 			return nil, ErrUnsupportedFormat
 		}
-		kdSalt, err := decodeBase64Flexible(doc.KeyData.SaltValue)
-		if err != nil || len(kdSalt) == 0 {
-			return nil, ErrUnsupportedFormat
-		}
-		pwValid := false
 		spinCount := 0
-		certCount := 0
-		for i := range doc.KeyEncryptors {
-			ke := doc.KeyEncryptors[i].EncryptedKey
-			if ke == nil {
-				continue
-			}
-			if doc.KeyEncryptors[i].URI == offCryptoPasswordURI && !pwValid {
-				if ke.SpinCount < 0 || ke.SpinCount > offCryptoMaxSpinCount {
-					continue
-				}
-				if _, _, herr := offCryptoHashFunc(ke.HashAlgorithm); herr != nil {
-					continue
-				}
-				if !isSupportedAgileCipher(ke.CipherAlgorithm, strings.TrimSpace(ke.CipherChaining), ke.KeyBits, ke.BlockSize) {
-					continue
-				}
-				keSalt, serr := decodeBase64Flexible(ke.SaltValue)
-				if serr != nil || len(keSalt) == 0 {
-					continue
-				}
-				encVHI, err1 := decodeBase64Flexible(ke.EncryptedVerifierHashInput)
-				encVHV, err2 := decodeBase64Flexible(ke.EncryptedVerifierHashValue)
-				encEKV, err3 := decodeBase64Flexible(ke.EncryptedKeyValue)
-				bs := ke.BlockSize
-				if err1 != nil || err2 != nil || err3 != nil || len(encVHI) == 0 || len(encVHV) == 0 || len(encEKV) == 0 || len(encVHI)%bs != 0 || len(encVHV)%bs != 0 || len(encEKV)%bs != 0 {
-					continue
-				}
-				pwValid = true
-				spinCount = int(ke.SpinCount)
-			} else if doc.KeyEncryptors[i].URI == offCryptoCertURI {
-				encKeyBytes, kerr := decodeBase64Flexible(ke.EncryptedKeyValue)
-				if kerr != nil || len(encKeyBytes) == 0 {
-					continue
-				}
-				hasCertDER := false
-				if ke.X509Certificate != nil && strings.TrimSpace(*ke.X509Certificate) != "" {
-					certDER, cerr := decodeBase64Flexible(*ke.X509Certificate)
-					if cerr != nil || len(certDER) == 0 {
-						continue
-					}
-					hasCertDER = true
-				}
-				if ke.CertVerifier != nil && strings.TrimSpace(*ke.CertVerifier) != "" {
-					cv, verr := decodeBase64Flexible(*ke.CertVerifier)
-					if verr != nil || len(cv) == 0 || !hasCertDER {
-						continue
-					}
-				}
-				certCount++
-			}
-		}
-		if !pwValid && certCount == 0 {
-			return nil, ErrUnsupportedFormat
+		if len(parsed.pwEncryptors) > 0 {
+			spinCount = parsed.pwEncryptors[0].spinCount
 		}
 		return &EncryptionInfo{
 			Mode:                 "agile",
-			Cipher:               cipherAlg,
-			Chaining:             chaining,
-			Hash:                 hashAlg,
-			KeyBits:              doc.KeyData.KeyBits,
+			Cipher:               parsed.cipherAlg,
+			Chaining:             parsed.chaining,
+			Hash:                 parsed.hashAlg,
+			KeyBits:              parsed.doc.KeyData.KeyBits,
 			SpinCount:            spinCount,
-			PasswordProtected:    pwValid,
-			CertificateProtected: certCount > 0,
+			PasswordProtected:    len(parsed.pwEncryptors) > 0,
+			CertificateProtected: len(parsed.certEncryptors) > 0,
 		}, nil
 	case (major == 2 || major == 3 || major == 4) && minor == 2:
 		if len(encInfo) < 12 {
@@ -785,14 +864,14 @@ func EncryptBytesContext(ctx context.Context, data []byte, opts EncryptionOption
 // DecryptStream 直接对密文或明文OOXML流执行无DOM往返流式解密（未加密时原样透传并返回nil元数据）
 // 入参: dst 解密明文输出流, src 源文档随机读取器, size 源文档字节总长度, opts 可选解密配置项
 // 返回: *EncryptionInfo 已解密文档的加密元数据（未加密为nil）, error 参数、解密、限额、校验或IRM错误
-func DecryptStream(dst io.Writer, src io.ReaderAt, size int64, opts ...ReadOption) (*EncryptionInfo, error) {
+func DecryptStream(dst io.Writer, src io.ReaderAt, size int64, opts ...ReaderOption) (*EncryptionInfo, error) {
 	return DecryptStreamContext(context.Background(), dst, src, size, opts...)
 }
 
 // DecryptStreamContext 携带上下文直接对密文或明文OOXML流执行无DOM往返流式解密（未加密时原样透传并返回nil元数据）
 // 入参: ctx 取消上下文, dst 解密明文输出流, src 源文档随机读取器, size 源文档字节总长度, opts 可选解密配置项
 // 返回: *EncryptionInfo 已解密文档的加密元数据（未加密为nil）, error 参数、解密、限额、校验、IRM或取消错误
-func DecryptStreamContext(ctx context.Context, dst io.Writer, src io.ReaderAt, size int64, opts ...ReadOption) (*EncryptionInfo, error) {
+func DecryptStreamContext(ctx context.Context, dst io.Writer, src io.ReaderAt, size int64, opts ...ReaderOption) (*EncryptionInfo, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -880,14 +959,14 @@ func DecryptStreamContext(ctx context.Context, dst io.Writer, src io.ReaderAt, s
 // DecryptBytes 直接对密文或明文OOXML字节切片执行解密并返回明文字节切片与加密元数据（未加密原样返回副本且元数据为nil）
 // 入参: data 源文档字节切片, opts 可选解密配置项
 // 返回: []byte 解密后的明文字节切片, *EncryptionInfo 已解密文档加密元数据（未加密为nil）, error 解密、限额、校验或IRM错误
-func DecryptBytes(data []byte, opts ...ReadOption) ([]byte, *EncryptionInfo, error) {
+func DecryptBytes(data []byte, opts ...ReaderOption) ([]byte, *EncryptionInfo, error) {
 	return DecryptBytesContext(context.Background(), data, opts...)
 }
 
 // DecryptBytesContext 携带上下文直接对密文或明文OOXML字节切片执行解密并返回明文字节切片与加密元数据
 // 入参: ctx 取消上下文, data 源文档字节切片, opts 可选解密配置项
 // 返回: []byte 解密后的明文字节切片, *EncryptionInfo 已解密文档加密元数据（未加密为nil）, error 解密、限额、校验、IRM或取消错误
-func DecryptBytesContext(ctx context.Context, data []byte, opts ...ReadOption) ([]byte, *EncryptionInfo, error) {
+func DecryptBytesContext(ctx context.Context, data []byte, opts ...ReaderOption) ([]byte, *EncryptionInfo, error) {
 	var out bytes.Buffer
 	info, err := DecryptStreamContext(ctx, &out, bytes.NewReader(data), int64(len(data)), opts...)
 	if err != nil {
@@ -1372,13 +1451,6 @@ func isEncryptedCFB(r io.ReaderAt, size int64) (bool, error) {
 	return isEncryptedCFBContextWithLimits(context.Background(), r, size, ContainerLimits{})
 }
 
-// isEncryptedCFBWithLimits 携带容器限额探测输入是否为MS-CFB加密文档或IRM保护文档
-// 入参: r 随机读取器, size 输入字节总长度, limits 容器安全限额配置
-// 返回: bool 是否为加密文档, error 读取、解析、限额或ErrIRMProtected错误
-func isEncryptedCFBWithLimits(r io.ReaderAt, size int64, limits ContainerLimits) (bool, error) {
-	return isEncryptedCFBContextWithLimits(context.Background(), r, size, limits)
-}
-
 // isEncryptedCFBContextWithLimits 携带上下文与容器限额探测输入是否为MS-CFB加密文档或IRM保护文档
 // 入参: ctx 取消上下文, r 随机读取器, size 输入字节总长度, limits 容器安全限额配置
 // 返回: bool 是否为加密文档, error 读取、解析、限额、取消或ErrIRMProtected错误
@@ -1452,8 +1524,8 @@ func decryptOOXMLWithKeyContextWithLimits(ctx context.Context, r io.ReaderAt, si
 		return nil, 0, nil, &irmProtectedError{info: irmInfo}
 	}
 	encInfoLimit := resolveSubPartLimit(limits.MaxPartBytes, offCryptoMaxEncInfoSize)
-	if limits.MaxReaderMemoryBytes > 0 && (encInfoLimit == 0 || limits.MaxReaderMemoryBytes < encInfoLimit) {
-		encInfoLimit = limits.MaxReaderMemoryBytes
+	if limits.MaxPartBytes == 0 && limits.MaxTotalBytes < 0 {
+		encInfoLimit = 0
 	}
 	if encInfoLimit <= 0 {
 		encInfoLimit = math.MaxInt64
@@ -1939,7 +2011,7 @@ func encryptStandardOOXMLStreamContextWithReader(ctx context.Context, w io.Write
 	})
 }
 
-// decryptAgileOOXMLWithKey 解析Agile Encryption XML并支持口令、扩展算法与X.509证书解密后构造4KB随机解密读取器
+// decryptAgileOOXMLWithKey 解析Agile Encryption XML并支持多口令、扩展算法与多X.509证书容错解密后构造4KB随机解密读取器
 // 入参: ctx 取消上下文, xmlRaw EncryptionInfo中的XML字节切片, pkgRA EncryptedPackage随机读取器, pkgSize 密文包字节长度, password 解密口令字节切片, decKey 可选私钥解密器, skipIntegrity 是否跳过完整性校验
 // 返回: io.ReaderAt 明文随机解密读取器, int64 明文总字节数, *EncryptionInfo 加密元数据, error 解密、校验或取消错误
 func decryptAgileOOXMLWithKey(ctx context.Context, xmlRaw []byte, pkgRA io.ReaderAt, pkgSize int64, password []byte, decKey crypto.Decrypter, skipIntegrity bool) (io.ReaderAt, int64, *EncryptionInfo, error) {
@@ -1948,46 +2020,29 @@ func decryptAgileOOXMLWithKey(ctx context.Context, xmlRaw []byte, pkgRA io.Reade
 			return nil, 0, nil, err
 		}
 	}
-	trimmed := bytes.TrimRight(xmlRaw, "\x00")
-	var doc agileEncryptionXML
-	if err := xml.Unmarshal(trimmed, &doc); err != nil {
-		return nil, 0, nil, ErrUnsupportedFormat
-	}
-	kdHashNew, kdHashSize, err := offCryptoHashFunc(doc.KeyData.HashAlgorithm)
+	parsed, err := parseAgileEncryptionDoc(xmlRaw)
 	if err != nil {
 		return nil, 0, nil, err
 	}
-	doc.KeyData.CipherChaining = strings.TrimSpace(doc.KeyData.CipherChaining)
-	if !isSupportedAgileCipher(doc.KeyData.CipherAlgorithm, doc.KeyData.CipherChaining, doc.KeyData.KeyBits, doc.KeyData.BlockSize) {
-		return nil, 0, nil, ErrUnsupportedFormat
-	}
-	kdSalt, err := decodeBase64Flexible(doc.KeyData.SaltValue)
-	if err != nil {
-		return nil, 0, nil, ErrUnsupportedFormat
-	}
-	kdKeyLen := agileCipherKeyLen(doc.KeyData.CipherAlgorithm, doc.KeyData.KeyBits)
-	var pwEncryptor *agileEncryptedKeyXML
-	var certEncryptors []*agileEncryptedKeyXML
-	for i := range doc.KeyEncryptors {
-		ke := doc.KeyEncryptors[i].EncryptedKey
-		if ke == nil {
-			continue
+	if len(parsed.pwEncryptors) == 0 && len(parsed.certEncryptors) == 0 {
+		if parsed.hasCertEncryptorDecl && decKey != nil && len(password) == 0 {
+			return nil, 0, nil, ErrInvalidKey
 		}
-		if doc.KeyEncryptors[i].URI == offCryptoPasswordURI && pwEncryptor == nil {
-			pwEncryptor = ke
-		} else if doc.KeyEncryptors[i].URI == offCryptoCertURI {
-			certEncryptors = append(certEncryptors, ke)
-		}
-	}
-	if pwEncryptor == nil && len(certEncryptors) == 0 {
 		return nil, 0, nil, ErrUnsupportedFormat
 	}
+	doc := &parsed.doc
+	kdSalt := parsed.kdSalt
+	kdKeyLen := parsed.kdKeyLen
+	kdHashNew := parsed.kdHashNew
+	kdHashSize := parsed.kdHashSize
+	pwEncryptors := parsed.pwEncryptors
+	certEncryptors := parsed.certEncryptors
 	buildReader := func(secretKey []byte, spinCount int, verifiedIntegrity bool) (io.ReaderAt, int64, *EncryptionInfo, error) {
 		if !verifiedIntegrity && !skipIntegrity {
 			if !hasAgileDataIntegrity(doc.DataIntegrity) {
 				return nil, 0, nil, fmt.Errorf("%w: missing data integrity", ErrIntegrity)
 			}
-			if err := verifyAgileIntegrity(ctx, doc.DataIntegrity, doc.KeyData.CipherAlgorithm, doc.KeyData.KeyBits, secretKey, kdSalt, doc.KeyData.SaltSize, doc.KeyData.BlockSize, kdHashSize, doc.KeyData.CipherChaining, kdHashNew, pkgRA, pkgSize); err != nil {
+			if err := verifyAgileIntegrity(ctx, doc.DataIntegrity, parsed.cipherAlg, doc.KeyData.KeyBits, secretKey, kdSalt, doc.KeyData.SaltSize, doc.KeyData.BlockSize, kdHashSize, parsed.chaining, kdHashNew, pkgRA, pkgSize); err != nil {
 				return nil, 0, nil, err
 			}
 		}
@@ -2000,20 +2055,18 @@ func decryptAgileOOXMLWithKey(ctx context.Context, xmlRaw []byte, pkgRA io.Reade
 			return nil, 0, nil, ErrUnsupportedFormat
 		}
 		plainSize := int64(rawPlainSize)
-		block, err := newAgileCipherBlock(doc.KeyData.CipherAlgorithm, secretKey, doc.KeyData.KeyBits)
+		block, err := newAgileCipherBlock(parsed.cipherAlg, secretKey, doc.KeyData.KeyBits)
 		if err != nil {
 			return nil, 0, nil, err
 		}
-		cipherAlg := strings.TrimSpace(doc.KeyData.CipherAlgorithm)
-		hashAlg := strings.TrimSpace(doc.KeyData.HashAlgorithm)
 		info := &EncryptionInfo{
 			Mode:                 "agile",
-			Cipher:               cipherAlg,
-			Chaining:             strings.TrimSpace(doc.KeyData.CipherChaining),
-			Hash:                 hashAlg,
+			Cipher:               parsed.cipherAlg,
+			Chaining:             parsed.chaining,
+			Hash:                 parsed.hashAlg,
 			KeyBits:              doc.KeyData.KeyBits,
 			SpinCount:            spinCount,
-			PasswordProtected:    pwEncryptor != nil,
+			PasswordProtected:    len(pwEncryptors) > 0,
 			CertificateProtected: len(certEncryptors) > 0,
 		}
 		return &decryptSegmentReaderAt{
@@ -2023,19 +2076,19 @@ func decryptAgileOOXMLWithKey(ctx context.Context, xmlRaw []byte, pkgRA io.Reade
 			block:     block,
 			blockSize: doc.KeyData.BlockSize,
 			agile:     true,
-			chaining:  doc.KeyData.CipherChaining,
+			chaining:  parsed.chaining,
 			hashNew:   kdHashNew,
 			salt:      bytes.Clone(kdSalt),
 		}, plainSize, info, nil
 	}
 	certAttemptFailed := false
 	if decKey != nil && len(certEncryptors) > 0 {
-		secretKey, verified, cerr := decryptAgileCertKey(ctx, certEncryptors, decKey, &doc, kdSalt, kdKeyLen, kdHashSize, kdHashNew, pkgRA, pkgSize, skipIntegrity)
+		secretKey, verified, cerr := decryptAgileCertKey(ctx, certEncryptors, decKey, doc, kdSalt, kdKeyLen, kdHashSize, kdHashNew, pkgRA, pkgSize, skipIntegrity)
 		if cerr == nil {
 			defer clear(secretKey)
 			spin := 0
-			if pwEncryptor != nil && pwEncryptor.SpinCount >= 0 && pwEncryptor.SpinCount <= offCryptoMaxSpinCount {
-				spin = int(pwEncryptor.SpinCount)
+			if len(pwEncryptors) > 0 {
+				spin = pwEncryptors[0].spinCount
 			}
 			return buildReader(secretKey, spin, verified)
 		}
@@ -2043,100 +2096,90 @@ func decryptAgileOOXMLWithKey(ctx context.Context, xmlRaw []byte, pkgRA io.Reade
 			return nil, 0, nil, cerr
 		}
 		certAttemptFailed = true
-		if pwEncryptor == nil || len(password) == 0 {
+		if len(pwEncryptors) == 0 || len(password) == 0 {
 			return nil, 0, nil, ErrInvalidKey
 		}
 	} else if decKey != nil && len(certEncryptors) == 0 && len(password) == 0 {
 		return nil, 0, nil, ErrInvalidKey
 	}
-	if pwEncryptor == nil {
+	if len(pwEncryptors) == 0 {
 		return nil, 0, nil, ErrEncrypted
-	}
-	ke := pwEncryptor
-	if ke.SpinCount < 0 || ke.SpinCount > offCryptoMaxSpinCount {
-		return nil, 0, nil, ErrUnsupportedFormat
-	}
-	keHashNew, keHashSize, err := offCryptoHashFunc(ke.HashAlgorithm)
-	if err != nil {
-		return nil, 0, nil, err
-	}
-	ke.CipherChaining = strings.TrimSpace(ke.CipherChaining)
-	if !isSupportedAgileCipher(ke.CipherAlgorithm, ke.CipherChaining, ke.KeyBits, ke.BlockSize) {
-		return nil, 0, nil, ErrUnsupportedFormat
-	}
-	keSalt, err := decodeBase64Flexible(ke.SaltValue)
-	if err != nil {
-		return nil, 0, nil, ErrUnsupportedFormat
-	}
-	encVHI, err := decodeBase64Flexible(ke.EncryptedVerifierHashInput)
-	if err != nil {
-		return nil, 0, nil, ErrUnsupportedFormat
-	}
-	encVHV, err := decodeBase64Flexible(ke.EncryptedVerifierHashValue)
-	if err != nil {
-		return nil, 0, nil, ErrUnsupportedFormat
-	}
-	encEKV, err := decodeBase64Flexible(ke.EncryptedKeyValue)
-	if err != nil {
-		return nil, 0, nil, ErrUnsupportedFormat
 	}
 	pwUTF16 := passwordToUTF16LE(password)
 	defer clear(pwUTF16)
-	hSpin, err := agileSpinHash(ctx, keHashNew, keSalt, pwUTF16, ke.SpinCount)
-	if err != nil {
-		return nil, 0, nil, err
-	}
-	defer clear(hSpin)
-	keKeyLen := agileCipherKeyLen(ke.CipherAlgorithm, ke.KeyBits)
-	keIV := padOrTruncate(keSalt, ke.BlockSize, 0x36)
-	keyVHI := agileDeriveKey(keHashNew, hSpin, agileBlockKeyVHI[:], keKeyLen)
-	keyVHV := agileDeriveKey(keHashNew, hSpin, agileBlockKeyVHV[:], keKeyLen)
-	defer clear(keyVHI)
-	defer clear(keyVHV)
-	decVHI, err := agileDecryptBlockWithAlg(ke.CipherAlgorithm, ke.KeyBits, keyVHI, keIV, ke.CipherChaining, encVHI)
-	if err != nil {
-		return nil, 0, nil, ErrUnsupportedFormat
-	}
-	defer clear(decVHI)
-	decVHV, err := agileDecryptBlockWithAlg(ke.CipherAlgorithm, ke.KeyBits, keyVHV, keIV, ke.CipherChaining, encVHV)
-	if err != nil {
-		return nil, 0, nil, ErrUnsupportedFormat
-	}
-	defer clear(decVHV)
-	if len(decVHV) < keHashSize {
-		return nil, 0, nil, ErrUnsupportedFormat
-	}
-	h := keHashNew()
-	h.Write(decVHI)
-	calcHash := h.Sum(nil)
-	matched := subtle.ConstantTimeCompare(calcHash, decVHV[:keHashSize]) == 1
-	if !matched && ke.SaltSize > 0 && ke.SaltSize < len(decVHI) {
-		h.Reset()
-		h.Write(decVHI[:ke.SaltSize])
-		calcHash = h.Sum(calcHash[:0])
-		matched = subtle.ConstantTimeCompare(calcHash, decVHV[:keHashSize]) == 1
-	}
-	clear(calcHash)
-	if !matched {
-		if certAttemptFailed {
-			return nil, 0, nil, ErrInvalidKey
+	var buildErr error
+	for i := range pwEncryptors {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, nil, err
+			}
 		}
-		if len(password) == 0 {
-			return nil, 0, nil, ErrEncrypted
+		pe := &pwEncryptors[i]
+		hSpin, serr := agileSpinHash(ctx, pe.hashNew, pe.salt, pwUTF16, int64(pe.spinCount))
+		if serr != nil {
+			return nil, 0, nil, serr
 		}
-		return nil, 0, nil, ErrInvalidPassword
+		keKeyLen := agileCipherKeyLen(pe.cipherAlg, pe.keyBits)
+		keIV := padOrTruncate(pe.salt, pe.blockSize, 0x36)
+		keyVHI := agileDeriveKey(pe.hashNew, hSpin, agileBlockKeyVHI[:], keKeyLen)
+		keyVHV := agileDeriveKey(pe.hashNew, hSpin, agileBlockKeyVHV[:], keKeyLen)
+		decVHI, err1 := agileDecryptBlockWithAlg(pe.cipherAlg, pe.keyBits, keyVHI, keIV, pe.chaining, pe.encVHI)
+		decVHV, err2 := agileDecryptBlockWithAlg(pe.cipherAlg, pe.keyBits, keyVHV, keIV, pe.chaining, pe.encVHV)
+		clear(keyVHI)
+		clear(keyVHV)
+		if err1 != nil || err2 != nil || len(decVHV) < pe.hashSize {
+			clear(hSpin)
+			clear(decVHI)
+			clear(decVHV)
+			continue
+		}
+		h := pe.hashNew()
+		h.Write(decVHI)
+		calcHash := h.Sum(nil)
+		matched := subtle.ConstantTimeCompare(calcHash, decVHV[:pe.hashSize]) == 1
+		if !matched && pe.saltSize > 0 && pe.saltSize < len(decVHI) {
+			h.Reset()
+			h.Write(decVHI[:pe.saltSize])
+			calcHash = h.Sum(calcHash[:0])
+			matched = subtle.ConstantTimeCompare(calcHash, decVHV[:pe.hashSize]) == 1
+		}
+		clear(calcHash)
+		clear(decVHI)
+		clear(decVHV)
+		if !matched {
+			clear(hSpin)
+			continue
+		}
+		keyEKV := agileDeriveKey(pe.hashNew, hSpin, agileBlockKeyEKV[:], keKeyLen)
+		clear(hSpin)
+		decKeyBytes, kerr := agileDecryptBlockWithAlg(pe.cipherAlg, pe.keyBits, keyEKV, keIV, pe.chaining, pe.encEKV)
+		clear(keyEKV)
+		if kerr != nil || len(decKeyBytes) < kdKeyLen {
+			clear(decKeyBytes)
+			continue
+		}
+		ra, psize, info, berr := buildReader(decKeyBytes[:kdKeyLen], pe.spinCount, false)
+		clear(decKeyBytes)
+		if berr == nil {
+			return ra, psize, info, nil
+		}
+		if errors.Is(berr, context.Canceled) || errors.Is(berr, context.DeadlineExceeded) {
+			return nil, 0, nil, berr
+		}
+		if buildErr == nil {
+			buildErr = berr
+		}
 	}
-	keyEKV := agileDeriveKey(keHashNew, hSpin, agileBlockKeyEKV[:], keKeyLen)
-	defer clear(keyEKV)
-	decKeyBytes, err := agileDecryptBlockWithAlg(ke.CipherAlgorithm, ke.KeyBits, keyEKV, keIV, ke.CipherChaining, encEKV)
-	if err != nil {
-		return nil, 0, nil, ErrUnsupportedFormat
+	if buildErr != nil {
+		return nil, 0, nil, buildErr
 	}
-	defer clear(decKeyBytes)
-	if len(decKeyBytes) < kdKeyLen {
-		return nil, 0, nil, ErrUnsupportedFormat
+	if certAttemptFailed {
+		return nil, 0, nil, ErrInvalidKey
 	}
-	return buildReader(decKeyBytes[:kdKeyLen], int(ke.SpinCount), false)
+	if len(password) == 0 {
+		return nil, 0, nil, ErrEncrypted
+	}
+	return nil, 0, nil, ErrInvalidPassword
 }
 
 // hasAgileDataIntegrity 判断Agile加密描述中是否提供非空的dataIntegrity完整性校验字段

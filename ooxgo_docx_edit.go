@@ -1225,21 +1225,21 @@ func docxBuildWatermarkBlock(sec *WordSection, opts WordWatermarkOptions) WordBl
 		img.Wrap = "none"
 		img.Alt = "WordPictureWatermark"
 		img.Anchor = &WordAnchor{
-			RelativeFromHorizontal: "margin",
-			RelativeFromVertical:   "margin",
-			HorizontalAlign:        "center",
-			VerticalAlign:          "center",
-			BehindDoc:              true,
-			AllowOverlap:           true,
-			LayoutInCell:           true,
-			RelativeHeight:         251657216,
+			RelFromH:        "margin",
+			RelFromV:        "margin",
+			HorizontalAlign: "center",
+			VerticalAlign:   "center",
+			BehindDoc:       true,
+			AllowOverlap:    true,
+			LayoutInCell:    true,
+			RelativeHeight:  251657216,
 		}
 		if opts.Washout {
 			if img.ImageEffects == nil {
 				img.ImageEffects = &SceneImageEffects{}
 			}
 			img.ImageEffects.Luminance = 0.70
-			img.ImageEffects.LuminanceContrast = -0.70
+			img.ImageEffects.Contrast = -0.70
 		}
 		if opts.Opacity > 0 && opts.Opacity < 0.999 {
 			if img.ImageEffects == nil {
@@ -1405,7 +1405,7 @@ func docxParseWatermarkFromBlocks(blocks []WordBlock) *WordWatermarkOptions {
 			Image: docxCloneImage(first.Image),
 		}
 		if first.Image.ImageEffects != nil {
-			if first.Image.ImageEffects.Luminance > 0.5 && first.Image.ImageEffects.LuminanceContrast < -0.5 {
+			if first.Image.ImageEffects.Luminance > 0.5 && first.Image.ImageEffects.Contrast < -0.5 {
 				opt.Washout = true
 			}
 			if first.Image.ImageEffects.HasAlphaModulate {
@@ -2030,8 +2030,8 @@ func docxRunsCanMerge(a, b WordRun) bool {
 		a.Color != b.Color || a.ColorAuto != b.ColorAuto ||
 		a.ThemeColor != b.ThemeColor || a.ThemeTint != b.ThemeTint || a.ThemeShade != b.ThemeShade ||
 		!docxSameHyperlinkRun(a, b) || a.Lang != b.Lang ||
-		a.FontASCII != b.FontASCII || a.FontHANSI != b.FontHANSI || a.FontEastAsia != b.FontEastAsia || a.FontCS != b.FontCS ||
-		a.FontASCIITheme != b.FontASCIITheme || a.FontHANSITheme != b.FontHANSITheme || a.FontEastAsiaTheme != b.FontEastAsiaTheme || a.FontCSTheme != b.FontCSTheme ||
+		a.FontASCII != b.FontASCII || a.FontHighANSI != b.FontHighANSI || a.FontEastAsia != b.FontEastAsia || a.FontCS != b.FontCS ||
+		a.FontASCIITheme != b.FontASCIITheme || a.FontHighANSITheme != b.FontHighANSITheme || a.FontEastAsiaTheme != b.FontEastAsiaTheme || a.FontCSTheme != b.FontCSTheme ||
 		a.EmphasisMark != b.EmphasisMark || math.Abs(a.CharSpacing-b.CharSpacing) > 0.01 || a.CharScaleX != b.CharScaleX ||
 		a.Position != b.Position || a.Kern != b.Kern || a.FitText != b.FitText || a.FitTextID != b.FitTextID ||
 		a.Caps != b.Caps || a.SmallCaps != b.SmallCaps || a.Hidden != b.Hidden || a.WebHidden != b.WebHidden ||
@@ -3329,7 +3329,7 @@ func CombineWordDocuments(ctx context.Context, base, ours, theirs *WordDocument,
 // 入参: a 块A, b 块B
 // 返回: bool 格式是否有差异
 func docxBlockFormatChanged(a, b WordBlock) bool {
-	if a.Kind != b.Kind {
+	if docxNormalizeBlockKind(a) != docxNormalizeBlockKind(b) {
 		return true
 	}
 	if a.Paragraph != nil && b.Paragraph != nil {
@@ -4478,11 +4478,11 @@ func (r *WordRun) SetFontFamily(family string) *WordRun {
 	}
 	r.FontFamily = family
 	r.FontASCII = family
-	r.FontHANSI = family
+	r.FontHighANSI = family
 	r.FontEastAsia = family
 	r.FontCS = family
 	r.FontASCIITheme = ""
-	r.FontHANSITheme = ""
+	r.FontHighANSITheme = ""
 	r.FontEastAsiaTheme = ""
 	r.FontCSTheme = ""
 	r.directFontAscii = true
@@ -4691,11 +4691,11 @@ func (r *WordRun) ClearFormatting() *WordRun {
 	r.UnderlineStyle = ""
 	r.UnderlineColor = nil
 	r.FontASCII = ""
-	r.FontHANSI = ""
+	r.FontHighANSI = ""
 	r.FontEastAsia = ""
 	r.FontCS = ""
 	r.FontASCIITheme = ""
-	r.FontHANSITheme = ""
+	r.FontHighANSITheme = ""
 	r.FontEastAsiaTheme = ""
 	r.FontCSTheme = ""
 	r.EmphasisMark = ""
@@ -6058,9 +6058,22 @@ func (f *WordField) SetDirty(dirty bool) {
 }
 
 // Update 求值并刷新当前单个WordField结果（锁定域直接跳过，刷新后清除Dirty标志）
-// 入参: opts 可选布局ReadOption
+// 入参: opts 可选布局ReaderOption
 // 返回: error 空指针或刷新错误
-func (f *WordField) Update(opts ...ReadOption) error {
+func (f *WordField) Update(opts ...ReaderOption) error {
+	return f.UpdateContext(context.Background(), opts...)
+}
+
+// UpdateContext 携带上下文求值并刷新当前单个WordField结果（锁定域直接跳过，刷新后清除Dirty标志）
+// 入参: ctx 控制取消或超时的上下文, opts 可选布局ReaderOption
+// 返回: error 空指针、取消或刷新错误
+func (f *WordField) UpdateContext(ctx context.Context, opts ...ReaderOption) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if f == nil || f.Run == nil {
 		return ErrNilArgument
 	}
@@ -6193,7 +6206,7 @@ func (f *WordField) Update(opts ...ReadOption) error {
 	if f.Doc != nil {
 		tmpDoc := docxCloneDocument(f.Doc)
 		cloneRun, clonePara, runIdx := docxFindRunInClone(f.Doc, tmpDoc, f.Run)
-		if err := tmpDoc.UpdateFields(opts...); err != nil {
+		if err := tmpDoc.UpdateFieldsContext(ctx, opts...); err != nil {
 			return err
 		}
 		if clonePara != nil && runIdx >= 0 && runIdx < len(clonePara.Runs) {
@@ -8236,7 +8249,6 @@ func (d *WordDocument) Paragraphs() []*WordParagraph {
 // Tables 返回整份文档中所有表格指针的快捷索引切片
 // 返回: []*WordTable 表格指针切片
 func (d *WordDocument) Tables() []*WordTable {
-	docxBindTableOwners(d)
 	var out []*WordTable
 	d.Walk(func(node WordNode) bool {
 		if node.Kind == "table" && node.Table != nil {
@@ -8493,6 +8505,259 @@ func (d *WordDocument) SetTableCellFormat(tbl *WordTable, row, col int, fn func(
 	fn(cell)
 	author, date := docxDefaultRevisionAuthor(d)
 	cell.Revision = &WordRevision{Type: "tcPrChange", ID: docxNextRevisionID(d), Author: author, Date: date, PrevCell: &prev}
+	return nil
+}
+
+// InsertTableRow 在表格指定索引处插入一行（开启TrackRevisions时自动标记w:ins行及单元格修订）
+// 入参: tbl 目标表格指针, idx 插入位置行索引, row 待插入表格行
+// 返回: error 参数或越界错误
+func (d *WordDocument) InsertTableRow(tbl *WordTable, idx int, row WordTableRow) error {
+	if d == nil || tbl == nil {
+		return ErrNilArgument
+	}
+	if err := tbl.InsertRow(idx, row); err != nil {
+		return err
+	}
+	if d.TrackRevisions && idx >= 0 && idx < len(tbl.Rows) {
+		author, date := docxDefaultRevisionAuthor(d)
+		nextID := docxNextRevisionID(d)
+		insID := nextID
+		nextID++
+		tbl.Rows[idx].Revision = &WordRevision{Type: "ins", ID: insID, Author: author, Date: date}
+		for ci := range tbl.Rows[idx].Cells {
+			for bi := range tbl.Rows[idx].Cells[ci].Blocks {
+				docxMarkBlockRevision(&tbl.Rows[idx].Cells[ci].Blocks[bi], "ins", author, date, &nextID)
+			}
+		}
+	}
+	d.SDTs = docxCollectAllSDTs(d)
+	return nil
+}
+
+// DeleteTableRow 删除表格指定索引的行（开启TrackRevisions时保留行并标记w:del修订，物理删除后刷新SDT索引）
+// 入参: tbl 目标表格指针, idx 待删除行索引
+// 返回: error 参数或越界错误
+func (d *WordDocument) DeleteTableRow(tbl *WordTable, idx int) error {
+	if d == nil || tbl == nil {
+		return ErrNilArgument
+	}
+	if idx < 0 || idx >= len(tbl.Rows) {
+		return fmt.Errorf("%w: row index %d out of range [0,%d)", ErrOutOfRange, idx, len(tbl.Rows))
+	}
+	if d.TrackRevisions {
+		author, date := docxDefaultRevisionAuthor(d)
+		nextID := docxNextRevisionID(d)
+		delID := nextID
+		nextID++
+		tbl.Rows[idx].Revision = &WordRevision{Type: "del", ID: delID, Author: author, Date: date}
+		for ci := range tbl.Rows[idx].Cells {
+			for bi := range tbl.Rows[idx].Cells[ci].Blocks {
+				docxMarkBlockRevision(&tbl.Rows[idx].Cells[ci].Blocks[bi], "del", author, date, &nextID)
+			}
+		}
+		return nil
+	}
+	if err := tbl.DeleteRow(idx); err != nil {
+		return err
+	}
+	d.SDTs = docxCollectAllSDTs(d)
+	return nil
+}
+
+// InsertTableCol 在表格指定网格列位置插入新列（开启TrackRevisions时记录tblGridChange与cellIns修订）
+// 入参: tbl 目标表格指针, idx 插入位置列索引, widthPt 新列宽度（单位pt）
+// 返回: error 参数或越界错误
+func (d *WordDocument) InsertTableCol(tbl *WordTable, idx int, widthPt float64) error {
+	if d == nil || tbl == nil {
+		return ErrNilArgument
+	}
+	numCols := len(tbl.ColWidths)
+	for _, row := range tbl.Rows {
+		c := row.GridBefore + row.GridAfter
+		for _, cell := range row.Cells {
+			c += max(cell.ColSpan, 1)
+		}
+		if c > numCols {
+			numCols = c
+		}
+	}
+	prevCols := append([]float64(nil), tbl.ColWidths...)
+	if len(prevCols) < numCols {
+		fillW := widthPt
+		if fillW <= 0 {
+			fillW = 72.0
+		}
+		for len(prevCols) < numCols {
+			prevCols = append(prevCols, fillW)
+		}
+	}
+	if err := tbl.InsertCol(idx, widthPt); err != nil {
+		return err
+	}
+	if d.TrackRevisions {
+		author, date := docxDefaultRevisionAuthor(d)
+		nextID := docxNextRevisionID(d)
+		gridID := nextID
+		nextID++
+		tbl.GridRevision = &WordRevision{Type: "tblGridChange", ID: gridID, Author: author, Date: date, PrevGridCols: prevCols}
+		for ri := range tbl.Rows {
+			col := tbl.Rows[ri].GridBefore
+			for ci := range tbl.Rows[ri].Cells {
+				sp := max(tbl.Rows[ri].Cells[ci].ColSpan, 1)
+				if col == idx && sp == 1 {
+					cellID := nextID
+					nextID++
+					tbl.Rows[ri].Cells[ci].CellRevision = &WordRevision{Type: "cellIns", ID: cellID, Author: author, Date: date}
+					break
+				}
+				col += sp
+			}
+		}
+	}
+	d.SDTs = docxCollectAllSDTs(d)
+	return nil
+}
+
+// DeleteTableCol 删除表格指定网格列（开启TrackRevisions时记录tblGridChange、收缩列宽并保护跨列合并格未删内容，仅剩单列返回ErrInvalidArgument）
+// 入参: tbl 目标表格指针, idx 待删除列索引
+// 返回: error 参数、越界或非法单列删除错误
+func (d *WordDocument) DeleteTableCol(tbl *WordTable, idx int) error {
+	if d == nil || tbl == nil {
+		return ErrNilArgument
+	}
+	numCols := len(tbl.ColWidths)
+	for _, row := range tbl.Rows {
+		c := row.GridBefore + row.GridAfter
+		for _, cell := range row.Cells {
+			c += max(cell.ColSpan, 1)
+		}
+		if c > numCols {
+			numCols = c
+		}
+	}
+	if idx < 0 || idx >= numCols {
+		return fmt.Errorf("%w: col index %d out of range [0,%d)", ErrOutOfRange, idx, numCols)
+	}
+	if numCols <= 1 {
+		return fmt.Errorf("%w: cannot delete the only column", ErrInvalidArgument)
+	}
+	if d.TrackRevisions {
+		author, date := docxDefaultRevisionAuthor(d)
+		nextID := docxNextRevisionID(d)
+		gridID := nextID
+		nextID++
+		prevCols := append([]float64(nil), tbl.ColWidths...)
+		if len(prevCols) < numCols {
+			fillW := 72.0
+			for _, cw := range prevCols {
+				if cw > 0 {
+					fillW = cw
+					break
+				}
+			}
+			for len(prevCols) < numCols {
+				prevCols = append(prevCols, fillW)
+			}
+		}
+		newCols := make([]float64, 0, len(prevCols)-1)
+		newCols = append(newCols, prevCols[:idx]...)
+		newCols = append(newCols, prevCols[idx+1:]...)
+		tbl.ColWidths = newCols
+		tbl.GridRevision = &WordRevision{Type: "tblGridChange", ID: gridID, Author: author, Date: date, PrevGridCols: prevCols}
+		for ri := range tbl.Rows {
+			row := &tbl.Rows[ri]
+			if idx < row.GridBefore {
+				prevRow := *docxCloneTableRow(row)
+				prevRow.Cells = nil
+				prevRow.Revision = nil
+				row.GridBefore--
+				rowID := nextID
+				nextID++
+				row.Revision = &WordRevision{Type: "trPrChange", ID: rowID, Author: author, Date: date, PrevRow: &prevRow}
+				continue
+			}
+			col := row.GridBefore
+			matched := false
+			for ci := range row.Cells {
+				sp := max(row.Cells[ci].ColSpan, 1)
+				if idx >= col && idx < col+sp {
+					matched = true
+					cellID := nextID
+					nextID++
+					if sp > 1 {
+						var prevCell WordTableCell
+						if row.Cells[ci].Revision != nil && strings.EqualFold(row.Cells[ci].Revision.Type, "tcPrChange") && row.Cells[ci].Revision.PrevCell != nil {
+							prevCell = docxCloneTableCell(*row.Cells[ci].Revision.PrevCell)
+							if prevCell.ColSpan < sp {
+								prevCell.ColSpan = sp
+							}
+						} else {
+							prevCell = docxCloneTableCell(row.Cells[ci])
+							prevCell.Blocks = nil
+							prevCell.Revision = nil
+							prevCell.ColSpan = sp
+						}
+						row.Cells[ci].ColSpan = sp - 1
+						if row.Cells[ci].Width > 0 && idx < len(prevCols) && row.Cells[ci].Width > prevCols[idx] {
+							row.Cells[ci].Width -= prevCols[idx]
+						} else {
+							row.Cells[ci].Width = 0
+						}
+						row.Cells[ci].Revision = &WordRevision{Type: "tcPrChange", ID: cellID, Author: author, Date: date, PrevCell: &prevCell}
+					} else {
+						row.Cells[ci].CellRevision = &WordRevision{Type: "cellDel", ID: cellID, Author: author, Date: date}
+						for bi := range row.Cells[ci].Blocks {
+							docxMarkBlockRevision(&row.Cells[ci].Blocks[bi], "del", author, date, &nextID)
+						}
+					}
+					break
+				}
+				col += sp
+			}
+			if !matched && row.GridAfter > 0 {
+				prevRow := *docxCloneTableRow(row)
+				prevRow.Cells = nil
+				prevRow.Revision = nil
+				row.GridAfter--
+				rowID := nextID
+				nextID++
+				row.Revision = &WordRevision{Type: "trPrChange", ID: rowID, Author: author, Date: date, PrevRow: &prevRow}
+			}
+		}
+		tbl.sharedHBorders = nil
+		tbl.sharedVBorders = nil
+		docxComputeTableRowSpans(tbl)
+		return nil
+	}
+	if err := tbl.DeleteCol(idx); err != nil {
+		return err
+	}
+	d.SDTs = docxCollectAllSDTs(d)
+	return nil
+}
+
+// SetTableCellText 设置表格逻辑坐标(row,col)单元格文本（开启TrackRevisions时自动生成w:del/w:ins修订并刷新SDT索引）
+// 入参: tbl 目标表格指针, row 逻辑行索引, col 逻辑列索引, text 目标文本内容
+// 返回: error 参数或越界错误
+func (d *WordDocument) SetTableCellText(tbl *WordTable, row, col int, text string) error {
+	if d == nil || tbl == nil {
+		return ErrNilArgument
+	}
+	if d.TrackRevisions {
+		rg, err := d.TableCellRange(tbl, row, col, row, col)
+		if err != nil {
+			return err
+		}
+		if err := rg.SetText(text); err != nil {
+			return err
+		}
+		d.SDTs = docxCollectAllSDTs(d)
+		return nil
+	}
+	if err := tbl.SetCellText(row, col, text); err != nil {
+		return err
+	}
+	d.SDTs = docxCollectAllSDTs(d)
 	return nil
 }
 
@@ -9136,8 +9401,8 @@ func (d *WordDocument) ResolveEffectiveStyle(para *WordParagraph, run *WordRun) 
 		if src.FontASCII != "" {
 			dst.FontASCII = src.FontASCII
 		}
-		if src.FontHANSI != "" {
-			dst.FontHANSI = src.FontHANSI
+		if src.FontHighANSI != "" {
+			dst.FontHighANSI = src.FontHighANSI
 		}
 		if src.FontEastAsia != "" {
 			dst.FontEastAsia = src.FontEastAsia
@@ -9402,6 +9667,41 @@ func (d *WordDocument) DeleteSDT(tag string, keepContent bool) int {
 	var processRuns func(runs []WordRun) []WordRun
 	var processBlocks func(blks []WordBlock) []WordBlock
 	var processShape func(sh *WordShape)
+	var flattenBlocksToRuns func(blks []WordBlock) []WordRun
+	keptEmptyOuter := make(map[*WordSDT]bool)
+	flattenBlocksToRuns = func(blks []WordBlock) []WordRun {
+		var flat []WordRun
+		for _, b := range blks {
+			switch docxNormalizeBlockKind(b) {
+			case "paragraph":
+				if b.Paragraph != nil {
+					if b.Paragraph.MathPara != nil {
+						for _, im := range docxDemoteMathParaToInline(b.Paragraph.MathPara) {
+							flat = append(flat, WordRun{Math: im})
+						}
+					}
+					flat = append(flat, b.Paragraph.Runs...)
+				}
+			case "sdt":
+				if b.SDT != nil {
+					flat = append(flat, WordRun{SDT: b.SDT})
+				}
+			case "table":
+				if b.Table != nil {
+					for ri := range b.Table.Rows {
+						for ci := range b.Table.Rows[ri].Cells {
+							flat = append(flat, flattenBlocksToRuns(b.Table.Rows[ri].Cells[ci].Blocks)...)
+						}
+					}
+				}
+			case "altChunk":
+				if b.AltChunk != nil {
+					flat = append(flat, flattenBlocksToRuns(b.AltChunk.Blocks)...)
+				}
+			}
+		}
+		return flat
+	}
 	processShape = func(sh *WordShape) {
 		if sh == nil {
 			return
@@ -9417,15 +9717,42 @@ func (d *WordDocument) DeleteSDT(tag string, keepContent bool) int {
 		out := make([]WordRun, 0, len(runs))
 		for _, r := range runs {
 			if r.SDT != nil {
-				if strings.EqualFold(strings.TrimSpace(r.SDT.Tag), want) {
-					removed++
-					if keepContent {
-						out = append(out, processRuns(r.SDT.Runs)...)
+				head := r.SDT
+				newSDT, hit := stripChain(head)
+				if hit {
+					if !keepContent {
+						if newSDT == nil {
+							continue
+						}
+						if keptEmptyOuter[newSDT] {
+							continue
+						}
+						keptEmptyOuter[newSDT] = true
+						r.SDT = newSDT
+						out = append(out, r)
+						continue
 					}
-					continue
+					subRuns := processRuns(head.Runs)
+					subBlocks := processBlocks(head.Blocks)
+					if newSDT == nil {
+						out = append(out, subRuns...)
+						if len(subBlocks) > 0 {
+							out = append(out, flattenBlocksToRuns(subBlocks)...)
+						}
+						continue
+					}
+					if newSDT == head {
+						newSDT.Runs = subRuns
+						newSDT.Blocks = subBlocks
+					} else {
+						newSDT.Runs = append(newSDT.Runs, subRuns...)
+						newSDT.Blocks = append(newSDT.Blocks, subBlocks...)
+					}
+					r.SDT = newSDT
+				} else {
+					r.SDT.Runs = processRuns(r.SDT.Runs)
+					r.SDT.Blocks = processBlocks(r.SDT.Blocks)
 				}
-				r.SDT.Runs = processRuns(r.SDT.Runs)
-				r.SDT.Blocks = processBlocks(r.SDT.Blocks)
 			}
 			if r.Shape != nil {
 				processShape(r.Shape)
@@ -9439,6 +9766,12 @@ func (d *WordDocument) DeleteSDT(tag string, keepContent bool) int {
 				r.Ruby.Base = processRuns(r.Ruby.Base)
 				r.Ruby.RubyText = processRuns(r.Ruby.RubyText)
 			}
+			if len(r.IfTrueRuns) > 0 {
+				r.IfTrueRuns = processRuns(r.IfTrueRuns)
+			}
+			if len(r.IfFalseRuns) > 0 {
+				r.IfFalseRuns = processRuns(r.IfFalseRuns)
+			}
 			out = append(out, r)
 		}
 		return out
@@ -9449,11 +9782,39 @@ func (d *WordDocument) DeleteSDT(tag string, keepContent bool) int {
 			switch docxNormalizeBlockKind(blk) {
 			case "sdt":
 				if blk.SDT != nil {
-					if strings.EqualFold(strings.TrimSpace(blk.SDT.Tag), want) {
-						removed++
-						if keepContent {
-							out = append(out, processBlocks(blk.SDT.Blocks)...)
+					head := blk.SDT
+					newSDT, hit := stripChain(head)
+					if hit {
+						if !keepContent {
+							if newSDT == nil {
+								continue
+							}
+							if keptEmptyOuter[newSDT] {
+								continue
+							}
+							keptEmptyOuter[newSDT] = true
+							blk.SDT = newSDT
+							out = append(out, blk)
+							continue
 						}
+						subBlocks := processBlocks(head.Blocks)
+						subRuns := processRuns(head.Runs)
+						if newSDT == nil {
+							out = append(out, subBlocks...)
+							if len(subRuns) > 0 {
+								out = append(out, WordBlock{Kind: "paragraph", Paragraph: &WordParagraph{Runs: subRuns}})
+							}
+							continue
+						}
+						if newSDT == head {
+							newSDT.Blocks = subBlocks
+							newSDT.Runs = subRuns
+						} else {
+							newSDT.Blocks = append(newSDT.Blocks, subBlocks...)
+							newSDT.Runs = append(newSDT.Runs, subRuns...)
+						}
+						blk.SDT = newSDT
+						out = append(out, blk)
 						continue
 					}
 					blk.SDT.Blocks = processBlocks(blk.SDT.Blocks)
@@ -9467,18 +9828,101 @@ func (d *WordDocument) DeleteSDT(tag string, keepContent bool) int {
 				}
 			case "table":
 				if blk.Table != nil {
+					tbl := blk.Table
+					dropRows := make([]bool, len(tbl.Rows))
 					rowDropped := false
-					keptRows := make([]WordTableRow, 0, len(blk.Table.Rows))
-					for ri := range blk.Table.Rows {
-						row := blk.Table.Rows[ri]
-						if row.SDT != nil {
-							newSDT, hit := stripChain(row.SDT)
+					for ri := range tbl.Rows {
+						if tbl.Rows[ri].SDT != nil {
+							newSDT, hit := stripChain(tbl.Rows[ri].SDT)
 							if hit && !keepContent {
+								dropRows[ri] = true
 								rowDropped = true
 								continue
 							}
-							row.SDT = newSDT
+							tbl.Rows[ri].SDT = newSDT
 						}
+					}
+					if rowDropped {
+						findCellAtCol := func(r *WordTableRow, targetCol int) *WordTableCell {
+							col := r.GridBefore
+							for ci := range r.Cells {
+								sp := max(r.Cells[ci].ColSpan, 1)
+								if col == targetCol {
+									return &r.Cells[ci]
+								}
+								col += sp
+							}
+							return nil
+						}
+						for ri := range tbl.Rows {
+							if !dropRows[ri] {
+								continue
+							}
+							nextKept := -1
+							for nr := ri + 1; nr < len(tbl.Rows); nr++ {
+								if !dropRows[nr] {
+									nextKept = nr
+									break
+								}
+							}
+							if nextKept < 0 {
+								continue
+							}
+							col := tbl.Rows[ri].GridBefore
+							for ci := range tbl.Rows[ri].Cells {
+								c := &tbl.Rows[ri].Cells[ci]
+								span := max(c.ColSpan, 1)
+								if !c.VMergeContinue {
+									contChain := true
+									for mr := ri + 1; mr <= nextKept; mr++ {
+										mc := findCellAtCol(&tbl.Rows[mr], col)
+										if mc == nil || !mc.VMergeContinue {
+											contChain = false
+											break
+										}
+									}
+									if contChain {
+										nc := findCellAtCol(&tbl.Rows[nextKept], col)
+										if nc != nil {
+											nc.VMergeContinue = false
+											if !docxBlocksHasEffectiveContent(nc.Blocks) && docxBlocksHasEffectiveContent(c.Blocks) {
+												nc.Blocks = docxCloneBlocks(c.Blocks)
+											}
+											if nc.Shading == nil && c.Shading != nil {
+												nc.Shading = cloneColorPtr(c.Shading)
+											}
+											if nc.ShadingPaint == nil && c.ShadingPaint != nil {
+												nc.ShadingPaint = cloneScenePaintPtr(c.ShadingPaint)
+											}
+											if nc.VerticalAlign == "" {
+												nc.VerticalAlign = c.VerticalAlign
+											}
+											if nc.TextDirection == "" {
+												nc.TextDirection = c.TextDirection
+											}
+											if nc.Width == 0 && c.Width > 0 {
+												nc.Width = c.Width
+												nc.WidthType = c.WidthType
+											}
+											if nc.WidthPct == 0 && c.WidthPct > 0 {
+												nc.WidthPct = c.WidthPct
+											}
+											if nc.ColSpan <= 0 && c.ColSpan > 1 {
+												nc.ColSpan = c.ColSpan
+											}
+										}
+									}
+								}
+								col += span
+							}
+						}
+					}
+					keptRows := make([]WordTableRow, 0, len(tbl.Rows))
+					for ri := range tbl.Rows {
+						if dropRows[ri] {
+							continue
+						}
+						row := tbl.Rows[ri]
 						for ci := range row.Cells {
 							cell := &row.Cells[ci]
 							if cell.SDT != nil {
@@ -9493,11 +9937,15 @@ func (d *WordDocument) DeleteSDT(tag string, keepContent bool) int {
 						}
 						keptRows = append(keptRows, row)
 					}
-					blk.Table.Rows = keptRows
+					tbl.Rows = keptRows
+					if rowDropped && len(tbl.Rows) == 0 {
+						continue
+					}
 					if rowDropped {
-						blk.Table.sharedHBorders = nil
-						blk.Table.sharedVBorders = nil
-						docxComputeTableRowSpans(blk.Table)
+						tbl.sharedHBorders = nil
+						tbl.sharedVBorders = nil
+						docxCleanOrphanTableVMerge(tbl)
+						docxComputeTableRowSpans(tbl)
 					}
 				}
 			case "altChunk":
@@ -11454,16 +11902,16 @@ func (d *WordDocument) AppendDocumentWithOptions(other *WordDocument, opts WordA
 }
 
 // SplitByPages 基于真实排版引擎页码映射按1基闭区间列表[startPage,endPage]拆分文档，ranges为空时按1..N逐页拆分
-// 入参: ranges 1基页码闭区间切片（空时按1..N逐页拆分）, opts 可选布局ReadOption
+// 入参: ranges 1基页码闭区间切片（空时按1..N逐页拆分）, opts 可选布局ReaderOption
 // 返回: []*WordDocument 拆分生成的独立文档切片, error 空文档、越界或布局错误
-func (d *WordDocument) SplitByPages(ranges [][2]int, opts ...ReadOption) ([]*WordDocument, error) {
+func (d *WordDocument) SplitByPages(ranges [][2]int, opts ...ReaderOption) ([]*WordDocument, error) {
 	return d.SplitByPagesContext(context.Background(), ranges, opts...)
 }
 
 // SplitByPagesContext 携带上下文按1基闭区间列表[startPage,endPage]拆分文档，ranges为空时按1..N逐页拆分并保留LinkToPrevious页眉页脚继承
-// 入参: ctx 取消上下文（nil采用Background）, ranges 1基页码闭区间切片（空时按1..N逐页拆分）, opts 可选布局ReadOption
+// 入参: ctx 取消上下文（nil采用Background）, ranges 1基页码闭区间切片（空时按1..N逐页拆分）, opts 可选布局ReaderOption
 // 返回: []*WordDocument 拆分生成的独立文档切片, error 空文档、取消、越界或布局错误
-func (d *WordDocument) SplitByPagesContext(ctx context.Context, ranges [][2]int, opts ...ReadOption) ([]*WordDocument, error) {
+func (d *WordDocument) SplitByPagesContext(ctx context.Context, ranges [][2]int, opts ...ReaderOption) ([]*WordDocument, error) {
 	if d == nil {
 		return nil, ErrNilArgument
 	}
@@ -11518,7 +11966,7 @@ func (d *WordDocument) SplitByPagesContext(ctx context.Context, ranges [][2]int,
 			}
 		}
 	}
-	layoutOpts := make([]ReadOption, 0, len(opts)+1)
+	layoutOpts := make([]ReaderOption, 0, len(opts)+1)
 	layoutOpts = append(layoutOpts, opts...)
 	layoutOpts = append(layoutOpts, WithSceneOutlineMode(SceneOutlineSkip))
 	scenes, bms, err := probe.layoutScenesAndBookmarks(ctx, layoutOpts...)
@@ -11790,11 +12238,9 @@ func (d *WordDocument) InsertTableBefore(target *WordTable, tbl WordTable) (*Wor
 		return nil, ErrNilArgument
 	}
 	cp := docxCloneTable(&tbl)
-	cp.owner = d
 	if docxWalkAllDocBlockSlices(d, func(blks *[]WordBlock) bool {
 		return docxInsertTableRelative(blks, target, cp, false)
 	}) {
-		docxBindTableOwners(d)
 		return cp, nil
 	}
 	return nil, fmt.Errorf("%w: target table", ErrNotFound)
@@ -11808,11 +12254,9 @@ func (d *WordDocument) InsertTableAfter(target *WordTable, tbl WordTable) (*Word
 		return nil, ErrNilArgument
 	}
 	cp := docxCloneTable(&tbl)
-	cp.owner = d
 	if docxWalkAllDocBlockSlices(d, func(blks *[]WordBlock) bool {
 		return docxInsertTableRelative(blks, target, cp, true)
 	}) {
-		docxBindTableOwners(d)
 		return cp, nil
 	}
 	return nil, fmt.Errorf("%w: target table", ErrNotFound)

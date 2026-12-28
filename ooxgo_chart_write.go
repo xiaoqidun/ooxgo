@@ -160,7 +160,7 @@ var chartEmptyStructFingerprint = chartStructFingerprint(&Chart{})
 type ChartType string
 
 // ChartManualLayout 表示绘图区、标题或图例的归一化手动布局矩形
-// X与Y为相对图表左上角的归一化偏移比例，W与H为归一化宽高比例
+// X与Y为相对图表左上角的归一化偏移比例，Width与Height为归一化宽高比例
 type ChartManualLayout struct {
 	X      float64
 	Y      float64
@@ -190,7 +190,7 @@ type ChartUpDownBars struct {
 }
 
 // ChartErrorBars 表示数据系列的误差线方向、正负模式、取值方式与描边样式
-// Dir取"x"/"y"，BarType取"both"/"plus"/"minus"，ValType取"cust"/"fixedVal"/"percentage"/"stdDev"/"stdErr"
+// Direction取"x"/"y"，BarType取"both"/"plus"/"minus"，ValueType取"cust"/"fixedVal"/"percentage"/"stdDev"/"stdErr"
 type ChartErrorBars struct {
 	Direction    string
 	BarType      string
@@ -5936,7 +5936,7 @@ func chartPaintEqual(a, b *ScenePaint) bool {
 	rotEq := (a.RotateWithShape == nil && b.RotateWithShape == nil) || (a.RotateWithShape != nil && b.RotateWithShape != nil && *a.RotateWithShape == *b.RotateWithShape)
 	homEq := (a.Homography == nil && b.Homography == nil) || (a.Homography != nil && b.Homography != nil && *a.Homography == *b.Homography)
 	effEq := (a.ImageEffects == nil && b.ImageEffects == nil) || (a.ImageEffects != nil && b.ImageEffects != nil && len(a.ImageEffects.Ops) == len(b.ImageEffects.Ops))
-	return a.Kind == b.Kind && a.Color == b.Color && a.BackgroundColor == b.BackgroundColor && a.Start == b.Start && a.End == b.End && a.StartRadius == b.StartRadius && a.Radius == b.Radius && a.StartAngle == b.StartAngle && a.EndAngle == b.EndAngle && a.Spread == b.Spread && chartGradStopsEqual(a.Stops, b.Stops) && a.Bounds == b.Bounds && a.FillToRect == b.FillToRect && a.TileRect == b.TileRect && a.GradFlip == b.GradFlip && a.PathType == b.PathType && a.Pattern == b.Pattern && bytes.Equal(a.ImageData, b.ImageData) && a.ImageFormat == b.ImageFormat && a.Tile == b.Tile && a.TileScaleX == b.TileScaleX && a.TileScaleY == b.TileScaleY && a.TileOffsetX == b.TileOffsetX && a.TileOffsetY == b.TileOffsetY && a.TileFlip == b.TileFlip && a.TileAlign == b.TileAlign && a.Crop == b.Crop && rotEq && homEq && effEq
+	return a.Kind == b.Kind && a.Color == b.Color && a.BackgroundColor == b.BackgroundColor && a.Start == b.Start && a.End == b.End && a.StartRadius == b.StartRadius && a.Radius == b.Radius && a.StartAngle == b.StartAngle && a.EndAngle == b.EndAngle && a.Spread == b.Spread && chartGradStopsEqual(a.Stops, b.Stops) && a.Bounds == b.Bounds && a.FillToRect == b.FillToRect && a.TileRect == b.TileRect && a.GradientFlip == b.GradientFlip && a.PathType == b.PathType && a.Pattern == b.Pattern && bytes.Equal(a.ImageData, b.ImageData) && a.ImageFormat == b.ImageFormat && a.Tile == b.Tile && a.TileScaleX == b.TileScaleX && a.TileScaleY == b.TileScaleY && a.TileOffsetX == b.TileOffsetX && a.TileOffsetY == b.TileOffsetY && a.TileFlip == b.TileFlip && a.TileAlign == b.TileAlign && a.Crop == b.Crop && rotEq && homEq && effEq
 }
 
 // chartFlattenCategoryLevels 将多级分类切片展平为经典图表可读的单级分类标签切片
@@ -6253,7 +6253,7 @@ func chartHashPaint(h hash.Hash, p *ScenePaint) {
 	chartHashFloat(h, p.StartAngle)
 	chartHashFloat(h, p.EndAngle)
 	chartHashStr(h, p.PathType)
-	chartHashStr(h, p.GradFlip)
+	chartHashStr(h, p.GradientFlip)
 	chartHashInt(h, len(p.Stops))
 	for _, st := range p.Stops {
 		chartHashFloat(h, st.Offset)
@@ -7117,14 +7117,44 @@ func (c *Chart) UpdateSeriesData(index int, cats []string, vals []float64) *Char
 	if c == nil || index < 0 || index >= len(c.Series) {
 		return c
 	}
+	ser := &c.Series[index]
+	oldValLen := len(ser.Values)
+	oldCatLen := len(ser.Categories)
+	hadExtWB := len(c.ExternalWorkbook) > 0
+	isXY := chartSeriesUsesXYColumns(c.Type, ser.Type)
 	if cats != nil {
-		c.Series[index].Categories = append([]string(nil), cats...)
-		c.Series[index].CategoryLevels = nil
-		c.Series[index].CategoryFormula = ""
+		ser.Categories = append([]string(nil), cats...)
+		ser.CategoryLevels = nil
+		ser.CategoryFormula = ""
+		if ser.XFormula != "" && (hadExtWB || isXY || len(cats) != oldCatLen || (len(ser.XValues) > 0 && len(ser.XValues) != len(cats))) {
+			ser.XFormula = ""
+		}
+		if ser.BubbleFormula != "" && (hadExtWB || len(cats) != oldCatLen || (len(ser.BubbleSizes) > 0 && len(ser.BubbleSizes) != len(cats))) {
+			ser.BubbleFormula = ""
+		}
+		if isXY && len(ser.XValues) > 0 && len(ser.XValues) != len(cats) {
+			ser.XValues = nil
+		}
+		if isXY && len(ser.BubbleSizes) > 0 && len(ser.BubbleSizes) != len(cats) {
+			ser.BubbleSizes = nil
+		}
 	}
 	if vals != nil {
-		c.Series[index].Values = append([]float64(nil), vals...)
-		c.Series[index].ValueFormula = ""
+		ser.Values = append([]float64(nil), vals...)
+		ser.ValueFormula = ""
+		lenChanged := len(vals) != oldValLen
+		if ser.XFormula != "" && (hadExtWB || lenChanged || (len(ser.XValues) > 0 && len(ser.XValues) != len(vals))) {
+			ser.XFormula = ""
+		}
+		if ser.BubbleFormula != "" && (hadExtWB || lenChanged || (len(ser.BubbleSizes) > 0 && len(ser.BubbleSizes) != len(vals))) {
+			ser.BubbleFormula = ""
+		}
+		if len(ser.XValues) > 0 && len(ser.XValues) != len(vals) {
+			ser.XValues = nil
+		}
+		if len(ser.BubbleSizes) > 0 && len(ser.BubbleSizes) != len(vals) {
+			ser.BubbleSizes = nil
+		}
 	}
 	c.ExternalWorkbook = nil
 	c.RawXML = nil

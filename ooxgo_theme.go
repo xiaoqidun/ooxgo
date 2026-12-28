@@ -410,10 +410,10 @@ type ThemeFillStyle struct {
 	ColorTransforms           []ThemeColorTransform
 	BackgroundSchemeColor     string
 	BackgroundColorTransforms []ThemeColorTransform
-	GradAngle                 float64
-	GradScaled                *bool
+	GradientAngle             float64
+	GradientScaled            *bool
 	PathType                  string
-	GradStops                 []ThemeGradientStop
+	GradientStops             []ThemeGradientStop
 	Pattern                   string
 	RotateWithShape           *bool
 	RawXML                    []byte
@@ -1166,10 +1166,10 @@ func themeColorTransformsEqual(a, b []ThemeColorTransform) bool {
 // 入参: a 首个主题填充样式, b 第二个主题填充样式
 // 返回: bool 两者结构化配置是否等价
 func themeFillStyleEqual(a, b ThemeFillStyle) bool {
-	if a.Kind != b.Kind || a.SchemeColor != b.SchemeColor || a.BackgroundSchemeColor != b.BackgroundSchemeColor || a.GradAngle != b.GradAngle || a.PathType != b.PathType || a.Pattern != b.Pattern {
+	if a.Kind != b.Kind || a.SchemeColor != b.SchemeColor || a.BackgroundSchemeColor != b.BackgroundSchemeColor || a.GradientAngle != b.GradientAngle || a.PathType != b.PathType || a.Pattern != b.Pattern {
 		return false
 	}
-	if !themeBoolPtrEqual(a.GradScaled, b.GradScaled) || !themeBoolPtrEqual(a.RotateWithShape, b.RotateWithShape) {
+	if !themeBoolPtrEqual(a.GradientScaled, b.GradientScaled) || !themeBoolPtrEqual(a.RotateWithShape, b.RotateWithShape) {
 		return false
 	}
 	if !themeColorTransformsEqual(a.ColorTransforms, b.ColorTransforms) || !themeColorTransformsEqual(a.BackgroundColorTransforms, b.BackgroundColorTransforms) {
@@ -1181,11 +1181,11 @@ func themeFillStyleEqual(a, b ThemeFillStyle) bool {
 	if a.BackgroundSchemeColor == "" && !themeColorPtrEqual(a.BackgroundColor, b.BackgroundColor) {
 		return false
 	}
-	if len(a.GradStops) != len(b.GradStops) {
+	if len(a.GradientStops) != len(b.GradientStops) {
 		return false
 	}
-	for i := range a.GradStops {
-		sa, sb := a.GradStops[i], b.GradStops[i]
+	for i := range a.GradientStops {
+		sa, sb := a.GradientStops[i], b.GradientStops[i]
 		if sa.Offset != sb.Offset || sa.SchemeColor != sb.SchemeColor || !themeColorTransformsEqual(sa.ColorTransforms, sb.ColorTransforms) {
 			return false
 		}
@@ -1267,7 +1267,7 @@ func themeDrawing3DShapeEqual(a, b *Drawing3DShape) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return a.Z == b.Z && a.Material == b.Material && a.ExtrusionH == b.ExtrusionH && themeColorPtrEqual(a.ExtrusionColor, b.ExtrusionColor) && a.ContourW == b.ContourW && themeColorPtrEqual(a.ContourColor, b.ContourColor) && a.BevelTopPreset == b.BevelTopPreset && a.BevelTopW == b.BevelTopW && a.BevelTopH == b.BevelTopH && a.BevelBottomPreset == b.BevelBottomPreset && a.BevelBottomW == b.BevelBottomW && a.BevelBottomH == b.BevelBottomH
+	return a.Z == b.Z && a.Material == b.Material && a.ExtrusionHeight == b.ExtrusionHeight && themeColorPtrEqual(a.ExtrusionColor, b.ExtrusionColor) && a.ContourWidth == b.ContourWidth && themeColorPtrEqual(a.ContourColor, b.ContourColor) && a.BevelTopPreset == b.BevelTopPreset && a.BevelTopWidth == b.BevelTopWidth && a.BevelTopHeight == b.BevelTopHeight && a.BevelBottomPreset == b.BevelBottomPreset && a.BevelBottomWidth == b.BevelBottomWidth && a.BevelBottomHeight == b.BevelBottomHeight
 }
 
 // themeEffectStyleEqual 比较两个公开ThemeEffectStyle的结构化字段是否等价
@@ -1567,16 +1567,16 @@ func publicThemeFillFromDML(f dmlFill, raw []byte, td *themeData) ThemeFillStyle
 		out.Color, out.SchemeColor, out.ColorTransforms = resolveSpec(f.Color)
 	case dmlFillLinearGrad, dmlFillPathGrad:
 		out.Kind = "gradient"
-		out.GradAngle = f.GradAngle
+		out.GradientAngle = f.GradAngle
 		if f.HasGradScaled {
 			sc := f.GradScaled
-			out.GradScaled = &sc
+			out.GradientScaled = &sc
 		}
 		if f.Kind == dmlFillPathGrad {
 			out.PathType = f.PathType
 		}
 		if len(f.GradStops) > 0 {
-			out.GradStops = make([]ThemeGradientStop, len(f.GradStops))
+			out.GradientStops = make([]ThemeGradientStop, len(f.GradStops))
 			for i, gs := range f.GradStops {
 				cp, scheme, mods := resolveSpec(gs.Color)
 				st := ThemeGradientStop{
@@ -1588,7 +1588,7 @@ func publicThemeFillFromDML(f dmlFill, raw []byte, td *themeData) ThemeFillStyle
 					st.Color = *cp
 					st.HasColor = true
 				}
-				out.GradStops[i] = st
+				out.GradientStops[i] = st
 			}
 		}
 	case dmlFillPattern:
@@ -1649,15 +1649,15 @@ func dmlFillFromPublicTheme(f ThemeFillStyle) dmlFill {
 			out.PathType = f.PathType
 		} else {
 			out.Kind = dmlFillLinearGrad
-			out.GradAngle = mod360(f.GradAngle)
-			if f.GradScaled != nil {
+			out.GradAngle = mod360(f.GradientAngle)
+			if f.GradientScaled != nil {
 				out.HasGradScaled = true
-				out.GradScaled = *f.GradScaled
+				out.GradScaled = *f.GradientScaled
 			}
 		}
-		if len(f.GradStops) > 0 {
-			out.GradStops = make([]dmlGradStop, len(f.GradStops))
-			for i, gs := range f.GradStops {
+		if len(f.GradientStops) > 0 {
+			out.GradStops = make([]dmlGradStop, len(f.GradientStops))
+			for i, gs := range f.GradientStops {
 				var cPtr *gfxgo.Color
 				if gs.HasColor || !isZeroThemeColor(gs.Color) {
 					cp := gs.Color
@@ -2006,6 +2006,26 @@ func themeObjectDefaultFromPublic(od *ThemeObjectDefault) themeObjectDefault {
 	}
 }
 
+// themeObjectDefaultFromPublicWithTag 将公开*ThemeObjectDefault按目标标签转换为同步RawXML后的内部themeObjectDefault结构
+// 入参: tag 目标默认对象元素名(spDef/lnDef/txDef), od 公开对象默认样式指针
+// 返回: themeObjectDefault 内部对象默认样式
+func themeObjectDefaultFromPublicWithTag(tag string, od *ThemeObjectDefault) themeObjectDefault {
+	if od == nil {
+		return themeObjectDefault{}
+	}
+	raw := buildThemeObjectDefaultItemXML("a", tag, od)
+	if len(raw) == 0 {
+		raw = bytes.Clone(od.RawXML)
+	}
+	return themeObjectDefault{
+		ShapePropsXML: bytes.Clone(od.ShapePropsXML),
+		BodyPropsXML:  bytes.Clone(od.BodyPropsXML),
+		ListStyleXML:  bytes.Clone(od.ListStyleXML),
+		StyleRefXML:   bytes.Clone(od.StyleRefXML),
+		RawXML:        raw,
+	}
+}
+
 // themeObjectDefaultsFromPublic 将公开*ThemeObjectDefaults转换为内部themeObjectDefaults结构
 // 入参: ods 公开对象默认样式集合指针
 // 返回: themeObjectDefaults 内部对象默认样式集合
@@ -2014,9 +2034,9 @@ func themeObjectDefaultsFromPublic(ods *ThemeObjectDefaults) themeObjectDefaults
 		return themeObjectDefaults{}
 	}
 	return themeObjectDefaults{
-		SpDef: themeObjectDefaultFromPublic(ods.Shape),
-		LnDef: themeObjectDefaultFromPublic(ods.Line),
-		TxDef: themeObjectDefaultFromPublic(ods.Text),
+		SpDef: themeObjectDefaultFromPublicWithTag("spDef", ods.Shape),
+		LnDef: themeObjectDefaultFromPublicWithTag("lnDef", ods.Line),
+		TxDef: themeObjectDefaultFromPublicWithTag("txDef", ods.Text),
 	}
 }
 
@@ -2612,6 +2632,7 @@ func parseThemeObjectDefaults(sc *xmlScanner, dst *themeObjectDefaults) {
 // 入参: raw 单个默认对象定义元素原始XML
 // 返回: themeObjectDefault 解析后的对象默认样式结构
 func parseThemeObjectDefaultItem(raw []byte) themeObjectDefault {
+	raw = stripUTF8BOM(raw)
 	od := themeObjectDefault{RawXML: bytes.Clone(raw)}
 	if len(raw) == 0 {
 		return od
@@ -3810,7 +3831,7 @@ func appendThemeFillStyleXML(dst []byte, pfx string, f ThemeFillStyle) []byte {
 		dst = appendThemeTagPrefix(dst, pfx, "noFill")
 		return append(dst, `/>`...)
 	case "gradient", "lineargradient", "pathgradient":
-		if len(f.GradStops) == 0 && len(f.RawXML) > 0 {
+		if len(f.GradientStops) == 0 && len(f.RawXML) > 0 {
 			return append(dst, rewriteDrawingMLPrefix(f.RawXML, pfx)...)
 		}
 		dst = append(dst, '<')
@@ -3825,7 +3846,7 @@ func appendThemeFillStyleXML(dst []byte, pfx string, f ThemeFillStyle) []byte {
 		dst = append(dst, `><`...)
 		dst = appendThemeTagPrefix(dst, pfx, "gsLst")
 		dst = append(dst, '>')
-		for _, gs := range f.GradStops {
+		for _, gs := range f.GradientStops {
 			dst = append(dst, '<')
 			dst = appendThemeTagPrefix(dst, pfx, "gs")
 			dst = append(dst, ` pos="`...)
@@ -3854,9 +3875,9 @@ func appendThemeFillStyleXML(dst []byte, pfx string, f ThemeFillStyle) []byte {
 			dst = append(dst, '<')
 			dst = appendThemeTagPrefix(dst, pfx, "lin")
 			dst = append(dst, ` ang="`...)
-			dst = strconv.AppendInt(dst, int64(math.Round(mod360(f.GradAngle)*60000.0)), 10)
-			if f.GradScaled != nil {
-				if *f.GradScaled {
+			dst = strconv.AppendInt(dst, int64(math.Round(mod360(f.GradientAngle)*60000.0)), 10)
+			if f.GradientScaled != nil {
+				if *f.GradientScaled {
 					dst = append(dst, `" scaled="1"/>`...)
 				} else {
 					dst = append(dst, `" scaled="0"/>`...)
@@ -4139,6 +4160,61 @@ func buildThemeFmtSchemeXMLWithThemes(pfx string, fs *ThemeFormatScheme, themes 
 	return append(buf, '>')
 }
 
+// buildThemeObjectDefaultItemXML 序列化单个DrawingML默认对象(spDef/lnDef/txDef)XML片段并适配命名空间前缀
+// 入参: pfx 命名空间前缀, tag 默认对象标签本地名, od 公开单个对象默认样式指针
+// 返回: []byte 序列化后的单个对象默认样式片段
+func buildThemeObjectDefaultItemXML(pfx, tag string, od *ThemeObjectDefault) []byte {
+	if od == nil {
+		return nil
+	}
+	if len(od.ShapePropsXML) == 0 && len(od.BodyPropsXML) == 0 && len(od.ListStyleXML) == 0 && len(od.StyleRefXML) == 0 {
+		if len(od.RawXML) > 0 {
+			return rewriteDrawingMLPrefix(od.RawXML, pfx)
+		}
+		return nil
+	}
+	if len(od.RawXML) > 0 {
+		orig := parseThemeObjectDefaultItem(od.RawXML)
+		if bytes.Equal(od.ShapePropsXML, orig.ShapePropsXML) &&
+			bytes.Equal(od.BodyPropsXML, orig.BodyPropsXML) &&
+			bytes.Equal(od.ListStyleXML, orig.ListStyleXML) &&
+			bytes.Equal(od.StyleRefXML, orig.StyleRefXML) {
+			return rewriteDrawingMLPrefix(od.RawXML, pfx)
+		}
+	}
+	dst := make([]byte, 0, 128+len(od.ShapePropsXML)+len(od.BodyPropsXML)+len(od.ListStyleXML)+len(od.StyleRefXML))
+	dst = append(dst, '<')
+	dst = appendThemeTagPrefix(dst, pfx, tag)
+	dst = append(dst, '>')
+	if len(od.ShapePropsXML) > 0 {
+		dst = append(dst, rewriteDrawingMLPrefix(od.ShapePropsXML, pfx)...)
+	} else {
+		dst = append(dst, '<')
+		dst = appendThemeTagPrefix(dst, pfx, "spPr")
+		dst = append(dst, `/>`...)
+	}
+	if len(od.BodyPropsXML) > 0 {
+		dst = append(dst, rewriteDrawingMLPrefix(od.BodyPropsXML, pfx)...)
+	} else {
+		dst = append(dst, '<')
+		dst = appendThemeTagPrefix(dst, pfx, "bodyPr")
+		dst = append(dst, `/>`...)
+	}
+	if len(od.ListStyleXML) > 0 {
+		dst = append(dst, rewriteDrawingMLPrefix(od.ListStyleXML, pfx)...)
+	} else {
+		dst = append(dst, '<')
+		dst = appendThemeTagPrefix(dst, pfx, "lstStyle")
+		dst = append(dst, `/>`...)
+	}
+	if len(od.StyleRefXML) > 0 {
+		dst = append(dst, rewriteDrawingMLPrefix(od.StyleRefXML, pfx)...)
+	}
+	dst = append(dst, "</"...)
+	dst = appendThemeTagPrefix(dst, pfx, tag)
+	return append(dst, '>')
+}
+
 // buildThemeObjectDefaultsXML 序列化DrawingML <objectDefaults>对象默认样式XML片段并统一适配命名空间前缀
 // 入参: pfx 命名空间前缀, ods 公开主题对象默认样式指针
 // 返回: []byte 序列化后的objectDefaults片段
@@ -4149,63 +4225,13 @@ func buildThemeObjectDefaultsXML(pfx string, ods *ThemeObjectDefaults) []byte {
 		buf = appendThemeTagPrefix(buf, pfx, "objectDefaults")
 		return append(buf, `/>`...)
 	}
-	appendItem := func(dst []byte, tag string, od *ThemeObjectDefault) []byte {
-		if od == nil {
-			return dst
-		}
-		if len(od.ShapePropsXML) == 0 && len(od.BodyPropsXML) == 0 && len(od.ListStyleXML) == 0 && len(od.StyleRefXML) == 0 {
-			if len(od.RawXML) > 0 {
-				return append(dst, rewriteDrawingMLPrefix(od.RawXML, pfx)...)
-			}
-			return dst
-		}
-		if len(od.RawXML) > 0 {
-			orig := parseThemeObjectDefaultItem(od.RawXML)
-			if bytes.Equal(od.ShapePropsXML, orig.ShapePropsXML) &&
-				bytes.Equal(od.BodyPropsXML, orig.BodyPropsXML) &&
-				bytes.Equal(od.ListStyleXML, orig.ListStyleXML) &&
-				bytes.Equal(od.StyleRefXML, orig.StyleRefXML) {
-				return append(dst, rewriteDrawingMLPrefix(od.RawXML, pfx)...)
-			}
-		}
-		dst = append(dst, '<')
-		dst = appendThemeTagPrefix(dst, pfx, tag)
-		dst = append(dst, '>')
-		if len(od.ShapePropsXML) > 0 {
-			dst = append(dst, rewriteDrawingMLPrefix(od.ShapePropsXML, pfx)...)
-		} else {
-			dst = append(dst, '<')
-			dst = appendThemeTagPrefix(dst, pfx, "spPr")
-			dst = append(dst, `/>`...)
-		}
-		if len(od.BodyPropsXML) > 0 {
-			dst = append(dst, rewriteDrawingMLPrefix(od.BodyPropsXML, pfx)...)
-		} else {
-			dst = append(dst, '<')
-			dst = appendThemeTagPrefix(dst, pfx, "bodyPr")
-			dst = append(dst, `/>`...)
-		}
-		if len(od.ListStyleXML) > 0 {
-			dst = append(dst, rewriteDrawingMLPrefix(od.ListStyleXML, pfx)...)
-		} else {
-			dst = append(dst, '<')
-			dst = appendThemeTagPrefix(dst, pfx, "lstStyle")
-			dst = append(dst, `/>`...)
-		}
-		if len(od.StyleRefXML) > 0 {
-			dst = append(dst, rewriteDrawingMLPrefix(od.StyleRefXML, pfx)...)
-		}
-		dst = append(dst, "</"...)
-		dst = appendThemeTagPrefix(dst, pfx, tag)
-		return append(dst, '>')
-	}
 	buf := make([]byte, 0, 512)
 	buf = append(buf, '<')
 	buf = appendThemeTagPrefix(buf, pfx, "objectDefaults")
 	buf = append(buf, '>')
-	buf = appendItem(buf, "spDef", ods.Shape)
-	buf = appendItem(buf, "lnDef", ods.Line)
-	buf = appendItem(buf, "txDef", ods.Text)
+	buf = append(buf, buildThemeObjectDefaultItemXML(pfx, "spDef", ods.Shape)...)
+	buf = append(buf, buildThemeObjectDefaultItemXML(pfx, "lnDef", ods.Line)...)
+	buf = append(buf, buildThemeObjectDefaultItemXML(pfx, "txDef", ods.Text)...)
 	buf = append(buf, "</"...)
 	buf = appendThemeTagPrefix(buf, pfx, "objectDefaults")
 	return append(buf, '>')

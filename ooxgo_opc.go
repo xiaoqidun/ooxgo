@@ -356,33 +356,33 @@ type SensitivityLabel struct {
 
 // DigitalSignatureInfo 表示OPC包内单个XML-DSig/XAdES数字签名的元数据、证书链、吊销与密码学验签结果
 type DigitalSignatureInfo struct {
-	PartPath           string
-	SignatureID        string
-	Signer             string
-	Subject            string
-	Issuer             string
-	SerialNumber       string
-	NotBefore          string
-	NotAfter           string
-	SignedAt           string
-	DigestAlgorithm    string
-	SignatureAlgorithm string
-	SignedParts        []string
-	Valid              bool
-	Error              string
-	Certificate        *x509.Certificate
-	Certificates       []*x509.Certificate
-	CertChainValid     bool
-	CertVerifyError    string
-	TimestampValid     bool
-	TimestampTime      string
-	SignatureComments  string
-	SignaturePurpose   string
-	XAdESLevel         string
-	SetupID            string
-	SignatureImage     []byte
-	RevocationChecked  bool
-	RevocationErr      error `json:"-"`
+	PartPath           string              `json:"partPath"`
+	SignatureID        string              `json:"signatureId,omitempty"`
+	Signer             string              `json:"signer,omitempty"`
+	Subject            string              `json:"subject,omitempty"`
+	Issuer             string              `json:"issuer,omitempty"`
+	SerialNumber       string              `json:"serialNumber,omitempty"`
+	NotBefore          string              `json:"notBefore,omitempty"`
+	NotAfter           string              `json:"notAfter,omitempty"`
+	SignedAt           string              `json:"signedAt,omitempty"`
+	DigestAlgorithm    string              `json:"digestAlgorithm,omitempty"`
+	SignatureAlgorithm string              `json:"signatureAlgorithm,omitempty"`
+	SignedParts        []string            `json:"signedParts,omitempty"`
+	Valid              bool                `json:"valid"`
+	Error              string              `json:"error,omitempty"`
+	Certificate        *x509.Certificate   `json:"certificate,omitempty"`
+	Certificates       []*x509.Certificate `json:"certificates,omitempty"`
+	CertChainValid     bool                `json:"certChainValid"`
+	CertVerifyError    string              `json:"certVerifyError,omitempty"`
+	TimestampValid     bool                `json:"timestampValid"`
+	TimestampTime      string              `json:"timestampTime,omitempty"`
+	SignatureComments  string              `json:"signatureComments,omitempty"`
+	SignaturePurpose   string              `json:"signaturePurpose,omitempty"`
+	XAdESLevel         string              `json:"xadesLevel,omitempty"`
+	SetupID            string              `json:"setupId,omitempty"`
+	SignatureImage     []byte              `json:"signatureImage,omitempty"`
+	RevocationChecked  bool                `json:"revocationChecked"`
+	RevocationErr      error               `json:"-"`
 }
 
 // DigitalSignatureOptions 配置ECMA-376 Part 2 XML-DSig与XAdES全级别数字签名签发参数
@@ -856,18 +856,56 @@ type opcExtractedMedia struct {
 	usedBy      []string
 }
 
+// crlDistPointName 保存经规范化后的RFC 5280分布点名称标识
+type crlDistPointName struct {
+	tag int
+	key string
+}
+
+// offlineCRLResult 保存单份离线CRL经签名、扩展、分区与吊销列表评估后的结构化结果
+type offlineCRLResult struct {
+	status              string
+	isDelta             bool
+	deltaRemovedFromCRL bool
+	revokedHold         bool
+	validIssuerSig      bool
+	thisUpdate          time.Time
+	nextUpdate          time.Time
+	crlNumber           *big.Int
+	baseCRLNumber       *big.Int
+	scopeKey            string
+	dpScopeKey          string
+	err                 error
+}
+
+// offlineCRLScopeState 保存同一CA与同一分区范围内的最高有效CRL与最高失败CRL版本状态
+type offlineCRLScopeState struct {
+	hasGoodVer    bool
+	bestGoodTU    time.Time
+	bestGoodNum   *big.Int
+	hasFailVer    bool
+	latestFailTU  time.Time
+	latestFailNum *big.Int
+	latestFailErr error
+	superseded    bool
+}
+
 // Sign 对指定OPC文档包追加签发一条合规ECMA-376 Part 2 XML-DSig数字签名并写出至目标流
-// 入参: r 源OPC包随机读取器, size 源OPC包字节长度, w 目标输出流, opts 数字签名签发配置
+// 入参: r 源OPC包随机读取器, size 源OPC包字节长度, w 目标输出流, opts 数字签名签发配置, limits 可选容器安全限额配置
 // 返回: error 签发或写出错误
-func Sign(r io.ReaderAt, size int64, w io.Writer, opts DigitalSignatureOptions) error {
-	return SignContext(context.Background(), r, size, w, opts)
+func Sign(r io.ReaderAt, size int64, w io.Writer, opts DigitalSignatureOptions, limits ...ContainerLimits) error {
+	return SignContext(context.Background(), r, size, w, opts, limits...)
 }
 
 // SignContext 携带上下文对指定OPC文档包追加签发一条合规ECMA-376 Part 2 XML-DSig数字签名（支持多签名叠加）
-// 入参: ctx 取消上下文, r 源OPC包随机读取器, size 源OPC包字节长度, w 目标输出流, opts 数字签名签发配置
+// 入参: ctx 取消上下文, r 源OPC包随机读取器, size 源OPC包字节长度, w 目标输出流, opts 数字签名签发配置, limits 可选容器安全限额配置
 // 返回: error 签发、写出或取消错误
-func SignContext(ctx context.Context, r io.ReaderAt, size int64, w io.Writer, opts DigitalSignatureOptions) error {
-	return signOPCPackageWithCompressionLevel(ctx, r, size, w, opts, flate.DefaultCompression, false)
+func SignContext(ctx context.Context, r io.ReaderAt, size int64, w io.Writer, opts DigitalSignatureOptions, limits ...ContainerLimits) error {
+	var lim ContainerLimits
+	if len(limits) > 0 {
+		lim = limits[0]
+	}
+	return signOPCPackageMultiWithOptions(ctx, r, size, w, []DigitalSignatureOptions{opts}, flate.DefaultCompression, false, false, time.Time{}, lim)
 }
 
 // SignMulti 对指定OPC文档包一次性追加签发多条XML-DSig/XAdES数字签名而不破坏既有签名
@@ -881,22 +919,40 @@ func SignMulti(r io.ReaderAt, size int64, w io.Writer, sigs ...DigitalSignatureO
 // 入参: ctx 取消上下文, r 源OPC包随机读取器, size 源OPC包字节长度, w 目标输出流, sigs 待追加签发的多条签名配置
 // 返回: error 签发、写出或取消错误
 func SignMultiContext(ctx context.Context, r io.ReaderAt, size int64, w io.Writer, sigs ...DigitalSignatureOptions) error {
-	return signOPCPackageMulti(ctx, r, size, w, sigs, flate.DefaultCompression, false)
+	return SignMultiContextWithLimits(ctx, r, size, w, sigs)
+}
+
+// SignMultiWithLimits 携带容器安全限额对指定OPC文档包一次性追加签发多条XML-DSig/XAdES数字签名而不破坏既有签名
+// 入参: r 源OPC包随机读取器, size 源OPC包字节长度, w 目标输出流, sigs 待追加签发的多条签名配置列表, limits 可选容器安全限额配置
+// 返回: error 签发或写出错误
+func SignMultiWithLimits(r io.ReaderAt, size int64, w io.Writer, sigs []DigitalSignatureOptions, limits ...ContainerLimits) error {
+	return SignMultiContextWithLimits(context.Background(), r, size, w, sigs, limits...)
+}
+
+// SignMultiContextWithLimits 携带上下文与容器安全限额对指定OPC文档包一次性追加签发多条XML-DSig/XAdES数字签名而不破坏既有签名
+// 入参: ctx 取消上下文, r 源OPC包随机读取器, size 源OPC包字节长度, w 目标输出流, sigs 待追加签发的多条签名配置列表, limits 可选容器安全限额配置
+// 返回: error 签发、写出或取消错误
+func SignMultiContextWithLimits(ctx context.Context, r io.ReaderAt, size int64, w io.Writer, sigs []DigitalSignatureOptions, limits ...ContainerLimits) error {
+	var lim ContainerLimits
+	if len(limits) > 0 {
+		lim = limits[0]
+	}
+	return signOPCPackageMultiWithOptions(ctx, r, size, w, sigs, flate.DefaultCompression, false, false, time.Time{}, lim)
 }
 
 // SignBytes 对OPC文档字节切片追加签发一条XML-DSig/XAdES数字签名并返回签名后的字节切片
-// 入参: data 源OPC文档字节切片, opts 数字签名签发配置
+// 入参: data 源OPC文档字节切片, opts 数字签名签发配置, limits 可选容器安全限额配置
 // 返回: []byte 签名后的文档字节切片, error 签发或写出错误
-func SignBytes(data []byte, opts DigitalSignatureOptions) ([]byte, error) {
-	return SignBytesContext(context.Background(), data, opts)
+func SignBytes(data []byte, opts DigitalSignatureOptions, limits ...ContainerLimits) ([]byte, error) {
+	return SignBytesContext(context.Background(), data, opts, limits...)
 }
 
 // SignBytesContext 携带上下文对OPC文档字节切片追加签发一条XML-DSig/XAdES数字签名并返回签名后的字节切片
-// 入参: ctx 取消上下文, data 源OPC文档字节切片, opts 数字签名签发配置
+// 入参: ctx 取消上下文, data 源OPC文档字节切片, opts 数字签名签发配置, limits 可选容器安全限额配置
 // 返回: []byte 签名后的文档字节切片, error 签发、写出或取消错误
-func SignBytesContext(ctx context.Context, data []byte, opts DigitalSignatureOptions) ([]byte, error) {
+func SignBytesContext(ctx context.Context, data []byte, opts DigitalSignatureOptions, limits ...ContainerLimits) ([]byte, error) {
 	var out bytes.Buffer
-	if err := SignContext(ctx, bytes.NewReader(data), int64(len(data)), &out, opts); err != nil {
+	if err := SignContext(ctx, bytes.NewReader(data), int64(len(data)), &out, opts, limits...); err != nil {
 		return nil, err
 	}
 	return out.Bytes(), nil
@@ -913,8 +969,22 @@ func SignMultiBytes(data []byte, sigs ...DigitalSignatureOptions) ([]byte, error
 // 入参: ctx 取消上下文, data 源OPC文档字节切片, sigs 待追加签发的多条签名配置
 // 返回: []byte 签名后的文档字节切片, error 签发、写出或取消错误
 func SignMultiBytesContext(ctx context.Context, data []byte, sigs ...DigitalSignatureOptions) ([]byte, error) {
+	return SignMultiBytesContextWithLimits(ctx, data, sigs)
+}
+
+// SignMultiBytesWithLimits 携带容器安全限额对OPC文档字节切片一次性追加签发多条XML-DSig/XAdES数字签名而不破坏既有签名
+// 入参: data 源OPC文档字节切片, sigs 待追加签发的多条签名配置列表, limits 可选容器安全限额配置
+// 返回: []byte 签名后的文档字节切片, error 签发或写出错误
+func SignMultiBytesWithLimits(data []byte, sigs []DigitalSignatureOptions, limits ...ContainerLimits) ([]byte, error) {
+	return SignMultiBytesContextWithLimits(context.Background(), data, sigs, limits...)
+}
+
+// SignMultiBytesContextWithLimits 携带上下文与容器安全限额对OPC文档字节切片一次性追加签发多条XML-DSig/XAdES数字签名而不破坏既有签名
+// 入参: ctx 取消上下文, data 源OPC文档字节切片, sigs 待追加签发的多条签名配置列表, limits 可选容器安全限额配置
+// 返回: []byte 签名后的文档字节切片, error 签发、写出或取消错误
+func SignMultiBytesContextWithLimits(ctx context.Context, data []byte, sigs []DigitalSignatureOptions, limits ...ContainerLimits) ([]byte, error) {
 	var out bytes.Buffer
-	if err := SignMultiContext(ctx, bytes.NewReader(data), int64(len(data)), &out, sigs...); err != nil {
+	if err := SignMultiContextWithLimits(ctx, bytes.NewReader(data), int64(len(data)), &out, sigs, limits...); err != nil {
 		return nil, err
 	}
 	return out.Bytes(), nil
@@ -1498,7 +1568,11 @@ func signOPCPackageMultiWithOptions(ctx context.Context, r io.ReaderAt, size int
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return ow.writeTo(w)
+	dst := w
+	if ctx.Done() != nil {
+		dst = &cryptoCtxWriter{ctx: ctx, w: w}
+	}
+	return ow.writeTo(dst)
 }
 
 // DeleteDigitalSignatures 清除OPC文档包内全部XML-DSig数字签名部件、签名关系与签名内容类型注册
@@ -1556,6 +1630,24 @@ func DeleteDigitalSignaturesContext(ctx context.Context, r io.ReaderAt, size int
 		dst = &cryptoCtxWriter{ctx: ctx, w: w}
 	}
 	return ow.writeTo(dst)
+}
+
+// DeleteDigitalSignaturesBytes 清除OPC文档字节切片内全部XML-DSig数字签名并返回清除后的文档字节切片
+// 入参: data 源OPC文档字节切片, limits 可选容器安全限额配置
+// 返回: []byte 清除全部数字签名后的文档字节切片, error 读取或写出错误
+func DeleteDigitalSignaturesBytes(data []byte, limits ...ContainerLimits) ([]byte, error) {
+	return DeleteDigitalSignaturesBytesContext(context.Background(), data, limits...)
+}
+
+// DeleteDigitalSignaturesBytesContext 携带上下文清除OPC文档字节切片内全部XML-DSig数字签名并返回清除后的文档字节切片
+// 入参: ctx 取消上下文, data 源OPC文档字节切片, limits 可选容器安全限额配置
+// 返回: []byte 清除全部数字签名后的文档字节切片, error 读取、写出或取消错误
+func DeleteDigitalSignaturesBytesContext(ctx context.Context, data []byte, limits ...ContainerLimits) ([]byte, error) {
+	var out bytes.Buffer
+	if err := DeleteDigitalSignaturesContext(ctx, bytes.NewReader(data), int64(len(data)), &out, limits...); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
 }
 
 // extractXMLSignatureID 提取XML-DSig数字签名根元素上的Id属性值
@@ -1655,6 +1747,24 @@ func DeleteDigitalSignatureByIDContext(ctx context.Context, r io.ReaderAt, size 
 	}
 	_, err = opcPkg.WriteToContext(ctx, w)
 	return err
+}
+
+// DeleteDigitalSignatureByIDBytes 按签名ID、关系ID或部件路径从OPC文档字节切片删除单条数字签名而不破坏其余签名
+// 入参: data 源OPC文档字节切片, sigID 目标签名ID或路径, limits 可选容器安全限额配置
+// 返回: []byte 删除单条签名后的文档字节切片, error 读取、未找到或写出错误
+func DeleteDigitalSignatureByIDBytes(data []byte, sigID string, limits ...ContainerLimits) ([]byte, error) {
+	return DeleteDigitalSignatureByIDBytesContext(context.Background(), data, sigID, limits...)
+}
+
+// DeleteDigitalSignatureByIDBytesContext 携带上下文按签名ID、关系ID或部件路径从OPC文档字节切片删除单条数字签名而不破坏其余签名
+// 入参: ctx 取消上下文, data 源OPC文档字节切片, sigID 目标签名ID或路径, limits 可选容器安全限额配置
+// 返回: []byte 删除单条签名后的文档字节切片, error 读取、未找到、写出或取消错误
+func DeleteDigitalSignatureByIDBytesContext(ctx context.Context, data []byte, sigID string, limits ...ContainerLimits) ([]byte, error) {
+	var out bytes.Buffer
+	if err := DeleteDigitalSignatureByIDContext(ctx, bytes.NewReader(data), int64(len(data)), &out, sigID, limits...); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
 }
 
 // UpgradeDigitalSignature 无损升级OPC文档包中已有数字签名为XAdES-T/C/X/XL/A级别而不破坏原签名值及其他签名
@@ -2768,123 +2878,18 @@ func isSelfSignedRootCert(c *x509.Certificate) bool {
 	return c != nil && c.IsCA && bytes.Equal(c.RawIssuer, c.RawSubject) && c.CheckSignatureFrom(c) == nil
 }
 
-// evalOfflineRevocationEvidenceWithArchive 携带可选归档上限时间评估单个证书的一批CRL与OCSP离线吊销证据并执行同CA新版CRL对称覆盖校验
-// 入参: ctx 取消上下文, cert 目标证书, issuers 直接合法CA颁发者列表, certPool 辅助证书池, crls CRL列表, ocsps OCSP列表, responderCRLs 用于校验委托响应者与新版CRL覆盖的完整CRL集合, requireResponderRev 无ocsp-nocheck委托响应者是否强制要求CRL确认, at 验证锚点时间, archiveCeiling 归档证据上限时间（零值表示非归档实时校验）, maxAge 最大允许年龄
+// evalOfflineRevocationEvidenceWithArchive 携带可选归档上限时间评估单个证书的一批CRL与OCSP离线吊销证据并执行同CA同分区新版CRL对称覆盖与Delta CRL校验
+// 入参: ctx 取消上下文, cert 目标证书, issuers 直接合法CA颁发者列表, certPool 辅助证书池, crls CRL列表, ocsps OCSP列表, responderCRLs 用于校验委托响应者、Delta配对与新版CRL覆盖的完整CRL集合, requireResponderRev 无ocsp-nocheck委托响应者是否强制要求CRL确认, at 验证锚点时间, archiveCeiling 归档证据上限时间（零值表示非归档实时校验）, maxAge 最大允许年龄
 // 返回: bool 是否存在有效good证据, error 首个匹配但校验失败或损坏错误, error 明确吊销错误
 func evalOfflineRevocationEvidenceWithArchive(ctx context.Context, cert *x509.Certificate, issuers []*x509.Certificate, certPool []*x509.Certificate, crls [][]byte, ocsps [][]byte, responderCRLs [][]byte, requireResponderRev bool, at, archiveCeiling time.Time, maxAge time.Duration) (bool, error, error) {
-	hasGood := false
-	var firstErr error
+	hasGood, hardErr, deltaErr, revErr := evalOfflineCRLBatchForIssuers(ctx, cert, issuers, crls, responderCRLs, at, archiveCeiling, maxAge)
+	if revErr != nil {
+		return false, nil, revErr
+	}
 	recordErr := func(err error) {
-		if err != nil && firstErr == nil {
-			firstErr = err
+		if err != nil && hardErr == nil {
+			hardErr = err
 		}
-	}
-	upperBound := at
-	if !archiveCeiling.IsZero() {
-		upperBound = archiveCeiling
-	}
-	type issuerCRLState struct {
-		good          bool
-		bestGoodTU    time.Time
-		bestGoodNum   *big.Int
-		hasGoodVer    bool
-		latestFailTU  time.Time
-		latestFailNum *big.Int
-		latestFailErr error
-		hasFailVer    bool
-	}
-	crlStates := make([]issuerCRLState, len(issuers))
-	for _, rawCRL := range crls {
-		if err := ctx.Err(); err != nil {
-			return false, nil, err
-		}
-		evGood := false
-		var evErr error
-		allSkipped := true
-		for ii, issuer := range issuers {
-			if err := ctx.Err(); err != nil {
-				return false, nil, err
-			}
-			status, cerr := verifyOfflineCRLAt(rawCRL, cert, issuer, at, archiveCeiling, maxAge)
-			if status == "revoked" {
-				return false, nil, fmt.Errorf("%w by CRL", ErrCertRevoked)
-			}
-			if status == "skip" {
-				continue
-			}
-			allSkipped = false
-			tu, num, validSig := parseIssuerSignedCRLVersion(rawCRL, cert, issuer)
-			if status == "good" {
-				evGood = true
-				st := &crlStates[ii]
-				st.good = true
-				if validSig && (!st.hasGoodVer || crlVersionNewer(tu, num, st.bestGoodTU, st.bestGoodNum)) {
-					st.bestGoodTU = tu
-					st.bestGoodNum = num
-					st.hasGoodVer = true
-				}
-				continue
-			}
-			if evErr == nil {
-				evErr = cerr
-			}
-			if validSig && !tu.After(upperBound) {
-				st := &crlStates[ii]
-				if !st.hasFailVer || crlVersionNewer(tu, num, st.latestFailTU, st.latestFailNum) {
-					st.latestFailTU = tu
-					st.latestFailNum = num
-					st.latestFailErr = cerr
-					st.hasFailVer = true
-				}
-			}
-		}
-		if !evGood && !allSkipped {
-			recordErr(evErr)
-		}
-	}
-	for ii, issuer := range issuers {
-		st := &crlStates[ii]
-		if !st.good {
-			continue
-		}
-		for _, refCRL := range responderCRLs {
-			if len(refCRL) == 0 {
-				continue
-			}
-			if err := ctx.Err(); err != nil {
-				return false, nil, err
-			}
-			tu, num, validSig := parseIssuerSignedCRLVersion(refCRL, cert, issuer)
-			if !validSig || tu.After(upperBound) {
-				continue
-			}
-			if st.hasGoodVer && !crlVersionNewer(tu, num, st.bestGoodTU, st.bestGoodNum) {
-				continue
-			}
-			rStatus, rErr := verifyOfflineCRLAt(refCRL, cert, issuer, at, archiveCeiling, maxAge)
-			if rStatus == "revoked" {
-				return false, nil, fmt.Errorf("%w by CRL", ErrCertRevoked)
-			}
-			if rStatus == "good" || rStatus == "skip" {
-				continue
-			}
-			if !st.hasFailVer || crlVersionNewer(tu, num, st.latestFailTU, st.latestFailNum) {
-				st.latestFailTU = tu
-				st.latestFailNum = num
-				st.latestFailErr = rErr
-				st.hasFailVer = true
-			}
-		}
-		if st.hasFailVer && (!st.hasGoodVer || crlVersionNewer(st.latestFailTU, st.latestFailNum, st.bestGoodTU, st.bestGoodNum)) {
-			st.good = false
-			if st.latestFailErr != nil {
-				recordErr(st.latestFailErr)
-			} else {
-				recordErr(errors.New("newer CRL superseded older CRL"))
-			}
-			continue
-		}
-		hasGood = true
 	}
 	for _, rawOCSP := range ocsps {
 		if err := ctx.Err(); err != nil {
@@ -2927,7 +2932,13 @@ func evalOfflineRevocationEvidenceWithArchive(ctx context.Context, cert *x509.Ce
 			recordErr(evErr)
 		}
 	}
-	return hasGood, firstErr, nil
+	if hasGood {
+		return true, nil, nil
+	}
+	if hardErr != nil {
+		return false, hardErr, nil
+	}
+	return false, deltaErr, nil
 }
 
 // NewOfflineRevocationVerifier 构造可复用的RFC 5280 CRL与RFC 6960 OCSP离线吊销校验回调（覆盖叶证书与中间CA整链）
@@ -3097,7 +3108,7 @@ func NewOfflineRevocationVerifier(opts OfflineRevocationOptions) RevocationCheck
 				}
 				continue
 			}
-			if expErr != nil {
+			if expErr != nil && !(embGood && errors.Is(expErr, errDeltaCRLNotSupported)) {
 				return fmt.Errorf("%w: %w", ErrRevocationUnknown, expErr)
 			}
 			if embGood {
@@ -3173,10 +3184,309 @@ func offlineRevocationIssuerValid(cert, issuer *x509.Certificate, at time.Time) 
 	return true, ""
 }
 
-// parseOfflineCRLIDP 校验RFC 5280 IssuingDistributionPoint扩展并判断CRL作用域是否覆盖目标证书类型
-// 入参: raw IDP扩展DER字节, cert 目标证书（可为nil）
-// 返回: bool 是否覆盖目标证书类型, error 扩展结构非法或不支持的间接/部分原因IDP错误
-func parseOfflineCRLIDP(raw []byte, cert *x509.Certificate) (bool, error) {
+// canonicalizeASN1RDN 规范化RFC 5280单个RelativeDistinguishedName中的AttributeTypeAndValue集合
+// 入参: rdnBytes RDN内部字节内容
+// 返回: string 规范化RDN键, bool 语法是否合法
+func canonicalizeASN1RDN(rdnBytes []byte) (string, bool) {
+	items, ok := ocspASN1Children(rdnBytes)
+	if !ok || len(items) == 0 {
+		return "", false
+	}
+	parts := make([]string, 0, len(items))
+	for _, item := range items {
+		var atv struct {
+			Type  asn1.ObjectIdentifier
+			Value asn1.RawValue
+		}
+		rest, err := asn1.Unmarshal(item.FullBytes, &atv)
+		if err != nil || len(rest) != 0 || len(atv.Type) == 0 || len(atv.Value.FullBytes) == 0 {
+			return "", false
+		}
+		var valKey string
+		if atv.Value.Class == asn1.ClassUniversal && !atv.Value.IsCompound {
+			switch atv.Value.Tag {
+			case asn1.TagUTF8String, asn1.TagPrintableString, asn1.TagIA5String, asn1.TagT61String:
+				valKey = "s:" + strings.ToLower(strings.Join(strings.Fields(string(atv.Value.Bytes)), " "))
+			default:
+				valKey = strconv.Itoa(atv.Value.Tag) + ":" + string(atv.Value.Bytes)
+			}
+		} else {
+			valKey = "r:" + string(atv.Value.FullBytes)
+		}
+		parts = append(parts, atv.Type.String()+"="+valKey)
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, "+"), true
+}
+
+// canonicalizeASN1Name 规范化RFC 5280 DistinguishedName(RDNSequence)原始DER字节以便精确比较
+// 入参: rawSeq RDNSequence完整DER编码字节
+// 返回: string 规范化目录名键, bool 语法是否合法
+func canonicalizeASN1Name(rawSeq []byte) (string, bool) {
+	var seq asn1.RawValue
+	rest, err := asn1.Unmarshal(rawSeq, &seq)
+	if err != nil || len(rest) != 0 || seq.Class != asn1.ClassUniversal || seq.Tag != asn1.TagSequence || !seq.IsCompound {
+		return "", false
+	}
+	rdns, ok := ocspASN1Children(seq.Bytes)
+	if !ok {
+		return "", false
+	}
+	parts := make([]string, 0, len(rdns))
+	for _, rdn := range rdns {
+		if rdn.Class != asn1.ClassUniversal || rdn.Tag != asn1.TagSet || !rdn.IsCompound {
+			return "", false
+		}
+		key, rok := canonicalizeASN1RDN(rdn.Bytes)
+		if !rok {
+			return "", false
+		}
+		parts = append(parts, key)
+	}
+	return strings.Join(parts, "/"), true
+}
+
+// canonicalizeCRLGeneralName 校验并规范化RFC 5280 GeneralName以便进行分区分布点交集匹配
+// 入参: gn ASN.1 GeneralName原始值
+// 返回: crlDistPointName 规范化分布点名称, bool 语法是否合法
+func canonicalizeCRLGeneralName(gn asn1.RawValue) (crlDistPointName, bool) {
+	if gn.Class != asn1.ClassContextSpecific || gn.Tag < 0 || gn.Tag > 8 || len(gn.Bytes) == 0 {
+		return crlDistPointName{}, false
+	}
+	switch gn.Tag {
+	case 1:
+		raw := string(gn.Bytes)
+		if raw == "" || strings.IndexByte(raw, 0) >= 0 {
+			return crlDistPointName{}, false
+		}
+		if atIdx := strings.LastIndexByte(raw, '@'); atIdx >= 0 {
+			raw = raw[:atIdx+1] + strings.ToLower(raw[atIdx+1:])
+		}
+		return crlDistPointName{tag: 1, key: raw}, true
+	case 2:
+		raw := string(gn.Bytes)
+		if raw == "" || strings.IndexByte(raw, 0) >= 0 {
+			return crlDistPointName{}, false
+		}
+		return crlDistPointName{tag: 2, key: strings.ToLower(raw)}, true
+	case 4:
+		if !gn.IsCompound {
+			return crlDistPointName{}, false
+		}
+		dnKey, ok := canonicalizeASN1Name(gn.Bytes)
+		if !ok {
+			return crlDistPointName{}, false
+		}
+		return crlDistPointName{tag: 4, key: dnKey}, true
+	case 6:
+		raw := string(gn.Bytes)
+		if raw == "" || strings.IndexByte(raw, 0) >= 0 {
+			return crlDistPointName{}, false
+		}
+		key := raw
+		if u, uerr := url.Parse(raw); uerr == nil && u.Scheme != "" {
+			u.Scheme = strings.ToLower(u.Scheme)
+			u.Host = strings.ToLower(u.Host)
+			key = u.String()
+		}
+		return crlDistPointName{tag: 6, key: key}, true
+	default:
+		return crlDistPointName{tag: gn.Tag, key: string(gn.Bytes)}, true
+	}
+}
+
+// parseOfflineCRLDPName 解析RFC 5280 DistributionPointName(fullName或nameRelativeToCRLIssuer)并展开规范化名称列表
+// 入参: dpn DistributionPointName ASN.1原始值, issuerSubject 直接颁发者Subject DER字节（用于展开相对RDN）
+// 返回: []crlDistPointName 规范化分布点名称列表, error 语法非法错误
+func parseOfflineCRLDPName(dpn asn1.RawValue, issuerSubject []byte) ([]crlDistPointName, error) {
+	if dpn.Class != asn1.ClassContextSpecific || !dpn.IsCompound || len(dpn.Bytes) == 0 {
+		return nil, errors.New("invalid CRL IDP distributionPoint")
+	}
+	switch dpn.Tag {
+	case 0:
+		items, ok := ocspASN1Children(dpn.Bytes)
+		if !ok || len(items) == 0 {
+			return nil, errors.New("invalid CRL IDP distributionPoint")
+		}
+		out := make([]crlDistPointName, 0, len(items))
+		for _, item := range items {
+			gn, gok := canonicalizeCRLGeneralName(item)
+			if !gok {
+				return nil, errors.New("invalid CRL IDP distributionPoint")
+			}
+			out = append(out, gn)
+		}
+		return out, nil
+	case 1:
+		rdnKey, rok := canonicalizeASN1RDN(dpn.Bytes)
+		if !rok {
+			return nil, errors.New("invalid CRL IDP distributionPoint")
+		}
+		if len(issuerSubject) > 0 {
+			if issuerDN, iok := canonicalizeASN1Name(issuerSubject); iok {
+				fullDN := rdnKey
+				if issuerDN != "" {
+					fullDN = issuerDN + "/" + rdnKey
+				}
+				return []crlDistPointName{{tag: 4, key: fullDN}}, nil
+			}
+		}
+		return []crlDistPointName{{tag: -1, key: rdnKey}}, nil
+	default:
+		return nil, errors.New("invalid CRL IDP distributionPoint")
+	}
+}
+
+// crlDistNamesIntersect 判断两组规范化RFC 5280分布点名称是否存在非空交集
+// 入参: a 分布点名称集合甲, b 分布点名称集合乙
+// 返回: bool 是否存在至少一个完全相同的分布点名称
+func crlDistNamesIntersect(a, b []crlDistPointName) bool {
+	for _, x := range a {
+		for _, y := range b {
+			if x.tag == y.tag && x.key == y.key {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// crlDistNamesScopeKey 将分布点名称集合排序去重后生成稳定的分区作用域标识键
+// 入参: names 规范化分布点名称列表
+// 返回: string 稳定的分区作用域键
+func crlDistNamesScopeKey(names []crlDistPointName) string {
+	if len(names) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(names))
+	for _, n := range names {
+		keys = append(keys, strconv.Itoa(n.tag)+":"+n.key)
+	}
+	sort.Strings(keys)
+	uniq := keys[:0]
+	for _, k := range keys {
+		if len(uniq) == 0 || uniq[len(uniq)-1] != k {
+			uniq = append(uniq, k)
+		}
+	}
+	return strings.Join(uniq, "\x00")
+}
+
+// extractCertCRLDistributionPoints 提取目标证书2.5.29.31扩展中属于直接颁发者的规范化分布点名称集合
+// 入参: cert 目标证书, directIssuerRaw 直接CRL颁发者Subject DER字节
+// 返回: []crlDistPointName 规范化分布点名称列表, bool 证书是否声明了有效的直接CDP
+func extractCertCRLDistributionPoints(cert *x509.Certificate, directIssuerRaw []byte) ([]crlDistPointName, bool) {
+	if cert == nil {
+		return nil, false
+	}
+	issuerRaw := directIssuerRaw
+	if len(issuerRaw) == 0 {
+		issuerRaw = cert.RawIssuer
+	}
+	issuerDN, hasIssuerDN := canonicalizeASN1Name(issuerRaw)
+	foundExt := false
+	var out []crlDistPointName
+	for _, ext := range cert.Extensions {
+		if ext.Id.String() != "2.5.29.31" {
+			continue
+		}
+		foundExt = true
+		var seq asn1.RawValue
+		rest, err := asn1.Unmarshal(ext.Value, &seq)
+		if err != nil || len(rest) != 0 || seq.Class != asn1.ClassUniversal || seq.Tag != asn1.TagSequence || !seq.IsCompound {
+			return nil, false
+		}
+		dps, ok := ocspASN1Children(seq.Bytes)
+		if !ok || len(dps) == 0 {
+			return nil, false
+		}
+		for _, dpRaw := range dps {
+			if dpRaw.Class != asn1.ClassUniversal || dpRaw.Tag != asn1.TagSequence || !dpRaw.IsCompound {
+				return nil, false
+			}
+			fields, fok := ocspASN1Children(dpRaw.Bytes)
+			if !fok {
+				return nil, false
+			}
+			var dpField *asn1.RawValue
+			var crlIssuerField *asn1.RawValue
+			for i := range fields {
+				f := &fields[i]
+				if f.Class != asn1.ClassContextSpecific {
+					continue
+				}
+				switch f.Tag {
+				case 0:
+					dpField = f
+				case 2:
+					crlIssuerField = f
+				}
+			}
+			var crlIssuerNames []crlDistPointName
+			if crlIssuerField != nil {
+				if !crlIssuerField.IsCompound || len(crlIssuerField.Bytes) == 0 {
+					continue
+				}
+				ciItems, ciOK := ocspASN1Children(crlIssuerField.Bytes)
+				if !ciOK || len(ciItems) == 0 {
+					continue
+				}
+				matchesDirect := false
+				for _, ci := range ciItems {
+					gn, gok := canonicalizeCRLGeneralName(ci)
+					if !gok {
+						crlIssuerNames = nil
+						break
+					}
+					crlIssuerNames = append(crlIssuerNames, gn)
+					if hasIssuerDN && gn.tag == 4 && gn.key == issuerDN {
+						matchesDirect = true
+					}
+				}
+				if !matchesDirect || len(crlIssuerNames) == 0 {
+					continue
+				}
+			}
+			if dpField != nil {
+				if !dpField.IsCompound || len(dpField.Bytes) == 0 {
+					continue
+				}
+				var dpn asn1.RawValue
+				dRest, derr := asn1.Unmarshal(dpField.Bytes, &dpn)
+				if derr != nil || len(dRest) != 0 {
+					continue
+				}
+				names, perr := parseOfflineCRLDPName(dpn, issuerRaw)
+				if perr != nil {
+					continue
+				}
+				out = append(out, names...)
+			} else if len(crlIssuerNames) > 0 {
+				out = append(out, crlIssuerNames...)
+			}
+		}
+	}
+	if !foundExt && len(cert.CRLDistributionPoints) > 0 {
+		for _, rawURI := range cert.CRLDistributionPoints {
+			if rawURI == "" || strings.IndexByte(rawURI, 0) >= 0 {
+				continue
+			}
+			key := rawURI
+			if u, uerr := url.Parse(rawURI); uerr == nil && u.Scheme != "" {
+				u.Scheme = strings.ToLower(u.Scheme)
+				u.Host = strings.ToLower(u.Host)
+				key = u.String()
+			}
+			out = append(out, crlDistPointName{tag: 6, key: key})
+		}
+	}
+	return out, len(out) > 0
+}
+
+// parseOfflineCRLIDPDetail 校验RFC 5280 IssuingDistributionPoint扩展、与目标证书CDP执行精确分区交集匹配并返回作用域键
+// 入参: raw IDP扩展DER字节, cert 目标证书（可为nil）, crlIssuerRaw CRL颁发者Subject DER字节
+// 返回: bool 是否覆盖目标证书与分区, string 完整作用域键, string 分布点分区键, error 扩展结构非法或不支持的间接/部分原因IDP错误
+func parseOfflineCRLIDPDetail(raw []byte, cert *x509.Certificate, crlIssuerRaw []byte) (bool, string, string, error) {
 	var idp struct {
 		DistributionPoint          asn1.RawValue  `asn1:"optional,tag:0"`
 		OnlyContainsUserCerts      bool           `asn1:"optional,tag:1"`
@@ -3187,22 +3497,62 @@ func parseOfflineCRLIDP(raw []byte, cert *x509.Certificate) (bool, error) {
 	}
 	rest, uerr := asn1.Unmarshal(raw, &idp)
 	if uerr != nil || len(rest) != 0 || idp.IndirectCRL || idp.OnlySomeReasons.BitLength != 0 || idp.OnlyContainsAttributeCerts || (idp.OnlyContainsUserCerts && idp.OnlyContainsCACerts) {
-		return false, errors.New("scoped or indirect CRL IDP not supported")
+		return false, "", "", errors.New("scoped or indirect CRL IDP not supported")
 	}
+	kindPrefix := "all|"
+	if idp.OnlyContainsUserCerts {
+		kindPrefix = "user|"
+	} else if idp.OnlyContainsCACerts {
+		kindPrefix = "ca|"
+	}
+	var idpNames []crlDistPointName
+	dpScopeKey := ""
 	if len(idp.DistributionPoint.FullBytes) != 0 {
 		if idp.DistributionPoint.Class != asn1.ClassContextSpecific || idp.DistributionPoint.Tag != 0 || !idp.DistributionPoint.IsCompound || len(idp.DistributionPoint.Bytes) == 0 {
-			return false, errors.New("invalid CRL IDP distributionPoint")
+			return false, "", "", errors.New("invalid CRL IDP distributionPoint")
 		}
 		var dpn asn1.RawValue
 		dRest, derr := asn1.Unmarshal(idp.DistributionPoint.Bytes, &dpn)
-		if derr != nil || len(dRest) != 0 || dpn.Class != asn1.ClassContextSpecific || (dpn.Tag != 0 && dpn.Tag != 1) || !dpn.IsCompound || len(dpn.Bytes) == 0 {
-			return false, errors.New("invalid CRL IDP distributionPoint")
+		if derr != nil || len(dRest) != 0 {
+			return false, "", "", errors.New("invalid CRL IDP distributionPoint")
+		}
+		issuerRaw := crlIssuerRaw
+		if len(issuerRaw) == 0 && cert != nil {
+			issuerRaw = cert.RawIssuer
+		}
+		names, perr := parseOfflineCRLDPName(dpn, issuerRaw)
+		if perr != nil {
+			return false, "", "", perr
+		}
+		idpNames = names
+		dpScopeKey = crlDistNamesScopeKey(idpNames)
+	}
+	scopeKey := kindPrefix + dpScopeKey
+	if cert != nil && ((idp.OnlyContainsUserCerts && cert.IsCA) || (idp.OnlyContainsCACerts && !cert.IsCA)) {
+		return false, scopeKey, dpScopeKey, nil
+	}
+	if len(idpNames) > 0 {
+		if cert == nil {
+			return false, scopeKey, dpScopeKey, nil
+		}
+		certNames, hasCDP := extractCertCRLDistributionPoints(cert, crlIssuerRaw)
+		if !hasCDP || !crlDistNamesIntersect(idpNames, certNames) {
+			return false, scopeKey, dpScopeKey, nil
 		}
 	}
-	if cert != nil && ((idp.OnlyContainsUserCerts && cert.IsCA) || (idp.OnlyContainsCACerts && !cert.IsCA)) {
-		return false, nil
+	return true, scopeKey, dpScopeKey, nil
+}
+
+// parseOfflineCRLIDP 校验RFC 5280 IssuingDistributionPoint扩展并判断CRL作用域与分布点分区是否覆盖目标证书
+// 入参: raw IDP扩展DER字节, cert 目标证书（可为nil）
+// 返回: bool 是否覆盖目标证书类型与分布点分区, error 扩展结构非法或不支持的间接/部分原因IDP错误
+func parseOfflineCRLIDP(raw []byte, cert *x509.Certificate) (bool, error) {
+	var issuerRaw []byte
+	if cert != nil {
+		issuerRaw = cert.RawIssuer
 	}
-	return true, nil
+	match, _, _, err := parseOfflineCRLIDPDetail(raw, cert, issuerRaw)
+	return match, err
 }
 
 // isCompromiseRevocationReason 判断RFC 5280吊销原因码是否属于私钥或颁发机构密钥泄露类原因
@@ -3228,62 +3578,83 @@ func archiveRevocationIsValidAt(at, archiveCeiling, thisUpdate, revokedAt time.T
 	return true
 }
 
-// verifyOfflineCRLAt 携带可选归档上限时间按RFC 5280校验单份完整直接CRL的签名、扩展、新鲜度与目标证书吊销状态
+// evalOfflineCRLDetail 解析并校验单份完整CRL或Delta CRL的签名、扩展、分区匹配、新鲜度与目标证书吊销条目
 // 入参: raw CRL原始DER字节, cert 目标证书, issuer 直接CA颁发者证书, at 验证锚点时间, archiveCeiling 归档证据上限时间, maxAge 最大允许年龄
-// 返回: string 状态("good"/"revoked"/"skip"), error 校验失败错误
-func verifyOfflineCRLAt(raw []byte, cert, issuer *x509.Certificate, at, archiveCeiling time.Time, maxAge time.Duration) (string, error) {
+// 返回: offlineCRLResult 结构化CRL校验结果
+func evalOfflineCRLDetail(raw []byte, cert, issuer *x509.Certificate, at, archiveCeiling time.Time, maxAge time.Duration) offlineCRLResult {
 	crl, err := x509.ParseRevocationList(raw)
 	if err != nil {
-		return "", fmt.Errorf("invalid CRL: %w", err)
+		return offlineCRLResult{err: fmt.Errorf("invalid CRL: %w", err)}
 	}
 	if len(crl.Raw) != len(raw) {
-		return "", errors.New("trailing CRL data")
+		return offlineCRLResult{err: errors.New("trailing CRL data")}
 	}
 	if !bytes.Equal(crl.RawIssuer, issuer.RawSubject) {
-		return "skip", nil
+		return offlineCRLResult{status: "skip"}
 	}
 	if len(crl.AuthorityKeyId) != 0 && len(issuer.SubjectKeyId) != 0 && !bytes.Equal(crl.AuthorityKeyId, issuer.SubjectKeyId) {
-		return "skip", nil
+		return offlineCRLResult{status: "skip"}
 	}
 	if issuer.KeyUsage != 0 && issuer.KeyUsage&x509.KeyUsageCRLSign == 0 {
-		return "", errors.New("revocation issuer lacks CRLSign usage")
+		return offlineCRLResult{err: errors.New("revocation issuer lacks CRLSign usage")}
 	}
 	if err := crl.CheckSignatureFrom(issuer); err != nil {
-		return "", fmt.Errorf("CRL signature invalid: %w", err)
+		return offlineCRLResult{err: fmt.Errorf("CRL signature invalid: %w", err)}
+	}
+	res := offlineCRLResult{
+		thisUpdate: crl.ThisUpdate,
+		nextUpdate: crl.NextUpdate,
+		crlNumber:  crl.Number,
+		scopeKey:   "all|",
 	}
 	for i, ext := range crl.Extensions {
 		for _, prev := range crl.Extensions[:i] {
 			if ext.Id.Equal(prev.Id) {
-				return "", errors.New("duplicate CRL extension")
+				return offlineCRLResult{err: errors.New("duplicate CRL extension")}
 			}
 		}
 		switch ext.Id.String() {
 		case "2.5.29.35":
 			if ext.Critical {
-				return "", errors.New("invalid critical CRL authority key extension")
+				return offlineCRLResult{err: errors.New("invalid critical CRL authority key extension")}
 			}
 		case "2.5.29.20":
 			if ext.Critical {
-				return "", errors.New("invalid critical CRL number extension")
+				return offlineCRLResult{err: errors.New("invalid critical CRL number extension")}
 			}
 		case "2.5.29.27":
-			return "", errDeltaCRLNotSupported
-		case "2.5.29.28":
-			scopeMatch, ierr := parseOfflineCRLIDP(ext.Value, cert)
-			if ierr != nil {
-				return "", ierr
+			var baseNum *big.Int
+			dRest, derr := asn1.Unmarshal(ext.Value, &baseNum)
+			if derr != nil || len(dRest) != 0 || baseNum == nil || baseNum.Sign() < 0 {
+				return offlineCRLResult{err: errors.New("invalid delta CRL indicator")}
 			}
+			if crl.Number == nil || crl.Number.Cmp(baseNum) <= 0 {
+				return offlineCRLResult{err: errors.New("invalid delta CRL number")}
+			}
+			res.isDelta = true
+			res.baseCRLNumber = baseNum
+		case "2.5.29.28":
+			scopeMatch, sk, dpSk, ierr := parseOfflineCRLIDPDetail(ext.Value, cert, crl.RawIssuer)
+			if ierr != nil {
+				return offlineCRLResult{err: ierr}
+			}
+			res.scopeKey = sk
+			res.dpScopeKey = dpSk
 			if !scopeMatch {
-				return "skip", nil
+				res.status = "skip"
+				res.validIssuerSig = true
+				return res
 			}
 		default:
 			if ext.Critical {
-				return "", errors.New("unsupported critical CRL extension")
+				return offlineCRLResult{err: errors.New("unsupported critical CRL extension")}
 			}
 		}
 	}
+	res.validIssuerSig = true
 	if !offlineRevocationFreshArchive(crl.ThisUpdate, crl.NextUpdate, at, archiveCeiling, maxAge) {
-		return "", errors.New("stale or future CRL")
+		res.err = errors.New("stale or future CRL")
+		return res
 	}
 	var matched *x509.RevocationListEntry
 	var matchedReason int
@@ -3292,48 +3663,65 @@ func verifyOfflineCRLAt(raw []byte, cert, issuer *x509.Certificate, at, archiveC
 		entry := &crl.RevokedCertificateEntries[i]
 		for _, ext := range entry.Extensions {
 			if ext.Id.String() == "2.5.29.29" {
-				return "", errors.New("unsupported CRL entry extension")
+				res.err = errors.New("unsupported CRL entry extension")
+				return res
 			}
 		}
 		if entry.SerialNumber == nil || cert.SerialNumber == nil || entry.SerialNumber.Cmp(cert.SerialNumber) != 0 {
 			continue
 		}
 		if matched != nil {
-			return "", errors.New("duplicate CRL certificate entry")
+			res.err = errors.New("duplicate CRL certificate entry")
+			return res
 		}
 		reasonCode := entry.ReasonCode
 		var invalidityDate time.Time
 		for j, ext := range entry.Extensions {
 			for _, prev := range entry.Extensions[:j] {
 				if ext.Id.Equal(prev.Id) {
-					return "", errors.New("duplicate CRL entry extension")
+					res.err = errors.New("duplicate CRL entry extension")
+					return res
 				}
 			}
 			if ext.Critical {
-				return "", errors.New("unsupported CRL entry extension")
+				res.err = errors.New("unsupported CRL entry extension")
+				return res
 			}
 			switch ext.Id.String() {
 			case "2.5.29.21":
 				var reason asn1.Enumerated
 				rest, rerr := asn1.Unmarshal(ext.Value, &reason)
 				if rerr != nil || len(rest) != 0 || reason < 0 || reason > 10 || reason == 7 {
-					return "", errors.New("invalid CRL reason code")
+					res.err = errors.New("invalid CRL reason code")
+					return res
 				}
 				reasonCode = int(reason)
 			case "2.5.29.24":
 				var invTime time.Time
 				rest, ierr := asn1.UnmarshalWithParams(ext.Value, &invTime, "generalized")
 				if ierr != nil || len(rest) != 0 || invTime.IsZero() || invTime.After(crl.ThisUpdate) {
-					return "", errors.New("invalid CRL invalidityDate")
+					res.err = errors.New("invalid CRL invalidityDate")
+					return res
 				}
 				invalidityDate = invTime
 			}
 		}
 		if reasonCode == 8 {
-			return "", errors.New("removeFromCRL not valid in complete CRL")
+			if !res.isDelta {
+				res.err = errors.New("removeFromCRL not valid in complete CRL")
+				return res
+			}
+			if entry.RevocationTime.IsZero() || entry.RevocationTime.After(crl.ThisUpdate) {
+				res.err = errors.New("invalid or future CRL revocation time")
+				return res
+			}
+			res.deltaRemovedFromCRL = true
+			res.status = "delta_good"
+			return res
 		}
 		if entry.RevocationTime.IsZero() || entry.RevocationTime.After(crl.ThisUpdate) {
-			return "", errors.New("invalid or future CRL revocation time")
+			res.err = errors.New("invalid or future CRL revocation time")
+			return res
 		}
 		matched = entry
 		matchedReason = reasonCode
@@ -3341,11 +3729,268 @@ func verifyOfflineCRLAt(raw []byte, cert, issuer *x509.Certificate, at, archiveC
 	}
 	if matched != nil {
 		if archiveRevocationIsValidAt(at, archiveCeiling, crl.ThisUpdate, matched.RevocationTime, matchedReason, matchedInvalidity) {
-			return "good", nil
+			if res.isDelta {
+				res.status = "delta_good"
+			} else {
+				res.status = "good"
+			}
+			return res
 		}
-		return "revoked", nil
+		res.status = "revoked"
+		if !res.isDelta && matchedReason == 6 {
+			res.revokedHold = true
+		}
+		return res
 	}
-	return "good", nil
+	if res.isDelta {
+		res.status = "delta_good"
+	} else {
+		res.status = "good"
+	}
+	return res
+}
+
+// offlineDeltaMatchesBase 按RFC 5280第5.2.4节判断合法新鲜Delta CRL是否与指定完整Base CRL同作用域且编号时间匹配
+// 入参: delta 合法新鲜Delta CRL结果, base 候选完整Base CRL结果
+// 返回: bool 两者是否可组合生效
+func offlineDeltaMatchesBase(delta, base offlineCRLResult) bool {
+	if !delta.isDelta || delta.status != "delta_good" || base.isDelta || !base.validIssuerSig {
+		return false
+	}
+	if base.status != "good" && !(base.status == "revoked" && base.revokedHold && delta.deltaRemovedFromCRL) {
+		return false
+	}
+	if base.scopeKey != delta.scopeKey {
+		return false
+	}
+	if base.crlNumber == nil || delta.baseCRLNumber == nil || delta.crlNumber == nil {
+		return false
+	}
+	if base.crlNumber.Cmp(delta.baseCRLNumber) < 0 || delta.crlNumber.Cmp(base.crlNumber) <= 0 {
+		return false
+	}
+	if base.thisUpdate.After(delta.thisUpdate) {
+		return false
+	}
+	if !base.nextUpdate.IsZero() && base.nextUpdate.Before(delta.thisUpdate) {
+		return false
+	}
+	return true
+}
+
+// offlineDeltaHasMatchingBase 检查同颁发者全量CRL结果列表中是否存在与指定Delta CRL配对的有效完整Base CRL
+// 入参: delta 合法新鲜Delta CRL结果, allRes 同颁发者全量CRL校验结果列表
+// 返回: bool 是否找到配套有效Base CRL
+func offlineDeltaHasMatchingBase(delta offlineCRLResult, allRes []offlineCRLResult) bool {
+	for i := range allRes {
+		if offlineDeltaMatchesBase(delta, allRes[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// offlineHoldReleasedByDelta 检查Base CRL中certificateHold吊销状态是否已被同颁发者配套更新Delta CRL的removeFromCRL解除
+// 入参: base 命中certificateHold的完整Base CRL结果, allRes 同颁发者全量CRL校验结果列表
+// 返回: bool 是否已被配套Delta CRL解除暂停
+func offlineHoldReleasedByDelta(base offlineCRLResult, allRes []offlineCRLResult) bool {
+	if !base.revokedHold {
+		return false
+	}
+	for i := range allRes {
+		if allRes[i].deltaRemovedFromCRL && offlineDeltaMatchesBase(allRes[i], base) {
+			return true
+		}
+	}
+	return false
+}
+
+// evalOfflineCRLBatchForIssuers 按同颁发者同分区范围统一评估一批CRL、执行Delta CRL吊销拦截/Base组合与新版CRL对称覆盖校验
+// 入参: ctx 取消上下文, cert 目标证书, issuers 直接CA颁发者列表, batchCRLs 当前批次待评估CRL列表, allCRLs 全部可用参考CRL集合, at 验证锚点时间, archiveCeiling 归档证据上限时间, maxAge 最大允许年龄
+// 返回: bool 是否存在有效未吊销CRL证据, error 硬失败错误, error 孤立不完整Delta CRL错误, error 明确吊销或取消错误
+func evalOfflineCRLBatchForIssuers(ctx context.Context, cert *x509.Certificate, issuers []*x509.Certificate, batchCRLs, allCRLs [][]byte, at, archiveCeiling time.Time, maxAge time.Duration) (bool, error, error, error) {
+	upperBound := at
+	if !archiveCeiling.IsZero() {
+		upperBound = archiveCeiling
+	}
+	allByIssuer := make([][]offlineCRLResult, len(issuers))
+	scopes := make([]map[string]*offlineCRLScopeState, len(issuers))
+	for ii, issuer := range issuers {
+		scopes[ii] = make(map[string]*offlineCRLScopeState)
+		getScope := func(dp string) *offlineCRLScopeState {
+			st, ok := scopes[ii][dp]
+			if !ok {
+				st = &offlineCRLScopeState{}
+				scopes[ii][dp] = st
+			}
+			return st
+		}
+		for _, rawCRL := range allCRLs {
+			if len(rawCRL) == 0 {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return false, nil, nil, err
+			}
+			res := evalOfflineCRLDetail(rawCRL, cert, issuer, at, archiveCeiling, maxAge)
+			if res.status == "skip" {
+				continue
+			}
+			if res.isDelta && res.status == "revoked" {
+				return false, nil, nil, fmt.Errorf("%w by CRL", ErrCertRevoked)
+			}
+			allByIssuer[ii] = append(allByIssuer[ii], res)
+		}
+		for i := range allByIssuer[ii] {
+			res := allByIssuer[ii][i]
+			if !res.isDelta && res.status == "revoked" && !offlineHoldReleasedByDelta(res, allByIssuer[ii]) {
+				return false, nil, nil, fmt.Errorf("%w by CRL", ErrCertRevoked)
+			}
+		}
+		for i := range allByIssuer[ii] {
+			res := allByIssuer[ii][i]
+			if !res.isDelta && res.status == "good" {
+				st := getScope(res.dpScopeKey)
+				if !st.hasGoodVer || crlVersionNewer(res.thisUpdate, res.crlNumber, st.bestGoodTU, st.bestGoodNum) {
+					st.bestGoodTU = res.thisUpdate
+					st.bestGoodNum = res.crlNumber
+					st.hasGoodVer = true
+				}
+			} else if res.isDelta && res.status == "delta_good" && offlineDeltaHasMatchingBase(res, allByIssuer[ii]) {
+				st := getScope(res.dpScopeKey)
+				if !st.hasGoodVer || crlVersionNewer(res.thisUpdate, res.crlNumber, st.bestGoodTU, st.bestGoodNum) {
+					st.bestGoodTU = res.thisUpdate
+					st.bestGoodNum = res.crlNumber
+					st.hasGoodVer = true
+				}
+			} else if !res.isDelta && res.status == "" && res.validIssuerSig && !res.thisUpdate.After(upperBound) {
+				st := getScope(res.dpScopeKey)
+				if !st.hasFailVer || crlVersionNewer(res.thisUpdate, res.crlNumber, st.latestFailTU, st.latestFailNum) {
+					st.latestFailTU = res.thisUpdate
+					st.latestFailNum = res.crlNumber
+					st.latestFailErr = res.err
+					st.hasFailVer = true
+				}
+			}
+		}
+		for _, st := range scopes[ii] {
+			if st.hasFailVer && (!st.hasGoodVer || crlVersionNewer(st.latestFailTU, st.latestFailNum, st.bestGoodTU, st.bestGoodNum)) {
+				st.superseded = true
+			}
+		}
+	}
+	hasGood := false
+	var hardErr error
+	var deltaErr error
+	for _, rawCRL := range batchCRLs {
+		if len(rawCRL) == 0 {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return false, nil, nil, err
+		}
+		evGood := false
+		evSkippedBySig := false
+		evSupersededFail := false
+		evDeltaIncomplete := false
+		allSkipped := true
+		var evHardErr error
+		for ii, issuer := range issuers {
+			if err := ctx.Err(); err != nil {
+				return false, nil, nil, err
+			}
+			res := evalOfflineCRLDetail(rawCRL, cert, issuer, at, archiveCeiling, maxAge)
+			if res.status == "skip" {
+				if res.validIssuerSig {
+					evSkippedBySig = true
+				}
+				continue
+			}
+			allSkipped = false
+			st := scopes[ii][res.dpScopeKey]
+			switch res.status {
+			case "revoked":
+				if !res.isDelta && res.revokedHold && offlineHoldReleasedByDelta(res, allByIssuer[ii]) {
+					if st != nil && st.superseded {
+						if evHardErr == nil {
+							if st.latestFailErr != nil {
+								evHardErr = st.latestFailErr
+							} else {
+								evHardErr = errors.New("newer CRL superseded older CRL")
+							}
+						}
+					} else {
+						evGood = true
+					}
+				} else {
+					return false, nil, nil, fmt.Errorf("%w by CRL", ErrCertRevoked)
+				}
+			case "good":
+				if st != nil && st.superseded {
+					if evHardErr == nil {
+						if st.latestFailErr != nil {
+							evHardErr = st.latestFailErr
+						} else {
+							evHardErr = errors.New("newer CRL superseded older CRL")
+						}
+					}
+				} else {
+					evGood = true
+				}
+			case "delta_good":
+				if offlineDeltaHasMatchingBase(res, allByIssuer[ii]) {
+					if st != nil && st.superseded {
+						if evHardErr == nil {
+							if st.latestFailErr != nil {
+								evHardErr = st.latestFailErr
+							} else {
+								evHardErr = errors.New("newer CRL superseded older CRL")
+							}
+						}
+					} else {
+						evGood = true
+					}
+				} else {
+					evDeltaIncomplete = true
+				}
+			default:
+				if !res.isDelta && res.validIssuerSig && !res.thisUpdate.After(upperBound) && st != nil && !st.superseded && st.hasGoodVer && crlVersionNewer(st.bestGoodTU, st.bestGoodNum, res.thisUpdate, res.crlNumber) {
+					evSupersededFail = true
+				} else if evHardErr == nil {
+					evHardErr = res.err
+				}
+			}
+		}
+		if evGood {
+			hasGood = true
+		} else if !allSkipped && !evSkippedBySig && !evSupersededFail {
+			if evHardErr != nil && hardErr == nil {
+				hardErr = evHardErr
+			} else if evDeltaIncomplete && deltaErr == nil {
+				deltaErr = errDeltaCRLNotSupported
+			}
+		}
+	}
+	return hasGood, hardErr, deltaErr, nil
+}
+
+// verifyOfflineCRLAt 携带可选归档上限时间按RFC 5280校验单份完整或Delta直接CRL的签名、扩展、分区匹配、新鲜度与目标证书吊销状态
+// 入参: raw CRL原始DER字节, cert 目标证书, issuer 直接CA颁发者证书, at 验证锚点时间, archiveCeiling 归档证据上限时间, maxAge 最大允许年龄
+// 返回: string 状态("good"/"revoked"/"skip"), error 校验失败错误
+func verifyOfflineCRLAt(raw []byte, cert, issuer *x509.Certificate, at, archiveCeiling time.Time, maxAge time.Duration) (string, error) {
+	res := evalOfflineCRLDetail(raw, cert, issuer, at, archiveCeiling, maxAge)
+	switch res.status {
+	case "skip":
+		return "skip", nil
+	case "revoked":
+		return "revoked", nil
+	case "good":
+		return "good", nil
+	case "delta_good":
+		return "", errDeltaCRLNotSupported
+	default:
+		return "", res.err
+	}
 }
 
 // ocspASN1Children 拆解ASN.1 SEQUENCE内部全部直接子元素
@@ -3492,7 +4137,7 @@ func parseIssuerSignedCRLVersion(raw []byte, cert, issuer *x509.Certificate) (ti
 		case "2.5.29.27":
 			return time.Time{}, nil, false
 		case "2.5.29.28":
-			scopeMatch, ierr := parseOfflineCRLIDP(ext.Value, cert)
+			scopeMatch, _, _, ierr := parseOfflineCRLIDPDetail(ext.Value, cert, crl.RawIssuer)
 			if ierr != nil || !scopeMatch {
 				return time.Time{}, nil, false
 			}
@@ -3730,64 +4375,11 @@ func verifyOfflineOCSPAt(raw []byte, cert, issuer *x509.Certificate, extraCerts 
 		}
 		if isDelegatedResponder && !hasOCSPNoCheck {
 			respCheckTime := at
-			upperBound := at
-			if isArchive {
-				upperBound = archiveCeiling
-				if !data.ProducedAt.IsZero() {
-					respCheckTime = data.ProducedAt
-				}
+			if isArchive && !data.ProducedAt.IsZero() {
+				respCheckTime = data.ProducedAt
 			}
-			respGood := false
-			respRevoked := false
-			var respCRLErr error
-			var bestGoodTU time.Time
-			var bestGoodNum *big.Int
-			hasGoodVer := false
-			var latestFailTU time.Time
-			var latestFailNum *big.Int
-			var latestFailErr error
-			hasFailVer := false
-			for _, rawCRL := range responderCRLs {
-				if len(rawCRL) == 0 {
-					continue
-				}
-				rStatus, cerr := verifyOfflineCRLAt(rawCRL, cand, issuer, respCheckTime, archiveCeiling, maxAge)
-				if rStatus == "revoked" {
-					respRevoked = true
-					break
-				}
-				if rStatus == "skip" || errors.Is(cerr, errDeltaCRLNotSupported) {
-					continue
-				}
-				tu, num, validSig := parseIssuerSignedCRLVersion(rawCRL, cand, issuer)
-				if rStatus == "good" {
-					respGood = true
-					if validSig && (!hasGoodVer || crlVersionNewer(tu, num, bestGoodTU, bestGoodNum)) {
-						bestGoodTU = tu
-						bestGoodNum = num
-						hasGoodVer = true
-					}
-					continue
-				}
-				if respCRLErr == nil {
-					respCRLErr = cerr
-				}
-				if validSig && !tu.After(upperBound) && (!hasFailVer || crlVersionNewer(tu, num, latestFailTU, latestFailNum)) {
-					latestFailTU = tu
-					latestFailNum = num
-					latestFailErr = cerr
-					hasFailVer = true
-				}
-			}
-			if !respRevoked && respGood && hasFailVer && (!hasGoodVer || crlVersionNewer(latestFailTU, latestFailNum, bestGoodTU, bestGoodNum)) {
-				respGood = false
-				if latestFailErr != nil {
-					respCRLErr = latestFailErr
-				} else if respCRLErr == nil {
-					respCRLErr = errors.New("newer CRL superseded older CRL")
-				}
-			}
-			if respRevoked {
+			respGood, respCRLErr, _, respRevErr := evalOfflineCRLBatchForIssuers(context.Background(), cand, []*x509.Certificate{issuer}, responderCRLs, responderCRLs, respCheckTime, archiveCeiling, maxAge)
+			if respRevErr != nil {
 				signerErr = errOCSPResponderRevoked
 				continue
 			}
@@ -4010,13 +4602,6 @@ func xadesBuildSignedPropsXML(opts DigitalSignatureOptions, signTime time.Time, 
 	}
 	buf.WriteString(`</xades:SignedSignatureProperties></xades:SignedProperties>`)
 	return buf.Bytes(), nil
-}
-
-// xadesBuildUnsignedPropsXML 按需生成XAdES-T/C/X/XL/A各级UnsignedProperties节点并对X/A时间戳输入严格执行C14N规范化
-// 入参: ctx 取消上下文, opts 数字签名签发配置, sigID 签名元素ID, hashID 哈希标识, hashNew 哈希构造器, digestURI 摘要算法URI, refPayloads SignedInfo全部引用对象的规范化八位字节序列, siC14N 规范化SignedInfo字节, svC14N 规范化SignatureValue字节, keyInfoC14N 规范化KeyInfo字节
-// 返回: []byte UnsignedProperties XML字节切片（无扩展时返回nil）, error 规范化、时间戳回调或取消错误
-func xadesBuildUnsignedPropsXML(ctx context.Context, opts DigitalSignatureOptions, sigID string, hashID crypto.Hash, hashNew func() hash.Hash, digestURI string, refPayloads [][]byte, siC14N, svC14N, keyInfoC14N []byte) ([]byte, error) {
-	return xadesBuildUnsignedPropsXMLWithLimits(ctx, opts, sigID, hashID, hashNew, digestURI, refPayloads, siC14N, svC14N, keyInfoC14N, 0, 0)
 }
 
 // xadesBuildUnsignedPropsXMLWithLimits 携带深度与节点限额生成XAdES-T/C/X/XL/A各级UnsignedProperties节点
@@ -4373,17 +4958,17 @@ func openOPCPackageFromInternal(src *opcPackage) (*OPCPackage, error) {
 	return pkg, nil
 }
 
-// OpenOPCPackage 从随机读取器打开独立可读可写OPC容器，支持可选ReadOption（含口令/密钥解密与限额），写出时未修改条目自动走零解压直通复制
+// OpenOPCPackage 从随机读取器打开独立可读可写OPC容器，支持可选ReaderOption（含口令/密钥解密与限额），写出时未修改条目自动走零解压直通复制
 // 入参: r 随机读取器, size 输入字节总长度, opts 可选阅读器配置项
 // 返回: *OPCPackage 独立可读写OPC容器实例, error 打开、解密或解析错误
-func OpenOPCPackage(r io.ReaderAt, size int64, opts ...ReadOption) (*OPCPackage, error) {
+func OpenOPCPackage(r io.ReaderAt, size int64, opts ...ReaderOption) (*OPCPackage, error) {
 	return OpenOPCPackageContext(context.Background(), r, size, opts...)
 }
 
-// OpenOPCPackageContext 携带上下文与可选ReadOption（含口令/私钥解密与WithContainerLimits）从随机读取器打开独立可读可写OPC容器
+// OpenOPCPackageContext 携带上下文与可选ReaderOption（含口令/私钥解密与WithContainerLimits）从随机读取器打开独立可读可写OPC容器
 // 入参: ctx 取消上下文, r 随机读取器, size 输入字节总长度, opts 可选阅读器配置项
 // 返回: *OPCPackage 独立可读写OPC容器实例, error 打开、解密、取消、限额或解析错误
-func OpenOPCPackageContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReadOption) (*OPCPackage, error) {
+func OpenOPCPackageContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReaderOption) (*OPCPackage, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -4466,17 +5051,17 @@ func OpenOPCPackageContext(ctx context.Context, r io.ReaderAt, size int64, opts 
 	return pkg, nil
 }
 
-// OpenOPCPackageBytes 从内存字节切片打开独立可读可写OPC容器，支持可选ReadOption（含口令/密钥解密与限额）
+// OpenOPCPackageBytes 从内存字节切片打开独立可读可写OPC容器，支持可选ReaderOption（含口令/密钥解密与限额）
 // 入参: data OPC文档原始字节切片, opts 可选阅读器配置项
 // 返回: *OPCPackage 独立可读写OPC容器实例, error 打开、解密或解析错误
-func OpenOPCPackageBytes(data []byte, opts ...ReadOption) (*OPCPackage, error) {
+func OpenOPCPackageBytes(data []byte, opts ...ReaderOption) (*OPCPackage, error) {
 	return OpenOPCPackageBytesContext(context.Background(), data, opts...)
 }
 
-// OpenOPCPackageBytesContext 携带上下文与可选ReadOption（含口令/密钥解密与WithContainerLimits）从内存字节切片打开独立可读可写OPC容器
+// OpenOPCPackageBytesContext 携带上下文与可选ReaderOption（含口令/密钥解密与WithContainerLimits）从内存字节切片打开独立可读可写OPC容器
 // 入参: ctx 取消上下文, data OPC文档原始字节切片, opts 可选阅读器配置项
 // 返回: *OPCPackage 独立可读写OPC容器实例, error 打开、解密、取消、限额或解析错误
-func OpenOPCPackageBytesContext(ctx context.Context, data []byte, opts ...ReadOption) (*OPCPackage, error) {
+func OpenOPCPackageBytesContext(ctx context.Context, data []byte, opts ...ReaderOption) (*OPCPackage, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -4489,17 +5074,17 @@ func OpenOPCPackageBytesContext(ctx context.Context, data []byte, opts ...ReadOp
 	return OpenOPCPackageContext(ctx, bytes.NewReader(data), int64(len(data)), opts...)
 }
 
-// OpenOPCPackageFile 打开指定路径的本地OPC容器文件并在Close时自动释放底层文件句柄，支持可选ReadOption
+// OpenOPCPackageFile 打开指定路径的本地OPC容器文件并在Close时自动释放底层文件句柄，支持可选ReaderOption
 // 入参: filePath 本地文件路径, opts 可选阅读器配置项
 // 返回: *OPCPackage 独立可读写OPC容器实例, error 打开、解密或解析错误
-func OpenOPCPackageFile(filePath string, opts ...ReadOption) (*OPCPackage, error) {
+func OpenOPCPackageFile(filePath string, opts ...ReaderOption) (*OPCPackage, error) {
 	return OpenOPCPackageFileContext(context.Background(), filePath, opts...)
 }
 
-// OpenOPCPackageFileContext 携带上下文与可选ReadOption（含口令/密钥解密与WithContainerLimits）打开本地OPC容器文件并在Close时自动释放底层文件句柄
+// OpenOPCPackageFileContext 携带上下文与可选ReaderOption（含口令/密钥解密与WithContainerLimits）打开本地OPC容器文件并在Close时自动释放底层文件句柄
 // 入参: ctx 取消上下文, filePath 本地文件路径, opts 可选阅读器配置项
 // 返回: *OPCPackage 独立可读写OPC容器实例, error 打开、解密、取消、限额或解析错误
-func OpenOPCPackageFileContext(ctx context.Context, filePath string, opts ...ReadOption) (*OPCPackage, error) {
+func OpenOPCPackageFileContext(ctx context.Context, filePath string, opts ...ReaderOption) (*OPCPackage, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -4916,14 +5501,18 @@ func certAllowsSigningKeyUsage(cert *x509.Certificate) bool {
 	return cert.KeyUsage&(x509.KeyUsageDigitalSignature|x509.KeyUsageContentCommitment) != 0
 }
 
-// verifyCMSTSACert 统一以genTime为时间基准校验TSA签名证书的有效期、KeyUsage签名标志、RFC 3161 TimeStamping扩展密钥用法及可选可信根证书链，并拒绝晚于显式校验时间的未来时间戳
+// verifyCMSTSACert 统一以genTime为时间基准校验TSA签名证书的有效期、KeyUsage签名标志、RFC 3161 TimeStamping扩展密钥用法及可选可信根证书链，并拒绝晚于当前验证时间的未来时间戳
 // 入参: tsaCert TSA签名者证书, embeddedCerts CMS SignedData携带的全部证书, genTime 时间戳签发时间, opts 可选X.509验证选项
 // 返回: bool TSA证书是否合法可信
 func verifyCMSTSACert(tsaCert *x509.Certificate, embeddedCerts []*x509.Certificate, genTime time.Time, opts *x509.VerifyOptions) bool {
 	if tsaCert == nil || genTime.IsZero() {
 		return false
 	}
-	if opts != nil && !opts.CurrentTime.IsZero() && opts.CurrentTime.Before(genTime) {
+	now := time.Now()
+	if opts != nil && !opts.CurrentTime.IsZero() {
+		now = opts.CurrentTime
+	}
+	if genTime.After(now) {
 		return false
 	}
 	if genTime.Before(tsaCert.NotBefore) || genTime.After(tsaCert.NotAfter) {
@@ -6079,6 +6668,37 @@ func cleanOPCPartPath(name string) string {
 	return cleaned
 }
 
+// resolveSafeInternalPropTarget 校验属性关系是否为合法非外部内部部件目标并返回规范路径
+// 入参: target 关系目标路径, targetMode 关系目标模式
+// 返回: string 合法内部部件路径（外部、逃逸或非法目标返回空串）
+func resolveSafeInternalPropTarget(target, targetMode string) string {
+	if strings.EqualFold(targetMode, "External") {
+		return ""
+	}
+	if isOPCEscapingPath(target) {
+		return ""
+	}
+	cleaned := cleanOPCPartPath(target)
+	if cleaned == "" || strings.Contains(cleaned, "://") {
+		return ""
+	}
+	return cleaned
+}
+
+// pickCustomPropsTarget 从包根关系中选取首个合法内部自定义属性部件路径，无合法内部关系时回退默认路径
+// 入参: rels 包根关系列表
+// 返回: string 实际写入的自定义属性内部部件路径
+func pickCustomPropsTarget(rels []OPCRelationship) string {
+	for _, r := range rels {
+		if matchRelType(r.Type, relTypeCustomProps) {
+			if cleaned := resolveSafeInternalPropTarget(r.Target, r.TargetMode); cleaned != "" {
+				return cleaned
+			}
+		}
+	}
+	return "docProps/custom.xml"
+}
+
 // opcRelsPathFor 返回指定部件对应的关系文件路径
 // 入参: part 源部件路径，空串表示包级根关系
 // 返回: string 对应的.rels关系部件路径
@@ -6491,13 +7111,6 @@ func buildRelsXML(rels []opcRel) []byte {
 	return buf
 }
 
-// parseCorePropsXMLStrict 严格解析docProps/core.xml中的全部标准核心文档属性并传播MCE校验与深度错误
-// 入参: data core.xml原始字节切片, props 目标文档属性结构指针
-// 返回: error MCE校验或超限错误
-func parseCorePropsXMLStrict(data []byte, props *DocumentProperties) error {
-	return parseCorePropsXMLStrictWithDepth(data, 0, props)
-}
-
 // parseCorePropsXMLStrictWithDepth 按指定深度上限严格解析docProps/core.xml中的全部标准核心文档属性并传播MCE校验与深度错误
 // 入参: data core.xml原始字节切片, maxDepth 最大嵌套深度上限（<0不限，0默认）, props 目标文档属性结构指针
 // 返回: error MCE校验或超限错误
@@ -6553,13 +7166,6 @@ func parseCorePropsXMLStrictWithDepth(data []byte, maxDepth int, props *Document
 		return sc.strictErr
 	}
 	return nil
-}
-
-// parseAppPropsXMLStrict 严格解析docProps/app.xml中的全部标准扩展文档属性与统计计数并传播MCE校验与深度错误
-// 入参: data app.xml原始字节切片, props 目标文档属性结构指针
-// 返回: error MCE校验或超限错误
-func parseAppPropsXMLStrict(data []byte, props *DocumentProperties) error {
-	return parseAppPropsXMLStrictWithDepth(data, 0, props)
 }
 
 // parseAppPropsXMLStrictWithDepth 按指定深度上限严格解析docProps/app.xml中的全部标准扩展文档属性与统计计数并传播MCE校验与深度错误
@@ -8193,14 +8799,6 @@ func parseSensitivityLabelsFromCustomProps(custom []DocumentCustomProperty) []Se
 	return out
 }
 
-// parseSensitivityLabelsFromCustomXML 从customXml部件XML中解析clbl:labelList敏感度标签列表
-// 入参: data customXml部件原始XML字节
-// 返回: []SensitivityLabel 解析后的敏感度标签列表
-func parseSensitivityLabelsFromCustomXML(data []byte) []SensitivityLabel {
-	labels, _ := parseSensitivityLabelsFromCustomXMLStrictWithDepth(data, 0)
-	return labels
-}
-
 // parseSensitivityLabelsFromCustomXMLStrictWithDepth 按指定嵌套深度上限执行MCE预处理并从customXml部件解析clbl:labelList敏感度标签列表
 // 入参: data customXml部件原始XML字节, maxDepth 最大嵌套深度上限（<0不限，0默认）
 // 返回: []SensitivityLabel 解析后的敏感度标签列表, error MCE校验或嵌套深度超限错误
@@ -8634,16 +9232,18 @@ func applySensitivityLabelsToOPCWriter(ow *opcWriter, labels []SensitivityLabel)
 		errPrefix: "opc total decompressed size",
 	}
 	customPath := "docProps/custom.xml"
-	hasCustomRel := false
-	for _, r := range ow.rootRels {
+	keepCustomIdx := -1
+	firstCustomIdx := -1
+	for i, r := range ow.rootRels {
 		if matchRelType(r.Type, relTypeCustomProps) {
-			hasCustomRel = true
-			if !strings.EqualFold(r.TargetMode, "External") {
-				if cleaned := cleanOPCPartPath(r.Target); cleaned != "" {
-					customPath = cleaned
-				}
+			if firstCustomIdx < 0 {
+				firstCustomIdx = i
 			}
-			break
+			if cleaned := resolveSafeInternalPropTarget(r.Target, r.TargetMode); cleaned != "" {
+				customPath = cleaned
+				keepCustomIdx = i
+				break
+			}
 		}
 	}
 	var existingCustom []DocumentCustomProperty
@@ -8679,8 +9279,25 @@ func applySensitivityLabelsToOPCWriter(ow *opcWriter, labels []SensitivityLabel)
 	ow.props.Custom = merged
 	ow.hasProps = true
 	ow.addPart(customPath, ctCustomProps, buildCustomPropsXML(merged))
-	if !hasCustomRel {
+	targetRelIdx := keepCustomIdx
+	if targetRelIdx < 0 {
+		targetRelIdx = firstCustomIdx
+	}
+	if targetRelIdx < 0 {
 		ow.addRootRel(nextAvailableRelID(ow.rootRels), relTypeCustomProps, customPath)
+	} else {
+		kept := ow.rootRels[:0]
+		for i, r := range ow.rootRels {
+			if matchRelType(r.Type, relTypeCustomProps) {
+				if i != targetRelIdx {
+					continue
+				}
+				r.Target = customPath
+				r.TargetMode = ""
+			}
+			kept = append(kept, r)
+		}
+		ow.rootRels = kept
 	}
 	labelXML := buildSensitivityLabelCustomXML(labels)
 	for _, pt := range ow.parts {
@@ -12162,12 +12779,10 @@ func (p *opcPackage) openXMLPartMCE(name string, opts ...mceOption) (io.ReadClos
 		if p.maxDepth != 0 {
 			allOpts = append(allOpts, mceWithMaxDepth(p.maxDepth))
 		}
-		if p.rawMaxPartBytes < 0 || p.maxStreamBytes < 0 {
+		if effBufLim := resolveStreamXMLBufferLimit(p.rawMaxPartBytes, p.maxStreamBytes); effBufLim < 0 {
 			allOpts = append(allOpts, mceWithMaxTokenBuf(-1))
-		} else if p.rawMaxPartBytes > 0 {
-			allOpts = append(allOpts, mceWithMaxTokenBuf(p.rawMaxPartBytes))
-		} else if p.maxStreamBytes > 0 {
-			allOpts = append(allOpts, mceWithMaxTokenBuf(p.maxStreamBytes))
+		} else if effBufLim > 0 {
+			allOpts = append(allOpts, mceWithMaxTokenBuf(effBufLim))
 		}
 		allOpts = append(allOpts, opts...)
 		return newMCEXMLReadCloser(rc, allOpts...), nil
@@ -15709,7 +16324,11 @@ func (p *opcPackage) verifyDigitalSignaturePartFull(ctx context.Context, partPat
 	}
 	info.XAdESLevel = detectXAdESLevel(xadesSt)
 	if opts.X509 != nil && leafCert != nil {
-		if info.TimestampValid && !verifiedSigTSTime.IsZero() && (opts.X509.CurrentTime.IsZero() || !opts.X509.CurrentTime.Before(verifiedSigTSTime)) {
+		verifyNow := time.Now()
+		if !opts.X509.CurrentTime.IsZero() {
+			verifyNow = opts.X509.CurrentTime
+		}
+		if info.TimestampValid && !verifiedSigTSTime.IsZero() && !verifiedSigTSTime.After(verifyNow) {
 			verifyCertChainAt(verifiedSigTSTime.UTC())
 		} else if !info.CertChainValid && len(xadesSt.encapsulatedCerts) > 0 {
 			verifyCertChain()
@@ -18538,6 +19157,86 @@ func (p *OPCPackage) Properties() (DocumentProperties, error) {
 	return p.propertiesLocked()
 }
 
+// syncCustomPropsRelLocked 在持有p.mu写锁前提下确保包根存在且仅存在指向customPath的合法内部自定义属性关系
+// 入参: rels 当前包根关系快照, customPath 实际写出的内部自定义属性部件路径
+// 返回: error 关系更新失败错误
+func (p *OPCPackage) syncCustomPropsRelLocked(rels []OPCRelationship, customPath string) error {
+	var keepValid *OPCRelationship
+	var keepFix *OPCRelationship
+	for i := range rels {
+		r := rels[i]
+		if !matchRelType(r.Type, relTypeCustomProps) {
+			continue
+		}
+		cleaned := resolveSafeInternalPropTarget(r.Target, r.TargetMode)
+		if keepValid == nil && cleaned != "" && strings.EqualFold(cleaned, customPath) {
+			rc := r
+			rc.Target = customPath
+			rc.TargetMode = ""
+			keepValid = &rc
+			continue
+		}
+		if keepValid == nil && keepFix == nil {
+			rc := r
+			rc.Target = customPath
+			rc.TargetMode = ""
+			keepFix = &rc
+			continue
+		}
+		_ = p.deleteRelationshipLocked("", r.ID)
+	}
+	if keepValid != nil {
+		if keepFix != nil {
+			_ = p.deleteRelationshipLocked("", keepFix.ID)
+		}
+		return p.setRelationshipLocked("", *keepValid)
+	}
+	if keepFix != nil {
+		return p.setRelationshipLocked("", *keepFix)
+	}
+	return p.setRelationshipLocked("", OPCRelationship{Type: relTypeCustomProps, Target: customPath})
+}
+
+// syncCustomPropsRel 确保独立OPC容器包根存在且仅存在指向customPath的合法内部自定义属性关系
+// 入参: rels 当前包根关系快照, customPath 实际写出的内部自定义属性部件路径
+// 返回: error 关系更新失败错误
+func (p *OPCPackage) syncCustomPropsRel(rels []OPCRelationship, customPath string) error {
+	var keepValid *OPCRelationship
+	var keepFix *OPCRelationship
+	for i := range rels {
+		r := rels[i]
+		if !matchRelType(r.Type, relTypeCustomProps) {
+			continue
+		}
+		cleaned := resolveSafeInternalPropTarget(r.Target, r.TargetMode)
+		if keepValid == nil && cleaned != "" && strings.EqualFold(cleaned, customPath) {
+			rc := r
+			rc.Target = customPath
+			rc.TargetMode = ""
+			keepValid = &rc
+			continue
+		}
+		if keepValid == nil && keepFix == nil {
+			rc := r
+			rc.Target = customPath
+			rc.TargetMode = ""
+			keepFix = &rc
+			continue
+		}
+		_ = p.DeleteRelationship("", r.ID)
+	}
+	if keepValid != nil {
+		if keepFix != nil {
+			_ = p.DeleteRelationship("", keepFix.ID)
+		}
+		return p.SetRelationship("", *keepValid)
+	}
+	if keepFix != nil {
+		return p.SetRelationship("", *keepFix)
+	}
+	return p.SetRelationship("", OPCRelationship{Type: relTypeCustomProps, Target: customPath})
+}
+
 // SetProperties 将核心、扩展及自定义文档属性写入独立OPC容器（props.Custom为nil时保留既有自定义属性）
 // 入参: props 待写入的文档属性结构
 // 返回: error 空指针、关闭或写入错误
@@ -18653,27 +19352,13 @@ func (p *OPCPackage) SetProperties(props DocumentProperties) error {
 		_ = p.deletePartLocked("docProps/app.xml")
 	}
 	if props.Custom != nil {
-		customPath := "docProps/custom.xml"
-		hasCustomRel := false
-		for _, r := range propRels {
-			if matchRelType(r.Type, relTypeCustomProps) {
-				hasCustomRel = true
-				if !strings.EqualFold(r.TargetMode, "External") {
-					if cleaned := cleanOPCPartPath(r.Target); cleaned != "" {
-						customPath = cleaned
-					}
-				}
-				break
-			}
-		}
+		customPath := pickCustomPropsTarget(propRels)
 		if len(props.Custom) > 0 {
 			if err := p.setPartLocked(customPath, ctCustomProps, buildCustomPropsXML(props.Custom)); err != nil {
 				return err
 			}
-			if !hasCustomRel {
-				if err := p.setRelationshipLocked("", OPCRelationship{Type: relTypeCustomProps, Target: customPath}); err != nil {
-					return err
-				}
+			if err := p.syncCustomPropsRelLocked(propRels, customPath); err != nil {
+				return err
 			}
 		} else {
 			_ = p.deletePartLocked(customPath)
@@ -18713,19 +19398,7 @@ func (p *OPCPackage) SetCustomProperty(prop DocumentCustomProperty) error {
 	if err != nil {
 		return err
 	}
-	customPath := "docProps/custom.xml"
-	hasCustomRel := false
-	for _, r := range rels {
-		if matchRelType(r.Type, relTypeCustomProps) {
-			hasCustomRel = true
-			if !strings.EqualFold(r.TargetMode, "External") {
-				if cleaned := cleanOPCPartPath(r.Target); cleaned != "" {
-					customPath = cleaned
-				}
-			}
-			break
-		}
-	}
+	customPath := pickCustomPropsTarget(rels)
 	var existing []DocumentCustomProperty
 	if raw, rerr := p.readPartLocked(customPath); rerr == nil && len(raw) > 0 {
 		var merr error
@@ -18754,10 +19427,7 @@ func (p *OPCPackage) SetCustomProperty(prop DocumentCustomProperty) error {
 	if err := p.setPartLocked(customPath, ctCustomProps, buildCustomPropsXML(existing)); err != nil {
 		return err
 	}
-	if !hasCustomRel {
-		return p.setRelationshipLocked("", OPCRelationship{Type: relTypeCustomProps, Target: customPath})
-	}
-	return nil
+	return p.syncCustomPropsRelLocked(rels, customPath)
 }
 
 // DeleteCustomProperty 按名称从独立OPC容器的docProps/custom.xml中删除单条自定义属性
@@ -18878,19 +19548,7 @@ func (p *OPCPackage) SetSensitivityLabels(labels ...SensitivityLabel) error {
 	if err != nil {
 		return err
 	}
-	customPath := "docProps/custom.xml"
-	hasCustomRel := false
-	for _, r := range rels {
-		if matchRelType(r.Type, relTypeCustomProps) {
-			hasCustomRel = true
-			if !strings.EqualFold(r.TargetMode, "External") {
-				if cleaned := cleanOPCPartPath(r.Target); cleaned != "" {
-					customPath = cleaned
-				}
-			}
-			break
-		}
-	}
+	customPath := pickCustomPropsTarget(rels)
 	var existing []DocumentCustomProperty
 	if raw, rerr := p.readPartLocked(customPath); rerr == nil && len(raw) > 0 {
 		var merr error
@@ -18906,10 +19564,8 @@ func (p *OPCPackage) SetSensitivityLabels(labels ...SensitivityLabel) error {
 		if err := p.setPartLocked(customPath, ctCustomProps, buildCustomPropsXML(merged)); err != nil {
 			return err
 		}
-		if !hasCustomRel {
-			if err := p.setRelationshipLocked("", OPCRelationship{Type: relTypeCustomProps, Target: customPath}); err != nil {
-				return err
-			}
+		if err := p.syncCustomPropsRelLocked(rels, customPath); err != nil {
+			return err
 		}
 	}
 	mainPart := findMainPartFromOPCRels(rels)
@@ -19723,19 +20379,7 @@ func (p *OPCPackage) applyPostProcess(cfg writeConfig) error {
 		if rerr != nil {
 			return rerr
 		}
-		customPath := "docProps/custom.xml"
-		hasCustomRel := false
-		for _, r := range customRels {
-			if matchRelType(r.Type, relTypeCustomProps) {
-				hasCustomRel = true
-				if !strings.EqualFold(r.TargetMode, "External") {
-					if cleaned := cleanOPCPartPath(r.Target); cleaned != "" {
-						customPath = cleaned
-					}
-				}
-				break
-			}
-		}
+		customPath := pickCustomPropsTarget(customRels)
 		var existingCustom []DocumentCustomProperty
 		if !(cfg.hasProps && cfg.props.isZero()) {
 			raw, rerr := p.ReadPart(customPath)
@@ -19767,10 +20411,8 @@ func (p *OPCPackage) applyPostProcess(cfg writeConfig) error {
 			if err := p.SetPart(customPath, ctCustomProps, buildCustomPropsXML(mergedCustom)); err != nil {
 				return err
 			}
-			if !hasCustomRel {
-				if err := p.SetRelationship("", OPCRelationship{Type: relTypeCustomProps, Target: customPath}); err != nil {
-					return err
-				}
+			if err := p.syncCustomPropsRel(customRels, customPath); err != nil {
+				return err
 			}
 		} else if cfg.hasProps && cfg.props.Custom != nil && len(cfg.props.Custom) == 0 {
 			_ = p.DeletePart(customPath)

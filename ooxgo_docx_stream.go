@@ -806,8 +806,11 @@ func NewWordStreamWriterFromReader(w io.Writer, src *Reader, opts ...WriteOption
 		}
 	}
 	st.partRelSeq[cleanOPCPartPath(mainPart)] = maxRID
+	st.reserveSrcPartRelIDs(mainPart, nil)
 	for _, auxPart := range []string{tplFNPart, tplENPart, tplCMPart, tplFTPart, tplNumPart, tplSetPart, tplStyPart} {
-		if auxRels, aerr := src.pkg.partRelsList(auxPart); aerr == nil {
+		cleanAux := cleanOPCPartPath(auxPart)
+		st.reserveSrcPartRelIDs(cleanAux, nil)
+		if auxRels, aerr := src.pkg.partRelsList(cleanAux); aerr == nil {
 			auxMax := 0
 			for _, rel := range auxRels {
 				if n := docxStreamParseTrailingInt(rel.ID); n > auxMax {
@@ -815,7 +818,7 @@ func NewWordStreamWriterFromReader(w io.Writer, src *Reader, opts ...WriteOption
 				}
 			}
 			if auxMax > 0 {
-				st.partRelSeq[auxPart] = auxMax
+				st.partRelSeq[cleanAux] = auxMax
 			}
 		}
 	}
@@ -7539,6 +7542,21 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 		}
 	}
 	srcStylesPart := w.st.resolveAuxPartPath(docPart, docxRelTypeStyles, "word/styles.xml")
+	srcSettingsPart := w.st.resolveAuxPartPath(docPart, docxRelTypeSettings, "word/settings.xml")
+	if w.srcPkg != nil {
+		for _, p := range []string{
+			docPart,
+			srcStylesPart,
+			srcSettingsPart,
+			w.st.resolveAuxPartPath(docPart, relTypeFootnotes, "word/footnotes.xml"),
+			w.st.resolveAuxPartPath(docPart, relTypeEndnotes, "word/endnotes.xml"),
+			w.st.resolveAuxPartPath(docPart, relTypeComments, "word/comments.xml"),
+			w.st.resolveAuxPartPath(docPart, docxRelTypeFontTable, "word/fontTable.xml"),
+			w.st.resolveAuxPartPath(docPart, docxRelTypeNumbering, "word/numbering.xml"),
+		} {
+			w.st.reserveSrcPartRelIDs(p, nil)
+		}
+	}
 	if w.srcPkg == nil {
 		w.st.ow.addPart(srcStylesPart, docxCTStyles, docxBuildStylesXMLWithCustom(w.styles, w.docDefaults, w.latentStyles))
 		w.st.addInternalRel(docPart, docxRelTypeStyles, docxRelTargetPath(docPart, srcStylesPart))
@@ -7596,7 +7614,6 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 		UpdateFieldsOnOpen:      w.updateFieldsOnOpen,
 		EmbeddedFonts:           w.embeddedFonts,
 	}
-	srcSettingsPart := w.st.resolveAuxPartPath(docPart, docxRelTypeSettings, "word/settings.xml")
 	settingsAddExtRel := func(relType, target string) string {
 		return w.st.addExternalRel(srcSettingsPart, relType, target)
 	}

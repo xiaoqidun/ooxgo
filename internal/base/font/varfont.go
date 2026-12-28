@@ -1050,10 +1050,17 @@ func (g *gvarTable) parseGlyphTuples(gid uint16) ([]uint64, bool, []gvarTupleHea
 	return sharedPts, sharedAll, tuples, len(tuples) > 0
 }
 
-// applySimpleDeltas 对简单字形的轮廓点列应用gvar增量与IUP插值，同时返回phantom points水平前进宽度增量
+// applySimpleDeltas 对顶层简单字形的轮廓点列应用gvar增量、IUP插值与左幽灵点平移，同时返回水平前进宽度增量
 // 入参: gid 目标字形编号, pts 原始轮廓点列（就地修改坐标）, endPts 各轮廓终点索引, coords 当前归一化轴坐标
 // 返回: float64 幽灵点水平前进宽度增量, bool 是否存在幽灵点增量
 func (g *gvarTable) applySimpleDeltas(gid uint16, pts []ttPoint, endPts []int, coords []float64) (float64, bool) {
+	return g.applySimpleDeltasWithLSB(gid, pts, endPts, coords, true)
+}
+
+// applySimpleDeltasWithLSB 对简单字形的轮廓点列应用gvar增量与IUP插值并按需扣减左幽灵点，返回水平前进宽度增量
+// 入参: gid 目标字形编号, pts 原始轮廓点列（就地修改坐标）, endPts 各轮廓终点索引, coords 当前归一化轴坐标, applyLSBShift 是否扣减本字形左幽灵点phantom[0]
+// 返回: float64 幽灵点水平前进宽度增量, bool 是否存在幽灵点增量
+func (g *gvarTable) applySimpleDeltasWithLSB(gid uint16, pts []ttPoint, endPts []int, coords []float64, applyLSBShift bool) (float64, bool) {
 	sharedPts, sharedAll, tuples, ok := g.parseGlyphTuples(gid)
 	if !ok {
 		return 0, false
@@ -1136,8 +1143,12 @@ func (g *gvarTable) applySimpleDeltas(gid uint16, pts []ttPoint, endPts []int, c
 			accY[i] += sc * tDY[i]
 		}
 	}
+	lsbShift := 0.0
+	if applyLSBShift {
+		lsbShift = accX[n]
+	}
 	for i := 0; i < n; i++ {
-		pts[i].x += math.Round(accX[i] - accX[n])
+		pts[i].x += math.Round(accX[i] - lsbShift)
 		pts[i].y += math.Round(accY[i])
 	}
 	if hasPhantom {
@@ -1146,13 +1157,13 @@ func (g *gvarTable) applySimpleDeltas(gid uint16, pts []ttPoint, endPts []int, c
 	return 0, false
 }
 
-// compositeDeltas 计算复合字形各组件的gvar平移增量以及幽灵点前进宽度增量
+// compositeDeltasRaw 计算复合字形各组件未扣减左幽灵点的原始gvar平移增量、左幽灵点偏移与前进宽度增量
 // 入参: gid 复合字形编号, compCount 组件总数, coords 当前归一化轴坐标
-// 返回: [][2]float64 各组件(dx,dy)平移增量切片, float64 幽灵点水平前进宽度增量, bool 是否存在变体数据
-func (g *gvarTable) compositeDeltas(gid uint16, compCount int, coords []float64) ([][2]float64, float64, bool) {
+// 返回: [][2]float64 各组件原始(dx,dy)平移增量切片, float64 左幽灵点phantom[0].x偏移, float64 幽灵点水平前进宽度增量, bool 是否存在变体数据
+func (g *gvarTable) compositeDeltasRaw(gid uint16, compCount int, coords []float64) ([][2]float64, float64, float64, bool) {
 	sharedPts, sharedAll, tuples, ok := g.parseGlyphTuples(gid)
 	if !ok {
-		return nil, 0, false
+		return nil, 0, 0, false
 	}
 	totalPts := compCount + 4
 	acc := make([][2]float64, totalPts)
@@ -1201,11 +1212,54 @@ func (g *gvarTable) compositeDeltas(gid uint16, compCount int, coords []float64)
 		}
 	}
 	lsbShift := acc[compCount][0]
-	for i := 0; i < compCount; i++ {
+	advDelta := acc[compCount+1][0] - lsbShift
+	return acc[:compCount], lsbShift, advDelta, true
+}
+
+// compositeDeltas 计算顶层复合字形扣减左幽灵点后的各组件gvar平移增量以及幽灵点前进宽度增量
+// 入参: gid 复合字形编号, compCount 组件总数, coords 当前归一化轴坐标
+// 返回: [][2]float64 各组件(dx,dy)平移增量切片, float64 幽灵点水平前进宽度增量, bool 是否存在变体数据
+func (g *gvarTable) compositeDeltas(gid uint16, compCount int, coords []float64) ([][2]float64, float64, bool) {
+	acc, lsbShift, advDelta, ok := g.compositeDeltasRaw(gid, compCount, coords)
+	if !ok {
+		return nil, 0, false
+	}
+	for i := range acc {
 		acc[i][0] -= lsbShift
 	}
-	advDelta := acc[compCount+1][0] - lsbShift
-	return acc[:compCount], advDelta, true
+	return acc, advDelta, true
+}
+
+// glyphLSBShift 计算指定简单或复合字形在当前归一化轴坐标下gvar左幽灵点phantom[0].x的水平偏移量
+// 入参: glyf glyf表原始字节, loca 字形偏移表, gid 目标字形编号, coords 当前归一化轴坐标
+// 返回: float64 左幽灵点phantom[0].x水平偏移量
+func (g *gvarTable) glyphLSBShift(glyf []byte, loca []uint32, gid uint16, coords []float64) float64 {
+	if g == nil || len(coords) == 0 || int(gid)+1 >= len(loca) {
+		return 0
+	}
+	start := loca[gid]
+	end := loca[gid+1]
+	if end <= start || uint64(end) > uint64(len(glyf)) || end-start < 10 {
+		return 0
+	}
+	raw := glyf[start:end]
+	nc := int(int16(binary.BigEndian.Uint16(raw[0:2])))
+	var pointCount int
+	if nc > 0 {
+		if 10+nc*2 > len(raw) {
+			return 0
+		}
+		pointCount = int(binary.BigEndian.Uint16(raw[10+(nc-1)*2:])) + 1
+	} else if nc < 0 {
+		pointCount = len(collectCompositeComponentGIDs(glyf, loca, gid))
+	} else {
+		return 0
+	}
+	_, lsbShift, _, ok := g.compositeDeltasRaw(gid, pointCount, coords)
+	if !ok {
+		return 0
+	}
+	return lsbShift
 }
 
 // normalizeCoords 按fvar范围钳制与avar分段映射将用户空间轴值集合转为[-1,1]归一化坐标切片

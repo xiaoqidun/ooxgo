@@ -382,7 +382,7 @@ type SlideAnimation struct {
 	Tracks                 []SlideAnimTrack
 	Transition             string
 	Filter                 string
-	CmdType                string
+	CommandType            string
 	Command                string
 	SubTargetType          string
 	SubTargetBuild         string
@@ -511,22 +511,22 @@ type SlideHandoutMaster struct {
 	owner         *Presentation
 }
 
-// SlideGeometryGuide 表示DrawingML自定义几何<a:avLst>或<a:gdLst>中的单个命名导引公式
-type SlideGeometryGuide struct {
+// GeometryGuide 表示DrawingML自定义几何<a:avLst>或<a:gdLst>中的单个命名导引公式
+type GeometryGuide struct {
 	Name    string
 	Formula string
 }
 
-// SlideGeometryTextRect 表示DrawingML自定义几何<a:rect>文本框边界公式表达式
-type SlideGeometryTextRect struct {
+// GeometryTextRect 表示DrawingML自定义几何<a:rect>文本框边界公式表达式
+type GeometryTextRect struct {
 	Left   string
 	Top    string
 	Right  string
 	Bottom string
 }
 
-// SlideCustomGeometryCmd 表示DrawingML自定义几何子路径中的单条矢量绘图指令
-type SlideCustomGeometryCmd struct {
+// CustomGeometryCmd 表示DrawingML自定义几何子路径中的单条矢量绘图指令
+type CustomGeometryCmd struct {
 	Kind       string
 	Points     [][2]string
 	WR         string
@@ -535,18 +535,18 @@ type SlideCustomGeometryCmd struct {
 	SwingAngle string
 }
 
-// SlideCustomGeometryPath 表示DrawingML自定义几何<a:pathLst>中的单条子路径定义
-type SlideCustomGeometryPath struct {
+// CustomGeometryPath 表示DrawingML自定义几何<a:pathLst>中的单条子路径定义
+type CustomGeometryPath struct {
 	Width       float64
 	Height      float64
 	Fill        string
 	Stroke      bool
 	ExtrusionOK bool
-	Commands    []SlideCustomGeometryCmd
+	Commands    []CustomGeometryCmd
 }
 
-// SlideGeometryAdjustHandle 表示DrawingML自定义几何<a:ahLst>中的二维直角或极坐标调整手柄定义
-type SlideGeometryAdjustHandle struct {
+// GeometryAdjustHandle 表示DrawingML自定义几何<a:ahLst>中的二维直角或极坐标调整手柄定义
+type GeometryAdjustHandle struct {
 	Kind          string
 	PosX          string
 	PosY          string
@@ -564,21 +564,21 @@ type SlideGeometryAdjustHandle struct {
 	MaxAngle      string
 }
 
-// SlideGeometryConnectionSite 表示DrawingML自定义几何<a:cxnLst>中的单个连接点角度与坐标表达式
-type SlideGeometryConnectionSite struct {
+// GeometryConnectionSite 表示DrawingML自定义几何<a:cxnLst>中的单个连接点角度与坐标表达式
+type GeometryConnectionSite struct {
 	Angle string
 	PosX  string
 	PosY  string
 }
 
-// SlideCustomGeometry 表示ECMA-376<a:custGeom>完整自定义几何导引公式、调整手柄、连接点与路径定义
-type SlideCustomGeometry struct {
-	AdjustValues    []SlideGeometryGuide
-	Guides          []SlideGeometryGuide
-	AdjustHandles   []SlideGeometryAdjustHandle
-	ConnectionSites []SlideGeometryConnectionSite
-	TextRect        *SlideGeometryTextRect
-	Paths           []SlideCustomGeometryPath
+// CustomGeometry 表示ECMA-376<a:custGeom>完整自定义几何导引公式、调整手柄、连接点与路径定义
+type CustomGeometry struct {
+	AdjustValues    []GeometryGuide
+	Guides          []GeometryGuide
+	AdjustHandles   []GeometryAdjustHandle
+	ConnectionSites []GeometryConnectionSite
+	TextRect        *GeometryTextRect
+	Paths           []CustomGeometryPath
 }
 
 // SlideMediaBookmark 表示音视频媒体中的命名时间书签（对应<p14:bmkLst>）
@@ -904,7 +904,7 @@ type SlideElement struct {
 	PresetGeometry              string
 	AdjustValues                map[string]float64
 	CustomPath                  *gfxgo.Path
-	CustomGeometry              *SlideCustomGeometry
+	CustomGeometry              *CustomGeometry
 	ListStyle                   *SlideTextStyle
 	Paragraphs                  []SlideParagraph
 	TextPadding                 [4]float64
@@ -1447,6 +1447,7 @@ type pptxRawRun struct {
 	fldID   string
 	isMath  bool
 	omml    *ommlNode
+	ommlRaw []byte
 	props   pptxRunStyleSpec
 }
 
@@ -5082,8 +5083,8 @@ func pptxScanTimingWithLimits(sc *xmlScanner, lim *pptxParseLimits) (map[string]
 							top.anim.Filter = fl
 						}
 					case "cmd":
-						if tp := sc.attrValue("type"); tp != "" && top.anim.CmdType == "" {
-							top.anim.CmdType = tp
+						if tp := sc.attrValue("type"); tp != "" && top.anim.CommandType == "" {
+							top.anim.CommandType = tp
 						}
 						if cm := sc.attrValue("cmd"); cm != "" && top.anim.Command == "" {
 							top.anim.Command = cm
@@ -5611,7 +5612,7 @@ func pptxSingleAnimationSignature(a SlideAnimation) string {
 	sb.WriteByte('|')
 	sb.WriteString(a.Filter)
 	sb.WriteByte('|')
-	sb.WriteString(a.CmdType)
+	sb.WriteString(a.CommandType)
 	sb.WriteByte('|')
 	sb.WriteString(a.Command)
 	sb.WriteByte('|')
@@ -6915,21 +6916,83 @@ func pptxScanBodyProps(sc *xmlScanner) pptxBodyProps {
 	return bp
 }
 
-// pptxScanOMMLContainer 扫描<a14:m>内的<m:oMathPara>或<m:oMath>数学公式节点
+// pptxEnsureOMMLNamespaces 确保独立OMML公式片段根标签声明必要的m/w/a命名空间前缀
+// 入参: raw 原始OMML元素XML字节切片
+// 返回: []byte 具备完备命名空间声明的OMML字节切片
+func pptxEnsureOMMLNamespaces(raw []byte) []byte {
+	raw = bytes.TrimSpace(stripUTF8BOM(raw))
+	if len(raw) == 0 {
+		return raw
+	}
+	sc := newXMLScanner(raw)
+	for sc.next() {
+		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
+			continue
+		}
+		hasM := false
+		hasW := false
+		hasA := false
+		for _, attr := range sc.attrs {
+			switch string(attr.name) {
+			case "xmlns:m":
+				hasM = true
+			case "xmlns:w":
+				hasW = true
+			case "xmlns:a":
+				hasA = true
+			}
+		}
+		needM := !hasM && (bytes.HasPrefix(sc.rawName, []byte("m:")) || bytes.Contains(raw, []byte("<m:")))
+		needW := !hasW && (bytes.Contains(raw, []byte("<w:")) || bytes.Contains(raw, []byte(" w:")))
+		needA := !hasA && (bytes.Contains(raw, []byte("<a:")) || bytes.Contains(raw, []byte(" a:")))
+		if !needM && !needW && !needA {
+			return raw
+		}
+		insertPos := sc.pos - 1
+		if sc.kind == xmlSelfClose && insertPos > sc.tagStart && raw[insertPos-1] == '/' {
+			insertPos--
+		}
+		out := make([]byte, 0, len(raw)+160)
+		out = append(out, raw[:insertPos]...)
+		if needM {
+			out = append(out, ` xmlns:m="`...)
+			out = append(out, ommlNSMath...)
+			out = append(out, '"')
+		}
+		if needW {
+			out = append(out, ` xmlns:w="`...)
+			out = append(out, ommlNSWord...)
+			out = append(out, '"')
+		}
+		if needA {
+			out = append(out, ` xmlns:a="`...)
+			out = append(out, pptxNSA...)
+			out = append(out, '"')
+		}
+		out = append(out, raw[insertPos:]...)
+		return out
+	}
+	return raw
+}
+
+// pptxScanOMMLContainerWithRaw 扫描<a14:m>内的<m:oMathPara>或<m:oMath>节点并同时捕获保真原始XML
 // 入参: sc 指向数学公式容器起始标签的XML扫描器
-// 返回: *ommlNode 解析后的OMML数学公式根节点，无效返回nil
-func pptxScanOMMLContainer(sc *xmlScanner) *ommlNode {
+// 返回: *ommlNode 解析后的OMML数学公式根节点, []byte 自包含命名空间的原始OMML字节切片
+func pptxScanOMMLContainerWithRaw(sc *xmlScanner) (*ommlNode, []byte) {
 	if sc.kind != xmlStart {
-		return nil
+		return nil, nil
 	}
 	var node *ommlNode
+	var rawXML []byte
 	depth := 1
 	for depth > 0 && sc.next() {
 		switch sc.kind {
 		case xmlStart, xmlSelfClose:
 			if sc.isLocal("oMathPara") || sc.isLocal("oMath") {
-				if parsed := parseOMMLMath(sc); parsed != nil {
+				raw := sc.captureElementXML()
+				if parsed := parseOMMLBytes(raw); parsed != nil {
 					node = parsed
+					rawXML = pptxEnsureOMMLNamespaces(raw)
 				}
 				continue
 			}
@@ -6940,6 +7003,14 @@ func pptxScanOMMLContainer(sc *xmlScanner) *ommlNode {
 			depth--
 		}
 	}
+	return node, rawXML
+}
+
+// pptxScanOMMLContainer 扫描<a14:m>内的<m:oMathPara>或<m:oMath>数学公式节点
+// 入参: sc 指向数学公式容器起始标签的XML扫描器
+// 返回: *ommlNode 解析后的OMML数学公式根节点，无效返回nil
+func pptxScanOMMLContainer(sc *xmlScanner) *ommlNode {
+	node, _ := pptxScanOMMLContainerWithRaw(sc)
 	return node
 }
 
@@ -7017,14 +7088,15 @@ func pptxScanParaContent(sc *xmlScanner, para *pptxRawPara) bool {
 					continue
 				case "m":
 					if sc.kind == xmlStart {
-						if node := pptxScanOMMLContainer(sc); node != nil {
-							para.runs = append(para.runs, pptxRawRun{text: ommlExtractPlainText(node), isMath: true, omml: node})
+						if node, rawXML := pptxScanOMMLContainerWithRaw(sc); node != nil {
+							para.runs = append(para.runs, pptxRawRun{text: ommlExtractPlainText(node), isMath: true, omml: node, ommlRaw: rawXML})
 						}
 						continue
 					}
 				case "oMathPara", "oMath":
-					if node := parseOMMLMath(sc); node != nil {
-						para.runs = append(para.runs, pptxRawRun{text: ommlExtractPlainText(node), isMath: true, omml: node})
+					raw := sc.captureElementXML()
+					if node := parseOMMLBytes(raw); node != nil {
+						para.runs = append(para.runs, pptxRawRun{text: ommlExtractPlainText(node), isMath: true, omml: node, ommlRaw: pptxEnsureOMMLNamespaces(raw)})
 					}
 					continue
 				case "endParaRPr":
@@ -10168,13 +10240,28 @@ func pptxResolveParagraphs(pkg *opcPackage, partPath string, slideNum int, rawPa
 				}
 				resolvedNode := ommlCloneNode(rr.omml)
 				ommlResolveNodeTheme(resolvedNode, th, clrMap)
+				rawMath := rr.ommlRaw
+				if len(rawMath) == 0 {
+					rawMath = marshalOMMLNode(resolvedNode)
+				}
+				align := ""
+				if resolvedNode.Kind == ommlKindMathPara && resolvedNode.HasJC {
+					align = resolvedNode.JC
+				}
 				sp.Runs = append(sp.Runs, SlideRun{
 					Text:       rr.text,
 					Lang:       effRun.lang,
 					FontFamily: ommlDefaultFont,
 					FontSize:   sz,
 					Color:      col,
-					Math:       &MathFormula{RawXML: marshalOMMLNode(resolvedNode), node: resolvedNode},
+					Math: &MathFormula{
+						RawXML:     bytes.Clone(rawMath),
+						Display:    resolvedNode.Kind == ommlKindMathPara,
+						Align:      align,
+						node:       resolvedNode,
+						parsedRaw:  bytes.Clone(rawMath),
+						origRawXML: bytes.Clone(rawMath),
+					},
 				})
 				continue
 			}
@@ -14514,6 +14601,9 @@ func pptxRenderTextBoxVerticalEA(scene *PageScene, fonts *fontCatalog, innerX, i
 					st.Vertical = false
 					st.Kumimoji = true
 					st.CharScaleX = scaleX
+					if scaleX != 1.0 && st.Width > 0 {
+						st.Width *= scaleX
+					}
 					st.Underline = it.run.Underline
 					st.UnderlineStyle = it.run.UnderlineStyle
 					st.UnderlineColor = cloneColorPtr(it.run.UnderlineColor)
@@ -14621,7 +14711,7 @@ func pptxRenderTextBoxVerticalEA(scene *PageScene, fonts *fontCatalog, innerX, i
 					if isVert {
 						st.VerticalMode = renderMode
 					}
-					st.Kumimoji = it.run.Kumimoji
+					st.Kumimoji = false
 					if isVert {
 						st.CharSpacing = it.run.CharSpacing + extraPerRune
 					}
@@ -18184,8 +18274,16 @@ func pptxCloneMathFormulaPtr(m *MathFormula) *MathFormula {
 	if len(raw) == 0 && m.node != nil {
 		raw = marshalOMMLNode(m.node)
 	}
-	cp := &MathFormula{RawXML: raw}
-	if len(raw) > 0 {
+	cp := &MathFormula{
+		RawXML:     raw,
+		Display:    m.Display,
+		Align:      m.Align,
+		parsedRaw:  bytes.Clone(raw),
+		origRawXML: bytes.Clone(raw),
+	}
+	if m.node != nil && (len(m.RawXML) == 0 || bytes.Equal(m.RawXML, m.parsedRaw) || bytes.Equal(m.RawXML, m.origRawXML)) {
+		cp.node = ommlCloneNode(m.node)
+	} else if len(raw) > 0 {
 		cp.node = parseOMMLBytes(raw)
 	}
 	return cp
@@ -18240,10 +18338,10 @@ func pptxCloneThemePublicPtr(t *Theme) *Theme {
 				cf := f
 				cf.Color = cloneColorPtr(f.Color)
 				cf.BackgroundColor = cloneColorPtr(f.BackgroundColor)
-				cf.GradScaled = pptxCloneBoolPtr(f.GradScaled)
+				cf.GradientScaled = pptxCloneBoolPtr(f.GradientScaled)
 				cf.RotateWithShape = pptxCloneBoolPtr(f.RotateWithShape)
-				if len(f.GradStops) > 0 {
-					cf.GradStops = append([]ThemeGradientStop(nil), f.GradStops...)
+				if len(f.GradientStops) > 0 {
+					cf.GradientStops = append([]ThemeGradientStop(nil), f.GradientStops...)
 				}
 				cf.RawXML = bytes.Clone(f.RawXML)
 				out[i] = cf
@@ -19255,30 +19353,30 @@ func pptxCloneSlidePtrWithTimingLimits(src *Slide, maxDepth, maxNodes int) *Slid
 	return &cp
 }
 
-// pptxCustomGeometryToPublic 将内部dmlCustomGeom转换为公开*SlideCustomGeometry结构以支持导引公式完整往返
+// pptxCustomGeometryToPublic 将内部dmlCustomGeom转换为公开*CustomGeometry结构以支持导引公式完整往返
 // 入参: cg 内部自定义几何指针
-// 返回: *SlideCustomGeometry 公开自定义几何指针，输入为nil返回nil
-func pptxCustomGeometryToPublic(cg *dmlCustomGeom) *SlideCustomGeometry {
+// 返回: *CustomGeometry 公开自定义几何指针，输入为nil返回nil
+func pptxCustomGeometryToPublic(cg *dmlCustomGeom) *CustomGeometry {
 	if cg == nil {
 		return nil
 	}
-	out := &SlideCustomGeometry{}
+	out := &CustomGeometry{}
 	if len(cg.AvLst) > 0 {
-		out.AdjustValues = make([]SlideGeometryGuide, len(cg.AvLst))
+		out.AdjustValues = make([]GeometryGuide, len(cg.AvLst))
 		for i, g := range cg.AvLst {
-			out.AdjustValues[i] = SlideGeometryGuide{Name: g.Name, Formula: g.Formula}
+			out.AdjustValues[i] = GeometryGuide{Name: g.Name, Formula: g.Formula}
 		}
 	}
 	if len(cg.GdLst) > 0 {
-		out.Guides = make([]SlideGeometryGuide, len(cg.GdLst))
+		out.Guides = make([]GeometryGuide, len(cg.GdLst))
 		for i, g := range cg.GdLst {
-			out.Guides[i] = SlideGeometryGuide{Name: g.Name, Formula: g.Formula}
+			out.Guides[i] = GeometryGuide{Name: g.Name, Formula: g.Formula}
 		}
 	}
 	if len(cg.AhLst) > 0 {
-		out.AdjustHandles = make([]SlideGeometryAdjustHandle, len(cg.AhLst))
+		out.AdjustHandles = make([]GeometryAdjustHandle, len(cg.AhLst))
 		for i, h := range cg.AhLst {
-			out.AdjustHandles[i] = SlideGeometryAdjustHandle{
+			out.AdjustHandles[i] = GeometryAdjustHandle{
 				Kind:          h.Kind,
 				PosX:          h.PosX,
 				PosY:          h.PosY,
@@ -19298,34 +19396,34 @@ func pptxCustomGeometryToPublic(cg *dmlCustomGeom) *SlideCustomGeometry {
 		}
 	}
 	if len(cg.CxnLst) > 0 {
-		out.ConnectionSites = make([]SlideGeometryConnectionSite, len(cg.CxnLst))
+		out.ConnectionSites = make([]GeometryConnectionSite, len(cg.CxnLst))
 		for i, c := range cg.CxnLst {
-			out.ConnectionSites[i] = SlideGeometryConnectionSite{Angle: c.Ang, PosX: c.PosX, PosY: c.PosY}
+			out.ConnectionSites[i] = GeometryConnectionSite{Angle: c.Ang, PosX: c.PosX, PosY: c.PosY}
 		}
 	}
 	if cg.TextRect.Has {
-		out.TextRect = &SlideGeometryTextRect{Left: cg.TextRect.L, Top: cg.TextRect.T, Right: cg.TextRect.R, Bottom: cg.TextRect.B}
+		out.TextRect = &GeometryTextRect{Left: cg.TextRect.L, Top: cg.TextRect.T, Right: cg.TextRect.R, Bottom: cg.TextRect.B}
 	}
 	if len(cg.Paths) > 0 {
-		out.Paths = make([]SlideCustomGeometryPath, len(cg.Paths))
+		out.Paths = make([]CustomGeometryPath, len(cg.Paths))
 		for i, p := range cg.Paths {
-			cp := SlideCustomGeometryPath{Width: p.W, Height: p.H, Fill: p.Fill, Stroke: p.Stroke, ExtrusionOK: p.ExtrusionOK}
+			cp := CustomGeometryPath{Width: p.W, Height: p.H, Fill: p.Fill, Stroke: p.Stroke, ExtrusionOK: p.ExtrusionOK}
 			if len(p.Cmds) > 0 {
-				cp.Commands = make([]SlideCustomGeometryCmd, 0, len(p.Cmds))
+				cp.Commands = make([]CustomGeometryCmd, 0, len(p.Cmds))
 				for _, cmd := range p.Cmds {
 					switch cmd.Kind {
 					case dmlCmdMoveTo:
-						cp.Commands = append(cp.Commands, SlideCustomGeometryCmd{Kind: "moveTo", Points: [][2]string{cmd.Pts[0]}})
+						cp.Commands = append(cp.Commands, CustomGeometryCmd{Kind: "moveTo", Points: [][2]string{cmd.Pts[0]}})
 					case dmlCmdLnTo:
-						cp.Commands = append(cp.Commands, SlideCustomGeometryCmd{Kind: "lnTo", Points: [][2]string{cmd.Pts[0]}})
+						cp.Commands = append(cp.Commands, CustomGeometryCmd{Kind: "lnTo", Points: [][2]string{cmd.Pts[0]}})
 					case dmlCmdCubicBezTo:
-						cp.Commands = append(cp.Commands, SlideCustomGeometryCmd{Kind: "cubicBezTo", Points: [][2]string{cmd.Pts[0], cmd.Pts[1], cmd.Pts[2]}})
+						cp.Commands = append(cp.Commands, CustomGeometryCmd{Kind: "cubicBezTo", Points: [][2]string{cmd.Pts[0], cmd.Pts[1], cmd.Pts[2]}})
 					case dmlCmdQuadBezTo:
-						cp.Commands = append(cp.Commands, SlideCustomGeometryCmd{Kind: "quadBezTo", Points: [][2]string{cmd.Pts[0], cmd.Pts[1]}})
+						cp.Commands = append(cp.Commands, CustomGeometryCmd{Kind: "quadBezTo", Points: [][2]string{cmd.Pts[0], cmd.Pts[1]}})
 					case dmlCmdArcTo:
-						cp.Commands = append(cp.Commands, SlideCustomGeometryCmd{Kind: "arcTo", WR: cmd.WR, HR: cmd.HR, StartAngle: cmd.StAng, SwingAngle: cmd.SwAng})
+						cp.Commands = append(cp.Commands, CustomGeometryCmd{Kind: "arcTo", WR: cmd.WR, HR: cmd.HR, StartAngle: cmd.StAng, SwingAngle: cmd.SwAng})
 					case dmlCmdClose:
-						cp.Commands = append(cp.Commands, SlideCustomGeometryCmd{Kind: "close"})
+						cp.Commands = append(cp.Commands, CustomGeometryCmd{Kind: "close"})
 					}
 				}
 			}
@@ -19335,10 +19433,10 @@ func pptxCustomGeometryToPublic(cg *dmlCustomGeom) *SlideCustomGeometry {
 	return out
 }
 
-// pptxCustomGeometryFromPublic 将公开*SlideCustomGeometry结构转换为内部*dmlCustomGeom供导引公式求值渲染
+// pptxCustomGeometryFromPublic 将公开*CustomGeometry结构转换为内部*dmlCustomGeom供导引公式求值渲染
 // 入参: cg 公开自定义几何指针
 // 返回: *dmlCustomGeom 内部自定义几何指针，输入为nil返回nil
-func pptxCustomGeometryFromPublic(cg *SlideCustomGeometry) *dmlCustomGeom {
+func pptxCustomGeometryFromPublic(cg *CustomGeometry) *dmlCustomGeom {
 	if cg == nil {
 		return nil
 	}
@@ -19432,36 +19530,36 @@ func pptxCustomGeometryFromPublic(cg *SlideCustomGeometry) *dmlCustomGeom {
 	return out
 }
 
-// pptxCloneCustomGeometry 深拷贝公开*SlideCustomGeometry自定义几何结构指针
+// pptxCloneCustomGeometry 深拷贝公开*CustomGeometry自定义几何结构指针
 // 入参: src 源自定义几何指针
-// 返回: *SlideCustomGeometry 深拷贝后的自定义几何指针
-func pptxCloneCustomGeometry(src *SlideCustomGeometry) *SlideCustomGeometry {
+// 返回: *CustomGeometry 深拷贝后的自定义几何指针
+func pptxCloneCustomGeometry(src *CustomGeometry) *CustomGeometry {
 	if src == nil {
 		return nil
 	}
-	dst := &SlideCustomGeometry{}
+	dst := &CustomGeometry{}
 	if len(src.AdjustValues) > 0 {
-		dst.AdjustValues = append([]SlideGeometryGuide(nil), src.AdjustValues...)
+		dst.AdjustValues = append([]GeometryGuide(nil), src.AdjustValues...)
 	}
 	if len(src.Guides) > 0 {
-		dst.Guides = append([]SlideGeometryGuide(nil), src.Guides...)
+		dst.Guides = append([]GeometryGuide(nil), src.Guides...)
 	}
 	if len(src.AdjustHandles) > 0 {
-		dst.AdjustHandles = append([]SlideGeometryAdjustHandle(nil), src.AdjustHandles...)
+		dst.AdjustHandles = append([]GeometryAdjustHandle(nil), src.AdjustHandles...)
 	}
 	if len(src.ConnectionSites) > 0 {
-		dst.ConnectionSites = append([]SlideGeometryConnectionSite(nil), src.ConnectionSites...)
+		dst.ConnectionSites = append([]GeometryConnectionSite(nil), src.ConnectionSites...)
 	}
 	if src.TextRect != nil {
 		tr := *src.TextRect
 		dst.TextRect = &tr
 	}
 	if len(src.Paths) > 0 {
-		dst.Paths = make([]SlideCustomGeometryPath, len(src.Paths))
+		dst.Paths = make([]CustomGeometryPath, len(src.Paths))
 		for i, p := range src.Paths {
 			cp := p
 			if len(p.Commands) > 0 {
-				cp.Commands = make([]SlideCustomGeometryCmd, len(p.Commands))
+				cp.Commands = make([]CustomGeometryCmd, len(p.Commands))
 				for j, c := range p.Commands {
 					cc := c
 					if len(c.Points) > 0 {
@@ -19625,7 +19723,7 @@ func pptxFillToScenePaint(fill dmlFill, gradFlip string, bounds gfxgo.Rect, them
 		}
 		switch flipMode {
 		case "x", "y", "xy":
-			p.GradFlip = flipMode
+			p.GradientFlip = flipMode
 			p.Spread = gfxgo.SpreadReflect
 			if !hasTileRect {
 				p.End = gfxgo.Pt(cx, cy)
@@ -19645,7 +19743,7 @@ func pptxFillToScenePaint(fill dmlFill, gradFlip string, bounds gfxgo.Rect, them
 			p.Spread = gfxgo.SpreadRepeat
 		}
 		if flipMode == "x" || flipMode == "y" || flipMode == "xy" {
-			p.GradFlip = flipMode
+			p.GradientFlip = flipMode
 			p.Spread = gfxgo.SpreadReflect
 		}
 		return applyRotFlag(p)
@@ -19678,7 +19776,7 @@ func pptxFillToScenePaint(fill dmlFill, gradFlip string, bounds gfxgo.Rect, them
 		p.Spread = gfxgo.SpreadRepeat
 	}
 	if flipMode == "x" || flipMode == "y" || flipMode == "xy" {
-		p.GradFlip = flipMode
+		p.GradientFlip = flipMode
 		p.Spread = gfxgo.SpreadReflect
 	}
 	return applyRotFlag(p)
@@ -20493,7 +20591,7 @@ func pptxSlideFingerprint(s *Slide) [32]byte {
 		wFloat(ie.AlphaModulateFixed)
 		wBool(ie.HasAlphaModulate)
 		wFloat(ie.Luminance)
-		wFloat(ie.LuminanceContrast)
+		wFloat(ie.Contrast)
 		wBool(ie.Grayscale)
 		wFloat(ie.BiLevel)
 		wBool(ie.HasBiLevel)
@@ -20651,7 +20749,7 @@ func pptxSlideFingerprint(s *Slide) [32]byte {
 			wFloat(p.FillToRect[i])
 		}
 		wRect(p.TileRect)
-		wStr(p.GradFlip)
+		wStr(p.GradientFlip)
 		wStr(p.PathType)
 		wStr(p.Pattern)
 		wBytes(p.ImageData)
@@ -20841,359 +20939,19 @@ func pptxSlideFingerprint(s *Slide) [32]byte {
 			}
 		}
 	}
-	wChartTS := func(ts *ChartTextStyle) {
-		if ts == nil {
-			wByte(0)
-			return
-		}
-		wByte(1)
-		wStr(ts.FontFamily)
-		wFloat(ts.FontSize)
-		wBool(ts.Bold)
-		wBool(ts.Italic)
-		wColorPtr(ts.Color)
-	}
-	wChartSurface := func(sf *ChartSurfaceStyle) {
-		if sf == nil {
-			wByte(0)
-			return
-		}
-		wByte(1)
-		wInt(sf.Thickness)
-		wPaint(sf.Fill)
-		wStroke(sf.Stroke)
-	}
-	wChartDataTable := func(dt *ChartDataTable) {
-		if dt == nil {
-			wByte(0)
-			return
-		}
-		wByte(1)
-		wBoolPtr(dt.ShowHorizontalBorder)
-		wBoolPtr(dt.ShowVerticalBorder)
-		wBoolPtr(dt.ShowOutline)
-		wBoolPtr(dt.ShowKeys)
-		wPaint(dt.Fill)
-		wStroke(dt.Stroke)
-		wChartTS(dt.TextStyle)
-	}
-	wChartRegionMap := func(rm *ChartRegionMapConfig) {
-		if rm == nil {
-			wByte(0)
-			return
-		}
-		wByte(1)
-		wStr(rm.ProjectionType)
-		wStr(rm.ViewedRegionType)
-		wStr(rm.CultureLanguage)
-		wStr(rm.CultureRegion)
-		wStr(rm.ColorMode)
-		wColorPtr(rm.MinColor)
-		wColorPtr(rm.MidColor)
-		wColorPtr(rm.MaxColor)
-		wInt(len(rm.CategoryColors))
-		for _, cc := range rm.CategoryColors {
-			wColor(cc)
-		}
-		wStr(rm.GeoCacheXML)
-	}
-	wChartML := func(ml *ChartManualLayout) {
-		if ml == nil {
-			wByte(0)
-			return
-		}
-		wByte(1)
-		wFloat(ml.X)
-		wFloat(ml.Y)
-		wFloat(ml.Width)
-		wFloat(ml.Height)
-	}
-	wChartAxis := func(ax ChartAxis) {
-		wStr(ax.Title)
-		wBool(ax.Hidden)
-		wFloatPtr(ax.Min)
-		wFloatPtr(ax.Max)
-		wFloatPtr(ax.MajorUnit)
-		wFloatPtr(ax.MinorUnit)
-		wStr(ax.NumberFormat)
-		wFloat(ax.LogBase)
-		wBool(ax.Reverse)
-		wBoolPtr(ax.ShowMajorGridLines)
-		wBool(ax.ShowMinorGridLines)
-		wStr(ax.Crosses)
-		wFloatPtr(ax.CrossesAt)
-		wStr(ax.MajorTickMark)
-		wStr(ax.MinorTickMark)
-		wStr(ax.TickLabelPosition)
-		wStr(ax.DisplayUnits)
-		wFloat(ax.CustomDisplayUnit)
-		wBoolPtr(ax.ShowDisplayUnitsLabel)
-		wBool(ax.IsDateAxis)
-		wStr(ax.BaseTimeUnit)
-		wStr(ax.MajorTimeUnit)
-		wStr(ax.MinorTimeUnit)
-		wStroke(ax.Stroke)
-		wChartTS(ax.TextStyle)
-		wChartTS(ax.TitleStyle)
-	}
-	wChartDL := func(dl *ChartDataLabels) {
-		if dl == nil {
-			wByte(0)
-			return
-		}
-		wByte(1)
-		wBool(dl.ShowValue)
-		wBool(dl.ShowCategory)
-		wBool(dl.ShowSeries)
-		wBool(dl.ShowPercent)
-		wBool(dl.ShowBubbleSize)
-		wBool(dl.ShowLeaderLines)
-		wStr(dl.Position)
-		wStr(dl.NumberFormat)
-		wStr(dl.Separator)
-		wPaint(dl.Fill)
-		wStroke(dl.Stroke)
-		wStroke(dl.LeaderLineStroke)
-		wChartTS(dl.TextStyle)
-	}
-	wChartTrendLabel := func(tl *ChartTrendlineLabel) {
-		if tl == nil {
-			wByte(0)
-			return
-		}
-		wByte(1)
-		wStr(tl.NumberFormat)
-		wStr(tl.FontFamily)
-		wFloat(tl.FontSize)
-		wBool(tl.Bold)
-		wBool(tl.Italic)
-		wColorPtr(tl.Color)
-		wPaint(tl.Fill)
-		wStroke(tl.Stroke)
-		wChartML(tl.ManualLayout)
-	}
-	wChartTrendline := func(tr ChartTrendline) {
-		wStr(tr.Type)
-		wInt(tr.Order)
-		wInt(tr.Period)
-		wFloat(tr.Forward)
-		wFloat(tr.Backward)
-		wFloatPtr(tr.Intercept)
-		wBool(tr.DisplayEquation)
-		wBool(tr.DisplayRSquared)
-		wStroke(tr.Stroke)
-		wChartTrendLabel(tr.Label)
-	}
 	wChart := func(c *Chart) {
 		if c == nil {
 			wByte(0)
 			return
 		}
 		wByte(1)
-		wStr(string(c.Type))
-		wBool(c.IsChartEx)
-		wBool(c.Date1904)
-		wStr(c.DisplayBlanksAs)
-		wBoolPtr(c.PlotVisibleOnly)
-		wBoolPtr(c.RoundedCorners)
-		wStr(c.Title)
-		wChartTS(c.TitleStyle)
-		wStr(c.Grouping)
-		wInt(c.StyleID)
-		wStr(c.Legend.Position)
-		wBool(c.Legend.Overlay)
-		wChartML(c.Legend.ManualLayout)
-		wPaint(c.Legend.Fill)
-		wStroke(c.Legend.Stroke)
-		wChartTS(c.Legend.TextStyle)
-		wChartAxis(c.CategoryAxis)
-		wChartAxis(c.ValueAxis)
-		if c.SecondaryCategoryAxis == nil {
-			wByte(0)
-		} else {
-			wByte(1)
-			wChartAxis(*c.SecondaryCategoryAxis)
-		}
-		if c.SecondaryValueAxis == nil {
-			wByte(0)
-		} else {
-			wByte(1)
-			wChartAxis(*c.SecondaryValueAxis)
-		}
-		if c.DepthAxis == nil {
-			wByte(0)
-		} else {
-			wByte(1)
-			wChartAxis(*c.DepthAxis)
-		}
-		wChartDL(c.DataLabels)
-		wChartDataTable(c.DataTable)
-		wBoolPtr(c.VaryColors)
-		if c.GapWidth == nil {
-			wByte(0)
-		} else {
-			wByte(1)
-			wInt(*c.GapWidth)
-		}
-		if c.Overlap == nil {
-			wByte(0)
-		} else {
-			wByte(1)
-			wInt(*c.Overlap)
-		}
-		wStr(c.Bar3DShape)
-		wInt(c.HoleSize)
-		wInt(c.FirstSliceAngle)
-		wStr(c.OfPieType)
-		wStr(c.SplitType)
-		wFloat(c.SplitPosition)
-		wInt(len(c.SecondPiePoints))
-		for _, sp := range c.SecondPiePoints {
-			wInt(sp)
-		}
-		wInt(c.SecondPieSize)
-		wBool(c.Wireframe)
-		wPaint(c.Background)
-		wStroke(c.Border)
-		wPaint(c.PlotBackground)
-		wStroke(c.PlotBorder)
-		if c.View3D == nil {
-			wByte(0)
-		} else {
-			wByte(1)
-			wInt(c.View3D.RotationX)
-			wInt(c.View3D.RotationY)
-			wInt(c.View3D.Perspective)
-			wInt(c.View3D.DepthPercent)
-			wInt(c.View3D.HeightPercent)
-			wBoolPtr(c.View3D.RightAngleAxes)
-		}
-		wChartSurface(c.Floor)
-		wChartSurface(c.SideWall)
-		wChartSurface(c.BackWall)
-		if c.UpDownBars == nil {
-			wByte(0)
-		} else {
-			wByte(1)
-			wInt(c.UpDownBars.GapWidth)
-			wPaint(c.UpDownBars.UpFill)
-			wStroke(c.UpDownBars.UpStroke)
-			wPaint(c.UpDownBars.DownFill)
-			wStroke(c.UpDownBars.DownStroke)
-		}
-		wChartML(c.ManualLayout)
-		wChartML(c.TitleLayout)
-		wChartRegionMap(c.RegionMap)
+		cf := chartStructFingerprint(c)
+		h.Write(cf[:])
 		wBytes(c.StyleXML)
 		wBytes(c.ColorStyleXML)
 		wBytes(c.RawXML)
 		wBytes(c.ExternalWorkbook)
 		wBoolPtr(c.EmbedWorkbook)
-		wInt(len(c.Series))
-		for _, ser := range c.Series {
-			wStr(ser.Name)
-			wStr(ser.NameFormula)
-			wStr(string(ser.Type))
-			wStr(ser.Grouping)
-			wBoolPtr(ser.VaryColors)
-			wBool(ser.SecondaryAxis)
-			wInt(len(ser.Categories))
-			for _, cat := range ser.Categories {
-				wStr(cat)
-			}
-			wInt(len(ser.CategoryLevels))
-			for _, lv := range ser.CategoryLevels {
-				wInt(len(lv))
-				for _, cat := range lv {
-					wStr(cat)
-				}
-			}
-			wStr(ser.CategoryFormula)
-			wInt(len(ser.Values))
-			for _, v := range ser.Values {
-				wFloat(v)
-			}
-			wStr(ser.ValueFormula)
-			wInt(len(ser.XValues))
-			for _, v := range ser.XValues {
-				wFloat(v)
-			}
-			wStr(ser.XFormula)
-			wInt(len(ser.BubbleSizes))
-			for _, v := range ser.BubbleSizes {
-				wFloat(v)
-			}
-			wStr(ser.BubbleFormula)
-			wBool(ser.Smooth)
-			wBool(ser.InvertIfNegative)
-			wPaint(ser.InvertFill)
-			wStr(ser.Marker)
-			wFloat(ser.MarkerSize)
-			wPaint(ser.MarkerFill)
-			wStroke(ser.MarkerStroke)
-			wInt(ser.Explosion)
-			wPaint(ser.Fill)
-			wStroke(ser.Stroke)
-			wChartDL(ser.DataLabels)
-			wStr(ser.DataLabelsRange)
-			wInt(len(ser.CustomDataLabels))
-			for _, cdl := range ser.CustomDataLabels {
-				wStr(cdl)
-			}
-			wInt(len(ser.Trendlines))
-			for _, tr := range ser.Trendlines {
-				wChartTrendline(tr)
-			}
-			wInt(len(ser.ErrorBars))
-			for _, eb := range ser.ErrorBars {
-				wStr(eb.Direction)
-				wStr(eb.BarType)
-				wStr(eb.ValueType)
-				wFloat(eb.Value)
-				wBool(eb.NoEndCap)
-				wInt(len(eb.Plus))
-				for _, v := range eb.Plus {
-					wFloat(v)
-				}
-				wInt(len(eb.Minus))
-				for _, v := range eb.Minus {
-					wFloat(v)
-				}
-				wStr(eb.PlusFormula)
-				wStr(eb.MinusFormula)
-				wStroke(eb.Stroke)
-			}
-			wInt(len(ser.DataPoints))
-			for _, dp := range ser.DataPoints {
-				wInt(dp.Index)
-				wInt(dp.Explosion)
-				wBool(dp.InvertIfNegative)
-				wPaint(dp.InvertFill)
-				wStr(dp.Marker)
-				wFloat(dp.MarkerSize)
-				wPaint(dp.MarkerFill)
-				wStroke(dp.MarkerStroke)
-				wPaint(dp.Fill)
-				wStroke(dp.Stroke)
-			}
-			wInt(len(ser.Subtotals))
-			for _, st := range ser.Subtotals {
-				wInt(st)
-			}
-			wBoolPtr(ser.ShowConnectorLines)
-			wStroke(ser.ConnectorStroke)
-			wInt(ser.BinCount)
-			wFloat(ser.BinWidth)
-			wFloatPtr(ser.OverflowBin)
-			wFloatPtr(ser.UnderflowBin)
-			wBool(ser.BinByCategory)
-			wStr(ser.QuartileMethod)
-			wBoolPtr(ser.ShowMeanLine)
-			wBoolPtr(ser.ShowMeanMarker)
-			wBoolPtr(ser.ShowInnerPoints)
-			wBoolPtr(ser.ShowOutliers)
-			wStr(ser.ParentLabelLayout)
-		}
 	}
 	wTable := func(t *SlideTable) {
 		if t == nil {
@@ -21347,16 +21105,16 @@ func pptxSlideFingerprint(s *Slide) [32]byte {
 		wByte(1)
 		wFloat(sp3.Z)
 		wStr(sp3.Material)
-		wFloat(sp3.ExtrusionH)
+		wFloat(sp3.ExtrusionHeight)
 		wColorPtr(sp3.ExtrusionColor)
-		wFloat(sp3.ContourW)
+		wFloat(sp3.ContourWidth)
 		wColorPtr(sp3.ContourColor)
 		wStr(sp3.BevelTopPreset)
-		wFloat(sp3.BevelTopW)
-		wFloat(sp3.BevelTopH)
+		wFloat(sp3.BevelTopWidth)
+		wFloat(sp3.BevelTopHeight)
 		wStr(sp3.BevelBottomPreset)
-		wFloat(sp3.BevelBottomW)
-		wFloat(sp3.BevelBottomH)
+		wFloat(sp3.BevelBottomWidth)
+		wFloat(sp3.BevelBottomHeight)
 	}
 	wAction := func(a *SlideAction) {
 		if a == nil {
@@ -24264,8 +24022,8 @@ func pptxInheritDirectElementStyleDepth(el SlideElement, master *SlideMaster, la
 	return el
 }
 
-// pptxShouldShowComments 合并ReadOption覆盖开关与PresentationViewProperties.ShowComments判断当前渲染是否绘制批注锚点与卡片
-// 入参: optShow 可选ReadOption批注开关指针, vp 演示文稿视图属性指针
+// pptxShouldShowComments 合并ReaderOption覆盖开关与PresentationViewProperties.ShowComments判断当前渲染是否绘制批注锚点与卡片
+// 入参: optShow 可选ReaderOption批注开关指针, vp 演示文稿视图属性指针
 // 返回: bool 是否在页面场景上渲染批注
 func pptxShouldShowComments(optShow *bool, vp *PresentationViewProperties) bool {
 	if optShow != nil {
@@ -25780,7 +25538,7 @@ func pptxApplyPrintColorMode(scene *PageScene, colorMode string) {
 			}
 			ie.Grayscale = true
 			if isPBW {
-				ie.LuminanceContrast = math.Max(ie.LuminanceContrast, 0.35)
+				ie.Contrast = math.Max(ie.Contrast, 0.35)
 			}
 			el.Image.ImageEffects = &ie
 		}
@@ -26755,10 +26513,10 @@ func (r *Reader) HandoutPageScene(ctx context.Context, slideIndices []int, slide
 	if err != nil {
 		return nil, err
 	}
-	var opts []ReadOption
+	var opts []ReaderOption
 	opts = append(opts, WithFonts(r.fontOpts))
 	if r.warning != nil {
-		opts = append(opts, WithReadWarning(r.warning))
+		opts = append(opts, WithWarning(r.warning))
 	}
 	return pres.HandoutPageScene(ctx, slideIndices, slidesPerPage, opts...)
 }
@@ -26771,10 +26529,10 @@ func (r *Reader) HandoutPageSceneWithOrder(ctx context.Context, slideIndices []i
 	if err != nil {
 		return nil, err
 	}
-	var opts []ReadOption
+	var opts []ReaderOption
 	opts = append(opts, WithFonts(r.fontOpts))
 	if r.warning != nil {
-		opts = append(opts, WithReadWarning(r.warning))
+		opts = append(opts, WithWarning(r.warning))
 	}
 	return pres.HandoutPageSceneWithOrder(ctx, slideIndices, slidesPerPage, order, opts...)
 }
@@ -27010,10 +26768,10 @@ func (p *Presentation) directFontCatalog(cfg readerConfig) (*fontCatalog, error)
 	return fonts, nil
 }
 
-// PageScene 不经ZIP往返直接从内存Presentation构建指定0基页码的矢量PageScene（支持WithFonts/WithFontCache/WithSceneOutlineMode/WithReadWarning）
+// PageScene 不经ZIP往返直接从内存Presentation构建指定0基页码的矢量PageScene（支持WithFonts/WithFontCache/WithSceneOutlineMode/WithWarning）
 // 入参: ctx 取消上下文，nil采用Background, index 0基幻灯片索引, opts 可选字体、轮廓模式与诊断配置项
 // 返回: *PageScene 单页矢量场景指针, error 参数、取消或越界错误
-func (p *Presentation) PageScene(ctx context.Context, index int, opts ...ReadOption) (*PageScene, error) {
+func (p *Presentation) PageScene(ctx context.Context, index int, opts ...ReaderOption) (*PageScene, error) {
 	if p == nil {
 		return nil, ErrNilArgument
 	}
@@ -27041,10 +26799,10 @@ func (p *Presentation) PageScene(ctx context.Context, index int, opts ...ReadOpt
 	return sc, nil
 }
 
-// Layout 直接从内存Presentation执行零ZIP往返矢量排版并返回全部幻灯片的PageScene（支持WithFonts/WithFontCache/WithSceneOutlineMode/WithReadWarning/WithSkipHiddenSlides）
+// Layout 直接从内存Presentation执行零ZIP往返矢量排版并返回全部幻灯片的PageScene（支持WithFonts/WithFontCache/WithSceneOutlineMode/WithWarning/WithSkipHiddenSlides）
 // 入参: ctx 取消上下文，nil采用Background, opts 可选阅读器与字体配置项
 // 返回: []*PageScene 全部幻灯片的页面场景切片, error 参数、取消或排版错误
-func (p *Presentation) Layout(ctx context.Context, opts ...ReadOption) ([]*PageScene, error) {
+func (p *Presentation) Layout(ctx context.Context, opts ...ReaderOption) ([]*PageScene, error) {
 	if p == nil {
 		return nil, ErrNilArgument
 	}
@@ -27087,7 +26845,7 @@ func (p *Presentation) Layout(ctx context.Context, opts ...ReadOption) ([]*PageS
 // NotesPageScene 渲染指定0基幻灯片的演讲者备注页独立PageScene（含备注母版背景与页眉页脚、notesSlide自定义形状/图片/文本框定位与演讲者备注正文）
 // 入参: ctx 取消上下文，nil采用Background, slideIdx 0基幻灯片索引, opts 可选字体、批注与诊断配置项
 // 返回: *PageScene 备注页场景指针, error 参数、取消或越界错误
-func (p *Presentation) NotesPageScene(ctx context.Context, slideIdx int, opts ...ReadOption) (*PageScene, error) {
+func (p *Presentation) NotesPageScene(ctx context.Context, slideIdx int, opts ...ReaderOption) (*PageScene, error) {
 	if p == nil {
 		return nil, ErrNilArgument
 	}
@@ -27139,7 +26897,7 @@ func (p *Presentation) NotesPageScene(ctx context.Context, slideIdx int, opts ..
 // HandoutPageScene 将指定幻灯片索引列表按1/2/3/4/6/9格拼版渲染为单张讲义PageScene（支持SlideHandoutMaster.Order横向/纵向排布与3格右侧笔记横线区）
 // 入参: ctx 取消上下文，nil采用Background, slideIndices 待拼版的0基幻灯片索引列表, slidesPerPage 每页格数(支持1/2/3/4/6/9), opts 可选字体与诊断配置项
 // 返回: *PageScene 讲义拼版页面场景指针, error 参数、格数非法、取消或越界错误
-func (p *Presentation) HandoutPageScene(ctx context.Context, slideIndices []int, slidesPerPage int, opts ...ReadOption) (*PageScene, error) {
+func (p *Presentation) HandoutPageScene(ctx context.Context, slideIndices []int, slidesPerPage int, opts ...ReaderOption) (*PageScene, error) {
 	order := "horizontal"
 	if p != nil && p.HandoutMaster != nil && p.HandoutMaster.Order != "" {
 		order = p.HandoutMaster.Order
@@ -27150,7 +26908,7 @@ func (p *Presentation) HandoutPageScene(ctx context.Context, slideIndices []int,
 // HandoutPageSceneWithOrder 将指定幻灯片索引列表按1/2/3/4/6/9格与指定横向或纵向排布顺序拼版渲染为单张讲义PageScene
 // 入参: ctx 取消上下文，nil采用Background, slideIndices 待拼版的0基幻灯片索引列表, slidesPerPage 每页格数(支持1/2/3/4/6/9), order 排布顺序("horizontal"或"vertical"), opts 可选字体与诊断配置项
 // 返回: *PageScene 讲义拼版页面场景指针, error 参数、格数非法、取消或越界错误
-func (p *Presentation) HandoutPageSceneWithOrder(ctx context.Context, slideIndices []int, slidesPerPage int, order string, opts ...ReadOption) (*PageScene, error) {
+func (p *Presentation) HandoutPageSceneWithOrder(ctx context.Context, slideIndices []int, slidesPerPage int, order string, opts ...ReaderOption) (*PageScene, error) {
 	handoutPageNum := 1
 	if len(slideIndices) > 0 && slidesPerPage > 0 && slideIndices[0] >= 0 {
 		handoutPageNum = slideIndices[0]/slidesPerPage + 1
@@ -27169,7 +26927,7 @@ func (p *Presentation) HandoutPageSceneWithOrder(ctx context.Context, slideIndic
 // handoutPageSceneCore 按显式讲义页码、外框与打印色彩模式渲染单张讲义拼版PageScene
 // 入参: ctx 取消上下文, slideIndices 当前讲义页包含的0基幻灯片索引列表, slidesPerPage 每页格数, order 排布顺序, handoutPageNum 1基讲义页码, framed 是否绘制缩略图外框, colorMode 打印色彩模式, opts 可选字体与诊断配置项
 // 返回: *PageScene 讲义拼版页面场景指针, error 参数、格数非法、取消或越界错误
-func (p *Presentation) handoutPageSceneCore(ctx context.Context, slideIndices []int, slidesPerPage int, order string, handoutPageNum int, framed bool, colorMode string, opts ...ReadOption) (*PageScene, error) {
+func (p *Presentation) handoutPageSceneCore(ctx context.Context, slideIndices []int, slidesPerPage int, order string, handoutPageNum int, framed bool, colorMode string, opts ...ReaderOption) (*PageScene, error) {
 	if p == nil {
 		return nil, ErrNilArgument
 	}
@@ -27463,7 +27221,7 @@ func (p *Presentation) HandoutPageCount(slideIndices []int, slidesPerPage int) i
 // LayoutHandoutPages 按打印与放映选项自动筛选幻灯片、按每页格数多页自动分页并应用外框与灰度/黑白色彩模式排版全部讲义页
 // 入参: ctx 取消上下文，nil采用Background, opts 放映筛选、讲义格数、排布顺序、外框与色彩模式选项, rOpts 可选字体与诊断配置项
 // 返回: []*PageScene 分页排版完成的讲义页面场景切片, error 参数非法、取消或排版错误
-func (p *Presentation) LayoutHandoutPages(ctx context.Context, opts PresentationPrintOptions, rOpts ...ReadOption) ([]*PageScene, error) {
+func (p *Presentation) LayoutHandoutPages(ctx context.Context, opts PresentationPrintOptions, rOpts ...ReaderOption) ([]*PageScene, error) {
 	if p == nil {
 		return nil, ErrNilArgument
 	}

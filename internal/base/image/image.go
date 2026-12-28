@@ -112,7 +112,7 @@ func DetectWithLimits(data []byte, maxMemoryBytes int64) string {
 		if maxMemoryBytes > 0 {
 			maxGzip = maxMemoryBytes
 		}
-		if _, mf, ok := gunzipMetafileHeaderWithLimit(data, checkGzip, maxGzip); ok {
+		if _, mf, err := gunzipMetafileHeaderWithLimit(context.Background(), data, checkGzip, maxGzip); err == nil {
 			return mf
 		}
 	}
@@ -156,16 +156,20 @@ func ProbeWithLimits(ctx context.Context, data []byte, maxPixels, maxMemoryBytes
 	}
 	lim := resolveDecodeLimits(maxPixels, maxMemoryBytes)
 	if isGzipData(data) {
-		hdr, format, ok := gunzipMetafileHeaderWithLimit(data, lim.checkGzip, lim.maxGzipBytes)
-		if !ok {
-			return Info{}, fmt.Errorf("unsupported image format")
+		hdr, format, err := gunzipMetafileHeaderWithLimit(ctx, data, lim.checkGzip, lim.maxGzipBytes)
+		if err != nil {
+			return Info{}, err
 		}
 		if format == "emf" {
 			return probeEMF(hdr), nil
 		}
 		return probeWMF(hdr), nil
 	}
-	format := DetectWithLimits(data, maxMemoryBytes)
+	detectMem := int64(-1)
+	if lim.checkGzip {
+		detectMem = lim.maxGzipBytes
+	}
+	format := DetectWithLimits(data, detectMem)
 	switch format {
 	case "png":
 		cfg, err := png.DecodeConfig(bytes.NewReader(data))
@@ -191,7 +195,7 @@ func ProbeWithLimits(ctx context.Context, data []byte, maxPixels, maxMemoryBytes
 		if err != nil {
 			return Info{}, err
 		}
-		w, h, _, _, _, err := scanGIFFrameBoundsWithLimits(ctx, data, cfg.Width, cfg.Height, lim)
+		w, h, _, _, _, err := scanGIFFrameBoundsWithLimits(ctx, data, cfg.Width, cfg.Height, lim, false)
 		if err != nil {
 			return Info{}, err
 		}
@@ -209,7 +213,7 @@ func ProbeWithLimits(ctx context.Context, data []byte, maxPixels, maxMemoryBytes
 	case "jxr":
 		dec, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptionsForLimits(len(data), lim))
 		if err != nil {
-			return Info{}, err
+			return Info{}, wrapJXRError(err)
 		}
 		defer dec.Close()
 		ji := dec.Info()
@@ -297,7 +301,7 @@ func DecodeWithLimits(ctx context.Context, data []byte, maxPixels, maxMemoryByte
 		if derr := checkDecodeDimensionsWithLimits(info.Width, info.Height, lim); derr != nil {
 			return nil, Info{}, derr
 		}
-		_, _, firstW, firstH, hasFrame, ferr := scanGIFFrameBoundsWithLimits(ctx, data, info.Width, info.Height, lim)
+		_, _, firstW, firstH, hasFrame, ferr := scanGIFFrameBoundsWithLimits(ctx, data, info.Width, info.Height, lim, true)
 		if ferr != nil {
 			return nil, Info{}, ferr
 		}
@@ -355,10 +359,13 @@ func DecodeWithLimits(ctx context.Context, data []byte, maxPixels, maxMemoryByte
 	case "jxr":
 		dec, derr := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptionsForLimits(len(data), lim))
 		if derr != nil {
-			return nil, Info{}, derr
+			return nil, Info{}, wrapJXRError(derr)
 		}
 		defer dec.Close()
 		src, err = dec.DecodeDisplay(ctx)
+		if err != nil {
+			err = wrapJXRError(err)
+		}
 	}
 	if err != nil {
 		return nil, Info{}, err
@@ -472,52 +479,76 @@ func jxrDecodeOptionsForLimits(dataLen int, lim resolvedLimits) *jxrgo.DecodeOpt
 	return &jxrgo.DecodeOptions{Limits: jl}
 }
 
-// gunzipMetafileHeader 受默认64MiB上限保护地解压Gzip压缩元文件探头并校验完整流不超限
-// 入参: data Gzip压缩字节切片
-// 返回: []byte 解压后的元文件头部探头字节, string 识别到的格式名("emf"或"wmf"), bool 是否为有效压缩元文件
-func gunzipMetafileHeader(data []byte) ([]byte, string, bool) {
-	return gunzipMetafileHeaderWithLimit(data, true, maxGzipMetafileBytes)
+// wrapJXRError 将jxrgo资源限额错误统一包装为ErrLimitExceeded以保持全格式限额错误契约一致
+// 入参: err 底层jxrgo返回错误
+// 返回: error 包装后的错误（非限额错误原样返回）
+func wrapJXRError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var limErr *jxrgo.LimitError
+	if errors.Is(err, jxrgo.ErrLimit) || errors.As(err, &limErr) {
+		return fmt.Errorf("%w: %w", ErrLimitExceeded, err)
+	}
+	return err
 }
 
-// gunzipMetafileHeaderWithLimit 按指定解压上限探测Gzip压缩元文件头部，禁用上限时仅读取前88字节探头
-// 入参: data Gzip压缩字节切片, checkLimit 是否校验解压总字节上限, maxBytes 允许的最大解压字节数
-// 返回: []byte 解压后的元文件头部探头字节, string 识别到的格式名("emf"或"wmf"), bool 是否为有效压缩元文件
-func gunzipMetafileHeaderWithLimit(data []byte, checkLimit bool, maxBytes int64) ([]byte, string, bool) {
+// gunzipMetafileHeaderWithLimit 携带取消上下文按指定解压上限探测Gzip压缩元文件头部并保留取消与超限错误类型
+// 入参: ctx 取消上下文, data Gzip压缩字节切片, checkLimit 是否校验解压总字节上限, maxBytes 允许的最大解压字节数
+// 返回: []byte 解压后的元文件头部探头字节, string 识别到的格式名("emf"或"wmf"), error 取消、超限或格式错误
+func gunzipMetafileHeaderWithLimit(ctx context.Context, data []byte, checkLimit bool, maxBytes int64) ([]byte, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
 	if !isGzipData(data) {
-		return nil, "", false
+		return nil, "", fmt.Errorf("unsupported image format")
 	}
 	zr, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
-		return nil, "", false
+		return nil, "", err
 	}
 	defer zr.Close()
 	zr.Multistream(false)
 	var hdr [88]byte
 	n, rerr := io.ReadFull(zr, hdr[:])
 	if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
-		return nil, "", false
+		return nil, "", rerr
 	}
 	format := detectRawMetafile(hdr[:n])
 	if format == "" {
-		return nil, "", false
+		return nil, "", fmt.Errorf("unsupported image format")
 	}
 	if checkLimit {
 		if int64(n) > maxBytes {
-			return nil, "", false
+			return nil, "", fmt.Errorf("%w: compressed metafile exceeds limit %d", ErrLimitExceeded, maxBytes)
 		}
 		if rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
-			rem := maxBytes - int64(n)
-			copyLim := rem
-			if copyLim < math.MaxInt64 {
-				copyLim = rem + 1
-			}
-			copied, cerr := io.CopyN(io.Discard, zr, copyLim)
-			if cerr != io.EOF || copied > rem {
-				return nil, "", false
+			var buf [32 << 10]byte
+			total := int64(n)
+			for {
+				if err := ctx.Err(); err != nil {
+					return nil, "", err
+				}
+				nr, cerr := zr.Read(buf[:])
+				if nr > 0 {
+					total += int64(nr)
+					if total > maxBytes {
+						return nil, "", fmt.Errorf("%w: compressed metafile exceeds limit %d", ErrLimitExceeded, maxBytes)
+					}
+				}
+				if cerr == io.EOF {
+					break
+				}
+				if cerr != nil {
+					return nil, "", cerr
+				}
 			}
 		}
 	}
-	return hdr[:n], format, true
+	return hdr[:n], format, nil
 }
 
 // isSVGData 判断字节切片是否为SVG矢量文档
@@ -559,17 +590,10 @@ func roundSVGDim(v float64) (int, bool) {
 	return int(r), true
 }
 
-// scanGIFFrameBounds 扫描GIF全部图像描述符校验帧宽高越界与单帧像素上限并返回有效画布及首帧尺寸
-// 入参: data GIF原始字节切片, screenW 逻辑屏幕宽度, screenH 逻辑屏幕高度
-// 返回: int 校验后的有效画布宽度, int 校验后的有效画布高度, int 首帧宽度, int 首帧高度, bool 是否存在图像帧, error 截断、非法块或帧越界错误
-func scanGIFFrameBounds(data []byte, screenW, screenH int) (int, int, int, int, bool, error) {
-	return scanGIFFrameBoundsWithLimits(context.Background(), data, screenW, screenH, resolveDecodeLimits(0, 0))
-}
-
-// scanGIFFrameBoundsWithLimits 按上下文与生效资源上限扫描GIF图像描述符并返回有效画布及首帧尺寸
-// 入参: ctx 取消上下文, data GIF原始字节切片, screenW 逻辑屏幕宽度, screenH 逻辑屏幕高度, lim 规范化后的资源上限
+// scanGIFFrameBoundsWithLimits 按上下文与可选资源上限扫描GIF图像描述符并返回有效画布及首帧尺寸
+// 入参: ctx 取消上下文, data GIF原始字节切片, screenW 逻辑屏幕宽度, screenH 逻辑屏幕高度, lim 规范化后的资源上限, checkLimits 是否校验单帧像素与内存上限
 // 返回: int 有效画布宽度, int 有效画布高度, int 首帧宽度, int 首帧高度, bool 是否存在图像帧, error 截断、限额、取消或帧越界错误
-func scanGIFFrameBoundsWithLimits(ctx context.Context, data []byte, screenW, screenH int, lim resolvedLimits) (int, int, int, int, bool, error) {
+func scanGIFFrameBoundsWithLimits(ctx context.Context, data []byte, screenW, screenH int, lim resolvedLimits, checkLimits bool) (int, int, int, int, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, 0, 0, 0, false, err
 	}
@@ -632,8 +656,19 @@ func scanGIFFrameBoundsWithLimits(ctx context.Context, data []byte, screenW, scr
 			if fw <= 0 || fh <= 0 {
 				return 0, 0, 0, 0, false, fmt.Errorf("invalid gif frame dimensions")
 			}
-			if err := checkDecodeDimensionsWithLimits(fw, fh, lim); err != nil {
-				return 0, 0, 0, 0, false, err
+			framePx, okMul := mulUint64(uint64(fw), uint64(fh))
+			if !okMul || framePx > uint64(math.MaxInt)/4 {
+				return 0, 0, 0, 0, false, fmt.Errorf("invalid gif frame dimensions")
+			}
+			if framePx > maxUncheckedAmplifyPixels {
+				if maxStreamPx, okStream := mulUint64(uint64(len(data)), 4096); okStream && framePx > maxStreamPx {
+					return 0, 0, 0, 0, false, fmt.Errorf("truncated gif image data")
+				}
+			}
+			if checkLimits {
+				if err := checkDecodeDimensionsWithLimits(fw, fh, lim); err != nil {
+					return 0, 0, 0, 0, false, err
+				}
 			}
 			right := left + fw
 			bottom := top + fh
@@ -689,13 +724,6 @@ func mulUint64(a, b uint64) (uint64, bool) {
 	return lo, hi == 0
 }
 
-// checkDecodeDimensions 校验待解码光栅图像尺寸在平台地址空间与像素安全上限内
-// 入参: w 图像像素宽度, h 图像像素高度
-// 返回: error 尺寸非法或超限错误
-func checkDecodeDimensions(w, h int) error {
-	return checkDecodeDimensionsWithLimits(w, h, resolveDecodeLimits(0, 0))
-}
-
 // checkDecodeDimensionsWithLimits 按生效像素与内存上限校验光栅图像尺寸与平台地址空间溢出
 // 入参: w 图像像素宽度, h 图像像素高度, lim 规范化后的资源上限
 // 返回: error 尺寸非法或超限错误
@@ -714,13 +742,6 @@ func checkDecodeDimensionsWithLimits(w, h int, lim resolvedLimits) error {
 		return fmt.Errorf("%w: image dimensions %dx%d exceed limit", ErrLimitExceeded, w, h)
 	}
 	return nil
-}
-
-// checkDecodeAmplification 防御极小输入在支持零比特放大的编码中触发超大缓冲OOM
-// 入参: w 图像像素宽度, h 图像像素高度, inputLen 压缩载荷字节长度, maxPixelsPerByte 每输入字节允许的最大像素数
-// 返回: error 极端放大或截断错误
-func checkDecodeAmplification(w, h, inputLen int, maxPixelsPerByte uint64) error {
-	return checkDecodeAmplificationWithLimits(w, h, inputLen, maxPixelsPerByte, resolveDecodeLimits(0, 0))
 }
 
 // checkDecodeAmplificationWithLimits 在生效资源限额内防御极端压缩放大OOM，显式放开或关闭限额时不以默认倍率误杀合法大图
@@ -745,13 +766,6 @@ func checkDecodeAmplificationWithLimits(w, h, inputLen int, maxPixelsPerByte uin
 		return fmt.Errorf("image data too small for %dx%d", w, h)
 	}
 	return nil
-}
-
-// checkRasterStreamSize 在调用光栅解码前校验超大图像的理论最小流字节下界
-// 入参: format 图像格式名, w 图像像素宽度, h 图像像素高度, dataLen 输入字节长度
-// 返回: error 截断或超限错误
-func checkRasterStreamSize(format string, w, h, dataLen int) error {
-	return checkRasterStreamSizeWithLimits(format, w, h, dataLen, resolveDecodeLimits(0, 0))
 }
 
 // checkRasterStreamSizeWithLimits 按生效资源限额校验光栅图像尺寸与默认模式下的理论最小流字节下界

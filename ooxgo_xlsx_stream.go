@@ -299,7 +299,7 @@ type WorkbookStreamWriter struct {
 	activeSheet            int
 	hasActiveSheet         bool
 	tabSelectedWritten     bool
-	definedNames           []WorkbookDefinedName
+	definedNames           []DefinedName
 	protection             *WorkbookProtection
 	fileSharing            *WorkbookFileSharing
 	sheets                 []xlsxStreamSheetRecord
@@ -451,13 +451,13 @@ type SheetStreamWriter struct {
 	mergeSet            map[CellRange]struct{}
 	mergeRowBuckets     map[int][]int
 	mergeLargeIdx       []int
-	dataValidations     []SheetDataValidation
-	conditionalFormats  []SheetConditionalFormatting
+	dataValidations     []DataValidation
+	conditionalFormats  []ConditionalFormatting
 	tables              []SheetTable
 	charts              []SheetChart
 	shapes              []SheetShape
-	sparklineGroups     []SheetSparklineGroup
-	pivots              []SheetPivotTable
+	sparklineGroups     []SparklineGroup
+	pivots              []PivotTable
 	slicers             []SheetSlicer
 	timelines           []SheetTimeline
 	formControls        []SheetFormControl
@@ -2667,10 +2667,10 @@ func xlsxStreamCollectRowSharedMasters(rowXML []byte, rowIdx int) map[int]xlsxSt
 	return res
 }
 
-// xlsxStreamRowMaxSharedSI 扫描单个模板<row>XML中出现的全部共享公式组号si并返回最大值（无则返回-1）
-// 入参: rowXML 原始<row>XML字节切片
+// xlsxStreamRowMaxSharedSI 扫描单个模板<row>XML中出现的全部共享公式组号si，登记至已占用集合并返回最大值（无则返回-1）
+// 入参: rowXML 原始<row>XML字节切片, used 可选已占用共享公式组号集合
 // 返回: int 最大共享公式组号si
-func xlsxStreamRowMaxSharedSI(rowXML []byte) int {
+func xlsxStreamRowMaxSharedSI(rowXML []byte, used map[int]bool) int {
 	if !bytes.Contains(rowXML, []byte("shared")) {
 		return -1
 	}
@@ -2678,8 +2678,14 @@ func xlsxStreamRowMaxSharedSI(rowXML []byte) int {
 	sc := newXMLScanner(rowXML)
 	for sc.next() {
 		if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("f") && strings.EqualFold(sc.attrValue("t"), "shared") {
-			if siV, ok := parseIntBytes([]byte(sc.attrValue("si"))); ok && int(siV) > maxSI {
-				maxSI = int(siV)
+			if siV, ok := parseIntBytes([]byte(sc.attrValue("si"))); ok && siV >= 0 {
+				si := int(siV)
+				if used != nil {
+					used[si] = true
+				}
+				if si > maxSI {
+					maxSI = si
+				}
 			}
 		}
 	}
@@ -2830,9 +2836,9 @@ func xlsxStreamShrinkRowSharedMasters(rowXML []byte, rowIdx int, tagPfx string, 
 }
 
 // xlsxStreamPromoteOrphanedSharedInRow 将被覆写行孤立或被子行截断的共享公式主格按连续存活段安全拆分并提升至后续存活从格，确保ref严格连续不跨覆写行且si全局唯一
-// 入参: rowXML 待写出模板<row>XML字节切片, rowIdx 当前行0基行号, tagPfx 命名空间标签前缀, orphaned 孤立与待拆分共享公式映射, nextSI 下一个可用全局唯一si指针, overrideKeys 升序覆写行号切片, overrides 覆写行映射表
+// 入参: rowXML 待写出模板<row>XML字节切片, rowIdx 当前行0基行号, tagPfx 命名空间标签前缀, orphaned 孤立与待拆分共享公式映射, nextSI 下一个可用全局唯一si指针, usedSI 已占用共享公式组号集合, overrideKeys 升序覆写行号切片, overrides 覆写行映射表
 // 返回: []byte 提升或重映射共享公式后的行XML字节切片
-func xlsxStreamPromoteOrphanedSharedInRow(rowXML []byte, rowIdx int, tagPfx string, orphaned map[int]xlsxStreamOrphanShared, nextSI *int, overrideKeys []int, overrides map[int]xlsxStreamPatchRow) []byte {
+func xlsxStreamPromoteOrphanedSharedInRow(rowXML []byte, rowIdx int, tagPfx string, orphaned map[int]xlsxStreamOrphanShared, nextSI *int, usedSI map[int]bool, overrideKeys []int, overrides map[int]xlsxStreamPatchRow) []byte {
 	if len(orphaned) == 0 || !bytes.Contains(rowXML, []byte("shared")) {
 		return rowXML
 	}
@@ -2996,8 +3002,17 @@ func xlsxStreamPromoteOrphanedSharedInRow(rowXML []byte, rowIdx int, tagPfx stri
 							if master.canReuseOrigSI {
 								master.canReuseOrigSI = false
 							} else if nextSI != nil {
+								const maxInt = int(^uint(0) >> 1)
+								for usedSI != nil && usedSI[*nextSI] && *nextSI < maxInt {
+									*nextSI++
+								}
 								useSI = *nextSI
-								*nextSI++
+								if *nextSI < maxInt {
+									*nextSI++
+								}
+							}
+							if usedSI != nil {
+								usedSI[useSI] = true
 							}
 							newRef := xlsxFormatCellRef(cellRow, cellCol)
 							if segEndR > cellRow || segEndC > cellCol {
@@ -4474,7 +4489,7 @@ func xlsxStreamPatchTemplateWorkbookXML(origWBXML []byte, added []xlsxStreamShee
 			origIdxMap[origIdx] = newIdx
 		}
 	}
-	var printNames []WorkbookDefinedName
+	var printNames []DefinedName
 	replacePrintArea := make(map[int]bool)
 	replacePrintTitles := make(map[int]bool)
 	for si, sr := range w.sheets {
@@ -4489,7 +4504,7 @@ func xlsxStreamPatchTemplateWorkbookXML(origWBXML []byte, added []xlsxStreamShee
 				er0, ec0 := max(sr0, pa.EndRow), max(sc0, pa.EndCol)
 				parts = append(parts, fmt.Sprintf("%s!$%s$%d:$%s$%d", quoted, xlsxColIndexToName(sc0), sr0+1, xlsxColIndexToName(ec0), er0+1))
 			}
-			printNames = append(printNames, WorkbookDefinedName{
+			printNames = append(printNames, DefinedName{
 				Name:         "_xlnm.Print_Area",
 				Formula:      strings.Join(parts, ","),
 				LocalSheetID: si,
@@ -4505,7 +4520,7 @@ func xlsxStreamPatchTemplateWorkbookXML(origWBXML []byte, added []xlsxStreamShee
 			titleParts = append(titleParts, fmt.Sprintf("%s!$%d:$%d", quoted, rr0+1, rr1+1))
 		}
 		if len(titleParts) > 0 {
-			printNames = append(printNames, WorkbookDefinedName{
+			printNames = append(printNames, DefinedName{
 				Name:         "_xlnm.Print_Titles",
 				Formula:      strings.Join(titleParts, ","),
 				LocalSheetID: si,
@@ -4517,7 +4532,7 @@ func xlsxStreamPatchTemplateWorkbookXML(origWBXML []byte, added []xlsxStreamShee
 	out = xlsxStreamPatchDefinedNamesXML(out, origIdxMap, len(w.tplDeletedSheetIDs) > 0, replacePrintArea, replacePrintTitles, w.tplRenamePairs)
 	if len(w.definedNames) > 0 || len(printNames) > 0 {
 		var dnBuf []byte
-		appendDN := func(dn WorkbookDefinedName) {
+		appendDN := func(dn DefinedName) {
 			if dn.Name == "" || dn.Formula == "" {
 				return
 			}
@@ -7944,7 +7959,7 @@ func (w *WorkbookStreamWriter) SetActiveSheet(idx int) {
 
 // AddDefinedName 向流式工作簿追加命名常量或命名区域定义
 // 入参: dn 命名常量或命名区域定义
-func (w *WorkbookStreamWriter) AddDefinedName(dn WorkbookDefinedName) {
+func (w *WorkbookStreamWriter) AddDefinedName(dn DefinedName) {
 	if w == nil || w.closed || w.opc == nil || strings.TrimSpace(dn.Name) == "" {
 		return
 	}
@@ -9857,9 +9872,20 @@ func (p *SheetStreamPatcher) mergeToWriter(dst io.Writer, finalActiveIdx int, ne
 	minPatchCol := -1
 	maxPatchCol := -1
 	hasExternalLink := false
+	maxSharedSI := -1
+	usedSharedSI := make(map[int]bool)
+	userSharedSI := make(map[int]bool)
 	scanOneCell := func(ci int, cell SheetStreamCell) {
 		if cell.LinkURI != "" && !strings.HasPrefix(cell.LinkURI, "#") {
 			hasExternalLink = true
+		}
+		if strings.EqualFold(cell.FormulaType, "shared") {
+			si := max(0, cell.FormulaSharedIndex)
+			usedSharedSI[si] = true
+			userSharedSI[si] = true
+			if si > maxSharedSI {
+				maxSharedSI = si
+			}
 		}
 		hasContent := cell.Value != nil || strings.TrimSpace(cell.Formula) != "" || strings.EqualFold(cell.FormulaType, "shared") || len(cell.RichText) > 0 || cell.StyleID > 0 || (cell.Image != nil && len(cell.Image.Data) > 0) || cell.DynamicArray || cell.IsCheckbox || cell.LinkURI != "" || cell.LinkLocation != "" || (p.inheritColStyles != nil && p.inheritColStyles[ci] > 0)
 		if hasContent {
@@ -9897,7 +9923,6 @@ func (p *SheetStreamPatcher) mergeToWriter(dst io.Writer, finalActiveIdx int, ne
 	}
 	bufLimit := p.wb.patchBufLimit()
 	preScannedMaxOrigRow := -1
-	maxSharedSI := -1
 	needPreScan := len(p.appends) > 0 || len(overrideKeys) > 0 || (p.cfg.hasInheritRow && (len(overrideKeys) > 0 || len(p.appends) > 0))
 	if needPreScan {
 		scanRC, serr := p.wb.tplPkg.openPart(p.sheetPart)
@@ -9929,7 +9954,7 @@ func (p *SheetStreamPatcher) mergeToWriter(dst io.Writer, finalActiveIdx int, ne
 				if origRow > preScannedMaxOrigRow {
 					preScannedMaxOrigRow = origRow
 				}
-				if si := xlsxStreamRowMaxSharedSI(rowXML); si > maxSharedSI {
+				if si := xlsxStreamRowMaxSharedSI(rowXML, usedSharedSI); si > maxSharedSI {
 					maxSharedSI = si
 				}
 				if p.cfg.hasInheritRow && origRow == p.cfg.inheritRow {
@@ -9939,12 +9964,19 @@ func (p *SheetStreamPatcher) mergeToWriter(dst io.Writer, finalActiveIdx int, ne
 		}
 		_ = scanRC.Close()
 	}
-	nextSplitSI := maxSharedSI + 1
 	for _, rk := range overrideKeys {
 		scanRowCells(p.overrides[rk])
 	}
 	for _, ap := range p.appends {
 		scanRowCells(ap)
+	}
+	const maxIntSI = int(^uint(0) >> 1)
+	nextSplitSI := 0
+	if maxSharedSI < maxIntSI {
+		nextSplitSI = maxSharedSI + 1
+	}
+	for usedSharedSI[nextSplitSI] && nextSplitSI < maxIntSI {
+		nextSplitSI++
 	}
 	finalLastRow := preScannedMaxOrigRow
 	if maxPatchRow > finalLastRow {
@@ -10117,7 +10149,7 @@ func (p *SheetStreamPatcher) mergeToWriter(dst io.Writer, finalActiveIdx int, ne
 					for si, m := range masters {
 						if !keptSI[si] {
 							m.splitAfterRow = m.masterRow
-							m.canReuseOrigSI = true
+							m.canReuseOrigSI = !userSharedSI[si]
 							if orphanedShared == nil {
 								orphanedShared = make(map[int]xlsxStreamOrphanShared)
 							}
@@ -10128,7 +10160,7 @@ func (p *SheetStreamPatcher) mergeToWriter(dst io.Writer, finalActiveIdx int, ne
 				if ovRow.isSparse {
 					baseRow := rowXML
 					if len(orphanedShared) > 0 {
-						baseRow = xlsxStreamPromoteOrphanedSharedInRow(baseRow, origRow, tagPfx, orphanedShared, &nextSplitSI, overrideKeys, p.overrides)
+						baseRow = xlsxStreamPromoteOrphanedSharedInRow(baseRow, origRow, tagPfx, orphanedShared, &nextSplitSI, usedSharedSI, overrideKeys, p.overrides)
 					}
 					baseRow = xlsxStreamShrinkRowSharedMasters(baseRow, origRow, tagPfx, overrideKeys, p.overrides, &orphanedShared)
 					mergedRow := xlsxStreamMergeSparseRowXML(baseRow, origRow, tagPfx, ovRow, p.inheritColStyles, p.cellWriter, &maxStyleID)
@@ -10154,7 +10186,7 @@ func (p *SheetStreamPatcher) mergeToWriter(dst io.Writer, finalActiveIdx int, ne
 			}
 			outRow := rowXML
 			if len(orphanedShared) > 0 {
-				outRow = xlsxStreamPromoteOrphanedSharedInRow(outRow, origRow, tagPfx, orphanedShared, &nextSplitSI, overrideKeys, p.overrides)
+				outRow = xlsxStreamPromoteOrphanedSharedInRow(outRow, origRow, tagPfx, orphanedShared, &nextSplitSI, usedSharedSI, overrideKeys, p.overrides)
 			}
 			if len(overrideKeys) > 0 {
 				outRow = xlsxStreamShrinkRowSharedMasters(outRow, origRow, tagPfx, overrideKeys, p.overrides, &orphanedShared)
@@ -12456,7 +12488,7 @@ func (s *SheetStreamWriter) AddShape(sh SheetShape) error {
 // AddSparklineGroup 登记流式工作表迷你图分组，将在工作表Flush时写入x14扩展列表
 // 入参: sg 迷你图分组定义
 // 返回: error 状态或空分组错误
-func (s *SheetStreamWriter) AddSparklineGroup(sg SheetSparklineGroup) error {
+func (s *SheetStreamWriter) AddSparklineGroup(sg SparklineGroup) error {
 	if err := s.checkOpen(); err != nil {
 		return err
 	}
@@ -12464,7 +12496,7 @@ func (s *SheetStreamWriter) AddSparklineGroup(sg SheetSparklineGroup) error {
 		return s.fail(fmt.Errorf("%w: sparkline group", ErrNilArgument))
 	}
 	cp := sg
-	cp.Sparklines = append([]SheetSparkline(nil), sg.Sparklines...)
+	cp.Sparklines = append([]Sparkline(nil), sg.Sparklines...)
 	s.sparklineGroups = append(s.sparklineGroups, cp)
 	return nil
 }
@@ -12587,7 +12619,7 @@ func (s *SheetStreamWriter) MergeCells(startRow, startCol, endRow, endCol int) e
 // AddDataValidation 登记流式工作表数据验证规则，将在工作表Flush时写出<dataValidations>与跨表x14扩展
 // 入参: dv 数据验证规则定义
 // 返回: error 状态或无效作用区域错误
-func (s *SheetStreamWriter) AddDataValidation(dv SheetDataValidation) error {
+func (s *SheetStreamWriter) AddDataValidation(dv DataValidation) error {
 	if err := s.checkOpen(); err != nil {
 		return err
 	}
@@ -12608,7 +12640,7 @@ func (s *SheetStreamWriter) AddDataValidation(dv SheetDataValidation) error {
 // AddConditionalFormatting 登记流式工作表条件格式规则，将在工作表Flush时写出<conditionalFormatting>与x14扩展
 // 入参: cf 条件格式规则集合
 // 返回: error 状态或空规则集错误
-func (s *SheetStreamWriter) AddConditionalFormatting(cf SheetConditionalFormatting) error {
+func (s *SheetStreamWriter) AddConditionalFormatting(cf ConditionalFormatting) error {
 	if err := s.checkOpen(); err != nil {
 		return err
 	}
@@ -12621,7 +12653,7 @@ func (s *SheetStreamWriter) AddConditionalFormatting(cf SheetConditionalFormatti
 	} else {
 		cp.Ranges = xlsxParseSqRef(cf.RangeRef)
 	}
-	cp.Rules = append([]SheetConditionalFormatRule(nil), cf.Rules...)
+	cp.Rules = append([]ConditionalFormatRule(nil), cf.Rules...)
 	s.conditionalFormats = append(s.conditionalFormats, cp)
 	return nil
 }
@@ -12726,7 +12758,7 @@ func (s *SheetStreamWriter) AddColBreak(col int) error {
 // AddPivotTable 向流式工作表登记数据透视表定义，将在工作表Flush时生成透视表及缓存部件
 // 入参: pt 数据透视表定义
 // 返回: error 状态或参数错误
-func (s *SheetStreamWriter) AddPivotTable(pt SheetPivotTable) error {
+func (s *SheetStreamWriter) AddPivotTable(pt PivotTable) error {
 	if err := s.checkOpen(); err != nil {
 		return err
 	}

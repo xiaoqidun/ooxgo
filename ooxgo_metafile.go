@@ -1304,7 +1304,7 @@ func getDefaultExpandMetafileFonts() *fontCatalog {
 	return defaultExpandMetafileFontsInst
 }
 
-// newMetafileSurfaceBudget 按调用方Limits与诊断回调构造元文件预算对象，负值MaxMemoryBytes或MaxPixels放开解压与离屏上限
+// newMetafileSurfaceBudget 按调用方Limits与诊断回调构造元文件预算对象，单侧显式配置正值或负值不启用另一侧默认上限
 // 入参: limits 可选资源限额配置, warn 可选非致命诊断回调
 // 返回: *mfSurfaceBudget 初始化完成的元文件预算指针
 func newMetafileSurfaceBudget(limits *gfxgo.Limits, warn WarningFunc) *mfSurfaceBudget {
@@ -1312,24 +1312,22 @@ func newMetafileSurfaceBudget(limits *gfxgo.Limits, warn WarningFunc) *mfSurface
 		limits: limits,
 		warn:   warn,
 	}
-	if limits != nil {
-		unlimMem := limits.MaxMemoryBytes < 0
-		unlimPx := limits.MaxPixels < 0
-		if unlimMem || (unlimPx && limits.MaxMemoryBytes == 0) {
-			b.unlimitedGzip = true
-			b.unlimitedSurfaceMem = true
-			b.unlimitedTotalMem = true
-		} else if limits.MaxMemoryBytes > 0 {
+	if limits != nil && (limits.MaxPixels != 0 || limits.MaxMemoryBytes != 0) {
+		if limits.MaxMemoryBytes > 0 {
 			b.maxGzipBytes = limits.MaxMemoryBytes
 			b.maxSurfaceAllocBytes = uint64(limits.MaxMemoryBytes)
 			b.maxTotalSurfaceBytes = uint64(limits.MaxMemoryBytes)
+		} else {
+			b.unlimitedGzip = true
+			b.unlimitedSurfaceMem = true
+			b.unlimitedTotalMem = true
 		}
-		if unlimPx || (unlimMem && limits.MaxPixels == 0) {
-			b.unlimitedPixels = true
-		} else if limits.MaxPixels > 0 {
+		if limits.MaxPixels > 0 {
 			b.maxSurfacePixels = uint64(limits.MaxPixels)
+		} else {
+			b.unlimitedPixels = true
 		}
-		if unlimMem || unlimPx {
+		if limits.MaxMemoryBytes < 0 || limits.MaxPixels < 0 {
 			b.unlimitedOffscreen = true
 		}
 	}
@@ -1447,13 +1445,6 @@ func metafileNaturalSizePt(data []byte) (float64, float64, bool) {
 		}
 	}
 	return 0, 0, false
-}
-
-// decompressMetafileGzip 对0x1F 0x8B开头的EMZ/WMZ压缩元文件执行受安全上限保护的Gzip解压
-// 入参: data Gzip压缩字节切片
-// 返回: []byte 解压后的原始元文件字节切片, bool 是否解压成功且未超限
-func decompressMetafileGzip(data []byte) ([]byte, bool) {
-	return decompressMetafileGzipBudget(data, nil)
 }
 
 // decompressMetafileGzipBudget 按元文件预算配置对EMZ/WMZ压缩载荷执行Gzip解压并在超限时发出诊断告警
@@ -7928,7 +7919,7 @@ func buildMonoBrushBMP(bmi, bits []byte, fgCol, bgCol gfxgo.Color) ([]byte, bool
 	return dibToBMPBytes(bmi, bits)
 }
 
-// mfBaseImageLimits 从元文件预算对象提取透传给底层图像解码器的像素与内存上限（0默认，负值不限）
+// mfBaseImageLimits 从元文件预算对象提取透传给底层图像解码器的像素与内存上限（0默认，负值不限，单侧配置时另一侧不启用默认上限）
 // 入参: budget 共享表面预算指针
 // 返回: int64 像素上限, int64 内存字节上限
 func mfBaseImageLimits(budget *mfSurfaceBudget) (int64, int64) {
@@ -7936,7 +7927,7 @@ func mfBaseImageLimits(budget *mfSurfaceBudget) (int64, int64) {
 		return 0, 0
 	}
 	if budget.limits != nil {
-		return budget.limits.MaxPixels, budget.limits.MaxMemoryBytes
+		return extractBaseImageLimits(budget.limits)
 	}
 	var maxPx, maxMem int64
 	if budget.unlimitedPixels {
@@ -7956,6 +7947,15 @@ func mfBaseImageLimits(budget *mfSurfaceBudget) (int64, int64) {
 		} else {
 			maxMem = int64(budget.maxSurfaceAllocBytes)
 		}
+	}
+	if maxPx == 0 && maxMem == 0 {
+		return 0, 0
+	}
+	if maxPx == 0 {
+		maxPx = -1
+	}
+	if maxMem == 0 {
+		maxMem = -1
 	}
 	return maxPx, maxMem
 }

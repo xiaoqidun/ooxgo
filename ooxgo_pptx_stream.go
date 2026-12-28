@@ -2581,13 +2581,13 @@ func (w *PresentationStreamWriter) DuplicateSlide(index int) error {
 // 入参: slide 待写出的幻灯片模型
 // 返回: error 关闭状态或写出错误
 func (w *PresentationStreamWriter) WriteSlide(slide Slide) error {
-	return w.WriteSlideWithLayout(slide, slide.LayoutName)
+	return w.WriteSlideWithLayoutName(slide, slide.LayoutName)
 }
 
-// WriteSlideWithLayout 按指定版式名称或类型匹配已注册母版版式并将单张幻灯片即时写入底层ZIP流
+// WriteSlideWithLayoutName 按指定版式名称或类型匹配已注册母版版式并将单张幻灯片即时写入底层ZIP流
 // 入参: slide 待写出的幻灯片模型, layoutName 目标版式名称或类型
 // 返回: error 关闭状态或写出错误
-func (w *PresentationStreamWriter) WriteSlideWithLayout(slide Slide, layoutName string) error {
+func (w *PresentationStreamWriter) WriteSlideWithLayoutName(slide Slide, layoutName string) error {
 	if w.isClosedOrUninit() {
 		return os.ErrClosed
 	}

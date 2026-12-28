@@ -453,13 +453,6 @@ func (f *Face) HasColorTable() bool {
 	return f != nil && f.color != nil
 }
 
-// HasActiveGSUB 判断字体在指定脚本与特性集合下是否存在有效GSUB查找表
-// 入参: script OpenType脚本标签, featureTags 特性标签列表
-// 返回: bool 是否存在可触发的GSUB查找表
-func (f *Face) HasActiveGSUB(script string, featureTags ...string) bool {
-	return f.HasActiveGSUBForLang(script, "", featureTags...)
-}
-
 // HasActiveGSUBForLang 判断字体在指定脚本、语言系统标签与特性集合下是否存在有效GSUB查找表（自动感知FeatureVariations与rvrn）
 // 入参: script OpenType脚本标签, lang 语言标签或BCP47语言码, featureTags 特性标签列表
 // 返回: bool 是否存在可触发的GSUB查找表
@@ -480,13 +473,6 @@ func (f *Face) HasActiveGSUBForLang(script, lang string, featureTags ...string) 
 		}
 	}
 	return false
-}
-
-// HasActiveGPOS 判断字体在指定脚本与字偶距开关下是否存在有效GPOS(含chws)或传统kern定位表
-// 入参: script OpenType脚本标签, enableKern 是否启用字偶距定位
-// 返回: bool 是否存在可触发的GPOS或kern定位表
-func (f *Face) HasActiveGPOS(script string, enableKern bool) bool {
-	return f.HasActiveGPOSForLang(script, "", enableKern)
 }
 
 // HasActiveGPOSForLang 判断字体在指定脚本、语言系统标签与字偶距开关下是否存在有效GPOS或传统kern定位表（自动感知FeatureVariations）
@@ -577,13 +563,6 @@ func (f *Face) ApplyGSUBFeaturesWithInfo(script string, gids []uint16, featureTa
 	return f.ApplyGSUBFeaturesForLangInto(nil, script, "", gids, featureTags...)
 }
 
-// ApplyGSUBFeaturesInto 按脚本顺序执行指定GSUB特征集合并优先复用调用方缓冲返回带元数据字形序列
-// 入参: dst 可复用输出缓冲, script OpenType脚本标签, gids 输入字形编号序列, featureTags 特征标签列表
-// 返回: []ShapedGlyph 替换后的带元数据字形序列
-func (f *Face) ApplyGSUBFeaturesInto(dst []ShapedGlyph, script string, gids []uint16, featureTags ...string) []ShapedGlyph {
-	return f.ApplyGSUBFeaturesForLangInto(dst, script, "", gids, featureTags...)
-}
-
 // ApplyGSUBFeaturesForLangInto 按脚本与语言系统标签顺序执行指定GSUB特征集合并优先复用调用方缓冲返回带元数据字形序列
 // 入参: dst 可复用输出缓冲, script OpenType脚本标签, lang 语言标签或BCP47语言码, gids 输入字形编号序列, featureTags 特征标签列表
 // 返回: []ShapedGlyph 替换后的带元数据字形序列
@@ -617,13 +596,6 @@ func (f *Face) ApplyGSUBMaskedForLang(script, lang string, items []ShapedGlyph, 
 // 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
 func (f *Face) ApplyGPOS(script string, gids []uint16, advances []float64, compIdxs []int, enableKern bool) []GlyphPos {
 	return f.ApplyGPOSForLangInto(nil, script, "", gids, advances, compIdxs, enableKern)
-}
-
-// ApplyGPOSInto 按脚本执行完整GPOS定位并优先复用调用方缓冲以消除短Run堆分配
-// 入参: dst 可复用输出缓冲, script OpenType脚本标签, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引（可为nil）, enableKern 是否启用字偶距
-// 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
-func (f *Face) ApplyGPOSInto(dst []GlyphPos, script string, gids []uint16, advances []float64, compIdxs []int, enableKern bool) []GlyphPos {
-	return f.ApplyGPOSForLangInto(dst, script, "", gids, advances, compIdxs, enableKern)
 }
 
 // ApplyGPOSForLangInto 按脚本与语言系统标签执行完整GPOS定位（含chws）并优先复用调用方缓冲
@@ -786,20 +758,6 @@ func (f *Face) StrikeoutMetrics() (pos, thick float64) {
 		return 260, 50
 	}
 	return f.strikeoutPos, f.strikeoutThick
-}
-
-// MetricVariationDelta 查询可变字体MVAR表中指定4字符标签在当前轴坐标下的1000-EM变化增量
-// 入参: tag MVAR 4字符度量标签
-// 返回: float64 1000-EM变化增量, bool 是否存在该标签变体
-func (f *Face) MetricVariationDelta(tag string) (float64, bool) {
-	if f == nil || f.variation == nil || len(f.varCoords) == 0 {
-		return 0, false
-	}
-	d, ok := f.variation.metricDelta(tag, f.varCoords)
-	if !ok {
-		return 0, false
-	}
-	return d * 1000.0 / f.UnitsPerEm(), true
 }
 
 // PaletteCount 返回CPAL表包含的可用调色板数量
@@ -1020,20 +978,6 @@ func (f *Face) NormalizedCoords() []float64 {
 	out := make([]float64, len(f.varCoords))
 	copy(out, f.varCoords)
 	return out
-}
-
-// LeftSideBearingDelta 返回可变字体在当前轴坐标下指定字形的1000-EM左侧边距增量（来自HVAR表）
-// 入参: gid 字形编号
-// 返回: float64 1000-EM左侧边距增量, bool 是否存在增量
-func (f *Face) LeftSideBearingDelta(gid uint16) (float64, bool) {
-	if f == nil || f.variation == nil || len(f.varCoords) == 0 {
-		return 0, false
-	}
-	d, ok := f.variation.lsbDelta(gid, f.varCoords)
-	if !ok {
-		return 0, false
-	}
-	return d * 1000.0 / f.UnitsPerEm(), true
 }
 
 // WithVariation 按指定用户空间设计轴坐标派生共享底层表数据的并发安全可变字体实例

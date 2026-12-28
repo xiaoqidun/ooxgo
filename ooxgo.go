@@ -146,8 +146,8 @@ type EncryptionInfo struct {
 	CertificateProtected bool   `json:"certificateProtected,omitempty"`
 }
 
-// ReadOption 配置OOXML文档打开与解析参数
-type ReadOption func(*readerConfig)
+// ReaderOption 配置OOXML文档打开与解析参数
+type ReaderOption func(*readerConfig)
 
 // WriteOption 配置OOXML文档写出元数据与加密参数
 type WriteOption func(*writeConfig)
@@ -470,8 +470,8 @@ type readerSceneCacheEntry struct {
 
 // WithPassword 配置打开受MS-OFFCRYPTO加密保护文档的口令
 // 入参: pw 解密口令字节切片
-// 返回: ReadOption 阅读器配置项
-func WithPassword(pw []byte) ReadOption {
+// 返回: ReaderOption 阅读器配置项
+func WithPassword(pw []byte) ReaderOption {
 	sealed := newSealedSecret(pw)
 	return func(c *readerConfig) {
 		clear(c.password)
@@ -481,8 +481,8 @@ func WithPassword(pw []byte) ReadOption {
 
 // WithFonts 配置完整外部字体目录、fs.FS、回调与系统字体开关
 // 入参: opts 外部字体查找配置
-// 返回: ReadOption 阅读器配置项
-func WithFonts(opts FontOptions) ReadOption {
+// 返回: ReaderOption 阅读器配置项
+func WithFonts(opts FontOptions) ReaderOption {
 	cp := cloneFontOptions(opts)
 	return func(c *readerConfig) {
 		c.fontOpts = cp
@@ -491,17 +491,17 @@ func WithFonts(opts FontOptions) ReadOption {
 
 // WithFontCache 配置跨多次文档打开与渲染共享复用的外部字体缓存句柄
 // 入参: cache 并发安全的共享字体缓存句柄
-// 返回: ReadOption 阅读器配置项
-func WithFontCache(cache *FontCache) ReadOption {
+// 返回: ReaderOption 阅读器配置项
+func WithFontCache(cache *FontCache) ReaderOption {
 	return func(c *readerConfig) {
 		c.fontCache = cache
 	}
 }
 
-// WithReadWarning 配置解析、字体回退与布局过程中的非致命诊断回调函数
+// WithWarning 配置解析、字体回退与布局过程中的非致命诊断回调函数
 // 入参: fn 非致命诊断回调函数
-// 返回: ReadOption 阅读器配置项
-func WithReadWarning(fn WarningFunc) ReadOption {
+// 返回: ReaderOption 阅读器配置项
+func WithWarning(fn WarningFunc) ReaderOption {
 	return func(c *readerConfig) {
 		c.warning = fn
 	}
@@ -509,8 +509,8 @@ func WithReadWarning(fn WarningFunc) ReadOption {
 
 // WithStrictValidation 配置是否启用严格OOXML解析校验模式
 // 入参: strict 是否启用严格校验模式
-// 返回: ReadOption 阅读器配置项
-func WithStrictValidation(strict bool) ReadOption {
+// 返回: ReaderOption 阅读器配置项
+func WithStrictValidation(strict bool) ReaderOption {
 	return func(c *readerConfig) {
 		c.strict = strict
 	}
@@ -518,8 +518,8 @@ func WithStrictValidation(strict bool) ReadOption {
 
 // WithSkipIntegrityCheck 配置打开加密文档时是否跳过初始全盘HMAC完整性扫描
 // 入参: skip 是否跳过完整性校验
-// 返回: ReadOption 阅读器配置项
-func WithSkipIntegrityCheck(skip bool) ReadOption {
+// 返回: ReaderOption 阅读器配置项
+func WithSkipIntegrityCheck(skip bool) ReaderOption {
 	return func(c *readerConfig) {
 		c.skipIntegrity = skip
 	}
@@ -527,8 +527,8 @@ func WithSkipIntegrityCheck(skip bool) ReadOption {
 
 // WithSkipHiddenSlides 配置打开演示文稿时是否跳过隐藏幻灯片
 // 入参: skip 是否跳过隐藏幻灯片
-// 返回: ReadOption 阅读器配置项
-func WithSkipHiddenSlides(skip bool) ReadOption {
+// 返回: ReaderOption 阅读器配置项
+func WithSkipHiddenSlides(skip bool) ReaderOption {
 	return func(c *readerConfig) {
 		c.skipHiddenSlides = skip
 	}
@@ -536,8 +536,8 @@ func WithSkipHiddenSlides(skip bool) ReadOption {
 
 // WithIncludeNotesPages 配置打开演示文稿时是否将演讲者备注页纳入统一分页序列
 // 入参: include 是否包含演讲者备注页
-// 返回: ReadOption 阅读器配置项
-func WithIncludeNotesPages(include bool) ReadOption {
+// 返回: ReaderOption 阅读器配置项
+func WithIncludeNotesPages(include bool) ReaderOption {
 	return func(c *readerConfig) {
 		c.includeNotesPages = include
 	}
@@ -545,8 +545,8 @@ func WithIncludeNotesPages(include bool) ReadOption {
 
 // WithDecryptionKey 配置打开X.509证书加密文档时使用的私钥解密器
 // 入参: key 实现crypto.Decrypter的私钥解密器
-// 返回: ReadOption 阅读器配置项
-func WithDecryptionKey(key crypto.Decrypter) ReadOption {
+// 返回: ReaderOption 阅读器配置项
+func WithDecryptionKey(key crypto.Decrypter) ReaderOption {
 	return func(c *readerConfig) {
 		c.decryptionKey = key
 	}
@@ -554,8 +554,8 @@ func WithDecryptionKey(key crypto.Decrypter) ReadOption {
 
 // WithSheetFitToWidth 配置电子表格分页渲染时按列自适应缩放的页宽页数
 // 入参: cols 横向缩放目标页数
-// 返回: ReadOption 阅读器配置项
-func WithSheetFitToWidth(cols int) ReadOption {
+// 返回: ReaderOption 阅读器配置项
+func WithSheetFitToWidth(cols int) ReaderOption {
 	return func(c *readerConfig) {
 		c.excelFitToWidth = cols
 	}
@@ -563,8 +563,8 @@ func WithSheetFitToWidth(cols int) ReadOption {
 
 // WithSheetAutoLandscape 配置电子表格分页渲染时是否根据宽表自动切换横向页面
 // 入参: enable 是否启用自动横向切换
-// 返回: ReadOption 阅读器配置项
-func WithSheetAutoLandscape(enable bool) ReadOption {
+// 返回: ReaderOption 阅读器配置项
+func WithSheetAutoLandscape(enable bool) ReaderOption {
 	return func(c *readerConfig) {
 		c.excelAutoLandscape = enable
 	}
@@ -572,8 +572,8 @@ func WithSheetAutoLandscape(enable bool) ReadOption {
 
 // WithSheetShowGridLines 配置电子表格分页渲染时是否强制显示或隐藏网格线
 // 入参: show 是否显示网格线
-// 返回: ReadOption 阅读器配置项
-func WithSheetShowGridLines(show bool) ReadOption {
+// 返回: ReaderOption 阅读器配置项
+func WithSheetShowGridLines(show bool) ReaderOption {
 	return func(c *readerConfig) {
 		v := show
 		c.excelShowGridLines = &v
@@ -582,8 +582,8 @@ func WithSheetShowGridLines(show bool) ReadOption {
 
 // WithSheetEvaluateAutoFilter 配置电子表格分页渲染时是否按自动筛选条件实时隐藏不匹配行
 // 入参: enable 是否启用运行时自动筛选求值
-// 返回: ReadOption 阅读器配置项
-func WithSheetEvaluateAutoFilter(enable bool) ReadOption {
+// 返回: ReaderOption 阅读器配置项
+func WithSheetEvaluateAutoFilter(enable bool) ReaderOption {
 	return func(c *readerConfig) {
 		c.excelEvalFilter = enable
 	}
@@ -591,8 +591,8 @@ func WithSheetEvaluateAutoFilter(enable bool) ReadOption {
 
 // WithSheetLayoutMode 配置电子表格渲染成页的布局模式
 // 入参: mode 工作表布局模式（SheetLayoutPaged或SheetLayoutSheet）
-// 返回: ReadOption 阅读器配置项
-func WithSheetLayoutMode(mode SheetLayoutMode) ReadOption {
+// 返回: ReaderOption 阅读器配置项
+func WithSheetLayoutMode(mode SheetLayoutMode) ReaderOption {
 	return func(c *readerConfig) {
 		c.excelLayoutMode = mode
 	}
@@ -600,8 +600,8 @@ func WithSheetLayoutMode(mode SheetLayoutMode) ReadOption {
 
 // WithSheetMaxPageHeight 配置工作表整表模式（SheetLayoutSheet）的纵向续页高度上限（单位pt；0采用ISO 32000-1标准14400pt，负值表示整表单页不竖向切页）
 // 入参: pt 纵向续页高度上限（磅）
-// 返回: ReadOption 阅读器配置项
-func WithSheetMaxPageHeight(pt float64) ReadOption {
+// 返回: ReaderOption 阅读器配置项
+func WithSheetMaxPageHeight(pt float64) ReaderOption {
 	return func(c *readerConfig) {
 		c.excelMaxPageHeightPt = pt
 	}
@@ -609,8 +609,8 @@ func WithSheetMaxPageHeight(pt float64) ReadOption {
 
 // WithSourceFileName 配置源文档文件名或路径（用于电子表格页眉页脚&F/&Z等文件名域）
 // 入参: name 源文件名或路径
-// 返回: ReadOption 阅读器配置项
-func WithSourceFileName(name string) ReadOption {
+// 返回: ReaderOption 阅读器配置项
+func WithSourceFileName(name string) ReaderOption {
 	return func(c *readerConfig) {
 		c.sourceFileName = name
 	}
@@ -618,8 +618,8 @@ func WithSourceFileName(name string) ReadOption {
 
 // WithSheetFilter 配置打开Excel工作簿时仅保留解析与渲染的指定工作表名称列表
 // 入参: names 目标工作表名称列表
-// 返回: ReadOption 阅读器配置项
-func WithSheetFilter(names ...string) ReadOption {
+// 返回: ReaderOption 阅读器配置项
+func WithSheetFilter(names ...string) ReaderOption {
 	cloned := append([]string(nil), names...)
 	return func(c *readerConfig) {
 		c.sheetFilter = append([]string(nil), cloned...)
@@ -628,8 +628,8 @@ func WithSheetFilter(names ...string) ReadOption {
 
 // WithRevisionMode 配置打开Word文档时的修订痕迹视图模式（如final/original/all）
 // 入参: mode 修订视图模式名称
-// 返回: ReadOption 阅读器配置项
-func WithRevisionMode(mode string) ReadOption {
+// 返回: ReaderOption 阅读器配置项
+func WithRevisionMode(mode string) ReaderOption {
 	return func(c *readerConfig) {
 		c.revisionMode = mode
 	}
@@ -637,8 +637,8 @@ func WithRevisionMode(mode string) ReadOption {
 
 // WithShowComments 配置打开文档时是否渲染批注标记与批注气泡
 // 入参: show 是否显示批注
-// 返回: ReadOption 阅读器配置项
-func WithShowComments(show bool) ReadOption {
+// 返回: ReaderOption 阅读器配置项
+func WithShowComments(show bool) ReaderOption {
 	return func(c *readerConfig) {
 		v := show
 		c.showComments = &v
@@ -647,25 +647,25 @@ func WithShowComments(show bool) ReadOption {
 
 // WithContainerLimits 配置打开OOXML文档时的OPC容器与流式输入安全上限（零值使用默认安全值，负值表示不限）
 // 入参: limits 容器与流式读取限额配置
-// 返回: ReadOption 阅读器配置项
-func WithContainerLimits(limits ContainerLimits) ReadOption {
+// 返回: ReaderOption 阅读器配置项
+func WithContainerLimits(limits ContainerLimits) ReaderOption {
 	return func(c *readerConfig) {
 		c.limits = limits
 	}
 }
 
-// WithReadTempDir 配置流式打开OOXML文档溢盘时使用的临时文件目录
+// WithReaderTempDir 配置流式打开OOXML文档溢盘时使用的临时文件目录
 // 入参: dir 临时文件目录路径
-// 返回: ReadOption 阅读器配置项
-func WithReadTempDir(dir string) ReadOption {
+// 返回: ReaderOption 阅读器配置项
+func WithReaderTempDir(dir string) ReaderOption {
 	return func(c *readerConfig) {
 		c.tempDir = dir
 	}
 }
 
-// WithReadDisableTempFiles 配置流式打开OOXML文档时禁止创建磁盘临时文件并受控使用内存缓冲
-// 返回: ReadOption 阅读器配置项
-func WithReadDisableTempFiles() ReadOption {
+// WithReaderDisableTempFiles 配置流式打开OOXML文档时禁止创建磁盘临时文件并受控使用内存缓冲
+// 返回: ReaderOption 阅读器配置项
+func WithReaderDisableTempFiles() ReaderOption {
 	return func(c *readerConfig) {
 		c.disableTempFiles = true
 	}
@@ -673,8 +673,8 @@ func WithReadDisableTempFiles() ReadOption {
 
 // WithSceneOutlineMode 配置PageScene与ViewPageScene中字形1-EM矢量轮廓与预解码位图的物化模式
 // 入参: mode 轮廓物化模式（SceneOutlineAuto/SceneOutlineSkip/SceneOutlineAlways）
-// 返回: ReadOption 阅读器配置项
-func WithSceneOutlineMode(mode SceneOutlineMode) ReadOption {
+// 返回: ReaderOption 阅读器配置项
+func WithSceneOutlineMode(mode SceneOutlineMode) ReaderOption {
 	return func(c *readerConfig) {
 		c.sceneOutlineMode = mode
 	}
@@ -962,7 +962,7 @@ func WithStripExternalLinks() WriteOption {
 // applyReaderOptions 汇总阅读器选项为内部readerConfig结构
 // 入参: opts 阅读器配置项列表
 // 返回: readerConfig 汇总后的内部阅读配置
-func applyReaderOptions(opts []ReadOption) readerConfig {
+func applyReaderOptions(opts []ReaderOption) readerConfig {
 	var cfg readerConfig
 	for _, opt := range opts {
 		if opt != nil {
@@ -1018,16 +1018,16 @@ func MatchSheetName(sheetName, filter string) bool {
 }
 
 // DetectFormat 探测输入流是否为MS-OFFCRYPTO加密包、IRM保护文档或DOCX/XLSX/PPTX未加密OPC文档
-// 入参: r 随机读取器, size 输入字节总长度
+// 入参: r 随机读取器, size 输入字节总长度, limits 可选容器安全限额配置
 // 返回: string 识别到的文档格式标识, bool 是否为加密文档, error 探测、IRM或格式错误
-func DetectFormat(r io.ReaderAt, size int64) (string, bool, error) {
-	return DetectFormatContext(context.Background(), r, size)
+func DetectFormat(r io.ReaderAt, size int64, limits ...ContainerLimits) (string, bool, error) {
+	return DetectFormatContext(context.Background(), r, size, limits...)
 }
 
 // DetectFormatContext 携带上下文探测输入流是否为MS-OFFCRYPTO加密包、IRM保护文档或DOCX/XLSX/PPTX未加密OPC文档
-// 入参: ctx 取消上下文, r 随机读取器, size 输入字节总长度
+// 入参: ctx 取消上下文, r 随机读取器, size 输入字节总长度, limits 可选容器安全限额配置
 // 返回: string 识别到的文档格式标识, bool 是否为加密文档, error 探测、IRM、取消或格式错误
-func DetectFormatContext(ctx context.Context, r io.ReaderAt, size int64) (string, bool, error) {
+func DetectFormatContext(ctx context.Context, r io.ReaderAt, size int64, limits ...ContainerLimits) (string, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1037,7 +1037,11 @@ func DetectFormatContext(ctx context.Context, r io.ReaderAt, size int64) (string
 	if r == nil || size <= 0 {
 		return "", false, ErrUnsupportedFormat
 	}
-	enc, err := isEncryptedCFBContextWithLimits(ctx, r, size, ContainerLimits{})
+	var lim ContainerLimits
+	if len(limits) > 0 {
+		lim = limits[0]
+	}
+	enc, err := isEncryptedCFBContextWithLimits(ctx, r, size, lim)
 	if err != nil {
 		if errors.Is(err, ErrIRMProtected) {
 			return "", true, err
@@ -1053,7 +1057,7 @@ func DetectFormatContext(ctx context.Context, r io.ReaderAt, size int64) (string
 	if err := ctx.Err(); err != nil {
 		return "", false, err
 	}
-	pkg, err := openOPC(r, size)
+	pkg, err := openOPCWithLimits(r, size, lim)
 	if err != nil {
 		if errors.Is(err, ErrLimitExceeded) {
 			return "", false, err
@@ -1071,20 +1075,33 @@ func DetectFormatContext(ctx context.Context, r io.ReaderAt, size int64) (string
 }
 
 // DetectFormatBytes 探测字节切片是否为MS-OFFCRYPTO加密包或DOCX/XLSX/PPTX未加密OPC文档
-// 入参: data 文档原始字节切片
+// 入参: data 文档原始字节切片, limits 可选容器安全限额配置
 // 返回: string 识别到的文档格式标识, bool 是否为加密文档, error 探测或格式错误
-func DetectFormatBytes(data []byte) (string, bool, error) {
+func DetectFormatBytes(data []byte, limits ...ContainerLimits) (string, bool, error) {
+	return DetectFormatBytesContext(context.Background(), data, limits...)
+}
+
+// DetectFormatBytesContext 携带上下文探测字节切片是否为MS-OFFCRYPTO加密包、IRM保护文档或DOCX/XLSX/PPTX未加密OPC文档
+// 入参: ctx 取消上下文, data 文档原始字节切片, limits 可选容器安全限额配置
+// 返回: string 识别到的文档格式标识, bool 是否为加密文档, error 探测、IRM、取消或格式错误
+func DetectFormatBytesContext(ctx context.Context, data []byte, limits ...ContainerLimits) (string, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
 	if len(data) == 0 {
 		return "", false, ErrUnsupportedFormat
 	}
-	return DetectFormat(bytes.NewReader(data), int64(len(data)))
+	return DetectFormatContext(ctx, bytes.NewReader(data), int64(len(data)), limits...)
 }
 
 // Open 从随机读取器打开OOXML文档，自动透明处理MS-OFFCRYPTO标准与敏捷解密
 // 当基于该Reader提取可写文档并启用增量保真写出（WithPreserveOriginalParts(true)）时，请在完成写出后再调用Reader.Close()
 // 入参: r 随机读取器, size 输入字节总长度, opts 可选配置项
 // 返回: *Reader 只读阅读器实例, error 打开或解密错误
-func Open(r io.ReaderAt, size int64, opts ...ReadOption) (*Reader, error) {
+func Open(r io.ReaderAt, size int64, opts ...ReaderOption) (*Reader, error) {
 	return OpenContext(context.Background(), r, size, opts...)
 }
 
@@ -1092,7 +1109,7 @@ func Open(r io.ReaderAt, size int64, opts ...ReadOption) (*Reader, error) {
 // 当基于该Reader提取可写文档并启用增量保真写出时，请在完成写出后再调用Reader.Close()
 // 入参: ctx 取消上下文, r 随机读取器, size 输入字节总长度, opts 可选配置项
 // 返回: *Reader 只读阅读器实例, error 打开、解密或取消错误
-func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReadOption) (*Reader, error) {
+func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReaderOption) (*Reader, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1224,14 +1241,14 @@ func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReadOpt
 // OpenBytes 从内存字节切片打开OOXML文档，自动透明处理MS-OFFCRYPTO加密
 // 入参: data 文档原始字节切片, opts 可选配置项
 // 返回: *Reader 只读阅读器实例, error 打开或解密错误
-func OpenBytes(data []byte, opts ...ReadOption) (*Reader, error) {
+func OpenBytes(data []byte, opts ...ReaderOption) (*Reader, error) {
 	return OpenBytesContext(context.Background(), data, opts...)
 }
 
 // OpenBytesContext 携带上下文从内存字节切片打开OOXML文档
 // 入参: ctx 取消上下文, data 文档原始字节切片, opts 可选配置项
 // 返回: *Reader 只读阅读器实例, error 打开、解密或取消错误
-func OpenBytesContext(ctx context.Context, data []byte, opts ...ReadOption) (*Reader, error) {
+func OpenBytesContext(ctx context.Context, data []byte, opts ...ReaderOption) (*Reader, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1248,7 +1265,7 @@ func OpenBytesContext(ctx context.Context, data []byte, opts ...ReadOption) (*Re
 // 若后续提取文档模型并启用增量保真写出，请在保存写出完成后再调用Reader.Close()以免源包读取失败
 // 入参: path 本地文件路径, opts 可选配置项
 // 返回: *Reader 只读阅读器实例, error 打开或解密错误
-func OpenFile(path string, opts ...ReadOption) (*Reader, error) {
+func OpenFile(path string, opts ...ReaderOption) (*Reader, error) {
 	return OpenFileContext(context.Background(), path, opts...)
 }
 
@@ -1256,7 +1273,7 @@ func OpenFile(path string, opts ...ReadOption) (*Reader, error) {
 // 若后续提取文档模型并启用增量保真写出，请在保存写出完成后再调用Reader.Close()
 // 入参: ctx 取消上下文, path 本地文件路径, opts 可选配置项
 // 返回: *Reader 只读阅读器实例, error 打开、解密或取消错误
-func OpenFileContext(ctx context.Context, path string, opts ...ReadOption) (*Reader, error) {
+func OpenFileContext(ctx context.Context, path string, opts ...ReaderOption) (*Reader, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1272,7 +1289,7 @@ func OpenFileContext(ctx context.Context, path string, opts ...ReadOption) (*Rea
 		_ = f.Close()
 		return nil, err
 	}
-	openOpts := make([]ReadOption, 0, len(opts)+1)
+	openOpts := make([]ReaderOption, 0, len(opts)+1)
 	openOpts = append(openOpts, WithSourceFileName(path))
 	openOpts = append(openOpts, opts...)
 	rd, err := OpenContext(ctx, f, fi.Size(), openOpts...)
@@ -1287,14 +1304,14 @@ func OpenFileContext(ctx context.Context, path string, opts ...ReadOption) (*Rea
 // OpenReader 从纯流式io.Reader打开OOXML文档，超阈值时自动落盘临时文件并在Reader.Close时清理
 // 入参: r 顺序输入流, opts 可选配置项
 // 返回: *Reader 只读阅读器实例, error 读取、打开或解密错误
-func OpenReader(r io.Reader, opts ...ReadOption) (*Reader, error) {
+func OpenReader(r io.Reader, opts ...ReaderOption) (*Reader, error) {
 	return OpenReaderContext(context.Background(), r, opts...)
 }
 
 // OpenReaderContext 携带上下文从纯流式io.Reader打开OOXML文档，在读取与解密期间响应取消信号
 // 入参: ctx 取消上下文, r 顺序输入流, opts 可选配置项
 // 返回: *Reader 只读阅读器实例, error 读取、打开、解密或取消错误
-func OpenReaderContext(ctx context.Context, r io.Reader, opts ...ReadOption) (*Reader, error) {
+func OpenReaderContext(ctx context.Context, r io.Reader, opts ...ReaderOption) (*Reader, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -2319,12 +2336,6 @@ func docxParagraphNonMathTextWithMode(p *WordParagraph, revMode string) (string,
 	return strings.TrimSpace(sb.String()), firstLink
 }
 
-// appendDOCXShapeStructuredBlocks 递归从WordShape及其子形状/图表/SmartArt/文本框提取语义块
-// 入参: sh Word形状指针, revMode 修订显示模式, loc 位置标识, out 语义块输出切片指针
-func appendDOCXShapeStructuredBlocks(sh *WordShape, revMode, loc string, out *[]StructuredBlock) {
-	_ = appendDOCXShapeStructuredBlocksWithDepth(sh, revMode, loc, 0, out)
-}
-
 // appendDOCXShapeStructuredBlocksWithDepth 按指定嵌套深度上限递归从WordShape及其子对象提取语义块并传播SmartArt错误
 // 入参: sh Word形状指针, revMode 修订显示模式, loc 位置标识, maxDepth XML最大嵌套深度, out 语义块输出切片指针
 // 返回: error SmartArt内MCE或深度超限错误
@@ -3149,12 +3160,6 @@ func sortSlideElementsVisualOrder(elems []*SlideElement) []*SlideElement {
 		out[i] = it.el
 	}
 	return out
-}
-
-// appendPPTXSlideStructuredBlocks 递归遍历幻灯片元素按视觉序提取标题、段落、列表、合并格过滤表格、图表、SmartArt、公式、图像Alt与页眉页脚语义块
-// 入参: elems 幻灯片元素列表, loc 幻灯片位置标识, page 1基幻灯片页码, slideHidden 所属幻灯片是否隐藏, out 语义块输出切片指针
-func appendPPTXSlideStructuredBlocks(elems []*SlideElement, loc string, page int, slideHidden bool, out *[]StructuredBlock) {
-	_ = appendPPTXSlideStructuredBlocksWithDepth(elems, loc, page, slideHidden, 0, out)
 }
 
 // appendPPTXSlideStructuredBlocksWithDepth 按指定嵌套深度上限递归遍历幻灯片元素提取统一语义块并传播SmartArt内MCE错误

@@ -387,8 +387,8 @@ type htmlDocxFlowListState struct {
 
 // htmlXLSXSparklineEntry 记录挂载于单个工作表单元格的迷你图组配置与数据源项
 type htmlXLSXSparklineEntry struct {
-	grp SheetSparklineGroup
-	sp  SheetSparkline
+	grp SparklineGroup
+	sp  Sparkline
 }
 
 // htmlLimitsCtxKey 作为上下文键在HTML导出链路中透传调用方配置的光栅与解码资源上限
@@ -4744,12 +4744,15 @@ func htmlDocxBuildFieldCtx(doc *WordDocument, pageMap *htmlDOCXPageMap, totalPag
 	return fctx
 }
 
-// htmlDocxStripInternalTokens 剥离文本中尚未求值的内部动态域占位令牌以避免裸露源码令牌
+// htmlDocxStripInternalTokens 剥离文本中尚未求值的内部动态域占位令牌以避免裸露源码令牌（对令牌与前缀执行大小写无关匹配）
 // 入参: s 原始文本
 // 返回: string 剥离内部占位令牌后的安全文本
 func htmlDocxStripInternalTokens(s string) string {
 	if !strings.ContainsRune(s, '{') {
 		return s
+	}
+	hasPrefixFold := func(str, pref string) bool {
+		return len(str) >= len(pref) && strings.EqualFold(str[:len(pref)], pref)
 	}
 	var sb strings.Builder
 	sb.Grow(len(s))
@@ -4767,7 +4770,7 @@ func htmlDocxStripInternalTokens(s string) string {
 		rest := s[pos:]
 		matched := false
 		for _, tok := range [6]string{docxFieldPageToken, docxFieldNumPagesToken, docxFieldNumWordsToken, docxFieldNumCharsToken, docxFieldSectionPagesToken, docxFieldSectionToken} {
-			if strings.HasPrefix(rest, tok) {
+			if hasPrefixFold(rest, tok) {
 				pos += len(tok)
 				matched = true
 				break
@@ -4776,7 +4779,7 @@ func htmlDocxStripInternalTokens(s string) string {
 		if matched {
 			continue
 		}
-		if strings.HasPrefix(rest, "{{__DOCX_") {
+		if hasPrefixFold(rest, "{{__DOCX_") {
 			end := strings.Index(rest[2:], "}}")
 			if end < 0 {
 				break
@@ -4785,7 +4788,7 @@ func htmlDocxStripInternalTokens(s string) string {
 			continue
 		}
 		for _, pref := range [7]string{docxFieldPageRefPrefix, docxFieldStyleRefPrefix, docxFieldIfPagePrefix, docxFieldRefPrefix, docxFieldNoteRefPrefix, docxFieldDocVarPrefix, docxFieldDocPropPrefix} {
-			if strings.HasPrefix(rest, pref) {
+			if hasPrefixFold(rest, pref) {
 				end := docxFindMatchingBrace(s, pos)
 				if end < 0 {
 					pos = len(s)
@@ -4984,7 +4987,7 @@ func htmlDocxResolveFieldText(raw, fieldFmt string, fctx *htmlDocxFlowFieldCtx, 
 				break
 			}
 			spec := rest[len("{{__DOCX_STYLEREF__:") : 2+end]
-			sb.WriteString(htmlDocxStripInternalTokens(docxFormatFieldText(htmlDocxLookupStyleRef(fctx, spec, secIdx), fieldFmt)))
+			sb.WriteString(docxFormatFieldText(htmlDocxStripInternalTokens(htmlDocxLookupStyleRef(fctx, spec, secIdx)), fieldFmt))
 			pos += 2 + end + 2
 		case strings.HasPrefix(rest, "{{__DOCX_"):
 			end := strings.Index(rest[2:], "}}")
@@ -5000,7 +5003,7 @@ func htmlDocxResolveFieldText(raw, fieldFmt string, fctx *htmlDocxFlowFieldCtx, 
 				break
 			}
 			spec := raw[pos+len(docxFieldStyleRefPrefix) : end]
-			sb.WriteString(htmlDocxStripInternalTokens(docxFormatFieldText(htmlDocxLookupStyleRef(fctx, spec, secIdx), fieldFmt)))
+			sb.WriteString(docxFormatFieldText(htmlDocxStripInternalTokens(htmlDocxLookupStyleRef(fctx, spec, secIdx)), fieldFmt))
 			pos = end + 1
 		case strings.HasPrefix(rest, docxFieldPageRefPrefix):
 			end := docxFindMatchingBrace(raw, pos)
@@ -5023,7 +5026,7 @@ func htmlDocxResolveFieldText(raw, fieldFmt string, fctx *htmlDocxFlowFieldCtx, 
 			}
 			spec := stripSwitches(raw[pos+len(docxFieldRefPrefix) : end])
 			if fctx != nil && spec != "" {
-				sb.WriteString(htmlDocxStripInternalTokens(docxFormatFieldText(fctx.bookmarkText[strings.ToLower(spec)], fieldFmt)))
+				sb.WriteString(docxFormatFieldText(htmlDocxStripInternalTokens(fctx.bookmarkText[strings.ToLower(spec)]), fieldFmt))
 			}
 			pos = end + 1
 		case strings.HasPrefix(rest, docxFieldNoteRefPrefix):
@@ -5059,7 +5062,7 @@ func htmlDocxResolveFieldText(raw, fieldFmt string, fctx *htmlDocxFlowFieldCtx, 
 					}
 				}
 			}
-			sb.WriteString(htmlDocxStripInternalTokens(docxFormatFieldText(rep, fieldFmt)))
+			sb.WriteString(docxFormatFieldText(htmlDocxStripInternalTokens(rep), fieldFmt))
 			pos = end + 1
 		case strings.HasPrefix(rest, docxFieldDocPropPrefix):
 			end := docxFindMatchingBrace(raw, pos)
@@ -5090,7 +5093,7 @@ func htmlDocxResolveFieldText(raw, fieldFmt string, fctx *htmlDocxFlowFieldCtx, 
 					rep = pr.Manager
 				}
 			}
-			sb.WriteString(htmlDocxStripInternalTokens(docxFormatFieldText(rep, fieldFmt)))
+			sb.WriteString(docxFormatFieldText(htmlDocxStripInternalTokens(rep), fieldFmt))
 			pos = end + 1
 		case strings.HasPrefix(rest, docxFieldIfPagePrefix):
 			end := docxFindMatchingBrace(raw, pos)
@@ -5155,10 +5158,10 @@ func htmlDocxMergeRunStyle(dst *htmlDocxStyleResolved, src *WordRun, th *themeDa
 			dst.fontAscii = tf
 		}
 	}
-	if f := strings.TrimSpace(src.FontHANSI); f != "" {
+	if f := strings.TrimSpace(src.FontHighANSI); f != "" {
 		dst.fontHAnsi = f
-	} else if src.FontHANSITheme != "" && th != nil {
-		if tf := th.resolveThemeFontForLang(src.FontHANSITheme, ""); tf != "" {
+	} else if src.FontHighANSITheme != "" && th != nil {
+		if tf := th.resolveThemeFontForLang(src.FontHighANSITheme, ""); tf != "" {
 			dst.fontHAnsi = tf
 		}
 	}
@@ -6094,7 +6097,8 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 		_ = nw.Flush()
 		return strings.TrimSpace(nb.String()), nil
 	}
-	runListHasFollowingContent := func(runs []WordRun, idx int) bool {
+	var runListHasFollowingContent func(runs []WordRun, idx int, outerFollowing bool) bool
+	runListHasFollowingContent = func(runs []WordRun, idx int, outerFollowing bool) bool {
 		for j := idx + 1; j < len(runs); j++ {
 			rj := runs[j]
 			if !docxRunVisible(rj, doc.RevisionMode) || rj.Hidden || rj.WebHidden {
@@ -6103,14 +6107,34 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 			if rj.Break || rj.PageBreak {
 				return false
 			}
-			if rj.Image != nil || rj.Math != nil || rj.Chart != nil || rj.SmartArt != nil || rj.Shape != nil || rj.VML != nil || rj.Ruby != nil || rj.FormField != nil || rj.Control != nil || rj.SignatureLine != nil || rj.SDT != nil || rj.Tab || rj.FootnoteID > 0 || rj.EndnoteID > 0 {
+			if rj.SDT != nil {
+				if strings.EqualFold(rj.SDT.Type, "checkbox") && len(rj.SDT.Runs) == 0 {
+					return true
+				}
+				if len(rj.SDT.Runs) > 0 {
+					subOuter := false
+					if len(rj.SDT.Blocks) == 0 {
+						subOuter = runListHasFollowingContent(runs, j, outerFollowing)
+					}
+					return runListHasFollowingContent(rj.SDT.Runs, -1, subOuter)
+				}
+				if len(rj.SDT.Blocks) > 0 {
+					return false
+				}
+				continue
+			}
+			if rj.Image != nil || rj.Math != nil || rj.Chart != nil || rj.SmartArt != nil || rj.Shape != nil || rj.VML != nil || rj.Ruby != nil || rj.FormField != nil || rj.Control != nil || rj.SignatureLine != nil || rj.Tab || rj.FootnoteID > 0 || rj.EndnoteID > 0 {
 				return true
 			}
-			if strings.TrimSpace(htmlDocxResolveFieldText(rj.Text, rj.FieldFormat, fieldCtx, curPage, curSecIdx, totalPages)) != "" {
+			txt := htmlDocxResolveFieldText(rj.Text, rj.FieldFormat, fieldCtx, curPage, curSecIdx, totalPages)
+			if nl := strings.IndexByte(txt, '\n'); nl >= 0 {
+				return strings.TrimSpace(txt[:nl]) != ""
+			}
+			if strings.TrimSpace(txt) != "" {
 				return true
 			}
 		}
-		return false
+		return outerFollowing
 	}
 	var renderOneRunInline func(dst *bufio.Writer, run WordRun, singleImageOnly, inHeading bool, pStyleID string, blockDst *bufio.Writer, hasFollowingNonSpace bool) error
 	renderOneRunInline = func(dst *bufio.Writer, run WordRun, singleImageOnly, inHeading bool, pStyleID string, blockDst *bufio.Writer, hasFollowingNonSpace bool) error {
@@ -6135,6 +6159,10 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 				_ = dst.WriteByte('>')
 			}
 			if len(run.SDT.Runs) > 0 {
+				sdtOuter := hasFollowingNonSpace
+				if len(run.SDT.Blocks) > 0 {
+					sdtOuter = false
+				}
 				for si, sr := range run.SDT.Runs {
 					if err := ctx.Err(); err != nil {
 						return err
@@ -6143,7 +6171,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 						markRunImages(sr)
 						continue
 					}
-					if err := renderOneRunInline(dst, sr, false, inHeading, pStyleID, blockDst, runListHasFollowingContent(run.SDT.Runs, si) || hasFollowingNonSpace); err != nil {
+					if err := renderOneRunInline(dst, sr, false, inHeading, pStyleID, blockDst, runListHasFollowingContent(run.SDT.Runs, si, sdtOuter)); err != nil {
 						return err
 					}
 				}
@@ -6274,7 +6302,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 			if effSize <= 0 {
 				effSize = inherited.fontSize
 			}
-			runFam := htmlDocxPickFontForText(run.FontFamily, run.FontASCII, run.FontHANSI, run.FontEastAsia, run.FontCS, resolvedText)
+			runFam := htmlDocxPickFontForText(run.FontFamily, run.FontASCII, run.FontHighANSI, run.FontEastAsia, run.FontCS, resolvedText)
 			inhFam := htmlDocxPickFontForText(inherited.fontFamily, inherited.fontAscii, inherited.fontHAnsi, inherited.fontEastAsia, inherited.fontCS, resolvedText)
 			effFam := runFam
 			if effFam == "" {
@@ -6297,7 +6325,10 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 				effStrike = inherited.strikeout
 			}
 			hasOtherSpaceDecor := effStrike || (run.Highlight != nil && run.Highlight.A > 0) || (run.Shading != nil && run.Shading.A > 0) || (run.ShadingPaint != nil && run.ShadingPaint.Kind != ScenePaintNone) || run.Border != nil
-			suppressTrailUL := !doc.compatUlTrailSpace && !hasFollowingNonSpace && effUnderline
+			href := htmlNormalizeDOCXFlowHref(run.LinkURI, run.LinkAnchor)
+			revKind := htmlDocxRunRevisionKind(run, doc.RevisionMode)
+			hasParentUL := href != "" || revKind == "ins"
+			suppressTrailUL := !doc.compatUlTrailSpace && !hasFollowingNonSpace && (effUnderline || hasParentUL)
 			coreText := resolvedText
 			trailSpaces := ""
 			if suppressTrailUL {
@@ -6346,8 +6377,8 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 				st.WriteString(svgHexColor(*run.Shading))
 				st.WriteByte(';')
 			}
-			href := htmlNormalizeDOCXFlowHref(run.LinkURI, run.LinkAnchor)
-			if href != "" {
+			emitBold := effBold && !inHeading
+			writeLinkOpen := func() {
 				_, _ = dst.WriteString(`<a href="`)
 				_, _ = dst.WriteString(html.EscapeString(href))
 				_ = dst.WriteByte('"')
@@ -6357,8 +6388,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 				}
 				_ = dst.WriteByte('>')
 			}
-			revKind := htmlDocxRunRevisionKind(run, doc.RevisionMode)
-			if revKind != "" {
+			writeRevOpen := func() {
 				feats.hasRevisions = true
 				revAuthor, revDate := htmlDocxRunRevisionMeta(run)
 				_, _ = dst.WriteString(`<` + revKind + ` class="oox-rev-` + revKind + `"`)
@@ -6374,19 +6404,18 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 				}
 				_ = dst.WriteByte('>')
 			}
-			if st.Len() > 0 {
-				_, _ = dst.WriteString(`<span style="`)
-				_, _ = dst.WriteString(st.String())
-				_, _ = dst.WriteString(`">`)
-			}
-			emitBold := effBold && !inHeading
-			if emitBold {
-				_, _ = dst.WriteString(`<strong>`)
-			}
-			if effItalic {
-				_, _ = dst.WriteString(`<em>`)
-			}
-			if coreText != "" {
+			writeStyledCore := func() {
+				if st.Len() > 0 {
+					_, _ = dst.WriteString(`<span style="`)
+					_, _ = dst.WriteString(st.String())
+					_, _ = dst.WriteString(`">`)
+				}
+				if emitBold {
+					_, _ = dst.WriteString(`<strong>`)
+				}
+				if effItalic {
+					_, _ = dst.WriteString(`<em>`)
+				}
 				if effUnderline {
 					_, _ = dst.WriteString(`<u>`)
 				}
@@ -6416,46 +6445,173 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 				if effUnderline {
 					_, _ = dst.WriteString(`</u>`)
 				}
+				if effItalic {
+					_, _ = dst.WriteString(`</em>`)
+				}
+				if emitBold {
+					_, _ = dst.WriteString(`</strong>`)
+				}
+				if st.Len() > 0 {
+					_, _ = dst.WriteString(`</span>`)
+				}
 			}
-			if trailSpaces != "" {
-				if effStrike {
-					_, _ = dst.WriteString(`<s>`)
+			if trailSpaces != "" && hasParentUL {
+				if revKind != "" {
+					writeRevOpen()
 				}
-				if run.Superscript {
-					_, _ = dst.WriteString(`<sup>`)
+				if coreText != "" {
+					if href != "" {
+						writeLinkOpen()
+					}
+					writeStyledCore()
+					if href != "" {
+						_, _ = dst.WriteString(`</a>`)
+					}
 				}
-				if run.Subscript {
-					_, _ = dst.WriteString(`<sub>`)
+				closeTrailSpan := false
+				if revKind == "ins" {
+					_, _ = dst.WriteString(`<span style="display:inline-block;text-decoration:none;`)
+					if hasOtherSpaceDecor && st.Len() > 0 {
+						_, _ = dst.WriteString(st.String())
+					}
+					_, _ = dst.WriteString(`">`)
+					closeTrailSpan = true
+				} else if hasOtherSpaceDecor && st.Len() > 0 {
+					_, _ = dst.WriteString(`<span style="`)
+					_, _ = dst.WriteString(st.String())
+					_, _ = dst.WriteString(`">`)
+					closeTrailSpan = true
 				}
-				escapedTrail := html.EscapeString(trailSpaces)
 				if hasOtherSpaceDecor {
-					escapedTrail = htmlPreserveDecorSpaces(escapedTrail)
+					if emitBold {
+						_, _ = dst.WriteString(`<strong>`)
+					}
+					if effItalic {
+						_, _ = dst.WriteString(`<em>`)
+					}
+					if effStrike {
+						_, _ = dst.WriteString(`<s>`)
+					}
+					if run.Superscript {
+						_, _ = dst.WriteString(`<sup>`)
+					}
+					if run.Subscript {
+						_, _ = dst.WriteString(`<sub>`)
+					}
+					_, _ = dst.WriteString(htmlPreserveDecorSpaces(html.EscapeString(trailSpaces)))
+					if run.Subscript {
+						_, _ = dst.WriteString(`</sub>`)
+					}
+					if run.Superscript {
+						_, _ = dst.WriteString(`</sup>`)
+					}
+					if effStrike {
+						_, _ = dst.WriteString(`</s>`)
+					}
+					if effItalic {
+						_, _ = dst.WriteString(`</em>`)
+					}
+					if emitBold {
+						_, _ = dst.WriteString(`</strong>`)
+					}
+				} else {
+					_, _ = dst.WriteString(html.EscapeString(trailSpaces))
 				}
-				_, _ = dst.WriteString(escapedTrail)
-				if run.Subscript {
-					_, _ = dst.WriteString(`</sub>`)
+				if closeTrailSpan {
+					_, _ = dst.WriteString(`</span>`)
 				}
-				if run.Superscript {
-					_, _ = dst.WriteString(`</sup>`)
+				if revKind != "" {
+					_, _ = dst.WriteString(`</` + revKind + `>`)
 				}
-				if effStrike {
-					_, _ = dst.WriteString(`</s>`)
+			} else {
+				if href != "" {
+					writeLinkOpen()
 				}
-			}
-			if effItalic {
-				_, _ = dst.WriteString(`</em>`)
-			}
-			if emitBold {
-				_, _ = dst.WriteString(`</strong>`)
-			}
-			if st.Len() > 0 {
-				_, _ = dst.WriteString(`</span>`)
-			}
-			if revKind != "" {
-				_, _ = dst.WriteString(`</` + revKind + `>`)
-			}
-			if href != "" {
-				_, _ = dst.WriteString(`</a>`)
+				if revKind != "" {
+					writeRevOpen()
+				}
+				if st.Len() > 0 {
+					_, _ = dst.WriteString(`<span style="`)
+					_, _ = dst.WriteString(st.String())
+					_, _ = dst.WriteString(`">`)
+				}
+				if emitBold {
+					_, _ = dst.WriteString(`<strong>`)
+				}
+				if effItalic {
+					_, _ = dst.WriteString(`<em>`)
+				}
+				if coreText != "" {
+					if effUnderline {
+						_, _ = dst.WriteString(`<u>`)
+					}
+					if effStrike {
+						_, _ = dst.WriteString(`<s>`)
+					}
+					if run.Superscript {
+						_, _ = dst.WriteString(`<sup>`)
+					}
+					if run.Subscript {
+						_, _ = dst.WriteString(`<sub>`)
+					}
+					escapedCore := html.EscapeString(coreText)
+					if effUnderline || hasOtherSpaceDecor {
+						escapedCore = htmlPreserveDecorSpaces(escapedCore)
+					}
+					_, _ = dst.WriteString(strings.ReplaceAll(escapedCore, "\n", "<br>"))
+					if run.Subscript {
+						_, _ = dst.WriteString(`</sub>`)
+					}
+					if run.Superscript {
+						_, _ = dst.WriteString(`</sup>`)
+					}
+					if effStrike {
+						_, _ = dst.WriteString(`</s>`)
+					}
+					if effUnderline {
+						_, _ = dst.WriteString(`</u>`)
+					}
+				}
+				if trailSpaces != "" {
+					if effStrike {
+						_, _ = dst.WriteString(`<s>`)
+					}
+					if run.Superscript {
+						_, _ = dst.WriteString(`<sup>`)
+					}
+					if run.Subscript {
+						_, _ = dst.WriteString(`<sub>`)
+					}
+					escapedTrail := html.EscapeString(trailSpaces)
+					if hasOtherSpaceDecor {
+						escapedTrail = htmlPreserveDecorSpaces(escapedTrail)
+					}
+					_, _ = dst.WriteString(escapedTrail)
+					if run.Subscript {
+						_, _ = dst.WriteString(`</sub>`)
+					}
+					if run.Superscript {
+						_, _ = dst.WriteString(`</sup>`)
+					}
+					if effStrike {
+						_, _ = dst.WriteString(`</s>`)
+					}
+				}
+				if effItalic {
+					_, _ = dst.WriteString(`</em>`)
+				}
+				if emitBold {
+					_, _ = dst.WriteString(`</strong>`)
+				}
+				if st.Len() > 0 {
+					_, _ = dst.WriteString(`</span>`)
+				}
+				if revKind != "" {
+					_, _ = dst.WriteString(`</` + revKind + `>`)
+				}
+				if href != "" {
+					_, _ = dst.WriteString(`</a>`)
+				}
 			}
 		}
 		if (run.IsFootnoteRef || run.FootnoteID > 0) && run.FootnoteID > 0 {
@@ -6561,7 +6717,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 				markRunImages(run)
 				continue
 			}
-			if err := renderOneRunInline(dst, run, singleImageOnly, inHeading, pStyleID, dst, runListHasFollowingContent(runs, ri)); err != nil {
+			if err := renderOneRunInline(dst, run, singleImageOnly, inHeading, pStyleID, dst, runListHasFollowingContent(runs, ri, false)); err != nil {
 				return err
 			}
 		}
@@ -6963,7 +7119,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 				markRunImages(run)
 				continue
 			}
-			hasFollow := runListHasFollowingContent(runs, ri)
+			hasFollow := runListHasFollowingContent(runs, ri, false)
 			if htmlDocxRunIsBlock(run) {
 				var inBuf, blkBuf bytes.Buffer
 				inW := bufio.NewWriter(&inBuf)
@@ -7139,7 +7295,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 							markRunImages(run)
 							continue
 						}
-						if err := renderOneRunInline(dst, run, false, true, p.StyleID, postW, runListHasFollowingContent(p.Runs, ri)); err != nil {
+						if err := renderOneRunInline(dst, run, false, true, p.StyleID, postW, runListHasFollowingContent(p.Runs, ri, false)); err != nil {
 							return err
 						}
 					}
@@ -7693,7 +7849,7 @@ func htmlWriteXLSXHeaderFooter(ctx context.Context, dst *bufio.Writer, tag, cls,
 // htmlRenderSparklineInlineSVG 将单条Excel迷你图数值序列渲染为轻量自包含内联SVG
 // 入参: grp 所属迷你图组样式配置, vals 数据值切片, valid 对应位置是否有效
 // 返回: string 内联SVG字符串，无有效数据时返回空串
-func htmlRenderSparklineInlineSVG(grp SheetSparklineGroup, vals []float64, valid []bool) string {
+func htmlRenderSparklineInlineSVG(grp SparklineGroup, vals []float64, valid []bool) string {
 	n := len(vals)
 	if n == 0 {
 		return ""
@@ -8021,6 +8177,12 @@ func htmlXLSXCellGradientToCSS(grad *CellGradientFill) (string, string) {
 		return stops[i].Offset < stops[j].Offset
 	})
 	fallback := htmlCSSColorWithAlpha(stops[0].Color)
+	if len(stops) == 1 {
+		stops = []CellGradientStop{
+			{Offset: 0, Color: stops[0].Color},
+			{Offset: 1, Color: stops[0].Color},
+		}
+	}
 	var sb strings.Builder
 	if strings.EqualFold(strings.TrimSpace(grad.Type), "path") {
 		cx := clamp01((grad.Left+grad.Right)*0.5) * 100.0
@@ -8804,7 +8966,7 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 						}
 					}
 					gradExpr, gradFallback := htmlXLSXCellGradientToCSS(effGrad)
-					hasCellFill := (effFill != nil && effFill.A > 0) || gradExpr != ""
+					hasCellFill := (effFill != nil && effFill.A > 0) || gradExpr != "" || gradFallback != ""
 					var effFontColor *gfxgo.Color
 					if st != nil && st.FontColor != nil && st.FontColor.A > 0 {
 						effFontColor = st.FontColor
@@ -9885,31 +10047,150 @@ func htmlDocxBuildFixedSlideMeta(doc *WordDocument, cmtSnap []WordComment, selec
 	return fixedMeta
 }
 
-// htmlXLSXParseSceneSheetIndex 从分页PageScene表格溯源标识或工作表名反查其在Workbook.Sheets中的0基索引
-// 入参: sc 分页场景指针, wb 工作簿模型指针
-// 返回: int 命中的工作表0基索引，无法确定返回-1
-func htmlXLSXParseSceneSheetIndex(sc *PageScene, wb *Workbook) int {
-	if sc == nil || wb == nil || len(wb.Sheets) == 0 {
-		return -1
+// htmlXLSXLayoutWorkbook 对内存Workbook执行完整分页排版并同步返回每页对应的Workbook.Sheets零基索引（覆盖图表表、纯绘图空表与独立批注页）
+// 入参: ctx 取消上下文, wb 工作簿模型指针, fonts 生效字体目录
+// 返回: []*PageScene 全部可见工作表分页场景切片, []int 每页所属工作表0基索引切片, error 取消或排版错误
+func htmlXLSXLayoutWorkbook(ctx context.Context, wb *Workbook, fonts *fontCatalog) ([]*PageScene, []int, error) {
+	if wb == nil {
+		return nil, nil, ErrNilArgument
 	}
-	for _, tbl := range sc.Tables {
-		if strings.HasPrefix(tbl.ID, "xlsx-s") {
-			rest := tbl.ID[len("xlsx-s"):]
-			if dash := strings.IndexByte(rest, '-'); dash > 0 {
-				if idx, err := strconv.Atoi(rest[:dash]); err == nil && idx >= 0 && idx < len(wb.Sheets) {
-					return idx
-				}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if fonts == nil {
+		fonts = getDefaultSceneFonts()
+	}
+	var td *themeData
+	var ts *xlsxThemeStyle
+	if wb.Theme != nil {
+		if len(wb.Theme.RawXML) > 0 {
+			var terr error
+			ts, terr = xlsxParseThemeStyleChecked(wb.Theme.RawXML)
+			if terr != nil {
+				return nil, nil, terr
 			}
 		}
-		if tbl.SheetName != "" {
-			for si, sh := range wb.Sheets {
-				if sh != nil && sh.Name == tbl.SheetName {
-					return si
-				}
+		td = themeDataFromPublic(wb.Theme)
+		if ts == nil {
+			ts = &xlsxThemeStyle{theme: td}
+		} else {
+			ts.theme = td
+		}
+	} else if len(wb.origThemeRaw) > 0 {
+		var terr error
+		ts, terr = xlsxParseThemeStyleChecked(wb.origThemeRaw)
+		if terr != nil {
+			return nil, nil, terr
+		}
+		td = ts.theme
+	} else {
+		td = builtinDefaultTheme
+		ts = &xlsxThemeStyle{theme: td}
+	}
+	preserveOrig := wb.srcPkg != nil
+	workSheets := make([]*Sheet, len(wb.Sheets))
+	for i, sh := range wb.Sheets {
+		if sh != nil {
+			cs := xlsxCloneSheetWithOrigin(sh, preserveOrig)
+			if wb.NormalFontSize > 0 {
+				cs.normalFontSize = wb.NormalFontSize
+			}
+			if wb.NormalFontFamily != "" {
+				cs.normalFontFamily = wb.NormalFontFamily
+			}
+			workSheets[i] = cs
+		}
+	}
+	forceAll := wb.dirtyData || (wb.CalcProperties != nil && wb.CalcProperties.FullCalcOnLoad)
+	if err := xlsxEvalWorkbookContextWithConfig(ctx, workSheets, wb.DefinedNames, wb.ExternalLinks, wb.Date1904, wb.CalcProperties, forceAll, wb.IndexedColors, evalConfig{}); err != nil {
+		return nil, nil, err
+	}
+	var visibleIndices []int
+	for i, sh := range workSheets {
+		if sh != nil && !sh.Hidden && !sh.VeryHidden {
+			visibleIndices = append(visibleIndices, i)
+		}
+	}
+	if len(visibleIndices) == 0 && len(workSheets) > 0 {
+		for i, sh := range workSheets {
+			if sh != nil {
+				visibleIndices = append(visibleIndices, i)
+				break
 			}
 		}
 	}
-	return -1
+	pal := wb.IndexedColors
+	var memStyles *xlsxStyles
+	if len(wb.CustomTableStyles) > 0 || len(wb.srcDxfs) > 0 || wb.IndexedColors != nil {
+		memStyles = &xlsxStyles{
+			palette:     xlsxIndexedColors,
+			tableStyles: make(map[string]xlsxTableStyleDef, len(wb.CustomTableStyles)),
+		}
+		if wb.IndexedColors != nil {
+			memStyles.palette = *wb.IndexedColors
+			memStyles.hasIndexedColors = true
+		}
+		if len(wb.srcDxfs) > 0 {
+			memStyles.dxfs = make([]ConditionalFormatStyle, len(wb.srcDxfs))
+			for i := range wb.srcDxfs {
+				memStyles.dxfs[i] = *xlsxCloneConditionalFormatStyle(&wb.srcDxfs[i])
+			}
+		}
+		for _, cts := range wb.CustomTableStyles {
+			tsd := xlsxTableStyleDef{
+				name:     cts.Name,
+				pivot:    cts.Pivot,
+				table:    cts.Table,
+				elements: make(map[string]int, len(cts.Elements)),
+				sizes:    make(map[string]int, len(cts.ElementSizes)),
+			}
+			keys := make([]string, 0, len(cts.Elements))
+			for k := range cts.Elements {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				tsd.elements[strings.ToLower(k)] = len(memStyles.dxfs)
+				memStyles.dxfs = append(memStyles.dxfs, cts.Elements[k])
+			}
+			for k, sz := range cts.ElementSizes {
+				if sz > 0 {
+					tsd.sizes[strings.ToLower(k)] = sz
+				}
+			}
+			memStyles.tableStyles[strings.ToLower(cts.Name)] = tsd
+		}
+	}
+	layOpts := xlsxLayoutOptions{styles: memStyles}
+	layouts := make(map[int]*xlsxSheetLayout, len(visibleIndices))
+	sheetStart := make(map[int]int, len(visibleIndices))
+	var pageRefs []xlsxPageRef
+	for _, si := range visibleIndices {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		sh := workSheets[si]
+		lay := xlsxComputeSheetLayout(sh, fonts, td, si, workSheets, wb.DefinedNames, wb.ExternalLinks, wb.Date1904, pal, layOpts)
+		layouts[si] = lay
+		sheetStart[si] = len(pageRefs)
+		for pi := range lay.slices {
+			pageRefs = append(pageRefs, xlsxPageRef{sheetIdx: si, sliceIdx: pi})
+		}
+	}
+	docTitle := wb.FileName
+	scenes := make([]*PageScene, 0, len(pageRefs))
+	sceneSheetIdx := make([]int, 0, len(pageRefs))
+	for i, ref := range pageRefs {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		sh := workSheets[ref.sheetIdx]
+		sc := xlsxBuildPageScene(i, ref.sheetIdx, ref.sliceIdx, sh, layouts[ref.sheetIdx], layouts, fonts, ts, wb.srcPkg, memStyles, workSheets, wb.DefinedNames, wb.ExternalLinks, wb.Date1904, sheetStart, docTitle, layOpts)
+		materializePageSceneOutlines(sc, false)
+		scenes = append(scenes, sc)
+		sceneSheetIdx = append(sceneSheetIdx, ref.sheetIdx)
+	}
+	return scenes, sceneSheetIdx, nil
 }
 
 // htmlFilterExtractedMediaByParts 按允许的OPC部件路径集合过滤提取的音视频与附件列表
@@ -11769,7 +12050,7 @@ func (r *Renderer) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOptions
 					continue
 				}
 				if (effOpts.Mode == HTMLModeSlides || effOpts.Mode == HTMLModeAuto) && slideIdx >= 0 {
-					if tl, terr := rd.SlideTimelineContext(ctx, slideIdx); terr == nil && tl != nil {
+					if tl, terr := rd.SlideTimeline(ctx, slideIdx); terr == nil && tl != nil {
 						m.Timeline = tl
 						m.Transition = tl.Transition
 						m.Title = tl.SlideName
@@ -12052,16 +12333,7 @@ func (wb *Workbook) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOption
 		title = l10n.docTitle
 	}
 	if effOpts.Mode != HTMLModeFlow {
-		var rOpts []ReadOption
-		if effOpts.SVGOptions.FontCache != nil {
-			rOpts = append(rOpts, WithFontCache(effOpts.SVGOptions.FontCache))
-		} else if effOpts.SVGOptions.Fonts != nil {
-			rOpts = append(rOpts, WithFonts(*effOpts.SVGOptions.Fonts))
-		}
-		if effOpts.SVGOptions.Warning != nil {
-			rOpts = append(rOpts, WithReadWarning(effOpts.SVGOptions.Warning))
-		}
-		scenes, lerr := wb.Layout(ctx, rOpts...)
+		scenes, sceneSheetIdx, lerr := htmlXLSXLayoutWorkbook(ctx, wb, effFonts)
 		if lerr != nil {
 			return lerr
 		}
@@ -12070,11 +12342,8 @@ func (wb *Workbook) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOption
 			return fmt.Errorf("%w: no valid page indices selected", ErrOutOfRange)
 		}
 		partialPages := len(effOpts.Pages) > 0 && (len(scenes) <= 0 || len(selected) < len(scenes))
-		sceneSheetIdx := make([]int, len(scenes))
 		sheetFirstPage := make(map[int]int, len(wb.Sheets))
-		for i, sc := range scenes {
-			si := htmlXLSXParseSceneSheetIndex(sc, wb)
-			sceneSheetIdx[i] = si
+		for i, si := range sceneSheetIdx {
 			if si >= 0 {
 				if _, exists := sheetFirstPage[si]; !exists {
 					sheetFirstPage[si] = i
@@ -12251,14 +12520,14 @@ func (p *Presentation) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOpt
 		title = l10n.presTitle
 	}
 	if effOpts.Mode != HTMLModeFlow {
-		var rOpts []ReadOption
+		var rOpts []ReaderOption
 		if effOpts.SVGOptions.FontCache != nil {
 			rOpts = append(rOpts, WithFontCache(effOpts.SVGOptions.FontCache))
 		} else if effOpts.SVGOptions.Fonts != nil {
 			rOpts = append(rOpts, WithFonts(*effOpts.SVGOptions.Fonts))
 		}
 		if effOpts.SVGOptions.Warning != nil {
-			rOpts = append(rOpts, WithReadWarning(effOpts.SVGOptions.Warning))
+			rOpts = append(rOpts, WithWarning(effOpts.SVGOptions.Warning))
 		}
 		scenes, lerr := p.Layout(ctx, rOpts...)
 		if lerr != nil {

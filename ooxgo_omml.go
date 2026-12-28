@@ -61,22 +61,22 @@ const (
 const (
 	// OMMLNodeText 表示数学文本或符号片段节点
 	OMMLNodeText OMMLNodeKind = "text"
-	// OMMLNodeFraction 表示分式节点
-	OMMLNodeFraction OMMLNodeKind = "frac"
-	// OMMLNodeRadical 表示根式节点
-	OMMLNodeRadical OMMLNodeKind = "rad"
-	// OMMLNodeSubscript 表示下标节点
-	OMMLNodeSubscript OMMLNodeKind = "sub"
-	// OMMLNodeSuperscript 表示上标节点
-	OMMLNodeSuperscript OMMLNodeKind = "sup"
-	// OMMLNodeSubSuperscript 表示上下标节点
-	OMMLNodeSubSuperscript OMMLNodeKind = "subSup"
-	// OMMLNodePreScript 表示前后标中的前上下标节点
-	OMMLNodePreScript OMMLNodeKind = "pre"
+	// OMMLNodeFrac 表示分式节点
+	OMMLNodeFrac OMMLNodeKind = "frac"
+	// OMMLNodeRad 表示根式节点
+	OMMLNodeRad OMMLNodeKind = "rad"
+	// OMMLNodeSub 表示下标节点
+	OMMLNodeSub OMMLNodeKind = "sub"
+	// OMMLNodeSup 表示上标节点
+	OMMLNodeSup OMMLNodeKind = "sup"
+	// OMMLNodeSubSup 表示上下标节点
+	OMMLNodeSubSup OMMLNodeKind = "subSup"
+	// OMMLNodePre 表示前后标中的前上下标节点
+	OMMLNodePre OMMLNodeKind = "pre"
 	// OMMLNodeNary 表示求和与积分等大型算子节点
 	OMMLNodeNary OMMLNodeKind = "nary"
-	// OMMLNodeDelimiter 表示括号与竖线等定界符节点
-	OMMLNodeDelimiter OMMLNodeKind = "delim"
+	// OMMLNodeDelim 表示括号与竖线等定界符节点
+	OMMLNodeDelim OMMLNodeKind = "delim"
 	// OMMLNodeMatrix 表示矩阵节点
 	OMMLNodeMatrix OMMLNodeKind = "matrix"
 	// OMMLNodeMatrixRow 表示矩阵行节点
@@ -91,16 +91,16 @@ const (
 	OMMLNodeBorderBox OMMLNodeKind = "borderBox"
 	// OMMLNodeGroupChar 表示上下花括号等组字符节点
 	OMMLNodeGroupChar OMMLNodeKind = "groupChar"
-	// OMMLNodeFunction 表示函数应用节点
-	OMMLNodeFunction OMMLNodeKind = "func"
-	// OMMLNodeLimitLower 表示下极限节点
-	OMMLNodeLimitLower OMMLNodeKind = "limLow"
-	// OMMLNodeLimitUpper 表示上极限节点
-	OMMLNodeLimitUpper OMMLNodeKind = "limUpp"
-	// OMMLNodeEquationArray 表示方程组对齐节点
-	OMMLNodeEquationArray OMMLNodeKind = "eqArr"
-	// OMMLNodePhantom 表示占位幻影节点
-	OMMLNodePhantom OMMLNodeKind = "phant"
+	// OMMLNodeFunc 表示函数应用节点
+	OMMLNodeFunc OMMLNodeKind = "func"
+	// OMMLNodeLimLow 表示下极限节点
+	OMMLNodeLimLow OMMLNodeKind = "limLow"
+	// OMMLNodeLimUpp 表示上极限节点
+	OMMLNodeLimUpp OMMLNodeKind = "limUpp"
+	// OMMLNodeEqArr 表示方程组对齐节点
+	OMMLNodeEqArr OMMLNodeKind = "eqArr"
+	// OMMLNodePhant 表示占位幻影节点
+	OMMLNodePhant OMMLNodeKind = "phant"
 	// OMMLNodeBreak 表示公式手动换行节点
 	OMMLNodeBreak OMMLNodeKind = "break"
 	// OMMLNodeAlign 表示公式对齐锚点节点
@@ -206,29 +206,29 @@ type OMMLNodeKind string
 
 // OMMLNode 表示用于结构化构造标准OMML数学公式的公开AST节点
 type OMMLNode struct {
-	Kind          OMMLNodeKind `json:"kind"`
-	Text          string       `json:"text,omitempty"`
-	Operator      string       `json:"operator,omitempty"`
-	BeginChar     string       `json:"beginChar,omitempty"`
-	EndChar       string       `json:"endChar,omitempty"`
-	SeparatorChar string       `json:"separatorChar,omitempty"`
-	BarType       string       `json:"barType,omitempty"`
-	Subscript     *OMMLNode    `json:"subscript,omitempty"`
-	Superscript   *OMMLNode    `json:"superscript,omitempty"`
-	Numerator     *OMMLNode    `json:"numerator,omitempty"`
-	Denominator   *OMMLNode    `json:"denominator,omitempty"`
-	Degree        *OMMLNode    `json:"degree,omitempty"`
-	Base          *OMMLNode    `json:"base,omitempty"`
-	Children      []OMMLNode   `json:"children,omitempty"`
-	Rows          [][]OMMLNode `json:"rows,omitempty"`
-	Italic        bool         `json:"italic,omitempty"`
-	Bold          bool         `json:"bold,omitempty"`
-	Normal        bool         `json:"normal,omitempty"`
-	Script        string       `json:"script,omitempty"`
-	Hidden        bool         `json:"hidden,omitempty"`
-	ZeroWidth     bool         `json:"zeroWidth,omitempty"`
-	ZeroAscent    bool         `json:"zeroAscent,omitempty"`
-	ZeroDescent   bool         `json:"zeroDescent,omitempty"`
+	Kind        OMMLNodeKind `json:"kind"`
+	Text        string       `json:"text,omitempty"`
+	Operator    string       `json:"operator,omitempty"`
+	BeginChar   string       `json:"beginChar,omitempty"`
+	EndChar     string       `json:"endChar,omitempty"`
+	SepChar     string       `json:"sepChar,omitempty"`
+	BarType     string       `json:"barType,omitempty"`
+	Sub         *OMMLNode    `json:"sub,omitempty"`
+	Sup         *OMMLNode    `json:"sup,omitempty"`
+	Num         *OMMLNode    `json:"num,omitempty"`
+	Den         *OMMLNode    `json:"den,omitempty"`
+	Deg         *OMMLNode    `json:"deg,omitempty"`
+	Base        *OMMLNode    `json:"base,omitempty"`
+	Children    []OMMLNode   `json:"children,omitempty"`
+	Rows        [][]OMMLNode `json:"rows,omitempty"`
+	Italic      bool         `json:"italic,omitempty"`
+	Bold        bool         `json:"bold,omitempty"`
+	Normal      bool         `json:"normal,omitempty"`
+	Script      string       `json:"script,omitempty"`
+	Hidden      bool         `json:"hidden,omitempty"`
+	ZeroWidth   bool         `json:"zeroWidth,omitempty"`
+	ZeroAscent  bool         `json:"zeroAscent,omitempty"`
+	ZeroDescent bool         `json:"zeroDescent,omitempty"`
 }
 
 // MathFormula 表示可跨DOCX/XLSX/PPTX复用的公开OMML数学公式模型
@@ -519,7 +519,7 @@ func NewOMMLText(text string) OMMLNode {
 func NewOMMLFrac(num, den OMMLNode) OMMLNode {
 	n := num
 	d := den
-	return OMMLNode{Kind: OMMLNodeFraction, Numerator: &n, Denominator: &d}
+	return OMMLNode{Kind: OMMLNodeFrac, Num: &n, Den: &d}
 }
 
 // NewOMMLRad 构造OMML根式AST节点（省略deg表示平方根）
@@ -527,10 +527,10 @@ func NewOMMLFrac(num, den OMMLNode) OMMLNode {
 // 返回: OMMLNode 根式节点
 func NewOMMLRad(base OMMLNode, deg ...OMMLNode) OMMLNode {
 	b := base
-	node := OMMLNode{Kind: OMMLNodeRadical, Base: &b}
+	node := OMMLNode{Kind: OMMLNodeRad, Base: &b}
 	if len(deg) > 0 {
 		d := deg[0]
-		node.Degree = &d
+		node.Deg = &d
 	}
 	return node
 }
@@ -543,11 +543,11 @@ func NewOMMLNary(op string, base OMMLNode, sub, sup *OMMLNode) OMMLNode {
 	node := OMMLNode{Kind: OMMLNodeNary, Operator: op, Base: &b}
 	if sub != nil {
 		s := *sub
-		node.Subscript = &s
+		node.Sub = &s
 	}
 	if sup != nil {
 		u := *sup
-		node.Superscript = &u
+		node.Sup = &u
 	}
 	return node
 }
@@ -560,19 +560,19 @@ func NewOMMLSubSup(base OMMLNode, sub, sup *OMMLNode) OMMLNode {
 	node := OMMLNode{Base: &b}
 	if sub != nil {
 		s := *sub
-		node.Subscript = &s
+		node.Sub = &s
 	}
 	if sup != nil {
 		u := *sup
-		node.Superscript = &u
+		node.Sup = &u
 	}
 	switch {
 	case sub != nil && sup != nil:
-		node.Kind = OMMLNodeSubSuperscript
+		node.Kind = OMMLNodeSubSup
 	case sub != nil:
-		node.Kind = OMMLNodeSubscript
+		node.Kind = OMMLNodeSub
 	case sup != nil:
-		node.Kind = OMMLNodeSuperscript
+		node.Kind = OMMLNodeSup
 	default:
 		node.Kind = OMMLNodeBox
 	}
@@ -584,7 +584,7 @@ func NewOMMLSubSup(base OMMLNode, sub, sup *OMMLNode) OMMLNode {
 // 返回: OMMLNode 定界符节点
 func NewOMMLDelim(beginChar, endChar string, children ...OMMLNode) OMMLNode {
 	return OMMLNode{
-		Kind:      OMMLNodeDelimiter,
+		Kind:      OMMLNodeDelim,
 		BeginChar: beginChar,
 		EndChar:   endChar,
 		Children:  append([]OMMLNode(nil), children...),
@@ -680,70 +680,70 @@ func convertPublicOMMLNode(n *OMMLNode, depth int) (*ommlNode, error) {
 			rp.HasItalic, rp.Italic = true, true
 		}
 		return &ommlNode{Kind: ommlKindRun, Text: n.Text, RunProps: rp}, nil
-	case OMMLNodeFraction:
-		num, err := convertPublicOMMLArg(n.Numerator, depth)
+	case OMMLNodeFrac:
+		num, err := convertPublicOMMLArg(n.Num, depth)
 		if err != nil {
 			return nil, err
 		}
-		den, err := convertPublicOMMLArg(n.Denominator, depth)
+		den, err := convertPublicOMMLArg(n.Den, depth)
 		if err != nil {
 			return nil, err
 		}
 		return &ommlNode{Kind: ommlKindFrac, FracType: strings.TrimSpace(n.BarType), Num: num, Den: den}, nil
-	case OMMLNodeRadical:
+	case OMMLNodeRad:
 		base, err := convertChildrenToArg(n.Base, n.Children)
 		if err != nil {
 			return nil, err
 		}
-		deg, err := convertPublicOMMLArg(n.Degree, depth)
+		deg, err := convertPublicOMMLArg(n.Deg, depth)
 		if err != nil {
 			return nil, err
 		}
-		return &ommlNode{Kind: ommlKindRad, Deg: deg, DegHide: n.Degree == nil, Base: base}, nil
-	case OMMLNodeSubscript:
+		return &ommlNode{Kind: ommlKindRad, Deg: deg, DegHide: n.Deg == nil, Base: base}, nil
+	case OMMLNodeSub:
 		base, err := convertPublicOMMLArg(n.Base, depth)
 		if err != nil {
 			return nil, err
 		}
-		sub, err := convertPublicOMMLArg(n.Subscript, depth)
+		sub, err := convertPublicOMMLArg(n.Sub, depth)
 		if err != nil {
 			return nil, err
 		}
 		return &ommlNode{Kind: ommlKindSSub, Base: base, Sub: sub}, nil
-	case OMMLNodeSuperscript:
+	case OMMLNodeSup:
 		base, err := convertPublicOMMLArg(n.Base, depth)
 		if err != nil {
 			return nil, err
 		}
-		sup, err := convertPublicOMMLArg(n.Superscript, depth)
+		sup, err := convertPublicOMMLArg(n.Sup, depth)
 		if err != nil {
 			return nil, err
 		}
 		return &ommlNode{Kind: ommlKindSSup, Base: base, Sup: sup}, nil
-	case OMMLNodeSubSuperscript:
+	case OMMLNodeSubSup:
 		base, err := convertPublicOMMLArg(n.Base, depth)
 		if err != nil {
 			return nil, err
 		}
-		sub, err := convertPublicOMMLArg(n.Subscript, depth)
+		sub, err := convertPublicOMMLArg(n.Sub, depth)
 		if err != nil {
 			return nil, err
 		}
-		sup, err := convertPublicOMMLArg(n.Superscript, depth)
+		sup, err := convertPublicOMMLArg(n.Sup, depth)
 		if err != nil {
 			return nil, err
 		}
 		return &ommlNode{Kind: ommlKindSSubSup, Base: base, Sub: sub, Sup: sup}, nil
-	case OMMLNodePreScript:
+	case OMMLNodePre:
 		base, err := convertPublicOMMLArg(n.Base, depth)
 		if err != nil {
 			return nil, err
 		}
-		sub, err := convertPublicOMMLArg(n.Subscript, depth)
+		sub, err := convertPublicOMMLArg(n.Sub, depth)
 		if err != nil {
 			return nil, err
 		}
-		sup, err := convertPublicOMMLArg(n.Superscript, depth)
+		sup, err := convertPublicOMMLArg(n.Sup, depth)
 		if err != nil {
 			return nil, err
 		}
@@ -753,11 +753,11 @@ func convertPublicOMMLNode(n *OMMLNode, depth int) (*ommlNode, error) {
 		if err != nil {
 			return nil, err
 		}
-		sub, err := convertPublicOMMLArg(n.Subscript, depth)
+		sub, err := convertPublicOMMLArg(n.Sub, depth)
 		if err != nil {
 			return nil, err
 		}
-		sup, err := convertPublicOMMLArg(n.Superscript, depth)
+		sup, err := convertPublicOMMLArg(n.Sup, depth)
 		if err != nil {
 			return nil, err
 		}
@@ -774,14 +774,14 @@ func convertPublicOMMLNode(n *OMMLNode, depth int) (*ommlNode, error) {
 			Grow:      true,
 			Sub:       sub,
 			Sup:       sup,
-			SubHide:   n.Subscript == nil,
-			SupHide:   n.Superscript == nil,
+			SubHide:   n.Sub == nil,
+			SupHide:   n.Sup == nil,
 			Base:      base,
 		}, nil
-	case OMMLNodeDelimiter:
+	case OMMLNodeDelim:
 		beg := n.BeginChar
 		end := n.EndChar
-		sep := n.SeparatorChar
+		sep := n.SepChar
 		hasBeg := beg != "" || end != ""
 		hasEnd := beg != "" || end != ""
 		if !hasBeg {
@@ -899,7 +899,7 @@ func convertPublicOMMLNode(n *OMMLNode, depth int) (*ommlNode, error) {
 		}
 		pos := normalizeOMMLBarPos(n.BarType)
 		return &ommlNode{Kind: ommlKindGroupChr, Chr: chr, Pos: pos, HasPos: pos != "", Base: base}, nil
-	case OMMLNodeFunction:
+	case OMMLNodeFunc:
 		base, err := convertChildrenToArg(n.Base, n.Children)
 		if err != nil {
 			return nil, err
@@ -910,27 +910,27 @@ func convertPublicOMMLNode(n *OMMLNode, depth int) (*ommlNode, error) {
 		}
 		fnArg := ommlWrapArg(&ommlNode{Kind: ommlKindRun, Text: fnName, RunProps: ommlRunProps{Nor: true}})
 		return &ommlNode{Kind: ommlKindFunc, FuncName: fnArg, Base: base}, nil
-	case OMMLNodeLimitLower:
+	case OMMLNodeLimLow:
 		base, err := convertPublicOMMLArg(n.Base, depth)
 		if err != nil {
 			return nil, err
 		}
-		lim, err := convertPublicOMMLArg(n.Subscript, depth)
+		lim, err := convertPublicOMMLArg(n.Sub, depth)
 		if err != nil {
 			return nil, err
 		}
 		return &ommlNode{Kind: ommlKindLimLow, Base: base, Lim: lim}, nil
-	case OMMLNodeLimitUpper:
+	case OMMLNodeLimUpp:
 		base, err := convertPublicOMMLArg(n.Base, depth)
 		if err != nil {
 			return nil, err
 		}
-		lim, err := convertPublicOMMLArg(n.Superscript, depth)
+		lim, err := convertPublicOMMLArg(n.Sup, depth)
 		if err != nil {
 			return nil, err
 		}
 		return &ommlNode{Kind: ommlKindLimUpp, Base: base, Lim: lim}, nil
-	case OMMLNodeEquationArray:
+	case OMMLNodeEqArr:
 		var lines []*ommlNode
 		for i := range n.Children {
 			arg, err := convertPublicOMMLArg(&n.Children[i], depth)
@@ -951,7 +951,7 @@ func convertPublicOMMLNode(n *OMMLNode, depth int) (*ommlNode, error) {
 			lines = append(lines, arg)
 		}
 		return &ommlNode{Kind: ommlKindEqArr, Children: lines}, nil
-	case OMMLNodePhantom:
+	case OMMLNodePhant:
 		base, err := convertChildrenToArg(n.Base, n.Children)
 		if err != nil {
 			return nil, err

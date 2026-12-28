@@ -11612,9 +11612,17 @@ func (m *SmartArtModel) AddNode(parentID, text string, details ...string) *Smart
 	if m == nil {
 		return nil
 	}
-	m.nextID++
+	var newID string
+	for {
+		m.nextID++
+		cand := fmt.Sprintf("{SA-NODE-%d}", m.nextID)
+		if smartArtFindNodeByID(m.Nodes, cand, make(map[*SmartArtNode]bool)) == nil {
+			newID = cand
+			break
+		}
+	}
 	node := &SmartArtNode{
-		ID:      fmt.Sprintf("{SA-NODE-%d}", m.nextID),
+		ID:      newID,
 		Text:    text,
 		Details: append([]string(nil), details...),
 	}
@@ -11705,6 +11713,37 @@ func (m *SmartArtModel) BuildParts() (*SmartArtParts, error) {
 	localIDs := make(map[*SmartArtNode]string)
 	presByNode := make(map[string]string)
 	visited := make(map[*SmartArtNode]bool)
+	usedIDs := map[string]bool{
+		docID:        true,
+		rootPresID:   true,
+		"{SA-CXN-0}": true,
+	}
+	var collectUsedIDs func(list []*SmartArtNode, seen map[*SmartArtNode]bool)
+	collectUsedIDs = func(list []*SmartArtNode, seen map[*SmartArtNode]bool) {
+		for _, n := range list {
+			if n == nil || seen[n] {
+				continue
+			}
+			seen[n] = true
+			if n.ID != "" {
+				usedIDs[n.ID] = true
+			}
+			if len(n.Children) > 0 {
+				collectUsedIDs(n.Children, seen)
+			}
+		}
+	}
+	collectUsedIDs(m.Nodes, make(map[*SmartArtNode]bool))
+	allocCxnID := func() string {
+		for {
+			cand := fmt.Sprintf("{SA-CXN-%d}", cxnID)
+			cxnID++
+			if !usedIDs[cand] {
+				usedIDs[cand] = true
+				return cand
+			}
+		}
+	}
 	layoutURI := strings.TrimSpace(m.LayoutID)
 	if layoutURI == "" {
 		layoutURI = "list"
@@ -11742,13 +11781,28 @@ func (m *SmartArtModel) BuildParts() (*SmartArtParts, error) {
 				if assigned, ok := localIDs[n]; ok {
 					nid = assigned
 				} else {
-					localNextID++
-					nid = fmt.Sprintf("{SA-NODE-%d}", localNextID)
-					localIDs[n] = nid
+					for {
+						localNextID++
+						cand := fmt.Sprintf("{SA-NODE-%d}", localNextID)
+						if !usedIDs[cand] {
+							nid = cand
+							usedIDs[nid] = true
+							localIDs[n] = nid
+							break
+						}
+					}
 				}
 			}
-			presSeq++
-			pid := fmt.Sprintf("{SA-PRES-%d}", presSeq)
+			var pid string
+			for {
+				presSeq++
+				cand := fmt.Sprintf("{SA-PRES-%d}", presSeq)
+				if !usedIDs[cand] {
+					pid = cand
+					usedIDs[pid] = true
+					break
+				}
+			}
 			presByNode[nid] = pid
 			ptType := "node"
 			styleLbl := "node" + strconv.Itoa(depth)
@@ -11771,8 +11825,24 @@ func (m *SmartArtModel) BuildParts() (*SmartArtParts, error) {
 			}
 			ptBuf = append(ptBuf, `<dgm:t><a:bodyPr/><a:lstStyle/>`...)
 			useRichParas := len(n.Paragraphs) > 0
-			if useRichParas && n.hasOrigText && (n.Text != n.origText || !smartArtStringsEqual(n.Details, n.origDetails)) && !smartArtParagraphsMatchTextDetails(n.Paragraphs, n.Text, n.Details) {
-				useRichParas = false
+			if useRichParas {
+				textChanged := false
+				if n.hasOrigText {
+					textChanged = n.Text != n.origText || !smartArtStringsEqual(n.Details, n.origDetails)
+				} else {
+					textChanged = n.Text != ""
+					if !textChanged {
+						for _, d := range n.Details {
+							if d != "" {
+								textChanged = true
+								break
+							}
+						}
+					}
+				}
+				if textChanged && !smartArtParagraphsMatchTextDetails(n.Paragraphs, n.Text, n.Details) {
+					useRichParas = false
+				}
 			}
 			if useRichParas {
 				ptBuf = smartArtAppendRichParagraphsXML(ptBuf, n.Paragraphs)
@@ -11807,28 +11877,25 @@ func (m *SmartArtModel) BuildParts() (*SmartArtParts, error) {
 			presPtBuf = append(presPtBuf, `" presStyleCnt="`...)
 			presPtBuf = strconv.AppendInt(presPtBuf, int64(cnt), 10)
 			presPtBuf = append(presPtBuf, `"/></dgm:pt>`...)
-			cxnBuf = append(cxnBuf, `<dgm:cxn modelId="{SA-CXN-`...)
-			cxnBuf = strconv.AppendInt(cxnBuf, int64(cxnID), 10)
-			cxnID++
-			cxnBuf = append(cxnBuf, `}" type="parOf" srcId="`...)
+			cxnBuf = append(cxnBuf, `<dgm:cxn modelId="`...)
+			cxnBuf = append(cxnBuf, allocCxnID()...)
+			cxnBuf = append(cxnBuf, `" type="parOf" srcId="`...)
 			cxnBuf = appendXMLEscaped(cxnBuf, parentID)
 			cxnBuf = append(cxnBuf, `" destId="`...)
 			cxnBuf = appendXMLEscaped(cxnBuf, nid)
 			cxnBuf = append(cxnBuf, `" srcOrd="`...)
 			cxnBuf = strconv.AppendInt(cxnBuf, int64(ord), 10)
 			cxnBuf = append(cxnBuf, `" destOrd="0"/>`...)
-			cxnBuf = append(cxnBuf, `<dgm:cxn modelId="{SA-CXN-`...)
-			cxnBuf = strconv.AppendInt(cxnBuf, int64(cxnID), 10)
-			cxnID++
-			cxnBuf = append(cxnBuf, `}" type="presOf" srcId="`...)
+			cxnBuf = append(cxnBuf, `<dgm:cxn modelId="`...)
+			cxnBuf = append(cxnBuf, allocCxnID()...)
+			cxnBuf = append(cxnBuf, `" type="presOf" srcId="`...)
 			cxnBuf = appendXMLEscaped(cxnBuf, nid)
 			cxnBuf = append(cxnBuf, `" destId="`...)
 			cxnBuf = appendXMLEscaped(cxnBuf, pid)
 			cxnBuf = append(cxnBuf, `" srcOrd="0" destOrd="0"/>`...)
-			cxnBuf = append(cxnBuf, `<dgm:cxn modelId="{SA-CXN-`...)
-			cxnBuf = strconv.AppendInt(cxnBuf, int64(cxnID), 10)
-			cxnID++
-			cxnBuf = append(cxnBuf, `}" type="presParOf" srcId="`...)
+			cxnBuf = append(cxnBuf, `<dgm:cxn modelId="`...)
+			cxnBuf = append(cxnBuf, allocCxnID()...)
+			cxnBuf = append(cxnBuf, `" type="presParOf" srcId="`...)
 			cxnBuf = appendXMLEscaped(cxnBuf, parentPresID)
 			cxnBuf = append(cxnBuf, `" destId="`...)
 			cxnBuf = appendXMLEscaped(cxnBuf, pid)

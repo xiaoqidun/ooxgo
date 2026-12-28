@@ -505,13 +505,6 @@ func probeWebP(data []byte) (Info, error) {
 	return Info{Format: "webp", Width: c.width, Height: c.height}, nil
 }
 
-// decodeWebP 解码VP8L无损或VP8有损关键帧WebP为预乘*image.RGBA
-// 入参: data WebP原始字节切片
-// 返回: *stdimg.RGBA 解码后的预乘RGBA图像, Info 图像元信息, error 解码错误
-func decodeWebP(data []byte) (*stdimg.RGBA, Info, error) {
-	return decodeWebPWithLimits(context.Background(), data, resolveDecodeLimits(0, 0))
-}
-
 // decodeWebPWithLimits 按指定上下文与资源上限解码VP8L无损或VP8有损关键帧及动画首帧WebP为预乘*image.RGBA
 // 入参: ctx 取消上下文, data WebP原始字节切片, lim 规范化后的资源上限
 // 返回: *stdimg.RGBA 解码后的预乘RGBA图像, Info 图像元信息, error 解码、限额或取消错误
@@ -629,13 +622,6 @@ func vp8lSubsampleSize(size, bits int) int {
 	return (size + (1 << bits) - 1) >> bits
 }
 
-// decodeVP8L 解码完整VP8L无损位流为预乘*image.RGBA
-// 入参: data VP8L块载荷字节切片
-// 返回: *stdimg.RGBA 解码后的预乘RGBA图像, error 签名、版本或解码错误
-func decodeVP8L(data []byte) (*stdimg.RGBA, error) {
-	return decodeVP8LWithLimits(context.Background(), data, resolveDecodeLimits(0, 0))
-}
-
 // decodeVP8LWithLimits 按指定上下文与资源上限解码完整VP8L无损位流为预乘*image.RGBA
 // 入参: ctx 取消上下文, data VP8L块载荷字节切片, lim 规范化后的资源上限
 // 返回: *stdimg.RGBA 解码后的预乘RGBA图像, error 签名、版本、限额、取消或解码错误
@@ -687,13 +673,6 @@ func decodeVP8LWithLimits(ctx context.Context, data []byte, lim resolvedLimits) 
 		}
 	}
 	return dst, nil
-}
-
-// decodeVP8LStream 解码VP8L顶层或子图像素流（顶层含变换链）
-// 入参: br VP8L位读取器, width 图像像素宽度, height 图像像素高度, topLevel 是否为顶层图像流
-// 返回: []uint32 解码后的ARGB像素数组, error 位流或变换解码错误
-func decodeVP8LStream(br *vp8lBitReader, width, height int, topLevel bool) ([]uint32, error) {
-	return decodeVP8LStreamWithLimits(context.Background(), br, width, height, topLevel, resolveDecodeLimits(0, 0))
 }
 
 // decodeVP8LStreamWithLimits 按指定上下文与资源上限解码VP8L顶层或子图像素流
@@ -1971,13 +1950,6 @@ func vp8PredictSub4x4(plane []uint8, stride, planeW, x, y, mbTopY, mode int) {
 		r2[3] = uint8(d)
 		r3[0], r3[1], r3[2], r3[3] = uint8(d), uint8(d), uint8(d), uint8(d)
 	}
-}
-
-// decodeVP8Keyframe 解码RFC 6386 VP8关键帧及可选ALPH通道为预乘*image.RGBA
-// 入参: data VP8块载荷字节切片, alph 可选ALPH块载荷字节切片
-// 返回: *stdimg.RGBA 解码后的预乘RGBA图像, error 帧头或分区解码错误
-func decodeVP8Keyframe(data, alph []byte) (*stdimg.RGBA, error) {
-	return decodeVP8KeyframeWithLimits(context.Background(), data, alph, resolveDecodeLimits(0, 0))
 }
 
 // decodeVP8KeyframeWithLimits 按指定上下文与资源上限解码RFC 6386 VP8关键帧及可选ALPH通道为预乘*image.RGBA
