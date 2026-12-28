@@ -735,8 +735,8 @@ type SlideTransition struct {
 	MorphOption     string
 	WheelSpokes     int
 	ThroughBlack    *bool
-	SplitDir        string
-	ZoomDir         string
+	SplitDirection  string
+	ZoomDirection   string
 	ShredPattern    string
 	PrismIsContent  *bool
 	SoundName       string
@@ -5756,7 +5756,7 @@ func pptxTransitionSignature(tr *SlideTransition) string {
 	if tr.HasAdvanceAfter {
 		ha = "1"
 	}
-	return tr.Type + "|" + tr.Preset + "|" + tr.Speed + "|" + strconv.Itoa(tr.DurationMs) + "|" + ac + "|" + strconv.Itoa(tr.AdvanceAfterMs) + "|" + ha + "|" + tr.Direction + "|" + tr.MorphOption + "|" + strconv.Itoa(tr.WheelSpokes) + "|" + tb + "|" + tr.SplitDir + "|" + tr.ZoomDir + "|" + tr.ShredPattern + "|" + pc + "|" + tr.SoundName + "|" + tr.SoundFormat + "|" + lp + "|" + es + "|" + strconv.Itoa(len(tr.SoundData))
+	return tr.Type + "|" + tr.Preset + "|" + tr.Speed + "|" + strconv.Itoa(tr.DurationMs) + "|" + ac + "|" + strconv.Itoa(tr.AdvanceAfterMs) + "|" + ha + "|" + tr.Direction + "|" + tr.MorphOption + "|" + strconv.Itoa(tr.WheelSpokes) + "|" + tb + "|" + tr.SplitDirection + "|" + tr.ZoomDirection + "|" + tr.ShredPattern + "|" + pc + "|" + tr.SoundName + "|" + tr.SoundFormat + "|" + lp + "|" + es + "|" + strconv.Itoa(len(tr.SoundData))
 }
 
 // pptxScanTransitionElement 解析单个<p:transition>元素及其切换音效并填充SlideTransition结构体
@@ -5805,10 +5805,10 @@ func pptxScanTransitionElement(sc *xmlScanner) *SlideTransition {
 							tr.Direction = orientAttr
 						}
 						if dirAttr != "" {
-							tr.SplitDir = dirAttr
+							tr.SplitDirection = dirAttr
 						}
 					} else if loc == "zoom" && dirAttr != "" {
-						tr.ZoomDir = dirAttr
+						tr.ZoomDirection = dirAttr
 					}
 					if spk, ok := parseIntBytes(attrOrEmpty(sc, "spokes")); ok && spk > 0 {
 						tr.WheelSpokes = int(spk)
@@ -19629,7 +19629,7 @@ func pptxRenderTableCell3DBevel(scene *PageScene, rect gfxgo.Rect, c3 *SlideTabl
 		light = gfxgo.Color{R: 1, G: 1, B: 1, A: 0.65}
 		dark = gfxgo.Color{R: 0.15, G: 0.18, B: 0.24, A: 0.32}
 	}
-	dir := strings.ToLower(strings.TrimSpace(c3.LightDir))
+	dir := strings.ToLower(strings.TrimSpace(c3.LightDirection))
 	topClr, leftClr, botClr, rightClr := light, light, dark, dark
 	switch dir {
 	case "b", "bl":
@@ -21011,7 +21011,7 @@ func pptxSlideFingerprint(s *Slide) [32]byte {
 					wFloat(cell.Cell3D.BevelWidth)
 					wFloat(cell.Cell3D.BevelHeight)
 					wStr(cell.Cell3D.LightRig)
-					wStr(cell.Cell3D.LightDir)
+					wStr(cell.Cell3D.LightDirection)
 				}
 				wStr(cell.TextVerticalAlign)
 				wBool(cell.TextAnchorCenter)
@@ -21077,7 +21077,7 @@ func pptxSlideFingerprint(s *Slide) [32]byte {
 		wByte(1)
 		wStr(s3.Camera)
 		wStr(s3.LightRig)
-		wStr(s3.LightDir)
+		wStr(s3.LightDirection)
 		wFloat(s3.LightLat)
 		wFloat(s3.LightLon)
 		wFloat(s3.LightRev)
@@ -21476,8 +21476,8 @@ func pptxSlideFingerprint(s *Slide) [32]byte {
 			wStr(s.Transition.MorphOption)
 			wInt(s.Transition.WheelSpokes)
 			wBoolPtr(s.Transition.ThroughBlack)
-			wStr(s.Transition.SplitDir)
-			wStr(s.Transition.ZoomDir)
+			wStr(s.Transition.SplitDirection)
+			wStr(s.Transition.ZoomDirection)
 			wStr(s.Transition.ShredPattern)
 			wBoolPtr(s.Transition.PrismIsContent)
 			wStr(s.Transition.SoundName)

@@ -376,18 +376,18 @@ type Drawing3DBackdrop struct {
 
 // Drawing3DScene 表示DrawingML三维场景相机与光照配置(<a:scene3d>)
 type Drawing3DScene struct {
-	Camera   string
-	LightRig string
-	LightDir string
-	LightLon float64
-	LightLat float64
-	LightRev float64
-	Lon      float64
-	Lat      float64
-	Rev      float64
-	FOV      float64
-	Zoom     float64
-	Backdrop *Drawing3DBackdrop
+	Camera         string
+	LightRig       string
+	LightDirection string
+	LightLon       float64
+	LightLat       float64
+	LightRev       float64
+	Lon            float64
+	Lat            float64
+	Rev            float64
+	FOV            float64
+	Zoom           float64
+	Backdrop       *Drawing3DBackdrop
 }
 
 // Drawing3DShape 表示DrawingML三维形状挤出、轮廓与上下倒角配置(<a:sp3d>)
@@ -2086,7 +2086,7 @@ func dmlScene3DFromPublic(sc3 *Drawing3DScene) dmlScene3D {
 		FOV:         sc3.FOV,
 		Zoom:        sc3.Zoom,
 		LightRig:    sc3.LightRig,
-		LightDir:    sc3.LightDir,
+		LightDir:    sc3.LightDirection,
 		HasLightRot: hasLightRot,
 		LightLat:    sc3.LightLat,
 		LightLon:    sc3.LightLon,
@@ -2114,17 +2114,17 @@ func dmlScene3DToPublic(s3 dmlScene3D) *Drawing3DScene {
 		return nil
 	}
 	out := &Drawing3DScene{
-		Camera:   s3.Camera,
-		LightRig: s3.LightRig,
-		LightDir: s3.LightDir,
-		LightLon: s3.LightLon,
-		LightLat: s3.LightLat,
-		LightRev: s3.LightRev,
-		Lon:      s3.Lon,
-		Lat:      s3.Lat,
-		Rev:      s3.Rev,
-		FOV:      s3.FOV,
-		Zoom:     s3.Zoom,
+		Camera:         s3.Camera,
+		LightRig:       s3.LightRig,
+		LightDirection: s3.LightDir,
+		LightLon:       s3.LightLon,
+		LightLat:       s3.LightLat,
+		LightRev:       s3.LightRev,
+		Lon:            s3.Lon,
+		Lat:            s3.Lat,
+		Rev:            s3.Rev,
+		FOV:            s3.FOV,
+		Zoom:           s3.Zoom,
 	}
 	if s3.Backdrop.Has {
 		out.Backdrop = &Drawing3DBackdrop{
@@ -2252,7 +2252,7 @@ func appendDML3DXML(buf []byte, sc3 *Drawing3DScene, sp3 *Drawing3DShape) []byte
 		if rig == "" {
 			rig = "threePt"
 		}
-		dir := strings.TrimSpace(sc3.LightDir)
+		dir := strings.TrimSpace(sc3.LightDirection)
 		if dir == "" {
 			dir = "t"
 		}

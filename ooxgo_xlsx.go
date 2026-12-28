@@ -667,7 +667,7 @@ type Cell struct {
 	Text                 string
 	Phonetic             string
 	PhoneticRuns         []CellPhoneticRun
-	PhoneticProps        *CellPhoneticProperties
+	PhoneticProperties   *CellPhoneticProperties
 	RichText             []CellRichRun
 	Formula              string
 	FormulaType          string
@@ -1374,7 +1374,7 @@ type SheetPane struct {
 // SheetFilterCustomCriterion 描述自动筛选单条自定义比较条件（operator+val）
 type SheetFilterCustomCriterion struct {
 	Operator string
-	Val      string
+	Value    string
 }
 
 // SheetFilterDateGroup 描述自动筛选按年月日时分秒分级的日期筛选条目
@@ -1390,21 +1390,21 @@ type SheetFilterDateGroup struct {
 
 // SheetFilterTop10 描述自动筛选前N项或后N项（支持按百分比）配置
 type SheetFilterTop10 struct {
-	Top       bool
-	Percent   bool
-	Val       float64
-	FilterVal float64
+	Top         bool
+	Percent     bool
+	Value       float64
+	FilterValue float64
 }
 
 // SheetFilterDynamic 描述自动筛选动态条件（如aboveAverage/thisMonth/today等）
 type SheetFilterDynamic struct {
-	Type   string
-	Val    float64
-	HasVal bool
-	MaxVal float64
-	HasMax bool
-	ValISO string
-	MaxISO string
+	Type     string
+	Value    float64
+	HasValue bool
+	MaxValue float64
+	HasMax   bool
+	ValueISO string
+	MaxISO   string
 }
 
 // SheetFilterColor 描述自动筛选按单元格背景色或字体色筛选的差分样式索引或直接颜色
@@ -1599,7 +1599,7 @@ type SheetFormControl struct {
 	Max           int
 	Inc           int
 	Page          int
-	Val           int
+	Value         int
 	DropLines     int
 	SelectedIndex int
 	Disabled      bool
@@ -1745,7 +1745,7 @@ type WorkbookCustomView struct {
 // SheetScenarioInputCell 描述工作表方案<inputCells>中的单个可变单元格引用与取值
 type SheetScenarioInputCell struct {
 	Ref          string
-	Val          string
+	Value        string
 	NumberFormat string
 	Deleted      bool
 	Undone       bool
@@ -8035,10 +8035,10 @@ func xlsxScanFilterColumn(sc *xmlScanner) SheetFilterColumn {
 				}
 				fc.CustomFilters = append(fc.CustomFilters, SheetFilterCustomCriterion{
 					Operator: op,
-					Val:      decodeXString(sc.attrValue("val")),
+					Value:    decodeXString(sc.attrValue("val")),
 				})
 			case "top10":
-				t10 := &SheetFilterTop10{Top: true, Val: 10}
+				t10 := &SheetFilterTop10{Top: true, Value: 10}
 				if ts, ok := sc.attrString("top"); ok {
 					t10.Top = parseXMLBoolAttr(ts)
 				}
@@ -8046,24 +8046,24 @@ func xlsxScanFilterColumn(sc *xmlScanner) SheetFilterColumn {
 					t10.Percent = parseXMLBoolAttr(ps)
 				}
 				if v, ok := parseFloatBytes(attrOrEmpty(sc, "val")); ok && !math.IsNaN(v) && !math.IsInf(v, 0) {
-					t10.Val = v
+					t10.Value = v
 				}
 				if fv, ok := parseFloatBytes(attrOrEmpty(sc, "filterVal")); ok && !math.IsNaN(fv) && !math.IsInf(fv, 0) {
-					t10.FilterVal = fv
+					t10.FilterValue = fv
 				}
 				fc.Top10 = t10
 			case "dynamicFilter":
 				df := &SheetFilterDynamic{
-					Type:   sc.attrValue("type"),
-					ValISO: sc.attrValue("valIso"),
-					MaxISO: sc.attrValue("maxValIso"),
+					Type:     sc.attrValue("type"),
+					ValueISO: sc.attrValue("valIso"),
+					MaxISO:   sc.attrValue("maxValIso"),
 				}
 				if v, ok := parseFloatBytes(attrOrEmpty(sc, "val")); ok && !math.IsNaN(v) && !math.IsInf(v, 0) {
-					df.Val = v
-					df.HasVal = true
+					df.Value = v
+					df.HasValue = true
 				}
 				if mv, ok := parseFloatBytes(attrOrEmpty(sc, "maxVal")); ok && !math.IsNaN(mv) && !math.IsInf(mv, 0) {
-					df.MaxVal = mv
+					df.MaxValue = mv
 					df.HasMax = true
 				}
 				fc.DynamicFilter = df
@@ -10191,7 +10191,7 @@ func xlsxParseFormControlsFromVML(raw []byte, pkg *opcPackage, sheetPath string,
 							}
 						case "Val":
 							if sc.kind == xmlStart {
-								cur.Val, _ = strconv.Atoi(strings.TrimSpace(sc.readElementText()))
+								cur.Value, _ = strconv.Atoi(strings.TrimSpace(sc.readElementText()))
 								continue
 							}
 						case "DropLines":
@@ -10309,7 +10309,7 @@ func xlsxApplyCtrlPropXML(fc *SheetFormControl, data []byte) {
 				fc.Page = int(v)
 			}
 			if v, ok := parseIntBytes(attrOrEmpty(sc, "val")); ok {
-				fc.Val = int(v)
+				fc.Value = int(v)
 			}
 			if v, ok := parseIntBytes(attrOrEmpty(sc, "dropLines")); ok {
 				fc.DropLines = int(v)
@@ -10506,7 +10506,7 @@ func xlsxScanScenarios(sc *xmlScanner) ([]SheetScenario, int, int, string) {
 			} else if depth == 2 && cur != nil && sc.isLocal("inputCells") {
 				ic := SheetScenarioInputCell{
 					Ref:          strings.TrimSpace(sc.attrValue("r")),
-					Val:          decodeXString(sc.attrValue("val")),
+					Value:        decodeXString(sc.attrValue("val")),
 					NumberFormat: sc.attrValue("numFmtId"),
 					Deleted:      parseXMLBoolAttr(sc.attrValue("deleted")),
 					Undone:       parseXMLBoolAttr(sc.attrValue("undone")),
@@ -14108,7 +14108,7 @@ func xlsxEvaluateAutoFilterRows(s *Sheet, styles *xlsxStyles, cfEffects map[xlsx
 		if op == "" {
 			op = "equal"
 		}
-		wantStr := cr.Val
+		wantStr := cr.Value
 		cNum, cIsNum := cellNum(c)
 		wNum, wErr := strconv.ParseFloat(strings.TrimSpace(wantStr), 64)
 		wIsNum := wErr == nil && !math.IsNaN(wNum) && !math.IsInf(wNum, 0)
@@ -14228,17 +14228,17 @@ func xlsxEvaluateAutoFilterRows(s *Sheet, styles *xlsxStyles, cfEffects map[xlsx
 				}
 				avgVal = sum / float64(len(colNums))
 			}
-			if hasDyn && fc.DynamicFilter.HasVal && (strings.EqualFold(fc.DynamicFilter.Type, "aboveAverage") || strings.EqualFold(fc.DynamicFilter.Type, "belowAverage")) {
-				avgVal = fc.DynamicFilter.Val
+			if hasDyn && fc.DynamicFilter.HasValue && (strings.EqualFold(fc.DynamicFilter.Type, "aboveAverage") || strings.EqualFold(fc.DynamicFilter.Type, "belowAverage")) {
+				avgVal = fc.DynamicFilter.Value
 			}
 			topThreshold := 0.0
 			if hasTop10 && len(colNums) > 0 {
-				if fc.Top10.FilterVal != 0 {
-					topThreshold = fc.Top10.FilterVal
+				if fc.Top10.FilterValue != 0 {
+					topThreshold = fc.Top10.FilterValue
 				} else {
-					k := int(math.Floor(fc.Top10.Val))
+					k := int(math.Floor(fc.Top10.Value))
 					if fc.Top10.Percent {
-						k = max(1, int(math.Floor(float64(len(colNums))*fc.Top10.Val/100.0)))
+						k = max(1, int(math.Floor(float64(len(colNums))*fc.Top10.Value/100.0)))
 					}
 					if k <= 0 {
 						k = 1
@@ -23678,7 +23678,7 @@ func xlsxRenderFormControls(scene *PageScene, controls []SheetFormControl, s *Sh
 			})
 			frac := 0.0
 			if fc.Max > fc.Min {
-				frac = clamp01(float64(fc.Val-fc.Min) / float64(fc.Max-fc.Min))
+				frac = clamp01(float64(fc.Value-fc.Min) / float64(fc.Max-fc.Min))
 			}
 			horiz := dst.Width() >= dst.Height()
 			if horiz {
@@ -31326,9 +31326,9 @@ func xlsxCloneSheetWithOrigin(s *Sheet, preserveOrig bool) *Sheet {
 			if len(cell.PhoneticRuns) > 0 {
 				cell.PhoneticRuns = append([]CellPhoneticRun(nil), cell.PhoneticRuns...)
 			}
-			if cell.PhoneticProps != nil {
-				pp := *cell.PhoneticProps
-				cell.PhoneticProps = &pp
+			if cell.PhoneticProperties != nil {
+				pp := *cell.PhoneticProperties
+				cell.PhoneticProperties = &pp
 			}
 			if cell.NumColor != nil {
 				nc := *cell.NumColor
@@ -34166,7 +34166,7 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 							}
 							if item.phoneticProps != nil {
 								pp := *item.phoneticProps
-								cell.PhoneticProps = &pp
+								cell.PhoneticProperties = &pp
 							}
 							if len(item.runs) > 0 {
 								cell.RichText = xlsxCloneRichRuns(item.runs)
@@ -34188,7 +34188,7 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 						}
 						if inlinePhProps != nil {
 							pp := *inlinePhProps
-							cell.PhoneticProps = &pp
+							cell.PhoneticProperties = &pp
 						}
 						if len(inlineRuns) > 0 {
 							cell.RichText = inlineRuns

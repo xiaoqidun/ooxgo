@@ -300,12 +300,12 @@ type SlideTableStyleBorderDef struct {
 
 // SlideTableCell3DDef 表示表格样式或单元格<a:cell3D>三维倒角与光照配置
 type SlideTableCell3DDef struct {
-	Material    string
-	BevelPreset string
-	BevelWidth  float64
-	BevelHeight float64
-	LightRig    string
-	LightDir    string
+	Material       string
+	BevelPreset    string
+	BevelWidth     float64
+	BevelHeight    float64
+	LightRig       string
+	LightDirection string
 }
 
 // SlideTableStylePartDef 表示自定义表格样式单个分区的填充（纯色/渐变/图案/图片/fillRef）、八向边框（含对角斜线）、三维倒角、文字色、字族与粗斜体定义
@@ -1453,12 +1453,12 @@ func appendTableCell3DXML(dst []byte, c3 *SlideTableCell3DDef) []byte {
 		dst = append(dst, '"')
 	}
 	dst = append(dst, `/>`...)
-	if c3.LightRig != "" || c3.LightDir != "" {
+	if c3.LightRig != "" || c3.LightDirection != "" {
 		rig := c3.LightRig
 		if rig == "" {
 			rig = "threePt"
 		}
-		dir := c3.LightDir
+		dir := c3.LightDirection
 		if dir == "" {
 			dir = "t"
 		}
@@ -1497,7 +1497,7 @@ func scanPPTTableCell3D(sc *xmlScanner) *SlideTableCell3DDef {
 					}
 				case "lightRig":
 					c3.LightRig = sc.attrValue("rig")
-					c3.LightDir = sc.attrValue("dir")
+					c3.LightDirection = sc.attrValue("dir")
 				}
 			}
 			if sc.kind == xmlStart {

@@ -1192,9 +1192,9 @@ func EvaluateSlideTransition(fromScene, toScene *PageScene, tr *SlideTransition,
 		if tr.WheelSpokes > 0 {
 			spokes = tr.WheelSpokes
 		}
-		splitDir = strings.ToLower(strings.TrimSpace(tr.SplitDir))
-		if strings.TrimSpace(tr.ZoomDir) != "" {
-			zoomDir = strings.ToLower(strings.TrimSpace(tr.ZoomDir))
+		splitDir = strings.ToLower(strings.TrimSpace(tr.SplitDirection))
+		if strings.TrimSpace(tr.ZoomDirection) != "" {
+			zoomDir = strings.ToLower(strings.TrimSpace(tr.ZoomDirection))
 		}
 	}
 	switch trType {

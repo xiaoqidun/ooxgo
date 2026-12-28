@@ -1254,7 +1254,7 @@ func themeDrawing3DSceneEqual(a, b *Drawing3DScene) bool {
 	if a.Backdrop != nil && *a.Backdrop != *b.Backdrop {
 		return false
 	}
-	return a.Camera == b.Camera && a.LightRig == b.LightRig && a.LightDir == b.LightDir && a.LightLon == b.LightLon && a.LightLat == b.LightLat && a.LightRev == b.LightRev && a.Lon == b.Lon && a.Lat == b.Lat && a.Rev == b.Rev && a.FOV == b.FOV && a.Zoom == b.Zoom
+	return a.Camera == b.Camera && a.LightRig == b.LightRig && a.LightDirection == b.LightDirection && a.LightLon == b.LightLon && a.LightLat == b.LightLat && a.LightRev == b.LightRev && a.Lon == b.Lon && a.Lat == b.Lat && a.Rev == b.Rev && a.FOV == b.FOV && a.Zoom == b.Zoom
 }
 
 // themeDrawing3DShapeEqual 比较两个可选Drawing3DShape指针是否值等价

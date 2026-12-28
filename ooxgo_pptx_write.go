@@ -6248,13 +6248,13 @@ func pptxAppendTransitionXML(buf []byte, tr *SlideTransition, addSound func([]by
 				buf = appendXMLEscaped(buf, tr.Direction)
 				buf = append(buf, '"')
 			}
-			if tr.SplitDir != "" {
+			if tr.SplitDirection != "" {
 				buf = append(buf, ` dir="`...)
-				buf = appendXMLEscaped(buf, tr.SplitDir)
+				buf = appendXMLEscaped(buf, tr.SplitDirection)
 				buf = append(buf, '"')
 			}
 		case "zoom":
-			zdir := tr.ZoomDir
+			zdir := tr.ZoomDirection
 			if zdir == "" {
 				zdir = tr.Direction
 			}

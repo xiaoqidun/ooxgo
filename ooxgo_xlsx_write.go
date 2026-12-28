@@ -1306,9 +1306,9 @@ func xlsxAppendScenariosXML(buf []byte, scenarios []SheetScenario, curIdx, showI
 			if ic.Undone {
 				buf = append(buf, ` undone="1"`...)
 			}
-			if ic.Val != "" {
+			if ic.Value != "" {
 				buf = append(buf, ` val="`...)
-				buf = xlsxAppendXStringXML(buf, ic.Val)
+				buf = xlsxAppendXStringXML(buf, ic.Value)
 				buf = append(buf, '"')
 			}
 			if ic.NumberFormat != "" {
@@ -2105,7 +2105,7 @@ func xlsxAppendAutoFilterXML(buf []byte, af *SheetAutoFilter, sb *xlsxStyleBuild
 					buf = append(buf, '"')
 				}
 				buf = append(buf, ` val="`...)
-				buf = xlsxAppendXStringXML(buf, cf.Val)
+				buf = xlsxAppendXStringXML(buf, cf.Value)
 				buf = append(buf, `"/>`...)
 			}
 			buf = append(buf, `</customFilters>`...)
@@ -2118,16 +2118,16 @@ func xlsxAppendAutoFilterXML(buf []byte, af *SheetAutoFilter, sb *xlsxStyleBuild
 			if t.Percent {
 				buf = append(buf, ` percent="1"`...)
 			}
-			tVal := t.Val
+			tVal := t.Value
 			if math.IsNaN(tVal) || math.IsInf(tVal, 0) {
 				tVal = 10
 			}
 			buf = append(buf, ` val="`...)
 			buf = append(buf, xlsxFormatFloatTrim(tVal, 4)...)
 			buf = append(buf, '"')
-			if t.FilterVal != 0 && !math.IsNaN(t.FilterVal) && !math.IsInf(t.FilterVal, 0) {
+			if t.FilterValue != 0 && !math.IsNaN(t.FilterValue) && !math.IsInf(t.FilterValue, 0) {
 				buf = append(buf, ` filterVal="`...)
-				buf = append(buf, xlsxFormatFloatTrim(t.FilterVal, 6)...)
+				buf = append(buf, xlsxFormatFloatTrim(t.FilterValue, 6)...)
 				buf = append(buf, '"')
 			}
 			buf = append(buf, `/>`...)
@@ -2136,19 +2136,19 @@ func xlsxAppendAutoFilterXML(buf []byte, af *SheetAutoFilter, sb *xlsxStyleBuild
 			buf = append(buf, `<dynamicFilter type="`...)
 			buf = appendXMLEscaped(buf, df.Type)
 			buf = append(buf, '"')
-			if df.HasVal && !math.IsNaN(df.Val) && !math.IsInf(df.Val, 0) {
+			if df.HasValue && !math.IsNaN(df.Value) && !math.IsInf(df.Value, 0) {
 				buf = append(buf, ` val="`...)
-				buf = append(buf, xlsxFormatFloatTrim(df.Val, 6)...)
+				buf = append(buf, xlsxFormatFloatTrim(df.Value, 6)...)
 				buf = append(buf, '"')
 			}
-			if df.HasMax && !math.IsNaN(df.MaxVal) && !math.IsInf(df.MaxVal, 0) {
+			if df.HasMax && !math.IsNaN(df.MaxValue) && !math.IsInf(df.MaxValue, 0) {
 				buf = append(buf, ` maxVal="`...)
-				buf = append(buf, xlsxFormatFloatTrim(df.MaxVal, 6)...)
+				buf = append(buf, xlsxFormatFloatTrim(df.MaxValue, 6)...)
 				buf = append(buf, '"')
 			}
-			if df.ValISO != "" {
+			if df.ValueISO != "" {
 				buf = append(buf, ` valIso="`...)
-				buf = appendXMLEscaped(buf, df.ValISO)
+				buf = appendXMLEscaped(buf, df.ValueISO)
 				buf = append(buf, '"')
 			}
 			if df.MaxISO != "" {
@@ -5086,7 +5086,7 @@ func xlsxBuildSheetXML(s *Sheet, sheetIdx, activeSheet int, ss *xlsxSSBuilder, s
 			switch cell.Type {
 			case CellString:
 				if len(cell.RichText) > 0 && !hasFormula {
-					ssIdx := ss.addRichWithPhoneticFull(cell.RichText, cell.Phonetic, cell.PhoneticRuns, cell.PhoneticProps)
+					ssIdx := ss.addRichWithPhoneticFull(cell.RichText, cell.Phonetic, cell.PhoneticRuns, cell.PhoneticProperties)
 					buf = append(buf, ` t="s"><v>`...)
 					buf = strconv.AppendInt(buf, int64(ssIdx), 10)
 					buf = append(buf, `</v></c>`...)
@@ -5102,7 +5102,7 @@ func xlsxBuildSheetXML(s *Sheet, sheetIdx, activeSheet int, ss *xlsxSSBuilder, s
 						buf = xlsxAppendXStringXML(buf, strVal)
 						buf = append(buf, `</v></c>`...)
 					} else {
-						ssIdx := ss.addWithPhoneticFull(strVal, cell.Phonetic, cell.PhoneticRuns, cell.PhoneticProps)
+						ssIdx := ss.addWithPhoneticFull(strVal, cell.Phonetic, cell.PhoneticRuns, cell.PhoneticProperties)
 						buf = append(buf, ` t="s"><v>`...)
 						buf = strconv.AppendInt(buf, int64(ssIdx), 10)
 						buf = append(buf, `</v></c>`...)
@@ -8483,9 +8483,9 @@ func xlsxBuildCtrlPropXML(fc SheetFormControl) []byte {
 		buf = strconv.AppendInt(buf, int64(fc.Page), 10)
 		buf = append(buf, '"')
 	}
-	if fc.Val != 0 {
+	if fc.Value != 0 {
 		buf = append(buf, ` val="`...)
-		buf = strconv.AppendInt(buf, int64(fc.Val), 10)
+		buf = strconv.AppendInt(buf, int64(fc.Value), 10)
 		buf = append(buf, '"')
 	}
 	if fc.DropLines > 0 {
@@ -9525,9 +9525,9 @@ func xlsxBuildVMLWithControls(comments []SheetComment, controls []SheetFormContr
 			buf = strconv.AppendInt(buf, int64(fc.Page), 10)
 			buf = append(buf, `</x:Page>`...)
 		}
-		if fc.Val != 0 {
+		if fc.Value != 0 {
 			buf = append(buf, `<x:Val>`...)
-			buf = strconv.AppendInt(buf, int64(fc.Val), 10)
+			buf = strconv.AppendInt(buf, int64(fc.Value), 10)
 			buf = append(buf, `</x:Val>`...)
 		}
 		if fc.DropLines > 0 {
@@ -13975,9 +13975,9 @@ func xlsxCloneCell(c Cell) Cell {
 	if len(c.PhoneticRuns) > 0 {
 		cp.PhoneticRuns = append([]CellPhoneticRun(nil), c.PhoneticRuns...)
 	}
-	if c.PhoneticProps != nil {
-		pp := *c.PhoneticProps
-		cp.PhoneticProps = &pp
+	if c.PhoneticProperties != nil {
+		pp := *c.PhoneticProperties
+		cp.PhoneticProperties = &pp
 	}
 	if c.Image != nil {
 		im := *c.Image
@@ -16386,39 +16386,39 @@ func xlsxApplyOneAutoFilter(s *Sheet, af *SheetAutoFilter, cfMap *map[xlsxMergeK
 			txt = cell.Raw
 		}
 		cNum, cIsNum := xlsxCellSortNumeric(cell)
-		vNum, vErr := strconv.ParseFloat(strings.TrimSpace(crit.Val), 64)
+		vNum, vErr := strconv.ParseFloat(strings.TrimSpace(crit.Value), 64)
 		vIsNum := vErr == nil && !math.IsNaN(vNum) && !math.IsInf(vNum, 0)
 		switch op {
 		case "equal":
 			if cIsNum && vIsNum {
 				return math.Abs(cNum-vNum) <= 1e-12
 			}
-			return xlsxWildcardMatch(crit.Val, txt)
+			return xlsxWildcardMatch(crit.Value, txt)
 		case "notequal":
 			if cIsNum && vIsNum {
 				return math.Abs(cNum-vNum) > 1e-12
 			}
-			return !xlsxWildcardMatch(crit.Val, txt)
+			return !xlsxWildcardMatch(crit.Value, txt)
 		case "greaterthan":
 			if vIsNum {
 				return cIsNum && cNum > vNum
 			}
-			return strings.ToLower(txt) > strings.ToLower(crit.Val)
+			return strings.ToLower(txt) > strings.ToLower(crit.Value)
 		case "greaterthanorequal":
 			if vIsNum {
 				return cIsNum && cNum >= vNum
 			}
-			return strings.ToLower(txt) >= strings.ToLower(crit.Val)
+			return strings.ToLower(txt) >= strings.ToLower(crit.Value)
 		case "lessthan":
 			if vIsNum {
 				return cIsNum && cNum < vNum
 			}
-			return strings.ToLower(txt) < strings.ToLower(crit.Val)
+			return strings.ToLower(txt) < strings.ToLower(crit.Value)
 		case "lessthanorequal":
 			if vIsNum {
 				return cIsNum && cNum <= vNum
 			}
-			return strings.ToLower(txt) <= strings.ToLower(crit.Val)
+			return strings.ToLower(txt) <= strings.ToLower(crit.Value)
 		default:
 			return true
 		}
@@ -16436,9 +16436,9 @@ func xlsxApplyOneAutoFilter(s *Sheet, af *SheetAutoFilter, cfMap *map[xlsxMergeK
 			}
 			if len(nums) > 0 {
 				sort.Float64s(nums)
-				k := int(math.Round(fc.Top10.Val))
+				k := int(math.Round(fc.Top10.Value))
 				if fc.Top10.Percent {
-					k = max(1, int(math.Floor(float64(len(nums))*fc.Top10.Val/100.0)))
+					k = max(1, int(math.Floor(float64(len(nums))*fc.Top10.Value/100.0)))
 				}
 				if k < 1 {
 					k = 1

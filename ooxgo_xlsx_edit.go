@@ -6051,7 +6051,7 @@ func (s *Sheet) SyncFormControlLinkedCells() error {
 				fc.lastSyncedKey = ctrlKey
 			}
 		case "spin", "spinner", "scroll", "scrollbar":
-			v := fc.Val
+			v := fc.Value
 			if fc.Max > fc.Min {
 				if v < fc.Min {
 					v = fc.Min
@@ -6066,7 +6066,7 @@ func (s *Sheet) SyncFormControlLinkedCells() error {
 			if hasCellNum {
 				cellKey = strconv.Itoa(int(math.Round(cellNum)))
 			}
-			if hasCellNum && ((fc.lastSyncedKey == "" && fc.Val == 0 && int(math.Round(cellNum)) != 0) || (fc.lastSyncedKey != "" && cellKey != fc.lastSyncedKey && ctrlKey == fc.lastSyncedKey)) {
+			if hasCellNum && ((fc.lastSyncedKey == "" && fc.Value == 0 && int(math.Round(cellNum)) != 0) || (fc.lastSyncedKey != "" && cellKey != fc.lastSyncedKey && ctrlKey == fc.lastSyncedKey)) {
 				nv := int(math.Round(cellNum))
 				if fc.Max > fc.Min {
 					if nv < fc.Min {
@@ -6076,10 +6076,10 @@ func (s *Sheet) SyncFormControlLinkedCells() error {
 						nv = fc.Max
 					}
 				}
-				fc.Val = nv
+				fc.Value = nv
 				fc.lastSyncedKey = strconv.Itoa(nv)
 			} else {
-				fc.Val = v
+				fc.Value = v
 				ts.SetCellValue(row, col, v)
 				fc.lastSyncedKey = ctrlKey
 			}
@@ -6818,7 +6818,7 @@ func (s *Sheet) ApplyScenario(name string) error {
 		if !ok {
 			continue
 		}
-		valStr := strings.TrimSpace(ic.Val)
+		valStr := strings.TrimSpace(ic.Value)
 		if strings.HasPrefix(valStr, "=") {
 			s.SetCellFormula(r, c, valStr)
 		} else if fv, err := strconv.ParseFloat(valStr, 64); err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0) {
@@ -6828,7 +6828,7 @@ func (s *Sheet) ApplyScenario(name string) error {
 		} else if strings.EqualFold(valStr, "FALSE") {
 			s.SetCellValue(r, c, false)
 		} else {
-			s.SetCellValue(r, c, ic.Val)
+			s.SetCellValue(r, c, ic.Value)
 		}
 		if ic.NumberFormat != "" {
 			_ = s.UpdateCellStyle(r, c, &CellStyle{NumberFormat: ic.NumberFormat})

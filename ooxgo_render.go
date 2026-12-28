@@ -3015,7 +3015,7 @@ func foldGradientAxis(v, minV, span float64, repeat, mirror bool) float64 {
 	return minV + m*span
 }
 
-// foldLinearGradPoint 按TileRect与正交轴GradFlip镜像规则将采样点折叠回线性渐变主域
+// foldLinearGradPoint 按TileRect与正交轴GradientFlip镜像规则将采样点折叠回线性渐变主域
 // 入参: pt 原始采样点, bounds 渐变区域包围盒, tileRect 可选瓦片矩形, hasTile 是否启用TileRect平铺, mirrorX 是否沿X轴镜像, mirrorY 是否沿Y轴镜像
 // 返回: gfxgo.Point 折叠后的采样点
 func foldLinearGradPoint(pt gfxgo.Point, bounds, tileRect gfxgo.Rect, hasTile, mirrorX, mirrorY bool) gfxgo.Point {
@@ -3085,7 +3085,7 @@ func flattenOutlineSegments(p gfxgo.Path) [][4]float64 {
 	return segs
 }
 
-// buildPathGradientPaint 通过gfxgo.ShaderPaint精确求值矩形、椭圆与基于真实矢量路径轮廓采样距离场的路径渐变（支持TileRect、Spread与GradFlip镜像平铺）
+// buildPathGradientPaint 通过gfxgo.ShaderPaint精确求值矩形、椭圆与基于真实矢量路径轮廓采样距离场的路径渐变（支持TileRect、Spread与GradientFlip镜像平铺）
 // 入参: p 路径渐变场景画刷, shapePath 可选真实矢量轮廓路径（用于path="shape"贴合距离场）
 // 返回: gfxgo.Paint 着色器画刷
 func buildPathGradientPaint(p ScenePaint, shapePath *gfxgo.Path) gfxgo.Paint {
@@ -12013,7 +12013,7 @@ func (w *svgSceneWriter) resolveSVGPaint(p ScenePaint) (string, float64) {
 	return w.resolveSVGPaintForPath(p, nil)
 }
 
-// resolveSVGPaintForPath 携带可选目标矢量轮廓路径将ScenePaint（完整支持Homography、TileRect与GradFlip）转换为SVG颜色或url(#id)引用
+// resolveSVGPaintForPath 携带可选目标矢量轮廓路径将ScenePaint（完整支持Homography、TileRect与GradientFlip）转换为SVG颜色或url(#id)引用
 // 入参: p 场景画刷配置, shapePath 可选目标矢量轮廓路径
 // 返回: string SVG fill/stroke属性值, float64 关联不透明度[0,1]
 func (w *svgSceneWriter) resolveSVGPaintForPath(p ScenePaint, shapePath *gfxgo.Path) (string, float64) {

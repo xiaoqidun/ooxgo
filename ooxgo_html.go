@@ -2169,8 +2169,8 @@ func htmlCompileSlideRuntime(slideIdx int, prevScene, curScene *PageScene, meta 
 			rt.TransType = strings.ToLower(strings.TrimSpace(tr.Preset))
 		}
 		rt.TransDir = strings.ToLower(strings.TrimSpace(tr.Direction))
-		if rt.TransDir == "" && tr.SplitDir != "" {
-			rt.TransDir = strings.ToLower(strings.TrimSpace(tr.SplitDir))
+		if rt.TransDir == "" && tr.SplitDirection != "" {
+			rt.TransDir = strings.ToLower(strings.TrimSpace(tr.SplitDirection))
 		}
 		dur := tr.DurationMs
 		if dur <= 0 {
