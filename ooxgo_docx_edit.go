@@ -2091,23 +2091,76 @@ func docxRunsCanMerge(a, b WordRun) bool {
 	return sameRev(a.Revision, b.Revision) && sameRev(a.FormatRevision, b.FormatRevision)
 }
 
+// docxColorPtrEqual 判断两个颜色指针所指向的颜色值是否相等
+// 入参: a 颜色指针A, b 颜色指针B
+// 返回: bool 是否相等
+func docxColorPtrEqual(a, b *gfxgo.Color) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// docxPaintPtrEqual 判断两个ScenePaint指针的基础填充属性是否一致
+// 入参: a 填充指针A, b 填充指针B
+// 返回: bool 是否一致
+func docxPaintPtrEqual(a, b *ScenePaint) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Kind == b.Kind && a.Color == b.Color && a.BackgroundColor == b.BackgroundColor && a.Pattern == b.Pattern && bytes.Equal(a.ImageData, b.ImageData)
+}
+
+// docxStrokePtrEqual 判断两个SceneStroke边框描边指针是否一致
+// 入参: a 描边指针A, b 描边指针B
+// 返回: bool 是否一致
+func docxStrokePtrEqual(a, b *SceneStroke) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if math.Abs(a.Width-b.Width) > 0.01 || a.Cap != b.Cap || a.Join != b.Join || a.Compound != b.Compound || a.Align != b.Align || len(a.Dash) != len(b.Dash) {
+		return false
+	}
+	if !docxPaintPtrEqual(&a.Paint, &b.Paint) {
+		return false
+	}
+	for i := range a.Dash {
+		if math.Abs(a.Dash[i]-b.Dash[i]) > 0.01 {
+			return false
+		}
+	}
+	return true
+}
+
+// docxFloatSliceEqual 在容差范围内判断两个float64切片是否逐项一致
+// 入参: a 切片A, b 切片B
+// 返回: bool 是否一致
+func docxFloatSliceEqual(a, b []float64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if math.Abs(a[i]-b[i]) > 0.01 {
+			return false
+		}
+	}
+	return true
+}
+
 // docxRunFormatEqual 判断两个WordRun的可视字符格式是否一致
 // 入参: a Run A, b Run B
 // 返回: bool 字符格式是否一致
 func docxRunFormatEqual(a, b WordRun) bool {
-	if a.StyleID != b.StyleID || a.Bold != b.Bold || a.Italic != b.Italic || a.Underline != b.Underline || a.UnderlineStyle != b.UnderlineStyle || a.Strikeout != b.Strikeout || a.DoubleStrike != b.DoubleStrike || a.Superscript != b.Superscript || a.Subscript != b.Subscript || a.Caps != b.Caps || a.SmallCaps != b.SmallCaps || a.Hidden != b.Hidden {
+	if a.StyleID != b.StyleID || a.Bold != b.Bold || a.BoldCS != b.BoldCS || a.Italic != b.Italic || a.ItalicCS != b.ItalicCS || a.Underline != b.Underline || a.UnderlineStyle != b.UnderlineStyle || a.Strikeout != b.Strikeout || a.DoubleStrike != b.DoubleStrike || a.Superscript != b.Superscript || a.Subscript != b.Subscript || a.Caps != b.Caps || a.SmallCaps != b.SmallCaps || a.Hidden != b.Hidden || a.WebHidden != b.WebHidden || a.Shadow != b.Shadow || a.Outline != b.Outline || a.Emboss != b.Emboss || a.Imprint != b.Imprint || a.RTL != b.RTL {
 		return false
 	}
-	if a.FontFamily != b.FontFamily || math.Abs(a.FontSize-b.FontSize) > 0.01 {
+	if a.FontFamily != b.FontFamily || a.FontASCII != b.FontASCII || a.FontHighANSI != b.FontHighANSI || a.FontEastAsia != b.FontEastAsia || a.FontCS != b.FontCS || a.Lang != b.Lang || a.EmphasisMark != b.EmphasisMark || math.Abs(a.FontSize-b.FontSize) > 0.01 || math.Abs(a.FontSizeCS-b.FontSizeCS) > 0.01 || math.Abs(a.CharSpacing-b.CharSpacing) > 0.01 || math.Abs(a.CharScaleX-b.CharScaleX) > 0.01 || math.Abs(a.Position-b.Position) > 0.01 {
 		return false
 	}
-	if formatHexRGB(a.Color) != formatHexRGB(b.Color) || (a.Color.A == 0) != (b.Color.A == 0) {
+	if formatHexRGB(a.Color) != formatHexRGB(b.Color) || (a.Color.A == 0) != (b.Color.A == 0) || a.ColorAuto != b.ColorAuto {
 		return false
 	}
-	if (a.Highlight == nil) != (b.Highlight == nil) || (a.Highlight != nil && formatHexRGB(*a.Highlight) != formatHexRGB(*b.Highlight)) {
-		return false
-	}
-	if (a.Shading == nil) != (b.Shading == nil) || (a.Shading != nil && formatHexRGB(*a.Shading) != formatHexRGB(*b.Shading)) {
+	if !docxColorPtrEqual(a.Highlight, b.Highlight) || !docxColorPtrEqual(a.Shading, b.Shading) || !docxColorPtrEqual(a.UnderlineColor, b.UnderlineColor) || !docxPaintPtrEqual(a.ShadingPaint, b.ShadingPaint) || !docxStrokePtrEqual(a.Border, b.Border) {
 		return false
 	}
 	return true
@@ -2120,11 +2173,202 @@ func docxParaFormatEqual(a, b *WordParagraph) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	if a.StyleID != b.StyleID || a.Align != b.Align || math.Abs(a.SpaceBefore-b.SpaceBefore) > 0.01 || math.Abs(a.SpaceAfter-b.SpaceAfter) > 0.01 || math.Abs(a.LineSpacing-b.LineSpacing) > 0.01 || a.LineRule != b.LineRule || math.Abs(a.IndentLeft-b.IndentLeft) > 0.01 || math.Abs(a.IndentRight-b.IndentRight) > 0.01 || math.Abs(a.FirstLine-b.FirstLine) > 0.01 || a.KeepNext != b.KeepNext || a.KeepLines != b.KeepLines || a.PageBreakBefore != b.PageBreakBefore || a.ListID != b.ListID || a.ListLevel != b.ListLevel {
+	if a.StyleID != b.StyleID || a.Align != b.Align || math.Abs(a.SpaceBefore-b.SpaceBefore) > 0.01 || math.Abs(a.SpaceAfter-b.SpaceAfter) > 0.01 || math.Abs(a.LineSpacing-b.LineSpacing) > 0.01 || a.LineRule != b.LineRule || math.Abs(a.IndentLeft-b.IndentLeft) > 0.01 || math.Abs(a.IndentRight-b.IndentRight) > 0.01 || math.Abs(a.FirstLine-b.FirstLine) > 0.01 || a.KeepNext != b.KeepNext || a.KeepLines != b.KeepLines || a.PageBreakBefore != b.PageBreakBefore || a.ListID != b.ListID || a.ListLevel != b.ListLevel || a.RTL != b.RTL || a.OutlineLevel != b.OutlineLevel || a.ContextualSpacing != b.ContextualSpacing {
 		return false
 	}
-	if (a.Shading == nil) != (b.Shading == nil) || (a.Shading != nil && formatHexRGB(*a.Shading) != formatHexRGB(*b.Shading)) {
+	if !docxColorPtrEqual(a.Shading, b.Shading) || !docxPaintPtrEqual(a.ShadingPaint, b.ShadingPaint) {
 		return false
+	}
+	for i := 0; i < 4; i++ {
+		if a.ExplicitBorders[i] != b.ExplicitBorders[i] || a.BorderStyles[i] != b.BorderStyles[i] || !docxStrokePtrEqual(a.Borders[i], b.Borders[i]) {
+			return false
+		}
+	}
+	if len(a.TabStops) != len(b.TabStops) {
+		return false
+	}
+	for i := range a.TabStops {
+		if math.Abs(a.TabStops[i].Pos-b.TabStops[i].Pos) > 0.01 || a.TabStops[i].Align != b.TabStops[i].Align || a.TabStops[i].Leader != b.TabStops[i].Leader {
+			return false
+		}
+	}
+	return true
+}
+
+// docxTablePropsEqual 判断两个WordTable的表级格式属性（不含行集合与列宽）是否一致
+// 入参: a 表格A, b 表格B
+// 返回: bool 表级格式属性是否一致
+func docxTablePropsEqual(a, b *WordTable) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.StyleID != b.StyleID || a.Align != b.Align || math.Abs(a.Indent-b.Indent) > 0.01 || math.Abs(a.Width-b.Width) > 0.01 || a.WidthType != b.WidthType || a.LayoutFixed != b.LayoutFixed || a.HasLayout != b.HasLayout || math.Abs(a.CellSpacing-b.CellSpacing) > 0.01 || a.RTL != b.RTL || a.Caption != b.Caption || a.Description != b.Description {
+		return false
+	}
+	if !docxColorPtrEqual(a.Shading, b.Shading) || !docxPaintPtrEqual(a.ShadingPaint, b.ShadingPaint) {
+		return false
+	}
+	for i := 0; i < 6; i++ {
+		if a.ExplicitBorders[i] != b.ExplicitBorders[i] || a.BorderStyles[i] != b.BorderStyles[i] || !docxStrokePtrEqual(a.Borders[i], b.Borders[i]) {
+			return false
+		}
+	}
+	for i := 0; i < 4; i++ {
+		if a.HasDefaultPadding[i] != b.HasDefaultPadding[i] || math.Abs(a.DefaultPadding[i]-b.DefaultPadding[i]) > 0.01 {
+			return false
+		}
+	}
+	if (a.Look == nil) != (b.Look == nil) || (a.Look != nil && *a.Look != *b.Look) {
+		return false
+	}
+	if (a.Floating == nil) != (b.Floating == nil) || (a.Floating != nil && *a.Floating != *b.Floating) {
+		return false
+	}
+	return true
+}
+
+// docxTableRowPropsEqual 判断两个WordTableRow的行级格式属性是否一致
+// 入参: a 行A, b 行B
+// 返回: bool 行级格式属性是否一致
+func docxTableRowPropsEqual(a, b WordTableRow) bool {
+	return math.Abs(a.Height-b.Height) <= 0.01 && a.ExactHeight == b.ExactHeight && a.CantSplit == b.CantSplit && a.IsHeader == b.IsHeader && a.GridBefore == b.GridBefore && a.GridAfter == b.GridAfter && math.Abs(a.WidthBefore-b.WidthBefore) <= 0.01 && math.Abs(a.WidthAfter-b.WidthAfter) <= 0.01 && a.HasConditionalStyle == b.HasConditionalStyle && a.ConditionalStyle == b.ConditionalStyle
+}
+
+// docxTableCellPropsEqual 判断两个WordTableCell的单元格级格式属性是否一致
+// 入参: a 单元格A, b 单元格B
+// 返回: bool 单元格级格式属性是否一致
+func docxTableCellPropsEqual(a, b WordTableCell) bool {
+	if math.Abs(a.Width-b.Width) > 0.01 || a.WidthType != b.WidthType || math.Abs(a.WidthPct-b.WidthPct) > 0.01 || a.ColSpan != b.ColSpan || a.RowSpan != b.RowSpan || a.VMergeContinue != b.VMergeContinue || a.VerticalAlign != b.VerticalAlign || a.TextDirection != b.TextDirection || a.NoWrap != b.NoWrap || a.FitText != b.FitText || a.HideMark != b.HideMark || a.HasConditionalStyle != b.HasConditionalStyle || a.ConditionalStyle != b.ConditionalStyle {
+		return false
+	}
+	if !docxColorPtrEqual(a.Shading, b.Shading) || !docxPaintPtrEqual(a.ShadingPaint, b.ShadingPaint) {
+		return false
+	}
+	for i := 0; i < 4; i++ {
+		if a.ExplicitBorders[i] != b.ExplicitBorders[i] || a.BorderStyles[i] != b.BorderStyles[i] || !docxStrokePtrEqual(a.Borders[i], b.Borders[i]) {
+			return false
+		}
+		if a.HasPadding[i] != b.HasPadding[i] || math.Abs(a.Padding[i]-b.Padding[i]) > 0.01 {
+			return false
+		}
+	}
+	if a.DiagTLBRStyle != b.DiagTLBRStyle || a.DiagBLTRStyle != b.DiagBLTRStyle || !docxStrokePtrEqual(a.DiagTLBR, b.DiagTLBR) || !docxStrokePtrEqual(a.DiagBLTR, b.DiagBLTR) {
+		return false
+	}
+	return true
+}
+
+// docxParagraphRunsFormatChanged 比较两个段落Run流（逐字符与嵌套行内SDT）是否存在字符格式差异
+// 入参: a 段落A, b 段落B
+// 返回: bool Run字符格式是否存在差异
+func docxParagraphRunsFormatChanged(a, b *WordParagraph) bool {
+	if a == nil || b == nil {
+		return a != b
+	}
+	var compareRuns func(ra, rb []WordRun) bool
+	compareRuns = func(ra, rb []WordRun) bool {
+		ka, ua := docxTokenizeRunsByGranularity(ra, WordCompareOptions{Granularity: "char"})
+		kb, ub := docxTokenizeRunsByGranularity(rb, WordCompareOptions{Granularity: "char"})
+		if len(ua) != len(ub) {
+			if len(ra) != len(rb) {
+				return true
+			}
+			for i := range ra {
+				if !docxRunFormatEqual(ra[i], rb[i]) {
+					return true
+				}
+				if (ra[i].SDT == nil) != (rb[i].SDT == nil) || (ra[i].SDT != nil && !docxSDTFormatEqual(ra[i].SDT, rb[i].SDT)) {
+					return true
+				}
+			}
+			return false
+		}
+		for i := range ua {
+			if ka[i] != kb[i] || !docxRunFormatEqual(ua[i], ub[i]) {
+				return true
+			}
+			if (ua[i].SDT == nil) != (ub[i].SDT == nil) || (ua[i].SDT != nil && !docxSDTFormatEqual(ua[i].SDT, ub[i].SDT)) {
+				return true
+			}
+		}
+		return false
+	}
+	return compareRuns(a.Runs, b.Runs)
+}
+
+// docxTableFormatEqual 全面比较两个表格的表级属性、列宽、行属性、单元格格式与内部块格式是否完全一致
+// 入参: a 表格A, b 表格B
+// 返回: bool 表格格式是否完全一致
+func docxTableFormatEqual(a, b *WordTable) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if !docxTablePropsEqual(a, b) || !docxFloatSliceEqual(a.ColWidths, b.ColWidths) || len(a.Rows) != len(b.Rows) {
+		return false
+	}
+	for ri := range a.Rows {
+		ra, rb := a.Rows[ri], b.Rows[ri]
+		if !docxTableRowPropsEqual(ra, rb) || len(ra.Cells) != len(rb.Cells) {
+			return false
+		}
+		for ci := range ra.Cells {
+			ca, cb := ra.Cells[ci], rb.Cells[ci]
+			if !docxTableCellPropsEqual(ca, cb) || len(ca.Blocks) != len(cb.Blocks) {
+				return false
+			}
+			for bi := range ca.Blocks {
+				if docxBlockFormatChanged(ca.Blocks[bi], cb.Blocks[bi]) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// docxSDTPropsEqual 判断两个WordSDT自身属性及OuterSDT链属性是否一致
+// 入参: a 内容控件A, b 内容控件B
+// 返回: bool 属性是否一致
+func docxSDTPropsEqual(a, b *WordSDT) bool {
+	seenA := make(map[*WordSDT]bool)
+	seenB := make(map[*WordSDT]bool)
+	for curA, curB := a, b; curA != nil || curB != nil; {
+		if curA == nil || curB == nil {
+			return false
+		}
+		if seenA[curA] || seenB[curB] {
+			return seenA[curA] && seenB[curB]
+		}
+		seenA[curA] = true
+		seenB[curB] = true
+		if curA.Tag != curB.Tag || curA.Alias != curB.Alias || curA.Type != curB.Type || curA.Appearance != curB.Appearance || curA.Lock != curB.Lock || curA.Checked != curB.Checked || curA.DateFormat != curB.DateFormat || curA.DateLocale != curB.DateLocale || curA.DateCalendar != curB.DateCalendar || curA.FullDate != curB.FullDate || curA.Placeholder != curB.Placeholder || curA.ShowingPlaceholder != curB.ShowingPlaceholder || curA.RepeatingSectionTitle != curB.RepeatingSectionTitle || curA.DoNotAllowInsertDelete != curB.DoNotAllowInsertDelete || curA.TOCInstr != curB.TOCInstr {
+			return false
+		}
+		curA = curA.OuterSDT
+		curB = curB.OuterSDT
+	}
+	return true
+}
+
+// docxSDTFormatEqual 递归比较两个WordSDT的属性、内部块列表与行内Run流是否存在格式差异
+// 入参: a 内容控件A, b 内容控件B
+// 返回: bool 是否完全一致
+func docxSDTFormatEqual(a, b *WordSDT) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if !docxSDTPropsEqual(a, b) || len(a.Blocks) != len(b.Blocks) {
+		return false
+	}
+	for i := range a.Blocks {
+		if docxBlockFormatChanged(a.Blocks[i], b.Blocks[i]) {
+			return false
+		}
+	}
+	if len(a.Runs) > 0 || len(b.Runs) > 0 {
+		if docxParagraphRunsFormatChanged(&WordParagraph{Runs: a.Runs}, &WordParagraph{Runs: b.Runs}) {
+			return false
+		}
 	}
 	return true
 }
@@ -2363,13 +2607,18 @@ func docxDiffTablesWithOptions(oldTbl, newTbl *WordTable, author, date string, n
 		docxMarkBlockRevision(&blk, "del", author, date, nextID)
 		return res
 	}
-	if opt.CompareFormatting && (oldTbl.StyleID != newTbl.StyleID || oldTbl.Align != newTbl.Align || (oldTbl.Shading == nil) != (newTbl.Shading == nil) || (oldTbl.Shading != nil && formatHexRGB(*oldTbl.Shading) != formatHexRGB(*newTbl.Shading))) {
+	if opt.CompareFormatting && !docxTablePropsEqual(oldTbl, newTbl) {
 		id := *nextID
 		*nextID++
 		prevT := docxCloneTable(oldTbl)
 		prevT.Rows = nil
 		prevT.Revision = nil
 		res.Revision = &WordRevision{Type: "tblPrChange", ID: id, Author: author, Date: date, PrevTable: prevT}
+	}
+	if opt.CompareFormatting && !docxFloatSliceEqual(oldTbl.ColWidths, newTbl.ColWidths) && len(oldTbl.ColWidths) > 0 {
+		id := *nextID
+		*nextID++
+		res.GridRevision = &WordRevision{Type: "tblGridChange", ID: id, Author: author, Date: date, PrevGridCols: append([]float64(nil), oldTbl.ColWidths...)}
 	}
 	rowSig := func(row WordTableRow) string {
 		var sb strings.Builder
@@ -2391,7 +2640,7 @@ func docxDiffTablesWithOptions(oldTbl, newTbl *WordTable, author, date string, n
 	var outRows []WordTableRow
 	diffRowPair := func(rA, rB WordTableRow) WordTableRow {
 		row := *docxCloneTableRow(&rB)
-		if opt.CompareFormatting && (math.Abs(rA.Height-rB.Height) > 0.01 || rA.IsHeader != rB.IsHeader || rA.CantSplit != rB.CantSplit) {
+		if opt.CompareFormatting && !docxTableRowPropsEqual(rA, rB) {
 			id := *nextID
 			*nextID++
 			prevR := *docxCloneTableRow(&rA)
@@ -2404,7 +2653,7 @@ func docxDiffTablesWithOptions(oldTbl, newTbl *WordTable, author, date string, n
 		for ci := 0; ci < maxC; ci++ {
 			if ci < len(rA.Cells) && ci < len(rB.Cells) {
 				c := docxCloneTableCell(rB.Cells[ci])
-				if opt.CompareFormatting && (rA.Cells[ci].VerticalAlign != rB.Cells[ci].VerticalAlign || (rA.Cells[ci].Shading == nil) != (rB.Cells[ci].Shading == nil) || (rA.Cells[ci].Shading != nil && formatHexRGB(*rA.Cells[ci].Shading) != formatHexRGB(*rB.Cells[ci].Shading))) {
+				if opt.CompareFormatting && !docxTableCellPropsEqual(rA.Cells[ci], rB.Cells[ci]) {
 					id := *nextID
 					*nextID++
 					prevC := docxCloneTableCell(rA.Cells[ci])
@@ -2643,6 +2892,14 @@ func docxDiffBlocksWithOptions(oldBlks, newBlks []WordBlock, author, date string
 			out = append(out, WordBlock{Kind: "paragraph", Paragraph: docxDiffParagraphsWithOptions(ba.Paragraph, bb.Paragraph, author, date, nextID, opt)})
 		} else if opt.CompareFormatting && ka == "table" && kb == "table" && ba.Table != nil && bb.Table != nil {
 			out = append(out, WordBlock{Kind: "table", Table: docxDiffTablesWithOptions(ba.Table, bb.Table, author, date, nextID, opt)})
+		} else if opt.CompareFormatting && ka == "sdt" && kb == "sdt" && ba.SDT != nil && bb.SDT != nil {
+			ns := docxCloneSDT(bb.SDT)
+			ns.Blocks = docxDiffBlocksWithOptions(ba.SDT.Blocks, bb.SDT.Blocks, author, date, nextID, opt)
+			if len(ba.SDT.Runs) > 0 || len(bb.SDT.Runs) > 0 {
+				dp := docxDiffParagraphsWithOptions(&WordParagraph{Runs: ba.SDT.Runs}, &WordParagraph{Runs: bb.SDT.Runs}, author, date, nextID, opt)
+				ns.Runs = dp.Runs
+			}
+			out = append(out, WordBlock{Kind: "sdt", SDT: ns})
 		} else {
 			out = append(out, bb.Clone())
 		}
@@ -3116,6 +3373,12 @@ func CombineWordDocuments(ctx context.Context, base, ours, theirs *WordDocument,
 					res = append(res, docxDiffBlocksWithOptions(bSingle, oSingle, oursAuthor, oursDate, &nextID, cmpOpt)...)
 				} else if !oFmtDiff && tFmtDiff {
 					res = append(res, docxDiffBlocksWithOptions(bSingle, tSingle, theirsAuthor, theirsDate, &nextID, cmpOpt)...)
+				} else if oFmtDiff && tFmtDiff {
+					if !docxBlockFormatChanged(oSingle[0], tSingle[0]) {
+						res = append(res, docxDiffBlocksWithOptions(bSingle, oSingle, oursAuthor, oursDate, &nextID, cmpOpt)...)
+					} else {
+						res = append(res, docxCombineFormattedBlock(bSingle[0], oSingle[0], tSingle[0], oursAuthor, oursDate, theirsAuthor, theirsDate, &nextID, cmpOpt))
+					}
 				} else {
 					res = append(res, baseBlks[an.bIdx].Clone())
 				}
@@ -3325,7 +3588,572 @@ func CombineWordDocuments(ctx context.Context, base, ours, theirs *WordDocument,
 	return out, nil
 }
 
-// docxBlockFormatChanged 判断两个同签名WordBlock的段落或表格格式是否存在差异
+// docxMergeParaNonConflictProps 将theirs相对base修改但ours未修改的段落级格式属性融合到dst中
+// 入参: dst 目标段落指针, baseP 基准段落, oursP 我方段落, theirsP 对方段落
+func docxMergeParaNonConflictProps(dst, baseP, oursP, theirsP *WordParagraph) {
+	if dst == nil || baseP == nil || oursP == nil || theirsP == nil {
+		return
+	}
+	if oursP.StyleID == baseP.StyleID && theirsP.StyleID != baseP.StyleID {
+		dst.StyleID = theirsP.StyleID
+	}
+	if oursP.Align == baseP.Align && theirsP.Align != baseP.Align {
+		dst.Align = theirsP.Align
+		dst.ExplicitAlign = theirsP.ExplicitAlign || theirsP.Align != ""
+	}
+	if math.Abs(oursP.SpaceBefore-baseP.SpaceBefore) <= 0.01 && math.Abs(theirsP.SpaceBefore-baseP.SpaceBefore) > 0.01 {
+		dst.SpaceBefore = theirsP.SpaceBefore
+		dst.ExplicitSpaceBefore = theirsP.ExplicitSpaceBefore
+	}
+	if math.Abs(oursP.SpaceAfter-baseP.SpaceAfter) <= 0.01 && math.Abs(theirsP.SpaceAfter-baseP.SpaceAfter) > 0.01 {
+		dst.SpaceAfter = theirsP.SpaceAfter
+		dst.ExplicitSpaceAfter = theirsP.ExplicitSpaceAfter
+	}
+	if (math.Abs(oursP.LineSpacing-baseP.LineSpacing) <= 0.01 && oursP.LineRule == baseP.LineRule) && (math.Abs(theirsP.LineSpacing-baseP.LineSpacing) > 0.01 || theirsP.LineRule != baseP.LineRule) {
+		dst.LineSpacing = theirsP.LineSpacing
+		dst.LineRule = theirsP.LineRule
+	}
+	if math.Abs(oursP.IndentLeft-baseP.IndentLeft) <= 0.01 && math.Abs(theirsP.IndentLeft-baseP.IndentLeft) > 0.01 {
+		dst.IndentLeft = theirsP.IndentLeft
+		dst.ExplicitIndentLeft = theirsP.ExplicitIndentLeft
+	}
+	if math.Abs(oursP.IndentRight-baseP.IndentRight) <= 0.01 && math.Abs(theirsP.IndentRight-baseP.IndentRight) > 0.01 {
+		dst.IndentRight = theirsP.IndentRight
+		dst.ExplicitIndentRight = theirsP.ExplicitIndentRight
+	}
+	if math.Abs(oursP.FirstLine-baseP.FirstLine) <= 0.01 && math.Abs(theirsP.FirstLine-baseP.FirstLine) > 0.01 {
+		dst.FirstLine = theirsP.FirstLine
+		dst.ExplicitFirstLine = theirsP.ExplicitFirstLine
+	}
+	if oursP.KeepNext == baseP.KeepNext && theirsP.KeepNext != baseP.KeepNext {
+		dst.KeepNext = theirsP.KeepNext
+	}
+	if oursP.KeepLines == baseP.KeepLines && theirsP.KeepLines != baseP.KeepLines {
+		dst.KeepLines = theirsP.KeepLines
+	}
+	if oursP.PageBreakBefore == baseP.PageBreakBefore && theirsP.PageBreakBefore != baseP.PageBreakBefore {
+		dst.PageBreakBefore = theirsP.PageBreakBefore
+	}
+	if oursP.RTL == baseP.RTL && theirsP.RTL != baseP.RTL {
+		dst.RTL = theirsP.RTL
+	}
+	if oursP.OutlineLevel == baseP.OutlineLevel && theirsP.OutlineLevel != baseP.OutlineLevel {
+		dst.OutlineLevel = theirsP.OutlineLevel
+		dst.ExplicitOutlineLevel = theirsP.ExplicitOutlineLevel
+	}
+	if docxColorPtrEqual(oursP.Shading, baseP.Shading) && !docxColorPtrEqual(theirsP.Shading, baseP.Shading) {
+		dst.Shading = cloneColorPtr(theirsP.Shading)
+	}
+	if docxPaintPtrEqual(oursP.ShadingPaint, baseP.ShadingPaint) && !docxPaintPtrEqual(theirsP.ShadingPaint, baseP.ShadingPaint) {
+		dst.ShadingPaint = cloneScenePaintPtr(theirsP.ShadingPaint)
+	}
+	for i := 0; i < 4; i++ {
+		if oursP.ExplicitBorders[i] == baseP.ExplicitBorders[i] && oursP.BorderStyles[i] == baseP.BorderStyles[i] && docxStrokePtrEqual(oursP.Borders[i], baseP.Borders[i]) {
+			if theirsP.ExplicitBorders[i] != baseP.ExplicitBorders[i] || theirsP.BorderStyles[i] != baseP.BorderStyles[i] || !docxStrokePtrEqual(theirsP.Borders[i], baseP.Borders[i]) {
+				dst.Borders[i] = cloneSceneStrokePtr(theirsP.Borders[i])
+				dst.BorderStyles[i] = theirsP.BorderStyles[i]
+				dst.ExplicitBorders[i] = theirsP.ExplicitBorders[i]
+			}
+		}
+	}
+}
+
+// docxMergeRunNonConflictProps 将theirs相对base修改但ours未修改的字符级格式属性融合到dst中
+// 入参: dst 目标Run指针, baseR 基准Run, oursR 我方Run, theirsR 对方Run
+func docxMergeRunNonConflictProps(dst *WordRun, baseR, oursR, theirsR WordRun) {
+	if dst == nil {
+		return
+	}
+	if oursR.StyleID == baseR.StyleID && theirsR.StyleID != baseR.StyleID {
+		dst.StyleID = theirsR.StyleID
+	}
+	if oursR.FontFamily == baseR.FontFamily && theirsR.FontFamily != baseR.FontFamily {
+		dst.FontFamily = theirsR.FontFamily
+	}
+	if oursR.FontASCII == baseR.FontASCII && theirsR.FontASCII != baseR.FontASCII {
+		dst.FontASCII = theirsR.FontASCII
+	}
+	if oursR.FontHighANSI == baseR.FontHighANSI && theirsR.FontHighANSI != baseR.FontHighANSI {
+		dst.FontHighANSI = theirsR.FontHighANSI
+	}
+	if oursR.FontEastAsia == baseR.FontEastAsia && theirsR.FontEastAsia != baseR.FontEastAsia {
+		dst.FontEastAsia = theirsR.FontEastAsia
+	}
+	if oursR.FontCS == baseR.FontCS && theirsR.FontCS != baseR.FontCS {
+		dst.FontCS = theirsR.FontCS
+	}
+	if math.Abs(oursR.FontSize-baseR.FontSize) <= 0.01 && math.Abs(theirsR.FontSize-baseR.FontSize) > 0.01 {
+		dst.FontSize = theirsR.FontSize
+	}
+	if math.Abs(oursR.FontSizeCS-baseR.FontSizeCS) <= 0.01 && math.Abs(theirsR.FontSizeCS-baseR.FontSizeCS) > 0.01 {
+		dst.FontSizeCS = theirsR.FontSizeCS
+	}
+	if oursR.Bold == baseR.Bold && theirsR.Bold != baseR.Bold {
+		dst.Bold = theirsR.Bold
+		dst.ExplicitBold = theirsR.ExplicitBold || theirsR.Bold
+	}
+	if oursR.BoldCS == baseR.BoldCS && theirsR.BoldCS != baseR.BoldCS {
+		dst.BoldCS = theirsR.BoldCS
+		dst.ExplicitBoldCS = theirsR.ExplicitBoldCS || theirsR.BoldCS
+	}
+	if oursR.Italic == baseR.Italic && theirsR.Italic != baseR.Italic {
+		dst.Italic = theirsR.Italic
+		dst.ExplicitItalic = theirsR.ExplicitItalic || theirsR.Italic
+	}
+	if oursR.ItalicCS == baseR.ItalicCS && theirsR.ItalicCS != baseR.ItalicCS {
+		dst.ItalicCS = theirsR.ItalicCS
+		dst.ExplicitItalicCS = theirsR.ExplicitItalicCS || theirsR.ItalicCS
+	}
+	if oursR.Underline == baseR.Underline && oursR.UnderlineStyle == baseR.UnderlineStyle && (theirsR.Underline != baseR.Underline || theirsR.UnderlineStyle != baseR.UnderlineStyle) {
+		dst.Underline = theirsR.Underline
+		dst.UnderlineStyle = theirsR.UnderlineStyle
+		dst.ExplicitUnderline = theirsR.ExplicitUnderline || theirsR.Underline
+	}
+	if oursR.Strikeout == baseR.Strikeout && theirsR.Strikeout != baseR.Strikeout {
+		dst.Strikeout = theirsR.Strikeout
+		dst.ExplicitStrikeout = theirsR.ExplicitStrikeout || theirsR.Strikeout
+	}
+	if oursR.DoubleStrike == baseR.DoubleStrike && theirsR.DoubleStrike != baseR.DoubleStrike {
+		dst.DoubleStrike = theirsR.DoubleStrike
+		dst.ExplicitDoubleStrike = theirsR.ExplicitDoubleStrike || theirsR.DoubleStrike
+	}
+	if oursR.Caps == baseR.Caps && theirsR.Caps != baseR.Caps {
+		dst.Caps = theirsR.Caps
+		dst.ExplicitCaps = theirsR.ExplicitCaps || theirsR.Caps
+	}
+	if oursR.SmallCaps == baseR.SmallCaps && theirsR.SmallCaps != baseR.SmallCaps {
+		dst.SmallCaps = theirsR.SmallCaps
+		dst.ExplicitSmallCaps = theirsR.ExplicitSmallCaps || theirsR.SmallCaps
+	}
+	if oursR.Hidden == baseR.Hidden && theirsR.Hidden != baseR.Hidden {
+		dst.Hidden = theirsR.Hidden
+		dst.ExplicitHidden = theirsR.ExplicitHidden || theirsR.Hidden
+	}
+	if oursR.Superscript == baseR.Superscript && theirsR.Superscript != baseR.Superscript {
+		dst.Superscript = theirsR.Superscript
+	}
+	if oursR.Subscript == baseR.Subscript && theirsR.Subscript != baseR.Subscript {
+		dst.Subscript = theirsR.Subscript
+	}
+	if oursR.Color == baseR.Color && oursR.ColorAuto == baseR.ColorAuto && (theirsR.Color != baseR.Color || theirsR.ColorAuto != baseR.ColorAuto) {
+		dst.Color = theirsR.Color
+		dst.ColorAuto = theirsR.ColorAuto
+	}
+	if docxColorPtrEqual(oursR.Highlight, baseR.Highlight) && !docxColorPtrEqual(theirsR.Highlight, baseR.Highlight) {
+		dst.Highlight = cloneColorPtr(theirsR.Highlight)
+	}
+	if docxColorPtrEqual(oursR.Shading, baseR.Shading) && !docxColorPtrEqual(theirsR.Shading, baseR.Shading) {
+		dst.Shading = cloneColorPtr(theirsR.Shading)
+	}
+	if docxPaintPtrEqual(oursR.ShadingPaint, baseR.ShadingPaint) && !docxPaintPtrEqual(theirsR.ShadingPaint, baseR.ShadingPaint) {
+		dst.ShadingPaint = cloneScenePaintPtr(theirsR.ShadingPaint)
+	}
+	if docxStrokePtrEqual(oursR.Border, baseR.Border) && !docxStrokePtrEqual(theirsR.Border, baseR.Border) {
+		dst.Border = cloneSceneStrokePtr(theirsR.Border)
+	}
+}
+
+// docxCombineFormattedParagraph 对同签名但双侧修改格式的段落执行三方格式融合并保留双侧修订差异
+// 入参: bP 基准段落, oP 我方段落, tP 对方段落, oursAuthor 我方作者, oursDate 我方日期, theirsAuthor 对方作者, theirsDate 对方日期, nextID 自增修订ID指针, opt 比对选项
+// 返回: *WordParagraph 保留双侧格式修订的合并段落
+func docxCombineFormattedParagraph(bP, oP, tP *WordParagraph, oursAuthor, oursDate, theirsAuthor, theirsDate string, nextID *int, opt WordCompareOptions) *WordParagraph {
+	res := docxCloneParagraph(oP)
+	oParaDiff := !docxParaFormatEqual(bP, oP)
+	tParaDiff := !docxParaFormatEqual(bP, tP)
+	if oParaDiff && !tParaDiff {
+		id := *nextID
+		*nextID++
+		prev := docxCloneParagraph(bP)
+		prev.Runs = nil
+		prev.Revision = nil
+		res.Revision = &WordRevision{Type: "pPrChange", ID: id, Author: oursAuthor, Date: oursDate, PrevParagraph: prev}
+	} else if !oParaDiff && tParaDiff {
+		docxMergeParaNonConflictProps(res, bP, oP, tP)
+		id := *nextID
+		*nextID++
+		prev := docxCloneParagraph(bP)
+		prev.Runs = nil
+		prev.Revision = nil
+		res.Revision = &WordRevision{Type: "pPrChange", ID: id, Author: theirsAuthor, Date: theirsDate, PrevParagraph: prev}
+	} else if oParaDiff && tParaDiff {
+		docxMergeParaNonConflictProps(res, bP, oP, tP)
+		id := *nextID
+		*nextID++
+		prev := docxCloneParagraph(tP)
+		if docxParaFormatEqual(oP, tP) {
+			prev = docxCloneParagraph(bP)
+			prev.Runs = nil
+			prev.Revision = nil
+			res.Revision = &WordRevision{Type: "pPrChange", ID: id, Author: oursAuthor, Date: oursDate, PrevParagraph: prev}
+		} else {
+			prev.Runs = nil
+			prev.Revision = nil
+			res.Revision = &WordRevision{Type: "pPrChange", ID: id, Author: theirsAuthor, Date: theirsDate, PrevParagraph: prev}
+		}
+	}
+	charOpt := opt
+	charOpt.Granularity = "char"
+	bKeys, bUnits := docxTokenizeRunsByGranularity(bP.Runs, charOpt)
+	oKeys, oUnits := docxTokenizeRunsByGranularity(oP.Runs, charOpt)
+	tKeys, tUnits := docxTokenizeRunsByGranularity(tP.Runs, charOpt)
+	boPairs := docxLCSPairs(bKeys, oKeys)
+	btPairs := docxLCSPairs(bKeys, tKeys)
+	bToO := make(map[int]int, len(boPairs))
+	for _, pr := range boPairs {
+		bToO[pr[0]] = pr[1]
+	}
+	bToT := make(map[int]int, len(btPairs))
+	for _, pr := range btPairs {
+		bToT[pr[0]] = pr[1]
+	}
+	oToB := make(map[int]int, len(boPairs))
+	for _, pr := range boPairs {
+		oToB[pr[1]] = pr[0]
+	}
+	mergedRuns := make([]WordRun, 0, len(oUnits))
+	var lastRev *WordRevision
+	var lastPrev *WordRun
+	allocFmtRev := func(author, date string, prev WordRun) *WordRevision {
+		prev.Revision = nil
+		prev.FormatRevision = nil
+		if lastRev != nil && lastRev.Author == author && lastRev.Date == date && lastPrev != nil && docxRunFormatEqual(*lastPrev, prev) {
+			return &WordRevision{Type: "rPrChange", ID: lastRev.ID, Author: author, Date: date, PrevRun: &prev}
+		}
+		id := *nextID
+		*nextID++
+		rv := &WordRevision{Type: "rPrChange", ID: id, Author: author, Date: date, PrevRun: &prev}
+		lastRev = rv
+		cpPrev := prev
+		lastPrev = &cpPrev
+		return rv
+	}
+	for oi, oU := range oUnits {
+		cur := docxCloneRun(oU)
+		bi, okB := oToB[oi]
+		if !okB {
+			mergedRuns = append(mergedRuns, cur)
+			lastRev = nil
+			lastPrev = nil
+			continue
+		}
+		bU := bUnits[bi]
+		ti, okT := bToT[bi]
+		if !okT {
+			if !docxRunFormatEqual(bU, oU) {
+				cur.FormatRevision = allocFmtRev(oursAuthor, oursDate, docxCloneRun(bU))
+			} else {
+				lastRev = nil
+				lastPrev = nil
+			}
+			mergedRuns = append(mergedRuns, cur)
+			continue
+		}
+		tU := tUnits[ti]
+		oDiff := !docxRunFormatEqual(bU, oU)
+		tDiff := !docxRunFormatEqual(bU, tU)
+		if oDiff && !tDiff {
+			cur.FormatRevision = allocFmtRev(oursAuthor, oursDate, docxCloneRun(bU))
+		} else if !oDiff && tDiff {
+			docxMergeRunNonConflictProps(&cur, bU, oU, tU)
+			cur.FormatRevision = allocFmtRev(theirsAuthor, theirsDate, docxCloneRun(bU))
+		} else if oDiff && tDiff {
+			if docxRunFormatEqual(oU, tU) {
+				cur.FormatRevision = allocFmtRev(oursAuthor, oursDate, docxCloneRun(bU))
+			} else {
+				docxMergeRunNonConflictProps(&cur, bU, oU, tU)
+				cur.FormatRevision = allocFmtRev(theirsAuthor, theirsDate, docxCloneRun(tU))
+			}
+		} else {
+			lastRev = nil
+			lastPrev = nil
+		}
+		mergedRuns = append(mergedRuns, cur)
+	}
+	res.Runs = docxMergeConsecutiveDiffRuns(mergedRuns)
+	for _, cid := range bP.CommentIDs {
+		res.CommentIDs = docxAppendUniqueInt(res.CommentIDs, cid)
+	}
+	for _, cid := range oP.CommentIDs {
+		res.CommentIDs = docxAppendUniqueInt(res.CommentIDs, cid)
+	}
+	for _, cid := range tP.CommentIDs {
+		res.CommentIDs = docxAppendUniqueInt(res.CommentIDs, cid)
+	}
+	for _, bm := range tP.Bookmarks {
+		if !docxStringSliceContains(res.Bookmarks, bm) {
+			res.Bookmarks = append(res.Bookmarks, bm)
+		}
+	}
+	return res
+}
+
+// docxCombineFormattedTable 对同签名但双侧修改格式的表格执行表级、列宽、行级与单元格级三方格式合并并保留双侧修订差异
+// 入参: bT 基准表格, oT 我方表格, tT 对方表格, oursAuthor 我方作者, oursDate 我方日期, theirsAuthor 对方作者, theirsDate 对方日期, nextID 自增修订ID指针, opt 比对选项
+// 返回: *WordTable 保留双侧格式修订的合并表格
+func docxCombineFormattedTable(bT, oT, tT *WordTable, oursAuthor, oursDate, theirsAuthor, theirsDate string, nextID *int, opt WordCompareOptions) *WordTable {
+	res := docxCloneTable(oT)
+	oTblDiff := !docxTablePropsEqual(bT, oT)
+	tTblDiff := !docxTablePropsEqual(bT, tT)
+	if oTblDiff && !tTblDiff {
+		id := *nextID
+		*nextID++
+		prev := docxCloneTable(bT)
+		prev.Rows = nil
+		prev.Revision = nil
+		res.Revision = &WordRevision{Type: "tblPrChange", ID: id, Author: oursAuthor, Date: oursDate, PrevTable: prev}
+	} else if !oTblDiff && tTblDiff {
+		res = docxCloneTable(tT)
+		res.Rows = docxCloneTable(oT).Rows
+		res.ColWidths = append([]float64(nil), oT.ColWidths...)
+		id := *nextID
+		*nextID++
+		prev := docxCloneTable(bT)
+		prev.Rows = nil
+		prev.Revision = nil
+		res.Revision = &WordRevision{Type: "tblPrChange", ID: id, Author: theirsAuthor, Date: theirsDate, PrevTable: prev}
+	} else if oTblDiff && tTblDiff {
+		if oT.StyleID == bT.StyleID && tT.StyleID != bT.StyleID {
+			res.StyleID = tT.StyleID
+		}
+		if oT.Align == bT.Align && tT.Align != bT.Align {
+			res.Align = tT.Align
+		}
+		if docxColorPtrEqual(oT.Shading, bT.Shading) && !docxColorPtrEqual(tT.Shading, bT.Shading) {
+			res.Shading = cloneColorPtr(tT.Shading)
+		}
+		if docxPaintPtrEqual(oT.ShadingPaint, bT.ShadingPaint) && !docxPaintPtrEqual(tT.ShadingPaint, bT.ShadingPaint) {
+			res.ShadingPaint = cloneScenePaintPtr(tT.ShadingPaint)
+		}
+		for i := 0; i < 6; i++ {
+			if oT.ExplicitBorders[i] == bT.ExplicitBorders[i] && oT.BorderStyles[i] == bT.BorderStyles[i] && docxStrokePtrEqual(oT.Borders[i], bT.Borders[i]) {
+				if tT.ExplicitBorders[i] != bT.ExplicitBorders[i] || tT.BorderStyles[i] != bT.BorderStyles[i] || !docxStrokePtrEqual(tT.Borders[i], bT.Borders[i]) {
+					res.Borders[i] = cloneSceneStrokePtr(tT.Borders[i])
+					res.BorderStyles[i] = tT.BorderStyles[i]
+					res.ExplicitBorders[i] = tT.ExplicitBorders[i]
+				}
+			}
+		}
+		id := *nextID
+		*nextID++
+		if docxTablePropsEqual(oT, tT) {
+			prev := docxCloneTable(bT)
+			prev.Rows = nil
+			prev.Revision = nil
+			res.Revision = &WordRevision{Type: "tblPrChange", ID: id, Author: oursAuthor, Date: oursDate, PrevTable: prev}
+		} else {
+			prev := docxCloneTable(tT)
+			prev.Rows = nil
+			prev.Revision = nil
+			res.Revision = &WordRevision{Type: "tblPrChange", ID: id, Author: theirsAuthor, Date: theirsDate, PrevTable: prev}
+		}
+	}
+	oGridDiff := !docxFloatSliceEqual(bT.ColWidths, oT.ColWidths)
+	tGridDiff := !docxFloatSliceEqual(bT.ColWidths, tT.ColWidths)
+	if oGridDiff && !tGridDiff && len(bT.ColWidths) > 0 {
+		id := *nextID
+		*nextID++
+		res.GridRevision = &WordRevision{Type: "tblGridChange", ID: id, Author: oursAuthor, Date: oursDate, PrevGridCols: append([]float64(nil), bT.ColWidths...)}
+	} else if !oGridDiff && tGridDiff && len(bT.ColWidths) > 0 {
+		res.ColWidths = append([]float64(nil), tT.ColWidths...)
+		id := *nextID
+		*nextID++
+		res.GridRevision = &WordRevision{Type: "tblGridChange", ID: id, Author: theirsAuthor, Date: theirsDate, PrevGridCols: append([]float64(nil), bT.ColWidths...)}
+	} else if oGridDiff && tGridDiff {
+		id := *nextID
+		*nextID++
+		if docxFloatSliceEqual(oT.ColWidths, tT.ColWidths) {
+			res.GridRevision = &WordRevision{Type: "tblGridChange", ID: id, Author: oursAuthor, Date: oursDate, PrevGridCols: append([]float64(nil), bT.ColWidths...)}
+		} else {
+			res.GridRevision = &WordRevision{Type: "tblGridChange", ID: id, Author: theirsAuthor, Date: theirsDate, PrevGridCols: append([]float64(nil), tT.ColWidths...)}
+		}
+	}
+	minRows := min(len(bT.Rows), min(len(oT.Rows), len(tT.Rows)))
+	for ri := 0; ri < minRows; ri++ {
+		bR, oR, tR := bT.Rows[ri], oT.Rows[ri], tT.Rows[ri]
+		row := &res.Rows[ri]
+		oRowDiff := !docxTableRowPropsEqual(bR, oR)
+		tRowDiff := !docxTableRowPropsEqual(bR, tR)
+		if oRowDiff && !tRowDiff {
+			id := *nextID
+			*nextID++
+			prev := *docxCloneTableRow(&bR)
+			prev.Cells = nil
+			prev.Revision = nil
+			row.Revision = &WordRevision{Type: "trPrChange", ID: id, Author: oursAuthor, Date: oursDate, PrevRow: &prev}
+		} else if !oRowDiff && tRowDiff {
+			row.Height = tR.Height
+			row.ExactHeight = tR.ExactHeight
+			row.CantSplit = tR.CantSplit
+			row.IsHeader = tR.IsHeader
+			id := *nextID
+			*nextID++
+			prev := *docxCloneTableRow(&bR)
+			prev.Cells = nil
+			prev.Revision = nil
+			row.Revision = &WordRevision{Type: "trPrChange", ID: id, Author: theirsAuthor, Date: theirsDate, PrevRow: &prev}
+		} else if oRowDiff && tRowDiff {
+			if math.Abs(oR.Height-bR.Height) <= 0.01 && math.Abs(tR.Height-bR.Height) > 0.01 {
+				row.Height = tR.Height
+				row.ExactHeight = tR.ExactHeight
+			}
+			if oR.CantSplit == bR.CantSplit && tR.CantSplit != bR.CantSplit {
+				row.CantSplit = tR.CantSplit
+			}
+			if oR.IsHeader == bR.IsHeader && tR.IsHeader != bR.IsHeader {
+				row.IsHeader = tR.IsHeader
+			}
+			id := *nextID
+			*nextID++
+			if docxTableRowPropsEqual(oR, tR) {
+				prev := *docxCloneTableRow(&bR)
+				prev.Cells = nil
+				prev.Revision = nil
+				row.Revision = &WordRevision{Type: "trPrChange", ID: id, Author: oursAuthor, Date: oursDate, PrevRow: &prev}
+			} else {
+				prev := *docxCloneTableRow(&tR)
+				prev.Cells = nil
+				prev.Revision = nil
+				row.Revision = &WordRevision{Type: "trPrChange", ID: id, Author: theirsAuthor, Date: theirsDate, PrevRow: &prev}
+			}
+		}
+		minCells := min(len(bR.Cells), min(len(oR.Cells), len(tR.Cells)))
+		for ci := 0; ci < minCells; ci++ {
+			bC, oC, tC := bR.Cells[ci], oR.Cells[ci], tR.Cells[ci]
+			cell := &row.Cells[ci]
+			oCellDiff := !docxTableCellPropsEqual(bC, oC)
+			tCellDiff := !docxTableCellPropsEqual(bC, tC)
+			if oCellDiff && !tCellDiff {
+				id := *nextID
+				*nextID++
+				prev := docxCloneTableCell(bC)
+				prev.Blocks = nil
+				prev.Revision = nil
+				cell.Revision = &WordRevision{Type: "tcPrChange", ID: id, Author: oursAuthor, Date: oursDate, PrevCell: &prev}
+			} else if !oCellDiff && tCellDiff {
+				origBlocks := cell.Blocks
+				*cell = docxCloneTableCell(tC)
+				cell.Blocks = origBlocks
+				id := *nextID
+				*nextID++
+				prev := docxCloneTableCell(bC)
+				prev.Blocks = nil
+				prev.Revision = nil
+				cell.Revision = &WordRevision{Type: "tcPrChange", ID: id, Author: theirsAuthor, Date: theirsDate, PrevCell: &prev}
+			} else if oCellDiff && tCellDiff {
+				if oC.VerticalAlign == bC.VerticalAlign && tC.VerticalAlign != bC.VerticalAlign {
+					cell.VerticalAlign = tC.VerticalAlign
+				}
+				if docxColorPtrEqual(oC.Shading, bC.Shading) && !docxColorPtrEqual(tC.Shading, bC.Shading) {
+					cell.Shading = cloneColorPtr(tC.Shading)
+				}
+				if docxPaintPtrEqual(oC.ShadingPaint, bC.ShadingPaint) && !docxPaintPtrEqual(tC.ShadingPaint, bC.ShadingPaint) {
+					cell.ShadingPaint = cloneScenePaintPtr(tC.ShadingPaint)
+				}
+				for i := 0; i < 4; i++ {
+					if oC.ExplicitBorders[i] == bC.ExplicitBorders[i] && oC.BorderStyles[i] == bC.BorderStyles[i] && docxStrokePtrEqual(oC.Borders[i], bC.Borders[i]) {
+						if tC.ExplicitBorders[i] != bC.ExplicitBorders[i] || tC.BorderStyles[i] != bC.BorderStyles[i] || !docxStrokePtrEqual(tC.Borders[i], bC.Borders[i]) {
+							cell.Borders[i] = cloneSceneStrokePtr(tC.Borders[i])
+							cell.BorderStyles[i] = tC.BorderStyles[i]
+							cell.ExplicitBorders[i] = tC.ExplicitBorders[i]
+						}
+					}
+					if oC.HasPadding[i] == bC.HasPadding[i] && math.Abs(oC.Padding[i]-bC.Padding[i]) <= 0.01 {
+						if tC.HasPadding[i] != bC.HasPadding[i] || math.Abs(tC.Padding[i]-bC.Padding[i]) > 0.01 {
+							cell.Padding[i] = tC.Padding[i]
+							cell.HasPadding[i] = tC.HasPadding[i]
+						}
+					}
+				}
+				id := *nextID
+				*nextID++
+				if docxTableCellPropsEqual(oC, tC) {
+					prev := docxCloneTableCell(bC)
+					prev.Blocks = nil
+					prev.Revision = nil
+					cell.Revision = &WordRevision{Type: "tcPrChange", ID: id, Author: oursAuthor, Date: oursDate, PrevCell: &prev}
+				} else {
+					prev := docxCloneTableCell(tC)
+					prev.Blocks = nil
+					prev.Revision = nil
+					cell.Revision = &WordRevision{Type: "tcPrChange", ID: id, Author: theirsAuthor, Date: theirsDate, PrevCell: &prev}
+				}
+			}
+			if len(bC.Blocks) == len(oC.Blocks) && len(bC.Blocks) == len(tC.Blocks) {
+				mergedCellBlks := make([]WordBlock, 0, len(bC.Blocks))
+				for bi := range bC.Blocks {
+					obDiff := docxBlockFormatChanged(bC.Blocks[bi], oC.Blocks[bi])
+					tbDiff := docxBlockFormatChanged(bC.Blocks[bi], tC.Blocks[bi])
+					if obDiff && !tbDiff {
+						mergedCellBlks = append(mergedCellBlks, docxDiffBlocksWithOptions(bC.Blocks[bi:bi+1], oC.Blocks[bi:bi+1], oursAuthor, oursDate, nextID, opt)...)
+					} else if !obDiff && tbDiff {
+						mergedCellBlks = append(mergedCellBlks, docxDiffBlocksWithOptions(bC.Blocks[bi:bi+1], tC.Blocks[bi:bi+1], theirsAuthor, theirsDate, nextID, opt)...)
+					} else if obDiff && tbDiff {
+						mergedCellBlks = append(mergedCellBlks, docxCombineFormattedBlock(bC.Blocks[bi], oC.Blocks[bi], tC.Blocks[bi], oursAuthor, oursDate, theirsAuthor, theirsDate, nextID, opt))
+					} else {
+						mergedCellBlks = append(mergedCellBlks, bC.Blocks[bi].Clone())
+					}
+				}
+				cell.Blocks = mergedCellBlks
+			}
+		}
+	}
+	docxComputeTableRowSpans(res)
+	return res
+}
+
+// docxCombineFormattedBlock 对同签名但双侧修改格式的锚点块执行三方格式融合与双侧修订保留
+// 入参: baseBlk 基准块, oursBlk 我方块, theirsBlk 对方块, oursAuthor 我方作者, oursDate 我方日期, theirsAuthor 对方作者, theirsDate 对方日期, nextID 自增修订ID指针, opt 比对选项
+// 返回: WordBlock 保留双侧格式修订的合并块
+func docxCombineFormattedBlock(baseBlk, oursBlk, theirsBlk WordBlock, oursAuthor, oursDate, theirsAuthor, theirsDate string, nextID *int, opt WordCompareOptions) WordBlock {
+	kb := docxNormalizeBlockKind(baseBlk)
+	if kb == "paragraph" && baseBlk.Paragraph != nil && oursBlk.Paragraph != nil && theirsBlk.Paragraph != nil {
+		return WordBlock{Kind: "paragraph", Paragraph: docxCombineFormattedParagraph(baseBlk.Paragraph, oursBlk.Paragraph, theirsBlk.Paragraph, oursAuthor, oursDate, theirsAuthor, theirsDate, nextID, opt)}
+	}
+	if kb == "table" && baseBlk.Table != nil && oursBlk.Table != nil && theirsBlk.Table != nil {
+		return WordBlock{Kind: "table", Table: docxCombineFormattedTable(baseBlk.Table, oursBlk.Table, theirsBlk.Table, oursAuthor, oursDate, theirsAuthor, theirsDate, nextID, opt)}
+	}
+	if kb == "sdt" && baseBlk.SDT != nil && oursBlk.SDT != nil && theirsBlk.SDT != nil {
+		ns := docxCloneSDT(oursBlk.SDT)
+		if oursBlk.SDT.Alias == baseBlk.SDT.Alias && theirsBlk.SDT.Alias != baseBlk.SDT.Alias {
+			ns.Alias = theirsBlk.SDT.Alias
+		}
+		if oursBlk.SDT.Appearance == baseBlk.SDT.Appearance && theirsBlk.SDT.Appearance != baseBlk.SDT.Appearance {
+			ns.Appearance = theirsBlk.SDT.Appearance
+		}
+		if oursBlk.SDT.Lock == baseBlk.SDT.Lock && theirsBlk.SDT.Lock != baseBlk.SDT.Lock {
+			ns.Lock = theirsBlk.SDT.Lock
+		}
+		if len(baseBlk.SDT.Blocks) == len(oursBlk.SDT.Blocks) && len(baseBlk.SDT.Blocks) == len(theirsBlk.SDT.Blocks) {
+			blks := make([]WordBlock, 0, len(baseBlk.SDT.Blocks))
+			for i := range baseBlk.SDT.Blocks {
+				oDiff := docxBlockFormatChanged(baseBlk.SDT.Blocks[i], oursBlk.SDT.Blocks[i])
+				tDiff := docxBlockFormatChanged(baseBlk.SDT.Blocks[i], theirsBlk.SDT.Blocks[i])
+				if oDiff && !tDiff {
+					blks = append(blks, docxDiffBlocksWithOptions(baseBlk.SDT.Blocks[i:i+1], oursBlk.SDT.Blocks[i:i+1], oursAuthor, oursDate, nextID, opt)...)
+				} else if !oDiff && tDiff {
+					blks = append(blks, docxDiffBlocksWithOptions(baseBlk.SDT.Blocks[i:i+1], theirsBlk.SDT.Blocks[i:i+1], theirsAuthor, theirsDate, nextID, opt)...)
+				} else if oDiff && tDiff {
+					blks = append(blks, docxCombineFormattedBlock(baseBlk.SDT.Blocks[i], oursBlk.SDT.Blocks[i], theirsBlk.SDT.Blocks[i], oursAuthor, oursDate, theirsAuthor, theirsDate, nextID, opt))
+				} else {
+					blks = append(blks, baseBlk.SDT.Blocks[i].Clone())
+				}
+			}
+			ns.Blocks = blks
+		}
+		if len(baseBlk.SDT.Runs) > 0 || len(oursBlk.SDT.Runs) > 0 || len(theirsBlk.SDT.Runs) > 0 {
+			dp := docxCombineFormattedParagraph(&WordParagraph{Runs: baseBlk.SDT.Runs}, &WordParagraph{Runs: oursBlk.SDT.Runs}, &WordParagraph{Runs: theirsBlk.SDT.Runs}, oursAuthor, oursDate, theirsAuthor, theirsDate, nextID, opt)
+			ns.Runs = dp.Runs
+		}
+		return WordBlock{Kind: "sdt", SDT: ns}
+	}
+	diffed := docxDiffBlocksWithOptions([]WordBlock{baseBlk}, []WordBlock{oursBlk}, oursAuthor, oursDate, nextID, opt)
+	if len(diffed) > 0 {
+		return diffed[0]
+	}
+	return oursBlk.Clone()
+}
+
+// docxBlockFormatChanged 判断两个同签名WordBlock的段落、表格或内容控件格式是否存在差异
 // 入参: a 块A, b 块B
 // 返回: bool 格式是否有差异
 func docxBlockFormatChanged(a, b WordBlock) bool {
@@ -3333,10 +4161,13 @@ func docxBlockFormatChanged(a, b WordBlock) bool {
 		return true
 	}
 	if a.Paragraph != nil && b.Paragraph != nil {
-		return !docxParaFormatEqual(a.Paragraph, b.Paragraph)
+		return !docxParaFormatEqual(a.Paragraph, b.Paragraph) || docxParagraphRunsFormatChanged(a.Paragraph, b.Paragraph)
 	}
 	if a.Table != nil && b.Table != nil {
-		return a.Table.StyleID != b.Table.StyleID || a.Table.Align != b.Table.Align
+		return !docxTableFormatEqual(a.Table, b.Table)
+	}
+	if a.SDT != nil && b.SDT != nil {
+		return !docxSDTFormatEqual(a.SDT, b.SDT)
 	}
 	return false
 }
@@ -3921,9 +4752,52 @@ func docxResolveEffectiveListLevel(ld *WordListDef, ilvl int) (*WordListLevel, i
 // docxRefreshBlocksListLabels 递归刷新块切片内全部列表段落的ListLabel、FullListLabel、后缀与对齐方式
 // 入参: blks 待刷新块切片, listByID 列表定义映射表, counters 多级计数器表, started 层级启动标记表, updated 刷新段落计数指针
 func docxRefreshBlocksListLabels(blks []WordBlock, listByID map[int]*WordListDef, counters map[int][9]int, started map[int][9]bool, updated *int) {
+	abstractByID := make(map[int]*WordListDef)
+	for _, ld := range listByID {
+		if ld != nil && ld.HasAbstractID && len(ld.Levels) > 0 {
+			if _, exists := abstractByID[ld.AbstractID]; !exists {
+				abstractByID[ld.AbstractID] = ld
+			}
+		}
+	}
+	resolveLvl := func(ld *WordListDef, ilvl int) (*WordListLevel, int, bool) {
+		if ld == nil || ilvl < 0 || ilvl >= 9 {
+			return nil, 1, false
+		}
+		lvl, start, hasOv := docxResolveEffectiveListLevel(ld, ilvl)
+		if lvl == nil && ld.HasAbstractID {
+			if abs := abstractByID[ld.AbstractID]; abs != nil {
+				baseLvl, baseStart, _ := docxResolveEffectiveListLevel(abs, ilvl)
+				if baseLvl != nil {
+					lvl = baseLvl
+					if !hasOv {
+						start = baseStart
+					}
+				}
+			}
+		}
+		return lvl, start, hasOv
+	}
+	absSharesLevel := func(absID int, hasAbs bool, lv int) bool {
+		if !hasAbs || absID < 0 {
+			return false
+		}
+		for _, other := range listByID {
+			if other == nil || !other.HasAbstractID || other.AbstractID != absID {
+				continue
+			}
+			for j := range other.Overrides {
+				ov := &other.Overrides[j]
+				if ov.Level > lv && (ov.StartOverride != nil || ov.LevelDef != nil) {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	counterKey := func(ld *WordListDef, ilvl int) int {
-		_, _, hasOv := docxResolveEffectiveListLevel(ld, ilvl)
-		return docxNumCounterKey(ld.ID, ld.AbstractID, ld.HasAbstractID, hasOv)
+		_, _, hasOv := resolveLvl(ld, ilvl)
+		return docxNumCounterKey(ld.ID, ld.AbstractID, ld.HasAbstractID && absSharesLevel(ld.AbstractID, ld.HasAbstractID, ilvl), hasOv)
 	}
 	for bi := range blks {
 		switch docxNormalizeBlockKind(blks[bi]) {
@@ -3945,7 +4819,7 @@ func docxRefreshBlocksListLabels(blks []WordBlock, listByID map[int]*WordListDef
 				continue
 			}
 			ilvl := max(0, min(p.ListLevel, 8))
-			lvl, start, _ := docxResolveEffectiveListLevel(ld, ilvl)
+			lvl, start, _ := resolveLvl(ld, ilvl)
 			if lvl == nil {
 				continue
 			}
@@ -3960,22 +4834,32 @@ func docxRefreshBlocksListLabels(blks []WordBlock, listByID map[int]*WordListDef
 			}
 			counters[ck] = cnts
 			started[ck] = st
-			for d := ilvl + 1; d < 9; d++ {
-				dLvl, _, _ := docxResolveEffectiveListLevel(ld, d)
-				shouldRestart := true
-				if dLvl != nil && dLvl.RestartLevel != nil {
-					if *dLvl.RestartLevel == 0 || ilvl >= *dLvl.RestartLevel {
-						shouldRestart = false
+			resetSub := func(targetLD *WordListDef) {
+				for d := ilvl + 1; d < 9; d++ {
+					dLvl, _, _ := resolveLvl(targetLD, d)
+					shouldRestart := true
+					if dLvl != nil && dLvl.RestartLevel != nil {
+						if *dLvl.RestartLevel == 0 || ilvl >= *dLvl.RestartLevel {
+							shouldRestart = false
+						}
+					}
+					if shouldRestart {
+						dk := counterKey(targetLD, d)
+						dc := counters[dk]
+						ds := started[dk]
+						ds[d] = false
+						dc[d] = 0
+						counters[dk] = dc
+						started[dk] = ds
 					}
 				}
-				if shouldRestart {
-					dk := counterKey(ld, d)
-					dc := counters[dk]
-					ds := started[dk]
-					ds[d] = false
-					dc[d] = 0
-					counters[dk] = dc
-					started[dk] = ds
+			}
+			resetSub(ld)
+			if ck < 0 && ld.HasAbstractID {
+				for _, other := range listByID {
+					if other != nil && other.ID != ld.ID && other.HasAbstractID && other.AbstractID == ld.AbstractID {
+						resetSub(other)
+					}
 				}
 			}
 			var label, fullLabel string
@@ -3997,7 +4881,7 @@ func docxRefreshBlocksListLabels(blks []WordBlock, listByID map[int]*WordListDef
 					if k < ilvl {
 						hasParentRef = true
 					}
-					kLvl, kStart, _ := docxResolveEffectiveListLevel(ld, k)
+					kLvl, kStart, _ := resolveLvl(ld, k)
 					kk := counterKey(ld, k)
 					kCnts := counters[kk]
 					kSt := started[kk]
@@ -4018,7 +4902,7 @@ func docxRefreshBlocksListLabels(blks []WordBlock, listByID map[int]*WordListDef
 				if ilvl > 0 && !hasParentRef && lvl.Format != "none" {
 					var fb strings.Builder
 					for k := 0; k < ilvl; k++ {
-						kLvl, kStart, _ := docxResolveEffectiveListLevel(ld, k)
+						kLvl, kStart, _ := resolveLvl(ld, k)
 						kk := counterKey(ld, k)
 						kCnts := counters[kk]
 						kSt := started[kk]
@@ -6537,12 +7421,110 @@ func (rg *WordRange) SetText(text string) error {
 			return fmt.Errorf("%w: cell (%d,%d)", ErrOutOfRange, rg.StartRow, rg.StartCol)
 		}
 		if tracked {
+			var firstPara *WordParagraph
+			for bi := range cell.Blocks {
+				if cell.Blocks[bi].Paragraph != nil {
+					firstPara = cell.Blocks[bi].Paragraph
+					break
+				}
+			}
+			if firstPara == nil {
+				for bi := range cell.Blocks {
+					if cell.Blocks[bi].SDT != nil {
+						for sbi := range cell.Blocks[bi].SDT.Blocks {
+							if cell.Blocks[bi].SDT.Blocks[sbi].Paragraph != nil {
+								firstPara = cell.Blocks[bi].SDT.Blocks[sbi].Paragraph
+								break
+							}
+						}
+					}
+					if firstPara != nil {
+						break
+					}
+				}
+			}
+			var baseRun WordRun
+			if firstPara != nil {
+				picked := false
+				for _, r := range firstPara.Runs {
+					if r.Revision != nil && strings.EqualFold(strings.TrimSpace(r.Revision.Type), "del") {
+						continue
+					}
+					baseRun = docxCloneRunTextStyleTemplate(r)
+					picked = true
+					break
+				}
+				if !picked && len(firstPara.Runs) > 0 {
+					baseRun = docxCloneRunTextStyleTemplate(firstPara.Runs[0])
+					picked = true
+				}
+				if !picked && firstPara.MarkRun != nil {
+					baseRun = docxCloneRunTextStyleTemplate(*firstPara.MarkRun)
+				}
+			}
+			canInPlace := len(cell.Blocks) == 1 && cell.Blocks[0].Paragraph != nil && cell.Blocks[0].Paragraph.MathPara == nil
+			if canInPlace {
+				for _, r := range cell.Blocks[0].Paragraph.Runs {
+					if r.SDT != nil {
+						canInPlace = false
+						break
+					}
+				}
+			}
+			if canInPlace {
+				p := cell.Blocks[0].Paragraph
+				delID := nextID
+				nextID++
+				for i := range p.Runs {
+					if p.Runs[i].Revision != nil {
+						rt := strings.ToLower(strings.TrimSpace(p.Runs[i].Revision.Type))
+						if rt == "del" || rt == "movefrom" {
+							continue
+						}
+						p.Runs[i].outerRevisions = append(p.Runs[i].outerRevisions, p.Runs[i].Revision)
+					}
+					p.Runs[i].Revision = &WordRevision{Type: "del", ID: delID, Author: author, Date: date}
+				}
+				if text != "" {
+					insID := nextID
+					nextID++
+					insRun := baseRun
+					insRun.Text = text
+					insRun.Revision = &WordRevision{Type: "ins", ID: insID, Author: author, Date: date}
+					p.Runs = append(p.Runs, insRun)
+				}
+				return nil
+			}
+			var np *WordParagraph
+			if firstPara != nil {
+				np = docxCloneParagraph(firstPara)
+				np.Runs = nil
+				np.MathPara = nil
+				np.Bookmarks = nil
+				np.CommentIDs = nil
+				np.EditableRanges = nil
+				np.Revision = nil
+				np.MarkRun = nil
+			} else {
+				np = &WordParagraph{}
+			}
+			hadBlocks := len(cell.Blocks) > 0
 			for bi := range cell.Blocks {
 				docxMarkBlockRevision(&cell.Blocks[bi], "del", author, date, &nextID)
 			}
-			insID := nextID
-			nextID++
-			np := &WordParagraph{Runs: []WordRun{{Text: text, Revision: &WordRevision{Type: "ins", ID: insID, Author: author, Date: date}}}}
+			if text != "" {
+				insID := nextID
+				nextID++
+				insRun := baseRun
+				insRun.Text = text
+				insRun.Revision = &WordRevision{Type: "ins", ID: insID, Author: author, Date: date}
+				np.Runs = []WordRun{insRun}
+			}
+			if hadBlocks {
+				markID := nextID
+				nextID++
+				np.MarkRun = &WordRun{Revision: &WordRevision{Type: "ins", ID: markID, Author: author, Date: date}}
+			}
 			cell.Blocks = append(cell.Blocks, WordBlock{Kind: "paragraph", Paragraph: np})
 			return nil
 		}
@@ -8564,13 +9546,20 @@ func (d *WordDocument) DeleteTableRow(tbl *WordTable, idx int) error {
 	return nil
 }
 
-// InsertTableCol 在表格指定网格列位置插入新列（开启TrackRevisions时记录tblGridChange与cellIns修订）
+// InsertTableCol 在表格指定网格列位置插入新列（开启TrackRevisions时记录tblGridChange、cellIns、合并格tcPrChange与行网格trPrChange修订）
 // 入参: tbl 目标表格指针, idx 插入位置列索引, widthPt 新列宽度（单位pt）
 // 返回: error 参数或越界错误
 func (d *WordDocument) InsertTableCol(tbl *WordTable, idx int, widthPt float64) error {
 	if d == nil || tbl == nil {
 		return ErrNilArgument
 	}
+	if !d.TrackRevisions {
+		if err := tbl.InsertCol(idx, widthPt); err != nil {
+			return err
+		}
+		d.SDTs = docxCollectAllSDTs(d)
+		return nil
+	}
 	numCols := len(tbl.ColWidths)
 	for _, row := range tbl.Rows {
 		c := row.GridBefore + row.GridAfter
@@ -8581,157 +9570,294 @@ func (d *WordDocument) InsertTableCol(tbl *WordTable, idx int, widthPt float64) 
 			numCols = c
 		}
 	}
+	if idx < 0 || idx > numCols {
+		return fmt.Errorf("%w: col index %d out of range [0,%d]", ErrOutOfRange, idx, numCols)
+	}
+	if widthPt <= 0 {
+		widthPt = 72.0
+	}
 	prevCols := append([]float64(nil), tbl.ColWidths...)
 	if len(prevCols) < numCols {
-		fillW := widthPt
-		if fillW <= 0 {
-			fillW = 72.0
-		}
 		for len(prevCols) < numCols {
-			prevCols = append(prevCols, fillW)
+			prevCols = append(prevCols, widthPt)
 		}
 	}
-	if err := tbl.InsertCol(idx, widthPt); err != nil {
-		return err
-	}
-	if d.TrackRevisions {
-		author, date := docxDefaultRevisionAuthor(d)
-		nextID := docxNextRevisionID(d)
+	author, date := docxDefaultRevisionAuthor(d)
+	nextID := docxNextRevisionID(d)
+	if tbl.GridRevision == nil || len(tbl.GridRevision.PrevGridCols) == 0 {
 		gridID := nextID
 		nextID++
 		tbl.GridRevision = &WordRevision{Type: "tblGridChange", ID: gridID, Author: author, Date: date, PrevGridCols: prevCols}
-		for ri := range tbl.Rows {
-			col := tbl.Rows[ri].GridBefore
-			for ci := range tbl.Rows[ri].Cells {
-				sp := max(tbl.Rows[ri].Cells[ci].ColSpan, 1)
-				if col == idx && sp == 1 {
-					cellID := nextID
-					nextID++
-					tbl.Rows[ri].Cells[ci].CellRevision = &WordRevision{Type: "cellIns", ID: cellID, Author: author, Date: date}
-					break
+	}
+	tbl.ColWidths = append([]float64(nil), prevCols...)
+	tbl.ColWidths = append(tbl.ColWidths, 0)
+	copy(tbl.ColWidths[idx+1:], tbl.ColWidths[idx:])
+	tbl.ColWidths[idx] = widthPt
+	markRowGridChange := func(row *WordTableRow, mutate func()) {
+		var prevRow WordTableRow
+		preservePrev := row.Revision != nil && strings.EqualFold(strings.TrimSpace(row.Revision.Type), "trprchange") && row.Revision.PrevRow != nil
+		keepWholeRowRev := false
+		if row.Revision != nil {
+			rt := strings.ToLower(strings.TrimSpace(row.Revision.Type))
+			if rt == "ins" || rt == "del" || rt == "movefrom" || rt == "moveto" || rt == "tblrowins" || rt == "tblrowdel" {
+				keepWholeRowRev = true
+			}
+		}
+		if preservePrev {
+			prevRow = *docxCloneTableRow(row.Revision.PrevRow)
+			prevRow.Cells = nil
+			prevRow.Revision = nil
+		} else {
+			prevRow = *docxCloneTableRow(row)
+			prevRow.Cells = nil
+			prevRow.Revision = nil
+		}
+		mutate()
+		if !keepWholeRowRev {
+			rowID := nextID
+			nextID++
+			row.Revision = &WordRevision{Type: "trPrChange", ID: rowID, Author: author, Date: date, PrevRow: &prevRow}
+		}
+	}
+	for ri := range tbl.Rows {
+		row := &tbl.Rows[ri]
+		if idx < row.GridBefore {
+			markRowGridChange(row, func() { row.GridBefore++ })
+			continue
+		}
+		col := row.GridBefore
+		inserted := false
+		for ci := range row.Cells {
+			span := max(row.Cells[ci].ColSpan, 1)
+			if col == idx {
+				cellID := nextID
+				nextID++
+				nc := WordTableCell{Width: widthPt, ColSpan: 1, RowSpan: 1, CellRevision: &WordRevision{Type: "cellIns", ID: cellID, Author: author, Date: date}}
+				row.Cells = append(row.Cells, WordTableCell{})
+				copy(row.Cells[ci+1:], row.Cells[ci:])
+				row.Cells[ci] = nc
+				inserted = true
+				break
+			}
+			if col < idx && idx < col+span {
+				var prevCell WordTableCell
+				if row.Cells[ci].Revision != nil && strings.EqualFold(strings.TrimSpace(row.Cells[ci].Revision.Type), "tcprchange") && row.Cells[ci].Revision.PrevCell != nil {
+					prevCell = docxCloneTableCell(*row.Cells[ci].Revision.PrevCell)
+					if prevCell.ColSpan <= 0 {
+						prevCell.ColSpan = span
+					}
+				} else {
+					prevCell = docxCloneTableCell(row.Cells[ci])
+					prevCell.Blocks = nil
+					prevCell.Revision = nil
+					prevCell.CellRevision = nil
+					prevCell.ColSpan = span
 				}
-				col += sp
+				row.Cells[ci].ColSpan = span + 1
+				if row.Cells[ci].Width > 0 {
+					row.Cells[ci].Width += widthPt
+				}
+				cellID := nextID
+				nextID++
+				row.Cells[ci].Revision = &WordRevision{Type: "tcPrChange", ID: cellID, Author: author, Date: date, PrevCell: &prevCell}
+				inserted = true
+				break
+			}
+			col += span
+		}
+		if !inserted {
+			if idx > col && row.GridAfter > 0 {
+				markRowGridChange(row, func() { row.GridAfter++ })
+			} else {
+				cellID := nextID
+				nextID++
+				row.Cells = append(row.Cells, WordTableCell{Width: widthPt, ColSpan: 1, RowSpan: 1, CellRevision: &WordRevision{Type: "cellIns", ID: cellID, Author: author, Date: date}})
 			}
 		}
 	}
+	tbl.sharedHBorders = nil
+	tbl.sharedVBorders = nil
+	docxComputeTableRowSpans(tbl)
 	d.SDTs = docxCollectAllSDTs(d)
 	return nil
 }
 
-// DeleteTableCol 删除表格指定网格列（开启TrackRevisions时记录tblGridChange、收缩列宽并保护跨列合并格未删内容，仅剩单列返回ErrInvalidArgument）
-// 入参: tbl 目标表格指针, idx 待删除列索引
+// DeleteTableCol 删除表格指定网格列（开启TrackRevisions时按未删可见列索引定位、记录tblGridChange并保持现行物理网格与保留cellDel单元格列数一致，仅剩单列返回ErrInvalidArgument）
+// 入参: tbl 目标表格指针, idx 待删除逻辑列索引
 // 返回: error 参数、越界或非法单列删除错误
 func (d *WordDocument) DeleteTableCol(tbl *WordTable, idx int) error {
 	if d == nil || tbl == nil {
 		return ErrNilArgument
 	}
-	numCols := len(tbl.ColWidths)
-	for _, row := range tbl.Rows {
-		c := row.GridBefore + row.GridAfter
-		for _, cell := range row.Cells {
-			c += max(cell.ColSpan, 1)
+	if !d.TrackRevisions {
+		if err := tbl.DeleteCol(idx); err != nil {
+			return err
 		}
-		if c > numCols {
-			numCols = c
-		}
-	}
-	if idx < 0 || idx >= numCols {
-		return fmt.Errorf("%w: col index %d out of range [0,%d)", ErrOutOfRange, idx, numCols)
-	}
-	if numCols <= 1 {
-		return fmt.Errorf("%w: cannot delete the only column", ErrInvalidArgument)
-	}
-	if d.TrackRevisions {
-		author, date := docxDefaultRevisionAuthor(d)
-		nextID := docxNextRevisionID(d)
-		gridID := nextID
-		nextID++
-		prevCols := append([]float64(nil), tbl.ColWidths...)
-		if len(prevCols) < numCols {
-			fillW := 72.0
-			for _, cw := range prevCols {
-				if cw > 0 {
-					fillW = cw
-					break
-				}
-			}
-			for len(prevCols) < numCols {
-				prevCols = append(prevCols, fillW)
-			}
-		}
-		newCols := make([]float64, 0, len(prevCols)-1)
-		newCols = append(newCols, prevCols[:idx]...)
-		newCols = append(newCols, prevCols[idx+1:]...)
-		tbl.ColWidths = newCols
-		tbl.GridRevision = &WordRevision{Type: "tblGridChange", ID: gridID, Author: author, Date: date, PrevGridCols: prevCols}
-		for ri := range tbl.Rows {
-			row := &tbl.Rows[ri]
-			if idx < row.GridBefore {
-				prevRow := *docxCloneTableRow(row)
-				prevRow.Cells = nil
-				prevRow.Revision = nil
-				row.GridBefore--
-				rowID := nextID
-				nextID++
-				row.Revision = &WordRevision{Type: "trPrChange", ID: rowID, Author: author, Date: date, PrevRow: &prevRow}
-				continue
-			}
-			col := row.GridBefore
-			matched := false
-			for ci := range row.Cells {
-				sp := max(row.Cells[ci].ColSpan, 1)
-				if idx >= col && idx < col+sp {
-					matched = true
-					cellID := nextID
-					nextID++
-					if sp > 1 {
-						var prevCell WordTableCell
-						if row.Cells[ci].Revision != nil && strings.EqualFold(row.Cells[ci].Revision.Type, "tcPrChange") && row.Cells[ci].Revision.PrevCell != nil {
-							prevCell = docxCloneTableCell(*row.Cells[ci].Revision.PrevCell)
-							if prevCell.ColSpan < sp {
-								prevCell.ColSpan = sp
-							}
-						} else {
-							prevCell = docxCloneTableCell(row.Cells[ci])
-							prevCell.Blocks = nil
-							prevCell.Revision = nil
-							prevCell.ColSpan = sp
-						}
-						row.Cells[ci].ColSpan = sp - 1
-						if row.Cells[ci].Width > 0 && idx < len(prevCols) && row.Cells[ci].Width > prevCols[idx] {
-							row.Cells[ci].Width -= prevCols[idx]
-						} else {
-							row.Cells[ci].Width = 0
-						}
-						row.Cells[ci].Revision = &WordRevision{Type: "tcPrChange", ID: cellID, Author: author, Date: date, PrevCell: &prevCell}
-					} else {
-						row.Cells[ci].CellRevision = &WordRevision{Type: "cellDel", ID: cellID, Author: author, Date: date}
-						for bi := range row.Cells[ci].Blocks {
-							docxMarkBlockRevision(&row.Cells[ci].Blocks[bi], "del", author, date, &nextID)
-						}
-					}
-					break
-				}
-				col += sp
-			}
-			if !matched && row.GridAfter > 0 {
-				prevRow := *docxCloneTableRow(row)
-				prevRow.Cells = nil
-				prevRow.Revision = nil
-				row.GridAfter--
-				rowID := nextID
-				nextID++
-				row.Revision = &WordRevision{Type: "trPrChange", ID: rowID, Author: author, Date: date, PrevRow: &prevRow}
-			}
-		}
-		tbl.sharedHBorders = nil
-		tbl.sharedVBorders = nil
-		docxComputeTableRowSpans(tbl)
+		d.SDTs = docxCollectAllSDTs(d)
 		return nil
 	}
-	if err := tbl.DeleteCol(idx); err != nil {
-		return err
+	isCellDel := func(c *WordTableCell) bool {
+		return c != nil && c.CellRevision != nil && strings.EqualFold(strings.TrimSpace(c.CellRevision.Type), "celldel")
 	}
+	visCols := 0
+	physCols := len(tbl.ColWidths)
+	if len(tbl.Rows) == 0 {
+		visCols = len(tbl.ColWidths)
+	}
+	for _, row := range tbl.Rows {
+		pc := row.GridBefore + row.GridAfter
+		vc := row.GridBefore + row.GridAfter
+		for ci := range row.Cells {
+			sp := max(row.Cells[ci].ColSpan, 1)
+			pc += sp
+			if !isCellDel(&row.Cells[ci]) {
+				vc += sp
+			}
+		}
+		if pc > physCols {
+			physCols = pc
+		}
+		if vc > visCols {
+			visCols = vc
+		}
+	}
+	if idx < 0 || idx >= visCols {
+		return fmt.Errorf("%w: col index %d out of range [0,%d)", ErrOutOfRange, idx, visCols)
+	}
+	if visCols <= 1 {
+		return fmt.Errorf("%w: cannot delete the only column", ErrInvalidArgument)
+	}
+	author, date := docxDefaultRevisionAuthor(d)
+	nextID := docxNextRevisionID(d)
+	if len(tbl.ColWidths) < physCols {
+		fillW := 72.0
+		for _, cw := range tbl.ColWidths {
+			if cw > 0 {
+				fillW = cw
+				break
+			}
+		}
+		for len(tbl.ColWidths) < physCols {
+			tbl.ColWidths = append(tbl.ColWidths, fillW)
+		}
+	}
+	if tbl.GridRevision == nil || len(tbl.GridRevision.PrevGridCols) == 0 {
+		gridID := nextID
+		nextID++
+		tbl.GridRevision = &WordRevision{Type: "tblGridChange", ID: gridID, Author: author, Date: date, PrevGridCols: append([]float64(nil), tbl.ColWidths...)}
+	}
+	markRowGridChange := func(row *WordTableRow, mutate func()) {
+		var prevRow WordTableRow
+		preservePrev := row.Revision != nil && strings.EqualFold(strings.TrimSpace(row.Revision.Type), "trprchange") && row.Revision.PrevRow != nil
+		keepWholeRowRev := false
+		if row.Revision != nil {
+			rt := strings.ToLower(strings.TrimSpace(row.Revision.Type))
+			if rt == "ins" || rt == "del" || rt == "movefrom" || rt == "moveto" || rt == "tblrowins" || rt == "tblrowdel" {
+				keepWholeRowRev = true
+			}
+		}
+		if preservePrev {
+			prevRow = *docxCloneTableRow(row.Revision.PrevRow)
+			prevRow.Cells = nil
+			prevRow.Revision = nil
+		} else {
+			prevRow = *docxCloneTableRow(row)
+			prevRow.Cells = nil
+			prevRow.Revision = nil
+		}
+		mutate()
+		if !keepWholeRowRev {
+			rowID := nextID
+			nextID++
+			row.Revision = &WordRevision{Type: "trPrChange", ID: rowID, Author: author, Date: date, PrevRow: &prevRow}
+		}
+	}
+	delPhysIdx := -1
+	for ri := range tbl.Rows {
+		row := &tbl.Rows[ri]
+		if idx < row.GridBefore {
+			if delPhysIdx < 0 {
+				delPhysIdx = idx
+			}
+			markRowGridChange(row, func() { row.GridBefore-- })
+			continue
+		}
+		visCol := row.GridBefore
+		physCol := row.GridBefore
+		matched := false
+		for ci := range row.Cells {
+			sp := max(row.Cells[ci].ColSpan, 1)
+			if isCellDel(&row.Cells[ci]) {
+				physCol += sp
+				continue
+			}
+			if idx >= visCol && idx < visCol+sp {
+				matched = true
+				targetPhys := physCol + (idx - visCol)
+				if delPhysIdx < 0 {
+					delPhysIdx = targetPhys
+				}
+				cellID := nextID
+				nextID++
+				if sp > 1 {
+					var prevCell WordTableCell
+					if row.Cells[ci].Revision != nil && strings.EqualFold(strings.TrimSpace(row.Cells[ci].Revision.Type), "tcprchange") && row.Cells[ci].Revision.PrevCell != nil {
+						prevCell = docxCloneTableCell(*row.Cells[ci].Revision.PrevCell)
+						if prevCell.ColSpan <= 0 {
+							prevCell.ColSpan = sp
+						}
+					} else {
+						prevCell = docxCloneTableCell(row.Cells[ci])
+						prevCell.Blocks = nil
+						prevCell.Revision = nil
+						prevCell.CellRevision = nil
+						prevCell.ColSpan = sp
+					}
+					row.Cells[ci].ColSpan = sp - 1
+					if row.Cells[ci].Width > 0 && targetPhys >= 0 && targetPhys < len(tbl.ColWidths) && row.Cells[ci].Width > tbl.ColWidths[targetPhys] {
+						row.Cells[ci].Width -= tbl.ColWidths[targetPhys]
+					} else {
+						row.Cells[ci].Width = 0
+					}
+					row.Cells[ci].Revision = &WordRevision{Type: "tcPrChange", ID: cellID, Author: author, Date: date, PrevCell: &prevCell}
+				} else {
+					row.Cells[ci].CellRevision = &WordRevision{Type: "cellDel", ID: cellID, Author: author, Date: date}
+					for bi := range row.Cells[ci].Blocks {
+						docxMarkBlockRevision(&row.Cells[ci].Blocks[bi], "del", author, date, &nextID)
+					}
+				}
+				break
+			}
+			visCol += sp
+			physCol += sp
+		}
+		if !matched && row.GridAfter > 0 {
+			if delPhysIdx < 0 {
+				delPhysIdx = physCol + (idx - visCol)
+			}
+			markRowGridChange(row, func() { row.GridAfter-- })
+		}
+	}
+	hasAnyCellDel := false
+	maxRowPhys := 0
+	for ri := range tbl.Rows {
+		pc := tbl.Rows[ri].GridBefore + tbl.Rows[ri].GridAfter
+		for ci := range tbl.Rows[ri].Cells {
+			pc += max(tbl.Rows[ri].Cells[ci].ColSpan, 1)
+			if isCellDel(&tbl.Rows[ri].Cells[ci]) {
+				hasAnyCellDel = true
+			}
+		}
+		if pc > maxRowPhys {
+			maxRowPhys = pc
+		}
+	}
+	if !hasAnyCellDel && maxRowPhys < len(tbl.ColWidths) && delPhysIdx >= 0 && delPhysIdx < len(tbl.ColWidths) {
+		tbl.ColWidths = append(tbl.ColWidths[:delPhysIdx], tbl.ColWidths[delPhysIdx+1:]...)
+	}
+	tbl.sharedHBorders = nil
+	tbl.sharedVBorders = nil
+	docxComputeTableRowSpans(tbl)
 	d.SDTs = docxCollectAllSDTs(d)
 	return nil
 }
@@ -9391,7 +10517,7 @@ func (d *WordDocument) ResolveEffectiveStyle(para *WordParagraph, run *WordRun) 
 			dst.Shading = cloneColorPtr(src.Shading)
 		}
 	}
-	mergeR := func(dst, src *WordRun) {
+	mergeR := func(dst, src *WordRun, toggle bool) {
 		if src == nil {
 			return
 		}
@@ -9413,30 +10539,39 @@ func (d *WordDocument) ResolveEffectiveStyle(para *WordParagraph, run *WordRun) 
 		if src.FontSize > 0 {
 			dst.FontSize = src.FontSize
 		}
-		if src.Bold || src.ExplicitBold {
-			dst.Bold = src.Bold
+		if src.FontSizeCS > 0 {
+			dst.FontSizeCS = src.FontSizeCS
 		}
-		if src.Italic || src.ExplicitItalic {
-			dst.Italic = src.Italic
+		applyToggle := func(cur bool, srcVal, srcExplicit bool, dstExp *bool) bool {
+			if !srcVal && !srcExplicit {
+				return cur
+			}
+			if dstExp != nil {
+				*dstExp = true
+			}
+			if toggle && srcVal {
+				return !cur
+			}
+			return srcVal
 		}
+		dst.Bold = applyToggle(dst.Bold, src.Bold, src.ExplicitBold, &dst.ExplicitBold)
+		dst.BoldCS = applyToggle(dst.BoldCS, src.BoldCS, src.ExplicitBoldCS, &dst.ExplicitBoldCS)
+		dst.Italic = applyToggle(dst.Italic, src.Italic, src.ExplicitItalic, &dst.ExplicitItalic)
+		dst.ItalicCS = applyToggle(dst.ItalicCS, src.ItalicCS, src.ExplicitItalicCS, &dst.ExplicitItalicCS)
+		dst.Strikeout = applyToggle(dst.Strikeout, src.Strikeout, src.ExplicitStrikeout, &dst.ExplicitStrikeout)
+		dst.DoubleStrike = applyToggle(dst.DoubleStrike, src.DoubleStrike, src.ExplicitDoubleStrike, &dst.ExplicitDoubleStrike)
+		dst.Caps = applyToggle(dst.Caps, src.Caps, src.ExplicitCaps, &dst.ExplicitCaps)
+		dst.SmallCaps = applyToggle(dst.SmallCaps, src.SmallCaps, src.ExplicitSmallCaps, &dst.ExplicitSmallCaps)
+		dst.Hidden = applyToggle(dst.Hidden, src.Hidden, src.ExplicitHidden, &dst.ExplicitHidden)
+		dst.WebHidden = applyToggle(dst.WebHidden, src.WebHidden, src.ExplicitWebHidden, &dst.ExplicitWebHidden)
+		dst.Shadow = applyToggle(dst.Shadow, src.Shadow, false, nil)
+		dst.Outline = applyToggle(dst.Outline, src.Outline, false, nil)
+		dst.Emboss = applyToggle(dst.Emboss, src.Emboss, src.ExplicitEmboss, &dst.ExplicitEmboss)
+		dst.Imprint = applyToggle(dst.Imprint, src.Imprint, src.ExplicitImprint, &dst.ExplicitImprint)
 		if src.Underline || src.ExplicitUnderline || src.UnderlineStyle != "" {
 			dst.Underline = src.Underline
 			dst.UnderlineStyle = src.UnderlineStyle
-		}
-		if src.Strikeout || src.ExplicitStrikeout {
-			dst.Strikeout = src.Strikeout
-		}
-		if src.DoubleStrike || src.ExplicitDoubleStrike {
-			dst.DoubleStrike = src.DoubleStrike
-		}
-		if src.Caps || src.ExplicitCaps {
-			dst.Caps = src.Caps
-		}
-		if src.SmallCaps || src.ExplicitSmallCaps {
-			dst.SmallCaps = src.SmallCaps
-		}
-		if src.Hidden || src.ExplicitHidden {
-			dst.Hidden = src.Hidden
+			dst.ExplicitUnderline = true
 		}
 		if src.Color.A > 0 || src.ColorAuto {
 			dst.Color = src.Color
@@ -9459,7 +10594,7 @@ func (d *WordDocument) ResolveEffectiveStyle(para *WordParagraph, run *WordRun) 
 	}
 	if d != nil && d.DocDefaults != nil {
 		mergeP(&res.Paragraph, d.DocDefaults.Paragraph)
-		mergeR(&res.Run, d.DocDefaults.Run)
+		mergeR(&res.Run, d.DocDefaults.Run, false)
 	}
 	collectChain := func(startID string) []*WordStyleDef {
 		if d == nil || strings.TrimSpace(startID) == "" {
@@ -9490,23 +10625,39 @@ func (d *WordDocument) ResolveEffectiveStyle(para *WordParagraph, run *WordRun) 
 			pStyleID = defP.ID
 		}
 	}
+	var psR WordRun
+	hasPsR := false
 	for _, st := range collectChain(pStyleID) {
 		res.Chain = append(res.Chain, st.ID)
 		mergeP(&res.Paragraph, st.Paragraph)
-		mergeR(&res.Run, st.Run)
+		if st.Run != nil {
+			hasPsR = true
+			mergeR(&psR, st.Run, false)
+		}
+	}
+	if hasPsR {
+		mergeR(&res.Run, &psR, true)
 	}
 	if para != nil {
 		mergeP(&res.Paragraph, para)
 		res.Paragraph.StyleID = para.StyleID
 	}
 	if run != nil && strings.TrimSpace(run.StyleID) != "" {
+		var csR WordRun
+		hasCsR := false
 		for _, st := range collectChain(run.StyleID) {
 			res.Chain = append(res.Chain, st.ID)
-			mergeR(&res.Run, st.Run)
+			if st.Run != nil {
+				hasCsR = true
+				mergeR(&csR, st.Run, false)
+			}
+		}
+		if hasCsR {
+			mergeR(&res.Run, &csR, true)
 		}
 	}
 	if run != nil {
-		mergeR(&res.Run, run)
+		mergeR(&res.Run, run, false)
 		res.Run.StyleID = run.StyleID
 	}
 	return res
@@ -9702,6 +10853,85 @@ func (d *WordDocument) DeleteSDT(tag string, keepContent bool) int {
 		}
 		return flat
 	}
+	var markMatchingSDTsInBlocks func(blks []WordBlock)
+	var markMatchingSDTsInRuns func(runs []WordRun)
+	var markMatchingSDTChain func(s *WordSDT)
+	markMatchingSDTChain = func(s *WordSDT) {
+		seen := make(map[*WordSDT]bool)
+		for cur := s; cur != nil && !seen[cur]; cur = cur.OuterSDT {
+			seen[cur] = true
+			if strings.EqualFold(strings.TrimSpace(cur.Tag), want) {
+				countedChain[cur] = true
+			}
+		}
+	}
+	markMatchingSDTsInRuns = func(runs []WordRun) {
+		for i := range runs {
+			if runs[i].SDT != nil {
+				markMatchingSDTChain(runs[i].SDT)
+				markMatchingSDTsInRuns(runs[i].SDT.Runs)
+				markMatchingSDTsInBlocks(runs[i].SDT.Blocks)
+			}
+			if runs[i].Shape != nil {
+				var walkSh func(sh *WordShape)
+				walkSh = func(sh *WordShape) {
+					if sh == nil {
+						return
+					}
+					markMatchingSDTsInBlocks(sh.Blocks)
+					for _, ch := range sh.Children {
+						walkSh(ch)
+					}
+				}
+				walkSh(runs[i].Shape)
+			}
+			if runs[i].VML != nil {
+				for _, vblks := range runs[i].VML.textBoxes {
+					markMatchingSDTsInBlocks(vblks)
+				}
+			}
+			if runs[i].Ruby != nil {
+				markMatchingSDTsInRuns(runs[i].Ruby.Base)
+				markMatchingSDTsInRuns(runs[i].Ruby.RubyText)
+			}
+			if len(runs[i].IfTrueRuns) > 0 {
+				markMatchingSDTsInRuns(runs[i].IfTrueRuns)
+			}
+			if len(runs[i].IfFalseRuns) > 0 {
+				markMatchingSDTsInRuns(runs[i].IfFalseRuns)
+			}
+		}
+	}
+	markMatchingSDTsInBlocks = func(blks []WordBlock) {
+		for i := range blks {
+			switch docxNormalizeBlockKind(blks[i]) {
+			case "sdt":
+				if blks[i].SDT != nil {
+					markMatchingSDTChain(blks[i].SDT)
+					markMatchingSDTsInBlocks(blks[i].SDT.Blocks)
+					markMatchingSDTsInRuns(blks[i].SDT.Runs)
+				}
+			case "paragraph":
+				if blks[i].Paragraph != nil {
+					markMatchingSDTsInRuns(blks[i].Paragraph.Runs)
+				}
+			case "table":
+				if blks[i].Table != nil {
+					for ri := range blks[i].Table.Rows {
+						markMatchingSDTChain(blks[i].Table.Rows[ri].SDT)
+						for ci := range blks[i].Table.Rows[ri].Cells {
+							markMatchingSDTChain(blks[i].Table.Rows[ri].Cells[ci].SDT)
+							markMatchingSDTsInBlocks(blks[i].Table.Rows[ri].Cells[ci].Blocks)
+						}
+					}
+				}
+			case "altChunk":
+				if blks[i].AltChunk != nil {
+					markMatchingSDTsInBlocks(blks[i].AltChunk.Blocks)
+				}
+			}
+		}
+	}
 	processShape = func(sh *WordShape) {
 		if sh == nil {
 			return
@@ -9728,6 +10958,16 @@ func (d *WordDocument) DeleteSDT(tag string, keepContent bool) int {
 							continue
 						}
 						keptEmptyOuter[newSDT] = true
+						oldRuns := newSDT.Runs
+						oldBlocks := newSDT.Blocks
+						newSDT.Runs = nil
+						newSDT.Blocks = nil
+						if len(oldRuns) > 0 {
+							_ = processRuns(oldRuns)
+						}
+						if len(oldBlocks) > 0 {
+							_ = processBlocks(oldBlocks)
+						}
 						r.SDT = newSDT
 						out = append(out, r)
 						continue
@@ -9793,6 +11033,16 @@ func (d *WordDocument) DeleteSDT(tag string, keepContent bool) int {
 								continue
 							}
 							keptEmptyOuter[newSDT] = true
+							oldBlocks := newSDT.Blocks
+							oldRuns := newSDT.Runs
+							newSDT.Blocks = nil
+							newSDT.Runs = nil
+							if len(oldBlocks) > 0 {
+								_ = processBlocks(oldBlocks)
+							}
+							if len(oldRuns) > 0 {
+								_ = processRuns(oldRuns)
+							}
 							blk.SDT = newSDT
 							out = append(out, blk)
 							continue
@@ -9887,6 +11137,7 @@ func (d *WordDocument) DeleteSDT(tag string, keepContent bool) int {
 											nc.VMergeContinue = false
 											if !docxBlocksHasEffectiveContent(nc.Blocks) && docxBlocksHasEffectiveContent(c.Blocks) {
 												nc.Blocks = docxCloneBlocks(c.Blocks)
+												markMatchingSDTsInBlocks(nc.Blocks)
 											}
 											if nc.Shading == nil && c.Shading != nil {
 												nc.Shading = cloneColorPtr(c.Shading)

@@ -17,6 +17,7 @@ package font
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/binary"
 	"encoding/xml"
 	"fmt"
@@ -112,6 +113,7 @@ type ColorGlyphMetrics struct {
 	OriginY      float64
 	HasMetrics   bool
 	IsOriginOnly bool
+	DrawOutlines bool
 }
 
 // colrBaseRecord 保存COLR v0有序基准字形图层索引记录
@@ -187,11 +189,12 @@ type cbdtStrike struct {
 	numSubTbl int
 }
 
-// sbixStrike 保存sbix单个字号档位的原始切片与字形偏移起始位置
+// sbixStrike 保存sbix单个字号档位的原始切片、字形偏移起始位置与轮廓叠加绘制标志
 type sbixStrike struct {
-	ppem      int
-	raw       []byte
-	numGlyphs int
+	ppem         int
+	raw          []byte
+	numGlyphs    int
+	drawOutlines bool
 }
 
 // svgDocRecord 保存SVG表单个文档覆盖的字形编号闭区间及数据位置
@@ -770,13 +773,15 @@ func parseCBLCAndCBDT(cblc, cbdt []byte) []cbdtStrike {
 	return strikes
 }
 
-// parseSBIXTable 解析Apple sbix彩色位图字体表的所有字号档位
+// parseSBIXTable 解析Apple sbix彩色位图字体表的flags与所有有效字号档位并过滤ppem为0的异常档位
 // 入参: sbix sbix表原始字节切片, numGlyphs 字形总数
 // 返回: []sbixStrike 解析后的字号档位列表
 func parseSBIXTable(sbix []byte, numGlyphs int) []sbixStrike {
 	if len(sbix) < 8 {
 		return nil
 	}
+	flags := binary.BigEndian.Uint16(sbix[2:4])
+	drawOutlines := flags&0x0002 != 0
 	numStrikesU := binary.BigEndian.Uint32(sbix[4:8])
 	if numStrikesU == 0 || numStrikesU > 64 || uint64(8)+uint64(numStrikesU)*4 > uint64(len(sbix)) {
 		return nil
@@ -790,6 +795,9 @@ func parseSBIXTable(sbix []byte, numGlyphs int) []sbixStrike {
 		}
 		raw := sbix[sOff:]
 		ppem := int(binary.BigEndian.Uint16(raw[0:2]))
+		if ppem <= 0 {
+			continue
+		}
 		ng := numGlyphs
 		if ng <= 0 {
 			ng = (len(raw)-4)/4 - 1
@@ -797,7 +805,7 @@ func parseSBIXTable(sbix []byte, numGlyphs int) []sbixStrike {
 		if ng <= 0 || uint64(4)+uint64(ng+1)*4 > uint64(len(raw)) {
 			continue
 		}
-		strikes = append(strikes, sbixStrike{ppem: ppem, raw: raw, numGlyphs: ng})
+		strikes = append(strikes, sbixStrike{ppem: ppem, raw: raw, numGlyphs: ng, drawOutlines: drawOutlines})
 	}
 	return strikes
 }
@@ -2018,25 +2026,51 @@ func (st *colrV1EvalState) buildBrushLayer(glyphID uint16, glyphMat [6]float64, 
 		}
 		rcx := float64(int16(binary.BigEndian.Uint16(paint[4:6])))
 		rcy := float64(int16(binary.BigEndian.Uint16(paint[6:8])))
-		sa := readF2Dot14(paint[8:10]) * 180.0
-		ea := readF2Dot14(paint[10:12]) * 180.0
+		sa := readF2Dot14(paint[8:10]) * math.Pi
+		ea := readF2Dot14(paint[10:12]) * math.Pi
 		if paint[0] == 9 && len(st.varCoords) > 0 {
 			vb := binary.BigEndian.Uint32(paint[12:16])
 			if vb != 0xFFFFFFFF {
 				rcx += st.colr.varDelta(vb, st.varCoords)
 				rcy += st.colr.varDelta(vb+1, st.varCoords)
-				sa += st.colr.varF2Dot14Delta(vb+2, st.varCoords) * 180.0
-				ea += st.colr.varF2Dot14Delta(vb+3, st.varCoords) * 180.0
+				sa += st.colr.varF2Dot14Delta(vb+2, st.varCoords) * math.Pi
+				ea += st.colr.varF2Dot14Delta(vb+3, st.varCoords) * math.Pi
 			}
 		}
 		cx, cy := colrTransformPt(paintMat, rcx, rcy)
 		span := ea - sa
+		a0 := sa + span*minT
+		a1 := sa + span*maxT
+		det := paintMat[0]*paintMat[3] - paintMat[1]*paintMat[2]
+		rot := 0.0
+		if paintMat[0] != 0 || paintMat[1] != 0 {
+			rot = math.Atan2(paintMat[1], paintMat[0])
+		}
+		if det < 0 {
+			a0 = rot - a0
+			a1 = rot - a1
+		} else {
+			a0 += rot
+			a1 += rot
+		}
+		if a0 > a1 || (a0 == a1 && det < 0) {
+			a0, a1 = a1, a0
+			for i, j := 0, len(stops)-1; i <= j; i, j = i+1, j-1 {
+				if i == j {
+					stops[i].Offset = 1 - stops[i].Offset
+				} else {
+					stops[i], stops[j] = stops[j], stops[i]
+					stops[i].Offset = 1 - stops[i].Offset
+					stops[j].Offset = 1 - stops[j].Offset
+				}
+			}
+		}
 		layer.PaintKind = ColorPaintSweepGradient
 		layer.Extend = ext
 		layer.Stops = stops
 		layer.X0, layer.Y0 = cx*invUPM, cy*invUPM
-		layer.StartAngle = sa + span*minT
-		layer.EndAngle = sa + span*maxT
+		layer.StartAngle = a0
+		layer.EndAngle = a1
 		return layer, true
 	}
 	return ColorGlyphLayer{}, false
@@ -2286,7 +2320,17 @@ func (c *sfntColor) bitmap(gid uint16, ppem int) ([]byte, string, bool) {
 // 入参: gid 字形编号, ppem 目标像素字号
 // 返回: []byte 位图或SVG载荷字节, string 格式名称, ColorGlyphMetrics 真实绘制度量, bool 是否命中
 func (c *sfntColor) bitmapWithMetrics(gid uint16, ppem int) ([]byte, string, ColorGlyphMetrics, bool) {
+	return c.bitmapWithMetricsContext(context.Background(), gid, ppem, 0, 0)
+}
+
+// bitmapWithMetricsContext 携带取消上下文与图像探测限额按目标ppem查询SVG、CBDT/CBLC或sbix彩色字形载荷及真实绘制度量
+// 入参: ctx 取消上下文, gid 字形编号, ppem 目标像素字号, maxPixels 图像探测像素上限, maxMemoryBytes 图像探测内存上限
+// 返回: []byte 位图或SVG载荷字节, string 格式名称, ColorGlyphMetrics 真实绘制度量, bool 是否命中
+func (c *sfntColor) bitmapWithMetricsContext(ctx context.Context, gid uint16, ppem int, maxPixels, maxMemoryBytes int64) ([]byte, string, ColorGlyphMetrics, bool) {
 	if c == nil {
+		return nil, "", ColorGlyphMetrics{}, false
+	}
+	if ctx != nil && ctx.Err() != nil {
 		return nil, "", ColorGlyphMetrics{}, false
 	}
 	if len(c.svgDocs) > 0 {
@@ -2313,15 +2357,21 @@ func (c *sfntColor) bitmapWithMetrics(gid uint16, ppem int) ([]byte, string, Col
 	if len(c.sbixStrikes) > 0 {
 		best := pickBestStrikeIndex(len(c.sbixStrikes), func(i int) int { return c.sbixStrikes[i].ppem }, ppem)
 		if best >= 0 {
-			if data, format, m, ok := c.sbixStrikes[best].lookup(gid, 0); ok {
+			if data, format, m, ok := c.sbixStrikes[best].lookupWithLimits(ctx, gid, 0, maxPixels, maxMemoryBytes); ok {
 				return data, format, m, true
+			}
+			if ctx != nil && ctx.Err() != nil {
+				return nil, "", ColorGlyphMetrics{}, false
 			}
 		}
 		for i := range c.sbixStrikes {
 			if i == best {
 				continue
 			}
-			if data, format, m, ok := c.sbixStrikes[i].lookup(gid, 0); ok {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, "", ColorGlyphMetrics{}, false
+			}
+			if data, format, m, ok := c.sbixStrikes[i].lookupWithLimits(ctx, gid, 0, maxPixels, maxMemoryBytes); ok {
 				return data, format, m, true
 			}
 		}
@@ -2503,7 +2553,14 @@ func (s *cbdtStrike) lookup(gid uint16) ([]byte, ColorGlyphMetrics, bool) {
 // 入参: gid 字形编号, depth dupe引用递归深度
 // 返回: []byte 位图载荷字节切片, string 图像格式名, ColorGlyphMetrics 原点与尺寸度量, bool 是否命中
 func (s *sbixStrike) lookup(gid uint16, depth int) ([]byte, string, ColorGlyphMetrics, bool) {
-	if depth > sbixMaxDupeDepth || int(gid) >= s.numGlyphs {
+	return s.lookupWithLimits(context.Background(), gid, depth, 0, 0)
+}
+
+// lookupWithLimits 携带取消上下文与限额在单个sbix档位中查找并提取内嵌位图数据、格式名及originOffset度量
+// 入参: ctx 取消上下文, gid 字形编号, depth dupe引用递归深度, maxPixels 图像探测像素上限, maxMemoryBytes 图像探测内存上限
+// 返回: []byte 位图载荷字节切片, string 图像格式名, ColorGlyphMetrics 原点与尺寸度量, bool 是否命中
+func (s *sbixStrike) lookupWithLimits(ctx context.Context, gid uint16, depth int, maxPixels, maxMemoryBytes int64) ([]byte, string, ColorGlyphMetrics, bool) {
+	if (ctx != nil && ctx.Err() != nil) || depth > sbixMaxDupeDepth || int(gid) >= s.numGlyphs {
 		return nil, "", ColorGlyphMetrics{}, false
 	}
 	off := uint64(binary.BigEndian.Uint32(s.raw[4+int(gid)*4:]))
@@ -2524,7 +2581,7 @@ func (s *sbixStrike) lookup(gid uint16, depth int) ([]byte, string, ColorGlyphMe
 		if refGID == gid {
 			return nil, "", ColorGlyphMetrics{}, false
 		}
-		return s.lookup(refGID, depth+1)
+		return s.lookupWithLimits(ctx, refGID, depth+1, maxPixels, maxMemoryBytes)
 	}
 	if len(payload) == 0 {
 		return nil, "", ColorGlyphMetrics{}, false
@@ -2536,16 +2593,19 @@ func (s *sbixStrike) lookup(gid uint16, depth int) ([]byte, string, ColorGlyphMe
 			OriginX:      origX,
 			OriginY:      origY,
 			IsOriginOnly: true,
+			DrawOutlines: s.drawOutlines,
 		}
 		if s.ppem > 0 {
 			if w, h, ok := parsePNGDimensions(payload); ok {
 				m.Width = float64(w)
 				m.Height = float64(h)
 				m.HasMetrics = true
-			} else if info, err := baseimg.Probe(payload); err == nil && info.Width > 0 && info.Height > 0 {
+			} else if info, err := baseimg.ProbeWithLimits(ctx, payload, maxPixels, maxMemoryBytes); err == nil && info.Width > 0 && info.Height > 0 {
 				m.Width = float64(info.Width)
 				m.Height = float64(info.Height)
 				m.HasMetrics = true
+			} else if ctx != nil && ctx.Err() != nil {
+				return nil, "", ColorGlyphMetrics{}, false
 			}
 		}
 		return payload, gtype, m, true

@@ -7324,7 +7324,6 @@ func docxBindCustomNSForMathXML(raw []byte, bindings []xmlNSBinding) []byte {
 	rootStart := -1
 	rootEnd := -1
 	rootSelf := false
-	rootNoPfx := false
 	declared := make(map[string]bool)
 	usedPfx := make(map[string]bool)
 	var usedOrder []string
@@ -7350,7 +7349,6 @@ func docxBindCustomNSForMathXML(raw []byte, bindings []xmlNSBinding) []byte {
 			rootStart = sc.tagStart
 			rootEnd = sc.pos
 			rootSelf = sc.kind == xmlSelfClose
-			rootNoPfx = bytes.IndexByte(sc.rawName, ':') < 0
 			for _, a := range sc.attrs {
 				if bytes.Equal(a.name, []byte("xmlns")) {
 					declared[""] = true
@@ -7396,7 +7394,7 @@ func docxBindCustomNSForMathXML(raw []byte, bindings []xmlNSBinding) []byte {
 		"w16cex": docxNSW16CEX,
 	}
 	var add bytes.Buffer
-	if rootNoPfx && !declared[""] {
+	if !declared[""] {
 		if uri := active[""]; uri != "" {
 			add.WriteString(` xmlns="`)
 			writeXMLEscaped(&add, uri)
@@ -10440,21 +10438,6 @@ func docxProcessBlocksRevisionsMatch(blocks []WordBlock, accept bool, match func
 				}
 				tbl.Revision = nil
 			}
-			gridShrunk := false
-			if tbl.GridRevision != nil && (match == nil || match(tbl.GridRevision)) {
-				count += docxRecordRevHit(tbl.GridRevision, seen)
-				if accept && len(tbl.ColWidths) > 0 && len(tbl.GridRevision.PrevGridCols) > len(tbl.ColWidths) {
-					gridShrunk = true
-				}
-				if !accept && len(tbl.GridRevision.PrevGridCols) > 0 {
-					if len(tbl.GridRevision.PrevGridCols) < len(tbl.ColWidths) {
-						gridShrunk = true
-					}
-					tbl.ColWidths = append([]float64(nil), tbl.GridRevision.PrevGridCols...)
-				}
-				tbl.GridRevision = nil
-			}
-			targetCols := len(tbl.ColWidths)
 			rowDeleted := make([]bool, len(tbl.Rows))
 			for ri := range tbl.Rows {
 				rev := tbl.Rows[ri].Revision
@@ -10468,6 +10451,123 @@ func docxProcessBlocksRevisionsMatch(blocks []WordBlock, accept bool, match func
 					}
 				}
 			}
+			gridShrunk := false
+			gridShrinkDelta := 0
+			if tbl.GridRevision != nil && (match == nil || match(tbl.GridRevision)) {
+				count += docxRecordRevHit(tbl.GridRevision, seen)
+				prevGrid := tbl.GridRevision.PrevGridCols
+				if accept && len(tbl.ColWidths) > 0 {
+					if len(prevGrid) > len(tbl.ColWidths) {
+						gridShrunk = true
+						gridShrinkDelta = len(prevGrid) - len(tbl.ColWidths)
+					} else {
+						curCols := len(tbl.ColWidths)
+						maxPhys := 0
+						afterMax := 0
+						rowPhys := make([]int, len(tbl.Rows))
+						for ri := range tbl.Rows {
+							if rowDeleted[ri] {
+								continue
+							}
+							r := &tbl.Rows[ri]
+							pCols := r.GridBefore + r.GridAfter
+							aCols := r.GridBefore + r.GridAfter
+							remCellCnt := 0
+							for ci := range r.Cells {
+								sp := max(r.Cells[ci].ColSpan, 1)
+								pCols += sp
+								crev := r.Cells[ci].CellRevision
+								isDel := crev != nil && (match == nil || match(crev)) && strings.EqualFold(strings.TrimSpace(crev.Type), "celldel")
+								if !isDel {
+									aCols += sp
+									remCellCnt++
+								}
+							}
+							rowPhys[ri] = pCols
+							if pCols > maxPhys {
+								maxPhys = pCols
+							}
+							if len(r.Cells) == 0 || remCellCnt > 0 {
+								if aCols > afterMax {
+									afterMax = aCols
+								}
+							}
+						}
+						if afterMax > 0 && afterMax < curCols {
+							needDrop := curCols - afterMax
+							delHitsMax := make([]int, curCols)
+							delHitsAll := make([]int, curCols)
+							for ri := range tbl.Rows {
+								if rowDeleted[ri] {
+									continue
+								}
+								r := &tbl.Rows[ri]
+								pc := r.GridBefore
+								for ci := range r.Cells {
+									sp := max(r.Cells[ci].ColSpan, 1)
+									crev := r.Cells[ci].CellRevision
+									if crev != nil && (match == nil || match(crev)) && strings.EqualFold(strings.TrimSpace(crev.Type), "celldel") {
+										for k := 0; k < sp && pc+k < curCols; k++ {
+											delHitsAll[pc+k]++
+											if rowPhys[ri] == maxPhys {
+												delHitsMax[pc+k]++
+											}
+										}
+									}
+									pc += sp
+								}
+							}
+							dropMask := make([]bool, curCols)
+							dropped := 0
+							pickCols := func(hits []int) {
+								for dropped < needDrop {
+									bestIdx := -1
+									bestHit := 0
+									for c := 0; c < curCols; c++ {
+										if !dropMask[c] && hits[c] > bestHit {
+											bestHit = hits[c]
+											bestIdx = c
+										}
+									}
+									if bestIdx < 0 {
+										break
+									}
+									dropMask[bestIdx] = true
+									dropped++
+								}
+							}
+							pickCols(delHitsMax)
+							pickCols(delHitsAll)
+							for c := curCols - 1; c >= 0 && dropped < needDrop; c-- {
+								if !dropMask[c] {
+									dropMask[c] = true
+									dropped++
+								}
+							}
+							if dropped > 0 {
+								nextWidths := make([]float64, 0, curCols-dropped)
+								for c := 0; c < curCols; c++ {
+									if !dropMask[c] {
+										nextWidths = append(nextWidths, tbl.ColWidths[c])
+									}
+								}
+								tbl.ColWidths = nextWidths
+								gridShrunk = true
+								gridShrinkDelta = dropped
+							}
+						}
+					}
+				}
+				if !accept && len(prevGrid) > 0 {
+					if len(prevGrid) < len(tbl.ColWidths) {
+						gridShrunk = true
+						gridShrinkDelta = len(tbl.ColWidths) - len(prevGrid)
+					}
+					tbl.ColWidths = append([]float64(nil), prevGrid...)
+				}
+				tbl.GridRevision = nil
+			}
+			targetCols := len(tbl.ColWidths)
 			for ri := range tbl.Rows {
 				if !rowDeleted[ri] {
 					continue
@@ -10547,6 +10647,7 @@ func docxProcessBlocksRevisionsMatch(blocks []WordBlock, accept bool, match func
 						remCols += max(row.Cells[ci].ColSpan, 1)
 					}
 				}
+				rowShrinkBudget := gridShrinkDelta
 				for ci := range row.Cells {
 					cell := row.Cells[ci]
 					if cellRemoved[ci] {
@@ -10568,12 +10669,15 @@ func docxProcessBlocksRevisionsMatch(blocks []WordBlock, accept bool, match func
 						}
 						padSpan := removedSpan
 						if gridShrunk {
+							absorbed := min(removedSpan, rowShrinkBudget)
+							rowShrinkBudget -= absorbed
+							padSpan = removedSpan - absorbed
 							if remCols >= targetCols {
 								padSpan = 0
-							} else {
-								padSpan = min(removedSpan, targetCols-remCols)
-								remCols += padSpan
+							} else if padSpan > targetCols-remCols {
+								padSpan = targetCols - remCols
 							}
+							remCols += padSpan
 						}
 						if padSpan > 0 {
 							if len(keptCells) == 0 {
@@ -14258,10 +14362,13 @@ func docxCloneAltChunk(ac *WordAltChunk) *WordAltChunk {
 	return &cp
 }
 
-// docxNumCounterKey 返回指定编号实例的独立计数槽键（不同numId独立维护计数器）
-// 入参: numID 编号实例标识, abstractID 抽象编号标识, hasAbstract 是否关联抽象编号, hasOverride 当前层级是否存在覆盖
+// docxNumCounterKey 返回指定编号实例层级的计数槽键（共享抽象编号且当前层级未被覆盖时返回负向共享槽键，否则返回独立numId槽键）
+// 入参: numID 编号实例标识, abstractID 抽象编号标识, hasAbstract 是否共享抽象编号计数域, hasOverride 当前层级是否存在覆盖
 // 返回: int 计数器槽位键
 func docxNumCounterKey(numID, abstractID int, hasAbstract, hasOverride bool) int {
+	if hasAbstract && !hasOverride && abstractID >= 0 {
+		return -(abstractID + 1)
+	}
 	return numID
 }
 
@@ -14365,27 +14472,35 @@ func resolveDocumentForLayout(d *WordDocument) *WordDocument {
 		if src.FontSize > 0 {
 			dst.FontSize = src.FontSize
 		}
-		applyToggle := func(cur bool, srcVal, srcExplicit bool) bool {
+		if src.FontSizeCS > 0 {
+			dst.FontSizeCS = src.FontSizeCS
+		}
+		applyToggle := func(cur bool, srcVal, srcExplicit bool, dstExp *bool) bool {
 			if !srcVal && !srcExplicit {
 				return cur
+			}
+			if dstExp != nil {
+				*dstExp = true
 			}
 			if toggle && srcVal {
 				return !cur
 			}
 			return srcVal
 		}
-		dst.Bold = applyToggle(dst.Bold, src.Bold, src.ExplicitBold)
-		dst.Italic = applyToggle(dst.Italic, src.Italic, src.ExplicitItalic)
-		dst.Strikeout = applyToggle(dst.Strikeout, src.Strikeout, src.ExplicitStrikeout)
-		dst.DoubleStrike = applyToggle(dst.DoubleStrike, src.DoubleStrike, src.ExplicitDoubleStrike)
-		dst.Caps = applyToggle(dst.Caps, src.Caps, src.ExplicitCaps)
-		dst.SmallCaps = applyToggle(dst.SmallCaps, src.SmallCaps, src.ExplicitSmallCaps)
-		dst.Hidden = applyToggle(dst.Hidden, src.Hidden, src.ExplicitHidden)
-		dst.WebHidden = applyToggle(dst.WebHidden, src.WebHidden, src.ExplicitWebHidden)
-		dst.Shadow = applyToggle(dst.Shadow, src.Shadow, false)
-		dst.Outline = applyToggle(dst.Outline, src.Outline, false)
-		dst.Emboss = applyToggle(dst.Emboss, src.Emboss, src.ExplicitEmboss)
-		dst.Imprint = applyToggle(dst.Imprint, src.Imprint, src.ExplicitImprint)
+		dst.Bold = applyToggle(dst.Bold, src.Bold, src.ExplicitBold, &dst.ExplicitBold)
+		dst.BoldCS = applyToggle(dst.BoldCS, src.BoldCS, src.ExplicitBoldCS, &dst.ExplicitBoldCS)
+		dst.Italic = applyToggle(dst.Italic, src.Italic, src.ExplicitItalic, &dst.ExplicitItalic)
+		dst.ItalicCS = applyToggle(dst.ItalicCS, src.ItalicCS, src.ExplicitItalicCS, &dst.ExplicitItalicCS)
+		dst.Strikeout = applyToggle(dst.Strikeout, src.Strikeout, src.ExplicitStrikeout, &dst.ExplicitStrikeout)
+		dst.DoubleStrike = applyToggle(dst.DoubleStrike, src.DoubleStrike, src.ExplicitDoubleStrike, &dst.ExplicitDoubleStrike)
+		dst.Caps = applyToggle(dst.Caps, src.Caps, src.ExplicitCaps, &dst.ExplicitCaps)
+		dst.SmallCaps = applyToggle(dst.SmallCaps, src.SmallCaps, src.ExplicitSmallCaps, &dst.ExplicitSmallCaps)
+		dst.Hidden = applyToggle(dst.Hidden, src.Hidden, src.ExplicitHidden, &dst.ExplicitHidden)
+		dst.WebHidden = applyToggle(dst.WebHidden, src.WebHidden, src.ExplicitWebHidden, &dst.ExplicitWebHidden)
+		dst.Shadow = applyToggle(dst.Shadow, src.Shadow, false, nil)
+		dst.Outline = applyToggle(dst.Outline, src.Outline, false, nil)
+		dst.Emboss = applyToggle(dst.Emboss, src.Emboss, src.ExplicitEmboss, &dst.ExplicitEmboss)
+		dst.Imprint = applyToggle(dst.Imprint, src.Imprint, src.ExplicitImprint, &dst.ExplicitImprint)
 		if src.Underline || src.ExplicitUnderline {
 			dst.Underline = src.Underline
 			if src.UnderlineStyle != "" {
@@ -14454,8 +14569,11 @@ func resolveDocumentForLayout(d *WordDocument) *WordDocument {
 		dst.FontEastAsia = base.FontEastAsia
 		dst.FontCS = base.FontCS
 		dst.FontSize = base.FontSize
+		dst.FontSizeCS = base.FontSizeCS
 		dst.Bold = base.Bold
+		dst.BoldCS = base.BoldCS
 		dst.Italic = base.Italic
+		dst.ItalicCS = base.ItalicCS
 		dst.Underline = base.Underline
 		dst.UnderlineStyle = base.UnderlineStyle
 		dst.UnderlineColor = base.UnderlineColor
@@ -14643,12 +14761,33 @@ func resolveDocumentForLayout(d *WordDocument) *WordDocument {
 			started:  make(map[int][9]bool),
 		}
 	}
+	absSharesLevel := func(absID int, hasAbs bool, lv int) bool {
+		if !hasAbs || absID < 0 {
+			return false
+		}
+		for i := range out.Lists {
+			ld := &out.Lists[i]
+			if !ld.HasAbstractID || ld.AbstractID != absID {
+				continue
+			}
+			for j := range ld.Overrides {
+				ov := &ld.Overrides[j]
+				if ov.Level > lv && (ov.StartOverride != nil || ov.LevelDef != nil) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	memCounterKey := func(numID, absID int, hasAbs, hasOv bool, lv int) int {
+		return docxNumCounterKey(numID, absID, hasAbs && absSharesLevel(absID, hasAbs, lv), hasOv)
+	}
 	advanceMemList := func(st *memListState, numID, ilvl int) (string, string, string, string, *WordListLevel, *WordImage) {
 		lvl, start, absID, hasAbs, hasOv := resolveListLevel(numID, ilvl)
 		if lvl == nil {
 			return "", "", "", "", nil, nil
 		}
-		ck := docxNumCounterKey(numID, absID, hasAbs, hasOv)
+		ck := memCounterKey(numID, absID, hasAbs, hasOv, ilvl)
 		cnts := st.counters[ck]
 		started := st.started[ck]
 		if !started[ilvl] {
@@ -14659,23 +14798,33 @@ func resolveDocumentForLayout(d *WordDocument) *WordDocument {
 		}
 		st.counters[ck] = cnts
 		st.started[ck] = started
-		for d := ilvl + 1; d < 9; d++ {
-			dLvl, _, dAbsID, dHasAbs, dHasOv := resolveListLevel(numID, d)
-			shouldRestart := true
-			if dLvl != nil && dLvl.RestartLevel != nil {
-				rv := *dLvl.RestartLevel
-				if rv == 0 || ilvl >= rv {
-					shouldRestart = false
+		resetSubLevels := func(targetNumID int) {
+			for d := ilvl + 1; d < 9; d++ {
+				dLvl, _, dAbsID, dHasAbs, dHasOv := resolveListLevel(targetNumID, d)
+				shouldRestart := true
+				if dLvl != nil && dLvl.RestartLevel != nil {
+					rv := *dLvl.RestartLevel
+					if rv == 0 || ilvl >= rv {
+						shouldRestart = false
+					}
+				}
+				if shouldRestart {
+					dk := memCounterKey(targetNumID, dAbsID, dHasAbs, dHasOv, d)
+					dc := st.counters[dk]
+					ds := st.started[dk]
+					ds[d] = false
+					dc[d] = 0
+					st.counters[dk] = dc
+					st.started[dk] = ds
 				}
 			}
-			if shouldRestart {
-				dk := docxNumCounterKey(numID, dAbsID, dHasAbs, dHasOv)
-				dc := st.counters[dk]
-				ds := st.started[dk]
-				ds[d] = false
-				dc[d] = 0
-				st.counters[dk] = dc
-				st.started[dk] = ds
+		}
+		resetSubLevels(numID)
+		if ck < 0 && hasAbs {
+			for i := range out.Lists {
+				if out.Lists[i].ID > 0 && out.Lists[i].ID != numID && out.Lists[i].HasAbstractID && out.Lists[i].AbstractID == absID {
+					resetSubLevels(out.Lists[i].ID)
+				}
 			}
 		}
 		var picBullet *WordImage
@@ -14705,7 +14854,7 @@ func resolveDocumentForLayout(d *WordDocument) *WordDocument {
 					hasParentRef = true
 				}
 				kLvl, kStart, kAbsID, kHasAbs, kHasOv := resolveListLevel(numID, k)
-				kk := docxNumCounterKey(numID, kAbsID, kHasAbs, kHasOv)
+				kk := memCounterKey(numID, kAbsID, kHasAbs, kHasOv, k)
 				kCnts := st.counters[kk]
 				kStarted := st.started[kk]
 				val := kCnts[k]
@@ -14726,7 +14875,7 @@ func resolveDocumentForLayout(d *WordDocument) *WordDocument {
 				var fb strings.Builder
 				for k := 0; k < ilvl; k++ {
 					kLvl, kStart, kAbsID, kHasAbs, kHasOv := resolveListLevel(numID, k)
-					kk := docxNumCounterKey(numID, kAbsID, kHasAbs, kHasOv)
+					kk := memCounterKey(numID, kAbsID, kHasAbs, kHasOv, k)
 					kCnts := st.counters[kk]
 					kStarted := st.started[kk]
 					if !kStarted[k] {
@@ -20265,16 +20414,32 @@ func (p *docxParser) nextListLabel(numID, ilvl int) (string, string, string, str
 	if lvl == nil {
 		return "", "", "", "", docxPPr{}, docxRPr{}, nil
 	}
+	absSharesLevel := func(absID, lv int) bool {
+		if absID < 0 {
+			return false
+		}
+		for _, other := range p.nums {
+			if other == nil || other.abstractNumID != absID {
+				continue
+			}
+			for ovLv, ov := range other.overrides {
+				if ovLv > lv && ov != nil && (ov.hasStartOverride || ov.lvl != nil) {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	counterKeyFor := func(nID, lv int) int {
 		nd, ok := p.nums[nID]
-		if !ok {
+		if !ok || nd == nil {
 			return nID
 		}
 		hasOv := false
-		if ov, ok2 := nd.overrides[lv]; ok2 && (ov.hasStartOverride || ov.lvl != nil) {
+		if ov, ok2 := nd.overrides[lv]; ok2 && ov != nil && (ov.hasStartOverride || ov.lvl != nil) {
 			hasOv = true
 		}
-		return docxNumCounterKey(nID, nd.abstractNumID, nd.abstractNumID >= 0, hasOv)
+		return docxNumCounterKey(nID, nd.abstractNumID, nd.abstractNumID >= 0 && absSharesLevel(nd.abstractNumID, lv), hasOv)
 	}
 	ck := counterKeyFor(numID, ilvl)
 	cnts := p.numState.counters[ck]
@@ -20287,24 +20452,36 @@ func (p *docxParser) nextListLabel(numID, ilvl int) (string, string, string, str
 	}
 	p.numState.counters[ck] = cnts
 	p.numState.started[ck] = started
-	for d := ilvl + 1; d < 9; d++ {
-		dLvl, _ := p.resolveNumLevel(numID, d)
-		shouldRestart := true
-		if dLvl != nil && dLvl.hasRestart {
-			if dLvl.lvlRestart == 0 {
-				shouldRestart = false
-			} else if ilvl >= dLvl.lvlRestart {
-				shouldRestart = false
+	resetSubLevels := func(targetNumID int) {
+		for d := ilvl + 1; d < 9; d++ {
+			dLvl, _ := p.resolveNumLevel(targetNumID, d)
+			shouldRestart := true
+			if dLvl != nil && dLvl.hasRestart {
+				if dLvl.lvlRestart == 0 {
+					shouldRestart = false
+				} else if ilvl >= dLvl.lvlRestart {
+					shouldRestart = false
+				}
+			}
+			if shouldRestart {
+				dk := counterKeyFor(targetNumID, d)
+				dc := p.numState.counters[dk]
+				ds := p.numState.started[dk]
+				ds[d] = false
+				dc[d] = 0
+				p.numState.counters[dk] = dc
+				p.numState.started[dk] = ds
 			}
 		}
-		if shouldRestart {
-			dk := counterKeyFor(numID, d)
-			dc := p.numState.counters[dk]
-			ds := p.numState.started[dk]
-			ds[d] = false
-			dc[d] = 0
-			p.numState.counters[dk] = dc
-			p.numState.started[dk] = ds
+	}
+	resetSubLevels(numID)
+	if ck < 0 {
+		if curND := p.nums[numID]; curND != nil && curND.abstractNumID >= 0 {
+			for otherID, otherND := range p.nums {
+				if otherID != numID && otherND != nil && otherND.abstractNumID == curND.abstractNumID {
+					resetSubLevels(otherID)
+				}
+			}
 		}
 	}
 	var picBullet *WordImage

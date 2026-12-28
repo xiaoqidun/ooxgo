@@ -3411,6 +3411,7 @@ func toSceneColorGlyphMetrics(m basefont.ColorGlyphMetrics) SceneColorGlyphMetri
 		OriginX:      m.OriginX,
 		OriginY:      m.OriginY,
 		IsOriginOnly: m.IsOriginOnly,
+		DrawOutlines: m.DrawOutlines,
 	}
 }
 
@@ -3634,6 +3635,12 @@ func buildOpenTypeGSUBFeaturesWithLang(script string, ot *OpenTypeFeatures, lang
 		}
 		feats = append(feats, "ccmp")
 		defaultCalt = true
+	case "latn", "cyrl", "grek":
+		if hasLang {
+			feats = append(feats, "locl")
+		}
+		feats = append(feats, "ccmp", "rlig")
+		defaultCalt = true
 	default:
 		if hasLang {
 			feats = append(feats, "locl")
@@ -3748,6 +3755,39 @@ func classifyComplexOpenTypeScript(r rune) string {
 	}
 	if isMongolianRune(r) {
 		return "mong"
+	}
+	return ""
+}
+
+// isVariationSelectorRune 判断码点是否为Unicode变体选择符（UVS U+FE00..U+FE0F或CJK IVS U+E0100..U+E01EF）
+// 入参: r Unicode码点
+// 返回: bool 是否为变体选择符
+func isVariationSelectorRune(r rune) bool {
+	return (r >= 0xFE00 && r <= 0xFE0F) || (r >= 0xE0100 && r <= 0xE01EF)
+}
+
+// isEmojiRegionalIndicator 判断码点是否为Emoji国旗区域指示符（U+1F1E6..U+1F1FF）
+// 入参: r Unicode码点
+// 返回: bool 是否为区域指示符
+func isEmojiRegionalIndicator(r rune) bool {
+	return r >= 0x1F1E6 && r <= 0x1F1FF
+}
+
+// classifyBasicOpenTypeScript 识别非复杂文字码点对应的OpenType基本脚本标签（hani/cyrl/grek/latn）
+// 入参: r Unicode码点
+// 返回: string 基本脚本标签，数字或标点等中性字符返回空串
+func classifyBasicOpenTypeScript(r rune) string {
+	if isCJKRune(r) {
+		return "hani"
+	}
+	if unicode.Is(unicode.Cyrillic, r) {
+		return "cyrl"
+	}
+	if unicode.Is(unicode.Greek, r) {
+		return "grek"
+	}
+	if unicode.IsLetter(r) {
+		return "latn"
 	}
 	return ""
 }
@@ -5838,6 +5878,56 @@ func (c *fontCatalog) storeRuneCache(key fontRuneKey, face *basefont.Face, gid u
 	c.mu.Unlock()
 }
 
+// resolveGlyphVariant 按优先主字体与已注册嵌入式字体的顺序查找OpenType cmap Format 14变体选择符字形映射
+// 入参: primary 当前基础字符所属字体面, effWeight 有效字重, effItalic 有效斜体标志, baseR 基础码点, vs 变体选择符码点
+// 返回: *basefont.Face 命中的字体面, uint16 目标字形编号, bool 是否命中Format 14变体映射
+func (c *fontCatalog) resolveGlyphVariant(primary *basefont.Face, effWeight int, effItalic bool, baseR, vs rune) (*basefont.Face, uint16, bool) {
+	if primary != nil && primary.HasUVS() {
+		if gid, ok := primary.GlyphVariantID(baseR, vs); ok && gid != 0 {
+			return primary, gid, true
+		}
+	}
+	if c == nil {
+		return nil, 0, false
+	}
+	c.mu.RLock()
+	embList := append([]embeddedFontEntry(nil), c.embeddedList...)
+	c.mu.RUnlock()
+	bestScore := -1
+	var bestFace *basefont.Face
+	var bestGID uint16
+	for _, e := range embList {
+		if e.face == nil || e.face == primary || !e.face.HasUVS() {
+			continue
+		}
+		gid, ok := e.face.GlyphVariantID(baseR, vs)
+		if !ok || gid == 0 {
+			continue
+		}
+		ew := basefont.EffectiveWeight(e.weight, e.bold)
+		diff := ew - effWeight
+		if diff < 0 {
+			diff = -diff
+		}
+		sc := 100 - diff/5
+		if sc < 0 {
+			sc = 0
+		}
+		if e.italic == effItalic {
+			sc += 40
+		}
+		if sc > bestScore {
+			bestScore = sc
+			bestFace = e.face
+			bestGID = gid
+		}
+	}
+	if bestFace != nil {
+		return c.applyFaceVariation(bestFace, effWeight, effItalic), bestGID, true
+	}
+	return nil, 0, false
+}
+
 // measureRunesWithWeight 按100..900精确字重、实际分段字体GSUB变长替换、完整GPOS定位与尾端合成斜体防裁切补偿完成文本塑形
 // 入参: family 字体族名, weight 显式100..900字重（0按bold与族名推断）, bold 是否粗体, italic 是否斜体, sizePt 字号pt, text 待整形文本, rtl 是否按从右到左方向整形
 // 返回: []positionedGlyph 视觉定位字形切片, float64 文本总排版宽度pt
@@ -5899,16 +5989,18 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 	st := c.resolveCachedStyle(family, weight, bold, italic)
 	fam, norm, effWeight, effBold, effItalic := st.fam, st.norm, st.effWeight, st.effBold, st.effItalic
 	type rawItem struct {
-		r         rune
-		byteStart int
-		byteEnd   int
-		origIdx   int
-		face      *basefont.Face
-		gid       uint16
-		zero      bool
-		isMark    bool
-		cached    bool
-		dupSource bool
+		r           rune
+		byteStart   int
+		byteEnd     int
+		origIdx     int
+		face        *basefont.Face
+		gid         uint16
+		zero        bool
+		isIgnorable bool
+		isMark      bool
+		cached      bool
+		dupSource   bool
+		extraVS     string
 	}
 	var rawStack [128]rawItem
 	var raw []rawItem
@@ -5919,6 +6011,7 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 	}
 	hasNonZero := false
 	hasZero := false
+	hasIgnorable := false
 	hasMirrored := false
 	idx := 0
 	for off := 0; off < len(text); {
@@ -5929,9 +6022,12 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 				hasMirrored = true
 			}
 		}
-		if r == '\r' || r == '\n' || r == 0 || r == '\u200B' || r == '\u200C' || r == '\u200D' || r == '\u200E' || r == '\u200F' || r == '\uFEFF' || r == '\uFE0E' || r == '\uFE0F' || (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) {
+		if r == '\r' || r == '\n' || r == 0 || r == '\u200B' || r == '\u200C' || r == '\u200E' || r == '\u200F' || r == '\uFEFF' || (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) {
 			raw = append(raw, rawItem{r: r, byteStart: off, byteEnd: off + sz, origIdx: idx, zero: true})
 			hasZero = true
+		} else if r == '\u200D' || isVariationSelectorRune(r) {
+			raw = append(raw, rawItem{r: r, byteStart: off, byteEnd: off + sz, origIdx: idx, isIgnorable: true})
+			hasIgnorable = true
 		} else {
 			raw = append(raw, rawItem{r: r, byteStart: off, byteEnd: off + sz, origIdx: idx})
 			hasNonZero = true
@@ -5947,7 +6043,7 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 		emptyEmbedded := noExt && len(c.embeddedList) == 0
 		if !emptyEmbedded {
 			for i := range raw {
-				if raw[i].zero {
+				if raw[i].zero || raw[i].isIgnorable {
 					continue
 				}
 				baseKey.r = raw[i].r
@@ -5967,17 +6063,141 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 			}
 		} else if needSlow {
 			for i := range raw {
-				if raw[i].zero || raw[i].cached {
+				if raw[i].zero || raw[i].isIgnorable || raw[i].cached {
 					continue
 				}
 				raw[i].face, raw[i].gid = c.resolveGlyphNormalized(fam, norm, effWeight, effBold, effItalic, raw[i].r)
 			}
 		}
 	}
+	if hasIgnorable {
+		w := 0
+		for i := 0; i < len(raw); i++ {
+			it := raw[i]
+			if !isVariationSelectorRune(it.r) {
+				raw[w] = it
+				w++
+				continue
+			}
+			if w == 0 || raw[w-1].zero || raw[w-1].r == '\u200D' {
+				it.zero = true
+				it.isIgnorable = false
+				hasZero = true
+				raw[w] = it
+				w++
+				continue
+			}
+			prev := &raw[w-1]
+			if isVariationSelectorRune(prev.r) {
+				if prev.byteEnd == it.byteStart {
+					prev.byteEnd = it.byteEnd
+				}
+				if hasMirrored || prev.extraVS != "" {
+					prev.extraVS += string(it.r)
+				}
+				continue
+			}
+			vs := it.r
+			if prev.face != nil && prev.face.HasUVS() {
+				if vGID, ok := prev.face.GlyphVariantID(prev.r, vs); ok && vGID != 0 {
+					prev.gid = vGID
+					if prev.byteEnd == it.byteStart {
+						prev.byteEnd = it.byteEnd
+					} else {
+						prev.extraVS += string(vs)
+					}
+					if hasMirrored {
+						prev.extraVS += string(vs)
+					}
+					continue
+				}
+			}
+			if prev.face != nil && (vs == '\uFE0E' || vs == '\uFE0F') {
+				if vsGID, ok := prev.face.GlyphID(vs); ok && vsGID != 0 {
+					it.face = prev.face
+					it.gid = vsGID
+					it.zero = false
+					it.isIgnorable = true
+					raw[w] = it
+					w++
+					continue
+				}
+			}
+			if c != nil {
+				if vFace, vGID, ok := c.resolveGlyphVariant(prev.face, effWeight, effItalic, prev.r, vs); ok && vFace != nil && vGID != 0 {
+					prev.face = vFace
+					prev.gid = vGID
+					if prev.byteEnd == it.byteStart {
+						prev.byteEnd = it.byteEnd
+					} else {
+						prev.extraVS += string(vs)
+					}
+					if hasMirrored {
+						prev.extraVS += string(vs)
+					}
+					continue
+				}
+			}
+			if prev.byteEnd == it.byteStart {
+				prev.byteEnd = it.byteEnd
+			} else {
+				prev.extraVS += string(vs)
+			}
+			if hasMirrored {
+				prev.extraVS += string(vs)
+			}
+		}
+		raw = raw[:w]
+		for i := range raw {
+			if raw[i].r != '\u200D' {
+				continue
+			}
+			prevIdx := -1
+			for p := i - 1; p >= 0; p-- {
+				if raw[p].zero {
+					break
+				}
+				if raw[p].r == '\u200D' {
+					continue
+				}
+				prevIdx = p
+				break
+			}
+			nextIdx := -1
+			for n := i + 1; n < len(raw); n++ {
+				if raw[n].zero {
+					break
+				}
+				if raw[n].r == '\u200D' {
+					continue
+				}
+				nextIdx = n
+				break
+			}
+			bound := false
+			if prevIdx >= 0 && nextIdx >= 0 {
+				pf := raw[prevIdx].face
+				if pf != nil && raw[nextIdx].face == pf && classifyComplexOpenTypeScript(raw[prevIdx].r) == "" && classifyComplexOpenTypeScript(raw[nextIdx].r) == "" {
+					if zwjGID, ok := pf.GlyphID('\u200D'); ok && zwjGID != 0 {
+						raw[i].face = pf
+						raw[i].gid = zwjGID
+						raw[i].zero = false
+						raw[i].isIgnorable = true
+						bound = true
+					}
+				}
+			}
+			if !bound {
+				raw[i].zero = true
+				raw[i].isIgnorable = false
+				hasZero = true
+			}
+		}
+	}
 	scale := sizePt / 1000.0
 	enableKern := ot != nil && ot.KernThreshold > 0 && sizePt >= ot.KernThreshold
 	hasLang := strings.TrimSpace(lang) != ""
-	if !rtl && !hasZero && len(raw) > 0 && !hasExtraOpenTypeGSUBFeatures(ot) {
+	if !rtl && !hasZero && !hasIgnorable && len(raw) > 0 && !hasExtraOpenTypeGSUBFeatures(ot) {
 		firstFace := raw[0].face
 		if firstFace != nil && raw[0].gid != 0 && !firstFace.HasColorTable() {
 			sameFace := true
@@ -6005,15 +6225,16 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 					prevCJKPunct = curPunct
 				}
 				r := it.r
-				if r >= 0x0590 && classifyComplexOpenTypeScript(r) != "" {
+				if (r >= 0x0590 && classifyComplexOpenTypeScript(r) != "") || isEmojiRegionalIndicator(r) || isEmojiRune(r) {
 					hasComplex = true
 					break
 				}
-				if script == "DFLT" {
-					if isCJKRune(r) {
-						script = "hani"
-					} else if unicode.IsLetter(r) {
-						script = "latn"
+				if bs := classifyBasicOpenTypeScript(r); bs != "" {
+					if script == "DFLT" {
+						script = bs
+					} else if script != bs {
+						hasComplex = true
+						break
 					}
 				}
 			}
@@ -6021,6 +6242,10 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 				hasGSUB := firstFace.HasActiveGSUBForLang(script, lang, "ccmp", "rlig")
 				if hasLang && !hasGSUB {
 					hasGSUB = firstFace.HasActiveGSUBForLang(script, lang, "locl")
+				}
+				enableCalt := (script == "latn" || script == "cyrl" || script == "grek") && (ot == nil || ot.ContextualAlts == nil || *ot.ContextualAlts)
+				if enableCalt && !hasGSUB {
+					hasGSUB = firstFace.HasActiveGSUBForLang(script, lang, "calt")
 				}
 				if !hasGSUB && !firstFace.HasActiveGPOSForLang(script, lang, enableKern) {
 					glyphs := make([]positionedGlyph, len(raw))
@@ -6064,7 +6289,7 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 		}
 	}
 	for i := range raw {
-		if raw[i].zero {
+		if raw[i].zero || raw[i].isIgnorable {
 			continue
 		}
 		raw[i].isMark = (raw[i].face != nil && raw[i].gid != 0 && raw[i].face.IsMarkGlyph(raw[i].gid)) || isCombiningMarkRune(raw[i].r)
@@ -6093,13 +6318,20 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 				return ""
 			}
 			if !hasMirrored && it.byteStart >= 0 && it.byteStart <= it.byteEnd && it.byteEnd <= len(text) {
-				return text[it.byteStart:it.byteEnd]
+				if it.extraVS == "" {
+					return text[it.byteStart:it.byteEnd]
+				}
+				return text[it.byteStart:it.byteEnd] + it.extraVS
+			}
+			if it.extraVS != "" {
+				return string(it.r) + it.extraVS
 			}
 			return string(it.r)
 		}
 		minStart := len(text)
 		maxEnd := 0
 		sumBytes := 0
+		hasExtraVS := false
 		var seenOrigStack [8]int
 		seenOrig := seenOrigStack[:0]
 		var keepIdxStack [8]int
@@ -6124,6 +6356,9 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 			}
 			seenOrig = append(seenOrig, oi)
 			keepIdx = append(keepIdx, k)
+			if seg[k].extraVS != "" {
+				hasExtraVS = true
+			}
 			bs, be := seg[k].byteStart, seg[k].byteEnd
 			if bs < minStart {
 				minStart = bs
@@ -6138,7 +6373,7 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 		if len(keepIdx) == 0 {
 			return ""
 		}
-		if !hasMirrored && minStart >= 0 && minStart <= maxEnd && maxEnd <= len(text) && maxEnd-minStart == sumBytes {
+		if !hasMirrored && !hasExtraVS && minStart >= 0 && minStart <= maxEnd && maxEnd <= len(text) && maxEnd-minStart == sumBytes {
 			return text[minStart:maxEnd]
 		}
 		for i := 1; i < len(keepIdx); i++ {
@@ -6158,6 +6393,9 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 				cb.WriteString(text[it.byteStart:it.byteEnd])
 			} else {
 				cb.WriteRune(it.r)
+			}
+			if it.extraVS != "" {
+				cb.WriteString(it.extraVS)
 			}
 		}
 		return cb.String()
@@ -6218,6 +6456,20 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 				})
 				continue
 			}
+			if eIdx-sIdx == 1 && seg[sIdx].isIgnorable && sg.GID == seg[sIdx].gid {
+				cl := sliceCluster(seg, sIdx, eIdx, false, claimedMark)
+				if isVariationSelectorRune(seg[sIdx].r) && len(shaped) > 0 {
+					shaped[len(shaped)-1].cluster += cl
+				} else {
+					shaped = append(shaped, shapedItem{
+						r:       seg[sIdx].r,
+						cluster: cl,
+						zero:    true,
+						compIdx: -1,
+					})
+				}
+				continue
+			}
 			isMk := (f != nil && sg.GID != 0 && f.IsMarkGlyph(sg.GID)) || (eIdx-sIdx == 1 && seg[sIdx].isMark)
 			cluster := ""
 			if sIdx != prevStart || eIdx != prevEnd || isMk {
@@ -6240,27 +6492,12 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 	var allRunes []rune
 	for s := 0; s < len(raw); {
 		it := raw[s]
-		if it.r == '\uFE0E' || it.r == '\uFE0F' {
-			j := s + 1
-			for j < len(raw) && (raw[j].r == '\uFE0E' || raw[j].r == '\uFE0F') {
-				j++
-			}
-			if len(shaped) > 0 {
-				var cb strings.Builder
-				cb.Grow(len(shaped[len(shaped)-1].cluster) + (j-s)*3)
-				cb.WriteString(shaped[len(shaped)-1].cluster)
-				for k := s; k < j; k++ {
-					cb.WriteRune(raw[k].r)
-				}
-				shaped[len(shaped)-1].cluster = cb.String()
-			}
-			s = j
-			continue
-		}
 		if it.zero {
 			cl := text[it.byteStart:it.byteEnd]
 			if hasMirrored {
-				cl = string(it.r)
+				cl = string(it.r) + it.extraVS
+			} else if it.extraVS != "" {
+				cl += it.extraVS
 			}
 			shaped = append(shaped, shapedItem{r: it.r, cluster: cl, zero: true, compIdx: -1})
 			s++
@@ -6269,7 +6506,9 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 		if it.face == nil || it.gid == 0 {
 			cl := text[it.byteStart:it.byteEnd]
 			if hasMirrored {
-				cl = string(it.r)
+				cl = string(it.r) + it.extraVS
+			} else if it.extraVS != "" {
+				cl += it.extraVS
 			}
 			shaped = append(shaped, shapedItem{r: it.r, cluster: cl, face: it.face, gid: it.gid, isMark: it.isMark, compIdx: -1})
 			s++
@@ -6277,6 +6516,10 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 		}
 		f := it.face
 		firstComplex := classifyComplexOpenTypeScript(it.r)
+		firstBasic := ""
+		if firstComplex == "" {
+			firstBasic = classifyBasicOpenTypeScript(it.r)
+		}
 		e := s + 1
 		for e < len(raw) {
 			if raw[e].zero {
@@ -6299,6 +6542,15 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 			if firstComplex != "" && nextComplex == "" && (unicode.IsLetter(raw[e].r) || isCJKRune(raw[e].r)) {
 				break
 			}
+			if firstComplex == "" {
+				if nb := classifyBasicOpenTypeScript(raw[e].r); nb != "" {
+					if firstBasic == "" {
+						firstBasic = nb
+					} else if nb != firstBasic {
+						break
+					}
+				}
+			}
 			e++
 		}
 		for e > s+1 && raw[e-1].zero {
@@ -6307,17 +6559,10 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 		seg := raw[s:e]
 		segScript := firstComplex
 		if segScript == "" {
-			segScript = "DFLT"
-			for k := range seg {
-				r := seg[k].r
-				if isCJKRune(r) {
-					segScript = "hani"
-					break
-				}
-				if unicode.IsLetter(r) {
-					segScript = "latn"
-					break
-				}
+			if firstBasic != "" {
+				segScript = firstBasic
+			} else {
+				segScript = "DFLT"
 			}
 		}
 		switch {
@@ -6665,11 +6910,27 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 			})
 		default:
 			feats := buildOpenTypeGSUBFeaturesWithLang(segScript, ot, lang)
+			if segScript == "DFLT" && (ot == nil || strings.TrimSpace(ot.Ligatures) == "") {
+				needEmojiLiga := f.HasColorTable()
+				if !needEmojiLiga {
+					for k := range seg {
+						if seg[k].r == '\u200D' || isVariationSelectorRune(seg[k].r) || isEmojiRegionalIndicator(seg[k].r) || isEmojiRune(seg[k].r) {
+							needEmojiLiga = true
+							break
+						}
+					}
+				}
+				if needEmojiLiga {
+					feats = append(feats, "liga")
+				}
+			}
 			if !f.HasActiveGSUBForLang(segScript, lang, feats...) {
 				for k := range seg {
 					cl := text[seg[k].byteStart:seg[k].byteEnd]
 					if hasMirrored {
-						cl = string(seg[k].r)
+						cl = string(seg[k].r) + seg[k].extraVS
+					} else if seg[k].extraVS != "" {
+						cl += seg[k].extraVS
 					}
 					if seg[k].zero {
 						shaped = append(shaped, shapedItem{
@@ -6678,6 +6939,19 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 							zero:    true,
 							compIdx: -1,
 						})
+						continue
+					}
+					if seg[k].isIgnorable {
+						if isVariationSelectorRune(seg[k].r) && len(shaped) > 0 {
+							shaped[len(shaped)-1].cluster += cl
+						} else {
+							shaped = append(shaped, shapedItem{
+								r:       seg[k].r,
+								cluster: cl,
+								zero:    true,
+								compIdx: -1,
+							})
+						}
 						continue
 					}
 					shaped = append(shaped, shapedItem{
@@ -6879,9 +7153,9 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 		}
 		var posList []basefont.GlyphPos
 		if disablePunctCompress {
-			posList = f.ApplyGPOSWithFeaturesForLangInto(posStack[:0], segScript, lang, gids, origAdvs, compIdxs, enableKern)
+			posList = f.ApplyGPOSWithDirForLangInto(posStack[:0], segScript, lang, gids, origAdvs, compIdxs, enableKern, rtl)
 		} else {
-			posList = f.ApplyGPOSForLangInto(posStack[:0], segScript, lang, gids, origAdvs, compIdxs, enableKern)
+			posList = f.ApplyGPOSWithDirForLangInto(posStack[:0], segScript, lang, gids, origAdvs, compIdxs, enableKern, rtl, "chws")
 		}
 		for k, si := range seg {
 			gp := posList[k]
@@ -7147,7 +7421,7 @@ func (c *fontCatalog) measureTextWidthWithOpenTypeOpts(family string, weight int
 		for off := 0; off < len(text); {
 			r, sz := utf8.DecodeRuneInString(text[off:])
 			off += sz
-			if r == '\r' || r == '\n' || r == 0 || r == '\u200B' || r == '\u200C' || r == '\u200D' || r == '\u200E' || r == '\u200F' || r == '\uFEFF' || r == '\uFE0E' || r == '\uFE0F' || (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) {
+			if r == '\r' || r == '\n' || r == 0 || r == '\u200B' || r == '\u200C' || r == '\u200D' || r == '\u200E' || r == '\u200F' || r == '\uFEFF' || isVariationSelectorRune(r) || isEmojiRegionalIndicator(r) || isEmojiRune(r) || (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) {
 				fastOK = false
 				break
 			}
@@ -7179,11 +7453,12 @@ func (c *fontCatalog) measureTextWidthWithOpenTypeOpts(family string, weight int
 				fastOK = false
 				break
 			}
-			if script == "DFLT" {
-				if isCJKRune(r) {
-					script = "hani"
-				} else if unicode.IsLetter(r) {
-					script = "latn"
+			if bs := classifyBasicOpenTypeScript(r); bs != "" {
+				if script == "DFLT" {
+					script = bs
+				} else if script != bs {
+					fastOK = false
+					break
 				}
 			}
 			gids = append(gids, cached.gid)
@@ -7194,6 +7469,10 @@ func (c *fontCatalog) measureTextWidthWithOpenTypeOpts(family string, weight int
 			hasGSUB := firstFace.HasActiveGSUBForLang(script, lang, "ccmp", "rlig")
 			if hasLang && !hasGSUB {
 				hasGSUB = firstFace.HasActiveGSUBForLang(script, lang, "locl")
+			}
+			enableCalt := (script == "latn" || script == "cyrl" || script == "grek") && (ot == nil || ot.ContextualAlts == nil || *ot.ContextualAlts)
+			if enableCalt && !hasGSUB {
+				hasGSUB = firstFace.HasActiveGSUBForLang(script, lang, "calt")
 			}
 			if !hasGSUB && !firstFace.HasActiveGPOSForLang(script, lang, enableKern) {
 				needSynBold := effBold && !firstFace.Info.Bold && basefont.EffectiveWeight(firstFace.Info.Weight, firstFace.Info.Bold) < 600

@@ -6503,6 +6503,167 @@ func (s *Sheet) syncSlicerToPivots(sl *SheetSlicer) {
 	}
 }
 
+// syncSlicerToAutoFilter 将切片器当前选中状态同步写入或清理关联超级表与工作表AutoFilter对应列条件
+// 入参: sl 发生状态变更的切片器指针
+func (s *Sheet) syncSlicerToAutoFilter(sl *SheetSlicer) {
+	if s == nil || sl == nil {
+		return
+	}
+	fieldName := strings.TrimSpace(sl.SourceField)
+	if fieldName == "" {
+		fieldName = strings.TrimSpace(sl.Caption)
+	}
+	if fieldName == "" {
+		fieldName = strings.TrimSpace(sl.Name)
+	}
+	if fieldName == "" {
+		return
+	}
+	allSelected := true
+	selBlank := false
+	var selVals []string
+	for _, it := range sl.Items {
+		if it.Selected {
+			if it.Value == "" {
+				selBlank = true
+			} else {
+				selVals = append(selVals, it.Value)
+			}
+		} else {
+			allSelected = false
+		}
+	}
+	applyColFilter := func(af *SheetAutoFilter, colID int) {
+		if af == nil || colID < 0 {
+			return
+		}
+		if allSelected {
+			kept := af.FilterColumns[:0]
+			for _, fc := range af.FilterColumns {
+				if fc.ColID != colID {
+					kept = append(kept, fc)
+					continue
+				}
+				if fc.HiddenButton || (fc.ShowButton != nil && !*fc.ShowButton) {
+					fc.Blank = false
+					fc.Values = nil
+					fc.DateGroups = nil
+					fc.CustomAnd = false
+					fc.CustomFilters = nil
+					fc.Top10 = nil
+					fc.DynamicFilter = nil
+					fc.ColorFilter = nil
+					fc.IconFilter = nil
+					kept = append(kept, fc)
+				}
+			}
+			af.FilterColumns = kept
+			return
+		}
+		updated := false
+		for i := range af.FilterColumns {
+			if af.FilterColumns[i].ColID == colID {
+				af.FilterColumns[i].Blank = selBlank
+				af.FilterColumns[i].Values = append([]string(nil), selVals...)
+				af.FilterColumns[i].DateGroups = nil
+				af.FilterColumns[i].CustomAnd = false
+				af.FilterColumns[i].CustomFilters = nil
+				af.FilterColumns[i].Top10 = nil
+				af.FilterColumns[i].DynamicFilter = nil
+				af.FilterColumns[i].ColorFilter = nil
+				af.FilterColumns[i].IconFilter = nil
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			af.FilterColumns = append(af.FilterColumns, SheetFilterColumn{
+				ColID:  colID,
+				Blank:  selBlank,
+				Values: append([]string(nil), selVals...),
+			})
+		}
+	}
+	if sl.TableName != "" {
+		sheetsToScan := []*Sheet{s}
+		if s.wb != nil && len(s.wb.Sheets) > 0 {
+			sheetsToScan = s.wb.Sheets
+		}
+		for _, sh := range sheetsToScan {
+			if sh == nil {
+				continue
+			}
+			for ti := range sh.Tables {
+				tbl := &sh.Tables[ti]
+				if !strings.EqualFold(tbl.Name, sl.TableName) && !strings.EqualFold(tbl.DisplayName, sl.TableName) {
+					continue
+				}
+				colOffset := -1
+				for ci, cd := range tbl.Columns {
+					if strings.EqualFold(strings.TrimSpace(cd.Name), fieldName) {
+						colOffset = ci
+						break
+					}
+				}
+				if colOffset < 0 && tbl.HeaderRowCount > 0 {
+					for c := tbl.Ref.StartCol; c <= tbl.Ref.EndCol; c++ {
+						hc := sh.Cell(tbl.Ref.StartRow, c)
+						ht := strings.TrimSpace(hc.Text)
+						if ht == "" {
+							ht = strings.TrimSpace(hc.Raw)
+						}
+						if strings.EqualFold(ht, fieldName) {
+							colOffset = c - tbl.Ref.StartCol
+							break
+						}
+					}
+				}
+				if colOffset < 0 {
+					continue
+				}
+				if !allSelected {
+					afEndRow := tbl.Ref.EndRow
+					if tbl.TotalsRowShown && tbl.TotalsRowCount > 0 && afEndRow-tbl.TotalsRowCount >= tbl.Ref.StartRow {
+						afEndRow -= tbl.TotalsRowCount
+					}
+					if tbl.AutoFilter == nil {
+						tbl.AutoFilter = &SheetAutoFilter{
+							Ref: xlsxFormatRangeRef(CellRange{StartRow: tbl.Ref.StartRow, StartCol: tbl.Ref.StartCol, EndRow: afEndRow, EndCol: tbl.Ref.EndCol}),
+						}
+					} else if strings.TrimSpace(tbl.AutoFilter.Ref) == "" {
+						tbl.AutoFilter.Ref = xlsxFormatRangeRef(CellRange{StartRow: tbl.Ref.StartRow, StartCol: tbl.Ref.StartCol, EndRow: afEndRow, EndCol: tbl.Ref.EndCol})
+					}
+				}
+				applyColFilter(tbl.AutoFilter, colOffset)
+				if sh.AutoFilter != nil && strings.TrimSpace(sh.AutoFilter.Ref) != "" {
+					if afRng, ok := xlsxParseRangeRef(sh.AutoFilter.Ref); ok {
+						targetCol := tbl.Ref.StartCol + colOffset
+						if afRng.StartRow == tbl.Ref.StartRow && targetCol >= afRng.StartCol && targetCol <= afRng.EndCol {
+							applyColFilter(sh.AutoFilter, targetCol-afRng.StartCol)
+						}
+					}
+				}
+			}
+		}
+		return
+	}
+	if len(sl.PivotNames) == 0 && s.AutoFilter != nil && strings.TrimSpace(s.AutoFilter.Ref) != "" {
+		if afRng, ok := xlsxParseRangeRef(s.AutoFilter.Ref); ok {
+			for c := afRng.StartCol; c <= afRng.EndCol; c++ {
+				hc := s.Cell(afRng.StartRow, c)
+				ht := strings.TrimSpace(hc.Text)
+				if ht == "" {
+					ht = strings.TrimSpace(hc.Raw)
+				}
+				if strings.EqualFold(ht, fieldName) {
+					applyColFilter(s.AutoFilter, c-afRng.StartCol)
+					break
+				}
+			}
+		}
+	}
+}
+
 // SelectSlicerItems 更新指定切片器的选中项集合并自动联动刷新关联超级表筛选、绑定透视表HiddenItems与跨切片器CrossFilter置灰态
 // 入参: slicerName 切片器名称或标题（大小写不敏感）, items 待选中项值列表, multiSelect 可选是否保留原有选中项执行多选追加
 // 返回: error 空工作表或切片器未找到错误
@@ -6537,6 +6698,7 @@ func (s *Sheet) SelectSlicerItems(slicerName string, items []string, multiSelect
 			sl.Items[i].Selected = wantSet[low]
 		}
 	}
+	s.syncSlicerToAutoFilter(sl)
 	if sl.TableName != "" {
 		if s.wb != nil {
 			for _, sh := range s.wb.Sheets {
@@ -6553,6 +6715,8 @@ func (s *Sheet) SelectSlicerItems(slicerName string, items []string, multiSelect
 		} else {
 			_ = s.ApplyAutoFilter()
 		}
+	} else if len(sl.PivotNames) == 0 && s.AutoFilter != nil && strings.TrimSpace(s.AutoFilter.Ref) != "" {
+		_ = s.ApplyAutoFilter()
 	}
 	s.syncSlicerToPivots(sl)
 	s.updateSlicerCrossFilter()
@@ -6584,6 +6748,7 @@ func (s *Sheet) ClearSlicerFilter(slicerName string) error {
 	for i := range sl.Items {
 		sl.Items[i].Selected = true
 	}
+	s.syncSlicerToAutoFilter(sl)
 	if sl.TableName != "" {
 		if s.wb != nil {
 			for _, sh := range s.wb.Sheets {
@@ -6600,6 +6765,8 @@ func (s *Sheet) ClearSlicerFilter(slicerName string) error {
 		} else {
 			_ = s.ApplyAutoFilter()
 		}
+	} else if len(sl.PivotNames) == 0 && s.AutoFilter != nil && strings.TrimSpace(s.AutoFilter.Ref) != "" {
+		_ = s.ApplyAutoFilter()
 	}
 	s.syncSlicerToPivots(sl)
 	s.updateSlicerCrossFilter()

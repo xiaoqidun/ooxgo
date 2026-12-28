@@ -73,6 +73,7 @@ type sfntFace struct {
 	loca         []uint32
 	hmtx         []byte
 	cmap         []byte
+	cmapUVS      []byte
 	cmapSymbolic bool
 	postNames    map[string]uint16
 }
@@ -433,6 +434,7 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 	}
 	if cmap := tables["cmap"]; len(cmap) >= 4 {
 		sf.cmap, sf.cmapSymbolic = selectCmapSubtable(cmap)
+		sf.cmapUVS = selectCmapFormat14Subtable(cmap)
 	}
 	if post := tables["post"]; len(post) >= 32 {
 		underlinePos = float64(int16(binary.BigEndian.Uint16(post[8:]))) * scale
@@ -700,6 +702,122 @@ func selectCmapSubtable(cmap []byte) ([]byte, bool) {
 		}
 	}
 	return best, symbolic
+}
+
+// selectCmapFormat14Subtable 从cmap表编码记录中提取OpenType Format 14 Unicode变体选择符子表
+// 入参: cmap cmap表原始字节切片
+// 返回: []byte 选中的Format 14子表切片，不存在返回nil
+func selectCmapFormat14Subtable(cmap []byte) []byte {
+	if len(cmap) < 4 {
+		return nil
+	}
+	numTables := int(binary.BigEndian.Uint16(cmap[2:]))
+	if 4+numTables*8 > len(cmap) {
+		numTables = (len(cmap) - 4) / 8
+	}
+	for i := 0; i < numTables; i++ {
+		rec := 4 + i*8
+		off := uint64(binary.BigEndian.Uint32(cmap[rec+4:]))
+		if off+10 > uint64(len(cmap)) {
+			continue
+		}
+		sub := cmap[off:]
+		if binary.BigEndian.Uint16(sub[:2]) != 14 {
+			continue
+		}
+		subLen := uint64(binary.BigEndian.Uint32(sub[2:6]))
+		if subLen < 10 {
+			continue
+		}
+		if subLen < uint64(len(sub)) {
+			sub = sub[:subLen]
+		}
+		return sub
+	}
+	return nil
+}
+
+// lookupCmapFormat14 在OpenType cmap Format 14子表中查询(基础码点,变体选择符)的默认或非默认UVS/IVS映射
+// 入参: sub Format 14子表字节切片, code 基础Unicode码点, vs 变体选择符码点
+// 返回: uint16 非默认映射的目标字形编号, bool 是否命中默认UVS范围, bool 是否存在有效Format 14条目
+func lookupCmapFormat14(sub []byte, code, vs uint32) (uint16, bool, bool) {
+	if len(sub) < 10 || binary.BigEndian.Uint16(sub[:2]) != 14 || code > 0x10FFFF || vs > 0x10FFFF {
+		return 0, false, false
+	}
+	numRecs := uint64(binary.BigEndian.Uint32(sub[6:10]))
+	maxRecs := uint64(len(sub)-10) / 11
+	if numRecs > maxRecs {
+		numRecs = maxRecs
+	}
+	lo, hi := 0, int(numRecs)-1
+	recIdx := -1
+	for lo <= hi {
+		mid := (lo + hi) >> 1
+		off := 10 + mid*11
+		sel := readUint24BE(sub[off : off+3])
+		if vs < sel {
+			hi = mid - 1
+		} else if vs > sel {
+			lo = mid + 1
+		} else {
+			recIdx = mid
+			break
+		}
+	}
+	if recIdx < 0 {
+		return 0, false, false
+	}
+	recOff := 10 + recIdx*11
+	defOff := uint64(binary.BigEndian.Uint32(sub[recOff+3 : recOff+7]))
+	nonDefOff := uint64(binary.BigEndian.Uint32(sub[recOff+7 : recOff+11]))
+	if nonDefOff > 0 && nonDefOff+4 <= uint64(len(sub)) {
+		nd := sub[nonDefOff:]
+		cnt := uint64(binary.BigEndian.Uint32(nd[0:4]))
+		maxCnt := uint64(len(nd)-4) / 5
+		if cnt > maxCnt {
+			cnt = maxCnt
+		}
+		lo, hi = 0, int(cnt)-1
+		for lo <= hi {
+			mid := (lo + hi) >> 1
+			off := 4 + mid*5
+			u := readUint24BE(nd[off : off+3])
+			if code < u {
+				hi = mid - 1
+			} else if code > u {
+				lo = mid + 1
+			} else {
+				gid := binary.BigEndian.Uint16(nd[off+3 : off+5])
+				if gid != 0 {
+					return gid, false, true
+				}
+				break
+			}
+		}
+	}
+	if defOff > 0 && defOff+4 <= uint64(len(sub)) {
+		df := sub[defOff:]
+		cnt := uint64(binary.BigEndian.Uint32(df[0:4]))
+		maxCnt := uint64(len(df)-4) / 4
+		if cnt > maxCnt {
+			cnt = maxCnt
+		}
+		lo, hi = 0, int(cnt)-1
+		for lo <= hi {
+			mid := (lo + hi) >> 1
+			off := 4 + mid*4
+			start := readUint24BE(df[off : off+3])
+			end := start + uint32(df[off+3])
+			if code < start {
+				hi = mid - 1
+			} else if code > end {
+				lo = mid + 1
+			} else {
+				return 0, true, true
+			}
+		}
+	}
+	return 0, false, false
 }
 
 // lookupCmapSubtable 按cmap子表格式0/4/6/12查找码点
@@ -1065,6 +1183,33 @@ func (s *sfntFace) lookupRune(r rune) (uint16, bool) {
 	return 0, false
 }
 
+// lookupRuneVariant 通过cmap Format 14查询基础码点与变体选择符对应的字形编号（含默认与非默认UVS/IVS）
+// 入参: r 基础Unicode码点, vs 变体选择符码点
+// 返回: uint16 字形编号, bool 是否为默认变体映射, bool 是否命中Format 14映射
+func (s *sfntFace) lookupRuneVariant(r, vs rune) (uint16, bool, bool) {
+	if len(s.cmapUVS) < 10 || r < 0 || vs < 0 {
+		return 0, false, false
+	}
+	gid, isDef, found := lookupCmapFormat14(s.cmapUVS, uint32(r), uint32(vs))
+	if !found {
+		return 0, false, false
+	}
+	if !isDef {
+		return gid, false, true
+	}
+	defGID, ok := s.lookupRune(r)
+	if !ok {
+		return 0, false, false
+	}
+	return defGID, true, true
+}
+
+// hasUVS 判断字体是否包含OpenType cmap Format 14变体选择符子表
+// 返回: bool 是否存在有效Format 14子表
+func (s *sfntFace) hasUVS() bool {
+	return len(s.cmapUVS) >= 10
+}
+
 // lookupName 从post表按字形名称查找字形编号
 // 入参: name PostScript字形名称
 // 返回: uint16 字形编号, bool 是否命中
@@ -1091,6 +1236,47 @@ func (s *sfntFace) advance(gid uint16) (float64, bool) {
 		return 0, false
 	}
 	return float64(binary.BigEndian.Uint16(s.hmtx[idx*4:])), true
+}
+
+// lsb 查询hmtx表中的字形左侧边距（设计单位）
+// 入参: gid 字形编号
+// 返回: float64 设计单位左侧边距, bool 是否查询成功
+func (s *sfntFace) lsb(gid uint16) (float64, bool) {
+	if len(s.hmtx) < 4 || s.numHMetrics <= 0 {
+		return 0, false
+	}
+	idx := int(gid)
+	if idx < s.numHMetrics {
+		off := idx*4 + 2
+		if off+2 > len(s.hmtx) {
+			return 0, false
+		}
+		return float64(int16(binary.BigEndian.Uint16(s.hmtx[off:]))), true
+	}
+	off := s.numHMetrics*4 + (idx-s.numHMetrics)*2
+	if off+2 > len(s.hmtx) {
+		return 0, false
+	}
+	return float64(int16(binary.BigEndian.Uint16(s.hmtx[off:]))), true
+}
+
+// glyphBBox 读取glyf表中指定字形头部的原始设计单位包围盒（空字形返回false）
+// 入参: gid 字形编号
+// 返回: int16 xMin, int16 yMin, int16 xMax, int16 yMax, bool 是否存在非空轮廓记录
+func (s *sfntFace) glyphBBox(gid uint16) (int16, int16, int16, int16, bool) {
+	if len(s.glyf) == 0 || int(gid)+1 >= len(s.loca) {
+		return 0, 0, 0, 0, false
+	}
+	start := s.loca[gid]
+	end := s.loca[gid+1]
+	if end <= start || uint64(end) > uint64(len(s.glyf)) || end-start < 10 {
+		return 0, 0, 0, 0, false
+	}
+	raw := s.glyf[start:end]
+	if int16(binary.BigEndian.Uint16(raw[0:2])) == 0 {
+		return 0, 0, 0, 0, false
+	}
+	return int16(binary.BigEndian.Uint16(raw[2:4])), int16(binary.BigEndian.Uint16(raw[4:6])), int16(binary.BigEndian.Uint16(raw[6:8])), int16(binary.BigEndian.Uint16(raw[8:10])), true
 }
 
 // outlineWithVariation 解码TrueType字形轮廓并在提供可变字体坐标时应用gvar增量插值

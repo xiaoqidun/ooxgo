@@ -435,6 +435,7 @@ type gposRunState struct {
 	yPlace       float64
 	xAdv         float64
 	yAdv         float64
+	rtlAdvShift  float64
 	origAdv      float64
 	attached     bool
 	attachParent int
@@ -4758,6 +4759,13 @@ func (s *sfntShaping) markOffsetForScriptWithCoords(script string, baseGID, mark
 // 入参: gids 字形编号序列, compIdxs 连字分量索引（可为nil）, state 设计空间定位状态数组, pos 目标位置下标, lkIdx 查找表索引, coords 归一化可变轴坐标切片, depth 递归深度, budget 跨递归共享剩余查找步数指针
 // 返回: int 位置推进步长, bool 是否命中调整
 func (s *sfntShaping) applyGPOSLookupAt(gids []uint16, compIdxs []int, state []gposRunState, pos int, lkIdx uint16, coords []float64, depth int, budget *int) (int, bool) {
+	return s.applyGPOSLookupAtDir(gids, compIdxs, state, pos, lkIdx, coords, depth, budget, false)
+}
+
+// applyGPOSLookupAtDir 按文本方向在指定字形位置执行单个GPOS查找表并叠加GDEF v1.3可变增量更新设计空间状态数组（受跨递归共享步数预算约束）
+// 入参: gids 字形编号序列, compIdxs 连字分量索引（可为nil）, state 设计空间定位状态数组, pos 目标位置下标, lkIdx 查找表索引, coords 归一化可变轴坐标切片, depth 递归深度, budget 跨递归共享剩余查找步数指针, rtl 是否为从右到左段落
+// 返回: int 位置推进步长, bool 是否命中调整
+func (s *sfntShaping) applyGPOSLookupAtDir(gids []uint16, compIdxs []int, state []gposRunState, pos int, lkIdx uint16, coords []float64, depth int, budget *int, rtl bool) (int, bool) {
 	if depth > 8 || int(lkIdx) >= len(s.gposLookups) || pos < 0 || pos >= len(gids) {
 		return 1, false
 	}
@@ -4778,10 +4786,14 @@ func (s *sfntShaping) applyGPOSLookupAt(gids []uint16, compIdxs []int, state []g
 	case gposTypeSingle:
 		for i := range lk.single {
 			if d, ok := lk.single[i].lookup(gids[pos]); ok {
+				dxAdv := float64(d.xAdvance) + s.evalVarDelta(d.xAdvVar, coords)
 				state[pos].xPlace += float64(d.xPlacement) + s.evalVarDelta(d.xPlaceVar, coords)
 				state[pos].yPlace += float64(d.yPlacement) + s.evalVarDelta(d.yPlaceVar, coords)
-				state[pos].xAdv += float64(d.xAdvance) + s.evalVarDelta(d.xAdvVar, coords)
+				state[pos].xAdv += dxAdv
 				state[pos].yAdv += float64(d.yAdvance) + s.evalVarDelta(d.yAdvVar, coords)
+				if rtl {
+					state[pos].rtlAdvShift += dxAdv
+				}
 				return 1, true
 			}
 		}
@@ -4792,14 +4804,20 @@ func (s *sfntShaping) applyGPOSLookupAt(gids []uint16, compIdxs []int, state []g
 		}
 		for i := range lk.pairs {
 			if d, hasSecond, ok := lk.pairs[i].lookupWithSecond(gids[pos], gids[nextPos]); ok {
+				dxAdv1 := float64(d.xAdvance1) + s.evalVarDelta(d.xAdv1Var, coords)
+				dxAdv2 := float64(d.xAdvance2) + s.evalVarDelta(d.xAdv2Var, coords)
 				state[pos].xPlace += float64(d.xPlacement1) + s.evalVarDelta(d.xPlace1Var, coords)
 				state[pos].yPlace += float64(d.yPlacement1) + s.evalVarDelta(d.yPlace1Var, coords)
-				state[pos].xAdv += float64(d.xAdvance1) + s.evalVarDelta(d.xAdv1Var, coords)
+				state[pos].xAdv += dxAdv1
 				state[pos].yAdv += float64(d.yAdvance1) + s.evalVarDelta(d.yAdv1Var, coords)
 				state[nextPos].xPlace += float64(d.xPlacement2) + s.evalVarDelta(d.xPlace2Var, coords)
 				state[nextPos].yPlace += float64(d.yPlacement2) + s.evalVarDelta(d.yPlace2Var, coords)
-				state[nextPos].xAdv += float64(d.xAdvance2) + s.evalVarDelta(d.xAdv2Var, coords)
+				state[nextPos].xAdv += dxAdv2
 				state[nextPos].yAdv += float64(d.yAdvance2) + s.evalVarDelta(d.yAdv2Var, coords)
+				if rtl {
+					state[pos].rtlAdvShift += dxAdv1
+					state[nextPos].rtlAdvShift += dxAdv2
+				}
 				if hasSecond {
 					return nextPos - pos + 1, true
 				}
@@ -4826,6 +4844,7 @@ func (s *sfntShaping) applyGPOSLookupAt(gids []uint16, compIdxs []int, state []g
 			entryY := float64(nextRec.entry.y) + s.evalVarDelta(nextRec.entry.yVar, coords)
 			if lk.lookupFlag&lookupFlagRightToLeft != 0 {
 				state[nextPos].xAdv = entryX - state[nextPos].origAdv
+				state[nextPos].rtlAdvShift = 0
 				state[pos].xPlace -= exitX
 				state[pos].xAdv -= exitX
 				state[pos].cursiveNext = nextPos
@@ -4948,7 +4967,7 @@ func (s *sfntShaping) applyGPOSLookupAt(gids []uint16, compIdxs []int, state []g
 					break
 				}
 				if int(rec.seqIndex) < len(inPos) {
-					if _, hit := s.applyGPOSLookupAt(gids, compIdxs, state, inPos[rec.seqIndex], rec.lookupIndex, coords, depth+1, budget); hit {
+					if _, hit := s.applyGPOSLookupAtDir(gids, compIdxs, state, inPos[rec.seqIndex], rec.lookupIndex, coords, depth+1, budget, rtl); hit {
 						applied = true
 					}
 				}
@@ -4996,6 +5015,13 @@ func (s *sfntShaping) applyGPOSLookupAt(gids []uint16, compIdxs []int, state []g
 // 入参: dst 可复用输出缓冲, script OpenType脚本标签, lang 语言标签或BCP47语言码, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引, unitsPerEm 每EM设计单位数, enableKern 是否启用字偶距, coords 归一化可变轴坐标切片, extraFeatures 额外启用的GPOS特性标签列表
 // 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
 func (s *sfntShaping) applyGPOSWithFeaturesForLangCoordsInto(dst []GlyphPos, script, lang string, gids []uint16, advances []float64, compIdxs []int, unitsPerEm float64, enableKern bool, coords []float64, extraFeatures ...string) []GlyphPos {
+	return s.applyGPOSWithFeaturesForLangCoordsDirInto(dst, script, lang, gids, advances, compIdxs, unitsPerEm, enableKern, false, coords, extraFeatures...)
+}
+
+// applyGPOSWithFeaturesForLangCoordsDirInto 按脚本、语言系统标签、文本方向与可变轴坐标执行GPOS定位（含FeatureVariations、VariationIndex与RTL视觉侧xAdvance偏移）
+// 入参: dst 可复用输出缓冲, script OpenType脚本标签, lang 语言标签或BCP47语言码, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引, unitsPerEm 每EM设计单位数, enableKern 是否启用字偶距, rtl 是否为从右到左段落, coords 归一化可变轴坐标切片, extraFeatures 额外启用的GPOS特性标签列表
+// 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
+func (s *sfntShaping) applyGPOSWithFeaturesForLangCoordsDirInto(dst []GlyphPos, script, lang string, gids []uint16, advances []float64, compIdxs []int, unitsPerEm float64, enableKern, rtl bool, coords []float64, extraFeatures ...string) []GlyphPos {
 	n := len(gids)
 	var out []GlyphPos
 	if cap(dst) >= n {
@@ -5097,7 +5123,7 @@ func (s *sfntShaping) applyGPOSWithFeaturesForLangCoordsInto(dst []GlyphPos, scr
 			continue
 		}
 		for pos := 0; pos < n && stepBudget > 0; {
-			step, _ := s.applyGPOSLookupAt(gids, compIdxs, state, pos, lkIdx, coords, 0, &stepBudget)
+			step, _ := s.applyGPOSLookupAtDir(gids, compIdxs, state, pos, lkIdx, coords, 0, &stepBudget, rtl)
 			if step < 1 {
 				step = 1
 			}
@@ -5125,6 +5151,9 @@ func (s *sfntShaping) applyGPOSWithFeaturesForLangCoordsInto(dst []GlyphPos, scr
 				}
 				if matched {
 					state[lastBase].xAdv += float64(total)
+					if rtl {
+						state[lastBase].rtlAdvShift += float64(total)
+					}
 				}
 			}
 			lastBase = i
@@ -5140,7 +5169,7 @@ func (s *sfntShaping) applyGPOSWithFeaturesForLangCoordsInto(dst []GlyphPos, scr
 	if !hasComplex {
 		for i := 0; i < n; i++ {
 			out[i] = GlyphPos{
-				XOffset:  state[i].xPlace * toEM,
+				XOffset:  (state[i].xPlace + state[i].rtlAdvShift) * toEM,
 				YOffset:  state[i].yPlace * toEM,
 				XAdvance: state[i].xAdv * toEM,
 				YAdvance: state[i].yAdv * toEM,
@@ -5194,7 +5223,7 @@ func (s *sfntShaping) applyGPOSWithFeaturesForLangCoordsInto(dst []GlyphPos, scr
 			absX[idx] = px + state[idx].attachDX + state[idx].xPlace
 			absY[idx] = py + state[idx].attachDY + cursiveY[idx]
 		} else {
-			absX[idx] = curX[idx] + state[idx].xPlace
+			absX[idx] = curX[idx] + state[idx].xPlace + state[idx].rtlAdvShift
 			absY[idx] = cursiveY[idx]
 		}
 		return absX[idx], absY[idx]

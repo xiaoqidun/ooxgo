@@ -13630,7 +13630,9 @@ func drawChartTrendlineMapped(cs *chartSpace, tr chartTrendline, pts []chartPoin
 		return fmt.Sprintf("%.4g", v)
 	}
 	var eval func(x float64) (float64, bool)
+	var r2Eval func(x float64) (float64, bool)
 	var r2Pts []chartPoint2D
+	var r2EvalPts []chartPoint2D
 	eqLabel := ""
 	switch tr.kind {
 	case "log":
@@ -13675,6 +13677,10 @@ func drawChartTrendlineMapped(cs *chartSpace, tr chartTrendline, pts []chartPoin
 		eval = func(x float64) (float64, bool) {
 			return a * math.Exp(b*x), true
 		}
+		r2EvalPts = tPts
+		r2Eval = func(x float64) (float64, bool) {
+			return coeff[0] + coeff[1]*x, true
+		}
 		eqLabel = "y = " + fmtCoeff(a) + "e^(" + fmtCoeff(b) + "x)"
 	case "power":
 		var tPts []chartPoint2D
@@ -13695,6 +13701,10 @@ func drawChartTrendlineMapped(cs *chartSpace, tr chartTrendline, pts []chartPoin
 				return 0, false
 			}
 			return a * math.Pow(x, b), true
+		}
+		r2EvalPts = tPts
+		r2Eval = func(x float64) (float64, bool) {
+			return coeff[0] + coeff[1]*x, true
 		}
 		eqLabel = "y = " + fmtCoeff(a) + "x^" + fmtCoeff(b)
 	case "poly":
@@ -13814,14 +13824,22 @@ func drawChartTrendlineMapped(cs *chartSpace, tr chartTrendline, pts []chartPoin
 			labelParts = append(labelParts, eqLabel)
 		}
 		if tr.dispRSqr {
+			r2Src := r2EvalPts
+			if len(r2Src) == 0 {
+				r2Src = r2Pts
+			}
+			r2Fn := r2Eval
+			if r2Fn == nil {
+				r2Fn = eval
+			}
 			meanY := 0.0
-			for _, p := range r2Pts {
+			for _, p := range r2Src {
 				meanY += p.y
 			}
-			meanY /= float64(len(r2Pts))
+			meanY /= float64(len(r2Src))
 			ssTot, ssRes := 0.0, 0.0
-			for _, p := range r2Pts {
-				if py, ok := eval(p.x); ok {
+			for _, p := range r2Src {
+				if py, ok := r2Fn(p.x); ok {
 					ssRes += (p.y - py) * (p.y - py)
 				}
 				ssTot += (p.y - meanY) * (p.y - meanY)

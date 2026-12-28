@@ -18029,10 +18029,7 @@ func (p *Presentation) AppendPresentation(src *Presentation) error {
 				}
 			}
 			if oldIdx < 0 {
-				if len(srcOrigSlideParts) > 0 || len(srcPartToOldIdx) > 0 {
-					return "", false
-				}
-				return uri, true
+				return "", false
 			}
 			newIdx, ok := indexMap[oldIdx]
 			if !ok {

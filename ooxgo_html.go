@@ -367,15 +367,17 @@ type htmlDocxFlowStyleRec struct {
 
 // htmlDocxFlowFieldCtx 保存DOCX流式导出期间动态域求解所需的只读汇总索引
 type htmlDocxFlowFieldCtx struct {
-	doc          *WordDocument
-	totalPages   int
-	numWords     int
-	numChars     int
-	styleRecs    []htmlDocxFlowStyleRec
-	styleIDNames map[string]string
-	bookmarkText map[string]string
-	bookmarkPage map[string]int
-	noteSeq      map[string]int
+	doc           *WordDocument
+	totalPages    int
+	numWords      int
+	numChars      int
+	secStartPage  []int
+	secPageCounts []int
+	styleRecs     []htmlDocxFlowStyleRec
+	styleIDNames  map[string]string
+	bookmarkText  map[string]string
+	bookmarkPage  map[string]int
+	noteSeq       map[string]int
 }
 
 // htmlDocxFlowListState 维护DOCX流式导出期间多级自动编号列表的实时层级计数状态
@@ -1260,19 +1262,11 @@ func htmlAppendSelectableTextOverlay(dst *bytes.Buffer, elems []SceneElement, sw
 		}
 		isVertRot := t.Vertical && !t.Kumimoji && isVerticalRotateMode(t.VerticalMode)
 		isStackVert := t.Vertical && !t.Kumimoji && !isVertRot
-		scaleX := t.CharScaleX
-		if !isFiniteFloat(scaleX) || scaleX <= 0 {
-			scaleX = 1.0
+		var swFonts *fontCatalog
+		if sw != nil {
+			swFonts = sw.fonts
 		}
-		if t.Vertical && t.Kumimoji {
-			rawSpan := t.Width
-			if rawSpan <= 0 {
-				rawSpan = size * float64(utf8.RuneCountInString(t.Text)) * 0.6
-			}
-			if rawSpan*scaleX > size {
-				scaleX = size / rawSpan
-			}
-		}
+		scaleX := resolveTextScaleX(t, size, 0, swFonts)
 		textX := t.X
 		textY := baseY
 		if isStackVert {
@@ -2405,7 +2399,7 @@ func htmlWriteDocumentCoreWithMedia(ctx context.Context, scenes []*PageScene, me
 		_, _ = bw.WriteString(`.oox-slide{display:none;position:relative;width:min(100cqw,calc(100cqh * var(--ar,16/9)));aspect-ratio:var(--ar,16/9);max-width:100%;max-height:100%;background:#fff;border:1px solid var(--slide-bd);overflow:hidden}.oox-slide.active{display:flex;align-items:center;justify-content:center}`)
 		_, _ = bw.WriteString(`.oox-slide .oox-svg{width:100%;height:100%;display:block}.oox-el{transform-box:fill-box;transform-origin:center}.oox-hidden{opacity:0!important;visibility:hidden!important;pointer-events:none!important;user-select:none!important;-webkit-user-select:none!important}.oox-text-layer [data-oox-trigger]{pointer-events:none!important;user-select:none!important;-webkit-user-select:none!important}`)
 		if showOutline {
-			_, _ = bw.WriteString(`.oox-side{position:absolute;top:0;left:0;bottom:0;width:min(240px,78vw);background:var(--pill);backdrop-filter:blur(18px);border-right:1px solid var(--pill-bd);color:var(--pill-ink);padding:8px;overflow:auto;scrollbar-width:thin;z-index:30;transform:translateX(-100%);transition:transform .2s ease;display:flex;flex-direction:column;gap:2px}.oox-side.open{transform:translateX(0)}`)
+			_, _ = bw.WriteString(`.oox-side{position:absolute;top:0;left:0;bottom:0;width:min(240px,78vw);background:var(--pill);backdrop-filter:blur(18px);border-right:1px solid var(--pill-bd);color:var(--pill-ink);padding:8px;overflow:auto;scrollbar-width:thin;z-index:30;visibility:hidden;transform:translateX(-100%);transition:transform .2s ease,visibility .2s ease;display:flex;flex-direction:column;gap:2px}.oox-side.open{transform:translateX(0);visibility:visible}`)
 			_, _ = bw.WriteString(`.oox-side-hd{display:flex;align-items:center;justify-content:space-between;padding:0 0 6px 8px;font-size:12px;font-weight:600;color:var(--pill-muted)}.oox-side-close{width:26px;height:26px;border:none;border-radius:6px;background:transparent;color:var(--pill-muted);display:inline-flex;align-items:center;justify-content:center;cursor:pointer}.oox-side-close:hover{background:rgba(128,128,128,.16);color:var(--pill-ink)}`)
 			_, _ = bw.WriteString(`.oox-ol-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:1px}.oox-ol-list .oox-ol-list{padding-left:10px}.oox-ol-item{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:5px 8px;border-radius:6px;color:var(--pill-ink);text-decoration:none;font-size:13px;white-space:nowrap}.oox-ol-item span:first-child{overflow:hidden;text-overflow:ellipsis}.oox-ol-item:hover,.oox-ol-item.active{background:rgba(128,128,128,.16)}.oox-ol-pg{color:var(--pill-muted);font-size:11px;font-variant-numeric:tabular-nums}`)
 		}
@@ -2447,7 +2441,7 @@ func htmlWriteDocumentCoreWithMedia(ctx context.Context, scenes []*PageScene, me
 		if showOutline {
 			_, _ = bw.WriteString(`.oox-shell{display:flex;min-height:100%;width:100%}`)
 			_, _ = bw.WriteString(`.oox-side{width:240px;min-width:240px;flex-shrink:0;background:var(--surface);border-right:1px solid var(--border);position:sticky;top:0;height:100dvh;padding:8px;overflow:auto;scrollbar-width:thin;display:flex;flex-direction:column;gap:2px;transition:width .18s ease,min-width .18s ease,padding .18s ease,border-width .18s ease,opacity .18s ease}`)
-			_, _ = bw.WriteString(`.oox-side.collapsed{width:0;min-width:0;padding:0;border-right-width:0;opacity:0;overflow:hidden;pointer-events:none}`)
+			_, _ = bw.WriteString(`.oox-side.collapsed{width:0;min-width:0;padding:0;border-right-width:0;opacity:0;visibility:hidden;overflow:hidden;pointer-events:none}`)
 			_, _ = bw.WriteString(`.oox-side-hd{display:flex;align-items:center;justify-content:space-between;padding:0 0 6px 8px;font-size:12px;font-weight:600;color:var(--muted);letter-spacing:.04em}`)
 			_, _ = bw.WriteString(`.oox-icon-btn{width:26px;height:26px;border:none;border-radius:6px;background:transparent;color:var(--muted);display:inline-flex;align-items:center;justify-content:center;cursor:pointer}.oox-icon-btn:hover{background:var(--hover);color:var(--ink)}`)
 			_, _ = bw.WriteString(`.oox-ol-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:1px}.oox-ol-list .oox-ol-list{padding-left:10px}.oox-ol-item{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:5px 8px;border-radius:6px;color:var(--muted);text-decoration:none;font-size:13px;white-space:nowrap;transition:background .15s,color .15s}.oox-ol-item span:first-child{overflow:hidden;text-overflow:ellipsis}.oox-ol-item:hover,.oox-ol-item.active{background:var(--hover);color:var(--ink)}.oox-ol-pg{font-size:11px;opacity:.6;font-variant-numeric:tabular-nums}`)
@@ -2481,9 +2475,11 @@ func htmlWriteDocumentCoreWithMedia(ctx context.Context, scenes []*PageScene, me
 	if opts.Mode == HTMLModeSlides {
 		_, _ = bw.WriteString(`<div class="oox-app">`)
 		if showOutline {
-			_, _ = bw.WriteString(`<aside id="ooxSide" class="oox-side"><div class="oox-side-hd"><span>`)
+			_, _ = bw.WriteString(`<aside id="ooxSide" class="oox-side" aria-hidden="true" inert><div class="oox-side-hd"><span>`)
 			_, _ = bw.WriteString(html.EscapeString(l10n.outlineBtn))
 			_, _ = bw.WriteString(`</span><button id="ooxSideClose" class="oox-side-close" type="button" title="`)
+			_, _ = bw.WriteString(html.EscapeString(l10n.collapseBtn))
+			_, _ = bw.WriteString(`" aria-label="`)
 			_, _ = bw.WriteString(html.EscapeString(l10n.collapseBtn))
 			_, _ = bw.WriteString(`">`)
 			_, _ = bw.WriteString(htmlIconClose)
@@ -2517,11 +2513,15 @@ func htmlWriteDocumentCoreWithMedia(ctx context.Context, scenes []*PageScene, me
 		if showOutline {
 			_, _ = bw.WriteString(`<button id="ooxBtnOut" type="button" title="`)
 			_, _ = bw.WriteString(html.EscapeString(l10n.outlineBtn))
-			_, _ = bw.WriteString(`">`)
+			_, _ = bw.WriteString(`" aria-label="`)
+			_, _ = bw.WriteString(html.EscapeString(l10n.outlineBtn))
+			_, _ = bw.WriteString(`" aria-expanded="false" aria-controls="ooxSide">`)
 			_, _ = bw.WriteString(htmlIconSide)
 			_, _ = bw.WriteString(`</button><span class="oox-sep"></span>`)
 		}
 		_, _ = bw.WriteString(`<button id="ooxPrev" type="button" title="`)
+		_, _ = bw.WriteString(html.EscapeString(l10n.prevBtn))
+		_, _ = bw.WriteString(`" aria-label="`)
 		_, _ = bw.WriteString(html.EscapeString(l10n.prevBtn))
 		_, _ = bw.WriteString(`">`)
 		_, _ = bw.WriteString(htmlIconPrev)
@@ -2529,21 +2529,29 @@ func htmlWriteDocumentCoreWithMedia(ctx context.Context, scenes []*PageScene, me
 		_, _ = bw.WriteString(strconv.Itoa(max(len(rendered), 1)))
 		_, _ = bw.WriteString(`</span><button id="ooxNext" type="button" title="`)
 		_, _ = bw.WriteString(html.EscapeString(l10n.nextBtn))
+		_, _ = bw.WriteString(`" aria-label="`)
+		_, _ = bw.WriteString(html.EscapeString(l10n.nextBtn))
 		_, _ = bw.WriteString(`">`)
 		_, _ = bw.WriteString(htmlIconNext)
 		_, _ = bw.WriteString(`</button><span class="oox-sep"></span>`)
 		if opts.IncludeNotes {
 			_, _ = bw.WriteString(`<button id="ooxBtnNotes" type="button" title="`)
 			_, _ = bw.WriteString(html.EscapeString(l10n.notesBtn))
-			_, _ = bw.WriteString(`">`)
+			_, _ = bw.WriteString(`" aria-label="`)
+			_, _ = bw.WriteString(html.EscapeString(l10n.notesBtn))
+			_, _ = bw.WriteString(`" aria-expanded="false" aria-controls="ooxNotes">`)
 			_, _ = bw.WriteString(htmlIconNotes)
 			_, _ = bw.WriteString(`</button>`)
 		}
 		_, _ = bw.WriteString(`<button id="ooxBtnTheme" type="button" title="`)
 		_, _ = bw.WriteString(html.EscapeString(l10n.themeBtn))
+		_, _ = bw.WriteString(`" aria-label="`)
+		_, _ = bw.WriteString(html.EscapeString(l10n.themeBtn))
 		_, _ = bw.WriteString(`">`)
 		_, _ = bw.WriteString(htmlIconTheme)
 		_, _ = bw.WriteString(`</button><button id="ooxBtnFS" class="oox-btn-fs" type="button" title="`)
+		_, _ = bw.WriteString(html.EscapeString(l10n.fsBtn))
+		_, _ = bw.WriteString(`" aria-label="`)
 		_, _ = bw.WriteString(html.EscapeString(l10n.fsBtn))
 		_, _ = bw.WriteString(`">`)
 		_, _ = bw.WriteString(htmlIconFS)
@@ -2556,6 +2564,9 @@ func htmlWriteDocumentCoreWithMedia(ctx context.Context, scenes []*PageScene, me
 		_, _ = bw.WriteString(safeJSON)
 		_, _ = bw.WriteString(`;var slides=Array.from(document.querySelectorAll('.oox-slide'));var cur=0,step=0,timers=[],advTimer=0,downX=0,downY=0,idleT=0;`)
 		_, _ = bw.WriteString(`var counter=document.getElementById('ooxCounter'),prog=document.getElementById('ooxProg'),notes=document.getElementById('ooxNotes'),side=document.getElementById('ooxSide'),stage=document.getElementById('ooxStage'),bar=document.getElementById('ooxBar');`)
+		_, _ = bw.WriteString(`var bo=document.getElementById('ooxBtnOut'),bc=document.getElementById('ooxSideClose'),bn=document.getElementById('ooxBtnNotes'),bt=document.getElementById('ooxBtnTheme'),bfs=document.getElementById('ooxBtnFS');`)
+		_, _ = bw.WriteString(`function setSide(open){if(!side)return;var v=!!open;side.classList.toggle('open',v);side.inert=!v;side.setAttribute('aria-hidden',v?'false':'true');if(bo)bo.setAttribute('aria-expanded',v?'true':'false');}`)
+		_, _ = bw.WriteString(`function setNotes(open){if(!notes)return;var v=!!open;notes.classList.toggle('open',v);if(bn)bn.setAttribute('aria-expanded',v?'true':'false');}`)
 		_, _ = bw.WriteString(`function keepBar(){return(bar&&bar.matches&&(bar.matches(':hover')||bar.matches(':focus-within')))||(side&&side.classList.contains('open'))||(notes&&notes.classList.contains('open'));}function hideBar(force){if(!bar)return;clearTimeout(idleT);if(!force&&keepBar())return;bar.classList.add('idle');}function wake(){if(!bar)return;bar.classList.remove('idle');clearTimeout(idleT);idleT=setTimeout(function(){hideBar(false);},1200);}`)
 		_, _ = bw.WriteString(`function escSel(s){return String(s).replace(/\\/g,'\\\\').replace(/"/g,'\\"').replace(/\n/g,'\\a ').replace(/\r/g,'\\d ').replace(/\f/g,'\\c ');}`)
 		_, _ = bw.WriteString(`function clearAdv(){if(advTimer){clearTimeout(advTimer);advTimer=0;}}`)
@@ -2567,30 +2578,33 @@ func htmlWriteDocumentCoreWithMedia(ctx context.Context, scenes []*PageScene, me
 		_, _ = bw.WriteString(`function runAnim(sl,a){targetsOf(sl,a).forEach(function(e){e.classList.remove('oox-hidden');clearDim(e);e.style.animation='none';void e.offsetWidth;var fill=a.effectClass==='exit'?'forwards':'both';e.style.animation=a.kf+' '+a.dur+'ms '+a.ease+' '+a.delay+'ms '+(a.iter||'1')+' '+(a.dir||'normal')+' '+fill;if(a.iter!=='infinite'){var it=Number(a.iter);if(!isFinite(it)||it<=0)it=1;var tot=Math.round(a.dur*it+a.delay+20);if(a.after==='hide'&&a.effectClass!=='exit'){timers.push(setTimeout(function(){e.classList.add('oox-hidden');},tot));}else if(a.after==='dim'&&a.dimColor){timers.push(setTimeout(function(){applyDim(e,a.dimColor);},tot));}}});}`)
 		_, _ = bw.WriteString(`function pickTransKF(t,dir){var d=dir||'';if(t==='cut')return 'oox_tr_cut';if(t==='push')return d==='r'?'oox_tr_push_r':(d==='u'?'oox_tr_push_u':(d==='d'?'oox_tr_push_d':'oox_tr_push_l'));if(t==='cover')return d==='r'?'oox_tr_cover_r':(d==='u'?'oox_tr_cover_u':(d==='d'?'oox_tr_cover_d':'oox_tr_cover_l'));if(t==='uncover')return d==='r'?'oox_tr_uncover_r':(d==='u'?'oox_tr_uncover_u':(d==='d'?'oox_tr_uncover_d':'oox_tr_uncover_l'));if(t==='wipe')return d==='r'?'oox_tr_wipe_r':(d==='u'?'oox_tr_wipe_u':(d==='d'?'oox_tr_wipe_d':'oox_tr_wipe_l'));if(t==='barn')return d==='v'||d==='vert'?'oox_tr_barn_v':'oox_tr_barn_h';if(t==='split')return d==='v'||d==='vert'?'oox_tr_split_v':'oox_tr_split_h';if(t==='blinds')return d==='v'||d==='vert'?'oox_tr_blinds_v':'oox_tr_blinds_h';if(t==='box')return 'oox_tr_box';if(t==='dissolve')return 'oox_tr_dissolve';if(t==='wheel')return 'oox_tr_wheel';if(t==='wedge')return 'oox_tr_wedge';if(t==='randombars')return 'oox_tr_randombars';if(t==='strips')return 'oox_tr_strips';if(t==='zoom')return 'oox_tr_zoom';return 'oox_tr_fade';}`)
 		_, _ = bw.WriteString(`function runTransition(sl,m){if(!sl||!m||!m.transType)return;var d=m.transDur||650;if(m.transType==='morph'&&m.morph&&m.morph.length){m.morph.forEach(function(p){var k=escSel(p.key);var els=sl.querySelectorAll('[data-object-name="'+k+'"],[data-shape-id="'+k+'"]');els.forEach(function(e){var dx=(p.fx+p.fw/2)-(p.tx+p.tw/2),dy=(p.fy+p.fh/2)-(p.ty+p.th/2),sx=p.fw/Math.max(p.tw,1),sy=p.fh/Math.max(p.th,1);e.style.transition='none';e.style.transform='translate('+dx+'px,'+dy+'px) scale('+sx+','+sy+')';var sh=e.querySelector('path,rect,circle,ellipse,polygon');if(sh&&p.fc&&p.tc&&p.fc!==p.tc){sh.style.transition='none';sh.style.fill=p.fc;}void e.offsetWidth;e.style.transition='transform '+p.dur+'ms cubic-bezier(.4,0,.2,1),opacity '+p.dur+'ms ease';e.style.transform='translate(0,0) scale(1,1)';if(sh&&p.fc&&p.tc&&p.fc!==p.tc){sh.style.transition='fill '+p.dur+'ms ease';sh.style.fill=p.tc;}});});return;}var kf=pickTransKF(m.transType,m.transDir);sl.style.animation='none';void sl.offsetWidth;sl.style.animation=kf+' '+d+'ms ease both';}`)
-		_, _ = bw.WriteString(`function bindTriggers(idx){var sl=slides[idx],m=D.slides[idx];if(!sl||!m||!m.triggers||!m.triggers.length||sl._ooxTB)return;sl._ooxTB=1;m.triggers.forEach(function(a){if(!a.triggerTarget)return;sl.querySelectorAll('[data-shape-id="'+escSel(a.triggerTarget)+'"]').forEach(function(btn){btn.setAttribute('data-oox-trigger','1');if(btn.closest&&btn.closest('.oox-text-layer')){btn.style.pointerEvents='none';btn.style.userSelect='none';return;}btn.style.cursor='pointer';btn.addEventListener('click',function(ev){ev.stopPropagation();runAnim(sl,a);});});});}`)
+		_, _ = bw.WriteString(`function bindTriggers(idx){var sl=slides[idx],m=D.slides[idx];if(!sl||!m||!m.triggers||!m.triggers.length||sl._ooxTB)return;sl._ooxTB=1;m.triggers.forEach(function(a){if(!a.triggerTarget)return;sl.querySelectorAll('[data-shape-id="'+escSel(a.triggerTarget)+'"]').forEach(function(btn){btn.setAttribute('data-oox-trigger','1');if(btn.closest&&btn.closest('.oox-text-layer')){btn.style.pointerEvents='none';btn.style.userSelect='none';return;}btn.style.cursor='pointer';if(!btn.hasAttribute('tabindex'))btn.setAttribute('tabindex','0');if(!btn.hasAttribute('role'))btn.setAttribute('role','button');btn.addEventListener('click',function(ev){ev.stopPropagation();runAnim(sl,a);});btn.addEventListener('keydown',function(ev){if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();ev.stopPropagation();runAnim(sl,a);}});});});}`)
 		_, _ = bw.WriteString(`function renderNotesPanel(m){if(!notes)return;notes.textContent='';if(m.notes){var nb=document.createElement('div');nb.className='oox-notes-blk';var nl=document.createElement('div');nl.className='oox-notes-lbl';nl.textContent=D.notesHeading||'Notes';var nt=document.createElement('div');nt.textContent=m.notes;nb.appendChild(nl);nb.appendChild(nt);notes.appendChild(nb);}if(m.comments&&m.comments.length){var cb=document.createElement('div');cb.className='oox-notes-blk';var cl=document.createElement('div');cl.className='oox-notes-lbl';cl.textContent=D.commentsHeading||'Comments';cb.appendChild(cl);m.comments.forEach(function(c){var ci=document.createElement('div');ci.textContent=c;cb.appendChild(ci);});notes.appendChild(cb);}}`)
 		_, _ = bw.WriteString(`function scheduleAdvance(){clearAdv();if(!slides.length)return;if(D.autoPlayMs>0){advTimer=setTimeout(next,D.autoPlayMs);return;}var m=D.slides[cur]||{};var done=!D.interactive||!m.steps||step>=m.steps.length;if(done&&m.advanceAfterMs&&m.advanceAfterMs>0&&cur+1<slides.length){advTimer=setTimeout(function(){showSlide(cur+1,true);},m.advanceAfterMs);}}`)
 		_, _ = bw.WriteString(`function showSlide(idx,animate){clearTimers();clearAdv();if(!slides.length)return;if(idx<0)idx=0;if(idx>=slides.length)idx=slides.length-1;slides.forEach(function(s,i){s.classList.toggle('active',i===idx);});cur=idx;step=0;resetSlide(cur);bindTriggers(cur);if(animate)runTransition(slides[cur],D.slides[cur]);var m=D.slides[cur]||{};if(counter)counter.textContent=(cur+1)+' / '+slides.length;if(prog)prog.style.width=((cur+1)/slides.length*100)+'%';renderNotesPanel(m);document.querySelectorAll('.oox-ol-item').forEach(function(a){a.classList.toggle('active',Number(a.getAttribute('data-target-page'))===cur);});if(D.interactive&&m.steps&&m.steps.length&&m.steps[0].step===0){m.steps[0].anims.forEach(function(a){runAnim(slides[cur],a);});step=1;}scheduleAdvance();wake();}`)
 		_, _ = bw.WriteString(`function next(){var m=D.slides[cur]||{};if(D.interactive&&m.steps&&step<m.steps.length){clearAdv();m.steps[step].anims.forEach(function(a){runAnim(slides[cur],a);});step++;scheduleAdvance();wake();return;}if(cur+1<slides.length)showSlide(cur+1,true);else if(D.autoPlayMs>0)showSlide(0,true);}`)
 		_, _ = bw.WriteString(`function prev(){var m=D.slides[cur]||{};var base=(D.interactive&&m.steps&&m.steps.length&&m.steps[0].step===0)?1:0;if(step>base){var tgt=step-1;showSlide(cur,false);while(step<tgt&&m.steps&&step<m.steps.length){m.steps[step].anims.forEach(function(a){runAnim(slides[cur],a);});step++;}scheduleAdvance();wake();return;}if(cur>0)showSlide(cur-1,true);}`)
 		_, _ = bw.WriteString(`document.getElementById('ooxNext').onclick=function(e){e.stopPropagation();next();};document.getElementById('ooxPrev').onclick=function(e){e.stopPropagation();prev();};`)
-		_, _ = bw.WriteString(`if(stage){stage.addEventListener('pointerdown',function(e){downX=e.clientX;downY=e.clientY;});stage.addEventListener('click',function(e){if(e.target.closest('a,button,input,select,textarea,audio,video,summary,.oox-bar,.oox-notes,.oox-side,[data-oox-trigger]'))return;if(Math.hypot(e.clientX-downX,e.clientY-downY)>5)return;var sel=window.getSelection&&window.getSelection().toString();if(sel&&sel.trim().length>0)return;if(side)side.classList.remove('open');next();});}`)
-		_, _ = bw.WriteString(`var bo=document.getElementById('ooxBtnOut'),bc=document.getElementById('ooxSideClose'),bn=document.getElementById('ooxBtnNotes'),bt=document.getElementById('ooxBtnTheme'),bfs=document.getElementById('ooxBtnFS');`)
-		_, _ = bw.WriteString(`if(bo&&side)bo.onclick=function(e){e.stopPropagation();side.classList.toggle('open');wake();};if(bc&&side)bc.onclick=function(e){e.stopPropagation();side.classList.remove('open');wake();};if(bn&&notes)bn.onclick=function(e){e.stopPropagation();notes.classList.toggle('open');wake();};if(bt)bt.onclick=function(e){e.stopPropagation();var t=document.documentElement.getAttribute('data-theme')==='dark'?'light':'dark';if(t==='dark')document.documentElement.setAttribute('data-theme','dark');else document.documentElement.removeAttribute('data-theme');wake();};if(bfs)bfs.onclick=function(e){e.stopPropagation();if(!document.fullscreenElement)document.documentElement.requestFullscreen&&document.documentElement.requestFullscreen();else document.exitFullscreen&&document.exitFullscreen();wake();};`)
-		_, _ = bw.WriteString(`document.querySelectorAll('[data-target-page]').forEach(function(a){a.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();var p=Number(a.getAttribute('data-target-page'));if(!isNaN(p)){showSlide(p,true);if(side)side.classList.remove('open');}});});`)
-		_, _ = bw.WriteString(`if(bar)bar.addEventListener('mouseleave',wake);document.addEventListener('pointermove',wake,{passive:true});document.addEventListener('pointerdown',wake,{passive:true});document.addEventListener('focusin',wake);document.addEventListener('mouseleave',function(){hideBar(false);});window.addEventListener('blur',function(){hideBar(true);});document.addEventListener('keydown',function(e){wake();var t=e.target;if(t&&(t.isContentEditable||(t.closest&&t.closest('input,textarea,select,[contenteditable="true"]'))))return;var isAct=t&&t.closest&&t.closest('button,a,summary,audio,video,[role="button"]');if(e.key==='ArrowRight'||e.key==='PageDown'||((e.key===' '||e.key==='Enter')&&!isAct)){e.preventDefault();next();}else if(e.key==='ArrowLeft'||e.key==='Backspace'||e.key==='PageUp'){e.preventDefault();prev();}else if(e.key==='Home'){showSlide(0,true);}else if(e.key==='End'){showSlide(slides.length-1,true);}else if((e.key==='n'||e.key==='N')&&notes){notes.classList.toggle('open');}else if((e.key==='o'||e.key==='O')&&side){side.classList.toggle('open');}else if((e.key==='f'||e.key==='F')&&bfs){bfs.click();}});`)
-		_, _ = bw.WriteString(`showSlide(0,false);})();</script>`)
+		_, _ = bw.WriteString(`if(stage){stage.addEventListener('pointerdown',function(e){downX=e.clientX;downY=e.clientY;});stage.addEventListener('click',function(e){if(e.target.closest('a,button,input,select,textarea,audio,video,summary,.oox-bar,.oox-notes,.oox-side,[data-oox-trigger]'))return;if(Math.hypot(e.clientX-downX,e.clientY-downY)>5)return;var sel=window.getSelection&&window.getSelection().toString();if(sel&&sel.trim().length>0)return;setSide(false);next();});}`)
+		_, _ = bw.WriteString(`if(bo&&side)bo.onclick=function(e){e.stopPropagation();setSide(!side.classList.contains('open'));wake();};if(bc&&side)bc.onclick=function(e){e.stopPropagation();setSide(false);wake();};if(bn&&notes)bn.onclick=function(e){e.stopPropagation();setNotes(!notes.classList.contains('open'));wake();};if(bt)bt.onclick=function(e){e.stopPropagation();var t=document.documentElement.getAttribute('data-theme')==='dark'?'light':'dark';if(t==='dark')document.documentElement.setAttribute('data-theme','dark');else document.documentElement.removeAttribute('data-theme');wake();};if(bfs)bfs.onclick=function(e){e.stopPropagation();if(document.documentElement.getAttribute('data-embed')==='1')return;if(!document.fullscreenElement)document.documentElement.requestFullscreen&&document.documentElement.requestFullscreen();else document.exitFullscreen&&document.exitFullscreen();wake();};`)
+		_, _ = bw.WriteString(`document.querySelectorAll('[data-target-page]').forEach(function(a){a.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();var p=Number(a.getAttribute('data-target-page'));if(!isNaN(p)){showSlide(p,true);setSide(false);}});});`)
+		_, _ = bw.WriteString(`if(bar)bar.addEventListener('mouseleave',wake);document.addEventListener('pointermove',wake,{passive:true});document.addEventListener('pointerdown',wake,{passive:true});document.addEventListener('focusin',wake);document.addEventListener('mouseleave',function(){hideBar(false);});window.addEventListener('blur',function(){hideBar(true);});document.addEventListener('keydown',function(e){if(e.ctrlKey||e.metaKey||e.altKey)return;wake();var t=e.target;if(t&&(t.isContentEditable||(t.closest&&t.closest('input,textarea,select,[contenteditable="true"]'))))return;if(e.key==='Escape'){var cl=false;if(side&&side.classList.contains('open')){setSide(false);cl=true;}if(notes&&notes.classList.contains('open')){setNotes(false);cl=true;}if(cl){e.preventDefault();wake();}return;}var isMedia=t&&t.closest&&t.closest('audio,video');var isAct=t&&t.closest&&t.closest('button,a,summary,audio,video,[role="button"]');if((e.key==='ArrowRight'&&!isMedia)||e.key==='PageDown'||((e.key===' '||e.key==='Enter')&&!isAct)){e.preventDefault();next();}else if((e.key==='ArrowLeft'&&!isMedia)||e.key==='Backspace'||e.key==='PageUp'){e.preventDefault();prev();}else if(e.key==='Home'){showSlide(0,true);}else if(e.key==='End'){showSlide(slides.length-1,true);}else if((e.key==='n'||e.key==='N')&&notes){setNotes(!notes.classList.contains('open'));}else if((e.key==='o'||e.key==='O')&&side){setSide(!side.classList.contains('open'));}else if((e.key==='f'||e.key==='F')&&bfs&&document.documentElement.getAttribute('data-embed')!=='1'){bfs.click();}});`)
+		_, _ = bw.WriteString(`setSide(false);setNotes(false);showSlide(0,false);})();</script>`)
 	} else {
 		if showOutline {
 			_, _ = bw.WriteString(`<button id="ooxToggle" class="oox-toggle" type="button" title="`)
 			_, _ = bw.WriteString(html.EscapeString(l10n.expandBtn))
-			_, _ = bw.WriteString(`">`)
+			_, _ = bw.WriteString(`" aria-label="`)
+			_, _ = bw.WriteString(html.EscapeString(l10n.expandBtn))
+			_, _ = bw.WriteString(`" aria-expanded="false" aria-controls="ooxSide">`)
 			_, _ = bw.WriteString(htmlIconSide)
 			_, _ = bw.WriteString(`</button><div id="ooxBackdrop" class="oox-backdrop"></div><div class="oox-shell"><aside id="ooxSide" class="oox-side"><div class="oox-side-hd"><span>`)
 			_, _ = bw.WriteString(html.EscapeString(l10n.outlineBtn))
 			_, _ = bw.WriteString(`</span><button id="ooxCollapse" class="oox-icon-btn" type="button" title="`)
 			_, _ = bw.WriteString(html.EscapeString(l10n.collapseBtn))
-			_, _ = bw.WriteString(`">`)
+			_, _ = bw.WriteString(`" aria-label="`)
+			_, _ = bw.WriteString(html.EscapeString(l10n.collapseBtn))
+			_, _ = bw.WriteString(`" aria-expanded="true" aria-controls="ooxSide">`)
 			_, _ = bw.WriteString(htmlIconSide)
 			_, _ = bw.WriteString(`</button></div>`)
 			htmlWriteOutlineList(bw, effOutlines, false)
@@ -2643,7 +2657,7 @@ func htmlWriteDocumentCoreWithMedia(ctx context.Context, scenes []*PageScene, me
 	return bw.Flush()
 }
 
-// htmlRemapOutlinesForSelected 按选页索引过滤大纲树并将原始页码重映射为导出后的连续新页码
+// htmlRemapOutlinesForSelected 按选页索引过滤大纲树并将原始页码重映射为导出后的连续新页码（跨页条目命中任意有效分页均保留并指向首个选中页）
 // 入参: items 原始大纲条目切片, selected 选中的原始0基页索引切片
 // 返回: []OutlineItem 过滤并重映射后的大纲树
 func htmlRemapOutlinesForSelected(items []OutlineItem, selected []int) []OutlineItem {
@@ -2651,23 +2665,48 @@ func htmlRemapOutlinesForSelected(items []OutlineItem, selected []int) []Outline
 		return nil
 	}
 	oldToNew := htmlBuildPageRemap(selected)
-	var walk func(src []OutlineItem) []OutlineItem
-	walk = func(src []OutlineItem) []OutlineItem {
+	firstInRange := func(lo, hi int) (int, bool) {
+		for _, p := range selected {
+			if p >= lo && p < hi {
+				if mapped, ok := oldToNew[p]; ok {
+					return mapped, true
+				}
+			}
+		}
+		return 0, false
+	}
+	var walk func(src []OutlineItem, parentEnd int) []OutlineItem
+	walk = func(src []OutlineItem, parentEnd int) []OutlineItem {
 		var out []OutlineItem
-		for _, it := range src {
-			kids := walk(it.Children)
+		for i, it := range src {
+			rangeEnd := parentEnd
+			if i+1 < len(src) {
+				if src[i+1].Page >= it.Page {
+					rangeEnd = src[i+1].Page
+				}
+			}
+			kids := walk(it.Children, rangeEnd)
 			if mapped, ok := oldToNew[it.Page]; ok {
 				cp := it
 				cp.Page = mapped
 				cp.Children = kids
 				out = append(out, cp)
+			} else if rangeEnd > it.Page+1 {
+				if mapped, ok := firstInRange(it.Page+1, rangeEnd); ok {
+					cp := it
+					cp.Page = mapped
+					cp.Children = kids
+					out = append(out, cp)
+				} else if len(kids) > 0 {
+					out = append(out, kids...)
+				}
 			} else if len(kids) > 0 {
 				out = append(out, kids...)
 			}
 		}
 		return out
 	}
-	return walk(items)
+	return walk(items, math.MaxInt)
 }
 
 // htmlFlowWriteDocumentHeadWithOpts 按实际使用的特性开关裁剪CSS写出洁净、零遮挡、窄屏抽屉就绪的流式HTML5头部
@@ -4590,6 +4629,49 @@ func htmlDocxNormStyleKey(s string) string {
 	return sb.String()
 }
 
+// htmlDocxCountBlocksExplicitBreaks 统计Word块树中显式分页符与段前分页数量用于无分页快照时估算节页数
+// 入参: blks Word块切片, revMode 修订显示模式
+// 返回: int 显式分页次数
+func htmlDocxCountBlocksExplicitBreaks(blks []WordBlock, revMode string) int {
+	cnt := 0
+	var countRuns func(runs []WordRun)
+	countRuns = func(runs []WordRun) {
+		for _, r := range runs {
+			if !docxRunVisible(r, revMode) || r.Hidden || r.WebHidden {
+				continue
+			}
+			if r.PageBreak {
+				cnt++
+			}
+			if r.SDT != nil {
+				countRuns(r.SDT.Runs)
+				cnt += htmlDocxCountBlocksExplicitBreaks(r.SDT.Blocks, revMode)
+			}
+		}
+	}
+	for _, blk := range blks {
+		switch resolveWordBlockKind(blk) {
+		case "paragraph":
+			if blk.Paragraph != nil {
+				if blk.Paragraph.PageBreakBefore {
+					cnt++
+				}
+				countRuns(blk.Paragraph.Runs)
+			}
+		case "sdt":
+			if blk.SDT != nil {
+				countRuns(blk.SDT.Runs)
+				cnt += htmlDocxCountBlocksExplicitBreaks(blk.SDT.Blocks, revMode)
+			}
+		case "altChunk":
+			if blk.AltChunk != nil {
+				cnt += htmlDocxCountBlocksExplicitBreaks(blk.AltChunk.Blocks, revMode)
+			}
+		}
+	}
+	return cnt
+}
+
 // htmlDocxBuildFieldCtx 预扫描WordDocument构建流式HTML动态域求解索引上下文
 // 入参: doc Word文档模型, pageMap 可选不可变分页映射, totalPages 文档总页数
 // 返回: *htmlDocxFlowFieldCtx 动态域求解索引上下文
@@ -4736,9 +4818,138 @@ func htmlDocxBuildFieldCtx(doc *WordDocument, pageMap *htmlDOCXPageMap, totalPag
 			}
 		}
 	}
+	nSec := len(doc.Sections)
+	fctx.secStartPage = make([]int, nSec)
+	fctx.secPageCounts = make([]int, nSec)
+	secMinPage := make([]int, nSec)
+	secMaxPage := make([]int, nSec)
+	for i := range secMinPage {
+		secMinPage[i] = -1
+		secMaxPage[i] = -1
+	}
+	scanPage := 0
+	var trackSecPage func(blks []WordBlock, secIdx int)
+	trackSecPage = func(blks []WordBlock, secIdx int) {
+		if pageMap == nil || len(pageMap.pageNorms) == 0 {
+			return
+		}
+		recordPage := func(pg int) {
+			if secMinPage[secIdx] < 0 || pg < secMinPage[secIdx] {
+				secMinPage[secIdx] = pg
+			}
+			if pg > secMaxPage[secIdx] {
+				secMaxPage[secIdx] = pg
+			}
+		}
+		for _, blk := range blks {
+			switch resolveWordBlockKind(blk) {
+			case "paragraph":
+				p := blk.Paragraph
+				if p == nil {
+					continue
+				}
+				if p.PageBreakBefore && scanPage+1 < len(pageMap.pageNorms) {
+					scanPage++
+				}
+				txt, _ := docxParagraphNonMathTextWithMode(p, doc.RevisionMode)
+				nd := htmlFlowBuildAnchorNeedle(htmlFlowNormText(txt), 48)
+				if nd != "" {
+					cp := htmlFlowCompactText(nd)
+					for pi := scanPage; pi < len(pageMap.pageNorms); pi++ {
+						if strings.Contains(pageMap.pageNorms[pi], nd) || (cp != "" && strings.Contains(pageMap.pageCompacts[pi], cp)) {
+							scanPage = pi
+							recordPage(pi)
+							break
+						}
+					}
+				}
+			case "table":
+				if blk.Table != nil {
+					for _, row := range blk.Table.Rows {
+						for _, cell := range row.Cells {
+							if cell.VMergeContinue {
+								continue
+							}
+							nd := htmlFlowBuildAnchorNeedle(htmlFlowNormText(docxStructuredBlocksPlainText(cell.Blocks, doc.RevisionMode)), 36)
+							if nd == "" {
+								continue
+							}
+							cp := htmlFlowCompactText(nd)
+							for pi := scanPage; pi < len(pageMap.pageNorms); pi++ {
+								if strings.Contains(pageMap.pageNorms[pi], nd) || (cp != "" && strings.Contains(pageMap.pageCompacts[pi], cp)) {
+									scanPage = pi
+									recordPage(pi)
+									break
+								}
+							}
+						}
+					}
+				}
+			case "sdt":
+				if blk.SDT != nil {
+					trackSecPage(blk.SDT.Blocks, secIdx)
+				}
+			case "altChunk":
+				if blk.AltChunk != nil {
+					trackSecPage(blk.AltChunk.Blocks, secIdx)
+				}
+			}
+		}
+	}
 	for si, sec := range doc.Sections {
 		if sec != nil {
 			walkBlocks(sec.Blocks, si)
+			trackSecPage(sec.Blocks, si)
+		}
+	}
+	if nSec > 0 {
+		effTot := max(totalPages, 1)
+		if pageMap != nil && len(pageMap.pageNorms) > 0 {
+			if len(pageMap.pageNorms) > effTot {
+				effTot = len(pageMap.pageNorms)
+			}
+			if nSec == 1 {
+				fctx.secStartPage[0] = 0
+				fctx.secPageCounts[0] = effTot
+			} else {
+				curS := 0
+				for si := 0; si < nSec; si++ {
+					if secMinPage[si] >= 0 {
+						if secMinPage[si] > curS {
+							curS = secMinPage[si]
+						}
+					}
+					fctx.secStartPage[si] = curS
+					if secMaxPage[si] >= curS {
+						curS = secMaxPage[si] + 1
+					} else if si < nSec-1 && curS+1 < effTot {
+						curS++
+					}
+				}
+				for si := 0; si < nSec; si++ {
+					endP := effTot
+					if si+1 < nSec && fctx.secStartPage[si+1] > fctx.secStartPage[si] {
+						endP = fctx.secStartPage[si+1]
+					}
+					fctx.secPageCounts[si] = max(endP-fctx.secStartPage[si], 1)
+				}
+			}
+		} else {
+			curS := 0
+			for si, sec := range doc.Sections {
+				fctx.secStartPage[si] = curS
+				cnt := 1
+				if sec != nil {
+					cnt += htmlDocxCountBlocksExplicitBreaks(sec.Blocks, doc.RevisionMode)
+				}
+				fctx.secPageCounts[si] = cnt
+				curS += cnt
+			}
+			if nSec == 1 && effTot > fctx.secPageCounts[0] {
+				fctx.secPageCounts[0] = effTot
+			} else if curS < effTot {
+				fctx.secPageCounts[nSec-1] += effTot - curS
+			}
 		}
 	}
 	return fctx
@@ -4919,18 +5130,50 @@ func htmlDocxLookupStyleRef(fctx *htmlDocxFlowFieldCtx, rawSpec string, secIdx i
 // 入参: raw 原始文本, fieldFmt 域格式开关, fctx 动态域求解上下文, curPage 当前0基页码, secIdx 当前0基节索引, totalPages 文档总页数
 // 返回: string 求值并清理后的可展示文本
 func htmlDocxResolveFieldText(raw, fieldFmt string, fctx *htmlDocxFlowFieldCtx, curPage, secIdx, totalPages int) string {
+	return htmlDocxResolveFieldTextAtDepth(raw, fieldFmt, fctx, curPage, secIdx, totalPages, 0, nil)
+}
+
+// htmlDocxResolveFieldTextAtDepth 按递归深度上限与防重入表求解DOCX流式动态域与条件页码IFPAGE令牌
+// 入参: raw 原始文本, fieldFmt 域格式开关, fctx 动态域求解上下文, curPage 当前0基页码, secIdx 当前0基节索引, totalPages 文档总页数, depth 当前递归深度, seen 已访问IF键集合
+// 返回: string 求值并清理后的可展示文本
+func htmlDocxResolveFieldTextAtDepth(raw, fieldFmt string, fctx *htmlDocxFlowFieldCtx, curPage, secIdx, totalPages, depth int, seen map[string]bool) string {
 	if !strings.ContainsRune(raw, '{') {
 		return raw
 	}
+	if depth > 16 {
+		return htmlDocxStripInternalTokens(raw)
+	}
+	hasPrefixFold := func(str, pref string) bool {
+		return len(str) >= len(pref) && strings.EqualFold(str[:len(pref)], pref)
+	}
+	secStart := 0
+	if fctx != nil && secIdx >= 0 && secIdx < len(fctx.secStartPage) {
+		secStart = fctx.secStartPage[secIdx]
+	}
 	pageNum := max(curPage+1, 1)
 	totPages := max(totalPages, 1)
+	secPages := totPages
+	if fctx != nil && secIdx >= 0 && secIdx < len(fctx.secPageCounts) && fctx.secPageCounts[secIdx] > 0 {
+		secPages = fctx.secPageCounts[secIdx]
+	}
 	secFmt := ""
 	if fctx != nil && fctx.doc != nil && secIdx >= 0 && secIdx < len(fctx.doc.Sections) && fctx.doc.Sections[secIdx] != nil {
 		sec := fctx.doc.Sections[secIdx]
-		if sec.HasPageNumStart && sec.PageNumStart >= 0 && curPage == 0 {
-			pageNum = sec.PageNumStart
-		}
 		secFmt = sec.PageNumFormat
+		if sec.HasPageNumStart && sec.PageNumStart >= 0 {
+			pageNum = sec.PageNumStart + max(curPage-secStart, 0)
+		} else {
+			for prev := secIdx - 1; prev >= 0; prev-- {
+				if ps := fctx.doc.Sections[prev]; ps != nil && ps.HasPageNumStart && ps.PageNumStart >= 0 {
+					pStart := 0
+					if prev < len(fctx.secStartPage) {
+						pStart = fctx.secStartPage[prev]
+					}
+					pageNum = ps.PageNumStart + max(curPage-pStart, 0)
+					break
+				}
+			}
+		}
 	}
 	stripSwitches := func(spec string) string {
 		spec = strings.TrimSpace(spec)
@@ -4942,6 +5185,132 @@ func htmlDocxResolveFieldText(raw, fieldFmt string, fctx *htmlDocxFlowFieldCtx, 
 			}
 		}
 		return spec
+	}
+	resolveDocVar := func(rawSpec string) string {
+		fp := docxParseFieldInstruction("DOCVARIABLE " + strings.TrimSpace(rawSpec))
+		key := strings.TrimSpace(strings.Join(fp.args, " "))
+		rep := ""
+		if fctx != nil && fctx.doc != nil && key != "" {
+			if v, ok := fctx.doc.DocVars[key]; ok {
+				rep = v
+			} else {
+				for dk, dv := range fctx.doc.DocVars {
+					if strings.EqualFold(strings.TrimSpace(dk), key) {
+						rep = dv
+						break
+					}
+				}
+			}
+		}
+		rep = htmlDocxStripInternalTokens(rep)
+		if sw := fp.switches[`\*`]; sw != "" {
+			rep = docxFormatFieldText(rep, sw)
+		}
+		return docxFormatFieldText(rep, fieldFmt)
+	}
+	resolveDocProp := func(rawSpec string) string {
+		fp := docxParseFieldInstruction("DOCPROPERTY " + strings.TrimSpace(rawSpec))
+		key := strings.TrimSpace(strings.Join(fp.args, " "))
+		rep := ""
+		if fctx != nil && fctx.doc != nil && key != "" {
+			if v, ok := docxEvalDocProperty(fctx.doc.Properties, key); ok {
+				rep = v
+			}
+		}
+		rep = htmlDocxStripInternalTokens(rep)
+		if sw := fp.switches[`\*`]; sw != "" {
+			rep = docxFormatFieldText(rep, sw)
+		}
+		return docxFormatFieldText(rep, fieldFmt)
+	}
+	resolveNoteRef := func(rawSpec string) string {
+		fp := docxParseFieldInstruction("NOTEREF " + strings.TrimSpace(rawSpec))
+		bm := ""
+		if len(fp.args) > 0 {
+			bm = strings.TrimSpace(fp.args[0])
+		}
+		rep := ""
+		if fctx != nil && bm != "" {
+			if seq := fctx.noteSeq["bm:"+strings.ToLower(bm)]; seq > 0 {
+				rep = strconv.Itoa(seq)
+			}
+		}
+		if sw := fp.switches[`\*`]; sw != "" {
+			rep = docxFormatFieldText(rep, sw)
+		}
+		return docxFormatFieldText(rep, fieldFmt)
+	}
+	resolveIfSub := func(inner string) (string, bool) {
+		fp := docxParseFieldInstruction(inner)
+		if fp.cmd == "" {
+			return "", false
+		}
+		subFmt := fp.switches[`\*`]
+		switch fp.cmd {
+		case "PAGE":
+			return docxFormatFieldNumber(pageNum, subFmt, secFmt), true
+		case "NUMPAGES":
+			return docxFormatFieldNumber(totPages, subFmt, ""), true
+		case "SECTIONPAGES":
+			return docxFormatFieldNumber(secPages, subFmt, ""), true
+		case "SECTION":
+			return docxFormatFieldNumber(secIdx+1, subFmt, ""), true
+		case "NUMWORDS":
+			if fctx != nil {
+				return docxFormatFieldNumber(fctx.numWords, subFmt, ""), true
+			}
+			return "0", true
+		case "NUMCHARS":
+			if fctx != nil {
+				return docxFormatFieldNumber(fctx.numChars, subFmt, ""), true
+			}
+			return "0", true
+		case "DOCPROPERTY":
+			if fctx != nil && fctx.doc != nil && len(fp.args) > 0 {
+				if v, ok := docxEvalDocProperty(fctx.doc.Properties, strings.Join(fp.args, " ")); ok {
+					return docxFormatFieldText(htmlDocxStripInternalTokens(v), subFmt), true
+				}
+			}
+			return "", true
+		case "DOCVARIABLE":
+			if fctx != nil && fctx.doc != nil && len(fp.args) > 0 {
+				key := strings.TrimSpace(strings.Join(fp.args, " "))
+				if v, ok := fctx.doc.DocVars[key]; ok {
+					return docxFormatFieldText(htmlDocxStripInternalTokens(v), subFmt), true
+				}
+				for dk, dv := range fctx.doc.DocVars {
+					if strings.EqualFold(strings.TrimSpace(dk), key) {
+						return docxFormatFieldText(htmlDocxStripInternalTokens(dv), subFmt), true
+					}
+				}
+			}
+			return "", true
+		case "REF":
+			if fctx != nil && len(fp.args) > 0 {
+				return docxFormatFieldText(htmlDocxStripInternalTokens(fctx.bookmarkText[strings.ToLower(strings.TrimSpace(fp.args[0]))]), subFmt), true
+			}
+			return "", true
+		case "PAGEREF":
+			if fctx != nil && len(fp.args) > 0 {
+				if pg := fctx.bookmarkPage[strings.ToLower(strings.TrimSpace(fp.args[0]))]; pg > 0 {
+					return docxFormatFieldNumber(pg, subFmt, ""), true
+				}
+			}
+			return "", true
+		case "STYLEREF":
+			if len(fp.args) > 0 {
+				return docxFormatFieldText(htmlDocxStripInternalTokens(htmlDocxLookupStyleRef(fctx, strings.Join(fp.args, " "), secIdx)), subFmt), true
+			}
+			return "", true
+		case "NOTEREF":
+			if fctx != nil && len(fp.args) > 0 {
+				if seq := fctx.noteSeq["bm:"+strings.ToLower(strings.TrimSpace(fp.args[0]))]; seq > 0 {
+					return docxFormatFieldText(strconv.Itoa(seq), subFmt), true
+				}
+			}
+			return "", true
+		}
+		return "", false
 	}
 	var sb strings.Builder
 	sb.Grow(len(raw))
@@ -4958,29 +5327,29 @@ func htmlDocxResolveFieldText(raw, fieldFmt string, fctx *htmlDocxFlowFieldCtx, 
 		}
 		rest := raw[pos:]
 		switch {
-		case strings.HasPrefix(rest, docxFieldPageToken):
+		case hasPrefixFold(rest, docxFieldPageToken):
 			sb.WriteString(docxFormatFieldNumber(pageNum, fieldFmt, secFmt))
 			pos += len(docxFieldPageToken)
-		case strings.HasPrefix(rest, docxFieldNumPagesToken):
+		case hasPrefixFold(rest, docxFieldNumPagesToken):
 			sb.WriteString(docxFormatFieldNumber(totPages, fieldFmt, ""))
 			pos += len(docxFieldNumPagesToken)
-		case strings.HasPrefix(rest, docxFieldSectionPagesToken):
-			sb.WriteString(docxFormatFieldNumber(totPages, fieldFmt, ""))
+		case hasPrefixFold(rest, docxFieldSectionPagesToken):
+			sb.WriteString(docxFormatFieldNumber(secPages, fieldFmt, ""))
 			pos += len(docxFieldSectionPagesToken)
-		case strings.HasPrefix(rest, docxFieldSectionToken):
+		case hasPrefixFold(rest, docxFieldSectionToken):
 			sb.WriteString(docxFormatFieldNumber(secIdx+1, fieldFmt, ""))
 			pos += len(docxFieldSectionToken)
-		case strings.HasPrefix(rest, docxFieldNumWordsToken):
+		case hasPrefixFold(rest, docxFieldNumWordsToken):
 			if fctx != nil {
 				sb.WriteString(docxFormatFieldNumber(fctx.numWords, fieldFmt, ""))
 			}
 			pos += len(docxFieldNumWordsToken)
-		case strings.HasPrefix(rest, docxFieldNumCharsToken):
+		case hasPrefixFold(rest, docxFieldNumCharsToken):
 			if fctx != nil {
 				sb.WriteString(docxFormatFieldNumber(fctx.numChars, fieldFmt, ""))
 			}
 			pos += len(docxFieldNumCharsToken)
-		case strings.HasPrefix(rest, "{{__DOCX_STYLEREF__:"):
+		case hasPrefixFold(rest, "{{__DOCX_STYLEREF__:"):
 			end := strings.Index(rest[2:], "}}")
 			if end < 0 {
 				pos = len(raw)
@@ -4989,14 +5358,14 @@ func htmlDocxResolveFieldText(raw, fieldFmt string, fctx *htmlDocxFlowFieldCtx, 
 			spec := rest[len("{{__DOCX_STYLEREF__:") : 2+end]
 			sb.WriteString(docxFormatFieldText(htmlDocxStripInternalTokens(htmlDocxLookupStyleRef(fctx, spec, secIdx)), fieldFmt))
 			pos += 2 + end + 2
-		case strings.HasPrefix(rest, "{{__DOCX_"):
+		case hasPrefixFold(rest, "{{__DOCX_"):
 			end := strings.Index(rest[2:], "}}")
 			if end < 0 {
 				pos = len(raw)
 				break
 			}
 			pos += 2 + end + 2
-		case strings.HasPrefix(rest, docxFieldStyleRefPrefix):
+		case hasPrefixFold(rest, docxFieldStyleRefPrefix):
 			end := docxFindMatchingBrace(raw, pos)
 			if end < 0 {
 				pos = len(raw)
@@ -5005,7 +5374,7 @@ func htmlDocxResolveFieldText(raw, fieldFmt string, fctx *htmlDocxFlowFieldCtx, 
 			spec := raw[pos+len(docxFieldStyleRefPrefix) : end]
 			sb.WriteString(docxFormatFieldText(htmlDocxStripInternalTokens(htmlDocxLookupStyleRef(fctx, spec, secIdx)), fieldFmt))
 			pos = end + 1
-		case strings.HasPrefix(rest, docxFieldPageRefPrefix):
+		case hasPrefixFold(rest, docxFieldPageRefPrefix):
 			end := docxFindMatchingBrace(raw, pos)
 			if end < 0 {
 				pos = len(raw)
@@ -5018,7 +5387,7 @@ func htmlDocxResolveFieldText(raw, fieldFmt string, fctx *htmlDocxFlowFieldCtx, 
 				}
 			}
 			pos = end + 1
-		case strings.HasPrefix(rest, docxFieldRefPrefix):
+		case hasPrefixFold(rest, docxFieldRefPrefix):
 			end := docxFindMatchingBrace(raw, pos)
 			if end < 0 {
 				pos = len(raw)
@@ -5029,77 +5398,52 @@ func htmlDocxResolveFieldText(raw, fieldFmt string, fctx *htmlDocxFlowFieldCtx, 
 				sb.WriteString(docxFormatFieldText(htmlDocxStripInternalTokens(fctx.bookmarkText[strings.ToLower(spec)]), fieldFmt))
 			}
 			pos = end + 1
-		case strings.HasPrefix(rest, docxFieldNoteRefPrefix):
+		case hasPrefixFold(rest, docxFieldNoteRefPrefix):
 			end := docxFindMatchingBrace(raw, pos)
 			if end < 0 {
 				pos = len(raw)
 				break
 			}
-			spec := strings.TrimSpace(raw[pos+len(docxFieldNoteRefPrefix) : end])
-			if fctx != nil && spec != "" {
-				if seq := fctx.noteSeq["bm:"+strings.ToLower(spec)]; seq > 0 {
-					sb.WriteString(strconv.Itoa(seq))
-				}
-			}
+			sb.WriteString(resolveNoteRef(raw[pos+len(docxFieldNoteRefPrefix) : end]))
 			pos = end + 1
-		case strings.HasPrefix(rest, docxFieldDocVarPrefix):
+		case hasPrefixFold(rest, docxFieldDocVarPrefix):
 			end := docxFindMatchingBrace(raw, pos)
 			if end < 0 {
 				pos = len(raw)
 				break
 			}
-			key := strings.TrimSpace(raw[pos+len(docxFieldDocVarPrefix) : end])
-			rep := ""
-			if fctx != nil && fctx.doc != nil && key != "" {
-				if v, ok := fctx.doc.DocVars[key]; ok {
-					rep = v
-				} else {
-					for dk, dv := range fctx.doc.DocVars {
-						if strings.EqualFold(dk, key) {
-							rep = dv
-							break
-						}
+			sb.WriteString(resolveDocVar(raw[pos+len(docxFieldDocVarPrefix) : end]))
+			pos = end + 1
+		case hasPrefixFold(rest, docxFieldDocPropPrefix):
+			end := docxFindMatchingBrace(raw, pos)
+			if end < 0 {
+				pos = len(raw)
+				break
+			}
+			sb.WriteString(resolveDocProp(raw[pos+len(docxFieldDocPropPrefix) : end]))
+			pos = end + 1
+		case hasPrefixFold(rest, docxFieldIfPagePrefix):
+			end := docxFindMatchingBrace(raw, pos)
+			if end < 0 {
+				pos = len(raw)
+				break
+			}
+			rawIf := raw[pos+len(docxFieldIfPagePrefix) : end]
+			key := "ifpage:" + strings.ToLower(rawIf)
+			if seen == nil {
+				seen = make(map[string]bool, 4)
+			}
+			if !seen[key] {
+				seen[key] = true
+				resolvedIf := htmlDocxResolveFieldTextAtDepth(rawIf, "", fctx, curPage, secIdx, totalPages, depth+1, seen)
+				if res, ok := docxEvalIfFieldRecursive(resolvedIf, resolveIfSub, depth); ok {
+					res = htmlDocxStripInternalTokens(res)
+					if fieldFmt != "" && docxParseFieldInstruction(rawIf).switches[`\*`] == "" {
+						res = docxFormatFieldText(res, fieldFmt)
 					}
+					sb.WriteString(res)
 				}
-			}
-			sb.WriteString(docxFormatFieldText(htmlDocxStripInternalTokens(rep), fieldFmt))
-			pos = end + 1
-		case strings.HasPrefix(rest, docxFieldDocPropPrefix):
-			end := docxFindMatchingBrace(raw, pos)
-			if end < 0 {
-				pos = len(raw)
-				break
-			}
-			key := strings.ToLower(strings.TrimSpace(raw[pos+len(docxFieldDocPropPrefix) : end]))
-			rep := ""
-			if fctx != nil && fctx.doc != nil {
-				pr := fctx.doc.Properties
-				switch key {
-				case "title":
-					rep = pr.Title
-				case "author", "creator":
-					rep = pr.Creator
-				case "subject":
-					rep = pr.Subject
-				case "keywords":
-					rep = pr.Keywords
-				case "comments", "description":
-					rep = pr.Description
-				case "category":
-					rep = pr.Category
-				case "company":
-					rep = pr.Company
-				case "manager":
-					rep = pr.Manager
-				}
-			}
-			sb.WriteString(docxFormatFieldText(htmlDocxStripInternalTokens(rep), fieldFmt))
-			pos = end + 1
-		case strings.HasPrefix(rest, docxFieldIfPagePrefix):
-			end := docxFindMatchingBrace(raw, pos)
-			if end < 0 {
-				pos = len(raw)
-				break
+				delete(seen, key)
 			}
 			pos = end + 1
 		default:
@@ -5463,6 +5807,72 @@ func htmlDocxBorderIsExplicitNone(stroke *SceneStroke, explicit bool, style stri
 		return true
 	}
 	return explicit && stroke == nil
+}
+
+// htmlDocxSharedCellBorderCSS 复用docxComputeTableSharedBorders共享边框仲裁矩阵解析Word单元格单边CSS边框并支持纵向合并末行续格底边
+// 入参: tbl 所属表格指针, shared 共享边框仲裁矩阵, cell 单元格指针, tailCell 纵向合并末行续格指针(无纵向合并时为nil), ri 行索引, ci 列索引, rs 行跨度, cs 列跨度, numRows 总行数, numCols 总列数, side 边索引(0上1右2下3左)
+// 返回: string CSS边框声明值（含"none"或空串）
+func htmlDocxSharedCellBorderCSS(tbl *WordTable, shared docxTableSharedBorders, cell, tailCell *WordTableCell, ri, ci, rs, cs, numRows, numCols, side int) string {
+	if cell == nil || side < 0 || side > 3 {
+		return ""
+	}
+	if shared.isReady(numRows) {
+		var best docxBorderSpec
+		hasVisible := false
+		hasExplicitNone := false
+		collect := func(sp docxBorderSpec) {
+			if !sp.set {
+				return
+			}
+			if sp.none || sp.stroke == nil {
+				hasExplicitNone = true
+				return
+			}
+			if !hasVisible {
+				best = sp
+				hasVisible = true
+				return
+			}
+			best = docxResolveBorderConflict(best, sp)
+		}
+		switch side {
+		case 0:
+			for c := ci; c < ci+cs; c++ {
+				collect(shared.getH(ri, c))
+			}
+		case 2:
+			for c := ci; c < ci+cs; c++ {
+				collect(shared.getH(ri+rs, c))
+			}
+		case 3:
+			for r := ri; r < ri+rs; r++ {
+				collect(shared.getV(r, ci))
+			}
+		case 1:
+			for r := ri; r < ri+rs; r++ {
+				collect(shared.getV(r, ci+cs))
+			}
+		}
+		if hasVisible && best.stroke != nil {
+			if bc := htmlBorderToCSS(best.stroke); bc != "" {
+				return bc
+			}
+		}
+		if hasExplicitNone {
+			return "none"
+		}
+		if side == 2 && tailCell != nil {
+			if htmlDocxBorderIsExplicitNone(tailCell.Borders[2], tailCell.ExplicitBorders[2], tailCell.BorderStyles[2], tailCell.borderSpecs[2]) {
+				return "none"
+			}
+		}
+	}
+	if side == 2 && tailCell != nil {
+		if bc := htmlDocxCellBorderCSS(tbl, tailCell, ri+rs-1, ci, 1, cs, numRows, numCols, 2); bc != "" {
+			return bc
+		}
+	}
+	return htmlDocxCellBorderCSS(tbl, cell, ri, ci, rs, cs, numRows, numCols, side)
 }
 
 // htmlDocxCellBorderCSS 解析Word表格单元格单边生效的CSS边框值，严格保留显式none/nil以抑制默认表格细边框
@@ -6123,7 +6533,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 				}
 				continue
 			}
-			if rj.Image != nil || rj.Math != nil || rj.Chart != nil || rj.SmartArt != nil || rj.Shape != nil || rj.VML != nil || rj.Ruby != nil || rj.FormField != nil || rj.Control != nil || rj.SignatureLine != nil || rj.Tab || rj.FootnoteID > 0 || rj.EndnoteID > 0 {
+			if rj.Image != nil || rj.Math != nil || rj.Ruby != nil || rj.FormField != nil || rj.Control != nil || rj.Tab || rj.FootnoteID > 0 || rj.EndnoteID > 0 {
 				return true
 			}
 			txt := htmlDocxResolveFieldText(rj.Text, rj.FieldFormat, fieldCtx, curPage, curSecIdx, totalPages)
@@ -6132,6 +6542,9 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 			}
 			if strings.TrimSpace(txt) != "" {
 				return true
+			}
+			if htmlDocxRunIsBlock(rj) {
+				return false
 			}
 		}
 		return outerFollowing
@@ -6147,6 +6560,9 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 		}
 		if run.PageBreak {
 			feats.hasPageBreak = true
+			if pageMap == nil || len(pageNorms) == 0 {
+				curPage++
+			}
 			_, _ = blockDst.WriteString(`<div class="oox-page-break"></div>`)
 		}
 		if run.SDT != nil {
@@ -6328,16 +6744,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 			href := htmlNormalizeDOCXFlowHref(run.LinkURI, run.LinkAnchor)
 			revKind := htmlDocxRunRevisionKind(run, doc.RevisionMode)
 			hasParentUL := href != "" || revKind == "ins"
-			suppressTrailUL := !doc.compatUlTrailSpace && !hasFollowingNonSpace && (effUnderline || hasParentUL)
-			coreText := resolvedText
-			trailSpaces := ""
-			if suppressTrailUL {
-				trimmed := strings.TrimRight(resolvedText, " \t")
-				if len(trimmed) < len(resolvedText) {
-					coreText = trimmed
-					trailSpaces = resolvedText[len(trimmed):]
-				}
-			}
+			canSuppressTrailUL := !doc.compatUlTrailSpace && (effUnderline || hasParentUL)
 			effColor := run.Color
 			hasEffColor := run.directColor || (!run.fromParsedStyle && !run.ColorAuto && run.Color.A > 0 && (run.Color.R > 0.02 || run.Color.G > 0.02 || run.Color.B > 0.02)) || (run.hasExplicitColor && !run.ColorAuto)
 			if !hasEffColor && inherited.hasColor && !inherited.colorAuto {
@@ -6404,144 +6811,31 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 				}
 				_ = dst.WriteByte('>')
 			}
-			writeStyledCore := func() {
-				if st.Len() > 0 {
-					_, _ = dst.WriteString(`<span style="`)
-					_, _ = dst.WriteString(st.String())
-					_, _ = dst.WriteString(`">`)
+			emitTextSegment := func(segText string, suppressSegTrail bool) {
+				if segText == "" {
+					return
 				}
-				if emitBold {
-					_, _ = dst.WriteString(`<strong>`)
-				}
-				if effItalic {
-					_, _ = dst.WriteString(`<em>`)
-				}
-				if effUnderline {
-					_, _ = dst.WriteString(`<u>`)
-				}
-				if effStrike {
-					_, _ = dst.WriteString(`<s>`)
-				}
-				if run.Superscript {
-					_, _ = dst.WriteString(`<sup>`)
-				}
-				if run.Subscript {
-					_, _ = dst.WriteString(`<sub>`)
-				}
-				escapedCore := html.EscapeString(coreText)
-				if effUnderline || hasOtherSpaceDecor {
-					escapedCore = htmlPreserveDecorSpaces(escapedCore)
-				}
-				_, _ = dst.WriteString(strings.ReplaceAll(escapedCore, "\n", "<br>"))
-				if run.Subscript {
-					_, _ = dst.WriteString(`</sub>`)
-				}
-				if run.Superscript {
-					_, _ = dst.WriteString(`</sup>`)
-				}
-				if effStrike {
-					_, _ = dst.WriteString(`</s>`)
-				}
-				if effUnderline {
-					_, _ = dst.WriteString(`</u>`)
-				}
-				if effItalic {
-					_, _ = dst.WriteString(`</em>`)
-				}
-				if emitBold {
-					_, _ = dst.WriteString(`</strong>`)
-				}
-				if st.Len() > 0 {
-					_, _ = dst.WriteString(`</span>`)
-				}
-			}
-			if trailSpaces != "" && hasParentUL {
-				if revKind != "" {
-					writeRevOpen()
-				}
-				if coreText != "" {
-					if href != "" {
-						writeLinkOpen()
-					}
-					writeStyledCore()
-					if href != "" {
-						_, _ = dst.WriteString(`</a>`)
+				coreText := segText
+				trailSpaces := ""
+				if suppressSegTrail {
+					trimmed := strings.TrimRight(segText, " \t")
+					if len(trimmed) < len(segText) {
+						coreText = trimmed
+						trailSpaces = segText[len(trimmed):]
 					}
 				}
-				closeTrailSpan := false
-				if revKind == "ins" {
-					_, _ = dst.WriteString(`<span style="display:inline-block;text-decoration:none;`)
-					if hasOtherSpaceDecor && st.Len() > 0 {
+				writeStyledCore := func() {
+					if st.Len() > 0 {
+						_, _ = dst.WriteString(`<span style="`)
 						_, _ = dst.WriteString(st.String())
+						_, _ = dst.WriteString(`">`)
 					}
-					_, _ = dst.WriteString(`">`)
-					closeTrailSpan = true
-				} else if hasOtherSpaceDecor && st.Len() > 0 {
-					_, _ = dst.WriteString(`<span style="`)
-					_, _ = dst.WriteString(st.String())
-					_, _ = dst.WriteString(`">`)
-					closeTrailSpan = true
-				}
-				if hasOtherSpaceDecor {
 					if emitBold {
 						_, _ = dst.WriteString(`<strong>`)
 					}
 					if effItalic {
 						_, _ = dst.WriteString(`<em>`)
 					}
-					if effStrike {
-						_, _ = dst.WriteString(`<s>`)
-					}
-					if run.Superscript {
-						_, _ = dst.WriteString(`<sup>`)
-					}
-					if run.Subscript {
-						_, _ = dst.WriteString(`<sub>`)
-					}
-					_, _ = dst.WriteString(htmlPreserveDecorSpaces(html.EscapeString(trailSpaces)))
-					if run.Subscript {
-						_, _ = dst.WriteString(`</sub>`)
-					}
-					if run.Superscript {
-						_, _ = dst.WriteString(`</sup>`)
-					}
-					if effStrike {
-						_, _ = dst.WriteString(`</s>`)
-					}
-					if effItalic {
-						_, _ = dst.WriteString(`</em>`)
-					}
-					if emitBold {
-						_, _ = dst.WriteString(`</strong>`)
-					}
-				} else {
-					_, _ = dst.WriteString(html.EscapeString(trailSpaces))
-				}
-				if closeTrailSpan {
-					_, _ = dst.WriteString(`</span>`)
-				}
-				if revKind != "" {
-					_, _ = dst.WriteString(`</` + revKind + `>`)
-				}
-			} else {
-				if href != "" {
-					writeLinkOpen()
-				}
-				if revKind != "" {
-					writeRevOpen()
-				}
-				if st.Len() > 0 {
-					_, _ = dst.WriteString(`<span style="`)
-					_, _ = dst.WriteString(st.String())
-					_, _ = dst.WriteString(`">`)
-				}
-				if emitBold {
-					_, _ = dst.WriteString(`<strong>`)
-				}
-				if effItalic {
-					_, _ = dst.WriteString(`<em>`)
-				}
-				if coreText != "" {
 					if effUnderline {
 						_, _ = dst.WriteString(`<u>`)
 					}
@@ -6571,47 +6865,186 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 					if effUnderline {
 						_, _ = dst.WriteString(`</u>`)
 					}
+					if effItalic {
+						_, _ = dst.WriteString(`</em>`)
+					}
+					if emitBold {
+						_, _ = dst.WriteString(`</strong>`)
+					}
+					if st.Len() > 0 {
+						_, _ = dst.WriteString(`</span>`)
+					}
 				}
-				if trailSpaces != "" {
-					if effStrike {
-						_, _ = dst.WriteString(`<s>`)
+				if trailSpaces != "" && hasParentUL {
+					if revKind != "" {
+						writeRevOpen()
 					}
-					if run.Superscript {
-						_, _ = dst.WriteString(`<sup>`)
+					if coreText != "" {
+						if href != "" {
+							writeLinkOpen()
+						}
+						writeStyledCore()
+						if href != "" {
+							_, _ = dst.WriteString(`</a>`)
+						}
 					}
-					if run.Subscript {
-						_, _ = dst.WriteString(`<sub>`)
+					closeTrailSpan := false
+					if revKind == "ins" {
+						_, _ = dst.WriteString(`<span style="display:inline-block;text-decoration:none;`)
+						if hasOtherSpaceDecor && st.Len() > 0 {
+							_, _ = dst.WriteString(st.String())
+						}
+						_, _ = dst.WriteString(`">`)
+						closeTrailSpan = true
+					} else if hasOtherSpaceDecor && st.Len() > 0 {
+						_, _ = dst.WriteString(`<span style="`)
+						_, _ = dst.WriteString(st.String())
+						_, _ = dst.WriteString(`">`)
+						closeTrailSpan = true
 					}
-					escapedTrail := html.EscapeString(trailSpaces)
 					if hasOtherSpaceDecor {
-						escapedTrail = htmlPreserveDecorSpaces(escapedTrail)
+						if emitBold {
+							_, _ = dst.WriteString(`<strong>`)
+						}
+						if effItalic {
+							_, _ = dst.WriteString(`<em>`)
+						}
+						if effStrike {
+							_, _ = dst.WriteString(`<s>`)
+						}
+						if run.Superscript {
+							_, _ = dst.WriteString(`<sup>`)
+						}
+						if run.Subscript {
+							_, _ = dst.WriteString(`<sub>`)
+						}
+						_, _ = dst.WriteString(htmlPreserveDecorSpaces(html.EscapeString(trailSpaces)))
+						if run.Subscript {
+							_, _ = dst.WriteString(`</sub>`)
+						}
+						if run.Superscript {
+							_, _ = dst.WriteString(`</sup>`)
+						}
+						if effStrike {
+							_, _ = dst.WriteString(`</s>`)
+						}
+						if effItalic {
+							_, _ = dst.WriteString(`</em>`)
+						}
+						if emitBold {
+							_, _ = dst.WriteString(`</strong>`)
+						}
+					} else {
+						_, _ = dst.WriteString(html.EscapeString(trailSpaces))
 					}
-					_, _ = dst.WriteString(escapedTrail)
-					if run.Subscript {
-						_, _ = dst.WriteString(`</sub>`)
+					if closeTrailSpan {
+						_, _ = dst.WriteString(`</span>`)
 					}
-					if run.Superscript {
-						_, _ = dst.WriteString(`</sup>`)
+					if revKind != "" {
+						_, _ = dst.WriteString(`</` + revKind + `>`)
 					}
-					if effStrike {
-						_, _ = dst.WriteString(`</s>`)
+				} else {
+					if href != "" {
+						writeLinkOpen()
+					}
+					if revKind != "" {
+						writeRevOpen()
+					}
+					if st.Len() > 0 {
+						_, _ = dst.WriteString(`<span style="`)
+						_, _ = dst.WriteString(st.String())
+						_, _ = dst.WriteString(`">`)
+					}
+					if emitBold {
+						_, _ = dst.WriteString(`<strong>`)
+					}
+					if effItalic {
+						_, _ = dst.WriteString(`<em>`)
+					}
+					if coreText != "" {
+						if effUnderline {
+							_, _ = dst.WriteString(`<u>`)
+						}
+						if effStrike {
+							_, _ = dst.WriteString(`<s>`)
+						}
+						if run.Superscript {
+							_, _ = dst.WriteString(`<sup>`)
+						}
+						if run.Subscript {
+							_, _ = dst.WriteString(`<sub>`)
+						}
+						escapedCore := html.EscapeString(coreText)
+						if effUnderline || hasOtherSpaceDecor {
+							escapedCore = htmlPreserveDecorSpaces(escapedCore)
+						}
+						_, _ = dst.WriteString(strings.ReplaceAll(escapedCore, "\n", "<br>"))
+						if run.Subscript {
+							_, _ = dst.WriteString(`</sub>`)
+						}
+						if run.Superscript {
+							_, _ = dst.WriteString(`</sup>`)
+						}
+						if effStrike {
+							_, _ = dst.WriteString(`</s>`)
+						}
+						if effUnderline {
+							_, _ = dst.WriteString(`</u>`)
+						}
+					}
+					if trailSpaces != "" {
+						if effStrike {
+							_, _ = dst.WriteString(`<s>`)
+						}
+						if run.Superscript {
+							_, _ = dst.WriteString(`<sup>`)
+						}
+						if run.Subscript {
+							_, _ = dst.WriteString(`<sub>`)
+						}
+						escapedTrail := html.EscapeString(trailSpaces)
+						if hasOtherSpaceDecor {
+							escapedTrail = htmlPreserveDecorSpaces(escapedTrail)
+						}
+						_, _ = dst.WriteString(escapedTrail)
+						if run.Subscript {
+							_, _ = dst.WriteString(`</sub>`)
+						}
+						if run.Superscript {
+							_, _ = dst.WriteString(`</sup>`)
+						}
+						if effStrike {
+							_, _ = dst.WriteString(`</s>`)
+						}
+					}
+					if effItalic {
+						_, _ = dst.WriteString(`</em>`)
+					}
+					if emitBold {
+						_, _ = dst.WriteString(`</strong>`)
+					}
+					if st.Len() > 0 {
+						_, _ = dst.WriteString(`</span>`)
+					}
+					if revKind != "" {
+						_, _ = dst.WriteString(`</` + revKind + `>`)
+					}
+					if href != "" {
+						_, _ = dst.WriteString(`</a>`)
 					}
 				}
-				if effItalic {
-					_, _ = dst.WriteString(`</em>`)
+			}
+			if canSuppressTrailUL && strings.ContainsRune(resolvedText, '\n') {
+				segs := strings.Split(resolvedText, "\n")
+				for si, seg := range segs {
+					if si > 0 {
+						_, _ = dst.WriteString(`<br>`)
+					}
+					segSuppress := si < len(segs)-1 || !hasFollowingNonSpace
+					emitTextSegment(seg, segSuppress)
 				}
-				if emitBold {
-					_, _ = dst.WriteString(`</strong>`)
-				}
-				if st.Len() > 0 {
-					_, _ = dst.WriteString(`</span>`)
-				}
-				if revKind != "" {
-					_, _ = dst.WriteString(`</` + revKind + `>`)
-				}
-				if href != "" {
-					_, _ = dst.WriteString(`</a>`)
-				}
+			} else {
+				emitTextSegment(resolvedText, canSuppressTrailUL && !hasFollowingNonSpace)
 			}
 		}
 		if (run.IsFootnoteRef || run.FootnoteID > 0) && run.FootnoteID > 0 {
@@ -6747,6 +7180,10 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 		csGrid := make([][]int, numRows)
 		declaredRS := make([][]int, numRows)
 		vMergeRow := make([]int, numCols)
+		vMergeTail := make([][]*WordTableCell, numRows)
+		for ri := range vMergeTail {
+			vMergeTail[ri] = make([]*WordTableCell, numCols)
+		}
 		vMergeCol := make([]int, numCols)
 		for ci := range vMergeRow {
 			vMergeRow[ci] = -1
@@ -6783,6 +7220,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 							seenAnchor[ak] = true
 							rsGrid[ar][ac]++
 						}
+						vMergeTail[ar][ac] = cell
 					}
 					for k := col; k < col+span; k++ {
 						rsGrid[ri][k] = 0
@@ -6832,6 +7270,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 				}
 			}
 		}
+		sharedBorders := docxComputeTableSharedBorders(tbl)
 		wrapCls := "oox-table-wrap"
 		if htmlDocxTableIsBorderless(tbl) {
 			wrapCls = "oox-table-wrap oox-table-borderless"
@@ -6942,7 +7381,7 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 				}
 				sideNames := [4]string{"border-top", "border-right", "border-bottom", "border-left"}
 				for si := 0; si < 4; si++ {
-					if bc := htmlDocxCellBorderCSS(tbl, cell, ri, ci, rs, cs, numRows, numCols, si); bc != "" {
+					if bc := htmlDocxSharedCellBorderCSS(tbl, sharedBorders, cell, vMergeTail[ri][ci], ri, ci, rs, cs, numRows, numCols, si); bc != "" {
 						st.WriteString(sideNames[si])
 						st.WriteByte(':')
 						st.WriteString(bc)
@@ -7185,6 +7624,9 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 				if p.PageBreakBefore {
 					listW.close()
 					feats.hasPageBreak = true
+					if pageMap == nil || len(pageNorms) == 0 {
+						curPage++
+					}
 					_, _ = dst.WriteString(`<div class="oox-page-break"></div>`)
 				}
 				for _, run := range p.Runs {
@@ -7458,6 +7900,9 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 			continue
 		}
 		curSecIdx = si
+		if (pageMap == nil || len(pageNorms) == 0) && si < len(fieldCtx.secStartPage) {
+			curPage = fieldCtx.secStartPage[si]
+		}
 		pw, ph := sec.PageWidth, sec.PageHeight
 		if !isFiniteFloat(pw) || !isFiniteFloat(ph) || pw <= 0 || ph <= 0 {
 			pw, ph = 595.28, 841.89
@@ -8466,6 +8911,54 @@ func htmlXLSXSheetHasHeaderRow(wb *Workbook, sh *Sheet, sheetIdx int, visibleRow
 	return multiRowNumCols > 0
 }
 
+// htmlBuildXLSXMemStyles 构造包含自定义超级表样式、原始差分样式dxfs与IndexedColors调色板的完整XLSX样式表
+// 入参: wb Excel工作簿指针
+// 返回: *xlsxStyles 完整样式表指针（无自定义样式或调色板时返回nil）
+func htmlBuildXLSXMemStyles(wb *Workbook) *xlsxStyles {
+	if wb == nil || (len(wb.CustomTableStyles) == 0 && len(wb.srcDxfs) == 0 && wb.IndexedColors == nil) {
+		return nil
+	}
+	memStyles := &xlsxStyles{
+		palette:     xlsxIndexedColors,
+		tableStyles: make(map[string]xlsxTableStyleDef, len(wb.CustomTableStyles)),
+	}
+	if wb.IndexedColors != nil {
+		memStyles.palette = *wb.IndexedColors
+		memStyles.hasIndexedColors = true
+	}
+	if len(wb.srcDxfs) > 0 {
+		memStyles.dxfs = make([]ConditionalFormatStyle, len(wb.srcDxfs))
+		for i := range wb.srcDxfs {
+			memStyles.dxfs[i] = *xlsxCloneConditionalFormatStyle(&wb.srcDxfs[i])
+		}
+	}
+	for _, cts := range wb.CustomTableStyles {
+		tsd := xlsxTableStyleDef{
+			name:     cts.Name,
+			pivot:    cts.Pivot,
+			table:    cts.Table,
+			elements: make(map[string]int, len(cts.Elements)),
+			sizes:    make(map[string]int, len(cts.ElementSizes)),
+		}
+		keys := make([]string, 0, len(cts.Elements))
+		for k := range cts.Elements {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			tsd.elements[strings.ToLower(k)] = len(memStyles.dxfs)
+			memStyles.dxfs = append(memStyles.dxfs, cts.Elements[k])
+		}
+		for k, sz := range cts.ElementSizes {
+			if sz > 0 {
+				tsd.sizes[strings.ToLower(k)] = sz
+			}
+		}
+		memStyles.tableStyles[strings.ToLower(cts.Name)] = tsd
+	}
+	return memStyles
+}
+
 // htmlWriteXLSXFlowCore 直接消费Workbook原生模型输出对标Excel实机的流式HTML5（单表洁净无脚本、多表切换标签栏、无256列硬限完整合并、富样式/条件格式/迷你图/内部超链接/图表SVG/控件/透视表/批注双向锚点）
 // 入参: ctx 取消上下文, wb Excel工作簿模型, snap 流式快照, selected 选中页索引切片, partialPages 是否选页导出, title 生效标题, lang 语言标识, gen 生成器标识, opts HTML导出选项, effFonts 字体目录, pngEnc PNG编码器, imgCache 图像缓存, w 目标输出流
 // 返回: error 导出或取消错误
@@ -8473,11 +8966,57 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	forceEval := wb.dirtyData || (wb.CalcProperties != nil && wb.CalcProperties.FullCalcOnLoad)
+	needEval := forceEval
+	if !needEval {
+		for _, sh := range wb.Sheets {
+			if sh == nil {
+				continue
+			}
+			for _, cols := range sh.Rows {
+				for _, cell := range cols {
+					if (strings.EqualFold(cell.FormulaType, "dataTable") && cell.FormulaRef != "" && !cell.hasCachedValue && cell.Raw == "" && cell.Text == "") || (xlsxCellHasFormula(cell) && !cell.hasCachedValue && cell.Raw == "" && cell.Text == "") {
+						needEval = true
+						break
+					}
+				}
+				if needEval {
+					break
+				}
+			}
+			if needEval {
+				break
+			}
+		}
+	}
+	if needEval && len(wb.Sheets) > 0 {
+		preserveOrig := wb.srcPkg != nil
+		workSheets := make([]*Sheet, len(wb.Sheets))
+		for i, sh := range wb.Sheets {
+			if sh != nil {
+				cs := xlsxCloneSheetWithOrigin(sh, preserveOrig)
+				if wb.NormalFontSize > 0 {
+					cs.normalFontSize = wb.NormalFontSize
+				}
+				if wb.NormalFontFamily != "" {
+					cs.normalFontFamily = wb.NormalFontFamily
+				}
+				workSheets[i] = cs
+			}
+		}
+		if err := xlsxEvalWorkbookContextWithConfig(ctx, workSheets, wb.DefinedNames, wb.ExternalLinks, wb.Date1904, wb.CalcProperties, forceEval, wb.IndexedColors, evalConfig{}); err != nil {
+			return err
+		}
+		evalWB := *wb
+		evalWB.Sheets = workSheets
+		wb = &evalWB
+	}
 	l10n := htmlStringsForLang(lang)
 	th := themeDataFromPublic(wb.Theme)
 	if th == nil {
 		th = builtinDefaultTheme
 	}
+	memStyles := htmlBuildXLSXMemStyles(wb)
 	selectedSheetSet := make(map[int]bool)
 	if partialPages {
 		for _, p := range selected {
@@ -8501,6 +9040,24 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 			continue
 		}
 		visSheets = append(visSheets, si)
+	}
+	if !partialPages && len(visSheets) == 0 && len(wb.Sheets) > 0 {
+		fallbackIdx := -1
+		for si, sh := range wb.Sheets {
+			if sh == nil {
+				continue
+			}
+			if fallbackIdx < 0 {
+				fallbackIdx = si
+			}
+			if len(sh.Rows) > 0 || len(sh.Charts) > 0 || len(sh.Images) > 0 || len(sh.Shapes) > 0 || len(sh.PivotTables) > 0 || len(sh.drawings) > 0 {
+				fallbackIdx = si
+				break
+			}
+		}
+		if fallbackIdx >= 0 {
+			visSheets = append(visSheets, fallbackIdx)
+		}
 	}
 	multiSheet := len(visSheets) > 1
 	activeIdx := 0
@@ -8820,6 +9377,8 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 				}
 				type xlsxMergeSpan struct {
 					r0, r1, c0, c1 int
+					origEndR       int
+					origEndC       int
 				}
 				rawSpans := make([]xlsxMergeSpan, 0, len(sh.Merges))
 				for mi, mr := range sh.Merges {
@@ -8844,7 +9403,7 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 					if r0 == r1 && c0 == c1 {
 						continue
 					}
-					rawSpans = append(rawSpans, xlsxMergeSpan{r0: r0, r1: r1, c0: c0, c1: c1})
+					rawSpans = append(rawSpans, xlsxMergeSpan{r0: r0, r1: r1, c0: c0, c1: c1, origEndR: mr.EndRow, origEndC: mr.EndCol})
 				}
 				sort.Slice(rawSpans, func(a, b int) bool {
 					if rawSpans[a].r0 != rawSpans[b].r0 {
@@ -8854,6 +9413,7 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 				})
 				mergeSpans := make([]xlsxMergeSpan, 0, len(rawSpans))
 				mergeMaster := make(map[[2]int][2]int, len(rawSpans))
+				mergeBounds := make(map[[2]int][4]int, len(rawSpans))
 				for _, sp := range rawSpans {
 					conflict := false
 					for _, prev := range mergeSpans {
@@ -8870,6 +9430,7 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 					}
 					mergeSpans = append(mergeSpans, sp)
 					mergeMaster[[2]int{sp.r0, sp.c0}] = [2]int{sp.r1 - sp.r0 + 1, sp.c1 - sp.c0 + 1}
+					mergeBounds[[2]int{sp.r0, sp.c0}] = [4]int{visibleRows[sp.r1], visibleCols[sp.c1], sp.origEndR, sp.origEndC}
 				}
 				rowSparkCols := make(map[int][]int)
 				for key := range sparklineAt {
@@ -8914,6 +9475,36 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 					}
 				}
 				hasHeader := htmlXLSXSheetHasHeaderRow(wb, sh, si, visibleRows, visibleCols, headerCrossesBody)
+				tblOverlayCache := make(map[xlsxMergeKey]*xlsxTableOverlay)
+				tableOverlayAt := func(rr, cc int) *xlsxTableOverlay {
+					if len(sh.Tables) == 0 && len(sh.PivotTables) == 0 {
+						return nil
+					}
+					k := xlsxMergeKey{row: rr, col: cc}
+					if ov, ok := tblOverlayCache[k]; ok {
+						return ov
+					}
+					ov := xlsxResolveTableOverlay(sh, rr, cc, th, memStyles)
+					if ov == nil && len(sh.PivotTables) > 0 {
+						ov = xlsxResolvePivotOverlay(sh, rr, cc, th, memStyles)
+					}
+					tblOverlayCache[k] = ov
+					return ov
+				}
+				cellBorderAt := func(rr, cc, side int) *CellBorder {
+					if len(cfMap) > 0 {
+						if cfe := cfMap[xlsxMergeKey{row: rr, col: cc}]; cfe != nil && cfe.style != nil && cfe.style.Borders[side] != nil {
+							return cfe.style.Borders[side]
+						}
+					}
+					if cst := sh.effectiveCellStyle(rr, cc); cst != nil && cst.Borders[side] != nil {
+						return cst.Borders[side]
+					}
+					if ov := tableOverlayAt(rr, cc); ov != nil && ov.borders[side] != nil {
+						return ov.borders[side]
+					}
+					return nil
+				}
 				nextMergeIdx := 0
 				var activeMerges []xlsxMergeSpan
 				emitOneCell := func(rPos, cPos, r, c int, tag string, asHeader bool, colMap map[int]Cell) error {
@@ -8939,18 +9530,29 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 						}
 					}
 					st := sh.effectiveCellStyle(r, c)
+					ov := tableOverlayAt(r, c)
 					var cf *xlsxCFCellEffect
 					if len(cfMap) > 0 {
 						cf = cfMap[xlsxMergeKey{row: r, col: c}]
 					}
 					var effFill *gfxgo.Color
 					var effGrad *CellGradientFill
+					if ov != nil {
+						if ov.gradientFill != nil && len(ov.gradientFill.Stops) > 0 {
+							effGrad = ov.gradientFill
+						} else if ov.hasFill && ov.fillColor.A > 0 {
+							cCopy := ov.fillColor
+							effFill = &cCopy
+						}
+					}
 					if st != nil {
 						if st.FillColor != nil && st.FillColor.A > 0 {
 							effFill = st.FillColor
+							effGrad = nil
 						}
 						if st.GradientFill != nil && len(st.GradientFill.Stops) > 0 {
 							effGrad = st.GradientFill
+							effFill = nil
 						}
 					}
 					if cf != nil {
@@ -8968,6 +9570,10 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 					gradExpr, gradFallback := htmlXLSXCellGradientToCSS(effGrad)
 					hasCellFill := (effFill != nil && effFill.A > 0) || gradExpr != "" || gradFallback != ""
 					var effFontColor *gfxgo.Color
+					if ov != nil && ov.hasText && ov.textColor.A > 0 {
+						tc := ov.textColor
+						effFontColor = &tc
+					}
 					if st != nil && st.FontColor != nil && st.FontColor.A > 0 {
 						effFontColor = st.FontColor
 					}
@@ -9032,19 +9638,19 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 							css.WriteByte(';')
 						}
 					}
-					effBold := st != nil && st.Bold
+					effBold := (st != nil && st.Bold) || (ov != nil && ov.hasBold && ov.bold)
 					if cf != nil && cf.style != nil && cf.style.Bold != nil {
 						effBold = *cf.style.Bold
 					}
-					effItalic := st != nil && st.Italic
+					effItalic := (st != nil && st.Italic) || (ov != nil && ov.hasItalic && ov.italic)
 					if cf != nil && cf.style != nil && cf.style.Italic != nil {
 						effItalic = *cf.style.Italic
 					}
-					effUnd := st != nil && st.Underline
+					effUnd := (st != nil && st.Underline) || (ov != nil && ov.hasUnderline && ov.underline)
 					if cf != nil && cf.style != nil && cf.style.Underline != nil {
 						effUnd = *cf.style.Underline
 					}
-					effStrike := st != nil && st.Strikeout
+					effStrike := (st != nil && st.Strikeout) || (ov != nil && ov.hasStrikeout && ov.strikeout)
 					if cf != nil && cf.style != nil && cf.style.Strikeout != nil {
 						effStrike = *cf.style.Strikeout
 					}
@@ -9078,13 +9684,47 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 						css.WriteString("text-align:right;")
 					}
 					sideNames := [4]string{"border-top", "border-right", "border-bottom", "border-left"}
+					mb, isMergedMaster := mergeBounds[[2]int{rPos, cPos}]
 					for bi := 0; bi < 4; bi++ {
 						var bdr *CellBorder
-						if st != nil {
-							bdr = st.Borders[bi]
-						}
-						if cf != nil && cf.style != nil && cf.style.Borders[bi] != nil {
-							bdr = cf.style.Borders[bi]
+						if isMergedMaster {
+							endR, endC, origEndR, origEndC := mb[0], mb[1], mb[2], mb[3]
+							switch bi {
+							case 0:
+								bdr = cellBorderAt(r, c, 0)
+								for cc := c + 1; bdr == nil && cc <= endC; cc++ {
+									bdr = cellBorderAt(r, cc, 0)
+								}
+							case 1:
+								bdr = cellBorderAt(r, endC, 1)
+								for rr := r + 1; bdr == nil && rr <= endR; rr++ {
+									bdr = cellBorderAt(rr, endC, 1)
+								}
+								if bdr == nil && origEndC != endC {
+									bdr = cellBorderAt(r, origEndC, 1)
+								}
+								if bdr == nil {
+									bdr = cellBorderAt(r, c, 1)
+								}
+							case 2:
+								bdr = cellBorderAt(endR, c, 2)
+								for cc := c + 1; bdr == nil && cc <= endC; cc++ {
+									bdr = cellBorderAt(endR, cc, 2)
+								}
+								if bdr == nil && origEndR != endR {
+									bdr = cellBorderAt(origEndR, c, 2)
+								}
+								if bdr == nil {
+									bdr = cellBorderAt(r, c, 2)
+								}
+							case 3:
+								bdr = cellBorderAt(r, c, 3)
+								for rr := r + 1; bdr == nil && rr <= endR; rr++ {
+									bdr = cellBorderAt(rr, c, 3)
+								}
+							}
+						} else {
+							bdr = cellBorderAt(r, c, bi)
 						}
 						if bc := htmlCellBorderToCSS(bdr); bc != "" {
 							css.WriteString(sideNames[bi])
@@ -10120,47 +10760,7 @@ func htmlXLSXLayoutWorkbook(ctx context.Context, wb *Workbook, fonts *fontCatalo
 		}
 	}
 	pal := wb.IndexedColors
-	var memStyles *xlsxStyles
-	if len(wb.CustomTableStyles) > 0 || len(wb.srcDxfs) > 0 || wb.IndexedColors != nil {
-		memStyles = &xlsxStyles{
-			palette:     xlsxIndexedColors,
-			tableStyles: make(map[string]xlsxTableStyleDef, len(wb.CustomTableStyles)),
-		}
-		if wb.IndexedColors != nil {
-			memStyles.palette = *wb.IndexedColors
-			memStyles.hasIndexedColors = true
-		}
-		if len(wb.srcDxfs) > 0 {
-			memStyles.dxfs = make([]ConditionalFormatStyle, len(wb.srcDxfs))
-			for i := range wb.srcDxfs {
-				memStyles.dxfs[i] = *xlsxCloneConditionalFormatStyle(&wb.srcDxfs[i])
-			}
-		}
-		for _, cts := range wb.CustomTableStyles {
-			tsd := xlsxTableStyleDef{
-				name:     cts.Name,
-				pivot:    cts.Pivot,
-				table:    cts.Table,
-				elements: make(map[string]int, len(cts.Elements)),
-				sizes:    make(map[string]int, len(cts.ElementSizes)),
-			}
-			keys := make([]string, 0, len(cts.Elements))
-			for k := range cts.Elements {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			for _, k := range keys {
-				tsd.elements[strings.ToLower(k)] = len(memStyles.dxfs)
-				memStyles.dxfs = append(memStyles.dxfs, cts.Elements[k])
-			}
-			for k, sz := range cts.ElementSizes {
-				if sz > 0 {
-					tsd.sizes[strings.ToLower(k)] = sz
-				}
-			}
-			memStyles.tableStyles[strings.ToLower(cts.Name)] = tsd
-		}
-	}
+	memStyles := htmlBuildXLSXMemStyles(wb)
 	layOpts := xlsxLayoutOptions{styles: memStyles}
 	layouts := make(map[int]*xlsxSheetLayout, len(visibleIndices))
 	sheetStart := make(map[int]int, len(visibleIndices))
@@ -12250,7 +12850,13 @@ func (d *WordDocument) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOpt
 		docxDoc:      d,
 	}
 	var pageMap *htmlDOCXPageMap
-	totalPages := max(len(d.Sections), 1)
+	totalPages := 0
+	for _, sec := range d.Sections {
+		if sec != nil {
+			totalPages += 1 + htmlDocxCountBlocksExplicitBreaks(sec.Blocks, d.RevisionMode)
+		}
+	}
+	totalPages = max(totalPages, 1)
 	var selected []int
 	partialPages := false
 	if len(effOpts.Pages) > 0 {

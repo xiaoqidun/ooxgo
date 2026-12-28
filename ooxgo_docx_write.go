@@ -1773,6 +1773,16 @@ func docxWriteRevChangeTag(b *bytes.Buffer, tag, innerTag string, rev *WordRevis
 				docxWriteInt(&trp, int64(pr.GridAfter))
 				trp.WriteString(`"/>`)
 			}
+			if pr.WidthBefore > 0 {
+				trp.WriteString(`<w:wBefore w:w="`)
+				docxWriteInt(&trp, docxPtToTwips(pr.WidthBefore))
+				trp.WriteString(`" w:type="dxa"/>`)
+			}
+			if pr.WidthAfter > 0 {
+				trp.WriteString(`<w:wAfter w:w="`)
+				docxWriteInt(&trp, docxPtToTwips(pr.WidthAfter))
+				trp.WriteString(`" w:type="dxa"/>`)
+			}
 			if pr.CantSplit {
 				trp.WriteString(`<w:cantSplit/>`)
 			}
@@ -7003,24 +7013,6 @@ func docxSplitOMathParaXML(raw []byte) [][]byte {
 	return mathFrags
 }
 
-// docxUnwrapOMathParaXML 从原始OMML字节中剥离oMathPara外壳并保留根命名空间声明，提取合法的内联oMath片段
-// 入参: raw 原始OMML XML字节切片
-// 返回: []byte 解包后的oMath XML字节切片
-func docxUnwrapOMathParaXML(raw []byte) []byte {
-	frags := docxSplitOMathParaXML(raw)
-	if len(frags) == 0 {
-		return nil
-	}
-	if len(frags) == 1 {
-		return frags[0]
-	}
-	var out bytes.Buffer
-	for _, fg := range frags {
-		out.Write(fg)
-	}
-	return out.Bytes()
-}
-
 // docxDemoteMathParaToInline 将块级MathFormula降级解包为一个或多个合法单根内联oMath的MathFormula对象切片
 // 入参: m 块级数学公式指针
 // 返回: []*MathFormula 解包后的内联数学公式切片
@@ -8013,9 +8005,19 @@ func docxMarkBlockRevision(blk *WordBlock, revType, author, date string, nextID 
 	}
 	if blk.Paragraph != nil {
 		p := blk.Paragraph
-		for i := range p.Runs {
-			p.Runs[i].Revision = mkRev()
+		var markRuns func(runs []WordRun)
+		markRuns = func(runs []WordRun) {
+			for i := range runs {
+				runs[i].Revision = mkRev()
+				if runs[i].SDT != nil {
+					for bi := range runs[i].SDT.Blocks {
+						docxMarkBlockRevision(&runs[i].SDT.Blocks[bi], revType, author, date, nextID)
+					}
+					markRuns(runs[i].SDT.Runs)
+				}
+			}
 		}
+		markRuns(p.Runs)
 		if p.MarkRun == nil {
 			p.MarkRun = &WordRun{}
 		}
@@ -18359,9 +18361,17 @@ func (s *docxWriterState) writeBlockSDT(b *bytes.Buffer, part string, sdt *WordS
 	if sdt == nil {
 		return
 	}
-	b.WriteString(`<w:sdt>`)
-	s.writeSDTPr(b, sdt)
-	b.WriteString(`<w:sdtContent>`)
+	var chain []*WordSDT
+	seen := make(map[*WordSDT]bool)
+	for cur := sdt; cur != nil && !seen[cur]; cur = cur.OuterSDT {
+		seen[cur] = true
+		chain = append(chain, cur)
+	}
+	for i := len(chain) - 1; i >= 0; i-- {
+		b.WriteString(`<w:sdt>`)
+		s.writeSDTPr(b, chain[i])
+		b.WriteString(`<w:sdtContent>`)
+	}
 	tocInstr := strings.TrimSpace(sdt.TOCInstr)
 	if len(sdt.Blocks) == 0 {
 		if tocInstr != "" {
@@ -18421,7 +18431,9 @@ func (s *docxWriterState) writeBlockSDT(b *bytes.Buffer, part string, sdt *WordS
 			b.WriteString(`</w:pPr></w:p>`)
 		}
 	}
-	b.WriteString(`</w:sdtContent></w:sdt>`)
+	for range chain {
+		b.WriteString(`</w:sdtContent></w:sdt>`)
+	}
 }
 
 // writeInlineSDT 序列化行内级<w:sdt>内容控件及其全部内部Run，聚合内部局部多Run书签与批注区间并避免重复输出外层已管辖范围
@@ -18430,9 +18442,17 @@ func (s *docxWriterState) writeInlineSDT(b *bytes.Buffer, part string, sdt *Word
 	if sdt == nil {
 		return
 	}
-	b.WriteString(`<w:sdt>`)
-	s.writeSDTPr(b, sdt)
-	b.WriteString(`<w:sdtContent>`)
+	var chain []*WordSDT
+	seen := make(map[*WordSDT]bool)
+	for cur := sdt; cur != nil && !seen[cur]; cur = cur.OuterSDT {
+		seen[cur] = true
+		chain = append(chain, cur)
+	}
+	for i := len(chain) - 1; i >= 0; i-- {
+		b.WriteString(`<w:sdt>`)
+		s.writeSDTPr(b, chain[i])
+		b.WriteString(`<w:sdtContent>`)
+	}
 	firstBM := make(map[string]int)
 	lastBM := make(map[string]int)
 	var bmOrder []string
@@ -18557,7 +18577,9 @@ func (s *docxWriterState) writeInlineSDT(b *bytes.Buffer, part string, sdt *Word
 		closeInlineRanges(ri)
 		ri++
 	}
-	b.WriteString(`</w:sdtContent></w:sdt>`)
+	for range chain {
+		b.WriteString(`</w:sdtContent></w:sdt>`)
+	}
 }
 
 // writeBlocks 为独立块流建立跨段批注与书签结束位置表并顺序写出全部段落、表格与块级内容控件
@@ -21740,11 +21762,7 @@ func (s *docxWriterState) writeTable(b *bytes.Buffer, part string, tbl *WordTabl
 		b.Write(tbl.rawExtLstXML)
 	}
 	b.WriteString(`</w:tblPr><w:tblGrid>`)
-	gridCols := colWidths
-	if tbl.GridRevision != nil && len(tbl.ColWidths) > 0 {
-		gridCols = tbl.ColWidths
-	}
-	for _, cw := range gridCols {
+	for _, cw := range colWidths {
 		b.WriteString(`<w:gridCol w:w="`)
 		docxWriteInt(b, docxPtToTwips(cw))
 		b.WriteString(`"/>`)

@@ -3570,6 +3570,17 @@ func svgMatrixHasLinearTransform(m gfxgo.Matrix) bool {
 	return math.Abs(p[0]-1) > 1e-4 || math.Abs(p[1]) > 1e-4 || math.Abs(p[2]) > 1e-4 || math.Abs(p[3]-1) > 1e-4
 }
 
+// hasOuterShadowGeomTransform 判断外阴影是否启用非单位缩放、错切或透视预设几何变换
+// 入参: sh 外阴影效果参数
+// 返回: bool 是否含缩放、错切或透视几何变换
+func hasOuterShadowGeomTransform(sh *SceneEffect) bool {
+	if sh == nil {
+		return false
+	}
+	sx, sy := sh.ScaleX, sh.ScaleY
+	return (sx != 0 && math.Abs(sx-1) > 1e-4) || (sy != 0 && math.Abs(sy-1) > 1e-4) || math.Abs(sh.SkewX) > 1e-4 || math.Abs(sh.SkewY) > 1e-4 || sh.Preset != ""
+}
+
 // svgNeedsWorldEffects 判断SVG导出时是否需在世界空间包裹元素以使旋转阴影与缩放滤镜与光栅路径严格一致
 // 入参: eff 视觉效果集合, localMat 元素局部变换矩阵
 // 返回: bool 是否需要通过writeWithSVGEffects在世界空间渲染效果
@@ -3577,7 +3588,7 @@ func svgNeedsWorldEffects(eff *SceneEffects, localMat gfxgo.Matrix) bool {
 	if !hasActiveEffects(eff) {
 		return false
 	}
-	return eff.Reflection != nil || hasScaledOuterShadow(eff) || svgMatrixHasLinearTransform(localMat)
+	return eff.Reflection != nil || hasOuterShadowGeomTransform(eff.OuterShadow) || svgMatrixHasLinearTransform(localMat)
 }
 
 // resolvePNGCompressionLevel 将RenderOptions.PNGCompressionLevel规范化为gfxgo可接受的无损PNG压缩级别
@@ -3788,7 +3799,7 @@ func computeShadowTransformMatrix(sh *SceneEffect, bounds gfxgo.Rect, localMat g
 		distScale = 1
 	}
 	effDir := sh.Direction
-	if sh.RotateWithShape != nil && *sh.RotateWithShape {
+	if sh.RotateWithShape == nil || *sh.RotateWithShape {
 		effDir += matrixRotationDeg(localMat)
 	}
 	rad := effDir * math.Pi / 180.0
@@ -3814,7 +3825,7 @@ func computeShadowTransformMatrix(sh *SceneEffect, bounds gfxgo.Rect, localMat g
 	hasScale := math.Abs(sx-1) > 1e-4 || math.Abs(sy-1) > 1e-4
 	hasSkew := math.Abs(sh.SkewX) > 1e-4 || math.Abs(sh.SkewY) > 1e-4
 	if (hasScale || hasSkew) && !bounds.Empty() {
-		ax, ay := resolveAnchorPoint(bounds, sh.Align, "ctr")
+		ax, ay := resolveAnchorPoint(bounds, sh.Align, "b")
 		localT := gfxgo.Identity()
 		if hasSkew {
 			kx := math.Tan(math.Max(-80, math.Min(80, sh.SkewX)) * math.Pi / 180.0)
@@ -3830,10 +3841,10 @@ func computeShadowTransformMatrix(sh *SceneEffect, bounds gfxgo.Rect, localMat g
 	return m, changed
 }
 
-// computeReflectionTransformMatrix 按倒影方向、距离、缩放、错切与对齐锚点计算完整倒影变换矩阵与倒影包围盒
-// 入参: rf 倒影效果参数, bounds 本体世界空间包围盒, distScale 距离缩放倍率
+// computeReflectionTransformMatrix 按倒影方向、距离、缩放、错切、随形旋转与对齐锚点计算完整倒影变换矩阵与倒影包围盒
+// 入参: rf 倒影效果参数, bounds 本体世界空间包围盒, localMat 对象局部变换矩阵, distScale 距离缩放倍率
 // 返回: gfxgo.Matrix 倒影几何变换矩阵, gfxgo.Rect 倒影覆盖包围盒
-func computeReflectionTransformMatrix(rf *SceneEffect, bounds gfxgo.Rect, distScale float64) (gfxgo.Matrix, gfxgo.Rect) {
+func computeReflectionTransformMatrix(rf *SceneEffect, bounds gfxgo.Rect, localMat gfxgo.Matrix, distScale float64) (gfxgo.Matrix, gfxgo.Rect) {
 	if rf == nil || bounds.Empty() {
 		return gfxgo.Identity(), gfxgo.Rect{}
 	}
@@ -3848,10 +3859,15 @@ func computeReflectionTransformMatrix(rf *SceneEffect, bounds gfxgo.Rect, distSc
 	if sy == 0 {
 		sy = -1
 	}
+	rotDeg := 0.0
+	if rf.RotateWithShape != nil && *rf.RotateWithShape {
+		rotDeg = matrixRotationDeg(localMat)
+	}
 	dir := rf.Direction
 	if dir == 0 && rf.Distance > 0 {
 		dir = 90.0
 	}
+	dir += rotDeg
 	rad := dir * math.Pi / 180.0
 	dx := rf.Distance * distScale * math.Cos(rad)
 	dy := rf.Distance * distScale * math.Sin(rad)
@@ -3863,17 +3879,36 @@ func computeReflectionTransformMatrix(rf *SceneEffect, bounds gfxgo.Rect, distSc
 		localT = localT.Mul(gfxgo.Skew(kx, ky))
 	}
 	localT = localT.Mul(gfxgo.Scale(sx, sy))
+	if math.Abs(rotDeg) > 1e-4 {
+		rotRad := rotDeg * math.Pi / 180.0
+		c := bounds.Center()
+		hw, hh := bounds.Width()*0.5, bounds.Height()*0.5
+		ux, uy := 0.0, 0.0
+		if hw > 1e-9 {
+			ux = (ax - c.X) / hw
+		}
+		if hh > 1e-9 {
+			uy = (ay - c.Y) / hh
+		}
+		cs, sn := math.Cos(rotRad), math.Sin(rotRad)
+		ax = c.X + (ux*cs-uy*sn)*hw
+		ay = c.Y + (ux*sn+uy*cs)*hh
+		localT = gfxgo.Rotate(rotRad).Mul(localT).Mul(gfxgo.Rotate(-rotRad))
+	}
 	mat := gfxgo.Translate(dx, dy).Mul(gfxgo.Translate(ax, ay)).Mul(localT).Mul(gfxgo.Translate(-ax, -ay))
 	return mat, transformRectBounds(bounds, mat)
 }
 
-// computeReflectionGradientLine 按FadeDirection角度与StartPosition/EndPosition起止位置在倒影包围盒内求解渐变渐隐起止点与色标偏移
-// 入参: bounds 倒影覆盖包围盒, rf 倒影效果参数
+// computeReflectionGradientLine 按FadeDirection角度、随形旋转与StartPosition/EndPosition起止位置在倒影包围盒内求解渐变渐隐起止点与色标偏移
+// 入参: bounds 倒影覆盖包围盒, rf 倒影效果参数, localMat 对象局部变换矩阵
 // 返回: p0 渐变起点, p1 渐变终点, StartPosition 起始色标位置, EndPosition 终止色标位置
-func computeReflectionGradientLine(bounds gfxgo.Rect, rf *SceneEffect) (gfxgo.Point, gfxgo.Point, float64, float64) {
+func computeReflectionGradientLine(bounds gfxgo.Rect, rf *SceneEffect, localMat gfxgo.Matrix) (gfxgo.Point, gfxgo.Point, float64, float64) {
 	fadeDir := rf.FadeDirection
-	if fadeDir == 0 && rf.StartAlpha == 0 && rf.EndAlpha == 0 {
+	if !rf.HasFadeDirection && fadeDir == 0 {
 		fadeDir = 90.0
+	}
+	if rf.RotateWithShape != nil && *rf.RotateWithShape {
+		fadeDir += matrixRotationDeg(localMat)
 	}
 	rad := fadeDir * math.Pi / 180.0
 	ux, uy := math.Cos(rad), math.Sin(rad)
@@ -3904,8 +3939,7 @@ func hasScaledOuterShadow(eff *SceneEffects) bool {
 		return false
 	}
 	sh := eff.OuterShadow
-	sx, sy := sh.ScaleX, sh.ScaleY
-	return (sx != 0 && math.Abs(sx-1) > 1e-4) || (sy != 0 && math.Abs(sy-1) > 1e-4) || math.Abs(sh.SkewX) > 1e-4 || math.Abs(sh.SkewY) > 1e-4 || sh.Preset != "" || (sh.RotateWithShape != nil && *sh.RotateWithShape)
+	return hasOuterShadowGeomTransform(sh) || sh.RotateWithShape == nil || *sh.RotateWithShape
 }
 
 // stripOuterShadowAndReflection 构造不含外阴影与倒影的剩余效果副本用于SVG分层导出
@@ -3959,8 +3993,19 @@ func transformScenePaintForGlyph(src *ScenePaint, stopUseFg []bool, fg gfxgo.Col
 		cp.Start = gm.TransformPoint(src.Start)
 		a := gm.AffineParams()
 		rot := math.Atan2(a[1], a[0])
-		cp.StartAngle = src.StartAngle + rot
-		cp.EndAngle = src.EndAngle + rot
+		if a[0]*a[3]-a[1]*a[2] < 0 {
+			cp.StartAngle = rot - src.EndAngle
+			cp.EndAngle = rot - src.StartAngle
+			for i, j := 0, len(cp.Stops)-1; i <= j; i, j = i+1, j-1 {
+				si, sj := cp.Stops[i], cp.Stops[j]
+				si.Offset = 1 - si.Offset
+				sj.Offset = 1 - sj.Offset
+				cp.Stops[i], cp.Stops[j] = sj, si
+			}
+		} else {
+			cp.StartAngle = src.StartAngle + rot
+			cp.EndAngle = src.EndAngle + rot
+		}
 	}
 	return &cp
 }
@@ -4083,21 +4128,30 @@ func sampleHomographyPaintCore(ctx context.Context, p ScenePaint, shapePath *gfx
 			return stops[i].Offset < stops[j].Offset
 		})
 		span := base.EndAngle - base.StartAngle
-		if math.Abs(span) <= 1e-9 {
-			span = 2 * math.Pi
+		if !isFiniteFloat(base.StartAngle) || !isFiniteFloat(base.EndAngle) || math.Abs(span) <= 1e-12 {
+			return gfxgo.Solid(gfxgo.Transparent), true
 		}
 		spread := base.Spread
 		return gfxgo.ShaderPaint(func(pt gfxgo.Point) gfxgo.Color {
 			sp := invH.TransformPoint(pt)
 			const twoPi = 2 * math.Pi
-			ang := math.Atan2(sp.Y-base.Start.Y, sp.X-base.Start.X)
+			ang := math.Atan2(sp.Y-base.Start.Y, sp.X-base.Start.X) - base.StartAngle
+			effSpan := span
+			if effSpan < 0 {
+				ang = -ang
+				effSpan = -effSpan
+			}
+			ang = math.Mod(ang, twoPi)
 			if ang < 0 {
 				ang += twoPi
+				if ang >= twoPi {
+					ang = 0
+				}
 			}
-			if span > 0 && base.StartAngle > 0 && ang < base.StartAngle && base.EndAngle > twoPi {
-				ang += twoPi
+			t := ang / effSpan
+			if spread == gfxgo.SpreadNone && (t < 0 || t > 1) {
+				return gfxgo.Transparent
 			}
-			t := (ang - base.StartAngle) / span
 			return sampleSceneStops(stops, applySpreadOffset(t, spread))
 		}, gfxgo.Identity()), true
 	case ScenePaintPattern:
@@ -4657,6 +4711,12 @@ func scenePaintToGFXForPathCore(ctx context.Context, p ScenePaint, shapePath *gf
 		}
 		return gfxgo.RadialGradient(p.Start, p.StartRadius, p.End, r, stops, p.Spread)
 	case ScenePaintSweep:
+		if len(p.Stops) == 0 {
+			return gfxgo.Solid(gfxgo.Transparent)
+		}
+		if !isFiniteFloat(p.StartAngle) || !isFiniteFloat(p.EndAngle) {
+			return gfxgo.Solid(p.Stops[0].Color)
+		}
 		stops := make([]gfxgo.ColorStop, len(p.Stops))
 		for i, s := range p.Stops {
 			stops[i] = gfxgo.ColorStop{Offset: s.Offset, Color: s.Color}
@@ -4966,14 +5026,14 @@ func sceneEffectBlendMode(mode string) gfxgo.BlendMode {
 	}
 }
 
-// buildReflectionMaskScene 构造支持任意渐隐方向与起止位置的倒影SoftMask矢量场景
-// 入参: bounds 倒影覆盖区域矩形, rf 倒影效果参数
+// buildReflectionMaskScene 构造支持任意渐隐方向、随形旋转与起止位置的倒影SoftMask矢量场景
+// 入参: bounds 倒影覆盖区域矩形, rf 倒影效果参数, localMat 对象局部变换矩阵
 // 返回: *gfxgo.Scene 线性渐隐遮罩矢量场景
-func buildReflectionMaskScene(bounds gfxgo.Rect, rf *SceneEffect) *gfxgo.Scene {
+func buildReflectionMaskScene(bounds gfxgo.Rect, rf *SceneEffect, localMat gfxgo.Matrix) *gfxgo.Scene {
 	rec := gfxgo.NewRecorder()
 	var pb gfxgo.PathBuilder
 	pb.AddRect(bounds)
-	p0, p1, stPos, endPos := computeReflectionGradientLine(bounds, rf)
+	p0, p1, stPos, endPos := computeReflectionGradientLine(bounds, rf, localMat)
 	stops := make([]gfxgo.ColorStop, 0, 4)
 	if stPos > 1e-4 {
 		stops = append(stops, gfxgo.ColorStop{Offset: 0, Color: gfxgo.Color{R: 1, G: 1, B: 1, A: float32(clamp01(rf.StartAlpha))}})
@@ -5113,7 +5173,7 @@ func buildSceneEffectDAGColorMatrix(ops []SceneEffectOp) ([20]float64, bool) {
 func computeInnerShadowOffset(is *SceneEffect, localMat gfxgo.Matrix, filterScale float64) (float64, float64) {
 	rad := is.Direction * math.Pi / 180.0
 	vx, vy := math.Cos(rad), math.Sin(rad)
-	rotWithShape := is.RotateWithShape == nil || *is.RotateWithShape
+	rotWithShape := is.RotateWithShape != nil && *is.RotateWithShape
 	if rotWithShape && !localMat.IsZero() && !localMat.IsIdentity() {
 		a := localMat.AffineParams()
 		tx := a[0]*vx + a[2]*vy
@@ -5171,7 +5231,7 @@ func EstimateSceneEffectsBounds(base gfxgo.Rect, eff *SceneEffects, localMat gfx
 		union(gfxgo.Rect{Min: gfxgo.Pt(base.Min.X-pad, base.Min.Y-pad), Max: gfxgo.Pt(base.Max.X+pad, base.Max.Y+pad)})
 	}
 	if rf := eff.Reflection; rf != nil {
-		_, rb := computeReflectionTransformMatrix(rf, base, distScale)
+		_, rb := computeReflectionTransformMatrix(rf, base, localMat, distScale)
 		if !rb.Empty() {
 			pad := math.Max(rf.Blur*1.5, 1.0)
 			union(gfxgo.Rect{Min: gfxgo.Pt(rb.Min.X-pad, rb.Min.Y-pad), Max: gfxgo.Pt(rb.Max.X+pad, rb.Max.Y+pad)})
@@ -5305,9 +5365,9 @@ func RecordSceneEffects(rec *gfxgo.Recorder, eff *SceneEffects, worldBounds gfxg
 		rec.PopLayer()
 	}
 	if rf := eff.Reflection; rf != nil && !worldBounds.Empty() {
-		reflMat, reflBounds := computeReflectionTransformMatrix(rf, worldBounds, distScale)
+		reflMat, reflBounds := computeReflectionTransformMatrix(rf, worldBounds, localMat, distScale)
 		if !reflBounds.Empty() {
-			maskScene := buildReflectionMaskScene(reflBounds, rf)
+			maskScene := buildReflectionMaskScene(reflBounds, rf, localMat)
 			layer := gfxgo.LayerSpec{
 				Isolated: true,
 				Mask: &gfxgo.SoftMask{
@@ -6059,10 +6119,26 @@ func resolveTextScaleX(t *SceneText, size, rawGlyphSpan float64, fonts *fontCata
 	}
 	if t.Vertical && t.Kumimoji {
 		rawSpan := rawGlyphSpan
-		if rawSpan <= 0 && len(t.Glyphs) > 0 {
+		baseCnt := 0
+		if len(t.Glyphs) > 0 {
+			var gfr glyphFaceResolver
+			if t.CharSpacing != 0 && fonts != nil {
+				gfr = glyphFaceResolver{fonts: fonts}
+			}
 			for i := range t.Glyphs {
-				if endX := t.Glyphs[i].X + t.Glyphs[i].Advance; endX > rawSpan {
-					rawSpan = endX
+				g := &t.Glyphs[i]
+				if rawGlyphSpan <= 0 {
+					if endX := g.X + g.Advance; endX > rawSpan {
+						rawSpan = endX
+					}
+				}
+				face := g.face
+				gid := g.GID
+				if face == nil && t.CharSpacing != 0 && fonts != nil {
+					face, gid = resolveSceneGlyphFaceAndGIDFast(g, t, &gfr)
+				}
+				if !((face != nil && gid != 0 && face.IsMarkGlyph(gid)) || isCombiningMarkRune(g.Rune)) {
+					baseCnt++
 				}
 			}
 		}
@@ -6072,9 +6148,19 @@ func resolveTextScaleX(t *SceneText, size, rawGlyphSpan float64, fonts *fontCata
 				if endX := pg.X + pg.Advance; endX > rawSpan {
 					rawSpan = endX
 				}
+				if !((pg.Face != nil && pg.GID != 0 && pg.Face.IsMarkGlyph(pg.GID)) || isCombiningMarkRune(pg.Rune)) {
+					baseCnt++
+				}
 			}
 			if rawSpan <= 0 {
 				rawSpan = fonts.measureTextWithWeight(t.FontFamily, t.Weight, t.Bold, t.Italic, size, t.Text)
+			}
+		}
+		if baseCnt == 0 && t.Text != "" {
+			for _, r := range t.Text {
+				if !isCombiningMarkRune(r) {
+					baseCnt++
+				}
 			}
 		}
 		if rawSpan <= 0 && t.Width > 0 {
@@ -6083,8 +6169,16 @@ func resolveTextScaleX(t *SceneText, size, rawGlyphSpan float64, fonts *fontCata
 		if rawSpan <= 0 && t.Text != "" {
 			rawSpan = size * float64(utf8.RuneCountInString(t.Text)) * 0.6
 		}
-		if rawSpan > 0 && rawSpan*scaleX > size {
-			scaleX = size / rawSpan
+		totalSpacing := 0.0
+		if baseCnt > 1 && isFiniteFloat(t.CharSpacing) {
+			totalSpacing = float64(baseCnt-1) * t.CharSpacing
+		}
+		if rawSpan > 0 && rawSpan*scaleX+totalSpacing > size {
+			if size > totalSpacing {
+				scaleX = (size - totalSpacing) / rawSpan
+			} else if rawSpan+totalSpacing > 0 {
+				scaleX = size / (rawSpan + totalSpacing)
+			}
 		}
 	}
 	return scaleX
@@ -6102,11 +6196,20 @@ func resolveTextDecorLineWidth(t *SceneText, size, scaleX, measuredEnd float64, 
 		}
 		if fonts != nil && t.Text != "" {
 			if w := fonts.measureTextWithWeight(t.FontFamily, t.Weight, t.Bold, t.Italic, size, t.Text); w > 0 {
-				return w * scaleX
+				baseCnt := 0
+				for _, r := range t.Text {
+					if !isCombiningMarkRune(r) {
+						baseCnt++
+					}
+				}
+				return w*scaleX + float64(max(baseCnt-1, 0))*t.CharSpacing
 			}
 		}
 		if t.Width > 0 {
-			return t.Width * scaleX
+			if isKumimojiHorz && scaleX < 1.0-1e-4 && t.Width > size {
+				return t.Width * scaleX
+			}
+			return t.Width
 		}
 		return 0
 	}
@@ -6205,7 +6308,7 @@ func buildTextDecorOnly(t *SceneText, fonts *fontCatalog) (gfxgo.Path, []textStr
 	isStackVert := t.Vertical && !isKumimojiHorz && isVerticalStackMode(vMode)
 	hasExplicitScaleX := isFiniteFloat(t.CharScaleX) && t.CharScaleX > 0 && math.Abs(t.CharScaleX-1.0) > 1e-4
 	needSlots := isStackVert || uStyle == "words" || hasEmphasis
-	needMeasure := needSlots || t.Width <= 0 || isKumimojiHorz || hasExplicitScaleX
+	needMeasure := needSlots || t.Width <= 0 || isKumimojiHorz || hasExplicitScaleX || t.CharSpacing != 0
 	type decorGlyph struct {
 		r       rune
 		gid     uint16
@@ -6216,15 +6319,13 @@ func buildTextDecorOnly(t *SceneText, fonts *fontCatalog) (gfxgo.Path, []textStr
 	var glyphs []decorGlyph
 	if len(t.Glyphs) > 0 && needMeasure {
 		glyphs = make([]decorGlyph, len(t.Glyphs))
-		var gfr glyphFaceResolver
-		if isStackVert || uStyle == "words" {
-			gfr = glyphFaceResolver{fonts: fonts}
-		}
+		needFace := isStackVert || uStyle == "words" || t.CharSpacing != 0 || isKumimojiHorz
+		gfr := glyphFaceResolver{fonts: fonts}
 		for i := range t.Glyphs {
 			sg := &t.Glyphs[i]
-			var face *basefont.Face
+			face := sg.face
 			gid := sg.GID
-			if isStackVert || uStyle == "words" {
+			if needFace && (face == nil || gid == 0) {
 				face, gid = resolveSceneGlyphFaceAndGIDFast(sg, t, &gfr)
 			}
 			glyphs[i] = decorGlyph{r: sg.Rune, gid: gid, x: sg.X, advance: sg.Advance, face: face}
@@ -6481,6 +6582,13 @@ func buildTextRenderDataCore(t *SceneText, fonts *fontCatalog, imgCache *renderI
 // 入参: t 场景文本图元, fonts 字体目录, imgCache 共享渲染缓存, fallbackDPI 回退DPI, allowGlyphRuns 是否将常规单色字形打包为gfxgo.GlyphRun
 // 返回: textBuildResult 展开后的文本渲染数据汇总
 func buildTextRenderDataEx(t *SceneText, fonts *fontCatalog, imgCache *renderImageCache, fallbackDPI float64, allowGlyphRuns bool) textBuildResult {
+	return buildTextRenderDataWithContext(context.Background(), t, fonts, imgCache, fallbackDPI, allowGlyphRuns, nil)
+}
+
+// buildTextRenderDataWithContext 按上下文、字体目录、渲染缓存与资源限额展开SceneText渲染数据
+// 入参: ctx 取消上下文, t 场景文本图元, fonts 字体目录, imgCache 共享渲染缓存, fallbackDPI 回退DPI, allowGlyphRuns 是否启用GlyphRun打包, limits 可选资源限额
+// 返回: textBuildResult 展开后的文本渲染数据汇总
+func buildTextRenderDataWithContext(ctx context.Context, t *SceneText, fonts *fontCatalog, imgCache *renderImageCache, fallbackDPI float64, allowGlyphRuns bool, limits *gfxgo.Limits) textBuildResult {
 	var res textBuildResult
 	size := t.FontSize
 	if !isFiniteFloat(size) || size <= 0 {
@@ -6577,7 +6685,7 @@ func buildTextRenderDataEx(t *SceneText, fonts *fontCatalog, imgCache *renderIma
 				measuredEnd = endX
 			}
 		}
-		colorLayers, bmpData, bmpFmt, bmpMetrics := resolveSceneGlyphColorPayload(*g, face, gid, fonts, ppem)
+		colorLayers, bmpData, bmpFmt, bmpMetrics := resolveSceneGlyphColorPayloadWithContext(ctx, *g, face, gid, fonts, ppem, limits)
 		if (face == nil || gid == 0) && g.Outline.Empty() && len(colorLayers) == 0 && len(bmpData) == 0 && fonts != nil && g.Rune != 0 {
 			fam := g.FontFamily
 			if fam == "" {
@@ -6644,7 +6752,7 @@ func buildTextRenderDataEx(t *SceneText, fonts *fontCatalog, imgCache *renderIma
 			continue
 		}
 		outline := g.Outline
-		if outline.Empty() && len(colorLayers) == 0 && len(bmpData) == 0 && face != nil {
+		if outline.Empty() && len(colorLayers) == 0 && (len(bmpData) == 0 || bmpMetrics.DrawOutlines) && face != nil {
 			if p, ok, err := face.Outline(gid); err == nil && ok {
 				outline = p
 			}
@@ -6653,7 +6761,7 @@ func buildTextRenderDataEx(t *SceneText, fonts *fontCatalog, imgCache *renderIma
 		var slotTop, slotBot, slotCenter float64
 		if isStackVert {
 			vm := resolveVerticalGlyphMetrics(face, gid, g.Rune, size, adv, vMode, t.Lang)
-			if vm.UsedVertSub && len(colorLayers) == 0 && len(bmpData) == 0 {
+			if vm.UsedVertSub && len(colorLayers) == 0 && (len(bmpData) == 0 || bmpMetrics.DrawOutlines) {
 				var vp gfxgo.Path
 				var vok bool
 				if op, ook, verr := face.Outline(vm.GID); verr == nil && ook {
@@ -6844,7 +6952,9 @@ func buildTextRenderDataEx(t *SceneText, fonts *fontCatalog, imgCache *renderIma
 				}
 			}
 			res.bitmapGlyphs = append(res.bitmapGlyphs, textBitmapGlyph{bounds: rect, data: bmpData, format: bmpFmt})
-			continue
+			if !bmpMetrics.DrawOutlines {
+				continue
+			}
 		}
 		if outline.Empty() {
 			continue
@@ -7093,7 +7203,7 @@ func recordSceneText(rec *gfxgo.Recorder, t *SceneText, rc *renderContext) {
 		(t.Stroke == nil || t.Stroke.Paint.Kind == ScenePaintNone || t.Stroke.Width <= 0) &&
 		fillIsOpaqueSolid &&
 		!(t.Vertical && isVerticalStackMode(vMode))
-	tr := buildTextRenderDataEx(t, rc.fonts, rc.imgCache, 0, allowGlyphRuns)
+	tr := buildTextRenderDataWithContext(rc.ctx, t, rc.fonts, rc.imgCache, 0, allowGlyphRuns, rc.limits)
 	effScale := effectiveRenderScale(rc, localMat)
 	fillPaint := gfxgo.Solid(t.Color)
 	if t.Fill != nil && t.Fill.Kind != ScenePaintNone {
@@ -7421,10 +7531,10 @@ func resolveSceneGlyphFaceAndGIDFast(g *SceneGlyph, t *SceneText, gfr *glyphFace
 	return nil, gid
 }
 
-// resolveSceneGlyphColorPayload 提取SceneGlyph的COLR v0/v1矢量图层或CBDT/sbix/SVG彩色位图载荷及真实度量
-// 入参: g 场景字形, face 解析出的字体面, gid 有效字形编号, fonts 字体目录, ppem 目标位图字号像素
+// resolveSceneGlyphColorPayloadWithContext 在指定上下文与资源限额下提取SceneGlyph的COLR矢量图层或彩色位图载荷及度量
+// 入参: ctx 取消上下文, g 场景字形, face 解析出的字体面, gid 有效字形编号, fonts 字体目录, ppem 目标位图字号像素, limits 可选资源限额
 // 返回: []SceneColorGlyphLayer COLR矢量图层切片, []byte 彩色位图原始字节, string 彩色位图格式, SceneColorGlyphMetrics 位图定位度量
-func resolveSceneGlyphColorPayload(g SceneGlyph, face *basefont.Face, gid uint16, fonts *fontCatalog, ppem int) ([]SceneColorGlyphLayer, []byte, string, SceneColorGlyphMetrics) {
+func resolveSceneGlyphColorPayloadWithContext(ctx context.Context, g SceneGlyph, face *basefont.Face, gid uint16, fonts *fontCatalog, ppem int, limits *gfxgo.Limits) ([]SceneColorGlyphLayer, []byte, string, SceneColorGlyphMetrics) {
 	if len(g.ColorLayers) > 0 {
 		return g.ColorLayers, nil, "", SceneColorGlyphMetrics{}
 	}
@@ -7445,7 +7555,20 @@ func resolveSceneGlyphColorPayload(g SceneGlyph, face *basefont.Face, gid uint16
 			return out, nil, "", SceneColorGlyphMetrics{}
 		}
 	}
-	if data, format, metrics, ok := face.ColorGlyphBitmapWithMetrics(gid, ppem); ok && len(data) > 0 {
+	var maxPx, maxMem int64
+	if limits != nil && (limits.MaxPixels != 0 || limits.MaxMemoryBytes != 0) {
+		if limits.MaxPixels > 0 {
+			maxPx = limits.MaxPixels
+		} else {
+			maxPx = -1
+		}
+		if limits.MaxMemoryBytes > 0 {
+			maxMem = limits.MaxMemoryBytes
+		} else {
+			maxMem = -1
+		}
+	}
+	if data, format, metrics, ok := face.ColorGlyphBitmapWithMetricsContext(ctx, gid, ppem, maxPx, maxMem); ok && len(data) > 0 {
 		return nil, data, format, toSceneColorGlyphMetrics(metrics)
 	}
 	return nil, nil, "", SceneColorGlyphMetrics{}
@@ -8725,7 +8848,13 @@ func estimateTextBounds(t *SceneText, fonts *fontCatalog) gfxgo.Rect {
 	if size <= 0 {
 		size = 11
 	}
-	scaleX := resolveTextScaleX(t, size, 0, fonts)
+	rawGlyphSpan := 0.0
+	for i := range t.Glyphs {
+		if endX := t.Glyphs[i].X + t.Glyphs[i].Advance; endX > rawGlyphSpan {
+			rawGlyphSpan = endX
+		}
+	}
+	scaleX := resolveTextScaleX(t, size, rawGlyphSpan, fonts)
 	if t.Vertical && !t.Kumimoji && isVerticalStackMode(t.VerticalMode) {
 		w := t.Width
 		if w <= 0 {
@@ -8753,13 +8882,77 @@ func estimateTextBounds(t *SceneText, fonts *fontCatalog) gfxgo.Rect {
 		}
 		return gfxgo.RectXYWH(t.X, t.Y, w, h)
 	}
-	w := t.Width
-	if w <= 0 {
-		if fonts != nil && t.Text != "" {
-			w = fonts.measureTextWithWeight(t.FontFamily, t.Weight, t.Bold, t.Italic, size, t.Text) * scaleX
-		} else {
-			w = size
+	isKumimojiHorz := t.Vertical && t.Kumimoji
+	hasScaleX := math.Abs(scaleX-1.0) > 1e-4
+	measuredW := 0.0
+	if len(t.Glyphs) > 0 && (hasScaleX || isKumimojiHorz || t.Width <= 0 || t.CharSpacing != 0) {
+		gfr := glyphFaceResolver{fonts: fonts}
+		spacingAcc := 0.0
+		seenBase := false
+		for i := range t.Glyphs {
+			g := &t.Glyphs[i]
+			face := g.face
+			gid := g.GID
+			if face == nil && t.CharSpacing != 0 && fonts != nil {
+				face, gid = resolveSceneGlyphFaceAndGIDFast(g, t, &gfr)
+			}
+			isMark := (face != nil && gid != 0 && face.IsMarkGlyph(gid)) || isCombiningMarkRune(g.Rune)
+			if !isMark {
+				if seenBase {
+					spacingAcc += t.CharSpacing
+				}
+				seenBase = true
+				if endX := g.X*scaleX + spacingAcc + g.Advance*scaleX; endX > measuredW {
+					measuredW = endX
+				}
+			}
 		}
+	}
+	w := t.Width
+	if hasScaleX || isKumimojiHorz {
+		if measuredW > 0 {
+			w = measuredW
+		} else if fonts != nil && t.Text != "" {
+			posGlyphs, _ := fonts.measureRunesWithOpenType(t.FontFamily, t.Weight, t.Bold, t.Italic, size, t.Text, false, t.OpenType)
+			if len(posGlyphs) > 0 {
+				spacingAcc := 0.0
+				seenBase := false
+				for _, pg := range posGlyphs {
+					isMark := (pg.Face != nil && pg.GID != 0 && pg.Face.IsMarkGlyph(pg.GID)) || isCombiningMarkRune(pg.Rune)
+					if !isMark {
+						if seenBase {
+							spacingAcc += t.CharSpacing
+						}
+						seenBase = true
+						if endX := pg.X*scaleX + spacingAcc + pg.Advance*scaleX; endX > measuredW {
+							measuredW = endX
+						}
+					}
+				}
+			}
+			if measuredW > 0 {
+				w = measuredW
+			} else if mw := fonts.measureTextWithWeight(t.FontFamily, t.Weight, t.Bold, t.Italic, size, t.Text); mw > 0 {
+				baseCnt := 0
+				for _, r := range t.Text {
+					if !isCombiningMarkRune(r) {
+						baseCnt++
+					}
+				}
+				w = mw*scaleX + float64(max(baseCnt-1, 0))*t.CharSpacing
+			}
+		} else if w > 0 && isKumimojiHorz && scaleX < 1.0-1e-4 && w > size {
+			w *= scaleX
+		}
+	} else if w <= 0 {
+		if measuredW > 0 {
+			w = measuredW
+		} else if fonts != nil && t.Text != "" {
+			w = fonts.measureTextWithWeight(t.FontFamily, t.Weight, t.Bold, t.Italic, size, t.Text) * scaleX
+		}
+	}
+	if w <= 0 {
+		w = size * scaleX
 	}
 	h := t.Height
 	if h <= 0 {
@@ -11795,7 +11988,7 @@ func (w *svgSceneWriter) writeWithSVGEffects(eff *SceneEffects, localMat gfxgo.M
 	w.defs.WriteString(`">`)
 	w.defs.Write(objMarkup)
 	w.defs.WriteString(`</g>`)
-	worldShadow := eff.OuterShadow != nil && (hasScaledOuterShadow(eff) || svgMatrixHasLinearTransform(localMat))
+	worldShadow := eff.OuterShadow != nil && (hasOuterShadowGeomTransform(eff.OuterShadow) || svgMatrixHasLinearTransform(localMat))
 	if worldShadow {
 		sh := eff.OuterShadow
 		shMat, _ := computeShadowTransformMatrix(sh, worldBounds, localMat, matrixScale(localMat))
@@ -11838,9 +12031,9 @@ func (w *svgSceneWriter) writeWithSVGEffects(eff *SceneEffects, localMat gfxgo.M
 	}
 	if rf := eff.Reflection; rf != nil && !worldBounds.Empty() {
 		distScale := matrixScale(localMat)
-		reflMat, reflBounds := computeReflectionTransformMatrix(rf, worldBounds, distScale)
+		reflMat, reflBounds := computeReflectionTransformMatrix(rf, worldBounds, localMat, distScale)
 		if !reflBounds.Empty() {
-			p0, p1, stPos, endPos := computeReflectionGradientLine(reflBounds, rf)
+			p0, p1, stPos, endPos := computeReflectionGradientLine(reflBounds, rf, localMat)
 			rgID := w.allocID("rg")
 			w.defs.WriteString(`<linearGradient id="`)
 			w.defs.WriteString(rgID)
@@ -11929,6 +12122,14 @@ func (w *svgSceneWriter) writeWithSVGEffects(eff *SceneEffects, localMat gfxgo.M
 		}
 	}
 	remEff := stripOuterShadowAndReflection(eff, worldShadow)
+	if remEff != nil && remEff.InnerShadow != nil && remEff.InnerShadow.RotateWithShape != nil && *remEff.InnerShadow.RotateWithShape && !localMat.IsZero() && !localMat.IsIdentity() {
+		ox, oy := computeInnerShadowOffset(remEff.InnerShadow, localMat, 1.0)
+		if math.Hypot(ox, oy) > 1e-6 {
+			isCopy := *remEff.InnerShadow
+			isCopy.Direction = math.Atan2(oy, ox) * 180.0 / math.Pi
+			remEff.InnerShadow = &isCopy
+		}
+	}
 	bodyFID := w.addEffectFilterDef(remEff, worldBounds, strokePad)
 	w.body.WriteString(`<use href="#`)
 	w.body.WriteString(objID)
@@ -12238,8 +12439,8 @@ func (w *svgSceneWriter) resolveSVGPaintForPath(p ScenePaint, shapePath *gfxgo.P
 		if len(p.Stops) == 0 {
 			return "none", 0
 		}
-		if !w.opts.OmitImages && (w.fallbackDPI > 0 || affineMat != nil) {
-			if ref, ok := w.rasterizePaintFallbackPatternForPath(origP, shapePath, computeFallbackBounds(), affineMat != nil); ok {
+		if !w.opts.OmitImages {
+			if ref, ok := w.rasterizePaintFallbackPatternForPath(origP, shapePath, computeFallbackBounds(), true); ok {
 				return ref, 1
 			}
 		}
@@ -12247,11 +12448,24 @@ func (w *svgSceneWriter) resolveSVGPaintForPath(p ScenePaint, shapePath *gfxgo.P
 		r := 10.0
 		if !p.Bounds.Empty() {
 			r = math.Max(p.Bounds.Width(), p.Bounds.Height()) * 0.5
+		} else if shapePath != nil && !shapePath.Empty() {
+			sb := shapePath.Bounds()
+			if !sb.Empty() {
+				r = math.Max(sb.Width(), sb.Height()) * 0.5
+			}
+		}
+		if r <= 1e-6 {
+			r = 10.0
 		}
 		x1 := p.Start.X + math.Cos(p.StartAngle)*r
 		y1 := p.Start.Y + math.Sin(p.StartAngle)*r
 		x2 := p.Start.X + math.Cos(p.EndAngle)*r
 		y2 := p.Start.Y + math.Sin(p.EndAngle)*r
+		if math.Hypot(x2-x1, y2-y1) <= 1e-4*r {
+			endAng := p.StartAngle + math.Pi
+			x2 = p.Start.X + math.Cos(endAng)*r
+			y2 = p.Start.Y + math.Sin(endAng)*r
+		}
 		w.defs.WriteString(`<linearGradient id="`)
 		w.defs.WriteString(id)
 		w.defs.WriteString(`" gradientUnits="userSpaceOnUse" x1="`)
@@ -13766,7 +13980,7 @@ func (w *svgSceneWriter) writeTextAsPaths(t *SceneText, size, _ float64) {
 		if cl.paint != nil {
 			p := *cl.paint
 			p.Bounds = cl.path.Bounds()
-			lAttr, lOp = w.resolveSVGPaint(p)
+			lAttr, lOp = w.resolveSVGPaintForPath(p, &cl.path)
 		} else if cl.useForeground {
 			lAttr, lOp = fillAttr, fillOp*clamp01(cl.alpha)
 			if lOp <= 1e-6 {
@@ -13858,19 +14072,33 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 	if img == nil || (len(img.Data) == 0 && (img.bitmap == nil || img.bitmap.surf == nil)) || img.Bounds.Empty() {
 		return
 	}
-	if svgNeedsWorldEffects(img.Effects, img.Matrix) {
-		srcB := img.Bounds
-		sc3W := dmlScene3DFromPublic(img.Scene3D)
-		sp3W := dmlShape3DFromPublic(img.Shape3D)
-		if qMat, ok3D := dmlProject3DQuadMatrix(img.Bounds, sc3W, sp3W.Z); ok3D && !qMat.IsAffine() {
-			if pb3D := transformRectBounds(img.Bounds, qMat); !pb3D.Empty() {
-				srcB = pb3D
-			}
+	sc3 := dmlScene3DFromPublic(img.Scene3D)
+	sp3 := dmlShape3DFromPublic(img.Shape3D)
+	quad3DMat, has3DProj := dmlProject3DQuadMatrix(img.Bounds, sc3, sp3.Z)
+	effMat := img.Matrix
+	if has3DProj && quad3DMat.IsAffine() {
+		if effMat.IsZero() || effMat.IsIdentity() {
+			effMat = quad3DMat
+		} else {
+			effMat = effMat.Mul(quad3DMat)
 		}
-		worldB := transformRectBounds(srcB, img.Matrix)
+	}
+	if svgNeedsWorldEffects(img.Effects, effMat) {
+		var worldB gfxgo.Rect
+		if has3DProj && quad3DMat.IsAffine() {
+			worldB = transformRectBounds(img.Bounds, effMat)
+		} else {
+			srcB := img.Bounds
+			if has3DProj {
+				if pb3D := transformRectBounds(img.Bounds, quad3DMat); !pb3D.Empty() {
+					srcB = pb3D
+				}
+			}
+			worldB = transformRectBounds(srcB, img.Matrix)
+		}
 		cp := *img
 		cp.Effects = nil
-		w.writeWithSVGEffects(img.Effects, img.Matrix, worldB, 0, []SceneElement{{Kind: SceneElementImage, Image: &cp}}, func() {
+		w.writeWithSVGEffects(img.Effects, effMat, worldB, 0, []SceneElement{{Kind: SceneElementImage, Image: &cp}}, func() {
 			w.writeImage(&cp)
 		})
 		return
@@ -13893,8 +14121,6 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 	if w.opts.OmitImages && !isVectorMetafile {
 		return
 	}
-	sc3 := dmlScene3DFromPublic(img.Scene3D)
-	sp3 := dmlShape3DFromPublic(img.Shape3D)
 	var back3D, front3D []SceneElement
 	if dmlHas3D(sp3) {
 		back3D, front3D = dmlBuild3DExtrusionElements(rectToPath(img.Bounds), SolidScenePaint(gfxgo.RGBA8(110, 120, 135, 255)), sp3, sc3, img.Matrix, builtinDefaultTheme, nil, nil)
@@ -13907,7 +14133,6 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 			return
 		}
 	}
-	quad3DMat, has3DProj := dmlProject3DQuadMatrix(img.Bounds, sc3, sp3.Z)
 	if has3DProj && !quad3DMat.IsAffine() && !w.opts.OmitImages {
 		projB := transformRectBounds(img.Bounds, quad3DMat)
 		wPt, hPt := projB.Width(), projB.Height()
@@ -13992,14 +14217,6 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 		}
 	}
 	fid := w.addEffectFilterDef(img.Effects, img.Bounds, 0)
-	effMat := img.Matrix
-	if has3DProj && quad3DMat.IsAffine() {
-		if effMat.IsZero() || effMat.IsIdentity() {
-			effMat = quad3DMat
-		} else {
-			effMat = effMat.Mul(quad3DMat)
-		}
-	}
 	if isVectorMetafile {
 		drawRect, needClip := computeImageCropRect(img.Bounds, img.Crop)
 		if elems, ok := parseMetafileToSceneElementsWithLimits(imgData, drawRect.Width(), drawRect.Height(), w.fonts, w.opts.Limits, w.warning); ok && len(elems) > 0 {

@@ -313,7 +313,7 @@ var xlsxLiftableScalarFuncs = map[string]bool{
 	"STANDARDIZE": true, "DOLLARDE": true, "DOLLARFR": true,
 }
 
-// xlsxConvertUnitDef 描述CONVERT工程单位换算的物理维度、到基准单位的乘数因子与前缀许可标志
+// xlsxConvertUnits 描述CONVERT工程单位换算的物理维度、到基准单位的乘数因子与前缀许可标志
 var xlsxConvertUnits = map[string]xlsxConvertUnit{
 	"g": {dim: "mass", factor: 1.0, si: true}, "sg": {dim: "mass", factor: 14593.902937206365},
 	"lbm": {dim: "mass", factor: 453.59237}, "u": {dim: "mass", factor: 1.66053906660e-24, si: true},
@@ -1957,6 +1957,9 @@ func xlsxScanRefAfterBang(s string, pos int, r1c1 bool) int {
 			m := k + 1
 			for m < n {
 				ch := s[m]
+				if ch == '.' && m+1 < n && s[m+1] == ':' {
+					break
+				}
 				if ch == '$' || ch == '_' || ch == '.' || ch == '\\' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch >= 0x80 {
 					m++
 					continue
@@ -2808,7 +2811,7 @@ func xlsxTokenizeFormulaIntoMode(src string, out []xlsxToken, r1c1 bool) []xlsxT
 				k := j + 1
 				for k < n {
 					ch := s[k]
-					if ch == '_' || ch == '.' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch >= 0x80 {
+					if ch == '$' || ch == '_' || ch == '.' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch >= 0x80 {
 						k++
 						continue
 					}
@@ -2818,7 +2821,7 @@ func xlsxTokenizeFormulaIntoMode(src string, out []xlsxToken, r1c1 bool) []xlsxT
 					k2 := k + 1
 					for k2 < n {
 						ch := s[k2]
-						if ch == '_' || ch == '.' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch >= 0x80 {
+						if ch == '$' || ch == '_' || ch == '.' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch >= 0x80 {
 							k2++
 							continue
 						}
@@ -3068,7 +3071,7 @@ func xlsxTokenizeFormulaIntoMode(src string, out []xlsxToken, r1c1 bool) []xlsxT
 					j := endPos + 1
 					for j < n {
 						ch := s[j]
-						if ch == '_' || ch == '.' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch >= 0x80 {
+						if ch == '$' || ch == '_' || ch == '.' || ch == '\\' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch >= 0x80 {
 							j++
 							continue
 						}
@@ -3109,28 +3112,44 @@ func xlsxTokenizeFormulaIntoMode(src string, out []xlsxToken, r1c1 bool) []xlsxT
 				w2Start := j
 				for j < n {
 					ch := s[j]
-					if ch == '_' || ch == '.' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch >= 0x80 {
+					if ch == '$' || ch == '_' || ch == '.' || ch == '\\' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch >= 0x80 {
 						j++
 						continue
 					}
 					break
 				}
 				if j > w2Start && j < n && s[j] == '!' {
+					w2 := s[w2Start:j]
 					refStart := j + 1
 					refEnd := xlsxScanRefAfterBang(s, refStart, r1c1)
 					isColAxisSplit := false
-					if !r1c1 {
-						if strings.ContainsRune(word, '$') {
-							isColAxisSplit = true
-						} else if _, _, wEnd, okW := xlsxParseColOnlyAt(word, 0); okW && wEnd == len(word) {
-							refTxt := s[refStart:refEnd]
-							if _, _, rEnd, okR := xlsxParseColOnlyAt(refTxt, 0); okR && rEnd == len(refTxt) {
-								isColAxisSplit = true
+					if !r1c1 && refEnd > refStart {
+						refTxt := s[refStart:refEnd]
+						_, followOpLen := xlsxScanTrimOpAt(s, refEnd)
+						if followOpLen == 0 && !strings.ContainsRune(refTxt, ':') && !strings.ContainsRune(w2, '$') {
+							if strings.ContainsRune(word, '$') {
+								if ref1, wEnd, okW := xlsxParseSingleA1At(word, 0); okW && wEnd == len(word) && ref1[0] <= xlsxMaxRowIdx && ref1[1] <= xlsxMaxColIdx {
+									if _, rEnd, okR := xlsxParseSingleA1At(refTxt, 0); okR && rEnd == len(refTxt) {
+										isColAxisSplit = true
+									}
+								} else if _, _, wEnd, okW := xlsxParseColOnlyAt(word, 0); okW && wEnd == len(word) {
+									if _, _, rEnd, okR := xlsxParseColOnlyAt(refTxt, 0); okR && rEnd == len(refTxt) {
+										isColAxisSplit = true
+									}
+								} else if _, _, wEnd, okW := xlsxParseRowOnlyAt(word, 0); okW && wEnd == len(word) {
+									if _, _, rEnd, okR := xlsxParseRowOnlyAt(refTxt, 0); okR && rEnd == len(refTxt) {
+										isColAxisSplit = true
+									}
+								}
+							} else if _, _, wEnd, okW := xlsxParseColOnlyAt(word, 0); okW && wEnd == len(word) {
+								if _, _, rEnd, okR := xlsxParseColOnlyAt(refTxt, 0); okR && rEnd == len(refTxt) {
+									isColAxisSplit = true
+								}
 							}
 						}
 					}
 					if !isColAxisSplit {
-						sh3D := word + ":" + s[w2Start:j]
+						sh3D := word + ":" + w2
 						emit(xlsxToken{kind: xlsxTokRef, sheet: sh3D, text: s[refStart:refEnd]})
 						i = refEnd
 						continue
@@ -7095,6 +7114,9 @@ func xlsxResolveDepRange(ev *xlsxFormulaEval, expr *xlsxExpr, sheetIdx, curRow, 
 			return xlsxCellRange{}, false
 		}
 		if ev.lookupDefinedName(expr.name, sheetIdx) == nil {
+			if sv, ok := ev.evalStructuredRef(expr.name, sheetIdx, curRow, curCol); ok && sv.kind == xlsxValRef {
+				return sv.ref, true
+			}
 			if rng, ok := ev.resolveBareOverflowA1(expr.name, sheetIdx); ok {
 				return rng, true
 			}
@@ -7373,6 +7395,10 @@ func xlsxCollectExprDepsIndexed(ev *xlsxFormulaEval, fidx []xlsxSheetFormulaInde
 					stack = append(stack, depWalkItem{restore: true, prevDR: it.dr, prevDC: it.dc, prevDN: it.inDN, namePop: dn})
 					stack = append(stack, depWalkItem{node: ev.parseCached(dn.Formula), dr: curRow, dc: curCol, inDN: true})
 				}
+				continue
+			}
+			if sv, ok := ev.evalStructuredRef(cur.name, sheetIdx, curRow, curCol); ok && sv.kind == xlsxValRef {
+				addRange(sv.ref)
 				continue
 			}
 			if dotIdx := strings.IndexByte(cur.name, '.'); dotIdx > 0 {
@@ -10745,6 +10771,10 @@ func xlsxWalkExprDepRanges(ev *xlsxFormulaEval, node *xlsxExpr, sheetIdx, curRow
 				}
 				continue
 			}
+			if sv, ok := ev.evalStructuredRef(cur.name, sheetIdx, curRow, curCol); ok && sv.kind == xlsxValRef {
+				onRange(sv.ref)
+				continue
+			}
 			if dotIdx := strings.IndexByte(cur.name, '.'); dotIdx > 0 {
 				head := cur.name[:dotIdx]
 				if dn := ev.lookupDefinedName(head, sheetIdx); dn != nil && strings.TrimSpace(dn.Formula) != "" {
@@ -11622,6 +11652,10 @@ func xlsxCollectCellPrecedentRanges(ev *xlsxFormulaEval, si, r, c int, cell Cell
 					walk(ev.parseCached(dn.Formula), depth+1)
 					delete(visitedNames, key)
 				}
+				return
+			}
+			if sv, ok := ev.evalStructuredRef(node.name, si, r, c); ok && sv.kind == xlsxValRef && sv.ref.extLinkIdx == 0 {
+				out = append(out, sv.ref)
 				return
 			}
 			if dotIdx := strings.IndexByte(node.name, '.'); dotIdx > 0 {
@@ -15579,12 +15613,71 @@ func (e *xlsxFormulaEval) lookupDefinedLambda(name string, sheetIdx, curRow, cur
 	return xlsxFormulaValue{}, false
 }
 
-// evalStructuredRef 完整解析超级表结构化引用（支持空表、非法列/修饰符组合校验、无表名[@Col]、#All/#Headers/#Data/#Totals/#This Row/@、多列范围与单引号转义）
+// evalStructuredRef 完整解析超级表结构化引用（支持裸表名、空表、跨表当前行校验、非法列/修饰符组合校验、无表名[@Col]、#All/#Headers/#Data/#Totals/#This Row/@、多列范围与单引号转义）
 // 入参: name 结构化引用字符串, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号
 // 返回: xlsxFormulaValue 解析得到的单元格区域引用或错误值, bool 是否按结构化引用格式匹配处理
 func (e *xlsxFormulaEval) evalStructuredRef(name string, sheetIdx, curRow, curCol int) (xlsxFormulaValue, bool) {
 	br := strings.IndexByte(name, '[')
-	if br < 0 || !strings.HasSuffix(name, "]") || br >= len(name)-1 {
+	if br < 0 {
+		tblName := strings.TrimSpace(name)
+		if tblName == "" {
+			return xlsxFormulaValue{}, false
+		}
+		var targetTbl *SheetTable
+		targetSheetIdx := -1
+		if bang := strings.LastIndexByte(tblName, '!'); bang >= 0 {
+			shSpec := strings.TrimSpace(tblName[:bang])
+			bare := strings.TrimSpace(tblName[bang+1:])
+			if bare == "" {
+				return xlsxFormulaValue{}, false
+			}
+			ts, tsp, te, ok := e.resolveSheetTarget(sheetIdx, shSpec)
+			if !ok || tsp > 0 || te > 0 || ts < 0 || ts >= len(e.sheets) || e.sheets[ts] == nil {
+				return xlsxFormulaValue{}, false
+			}
+			sh := e.sheets[ts]
+			for ti := range sh.Tables {
+				t := &sh.Tables[ti]
+				if strings.EqualFold(t.Name, bare) || strings.EqualFold(t.DisplayName, bare) {
+					targetTbl = t
+					targetSheetIdx = ts
+					break
+				}
+			}
+		} else {
+			for si, sh := range e.sheets {
+				if sh == nil {
+					continue
+				}
+				for ti := range sh.Tables {
+					t := &sh.Tables[ti]
+					if strings.EqualFold(t.Name, tblName) || strings.EqualFold(t.DisplayName, tblName) {
+						targetTbl = t
+						targetSheetIdx = si
+						break
+					}
+				}
+				if targetTbl != nil {
+					break
+				}
+			}
+		}
+		if targetTbl == nil {
+			return xlsxFormulaValue{}, false
+		}
+		if targetTbl.Ref.StartRow < 0 || targetTbl.Ref.StartCol < 0 || targetTbl.Ref.EndRow < targetTbl.Ref.StartRow || targetTbl.Ref.EndCol < targetTbl.Ref.StartCol {
+			return xlsxFormulaErrVal(xlsxErrRef), true
+		}
+		hdrRows := max(0, targetTbl.HeaderRowCount)
+		totRows := max(0, targetTbl.TotalsRowCount)
+		dataStart := targetTbl.Ref.StartRow + hdrRows
+		dataEnd := targetTbl.Ref.EndRow - totRows
+		if dataEnd < dataStart {
+			return xlsxFormulaErrVal(xlsxErrRef), true
+		}
+		return xlsxFormulaValue{kind: xlsxValRef, ref: xlsxCellRange{sheet: targetSheetIdx, startRow: dataStart, startCol: targetTbl.Ref.StartCol, endRow: dataEnd, endCol: targetTbl.Ref.EndCol}}, true
+	}
+	if !strings.HasSuffix(name, "]") || br >= len(name)-1 {
 		return xlsxFormulaValue{}, false
 	}
 	tblName := strings.TrimSpace(name[:br])
@@ -15890,7 +15983,7 @@ func (e *xlsxFormulaEval) evalStructuredRef(name string, sheetIdx, curRow, curCo
 	dataEnd := targetTbl.Ref.EndRow - totRows
 	r0, r1 := dataStart, dataEnd
 	if hasThisRow {
-		if dataEnd < dataStart || curRow < dataStart || curRow > dataEnd {
+		if targetSheetIdx != sheetIdx || dataEnd < dataStart || curRow < dataStart || curRow > dataEnd {
 			return xlsxFormulaErrVal(xlsxErrValue), true
 		}
 		r0, r1 = curRow, curRow
@@ -16018,11 +16111,18 @@ func (e *xlsxFormulaEval) evalDefinedName(name string, sheetIdx, curRow, curCol 
 			}
 		}
 	}
-	if res, ok := e.evalStructuredRef(name, sheetIdx, curRow, curCol); ok {
-		return res
+	if strings.ContainsRune(name, '[') {
+		if res, ok := e.evalStructuredRef(name, sheetIdx, curRow, curCol); ok {
+			return res
+		}
 	}
 	match := e.lookupDefinedName(name, sheetIdx)
 	if match == nil || strings.TrimSpace(match.Formula) == "" {
+		if !strings.ContainsRune(name, '[') {
+			if res, ok := e.evalStructuredRef(name, sheetIdx, curRow, curCol); ok {
+				return res
+			}
+		}
 		return xlsxFormulaErrVal(xlsxErrName)
 	}
 	matchName := strings.TrimSpace(match.Name)
@@ -17261,7 +17361,7 @@ func (e *xlsxFormulaEval) evalFunction(rawName string, args []*xlsxExpr, sheetId
 					return scRM
 				}
 				if scRM.kind != xlsxValEmpty {
-					if rmF, ec := xlsxValToNumber(scRM); ec == "" && int(math.Trunc(rmF)) != 0 {
+					if rmF, ec := xlsxValToNumber(scRM); ec == "" && (math.IsNaN(rmF) || math.IsInf(rmF, 0) || math.Trunc(rmF) != rmF || rmF != 0) {
 						return e.evalFunctionScalar(fn, args, sheetIdx, curRow, curCol)
 					}
 				}
@@ -19661,13 +19761,10 @@ func (e *xlsxFormulaEval) fnXLookup(args []*xlsxExpr, sheetIdx, curRow, curCol i
 			if mec != "" {
 				return xlsxFormulaErrVal(mec)
 			}
-			if mf < -100 || mf > 100 {
+			if math.IsNaN(mf) || math.IsInf(mf, 0) || math.Trunc(mf) != mf || mf < -1 || mf > 3 {
 				return xlsxFormulaErrVal(xlsxErrValue)
 			}
-			matchMode = int(math.Trunc(mf))
-			if matchMode != 0 && matchMode != -1 && matchMode != 1 && matchMode != 2 {
-				return xlsxFormulaErrVal(xlsxErrValue)
-			}
+			matchMode = int(mf)
 		}
 	}
 	searchMode := 1
@@ -19681,16 +19778,13 @@ func (e *xlsxFormulaEval) fnXLookup(args []*xlsxExpr, sheetIdx, curRow, curCol i
 			if sec != "" {
 				return xlsxFormulaErrVal(sec)
 			}
-			if sf < -100 || sf > 100 {
+			if math.IsNaN(sf) || math.IsInf(sf, 0) || math.Trunc(sf) != sf || (sf != 1 && sf != -1 && sf != 2 && sf != -2) {
 				return xlsxFormulaErrVal(xlsxErrValue)
 			}
-			searchMode = int(math.Trunc(sf))
-			if searchMode != 1 && searchMode != -1 && searchMode != 2 && searchMode != -2 {
-				return xlsxFormulaErrVal(xlsxErrValue)
-			}
+			searchMode = int(sf)
 		}
 	}
-	if (searchMode == 2 || searchMode == -2) && matchMode == 2 {
+	if (searchMode == 2 || searchMode == -2) && (matchMode == 2 || matchMode == 3) {
 		return xlsxFormulaErrVal(xlsxErrValue)
 	}
 	isBroadcast := e.isMultiElementValue(needleRaw)
@@ -19732,7 +19826,18 @@ func (e *xlsxFormulaEval) fnXLookup(args []*xlsxExpr, sheetIdx, curRow, curCol i
 		}
 		lookupOne = func(needle xlsxFormulaValue, asRef bool) (xlsxFormulaValue, bool) {
 			hitIdx := -1
-			if vecIdx != nil {
+			if matchMode == 3 && needle.kind == xlsxValStr {
+				var vals []xlsxFormulaValue
+				var strPos []int
+				if vecIdx != nil {
+					vals, strPos = vecIdx.vals, vecIdx.strPos
+				}
+				var rec string
+				hitIdx, rec = e.regexMatchVals(vals, strPos, needle.str, searchMode == -1)
+				if rec != "" {
+					return xlsxFormulaErrVal(rec), true
+				}
+			} else if vecIdx != nil {
 				if searchMode == 2 || searchMode == -2 {
 					hitIdx = xlsxBinarySearchVec(vecIdx.vals, needle, matchMode, searchMode == 2)
 				} else {
@@ -19816,7 +19921,13 @@ func (e *xlsxFormulaEval) fnXLookup(args []*xlsxExpr, sheetIdx, curRow, curCol i
 		}
 		lookupOne = func(needle xlsxFormulaValue, asRef bool) (xlsxFormulaValue, bool) {
 			hitIdx := -1
-			if searchMode == 2 || searchMode == -2 {
+			if matchMode == 3 && needle.kind == xlsxValStr {
+				var rec string
+				hitIdx, rec = e.regexMatchVals(lVec, nil, needle.str, searchMode == -1)
+				if rec != "" {
+					return xlsxFormulaErrVal(rec), true
+				}
+			} else if searchMode == 2 || searchMode == -2 {
 				hitIdx = xlsxBinarySearchVec(lVec, needle, matchMode, searchMode == 2)
 			} else {
 				start, end, step := 0, len(lVec), 1
@@ -20561,10 +20672,12 @@ func (e *xlsxFormulaEval) fnIndirect(args []*xlsxExpr, sheetIdx, curRow, curCol 
 			} else {
 				return xlsxFormulaErrVal(xlsxErrRef)
 			}
-		} else if rng, ok := e.resolveRefString(sheetIdx, refStr); ok {
-			baseVal = xlsxFormulaValue{kind: xlsxValRef, ref: rng}
 		} else if e.lookupDefinedName(refStr, sheetIdx) != nil {
 			baseVal = e.evalDefinedName(refStr, sheetIdx, curRow, curCol)
+		} else if sv, ok := e.evalStructuredRef(refStr, sheetIdx, curRow, curCol); ok {
+			baseVal = sv
+		} else if rng, ok := e.resolveRefString(sheetIdx, refStr); ok {
+			baseVal = xlsxFormulaValue{kind: xlsxValRef, ref: rng}
 		} else {
 			return xlsxFormulaErrVal(xlsxErrRef)
 		}
@@ -27426,13 +27539,10 @@ func (e *xlsxFormulaEval) fnDynamicArray(fn string, args []*xlsxExpr, sheetIdx, 
 		}
 		return xlsxMatrixToArrayValue(out)
 	case "XMATCH":
-		if len(args) < 2 {
+		if len(args) < 2 || len(args) > 4 {
 			return xlsxFormulaErrVal(xlsxErrValue)
 		}
-		needle := e.derefScalar(e.evalExpr(args[0], sheetIdx, curRow, curCol))
-		if needle.kind == xlsxValErr {
-			return needle
-		}
+		needleRaw := e.evalExpr(args[0], sheetIdx, curRow, curCol)
 		lMat, ec1 := e.expandToMatrix(e.evalExpr(args[1], sheetIdx, curRow, curCol))
 		if ec1 != "" {
 			return xlsxFormulaErrVal(ec1)
@@ -27453,59 +27563,108 @@ func (e *xlsxFormulaEval) fnDynamicArray(fn string, args []*xlsxExpr, sheetIdx, 
 		if ec2 != "" {
 			return xlsxFormulaErrVal(ec2)
 		}
+		if math.IsNaN(mmF) || math.IsInf(mmF, 0) || math.Trunc(mmF) != mmF || mmF < -1 || mmF > 3 {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
 		smF, _, ec3 := numOpt(3, 1)
 		if ec3 != "" {
 			return xlsxFormulaErrVal(ec3)
 		}
+		if math.IsNaN(smF) || math.IsInf(smF, 0) || math.Trunc(smF) != smF || (smF != 1 && smF != -1 && smF != 2 && smF != -2) {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
 		matchMode, searchMode := int(mmF), int(smF)
-		if searchMode == 2 || searchMode == -2 {
-			if matchMode == 2 {
-				return xlsxFormulaErrVal(xlsxErrValue)
+		if (searchMode == 2 || searchMode == -2) && (matchMode == 2 || matchMode == 3) {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		matchOne := func(needle xlsxFormulaValue) xlsxFormulaValue {
+			if needle.kind == xlsxValErr {
+				return needle
 			}
-			if idx := xlsxBinarySearchVec(vec, needle, matchMode, searchMode == 2); idx >= 0 {
-				return xlsxFormulaNumVal(float64(idx + 1))
+			if searchMode == 2 || searchMode == -2 {
+				if idx := xlsxBinarySearchVec(vec, needle, matchMode, searchMode == 2); idx >= 0 {
+					return xlsxFormulaNumVal(float64(idx + 1))
+				}
+				return xlsxFormulaErrVal(xlsxErrNA)
+			}
+			if matchMode == 3 && needle.kind == xlsxValStr {
+				idx, rec := e.regexMatchVals(vec, nil, needle.str, searchMode == -1)
+				if rec != "" {
+					return xlsxFormulaErrVal(rec)
+				}
+				if idx >= 0 {
+					return xlsxFormulaNumVal(float64(idx + 1))
+				}
+				return xlsxFormulaErrVal(xlsxErrNA)
+			}
+			start, end, step := 0, len(vec), 1
+			if searchMode == -1 {
+				start, end, step = len(vec)-1, -1, -1
+			}
+			bestIdx := -1
+			var bestVal xlsxFormulaValue
+			for i := start; i != end; i += step {
+				cand := vec[i]
+				if matchMode == 2 && needle.kind == xlsxValStr {
+					if cand.kind == xlsxValStr && xlsxWildcardMatch(needle.str, cand.str) {
+						return xlsxFormulaNumVal(float64(i + 1))
+					}
+					continue
+				}
+				if xlsxExactMatchScalar(cand, needle) {
+					return xlsxFormulaNumVal(float64(i + 1))
+				}
+				cmp, cec := xlsxCompareScalar(cand, needle)
+				if cec != "" {
+					continue
+				}
+				if matchMode == -1 && cmp < 0 && cand.kind == needle.kind {
+					if bestIdx < 0 {
+						bestIdx, bestVal = i, cand
+					} else if c2, _ := xlsxCompareScalar(cand, bestVal); c2 > 0 {
+						bestIdx, bestVal = i, cand
+					}
+				} else if matchMode == 1 && cmp > 0 && cand.kind == needle.kind {
+					if bestIdx < 0 {
+						bestIdx, bestVal = i, cand
+					} else if c2, _ := xlsxCompareScalar(cand, bestVal); c2 < 0 {
+						bestIdx, bestVal = i, cand
+					}
+				}
+			}
+			if bestIdx >= 0 {
+				return xlsxFormulaNumVal(float64(bestIdx + 1))
 			}
 			return xlsxFormulaErrVal(xlsxErrNA)
 		}
-		start, end, step := 0, len(vec), 1
-		if searchMode == -1 {
-			start, end, step = len(vec)-1, -1, -1
+		if !e.isMultiElementValue(needleRaw) {
+			return matchOne(e.derefScalar(needleRaw))
 		}
-		bestIdx := -1
-		var bestVal xlsxFormulaValue
-		for i := start; i != end; i += step {
-			cand := vec[i]
-			if matchMode == 2 && needle.kind == xlsxValStr {
-				if cand.kind == xlsxValStr && xlsxWildcardMatch(needle.str, cand.str) {
-					return xlsxFormulaNumVal(float64(i + 1))
+		nMat, nec := e.expandToMatrix(needleRaw)
+		if nec != "" {
+			return xlsxFormulaErrVal(nec)
+		}
+		outR, outC := len(nMat), len(nMat[0])
+		if outR <= 0 || outC <= 0 || int64(outR) > int64(e.effectiveArrayCap())/int64(outC) {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
+		out := make([][]xlsxFormulaValue, outR)
+		stepCnt := 0
+		for r := 0; r < outR; r++ {
+			row := make([]xlsxFormulaValue, outC)
+			for c := 0; c < outC; c++ {
+				if stepCnt&255 == 0 && e.checkAbort(nil) {
+					return xlsxFormulaErrVal(xlsxErrValue)
 				}
-				continue
-			}
-			if xlsxExactMatchScalar(cand, needle) {
-				return xlsxFormulaNumVal(float64(i + 1))
-			}
-			cmp, cec := xlsxCompareScalar(cand, needle)
-			if cec != "" {
-				continue
-			}
-			if matchMode == -1 && cmp < 0 && cand.kind == needle.kind {
-				if bestIdx < 0 {
-					bestIdx, bestVal = i, cand
-				} else if c2, _ := xlsxCompareScalar(cand, bestVal); c2 > 0 {
-					bestIdx, bestVal = i, cand
-				}
-			} else if matchMode == 1 && cmp > 0 && cand.kind == needle.kind {
-				if bestIdx < 0 {
-					bestIdx, bestVal = i, cand
-				} else if c2, _ := xlsxCompareScalar(cand, bestVal); c2 < 0 {
-					bestIdx, bestVal = i, cand
+				stepCnt++
+				row[c] = matchOne(e.derefScalar(nMat[r][c]))
+				if e.abortErr != nil {
+					return xlsxFormulaErrVal(xlsxErrValue)
 				}
 			}
+			out[r] = row
 		}
-		if bestIdx >= 0 {
-			return xlsxFormulaNumVal(float64(bestIdx + 1))
-		}
-		return xlsxFormulaErrVal(xlsxErrNA)
+		return xlsxMatrixToArrayValue(out)
 	case "VSTACK":
 		if len(args) == 0 {
 			return xlsxFormulaErrVal(xlsxErrValue)
@@ -28324,6 +28483,136 @@ func (e *xlsxFormulaEval) fnDynamicArray(fn string, args []*xlsxExpr, sheetIdx, 
 	return xlsxFormulaErrVal(xlsxErrName)
 }
 
+// compileRE2 编译并缓存标准RE2正则表达式
+// 入参: pattern 正则模式字符串, caseIns 是否忽略大小写
+// 返回: *regexp.Regexp 编译后的正则对象, string 错误码
+func (e *xlsxFormulaEval) compileRE2(pattern string, caseIns bool) (*regexp.Regexp, string) {
+	key := pattern
+	if caseIns {
+		key = "(?i)" + pattern
+	}
+	if e.regexCache == nil {
+		e.regexCache = make(map[string]*regexp.Regexp)
+	}
+	if re, ok := e.regexCache[key]; ok {
+		return re, ""
+	}
+	re, err := regexp.Compile(key)
+	if err != nil {
+		return nil, xlsxErrValue
+	}
+	e.regexCache[key] = re
+	return re, ""
+}
+
+// compilePCRE 编译并缓存轻量PCRE2正则表达式
+// 入参: pattern 正则模式字符串, caseIns 是否忽略大小写
+// 返回: *xlsxPCRERegex 编译后的PCRE2正则对象, string 错误码
+func (e *xlsxFormulaEval) compilePCRE(pattern string, caseIns bool) (*xlsxPCRERegex, string) {
+	key := "0:" + pattern
+	if caseIns {
+		key = "1:" + pattern
+	}
+	if e.pcreCache == nil {
+		e.pcreCache = make(map[string]*xlsxPCRERegex)
+	}
+	if re, ok := e.pcreCache[key]; ok {
+		return re, ""
+	}
+	re, err := xlsxCompilePCRE(pattern, caseIns)
+	if err != nil {
+		return nil, xlsxErrValue
+	}
+	e.pcreCache[key] = re
+	return re, ""
+}
+
+// regexMatchVals 在向量字符串元素上执行Excel365正序或逆序正则匹配查找
+// 入参: vals 候选值切片, strPos 可选字符串索引表(nil表示遍历全切片), pattern 正则模式字符串, fromLast 是否逆序查找
+// 返回: int 命中的0基下标(未命中为-1), string 错误码
+func (e *xlsxFormulaEval) regexMatchVals(vals []xlsxFormulaValue, strPos []int, pattern string, fromLast bool) (int, string) {
+	abortFn := func() bool { return e.checkAbort(nil) }
+	if xlsxRegexNeedsPCRE(pattern) {
+		re, cec := e.compilePCRE(pattern, false)
+		if cec != "" {
+			return -1, cec
+		}
+		if strPos != nil {
+			start, end, step := 0, len(strPos), 1
+			if fromLast {
+				start, end, step = len(strPos)-1, -1, -1
+			}
+			for k := start; k != end; k += step {
+				if k&255 == 0 && e.checkAbort(nil) {
+					return -1, xlsxErrValue
+				}
+				pos := strPos[k]
+				okMatch, merr := re.matchStringAbort(vals[pos].str, abortFn)
+				if merr != nil {
+					return -1, xlsxErrValue
+				}
+				if okMatch {
+					return pos, ""
+				}
+			}
+			return -1, ""
+		}
+		start, end, step := 0, len(vals), 1
+		if fromLast {
+			start, end, step = len(vals)-1, -1, -1
+		}
+		for i := start; i != end; i += step {
+			if i&255 == 0 && e.checkAbort(nil) {
+				return -1, xlsxErrValue
+			}
+			if vals[i].kind != xlsxValStr {
+				continue
+			}
+			okMatch, merr := re.matchStringAbort(vals[i].str, abortFn)
+			if merr != nil {
+				return -1, xlsxErrValue
+			}
+			if okMatch {
+				return i, ""
+			}
+		}
+		return -1, ""
+	}
+	re, cec := e.compileRE2(pattern, false)
+	if cec != "" {
+		return -1, cec
+	}
+	if strPos != nil {
+		start, end, step := 0, len(strPos), 1
+		if fromLast {
+			start, end, step = len(strPos)-1, -1, -1
+		}
+		for k := start; k != end; k += step {
+			if k&255 == 0 && e.checkAbort(nil) {
+				return -1, xlsxErrValue
+			}
+			pos := strPos[k]
+			if re.MatchString(vals[pos].str) {
+				return pos, ""
+			}
+		}
+		return -1, ""
+	}
+	start, end, step := 0, len(vals), 1
+	if fromLast {
+		start, end, step = len(vals)-1, -1, -1
+	}
+	for i := start; i != end; i += step {
+		if i&255 == 0 && e.checkAbort(nil) {
+			return -1, xlsxErrValue
+		}
+		if vals[i].kind == xlsxValStr && re.MatchString(vals[i].str) {
+			return i, ""
+		}
+	}
+	return -1, ""
+}
+
 // fnRegex 实现Excel365纯Go正则表达式函数REGEXTEST、REGEXEXTRACT与REGEXREPLACE
 // 入参: fn 规范化大写函数名, args 参数AST切片, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号
 // 返回: xlsxFormulaValue 正则函数计算结果
@@ -28348,42 +28637,6 @@ func (e *xlsxFormulaEval) fnRegex(fn string, args []*xlsxExpr, sheetIdx, curRow,
 		}
 		return xlsxValToNumber(v)
 	}
-	compileRE2 := func(pattern string, caseIns bool) (*regexp.Regexp, string) {
-		key := pattern
-		if caseIns {
-			key = "(?i)" + pattern
-		}
-		if e.regexCache == nil {
-			e.regexCache = make(map[string]*regexp.Regexp)
-		}
-		if re, ok := e.regexCache[key]; ok {
-			return re, ""
-		}
-		re, err := regexp.Compile(key)
-		if err != nil {
-			return nil, xlsxErrValue
-		}
-		e.regexCache[key] = re
-		return re, ""
-	}
-	compilePCRE := func(pattern string, caseIns bool) (*xlsxPCRERegex, string) {
-		key := "0:" + pattern
-		if caseIns {
-			key = "1:" + pattern
-		}
-		if e.pcreCache == nil {
-			e.pcreCache = make(map[string]*xlsxPCRERegex)
-		}
-		if re, ok := e.pcreCache[key]; ok {
-			return re, ""
-		}
-		re, err := xlsxCompilePCRE(pattern, caseIns)
-		if err != nil {
-			return nil, xlsxErrValue
-		}
-		e.pcreCache[key] = re
-		return re, ""
-	}
 	switch fn {
 	case "REGEXTEST", "REGEXMATCH":
 		if len(args) < 2 {
@@ -28401,12 +28654,12 @@ func (e *xlsxFormulaEval) fnRegex(fn string, args []*xlsxExpr, sheetIdx, curRow,
 		if ec3 != "" {
 			return xlsxFormulaErrVal(ec3)
 		}
-		if math.Trunc(csF) != csF || (csF != 0 && csF != 1) {
+		if math.IsNaN(csF) || math.IsInf(csF, 0) || math.Trunc(csF) != csF || (csF != 0 && csF != 1) {
 			return xlsxFormulaErrVal(xlsxErrValue)
 		}
 		caseIns := int(csF) == 1
 		if xlsxRegexNeedsPCRE(pat) {
-			re, cec := compilePCRE(pat, caseIns)
+			re, cec := e.compilePCRE(pat, caseIns)
 			if cec != "" {
 				return xlsxFormulaErrVal(cec)
 			}
@@ -28416,7 +28669,7 @@ func (e *xlsxFormulaEval) fnRegex(fn string, args []*xlsxExpr, sheetIdx, curRow,
 			}
 			return xlsxFormulaBoolVal(okMatch)
 		}
-		re, cec := compileRE2(pat, caseIns)
+		re, cec := e.compileRE2(pat, caseIns)
 		if cec != "" {
 			return xlsxFormulaErrVal(cec)
 		}
@@ -28437,18 +28690,21 @@ func (e *xlsxFormulaEval) fnRegex(fn string, args []*xlsxExpr, sheetIdx, curRow,
 		if ec3 != "" {
 			return xlsxFormulaErrVal(ec3)
 		}
+		if math.IsNaN(rmF) || math.IsInf(rmF, 0) || math.Trunc(rmF) != rmF || (rmF != 0 && rmF != 1 && rmF != 2) {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
 		csF, ec4 := numOpt(3, 0)
 		if ec4 != "" {
 			return xlsxFormulaErrVal(ec4)
 		}
-		if math.Trunc(csF) != csF || (csF != 0 && csF != 1) {
+		if math.IsNaN(csF) || math.IsInf(csF, 0) || math.Trunc(csF) != csF || (csF != 0 && csF != 1) {
 			return xlsxFormulaErrVal(xlsxErrValue)
 		}
 		caseIns := int(csF) == 1
 		mode := int(rmF)
 		abortFn := func() bool { return e.checkAbort(nil) }
 		if xlsxRegexNeedsPCRE(pat) {
-			re, cec := compilePCRE(pat, caseIns)
+			re, cec := e.compilePCRE(pat, caseIns)
 			if cec != "" {
 				return xlsxFormulaErrVal(cec)
 			}
@@ -28494,11 +28750,8 @@ func (e *xlsxFormulaEval) fnRegex(fn string, args []*xlsxExpr, sheetIdx, curRow,
 				if merr != nil {
 					return xlsxFormulaErrVal(xlsxErrValue)
 				}
-				if loc == nil {
+				if loc == nil || len(loc) <= 2 {
 					return xlsxFormulaErrVal(xlsxErrNA)
-				}
-				if len(loc) <= 2 {
-					return xlsxFormulaStrVal(text[loc[0]:loc[1]])
 				}
 				nGrp := len(loc)/2 - 1
 				row := make([]xlsxFormulaValue, nGrp)
@@ -28507,7 +28760,7 @@ func (e *xlsxFormulaEval) fnRegex(fn string, args []*xlsxExpr, sheetIdx, curRow,
 					if sIdx >= 0 && eIdx >= sIdx {
 						row[i] = xlsxFormulaStrVal(text[sIdx:eIdx])
 					} else {
-						row[i] = xlsxFormulaStrVal("")
+						row[i] = xlsxFormulaErrVal(xlsxErrNA)
 					}
 				}
 				return xlsxMatrixToArrayValue([][]xlsxFormulaValue{row})
@@ -28515,7 +28768,7 @@ func (e *xlsxFormulaEval) fnRegex(fn string, args []*xlsxExpr, sheetIdx, curRow,
 				return xlsxFormulaErrVal(xlsxErrValue)
 			}
 		}
-		re, cec := compileRE2(pat, caseIns)
+		re, cec := e.compileRE2(pat, caseIns)
 		if cec != "" {
 			return xlsxFormulaErrVal(cec)
 		}
@@ -28554,16 +28807,19 @@ func (e *xlsxFormulaEval) fnRegex(fn string, args []*xlsxExpr, sheetIdx, curRow,
 			}
 			return xlsxMatrixToArrayValue([][]xlsxFormulaValue{row})
 		case 2:
-			sub := re.FindStringSubmatch(text)
-			if sub == nil {
+			loc := re.FindStringSubmatchIndex(text)
+			if loc == nil || len(loc) <= 2 {
 				return xlsxFormulaErrVal(xlsxErrNA)
 			}
-			if len(sub) == 1 {
-				return xlsxFormulaStrVal(sub[0])
-			}
-			row := make([]xlsxFormulaValue, len(sub)-1)
-			for i, m := range sub[1:] {
-				row[i] = xlsxFormulaStrVal(m)
+			nGrp := len(loc)/2 - 1
+			row := make([]xlsxFormulaValue, nGrp)
+			for i := 0; i < nGrp; i++ {
+				sIdx, eIdx := loc[(i+1)*2], loc[(i+1)*2+1]
+				if sIdx >= 0 && eIdx >= sIdx {
+					row[i] = xlsxFormulaStrVal(text[sIdx:eIdx])
+				} else {
+					row[i] = xlsxFormulaErrVal(xlsxErrNA)
+				}
 			}
 			return xlsxMatrixToArrayValue([][]xlsxFormulaValue{row})
 		default:
@@ -28589,23 +28845,34 @@ func (e *xlsxFormulaEval) fnRegex(fn string, args []*xlsxExpr, sheetIdx, curRow,
 		if ec4 != "" {
 			return xlsxFormulaErrVal(ec4)
 		}
+		if math.IsNaN(occF) || math.IsInf(occF, 0) || math.Trunc(occF) != occF {
+			return xlsxFormulaErrVal(xlsxErrValue)
+		}
 		csF, ec5 := numOpt(4, 0)
 		if ec5 != "" {
 			return xlsxFormulaErrVal(ec5)
 		}
-		if math.Trunc(csF) != csF || (csF != 0 && csF != 1) {
+		if math.IsNaN(csF) || math.IsInf(csF, 0) || math.Trunc(csF) != csF || (csF != 0 && csF != 1) {
 			return xlsxFormulaErrVal(xlsxErrValue)
 		}
 		caseIns := int(csF) == 1
 		goRepl := xlsxNormalizeRegexRepl(repl)
-		occ := int(math.Trunc(occF))
+		maxPossibleOcc := float64(len(text) + 1)
+		occOutOfRange := occF > maxPossibleOcc || occF < -maxPossibleOcc
+		occ := 0
+		if !occOutOfRange {
+			occ = int(occF)
+		}
 		maxCells := e.arrayCellsLimit()
 		maxBytes := e.stringBytesLimit()
 		abortFn := func() bool { return e.checkAbort(nil) }
 		if xlsxRegexNeedsPCRE(pat) {
-			re, cec := compilePCRE(pat, caseIns)
+			re, cec := e.compilePCRE(pat, caseIns)
 			if cec != "" {
 				return xlsxFormulaErrVal(cec)
+			}
+			if occOutOfRange {
+				return xlsxFormulaStrVal(text)
 			}
 			replaced, rerr := re.replaceStringAbortLimit(text, goRepl, occ, maxCells, maxBytes, abortFn)
 			if rerr != nil {
@@ -28613,9 +28880,12 @@ func (e *xlsxFormulaEval) fnRegex(fn string, args []*xlsxExpr, sheetIdx, curRow,
 			}
 			return xlsxFormulaStrVal(replaced)
 		}
-		re, cec := compileRE2(pat, caseIns)
+		re, cec := e.compileRE2(pat, caseIns)
 		if cec != "" {
 			return xlsxFormulaErrVal(cec)
+		}
+		if occOutOfRange {
+			return xlsxFormulaStrVal(text)
 		}
 		locs, ferr := xlsxRE2FindAllSubmatchIndex(re, pat, text, maxCells, abortFn)
 		if ferr != nil {
@@ -29326,7 +29596,10 @@ func (e *xlsxFormulaEval) fnGroupPivot(fn string, args []*xlsxExpr, sheetIdx, cu
 		if ec != "" {
 			return 0, false, ec
 		}
-		return int(math.Trunc(n)), true, ""
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n || n < -1e9 || n > 1e9 {
+			return 0, false, xlsxErrValue
+		}
+		return int(n), true, ""
 	}
 	isRowEmpty := func(row []xlsxFormulaValue) bool {
 		for _, cv := range row {
@@ -29537,6 +29810,9 @@ func (e *xlsxFormulaEval) fnGroupPivot(fn string, args []*xlsxExpr, sheetIdx, cu
 		hdrMode, hasHdrArg, ecH := optInt(3, 0)
 		if ecH != "" {
 			return xlsxFormulaErrVal(ecH)
+		}
+		if hdrMode < 0 || hdrMode > 3 {
+			return xlsxFormulaErrVal(xlsxErrValue)
 		}
 		totDepth, _, ecT := optInt(4, 1)
 		if ecT != "" {
@@ -29934,6 +30210,9 @@ func (e *xlsxFormulaEval) fnGroupPivot(fn string, args []*xlsxExpr, sheetIdx, cu
 		hdrMode, hasHdrArg, ecH := optInt(4, 0)
 		if ecH != "" {
 			return xlsxFormulaErrVal(ecH)
+		}
+		if hdrMode < 0 || hdrMode > 3 {
+			return xlsxFormulaErrVal(xlsxErrValue)
 		}
 		rowTotDepth, _, ecRT := optInt(5, 1)
 		if ecRT != "" {

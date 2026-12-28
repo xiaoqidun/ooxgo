@@ -1550,16 +1550,17 @@ func sceneTextRuneRects(t *SceneText, effMat gfxgo.Matrix, fonts *fontCatalog) (
 	if t.Vertical && vMode == "" {
 		vMode = "eaVert"
 	}
-	isStackVert := t.Vertical && isVerticalStackMode(vMode)
+	isStackVert := t.Vertical && isVerticalStackMode(vMode) && !t.Kumimoji
 	rects := make([]gfxgo.Rect, len(runes))
 	if isStackVert {
+		scaleX := resolveTextScaleX(t, size, 0, fonts)
 		step := height / float64(len(runes))
 		if step <= 0 {
 			step = size * 1.12
 		}
-		colW := width
+		colW := t.Width
 		if colW <= 0 {
-			colW = size
+			colW = size * scaleX
 		}
 		for i := range runes {
 			rc := gfxgo.Rect{
@@ -1582,15 +1583,19 @@ func sceneTextRuneRects(t *SceneText, effMat gfxgo.Matrix, fonts *fontCatalog) (
 		built := buildSceneTextWithOpenType(fonts, t.X, t.Y, size, t.FontFamily, t.Weight, t.Bold, t.Italic, t.Color, t.Text, t.OpenType)
 		glyphs = built.Glyphs
 	}
-	scaleX := t.CharScaleX
-	if scaleX <= 0 {
-		scaleX = 1.0
+	rawGlyphSpan := 0.0
+	for i := range glyphs {
+		if endX := glyphs[i].X + glyphs[i].Advance; endX > rawGlyphSpan {
+			rawGlyphSpan = endX
+		}
 	}
+	scaleX := resolveTextScaleX(t, size, rawGlyphSpan, fonts)
 	if len(glyphs) > 0 {
 		gStart := make([]float64, len(glyphs))
 		gEnd := make([]float64, len(glyphs))
 		spacingAcc := 0.0
 		seenBase := false
+		visualW := 0.0
 		for i := range glyphs {
 			g := &glyphs[i]
 			isMark := isCombiningMarkRune(g.Rune)
@@ -1600,10 +1605,18 @@ func sceneTextRuneRects(t *SceneText, effMat gfxgo.Matrix, fonts *fontCatalog) (
 				}
 				seenBase = true
 			}
-			x0 := t.X + g.X*scaleX + spacingAcc
+			x0 := t.X + g.X*scaleX + spacingAcc + g.XOffset*scaleX
 			adv := g.Advance * scaleX
 			gStart[i] = x0
 			gEnd[i] = x0 + adv
+			if !isMark && gEnd[i]-t.X > visualW {
+				visualW = gEnd[i] - t.X
+			}
+		}
+		if visualW > 0 {
+			width = visualW
+		} else if t.Vertical && t.Kumimoji && scaleX < 1.0-1e-4 && width > size {
+			width *= scaleX
 		}
 		for i := range glyphs {
 			if gEnd[i] <= gStart[i] {
@@ -1698,6 +1711,11 @@ func sceneTextRuneRects(t *SceneText, effMat gfxgo.Matrix, fonts *fontCatalog) (
 			}
 		}
 	} else {
+		if t.Width <= 0 {
+			width = size*0.5*float64(len(runes))*scaleX + float64(max(len(runes)-1, 0))*t.CharSpacing
+		} else if t.Vertical && t.Kumimoji && scaleX < 1.0-1e-4 && width > size {
+			width *= scaleX
+		}
 		step := width / float64(len(runes))
 		for i := range runes {
 			rc := gfxgo.Rect{

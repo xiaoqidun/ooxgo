@@ -15,6 +15,7 @@
 package font
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"sync/atomic"
@@ -623,6 +624,13 @@ func (f *Face) ApplyGPOSWithFeaturesForLang(script, lang string, gids []uint16, 
 // 入参: dst 可复用输出缓冲, script OpenType脚本标签, lang 语言标签或BCP47语言码, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引, enableKern 是否启用字偶距, extraFeatures 额外启用的GPOS特性标签列表
 // 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
 func (f *Face) ApplyGPOSWithFeaturesForLangInto(dst []GlyphPos, script, lang string, gids []uint16, advances []float64, compIdxs []int, enableKern bool, extraFeatures ...string) []GlyphPos {
+	return f.ApplyGPOSWithDirForLangInto(dst, script, lang, gids, advances, compIdxs, enableKern, false, extraFeatures...)
+}
+
+// ApplyGPOSWithDirForLangInto 按脚本、语言系统标签与文本方向执行必需GPOS定位、可选kern与指定额外GPOS特性并优先复用调用方缓冲
+// 入参: dst 可复用输出缓冲, script OpenType脚本标签, lang 语言标签或BCP47语言码, gids 字形编号序列, advances 各字形原始1000-EM水平前进宽度, compIdxs 连字分量索引, enableKern 是否启用字偶距, rtl 是否为从右到左段落, extraFeatures 额外启用的GPOS特性标签列表
+// 返回: []GlyphPos 各字形在1000-EM空间中的定位偏移与前进增量
+func (f *Face) ApplyGPOSWithDirForLangInto(dst []GlyphPos, script, lang string, gids []uint16, advances []float64, compIdxs []int, enableKern, rtl bool, extraFeatures ...string) []GlyphPos {
 	if f == nil || f.shaping == nil || len(gids) == 0 {
 		if cap(dst) >= len(gids) {
 			dst = dst[:len(gids)]
@@ -631,7 +639,7 @@ func (f *Face) ApplyGPOSWithFeaturesForLangInto(dst []GlyphPos, script, lang str
 		}
 		return make([]GlyphPos, len(gids))
 	}
-	return f.shaping.applyGPOSWithFeaturesForLangCoordsInto(dst, script, lang, gids, advances, compIdxs, f.UnitsPerEm(), enableKern, f.varCoords, extraFeatures...)
+	return f.shaping.applyGPOSWithFeaturesForLangCoordsDirInto(dst, script, lang, gids, advances, compIdxs, f.UnitsPerEm(), enableKern, rtl, f.varCoords, extraFeatures...)
 }
 
 // HalfWidthAdjustment 查询指定字形在GPOS halt(横排)或vhal(竖排)特性中的半角挤压位置偏移与前进增量（1000-EM）
@@ -803,10 +811,38 @@ func (f *Face) ColorGlyphBitmap(gid uint16, ppem int) (data []byte, format strin
 // 入参: gid 字形编号, ppem 目标像素字号
 // 返回: []byte 位图或SVG载荷字节, string 载荷格式名, ColorGlyphMetrics 彩色字形绘制度量, bool 是否命中彩色字形
 func (f *Face) ColorGlyphBitmapWithMetrics(gid uint16, ppem int) (data []byte, format string, metrics ColorGlyphMetrics, ok bool) {
+	return f.ColorGlyphBitmapWithMetricsContext(context.Background(), gid, ppem, 0, 0)
+}
+
+// ColorGlyphBitmapWithMetricsContext 携带取消上下文与图像探测限额返回CBDT/CBLC、sbix或SVG彩色字形载荷及真实绘制度量（sbix自动叠加hmtx.lsb/glyf.(xMin,yMin)锚点）
+// 入参: ctx 取消上下文, gid 字形编号, ppem 目标像素字号, maxPixels 图像探测像素上限（0采用默认，负值不限）, maxMemoryBytes 图像探测内存上限（0采用默认，负值不限）
+// 返回: []byte 位图或SVG载荷字节, string 载荷格式名, ColorGlyphMetrics 彩色字形绘制度量, bool 是否命中彩色字形
+func (f *Face) ColorGlyphBitmapWithMetricsContext(ctx context.Context, gid uint16, ppem int, maxPixels, maxMemoryBytes int64) (data []byte, format string, metrics ColorGlyphMetrics, ok bool) {
 	if f == nil || f.color == nil {
 		return nil, "", ColorGlyphMetrics{}, false
 	}
-	return f.color.bitmapWithMetrics(gid, ppem)
+	data, format, metrics, ok = f.color.bitmapWithMetricsContext(ctx, gid, ppem, maxPixels, maxMemoryBytes)
+	if !ok {
+		return nil, "", ColorGlyphMetrics{}, false
+	}
+	if metrics.IsOriginOnly && metrics.PPEM > 0 && f.sfnt != nil && f.UnitsPerEm() > 0 {
+		anchorX, anchorY := 0.0, 0.0
+		if xMin, yMin, _, _, hasGlyf := f.sfnt.glyphBBox(gid); hasGlyf {
+			anchorX = float64(xMin)
+			anchorY = float64(yMin)
+			if anchorX == 0 {
+				if lsb, hasLSB := f.sfnt.lsb(gid); hasLSB && lsb != 0 {
+					anchorX = lsb
+				}
+			}
+		} else if lsb, hasLSB := f.sfnt.lsb(gid); hasLSB {
+			anchorX = lsb
+		}
+		scale := float64(metrics.PPEM) / f.UnitsPerEm()
+		metrics.OriginX += anchorX * scale
+		metrics.OriginY += anchorY * scale
+	}
+	return data, format, metrics, true
 }
 
 // RawData 返回字体原始字节切片
@@ -834,6 +870,23 @@ func (f *Face) GlyphID(r rune) (uint16, bool) {
 		return f.GlyphByName(name)
 	}
 	return 0, false
+}
+
+// GlyphVariantID 通过OpenType cmap Format 14查询基础码点与变体选择符对应的字形编号（含默认与非默认UVS/IVS）
+// 入参: r 基础Unicode码点, vs 变体选择符码点（如U+FE00..U+FE0F或U+E0100..U+E01EF）
+// 返回: uint16 字形编号, bool 是否命中Format 14变体映射
+func (f *Face) GlyphVariantID(r, vs rune) (uint16, bool) {
+	if f == nil || f.sfnt == nil {
+		return 0, false
+	}
+	gid, _, ok := f.sfnt.lookupRuneVariant(r, vs)
+	return gid, ok
+}
+
+// HasUVS 判断字体是否包含OpenType cmap Format 14变体选择符映射子表
+// 返回: bool 是否包含Format 14变体选择符表
+func (f *Face) HasUVS() bool {
+	return f != nil && f.sfnt != nil && f.sfnt.hasUVS()
 }
 
 // GlyphByName 按字形名称查找字形编号
@@ -884,8 +937,8 @@ func (f *Face) Advance(gid uint16) float64 {
 		}
 	}
 	if f.cff != nil {
-		if adv, ok := f.cff.advance(gid); ok {
-			return adv * f.fontMatrix[0] * 1000.0
+		if adv, scale, ok := f.cff.advance(gid, f.fontMatrix); ok {
+			return adv * scale * 1000.0
 		}
 	}
 	return 500

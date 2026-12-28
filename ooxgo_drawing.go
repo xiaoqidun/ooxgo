@@ -251,6 +251,7 @@ type dmlEffectSpec struct {
 	EndPosition        float64
 	HasEndPosition     bool
 	FadeDirection      float64
+	HasFadeDirection   bool
 	Prst               string
 	HasRotateWithShape bool
 	RotateWithShape    bool
@@ -1271,6 +1272,7 @@ func dmlScanEffects(sc *xmlScanner) dmlEffects {
 					}
 					if v, ok := parseDMLAngleDegBytes(attrOrEmpty(sc, "fadeDir")); ok {
 						spec.FadeDirection = v
+						spec.HasFadeDirection = true
 					}
 					if v, ok := parseDMLPercentBytes(attrOrEmpty(sc, "sx")); ok && v != 0 {
 						spec.SX = v

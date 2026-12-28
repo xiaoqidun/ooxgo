@@ -294,30 +294,33 @@ type mceState struct {
 
 // mceXMLReader 包装io.Reader并以常数内存单遍流式执行ECMA-376 Part 3 MCE过滤与前缀保真重序列化
 type mceXMLReader struct {
-	src            io.Reader
-	closer         io.Closer
-	opts           []mceOption
-	fastDone       bool
-	fastEOF        bool
-	fastSrcErr     error
-	everEmitted    bool
-	pendingSwitch  bool
-	fastBuf        []byte
-	fastRead       int
-	fastReady      int
-	fastScanPos    int
-	fastState      mceFastLexState
-	fastDocQuote   byte
-	fastDocBracket int
-	fastDocComment bool
-	fastDocPI      bool
-	fastAncestors  []mceFastAncestor
-	sc             *xmlStreamScanner
-	st             *mceState
-	tagStack       []string
-	buf            bytes.Buffer
-	eof            bool
-	err            error
+	src             io.Reader
+	closer          io.Closer
+	opts            []mceOption
+	fastCfgInit     bool
+	fastMaxDepth    int
+	fastMaxTokenBuf int
+	fastDone        bool
+	fastEOF         bool
+	fastSrcErr      error
+	everEmitted     bool
+	pendingSwitch   bool
+	fastBuf         []byte
+	fastRead        int
+	fastReady       int
+	fastScanPos     int
+	fastState       mceFastLexState
+	fastDocQuote    byte
+	fastDocBracket  int
+	fastDocComment  bool
+	fastDocPI       bool
+	fastAncestors   []mceFastAncestor
+	sc              *xmlStreamScanner
+	st              *mceState
+	tagStack        []string
+	buf             bytes.Buffer
+	eof             bool
+	err             error
 }
 
 // mceErrReader 在耗尽前置缓冲后向调用方透传既定底层读取错误
@@ -1073,9 +1076,13 @@ func newMCEXMLReader(r io.Reader, opts ...mceOption) io.Reader {
 	if len(opts) > 0 {
 		copied = append([]mceOption(nil), opts...)
 	}
+	cfg := newMCEConfig(copied...)
 	return &mceXMLReader{
-		src:  r,
-		opts: copied,
+		src:             r,
+		opts:            copied,
+		fastCfgInit:     true,
+		fastMaxDepth:    cfg.maxDepth,
+		fastMaxTokenBuf: cfg.maxTokenBuf,
 	}
 }
 
@@ -1087,10 +1094,14 @@ func newMCEXMLReadCloser(rc io.ReadCloser, opts ...mceOption) io.ReadCloser {
 	if len(opts) > 0 {
 		copied = append([]mceOption(nil), opts...)
 	}
+	cfg := newMCEConfig(copied...)
 	return &mceXMLReader{
-		src:    rc,
-		closer: rc,
-		opts:   copied,
+		src:             rc,
+		closer:          rc,
+		opts:            copied,
+		fastCfgInit:     true,
+		fastMaxDepth:    cfg.maxDepth,
+		fastMaxTokenBuf: cfg.maxTokenBuf,
 	}
 }
 
@@ -1589,6 +1600,12 @@ func (r *mceXMLReader) Close() error {
 // 入参: p 目标接收字节切片
 // 返回: int 实际写入字节数, error 读取错误或EOF, bool 是否已切换至完整MCE状态机
 func (r *mceXMLReader) readFast(p []byte) (int, error, bool) {
+	if !r.fastCfgInit {
+		cfg := newMCEConfig(r.opts...)
+		r.fastMaxDepth = cfg.maxDepth
+		r.fastMaxTokenBuf = cfg.maxTokenBuf
+		r.fastCfgInit = true
+	}
 	for {
 		if r.fastRead < r.fastReady {
 			n := copy(p, r.fastBuf[r.fastRead:r.fastReady])
@@ -1597,6 +1614,9 @@ func (r *mceXMLReader) readFast(p []byte) (int, error, bool) {
 				r.everEmitted = true
 			}
 			return n, nil, false
+		}
+		if r.err != nil {
+			return 0, r.err, false
 		}
 		if r.fastRead > 0 {
 			rem := copy(r.fastBuf, r.fastBuf[r.fastRead:])
@@ -1618,6 +1638,10 @@ func (r *mceXMLReader) readFast(p []byte) (int, error, bool) {
 				err := r.fastSrcErr
 				r.err = err
 				return 0, err, false
+			}
+			if len(r.fastAncestors) > 0 || r.fastState != mceFastText {
+				r.err = io.ErrUnexpectedEOF
+				return 0, r.err, false
 			}
 			r.eof = true
 			return 0, io.EOF, false
@@ -1658,6 +1682,10 @@ func (r *mceXMLReader) readFast(p []byte) (int, error, bool) {
 				r.err = err
 				return 0, err, false
 			}
+			if len(r.fastAncestors) > 0 || r.fastState != mceFastText {
+				r.err = io.ErrUnexpectedEOF
+				return 0, r.err, false
+			}
 			r.eof = true
 			return 0, io.EOF, false
 		}
@@ -1680,17 +1708,18 @@ func (r *mceXMLReader) advanceFastScan() bool {
 			if lt < 0 {
 				r.fastScanPos = n
 				r.fastReady = n
+				if r.fastEOF && len(r.fastAncestors) > 0 {
+					r.err = io.ErrUnexpectedEOF
+				}
 				return false
 			}
 			pos += lt
 			if pos+1 >= n {
-				if r.fastEOF {
-					r.fastScanPos = n
-					r.fastReady = n
-					return false
-				}
 				r.fastScanPos = pos
 				r.fastReady = pos
+				if r.fastEOF {
+					r.err = io.ErrUnexpectedEOF
+				}
 				return false
 			}
 			next := buf[pos+1]
@@ -1730,8 +1759,15 @@ func (r *mceXMLReader) advanceFastScan() bool {
 				gt := bytes.IndexByte(buf[pos+2:], '>')
 				if gt < 0 {
 					if r.fastEOF {
-						r.fastScanPos = n
-						r.fastReady = n
+						r.fastScanPos = pos
+						r.fastReady = pos
+						r.err = io.ErrUnexpectedEOF
+						return false
+					}
+					if r.fastMaxTokenBuf > 0 && n-pos > r.fastMaxTokenBuf {
+						r.fastScanPos = pos
+						r.fastReady = pos
+						r.err = errXMLStreamTokenTooLarge
 						return false
 					}
 					if pos > 0 {
@@ -1742,10 +1778,20 @@ func (r *mceXMLReader) advanceFastScan() bool {
 					r.switchToMCE(0)
 					return true
 				}
-				endName := string(bytes.TrimSpace(buf[pos+2 : pos+2+gt]))
-				if len(r.fastAncestors) > 0 && r.fastAncestors[len(r.fastAncestors)-1].rawName == endName {
-					r.fastAncestors = r.fastAncestors[:len(r.fastAncestors)-1]
+				if r.fastMaxTokenBuf > 0 && 2+gt+1 > r.fastMaxTokenBuf {
+					r.fastScanPos = pos
+					r.fastReady = pos
+					r.err = errXMLStreamTokenTooLarge
+					return false
 				}
+				endName := string(bytes.TrimSpace(buf[pos+2 : pos+2+gt]))
+				if len(r.fastAncestors) == 0 || r.fastAncestors[len(r.fastAncestors)-1].rawName != endName {
+					r.fastScanPos = pos
+					r.fastReady = pos
+					r.err = fmt.Errorf("%w: malformed xml: mismatched closing tag </%s>", ErrUnsupportedFormat, endName)
+					return false
+				}
+				r.fastAncestors = r.fastAncestors[:len(r.fastAncestors)-1]
 				pos += 2 + gt + 1
 				continue
 			}
@@ -1768,8 +1814,15 @@ func (r *mceXMLReader) advanceFastScan() bool {
 			}
 			if tagEnd < 0 {
 				if r.fastEOF {
-					r.fastScanPos = n
-					r.fastReady = n
+					r.fastScanPos = pos
+					r.fastReady = pos
+					r.err = io.ErrUnexpectedEOF
+					return false
+				}
+				if r.fastMaxTokenBuf > 0 && n-pos > r.fastMaxTokenBuf {
+					r.fastScanPos = pos
+					r.fastReady = pos
+					r.err = errXMLStreamTokenTooLarge
 					return false
 				}
 				if pos > 0 {
@@ -1779,6 +1832,18 @@ func (r *mceXMLReader) advanceFastScan() bool {
 				}
 				r.switchToMCE(0)
 				return true
+			}
+			if r.fastMaxTokenBuf > 0 && tagEnd+1-pos > r.fastMaxTokenBuf {
+				r.fastScanPos = pos
+				r.fastReady = pos
+				r.err = errXMLStreamTokenTooLarge
+				return false
+			}
+			if r.fastMaxDepth > 0 && len(r.fastAncestors) >= r.fastMaxDepth {
+				r.fastScanPos = pos
+				r.fastReady = pos
+				r.err = fmt.Errorf("%w: mce nesting depth exceeds limit %d", ErrLimitExceeded, r.fastMaxDepth)
+				return false
 			}
 			tag := buf[pos : tagEnd+1]
 			selfClose := tagEnd > pos+1 && buf[tagEnd-1] == '/'
@@ -1849,8 +1914,9 @@ func (r *mceXMLReader) advanceFastScan() bool {
 				continue
 			}
 			if r.fastEOF {
-				r.fastScanPos = n
-				r.fastReady = n
+				r.fastScanPos = pos
+				r.fastReady = pos
+				r.err = io.ErrUnexpectedEOF
 				return false
 			}
 			safe := n - 2
@@ -1868,8 +1934,9 @@ func (r *mceXMLReader) advanceFastScan() bool {
 				continue
 			}
 			if r.fastEOF {
-				r.fastScanPos = n
-				r.fastReady = n
+				r.fastScanPos = pos
+				r.fastReady = pos
+				r.err = io.ErrUnexpectedEOF
 				return false
 			}
 			safe := n - 2
@@ -1887,8 +1954,9 @@ func (r *mceXMLReader) advanceFastScan() bool {
 				continue
 			}
 			if r.fastEOF {
-				r.fastScanPos = n
-				r.fastReady = n
+				r.fastScanPos = pos
+				r.fastReady = pos
+				r.err = io.ErrUnexpectedEOF
 				return false
 			}
 			safe := n - 1
@@ -1907,8 +1975,9 @@ func (r *mceXMLReader) advanceFastScan() bool {
 					continue
 				}
 				if r.fastEOF {
-					r.fastScanPos = n
-					r.fastReady = n
+					r.fastScanPos = pos
+					r.fastReady = pos
+					r.err = io.ErrUnexpectedEOF
 					return false
 				}
 				safe := n - 2
@@ -1927,8 +1996,9 @@ func (r *mceXMLReader) advanceFastScan() bool {
 					continue
 				}
 				if r.fastEOF {
-					r.fastScanPos = n
-					r.fastReady = n
+					r.fastScanPos = pos
+					r.fastReady = pos
+					r.err = io.ErrUnexpectedEOF
 					return false
 				}
 				safe := n - 1
@@ -1945,6 +2015,12 @@ func (r *mceXMLReader) advanceFastScan() bool {
 					pos += q + 1
 					r.fastDocQuote = 0
 					continue
+				}
+				if r.fastEOF {
+					r.fastScanPos = pos
+					r.fastReady = pos
+					r.err = io.ErrUnexpectedEOF
+					return false
 				}
 				r.fastScanPos = n
 				r.fastReady = n
@@ -2000,6 +2076,9 @@ func (r *mceXMLReader) advanceFastScan() bool {
 	}
 	r.fastScanPos = pos
 	r.fastReady = pos
+	if r.fastEOF && !r.pendingSwitch && (len(r.fastAncestors) > 0 || r.fastState != mceFastText) {
+		r.err = io.ErrUnexpectedEOF
+	}
 	return false
 }
 
@@ -2039,14 +2118,8 @@ func (r *mceXMLReader) switchToMCE(offset int) {
 			r.sc.maxNSStack = r.st.cfg.maxDepth * 2
 		}
 	}
-	if r.st.cfg.maxTokenBuf < 0 {
-		r.sc.maxTokenBuf = -1
-		r.sc.maxElemText = -1
-		r.sc.maxCapture = -1
-	} else if r.st.cfg.maxTokenBuf > 0 {
-		r.sc.maxTokenBuf = r.st.cfg.maxTokenBuf
-		r.sc.maxElemText = r.st.cfg.maxTokenBuf
-		r.sc.maxCapture = r.st.cfg.maxTokenBuf
+	if r.st.cfg.maxTokenBuf != 0 {
+		r.sc.setTokenBufLimit(r.st.cfg.maxTokenBuf)
 	}
 	if r.everEmitted {
 		for _, anc := range r.fastAncestors {
@@ -2063,6 +2136,7 @@ func (r *mceXMLReader) switchToMCE(offset int) {
 			})
 			r.tagStack = append(r.tagStack, anc.rawName)
 		}
+		r.sc.depth = len(r.fastAncestors)
 	}
 	r.fastAncestors = nil
 	r.fastDone = true

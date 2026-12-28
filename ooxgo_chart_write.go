@@ -7132,11 +7132,29 @@ func (c *Chart) UpdateSeriesData(index int, cats []string, vals []float64) *Char
 		if ser.BubbleFormula != "" && (hadExtWB || len(cats) != oldCatLen || (len(ser.BubbleSizes) > 0 && len(ser.BubbleSizes) != len(cats))) {
 			ser.BubbleFormula = ""
 		}
-		if isXY && len(ser.XValues) > 0 && len(ser.XValues) != len(cats) {
-			ser.XValues = nil
-		}
-		if isXY && len(ser.BubbleSizes) > 0 && len(ser.BubbleSizes) != len(cats) {
-			ser.BubbleSizes = nil
+		if isXY {
+			if len(cats) > 0 {
+				parsedX := make([]float64, len(cats))
+				allNum := true
+				for i, s := range cats {
+					v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+					if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+						allNum = false
+						break
+					}
+					parsedX[i] = v
+				}
+				if allNum {
+					ser.XValues = parsedX
+				} else {
+					ser.XValues = nil
+				}
+			} else {
+				ser.XValues = nil
+			}
+			if len(ser.BubbleSizes) > 0 && len(ser.BubbleSizes) != len(cats) {
+				ser.BubbleSizes = nil
+			}
 		}
 	}
 	if vals != nil {

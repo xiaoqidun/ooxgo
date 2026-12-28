@@ -8636,16 +8636,16 @@ func pptxInferDirectHFTypeFromFields(el SlideElement) string {
 	return ""
 }
 
-// pptxPlaceholderTypeCompatible 判断请求占位符类型与候选占位符类型是否兼容（严禁正文内容类与页眉页脚日期页码类错配）
-// 入参: reqRaw 请求占位符原始type属性, candRaw 候选占位符原始type属性, allowEmptyReqInherit 省略type且显式指定idx时是否允许继承候选type
+// pptxPlaceholderTypeCompatible 判断请求占位符类型与候选占位符类型是否兼容（严禁显式正文内容类或无精确idx回退与页眉页脚日期页码类错配）
+// 入参: reqRaw 请求占位符原始type属性, candRaw 候选占位符原始type属性, allowEmptyReqInherit 省略type且显式精确命中idx时是否允许继承候选type
 // 返回: bool 两者类型是否兼容
 func pptxPlaceholderTypeCompatible(reqRaw, candRaw string, allowEmptyReqInherit bool) bool {
 	if reqRaw == "" {
-		if pptxIsHFPlaceholder(candRaw) {
-			return false
-		}
 		if allowEmptyReqInherit {
 			return true
+		}
+		if pptxIsHFPlaceholder(candRaw) {
+			return false
 		}
 		return pptxPlaceholderGroup(candRaw) == "content"
 	}
@@ -8666,26 +8666,26 @@ func pptxMatchPlaceholderTier(pool []*pptxRawElement, phType, phIdx string) (*pp
 	if phIdx != "" {
 		if phType != "" {
 			for _, cand := range pool {
-				if cand.phIdx == phIdx && pptxEffectivePHType(cand.phType) == targetType {
+				if cand != nil && cand.phIdx == phIdx && pptxEffectivePHType(cand.phType) == targetType {
 					return cand, 1
 				}
 			}
 		}
 		for _, cand := range pool {
-			if cand.phIdx == phIdx && pptxPlaceholderTypeCompatible(phType, cand.phType, true) {
+			if cand != nil && cand.phIdx == phIdx && pptxPlaceholderTypeCompatible(phType, cand.phType, true) {
 				return cand, 1
 			}
 		}
 		if phIdx == "0" {
 			for _, cand := range pool {
-				if pptxEffectivePHIdx(cand.phIdx) == "0" && pptxPlaceholderTypeCompatible(phType, cand.phType, false) {
+				if cand != nil && pptxEffectivePHIdx(cand.phIdx) == "0" && pptxPlaceholderTypeCompatible(phType, cand.phType, false) {
 					return cand, 1
 				}
 			}
 		}
 	} else {
 		for _, cand := range pool {
-			if pptxEffectivePHIdx(cand.phIdx) == "0" && pptxEffectivePHType(cand.phType) == targetType {
+			if cand != nil && pptxEffectivePHIdx(cand.phIdx) == "0" && pptxEffectivePHType(cand.phType) == targetType {
 				return cand, 1
 			}
 		}
@@ -17372,6 +17372,8 @@ func pptxApplyShapeAutoFit(xf dmlTransform, sp dmlShapeProps, m SlideElement, fo
 		if isVertFlow {
 			if m.TextAnchorCenter {
 				localDY = 0
+			} else if m.TextDirection == "vert270" {
+				localDY = -dH * 0.5
 			} else {
 				localDY = dH * 0.5
 			}
@@ -20183,9 +20185,10 @@ func pptxResolveRawPHType(el *pptxRawElement, master *pptxMaster, layout *pptxLa
 		return el.phType
 	}
 	var layoutPH *pptxRawElement
+	layoutTier := 99
 	if layout != nil {
-		layoutPH, _ = pptxMatchPlaceholderTier(layout.placeholders, el.phType, el.phIdx)
-		if layoutPH != nil && layoutPH.phType != "" {
+		layoutPH, layoutTier = pptxMatchPlaceholderTier(layout.placeholders, el.phType, el.phIdx)
+		if layoutPH != nil && layoutTier == 1 && layoutPH.phType != "" {
 			return layoutPH.phType
 		}
 	}
@@ -20194,9 +20197,12 @@ func pptxResolveRawPHType(el *pptxRawElement, master *pptxMaster, layout *pptxLa
 		if matchIdx == "" && layoutPH != nil {
 			matchIdx = layoutPH.phIdx
 		}
-		if masterPH, _ := pptxMatchPlaceholderTier(master.placeholders, "", matchIdx); masterPH != nil && masterPH.phType != "" {
+		if masterPH, masterTier := pptxMatchPlaceholderTier(master.placeholders, "", matchIdx); masterPH != nil && masterPH.phType != "" && (layoutPH == nil || masterTier < layoutTier) {
 			return masterPH.phType
 		}
+	}
+	if layoutPH != nil && layoutPH.phType != "" {
+		return layoutPH.phType
 	}
 	return "obj"
 }
@@ -23832,15 +23838,23 @@ func pptxInheritDirectElementStyleDepth(el SlideElement, master *SlideMaster, la
 			lph = pptxMatchDirectPlaceholder(layout.Placeholders, reqPHType, el.PlaceholderIndex)
 		}
 		if master != nil {
-			effType := reqPHType
-			if effType == "" && lph != nil {
-				effType = lph.Placeholder
+			if reqPHType == "" && el.PlaceholderIndex != "" && (lph == nil || lph.PlaceholderIndex != el.PlaceholderIndex) {
+				if dm := pptxMatchDirectPlaceholder(master.Placeholders, reqPHType, el.PlaceholderIndex); dm != nil && dm.PlaceholderIndex == el.PlaceholderIndex && pptxIsHFPlaceholder(dm.Placeholder) {
+					lph = nil
+					mph = dm
+				}
 			}
-			effIdx := el.PlaceholderIndex
-			if effIdx == "" && lph != nil {
-				effIdx = lph.PlaceholderIndex
+			if mph == nil {
+				effType := reqPHType
+				if effType == "" && lph != nil {
+					effType = lph.Placeholder
+				}
+				effIdx := el.PlaceholderIndex
+				if effIdx == "" && lph != nil {
+					effIdx = lph.PlaceholderIndex
+				}
+				mph = pptxMatchDirectPlaceholder(master.Placeholders, effType, effIdx)
 			}
-			mph = pptxMatchDirectPlaceholder(master.Placeholders, effType, effIdx)
 		}
 		inheritFrom := func(src *SlideElement) {
 			if src == nil {
@@ -24516,8 +24530,30 @@ func pptxRenderDirectSlideWithZoomDepth(ctx context.Context, p *Presentation, in
 	}
 	slideOverriddenHF := make(map[string]bool)
 	for _, el := range sl.Elements {
-		if el != nil && pptxIsHFPlaceholder(el.Placeholder) {
-			slideOverriddenHF[strings.ToLower(el.Placeholder)] = true
+		if el == nil {
+			continue
+		}
+		phType := el.Placeholder
+		if phType == "" && el.PlaceholderIndex != "" {
+			reqPH := pptxInferDirectHFTypeFromFields(*el)
+			if reqPH != "" {
+				phType = reqPH
+			} else {
+				var lph *SlideElement
+				if layout != nil {
+					lph = pptxMatchDirectPlaceholder(layout.Placeholders, "", el.PlaceholderIndex)
+				}
+				if lph != nil && lph.PlaceholderIndex == el.PlaceholderIndex && lph.Placeholder != "" {
+					phType = lph.Placeholder
+				} else if master != nil {
+					if mph := pptxMatchDirectPlaceholder(master.Placeholders, "", el.PlaceholderIndex); mph != nil && mph.PlaceholderIndex == el.PlaceholderIndex && mph.Placeholder != "" {
+						phType = mph.Placeholder
+					}
+				}
+			}
+		}
+		if pptxIsHFPlaceholder(phType) {
+			slideOverriddenHF[strings.ToLower(phType)] = true
 		}
 	}
 	layoutHasHF := make(map[string]bool)
@@ -30394,7 +30430,7 @@ func (p *pptxProvider) pptxResolvePlaceholderChain(el *pptxRawElement, master *p
 		}
 		if master != nil {
 			directMasterPH, directMasterTier := pptxMatchPlaceholderTier(master.placeholders, reqPHType, el.phIdx)
-			if layoutPH != nil && directMasterPH != nil && layoutTier >= 3 && directMasterTier < layoutTier {
+			if layoutPH != nil && directMasterPH != nil && ((layoutTier >= 3 && directMasterTier < layoutTier) || (reqPHType == "" && el.phIdx != "" && layoutTier > 1 && directMasterTier == 1 && pptxIsHFPlaceholder(directMasterPH.phType))) {
 				layoutPH = nil
 				masterPH = directMasterPH
 			} else {

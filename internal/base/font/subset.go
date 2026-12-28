@@ -449,6 +449,9 @@ func subsetTrueTypeSFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[
 		return nil, fmt.Errorf("subset glyf table exceeds uint32 offset limit")
 	}
 	newLocaOffs[newNumGlyphs] = uint32(len(newGlyf))
+	if bakeGvar {
+		recomputeBakedCompositeBBoxes(newGlyf, newLocaOffs, bakedXMin, hasBakedXMin)
+	}
 	if len(newGlyf) == 0 {
 		newGlyf = []byte{0, 0, 0, 0}
 	}
@@ -481,7 +484,7 @@ func subsetTrueTypeSFNT(tables map[string][]byte, sfntTag uint32, usedRunes map[
 				v = 0xFFFF
 			}
 			adv = uint16(v)
-			if ld, ok := variation.lsbDelta(oldGID, varCoords); ok {
+			if ld, ok := variation.lsbDeltaForGlyph(sfView, oldGID, varCoords); ok {
 				lv := int(lsb) + int(math.Round(ld))
 				if lv < -32768 {
 					lv = -32768
@@ -1239,6 +1242,69 @@ func bakeCompositeGlyphWithSubShifts(raw []byte, oldGID uint16, gvar *gvarTable,
 		}
 	}
 	return out.Bytes()
+}
+
+// recomputeBakedCompositeBBoxes 重新展开烘焙后复合字形的真实轮廓点列并回写glyf头部包围盒及bakedXMin记录
+// 入参: newGlyf 烘焙后的glyf表字节切片（就地更新复合字形头部包围盒）, newLocaOffs 新GID偏移数组, bakedXMin 各新GID记录的烘焙xMin切片, hasBakedXMin 各新GID是否记录了有效xMin切片
+func recomputeBakedCompositeBBoxes(newGlyf []byte, newLocaOffs []uint32, bakedXMin []int16, hasBakedXMin []bool) {
+	if len(newGlyf) < 10 || len(newLocaOffs) < 2 {
+		return
+	}
+	bakedSF := &sfntFace{glyf: newGlyf, loca: newLocaOffs}
+	clampI16 := func(v float64) int16 {
+		r := int(math.Round(v))
+		if r < -32768 {
+			return -32768
+		}
+		if r > 32767 {
+			return 32767
+		}
+		return int16(r)
+	}
+	numGlyphs := len(newLocaOffs) - 1
+	for newIdx := 0; newIdx < numGlyphs; newIdx++ {
+		start := newLocaOffs[newIdx]
+		end := newLocaOffs[newIdx+1]
+		if end <= start || uint64(end) > uint64(len(newGlyf)) || end-start < 10 {
+			continue
+		}
+		if int16(binary.BigEndian.Uint16(newGlyf[start:start+2])) >= 0 {
+			continue
+		}
+		var budget ttBudget
+		pts, _, err := bakedSF.decodeGlyphPoints(uint16(newIdx), [6]float64{1, 0, 0, 1, 0, 0}, 0, &budget, nil, nil)
+		if err != nil || len(pts) == 0 {
+			continue
+		}
+		minX, maxX := pts[0].x, pts[0].x
+		minY, maxY := pts[0].y, pts[0].y
+		for _, p := range pts[1:] {
+			if p.x < minX {
+				minX = p.x
+			}
+			if p.x > maxX {
+				maxX = p.x
+			}
+			if p.y < minY {
+				minY = p.y
+			}
+			if p.y > maxY {
+				maxY = p.y
+			}
+		}
+		xMinI := clampI16(minX)
+		yMinI := clampI16(minY)
+		xMaxI := clampI16(maxX)
+		yMaxI := clampI16(maxY)
+		binary.BigEndian.PutUint16(newGlyf[start+2:start+4], uint16(xMinI))
+		binary.BigEndian.PutUint16(newGlyf[start+4:start+6], uint16(yMinI))
+		binary.BigEndian.PutUint16(newGlyf[start+6:start+8], uint16(xMaxI))
+		binary.BigEndian.PutUint16(newGlyf[start+8:start+10], uint16(yMaxI))
+		if newIdx < len(bakedXMin) && newIdx < len(hasBakedXMin) {
+			bakedXMin[newIdx] = xMinI
+			hasBakedXMin[newIdx] = true
+		}
+	}
 }
 
 // subsetVerticalTables 按新GID重排重建vhea/vmtx与VORG竖排度量表，并在可变字体静态烘焙时叠加VVAR增量

@@ -267,10 +267,13 @@ var (
 	}
 )
 
-// webpContainer 保存解析后的RIFF WEBP块定位、扩展头画布宽高、ANIM全局背景色与首帧ANMF帧头元数据
+// webpContainer 保存解析后的RIFF WEBP块定位、扩展头画布宽高、EXIF方向与DPI、ANIM全局背景色与首帧ANMF帧头元数据
 type webpContainer struct {
 	width         int
 	height        int
+	orientation   int
+	dpiX          float64
+	dpiY          float64
 	hasVP8X       bool
 	hasANIM       bool
 	bgColor       [4]uint8
@@ -382,7 +385,7 @@ func parseWebPContainer(data []byte) (*webpContainer, error) {
 	if !isWebPData(data) {
 		return nil, fmt.Errorf("invalid webp header")
 	}
-	c := &webpContainer{}
+	c := &webpContainer{orientation: 1}
 	pos := 12
 	for len(data)-pos >= 8 {
 		tag := string(data[pos : pos+4])
@@ -424,6 +427,18 @@ func parseWebPContainer(data []byte) (*webpContainer, error) {
 		case "VP8L":
 			if c.vp8l == nil {
 				c.vp8l = payload
+			}
+		case "EXIF":
+			exifData := payload
+			if len(exifData) >= 6 && string(exifData[:6]) == "Exif\x00\x00" {
+				exifData = exifData[6:]
+			}
+			ex, ey, ori, hasOri := parseExifMetaDetailed(exifData)
+			if (c.dpiX <= 0 || c.dpiY <= 0) && ex > 0 && ey > 0 {
+				c.dpiX, c.dpiY = ex, ey
+			}
+			if hasOri && c.orientation == 1 {
+				c.orientation = ori
 			}
 		case "ANMF":
 			if len(payload) < 16 {
@@ -494,15 +509,21 @@ func parseWebPContainer(data []byte) (*webpContainer, error) {
 	return c, nil
 }
 
-// probeWebP 探测WebP图像的格式与宽高尺寸
+// probeWebP 探测WebP图像的格式、EXIF方向校正后的显示宽高尺寸与DPI
 // 入参: data WebP原始字节切片
-// 返回: Info 探测后的图像格式与尺寸信息, error 解析错误
+// 返回: Info 探测后的图像格式、尺寸与分辨率信息, error 解析错误
 func probeWebP(data []byte) (Info, error) {
 	c, err := parseWebPContainer(data)
 	if err != nil {
 		return Info{}, err
 	}
-	return Info{Format: "webp", Width: c.width, Height: c.height}, nil
+	w, h := c.width, c.height
+	dpiX, dpiY := c.dpiX, c.dpiY
+	if c.orientation >= 5 && c.orientation <= 8 {
+		w, h = h, w
+		dpiX, dpiY = dpiY, dpiX
+	}
+	return Info{Format: "webp", Width: w, Height: h, DPIX: dpiX, DPIY: dpiY}, nil
 }
 
 // decodeWebPWithLimits 按指定上下文与资源上限解码VP8L无损或VP8有损关键帧及动画首帧WebP为预乘*image.RGBA
@@ -548,6 +569,11 @@ func decodeWebPWithLimits(ctx context.Context, data []byte, lim resolvedLimits) 
 				bgG := premulByte(c.bgColor[1], bgA)
 				bgB := premulByte(c.bgColor[2], bgA)
 				for y := 0; y < c.height; y++ {
+					if y&255 == 0 {
+						if err := ctx.Err(); err != nil {
+							return nil, Info{}, err
+						}
+					}
 					row := canvas.Pix[y*canvas.Stride:]
 					for x := 0; x < c.width; x++ {
 						o := x * 4
@@ -570,12 +596,22 @@ func decodeWebPWithLimits(ctx context.Context, data []byte, lim resolvedLimits) 
 					if !useBlend || !hasBG {
 						rowBytes := copyW * 4
 						for y := 0; y < copyH; y++ {
+							if y&255 == 0 {
+								if err := ctx.Err(); err != nil {
+									return nil, Info{}, err
+								}
+							}
 							srcOff := y * rgba.Stride
 							dstOff := (c.frameY+y)*canvas.Stride + c.frameX*4
 							copy(canvas.Pix[dstOff:dstOff+rowBytes], rgba.Pix[srcOff:srcOff+rowBytes])
 						}
 					} else {
 						for y := 0; y < copyH; y++ {
+							if y&255 == 0 {
+								if err := ctx.Err(); err != nil {
+									return nil, Info{}, err
+								}
+							}
 							srcRow := rgba.Pix[y*rgba.Stride:]
 							dstRow := canvas.Pix[(c.frameY+y)*canvas.Stride+c.frameX*4:]
 							for x := 0; x < copyW; x++ {
@@ -611,7 +647,18 @@ func decodeWebPWithLimits(ctx context.Context, data []byte, lim resolvedLimits) 
 			rgba = canvas
 		}
 	}
-	info := Info{Format: "webp", Width: rgba.Bounds().Dx(), Height: rgba.Bounds().Dy()}
+	dpiX, dpiY := c.dpiX, c.dpiY
+	if c.orientation >= 2 && c.orientation <= 8 {
+		var oerr error
+		rgba, oerr = applyOrientationRGBAContext(ctx, rgba, c.orientation)
+		if oerr != nil {
+			return nil, Info{}, oerr
+		}
+		if c.orientation >= 5 {
+			dpiX, dpiY = dpiY, dpiX
+		}
+	}
+	info := Info{Format: "webp", Width: rgba.Bounds().Dx(), Height: rgba.Bounds().Dy(), DPIX: dpiX, DPIY: dpiY}
 	return rgba, info, nil
 }
 

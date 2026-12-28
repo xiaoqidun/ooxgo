@@ -262,25 +262,26 @@ type SceneImageEffects struct {
 
 // SceneEffect 描述单个阴影、发光、柔边、倒影或模糊视觉效果参数
 type SceneEffect struct {
-	Blur            float64
-	Distance        float64
-	Direction       float64
-	Radius          float64
-	Color           gfxgo.Color
-	ScaleX          float64
-	ScaleY          float64
-	SkewX           float64
-	SkewY           float64
-	Align           string
-	Preset          string
-	StartAlpha      float64
-	EndAlpha        float64
-	StartPosition   float64
-	EndPosition     float64
-	HasEndPosition  bool
-	FadeDirection   float64
-	RotateWithShape *bool
-	Grow            *bool
+	Blur             float64
+	Distance         float64
+	Direction        float64
+	Radius           float64
+	Color            gfxgo.Color
+	ScaleX           float64
+	ScaleY           float64
+	SkewX            float64
+	SkewY            float64
+	Align            string
+	Preset           string
+	StartAlpha       float64
+	EndAlpha         float64
+	StartPosition    float64
+	EndPosition      float64
+	HasEndPosition   bool
+	FadeDirection    float64
+	HasFadeDirection bool
+	RotateWithShape  *bool
+	Grow             *bool
 }
 
 // SceneEffectOp 描述<a:effectDag>中按声明顺序执行的扩展色彩、混合或轮廓滤镜节点
@@ -391,6 +392,7 @@ type SceneColorGlyphMetrics struct {
 	OriginX      float64
 	OriginY      float64
 	IsOriginOnly bool
+	DrawOutlines bool
 }
 
 // SceneGlyph 描述文本片段中单个定位字形的语义码点、多码点簇、可变字体坐标、字体引用、偏移、彩色图层与1-EM矢量轮廓
@@ -1249,20 +1251,21 @@ func dmlEffectsToSceneEffects(eff dmlEffects, theme *themeData, clrMap map[strin
 			endPos = 1
 		}
 		rf := &SceneEffect{
-			Blur:           eff.Reflection.BlurRad,
-			Distance:       eff.Reflection.Distance,
-			Direction:      eff.Reflection.Direction,
-			StartAlpha:     eff.Reflection.StA,
-			EndAlpha:       eff.Reflection.EndA,
-			StartPosition:  eff.Reflection.StartPosition,
-			EndPosition:    endPos,
-			HasEndPosition: eff.Reflection.HasEndPosition,
-			FadeDirection:  eff.Reflection.FadeDirection,
-			ScaleX:         sx,
-			ScaleY:         sy,
-			SkewX:          eff.Reflection.KX,
-			SkewY:          eff.Reflection.KY,
-			Align:          eff.Reflection.Align,
+			Blur:             eff.Reflection.BlurRad,
+			Distance:         eff.Reflection.Distance,
+			Direction:        eff.Reflection.Direction,
+			StartAlpha:       eff.Reflection.StA,
+			EndAlpha:         eff.Reflection.EndA,
+			StartPosition:    eff.Reflection.StartPosition,
+			EndPosition:      endPos,
+			HasEndPosition:   eff.Reflection.HasEndPosition,
+			FadeDirection:    eff.Reflection.FadeDirection,
+			HasFadeDirection: eff.Reflection.HasFadeDirection,
+			ScaleX:           sx,
+			ScaleY:           sy,
+			SkewX:            eff.Reflection.KX,
+			SkewY:            eff.Reflection.KY,
+			Align:            eff.Reflection.Align,
 		}
 		if eff.Reflection.HasRotateWithShape {
 			rw := eff.Reflection.RotateWithShape
@@ -2737,10 +2740,13 @@ func computeSceneTextCharBounds(t *SceneText, effMat gfxgo.Matrix) []gfxgo.Rect 
 	if size <= 0 {
 		size = 11
 	}
-	scaleX := t.CharScaleX
-	if scaleX <= 0 {
-		scaleX = 1.0
+	rawGlyphSpan := 0.0
+	for i := range t.Glyphs {
+		if endX := t.Glyphs[i].X + t.Glyphs[i].Advance; endX > rawGlyphSpan {
+			rawGlyphSpan = endX
+		}
 	}
+	scaleX := resolveTextScaleX(t, size, rawGlyphSpan, nil)
 	h := t.Height
 	if h <= 0 {
 		h = size
@@ -2812,9 +2818,17 @@ func computeSceneTextCharBounds(t *SceneText, effMat gfxgo.Matrix) []gfxgo.Rect 
 				gStart[i] = gx
 				gEnd[i] = gx + gw
 			}
-			totW := t.Width
+			totW := 0.0
+			for i := range gEnd {
+				if w := gEnd[i] - t.X; w > totW {
+					totW = w
+				}
+			}
 			if totW <= 0 {
-				totW = size * 0.5 * float64(len(runes))
+				totW = t.Width
+			}
+			if totW <= 0 {
+				totW = size * 0.5 * float64(len(runes)) * scaleX
 			}
 			if rStart, rEnd, ok := alignGlyphClustersToLogicalRunes(runes, t.Glyphs, gStart, gEnd, t.X, totW); ok {
 				out := make([]gfxgo.Rect, len(runes))
@@ -2897,7 +2911,9 @@ func computeSceneTextCharBounds(t *SceneText, effMat gfxgo.Matrix) []gfxgo.Rect 
 	}
 	totW := t.Width
 	if totW <= 0 {
-		totW = size * 0.5 * float64(len(runes))
+		totW = size*0.5*float64(len(runes))*scaleX + float64(max(len(runes)-1, 0))*t.CharSpacing
+	} else if t.Vertical && t.Kumimoji && scaleX < 1.0-1e-4 && totW > size {
+		totW *= scaleX
 	}
 	step := totW / float64(len(runes))
 	for i := range runes {

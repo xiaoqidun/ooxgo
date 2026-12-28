@@ -211,7 +211,7 @@ func ProbeWithLimits(ctx context.Context, data []byte, maxPixels, maxMemoryBytes
 	case "webp":
 		return probeWebP(data)
 	case "jxr":
-		dec, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptionsForLimits(len(data), lim))
+		dec, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptionsForLimits(len(data), resolvedLimits{}))
 		if err != nil {
 			return Info{}, wrapJXRError(err)
 		}
@@ -293,10 +293,11 @@ func DecodeWithLimits(ctx context.Context, data []byte, maxPixels, maxMemoryByte
 		return nil, Info{}, err
 	}
 	switch info.Format {
-	case "png", "jpeg", "bmp", "tiff", "webp", "jxr":
+	case "png", "jpeg", "bmp", "tiff", "webp":
 		if derr := checkRasterStreamSizeWithLimits(info.Format, info.Width, info.Height, len(data), lim); derr != nil {
 			return nil, Info{}, derr
 		}
+	case "jxr":
 	case "gif":
 		if derr := checkDecodeDimensionsWithLimits(info.Width, info.Height, lim); derr != nil {
 			return nil, Info{}, derr
@@ -455,13 +456,10 @@ func resolveDecodeLimits(maxPixels, maxMemoryBytes int64) resolvedLimits {
 	return lim
 }
 
-// jxrDecodeOptionsForLimits 将规范化资源上限转换为jxrgo解码选项
+// jxrDecodeOptionsForLimits 将规范化资源上限转换为jxrgo解码选项并使默认像素上限对齐全库256MP
 // 入参: dataLen 输入字节长度, lim 规范化后的资源上限
-// 返回: *jxrgo.DecodeOptions 对应的jxrgo解码选项，默认限额时返回nil
+// 返回: *jxrgo.DecodeOptions 对应的jxrgo解码选项
 func jxrDecodeOptionsForLimits(dataLen int, lim resolvedLimits) *jxrgo.DecodeOptions {
-	if lim.isDefault {
-		return nil
-	}
 	jl := jxrgo.DefaultLimits()
 	if lim.checkPixels {
 		jl.MaxPixels = lim.maxPixels
@@ -660,7 +658,7 @@ func scanGIFFrameBoundsWithLimits(ctx context.Context, data []byte, screenW, scr
 			if !okMul || framePx > uint64(math.MaxInt)/4 {
 				return 0, 0, 0, 0, false, fmt.Errorf("invalid gif frame dimensions")
 			}
-			if framePx > maxUncheckedAmplifyPixels {
+			if lim.isDefault && framePx > maxUncheckedAmplifyPixels {
 				if maxStreamPx, okStream := mulUint64(uint64(len(data)), 4096); okStream && framePx > maxStreamPx {
 					return 0, 0, 0, 0, false, fmt.Errorf("truncated gif image data")
 				}
@@ -1015,6 +1013,11 @@ func decodeTIFFWithLimits(ctx context.Context, data []byte, lim resolvedLimits) 
 				return nil, Info{}, fmt.Errorf("unsupported mixed tiff bits per sample")
 			}
 		}
+	} else if dir.compression == tiffCompJPEG {
+		bps = 8
+	}
+	if dir.compression == tiffCompJPEG && dir.photometric == tiffPhotoYCbCr && dir.samplesPerPix == 1 {
+		dir.samplesPerPix = 3
 	}
 	if bps != 1 && bps != 4 && bps != 8 && bps != 16 {
 		return nil, Info{}, fmt.Errorf("unsupported tiff bits per sample %d", bps)
@@ -1126,14 +1129,14 @@ func decodeTIFFStripsWithLimits(ctx context.Context, data []byte, dir *tiffDir, 
 		if idx64 < uint64(len(dir.stripCounts)) && dir.stripCounts[idx64] < count {
 			count = dir.stripCounts[idx64]
 		}
-		dec, err := decompressTIFFChunk(dir.compression, data[off:off+count], expected)
+		dec, err := decodeTIFFChunkPixels(dir, data[off:off+count], dir.width, rowsInStrip, samplesPerPlane, bps, p, expected)
 		if err != nil {
 			return nil, err
 		}
-		if dir.fillOrder == 2 && bps < 8 {
+		if dir.fillOrder == 2 && bps < 8 && !isTIFFCCITTCompression(dir.compression) {
 			reverseBitsSlice(dec)
 		}
-		if dir.predictor == tiffPredHorizontal {
+		if dir.predictor == tiffPredHorizontal && dir.compression != tiffCompJPEG && !isTIFFCCITTCompression(dir.compression) {
 			applyTIFFHorizontalPredictor(dec, dir.width, rowsInStrip, samplesPerPlane, bps, dir.bo)
 		}
 		dstOff := startRow * rowBytes
@@ -1239,14 +1242,14 @@ func decodeTIFFTilesWithLimits(ctx context.Context, data []byte, dir *tiffDir, b
 		if lim.isDefault && tileBytes64 > maxUncheckedAllocBytes && tiffMaxExpandedBytes(dir.compression, count) < tileBytes64 {
 			return nil, fmt.Errorf("truncated tiff tile data")
 		}
-		dec, err := decompressTIFFChunk(dir.compression, data[off:off+count], expected)
+		dec, err := decodeTIFFChunkPixels(dir, data[off:off+count], dir.tileWidth, dir.tileLength, samplesPerPlane, bps, p, expected)
 		if err != nil {
 			return nil, err
 		}
-		if dir.fillOrder == 2 && bps < 8 {
+		if dir.fillOrder == 2 && bps < 8 && !isTIFFCCITTCompression(dir.compression) {
 			reverseBitsSlice(dec)
 		}
-		if dir.predictor == tiffPredHorizontal {
+		if dir.predictor == tiffPredHorizontal && dir.compression != tiffCompJPEG && !isTIFFCCITTCompression(dir.compression) {
 			applyTIFFHorizontalPredictor(dec, dir.tileWidth, dir.tileLength, samplesPerPlane, bps, dir.bo)
 		}
 		copyW := dir.tileWidth

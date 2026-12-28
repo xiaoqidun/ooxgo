@@ -1095,13 +1095,14 @@ func interopResolveOptions(opts []InteropOptions) InteropOptions {
 	return out
 }
 
-// interopPrepareChart 深拷贝Chart并按InteropOptions清理过期包快照、样式、边框与公式引用
+// interopPrepareChart 深拷贝Chart并按InteropOptions清理过期包快照、透视图源、样式、边框与公式引用
 // 入参: src 源图表指针, opt 互转配置
 // 返回: *Chart 清理后的独立Chart副本
 func interopPrepareChart(src *Chart, opt InteropOptions) *Chart {
 	cloned := cloneChartPtr(src)
 	cloned.RawXML = nil
 	cloned.ExternalWorkbook = nil
+	cloned.PivotSource = nil
 	if opt.ExcludeStyles {
 		cloned.StyleID = 0
 		cloned.StyleXML = nil

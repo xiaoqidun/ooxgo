@@ -1990,22 +1990,6 @@ func publicThemeObjectDefaultsFromInternal(ods themeObjectDefaults) *ThemeObject
 	return &ThemeObjectDefaults{Shape: sp, Line: ln, Text: tx}
 }
 
-// themeObjectDefaultFromPublic 将公开*ThemeObjectDefault转换为内部themeObjectDefault结构
-// 入参: od 公开对象默认样式指针
-// 返回: themeObjectDefault 内部对象默认样式
-func themeObjectDefaultFromPublic(od *ThemeObjectDefault) themeObjectDefault {
-	if od == nil {
-		return themeObjectDefault{}
-	}
-	return themeObjectDefault{
-		ShapePropsXML: bytes.Clone(od.ShapePropsXML),
-		BodyPropsXML:  bytes.Clone(od.BodyPropsXML),
-		ListStyleXML:  bytes.Clone(od.ListStyleXML),
-		StyleRefXML:   bytes.Clone(od.StyleRefXML),
-		RawXML:        bytes.Clone(od.RawXML),
-	}
-}
-
 // themeObjectDefaultFromPublicWithTag 将公开*ThemeObjectDefault按目标标签转换为同步RawXML后的内部themeObjectDefault结构
 // 入参: tag 目标默认对象元素名(spDef/lnDef/txDef), od 公开对象默认样式指针
 // 返回: themeObjectDefault 内部对象默认样式

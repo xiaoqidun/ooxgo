@@ -17016,6 +17016,40 @@ func xlsxWritePhoneticKey(kb *strings.Builder, phonetic string, runs []CellPhone
 	}
 }
 
+// xlsxTimelineCacheMatchesID 按整段数值或精确等值判断时间线缓存名是否匹配目标透视表CacheID
+// 入参: cacheName 时间线缓存名称, cacheID 透视表缓存编号
+// 返回: bool 是否精确匹配
+func xlsxTimelineCacheMatchesID(cacheName string, cacheID int) bool {
+	s := strings.TrimSpace(cacheName)
+	if s == "" || cacheID <= 0 {
+		return false
+	}
+	end := len(s)
+	start := end
+	for start > 0 && s[start-1] >= '0' && s[start-1] <= '9' {
+		start--
+	}
+	if start < end {
+		n, err := strconv.Atoi(s[start:end])
+		return err == nil && n == cacheID
+	}
+	for i := 0; i < len(s); {
+		if s[i] < '0' || s[i] > '9' {
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+			j++
+		}
+		if n, err := strconv.Atoi(s[i:j]); err == nil && n == cacheID {
+			return true
+		}
+		i = j
+	}
+	return false
+}
+
 // alloc 按规范化扩展名与SHA-256摘要在工作簿媒体去重池中分配或复用xl/media/imageN.*路径
 // 入参: data 媒体原始字节切片, format 媒体扩展名提示
 // 返回: partPath 完整OPC部件路径, relFromXL 相对xl/路径, relFromSub 相对xl/子目录路径, ext 规范扩展名, mime MIME内容类型, isNew 是否为首次分配需写出字节
@@ -17519,13 +17553,6 @@ func (p *xlsxPivotCalcParser) parseFuncCall(fn string) float64 {
 	return 0
 }
 
-// addWithPhonetic 将纯文本与可选<rPh>注音读音文本去重加入共享字符串表并返回零基索引
-// 入参: s 纯文本字符串, phonetic 拼音读音文本
-// 返回: int 共享字符串零基索引
-func (b *xlsxSSBuilder) addWithPhonetic(s, phonetic string) int {
-	return b.addWithPhoneticFull(s, phonetic, nil, nil)
-}
-
 // addWithPhoneticFull 将纯文本与完整<rPh>/<phoneticPr>注音元数据去重加入共享字符串表并返回零基索引
 // 入参: s 纯文本字符串, phonetic 拼音读音文本, runs 注音分段切片, props 注音属性指针
 // 返回: int 共享字符串零基索引
@@ -17553,13 +17580,6 @@ func (b *xlsxSSBuilder) addWithPhoneticFull(s, phonetic string, runs []CellPhone
 	b.items = append(b.items, item)
 	b.index[key] = idx
 	return idx
-}
-
-// addRichWithPhonetic 将多段富文本片段切片与可选<rPh>注音读音文本去重加入共享字符串表
-// 入参: runs 富文本片段切片, phonetic 拼音读音文本
-// 返回: int 共享字符串零基索引
-func (b *xlsxSSBuilder) addRichWithPhonetic(runs []CellRichRun, phonetic string) int {
-	return b.addRichWithPhoneticFull(runs, phonetic, nil, nil)
 }
 
 // addRichWithPhoneticFull 将多段富文本片段切片与完整<rPh>/<phoneticPr>注音元数据去重加入共享字符串表
@@ -19399,7 +19419,7 @@ func (wb *Workbook) RefreshPivotTablesContext(ctx context.Context) error {
 					} else if sh == dstSheet {
 						matched = true
 					} else if tl.CacheName != "" && pt.CacheID > 0 {
-						if strings.Contains(strings.ToLower(tl.CacheName), strconv.Itoa(pt.CacheID)) {
+						if xlsxTimelineCacheMatchesID(tl.CacheName, pt.CacheID) {
 							matched = true
 						}
 					}

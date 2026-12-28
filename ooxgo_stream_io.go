@@ -37,6 +37,7 @@ import (
 const (
 	xmlStreamInitBufSize     = 64 * 1024
 	xmlStreamTextChunkSize   = 32 * 1024
+	xmlStreamMinProbeBuf     = 16
 	xmlStreamMinFreeSpace    = 4096
 	xmlStreamMaxEmptyReads   = 100
 	xmlStreamMaxEntityLen    = 16
@@ -498,11 +499,14 @@ func xmlSafeTextCut(b []byte) int {
 // 入参: rawPartBytes 原始内存单部件上限, streamBytes 生效流式单部件上限
 // 返回: int64 生效流式XML/MCE缓冲上限（<0表示不限，>0表示显式上限，0表示维持默认）
 func resolveStreamXMLBufferLimit(rawPartBytes, streamBytes int64) int64 {
-	if streamBytes < 0 || rawPartBytes < 0 {
+	if streamBytes < 0 {
 		return -1
 	}
 	if streamBytes > 0 {
 		return streamBytes
+	}
+	if rawPartBytes < 0 {
+		return -1
 	}
 	if rawPartBytes > 0 {
 		return rawPartBytes
@@ -553,6 +557,60 @@ func (s *xmlStreamScanner) tokenBufLimit() int {
 		return s.maxTokenBuf
 	}
 	return xmlStreamMaxTokenBufSize
+}
+
+// effectiveBufLimit 返回流式扫描器物理滑动缓冲容量上限（不低于最小词法前瞻窗口）
+// 返回: int 物理滑动缓冲最大字节数（0表示不限）
+func (s *xmlStreamScanner) effectiveBufLimit() int {
+	maxBuf := s.tokenBufLimit()
+	if maxBuf > 0 && maxBuf < xmlStreamMinProbeBuf {
+		return xmlStreamMinProbeBuf
+	}
+	return maxBuf
+}
+
+// textChunkThreshold 返回流式文本与空白动态分片字节阈值
+// 返回: int 文本分片触发字节数
+func (s *xmlStreamScanner) textChunkThreshold() int {
+	chunk := xmlStreamTextChunkSize
+	if eff := s.effectiveBufLimit(); eff > 0 && eff < chunk {
+		return eff
+	}
+	return chunk
+}
+
+// cdataChunkThreshold 返回流式CDATA动态分片字节阈值
+// 返回: int CDATA分片触发字节数
+func (s *xmlStreamScanner) cdataChunkThreshold() int {
+	chunk := xmlStreamTextChunkSize + 2
+	if eff := s.effectiveBufLimit(); eff > 0 && eff < chunk {
+		return eff
+	}
+	return chunk
+}
+
+// setTokenBufLimit 同步设置流式扫描器单标签、文本与捕获字节上限并在未开始读取时安全收缩物理缓冲
+// 入参: limit 缓冲上限（<0不限，>0显式上限）
+func (s *xmlStreamScanner) setTokenBufLimit(limit int) {
+	if s == nil || limit == 0 {
+		return
+	}
+	if limit < 0 {
+		s.maxTokenBuf = -1
+		s.maxElemText = -1
+		s.maxCapture = -1
+		return
+	}
+	s.maxTokenBuf = limit
+	s.maxElemText = limit
+	s.maxCapture = limit
+	bufSize := limit
+	if bufSize < xmlStreamMinProbeBuf {
+		bufSize = xmlStreamMinProbeBuf
+	}
+	if s.end == 0 && bufSize < len(s.buf) {
+		s.buf = make([]byte, bufSize)
+	}
 }
 
 // elemTextLimit 返回流式扫描器单元素文本收集字节上限（0表示不限）
@@ -611,9 +669,7 @@ func (s *xmlStreamScanner) applyOPCPackageLimits(pkg *opcPackage) {
 	}
 	effBufLim := resolveStreamXMLBufferLimit(pkg.rawMaxPartBytes, pkg.maxStreamBytes)
 	if effBufLim < 0 {
-		s.maxTokenBuf = -1
-		s.maxElemText = -1
-		s.maxCapture = -1
+		s.setTokenBufLimit(-1)
 	} else if effBufLim > 0 {
 		maxInt := int64(int(^uint(0) >> 1))
 		lim := effBufLim
@@ -621,12 +677,7 @@ func (s *xmlStreamScanner) applyOPCPackageLimits(pkg *opcPackage) {
 			lim = maxInt
 		}
 		if int(lim) > 0 {
-			s.maxTokenBuf = int(lim)
-			s.maxElemText = int(lim)
-			s.maxCapture = int(lim)
-			if s.end == 0 && s.maxTokenBuf < len(s.buf) {
-				s.buf = make([]byte, s.maxTokenBuf)
-			}
+			s.setTokenBufLimit(int(lim))
 		}
 	}
 	if pkg.maxDepth < 0 {
@@ -749,7 +800,7 @@ func (s *xmlStreamScanner) fillMore(keepFrom int) (int, bool) {
 		}
 	}
 	if s.end == len(s.buf) {
-		maxBuf := s.tokenBufLimit()
+		maxBuf := s.effectiveBufLimit()
 		if maxBuf > 0 && len(s.buf) >= maxBuf {
 			if s.readErr == nil {
 				s.readErr = errXMLStreamTokenTooLarge
@@ -868,7 +919,7 @@ func (s *xmlStreamScanner) nextCDATAChunk() bool {
 			return len(s.text) > 0
 		}
 		avail := s.end - s.tokStart
-		if avail >= xmlStreamTextChunkSize+2 {
+		if avail >= s.cdataChunkThreshold() {
 			safeLimit := avail - 2
 			cut := xmlSafeUTF8Cut(s.buf[s.tokStart : s.tokStart+safeLimit])
 			if cut > 0 {
@@ -996,6 +1047,9 @@ func (s *xmlStreamScanner) scanEndTag() bool {
 	}
 	if !closed {
 		return s.failLimit(fmt.Errorf("unterminated xml end tag: %w", io.ErrUnexpectedEOF))
+	}
+	if maxBuf := s.tokenBufLimit(); maxBuf > 0 && closePos+1-s.tokStart > maxBuf {
+		return s.failLimit(errXMLStreamTokenTooLarge)
 	}
 	p := s.tokStart + 2
 	for p < closePos && isXMLSpace(s.buf[p]) {
@@ -1192,6 +1246,9 @@ func (s *xmlStreamScanner) scanStartTag() bool {
 	if !tagClosed {
 		return s.failLimit(fmt.Errorf("unterminated xml start tag: %w", io.ErrUnexpectedEOF))
 	}
+	if maxBuf := s.tokenBufLimit(); maxBuf > 0 && rel > maxBuf {
+		return s.failLimit(errXMLStreamTokenTooLarge)
+	}
 	if s.readErr != nil && base+rel >= s.end {
 		s.pos = s.end
 		s.kind = xmlEOF
@@ -1294,7 +1351,7 @@ func (s *xmlStreamScanner) next() bool {
 					s.inCDATA = false
 					return len(s.text) > 0
 				}
-				if s.end-s.tokStart >= xmlStreamTextChunkSize {
+				if s.end-s.tokStart >= s.textChunkThreshold() {
 					cut := xmlSafeTextCut(s.buf[s.tokStart:s.end])
 					if cut > 0 {
 						s.pos = s.tokStart + cut
@@ -2430,9 +2487,9 @@ func (w *opcStreamWriter) SetDefaultContentType(ext, ct string) {
 	}
 }
 
-// AddRootRel 以O(1)索引追加根级OPC包关系条目并自动去重与补全合法非空ID
-// 入参: id 关系ID, relType 关系类型URI, target 目标路径
-func (w *opcStreamWriter) AddRootRel(id, relType, target string) {
+// AddRootRel 以O(1)索引追加根级OPC包关系条目并自动去重、保留可选TargetMode与补全合法非空ID
+// 入参: id 关系ID, relType 关系类型URI, target 目标路径, targetMode 可选目标模式
+func (w *opcStreamWriter) AddRootRel(id, relType, target string, targetMode ...string) {
 	if w == nil {
 		return
 	}
@@ -2443,7 +2500,11 @@ func (w *opcStreamWriter) AddRootRel(id, relType, target string) {
 	if id == "" || !isValidXMLNCName(id) {
 		id = w.nextRootRelID()
 	}
-	rel := opcRel{ID: id, Type: relType, Target: target}
+	mode := ""
+	if len(targetMode) > 0 {
+		mode = strings.TrimSpace(targetMode[0])
+	}
+	rel := opcRel{ID: id, Type: relType, Target: target, TargetMode: mode}
 	if idx, ok := w.rootRelIdx[id]; ok {
 		w.rootRels[idx] = rel
 		return
@@ -2460,7 +2521,7 @@ func (w *opcStreamWriter) AddPartRel(part, id, relType, target, targetMode strin
 	}
 	cleaned := w.resolveRelSourceKey(part)
 	if cleaned == "" {
-		w.AddRootRel(id, relType, target)
+		w.AddRootRel(id, relType, target, targetMode)
 		return
 	}
 	if w.partRelIdx == nil {
@@ -2682,7 +2743,7 @@ func (w *opcStreamWriter) ApplyExtra(cfg writeConfig) error {
 			continue
 		}
 		if cleanOPCPartPath(er.sourcePart) == "" {
-			w.AddRootRel(rel.ID, rel.Type, rel.Target)
+			w.AddRootRel(rel.ID, rel.Type, rel.Target, rel.TargetMode)
 		} else {
 			w.AddPartRel(er.sourcePart, rel.ID, rel.Type, rel.Target, rel.TargetMode)
 		}
@@ -2822,41 +2883,11 @@ func (w *opcStreamWriter) FinishContext(ctx context.Context) error {
 		}
 	}
 	if w.hasProps {
-		resolvePropTarget := func(relType, defaultTarget string) (string, int) {
-			target := defaultTarget
-			relIdx := -1
-			for i, r := range w.rootRels {
-				if !matchRelType(r.Type, relType) {
-					continue
-				}
-				relIdx = i
-				if !strings.EqualFold(r.TargetMode, "External") && !isOPCEscapingPath(r.Target) {
-					if cleaned := cleanOPCPartPath(r.Target); cleaned != "" {
-						target = cleaned
-					}
-				}
-				break
-			}
-			return target, relIdx
-		}
-		syncSinglePropRel := func(relType string, keepIdx int, target string) {
-			kept := make([]opcRel, 0, len(w.rootRels))
-			for i, r := range w.rootRels {
-				if matchRelType(r.Type, relType) {
-					if i == keepIdx && target != "" {
-						r.Target = target
-						r.TargetMode = ""
-						kept = append(kept, r)
-					}
-					continue
-				}
-				kept = append(kept, r)
-			}
-			w.rootRels = kept
-		}
 		usedIDs := make(map[string]bool, len(w.rootRels)+3)
 		for _, r := range w.rootRels {
-			usedIDs[r.ID] = true
+			if strings.TrimSpace(r.ID) != "" {
+				usedIDs[r.ID] = true
+			}
 		}
 		nextRID := func() string {
 			for i := 1; ; i++ {
@@ -2867,15 +2898,47 @@ func (w *opcStreamWriter) FinishContext(ctx context.Context) error {
 				}
 			}
 		}
+		resolvePropTarget := func(relType, defaultTarget string) (string, int) {
+			firstIdx := -1
+			for i, r := range w.rootRels {
+				if !matchRelType(r.Type, relType) {
+					continue
+				}
+				if firstIdx < 0 {
+					firstIdx = i
+				}
+				if cleaned := resolveSafeInternalPropTarget(r.Target, r.TargetMode); cleaned != "" {
+					return cleaned, i
+				}
+			}
+			return defaultTarget, firstIdx
+		}
+		syncSinglePropRel := func(relType string, keepIdx int, target string) {
+			kept := make([]opcRel, 0, len(w.rootRels))
+			for i, r := range w.rootRels {
+				if matchRelType(r.Type, relType) {
+					if i == keepIdx && target != "" {
+						id := strings.TrimSpace(r.ID)
+						if id == "" || !isValidXMLNCName(id) {
+							id = nextRID()
+						}
+						r.ID = id
+						r.Target = target
+						r.TargetMode = ""
+						kept = append(kept, r)
+					}
+					continue
+				}
+				kept = append(kept, r)
+			}
+			w.rootRels = kept
+		}
 		if w.props.isZero() {
 			kept := w.rootRels[:0]
 			hasWrittenCoreRel := false
 			for _, r := range w.rootRels {
 				if matchRelType(r.Type, relTypeCoreProps) || matchRelType(r.Type, relTypeExtProps) || matchRelType(r.Type, relTypeCustomProps) {
-					tgt := ""
-					if !strings.EqualFold(r.TargetMode, "External") && !isOPCEscapingPath(r.Target) {
-						tgt = normalizeOPCPartName(r.Target)
-					}
+					tgt := strings.ToLower(resolveSafeInternalPropTarget(r.Target, r.TargetMode))
 					if tgt == "" || !w.written[tgt] {
 						continue
 					}
@@ -2921,6 +2984,8 @@ func (w *opcStreamWriter) FinishContext(ctx context.Context) error {
 				} else {
 					w.rootRels = append(w.rootRels, opcRel{ID: nextRID(), Type: relTypeExtProps, Target: appTarget})
 				}
+			} else if w.written[appNorm] && appIdx >= 0 {
+				syncSinglePropRel(relTypeExtProps, appIdx, appTarget)
 			} else if !w.written[appNorm] {
 				syncSinglePropRel(relTypeExtProps, -1, "")
 			}
@@ -2937,6 +3002,8 @@ func (w *opcStreamWriter) FinishContext(ctx context.Context) error {
 				} else {
 					w.rootRels = append(w.rootRels, opcRel{ID: nextRID(), Type: relTypeCustomProps, Target: customTarget})
 				}
+			} else if w.written[customNorm] && customIdx >= 0 {
+				syncSinglePropRel(relTypeCustomProps, customIdx, customTarget)
 			} else if !w.written[customNorm] {
 				syncSinglePropRel(relTypeCustomProps, -1, "")
 			}

@@ -854,6 +854,58 @@ func applyAvarSegments(segs []avarSegment, coord float64) float64 {
 	return coord
 }
 
+// findCompositeMetricsGID 在TrueType复合字形组件链中查找带USE_MY_METRICS(0x0200)标志的最终度量来源字形编号
+// 入参: glyf glyf表原始字节, loca 字形偏移表, gid 复合字形编号, depth 当前递归深度
+// 返回: uint16 度量来源子组件字形编号, bool 是否存在带USE_MY_METRICS的子组件
+func findCompositeMetricsGID(glyf []byte, loca []uint32, gid uint16, depth int) (uint16, bool) {
+	if depth >= ttMaxDepth || int(gid)+1 >= len(loca) {
+		return 0, false
+	}
+	start := loca[gid]
+	end := loca[gid+1]
+	if end <= start || uint64(end) > uint64(len(glyf)) || end-start < 10 {
+		return 0, false
+	}
+	raw := glyf[start:end]
+	if int16(binary.BigEndian.Uint16(raw[0:2])) >= 0 {
+		return 0, false
+	}
+	comp := raw[10:]
+	for pos := 0; pos+4 <= len(comp); {
+		flags := binary.BigEndian.Uint16(comp[pos:])
+		subGID := binary.BigEndian.Uint16(comp[pos+2:])
+		pos += 4
+		if flags&0x0001 != 0 {
+			pos += 4
+		} else {
+			pos += 2
+		}
+		switch {
+		case flags&0x0008 != 0:
+			pos += 2
+		case flags&0x0040 != 0:
+			pos += 4
+		case flags&0x0080 != 0:
+			pos += 8
+		}
+		if pos > len(comp) {
+			break
+		}
+		if flags&0x0200 != 0 {
+			if subGID != gid {
+				if deepGID, ok := findCompositeMetricsGID(glyf, loca, subGID, depth+1); ok {
+					return deepGID, true
+				}
+			}
+			return subGID, true
+		}
+		if flags&0x0020 == 0 {
+			break
+		}
+	}
+	return 0, false
+}
+
 // lookup 根据字形或条目索引在DeltaSetIndexMap中查找对应的(outerIndex, innerIndex)
 // 入参: idx 待查询条目索引
 // 返回: int outerIndex, int innerIndex, bool 是否命中
@@ -1312,7 +1364,7 @@ func (v *sfntVariation) normalizeCoords(userAxes map[string]float64) ([]float64,
 	return coords, true
 }
 
-// advanceDelta 计算可变字体在当前归一化坐标下指定字形的水平前进宽度增量（优先HVAR，缺表时回退gvar幽灵点）
+// advanceDelta 计算可变字体在当前归一化坐标下指定字形的水平前进宽度增量（优先HVAR，缺表时回退gvar幽灵点并遵循复合字形USE_MY_METRICS标志）
 // 入参: sf SFNT表视图, gid 目标字形编号, coords 当前归一化轴坐标切片
 // 返回: float64 设计单位水平前进宽度增量
 func (v *sfntVariation) advanceDelta(sf *sfntFace, gid uint16, coords []float64) float64 {
@@ -1324,32 +1376,54 @@ func (v *sfntVariation) advanceDelta(sf *sfntFace, gid uint16, coords []float64)
 			return math.Round(d)
 		}
 	}
-	if v.gvar != nil && sf != nil && int(gid)+1 < len(sf.loca) {
-		start := sf.loca[gid]
-		end := sf.loca[gid+1]
-		if end > start && uint64(end) <= uint64(len(sf.glyf)) && end-start >= 10 {
-			raw := sf.glyf[start:end]
-			nc := int(int16(binary.BigEndian.Uint16(raw[0:2])))
-			if nc > 0 {
-				var budget ttBudget
-				if pts, endPts, err := decodeSimpleGlyph(raw, nc, &budget); err == nil {
-					if d, ok := v.gvar.applySimpleDeltas(gid, pts, endPts, coords); ok {
-						return math.Round(d)
-					}
-				}
-			} else if nc < 0 {
-				compCnt := len(collectCompositeComponentGIDs(sf.glyf, sf.loca, gid))
-				if _, d, ok := v.gvar.compositeDeltas(gid, compCnt, coords); ok {
-					return math.Round(d)
-				}
-			}
-		} else {
-			if _, d, ok := v.gvar.compositeDeltas(gid, 0, coords); ok {
-				return math.Round(d)
-			}
-		}
+	if d, ok := v.advanceDeltaNoHVAR(sf, gid, coords, 0); ok {
+		return math.Round(d)
 	}
 	return 0
+}
+
+// advanceDeltaNoHVAR 在无HVAR表时按gvar幽灵点与复合字形USE_MY_METRICS(0x0200)规则计算水平前进宽度增量
+// 入参: sf SFNT表视图, gid 目标字形编号, coords 当前归一化轴坐标切片, depth 当前递归深度
+// 返回: float64 设计单位水平前进宽度增量, bool 是否命中有效增量
+func (v *sfntVariation) advanceDeltaNoHVAR(sf *sfntFace, gid uint16, coords []float64, depth int) (float64, bool) {
+	if v == nil || v.gvar == nil || sf == nil || len(coords) == 0 || depth >= ttMaxDepth || int(gid)+1 >= len(sf.loca) {
+		return 0, false
+	}
+	start := sf.loca[gid]
+	end := sf.loca[gid+1]
+	if end > start && uint64(end) <= uint64(len(sf.glyf)) && end-start >= 10 {
+		raw := sf.glyf[start:end]
+		nc := int(int16(binary.BigEndian.Uint16(raw[0:2])))
+		if nc > 0 {
+			var budget ttBudget
+			if pts, endPts, err := decodeSimpleGlyph(raw, nc, &budget); err == nil {
+				if d, ok := v.gvar.applySimpleDeltas(gid, pts, endPts, coords); ok {
+					return d, true
+				}
+			}
+			return 0, false
+		}
+		if nc < 0 {
+			if metricGID, hasUMM := findCompositeMetricsGID(sf.glyf, sf.loca, gid, depth); hasUMM && metricGID != gid {
+				subDelta, _ := v.advanceDeltaNoHVAR(sf, metricGID, coords, depth+1)
+				baseAdv, ok1 := sf.advance(gid)
+				subAdv, ok2 := sf.advance(metricGID)
+				if ok1 && ok2 {
+					return (subAdv - baseAdv) + subDelta, true
+				}
+				return subDelta, true
+			}
+			compCnt := len(collectCompositeComponentGIDs(sf.glyf, sf.loca, gid))
+			if _, d, ok := v.gvar.compositeDeltas(gid, compCnt, coords); ok {
+				return d, true
+			}
+			return 0, false
+		}
+	}
+	if _, d, ok := v.gvar.compositeDeltas(gid, 0, coords); ok {
+		return d, true
+	}
+	return 0, false
 }
 
 // lsbDelta 查询HVAR表中指定字形在当前归一化坐标下的左侧边距增量
@@ -1364,6 +1438,57 @@ func (v *sfntVariation) lsbDelta(gid uint16, coords []float64) (float64, bool) {
 		return 0, false
 	}
 	return math.Round(d), true
+}
+
+// lsbDeltaForGlyph 查询指定字形的左侧边距增量（优先HVAR.lsbMap，无HVAR时对带USE_MY_METRICS的复合字形采用子组件度量）
+// 入参: sf SFNT表视图, gid 目标字形编号, coords 当前归一化轴坐标切片
+// 返回: float64 设计单位左侧边距增量, bool 是否命中显式LSB增量
+func (v *sfntVariation) lsbDeltaForGlyph(sf *sfntFace, gid uint16, coords []float64) (float64, bool) {
+	if v == nil || len(coords) == 0 {
+		return 0, false
+	}
+	if v.hvar != nil {
+		return v.lsbDelta(gid, coords)
+	}
+	if v.gvar == nil || sf == nil {
+		return 0, false
+	}
+	metricGID, hasUMM := findCompositeMetricsGID(sf.glyf, sf.loca, gid, 0)
+	if !hasUMM || metricGID == gid {
+		return 0, false
+	}
+	subDelta := v.gvarGlyphLSBDelta(sf, metricGID, coords)
+	baseLSB, ok1 := sf.lsb(gid)
+	subLSB, ok2 := sf.lsb(metricGID)
+	if ok1 && ok2 {
+		return math.Round((subLSB - baseLSB) + subDelta), true
+	}
+	return math.Round(subDelta), true
+}
+
+// gvarGlyphLSBDelta 在无HVAR表时按gvar插值前后轮廓最小X偏移计算字形的左侧边距变化量
+// 入参: sf SFNT表视图, gid 目标字形编号, coords 当前归一化轴坐标切片
+// 返回: float64 设计单位左侧边距变化量
+func (v *sfntVariation) gvarGlyphLSBDelta(sf *sfntFace, gid uint16, coords []float64) float64 {
+	if v == nil || v.gvar == nil || sf == nil || len(coords) == 0 || int(gid)+1 >= len(sf.loca) {
+		return 0
+	}
+	origXMin, _, _, _, okOrig := sf.glyphBBox(gid)
+	if !okOrig {
+		return -math.Round(v.gvar.glyphLSBShift(sf.glyf, sf.loca, gid, coords))
+	}
+	var budget ttBudget
+	pts, _, err := sf.decodeGlyphPoints(gid, [6]float64{1, 0, 0, 1, 0, 0}, 0, &budget, v, coords)
+	if err != nil || len(pts) == 0 {
+		return 0
+	}
+	minX := pts[0].x
+	for _, p := range pts[1:] {
+		if p.x < minX {
+			minX = p.x
+		}
+	}
+	return math.Round(minX) - float64(origXMin)
 }
 
 // hasAxis 判断可变字体是否定义了指定4字符标签的设计轴

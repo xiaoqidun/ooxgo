@@ -144,18 +144,19 @@ type cffFontDictEntry struct {
 
 // cffProgram 保存解析后的CFF 1.0或CFF2字形程序及映射表
 type cffProgram struct {
-	name        string
-	cid         bool
-	isCFF2      bool
-	fontMatrix  [6]float64
-	charStrings [][]byte
-	globalSubrs [][]byte
-	private     cffPrivate
-	fontDicts   []cffFontDictEntry
-	fdSelect    []uint16
-	vstore      *itemVariationStore
-	nameToGID   map[string]uint16
-	cidToGID    map[uint16]uint16
+	name         string
+	cid          bool
+	isCFF2       bool
+	hasTopMatrix bool
+	fontMatrix   [6]float64
+	charStrings  [][]byte
+	globalSubrs  [][]byte
+	private      cffPrivate
+	fontDicts    []cffFontDictEntry
+	fdSelect     []uint16
+	vstore       *itemVariationStore
+	nameToGID    map[string]uint16
+	cidToGID     map[uint16]uint16
 }
 
 // cffOutlineRecorder 记录CFF2执行产生的原始设计空间轮廓并直接编码为静态CFF2 CharString字节流
@@ -208,9 +209,18 @@ func parseBareCFFFace(data []byte) (*Face, error) {
 	if mat == ([6]float64{}) {
 		mat = [6]float64{0.001, 0, 0, 0.001, 0, 0}
 	}
+	upmMat := mat
+	if prog.cid && !prog.hasTopMatrix {
+		for _, entry := range prog.fontDicts {
+			if entry.hasMat {
+				upmMat = entry.matrix
+				break
+			}
+		}
+	}
 	upm := 1000.0
-	if mat[0] > 0 {
-		upm = math.Round(1.0 / mat[0])
+	if upmMat[0] > 0 {
+		upm = math.Round(1.0 / upmMat[0])
 		if upm <= 0 {
 			upm = 1000
 		}
@@ -292,6 +302,7 @@ func parseCFFProgram(data []byte) (*cffProgram, error) {
 		for i := 0; i < 6; i++ {
 			prog.fontMatrix[i] = mat[i]
 		}
+		prog.hasTopMatrix = true
 	}
 	_, prog.cid = topDict[1230]
 	charsetOff := 0
@@ -415,6 +426,7 @@ func parseCFF2Program(data []byte, unitsPerEm uint16) (*cffProgram, error) {
 		for i := 0; i < 6; i++ {
 			prog.fontMatrix[i] = mat[i]
 		}
+		prog.hasTopMatrix = true
 	}
 	if vsOff, ok := cffDictInt(topDict, 24); ok && vsOff > 0 && len(data) > 2 && vsOff < len(data)-2 {
 		vsLen := int(binary.BigEndian.Uint16(data[vsOff : vsOff+2]))
@@ -449,7 +461,11 @@ func parseCFF2Program(data []byte, unitsPerEm uint16) (*cffProgram, error) {
 	} else if len(prog.fontDicts) == 1 {
 		prog.private = prog.fontDicts[0].private
 		if prog.fontDicts[0].hasMat {
-			prog.fontMatrix = mulAffine(prog.fontMatrix, prog.fontDicts[0].matrix)
+			if prog.hasTopMatrix {
+				prog.fontMatrix = mulAffine(prog.fontMatrix, prog.fontDicts[0].matrix)
+			} else {
+				prog.fontMatrix = prog.fontDicts[0].matrix
+			}
 		}
 		prog.cid = false
 	}
@@ -972,7 +988,11 @@ func (p *cffProgram) privateForGID(gid uint16, baseMat [6]float64) (cffPrivate, 
 			entry := p.fontDicts[fd]
 			mat := baseMat
 			if entry.hasMat {
-				mat = mulAffine(baseMat, entry.matrix)
+				if p.hasTopMatrix {
+					mat = mulAffine(baseMat, entry.matrix)
+				} else {
+					mat = entry.matrix
+				}
 			}
 			return entry.private, mat
 		}
@@ -980,25 +1000,25 @@ func (p *cffProgram) privateForGID(gid uint16, baseMat [6]float64) (cffPrivate, 
 	return p.private, baseMat
 }
 
-// advance 通过执行Type2宽度前缀取得CFF字形水平宽度
-// 入参: gid 字形编号
-// 返回: float64 字形水平宽度（设计单位）, bool 字形是否存在
-func (p *cffProgram) advance(gid uint16) (float64, bool) {
+// advance 通过执行Type2宽度前缀取得CFF字形水平宽度及有效水平缩放系数
+// 入参: gid 字形编号, baseMat 基准2x3字体矩阵
+// 返回: float64 字形水平宽度（设计单位）, float64 有效水平矩阵缩放系数, bool 字形是否存在
+func (p *cffProgram) advance(gid uint16, baseMat [6]float64) (float64, float64, bool) {
 	if int(gid) >= len(p.charStrings) {
-		return 0, false
+		return 0, 0, false
 	}
-	priv, _ := p.privateForGID(gid, p.fontMatrix)
+	priv, mat := p.privateForGID(gid, baseMat)
 	vm := type2VM{
 		prog:        p,
 		localSubrs:  priv.localSubrs,
 		globalSubrs: p.globalSubrs,
-		mat:         p.fontMatrix,
+		mat:         mat,
 		width:       priv.defaultWidth,
 		nominal:     priv.nominalWidth,
 		widthOnly:   true,
 	}
 	_, _ = vm.exec(p.charStrings[gid], 0)
-	return vm.width, true
+	return vm.width, mat[0], true
 }
 
 // outlineWithVariation 执行Type2或CFF2 Charstring并在提供轴坐标时对CFF2应用blend变体插值

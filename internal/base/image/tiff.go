@@ -21,80 +21,206 @@ import (
 	"encoding/binary"
 	"fmt"
 	stdimg "image"
+	"image/color"
+	"image/jpeg"
 	"io"
 	"math"
 	"math/bits"
 	"slices"
+	"sync"
 )
 
 // TIFF压缩算法、色彩空间、预测器、Tag编号与IFD防护上限常量
 const (
-	tiffCompNone           = 1
-	tiffCompLZW            = 5
-	tiffCompDeflate        = 8
-	tiffCompOldDeflate     = 32946
-	tiffCompPackBits       = 32773
-	tiffPhotoWhiteIsZero   = 0
-	tiffPhotoBlackIsZero   = 1
-	tiffPhotoRGB           = 2
-	tiffPhotoPalette       = 3
-	tiffPhotoCMYK          = 5
-	tiffPlanarChunky       = 1
-	tiffPlanarSeparate     = 2
-	tiffPredNone           = 1
-	tiffPredHorizontal     = 2
-	tiffTagSubfileType     = 254
-	tiffTagImageWidth      = 256
-	tiffTagImageLength     = 257
-	tiffTagBitsPerSample   = 258
-	tiffTagCompression     = 259
-	tiffTagPhotometric     = 262
-	tiffTagFillOrder       = 266
-	tiffTagStripOffsets    = 273
-	tiffTagOrientation     = 274
-	tiffTagSamplesPerPix   = 277
-	tiffTagRowsPerStrip    = 278
-	tiffTagStripCounts     = 279
-	tiffTagXResolution     = 282
-	tiffTagYResolution     = 283
-	tiffTagPlanarConfig    = 284
-	tiffTagResUnit         = 296
-	tiffTagPredictor       = 317
-	tiffTagColorMap        = 320
-	tiffTagTileWidth       = 322
-	tiffTagTileLength      = 323
-	tiffTagTileOffsets     = 324
-	tiffTagTileCounts      = 325
-	tiffTagExtraSamples    = 338
-	maxTIFFIFDCount        = 1024
-	maxTIFFEntryCount      = 65536
-	maxTIFFTotalEntries    = 65536
-	maxTIFFColorMapEntries = 196608
-	maxTIFFArrayElems      = 1 << 20
-	maxTIFFTotalArrayElems = 2 << 20
-	maxTIFFSamplesPerPix   = 64
-	maxTIFFTilePixels      = uint64(16) << 20
-	maxTIFFTileBytes       = uint64(64) << 20
+	tiffCompNone               = 1
+	tiffCompCCITTRLE           = 2
+	tiffCompCCITTGroup3        = 3
+	tiffCompCCITTGroup4        = 4
+	tiffCompLZW                = 5
+	tiffCompJPEG               = 7
+	tiffCompDeflate            = 8
+	tiffCompOldDeflate         = 32946
+	tiffCompPackBits           = 32773
+	tiffPhotoWhiteIsZero       = 0
+	tiffPhotoBlackIsZero       = 1
+	tiffPhotoRGB               = 2
+	tiffPhotoPalette           = 3
+	tiffPhotoCMYK              = 5
+	tiffPhotoYCbCr             = 6
+	tiffPlanarChunky           = 1
+	tiffPlanarSeparate         = 2
+	tiffPredNone               = 1
+	tiffPredHorizontal         = 2
+	tiffTagSubfileType         = 254
+	tiffTagImageWidth          = 256
+	tiffTagImageLength         = 257
+	tiffTagBitsPerSample       = 258
+	tiffTagCompression         = 259
+	tiffTagPhotometric         = 262
+	tiffTagFillOrder           = 266
+	tiffTagStripOffsets        = 273
+	tiffTagOrientation         = 274
+	tiffTagSamplesPerPix       = 277
+	tiffTagRowsPerStrip        = 278
+	tiffTagStripCounts         = 279
+	tiffTagXResolution         = 282
+	tiffTagYResolution         = 283
+	tiffTagPlanarConfig        = 284
+	tiffTagT4Options           = 292
+	tiffTagT6Options           = 293
+	tiffTagResUnit             = 296
+	tiffTagPredictor           = 317
+	tiffTagColorMap            = 320
+	tiffTagTileWidth           = 322
+	tiffTagTileLength          = 323
+	tiffTagTileOffsets         = 324
+	tiffTagTileCounts          = 325
+	tiffTagExtraSamples        = 338
+	tiffTagJPEGTables          = 347
+	tiffTagYCbCrCoeffs         = 529
+	tiffTagYCbCrSubSampling    = 530
+	tiffTagYCbCrPositioning    = 531
+	tiffTagReferenceBlackWhite = 532
+	ccittSymInternal           = -1
+	ccittSymZeroPrefix         = -2
+	ccittSymEOL                = -3
+	ccittSymEOF                = -4
+	ccittModePass              = 0
+	ccittModeHoriz             = 1
+	ccittModeV0                = 2
+	ccittModeVR1               = 3
+	ccittModeVR2               = 4
+	ccittModeVR3               = 5
+	ccittModeVL1               = 6
+	ccittModeVL2               = 7
+	ccittModeVL3               = 8
+	maxTIFFIFDCount            = 1024
+	maxTIFFEntryCount          = 65536
+	maxTIFFTotalEntries        = 65536
+	maxTIFFColorMapEntries     = 196608
+	maxTIFFArrayElems          = 1 << 20
+	maxTIFFTotalArrayElems     = 2 << 20
+	maxTIFFSamplesPerPix       = 64
+	maxTIFFTilePixels          = uint64(16) << 20
+	maxTIFFTileBytes           = uint64(64) << 20
 )
 
-// tiffFieldTypeSize 定义TIFF标准字段类型对应的单元素字节长度
-var tiffFieldTypeSize = [19]uint64{
-	1:  1,
-	2:  1,
-	3:  2,
-	4:  4,
-	5:  8,
-	6:  1,
-	7:  1,
-	8:  2,
-	9:  4,
-	10: 8,
-	11: 4,
-	12: 8,
-	13: 4,
-	16: 8,
-	17: 8,
-	18: 8,
+// tiffFieldTypeSize与CCITT霍夫曼解码树表定义
+var (
+	tiffFieldTypeSize = [19]uint64{
+		1:  1,
+		2:  1,
+		3:  2,
+		4:  4,
+		5:  8,
+		6:  1,
+		7:  1,
+		8:  2,
+		9:  4,
+		10: 8,
+		11: 4,
+		12: 8,
+		13: 4,
+		16: 8,
+		17: 8,
+		18: 8,
+	}
+	ccittTablesOnce sync.Once
+	ccittWhiteTree  []ccittHuffNode
+	ccittBlackTree  []ccittHuffNode
+	ccittModeTree   []ccittHuffNode
+	ccittWhiteCodes = []ccittCodeSpec{
+		{0, "00110101"}, {1, "000111"}, {2, "0111"}, {3, "1000"},
+		{4, "1011"}, {5, "1100"}, {6, "1110"}, {7, "1111"},
+		{8, "10011"}, {9, "10100"}, {10, "00111"}, {11, "01000"},
+		{12, "001000"}, {13, "000011"}, {14, "110100"}, {15, "110101"},
+		{16, "101010"}, {17, "101011"}, {18, "0100111"}, {19, "0001100"},
+		{20, "0001000"}, {21, "0010111"}, {22, "0000011"}, {23, "0000100"},
+		{24, "0101000"}, {25, "0101011"}, {26, "0010011"}, {27, "0100100"},
+		{28, "0011000"}, {29, "00000010"}, {30, "00000011"}, {31, "00011010"},
+		{32, "00011011"}, {33, "00010010"}, {34, "00010011"}, {35, "00010100"},
+		{36, "00010101"}, {37, "00010110"}, {38, "00010111"}, {39, "00101000"},
+		{40, "00101001"}, {41, "00101010"}, {42, "00101011"}, {43, "00101100"},
+		{44, "00101101"}, {45, "00000100"}, {46, "00000101"}, {47, "00001010"},
+		{48, "00001011"}, {49, "01010010"}, {50, "01010011"}, {51, "01010100"},
+		{52, "01010101"}, {53, "00100100"}, {54, "00100101"}, {55, "01011000"},
+		{56, "01011001"}, {57, "01011010"}, {58, "01011011"}, {59, "01001010"},
+		{60, "01001011"}, {61, "00110010"}, {62, "00110011"}, {63, "00110100"},
+		{64, "11011"}, {128, "10010"}, {192, "010111"}, {256, "0110111"},
+		{320, "00110110"}, {384, "00110111"}, {448, "01100100"}, {512, "01100101"},
+		{576, "01101000"}, {640, "01100111"}, {704, "011001100"}, {768, "011001101"},
+		{832, "011010010"}, {896, "011010011"}, {960, "011010100"}, {1024, "011010101"},
+		{1088, "011010110"}, {1152, "011010111"}, {1216, "011011000"}, {1280, "011011001"},
+		{1344, "011011010"}, {1408, "011011011"}, {1472, "010011000"}, {1536, "010011001"},
+		{1600, "010011010"}, {1664, "011000"}, {1728, "010011011"},
+		{1792, "00000001000"}, {1856, "00000001100"}, {1920, "00000001101"},
+		{1984, "000000010010"}, {2048, "000000010011"}, {2112, "000000010100"},
+		{2176, "000000010101"}, {2240, "000000010110"}, {2304, "000000010111"},
+		{2368, "000000011100"}, {2432, "000000011101"}, {2496, "000000011110"},
+		{2560, "000000011111"},
+	}
+	ccittBlackCodes = []ccittCodeSpec{
+		{0, "0000110111"}, {1, "010"}, {2, "11"}, {3, "10"},
+		{4, "011"}, {5, "0011"}, {6, "0010"}, {7, "00011"},
+		{8, "000101"}, {9, "000100"}, {10, "0000100"}, {11, "0000101"},
+		{12, "0000111"}, {13, "00000100"}, {14, "00000111"}, {15, "000011000"},
+		{16, "0000010111"}, {17, "0000011000"}, {18, "0000001000"}, {19, "00001100111"},
+		{20, "00001101000"}, {21, "00001101100"}, {22, "00000110111"}, {23, "00000101000"},
+		{24, "00000010111"}, {25, "00000011000"}, {26, "000011001010"}, {27, "000011001011"},
+		{28, "000011001100"}, {29, "000011001101"}, {30, "000001101000"}, {31, "000001101001"},
+		{32, "000001101010"}, {33, "000001101011"}, {34, "000011010010"}, {35, "000011010011"},
+		{36, "000011010100"}, {37, "000011010101"}, {38, "000011010110"}, {39, "000011010111"},
+		{40, "000001101100"}, {41, "000001101101"}, {42, "000011011010"}, {43, "000011011011"},
+		{44, "000001010100"}, {45, "000001010101"}, {46, "000001010110"}, {47, "000001010111"},
+		{48, "000001100100"}, {49, "000001100101"}, {50, "000001010010"}, {51, "000001010011"},
+		{52, "000000100100"}, {53, "000000110111"}, {54, "000000111000"}, {55, "000000100111"},
+		{56, "000000101000"}, {57, "000001011000"}, {58, "000001011001"}, {59, "000000101011"},
+		{60, "000000101100"}, {61, "000001011010"}, {62, "000001100110"}, {63, "000001100111"},
+		{64, "0000001111"}, {128, "000011001000"}, {192, "000011001001"}, {256, "000001011011"},
+		{320, "000000110011"}, {384, "000000110100"}, {448, "000000110101"}, {512, "0000001101100"},
+		{576, "0000001101101"}, {640, "0000001001010"}, {704, "0000001001011"}, {768, "0000001001100"},
+		{832, "0000001001101"}, {896, "0000001110010"}, {960, "0000001110011"}, {1024, "0000001110100"},
+		{1088, "0000001110101"}, {1152, "0000001110110"}, {1216, "0000001110111"}, {1280, "0000001010010"},
+		{1344, "0000001010011"}, {1408, "0000001010100"}, {1472, "0000001010101"}, {1536, "0000001011010"},
+		{1600, "0000001011011"}, {1664, "0000001100100"}, {1728, "0000001100101"},
+		{1792, "00000001000"}, {1856, "00000001100"}, {1920, "00000001101"},
+		{1984, "000000010010"}, {2048, "000000010011"}, {2112, "000000010100"},
+		{2176, "000000010101"}, {2240, "000000010110"}, {2304, "000000010111"},
+		{2368, "000000011100"}, {2432, "000000011101"}, {2496, "000000011110"},
+		{2560, "000000011111"},
+	}
+	ccittModeCodes = []ccittCodeSpec{
+		{ccittModePass, "0001"},
+		{ccittModeHoriz, "001"},
+		{ccittModeV0, "1"},
+		{ccittModeVR1, "011"},
+		{ccittModeVR2, "000011"},
+		{ccittModeVR3, "0000011"},
+		{ccittModeVL1, "010"},
+		{ccittModeVL2, "000010"},
+		{ccittModeVL3, "0000010"},
+	}
+)
+
+// ccittCodeSpec 描述单个ITU-T T.4/T.6霍夫曼码字与数值对
+type ccittCodeSpec struct {
+	val  int16
+	bits string
+}
+
+// ccittHuffNode 表示CCITT霍夫曼解码二叉树节点
+type ccittHuffNode struct {
+	child [2]int16
+	val   int16
+}
+
+// ccittBitReader 实现支持MSB-first与FillOrder=2 LSB-first的CCITT位流读取器
+type ccittBitReader struct {
+	data     []byte
+	pos      int
+	bitBuf   uint32
+	bitCnt   uint
+	lsbFirst bool
 }
 
 // tiffEntry 表示经典TIFF或BigTIFF目录中的单个Tag条目
@@ -107,31 +233,38 @@ type tiffEntry struct {
 
 // tiffDir 保存解析后的TIFF主图像目录元数据与条带/瓦片布局
 type tiffDir struct {
-	bo            binary.ByteOrder
-	subfileType   uint32
-	width         int
-	height        int
-	bitsPerSample []uint16
-	compression   uint32
-	photometric   uint32
-	fillOrder     uint32
-	orientation   int
-	samplesPerPix int
-	rowsPerStrip  int
-	planarConfig  uint32
-	predictor     uint32
-	extraSamples  []uint16
-	stripOffsets  []uint64
-	stripCounts   []uint64
-	tileWidth     int
-	tileLength    int
-	tileOffsets   []uint64
-	tileCounts    []uint64
-	colorMap      []uint16
-	xRes          float64
-	yRes          float64
-	resUnit       uint16
-	nextIFD       uint64
+	bo              binary.ByteOrder
+	subfileType     uint32
+	width           int
+	height          int
+	bitsPerSample   []uint16
+	compression     uint32
+	photometric     uint32
+	fillOrder       uint32
+	orientation     int
+	samplesPerPix   int
+	rowsPerStrip    int
+	planarConfig    uint32
+	predictor       uint32
+	t4Options       uint32
+	t6Options       uint32
+	extraSamples    []uint16
+	stripOffsets    []uint64
+	stripCounts     []uint64
+	tileWidth       int
+	tileLength      int
+	tileOffsets     []uint64
+	tileCounts      []uint64
+	colorMap        []uint16
+	jpegTables      []byte
+	ycbcrCoeffs     [3]float64
+	hasYCbCrCoeffs  bool
+	ycbcrSubSampleH int
+	ycbcrSubSampleV int
+	xRes            float64
+	yRes            float64
+	resUnit         uint16
+	nextIFD         uint64
 }
 
 // isTIFFData 识别Classic TIFF与BigTIFF字节序及魔数头
@@ -303,6 +436,20 @@ func tiffKnownTagBit(tag uint16) uint32 {
 		return 1 << 21
 	case tiffTagExtraSamples:
 		return 1 << 22
+	case tiffTagT4Options:
+		return 1 << 23
+	case tiffTagT6Options:
+		return 1 << 24
+	case tiffTagJPEGTables:
+		return 1 << 25
+	case tiffTagYCbCrCoeffs:
+		return 1 << 26
+	case tiffTagYCbCrSubSampling:
+		return 1 << 27
+	case tiffTagYCbCrPositioning:
+		return 1 << 28
+	case tiffTagReferenceBlackWhite:
+		return 1 << 29
 	default:
 		return 0
 	}
@@ -350,14 +497,16 @@ func parseTIFFDirAt(data []byte, bo binary.ByteOrder, bigTIFF bool, off uint64, 
 	}
 	*remEntries -= int(count)
 	dir := &tiffDir{
-		bo:            bo,
-		compression:   tiffCompNone,
-		fillOrder:     1,
-		orientation:   1,
-		samplesPerPix: 1,
-		planarConfig:  tiffPlanarChunky,
-		predictor:     tiffPredNone,
-		resUnit:       2,
+		bo:              bo,
+		compression:     tiffCompNone,
+		fillOrder:       1,
+		orientation:     1,
+		samplesPerPix:   1,
+		planarConfig:    tiffPlanarChunky,
+		predictor:       tiffPredNone,
+		ycbcrSubSampleH: 2,
+		ycbcrSubSampleV: 2,
+		resUnit:         2,
 	}
 	var rawRowsPerStrip uint64
 	var seenTags uint32
@@ -500,6 +649,32 @@ func parseTIFFDirAt(data []byte, bo binary.ByteOrder, bigTIFF bool, off uint64, 
 				return nil, err
 			}
 			dir.extraSamples = vals
+		case tiffTagT4Options:
+			if v, ok := tiffReadUint(data, bo, bigTIFF, e); ok {
+				dir.t4Options = uint32(v)
+			}
+		case tiffTagT6Options:
+			if v, ok := tiffReadUint(data, bo, bigTIFF, e); ok {
+				dir.t6Options = uint32(v)
+			}
+		case tiffTagJPEGTables:
+			if raw, ok := tiffEntryBytes(data, bo, bigTIFF, e); ok && len(raw) > 0 {
+				dir.jpegTables = raw
+			}
+		case tiffTagYCbCrCoeffs:
+			if vals, ok := tiffReadRationals(data, bo, bigTIFF, e, 3); ok && len(vals) == 3 && vals[1] > 1e-6 {
+				dir.ycbcrCoeffs = [3]float64{vals[0], vals[1], vals[2]}
+				dir.hasYCbCrCoeffs = true
+			}
+		case tiffTagYCbCrSubSampling:
+			vals, err := tiffReadUint16s(data, bo, bigTIFF, e, 2, remArrayElems)
+			if err != nil {
+				return nil, err
+			}
+			if len(vals) == 2 && (vals[0] == 1 || vals[0] == 2 || vals[0] == 4) && (vals[1] == 1 || vals[1] == 2 || vals[1] == 4) {
+				dir.ycbcrSubSampleH = int(vals[0])
+				dir.ycbcrSubSampleV = int(vals[1])
+			}
 		}
 	}
 	nextOffPos := pos + count*entrySize
@@ -734,6 +909,678 @@ func tiffReadRational(data []byte, bo binary.ByteOrder, bigTIFF bool, e tiffEntr
 		return 0, false
 	}
 	return float64(num) / float64(den), true
+}
+
+// tiffReadRationals 读取TIFF多元素有理数Tag并转换为float64切片
+// 入参: data TIFF原始字节切片, bo 字节序, bigTIFF 是否为BigTIFF格式, e 单个Tag目录项, want 期望读取元素数
+// 返回: []float64 有理数浮点值切片, bool 是否读取成功
+func tiffReadRationals(data []byte, bo binary.ByteOrder, bigTIFF bool, e tiffEntry, want int) ([]float64, bool) {
+	if (e.typ != 5 && e.typ != 10) || int(e.count) < want || want <= 0 {
+		return nil, false
+	}
+	raw, ok := tiffEntryBytes(data, bo, bigTIFF, e)
+	if !ok || len(raw) < want*8 {
+		return nil, false
+	}
+	out := make([]float64, want)
+	for i := 0; i < want; i++ {
+		off := i * 8
+		if e.typ == 10 {
+			num := int32(bo.Uint32(raw[off : off+4]))
+			den := int32(bo.Uint32(raw[off+4 : off+8]))
+			if den == 0 {
+				return nil, false
+			}
+			out[i] = float64(num) / float64(den)
+		} else {
+			num := bo.Uint32(raw[off : off+4])
+			den := bo.Uint32(raw[off+4 : off+8])
+			if den == 0 {
+				return nil, false
+			}
+			out[i] = float64(num) / float64(den)
+		}
+	}
+	return out, true
+}
+
+// isTIFFCCITTCompression 判断TIFF压缩算法编号是否为CCITT传真压缩（RLE/Group3/Group4）
+// 入参: comp TIFF压缩算法编号
+// 返回: bool 是否为CCITT压缩
+func isTIFFCCITTCompression(comp uint32) bool {
+	return comp == tiffCompCCITTRLE || comp == tiffCompCCITTGroup3 || comp == tiffCompCCITTGroup4
+}
+
+// initCCITTTables 按ITU-T T.4/T.6标准构建并缓存白游程、黑游程与二维模式霍夫曼解码树
+func initCCITTTables() {
+	ccittTablesOnce.Do(func() {
+		ccittWhiteTree = buildCCITTHuffTree(ccittWhiteCodes, 8)
+		ccittBlackTree = buildCCITTHuffTree(ccittBlackCodes, 8)
+		ccittModeTree = buildCCITTHuffTree(ccittModeCodes, 7)
+	})
+}
+
+// buildCCITTHuffTree 从码字规格列表构建紧凑CCITT霍夫曼二叉树并挂接全零EOL哨兵分支
+// 入参: specs 码字与值规格切片, zeroPrefixLen 识别EOL/填充零所需连续零前缀长度
+// 返回: []ccittHuffNode 霍夫曼二叉树节点切片
+func buildCCITTHuffTree(specs []ccittCodeSpec, zeroPrefixLen int) []ccittHuffNode {
+	nodes := []ccittHuffNode{{val: ccittSymInternal}}
+	insert := func(bitsStr string, val int16) {
+		cur := 0
+		for i := 0; i < len(bitsStr); i++ {
+			b := int(bitsStr[i] - '0')
+			next := int(nodes[cur].child[b])
+			if next == 0 {
+				next = len(nodes)
+				nodes[cur].child[b] = int16(next)
+				nodes = append(nodes, ccittHuffNode{val: ccittSymInternal})
+			}
+			cur = next
+		}
+		nodes[cur].val = val
+	}
+	for _, sp := range specs {
+		insert(sp.bits, sp.val)
+	}
+	cur := 0
+	for i := 0; i < zeroPrefixLen; i++ {
+		next := int(nodes[cur].child[0])
+		if next == 0 {
+			next = len(nodes)
+			nodes[cur].child[0] = int16(next)
+			nodes = append(nodes, ccittHuffNode{val: ccittSymInternal})
+		}
+		cur = next
+	}
+	nodes[cur].val = ccittSymZeroPrefix
+	return nodes
+}
+
+// decodeCCITTRun 从位流解码单个ITU-T T.4一维白或黑游程长度（自动累加Make-Up码）
+// 入参: br CCITT位流读取器, tree 白或黑霍夫曼解码树
+// 返回: int 解码得到的游程像素长度或EOL/EOF哨兵值, error 非法码字错误
+func decodeCCITTRun(br *ccittBitReader, tree []ccittHuffNode) (int, error) {
+	total := 0
+	for {
+		sym, err := br.decodeSymbol(tree, 8)
+		if err != nil {
+			return 0, err
+		}
+		if sym == ccittSymEOL || sym == ccittSymEOF {
+			if total == 0 {
+				return int(sym), nil
+			}
+			return total, nil
+		}
+		total += int(sym)
+		if sym < 64 {
+			return total, nil
+		}
+	}
+}
+
+// decodeCCITT1DLine 解码单行ITU-T T.4一维黑白交替游程至当前行像素缓冲区
+// 入参: br CCITT位流读取器, cur 目标行像素缓冲区（0=白，1=黑）, width 行像素宽度
+// 返回: bool 是否由行内EOL提前终止, bool 是否到达流末尾, error 非法码字错误
+func decodeCCITT1DLine(br *ccittBitReader, cur []byte, width int) (bool, bool, error) {
+	clear(cur)
+	x := 0
+	color := byte(0)
+	for x < width {
+		tree := ccittWhiteTree
+		if color == 1 {
+			tree = ccittBlackTree
+		}
+		run, err := decodeCCITTRun(br, tree)
+		if err != nil {
+			return false, false, err
+		}
+		if run == ccittSymEOL {
+			return true, false, nil
+		}
+		if run == ccittSymEOF {
+			return false, true, nil
+		}
+		end := x + run
+		if end > width {
+			end = width
+		}
+		if color == 1 {
+			for i := x; i < end; i++ {
+				cur[i] = 1
+			}
+		}
+		x = end
+		color ^= 1
+	}
+	return false, false, nil
+}
+
+// ccittFindB1 在参考行上查找严格位于a0右侧且颜色与curColor相反的跳变起点b1
+// 入参: ref 参考行像素切片, a0 当前编码基准下标（行首为-1）, width 行像素宽度, curColor 当前像素颜色（0或1）
+// 返回: int 跳变点b1下标（越界返回width）
+func ccittFindB1(ref []byte, a0, width int, curColor byte) int {
+	pos := a0 + 1
+	if a0 >= 0 && pos < width && ref[a0] != curColor {
+		for pos < width && ref[pos] != curColor {
+			pos++
+		}
+	}
+	for pos < width && ref[pos] == curColor {
+		pos++
+	}
+	return pos
+}
+
+// ccittFindB2 在参考行上查找b1右侧下一个颜色跳变点b2
+// 入参: ref 参考行像素切片, b1 参考跳变点下标, width 行像素宽度
+// 返回: int 下一个跳变点b2下标（越界返回width）
+func ccittFindB2(ref []byte, b1, width int) int {
+	if b1 >= width {
+		return width
+	}
+	c := ref[b1]
+	pos := b1 + 1
+	for pos < width && ref[pos] == c {
+		pos++
+	}
+	return pos
+}
+
+// decodeCCITT2DLine 按ITU-T T.4/T.6二维编码规则结合参考行解码单行像素
+// 入参: br CCITT位流读取器, ref 上一行参考像素切片, cur 目标行像素缓冲区, width 行像素宽度
+// 返回: bool 是否遇到EOL/EOFB提前终止, bool 是否到达流末尾, error 非法模式或越界错误
+func decodeCCITT2DLine(br *ccittBitReader, ref, cur []byte, width int) (bool, bool, error) {
+	clear(cur)
+	a0 := -1
+	curColor := byte(0)
+	for a0 < width {
+		mode, err := br.decodeSymbol(ccittModeTree, 7)
+		if err != nil {
+			return false, false, err
+		}
+		if mode == ccittSymEOL {
+			return true, false, nil
+		}
+		if mode == ccittSymEOF {
+			return false, true, nil
+		}
+		start := a0
+		if start < 0 {
+			start = 0
+		}
+		switch mode {
+		case ccittModePass:
+			b1 := ccittFindB1(ref, a0, width, curColor)
+			b2 := ccittFindB2(ref, b1, width)
+			if b2 < start {
+				return false, false, fmt.Errorf("invalid ccitt pass mode position")
+			}
+			if curColor == 1 {
+				for i := start; i < b2; i++ {
+					cur[i] = 1
+				}
+			}
+			a0 = b2
+		case ccittModeHoriz:
+			t1, t2 := ccittWhiteTree, ccittBlackTree
+			if curColor == 1 {
+				t1, t2 = ccittBlackTree, ccittWhiteTree
+			}
+			r1, err := decodeCCITTRun(br, t1)
+			if err != nil {
+				return false, false, err
+			}
+			if r1 == ccittSymEOL {
+				return true, false, nil
+			}
+			if r1 == ccittSymEOF {
+				return false, true, nil
+			}
+			r2, err := decodeCCITTRun(br, t2)
+			if err != nil {
+				return false, false, err
+			}
+			if r2 == ccittSymEOL {
+				return true, false, nil
+			}
+			if r2 == ccittSymEOF {
+				return false, true, nil
+			}
+			e1 := start + r1
+			if e1 > width {
+				e1 = width
+			}
+			if curColor == 1 {
+				for i := start; i < e1; i++ {
+					cur[i] = 1
+				}
+			}
+			e2 := e1 + r2
+			if e2 > width {
+				e2 = width
+			}
+			if curColor == 0 {
+				for i := e1; i < e2; i++ {
+					cur[i] = 1
+				}
+			}
+			a0 = e2
+		default:
+			var delta int
+			switch mode {
+			case ccittModeV0:
+				delta = 0
+			case ccittModeVR1:
+				delta = 1
+			case ccittModeVR2:
+				delta = 2
+			case ccittModeVR3:
+				delta = 3
+			case ccittModeVL1:
+				delta = -1
+			case ccittModeVL2:
+				delta = -2
+			case ccittModeVL3:
+				delta = -3
+			default:
+				return false, false, fmt.Errorf("invalid ccitt 2d mode %d", mode)
+			}
+			b1 := ccittFindB1(ref, a0, width, curColor)
+			a1 := b1 + delta
+			if a1 < start || a1 > width {
+				return false, false, fmt.Errorf("invalid ccitt vertical position %d", a1)
+			}
+			if curColor == 1 {
+				for i := start; i < a1; i++ {
+					cur[i] = 1
+				}
+			}
+			a0 = a1
+			curColor ^= 1
+		}
+	}
+	return false, false, nil
+}
+
+// packCCITTLineToMSB 将单行0/1像素切片按MSB-first打包写入1bpp行缓冲
+// 入参: cur 单行0/1像素切片, dst 目标1bpp行缓冲切片
+func packCCITTLineToMSB(cur, dst []byte) {
+	for x, v := range cur {
+		if v != 0 {
+			dst[x>>3] |= 1 << uint(7-(x&7))
+		}
+	}
+}
+
+// decodeTIFFCCITT 解码TIFF Compression 2(RLE)、3(Group 3 T.4 1D/2D)与4(Group 4 T.6 2D)传真位流为MSB-first 1bpp像素缓冲
+// 入参: comp TIFF压缩算法编号(2/3/4), src 压缩载荷字节切片, width 块像素宽度, height 块像素高度, t4Opts T4Options标志位, t6Opts T6Options标志位, lsbFirst 是否FillOrder=2低位优先
+// 返回: []byte 解码后的MSB-first 1bpp字节切片, error 格式或解码错误
+func decodeTIFFCCITT(comp uint32, src []byte, width, height int, t4Opts, t6Opts uint32, lsbFirst bool) ([]byte, error) {
+	if width <= 0 || height <= 0 {
+		return nil, fmt.Errorf("invalid ccitt dimensions")
+	}
+	if (comp == tiffCompCCITTGroup3 && t4Opts&2 != 0) || (comp == tiffCompCCITTGroup4 && t6Opts&2 != 0) {
+		return nil, fmt.Errorf("unsupported ccitt uncompressed mode")
+	}
+	initCCITTTables()
+	rowBytes := (width + 7) / 8
+	out := make([]byte, rowBytes*height)
+	ref := make([]byte, width)
+	cur := make([]byte, width)
+	br := &ccittBitReader{data: src, lsbFirst: lsbFirst}
+	switch comp {
+	case tiffCompCCITTRLE:
+		for y := 0; y < height; y++ {
+			_, hitEOF, err := decodeCCITT1DLine(br, cur, width)
+			if err != nil {
+				return nil, err
+			}
+			packCCITTLineToMSB(cur, out[y*rowBytes:(y+1)*rowBytes])
+			if hitEOF {
+				break
+			}
+			br.alignByte()
+		}
+	case tiffCompCCITTGroup3:
+		is2D := t4Opts&1 != 0
+		hasLeadEOL, leadEOF := br.consumeOptionalEOL()
+		if leadEOF {
+			return out, nil
+		}
+		rowIs1D := true
+		if hasLeadEOL && is2D {
+			tag, ok := br.readBit()
+			if !ok {
+				return out, nil
+			}
+			rowIs1D = tag == 1
+		}
+		for y := 0; y < height; y++ {
+			var hitEOL, hitEOF bool
+			var err error
+			if !is2D || rowIs1D {
+				hitEOL, hitEOF, err = decodeCCITT1DLine(br, cur, width)
+			} else {
+				hitEOL, hitEOF, err = decodeCCITT2DLine(br, ref, cur, width)
+			}
+			if err != nil {
+				return nil, err
+			}
+			packCCITTLineToMSB(cur, out[y*rowBytes:(y+1)*rowBytes])
+			ref, cur = cur, ref
+			if hitEOF || y == height-1 {
+				break
+			}
+			if !hitEOL {
+				foundEOL, eof := br.seekNextEOL()
+				if eof || !foundEOL {
+					break
+				}
+			}
+			if is2D {
+				tag, ok := br.readBit()
+				if !ok {
+					break
+				}
+				rowIs1D = tag == 1
+			}
+		}
+	case tiffCompCCITTGroup4:
+		for y := 0; y < height; y++ {
+			hitEOL, hitEOF, err := decodeCCITT2DLine(br, ref, cur, width)
+			if err != nil {
+				return nil, err
+			}
+			if hitEOL {
+				break
+			}
+			packCCITTLineToMSB(cur, out[y*rowBytes:(y+1)*rowBytes])
+			ref, cur = cur, ref
+			if hitEOF {
+				break
+			}
+		}
+	default:
+		return nil, fmt.Errorf("unsupported ccitt compression %d", comp)
+	}
+	return out, nil
+}
+
+// mergeTIFFJPEGStream 合并TIFF JPEGTables(Tag 347)与条带或瓦片缩略JPEG载荷为完整可解码JPEG字节流
+// 入参: tables JPEGTables原始字节切片（可为空）, src 条带或瓦片JPEG载荷
+// 返回: []byte 合并后的完整JPEG字节流
+func mergeTIFFJPEGStream(tables, src []byte) []byte {
+	if len(tables) < 2 || len(src) < 2 || src[0] != 0xFF || src[1] != 0xD8 {
+		return src
+	}
+	tEnd := len(tables)
+	if tEnd >= 2 && tables[tEnd-2] == 0xFF && tables[tEnd-1] == 0xD9 {
+		tEnd -= 2
+	}
+	hasSOI := tEnd >= 2 && tables[0] == 0xFF && tables[1] == 0xD8
+	extra := 0
+	if !hasSOI {
+		extra = 2
+	}
+	merged := make([]byte, 0, extra+tEnd+len(src)-2)
+	if !hasSOI {
+		merged = append(merged, 0xFF, 0xD8)
+	}
+	merged = append(merged, tables[:tEnd]...)
+	merged = append(merged, src[2:]...)
+	return merged
+}
+
+// decodeTIFFJPEGChunk 解码JPEG-in-TIFF(Compression 7)条带或瓦片为标准8位交错像素字节
+// 入参: dir 已解析的TIFF图像目录, src 压缩JPEG载荷切片, chunkW 块像素宽度, chunkH 块像素高度, samplesPerPlane 单平面每像素通道数
+// 返回: []byte 解码后的8位像素缓冲, error JPEG解码错误
+func decodeTIFFJPEGChunk(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerPlane int) ([]byte, error) {
+	if chunkW <= 0 || chunkH <= 0 || samplesPerPlane <= 0 {
+		return nil, fmt.Errorf("invalid tiff jpeg chunk dimensions")
+	}
+	stream := mergeTIFFJPEGStream(dir.jpegTables, src)
+	img, err := jpeg.Decode(bytes.NewReader(stream))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, chunkW*chunkH*samplesPerPlane)
+	b := img.Bounds()
+	copyW := min(chunkW, b.Dx())
+	copyH := min(chunkH, b.Dy())
+	rowStride := chunkW * samplesPerPlane
+	switch samplesPerPlane {
+	case 1:
+		if g, ok := img.(*stdimg.Gray); ok {
+			for y := 0; y < copyH; y++ {
+				srcOff := y * g.Stride
+				copy(out[y*rowStride:y*rowStride+copyW], g.Pix[srcOff:srcOff+copyW])
+			}
+			return out, nil
+		}
+		for y := 0; y < copyH; y++ {
+			dstRow := out[y*rowStride:]
+			for x := 0; x < copyW; x++ {
+				gc := color.GrayModel.Convert(img.At(b.Min.X+x, b.Min.Y+y)).(color.Gray)
+				dstRow[x] = gc.Y
+			}
+		}
+		return out, nil
+	case 4:
+		if dir.photometric == tiffPhotoCMYK {
+			if cm, ok := img.(*stdimg.CMYK); ok {
+				for y := 0; y < copyH; y++ {
+					srcOff := y * cm.Stride
+					copy(out[y*rowStride:y*rowStride+copyW*4], cm.Pix[srcOff:srcOff+copyW*4])
+				}
+				return out, nil
+			}
+		}
+		for y := 0; y < copyH; y++ {
+			dstRow := out[y*rowStride:]
+			for x := 0; x < copyW; x++ {
+				r, g, bl, a := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
+				o := x * 4
+				dstRow[o], dstRow[o+1], dstRow[o+2], dstRow[o+3] = uint8(r>>8), uint8(g>>8), uint8(bl>>8), uint8(a>>8)
+			}
+		}
+		return out, nil
+	default:
+		if yc, ok := img.(*stdimg.YCbCr); ok {
+			for y := 0; y < copyH; y++ {
+				dstRow := out[y*rowStride:]
+				sy := b.Min.Y + y
+				for x := 0; x < copyW; x++ {
+					sx := b.Min.X + x
+					yi := yc.YOffset(sx, sy)
+					ci := yc.COffset(sx, sy)
+					var r, g, bl uint8
+					if dir.hasYCbCrCoeffs {
+						r, g, bl = tiffYCbCrToRGB(yc.Y[yi], yc.Cb[ci], yc.Cr[ci], dir.ycbcrCoeffs)
+					} else {
+						r, g, bl = color.YCbCrToRGB(yc.Y[yi], yc.Cb[ci], yc.Cr[ci])
+					}
+					o := x * samplesPerPlane
+					dstRow[o], dstRow[o+1], dstRow[o+2] = r, g, bl
+					if samplesPerPlane >= 4 {
+						dstRow[o+3] = 255
+					}
+				}
+			}
+			return out, nil
+		}
+		if rgba, ok := img.(*stdimg.RGBA); ok {
+			for y := 0; y < copyH; y++ {
+				srcRow := rgba.Pix[y*rgba.Stride:]
+				dstRow := out[y*rowStride:]
+				for x := 0; x < copyW; x++ {
+					so := x * 4
+					do := x * samplesPerPlane
+					dstRow[do], dstRow[do+1], dstRow[do+2] = srcRow[so], srcRow[so+1], srcRow[so+2]
+					if samplesPerPlane >= 4 {
+						dstRow[do+3] = srcRow[so+3]
+					}
+				}
+			}
+			return out, nil
+		}
+		for y := 0; y < copyH; y++ {
+			dstRow := out[y*rowStride:]
+			for x := 0; x < copyW; x++ {
+				r, g, bl, a := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
+				do := x * samplesPerPlane
+				dstRow[do], dstRow[do+1], dstRow[do+2] = uint8(r>>8), uint8(g>>8), uint8(bl>>8)
+				if samplesPerPlane >= 4 {
+					dstRow[do+3] = uint8(a >> 8)
+				}
+			}
+		}
+		return out, nil
+	}
+}
+
+// tiffYCbCrToRGB 按TIFF YCbCrCoefficients(或BT.601默认系数)将单像素8位YCbCr转换为sRGB
+// 入参: yv 亮度分量, cb 蓝色色差分量, cr 红色色差分量, coeffs 亮度系数三元组(LumaRed,LumaGreen,LumaBlue)
+// 返回: uint8 红色通道, uint8 绿色通道, uint8 蓝色通道
+func tiffYCbCrToRGB(yv, cb, cr uint8, coeffs [3]float64) (uint8, uint8, uint8) {
+	lr, lg, lb := coeffs[0], coeffs[1], coeffs[2]
+	if lg <= 1e-6 {
+		lr, lg, lb = 0.299, 0.587, 0.114
+	}
+	yf := float64(yv)
+	cbf := float64(cb) - 128.0
+	crf := float64(cr) - 128.0
+	rf := yf + (2.0-2.0*lr)*crf
+	bf := yf + (2.0-2.0*lb)*cbf
+	gf := (yf - lb*bf - lr*rf) / lg
+	clamp := func(v float64) uint8 {
+		if v <= 0 {
+			return 0
+		}
+		if v >= 255 {
+			return 255
+		}
+		return uint8(math.Round(v))
+	}
+	return clamp(rf), clamp(gf), clamp(bf)
+}
+
+// unpackTIFFYCbCrChunky 将TIFF 6.0 Section 21子采样Chunky YCbCr MCU块流展开为标准逐像素3通道缓冲
+// 入参: raw 解压后的MCU打包字节流, chunkW 块像素宽度, chunkH 块像素高度, sh 水平子采样因子, sv 垂直子采样因子, bps 单通道位深（8或16）
+// 返回: []byte 展开后的标准3通道交错YCbCr像素缓冲
+func unpackTIFFYCbCrChunky(raw []byte, chunkW, chunkH, sh, sv, bps int) []byte {
+	sampleBytes := bps / 8
+	if sampleBytes < 1 {
+		sampleBytes = 1
+	}
+	blocksX := (chunkW + sh - 1) / sh
+	blocksY := (chunkH + sv - 1) / sv
+	yPerBlock := sh * sv
+	blockBytes := (yPerBlock + 2) * sampleBytes
+	outRowBytes := chunkW * 3 * sampleBytes
+	out := make([]byte, chunkH*outRowBytes)
+	for by := 0; by < blocksY; by++ {
+		for bx := 0; bx < blocksX; bx++ {
+			bOff := (by*blocksX + bx) * blockBytes
+			if bOff+blockBytes > len(raw) {
+				return out
+			}
+			cbOff := bOff + yPerBlock*sampleBytes
+			crOff := cbOff + sampleBytes
+			for dy := 0; dy < sv; dy++ {
+				py := by*sv + dy
+				if py >= chunkH {
+					break
+				}
+				for dx := 0; dx < sh; dx++ {
+					px := bx*sh + dx
+					if px >= chunkW {
+						break
+					}
+					yOff := bOff + (dy*sh+dx)*sampleBytes
+					dstOff := py*outRowBytes + px*3*sampleBytes
+					copy(out[dstOff:dstOff+sampleBytes], raw[yOff:yOff+sampleBytes])
+					copy(out[dstOff+sampleBytes:dstOff+2*sampleBytes], raw[cbOff:cbOff+sampleBytes])
+					copy(out[dstOff+2*sampleBytes:dstOff+3*sampleBytes], raw[crOff:crOff+sampleBytes])
+				}
+			}
+		}
+	}
+	return out
+}
+
+// upsampleTIFFChromaPlane 将Separate模式子采样Cb/Cr色度平面块按最近邻扩展至全分辨率块尺寸
+// 入参: raw 子采样单平面色度字节流, subW 子采样块宽度, subH 子采样块高度, chunkW 目标块宽度, chunkH 目标块高度, sh 水平子采样因子, sv 垂直子采样因子, bps 单通道位深（8或16）
+// 返回: []byte 上采样后的全分辨率单平面色度缓冲
+func upsampleTIFFChromaPlane(raw []byte, subW, subH, chunkW, chunkH, sh, sv, bps int) []byte {
+	sampleBytes := bps / 8
+	if sampleBytes < 1 {
+		sampleBytes = 1
+	}
+	outRowBytes := chunkW * sampleBytes
+	srcRowBytes := subW * sampleBytes
+	out := make([]byte, chunkH*outRowBytes)
+	for y := 0; y < chunkH; y++ {
+		sy := y / sv
+		if sy >= subH {
+			sy = subH - 1
+		}
+		for x := 0; x < chunkW; x++ {
+			sx := x / sh
+			if sx >= subW {
+				sx = subW - 1
+			}
+			so := sy*srcRowBytes + sx*sampleBytes
+			if so+sampleBytes > len(raw) {
+				continue
+			}
+			do := y*outRowBytes + x*sampleBytes
+			copy(out[do:do+sampleBytes], raw[so:so+sampleBytes])
+		}
+	}
+	return out
+}
+
+// decodeTIFFChunkPixels 按TIFF目录参数解压并解包单个条带或瓦片载荷（支持CCITT G3/G4、JPEG-in-TIFF与YCbCr子采样）
+// 入参: dir 已解析的TIFF图像目录, src 压缩载荷字节切片, chunkW 块像素宽度, chunkH 块像素高度, samplesPerPlane 单平面每像素通道数, bps 单通道位深, planeIdx 当前平面索引, expectedLen 目标展开后字节长度
+// 返回: []byte 解压与解包后的像素缓冲, error 解码或不支持算法错误
+func decodeTIFFChunkPixels(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerPlane, bps, planeIdx, expectedLen int) ([]byte, error) {
+	if isTIFFCCITTCompression(dir.compression) {
+		if bps != 1 || samplesPerPlane != 1 {
+			return nil, fmt.Errorf("invalid ccitt tiff bps=%d samples=%d", bps, samplesPerPlane)
+		}
+		return decodeTIFFCCITT(dir.compression, src, chunkW, chunkH, dir.t4Options, dir.t6Options, dir.fillOrder == 2)
+	}
+	if dir.compression == tiffCompJPEG {
+		if bps != 8 {
+			return nil, fmt.Errorf("unsupported jpeg tiff bits per sample %d", bps)
+		}
+		return decodeTIFFJPEGChunk(dir, src, chunkW, chunkH, samplesPerPlane)
+	}
+	sh, sv := dir.ycbcrSubSampleH, dir.ycbcrSubSampleV
+	if dir.photometric == tiffPhotoYCbCr && (sh > 1 || sv > 1) && (bps == 8 || bps == 16) {
+		if dir.planarConfig == tiffPlanarChunky && samplesPerPlane == 3 {
+			blocksX := (chunkW + sh - 1) / sh
+			blocksY := (chunkH + sv - 1) / sv
+			rawExpected := blocksX * blocksY * (sh*sv + 2) * (bps / 8)
+			raw, err := decompressTIFFChunk(dir.compression, src, rawExpected)
+			if err != nil {
+				return nil, err
+			}
+			return unpackTIFFYCbCrChunky(raw, chunkW, chunkH, sh, sv, bps), nil
+		}
+		if dir.planarConfig == tiffPlanarSeparate && (planeIdx == 1 || planeIdx == 2) && samplesPerPlane == 1 {
+			subW := (chunkW + sh - 1) / sh
+			subH := (chunkH + sv - 1) / sv
+			rawExpected := subW * subH * (bps / 8)
+			raw, err := decompressTIFFChunk(dir.compression, src, rawExpected)
+			if err != nil {
+				return nil, err
+			}
+			return upsampleTIFFChromaPlane(raw, subW, subH, chunkW, chunkH, sh, sv, bps), nil
+		}
+	}
+	return decompressTIFFChunk(dir.compression, src, expectedLen)
 }
 
 // readTIFFDeflateLimited 在预期长度上限内读取Deflate或Zlib解压数据并拦截解压炸弹
@@ -1003,6 +1850,21 @@ func tiffMaxExpandedBytes(comp uint32, compBytes uint64) uint64 {
 	switch comp {
 	case tiffCompNone:
 		return compBytes
+	case tiffCompCCITTRLE, tiffCompCCITTGroup3:
+		if v, ok := mulUint64(compBytes, 4096); ok {
+			return v
+		}
+		return math.MaxUint64
+	case tiffCompCCITTGroup4:
+		if v, ok := mulUint64(compBytes, 65536); ok {
+			return v
+		}
+		return math.MaxUint64
+	case tiffCompJPEG:
+		if v, ok := mulUint64(compBytes, 1024); ok {
+			return v
+		}
+		return math.MaxUint64
 	case tiffCompPackBits:
 		if v, ok := mulUint64(compBytes, 128); ok {
 			return v
@@ -1234,7 +2096,7 @@ func cmykPremulToSRGB(c, m, y, k, a uint8) (uint8, uint8, uint8) {
 func renderTIFFPixels(dir *tiffDir, bps int, planes [][]byte) (*stdimg.RGBA, error) {
 	baseSamples := 1
 	switch dir.photometric {
-	case tiffPhotoRGB:
+	case tiffPhotoRGB, tiffPhotoYCbCr:
 		baseSamples = 3
 	case tiffPhotoCMYK:
 		baseSamples = 4
@@ -1370,10 +2232,134 @@ func renderTIFFPixels(dir *tiffDir, bps int, planes [][]byte) (*stdimg.RGBA, err
 						r, g, b = premulByte(r, a), premulByte(g, a), premulByte(b, a)
 					}
 				}
+			case tiffPhotoYCbCr:
+				s0 := tiffSampleToByte(tiffReadSample(planes, dir.planarConfig, rowBytes, dir.samplesPerPix, bps, dir.bo, x, y, 0), bps)
+				s1 := tiffSampleToByte(tiffReadSample(planes, dir.planarConfig, rowBytes, dir.samplesPerPix, bps, dir.bo, x, y, 1), bps)
+				s2 := tiffSampleToByte(tiffReadSample(planes, dir.planarConfig, rowBytes, dir.samplesPerPix, bps, dir.bo, x, y, 2), bps)
+				if dir.compression == tiffCompJPEG {
+					r, g, b = s0, s1, s2
+				} else if dir.hasYCbCrCoeffs {
+					r, g, b = tiffYCbCrToRGB(s0, s1, s2, dir.ycbcrCoeffs)
+				} else {
+					r, g, b = color.YCbCrToRGB(s0, s1, s2)
+				}
+				if alphaChannel >= 0 {
+					if premulAlpha {
+						r, g, b = min(r, a), min(g, a), min(b, a)
+					} else {
+						r, g, b = premulByte(r, a), premulByte(g, a), premulByte(b, a)
+					}
+				}
 			}
 			o := x * 4
 			dstRow[o], dstRow[o+1], dstRow[o+2], dstRow[o+3] = r, g, b, a
 		}
 	}
 	return dst, nil
+}
+
+// readBit 从CCITT位流读取单个比特（自动处理FillOrder=2低位优先字节序）
+// 返回: uint8 读取到的比特值(0或1), bool 未到达流末尾为true
+func (br *ccittBitReader) readBit() (uint8, bool) {
+	if br.bitCnt == 0 {
+		if br.pos >= len(br.data) {
+			return 0, false
+		}
+		b := br.data[br.pos]
+		br.pos++
+		if br.lsbFirst {
+			b = bits.Reverse8(b)
+		}
+		br.bitBuf = uint32(b)
+		br.bitCnt = 8
+	}
+	br.bitCnt--
+	return uint8((br.bitBuf >> br.bitCnt) & 1), true
+}
+
+// alignByte 丢弃当前字节剩余未消费比特以对齐到下一字节边界
+func (br *ccittBitReader) alignByte() {
+	br.bitBuf = 0
+	br.bitCnt = 0
+}
+
+// decodeSymbol 沿CCITT霍夫曼解码树读取单个符号，遇到连续零前缀时自动识别EOL或EOF
+// 入参: tree 霍夫曼解码树节点切片, zeroPrefixLen 触发EOL哨兵所需的连续零位数
+// 返回: int16 解码得到的符号值或EOL/EOF哨兵, error 非法码字错误
+func (br *ccittBitReader) decodeSymbol(tree []ccittHuffNode, zeroPrefixLen int) (int16, error) {
+	cur := 0
+	for {
+		b, ok := br.readBit()
+		if !ok {
+			return ccittSymEOF, nil
+		}
+		next := int(tree[cur].child[b])
+		if next == 0 {
+			return 0, fmt.Errorf("invalid ccitt huffman code")
+		}
+		cur = next
+		v := tree[cur].val
+		if v >= 0 {
+			return v, nil
+		}
+		if v == ccittSymZeroPrefix {
+			zeros := zeroPrefixLen
+			for {
+				nb, nok := br.readBit()
+				if !nok {
+					return ccittSymEOF, nil
+				}
+				if nb == 0 {
+					zeros++
+					continue
+				}
+				if zeros >= 11 {
+					return ccittSymEOL, nil
+				}
+				return 0, fmt.Errorf("invalid ccitt eol code")
+			}
+		}
+	}
+}
+
+// consumeOptionalEOL 在流开头非破坏性探测并消费可选的T.4前导EOL码（含零填充比特）
+// 返回: bool 是否消费了前导EOL, bool 是否到达流末尾
+func (br *ccittBitReader) consumeOptionalEOL() (bool, bool) {
+	saved := *br
+	zeros := 0
+	for {
+		b, ok := br.readBit()
+		if !ok {
+			return false, true
+		}
+		if b == 0 {
+			zeros++
+			continue
+		}
+		if zeros >= 11 {
+			return true, false
+		}
+		*br = saved
+		return false, false
+	}
+}
+
+// seekNextEOL 向前扫描消费行尾可选零填充并定位下一个T.4 EOL码（>=11个0后跟1个1）
+// 返回: bool 是否成功找到并消费EOL, bool 是否到达流末尾
+func (br *ccittBitReader) seekNextEOL() (bool, bool) {
+	zeros := 0
+	for {
+		b, ok := br.readBit()
+		if !ok {
+			return false, true
+		}
+		if b == 0 {
+			zeros++
+			continue
+		}
+		if zeros >= 11 {
+			return true, false
+		}
+		zeros = 0
+	}
 }
