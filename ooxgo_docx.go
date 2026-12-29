@@ -18648,11 +18648,7 @@ func (p *docxParser) parse() (*WordDocument, error) {
 	}
 	var pubTheme *Theme
 	if len(p.themeRawXML) > 0 {
-		if parsed, terr := ParseThemeXML(p.themeRawXML); terr == nil {
-			pubTheme = parsed
-		} else {
-			pubTheme = publicThemeFromData(p.theme)
-		}
+		pubTheme = publicThemeFromData(p.theme)
 	}
 	doc := &WordDocument{
 		Properties:                             p.props,
@@ -19345,7 +19341,11 @@ func (p *docxParser) loadTheme() {
 		return
 	}
 	p.themeRawXML = bytes.Clone(data)
-	p.theme = parseTheme(data)
+	if td, terr := parseThemeStrictPreprocessed(data, p.themeRawXML); terr == nil {
+		p.theme = td
+	} else {
+		p.theme = defaultTheme()
+	}
 }
 
 // loadExtendedDocProps 从docProps/app.xml与docProps/core.xml提取TotalTime编辑分钟数与lastPrinted打印时间戳

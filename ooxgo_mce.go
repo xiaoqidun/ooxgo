@@ -229,8 +229,11 @@ type mceQName struct {
 
 // mceNSBinding 表示单个作用域内的XML命名空间前缀绑定条目
 type mceNSBinding struct {
-	prefix string
-	uri    string
+	prefix     string
+	uri        string
+	isMCE      bool
+	understood bool
+	emitted    bool
 }
 
 // mceRawAttr 表示未经实体二次编码的原始XML属性项（用于保真透传）
@@ -261,18 +264,20 @@ type mceOption func(*mceConfig)
 
 // mceScope 保存单层XML元素作用域内的命名空间、可忽略集、内容提升、保留规则与待补写命名空间
 type mceScope struct {
-	rawName        string
-	nsURI          string
-	local          string
-	action         mceElemAction
-	nsBaseLen      int
-	ignorable      map[string]bool
-	processContent []mceQName
-	preserveElems  []mceQName
-	preserveAttrs  []mceQName
-	pendingNS      map[string]string
-	emittedNS      []mceNSBinding
-	acSelected     bool
+	rawName         string
+	nsURI           string
+	local           string
+	action          mceElemAction
+	nsBaseLen       int
+	ignorable       map[string]bool
+	processContent  []mceQName
+	preserveElems   []mceQName
+	preserveAttrs   []mceQName
+	pendingNS       map[string]string
+	emittedNS       []mceNSBinding
+	acSelected      bool
+	fastPassthrough bool
+	hasIgnorable    bool
 }
 
 // mceStartResult 描述MCE状态机对单个开始元素的裁决结果与过滤后属性列表
@@ -285,11 +290,12 @@ type mceStartResult struct {
 
 // mceState 实现ECMA-376 Part 3单遍栈式MCE状态机（零整树开销，供Token与字节流形态共享）
 type mceState struct {
-	cfg       mceConfig
-	nsStack   []mceNSBinding
-	scopes    []mceScope
-	skipDepth int
-	acDepth   int
+	cfg             mceConfig
+	nsStack         []mceNSBinding
+	scopes          []mceScope
+	skipDepth       int
+	acDepth         int
+	activeIgnorable int
 }
 
 // mceXMLReader 包装io.Reader并以常数内存单遍流式执行ECMA-376 Part 3 MCE过滤与前缀保真重序列化
@@ -442,6 +448,71 @@ func mceSplitQName(raw string) (string, string) {
 		return raw[:idx], raw[idx+1:]
 	}
 	return "", raw
+}
+
+// mceSplitQNameBytes 零分配将原始限定名字节切片拆分为前缀与本地名字节视图
+// 入参: raw 原始XML限定名字节切片
+// 返回: []byte 前缀字节视图（无前缀为nil）, []byte 本地名字节视图
+func mceSplitQNameBytes(raw []byte) ([]byte, []byte) {
+	if idx := bytes.IndexByte(raw, ':'); idx >= 0 {
+		return raw[:idx], raw[idx+1:]
+	}
+	return nil, raw
+}
+
+// mceAppendXMLAttrValue 向目标字节切片追加安全转义后的单个XML属性（优先保真原字节）
+// 入参: dst 目标字节切片, name 完整属性名, rawVal 原始属性字节（可为nil）, decodedVal 已解码属性值
+// 返回: []byte 追加后的字节切片
+func mceAppendXMLAttrValue(dst []byte, name string, rawVal []byte, decodedVal string) []byte {
+	dst = append(dst, ' ')
+	dst = append(dst, name...)
+	dst = append(dst, '=')
+	if rawVal != nil {
+		if bytes.IndexByte(rawVal, '"') < 0 {
+			dst = append(dst, '"')
+			dst = append(dst, rawVal...)
+			return append(dst, '"')
+		}
+		if bytes.IndexByte(rawVal, '\'') < 0 {
+			dst = append(dst, '\'')
+			dst = append(dst, rawVal...)
+			return append(dst, '\'')
+		}
+		dst = append(dst, '"')
+		for _, b := range rawVal {
+			if b == '"' {
+				dst = append(dst, "&quot;"...)
+			} else {
+				dst = append(dst, b)
+			}
+		}
+		return append(dst, '"')
+	}
+	dst = append(dst, '"')
+	dst = appendXMLEscaped(dst, decodedVal)
+	return append(dst, '"')
+}
+
+// mceAppendStartTag 向目标字节切片追加经过MCE过滤与命名空间补齐后的开始或自闭合XML标签
+// 入参: dst 目标字节切片, rawName 原始元素限定名字节切片, res MCE开始裁决结果, selfClose 是否自闭合标签
+// 返回: []byte 追加后的字节切片
+func mceAppendStartTag(dst, rawName []byte, res mceStartResult, selfClose bool) []byte {
+	dst = append(dst, '<')
+	dst = append(dst, rawName...)
+	for _, a := range res.attrs {
+		dst = mceAppendXMLAttrValue(dst, a.rawName, a.rawVal, a.value)
+	}
+	for _, inj := range res.injected {
+		name := "xmlns"
+		if inj.prefix != "" {
+			name = "xmlns:" + inj.prefix
+		}
+		dst = mceAppendXMLAttrValue(dst, name, nil, inj.uri)
+	}
+	if selfClose {
+		return append(dst, '/', '>')
+	}
+	return append(dst, '>')
 }
 
 // mceMatchQNameList 判断目标命名空间与本地名是否命中限定名规则列表（支持通配符"*"）
@@ -941,7 +1012,7 @@ func mceSkipDOCTYPE(data []byte, start int) (int, bool) {
 	return 0, false
 }
 
-// preprocessMCEXML 对内存中的XML字节切片执行零整树ECMA-376 Part 3 MCE预处理（不含MCE命名空间时零分配直通）
+// preprocessMCEXML 对内存中的XML字节切片执行字节Span零拷贝拼接ECMA-376 Part 3 MCE预处理（未命中改写时零拷贝直通）
 // 入参: data 原始XML字节切片, opts 可选MCE配置项
 // 返回: []byte 预处理后的XML字节切片, error MCE校验、深度超限或语法错误
 func preprocessMCEXML(data []byte, opts ...mceOption) ([]byte, error) {
@@ -958,13 +1029,41 @@ func preprocessMCEXML(data []byte, opts ...mceOption) ([]byte, error) {
 	}
 	sc.emitComments = true
 	sc.emitPI = true
-	var out bytes.Buffer
-	out.Grow(len(data))
+	var out []byte
+	flushPos := 0
+	modified := false
+	ensureOut := func() {
+		if out == nil {
+			out = make([]byte, 0, len(data))
+		}
+	}
+	skipSpan := func(start, end int) {
+		ensureOut()
+		if start > flushPos {
+			out = append(out, data[flushPos:start]...)
+		}
+		if end > flushPos {
+			flushPos = end
+		}
+		modified = true
+	}
 	var rawAttrs []mceRawAttr
 	for sc.next() {
 		switch sc.kind {
 		case xmlStart, xmlSelfClose:
 			selfClose := sc.kind == xmlSelfClose
+			if st.skipDepth > 0 {
+				if !selfClose {
+					st.skipDepth++
+				}
+				if sc.pos > flushPos {
+					flushPos = sc.pos
+				}
+				continue
+			}
+			if st.tryFastPassthrough(sc.rawName, sc.attrs, selfClose) {
+				continue
+			}
 			rawName := string(sc.rawName)
 			pfx, loc := mceSplitQName(rawName)
 			rawAttrs = rawAttrs[:0]
@@ -1008,10 +1107,21 @@ func preprocessMCEXML(data []byte, opts ...mceOption) ([]byte, error) {
 									return nil, verr
 								}
 								pending := mceCollectMissingNSForRaw(st, rawAC)
-								mceWritePreservedAC(&out, rawAC, pending)
+								acStart := sc.tagStart
 								sc.skipElement()
 								if sc.strictErr != nil {
 									return nil, sc.strictErr
+								}
+								if len(pending) > 0 {
+									ensureOut()
+									if acStart > flushPos {
+										out = append(out, data[flushPos:acStart]...)
+									}
+									var tmp bytes.Buffer
+									mceWritePreservedAC(&tmp, rawAC, pending)
+									out = append(out, tmp.Bytes()...)
+									flushPos = sc.pos
+									modified = true
 								}
 								continue
 							}
@@ -1025,47 +1135,64 @@ func preprocessMCEXML(data []byte, opts ...mceOption) ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
-			if res.action == mceActionEmit {
-				mceWriteStartTag(&out, rawName, res, selfClose)
+			if res.action != mceActionEmit {
+				skipSpan(sc.tagStart, sc.pos)
+			} else if len(res.attrs) != len(rawAttrs) || len(res.injected) > 0 {
+				ensureOut()
+				if sc.tagStart > flushPos {
+					out = append(out, data[flushPos:sc.tagStart]...)
+				}
+				out = mceAppendStartTag(out, sc.rawName, res, selfClose)
+				flushPos = sc.pos
+				modified = true
 			}
 		case xmlEnd:
-			if emit, rawName := st.leaveEnd(); emit {
-				out.WriteString("</")
-				out.WriteString(rawName)
-				out.WriteByte('>')
-			}
-		case xmlText:
-			if st.shouldEmitContent() {
-				if sc.inCDATA {
-					out.WriteString("<![CDATA[")
-					out.Write(sc.text)
-					out.WriteString("]]>")
-				} else {
-					out.Write(sc.text)
+			if st.skipDepth > 0 {
+				st.skipDepth--
+				if sc.pos > flushPos {
+					flushPos = sc.pos
 				}
+				continue
 			}
-		case xmlComment:
-			if st.shouldEmitContent() {
-				out.WriteString("<!--")
-				out.Write(sc.text)
-				out.WriteString("-->")
+			if n := len(st.scopes); n > 0 && st.scopes[n-1].fastPassthrough {
+				st.scopes = st.scopes[:n-1]
+				continue
 			}
-		case xmlPI:
-			if st.shouldEmitContent() {
-				out.WriteString("<?")
-				out.Write(sc.rawName)
-				if len(sc.text) > 0 {
-					out.WriteByte(' ')
-					out.Write(sc.text)
+			if emit, rawName := st.leaveEnd(); !emit {
+				skipSpan(sc.tagStart, sc.pos)
+			} else if len(sc.rawName) != len(rawName) || string(sc.rawName) != rawName {
+				ensureOut()
+				if sc.tagStart > flushPos {
+					out = append(out, data[flushPos:sc.tagStart]...)
 				}
-				out.WriteString("?>")
+				out = append(out, '<', '/')
+				out = append(out, rawName...)
+				out = append(out, '>')
+				flushPos = sc.pos
+				modified = true
+			}
+		case xmlText, xmlComment, xmlPI:
+			if st.skipDepth > 0 {
+				if sc.pos > flushPos {
+					flushPos = sc.pos
+				}
+				continue
+			}
+			if !st.shouldEmitContent() {
+				skipSpan(sc.tagStart, sc.pos)
 			}
 		}
 	}
 	if sc.strictErr != nil {
 		return nil, sc.strictErr
 	}
-	return out.Bytes(), nil
+	if !modified {
+		return data, nil
+	}
+	if flushPos < len(data) {
+		out = append(out, data[flushPos:]...)
+	}
+	return out, nil
 }
 
 // newMCEXMLReader 包装io.Reader返回常数内存流式ECMA-376 Part 3 MCE过滤读取器（无MCE命名空间时零双重解析直通）
@@ -1258,6 +1385,81 @@ func (s *mceState) isPrefixEmittedWithURI(prefix, uri string) bool {
 	return prefix == "" && uri == ""
 }
 
+// lookupPrefixBytes 在命名空间作用域栈上零分配查找指定前缀字节切片的当前生效绑定条目
+// 入参: pfx 命名空间前缀字节切片（空切片表示默认命名空间）
+// 返回: *mceNSBinding 命中的绑定条目指针，未声明返回nil
+func (s *mceState) lookupPrefixBytes(pfx []byte) *mceNSBinding {
+	for i := len(s.nsStack) - 1; i >= 0; i-- {
+		if len(s.nsStack[i].prefix) == len(pfx) && string(pfx) == s.nsStack[i].prefix {
+			return &s.nsStack[i]
+		}
+	}
+	return nil
+}
+
+// tryFastPassthrough 零分配判定当前开始/自闭合元素是否完全无需MCE改写、属性过滤或命名空间注入，命中则直接压入轻量透传栈帧
+// 入参: rawName 原始元素限定名字节切片, attrs 原始属性切片, selfClose 是否自闭合
+// 返回: bool 是否可直接走字节Span零拷贝透传快路径
+func (s *mceState) tryFastPassthrough(rawName []byte, attrs []xmlAttr, selfClose bool) bool {
+	if s.skipDepth > 0 {
+		return false
+	}
+	if s.cfg.maxDepth > 0 && len(s.scopes) >= s.cfg.maxDepth {
+		return false
+	}
+	if n := len(s.scopes); n > 0 {
+		top := &s.scopes[n-1]
+		if top.action == mceActionAC || len(top.pendingNS) > 0 {
+			return false
+		}
+	}
+	pfx, _ := mceSplitQNameBytes(rawName)
+	if len(pfx) == 0 {
+		if b := s.lookupPrefixBytes(nil); b != nil {
+			if b.isMCE || !b.emitted || (!b.understood && s.activeIgnorable > 0) {
+				return false
+			}
+		}
+	} else {
+		if len(pfx) == 5 && string(pfx) == "xmlns" {
+			return false
+		}
+		if len(pfx) != 3 || string(pfx) != "xml" {
+			b := s.lookupPrefixBytes(pfx)
+			if b == nil || b.isMCE || !b.emitted || (!b.understood && s.activeIgnorable > 0) {
+				return false
+			}
+		}
+	}
+	for i := range attrs {
+		ap, al := mceSplitQNameBytes(attrs[i].name)
+		if len(ap) == 0 {
+			if len(al) == 5 && string(al) == "xmlns" {
+				return false
+			}
+			continue
+		}
+		if len(ap) == 5 && string(ap) == "xmlns" {
+			return false
+		}
+		if len(ap) == 3 && string(ap) == "xml" {
+			continue
+		}
+		b := s.lookupPrefixBytes(ap)
+		if b == nil || b.isMCE || !b.emitted || (!b.understood && s.activeIgnorable > 0) {
+			return false
+		}
+	}
+	if !selfClose {
+		s.scopes = append(s.scopes, mceScope{
+			action:          mceActionEmit,
+			nsBaseLen:       len(s.nsStack),
+			fastPassthrough: true,
+		})
+	}
+	return true
+}
+
 // enterStart 对当前开始或自闭合元素执行完整的ECMA-376 Part 3规则判定、作用域入栈与属性过滤
 // 入参: rawName 原始元素限定名, prefix 元素前缀, local 元素本地名, attrs 原始属性列表, selfClose 是否为自闭合元素
 // 返回: mceStartResult 处置动作与过滤后属性, error MustUnderstand拒绝或深度超限错误
@@ -1273,15 +1475,23 @@ func (s *mceState) enterStart(rawName, prefix, local string, attrs []mceRawAttr,
 	}
 	nsBase := len(s.nsStack)
 	var declaredNS []mceNSBinding
-	declaredSet := make(map[string]bool)
+	var declaredSet map[string]bool
 	for _, a := range attrs {
 		if a.prefix == "" && a.local == "xmlns" {
-			s.nsStack = append(s.nsStack, mceNSBinding{prefix: "", uri: a.value})
-			declaredNS = append(declaredNS, mceNSBinding{prefix: "", uri: a.value})
+			b := mceNSBinding{prefix: "", uri: a.value, isMCE: a.value == mceNamespaceURI, understood: s.isUnderstood(a.value)}
+			s.nsStack = append(s.nsStack, b)
+			declaredNS = append(declaredNS, b)
+			if declaredSet == nil {
+				declaredSet = make(map[string]bool, 4)
+			}
 			declaredSet[""] = true
 		} else if a.prefix == "xmlns" && a.local != "" {
-			s.nsStack = append(s.nsStack, mceNSBinding{prefix: a.local, uri: a.value})
-			declaredNS = append(declaredNS, mceNSBinding{prefix: a.local, uri: a.value})
+			b := mceNSBinding{prefix: a.local, uri: a.value, isMCE: a.value == mceNamespaceURI, understood: s.isUnderstood(a.value)}
+			s.nsStack = append(s.nsStack, b)
+			declaredNS = append(declaredNS, b)
+			if declaredSet == nil {
+				declaredSet = make(map[string]bool, 4)
+			}
 			declaredSet[a.local] = true
 		}
 	}
@@ -1502,6 +1712,18 @@ func (s *mceState) enterStart(rawName, prefix, local string, attrs []mceRawAttr,
 			}
 		}
 		if len(declaredNS) > 0 || len(res.injected) > 0 {
+			for i := nsBase; i < len(s.nsStack); i++ {
+				s.nsStack[i].emitted = true
+			}
+			for _, inj := range res.injected {
+				s.nsStack = append(s.nsStack, mceNSBinding{
+					prefix:     inj.prefix,
+					uri:        inj.uri,
+					isMCE:      inj.uri == mceNamespaceURI,
+					understood: s.isUnderstood(inj.uri),
+					emitted:    true,
+				})
+			}
 			cur.emittedNS = make([]mceNSBinding, 0, len(declaredNS)+len(res.injected))
 			cur.emittedNS = append(cur.emittedNS, declaredNS...)
 			cur.emittedNS = append(cur.emittedNS, res.injected...)
@@ -1530,6 +1752,10 @@ func (s *mceState) enterStart(rawName, prefix, local string, attrs []mceRawAttr,
 		s.nsStack = s.nsStack[:nsBase]
 		return res, nil
 	}
+	if len(cur.ignorable) > 0 {
+		cur.hasIgnorable = true
+		s.activeIgnorable++
+	}
 	if action == mceActionAC {
 		s.acDepth++
 	}
@@ -1549,6 +1775,9 @@ func (s *mceState) leaveEnd() (bool, string) {
 	top := s.scopes[len(s.scopes)-1]
 	s.scopes = s.scopes[:len(s.scopes)-1]
 	s.nsStack = s.nsStack[:top.nsBaseLen]
+	if top.hasIgnorable && s.activeIgnorable > 0 {
+		s.activeIgnorable--
+	}
 	if top.action == mceActionAC && s.acDepth > 0 {
 		s.acDepth--
 	}

@@ -7927,24 +7927,28 @@ func pptxCollectPlaceholdersInGroupWithLimits(elems []*pptxRawElement, parentGrp
 	}
 }
 
-// pptxParseMasterXMLWithLimits 在给定PPTX限额下解析slideMaster*.xml母版配色映射、背景、文本样式、占位符与时间轴
-// 入参: data slideMaster XML字节, partPath 母版部件路径, lim PPTX限额控制对象
-// 返回: *pptxMaster 解析后的母版数据指针
-func pptxParseMasterXMLWithLimits(data []byte, partPath string, lim *pptxParseLimits) *pptxMaster {
+// pptxParseMasterXMLWithLimits 在给定PPTX限额下单遍严格校验并解析slideMaster*.xml母版配色映射、背景、文本样式、占位符与时间轴
+// 入参: data slideMaster XML字节, partPath 母版部件路径, errPath 错误定位部件路径, rawXML 可选未预处理原始XML字节, lim PPTX限额控制对象
+// 返回: *pptxMaster 解析后的母版数据指针, error XML良构性错误
+func pptxParseMasterXMLWithLimits(data []byte, partPath, errPath string, rawXML []byte, lim *pptxParseLimits) (*pptxMaster, error) {
+	origRaw := rawXML
+	if len(origRaw) == 0 {
+		origRaw = data
+	}
 	m := &pptxMaster{
 		partPath: partPath,
 		clrMap:   make(map[string]string, len(pptxDefaultClrMap)),
-		rawXML:   bytes.Clone(data),
+		rawXML:   bytes.Clone(origRaw),
 	}
 	for k, v := range pptxDefaultClrMap {
 		m.clrMap[k] = v
 	}
 	if len(data) == 0 {
-		return m
+		return m, nil
 	}
 	inCSld := false
 	cSldDepth := 0
-	sc := newXMLScanner(data)
+	sc := newStrictXMLScanner(data)
 	for sc.next() {
 		switch sc.kind {
 		case xmlStart, xmlSelfClose:
@@ -8028,29 +8032,40 @@ func pptxParseMasterXMLWithLimits(data []byte, partPath string, lim *pptxParseLi
 			}
 		}
 	}
+	if sc.strictErr != nil {
+		loc := errPath
+		if loc == "" {
+			loc = partPath
+		}
+		return nil, fmt.Errorf("malformed xml in %q: %w", loc, sc.strictErr)
+	}
 	pptxTagListStylePartPath(&m.titleStyle, partPath)
 	pptxTagListStylePartPath(&m.bodyStyle, partPath)
 	pptxTagListStylePartPath(&m.otherStyle, partPath)
 	pptxTagElementsPartPath(m.elements, partPath)
 	pptxCollectPlaceholdersWithLimits(m.elements, &m.placeholders, lim)
-	return m
+	return m, nil
 }
 
-// pptxParseLayoutXMLWithLimits 在给定PPTX限额下解析slideLayout*.xml版式背景、占位符与时间轴
-// 入参: data slideLayout XML字节, partPath 版式部件路径, lim PPTX限额控制对象
-// 返回: *pptxLayout 解析后的版式数据指针
-func pptxParseLayoutXMLWithLimits(data []byte, partPath string, lim *pptxParseLimits) *pptxLayout {
+// pptxParseLayoutXMLWithLimits 在给定PPTX限额下单遍严格校验并解析slideLayout*.xml版式背景、占位符与时间轴
+// 入参: data slideLayout XML字节, partPath 版式部件路径, errPath 错误定位部件路径, rawXML 可选未预处理原始XML字节, lim PPTX限额控制对象
+// 返回: *pptxLayout 解析后的版式数据指针, error XML良构性错误
+func pptxParseLayoutXMLWithLimits(data []byte, partPath, errPath string, rawXML []byte, lim *pptxParseLimits) (*pptxLayout, error) {
+	origRaw := rawXML
+	if len(origRaw) == 0 {
+		origRaw = data
+	}
 	l := &pptxLayout{
 		partPath:     partPath,
 		showMasterSp: true,
-		rawXML:       bytes.Clone(data),
+		rawXML:       bytes.Clone(origRaw),
 	}
 	if len(data) == 0 {
-		return l
+		return l, nil
 	}
 	inCSld := false
 	cSldDepth := 0
-	sc := newXMLScanner(data)
+	sc := newStrictXMLScanner(data)
 	for sc.next() {
 		switch sc.kind {
 		case xmlStart, xmlSelfClose:
@@ -8143,9 +8158,16 @@ func pptxParseLayoutXMLWithLimits(data []byte, partPath string, lim *pptxParseLi
 			}
 		}
 	}
+	if sc.strictErr != nil {
+		loc := errPath
+		if loc == "" {
+			loc = partPath
+		}
+		return nil, fmt.Errorf("malformed xml in %q: %w", loc, sc.strictErr)
+	}
 	pptxTagElementsPartPath(l.elements, partPath)
 	pptxCollectPlaceholdersWithLimits(l.elements, &l.placeholders, lim)
-	return l
+	return l, nil
 }
 
 // pptxParseNotesContent 从notesSlide*.xml解析演讲者备注纯文本与富文本段落列表
@@ -28922,6 +28944,13 @@ func (p *pptxProvider) pptxLoadThemeChecked(themePath string) (*pptxThemeStyle, 
 // 入参: base 基础主题样式集合指针, ovrPath 覆盖主题部件路径
 // 返回: *pptxThemeStyle 应用覆盖后的主题样式集合指针, error 读取或XML良构性错误
 func (p *pptxProvider) pptxApplyThemeOverrideChecked(base *pptxThemeStyle, ovrPath string) (*pptxThemeStyle, error) {
+	return p.pptxApplyThemeOverrideCheckedData(base, ovrPath, nil, false)
+}
+
+// pptxApplyThemeOverrideCheckedData 复用可选已读取且已校验的themeOverride字节懒计算并缓存叠加主题，避免重复读取与扫描
+// 入参: base 基础主题样式集合指针, ovrPath 覆盖主题部件路径, preData 可选已校验XML字节, hasPreData 是否已提供preData
+// 返回: *pptxThemeStyle 应用覆盖后的主题样式集合指针, error 读取或XML良构性错误
+func (p *pptxProvider) pptxApplyThemeOverrideCheckedData(base *pptxThemeStyle, ovrPath string, preData []byte, hasPreData bool) (*pptxThemeStyle, error) {
 	ovrKey := normalizeOPCPartName(ovrPath)
 	if ovrKey == "" {
 		return base, nil
@@ -28944,18 +28973,24 @@ func (p *pptxProvider) pptxApplyThemeOverrideChecked(base *pptxThemeStyle, ovrPa
 		return cached, nil
 	}
 	p.mu.RUnlock()
-	data, err := p.pkg.readXMLPartMCE(ovrPath)
-	if err != nil {
-		if pptxIsFatalPartErr(err, p.strict) {
-			return nil, err
+	data := preData
+	if !hasPreData {
+		var err error
+		data, err = p.pkg.readXMLPartMCE(ovrPath)
+		if err != nil {
+			if pptxIsFatalPartErr(err, p.strict) {
+				return nil, err
+			}
+			return base, nil
 		}
+		if len(data) == 0 {
+			return base, nil
+		}
+		if verr := pptxValidateXMLWellFormed(data, ovrPath); verr != nil {
+			return nil, verr
+		}
+	} else if len(data) == 0 {
 		return base, nil
-	}
-	if len(data) == 0 {
-		return base, nil
-	}
-	if verr := pptxValidateXMLWellFormed(data, ovrPath); verr != nil {
-		return nil, verr
 	}
 	applied := pptxApplyThemeOverride(base, data, ovrPath)
 	p.mu.Lock()
@@ -28975,7 +29010,7 @@ func (p *pptxProvider) pptxApplyThemeOverrideChecked(base *pptxThemeStyle, ovrPa
 	return applied, nil
 }
 
-// pptxLoadMaster 按路径懒加载并缓存SlideMaster及其关联Theme路径
+// pptxLoadMaster 按路径懒加载、单遍校验解析并缓存SlideMaster及其关联Theme路径
 // 入参: masterPath 母版部件路径
 // 返回: *pptxMaster 母版解析结果指针, error 读取或XML良构性错误
 func (p *pptxProvider) pptxLoadMaster(masterPath string) (*pptxMaster, error) {
@@ -29004,15 +29039,12 @@ func (p *pptxProvider) pptxLoadMaster(masterPath string) (*pptxMaster, error) {
 		if merr != nil {
 			return nil, merr
 		}
-		if verr := pptxValidateXMLWellFormed(processed, key); verr != nil {
-			return nil, verr
-		}
 		data = processed
 	}
 	exactMaster := pptxExactPartPath(p.pkg, masterPath)
-	m := pptxParseMasterXMLWithLimits(data, exactMaster, p.pptxLimitsFor(exactMaster, nil))
-	if len(rawData) > 0 {
-		m.rawXML = bytes.Clone(rawData)
+	m, perr := pptxParseMasterXMLWithLimits(data, exactMaster, key, rawData, p.pptxLimitsFor(exactMaster, nil))
+	if perr != nil {
+		return nil, perr
 	}
 	rels, relErr := p.pkg.partRelsList(key)
 	if relErr != nil {
@@ -29050,7 +29082,7 @@ func (p *pptxProvider) pptxLoadMaster(masterPath string) (*pptxMaster, error) {
 	return m, nil
 }
 
-// pptxLoadLayout 按路径懒加载并缓存SlideLayout及其关联Master与ThemeOverride路径
+// pptxLoadLayout 按路径懒加载、单遍校验解析并缓存SlideLayout及其关联Master与ThemeOverride路径
 // 入参: layoutPath 版式部件路径
 // 返回: *pptxLayout 版式解析结果指针, error 读取或XML良构性错误
 func (p *pptxProvider) pptxLoadLayout(layoutPath string) (*pptxLayout, error) {
@@ -29079,18 +29111,15 @@ func (p *pptxProvider) pptxLoadLayout(layoutPath string) (*pptxLayout, error) {
 		if merr != nil {
 			return nil, merr
 		}
-		if verr := pptxValidateXMLWellFormed(processed, key); verr != nil {
-			return nil, verr
-		}
 		data = processed
 	}
 	if _, relErr := p.pkg.partRelsList(key); relErr != nil {
 		return nil, relErr
 	}
 	exactLayout := pptxExactPartPath(p.pkg, layoutPath)
-	l := pptxParseLayoutXMLWithLimits(data, exactLayout, p.pptxLimitsFor(exactLayout, nil))
-	if len(rawData) > 0 {
-		l.rawXML = bytes.Clone(rawData)
+	l, perr := pptxParseLayoutXMLWithLimits(data, exactLayout, key, rawData, p.pptxLimitsFor(exactLayout, nil))
+	if perr != nil {
+		return nil, perr
 	}
 	l.masterPath = pptxFindRelBySuffix(p.pkg, key, pptxRelTypeSlideMaster, "/slideMaster")
 	if l.masterPath == "" {
@@ -29960,11 +29989,11 @@ func (p *pptxProvider) pptxParseSlideUncached(ctx context.Context, index int) (*
 				return nil, verr
 			}
 			slideThemeOvr = pptxParseThemeOverridePublic(ovrBytes)
-		}
-		var oerr error
-		ts, oerr = p.pptxApplyThemeOverrideChecked(ts, sOvrPath)
-		if oerr != nil {
-			return nil, oerr
+			var oerr error
+			ts, oerr = p.pptxApplyThemeOverrideCheckedData(ts, sOvrPath, ovrBytes, true)
+			if oerr != nil {
+				return nil, oerr
+			}
 		}
 	}
 	clrMap := make(map[string]string, len(pptxDefaultClrMap))
@@ -32534,11 +32563,11 @@ func (p *pptxProvider) pptxBuildPublicMasters() ([]*SlideMaster, error) {
 						return nil, verr
 					}
 					lyThemeOvr = pptxParseThemeOverridePublic(ovrBytes)
-				}
-				var oerr error
-				lyTS, oerr = p.pptxApplyThemeOverrideChecked(lyTS, ly.themeOvrPath)
-				if oerr != nil {
-					return nil, oerr
+					var oerr error
+					lyTS, oerr = p.pptxApplyThemeOverrideCheckedData(lyTS, ly.themeOvrPath, ovrBytes, true)
+					if oerr != nil {
+						return nil, oerr
+					}
 				}
 			}
 			lyClrMap := make(map[string]string, len(m.clrMap))

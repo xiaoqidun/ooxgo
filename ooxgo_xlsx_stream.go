@@ -55,6 +55,8 @@ var (
 	xlsxStreamWriteSSMemLimitItems       = 100000
 	xlsxStreamWriteSSDedupLimit          = 200000
 	xlsxStreamSheetBufPool               = sync.Pool{}
+	xlsxXMLCommentEnd                    = []byte("-->")
+	xlsxXMLCDATAEnd                      = []byte("]]>")
 )
 
 // SheetStreamOption 配置流式写出工作表的页面设置、冻结/拆分窗格、视图、标签色、隐藏状态、筛选、保护、维度与字符串存储模式
@@ -997,23 +999,23 @@ func NewWorkbookStreamWriterFromReader(w io.Writer, src *Reader, opts ...WriteOp
 		if sstErr == nil && len(sstRaw) > 0 {
 			sw.tplOrigSSTPath = sstPath
 			sw.tplSSTPlainIndex = make(map[string]int)
-			sStr := string(sstRaw)
-			if os, oe, cs, ce, fullName, selfClose, found := xlsxStreamFindXMLElement(sStr, "sst"); found {
+			if osPos, oePos, csPos, cePos, fullName, selfClose, found := xlsxStreamFindXMLElementBytes(sstRaw, "sst"); found {
 				if selfClose {
-					openTag := sStr[os:oe]
-					if strings.HasSuffix(openTag, "/>") {
-						openTag = openTag[:len(openTag)-2] + ">"
-					}
-					sw.tplOrigSSTOpenTag = openTag
-					sw.tplOrigSSTCloseTag = "</" + fullName + ">"
-				} else if cs >= oe {
-					sw.tplOrigSSTOpenTag = sStr[os:oe]
-					sw.tplOrigSSTCloseTag = sStr[cs:ce]
-					if eos, _, _, _, _, _, hasExt := xlsxStreamFindDirectChildXMLElement(sStr, "extLst"); hasExt && eos >= oe && eos <= cs {
-						sw.tplOrigSSTBody = append([]byte(nil), sstRaw[oe:eos]...)
-						sw.tplOrigSSTTail = append([]byte(nil), sstRaw[eos:cs]...)
+					openBytes := sstRaw[osPos:oePos]
+					if bytes.HasSuffix(openBytes, []byte("/>")) {
+						sw.tplOrigSSTOpenTag = string(openBytes[:len(openBytes)-2]) + ">"
 					} else {
-						sw.tplOrigSSTBody = append([]byte(nil), sstRaw[oe:cs]...)
+						sw.tplOrigSSTOpenTag = string(openBytes)
+					}
+					sw.tplOrigSSTCloseTag = "</" + string(fullName) + ">"
+				} else if csPos >= oePos {
+					sw.tplOrigSSTOpenTag = string(sstRaw[osPos:oePos])
+					sw.tplOrigSSTCloseTag = string(sstRaw[csPos:cePos])
+					if eos, _, _, _, _, _, hasExt := xlsxStreamFindDirectChildXMLElementBytes(sstRaw, "extLst"); hasExt && eos >= oePos && eos <= csPos {
+						sw.tplOrigSSTBody = append([]byte(nil), sstRaw[oePos:eos]...)
+						sw.tplOrigSSTTail = append([]byte(nil), sstRaw[eos:csPos]...)
+					} else {
+						sw.tplOrigSSTBody = append([]byte(nil), sstRaw[oePos:csPos]...)
 					}
 				}
 			}
@@ -1648,14 +1650,96 @@ func xlsxStreamCountStylesSectionsCheckedWithPkg(stylesXML []byte, pkg *opcPacka
 	return xfCnt, fontCnt, fillCnt, borderCnt, dxfCnt, numFmtCnt, maxNumFmtID, nil
 }
 
-// xlsxStreamFindXMLElement 在XML字符串中按本地标签名查找首个顶层/指定元素的起止字节位置（兼容命名空间前缀与自闭合标签）
-// 入参: xmlStr 原始XML文本, localName 目标本地标签名
-// 返回: int 开标签起始, int 开标签结束(含'>'), int 闭标签起始(自闭合时等于openEnd), int 闭标签结束, string 完整标签名(含前缀), bool 是否自闭合, bool 是否命中
-func xlsxStreamFindXMLElement(xmlStr, localName string) (int, int, int, int, string, bool, bool) {
-	n := len(xmlStr)
+// xlsxStreamXMLIndexByte 在string或[]byte中查找目标字节首次出现位置，复用标准库SIMD实现
+// 入参: s XML文本或字节切片, c 目标字节
+// 返回: int 首次出现下标，未找到返回-1
+func xlsxStreamXMLIndexByte[T ~string | ~[]byte](s T, c byte) int {
+	switch v := any(s).(type) {
+	case []byte:
+		return bytes.IndexByte(v, c)
+	case string:
+		return strings.IndexByte(v, c)
+	default:
+		for i := 0; i < len(s); i++ {
+			if s[i] == c {
+				return i
+			}
+		}
+		return -1
+	}
+}
+
+// xlsxStreamXMLIndex 在string或[]byte中查找短定界符子串首次出现位置，复用标准库查找且零额外分配
+// 入参: s XML文本或字节切片, sep 目标ASCII定界符
+// 返回: int 首次出现下标，未找到返回-1
+func xlsxStreamXMLIndex[T ~string | ~[]byte](s T, sep string) int {
+	switch v := any(s).(type) {
+	case []byte:
+		switch sep {
+		case "-->":
+			return bytes.Index(v, xlsxXMLCommentEnd)
+		case "]]>":
+			return bytes.Index(v, xlsxXMLCDATAEnd)
+		default:
+			return bytes.Index(v, []byte(sep))
+		}
+	case string:
+		return strings.Index(v, sep)
+	default:
+		m := len(sep)
+		if m == 0 {
+			return 0
+		}
+		for i := 0; i+m <= len(s); i++ {
+			ok := true
+			for j := 0; j < m; j++ {
+				if s[i+j] != sep[j] {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return i
+			}
+		}
+		return -1
+	}
+}
+
+// xlsxStreamXMLEqualLocal 零分配比较string或[]byte本地标签名与目标名称是否相等
+// 入参: loc 扫描得到的本地标签名视图, localName 目标本地标签名
+// 返回: bool 是否完全相等
+func xlsxStreamXMLEqualLocal[T ~string | ~[]byte](loc T, localName string) bool {
+	if len(loc) != len(localName) {
+		return false
+	}
+	for i := 0; i < len(localName); i++ {
+		if loc[i] != localName[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// xlsxStreamXMLHasCDATA 判断偏移pos处是否以<![CDATA[前缀开始
+// 入参: data XML文本或字节切片, pos 当前偏移
+// 返回: bool 是否为CDATA起始标记
+func xlsxStreamXMLHasCDATA[T ~string | ~[]byte](data T, pos int) bool {
+	return pos+9 <= len(data) &&
+		data[pos+1] == '!' && data[pos+2] == '[' && data[pos+3] == 'C' &&
+		data[pos+4] == 'D' && data[pos+5] == 'A' && data[pos+6] == 'T' &&
+		data[pos+7] == 'A' && data[pos+8] == '['
+}
+
+// xlsxStreamFindXMLElementGeneric 在string或[]byte中零拷贝按本地标签名查找首个目标元素起止字节位置
+// 入参: data 原始XML文本或字节切片, localName 目标本地标签名
+// 返回: int 开标签起始, int 开标签结束(含'>'), int 闭标签起始(自闭合时等于openEnd), int 闭标签结束, T 完整标签名视图, bool 是否自闭合, bool 是否命中
+func xlsxStreamFindXMLElementGeneric[T ~string | ~[]byte](data T, localName string) (int, int, int, int, T, bool, bool) {
+	var zero T
+	n := len(data)
 	i := 0
 	for i < n {
-		lt := strings.IndexByte(xmlStr[i:], '<')
+		lt := xlsxStreamXMLIndexByte(data[i:], '<')
 		if lt < 0 {
 			break
 		}
@@ -1663,29 +1747,22 @@ func xlsxStreamFindXMLElement(xmlStr, localName string) (int, int, int, int, str
 		if pos+1 >= n {
 			break
 		}
-		if strings.HasPrefix(xmlStr[pos:], "<!--") {
-			if end := strings.Index(xmlStr[pos+4:], "-->"); end >= 0 {
+		if pos+4 <= n && data[pos+1] == '!' && data[pos+2] == '-' && data[pos+3] == '-' {
+			if end := xlsxStreamXMLIndex(data[pos+4:], "-->"); end >= 0 {
 				i = pos + 4 + end + 3
 				continue
 			}
 			break
 		}
-		if strings.HasPrefix(xmlStr[pos:], "<![CDATA[") {
-			if end := strings.Index(xmlStr[pos+9:], "]]>"); end >= 0 {
+		if xlsxStreamXMLHasCDATA(data, pos) {
+			if end := xlsxStreamXMLIndex(data[pos+9:], "]]>"); end >= 0 {
 				i = pos + 9 + end + 3
 				continue
 			}
 			break
 		}
-		if xmlStr[pos+1] == '?' || xmlStr[pos+1] == '!' {
-			if gt := strings.IndexByte(xmlStr[pos:], '>'); gt >= 0 {
-				i = pos + gt + 1
-				continue
-			}
-			break
-		}
-		if xmlStr[pos+1] == '/' {
-			if gt := strings.IndexByte(xmlStr[pos:], '>'); gt >= 0 {
+		if data[pos+1] == '?' || data[pos+1] == '!' || data[pos+1] == '/' {
+			if gt := xlsxStreamXMLIndexByte(data[pos:], '>'); gt >= 0 {
 				i = pos + gt + 1
 				continue
 			}
@@ -1693,18 +1770,18 @@ func xlsxStreamFindXMLElement(xmlStr, localName string) (int, int, int, int, str
 		}
 		nameStart := pos + 1
 		j := nameStart
-		for j < n && xmlStr[j] != ' ' && xmlStr[j] != '\t' && xmlStr[j] != '\r' && xmlStr[j] != '\n' && xmlStr[j] != '>' && xmlStr[j] != '/' {
+		for j < n && data[j] != ' ' && data[j] != '\t' && data[j] != '\r' && data[j] != '\n' && data[j] != '>' && data[j] != '/' {
 			j++
 		}
-		fullName := xmlStr[nameStart:j]
+		fullName := data[nameStart:j]
 		loc := fullName
-		if colon := strings.IndexByte(fullName, ':'); colon >= 0 {
+		if colon := xlsxStreamXMLIndexByte(fullName, ':'); colon >= 0 {
 			loc = fullName[colon+1:]
 		}
 		k := j
 		var quote byte
 		for k < n {
-			c := xmlStr[k]
+			c := data[k]
 			if quote != 0 {
 				if c == quote {
 					quote = 0
@@ -1726,8 +1803,8 @@ func xlsxStreamFindXMLElement(xmlStr, localName string) (int, int, int, int, str
 			break
 		}
 		openEnd := k + 1
-		selfClose := k > pos && xmlStr[k-1] == '/'
-		if loc != localName {
+		selfClose := k > pos && data[k-1] == '/'
+		if !xlsxStreamXMLEqualLocal(loc, localName) {
 			i = openEnd
 			continue
 		}
@@ -1737,7 +1814,7 @@ func xlsxStreamFindXMLElement(xmlStr, localName string) (int, int, int, int, str
 		depth := 1
 		scan := openEnd
 		for scan < n && depth > 0 {
-			nlt := strings.IndexByte(xmlStr[scan:], '<')
+			nlt := xlsxStreamXMLIndexByte(data[scan:], '<')
 			if nlt < 0 {
 				break
 			}
@@ -1745,45 +1822,45 @@ func xlsxStreamFindXMLElement(xmlStr, localName string) (int, int, int, int, str
 			if p+1 >= n {
 				break
 			}
-			if strings.HasPrefix(xmlStr[p:], "<!--") {
-				if end := strings.Index(xmlStr[p+4:], "-->"); end >= 0 {
+			if p+4 <= n && data[p+1] == '!' && data[p+2] == '-' && data[p+3] == '-' {
+				if end := xlsxStreamXMLIndex(data[p+4:], "-->"); end >= 0 {
 					scan = p + 4 + end + 3
 					continue
 				}
 				break
 			}
-			if strings.HasPrefix(xmlStr[p:], "<![CDATA[") {
-				if end := strings.Index(xmlStr[p+9:], "]]>"); end >= 0 {
+			if xlsxStreamXMLHasCDATA(data, p) {
+				if end := xlsxStreamXMLIndex(data[p+9:], "]]>"); end >= 0 {
 					scan = p + 9 + end + 3
 					continue
 				}
 				break
 			}
-			if xmlStr[p+1] == '?' || xmlStr[p+1] == '!' {
-				if gt := strings.IndexByte(xmlStr[p:], '>'); gt >= 0 {
+			if data[p+1] == '?' || data[p+1] == '!' {
+				if gt := xlsxStreamXMLIndexByte(data[p:], '>'); gt >= 0 {
 					scan = p + gt + 1
 					continue
 				}
 				break
 			}
-			isEnd := xmlStr[p+1] == '/'
+			isEnd := data[p+1] == '/'
 			ns := p + 1
 			if isEnd {
 				ns++
 			}
 			ne := ns
-			for ne < n && xmlStr[ne] != ' ' && xmlStr[ne] != '\t' && xmlStr[ne] != '\r' && xmlStr[ne] != '\n' && xmlStr[ne] != '>' && xmlStr[ne] != '/' {
+			for ne < n && data[ne] != ' ' && data[ne] != '\t' && data[ne] != '\r' && data[ne] != '\n' && data[ne] != '>' && data[ne] != '/' {
 				ne++
 			}
-			fn := xmlStr[ns:ne]
+			fn := data[ns:ne]
 			floc := fn
-			if colon := strings.IndexByte(fn, ':'); colon >= 0 {
+			if colon := xlsxStreamXMLIndexByte(fn, ':'); colon >= 0 {
 				floc = fn[colon+1:]
 			}
 			q := byte(0)
 			gt := ne
 			for gt < n {
-				c := xmlStr[gt]
+				c := data[gt]
 				if q != 0 {
 					if c == q {
 						q = 0
@@ -1804,8 +1881,8 @@ func xlsxStreamFindXMLElement(xmlStr, localName string) (int, int, int, int, str
 			if gt >= n {
 				break
 			}
-			scFlag := !isEnd && gt > p && xmlStr[gt-1] == '/'
-			if floc == localName {
+			scFlag := !isEnd && gt > p && data[gt-1] == '/'
+			if xlsxStreamXMLEqualLocal(floc, localName) {
 				if isEnd {
 					depth--
 					if depth == 0 {
@@ -1819,18 +1896,19 @@ func xlsxStreamFindXMLElement(xmlStr, localName string) (int, int, int, int, str
 		}
 		return pos, openEnd, n, n, fullName, false, true
 	}
-	return -1, -1, -1, -1, "", false, false
+	return -1, -1, -1, -1, zero, false, false
 }
 
-// xlsxStreamFindDirectChildXMLElement 在XML字符串中仅查找根元素直接子级(深度1)的首个指定本地标签起止位置（兼容前缀与自闭合）
-// 入参: xmlStr 原始XML文本, localName 目标直接子元素本地标签名
-// 返回: int 开标签起始, int 开标签结束(含'>'), int 闭标签起始, int 闭标签结束, string 完整标签名, bool 是否自闭合, bool 是否命中
-func xlsxStreamFindDirectChildXMLElement(xmlStr, localName string) (int, int, int, int, string, bool, bool) {
-	n := len(xmlStr)
+// xlsxStreamFindDirectChildXMLElementGeneric 在string或[]byte中零拷贝仅查找根元素直接子级(深度1)的首个指定本地标签起止位置
+// 入参: data 原始XML文本或字节切片, localName 目标直接子元素本地标签名
+// 返回: int 开标签起始, int 开标签结束(含'>'), int 闭标签起始, int 闭标签结束, T 完整标签名视图, bool 是否自闭合, bool 是否命中
+func xlsxStreamFindDirectChildXMLElementGeneric[T ~string | ~[]byte](data T, localName string) (int, int, int, int, T, bool, bool) {
+	var zero T
+	n := len(data)
 	i := 0
 	depth := 0
 	for i < n {
-		lt := strings.IndexByte(xmlStr[i:], '<')
+		lt := xlsxStreamXMLIndexByte(data[i:], '<')
 		if lt < 0 {
 			break
 		}
@@ -1838,45 +1916,45 @@ func xlsxStreamFindDirectChildXMLElement(xmlStr, localName string) (int, int, in
 		if pos+1 >= n {
 			break
 		}
-		if strings.HasPrefix(xmlStr[pos:], "<!--") {
-			if end := strings.Index(xmlStr[pos+4:], "-->"); end >= 0 {
+		if pos+4 <= n && data[pos+1] == '!' && data[pos+2] == '-' && data[pos+3] == '-' {
+			if end := xlsxStreamXMLIndex(data[pos+4:], "-->"); end >= 0 {
 				i = pos + 4 + end + 3
 				continue
 			}
 			break
 		}
-		if strings.HasPrefix(xmlStr[pos:], "<![CDATA[") {
-			if end := strings.Index(xmlStr[pos+9:], "]]>"); end >= 0 {
+		if xlsxStreamXMLHasCDATA(data, pos) {
+			if end := xlsxStreamXMLIndex(data[pos+9:], "]]>"); end >= 0 {
 				i = pos + 9 + end + 3
 				continue
 			}
 			break
 		}
-		if xmlStr[pos+1] == '?' || xmlStr[pos+1] == '!' {
-			if gt := strings.IndexByte(xmlStr[pos:], '>'); gt >= 0 {
+		if data[pos+1] == '?' || data[pos+1] == '!' {
+			if gt := xlsxStreamXMLIndexByte(data[pos:], '>'); gt >= 0 {
 				i = pos + gt + 1
 				continue
 			}
 			break
 		}
-		isEnd := xmlStr[pos+1] == '/'
+		isEnd := data[pos+1] == '/'
 		nameStart := pos + 1
 		if isEnd {
 			nameStart++
 		}
 		j := nameStart
-		for j < n && xmlStr[j] != ' ' && xmlStr[j] != '\t' && xmlStr[j] != '\r' && xmlStr[j] != '\n' && xmlStr[j] != '>' && xmlStr[j] != '/' {
+		for j < n && data[j] != ' ' && data[j] != '\t' && data[j] != '\r' && data[j] != '\n' && data[j] != '>' && data[j] != '/' {
 			j++
 		}
-		fullName := xmlStr[nameStart:j]
+		fullName := data[nameStart:j]
 		loc := fullName
-		if colon := strings.IndexByte(fullName, ':'); colon >= 0 {
+		if colon := xlsxStreamXMLIndexByte(fullName, ':'); colon >= 0 {
 			loc = fullName[colon+1:]
 		}
 		k := j
 		var quote byte
 		for k < n {
-			c := xmlStr[k]
+			c := data[k]
 			if quote != 0 {
 				if c == quote {
 					quote = 0
@@ -1903,15 +1981,15 @@ func xlsxStreamFindDirectChildXMLElement(xmlStr, localName string) (int, int, in
 			i = openEnd
 			continue
 		}
-		selfClose := k > pos && xmlStr[k-1] == '/'
-		if depth == 1 && loc == localName {
+		selfClose := k > pos && data[k-1] == '/'
+		if depth == 1 && xlsxStreamXMLEqualLocal(loc, localName) {
 			if selfClose {
 				return pos, openEnd, openEnd, openEnd, fullName, true, true
 			}
 			subDepth := 1
 			scan := openEnd
 			for scan < n && subDepth > 0 {
-				nlt := strings.IndexByte(xmlStr[scan:], '<')
+				nlt := xlsxStreamXMLIndexByte(data[scan:], '<')
 				if nlt < 0 {
 					break
 				}
@@ -1919,33 +1997,40 @@ func xlsxStreamFindDirectChildXMLElement(xmlStr, localName string) (int, int, in
 				if p+1 >= n {
 					break
 				}
-				if strings.HasPrefix(xmlStr[p:], "<!--") {
-					if end := strings.Index(xmlStr[p+4:], "-->"); end >= 0 {
+				if p+4 <= n && data[p+1] == '!' && data[p+2] == '-' && data[p+3] == '-' {
+					if end := xlsxStreamXMLIndex(data[p+4:], "-->"); end >= 0 {
 						scan = p + 4 + end + 3
 						continue
 					}
 					break
 				}
-				if xmlStr[p+1] == '?' || xmlStr[p+1] == '!' {
-					if gt := strings.IndexByte(xmlStr[p:], '>'); gt >= 0 {
+				if xlsxStreamXMLHasCDATA(data, p) {
+					if end := xlsxStreamXMLIndex(data[p+9:], "]]>"); end >= 0 {
+						scan = p + 9 + end + 3
+						continue
+					}
+					break
+				}
+				if data[p+1] == '?' || data[p+1] == '!' {
+					if gt := xlsxStreamXMLIndexByte(data[p:], '>'); gt >= 0 {
 						scan = p + gt + 1
 						continue
 					}
 					break
 				}
-				subEnd := xmlStr[p+1] == '/'
+				subEnd := data[p+1] == '/'
 				ns := p + 1
 				if subEnd {
 					ns++
 				}
 				ne := ns
-				for ne < n && xmlStr[ne] != ' ' && xmlStr[ne] != '\t' && xmlStr[ne] != '\r' && xmlStr[ne] != '\n' && xmlStr[ne] != '>' && xmlStr[ne] != '/' {
+				for ne < n && data[ne] != ' ' && data[ne] != '\t' && data[ne] != '\r' && data[ne] != '\n' && data[ne] != '>' && data[ne] != '/' {
 					ne++
 				}
 				q := byte(0)
 				gt := ne
 				for gt < n {
-					c := xmlStr[gt]
+					c := data[gt]
 					if q != 0 {
 						if c == q {
 							q = 0
@@ -1966,7 +2051,7 @@ func xlsxStreamFindDirectChildXMLElement(xmlStr, localName string) (int, int, in
 				if gt >= n {
 					break
 				}
-				scFlag := !subEnd && gt > p && xmlStr[gt-1] == '/'
+				scFlag := !subEnd && gt > p && data[gt-1] == '/'
 				if subEnd {
 					subDepth--
 					if subDepth == 0 {
@@ -1984,7 +2069,35 @@ func xlsxStreamFindDirectChildXMLElement(xmlStr, localName string) (int, int, in
 		}
 		i = openEnd
 	}
-	return -1, -1, -1, -1, "", false, false
+	return -1, -1, -1, -1, zero, false, false
+}
+
+// xlsxStreamFindXMLElementBytes 在XML字节切片中零string拷贝按本地标签名查找首个目标元素起止字节位置
+// 入参: data 原始XML字节切片, localName 目标本地标签名
+// 返回: int 开标签起始, int 开标签结束(含'>'), int 闭标签起始(自闭合时等于openEnd), int 闭标签结束, []byte 完整标签名字节视图, bool 是否自闭合, bool 是否命中
+func xlsxStreamFindXMLElementBytes(data []byte, localName string) (int, int, int, int, []byte, bool, bool) {
+	return xlsxStreamFindXMLElementGeneric(data, localName)
+}
+
+// xlsxStreamFindDirectChildXMLElementBytes 在XML字节切片中零string拷贝仅查找根元素直接子级(深度1)的首个指定本地标签起止位置
+// 入参: data 原始XML字节切片, localName 目标直接子元素本地标签名
+// 返回: int 开标签起始, int 开标签结束(含'>'), int 闭标签起始, int 闭标签结束, []byte 完整标签名字节视图, bool 是否自闭合, bool 是否命中
+func xlsxStreamFindDirectChildXMLElementBytes(data []byte, localName string) (int, int, int, int, []byte, bool, bool) {
+	return xlsxStreamFindDirectChildXMLElementGeneric(data, localName)
+}
+
+// xlsxStreamFindXMLElement 在XML字符串中按本地标签名查找首个顶层/指定元素的起止字节位置
+// 入参: xmlStr 原始XML文本, localName 目标本地标签名
+// 返回: int 开标签起始, int 开标签结束(含'>'), int 闭标签起始(自闭合时等于openEnd), int 闭标签结束, string 完整标签名(含前缀), bool 是否自闭合, bool 是否命中
+func xlsxStreamFindXMLElement(xmlStr, localName string) (int, int, int, int, string, bool, bool) {
+	return xlsxStreamFindXMLElementGeneric(xmlStr, localName)
+}
+
+// xlsxStreamFindDirectChildXMLElement 在XML字符串中仅查找根元素直接子级(深度1)的首个指定本地标签起止位置
+// 入参: xmlStr 原始XML文本, localName 目标直接子元素本地标签名
+// 返回: int 开标签起始, int 开标签结束(含'>'), int 闭标签起始, int 闭标签结束, string 完整标签名, bool 是否自闭合, bool 是否命中
+func xlsxStreamFindDirectChildXMLElement(xmlStr, localName string) (int, int, int, int, string, bool, bool) {
+	return xlsxStreamFindDirectChildXMLElementGeneric(xmlStr, localName)
 }
 
 // xlsxStreamEscapeAttrVal 对XML属性值字符串执行严格转义并过滤非法XML控制字符
@@ -4914,7 +5027,7 @@ func xlsxStreamMergeTemplateRichDataParts(origStructXML, origRVXML, origRelXML [
 // 入参: raw XML字节切片, localName 目标本地标签名
 // 返回: []byte 匹配到的完整元素切片（未找到为nil）
 func xlsxStreamFindTagSliceBytes(raw []byte, localName string) []byte {
-	os, _, _, ce, _, _, ok := xlsxStreamFindXMLElement(string(raw), localName)
+	os, _, _, ce, _, _, ok := xlsxStreamFindXMLElementBytes(raw, localName)
 	if !ok || os < 0 || ce <= os || ce > len(raw) {
 		return nil
 	}

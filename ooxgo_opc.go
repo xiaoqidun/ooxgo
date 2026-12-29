@@ -38,6 +38,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"hash/crc32"
 	"io"
 	"math"
 	"math/big"
@@ -45,10 +46,12 @@ import (
 	"os"
 	"path"
 	"reflect"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -176,6 +179,13 @@ const (
 	c14nMaxDepth                   = 1024
 	c14nMaxNodesDefault            = 2000000
 	opcOverlapMinLimitBytes        = int64(4 << 20)
+	opcOverlapLazyEntryThreshold   = 32
+	opcOverlapLazyDecompRatioDiv   = 2
+	opcParallelCompMinEntries      = 4
+	opcParallelCompMinBytes        = 256 << 10
+	opcParallelCompBytesPerWorker  = 64 << 10
+	opcParallelCompMaxWorkers      = 8
+	opcFlateScratchMaxCap          = 256 << 10
 	asn1MaxOctetDepth              = 64
 	xmlScannerMaxDepth             = 4096
 	xmlScannerMaxNSStack           = 8192
@@ -204,6 +214,11 @@ var (
 	opcMaxRelsBytes             = opcMaxRelsBytesDefault
 	c14nMaxNodes                = c14nMaxNodesDefault
 	xadesMaxTimestampTokens     = xadesMaxTimestampTokensDefault
+	opcRawCompBufPool           = sync.Pool{
+		New: func() any {
+			return new([]byte)
+		},
+	}
 )
 
 // OPC容器媒体魔数、CMS时间戳OID与OOXML Strict命名空间映射
@@ -517,6 +532,10 @@ type opcOverlapTracker struct {
 	overlappedKeys map[string]bool
 	ranges         []opcOverlapRange
 	detected       bool
+	prescanned     bool
+	prescanDone    chan struct{}
+	pendingFiles   []*zip.File
+	pendingRawSize int64
 }
 
 // opcPackage 表示基于ZIP的只读OPC文档容器
@@ -581,9 +600,24 @@ type opcMediaPool struct {
 	prefixLower string
 	nextIndex   int
 	srcRawSize  int64
+	lazyPkg     *opcPackage
+	warmed      bool
 	byHash      map[opcMediaKey]string
 	used        map[string]bool
 	pending     []opcMediaPending
+}
+
+// opcPreparedEntry 保存opcWriter并发预压缩与有序写出阶段的单条ZIP归档条目
+type opcPreparedEntry struct {
+	name        string
+	payload     []byte
+	rawFile     *zip.File
+	contentType string
+	method      uint16
+	crc         uint32
+	comp        []byte
+	compDone    bool
+	err         error
 }
 
 // opcWriter 表示高速流式OPC容器写出器
@@ -629,17 +663,19 @@ type pooledFlateWriteCloser struct {
 
 // opcLimitedReadCloser 封装OPC部件只读解压流并强制执行单部件与跨独特部件峰值解压安全上限
 type opcLimitedReadCloser struct {
-	mu           sync.Mutex
-	rc           io.ReadCloser
-	partKey      string
-	hasPartLimit bool
-	partLimit    int64
-	readSoFar    int64
-	total        *opcDecompTracker
-	extraTotal   *opcDecompTracker
-	thirdTotal   *opcDecompTracker
-	exceededErr  error
-	closed       bool
+	mu                 sync.Mutex
+	rc                 io.ReadCloser
+	partKey            string
+	hasPartLimit       bool
+	partLimit          int64
+	readSoFar          int64
+	total              *opcDecompTracker
+	extraTotal         *opcDecompTracker
+	thirdTotal         *opcDecompTracker
+	lazyOverlapDet     *opcOverlapTracker
+	lazyOverlapTracker *opcDecompTracker
+	exceededErr        error
+	closed             bool
 }
 
 // xmlEventKind 表示XML流扫描事件类型
@@ -6284,12 +6320,28 @@ func openOPCWithLimits(r io.ReaderAt, size int64, limits ContainerLimits) (*opcP
 			dupEntries = append(dupEntries, k)
 		}
 	}
+	minPhysical := uint64(22)
+	minOverflow := false
 	for _, f := range zr.File {
 		if isOPCEscapingPath(f.Name) {
 			return nil, fmt.Errorf("%w: invalid zip entry path %q", ErrUnsupportedFormat, f.Name)
 		}
 		if hashIdx := strings.IndexByte(f.Name, '#'); hashIdx >= 0 && isOPCEscapingPath(f.Name[:hashIdx]) {
 			return nil, fmt.Errorf("%w: invalid zip entry path %q", ErrUnsupportedFormat, f.Name)
+		}
+		if !minOverflow {
+			nameLen := uint64(len(f.Name))
+			headerBytes := uint64(76) + nameLen*2
+			if f.CompressedSize64 > math.MaxUint64-headerBytes {
+				minOverflow = true
+			} else {
+				entryMin := headerBytes + f.CompressedSize64
+				if entryMin > math.MaxUint64-minPhysical {
+					minOverflow = true
+				} else {
+					minPhysical += entryMin
+				}
+			}
 		}
 		norm := normalizeOPCPartName(f.Name)
 		canon := canonicalOPCPartKey(f.Name)
@@ -6364,7 +6416,11 @@ func openOPCWithLimits(r io.ReaderAt, size int64, limits ContainerLimits) (*opcP
 		relsCache:      make(map[string]map[string]opcRel),
 		relsOrderCache: make(map[string][]opcRel),
 	}
-	pkg.overlapDet.prescan(zr.File, size)
+	if size > 0 && (minOverflow || minPhysical > uint64(size)) {
+		pkg.overlapDet.prescan(zr.File, size)
+	} else {
+		pkg.overlapDet.armLazy(zr.File, size)
+	}
 	return pkg, nil
 }
 
@@ -6401,14 +6457,234 @@ func readOPCZipFileBounded(f *zip.File, partKey string, partLimit int64, total *
 // 入参: f 源ZIP条目, partKey 规范化部件键, partLimit 单部件上限, total 包级峰值追踪器, extraTotal 可选第二峰值追踪器, thirdTotal 可选第三峰值追踪器
 // 返回: []byte 读取的完整字节内容, error 打开、超限或读取错误
 func readOPCZipFileBounded3(f *zip.File, partKey string, partLimit int64, total, extraTotal, thirdTotal *opcDecompTracker) ([]byte, error) {
+	return readOPCZipFileBoundedLazy(f, partKey, partLimit, total, extraTotal, thirdTotal, nil, nil)
+}
+
+// readOPCZipFileBoundedLazy 按单部件、三路跨独特部件峰值与可选惰性重叠触发器读取ZIP条目完整内容，小中Deflate条目走gfxgo.DecompressFlateLimit零中间流快路径
+// 入参: f 源ZIP条目, partKey 规范化部件键, partLimit 单部件上限, total 包级峰值追踪器, extraTotal 可选第二峰值追踪器, thirdTotal 可选第三峰值追踪器, lazyDet 可选惰性重叠追踪器, lazyTracker 可选重叠解压上限追踪器
+// 返回: []byte 读取的完整字节内容, error 打开、超限或读取错误
+func readOPCZipFileBoundedLazy(f *zip.File, partKey string, partLimit int64, total, extraTotal, thirdTotal *opcDecompTracker, lazyDet *opcOverlapTracker, lazyTracker *opcDecompTracker) ([]byte, error) {
 	if f == nil {
 		return nil, ErrPartNotFound
+	}
+	const (
+		limitOwnerNone = iota
+		limitOwnerTotal
+		limitOwnerExtra
+		limitOwnerThird
+		limitOwnerActiveLazy
+		limitOwnerPart
+		limitOwnerLazy
+	)
+	var activeLazyTr *opcDecompTracker
+	hasLazy := lazyDet != nil && lazyTracker != nil && lazyTracker.limit > 0
+	triggerAt := int64(0)
+	if hasLazy {
+		triggerAt = max(int64(1), lazyTracker.limit/opcOverlapLazyDecompRatioDiv)
+		if f.UncompressedSize64 == 0 || lazyDet.isPrescanned() || f.UncompressedSize64 >= uint64(triggerAt) {
+			lazyDet.ensurePrescan()
+			if lazyDet.isOverlapped(partKey) {
+				activeLazyTr = lazyTracker
+			}
+			lazyDet = nil
+			lazyTracker = nil
+			hasLazy = false
+		}
+	}
+	if f.Method == zip.Deflate && f.CompressedSize64 > 0 && f.CompressedSize64 <= uint64(opcReadPartMaxInitCap) {
+		effLimit := int64(0)
+		hasLimit := false
+		limitOwner := limitOwnerNone
+		if total != nil && total.limit > 0 {
+			rem := total.remaining(partKey, 0)
+			if !hasLimit || rem <= effLimit {
+				effLimit = rem
+				hasLimit = true
+				limitOwner = limitOwnerTotal
+			}
+		}
+		if extraTotal != nil && extraTotal.limit > 0 {
+			rem := extraTotal.remaining(partKey, 0)
+			if !hasLimit || rem <= effLimit {
+				effLimit = rem
+				hasLimit = true
+				limitOwner = limitOwnerExtra
+			}
+		}
+		if thirdTotal != nil && thirdTotal.limit > 0 {
+			rem := thirdTotal.remaining(partKey, 0)
+			if !hasLimit || rem <= effLimit {
+				effLimit = rem
+				hasLimit = true
+				limitOwner = limitOwnerThird
+			}
+		}
+		if activeLazyTr != nil && activeLazyTr.limit > 0 {
+			rem := activeLazyTr.remaining(partKey, 0)
+			if !hasLimit || rem <= effLimit {
+				effLimit = rem
+				hasLimit = true
+				limitOwner = limitOwnerActiveLazy
+			}
+		}
+		if partLimit > 0 && (!hasLimit || partLimit <= effLimit) {
+			effLimit = partLimit
+			hasLimit = true
+			limitOwner = limitOwnerPart
+		}
+		if hasLazy {
+			rem := lazyTracker.remaining(partKey, 0)
+			if !hasLimit || rem < effLimit {
+				if rem == 0 {
+					lazyDet.ensurePrescan()
+					if lazyDet.isOverlapped(partKey) {
+						activeLazyTr = lazyTracker
+						effLimit = 0
+						hasLimit = true
+						limitOwner = limitOwnerActiveLazy
+					}
+					lazyDet = nil
+					lazyTracker = nil
+					hasLazy = false
+				} else {
+					effLimit = rem
+					hasLimit = true
+					limitOwner = limitOwnerLazy
+				}
+			}
+		}
+		if !hasLimit || effLimit > 0 {
+			if rawR, rerr := f.OpenRaw(); rerr == nil {
+				compLen := int(f.CompressedSize64)
+				bp := opcRawCompBufPool.Get().(*[]byte)
+				comp := *bp
+				if cap(comp) < compLen {
+					comp = make([]byte, compLen)
+				} else {
+					comp = comp[:compLen]
+				}
+				_, readErr := io.ReadFull(rawR, comp)
+				if readErr == nil {
+					initCap := 0
+					if f.UncompressedSize64 > 0 {
+						capVal := min(f.UncompressedSize64, uint64(opcReadPartMaxInitCap))
+						if hasLimit && capVal > uint64(effLimit) {
+							capVal = uint64(effLimit)
+						}
+						initCap = int(capVal)
+					}
+					maxOut := int64(0)
+					if hasLimit {
+						maxOut = effLimit
+					}
+					dst := make([]byte, 0, initCap)
+					out, derr := gfxgo.DecompressFlateLimit(dst, comp, maxOut)
+					if cap(comp) <= opcFlateScratchMaxCap {
+						*bp = comp[:0]
+						opcRawCompBufPool.Put(bp)
+					}
+					if derr == nil && uint64(len(out)) == f.UncompressedSize64 && crc32.ChecksumIEEE(out) == f.CRC32 {
+						nOut := int64(len(out))
+						if activeLazyTr != nil {
+							if aerr := activeLazyTr.advance(partKey, nOut); aerr != nil {
+								return nil, aerr
+							}
+						} else if hasLazy && nOut >= triggerAt {
+							lazyDet.ensurePrescan()
+							if lazyDet.isOverlapped(partKey) {
+								if aerr := lazyTracker.advance(partKey, nOut); aerr != nil {
+									return nil, aerr
+								}
+							}
+						}
+						if thirdTotal != nil {
+							if aerr := thirdTotal.advance(partKey, nOut); aerr != nil {
+								return nil, aerr
+							}
+						}
+						if extraTotal != nil {
+							if aerr := extraTotal.advance(partKey, nOut); aerr != nil {
+								return nil, aerr
+							}
+						}
+						if total != nil {
+							if aerr := total.advance(partKey, nOut); aerr != nil {
+								return nil, aerr
+							}
+						}
+						return out, nil
+					}
+					if errors.Is(derr, gfxgo.ErrLimit) && hasLimit {
+						over := effLimit + 1
+						switch limitOwner {
+						case limitOwnerPart:
+							return nil, fmt.Errorf("%w: opc part decompressed size exceeds limit %d", ErrLimitExceeded, partLimit)
+						case limitOwnerTotal:
+							if aerr := total.advance(partKey, over); aerr != nil {
+								return nil, aerr
+							}
+						case limitOwnerExtra:
+							if aerr := extraTotal.advance(partKey, over); aerr != nil {
+								return nil, aerr
+							}
+						case limitOwnerThird:
+							if aerr := thirdTotal.advance(partKey, over); aerr != nil {
+								return nil, aerr
+							}
+						case limitOwnerActiveLazy:
+							if aerr := activeLazyTr.advance(partKey, over); aerr != nil {
+								return nil, aerr
+							}
+						case limitOwnerLazy:
+							lazyDet.ensurePrescan()
+							if lazyDet.isOverlapped(partKey) {
+								if aerr := lazyTracker.advance(partKey, over); aerr != nil {
+									return nil, aerr
+								}
+							}
+							lazyDet = nil
+							lazyTracker = nil
+							hasLazy = false
+						}
+					} else if derr == nil && hasLazy && int64(len(out)) >= triggerAt {
+						lazyDet.ensurePrescan()
+						if lazyDet.isOverlapped(partKey) {
+							activeLazyTr = lazyTracker
+						}
+						lazyDet = nil
+						lazyTracker = nil
+						hasLazy = false
+					}
+				} else if cap(comp) <= opcFlateScratchMaxCap {
+					*bp = comp[:0]
+					opcRawCompBufPool.Put(bp)
+				}
+			}
+		}
+	}
+	if activeLazyTr != nil {
+		if extraTotal == nil {
+			extraTotal = activeLazyTr
+			activeLazyTr = nil
+		} else if thirdTotal == nil {
+			thirdTotal = activeLazyTr
+			activeLazyTr = nil
+		}
 	}
 	rawRC, err := f.Open()
 	if err != nil {
 		return nil, err
 	}
 	rc := newOPCLimitedReadCloser3(rawRC, partKey, partLimit, total, extraTotal, thirdTotal)
+	if limRC, ok := rc.(*opcLimitedReadCloser); ok {
+		if activeLazyTr != nil {
+			limRC.lazyOverlapDet = &opcOverlapTracker{detected: true, prescanned: true}
+			limRC.lazyOverlapTracker = activeLazyTr
+		} else if lazyDet != nil && lazyTracker != nil && lazyTracker.limit > 0 {
+			limRC.lazyOverlapDet = lazyDet
+			limRC.lazyOverlapTracker = lazyTracker
+		}
+	}
 	defer rc.Close()
 	initCap := 0
 	if f.UncompressedSize64 > 0 {
@@ -6416,7 +6692,7 @@ func readOPCZipFileBounded3(f *zip.File, partKey string, partLimit int64, total,
 		if partLimit > 0 && capVal > uint64(partLimit) {
 			capVal = uint64(partLimit)
 		}
-		for _, tr := range []*opcDecompTracker{total, extraTotal, thirdTotal} {
+		for _, tr := range []*opcDecompTracker{total, extraTotal, thirdTotal, activeLazyTr, lazyTracker} {
 			if tr != nil && tr.limit > 0 && capVal > uint64(tr.limit) {
 				capVal = uint64(tr.limit)
 			}
@@ -6437,6 +6713,20 @@ func readOPCZipFileBounded3(f *zip.File, partKey string, partLimit int64, total,
 			return nil, rerr
 		}
 	}
+}
+
+// opcNeedsZIPUTF8Flag 判断ZIP条目路径是否包含非ASCII的有效UTF-8字节从而需设置通用位标志0x800
+// 入参: name ZIP条目路径名
+// 返回: bool 是否需要设置UTF-8标志位
+func opcNeedsZIPUTF8Flag(name string) bool {
+	hasNonASCII := false
+	for i := 0; i < len(name); i++ {
+		if name[i] >= 0x80 {
+			hasNonASCII = true
+			break
+		}
+	}
+	return hasNonASCII && utf8.ValidString(name)
 }
 
 // cloneDocProperties 深拷贝DocumentProperties及其Custom自定义属性切片与潜在字节负载
@@ -12452,6 +12742,18 @@ func (p *pooledFlateWriteCloser) Close() error {
 	return err
 }
 
+// currentPeak 并发安全返回当前累计解压高水位总峰值字节数
+// 返回: int64 累计解压高水位总峰值
+func (t *opcDecompTracker) currentPeak() int64 {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	peak := t.totalPeak
+	t.mu.Unlock()
+	return peak
+}
+
 // remaining 计算指定部件在当前已读进度下距离全局高水位峰值上限的剩余可读取字节额度
 // 入参: partKey 规范化部件键, curRead 本次流已读取字节数
 // 返回: int64 允许继续读取而不触发超限的最大字节数
@@ -12546,10 +12848,110 @@ func (c *xadesValueDigestCache) ensure(ctx context.Context, hashID crypto.Hash, 
 	return digests, bucket, nil
 }
 
-// prescan 在打开OPC包阶段一次性扫描全部ZIP条目物理压缩数据区间并构建重叠条目集合
+// armLazy 登记待按需触发全量物理区间扫描的ZIP条目切片而不立即执行DataOffset随机读
+// 入参: files ZIP条目列表, rawSize 底层ZIP物理总字节数
+func (t *opcOverlapTracker) armLazy(files []*zip.File, rawSize int64) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.pendingFiles = files
+	t.pendingRawSize = rawSize
+	t.prescanned = len(files) == 0
+	t.prescanDone = nil
+	t.mu.Unlock()
+}
+
+// isPrescanned 返回当前重叠追踪器是否已完成全量物理区间预扫描
+// 返回: bool 是否已完成全量预扫描
+func (t *opcOverlapTracker) isPrescanned() bool {
+	if t == nil {
+		return true
+	}
+	t.mu.Lock()
+	done := t.prescanned
+	t.mu.Unlock()
+	return done
+}
+
+// ensurePrescan 在尚未执行全量物理区间预扫描时按需并发安全地触发一次完整prescan并合并并发等待者
+func (t *opcOverlapTracker) ensurePrescan() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	if t.prescanned || len(t.pendingFiles) == 0 {
+		t.prescanned = true
+		t.pendingFiles = nil
+		t.mu.Unlock()
+		return
+	}
+	if done := t.prescanDone; done != nil {
+		t.mu.Unlock()
+		<-done
+		return
+	}
+	done := make(chan struct{})
+	t.prescanDone = done
+	files := t.pendingFiles
+	rawSize := t.pendingRawSize
+	t.mu.Unlock()
+	defer func() {
+		t.mu.Lock()
+		t.prescanDone = nil
+		t.mu.Unlock()
+		close(done)
+	}()
+	t.prescan(files, rawSize)
+}
+
+// checkForRead 在部件读取前执行增量record并在访问规模或累计解压接近阈值时按需触发全量prescan
+// 入参: partKey 规范化部件键, f 源ZIP条目, rawSize 底层ZIP物理总字节数, decompPeak 当前包累计解压高水位峰值, overlapLimit 重叠防放大上限
+// 返回: bool 是否命中物理区间重叠风险
+func (t *opcOverlapTracker) checkForRead(partKey string, f *zip.File, rawSize int64, decompPeak int64, overlapLimit int64) bool {
+	if t == nil || f == nil {
+		return false
+	}
+	if t.isOverlapped(partKey) {
+		return true
+	}
+	if t.record(partKey, f, rawSize) {
+		return true
+	}
+	t.mu.Lock()
+	needPrescan := false
+	if !t.prescanned && len(t.pendingFiles) > 0 {
+		if len(t.seenKeys) >= opcOverlapLazyEntryThreshold {
+			needPrescan = true
+		} else if overlapLimit > 0 {
+			half := overlapLimit / opcOverlapLazyDecompRatioDiv
+			if half <= 0 {
+				half = 1
+			}
+			if decompPeak >= half || f.UncompressedSize64 >= uint64(half) {
+				needPrescan = true
+			}
+		}
+	}
+	t.mu.Unlock()
+	if needPrescan {
+		t.ensurePrescan()
+		return t.isOverlapped(partKey)
+	}
+	return false
+}
+
+// prescan 一次性扫描全部ZIP条目物理压缩数据区间并构建重叠条目集合
 // 入参: files ZIP条目列表, rawSize 底层ZIP物理总字节数
 func (t *opcOverlapTracker) prescan(files []*zip.File, rawSize int64) {
-	if t == nil || len(files) == 0 {
+	if t == nil {
+		return
+	}
+	if len(files) == 0 {
+		t.mu.Lock()
+		t.prescanned = true
+		t.pendingFiles = nil
+		t.mu.Unlock()
 		return
 	}
 	type scanEntry struct {
@@ -12592,6 +12994,9 @@ func (t *opcOverlapTracker) prescan(files []*zip.File, rawSize int64) {
 	})
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.prescanned {
+		return
+	}
 	t.seenKeys = make(map[string]opcOverlapRange, len(items))
 	t.ranges = make([]opcOverlapRange, 0, len(items))
 	var maxEnd int64
@@ -12621,6 +13026,8 @@ func (t *opcOverlapTracker) prescan(files []*zip.File, rawSize int64) {
 		t.ranges = append(t.ranges, rng)
 	}
 	t.maxEnd = maxEnd
+	t.prescanned = true
+	t.pendingFiles = nil
 }
 
 // isOverlapped 判断指定部件或当前OPC包是否已命中预扫描物理压缩数据重叠集合
@@ -12731,6 +13138,11 @@ func (l *opcLimitedReadCloser) Read(b []byte) (int, error) {
 			maxAllowed = rem
 		}
 	}
+	if l.lazyOverlapDet != nil && l.lazyOverlapTracker != nil && l.lazyOverlapTracker.limit > 0 {
+		if rem := l.lazyOverlapTracker.remaining(l.partKey, l.readSoFar); rem < maxAllowed {
+			maxAllowed = rem
+		}
+	}
 	readCap := int64(len(b))
 	if maxAllowed < readCap {
 		readCap = maxAllowed + 1
@@ -12741,6 +13153,29 @@ func (l *opcLimitedReadCloser) Read(b []byte) (int, error) {
 		if l.hasPartLimit && nextRead > l.partLimit {
 			l.exceededErr = fmt.Errorf("%w: opc part decompressed size exceeds limit %d", ErrLimitExceeded, l.partLimit)
 			return 0, l.exceededErr
+		}
+		if l.lazyOverlapDet != nil && l.lazyOverlapTracker != nil && l.lazyOverlapTracker.limit > 0 {
+			triggerAt := l.lazyOverlapTracker.limit / opcOverlapLazyDecompRatioDiv
+			if triggerAt <= 0 {
+				triggerAt = 1
+			}
+			if nextRead >= triggerAt {
+				det := l.lazyOverlapDet
+				tr := l.lazyOverlapTracker
+				l.lazyOverlapDet = nil
+				l.lazyOverlapTracker = nil
+				det.ensurePrescan()
+				if det.isOverlapped(l.partKey) {
+					if l.extraTotal == nil {
+						l.extraTotal = tr
+					} else if l.thirdTotal == nil {
+						l.thirdTotal = tr
+					} else if aerr := tr.advance(l.partKey, nextRead); aerr != nil {
+						l.exceededErr = aerr
+						return 0, l.exceededErr
+					}
+				}
+			}
 		}
 		if l.thirdTotal != nil {
 			if aerr := l.thirdTotal.advance(l.partKey, nextRead); aerr != nil {
@@ -12857,7 +13292,7 @@ func (p *opcPackage) listParts() []string {
 	return names
 }
 
-// openPartByKey 按已定位的p.files规范键打开纯流式只读解压流（Store与Deflate均绑定流式总限额，重叠条目首次打开即收紧）
+// openPartByKey 按已定位的p.files规范键打开纯流式只读解压流（Store与Deflate均绑定流式总限额，重叠条目实时与按需收紧）
 // 入参: key 已命中的p.files规范键
 // 返回: io.ReadCloser 部件只读解压流, error 查找或解压打开错误
 func (p *opcPackage) openPartByKey(key string) (io.ReadCloser, error) {
@@ -12865,7 +13300,7 @@ func (p *opcPackage) openPartByKey(key string) (io.ReadCloser, error) {
 	if !ok || f == nil {
 		return nil, ErrPartNotFound
 	}
-	overlapped := p.overlapDet.isOverlapped(key) || p.overlapDet.record(key, f, p.rawSize)
+	overlapped := p.overlapDet.checkForRead(key, f, p.rawSize, p.streamTracker.currentPeak(), p.overlapTracker.limit)
 	rc, err := f.Open()
 	if err != nil {
 		return nil, err
@@ -12879,7 +13314,14 @@ func (p *opcPackage) openPartByKey(key string) (io.ReadCloser, error) {
 			extraTotal = &p.overlapTracker
 		}
 	}
-	return newOPCLimitedReadCloser(rc, key, streamLimit, total, extraTotal), nil
+	wrapped := newOPCLimitedReadCloser(rc, key, streamLimit, total, extraTotal)
+	if !overlapped && p.maxStreamBytes >= 0 && p.overlapTracker.limit > 0 && !p.overlapDet.isPrescanned() {
+		if limRC, ok := wrapped.(*opcLimitedReadCloser); ok {
+			limRC.lazyOverlapDet = &p.overlapDet
+			limRC.lazyOverlapTracker = &p.overlapTracker
+		}
+	}
+	return wrapped, nil
 }
 
 // openPart 打开指定路径部件的纯流式只读解压流（接入包级共享流式预算与预扫描重叠偏移放大防护）
@@ -12911,7 +13353,7 @@ func (p *opcPackage) overlapTrackerFor(key string, f *zip.File) *opcDecompTracke
 	if p == nil || f == nil {
 		return nil
 	}
-	overlapped := p.overlapDet.isOverlapped(key) || p.overlapDet.record(key, f, p.rawSize)
+	overlapped := p.overlapDet.checkForRead(key, f, p.rawSize, p.totalTracker.currentPeak(), p.overlapTracker.limit)
 	if !overlapped || p.overlapTracker.limit <= 0 {
 		return nil
 	}
@@ -12919,6 +13361,16 @@ func (p *opcPackage) overlapTrackerFor(key string, f *zip.File) *opcDecompTracke
 		return nil
 	}
 	return &p.overlapTracker
+}
+
+// lazyOverlapFor 返回全量读取路径在尚未触发全量prescan时所需的惰性重叠检测器与上限追踪器
+// 入参: ovTracker 已确定的重叠追踪器（非nil时无需再惰性检测）
+// 返回: *opcOverlapTracker 惰性重叠检测器, *opcDecompTracker 重叠解压上限追踪器
+func (p *opcPackage) lazyOverlapFor(ovTracker *opcDecompTracker) (*opcOverlapTracker, *opcDecompTracker) {
+	if p == nil || ovTracker != nil || p.overlapTracker.limit <= 0 || (p.maxStreamBytes < 0 && p.maxTotalBytes < 0) || p.overlapDet.isPrescanned() {
+		return nil, nil
+	}
+	return &p.overlapDet, &p.overlapTracker
 }
 
 // readPartExact 按已解码规范化路径精确读取对应物理ZIP条目完整内容（供验签侧使用，绝不执行二次百分号解码，接入重叠ZIP炸弹检测）
@@ -12933,7 +13385,9 @@ func (p *opcPackage) readPartExact(partPath string) ([]byte, error) {
 	if !ok || f == nil {
 		return nil, ErrPartNotFound
 	}
-	return readOPCZipFileBounded(f, key, p.maxPartBytes, &p.totalTracker, p.overlapTrackerFor(key, f))
+	ov := p.overlapTrackerFor(key, f)
+	lazyDet, lazyTr := p.lazyOverlapFor(ov)
+	return readOPCZipFileBoundedLazy(f, key, p.maxPartBytes, &p.totalTracker, ov, nil, lazyDet, lazyTr)
 }
 
 // partOverrideContentType 查询指定部件在原包[Content_Types].xml中的显式Override内容类型
@@ -12988,7 +13442,9 @@ func (p *opcPackage) readPart(name string) ([]byte, error) {
 		return nil, ErrPartNotFound
 	}
 	f := p.files[key]
-	return readOPCZipFileBounded(f, key, p.maxPartBytes, &p.totalTracker, p.overlapTrackerFor(key, f))
+	ov := p.overlapTrackerFor(key, f)
+	lazyDet, lazyTr := p.lazyOverlapFor(ov)
+	return readOPCZipFileBoundedLazy(f, key, p.maxPartBytes, &p.totalTracker, ov, nil, lazyDet, lazyTr)
 }
 
 // readXMLPartMCE 读取指定XML部件并执行ECMA-376 Part 3 MCE预处理（不含MCE声明时零分配直通）
@@ -13063,7 +13519,9 @@ func (p *opcPackage) readRelsPart(name string) ([]byte, error) {
 	if p.maxRelsBytes > 0 && (partLimit <= 0 || p.maxRelsBytes < partLimit) {
 		partLimit = p.maxRelsBytes
 	}
-	return readOPCZipFileBounded3(f, key, partLimit, &p.totalTracker, &p.relsTracker, p.overlapTrackerFor(key, f))
+	ov := p.overlapTrackerFor(key, f)
+	lazyDet, lazyTr := p.lazyOverlapFor(ov)
+	return readOPCZipFileBoundedLazy(f, key, partLimit, &p.totalTracker, &p.relsTracker, ov, lazyDet, lazyTr)
 }
 
 // ensureContentTypes 延迟解析[Content_Types].xml并缓存默认及覆盖类型表
@@ -17640,17 +18098,17 @@ func (w *opcWriter) writeTo(out io.Writer) error {
 	zw.RegisterCompressor(zip.Deflate, func(dst io.Writer) (io.WriteCloser, error) {
 		return &pooledFlateWriteCloser{fw: gfxgo.AcquireFlateWriter(dst, level)}, nil
 	})
+	detMod := w.deterministicModTime
+	if detMod.IsZero() {
+		detMod = defaultDeterministicModTime
+	}
 	createEntry := func(name string) (io.Writer, error) {
 		method := zip.Deflate
 		if level == flate.NoCompression || opcShouldStorePart(name) {
 			method = zip.Store
 		}
 		if w.deterministic {
-			mod := w.deterministicModTime
-			if mod.IsZero() {
-				mod = defaultDeterministicModTime
-			}
-			return zw.CreateHeader(&zip.FileHeader{Name: name, Method: method, Modified: mod})
+			return zw.CreateHeader(&zip.FileHeader{Name: name, Method: method, Modified: detMod})
 		}
 		if method == zip.Store {
 			return zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store})
@@ -17664,16 +18122,6 @@ func (w *opcWriter) writeTo(out io.Writer) error {
 		}
 		_, err = ew.Write(payload)
 		return err
-	}
-	if err := writeEntry("[Content_Types].xml", ctBuf); err != nil {
-		_ = zw.Close()
-		return err
-	}
-	if len(rootRels) > 0 && !partExists["_rels/.rels"] {
-		if err := writeEntry("_rels/.rels", buildRelsXML(rootRels)); err != nil {
-			_ = zw.Close()
-			return err
-		}
 	}
 	var overlapDet opcOverlapTracker
 	overlapped := false
@@ -17718,48 +18166,142 @@ func (w *opcWriter) writeTo(out io.Writer) error {
 		strictTotalLimit = w.maxMemoryBytes
 	}
 	strictTracker := opcDecompTracker{limit: strictTotalLimit, errPrefix: "opc strict conversion decompressed size"}
+	relParts := make([]string, 0, len(partRelsMap))
+	for p := range partRelsMap {
+		relParts = append(relParts, p)
+	}
+	sort.Strings(relParts)
+	entries := make([]opcPreparedEntry, 0, len(parts)+len(relParts)+2)
+	appendMemEntry := func(name string, payload []byte) {
+		method := zip.Deflate
+		if level == flate.NoCompression || opcShouldStorePart(name) {
+			method = zip.Store
+		}
+		entries = append(entries, opcPreparedEntry{name: name, payload: payload, method: method})
+	}
+	appendMemEntry("[Content_Types].xml", ctBuf)
+	if len(rootRels) > 0 && !partExists["_rels/.rels"] {
+		appendMemEntry("_rels/.rels", buildRelsXML(rootRels))
+	}
 	for _, pt := range parts {
 		if pt.rawFile != nil {
-			norm := normalizeOPCPartName(pt.name)
-			if w.strictConformance && isOPCXMLPart(pt.name, pt.contentType) {
-				raw, readErr := readOPCZipFileBounded(pt.rawFile, norm, strictPartLimit, &strictTracker, overlapTracker)
+			entries = append(entries, opcPreparedEntry{name: pt.name, rawFile: pt.rawFile, contentType: pt.contentType})
+			continue
+		}
+		appendMemEntry(pt.name, pt.data)
+	}
+	for _, rp := range relParts {
+		rels := partRelsMap[rp]
+		if len(rels) == 0 {
+			continue
+		}
+		relsPath := opcRelsPathFor(rp)
+		if partExists[strings.ToLower(relsPath)] {
+			continue
+		}
+		appendMemEntry(relsPath, buildRelsXML(rels))
+	}
+	var compJobs []int
+	var totalDeflateBytes int64
+	if level != flate.NoCompression && runtime.GOMAXPROCS(0) > 1 {
+		for i := range entries {
+			if entries[i].rawFile == nil && entries[i].method == zip.Deflate {
+				totalDeflateBytes += int64(len(entries[i].payload))
+			}
+		}
+		if totalDeflateBytes >= opcParallelCompMinBytes {
+			compJobs = make([]int, 0, len(entries))
+			for i := range entries {
+				if entries[i].rawFile == nil && entries[i].method == zip.Deflate {
+					compJobs = append(compJobs, i)
+				}
+			}
+		}
+	}
+	if len(compJobs) >= opcParallelCompMinEntries && totalDeflateBytes >= opcParallelCompMinBytes {
+		workers := min(runtime.GOMAXPROCS(0), len(compJobs), int(totalDeflateBytes/opcParallelCompBytesPerWorker), opcParallelCompMaxWorkers)
+		if workers >= 2 {
+			var nextJob atomic.Int64
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for wi := 0; wi < workers; wi++ {
+				go func() {
+					defer wg.Done()
+					var buf bytes.Buffer
+					fw := gfxgo.AcquireFlateWriter(io.Discard, level)
+					defer gfxgo.ReleaseFlateWriter(fw)
+					for {
+						ji := int(nextJob.Add(1) - 1)
+						if ji >= len(compJobs) {
+							return
+						}
+						ent := &entries[compJobs[ji]]
+						ent.crc = crc32.ChecksumIEEE(ent.payload)
+						buf.Reset()
+						fw.Reset(&buf)
+						_, werr := fw.Write(ent.payload)
+						cerr := fw.Close()
+						if werr != nil {
+							ent.err = werr
+							ent.compDone = true
+							continue
+						}
+						if cerr != nil {
+							ent.err = cerr
+							ent.compDone = true
+							continue
+						}
+						ent.comp = bytes.Clone(buf.Bytes())
+						ent.compDone = true
+					}
+				}()
+			}
+			wg.Wait()
+		}
+	}
+	for i := range entries {
+		ent := &entries[i]
+		if ent.rawFile != nil {
+			norm := normalizeOPCPartName(ent.name)
+			if w.strictConformance && isOPCXMLPart(ent.name, ent.contentType) {
+				raw, readErr := readOPCZipFileBounded(ent.rawFile, norm, strictPartLimit, &strictTracker, overlapTracker)
 				if readErr != nil {
 					_ = zw.Close()
 					return readErr
 				}
 				if werr := checkOPCXMLWellFormed(raw); werr != nil {
 					_ = zw.Close()
-					return fmt.Errorf("strict conformance invalid xml part %q: %w", pt.name, werr)
+					return fmt.Errorf("strict conformance invalid xml part %q: %w", ent.name, werr)
 				}
 				outData := raw
 				if converted, changed := convertXMLPartToStrict(raw, norm == mainNorm); changed {
 					outData = converted
 				}
-				if err := writeEntry(pt.name, outData); err != nil {
+				if err := writeEntry(ent.name, outData); err != nil {
 					_ = zw.Close()
 					return err
 				}
 				continue
 			}
-			if !overlapped && !w.deterministic && opcCanCopyZipFile(pt.rawFile, pt.name, level) {
-				if err := zw.Copy(pt.rawFile); err != nil {
+			if !overlapped && !w.deterministic && opcCanCopyZipFile(ent.rawFile, ent.name, level) {
+				if err := zw.Copy(ent.rawFile); err != nil {
 					_ = zw.Close()
 					return err
 				}
 				continue
 			}
-			rc, err := pt.rawFile.Open()
+			rc, err := ent.rawFile.Open()
 			if err != nil {
 				_ = zw.Close()
 				return err
 			}
-			streamLimit := resolveStreamPartLimit(pt.rawFile, w.srcRawSize, explicitStream)
+			streamLimit := resolveStreamPartLimit(ent.rawFile, w.srcRawSize, explicitStream)
 			var total *opcDecompTracker
 			if explicitStream >= 0 {
 				total = &copyTracker
 			}
 			rc = newOPCLimitedReadCloser(rc, norm, streamLimit, total, overlapTracker)
-			ew, err := createEntry(pt.name)
+			ew, err := createEntry(ent.name)
 			if err != nil {
 				_ = rc.Close()
 				_ = zw.Close()
@@ -17777,26 +18319,36 @@ func (w *opcWriter) writeTo(out io.Writer) error {
 			}
 			continue
 		}
-		if err := writeEntry(pt.name, pt.data); err != nil {
-			_ = zw.Close()
-			return err
-		}
-	}
-	relParts := make([]string, 0, len(partRelsMap))
-	for p := range partRelsMap {
-		relParts = append(relParts, p)
-	}
-	sort.Strings(relParts)
-	for _, rp := range relParts {
-		rels := partRelsMap[rp]
-		if len(rels) == 0 {
+		if ent.compDone {
+			if ent.err != nil {
+				_ = zw.Close()
+				return ent.err
+			}
+			fh := &zip.FileHeader{
+				Name:               ent.name,
+				Method:             zip.Deflate,
+				CRC32:              ent.crc,
+				CompressedSize64:   uint64(len(ent.comp)),
+				UncompressedSize64: uint64(len(ent.payload)),
+			}
+			if w.deterministic {
+				fh.Modified = detMod
+			}
+			if opcNeedsZIPUTF8Flag(ent.name) {
+				fh.Flags |= 0x800
+			}
+			rw, err := zw.CreateRaw(fh)
+			if err != nil {
+				_ = zw.Close()
+				return err
+			}
+			if _, err := rw.Write(ent.comp); err != nil {
+				_ = zw.Close()
+				return err
+			}
 			continue
 		}
-		relsPath := opcRelsPathFor(rp)
-		if partExists[strings.ToLower(relsPath)] {
-			continue
-		}
-		if err := writeEntry(relsPath, buildRelsXML(rels)); err != nil {
+		if err := writeEntry(ent.name, ent.payload); err != nil {
 			_ = zw.Close()
 			return err
 		}
@@ -18622,18 +19174,48 @@ func (s *xmlScanner) readElementText() string {
 	return sb.String()
 }
 
-// warmFromPackage 扫描源OPC包中已有媒体部件记录最大imageN序号防覆盖并登记按需内容哈希索引
+// warmFromPackage 登记源OPC容器指针以延后至首次分配媒体部件时惰性预热最大imageN序号与哈希索引
 // 入参: pkg 源OPC容器指针
 func (p *opcMediaPool) warmFromPackage(pkg *opcPackage) {
 	if p == nil || pkg == nil {
 		return
 	}
+	p.lazyPkg = pkg
+	p.warmed = false
+}
+
+// ensureWarmed 在首次新增或查询媒体部件时惰性扫描源OPC包内匹配前缀的已有媒体部件，避免无新增媒体时的冷启动开销
+func (p *opcMediaPool) ensureWarmed() {
+	if p == nil || p.warmed || p.lazyPkg == nil {
+		return
+	}
+	pkg := p.lazyPkg
+	p.warmed = true
+	p.lazyPkg = nil
 	p.srcRawSize = pkg.rawSize
-	for _, part := range pkg.listParts() {
-		norm := normalizeOPCPartName(part)
-		if norm == "" || (p.prefixLower != "" && !strings.HasPrefix(norm, p.prefixLower)) {
+	var matched []string
+	for _, f := range pkg.files {
+		if f == nil {
 			continue
 		}
+		cleaned := cleanOPCCanonPartPath(f.Name)
+		if cleaned == "" {
+			continue
+		}
+		norm := normalizeOPCPartName(cleaned)
+		if norm == "" || norm == "[content_types].xml" || strings.HasSuffix(norm, ".rels") {
+			continue
+		}
+		if p.prefixLower != "" && !strings.HasPrefix(norm, p.prefixLower) {
+			continue
+		}
+		matched = append(matched, cleaned)
+	}
+	if len(matched) > 1 {
+		sort.Strings(matched)
+	}
+	for _, part := range matched {
+		norm := normalizeOPCPartName(part)
 		p.used[norm] = true
 		rest := norm[len(p.prefixLower):]
 		if strings.IndexByte(rest, '/') < 0 {
@@ -18700,6 +19282,7 @@ func (p *opcMediaPool) indexPendingFor(ext string, size uint64) {
 // 入参: ext 媒体文件扩展名（可带或不带前导点）, data 媒体原始字节内容
 // 返回: string 规范OPC媒体部件路径, bool 是否为首次新增部件
 func (p *opcMediaPool) add(ext string, data []byte) (partPath string, isNew bool) {
+	p.ensureWarmed()
 	normExt := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ext), "."))
 	if normExt == "" {
 		normExt = "bin"
@@ -18809,7 +19392,9 @@ func (p *OPCPackage) readPartLocked(partPath string) ([]byte, error) {
 				if p.srcPkg.maxRelsBytes > 0 && (partLimit <= 0 || p.srcPkg.maxRelsBytes < partLimit) {
 					partLimit = p.srcPkg.maxRelsBytes
 				}
-				return readOPCZipFileBounded3(rs.rawFile, norm, partLimit, &p.srcPkg.totalTracker, &p.srcPkg.relsTracker, p.srcPkg.overlapTrackerFor(norm, rs.rawFile))
+				ov := p.srcPkg.overlapTrackerFor(norm, rs.rawFile)
+				lazyDet, lazyTr := p.srcPkg.lazyOverlapFor(ov)
+				return readOPCZipFileBoundedLazy(rs.rawFile, norm, partLimit, &p.srcPkg.totalTracker, &p.srcPkg.relsTracker, ov, lazyDet, lazyTr)
 			}
 			return readOPCZipFileBounded(rs.rawFile, norm, opcMaxPartBytes, nil, nil)
 		}
@@ -18821,7 +19406,9 @@ func (p *OPCPackage) readPartLocked(partPath string) ([]byte, error) {
 	}
 	if !pt.modified && pt.rawFile != nil {
 		if p.srcPkg != nil {
-			return readOPCZipFileBounded(pt.rawFile, norm, p.srcPkg.maxPartBytes, &p.srcPkg.totalTracker, p.srcPkg.overlapTrackerFor(norm, pt.rawFile))
+			ov := p.srcPkg.overlapTrackerFor(norm, pt.rawFile)
+			lazyDet, lazyTr := p.srcPkg.lazyOverlapFor(ov)
+			return readOPCZipFileBoundedLazy(pt.rawFile, norm, p.srcPkg.maxPartBytes, &p.srcPkg.totalTracker, ov, nil, lazyDet, lazyTr)
 		}
 		return readOPCZipFileBounded(pt.rawFile, norm, opcMaxPartBytes, nil, nil)
 	}

@@ -2060,7 +2060,7 @@ func (w *opcStreamWriter) copyZipFileBounded(zf *zip.File, partPath, contentType
 		if srcKey == "" {
 			srcKey = key
 		}
-		if srcPkg.overlapDet.isOverlapped(key) || (srcKey != key && srcPkg.overlapDet.isOverlapped(srcKey)) {
+		if srcPkg.overlapDet.checkForRead(srcKey, zf, rawSize, w.copyTracker.currentPeak(), srcPkg.overlapTracker.limit) || (srcKey != key && srcPkg.overlapDet.isOverlapped(key)) {
 			overlapped = true
 		}
 	}
@@ -2133,6 +2133,26 @@ func (w *opcStreamWriter) copyZipFileBounded(zf *zip.File, partPath, contentType
 	if partLimit > 0 || totalTracker != nil || extraTracker != nil {
 		rc = newOPCLimitedReadCloser(rawRC, key, partLimit, totalTracker, extraTracker)
 	}
+	if !overlapped && srcPkg != nil && explicitStream >= 0 && !srcPkg.overlapDet.isPrescanned() {
+		ovLim := resolveOverlapLimit(rawSize, 0, explicitStream)
+		if ovLim > 0 {
+			if w.overlapTracker.limit == 0 || ovLim < w.overlapTracker.limit {
+				w.overlapTracker.limit = ovLim
+			}
+			if w.overlapTracker.errPrefix == "" {
+				w.overlapTracker.errPrefix = "opc overlapping zip entries decompressed size"
+			}
+			if limRC, ok := rc.(*opcLimitedReadCloser); ok {
+				limRC.lazyOverlapDet = &srcPkg.overlapDet
+				limRC.lazyOverlapTracker = &w.overlapTracker
+			} else {
+				limRC := newOPCLimitedReadCloser(rc, key, 0, nil, nil).(*opcLimitedReadCloser)
+				limRC.lazyOverlapDet = &srcPkg.overlapDet
+				limRC.lazyOverlapTracker = &w.overlapTracker
+				rc = limRC
+			}
+		}
+	}
 	pw, err := w.CreatePart(cleaned, contentType)
 	if err != nil {
 		_ = rc.Close()
@@ -2176,14 +2196,22 @@ func (w *opcStreamWriter) validatePreservedXMLZipFile(zf *zip.File, partPath str
 	partLimit := resolveStreamPartLimit(zf, rawSize, explicitStream)
 	key := normalizeOPCPartName(partPath)
 	var ovTracker *opcDecompTracker
+	overlapped := false
 	if srcPkg != nil {
 		srcKey := canonicalOPCPartKey(zf.Name)
 		if srcKey == "" {
 			srcKey = key
 		}
-		if srcPkg.overlapDet.isOverlapped(key) || (srcKey != key && srcPkg.overlapDet.isOverlapped(srcKey)) {
+		if srcPkg.overlapDet.checkForRead(srcKey, zf, rawSize, srcPkg.streamTracker.currentPeak(), srcPkg.overlapTracker.limit) || (srcKey != key && srcPkg.overlapDet.isOverlapped(key)) {
+			overlapped = true
 			if ovLim := resolveOverlapLimit(rawSize, 0, explicitStream); ovLim > 0 {
-				ovTracker = &opcDecompTracker{limit: ovLim, errPrefix: "opc overlapping zip entries decompressed size"}
+				if w.overlapTracker.limit == 0 || ovLim < w.overlapTracker.limit {
+					w.overlapTracker.limit = ovLim
+				}
+				if w.overlapTracker.errPrefix == "" {
+					w.overlapTracker.errPrefix = "opc overlapping zip entries decompressed size"
+				}
+				ovTracker = &w.overlapTracker
 			}
 		}
 	}
@@ -2194,6 +2222,25 @@ func (w *opcStreamWriter) validatePreservedXMLZipFile(zf *zip.File, partPath str
 	rc := rawRC
 	if partLimit > 0 || ovTracker != nil {
 		rc = newOPCLimitedReadCloser(rawRC, key, partLimit, nil, ovTracker)
+	}
+	if !overlapped && srcPkg != nil && explicitStream >= 0 && !srcPkg.overlapDet.isPrescanned() {
+		if ovLim := resolveOverlapLimit(rawSize, 0, explicitStream); ovLim > 0 {
+			if w.overlapTracker.limit == 0 || ovLim < w.overlapTracker.limit {
+				w.overlapTracker.limit = ovLim
+			}
+			if w.overlapTracker.errPrefix == "" {
+				w.overlapTracker.errPrefix = "opc overlapping zip entries decompressed size"
+			}
+			if limRC, ok := rc.(*opcLimitedReadCloser); ok {
+				limRC.lazyOverlapDet = &srcPkg.overlapDet
+				limRC.lazyOverlapTracker = &w.overlapTracker
+			} else {
+				limRC := newOPCLimitedReadCloser(rc, key, 0, nil, nil).(*opcLimitedReadCloser)
+				limRC.lazyOverlapDet = &srcPkg.overlapDet
+				limRC.lazyOverlapTracker = &w.overlapTracker
+				rc = limRC
+			}
+		}
 	}
 	var mceOpts []mceOption
 	if maxDepth != 0 {

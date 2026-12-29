@@ -221,10 +221,16 @@ type Renderer struct {
 	sceneCache      *compiledSceneLRU
 	flowCache       *htmlFlowSnapshotCache
 	pngEncoder      *gfxgo.PNGEncoder
+	sharedPNGEnc    *rendererPNGEncoderBox
 	fontBlobMu      sync.Mutex
 	publicFontBlobs map[sceneBlobRef][]byte
 	mu              sync.Mutex
 	closed          bool
+}
+
+// rendererPNGEncoderBox 为父子Fork渲染器提供按需懒初始化且并发安全的共享PNG编码器容器
+type rendererPNGEncoderBox struct {
+	enc atomic.Pointer[gfxgo.PNGEncoder]
 }
 
 // compiledSceneKey 唯一标识Region瓦片渲染复用的已编译gfxgo.Scene缓存键
@@ -539,7 +545,6 @@ func NewRenderer(reader *Reader, opts RenderOptions) (*Renderer, error) {
 		imgCache:   newRenderImageCacheWithBudget(opts.CacheMaxBytes),
 		sceneCache: newCompiledSceneLRU(rendererCompiledSceneCacheCap),
 		flowCache:  &htmlFlowSnapshotCache{},
-		pngEncoder: gfxgo.NewPNGEncoder(),
 	}, nil
 }
 
@@ -564,7 +569,6 @@ func NewRendererFromScenes(scenes []*PageScene, opts RenderOptions) (*Renderer, 
 		fonts:      fonts,
 		imgCache:   newRenderImageCacheWithBudget(opts.CacheMaxBytes),
 		sceneCache: newCompiledSceneLRU(rendererCompiledSceneCacheCap),
-		pngEncoder: gfxgo.NewPNGEncoder(),
 	}, nil
 }
 
@@ -9464,6 +9468,7 @@ func (r *Renderer) Close() error {
 	r.mu.Lock()
 	r.closed = true
 	r.pngEncoder = nil
+	r.sharedPNGEnc = nil
 	r.flowCache = nil
 	r.mu.Unlock()
 	r.fontBlobMu.Lock()
@@ -9571,20 +9576,71 @@ func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
 	imgCache := r.imgCache
 	sceneCache := r.sceneCache
 	flowCache := r.flowCache
+	box := r.sharedPNGEnc
+	if !closed && box == nil {
+		box = &rendererPNGEncoderBox{}
+		if r.pngEncoder != nil {
+			box.enc.Store(r.pngEncoder)
+		}
+		r.sharedPNGEnc = box
+	}
 	r.mu.Unlock()
 	if closed || (rd == nil && scenes == nil) || (rd != nil && rd.isClosed()) {
 		return nil, os.ErrClosed
 	}
 	return &Renderer{
-		reader:     rd,
-		scenes:     scenes,
-		opts:       opts,
-		fonts:      fonts,
-		imgCache:   imgCache,
-		sceneCache: sceneCache,
-		flowCache:  flowCache,
-		pngEncoder: gfxgo.NewPNGEncoder(),
+		reader:       rd,
+		scenes:       scenes,
+		opts:         opts,
+		fonts:        fonts,
+		imgCache:     imgCache,
+		sceneCache:   sceneCache,
+		flowCache:    flowCache,
+		sharedPNGEnc: box,
 	}, nil
+}
+
+// getOrInit 无锁快速读取或原子懒创建并发安全PNG编码器实例
+// 返回: *gfxgo.PNGEncoder 并发安全PNG编码器
+func (b *rendererPNGEncoderBox) getOrInit() *gfxgo.PNGEncoder {
+	if enc := b.enc.Load(); enc != nil {
+		return enc
+	}
+	cand := gfxgo.NewPNGEncoder()
+	if b.enc.CompareAndSwap(nil, cand) {
+		return cand
+	}
+	return b.enc.Load()
+}
+
+// ensurePNGEncoder 在首次需要PNG编码时懒初始化或复用父子Fork共享的并发安全PNG编码器
+// 返回: *gfxgo.PNGEncoder 可复用PNG编码器实例
+func (r *Renderer) ensurePNGEncoder() *gfxgo.PNGEncoder {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil
+	}
+	if r.pngEncoder != nil {
+		enc := r.pngEncoder
+		r.mu.Unlock()
+		return enc
+	}
+	box := r.sharedPNGEnc
+	if box == nil {
+		enc := gfxgo.NewPNGEncoder()
+		r.pngEncoder = enc
+		r.mu.Unlock()
+		return enc
+	}
+	r.mu.Unlock()
+	enc := box.getOrInit()
+	r.mu.Lock()
+	if !r.closed && r.pngEncoder == nil {
+		r.pngEncoder = enc
+	}
+	r.mu.Unlock()
+	return enc
 }
 
 // PageCount 返回当前文档或场景集合总页数
@@ -10087,9 +10143,9 @@ func (r *Renderer) RenderPagePNG(ctx context.Context, index int, w io.Writer) er
 		return err
 	}
 	r.mu.Lock()
-	enc := r.pngEncoder
 	opts := r.opts
 	r.mu.Unlock()
+	enc := r.ensurePNGEncoder()
 	warn := r.effectiveWarning(opts.Warning, fonts)
 	compiled, err := r.compileSceneForPage(ctx, index, page, sceneGen, opts, fonts, warn, imgCache)
 	if err != nil {
@@ -10119,9 +10175,7 @@ func (r *Renderer) renderPagePNGWithFonts(ctx context.Context, index int, w io.W
 	if err != nil {
 		return err
 	}
-	r.mu.Lock()
-	enc := r.pngEncoder
-	r.mu.Unlock()
+	enc := r.ensurePNGEncoder()
 	compiled, err := r.compileSceneForPage(ctx, index, page, sceneGen, effOpts, fonts, warn, imgCache)
 	if err != nil {
 		return err
@@ -10325,9 +10379,7 @@ func (r *Renderer) renderPageSVGWithFonts(ctx context.Context, index int, w io.W
 	if err != nil {
 		return err
 	}
-	r.mu.Lock()
-	enc := r.pngEncoder
-	r.mu.Unlock()
+	enc := r.ensurePNGEncoder()
 	return renderSceneToSVGCore(ctx, page, w, opts, fonts, warn, enc, imgCache)
 }
 
@@ -10363,12 +10415,20 @@ func (r *Renderer) stateWithEncoder() (*Reader, int, *fontCatalog, *renderImageC
 	fonts := r.fonts
 	imgCache := r.imgCache
 	enc := r.pngEncoder
+	box := r.sharedPNGEnc
 	r.mu.Unlock()
 	if closed || (rd == nil && !hasScenes) || (rd != nil && rd.isClosed()) {
 		return nil, 0, nil, nil, nil, os.ErrClosed
 	}
 	if enc == nil {
-		enc = gfxgo.NewPNGEncoder()
+		if box != nil {
+			enc = box.getOrInit()
+		} else {
+			enc = r.ensurePNGEncoder()
+		}
+		if enc == nil {
+			enc = gfxgo.NewPNGEncoder()
+		}
 	}
 	return rd, sceneCount, fonts, imgCache, enc, nil
 }

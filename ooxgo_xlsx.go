@@ -1958,6 +1958,8 @@ type Sheet struct {
 	sharedIndexBuilt       bool
 	maxSharedSI            int
 	sharedGroupSpans       map[int]CellRange
+	hasFormula             bool
+	hasUncachedFormula     bool
 }
 
 // Workbook 描述完整XLSX工作簿的元数据属性、主题、计算属性、视图、历法、保护配置、命名定义、外部链接、连接、样式库与全部工作表指针切片
@@ -3645,7 +3647,14 @@ func xlsxApplyTint(c gfxgo.Color, tint float64) gfxgo.Color {
 // 入参: sc XML扫描器, theme 主题配色数据, defaultAuto 自动颜色回退值, pal 64色索引调色板
 // 返回: *gfxgo.Color 解析得到的颜色指针, *CellThemeColor 原始主题槽位与色调偏移指针
 func xlsxScanColorAttrWithTheme(sc *xmlScanner, theme *themeData, defaultAuto *gfxgo.Color, pal *[64][3]uint8) (*gfxgo.Color, *CellThemeColor) {
-	clr := xlsxScanColorAttrWithPalette(sc, theme, defaultAuto, pal)
+	return xlsxScanColorAttrWithThemeTracked(sc, theme, defaultAuto, pal, nil)
+}
+
+// xlsxScanColorAttrWithThemeTracked 解析SpreadsheetML颜色元素并可选记录0..63索引调色板引用
+// 入参: sc XML扫描器, theme 主题配色数据, defaultAuto 自动颜色回退值, pal 64色索引调色板, usedIndexed 可选索引色命中标记指针
+// 返回: *gfxgo.Color 解析得到的颜色指针, *CellThemeColor 原始主题槽位与色调偏移指针
+func xlsxScanColorAttrWithThemeTracked(sc *xmlScanner, theme *themeData, defaultAuto *gfxgo.Color, pal *[64][3]uint8, usedIndexed *bool) (*gfxgo.Color, *CellThemeColor) {
+	clr := xlsxScanColorAttrWithPaletteTracked(sc, theme, defaultAuto, pal, usedIndexed)
 	if themeIdx, ok := parseIntBytes(attrOrEmpty(sc, "theme")); ok && themeIdx >= 0 && int(themeIdx) < len(xlsxThemeSlots) {
 		tint := 0.0
 		if tv, tok := parseFloatBytes(attrOrEmpty(sc, "tint")); tok && isFiniteFloat(tv) {
@@ -3660,6 +3669,13 @@ func xlsxScanColorAttrWithTheme(sc *xmlScanner, theme *themeData, defaultAuto *g
 // 入参: sc XML扫描器, theme 主题配色数据, defaultAuto 自动颜色回退值, pal 64色索引调色板
 // 返回: *gfxgo.Color 解析得到的颜色指针
 func xlsxScanColorAttrWithPalette(sc *xmlScanner, theme *themeData, defaultAuto *gfxgo.Color, pal *[64][3]uint8) *gfxgo.Color {
+	return xlsxScanColorAttrWithPaletteTracked(sc, theme, defaultAuto, pal, nil)
+}
+
+// xlsxScanColorAttrWithPaletteTracked 解析SpreadsheetML颜色元素并在命中0..63索引调色板时标记usedIndexed
+// 入参: sc XML扫描器, theme 主题配色数据, defaultAuto 自动颜色回退值, pal 64色索引调色板, usedIndexed 可选索引色命中标记指针
+// 返回: *gfxgo.Color 解析得到的颜色指针
+func xlsxScanColorAttrWithPaletteTracked(sc *xmlScanner, theme *themeData, defaultAuto *gfxgo.Color, pal *[64][3]uint8, usedIndexed *bool) *gfxgo.Color {
 	if pal == nil {
 		pal = &xlsxIndexedColors
 	}
@@ -3691,6 +3707,9 @@ func xlsxScanColorAttrWithPalette(sc *xmlScanner, theme *themeData, defaultAuto 
 		var c gfxgo.Color
 		has := false
 		if idxVal >= 0 && int(idxVal) < len(*pal) {
+			if usedIndexed != nil {
+				*usedIndexed = true
+			}
 			rgb := (*pal)[idxVal]
 			c = rgb8Color(rgb[0], rgb[1], rgb[2])
 			has = true
@@ -3936,7 +3955,7 @@ func xlsxParseSharedStrings(data []byte, theme *themeData, pal *[64][3]uint8) []
 	return out
 }
 
-// xlsxParseStyles 解析xl/styles.xml中的自定义调色板、数字格式、字体、渐变/图案填充、边框、dxfs、表样式与cellXfs
+// xlsxParseStyles 单遍解析xl/styles.xml中的自定义调色板、数字格式、字体、渐变/图案填充、边框、dxfs、表样式与cellXfs
 // 入参: data styles.xml原始字节, theme 主题配色数据
 // 返回: *xlsxStyles 解析完成的样式表对象
 func xlsxParseStyles(data []byte, theme *themeData) *xlsxStyles {
@@ -3951,38 +3970,38 @@ func xlsxParseStyles(data []byte, theme *themeData) *xlsxStyles {
 	if len(data) == 0 {
 		return st
 	}
-	preSc := newXMLScanner(data)
-	inIndexed := false
-	palIdx := 0
-	for preSc.next() {
-		switch preSc.kind {
-		case xmlStart, xmlSelfClose:
-			if preSc.isLocal("indexedColors") && preSc.kind == xmlStart {
-				inIndexed = true
-				palIdx = 0
-			} else if inIndexed && preSc.isLocal("rgbColor") && palIdx < 64 {
-				st.hasIndexedColors = true
-				if c, ok := parseHexRGB(preSc.attrValue("rgb")); ok {
-					st.palette[palIdx] = [3]uint8{
-						uint8(math.Round(clamp01(float64(c.R)) * 255)),
-						uint8(math.Round(clamp01(float64(c.G)) * 255)),
-						uint8(math.Round(clamp01(float64(c.B)) * 255)),
-					}
-				}
-				palIdx++
-			}
-		case xmlEnd:
-			if preSc.isLocal("indexedColors") {
-				inIndexed = false
-			}
-		}
-	}
 	sc := newXMLScanner(data)
 	section := ""
+	inIndexed := false
+	palIdx := 0
+	usedIndexedBeforeCustom := false
+	trackPtr := func() *bool {
+		if st.hasIndexedColors {
+			return nil
+		}
+		return &usedIndexedBeforeCustom
+	}
 	for sc.next() {
 		switch sc.kind {
 		case xmlStart, xmlSelfClose:
 			switch string(sc.local) {
+			case "indexedColors":
+				if sc.kind == xmlStart {
+					inIndexed = true
+					palIdx = 0
+				}
+			case "rgbColor":
+				if inIndexed && palIdx < 64 {
+					st.hasIndexedColors = true
+					if c, ok := parseHexRGB(sc.attrValue("rgb")); ok {
+						st.palette[palIdx] = [3]uint8{
+							uint8(math.Round(clamp01(float64(c.R)) * 255)),
+							uint8(math.Round(clamp01(float64(c.G)) * 255)),
+							uint8(math.Round(clamp01(float64(c.B)) * 255)),
+						}
+					}
+					palIdx++
+				}
 			case "numFmts", "fonts", "fills", "borders", "cellStyleXfs", "cellXfs", "cellStyles", "dxfs", "tableStyles":
 				if sc.kind == xmlStart {
 					section = string(sc.local)
@@ -3995,15 +4014,15 @@ func xlsxParseStyles(data []byte, theme *themeData) *xlsxStyles {
 				}
 			case "font":
 				if section == "fonts" {
-					st.fonts = append(st.fonts, xlsxScanFont(sc, theme, &st.palette))
+					st.fonts = append(st.fonts, xlsxScanFont(sc, theme, &st.palette, trackPtr()))
 				}
 			case "fill":
 				if section == "fills" {
-					st.fills = append(st.fills, xlsxScanFill(sc, theme, &st.palette))
+					st.fills = append(st.fills, xlsxScanFill(sc, theme, &st.palette, trackPtr()))
 				}
 			case "border":
 				if section == "borders" {
-					st.borders = append(st.borders, xlsxScanBorder(sc, theme, &st.palette))
+					st.borders = append(st.borders, xlsxScanBorder(sc, theme, &st.palette, trackPtr()))
 				}
 			case "xf":
 				if section == "cellStyleXfs" {
@@ -4033,7 +4052,7 @@ func xlsxParseStyles(data []byte, theme *themeData) *xlsxStyles {
 				}
 			case "dxf":
 				if section == "dxfs" {
-					st.dxfs = append(st.dxfs, xlsxScanDXF(sc, theme, &st.palette))
+					st.dxfs = append(st.dxfs, xlsxScanDXFTracked(sc, theme, &st.palette, trackPtr()))
 				}
 			case "tableStyle":
 				if section == "tableStyles" {
@@ -4044,8 +4063,50 @@ func xlsxParseStyles(data []byte, theme *themeData) *xlsxStyles {
 				}
 			}
 		case xmlEnd:
+			if sc.isLocal("indexedColors") {
+				inIndexed = false
+			}
 			if string(sc.local) == section {
 				section = ""
+			}
+		}
+	}
+	if st.hasIndexedColors && usedIndexedBeforeCustom {
+		st.fonts = st.fonts[:0]
+		st.fills = st.fills[:0]
+		st.borders = st.borders[:0]
+		st.dxfs = st.dxfs[:0]
+		reSc := newXMLScanner(data)
+		reSec := ""
+		for reSc.next() {
+			switch reSc.kind {
+			case xmlStart, xmlSelfClose:
+				switch string(reSc.local) {
+				case "fonts", "fills", "borders", "dxfs":
+					if reSc.kind == xmlStart {
+						reSec = string(reSc.local)
+					}
+				case "font":
+					if reSec == "fonts" {
+						st.fonts = append(st.fonts, xlsxScanFont(reSc, theme, &st.palette, nil))
+					}
+				case "fill":
+					if reSec == "fills" {
+						st.fills = append(st.fills, xlsxScanFill(reSc, theme, &st.palette, nil))
+					}
+				case "border":
+					if reSec == "borders" {
+						st.borders = append(st.borders, xlsxScanBorder(reSc, theme, &st.palette, nil))
+					}
+				case "dxf":
+					if reSec == "dxfs" {
+						st.dxfs = append(st.dxfs, xlsxScanDXFTracked(reSc, theme, &st.palette, nil))
+					}
+				}
+			case xmlEnd:
+				if string(reSc.local) == reSec {
+					reSec = ""
+				}
 			}
 		}
 	}
@@ -4060,9 +4121,9 @@ func xlsxParseStyles(data []byte, theme *themeData) *xlsxStyles {
 }
 
 // xlsxScanFont 从<font>节点扫描字体名、主题方案、字号、粗斜体、下划线样式、删除线、上下标与颜色
-// 入参: sc XML扫描器, theme 主题配色数据, pal 64色索引调色板
+// 入参: sc XML扫描器, theme 主题配色数据, pal 64色索引调色板, usedIndexed 可选索引色命中标记指针
 // 返回: xlsxFontDef 字体定义条目
-func xlsxScanFont(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) xlsxFontDef {
+func xlsxScanFont(sc *xmlScanner, theme *themeData, pal *[64][3]uint8, usedIndexed *bool) xlsxFontDef {
 	var f xlsxFontDef
 	if sc.kind != xmlStart {
 		return f
@@ -4106,7 +4167,7 @@ func xlsxScanFont(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) xlsxFontD
 					if autoStr, hasAuto := sc.attrString("auto"); hasAuto && parseXMLBoolAttr(autoStr) && attrOrEmpty(sc, "rgb") == nil && attrOrEmpty(sc, "theme") == nil && attrOrEmpty(sc, "indexed") == nil {
 						f.hasAutoColor = true
 					}
-					f.color, f.themeColor = xlsxScanColorAttrWithTheme(sc, theme, &black, pal)
+					f.color, f.themeColor = xlsxScanColorAttrWithThemeTracked(sc, theme, &black, pal, usedIndexed)
 				}
 			}
 			if sc.kind == xmlStart {
@@ -4127,9 +4188,9 @@ func xlsxScanFont(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) xlsxFontD
 }
 
 // xlsxScanFill 从<fill>节点完整扫描纯色、17种图案填充与线性/路径渐变填充
-// 入参: sc XML扫描器, theme 主题配色数据, pal 64色索引调色板
+// 入参: sc XML扫描器, theme 主题配色数据, pal 64色索引调色板, usedIndexed 可选索引色命中标记指针
 // 返回: xlsxFillDef 填充定义条目
-func xlsxScanFill(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) xlsxFillDef {
+func xlsxScanFill(sc *xmlScanner, theme *themeData, pal *[64][3]uint8, usedIndexed *bool) xlsxFillDef {
 	var f xlsxFillDef
 	if sc.kind != xmlStart {
 		return f
@@ -4145,9 +4206,9 @@ func xlsxScanFill(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) xlsxFillD
 			case "patternFill":
 				f.pattern = sc.attrValue("patternType")
 			case "fgColor":
-				f.fg, f.fgThemeClr = xlsxScanColorAttrWithTheme(sc, theme, nil, pal)
+				f.fg, f.fgThemeClr = xlsxScanColorAttrWithThemeTracked(sc, theme, nil, pal, usedIndexed)
 			case "bgColor":
-				f.bg = xlsxScanColorAttrWithPalette(sc, theme, nil, pal)
+				f.bg = xlsxScanColorAttrWithPaletteTracked(sc, theme, nil, pal, usedIndexed)
 			case "gradientFill":
 				g := &CellGradientFill{Type: "linear"}
 				if gt := strings.ToLower(strings.TrimSpace(sc.attrValue("type"))); gt != "" {
@@ -4177,7 +4238,7 @@ func xlsxScanFill(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) xlsxFillD
 				inStop = sc.kind == xmlStart
 			case "color":
 				if grad != nil && inStop {
-					if c := xlsxScanColorAttrWithPalette(sc, theme, nil, pal); c != nil {
+					if c := xlsxScanColorAttrWithPaletteTracked(sc, theme, nil, pal, usedIndexed); c != nil {
 						grad.Stops = append(grad.Stops, CellGradientStop{Offset: curStopPos, Color: *c})
 					}
 				}
@@ -4202,9 +4263,9 @@ func xlsxScanFill(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) xlsxFillD
 }
 
 // xlsxScanBorder 从<border>节点扫描上右下左四边与对角斜线边框
-// 入参: sc XML扫描器, theme 主题配色数据, pal 64色索引调色板
+// 入参: sc XML扫描器, theme 主题配色数据, pal 64色索引调色板, usedIndexed 可选索引色命中标记指针
 // 返回: xlsxBorderDef 边框定义条目
-func xlsxScanBorder(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) xlsxBorderDef {
+func xlsxScanBorder(sc *xmlScanner, theme *themeData, pal *[64][3]uint8, usedIndexed *bool) xlsxBorderDef {
 	var b xlsxBorderDef
 	b.diagUp = parseXMLBoolAttr(sc.attrValue("diagonalUp"))
 	b.diagDown = parseXMLBoolAttr(sc.attrValue("diagonalDown"))
@@ -4274,7 +4335,7 @@ func xlsxScanBorder(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) xlsxBor
 				}
 			} else if depth == 2 && sc.isLocal("color") {
 				if curSide >= 0 {
-					c, tc := xlsxScanColorAttrWithTheme(sc, theme, &black, pal)
+					c, tc := xlsxScanColorAttrWithThemeTracked(sc, theme, &black, pal, usedIndexed)
 					if c != nil {
 						b.sides[curSide].Color = c
 					}
@@ -4282,7 +4343,7 @@ func xlsxScanBorder(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) xlsxBor
 						b.sides[curSide].ThemeColor = tc
 					}
 				} else if inDiag && b.diagonal != nil {
-					c, tc := xlsxScanColorAttrWithTheme(sc, theme, &black, pal)
+					c, tc := xlsxScanColorAttrWithThemeTracked(sc, theme, &black, pal, usedIndexed)
 					if c != nil {
 						b.diagonal.Color = c
 					}
@@ -4290,7 +4351,7 @@ func xlsxScanBorder(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) xlsxBor
 						b.diagonal.ThemeColor = tc
 					}
 				} else if inInsideH && b.insideH != nil {
-					c, tc := xlsxScanColorAttrWithTheme(sc, theme, &black, pal)
+					c, tc := xlsxScanColorAttrWithThemeTracked(sc, theme, &black, pal, usedIndexed)
 					if c != nil {
 						b.insideH.Color = c
 					}
@@ -4298,7 +4359,7 @@ func xlsxScanBorder(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) xlsxBor
 						b.insideH.ThemeColor = tc
 					}
 				} else if inInsideV && b.insideV != nil {
-					c, tc := xlsxScanColorAttrWithTheme(sc, theme, &black, pal)
+					c, tc := xlsxScanColorAttrWithThemeTracked(sc, theme, &black, pal, usedIndexed)
 					if c != nil {
 						b.insideV.Color = c
 					}
@@ -4455,6 +4516,13 @@ func xlsxScanXf(sc *xmlScanner) xlsxXfDef {
 // 入参: sc XML扫描器, theme 主题配色数据, pal 64色索引调色板
 // 返回: ConditionalFormatStyle 差分格式样式
 func xlsxScanDXF(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) ConditionalFormatStyle {
+	return xlsxScanDXFTracked(sc, theme, pal, nil)
+}
+
+// xlsxScanDXFTracked 从<dxf>节点扫描差分样式并可选记录索引调色板引用
+// 入参: sc XML扫描器, theme 主题配色数据, pal 64色索引调色板, usedIndexed 可选索引色命中标记指针
+// 返回: ConditionalFormatStyle 差分格式样式
+func xlsxScanDXFTracked(sc *xmlScanner, theme *themeData, pal *[64][3]uint8, usedIndexed *bool) ConditionalFormatStyle {
 	var dxf ConditionalFormatStyle
 	if sc.kind != xmlStart {
 		return dxf
@@ -4467,12 +4535,12 @@ func xlsxScanDXF(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) Conditiona
 				switch string(sc.local) {
 				case "font":
 					if sc.kind == xmlStart {
-						xlsxScanDXFFont(sc, theme, pal, &dxf)
+						xlsxScanDXFFont(sc, theme, pal, &dxf, usedIndexed)
 						continue
 					}
 				case "fill":
 					if sc.kind == xmlStart {
-						fl := xlsxScanFill(sc, theme, pal)
+						fl := xlsxScanFill(sc, theme, pal, usedIndexed)
 						if fl.grad != nil {
 							dxf.GradientFill = fl.grad
 						} else if strings.EqualFold(fl.pattern, "solid") {
@@ -4506,7 +4574,7 @@ func xlsxScanDXF(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) Conditiona
 					}
 				case "border":
 					if sc.kind == xmlStart {
-						bd := xlsxScanBorder(sc, theme, pal)
+						bd := xlsxScanBorder(sc, theme, pal, usedIndexed)
 						dxf.Borders = bd.sides
 						dxf.InsideH = bd.insideH
 						dxf.InsideV = bd.insideV
@@ -4532,8 +4600,8 @@ func xlsxScanDXF(sc *xmlScanner, theme *themeData, pal *[64][3]uint8) Conditiona
 }
 
 // xlsxScanDXFFont 扫描<dxf>内部的<font>差分覆写属性并保持未显式声明字段为nil
-// 入参: sc XML扫描器, theme 主题配色数据, pal 64色索引调色板, dxf 目标差分格式样式指针
-func xlsxScanDXFFont(sc *xmlScanner, theme *themeData, pal *[64][3]uint8, dxf *ConditionalFormatStyle) {
+// 入参: sc XML扫描器, theme 主题配色数据, pal 64色索引调色板, dxf 目标差分格式样式指针, usedIndexed 可选索引色命中标记指针
+func xlsxScanDXFFont(sc *xmlScanner, theme *themeData, pal *[64][3]uint8, dxf *ConditionalFormatStyle, usedIndexed *bool) {
 	black := gfxgo.Black
 	depth := 1
 	for depth > 0 && sc.next() {
@@ -4571,7 +4639,7 @@ func xlsxScanDXFFont(sc *xmlScanner, theme *themeData, pal *[64][3]uint8, dxf *C
 					sv := !has || parseXMLBoolAttr(v)
 					dxf.Strikeout = &sv
 				case "color":
-					dxf.FontColor = xlsxScanColorAttrWithPalette(sc, theme, &black, pal)
+					dxf.FontColor = xlsxScanColorAttrWithPaletteTracked(sc, theme, &black, pal, usedIndexed)
 				}
 			}
 			if sc.kind == xmlStart {
@@ -31040,6 +31108,8 @@ func xlsxCloneSheetWithOrigin(s *Sheet, preserveOrig bool) *Sheet {
 		loadedImgCount:         s.loadedImgCount,
 		loadedShapeCount:       s.loadedShapeCount,
 		loadedChartCount:       s.loadedChartCount,
+		hasFormula:             s.hasFormula,
+		hasUncachedFormula:     s.hasUncachedFormula,
 	}
 	if preserveOrig {
 		out.origSheetID = s.origSheetID
@@ -34427,6 +34497,12 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 								sh.Rows[cellRow] = rowMap
 							}
 							rowMap[cellCol] = cell
+							if (strings.EqualFold(cell.FormulaType, "dataTable") && cell.FormulaRef != "") || xlsxCellHasFormula(cell) {
+								sh.hasFormula = true
+								if !cell.hasCachedValue && cell.Raw == "" && cell.Text == "" {
+									sh.hasUncachedFormula = true
+								}
+							}
 							if cellRow > sh.MaxRow {
 								sh.MaxRow = cellRow
 							}
@@ -34800,6 +34876,12 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 						c.Formula = shifted
 						c.sharedShiftedFormula = shifted
 						rowMap[psItem.col] = c
+						if xlsxCellHasFormula(c) {
+							sh.hasFormula = true
+							if !c.hasCachedValue && c.Raw == "" && c.Text == "" {
+								sh.hasUncachedFormula = true
+							}
+						}
 					}
 				}
 			}
@@ -35383,6 +35465,25 @@ func (p *xlsxProvider) ensureFormulasEvaluated(ctx context.Context) ([]*Sheet, e
 		return all, nil
 	}
 	forceAll := p.forceRecalc || (p.calcProps != nil && p.calcProps.FullCalcOnLoad)
+	needEval := false
+	for _, sh := range all {
+		if sh == nil {
+			continue
+		}
+		if forceAll {
+			if sh.hasFormula {
+				needEval = true
+				break
+			}
+		} else if sh.hasUncachedFormula {
+			needEval = true
+			break
+		}
+	}
+	if !needEval {
+		p.evalDone = true
+		return all, nil
+	}
 	var pal *[64][3]uint8
 	if st := p.loadStyles(); st != nil {
 		pal = &st.palette
@@ -35398,6 +35499,7 @@ func (p *xlsxProvider) ensureFormulasEvaluated(ctx context.Context) ([]*Sheet, e
 	}
 	for i, sh := range staged {
 		if sh != nil {
+			sh.hasUncachedFormula = false
 			p.sheets[i].sheet.Store(sh)
 			all[i] = sh
 		}
@@ -35868,14 +35970,8 @@ func (p *xlsxProvider) pageScene(ctx context.Context, index int, fonts *fontCata
 	}
 	ref := p.pageRefs[index]
 	lay := p.layouts[ref.sheetIdx]
-	layoutsCopy := make(map[int]*xlsxSheetLayout, len(p.layouts))
-	for k, v := range p.layouts {
-		layoutsCopy[k] = v
-	}
-	sheetStartCopy := make(map[int]int, len(p.sheetStart))
-	for k, v := range p.sheetStart {
-		sheetStartCopy[k] = v
-	}
+	allLayouts := p.layouts
+	sheetStart := p.sheetStart
 	p.layoutMu.RUnlock()
 	allSheets, err := p.ensureFormulasEvaluated(ctx)
 	if err != nil {
@@ -35893,7 +35989,7 @@ func (p *xlsxProvider) pageScene(ctx context.Context, index int, fonts *fontCata
 		}
 	}
 	docTitle := p.sourceFileName
-	return xlsxBuildPageScene(index, ref.sheetIdx, ref.sliceIdx, sh, lay, layoutsCopy, fonts, p.themeStyle, p.pkg, p.loadStyles(), allSheets, p.definedNames, p.externalLinks, p.date1904, sheetStartCopy, docTitle, p.layoutOptions()), nil
+	return xlsxBuildPageScene(index, ref.sheetIdx, ref.sliceIdx, sh, lay, allLayouts, fonts, p.themeStyle, p.pkg, p.loadStyles(), allSheets, p.definedNames, p.externalLinks, p.date1904, sheetStart, docTitle, p.layoutOptions()), nil
 }
 
 // extractTables 提取工作簿全部结构化表格（提取工作表超级表及同表内超级表范围之外的非空有效数据矩形）

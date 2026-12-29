@@ -34,9 +34,10 @@ import (
 
 // DOCX流式读写固定缓冲与模板解析上限常量
 const (
-	docxStreamBufSize        = 32 * 1024
-	docxStreamMaxTagBytes    = xmlStreamMaxTokenBufSize
-	docxStreamMaxSectPrBytes = xmlStreamMaxTokenBufSize
+	docxStreamBufSize            = 32 * 1024
+	docxStreamBodySpillThreshold = 2 << 20
+	docxStreamMaxTagBytes        = xmlStreamMaxTokenBufSize
+	docxStreamMaxSectPrBytes     = xmlStreamMaxTokenBufSize
 )
 
 // docxStreamExternalBookmarkSentinel 标识由流式BeginBookmark外部托管的跨段落书签，防止writeParagraph在段尾提前闭合
@@ -68,6 +69,13 @@ type docxStreamTOCPlaceholder struct {
 	availW   float64
 }
 
+// docxStreamBodyWriter 在正文写入低于阈值时使用内存缓冲，超过阈值后自动溢出至磁盘临时文件并在建盘失败时降级至有界内存
+type docxStreamBodyWriter struct {
+	w              *WordStreamWriter
+	spillThreshold int64
+	diskFailed     bool
+}
+
 // WordStreamWriter 提供常数内存的超大DOCX流式写出器，支持明文零拷贝、模板增量流式追加与全算法流式加密
 type WordStreamWriter struct {
 	abortW                   *docxAbortableWriter
@@ -76,6 +84,7 @@ type WordStreamWriter struct {
 	osw                      *opcStreamWriter
 	bodyFile                 *os.File
 	bodyMem                  *limitedMemBuffer
+	bodySpill                *docxStreamBodyWriter
 	bodyBuf                  *bufio.Writer
 	st                       *docxWriterState
 	curSec                   WordSection
@@ -334,36 +343,38 @@ func docxStreamSkipClosedElement(sc *xmlStreamScanner) error {
 	return nil
 }
 
-// docxOpenStreamBodyBuffer 按写出配置打开流式正文暂存临时文件或有界内存缓冲（严格遵守禁用临时文件、自定义目录与内存上限）
+// docxOpenStreamBodyBuffer 按写出配置构造流式正文内存暂存缓冲，超阈值后由docxStreamBodyWriter自动溢盘
 // 入参: cfg 写出内部配置
-// 返回: *os.File 临时文件句柄（内存模式为nil）, *limitedMemBuffer 有界内存缓冲（文件模式为nil）, io.Writer 目标写出流
-func docxOpenStreamBodyBuffer(cfg writeConfig) (*os.File, *limitedMemBuffer, io.Writer) {
+// 返回: *limitedMemBuffer 有界内存缓冲
+func docxOpenStreamBodyBuffer(cfg writeConfig) *limitedMemBuffer {
 	maxMem := int64(0)
 	if cfg.maxMemoryBytes > 0 {
 		maxMem = cfg.maxMemoryBytes
 	}
-	newMem := func() *limitedMemBuffer {
-		return &limitedMemBuffer{
-			limit:     maxMem,
-			warning:   cfg.warning,
-			nextWarn:  streamMemWarnLimit,
-			warnLabel: "docx stream body buffer",
-		}
+	mem := &limitedMemBuffer{
+		limit:     maxMem,
+		warning:   cfg.warning,
+		nextWarn:  streamMemWarnLimit,
+		warnLabel: "docx stream body buffer",
 	}
+	if cfg.disableTempFiles && !cfg.encrypted && len(cfg.signatures) == 0 && !cfg.needsStreamPostProcess() {
+		emitStreamWarning(cfg.warning, "disklessFallback", "temp files disabled by option, buffering docx body in memory")
+	}
+	return mem
+}
+
+// docxStreamBodySpillLimit 根据写出配置计算正文内存缓冲自动溢出至磁盘临时文件的字节阈值（0表示禁用自动溢盘）
+// 入参: cfg 写出内部配置
+// 返回: int64 自动溢盘字节阈值
+func docxStreamBodySpillLimit(cfg writeConfig) int64 {
 	if cfg.disableTempFiles {
-		if !cfg.encrypted && len(cfg.signatures) == 0 && !cfg.needsStreamPostProcess() {
-			emitStreamWarning(cfg.warning, "disklessFallback", "temp files disabled by option, buffering docx body in memory")
-		}
-		mem := newMem()
-		return nil, mem, mem
+		return 0
 	}
-	if tmp, err := createTempFile(cfg.tempDir, "ooxgo-docx-body-*.xml"); err == nil {
-		return tmp, nil, tmp
-	} else {
-		emitStreamWarning(cfg.warning, "disklessFallback", fmt.Sprintf("docx body temp file unavailable, falling back to memory buffer: %v", err))
-		mem := newMem()
-		return nil, mem, mem
+	limit := int64(docxStreamBodySpillThreshold)
+	if cfg.maxMemoryBytes > 0 && cfg.maxMemoryBytes < limit {
+		limit = cfg.maxMemoryBytes
 	}
+	return limit
 }
 
 // docxStreamIsFinite 判断浮点数是否为有限值（非NaN且非±Inf）
@@ -601,22 +612,10 @@ func NewWordStreamWriter(w io.Writer, opts ...WriteOption) (*WordStreamWriter, e
 		clear(cfg.encryption.Password)
 		return nil, err
 	}
-	bodyFile, bodyMem, bodyDst := docxOpenStreamBodyBuffer(cfg)
+	bodyMem := docxOpenStreamBodyBuffer(cfg)
 	osw := newOPCStreamWriter(sink)
 	if cfg.hasCompressionLevel {
 		osw.setCompressionLevel(cfg.compressionLevel)
-	}
-	bw := bufio.NewWriterSize(bodyDst, docxStreamBufSize)
-	if _, err := bw.WriteString(docxXMLHeader + `<w:document` + docxRootXMLNS + `><w:body>`); err != nil {
-		if bodyFile != nil {
-			name := bodyFile.Name()
-			_ = bodyFile.Close()
-			_ = os.Remove(name)
-		}
-		abortW.aborted = true
-		sink.Abort()
-		clear(cfg.encryption.Password)
-		return nil, err
 	}
 	st := &docxWriterState{
 		ow:              newOPCWriter(),
@@ -633,14 +632,12 @@ func NewWordStreamWriter(w io.Writer, opts ...WriteOption) (*WordStreamWriter, e
 		activeComments:  make(map[int]bool),
 		activeBookmarks: make(map[string]int),
 	}
-	return &WordStreamWriter{
+	sw := &WordStreamWriter{
 		abortW:         abortW,
 		cfg:            cfg,
 		sink:           sink,
 		osw:            osw,
-		bodyFile:       bodyFile,
 		bodyMem:        bodyMem,
-		bodyBuf:        bw,
 		st:             st,
 		curSec:         docxDefaultSection(),
 		usedBookmarks:  make(map[string]bool),
@@ -651,7 +648,21 @@ func NewWordStreamWriter(w io.Writer, opts ...WriteOption) (*WordStreamWriter, e
 		writtenParts:   make(map[string]bool),
 		mainPart:       "word/document.xml",
 		mainCT:         ctWordMain,
-	}, nil
+	}
+	sw.bodySpill = &docxStreamBodyWriter{w: sw, spillThreshold: docxStreamBodySpillLimit(cfg)}
+	sw.bodyBuf = bufio.NewWriterSize(sw.bodySpill, docxStreamBufSize)
+	if _, err := sw.bodyBuf.WriteString(docxXMLHeader + `<w:document` + docxRootXMLNS + `><w:body>`); err != nil {
+		if sw.bodyFile != nil {
+			name := sw.bodyFile.Name()
+			_ = sw.bodyFile.Close()
+			_ = os.Remove(name)
+		}
+		abortW.aborted = true
+		sink.Abort()
+		clear(cfg.encryption.Password)
+		return nil, err
+	}
+	return sw, nil
 }
 
 // NewWordStreamWriterFromReader 基于既有DOCX模板Reader创建模板增量流式写出器，原样保留全部未受管部件并以常数内存向正文尾部追加新块
@@ -696,11 +707,29 @@ func NewWordStreamWriterFromReader(w io.Writer, src *Reader, opts ...WriteOption
 		clear(cfg.encryption.Password)
 		return nil, err
 	}
-	bodyFile, bodyMem, bodyDst := docxOpenStreamBodyBuffer(cfg)
+	bodyMem := docxOpenStreamBodyBuffer(cfg)
+	sw := &WordStreamWriter{
+		abortW:         abortW,
+		cfg:            cfg,
+		sink:           sink,
+		bodyMem:        bodyMem,
+		usedBookmarks:  make(map[string]bool),
+		tocBookmarkSeq: 100001,
+		estPage:        1,
+		flushedRels:    make(map[string]int),
+		flushedDefExt:  make(map[string]bool),
+		writtenParts:   make(map[string]bool),
+		srcReader:      src,
+		srcPkg:         src.pkg,
+		mainPart:       mainPart,
+		mainCT:         mainCT,
+	}
+	sw.bodySpill = &docxStreamBodyWriter{w: sw, spillThreshold: docxStreamBodySpillLimit(cfg)}
 	cleanupFail := func(e error) (*WordStreamWriter, error) {
-		if bodyFile != nil {
-			name := bodyFile.Name()
-			_ = bodyFile.Close()
+		if sw.bodyFile != nil {
+			name := sw.bodyFile.Name()
+			_ = sw.bodyFile.Close()
+			sw.bodyFile = nil
 			_ = os.Remove(name)
 		}
 		abortW.aborted = true
@@ -712,7 +741,9 @@ func NewWordStreamWriterFromReader(w io.Writer, src *Reader, opts ...WriteOption
 	if cfg.hasCompressionLevel {
 		osw.setCompressionLevel(cfg.compressionLevel)
 	}
-	bw := bufio.NewWriterSize(bodyDst, docxStreamBufSize)
+	bw := bufio.NewWriterSize(sw.bodySpill, docxStreamBufSize)
+	sw.osw = osw
+	sw.bodyBuf = bw
 	rc, err := src.pkg.openPart(mainPart)
 	if err != nil {
 		return cleanupFail(fmt.Errorf("open template main part %q: %w", mainPart, err))
@@ -829,35 +860,17 @@ func NewWordStreamWriterFromReader(w io.Writer, src *Reader, opts ...WriteOption
 	tplMaxEN := docxStreamScanTemplateMaxNoteID(src.pkg, tplENPart, "endnote")
 	tplMaxCM := docxStreamScanTemplateMaxNoteID(src.pkg, tplCMPart, "comment")
 	keepHeld = true
-	return &WordStreamWriter{
-		abortW:            abortW,
-		cfg:               cfg,
-		sink:              sink,
-		osw:               osw,
-		bodyFile:          bodyFile,
-		bodyMem:           bodyMem,
-		bodyBuf:           bw,
-		st:                st,
-		curSec:            curSec,
-		usedBookmarks:     make(map[string]bool),
-		tocBookmarkSeq:    100001,
-		estPage:           1,
-		flushedRels:       make(map[string]int),
-		flushedDefExt:     make(map[string]bool),
-		writtenParts:      make(map[string]bool),
-		srcReader:         src,
-		readerHeld:        true,
-		srcPkg:            src.pkg,
-		mainPart:          mainPart,
-		mainCT:            mainCT,
-		tplDocTagName:     tplDocTag,
-		tplBodyTagName:    tplBodyTag,
-		tplTrailingSectPr: trailingSectPr,
-		tplDocRels:        tplDocRels,
-		tplMaxFootnoteID:  tplMaxFN,
-		tplMaxEndnoteID:   tplMaxEN,
-		tplMaxCommentID:   tplMaxCM,
-	}, nil
+	sw.st = st
+	sw.curSec = curSec
+	sw.readerHeld = true
+	sw.tplDocTagName = tplDocTag
+	sw.tplBodyTagName = tplBodyTag
+	sw.tplTrailingSectPr = trailingSectPr
+	sw.tplDocRels = tplDocRels
+	sw.tplMaxFootnoteID = tplMaxFN
+	sw.tplMaxEndnoteID = tplMaxEN
+	sw.tplMaxCommentID = tplMaxCM
+	return sw, nil
 }
 
 // docxStreamParseTrailingInt 提取字符串末尾连续十进制数字（用于扫描既有rId与部件文件名最大序号）
@@ -4705,6 +4718,54 @@ func docxStreamCloneCustomXML(src []CustomXMLPart) []CustomXMLPart {
 	return out
 }
 
+// spillToDisk 将当前内存中的正文缓冲溢出至临时文件并立即释放内存占用
+// 返回: error 临时文件创建或写入错误
+func (d *docxStreamBodyWriter) spillToDisk() error {
+	if d == nil || d.w == nil || d.w.bodyFile != nil {
+		return nil
+	}
+	tmp, err := createTempFile(d.w.cfg.tempDir, "ooxgo-docx-body-*.xml")
+	if err != nil {
+		d.diskFailed = true
+		emitStreamWarning(d.w.cfg.warning, "disklessFallback", fmt.Sprintf("docx body temp file unavailable, falling back to memory buffer: %v", err))
+		return err
+	}
+	if d.w.bodyMem != nil && d.w.bodyMem.buf.Len() > 0 {
+		if _, werr := tmp.Write(d.w.bodyMem.buf.Bytes()); werr != nil {
+			name := tmp.Name()
+			_ = tmp.Close()
+			_ = os.Remove(name)
+			d.diskFailed = true
+			emitStreamWarning(d.w.cfg.warning, "disklessFallback", fmt.Sprintf("docx body temp file write failed, falling back to memory buffer: %v", werr))
+			return werr
+		}
+	}
+	d.w.bodyFile = tmp
+	d.w.bodyMem = nil
+	return nil
+}
+
+// Write 写入正文XML片段并在超过内存溢盘阈值时自动切换至磁盘临时文件，建盘失败时无缝降级至有界内存缓冲
+// 入参: p 待写入字节切片
+// 返回: int 实际写入字节数, error 写入或内存超限错误
+func (d *docxStreamBodyWriter) Write(p []byte) (int, error) {
+	if d == nil || d.w == nil {
+		return 0, os.ErrClosed
+	}
+	if d.w.bodyFile != nil {
+		return d.w.bodyFile.Write(p)
+	}
+	if d.w.bodyMem == nil {
+		return 0, os.ErrClosed
+	}
+	if !d.diskFailed && d.spillThreshold > 0 && int64(d.w.bodyMem.buf.Len())+int64(len(p)) > d.spillThreshold {
+		if err := d.spillToDisk(); err == nil && d.w.bodyFile != nil {
+			return d.w.bodyFile.Write(p)
+		}
+	}
+	return d.w.bodyMem.Write(p)
+}
+
 // Write 将字节透传写入底层目标流并累计写入字节数，中止状态下拒绝输出
 // 入参: p 待写入字节切片
 // 返回: int 实际写入字节数, error 写入或中止错误
@@ -7099,19 +7160,16 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	w.closed = true
-	tmpName := ""
-	if w.bodyFile != nil {
-		tmpName = w.bodyFile.Name()
-	}
 	cleanup := func() {
 		if w.bodyFile != nil {
+			tmpName := w.bodyFile.Name()
 			_ = w.bodyFile.Close()
 			w.bodyFile = nil
+			if tmpName != "" {
+				_ = os.Remove(tmpName)
+			}
 		}
 		w.bodyMem = nil
-		if tmpName != "" {
-			_ = os.Remove(tmpName)
-		}
 		clear(w.cfg.encryption.Password)
 		w.releaseSrcReader()
 	}
@@ -9391,13 +9449,7 @@ func (r *WordBlockReader) Theme() *Theme {
 		return nil
 	}
 	if !r.themeLoaded {
-		if len(r.parser.themeRawXML) > 0 {
-			if parsed, err := ParseThemeXML(r.parser.themeRawXML); err == nil {
-				r.themeCache = parsed
-			} else {
-				r.themeCache = publicThemeFromData(r.parser.theme)
-			}
-		} else if r.parser.theme != nil {
+		if len(r.parser.themeRawXML) > 0 || r.parser.theme != nil {
 			r.themeCache = publicThemeFromData(r.parser.theme)
 		}
 		r.themeLoaded = true
