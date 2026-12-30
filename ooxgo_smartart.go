@@ -461,9 +461,10 @@ type smartArtStyleContext struct {
 
 // dgmLayoutDef 表示完整解析后的<dgm:layoutDef>通用DiagramML布局定义树
 type dgmLayoutDef struct {
-	uniqueID string
-	title    string
-	root     *dgmLayoutNode
+	uniqueID      string
+	title         string
+	root          *dgmLayoutNode
+	forEachByName map[string]*dgmForEach
 }
 
 // dgmLayoutNode 表示<dgm:layoutNode>嵌套布局节点及其算法、形状、约束、规则与子控制指令
@@ -493,9 +494,10 @@ type dgmLayoutItem struct {
 	choose  *dgmChoose
 }
 
-// dgmForEach 表示<dgm:forEach>数据轴遍历、过滤与切片指令
+// dgmForEach 表示<dgm:forEach>数据轴遍历、过滤与切片指令（支持ref命名复用）
 type dgmForEach struct {
 	name          string
+	ref           string
 	axis          string
 	ptType        string
 	st            string
@@ -597,12 +599,15 @@ type dgmEngineState struct {
 	theme            *themeData
 	fonts            *fontCatalog
 	resolveBlip      func(string) ([]byte, string, bool)
+	layoutDef        *dgmLayoutDef
+	rootBox          *dgmBoxNode
 	docRoot          *smartArtDataNode
 	bounds           gfxgo.Rect
 	layoutKind       smartArtLayoutKind
 	allBoxes         []*dgmBoxNode
 	connPairs        [][2]*dgmBoxNode
 	boxCount         int
+	refStack         map[string]int
 	subtreeDepthMemo map[*smartArtDataNode]int
 	limits           *smartArtLimits
 }
@@ -7768,10 +7773,53 @@ func parseSmartArtLayoutDefPreprocessed(layoutXML []byte) *dgmLayoutDef {
 					depth--
 				}
 			}
+			dgmIndexNamedForEach(def)
 			return def
 		}
 	}
 	return nil
+}
+
+// dgmIndexNamedForEach 递归索引layoutDef内全部具名forEach节点以支持<dgm:forEach ref="..."/>复用与递归
+// 入参: def 布局定义树指针
+func dgmIndexNamedForEach(def *dgmLayoutDef) {
+	if def == nil || def.root == nil {
+		return
+	}
+	def.forEachByName = make(map[string]*dgmForEach)
+	var walkItems func(items []dgmLayoutItem, depth int)
+	walkItems = func(items []dgmLayoutItem, depth int) {
+		if depth >= smartArtMaxDepth {
+			return
+		}
+		for _, it := range items {
+			switch it.kind {
+			case "layoutNode":
+				if it.node != nil {
+					walkItems(it.node.items, depth+1)
+				}
+			case "forEach":
+				if it.forEach != nil {
+					if it.forEach.name != "" && len(it.forEach.items) > 0 {
+						def.forEachByName[it.forEach.name] = it.forEach
+					}
+					walkItems(it.forEach.items, depth+1)
+				}
+			case "choose":
+				if it.choose != nil {
+					for _, br := range it.choose.ifs {
+						if br != nil {
+							walkItems(br.items, depth+1)
+						}
+					}
+					if it.choose.elseBr != nil {
+						walkItems(it.choose.elseBr.items, depth+1)
+					}
+				}
+			}
+		}
+	}
+	walkItems(def.root.items, 0)
 }
 
 // scanDGMLayoutNode 递归解析<dgm:layoutNode>的算法、参数、形状、变量、呈现绑定、约束、规则与有序子项
@@ -8030,6 +8078,7 @@ func scanDGMForEach(sc *xmlScanner, nestDepth int) *dgmForEach {
 	}
 	fe := &dgmForEach{
 		name:          sc.attrValue("name"),
+		ref:           strings.TrimSpace(sc.attrValue("ref")),
 		axis:          strings.TrimSpace(sc.attrValue("axis")),
 		ptType:        strings.TrimSpace(sc.attrValue("ptType")),
 		st:            strings.TrimSpace(sc.attrValue("st")),
@@ -8244,7 +8293,7 @@ func dgmLayoutNodeHasExecutableAlgDepth(nd *dgmLayoutNode, depth int) bool {
 				return true
 			}
 		case "forEach":
-			if it.forEach != nil && len(it.forEach.items) > 0 {
+			if it.forEach != nil && (len(it.forEach.items) > 0 || it.forEach.ref != "") {
 				return true
 			}
 		case "choose":
@@ -8484,7 +8533,7 @@ func dgmEvalAxisWithLimits(cur, docRoot *smartArtDataNode, axis, ptType, stStr, 
 					}
 				}
 				dfs(nd, ax == "desorself")
-			case "followsib", "follow":
+			case "followsib":
 				if nd.parent != nil {
 					sibs := nd.parent.children
 					pos := -1
@@ -8512,7 +8561,38 @@ func dgmEvalAxisWithLimits(cur, docRoot *smartArtDataNode, axis, ptType, stStr, 
 						}
 					}
 				}
-			case "precedsib", "preced":
+			case "follow":
+				if docRoot != nil {
+					var flat []*smartArtDataNode
+					seen := make(map[*smartArtDataNode]bool)
+					var walk func(x *smartArtDataNode)
+					walk = func(x *smartArtDataNode) {
+						if x == nil || seen[x] || hitLimit(len(flat)) {
+							return
+						}
+						seen[x] = true
+						flat = append(flat, x)
+						for _, ch := range x.children {
+							walk(ch)
+						}
+					}
+					walk(docRoot)
+					pos := -1
+					for k, x := range flat {
+						if x == nd {
+							pos = k
+							break
+						}
+					}
+					if pos >= 0 {
+						for k := pos + 1; k < len(flat) && !hitLimit(len(stepList)); k++ {
+							if dgmMatchPtType(flat[k], ptF) {
+								stepList = append(stepList, flat[k])
+							}
+						}
+					}
+				}
+			case "precedsib":
 				if nd.parent != nil {
 					sibs := nd.parent.children
 					pos := -1
@@ -8522,9 +8602,46 @@ func dgmEvalAxisWithLimits(cur, docRoot *smartArtDataNode, axis, ptType, stStr, 
 							break
 						}
 					}
+					if pos >= 0 {
+						if strings.EqualFold(ptF, "sibTrans") {
+							if pos > 0 {
+								stepList = append(stepList, &smartArtDataNode{id: sibs[pos-1].id + ":sibTrans", kind: "sibTrans", parent: nd.parent, ordInSib: pos - 1, transSrc: sibs[pos-1], transDst: nd})
+							}
+						} else {
+							for k := pos - 1; k >= 0 && !hitLimit(len(stepList)); k-- {
+								if dgmMatchPtType(sibs[k], ptF) {
+									stepList = append(stepList, sibs[k])
+								}
+							}
+						}
+					}
+				}
+			case "preced":
+				if docRoot != nil {
+					var flat []*smartArtDataNode
+					seen := make(map[*smartArtDataNode]bool)
+					var walk func(x *smartArtDataNode)
+					walk = func(x *smartArtDataNode) {
+						if x == nil || seen[x] || hitLimit(len(flat)) {
+							return
+						}
+						seen[x] = true
+						flat = append(flat, x)
+						for _, ch := range x.children {
+							walk(ch)
+						}
+					}
+					walk(docRoot)
+					pos := -1
+					for k, x := range flat {
+						if x == nd {
+							pos = k
+							break
+						}
+					}
 					for k := pos - 1; k >= 0 && !hitLimit(len(stepList)); k-- {
-						if dgmMatchPtType(sibs[k], ptF) {
-							stepList = append(stepList, sibs[k])
+						if dgmMatchPtType(flat[k], ptF) {
+							stepList = append(stepList, flat[k])
 						}
 					}
 				}
@@ -8720,8 +8837,35 @@ func dgmEvalConditionMemo(br *dgmIfBranch, cur, docRoot *smartArtDataNode, pos, 
 			actual = "false"
 		}
 	case "var":
+		argKey := strings.ToLower(strings.TrimSpace(br.arg))
 		if scopeVars != nil {
-			actual = scopeVars[strings.ToLower(strings.TrimSpace(br.arg))]
+			actual = scopeVars[argKey]
+		}
+		if actual == "" {
+			switch argKey {
+			case "dir":
+				actual = "norm"
+			case "hierbranch":
+				actual = "std"
+			case "resizehandles":
+				actual = "rel"
+			case "bulletenabled":
+				actual = "false"
+			}
+		}
+	case "dir":
+		if scopeVars != nil {
+			actual = scopeVars["dir"]
+		}
+		if actual == "" {
+			actual = "norm"
+		}
+	case "resizehandles":
+		if scopeVars != nil {
+			actual = scopeVars["resizehandles"]
+		}
+		if actual == "" {
+			actual = "rel"
 		}
 	default:
 		return false
@@ -8746,14 +8890,14 @@ func dgmMergeVars(parentVars, ownVars map[string]string) map[string]string {
 	return out
 }
 
-// dgmInstantiateItems 递归展开layoutNode/forEach/choose子指令列表并受总盒数预算约束生成实例化布局盒树
+// dgmInstantiateItems 递归展开layoutNode/forEach(含ref命名引用)/choose子指令列表并受总盒数预算约束生成实例化布局盒树
 // 入参: items 子指令切片, parentBox 父盒节点, cur 当前数据节点, docRoot 虚拟文档根节点, pos 当前迭代序号, total 迭代总数, scopeVars 作用域变量, recDepth 递归深度, st 引擎状态, boxCount 单图累计盒数指针
 func dgmInstantiateItems(items []dgmLayoutItem, parentBox *dgmBoxNode, cur, docRoot *smartArtDataNode, pos, total int, scopeVars map[string]string, recDepth int, st *dgmEngineState, boxCount *int) {
 	var lim *smartArtLimits
 	if st != nil {
 		lim = st.limits
 	}
-	if recDepth > 16 || (boxCount != nil && smartArtLimitsBoxExceeded(lim, *boxCount)) {
+	if recDepth > 64 || (boxCount != nil && smartArtLimitsBoxExceeded(lim, *boxCount)) {
 		return
 	}
 	for _, it := range items {
@@ -8774,12 +8918,58 @@ func dgmInstantiateItems(items []dgmLayoutItem, parentBox *dgmBoxNode, cur, docR
 			if fe == nil {
 				continue
 			}
-			nodes := dgmEvalAxisWithLimits(cur, docRoot, fe.axis, fe.ptType, fe.st, fe.cnt, fe.step, fe.hideLastTrans, lim)
+			axis, ptType, stStr, cntStr, stepStr, hideLast := fe.axis, fe.ptType, fe.st, fe.cnt, fe.step, fe.hideLastTrans
+			subItems := fe.items
+			refKey := fe.ref
+			if refKey != "" && st != nil && st.layoutDef != nil && st.layoutDef.forEachByName != nil {
+				target := st.layoutDef.forEachByName[refKey]
+				if target == nil {
+					continue
+				}
+				if st.refStack == nil {
+					st.refStack = make(map[string]int)
+				}
+				if st.refStack[refKey] >= 12 {
+					continue
+				}
+				if axis == "" {
+					axis = target.axis
+				}
+				if ptType == "" {
+					ptType = target.ptType
+				}
+				if stStr == "" {
+					stStr = target.st
+				}
+				if cntStr == "" {
+					cntStr = target.cnt
+				}
+				if stepStr == "" {
+					stepStr = target.step
+				}
+				if hideLast == "" {
+					hideLast = target.hideLastTrans
+				}
+				if len(subItems) == 0 {
+					subItems = target.items
+				}
+				st.refStack[refKey]++
+				nodes := dgmEvalAxisWithLimits(cur, docRoot, axis, ptType, stStr, cntStr, stepStr, hideLast, lim)
+				for idx, dn := range nodes {
+					if boxCount != nil && smartArtLimitsBoxExceeded(lim, *boxCount) {
+						break
+					}
+					dgmInstantiateItems(subItems, parentBox, dn, docRoot, idx+1, len(nodes), scopeVars, recDepth+1, st, boxCount)
+				}
+				st.refStack[refKey]--
+				continue
+			}
+			nodes := dgmEvalAxisWithLimits(cur, docRoot, axis, ptType, stStr, cntStr, stepStr, hideLast, lim)
 			for idx, dn := range nodes {
 				if boxCount != nil && smartArtLimitsBoxExceeded(lim, *boxCount) {
 					return
 				}
-				dgmInstantiateItems(fe.items, parentBox, dn, docRoot, idx+1, len(nodes), scopeVars, recDepth+1, st, boxCount)
+				dgmInstantiateItems(subItems, parentBox, dn, docRoot, idx+1, len(nodes), scopeVars, recDepth+1, st, boxCount)
 			}
 		case "choose":
 			ch := it.choose
@@ -8826,7 +9016,7 @@ func dgmInstantiateNodeWithCount(def *dgmLayoutNode, parent *dgmBoxNode, cur, do
 	if st != nil {
 		lim = st.limits
 	}
-	if def == nil || recDepth > 16 || (boxCount != nil && smartArtLimitsBoxExceeded(lim, *boxCount)) {
+	if def == nil || recDepth > 64 || (boxCount != nil && smartArtLimitsBoxExceeded(lim, *boxCount)) {
 		return nil
 	}
 	if boxCount != nil {
@@ -8942,6 +9132,77 @@ func dgmInstantiateNodeWithCount(def *dgmLayoutNode, parent *dgmBoxNode, cur, do
 	return box
 }
 
+// dgmCanonConstrType 将DiagramML约束属性名规范化为统一标准键以支持忽略大小写与等价属性映射
+// 入参: raw 原始约束属性名
+// 返回: string 规范化后的标准约束属性键
+func dgmCanonConstrType(raw string) string {
+	s := strings.TrimSpace(raw)
+	switch strings.ToLower(s) {
+	case "w":
+		return "w"
+	case "h":
+		return "h"
+	case "loff":
+		return "lOff"
+	case "toff":
+		return "tOff"
+	case "roff":
+		return "rOff"
+	case "boff":
+		return "bOff"
+	case "l":
+		return "l"
+	case "t":
+		return "t"
+	case "r":
+		return "r"
+	case "b":
+		return "b"
+	case "ctrx", "midx":
+		return "ctrX"
+	case "ctry", "midy":
+		return "ctrY"
+	case "diam":
+		return "diam"
+	case "sibsp", "sp":
+		return "sibSp"
+	case "secsibsp":
+		return "secSibSp"
+	case "begmarg", "lmarg":
+		return "begMarg"
+	case "endmarg", "rmarg":
+		return "endMarg"
+	case "tmarg":
+		return "tMarg"
+	case "bmarg":
+		return "bMarg"
+	case "begpad", "lpad":
+		return "begPad"
+	case "endpad", "rpad":
+		return "endPad"
+	case "tpad":
+		return "tPad"
+	case "bpad":
+		return "bPad"
+	case "primfontsz":
+		return "primFontSz"
+	case "secfontsz":
+		return "secFontSz"
+	case "warh":
+		return "wArH"
+	case "harh":
+		return "hArH"
+	case "ar":
+		return "ar"
+	case "stemthick":
+		return "stemThick"
+	case "conndist":
+		return "connDist"
+	default:
+		return s
+	}
+}
+
 // dgmConstrIsFontOrRatio 判断约束属性是否直接以pt或无量纲比值计量(无需mm到pt换算)
 // 入参: cType 约束属性名
 // 返回: bool 是否无需mm到pt转换
@@ -9005,11 +9266,204 @@ func dgmCollectTargetBoxes(owner *dgmBoxNode, cFor, forName, ptType string) []*d
 	return out
 }
 
-// dgmSolveConstraints 对指定盒节点子树执行多轮迭代线性约束方程组求解，geomOnly为true时仅刷新依赖容器宽高的几何位置与尺寸约束而不覆盖已降级字号与间距
-// 入参: root 目标子树根盒节点, bounds 目标边界矩形, geomOnly 是否仅重算几何尺寸与偏移约束
-func dgmSolveConstraints(root *dgmBoxNode, bounds gfxgo.Rect, geomOnly bool) {
+// dgmFindRefBoxes 解析约束refFor/refForName/refPtType引用的源盒集合（支持向上追溯兄弟与祖先作用域）
+// 入参: treeRoot 整棵布局盒树根节点, owner 约束所属盒节点, refFor 引用范围, refForName 引用节点名, refPtType 引用数据点类型
+// 返回: []*dgmBoxNode 匹配的引用源盒列表
+func dgmFindRefBoxes(treeRoot, owner *dgmBoxNode, refFor, refForName, refPtType string) []*dgmBoxNode {
+	if owner == nil {
+		return nil
+	}
+	refs := dgmCollectTargetBoxes(owner, refFor, refForName, refPtType)
+	if len(refs) > 0 {
+		return refs
+	}
+	if refForName != "" {
+		for anc := owner.parent; anc != nil; anc = anc.parent {
+			if anc.def != nil && strings.EqualFold(anc.def.name, refForName) {
+				return []*dgmBoxNode{anc}
+			}
+			if found := dgmCollectTargetBoxes(anc, "des", refForName, refPtType); len(found) > 0 {
+				return found
+			}
+		}
+		if treeRoot != nil && treeRoot != owner {
+			if treeRoot.def != nil && strings.EqualFold(treeRoot.def.name, refForName) {
+				return []*dgmBoxNode{treeRoot}
+			}
+			if found := dgmCollectTargetBoxes(treeRoot, "des", refForName, refPtType); len(found) > 0 {
+				return found
+			}
+		}
+	}
+	if owner.parent != nil && (refFor == "" || strings.EqualFold(refFor, "self")) {
+		return []*dgmBoxNode{owner.parent}
+	}
+	return nil
+}
+
+// dgmReadBoxConstrVal 读取盒节点的指定约束变量值，缺失时依据已求解变量与包围盒自动派生几何属性
+// 入参: b 目标盒节点, key 规范化后的约束键名
+// 返回: float64 约束数值, bool 是否有效获取
+func dgmReadBoxConstrVal(b *dgmBoxNode, key string) (float64, bool) {
+	if b == nil {
+		return 0, false
+	}
+	if v, ok := b.vars[key]; ok && !math.IsNaN(v) && !math.IsInf(v, 0) {
+		return v, true
+	}
+	switch key {
+	case "w":
+		if b.rect.Width() > 0 {
+			return b.rect.Width(), true
+		}
+	case "h":
+		if b.rect.Height() > 0 {
+			return b.rect.Height(), true
+		}
+	case "diam":
+		w, okW := dgmReadBoxConstrVal(b, "w")
+		h, okH := dgmReadBoxConstrVal(b, "h")
+		if okW && okH {
+			return math.Min(w, h), true
+		}
+		if okW {
+			return w, true
+		}
+		if okH {
+			return h, true
+		}
+	case "l":
+		if v, ok := b.vars["lOff"]; ok {
+			return v, true
+		}
+	case "t":
+		if v, ok := b.vars["tOff"]; ok {
+			return v, true
+		}
+	case "r":
+		if w, okW := dgmReadBoxConstrVal(b, "w"); okW {
+			l, _ := b.vars["lOff"]
+			return l + w, true
+		}
+	case "b":
+		if h, okH := dgmReadBoxConstrVal(b, "h"); okH {
+			t, _ := b.vars["tOff"]
+			return t + h, true
+		}
+	case "ctrX":
+		if w, okW := dgmReadBoxConstrVal(b, "w"); okW {
+			l, _ := b.vars["lOff"]
+			return l + w*0.5, true
+		}
+	case "ctrY":
+		if h, okH := dgmReadBoxConstrVal(b, "h"); okH {
+			t, _ := b.vars["tOff"]
+			return t + h*0.5, true
+		}
+	case "wArH":
+		w, okW := dgmReadBoxConstrVal(b, "w")
+		h, okH := dgmReadBoxConstrVal(b, "h")
+		if okW && okH && h > 1e-6 {
+			return w / h, true
+		}
+	case "hArH":
+		w, okW := dgmReadBoxConstrVal(b, "w")
+		h, okH := dgmReadBoxConstrVal(b, "h")
+		if okW && okH && w > 1e-6 {
+			return h / w, true
+		}
+	case "rOff":
+		if b.parent != nil {
+			if pw, okP := dgmReadBoxConstrVal(b.parent, "w"); okP {
+				if w, okW := dgmReadBoxConstrVal(b, "w"); okW {
+					l, _ := b.vars["lOff"]
+					return math.Max(pw-l-w, 0), true
+				}
+			}
+		}
+	case "bOff":
+		if b.parent != nil {
+			if ph, okP := dgmReadBoxConstrVal(b.parent, "h"); okP {
+				if h, okH := dgmReadBoxConstrVal(b, "h"); okH {
+					t, _ := b.vars["tOff"]
+					return math.Max(ph-t-h, 0), true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+// dgmResolveNamedConns 绑定使用srcNode/dstNode参数声明端点的conn连接器节点
+// 入参: root 布局盒树根节点
+func dgmResolveNamedConns(root *dgmBoxNode) {
 	if root == nil {
 		return
+	}
+	var walk func(b *dgmBoxNode)
+	walk = func(b *dgmBoxNode) {
+		if b == nil {
+			return
+		}
+		if b.def != nil && strings.EqualFold(b.def.algType, "conn") && (b.fromBox == nil || b.toBox == nil) {
+			srcName := dgmAlgParam(b, "srcNode", "")
+			dstName := dgmAlgParam(b, "dstNode", "")
+			if srcName != "" || dstName != "" {
+				scope := b.parent
+				if scope == nil {
+					scope = root
+				}
+				findByName := func(nm string) *dgmBoxNode {
+					if nm == "" {
+						return nil
+					}
+					cands := dgmFindRefBoxes(root, scope, "des", nm, "")
+					if len(cands) == 0 {
+						return nil
+					}
+					if b.dataNode != nil {
+						for _, c := range cands {
+							if c != b && c.dataNode == b.dataNode {
+								return c
+							}
+						}
+					}
+					for _, c := range cands {
+						if c != b {
+							return c
+						}
+					}
+					return nil
+				}
+				if b.fromBox == nil && srcName != "" {
+					b.fromBox = findByName(srcName)
+				}
+				if b.toBox == nil && dstName != "" {
+					b.toBox = findByName(dstName)
+				}
+			}
+		}
+		for _, ch := range b.children {
+			walk(ch)
+		}
+	}
+	walk(root)
+}
+
+// dgmSolveConstraints 对指定盒节点子树执行多轮迭代线性约束方程组求解
+// 入参: root 目标子树根盒节点, bounds 目标边界矩形, geomOnly 是否保护规则锁定与字号变量
+func dgmSolveConstraints(root *dgmBoxNode, bounds gfxgo.Rect, geomOnly bool) {
+	dgmSolveConstraintsWithRoot(root, root, bounds, geomOnly)
+}
+
+// dgmSolveConstraintsWithRoot 分离等式与上下界约束对指定子树执行多轮线性依赖传播与纵横比推导
+// 入参: treeRoot 整棵布局树根节点(用于跨兄弟与祖先refForName解析), root 目标求解子树根节点, bounds 目标边界矩形, geomOnly 是否保护规则锁定变量
+func dgmSolveConstraintsWithRoot(treeRoot, root *dgmBoxNode, bounds gfxgo.Rect, geomOnly bool) {
+	if root == nil {
+		return
+	}
+	if treeRoot == nil {
+		treeRoot = root
 	}
 	root.vars["w"] = bounds.Width()
 	root.vars["h"] = bounds.Height()
@@ -9022,21 +9476,31 @@ func dgmSolveConstraints(root *dgmBoxNode, bounds gfxgo.Rect, geomOnly bool) {
 		}
 	}
 	type ownedConstr struct {
-		owner *dgmBoxNode
-		c     dgmConstr
+		owner   *dgmBoxNode
+		c       dgmConstr
+		cKey    string
+		refKey  string
+		isBound bool
 	}
-	var all []ownedConstr
+	var eqList, boundList []ownedConstr
+	var allBoxes []*dgmBoxNode
 	var collect func(b *dgmBoxNode)
 	collect = func(b *dgmBoxNode) {
 		if b == nil {
 			return
 		}
+		allBoxes = append(allBoxes, b)
 		if b.def != nil {
 			for _, c := range b.def.constrs {
-				if geomOnly && (strings.EqualFold(c.cType, "primFontSz") || strings.EqualFold(c.cType, "secFontSz") || strings.EqualFold(c.cType, "sibSp") || strings.EqualFold(c.cType, "secSibSp")) {
-					continue
+				cKey := dgmCanonConstrType(c.cType)
+				refKey := dgmCanonConstrType(c.refType)
+				op := strings.ToLower(strings.TrimSpace(c.op))
+				oc := ownedConstr{owner: b, c: c, cKey: cKey, refKey: refKey, isBound: op == "lte" || op == "gte"}
+				if oc.isBound {
+					boundList = append(boundList, oc)
+				} else {
+					eqList = append(eqList, oc)
 				}
-				all = append(all, ownedConstr{owner: b, c: c})
 			}
 		}
 		for _, ch := range b.children {
@@ -9044,75 +9508,168 @@ func dgmSolveConstraints(root *dgmBoxNode, bounds gfxgo.Rect, geomOnly bool) {
 		}
 	}
 	collect(root)
-	if len(all) == 0 {
+	if len(eqList) == 0 && len(boundList) == 0 {
 		return
 	}
 	const mmToPt = 72.0 / 25.4
-	for iter := 0; iter < 8; iter++ {
+	evalRHS := func(oc ownedConstr) (float64, bool) {
+		c := oc.c
+		if oc.refKey != "" {
+			refs := dgmFindRefBoxes(treeRoot, oc.owner, c.refFor, c.refForName, c.refPtType)
+			for _, rb := range refs {
+				if v, ok := dgmReadBoxConstrVal(rb, oc.refKey); ok {
+					rhs := v * c.fact
+					if !math.IsNaN(rhs) && !math.IsInf(rhs, 0) {
+						return rhs, true
+					}
+				}
+			}
+			return 0, false
+		}
+		if c.hasVal {
+			v := c.val
+			if !dgmConstrIsFontOrRatio(oc.cKey) {
+				v *= mmToPt
+			}
+			rhs := v * c.fact
+			if !math.IsNaN(rhs) && !math.IsInf(rhs, 0) {
+				return rhs, true
+			}
+		}
+		return 0, false
+	}
+	type boundClamp struct {
+		hasMax bool
+		maxVal float64
+		hasMin bool
+		minVal float64
+	}
+	type varTargetKey struct {
+		box *dgmBoxNode
+		key string
+	}
+	for iter := 0; iter < 16; iter++ {
 		changed := false
-		for _, oc := range all {
-			c := oc.c
-			targets := dgmCollectTargetBoxes(oc.owner, c.cFor, c.forName, c.ptType)
+		clamps := make(map[varTargetKey]boundClamp)
+		for _, oc := range boundList {
+			targets := dgmCollectTargetBoxes(oc.owner, oc.c.cFor, oc.c.forName, oc.c.ptType)
 			if len(targets) == 0 {
 				continue
 			}
-			var rhs float64
-			hasRHS := false
-			if c.refType != "" {
-				refs := dgmCollectTargetBoxes(oc.owner, c.refFor, c.refForName, c.refPtType)
-				if len(refs) == 0 && oc.owner.parent != nil && (c.refFor == "" || strings.EqualFold(c.refFor, "self")) {
-					refs = []*dgmBoxNode{oc.owner.parent}
-				}
-				for _, rb := range refs {
-					if v, ok := rb.vars[c.refType]; ok {
-						rhs = v * c.fact
-						hasRHS = true
-						break
-					}
-					if c.refType == "w" && rb.rect.Width() > 0 {
-						rhs = rb.rect.Width() * c.fact
-						hasRHS = true
-						break
-					}
-					if c.refType == "h" && rb.rect.Height() > 0 {
-						rhs = rb.rect.Height() * c.fact
-						hasRHS = true
-						break
-					}
-				}
-			} else if c.hasVal {
-				v := c.val
-				if !dgmConstrIsFontOrRatio(c.cType) {
-					v *= mmToPt
-				}
-				rhs = v * c.fact
-				hasRHS = true
-			}
-			if !hasRHS || math.IsNaN(rhs) || math.IsInf(rhs, 0) {
+			rhs, ok := evalRHS(oc)
+			if !ok {
 				continue
 			}
-			op := strings.ToLower(strings.TrimSpace(c.op))
-			lowCType := strings.ToLower(c.cType)
+			op := strings.ToLower(strings.TrimSpace(oc.c.op))
 			for _, tb := range targets {
-				if geomOnly && tb.ruleLocked != nil && tb.ruleLocked[lowCType] {
+				k := varTargetKey{box: tb, key: oc.cKey}
+				bc := clamps[k]
+				if op == "lte" {
+					if !bc.hasMax || rhs < bc.maxVal {
+						bc.hasMax = true
+						bc.maxVal = rhs
+					}
+				} else if op == "gte" {
+					if !bc.hasMin || rhs > bc.minVal {
+						bc.hasMin = true
+						bc.minVal = rhs
+					}
+				}
+				clamps[k] = bc
+			}
+		}
+		applyClamp := func(tb *dgmBoxNode, key string, v float64) float64 {
+			if bc, ok := clamps[varTargetKey{box: tb, key: key}]; ok {
+				if bc.hasMax && v > bc.maxVal {
+					v = bc.maxVal
+				}
+				if bc.hasMin && v < bc.minVal {
+					v = bc.minVal
+				}
+			}
+			return v
+		}
+		for _, oc := range eqList {
+			targets := dgmCollectTargetBoxes(oc.owner, oc.c.cFor, oc.c.forName, oc.c.ptType)
+			if len(targets) == 0 {
+				continue
+			}
+			rhs, ok := evalRHS(oc)
+			if !ok {
+				continue
+			}
+			lowKey := strings.ToLower(oc.cKey)
+			for _, tb := range targets {
+				if geomOnly && tb.ruleLocked != nil && tb.ruleLocked[lowKey] {
 					continue
 				}
-				cur, exists := tb.vars[c.cType]
-				nextVal := rhs
-				switch op {
-				case "lte":
-					if exists && cur <= rhs {
-						continue
-					}
-				case "gte":
-					if exists && cur >= rhs {
-						continue
-					}
-				}
-				if !exists || math.Abs(cur-nextVal) > 1e-4 {
-					tb.vars[c.cType] = nextVal
+				val := applyClamp(tb, oc.cKey, rhs)
+				cur, exists := tb.vars[oc.cKey]
+				if !exists || math.Abs(cur-val) > 1e-4 {
+					tb.vars[oc.cKey] = val
 					changed = true
 				}
+			}
+		}
+		for _, b := range allBoxes {
+			if ar, ok := b.vars["ar"]; ok && ar > 1e-4 {
+				w, hasW := b.vars["w"]
+				h, hasH := b.vars["h"]
+				if hasW && w > 0 && !hasH {
+					b.vars["h"] = applyClamp(b, "h", w/ar)
+					changed = true
+				} else if hasH && h > 0 && !hasW {
+					b.vars["w"] = applyClamp(b, "w", h*ar)
+					changed = true
+				}
+			}
+			if warh, ok := b.vars["wArH"]; ok && warh > 1e-4 {
+				w, hasW := b.vars["w"]
+				h, hasH := b.vars["h"]
+				if hasH && h > 0 && !hasW {
+					b.vars["w"] = applyClamp(b, "w", h*warh)
+					changed = true
+				} else if hasW && w > 0 && !hasH {
+					b.vars["h"] = applyClamp(b, "h", w/warh)
+					changed = true
+				}
+			}
+			if harh, ok := b.vars["hArH"]; ok && harh > 1e-4 {
+				w, hasW := b.vars["w"]
+				h, hasH := b.vars["h"]
+				if hasW && w > 0 && !hasH {
+					b.vars["h"] = applyClamp(b, "h", w*harh)
+					changed = true
+				} else if hasH && h > 0 && !hasW {
+					b.vars["w"] = applyClamp(b, "w", h/harh)
+					changed = true
+				}
+			}
+		}
+		for k, bc := range clamps {
+			lowKey := strings.ToLower(k.key)
+			if geomOnly && k.box.ruleLocked != nil && k.box.ruleLocked[lowKey] {
+				continue
+			}
+			cur, exists := k.box.vars[k.key]
+			nextVal := cur
+			if !exists {
+				if bc.hasMax {
+					nextVal = bc.maxVal
+				} else if bc.hasMin {
+					nextVal = bc.minVal
+				}
+			} else {
+				if bc.hasMax && nextVal > bc.maxVal {
+					nextVal = bc.maxVal
+				}
+				if bc.hasMin && nextVal < bc.minVal {
+					nextVal = bc.minVal
+				}
+			}
+			if !exists || math.Abs(cur-nextVal) > 1e-4 {
+				k.box.vars[k.key] = nextVal
+				changed = true
 			}
 		}
 		if !changed {
@@ -9190,7 +9747,11 @@ func dgmLayoutBox(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 	}
 	box.rect = rect
 	if box.parent != nil && len(box.def.constrs) > 0 {
-		dgmSolveConstraints(box, rect, true)
+		treeRoot := box
+		if st != nil && st.rootBox != nil {
+			treeRoot = st.rootBox
+		}
+		dgmSolveConstraintsWithRoot(treeRoot, box, rect, true)
 	}
 	alg := strings.ToLower(strings.TrimSpace(box.def.algType))
 	switch alg {
@@ -9327,9 +9888,25 @@ func dgmLayoutSnake(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 		return
 	}
 	perLine := int(math.Ceil(math.Sqrt(float64(n) * math.Max(inner.Width()/math.Max(inner.Height(), 1), 0.5))))
+	sibSp := math.Max(dgmBoxVar(box, "sibSp", 12.0), 0)
+	secSibSp := math.Max(dgmBoxVar(box, "secSibSp", 12.0), 0)
+	isColFlow := flowDir == "col"
 	if bkPt == "fixed" {
 		if v, err := strconv.Atoi(dgmAlgParam(box, "bkPtFixedVal", "")); err == nil && v > 0 {
 			perLine = v
+		}
+	} else if bkPt == "endcnv" {
+		var itemMain float64
+		if isColFlow {
+			itemMain = dgmBoxVar(nodes[0], "h", 0)
+			if itemMain > 1.0 {
+				perLine = max(1, int(math.Floor((inner.Height()+secSibSp)/(itemMain+secSibSp))))
+			}
+		} else {
+			itemMain = dgmBoxVar(nodes[0], "w", 0)
+			if itemMain > 1.0 {
+				perLine = max(1, int(math.Floor((inner.Width()+sibSp)/(itemMain+sibSp))))
+			}
 		}
 	}
 	if perLine < 1 {
@@ -9339,9 +9916,6 @@ func dgmLayoutSnake(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 		perLine = n
 	}
 	lines := int(math.Ceil(float64(n) / float64(perLine)))
-	sibSp := math.Max(dgmBoxVar(box, "sibSp", 12.0), 0)
-	secSibSp := math.Max(dgmBoxVar(box, "secSibSp", 12.0), 0)
-	isColFlow := flowDir == "col"
 	startRight := grDir == "tr" || grDir == "br"
 	startBot := grDir == "bl" || grDir == "br"
 	revAlt := contDir == "revdir"
@@ -9967,10 +10541,26 @@ func dgmLayoutCycle(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 		return
 	}
 	nodeR := math.Min(minDim*0.17, (minDim*0.32*math.Pi)/math.Max(float64(n)*1.3, 1.0))
-	if w := dgmBoxVar(nodes[0], "w", 0); w > 0 && w*0.5 < nodeR {
-		nodeR = math.Max(w*0.5, 12.0)
+	nodeW := nodeR * 2.0
+	nodeH := nodeR * 2.0
+	if cw := dgmBoxVar(nodes[0], "w", 0); cw > 1.0 {
+		if ch := dgmBoxVar(nodes[0], "h", 0); ch > 1.0 {
+			ar := cw / ch
+			if ar >= 1.0 {
+				nodeW = math.Min(cw, math.Max(nodeR*2.4, minDim*0.36))
+				nodeH = math.Max(nodeW/ar, 12.0)
+			} else {
+				nodeH = math.Min(ch, math.Max(nodeR*2.4, minDim*0.36))
+				nodeW = math.Max(nodeH*ar, 12.0)
+			}
+		} else if cw*0.5 < nodeR {
+			nodeR = math.Max(cw*0.5, 12.0)
+			nodeW, nodeH = nodeR*2.0, nodeR*2.0
+		}
 	}
-	orbitR := math.Max(math.Max(minDim*0.5-nodeR-4.0, nodeR*0.6), 0)
+	orbitRX := math.Max(math.Max(inner.Width()*0.5-nodeW*0.5-4.0, nodeW*0.3), 0)
+	orbitRY := math.Max(math.Max(inner.Height()*0.5-nodeH*0.5-4.0, nodeH*0.3), 0)
+	orbitR := math.Min(orbitRX, orbitRY)
 	denom := float64(n)
 	if math.Abs(spanAngDeg) < 359.0 && n > 1 {
 		denom = float64(n - 1)
@@ -9979,7 +10569,7 @@ func dgmLayoutCycle(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 		ang := (stAngDeg - 90.0 + spanAngDeg*float64(i)/denom) * math.Pi / 180.0
 		nx := cx + orbitR*math.Cos(ang)
 		ny := cy + orbitR*math.Sin(ang)
-		dgmLayoutBox(nd, gfxgo.RectXYWH(nx-nodeR, ny-nodeR, nodeR*2, nodeR*2), st)
+		dgmLayoutBox(nd, gfxgo.RectXYWH(nx-nodeW*0.5, ny-nodeH*0.5, nodeW, nodeH), st)
 	}
 	for _, cn := range conns {
 		if cn.fromBox != nil && cn.toBox != nil {
@@ -10053,17 +10643,14 @@ func dgmLayoutComposite(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 	}
 	hasExplicit := false
 	for _, ch := range nodes {
-		if _, ok := ch.vars["lOff"]; ok {
-			hasExplicit = true
+		for _, k := range []string{"lOff", "tOff", "rOff", "bOff", "w", "h", "ctrX", "ctrY", "l", "t", "r", "b"} {
+			if _, ok := ch.vars[k]; ok {
+				hasExplicit = true
+				break
+			}
 		}
-		if _, ok := ch.vars["tOff"]; ok {
-			hasExplicit = true
-		}
-		if _, ok := ch.vars["w"]; ok {
-			hasExplicit = true
-		}
-		if _, ok := ch.vars["h"]; ok {
-			hasExplicit = true
+		if hasExplicit {
+			break
 		}
 	}
 	if !hasExplicit && st.layoutKind == smartArtLayoutVenn {
@@ -10112,16 +10699,52 @@ func dgmLayoutComposite(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 	}
 	for _, ch := range nodes {
 		lOff, hasL := ch.vars["lOff"]
+		if !hasL {
+			lOff, hasL = ch.vars["l"]
+		}
 		tOff, hasT := ch.vars["tOff"]
+		if !hasT {
+			tOff, hasT = ch.vars["t"]
+		}
 		rOff, hasR := ch.vars["rOff"]
 		bOff, hasB := ch.vars["bOff"]
+		rEdge, hasREdge := ch.vars["r"]
+		bEdge, hasBEdge := ch.vars["b"]
+		ctrX, hasCtrX := ch.vars["ctrX"]
+		ctrY, hasCtrY := ch.vars["ctrY"]
 		cw, hasW := ch.vars["w"]
 		chH, hasH := ch.vars["h"]
-		if !hasL {
-			lOff = 0
+		if !hasW {
+			if hasL && hasREdge && rEdge > lOff {
+				cw, hasW = rEdge-lOff, true
+			} else if hasL && hasR {
+				cw, hasW = math.Max(inner.Width()-lOff-rOff, 4.0), true
+			} else if hasREdge && !hasL {
+				cw, hasW = math.Max(rEdge, 4.0), true
+			}
 		}
-		if !hasT {
-			tOff = 0
+		if !hasH {
+			if hasT && hasBEdge && bEdge > tOff {
+				chH, hasH = bEdge-tOff, true
+			} else if hasT && hasB {
+				chH, hasH = math.Max(inner.Height()-tOff-bOff, 4.0), true
+			} else if hasBEdge && !hasT {
+				chH, hasH = math.Max(bEdge, 4.0), true
+			}
+		}
+		if !hasW && hasH && chH > 0 {
+			if ar, ok := ch.vars["ar"]; ok && ar > 1e-4 {
+				cw, hasW = chH*ar, true
+			} else if warh, ok := ch.vars["wArH"]; ok && warh > 1e-4 {
+				cw, hasW = chH*warh, true
+			}
+		}
+		if !hasH && hasW && cw > 0 {
+			if ar, ok := ch.vars["ar"]; ok && ar > 1e-4 {
+				chH, hasH = cw/ar, true
+			} else if harh, ok := ch.vars["hArH"]; ok && harh > 1e-4 {
+				chH, hasH = cw*harh, true
+			}
 		}
 		if !hasW {
 			if hasR {
@@ -10136,6 +10759,34 @@ func dgmLayoutComposite(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 			} else {
 				chH = math.Max(inner.Height()-tOff, 4.0)
 			}
+		}
+		if !hasL {
+			if hasCtrX {
+				lOff = ctrX - cw*0.5
+			} else if hasR {
+				lOff = inner.Width() - rOff - cw
+			} else if hasREdge {
+				lOff = rEdge - cw
+			} else {
+				lOff = 0
+			}
+		}
+		if !hasT {
+			if hasCtrY {
+				tOff = ctrY - chH*0.5
+			} else if hasB {
+				tOff = inner.Height() - bOff - chH
+			} else if hasBEdge {
+				tOff = bEdge - chH
+			} else {
+				tOff = 0
+			}
+		}
+		if lOff < 0 {
+			lOff = 0
+		}
+		if tOff < 0 {
+			tOff = 0
 		}
 		if lOff+cw > inner.Width()+1e-3 && cw > 0 {
 			scale := inner.Width() / math.Max(lOff+cw, 1e-6)
@@ -10187,8 +10838,19 @@ func dgmBoxBuildTextBody(b *dgmBoxNode, st *dgmEngineState) *smartArtTextBody {
 	tr := dgmBoxTextRect(b)
 	primSz := dgmBoxFontSize(b, false, math.Min(12.0, math.Max(6.0, tr.Height()*0.26)))
 	secSz := dgmBoxFontSize(b, true, math.Max(4.5, primSz*0.84))
-	txAnchor := strings.ToLower(dgmAlgParam(b, "txAnchorHorz", "ctr"))
-	alignCenter := txAnchor != "l" && txAnchor != "left"
+	txAnchor := strings.ToLower(dgmAlgParam(b, "txAnchorHorz", dgmAlgParam(b, "parTxLTRAlign", "ctr")))
+	alignCenter := txAnchor != "l" && txAnchor != "left" && txAnchor != "r" && txAnchor != "right"
+	vAnchor := "ctr"
+	switch strings.ToLower(dgmAlgParam(b, "txAnchorVert", "mid")) {
+	case "t", "top":
+		vAnchor = "t"
+	case "b", "bot", "bottom":
+		vAnchor = "b"
+	}
+	lPad := math.Max(dgmBoxVar(b, "begPad", 4.0), 1.0)
+	rPad := math.Max(dgmBoxVar(b, "endPad", 4.0), 1.0)
+	tPad := math.Max(dgmBoxVar(b, "tPad", 3.0), 1.0)
+	bPad := math.Max(dgmBoxVar(b, "bPad", 3.0), 1.0)
 	if len(b.presNodes) > 0 {
 		primary := b.presNodes[0]
 		includeKids := len(b.presNodes) > 1
@@ -10200,6 +10862,8 @@ func dgmBoxBuildTextBody(b *dgmBoxNode, st *dgmEngineState) *smartArtTextBody {
 			defAlign := "l"
 			if alignCenter {
 				defAlign = "ctr"
+			} else if txAnchor == "r" || txAnchor == "right" {
+				defAlign = "r"
 			}
 			for pi, pn := range b.presNodes {
 				if pi == 0 {
@@ -10210,19 +10874,28 @@ func dgmBoxBuildTextBody(b *dgmBoxNode, st *dgmEngineState) *smartArtTextBody {
 				}
 			}
 			if len(allParas) > 0 {
-				return &smartArtTextBody{lIns: 4, tIns: 3, rIns: 4, bIns: 3, anchor: "ctr", wrap: true, paras: allParas}
+				return &smartArtTextBody{lIns: lPad, tIns: tPad, rIns: rPad, bIns: bPad, anchor: vAnchor, wrap: true, paras: allParas}
 			}
 		}
 		tb := smartArtBuildRichNodeTextBody(primary, primSz, secSz, alignCenter, includeKids)
 		if tb != nil {
-			tb.lIns, tb.tIns, tb.rIns, tb.bIns = 4, 3, 4, 3
+			tb.lIns, tb.tIns, tb.rIns, tb.bIns = lPad, tPad, rPad, bPad
+			tb.anchor = vAnchor
+			if txAnchor == "r" || txAnchor == "right" {
+				for pi := range tb.paras {
+					if !tb.paras[pi].hasAlign {
+						tb.paras[pi].align = "r"
+					}
+				}
+			}
 		}
 		return tb
 	}
 	if b.dataNode != nil && (b.dataNode.kind == "node" || b.dataNode.kind == "asst") {
 		tb := smartArtBuildRichNodeTextBody(b.dataNode, primSz, secSz, alignCenter, false)
 		if tb != nil {
-			tb.lIns, tb.tIns, tb.rIns, tb.bIns = 4, 3, 4, 3
+			tb.lIns, tb.tIns, tb.rIns, tb.bIns = lPad, tPad, rPad, bPad
+			tb.anchor = vAnchor
 		}
 		return tb
 	}
@@ -10260,7 +10933,7 @@ func dgmApplyOverflowRules(root *dgmBoxNode, bounds gfxgo.Rect, st *dgmEngineSta
 		return
 	}
 	const mmToPt = 72.0 / 25.4
-	for iter := 0; iter < 4; iter++ {
+	for iter := 0; iter < 10; iter++ {
 		minScale := 1.0
 		for _, b := range st.allBoxes {
 			tr := dgmBoxTextRect(b)
@@ -10291,24 +10964,19 @@ func dgmApplyOverflowRules(root *dgmBoxNode, bounds gfxgo.Rect, st *dgmEngineSta
 			if len(targets) == 0 {
 				targets = []*dgmBoxNode{or.owner}
 			}
+			varKey := dgmCanonConstrType(rl.rType)
 			minLimit := rl.val
-			if rl.hasVal && !dgmConstrIsFontOrRatio(rl.rType) {
+			if rl.hasVal && !dgmConstrIsFontOrRatio(varKey) {
 				minLimit *= mmToPt
 			}
 			if !rl.hasVal {
-				if dgmConstrIsFontOrRatio(rl.rType) {
+				if dgmConstrIsFontOrRatio(varKey) {
 					minLimit = 5.0
 				} else {
 					minLimit = 1.0
 				}
 			}
 			for _, tb := range targets {
-				varKey := rl.rType
-				if strings.EqualFold(rl.rType, "primFontSz") {
-					varKey = "primFontSz"
-				} else if strings.EqualFold(rl.rType, "secFontSz") {
-					varKey = "secFontSz"
-				}
 				cur, ok := tb.vars[varKey]
 				if !ok {
 					if varKey == "primFontSz" {
@@ -10337,7 +11005,7 @@ func dgmApplyOverflowRules(root *dgmBoxNode, bounds gfxgo.Rect, st *dgmEngineSta
 				}
 				if rl.hasMax {
 					maxLimit := rl.maxVal
-					if !dgmConstrIsFontOrRatio(rl.rType) {
+					if !dgmConstrIsFontOrRatio(varKey) {
 						maxLimit *= mmToPt
 					}
 					if nextVal > maxLimit {
@@ -10357,6 +11025,7 @@ func dgmApplyOverflowRules(root *dgmBoxNode, bounds gfxgo.Rect, st *dgmEngineSta
 		if !adjusted {
 			break
 		}
+		dgmSolveConstraintsWithRoot(root, root, bounds, true)
 		st.connPairs = st.connPairs[:0]
 		dgmLayoutBox(root, bounds, st)
 	}
@@ -10397,8 +11066,8 @@ func dgmBuildShapePath(b *dgmBoxNode) gfxgo.Path {
 	return p.Transform(mat)
 }
 
-// dgmConnAnchor 计算连接器在源/目标盒上的锚点坐标(支持begPts/endPts边点与中心投影)
-// 入参: src 源盒矩形, dst 对端盒矩形, ptMode 锚点模式(mid/bL/bR/tL/tR/radial)
+// dgmConnAnchor 计算连接器在源/目标盒上的锚点坐标(支持mid/bL/bR/tL/tR/tCtr/bCtr/ctrL/ctrR/radial)
+// 入参: src 源盒矩形, dst 对端盒矩形, ptMode 锚点模式
 // 返回: gfxgo.Point 计算出的边缘锚点坐标
 func dgmConnAnchor(src, dst gfxgo.Rect, ptMode string) gfxgo.Point {
 	sc, dc := src.Center(), dst.Center()
@@ -10411,6 +11080,23 @@ func dgmConnAnchor(src, dst gfxgo.Rect, ptMode string) gfxgo.Point {
 		return gfxgo.Pt(src.Min.X, src.Max.Y)
 	case "br":
 		return gfxgo.Pt(src.Max.X, src.Max.Y)
+	case "tctr", "t":
+		return gfxgo.Pt(sc.X, src.Min.Y)
+	case "bctr", "b":
+		return gfxgo.Pt(sc.X, src.Max.Y)
+	case "ctrl", "l":
+		return gfxgo.Pt(src.Min.X, sc.Y)
+	case "ctrr", "r":
+		return gfxgo.Pt(src.Max.X, sc.Y)
+	case "radial":
+		dx, dy := dc.X-sc.X, dc.Y-sc.Y
+		d := math.Hypot(dx, dy)
+		if d > 1e-4 {
+			rx, ry := src.Width()*0.5, src.Height()*0.5
+			ux, uy := dx/d, dy/d
+			t := 1.0 / math.Max(math.Hypot(ux/math.Max(rx, 1e-4), uy/math.Max(ry, 1e-4)), 1e-4)
+			return gfxgo.Pt(sc.X+ux*t, sc.Y+uy*t)
+		}
 	}
 	dx := dc.X - sc.X
 	dy := dc.Y - sc.Y
@@ -10426,14 +11112,45 @@ func dgmConnAnchor(src, dst gfxgo.Rect, ptMode string) gfxgo.Point {
 	return gfxgo.Pt(sc.X, src.Min.Y)
 }
 
-// dgmRenderConnector 按begSty/endSty/begPts/endPts/arw/routing参数渲染DiagramML conn连接器
+// dgmRenderConnector 按dim(1D/2D)、begSty/endSty/begPts/endPts/arw/routing参数渲染DiagramML conn连接器
 // 入参: b 连接器盒节点, st 引擎状态, out 场景元素输出切片指针
 func dgmRenderConnector(b *dgmBoxNode, st *dgmEngineState, out *[]SceneElement) {
 	if b.fromBox == nil || b.toBox == nil {
 		return
 	}
+	dim := strings.ToLower(dgmAlgParam(b, "dim", "1D"))
 	begPts := dgmAlgParam(b, "begPts", "mid")
 	endPts := dgmAlgParam(b, "endPts", "mid")
+	p0 := dgmConnAnchor(b.fromBox.rect, b.toBox.rect, begPts)
+	p1 := dgmConnAnchor(b.toBox.rect, b.fromBox.rect, endPts)
+	styleLbl := b.def.styleLbl
+	if styleLbl == "" {
+		styleLbl = "sibTrans"
+	}
+	shapeT := strings.TrimSpace(b.def.shapeType)
+	if !b.def.shapeHide && shapeT != "" && !strings.EqualFold(shapeT, "none") && (dim == "2d" || strings.Contains(strings.ToLower(shapeT), "arrow") || strings.EqualFold(shapeT, "chevron")) {
+		dx, dy := p1.X-p0.X, p1.Y-p0.Y
+		dist := math.Hypot(dx, dy)
+		if dist > 2.0 {
+			aw := math.Max(dist*0.86, 6.0)
+			ah := math.Max(math.Min(math.Min(b.fromBox.rect.Height(), b.toBox.rect.Height())*0.36, aw*0.95), 6.0)
+			if ch := dgmBoxVar(b, "h", 0); ch > 2.0 {
+				ah = math.Min(ch, math.Max(b.fromBox.rect.Height()*0.6, 8.0))
+			}
+			p := buildPresetGeometry(shapeT, aw, ah, b.def.shapeAdjs)
+			if !p.Empty() {
+				ang := math.Atan2(dy, dx)
+				mid := gfxgo.Pt((p0.X+p1.X)*0.5, (p0.Y+p1.Y)*0.5)
+				mat := gfxgo.Translate(mid.X, mid.Y).Mul(gfxgo.Rotate(ang)).Mul(gfxgo.Translate(-aw*0.5, -ah*0.5))
+				fillP, _, stroke, _, eff := st.ctx.resolveNodeVisual(styleLbl, b.sibIdx, max(b.sibCount, 1), gfxgo.RectXYWH(mid.X-aw*0.5, mid.Y-ah*0.5, aw, ah), 0.8)
+				*out = append(*out, SceneElement{
+					Kind: SceneElementPath,
+					Path: &ScenePath{Path: p.Transform(mat), Fill: fillP, FillRule: gfxgo.FillNonZero, Stroke: stroke, Matrix: gfxgo.Identity(), Opacity: 1, Effects: eff},
+				})
+				return
+			}
+		}
+	}
 	begSty := strings.ToLower(dgmAlgParam(b, "begSty", "none"))
 	endSty := strings.ToLower(dgmAlgParam(b, "endSty", "arr"))
 	if arw := strings.ToLower(dgmAlgParam(b, "arw", "")); arw != "" {
@@ -10449,13 +11166,31 @@ func dgmRenderConnector(b *dgmBoxNode, st *dgmEngineState, out *[]SceneElement) 
 		}
 	}
 	routing := strings.ToLower(dgmAlgParam(b, "routing", "stra"))
-	p0 := dgmConnAnchor(b.fromBox.rect, b.toBox.rect, begPts)
-	p1 := dgmConnAnchor(b.toBox.rect, b.fromBox.rect, endPts)
-	styleLbl := b.def.styleLbl
-	if styleLbl == "" {
-		styleLbl = "sibTrans"
-	}
 	col, w := st.ctx.resolveConnStyle(styleLbl, b.sibIdx, b.sibCount, rgb8Color(0x59, 0x59, 0x59), 1.5)
+	if routing == "curve" {
+		mid := gfxgo.Pt((p0.X+p1.X)*0.5, (p0.Y+p1.Y)*0.5)
+		dx, dy := p1.X-p0.X, p1.Y-p0.Y
+		dist := math.Hypot(dx, dy)
+		if dist > 2.0 {
+			nx, ny := -dy/dist, dx/dist
+			ctrl := gfxgo.Pt(mid.X+nx*dist*0.22, mid.Y+ny*dist*0.22)
+			var pb gfxgo.PathBuilder
+			pb.MoveTo(p0)
+			pb.QuadTo(ctrl, p1)
+			*out = append(*out, SceneElement{
+				Kind: SceneElementPath,
+				Path: &ScenePath{Path: pb.Build(), Stroke: &SceneStroke{Paint: SolidScenePaint(col), Width: w, Cap: gfxgo.CapRound, Join: gfxgo.JoinRound, MiterLimit: 8}, Matrix: gfxgo.Identity(), Opacity: 1},
+			})
+			if endSty == "arr" {
+				tdx, tdy := p1.X-ctrl.X, p1.Y-ctrl.Y
+				td := math.Hypot(tdx, tdy)
+				if td > 1e-4 {
+					smartArtDrawArrow(gfxgo.Pt(p1.X-tdx/td*math.Min(dist*0.35, 10.0), p1.Y-tdy/td*math.Min(dist*0.35, 10.0)), p1, col, w, out)
+				}
+			}
+			return
+		}
+	}
 	if routing == "bend" && math.Abs(p0.Y-p1.Y) > 1.0 && math.Abs(p0.X-p1.X) > 1.0 {
 		drawHeadOnly := func(from, to gfxgo.Point) gfxgo.Point {
 			dx, dy := to.X-from.X, to.Y-from.Y
@@ -10561,6 +11296,7 @@ func renderSmartArtLayoutDefWithLimits(layoutDef *dgmLayoutDef, roots []*smartAr
 		theme:       theme,
 		fonts:       fonts,
 		resolveBlip: resolveBlip,
+		layoutDef:   layoutDef,
 		docRoot:     docRoot,
 		bounds:      bounds,
 		layoutKind:  dgmDetectLayoutDefKind(layoutDef),
@@ -10570,6 +11306,8 @@ func renderSmartArtLayoutDefWithLimits(layoutDef *dgmLayoutDef, roots []*smartAr
 	if rootBox == nil {
 		return nil
 	}
+	st.rootBox = rootBox
+	dgmResolveNamedConns(rootBox)
 	hasLeaf := false
 	for _, b := range st.allBoxes {
 		if b != rootBox && (b.dataNode != nil && (b.dataNode.kind == "node" || b.dataNode.kind == "asst")) {
@@ -10580,7 +11318,7 @@ func renderSmartArtLayoutDefWithLimits(layoutDef *dgmLayoutDef, roots []*smartAr
 	if !hasLeaf {
 		return nil
 	}
-	dgmSolveConstraints(rootBox, bounds, false)
+	dgmSolveConstraintsWithRoot(rootBox, rootBox, bounds, false)
 	dgmApplyOverflowRules(rootBox, bounds, st)
 	groupScales := make(map[string]float64)
 	for _, b := range st.allBoxes {
@@ -12211,7 +12949,7 @@ func (el *SlideElement) SmartArtModel() (*SmartArtModel, error) {
 	return model, nil
 }
 
-// ApplySmartArt 将修改后的SmartArtModel一键构建全部部件并按元素当前包围盒与可选主题同步回写DrawingXML
+// ApplySmartArt 按修改后的SmartArtModel重建全部部件并按元素当前包围盒与可选主题同步回写DrawingXML
 // 入参: model 修改后的SmartArtModel指针, theme 可选主题定义指针
 // 返回: error 参数非法或构建错误
 func (el *SlideElement) ApplySmartArt(model *SmartArtModel, theme ...*Theme) error {
@@ -12243,7 +12981,7 @@ func (el *SlideElement) ApplySmartArt(model *SmartArtModel, theme ...*Theme) err
 	return nil
 }
 
-// EditSmartArt 以事务回调方式解析、修改并一键回写同步SmartArt元素的全部部件与DrawingXML
+// EditSmartArt 以事务回调方式解析、修改并同步回写SmartArt元素的全部部件与DrawingXML
 // 入参: fn 接收可编辑*SmartArtModel的修改回调, theme 可选主题定义指针
 // 返回: error 解析、回调或同步回写错误（出错时不破坏原SmartArt部件）
 func (el *SlideElement) EditSmartArt(fn func(*SmartArtModel) error, theme ...*Theme) error {

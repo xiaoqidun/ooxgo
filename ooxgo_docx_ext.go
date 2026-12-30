@@ -488,6 +488,8 @@ func docxIsDynamicFieldToken(text string) bool {
 		strings.HasPrefix(text, docxFieldNoteRefPrefix) ||
 		strings.HasPrefix(text, docxFieldDocVarPrefix) ||
 		strings.HasPrefix(text, docxFieldDocPropPrefix) ||
+		strings.HasPrefix(text, docxFieldComparePrefix) ||
+		strings.HasPrefix(text, docxFieldAutoTextPrefix) ||
 		strings.HasPrefix(text, "{{__DOCX_")
 }
 
@@ -2404,6 +2406,321 @@ func docxEvalIfField(args []string) (string, bool) {
 		return evalLeaf(trueVal), true
 	}
 	return evalLeaf(falseVal), true
+}
+
+// docxEvalCompareField 求值Word的COMPARE逻辑比较域（支持数值、通配符*与?比较，真返回"1"，假返回"0"）
+// 入参: args 比较域参数切片（依次为左值、运算符、右值）
+// 返回: string "1"或"0", bool 是否求值成功
+func docxEvalCompareField(args []string) (string, bool) {
+	if len(args) < 3 {
+		return "", false
+	}
+	lhs, op, rhs := args[0], args[1], args[2]
+	if len(args) > 3 {
+		rhs = strings.Join(args[2:], " ")
+	}
+	cond, ok := docxEvalIfCond(lhs, op, rhs)
+	if !ok {
+		return "", false
+	}
+	if cond {
+		return "1", true
+	}
+	return "0", true
+}
+
+// docxEvalQuoteField 求值Word的QUOTE文本域（支持引号文本、纯整数字符码、日期格式化与文本格式开关）
+// 入参: fp 解析后的域指令结构
+// 返回: string 求值后的文本
+func docxEvalQuoteField(fp docxFieldParsed) string {
+	var sb strings.Builder
+	for i, arg := range fp.args {
+		trimmed := strings.TrimSpace(arg)
+		if code, err := strconv.ParseInt(trimmed, 10, 32); err == nil && code >= 32 && code <= 0x10FFFF && strconv.FormatInt(code, 10) == trimmed {
+			sb.WriteRune(rune(code))
+			continue
+		}
+		if i > 0 && sb.Len() > 0 {
+			sb.WriteByte(' ')
+		}
+		sb.WriteString(arg)
+	}
+	val := sb.String()
+	if dtFmt, ok := fp.switches[`\@`]; ok && dtFmt != "" {
+		val = docxFormatDateField(val, dtFmt, false)
+	}
+	return docxFormatFieldText(val, fp.switches[`\*`])
+}
+
+// docxLookupAutoText 在文档Glossary词条库中按名称大小写不敏感查找AutoText或构建基块纯文本
+// 入参: glossary 文档构建基块库指针, name 目标词条名称
+// 返回: string 词条文本内容, bool 是否命中词条
+func docxLookupAutoText(glossary *WordGlossary, name string) (string, bool) {
+	if glossary == nil {
+		return "", false
+	}
+	target := strings.TrimSpace(name)
+	if target == "" {
+		return "", false
+	}
+	for _, entry := range glossary.Entries {
+		if strings.EqualFold(strings.TrimSpace(entry.Name), target) {
+			return strings.TrimSpace(docxBlocksPlainText(entry.Blocks)), true
+		}
+	}
+	return "", false
+}
+
+// docxParseCommentExtMetadata 解析w16cex:commentExtensible扩展子树中的Office 365批注反应与任务元数据
+// 入参: rawExt 原始扩展XML字节切片
+// 返回: []WordCommentReaction 批注表情反应切片, *WordCommentTask 关联任务元数据指针
+func docxParseCommentExtMetadata(rawExt []byte) ([]WordCommentReaction, *WordCommentTask) {
+	if len(rawExt) == 0 {
+		return nil, nil
+	}
+	sc := acquireXMLScanner(rawExt)
+	defer releaseXMLScanner(sc)
+	var reactions []WordCommentReaction
+	var curRx *WordCommentReaction
+	var task *WordCommentTask
+	inReactions := false
+	inTask := false
+	for sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			local := strings.ToLower(string(sc.local))
+			switch local {
+			case "reactions":
+				if sc.kind == xmlStart {
+					inReactions = true
+				}
+			case "reaction":
+				rtype := sc.attrValue("reactionType")
+				if rtype == "" {
+					rtype = sc.attrValue("type")
+				}
+				if rtype == "" {
+					rtype = sc.attrValue("val")
+				}
+				if rtype != "" {
+					reactions = append(reactions, WordCommentReaction{Type: rtype})
+					if sc.kind == xmlStart {
+						curRx = &reactions[len(reactions)-1]
+					}
+				}
+			case "reactioninfo", "user":
+				if curRx != nil || inReactions {
+					if curRx == nil && len(reactions) > 0 {
+						curRx = &reactions[len(reactions)-1]
+					}
+					if curRx != nil {
+						u := WordCommentReactionUser{
+							Author:     sc.attrValue("author"),
+							Email:      sc.attrValue("email"),
+							UserID:     sc.attrValue("userId"),
+							ProviderID: sc.attrValue("providerId"),
+							DateUTC:    sc.attrValue("dateUtc"),
+						}
+						if u.Author == "" {
+							u.Author = sc.attrValue("name")
+						}
+						if u.Author != "" || u.UserID != "" || u.Email != "" {
+							curRx.Users = append(curRx.Users, u)
+						}
+					}
+				} else if inTask && task != nil {
+					u := WordCommentTaskUser{
+						Author:     sc.attrValue("author"),
+						Email:      sc.attrValue("email"),
+						UserID:     sc.attrValue("userId"),
+						ProviderID: sc.attrValue("providerId"),
+					}
+					if u.Author == "" {
+						u.Author = sc.attrValue("name")
+					}
+					if u.Author != "" || u.UserID != "" || u.Email != "" {
+						task.AssignedTo = append(task.AssignedTo, u)
+					}
+				}
+			case "task", "commenttask":
+				tk := &WordCommentTask{
+					ID:        sc.attrValue("id"),
+					Title:     sc.attrValue("title"),
+					StartDate: sc.attrValue("startDate"),
+					DueDate:   sc.attrValue("dueDate"),
+				}
+				if v, ok := parseIntBytes(attrOrEmpty(sc, "progress")); ok {
+					tk.Progress = int(v)
+				}
+				if v, ok := parseIntBytes(attrOrEmpty(sc, "priority")); ok {
+					tk.Priority = int(v)
+				}
+				if v, ok := sc.attrString("completed"); ok {
+					tk.Completed = parseXMLBoolAttr(v)
+				} else if tk.Progress >= 100 {
+					tk.Completed = true
+				}
+				if assign := sc.attrValue("assignedTo"); assign != "" {
+					tk.AssignedTo = append(tk.AssignedTo, WordCommentTaskUser{Author: assign})
+				}
+				task = tk
+				if sc.kind == xmlStart {
+					inTask = true
+				}
+			case "taskassignee", "assignee":
+				if inTask && task != nil {
+					u := WordCommentTaskUser{
+						Author:     sc.attrValue("author"),
+						Email:      sc.attrValue("email"),
+						UserID:     sc.attrValue("userId"),
+						ProviderID: sc.attrValue("providerId"),
+					}
+					if u.Author == "" {
+						u.Author = sc.attrValue("name")
+					}
+					if u.Author != "" || u.UserID != "" || u.Email != "" {
+						task.AssignedTo = append(task.AssignedTo, u)
+					}
+				}
+			case "taskprogress":
+				if inTask && task != nil {
+					if v, ok := parseIntBytes(attrOrEmpty(sc, "percentComplete")); ok {
+						task.Progress = int(v)
+						if task.Progress >= 100 {
+							task.Completed = true
+						}
+					}
+				}
+			case "tasktitle":
+				if inTask && task != nil {
+					if v := sc.attrValue("title"); v != "" {
+						task.Title = v
+					}
+				}
+			case "taskschedule":
+				if inTask && task != nil {
+					if v := sc.attrValue("startDate"); v != "" {
+						task.StartDate = v
+					}
+					if v := sc.attrValue("dueDate"); v != "" {
+						task.DueDate = v
+					}
+				}
+			}
+		case xmlEnd:
+			local := strings.ToLower(string(sc.local))
+			switch local {
+			case "reaction":
+				curRx = nil
+			case "reactions":
+				inReactions = false
+				curRx = nil
+			case "task", "commenttask":
+				inTask = false
+			}
+		}
+	}
+	return reactions, task
+}
+
+// docxEvalExternalIncludeFields 仅在显式配置WordDocument.ExternalIncludeFunc时安全求值INCLUDETEXT与INCLUDEPICTURE域（绝不默认读盘）
+// 入参: d 目标WordDocument指针
+func docxEvalExternalIncludeFields(d *WordDocument) {
+	if d == nil || d.ExternalIncludeFunc == nil {
+		return
+	}
+	var walkRuns func(runs []WordRun)
+	walkRuns = func(runs []WordRun) {
+		for ri := range runs {
+			r := &runs[ri]
+			if r.SDT != nil {
+				walkRuns(r.SDT.Runs)
+			}
+			if r.FieldInstr == "" || r.FieldLocked {
+				continue
+			}
+			fp := docxParseFieldInstruction(strings.TrimSpace(r.FieldInstr))
+			switch fp.cmd {
+			case "INCLUDETEXT":
+				if len(fp.args) == 0 {
+					continue
+				}
+				target := strings.TrimSpace(fp.args[0])
+				bm := ""
+				if len(fp.args) >= 2 {
+					bm = strings.TrimSpace(fp.args[1])
+				}
+				if data, err := d.ExternalIncludeFunc("text", target, bm); err == nil {
+					r.Text = docxFormatFieldText(string(data), fp.switches[`\*`])
+				}
+			case "INCLUDEPICTURE":
+				if len(fp.args) == 0 {
+					continue
+				}
+				target := strings.TrimSpace(fp.args[0])
+				if data, err := d.ExternalIncludeFunc("picture", target, ""); err == nil && len(data) > 0 {
+					det := detectSceneImageFormat(data, "")
+					if det == "" {
+						det = "png"
+					}
+					if r.Image == nil {
+						if det == "svg" {
+							if im, serr := docxBuildSVGImageFromBytes(data, 144, 108); serr == nil {
+								r.Image = im
+							}
+						} else {
+							r.Image = &WordImage{
+								Data:   bytes.Clone(data),
+								Format: det,
+								Width:  144,
+								Height: 108,
+								Inline: true,
+							}
+						}
+					} else if det == "svg" {
+						if pngData, _, _, serr := buildSVGBlipFallbackPNG(data, r.Image.Width, r.Image.Height); serr == nil {
+							r.Image.Data = pngData
+							r.Image.Format = "png"
+							r.Image.SVGData = bytes.Clone(data)
+						}
+					} else {
+						r.Image.Data = bytes.Clone(data)
+						r.Image.Format = det
+					}
+				}
+			}
+		}
+	}
+	var walkBlocks func(blks []WordBlock)
+	walkBlocks = func(blks []WordBlock) {
+		for i := range blks {
+			b := &blks[i]
+			if b.Paragraph != nil {
+				walkRuns(b.Paragraph.Runs)
+			}
+			if b.Table != nil {
+				for ri := range b.Table.Rows {
+					for ci := range b.Table.Rows[ri].Cells {
+						walkBlocks(b.Table.Rows[ri].Cells[ci].Blocks)
+					}
+				}
+			}
+			if b.SDT != nil {
+				walkBlocks(b.SDT.Blocks)
+			}
+		}
+	}
+	for _, sec := range d.Sections {
+		if sec == nil {
+			continue
+		}
+		walkBlocks(sec.Blocks)
+		for _, hf := range []*WordHeaderFooter{sec.Header, sec.Footer, sec.FirstHeader, sec.FirstFooter, sec.EvenHeader, sec.EvenFooter} {
+			if hf != nil {
+				walkBlocks(hf.Blocks)
+			}
+		}
+	}
 }
 
 // docxParseRichIfBranches 按词法切分IF域指令段的富文本Run切片，提取条件三元组与保留样式/链接/图片的真假分支切片
@@ -4762,6 +5079,7 @@ func docxEvalDocumentFormulasContext(ctx context.Context, d *WordDocument, bmTex
 	if ctx != nil && ctx.Err() != nil {
 		return
 	}
+	docxEvalExternalIncludeFields(d)
 	vars := make(map[string]float64, len(bmTexts)+len(d.bookmarkTexts)+len(d.DocVars))
 	for k, v := range d.DocVars {
 		if num, ok := docxExtractCellNumeric(v); ok {
@@ -5888,7 +6206,9 @@ func docxNormalizeDynamicFieldExpr(expr string) string {
 			strings.HasPrefix(expr[i:], docxFieldRefPrefix) ||
 			strings.HasPrefix(expr[i:], docxFieldNoteRefPrefix) ||
 			strings.HasPrefix(expr[i:], docxFieldDocVarPrefix) ||
-			strings.HasPrefix(expr[i:], docxFieldDocPropPrefix) {
+			strings.HasPrefix(expr[i:], docxFieldDocPropPrefix) ||
+			strings.HasPrefix(expr[i:], docxFieldComparePrefix) ||
+			strings.HasPrefix(expr[i:], docxFieldAutoTextPrefix) {
 			endIdx := docxFindMatchingBrace(expr, i)
 			if endIdx > i {
 				sb.WriteString(expr[i : endIdx+1])
@@ -5977,6 +6297,18 @@ func docxNormalizeDynamicFieldExpr(expr string) string {
 			sb.WriteString(docxFieldIfPagePrefix)
 			sb.WriteString(normInner)
 			sb.WriteString(docxFieldTokenSuffix)
+		case "COMPARE":
+			sb.WriteString(docxFieldComparePrefix)
+			sb.WriteString(normInner)
+			sb.WriteString(docxFieldTokenSuffix)
+		case "AUTOTEXT":
+			if len(fp.args) > 0 {
+				sb.WriteString(docxFieldAutoTextPrefix)
+				sb.WriteString(strings.TrimSpace(strings.Join(fp.args, " ")))
+				sb.WriteString(docxFieldTokenSuffix)
+			} else {
+				sb.WriteString(expr[i : endIdx+1])
+			}
 		default:
 			sb.WriteString(expr[i : endIdx+1])
 		}
@@ -7142,7 +7474,7 @@ func (p *docxParser) parseNotesPart(part, itemTag string, explicitRel bool) []Wo
 	return notes
 }
 
-// loadComments 加载并解析word/comments.xml及Office365现代线程批注部件(commentsExtended/commentsIds/commentsExtensible/people)
+// loadComments 加载并解析word/comments.xml及Office 365现代线程批注部件(commentsExtended/commentsIds/commentsExtensible/people)
 // 返回: []WordComment 批注条目切片
 func (p *docxParser) loadComments() []WordComment {
 	part := ""
@@ -7359,6 +7691,15 @@ func (p *docxParser) loadComments() []WordComment {
 			comments[i].ProviderID = pm.ProviderID
 		}
 		comments[i].Mentions = docxExtractCommentMentions(comments[i].Blocks, comments[i].RawExtXML)
+		if len(comments[i].RawExtXML) > 0 {
+			rx, tk := docxParseCommentExtMetadata(comments[i].RawExtXML)
+			if len(rx) > 0 {
+				comments[i].Reactions = rx
+			}
+			if tk != nil {
+				comments[i].Task = tk
+			}
+		}
 	}
 	return comments
 }
@@ -9104,11 +9445,33 @@ func (p *docxParser) evalFieldInstruction(rawInstr, cachedResult string) (text s
 	case "ADVANCE":
 		return "", "", true, trimmedRaw, ""
 	case "QUOTE":
-		val := strings.Join(fp.args, " ")
-		if dtFmt, ok := fp.switches[`\@`]; ok && dtFmt != "" {
-			val = docxFormatDateField(val, dtFmt, false)
+		return docxEvalQuoteField(fp), "", true, trimmedRaw, fmtSw
+	case "COMPARE":
+		normCmp := docxNormalizeDynamicFieldExpr(trimmedRaw)
+		if strings.Contains(normCmp, docxFieldPageToken) ||
+			strings.Contains(normCmp, docxFieldNumPagesToken) ||
+			strings.Contains(normCmp, docxFieldNumWordsToken) ||
+			strings.Contains(normCmp, docxFieldNumCharsToken) ||
+			strings.Contains(normCmp, docxFieldSectionPagesToken) ||
+			strings.Contains(normCmp, docxFieldSectionToken) ||
+			strings.Contains(normCmp, docxFieldPageRefPrefix) ||
+			strings.Contains(normCmp, docxFieldStyleRefPrefix) ||
+			strings.Contains(normCmp, docxFieldRefPrefix) ||
+			strings.Contains(normCmp, docxFieldDocVarPrefix) ||
+			strings.Contains(normCmp, docxFieldDocPropPrefix) {
+			return docxFieldComparePrefix + normCmp + docxFieldTokenSuffix, "", true, trimmedRaw, fmtSw
 		}
-		return docxFormatFieldText(val, fmtSw), "", true, trimmedRaw, fmtSw
+		if res, ok := docxEvalCompareField(fp.args); ok {
+			return docxApplyFieldFormat(res, fmtSw), "", true, trimmedRaw, fmtSw
+		}
+		return "", "", false, trimmedRaw, fmtSw
+	case "AUTOTEXT":
+		if len(fp.args) > 0 {
+			return docxFieldAutoTextPrefix + strings.TrimSpace(strings.Join(fp.args, " ")) + docxFieldTokenSuffix, "", cachedResult == "", trimmedRaw, fmtSw
+		}
+		return "", "", false, trimmedRaw, fmtSw
+	case "INCLUDETEXT", "INCLUDEPICTURE":
+		return "", "", false, trimmedRaw, fmtSw
 	case "AUTONUM", "AUTONUMLGL", "AUTONUMOUT":
 		sep := "."
 		if sv, ok := fp.switches[`\s`]; ok && sv != "" {
@@ -12234,6 +12597,95 @@ func (e *docxLayoutEngine) resolveDynamicTextTokenWithNumPicAtDepth(text string,
 		pos = idx + len(rep)
 		changed = true
 	}
+	for pos := 0; pos < len(text); {
+		rel := strings.Index(text[pos:], docxFieldComparePrefix)
+		if rel < 0 {
+			break
+		}
+		idx := pos + rel
+		endIdx := docxFindMatchingBrace(text, idx)
+		if endIdx < 0 {
+			break
+		}
+		rawCmp := strings.TrimSpace(text[idx+len(docxFieldComparePrefix) : endIdx])
+		key := "compare:" + rawCmp
+		rep := ""
+		if !seen[key] {
+			seen[key] = true
+			resolvedCmp, _ := e.resolveDynamicTextTokenWithGridAtDepth(rawCmp, pb, pageNum, totalPages, secPages, "", refY, depth+1, seen, tblCtx)
+			if strings.ContainsRune(resolvedCmp, '{') {
+				var expanded strings.Builder
+				for bi := 0; bi < len(resolvedCmp); {
+					if resolvedCmp[bi] == '{' {
+						if endB := docxFindMatchingBrace(resolvedCmp, bi); endB > bi {
+							inner := strings.TrimSpace(resolvedCmp[bi+1 : endB])
+							if sv, ok := e.resolveFieldInstrDynamic("", inner, pb, pageNum, totalPages, secPages, "", refY, depth+1, seen, tblCtx, true); ok {
+								expanded.WriteString(sv)
+								bi = endB + 1
+								continue
+							}
+						}
+					}
+					expanded.WriteByte(resolvedCmp[bi])
+					bi++
+				}
+				resolvedCmp = expanded.String()
+			}
+			fpCmp := docxParseFieldInstruction(resolvedCmp)
+			if fpCmp.cmd != "COMPARE" {
+				fpCmp = docxParseFieldInstruction("COMPARE " + resolvedCmp)
+			}
+			if res, ok := docxEvalCompareField(fpCmp.args); ok {
+				sw := fpCmp.switches[`\*`]
+				if sw == "" {
+					sw = fieldFmt
+				}
+				rep = docxApplyFieldFormat(res, sw)
+			}
+			delete(seen, key)
+		}
+		text = text[:idx] + rep + text[endIdx+1:]
+		pos = idx + len(rep)
+		changed = true
+	}
+	for pos := 0; pos < len(text); {
+		rel := strings.Index(text[pos:], docxFieldAutoTextPrefix)
+		if rel < 0 {
+			break
+		}
+		idx := pos + rel
+		endIdx := docxFindMatchingBrace(text, idx)
+		if endIdx < 0 {
+			break
+		}
+		rawSpec := strings.TrimSpace(text[idx+len(docxFieldAutoTextPrefix) : endIdx])
+		key := "autotext:" + strings.ToLower(rawSpec)
+		rep := ""
+		if !seen[key] {
+			seen[key] = true
+			fpAT := docxParseFieldInstruction("AUTOTEXT " + rawSpec)
+			name := rawSpec
+			if len(fpAT.args) > 0 {
+				name = strings.TrimSpace(strings.Join(fpAT.args, " "))
+			}
+			if e.doc != nil && name != "" {
+				if v, ok := docxLookupAutoText(e.doc.Glossary, name); ok {
+					rep = v
+					if strings.ContainsRune(rep, '{') {
+						rep, _ = e.resolveDynamicTextTokenWithGridAtDepth(rep, pb, pageNum, totalPages, secPages, "", refY, depth+1, seen, tblCtx)
+					}
+				}
+			}
+			if sw := fpAT.switches[`\*`]; sw != "" {
+				rep = docxApplyFieldFormat(rep, sw)
+			}
+			delete(seen, key)
+		}
+		rep = docxApplyFieldFormat(rep, fieldFmt)
+		text = text[:idx] + rep + text[endIdx+1:]
+		pos = idx + len(rep)
+		changed = true
+	}
 	if strings.Contains(text, docxFieldPageToken) {
 		pgStr := docxFormatFieldNumberWithPic(dispPage, numPic, fieldFmt, secFmt)
 		if pb != nil && pb.sec != nil && pb.sec.PageNumChapStyle >= 1 && pb.sec.PageNumChapStyle <= 9 {
@@ -12911,6 +13363,51 @@ func (e *docxLayoutEngine) resolveFieldInstrDynamic(text, instr string, pb *docx
 		}
 	case "IF":
 		return e.resolveDynamicTextTokenWithGridAtDepth(docxFieldIfPagePrefix+norm+docxFieldTokenSuffix, pb, pageNum, totalPages, secPages, fmtSw, refY, depth+1, seen, tblCtx)
+	case "COMPARE":
+		if res, ok := e.resolveDynamicTextTokenWithGridAtDepth(docxFieldComparePrefix+norm+docxFieldTokenSuffix, pb, pageNum, totalPages, secPages, fmtSw, refY, depth+1, seen, tblCtx); ok && (res != "" || text == "" || docxIsDynamicFieldToken(text)) {
+			return res, true
+		}
+	case "QUOTE":
+		qExpr := norm
+		if strings.ContainsRune(qExpr, '{') {
+			var expanded strings.Builder
+			for bi := 0; bi < len(qExpr); {
+				if qExpr[bi] == '{' {
+					if endB := docxFindMatchingBrace(qExpr, bi); endB > bi {
+						inner := strings.TrimSpace(qExpr[bi+1 : endB])
+						if sv, ok := e.resolveFieldInstrDynamic("", inner, pb, pageNum, totalPages, secPages, "", refY, depth+1, seen, tblCtx, true); ok {
+							expanded.WriteString(sv)
+							bi = endB + 1
+							continue
+						}
+					}
+				}
+				expanded.WriteByte(qExpr[bi])
+				bi++
+			}
+			return docxEvalQuoteField(docxParseFieldInstruction(expanded.String())), true
+		}
+		return docxEvalQuoteField(fp), true
+	case "AUTOTEXT":
+		if e.doc != nil && len(fp.args) > 0 {
+			if v, ok := docxLookupAutoText(e.doc.Glossary, strings.Join(fp.args, " ")); ok {
+				if strings.ContainsRune(v, '{') {
+					v, _ = e.resolveDynamicTextTokenWithGridAtDepth(v, pb, pageNum, totalPages, secPages, "", refY, depth+1, seen, tblCtx)
+				}
+				return docxApplyFieldFormat(v, fmtSw), true
+			}
+		}
+	case "INCLUDETEXT":
+		if e.doc != nil && e.doc.ExternalIncludeFunc != nil && len(fp.args) > 0 {
+			target := strings.TrimSpace(fp.args[0])
+			bm := ""
+			if len(fp.args) >= 2 {
+				bm = strings.TrimSpace(fp.args[1])
+			}
+			if data, err := e.doc.ExternalIncludeFunc("text", target, bm); err == nil {
+				return docxApplyFieldFormat(string(data), fmtSw), true
+			}
+		}
 	case "DOCPROPERTY":
 		if e.doc != nil && len(fp.args) > 0 {
 			if v, ok := docxEvalDocProperty(e.doc.Properties, strings.Join(fp.args, " ")); ok {
@@ -13042,8 +13539,8 @@ func (e *docxLayoutEngine) rebuildDynamicSceneText(t *SceneText, rec docxDynamic
 		}
 	} else {
 		pgl, _ := e.fonts.measureRunesWithOpenTypeOpts(t.FontFamily, t.Weight, t.Bold, t.Italic, t.FontSize, newText, useRTL, t.OpenType, t.Lang, true)
-		glyphs = make([]SceneGlyph, 0, len(pgl))
-		for _, pg := range pgl {
+		glyphs = e.allocSceneGlyphs(len(pgl))
+		for gi, pg := range pgl {
 			isMark := pg.Advance == 0 && isCombiningMarkRune(pg.Rune)
 			if !isMark {
 				if seenBase {
@@ -13053,15 +13550,16 @@ func (e *docxLayoutEngine) rebuildDynamicSceneText(t *SceneText, rec docxDynamic
 			}
 			scG := buildSceneGlyph(e.fonts, pg, 0, t.FontFamily, t.Bold, t.Italic)
 			scG.X = curX / scaleX
-			glyphs = append(glyphs, scG)
+			glyphs[gi] = scG
 			curX += pg.Advance * scaleX
 		}
 	}
-	rebuilt := *t
+	rebuilt := e.allocSceneText()
+	*rebuilt = *t
 	rebuilt.Text = newText
 	rebuilt.Width = math.Max(0, curX)
 	rebuilt.Glyphs = glyphs
-	return &rebuilt
+	return rebuilt
 }
 
 // resolvePageFieldsAndLinks 扫描页面全层与浮动文本框内已登记的动态域并回填、精准右/中/小数点贴齐复合制表段与前导点线
@@ -13159,26 +13657,33 @@ func (e *docxLayoutEngine) resolvePageFieldsAndLinks(pb *docxPageBuilder, pageNu
 				}
 				continue
 			}
-			if math.Abs(rebuilt.Width-oldW) > 0.5 {
-				changedOldW[i] = oldW
+			if math.Abs(rebuilt.Width-oldW) > 0.5 || e.hasDynamicPageRef {
 				if rec.dynKey != "" {
 					if e.resolvedDynFieldTexts == nil {
 						e.resolvedDynFieldTexts = make(map[string]string)
 					}
-					e.resolvedDynFieldTexts[rec.dynKey] = newText
+					if prev, exists := e.resolvedDynFieldTexts[rec.dynKey]; !exists || prev != newText {
+						e.resolvedDynFieldTexts[rec.dynKey] = newText
+						if e.hasDynamicPageRef && math.Abs(rebuilt.Width-oldW) > 0.5 && e.convergePass+1 < docxMaxConvergeRounds {
+							e.needConverge = true
+						}
+					}
 				}
-				align := rec.lineAlign
-				if align == "" {
-					align = pb.lineAlignByY[int(math.Round(t.Baseline*2.0))]
-				}
-				lineL, lineR := rec.lineAvailL, rec.lineAvailR
-				if lineR <= lineL {
-					lineL, lineR = e.pageContentX(pb)
-				}
-				rk := fmt.Sprintf("%d:%d:%d", int(math.Round(t.Baseline*2.0)), int(math.Round(lineL*2.0)), int(math.Round(lineR*2.0)))
-				if !seenRow[rk] {
-					seenRow[rk] = true
-					pendingRows = append(pendingRows, rowUpdate{baseline: t.Baseline, lineL: lineL, lineR: lineR, align: align})
+				if math.Abs(rebuilt.Width-oldW) > 0.5 {
+					changedOldW[i] = oldW
+					align := rec.lineAlign
+					if align == "" {
+						align = pb.lineAlignByY[int(math.Round(t.Baseline*2.0))]
+					}
+					lineL, lineR := rec.lineAvailL, rec.lineAvailR
+					if lineR <= lineL {
+						lineL, lineR = e.pageContentX(pb)
+					}
+					rk := fmt.Sprintf("%d:%d:%d", int(math.Round(t.Baseline*2.0)), int(math.Round(lineL*2.0)), int(math.Round(lineR*2.0)))
+					if !seenRow[rk] {
+						seenRow[rk] = true
+						pendingRows = append(pendingRows, rowUpdate{baseline: t.Baseline, lineL: lineL, lineR: lineR, align: align})
+					}
 				}
 			}
 		}
@@ -13547,8 +14052,10 @@ func (e *docxLayoutEngine) renderCommentBalloonsForPage(pb *docxPageBuilder) flo
 	if pb == nil || e.doc == nil {
 		return 0
 	}
+	rm := strings.ToLower(strings.TrimSpace(e.doc.RevisionMode))
+	isBalloonRev := rm == "all" || rm == "simple"
 	hasComments := e.doc.ShowComments && len(pb.commentOrder) > 0 && len(e.doc.Comments) > 0
-	hasFmtBalloons := strings.EqualFold(strings.TrimSpace(e.doc.RevisionMode), "all") && len(pb.formatBalloons) > 0
+	hasFmtBalloons := isBalloonRev && len(pb.formatBalloons) > 0
 	if !hasComments && !hasFmtBalloons {
 		return 0
 	}
@@ -13633,6 +14140,32 @@ func (e *docxLayoutEngine) renderCommentBalloonsForPage(pb *docxPageBuilder) flo
 			cardBlocks = append(cardBlocks, WordBlock{Kind: "paragraph", Paragraph: &WordParagraph{Runs: []WordRun{{Text: "(空批注)", FontFamily: "Calibri", FontSize: 8.5, Color: rgb8Color(40, 44, 52)}}}})
 		} else {
 			cardBlocks = append(cardBlocks, richBlocks...)
+		}
+		if c.Task != nil {
+			status := "进行中"
+			if c.Task.Completed || c.Task.Progress >= 100 {
+				status = "已完成"
+			}
+			taskSummary := "任务: " + c.Task.Title
+			if len(c.Task.AssignedTo) > 0 && c.Task.AssignedTo[0].Author != "" {
+				taskSummary += " @" + c.Task.AssignedTo[0].Author
+			}
+			taskSummary += " [" + status + "]"
+			cardBlocks = append(cardBlocks, WordBlock{Kind: "paragraph", Paragraph: &WordParagraph{SpaceBefore: 2.0, Runs: []WordRun{{Text: taskSummary, FontFamily: "Calibri", FontSize: 7.5, Italic: true, Color: rgb8Color(36, 86, 152)}}}})
+		}
+		if len(c.Reactions) > 0 {
+			var rsb strings.Builder
+			for ri, rx := range c.Reactions {
+				if ri > 0 {
+					rsb.WriteString("  ")
+				}
+				rsb.WriteString(rx.Type)
+				if len(rx.Users) > 0 {
+					rsb.WriteString("×")
+					rsb.WriteString(strconv.Itoa(len(rx.Users)))
+				}
+			}
+			cardBlocks = append(cardBlocks, WordBlock{Kind: "paragraph", Paragraph: &WordParagraph{SpaceBefore: 2.0, Runs: []WordRun{{Text: rsb.String(), FontFamily: "Calibri", FontSize: 7.5, Color: rgb8Color(90, 96, 110)}}}})
 		}
 		bh, be, bl, _ := e.layoutConstrainedBlocks(cardBlocks, effW-10.0, "", 0, 0)
 		cardH := math.Max(26.0, bh+10.0)

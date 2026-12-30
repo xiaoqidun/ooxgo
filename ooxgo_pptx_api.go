@@ -1,0 +1,2444 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ooxgo
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"image"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode"
+
+	"github.com/xiaoqidun/gfxgo"
+)
+
+// SlideDiffKind 幻灯片与元素差异类型枚举
+const (
+	SlideDiffAdded     SlideDiffKind = "added"
+	SlideDiffRemoved   SlideDiffKind = "removed"
+	SlideDiffModified  SlideDiffKind = "modified"
+	SlideDiffMoved     SlideDiffKind = "moved"
+	SlideDiffUnchanged SlideDiffKind = "unchanged"
+)
+
+// PPTX大纲视图、缩放定位卡片与动画逐帧渲染默认参数常量
+const (
+	pptxZoomObjExtURI          = "{34343440-1E9A-4012-A3E0-0E2963F26C98}"
+	pptxOutlineMarginX         = 48.0
+	pptxOutlineMarginY         = 48.0
+	pptxOutlineGutterW         = 46.0
+	pptxOutlineIndentStep      = 16.0
+	pptxOutlineTitleFontSize   = 12.5
+	pptxOutlineBodyFontSize    = 10.5
+	pptxDefaultAnimFPS         = 24.0
+	pptxDefaultAnimDPI         = 96.0
+	pptxDefaultAnimHoldMs      = 1000.0
+	pptxDefaultAnimClickWaitMs = 300.0
+	pptxDefaultAnimTransMs     = 500.0
+)
+
+// SlideDiffKind 描述幻灯片或元素的差异类型
+type SlideDiffKind string
+
+// PresentationCompareOptions 配置两份演示文稿结构与内容比较行为
+type PresentationCompareOptions struct {
+	IgnoreFormatting    bool
+	IgnoreNotes         bool
+	IgnoreComments      bool
+	IgnoreHiddenSlides  bool
+	IgnoreSlideOrder    bool
+	PositionTolerancePt float64
+}
+
+// SlideElementDiff 描述单张幻灯片中单个元素的增删改差异详情
+type SlideElementDiff struct {
+	Kind        SlideDiffKind
+	ShapeID     uint32
+	Name        string
+	ElementKind string
+	OldText     string
+	NewText     string
+	Changes     []string
+}
+
+// SlideDiff 描述两份演示文稿中对应幻灯片的增删移动与元素、表格、图表、备注、批注及切换差异
+type SlideDiff struct {
+	Kind              SlideDiffKind
+	OldIndex          int
+	NewIndex          int
+	OldTitle          string
+	NewTitle          string
+	ElementDiffs      []SlideElementDiff
+	TableDiffs        []string
+	ChartDiffs        []string
+	NotesChanged      bool
+	OldNotes          string
+	NewNotes          string
+	CommentsAdded     int
+	CommentsRemoved   int
+	CommentsModified  int
+	TransitionChanged bool
+	HiddenChanged     bool
+	LayoutChanged     bool
+	Summary           []string
+}
+
+// PresentationDiff 汇总两份演示文稿的整体差异结果
+type PresentationDiff struct {
+	Equal            bool
+	AddedSlides      []int
+	RemovedSlides    []int
+	MovedSlides      [][2]int
+	ModifiedSlides   []int
+	Slides           []SlideDiff
+	MetadataChanges  []string
+	ThemeChanged     bool
+	SlideSizeChanged bool
+}
+
+// PresentationSanitizeOptions 配置演示文稿文档检查器的单项清理开关
+type PresentationSanitizeOptions struct {
+	RemoveComments        bool
+	RemoveNotes           bool
+	RemoveHiddenSlides    bool
+	RemoveOffSlideObjects bool
+	RemoveHiddenObjects   bool
+	RemoveProperties      bool
+	RemovePersonalInfo    bool
+	RemoveExternalLinks   bool
+	RemoveThumbnails      bool
+	RemoveRevisionHistory bool
+	SanitizeAll           bool
+}
+
+// PresentationSanitizeReport 汇总演示文稿文档检查器的各项清理统计结果
+type PresentationSanitizeReport struct {
+	CommentsRemoved        int
+	NotesRemoved           int
+	HiddenSlidesRemoved    int
+	OffSlideObjectsRemoved int
+	HiddenObjectsRemoved   int
+	PropertiesCleared      bool
+	PersonalInfoCleared    bool
+	ExternalLinksRemoved   int
+	ThumbnailsRemoved      int
+	RevisionTracesRemoved  int
+}
+
+// PresentationAnimationOptions 配置演示文稿动画与切换逐帧流式光栅化输出参数（分辨率优先级为RenderOptions.DPI>DPI>Width/Height等比适配>默认96DPI）
+type PresentationAnimationOptions struct {
+	FPS                 float64
+	DPI                 float64
+	Width               int
+	Height              int
+	SlideIndices        []int
+	IncludeTransitions  bool
+	DefaultSlideHoldMs  float64
+	DefaultClickPauseMs float64
+	DefaultTransitionMs float64
+	MaxFrames           int
+	ReaderOptions       []ReaderOption
+	RenderOptions       RenderOptions
+}
+
+// ThemeVariantOptions 配置主题变体名称、颜色方案、字体方案与背景画刷的深度编辑项（同时指定BackgroundFill与Background时BackgroundFill优先）
+type ThemeVariantOptions struct {
+	Name           string
+	Colors         *ThemeColorScheme
+	ColorOverrides map[string]gfxgo.Color
+	MajorFont      string
+	MinorFont      string
+	MajorEAFont    string
+	MinorEAFont    string
+	MajorCSFont    string
+	MinorCSFont    string
+	Background     *ScenePaint
+	BackgroundFill *ThemeFillStyle
+}
+
+// pptxOutlineBodyEntry 表示大纲打印视图中单张幻灯片的一条多级缩进正文条目
+type pptxOutlineBodyEntry struct {
+	level int
+	text  string
+}
+
+// pptxOutlineSlideBlock 表示大纲打印视图中单张幻灯片的编号、标题与正文条目集合
+type pptxOutlineSlideBlock struct {
+	slideNum int
+	title    string
+	entries  []pptxOutlineBodyEntry
+}
+
+// pptxExtractSlideOutlineBlock 从单张幻灯片提取用于大纲打印视图的标题与多级缩进正文条目
+// 入参: sl 幻灯片模型指针, slideNum 幻灯片显示编号
+// 返回: pptxOutlineSlideBlock 提取后的大纲块
+func pptxExtractSlideOutlineBlock(sl *Slide, slideNum int) pptxOutlineSlideBlock {
+	blk := pptxOutlineSlideBlock{slideNum: slideNum}
+	if sl == nil {
+		return blk
+	}
+	isHFIgnore := func(ph string) bool {
+		switch strings.ToLower(strings.TrimSpace(ph)) {
+		case "hdr", "ftr", "dt", "sldnum":
+			return true
+		}
+		return false
+	}
+	titleElIdx := -1
+	for i, el := range sl.Elements {
+		if el == nil || el.Hidden || len(el.Paragraphs) == 0 {
+			continue
+		}
+		ph := strings.ToLower(strings.TrimSpace(el.Placeholder))
+		if ph == "title" || ph == "ctrtitle" {
+			if txt := pptxFirstNonEmptyLine(pptxParagraphsPlainText(el.Paragraphs)); txt != "" {
+				blk.title = txt
+				titleElIdx = i
+				break
+			}
+		}
+	}
+	if blk.title == "" {
+		for i, el := range sl.Elements {
+			if el == nil || el.Hidden || len(el.Paragraphs) == 0 || isHFIgnore(el.Placeholder) {
+				continue
+			}
+			if txt := pptxFirstNonEmptyLine(pptxParagraphsPlainText(el.Paragraphs)); txt != "" {
+				blk.title = txt
+				titleElIdx = i
+				break
+			}
+		}
+	}
+	var collectElem func(el *SlideElement, skipFirstLine bool)
+	collectElem = func(el *SlideElement, skipFirstLine bool) {
+		if el == nil || el.Hidden || isHFIgnore(el.Placeholder) {
+			return
+		}
+		skipped := false
+		for _, para := range el.Paragraphs {
+			line := strings.TrimSpace(pptxParagraphsPlainText([]SlideParagraph{para}))
+			if line == "" {
+				continue
+			}
+			if skipFirstLine && !skipped && line == blk.title {
+				skipped = true
+				continue
+			}
+			lvl := para.Level
+			if lvl < 0 {
+				lvl = 0
+			}
+			if lvl > 8 {
+				lvl = 8
+			}
+			blk.entries = append(blk.entries, pptxOutlineBodyEntry{level: lvl, text: line})
+		}
+		for ci := range el.Children {
+			collectElem(&el.Children[ci], false)
+		}
+	}
+	for i, el := range sl.Elements {
+		if i == titleElIdx {
+			collectElem(el, true)
+			continue
+		}
+		collectElem(el, false)
+	}
+	return blk
+}
+
+// pptxWrapOutlineText 按可用行宽与字体度量将大纲单条文本折分为适配多行
+// 入参: text 待折行文本, fontFamily 字体族名, fontSize 字号pt, bold 是否加粗, maxW 最大可用行宽pt, fonts 字体目录
+// 返回: []string 折行后的文本行列表
+func pptxWrapOutlineText(text, fontFamily string, fontSize float64, bold bool, maxW float64, fonts *fontCatalog) []string {
+	s := strings.TrimSpace(text)
+	if s == "" {
+		return nil
+	}
+	if maxW <= fontSize*2 {
+		return []string{s}
+	}
+	if fontFamily == "" {
+		fontFamily = "Calibri"
+	}
+	measure := func(seg string) float64 {
+		if fonts != nil {
+			return fonts.measureText(fontFamily, bold, false, fontSize, seg)
+		}
+		w := 0.0
+		for _, r := range seg {
+			w += estimateRuneAdvance(r, fontSize)
+		}
+		return w
+	}
+	if measure(s) <= maxW {
+		return []string{s}
+	}
+	var lines []string
+	runes := []rune(s)
+	start := 0
+	for start < len(runes) {
+		for start < len(runes) && unicode.IsSpace(runes[start]) {
+			start++
+		}
+		if start >= len(runes) {
+			break
+		}
+		end := start
+		lastBreak := -1
+		for end < len(runes) {
+			cand := string(runes[start : end+1])
+			if measure(cand) > maxW && end > start {
+				break
+			}
+			if unicode.IsSpace(runes[end]) || isCJKRune(runes[end]) {
+				lastBreak = end + 1
+			}
+			end++
+		}
+		cut := end
+		if end < len(runes) && lastBreak > start {
+			cut = lastBreak
+		}
+		if cut <= start {
+			cut = start + 1
+		}
+		line := strings.TrimSpace(string(runes[start:cut]))
+		if line != "" {
+			lines = append(lines, line)
+		}
+		start = cut
+	}
+	if len(lines) == 0 {
+		return []string{s}
+	}
+	return lines
+}
+
+// pptxOutlineBulletGlyph 根据大纲缩进层级返回对应层级项目符号
+// 入参: level 0基缩进层级
+// 返回: string 层级项目符号字符
+func pptxOutlineBulletGlyph(level int) string {
+	switch level % 3 {
+	case 0:
+		return "•"
+	case 1:
+		return "–"
+	default:
+		return "▪"
+	}
+}
+
+// pptxBuildZoomGraphicXML 构造符合PowerPoint 365规范的slideZoom/sectionZoom mc:AlternateContent原始XML片段
+// 入参: zoomTag 缩放标签名("slideZoom"或"sectionZoom"), shapeID 形状ID, name 元素名称, bounds 外框坐标pt, targetRelID 目标幻灯片关系ID, imgRelID 缩略图回退关系ID, sectionID 节GUID(sectionZoom专用)
+// 返回: []byte 完整自包含mc:AlternateContent字节切片
+func pptxBuildZoomGraphicXML(zoomTag string, shapeID uint32, name string, bounds gfxgo.Rect, targetRelID, imgRelID, sectionID string) []byte {
+	var buf []byte
+	buf = append(buf, `<mc:AlternateContent xmlns:mc="`+pptxNSMC+`"><mc:Choice xmlns:p173="`+pptxNSP173+`" Requires="p173"><p:pic><p:nvPicPr><p:cNvPr id="`...)
+	buf = strconv.AppendUint(buf, uint64(shapeID), 10)
+	buf = append(buf, `" name="`...)
+	buf = appendXMLEscaped(buf, name)
+	buf = append(buf, `"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr><p:extLst><p:ext uri="`+pptxZoomObjExtURI+`"><p173:zmObj><p173:`...)
+	buf = append(buf, zoomTag...)
+	buf = append(buf, ` r:id="`...)
+	buf = appendXMLEscaped(buf, targetRelID)
+	buf = append(buf, '"')
+	if sectionID != "" {
+		buf = append(buf, ` secId="`...)
+		buf = appendXMLEscaped(buf, sectionID)
+		buf = append(buf, '"')
+	}
+	buf = append(buf, `/></p173:zmObj></p:ext></p:extLst></p:nvPr></p:nvPicPr><p:blipFill><a:blip r:embed="`...)
+	buf = appendXMLEscaped(buf, imgRelID)
+	buf = append(buf, `"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="`...)
+	buf = strconv.AppendInt(buf, pptxSafePtToEMU(bounds.Min.X), 10)
+	buf = append(buf, `" y="`...)
+	buf = strconv.AppendInt(buf, pptxSafePtToEMU(bounds.Min.Y), 10)
+	buf = append(buf, `"/><a:ext cx="`...)
+	buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(bounds.Width()), 10)
+	buf = append(buf, `" cy="`...)
+	buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(bounds.Height()), 10)
+	buf = append(buf, `"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic></mc:Choice><mc:Fallback><p:pic><p:nvPicPr><p:cNvPr id="`...)
+	buf = strconv.AppendUint(buf, uint64(shapeID), 10)
+	buf = append(buf, `" name="`...)
+	buf = appendXMLEscaped(buf, name)
+	buf = append(buf, `"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="`...)
+	buf = appendXMLEscaped(buf, imgRelID)
+	buf = append(buf, `"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="`...)
+	buf = strconv.AppendInt(buf, pptxSafePtToEMU(bounds.Min.X), 10)
+	buf = append(buf, `" y="`...)
+	buf = strconv.AppendInt(buf, pptxSafePtToEMU(bounds.Min.Y), 10)
+	buf = append(buf, `"/><a:ext cx="`...)
+	buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(bounds.Width()), 10)
+	buf = append(buf, `" cy="`...)
+	buf = strconv.AppendInt(buf, pptxSafeNonNegPtToEMU(bounds.Height()), 10)
+	buf = append(buf, `"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic></mc:Fallback></mc:AlternateContent>`...)
+	return buf
+}
+
+// pptxRenderSlideThumbnailPNG 将指定索引幻灯片渲染为紧凑静态PNG缩略图供Zoom卡片回退预览使用
+// 入参: p 演示文稿模型指针, slideIdx 目标0基幻灯片索引
+// 返回: []byte 编码后的PNG字节切片，失败时回退默认占位PNG
+func pptxRenderSlideThumbnailPNG(p *Presentation, slideIdx int) []byte {
+	if p == nil || slideIdx < 0 || slideIdx >= len(p.Slides) {
+		return pptxDefaultPosterBytes()
+	}
+	scenes, err := p.LayoutSlideIndices(context.Background(), []int{slideIdx}, WithSceneOutlineMode(SceneOutlineSkip))
+	if err != nil || len(scenes) == 0 || scenes[0] == nil {
+		return pptxDefaultPosterBytes()
+	}
+	var buf bytes.Buffer
+	if err := RenderScenePNG(context.Background(), scenes[0], &buf, RenderOptions{DPI: 36, Workers: 1}); err != nil || buf.Len() == 0 {
+		return pptxDefaultPosterBytes()
+	}
+	return buf.Bytes()
+}
+
+// pptxThemeFillFromScenePaint 将公开ScenePaint转换为可写入ThemeFormatScheme的ThemeFillStyle
+// 入参: paint 场景画刷配置
+// 返回: ThemeFillStyle 主题填充样式结构
+func pptxThemeFillFromScenePaint(paint ScenePaint) ThemeFillStyle {
+	switch paint.Kind {
+	case ScenePaintSolid:
+		c := paint.Color
+		return ThemeFillStyle{Kind: "solid", Color: &c}
+	case ScenePaintLinear:
+		stops := make([]ThemeGradientStop, 0, len(paint.Stops))
+		for _, st := range paint.Stops {
+			stops = append(stops, ThemeGradientStop{
+				Offset:   st.Offset,
+				Color:    st.Color,
+				HasColor: true,
+			})
+		}
+		ang := math.Atan2(paint.End.Y-paint.Start.Y, paint.End.X-paint.Start.X) * 180.0 / math.Pi
+		if ang < 0 {
+			ang += 360.0
+		}
+		return ThemeFillStyle{Kind: "gradient", GradientAngle: ang, GradientStops: stops}
+	case ScenePaintRadial, ScenePaintPathGradient:
+		stops := make([]ThemeGradientStop, 0, len(paint.Stops))
+		for _, st := range paint.Stops {
+			stops = append(stops, ThemeGradientStop{
+				Offset:   st.Offset,
+				Color:    st.Color,
+				HasColor: true,
+			})
+		}
+		return ThemeFillStyle{Kind: "gradient", PathType: "circle", GradientStops: stops}
+	default:
+		return ThemeFillStyle{Kind: "none"}
+	}
+}
+
+// pptxSlidePlainTitle 提取单张幻灯片标题文本供比较结果展示
+// 入参: sl 幻灯片模型指针
+// 返回: string 幻灯片标题文本
+func pptxSlidePlainTitle(sl *Slide) string {
+	if sl == nil {
+		return ""
+	}
+	for _, el := range sl.Elements {
+		if el == nil || len(el.Paragraphs) == 0 {
+			continue
+		}
+		ph := strings.ToLower(strings.TrimSpace(el.Placeholder))
+		if ph == "title" || ph == "ctrtitle" {
+			if txt := pptxFirstNonEmptyLine(pptxParagraphsPlainText(el.Paragraphs)); txt != "" {
+				return txt
+			}
+		}
+	}
+	for _, el := range sl.Elements {
+		if el == nil || len(el.Paragraphs) == 0 {
+			continue
+		}
+		if txt := pptxFirstNonEmptyLine(pptxParagraphsPlainText(el.Paragraphs)); txt != "" {
+			return txt
+		}
+	}
+	return sl.Name
+}
+
+// pptxSlideAllTextSummary 收集单张幻灯片全部元素的合并文本用于相似度评分与匹配
+// 入参: sl 幻灯片模型指针
+// 返回: string 归一化拼接文本
+func pptxSlideAllTextSummary(sl *Slide) string {
+	if sl == nil {
+		return ""
+	}
+	var sb strings.Builder
+	var walk func(el *SlideElement)
+	walk = func(el *SlideElement) {
+		if el == nil {
+			return
+		}
+		if t := strings.TrimSpace(pptxParagraphsPlainText(el.Paragraphs)); t != "" {
+			if sb.Len() > 0 {
+				sb.WriteByte('\n')
+			}
+			sb.WriteString(t)
+		}
+		if el.Table != nil {
+			for _, row := range el.Table.Rows {
+				for _, cell := range row {
+					if t := strings.TrimSpace(pptxParagraphsPlainText(cell.Paragraphs)); t != "" {
+						if sb.Len() > 0 {
+							sb.WriteByte('\n')
+						}
+						sb.WriteString(t)
+					}
+				}
+			}
+		}
+		if el.Chart != nil && el.Chart.Title != "" {
+			if sb.Len() > 0 {
+				sb.WriteByte('\n')
+			}
+			sb.WriteString(el.Chart.Title)
+		}
+		for i := range el.Children {
+			walk(&el.Children[i])
+		}
+	}
+	for _, el := range sl.Elements {
+		walk(el)
+	}
+	return sb.String()
+}
+
+// pptxSplitCompareTokens 将文本按拉丁词与单个CJK字符切分为比较词元集合以兼容中英文修订比对
+// 入参: s 待切分文本
+// 返回: []string 归一化词元切片
+func pptxSplitCompareTokens(s string) []string {
+	var out []string
+	var buf strings.Builder
+	flush := func() {
+		if buf.Len() > 0 {
+			out = append(out, buf.String())
+			buf.Reset()
+		}
+	}
+	for _, r := range strings.ToLower(s) {
+		if unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r) {
+			flush()
+			continue
+		}
+		if isCJKRune(r) {
+			flush()
+			out = append(out, string(r))
+			continue
+		}
+		buf.WriteRune(r)
+	}
+	flush()
+	return out
+}
+
+// pptxSlideSimilarity 计算两张幻灯片的内容、标题与ShapeID结构综合相似度分值[0,1]
+// 入参: a 源幻灯片指针, b 目标幻灯片指针
+// 返回: float64 相似度分值[0,1]
+func pptxSlideSimilarity(a, b *Slide) float64 {
+	if a == nil || b == nil {
+		return 0
+	}
+	if a.creationID != "" && b.creationID != "" && a.creationID == b.creationID {
+		return 1.0
+	}
+	ta := strings.TrimSpace(pptxSlidePlainTitle(a))
+	tb := strings.TrimSpace(pptxSlidePlainTitle(b))
+	sa := pptxSlideAllTextSummary(a)
+	sb := pptxSlideAllTextSummary(b)
+	if sa == sb && sa != "" {
+		return 0.98
+	}
+	score := 0.0
+	if ta != "" && ta == tb {
+		score += 0.35
+	}
+	tokA := pptxSplitCompareTokens(sa)
+	tokB := pptxSplitCompareTokens(sb)
+	if len(tokA) > 0 && len(tokB) > 0 {
+		setA := make(map[string]int, len(tokA))
+		for _, t := range tokA {
+			setA[t]++
+		}
+		inter := 0
+		for _, t := range tokB {
+			if setA[t] > 0 {
+				setA[t]--
+				inter++
+			}
+		}
+		union := len(tokA) + len(tokB) - inter
+		if union > 0 {
+			score += 0.45 * float64(inter) / float64(union)
+		}
+	} else if len(tokA) == 0 && len(tokB) == 0 && len(a.Elements) == len(b.Elements) {
+		score += 0.45
+	}
+	if len(a.Elements) > 0 && len(b.Elements) > 0 {
+		type shapeKey struct {
+			id   uint32
+			kind string
+		}
+		setA := make(map[shapeKey]bool, len(a.Elements))
+		for _, el := range a.Elements {
+			if el != nil && el.ShapeID > 0 {
+				setA[shapeKey{id: el.ShapeID, kind: el.Kind}] = true
+			}
+		}
+		shared := 0
+		totalB := 0
+		for _, el := range b.Elements {
+			if el != nil && el.ShapeID > 0 {
+				totalB++
+				if setA[shapeKey{id: el.ShapeID, kind: el.Kind}] {
+					shared++
+				}
+			}
+		}
+		unionS := len(setA) + totalB - shared
+		if unionS > 0 {
+			score += 0.35 * float64(shared) / float64(unionS)
+		}
+	}
+	if score > 1.0 {
+		return 1.0
+	}
+	return score
+}
+
+// pptxCompareTable 逐行列比对两个幻灯片表格的尺寸与单元格文本差异
+// 入参: a 源表格指针, b 目标表格指针
+// 返回: []string 差异说明列表
+func pptxCompareTable(a, b *SlideTable) []string {
+	if a == nil && b == nil {
+		return nil
+	}
+	if a == nil || b == nil {
+		return []string{"table presence changed"}
+	}
+	var diffs []string
+	if len(a.Rows) != len(b.Rows) {
+		diffs = append(diffs, "table rows changed: "+strconv.Itoa(len(a.Rows))+" -> "+strconv.Itoa(len(b.Rows)))
+	}
+	if len(a.ColWidths) != len(b.ColWidths) {
+		diffs = append(diffs, "table cols changed: "+strconv.Itoa(len(a.ColWidths))+" -> "+strconv.Itoa(len(b.ColWidths)))
+	}
+	minR := min(len(a.Rows), len(b.Rows))
+	for r := 0; r < minR; r++ {
+		minC := min(len(a.Rows[r]), len(b.Rows[r]))
+		for c := 0; c < minC; c++ {
+			ta := strings.TrimSpace(pptxParagraphsPlainText(a.Rows[r][c].Paragraphs))
+			tb := strings.TrimSpace(pptxParagraphsPlainText(b.Rows[r][c].Paragraphs))
+			if ta != tb {
+				diffs = append(diffs, "cell("+strconv.Itoa(r)+","+strconv.Itoa(c)+") changed: "+ta+" -> "+tb)
+			}
+		}
+	}
+	return diffs
+}
+
+// pptxCompareChart 比对两个幻灯片图表的类型、标题与系列数值差异
+// 入参: a 源图表指针, b 目标图表指针
+// 返回: []string 差异说明列表
+func pptxCompareChart(a, b *Chart) []string {
+	if a == nil && b == nil {
+		return nil
+	}
+	if a == nil || b == nil {
+		return []string{"chart presence changed"}
+	}
+	var diffs []string
+	if a.Type != b.Type {
+		diffs = append(diffs, "chart type changed")
+	}
+	if a.Title != b.Title {
+		diffs = append(diffs, "chart title changed: "+a.Title+" -> "+b.Title)
+	}
+	if len(a.Series) != len(b.Series) {
+		diffs = append(diffs, "chart series count changed: "+strconv.Itoa(len(a.Series))+" -> "+strconv.Itoa(len(b.Series)))
+	}
+	minS := min(len(a.Series), len(b.Series))
+	for i := 0; i < minS; i++ {
+		sa, sb := a.Series[i], b.Series[i]
+		if sa.Name != sb.Name {
+			diffs = append(diffs, "series["+strconv.Itoa(i)+"] name changed: "+sa.Name+" -> "+sb.Name)
+		}
+		if len(sa.Values) != len(sb.Values) {
+			diffs = append(diffs, "series["+strconv.Itoa(i)+"] length changed: "+strconv.Itoa(len(sa.Values))+" -> "+strconv.Itoa(len(sb.Values)))
+			continue
+		}
+		for vi := range sa.Values {
+			if math.Abs(sa.Values[vi]-sb.Values[vi]) > 1e-6 {
+				diffs = append(diffs, "series["+strconv.Itoa(i)+"]["+strconv.Itoa(vi)+"] value changed")
+				break
+			}
+		}
+	}
+	return diffs
+}
+
+// pptxCompareComments 比对两张幻灯片的批注增删改数量
+// 入参: a 源批注列表, b 目标批注列表
+// 返回: int 新增数, int 删除数, int 修改数
+func pptxCompareComments(a, b []SlideComment) (added, removed, modified int) {
+	keyOf := func(c SlideComment, idx int) string {
+		if c.ID != "" {
+			return "id:" + c.ID
+		}
+		return "pos:" + c.Author + "#" + strconv.Itoa(idx)
+	}
+	mapA := make(map[string]SlideComment, len(a))
+	for i, c := range a {
+		mapA[keyOf(c, i)] = c
+	}
+	seen := make(map[string]bool, len(b))
+	for i, c := range b {
+		k := keyOf(c, i)
+		seen[k] = true
+		oldC, ok := mapA[k]
+		if !ok {
+			added++
+			continue
+		}
+		if strings.TrimSpace(oldC.Text) != strings.TrimSpace(c.Text) || oldC.Status != c.Status || len(oldC.Replies) != len(c.Replies) {
+			modified++
+		}
+	}
+	for k := range mapA {
+		if !seen[k] {
+			removed++
+		}
+	}
+	return added, removed, modified
+}
+
+// pptxMovedMatchMask 基于按新页序排列的旧索引序列最长严格递增子序列(LIS)精确识别真正发生乱序移动的匹配项
+// 入参: oiSeq 按新页序排列的对应旧页索引切片
+// 返回: []bool 与oiSeq等长的乱序移动标记切片
+func pptxMovedMatchMask(oiSeq []int) []bool {
+	n := len(oiSeq)
+	moved := make([]bool, n)
+	if n <= 1 {
+		return moved
+	}
+	tails := make([]int, 0, n)
+	prev := make([]int, n)
+	for i := range prev {
+		prev[i] = -1
+	}
+	for i, v := range oiSeq {
+		lo, hi := 0, len(tails)
+		for lo < hi {
+			mid := (lo + hi) / 2
+			if oiSeq[tails[mid]] < v {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo > 0 {
+			prev[i] = tails[lo-1]
+		}
+		if lo == len(tails) {
+			tails = append(tails, i)
+		} else {
+			tails[lo] = i
+		}
+	}
+	inLIS := make([]bool, n)
+	for idx := tails[len(tails)-1]; idx >= 0; idx = prev[idx] {
+		inLIS[idx] = true
+	}
+	for i := range moved {
+		moved[i] = !inLIS[i]
+	}
+	return moved
+}
+
+// pptxCompareElementSlices 递归比对两组同级幻灯片元素（含组合形状Children）的结构、几何、格式、表格、图表与图像/SVG差异
+// 入参: aElems 源元素指针切片, bElems 目标元素指针切片, opt 比较配置选项, diffs 输出元素差异切片地址, tableDiffs 输出表格差异切片地址, chartDiffs 输出图表差异切片地址
+func pptxCompareElementSlices(aElems, bElems []*SlideElement, opt PresentationCompareOptions, diffs *[]SlideElementDiff, tableDiffs *[]string, chartDiffs *[]string) {
+	tol := opt.PositionTolerancePt
+	if tol <= 0 {
+		tol = 0.5
+	}
+	usedA := make([]bool, len(aElems))
+	usedB := make([]bool, len(bElems))
+	type elemPair struct {
+		ai int
+		bi int
+	}
+	var pairs []elemPair
+	for bi, eb := range bElems {
+		if eb == nil {
+			continue
+		}
+		for ai, ea := range aElems {
+			if usedA[ai] || ea == nil {
+				continue
+			}
+			if (ea.ShapeID > 0 && ea.ShapeID == eb.ShapeID && ea.Kind == eb.Kind) || (ea.Placeholder != "" && ea.Placeholder == eb.Placeholder && ea.PlaceholderIndex == eb.PlaceholderIndex) {
+				usedA[ai] = true
+				usedB[bi] = true
+				pairs = append(pairs, elemPair{ai: ai, bi: bi})
+				break
+			}
+		}
+	}
+	for bi, eb := range bElems {
+		if usedB[bi] || eb == nil {
+			continue
+		}
+		for ai, ea := range aElems {
+			if usedA[ai] || ea == nil || ea.Kind != eb.Kind {
+				continue
+			}
+			if eb.Name != "" && strings.EqualFold(ea.Name, eb.Name) {
+				usedA[ai] = true
+				usedB[bi] = true
+				pairs = append(pairs, elemPair{ai: ai, bi: bi})
+				break
+			}
+		}
+	}
+	for _, pr := range pairs {
+		ea := aElems[pr.ai]
+		eb := bElems[pr.bi]
+		oldTxt := strings.TrimSpace(pptxParagraphsPlainText(ea.Paragraphs))
+		newTxt := strings.TrimSpace(pptxParagraphsPlainText(eb.Paragraphs))
+		var changes []string
+		if oldTxt != newTxt {
+			changes = append(changes, "text changed")
+		}
+		if math.Abs(ea.Bounds.Min.X-eb.Bounds.Min.X) > tol || math.Abs(ea.Bounds.Min.Y-eb.Bounds.Min.Y) > tol {
+			changes = append(changes, "position changed")
+		}
+		if math.Abs(ea.Bounds.Width()-eb.Bounds.Width()) > tol || math.Abs(ea.Bounds.Height()-eb.Bounds.Height()) > tol {
+			changes = append(changes, "size changed")
+		}
+		if math.Abs(ea.Rotation-eb.Rotation) > 0.1 {
+			changes = append(changes, "rotation changed")
+		}
+		if ea.Hidden != eb.Hidden {
+			changes = append(changes, "visibility changed")
+		}
+		if !opt.IgnoreFormatting {
+			if ea.PresetGeometry != eb.PresetGeometry {
+				changes = append(changes, "geometry changed")
+			}
+			if (ea.Fill == nil) != (eb.Fill == nil) || (ea.Fill != nil && eb.Fill != nil && (ea.Fill.Kind != eb.Fill.Kind || ea.Fill.Color != eb.Fill.Color)) {
+				changes = append(changes, "fill changed")
+			}
+			if (ea.Stroke == nil) != (eb.Stroke == nil) || (ea.Stroke != nil && eb.Stroke != nil && (math.Abs(ea.Stroke.Width-eb.Stroke.Width) > 0.1 || ea.Stroke.Paint.Color != eb.Stroke.Paint.Color)) {
+				changes = append(changes, "stroke changed")
+			}
+		}
+		if td := pptxCompareTable(ea.Table, eb.Table); len(td) > 0 {
+			changes = append(changes, td...)
+			*tableDiffs = append(*tableDiffs, td...)
+		}
+		if cd := pptxCompareChart(ea.Chart, eb.Chart); len(cd) > 0 {
+			changes = append(changes, cd...)
+			*chartDiffs = append(*chartDiffs, cd...)
+		}
+		if ea.Kind == "image" {
+			if !bytes.Equal(ea.ImageData, eb.ImageData) {
+				changes = append(changes, "image data changed")
+			}
+			if !bytes.Equal(ea.SVGData, eb.SVGData) {
+				changes = append(changes, "svg data changed")
+			}
+		}
+		if len(changes) > 0 {
+			*diffs = append(*diffs, SlideElementDiff{
+				Kind:        SlideDiffModified,
+				ShapeID:     eb.ShapeID,
+				Name:        eb.Name,
+				ElementKind: eb.Kind,
+				OldText:     oldTxt,
+				NewText:     newTxt,
+				Changes:     changes,
+			})
+		}
+		if len(ea.Children) > 0 || len(eb.Children) > 0 {
+			aCh := make([]*SlideElement, len(ea.Children))
+			for i := range ea.Children {
+				aCh[i] = &ea.Children[i]
+			}
+			bCh := make([]*SlideElement, len(eb.Children))
+			for i := range eb.Children {
+				bCh[i] = &eb.Children[i]
+			}
+			pptxCompareElementSlices(aCh, bCh, opt, diffs, tableDiffs, chartDiffs)
+		}
+	}
+	for ai, ea := range aElems {
+		if usedA[ai] || ea == nil {
+			continue
+		}
+		*diffs = append(*diffs, SlideElementDiff{
+			Kind:        SlideDiffRemoved,
+			ShapeID:     ea.ShapeID,
+			Name:        ea.Name,
+			ElementKind: ea.Kind,
+			OldText:     strings.TrimSpace(pptxParagraphsPlainText(ea.Paragraphs)),
+			Changes:     []string{"element removed"},
+		})
+	}
+	for bi, eb := range bElems {
+		if usedB[bi] || eb == nil {
+			continue
+		}
+		*diffs = append(*diffs, SlideElementDiff{
+			Kind:        SlideDiffAdded,
+			ShapeID:     eb.ShapeID,
+			Name:        eb.Name,
+			ElementKind: eb.Kind,
+			NewText:     strings.TrimSpace(pptxParagraphsPlainText(eb.Paragraphs)),
+			Changes:     []string{"element added"},
+		})
+	}
+}
+
+// pptxCompareSlideElements 比对两张配对幻灯片内的全部形状、文本框、图像、表格、图表与组合子元素差异
+// 入参: a 源幻灯片指针, b 目标幻灯片指针, opt 比较配置选项
+// 返回: []SlideElementDiff 元素差异列表, []string 表格差异摘要, []string 图表差异摘要
+func pptxCompareSlideElements(a, b *Slide, opt PresentationCompareOptions) ([]SlideElementDiff, []string, []string) {
+	var diffs []SlideElementDiff
+	var tableDiffs []string
+	var chartDiffs []string
+	pptxCompareElementSlices(a.Elements, b.Elements, opt, &diffs, &tableDiffs, &chartDiffs)
+	return diffs, tableDiffs, chartDiffs
+}
+
+// pptxIsExternalURI 判断URI字符串是否为指向演示文稿外部的链接地址
+// 入参: uri 待判定链接地址
+// 返回: bool 是否为外部链接
+func pptxIsExternalURI(uri string) bool {
+	low := strings.ToLower(strings.TrimSpace(uri))
+	if low == "" || pptxIsInternalSlideURI(low) {
+		return false
+	}
+	return strings.HasPrefix(low, "http://") ||
+		strings.HasPrefix(low, "https://") ||
+		strings.HasPrefix(low, "mailto:") ||
+		strings.HasPrefix(low, "ftp://") ||
+		strings.HasPrefix(low, "file:") ||
+		strings.HasPrefix(low, "\\\\")
+}
+
+// pptxIsRectOffSlide 判断矩形是否完全位于幻灯片可视画布之外
+// 入参: r 待检测画布坐标矩形, slideW 幻灯片宽度pt, slideH 幻灯片高度pt
+// 返回: bool 是否完全位于画布外
+func pptxIsRectOffSlide(r gfxgo.Rect, slideW, slideH float64) bool {
+	if r.Empty() || slideW <= 0 || slideH <= 0 {
+		return false
+	}
+	return r.Max.X <= 0 || r.Min.X >= slideW || r.Max.Y <= 0 || r.Min.Y >= slideH
+}
+
+// pptxIsElementOffSlide 判断元素在当前坐标空间下是否完全位于幻灯片可视画布之外（不含隐藏状态判定）
+// 入参: el 待检测元素指针, slideW 幻灯片宽度pt, slideH 幻灯片高度pt
+// 返回: bool 是否属于画布外离屏元素
+func pptxIsElementOffSlide(el *SlideElement, slideW, slideH float64) bool {
+	if el == nil {
+		return false
+	}
+	return pptxIsRectOffSlide(el.Bounds, slideW, slideH)
+}
+
+// pptxElementWorldBounds 计算元素在组合变换与缩放传播后的画布坐标包围盒
+// 入参: el 待计算元素指针, parentMat 父级累计矩阵, grpScale 父组合非等比缩放映射
+// 返回: gfxgo.Rect 画布坐标包围盒, dmlTransform 生效变换结构
+func pptxElementWorldBounds(el *SlideElement, parentMat gfxgo.Matrix, grpScale pptxGroupScaleMap) (gfxgo.Rect, dmlTransform) {
+	if el == nil {
+		return gfxgo.Rect{}, dmlTransform{}
+	}
+	bounds := el.Bounds
+	if el.Kind == "group" {
+		var chBounds gfxgo.Rect
+		if el.GroupChildBounds != nil {
+			chBounds = *el.GroupChildBounds
+		} else {
+			chBounds = pptxGroupChildrenBounds(el.Children, bounds)
+		}
+		if bounds.Empty() && !chBounds.Empty() {
+			bounds = chBounds
+		}
+		grpXF := dmlTransform{
+			X:        bounds.Min.X,
+			Y:        bounds.Min.Y,
+			W:        bounds.Width(),
+			H:        bounds.Height(),
+			Rot:      el.Rotation,
+			FlipH:    el.FlipH,
+			FlipV:    el.FlipV,
+			HasChOff: true,
+			ChX:      chBounds.Min.X,
+			ChY:      chBounds.Min.Y,
+			ChW:      chBounds.Width(),
+			ChH:      chBounds.Height(),
+		}
+		effXF, _, _ := pptxMapTransformByGroupScale(grpXF, grpScale)
+		if effXF.W <= 0 || effXF.H <= 0 {
+			return gfxgo.Rect{}, effXF
+		}
+		rigidMat := dmlTransformMatrix(effXF)
+		worldMat := rigidMat
+		if !parentMat.IsZero() && !parentMat.IsIdentity() {
+			worldMat = parentMat.Mul(rigidMat)
+		}
+		return gfxgo.RectXYWH(0, 0, effXF.W, effXF.H).Transform(worldMat), effXF
+	}
+	if bounds.Empty() {
+		return gfxgo.Rect{}, dmlTransform{}
+	}
+	if !grpScale.active && (parentMat.IsZero() || parentMat.IsIdentity()) && el.Rotation == 0 && !el.FlipH && !el.FlipV {
+		return bounds, dmlTransform{X: bounds.Min.X, Y: bounds.Min.Y, W: bounds.Width(), H: bounds.Height()}
+	}
+	xf := dmlTransform{
+		X:     bounds.Min.X,
+		Y:     bounds.Min.Y,
+		W:     bounds.Width(),
+		H:     bounds.Height(),
+		Rot:   el.Rotation,
+		FlipH: el.FlipH,
+		FlipV: el.FlipV,
+	}
+	effXF, _, _ := pptxMapTransformByGroupScale(xf, grpScale)
+	if effXF.W <= 0 || effXF.H <= 0 {
+		return gfxgo.Rect{}, effXF
+	}
+	rigidMat := dmlTransformMatrix(effXF)
+	worldMat := rigidMat
+	if !parentMat.IsZero() && !parentMat.IsIdentity() {
+		worldMat = parentMat.Mul(rigidMat)
+	}
+	return gfxgo.RectXYWH(0, 0, effXF.W, effXF.H).Transform(worldMat), effXF
+}
+
+// pptxPruneElementNode 递归清理单个元素及其组合子树中的隐藏对象与画布外离屏对象并累计统计
+// 入参: el 待检测元素指针, rmOffSlide 是否移除离屏对象, rmHidden 是否移除隐藏对象, slideW 幻灯片宽度pt, slideH 幻灯片高度pt, parentMat 父级累计矩阵, grpScale 父组合缩放映射, rep 清理统计报告指针, depth 当前递归深度
+// 返回: bool 该元素是否应保留
+func pptxPruneElementNode(el *SlideElement, rmOffSlide, rmHidden bool, slideW, slideH float64, parentMat gfxgo.Matrix, grpScale pptxGroupScaleMap, rep *PresentationSanitizeReport, depth int) bool {
+	if el == nil {
+		return false
+	}
+	if rmHidden && el.Hidden {
+		rep.HiddenObjectsRemoved++
+		return false
+	}
+	worldRect, effXF := pptxElementWorldBounds(el, parentMat, grpScale)
+	if rmOffSlide && pptxIsRectOffSlide(worldRect, slideW, slideH) {
+		rep.OffSlideObjectsRemoved++
+		return false
+	}
+	if len(el.Children) > 0 && depth < pptxMaxGroupDepth {
+		nextMat := parentMat
+		nextScale := grpScale
+		if el.Kind == "group" && el.GroupChildBounds != nil {
+			chBounds := *el.GroupChildBounds
+			rigidMat := dmlTransformMatrix(effXF)
+			if !parentMat.IsZero() && !parentMat.IsIdentity() {
+				nextMat = parentMat.Mul(rigidMat)
+			} else {
+				nextMat = rigidMat
+			}
+			chW, chH := chBounds.Width(), chBounds.Height()
+			if chW <= 0 {
+				chW = effXF.W
+			}
+			if chH <= 0 {
+				chH = effXF.H
+			}
+			sx, sy := 1.0, 1.0
+			if chW > 0 && effXF.W > 0 {
+				sx = effXF.W / chW
+			}
+			if chH > 0 && effXF.H > 0 {
+				sy = effXF.H / chH
+			}
+			nextScale = pptxGroupScaleMap{
+				active: true,
+				chX:    chBounds.Min.X,
+				chY:    chBounds.Min.Y,
+				sx:     sx,
+				sy:     sy,
+			}
+		}
+		kept := el.Children[:0]
+		for i := range el.Children {
+			if pptxPruneElementNode(&el.Children[i], rmOffSlide, rmHidden, slideW, slideH, nextMat, nextScale, rep, depth+1) {
+				kept = append(kept, el.Children[i])
+			}
+		}
+		if len(kept) != len(el.Children) {
+			el.Children = kept
+		}
+	}
+	return true
+}
+
+// pptxStripCommentPersonalInfo 递归清除批注及回复中的作者标识与个人账号信息
+// 入参: comments 批注切片
+// 返回: bool 是否实际清除了任何个人信息
+func pptxStripCommentPersonalInfo(comments []SlideComment) bool {
+	cleared := false
+	for i := range comments {
+		c := &comments[i]
+		if c.Author != "" || c.Initials != "" || c.AuthorID != "" || c.UserID != "" || c.ProviderID != "" {
+			c.Author = ""
+			c.Initials = ""
+			c.AuthorID = ""
+			c.UserID = ""
+			c.ProviderID = ""
+			cleared = true
+		}
+		if len(c.Replies) > 0 && pptxStripCommentPersonalInfo(c.Replies) {
+			cleared = true
+		}
+	}
+	return cleared
+}
+
+// pptxSlideContainsElement 递归检查指定元素指针是否归属于目标幻灯片或其组合形状子树
+// 入参: s 幻灯片模型指针, target 待校验元素指针
+// 返回: bool 元素是否归属于当前幻灯片
+func pptxSlideContainsElement(s *Slide, target *SlideElement) bool {
+	if s == nil || target == nil {
+		return false
+	}
+	var walk func(el *SlideElement) bool
+	walk = func(el *SlideElement) bool {
+		if el == nil {
+			return false
+		}
+		if el == target {
+			return true
+		}
+		for i := range el.Children {
+			if walk(&el.Children[i]) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, item := range s.Elements {
+		if walk(item) {
+			return true
+		}
+	}
+	return false
+}
+
+// pptxEnsureSlideJumpPartPath 为目标幻灯片返回用于Zoom内部关系稳定追踪的部件路径（新建页按需分配唯一jumpPartPath避免插删页导致目标错位）
+// 入参: p 所属演示文稿指针, sl 目标幻灯片指针, presDir 演示文稿目录前缀（如"ppt/"）
+// 返回: string 目标幻灯片稳定部件路径
+func pptxEnsureSlideJumpPartPath(p *Presentation, sl *Slide, presDir string) string {
+	if sl == nil {
+		return ""
+	}
+	if clean := cleanOPCPartPath(sl.srcPartPath); clean != "" {
+		return clean
+	}
+	if clean := cleanOPCPartPath(sl.jumpPartPath); clean != "" {
+		return clean
+	}
+	if presDir == "" {
+		presDir = "ppt/"
+	}
+	used := make(map[string]bool, len(p.Slides)*2)
+	for _, item := range p.Slides {
+		if item == nil {
+			continue
+		}
+		if item.srcPartPath != "" {
+			used[normalizeOPCPartName(item.srcPartPath)] = true
+		}
+		if item.jumpPartPath != "" {
+			used[normalizeOPCPartName(item.jumpPartPath)] = true
+		}
+	}
+	for n := 1; ; n++ {
+		cand := presDir + "slides/slideRef" + strconv.Itoa(n) + ".xml"
+		if !used[normalizeOPCPartName(cand)] {
+			sl.jumpPartPath = cand
+			return cand
+		}
+	}
+}
+
+// pptxSlideOwnPartPath 解析当前幻灯片在其所属演示文稿中的真实部件路径（优先srcPartPath/jumpPartPath，否则按真实索引推导）
+// 入参: s 当前幻灯片指针, presDir 演示文稿目录前缀
+// 返回: string 当前幻灯片部件路径, error 幻灯片未归属演示文稿错误
+func pptxSlideOwnPartPath(s *Slide, presDir string) (string, error) {
+	if s == nil || s.owner == nil {
+		return "", fmt.Errorf("%w: slide is not attached to a presentation", ErrInvalidArgument)
+	}
+	if clean := cleanOPCPartPath(s.srcPartPath); clean != "" {
+		return clean, nil
+	}
+	if clean := cleanOPCPartPath(s.jumpPartPath); clean != "" {
+		return clean, nil
+	}
+	curIdx := -1
+	for i, sl := range s.owner.Slides {
+		if sl == s {
+			curIdx = i
+			break
+		}
+	}
+	if curIdx < 0 {
+		return "", fmt.Errorf("%w: slide does not belong to presentation", ErrInvalidArgument)
+	}
+	if presDir == "" {
+		presDir = "ppt/"
+	}
+	return presDir + "slides/slide" + strconv.Itoa(curIdx+1) + ".xml", nil
+}
+
+// pptxIsValidThemeColorSlot 判断给定槽位名是否为合法的DrawingML主题颜色槽位
+// 入参: slot 颜色槽位名称
+// 返回: bool 是否合法
+func pptxIsValidThemeColorSlot(slot string) bool {
+	switch strings.ToLower(strings.TrimSpace(slot)) {
+	case "dk1", "dark1", "lt1", "light1", "dk2", "dark2", "lt2", "light2",
+		"accent1", "accent2", "accent3", "accent4", "accent5", "accent6",
+		"hlink", "hyperlink", "folhlink", "followedhyperlink":
+		return true
+	default:
+		return false
+	}
+}
+
+// pptxStripElementExternalLinks 递归清除元素、文本片段、表格单元格与媒体中的外部链接URI
+// 入参: el 目标元素指针
+// 返回: int 移除的外部链接数量
+func pptxStripElementExternalLinks(el *SlideElement) int {
+	if el == nil {
+		return 0
+	}
+	count := 0
+	if pptxIsExternalURI(el.LinkURI) {
+		count++
+		el.LinkURI = ""
+	}
+	if el.Action != nil && pptxIsExternalURI(el.Action.URI) {
+		count++
+		el.Action.URI = ""
+	}
+	if el.HoverAction != nil && pptxIsExternalURI(el.HoverAction.URI) {
+		count++
+		el.HoverAction.URI = ""
+	}
+	if el.Media != nil && strings.TrimSpace(el.Media.ExternalURI) != "" {
+		count++
+		el.Media.ExternalURI = ""
+	}
+	for pi := range el.Paragraphs {
+		for ri := range el.Paragraphs[pi].Runs {
+			r := &el.Paragraphs[pi].Runs[ri]
+			if pptxIsExternalURI(r.LinkURI) {
+				count++
+				r.LinkURI = ""
+			}
+			if r.Action != nil && pptxIsExternalURI(r.Action.URI) {
+				count++
+				r.Action.URI = ""
+			}
+		}
+	}
+	if el.Table != nil {
+		for r := range el.Table.Rows {
+			for c := range el.Table.Rows[r] {
+				for pi := range el.Table.Rows[r][c].Paragraphs {
+					for ri := range el.Table.Rows[r][c].Paragraphs[pi].Runs {
+						run := &el.Table.Rows[r][c].Paragraphs[pi].Runs[ri]
+						if pptxIsExternalURI(run.LinkURI) {
+							count++
+							run.LinkURI = ""
+						}
+						if run.Action != nil && pptxIsExternalURI(run.Action.URI) {
+							count++
+							run.Action.URI = ""
+						}
+					}
+				}
+			}
+		}
+	}
+	for i := range el.Children {
+		count += pptxStripElementExternalLinks(&el.Children[i])
+	}
+	return count
+}
+
+// LayoutOutlinePages 按PowerPoint“打印→大纲”格式生成分页大纲视图PageScene切片（含逐页编号、幻灯片标题与多级缩进正文自动分页）
+// 页面尺寸优先采用演示文稿竖版备注页尺寸(NotesWidth×NotesHeight)，未设置或为横版(NotesWidth>NotesHeight)时回退默认竖版备注页尺寸(540×720pt)
+// 字体优先采用演示文稿主题主副字体(Theme.Fonts.Major/Minor)，未配置时回退Calibri
+// 入参: ctx 取消上下文，nil采用Background, opts 可选阅读器与字体配置项（支持WithSkipHiddenSlides/WithMaxPages/WithFonts/WithFontCache/WithSceneOutlineMode）
+// 返回: []*PageScene 大纲打印视图页面场景列表, error 参数、取消或排版错误
+func (p *Presentation) LayoutOutlinePages(ctx context.Context, opts ...ReaderOption) ([]*PageScene, error) {
+	if p == nil {
+		return nil, ErrNilArgument
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cfg := applyReaderOptions(opts)
+	clear(cfg.password)
+	cfg.password = nil
+	fonts, err := p.directFontCatalog(cfg)
+	if err != nil {
+		return nil, err
+	}
+	majorFont := "Calibri"
+	minorFont := "Calibri"
+	if p.Theme != nil {
+		if f := strings.TrimSpace(p.Theme.Fonts.Major.Latin); f != "" {
+			majorFont = f
+		} else if f := strings.TrimSpace(p.Theme.Fonts.Major.EastAsia); f != "" {
+			majorFont = f
+		}
+		if f := strings.TrimSpace(p.Theme.Fonts.Minor.Latin); f != "" {
+			minorFont = f
+		} else if f := strings.TrimSpace(p.Theme.Fonts.Minor.EastAsia); f != "" {
+			minorFont = f
+		}
+	}
+	pageW := p.NotesWidth
+	pageH := p.NotesHeight
+	if pageW <= 0 || pageH <= 0 || pageW > pageH {
+		pageW = pptxDefaultNotesWidthPt
+		pageH = pptxDefaultNotesHeightPt
+	}
+	firstNum := pptxEffectiveFirstSlideNum(p.FirstSlideNum, p.HasFirstSlideNum)
+	blocks := make([]pptxOutlineSlideBlock, 0, len(p.Slides))
+	for i, sl := range p.Slides {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if sl == nil || (cfg.skipHiddenSlides && sl.Hidden) {
+			continue
+		}
+		origIdx := i
+		if sl.hasOrigSlideIdx {
+			origIdx = sl.origSlideIdx
+		}
+		blocks = append(blocks, pptxExtractSlideOutlineBlock(sl, firstNum+origIdx))
+	}
+	materialize := cfg.sceneOutlineMode != SceneOutlineSkip
+	contentLeft := pptxOutlineMarginX + pptxOutlineGutterW
+	contentRight := pageW - pptxOutlineMarginX
+	contentBottom := pageH - pptxOutlineMarginY - 18.0
+	titleMaxW := math.Max(contentRight-contentLeft, 120.0)
+	titleLineH := pptxOutlineTitleFontSize * 1.38
+	bodyLineH := pptxOutlineBodyFontSize * 1.42
+	iconStroke := &SceneStroke{Paint: SolidScenePaint(rgb8Color(0x64, 0x74, 0x8B)), Width: 0.85}
+	iconFill := SolidScenePaint(rgb8Color(0xF8, 0xFA, 0xFC))
+	titleColor := rgb8Color(0x0F, 0x17, 0x2A)
+	bodyColor := rgb8Color(0x33, 0x41, 0x55)
+	numColor := rgb8Color(0x47, 0x55, 0x69)
+	var pages []*PageScene
+	var curScene *PageScene
+	curY := pptxOutlineMarginY
+	newOutlinePage := func() bool {
+		if cfg.maxPages > 0 && len(pages) >= cfg.maxPages {
+			return false
+		}
+		sc := &PageScene{
+			Index:      len(pages),
+			Width:      pageW,
+			Height:     pageH,
+			Background: gfxgo.White,
+		}
+		pages = append(pages, sc)
+		curScene = sc
+		curY = pptxOutlineMarginY
+		pageNumStr := strconv.Itoa(len(pages))
+		pNum := pptxBuildSceneTextArena(sc, fonts, pageW-pptxOutlineMarginX-16.0, pageH-pptxOutlineMarginY+2.0, 9.0, minorFont, 0, false, false, numColor, pageNumStr, nil)
+		sc.AddText(pNum)
+		return true
+	}
+	if len(blocks) == 0 {
+		if newOutlinePage() && materialize {
+			materializePageSceneOutlines(pages[0], false)
+		}
+		return pages, nil
+	}
+	if !newOutlinePage() {
+		return pages, nil
+	}
+	for _, blk := range blocks {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		titleText := blk.title
+		if titleText == "" {
+			titleText = "(无标题幻灯片)"
+		}
+		titleLines := pptxWrapOutlineText(titleText, majorFont, pptxOutlineTitleFontSize, true, titleMaxW, fonts)
+		minNeeded := float64(len(titleLines))*titleLineH + 6.0
+		if len(blk.entries) > 0 {
+			minNeeded += bodyLineH
+		}
+		if curY > pptxOutlineMarginY+1.0 && curY+minNeeded > contentBottom {
+			if !newOutlinePage() {
+				goto doneOutline
+			}
+		}
+		numStr := strconv.Itoa(blk.slideNum)
+		numST := pptxBuildSceneTextArena(curScene, fonts, pptxOutlineMarginX, curY+1.0, 10.0, minorFont, 0, true, false, numColor, numStr, nil)
+		curScene.AddText(numST)
+		var ipb gfxgo.PathBuilder
+		ipb.AddRect(gfxgo.RectXYWH(pptxOutlineMarginX+22.0, curY+2.0, 16.0, 11.0))
+		curScene.AddPath(&ScenePath{Path: ipb.Build(), Fill: iconFill, FillRule: gfxgo.FillNonZero, Stroke: iconStroke, Matrix: gfxgo.Identity(), Opacity: 1})
+		for _, tl := range titleLines {
+			if curY+titleLineH > contentBottom {
+				if !newOutlinePage() {
+					goto doneOutline
+				}
+			}
+			st := pptxBuildSceneTextArena(curScene, fonts, contentLeft, curY, pptxOutlineTitleFontSize, majorFont, 0, true, false, titleColor, tl, nil)
+			curScene.AddText(st)
+			curY += titleLineH
+		}
+		curY += 3.0
+		for _, ent := range blk.entries {
+			indent := float64(ent.level+1) * pptxOutlineIndentStep
+			entryX := contentLeft + indent
+			availW := math.Max(contentRight-entryX-12.0, 80.0)
+			wrapped := pptxWrapOutlineText(ent.text, minorFont, pptxOutlineBodyFontSize, false, availW, fonts)
+			for li, line := range wrapped {
+				if curY+bodyLineH > contentBottom {
+					if !newOutlinePage() {
+						goto doneOutline
+					}
+				}
+				if li == 0 {
+					bt := pptxBuildSceneTextArena(curScene, fonts, entryX-10.0, curY, pptxOutlineBodyFontSize, minorFont, 0, false, false, numColor, pptxOutlineBulletGlyph(ent.level), nil)
+					curScene.AddText(bt)
+				}
+				st := pptxBuildSceneTextArena(curScene, fonts, entryX, curY, pptxOutlineBodyFontSize, minorFont, 0, false, false, bodyColor, line, nil)
+				curScene.AddText(st)
+				curY += bodyLineH
+			}
+		}
+		curY += 10.0
+	}
+doneOutline:
+	if materialize {
+		for _, sc := range pages {
+			materializePageSceneOutlines(sc, false)
+		}
+	}
+	return pages, nil
+}
+
+// AddMediaCaption 向幻灯片音视频媒体元素添加一条内嵌WebVTT或TTML字幕轨（支持组合形状内媒体元素归属校验）
+// 入参: el 目标音视频SlideElement指针, caption 字幕轨元数据与内容字节
+// 返回: error 参数非法、元素不归属幻灯片或元素非媒体错误
+func (s *Slide) AddMediaCaption(el *SlideElement, caption SlideMediaCaption) error {
+	if s == nil || el == nil {
+		return ErrNilArgument
+	}
+	if el.Media == nil {
+		return fmt.Errorf("%w: element is not a media element", ErrInvalidArgument)
+	}
+	if len(caption.Data) == 0 {
+		return fmt.Errorf("%w: empty caption data", ErrInvalidArgument)
+	}
+	if !pptxSlideContainsElement(s, el) {
+		return fmt.Errorf("%w: media element does not belong to slide", ErrInvalidArgument)
+	}
+	cp := SlideMediaCaption{
+		Label:  strings.TrimSpace(caption.Label),
+		Lang:   strings.TrimSpace(caption.Lang),
+		Format: strings.TrimPrefix(strings.ToLower(strings.TrimSpace(caption.Format)), "."),
+		Data:   bytes.Clone(caption.Data),
+	}
+	if cp.Format == "" {
+		if bytes.Contains(bytes.ToLower(cp.Data), []byte("<tt")) {
+			cp.Format = "ttml"
+		} else {
+			cp.Format = "vtt"
+		}
+	}
+	el.Media.Captions = append(el.Media.Captions, cp)
+	return nil
+}
+
+// MediaCaptions 返回幻灯片音视频媒体元素关联的全部字幕轨深拷贝切片（支持组合形状内媒体元素归属校验）
+// 入参: el 目标音视频SlideElement指针
+// 返回: []SlideMediaCaption 字幕轨列表副本
+func (s *Slide) MediaCaptions(el *SlideElement) []SlideMediaCaption {
+	if s == nil || el == nil || el.Media == nil || !pptxSlideContainsElement(s, el) || len(el.Media.Captions) == 0 {
+		return nil
+	}
+	out := make([]SlideMediaCaption, len(el.Media.Captions))
+	for i, c := range el.Media.Captions {
+		c.Data = bytes.Clone(c.Data)
+		out[i] = c
+	}
+	return out
+}
+
+// DeleteMediaCaption 按0基索引删除幻灯片音视频媒体元素中的指定字幕轨（支持组合形状内媒体元素归属校验）
+// 入参: el 目标音视频SlideElement指针, index 0基字幕轨索引
+// 返回: error 参数非法、元素不归属幻灯片或索引越界错误
+func (s *Slide) DeleteMediaCaption(el *SlideElement, index int) error {
+	if s == nil || el == nil {
+		return ErrNilArgument
+	}
+	if el.Media == nil {
+		return fmt.Errorf("%w: element is not a media element", ErrInvalidArgument)
+	}
+	if !pptxSlideContainsElement(s, el) {
+		return fmt.Errorf("%w: media element does not belong to slide", ErrInvalidArgument)
+	}
+	if index < 0 || index >= len(el.Media.Captions) {
+		return fmt.Errorf("%w: caption index %d out of [0,%d)", ErrOutOfRange, index, len(el.Media.Captions))
+	}
+	el.Media.Captions = append(el.Media.Captions[:index], el.Media.Captions[index+1:]...)
+	return nil
+}
+
+// SetSlideTiming 配置当前幻灯片的自动换片计时（毫秒）与单击换片开关（会重置原始切换扩展XML以触发重新序列化）
+// 入参: advanceAfterMs 自动换片延时毫秒（<0表示关闭自动换片计时）, advanceOnClick 是否允许鼠标单击换片
+// 返回: error 接收者为空错误
+func (s *Slide) SetSlideTiming(advanceAfterMs int, advanceOnClick bool) error {
+	if s == nil {
+		return ErrNilArgument
+	}
+	if s.Transition == nil {
+		s.Transition = &SlideTransition{}
+	}
+	ac := advanceOnClick
+	s.Transition.AdvanceClick = &ac
+	if advanceAfterMs < 0 {
+		s.Transition.AdvanceAfterMs = 0
+		s.Transition.HasAdvanceAfter = false
+	} else {
+		s.Transition.AdvanceAfterMs = advanceAfterMs
+		s.Transition.HasAdvanceAfter = true
+	}
+	s.Transition.RawXML = nil
+	s.Transition.rawSnap = ""
+	return nil
+}
+
+// AddNarrationAudio 向幻灯片添加带IsNarration标记的演示者旁白音轨（默认自动播放且放映时隐藏图标）
+// 入参: bounds 音频图标外框pt, audioData 音频原始字节, format 音频格式扩展名（如"wav"/"mp3"/"m4a"）
+// 返回: *SlideElement 新建旁白音频元素指针, error 参数错误
+func (s *Slide) AddNarrationAudio(bounds gfxgo.Rect, audioData []byte, format string) (*SlideElement, error) {
+	if s == nil {
+		return nil, ErrNilArgument
+	}
+	if bounds.Width() <= 0 || bounds.Height() <= 0 {
+		return nil, fmt.Errorf("%w: invalid narration audio bounds", ErrInvalidArgument)
+	}
+	if len(audioData) == 0 {
+		return nil, fmt.Errorf("%w: empty narration audio data", ErrInvalidArgument)
+	}
+	el := s.AddMedia(bounds, SlideMedia{
+		Kind:           "audio",
+		Data:           bytes.Clone(audioData),
+		Format:         format,
+		AutoPlay:       true,
+		HideDuringShow: true,
+		IsNarration:    true,
+		Volume:         1.0,
+	})
+	return el, nil
+}
+
+// UpdateThemeVariant 深度编辑指定0基索引处的主题变体（支持修改名称、配色方案、颜色槽位覆写、主副字体与背景画刷）并清理旧RawXML以触发重新序列化
+// 同时指定BackgroundFill与Background时BackgroundFill优先；ColorOverrides包含未知槽位名时返回ErrInvalidArgument
+// 入参: index 0基主题变体索引, opts 变体深度编辑选项
+// 返回: error 参数为空、越界、未知颜色槽位或变体主题解析错误
+func (p *Presentation) UpdateThemeVariant(index int, opts ThemeVariantOptions) error {
+	if p == nil {
+		return ErrNilArgument
+	}
+	if index < 0 || index >= len(p.ThemeVariants) {
+		return fmt.Errorf("%w: theme variant index %d out of [0,%d)", ErrOutOfRange, index, len(p.ThemeVariants))
+	}
+	for slot := range opts.ColorOverrides {
+		if !pptxIsValidThemeColorSlot(slot) {
+			return fmt.Errorf("%w: unknown theme color slot %q", ErrInvalidArgument, slot)
+		}
+	}
+	v := &p.ThemeVariants[index]
+	if v.Theme == nil {
+		if len(v.RawXML) > 0 {
+			parsed, err := ParseThemeXML(v.RawXML)
+			if err != nil {
+				return err
+			}
+			v.Theme = parsed
+		} else {
+			v.Theme = DefaultTheme()
+		}
+	}
+	if opts.Name != "" {
+		v.Name = opts.Name
+		v.Theme.Name = opts.Name
+	}
+	if opts.Colors != nil {
+		v.Theme.Colors = *opts.Colors
+	}
+	for slot, col := range opts.ColorOverrides {
+		switch strings.ToLower(strings.TrimSpace(slot)) {
+		case "dk1", "dark1":
+			v.Theme.Colors.Dark1 = col
+		case "lt1", "light1":
+			v.Theme.Colors.Light1 = col
+		case "dk2", "dark2":
+			v.Theme.Colors.Dark2 = col
+		case "lt2", "light2":
+			v.Theme.Colors.Light2 = col
+		case "accent1":
+			v.Theme.Colors.Accent1 = col
+		case "accent2":
+			v.Theme.Colors.Accent2 = col
+		case "accent3":
+			v.Theme.Colors.Accent3 = col
+		case "accent4":
+			v.Theme.Colors.Accent4 = col
+		case "accent5":
+			v.Theme.Colors.Accent5 = col
+		case "accent6":
+			v.Theme.Colors.Accent6 = col
+		case "hlink", "hyperlink":
+			v.Theme.Colors.Hyperlink = col
+		case "folhlink", "followedhyperlink":
+			v.Theme.Colors.FollowedHyperlink = col
+		}
+	}
+	if opts.MajorFont != "" {
+		v.Theme.Fonts.Major.Latin = opts.MajorFont
+	}
+	if opts.MinorFont != "" {
+		v.Theme.Fonts.Minor.Latin = opts.MinorFont
+	}
+	if opts.MajorEAFont != "" {
+		v.Theme.Fonts.Major.EastAsia = opts.MajorEAFont
+	}
+	if opts.MinorEAFont != "" {
+		v.Theme.Fonts.Minor.EastAsia = opts.MinorEAFont
+	}
+	if opts.MajorCSFont != "" {
+		v.Theme.Fonts.Major.ComplexScript = opts.MajorCSFont
+	}
+	if opts.MinorCSFont != "" {
+		v.Theme.Fonts.Minor.ComplexScript = opts.MinorCSFont
+	}
+	if opts.Background != nil || opts.BackgroundFill != nil {
+		if v.Theme.FormatScheme == nil {
+			v.Theme.FormatScheme = &ThemeFormatScheme{Name: "VariantFormat"}
+		}
+		var bgFill ThemeFillStyle
+		if opts.BackgroundFill != nil {
+			bgFill = *opts.BackgroundFill
+		} else {
+			bgFill = pptxThemeFillFromScenePaint(*opts.Background)
+		}
+		if len(v.Theme.FormatScheme.BackgroundFillStyles) == 0 {
+			v.Theme.FormatScheme.BackgroundFillStyles = []ThemeFillStyle{bgFill, bgFill, bgFill}
+		} else {
+			v.Theme.FormatScheme.BackgroundFillStyles[0] = bgFill
+		}
+	}
+	v.Theme.RawXML = nil
+	v.RawXML = nil
+	return nil
+}
+
+// DeleteThemeVariant 按0基索引删除演示文稿中的指定主题变体
+// 入参: index 0基主题变体索引
+// 返回: error 参数为空或越界错误
+func (p *Presentation) DeleteThemeVariant(index int) error {
+	if p == nil {
+		return ErrNilArgument
+	}
+	if index < 0 || index >= len(p.ThemeVariants) {
+		return fmt.Errorf("%w: theme variant index %d out of [0,%d)", ErrOutOfRange, index, len(p.ThemeVariants))
+	}
+	p.ThemeVariants = append(p.ThemeVariants[:index], p.ThemeVariants[index+1:]...)
+	return nil
+}
+
+// AddSVG 向幻灯片添加原生矢量SVG图像元素并自动生成PNG光栅回退图（写出时自动编码asvg:svgBlip扩展）
+// 入参: bounds 图像外框坐标pt, svgData SVG矢量原始字节
+// 返回: *SlideElement 新建SVG图像元素指针, error 参数或SVG数据无效错误
+func (s *Slide) AddSVG(bounds gfxgo.Rect, svgData []byte) (*SlideElement, error) {
+	if s == nil {
+		return nil, ErrNilArgument
+	}
+	if len(bytes.TrimSpace(svgData)) == 0 {
+		return nil, fmt.Errorf("%w: empty svg data", ErrInvalidArgument)
+	}
+	if bounds.Width() <= 0 || bounds.Height() <= 0 {
+		return nil, fmt.Errorf("%w: invalid svg bounds", ErrInvalidArgument)
+	}
+	svgCopy := bytes.Clone(svgData)
+	fbPNG, _, _, err := buildSVGBlipFallbackPNG(svgCopy, bounds.Width(), bounds.Height())
+	if err != nil || len(fbPNG) == 0 {
+		if err == nil {
+			err = errors.New("empty svg fallback png")
+		}
+		return nil, fmt.Errorf("%w: invalid svg data: %v", ErrInvalidArgument, err)
+	}
+	el := &SlideElement{
+		ShapeID:             s.nextShapeID(),
+		Kind:                "image",
+		Name:                "SVG " + strconv.Itoa(len(s.Elements)+1),
+		Bounds:              bounds,
+		ImageData:           svgCopy,
+		ImageFormat:         "svg",
+		SVGData:             bytes.Clone(svgCopy),
+		FallbackImageData:   fbPNG,
+		FallbackImageFormat: "png",
+		PresetGeometry:      "rect",
+	}
+	s.Elements = append(s.Elements, el)
+	return el, nil
+}
+
+// AddSlideZoom 向幻灯片添加PowerPoint 365单页缩放定位(Slide Zoom)交互卡片并绑定目标幻灯片关系与静态预览图
+// 入参: bounds 缩放卡片外框坐标pt, targetSlideIdx 目标0基幻灯片索引
+// 返回: *SlideElement 新建Slide Zoom元素指针, error 参数非法或目标索引越界错误
+func (s *Slide) AddSlideZoom(bounds gfxgo.Rect, targetSlideIdx int) (*SlideElement, error) {
+	if s == nil {
+		return nil, ErrNilArgument
+	}
+	if bounds.Width() <= 0 || bounds.Height() <= 0 {
+		return nil, fmt.Errorf("%w: invalid slide zoom bounds", ErrInvalidArgument)
+	}
+	if s.owner == nil {
+		return nil, fmt.Errorf("%w: slide is not attached to a presentation", ErrInvalidArgument)
+	}
+	if targetSlideIdx < 0 || targetSlideIdx >= len(s.owner.Slides) || s.owner.Slides[targetSlideIdx] == nil {
+		return nil, fmt.Errorf("%w: target slide index %d out of range", ErrOutOfRange, targetSlideIdx)
+	}
+	presDir := pptxPartDirPrefix(cleanOPCPartPath(s.owner.srcPresPath))
+	if presDir == "" {
+		presDir = "ppt/"
+	}
+	curPart, err := pptxSlideOwnPartPath(s, presDir)
+	if err != nil {
+		return nil, err
+	}
+	targetPart := pptxEnsureSlideJumpPartPath(s.owner, s.owner.Slides[targetSlideIdx], presDir)
+	targetRel := pptxResolveRelativeTarget(curPart, "/"+targetPart, "", curPart)
+	shapeID := s.nextShapeID()
+	name := "Slide Zoom " + strconv.Itoa(targetSlideIdx+1)
+	previewPNG := pptxRenderSlideThumbnailPNG(s.owner, targetSlideIdx)
+	imgFile := "slideZoom" + strconv.FormatUint(uint64(shapeID), 10) + ".png"
+	imgPart := presDir + "media/" + imgFile
+	imgRel := pptxResolveRelativeTarget(curPart, "/"+imgPart, "", curPart)
+	slideRelID := "rIdZoomSlide1"
+	imgRelID := "rIdZoomImg1"
+	rawXML := pptxBuildZoomGraphicXML("slideZoom", shapeID, name, bounds, slideRelID, imgRelID, "")
+	el := &SlideElement{
+		ShapeID:             shapeID,
+		Kind:                "graphicFrame",
+		Name:                name,
+		Bounds:              bounds,
+		ImageData:           previewPNG,
+		ImageFormat:         "png",
+		FallbackImageData:   bytes.Clone(previewPNG),
+		FallbackImageFormat: "png",
+		RawGraphicXML:       rawXML,
+		srcPartPath:         curPart,
+		rawRels: []opcRel{
+			{ID: slideRelID, Type: pptxRelTypeSlide, Target: targetRel},
+			{ID: imgRelID, Type: relTypeImage, Target: imgRel},
+		},
+		rawParts: map[string]OPCPart{
+			imgPart: {Path: imgPart, ContentType: "image/png", Data: previewPNG},
+		},
+	}
+	s.Elements = append(s.Elements, el)
+	return el, nil
+}
+
+// AddSectionZoom 向幻灯片添加PowerPoint 365节缩放定位(Section Zoom)交互卡片并绑定指定节首张幻灯片关系与静态预览图
+// 入参: bounds 缩放卡片外框坐标pt, sectionName 目标幻灯片节名称
+// 返回: *SlideElement 新建Section Zoom元素指针, error 参数非法或未找到目标节错误
+func (s *Slide) AddSectionZoom(bounds gfxgo.Rect, sectionName string) (*SlideElement, error) {
+	if s == nil {
+		return nil, ErrNilArgument
+	}
+	if bounds.Width() <= 0 || bounds.Height() <= 0 {
+		return nil, fmt.Errorf("%w: invalid section zoom bounds", ErrInvalidArgument)
+	}
+	trimmed := strings.TrimSpace(sectionName)
+	if trimmed == "" {
+		return nil, fmt.Errorf("%w: empty section name", ErrInvalidArgument)
+	}
+	if s.owner == nil {
+		return nil, fmt.Errorf("%w: slide is not attached to a presentation", ErrInvalidArgument)
+	}
+	var matchedSec *SlideSection
+	for i := range s.owner.Sections {
+		if strings.EqualFold(strings.TrimSpace(s.owner.Sections[i].Name), trimmed) {
+			matchedSec = &s.owner.Sections[i]
+			break
+		}
+	}
+	if matchedSec == nil {
+		return nil, fmt.Errorf("%w: section %q not found", ErrNotFound, sectionName)
+	}
+	targetIdx := -1
+	for _, idx := range matchedSec.SlideIndices {
+		if idx >= 0 && idx < len(s.owner.Slides) && s.owner.Slides[idx] != nil {
+			targetIdx = idx
+			break
+		}
+	}
+	if targetIdx < 0 {
+		return nil, fmt.Errorf("%w: section %q has no valid slides", ErrInvalidArgument, sectionName)
+	}
+	presDir := pptxPartDirPrefix(cleanOPCPartPath(s.owner.srcPresPath))
+	if presDir == "" {
+		presDir = "ppt/"
+	}
+	curPart, err := pptxSlideOwnPartPath(s, presDir)
+	if err != nil {
+		return nil, err
+	}
+	targetPart := pptxEnsureSlideJumpPartPath(s.owner, s.owner.Slides[targetIdx], presDir)
+	targetRel := pptxResolveRelativeTarget(curPart, "/"+targetPart, "", curPart)
+	secID := strings.TrimSpace(matchedSec.ID)
+	if secID == "" {
+		secID = generateOPCItemUUID()
+		matchedSec.ID = secID
+	}
+	shapeID := s.nextShapeID()
+	name := "Section Zoom " + matchedSec.Name
+	previewPNG := pptxRenderSlideThumbnailPNG(s.owner, targetIdx)
+	imgFile := "sectionZoom" + strconv.FormatUint(uint64(shapeID), 10) + ".png"
+	imgPart := presDir + "media/" + imgFile
+	imgRel := pptxResolveRelativeTarget(curPart, "/"+imgPart, "", curPart)
+	slideRelID := "rIdZoomSlide1"
+	imgRelID := "rIdZoomImg1"
+	rawXML := pptxBuildZoomGraphicXML("sectionZoom", shapeID, name, bounds, slideRelID, imgRelID, secID)
+	el := &SlideElement{
+		ShapeID:             shapeID,
+		Kind:                "graphicFrame",
+		Name:                name,
+		Bounds:              bounds,
+		ImageData:           previewPNG,
+		ImageFormat:         "png",
+		FallbackImageData:   bytes.Clone(previewPNG),
+		FallbackImageFormat: "png",
+		RawGraphicXML:       rawXML,
+		srcPartPath:         curPart,
+		rawRels: []opcRel{
+			{ID: slideRelID, Type: pptxRelTypeSlide, Target: targetRel},
+			{ID: imgRelID, Type: relTypeImage, Target: imgRel},
+		},
+		rawParts: map[string]OPCPart{
+			imgPart: {Path: imgPart, ContentType: "image/png", Data: previewPNG},
+		},
+	}
+	s.Elements = append(s.Elements, el)
+	return el, nil
+}
+
+// Compare 比较当前基准演示文稿与目标演示文稿的逐页增删移动、形状/文本/表格/图表/备注/批注与元数据差异
+// 入参: other 目标对比演示文稿指针, opts 可选比较配置项（多次传入取末项）
+// 返回: *PresentationDiff 结构化差异报告, error 参数为空错误
+func (p *Presentation) Compare(other *Presentation, opts ...PresentationCompareOptions) (*PresentationDiff, error) {
+	return p.CompareContext(context.Background(), other, opts...)
+}
+
+// CompareContext 携带上下文比较当前基准演示文稿与目标演示文稿的逐页结构与内容差异
+// 入参: ctx 取消上下文，nil采用Background, other 目标对比演示文稿指针, opts 可选比较配置项（多次传入取末项）
+// 返回: *PresentationDiff 结构化差异报告, error 参数为空或取消错误
+func (p *Presentation) CompareContext(ctx context.Context, other *Presentation, opts ...PresentationCompareOptions) (*PresentationDiff, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if p == nil || other == nil {
+		return nil, ErrNilArgument
+	}
+	var opt PresentationCompareOptions
+	if len(opts) > 0 {
+		opt = opts[len(opts)-1]
+	}
+	diff := &PresentationDiff{Equal: true}
+	if math.Abs(p.Width-other.Width) > 0.1 || math.Abs(p.Height-other.Height) > 0.1 {
+		diff.SlideSizeChanged = true
+		diff.Equal = false
+		diff.MetadataChanges = append(diff.MetadataChanges, "slide size changed")
+	}
+	if !opt.IgnoreFormatting && pptxThemeFingerprint(p.Theme) != pptxThemeFingerprint(other.Theme) {
+		diff.ThemeChanged = true
+		diff.Equal = false
+		diff.MetadataChanges = append(diff.MetadataChanges, "theme changed")
+	}
+	if p.Properties.Title != other.Properties.Title {
+		diff.Equal = false
+		diff.MetadataChanges = append(diff.MetadataChanges, "title changed")
+	}
+	if p.Properties.Subject != other.Properties.Subject {
+		diff.Equal = false
+		diff.MetadataChanges = append(diff.MetadataChanges, "subject changed")
+	}
+	if p.Properties.Creator != other.Properties.Creator {
+		diff.Equal = false
+		diff.MetadataChanges = append(diff.MetadataChanges, "creator changed")
+	}
+	if p.Properties.Keywords != other.Properties.Keywords {
+		diff.Equal = false
+		diff.MetadataChanges = append(diff.MetadataChanges, "keywords changed")
+	}
+	if p.Properties.Description != other.Properties.Description {
+		diff.Equal = false
+		diff.MetadataChanges = append(diff.MetadataChanges, "description changed")
+	}
+	if p.Properties.LastModifiedBy != other.Properties.LastModifiedBy {
+		diff.Equal = false
+		diff.MetadataChanges = append(diff.MetadataChanges, "lastModifiedBy changed")
+	}
+	if p.Properties.Company != other.Properties.Company {
+		diff.Equal = false
+		diff.MetadataChanges = append(diff.MetadataChanges, "company changed")
+	}
+	type indexedSlide struct {
+		idx int
+		sl  *Slide
+	}
+	var oldList []indexedSlide
+	for i, sl := range p.Slides {
+		if sl == nil || (opt.IgnoreHiddenSlides && sl.Hidden) {
+			continue
+		}
+		oldList = append(oldList, indexedSlide{idx: i, sl: sl})
+	}
+	var newList []indexedSlide
+	for i, sl := range other.Slides {
+		if sl == nil || (opt.IgnoreHiddenSlides && sl.Hidden) {
+			continue
+		}
+		newList = append(newList, indexedSlide{idx: i, sl: sl})
+	}
+	usedOld := make([]bool, len(oldList))
+	usedNew := make([]bool, len(newList))
+	type slideMatch struct {
+		oi int
+		ni int
+	}
+	var matches []slideMatch
+	for ni, ns := range newList {
+		if ns.sl.creationID == "" {
+			continue
+		}
+		for oi, os := range oldList {
+			if usedOld[oi] || os.sl.creationID == "" {
+				continue
+			}
+			if os.sl.creationID == ns.sl.creationID {
+				usedOld[oi] = true
+				usedNew[ni] = true
+				matches = append(matches, slideMatch{oi: oi, ni: ni})
+				break
+			}
+		}
+	}
+	for ni, ns := range newList {
+		if usedNew[ni] {
+			continue
+		}
+		bestOI := -1
+		bestScore := 0.45
+		for oi, os := range oldList {
+			if usedOld[oi] {
+				continue
+			}
+			sc := pptxSlideSimilarity(os.sl, ns.sl)
+			if oi == ni && sc >= 0.45 {
+				sc += 0.05
+			}
+			if sc > bestScore {
+				bestScore = sc
+				bestOI = oi
+			}
+		}
+		if bestOI >= 0 {
+			usedOld[bestOI] = true
+			usedNew[ni] = true
+			matches = append(matches, slideMatch{oi: bestOI, ni: ni})
+		}
+	}
+	slices.SortFunc(matches, func(a, b slideMatch) int {
+		return cmp.Compare(a.ni, b.ni)
+	})
+	oiSeq := make([]int, len(matches))
+	for i, m := range matches {
+		oiSeq[i] = m.oi
+	}
+	movedMask := pptxMovedMatchMask(oiSeq)
+	for oi, os := range oldList {
+		if usedOld[oi] {
+			continue
+		}
+		diff.Equal = false
+		diff.RemovedSlides = append(diff.RemovedSlides, os.idx)
+		diff.Slides = append(diff.Slides, SlideDiff{
+			Kind:     SlideDiffRemoved,
+			OldIndex: os.idx,
+			NewIndex: -1,
+			OldTitle: pptxSlidePlainTitle(os.sl),
+			Summary:  []string{"slide removed"},
+		})
+	}
+	for mi, m := range matches {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		os := oldList[m.oi]
+		ns := newList[m.ni]
+		sd := SlideDiff{
+			Kind:     SlideDiffUnchanged,
+			OldIndex: os.idx,
+			NewIndex: ns.idx,
+			OldTitle: pptxSlidePlainTitle(os.sl),
+			NewTitle: pptxSlidePlainTitle(ns.sl),
+		}
+		moved := !opt.IgnoreSlideOrder && movedMask[mi]
+		elemDiffs, tblDiffs, chDiffs := pptxCompareSlideElements(os.sl, ns.sl, opt)
+		sd.ElementDiffs = elemDiffs
+		sd.TableDiffs = tblDiffs
+		sd.ChartDiffs = chDiffs
+		if !opt.IgnoreNotes {
+			oldNotes := strings.TrimSpace(os.sl.Notes)
+			newNotes := strings.TrimSpace(ns.sl.Notes)
+			if oldNotes != newNotes {
+				sd.NotesChanged = true
+				sd.OldNotes = oldNotes
+				sd.NewNotes = newNotes
+				sd.Summary = append(sd.Summary, "notes changed")
+			}
+		}
+		if !opt.IgnoreComments {
+			ca, cr, cm := pptxCompareComments(os.sl.Comments, ns.sl.Comments)
+			sd.CommentsAdded = ca
+			sd.CommentsRemoved = cr
+			sd.CommentsModified = cm
+			if ca > 0 || cr > 0 || cm > 0 {
+				sd.Summary = append(sd.Summary, "comments changed")
+			}
+		}
+		if !opt.IgnoreFormatting {
+			if pptxTransitionSignature(os.sl.Transition) != pptxTransitionSignature(ns.sl.Transition) {
+				sd.TransitionChanged = true
+				sd.Summary = append(sd.Summary, "transition changed")
+			}
+			if os.sl.LayoutName != ns.sl.LayoutName {
+				sd.LayoutChanged = true
+				sd.Summary = append(sd.Summary, "layout changed")
+			}
+		}
+		if os.sl.Hidden != ns.sl.Hidden {
+			sd.HiddenChanged = true
+			sd.Summary = append(sd.Summary, "hidden state changed")
+		}
+		contentChanged := len(elemDiffs) > 0 || sd.NotesChanged || sd.CommentsAdded > 0 || sd.CommentsRemoved > 0 || sd.CommentsModified > 0 || sd.TransitionChanged || sd.HiddenChanged || sd.LayoutChanged
+		if len(elemDiffs) > 0 {
+			sd.Summary = append(sd.Summary, strconv.Itoa(len(elemDiffs))+" element diff(s)")
+		}
+		if moved {
+			diff.MovedSlides = append(diff.MovedSlides, [2]int{os.idx, ns.idx})
+			sd.Summary = append(sd.Summary, "slide moved")
+		}
+		if contentChanged {
+			sd.Kind = SlideDiffModified
+			diff.ModifiedSlides = append(diff.ModifiedSlides, ns.idx)
+			diff.Equal = false
+		} else if moved {
+			sd.Kind = SlideDiffMoved
+			diff.Equal = false
+		}
+		diff.Slides = append(diff.Slides, sd)
+	}
+	for ni, ns := range newList {
+		if usedNew[ni] {
+			continue
+		}
+		diff.Equal = false
+		diff.AddedSlides = append(diff.AddedSlides, ns.idx)
+		diff.Slides = append(diff.Slides, SlideDiff{
+			Kind:     SlideDiffAdded,
+			OldIndex: -1,
+			NewIndex: ns.idx,
+			NewTitle: pptxSlidePlainTitle(ns.sl),
+			Summary:  []string{"slide added"},
+		})
+	}
+	return diff, nil
+}
+
+// InspectAndSanitize 按PresentationSanitizeOptions清理演示文稿批注、演讲者备注、隐藏页、离屏对象、隐藏对象、文档属性、个人信息、外部链接、缩略图与审阅痕迹
+// 入参: opts 文档检查器清理配置
+// 返回: PresentationSanitizeReport 清理执行统计报告
+func (p *Presentation) InspectAndSanitize(opts PresentationSanitizeOptions) PresentationSanitizeReport {
+	var rep PresentationSanitizeReport
+	if p == nil {
+		return rep
+	}
+	all := opts.SanitizeAll
+	rmProps := all || opts.RemoveProperties
+	rmPersonal := all || opts.RemovePersonalInfo
+	rmThumbs := all || opts.RemoveThumbnails
+	rmComments := all || opts.RemoveComments
+	rmNotes := all || opts.RemoveNotes
+	rmOffSlide := all || opts.RemoveOffSlideObjects
+	rmHiddenObjs := all || opts.RemoveHiddenObjects
+	rmExtLinks := all || opts.RemoveExternalLinks
+	rmRev := all || opts.RemoveRevisionHistory
+	rmHidden := all || opts.RemoveHiddenSlides
+	slideW := p.Width
+	if slideW <= 0 {
+		slideW = pptxDefaultWidthPt
+	}
+	slideH := p.Height
+	if slideH <= 0 {
+		slideH = pptxDefaultHeightPt
+	}
+	hadAnyProps := !p.Properties.isZero()
+	hadPersonal := p.Properties.Creator != "" || p.Properties.LastModifiedBy != "" || p.Properties.Company != "" || p.Properties.Manager != ""
+	if rmProps && hadAnyProps {
+		p.Properties = DocumentProperties{}
+		rep.PropertiesCleared = true
+	}
+	if rmPersonal {
+		p.Properties.Creator = ""
+		p.Properties.LastModifiedBy = ""
+		p.Properties.Company = ""
+		p.Properties.Manager = ""
+	}
+	if rmThumbs {
+		if p.srcPkg != nil && !p.stripThumbnails {
+			thumbs := opcCollectThumbnailParts(p.srcPkg)
+			if len(thumbs) > 0 {
+				rep.ThumbnailsRemoved = len(thumbs)
+				p.hasOrigMetaSnap = false
+			}
+		}
+		p.stripThumbnails = true
+	}
+	for _, sl := range p.Slides {
+		if sl == nil {
+			continue
+		}
+		if rmPersonal && len(sl.Comments) > 0 {
+			if pptxStripCommentPersonalInfo(sl.Comments) {
+				hadPersonal = true
+			}
+		}
+		if rmComments && len(sl.Comments) > 0 {
+			rep.CommentsRemoved += len(sl.Comments)
+			sl.Comments = nil
+		}
+		if rmNotes && (strings.TrimSpace(sl.Notes) != "" || len(sl.NotesParagraphs) > 0 || len(sl.NotesElements) > 0 || len(sl.notesRawXML) > 0) {
+			rep.NotesRemoved++
+			sl.Notes = ""
+			sl.NotesParagraphs = nil
+			sl.NotesElements = nil
+			sl.NotesBackground = nil
+			sl.notesRawXML = nil
+			sl.notesRawRels = nil
+			sl.notesRawParts = nil
+		}
+		if (rmOffSlide || rmHiddenObjs) && len(sl.Elements) > 0 {
+			kept := make([]*SlideElement, 0, len(sl.Elements))
+			for _, el := range sl.Elements {
+				if pptxPruneElementNode(el, rmOffSlide, rmHiddenObjs, slideW, slideH, gfxgo.Identity(), pptxGroupScaleMap{}, &rep, 0) {
+					kept = append(kept, el)
+				}
+			}
+			if len(kept) != len(sl.Elements) {
+				sl.Elements = kept
+			}
+		}
+		if rmExtLinks {
+			for _, el := range sl.Elements {
+				rep.ExternalLinksRemoved += pptxStripElementExternalLinks(el)
+			}
+		}
+		if rmRev && (sl.creationID != "" || len(sl.extLstXML) > 0 || len(sl.cSldExtLstXML) > 0) {
+			rep.RevisionTracesRemoved++
+			sl.creationID = ""
+			sl.extLstXML = nil
+			sl.cSldExtLstXML = nil
+			sl.extRels = nil
+			sl.extParts = nil
+		}
+	}
+	if rmPersonal && hadPersonal {
+		rep.PersonalInfoCleared = true
+	}
+	if rmRev && len(p.extLstXML) > 0 {
+		rep.RevisionTracesRemoved++
+		p.extLstXML = nil
+		p.extRels = nil
+		p.extParts = nil
+	}
+	if rmHidden {
+		for i := len(p.Slides) - 1; i >= 0; i-- {
+			if p.Slides[i] != nil && p.Slides[i].Hidden {
+				rep.HiddenSlidesRemoved++
+				_ = p.DeleteSlide(i)
+			}
+		}
+	}
+	return rep
+}
+
+// RenderAnimationFrames 串联时间轴编译、动画帧求值、切换插值与场景光栅化按指定FPS流式产出演示文稿逐帧RGBA图像
+// 分辨率优先级为RenderOptions.DPI>opts.DPI>opts.Width/Height（同时指定时按min(widthDPI,heightDPI)等比适配）>默认96DPI
+// 静态停留与停顿帧的img可能只读复用同一RGBA缓冲，调用方不得跨帧修改像素内容
+// 入参: ctx 取消上下文，nil采用Background, opts 逐帧渲染与时间控制参数, onFrame 逐帧回调函数(返回非nil错误将立即中止)
+// 返回: error 参数、取消、排版、光栅化或回调返回的错误
+func (p *Presentation) RenderAnimationFrames(ctx context.Context, opts PresentationAnimationOptions, onFrame func(frameIdx int, tsMs float64, img *image.RGBA) error) error {
+	if p == nil || onFrame == nil {
+		return ErrNilArgument
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	fps := opts.FPS
+	if !isFiniteFloat(fps) || fps <= 0 {
+		fps = pptxDefaultAnimFPS
+	}
+	stepMs := 1000.0 / fps
+	holdDefMs := opts.DefaultSlideHoldMs
+	if !isFiniteFloat(holdDefMs) || holdDefMs <= 0 {
+		holdDefMs = pptxDefaultAnimHoldMs
+	}
+	clickPauseMs := opts.DefaultClickPauseMs
+	if !isFiniteFloat(clickPauseMs) || clickPauseMs < 0 {
+		clickPauseMs = pptxDefaultAnimClickWaitMs
+	}
+	transDefMs := opts.DefaultTransitionMs
+	if !isFiniteFloat(transDefMs) || transDefMs <= 0 {
+		transDefMs = pptxDefaultAnimTransMs
+	}
+	rcfg := applyReaderOptions(opts.ReaderOptions)
+	clear(rcfg.password)
+	rcfg.password = nil
+	indices := opts.SlideIndices
+	if len(indices) == 0 {
+		indices = make([]int, 0, len(p.Slides))
+		for i, sl := range p.Slides {
+			if sl == nil || (rcfg.skipHiddenSlides && sl.Hidden) {
+				continue
+			}
+			indices = append(indices, i)
+		}
+	}
+	if len(indices) == 0 {
+		return nil
+	}
+	fonts, err := p.directFontCatalog(rcfg)
+	if err != nil {
+		return err
+	}
+	tblStyles := pptxBuildDirectTableStyleMap(p.TableStyles)
+	slideW := p.Width
+	if slideW <= 0 {
+		slideW = pptxDefaultWidthPt
+	}
+	slideH := p.Height
+	if slideH <= 0 {
+		slideH = pptxDefaultHeightPt
+	}
+	renOpts := opts.RenderOptions
+	if renOpts.DPI <= 0 {
+		if isFiniteFloat(opts.DPI) && opts.DPI > 0 {
+			renOpts.DPI = opts.DPI
+		} else if opts.Width > 0 && opts.Height > 0 {
+			widthDPI := float64(opts.Width) * 72.0 / slideW
+			heightDPI := float64(opts.Height) * 72.0 / slideH
+			renOpts.DPI = min(widthDPI, heightDPI)
+		} else if opts.Width > 0 {
+			renOpts.DPI = float64(opts.Width) * 72.0 / slideW
+		} else if opts.Height > 0 {
+			renOpts.DPI = float64(opts.Height) * 72.0 / slideH
+		} else {
+			renOpts.DPI = pptxDefaultAnimDPI
+		}
+	}
+	imgCache := newRenderImageCacheWithBudget(renOpts.CacheMaxBytes)
+	frameIdx := 0
+	tsMs := 0.0
+	stop := false
+	emitScene := func(sc *PageScene) (*image.RGBA, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		img, rerr := renderSceneToRGBACore(ctx, sc, renOpts, fonts, renOpts.Warning, imgCache)
+		if rerr != nil {
+			return nil, rerr
+		}
+		if cerr := onFrame(frameIdx, tsMs, img); cerr != nil {
+			return nil, cerr
+		}
+		frameIdx++
+		tsMs += stepMs
+		if opts.MaxFrames > 0 && frameIdx >= opts.MaxFrames {
+			stop = true
+		}
+		return img, nil
+	}
+	emitCached := func(img *image.RGBA) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if cerr := onFrame(frameIdx, tsMs, img); cerr != nil {
+			return cerr
+		}
+		frameIdx++
+		tsMs += stepMs
+		if opts.MaxFrames > 0 && frameIdx >= opts.MaxFrames {
+			stop = true
+		}
+		return nil
+	}
+	var prevEndScene *PageScene
+	for _, sIdx := range indices {
+		if stop {
+			break
+		}
+		if sIdx < 0 || sIdx >= len(p.Slides) || p.Slides[sIdx] == nil {
+			return fmt.Errorf("%w: slide index %d out of [0,%d)", ErrOutOfRange, sIdx, len(p.Slides))
+		}
+		sl := p.Slides[sIdx]
+		baseScene, serr := pptxRenderDirectSlide(ctx, p, sIdx, fonts, tblStyles, rcfg.showComments)
+		if serr != nil {
+			return serr
+		}
+		tl := CompileSlideTimeline(sl)
+		startScene := baseScene
+		if tl != nil && len(tl.ClickSteps) > 0 {
+			startScene = EvaluateSlideAt(baseScene, tl, 0, 0)
+		}
+		if opts.IncludeTransitions && prevEndScene != nil && sl.Transition != nil && (sl.Transition.Type != "" || sl.Transition.DurationMs > 0) {
+			trDur := float64(sl.Transition.DurationMs)
+			if trDur <= 0 {
+				trDur = transDefMs
+			}
+			nFrames := max(int(math.Ceil(trDur/stepMs)), 1)
+			for fi := 0; fi < nFrames && !stop; fi++ {
+				prog := float64(fi+1) / float64(nFrames)
+				trScene := EvaluateSlideTransition(prevEndScene, startScene, sl.Transition, prog)
+				if _, err := emitScene(trScene); err != nil {
+					return err
+				}
+			}
+		}
+		if stop {
+			break
+		}
+		slideHoldMs := holdDefMs
+		if sl.Transition != nil && sl.Transition.HasAdvanceAfter && sl.Transition.AdvanceAfterMs > 0 {
+			slideHoldMs = float64(sl.Transition.AdvanceAfterMs)
+		}
+		if tl == nil || len(tl.ClickSteps) == 0 {
+			nHold := max(int(math.Ceil(slideHoldMs/stepMs)), 1)
+			cachedImg, err := emitScene(baseScene)
+			if err != nil {
+				return err
+			}
+			for hi := 1; hi < nHold && !stop; hi++ {
+				if err := emitCached(cachedImg); err != nil {
+					return err
+				}
+			}
+			prevEndScene = baseScene
+			continue
+		}
+		var lastScene *PageScene
+		var lastFrameImg *image.RGBA
+		for stepIdx, cs := range tl.ClickSteps {
+			if stop {
+				break
+			}
+			durMs := cs.DurationMs
+			if !isFiniteFloat(durMs) || durMs < 0 {
+				durMs = 0
+			}
+			nStep := max(int(math.Ceil(durMs/stepMs)), 1)
+			var stepEndImg *image.RGBA
+			for fi := 0; fi < nStep && !stop; fi++ {
+				elMs := durMs
+				if nStep > 1 {
+					elMs = durMs * float64(fi) / float64(nStep-1)
+				}
+				sc := EvaluateSlideAt(baseScene, tl, stepIdx, elMs)
+				lastScene = sc
+				img, err := emitScene(sc)
+				if err != nil {
+					return err
+				}
+				stepEndImg = img
+				lastFrameImg = img
+			}
+			if !stop && stepIdx < len(tl.ClickSteps)-1 && clickPauseMs > 0 && stepEndImg != nil {
+				nPause := int(math.Round(clickPauseMs / stepMs))
+				for pi := 0; pi < nPause && !stop; pi++ {
+					if err := emitCached(stepEndImg); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if !stop && lastFrameImg != nil && sl.Transition != nil && sl.Transition.HasAdvanceAfter && sl.Transition.AdvanceAfterMs > 0 {
+			nEndHold := max(int(math.Ceil(float64(sl.Transition.AdvanceAfterMs)/stepMs)), 1)
+			for hi := 0; hi < nEndHold && !stop; hi++ {
+				if err := emitCached(lastFrameImg); err != nil {
+					return err
+				}
+			}
+		}
+		if lastScene == nil {
+			lastScene = baseScene
+		}
+		prevEndScene = lastScene
+	}
+	return nil
+}

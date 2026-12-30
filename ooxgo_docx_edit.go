@@ -39,8 +39,16 @@ const (
 	WordStyleConflictKeepSource WordStyleConflictMode = "keepSource"
 	// WordStyleConflictKeepDifferent 表示仅在样式定义存在差异时重命名并保留源文档样式
 	WordStyleConflictKeepDifferent WordStyleConflictMode = "keepDifferent"
-	docxNSBibliography                                   = "http://schemas.openxmlformats.org/officeDocument/2006/bibliography"
-	docxCTOLEObject                                      = "application/vnd.openxmlformats-officedocument.oleObject"
+	// WordSortUnicode 表示按Unicode Collation规则执行多语种文本排序
+	WordSortUnicode WordSortMode = "unicode"
+	// WordSortPinyin 表示按汉语拼音序执行中文文本排序
+	WordSortPinyin WordSortMode = "pinyin"
+	// WordSortStroke 表示按汉字笔画数序执行中文文本排序
+	WordSortStroke WordSortMode = "stroke"
+	// WordSortBinary 表示按原始Unicode码点字节序执行二进制排序
+	WordSortBinary     WordSortMode = "binary"
+	docxNSBibliography              = "http://schemas.openxmlformats.org/officeDocument/2006/bibliography"
+	docxCTOLEObject                 = "application/vnd.openxmlformats-officedocument.oleObject"
 )
 
 // docxWatermarkStrRe 等正则用于从VML水印原始XML中提取文字与样式属性
@@ -92,12 +100,17 @@ type WordRubyOptions struct {
 	Raise    float64
 }
 
-// WordTableSortOptions 配置表格SortRows排序的降序、数值比较、跳过表头与大小写敏感策略
+// WordSortMode 定义表格SortRows文本排序所使用的排序策略枚举
+type WordSortMode string
+
+// WordTableSortOptions 配置表格SortRows排序的降序、数值比较、跳过表头、大小写敏感及Unicode/中文拼音/笔画/码点排序策略；SortMode为空且未指定Locale时默认按WordSortUnicode排序，指定zh* Locale时自动采用汉语拼音或繁体笔画序
 type WordTableSortOptions struct {
 	Descending    bool
 	Numeric       bool
 	HasHeader     bool
 	CaseSensitive bool
+	SortMode      WordSortMode
+	Locale        string
 }
 
 // WordTableOfFiguresOptions 配置AddTableOfFigures图表目录标题、标签包含与页码显示选项
@@ -118,6 +131,7 @@ type WordSanitizeOptions struct {
 	RemoveHeadersFooters bool
 	RemoveDocVars        bool
 	RemovePeople         bool
+	SanitizeAll          bool
 }
 
 // WordSanitizeReport 汇总InspectAndSanitize文档检查器执行的各项清理统计结果
@@ -5117,6 +5131,58 @@ func docxRefreshBlocksListLabels(blks []WordBlock, listByID map[int]*WordListDef
 	walk(blks)
 }
 
+// docxEnsureDocDefaultSection 确保WordDocument至少包含一个非空分节并返回其指针
+// 入参: d 目标Word文档指针
+// 返回: *WordSection 末尾有效分节指针
+func docxEnsureDocDefaultSection(d *WordDocument) *WordSection {
+	if len(d.Sections) == 0 {
+		sec := docxDefaultSection()
+		d.Sections = []*WordSection{&sec}
+		return d.Sections[0]
+	}
+	if d.Sections[len(d.Sections)-1] == nil {
+		sec := docxDefaultSection()
+		d.Sections[len(d.Sections)-1] = &sec
+	}
+	return d.Sections[len(d.Sections)-1]
+}
+
+// docxBuildSVGImageFromBytes 将原始SVG字节光栅化回退PNG并构建行内WordImage对象
+// 入参: svgData SVG矢量原始字节, widthPt 目标宽度pt（<=0按SVG默认尺寸推算）, heightPt 目标高度pt（<=0按SVG默认尺寸推算）
+// 返回: *WordImage 含SVG源与PNG回退图的图像对象, error SVG解析或光栅化错误
+func docxBuildSVGImageFromBytes(svgData []byte, widthPt, heightPt float64) (*WordImage, error) {
+	if len(svgData) == 0 {
+		return nil, fmt.Errorf("%w: empty svg data", ErrInvalidArgument)
+	}
+	pngData, pxW, pxH, err := buildSVGBlipFallbackPNG(svgData, widthPt, heightPt)
+	if err != nil {
+		return nil, err
+	}
+	wPt, hPt := widthPt, heightPt
+	if wPt <= 0 && hPt <= 0 {
+		wPt = float64(pxW) * 72.0 / 192.0
+		hPt = float64(pxH) * 72.0 / 192.0
+	} else if wPt <= 0 && pxH > 0 {
+		wPt = hPt * float64(pxW) / float64(pxH)
+	} else if hPt <= 0 && pxW > 0 {
+		hPt = wPt * float64(pxH) / float64(pxW)
+	}
+	if wPt <= 0 {
+		wPt = 72.0
+	}
+	if hPt <= 0 {
+		hPt = 72.0
+	}
+	return &WordImage{
+		Data:    pngData,
+		Format:  "png",
+		SVGData: bytes.Clone(svgData),
+		Width:   wPt,
+		Height:  hPt,
+		Inline:  true,
+	}, nil
+}
+
 // parseGlossaryDocument 从word/glossary/document.xml解析全部结构化构建基块条目
 // 入参: data glossary部件XML字节, part 部件路径
 // 返回: *WordGlossary 结构化构建基块集合
@@ -6610,7 +6676,7 @@ func (t *WordTable) ConvertToText(sep string) []WordParagraph {
 	return out
 }
 
-// SortRows 按指定逻辑列内容对表格数据行排序（自动跳过表头行，支持升序/降序、数值与大小写选项）
+// SortRows 按指定逻辑列内容对表格数据行排序（自动跳过表头行，默认按Unicode Collation排序，支持升序/降序、数值、大小写、汉语拼音、中文笔画与码点选项）
 // 入参: colIdx 0基排序列索引, opts 可选排序配置
 // 返回: error 空表格或列索引越界错误
 func (t *WordTable) SortRows(colIdx int, opts ...WordTableSortOptions) error {
@@ -6669,17 +6735,10 @@ func (t *WordTable) SortRows(colIdx int, opts ...WordTableSortOptions) error {
 		}
 	}
 	cmpText := func(a, b string) int {
-		if !opt.CaseSensitive {
-			a = strings.ToLower(a)
-			b = strings.ToLower(b)
+		if opt.SortMode != "" || opt.Locale != "" {
+			return docxCompareCollation(a, b, string(opt.SortMode), opt.Locale, opt.CaseSensitive)
 		}
-		if a < b {
-			return -1
-		}
-		if a > b {
-			return 1
-		}
-		return 0
+		return docxCompareCollation(a, b, string(WordSortUnicode), "", opt.CaseSensitive)
 	}
 	cmpCell := func(a, b string) int {
 		if opt.Numeric {
@@ -12519,13 +12578,24 @@ func (d *WordDocument) AddSignatureLine(line WordSignatureLine, targetPara *Word
 	return &targetPara.Runs[len(targetPara.Runs)-1], nil
 }
 
-// InspectAndSanitize 按WordSanitizeOptions一键清理文档敏感数据、批注、修订、隐藏文字、CustomXML、水印与页眉页脚
+// InspectAndSanitize 按WordSanitizeOptions清理文档敏感数据、批注、修订、隐藏文字、CustomXML、水印与页眉页脚
 // 入参: opts 文档检查器清理配置
 // 返回: WordSanitizeReport 清理执行统计报告
 func (d *WordDocument) InspectAndSanitize(opts WordSanitizeOptions) WordSanitizeReport {
 	var rep WordSanitizeReport
 	if d == nil {
 		return rep
+	}
+	if opts.SanitizeAll {
+		opts.RemoveComments = true
+		opts.AcceptAllRevisions = true
+		opts.RemoveHiddenText = true
+		opts.RemovePersonalInfo = true
+		opts.RemoveCustomXML = true
+		opts.RemoveWatermarks = true
+		opts.RemoveHeadersFooters = true
+		opts.RemoveDocVars = true
+		opts.RemovePeople = true
 	}
 	if opts.RemoveComments && len(d.Comments) > 0 {
 		ids := make([]int, len(d.Comments))
@@ -12571,16 +12641,25 @@ func (d *WordDocument) InspectAndSanitize(opts WordSanitizeOptions) WordSanitize
 		})
 	}
 	if opts.RemovePersonalInfo {
+		hadPersonal := d.Properties.Creator != "" ||
+			d.Properties.LastModifiedBy != "" ||
+			d.Properties.Company != "" ||
+			d.Properties.Manager != "" ||
+			len(d.Properties.Custom) > 0 ||
+			d.LastPrinted != "" ||
+			len(d.People) > 0
 		d.Properties.Creator = ""
 		d.Properties.LastModifiedBy = ""
 		d.Properties.Company = ""
 		d.Properties.Manager = ""
 		d.Properties.Custom = nil
 		d.LastPrinted = ""
-		rep.PersonalInfoCleared = true
 		if len(d.People) > 0 {
 			rep.PeopleRemoved += len(d.People)
 			d.People = nil
+		}
+		if hadPersonal {
+			rep.PersonalInfoCleared = true
 		}
 	}
 	if opts.RemovePeople && len(d.People) > 0 {
@@ -14906,4 +14985,106 @@ func (d *WordDocument) ImportLists(src *WordDocument) map[int]int {
 		remap[oldID] = cp.ID
 	}
 	return remap
+}
+
+// ApplyStyleSet 按样式ID将源文档样式合并覆写至当前文档并保留当前文档独有样式，同时在源文档非空时深拷贝替换DocDefaults、LatentStyles与Theme
+// 入参: src 提供样式集的源WordDocument
+// 返回: error 参数为空错误
+func (d *WordDocument) ApplyStyleSet(src *WordDocument) error {
+	if d == nil || src == nil {
+		return ErrNilArgument
+	}
+	if d == src {
+		return nil
+	}
+	if d.modifiedStyles == nil {
+		d.modifiedStyles = make(map[string]bool, len(src.Styles))
+	}
+	existingIdx := make(map[string]int, len(d.Styles))
+	for i := range d.Styles {
+		if key := strings.ToLower(strings.TrimSpace(d.Styles[i].ID)); key != "" {
+			existingIdx[key] = i
+		}
+	}
+	for _, st := range src.Styles {
+		cloned := docxCloneStyleDef(st)
+		key := strings.ToLower(strings.TrimSpace(cloned.ID))
+		if key == "" {
+			continue
+		}
+		if idx, ok := existingIdx[key]; ok {
+			d.Styles[idx] = cloned
+		} else {
+			existingIdx[key] = len(d.Styles)
+			d.Styles = append(d.Styles, cloned)
+		}
+		for k := range d.modifiedStyles {
+			if strings.EqualFold(strings.TrimSpace(k), cloned.ID) {
+				delete(d.modifiedStyles, k)
+			}
+		}
+		d.modifiedStyles[cloned.ID] = true
+		for k := range d.deletedStyles {
+			if strings.EqualFold(strings.TrimSpace(k), cloned.ID) {
+				delete(d.deletedStyles, k)
+			}
+		}
+	}
+	if src.DocDefaults != nil {
+		dd := &WordDocDefaults{}
+		if src.DocDefaults.Paragraph != nil {
+			dd.Paragraph = docxCloneParagraph(src.DocDefaults.Paragraph)
+		}
+		if src.DocDefaults.Run != nil {
+			r := docxCloneRun(*src.DocDefaults.Run)
+			dd.Run = &r
+		}
+		d.DocDefaults = dd
+	}
+	if src.LatentStyles != nil {
+		ls := *src.LatentStyles
+		ls.RawXML = bytes.Clone(src.LatentStyles.RawXML)
+		if len(src.LatentStyles.Exceptions) > 0 {
+			ls.Exceptions = make([]WordLatentStyleException, len(src.LatentStyles.Exceptions))
+			for i, ex := range src.LatentStyles.Exceptions {
+				ec := ex
+				ec.Locked = docxCloneBoolPtr(ex.Locked)
+				ec.SemiHidden = docxCloneBoolPtr(ex.SemiHidden)
+				ec.UnhideWhenUsed = docxCloneBoolPtr(ex.UnhideWhenUsed)
+				ec.QuickFormat = docxCloneBoolPtr(ex.QuickFormat)
+				if ex.UIPriority != nil {
+					v := *ex.UIPriority
+					ec.UIPriority = &v
+				}
+				ls.Exceptions[i] = ec
+			}
+		}
+		d.LatentStyles = &ls
+	}
+	if src.Theme != nil {
+		d.Theme = docxCloneTheme(src.Theme)
+	}
+	d.origStylesHash = [32]byte{}
+	d.origDocDefaultsHash = [32]byte{}
+	d.origLatentHash = [32]byte{}
+	return nil
+}
+
+// AddSVG 向文档末尾追加包含原生SVG与PNG回退图的段落（按MS-ODRAWXML asvg:svgBlip规范同时嵌入）
+// 入参: svgData SVG矢量字节切片, widthPt 显示宽度pt（<=0按SVG默认尺寸）, heightPt 显示高度pt（<=0按SVG默认尺寸）
+// 返回: *WordParagraph 新追加的图像段落指针, error 参数或SVG解析错误
+func (d *WordDocument) AddSVG(svgData []byte, widthPt, heightPt float64) (*WordParagraph, error) {
+	if d == nil {
+		return nil, ErrNilArgument
+	}
+	im, err := docxBuildSVGImageFromBytes(svgData, widthPt, heightPt)
+	if err != nil {
+		return nil, err
+	}
+	sec := docxEnsureDocDefaultSection(d)
+	p := &WordParagraph{
+		Runs: []WordRun{{Image: im}},
+	}
+	sec.Blocks = append(sec.Blocks, WordBlock{Kind: "paragraph", Paragraph: p})
+	return p, nil
 }

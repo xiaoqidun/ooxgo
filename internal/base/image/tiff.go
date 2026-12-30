@@ -954,7 +954,7 @@ func initCCITTTables() {
 	})
 }
 
-// buildCCITTHuffTree 从码字规格列表构建紧凑CCITT霍夫曼二叉树并挂接全零EOL哨兵分支
+// buildCCITTHuffTree 从码字规格列表构建紧凑CCITT霍夫曼二叉树并挂接全零EOL结束标记分支
 // 入参: specs 码字与值规格切片, zeroPrefixLen 识别EOL/填充零所需连续零前缀长度
 // 返回: []ccittHuffNode 霍夫曼二叉树节点切片
 func buildCCITTHuffTree(specs []ccittCodeSpec, zeroPrefixLen int) []ccittHuffNode {
@@ -992,7 +992,7 @@ func buildCCITTHuffTree(specs []ccittCodeSpec, zeroPrefixLen int) []ccittHuffNod
 
 // decodeCCITTRun 从位流解码单个ITU-T T.4一维白或黑游程长度（自动累加Make-Up码）
 // 入参: br CCITT位流读取器, tree 白或黑霍夫曼解码树
-// 返回: int 解码得到的游程像素长度或EOL/EOF哨兵值, error 非法码字错误
+// 返回: int 解码得到的游程像素长度或EOL/EOF标记值, error 非法码字错误
 func decodeCCITTRun(br *ccittBitReader, tree []ccittHuffNode) (int, error) {
 	total := 0
 	for {
@@ -2416,8 +2416,8 @@ func (br *ccittBitReader) alignByte() {
 }
 
 // decodeSymbol 沿CCITT霍夫曼解码树读取单个符号，遇到连续零前缀时自动识别EOL或EOF
-// 入参: tree 霍夫曼解码树节点切片, zeroPrefixLen 触发EOL哨兵所需的连续零位数
-// 返回: int16 解码得到的符号值或EOL/EOF哨兵, error 非法码字错误
+// 入参: tree 霍夫曼解码树节点切片, zeroPrefixLen 触发EOL标记所需的连续零位数
+// 返回: int16 解码得到的符号值或EOL/EOF标记, error 非法码字错误
 func (br *ccittBitReader) decodeSymbol(tree []ccittHuffNode, zeroPrefixLen int) (int16, error) {
 	cur := 0
 	for {

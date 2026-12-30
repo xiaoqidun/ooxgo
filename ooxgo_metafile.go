@@ -1488,7 +1488,7 @@ func decompressMetafileGzipBudget(data []byte, budget *mfSurfaceBudget) ([]byte,
 	return raw, true
 }
 
-// expandMetafileCore 使用指定字体目录将EMF+/EMF/WMF矢量字节流展开为指定尺寸的统一SceneElement切片并物化轮廓
+// expandMetafileCore 使用指定字体目录将EMF+/EMF/WMF矢量字节流展开为指定尺寸的统一SceneElement切片并生成字形轮廓
 // 入参: data 图元原始字节流, width 目标绘制宽度pt, height 目标绘制高度pt, fonts 生效字体目录
 // 返回: []SceneElement 展开后的场景元素切片, bool 是否识别并展开成功
 func expandMetafileCore(data []byte, width, height float64, fonts *fontCatalog) ([]SceneElement, bool) {

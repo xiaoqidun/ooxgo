@@ -62,7 +62,7 @@ var (
 	chartAutoMarkers = [9]string{"circle", "square", "diamond", "triangle", "x", "star", "plus", "dash", "dot"}
 )
 
-// cxWorldGeoRegions 内置低多边形世界主要国家与大洲矢量轮廓表（经度[-180,180], 纬度[-60,85]）
+// cxWorldGeoRegions 内置低多边形世界主要国家与大洲矢量轮廓表（经度[-180,180]、纬度[-60,85]）
 var cxWorldGeoRegions = []cxGeoRegion{
 	{aliases: []string{"canada", "ca", "can", "加拿大"}, center: [2]float64{-106, 58}, rings: [][][2]float64{{{-141, 69}, {-125, 70}, {-95, 70}, {-79, 63}, {-64, 60}, {-56, 51}, {-66, 45}, {-75, 45}, {-83, 42}, {-95, 49}, {-123, 49}, {-133, 55}, {-141, 60}}}},
 	{aliases: []string{"usa", "us", "united states", "united states of america", "america", "美国"}, center: [2]float64{-98, 39}, rings: [][][2]float64{{{-124, 48}, {-95, 49}, {-83, 42}, {-75, 45}, {-67, 45}, {-75, 35}, {-81, 25}, {-97, 26}, {-105, 31}, {-117, 32}, {-124, 40}}, {{-166, 68}, {-141, 69}, {-141, 60}, {-152, 59}, {-162, 55}}}},
@@ -812,14 +812,14 @@ type chartNumPt struct {
 	valid bool
 }
 
-// chartRawStrPts 保存尚未物化的原始索引字符串数据点集合与声明总数
+// chartRawStrPts 保存尚未展开对齐的原始索引字符串数据点集合与声明总数
 type chartRawStrPts struct {
 	entries []chartStrPt
 	ptCount int64
 	present bool
 }
 
-// chartRawNumPts 保存尚未物化的原始索引数值数据点集合与声明总数
+// chartRawNumPts 保存尚未展开对齐的原始索引数值数据点集合与声明总数
 type chartRawNumPts struct {
 	entries []chartNumPt
 	ptCount int64
@@ -3684,7 +3684,7 @@ func scanChartTrendlineLabel(sc *xmlScanner) *chartTrendlineLabel {
 	return lbl
 }
 
-// scanChartCategoryDataRaw 扫描<c:cat>中的原始索引分类点集并延后与系列数值统一对齐物化
+// scanChartCategoryDataRaw 扫描<c:cat>中的原始索引分类点集并延后与系列数值统一对齐展开
 // 入参: sc XML流式扫描器, budget 单图剩余数据点预算指针
 // 返回: string 分类单元格公式, chartRawStrPts 单级分类原始点集, []chartRawStrPts 多级分类原始点集切片, chartRawNumPts 数值型分类原始点集, string 数字格式代码
 func scanChartCategoryDataRaw(sc *xmlScanner, budget *chartLimits) (string, chartRawStrPts, []chartRawStrPts, chartRawNumPts, string) {
@@ -3961,9 +3961,9 @@ func chartReservePointBudget(budget *chartLimits, add int) bool {
 	return true
 }
 
-// chartCalcDenseLen 计算稠密物化模式下单个点集应分配的目标槽位长度
+// chartCalcDenseLen 计算稠密展开模式下单个点集应分配的目标槽位长度
 // 入参: maxIdx 点集最大原始索引, ptCount 声明的点总数提示, maxPointIdx 当前生效点索引上限
-// 返回: int64 稠密物化长度
+// 返回: int64 稠密展开长度
 func chartCalcDenseLen(maxIdx, ptCount, maxPointIdx int64) int64 {
 	denseLen := maxIdx + 1
 	if ptCount > denseLen && ptCount <= maxPointIdx && (ptCount <= chartDenseSparseThreshold || ptCount <= denseLen*2) {
@@ -3974,7 +3974,7 @@ func chartCalcDenseLen(maxIdx, ptCount, maxPointIdx int64) int64 {
 
 // chartBuildAlignPlan 为共享同一索引空间的整组字符串与数值点集统一决定稠密或按原idx并集紧凑对齐策略
 // 入参: strSets 原始字符串点集列表, numSets 原始数值点集列表, budget 图表限额与预算控制指针
-// 返回: bool true表示全组统一按原idx稠密物化，false表示全组按unionIdxs统一紧凑对齐, map[int64]int 紧凑模式下原idx到目标下标映射, int 紧凑模式统一槽位数
+// 返回: bool true表示全组统一按原idx稠密展开，false表示全组按unionIdxs统一紧凑对齐, map[int64]int 紧凑模式下原idx到目标下标映射, int 紧凑模式统一槽位数
 func chartBuildAlignPlan(strSets []chartRawStrPts, numSets []chartRawNumPts, budget *chartLimits) (bool, map[int64]int, int) {
 	var maxIdx int64
 	hasAny := false
@@ -4071,9 +4071,9 @@ func chartBuildAlignPlan(strSets []chartRawStrPts, numSets []chartRawNumPts, bud
 	return false, idxToPos, len(unionIdxs)
 }
 
-// chartApplyStrPlan 按统一对齐计划将单个原始索引字符串点集物化为对齐切片
+// chartApplyStrPlan 按统一对齐计划将单个原始索引字符串点集展开为对齐切片
 // 入参: raw 原始索引字符串点集, dense 是否采用稠密模式, idxToPos 紧凑模式索引映射, compactLen 紧凑模式总长度, budget 图表限额与预算控制指针
-// 返回: []string 物化后的字符串切片
+// 返回: []string 展开后的字符串切片
 func chartApplyStrPlan(raw chartRawStrPts, dense bool, idxToPos map[int64]int, compactLen int, budget *chartLimits) []string {
 	if !raw.present {
 		return nil
@@ -4126,9 +4126,9 @@ func chartApplyStrPlan(raw chartRawStrPts, dense bool, idxToPos map[int64]int, c
 	return out
 }
 
-// chartApplyNumPlan 按统一对齐计划将单个原始索引数值点集物化为对齐浮点与有效掩码切片
+// chartApplyNumPlan 按统一对齐计划将单个原始索引数值点集展开为对齐浮点与有效掩码切片
 // 入参: raw 原始索引数值点集, dense 是否采用稠密模式, idxToPos 紧凑模式索引映射, compactLen 紧凑模式总长度, budget 图表限额与预算控制指针
-// 返回: []float64 物化后的数值切片, []bool 物化后的有效掩码切片
+// 返回: []float64 展开后的数值切片, []bool 展开后的有效掩码切片
 func chartApplyNumPlan(raw chartRawNumPts, dense bool, idxToPos map[int64]int, compactLen int, budget *chartLimits) ([]float64, []bool) {
 	if !raw.present {
 		return nil, nil
@@ -4185,8 +4185,8 @@ func chartApplyNumPlan(raw chartRawNumPts, dense bool, idxToPos map[int64]int, c
 	return vals, valid
 }
 
-// chartBuildMultiLvlCategories 将已按同一索引空间物化的多级分类切片规整为等长层级与展平展示标签
-// 入参: levels 各层级已物化字符串切片, budget 单图剩余数据点预算指针
+// chartBuildMultiLvlCategories 将已按同一索引空间对齐展开的多级分类切片规整为等长层级与展平展示标签
+// 入参: levels 各层级已对齐展开的字符串切片, budget 单图剩余数据点预算指针
 // 返回: []string 展平拼接后的单级分类切片, [][]string 归一化后的多级分类切片
 func chartBuildMultiLvlCategories(levels [][]string, budget *chartLimits) ([]string, [][]string) {
 	maxLen := 0
@@ -4226,7 +4226,7 @@ func chartBuildMultiLvlCategories(levels [][]string, budget *chartLimits) ([]str
 	return out, normLevels
 }
 
-// chartMaterializeSeriesGroup 对共享同一索引空间的系列切片与可选图级数据标签执行基于原始idx的统一对齐物化
+// chartMaterializeSeriesGroup 对共享同一索引空间的系列切片与可选图级数据标签执行基于原始idx的统一对齐展开
 // 入参: series 共享索引空间的系列指针切片, plotDLbls 关联的绘图级数据标签指针切片, budget 单图剩余数据点预算指针
 func chartMaterializeSeriesGroup(series []*chartSeries, plotDLbls []*chartDataLabels, budget *chartLimits) {
 	var strSets []chartRawStrPts
@@ -4355,7 +4355,7 @@ func chartMaterializeSeriesGroup(series []*chartSeries, plotDLbls []*chartDataLa
 	}
 }
 
-// chartMaterializeChartSpace 对整个标准图表空间内共享分类轴的系列与各散点气泡系列执行基于原idx的统一对齐物化
+// chartMaterializeChartSpace 对整个标准图表空间内共享分类轴的系列与各散点气泡系列执行基于原idx的统一对齐展开
 // 入参: cs 图表空间模型指针, budget 单图剩余数据点预算指针
 func chartMaterializeChartSpace(cs *chartSpace, budget *chartLimits) {
 	if cs == nil || len(cs.charts) == 0 {
@@ -14030,7 +14030,7 @@ func parseCXChartSpacePreprocessed(data []byte, lookup chartFormulaLookup, lim *
 	return cx
 }
 
-// chartMaterializeCXTables 对扩展图表空间内全部数据表按原始idx统一对齐物化分类层级与数值维度
+// chartMaterializeCXTables 对扩展图表空间内全部数据表按原始idx统一对齐展开分类层级与数值维度
 // 入参: cx 扩展图表空间模型指针, lookup 公式回退查询回调, budget 单图剩余数据点预算指针
 func chartMaterializeCXTables(cx *cxChartSpace, lookup chartFormulaLookup, budget *chartLimits) {
 	if cx == nil || len(cx.dataOrder) == 0 {

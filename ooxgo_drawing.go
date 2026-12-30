@@ -37,6 +37,12 @@ const (
 	dmlFillGroup
 )
 
+// DrawingML SVG扩展URI与命名空间常量
+const (
+	dmlSVGBlipExtURI = "{96DAC541-7B7A-43D3-8B79-37D633B846F1}"
+	dmlNSSVGBlip     = "http://schemas.microsoft.com/office/drawing/2016/SVG/main"
+)
+
 // 自定义几何路径指令类型枚举
 const (
 	dmlCmdMoveTo dmlGeomCmdKind = iota
@@ -122,6 +128,20 @@ const (
 	wmrPolyPolygon         uint16 = 0x0538
 	wmrRoundRect           uint16 = 0x061C
 )
+
+// dmlAllTextWarpPresets 列出ECMA-376全部标准prstTxWarp艺术字变形预设名（含textNoShape及40种变形）
+var dmlAllTextWarpPresets = []string{
+	"textNoShape", "textPlain", "textStop", "textTriangle", "textTriangleInverted",
+	"textChevron", "textChevronInverted", "textRingInside", "textRingOutside",
+	"textArchUp", "textArchDown", "textCircle", "textButton",
+	"textArchUpPour", "textArchDownPour", "textCirclePour", "textButtonPour",
+	"textCurveUp", "textCurveDown", "textCanUp", "textCanDown",
+	"textWave1", "textWave2", "textDoubleWave1", "textWave4",
+	"textInflate", "textDeflate", "textInflateBottom", "textDeflateBottom",
+	"textInflateTop", "textDeflateTop", "textDeflateInflate", "textDeflateInflateDeflate",
+	"textFadeRight", "textFadeLeft", "textFadeUp", "textFadeDown",
+	"textSlantUp", "textSlantDown", "textCascadeUp", "textCascadeDown",
+}
 
 // dmlFillKind 表示DrawingML填充类型枚举
 type dmlFillKind uint8
@@ -474,6 +494,28 @@ type dmlLightSource3D struct {
 	dir       [3]float64
 	color     [3]float64
 	intensity float64
+}
+
+// dmlCamera3D 保存解析后的统一三维相机旋转矩阵、透视与斜投影参数
+type dmlCamera3D struct {
+	rot      [9]float64
+	isPersp  bool
+	focalLen float64
+	zoom     float64
+	obliqueX float64
+	obliqueY float64
+	bdOffX   float64
+	bdOffY   float64
+	bdOffZ   float64
+	hasProj  bool
+}
+
+// dmlSubPoly3D 保存三维挤出与倒角网格展开后的单条轮廓多边形及内外孔洞属性
+type dmlSubPoly3D struct {
+	pts    []gfxgo.Point
+	closed bool
+	area2  float64
+	isHole bool
 }
 
 // dmlBackdrop3D 表示<a:backdrop>三维基准面锚点与法向定义
@@ -2430,6 +2472,19 @@ func appendDML3DXML(buf []byte, sc3 *Drawing3DScene, sp3 *Drawing3DShape) []byte
 	return buf
 }
 
+// appendSVGBlipExtXML 向DrawingML图像节点追加符合MS-ODRAWXML规范的asvg:svgBlip扩展XML片段
+// 入参: dst 目标字节切片, svgRelID SVG部件关系标识
+// 返回: []byte 追加后的字节切片
+func appendSVGBlipExtXML(dst []byte, svgRelID string) []byte {
+	if svgRelID == "" {
+		return dst
+	}
+	dst = append(dst, `<a:extLst><a:ext uri="`+dmlSVGBlipExtURI+`"><asvg:svgBlip xmlns:asvg="`+dmlNSSVGBlip+`" r:embed="`...)
+	dst = appendXMLEscaped(dst, svgRelID)
+	dst = append(dst, `"/></a:ext></a:extLst>`...)
+	return dst
+}
+
 // dmlHas3D 判断图形或文本是否启用了可见的三维挤出、倒角或轮廓效果
 // 入参: sp3 三维形状配置
 // 返回: bool 是否包含可见三维几何效果
@@ -2547,7 +2602,7 @@ func dmlExtractPaintBaseColor(p ScenePaint) gfxgo.Color {
 	return gfxgo.Color{R: 0.45, G: 0.55, B: 0.72, A: 1}
 }
 
-// dmlResolve3DRotAngles 从三维相机旋转角或预设名推导经纬旋角（单位度）及是否存在三维倾斜
+// dmlResolve3DRotAngles 从三维相机旋转角或全部ECMA-376标准预设名推导经纬旋角（单位度）及是否存在三维倾斜
 // 入参: scene3d 三维相机配置
 // 返回: lat 俯仰角(度), lon 偏航角(度), rev 滚转角(度), hasTilt 是否存在可见三维倾斜
 func dmlResolve3DRotAngles(scene3d dmlScene3D) (float64, float64, float64, bool) {
@@ -2568,36 +2623,183 @@ func dmlResolve3DRotAngles(scene3d dmlScene3D) (float64, float64, float64, bool)
 		return lat, lon, rev, math.Abs(lat) > 0.1 || math.Abs(lon) > 0.1 || math.Abs(rev) > 0.1
 	}
 	low := strings.ToLower(strings.TrimSpace(scene3d.Camera))
-	switch {
-	case strings.Contains(low, "isometrictopup"):
-		return 35.0, 35.0, 0, true
-	case strings.Contains(low, "isometricbottomdown"):
-		return -35.0, 35.0, 0, true
-	case strings.Contains(low, "isometricleftdown"):
-		return 24.0, -32.0, 0, true
-	case strings.Contains(low, "isometricrightup"):
-		return -24.0, 32.0, 0, true
-	case strings.Contains(low, "perspectiveheroic") || strings.Contains(low, "perspectivebelow"):
-		return -24.0, 14.0, 0, true
-	case strings.Contains(low, "perspectiveabove") || strings.Contains(low, "perspectiverelaxed"):
-		return 26.0, 12.0, 0, true
-	case strings.Contains(low, "perspectiveleft") || strings.Contains(low, "perspectiveturnedleft"):
-		return 8.0, -28.0, 0, true
-	case strings.Contains(low, "perspectiveright") || strings.Contains(low, "perspectiveturnedright"):
-		return 8.0, 28.0, 0, true
-	case strings.Contains(low, "perspectivefront") || strings.Contains(low, "perspective"):
-		return 12.0, 14.0, 0, true
-	case strings.Contains(low, "obliquetopleft"):
-		return -18.0, -18.0, 0, true
-	case strings.Contains(low, "obliquetopright"):
-		return -18.0, 18.0, 0, true
-	case strings.Contains(low, "obliquebottomleft"):
-		return 18.0, -18.0, 0, true
-	case strings.Contains(low, "obliquebottomright"):
-		return 18.0, 18.0, 0, true
-	default:
+	switch low {
+	case "", "orthographicfront", "legacyobliquefront", "legacyperspectivefront":
 		return 0, 0, 0, false
+	case "isometrictopup":
+		return 35.264, 45.0, 0, true
+	case "isometrictopdown":
+		return 35.264, -45.0, 0, true
+	case "isometricbottomup":
+		return -35.264, 45.0, 0, true
+	case "isometricbottomdown":
+		return -35.264, -45.0, 0, true
+	case "isometricleftup":
+		return -24.0, -35.0, 0, true
+	case "isometricleftdown":
+		return 24.0, -35.0, 0, true
+	case "isometricrightup":
+		return -24.0, 35.0, 0, true
+	case "isometricrightdown":
+		return 24.0, 35.0, 0, true
+	case "isometricoffaxis1left":
+		return 18.0, -30.0, 0, true
+	case "isometricoffaxis1right":
+		return 18.0, 30.0, 0, true
+	case "isometricoffaxis1top":
+		return 38.0, 22.0, 0, true
+	case "isometricoffaxis2left":
+		return -18.0, -30.0, 0, true
+	case "isometricoffaxis2right":
+		return -18.0, 30.0, 0, true
+	case "isometricoffaxis2top":
+		return 38.0, -22.0, 0, true
+	case "isometricoffaxis3left":
+		return 26.0, -42.0, 0, true
+	case "isometricoffaxis3right":
+		return 26.0, 42.0, 0, true
+	case "isometricoffaxis3bottom":
+		return -38.0, 22.0, 0, true
+	case "isometricoffaxis4left":
+		return -26.0, -42.0, 0, true
+	case "isometricoffaxis4right":
+		return -26.0, 42.0, 0, true
+	case "isometricoffaxis4bottom":
+		return -38.0, -22.0, 0, true
+	case "obliquetopleft", "legacyobliquetopleft":
+		return -14.0, -14.0, 0, true
+	case "obliquetop", "legacyobliquetop":
+		return -18.0, 0, 0, true
+	case "obliquetopright", "legacyobliquetopright":
+		return -14.0, 14.0, 0, true
+	case "obliqueleft", "legacyobliqueleft":
+		return 0, -18.0, 0, true
+	case "obliqueright", "legacyobliqueright":
+		return 0, 18.0, 0, true
+	case "obliquebottomleft", "legacyobliquebottomleft":
+		return 14.0, -14.0, 0, true
+	case "obliquebottom", "legacyobliquebottom":
+		return 18.0, 0, 0, true
+	case "obliquebottomright", "legacyobliquebottomright":
+		return 14.0, 14.0, 0, true
+	case "perspectivefront":
+		return 10.0, 12.0, 0, true
+	case "perspectiveleft", "legacyperspectiveleft":
+		return 6.0, -26.0, 0, true
+	case "perspectiveright", "legacyperspectiveright":
+		return 6.0, 26.0, 0, true
+	case "perspectiveabove", "legacyperspectivetop":
+		return 24.0, 0, 0, true
+	case "perspectivebelow", "legacyperspectivebottom":
+		return -24.0, 0, 0, true
+	case "perspectiveaboveleftfacing", "legacyperspectivetopleft":
+		return 22.0, -24.0, 0, true
+	case "perspectiveaboverightfacing", "legacyperspectivetopright":
+		return 22.0, 24.0, 0, true
+	case "perspectivecontrastingleftfacing":
+		return 14.0, -34.0, 0, true
+	case "perspectivecontrastingrightfacing":
+		return 14.0, 34.0, 0, true
+	case "perspectiveheroicleftfacing", "legacyperspectivebottomleft":
+		return -20.0, -28.0, 0, true
+	case "perspectiveheroicrightfacing", "legacyperspectivebottomright":
+		return -20.0, 28.0, 0, true
+	case "perspectiveheroicextremeleftfacing":
+		return -28.0, -40.0, 0, true
+	case "perspectiveheroicextremerightfacing":
+		return -28.0, 40.0, 0, true
+	case "perspectiverelaxed":
+		return 30.0, 0, 0, true
+	case "perspectiverelaxedmoderately":
+		return 18.0, 0, 0, true
+	default:
+		switch {
+		case strings.Contains(low, "isometric"):
+			return 28.0, 32.0, 0, true
+		case strings.Contains(low, "perspective"):
+			return 12.0, 14.0, 0, true
+		case strings.Contains(low, "oblique"):
+			return 14.0, 14.0, 0, true
+		default:
+			return 0, 0, 0, false
+		}
 	}
+}
+
+// dmlResolve3DObliqueSkew 解析斜投影相机沿Z轴的二维斜切因子
+// 入参: camera 三维相机预设名
+// 返回: float64 X斜切因子, float64 Y斜切因子
+func dmlResolve3DObliqueSkew(camera string) (float64, float64) {
+	low := strings.ToLower(strings.TrimSpace(camera))
+	if !strings.Contains(low, "oblique") || low == "legacyobliquefront" {
+		return 0, 0
+	}
+	sx, sy := 0.0, 0.0
+	if strings.Contains(low, "left") {
+		sx = -0.35
+	} else if strings.Contains(low, "right") {
+		sx = 0.35
+	}
+	if strings.Contains(low, "top") {
+		sy = -0.35
+	} else if strings.Contains(low, "bottom") {
+		sy = 0.35
+	}
+	return sx, sy
+}
+
+// dmlResolveCamera3D 综合scene3d相机预设、欧拉角、视场角fov、斜投影、缩放与backdrop构建统一三维投影相机
+// 入参: scene3d 三维相机配置, refBounds 参考二维包围盒
+// 返回: dmlCamera3D 统一三维相机参数
+func dmlResolveCamera3D(scene3d dmlScene3D, refBounds gfxgo.Rect) dmlCamera3D {
+	latDeg, lonDeg, revDeg, _ := dmlResolve3DRotAngles(scene3d)
+	bdOffX, bdOffY, bdOffZ, bdLat, bdLon := dmlResolve3DBackdropAdjust(scene3d.Backdrop)
+	rot := dmlBuild3DRotMatrix(latDeg+bdLat, lonDeg+bdLon, revDeg)
+	lowCam := strings.ToLower(strings.TrimSpace(scene3d.Camera))
+	isPersp := strings.Contains(lowCam, "perspective") || scene3d.FOV > 0
+	maxDim := math.Max(refBounds.Width(), refBounds.Height())
+	focalLen := dmlResolve3DFocalLen(scene3d, maxDim)
+	zoom := dmlResolve3DZoom(scene3d)
+	obX, obY := dmlResolve3DObliqueSkew(scene3d.Camera)
+	if scene3d.HasRot {
+		obX, obY = 0, 0
+	}
+	return dmlCamera3D{
+		rot:      rot,
+		isPersp:  isPersp,
+		focalLen: focalLen,
+		zoom:     zoom,
+		obliqueX: obX,
+		obliqueY: obY,
+		bdOffX:   bdOffX,
+		bdOffY:   bdOffY,
+		bdOffZ:   bdOffZ,
+		hasProj:  dmlScene3DHasProj(scene3d),
+	}
+}
+
+// dmlProject3DPointCam 使用统一三维相机矩阵（正交/斜投影/透视fov与zoom/backdrop）将三维点投影至二维平面
+// 入参: pt 局部平面坐标, z 深度坐标(前表面0，背面为负), center 旋转中心, cam 统一三维相机参数
+// 返回: gfxgo.Point 投影后的二维点坐标, float64 视图空间Z深度值
+func dmlProject3DPointCam(pt gfxgo.Point, z float64, center gfxgo.Point, cam dmlCamera3D) (gfxgo.Point, float64) {
+	ux := pt.X - center.X
+	uy := pt.Y - center.Y
+	effZ := z + cam.bdOffZ*0.15
+	rx := cam.rot[0]*ux + cam.rot[1]*uy + cam.rot[2]*effZ + cam.obliqueX*effZ
+	ry := cam.rot[3]*ux + cam.rot[4]*uy + cam.rot[5]*effZ + cam.obliqueY*effZ
+	rz := cam.rot[6]*ux + cam.rot[7]*uy + cam.rot[8]*effZ
+	s := 1.0
+	if cam.isPersp && cam.focalLen > 1.0 {
+		denom := cam.focalLen - rz
+		if denom < cam.focalLen*0.25 {
+			denom = cam.focalLen * 0.25
+		}
+		s = cam.focalLen / denom
+	}
+	if cam.zoom > 0 && math.Abs(cam.zoom-1.0) > 1e-6 {
+		s *= cam.zoom
+	}
+	return gfxgo.Pt(center.X+rx*s+cam.bdOffX*0.1, center.Y+ry*s+cam.bdOffY*0.1), rz
 }
 
 // dmlBuild3DRotMatrix 按ECMA-376 lat/lon/rev欧拉角构建3x3行主序三维旋转矩阵
@@ -2757,7 +2959,7 @@ func dmlResolve3DLightRig(rig, dir string, hasRot bool, lat, lon, rev float64) (
 			{dir: keyDir, color: [3]float64{1.0, 0.78, 0.64}, intensity: 0.96},
 			{dir: fillDir, color: [3]float64{0.82, 0.84, 0.98}, intensity: 0.34},
 		}
-	case "balanced":
+	case "balanced", "legacynormal1", "legacynormal2", "legacynormal3", "legacynormal4":
 		ambient = 0.34
 		lights = []dmlLightSource3D{
 			{dir: keyDir, color: [3]float64{1.0, 1.0, 1.0}, intensity: 0.80},
@@ -2778,33 +2980,46 @@ func dmlResolve3DLightRig(rig, dir string, hasRot bool, lat, lon, rev float64) (
 	return ambient, lights
 }
 
-// dmlShade3DBlinnPhong 使用多光源Blinn-Phong光照模型按表面法向、视线方向与材质属性连续着色
+// dmlShade3DBlinnPhong 使用多光源Blinn-Phong光照模型按表面法向、视线方向与材质环境光/漫反射/高光指数参数连续着色
 // 入参: base 基准材质色, normal 归一化三维表面法向, viewDir 归一化视线方向, ambient 环境光系数, lights 多光源列表, material 材质预设名
 // 返回: gfxgo.Color 连续光照着色后的颜色
 func dmlShade3DBlinnPhong(base gfxgo.Color, normal, viewDir [3]float64, ambient float64, lights []dmlLightSource3D, material string) gfxgo.Color {
-	kd, ks, shininess, metallic := 0.82, 0.24, 24.0, 0.0
+	ambMul, kd, ks, shininess, metallic := 1.0, 0.82, 0.24, 24.0, 0.0
+	tintR, tintG, tintB := 1.0, 1.0, 1.0
+	edgeMode := 0
 	switch strings.ToLower(strings.TrimSpace(material)) {
 	case "metal", "legacymetal":
-		kd, ks, shininess, metallic = 0.58, 0.72, 42.0, 0.75
+		ambMul, kd, ks, shininess, metallic = 0.72, 0.52, 0.82, 48.0, 0.80
 	case "softmetal":
-		kd, ks, shininess, metallic = 0.68, 0.56, 20.0, 0.55
+		ambMul, kd, ks, shininess, metallic = 0.84, 0.66, 0.58, 22.0, 0.55
 	case "plastic", "legacyplastic":
-		kd, ks, shininess, metallic = 0.84, 0.42, 36.0, 0.05
-	case "matte", "warmmatte", "powder", "legacymatte":
-		kd, ks, shininess, metallic = 0.90, 0.06, 8.0, 0.0
-	case "clear", "translucentpowder":
-		kd, ks, shininess, metallic = 0.62, 0.65, 64.0, 0.0
+		ambMul, kd, ks, shininess, metallic = 0.96, 0.84, 0.46, 38.0, 0.04
+	case "matte", "legacymatte":
+		ambMul, kd, ks, shininess, metallic = 1.0, 0.92, 0.04, 6.0, 0.0
+	case "warmmatte":
+		ambMul, kd, ks, shininess, metallic = 1.08, 0.92, 0.05, 8.0, 0.0
+		tintR, tintG, tintB = 1.05, 1.01, 0.94
+	case "powder":
+		ambMul, kd, ks, shininess, metallic = 1.14, 0.88, 0.08, 10.0, 0.0
+	case "translucentpowder":
+		ambMul, kd, ks, shininess, metallic = 1.24, 0.70, 0.28, 14.0, 0.0
+		edgeMode = 2
+	case "clear":
+		ambMul, kd, ks, shininess, metallic = 0.85, 0.55, 0.75, 72.0, 0.0
 	case "dkedge", "darkedge":
-		kd, ks, shininess, metallic = 0.76, 0.18, 16.0, 0.0
+		ambMul, kd, ks, shininess, metallic = 0.88, 0.78, 0.20, 18.0, 0.0
+		edgeMode = 1
 	case "softedge":
-		kd, ks, shininess, metallic = 0.88, 0.16, 12.0, 0.0
+		ambMul, kd, ks, shininess, metallic = 1.08, 0.88, 0.14, 10.0, 0.0
+		edgeMode = 2
 	case "flat":
 		return base
 	}
-	br, bg, bb := float64(base.R), float64(base.G), float64(base.B)
-	outR := br * ambient
-	outG := bg * ambient
-	outB := bb * ambient
+	br, bg, bb := clamp01(float64(base.R)*tintR), clamp01(float64(base.G)*tintG), clamp01(float64(base.B)*tintB)
+	effAmb := ambient * ambMul
+	outR := br * effAmb
+	outG := bg * effAmb
+	outB := bb * effAmb
 	specR := (1.0 - metallic) + metallic*br
 	specG := (1.0 - metallic) + metallic*bg
 	specB := (1.0 - metallic) + metallic*bb
@@ -2828,12 +3043,18 @@ func dmlShade3DBlinnPhong(base gfxgo.Color, normal, viewDir [3]float64, ambient 
 			}
 		}
 	}
-	if strings.EqualFold(material, "dkedge") || strings.EqualFold(material, "darkedge") {
+	if edgeMode == 1 {
 		ndotv := math.Abs(normal[0]*viewDir[0] + normal[1]*viewDir[1] + normal[2]*viewDir[2])
-		rim := 0.55 + 0.45*ndotv
+		rim := 0.42 + 0.58*ndotv
 		outR *= rim
 		outG *= rim
 		outB *= rim
+	} else if edgeMode == 2 {
+		ndotv := math.Abs(normal[0]*viewDir[0] + normal[1]*viewDir[1] + normal[2]*viewDir[2])
+		lift := 0.16 * (1.0 - ndotv)
+		outR += (1.0 - outR) * lift
+		outG += (1.0 - outG) * lift
+		outB += (1.0 - outB) * lift
 	}
 	return gfxgo.Color{
 		R: float32(clamp01(outR)),
@@ -2905,7 +3126,7 @@ func dmlBevelProfile(preset string, t float64) (float64, float64, gfxgo.LineJoin
 	}
 }
 
-// dmlScene3DHasProj 判断三维相机配置是否包含需执行前表面三维投影的有效旋转倾斜、缩放或基准面配置
+// dmlScene3DHasProj 判断三维相机配置是否包含需执行前表面三维投影的有效旋转倾斜、斜切、透视、缩放或基准面配置
 // 入参: scene3d 三维相机配置
 // 返回: bool 是否启用三维投影
 func dmlScene3DHasProj(scene3d dmlScene3D) bool {
@@ -2914,6 +3135,12 @@ func dmlScene3DHasProj(scene3d dmlScene3D) bool {
 	}
 	latDeg, lonDeg, revDeg, hasTilt := dmlResolve3DRotAngles(scene3d)
 	if hasTilt && (math.Abs(latDeg) > 0.5 || math.Abs(lonDeg) > 0.5 || math.Abs(revDeg) > 0.5) {
+		return true
+	}
+	if ox, oy := dmlResolve3DObliqueSkew(scene3d.Camera); math.Abs(ox) > 1e-3 || math.Abs(oy) > 1e-3 {
+		return true
+	}
+	if scene3d.FOV > 0 {
 		return true
 	}
 	if scene3d.Backdrop.Has {
@@ -2936,32 +3163,25 @@ func dmlProject3DPointZoom(pt gfxgo.Point, z float64, center gfxgo.Point, rot [9
 	return p, rz
 }
 
-// dmlProject3DFrontPathWithZ 按指定前表面Z抬升、相机参数与backdrop基准面将二维主体前表面路径投影到三维视图平面
+// dmlProject3DFrontPathWithZ 按指定前表面Z抬升、统一相机矩阵与backdrop基准面将二维主体前表面路径投影到三维视图平面
 // 入参: path 原始二维路径, scene3d 三维相机配置, zFront 前表面Z坐标偏移pt, refBounds 共享旋转中心与视距参考包围盒
 // 返回: gfxgo.Path 投影后的前表面路径（无三维投影时原样返回）
 func dmlProject3DFrontPathWithZ(path gfxgo.Path, scene3d dmlScene3D, zFront float64, refBounds gfxgo.Rect) gfxgo.Path {
 	if path.Empty() || !dmlScene3DHasProj(scene3d) {
 		return path
 	}
-	latDeg, lonDeg, revDeg, _ := dmlResolve3DRotAngles(scene3d)
-	bdOffX, bdOffY, bdOffZ, bdLat, bdLon := dmlResolve3DBackdropAdjust(scene3d.Backdrop)
-	rot := dmlBuild3DRotMatrix(latDeg+bdLat, lonDeg+bdLon, revDeg)
-	isPersp := strings.Contains(strings.ToLower(scene3d.Camera), "perspective") || scene3d.FOV > 0
-	maxDim := math.Max(refBounds.Width(), refBounds.Height())
-	focalLen := dmlResolve3DFocalLen(scene3d, maxDim)
-	zoom := dmlResolve3DZoom(scene3d)
+	cam := dmlResolveCamera3D(scene3d, refBounds)
 	flat := path.Flatten(0.75)
 	center := refBounds.Center()
-	effZ := zFront + bdOffZ*0.15
 	var pb gfxgo.PathBuilder
 	for seg := range flat.Segments() {
 		switch seg.Verb {
 		case gfxgo.VerbMove:
-			p, _ := dmlProject3DPointZoom(seg.P0, effZ, center, rot, isPersp, focalLen, zoom)
-			pb.MoveTo(gfxgo.Pt(p.X+bdOffX*0.1, p.Y+bdOffY*0.1))
+			p, _ := dmlProject3DPointCam(seg.P0, zFront, center, cam)
+			pb.MoveTo(p)
 		case gfxgo.VerbLine:
-			p, _ := dmlProject3DPointZoom(seg.P0, effZ, center, rot, isPersp, focalLen, zoom)
-			pb.LineTo(gfxgo.Pt(p.X+bdOffX*0.1, p.Y+bdOffY*0.1))
+			p, _ := dmlProject3DPointCam(seg.P0, zFront, center, cam)
+			pb.LineTo(p)
 		case gfxgo.VerbClose:
 			pb.Close()
 		}
@@ -2983,15 +3203,8 @@ func dmlProject3DQuadMatrix(bounds gfxgo.Rect, scene3d dmlScene3D, zFront float6
 	if bounds.Empty() || !dmlScene3DHasProj(scene3d) {
 		return gfxgo.Identity(), false
 	}
-	latDeg, lonDeg, revDeg, _ := dmlResolve3DRotAngles(scene3d)
-	bdOffX, bdOffY, bdOffZ, bdLat, bdLon := dmlResolve3DBackdropAdjust(scene3d.Backdrop)
-	rot := dmlBuild3DRotMatrix(latDeg+bdLat, lonDeg+bdLon, revDeg)
-	isPersp := strings.Contains(strings.ToLower(scene3d.Camera), "perspective") || scene3d.FOV > 0
-	maxDim := math.Max(bounds.Width(), bounds.Height())
-	focalLen := dmlResolve3DFocalLen(scene3d, maxDim)
-	zoom := dmlResolve3DZoom(scene3d)
+	cam := dmlResolveCamera3D(scene3d, bounds)
 	center := bounds.Center()
-	effZ := zFront + bdOffZ*0.15
 	src := [4]gfxgo.Point{
 		bounds.Min,
 		gfxgo.Pt(bounds.Max.X, bounds.Min.Y),
@@ -3000,8 +3213,7 @@ func dmlProject3DQuadMatrix(bounds gfxgo.Rect, scene3d dmlScene3D, zFront float6
 	}
 	var dst [4]gfxgo.Point
 	for i := 0; i < 4; i++ {
-		p, _ := dmlProject3DPointZoom(src[i], effZ, center, rot, isPersp, focalLen, zoom)
-		dst[i] = gfxgo.Pt(p.X+bdOffX*0.1, p.Y+bdOffY*0.1)
+		dst[i], _ = dmlProject3DPointCam(src[i], zFront, center, cam)
 	}
 	return gfxgo.QuadToQuad(src, dst)
 }
@@ -3029,20 +3241,296 @@ func dmlPointInPoly2D(pt gfxgo.Point, poly []gfxgo.Point) bool {
 	return inside
 }
 
-// dmlBuild3DExtrusionElements 为任意形状或艺术字轮廓按scene3d相机旋转、backdrop基准面、多光源Blinn-Phong光照、12种倒角截面曲线与凹形镂空细化深度排序合成三维元素
+// dmlFlattenPolysWithHoles 将展平后的二维路径分解为带绕向面积与孔洞标记的子多边形切片
+// 入参: flat 已展平的矢量路径
+// 返回: []dmlSubPoly3D 子多边形切片
+func dmlFlattenPolysWithHoles(flat gfxgo.Path) []dmlSubPoly3D {
+	var polys []dmlSubPoly3D
+	var curPts []gfxgo.Point
+	pushPoly := func(closed bool) {
+		if len(curPts) < 2 {
+			curPts = curPts[:0]
+			return
+		}
+		if closed && len(curPts) > 2 && curPts[0].Dist(curPts[len(curPts)-1]) <= 1e-4 {
+			curPts = curPts[:len(curPts)-1]
+		}
+		if len(curPts) < 2 {
+			curPts = curPts[:0]
+			return
+		}
+		cp := make([]gfxgo.Point, len(curPts))
+		copy(cp, curPts)
+		area2 := 0.0
+		n := len(cp)
+		for i := 0; i < n; i++ {
+			j := (i + 1) % n
+			area2 += cp[i].X*cp[j].Y - cp[j].X*cp[i].Y
+		}
+		polys = append(polys, dmlSubPoly3D{pts: cp, closed: closed, area2: area2})
+		curPts = curPts[:0]
+	}
+	for seg := range flat.Segments() {
+		switch seg.Verb {
+		case gfxgo.VerbMove:
+			pushPoly(false)
+			curPts = append(curPts, seg.P0)
+		case gfxgo.VerbLine:
+			if len(curPts) == 0 || curPts[len(curPts)-1].Dist(seg.P0) > 1e-4 {
+				curPts = append(curPts, seg.P0)
+			}
+		case gfxgo.VerbClose:
+			pushPoly(true)
+		}
+	}
+	pushPoly(false)
+	for i := range polys {
+		if !polys[i].closed || len(polys[i].pts) < 3 {
+			continue
+		}
+		testPt := polys[i].pts[0]
+		nest := 0
+		for j := range polys {
+			if i == j || !polys[j].closed || len(polys[j].pts) < 3 {
+				continue
+			}
+			if math.Abs(polys[j].area2) > math.Abs(polys[i].area2) && dmlPointInPoly2D(testPt, polys[j].pts) {
+				nest++
+			}
+		}
+		polys[i].isHole = (nest & 1) == 1
+	}
+	return polys
+}
+
+// dmlComputePolyInwardDirs 计算多边形每个顶点的限幅斜接内缩单位方向向量
+// 入参: pts 顶点切片, closed 是否闭合, outSign 外法线方向符号
+// 返回: []gfxgo.Point 与顶点一一对应的内缩偏移方向向量
+func dmlComputePolyInwardDirs(pts []gfxgo.Point, closed bool, outSign float64) []gfxgo.Point {
+	n := len(pts)
+	dirs := make([]gfxgo.Point, n)
+	if n < 2 {
+		return dirs
+	}
+	edgeInNormal := func(a, b gfxgo.Point) (gfxgo.Point, bool) {
+		e := b.Sub(a)
+		l := math.Hypot(e.X, e.Y)
+		if l <= 1e-6 {
+			return gfxgo.Point{}, false
+		}
+		return gfxgo.Pt(-e.Y*outSign/l, e.X*outSign/l), true
+	}
+	for i := 0; i < n; i++ {
+		var nPrev, nNext gfxgo.Point
+		hasPrev, hasNext := false, false
+		if i > 0 {
+			nPrev, hasPrev = edgeInNormal(pts[i-1], pts[i])
+		} else if closed {
+			nPrev, hasPrev = edgeInNormal(pts[n-1], pts[0])
+		}
+		if i+1 < n {
+			nNext, hasNext = edgeInNormal(pts[i], pts[i+1])
+		} else if closed {
+			nNext, hasNext = edgeInNormal(pts[n-1], pts[0])
+		}
+		if hasPrev && hasNext {
+			bx, by := nPrev.X+nNext.X, nPrev.Y+nNext.Y
+			bl := math.Hypot(bx, by)
+			if bl > 1e-5 {
+				ux, uy := bx/bl, by/bl
+				denom := ux*nNext.X + uy*nNext.Y
+				if denom < 0.45 {
+					denom = 0.45
+				}
+				scale := math.Min(1.0/denom, 2.0)
+				dirs[i] = gfxgo.Pt(ux*scale, uy*scale)
+			} else {
+				dirs[i] = nNext
+			}
+		} else if hasNext {
+			dirs[i] = nNext
+		} else if hasPrev {
+			dirs[i] = nPrev
+		}
+	}
+	return dirs
+}
+
+// dmlBuild3DBevelRings 按bevelT/bevelB剖面曲线分层生成多级内缩三维斜角环带网格并逐面执行Blinn-Phong光照与Z深度排序
+// 入参: polys 轮廓多边形切片, bevel 倒角规格, isTop 是否顶面倒角, zBase 基准Z坐标, minDim 图形最小边长, baseCol 基准色, center 旋转中心, cam 统一三维相机, use3DProj 是否启用三维相机投影, backOff 无旋转时的背面平移偏移, perspScale 无旋转透视缩放, viewDir 默认视线方向, ambient 环境光系数, lights 多光源列表, material 材质预设名, mat 目标仿射矩阵
+// 返回: []SceneElement 深度排序并按色合批后的倒角环带场景元素切片
+func dmlBuild3DBevelRings(polys []dmlSubPoly3D, bevel dmlBevel3D, isTop bool, zBase, minDim float64, baseCol gfxgo.Color, center gfxgo.Point, cam dmlCamera3D, use3DProj bool, backOff gfxgo.Point, perspScale float64, viewDir [3]float64, ambient float64, lights []dmlLightSource3D, material string, mat gfxgo.Matrix) []SceneElement {
+	if !bevel.Has || (bevel.W <= 0.1 && bevel.H <= 0.1) || minDim <= 1.0 || len(polys) == 0 {
+		return nil
+	}
+	bw := bevel.W
+	bh := bevel.H
+	if bw <= 0.1 {
+		bw = bh
+	}
+	if bh <= 0.1 {
+		bh = bw
+	}
+	maxInset := math.Max(minDim*0.38, 1.0)
+	if bw > maxInset {
+		scale := maxInset / bw
+		bw = maxInset
+		bh *= scale
+	}
+	hRatio := math.Max(0.25, math.Min(3.0, bh/math.Max(bw, 0.1)))
+	ringCount := 6
+	switch strings.ToLower(strings.TrimSpace(bevel.Preset)) {
+	case "riblet", "artdeco", "cross", "divot":
+		ringCount = 8
+	}
+	zSign := 1.0
+	if !isTop {
+		zSign = -1.0
+	}
+	projectPt := func(pt gfxgo.Point, z float64) (gfxgo.Point, float64) {
+		if use3DProj {
+			return dmlProject3DPointCam(pt, z, center, cam)
+		}
+		if isTop {
+			return pt, z
+		}
+		if perspScale == 1.0 {
+			return pt.Add(backOff), z
+		}
+		return gfxgo.Pt(center.X+(pt.X-center.X)*perspScale+backOff.X, center.Y+(pt.Y-center.Y)*perspScale+backOff.Y), z
+	}
+	type bevelQuad struct {
+		pts   [4]gfxgo.Point
+		avgZ  float64
+		maxZ  float64
+		color gfxgo.Color
+		key   uint32
+	}
+	var quads []bevelQuad
+	for _, poly := range polys {
+		if !poly.closed || len(poly.pts) < 3 {
+			continue
+		}
+		n := len(poly.pts)
+		outSign := 1.0
+		if poly.area2 < 0 {
+			outSign = -1.0
+		}
+		if poly.isHole {
+			outSign = -outSign
+		}
+		inDirs := dmlComputePolyInwardDirs(poly.pts, true, outSign)
+		polyB := gfxgo.Rect{Min: poly.pts[0], Max: poly.pts[0]}
+		for i := 1; i < n; i++ {
+			polyB = polyB.Union(gfxgo.Rect{Min: poly.pts[i], Max: poly.pts[i]})
+		}
+		localInsetCap := math.Min(bw, math.Max(math.Min(polyB.Width(), polyB.Height())*0.36, 0.5))
+		for ring := 0; ring < ringCount; ring++ {
+			t0 := float64(ring) / float64(ringCount)
+			t1 := float64(ring+1) / float64(ringCount)
+			tMid := 0.5 * (t0 + t1)
+			h0, _, _ := dmlBevelProfile(bevel.Preset, t0)
+			h1, _, _ := dmlBevelProfile(bevel.Preset, t1)
+			_, slope, _ := dmlBevelProfile(bevel.Preset, tMid)
+			effSlope := slope * hRatio
+			in0 := t0 * localInsetCap
+			in1 := t1 * localInsetCap
+			z0 := zBase + zSign*bh*h0
+			z1 := zBase + zSign*bh*h1
+			for i := 0; i < n; i++ {
+				j := (i + 1) % n
+				a0 := poly.pts[i]
+				b0 := poly.pts[j]
+				edge := b0.Sub(a0)
+				eLen := math.Hypot(edge.X, edge.Y)
+				if eLen <= 1e-4 {
+					continue
+				}
+				n2 := gfxgo.Pt(edge.Y*outSign/eLen, -edge.X*outSign/eLen)
+				lnx := n2.X * effSlope
+				lny := n2.Y * effSlope
+				lnz := zSign
+				wnx := cam.rot[0]*lnx + cam.rot[1]*lny + cam.rot[2]*lnz
+				wny := cam.rot[3]*lnx + cam.rot[4]*lny + cam.rot[5]*lnz
+				wnz := cam.rot[6]*lnx + cam.rot[7]*lny + cam.rot[8]*lnz
+				n3 := dmlNormalize3DVec(wnx, wny, wnz)
+				pOutA := gfxgo.Pt(a0.X+inDirs[i].X*in0, a0.Y+inDirs[i].Y*in0)
+				pOutB := gfxgo.Pt(b0.X+inDirs[j].X*in0, b0.Y+inDirs[j].Y*in0)
+				pInB := gfxgo.Pt(b0.X+inDirs[j].X*in1, b0.Y+inDirs[j].Y*in1)
+				pInA := gfxgo.Pt(a0.X+inDirs[i].X*in1, a0.Y+inDirs[i].Y*in1)
+				q0, qz0 := projectPt(pOutA, z0)
+				q1, qz1 := projectPt(pOutB, z0)
+				q2, qz2 := projectPt(pInB, z1)
+				q3, qz3 := projectPt(pInA, z1)
+				vLocal := viewDir
+				if cam.isPersp && use3DProj {
+					midX := 0.25*(pOutA.X+pOutB.X+pInB.X+pInA.X) - center.X
+					midY := 0.25*(pOutA.Y+pOutB.Y+pInB.Y+pInA.Y) - center.Y
+					midZ := 0.5*(z0+z1) + cam.bdOffZ*0.15
+					rx := cam.rot[0]*midX + cam.rot[1]*midY + cam.rot[2]*midZ
+					ry := cam.rot[3]*midX + cam.rot[4]*midY + cam.rot[5]*midZ
+					rz := cam.rot[6]*midX + cam.rot[7]*midY + cam.rot[8]*midZ
+					vLocal = dmlNormalize3DVec(-rx, -ry, cam.focalLen-rz)
+				}
+				shadeN := n3
+				if !isTop && shadeN[2] < 0 {
+					shadeN = dmlNormalize3DVec(shadeN[0], shadeN[1], -shadeN[2]*0.35)
+				}
+				col := dmlShade3DBlinnPhong(baseCol, shadeN, vLocal, ambient, lights, material)
+				maxZ := math.Max(math.Max(qz0, qz1), math.Max(qz2, qz3))
+				ckey := uint32(math.Round(float64(col.R)*255)) | uint32(math.Round(float64(col.G)*255))<<8 | uint32(math.Round(float64(col.B)*255))<<16
+				quads = append(quads, bevelQuad{
+					pts:   [4]gfxgo.Point{q0, q1, q2, q3},
+					avgZ:  0.25 * (qz0 + qz1 + qz2 + qz3),
+					maxZ:  maxZ,
+					color: col,
+					key:   ckey,
+				})
+			}
+		}
+	}
+	if len(quads) == 0 {
+		return nil
+	}
+	sort.SliceStable(quads, func(i, j int) bool {
+		if c := cmp.Compare(quads[i].avgZ, quads[j].avgZ); c != 0 {
+			return c < 0
+		}
+		return cmp.Compare(quads[i].maxZ, quads[j].maxZ) < 0
+	})
+	var elems []SceneElement
+	for i := 0; i < len(quads); {
+		k := quads[i].key
+		col := quads[i].color
+		var pb gfxgo.PathBuilder
+		for i < len(quads) && quads[i].key == k {
+			q := quads[i].pts
+			pb.MoveTo(q[0])
+			pb.LineTo(q[1])
+			pb.LineTo(q[2])
+			pb.LineTo(q[3])
+			pb.Close()
+			i++
+		}
+		if p := pb.Build(); !p.Empty() {
+			elems = append(elems, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: p, Fill: SolidScenePaint(col), FillRule: gfxgo.FillNonZero, Matrix: mat, Opacity: 1}})
+		}
+	}
+	return elems
+}
+
+// dmlBuild3DExtrusionElements 为任意形状或艺术字轮廓按scene3d相机投影矩阵、backdrop基准面、多光源Blinn-Phong光照、12种倒角内缩环带网格与凹形镂空深度排序合成三维元素
 // 入参: basePath 目标二维矢量轮廓路径, baseFill 主面填充画刷, sp3 三维形状配置, scene3d 三维相机配置, mat 目标仿射变换矩阵, theme 文档主题数据, clrMap 颜色映射表, phColor 占位符基准色
-// 返回: []SceneElement 位于主体之前的立体挤出底层元素, []SceneElement 位于主体之后的高光倒角与轮廓顶层元素
+// 返回: []SceneElement 位于主体之前的立体挤出与底面倒角元素, []SceneElement 位于主体之后的顶面倒角环带与轮廓元素
 func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 dmlShape3D, scene3d dmlScene3D, mat gfxgo.Matrix, theme *themeData, clrMap map[string]string, phColor *gfxgo.Color) ([]SceneElement, []SceneElement) {
 	if basePath.Empty() || !dmlHas3DSceneOrShape(scene3d, sp3) {
 		return nil, nil
 	}
 	bounds := basePath.Bounds()
 	minDim := math.Min(bounds.Width(), bounds.Height())
-	maxDim := math.Max(bounds.Width(), bounds.Height())
 	center := bounds.Center()
-	latDeg, lonDeg, revDeg, _ := dmlResolve3DRotAngles(scene3d)
-	bdOffX, bdOffY, bdOffZ, bdLat, bdLon := dmlResolve3DBackdropAdjust(scene3d.Backdrop)
-	rot := dmlBuild3DRotMatrix(latDeg+bdLat, lonDeg+bdLon, revDeg)
+	_, _, revDeg, _ := dmlResolve3DRotAngles(scene3d)
+	cam := dmlResolveCamera3D(scene3d, bounds)
 	ambient, lights := dmlResolve3DLightRig(scene3d.LightRig, scene3d.LightDirection, scene3d.HasLightRot, scene3d.LightLat, scene3d.LightLon, scene3d.LightRev)
 	if scene3d.HasRot && revDeg != 0 && !scene3d.HasLightRot {
 		revRad := revDeg * math.Pi / 180.0
@@ -3052,52 +3540,46 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 			lights[i].dir = dmlNormalize3DVec(d[0]*cs-d[1]*sn, d[0]*sn+d[1]*cs, d[2])
 		}
 	}
-	light2D := gfxgo.Pt(lights[0].dir[0], lights[0].dir[1])
-	if light2D.LenSq() <= 1e-6 {
-		light2D = dmlResolve3DLightDir(scene3d.LightDirection)
-	} else {
-		light2D = light2D.Norm()
-	}
-	isPersp := strings.Contains(strings.ToLower(scene3d.Camera), "perspective") || scene3d.FOV > 0
-	focalLen := dmlResolve3DFocalLen(scene3d, maxDim)
-	zoom := dmlResolve3DZoom(scene3d)
 	flat := basePath.Flatten(0.65)
-	use3DProj := dmlScene3DHasProj(scene3d)
-	zFront := sp3.Z + bdOffZ*0.15
+	polys := dmlFlattenPolysWithHoles(flat)
+	use3DProj := cam.hasProj
+	zFront := sp3.Z
 	viewDir := [3]float64{0, 0, 1}
 	var backElems, frontElems []SceneElement
 	baseCol := dmlExtractPaintBaseColor(baseFill)
-	if sp3.ExtrusionHeight > 0.1 {
-		depth := sp3.ExtrusionHeight
-		off := dmlResolve3DExtrusionOffset(scene3d, depth)
-		perspScale := 1.0
-		if isPersp {
-			perspScale = math.Max(0.86, 1.0-math.Min(depth, 80.0)*0.0014)
+	extCol := adjustColorForGeomFillMode(baseCol, "darkenLess")
+	if sp3.HasExtrusionClr {
+		if c, ok := theme.resolveColor(sp3.ExtrusionClr, clrMap, phColor); ok {
+			extCol = c
 		}
+	}
+	depth := math.Max(sp3.ExtrusionHeight, 0)
+	off := dmlResolve3DExtrusionOffset(scene3d, depth)
+	perspScale := 1.0
+	if cam.isPersp {
+		perspScale = math.Max(0.86, 1.0-math.Min(depth, 80.0)*0.0014)
+	}
+	if sp3.BevelB.Has && (sp3.BevelB.W > 0.1 || sp3.BevelB.H > 0.1) {
+		bElems := dmlBuild3DBevelRings(polys, sp3.BevelB, false, zFront-depth, minDim, extCol, center, cam, use3DProj, off, perspScale, viewDir, ambient*0.9, lights, sp3.Material, mat)
+		backElems = append(backElems, bElems...)
+	}
+	if sp3.ExtrusionHeight > 0.1 {
 		projectFront := func(pt gfxgo.Point) (gfxgo.Point, float64) {
 			if use3DProj {
-				p, rz := dmlProject3DPointZoom(pt, zFront, center, rot, isPersp, focalLen, zoom)
-				return gfxgo.Pt(p.X+bdOffX*0.1, p.Y+bdOffY*0.1), rz
+				return dmlProject3DPointCam(pt, zFront, center, cam)
 			}
 			return pt, zFront
 		}
 		projectBack := func(pt gfxgo.Point) (gfxgo.Point, float64) {
 			if use3DProj {
-				p, rz := dmlProject3DPointZoom(pt, zFront-depth, center, rot, isPersp, focalLen, zoom)
-				return gfxgo.Pt(p.X+bdOffX*0.1, p.Y+bdOffY*0.1), rz
+				return dmlProject3DPointCam(pt, zFront-depth, center, cam)
 			}
 			if perspScale == 1.0 {
 				return pt.Add(off), zFront - depth
 			}
 			return gfxgo.Pt(center.X+(pt.X-center.X)*perspScale+off.X, center.Y+(pt.Y-center.Y)*perspScale+off.Y), zFront - depth
 		}
-		extCol := adjustColorForGeomFillMode(baseCol, "darkenLess")
-		if sp3.HasExtrusionClr {
-			if c, ok := theme.resolveColor(sp3.ExtrusionClr, clrMap, phColor); ok {
-				extCol = c
-			}
-		}
-		backNormal := dmlNormalize3DVec(-rot[2], -rot[5], -rot[8])
+		backNormal := dmlNormalize3DVec(-cam.rot[2], -cam.rot[5], -cam.rot[8])
 		backCol := dmlShade3DBlinnPhong(extCol, backNormal, viewDir, ambient*0.82, lights, sp3.Material)
 		var backPath gfxgo.Path
 		if use3DProj {
@@ -3113,58 +3595,6 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 			Kind: SceneElementPath,
 			Path: &ScenePath{Path: backPath, Fill: SolidScenePaint(backCol), FillRule: gfxgo.FillNonZero, Matrix: mat, Opacity: 1},
 		})
-		type subPoly struct {
-			pts    []gfxgo.Point
-			closed bool
-			area2  float64
-			isHole bool
-		}
-		var polys []subPoly
-		var curPts []gfxgo.Point
-		pushPoly := func(closed bool) {
-			if len(curPts) < 2 {
-				curPts = curPts[:0]
-				return
-			}
-			cp := make([]gfxgo.Point, len(curPts))
-			copy(cp, curPts)
-			area2 := 0.0
-			n := len(cp)
-			for i := 0; i < n; i++ {
-				j := (i + 1) % n
-				area2 += cp[i].X*cp[j].Y - cp[j].X*cp[i].Y
-			}
-			polys = append(polys, subPoly{pts: cp, closed: closed, area2: area2})
-			curPts = curPts[:0]
-		}
-		for seg := range flat.Segments() {
-			switch seg.Verb {
-			case gfxgo.VerbMove:
-				pushPoly(false)
-				curPts = append(curPts, seg.P0)
-			case gfxgo.VerbLine:
-				curPts = append(curPts, seg.P0)
-			case gfxgo.VerbClose:
-				pushPoly(true)
-			}
-		}
-		pushPoly(false)
-		for i := range polys {
-			if !polys[i].closed || len(polys[i].pts) < 3 {
-				continue
-			}
-			testPt := polys[i].pts[0]
-			nest := 0
-			for j := range polys {
-				if i == j || !polys[j].closed || len(polys[j].pts) < 3 {
-					continue
-				}
-				if math.Abs(polys[j].area2) > math.Abs(polys[i].area2) && dmlPointInPoly2D(testPt, polys[j].pts) {
-					nest++
-				}
-			}
-			polys[i].isHole = (nest & 1) == 1
-		}
 		type sideQuad struct {
 			pts   [4]gfxgo.Point
 			avgZ  float64
@@ -3196,9 +3626,9 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 					continue
 				}
 				n2 := gfxgo.Pt(edge.Y*outSign/eLen, -edge.X*outSign/eLen)
-				nx := rot[0]*n2.X + rot[1]*n2.Y
-				ny := rot[3]*n2.X + rot[4]*n2.Y
-				nz := rot[6]*n2.X + rot[7]*n2.Y
+				nx := cam.rot[0]*n2.X + cam.rot[1]*n2.Y
+				ny := cam.rot[3]*n2.X + cam.rot[4]*n2.Y
+				nz := cam.rot[6]*n2.X + cam.rot[7]*n2.Y
 				n3 := dmlNormalize3DVec(nx, ny, nz)
 				subSteps := 1
 				if eLen > maxSegLen && (len(polys) > 1 || n > 6) {
@@ -3220,13 +3650,15 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 					if use3DProj {
 						midX := 0.5*(a.X+b.X) - center.X
 						midY := 0.5*(a.Y+b.Y) - center.Y
-						midZ := zFront - depth*0.5
-						rx := rot[0]*midX + rot[1]*midY + rot[2]*midZ
-						ry := rot[3]*midX + rot[4]*midY + rot[5]*midZ
-						rz := rot[6]*midX + rot[7]*midY + rot[8]*midZ
+						midZ := zFront - depth*0.5 + cam.bdOffZ*0.15
+						rx := cam.rot[0]*midX + cam.rot[1]*midY + cam.rot[2]*midZ
+						ry := cam.rot[3]*midX + cam.rot[4]*midY + cam.rot[5]*midZ
+						rz := cam.rot[6]*midX + cam.rot[7]*midY + cam.rot[8]*midZ
 						var vDot float64
-						if isPersp {
-							vDot = n3[0]*(-rx) + n3[1]*(-ry) + n3[2]*(focalLen-rz)
+						if cam.isPersp {
+							vDot = n3[0]*(-rx) + n3[1]*(-ry) + n3[2]*(cam.focalLen-rz)
+						} else if math.Abs(cam.obliqueX) > 1e-4 || math.Abs(cam.obliqueY) > 1e-4 {
+							vDot = n3[2] - n3[0]*cam.obliqueX - n3[1]*cam.obliqueY
 						} else {
 							vDot = n3[2]
 						}
@@ -3237,14 +3669,14 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 						continue
 					}
 					vLocal := viewDir
-					if isPersp && use3DProj {
+					if cam.isPersp && use3DProj {
 						midX := 0.5*(a.X+b.X) - center.X
 						midY := 0.5*(a.Y+b.Y) - center.Y
-						midZ := zFront - depth*0.5
-						rx := rot[0]*midX + rot[1]*midY + rot[2]*midZ
-						ry := rot[3]*midX + rot[4]*midY + rot[5]*midZ
-						rz := rot[6]*midX + rot[7]*midY + rot[8]*midZ
-						vLocal = dmlNormalize3DVec(-rx, -ry, focalLen-rz)
+						midZ := zFront - depth*0.5 + cam.bdOffZ*0.15
+						rx := cam.rot[0]*midX + cam.rot[1]*midY + cam.rot[2]*midZ
+						ry := cam.rot[3]*midX + cam.rot[4]*midY + cam.rot[5]*midZ
+						rz := cam.rot[6]*midX + cam.rot[7]*midY + cam.rot[8]*midZ
+						vLocal = dmlNormalize3DVec(-rx, -ry, cam.focalLen-rz)
 					}
 					col := dmlShade3DBlinnPhong(extCol, n3, vLocal, ambient, lights, sp3.Material)
 					maxZ := math.Max(math.Max(za, zb), math.Max(zbb, zba))
@@ -3282,56 +3714,14 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 				backElems = append(backElems, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: p, Fill: SolidScenePaint(col), FillRule: gfxgo.FillNonZero, Matrix: mat, Opacity: 1}})
 			}
 		}
-		if sp3.BevelB.Has && (sp3.BevelB.W > 0.1 || sp3.BevelB.H > 0.1) {
-			bw := math.Max(1.0, math.Min(math.Max(sp3.BevelB.W, sp3.BevelB.H)*0.55, math.Max(minDim*0.22, 2.0)))
-			_, slopeB, bJoin := dmlBevelProfile(sp3.BevelB.Preset, 0.35)
-			bn := dmlNormalize3DVec(light2D.X*slopeB, light2D.Y*slopeB, -0.75)
-			bCol := dmlShade3DBlinnPhong(extCol, bn, viewDir, ambient*0.9, lights, sp3.Material)
-			backElems = append(backElems, SceneElement{
-				Kind: SceneElementPath,
-				Path: &ScenePath{
-					Path:    backPath,
-					Stroke:  &SceneStroke{Paint: SolidScenePaint(bCol), Width: bw, Cap: gfxgo.CapRound, Join: bJoin, MiterLimit: 8},
-					Matrix:  mat,
-					Opacity: 0.85,
-				},
-			})
-		}
 	}
 	frontBase := basePath
 	if use3DProj {
 		frontBase = dmlProject3DFrontPathWithZ(basePath, scene3d, sp3.Z, bounds)
 	}
 	if sp3.BevelT.Has && (sp3.BevelT.W > 0.1 || sp3.BevelT.H > 0.1) && minDim > 1.0 {
-		rawB := math.Max(sp3.BevelT.W, sp3.BevelT.H)
-		bw := math.Max(0.8, math.Min(rawB*0.65, minDim*0.28))
-		hScale := 1.0
-		if sp3.BevelT.W > 0.1 && sp3.BevelT.H > 0.1 {
-			hScale = math.Max(0.4, math.Min(2.2, sp3.BevelT.H/sp3.BevelT.W))
-		}
-		const ringCount = 4
-		frontElems = append(frontElems, SceneElement{Kind: SceneElementClipPush, Clip: &SceneClip{Path: frontBase, Rule: gfxgo.FillNonZero, Matrix: mat}})
-		for ring := 0; ring < ringCount; ring++ {
-			t := (float64(ring) + 0.5) / float64(ringCount)
-			_, slope, bJoin := dmlBevelProfile(sp3.BevelT.Preset, t)
-			effSlope := slope * hScale
-			ringW := math.Max(bw*(1.45-t*0.95), 0.45)
-			shift := math.Max(0.4, bw*(0.22+t*0.58))
-			hiN := dmlNormalize3DVec(light2D.X*effSlope, light2D.Y*effSlope, 1.0)
-			shN := dmlNormalize3DVec(-light2D.X*effSlope, -light2D.Y*effSlope, 1.0)
-			hiLit := dmlShade3DBlinnPhong(baseCol, hiN, viewDir, ambient, lights, sp3.Material)
-			shLit := dmlShade3DBlinnPhong(baseCol, shN, viewDir, ambient, lights, sp3.Material)
-			alpha := float32(clamp01(0.46 * (1.0 - t*0.35) * math.Min(math.Abs(effSlope)+0.35, 1.35)))
-			hiLit.A = alpha
-			shLit.A = float32(clamp01(float64(alpha) * 0.92))
-			shPath := frontBase.Transform(gfxgo.Translate(light2D.X*shift, light2D.Y*shift))
-			hiPath := frontBase.Transform(gfxgo.Translate(-light2D.X*shift, -light2D.Y*shift))
-			frontElems = append(frontElems,
-				SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: shPath, Stroke: &SceneStroke{Paint: SolidScenePaint(shLit), Width: ringW, Cap: gfxgo.CapRound, Join: bJoin, MiterLimit: 8}, Matrix: mat, Opacity: 1}},
-				SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: hiPath, Stroke: &SceneStroke{Paint: SolidScenePaint(hiLit), Width: ringW * 0.92, Cap: gfxgo.CapRound, Join: bJoin, MiterLimit: 8}, Matrix: mat, Opacity: 1}},
-			)
-		}
-		frontElems = append(frontElems, SceneElement{Kind: SceneElementClipPop})
+		tElems := dmlBuild3DBevelRings(polys, sp3.BevelT, true, zFront, minDim, baseCol, center, cam, use3DProj, off, perspScale, viewDir, ambient, lights, sp3.Material, mat)
+		frontElems = append(frontElems, tElems...)
 	}
 	if sp3.ContourWidth > 0.1 {
 		cCol := adjustColorForGeomFillMode(baseCol, "darkenLess")
@@ -3351,7 +3741,7 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 		})
 	}
 	if !dmlHas3D(sp3) && use3DProj {
-		frontNormal := dmlNormalize3DVec(rot[2], rot[5], rot[8])
+		frontNormal := dmlNormalize3DVec(cam.rot[2], cam.rot[5], cam.rot[8])
 		if frontNormal[2] < 0 {
 			frontNormal = [3]float64{-frontNormal[0], -frontNormal[1], -frontNormal[2]}
 		}
@@ -7187,35 +7577,43 @@ func dmlWarpPoint(preset string, u, v float64, adjusts map[string]float64) (floa
 	case "textWave1":
 		amp := dmlWarpAdj(adjusts, "adj1", 0.125, 0.0, 0.25)
 		shift := dmlWarpAdj(adjusts, "adj2", 0.0, -0.45, 0.45)
+		absShift := math.Abs(shift) * 0.5
+		nx := u*(1.0-2.0*absShift) + absShift + shift*(0.5-v)
 		yTop := dmlCubicBezierY(amp, -amp*1.4, amp*3.4, amp, u)
 		yBot := dmlCubicBezierY(1.0-amp, 1.0-amp*3.4, 1.0+amp*1.4, 1.0-amp, u)
-		return u + shift*(0.5-v), yTop + (yBot-yTop)*v
+		return nx, yTop + (yBot-yTop)*v
 	case "textWave2":
 		amp := dmlWarpAdj(adjusts, "adj1", 0.125, 0.0, 0.25)
 		shift := dmlWarpAdj(adjusts, "adj2", 0.0, -0.45, 0.45)
+		absShift := math.Abs(shift) * 0.5
+		nx := u*(1.0-2.0*absShift) + absShift + shift*(0.5-v)
 		yTop := dmlCubicBezierY(amp, amp*3.4, -amp*1.4, amp, u)
 		yBot := dmlCubicBezierY(1.0-amp, 1.0+amp*1.4, 1.0-amp*3.4, 1.0-amp, u)
-		return u + shift*(0.5-v), yTop + (yBot-yTop)*v
+		return nx, yTop + (yBot-yTop)*v
 	case "textDoubleWave1":
 		amp := dmlWarpAdj(adjusts, "adj1", 0.125, 0.0, 0.25)
 		shift := dmlWarpAdj(adjusts, "adj2", 0.0, -0.45, 0.45)
+		absShift := math.Abs(shift) * 0.5
+		nx := u*(1.0-2.0*absShift) + absShift + shift*(0.5-v)
 		segU := u * 2.0
 		if segU > 1.0 {
 			segU -= 1.0
 		}
 		yTop := dmlCubicBezierY(amp, -amp*1.4, amp*3.4, amp, segU)
 		yBot := dmlCubicBezierY(1.0-amp, 1.0-amp*3.4, 1.0+amp*1.4, 1.0-amp, segU)
-		return u + shift*(0.5-v), yTop + (yBot-yTop)*v
+		return nx, yTop + (yBot-yTop)*v
 	case "textWave4":
 		amp := dmlWarpAdj(adjusts, "adj1", 0.125, 0.0, 0.25)
 		shift := dmlWarpAdj(adjusts, "adj2", 0.0, -0.45, 0.45)
+		absShift := math.Abs(shift) * 0.5
+		nx := u*(1.0-2.0*absShift) + absShift + shift*(0.5-v)
 		segU := u * 2.0
 		if segU > 1.0 {
 			segU -= 1.0
 		}
 		yTop := dmlCubicBezierY(amp, amp*3.4, -amp*1.4, amp, segU)
 		yBot := dmlCubicBezierY(1.0-amp, 1.0+amp*1.4, 1.0-amp*3.4, 1.0-amp, segU)
-		return u + shift*(0.5-v), yTop + (yBot-yTop)*v
+		return nx, yTop + (yBot-yTop)*v
 	case "textSlantUp":
 		a := dmlWarpAdj(adjusts, "adj", 0.55, 0.05, 0.95)
 		yTop := (1.0 - a) * (1.0 - u)
@@ -7318,14 +7716,24 @@ func dmlWarpPoint(preset string, u, v float64, adjusts map[string]float64) (floa
 		yBot := 1.0 - a*(1.0-tent)
 		return u, yTop + (yBot-yTop)*v
 	case "textTriangle":
-		a := dmlWarpAdj(adjusts, "adj", 0.5, 0.0, 1.0)
-		tent := 1.0 - 2.0*math.Abs(u-0.5)
-		yTop := (1.0 - tent) * (1.0 - a*0.3)
+		a := dmlWarpAdj(adjusts, "adj", 0.5, 0.05, 0.95)
+		var slope float64
+		if u <= a {
+			slope = u / math.Max(a, 1e-4)
+		} else {
+			slope = (1.0 - u) / math.Max(1.0-a, 1e-4)
+		}
+		yTop := (1.0 - clamp01(slope)) * 0.92
 		return u, yTop + (1.0-yTop)*v
 	case "textTriangleInverted":
-		a := dmlWarpAdj(adjusts, "adj", 0.5, 0.0, 1.0)
-		tent := 1.0 - 2.0*math.Abs(u-0.5)
-		yBot := tent + (1.0-tent)*a*0.3
+		a := dmlWarpAdj(adjusts, "adj", 0.5, 0.05, 0.95)
+		var slope float64
+		if u <= a {
+			slope = u / math.Max(a, 1e-4)
+		} else {
+			slope = (1.0 - u) / math.Max(1.0-a, 1e-4)
+		}
+		yBot := 0.08 + clamp01(slope)*0.92
 		return u, v * yBot
 	case "textRingInside":
 		a := dmlWarpAdj(adjusts, "adj", 0.5, 0.1, 0.9)
@@ -7368,10 +7776,12 @@ func dmlWarpPoint(preset string, u, v float64, adjusts map[string]float64) (floa
 	case "textStop":
 		a := dmlWarpAdj(adjusts, "adj", 0.25, 0.0, 0.45)
 		edge := 0.0
-		if u < 0.25 {
-			edge = (0.25 - u) / 0.25
-		} else if u > 0.75 {
-			edge = (u - 0.75) / 0.25
+		if a > 1e-4 {
+			if u < a {
+				edge = (a - u) / a
+			} else if u > 1.0-a {
+				edge = (u - (1.0 - a)) / a
+			}
 		}
 		yTop := a * edge
 		yBot := 1.0 - a*edge
@@ -7381,7 +7791,7 @@ func dmlWarpPoint(preset string, u, v float64, adjusts map[string]float64) (floa
 	}
 }
 
-// dmlWarpPathWithBoxes 将矢量路径从源包围盒展平细分并按prstTxWarp预设非线性映射到目标包围盒
+// dmlWarpPathWithBoxes 将矢量路径的MoveTo/LineTo/QuadTo/CubicTo曲线段按步长细分映射为平滑无锯齿非线性变形路径
 // 入参: p 原始矢量路径, srcBox 源局部包围盒(pt), dstBox 目标变形包围盒(pt), preset 艺术字变形预设名, adjusts 变形调整手柄映射
 // 返回: gfxgo.Path 变形后的矢量路径
 func dmlWarpPathWithBoxes(p gfxgo.Path, srcBox, dstBox gfxgo.Rect, preset string, adjusts map[string]float64) gfxgo.Path {
@@ -7395,34 +7805,106 @@ func dmlWarpPathWithBoxes(p gfxgo.Path, srcBox, dstBox gfxgo.Rect, preset string
 	sh := math.Max(srcBox.Height(), 1e-6)
 	dw := math.Max(dstBox.Width(), 1.0)
 	dh := math.Max(dstBox.Height(), 1.0)
-	flat := p.Flatten(0.25)
-	maxSeg := math.Min(math.Max(sw/128.0, 0.75), 2.5)
+	curves := p.ToCurves(0.15)
+	maxSeg := math.Min(math.Max(sw/48.0, 2.0), 6.0)
 	mapPt := func(pt gfxgo.Point) gfxgo.Point {
 		u := (pt.X - srcBox.Min.X) / sw
 		v := (pt.Y - srcBox.Min.Y) / sh
 		nx, ny := dmlWarpPoint(preset, u, v, adjusts)
 		return gfxgo.Pt(dstBox.Min.X+nx*dw, dstBox.Min.Y+ny*dh)
 	}
+	evalQuad := func(p0, p1, p2 gfxgo.Point, t float64) gfxgo.Point {
+		om := 1.0 - t
+		return gfxgo.Pt(om*om*p0.X+2*om*t*p1.X+t*t*p2.X, om*om*p0.Y+2*om*t*p1.Y+t*t*p2.Y)
+	}
+	evalCubic := func(p0, p1, p2, p3 gfxgo.Point, t float64) gfxgo.Point {
+		om := 1.0 - t
+		om2 := om * om
+		t2 := t * t
+		return gfxgo.Pt(
+			om2*om*p0.X+3*om2*t*p1.X+3*om*t2*p2.X+t2*t*p3.X,
+			om2*om*p0.Y+3*om2*t*p1.Y+3*om*t2*p2.Y+t2*t*p3.Y,
+		)
+	}
 	var pb gfxgo.PathBuilder
 	var cur, start gfxgo.Point
 	hasCur := false
 	emitLine := func(a, b gfxgo.Point) {
 		dist := a.Dist(b)
-		if !isFiniteFloat(dist) || dist <= maxSeg {
-			pb.LineTo(mapPt(b))
+		if !isFiniteFloat(dist) || dist <= 1e-6 {
 			return
 		}
 		rawSteps := math.Ceil(dist / maxSeg)
-		if !isFiniteFloat(rawSteps) || rawSteps > 128 {
-			rawSteps = 128
+		if !isFiniteFloat(rawSteps) || rawSteps < 1 {
+			rawSteps = 1
 		}
-		steps := max(1, int(rawSteps))
+		if rawSteps > 48 {
+			rawSteps = 48
+		}
+		steps := int(rawSteps)
+		prevW := mapPt(a)
 		for k := 1; k <= steps; k++ {
-			t := float64(k) / float64(steps)
-			pb.LineTo(mapPt(gfxgo.Pt(a.X+(b.X-a.X)*t, a.Y+(b.Y-a.Y)*t)))
+			t0 := float64(k-1) / float64(steps)
+			t1 := float64(k) / float64(steps)
+			tm := 0.5 * (t0 + t1)
+			midW := mapPt(gfxgo.Pt(a.X+(b.X-a.X)*tm, a.Y+(b.Y-a.Y)*tm))
+			endW := mapPt(gfxgo.Pt(a.X+(b.X-a.X)*t1, a.Y+(b.Y-a.Y)*t1))
+			ctrlW := gfxgo.Pt(2.0*midW.X-0.5*(prevW.X+endW.X), 2.0*midW.Y-0.5*(prevW.Y+endW.Y))
+			if ctrlW.Dist(midW) <= 1e-3 {
+				pb.LineTo(endW)
+			} else {
+				pb.QuadTo(ctrlW, endW)
+			}
+			prevW = endW
 		}
 	}
-	for seg := range flat.Segments() {
+	emitQuad := func(p0, p1, p2 gfxgo.Point) {
+		chord := p0.Dist(p1) + p1.Dist(p2)
+		rawSteps := math.Ceil(chord / maxSeg)
+		if !isFiniteFloat(rawSteps) || rawSteps < 2 {
+			rawSteps = 2
+		}
+		if rawSteps > 32 {
+			rawSteps = 32
+		}
+		steps := int(rawSteps)
+		prevW := mapPt(p0)
+		for k := 1; k <= steps; k++ {
+			t0 := float64(k-1) / float64(steps)
+			t1 := float64(k) / float64(steps)
+			tm := 0.5 * (t0 + t1)
+			midW := mapPt(evalQuad(p0, p1, p2, tm))
+			endW := mapPt(evalQuad(p0, p1, p2, t1))
+			ctrlW := gfxgo.Pt(2.0*midW.X-0.5*(prevW.X+endW.X), 2.0*midW.Y-0.5*(prevW.Y+endW.Y))
+			pb.QuadTo(ctrlW, endW)
+			prevW = endW
+		}
+	}
+	emitCubic := func(p0, p1, p2, p3 gfxgo.Point) {
+		chord := p0.Dist(p1) + p1.Dist(p2) + p2.Dist(p3)
+		rawSteps := math.Ceil(chord / maxSeg)
+		if !isFiniteFloat(rawSteps) || rawSteps < 2 {
+			rawSteps = 2
+		}
+		if rawSteps > 32 {
+			rawSteps = 32
+		}
+		steps := int(rawSteps)
+		v0 := mapPt(p0)
+		for k := 1; k <= steps; k++ {
+			t0 := float64(k-1) / float64(steps)
+			t1 := float64(k) / float64(steps)
+			dt := t1 - t0
+			v1 := mapPt(evalCubic(p0, p1, p2, p3, t0+dt/3.0))
+			v2 := mapPt(evalCubic(p0, p1, p2, p3, t0+2.0*dt/3.0))
+			v3 := mapPt(evalCubic(p0, p1, p2, p3, t1))
+			q1 := gfxgo.Pt((-5.0*v0.X+18.0*v1.X-9.0*v2.X+2.0*v3.X)/6.0, (-5.0*v0.Y+18.0*v1.Y-9.0*v2.Y+2.0*v3.Y)/6.0)
+			q2 := gfxgo.Pt((2.0*v0.X-9.0*v1.X+18.0*v2.X-5.0*v3.X)/6.0, (2.0*v0.Y-9.0*v1.Y+18.0*v2.Y-5.0*v3.Y)/6.0)
+			pb.CubicTo(q1, q2, v3)
+			v0 = v3
+		}
+	}
+	for seg := range curves.Segments() {
 		switch seg.Verb {
 		case gfxgo.VerbMove:
 			pb.MoveTo(mapPt(seg.P0))
@@ -7438,6 +7920,24 @@ func dmlWarpPathWithBoxes(p gfxgo.Path, srcBox, dstBox gfxgo.Rect, preset string
 				hasCur = true
 			}
 			cur = seg.P0
+		case gfxgo.VerbQuad:
+			if hasCur {
+				emitQuad(cur, seg.P0, seg.P1)
+			} else {
+				pb.MoveTo(mapPt(seg.P1))
+				start = seg.P1
+				hasCur = true
+			}
+			cur = seg.P1
+		case gfxgo.VerbCubic:
+			if hasCur {
+				emitCubic(cur, seg.P0, seg.P1, seg.P2)
+			} else {
+				pb.MoveTo(mapPt(seg.P2))
+				start = seg.P2
+				hasCur = true
+			}
+			cur = seg.P2
 		case gfxgo.VerbClose:
 			if hasCur && cur.Dist(start) > 1e-5 {
 				emitLine(cur, start)

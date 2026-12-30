@@ -126,12 +126,13 @@ type htmlNamedPageSize struct {
 	height float64
 }
 
-// htmlRenderedPage 保存单页编译完成后的SVG体、尺寸、命名页样式名、标题与备注批注元数据
+// htmlRenderedPage 保存单页编译完成后的SVG缓冲区间、尺寸、命名页样式名、标题与备注批注元数据
 type htmlRenderedPage struct {
 	width         float64
 	height        float64
 	pageSizeClass string
-	svgHTML       string
+	svgStart      int
+	svgEnd        int
 	title         string
 	notes         string
 	comments      []string
@@ -860,7 +861,7 @@ func htmlIsThumbnailPath(p string) bool {
 	return strings.HasPrefix(norm, "docprops/thumbnail") || strings.Contains(norm, "/thumbnail.")
 }
 
-// htmlCleanAltText 清洗图像替代文本，严格过滤内部OPC部件路径且不伪造假占位文本
+// htmlCleanAltText 清洗图像替代文本，过滤内部OPC部件路径且不生成默认占位文本
 // 入参: alt 原始替代文本
 // 返回: string 洁净替代文本或空串
 func htmlCleanAltText(alt string) string {
@@ -937,9 +938,30 @@ func htmlFormatPt(v float64) string {
 	if !isFiniteFloat(v) || v <= 0 {
 		return "0"
 	}
-	s := strconv.FormatFloat(v, 'f', 2, 64)
-	s = strings.TrimRight(s, "0")
-	return strings.TrimRight(s, ".")
+	var buf [32]byte
+	b := strconv.AppendFloat(buf[:0], v, 'f', 2, 64)
+	if dot := bytes.IndexByte(b, '.'); dot >= 0 {
+		for len(b) > dot+1 && b[len(b)-1] == '0' {
+			b = b[:len(b)-1]
+		}
+		if b[len(b)-1] == '.' {
+			b = b[:len(b)-1]
+		}
+	}
+	return string(b)
+}
+
+// htmlFormatPageTitle 生成单页默认本地化页标题避免热路径fmt.Sprintf反射开销
+// 入参: l10n 本地化文案集合, pageNum 1基页码
+// 返回: string 本地化页标题
+func htmlFormatPageTitle(l10n htmlL10n, pageNum int) string {
+	if l10n.pageFmt == "第%d页" {
+		return "第" + strconv.Itoa(pageNum) + "页"
+	}
+	if l10n.pageFmt == "Page %d" {
+		return "Page " + strconv.Itoa(pageNum)
+	}
+	return fmt.Sprintf(l10n.pageFmt, pageNum)
 }
 
 // htmlAllocNamedPageSize 按0.01pt精度去重分配命名CSS@page标识以保留A4等异形页精准打印尺寸
@@ -1018,38 +1040,17 @@ func htmlNormalizeDOCXFlowHref(linkURI, linkAnchor string) string {
 	return sanitizeSVGLinkURI(raw)
 }
 
-// htmlRenderPageSVGFragmentWithRemap 使用共享defs去重池与可选选页链接重映射表将单页PageScene渲染为内联SVG字符串并杜绝双层重复超链接
-// 入参: ctx 取消上下文, page 页面场景, pageSeq 页面顺序编号, pageRemap 可选原始页码到新页码重映射表, opts HTML导出选项, fonts 字体目录, warn 诊断回调, enc PNG编码器, imgCache 图像缓存, sharedPool 跨页共享defs池
-// 返回: string 内联SVG字符串, error 渲染错误
-func htmlRenderPageSVGFragmentWithRemap(ctx context.Context, page *PageScene, pageSeq int, pageRemap map[int]int, opts HTMLOptions, fonts *fontCatalog, warn WarningFunc, enc *gfxgo.PNGEncoder, imgCache *renderImageCache, sharedPool *svgSharedResourcePool) (string, error) {
+// htmlRenderPageSVGFragmentInto 复用单个svgSceneWriter并将单页PageScene直接序列化到共享目标缓冲以消除多页重复分配与拷贝
+// 入参: dst 共享SVG输出缓冲, sw 可跨页复用的SVG写入器, page 页面场景, pageSeq 页面顺序编号, pageRemap 可选原始页码重映射表, opts HTML导出选项
+// 返回: error 渲染错误
+func htmlRenderPageSVGFragmentInto(dst *bytes.Buffer, sw *svgSceneWriter, page *PageScene, pageSeq int, pageRemap map[int]int, opts HTMLOptions) error {
 	if page == nil {
-		return "", ErrNilArgument
+		return ErrNilArgument
 	}
 	if !isFiniteFloat(page.Width) || !isFiniteFloat(page.Height) || page.Width <= 0 || page.Height <= 0 {
-		return "", fmt.Errorf("%w: invalid page dimensions", ErrInvalidArgument)
+		return fmt.Errorf("%w: invalid page dimensions", ErrInvalidArgument)
 	}
-	prec := defaultSVGPrecision
-	if opts.SVGOptions.Precision != nil {
-		if *opts.SVGOptions.Precision < 0 || *opts.SVGOptions.Precision > 12 {
-			return "", fmt.Errorf("%w: invalid SVG precision %d", ErrInvalidArgument, *opts.SVGOptions.Precision)
-		}
-		prec = *opts.SVGOptions.Precision
-	}
-	sw := &svgSceneWriter{
-		ctx:             ctx,
-		prec:            prec,
-		opts:            opts.SVGOptions,
-		fonts:           fonts,
-		imgCache:        imgCache,
-		pngEnc:          enc,
-		fallbackDPI:     opts.SVGOptions.FallbackDPI,
-		warning:         warn,
-		idPrefix:        "p" + strconv.Itoa(pageSeq) + "_",
-		sharedPool:      sharedPool,
-		emitAnchors:     opts.Mode == HTMLModeSlides,
-		skipTextLinks:   opts.SVGOptions.TextAsPath,
-		htmlTargetBlank: true,
-	}
+	sw.resetForPage(sw.ctx, pageSeq)
 	var bg gfxgo.Color
 	hasBG := false
 	if opts.SVGOptions.Background != nil {
@@ -1074,11 +1075,11 @@ func htmlRenderPageSVGFragmentWithRemap(ctx context.Context, page *PageScene, pa
 		}
 		sw.body.WriteString(`/>`)
 	}
-	if err := sw.writeElements(ctx, page.Elements); err != nil {
-		return "", err
+	if err := sw.writeElements(sw.ctx, page.Elements); err != nil {
+		return err
 	}
 	if sw.ctxErr != nil {
-		return "", sw.ctxErr
+		return sw.ctxErr
 	}
 	if opts.SVGOptions.TextAsPath {
 		htmlAppendSelectableTextOverlay(&sw.body, page.Elements, sw)
@@ -1138,23 +1139,55 @@ func htmlRenderPageSVGFragmentWithRemap(ctx context.Context, page *PageScene, pa
 		sw.writeNum(&sw.body, lk.Bounds.Height())
 		sw.body.WriteString(`" fill="none" pointer-events="all"/></a>`)
 	}
-	var out bytes.Buffer
-	out.WriteString(`<svg class="oox-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 `)
-	sw.writeNum(&out, page.Width)
-	out.WriteByte(' ')
-	sw.writeNum(&out, page.Height)
-	out.WriteString(`" width="`)
-	sw.writeNum(&out, page.Width)
-	out.WriteString(`pt" height="`)
-	sw.writeNum(&out, page.Height)
-	out.WriteString(`pt">`)
+	dst.Grow(sw.defs.Len() + sw.body.Len() + 160)
+	dst.WriteString(`<svg class="oox-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 `)
+	sw.writeNum(dst, page.Width)
+	dst.WriteByte(' ')
+	sw.writeNum(dst, page.Height)
+	dst.WriteString(`" width="`)
+	sw.writeNum(dst, page.Width)
+	dst.WriteString(`pt" height="`)
+	sw.writeNum(dst, page.Height)
+	dst.WriteString(`pt">`)
 	if sw.defs.Len() > 0 {
-		out.WriteString(`<defs>`)
-		out.Write(sw.defs.Bytes())
-		out.WriteString(`</defs>`)
+		dst.WriteString(`<defs>`)
+		dst.Write(sw.defs.Bytes())
+		dst.WriteString(`</defs>`)
 	}
-	out.Write(sw.body.Bytes())
-	out.WriteString(`</svg>`)
+	dst.Write(sw.body.Bytes())
+	dst.WriteString(`</svg>`)
+	return nil
+}
+
+// htmlRenderPageSVGFragmentWithRemap 使用共享defs去重池与可选选页链接重映射表将单页PageScene渲染为内联SVG字符串并杜绝双层重复超链接
+// 入参: ctx 取消上下文, page 页面场景, pageSeq 页面顺序编号, pageRemap 可选原始页码到新页码重映射表, opts HTML导出选项, fonts 字体目录, warn 诊断回调, enc PNG编码器, imgCache 图像缓存, sharedPool 跨页共享defs池
+// 返回: string 内联SVG字符串, error 渲染错误
+func htmlRenderPageSVGFragmentWithRemap(ctx context.Context, page *PageScene, pageSeq int, pageRemap map[int]int, opts HTMLOptions, fonts *fontCatalog, warn WarningFunc, enc *gfxgo.PNGEncoder, imgCache *renderImageCache, sharedPool *svgSharedResourcePool) (string, error) {
+	prec := defaultSVGPrecision
+	if opts.SVGOptions.Precision != nil {
+		if *opts.SVGOptions.Precision < 0 || *opts.SVGOptions.Precision > 12 {
+			return "", fmt.Errorf("%w: invalid SVG precision %d", ErrInvalidArgument, *opts.SVGOptions.Precision)
+		}
+		prec = *opts.SVGOptions.Precision
+	}
+	sw := &svgSceneWriter{
+		ctx:             ctx,
+		prec:            prec,
+		opts:            opts.SVGOptions,
+		fonts:           fonts,
+		imgCache:        imgCache,
+		pngEnc:          enc,
+		fallbackDPI:     opts.SVGOptions.FallbackDPI,
+		warning:         warn,
+		sharedPool:      sharedPool,
+		emitAnchors:     opts.Mode == HTMLModeSlides,
+		skipTextLinks:   opts.SVGOptions.TextAsPath,
+		htmlTargetBlank: true,
+	}
+	var out bytes.Buffer
+	if err := htmlRenderPageSVGFragmentInto(&out, sw, page, pageSeq, pageRemap, opts); err != nil {
+		return "", err
+	}
 	return out.String(), nil
 }
 
@@ -2290,6 +2323,15 @@ func htmlWriteOutlineList(bw *bufio.Writer, items []OutlineItem, isSlides bool) 
 // 入参: ctx 取消上下文, scenes 页面场景切片, meta 逐页元数据切片, outlines 大纲树, pageRemap 可选原始页码到新页码重映射表, media 可选内嵌音视频与附件列表, w 目标输出流, opts HTML导出选项, fonts 字体目录, warn 诊断回调, enc PNG编码器, imgCache 图像缓存
 // 返回: error 渲染或写入错误
 func htmlWriteDocumentCoreWithMedia(ctx context.Context, scenes []*PageScene, meta []HTMLSlideMeta, outlines []OutlineItem, pageRemap map[int]int, media []opcExtractedMedia, w io.Writer, opts HTMLOptions, fonts *fontCatalog, warn WarningFunc, enc *gfxgo.PNGEncoder, imgCache *renderImageCache) error {
+	return htmlWriteDocumentCoreStreamWithMedia(ctx, len(scenes), func(i int, fn func(*PageScene) error) error {
+		return fn(scenes[i])
+	}, meta, outlines, pageRemap, media, w, opts, fonts, warn, enc, imgCache)
+}
+
+// htmlWriteDocumentCoreStreamWithMedia 通过逐页零拷贝只读访问与复用的SVG写入器和共享输出缓冲将多页文档流式编码为单文件HTML5
+// 入参: ctx 取消上下文, pageCount 总页数, visitPage 逐页只读访问回调, meta 逐页元数据切片, outlines 大纲树, pageRemap 可选页码重映射表, media 内嵌媒体附件列表, w 目标输出流, opts HTML导出选项, fonts 字体目录, warn 诊断回调, enc PNG编码器, imgCache 图像缓存
+// 返回: error 渲染或写入错误
+func htmlWriteDocumentCoreStreamWithMedia(ctx context.Context, pageCount int, visitPage func(i int, fn func(*PageScene) error) error, meta []HTMLSlideMeta, outlines []OutlineItem, pageRemap map[int]int, media []opcExtractedMedia, w io.Writer, opts HTMLOptions, fonts *fontCatalog, warn WarningFunc, enc *gfxgo.PNGEncoder, imgCache *renderImageCache) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -2300,6 +2342,13 @@ func htmlWriteDocumentCoreWithMedia(ctx context.Context, scenes []*PageScene, me
 		} else {
 			opts.Mode = HTMLModeFixed
 		}
+	}
+	prec := defaultSVGPrecision
+	if opts.SVGOptions.Precision != nil {
+		if *opts.SVGOptions.Precision < 0 || *opts.SVGOptions.Precision > 12 {
+			return fmt.Errorf("%w: invalid SVG precision %d", ErrInvalidArgument, *opts.SVGOptions.Precision)
+		}
+		prec = *opts.SVGOptions.Precision
 	}
 	lang := htmlEffectiveLang(opts)
 	l10n := htmlStringsForLang(lang)
@@ -2317,50 +2366,87 @@ func htmlWriteDocumentCoreWithMedia(ctx context.Context, scenes []*PageScene, me
 	}
 	interactiveAnims := htmlInteractiveAnimations(opts)
 	sharedPool := &svgSharedResourcePool{}
+	sw := &svgSceneWriter{
+		ctx:             ctx,
+		prec:            prec,
+		opts:            opts.SVGOptions,
+		fonts:           fonts,
+		imgCache:        imgCache,
+		pngEnc:          enc,
+		fallbackDPI:     opts.SVGOptions.FallbackDPI,
+		warning:         warn,
+		sharedPool:      sharedPool,
+		emitAnchors:     opts.Mode == HTMLModeSlides,
+		skipTextLinks:   opts.SVGOptions.TextAsPath,
+		htmlTargetBlank: true,
+	}
+	sw.body.Grow(16 << 10)
+	var pagesBuf bytes.Buffer
+	if pageCount > 0 {
+		estCap := pageCount * 12288
+		if estCap > 16<<20 {
+			estCap = 16 << 20
+		}
+		pagesBuf.Grow(estCap)
+	}
 	sizeReg := make(map[string]string)
 	var pageSizes []htmlNamedPageSize
-	rendered := make([]htmlRenderedPage, 0, len(scenes))
+	rendered := make([]htmlRenderedPage, 0, pageCount)
 	var kfCSS strings.Builder
 	var runtimes []htmlSlideRuntime
 	hasAnyFixedNotes := false
-	for i, sc := range scenes {
+	singlePageBG := "#ffffff"
+	var prevSlideScene *PageScene
+	for i := 0; i < pageCount; i++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		svgFrag, err := htmlRenderPageSVGFragmentWithRemap(ctx, sc, i, pageRemap, opts, fonts, warn, enc, imgCache, sharedPool)
+		err := visitPage(i, func(sc *PageScene) error {
+			if sc == nil {
+				return ErrNilArgument
+			}
+			if pageCount == 1 && i == 0 && sc.Background.A > 0 {
+				singlePageBG = svgHexColor(sc.Background)
+			}
+			svgStart := pagesBuf.Len()
+			if err := htmlRenderPageSVGFragmentInto(&pagesBuf, sw, sc, i, pageRemap, opts); err != nil {
+				return err
+			}
+			svgEnd := pagesBuf.Len()
+			sizeName := htmlAllocNamedPageSize(sc.Width, sc.Height, sizeReg, &pageSizes)
+			var m HTMLSlideMeta
+			if i < len(meta) {
+				m = meta[i]
+			}
+			pTitle := strings.TrimSpace(m.Title)
+			if pTitle == "" {
+				pTitle = htmlFormatPageTitle(l10n, i+1)
+			}
+			if opts.IncludeNotes && (strings.TrimSpace(m.Notes) != "" || len(m.Comments) > 0) {
+				hasAnyFixedNotes = true
+			}
+			rendered = append(rendered, htmlRenderedPage{
+				width:         sc.Width,
+				height:        sc.Height,
+				pageSizeClass: sizeName,
+				svgStart:      svgStart,
+				svgEnd:        svgEnd,
+				title:         pTitle,
+				notes:         strings.TrimSpace(m.Notes),
+				comments:      m.Comments,
+			})
+			if opts.Mode == HTMLModeSlides {
+				rt := htmlCompileSlideRuntime(i, prevSlideScene, sc, m, interactiveAnims, &kfCSS)
+				runtimes = append(runtimes, rt)
+				prevSlideScene = sc
+			}
+			return nil
+		})
 		if err != nil {
 			return err
 		}
-		sizeName := htmlAllocNamedPageSize(sc.Width, sc.Height, sizeReg, &pageSizes)
-		var m HTMLSlideMeta
-		if i < len(meta) {
-			m = meta[i]
-		}
-		pTitle := strings.TrimSpace(m.Title)
-		if pTitle == "" {
-			pTitle = fmt.Sprintf(l10n.pageFmt, i+1)
-		}
-		if opts.IncludeNotes && (strings.TrimSpace(m.Notes) != "" || len(m.Comments) > 0) {
-			hasAnyFixedNotes = true
-		}
-		rendered = append(rendered, htmlRenderedPage{
-			width:         sc.Width,
-			height:        sc.Height,
-			pageSizeClass: sizeName,
-			svgHTML:       svgFrag,
-			title:         pTitle,
-			notes:         strings.TrimSpace(m.Notes),
-			comments:      m.Comments,
-		})
-		if opts.Mode == HTMLModeSlides {
-			var prev *PageScene
-			if i > 0 {
-				prev = scenes[i-1]
-			}
-			rt := htmlCompileSlideRuntime(i, prev, sc, m, interactiveAnims, &kfCSS)
-			runtimes = append(runtimes, rt)
-		}
 	}
+	pagesBytes := pagesBuf.Bytes()
 	effOutlines := outlines
 	hasRealOutline := len(effOutlines) > 0
 	showOutline := htmlShouldShowOutline(opts, len(rendered), hasRealOutline)
@@ -2459,10 +2545,7 @@ func htmlWriteDocumentCoreWithMedia(ctx context.Context, scenes []*PageScene, me
 		_, _ = bw.WriteString(kfCSS.String())
 		_, _ = bw.WriteString(`@media print{html,body{height:auto;background:#fff;overflow:visible}.oox-side,.oox-bar,.oox-prog,.oox-notes,.oox-media-section{display:none!important}.oox-app,.oox-stage{display:block;height:auto;width:auto;padding:0;overflow:visible}.oox-slide{display:block!important;width:100%;max-width:none;max-height:none;border:none;margin:0;break-after:page;page-break-after:always}.oox-slide:last-child{break-after:auto;page-break-after:auto}.oox-slide .oox-svg{width:100%;height:auto}.oox-hidden{opacity:1!important;visibility:visible!important}.oox-el{animation:none!important;transform:none!important;opacity:1!important}}`)
 	} else {
-		bodyBG := "#ffffff"
-		if len(scenes) == 1 && scenes[0] != nil && scenes[0].Background.A > 0 {
-			bodyBG = svgHexColor(scenes[0].Background)
-		}
+		bodyBG := singlePageBG
 		_, _ = bw.WriteString(`:root{--bg:`)
 		_, _ = bw.WriteString(bodyBG)
 		_, _ = bw.WriteString(`;--surface:#ffffff;--ink:#18181b;--muted:#6b7280;--border:#eceef2;--glass:rgba(255,255,255,.88);--hover:rgba(15,23,42,.045);--note-bg:#faf9f6;--note-bd:#d6ccb8}html[data-theme="dark"]{--bg:#111215;--surface:#181a1f;--ink:#f4f4f5;--muted:#9ca3af;--border:#252832;--glass:rgba(24,26,31,.88);--hover:rgba(255,255,255,.08);--note-bg:#1b1a17;--note-bd:#5c5340}`)
@@ -2532,7 +2615,7 @@ func htmlWriteDocumentCoreWithMedia(ctx context.Context, scenes []*PageScene, me
 			_ = bw.WriteByte('/')
 			_, _ = bw.WriteString(htmlFormatPt(rp.height))
 			_, _ = bw.WriteString(`">`)
-			_, _ = bw.WriteString(rp.svgHTML)
+			_, _ = bw.Write(pagesBytes[rp.svgStart:rp.svgEnd])
 			_, _ = bw.WriteString(`</section>`)
 		}
 		if opts.IncludeNotes {
@@ -2648,7 +2731,7 @@ func htmlWriteDocumentCoreWithMedia(ctx context.Context, scenes []*PageScene, me
 			_, _ = bw.WriteString(`" data-page-index="`)
 			_, _ = bw.WriteString(strconv.Itoa(i))
 			_, _ = bw.WriteString(`">`)
-			_, _ = bw.WriteString(rp.svgHTML)
+			_, _ = bw.Write(pagesBytes[rp.svgStart:rp.svgEnd])
 			_, _ = bw.WriteString(`</section>`)
 			if opts.IncludeNotes && (rp.notes != "" || len(rp.comments) > 0) {
 				_, _ = bw.WriteString(`<aside class="oox-page-notes">`)
@@ -8633,9 +8716,9 @@ func htmlResolveXLSXCellLink(cell Cell, curSheetIdx int, wb *Workbook, sheetPosB
 	}
 	if okCell && tr >= 0 && tc >= 0 {
 		ref := xlsxFormatCellRef(tr, tc)
-		return fmt.Sprintf("#s%d-%s", targetPos+1, ref), targetPos, tr, tc, true
+		return "#s" + strconv.Itoa(targetPos+1) + "-" + ref, targetPos, tr, tc, true
 	}
-	return fmt.Sprintf("#sheet-%d", targetPos+1), targetPos, -1, -1, true
+	return "#sheet-" + strconv.Itoa(targetPos+1), targetPos, -1, -1, true
 }
 
 // htmlXLSXCellStyleHasVisual 判断单元格样式是否包含可见纯色背景、渐变背景或可见边框
@@ -9009,7 +9092,7 @@ func htmlBuildXLSXMemStyles(wb *Workbook) *xlsxStyles {
 	return memStyles
 }
 
-// htmlWriteXLSXFlowCore 直接消费Workbook原生模型输出对标Excel实机的流式HTML5（单表洁净无脚本、多表切换标签栏、无256列硬限完整合并、富样式/条件格式/迷你图/内部超链接/图表SVG/控件/透视表/批注双向锚点）
+// htmlWriteXLSXFlowCore 直接消费Workbook原生模型输出贴近Excel显示效果的流式HTML5（单表洁净无脚本、多表切换标签栏、无256列硬限完整合并、富样式/条件格式/迷你图/内部超链接/图表SVG/控件/透视表/批注双向锚点）
 // 入参: ctx 取消上下文, wb Excel工作簿模型, snap 流式快照, selected 选中页索引切片, partialPages 是否选页导出, title 生效标题, lang 语言标识, gen 生成器标识, opts HTML导出选项, effFonts 字体目录, pngEnc PNG编码器, imgCache 图像缓存, w 目标输出流
 // 返回: error 导出或取消错误
 func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnapshot, selected []int, partialPages bool, title, lang, gen string, opts HTMLOptions, effFonts *fontCatalog, pngEnc *gfxgo.PNGEncoder, imgCache *renderImageCache, w io.Writer) error {
@@ -9913,13 +9996,17 @@ func htmlWriteXLSXFlowCore(ctx context.Context, wb *Workbook, snap *htmlFlowSnap
 					}
 					if cIdxs := commentAt[[2]int{r, c}]; len(cIdxs) > 0 {
 						feats.hasNotes = true
+						posStr := strconv.Itoa(pos)
 						for _, cIdx := range cIdxs {
-							cid := fmt.Sprintf("cmt-%d-%d", pos, cIdx)
-							rid := fmt.Sprintf("cmtref-%d-%d", pos, cIdx)
-							_, _ = bodyW.WriteString(` <a id="`)
-							_, _ = bodyW.WriteString(rid)
-							_, _ = bodyW.WriteString(`" class="oox-cmt-mark" href="#`)
-							_, _ = bodyW.WriteString(cid)
+							cIdxStr := strconv.Itoa(cIdx)
+							_, _ = bodyW.WriteString(` <a id="cmtref-`)
+							_, _ = bodyW.WriteString(posStr)
+							_ = bodyW.WriteByte('-')
+							_, _ = bodyW.WriteString(cIdxStr)
+							_, _ = bodyW.WriteString(`" class="oox-cmt-mark" href="#cmt-`)
+							_, _ = bodyW.WriteString(posStr)
+							_ = bodyW.WriteByte('-')
+							_, _ = bodyW.WriteString(cIdxStr)
 							_, _ = bodyW.WriteString(`"><sup>[`)
 							_, _ = bodyW.WriteString(strconv.Itoa(cIdx + 1))
 							_, _ = bodyW.WriteString(`]</sup></a>`)
@@ -10424,10 +10511,17 @@ func htmlCSSColorWithAlpha(c gfxgo.Color) string {
 	if c.A >= 0.995 {
 		return svgHexColor(c)
 	}
-	r := int(math.Round(clamp01(float64(c.R)) * 255.0))
-	g := int(math.Round(clamp01(float64(c.G)) * 255.0))
-	b := int(math.Round(clamp01(float64(c.B)) * 255.0))
-	return fmt.Sprintf("rgba(%d,%d,%d,%.3f)", r, g, b, clamp01(float64(c.A)))
+	var buf [40]byte
+	b := append(buf[:0], "rgba("...)
+	b = strconv.AppendInt(b, int64(math.Round(clamp01(float64(c.R))*255.0)), 10)
+	b = append(b, ',')
+	b = strconv.AppendInt(b, int64(math.Round(clamp01(float64(c.G))*255.0)), 10)
+	b = append(b, ',')
+	b = strconv.AppendInt(b, int64(math.Round(clamp01(float64(c.B))*255.0)), 10)
+	b = append(b, ',')
+	b = strconv.AppendFloat(b, clamp01(float64(c.A)), 'f', 3, 64)
+	b = append(b, ')')
+	return string(b)
 }
 
 // htmlColorIsDarkOnWhite 计算颜色按透明度叠在白底上的相对亮度并判断是否属于深色背景
@@ -10467,15 +10561,19 @@ func htmlScenePaintToCSS(ctx context.Context, p *ScenePaint, fallbackDPI float64
 			deg = math.Mod(deg+360.0, 360.0)
 		}
 		var sb strings.Builder
+		var numBuf [32]byte
 		sb.WriteString("background-color:")
 		sb.WriteString(htmlCSSColorWithAlpha(p.Stops[0].Color))
 		sb.WriteString(";background-image:linear-gradient(")
-		fmt.Fprintf(&sb, "%.1fdeg", deg)
+		sb.Write(strconv.AppendFloat(numBuf[:0], deg, 'f', 1, 64))
+		sb.WriteString("deg")
 		var sumR, sumG, sumB, sumA float64
 		for _, st := range p.Stops {
 			sb.WriteByte(',')
 			sb.WriteString(htmlCSSColorWithAlpha(st.Color))
-			fmt.Fprintf(&sb, " %.1f%%", clamp01(st.Offset)*100.0)
+			sb.WriteByte(' ')
+			sb.Write(strconv.AppendFloat(numBuf[:0], clamp01(st.Offset)*100.0, 'f', 1, 64))
+			sb.WriteByte('%')
 			sumR += float64(st.Color.R)
 			sumG += float64(st.Color.G)
 			sumB += float64(st.Color.B)
@@ -10495,14 +10593,21 @@ func htmlScenePaintToCSS(ctx context.Context, p *ScenePaint, fallbackDPI float64
 			cy = clamp01((p.Start.Y-p.Bounds.Min.Y)/p.Bounds.Height()) * 100.0
 		}
 		var sb strings.Builder
+		var numBuf [32]byte
 		sb.WriteString("background-color:")
 		sb.WriteString(htmlCSSColorWithAlpha(p.Stops[0].Color))
-		fmt.Fprintf(&sb, ";background-image:radial-gradient(circle at %.1f%% %.1f%%", cx, cy)
+		sb.WriteString(";background-image:radial-gradient(circle at ")
+		sb.Write(strconv.AppendFloat(numBuf[:0], cx, 'f', 1, 64))
+		sb.WriteString("% ")
+		sb.Write(strconv.AppendFloat(numBuf[:0], cy, 'f', 1, 64))
+		sb.WriteByte('%')
 		var sumR, sumG, sumB, sumA float64
 		for _, st := range p.Stops {
 			sb.WriteByte(',')
 			sb.WriteString(htmlCSSColorWithAlpha(st.Color))
-			fmt.Fprintf(&sb, " %.1f%%", clamp01(st.Offset)*100.0)
+			sb.WriteByte(' ')
+			sb.Write(strconv.AppendFloat(numBuf[:0], clamp01(st.Offset)*100.0, 'f', 1, 64))
+			sb.WriteByte('%')
 			sumR += float64(st.Color.R)
 			sumG += float64(st.Color.G)
 			sumB += float64(st.Color.B)
@@ -12522,6 +12627,37 @@ func (r *Renderer) renderReaderFlowHTML(ctx context.Context, rd *Reader, w io.Wr
 	return bw.Flush()
 }
 
+// viewPageSceneForHTML 以零拷贝只读视图方式向HTML导出提供单页PageScene并在回调期间持有Reader读锁防并发Close
+// 入参: ctx 取消上下文, rd 可选底层Reader, index 0基页码, effFonts 生效字体目录, fn 只读页面场景处理回调
+// 返回: error 关闭、越界、取消、构建或回调错误
+func (r *Renderer) viewPageSceneForHTML(ctx context.Context, rd *Reader, index int, effFonts *fontCatalog, fn func(*PageScene) error) error {
+	if rd != nil {
+		if !rd.acquireRead() {
+			return os.ErrClosed
+		}
+		defer rd.releaseRead()
+		if rd.provider == nil {
+			return os.ErrClosed
+		}
+		var sc *PageScene
+		var serr error
+		if effFonts == rd.fonts {
+			sc, serr = rd.getOrBuildPageScene(ctx, index)
+		} else {
+			sc, serr = rd.provider.pageScene(ctx, index, effFonts)
+		}
+		if serr != nil {
+			return serr
+		}
+		return fn(sc)
+	}
+	sc, serr := r.sceneAt(index)
+	if serr != nil {
+		return serr
+	}
+	return fn(sc)
+}
+
 // ExportHTML 将Renderer当前绑定的Reader或内存场景批量导出为固定版式、PPTX动态交互或响应式流式语义单文件HTML5
 // 入参: ctx 取消上下文, w 目标HTML输出流, opts HTML导出选项
 // 返回: error 关闭、参数、取消或写入错误
@@ -12560,17 +12696,6 @@ func (r *Renderer) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOptions
 		return fmt.Errorf("%w: no valid page indices selected", ErrOutOfRange)
 	}
 	partialPages := len(opts.Pages) > 0 && (total <= 0 || len(selected) < total)
-	scenes := make([]*PageScene, 0, len(selected))
-	for _, idx := range selected {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		sc, _, _, serr := r.loadPageSceneWithGen(ctx, rd, idx, effFonts)
-		if serr != nil {
-			return serr
-		}
-		scenes = append(scenes, sc)
-	}
 	var outlines []OutlineItem
 	var meta []HTMLSlideMeta
 	var extractedMedia []opcExtractedMedia
@@ -12781,9 +12906,22 @@ func (r *Renderer) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOptions
 		effOpts.Mode = HTMLModeFixed
 	}
 	if effOpts.Mode == HTMLModeFlow {
+		scenes := make([]*PageScene, 0, len(selected))
+		for _, idx := range selected {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			sc, _, _, serr := r.loadPageSceneWithGen(ctx, rd, idx, effFonts)
+			if serr != nil {
+				return serr
+			}
+			scenes = append(scenes, sc)
+		}
 		return htmlWriteScenesFlowCore(ctx, scenes, meta, outlines, pageRemap, w, effOpts, effFonts, pngEnc, imgCache)
 	}
-	return htmlWriteDocumentCoreWithMedia(ctx, scenes, meta, outlines, pageRemap, extractedMedia, w, effOpts, effFonts, warn, pngEnc, imgCache)
+	return htmlWriteDocumentCoreStreamWithMedia(ctx, len(selected), func(i int, fn func(*PageScene) error) error {
+		return r.viewPageSceneForHTML(ctx, rd, selected[i], effFonts, fn)
+	}, meta, outlines, pageRemap, extractedMedia, w, effOpts, effFonts, warn, pngEnc, imgCache)
 }
 
 // ExportHTML 将Reader打开的DOCX/XLSX/PPTX文档导出为自包含单文件HTML5（支持固定版式、PPTX动态交互演示与响应式流式语义模式）

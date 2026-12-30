@@ -34,6 +34,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/xiaoqidun/gfxgo"
 )
 
 // Excel公式标准错误值、行列上限与词法令牌类型常量
@@ -506,6 +508,10 @@ type evalConfig struct {
 	circularWarning func([][]CellRef)
 	circularZero    bool
 	limits          EvalLimits
+	hasIter         bool
+	iterEnable      bool
+	iterMax         int
+	iterDelta       float64
 }
 
 // EvalOption 配置工作簿与单元格公式求值的可选参数
@@ -572,11 +578,12 @@ type xlsxCellRange struct {
 	endCol     int
 }
 
-// xlsxFormulaValue 表示公式引擎运行时值（空、数值、文本、布尔、错误、引用、并集、二维数组、图片、超链接或Lambda闭包）
+// xlsxFormulaValue 表示公式引擎运行时值（空、数值、文本、布尔、错误、引用、并集、二维数组、图片、超链接、富值或Lambda闭包）
 type xlsxFormulaValue struct {
 	str            string
 	linkURI        string
 	img            *CellImage
+	richVal        *CellRichValue
 	refs           []xlsxCellRange
 	items          []xlsxFormulaValue
 	lambdaParams   []string
@@ -863,11 +870,36 @@ type xlsxFormulaEval struct {
 	tokScratch      []xlsxToken
 	exprChunk       []xlsxExpr
 	argChunk        []*xlsxExpr
+	relTemplates    map[string]*xlsxRelFormulaTemplate
+	normBuf         []byte
 	parentCache     map[xlsxCellCoord]xlsxFormulaValue
 	parentRawCache  map[xlsxCellCoord]xlsxFormulaValue
 	parentAST       map[string]*xlsxExpr
 	sharedVecMu     *sync.RWMutex
 	sharedVec       map[xlsxVecKey]*xlsxVecIndex
+}
+
+// xlsxRelPrecEntry 描述相对坐标公式模板中的单条静态前驱区域偏移条目
+type xlsxRelPrecEntry struct {
+	sheet     int
+	sheetSpan int
+	parsed    xlsxParsedRef
+	parsed2   xlsxParsedRef
+	isRange   bool
+	sameSheet bool
+}
+
+// xlsxRelFormulaTemplate 保存经相对坐标归一化后的同构公式AST模板及其基准单元格坐标与静态前驱模板
+type xlsxRelFormulaTemplate struct {
+	ast           *xlsxExpr
+	baseRow       int
+	baseCol       int
+	precReady     bool
+	precCacheable bool
+	precVolatile  bool
+	precDynamic   bool
+	dagSafe       bool
+	precEntries   []xlsxRelPrecEntry
 }
 
 // xlsxSheetFormulaIndex 保存单张工作表按列归类的有序公式行号索引以加速大范围依赖收集
@@ -879,16 +911,23 @@ type xlsxSheetFormulaIndex struct {
 type xlsxDAGNode struct {
 	coord xlsxCellCoord
 	ast   *xlsxExpr
+	tmpl  *xlsxRelFormulaTemplate
 	dr    int
 	dc    int
 }
 
-// xlsxDAGLevelResult 保存同层并发Worker求值并并行格式化完成的单元格快照
+// xlsxDAGLevelResult 保存同层并发Worker求值并并行格式化完成的轻量单元格写回结果
 type xlsxDAGLevelResult struct {
-	rawVal  xlsxFormulaValue
-	scalar  xlsxFormulaValue
-	cell    Cell
-	isSpill bool
+	rawVal   xlsxFormulaValue
+	scalar   xlsxFormulaValue
+	resRaw   string
+	resText  string
+	resColor *gfxgo.Color
+	resImg   *CellImage
+	resLink  string
+	resType  CellValueType
+	keepWPS  bool
+	isSpill  bool
 }
 
 // xlsxRefRewriteCtx 封装公式引用移位与改写时的受保护名称、工作表顺序与目标表数据边界上下文
@@ -954,6 +993,182 @@ func WithEvalLimits(limits EvalLimits) EvalOption {
 	return func(cfg *evalConfig) {
 		cfg.limits = limits
 	}
+}
+
+// WithEvalIterative 配置循环引用迭代计算开关、最大迭代次数（<=0默认100）与收敛最大误差阈值（<=0默认0.001）
+// 入参: enable 是否开启循环引用迭代收敛计算, maxIter 最大迭代轮数, maxChange 收敛判定最大变化量
+// 返回: EvalOption 公式求值选项函数
+func WithEvalIterative(enable bool, maxIter int, maxChange float64) EvalOption {
+	return func(cfg *evalConfig) {
+		cfg.hasIter = true
+		cfg.iterEnable = enable
+		cfg.iterMax = maxIter
+		cfg.iterDelta = maxChange
+	}
+}
+
+// xlsxNormalizeRelativeFormulaKey 将A1模式公式中的相对单元格引用归一化为相对偏移模板键以实现非共享同构行公式AST零重复解析
+// 入参: formula 原始公式字符串, curRow 当前单元格0基行号, curCol 当前单元格0基列号, dst 可复用的输出字节缓冲
+// 返回: []byte 归一化后的模板键字节切片, bool 是否可安全复用相对偏移AST模板
+func xlsxNormalizeRelativeFormulaKey(formula string, curRow, curCol int, dst []byte) ([]byte, bool) {
+	n := len(formula)
+	if n == 0 || n > 256 {
+		return dst[:0], false
+	}
+	out := dst[:0]
+	hasRel := false
+	isIdentCont := func(c byte) bool {
+		return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c >= 0x80
+	}
+	for i := 0; i < n; {
+		c := formula[i]
+		if c == '[' {
+			return out[:0], false
+		}
+		if c == '"' {
+			start := i
+			i++
+			for i < n {
+				if formula[i] == '"' {
+					i++
+					if i < n && formula[i] == '"' {
+						i++
+						continue
+					}
+					break
+				}
+				i++
+			}
+			out = append(out, formula[start:i]...)
+			continue
+		}
+		if c == '\'' {
+			start := i
+			i++
+			for i < n {
+				if formula[i] == '\'' {
+					i++
+					if i < n && formula[i] == '\'' {
+						i++
+						continue
+					}
+					break
+				}
+				i++
+			}
+			out = append(out, formula[start:i]...)
+			continue
+		}
+		if c == '#' {
+			start := i
+			i++
+			for i < n && ((formula[i] >= 'A' && formula[i] <= 'Z') || (formula[i] >= 'a' && formula[i] <= 'z') || (formula[i] >= '0' && formula[i] <= '9') || formula[i] == '/' || formula[i] == '!' || formula[i] == '?' || formula[i] == '.') {
+				i++
+			}
+			out = append(out, formula[start:i]...)
+			continue
+		}
+		if (c == '$' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) && (i == 0 || !isIdentCont(formula[i-1])) {
+			j := i
+			absCol := false
+			if formula[j] == '$' {
+				absCol = true
+				j++
+			}
+			colStart := j
+			for j < n && ((formula[j] >= 'A' && formula[j] <= 'Z') || (formula[j] >= 'a' && formula[j] <= 'z')) {
+				j++
+			}
+			colLen := j - colStart
+			absRow := false
+			rowStart := j
+			if j < n && formula[j] == '$' {
+				absRow = true
+				j++
+				rowStart = j
+			}
+			for j < n && formula[j] >= '0' && formula[j] <= '9' {
+				j++
+			}
+			rowLen := j - rowStart
+			if colLen >= 1 && colLen <= 3 && rowLen >= 1 && rowLen <= 7 && (j >= n || (!isIdentCont(formula[j]) && formula[j] != '(' && formula[j] != '!')) {
+				colVal := 0
+				for k := colStart; k < colStart+colLen; k++ {
+					ch := formula[k]
+					if ch >= 'a' && ch <= 'z' {
+						ch -= 'a' - 'A'
+					}
+					colVal = colVal*26 + int(ch-'A') + 1
+				}
+				colIdx := colVal - 1
+				rowVal := 0
+				for k := rowStart; k < rowStart+rowLen; k++ {
+					rowVal = rowVal*10 + int(formula[k]-'0')
+				}
+				rowIdx := rowVal - 1
+				if colIdx >= 0 && colIdx <= xlsxMaxColIdx && rowIdx >= 0 && rowIdx <= xlsxMaxRowIdx {
+					if absCol {
+						out = append(out, '$')
+						for k := colStart; k < colStart+colLen; k++ {
+							ch := formula[k]
+							if ch >= 'a' && ch <= 'z' {
+								ch -= 'a' - 'A'
+							}
+							out = append(out, ch)
+						}
+					} else {
+						hasRel = true
+						out = append(out, 1)
+						out = strconv.AppendInt(out, int64(colIdx-curCol), 10)
+					}
+					if absRow {
+						out = append(out, '$')
+						out = append(out, formula[rowStart:rowStart+rowLen]...)
+					} else {
+						hasRel = true
+						out = append(out, 2)
+						out = strconv.AppendInt(out, int64(rowIdx-curRow), 10)
+					}
+					i = j
+					continue
+				}
+			}
+			k := i
+			if formula[k] == '$' {
+				k++
+			}
+			for k < n && isIdentCont(formula[k]) {
+				k++
+			}
+			if k < n && formula[k] == ':' && rowLen == 0 && colLen >= 1 && colLen <= 3 {
+				return out[:0], false
+			}
+			if k == i {
+				k++
+			}
+			out = append(out, formula[i:k]...)
+			i = k
+			continue
+		}
+		if c >= '0' && c <= '9' && (i == 0 || !isIdentCont(formula[i-1])) {
+			k := i
+			for k < n && formula[k] >= '0' && formula[k] <= '9' {
+				k++
+			}
+			if k < n && formula[k] == ':' {
+				return out[:0], false
+			}
+			out = append(out, formula[i:k]...)
+			i = k
+			continue
+		}
+		out = append(out, c)
+		i++
+	}
+	if !hasRel {
+		return out[:0], false
+	}
+	return out, true
 }
 
 // applyEvalOptions 汇总并解析公式求值可选配置切片
@@ -3602,15 +3817,30 @@ func xlsxEvalWorkbookContextWithResolver(ctx context.Context, sheets []*Sheet, d
 func xlsxEvalWorkbookContextWithConfig(ctx context.Context, sheets []*Sheet, definedNames []DefinedName, externalLinks []WorkbookExternalLink, date1904 bool, calcProps *WorkbookCalcProperties, forceAll bool, pal *[64][3]uint8, cfg evalConfig) error {
 	hasAny := false
 	hasDataTables := false
-	for _, s := range sheets {
+	hasAnySpill := false
+	var validSpills [][]xlsxSpillAnchorSpan
+	if forceAll {
+		validSpills = make([][]xlsxSpillAnchorSpan, len(sheets))
+	}
+	for si, s := range sheets {
 		if s == nil {
 			continue
 		}
 		if pal == nil && s.wb != nil && s.wb.IndexedColors != nil {
 			pal = s.wb.IndexedColors
 		}
-		for _, cols := range s.Rows {
-			for _, cell := range cols {
+		for r, cols := range s.Rows {
+			for c, cell := range cols {
+				if forceAll {
+					if cell.IsSpill {
+						hasAnySpill = true
+					}
+					if cell.SpillRef != "" && xlsxCellHasFormula(cell) {
+						if rng, ok := xlsxParseRangeRef(cell.SpillRef); ok {
+							validSpills[si] = append(validSpills[si], xlsxSpillAnchorSpan{rng: rng, anchor: xlsxCellCoord{sheet: si, row: r, col: c}})
+						}
+					}
+				}
 				if strings.EqualFold(cell.FormulaType, "dataTable") && cell.FormulaRef != "" {
 					hasDataTables = true
 					if forceAll || (!cell.hasCachedValue && cell.Raw == "" && cell.Text == "") {
@@ -3618,7 +3848,7 @@ func xlsxEvalWorkbookContextWithConfig(ctx context.Context, sheets []*Sheet, def
 					}
 					continue
 				}
-				if xlsxCellHasFormula(cell) && (forceAll || (!cell.hasCachedValue && cell.Raw == "" && cell.Text == "")) {
+				if !hasAny && xlsxCellHasFormula(cell) && (forceAll || (!cell.hasCachedValue && cell.Raw == "" && cell.Text == "")) {
 					hasAny = true
 				}
 			}
@@ -3627,22 +3857,7 @@ func xlsxEvalWorkbookContextWithConfig(ctx context.Context, sheets []*Sheet, def
 	if !hasAny {
 		return nil
 	}
-	if forceAll {
-		validSpills := make([][]xlsxSpillAnchorSpan, len(sheets))
-		for si, s := range sheets {
-			if s == nil {
-				continue
-			}
-			for r, cols := range s.Rows {
-				for c, cell := range cols {
-					if cell.SpillRef != "" && xlsxCellHasFormula(cell) {
-						if rng, ok := xlsxParseRangeRef(cell.SpillRef); ok {
-							validSpills[si] = append(validSpills[si], xlsxSpillAnchorSpan{rng: rng, anchor: xlsxCellCoord{sheet: si, row: r, col: c}})
-						}
-					}
-				}
-			}
-		}
+	if forceAll && hasAnySpill {
 		for si, s := range sheets {
 			if s == nil {
 				continue
@@ -3710,13 +3925,27 @@ func xlsxEvalWorkbookContextWithConfig(ctx context.Context, sheets []*Sheet, def
 			}
 		}
 	}
-	if calcProps != nil && calcProps.Iterate {
-		ev.iterMode = true
-		ev.iterPrev = make(map[xlsxCellCoord]xlsxFormulaValue)
-		maxIter = ev.resolveMaxIter(calcProps.IterateCount)
+	iterEnable := calcProps != nil && calcProps.Iterate
+	iterCount := 0
+	if calcProps != nil {
+		iterCount = calcProps.IterateCount
 		if calcProps.IterateDelta > 0 && isFiniteFloat(calcProps.IterateDelta) {
 			iterDelta = calcProps.IterateDelta
 		}
+	}
+	if cfg.hasIter {
+		iterEnable = cfg.iterEnable
+		if cfg.iterMax > 0 {
+			iterCount = cfg.iterMax
+		}
+		if cfg.iterDelta > 0 && isFiniteFloat(cfg.iterDelta) {
+			iterDelta = cfg.iterDelta
+		}
+	}
+	if iterEnable {
+		ev.iterMode = true
+		ev.iterPrev = make(map[xlsxCellCoord]xlsxFormulaValue)
+		maxIter = ev.resolveMaxIter(iterCount)
 		if !forceAll && len(ev.keepCached) > 0 {
 			ev.preferCached = false
 			for k := range ev.keepCached {
@@ -4354,6 +4583,7 @@ func xlsxEvalWorkbookLevelizedDAG(ctx context.Context, ev *xlsxFormulaEval, shee
 					return false, nil
 				}
 				var ast *xlsxExpr
+				var tmpl *xlsxRelFormulaTemplate
 				dr, dc := 0, 0
 				if hasShared {
 					if sAST, sdr, sdc, sok := ev.resolveSharedTemplate(si, r, c, cell); sok {
@@ -4362,7 +4592,13 @@ func xlsxEvalWorkbookLevelizedDAG(ctx context.Context, ev *xlsxFormulaEval, shee
 					}
 				}
 				if ast == nil && cell.Formula != "" {
-					ast = ev.parseCached(cell.Formula)
+					if rTmpl, rdr, rdc, rok := ev.resolveRelativeTemplateWithTmpl(cell.Formula, r, c); rok {
+						tmpl = rTmpl
+						ast = rTmpl.ast
+						dr, dc = rdr, rdc
+					} else {
+						ast = ev.parseCached(cell.Formula)
+					}
 				}
 				if ast == nil {
 					continue
@@ -4371,7 +4607,7 @@ func xlsxEvalWorkbookLevelizedDAG(ctx context.Context, ev *xlsxFormulaEval, shee
 					colRows = make(map[int][]int, 8)
 				}
 				colRows[c] = append(colRows[c], r)
-				nodes = append(nodes, xlsxDAGNode{coord: xlsxCellCoord{sheet: si, row: r, col: c}, ast: ast, dr: dr, dc: dc})
+				nodes = append(nodes, xlsxDAGNode{coord: xlsxCellCoord{sheet: si, row: r, col: c}, ast: ast, tmpl: tmpl, dr: dr, dc: dc})
 			}
 		}
 		fidx[si] = xlsxSheetFormulaIndex{colRows: colRows}
@@ -4403,6 +4639,25 @@ func xlsxEvalWorkbookLevelizedDAG(ctx context.Context, ev *xlsxFormulaEval, shee
 		}
 		nd := &nodes[i]
 		depsBuf = depsBuf[:0]
+		if nd.tmpl != nil {
+			if !nd.tmpl.precReady {
+				xlsxBuildRelTemplatePrec(ev, nd.tmpl, nd.coord.sheet)
+			}
+			if nd.tmpl.precCacheable && nd.tmpl.dagSafe {
+				xlsxAppendRelTemplateDAGDeps(ev, fidx, nd.tmpl, nd.coord.sheet, nd.dr, nd.dc, coordToIdx, seen, i+1, &depsBuf)
+				for _, depIdx := range depsBuf {
+					if depIdx == i {
+						inDegree[i]++
+						continue
+					}
+					edgeSrc = append(edgeSrc, depIdx)
+					edgeDst = append(edgeDst, i)
+					outCount[depIdx]++
+					inDegree[i]++
+				}
+				continue
+			}
+		}
 		prevDR, prevDC := ev.refRowDelta, ev.refColDelta
 		ev.refRowDelta, ev.refColDelta = nd.dr, nd.dc
 		safe := xlsxCollectDAGDeps(ev, fidx, nd.ast, nd.coord.sheet, coordToIdx, seen, i+1, &depsBuf, 0)
@@ -4541,9 +4796,7 @@ func xlsxEvalWorkbookLevelizedDAG(ctx context.Context, ev *xlsxFormulaEval, shee
 					sc := we.derefScalar(val)
 					sh := sheets[nd.coord.sheet]
 					cell := sh.Rows[nd.coord.row][nd.coord.col]
-					cell.SpillRef = ""
-					xlsxWriteFormulaResultToCell(sh, nd.coord.row, nd.coord.col, &cell, sc, date1904, we.palette)
-					levelRes[pos] = xlsxDAGLevelResult{rawVal: val, scalar: sc, cell: cell}
+					levelRes[pos] = xlsxFormatDAGResult(sh, nd.coord.row, nd.coord.col, &cell, val, sc, date1904, we.palette)
 				}
 			}
 			var wg sync.WaitGroup
@@ -4581,9 +4834,7 @@ func xlsxEvalWorkbookLevelizedDAG(ctx context.Context, ev *xlsxFormulaEval, shee
 				sc := ev.derefScalar(val)
 				sh := sheets[nd.coord.sheet]
 				cell := sh.Rows[nd.coord.row][nd.coord.col]
-				cell.SpillRef = ""
-				xlsxWriteFormulaResultToCell(sh, nd.coord.row, nd.coord.col, &cell, sc, date1904, ev.palette)
-				levelRes[pos] = xlsxDAGLevelResult{rawVal: val, scalar: sc, cell: cell}
+				levelRes[pos] = xlsxFormatDAGResult(sh, nd.coord.row, nd.coord.col, &cell, val, sc, date1904, ev.palette)
 			}
 		}
 		if !abortedBySpill {
@@ -4624,23 +4875,51 @@ func xlsxEvalWorkbookLevelizedDAG(ctx context.Context, ev *xlsxFormulaEval, shee
 			res := &levelRes[pos]
 			s := sheets[nd.coord.sheet]
 			cols := s.Rows[nd.coord.row]
-			if orig := cols[nd.coord.col]; orig.SpillRef != "" {
-				xlsxClearCellOldSpill(ev, s, nd.coord.sheet, nd.coord.row, nd.coord.col, orig.SpillRef)
+			cell := cols[nd.coord.col]
+			if cell.SpillRef != "" {
+				xlsxClearCellOldSpill(ev, s, nd.coord.sheet, nd.coord.row, nd.coord.col, cell.SpillRef)
+				cell.SpillRef = ""
 			}
-			if res.cell.DynamicArray {
-				if strings.EqualFold(res.cell.FormulaType, "array") {
-					res.cell.FormulaType = ""
+			if cell.DynamicArray {
+				if strings.EqualFold(cell.FormulaType, "array") {
+					cell.FormulaType = ""
 				}
-				res.cell.FormulaRef = ""
+				cell.FormulaRef = ""
+			}
+			cell.hasCachedValue = true
+			cell.Type = res.resType
+			cell.Raw = res.resRaw
+			cell.Text = res.resText
+			cell.NumColor = res.resColor
+			if res.resImg != nil {
+				cell.Image = res.resImg
+			} else if !res.keepWPS && cell.Image != nil {
+				cell.Image = nil
+			}
+			if res.resLink != "" {
+				if strings.HasPrefix(res.resLink, "#") {
+					cell.LinkLocation = strings.TrimPrefix(res.resLink, "#")
+					cell.LinkURI = ""
+				} else {
+					cell.LinkURI = res.resLink
+					cell.LinkLocation = ""
+				}
+				cell.formulaLink = true
+			} else if cell.formulaLink {
+				cell.LinkURI = ""
+				cell.LinkLocation = ""
+				cell.formulaLink = false
 			}
 			if res.rawVal.kind >= xlsxValRef {
 				ev.rawCache[nd.coord] = res.rawVal
-			} else {
+			} else if len(ev.rawCache) > 0 {
 				delete(ev.rawCache, nd.coord)
 			}
 			ev.cache[nd.coord] = res.scalar
-			cols[nd.coord.col] = res.cell
-			ev.invalidateVecIndices(nd.coord.sheet, nd.coord.row, nd.coord.col)
+			cols[nd.coord.col] = cell
+			if len(ev.vecIndices) > 0 {
+				ev.invalidateVecIndices(nd.coord.sheet, nd.coord.row, nd.coord.col)
+			}
 			evaluated[idx] = true
 			evalCount++
 		}
@@ -5402,6 +5681,72 @@ func xlsxResolveCellNumFormat(s *Sheet, r, c int, cell *Cell, fallbackPal *[64][
 		return cell.Style.NumberFormatID, cell.Style.NumberFormat, pal
 	}
 	return 0, "", pal
+}
+
+// xlsxFormatDAGResult 将DAG并行求值结果格式化为轻量写回快照以消除整格结构体拷贝
+// 入参: s 宿主工作表, r 0基行号, c 0基列号, cell 原单元格指针, rawVal 原始求值结果, val 标量求值结果, date1904 是否1904历法, pal 工作簿调色板
+// 返回: xlsxDAGLevelResult 轻量写回结果快照
+func xlsxFormatDAGResult(s *Sheet, r, c int, cell *Cell, rawVal, val xlsxFormulaValue, date1904 bool, pal *[64][3]uint8) xlsxDAGLevelResult {
+	res := xlsxDAGLevelResult{rawVal: rawVal, scalar: val, resLink: val.linkURI}
+	if val.img != nil {
+		imgCopy := *val.img
+		imgCopy.Data = bytes.Clone(val.img.Data)
+		res.resImg = &imgCopy
+	} else if cell.Image != nil && cell.Image.WPSMode && cell.Formula != "" {
+		if dispID, ok := xlsxExtractDispImgID(cell.Formula); ok && (cell.Image.ID == "" || dispID == cell.Image.ID) {
+			res.keepWPS = true
+		}
+	}
+	numFmtID, numFmt, usePal := xlsxResolveCellNumFormat(s, r, c, cell, pal)
+	switch val.kind {
+	case xlsxValNum:
+		res.resRaw = strconv.FormatFloat(val.num, 'g', 15, 64)
+		if xlsxIsDateFormat(numFmtID, numFmt) {
+			res.resType = CellDate
+		} else {
+			res.resType = CellNumber
+		}
+		fv := xlsxFormatNumberFull(val.num, numFmtID, numFmt, date1904, usePal)
+		res.resText = fv.text
+		res.resColor = fv.color
+	case xlsxValStr:
+		res.resType = CellString
+		res.resRaw = val.str
+		code := numFmt
+		if code == "" && numFmtID > 0 {
+			code = xlsxBuiltinNumFmts[numFmtID]
+		}
+		if code != "" {
+			fv := xlsxFormatTextValue(val.str, code, usePal)
+			res.resText = fv.text
+			res.resColor = fv.color
+		} else {
+			res.resText = val.str
+		}
+	case xlsxValBool:
+		res.resType = CellBool
+		if val.bval {
+			res.resRaw = "1"
+			res.resText = "TRUE"
+		} else {
+			res.resRaw = "0"
+			res.resText = "FALSE"
+		}
+	case xlsxValErr:
+		res.resType = CellError
+		res.resRaw = val.str
+		res.resText = val.str
+	default:
+		res.resType = CellNumber
+		res.resRaw = "0"
+		if xlsxIsDateFormat(numFmtID, numFmt) {
+			res.resType = CellDate
+		}
+		fv := xlsxFormatNumberFull(0, numFmtID, numFmt, date1904, usePal)
+		res.resText = fv.text
+		res.resColor = fv.color
+	}
+	return res
 }
 
 // xlsxWriteFormulaResultToCell 将公式求值标量结果按单元格/行列默认样式的NumberFormatID、格式码与工作簿调色板规范写入单元格Type、Raw、Text与条件色
@@ -7939,7 +8284,7 @@ func xlsxTDistCDF(x, df float64) float64 {
 	return 0.5 * ib
 }
 
-// xlsxTInv 使用对称化二分与Newton法高精度求解学生t分布左尾反函数
+// xlsxTInv 使用对称化二分与牛顿法求解学生t分布左尾反函数
 // 入参: p 左尾累积概率(0<p<1), df 自由度(>=1)
 // 返回: float64 对应t分位点, bool 参数是否有效
 func xlsxTInv(p, df float64) (float64, bool) {
@@ -8021,7 +8366,7 @@ func xlsxChisqPDF(x, df float64) float64 {
 	return math.Exp((k-1.0)*math.Log(x) - 0.5*x - k*math.Ln2 - lk)
 }
 
-// xlsxChisqInv 使用Wilson-Hilferty初值与带界Newton法求解卡方分布左尾反函数
+// xlsxChisqInv 使用Wilson-Hilferty初值与带界牛顿法求解卡方分布左尾反函数
 // 入参: p 左尾累积概率[0,1), df 自由度(>=1)
 // 返回: float64 对应卡方分位点, bool 参数是否有效
 func xlsxChisqInv(p, df float64) (float64, bool) {
@@ -9379,7 +9724,7 @@ func xlsxOddLastCouponYield(settlement, maturity, lastInterest, rate, pr, redemp
 	return yld, true
 }
 
-// xlsxBetaInv 使用二分夹逼与牛顿迭代高精度求解Beta分布分位数I_x(a,b)=p
+// xlsxBetaInv 使用二分夹逼与牛顿迭代求解Beta分布分位数I_x(a,b)=p
 // 入参: p 累积概率(0..1), a 形状参数a(>0), b 形状参数b(>0)
 // 返回: float64 分位数值x, bool 是否求解成功
 func xlsxBetaInv(p, a, b float64) (float64, bool) {
@@ -9425,7 +9770,7 @@ func xlsxBetaInv(p, a, b float64) (float64, bool) {
 	return 0.5 * (lo + hi), true
 }
 
-// xlsxGammaInv 使用二分夹逼与牛顿迭代高精度求解Gamma分布分位数P(alpha, x/beta)=p
+// xlsxGammaInv 使用二分夹逼与牛顿迭代求解Gamma分布分位数P(alpha,x/beta)=p
 // 入参: p 累积概率[0,1), alpha 形状参数(>0), beta 尺度参数(>0)
 // 返回: float64 分位数值x, bool 是否求解成功
 func xlsxGammaInv(p, alpha, beta float64) (float64, bool) {
@@ -9475,7 +9820,7 @@ func xlsxGammaInv(p, alpha, beta float64) (float64, bool) {
 	return 0.5 * (lo + hi) * beta, true
 }
 
-// xlsxFInv 基于Beta分位数变换求解F分布左尾分位数F_inv(p, d1, d2)
+// xlsxFInv 基于Beta分位数变换求解F分布左尾分位数F_inv(p,d1,d2)
 // 入参: p 左尾累积概率(0..1), d1 分子自由度(>0), d2 分母自由度(>0)
 // 返回: float64 F分布分位数值, bool 是否求解成功
 func xlsxFInv(p, d1, d2 float64) (float64, bool) {
@@ -11555,6 +11900,247 @@ func xlsxExprIsVolatileWithEval(ev *xlsxFormulaEval, expr *xlsxExpr, sheetIdx in
 	return false
 }
 
+// xlsxBuildRelTemplatePrec 为相对坐标公式模板一次性提取静态前驱引用偏移列表并评估DAG并行安全性
+// 入参: ev 公式求值器, tmpl 相对公式模板, curSheet 基准工作表0基索引
+func xlsxBuildRelTemplatePrec(ev *xlsxFormulaEval, tmpl *xlsxRelFormulaTemplate, curSheet int) {
+	tmpl.precReady = true
+	if ev == nil || tmpl == nil || tmpl.ast == nil || ev.r1c1Mode {
+		return
+	}
+	var entries []xlsxRelPrecEntry
+	cacheable := true
+	dagSafe := true
+	volatile := false
+	dynamic := false
+	extractRef := func(refNode *xlsxExpr) (int, int, xlsxParsedRef, bool, bool) {
+		if refNode == nil || refNode.kind != xlsxExprRef || refNode.parsed.kind == 0 {
+			return 0, 0, xlsxParsedRef{}, false, false
+		}
+		if refNode.sheetRef == "" && !strings.ContainsAny(refNode.refText, "$:") {
+			if dn := ev.lookupDefinedName(refNode.refText, curSheet); dn != nil && dn.Formula != "" {
+				return 0, 0, xlsxParsedRef{}, false, false
+			}
+		}
+		if refNode.sheetRef == "" {
+			return curSheet, 0, refNode.parsed, true, true
+		}
+		ts, tsp, tExt, ok := ev.resolveSheetTarget(curSheet, refNode.sheetRef)
+		if !ok || tExt > 0 {
+			return 0, 0, xlsxParsedRef{}, false, false
+		}
+		return ts, tsp, refNode.parsed, false, true
+	}
+	var walk func(node *xlsxExpr, depth int)
+	walk = func(node *xlsxExpr, depth int) {
+		if node == nil || !cacheable || depth > 48 {
+			if depth > 48 {
+				cacheable = false
+				dagSafe = false
+			}
+			return
+		}
+		switch node.kind {
+		case xlsxExprLit:
+			return
+		case xlsxExprRef:
+			ts, tsp, pr, sameSh, ok := extractRef(node)
+			if !ok {
+				cacheable = false
+				dagSafe = false
+				return
+			}
+			if pr.kind != 1 || tsp > 0 {
+				dagSafe = false
+			}
+			entries = append(entries, xlsxRelPrecEntry{
+				sheet:     ts,
+				sheetSpan: tsp,
+				parsed:    pr,
+				sameSheet: sameSh,
+			})
+		case xlsxExprRange:
+			if node.left != nil && node.right != nil && node.left.kind == xlsxExprRef && node.right.kind == xlsxExprRef {
+				ls, lsp, lp, lSame, lok := extractRef(node.left)
+				rs, rsp, rp, rSame, rok := extractRef(node.right)
+				if lok && rok && ((lSame && rSame) || (!lSame && rSame) || (lSame && !rSame) || (ls == rs && lsp == rsp)) {
+					ts, tsp, sameSh := ls, lsp, lSame && rSame
+					if lSame && !rSame {
+						ts, tsp, sameSh = rs, rsp, false
+					}
+					entries = append(entries, xlsxRelPrecEntry{
+						sheet:     ts,
+						sheetSpan: tsp,
+						parsed:    lp,
+						parsed2:   rp,
+						isRange:   true,
+						sameSheet: sameSh,
+					})
+					return
+				}
+			}
+			cacheable = false
+			dagSafe = false
+		case xlsxExprUnary, xlsxExprBinary:
+			walk(node.left, depth+1)
+			walk(node.right, depth+1)
+		case xlsxExprCall:
+			fn := xlsxNormalizeFuncName(node.name)
+			switch fn {
+			case "INDIRECT", "OFFSET":
+				volatile = true
+				dynamic = true
+				cacheable = false
+				dagSafe = false
+				return
+			case "NOW", "TODAY", "RAND", "RANDBETWEEN", "RANDARRAY", "CELL", "INFO":
+				volatile = true
+				dagSafe = false
+			case "LET", "LAMBDA", "MAKEARRAY", "MAP", "REDUCE", "SCAN", "BYROW", "BYCOL", "HYPERLINK", "IMAGE", "WEBSERVICE", "STOCKHISTORY", "PYTHON", "PY", "GETPIVOTDATA", "ROW", "COLUMN", "ROWS", "COLUMNS", "AREAS", "FORMULATEXT", "ISFORMULA", "SHEET", "SHEETS", "SUBTOTAL", "AGGREGATE":
+				dagSafe = false
+			}
+			if ev.lookupDefinedName(node.name, curSheet) != nil {
+				cacheable = false
+				dagSafe = false
+				return
+			}
+			for _, a := range node.args {
+				walk(a, depth+1)
+			}
+		default:
+			cacheable = false
+			dagSafe = false
+		}
+	}
+	walk(tmpl.ast, 0)
+	if cacheable && dagSafe && xlsxExprIsDynamicArray(tmpl.ast) {
+		dagSafe = false
+	}
+	tmpl.precCacheable = cacheable
+	tmpl.precVolatile = volatile
+	tmpl.precDynamic = dynamic
+	tmpl.dagSafe = cacheable && dagSafe
+	if cacheable {
+		tmpl.precEntries = entries
+	}
+}
+
+// xlsxExpandRelTemplateRanges 基于已编译的相对前驱偏移模板按(dr,dc)直接展开静态单元格前驱区域切片
+// 入参: ev 公式求值器, tmpl 相对公式模板, curSheet 当前工作表0基索引, dr 行偏移, dc 列偏移, dst 复用缓冲切片
+// 返回: []xlsxCellRange 展开后的前驱区域切片
+func xlsxExpandRelTemplateRanges(ev *xlsxFormulaEval, tmpl *xlsxRelFormulaTemplate, curSheet, dr, dc int, dst []xlsxCellRange) []xlsxCellRange {
+	out := dst[:0]
+	for _, pe := range tmpl.precEntries {
+		ts := pe.sheet
+		if pe.sameSheet {
+			ts = curSheet
+		}
+		if pe.isRange {
+			lRng, ok1 := ev.applyParsedRef(ts, pe.parsed, dr, dc)
+			rRng, ok2 := ev.applyParsedRef(ts, pe.parsed2, dr, dc)
+			if ok1 && ok2 {
+				out = append(out, xlsxCellRange{
+					sheet:     ts,
+					sheetSpan: pe.sheetSpan,
+					startRow:  min(lRng.startRow, rRng.startRow),
+					startCol:  min(lRng.startCol, rRng.startCol),
+					endRow:    max(lRng.endRow, rRng.endRow),
+					endCol:    max(lRng.endCol, rRng.endCol),
+				})
+			}
+		} else if rng, ok := ev.applyParsedRef(ts, pe.parsed, dr, dc); ok {
+			rng.sheetSpan = pe.sheetSpan
+			out = append(out, rng)
+		}
+	}
+	return out
+}
+
+// xlsxAppendRelTemplateDAGDeps 基于相对模板静态前驱列表快速收集单个公式节点在DAG中的所有上游公式索引
+// 入参: ev 公式求值器, fidx 每表按列公式行索引, tmpl 相对公式模板, curSheet 当前工作表0基索引, dr 行偏移, dc 列偏移, coordToIdx 坐标到节点下标映射, seen 去重时间戳切片, stamp 当前时间戳, deps 输出依赖下标切片指针
+func xlsxAppendRelTemplateDAGDeps(ev *xlsxFormulaEval, fidx []xlsxSheetFormulaIndex, tmpl *xlsxRelFormulaTemplate, curSheet, dr, dc int, coordToIdx map[xlsxCellCoord]int, seen []int, stamp int, deps *[]int) {
+	for _, pe := range tmpl.precEntries {
+		ts := pe.sheet
+		if pe.sameSheet {
+			ts = curSheet
+		}
+		var rng xlsxCellRange
+		if pe.isRange {
+			lRng, ok1 := ev.applyParsedRef(ts, pe.parsed, dr, dc)
+			rRng, ok2 := ev.applyParsedRef(ts, pe.parsed2, dr, dc)
+			if !ok1 || !ok2 {
+				continue
+			}
+			rng = xlsxCellRange{
+				sheet:     ts,
+				sheetSpan: pe.sheetSpan,
+				startRow:  min(lRng.startRow, rRng.startRow),
+				startCol:  min(lRng.startCol, rRng.startCol),
+				endRow:    max(lRng.endRow, rRng.endRow),
+				endCol:    max(lRng.endCol, rRng.endCol),
+			}
+		} else {
+			var ok bool
+			rng, ok = ev.applyParsedRef(ts, pe.parsed, dr, dc)
+			if !ok {
+				continue
+			}
+			rng.sheetSpan = pe.sheetSpan
+		}
+		for sOff := 0; sOff <= rng.sheetSpan; sOff++ {
+			si := rng.sheet + sOff
+			if si < 0 || si >= len(ev.sheets) || ev.sheets[si] == nil {
+				continue
+			}
+			sh := ev.sheets[si]
+			r0, c0, r1, c1 := ev.clampRange(sh, rng)
+			if r1 < r0 || c1 < c0 {
+				continue
+			}
+			if r0 == r1 && c0 == c1 {
+				if dIdx, ok := coordToIdx[xlsxCellCoord{sheet: si, row: r0, col: c0}]; ok && seen[dIdx] != stamp {
+					seen[dIdx] = stamp
+					*deps = append(*deps, dIdx)
+				}
+				continue
+			}
+			colMap := fidx[si].colRows
+			if len(colMap) == 0 {
+				continue
+			}
+			if c1-c0+1 <= len(colMap) {
+				for c := c0; c <= c1; c++ {
+					rows := colMap[c]
+					if len(rows) == 0 {
+						continue
+					}
+					pos := sort.SearchInts(rows, r0)
+					for pos < len(rows) && rows[pos] <= r1 {
+						if dIdx, ok := coordToIdx[xlsxCellCoord{sheet: si, row: rows[pos], col: c}]; ok && seen[dIdx] != stamp {
+							seen[dIdx] = stamp
+							*deps = append(*deps, dIdx)
+						}
+						pos++
+					}
+				}
+			} else {
+				for c, rows := range colMap {
+					if c < c0 || c > c1 || len(rows) == 0 {
+						continue
+					}
+					pos := sort.SearchInts(rows, r0)
+					for pos < len(rows) && rows[pos] <= r1 {
+						if dIdx, ok := coordToIdx[xlsxCellCoord{sheet: si, row: rows[pos], col: c}]; ok && seen[dIdx] != stamp {
+							seen[dIdx] = stamp
+							*deps = append(*deps, dIdx)
+						}
+						pos++
+					}
+				}
+			}
+		}
+	}
+}
+
 // xlsxCollectCellPrecedentRanges 解析单元格公式AST与dataTable元数据，收集其全部直接引用的工作簿区域切片
 // 入参: ev 公式求值器, si 工作表0基索引, r 单元格0基行号, c 单元格0基列号, cell 单元格值
 // 返回: []xlsxCellRange 直接引用区域切片, bool 是否包含易失函数, bool 是否包含动态引用
@@ -11597,7 +12183,17 @@ func xlsxCollectCellPrecedentRanges(ev *xlsxFormulaEval, si, r, c int, cell Cell
 		}
 	}
 	if ast == nil && cell.Formula != "" {
-		ast = ev.parseCached(cell.Formula)
+		if rTmpl, rDR, rDC, rok := ev.resolveRelativeTemplateWithTmpl(cell.Formula, r, c); rok {
+			if !rTmpl.precReady {
+				xlsxBuildRelTemplatePrec(ev, rTmpl, si)
+			}
+			if rTmpl.precCacheable {
+				return xlsxExpandRelTemplateRanges(ev, rTmpl, si, rDR, rDC, nil), rTmpl.precVolatile, rTmpl.precDynamic
+			}
+			ast, dr, dc = rTmpl.ast, rDR, rDC
+		} else {
+			ast = ev.parseCached(cell.Formula)
+		}
 	}
 	if ast == nil {
 		return nil, false, false
@@ -11770,7 +12366,7 @@ func xlsxBuildFormulaDepGraph(sheets []*Sheet, definedNames []DefinedName, exter
 							}
 						}
 					}
-				} else if cell.DynamicArray {
+				} else if cell.DynamicArray || cell.Raw == xlsxErrSpill {
 					g.dynamicNodes[u] = struct{}{}
 				}
 				rngs, vol, dyn := xlsxCollectCellPrecedentRanges(ev, si, r, c, cell)
@@ -12122,131 +12718,638 @@ func xlsxFindCircularReferences(sheets []*Sheet, definedNames []DefinedName, ext
 // 入参: sheets 工作表切片, sheetIDs 各表对应的Excel sheetId切片, definedNames 命名定义切片, externalLinks 外部链接切片, date1904 是否1904历法, calcProps 计算属性, cachedGraph 可选已缓存有效公式依赖图
 // 返回: []WorkbookCalcChainEntry 拓扑有序的有效计算链条目切片
 func xlsxBuildTopoCalcChain(sheets []*Sheet, sheetIDs []int, definedNames []DefinedName, externalLinks []WorkbookExternalLink, date1904 bool, calcProps *WorkbookCalcProperties, cachedGraph *xlsxFormulaDepGraph) []WorkbookCalcChainEntry {
-	var nodes []xlsxCellCoord
+	type topoNode struct {
+		coord   xlsxCellCoord
+		isArray bool
+	}
+	estNodes := 0
+	for _, s := range sheets {
+		if s != nil && s.hasFormula {
+			estNodes += len(s.Rows)
+		}
+	}
+	nodes := make([]topoNode, 0, estNodes)
+	fidx := make([]xlsxSheetFormulaIndex, len(sheets))
 	for si, s := range sheets {
-		if s == nil {
+		if s == nil || len(s.Rows) == 0 {
 			continue
 		}
+		var colRows map[int][]int
+		var colKeys []int
 		for _, r := range xlsxSortedRowKeys(s.Rows) {
 			cols := s.Rows[r]
-			for _, c := range xlsxSortedColKeys(cols) {
-				if xlsxCellHasFormula(cols[c]) {
-					nodes = append(nodes, xlsxCellCoord{sheet: si, row: r, col: c})
+			colKeys = colKeys[:0]
+			for c := range cols {
+				colKeys = append(colKeys, c)
+			}
+			sort.Ints(colKeys)
+			for _, c := range colKeys {
+				cell := cols[c]
+				if xlsxCellHasFormula(cell) {
+					if colRows == nil {
+						colRows = make(map[int][]int, 8)
+					}
+					colRows[c] = append(colRows[c], r)
+					nodes = append(nodes, topoNode{
+						coord:   xlsxCellCoord{sheet: si, row: r, col: c},
+						isArray: cell.DynamicArray || strings.EqualFold(cell.FormulaType, "array"),
+					})
 				}
 			}
 		}
+		fidx[si] = xlsxSheetFormulaIndex{colRows: colRows}
 	}
-	if len(nodes) == 0 {
+	n := len(nodes)
+	if n == 0 {
 		return nil
 	}
-	g := cachedGraph
-	if g == nil || !g.valid {
-		g = xlsxBuildFormulaDepGraph(sheets, definedNames, externalLinks, date1904, calcProps)
+	coordToIdx := make(map[xlsxCellCoord]int, n)
+	for i := range n {
+		coordToIdx[nodes[i].coord] = i
 	}
-	formulaSet := make(map[xlsxCellCoord]bool, len(nodes))
-	for _, u := range nodes {
-		formulaSet[u] = true
+	inDeg := make([]int, n)
+	outCount := make([]int, n)
+	edgeSrc := make([]int, 0, n*2)
+	edgeDst := make([]int, 0, n*2)
+	seen := make([]int, n)
+	addFormulaDep := func(uIdx, pIdx, stamp int) {
+		if pIdx == uIdx || seen[pIdx] == stamp {
+			return
+		}
+		seen[pIdx] = stamp
+		edgeSrc = append(edgeSrc, pIdx)
+		edgeDst = append(edgeDst, uIdx)
+		outCount[pIdx]++
+		inDeg[uIdx]++
 	}
-	inDeg := make(map[xlsxCellCoord]int, len(nodes))
-	adj := make(map[xlsxCellCoord][]xlsxCellCoord, len(nodes))
-	for _, u := range nodes {
-		inDeg[u] = 0
-	}
-	for _, u := range nodes {
-		preds := g.precedents[u]
-		for pi, p := range preds {
-			if !formulaSet[p] || p == u {
+	if cachedGraph != nil && cachedGraph.valid {
+		for uIdx := range n {
+			stamp := uIdx + 1
+			for _, p := range cachedGraph.precedents[nodes[uIdx].coord] {
+				if pIdx, ok := coordToIdx[p]; ok {
+					addFormulaDep(uIdx, pIdx, stamp)
+				}
+			}
+		}
+		for _, rd := range cachedGraph.rangeDeps {
+			uIdx, ok := coordToIdx[rd.dependent]
+			if !ok {
 				continue
 			}
-			dup := false
-			for j := 0; j < pi; j++ {
-				if preds[j] == p {
-					dup = true
-					break
+			for sOff := 0; sOff <= rd.rng.sheetSpan; sOff++ {
+				si := rd.rng.sheet + sOff
+				if si < 0 || si >= len(sheets) {
+					continue
+				}
+				colMap := fidx[si].colRows
+				for c, rows := range colMap {
+					if c < rd.rng.startCol || c > rd.rng.endCol || len(rows) == 0 {
+						continue
+					}
+					pos := sort.SearchInts(rows, rd.rng.startRow)
+					for pos < len(rows) && rows[pos] <= rd.rng.endRow {
+						if pIdx, pok := coordToIdx[xlsxCellCoord{sheet: si, row: rows[pos], col: c}]; pok && pIdx != uIdx {
+							edgeSrc = append(edgeSrc, pIdx)
+							edgeDst = append(edgeDst, uIdx)
+							outCount[pIdx]++
+							inDeg[uIdx]++
+						}
+						pos++
+					}
 				}
 			}
-			if !dup {
-				adj[p] = append(adj[p], u)
-				inDeg[u]++
+		}
+	} else {
+		ev := xlsxNewFormulaEvalWithLinks(sheets, definedNames, externalLinks, date1904)
+		ev.readOnly = true
+		ev.r1c1Mode = calcProps != nil && strings.EqualFold(strings.TrimSpace(calcProps.RefMode), "R1C1")
+		var depsBuf []int
+		lastSheet := -1
+		lastRow := -1
+		var lastRowMap map[int]Cell
+		for uIdx := range n {
+			nd := &nodes[uIdx]
+			if nd.coord.sheet != lastSheet || nd.coord.row != lastRow {
+				lastSheet = nd.coord.sheet
+				lastRow = nd.coord.row
+				lastRowMap = sheets[lastSheet].Rows[lastRow]
+			}
+			cell := lastRowMap[nd.coord.col]
+			stamp := uIdx + 1
+			if !ev.r1c1Mode && cell.Formula != "" && !strings.EqualFold(cell.FormulaType, "dataTable") && !strings.EqualFold(cell.FormulaType, "shared") {
+				if rTmpl, rdr, rdc, rok := ev.resolveRelativeTemplateWithTmpl(cell.Formula, nd.coord.row, nd.coord.col); rok {
+					if !rTmpl.precReady {
+						xlsxBuildRelTemplatePrec(ev, rTmpl, nd.coord.sheet)
+					}
+					if rTmpl.precCacheable {
+						depsBuf = depsBuf[:0]
+						xlsxAppendRelTemplateDAGDeps(ev, fidx, rTmpl, nd.coord.sheet, rdr, rdc, coordToIdx, seen, stamp, &depsBuf)
+						for _, pIdx := range depsBuf {
+							if pIdx == uIdx {
+								continue
+							}
+							edgeSrc = append(edgeSrc, pIdx)
+							edgeDst = append(edgeDst, uIdx)
+							outCount[pIdx]++
+							inDeg[uIdx]++
+						}
+						continue
+					}
+				}
+			}
+			rngs, _, _ := xlsxCollectCellPrecedentRanges(ev, nd.coord.sheet, nd.coord.row, nd.coord.col, cell)
+			for _, rng := range rngs {
+				if rng.extLinkIdx > 0 || rng.sheet < 0 || rng.sheet >= len(sheets) {
+					continue
+				}
+				for sOff := 0; sOff <= rng.sheetSpan; sOff++ {
+					si := rng.sheet + sOff
+					if si < 0 || si >= len(sheets) || sheets[si] == nil {
+						continue
+					}
+					r0, c0, r1, c1 := ev.clampRange(sheets[si], rng)
+					if r1 < r0 || c1 < c0 {
+						continue
+					}
+					if r0 == r1 && c0 == c1 {
+						if pIdx, ok := coordToIdx[xlsxCellCoord{sheet: si, row: r0, col: c0}]; ok {
+							addFormulaDep(uIdx, pIdx, stamp)
+						}
+						continue
+					}
+					colMap := fidx[si].colRows
+					if len(colMap) == 0 {
+						continue
+					}
+					if c1-c0+1 <= len(colMap) {
+						for c := c0; c <= c1; c++ {
+							rows := colMap[c]
+							if len(rows) == 0 {
+								continue
+							}
+							pos := sort.SearchInts(rows, r0)
+							for pos < len(rows) && rows[pos] <= r1 {
+								if pIdx, ok := coordToIdx[xlsxCellCoord{sheet: si, row: rows[pos], col: c}]; ok {
+									addFormulaDep(uIdx, pIdx, stamp)
+								}
+								pos++
+							}
+						}
+					} else {
+						for c, rows := range colMap {
+							if c < c0 || c > c1 || len(rows) == 0 {
+								continue
+							}
+							pos := sort.SearchInts(rows, r0)
+							for pos < len(rows) && rows[pos] <= r1 {
+								if pIdx, ok := coordToIdx[xlsxCellCoord{sheet: si, row: rows[pos], col: c}]; ok {
+									addFormulaDep(uIdx, pIdx, stamp)
+								}
+								pos++
+							}
+						}
+					}
+				}
 			}
 		}
 	}
-	for _, rd := range g.rangeDeps {
-		u := rd.dependent
-		if !formulaSet[u] {
-			continue
-		}
-		for _, p := range nodes {
-			if p != u && p.sheet >= rd.rng.sheet && p.sheet <= rd.rng.sheet+rd.rng.sheetSpan && p.row >= rd.rng.startRow && p.row <= rd.rng.endRow && p.col >= rd.rng.startCol && p.col <= rd.rng.endCol {
-				adj[p] = append(adj[p], u)
-				inDeg[u]++
-			}
+	outHead := make([]int, n+1)
+	for i := range n {
+		outHead[i+1] = outHead[i] + outCount[i]
+	}
+	outEdges := make([]int, len(edgeSrc))
+	outCur := make([]int, n)
+	copy(outCur, outHead[:n])
+	for ei := range edgeSrc {
+		src := edgeSrc[ei]
+		outEdges[outCur[src]] = edgeDst[ei]
+		outCur[src]++
+	}
+	layer := make([]int, 0, n)
+	for i := range n {
+		if inDeg[i] == 0 {
+			layer = append(layer, i)
 		}
 	}
-	sortCoords := func(s []xlsxCellCoord) {
-		sort.Slice(s, func(i, j int) bool {
-			if s[i].sheet != s[j].sheet {
-				return s[i].sheet < s[j].sheet
-			}
-			if s[i].row != s[j].row {
-				return s[i].row < s[j].row
-			}
-			return s[i].col < s[j].col
-		})
-	}
-	var layer []xlsxCellCoord
-	for _, u := range nodes {
-		if inDeg[u] == 0 {
-			layer = append(layer, u)
+	entries := make([]WorkbookCalcChainEntry, 0, n)
+	emitted := make([]bool, n)
+	var refBuf [16]byte
+	makeEntry := func(uIdx int, newLevel bool) WorkbookCalcChainEntry {
+		nd := &nodes[uIdx]
+		sid := nd.coord.sheet + 1
+		if nd.coord.sheet >= 0 && nd.coord.sheet < len(sheetIDs) && sheetIDs[nd.coord.sheet] > 0 {
+			sid = sheetIDs[nd.coord.sheet]
 		}
-	}
-	sortCoords(layer)
-	entries := make([]WorkbookCalcChainEntry, 0, len(nodes))
-	emitted := make(map[xlsxCellCoord]bool, len(nodes))
-	makeEntry := func(k xlsxCellCoord, newLevel bool) WorkbookCalcChainEntry {
-		sid := k.sheet + 1
-		if k.sheet >= 0 && k.sheet < len(sheetIDs) && sheetIDs[k.sheet] > 0 {
-			sid = sheetIDs[k.sheet]
-		}
-		cell := sheets[k.sheet].Cell(k.row, k.col)
-		isArr := cell.DynamicArray || strings.EqualFold(cell.FormulaType, "array")
 		return WorkbookCalcChainEntry{
-			Ref:      xlsxFormatCellRef(k.row, k.col),
+			Ref:      string(xlsxAppendCellRef(refBuf[:0], nd.coord.row, nd.coord.col)),
 			SheetID:  sid,
 			NewLevel: newLevel,
-			Array:    isArr,
+			Array:    nd.isArray,
 		}
 	}
+	var next []int
 	layerIdx := 0
 	for len(layer) > 0 {
-		var next []xlsxCellCoord
-		for i, u := range layer {
-			emitted[u] = true
-			entries = append(entries, makeEntry(u, layerIdx > 0 && i == 0))
-			for _, v := range adj[u] {
-				inDeg[v]--
-				if inDeg[v] == 0 {
-					next = append(next, v)
+		next = next[:0]
+		for i, uIdx := range layer {
+			emitted[uIdx] = true
+			entries = append(entries, makeEntry(uIdx, layerIdx > 0 && i == 0))
+			for ei := outHead[uIdx]; ei < outHead[uIdx+1]; ei++ {
+				vIdx := outEdges[ei]
+				inDeg[vIdx]--
+				if inDeg[vIdx] == 0 {
+					next = append(next, vIdx)
 				}
 			}
 		}
-		sortCoords(next)
-		layer = next
+		if len(next) > 1 {
+			sort.Ints(next)
+		}
+		layer, next = next, layer[:0]
 		layerIdx++
 	}
-	if len(entries) < len(nodes) {
-		var rem []xlsxCellCoord
-		for _, u := range nodes {
-			if !emitted[u] {
-				rem = append(rem, u)
+	if len(entries) < n {
+		remIdx := 0
+		for i := range n {
+			if !emitted[i] {
+				entries = append(entries, makeEntry(i, layerIdx > 0 && remIdx == 0))
+				remIdx++
 			}
-		}
-		sortCoords(rem)
-		for i, u := range rem {
-			entries = append(entries, makeEntry(u, layerIdx > 0 && i == 0))
 		}
 	}
 	return entries
+}
+
+// xlsxBuildTopoCalcChainXML 直接按拓扑层级将公式计算链流式序列化为xl/calcChain.xml字节以消除中间结构体与单元格引用字符串分配
+// 入参: sheets 工作表切片, sheetIDs 各工作表对应sheetId切片, definedNames 命名定义切片, externalLinks 外部链接切片, date1904 是否1904历法, calcProps 计算属性, cachedGraph 可复用有效依赖图(可为nil)
+// 返回: []byte calcChain.xml完整字节切片，无公式时返回nil
+func xlsxBuildTopoCalcChainXML(sheets []*Sheet, sheetIDs []int, definedNames []DefinedName, externalLinks []WorkbookExternalLink, date1904 bool, calcProps *WorkbookCalcProperties, cachedGraph *xlsxFormulaDepGraph) []byte {
+	type topoNode struct {
+		coord   xlsxCellCoord
+		isArray bool
+	}
+	estNodes := 0
+	for _, s := range sheets {
+		if s != nil && s.hasFormula {
+			estNodes += len(s.Rows)
+		}
+	}
+	nodes := make([]topoNode, 0, estNodes)
+	fidx := make([]xlsxSheetFormulaIndex, len(sheets))
+	for si, s := range sheets {
+		if s == nil || len(s.Rows) == 0 {
+			continue
+		}
+		var colRows map[int][]int
+		var colKeys []int
+		for _, r := range xlsxSortedRowKeys(s.Rows) {
+			cols := s.Rows[r]
+			colKeys = colKeys[:0]
+			for c := range cols {
+				colKeys = append(colKeys, c)
+			}
+			sort.Ints(colKeys)
+			for _, c := range colKeys {
+				cell := cols[c]
+				if xlsxCellHasFormula(cell) {
+					if colRows == nil {
+						colRows = make(map[int][]int, 8)
+					}
+					colRows[c] = append(colRows[c], r)
+					nodes = append(nodes, topoNode{
+						coord:   xlsxCellCoord{sheet: si, row: r, col: c},
+						isArray: cell.DynamicArray || strings.EqualFold(cell.FormulaType, "array"),
+					})
+				}
+			}
+		}
+		fidx[si] = xlsxSheetFormulaIndex{colRows: colRows}
+	}
+	n := len(nodes)
+	if n == 0 {
+		return nil
+	}
+	type sheetGridIdx struct {
+		maxRow   int
+		colSlots map[int]int
+		stride   int
+		grid     []int32
+	}
+	grids := make([]sheetGridIdx, len(sheets))
+	useGridAll := true
+	for si := range sheets {
+		colMap := fidx[si].colRows
+		if len(colMap) == 0 {
+			continue
+		}
+		maxR := -1
+		for _, rows := range colMap {
+			if len(rows) > 0 && rows[len(rows)-1] > maxR {
+				maxR = rows[len(rows)-1]
+			}
+		}
+		stride := len(colMap)
+		if maxR >= 0 && int64(maxR+1)*int64(stride) <= 1048576 {
+			slots := make(map[int]int, stride)
+			slotIdx := 0
+			for c := range colMap {
+				slots[c] = slotIdx
+				slotIdx++
+			}
+			g := make([]int32, (maxR+1)*stride)
+			grids[si] = sheetGridIdx{maxRow: maxR, colSlots: slots, stride: stride, grid: g}
+		} else {
+			useGridAll = false
+		}
+	}
+	var coordToIdx map[xlsxCellCoord]int
+	if !useGridAll {
+		coordToIdx = make(map[xlsxCellCoord]int, n)
+	}
+	for i := range n {
+		k := nodes[i].coord
+		sg := &grids[k.sheet]
+		if sg.grid != nil {
+			sg.grid[k.row*sg.stride+sg.colSlots[k.col]] = int32(i + 1)
+		} else {
+			coordToIdx[k] = i
+		}
+	}
+	lookupCoord := func(si, r, c int) (int, bool) {
+		sg := &grids[si]
+		if sg.grid != nil {
+			if r < 0 || r > sg.maxRow {
+				return 0, false
+			}
+			slot, ok := sg.colSlots[c]
+			if !ok {
+				return 0, false
+			}
+			v := sg.grid[r*sg.stride+slot]
+			if v <= 0 {
+				return 0, false
+			}
+			return int(v - 1), true
+		}
+		idx, ok := coordToIdx[xlsxCellCoord{sheet: si, row: r, col: c}]
+		return idx, ok
+	}
+	inDeg := make([]int, n)
+	outCount := make([]int, n)
+	edgeSrc := make([]int, 0, n*2)
+	edgeDst := make([]int, 0, n*2)
+	seen := make([]int, n)
+	addFormulaDep := func(uIdx, pIdx, stamp int) {
+		if pIdx == uIdx || seen[pIdx] == stamp {
+			return
+		}
+		seen[pIdx] = stamp
+		edgeSrc = append(edgeSrc, pIdx)
+		edgeDst = append(edgeDst, uIdx)
+		outCount[pIdx]++
+		inDeg[uIdx]++
+	}
+	if cachedGraph != nil && cachedGraph.valid {
+		for uIdx := range n {
+			stamp := uIdx + 1
+			for _, p := range cachedGraph.precedents[nodes[uIdx].coord] {
+				if pIdx, ok := lookupCoord(p.sheet, p.row, p.col); ok {
+					addFormulaDep(uIdx, pIdx, stamp)
+				}
+			}
+		}
+		for _, rd := range cachedGraph.rangeDeps {
+			uIdx, ok := lookupCoord(rd.dependent.sheet, rd.dependent.row, rd.dependent.col)
+			if !ok {
+				continue
+			}
+			for sOff := 0; sOff <= rd.rng.sheetSpan; sOff++ {
+				si := rd.rng.sheet + sOff
+				if si < 0 || si >= len(sheets) {
+					continue
+				}
+				colMap := fidx[si].colRows
+				for c, rows := range colMap {
+					if c < rd.rng.startCol || c > rd.rng.endCol || len(rows) == 0 {
+						continue
+					}
+					pos := sort.SearchInts(rows, rd.rng.startRow)
+					for pos < len(rows) && rows[pos] <= rd.rng.endRow {
+						if pIdx, pok := lookupCoord(si, rows[pos], c); pok && pIdx != uIdx {
+							edgeSrc = append(edgeSrc, pIdx)
+							edgeDst = append(edgeDst, uIdx)
+							outCount[pIdx]++
+							inDeg[uIdx]++
+						}
+						pos++
+					}
+				}
+			}
+		}
+	} else {
+		ev := xlsxNewFormulaEvalWithLinks(sheets, definedNames, externalLinks, date1904)
+		ev.readOnly = true
+		ev.r1c1Mode = calcProps != nil && strings.EqualFold(strings.TrimSpace(calcProps.RefMode), "R1C1")
+		lastSheet := -1
+		lastRow := -1
+		var lastRowMap map[int]Cell
+		addRangeDeps := func(uIdx, stamp int, rng xlsxCellRange) {
+			if rng.extLinkIdx > 0 || rng.sheet < 0 || rng.sheet >= len(sheets) {
+				return
+			}
+			for sOff := 0; sOff <= rng.sheetSpan; sOff++ {
+				si := rng.sheet + sOff
+				if si < 0 || si >= len(sheets) || sheets[si] == nil {
+					continue
+				}
+				r0, c0, r1, c1 := ev.clampRange(sheets[si], rng)
+				if r1 < r0 || c1 < c0 {
+					continue
+				}
+				if r0 == r1 && c0 == c1 {
+					if pIdx, ok := lookupCoord(si, r0, c0); ok {
+						addFormulaDep(uIdx, pIdx, stamp)
+					}
+					continue
+				}
+				colMap := fidx[si].colRows
+				if len(colMap) == 0 {
+					continue
+				}
+				if c1-c0+1 <= len(colMap) {
+					for c := c0; c <= c1; c++ {
+						rows := colMap[c]
+						if len(rows) == 0 {
+							continue
+						}
+						pos := sort.SearchInts(rows, r0)
+						for pos < len(rows) && rows[pos] <= r1 {
+							if pIdx, ok := lookupCoord(si, rows[pos], c); ok {
+								addFormulaDep(uIdx, pIdx, stamp)
+							}
+							pos++
+						}
+					}
+				} else {
+					for c, rows := range colMap {
+						if c < c0 || c > c1 || len(rows) == 0 {
+							continue
+						}
+						pos := sort.SearchInts(rows, r0)
+						for pos < len(rows) && rows[pos] <= r1 {
+							if pIdx, ok := lookupCoord(si, rows[pos], c); ok {
+								addFormulaDep(uIdx, pIdx, stamp)
+							}
+							pos++
+						}
+					}
+				}
+			}
+		}
+		for uIdx := range n {
+			nd := &nodes[uIdx]
+			if nd.coord.sheet != lastSheet || nd.coord.row != lastRow {
+				lastSheet = nd.coord.sheet
+				lastRow = nd.coord.row
+				lastRowMap = sheets[lastSheet].Rows[lastRow]
+			}
+			cell := lastRowMap[nd.coord.col]
+			stamp := uIdx + 1
+			if !ev.r1c1Mode && cell.Formula != "" && !strings.EqualFold(cell.FormulaType, "dataTable") && !strings.EqualFold(cell.FormulaType, "shared") {
+				if rTmpl, rdr, rdc, rok := ev.resolveRelativeTemplateWithTmpl(cell.Formula, nd.coord.row, nd.coord.col); rok {
+					if !rTmpl.precReady {
+						xlsxBuildRelTemplatePrec(ev, rTmpl, nd.coord.sheet)
+					}
+					if rTmpl.precCacheable {
+						for _, pe := range rTmpl.precEntries {
+							ts := pe.sheet
+							if pe.sameSheet {
+								ts = nd.coord.sheet
+							}
+							if !pe.isRange && pe.parsed.kind == 1 && pe.sheetSpan == 0 {
+								pr := pe.parsed
+								tr := pr.r0
+								if !pr.absR0 {
+									tr += rdr
+								}
+								tc := pr.c0
+								if !pr.absC0 {
+									tc += rdc
+								}
+								if tr >= 0 && tc >= 0 {
+									if pIdx, ok := lookupCoord(ts, tr, tc); ok {
+										addFormulaDep(uIdx, pIdx, stamp)
+									}
+								}
+								continue
+							}
+							if pe.isRange {
+								lRng, ok1 := ev.applyParsedRef(ts, pe.parsed, rdr, rdc)
+								rRng, ok2 := ev.applyParsedRef(ts, pe.parsed2, rdr, rdc)
+								if ok1 && ok2 {
+									addRangeDeps(uIdx, stamp, xlsxCellRange{
+										sheet:     ts,
+										sheetSpan: pe.sheetSpan,
+										startRow:  min(lRng.startRow, rRng.startRow),
+										startCol:  min(lRng.startCol, rRng.startCol),
+										endRow:    max(lRng.endRow, rRng.endRow),
+										endCol:    max(lRng.endCol, rRng.endCol),
+									})
+								}
+							} else if rng, ok := ev.applyParsedRef(ts, pe.parsed, rdr, rdc); ok {
+								rng.sheetSpan = pe.sheetSpan
+								addRangeDeps(uIdx, stamp, rng)
+							}
+						}
+						continue
+					}
+				}
+			}
+			rngs, _, _ := xlsxCollectCellPrecedentRanges(ev, nd.coord.sheet, nd.coord.row, nd.coord.col, cell)
+			for _, rng := range rngs {
+				addRangeDeps(uIdx, stamp, rng)
+			}
+		}
+	}
+	outHead := make([]int, n+1)
+	for i := range n {
+		outHead[i+1] = outHead[i] + outCount[i]
+	}
+	outEdges := make([]int, len(edgeSrc))
+	outCur := make([]int, n)
+	copy(outCur, outHead[:n])
+	for ei := range edgeSrc {
+		src := edgeSrc[ei]
+		outEdges[outCur[src]] = edgeDst[ei]
+		outCur[src]++
+	}
+	layer := make([]int, 0, n)
+	for i := range n {
+		if inDeg[i] == 0 {
+			layer = append(layer, i)
+		}
+	}
+	buf := make([]byte, 0, n*22+128)
+	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`...)
+	buf = append(buf, `<calcChain xmlns="`+xlsxNSMain+`">`...)
+	emitted := make([]bool, n)
+	emittedCount := 0
+	lastSheetID := 0
+	appendNode := func(uIdx int, newLevel bool) {
+		nd := &nodes[uIdx]
+		sid := nd.coord.sheet + 1
+		if nd.coord.sheet >= 0 && nd.coord.sheet < len(sheetIDs) && sheetIDs[nd.coord.sheet] > 0 {
+			sid = sheetIDs[nd.coord.sheet]
+		}
+		buf = append(buf, `<c r="`...)
+		buf = xlsxAppendCellRef(buf, nd.coord.row, nd.coord.col)
+		buf = append(buf, '"')
+		if sid > 0 && sid != lastSheetID {
+			buf = append(buf, ` i="`...)
+			buf = strconv.AppendInt(buf, int64(sid), 10)
+			buf = append(buf, '"')
+			lastSheetID = sid
+		}
+		if newLevel {
+			buf = append(buf, ` l="1"`...)
+		}
+		if nd.isArray {
+			buf = append(buf, ` a="1"`...)
+		}
+		buf = append(buf, `/>`...)
+	}
+	var next []int
+	layerIdx := 0
+	for len(layer) > 0 {
+		next = next[:0]
+		for i, uIdx := range layer {
+			emitted[uIdx] = true
+			emittedCount++
+			appendNode(uIdx, layerIdx > 0 && i == 0)
+			for ei := outHead[uIdx]; ei < outHead[uIdx+1]; ei++ {
+				vIdx := outEdges[ei]
+				inDeg[vIdx]--
+				if inDeg[vIdx] == 0 {
+					next = append(next, vIdx)
+				}
+			}
+		}
+		if len(next) > 1 {
+			sort.Ints(next)
+		}
+		layer, next = next, layer[:0]
+		layerIdx++
+	}
+	if emittedCount < n {
+		remIdx := 0
+		for i := range n {
+			if !emitted[i] {
+				appendNode(i, layerIdx > 0 && remIdx == 0)
+				remIdx++
+			}
+		}
+	}
+	return append(buf, `</calcChain>`...)
 }
 
 // EvaluateFormulas 重新求值工作簿中全部公式单元格并按样式格式刷新显示文本
@@ -12279,7 +13382,7 @@ func (wb *Workbook) EvaluateFormulasContext(ctx context.Context, opts ...EvalOpt
 		if wb.dirtyCells != nil {
 			clear(wb.dirtyCells)
 		}
-		wb.depGraph = xlsxBuildFormulaDepGraph(wb.Sheets, wb.DefinedNames, wb.ExternalLinks, wb.Date1904, wb.CalcProperties)
+		wb.depGraph = nil
 	}
 	return err
 }
@@ -12423,13 +13526,27 @@ func (wb *Workbook) calcCellAtContext(ctx context.Context, si, r, c int, opts ..
 	}
 	maxIter := 1
 	iterDelta := 0.001
-	if wb.CalcProperties != nil && wb.CalcProperties.Iterate {
-		ev.iterMode = true
-		ev.iterPrev = make(map[xlsxCellCoord]xlsxFormulaValue)
-		maxIter = ev.resolveMaxIter(wb.CalcProperties.IterateCount)
+	iterEnable := wb.CalcProperties != nil && wb.CalcProperties.Iterate
+	iterCount := 0
+	if wb.CalcProperties != nil {
+		iterCount = wb.CalcProperties.IterateCount
 		if wb.CalcProperties.IterateDelta > 0 && isFiniteFloat(wb.CalcProperties.IterateDelta) {
 			iterDelta = wb.CalcProperties.IterateDelta
 		}
+	}
+	if cfg.hasIter {
+		iterEnable = cfg.iterEnable
+		if cfg.iterMax > 0 {
+			iterCount = cfg.iterMax
+		}
+		if cfg.iterDelta > 0 && isFiniteFloat(cfg.iterDelta) {
+			iterDelta = cfg.iterDelta
+		}
+	}
+	if iterEnable {
+		ev.iterMode = true
+		ev.iterPrev = make(map[xlsxCellCoord]xlsxFormulaValue)
+		maxIter = ev.resolveMaxIter(iterCount)
 	}
 	fidx := xlsxBuildFormulaIndices(wb.Sheets)
 	color := make(map[xlsxCellCoord]uint8)
@@ -13130,7 +14247,7 @@ func (p *xlsxFormulaParser) parsePrimary() *xlsxExpr {
 // 返回: *xlsxExpr 已分配的AST节点指针
 func (e *xlsxFormulaEval) allocExpr(node xlsxExpr) *xlsxExpr {
 	if len(e.exprChunk) == cap(e.exprChunk) {
-		e.exprChunk = make([]xlsxExpr, 0, 256)
+		e.exprChunk = make([]xlsxExpr, 0, 512)
 	}
 	idx := len(e.exprChunk)
 	e.exprChunk = append(e.exprChunk, node)
@@ -13146,7 +14263,7 @@ func (e *xlsxFormulaEval) allocArgs(src []*xlsxExpr) []*xlsxExpr {
 		return nil
 	}
 	if len(e.argChunk)+n > cap(e.argChunk) {
-		capSize := 256
+		capSize := 512
 		if n > capSize {
 			capSize = n
 		}
@@ -13155,6 +14272,47 @@ func (e *xlsxFormulaEval) allocArgs(src []*xlsxExpr) []*xlsxExpr {
 	start := len(e.argChunk)
 	e.argChunk = append(e.argChunk, src...)
 	return e.argChunk[start : start+n : start+n]
+}
+
+// resolveRelativeTemplateWithTmpl 将非共享同构公式归一化为相对坐标AST模板并返回模板指针与偏移量
+// 入参: formula 原始公式字符串, row 当前单元格0基行号, col 当前单元格0基列号
+// 返回: *xlsxRelFormulaTemplate 模板指针, int 行偏移量, int 列偏移量, bool 是否命中模板复用
+func (e *xlsxFormulaEval) resolveRelativeTemplateWithTmpl(formula string, row, col int) (*xlsxRelFormulaTemplate, int, int, bool) {
+	if e.r1c1Mode || formula == "" {
+		return nil, 0, 0, false
+	}
+	keyBytes, ok := xlsxNormalizeRelativeFormulaKey(formula, row, col, e.normBuf[:0])
+	e.normBuf = keyBytes
+	if !ok {
+		return nil, 0, 0, false
+	}
+	if e.relTemplates != nil {
+		if tmpl, hit := e.relTemplates[string(keyBytes)]; hit {
+			return tmpl, row - tmpl.baseRow, col - tmpl.baseCol, true
+		}
+	}
+	ast := e.parseCached(formula)
+	if e.relTemplates == nil {
+		e.relTemplates = make(map[string]*xlsxRelFormulaTemplate, 16)
+	}
+	tmpl := &xlsxRelFormulaTemplate{
+		ast:     ast,
+		baseRow: row,
+		baseCol: col,
+	}
+	e.relTemplates[string(keyBytes)] = tmpl
+	return tmpl, 0, 0, true
+}
+
+// resolveRelativeTemplate 将非共享同构公式归一化为相对坐标AST模板并复用已有AST与偏移量
+// 入参: formula 原始公式字符串, row 当前单元格0基行号, col 当前单元格0基列号
+// 返回: *xlsxExpr 共享AST根节点, int 行偏移量, int 列偏移量, bool 是否命中模板复用
+func (e *xlsxFormulaEval) resolveRelativeTemplate(formula string, row, col int) (*xlsxExpr, int, int, bool) {
+	tmpl, dr, dc, ok := e.resolveRelativeTemplateWithTmpl(formula, row, col)
+	if !ok {
+		return nil, 0, 0, false
+	}
+	return tmpl.ast, dr, dc, true
 }
 
 // parseCached 缓存并返回公式文本对应的抽象语法树（复用词法缓冲与分块节点Arena）
@@ -14264,7 +15422,13 @@ func (e *xlsxFormulaEval) evalCellRaw(sheetIdx, row, col int) xlsxFormulaValue {
 		if cell.Formula == "" {
 			return e.cellToValue(cell)
 		}
-		ast = e.parseCached(cell.Formula)
+		if rAST, rdr, rdc, rok := e.resolveRelativeTemplate(cell.Formula, row, col); rok {
+			ast = rAST
+			newDR = rdr
+			newDC = rdc
+		} else {
+			ast = e.parseCached(cell.Formula)
+		}
 	}
 	e.visiting[key] = true
 	e.depth++
@@ -16328,7 +17492,7 @@ func (e *xlsxFormulaEval) evalBinaryOp(op string, lv, rv xlsxFormulaValue) xlsxF
 	return xlsxFormulaErrVal(xlsxErrValue)
 }
 
-// visitNumbersOpt 流式遍历参数列表中的所有参与聚合数值，跳过稀疏空行空列且不物化中间切片
+// visitNumbersOpt 流式遍历参数列表中的所有参与聚合数值，跳过稀疏空行空列且不构造中间切片
 // 入参: args 函数参数AST切片, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号, skipHidden 是否跳过隐藏行, skipErrors 是否忽略错误值, visit 每个数值的流式处理回调
 // 返回: string 未忽略的Excel错误码
 func (e *xlsxFormulaEval) visitNumbersOpt(args []*xlsxExpr, sheetIdx, curRow, curCol int, skipHidden, skipErrors bool, visit func(float64)) string {
@@ -19095,7 +20259,13 @@ func (e *xlsxFormulaEval) fnMultiCondAgg(fn string, args []*xlsxExpr, sheetIdx, 
 		}
 		pairStart = 1
 	}
-	evaled := make([]xlsxFormulaValue, len(args))
+	var evaledBuf [8]xlsxFormulaValue
+	var evaled []xlsxFormulaValue
+	if len(args) <= len(evaledBuf) {
+		evaled = evaledBuf[:len(args)]
+	} else {
+		evaled = make([]xlsxFormulaValue, len(args))
+	}
 	needBroadcast := false
 	for i, a := range args {
 		evaled[i] = e.evalExpr(a, sheetIdx, curRow, curCol)
@@ -19200,8 +20370,17 @@ func (e *xlsxFormulaEval) fnMultiCondAgg(fn string, args []*xlsxExpr, sheetIdx, 
 	tRows := targetRef.endRow - targetRef.startRow + 1
 	tCols := targetRef.endCol - targetRef.startCol + 1
 	nPairs := (len(args) - pairStart) / 2
-	critRefs := make([]xlsxCellRange, nPairs)
-	critVals := make([]xlsxFormulaValue, nPairs)
+	var critRefsBuf [4]xlsxCellRange
+	var critValsBuf [4]xlsxFormulaValue
+	var critRefs []xlsxCellRange
+	var critVals []xlsxFormulaValue
+	if nPairs <= len(critRefsBuf) {
+		critRefs = critRefsBuf[:nPairs]
+		critVals = critValsBuf[:nPairs]
+	} else {
+		critRefs = make([]xlsxCellRange, nPairs)
+		critVals = make([]xlsxFormulaValue, nPairs)
+	}
 	for i := 0; i < nPairs; i++ {
 		rv := evaled[pairStart+i*2]
 		if rv.kind == xlsxValErr {
@@ -19340,7 +20519,13 @@ func (e *xlsxFormulaEval) fnMultiCondAgg(fn string, args []*xlsxExpr, sheetIdx, 
 		if !vertical {
 			nLen = c1 - c0 + 1
 		}
-		critIndices := make([]*xlsxVecIndex, nPairs)
+		var critIdxBuf [4]*xlsxVecIndex
+		var critIndices []*xlsxVecIndex
+		if nPairs <= len(critIdxBuf) {
+			critIndices = critIdxBuf[:nPairs]
+		} else {
+			critIndices = make([]*xlsxVecIndex, nPairs)
+		}
 		driverIdx := -1
 		var driverPos []int
 		needOrder := fn == "SUMIFS" || fn == "AVERAGEIFS"
@@ -19534,7 +20719,7 @@ func (e *xlsxFormulaEval) fnMultiCondAgg(fn string, args []*xlsxExpr, sheetIdx, 
 	}
 }
 
-// fnVLookup 实现VLOOKUP精确与有序近似纵向查找函数（单元格引用走首列惰性索引免全表物化）
+// fnVLookup 实现VLOOKUP精确与有序近似纵向查找函数（单元格引用走首列惰性索引免全表展开）
 // 入参: args 参数AST切片, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号
 // 返回: xlsxFormulaValue 查找命中的公式值或错误值
 func (e *xlsxFormulaEval) fnVLookup(args []*xlsxExpr, sheetIdx, curRow, curCol int) xlsxFormulaValue {
@@ -19636,7 +20821,7 @@ func (e *xlsxFormulaEval) fnVLookup(args []*xlsxExpr, sheetIdx, curRow, curCol i
 	return xlsxFormulaErrVal(xlsxErrNA)
 }
 
-// fnHLookup 实现HLOOKUP精确与有序近似横向查找函数（单元格引用走首行惰性索引免全表物化）
+// fnHLookup 实现HLOOKUP精确与有序近似横向查找函数（单元格引用走首行惰性索引免全表展开）
 // 入参: args 参数AST切片, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号
 // 返回: xlsxFormulaValue 查找命中的公式值或错误值
 func (e *xlsxFormulaEval) fnHLookup(args []*xlsxExpr, sheetIdx, curRow, curCol int) xlsxFormulaValue {
@@ -20212,7 +21397,7 @@ func (e *xlsxFormulaEval) fnIndex(args []*xlsxExpr, sheetIdx, curRow, curCol int
 	return mat[rNum-1][cNum-1]
 }
 
-// fnMatch 实现MATCH精确(0)、有序升序(1)与有序降序(-1)一维位置查找函数（单元格引用走惰性向量索引免全表物化）
+// fnMatch 实现MATCH精确(0)、有序升序(1)与有序降序(-1)一维位置查找函数（单元格引用走惰性向量索引免全表展开）
 // 入参: args 参数AST切片, sheetIdx 当前工作表0基索引, curRow 当前单元格0基行号, curCol 当前单元格0基列号
 // 返回: xlsxFormulaValue 1基匹配位置或#N/A错误值
 func (e *xlsxFormulaEval) fnMatch(args []*xlsxExpr, sheetIdx, curRow, curCol int) xlsxFormulaValue {
@@ -36043,64 +37228,110 @@ func (e *xlsxFormulaEval) evalFieldValueScalar(baseVal xlsxFormulaValue, field s
 	if field == "" {
 		return xlsxFormulaErrVal(xlsxErrField)
 	}
-	if baseVal.kind == xlsxValRef && baseVal.ref.extLinkIdx == 0 && baseVal.ref.sheetSpan == 0 {
+	var richObj *CellRichValue
+	if baseVal.richVal != nil {
+		richObj = baseVal.richVal
+	} else if baseVal.kind == xlsxValRef && baseVal.ref.extLinkIdx == 0 && baseVal.ref.sheetSpan == 0 {
 		if baseVal.ref.sheet >= 0 && baseVal.ref.sheet < len(e.sheets) && e.sheets[baseVal.ref.sheet] != nil {
 			sh := e.sheets[baseVal.ref.sheet]
 			cell := sh.Cell(baseVal.ref.startRow, baseVal.ref.startCol)
-			if cell.RichValue != nil {
-				var val any
-				var found bool
-				if len(cell.RichValue.Fields) > 0 {
-					val, found = cell.RichValue.Fields[field]
-					if !found {
-						for k, v := range cell.RichValue.Fields {
-							if strings.EqualFold(k, field) {
-								val = v
-								found = true
-								break
-							}
-						}
+			richObj = cell.RichValue
+		}
+	}
+	if richObj != nil {
+		var val any
+		var found bool
+		if len(richObj.Fields) > 0 {
+			val, found = richObj.Fields[field]
+			if !found {
+				for k, v := range richObj.Fields {
+					if strings.EqualFold(k, field) {
+						val = v
+						found = true
+						break
 					}
 				}
-				if !found && cell.RichValue.IsError {
-					switch strings.ToLower(field) {
-					case "_errorcode", "errorcode":
-						if cell.RichValue.ErrorCode != "" {
-							val, found = cell.RichValue.ErrorCode, true
-						}
-					case "_errormessage", "errormessage":
-						if cell.RichValue.ErrorMessage != "" {
-							val, found = cell.RichValue.ErrorMessage, true
-						}
-					case "_errorsubtype", "errorsubtype":
-						if cell.RichValue.ErrorSubType != "" {
-							val, found = cell.RichValue.ErrorSubType, true
-						}
-					}
+			}
+		}
+		if !found && richObj.IsError {
+			switch strings.ToLower(field) {
+			case "_errorcode", "errorcode":
+				if richObj.ErrorCode != "" {
+					val, found = richObj.ErrorCode, true
 				}
-				if found {
-					switch x := val.(type) {
-					case string:
-						tr := strings.TrimSpace(x)
-						if strings.EqualFold(tr, "TRUE") {
-							return xlsxFormulaBoolVal(true)
-						}
-						if strings.EqualFold(tr, "FALSE") {
-							return xlsxFormulaBoolVal(false)
-						}
-						if fv, err := strconv.ParseFloat(tr, 64); err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0) {
-							return xlsxFormulaNumVal(fv)
-						}
-						return xlsxFormulaStrVal(x)
-					case *CellRichValue:
-						if x != nil && x.DisplayText != "" {
-							return xlsxFormulaStrVal(x.DisplayText)
-						}
+			case "_errormessage", "errormessage":
+				if richObj.ErrorMessage != "" {
+					val, found = richObj.ErrorMessage, true
+				}
+			case "_errorsubtype", "errorsubtype":
+				if richObj.ErrorSubType != "" {
+					val, found = richObj.ErrorSubType, true
+				}
+			}
+		}
+		if found {
+			convertRichVal := func(v any) xlsxFormulaValue {
+				switch x := v.(type) {
+				case string:
+					tr := strings.TrimSpace(x)
+					if strings.EqualFold(tr, "TRUE") {
+						return xlsxFormulaBoolVal(true)
+					}
+					if strings.EqualFold(tr, "FALSE") {
+						return xlsxFormulaBoolVal(false)
+					}
+					if fv, err := strconv.ParseFloat(tr, 64); err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0) {
+						return xlsxFormulaNumVal(fv)
+					}
+					return xlsxFormulaStrVal(x)
+				case *CellRichValue:
+					if x == nil {
 						return xlsxFormulaErrVal(xlsxErrField)
-					default:
-						return xlsxAnyToFormulaValue(val, e.date1904)
 					}
+					return xlsxFormulaValue{kind: xlsxValStr, str: x.DisplayText, richVal: x}
+				default:
+					return xlsxAnyToFormulaValue(v, e.date1904)
 				}
+			}
+			switch arr := val.(type) {
+			case []any:
+				if len(arr) == 0 {
+					return xlsxFormulaErrVal(xlsxErrField)
+				}
+				items := make([]xlsxFormulaValue, len(arr))
+				for i, elem := range arr {
+					items[i] = convertRichVal(elem)
+				}
+				return xlsxFormulaValue{kind: xlsxValArray, rows: len(items), cols: 1, items: items}
+			case []*CellRichValue:
+				if len(arr) == 0 {
+					return xlsxFormulaErrVal(xlsxErrField)
+				}
+				items := make([]xlsxFormulaValue, len(arr))
+				for i, elem := range arr {
+					items[i] = convertRichVal(elem)
+				}
+				return xlsxFormulaValue{kind: xlsxValArray, rows: len(items), cols: 1, items: items}
+			case []string:
+				if len(arr) == 0 {
+					return xlsxFormulaErrVal(xlsxErrField)
+				}
+				items := make([]xlsxFormulaValue, len(arr))
+				for i, elem := range arr {
+					items[i] = convertRichVal(elem)
+				}
+				return xlsxFormulaValue{kind: xlsxValArray, rows: len(items), cols: 1, items: items}
+			case []float64:
+				if len(arr) == 0 {
+					return xlsxFormulaErrVal(xlsxErrField)
+				}
+				items := make([]xlsxFormulaValue, len(arr))
+				for i, elem := range arr {
+					items[i] = xlsxFormulaNumVal(elem)
+				}
+				return xlsxFormulaValue{kind: xlsxValArray, rows: len(items), cols: 1, items: items}
+			default:
+				return convertRichVal(val)
 			}
 		}
 	}
@@ -37237,8 +38468,16 @@ func (wb *Workbook) EvaluateDirtyFormulasContext(ctx context.Context, opts ...Ev
 	if len(wb.Sheets) == 0 {
 		return nil
 	}
-	if wb.depGraph == nil || !wb.depGraph.valid || wb.dirtyFull || (wb.dirtyData && len(wb.dirtyCells) == 0) || (wb.CalcProperties != nil && wb.CalcProperties.Iterate) {
+	cfg := applyEvalOptions(opts)
+	iterEnable := wb.CalcProperties != nil && wb.CalcProperties.Iterate
+	if cfg.hasIter {
+		iterEnable = cfg.iterEnable
+	}
+	if wb.dirtyFull || (wb.dirtyData && len(wb.dirtyCells) == 0) || iterEnable {
 		return wb.EvaluateFormulasContext(ctx, opts...)
+	}
+	if wb.depGraph == nil || !wb.depGraph.valid {
+		wb.depGraph = xlsxBuildFormulaDepGraph(wb.Sheets, wb.DefinedNames, wb.ExternalLinks, wb.Date1904, wb.CalcProperties)
 	}
 	g := wb.depGraph
 	expandDirtySet := func(dataSeeds, formulaSeeds []xlsxCellCoord) map[xlsxCellCoord]bool {
@@ -37386,7 +38625,6 @@ func (wb *Workbook) EvaluateDirtyFormulasContext(ctx context.Context, opts ...Ev
 		clear(wb.dirtyCells)
 		return nil
 	}
-	cfg := applyEvalOptions(opts)
 	ev := xlsxNewFormulaEvalWithLinks(wb.Sheets, wb.DefinedNames, wb.ExternalLinks, wb.Date1904)
 	ev.ctx = ctx
 	ev.resolver = cfg.resolver

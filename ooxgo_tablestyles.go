@@ -272,8 +272,8 @@ var (
 		SlideTableStyleDarkStyle2Accent3Accent4: {ID: SlideTableStyleDarkStyle2Accent3Accent4, Name: "Dark Style 2 - Accent 3/Accent 4", Kind: pptTblKindDark2, Accent: "accent3", Accent2: "accent4"},
 		SlideTableStyleDarkStyle2Accent5Accent6: {ID: SlideTableStyleDarkStyle2Accent5Accent6, Name: "Dark Style 2 - Accent 5/Accent 6", Kind: pptTblKindDark2, Accent: "accent5", Accent2: "accent6"},
 	}
-	pptBuiltinTableStyleOnce  sync.Once
-	pptBuiltinTableStyleCache map[string]*pptTableStyle
+	pptBuiltinTableStyleMu    sync.RWMutex
+	pptBuiltinTableStyleCache = make(map[string]*pptTableStyle, 8)
 	xlsxTableAccentOrder      = [7]string{"dk1", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6"}
 )
 
@@ -518,7 +518,8 @@ func parseTableStylesDefWithThemeOpts(data []byte, th *themeData, opts ...mceOpt
 	if merr != nil {
 		return nil, merr
 	}
-	sc := newXMLScanner(processed)
+	sc := acquireXMLScanner(processed)
+	defer releaseXMLScanner(sc)
 	hasRoot := false
 	var out []SlideTableStyleDef
 	for sc.next() {
@@ -1167,7 +1168,8 @@ func parsePPTTableStylesChecked(data []byte, opts ...mceOption) (map[string]*ppt
 	if err != nil {
 		return nil, err
 	}
-	sc := newXMLScanner(processed)
+	sc := acquireXMLScanner(processed)
+	defer releaseXMLScanner(sc)
 	for sc.next() {
 		if sc.kind == xmlStart && sc.isLocal("tblStyle") {
 			ts := scanPPTTableStyle(sc)
@@ -1679,20 +1681,7 @@ func scanPPTTableLineRef(sc *xmlScanner) pptTableStyleRef {
 	return pptTableStyleRef{Has: true, Index: int(idx), Color: c}
 }
 
-// ensurePPTBuiltinTableStyles 按需构建并缓存全部74种PowerPoint标准内置表格样式
-// 返回: map[string]*pptTableStyle 内置表格样式映射表
-func ensurePPTBuiltinTableStyles() map[string]*pptTableStyle {
-	pptBuiltinTableStyleOnce.Do(func() {
-		cache := make(map[string]*pptTableStyle, len(pptBuiltinTableStyleSpecs))
-		for id, spec := range pptBuiltinTableStyleSpecs {
-			cache[id] = buildPPTBuiltinTableStyle(spec)
-		}
-		pptBuiltinTableStyleCache = cache
-	})
-	return pptBuiltinTableStyleCache
-}
-
-// lookupPPTTableStyle 优先在文档自定义tableStyles中查找，未命中时回退至74种Office标准内置预设
+// lookupPPTTableStyle 优先在文档自定义tableStyles中查找，未命中时按单个GUID惰性构建并缓存对应Office内置预设
 // 入参: styleID 表格样式GUID, custom 文档自定义表格样式映射表
 // 返回: *pptTableStyle 匹配的表格样式，未命中时返回nil
 func lookupPPTTableStyle(styleID string, custom map[string]*pptTableStyle) *pptTableStyle {
@@ -1703,11 +1692,25 @@ func lookupPPTTableStyle(styleID string, custom map[string]*pptTableStyle) *pptT
 	if ts := custom[key]; ts != nil {
 		return ts
 	}
-	builtins := ensurePPTBuiltinTableStyles()
-	if ts, ok := builtins[key]; ok {
+	pptBuiltinTableStyleMu.RLock()
+	ts, ok := pptBuiltinTableStyleCache[key]
+	pptBuiltinTableStyleMu.RUnlock()
+	if ok {
 		return ts
 	}
-	return nil
+	spec, exists := pptBuiltinTableStyleSpecs[key]
+	if !exists {
+		return nil
+	}
+	built := buildPPTBuiltinTableStyle(spec)
+	pptBuiltinTableStyleMu.Lock()
+	if existing, found := pptBuiltinTableStyleCache[key]; found {
+		pptBuiltinTableStyleMu.Unlock()
+		return existing
+	}
+	pptBuiltinTableStyleCache[key] = built
+	pptBuiltinTableStyleMu.Unlock()
+	return built
 }
 
 // resolvePPTTableFill 结合主题fmtScheme与phClr基准色求值表格直接填充或fillRef引用
@@ -1959,7 +1962,7 @@ func resolvePPTTableCellStyleBandWithBlip(style *pptTableStyle, row, col, numRow
 	return out
 }
 
-// applyPPTTablePartToCell 按分区优先级将表格分区样式叠加到单元格解析结果并用显式无边框哨兵保留noFill抑制语义
+// applyPPTTablePartToCell 按分区优先级将表格分区样式叠加到单元格解析结果并用显式无边框标记保留noFill抑制语义
 // 入参: dst 目标单元格解析样式, part 表格分区样式, prio 分区优先级(1=WholeTbl至5=Corner), atTop 是否处于子区域顶边, atRight 是否处于子区域右边, atBottom 是否处于子区域底边, atLeft 是否处于子区域左边, theme 文档主题数据, clrMap 颜色槽位映射表, resolveBlip OPC图片关系ID解析回调
 func applyPPTTablePartToCell(dst *pptTableCellResolvedStyle, part *pptTablePartStyle, prio uint8, atTop, atRight, atBottom, atLeft bool, theme *themeData, clrMap map[string]string, resolveBlip func(rid string) ([]byte, string, bool)) {
 	if part == nil {

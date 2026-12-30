@@ -89,7 +89,7 @@ const (
 	readerSceneCacheCap            = 8
 )
 
-// 顶层导出哨兵错误
+// 顶层预定义错误
 var (
 	// ErrOutOfRange 表示请求的页码、工作表或元素索引超出有效范围
 	ErrOutOfRange = errors.New("index out of range")
@@ -339,6 +339,10 @@ type readerConfig struct {
 	tempDir              string
 	disableTempFiles     bool
 	sceneOutlineMode     SceneOutlineMode
+	evalFormulasOnOpen   bool
+	zeroCopyReadOnly     bool
+	layoutWorkers        int
+	maxPages             int
 }
 
 // writeConfig 保存写出OOXML文档时的内部配置项
@@ -444,10 +448,12 @@ type Reader struct {
 	file             *os.File
 	tempPath         string
 	sceneOutlineMode SceneOutlineMode
+	zeroCopyReadOnly bool
 	sceneCacheMu     sync.Mutex
 	sceneCache       []readerSceneCacheEntry
-	fontBlobMu       sync.Mutex
-	publicFontBlobs  map[sceneBlobRef][]byte
+	sceneFlights     map[int]*readerSceneFlight
+	sceneOutlineMu   sync.Mutex
+	sceneOutlined    map[*PageScene]bool
 	mu               sync.Mutex
 	closed           bool
 	activeReads      int
@@ -466,6 +472,13 @@ type readerPartReadCloser struct {
 type readerSceneCacheEntry struct {
 	index int
 	scene *PageScene
+}
+
+// readerSceneFlight 表示Reader单页场景并发构建的单飞同步状态
+type readerSceneFlight struct {
+	done  chan struct{}
+	scene *PageScene
+	err   error
 }
 
 // WithPassword 配置打开受MS-OFFCRYPTO加密保护文档的口令
@@ -626,6 +639,15 @@ func WithSheetFilter(names ...string) ReaderOption {
 	}
 }
 
+// WithSheetEvaluateFormulasOnOpen 配置Excel工作簿解析与渲染时是否强制重算全部公式（默认false直接读取缓存值，文件显式声明fullCalcOnLoad="1"时按标准自动重算，为true时不阻塞Open阶段而在工作簿解析或渲染时统一强制重算）
+// 入参: enable 是否强制重算全部公式
+// 返回: ReaderOption 阅读器配置项
+func WithSheetEvaluateFormulasOnOpen(enable bool) ReaderOption {
+	return func(c *readerConfig) {
+		c.evalFormulasOnOpen = enable
+	}
+}
+
 // WithRevisionMode 配置打开Word文档时的修订痕迹视图模式（如final/original/all）
 // 入参: mode 修订视图模式名称
 // 返回: ReaderOption 阅读器配置项
@@ -671,12 +693,39 @@ func WithReaderDisableTempFiles() ReaderOption {
 	}
 }
 
-// WithSceneOutlineMode 配置PageScene与ViewPageScene中字形1-EM矢量轮廓与预解码位图的物化模式
-// 入参: mode 轮廓物化模式（SceneOutlineAuto/SceneOutlineSkip/SceneOutlineAlways）
+// WithSceneOutlineMode 配置PageScene与ViewPageScene中字形1-EM矢量轮廓与预解码位图的生成模式
+// 入参: mode 轮廓生成模式（SceneOutlineAuto/SceneOutlineSkip/SceneOutlineAlways）
 // 返回: ReaderOption 阅读器配置项
 func WithSceneOutlineMode(mode SceneOutlineMode) ReaderOption {
 	return func(c *readerConfig) {
 		c.sceneOutlineMode = mode
+	}
+}
+
+// WithZeroCopyReadOnly 配置是否启用只读零拷贝模式，启用后PageScene、Workbook()与WordDocument()均进入只读零拷贝模式，调用方不得修改返回对象且不适用于编辑写回
+// 入参: enable 是否启用只读零拷贝模式
+// 返回: ReaderOption 阅读器配置项
+func WithZeroCopyReadOnly(enable bool) ReaderOption {
+	return func(c *readerConfig) {
+		c.zeroCopyReadOnly = enable
+	}
+}
+
+// WithLayoutWorkers 配置分页与多页布局并行度（<=0表示按需自动并行）
+// 入参: workers 并行工作协程数
+// 返回: ReaderOption 阅读器配置项
+func WithLayoutWorkers(workers int) ReaderOption {
+	return func(c *readerConfig) {
+		c.layoutWorkers = workers
+	}
+}
+
+// WithMaxPages 配置分页引擎最大排布页数上限（>0时排满指定页数即提前终止）
+// 入参: maxPages 最大排布页数
+// 返回: ReaderOption 阅读器配置项
+func WithMaxPages(maxPages int) ReaderOption {
+	return func(c *readerConfig) {
+		c.maxPages = maxPages
 	}
 }
 
@@ -1235,6 +1284,7 @@ func OpenContext(ctx context.Context, r io.ReaderAt, size int64, opts ...ReaderO
 		provider:         provider,
 		decCloser:        decCloser,
 		sceneOutlineMode: cfg.sceneOutlineMode,
+		zeroCopyReadOnly: cfg.zeroCopyReadOnly,
 	}, nil
 }
 
@@ -3540,7 +3590,7 @@ func (c writeConfig) effectiveDeterministicModTime() time.Time {
 	return defaultDeterministicModTime
 }
 
-// needsStreamPostProcess 判断流式输出目标是否需要在FinishContext执行剥宏、隐私消毒、确定性重排、变体、额外部件覆写、缩略图、VBA、Strict、属性清空或MIP后处理规范化重写
+// needsStreamPostProcess 判断流式输出目标是否需要在FinishContext执行剥宏、隐私清理、确定性重排、变体、额外部件覆写、缩略图、VBA、Strict、属性清空或MIP后处理规范化重写
 // 返回: bool 是否需要后处理重写
 func (c writeConfig) needsStreamPostProcess() bool {
 	return c.stripMacros || c.stripPrinterSettings || c.stripExternalLinks || c.deterministic || (c.hasProps && c.props.isZero()) || c.documentVariant != "" || len(c.vbaProject) > 0 || c.hasThumbnail || len(c.sensitivityLabels) > 0 || c.strictConformance || len(c.extraParts) > 0
@@ -4029,7 +4079,7 @@ func (r *Reader) ExtractEmbeddings(ctx context.Context) ([]EmbeddedObject, error
 	return r.pkg.extractEmbeddings(ctx)
 }
 
-// InspectOverview 免全量DOM解析毫秒级探测当前OOXML文档的宏观安全与结构元数据概览
+// InspectOverview 免全量DOM解析快速探测当前OOXML文档的宏观安全与结构元数据概览
 // 入参: ctx 取消上下文
 // 返回: *DocumentOverview 文档宏观元数据概览, error 探测、取消或关闭错误
 func (r *Reader) InspectOverview(ctx context.Context) (*DocumentOverview, error) {
@@ -4228,52 +4278,111 @@ func (r *Reader) sheetPageRangesWithFonts(ctx context.Context, fonts *fontCatalo
 	return out, nil
 }
 
-// getOrBuildPageScene 并发安全懒构建并以有界LRU缓存指定页码的只读PageScene供零拷贝视图与隔离克隆复用
+// ensureSceneOutlines 并发安全地为只读共享PageScene一次性生成字形1-EM矢量轮廓与预解码位图字节
+// 入参: scene 目标页面场景指针
+func (r *Reader) ensureSceneOutlines(scene *PageScene) {
+	if scene == nil {
+		return
+	}
+	r.sceneOutlineMu.Lock()
+	defer r.sceneOutlineMu.Unlock()
+	if r.sceneOutlined[scene] {
+		return
+	}
+	materializeSceneElementsOutlines(scene.Elements)
+	if r.sceneOutlined == nil {
+		r.sceneOutlined = make(map[*PageScene]bool)
+	}
+	r.sceneOutlined[scene] = true
+}
+
+// buildPageSceneForFlight 在单飞领头协程内构建单页场景、按需预生成只读共享轮廓并原子写入有界LRU缓存
+// 入参: ctx 取消上下文, index 零基页面索引, fl 当前页单飞同步句柄
+// 返回: *PageScene 页面场景指针, error 构建或取消错误
+func (r *Reader) buildPageSceneForFlight(ctx context.Context, index int, fl *readerSceneFlight) (*PageScene, error) {
+	completed := false
+	defer func() {
+		if !completed {
+			r.sceneCacheMu.Lock()
+			delete(r.sceneFlights, index)
+			fl.err = errors.New("ooxgo: panic while building page scene")
+			close(fl.done)
+			r.sceneCacheMu.Unlock()
+		}
+	}()
+	scene, err := r.provider.pageScene(ctx, index, r.fonts)
+	if err == nil && scene != nil && r.zeroCopyReadOnly && r.sceneOutlineMode != SceneOutlineSkip {
+		r.ensureSceneOutlines(scene)
+	}
+	r.sceneCacheMu.Lock()
+	delete(r.sceneFlights, index)
+	if err == nil && scene != nil {
+		if len(r.sceneCache) >= readerSceneCacheCap {
+			copy(r.sceneCache, r.sceneCache[1:])
+			r.sceneCache[len(r.sceneCache)-1] = readerSceneCacheEntry{index: index, scene: scene}
+		} else {
+			r.sceneCache = append(r.sceneCache, readerSceneCacheEntry{index: index, scene: scene})
+		}
+	}
+	fl.scene = scene
+	fl.err = err
+	completed = true
+	close(fl.done)
+	r.sceneCacheMu.Unlock()
+	return scene, err
+}
+
+// getOrBuildPageScene 并发安全按页单飞懒构建并以有界LRU缓存指定页码的只读PageScene供零拷贝视图与隔离克隆复用
 // 入参: ctx 取消上下文, index 零基页面索引
 // 返回: *PageScene 缓存的只读页面场景指针, error 构建或取消错误
 func (r *Reader) getOrBuildPageScene(ctx context.Context, index int) (*PageScene, error) {
-	r.sceneCacheMu.Lock()
-	for i := len(r.sceneCache) - 1; i >= 0; i-- {
-		if r.sceneCache[i].index == index && r.sceneCache[i].scene != nil {
-			ent := r.sceneCache[i]
-			if i != len(r.sceneCache)-1 {
-				copy(r.sceneCache[i:], r.sceneCache[i+1:])
-				r.sceneCache[len(r.sceneCache)-1] = ent
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		r.sceneCacheMu.Lock()
+		for i := len(r.sceneCache) - 1; i >= 0; i-- {
+			if r.sceneCache[i].index == index && r.sceneCache[i].scene != nil {
+				ent := r.sceneCache[i]
+				if i != len(r.sceneCache)-1 {
+					copy(r.sceneCache[i:], r.sceneCache[i+1:])
+					r.sceneCache[len(r.sceneCache)-1] = ent
+				}
+				r.sceneCacheMu.Unlock()
+				return ent.scene, nil
 			}
-			r.sceneCacheMu.Unlock()
-			return ent.scene, nil
 		}
-	}
-	r.sceneCacheMu.Unlock()
-	scene, err := r.provider.pageScene(ctx, index, r.fonts)
-	if err != nil {
-		return nil, err
-	}
-	r.sceneCacheMu.Lock()
-	for i := len(r.sceneCache) - 1; i >= 0; i-- {
-		if r.sceneCache[i].index == index && r.sceneCache[i].scene != nil {
-			ent := r.sceneCache[i]
-			if i != len(r.sceneCache)-1 {
-				copy(r.sceneCache[i:], r.sceneCache[i+1:])
-				r.sceneCache[len(r.sceneCache)-1] = ent
+		if fl := r.sceneFlights[index]; fl != nil {
+			r.sceneCacheMu.Unlock()
+			select {
+			case <-fl.done:
+				if fl.err != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					if errors.Is(fl.err, context.Canceled) || errors.Is(fl.err, context.DeadlineExceeded) {
+						continue
+					}
+					return nil, fl.err
+				}
+				return fl.scene, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
 			}
-			r.sceneCacheMu.Unlock()
-			return ent.scene, nil
 		}
+		fl := &readerSceneFlight{done: make(chan struct{})}
+		if r.sceneFlights == nil {
+			r.sceneFlights = make(map[int]*readerSceneFlight)
+		}
+		r.sceneFlights[index] = fl
+		r.sceneCacheMu.Unlock()
+		return r.buildPageSceneForFlight(ctx, index, fl)
 	}
-	if len(r.sceneCache) >= readerSceneCacheCap {
-		copy(r.sceneCache, r.sceneCache[1:])
-		r.sceneCache[len(r.sceneCache)-1] = readerSceneCacheEntry{index: index, scene: scene}
-	} else {
-		r.sceneCache = append(r.sceneCache, readerSceneCacheEntry{index: index, scene: scene})
-	}
-	r.sceneCacheMu.Unlock()
-	return scene, nil
 }
 
-// PageScene 返回指定索引页面的独立深拷贝矢量场景树并在关闭后返回os.ErrClosed（只读字体原始字节跨页共享隔离副本）
+// PageScene 返回指定索引页面的矢量场景树并在关闭后返回os.ErrClosed（启用WithZeroCopyReadOnly时直接零克隆返回只读缓存场景，非零拷贝模式仍零拷贝共享不可变字体原始字节）
 // 入参: ctx 取消上下文, index 零基页面索引
-// 返回: *PageScene 页面矢量场景树隔离副本, error 构建或取消错误
+// 返回: *PageScene 页面矢量场景树, error 构建或取消错误
 func (r *Reader) PageScene(ctx context.Context, index int) (*PageScene, error) {
 	if !r.acquireRead() {
 		return nil, os.ErrClosed
@@ -4292,8 +4401,11 @@ func (r *Reader) PageScene(ctx context.Context, index int) (*PageScene, error) {
 	if err != nil {
 		return nil, err
 	}
+	if r.zeroCopyReadOnly {
+		return scene, nil
+	}
 	materialize := r.sceneOutlineMode != SceneOutlineSkip
-	return clonePageSceneForPublic(scene, true, materialize, r.clonePublicFontData), nil
+	return clonePageSceneForPublic(scene, true, materialize, nil), nil
 }
 
 // ViewPageScene 以零拷贝只读视图方式将指定0基页码的页面场景安全传递给回调函数并在整个回调期间持有读引用计数防并发Close
@@ -4321,8 +4433,8 @@ func (r *Reader) ViewPageScene(ctx context.Context, pageIndex int, fn func(*Page
 	if err != nil {
 		return err
 	}
-	if r.sceneOutlineMode == SceneOutlineAlways {
-		scene = materializePageSceneOutlinesWithFontBlobs(scene, true, r.clonePublicFontData)
+	if r.sceneOutlineMode == SceneOutlineAlways && !r.zeroCopyReadOnly {
+		scene = materializePageSceneOutlinesWithFontBlobs(scene, true, nil)
 	}
 	return fn(scene)
 }
@@ -4411,10 +4523,13 @@ func (r *Reader) Close() error {
 	r.sceneCacheMu.Lock()
 	clear(r.sceneCache)
 	r.sceneCache = nil
+	clear(r.sceneFlights)
+	r.sceneFlights = nil
 	r.sceneCacheMu.Unlock()
-	r.fontBlobMu.Lock()
-	r.publicFontBlobs = nil
-	r.fontBlobMu.Unlock()
+	r.sceneOutlineMu.Lock()
+	clear(r.sceneOutlined)
+	r.sceneOutlined = nil
+	r.sceneOutlineMu.Unlock()
 	var firstErr error
 	if prov != nil {
 		if err := prov.close(); err != nil {
@@ -4523,36 +4638,6 @@ func (r *Reader) presentationLocked(ctx context.Context) (*Presentation, error) 
 		return nil, err
 	}
 	return prov.pptxBuildPresentationContext(ctx, props)
-}
-
-// clonePublicFontData 返回与内部字体目录隔离且在当前Reader生命周期内跨页复用的只读原始字体字节副本
-// 入参: raw 内部字体目录持有的原始字体字节切片
-// 返回: []byte 跨页复用的只读隔离副本
-func (r *Reader) clonePublicFontData(raw []byte) []byte {
-	if len(raw) == 0 {
-		return raw
-	}
-	ref := sceneBlobRef{ptr: &raw[0], n: len(raw)}
-	r.fontBlobMu.Lock()
-	if r.publicFontBlobs != nil {
-		if cloned, ok := r.publicFontBlobs[ref]; ok {
-			r.fontBlobMu.Unlock()
-			return cloned
-		}
-	}
-	r.fontBlobMu.Unlock()
-	cloned := bytes.Clone(raw)
-	r.fontBlobMu.Lock()
-	if r.publicFontBlobs == nil {
-		r.publicFontBlobs = make(map[sceneBlobRef][]byte, 4)
-	}
-	if existing, ok := r.publicFontBlobs[ref]; ok {
-		r.fontBlobMu.Unlock()
-		return existing
-	}
-	r.publicFontBlobs[ref] = cloned
-	r.fontBlobMu.Unlock()
-	return cloned
 }
 
 // acquireRead 登记一次活跃读操作并在阅读器已关闭或未初始化时返回false

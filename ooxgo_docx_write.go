@@ -15,6 +15,7 @@
 package ooxgo
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -1013,7 +1014,252 @@ func docxFormatParaID(v uint32) string {
 	if v == 0 {
 		v = 1
 	}
-	return fmt.Sprintf("%08X", v)
+	return docxFormatHexUpper(uint64(v), 8)
+}
+
+// docxFormatHexUpper 使用栈上固定缓冲将无符号整数零分配格式化为定宽大写十六进制字符串
+// 入参: v 待格式化无符号整数, width 目标十六进制字符宽度（<=16）
+// 返回: string 补零后的大写十六进制字符串
+func docxFormatHexUpper(v uint64, width int) string {
+	const hexDigits = "0123456789ABCDEF"
+	var buf [16]byte
+	if width <= 0 || width > 16 {
+		width = 8
+	}
+	for i := width - 1; i >= 0; i-- {
+		buf[i] = hexDigits[v&0xF]
+		v >>= 4
+	}
+	return string(buf[:width])
+}
+
+// docxWriteHexUpper 向字节缓冲区直接写入定宽大写十六进制数值以避免临时字符串分配
+// 入参: b 目标字节缓冲区, v 待格式化无符号整数, width 目标十六进制宽度（<=16）
+func docxWriteHexUpper(b *bytes.Buffer, v uint64, width int) {
+	const hexDigits = "0123456789ABCDEF"
+	var buf [16]byte
+	if width <= 0 || width > 16 {
+		width = 8
+	}
+	for i := width - 1; i >= 0; i-- {
+		buf[i] = hexDigits[v&0xF]
+		v >>= 4
+	}
+	b.Write(buf[:width])
+}
+
+// docxCommentExtIsConflict 判断单个w16cex:ext扩展片段是否属于结构化托管的reactions或task扩展
+// 入参: extXML 单个ext元素原始XML字节切片
+// 返回: bool 是否为reactions或task冲突扩展
+func docxCommentExtIsConflict(extXML []byte) bool {
+	sc := acquireXMLScanner(extXML)
+	defer releaseXMLScanner(sc)
+	isRoot := true
+	for sc.next() {
+		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
+			continue
+		}
+		if isRoot {
+			isRoot = false
+			uri := strings.ToUpper(strings.TrimSpace(sc.attrValue("uri")))
+			if uri == "{C8A4A646-3526-4E0A-A9F5-A380D3E1C8A1}" || uri == "{D84D2E9F-74D1-4B61-82A6-0F0B8215D8A9}" {
+				return true
+			}
+			continue
+		}
+		switch strings.ToLower(string(sc.local)) {
+		case "reactions", "reaction", "task", "commenttask":
+			return true
+		}
+	}
+	return false
+}
+
+// docxExtractNonConflictCommentExts 从原始w16cex:extLst中提取非reactions/task的保留ext片段与额外命名空间声明
+// 入参: rawExt 原始保留扩展XML字节切片
+// 返回: [][2]string 需保留到extLst根节点的额外xmlns声明, [][]byte 非冲突的ext原始XML片段切片
+func docxExtractNonConflictCommentExts(rawExt []byte) ([][2]string, [][]byte) {
+	rawExt = stripUTF8BOM(rawExt)
+	if len(rawExt) == 0 {
+		return nil, nil
+	}
+	sc := acquireXMLScanner(rawExt)
+	defer releaseXMLScanner(sc)
+	var extraNS [][2]string
+	var kept [][]byte
+	depth := 0
+	for sc.next() {
+		switch sc.kind {
+		case xmlStart, xmlSelfClose:
+			if depth == 0 && sc.isLocal("extLst") {
+				for _, a := range sc.attrs {
+					if bytes.HasPrefix(a.name, []byte("xmlns:")) && !bytes.Equal(a.name, []byte("xmlns:w16cex")) {
+						extraNS = append(extraNS, [2]string{string(a.name), decodeXMLText(a.value)})
+					}
+				}
+				if sc.kind == xmlStart {
+					depth++
+				}
+				continue
+			}
+			if (depth == 0 || depth == 1) && sc.isLocal("ext") {
+				raw := sc.captureElementXML()
+				if len(raw) > 0 && !docxCommentExtIsConflict(raw) {
+					kept = append(kept, bytes.Clone(raw))
+				}
+				continue
+			}
+			if sc.kind == xmlStart {
+				depth++
+			}
+		case xmlEnd:
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+	return extraNS, kept
+}
+
+// docxWriteCommentExtMetadataXML 将Office 365批注反应与任务元数据序列化为w16cex扩展XML并与保留原始扩展合并
+// 入参: b 目标字节缓冲区, reactions 批注表情反应切片, task 批注任务元数据指针, rawExt 原始保留扩展XML
+func docxWriteCommentExtMetadataXML(b *bytes.Buffer, reactions []WordCommentReaction, task *WordCommentTask, rawExt []byte) {
+	var validReactions []WordCommentReaction
+	for _, rx := range reactions {
+		if rx.Type != "" {
+			validReactions = append(validReactions, rx)
+		}
+	}
+	if len(validReactions) == 0 && task == nil {
+		if len(rawExt) > 0 {
+			b.Write(rawExt)
+		}
+		return
+	}
+	extraNS, keptExts := docxExtractNonConflictCommentExts(rawExt)
+	b.WriteString(`<w16cex:extLst`)
+	for _, ns := range extraNS {
+		b.WriteByte(' ')
+		b.WriteString(ns[0])
+		b.WriteString(`="`)
+		writeXMLEscaped(b, ns[1])
+		b.WriteByte('"')
+	}
+	b.WriteByte('>')
+	for _, ext := range keptExts {
+		b.Write(ext)
+	}
+	if len(validReactions) > 0 {
+		b.WriteString(`<w16cex:ext uri="{C8A4A646-3526-4E0A-A9F5-A380D3E1C8A1}"><w16cur:reactions xmlns:w16cur="http://schemas.microsoft.com/office/word/2018/wordml/cex">`)
+		for _, rx := range validReactions {
+			b.WriteString(`<w16cur:reaction w16cur:reactionType="`)
+			writeXMLEscaped(b, rx.Type)
+			b.WriteByte('"')
+			if len(rx.Users) == 0 {
+				b.WriteString(`/>`)
+				continue
+			}
+			b.WriteByte('>')
+			for _, u := range rx.Users {
+				b.WriteString(`<w16cur:reactionInfo`)
+				if u.Author != "" {
+					b.WriteString(` w16cur:author="`)
+					writeXMLEscaped(b, u.Author)
+					b.WriteByte('"')
+				}
+				if u.Email != "" {
+					b.WriteString(` w16cur:email="`)
+					writeXMLEscaped(b, u.Email)
+					b.WriteByte('"')
+				}
+				if u.UserID != "" {
+					b.WriteString(` w16cur:userId="`)
+					writeXMLEscaped(b, u.UserID)
+					b.WriteByte('"')
+				}
+				if u.ProviderID != "" {
+					b.WriteString(` w16cur:providerId="`)
+					writeXMLEscaped(b, u.ProviderID)
+					b.WriteByte('"')
+				}
+				if u.DateUTC != "" {
+					b.WriteString(` w16cur:dateUtc="`)
+					writeXMLEscaped(b, u.DateUTC)
+					b.WriteByte('"')
+				}
+				b.WriteString(`/>`)
+			}
+			b.WriteString(`</w16cur:reaction>`)
+		}
+		b.WriteString(`</w16cur:reactions></w16cex:ext>`)
+	}
+	if task != nil {
+		b.WriteString(`<w16cex:ext uri="{D84D2E9F-74D1-4B61-82A6-0F0B8215D8A9}"><t:task xmlns:t="http://schemas.microsoft.com/office/tasks/2019/documenttasks"`)
+		if task.ID != "" {
+			b.WriteString(` id="`)
+			writeXMLEscaped(b, task.ID)
+			b.WriteByte('"')
+		}
+		if task.Title != "" {
+			b.WriteString(` title="`)
+			writeXMLEscaped(b, task.Title)
+			b.WriteByte('"')
+		}
+		if task.Progress > 0 {
+			b.WriteString(` progress="`)
+			docxWriteInt(b, int64(task.Progress))
+			b.WriteByte('"')
+		}
+		if task.Priority != 0 {
+			b.WriteString(` priority="`)
+			docxWriteInt(b, int64(task.Priority))
+			b.WriteByte('"')
+		}
+		if task.Completed {
+			b.WriteString(` completed="1"`)
+		}
+		if task.StartDate != "" {
+			b.WriteString(` startDate="`)
+			writeXMLEscaped(b, task.StartDate)
+			b.WriteByte('"')
+		}
+		if task.DueDate != "" {
+			b.WriteString(` dueDate="`)
+			writeXMLEscaped(b, task.DueDate)
+			b.WriteByte('"')
+		}
+		if len(task.AssignedTo) == 0 {
+			b.WriteString(`/></w16cex:ext>`)
+		} else {
+			b.WriteByte('>')
+			for _, u := range task.AssignedTo {
+				b.WriteString(`<t:assignee`)
+				if u.Author != "" {
+					b.WriteString(` author="`)
+					writeXMLEscaped(b, u.Author)
+					b.WriteByte('"')
+				}
+				if u.Email != "" {
+					b.WriteString(` email="`)
+					writeXMLEscaped(b, u.Email)
+					b.WriteByte('"')
+				}
+				if u.UserID != "" {
+					b.WriteString(` userId="`)
+					writeXMLEscaped(b, u.UserID)
+					b.WriteByte('"')
+				}
+				if u.ProviderID != "" {
+					b.WriteString(` providerId="`)
+					writeXMLEscaped(b, u.ProviderID)
+					b.WriteByte('"')
+				}
+				b.WriteString(`/>`)
+			}
+			b.WriteString(`</t:task></w16cex:ext>`)
+		}
+	}
+	b.WriteString(`</w16cex:extLst>`)
 }
 
 // docxIsValidHexParaID 校验字符串是否为合法8位十六进制w14:paraId（范围00000001..7FFFFFFF）并返回大写规范形式
@@ -2368,12 +2614,12 @@ func docxExtractSFNTFontMeta(data []byte) (string, string, string, string, [6]st
 			csb1 = readU32(os2Off + 82)
 		}
 		sig = [6]string{
-			fmt.Sprintf("%08X", usb0),
-			fmt.Sprintf("%08X", usb1),
-			fmt.Sprintf("%08X", usb2),
-			fmt.Sprintf("%08X", usb3),
-			fmt.Sprintf("%08X", csb0),
-			fmt.Sprintf("%08X", csb1),
+			docxFormatHexUpper(uint64(usb0), 8),
+			docxFormatHexUpper(uint64(usb1), 8),
+			docxFormatHexUpper(uint64(usb2), 8),
+			docxFormatHexUpper(uint64(usb3), 8),
+			docxFormatHexUpper(uint64(csb0), 8),
+			docxFormatHexUpper(uint64(csb1), 8),
 		}
 		if csb0&(1<<18) != 0 {
 			charset = "86"
@@ -2648,7 +2894,7 @@ func docxWriteTableLookXML(b *bytes.Buffer, lk *WordTableLook) {
 		mask |= 0x0400
 	}
 	b.WriteString(`<w:tblLook w:val="`)
-	b.WriteString(fmt.Sprintf("%04X", mask))
+	docxWriteHexUpper(b, uint64(mask), 4)
 	b.WriteString(`" w:firstRow="`)
 	b.WriteString(b01(lk.FirstRow))
 	b.WriteString(`" w:lastRow="`)
@@ -2895,6 +3141,12 @@ func docxWriteDMLBlipEffectsWithSVG(b *bytes.Buffer, ie *SceneImageEffects, svgR
 		}
 	}
 	hasA14 := ie != nil && (ie.HasBrightnessContrast || ie.HasSaturation || ie.HasColorTemperature || ie.HasSharpenSoften || ie.HasBackgroundRemoval || validArt)
+	if !hasA14 && svgRID != "" {
+		var tmp []byte
+		tmp = appendSVGBlipExtXML(tmp, svgRID)
+		b.Write(tmp)
+		return
+	}
 	if hasA14 || svgRID != "" {
 		b.WriteString(`<a:extLst>`)
 		if hasA14 {
@@ -4964,6 +5216,48 @@ func docxWriteSettingsBodyNodesWithRel(b *bytes.Buffer, d *WordDocument, evenOdd
 			}
 			if d.compatDoNotUseEastAsianBreakRules {
 				b.WriteString(`<w:doNotUseEastAsianBreakRules/>`)
+			}
+			if d.compatUseFELayout {
+				b.WriteString(`<w:useFELayout/>`)
+			}
+			if d.compatSpacingInWholePoints {
+				b.WriteString(`<w:spacingInWholePoints/>`)
+			}
+			if d.compatAutoSpaceLikeWord95 {
+				b.WriteString(`<w:autoSpaceLikeWord95/>`)
+			}
+			if d.compatDoNotBreakConstrainedForcedTable {
+				b.WriteString(`<w:doNotBreakConstrainedForcedTable/>`)
+			}
+			if d.compatUseWord2002TableStyleRules {
+				b.WriteString(`<w:useWord2002TableStyleRules/>`)
+			}
+			if d.compatUseWord97LineBreakRules {
+				b.WriteString(`<w:useWord97LineBreakRules/>`)
+			}
+			if d.compatGrowAutofit {
+				b.WriteString(`<w:growAutofit/>`)
+			}
+			if d.compatForgetLastTabAlignment {
+				b.WriteString(`<w:forgetLastTabAlignment/>`)
+			}
+			if d.compatAutofitToFirstFixedWidthCell {
+				b.WriteString(`<w:autofitToFirstFixedWidthCell/>`)
+			}
+			if d.compatUnderlineTabInNumList {
+				b.WriteString(`<w:underlineTabInNumList/>`)
+			}
+			if d.compatDisplayHangulFixedWidth {
+				b.WriteString(`<w:displayHangulFixedWidth/>`)
+			}
+			if d.compatApplyBreakingRules {
+				b.WriteString(`<w:applyBreakingRules/>`)
+			}
+			if d.compatSpaceForUL {
+				b.WriteString(`<w:spaceForUL/>`)
+			}
+			if d.compatMWSmallCaps {
+				b.WriteString(`<w:mwSmallCaps/>`)
 			}
 		}
 		compatMode := 15
@@ -7100,7 +7394,7 @@ func docxAllocUniqueCommentParaID(comments []WordComment) string {
 		if seq == 0 || seq > 0x7FFFFFFF {
 			seq = 1
 		}
-		cand := fmt.Sprintf("%08X", seq)
+		cand := docxFormatHexUpper(uint64(seq), 8)
 		if !used[cand] {
 			return cand
 		}
@@ -7561,7 +7855,7 @@ func docxTOACategoryName(cat int) string {
 
 // docxLCSPairs 计算两个字符串切片的最长公共子序列配对索引表
 // 入参: a 源序列, b 目标序列
-// 返回: [][2]int 匹配项(ai, bi)递增索引对切片
+// 返回: [][2]int 匹配项(ai,bi)递增索引对切片
 func docxLCSPairs(a, b []string) [][2]int {
 	m, n := len(a), len(b)
 	if m == 0 || n == 0 {
@@ -8463,7 +8757,7 @@ func docxPrepareCompareOther(out, otherWork *WordDocument) {
 	paraSeq := uint32(1)
 	allocParaID := func() string {
 		for {
-			cand := fmt.Sprintf("3%07X", (uint32(maxCMID)+paraSeq)&0x0FFFFFFF)
+			cand := "3" + docxFormatHexUpper(uint64((uint32(maxCMID)+paraSeq)&0x0FFFFFFF), 7)
 			paraSeq++
 			if cand != "00000000" && cand != "7FFFFFFF" && !allUsedParaIDs[cand] {
 				allUsedParaIDs[cand] = true
@@ -9823,15 +10117,30 @@ func (d *WordDocument) updateIndexAndTOAWithRanges(bmPages, bmEndPages map[strin
 				}
 			}
 		}
+		idxLocale := d.ThemeFontLangEastAsia
+		if idxLocale == "" {
+			idxLocale = d.Properties.Language
+		}
+		idxSortMode := docxResolveCollationMode("", idxLocale)
+		if strings.Contains(strings.ToLower(instr), `\z`) {
+			idxSortMode = "stroke"
+		} else if strings.Contains(strings.ToLower(instr), `\y`) {
+			idxSortMode = "pinyin"
+		}
 		sort.Slice(mainOrder, func(i, j int) bool {
-			return docxPinyinSortKey(groups[mainOrder[i]].name) < docxPinyinSortKey(groups[mainOrder[j]].name)
+			return docxCollationSortKey(groups[mainOrder[i]].name, idxSortMode, idxLocale) < docxCollationSortKey(groups[mainOrder[j]].name, idxSortMode, idxLocale)
 		})
 		var blks []WordBlock
 		lastHeading := ""
 		for _, mk := range mainOrder {
 			mg := groups[mk]
 			if spec.headingFmt != "" && len(mg.name) > 0 {
-				hd := docxPinyinInitial([]rune(mg.name)[0])
+				var hd string
+				if idxSortMode == "stroke" {
+					hd = docxStrokeHeading([]rune(mg.name)[0])
+				} else {
+					hd = docxPinyinInitial([]rune(mg.name)[0])
+				}
 				if hd != lastHeading {
 					lastHeading = hd
 					blks = append(blks, WordBlock{
@@ -9847,7 +10156,7 @@ func (d *WordDocument) updateIndexAndTOAWithRanges(bmPages, bmEndPages map[strin
 				}
 			}
 			sort.Slice(mg.subOrder, func(i, j int) bool {
-				return docxPinyinSortKey(mg.subs[mg.subOrder[i]].name) < docxPinyinSortKey(mg.subs[mg.subOrder[j]].name)
+				return docxCollationSortKey(mg.subs[mg.subOrder[i]].name, idxSortMode, idxLocale) < docxCollationSortKey(mg.subs[mg.subOrder[j]].name, idxSortMode, idxLocale)
 			})
 			runs := []WordRun{{Text: mg.name, FontSize: 10.0, Color: gfxgo.Black}}
 			if mg.crossRef != "" {
@@ -10556,7 +10865,7 @@ func (d *WordDocument) AddComment(author, text string, targetPara *WordParagraph
 	return nextID
 }
 
-// ReplyComment 在指定父批注下追加Office365现代线程回复批注并返回新批注ID
+// ReplyComment 在指定父批注下追加Office 365现代线程回复批注并返回新批注ID
 // 入参: parentID 父批注ID, author 回复作者, text 回复正文文本
 // 返回: int 新分配的回复批注ID, error 参数为空或父批注不存在错误
 func (d *WordDocument) ReplyComment(parentID int, author, text string) (int, error) {
@@ -16184,7 +16493,7 @@ func (s *docxWriterState) registerMediaBytes(part, format string, data []byte) s
 	return s.addInternalRel(part, relTypeImage, docxRelTargetPath(part, "word/media/"+fileName))
 }
 
-// registerImagePair 注册图像字节并返回主blip关系ID及可选svgBlip关系ID（SVG自动双存PNG回退图与SVG源）
+// registerImagePair 注册图像字节并返回主blip关系ID及可选svgBlip关系ID（SVG自动同时嵌入PNG回退图与SVG源）
 // 入参: part 引用图像的源部件路径, img 图像对象指针
 // 返回: string 主图像关系ID, string SVG扩展图像关系ID
 func (s *docxWriterState) registerImagePair(part string, img *WordImage) (mainRID, svgRID string) {
@@ -16197,6 +16506,8 @@ func (s *docxWriterState) registerImagePair(part string, img *WordImage) (mainRI
 		var pngBytes []byte
 		if len(img.Data) > 0 && !strings.EqualFold(img.Format, "svg") && baseimg.Detect(img.Data) != "svg" {
 			pngBytes = img.Data
+		} else if gen, _, _, perr := buildSVGBlipFallbackPNG(svgBytes, img.Width, img.Height); perr == nil && len(gen) > 0 {
+			pngBytes = gen
 		} else if gen, ok := rasterizeSVGToFallbackPNG(svgBytes, img.Width, img.Height, nil); ok {
 			pngBytes = gen
 		}
@@ -16775,7 +17086,7 @@ func (s *docxWriterState) prepareComments(comments []WordComment) {
 			}
 		}
 		for seq := uint32(1); seq <= 0x7FFFFFFF; seq++ {
-			cand := fmt.Sprintf("%08X", seq)
+			cand := docxFormatHexUpper(uint64(seq), 8)
 			if !usedAll[cand] && !assigned[cand] {
 				usedAll[cand] = true
 				assigned[cand] = true
@@ -16816,7 +17127,7 @@ func (s *docxWriterState) prepareComments(comments []WordComment) {
 	}
 }
 
-// writeCommentsPart 写出含完整命名空间的word/comments.xml及Office365现代线程批注辅助部件
+// writeCommentsPart 写出含完整命名空间的word/comments.xml及Office 365现代线程批注辅助部件
 // 入参: docPart 主文档部件路径, comments 批注条目切片, secAvailW 正文可用宽度，单位pt
 func (s *docxWriterState) writeCommentsPart(docPart string, comments []WordComment, secAvailW float64) {
 	if len(comments) == 0 {
@@ -16840,6 +17151,8 @@ func (s *docxWriterState) writeCommentsPart(docPart string, comments []WordComme
 		author       string
 		userID       string
 		providerID   string
+		reactions    []WordCommentReaction
+		task         *WordCommentTask
 		rawExtXML    []byte
 	}
 	items := make([]threadedItem, 0, len(comments))
@@ -16856,7 +17169,7 @@ func (s *docxWriterState) writeCommentsPart(docPart string, comments []WordComme
 	}
 	hasModernMeta := false
 	for ci, c := range comments {
-		if c.ParaID != "" || c.ParentParaID != "" || c.Done || c.DurableID != "" || c.DateUTC != "" || c.UserID != "" || c.ProviderID != "" || len(c.RawExtXML) > 0 {
+		if c.ParaID != "" || c.ParentParaID != "" || c.Done || c.DurableID != "" || c.DateUTC != "" || c.UserID != "" || c.ProviderID != "" || len(c.Reactions) > 0 || c.Task != nil || len(c.RawExtXML) > 0 {
 			hasModernMeta = true
 		}
 		pid := s.commentParaIDs[ci]
@@ -16911,6 +17224,8 @@ func (s *docxWriterState) writeCommentsPart(docPart string, comments []WordComme
 			author:       c.Author,
 			userID:       c.UserID,
 			providerID:   strings.TrimSpace(c.ProviderID),
+			reactions:    c.Reactions,
+			task:         c.Task,
 			rawExtXML:    c.RawExtXML,
 		})
 	}
@@ -16972,7 +17287,7 @@ func (s *docxWriterState) writeCommentsPart(docPart string, comments []WordComme
 		did := strings.ToUpper(it.durableID)
 		if did == "" || assignedDurable[did] {
 			for {
-				cand := fmt.Sprintf("%08X", 0x20000000+durableSeq)
+				cand := docxFormatHexUpper(uint64(0x20000000+durableSeq), 8)
 				durableSeq++
 				if !usedDurableIDs[cand] && !assignedDurable[cand] {
 					usedDurableIDs[cand] = true
@@ -16997,10 +17312,16 @@ func (s *docxWriterState) writeCommentsPart(docPart string, comments []WordComme
 			writeXMLEscaped(&cexBuf, it.dateUTC)
 			cexBuf.WriteString(`"`)
 		}
-		if len(it.rawExtXML) > 0 {
-			cexBuf.WriteByte('>')
-			cexBuf.Write(it.rawExtXML)
-			cexBuf.WriteString(`</w16cex:commentExtensible>`)
+		if len(it.reactions) > 0 || it.task != nil || len(it.rawExtXML) > 0 {
+			var extBuf bytes.Buffer
+			docxWriteCommentExtMetadataXML(&extBuf, it.reactions, it.task, it.rawExtXML)
+			if extBuf.Len() > 0 {
+				cexBuf.WriteByte('>')
+				cexBuf.Write(extBuf.Bytes())
+				cexBuf.WriteString(`</w16cex:commentExtensible>`)
+			} else {
+				cexBuf.WriteString(`/>`)
+			}
 		} else {
 			cexBuf.WriteString(`/>`)
 		}
@@ -17562,74 +17883,82 @@ func (s *docxWriterState) buildPackageWithPart(d *WordDocument, docPart, mainCT 
 		}
 	}
 	var stylesBytes []byte
+	stylesRawCopied := false
 	srcStylesPart := resolveSrcPart(docxRelTypeStyles, "word/styles.xml")
 	if preserve && s.srcPkg != nil && s.srcPkg.hasPart(srcStylesPart) {
-		if origStyles, err := s.srcPkg.readPart(srcStylesPart); err == nil && len(origStyles) > 0 {
-			stylesChanged := hasOrigSnap && docxHashStylesSnapshot(d.Styles, d.LatentStyles) != origStylesHash
-			defaultsChanged := hasOrigSnap && docxHashDocDefaultsSnapshot(d.DocDefaults) != origDefaultsHash
-			latentChanged := hasOrigSnap && ((d.LatentStyles != nil) != origHadLatent || (d.LatentStyles != nil && docxHashLatentStyles(d.LatentStyles) != origLatentHash))
-			mergeIDs := make(map[string]bool, len(srcModified))
-			for k, v := range srcModified {
-				if v {
-					mergeIDs[k] = true
+		stylesChanged := !hasOrigSnap || docxHashStylesSnapshot(d.Styles, d.LatentStyles) != origStylesHash
+		defaultsChanged := !hasOrigSnap || docxHashDocDefaultsSnapshot(d.DocDefaults) != origDefaultsHash
+		latentChanged := !hasOrigSnap || ((d.LatentStyles != nil) != origHadLatent || (d.LatentStyles != nil && docxHashLatentStyles(d.LatentStyles) != origLatentHash))
+		if !stylesChanged && !defaultsChanged && !latentChanged && len(srcModified) == 0 && len(d.deletedStyles) == 0 {
+			stylesRawCopied = s.addRawSrcPart(srcStylesPart, docxCTStyles)
+		}
+		if !stylesRawCopied {
+			if origStyles, err := s.srcPkg.readPart(srcStylesPart); err == nil && len(origStyles) > 0 {
+				mergeIDs := make(map[string]bool, len(srcModified))
+				for k, v := range srcModified {
+					if v {
+						mergeIDs[k] = true
+					}
 				}
-			}
-			deletedIDs := make(map[string]bool, len(d.deletedStyles))
-			for k, v := range d.deletedStyles {
-				if v {
-					deletedIDs[k] = true
+				deletedIDs := make(map[string]bool, len(d.deletedStyles))
+				for k, v := range d.deletedStyles {
+					if v {
+						deletedIDs[k] = true
+					}
 				}
-			}
-			if stylesChanged {
-				if len(origStyleHashes) > 0 {
-					curLow := make(map[string]bool, len(d.Styles))
-					for _, st := range d.Styles {
-						low := strings.ToLower(strings.TrimSpace(st.ID))
-						if low == "" {
-							continue
+				if stylesChanged {
+					if len(origStyleHashes) > 0 {
+						curLow := make(map[string]bool, len(d.Styles))
+						for _, st := range d.Styles {
+							low := strings.ToLower(strings.TrimSpace(st.ID))
+							if low == "" {
+								continue
+							}
+							curLow[low] = true
+							if oh, ok := origStyleHashes[low]; !ok || docxHashSingleStyleDef(st) != oh {
+								mergeIDs[st.ID] = true
+							}
 						}
-						curLow[low] = true
-						if oh, ok := origStyleHashes[low]; !ok || docxHashSingleStyleDef(st) != oh {
-							mergeIDs[st.ID] = true
+						for origLow := range origStyleHashes {
+							if !curLow[origLow] {
+								deletedIDs[origLow] = true
+							}
+						}
+					} else {
+						for _, st := range d.Styles {
+							if st.ID != "" {
+								mergeIDs[st.ID] = true
+							}
 						}
 					}
-					for origLow := range origStyleHashes {
-						if !curLow[origLow] {
-							deletedIDs[origLow] = true
-						}
+				}
+				curStyleByLow := make(map[string]string, len(d.Styles))
+				for _, st := range d.Styles {
+					if low := strings.ToLower(strings.TrimSpace(st.ID)); low != "" {
+						curStyleByLow[low] = st.ID
 					}
+				}
+				for dk := range deletedIDs {
+					if curID, alive := curStyleByLow[strings.ToLower(strings.TrimSpace(dk))]; alive {
+						delete(deletedIDs, dk)
+						mergeIDs[curID] = true
+					}
+				}
+				replaceLatent := latentChanged
+				if len(mergeIDs) > 0 || len(deletedIDs) > 0 || defaultsChanged || replaceLatent {
+					stylesBytes = docxMergeStylesXML(origStyles, d.Styles, mergeIDs, deletedIDs, d.DocDefaults, defaultsChanged, d.LatentStyles, replaceLatent)
 				} else {
-					for _, st := range d.Styles {
-						if st.ID != "" {
-							mergeIDs[st.ID] = true
-						}
-					}
+					stylesBytes = origStyles
 				}
-			}
-			curStyleByLow := make(map[string]string, len(d.Styles))
-			for _, st := range d.Styles {
-				if low := strings.ToLower(strings.TrimSpace(st.ID)); low != "" {
-					curStyleByLow[low] = st.ID
-				}
-			}
-			for dk := range deletedIDs {
-				if curID, alive := curStyleByLow[strings.ToLower(strings.TrimSpace(dk))]; alive {
-					delete(deletedIDs, dk)
-					mergeIDs[curID] = true
-				}
-			}
-			replaceLatent := latentChanged
-			if len(mergeIDs) > 0 || len(deletedIDs) > 0 || defaultsChanged || replaceLatent {
-				stylesBytes = docxMergeStylesXML(origStyles, d.Styles, mergeIDs, deletedIDs, d.DocDefaults, defaultsChanged, d.LatentStyles, replaceLatent)
-			} else {
-				stylesBytes = origStyles
 			}
 		}
 	}
-	if len(stylesBytes) == 0 {
-		stylesBytes = docxBuildStylesXMLWithCustom(d.Styles, d.DocDefaults, d.LatentStyles)
+	if !stylesRawCopied {
+		if len(stylesBytes) == 0 {
+			stylesBytes = docxBuildStylesXMLWithCustom(d.Styles, d.DocDefaults, d.LatentStyles)
+		}
+		s.ow.addPart(srcStylesPart, docxCTStyles, stylesBytes)
 	}
-	s.ow.addPart(srcStylesPart, docxCTStyles, stylesBytes)
 	s.addInternalRel(docPart, docxRelTypeStyles, docxRelTargetPath(docPart, srcStylesPart))
 	srcSettingsPart := resolveSrcPart(docxRelTypeSettings, "word/settings.xml")
 	settingsAddExtRel := func(relType, target string) string {
@@ -19739,10 +20068,10 @@ func (s *docxWriterState) writeRunCore(b *bytes.Buffer, part string, r WordRun, 
 		targetPath := cleanOPCPartPath(r.contentPartPath)
 		if targetPath == "" && len(r.contentPartData) > 0 {
 			s.nextContentPartID++
-			targetPath = fmt.Sprintf("word/ink/ink%d.xml", s.nextContentPartID)
+			targetPath = "word/ink/ink" + strconv.Itoa(s.nextContentPartID) + ".xml"
 			for s.ow.hasPart(targetPath) {
 				s.nextContentPartID++
-				targetPath = fmt.Sprintf("word/ink/ink%d.xml", s.nextContentPartID)
+				targetPath = "word/ink/ink" + strconv.Itoa(s.nextContentPartID) + ".xml"
 			}
 		}
 		if len(r.contentPartData) > 0 && targetPath != "" {
@@ -19808,7 +20137,7 @@ func (s *docxWriterState) writeAltChunkBlock(b *bytes.Buffer, part string, ac *W
 		} else if ct == "" {
 			ct = "text/html"
 		}
-		targetPath = fmt.Sprintf("word/afchunk%d%s", s.nextAltChunkID, ext)
+		targetPath = "word/afchunk" + strconv.Itoa(s.nextAltChunkID) + ext
 	}
 	if ct == "" {
 		switch strings.ToLower(path.Ext(targetPath)) {
@@ -19844,7 +20173,7 @@ func (s *docxWriterState) writeControlRun(b *bytes.Buffer, part string, ctrl *Wo
 	if len(ctrl.Data) > 0 {
 		if targetPath == "" {
 			s.nextControlID++
-			targetPath = fmt.Sprintf("word/activeX/activeX%d.xml", s.nextControlID)
+			targetPath = "word/activeX/activeX" + strconv.Itoa(s.nextControlID) + ".xml"
 		}
 		ct := ctrl.ContentType
 		if ct == "" {
@@ -20612,6 +20941,36 @@ func (s *docxWriterState) writeAnchorPrefix(b *bytes.Buffer, part, cx, cy, docPr
 	}
 }
 
+// addRawSrcPart 在源OPC容器存在未变更条目时优先通过opcWriter零重压直拷原始压缩流以大幅加速增量保存
+// 入参: partPath 目标部件路径, contentType 部件内容类型
+// 返回: bool 是否成功通过零重压直拷写入
+func (s *docxWriterState) addRawSrcPart(partPath, contentType string) bool {
+	if s == nil || s.srcPkg == nil || s.ow == nil {
+		return false
+	}
+	norm := normalizeOPCPartName(partPath)
+	if norm == "" {
+		return false
+	}
+	if s.srcPkg.fastZip != nil {
+		if fidx, fok := s.srcPkg.fastZip.lookup(norm); fok {
+			var zf *zip.File
+			if s.srcPkg.files != nil {
+				zf = s.srcPkg.files[norm]
+			}
+			s.ow.addRawFastPart(partPath, contentType, s.srcPkg.fastZip, fidx, zf)
+			return true
+		}
+	}
+	if s.srcPkg.files != nil {
+		if zf, ok := s.srcPkg.files[norm]; ok && zf != nil {
+			s.ow.addRawZipPart(partPath, contentType, zf)
+			return true
+		}
+	}
+	return false
+}
+
 // writeDocPr 统一序列化<wp:docPr>并完整保留行内与浮动图形的Hidden与LinkURI超链接属性
 // 入参: b 目标字节缓冲区, part 所属文档OPC部件路径, docPrID 对象唯一ID文本, name 名称, descr 替代描述, anc 可选锚点元信息指针
 func (s *docxWriterState) writeDocPr(b *bytes.Buffer, part, docPrID, name, descr string, anc *WordAnchor) {
@@ -20854,7 +21213,7 @@ func (s *docxWriterState) writeAnchorSuffix(b *bytes.Buffer, anc *WordAnchor) {
 	}
 }
 
-// writePicBody 序列化单个<pic:pic>元素（支持SVG双存、像素效果、裁剪、旋转翻转、预设几何调节值、描边与视觉特效）
+// writePicBody 序列化单个<pic:pic>元素（支持SVG与PNG回退图并存、像素效果、裁剪、旋转翻转、预设几何调节值、描边与视觉特效）
 // 入参: b 目标字节缓冲区, part 当前所属OPC部件路径, img 图像对象指针, picID 图片对象ID文本, name 图片名称, offX 相对左上角X偏移，单位pt, offY 相对左上角Y偏移，单位pt
 func (s *docxWriterState) writePicBody(b *bytes.Buffer, part string, img *WordImage, picID, name string, offX, offY float64) {
 	mainRID, svgRID := s.registerImagePair(part, img)
@@ -20930,7 +21289,7 @@ func (s *docxWriterState) writePicBody(b *bytes.Buffer, part string, img *WordIm
 	b.WriteString(`</pic:spPr></pic:pic>`)
 }
 
-// writeDrawingImage 按Word16严格Schema顺序写出内嵌或浮动图像（支持哈希去重、SVG双存、旋转翻转、像素效果、预设裁剪、边框与视觉特效）
+// writeDrawingImage 按Word16严格Schema顺序写出内嵌或浮动图像（支持哈希去重、SVG与PNG回退图并存、旋转翻转、像素效果、预设裁剪、边框与视觉特效）
 // 入参: b 目标字节缓冲区, part 当前所属OPC部件路径, img 图像对象指针
 func (s *docxWriterState) writeDrawingImage(b *bytes.Buffer, part string, img *WordImage) {
 	cx := strconv.FormatInt(ptToEMU(math.Max(img.Width, 1)), 10)

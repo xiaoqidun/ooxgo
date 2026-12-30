@@ -454,58 +454,34 @@ func (f *Face) HasColorTable() bool {
 	return f != nil && f.color != nil
 }
 
-// HasActiveGSUBForLang 判断字体在指定脚本、语言系统标签与特性集合下是否存在有效GSUB查找表（自动感知FeatureVariations与rvrn）
+// HasActiveGSUBForLang 判断字体在指定脚本、语言系统标签与特性集合下是否存在有效GSUB查找表（轻量头扫描不触发子表全量解析，自动感知FeatureVariations与rvrn）
 // 入参: script OpenType脚本标签, lang 语言标签或BCP47语言码, featureTags 特性标签列表
 // 返回: bool 是否存在可触发的GSUB查找表
 func (f *Face) HasActiveGSUBForLang(script, lang string, featureTags ...string) bool {
-	if f == nil || f.shaping == nil || len(f.shaping.gsubLookups) == 0 {
+	if f == nil || f.shaping == nil {
 		return false
 	}
-	sd := f.shaping.gsubForScriptLang(script, lang)
-	if sd == nil {
-		return false
-	}
-	if len(f.varCoords) > 0 && len(f.shaping.resolveGSUBFeatureLookups(sd, "rvrn", f.varCoords)) > 0 {
-		return true
-	}
-	for _, tag := range featureTags {
-		if len(f.shaping.resolveGSUBFeatureLookups(sd, tag, f.varCoords)) > 0 {
-			return true
-		}
-	}
-	return false
+	return f.shaping.hasActiveGSUBForLang(script, lang, f.varCoords, featureTags...)
 }
 
-// HasActiveGPOSForLang 判断字体在指定脚本、语言系统标签与字偶距开关下是否存在有效GPOS或传统kern定位表（自动感知FeatureVariations）
+// HasActiveGPOSForLang 判断字体在指定脚本、语言系统标签与字偶距开关下是否存在有效GPOS或传统kern定位表（轻量头扫描不触发子表全量解析，自动感知FeatureVariations）
 // 入参: script OpenType脚本标签, lang 语言标签或BCP47语言码, enableKern 是否启用字偶距定位
 // 返回: bool 是否存在可触发的GPOS或kern定位表
 func (f *Face) HasActiveGPOSForLang(script, lang string, enableKern bool) bool {
 	if f == nil || f.shaping == nil {
 		return false
 	}
-	sd := f.shaping.gposForScriptLang(script, lang)
-	if sd != nil {
-		if len(sd.baseLookups) > 0 || len(sd.chwsLookups) > 0 {
-			return true
-		}
-		if enableKern && len(sd.kernLookups) > 0 {
-			return true
-		}
-		if len(f.varCoords) > 0 && f.shaping.gposFeatureVars != nil && len(f.shaping.gposFeatureVars.matchSubsts(f.varCoords)) > 0 {
-			for _, tag := range []string{"dist", "curs", "mark", "mkmk", "abvm", "blwm", "chws"} {
-				if len(f.shaping.resolveGPOSFeatureLookups(sd, tag, f.varCoords)) > 0 {
-					return true
-				}
-			}
-			if enableKern && len(f.shaping.resolveGPOSFeatureLookups(sd, "kern", f.varCoords)) > 0 {
-				return true
-			}
-		}
+	return f.shaping.hasActiveGPOSForLang(script, lang, f.varCoords, enableKern)
+}
+
+// HasActiveGPOSForPlainLang 在已知文本段是否含组合附标与CJK标点的前提下轻量判断是否存在可能生效的GPOS或传统kern定位表
+// 入参: script OpenType脚本标签, lang 语言标签或BCP47语言码, enableKern 是否启用字偶距, hasMarks 是否含组合附标, hasCJKPunct 是否含可挤压CJK标点
+// 返回: bool 是否存在可能生效的GPOS或kern定位表
+func (f *Face) HasActiveGPOSForPlainLang(script, lang string, enableKern, hasMarks, hasCJKPunct bool) bool {
+	if f == nil || f.shaping == nil {
+		return false
 	}
-	if enableKern && len(f.shaping.kernTables) > 0 {
-		return true
-	}
-	return false
+	return f.shaping.hasActiveGPOSForPlainLang(script, lang, f.varCoords, enableKern, hasMarks, hasCJKPunct)
 }
 
 // HasGPOSFeature 判断字体在指定脚本下是否包含指定GPOS定位特性（如chws/vchw/halt/vhal/vkrn/vpal）
@@ -522,8 +498,7 @@ func (f *Face) HasGPOSFeatureForLang(script, lang, featureTag string) bool {
 	if f == nil || f.shaping == nil {
 		return false
 	}
-	sd := f.shaping.gposForScriptLang(script, lang)
-	return sd != nil && len(f.shaping.resolveGPOSFeatureLookups(sd, featureTag, f.varCoords)) > 0
+	return f.shaping.hasGPOSFeatureForLang(script, lang, f.varCoords, featureTag)
 }
 
 // HasArabicGSUB 判断字体是否包含阿拉伯语脚本GSUB连写或必需连字特征

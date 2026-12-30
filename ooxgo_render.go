@@ -213,19 +213,18 @@ type SVGOptions struct {
 // Renderer 提供复用文档阅读器或内存页面场景、字体目录与图像解码缓存的高性能多页渲染器
 // 实例需单Goroutine顺序使用，多核并行渲染请调用Fork克隆共享缓存的工作视图
 type Renderer struct {
-	reader          *Reader
-	scenes          []*PageScene
-	opts            RenderOptions
-	fonts           *fontCatalog
-	imgCache        *renderImageCache
-	sceneCache      *compiledSceneLRU
-	flowCache       *htmlFlowSnapshotCache
-	pngEncoder      *gfxgo.PNGEncoder
-	sharedPNGEnc    *rendererPNGEncoderBox
-	fontBlobMu      sync.Mutex
-	publicFontBlobs map[sceneBlobRef][]byte
-	mu              sync.Mutex
-	closed          bool
+	reader       *Reader
+	scenes       []*PageScene
+	opts         RenderOptions
+	fonts        *fontCatalog
+	imgCache     *renderImageCache
+	sceneCache   *compiledSceneLRU
+	flowCache    *htmlFlowSnapshotCache
+	pngEncoder   *gfxgo.PNGEncoder
+	sharedPNGEnc   *rendererPNGEncoderBox
+	sceneFontBlobs map[sceneBlobRef][]byte
+	mu             sync.Mutex
+	closed         bool
 }
 
 // rendererPNGEncoderBox 为父子Fork渲染器提供按需懒初始化且并发安全的共享PNG编码器容器
@@ -438,6 +437,20 @@ type svgEmittedLink struct {
 	bounds gfxgo.Rect
 }
 
+// svgFontFamKey 唯一标识SVG字体回退栈缓存的字族名与CJK包含状态
+type svgFontFamKey struct {
+	family string
+	hasCJK bool
+}
+
+// svgFaceColorKey 唯一标识主字体彩色表检测缓存键
+type svgFaceColorKey struct {
+	family string
+	weight int
+	bold   bool
+	italic bool
+}
+
 // svgSceneWriter 维护单页矢量SVG序列化过程中的上下文、定义区、元素正文、共享图像缓存、诊断回调、去重编号与组递归深度状态
 type svgSceneWriter struct {
 	ctx              context.Context
@@ -463,6 +476,8 @@ type svgSceneWriter struct {
 	emittedLinks     []svgEmittedLink
 	depthWarned      bool
 	lastDecodeWarned bool
+	fontFamCache     map[svgFontFamKey]string
+	faceColorCache   map[svgFaceColorKey]bool
 }
 
 // PatternBits 查询ECMA-376 DrawingML预置图案的8x8标准像素位掩码（兼容大小写与首尾空白）
@@ -7883,6 +7898,31 @@ func rasterizeSVGToFallbackPNG(svgData []byte, widthPt, heightPt float64, fonts 
 	return out.Bytes(), true
 }
 
+// buildSVGBlipFallbackPNG 校验SVG有效性并以192DPI自适应分辨率上限光栅化为标准PNG回退字节供DOCX/XLSX/PPTX写入复用
+// 入参: svgData 原始SVG字节切片, widthPt 目标宽度pt, heightPt 目标高度pt
+// 返回: []byte PNG编码字节切片, int 输出像素宽度, int 输出像素高度, error 校验或光栅化错误
+func buildSVGBlipFallbackPNG(svgData []byte, widthPt, heightPt float64) ([]byte, int, int, error) {
+	if len(svgData) == 0 {
+		return nil, 0, 0, fmt.Errorf("%w: empty svg data", ErrNilArgument)
+	}
+	if !htmlFlowIsSVGBytes(svgData) {
+		return nil, 0, 0, fmt.Errorf("%w: invalid svg document", ErrInvalidArgument)
+	}
+	rgba, err := rasterizeSVGToRGBA(context.Background(), svgData, widthPt, heightPt, 192.0/72.0, 2048, nil)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if rgba == nil || rgba.Bounds().Dx() <= 0 || rgba.Bounds().Dy() <= 0 {
+		return nil, 0, 0, fmt.Errorf("%w: failed to rasterize svg fallback", ErrInvalidArgument)
+	}
+	var out bytes.Buffer
+	if err := gfxgo.EncodePNG(&out, rgba, gfxgo.PNGEncodeOptions{CompressionLevel: 5}); err != nil {
+		return nil, 0, 0, err
+	}
+	b := rgba.Bounds()
+	return out.Bytes(), b.Dx(), b.Dy(), nil
+}
+
 // recordSceneImage 将位图、SVG或EMF/WMF图元（含裁剪、平铺、色彩特效、三维旋转挤出与视觉效果）录制到gfxgo.Recorder
 // 入参: rec gfxgo命令录制器, img 场景图像图元, rc 场景编译状态
 func recordSceneImage(rec *gfxgo.Recorder, img *SceneImage, rc *renderContext) {
@@ -8910,21 +8950,26 @@ func verticalRotateMatrix(t *SceneText) gfxgo.Matrix {
 	return gfxgo.Translate(t.X, t.Y+t.Width).Mul(gfxgo.Rotate(-math.Pi * 0.5)).Mul(gfxgo.Translate(-t.X, -t.Y))
 }
 
-// estimateTextBounds 估算SceneText在局部空间中的包围盒
+// estimateTextBounds 估算SceneText在局部空间中的包围盒（已有有效Width/Height或Glyphs时直接复用边界避免重复测宽）
 // 入参: t 场景文本图元, fonts 字体目录
 // 返回: gfxgo.Rect 估算局部包围盒
 func estimateTextBounds(t *SceneText, fonts *fontCatalog) gfxgo.Rect {
 	if t == nil {
 		return gfxgo.Rect{}
 	}
+	if !t.Vertical && t.Width > 0 && t.Height > 0 && (t.CharScaleX <= 0 || math.Abs(t.CharScaleX-1.0) <= 1e-4) && t.CharSpacing == 0 {
+		return gfxgo.RectXYWH(t.X, t.Y, t.Width, t.Height)
+	}
 	size := t.FontSize
 	if size <= 0 {
 		size = 11
 	}
 	rawGlyphSpan := 0.0
-	for i := range t.Glyphs {
-		if endX := t.Glyphs[i].X + t.Glyphs[i].Advance; endX > rawGlyphSpan {
-			rawGlyphSpan = endX
+	if len(t.Glyphs) > 0 && (t.Width <= 0 || (t.Vertical && t.Kumimoji)) {
+		for i := range t.Glyphs {
+			if endX := t.Glyphs[i].X + t.Glyphs[i].Advance; endX > rawGlyphSpan {
+				rawGlyphSpan = endX
+			}
 		}
 	}
 	scaleX := resolveTextScaleX(t, size, rawGlyphSpan, fonts)
@@ -9426,6 +9471,25 @@ func BuildSignatureLineElements(spec SignatureLineSpec, opts ...FontOptions) []S
 	return buildSignatureLineElements(spec, resolveSignatureLineFonts(opts))
 }
 
+// svgTextMayContainColorEmoji 快速扫描文本是否包含可能触发彩色Emoji字体回退的码点
+// 入参: s 文本内容
+// 返回: bool 是否需要执行逐字形彩色表探测
+func svgTextMayContainColorEmoji(s string) bool {
+	for i := 0; i < len(s); {
+		if s[i] < utf8.RuneSelf {
+			i++
+			continue
+		}
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		i += sz
+		if (r >= 0x4E00 && r <= 0x9FFF) || (r >= 0x3000 && r <= 0x303F) || (r >= 0xFF00 && r <= 0xFFEF) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // AddSignatureLine 向页面场景追加通用可见数字签名行图元集合
 // 入参: spec 签名行几何与文本/图像配置, opts 可选外部字体查找配置（省略时采用默认字体目录）
 func (s *PageScene) AddSignatureLine(spec SignatureLineSpec, opts ...FontOptions) {
@@ -9459,7 +9523,7 @@ func (r *Reader) PageText(ctx context.Context, index int) (*PageText, error) {
 	return extractPageTextFromScene(scene), nil
 }
 
-// Close 释放当前渲染器实例自身编码器与字体隔离表状态，不关闭外部传入的只读Reader
+// Close 释放当前渲染器实例自身编码器与流式导出快照缓存，不关闭外部传入的只读Reader
 // 返回: error 关闭错误（始终为nil）
 func (r *Renderer) Close() error {
 	if r == nil {
@@ -9470,14 +9534,12 @@ func (r *Renderer) Close() error {
 	r.pngEncoder = nil
 	r.sharedPNGEnc = nil
 	r.flowCache = nil
+	r.sceneFontBlobs = nil
 	r.mu.Unlock()
-	r.fontBlobMu.Lock()
-	r.publicFontBlobs = nil
-	r.fontBlobMu.Unlock()
 	return nil
 }
 
-// ClearCache 清空渲染器内部的位图解码缓存、Region编译场景缓存、流式导出快照缓存与对外字体隔离缓冲
+// ClearCache 清空渲染器内部的位图解码缓存、Region编译场景缓存与流式导出快照缓存
 func (r *Renderer) ClearCache() {
 	if r == nil {
 		return
@@ -9488,6 +9550,7 @@ func (r *Renderer) ClearCache() {
 	if r.sceneCache != nil {
 		r.sceneCache.clear()
 	}
+	r.sceneFontBlobs = nil
 	r.mu.Unlock()
 	if imgCache != nil {
 		imgCache.clear()
@@ -9495,9 +9558,6 @@ func (r *Renderer) ClearCache() {
 	if flowCache != nil {
 		flowCache.clear()
 	}
-	r.fontBlobMu.Lock()
-	r.publicFontBlobs = nil
-	r.fontBlobMu.Unlock()
 }
 
 // SetPageScene 在内存PageScene模式下替换指定0基页码的场景并局部失效该页编译缓存，同时复用已解码图像缓存
@@ -9530,28 +9590,6 @@ func (r *Renderer) SetPageScene(index int, scene *PageScene) error {
 	}
 	r.mu.Unlock()
 	return nil
-}
-
-// clonePublicFontData 为Renderer对外暴露的PageScene按只读共享表隔离复制原始字体字节，避免跨页重复拷贝大字库
-// 入参: raw 内部字体面原始字节切片
-// 返回: []byte 与内部缓存隔离且在同Renderer跨页复用的只读字体字节副本
-func (r *Renderer) clonePublicFontData(raw []byte) []byte {
-	if len(raw) == 0 {
-		return nil
-	}
-	ref := sceneBlobRef{ptr: unsafe.SliceData(raw), n: len(raw)}
-	r.fontBlobMu.Lock()
-	defer r.fontBlobMu.Unlock()
-	if r.publicFontBlobs != nil {
-		if dup, ok := r.publicFontBlobs[ref]; ok {
-			return dup
-		}
-	} else {
-		r.publicFontBlobs = make(map[sceneBlobRef][]byte, 4)
-	}
-	dup := bytes.Clone(raw)
-	r.publicFontBlobs[ref] = dup
-	return dup
 }
 
 // Fork 克隆共享只读Reader或场景切片、字体目录、图像解码缓存与编译场景缓存的并发安全工作渲染器
@@ -9718,6 +9756,13 @@ func (r *Renderer) loadPageSceneWithGen(ctx context.Context, rd *Reader, index i
 			return nil, false, 0, os.ErrClosed
 		}
 		defer rd.releaseRead()
+		if fonts == rd.fonts && rd.zeroCopyReadOnly {
+			scene, err := rd.getOrBuildPageScene(ctx, index)
+			if err != nil {
+				return nil, false, 0, err
+			}
+			return scene, true, gen, nil
+		}
 		scene, err := rd.provider.pageScene(ctx, index, fonts)
 		if err != nil {
 			return nil, false, 0, err
@@ -9732,9 +9777,9 @@ func (r *Renderer) loadPageSceneWithGen(ctx context.Context, rd *Reader, index i
 	return sc, true, gen, nil
 }
 
-// effectiveSceneOutlineMode 解析当前Renderer与底层Reader生效的字形轮廓物化模式
+// effectiveSceneOutlineMode 解析当前Renderer与底层Reader生效的字形轮廓生成模式
 // 入参: rd 可选底层只读阅读器
-// 返回: SceneOutlineMode 生效的字形轮廓物化模式
+// 返回: SceneOutlineMode 生效的字形轮廓生成模式
 func (r *Renderer) effectiveSceneOutlineMode(rd *Reader) SceneOutlineMode {
 	r.mu.Lock()
 	opts := r.opts
@@ -9748,8 +9793,8 @@ func (r *Renderer) effectiveSceneOutlineMode(rd *Reader) SceneOutlineMode {
 	return SceneOutlineAuto
 }
 
-// pageSceneCore 内部构建指定0基页码的矢量语义场景并按需惰性物化字形轮廓
-// 入参: ctx 取消上下文, index 0基页码索引, materializeOutlines 是否物化公开SceneGlyph.Outline
+// pageSceneCore 内部构建指定0基页码的矢量语义场景并按需生成字形轮廓
+// 入参: ctx 取消上下文, index 0基页码索引, materializeOutlines 是否预生成公开SceneGlyph.Outline
 // 返回: *PageScene 单页统一矢量语义场景, error 关闭、越界、取消或构建错误
 func (r *Renderer) pageSceneCore(ctx context.Context, index int, materializeOutlines bool) (*PageScene, error) {
 	rd, _, fonts, _, err := r.state()
@@ -9767,18 +9812,34 @@ func (r *Renderer) pageSceneCore(ctx context.Context, index int, materializeOutl
 		return nil, err
 	}
 	if materializeOutlines {
-		var blobClone func([]byte) []byte
-		if rd != nil {
-			blobClone = rd.clonePublicFontData
-		} else {
-			blobClone = r.clonePublicFontData
-		}
-		scene = materializePageSceneOutlinesWithFontBlobs(scene, true, blobClone)
+		scene = materializePageSceneOutlinesWithFontBlobs(scene, true, nil)
 	}
 	return scene, nil
 }
 
-// PageScene 构建并返回指定0基页码的统一矢量语义场景独立深拷贝副本（受RenderOptions.SceneOutlineMode控制轮廓按需物化）
+// cloneSceneModeFontData 在外部静态场景渲染模式下为公开PageScene按原始切片去重生成隔离只读字体副本
+// 入参: raw 源场景字形字体字节切片
+// 返回: []byte 隔离只读字体字节副本
+func (r *Renderer) cloneSceneModeFontData(raw []byte) []byte {
+	if len(raw) == 0 {
+		return nil
+	}
+	key := sceneBlobRef{ptr: unsafe.SliceData(raw), n: len(raw)}
+	r.mu.Lock()
+	if r.sceneFontBlobs == nil {
+		r.sceneFontBlobs = make(map[sceneBlobRef][]byte, 4)
+	}
+	if cp, ok := r.sceneFontBlobs[key]; ok {
+		r.mu.Unlock()
+		return cp
+	}
+	cp := bytes.Clone(raw)
+	r.sceneFontBlobs[key] = cp
+	r.mu.Unlock()
+	return cp
+}
+
+// PageScene 构建并返回指定0基页码的统一矢量语义场景独立深拷贝副本（受RenderOptions.SceneOutlineMode控制轮廓按需生成）
 // 入参: ctx 取消上下文, index 0基页码索引
 // 返回: *PageScene 单页统一矢量语义场景独立副本, error 关闭、越界、取消或构建错误
 func (r *Renderer) PageScene(ctx context.Context, index int) (*PageScene, error) {
@@ -9796,14 +9857,12 @@ func (r *Renderer) PageScene(ctx context.Context, index int) (*PageScene, error)
 	if err != nil {
 		return nil, err
 	}
-	var blobClone func([]byte) []byte
-	if rd != nil {
-		blobClone = rd.clonePublicFontData
-	} else {
-		blobClone = r.clonePublicFontData
-	}
 	materialize := r.effectiveSceneOutlineMode(rd) != SceneOutlineSkip
-	return clonePageSceneForPublic(scene, true, materialize, blobClone), nil
+	var resolveBlob func([]byte) []byte
+	if rd == nil {
+		resolveBlob = r.cloneSceneModeFontData
+	}
+	return clonePageSceneForPublic(scene, true, materialize, resolveBlob), nil
 }
 
 // ViewPageScene 以零拷贝只读视图方式将指定0基页码的页面场景安全传递给回调函数并在回调执行期间持有底层Reader读引用计数防并发Close
@@ -9844,7 +9903,7 @@ func (r *Renderer) ViewPageScene(ctx context.Context, pageIndex int, fn func(*Pa
 			return serr
 		}
 		if mode == SceneOutlineAlways {
-			scene = materializePageSceneOutlinesWithFontBlobs(scene, true, rd.clonePublicFontData)
+			scene = materializePageSceneOutlinesWithFontBlobs(scene, true, nil)
 		}
 		return fn(scene)
 	}
@@ -9853,7 +9912,7 @@ func (r *Renderer) ViewPageScene(ctx context.Context, pageIndex int, fn func(*Pa
 		return serr
 	}
 	if mode == SceneOutlineAlways {
-		sc = materializePageSceneOutlinesWithFontBlobs(sc, true, r.clonePublicFontData)
+		sc = materializePageSceneOutlinesWithFontBlobs(sc, true, nil)
 	}
 	return fn(sc)
 }
@@ -11406,10 +11465,7 @@ func (w *svgSceneWriter) writeElements(ctx context.Context, elems []SceneElement
 				if !el.Clip.Matrix.IsZero() && !el.Clip.Matrix.IsIdentity() {
 					cp = cp.Transform(el.Clip.Matrix)
 				}
-				cid := w.addClipDef(cp, el.Clip.Rule)
-				w.body.WriteString(`<g clip-path="url(#`)
-				w.body.WriteString(cid)
-				w.body.WriteString(`)">`)
+				w.writeClipPush(cp, el.Clip.Rule)
 				clipStack = append(clipStack, true)
 			} else {
 				clipStack = append(clipStack, false)
@@ -11642,12 +11698,95 @@ func (w *svgSceneWriter) writePNGDataBase64(dst *bytes.Buffer, img image.Image) 
 	return nil
 }
 
-// writeEscaped 将文本按XML 1.0安全规则转义并剔除非法控制字符与无效码点后写入目标缓冲
+// resetForPage 重置SVG写入器的单页状态并保留底层缓冲容量及字体缓存以支持多页HTML导出零扩容复用
+// 入参: ctx 新一页上下文, pageSeq 页序号
+func (w *svgSceneWriter) resetForPage(ctx context.Context, pageSeq int) {
+	w.ctx = ctx
+	w.ctxErr = nil
+	w.defs.Reset()
+	w.body.Reset()
+	w.nextID = 0
+	w.recursionDepth = 0
+	w.effectDepth = 0
+	w.idPrefix = "p" + strconv.Itoa(pageSeq) + "_"
+	w.emittedLinks = w.emittedLinks[:0]
+	w.depthWarned = false
+	w.lastDecodeWarned = false
+}
+
+// cachedFontFamily 按字体名与文本CJK特征缓存安全SVG字体回退栈以消除逐元素重复构造开销
+// 入参: family 原始字体族名, text 文本内容
+// 返回: string 安全格式化后的SVG font-family属性值
+func (w *svgSceneWriter) cachedFontFamily(family, text string) string {
+	hasCJK := false
+	for i := 0; i < len(text); {
+		if text[i] < utf8.RuneSelf {
+			i++
+			continue
+		}
+		r, sz := utf8.DecodeRuneInString(text[i:])
+		i += sz
+		if isCJKRune(r) {
+			hasCJK = true
+			break
+		}
+	}
+	k := svgFontFamKey{family: family, hasCJK: hasCJK}
+	if w.fontFamCache != nil {
+		if v, ok := w.fontFamCache[k]; ok {
+			return v
+		}
+	} else {
+		w.fontFamCache = make(map[svgFontFamKey]string, 16)
+	}
+	sample := ""
+	if hasCJK {
+		sample = "中"
+	}
+	v := svgFontFamilyValue(family, sample)
+	w.fontFamCache[k] = v
+	return v
+}
+
+// faceHasColorTable 缓存查询文本主字体是否包含彩色字形表
+// 入参: t 场景文本图元
+// 返回: bool 主字体是否含COLR/CBDT/sbix/SVG彩色表
+func (w *svgSceneWriter) faceHasColorTable(t *SceneText) bool {
+	if w.fonts == nil {
+		return false
+	}
+	k := svgFaceColorKey{family: t.FontFamily, weight: t.Weight, bold: t.Bold, italic: t.Italic}
+	if w.faceColorCache != nil {
+		if v, ok := w.faceColorCache[k]; ok {
+			return v
+		}
+	} else {
+		w.faceColorCache = make(map[svgFaceColorKey]bool, 16)
+	}
+	face := w.fonts.resolveFaceWithWeight(t.FontFamily, t.Weight, t.Bold, t.Italic)
+	has := face != nil && face.HasColorTable()
+	w.faceColorCache[k] = has
+	return has
+}
+
+// writeEscaped 将文本按XML 1.0安全规则转义并剔除非法控制字符与无效码点后批量写入目标缓冲
 // 入参: dst 目标字节缓冲区, s 原始文本字符串
 func (w *svgSceneWriter) writeEscaped(dst *bytes.Buffer, s string) {
+	segStart := 0
 	for i := 0; i < len(s); {
 		b := s[i]
 		if b < utf8.RuneSelf {
+			if b >= 0x20 && b != '&' && b != '<' && b != '>' && b != '"' && b != '\'' {
+				i++
+				continue
+			}
+			if b == '\t' || b == '\n' || b == '\r' {
+				i++
+				continue
+			}
+			if segStart < i {
+				dst.WriteString(s[segStart:i])
+			}
 			i++
 			switch b {
 			case '&':
@@ -11660,24 +11799,23 @@ func (w *svgSceneWriter) writeEscaped(dst *bytes.Buffer, s string) {
 				dst.WriteString("&quot;")
 			case '\'':
 				dst.WriteString("&apos;")
-			case '\t', '\n', '\r':
-				dst.WriteByte(b)
-			default:
-				if b >= 0x20 {
-					dst.WriteByte(b)
-				}
 			}
+			segStart = i
 			continue
 		}
 		r, sz := utf8.DecodeRuneInString(s[i:])
-		if r == utf8.RuneError && sz == 1 {
-			i++
+		if (r == utf8.RuneError && sz == 1) || !((r >= 0x20 && r <= 0xD7FF) || (r >= 0xE000 && r <= 0xFFFD) || (r >= 0x10000 && r <= 0x10FFFF)) {
+			if segStart < i {
+				dst.WriteString(s[segStart:i])
+			}
+			i += sz
+			segStart = i
 			continue
 		}
 		i += sz
-		if (r >= 0x20 && r <= 0xD7FF) || (r >= 0xE000 && r <= 0xFFFD) || (r >= 0x10000 && r <= 0x10FFFF) {
-			dst.WriteRune(r)
-		}
+	}
+	if segStart < len(s) {
+		dst.WriteString(s[segStart:])
 	}
 }
 
@@ -11774,10 +11912,38 @@ func (w *svgSceneWriter) writePathData(dst *bytes.Buffer, p gfxgo.Path) {
 // 返回: string 唯一SVG元素ID
 func (w *svgSceneWriter) allocID(prefix string) string {
 	w.nextID++
+	b := w.numBuf[:0]
 	if w.idPrefix != "" {
-		return w.idPrefix + prefix + strconv.Itoa(w.nextID)
+		b = append(b, w.idPrefix...)
 	}
-	return prefix + strconv.Itoa(w.nextID)
+	b = append(b, prefix...)
+	b = strconv.AppendInt(b, int64(w.nextID), 10)
+	return string(b)
+}
+
+// writeClipPush 零分配在defs中注册clipPath定义并在body中打开对应裁剪分组标签
+// 入参: p 裁剪矢量路径, rule 填充绕数规则
+func (w *svgSceneWriter) writeClipPush(p gfxgo.Path, rule gfxgo.FillRule) {
+	w.nextID++
+	var idBuf [40]byte
+	id := idBuf[:0]
+	if w.idPrefix != "" {
+		id = append(id, w.idPrefix...)
+	}
+	id = append(id, 'c')
+	id = strconv.AppendInt(id, int64(w.nextID), 10)
+	w.defs.WriteString(`<clipPath id="`)
+	w.defs.Write(id)
+	w.defs.WriteString(`"><path d="`)
+	w.writePathData(&w.defs, p)
+	w.defs.WriteByte('"')
+	if rule == gfxgo.FillEvenOdd {
+		w.defs.WriteString(` clip-rule="evenodd"`)
+	}
+	w.defs.WriteString(`/></clipPath>`)
+	w.body.WriteString(`<g clip-path="url(#`)
+	w.body.Write(id)
+	w.body.WriteString(`)">`)
 }
 
 // addClipDef 在defs中注册clipPath定义并返回其ID
@@ -13468,11 +13634,14 @@ func (w *svgSceneWriter) writePath(p *ScenePath) {
 	if hasFill {
 		worldFill, worldPath, noRotFill = paintNoRotateWithShape(p.Fill, p.Path, p.Matrix)
 	}
-	filterBounds := p.Path.Bounds()
-	if noRotFill {
-		filterBounds = worldPath.Bounds()
+	fid := ""
+	if p.Effects != nil {
+		filterBounds := p.Path.Bounds()
+		if noRotFill {
+			filterBounds = worldPath.Bounds()
+		}
+		fid = w.addEffectFilterDef(p.Effects, filterBounds, strokePad)
 	}
-	fid := w.addEffectFilterDef(p.Effects, filterBounds, strokePad)
 	isCompound := hasStroke && (p.Stroke.Compound == "dbl" || p.Stroke.Compound == "tri" || p.Stroke.Compound == "thickThin" || p.Stroke.Compound == "thinThick")
 	if noRotFill && !isCompound {
 		w.body.WriteString(`<g`)
@@ -13646,9 +13815,21 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 			effMat = effMat.Mul(rm)
 		}
 	}
-	if svgNeedsWorldEffects(t.Effects, effMat) {
-		b := estimateTextBounds(t, w.fonts)
-		worldB := transformRectBounds(b, effMat)
+	var cachedBounds gfxgo.Rect
+	hasCachedBounds := false
+	getTextBounds := func() gfxgo.Rect {
+		if !hasCachedBounds {
+			if !t.Vertical && t.Width > 0 && t.Height > 0 && (t.CharScaleX <= 0 || math.Abs(t.CharScaleX-1.0) <= 1e-4) && t.CharSpacing == 0 {
+				cachedBounds = gfxgo.RectXYWH(t.X, t.Y, t.Width, t.Height)
+			} else {
+				cachedBounds = estimateTextBounds(t, w.fonts)
+			}
+			hasCachedBounds = true
+		}
+		return cachedBounds
+	}
+	if t.Effects != nil && svgNeedsWorldEffects(t.Effects, effMat) {
+		worldB := transformRectBounds(getTextBounds(), effMat)
 		cp := *t
 		cp.Effects = nil
 		w.writeWithSVGEffects(t.Effects, effMat, worldB, 0, []SceneElement{{Kind: SceneElementText, Text: &cp}}, func() {
@@ -13657,7 +13838,7 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 		return
 	}
 	href := ""
-	if !w.skipTextLinks {
+	if !w.skipTextLinks && t.LinkURI != "" {
 		href = sanitizeSVGLinkURI(t.LinkURI)
 	}
 	if href != "" {
@@ -13673,10 +13854,13 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 		w.body.WriteByte('>')
 		w.emittedLinks = append(w.emittedLinks, svgEmittedLink{
 			href:   href,
-			bounds: transformRectBounds(estimateTextBounds(t, w.fonts), effMat),
+			bounds: transformRectBounds(getTextBounds(), effMat),
 		})
 	}
-	fid := w.addEffectFilterDef(t.Effects, estimateTextBounds(t, w.fonts), 0)
+	fid := ""
+	if t.Effects != nil {
+		fid = w.addEffectFilterDef(t.Effects, getTextBounds(), 0)
+	}
 	hasMatrix := !effMat.IsZero() && !effMat.IsIdentity()
 	needGroup := hasMatrix || fid != ""
 	if needGroup {
@@ -13712,34 +13896,47 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 	if !isFiniteFloat(size) || size <= 0 {
 		size = 11
 	}
+	isStackVert := t.Vertical && !t.Kumimoji && !isVertRot
 	ascMetric := size * 0.85
-	if w.fonts != nil {
-		if asc, _, _ := w.fonts.lineMetricsWithWeight(t.FontFamily, t.Weight, t.Bold, t.Italic, size); asc > 0 {
-			ascMetric = asc
+	baseY := t.Baseline
+	if baseY == 0 || (isStackVert && t.Y == 0 && t.Baseline > 0) {
+		if w.fonts != nil {
+			if asc, _, _ := w.fonts.lineMetricsWithWeight(t.FontFamily, t.Weight, t.Bold, t.Italic, size); asc > 0 {
+				ascMetric = asc
+			}
+		}
+		if baseY == 0 {
+			baseY = t.Y + ascMetric
 		}
 	}
-	baseY := t.Baseline
-	if baseY == 0 {
-		baseY = t.Y + ascMetric
-	}
 	hasColorGlyph := false
-	for _, g := range t.Glyphs {
-		if len(g.ColorLayers) > 0 || len(g.BitmapData) > 0 {
+	for i := range t.Glyphs {
+		if len(t.Glyphs[i].ColorLayers) > 0 || len(t.Glyphs[i].BitmapData) > 0 {
 			hasColorGlyph = true
 			break
 		}
 	}
 	if !w.opts.TextAsPath && !hasColorGlyph {
 		if len(t.Glyphs) > 0 {
-			gfr := glyphFaceResolver{fonts: w.fonts, imgCache: w.imgCache}
+			var gfr glyphFaceResolver
+			gfrInit := false
 			for i := range t.Glyphs {
-				face, gid := resolveSceneGlyphFaceAndGIDFast(&t.Glyphs[i], t, &gfr)
+				g := &t.Glyphs[i]
+				face := g.face
+				gid := g.GID
+				if face == nil {
+					if !gfrInit {
+						gfr = glyphFaceResolver{fonts: w.fonts, imgCache: w.imgCache}
+						gfrInit = true
+					}
+					face, gid = resolveSceneGlyphFaceAndGIDFast(g, t, &gfr)
+				}
 				if face != nil && gid != 0 && face.HasColorTable() {
 					hasColorGlyph = true
 					break
 				}
 			}
-		} else if t.Text != "" && w.fonts != nil {
+		} else if t.Text != "" && w.fonts != nil && (w.faceHasColorTable(t) || svgTextMayContainColorEmoji(t.Text)) {
 			for _, r := range t.Text {
 				if rf, rgid := w.fonts.resolveGlyphWithWeight(t.FontFamily, t.Weight, t.Bold, t.Italic, r); rf != nil && rgid != 0 && rf.HasColorTable() {
 					hasColorGlyph = true
@@ -13751,28 +13948,52 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 	if w.opts.TextAsPath || hasColorGlyph || t.Emboss || t.Imprint || (t.Text == "" && len(t.Glyphs) > 0) {
 		w.writeTextAsPaths(t, size, baseY)
 	} else if t.Text != "" {
-		fillAttr, fillOp := svgHexColor(t.Color), float64(t.Color.A)
-		estPath := rectToPath(estimateTextBounds(t, w.fonts))
-		if t.Fill != nil && t.Fill.Kind != ScenePaintNone {
-			fillAttr, fillOp = w.resolveSVGPaintForPath(*t.Fill, &estPath)
+		useCustomFill := t.Fill != nil && t.Fill.Kind != ScenePaintNone
+		fillAttr := ""
+		fillOp := float64(t.Color.A)
+		fillColor := t.Color
+		var estPath gfxgo.Path
+		hasEstPath := false
+		getEstPath := func() *gfxgo.Path {
+			if !hasEstPath {
+				estPath = rectToPath(getTextBounds())
+				hasEstPath = true
+			}
+			return &estPath
+		}
+		if useCustomFill {
+			if t.Fill.Kind == ScenePaintSolid {
+				fillColor = t.Fill.Color
+				fillOp = float64(t.Fill.Color.A)
+				useCustomFill = false
+			} else {
+				fillAttr, fillOp = w.resolveSVGPaintForPath(*t.Fill, getEstPath())
+			}
 		}
 		uStyle := effectiveUnderlineStyle(t)
 		hasTrailingSpaceDecor := (uStyle != "" || t.Strikeout) && (t.Width > 0 || len(t.Glyphs) > 0 || w.fonts != nil) && len(strings.TrimRightFunc(t.Text, unicode.IsSpace)) < len(t.Text)
 		hasCustomDecor := (uStyle != "" && uStyle != "single") || t.UnderlineColor != nil || t.DoubleStrike || (t.EmphasisMark != "" && !strings.EqualFold(t.EmphasisMark, "none")) || (t.Vertical && (uStyle != "" || t.Strikeout)) || hasTrailingSpaceDecor
-		scaleX := resolveTextScaleX(t, size, 0, w.fonts)
+		scaleX := 1.0
+		if t.CharScaleX > 0 && math.Abs(t.CharScaleX-1.0) > 1e-4 {
+			scaleX = t.CharScaleX
+		}
+		if t.Vertical && t.Kumimoji {
+			scaleX = resolveTextScaleX(t, size, 0, w.fonts)
+		}
 		hasScaleX := math.Abs(scaleX-1.0) > 1e-4
-		isStackVert := t.Vertical && !t.Kumimoji && !isVertRot
 		var posXs, posYs []float64
 		usePrecisePos := false
 		if !isStackVert && len(t.Glyphs) > 0 {
-			runes := []rune(t.Text)
-			if len(t.Glyphs) == len(runes) {
+			runeCnt := utf8.RuneCountInString(t.Text)
+			if len(t.Glyphs) == runeCnt {
 				matchRunes := true
 				hasValidCoords := false
 				hasAdjust := hasScaleX
 				hasYOff := false
-				for i, g := range t.Glyphs {
-					if g.Rune != 0 && g.Rune != runes[i] {
+				ri := 0
+				for _, r := range t.Text {
+					g := &t.Glyphs[ri]
+					if g.Rune != 0 && g.Rune != r {
 						matchRunes = false
 						break
 					}
@@ -13786,12 +14007,13 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 						hasAdjust = true
 						hasYOff = true
 					}
-					if i > 0 {
-						prev := t.Glyphs[i-1]
+					if ri > 0 {
+						prev := &t.Glyphs[ri-1]
 						if (prev.Advance > 0 || prev.X != 0 || g.X != 0) && math.Abs(g.X-(prev.X+prev.Advance)) > 1e-3 {
 							hasAdjust = true
 						}
 					}
+					ri++
 				}
 				if matchRunes && hasValidCoords && hasAdjust {
 					posXs = make([]float64, 0, len(t.Glyphs))
@@ -13800,10 +14022,13 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 					}
 					spAcc := 0.0
 					seenBase := false
-					for i, g := range t.Glyphs {
+					ri = 0
+					for _, trRune := range t.Text {
+						g := &t.Glyphs[ri]
+						ri++
 						r := g.Rune
 						if r == 0 {
-							r = runes[i]
+							r = trRune
 						}
 						if !isCombiningMarkRune(r) {
 							if seenBase {
@@ -13866,7 +14091,7 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 		}
 		if t.FontFamily != "" {
 			w.body.WriteString(` font-family="`)
-			w.writeEscaped(&w.body, svgFontFamilyValue(t.FontFamily, t.Text))
+			w.writeEscaped(&w.body, w.cachedFontFamily(t.FontFamily, t.Text))
 			w.body.WriteByte('"')
 		}
 		if t.Weight > 0 && t.Weight != 400 {
@@ -13911,7 +14136,11 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 			}
 		}
 		w.body.WriteString(` fill="`)
-		w.body.WriteString(fillAttr)
+		if useCustomFill {
+			w.body.WriteString(fillAttr)
+		} else {
+			w.writeHexColor(&w.body, fillColor)
+		}
 		w.body.WriteByte('"')
 		if fillOp < 1-1e-4 {
 			w.body.WriteString(` fill-opacity="`)
@@ -13919,7 +14148,13 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 			w.body.WriteByte('"')
 		}
 		if t.Stroke != nil && t.Stroke.Paint.Kind != ScenePaintNone && t.Stroke.Width > 0 {
-			stAttr, stOp := w.resolveSVGPaintForPath(t.Stroke.Paint, &estPath)
+			var stAttr string
+			var stOp float64
+			if t.Stroke.Paint.Kind == ScenePaintSolid {
+				stAttr, stOp = svgHexColor(t.Stroke.Paint.Color), float64(t.Stroke.Paint.Color.A)
+			} else {
+				stAttr, stOp = w.resolveSVGPaintForPath(t.Stroke.Paint, getEstPath())
+			}
 			w.writeSVGStrokeAttrs(t.Stroke, stAttr, stOp, t.Stroke.Width)
 		}
 		w.body.WriteString(` xml:space="preserve">`)
@@ -13931,7 +14166,11 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 				w.body.WriteString(`<path d="`)
 				w.writePathData(&w.body, fillDecor)
 				w.body.WriteString(`" fill="`)
-				w.body.WriteString(fillAttr)
+				if useCustomFill {
+					w.body.WriteString(fillAttr)
+				} else {
+					w.writeHexColor(&w.body, fillColor)
+				}
 				w.body.WriteByte('"')
 				if fillOp < 1-1e-4 {
 					w.body.WriteString(` fill-opacity="`)

@@ -744,21 +744,21 @@ func chartSeriesHasExData(s ChartSeries) bool {
 
 // chartIsWellFormedInnerXML 校验XML内部片段在ChartEx外层命名空间下是否满足XML1.0字符、语法及嵌套命名空间前缀规范
 // 入参: s 待校验的内部XML字符串
-// 返回: bool 是否为良构内部XML
+// 返回: bool 是否为语法合法内部XML
 func chartIsWellFormedInnerXML(s string) bool {
 	return chartIsWellFormedInnerXMLWithNS(s, `<root xmlns:a="`+chartNSDrawing+`" xmlns:r="`+chartNSRels+`" xmlns:cx="`+chartExNS+`">`)
 }
 
 // chartIsWellFormedChartInnerXML 校验XML内部片段在标准DrawingML图表外层命名空间下是否满足XML1.0字符、语法及嵌套命名空间前缀规范
 // 入参: s 待校验的内部XML字符串
-// 返回: bool 是否为良构内部XML
+// 返回: bool 是否为语法合法内部XML
 func chartIsWellFormedChartInnerXML(s string) bool {
 	return chartIsWellFormedInnerXMLWithNS(s, `<root xmlns:c="`+chartNSChart+`" xmlns:a="`+chartNSDrawing+`" xmlns:r="`+chartNSRels+`">`)
 }
 
-// chartIsWellFormedInnerXMLWithNS 在指定外层根标签命名空间声明下校验XML内部片段是否良构且前缀已绑定
+// chartIsWellFormedInnerXMLWithNS 在指定外层根标签命名空间声明下校验XML内部片段是否语法合法且前缀已绑定
 // 入参: s 待校验的内部XML字符串, openTag 外层包装根起始标签
-// 返回: bool 是否为良构内部XML
+// 返回: bool 是否为语法合法内部XML
 func chartIsWellFormedInnerXMLWithNS(s, openTag string) bool {
 	if s == "" {
 		return true

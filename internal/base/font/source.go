@@ -26,21 +26,22 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 	"unsafe"
 	"weak"
 )
 
-// 全局本地字体文件弱缓存单文件上限、系统共享解析器强LRU驻留上限与负缓存容量上限常量
+// 全局本地字体文件弱缓存单文件上限、受限读上限、本地文件常驻强引用缓存LRU上限、系统共享解析器强LRU驻留上限与负缓存容量上限常量
 const (
 	maxCachedFontFileBytes      = 64 << 20
-	defaultSystemPinMaxBytes    = 48 << 20
+	maxLocalFontReadBytes       = 256 << 20
+	defaultLocalFontPinMaxBytes = 64 << 20
+	defaultSystemPinMaxBytes    = 64 << 20
 	maxBoundedNegQueryEntries   = 1024
 	maxBoundedNegScriptEntries  = 256
 	maxBoundedNegGlyphFBEntries = 2048
 )
-
-// nameReplacer 移除字体名称匹配时忽略的分隔符与括号
-var nameReplacer = strings.NewReplacer(" ", "", "-", "", "_", "", ",", "", "(", "", ")", "", "（", "", "）", "", ".", "")
 
 // indexedPathCache 缓存已按需解析的单个本地字体文件元数据，避免重复打开文件
 var indexedPathCache sync.Map
@@ -50,6 +51,14 @@ var fileCmapCache sync.Map
 
 // localFontFileCache 按路径弱引用缓存本地只读字体字节，消除TTC多面与并发加载重复读盘且不阻挡GC回收
 var localFontFileCache sync.Map
+
+// localFontPinMu 保护本地字体文件有界常驻强引用缓存，与弱缓存协同防止GC后反复重读常用大字体
+var (
+	localFontPinMu       sync.Mutex
+	localFontPinNodes    []localFontPinNode
+	localFontPinBytes    int64
+	localFontPinMaxBytes int64 = defaultLocalFontPinMaxBytes
+)
 
 // defaultSystemResolverMu 保护进程级共享系统字体解析器的惰性构造与缓存重置
 var (
@@ -316,6 +325,12 @@ type cachedFontFile struct {
 	data    []byte
 }
 
+// localFontPinNode 保存本地字体文件有界常驻强引用缓存LRU链表中的单个文件条目
+type localFontPinNode struct {
+	path  string
+	entry *cachedFontFile
+}
+
 // weakFaceEntry 保存弱引用字体缓存命中状态，区分负缓存与GC回收失效
 type weakFaceEntry struct {
 	wp    weak.Pointer[Face]
@@ -420,9 +435,62 @@ func DefaultSystemResolver() *Resolver {
 	return defaultSystemResolverInst
 }
 
+// ReleaseLocalFontFilePins 释放本地字体文件有界常驻强引用缓存持有的强引用，使未被引用的弱缓存可被GC回收
+func ReleaseLocalFontFilePins() {
+	localFontPinMu.Lock()
+	clear(localFontPinNodes)
+	localFontPinNodes = nil
+	localFontPinBytes = 0
+	localFontPinMu.Unlock()
+}
+
+// pinLocalFontFile 将本地字体文件条目纳入有界常驻强引用缓存并在超限时按LRU顺序淘汰旧条目
+// 入参: path 本地字体文件路径, entry 已读取的只读字体文件缓存条目
+func pinLocalFontFile(path string, entry *cachedFontFile) {
+	if entry == nil || entry.size <= 0 {
+		return
+	}
+	localFontPinMu.Lock()
+	maxBytes := localFontPinMaxBytes
+	if maxBytes <= 0 || entry.size > maxBytes {
+		localFontPinMu.Unlock()
+		return
+	}
+	n := len(localFontPinNodes)
+	for i := n - 1; i >= 0; i-- {
+		if localFontPinNodes[i].path == path {
+			if localFontPinNodes[i].entry == entry {
+				if i != n-1 {
+					node := localFontPinNodes[i]
+					copy(localFontPinNodes[i:], localFontPinNodes[i+1:])
+					localFontPinNodes[n-1] = node
+				}
+				localFontPinMu.Unlock()
+				return
+			}
+			localFontPinBytes -= localFontPinNodes[i].entry.size
+			copy(localFontPinNodes[i:], localFontPinNodes[i+1:])
+			localFontPinNodes[n-1] = localFontPinNode{}
+			localFontPinNodes = localFontPinNodes[:n-1]
+			break
+		}
+	}
+	for len(localFontPinNodes) > 0 && localFontPinBytes+entry.size > maxBytes {
+		ev := localFontPinNodes[0]
+		copy(localFontPinNodes, localFontPinNodes[1:])
+		localFontPinNodes[len(localFontPinNodes)-1] = localFontPinNode{}
+		localFontPinNodes = localFontPinNodes[:len(localFontPinNodes)-1]
+		localFontPinBytes -= ev.entry.size
+	}
+	localFontPinNodes = append(localFontPinNodes, localFontPinNode{path: path, entry: entry})
+	localFontPinBytes += entry.size
+	localFontPinMu.Unlock()
+}
+
 // ResetSystemFontCache 清空全局系统字体目录索引、路径元数据缓存、cmap索引缓存、平台注册表索引及默认系统解析器缓存
 func ResetSystemFontCache() {
 	resetSystemFontRefs()
+	ReleaseLocalFontFilePins()
 	systemEntriesMu.Lock()
 	systemEntriesCache = nil
 	systemEntriesLoaded = false
@@ -610,9 +678,9 @@ func cleanupGlyphFBWeak(arg weakGlyphFBCleanupArg) {
 	r.mu.Unlock()
 }
 
-// readLocalFontFileCached 通过单次打开句柄Stat与ReadAll消除TOCTOU，并通过弱缓存与保活锚点复用本地只读字体字节
+// readLocalFontFileCached 通过单次打开句柄Stat与定长ReadFull零放大读盘，并通过有界常驻强引用缓存与弱缓存复用本地只读字体字节
 // 入参: path 本地字体文件路径
-// 返回: []byte 只读字体字节切片, *cachedFontFile 供Face强引用的保活锚点, error 读取错误
+// 返回: []byte 只读字体字节切片, *cachedFontFile 供Face强引用的缓存条目锚点, error 读取错误
 func readLocalFontFileCached(path string) ([]byte, *cachedFontFile, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -627,18 +695,33 @@ func readLocalFontFileCached(path string) ([]byte, *cachedFontFile, error) {
 	mt := fi.ModTime().UnixNano()
 	if cached, ok := localFontFileCache.Load(path); ok {
 		if cf := cached.(weak.Pointer[cachedFontFile]).Value(); cf != nil && cf.size == sz && cf.modTime == mt {
+			pinLocalFontFile(path, cf)
 			return cf.data, cf, nil
 		}
 	}
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return nil, nil, err
+	var data []byte
+	if sz > 0 && sz <= maxLocalFontReadBytes {
+		data = make([]byte, sz)
+		n, rerr := io.ReadFull(f, data)
+		if rerr != nil {
+			if rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
+				return nil, nil, rerr
+			}
+			data = data[:n]
+		}
+	} else {
+		var rerr error
+		data, rerr = io.ReadAll(io.LimitReader(f, maxLocalFontReadBytes))
+		if rerr != nil {
+			return nil, nil, rerr
+		}
 	}
 	if int64(len(data)) <= maxCachedFontFileBytes && int64(len(data)) == sz {
 		entry := &cachedFontFile{size: sz, modTime: mt, data: data}
 		wp := weak.Make(entry)
 		localFontFileCache.Store(path, wp)
 		runtime.AddCleanup(entry, cleanupLocalFontFile, localFontFileCleanupArg{path: path, wp: wp})
+		pinLocalFontFile(path, entry)
 		return data, entry, nil
 	}
 	return data, nil, nil
@@ -699,8 +782,7 @@ func EffectiveWeight(weight int, bold bool) int {
 // 入参: name 字体名称或子样式名称
 // 返回: int 提取到的字重值（未含显式字重词时返回0）, bool 是否为粗体, bool 是否为斜体
 func ParseStyleFromName(name string) (weight int, bold, italic bool) {
-	lower := strings.ToLower(StripSubsetPrefix(strings.TrimSpace(name)))
-	compact := nameReplacer.Replace(lower)
+	compact := normalizeFontName(StripSubsetPrefix(name))
 	switch {
 	case strings.Contains(compact, "extralight") || strings.Contains(compact, "ultralight") || strings.Contains(compact, "极细"):
 		weight = 200
@@ -1174,11 +1256,52 @@ func makeCandidate(p string, fsys fs.FS, info FaceInfo) candidateEntry {
 	}
 }
 
-// normalizeFontName 将字体名规范化为小写无分隔符字符串
+// normalizeFontName 将字体名经栈上单遍扫描规范化为小写无分隔符字符串
 // 入参: name 原始字体名称
 // 返回: string 规范化字体名称
 func normalizeFontName(name string) string {
-	return strings.ToLower(nameReplacer.Replace(strings.TrimSpace(name)))
+	s := strings.TrimSpace(name)
+	if s == "" {
+		return ""
+	}
+	var stack [64]byte
+	out := stack[:0]
+	changed := false
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < 0x80 {
+			switch b {
+			case ' ', '-', '_', ',', '.', '(', ')':
+				changed = true
+				i++
+				continue
+			}
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+				changed = true
+			}
+			out = append(out, b)
+			i++
+			continue
+		}
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		i += sz
+		if r == '（' || r == '）' {
+			changed = true
+			continue
+		}
+		if r < 0x3000 || r > 0x9FFF {
+			if lr := unicode.ToLower(r); lr != r {
+				r = lr
+				changed = true
+			}
+		}
+		out = utf8.AppendRune(out, r)
+	}
+	if !changed {
+		return s
+	}
+	return string(out)
 }
 
 // stripStyleSuffixes 循环剥离全部复合字重与斜体后缀以便按基础族名匹配

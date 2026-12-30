@@ -75,7 +75,7 @@ const (
 	irmStreamScanChunkSize       = 64 * 1024
 )
 
-// MS-OFFCRYPTO解密与容器探测导出哨兵错误
+// MS-OFFCRYPTO解密与容器探测预定义错误
 var (
 	// ErrEncrypted 表示文档已加密且未提供有效口令
 	ErrEncrypted = errors.New("document is encrypted")
@@ -3563,14 +3563,14 @@ func (p ProtectionHash) VerifyPasswordContext(ctx context.Context, password []by
 	return verifyProtectionPasswordContext(ctx, password, p)
 }
 
-// Error 返回IRM保护哨兵错误文本
+// Error 返回IRM保护错误文本
 // 返回: string 错误描述文本
 func (e *irmProtectedError) Error() string {
 	return ErrIRMProtected.Error()
 }
 
-// Unwrap 返回底层哨兵错误ErrIRMProtected以支持errors.Is匹配
-// 返回: error 底层哨兵错误
+// Unwrap 返回底层预定义错误ErrIRMProtected以支持errors.Is匹配
+// 返回: error 底层预定义错误
 func (e *irmProtectedError) Unwrap() error {
 	return ErrIRMProtected
 }

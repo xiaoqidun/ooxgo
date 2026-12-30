@@ -1351,7 +1351,7 @@ func svgCollectDetachedStylesDepth(n *svgXMLNode, kept map[*svgXMLNode]bool, out
 	}
 }
 
-// writeSVGXMLNodeWithScope 按当前命名空间作用域链与深度上限将轻量XML节点树序列化为良构SVG XML字节
+// writeSVGXMLNodeWithScope 按当前命名空间作用域链与深度上限将轻量XML节点树序列化为语法合法的SVG XML字节
 // 入参: buf 目标字节缓冲, n XML节点指针, parentScope 父级命名空间作用域, depth 当前递归深度
 func writeSVGXMLNodeWithScope(buf *bytes.Buffer, n *svgXMLNode, parentScope *svgNSScope, depth int) {
 	if n == nil || depth >= svgMaxXMLDepth {
@@ -1419,7 +1419,7 @@ func writeSVGXMLNodeWithScope(buf *bytes.Buffer, n *svgXMLNode, parentScope *svg
 	buf.WriteByte('>')
 }
 
-// writeSVGXMLNode 将轻量XML节点树序列化为保留原命名空间前缀绑定语义的良构SVG XML字节
+// writeSVGXMLNode 将轻量XML节点树序列化为保留原命名空间前缀绑定语义的语法合法SVG XML字节
 // 入参: buf 目标字节缓冲, n XML节点指针
 func writeSVGXMLNode(buf *bytes.Buffer, n *svgXMLNode) {
 	writeSVGXMLNodeWithScope(buf, n, nil, 0)

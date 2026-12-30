@@ -90,6 +90,7 @@ type xmlStreamScanner struct {
 	bomChecked      bool
 	inCDATAStream   bool
 	depth           int
+	nsMaxDepth      int
 	pendingPop      bool
 	kind            xmlEventKind
 	rawName         []byte
@@ -744,6 +745,7 @@ func (s *xmlStreamScanner) pushNS(prefix, uri string) bool {
 		depth:  s.depth,
 		prev:   prev,
 	})
+	s.nsMaxDepth = s.depth
 	return true
 }
 
@@ -861,7 +863,7 @@ func (s *xmlStreamScanner) ensureAvail(need int) bool {
 	return true
 }
 
-// popNSScope 弹出当前结束元素深度的全部命名空间作用域绑定并同步恢复O(1)前缀索引
+// popNSScope 弹出当前结束元素深度的全部命名空间作用域绑定并同步恢复O(1)前缀索引与活跃最大深度
 func (s *xmlStreamScanner) popNSScope() {
 	n := len(s.nsStack)
 	for n > 0 && s.nsStack[n-1].depth >= s.depth {
@@ -877,6 +879,11 @@ func (s *xmlStreamScanner) popNSScope() {
 		s.nsStack[n] = xmlStreamNSBinding{}
 	}
 	s.nsStack = s.nsStack[:n]
+	if n > 0 {
+		s.nsMaxDepth = s.nsStack[n-1].depth
+	} else {
+		s.nsMaxDepth = 0
+	}
 	if s.depth > 0 {
 		s.depth--
 	}
@@ -1025,10 +1032,44 @@ func (s *xmlStreamScanner) skipDeclaration() {
 	}
 }
 
-// scanEndTag 流式扫描并解析完整XML结束标签（遇到未闭合EOF截断时返回语法错误）
+// scanEndTag 流式扫描并解析完整XML结束标签（优先缓冲内单步直扫，遇到未闭合EOF截断时返回语法错误）
 // 返回: bool 是否成功解析结束标签事件
 func (s *xmlStreamScanner) scanEndTag() bool {
 	s.tokStart = s.pos
+	if s.pos+2 < s.end {
+		if gt := bytes.IndexByte(s.buf[s.pos+2:s.end], '>'); gt >= 0 {
+			closePos := s.pos + 2 + gt
+			if maxBuf := s.tokenBufLimit(); maxBuf > 0 && closePos+1-s.tokStart > maxBuf {
+				return s.failLimit(errXMLStreamTokenTooLarge)
+			}
+			data := s.buf
+			p := s.pos + 2
+			for p < closePos && isXMLSpace(data[p]) {
+				p++
+			}
+			nameStart := p
+			colonPos := -1
+			for p < closePos && !isXMLSpace(data[p]) {
+				if data[p] == ':' {
+					colonPos = p
+				}
+				p++
+			}
+			s.rawName = data[nameStart:p]
+			if colonPos >= 0 {
+				s.local = data[colonPos+1 : p]
+			} else {
+				s.local = s.rawName
+			}
+			s.pos = closePos + 1
+			s.kind = xmlEnd
+			s.pendingPop = true
+			s.text = nil
+			s.attrs = s.attrScratch[:0]
+			s.inCDATA = false
+			return true
+		}
+	}
 	scanPos := s.pos + 2
 	closePos := -1
 	closed := false
@@ -1082,9 +1123,181 @@ func (s *xmlStreamScanner) ensureRel(rel int) bool {
 	return true
 }
 
+// scanStartTagFast 对完全落在当前滑动缓冲内的开始或自闭合标签执行单遍零二次拷贝直扫
+// 返回: bool 是否已在快路径完成处理（false表示跨缓冲需交由慢路径继续）, bool 快路径处理时是否成功解析出有效标签事件（false表示出错或终止）
+func (s *xmlStreamScanner) scanStartTagFast() (bool, bool) {
+	base := s.pos
+	end := s.end
+	if base+2 >= end {
+		return false, false
+	}
+	data := s.buf
+	p := base + 1
+	nameStart := p
+	colonPos := -1
+	for p < end {
+		b := data[p]
+		if isXMLSpace(b) || b == '>' || b == '/' {
+			break
+		}
+		if b == ':' {
+			colonPos = p
+		}
+		p++
+	}
+	if p >= end {
+		return false, false
+	}
+	nameEnd := p
+	attrs := s.attrScratch[:0]
+	selfClose := false
+	hasNS := false
+	for {
+		for p < end && isXMLSpace(data[p]) {
+			p++
+		}
+		if p >= end {
+			return false, false
+		}
+		b := data[p]
+		if b == '>' {
+			p++
+			break
+		}
+		if b == '/' {
+			selfClose = true
+			p++
+			for p < end && isXMLSpace(data[p]) {
+				p++
+			}
+			if p >= end {
+				return false, false
+			}
+			if data[p] != '>' {
+				return false, false
+			}
+			p++
+			break
+		}
+		anStart := p
+		for p < end {
+			c := data[p]
+			if isXMLSpace(c) || c == '=' || c == '>' || c == '/' {
+				break
+			}
+			p++
+		}
+		if p >= end {
+			return false, false
+		}
+		anEnd := p
+		for p < end && isXMLSpace(data[p]) {
+			p++
+		}
+		if p >= end {
+			return false, false
+		}
+		avStart, avEnd := p, p
+		if data[p] == '=' {
+			p++
+			for p < end && isXMLSpace(data[p]) {
+				p++
+			}
+			if p >= end {
+				return false, false
+			}
+			q := data[p]
+			if q == '"' || q == '\'' {
+				p++
+				avStart = p
+				idx := bytes.IndexByte(data[p:end], q)
+				if idx < 0 {
+					return false, false
+				}
+				avEnd = p + idx
+				p = avEnd + 1
+			} else {
+				avStart = p
+				for p < end {
+					c := data[p]
+					if isXMLSpace(c) || c == '>' || c == '/' {
+						break
+					}
+					p++
+				}
+				if p >= end {
+					return false, false
+				}
+				avEnd = p
+			}
+		}
+		if anEnd > anStart {
+			an := data[anStart:anEnd]
+			attrs = append(attrs, xmlAttr{name: an, value: data[avStart:avEnd]})
+			if len(an) >= 5 && an[0] == 'x' && an[1] == 'm' && an[2] == 'l' && an[3] == 'n' && an[4] == 's' {
+				hasNS = true
+			}
+		}
+	}
+	if maxBuf := s.tokenBufLimit(); maxBuf > 0 && p-base > maxBuf {
+		return true, s.failLimit(errXMLStreamTokenTooLarge)
+	}
+	if s.readErr != nil && p >= end {
+		s.pos = end
+		s.kind = xmlEOF
+		s.rawName = nil
+		s.local = nil
+		s.text = nil
+		s.attrs = s.attrScratch[:0]
+		s.inCDATA = false
+		return true, false
+	}
+	if dLim := s.depthLimit(); dLim > 0 && s.depth >= dLim {
+		return true, s.failLimit(errXMLStreamDepthTooDeep)
+	}
+	s.tokStart = base
+	s.rawName = data[nameStart:nameEnd]
+	if colonPos >= 0 {
+		s.local = data[colonPos+1 : nameEnd]
+	} else {
+		s.local = s.rawName
+	}
+	s.text = nil
+	s.inCDATA = false
+	s.depth++
+	s.attrs = attrs
+	if hasNS {
+		for i := range attrs {
+			an := attrs[i].name
+			if len(an) >= 5 && an[0] == 'x' && an[1] == 'm' && an[2] == 'l' && an[3] == 'n' && an[4] == 's' {
+				if len(an) == 5 {
+					if !s.pushNS("", decodeXMLText(attrs[i].value)) {
+						return true, false
+					}
+				} else if len(an) > 6 && an[5] == ':' {
+					if !s.pushNS(string(an[6:]), decodeXMLText(attrs[i].value)) {
+						return true, false
+					}
+				}
+			}
+		}
+	}
+	s.pos = p
+	if selfClose {
+		s.kind = xmlSelfClose
+		s.pendingPop = true
+	} else {
+		s.kind = xmlStart
+	}
+	return true, true
+}
+
 // scanStartTag 单遍零分配状态机流式扫描并解析XML开始或自闭合标签及属性与命名空间绑定
 // 返回: bool 是否成功解析开始或自闭合标签事件
 func (s *xmlStreamScanner) scanStartTag() bool {
+	if handled, ok := s.scanStartTagFast(); handled {
+		return ok
+	}
 	s.tokStart = s.pos
 	rel := 1
 	nameStart := 1
@@ -1309,7 +1522,14 @@ func (s *xmlStreamScanner) next() bool {
 		return false
 	}
 	if s.pendingPop {
-		s.popNSScope()
+		if s.nsMaxDepth >= s.depth {
+			s.popNSScope()
+		} else {
+			if s.depth > 0 {
+				s.depth--
+			}
+			s.pendingPop = false
+		}
 	}
 	if !s.bomChecked {
 		s.bomChecked = true
@@ -2017,10 +2237,178 @@ func (w *opcStreamWriter) CopyZipFile(zf *zip.File, partPath, contentType string
 	return w.copyZipFileBounded(zf, partPath, contentType, nil)
 }
 
-// copyZipFileBounded 携带可选源容器安全限额拷贝源ZIP条目，非重叠Store条目不计入解压放大预算，且不错误继承默认窄内存上限误杀合法大模板
+// copyFastEntryBounded 携带可选源容器安全限额直接从自研高速只读ZIP容器零重压直拷或受限流式拷贝单个条目
+// 入参: fz 高速只读ZIP读取器, fidx 条目下标, partPath 目标OPC部件路径, contentType 部件MIME内容类型, srcPkg 可选源OPC容器
+// 返回: error 拷贝、超限或写入错误
+func (w *opcStreamWriter) copyFastEntryBounded(fz *opcFastZipReader, fidx int, partPath, contentType string, srcPkg *opcPackage) error {
+	if w == nil {
+		return os.ErrClosed
+	}
+	if w.stickyErr != nil {
+		return w.stickyErr
+	}
+	if w.closed {
+		return os.ErrClosed
+	}
+	if fz == nil || fidx < 0 || fidx >= len(fz.entries) {
+		return fmt.Errorf("%w: nil fast zip entry", ErrNilArgument)
+	}
+	rawName := fz.rawName(fidx)
+	if partPath == "" {
+		partPath = rawName
+	}
+	if isOPCEscapingPath(partPath) {
+		return fmt.Errorf("%w: invalid opc part path %q", ErrInvalidArgument, partPath)
+	}
+	cleaned := cleanOPCPartPath(partPath)
+	if cleaned == "" {
+		return fmt.Errorf("%w: empty opc part path", ErrInvalidArgument)
+	}
+	if (w.stripMacros && isOPCMacroPart(cleaned)) || (w.stripPrinterSettings && isOPCPrinterSettingsPart(cleaned)) {
+		return nil
+	}
+	key := strings.ToLower(cleaned)
+	if w.written[key] {
+		return fmt.Errorf("%w: duplicate opc part %q", ErrInvalidArgument, cleaned)
+	}
+	rawSize := int64(0)
+	if srcPkg != nil {
+		rawSize = srcPkg.rawSize
+	}
+	overlapped := w.overlapDet.recordFast(key, fz, fidx, rawSize)
+	if srcPkg != nil {
+		srcKey := fz.key(fidx)
+		if srcKey == "" {
+			srcKey = key
+		}
+		if srcPkg.overlapDet.checkForReadFast(srcKey, fz, fidx, rawSize, w.copyTracker.currentPeak(), srcPkg.overlapTracker.limit) || (srcKey != key && srcPkg.overlapDet.isOverlapped(key)) {
+			overlapped = true
+		}
+	}
+	if !overlapped && !w.deterministic && opcCanCopyFastEntry(fz, fidx, cleaned, w.compressionLevel) {
+		w.partGen++
+		if err := fz.copyEntryRawToZip(w.zw, fidx, cleaned); err != nil {
+			w.stickyErr = err
+			return err
+		}
+		w.written[key] = true
+		if w.partNames == nil {
+			w.partNames = make(map[string]string)
+		}
+		w.partNames[key] = cleaned
+		if contentType != "" {
+			w.setOverride(cleaned, contentType)
+		}
+		return nil
+	}
+	rawRC, err := fz.open(fidx, 0)
+	if err != nil {
+		w.stickyErr = err
+		return err
+	}
+	explicitStream := opcMaxStreamPartBytes
+	if w.hasStreamLimits {
+		explicitStream = w.maxStreamPartBytes
+	} else if srcPkg != nil && srcPkg.maxStreamBytes != 0 {
+		explicitStream = srcPkg.maxStreamBytes
+	}
+	e := fz.entries[fidx]
+	partLimit := resolveStreamPartLimitForFastEntry(e, rawSize, explicitStream)
+	var totalTracker *opcDecompTracker
+	var extraTracker *opcDecompTracker
+	if explicitStream >= 0 && (overlapped || e.method != zip.Store) {
+		var totalLimit int64
+		if w.hasStreamLimits {
+			if w.maxCopyTotalBytes > 0 {
+				totalLimit = w.maxCopyTotalBytes
+			} else if w.maxCopyTotalBytes == 0 {
+				totalLimit = resolveStreamCopyTotalLimit(uint64(max(rawSize, int64(0))), rawSize, true, false, explicitStream)
+			}
+		} else if srcPkg != nil && srcPkg.hasExplicitMaxTotal && srcPkg.maxTotalBytes > 0 {
+			totalLimit = srcPkg.maxTotalBytes
+		} else {
+			totalLimit = resolveStreamCopyTotalLimit(uint64(max(rawSize, int64(0))), rawSize, true, false, explicitStream)
+		}
+		if totalLimit > 0 {
+			if w.copyTracker.limit == 0 || totalLimit < w.copyTracker.limit {
+				w.copyTracker.limit = totalLimit
+			}
+			if w.copyTracker.errPrefix == "" {
+				w.copyTracker.errPrefix = "opc stream copy decompressed size"
+			}
+			totalTracker = &w.copyTracker
+		}
+		if overlapped {
+			ovLimit := resolveOverlapLimit(rawSize, totalLimit, explicitStream)
+			if ovLimit > 0 {
+				if w.overlapTracker.limit == 0 || ovLimit < w.overlapTracker.limit {
+					w.overlapTracker.limit = ovLimit
+				}
+				if w.overlapTracker.errPrefix == "" {
+					w.overlapTracker.errPrefix = "opc overlapping zip entries decompressed size"
+				}
+				extraTracker = &w.overlapTracker
+			}
+		}
+	}
+	rc := rawRC
+	if partLimit > 0 || totalTracker != nil || extraTracker != nil {
+		rc = newOPCLimitedReadCloser(rawRC, key, partLimit, totalTracker, extraTracker)
+	}
+	if !overlapped && srcPkg != nil && explicitStream >= 0 && !srcPkg.overlapDet.isPrescanned() {
+		ovLim := resolveOverlapLimit(rawSize, 0, explicitStream)
+		if ovLim > 0 {
+			if w.overlapTracker.limit == 0 || ovLim < w.overlapTracker.limit {
+				w.overlapTracker.limit = ovLim
+			}
+			if w.overlapTracker.errPrefix == "" {
+				w.overlapTracker.errPrefix = "opc overlapping zip entries decompressed size"
+			}
+			if limRC, ok := rc.(*opcLimitedReadCloser); ok {
+				limRC.lazyOverlapDet = &srcPkg.overlapDet
+				limRC.lazyOverlapTracker = &w.overlapTracker
+			} else {
+				limRC := newOPCLimitedReadCloser(rc, key, 0, nil, nil).(*opcLimitedReadCloser)
+				limRC.lazyOverlapDet = &srcPkg.overlapDet
+				limRC.lazyOverlapTracker = &w.overlapTracker
+				rc = limRC
+			}
+		}
+	}
+	pw, err := w.CreatePart(cleaned, contentType)
+	if err != nil {
+		_ = rc.Close()
+		if w.stickyErr == nil {
+			w.stickyErr = err
+		}
+		return err
+	}
+	_, copyErr := io.Copy(pw, rc)
+	closeErr := rc.Close()
+	if copyErr != nil {
+		w.stickyErr = copyErr
+		return copyErr
+	}
+	if closeErr != nil {
+		w.stickyErr = closeErr
+		return closeErr
+	}
+	return nil
+}
+
+// copyZipFileBounded 携带可选源容器安全限额拷贝源ZIP条目，优先复用自研高速只读ZIP零重压直拷，非重叠Store条目不计入解压放大预算
 // 入参: zf 源ZIP条目指针, partPath 目标OPC部件路径, contentType 部件MIME内容类型, srcPkg 可选源OPC容器
 // 返回: error 拷贝、超限或写入错误
 func (w *opcStreamWriter) copyZipFileBounded(zf *zip.File, partPath, contentType string, srcPkg *opcPackage) error {
+	if zf != nil && srcPkg != nil && srcPkg.fastZip != nil {
+		lookupKey := canonicalOPCPartKey(zf.Name)
+		if lookupKey == "" {
+			lookupKey = normalizeOPCPartName(zf.Name)
+		}
+		if fidx, ok := srcPkg.fastZip.lookup(lookupKey); ok && srcPkg.fastZip.rawName(fidx) == zf.Name {
+			return w.copyFastEntryBounded(srcPkg.fastZip, fidx, partPath, contentType, srcPkg)
+		}
+	}
 	if w == nil {
 		return os.ErrClosed
 	}
@@ -2172,6 +2560,96 @@ func (w *opcStreamWriter) copyZipFileBounded(zf *zip.File, partPath, contentType
 		return closeErr
 	}
 	return nil
+}
+
+// validatePreservedXMLFastEntry 以常数内存流式校验待保真拷贝高速ZIP XML条目的MCE MustUnderstand与嵌套深度上限
+// 入参: fz 高速只读ZIP读取器, fidx 条目下标, partPath 部件路径, srcPkg 源OPC容器
+// 返回: error MCE不支持、深度超限或解压读取错误
+func (w *opcStreamWriter) validatePreservedXMLFastEntry(fz *opcFastZipReader, fidx int, partPath string, srcPkg *opcPackage) error {
+	if fz == nil || fidx < 0 || fidx >= len(fz.entries) {
+		return nil
+	}
+	rawSize := int64(0)
+	maxDepth := 0
+	if srcPkg != nil {
+		rawSize = srcPkg.rawSize
+		maxDepth = srcPkg.maxDepth
+	}
+	explicitStream := opcMaxStreamPartBytes
+	if w.hasStreamLimits {
+		explicitStream = w.maxStreamPartBytes
+	} else if srcPkg != nil && srcPkg.maxStreamBytes != 0 {
+		explicitStream = srcPkg.maxStreamBytes
+	}
+	partLimit := resolveStreamPartLimitForFastEntry(fz.entries[fidx], rawSize, explicitStream)
+	key := normalizeOPCPartName(partPath)
+	var ovTracker *opcDecompTracker
+	overlapped := false
+	if srcPkg != nil {
+		srcKey := fz.key(fidx)
+		if srcKey == "" {
+			srcKey = key
+		}
+		if srcPkg.overlapDet.checkForReadFast(srcKey, fz, fidx, rawSize, srcPkg.streamTracker.currentPeak(), srcPkg.overlapTracker.limit) || (srcKey != key && srcPkg.overlapDet.isOverlapped(key)) {
+			overlapped = true
+			if ovLim := resolveOverlapLimit(rawSize, 0, explicitStream); ovLim > 0 {
+				if w.overlapTracker.limit == 0 || ovLim < w.overlapTracker.limit {
+					w.overlapTracker.limit = ovLim
+				}
+				if w.overlapTracker.errPrefix == "" {
+					w.overlapTracker.errPrefix = "opc overlapping zip entries decompressed size"
+				}
+				ovTracker = &w.overlapTracker
+			}
+		}
+	}
+	rawRC, err := fz.open(fidx, 0)
+	if err != nil {
+		return err
+	}
+	rc := rawRC
+	if partLimit > 0 || ovTracker != nil {
+		rc = newOPCLimitedReadCloser(rawRC, key, partLimit, nil, ovTracker)
+	}
+	if !overlapped && srcPkg != nil && explicitStream >= 0 && !srcPkg.overlapDet.isPrescanned() {
+		if ovLim := resolveOverlapLimit(rawSize, 0, explicitStream); ovLim > 0 {
+			if w.overlapTracker.limit == 0 || ovLim < w.overlapTracker.limit {
+				w.overlapTracker.limit = ovLim
+			}
+			if w.overlapTracker.errPrefix == "" {
+				w.overlapTracker.errPrefix = "opc overlapping zip entries decompressed size"
+			}
+			if limRC, ok := rc.(*opcLimitedReadCloser); ok {
+				limRC.lazyOverlapDet = &srcPkg.overlapDet
+				limRC.lazyOverlapTracker = &w.overlapTracker
+			} else {
+				limRC := newOPCLimitedReadCloser(rc, key, 0, nil, nil).(*opcLimitedReadCloser)
+				limRC.lazyOverlapDet = &srcPkg.overlapDet
+				limRC.lazyOverlapTracker = &w.overlapTracker
+				rc = limRC
+			}
+		}
+	}
+	var mceOpts []mceOption
+	if maxDepth != 0 {
+		mceOpts = append(mceOpts, mceWithMaxDepth(maxDepth))
+	}
+	var rawPart int64
+	if srcPkg != nil {
+		rawPart = srcPkg.rawMaxPartBytes
+	}
+	if effBufLim := resolveStreamXMLBufferLimit(rawPart, explicitStream); effBufLim < 0 {
+		mceOpts = append(mceOpts, mceWithMaxTokenBuf(-1))
+	} else if effBufLim > 0 {
+		mceOpts = append(mceOpts, mceWithMaxTokenBuf(effBufLim))
+	}
+	mr := newMCEXMLReader(rc, mceOpts...)
+	_, copyErr := io.Copy(io.Discard, mr)
+	closeErr := rc.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	return closeErr
 }
 
 // validatePreservedXMLZipFile 以常数内存流式校验待保真拷贝XML ZIP条目的MCE MustUnderstand与嵌套深度上限
@@ -2389,6 +2867,23 @@ func (w *opcStreamWriter) CopyPreservedParts(srcPkg *opcPackage, managedParts ma
 			ct = "application/octet-stream"
 		}
 		isXMLPart := strings.HasSuffix(norm, ".xml") || strings.Contains(strings.ToLower(ct), "xml")
+		if srcPkg.fastZip != nil {
+			if fidx, fok := srcPkg.fastZip.lookup(norm); fok {
+				if isXMLPart {
+					if merr := w.validatePreservedXMLFastEntry(srcPkg.fastZip, fidx, part, srcPkg); merr != nil {
+						w.stickyErr = merr
+						return merr
+					}
+				}
+				if err := w.copyFastEntryBounded(srcPkg.fastZip, fidx, part, ct, srcPkg); err != nil {
+					return err
+				}
+				if err := w.mergePreservedPartRels(srcPkg, part, nil); err != nil {
+					return err
+				}
+				continue
+			}
+		}
 		if zf, ok := srcPkg.files[norm]; ok && zf != nil {
 			if isXMLPart {
 				if merr := w.validatePreservedXMLZipFile(zf, part, srcPkg); merr != nil {

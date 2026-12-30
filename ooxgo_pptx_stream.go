@@ -372,7 +372,7 @@ func NewPresentationStreamWriterFromReader(w io.Writer, src *Reader, opts ...Wri
 			continue
 		}
 		if len(raw) > 0 {
-			sc := newXMLScanner(raw)
+			sc := acquireXMLScanner(raw)
 			for sc.next() {
 				if sc.kind != xmlStart && sc.kind != xmlSelfClose {
 					continue
@@ -392,6 +392,7 @@ func NewPresentationStreamWriterFromReader(w io.Writer, src *Reader, opts ...Wri
 					break
 				}
 			}
+			releaseXMLScanner(sc)
 		}
 	}
 	presRelByID := make(map[string]opcRel)
@@ -428,7 +429,8 @@ func NewPresentationStreamWriterFromReader(w io.Writer, src *Reader, opts ...Wri
 	curSecIdx := -1
 	inCustShow := false
 	curShowIdx := -1
-	psc := newXMLScanner(presScanXML)
+	psc := acquireXMLScanner(presScanXML)
+	defer releaseXMLScanner(psc)
 	for psc.next() {
 		switch psc.kind {
 		case xmlStart, xmlSelfClose:
@@ -753,7 +755,8 @@ func pptxStreamScanXMLPartRunes(data []byte, isChart bool, used map[rune]bool) {
 	if len(data) == 0 || used == nil {
 		return
 	}
-	sc := newXMLScanner(data)
+	sc := acquireXMLScanner(data)
+	defer releaseXMLScanner(sc)
 	textDepth := 0
 	for sc.next() {
 		switch sc.kind {
@@ -970,7 +973,8 @@ func pptxStreamParseEmbeddedFontLstChecked(data []byte, maxDepth int) ([]pptxStr
 		return nil, err
 	}
 	var out []pptxStreamEmbFontEntry
-	sc := newXMLScanner(processed)
+	sc := acquireXMLScanner(processed)
+	defer releaseXMLScanner(sc)
 	inList := false
 	listDepth := 0
 	inFont := false

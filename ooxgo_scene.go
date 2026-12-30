@@ -139,14 +139,20 @@ const (
 	ColorGlyphLayerOpPopClip ColorGlyphLayerOp = 4
 )
 
-// SceneOutlineAuto 等常量控制对外返回PageScene时字形1-EM矢量轮廓与预解码位图的物化策略
+// SceneOutlineAuto 等常量控制对外返回PageScene时字形1-EM矢量轮廓与预解码位图的生成策略
 const (
-	// SceneOutlineAuto 表示默认策略（PageScene独立副本自动物化轮廓，ViewPageScene零拷贝视图按需惰性读取）
+	// SceneOutlineAuto 表示默认策略（PageScene自动预生成轮廓，ViewPageScene零拷贝视图按需惰性读取）
 	SceneOutlineAuto SceneOutlineMode = iota
-	// SceneOutlineSkip 表示跳过全量字形轮廓物化与预解码位图重编码（需单个轮廓时调用SceneGlyph.GlyphOutline）
+	// SceneOutlineSkip 表示跳过全量字形轮廓预生成与预解码位图重编码（需单个轮廓时调用SceneGlyph.GlyphOutline）
 	SceneOutlineSkip
-	// SceneOutlineAlways 表示始终物化全部SceneGlyph.Outline与预解码位图字节
+	// SceneOutlineAlways 表示始终预生成全部SceneGlyph.Outline与预解码位图字节
 	SceneOutlineAlways
+)
+
+// 页面场景文本与字形连续Arena分块容量常量
+const (
+	sceneTextArenaChunk  = 64
+	sceneGlyphArenaChunk = 512
 )
 
 // ScenePaintKind 定义场景填充或描边画刷类型
@@ -155,7 +161,7 @@ type ScenePaintKind uint8
 // SceneElementKind 定义页面矢量语义场景元素类型
 type SceneElementKind uint8
 
-// SceneOutlineMode 定义页面场景字形轮廓与位图数据的物化策略枚举
+// SceneOutlineMode 定义页面场景字形轮廓与位图数据的生成策略枚举
 type SceneOutlineMode uint8
 
 // ColorGlyphCompositeMode 定义COLR v1彩色字形图层合成与混合模式
@@ -260,7 +266,7 @@ type SceneImageEffects struct {
 	Ops                   []SceneImageEffectOp
 }
 
-// SceneEffect 描述单个阴影、发光、柔边、倒影或模糊视觉效果参数，RotateWithShape缺省时OuterShadow为true而InnerShadow与Reflection为false以匹配Office实机表现
+// SceneEffect 描述单个阴影、发光、柔边、倒影或模糊视觉效果参数，RotateWithShape缺省时OuterShadow为true而InnerShadow与Reflection为false以匹配Office显示效果
 type SceneEffect struct {
 	Blur             float64
 	Distance         float64
@@ -625,6 +631,8 @@ type PageScene struct {
 	Elements   []SceneElement
 	Links      []SceneLink
 	Tables     []SceneTable
+	textArena  []SceneText
+	glyphArena []SceneGlyph
 }
 
 // SolidScenePaint 构造纯色场景画刷
@@ -2030,14 +2038,15 @@ func applyVariationCoordsToFace(face *basefont.Face, coords []float32) *basefont
 	return face.WithVariation(axisMap)
 }
 
-// cloneSceneTextPtr 深拷贝SceneText指针及其字形、彩色图层、字体字节、画刷、描边与特性配置
-// 入参: t 源文本图元指针, fontBlobs 同页字体字节去重拷贝缓存, resolveFontBlob 可选跨页只读隔离字体字节解析回调
-// 返回: *SceneText 深拷贝后的文本图元指针
-func cloneSceneTextPtr(t *SceneText, fontBlobs map[sceneBlobRef][]byte, resolveFontBlob func([]byte) []byte) *SceneText {
+// cloneSceneTextPtrInto 克隆SceneText指针及其字形与附加属性并优先从目标场景Arena批分配内存，只读FontData默认零拷贝共享
+// 入参: dst 目标页面场景Arena载体（可为nil）, t 源文本图元指针, resolveFontBlob 可选字体字节解析回调（nil时直接零拷贝共享不可变字体切片）
+// 返回: *SceneText 克隆后的文本图元指针
+func cloneSceneTextPtrInto(dst *PageScene, t *SceneText, resolveFontBlob func([]byte) []byte) *SceneText {
 	if t == nil {
 		return nil
 	}
-	cp := *t
+	cp := dst.allocText()
+	*cp = *t
 	cp.Background = cloneColorPtr(t.Background)
 	cp.Fill = cloneScenePaintPtr(t.Fill)
 	cp.Stroke = cloneSceneStrokePtr(t.Stroke)
@@ -2045,23 +2054,16 @@ func cloneSceneTextPtr(t *SceneText, fontBlobs map[sceneBlobRef][]byte, resolveF
 	cp.Effects = cloneSceneEffectsPtr(t.Effects)
 	cp.OpenType = cloneOpenTypeFeaturesPtr(t.OpenType)
 	if t.Glyphs != nil {
-		glyphs := make([]SceneGlyph, len(t.Glyphs))
+		var glyphs []SceneGlyph
+		if len(t.Glyphs) == 0 {
+			glyphs = []SceneGlyph{}
+		} else {
+			glyphs = dst.allocGlyphs(len(t.Glyphs))
+		}
 		for i, g := range t.Glyphs {
 			cg := g
-			if len(g.FontData) > 0 {
-				if resolveFontBlob != nil {
-					cg.FontData = resolveFontBlob(g.FontData)
-				} else {
-					ref := sceneBlobRef{ptr: &g.FontData[0], n: len(g.FontData)}
-					cloned, ok := fontBlobs[ref]
-					if !ok {
-						cloned = bytes.Clone(g.FontData)
-						fontBlobs[ref] = cloned
-					}
-					cg.FontData = cloned
-				}
-			} else if g.FontData != nil {
-				cg.FontData = []byte{}
+			if len(g.FontData) > 0 && resolveFontBlob != nil {
+				cg.FontData = resolveFontBlob(g.FontData)
 			}
 			if g.ColorLayers != nil {
 				layers := make([]SceneColorGlyphLayer, len(g.ColorLayers))
@@ -2082,7 +2084,7 @@ func cloneSceneTextPtr(t *SceneText, fontBlobs map[sceneBlobRef][]byte, resolveF
 		}
 		cp.Glyphs = glyphs
 	}
-	return &cp
+	return cp
 }
 
 // cloneSceneImagePtr 深拷贝SceneImage指针及其原始字节、特效与三维配置
@@ -2126,19 +2128,17 @@ func cloneSceneGroupPtr(g *SceneGroup) *SceneGroup {
 	return &cp
 }
 
-// clonePageSceneWithFontBlobs 完整深拷贝PageScene并支持按跨页只读隔离池复用只读原始字体字节以避免多页重复拷贝大字体
-// 入参: scene 源页面矢量语义场景, resolveFontBlob 可选跨页只读隔离字体字节解析回调
-// 返回: *PageScene 独立深拷贝后的页面场景
+// clonePageSceneWithFontBlobs 深拷贝PageScene并使用连续Arena批分配文本与字形，只读原始字体字节默认零拷贝共享
+// 入参: scene 源页面矢量语义场景, resolveFontBlob 可选字体字节解析回调（nil时直接零拷贝共享不可变字体切片）
+// 返回: *PageScene 克隆后的页面场景
 func clonePageSceneWithFontBlobs(scene *PageScene, resolveFontBlob func([]byte) []byte) *PageScene {
 	if scene == nil {
 		return nil
 	}
 	cp := *scene
+	cp.textArena = nil
+	cp.glyphArena = nil
 	if scene.Elements != nil {
-		var fontBlobs map[sceneBlobRef][]byte
-		if resolveFontBlob == nil {
-			fontBlobs = make(map[sceneBlobRef][]byte, 4)
-		}
 		elems := make([]SceneElement, len(scene.Elements))
 		for i, el := range scene.Elements {
 			cel := SceneElement{
@@ -2154,7 +2154,7 @@ func clonePageSceneWithFontBlobs(scene *PageScene, resolveFontBlob func([]byte) 
 			case SceneElementPath:
 				cel.Path = cloneScenePathPtr(el.Path)
 			case SceneElementText:
-				cel.Text = cloneSceneTextPtr(el.Text, fontBlobs, resolveFontBlob)
+				cel.Text = cloneSceneTextPtrInto(&cp, el.Text, resolveFontBlob)
 			case SceneElementImage:
 				cel.Image = cloneSceneImagePtr(el.Image)
 			case SceneElementClipPush:
@@ -2334,17 +2334,17 @@ func buildSceneText(fonts *fontCatalog, x, y, fontSize float64, family string, b
 	return buildSceneTextWithOpenType(fonts, x, y, fontSize, family, 0, bold, italic, color, text, nil)
 }
 
-// buildSceneTextWithOpenType 按字重与OpenType高级特性完成文本定位、真实行度量与轮廓提取并构造完整SceneText图元
-// 入参: fonts 字体目录, x 左上角横坐标pt, y 左上角纵坐标pt, fontSize 字号pt, family 字体族名, weight 显式100..900字重, bold 是否粗体, italic 是否斜体, color 文字颜色, text 文本内容, ot OpenType高级排版特性配置
+// buildSceneTextFromPositionedGlyphs 直接基于排版阶段已塑形的positionedGlyph切片与PageScene连续Arena构建SceneText，彻底消除二次塑形
+// 入参: scene 目标页面场景Arena载体（可为nil）, fonts 字体目录, x 左上角横坐标pt, y 左上角纵坐标pt, fontSize 字号pt, family 字体族名, weight 显式100..900字重, bold 是否粗体, italic 是否斜体, color 文字颜色, text 文本内容, posGlyphs 已塑形定位字形切片, totalW 文本总排版宽度pt, ot OpenType高级排版特性配置
 // 返回: *SceneText 构造完成的文本图元
-func buildSceneTextWithOpenType(fonts *fontCatalog, x, y, fontSize float64, family string, weight int, bold, italic bool, color gfxgo.Color, text string, ot *OpenTypeFeatures) *SceneText {
+func buildSceneTextFromPositionedGlyphs(scene *PageScene, fonts *fontCatalog, x, y, fontSize float64, family string, weight int, bold, italic bool, color gfxgo.Color, text string, posGlyphs []positionedGlyph, totalW float64, ot *OpenTypeFeatures) *SceneText {
 	asc, desc, _ := fonts.lineMetricsWithWeight(family, weight, bold, italic, fontSize)
-	posGlyphs, totalW := fonts.measureRunesWithOpenType(family, weight, bold, italic, fontSize, text, false, ot)
-	glyphs := make([]SceneGlyph, 0, len(posGlyphs))
-	for _, pg := range posGlyphs {
-		glyphs = append(glyphs, buildSceneGlyphWithWeight(fonts, pg, 0, family, weight, bold, italic))
+	glyphs := scene.allocGlyphs(len(posGlyphs))
+	for i, pg := range posGlyphs {
+		glyphs[i] = buildSceneGlyphWithWeight(fonts, pg, 0, family, weight, bold, italic)
 	}
-	return &SceneText{
+	st := scene.allocText()
+	*st = SceneText{
 		X:          x,
 		Y:          y,
 		Width:      totalW,
@@ -2361,6 +2361,27 @@ func buildSceneTextWithOpenType(fonts *fontCatalog, x, y, fontSize float64, fami
 		Matrix:     gfxgo.Identity(),
 		OpenType:   cloneOpenTypeFeaturesPtr(ot),
 	}
+	return st
+}
+
+// buildSceneTextIntoScene 完成文本定位、通过PageScene连续Arena分配SceneText与SceneGlyph并追加至目标场景
+// 入参: scene 目标页面场景（可为nil）, fonts 字体目录, x 左上角横坐标pt, y 左上角纵坐标pt, fontSize 字号pt, family 字体族名, weight 显式100..900字重, bold 是否粗体, italic 是否斜体, color 文字颜色, text 文本内容, ot OpenType高级排版特性配置
+// 返回: *SceneText 构造并追加完成的文本图元
+func buildSceneTextIntoScene(scene *PageScene, fonts *fontCatalog, x, y, fontSize float64, family string, weight int, bold, italic bool, color gfxgo.Color, text string, ot *OpenTypeFeatures) *SceneText {
+	posGlyphs, totalW := fonts.measureRunesWithOpenType(family, weight, bold, italic, fontSize, text, false, ot)
+	st := buildSceneTextFromPositionedGlyphs(scene, fonts, x, y, fontSize, family, weight, bold, italic, color, text, posGlyphs, totalW, ot)
+	if scene != nil {
+		scene.AddText(st)
+	}
+	return st
+}
+
+// buildSceneTextWithOpenType 按字重与OpenType高级特性完成文本定位、真实行度量与轮廓提取并构造完整SceneText图元
+// 入参: fonts 字体目录, x 左上角横坐标pt, y 左上角纵坐标pt, fontSize 字号pt, family 字体族名, weight 显式100..900字重, bold 是否粗体, italic 是否斜体, color 文字颜色, text 文本内容, ot OpenType高级排版特性配置
+// 返回: *SceneText 构造完成的文本图元
+func buildSceneTextWithOpenType(fonts *fontCatalog, x, y, fontSize float64, family string, weight int, bold, italic bool, color gfxgo.Color, text string, ot *OpenTypeFeatures) *SceneText {
+	posGlyphs, totalW := fonts.measureRunesWithOpenType(family, weight, bold, italic, fontSize, text, false, ot)
+	return buildSceneTextFromPositionedGlyphs(nil, fonts, x, y, fontSize, family, weight, bold, italic, color, text, posGlyphs, totalW, ot)
 }
 
 // buildBiDiSceneText 通过统一UAX #9分向与OpenType塑形管线构造含双向与阿拉伯文连写的完整SceneText图元
@@ -2395,8 +2416,8 @@ func buildBiDiSceneText(fonts *fontCatalog, x, y, fontSize float64, family strin
 	}
 }
 
-// materializeSceneElementsOutlines 原地惰性物化场景元素切片中缺失的字形1-EM矢量轮廓与预解码位图字节
-// 入参: elems 待物化的场景元素切片
+// materializeSceneElementsOutlines 原地按需生成场景元素切片中缺失的字形1-EM矢量轮廓与预解码位图字节
+// 入参: elems 待处理的场景元素切片
 func materializeSceneElementsOutlines(elems []SceneElement) {
 	for i := range elems {
 		switch elems[i].Kind {
@@ -2431,16 +2452,16 @@ func materializeSceneElementsOutlines(elems []SceneElement) {
 	}
 }
 
-// materializePageSceneOutlines 为公开返回的PageScene惰性物化全部字形1-EM矢量轮廓与预解码位图字节，并在共享缓存场景下返回完整深拷贝副本避免变更污染与并发数据竞争
+// materializePageSceneOutlines 为公开返回的PageScene按需生成全部字形1-EM矢量轮廓与预解码位图字节，并在共享缓存场景下返回完整深拷贝副本避免变更污染与并发数据竞争
 // 入参: scene 目标页面场景, shared 是否来自共享缓存只读场景
-// 返回: *PageScene 字形轮廓与位图数据物化完成的安全隔离页面场景
+// 返回: *PageScene 字形轮廓与位图数据生成完成的安全隔离页面场景
 func materializePageSceneOutlines(scene *PageScene, shared bool) *PageScene {
 	return materializePageSceneOutlinesWithFontBlobs(scene, shared, nil)
 }
 
-// materializePageSceneOutlinesWithFontBlobs 为公开返回的PageScene惰性物化字形轮廓与位图并在共享缓存场景下经跨页只读字体池隔离深拷贝
-// 入参: scene 目标页面场景, shared 是否来自共享缓存只读场景, resolveFontBlob 可选跨页只读隔离字体字节解析回调
-// 返回: *PageScene 字形轮廓与位图数据物化完成的安全隔离页面场景
+// materializePageSceneOutlinesWithFontBlobs 为公开返回的PageScene按需生成字形轮廓与位图并在共享缓存场景下经可选字体回调深拷贝隔离
+// 入参: scene 目标页面场景, shared 是否来自共享缓存只读场景, resolveFontBlob 可选只读字体字节解析回调（nil时直接零拷贝共享）
+// 返回: *PageScene 字形轮廓与位图数据生成完成的安全隔离页面场景
 func materializePageSceneOutlinesWithFontBlobs(scene *PageScene, shared bool, resolveFontBlob func([]byte) []byte) *PageScene {
 	if scene == nil {
 		return nil
@@ -2454,8 +2475,8 @@ func materializePageSceneOutlinesWithFontBlobs(scene *PageScene, shared bool, re
 	return scene
 }
 
-// clonePageSceneForPublic 按需深拷贝PageScene并按物化开关决定是否执行字形1-EM轮廓物化与预解码位图重编码
-// 入参: scene 目标页面场景, shared 是否来自共享缓存只读场景, materializeOutlines 是否物化字形轮廓与位图字节, resolveFontBlob 可选跨页只读隔离字体字节解析回调
+// clonePageSceneForPublic 按需深拷贝PageScene并按开关决定是否预生成字形1-EM轮廓与预解码位图重编码
+// 入参: scene 目标页面场景, shared 是否来自共享缓存只读场景, materializeOutlines 是否预生成字形轮廓与位图字节, resolveFontBlob 可选只读字体字节解析回调（nil时直接零拷贝共享）
 // 返回: *PageScene 安全隔离页面场景
 func clonePageSceneForPublic(scene *PageScene, shared, materializeOutlines bool, resolveFontBlob func([]byte) []byte) *PageScene {
 	if scene == nil {
@@ -2932,6 +2953,51 @@ func (s *PageScene) AddPath(p *ScenePath) {
 	s.Elements = append(s.Elements, SceneElement{Kind: SceneElementPath, Path: p})
 }
 
+// allocText 从页面场景连续内存池分配单个SceneText节点以减少零散堆分配
+// 返回: *SceneText 指向新分配SceneText槽位的指针
+func (s *PageScene) allocText() *SceneText {
+	if s == nil {
+		return &SceneText{}
+	}
+	if len(s.textArena) == cap(s.textArena) {
+		s.textArena = make([]SceneText, 0, sceneTextArenaChunk)
+	}
+	i := len(s.textArena)
+	s.textArena = s.textArena[:i+1]
+	return &s.textArena[i]
+}
+
+// allocGlyphs 从页面场景连续内存池批量分配长度为n且容量封顶的SceneGlyph切片
+// 入参: n 需要分配的字形数量
+// 返回: []SceneGlyph 独立不越界覆盖的字形切片
+func (s *PageScene) allocGlyphs(n int) []SceneGlyph {
+	if n <= 0 {
+		return nil
+	}
+	if s == nil || n > sceneGlyphArenaChunk {
+		return make([]SceneGlyph, n)
+	}
+	if cap(s.glyphArena)-len(s.glyphArena) < n {
+		s.glyphArena = make([]SceneGlyph, 0, sceneGlyphArenaChunk)
+	}
+	start := len(s.glyphArena)
+	end := start + n
+	s.glyphArena = s.glyphArena[:end]
+	return s.glyphArena[start:end:end]
+}
+
+// addTextArena 通过连续内存池拷贝并向页面场景追加文本图元
+// 入参: t 待追加的文本图元值
+// 返回: *SceneText 指向场景内已追加文本图元的指针
+func (s *PageScene) addTextArena(t SceneText) *SceneText {
+	p := s.allocText()
+	*p = t
+	if s != nil {
+		s.Elements = append(s.Elements, SceneElement{Kind: SceneElementText, Text: p})
+	}
+	return p
+}
+
 // AddText 向页面场景追加文本元素
 // 入参: t 待追加的文本图元
 func (s *PageScene) AddText(t *SceneText) {
@@ -2984,7 +3050,7 @@ func (s *PageScene) PopGroup() {
 	s.Elements = append(s.Elements, SceneElement{Kind: SceneElementGroupPop})
 }
 
-// GlyphOutline 返回当前字形的1-EM空间矢量轮廓路径，优先使用已物化轮廓否则按内置字体面或FontData与VariationCoords惰性提取
+// GlyphOutline 返回当前字形的1-EM空间矢量轮廓路径，优先使用已生成的轮廓否则按内置字体面或FontData与VariationCoords惰性提取
 // 返回: gfxgo.Path 1-EM矢量轮廓路径, bool 是否存在有效轮廓
 func (g SceneGlyph) GlyphOutline() (gfxgo.Path, bool) {
 	if !g.Outline.Empty() {

@@ -2133,7 +2133,7 @@ func (r *CellRange) Resize(rows, cols int) *CellRange {
 	return &CellRange{StartRow: max(0, r.StartRow), StartCol: max(0, r.StartCol), EndRow: er, EndCol: ec, sheet: r.sheet}
 }
 
-// End 模拟Excel Ctrl+方向键从区域左上角沿指定方向跳跃至连续数据块或非空边界单元格
+// End 按Excel Ctrl+方向键语义从区域左上角沿指定方向跳跃至连续数据块或非空边界单元格
 // 入参: dir 跳跃方向(CellRangeDirectionUp/Down/Left/Right)
 // 返回: *CellRange 落点单格CellRange指针
 func (r *CellRange) End(dir CellRangeDirection) *CellRange {
@@ -5290,7 +5290,7 @@ func (s *Sheet) AdvancedFilter(dataRange, criteriaRange CellRange, copyTo *CellR
 	return nil
 }
 
-// ShowOutlineLevels 按Excel大纲按钮级别（1基）一键展开或折叠工作表行/列大纲分组（<=0表示该轴不改动）
+// ShowOutlineLevels 按Excel大纲按钮级别（1基）批量展开或折叠工作表行/列大纲分组（<=0表示该轴不改动）
 // 入参: rowLevel 目标行大纲按钮级别（1仅显示OutlineLevel为0的顶层汇总并隐藏>=1的明细，n显示OutlineLevel<n的行并隐藏>=n的行，<=0忽略行大纲）, colLevel 目标列大纲按钮级别（语义同rowLevel，<=0忽略列大纲）
 // 返回: error 空工作表错误
 func (s *Sheet) ShowOutlineLevels(rowLevel, colLevel int) error {
@@ -5363,7 +5363,7 @@ func (s *Sheet) ShowOutlineLevels(rowLevel, colLevel int) error {
 	return nil
 }
 
-// ConvertTableToRange 将指定超级表（ListObject）转换为普通单元格区域，物化保留表样式并将全工作簿结构化引用改写为A1引用
+// ConvertTableToRange 将指定超级表（ListObject）转换为普通单元格区域，固化保留表样式并将全工作簿结构化引用改写为A1引用
 // 入参: tableName 超级表名称或显示名称（大小写不敏感）
 // 返回: error 空工作表或表格未找到错误
 func (s *Sheet) ConvertTableToRange(tableName string) error {
@@ -6185,7 +6185,7 @@ func (s *Sheet) SetPivotItemCollapsed(pivotTableName, field, item string, collap
 	return fmt.Errorf("%w: pivot table %q", ErrNotFound, pivotTableName)
 }
 
-// DrillDownPivotCell 模拟Excel ShowDetails钻取指定透视表数据格，按行列标签与活动筛选条件提取源明细并生成新明细工作表
+// DrillDownPivotCell 按Excel ShowDetails语义钻取指定透视表数据格，按行列标签与活动筛选条件提取源明细并生成新明细工作表
 // 入参: row 透视表目标零基行号, col 透视表目标零基列号, destSheetName 目标明细工作表名（空串自动分配不重名名称）
 // 返回: *Sheet 新建的明细工作表指针, error 空工作表、坐标不在透视表内或数据源无效错误
 func (s *Sheet) DrillDownPivotCell(row, col int, destSheetName string) (*Sheet, error) {
@@ -6446,7 +6446,7 @@ func (s *Sheet) DrillDownPivotCell(row, col int, destSheetName string) (*Sheet, 
 	return detailSheet, nil
 }
 
-// syncSlicerToPivots 将切片器最新选中状态同步至全部绑定透视表对应字段的HiddenItems
+// syncSlicerToPivots 将切片器最新选中状态同步至全部绑定及共享同源缓存的跨表透视表对应字段HiddenItems
 // 入参: sl 发生状态变更的切片器指针
 func (s *Sheet) syncSlicerToPivots(sl *SheetSlicer) {
 	if s == nil || sl == nil || len(sl.PivotNames) == 0 {
@@ -6472,6 +6472,21 @@ func (s *Sheet) syncSlicerToPivots(sl *SheetSlicer) {
 	if s.wb != nil && len(s.wb.Sheets) > 0 {
 		sheetsToScan = s.wb.Sheets
 	}
+	sharedCaches := make(map[int]bool)
+	for _, sh := range sheetsToScan {
+		if sh == nil {
+			continue
+		}
+		for pi := range sh.PivotTables {
+			pt := &sh.PivotTables[pi]
+			for _, pn := range sl.PivotNames {
+				if pt.Name != "" && strings.EqualFold(strings.TrimSpace(pn), pt.Name) && pt.CacheID > 0 {
+					sharedCaches[pt.CacheID] = true
+					break
+				}
+			}
+		}
+	}
 	for _, sh := range sheetsToScan {
 		if sh == nil {
 			continue
@@ -6484,6 +6499,9 @@ func (s *Sheet) syncSlicerToPivots(sl *SheetSlicer) {
 					bound = true
 					break
 				}
+			}
+			if !bound && pt.CacheID > 0 && sharedCaches[pt.CacheID] {
+				bound = true
 			}
 			if !bound {
 				continue

@@ -179,7 +179,7 @@ type timelineExprParser struct {
 	err   bool
 }
 
-// timelineMorphObject 保存Morph切换期间单个逻辑对象的分组图元、包围盒与主色信息
+// timelineMorphObject 保存Morph切换期间单个逻辑对象的分组图元、包围盒、旋转角、透明度与主路径信息
 type timelineMorphObject struct {
 	key          string
 	shapeID      string
@@ -187,10 +187,15 @@ type timelineMorphObject struct {
 	kind         string
 	bounds       gfxgo.Rect
 	hasBounds    bool
+	rotation     float64
+	hasRotation  bool
+	opacity      float64
 	primaryColor *gfxgo.Color
 	text         string
 	elems        []SceneElement
 	singlePath   *ScenePath
+	primaryPath  *ScenePath
+	primaryIdx   int
 	textElems    []SceneElement
 }
 
@@ -920,12 +925,10 @@ func timelineEvaluateSlideAt(baseScene *PageScene, tl *SlideTimeline, step int, 
 		Height:     baseScene.Height,
 		Background: baseScene.Background,
 	}
-	var fontBlobs map[sceneBlobRef][]byte
 	if shareImmutable {
 		out.Links = baseScene.Links
 		out.Tables = baseScene.Tables
 	} else {
-		fontBlobs = make(map[sceneBlobRef][]byte, 4)
 		if baseScene.Links != nil {
 			out.Links = make([]SceneLink, len(baseScene.Links))
 			copy(out.Links, baseScene.Links)
@@ -973,7 +976,7 @@ func timelineEvaluateSlideAt(baseScene *PageScene, tl *SlideTimeline, step int, 
 		case SceneElementPath:
 			cel.Path = cloneScenePathPtr(el.Path)
 		case SceneElementText:
-			cel.Text = cloneSceneTextPtr(el.Text, fontBlobs, nil)
+			cel.Text = cloneSceneTextPtrInto(nil, el.Text, nil)
 		case SceneElementImage:
 			cel.Image = cloneSceneImagePtr(el.Image)
 		case SceneElementClipPush:
@@ -1431,15 +1434,27 @@ func timelineEvaluateMorphTransition(fromScene, toScene *PageScene, morphOpt str
 	return out
 }
 
-// timelineEmitMorphedPair 为已配对的一对Morph对象生成几何变形、矩阵过渡、颜色插值或词/字级飞移图元
+// timelineEmitMorphedPair 为已配对的一对Morph对象生成同拓扑路径形变、旋转缩放矩阵过渡、颜色画刷插值或LCS词/字级飞移图元
 // 入参: dst 输出图元切片指针, fo 源对象, to 目标对象, morphOpt Morph模式, ep 缓动进度[0,1]
 func timelineEmitMorphedPair(dst *[]SceneElement, fo, to timelineMorphObject, morphOpt string, ep float64) {
-	if (morphOpt == "byword" || morphOpt == "bychar") && len(fo.textElems) > 0 && len(to.textElems) > 0 {
-		timelineEmitMorphTextTokens(dst, fo, to, morphOpt == "bychar", ep)
+	hasTextPair := len(fo.textElems) > 0 && len(to.textElems) > 0
+	if (morphOpt == "byword" || morphOpt == "bychar") && hasTextPair {
 		foNonText := timelineFilterNonTextElems(fo.elems)
 		toNonText := timelineFilterNonTextElems(to.elems)
-		if len(foNonText) > 0 || len(toNonText) > 0 {
-			matFrom, matTo := timelineComputeMorphMatrices(fo.bounds, to.bounds, fo.hasBounds && to.hasBounds, ep)
+		if fo.primaryPath != nil && to.primaryPath != nil && len(foNonText) == 1 && len(toNonText) == 1 {
+			if morphedEl, ok := timelineBuildMorphedPathElem(fo.primaryPath, to.primaryPath, toNonText[0], ep); ok {
+				*dst = append(*dst, morphedEl)
+			} else {
+				matFrom, matTo := timelineComputeMorphMatricesWithRot(fo, to, ep)
+				if 1.0-ep > 1e-4 {
+					timelineAppendOpacityWrappedElems(dst, foNonText, matFrom, 1.0-ep)
+				}
+				if ep > 1e-4 {
+					timelineAppendOpacityWrappedElems(dst, toNonText, matTo, ep)
+				}
+			}
+		} else if len(foNonText) > 0 || len(toNonText) > 0 {
+			matFrom, matTo := timelineComputeMorphMatricesWithRot(fo, to, ep)
 			if len(foNonText) > 0 && 1.0-ep > 1e-4 {
 				timelineAppendOpacityWrappedElems(dst, foNonText, matFrom, 1.0-ep)
 			}
@@ -1447,33 +1462,33 @@ func timelineEmitMorphedPair(dst *[]SceneElement, fo, to timelineMorphObject, mo
 				timelineAppendOpacityWrappedElems(dst, toNonText, matTo, ep)
 			}
 		}
+		timelineEmitMorphTextTokens(dst, fo, to, morphOpt == "bychar", ep)
 		return
 	}
 	if fo.singlePath != nil && to.singlePath != nil && len(fo.elems) == 1 && len(to.elems) == 1 {
-		morphedPath, ok := timelineMorphInterpolatePath(fo.singlePath.Path, fo.singlePath.Matrix, to.singlePath.Path, to.singlePath.Matrix, ep)
-		if ok {
-			sp := *to.singlePath
-			sp.Path = morphedPath
-			sp.Matrix = gfxgo.Identity()
-			sp.Opacity = fo.singlePath.Opacity*(1.0-ep) + to.singlePath.Opacity*ep
-			if fo.singlePath.Fill.Kind == ScenePaintSolid && to.singlePath.Fill.Kind == ScenePaintSolid {
-				sp.Fill = SolidScenePaint(lerpColor(fo.singlePath.Fill.Color, to.singlePath.Fill.Color, ep))
-			}
-			if fo.singlePath.Stroke != nil && to.singlePath.Stroke != nil {
-				st := *to.singlePath.Stroke
-				st.Width = fo.singlePath.Stroke.Width*(1.0-ep) + to.singlePath.Stroke.Width*ep
-				if fo.singlePath.Stroke.Paint.Kind == ScenePaintSolid && to.singlePath.Stroke.Paint.Kind == ScenePaintSolid {
-					st.Paint = SolidScenePaint(lerpColor(fo.singlePath.Stroke.Paint.Color, to.singlePath.Stroke.Paint.Color, ep))
-				}
-				sp.Stroke = &st
-			}
-			el := to.elems[0]
-			el.Path = &sp
-			*dst = append(*dst, el)
+		if morphedEl, ok := timelineBuildMorphedPathElem(fo.singlePath, to.singlePath, to.elems[0], ep); ok {
+			*dst = append(*dst, morphedEl)
 			return
 		}
 	}
-	matFrom, matTo := timelineComputeMorphMatrices(fo.bounds, to.bounds, fo.hasBounds && to.hasBounds, ep)
+	if fo.primaryPath != nil && to.primaryPath != nil && fo.primaryIdx >= 0 && to.primaryIdx >= 0 && len(fo.textElems) > 0 && len(to.textElems) > 0 {
+		foNonText := timelineFilterNonTextElems(fo.elems)
+		toNonText := timelineFilterNonTextElems(to.elems)
+		if len(foNonText) == 1 && len(toNonText) == 1 {
+			if morphedEl, ok := timelineBuildMorphedPathElem(fo.primaryPath, to.primaryPath, toNonText[0], ep); ok {
+				*dst = append(*dst, morphedEl)
+				matFrom, matTo := timelineComputeMorphMatricesWithRot(fo, to, ep)
+				if 1.0-ep > 1e-4 {
+					timelineAppendOpacityWrappedElems(dst, fo.textElems, matFrom, 1.0-ep)
+				}
+				if ep > 1e-4 {
+					timelineAppendOpacityWrappedElems(dst, to.textElems, matTo, ep)
+				}
+				return
+			}
+		}
+	}
+	matFrom, matTo := timelineComputeMorphMatricesWithRot(fo, to, ep)
 	if fo.primaryColor != nil && to.primaryColor != nil {
 		lerped := lerpColor(*fo.primaryColor, *to.primaryColor, ep)
 		foElems := slices.Clone(fo.elems)
@@ -1500,13 +1515,225 @@ func timelineEmitMorphedPair(dst *[]SceneElement, fo, to timelineMorphObject, mo
 	}
 }
 
-// timelineEmitMorphTextTokens 执行Morph的byWord与byChar粒度文本匹配、位姿平滑飞移与色彩缩放插值
+// timelineBuildMorphedPathElem 对源和目标ScenePath执行同拓扑重采样顶点形变并插值填充、描边与透明度
+// 入参: fromSP 源路径图元, toSP 目标路径图元, template 目标元素外壳模板, ep 缓动进度[0,1]
+// 返回: SceneElement 插值后的矢量路径元素, bool 是否成功完成路径形变
+func timelineBuildMorphedPathElem(fromSP, toSP *ScenePath, template SceneElement, ep float64) (SceneElement, bool) {
+	if fromSP == nil || toSP == nil {
+		return SceneElement{}, false
+	}
+	morphedPath, ok := timelineMorphInterpolatePath(fromSP.Path, fromSP.Matrix, toSP.Path, toSP.Matrix, ep)
+	if !ok {
+		return SceneElement{}, false
+	}
+	sp := *toSP
+	sp.Path = morphedPath
+	sp.Matrix = gfxgo.Identity()
+	fromOp := fromSP.Opacity
+	if fromOp <= 0 {
+		fromOp = 1.0
+	}
+	toOp := toSP.Opacity
+	if toOp <= 0 {
+		toOp = 1.0
+	}
+	sp.Opacity = clamp01(fromOp*(1.0-ep) + toOp*ep)
+	sp.Fill = timelineLerpScenePaint(fromSP.Fill, toSP.Fill, ep)
+	if fromSP.Stroke != nil && toSP.Stroke != nil {
+		st := *toSP.Stroke
+		st.Width = fromSP.Stroke.Width*(1.0-ep) + toSP.Stroke.Width*ep
+		st.Paint = timelineLerpScenePaint(fromSP.Stroke.Paint, toSP.Stroke.Paint, ep)
+		sp.Stroke = &st
+	} else if fromSP.Stroke != nil && toSP.Stroke == nil {
+		st := *fromSP.Stroke
+		st.Width = fromSP.Stroke.Width * (1.0 - ep)
+		if st.Width <= 1e-3 {
+			sp.Stroke = nil
+		} else {
+			sp.Stroke = &st
+		}
+	} else if fromSP.Stroke == nil && toSP.Stroke != nil {
+		st := *toSP.Stroke
+		st.Width = toSP.Stroke.Width * ep
+		if st.Width <= 1e-3 {
+			sp.Stroke = nil
+		} else {
+			sp.Stroke = &st
+		}
+	}
+	el := template
+	el.Path = &sp
+	return el, true
+}
+
+// timelineLerpScenePaint 对源与目标ScenePaint执行纯色或线性渐变平滑颜色插值
+// 入参: a 源画刷, b 目标画刷, t 插值进度[0,1]
+// 返回: ScenePaint 插值后的画刷
+func timelineLerpScenePaint(a, b ScenePaint, t float64) ScenePaint {
+	if a.Kind == ScenePaintSolid && b.Kind == ScenePaintSolid {
+		return SolidScenePaint(lerpColor(a.Color, b.Color, t))
+	}
+	if a.Kind == ScenePaintLinear && b.Kind == ScenePaintLinear && len(a.Stops) > 0 && len(b.Stops) > 0 {
+		out := b
+		out.Start = gfxgo.Pt(a.Start.X+(b.Start.X-a.Start.X)*t, a.Start.Y+(b.Start.Y-a.Start.Y)*t)
+		out.End = gfxgo.Pt(a.End.X+(b.End.X-a.End.X)*t, a.End.Y+(b.End.Y-a.End.Y)*t)
+		n := max(len(a.Stops), len(b.Stops))
+		stops := make([]SceneGradientStop, n)
+		for i := 0; i < n; i++ {
+			sa := a.Stops[min(i, len(a.Stops)-1)]
+			sb := b.Stops[min(i, len(b.Stops)-1)]
+			stops[i] = SceneGradientStop{
+				Offset: sa.Offset + (sb.Offset-sa.Offset)*t,
+				Color:  lerpColor(sa.Color, sb.Color, t),
+			}
+		}
+		out.Stops = stops
+		return out
+	}
+	if a.Kind == ScenePaintSolid && b.Kind == ScenePaintNone {
+		c := a.Color
+		c.A *= float32(clamp01(1.0 - t))
+		return SolidScenePaint(c)
+	}
+	if a.Kind == ScenePaintNone && b.Kind == ScenePaintSolid {
+		c := b.Color
+		c.A *= float32(clamp01(t))
+		return SolidScenePaint(c)
+	}
+	if t < 0.5 {
+		return a
+	}
+	return b
+}
+
+// timelineMorphLCSPairs 计算源与目标词/字序列的最长公共子序列(LCS)单调保序配对索引对
+// 入参: fromKeys 源单元键切片, toKeys 目标单元键切片
+// 返回: [][2]int 匹配索引对[fromIdx,toIdx]列表
+func timelineMorphLCSPairs(fromKeys, toKeys []string) [][2]int {
+	m := len(fromKeys)
+	n := len(toKeys)
+	if m == 0 || n == 0 {
+		return nil
+	}
+	if m*n > 250000 {
+		posByKey := make(map[string][]int, m)
+		for fi, k := range fromKeys {
+			posByKey[k] = append(posByKey[k], fi)
+		}
+		var out [][2]int
+		lastFI := -1
+		for ti, k := range toKeys {
+			list := posByKey[k]
+			for len(list) > 0 && list[0] <= lastFI {
+				list = list[1:]
+			}
+			posByKey[k] = list
+			if len(list) > 0 {
+				fi := list[0]
+				posByKey[k] = list[1:]
+				lastFI = fi
+				out = append(out, [2]int{fi, ti})
+			}
+		}
+		return out
+	}
+	cols := n + 1
+	dp := make([]int, (m+1)*cols)
+	for i := m - 1; i >= 0; i-- {
+		row := i * cols
+		nextRow := (i + 1) * cols
+		for j := n - 1; j >= 0; j-- {
+			if fromKeys[i] == toKeys[j] {
+				dp[row+j] = dp[nextRow+j+1] + 1
+			} else {
+				a := dp[nextRow+j]
+				b := dp[row+j+1]
+				if a >= b {
+					dp[row+j] = a
+				} else {
+					dp[row+j] = b
+				}
+			}
+		}
+	}
+	out := make([][2]int, 0, dp[0])
+	i, j := 0, 0
+	for i < m && j < n {
+		if fromKeys[i] == toKeys[j] {
+			out = append(out, [2]int{i, j})
+			i++
+			j++
+		} else if dp[(i+1)*cols+j] >= dp[i*cols+j+1] {
+			i++
+		} else {
+			j++
+		}
+	}
+	return out
+}
+
+// timelineEmitMorphTextTokens 执行基于LCS最长公共子序列与重排二阶段匹配的byWord/byChar平滑文本飞移与淡入淡出插值
 // 入参: dst 输出图元切片指针, fo 源对象, to 目标对象, byChar true按字拆分/false按词拆分, ep 缓动进度[0,1]
 func timelineEmitMorphTextTokens(dst *[]SceneElement, fo, to timelineMorphObject, byChar bool, ep float64) {
 	fromTokens := timelineSplitMorphTextTokens(fo.textElems, byChar)
 	toTokens := timelineSplitMorphTextTokens(to.textElems, byChar)
 	usedFrom := make([]bool, len(fromTokens))
+	emitPair := func(ft, tt timelineMorphTextToken) {
+		fc := ft.bounds.Center()
+		tc := tt.bounds.Center()
+		cx := fc.X + (tc.X-fc.X)*ep
+		cy := fc.Y + (tc.Y-fc.Y)*ep
+		sx := 1.0
+		sy := 1.0
+		if ft.base.FontSize > 0 && tt.base.FontSize > 0 {
+			curFS := ft.base.FontSize + (tt.base.FontSize-ft.base.FontSize)*ep
+			sc := curFS / tt.base.FontSize
+			sx = sc
+			sy = sc
+		} else if ft.bounds.Width() > 1e-3 && tt.bounds.Width() > 1e-3 && ft.bounds.Height() > 1e-3 && tt.bounds.Height() > 1e-3 {
+			sx = (ft.bounds.Width() + (tt.bounds.Width()-ft.bounds.Width())*ep) / tt.bounds.Width()
+			sy = (ft.bounds.Height() + (tt.bounds.Height()-ft.bounds.Height())*ep) / tt.bounds.Height()
+		}
+		rotFrom := timelineMatrixRotationRad(ft.base.Matrix)
+		rotTo := timelineMatrixRotationRad(tt.base.Matrix)
+		dRot := timelineShortestAngleDiff(rotFrom, rotTo)
+		curRotDelta := (1.0 - ep) * (-dRot)
+		mat := gfxgo.Translate(cx, cy)
+		if math.Abs(curRotDelta) > 1e-5 {
+			mat = mat.Mul(gfxgo.Rotate(curRotDelta))
+		}
+		mat = mat.Mul(gfxgo.Scale(sx, sy)).Mul(gfxgo.Translate(-tc.X, -tc.Y))
+		el := tt.elem
+		if el.Text != nil {
+			txt := *el.Text
+			txt.Color = lerpColor(ft.base.Color, tt.base.Color, ep)
+			if ft.base.Fill != nil && tt.base.Fill != nil {
+				fp := timelineLerpScenePaint(*ft.base.Fill, *tt.base.Fill, ep)
+				txt.Fill = &fp
+			}
+			el.Text = &txt
+		}
+		timelineAppendOpacityWrappedElems(dst, []SceneElement{el}, mat, 1.0)
+	}
+	fromKeys := make([]string, len(fromTokens))
+	for i := range fromTokens {
+		fromKeys[i] = fromTokens[i].key
+	}
+	toKeys := make([]string, len(toTokens))
+	for i := range toTokens {
+		toKeys[i] = toTokens[i].key
+	}
+	lcsPairs := timelineMorphLCSPairs(fromKeys, toKeys)
+	for _, pr := range lcsPairs {
+		fi, ti := pr[0], pr[1]
+		usedFrom[fi] = true
+		toTokens[ti].matched = true
+		emitPair(fromTokens[fi], toTokens[ti])
+	}
 	for ti := range toTokens {
+		if toTokens[ti].matched {
+			continue
+		}
 		bestFI := -1
 		bestDist := math.MaxFloat64
 		for fi := range fromTokens {
@@ -1522,29 +1749,7 @@ func timelineEmitMorphTextTokens(dst *[]SceneElement, fo, to timelineMorphObject
 		if bestFI >= 0 {
 			usedFrom[bestFI] = true
 			toTokens[ti].matched = true
-			ft := fromTokens[bestFI]
-			tt := toTokens[ti]
-			fc := ft.bounds.Center()
-			tc := tt.bounds.Center()
-			cx := fc.X + (tc.X-fc.X)*ep
-			cy := fc.Y + (tc.Y-fc.Y)*ep
-			sc := 1.0
-			if ft.base.FontSize > 0 && tt.base.FontSize > 0 {
-				curFS := ft.base.FontSize + (tt.base.FontSize-ft.base.FontSize)*ep
-				sc = curFS / tt.base.FontSize
-			}
-			mat := gfxgo.Translate(cx, cy).Mul(gfxgo.Scale(sc, sc)).Mul(gfxgo.Translate(-tc.X, -tc.Y))
-			el := tt.elem
-			if el.Text != nil {
-				txt := *el.Text
-				txt.Color = lerpColor(ft.base.Color, tt.base.Color, ep)
-				if ft.base.Fill != nil && tt.base.Fill != nil && ft.base.Fill.Kind == ScenePaintSolid && tt.base.Fill.Kind == ScenePaintSolid {
-					fp := SolidScenePaint(lerpColor(ft.base.Fill.Color, tt.base.Fill.Color, ep))
-					txt.Fill = &fp
-				}
-				el.Text = &txt
-			}
-			timelineAppendOpacityWrappedElems(dst, []SceneElement{el}, mat, 1.0)
+			emitPair(fromTokens[bestFI], toTokens[ti])
 		}
 	}
 	for fi := range fromTokens {
@@ -1559,7 +1764,7 @@ func timelineEmitMorphTextTokens(dst *[]SceneElement, fo, to timelineMorphObject
 	}
 }
 
-// timelineSplitMorphTextTokens 将一组SceneText图元拆分为带精确边界与字形的按词或按字Morph单元切片
+// timelineSplitMorphTextTokens 将一组SceneText图元拆分为带精确边界与字形的按词(支持中英混排分词)或按字Morph单元切片
 // 入参: elems 文本图元切片, byChar true按字符拆分/false按单词拆分
 // 返回: []timelineMorphTextToken 拆分后的文本单元列表
 func timelineSplitMorphTextTokens(elems []SceneElement, byChar bool) []timelineMorphTextToken {
@@ -1594,8 +1799,13 @@ func timelineSplitMorphTextTokens(elems []SceneElement, byChar bool) []timelineM
 				if i >= len(runes) {
 					break
 				}
+				if isCJKRune(runes[i]) {
+					spans = append(spans, span{start: i, end: i + 1})
+					i++
+					continue
+				}
 				st := i
-				for i < len(runes) && !unicode.IsSpace(runes[i]) {
+				for i < len(runes) && !unicode.IsSpace(runes[i]) && !isCJKRune(runes[i]) {
 					i++
 				}
 				spans = append(spans, span{start: st, end: i})
@@ -1645,6 +1855,31 @@ func timelineSplitMorphTextTokens(elems []SceneElement, byChar bool) []timelineM
 	return out
 }
 
+// timelineMatrixRotationRad 从二维仿射矩阵提取旋转角度（弧度）
+// 入参: m 二维仿射矩阵
+// 返回: float64 旋转角（弧度）
+func timelineMatrixRotationRad(m gfxgo.Matrix) float64 {
+	if m.IsZero() || m.IsIdentity() {
+		return 0
+	}
+	a := m.AffineParams()
+	if math.Abs(a[0]) < 1e-9 && math.Abs(a[1]) < 1e-9 {
+		return 0
+	}
+	return math.Atan2(a[1], a[0])
+}
+
+// timelineShortestAngleDiff 计算两个弧度角之间的最短有向角差值[-pi,pi]
+// 入参: fromRad 起始弧度, toRad 目标弧度
+// 返回: float64 最短有向角差（弧度）
+func timelineShortestAngleDiff(fromRad, toRad float64) float64 {
+	d := math.Mod(toRad-fromRad+math.Pi, 2.0*math.Pi)
+	if d < 0 {
+		d += 2.0 * math.Pi
+	}
+	return d - math.Pi
+}
+
 // timelineExtractMorphObjects 将页面图元按ShapeID聚合为背景与可配对的Morph逻辑对象列表
 // 入参: elems 页面图元切片
 // 返回: []SceneElement 无ShapeID的背景图元, []timelineMorphObject 有序逻辑对象切片
@@ -1683,6 +1918,8 @@ func timelineExtractMorphObjects(elems []SceneElement) ([]SceneElement, []timeli
 				key:        el.ShapeID,
 				shapeID:    el.ShapeID,
 				objectName: el.ObjectName,
+				opacity:    1.0,
+				primaryIdx: -1,
 			})
 		}
 		obj := &objs[idx]
@@ -1693,6 +1930,7 @@ func timelineExtractMorphObjects(elems []SceneElement) ([]SceneElement, []timeli
 		if !curMat.IsZero() && !curMat.IsIdentity() {
 			timelineBakeMatrixIntoElement(&elCopy, curMat)
 		}
+		elemIdx := len(obj.elems)
 		obj.elems = append(obj.elems, elCopy)
 		if b, bok := timelineElementBounds(elCopy, gfxgo.Identity()); bok {
 			if !obj.hasBounds {
@@ -1710,6 +1948,17 @@ func timelineExtractMorphObjects(elems []SceneElement) ([]SceneElement, []timeli
 				obj.kind = "mixed"
 			}
 			if elCopy.Path != nil {
+				if !obj.hasRotation {
+					obj.rotation = timelineMatrixRotationRad(elCopy.Path.Matrix)
+					obj.hasRotation = true
+				}
+				if elCopy.Path.Opacity > 0 {
+					obj.opacity = elCopy.Path.Opacity
+				}
+				if obj.primaryPath == nil {
+					obj.primaryPath = elCopy.Path
+					obj.primaryIdx = elemIdx
+				}
 				if obj.singlePath == nil && len(obj.elems) == 1 {
 					obj.singlePath = elCopy.Path
 				} else {
@@ -1728,6 +1977,10 @@ func timelineExtractMorphObjects(elems []SceneElement) ([]SceneElement, []timeli
 			}
 			obj.textElems = append(obj.textElems, elCopy)
 			if elCopy.Text != nil {
+				if !obj.hasRotation {
+					obj.rotation = timelineMatrixRotationRad(elCopy.Text.Matrix)
+					obj.hasRotation = true
+				}
 				if obj.text != "" {
 					obj.text += " "
 				}
@@ -1742,6 +1995,15 @@ func timelineExtractMorphObjects(elems []SceneElement) ([]SceneElement, []timeli
 				obj.kind = "image"
 			} else if obj.kind != "image" {
 				obj.kind = "mixed"
+			}
+			if elCopy.Image != nil {
+				if !obj.hasRotation {
+					obj.rotation = timelineMatrixRotationRad(elCopy.Image.Matrix)
+					obj.hasRotation = true
+				}
+				if elCopy.Image.Opacity > 0 {
+					obj.opacity = elCopy.Image.Opacity
+				}
 			}
 		}
 	}
@@ -1766,7 +2028,110 @@ func timelineComputeMorphMatrices(fb, tb gfxgo.Rect, valid bool, ep float64) (gf
 	return mFrom, mTo
 }
 
-// timelineMorphInterpolatePath 将两个矢量路径展平、按弧长均匀重采样后逐顶点线性插值实现Morph形状变形
+// timelineComputeMorphMatricesWithRot 计算含位置、缩放与最短弧旋转插值的源与目标Morph仿射矩阵
+// 入参: fo 源Morph对象, to 目标Morph对象, ep 缓动进度[0,1]
+// 返回: gfxgo.Matrix 源对象变换矩阵, gfxgo.Matrix 目标对象变换矩阵
+func timelineComputeMorphMatricesWithRot(fo, to timelineMorphObject, ep float64) (gfxgo.Matrix, gfxgo.Matrix) {
+	valid := fo.hasBounds && to.hasBounds
+	if !valid || fo.bounds.Width() <= 1e-4 || fo.bounds.Height() <= 1e-4 || to.bounds.Width() <= 1e-4 || to.bounds.Height() <= 1e-4 {
+		return gfxgo.Identity(), gfxgo.Identity()
+	}
+	fc := fo.bounds.Center()
+	tc := to.bounds.Center()
+	cx := fc.X + (tc.X-fc.X)*ep
+	cy := fc.Y + (tc.Y-fc.Y)*ep
+	w := fo.bounds.Width() + (to.bounds.Width()-fo.bounds.Width())*ep
+	h := fo.bounds.Height() + (to.bounds.Height()-fo.bounds.Height())*ep
+	dRot := 0.0
+	if fo.hasRotation && to.hasRotation {
+		dRot = timelineShortestAngleDiff(fo.rotation, to.rotation)
+	}
+	mFrom := gfxgo.Translate(cx, cy)
+	mTo := gfxgo.Translate(cx, cy)
+	if math.Abs(dRot) > 1e-5 {
+		mFrom = mFrom.Mul(gfxgo.Rotate(dRot * ep))
+		mTo = mTo.Mul(gfxgo.Rotate(-dRot * (1.0 - ep)))
+	}
+	mFrom = mFrom.Mul(gfxgo.Scale(w/fo.bounds.Width(), h/fo.bounds.Height())).Mul(gfxgo.Translate(-fc.X, -fc.Y))
+	mTo = mTo.Mul(gfxgo.Scale(w/to.bounds.Width(), h/to.bounds.Height())).Mul(gfxgo.Translate(-tc.X, -tc.Y))
+	return mFrom, mTo
+}
+
+// timelinePolySignedArea 计算闭合折线的有向面积以统一绕向方向
+// 入参: pts 顶点序列
+// 返回: float64 有向面积（正值为顺时针/同向基准）
+func timelinePolySignedArea(pts []gfxgo.Point) float64 {
+	if len(pts) < 3 {
+		return 0
+	}
+	sum := 0.0
+	for i := range pts {
+		j := (i + 1) % len(pts)
+		sum += pts[i].X*pts[j].Y - pts[j].X*pts[i].Y
+	}
+	return 0.5 * sum
+}
+
+// timelinePolyCentroid 计算折线顶点质心
+// 入参: pts 顶点序列
+// 返回: gfxgo.Point 质心坐标
+func timelinePolyCentroid(pts []gfxgo.Point) gfxgo.Point {
+	if len(pts) == 0 {
+		return gfxgo.Pt(0, 0)
+	}
+	sx, sy := 0.0, 0.0
+	for _, p := range pts {
+		sx += p.X
+		sy += p.Y
+	}
+	inv := 1.0 / float64(len(pts))
+	return gfxgo.Pt(sx*inv, sy*inv)
+}
+
+// timelineAlignClosedRingSamples 将闭合重采样目标点列按绕向一致与最小平方距离寻找最优循环起点偏移以消除变形交叉拧转
+// 入参: s0 源等弧长重采样顶点, s1 目标等弧长重采样顶点
+// 返回: []gfxgo.Point 相位对齐后的目标顶点序列
+func timelineAlignClosedRingSamples(s0, s1 []gfxgo.Point) []gfxgo.Point {
+	n := len(s0)
+	if n < 3 || len(s1) != n {
+		return s1
+	}
+	ring0 := s0[:n-1]
+	ring1 := make([]gfxgo.Point, n-1)
+	copy(ring1, s1[:n-1])
+	a0 := timelinePolySignedArea(ring0)
+	a1 := timelinePolySignedArea(ring1)
+	if (a0 > 1e-6 && a1 < -1e-6) || (a0 < -1e-6 && a1 > 1e-6) {
+		for l, r := 0, len(ring1)-1; l < r; l, r = l+1, r-1 {
+			ring1[l], ring1[r] = ring1[r], ring1[l]
+		}
+	}
+	m := len(ring0)
+	bestShift := 0
+	bestCost := math.MaxFloat64
+	for shift := 0; shift < m; shift++ {
+		cost := 0.0
+		for i := 0; i < m; i++ {
+			p0 := ring0[i]
+			p1 := ring1[(i+shift)%m]
+			dx := p1.X - p0.X
+			dy := p1.Y - p0.Y
+			cost += dx*dx + dy*dy
+		}
+		if cost < bestCost {
+			bestCost = cost
+			bestShift = shift
+		}
+	}
+	aligned := make([]gfxgo.Point, n)
+	for i := 0; i < m; i++ {
+		aligned[i] = ring1[(i+bestShift)%m]
+	}
+	aligned[n-1] = aligned[0]
+	return aligned
+}
+
+// timelineMorphInterpolatePath 将两个矢量路径展平、支持多子路径配对、按等弧长均匀重采样与相位绕向对齐后逐顶点插值实现平滑Morph形状形变
 // 入参: fromP 源路径, fromM 源局部矩阵, toP 目标路径, toM 目标局部矩阵, t 插值进度[0,1]
 // 返回: gfxgo.Path 变形后的矢量路径, bool 是否成功完成路径变形
 func timelineMorphInterpolatePath(fromP gfxgo.Path, fromM gfxgo.Matrix, toP gfxgo.Path, toM gfxgo.Matrix, t float64) (gfxgo.Path, bool) {
@@ -1775,27 +2140,62 @@ func timelineMorphInterpolatePath(fromP gfxgo.Path, fromM gfxgo.Matrix, toP gfxg
 	}
 	fp := timelineFlattenPathToPolys(fromP, fromM)
 	tp := timelineFlattenPathToPolys(toP, toM)
-	if len(fp) != 1 || len(tp) != 1 || len(fp[0].pts) < 2 || len(tp[0].pts) < 2 {
-		return gfxgo.Path{}, false
-	}
-	s0 := timelineResamplePolyline(fp[0].pts, fp[0].closed, timelineMorphPathSamples)
-	s1 := timelineResamplePolyline(tp[0].pts, tp[0].closed, timelineMorphPathSamples)
-	if len(s0) != len(s1) || len(s0) < 2 {
-		return gfxgo.Path{}, false
-	}
-	var pb gfxgo.PathBuilder
-	for i := range s0 {
-		pt := gfxgo.Pt(s0[i].X+(s1[i].X-s0[i].X)*t, s0[i].Y+(s1[i].Y-s0[i].Y)*t)
-		if i == 0 {
-			pb.MoveTo(pt)
-		} else {
-			pb.LineTo(pt)
+	validF := make([]timelinePathPoly, 0, len(fp))
+	for _, pl := range fp {
+		if len(pl.pts) >= 2 {
+			validF = append(validF, pl)
 		}
 	}
-	if fp[0].closed || tp[0].closed {
-		pb.Close()
+	validT := make([]timelinePathPoly, 0, len(tp))
+	for _, pl := range tp {
+		if len(pl.pts) >= 2 {
+			validT = append(validT, pl)
+		}
 	}
-	return pb.Build(), true
+	if len(validF) == 0 || len(validT) == 0 || len(validF) > 16 || len(validT) > 16 {
+		return gfxgo.Path{}, false
+	}
+	pairCount := max(len(validF), len(validT))
+	var pb gfxgo.PathBuilder
+	for pi := 0; pi < pairCount; pi++ {
+		var fPoly, tPoly timelinePathPoly
+		if pi < len(validF) {
+			fPoly = validF[pi]
+		} else {
+			c := timelinePolyCentroid(validT[pi].pts)
+			fPoly = timelinePathPoly{pts: []gfxgo.Point{c, c}, closed: validT[pi].closed}
+		}
+		if pi < len(validT) {
+			tPoly = validT[pi]
+		} else {
+			c := timelinePolyCentroid(validF[pi].pts)
+			tPoly = timelinePathPoly{pts: []gfxgo.Point{c, c}, closed: validF[pi].closed}
+		}
+		s0 := timelineResamplePolyline(fPoly.pts, fPoly.closed, timelineMorphPathSamples)
+		s1 := timelineResamplePolyline(tPoly.pts, tPoly.closed, timelineMorphPathSamples)
+		if len(s0) != len(s1) || len(s0) < 2 {
+			continue
+		}
+		if fPoly.closed && tPoly.closed {
+			s1 = timelineAlignClosedRingSamples(s0, s1)
+		}
+		for i := range s0 {
+			pt := gfxgo.Pt(s0[i].X+(s1[i].X-s0[i].X)*t, s0[i].Y+(s1[i].Y-s0[i].Y)*t)
+			if i == 0 {
+				pb.MoveTo(pt)
+			} else {
+				pb.LineTo(pt)
+			}
+		}
+		if fPoly.closed || tPoly.closed {
+			pb.Close()
+		}
+	}
+	built := pb.Build()
+	if built.Empty() {
+		return gfxgo.Path{}, false
+	}
+	return built, true
 }
 
 // timelineFlattenPathToPolys 将矢量路径变换并展平为子折线列表
@@ -3366,7 +3766,7 @@ func (r *Reader) ExpandSlideBuildSteps(ctx context.Context, slideIndex int) ([]*
 	materialize := r.sceneOutlineMode != SceneOutlineSkip
 	frames := make([]*PageScene, len(rawFrames))
 	for i, fr := range rawFrames {
-		frames[i] = clonePageSceneForPublic(fr, true, materialize, r.clonePublicFontData)
+		frames[i] = clonePageSceneForPublic(fr, true, materialize, nil)
 	}
 	return frames, nil
 }

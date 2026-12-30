@@ -94,15 +94,15 @@ func ObfuscateODTTF(sfnt []byte, guid string) ([]byte, error) {
 	return xorODTTF(sfnt, guid)
 }
 
-// EncodeEOTWithOptions 将SFNT字体封装为标准W3C EOT v2.2容器并按需启用XOR 0x50脱敏
-// 入参: sfnt 原始SFNT字体字节切片, family 字体族名（为空时从name表自动提取）, xorEncrypt 是否启用XOR 0x50脱敏
+// EncodeEOTWithOptions 将SFNT字体封装为标准W3C EOT v2.2容器并按需启用XOR 0x50混淆
+// 入参: sfnt 原始SFNT字体字节切片, family 字体族名（为空时从name表自动提取）, xorEncrypt 是否启用XOR 0x50混淆
 // 返回: []byte 封装后的EOT v2.2字节切片, error 格式或长度错误
 func EncodeEOTWithOptions(sfnt []byte, family string, xorEncrypt bool) ([]byte, error) {
 	return EncodeEOTFaceWithOptions(sfnt, 0, family, xorEncrypt)
 }
 
-// EncodeEOTFaceWithOptions 将SFNT或TTC指定字面封装为标准W3C EOT v2.2容器并按需启用XOR 0x50脱敏
-// 入参: sfnt 原始SFNT或TTC字体字节切片, faceIndex TTC集合中的零基字体面索引, family 字体族名（为空时从name表自动提取）, xorEncrypt 是否启用XOR 0x50脱敏
+// EncodeEOTFaceWithOptions 将SFNT或TTC指定字面封装为标准W3C EOT v2.2容器并按需启用XOR 0x50混淆
+// 入参: sfnt 原始SFNT或TTC字体字节切片, faceIndex TTC集合中的零基字体面索引, family 字体族名（为空时从name表自动提取）, xorEncrypt 是否启用XOR 0x50混淆
 // 返回: []byte 封装后的EOT v2.2字节切片, error 格式、索引或长度错误
 func EncodeEOTFaceWithOptions(sfnt []byte, faceIndex int, family string, xorEncrypt bool) ([]byte, error) {
 	if !isSFNT(sfnt) {
