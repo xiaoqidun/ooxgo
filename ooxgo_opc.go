@@ -167,33 +167,33 @@ const (
 
 // OOXML常用度量单位换算、OPC读取解压与XML解析安全上限常量
 const (
-	emuPerPt                       = 12700.0
-	twipsPerPt                     = 20.0
-	halfPtPerPt                    = 2.0
-	opcReadPartMaxInitCap          = 4 << 20
-	opcMaxEntriesDefault           = 100000
-	opcMaxPartBytesDefault         = int64(512 << 20)
-	opcMaxTotalBytesDefault        = int64(2 << 30)
-	opcMaxRelsBytesDefault         = int64(128 << 20)
-	opcStreamBombFloorBytes        = int64(2 << 30)
-	opcStreamMaxInflateRatio       = int64(256)
-	xmlStrictAttrLinearLimit       = 16
-	c14nMaxDepth                   = 1024
-	c14nMaxNodesDefault            = 2000000
-	opcOverlapMinLimitBytes        = int64(4 << 20)
-	opcOverlapLazyEntryThreshold   = 32
-	opcOverlapLazyDecompRatioDiv   = 2
-	opcParallelCompMinEntries      = 4
-	opcParallelCompMinBytes        = 256 << 10
-	opcParallelCompBytesPerWorker  = 64 << 10
-	opcParallelCompMaxWorkers      = 8
-	opcFlateScratchMaxCap          = 256 << 10
-	asn1MaxOctetDepth              = 64
-	xmlScannerMaxDepth             = 4096
-	xmlScannerMaxNSStack           = 8192
-	xadesC14NCacheMaxEntries       = 256
-	xadesC14NCacheMaxBytes         = 4 << 20
-	xadesMaxTimestampTokensDefault = 64
+	emuPerPt                              = 12700.0
+	twipsPerPt                            = 20.0
+	halfPtPerPt                           = 2.0
+	opcReadPartMaxInitCap                 = 4 << 20
+	opcMaxEntriesDefault                  = 100000
+	opcMaxPartBytesDefault                = int64(512 << 20)
+	opcMaxTotalBytesDefault               = int64(2 << 30)
+	opcMaxRelsBytesDefault                = int64(128 << 20)
+	opcStreamBombFloorBytes               = int64(2 << 30)
+	opcStreamMaxInflateRatio              = int64(256)
+	xmlStrictAttrLinearLimit              = 16
+	c14nMaxDepth                          = 1024
+	c14nMaxNodesDefault                   = 2000000
+	opcOverlapMinLimitBytes               = int64(4 << 20)
+	opcOverlapLazyEntryThreshold          = 32
+	opcOverlapLazyDecompRatioDiv          = 2
+	opcParallelCompMinEntries             = 4
+	opcParallelCompMinBytes               = 256 << 10
+	opcParallelCompBytesPerWorker         = 64 << 10
+	opcParallelCompMaxWorkers             = 8
+	opcFlateScratchMaxCap                 = 256 << 10
+	asn1MaxOctetDepth                     = 64
+	xmlScannerMaxDepth                    = 4096
+	xmlScannerMaxNSStack                  = 8192
+	xadesC14NCacheMaxEntries              = 256
+	xadesC14NCacheMaxBytes                = 4 << 20
+	xadesMaxTimestampTokensDefault        = 64
 	opcZipSigLFH                   uint32 = 0x04034b50
 	opcZipSigCD                    uint32 = 0x02014b50
 	opcZipSigZIP64EOCD             uint32 = 0x06064b50
@@ -568,9 +568,6 @@ type opcFastZipReader struct {
 	duplicateEntries []string
 	minPhysical      uint64
 	minOverflow      bool
-	stdOnce          sync.Once
-	stdZip           *zip.Reader
-	stdErr           error
 }
 
 // opcFastZipStoreReader 为方法0 Store条目提供零中间SectionReader直接偏移读取与CRC32长度校验流
@@ -644,17 +641,16 @@ type opcOverlapRange struct {
 
 // opcOverlapTracker 并发安全追踪ZIP物理数据区间以检测不同条目引用重叠数据偏移的放大炸弹
 type opcOverlapTracker struct {
-	mu                 sync.Mutex
-	maxEnd             int64
-	seenKeys           map[string]opcOverlapRange
-	overlappedKeys     map[string]bool
-	ranges             []opcOverlapRange
-	detected           bool
-	prescanned         bool
-	prescanDone        chan struct{}
-	pendingFiles       []*zip.File
-	pendingFastZip     *opcFastZipReader
-	pendingRawSize     int64
+	mu             sync.Mutex
+	maxEnd         int64
+	seenKeys       map[string]opcOverlapRange
+	overlappedKeys map[string]bool
+	ranges         []opcOverlapRange
+	detected       bool
+	prescanned     bool
+	prescanDone    chan struct{}
+	pendingFastZip *opcFastZipReader
+	pendingRawSize int64
 }
 
 // opcPackage 表示基于ZIP的只读OPC文档容器
@@ -715,6 +711,8 @@ type opcMediaPending struct {
 	part string
 	ext  string
 	zf   *zip.File
+	fz   *opcFastZipReader
+	fidx int
 }
 
 // opcMediaPool 提供OOXML容器内跨部件复用的媒体路径分配与按内容哈希严格去重池
@@ -1198,8 +1196,8 @@ func signOPCPackageMultiWithOptions(ctx context.Context, r io.ReaderAt, size int
 	hasOriginRel := false
 	if originRel, ok := pkg.firstRelByType("", relTypeDigSigOrigin); ok && !strings.EqualFold(originRel.TargetMode, "External") {
 		if target := pkg.resolveTarget("", originRel.Target); target != "" {
-			if f, fok := pkg.files[target]; fok {
-				originPath = cleanOPCPartPath(f.Name)
+			if orig := pkg.partOriginalName(target); orig != "" && pkg.hasPart(target) {
+				originPath = orig
 			} else {
 				originPath = cleanOPCPartPath(originRel.Target)
 			}
@@ -1248,7 +1246,23 @@ func signOPCPackageMultiWithOptions(ctx context.Context, r io.ReaderAt, size int
 				ct = pkg.contentType(part)
 			}
 		}
-		if zf, ok := pkg.files[norm]; ok && zf != nil {
+		if pkg.fastZip != nil {
+			if fidx, fok := pkg.fastZip.lookup(norm); fok {
+				var zf *zip.File
+				if pkg.files != nil {
+					zf = pkg.files[norm]
+				}
+				ow.addRawFastPart(part, ct, pkg.fastZip, fidx, zf)
+			} else if zf, ok := pkg.files[norm]; ok && zf != nil {
+				ow.addRawZipPart(part, ct, zf)
+			} else {
+				data, rerr := pkg.readPart(part)
+				if rerr != nil {
+					return rerr
+				}
+				ow.addPart(part, ct, data)
+			}
+		} else if zf, ok := pkg.files[norm]; ok && zf != nil {
 			ow.addRawZipPart(part, ct, zf)
 		} else {
 			data, rerr := pkg.readPart(part)
@@ -1267,23 +1281,37 @@ func signOPCPackageMultiWithOptions(ctx context.Context, r io.ReaderAt, size int
 		srcPart  string
 		relsPath string
 		rawFile  *zip.File
+		rawZip   *opcFastZipReader
+		rawIdx   int
 	}
 	relsSourcePaths := make([]string, 0)
 	relsEntriesBySrc := make(map[string]origRelsEntry)
-	for norm, f := range pkg.files {
-		if !strings.HasSuffix(norm, ".rels") || norm == "_rels/.rels" {
+	for _, relsPath := range pkg.allRelsPartPaths() {
+		norm := normalizeOPCPartName(relsPath)
+		if norm == "_rels/.rels" {
 			continue
 		}
-		relsPath := cleanOPCPartPath(f.Name)
 		srcPart, ok := opcSourcePartFromRelsPath(relsPath)
 		if !ok || srcPart == "" {
 			continue
 		}
-		if sf, sok := pkg.files[normalizeOPCPartName(srcPart)]; sok {
-			srcPart = cleanOPCPartPath(sf.Name)
+		if orig := pkg.partOriginalName(srcPart); orig != "" && pkg.hasPart(srcPart) {
+			srcPart = orig
+		}
+		var rf *zip.File
+		if pkg.files != nil {
+			rf = pkg.files[norm]
+		}
+		var rzip *opcFastZipReader
+		ridx := -1
+		if pkg.fastZip != nil {
+			if fidx, fok := pkg.fastZip.lookup(norm); fok {
+				rzip = pkg.fastZip
+				ridx = fidx
+			}
 		}
 		relsSourcePaths = append(relsSourcePaths, srcPart)
-		relsEntriesBySrc[srcPart] = origRelsEntry{srcPart: srcPart, relsPath: relsPath, rawFile: f}
+		relsEntriesBySrc[srcPart] = origRelsEntry{srcPart: srcPart, relsPath: relsPath, rawFile: rf, rawZip: rzip, rawIdx: ridx}
 	}
 	sort.Strings(relsSourcePaths)
 	for _, sp := range relsSourcePaths {
@@ -1297,8 +1325,12 @@ func signOPCPackageMultiWithOptions(ctx context.Context, r io.ReaderAt, size int
 		if len(rels) > 0 {
 			ow.partRels[sp] = append(ow.partRels[sp], rels...)
 		} else if !strings.EqualFold(sp, originPath) {
-			if ent, ok := relsEntriesBySrc[sp]; ok && ent.rawFile != nil {
-				ow.addRawZipPart(ent.relsPath, "", ent.rawFile)
+			if ent, ok := relsEntriesBySrc[sp]; ok {
+				if ent.rawZip != nil && ent.rawIdx >= 0 {
+					ow.addRawFastPart(ent.relsPath, "", ent.rawZip, ent.rawIdx, ent.rawFile)
+				} else if ent.rawFile != nil {
+					ow.addRawZipPart(ent.relsPath, "", ent.rawFile)
+				}
 			}
 		}
 	}
@@ -3003,7 +3035,7 @@ func isSelfSignedRootCert(c *x509.Certificate) bool {
 }
 
 // evalOfflineRevocationEvidenceWithArchive 携带可选归档上限时间评估单个证书的一批CRL与OCSP离线吊销证据并执行同CA同分区新版CRL对称覆盖与Delta CRL校验
-// 入参: ctx 取消上下文, cert 目标证书, issuers 直接合法CA颁发者列表, certPool 辅助证书池, crls CRL列表, ocsps OCSP列表, responderCRLs 用于校验委托响应者、Delta配对与新版CRL覆盖的完整CRL集合, requireResponderRev 无ocsp-nocheck委托响应者是否强制要求CRL确认, at 验证锚点时间, archiveCeiling 归档证据上限时间（零值表示非归档实时校验）, maxAge 最大允许年龄
+// 入参: ctx 取消上下文, cert 目标证书, issuers 直接合法CA颁发者列表, certPool 辅助证书池, crls CRL列表, ocsps OCSP列表, responderCRLs 用于校验委托响应者、Delta配对与新版CRL覆盖的完整CRL集合, requireResponderRev 无ocsp-nocheck委托响应者是否强制要求CRL确认, at 验证锚点时间, archiveCeiling 归档证据上限时间（零值表示非归档实时校验）, maxAge 最大允许有效时长
 // 返回: bool 是否存在有效good证据, error 首个匹配但校验失败或损坏错误, error 明确吊销错误
 func evalOfflineRevocationEvidenceWithArchive(ctx context.Context, cert *x509.Certificate, issuers []*x509.Certificate, certPool []*x509.Certificate, crls [][]byte, ocsps [][]byte, responderCRLs [][]byte, requireResponderRev bool, at, archiveCeiling time.Time, maxAge time.Duration) (bool, error, error) {
 	hasGood, hardErr, deltaErr, revErr := evalOfflineCRLBatchForIssuers(ctx, cert, issuers, crls, responderCRLs, at, archiveCeiling, maxAge)
@@ -3066,7 +3098,7 @@ func evalOfflineRevocationEvidenceWithArchive(ctx context.Context, cert *x509.Ce
 }
 
 // NewOfflineRevocationVerifier 构造可复用的RFC 5280 CRL与RFC 6960 OCSP离线吊销校验回调（覆盖叶证书与中间CA整链）
-// 入参: opts 离线吊销校验配置（包含显式CRL/OCSP、辅助证书、锚点时间、最大年龄与强制要求标志）
+// 入参: opts 离线吊销校验配置（包含显式CRL/OCSP、辅助证书、锚点时间、最大有效时长与强制要求标志）
 // 返回: RevocationCheckFunc 符合DigitalSignatureVerifyOptions.VerifyRevocation签名的校验回调
 func NewOfflineRevocationVerifier(opts OfflineRevocationOptions) RevocationCheckFunc {
 	if opts.MaxAge < 0 {
@@ -3259,7 +3291,7 @@ func NewOfflineRevocationVerifier(opts OfflineRevocationOptions) RevocationCheck
 }
 
 // offlineRevocationFreshArchive 校验吊销证据时间窗口并支持XAdES-XL/A归档证据（thisUpdate晚于历史时间戳at但不晚于archiveCeiling）
-// 入参: thisUpdate 生效时间, nextUpdate 下次更新时间, at 验证锚点时间, archiveCeiling 归档证据上限时间（零值表示非归档实时校验）, maxAge 最大允许年龄
+// 入参: thisUpdate 生效时间, nextUpdate 下次更新时间, at 验证锚点时间, archiveCeiling 归档证据上限时间（零值表示非归档实时校验）, maxAge 最大允许有效时长
 // 返回: bool 证据是否处于新鲜或合法归档有效窗口内
 func offlineRevocationFreshArchive(thisUpdate, nextUpdate, at, archiveCeiling time.Time, maxAge time.Duration) bool {
 	if thisUpdate.IsZero() || maxAge < 0 {
@@ -3831,7 +3863,7 @@ func evalOfflineCRLFallbackMeta(raw []byte, cert, issuer *x509.Certificate, orig
 }
 
 // evalOfflineCRLDetail 解析并校验单份完整CRL或Delta CRL的签名、扩展、分区匹配、新鲜度与目标证书吊销条目
-// 入参: raw CRL原始DER字节, cert 目标证书, issuer 直接CA颁发者证书, at 验证锚点时间, archiveCeiling 归档证据上限时间, maxAge 最大允许年龄
+// 入参: raw CRL原始DER字节, cert 目标证书, issuer 直接CA颁发者证书, at 验证锚点时间, archiveCeiling 归档证据上限时间, maxAge 最大允许有效时长
 // 返回: offlineCRLResult 结构化CRL校验结果
 func evalOfflineCRLDetail(raw []byte, cert, issuer *x509.Certificate, at, archiveCeiling time.Time, maxAge time.Duration) offlineCRLResult {
 	crl, err := x509.ParseRevocationList(raw)
@@ -4127,7 +4159,7 @@ func offlineHoldReleasedByDelta(holdRes offlineCRLResult, allRes []offlineCRLRes
 }
 
 // evalOfflineCRLBatchForIssuers 按同颁发者同分区范围统一评估一批CRL、执行Delta CRL吊销拦截/Base组合与新版CRL对称覆盖校验
-// 入参: ctx 取消上下文, cert 目标证书, issuers 直接CA颁发者列表, batchCRLs 当前批次待评估CRL列表, allCRLs 全部可用参考CRL集合, at 验证锚点时间, archiveCeiling 归档证据上限时间, maxAge 最大允许年龄
+// 入参: ctx 取消上下文, cert 目标证书, issuers 直接CA颁发者列表, batchCRLs 当前批次待评估CRL列表, allCRLs 全部可用参考CRL集合, at 验证锚点时间, archiveCeiling 归档证据上限时间, maxAge 最大允许有效时长
 // 返回: bool 是否存在有效未吊销CRL证据, error 硬失败错误, error 孤立不完整Delta CRL错误, error 明确吊销或取消错误
 func evalOfflineCRLBatchForIssuers(ctx context.Context, cert *x509.Certificate, issuers []*x509.Certificate, batchCRLs, allCRLs [][]byte, at, archiveCeiling time.Time, maxAge time.Duration) (bool, error, error, error) {
 	upperBound := at
@@ -4293,7 +4325,7 @@ func evalOfflineCRLBatchForIssuers(ctx context.Context, cert *x509.Certificate, 
 }
 
 // verifyOfflineCRLAt 携带可选归档上限时间按RFC 5280校验单份完整或Delta直接CRL的签名、扩展、分区匹配、新鲜度与目标证书吊销状态
-// 入参: raw CRL原始DER字节, cert 目标证书, issuer 直接CA颁发者证书, at 验证锚点时间, archiveCeiling 归档证据上限时间, maxAge 最大允许年龄
+// 入参: raw CRL原始DER字节, cert 目标证书, issuer 直接CA颁发者证书, at 验证锚点时间, archiveCeiling 归档证据上限时间, maxAge 最大允许有效时长
 // 返回: string 状态("good"/"revoked"/"skip"), error 校验失败错误
 func verifyOfflineCRLAt(raw []byte, cert, issuer *x509.Certificate, at, archiveCeiling time.Time, maxAge time.Duration) (string, error) {
 	res := evalOfflineCRLDetail(raw, cert, issuer, at, archiveCeiling, maxAge)
@@ -4478,7 +4510,7 @@ func crlVersionNewer(tA time.Time, nA *big.Int, tB time.Time, nB *big.Int) bool 
 }
 
 // verifyOfflineOCSPAt 携带可选归档上限时间按RFC 6960校验OCSP响应并遍历全部同Subject候选响应者证书
-// 入参: raw OCSPResponse DER字节, cert 目标证书, issuer 直接CA颁发者证书, extraCerts 附加证书池, responderCRLs 用于核查委托响应者的离线CRL列表, requireResponderRev 无ocsp-nocheck委托响应者是否强制要求CRL确认, at 验证锚点时间, archiveCeiling 归档证据上限时间, maxAge 最大允许年龄
+// 入参: raw OCSPResponse DER字节, cert 目标证书, issuer 直接CA颁发者证书, extraCerts 附加证书池, responderCRLs 用于核查委托响应者的离线CRL列表, requireResponderRev 无ocsp-nocheck委托响应者是否强制要求CRL确认, at 验证锚点时间, archiveCeiling 归档证据上限时间, maxAge 最大允许有效时长
 // 返回: string 状态("good"/"revoked"/"unknown"/"skip"), error 校验失败错误
 func verifyOfflineOCSPAt(raw []byte, cert, issuer *x509.Certificate, extraCerts []*x509.Certificate, responderCRLs [][]byte, requireResponderRev bool, at, archiveCeiling time.Time, maxAge time.Duration) (string, error) {
 	var outer struct {
@@ -6019,12 +6051,26 @@ func verifyCMSSignerInfo(siBytes, tstInfoDER []byte, tsaCerts []*x509.Certificat
 	if err != nil || len(sigBytes) == 0 {
 		return false
 	}
-	candidates := findCMSSignerCerts(sid, tsaCerts)
-	if len(candidates) == 0 && len(extraCerts) > 0 {
-		candidates = findCMSSignerCerts(sid, extraCerts)
+	var candidates []*x509.Certificate
+	seenCand := make(map[string]bool)
+	appendCands := func(pool []*x509.Certificate) {
+		for _, c := range findCMSSignerCerts(sid, pool) {
+			if c == nil || len(c.Raw) == 0 {
+				continue
+			}
+			key := string(c.Raw)
+			if !seenCand[key] {
+				seenCand[key] = true
+				candidates = append(candidates, c)
+			}
+		}
 	}
-	if len(candidates) == 0 && opts != nil && opts.Intermediates != nil {
-		candidates = findCMSSignerCerts(sid, extractCertsFromCertPool(opts.Intermediates))
+	appendCands(tsaCerts)
+	if len(extraCerts) > 0 {
+		appendCands(extraCerts)
+	}
+	if opts != nil && opts.Intermediates != nil {
+		appendCands(extractCertsFromCertPool(opts.Intermediates))
 	}
 	if len(candidates) == 0 {
 		return false
@@ -6871,6 +6917,9 @@ func newOPCFastZipReader(r io.ReaderAt, size int64, maxEntries int) (*opcFastZip
 				}
 			}
 		}
+		if isOPCFastZipDirRecord(rawNameBytes, creatorVer, extAttrs) {
+			continue
+		}
 		norm := normalizeOPCPartName(rawNameStr)
 		canon := canonicalOPCPartKey(rawNameStr)
 		key := canon
@@ -6904,7 +6953,7 @@ func newOPCFastZipReader(r io.ReaderAt, size int64, maxEntries int) (*opcFastZip
 			uncompSize: uncompSize,
 			lfhOffset:  lfhOffset,
 			hash:       h,
-			isDir:      isOPCFastZipDirRecord(rawNameBytes, creatorVer, extAttrs),
+			isDir:      false,
 		})
 		if key != "" {
 			if norm != "" {
@@ -7022,10 +7071,10 @@ func opcCanCopyFastEntry(fz *opcFastZipReader, idx int, dstName string, targetLe
 	}
 }
 
-// buildOPCPackageFromFastZip 基于自研高速只读ZIP读取器组装完整安全限额与重叠追踪器
-// 入参: fz 高速只读ZIP读取器, size 归档物理字节总长度, limits 容器安全限额配置, attachStdFiles 是否附带标准zip.File兼容映射
-// 返回: *opcPackage 只读OPC容器实例, error 兼容视图构建错误
-func buildOPCPackageFromFastZip(fz *opcFastZipReader, size int64, limits ContainerLimits, attachStdFiles bool) (*opcPackage, error) {
+// buildOPCPackageFromFastZip 基于自研高速只读ZIP读取器组装完整安全限额与惰性重叠追踪器
+// 入参: fz 高速只读ZIP读取器, size 归档物理字节总长度, limits 容器安全限额配置
+// 返回: *opcPackage 只读OPC容器实例
+func buildOPCPackageFromFastZip(fz *opcFastZipReader, size int64, limits ContainerLimits) *opcPackage {
 	maxPart := resolveContainerLimit(limits.MaxPartBytes, opcMaxPartBytes)
 	maxRels := resolveContainerLimit(limits.MaxRelsBytes, opcMaxRelsBytes)
 	maxTotal := resolveContainerLimit(limits.MaxTotalBytes, opcMaxTotalBytes)
@@ -7046,28 +7095,8 @@ func buildOPCPackageFromFastZip(fz *opcFastZipReader, size int64, limits Contain
 	}
 	streamTotalLimit := resolveStreamCopyTotalLimit(uint64(max(size, int64(0))), size, true, false, maxStream)
 	overlapLimit := resolveOverlapLimit(size, streamTotalLimit, maxStream)
-	var files map[string]*zip.File
-	if attachStdFiles {
-		zr, err := fz.stdZipReader()
-		if err != nil {
-			return nil, err
-		}
-		files = make(map[string]*zip.File, len(zr.File))
-		for _, f := range zr.File {
-			norm := normalizeOPCPartName(f.Name)
-			canon := canonicalOPCPartKey(f.Name)
-			key := canon
-			if key == "" {
-				key = norm
-			}
-			if key != "" {
-				files[key] = f
-			}
-		}
-	}
 	pkg := &opcPackage{
 		fastZip:             fz,
-		files:               files,
 		rawSize:             size,
 		hasExplicitMaxTotal: limits.MaxTotalBytes > 0,
 		duplicateEntries:    fz.duplicateEntries,
@@ -7102,24 +7131,7 @@ func buildOPCPackageFromFastZip(fz *opcFastZipReader, size int64, limits Contain
 	} else {
 		pkg.overlapDet.armLazyFast(fz, size)
 	}
-	return pkg, nil
-}
-
-// openOPCFastWithLimits 纯自研零反射高速只读ZIP容器打开入口（不构建标准archive/zip.Reader）
-// 入参: r 随机读取器, size 输入字节总长度, limits 容器安全限额配置
-// 返回: *opcPackage 只读OPC容器实例, error 打开或校验错误
-func openOPCFastWithLimits(r io.ReaderAt, size int64, limits ContainerLimits) (*opcPackage, error) {
-	maxEntries := opcMaxEntries
-	if limits.MaxEntries < 0 {
-		maxEntries = 0
-	} else if limits.MaxEntries > 0 {
-		maxEntries = limits.MaxEntries
-	}
-	fz, err := newOPCFastZipReader(r, size, maxEntries)
-	if err != nil {
-		return nil, err
-	}
-	return buildOPCPackageFromFastZip(fz, size, limits, false)
+	return pkg
 }
 
 // openOPC 打开只读OPC ZIP容器、校验默认条目上限并启用零反射高速只读ZIP引擎与池化DEFLATE解压器
@@ -7129,7 +7141,7 @@ func openOPC(r io.ReaderAt, size int64) (*opcPackage, error) {
 	return openOPCWithLimits(r, size, ContainerLimits{})
 }
 
-// openOPCWithLimits 携带自定义安全限额通过自研高速只读ZIP引擎打开OPC容器，拒绝Zip Slip路径遍历、记录重复/大小写冲突、启用三路解压限额防护并附带标准zip.File映射以兼容常规ZIP读取路径
+// openOPCWithLimits 携带自定义安全限额直接通过自研高速只读ZIP引擎打开OPC容器，拒绝Zip Slip路径遍历、记录重复/大小写冲突并启用三路解压限额与惰性重叠防护
 // 入参: r 随机读取器, size 输入字节总长度, limits 容器安全限额配置
 // 返回: *opcPackage 只读OPC容器实例, error 打开或解析错误
 func openOPCWithLimits(r io.ReaderAt, size int64, limits ContainerLimits) (*opcPackage, error) {
@@ -7143,7 +7155,111 @@ func openOPCWithLimits(r io.ReaderAt, size int64, limits ContainerLimits) (*opcP
 	if err != nil {
 		return nil, err
 	}
-	return buildOPCPackageFromFastZip(fz, size, limits, true)
+	return buildOPCPackageFromFastZip(fz, size, limits), nil
+}
+
+// opcSnapshotPackage 基于零解压原始条目直拷构造脱离底层文件句柄的独立纯内存只读opcPackage快照
+// 入参: src 源只读OPC容器包
+// 返回: *opcPackage 独立内存只读OPC容器包，失败返回nil
+func opcSnapshotPackage(src *opcPackage) *opcPackage {
+	if src == nil || (src.fastZip == nil && len(src.files) == 0) {
+		return nil
+	}
+	if src.fastZip != nil && src.files == nil {
+		type fastItem struct {
+			key  string
+			idx  int
+			name string
+		}
+		items := make([]fastItem, 0, len(src.fastZip.entries))
+		var totalComp uint64
+		for _, slot := range src.fastZip.slots {
+			if slot == 0 {
+				continue
+			}
+			fidx := int(slot - 1)
+			e := src.fastZip.entries[fidx]
+			if e.isDir {
+				continue
+			}
+			items = append(items, fastItem{key: src.fastZip.key(fidx), idx: fidx, name: src.fastZip.rawName(fidx)})
+			totalComp += e.compSize
+		}
+		if len(items) == 0 {
+			return nil
+		}
+		sort.Slice(items, func(i, j int) bool { return items[i].key < items[j].key })
+		var buf bytes.Buffer
+		if totalComp <= 64<<20 {
+			buf.Grow(int(totalComp) + len(items)*128 + 1024)
+		}
+		zw := zip.NewWriter(&buf)
+		for _, it := range items {
+			if err := src.fastZip.copyEntryRawToZip(zw, it.idx, it.name); err != nil {
+				_ = zw.Close()
+				return nil
+			}
+		}
+		if err := zw.Close(); err != nil {
+			return nil
+		}
+		raw := buf.Bytes()
+		snap, err := openOPC(bytes.NewReader(raw), int64(len(raw)))
+		if err != nil {
+			return nil
+		}
+		snap.warning = src.warning
+		snap.strict = src.strict
+		snap.rawMaxEntries = src.rawMaxEntries
+		snap.rawMaxPartBytes = src.rawMaxPartBytes
+		snap.maxPartBytes = src.maxPartBytes
+		snap.maxTotalBytes = src.maxTotalBytes
+		snap.maxStreamBytes = src.maxStreamBytes
+		snap.maxRelsBytes = src.maxRelsBytes
+		snap.maxDepth = src.maxDepth
+		return snap
+	}
+	keys := make([]string, 0, len(src.files))
+	var totalComp uint64
+	for k, f := range src.files {
+		if f != nil && !f.FileInfo().IsDir() {
+			keys = append(keys, k)
+			totalComp += f.CompressedSize64
+		}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	sort.Strings(keys)
+	var buf bytes.Buffer
+	if totalComp <= 64<<20 {
+		buf.Grow(int(totalComp) + len(keys)*128 + 1024)
+	}
+	zw := zip.NewWriter(&buf)
+	for _, k := range keys {
+		if err := zw.Copy(src.files[k]); err != nil {
+			_ = zw.Close()
+			return nil
+		}
+	}
+	if err := zw.Close(); err != nil {
+		return nil
+	}
+	raw := buf.Bytes()
+	snap, err := openOPC(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		return nil
+	}
+	snap.warning = src.warning
+	snap.strict = src.strict
+	snap.rawMaxEntries = src.rawMaxEntries
+	snap.rawMaxPartBytes = src.rawMaxPartBytes
+	snap.maxPartBytes = src.maxPartBytes
+	snap.maxTotalBytes = src.maxTotalBytes
+	snap.maxStreamBytes = src.maxStreamBytes
+	snap.maxRelsBytes = src.maxRelsBytes
+	snap.maxDepth = src.maxDepth
+	return snap
 }
 
 // newOPCLimitedReadCloser 构造带单部件与跨独特部件峰值解压安全上限保护的只读流封装
@@ -7866,7 +7982,7 @@ func isOPCEscapingPath(raw string) bool {
 	return false
 }
 
-// resolveOPCRelTargetPath 相对源部件路径解析非外部OPC关系目标并返回规范化小写路径（逃逸包根返回空串）
+// resolveOPCRelTargetPath 相对源部件路径解析非外部OPC关系目标，支持同文档#锚点与URI百分号解码并返回规范化小写路径（逃逸包根返回空串）
 // 入参: sourcePart 源部件路径（空串表示包根）, target 相对或绝对目标路径
 // 返回: string 规范化小写目标部件路径，非法或逃逸返回空串
 func resolveOPCRelTargetPath(sourcePart, target string) string {
@@ -7876,12 +7992,24 @@ func resolveOPCRelTargetPath(sourcePart, target string) string {
 	if strings.IndexByte(target, 0) >= 0 {
 		return ""
 	}
+	if target[0] == '#' {
+		if sourcePart == "" {
+			return ""
+		}
+		if canon := canonicalOPCPartKey(sourcePart); canon != "" {
+			return canon
+		}
+		return normalizeOPCPartName(sourcePart)
+	}
 	if strings.ContainsRune(target, '\\') {
 		target = strings.ReplaceAll(target, "\\", "/")
 	}
 	joined := target
 	if target[0] != '/' {
-		cleanSrc := cleanOPCPartPath(sourcePart)
+		cleanSrc := cleanOPCCanonPartPath(sourcePart)
+		if cleanSrc == "" {
+			cleanSrc = cleanOPCPartPath(sourcePart)
+		}
 		if cleanSrc != "" {
 			dir := path.Dir(cleanSrc)
 			if dir != "." && dir != "/" {
@@ -7892,7 +8020,7 @@ func resolveOPCRelTargetPath(sourcePart, target string) string {
 	if isOPCEscapingPath(joined) {
 		return ""
 	}
-	return normalizeOPCPartName(joined)
+	return canonicalOPCPartKey(joined)
 }
 
 // normalizeOPCPartName 将OPC部件路径归一化为小写正斜杠且无前导斜杠格式
@@ -10572,6 +10700,12 @@ func applySensitivityLabelsToOPCWriter(ow *opcWriter, labels []SensitivityLabel)
 			var raw []byte
 			if len(pt.data) > 0 {
 				raw = pt.data
+			} else if pt.hasFastRaw() {
+				b, err := pt.rawZip.readEntryBytesBounded(pt.rawIdx, 0, lookupNorm, partLimit, totalTracker, nil, nil, nil, nil)
+				if err != nil {
+					return err
+				}
+				raw = b
 			} else if pt.rawFile != nil {
 				b, err := readOPCZipFileBounded(pt.rawFile, lookupNorm, partLimit, totalTracker, nil)
 				if err != nil {
@@ -10618,7 +10752,13 @@ func applySensitivityLabelsToOPCWriter(ow *opcWriter, labels []SensitivityLabel)
 			continue
 		}
 		raw := pt.data
-		if len(raw) == 0 && pt.rawFile != nil {
+		if len(raw) == 0 && pt.hasFastRaw() {
+			b, err := pt.rawZip.readEntryBytesBounded(pt.rawIdx, 0, normalizeOPCPartName(pt.name), partLimit, totalTracker, nil, nil, nil, nil)
+			if err != nil {
+				return err
+			}
+			raw = b
+		} else if len(raw) == 0 && pt.rawFile != nil {
 			b, err := readOPCZipFileBounded(pt.rawFile, normalizeOPCPartName(pt.name), partLimit, totalTracker, nil)
 			if err != nil {
 				return err
@@ -13435,15 +13575,6 @@ func decodeBase64Flexible(s string) ([]byte, error) {
 	return base64.StdEncoding.DecodeString(cleaned)
 }
 
-// fileCount 返回高速只读ZIP容器内的条目总数
-// 返回: int 条目总数
-func (r *opcFastZipReader) fileCount() int {
-	if r == nil {
-		return 0
-	}
-	return len(r.entries)
-}
-
 // rawName 返回指定条目下标在中央目录中的原始文件名视图（零分配）
 // 入参: idx 条目下标
 // 返回: string 原始ZIP条目文件名
@@ -13646,18 +13777,6 @@ func (r *opcFastZipReader) readSmallEntryRaw(idx int, buf []byte) ([]byte, []byt
 	return out, buf, true, nil
 }
 
-// openRaw 返回条目原始压缩数据体的零拷贝区间读取流
-// 入参: idx 条目下标
-// 返回: io.Reader 原始压缩数据流, error 读取或格式错误
-func (r *opcFastZipReader) openRaw(idx int) (io.Reader, error) {
-	off, err := r.dataOffset(idx)
-	if err != nil {
-		return nil, err
-	}
-	e := r.entries[idx]
-	return io.NewSectionReader(r.r, off, int64(e.compSize)), nil
-}
-
 // open 打开条目高速只读解压流，Store走零SectionReader直接偏移读取，Deflate复用gfxgo池化解压器
 // 入参: idx 条目下标, uncompOverride 可选未压缩长度覆盖值（0沿用条目元数据）
 // 返回: io.ReadCloser 解压流, error 打开或算法不支持错误
@@ -13708,8 +13827,14 @@ func (r *opcFastZipReader) copyEntryRawToZip(zw *zip.Writer, idx int, dstName st
 	if opcNeedsZIPUTF8Flag(dstName) {
 		flags |= 0x800
 	}
+	ver := uint16(20)
+	if e.compSize >= opcZipUint32Max || e.uncompSize >= opcZipUint32Max {
+		ver = 45
+	}
 	fh := &zip.FileHeader{
 		Name:               dstName,
+		CreatorVersion:     ver,
+		ReaderVersion:      ver,
 		Method:             e.method,
 		Flags:              flags,
 		ModifiedTime:       e.modTime,
@@ -13778,26 +13903,6 @@ func (r *opcFastZipReader) copyEntryRawToZip(zw *zip.Writer, idx int, dstName st
 		rem -= int64(chunkLen)
 	}
 	return nil
-}
-
-// stdZipReader 并发安全按需构建标准archive/zip.Reader供外部未重构路径兼容复用
-// 返回: *zip.Reader 标准ZIP阅读器, error 打开错误
-func (r *opcFastZipReader) stdZipReader() (*zip.Reader, error) {
-	if r == nil {
-		return nil, zip.ErrFormat
-	}
-	r.stdOnce.Do(func() {
-		zr, err := zip.NewReader(r.r, r.size)
-		if err != nil {
-			r.stdErr = err
-			return
-		}
-		zr.RegisterDecompressor(zip.Deflate, func(rc io.Reader) io.ReadCloser {
-			return &pooledFlateReadCloser{fr: gfxgo.AcquireFlateReader(rc)}
-		})
-		r.stdZip = zr
-	})
-	return r.stdZip, r.stdErr
 }
 
 // readEntryBytesBounded 按单部件、三路跨独特部件峰值与可选惰性重叠触发器零中间流高速读取条目完整内容
@@ -14444,21 +14549,6 @@ func (c *xadesValueDigestCache) ensure(ctx context.Context, hashID crypto.Hash, 
 	return digests, bucket, nil
 }
 
-// armLazy 登记待按需触发全量物理区间扫描的ZIP条目切片而不立即执行DataOffset随机读
-// 入参: files ZIP条目列表, rawSize 底层ZIP物理总字节数
-func (t *opcOverlapTracker) armLazy(files []*zip.File, rawSize int64) {
-	if t == nil {
-		return
-	}
-	t.mu.Lock()
-	t.pendingFiles = files
-	t.pendingFastZip = nil
-	t.pendingRawSize = rawSize
-	t.prescanned = len(files) == 0
-	t.prescanDone = nil
-	t.mu.Unlock()
-}
-
 // armLazyFast 登记待按需触发全量物理区间扫描的高速只读ZIP容器而不立即执行LFH随机读
 // 入参: fz 高速只读ZIP读取器, rawSize 底层ZIP物理总字节数
 func (t *opcOverlapTracker) armLazyFast(fz *opcFastZipReader, rawSize int64) {
@@ -14467,7 +14557,6 @@ func (t *opcOverlapTracker) armLazyFast(fz *opcFastZipReader, rawSize int64) {
 	}
 	t.mu.Lock()
 	t.pendingFastZip = fz
-	t.pendingFiles = nil
 	t.pendingRawSize = rawSize
 	t.prescanned = fz == nil || len(fz.entries) == 0
 	t.prescanDone = nil
@@ -14492,9 +14581,8 @@ func (t *opcOverlapTracker) ensurePrescan() {
 		return
 	}
 	t.mu.Lock()
-	if t.prescanned || (t.pendingFastZip == nil && len(t.pendingFiles) == 0) {
+	if t.prescanned || t.pendingFastZip == nil {
 		t.prescanned = true
-		t.pendingFiles = nil
 		t.pendingFastZip = nil
 		t.mu.Unlock()
 		return
@@ -14507,7 +14595,6 @@ func (t *opcOverlapTracker) ensurePrescan() {
 	done := make(chan struct{})
 	t.prescanDone = done
 	fz := t.pendingFastZip
-	files := t.pendingFiles
 	rawSize := t.pendingRawSize
 	t.mu.Unlock()
 	defer func() {
@@ -14516,11 +14603,7 @@ func (t *opcOverlapTracker) ensurePrescan() {
 		t.mu.Unlock()
 		close(done)
 	}()
-	if fz != nil {
-		t.prescanFast(fz, rawSize)
-		return
-	}
-	t.prescan(files, rawSize)
+	t.prescanFast(fz, rawSize)
 }
 
 // checkForReadFast 在高速只读ZIP部件读取前执行增量record并在规模或累计解压接近阈值时触发全量prescan
@@ -14539,7 +14622,7 @@ func (t *opcOverlapTracker) checkForReadFast(partKey string, fz *opcFastZipReade
 	e := fz.entries[idx]
 	t.mu.Lock()
 	needPrescan := false
-	if !t.prescanned && (t.pendingFastZip != nil || len(t.pendingFiles) > 0) {
+	if !t.prescanned && t.pendingFastZip != nil {
 		if len(t.seenKeys) >= opcOverlapLazyEntryThreshold {
 			needPrescan = true
 		} else if overlapLimit > 0 {
@@ -14570,7 +14653,6 @@ func (t *opcOverlapTracker) prescanFast(fz *opcFastZipReader, rawSize int64) {
 		t.mu.Lock()
 		t.prescanned = true
 		t.pendingFastZip = nil
-		t.pendingFiles = nil
 		t.mu.Unlock()
 		return
 	}
@@ -14646,7 +14728,6 @@ func (t *opcOverlapTracker) prescanFast(fz *opcFastZipReader, rawSize int64) {
 	t.maxEnd = maxEnd
 	t.prescanned = true
 	t.pendingFastZip = nil
-	t.pendingFiles = nil
 }
 
 // recordFast 登记单个高速只读ZIP条目的物理数据偏移区间并检测重叠放大攻击
@@ -14717,7 +14798,7 @@ func (t *opcOverlapTracker) checkForRead(partKey string, f *zip.File, rawSize in
 	}
 	t.mu.Lock()
 	needPrescan := false
-	if !t.prescanned && (t.pendingFastZip != nil || len(t.pendingFiles) > 0) {
+	if !t.prescanned && t.pendingFastZip != nil {
 		if len(t.seenKeys) >= opcOverlapLazyEntryThreshold {
 			needPrescan = true
 		} else if overlapLimit > 0 {
@@ -14736,95 +14817,6 @@ func (t *opcOverlapTracker) checkForRead(partKey string, f *zip.File, rawSize in
 		return t.isOverlapped(partKey)
 	}
 	return false
-}
-
-// prescan 一次性扫描全部ZIP条目物理压缩数据区间并构建重叠条目集合
-// 入参: files ZIP条目列表, rawSize 底层ZIP物理总字节数
-func (t *opcOverlapTracker) prescan(files []*zip.File, rawSize int64) {
-	if t == nil {
-		return
-	}
-	if len(files) == 0 {
-		t.mu.Lock()
-		t.prescanned = true
-		t.pendingFiles = nil
-		t.mu.Unlock()
-		return
-	}
-	type scanEntry struct {
-		partKey string
-		start   int64
-		end     int64
-		zf      *zip.File
-	}
-	items := make([]scanEntry, 0, len(files))
-	for _, f := range files {
-		if f == nil || f.FileInfo().IsDir() {
-			continue
-		}
-		off, err := f.DataOffset()
-		if err != nil || off < 0 {
-			continue
-		}
-		span := f.CompressedSize64
-		if rawSize > 0 && span > uint64(rawSize) {
-			span = uint64(rawSize)
-		}
-		if span == 0 {
-			span = 1
-		}
-		end := int64(math.MaxInt64)
-		if span <= uint64(math.MaxInt64-off) {
-			end = off + int64(span)
-		}
-		key := canonicalOPCPartKey(f.Name)
-		if key == "" {
-			key = normalizeOPCPartName(f.Name)
-		}
-		items = append(items, scanEntry{partKey: key, start: off, end: end, zf: f})
-	}
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].start != items[j].start {
-			return items[i].start < items[j].start
-		}
-		return items[i].end > items[j].end
-	})
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.prescanned {
-		return
-	}
-	t.seenKeys = make(map[string]opcOverlapRange, len(items))
-	t.ranges = make([]opcOverlapRange, 0, len(items))
-	var maxEnd int64
-	var maxItem *scanEntry
-	for i := range items {
-		it := &items[i]
-		rng := opcOverlapRange{partKey: it.partKey, start: it.start, end: it.end}
-		if maxItem != nil && it.start < maxEnd && (it.partKey != maxItem.partKey || it.zf != maxItem.zf) {
-			t.detected = true
-			if t.overlappedKeys == nil {
-				t.overlappedKeys = make(map[string]bool)
-			}
-			if maxItem.partKey != "" {
-				t.overlappedKeys[maxItem.partKey] = true
-			}
-			if it.partKey != "" {
-				t.overlappedKeys[it.partKey] = true
-			}
-		}
-		if it.end > maxEnd {
-			maxEnd = it.end
-			maxItem = it
-		}
-		if it.partKey != "" {
-			t.seenKeys[it.partKey] = rng
-		}
-		t.ranges = append(t.ranges, rng)
-	}
-	t.maxEnd = maxEnd
-	t.prescanned = true
-	t.pendingFiles = nil
 }
 
 // isOverlapped 判断指定部件或当前OPC包是否已命中预扫描物理压缩数据重叠集合
@@ -15082,7 +15074,7 @@ func (p *opcPackage) hasPart(name string) bool {
 	return ok
 }
 
-// partNames 返回OPC容器内去重排序后的全部部件路径列表
+// partNames 返回OPC容器内去重排序后的全部非目录部件路径列表
 // 返回: []string 排序后的部件路径列表
 func (p *opcPackage) partNames() []string {
 	if p == nil {
@@ -15094,7 +15086,15 @@ func (p *opcPackage) partNames() []string {
 			if slot == 0 {
 				continue
 			}
-			if cleaned := cleanOPCCanonPartPath(p.fastZip.rawName(int(slot - 1))); cleaned != "" {
+			fidx := int(slot - 1)
+			if p.fastZip.entries[fidx].isDir {
+				continue
+			}
+			raw := p.fastZip.rawName(fidx)
+			if strings.HasSuffix(raw, "/") || strings.HasSuffix(raw, "\\") {
+				continue
+			}
+			if cleaned := cleanOPCCanonPartPath(raw); cleaned != "" {
 				names = append(names, cleaned)
 			}
 		}
@@ -15103,6 +15103,9 @@ func (p *opcPackage) partNames() []string {
 	}
 	names := make([]string, 0, len(p.files))
 	for _, f := range p.files {
+		if f == nil || f.FileInfo().IsDir() || strings.HasSuffix(f.Name, "/") || strings.HasSuffix(f.Name, "\\") {
+			continue
+		}
 		if cleaned := cleanOPCCanonPartPath(f.Name); cleaned != "" {
 			names = append(names, cleaned)
 		}
@@ -15111,7 +15114,22 @@ func (p *opcPackage) partNames() []string {
 	return names
 }
 
-// listParts 返回排好序的全部非[Content_Types].xml、非.rels部件路径列表
+// allRelsPartPaths 返回OPC容器内去重排序后的全部.rels关系部件路径列表
+// 返回: []string 排序后的关系部件路径列表
+func (p *opcPackage) allRelsPartPaths() []string {
+	if p == nil {
+		return nil
+	}
+	var out []string
+	for _, name := range p.partNames() {
+		if strings.HasSuffix(strings.ToLower(name), ".rels") {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// listParts 返回排好序的全部非目录、非[Content_Types].xml、非.rels业务部件路径列表
 // 返回: []string 过滤并排序后的业务部件路径列表
 func (p *opcPackage) listParts() []string {
 	if p == nil {
@@ -15123,7 +15141,15 @@ func (p *opcPackage) listParts() []string {
 			if slot == 0 {
 				continue
 			}
-			cleaned := cleanOPCCanonPartPath(p.fastZip.rawName(int(slot - 1)))
+			fidx := int(slot - 1)
+			if p.fastZip.entries[fidx].isDir {
+				continue
+			}
+			raw := p.fastZip.rawName(fidx)
+			if strings.HasSuffix(raw, "/") || strings.HasSuffix(raw, "\\") {
+				continue
+			}
+			cleaned := cleanOPCCanonPartPath(raw)
 			if cleaned == "" {
 				continue
 			}
@@ -15138,6 +15164,9 @@ func (p *opcPackage) listParts() []string {
 	}
 	names := make([]string, 0, len(p.files))
 	for _, f := range p.files {
+		if f == nil || f.FileInfo().IsDir() || strings.HasSuffix(f.Name, "/") || strings.HasSuffix(f.Name, "\\") {
+			continue
+		}
 		cleaned := cleanOPCCanonPartPath(f.Name)
 		if cleaned == "" {
 			continue
@@ -15497,7 +15526,10 @@ func (p *opcPackage) ensureContentTypes() {
 			}
 			if sc.isLocal("Override") {
 				rawPN := sc.attrValue("PartName")
-				pn := normalizeOPCPartName(rawPN)
+				pn := canonicalOPCPartKey(rawPN)
+				if pn == "" {
+					pn = normalizeOPCPartName(rawPN)
+				}
 				if key, ok := p.resolvePartKey(rawPN); ok {
 					pn = key
 				}
@@ -15524,12 +15556,20 @@ func (p *opcPackage) ensureContentTypes() {
 // 返回: string MIME内容类型
 func (p *opcPackage) contentType(part string) string {
 	p.ensureContentTypes()
-	norm := normalizeOPCPartName(part)
+	norm := canonicalOPCPartKey(part)
+	if norm == "" {
+		norm = normalizeOPCPartName(part)
+	}
 	if key, ok := p.resolvePartKey(part); ok {
 		norm = key
 	}
 	if ct, ok := p.contentTypes[norm]; ok {
 		return ct
+	}
+	if rawNorm := normalizeOPCPartName(part); rawNorm != norm {
+		if ct, ok := p.contentTypes[rawNorm]; ok {
+			return ct
+		}
 	}
 	ext := strings.TrimPrefix(path.Ext(norm), ".")
 	return p.defaultTypes[ext]
@@ -15881,9 +15921,11 @@ func (p *opcPackage) relsFor(part string) (map[string]opcRel, error) {
 			}
 			if p.strict && !strings.EqualFold(r.TargetMode, "External") {
 				rawTarget := strings.TrimSpace(r.Target)
-				resolved := p.resolveTarget(key, rawTarget)
-				if rawTarget == "" || !p.hasPartResolved(resolved) {
-					return nil, fmt.Errorf("%w: missing relationship target %q from %q", ErrPartNotFound, rawTarget, key)
+				if !(strings.HasPrefix(rawTarget, "#") && key != "" && p.hasPart(key)) {
+					resolved := p.resolveTarget(key, rawTarget)
+					if rawTarget == "" || !p.hasPartResolved(resolved) {
+						return nil, fmt.Errorf("%w: missing relationship target %q from %q", ErrPartNotFound, rawTarget, key)
+					}
 				}
 			}
 			if r.ID != "" {
@@ -15969,19 +16011,34 @@ func (p *opcPackage) firstRelByType(part, relType string) (opcRel, bool) {
 	return opcRel{}, false
 }
 
-// resolveTarget 相对源部件路径解析目标路径，拒绝逃逸包根路径并在匹配包内部件时统一剥离#fragment与解码%XX
+// resolveTarget 相对源部件路径解析目标路径，支持同文档#锚点、拒绝逃逸包根路径并统一剥离#fragment与解码%XX
 // 入参: part 源部件路径, target 相对或绝对目标路径
 // 返回: string 归一化后的目标部件路径
 func (p *opcPackage) resolveTarget(part, target string) string {
 	if target == "" || strings.IndexByte(target, 0) >= 0 {
 		return ""
 	}
+	if target[0] == '#' {
+		if part == "" {
+			return ""
+		}
+		if key, ok := p.resolvePartKey(part); ok {
+			return key
+		}
+		if canon := canonicalOPCPartKey(part); canon != "" {
+			return canon
+		}
+		return normalizeOPCPartName(part)
+	}
 	if strings.ContainsRune(target, '\\') {
 		target = strings.ReplaceAll(target, "\\", "/")
 	}
 	joined := target
 	if target[0] != '/' {
-		normPart := normalizeOPCPartName(part)
+		normPart := canonicalOPCPartKey(part)
+		if normPart == "" {
+			normPart = normalizeOPCPartName(part)
+		}
 		if normPart != "" {
 			dir := path.Dir(normPart)
 			if dir != "." && dir != "/" {
@@ -15995,7 +16052,7 @@ func (p *opcPackage) resolveTarget(part, target string) string {
 	if key, ok := p.resolvePartKey(joined); ok {
 		return key
 	}
-	return normalizeOPCPartName(joined)
+	return canonicalOPCPartKey(joined)
 }
 
 // partOriginalName 返回目标部件在源ZIP包中保留原始大小写的规范路径
@@ -16207,13 +16264,7 @@ func (p *opcPackage) validateStrict() error {
 	if !hasMainDoc {
 		return fmt.Errorf("%w: missing officeDocument root relationship", ErrUnsupportedFormat)
 	}
-	relsNames := make([]string, 0)
-	for norm, f := range p.files {
-		if strings.HasSuffix(norm, ".rels") {
-			relsNames = append(relsNames, cleanOPCPartPath(f.Name))
-		}
-	}
-	sort.Strings(relsNames)
+	relsNames := p.allRelsPartPaths()
 	for _, rp := range relsNames {
 		data, rerr := p.readRelsPart(rp)
 		if rerr != nil {
@@ -16235,6 +16286,9 @@ func (p *opcPackage) validateStrict() error {
 				continue
 			}
 			rawTarget := strings.TrimSpace(rsc.attrValue("Target"))
+			if strings.HasPrefix(rawTarget, "#") && srcPart != "" && p.hasPart(srcPart) {
+				continue
+			}
 			resolved := p.resolveTarget(srcPart, rawTarget)
 			if rawTarget == "" || !p.hasPartResolved(resolved) {
 				return fmt.Errorf("%w: missing relationship target %q from %q", ErrPartNotFound, rawTarget, srcPart)
@@ -16261,17 +16315,16 @@ func (p *opcPackage) customXMLParts() ([]CustomXMLPart, error) {
 			return
 		}
 		if _, ok := seen[norm]; !ok {
-			if f, fok := p.files[norm]; fok {
-				seen[norm] = cleanOPCPartPath(f.Name)
+			if orig := p.partOriginalName(norm); orig != "" {
+				seen[norm] = orig
 			} else {
 				seen[norm] = cleaned
 			}
 		}
 	}
-	for _, f := range p.files {
-		cleaned := cleanOPCPartPath(f.Name)
-		if isCustomXMLItemPath(cleaned) {
-			addCandidate(cleaned)
+	for _, part := range p.partNames() {
+		if isCustomXMLItemPath(part) {
+			addCandidate(part)
 		}
 	}
 	relSources := []string{""}
@@ -16312,10 +16365,8 @@ func (p *opcPackage) customXMLParts() ([]CustomXMLPart, error) {
 		var propsPath string
 		if rel, ok := p.firstRelByType(itemPath, relTypeCustomXMLProps); ok && !strings.EqualFold(rel.TargetMode, "External") {
 			resolved := p.resolveTarget(itemPath, rel.Target)
-			if f, fok := p.files[resolved]; fok {
-				propsPath = cleanOPCPartPath(f.Name)
-			} else if p.hasPart(resolved) {
-				propsPath = resolved
+			if p.hasPart(resolved) {
+				propsPath = p.partOriginalName(resolved)
 			}
 		}
 		if propsPath == "" {
@@ -16323,8 +16374,8 @@ func (p *opcPackage) customXMLParts() ([]CustomXMLPart, error) {
 			if strings.HasPrefix(base, "item") && strings.HasSuffix(base, ".xml") {
 				numStr := base[len("item") : len(base)-len(".xml")]
 				cand := path.Dir(itemPath) + "/itemProps" + numStr + ".xml"
-				if f, fok := p.files[normalizeOPCPartName(cand)]; fok {
-					propsPath = cleanOPCPartPath(f.Name)
+				if p.hasPart(cand) {
+					propsPath = p.partOriginalName(cand)
 				}
 			}
 		}
@@ -16372,14 +16423,7 @@ func (p *opcPackage) vbaProjectPartPath() string {
 			return stdPath
 		}
 	}
-	relsNames := make([]string, 0)
-	for norm, f := range p.files {
-		if strings.HasSuffix(norm, ".rels") {
-			relsNames = append(relsNames, cleanOPCPartPath(f.Name))
-		}
-	}
-	sort.Strings(relsNames)
-	for _, rp := range relsNames {
+	for _, rp := range p.allRelsPartPaths() {
 		srcPart, ok := opcSourcePartFromRelsPath(rp)
 		if !ok {
 			continue
@@ -16413,8 +16457,8 @@ func (p *opcPackage) hasMacros() bool {
 	if p.vbaProjectPartPath() != "" {
 		return true
 	}
-	for norm := range p.files {
-		if isOPCMacroPart(norm) {
+	for _, part := range p.partNames() {
+		if isOPCMacroPart(part) {
 			return true
 		}
 	}
@@ -16454,14 +16498,7 @@ func (p *opcPackage) extractImages(ctx context.Context) ([]ExtractedImage, error
 	}
 	usedBySets := make(map[string]map[string]bool)
 	imageRelTargets := make(map[string]bool)
-	relsNames := make([]string, 0)
-	for norm, f := range p.files {
-		if strings.HasSuffix(norm, ".rels") {
-			relsNames = append(relsNames, cleanOPCPartPath(f.Name))
-		}
-	}
-	sort.Strings(relsNames)
-	for _, rp := range relsNames {
+	for _, rp := range p.allRelsPartPaths() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -16471,8 +16508,8 @@ func (p *opcPackage) extractImages(ctx context.Context) ([]ExtractedImage, error
 		}
 		srcDisplay := "_rels/.rels"
 		if srcPart != "" {
-			if sf, sok := p.files[normalizeOPCPartName(srcPart)]; sok {
-				srcDisplay = cleanOPCPartPath(sf.Name)
+			if p.hasPart(srcPart) {
+				srcDisplay = p.partOriginalName(srcPart)
 			} else {
 				srcDisplay = srcPart
 			}
@@ -16587,14 +16624,7 @@ func (p *opcPackage) extractEmbeddings(ctx context.Context) ([]EmbeddedObject, e
 		relID      string
 	}
 	embRefs := make(map[string]embRef)
-	relsNames := make([]string, 0)
-	for norm, f := range p.files {
-		if strings.HasSuffix(norm, ".rels") {
-			relsNames = append(relsNames, cleanOPCPartPath(f.Name))
-		}
-	}
-	sort.Strings(relsNames)
-	for _, rp := range relsNames {
+	for _, rp := range p.allRelsPartPaths() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -16604,8 +16634,8 @@ func (p *opcPackage) extractEmbeddings(ctx context.Context) ([]EmbeddedObject, e
 		}
 		srcDisplay := "_rels/.rels"
 		if srcPart != "" {
-			if sf, sok := p.files[normalizeOPCPartName(srcPart)]; sok {
-				srcDisplay = cleanOPCPartPath(sf.Name)
+			if p.hasPart(srcPart) {
+				srcDisplay = p.partOriginalName(srcPart)
 			} else {
 				srcDisplay = srcPart
 			}
@@ -16684,14 +16714,7 @@ func (p *opcPackage) extractMediaParts(ctx context.Context) ([]opcExtractedMedia
 	}
 	usedBySets := make(map[string]map[string]bool)
 	mediaRelKind := make(map[string]string)
-	relsNames := make([]string, 0)
-	for norm, f := range p.files {
-		if strings.HasSuffix(norm, ".rels") {
-			relsNames = append(relsNames, cleanOPCPartPath(f.Name))
-		}
-	}
-	sort.Strings(relsNames)
-	for _, rp := range relsNames {
+	for _, rp := range p.allRelsPartPaths() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -16701,8 +16724,8 @@ func (p *opcPackage) extractMediaParts(ctx context.Context) ([]opcExtractedMedia
 		}
 		srcDisplay := "_rels/.rels"
 		if srcPart != "" {
-			if sf, sok := p.files[normalizeOPCPartName(srcPart)]; sok {
-				srcDisplay = cleanOPCPartPath(sf.Name)
+			if p.hasPart(srcPart) {
+				srcDisplay = p.partOriginalName(srcPart)
 			} else {
 				srcDisplay = srcPart
 			}
@@ -16824,14 +16847,7 @@ func (p *opcPackage) extractMedia(ctx context.Context) ([]ExtractedMedia, error)
 	}
 	usedBySets := make(map[string]map[string]bool)
 	relKindByTarget := make(map[string]string)
-	relsNames := make([]string, 0)
-	for norm, f := range p.files {
-		if strings.HasSuffix(norm, ".rels") {
-			relsNames = append(relsNames, cleanOPCPartPath(f.Name))
-		}
-	}
-	sort.Strings(relsNames)
-	for _, rp := range relsNames {
+	for _, rp := range p.allRelsPartPaths() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -16841,8 +16857,8 @@ func (p *opcPackage) extractMedia(ctx context.Context) ([]ExtractedMedia, error)
 		}
 		srcDisplay := "_rels/.rels"
 		if srcPart != "" {
-			if sf, sok := p.files[normalizeOPCPartName(srcPart)]; sok {
-				srcDisplay = cleanOPCPartPath(sf.Name)
+			if p.hasPart(srcPart) {
+				srcDisplay = p.partOriginalName(srcPart)
 			} else {
 				srcDisplay = srcPart
 			}
@@ -17072,7 +17088,9 @@ func (p *opcPackage) inspectOverview(ctx context.Context, format string, encrypt
 			}
 		}
 	}
-	for norm := range p.files {
+	allPartNames := p.partNames()
+	for _, part := range allPartNames {
+		norm := normalizeOPCPartName(part)
 		if strings.HasSuffix(norm, ".rels") {
 			continue
 		}
@@ -17086,9 +17104,10 @@ func (p *opcPackage) inspectOverview(ctx context.Context, format string, encrypt
 	var fontTableParts []string
 	var noteXMLParts []string
 	relsNames := make([]string, 0)
-	for norm, f := range p.files {
+	for _, part := range allPartNames {
+		norm := normalizeOPCPartName(part)
 		if strings.HasSuffix(norm, ".rels") {
-			relsNames = append(relsNames, cleanOPCPartPath(f.Name))
+			relsNames = append(relsNames, part)
 			continue
 		}
 		if strings.HasPrefix(norm, "embeddings/") || strings.Contains(norm, "/embeddings/") {
@@ -17281,7 +17300,9 @@ func (p *opcPackage) signaturePartSet() map[string]bool {
 				}
 			}
 		}
-		for norm := range p.files {
+		allPartNames := p.partNames()
+		for _, part := range allPartNames {
+			norm := normalizeOPCPartName(part)
 			if strings.HasPrefix(norm, "_xmlsignatures/") {
 				set[norm] = true
 				if !strings.HasSuffix(norm, ".rels") {
@@ -17317,9 +17338,10 @@ func (p *opcPackage) signaturePartSet() map[string]bool {
 				}
 			}
 		}
-		for norm, f := range p.files {
+		for _, part := range allPartNames {
+			norm := normalizeOPCPartName(part)
 			if strings.HasSuffix(norm, ".rels") && norm != "_rels/.rels" {
-				if src, ok := opcSourcePartFromRelsPath(cleanOPCPartPath(f.Name)); ok && set[normalizeOPCPartName(src)] {
+				if src, ok := opcSourcePartFromRelsPath(part); ok && set[normalizeOPCPartName(src)] {
 					set[norm] = true
 				}
 			}
@@ -17359,8 +17381,8 @@ func (p *opcPackage) signaturePartPaths() []string {
 			return
 		}
 		if _, exists := sigSet[norm]; !exists {
-			if f, ok := p.files[norm]; ok {
-				sigSet[norm] = cleanOPCCanonPartPath(f.Name)
+			if orig := p.partOriginalName(norm); orig != "" {
+				sigSet[norm] = orig
 			} else {
 				sigSet[norm] = cleanOPCCanonPartPath(sigPath)
 			}
@@ -17390,12 +17412,13 @@ func (p *opcPackage) signaturePartPaths() []string {
 			}
 		}
 	}
-	for norm, f := range p.files {
+	for _, part := range p.partNames() {
+		norm := normalizeOPCPartName(part)
 		if strings.HasSuffix(norm, ".rels") {
 			continue
 		}
 		if (strings.HasPrefix(norm, "_xmlsignatures/") && strings.HasSuffix(norm, ".xml")) || strings.EqualFold(p.contentType(norm), ctDigSigXML) {
-			addSig(f.Name)
+			addSig(part)
 		}
 	}
 	if len(sigSet) == 0 {
@@ -17422,60 +17445,10 @@ func (p *opcPackage) verifyDigitalSignaturesWithOptions(ctx context.Context, opt
 	if len(p.duplicateEntries) > 0 {
 		return nil, fmt.Errorf("%w: duplicate or case-conflicting zip entry %q", ErrUnsupportedFormat, p.duplicateEntries[0])
 	}
-	sigSet := make(map[string]string)
-	addSig := func(sigPath string) {
-		norm := normalizeOPCPartName(sigPath)
-		if norm == "" || !p.hasPart(norm) {
-			return
-		}
-		if _, exists := sigSet[norm]; !exists {
-			if f, ok := p.files[norm]; ok {
-				sigSet[norm] = cleanOPCCanonPartPath(f.Name)
-			} else {
-				sigSet[norm] = cleanOPCCanonPartPath(sigPath)
-			}
-		}
-	}
-	if originRels, err := p.relsByType("", relTypeDigSigOrigin); err == nil {
-		for _, originRel := range originRels {
-			if strings.EqualFold(originRel.TargetMode, "External") {
-				continue
-			}
-			originPath := p.resolveTarget("", originRel.Target)
-			if sigRels, rerr := p.relsByType(originPath, relTypeDigSigSignature); rerr == nil {
-				for _, sr := range sigRels {
-					if !strings.EqualFold(sr.TargetMode, "External") {
-						addSig(p.resolveTarget(originPath, sr.Target))
-					}
-				}
-			}
-		}
-	}
-	if p.hasPart("_xmlsignatures/origin.sigs") {
-		if sigRels, err := p.relsByType("_xmlsignatures/origin.sigs", relTypeDigSigSignature); err == nil {
-			for _, sr := range sigRels {
-				if !strings.EqualFold(sr.TargetMode, "External") {
-					addSig(p.resolveTarget("_xmlsignatures/origin.sigs", sr.Target))
-				}
-			}
-		}
-	}
-	for norm, f := range p.files {
-		if strings.HasSuffix(norm, ".rels") {
-			continue
-		}
-		if (strings.HasPrefix(norm, "_xmlsignatures/") && strings.HasSuffix(norm, ".xml")) || strings.EqualFold(p.contentType(norm), ctDigSigXML) {
-			addSig(f.Name)
-		}
-	}
-	if len(sigSet) == 0 {
+	sigPaths := p.signaturePartPaths()
+	if len(sigPaths) == 0 {
 		return nil, nil
 	}
-	sigPaths := make([]string, 0, len(sigSet))
-	for _, sp := range sigSet {
-		sigPaths = append(sigPaths, sp)
-	}
-	sort.Strings(sigPaths)
 	out := make([]DigitalSignatureInfo, 0, len(sigPaths))
 	for _, sp := range sigPaths {
 		if err := ctx.Err(); err != nil {
@@ -19429,7 +19402,14 @@ func (w *opcWriter) applyExtra(cfg writeConfig) {
 		if len(droppedMainMacroRIDs) > 0 && mainNorm != "" {
 			if idx, ok := w.partIndex[mainNorm]; ok {
 				raw := w.parts[idx].data
-				if len(raw) == 0 && w.parts[idx].rawFile != nil {
+				if len(raw) == 0 && w.parts[idx].hasFastRaw() {
+					b, rerr := w.parts[idx].rawZip.readEntryBytesBounded(w.parts[idx].rawIdx, 0, mainNorm, partLimit, nil, nil, nil, nil, nil)
+					if rerr != nil {
+						w.err = rerr
+						return
+					}
+					raw = b
+				} else if len(raw) == 0 && w.parts[idx].rawFile != nil {
 					b, rerr := readOPCZipFileBounded(w.parts[idx].rawFile, mainNorm, partLimit, nil, nil)
 					if rerr != nil {
 						w.err = rerr
@@ -20427,12 +20407,26 @@ func (w *opcWriter) writeTo(out io.Writer) error {
 				_ = zw.Close()
 				return ent.err
 			}
+			compLen := uint64(len(ent.comp))
+			uncompLen := uint64(len(ent.payload))
+			ver := uint16(20)
+			if compLen >= opcZipUint32Max || uncompLen >= opcZipUint32Max {
+				ver = 45
+			}
 			fh := &zip.FileHeader{
 				Name:               ent.name,
+				CreatorVersion:     ver,
+				ReaderVersion:      ver,
 				Method:             zip.Deflate,
 				CRC32:              ent.crc,
-				CompressedSize64:   uint64(len(ent.comp)),
-				UncompressedSize64: uint64(len(ent.payload)),
+				CompressedSize64:   compLen,
+				UncompressedSize64: uncompLen,
+			}
+			if compLen < opcZipUint32Max {
+				fh.CompressedSize = uint32(compLen)
+			}
+			if uncompLen < opcZipUint32Max {
+				fh.UncompressedSize = uint32(uncompLen)
 			}
 			if w.deterministic {
 				fh.Modified = detMod
@@ -21312,25 +21306,15 @@ func (p *opcMediaPool) ensureWarmed() {
 	p.lazyPkg = nil
 	p.srcRawSize = pkg.rawSize
 	var matched []string
-	for _, f := range pkg.files {
-		if f == nil {
-			continue
-		}
-		cleaned := cleanOPCCanonPartPath(f.Name)
-		if cleaned == "" {
-			continue
-		}
-		norm := normalizeOPCPartName(cleaned)
-		if norm == "" || norm == "[content_types].xml" || strings.HasSuffix(norm, ".rels") {
+	for _, part := range pkg.listParts() {
+		norm := normalizeOPCPartName(part)
+		if norm == "" {
 			continue
 		}
 		if p.prefixLower != "" && !strings.HasPrefix(norm, p.prefixLower) {
 			continue
 		}
-		matched = append(matched, cleaned)
-	}
-	if len(matched) > 1 {
-		sort.Strings(matched)
+		matched = append(matched, part)
 	}
 	for _, part := range matched {
 		norm := normalizeOPCPartName(part)
@@ -21346,8 +21330,18 @@ func (p *opcMediaPool) ensureWarmed() {
 		}
 		ext := strings.TrimPrefix(path.Ext(norm), ".")
 		if ext != "" {
+			if pkg.fastZip != nil {
+				key, ok := pkg.resolvePartKey(part)
+				if !ok {
+					key = norm
+				}
+				if fidx, fok := pkg.fastZip.lookup(key); fok {
+					p.pending = append(p.pending, opcMediaPending{part: part, ext: ext, fz: pkg.fastZip, fidx: fidx})
+					continue
+				}
+			}
 			if zf, ok := pkg.files[norm]; ok && zf != nil {
-				p.pending = append(p.pending, opcMediaPending{part: part, ext: ext, zf: zf})
+				p.pending = append(p.pending, opcMediaPending{part: part, ext: ext, zf: zf, fidx: -1})
 			}
 		}
 	}
@@ -21368,16 +21362,40 @@ func (p *opcMediaPool) indexPendingFor(ext string, size uint64) {
 	}
 	remain := p.pending[:0]
 	for _, item := range p.pending {
-		if item.ext != ext || item.zf.UncompressedSize64 != size {
+		if item.ext != ext {
 			remain = append(remain, item)
 			continue
 		}
-		rawRC, err := item.zf.Open()
-		if err != nil {
+		var rawRC io.ReadCloser
+		var streamLimit int64
+		if item.fz != nil && item.fidx >= 0 && item.fidx < len(item.fz.entries) {
+			e := item.fz.entries[item.fidx]
+			if e.uncompSize != size {
+				remain = append(remain, item)
+				continue
+			}
+			var err error
+			rawRC, err = item.fz.open(item.fidx, 0)
+			if err != nil {
+				continue
+			}
+			streamLimit = resolveStreamPartLimitForFastEntry(e, p.srcRawSize, opcMaxStreamPartBytes)
+		} else if item.zf != nil {
+			if item.zf.UncompressedSize64 != size {
+				remain = append(remain, item)
+				continue
+			}
+			var err error
+			rawRC, err = item.zf.Open()
+			if err != nil {
+				continue
+			}
+			streamLimit = resolveStreamPartLimit(item.zf, p.srcRawSize, opcMaxStreamPartBytes)
+		} else {
 			continue
 		}
 		effLimit := partLimit
-		if streamLimit := resolveStreamPartLimit(item.zf, p.srcRawSize, opcMaxStreamPartBytes); streamLimit > 0 && (effLimit <= 0 || streamLimit < effLimit) {
+		if streamLimit > 0 && (effLimit <= 0 || streamLimit < effLimit) {
 			effLimit = streamLimit
 		}
 		rc := newOPCLimitedReadCloser(rawRC, normalizeOPCPartName(item.part), effLimit, nil, nil)
@@ -22764,12 +22782,12 @@ func (p *OPCPackage) applyPostProcess(cfg writeConfig) error {
 	if !cfg.shouldPreserveOriginal() && !cfg.postProcessOutputOnly {
 		p.mu.Lock()
 		for k, pt := range p.parts {
-			if pt != nil && !pt.modified && pt.rawFile != nil {
+			if pt != nil && !pt.modified && (pt.rawFile != nil || (pt.rawZip != nil && pt.rawIdx >= 0)) {
 				delete(p.parts, k)
 			}
 		}
 		for k, rs := range p.rels {
-			if rs != nil && !rs.modified && rs.rawFile != nil {
+			if rs != nil && !rs.modified && (rs.rawFile != nil || (rs.rawZip != nil && rs.rawIdx >= 0)) {
 				delete(p.rels, k)
 			}
 		}

@@ -52,6 +52,7 @@ const (
 	docxCTCommentsExtended     = "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml"
 	docxCTCommentsExtensible   = "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtensible+xml"
 	docxCTCommentsIDs          = "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsIds+xml"
+	docxCTTasks                = "application/vnd.ms-office.documenttasks+xml"
 	docxCTPeople               = "application/vnd.openxmlformats-officedocument.wordprocessingml.people+xml"
 	docxCTFontTable            = "application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml"
 	docxCTObfuscatedFont       = "application/vnd.openxmlformats-officedocument.obfuscatedFont"
@@ -64,6 +65,7 @@ const (
 	docxCTWebSettings          = "application/vnd.openxmlformats-officedocument.wordprocessingml.webSettings+xml"
 	docxRelTypeChartStyle      = "http://schemas.microsoft.com/office/2011/relationships/chartStyle"
 	docxRelTypeChartColorStyle = "http://schemas.microsoft.com/office/2011/relationships/chartColorStyle"
+	docxRelTypeTasks           = "http://schemas.microsoft.com/office/2019/05/relationships/documenttasks"
 	docxNSWord                 = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 	docxNSRel                  = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 	docxNSWP                   = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
@@ -83,8 +85,12 @@ const (
 	docxNSW10                  = "urn:schemas-microsoft-com:office:word"
 	docxNSW14                  = "http://schemas.microsoft.com/office/word/2010/wordml"
 	docxNSW15                  = "http://schemas.microsoft.com/office/word/2012/wordml"
+	docxNSW16                  = "http://schemas.microsoft.com/office/word/2018/wordml"
 	docxNSW16CEX               = "http://schemas.microsoft.com/office/word/2018/wordml/cex"
 	docxNSW16CID               = "http://schemas.microsoft.com/office/word/2016/wordml/cid"
+	docxNSCommentReactions     = "http://schemas.microsoft.com/office/comments/2020/reactions"
+	docxNSTasks                = "http://schemas.microsoft.com/office/tasks/2019/documenttasks"
+	docxExtURICommentReactions = "{CE6994B0-6A32-4C9F-8C6B-6E91EDA988CE}"
 	docxRootXMLNS              = ` xmlns:w="` + docxNSWord + `" xmlns:r="` + docxNSRel + `" xmlns:wp="` + docxNSWP + `" xmlns:wp14="` + docxNSWP14 + `" xmlns:a="` + docxNSDrawing + `" xmlns:pic="` + docxNSPic + `" xmlns:wps="` + docxNSWPS + `" xmlns:wpg="` + docxNSWPG + `" xmlns:wpc="` + docxNSWPC + `" xmlns:c="` + docxNSChart + `" xmlns:cx="` + docxNSCX + `" xmlns:dgm="` + docxNSDiagram + `" xmlns:m="` + docxNSMath + `" xmlns:mc="` + docxNSMC + `" xmlns:v="` + docxNSVML + `" xmlns:o="` + docxNSOffice + `" xmlns:w10="` + docxNSW10 + `" xmlns:w14="` + docxNSW14 + `" xmlns:w15="` + docxNSW15 + `" xmlns:w16cex="` + docxNSW16CEX + `"`
 	docxXMLHeader              = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`
 	docxWriteHeading1          = 22.0
@@ -257,7 +263,7 @@ var docxSettingsElementOrder = map[string]int{
 	"listSeparator":                       990,
 }
 
-// WordMailMergeCleanupOptions 配置高级邮件合并执行后的空段、未用区域、未用域与容器域自动清理策略
+// WordMailMergeCleanupOptions 配置邮件合并（ExecuteMailMerge/ExecuteMailMergeWithRegions/ExecuteMailMergeStream）执行后的空段、未用区域、未用域与容器域自动清理策略
 type WordMailMergeCleanupOptions struct {
 	RemoveEmptyParagraphs  bool
 	RemoveUnusedRegions    bool
@@ -265,7 +271,7 @@ type WordMailMergeCleanupOptions struct {
 	RemoveContainingFields bool
 }
 
-// WordFieldMergingArgs 封装高级邮件合并单字段回调的上下文与自定义替换输出
+// WordFieldMergingArgs 封装邮件合并（ExecuteMailMerge/ExecuteMailMergeWithRegions/ExecuteMailMergeStream）单字段回调的上下文与自定义替换输出
 type WordFieldMergingArgs struct {
 	FieldName         string
 	DocumentFieldName string
@@ -277,10 +283,10 @@ type WordFieldMergingArgs struct {
 	Handled           bool
 }
 
-// WordFieldMergingFunc 定义高级邮件合并过程中拦截并定制单字段合并结果的回调函数类型
+// WordFieldMergingFunc 定义邮件合并（ExecuteMailMerge/ExecuteMailMergeWithRegions/ExecuteMailMergeStream）过程中拦截并定制单字段合并结果的回调函数类型
 type WordFieldMergingFunc func(args *WordFieldMergingArgs)
 
-// WordMailMergeOptions 配置ExecuteMailMergeWithRegions的清理策略与字段合并回调
+// WordMailMergeOptions 配置ExecuteMailMerge、ExecuteMailMergeWithRegions与ExecuteMailMergeStream通用的邮件合并清理策略与字段合并回调
 type WordMailMergeOptions struct {
 	Cleanup WordMailMergeCleanupOptions
 	OnField WordFieldMergingFunc
@@ -343,7 +349,7 @@ type docxTOCHeadingEntry struct {
 	omitPage  bool
 }
 
-// docxIndexSwitchSpec 保存从INDEX域指令解析出的多栏数、分隔符、字母标题模板、连续排与类型筛选开关
+// docxIndexSwitchSpec 保存从INDEX域指令解析出的多栏数、分隔符、字母标题模板、连续排、类型筛选、语言码与注音排序开关
 type docxIndexSwitchSpec struct {
 	columns    int
 	entrySep   string
@@ -352,7 +358,19 @@ type docxIndexSwitchSpec struct {
 	headingFmt string
 	runIn      bool
 	entryType  string
+	lcid       string
+	hasYomi    bool
 	rawInstr   string
+}
+
+// docxTaskWriteEntry 保存写出word/tasks.xml所需的单条批注任务与锚点归属元数据
+type docxTaskWriteEntry struct {
+	durableID  string
+	dateUTC    string
+	author     string
+	userID     string
+	providerID string
+	task       *WordCommentTask
 }
 
 // docxWriterState 维护单次DOCX整包序列化期间的部件关系、源包增量保真、图片去重、图表、SmartArt、修订、页眉页脚、跨段批注书签、字体与列表编号状态
@@ -1048,7 +1066,7 @@ func docxWriteHexUpper(b *bytes.Buffer, v uint64, width int) {
 	b.Write(buf[:width])
 }
 
-// docxCommentExtIsConflict 判断单个w16cex:ext扩展片段是否属于结构化托管的reactions或task扩展
+// docxCommentExtIsConflict 判断单个扩展片段是否属于结构化托管的reactions或task扩展
 // 入参: extXML 单个ext元素原始XML字节切片
 // 返回: bool 是否为reactions或task冲突扩展
 func docxCommentExtIsConflict(extXML []byte) bool {
@@ -1061,8 +1079,11 @@ func docxCommentExtIsConflict(extXML []byte) bool {
 		}
 		if isRoot {
 			isRoot = false
-			uri := strings.ToUpper(strings.TrimSpace(sc.attrValue("uri")))
-			if uri == "{C8A4A646-3526-4E0A-A9F5-A380D3E1C8A1}" || uri == "{D84D2E9F-74D1-4B61-82A6-0F0B8215D8A9}" {
+			uri := strings.ToUpper(strings.TrimSpace(sc.attrValue("w16:uri")))
+			if uri == "" {
+				uri = strings.ToUpper(strings.TrimSpace(sc.attrValue("uri")))
+			}
+			if uri == docxExtURICommentReactions {
 				return true
 			}
 			continue
@@ -1073,6 +1094,77 @@ func docxCommentExtIsConflict(extXML []byte) bool {
 		}
 	}
 	return false
+}
+
+// docxEncodeReactionType 将批注表情反应类型规范化为Microsoft [MS-OREACTXML]合法正整数reactionType(xsd:int)
+// 入参: raw 原始反应类型文本（支持"1"或"like"/"heart"等常用名）
+// 返回: string 合法正整数反应类型字符串
+func docxEncodeReactionType(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if v, err := strconv.ParseInt(s, 10, 32); err == nil && v > 0 {
+		return strconv.FormatInt(v, 10)
+	}
+	switch strings.ToLower(s) {
+	case "like", "thumbsup", "thumbs_up":
+		return "1"
+	case "heart", "love":
+		return "2"
+	case "laugh", "haha":
+		return "3"
+	case "surprised", "wow":
+		return "4"
+	case "sad":
+		return "5"
+	case "angry":
+		return "6"
+	default:
+		return "1"
+	}
+}
+
+// docxEnsureSTGuid 校验并规范化为大写花括号ST_Guid格式，非法时按种子确定性生成合法ST_Guid
+// 入参: raw 候选GUID字符串, seed 确定性生成种子
+// 返回: string 合法大写ST_Guid字符串
+func docxEnsureSTGuid(raw, seed string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) == 36 && s[8] == '-' && s[13] == '-' && s[18] == '-' && s[23] == '-' {
+		s = "{" + s + "}"
+	}
+	if len(s) == 38 && s[0] == '{' && s[37] == '}' && s[9] == '-' && s[14] == '-' && s[19] == '-' && s[24] == '-' {
+		valid := true
+		for i := 1; i < 37; i++ {
+			if i == 9 || i == 14 || i == 19 || i == 24 {
+				continue
+			}
+			c := s[i]
+			if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')) {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			return strings.ToUpper(s)
+		}
+	}
+	return strings.ToUpper(deterministicOPCItemUUID([]byte(seed), nil))
+}
+
+// docxNormalizeUTCDateTime 将候选时间规范化为合法xsd:dateTime UTC字符串（满足Word 365严格Schema校验要求）
+// 入参: raw 候选时间文本, fallback 默认回退时间文本
+// 返回: string 合法RFC3339 UTC时间字符串
+func docxNormalizeUTCDateTime(raw, fallback string) string {
+	s := strings.TrimSpace(raw)
+	if s != "" {
+		for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05", "2006-01-02"} {
+			if tm, err := time.Parse(layout, s); err == nil {
+				return tm.UTC().Format("2006-01-02T15:04:05Z")
+			}
+		}
+	}
+	return fallback
 }
 
 // docxExtractNonConflictCommentExts 从原始w16cex:extLst中提取非reactions/task的保留ext片段与额外命名空间声明
@@ -1093,7 +1185,7 @@ func docxExtractNonConflictCommentExts(rawExt []byte) ([][2]string, [][]byte) {
 		case xmlStart, xmlSelfClose:
 			if depth == 0 && sc.isLocal("extLst") {
 				for _, a := range sc.attrs {
-					if bytes.HasPrefix(a.name, []byte("xmlns:")) && !bytes.Equal(a.name, []byte("xmlns:w16cex")) {
+					if bytes.HasPrefix(a.name, []byte("xmlns:")) && !bytes.Equal(a.name, []byte("xmlns:w16cex")) && !bytes.Equal(a.name, []byte("xmlns:w16")) && !bytes.Equal(a.name, []byte("xmlns:cr")) {
 						extraNS = append(extraNS, [2]string{string(a.name), decodeXMLText(a.value)})
 					}
 				}
@@ -1121,22 +1213,19 @@ func docxExtractNonConflictCommentExts(rawExt []byte) ([][2]string, [][]byte) {
 	return extraNS, kept
 }
 
-// docxWriteCommentExtMetadataXML 将Office 365批注反应与任务元数据序列化为w16cex扩展XML并与保留原始扩展合并
-// 入参: b 目标字节缓冲区, reactions 批注表情反应切片, task 批注任务元数据指针, rawExt 原始保留扩展XML
-func docxWriteCommentExtMetadataXML(b *bytes.Buffer, reactions []WordCommentReaction, task *WordCommentTask, rawExt []byte) {
+// docxWriteCommentExtMetadataXML 按Microsoft [MS-OREACTXML]规范将批注表情反应序列化为w16cex扩展XML并剥离已删除的旧反应与旧任务片段
+// 入参: b 目标字节缓冲区, reactions 批注表情反应切片, rawExt 原始保留扩展XML
+func docxWriteCommentExtMetadataXML(b *bytes.Buffer, reactions []WordCommentReaction, rawExt []byte) {
 	var validReactions []WordCommentReaction
 	for _, rx := range reactions {
 		if rx.Type != "" {
 			validReactions = append(validReactions, rx)
 		}
 	}
-	if len(validReactions) == 0 && task == nil {
-		if len(rawExt) > 0 {
-			b.Write(rawExt)
-		}
+	extraNS, keptExts := docxExtractNonConflictCommentExts(rawExt)
+	if len(validReactions) == 0 && len(keptExts) == 0 {
 		return
 	}
-	extraNS, keptExts := docxExtractNonConflictCommentExts(rawExt)
 	b.WriteString(`<w16cex:extLst`)
 	for _, ns := range extraNS {
 		b.WriteByte(' ')
@@ -1150,10 +1239,16 @@ func docxWriteCommentExtMetadataXML(b *bytes.Buffer, reactions []WordCommentReac
 		b.Write(ext)
 	}
 	if len(validReactions) > 0 {
-		b.WriteString(`<w16cex:ext uri="{C8A4A646-3526-4E0A-A9F5-A380D3E1C8A1}"><w16cur:reactions xmlns:w16cur="http://schemas.microsoft.com/office/word/2018/wordml/cex">`)
+		b.WriteString(`<w16:ext xmlns:w16="`)
+		b.WriteString(docxNSW16)
+		b.WriteString(`" w16:uri="`)
+		b.WriteString(docxExtURICommentReactions)
+		b.WriteString(`"><cr:reactions xmlns:cr="`)
+		b.WriteString(docxNSCommentReactions)
+		b.WriteString(`">`)
 		for _, rx := range validReactions {
-			b.WriteString(`<w16cur:reaction w16cur:reactionType="`)
-			writeXMLEscaped(b, rx.Type)
+			b.WriteString(`<cr:reaction reactionType="`)
+			writeXMLEscaped(b, docxEncodeReactionType(rx.Type))
 			b.WriteByte('"')
 			if len(rx.Users) == 0 {
 				b.WriteString(`/>`)
@@ -1161,105 +1256,190 @@ func docxWriteCommentExtMetadataXML(b *bytes.Buffer, reactions []WordCommentReac
 			}
 			b.WriteByte('>')
 			for _, u := range rx.Users {
-				b.WriteString(`<w16cur:reactionInfo`)
-				if u.Author != "" {
-					b.WriteString(` w16cur:author="`)
-					writeXMLEscaped(b, u.Author)
+				b.WriteString(`<cr:reactionInfo`)
+				if du := docxNormalizeUTCDateTime(u.DateUTC, ""); du != "" {
+					b.WriteString(` dateUtc="`)
+					writeXMLEscaped(b, du)
 					b.WriteByte('"')
 				}
-				if u.Email != "" {
-					b.WriteString(` w16cur:email="`)
-					writeXMLEscaped(b, u.Email)
-					b.WriteByte('"')
+				uid := u.UserID
+				if uid == "" {
+					uid = u.Email
 				}
-				if u.UserID != "" {
-					b.WriteString(` w16cur:userId="`)
-					writeXMLEscaped(b, u.UserID)
-					b.WriteByte('"')
+				if uid == "" {
+					uid = u.Author
 				}
-				if u.ProviderID != "" {
-					b.WriteString(` w16cur:providerId="`)
-					writeXMLEscaped(b, u.ProviderID)
-					b.WriteByte('"')
+				uname := u.Author
+				if uname == "" {
+					uname = uid
 				}
-				if u.DateUTC != "" {
-					b.WriteString(` w16cur:dateUtc="`)
-					writeXMLEscaped(b, u.DateUTC)
-					b.WriteByte('"')
+				uprov := u.ProviderID
+				if uprov == "" {
+					uprov = "None"
 				}
-				b.WriteString(`/>`)
+				if uid == "" && uname == "" {
+					b.WriteString(`/>`)
+					continue
+				}
+				b.WriteString(`><cr:user userId="`)
+				writeXMLEscaped(b, uid)
+				b.WriteString(`" userProvider="`)
+				writeXMLEscaped(b, uprov)
+				b.WriteString(`" userName="`)
+				writeXMLEscaped(b, uname)
+				b.WriteString(`"/></cr:reactionInfo>`)
 			}
-			b.WriteString(`</w16cur:reaction>`)
+			b.WriteString(`</cr:reaction>`)
 		}
-		b.WriteString(`</w16cur:reactions></w16cex:ext>`)
-	}
-	if task != nil {
-		b.WriteString(`<w16cex:ext uri="{D84D2E9F-74D1-4B61-82A6-0F0B8215D8A9}"><t:task xmlns:t="http://schemas.microsoft.com/office/tasks/2019/documenttasks"`)
-		if task.ID != "" {
-			b.WriteString(` id="`)
-			writeXMLEscaped(b, task.ID)
-			b.WriteByte('"')
-		}
-		if task.Title != "" {
-			b.WriteString(` title="`)
-			writeXMLEscaped(b, task.Title)
-			b.WriteByte('"')
-		}
-		if task.Progress > 0 {
-			b.WriteString(` progress="`)
-			docxWriteInt(b, int64(task.Progress))
-			b.WriteByte('"')
-		}
-		if task.Priority != 0 {
-			b.WriteString(` priority="`)
-			docxWriteInt(b, int64(task.Priority))
-			b.WriteByte('"')
-		}
-		if task.Completed {
-			b.WriteString(` completed="1"`)
-		}
-		if task.StartDate != "" {
-			b.WriteString(` startDate="`)
-			writeXMLEscaped(b, task.StartDate)
-			b.WriteByte('"')
-		}
-		if task.DueDate != "" {
-			b.WriteString(` dueDate="`)
-			writeXMLEscaped(b, task.DueDate)
-			b.WriteByte('"')
-		}
-		if len(task.AssignedTo) == 0 {
-			b.WriteString(`/></w16cex:ext>`)
-		} else {
-			b.WriteByte('>')
-			for _, u := range task.AssignedTo {
-				b.WriteString(`<t:assignee`)
-				if u.Author != "" {
-					b.WriteString(` author="`)
-					writeXMLEscaped(b, u.Author)
-					b.WriteByte('"')
-				}
-				if u.Email != "" {
-					b.WriteString(` email="`)
-					writeXMLEscaped(b, u.Email)
-					b.WriteByte('"')
-				}
-				if u.UserID != "" {
-					b.WriteString(` userId="`)
-					writeXMLEscaped(b, u.UserID)
-					b.WriteByte('"')
-				}
-				if u.ProviderID != "" {
-					b.WriteString(` providerId="`)
-					writeXMLEscaped(b, u.ProviderID)
-					b.WriteByte('"')
-				}
-				b.WriteString(`/>`)
-			}
-			b.WriteString(`</t:task></w16cex:ext>`)
-		}
+		b.WriteString(`</cr:reactions></w16:ext>`)
 	}
 	b.WriteString(`</w16cex:extLst>`)
+}
+
+// docxFormatTaskCommentAnchorID 按Microsoft [MS-OTASKXML]规范将8位十六进制批注durableId转换为有符号32位十进制CommentAnchor标识
+// 入参: durableID 批注durableId十六进制字符串
+// 返回: string 有符号32位十进制标识串（无法按32位十六进制解析时返回原值）
+func docxFormatTaskCommentAnchorID(durableID string) string {
+	s := strings.TrimSpace(durableID)
+	if v, err := strconv.ParseUint(s, 16, 32); err == nil {
+		return strconv.FormatInt(int64(int32(uint32(v))), 10)
+	}
+	return s
+}
+
+// docxWriteDocumentTasksXML 按Microsoft [MS-OTASKXML]规范将批注关联任务序列化为word/tasks.xml部件字节
+// 入参: b 目标字节缓冲区, entries 批注任务写出条目切片
+func docxWriteDocumentTasksXML(b *bytes.Buffer, entries []docxTaskWriteEntry) {
+	b.WriteString(docxXMLHeader)
+	b.WriteString(`<t:Tasks xmlns:t="`)
+	b.WriteString(docxNSTasks)
+	b.WriteString(`">`)
+	writeAttrUser := func(tag, userID, userName, userProvider string) {
+		uid := userID
+		if uid == "" {
+			uid = userName
+		}
+		if uid == "" {
+			uid = "unknown"
+		}
+		uname := userName
+		if uname == "" {
+			uname = uid
+		}
+		uprov := userProvider
+		if uprov == "" {
+			uprov = "None"
+		}
+		b.WriteByte('<')
+		b.WriteString(tag)
+		b.WriteString(` userId="`)
+		writeXMLEscaped(b, uid)
+		b.WriteString(`" userName="`)
+		writeXMLEscaped(b, uname)
+		b.WriteString(`" userProvider="`)
+		writeXMLEscaped(b, uprov)
+		b.WriteString(`"/>`)
+	}
+	for idx, ent := range entries {
+		tk := ent.task
+		if tk == nil {
+			continue
+		}
+		tid := docxEnsureSTGuid(tk.ID, "task:"+ent.durableID+":"+strconv.Itoa(idx))
+		evTime := docxNormalizeUTCDateTime(ent.dateUTC, "2026-01-01T00:00:00Z")
+		b.WriteString(`<t:Task id="`)
+		writeXMLEscaped(b, tid)
+		b.WriteString(`"><t:Anchor><t:Comment id="`)
+		writeXMLEscaped(b, docxFormatTaskCommentAnchorID(ent.durableID))
+		b.WriteString(`"/></t:Anchor><t:History>`)
+		evSeq := 0
+		writeEvent := func(body func()) {
+			evSeq++
+			evID := docxEnsureSTGuid("", "taskev:"+tid+":"+strconv.Itoa(evSeq))
+			b.WriteString(`<t:Event time="`)
+			writeXMLEscaped(b, evTime)
+			b.WriteString(`" id="`)
+			writeXMLEscaped(b, evID)
+			b.WriteString(`">`)
+			writeAttrUser("t:Attribution", ent.userID, ent.author, ent.providerID)
+			body()
+			b.WriteString(`</t:Event>`)
+		}
+		writeEvent(func() {
+			b.WriteString(`<t:Create/>`)
+		})
+		if tk.Title != "" {
+			writeEvent(func() {
+				b.WriteString(`<t:SetTitle title="`)
+				writeXMLEscaped(b, tk.Title)
+				b.WriteString(`"/>`)
+			})
+		}
+		for _, u := range tk.AssignedTo {
+			uid := u.UserID
+			if uid == "" {
+				uid = u.Email
+			}
+			if uid == "" && u.Author == "" {
+				continue
+			}
+			writeEvent(func() {
+				writeAttrUser("t:Assign", uid, u.Author, u.ProviderID)
+			})
+		}
+		if tk.StartDate != "" || tk.DueDate != "" {
+			sd := docxNormalizeUTCDateTime(tk.StartDate, "")
+			dd := docxNormalizeUTCDateTime(tk.DueDate, "")
+			if sd != "" || dd != "" {
+				if sd != "" && dd != "" && dd < sd {
+					dd = sd
+				}
+				writeEvent(func() {
+					b.WriteString(`<t:Schedule`)
+					if sd != "" {
+						b.WriteString(` startDate="`)
+						writeXMLEscaped(b, sd)
+						b.WriteByte('"')
+					}
+					if dd != "" {
+						b.WriteString(` dueDate="`)
+						writeXMLEscaped(b, dd)
+						b.WriteByte('"')
+					}
+					b.WriteString(`/>`)
+				})
+			}
+		}
+		if tk.Progress > 0 || tk.Completed {
+			pct := tk.Progress
+			if pct <= 0 && tk.Completed {
+				pct = 100
+			}
+			if pct > 100 {
+				pct = 100
+			}
+			writeEvent(func() {
+				b.WriteString(`<t:Progress percentComplete="`)
+				docxWriteInt(b, int64(pct))
+				b.WriteString(`"/>`)
+			})
+		}
+		if tk.Priority != 0 {
+			pri := tk.Priority
+			if pri < 0 {
+				pri = 0
+			} else if pri > 10 {
+				pri = 10
+			}
+			writeEvent(func() {
+				b.WriteString(`<t:Priority value="`)
+				docxWriteInt(b, int64(pri))
+				b.WriteString(`"/>`)
+			})
+		}
+		b.WriteString(`</t:History></t:Task>`)
+	}
+	b.WriteString(`</t:Tasks>`)
 }
 
 // docxIsValidHexParaID 校验字符串是否为合法8位十六进制w14:paraId（范围00000001..7FFFFFFF）并返回大写规范形式
@@ -1556,7 +1736,7 @@ func docxParseXEField(instr string) (mainEntry, subEntry string, bold, italic bo
 	return mainEntry, subEntry, bold, italic, crossRef, bmRange, entryType, mainEntry != ""
 }
 
-// docxParseIndexSwitches 解析INDEX域的\c多栏、\e分隔符、\h字母标题、\r连续排与\f类型筛选开关
+// docxParseIndexSwitches 解析INDEX域的\c多栏、\e分隔符、\h字母标题、\r连续排、\f类型筛选、\z语言码与\y注音排序开关
 // 入参: instr 原始INDEX域指令
 // 返回: docxIndexSwitchSpec 索引开关规格
 func docxParseIndexSwitches(instr string) docxIndexSwitchSpec {
@@ -1591,7 +1771,68 @@ func docxParseIndexSwitches(instr string) docxIndexSwitchSpec {
 	if fv, ok := fp.switches[`\f`]; ok {
 		spec.entryType = strings.TrimSpace(fv)
 	}
+	if zv, ok := fp.switches[`\z`]; ok {
+		spec.lcid = strings.TrimSpace(zv)
+	}
+	if _, ok := fp.switches[`\y`]; ok {
+		spec.hasYomi = true
+	}
 	return spec
+}
+
+// docxIndexLocaleFromLCID 按Word INDEX域\z语言码开关将十进制LCID或语言标签映射为区域标签与排序模式
+// 入参: lcid \z开关参数值（如"1033"、"2052"、"1028"）
+// 返回: string 区域标签, string 排序模式(unicode/pinyin/stroke), bool 是否解析为明确区域
+func docxIndexLocaleFromLCID(lcid string) (string, string, bool) {
+	s := strings.TrimSpace(strings.Trim(lcid, `"'`))
+	if s == "" {
+		return "", "", false
+	}
+	if n, err := strconv.Atoi(s); err == nil && n > 0 {
+		switch n {
+		case 1028:
+			return "zh-TW", "stroke", true
+		case 3076:
+			return "zh-HK", "stroke", true
+		case 5124:
+			return "zh-MO", "stroke", true
+		case 133124, 135172:
+			return "zh-CN-u-co-stroke", "stroke", true
+		case 2052:
+			return "zh-CN", "pinyin", true
+		case 4100:
+			return "zh-SG", "pinyin", true
+		case 132100, 197636:
+			return "zh-TW", "pinyin", true
+		case 1033:
+			return "en-US", "unicode", true
+		case 2057:
+			return "en-GB", "unicode", true
+		default:
+			if n&0x3FF == 0x04 {
+				sub := (n >> 10) & 0x3F
+				if sub == 1 || sub == 3 || sub == 5 {
+					return "zh-Hant", "stroke", true
+				}
+				return "zh-Hans", "pinyin", true
+			}
+			return "", "unicode", true
+		}
+	}
+	return s, docxResolveCollationMode("", s), true
+}
+
+// docxIndexUnicodeHeading 生成Unicode字母序索引的分组标题（拉丁折叠大写、数字标点归"#"）
+// 入参: r 条目首字符码点
+// 返回: string 分组标题
+func docxIndexUnicodeHeading(r rune) string {
+	if unicode.Is(unicode.Latin, r) && unicode.IsLetter(r) {
+		return strings.ToUpper(string(docxFoldLatinBase(r)))
+	}
+	if unicode.IsDigit(r) || !unicode.IsLetter(r) {
+		return "#"
+	}
+	return string(unicode.ToUpper(r))
 }
 
 // docxParseTAField 解析TA引文项域指令（支持\l长引文、\s短引文、\c分类号）
@@ -5145,17 +5386,34 @@ func docxWriteSettingsBodyNodesWithRel(b *bytes.Buffer, d *WordDocument, evenOdd
 	if writeCompat {
 		b.WriteString(`<w:compat>`)
 		if d != nil {
-			if d.dontUseHTMLAutoSpacing {
-				b.WriteString(`<w:doNotUseHTMLParagraphAutoSpacing/>`)
+			if d.compatUseSingleBorderforContiguous {
+				b.WriteString(`<w:useSingleBorderforContiguousCells/>`)
 			}
-			if d.doNotExpandShiftReturn {
-				b.WriteString(`<w:doNotExpandShiftReturn/>`)
+			if d.compatNoTabHangInd {
+				b.WriteString(`<w:noTabHangInd/>`)
+			}
+			if d.compatNoLeading {
+				b.WriteString(`<w:noLeading/>`)
+			}
+			if d.compatSpaceForUL {
+				b.WriteString(`<w:spaceForUL/>`)
 			}
 			if d.compatNoColumnBalance {
 				b.WriteString(`<w:noColumnBalance/>`)
 			}
-			if d.compatAdjustLineHeightInTable {
-				b.WriteString(`<w:adjustLineHeightInTable/>`)
+			if d.compatBalanceSingleByteDoubleByteWidth {
+				b.WriteString(`<w:balanceSingleByteDoubleByteWidth/>`)
+			}
+			if d.compatUlTrailSpace {
+				b.WriteString(`<w:ulTrailSpace/>`)
+			}
+			if d.doNotExpandShiftReturn {
+				b.WriteString(`<w:doNotExpandShiftReturn/>`)
+			} else if d.compatExplicitMask&docxCompatExpDoNotExpandShiftReturn != 0 {
+				b.WriteString(`<w:doNotExpandShiftReturn w:val="0"/>`)
+			}
+			if d.compatSpacingInWholePoints {
+				b.WriteString(`<w:spacingInWholePoints/>`)
 			}
 			if d.compatSuppressTopSpacing {
 				b.WriteString(`<w:suppressTopSpacing/>`)
@@ -5163,26 +5421,37 @@ func docxWriteSettingsBodyNodesWithRel(b *bytes.Buffer, d *WordDocument, evenOdd
 			if d.compatSuppressTopSpacingWP {
 				b.WriteString(`<w:suppressTopSpacingWP/>`)
 			}
-			if d.compatUseSingleBorderforContiguous {
-				b.WriteString(`<w:useSingleBorderforContiguousCells/>`)
-			}
-			if d.compatBalanceSingleByteDoubleByteWidth {
-				b.WriteString(`<w:balanceSingleByteDoubleByteWidth/>`)
-			}
-			if d.compatDoNotUseIndentAsNumberingTabStop {
-				b.WriteString(`<w:doNotUseIndentAsNumberingTabStop/>`)
-			}
-			if d.compatSplitPgBreakAndParaMark {
-				b.WriteString(`<w:splitPgBreakAndParaMark/>`)
-			}
 			if d.compatSuppressSpBfAfterPgBrk {
 				b.WriteString(`<w:suppressSpBfAfterPgBrk/>`)
+			}
+			if d.compatMWSmallCaps {
+				b.WriteString(`<w:mwSmallCaps/>`)
 			}
 			if d.compatUsePrinterMetrics {
 				b.WriteString(`<w:usePrinterMetrics/>`)
 			}
+			if d.compatWrapTrailSpaces {
+				b.WriteString(`<w:wrapTrailSpaces/>`)
+			}
 			if d.compatFootnoteLayoutLikeWW8 {
 				b.WriteString(`<w:footnoteLayoutLikeWW8/>`)
+			} else if d.compatExplicitMask&docxCompatExpFootnoteLayoutWW8 != 0 {
+				b.WriteString(`<w:footnoteLayoutLikeWW8 w:val="0"/>`)
+			}
+			if d.compatForgetLastTabAlignment {
+				b.WriteString(`<w:forgetLastTabAlignment/>`)
+			}
+			if d.compatAdjustLineHeightInTable {
+				b.WriteString(`<w:adjustLineHeightInTable/>`)
+			}
+			if d.compatAutoSpaceLikeWord95 {
+				b.WriteString(`<w:autoSpaceLikeWord95/>`)
+			}
+			if d.compatNoSpaceRaiseLower {
+				b.WriteString(`<w:noSpaceRaiseLower/>`)
+			}
+			if d.dontUseHTMLAutoSpacing {
+				b.WriteString(`<w:doNotUseHTMLParagraphAutoSpacing/>`)
 			}
 			if d.compatLayoutRawTableWidth {
 				b.WriteString(`<w:layoutRawTableWidth/>`)
@@ -5190,56 +5459,39 @@ func docxWriteSettingsBodyNodesWithRel(b *bytes.Buffer, d *WordDocument, evenOdd
 			if d.compatLayoutTableRowsApart {
 				b.WriteString(`<w:layoutTableRowsApart/>`)
 			}
-			if d.compatUlTrailSpace {
-				b.WriteString(`<w:ulTrailSpace/>`)
-			}
-			if d.compatWrapTrailSpaces {
-				b.WriteString(`<w:wrapTrailSpaces/>`)
-			}
-			if d.compatNoLeading {
-				b.WriteString(`<w:noLeading/>`)
+			if d.compatUseWord97LineBreakRules {
+				b.WriteString(`<w:useWord97LineBreakRules/>`)
 			}
 			if d.compatDoNotBreakWrappedTables {
 				b.WriteString(`<w:doNotBreakWrappedTables/>`)
+			}
+			if d.compatApplyBreakingRules {
+				b.WriteString(`<w:applyBreakingRules/>`)
+			} else if d.compatExplicitMask&docxCompatExpApplyBreakingRules != 0 {
+				b.WriteString(`<w:applyBreakingRules w:val="0"/>`)
+			}
+			if d.compatDoNotUseEastAsianBreakRules {
+				b.WriteString(`<w:doNotUseEastAsianBreakRules/>`)
+			}
+			if d.compatUseWord2002TableStyleRules {
+				b.WriteString(`<w:useWord2002TableStyleRules/>`)
+			} else if d.compatExplicitMask&docxCompatExpUseWord2002TblRules != 0 {
+				b.WriteString(`<w:useWord2002TableStyleRules w:val="0"/>`)
+			}
+			if d.compatGrowAutofit {
+				b.WriteString(`<w:growAutofit/>`)
+			}
+			if d.compatUseFELayout {
+				b.WriteString(`<w:useFELayout/>`)
+			}
+			if d.compatDoNotUseIndentAsNumberingTabStop {
+				b.WriteString(`<w:doNotUseIndentAsNumberingTabStop/>`)
 			}
 			if d.compatAllowSpaceOfSameStyleInTable {
 				b.WriteString(`<w:allowSpaceOfSameStyleInTable/>`)
 			}
 			if d.compatDontGrowAutofit {
 				b.WriteString(`<w:doNotAutofitConstrainedTables/>`)
-			}
-			if d.compatNoTabHangInd {
-				b.WriteString(`<w:noTabHangInd/>`)
-			}
-			if d.compatNoSpaceRaiseLower {
-				b.WriteString(`<w:noSpaceRaiseLower/>`)
-			}
-			if d.compatDoNotUseEastAsianBreakRules {
-				b.WriteString(`<w:doNotUseEastAsianBreakRules/>`)
-			}
-			if d.compatUseFELayout {
-				b.WriteString(`<w:useFELayout/>`)
-			}
-			if d.compatSpacingInWholePoints {
-				b.WriteString(`<w:spacingInWholePoints/>`)
-			}
-			if d.compatAutoSpaceLikeWord95 {
-				b.WriteString(`<w:autoSpaceLikeWord95/>`)
-			}
-			if d.compatDoNotBreakConstrainedForcedTable {
-				b.WriteString(`<w:doNotBreakConstrainedForcedTable/>`)
-			}
-			if d.compatUseWord2002TableStyleRules {
-				b.WriteString(`<w:useWord2002TableStyleRules/>`)
-			}
-			if d.compatUseWord97LineBreakRules {
-				b.WriteString(`<w:useWord97LineBreakRules/>`)
-			}
-			if d.compatGrowAutofit {
-				b.WriteString(`<w:growAutofit/>`)
-			}
-			if d.compatForgetLastTabAlignment {
-				b.WriteString(`<w:forgetLastTabAlignment/>`)
 			}
 			if d.compatAutofitToFirstFixedWidthCell {
 				b.WriteString(`<w:autofitToFirstFixedWidthCell/>`)
@@ -5250,14 +5502,11 @@ func docxWriteSettingsBodyNodesWithRel(b *bytes.Buffer, d *WordDocument, evenOdd
 			if d.compatDisplayHangulFixedWidth {
 				b.WriteString(`<w:displayHangulFixedWidth/>`)
 			}
-			if d.compatApplyBreakingRules {
-				b.WriteString(`<w:applyBreakingRules/>`)
+			if d.compatSplitPgBreakAndParaMark {
+				b.WriteString(`<w:splitPgBreakAndParaMark/>`)
 			}
-			if d.compatSpaceForUL {
-				b.WriteString(`<w:spaceForUL/>`)
-			}
-			if d.compatMWSmallCaps {
-				b.WriteString(`<w:mwSmallCaps/>`)
+			if d.compatDoNotBreakConstrainedForcedTable {
+				b.WriteString(`<w:doNotBreakConstrainedForcedTable/>`)
 			}
 		}
 		compatMode := 15
@@ -5276,9 +5525,13 @@ func docxWriteSettingsBodyNodesWithRel(b *bytes.Buffer, d *WordDocument, evenOdd
 			}
 			if d.compatUseWord2013TrackBottomHyphenation {
 				b.WriteString(`<w:compatSetting w:name="useWord2013TrackBottomHyphenation" w:uri="http://schemas.microsoft.com/office/word" w:val="1"/>`)
+			} else if d.compatExplicitMask&docxCompatExpTrackBottomHyphen != 0 {
+				b.WriteString(`<w:compatSetting w:name="useWord2013TrackBottomHyphenation" w:uri="http://schemas.microsoft.com/office/word" w:val="0"/>`)
 			}
 			if d.compatDifferentiateMultirowTableHeaders {
 				b.WriteString(`<w:compatSetting w:name="differentiateMultirowTableHeaders" w:uri="http://schemas.microsoft.com/office/word" w:val="1"/>`)
+			} else if d.compatExplicitMask&docxCompatExpDiffMultirowHeaders != 0 {
+				b.WriteString(`<w:compatSetting w:name="differentiateMultirowTableHeaders" w:uri="http://schemas.microsoft.com/office/word" w:val="0"/>`)
 			}
 			if d.compatExactOnTop {
 				b.WriteString(`<w:compatSetting w:name="exactOnTop" w:uri="http://schemas.microsoft.com/office/word" w:val="1"/>`)
@@ -10122,9 +10375,30 @@ func (d *WordDocument) updateIndexAndTOAWithRanges(bmPages, bmEndPages map[strin
 			idxLocale = d.Properties.Language
 		}
 		idxSortMode := docxResolveCollationMode("", idxLocale)
-		if strings.Contains(strings.ToLower(instr), `\z`) {
-			idxSortMode = "stroke"
-		} else if strings.Contains(strings.ToLower(instr), `\y`) {
+		if spec.lcid != "" {
+			if loc, mode, ok := docxIndexLocaleFromLCID(spec.lcid); ok {
+				if loc != "" {
+					idxLocale = loc
+				}
+				idxSortMode = mode
+			}
+		} else if idxLocale == "" && idxSortMode == "unicode" {
+			for _, mk := range mainOrder {
+				hasCJK := false
+				for _, r := range groups[mk].name {
+					if isCJKRune(r) {
+						hasCJK = true
+						break
+					}
+				}
+				if hasCJK {
+					idxLocale = "zh-CN"
+					idxSortMode = "pinyin"
+					break
+				}
+			}
+		}
+		if spec.hasYomi && (spec.lcid == "" || strings.HasPrefix(strings.ToLower(idxLocale), "zh")) {
 			idxSortMode = "pinyin"
 		}
 		sort.Slice(mainOrder, func(i, j int) bool {
@@ -10135,11 +10409,15 @@ func (d *WordDocument) updateIndexAndTOAWithRanges(bmPages, bmEndPages map[strin
 		for _, mk := range mainOrder {
 			mg := groups[mk]
 			if spec.headingFmt != "" && len(mg.name) > 0 {
+				firstR := []rune(mg.name)[0]
 				var hd string
-				if idxSortMode == "stroke" {
-					hd = docxStrokeHeading([]rune(mg.name)[0])
-				} else {
-					hd = docxPinyinInitial([]rune(mg.name)[0])
+				switch idxSortMode {
+				case "stroke":
+					hd = docxStrokeHeading(firstR)
+				case "pinyin":
+					hd = docxPinyinInitial(firstR)
+				default:
+					hd = docxIndexUnicodeHeading(firstR)
 				}
 				if hd != lastHeading {
 					lastHeading = hd
@@ -13527,13 +13805,6 @@ func (d *WordDocument) ExecuteMailMergeWithRegionsContext(ctx context.Context, d
 	return out, nil
 }
 
-// AppendDocument 将另一WordDocument深度克隆并自动重编号合并样式、列表、批注、书签与脚注尾注追加至当前文档末尾
-// 入参: other 待追加的源文档指针
-// 返回: error 空参数错误
-func (d *WordDocument) AppendDocument(other *WordDocument) error {
-	return d.AppendDocumentWithOptions(other, WordAppendOptions{StyleConflict: WordStyleConflictUseDestination, KeepPageSetup: true})
-}
-
 // UpdateFields 统一重算全文档内容域、拓扑公式域、富文本IF域、SDT与裸TOC目录及页码域（支持透传布局选项并最多3轮收敛）
 // 入参: opts 可选布局ReaderOption（如字体目录或嵌入字体配置）
 // 返回: error 空文档或布局错误
@@ -16063,6 +16334,7 @@ func (d *WordDocument) writeToContext(ctx context.Context, w io.Writer, opts ...
 			"word/commentsextended.xml":   true,
 			"word/commentsextensible.xml": true,
 			"word/commentsids.xml":        true,
+			"word/tasks.xml":              true,
 			"word/people.xml":             true,
 			"docprops/core.xml":           true,
 			"docprops/app.xml":            true,
@@ -16084,6 +16356,7 @@ func (d *WordDocument) writeToContext(ctx context.Context, w io.Writer, opts ...
 			docxRelTypeCommentsExtended,
 			docxRelTypeCommentsExtensible,
 			docxRelTypeCommentsIDs,
+			docxRelTypeTasks,
 			docxRelTypePeople,
 		} {
 			markSrcRelManaged(rt)
@@ -16181,6 +16454,7 @@ func (d *WordDocument) writeToContext(ctx context.Context, w io.Writer, opts ...
 			docxRelTypeCommentsExtended:   true,
 			docxRelTypeCommentsExtensible: true,
 			docxRelTypeCommentsIDs:        true,
+			docxRelTypeTasks:              true,
 			docxRelTypePeople:             true,
 			relTypeHyperlink:              true,
 			relTypeImage:                  true,
@@ -17273,9 +17547,12 @@ func (s *docxWriterState) writeCommentsPart(docPart string, comments []WordComme
 	cexBuf.WriteString(docxXMLHeader)
 	cexBuf.WriteString(`<w16cex:commentsExtensible xmlns:w16cex="`)
 	cexBuf.WriteString(docxNSW16CEX)
+	cexBuf.WriteString(`" xmlns:w16="`)
+	cexBuf.WriteString(docxNSW16)
 	cexBuf.WriteString(`" xmlns:mc="`)
 	cexBuf.WriteString(docxNSMC)
-	cexBuf.WriteString(`" mc:Ignorable="w16cex">`)
+	cexBuf.WriteString(`" mc:Ignorable="w16cex w16">`)
+	var taskEntries []docxTaskWriteEntry
 	durableSeq := uint32(1)
 	assignedDurable := make(map[string]bool, len(items)+len(s.usedDurableIDs))
 	for k := range s.usedDurableIDs {
@@ -17299,6 +17576,16 @@ func (s *docxWriterState) writeCommentsPart(docPart string, comments []WordComme
 		} else {
 			assignedDurable[did] = true
 		}
+		if it.task != nil {
+			taskEntries = append(taskEntries, docxTaskWriteEntry{
+				durableID:  did,
+				dateUTC:    it.dateUTC,
+				author:     it.author,
+				userID:     it.userID,
+				providerID: it.providerID,
+				task:       it.task,
+			})
+		}
 		cidBuf.WriteString(`<w16cid:commentId w16cid:paraId="`)
 		writeXMLEscaped(&cidBuf, it.paraID)
 		cidBuf.WriteString(`" w16cid:durableId="`)
@@ -17312,9 +17599,9 @@ func (s *docxWriterState) writeCommentsPart(docPart string, comments []WordComme
 			writeXMLEscaped(&cexBuf, it.dateUTC)
 			cexBuf.WriteString(`"`)
 		}
-		if len(it.reactions) > 0 || it.task != nil || len(it.rawExtXML) > 0 {
+		if len(it.reactions) > 0 || len(it.rawExtXML) > 0 {
 			var extBuf bytes.Buffer
-			docxWriteCommentExtMetadataXML(&extBuf, it.reactions, it.task, it.rawExtXML)
+			docxWriteCommentExtMetadataXML(&extBuf, it.reactions, it.rawExtXML)
 			if extBuf.Len() > 0 {
 				cexBuf.WriteByte('>')
 				cexBuf.Write(extBuf.Bytes())
@@ -17334,6 +17621,13 @@ func (s *docxWriterState) writeCommentsPart(docPart string, comments []WordComme
 	commentsExtensiblePart := s.resolveAuxPartPath(docPart, docxRelTypeCommentsExtensible, "word/commentsExtensible.xml")
 	s.ow.addPart(commentsExtensiblePart, docxCTCommentsExtensible, cexBuf.Bytes())
 	s.addInternalRel(docPart, docxRelTypeCommentsExtensible, docxRelTargetPath(docPart, commentsExtensiblePart))
+	if len(taskEntries) > 0 {
+		var tasksBuf bytes.Buffer
+		docxWriteDocumentTasksXML(&tasksBuf, taskEntries)
+		tasksPart := s.resolveAuxPartPath(docPart, docxRelTypeTasks, "word/tasks.xml")
+		s.ow.addPart(tasksPart, docxCTTasks, tasksBuf.Bytes())
+		s.addInternalRel(docPart, docxRelTypeTasks, docxRelTargetPath(docPart, tasksPart))
+	}
 	seenAuthor := make(map[string]bool)
 	var pplBuf bytes.Buffer
 	pplBuf.WriteString(docxXMLHeader)
@@ -17888,7 +18182,12 @@ func (s *docxWriterState) buildPackageWithPart(d *WordDocument, docPart, mainCT 
 	if preserve && s.srcPkg != nil && s.srcPkg.hasPart(srcStylesPart) {
 		stylesChanged := !hasOrigSnap || docxHashStylesSnapshot(d.Styles, d.LatentStyles) != origStylesHash
 		defaultsChanged := !hasOrigSnap || docxHashDocDefaultsSnapshot(d.DocDefaults) != origDefaultsHash
-		latentChanged := !hasOrigSnap || ((d.LatentStyles != nil) != origHadLatent || (d.LatentStyles != nil && docxHashLatentStyles(d.LatentStyles) != origLatentHash))
+		latentChanged := false
+		if hasOrigSnap {
+			latentChanged = (d.LatentStyles != nil) != origHadLatent || (d.LatentStyles != nil && docxHashLatentStyles(d.LatentStyles) != origLatentHash)
+		} else if d.LatentStyles != nil {
+			latentChanged = true
+		}
 		if !stylesChanged && !defaultsChanged && !latentChanged && len(srcModified) == 0 && len(d.deletedStyles) == 0 {
 			stylesRawCopied = s.addRawSrcPart(srcStylesPart, docxCTStyles)
 		}

@@ -2138,9 +2138,29 @@ func parseChartSpacePreprocessed(data []byte, lookup chartFormulaLookup, lookupV
 				dc, hasDC := sc.attrString("dropZoneCategories")
 				dd, hasDD := sc.attrString("dropZoneData")
 				ds, hasDS := sc.attrString("dropZoneSeries")
-				if hasDF || hasDC || hasDD || hasDS {
+				hasAny := hasDF || hasDC || hasDD || hasDS
+				show := (hasDF && parseXMLBoolAttr(df)) || (hasDC && parseXMLBoolAttr(dc)) || (hasDD && parseXMLBoolAttr(dd)) || (hasDS && parseXMLBoolAttr(ds))
+				if sc.kind == xmlStart {
+					poDepth := sc.depth
+					for sc.next() {
+						if sc.kind == xmlEnd && sc.depth == poDepth-1 {
+							break
+						}
+						if sc.kind != xmlStart && sc.kind != xmlSelfClose {
+							continue
+						}
+						switch string(sc.local) {
+						case "dropZoneFilter", "dropZoneCategories", "dropZoneData", "dropZoneSeries":
+							hasAny = true
+							if chartBoolAttr(sc) {
+								show = true
+							}
+						}
+					}
+				}
+				if hasAny {
 					cs.pivotSource.hasShowFieldButtons = true
-					cs.pivotSource.showFieldButtons = (hasDF && parseXMLBoolAttr(df)) || (hasDC && parseXMLBoolAttr(dc)) || (hasDD && parseXMLBoolAttr(dd)) || (hasDS && parseXMLBoolAttr(ds))
+					cs.pivotSource.showFieldButtons = show
 				}
 			}
 		case "userShapes":
@@ -4779,7 +4799,7 @@ func scanChartAxis(sc *xmlScanner, kind string, budget *chartLimits) *chartAxis 
 	return ax
 }
 
-// scanChartDataTable 扫描<c:dTable>数据表边框开关、图例键开关与样式
+// scanChartDataTable 扫描<c:dTable>数据表边框开关、图例项标示开关与样式
 // 入参: sc XML流式扫描器
 // 返回: *chartDataTable 解析出的数据表配置
 func scanChartDataTable(sc *xmlScanner) *chartDataTable {

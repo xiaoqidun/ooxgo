@@ -5959,6 +5959,35 @@ func (c *fontCatalog) resolveGlyphNormalized(fam, norm string, effWeight int, ef
 	return primary, 0
 }
 
+// evictStyleBucketsLocked 在持有写锁前提下按批淘汰styleBuckets并同步清理styleCache中指向已淘汰桶的失效引用
+func (c *fontCatalog) evictStyleBucketsLocked() {
+	if len(c.styleBuckets) < fontCatalogMaxStyleEntries {
+		return
+	}
+	drop := fontCatalogMaxStyleEntries / 4
+	if drop < 1 {
+		drop = 1
+	}
+	evicted := make(map[*fontStyleBucket]struct{}, drop)
+	for k, bkt := range c.styleBuckets {
+		delete(c.styleBuckets, k)
+		if bkt != nil {
+			evicted[bkt] = struct{}{}
+		}
+		drop--
+		if drop == 0 {
+			break
+		}
+	}
+	if len(evicted) > 0 && len(c.styleCache) > 0 {
+		for sk, st := range c.styleCache {
+			if _, gone := evicted[st.bucket]; gone {
+				delete(c.styleCache, sk)
+			}
+		}
+	}
+}
+
 // storeRuneCache 将码点回退结果写入ASCII无锁分桶或并发安全非ASCII映射缓存
 // 入参: key 字体样式与码点组合缓存键, face 命中的字体面, gid 对应字形编号
 func (c *fontCatalog) storeRuneCache(key fontRuneKey, face *basefont.Face, gid uint16) {
@@ -5974,7 +6003,7 @@ func (c *fontCatalog) storeRuneCache(key fontRuneKey, face *basefont.Face, gid u
 			}
 			bkt = c.styleBuckets[sKey]
 			if bkt == nil {
-				evictMapBatch(c.styleBuckets, fontCatalogMaxStyleEntries)
+				c.evictStyleBucketsLocked()
 				bkt = &fontStyleBucket{}
 				c.styleBuckets[sKey] = bkt
 			}
@@ -6067,6 +6096,10 @@ func (c *fontCatalog) resolveCachedStyle(family string, weight int, bold, italic
 		ew, eb, ei := resolveEffectiveStyle(fam, weight, bold, italic)
 		sKey := fontStyleKey{family: norm, weight: ew, italic: ei}
 		c.mu.Lock()
+		if st, ok := c.styleCache[key]; ok {
+			c.mu.Unlock()
+			return st
+		}
 		if c.styleCache == nil {
 			c.styleCache = make(map[fontLineMetricsKey]resolvedFontStyle, 16)
 		}
@@ -6075,7 +6108,7 @@ func (c *fontCatalog) resolveCachedStyle(family string, weight int, bold, italic
 		}
 		bkt := c.styleBuckets[sKey]
 		if bkt == nil {
-			evictMapBatch(c.styleBuckets, fontCatalogMaxStyleEntries)
+			c.evictStyleBucketsLocked()
 			bkt = &fontStyleBucket{}
 			c.styleBuckets[sKey] = bkt
 		}
@@ -6282,6 +6315,7 @@ func (c *fontCatalog) measureRunesWithOpenTypeOpts(family string, weight int, bo
 		}
 		raw = raw[:w]
 		for i := range raw {
+			raw[i].origIdx = i
 			if raw[i].r != '\u200D' {
 				continue
 			}

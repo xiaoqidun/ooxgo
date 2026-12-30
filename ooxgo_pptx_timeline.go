@@ -181,22 +181,27 @@ type timelineExprParser struct {
 
 // timelineMorphObject 保存Morph切换期间单个逻辑对象的分组图元、包围盒、旋转角、透明度与主路径信息
 type timelineMorphObject struct {
-	key          string
-	shapeID      string
-	objectName   string
-	kind         string
-	bounds       gfxgo.Rect
-	hasBounds    bool
-	rotation     float64
-	hasRotation  bool
-	opacity      float64
-	primaryColor *gfxgo.Color
-	text         string
-	elems        []SceneElement
-	singlePath   *ScenePath
-	primaryPath  *ScenePath
-	primaryIdx   int
-	textElems    []SceneElement
+	key              string
+	shapeID          string
+	objectName       string
+	kind             string
+	bounds           gfxgo.Rect
+	hasBounds        bool
+	localW           float64
+	localH           float64
+	localCenter      gfxgo.Point
+	hasLocalSize     bool
+	rotation         float64
+	hasRotation      bool
+	opacity          float64
+	primaryColor     *gfxgo.Color
+	primaryTextColor *gfxgo.Color
+	text             string
+	elems            []SceneElement
+	singlePath       *ScenePath
+	primaryPath      *ScenePath
+	primaryIdx       int
+	textElems        []SceneElement
 }
 
 // timelineMorphTextToken 保存Morph按词或按字拆分的单个可独立平移缩放变色文本单元
@@ -896,10 +901,28 @@ func timelineEvaluateSlideAt(baseScene *PageScene, tl *SlideTimeline, step int, 
 		st := getState(hiddenKey)
 		st.visible = false
 	}
-	for _, tr := range tl.Tracks {
-		if tr.ClickStep < 0 {
-			continue
+	orderedTracks := make([]int, 0, len(tl.Tracks))
+	for ti, tr := range tl.Tracks {
+		if tr.ClickStep >= 0 && tr.ClickStep <= step {
+			orderedTracks = append(orderedTracks, ti)
 		}
+	}
+	sort.SliceStable(orderedTracks, func(i, j int) bool {
+		a, b := tl.Tracks[orderedTracks[i]], tl.Tracks[orderedTracks[j]]
+		if a.ClickStep != b.ClickStep {
+			return a.ClickStep < b.ClickStep
+		}
+		sa, sb := a.StartOffsetMs, b.StartOffsetMs
+		if !isFiniteFloat(sa) || sa < 0 {
+			sa = 0
+		}
+		if !isFiniteFloat(sb) || sb < 0 {
+			sb = 0
+		}
+		return sa < sb
+	})
+	for _, ti := range orderedTracks {
+		tr := tl.Tracks[ti]
 		keys := timelineResolveTrackTargets(tr, anchorBounds)
 		for _, key := range keys {
 			st := getState(key)
@@ -1489,16 +1512,29 @@ func timelineEmitMorphedPair(dst *[]SceneElement, fo, to timelineMorphObject, mo
 		}
 	}
 	matFrom, matTo := timelineComputeMorphMatricesWithRot(fo, to, ep)
-	if fo.primaryColor != nil && to.primaryColor != nil {
-		lerped := lerpColor(*fo.primaryColor, *to.primaryColor, ep)
+	hasPathColor := fo.primaryColor != nil && to.primaryColor != nil
+	hasTextColor := fo.primaryTextColor != nil && to.primaryTextColor != nil
+	if hasPathColor || hasTextColor {
 		foElems := slices.Clone(fo.elems)
 		toElems := slices.Clone(to.elems)
-		for i := range foElems {
-			timelineApplyColorTintToElement(&foElems[i], lerped)
+		var lerpedPath, lerpedText gfxgo.Color
+		if hasPathColor {
+			lerpedPath = lerpColor(*fo.primaryColor, *to.primaryColor, ep)
 		}
-		for i := range toElems {
-			timelineApplyColorTintToElement(&toElems[i], lerped)
+		if hasTextColor {
+			lerpedText = lerpColor(*fo.primaryTextColor, *to.primaryTextColor, ep)
 		}
+		applyTypedTint := func(elems []SceneElement) {
+			for i := range elems {
+				if elems[i].Kind == SceneElementPath && hasPathColor {
+					timelineApplyColorTintToElement(&elems[i], lerpedPath)
+				} else if elems[i].Kind == SceneElementText && hasTextColor {
+					timelineApplyColorTintToElement(&elems[i], lerpedText)
+				}
+			}
+		}
+		applyTypedTint(foElems)
+		applyTypedTint(toElems)
 		if 1.0-ep > 1e-4 {
 			timelineAppendOpacityWrappedElems(dst, foElems, matFrom, 1.0-ep)
 		}
@@ -1985,9 +2021,9 @@ func timelineExtractMorphObjects(elems []SceneElement) ([]SceneElement, []timeli
 					obj.text += " "
 				}
 				obj.text += elCopy.Text.Text
-				if obj.primaryColor == nil {
+				if obj.primaryTextColor == nil {
 					c := elCopy.Text.Color
-					obj.primaryColor = &c
+					obj.primaryTextColor = &c
 				}
 			}
 		case SceneElementImage:
@@ -2007,53 +2043,90 @@ func timelineExtractMorphObjects(elems []SceneElement) ([]SceneElement, []timeli
 			}
 		}
 	}
+	for i := range objs {
+		obj := &objs[i]
+		if !obj.hasBounds {
+			continue
+		}
+		if obj.hasRotation && math.Abs(obj.rotation) > 1e-5 {
+			unrot := gfxgo.Rotate(-obj.rotation)
+			var lb gfxgo.Rect
+			hasLB := false
+			for _, el := range obj.elems {
+				if b, bok := timelineElementBounds(el, unrot); bok {
+					if !hasLB {
+						lb = b
+						hasLB = true
+					} else {
+						lb = lb.Union(b)
+					}
+				}
+			}
+			if hasLB && lb.Width() > 1e-4 && lb.Height() > 1e-4 {
+				obj.localW = lb.Width()
+				obj.localH = lb.Height()
+				obj.localCenter = gfxgo.Rotate(obj.rotation).TransformPoint(lb.Center())
+				obj.hasLocalSize = true
+				continue
+			}
+		}
+		obj.localW = obj.bounds.Width()
+		obj.localH = obj.bounds.Height()
+		obj.localCenter = obj.bounds.Center()
+		obj.hasLocalSize = true
+	}
 	return bgElems, objs
 }
 
-// timelineComputeMorphMatrices 计算源对象与目标对象平滑过渡到插值包围盒的两个二维仿射矩阵
-// 入参: fb 源包围盒, tb 目标包围盒, valid 是否均具备有效包围盒, ep 缓动进度[0,1]
-// 返回: gfxgo.Matrix 源对象变换矩阵, gfxgo.Matrix 目标对象变换矩阵
-func timelineComputeMorphMatrices(fb, tb gfxgo.Rect, valid bool, ep float64) (gfxgo.Matrix, gfxgo.Matrix) {
-	if !valid || fb.Width() <= 1e-4 || fb.Height() <= 1e-4 || tb.Width() <= 1e-4 || tb.Height() <= 1e-4 {
-		return gfxgo.Identity(), gfxgo.Identity()
-	}
-	fc := fb.Center()
-	tc := tb.Center()
-	cx := fc.X + (tc.X-fc.X)*ep
-	cy := fc.Y + (tc.Y-fc.Y)*ep
-	w := fb.Width() + (tb.Width()-fb.Width())*ep
-	h := fb.Height() + (tb.Height()-fb.Height())*ep
-	mFrom := gfxgo.Translate(cx, cy).Mul(gfxgo.Scale(w/fb.Width(), h/fb.Height())).Mul(gfxgo.Translate(-fc.X, -fc.Y))
-	mTo := gfxgo.Translate(cx, cy).Mul(gfxgo.Scale(w/tb.Width(), h/tb.Height())).Mul(gfxgo.Translate(-tc.X, -tc.Y))
-	return mFrom, mTo
-}
-
-// timelineComputeMorphMatricesWithRot 计算含位置、缩放与最短弧旋转插值的源与目标Morph仿射矩阵
+// timelineComputeMorphMatricesWithRot 基于旋转前局部原始宽高与最短弧旋转插值计算源与目标Morph仿射矩阵
 // 入参: fo 源Morph对象, to 目标Morph对象, ep 缓动进度[0,1]
 // 返回: gfxgo.Matrix 源对象变换矩阵, gfxgo.Matrix 目标对象变换矩阵
 func timelineComputeMorphMatricesWithRot(fo, to timelineMorphObject, ep float64) (gfxgo.Matrix, gfxgo.Matrix) {
-	valid := fo.hasBounds && to.hasBounds
-	if !valid || fo.bounds.Width() <= 1e-4 || fo.bounds.Height() <= 1e-4 || to.bounds.Width() <= 1e-4 || to.bounds.Height() <= 1e-4 {
+	if !fo.hasBounds || !to.hasBounds {
 		return gfxgo.Identity(), gfxgo.Identity()
 	}
-	fc := fo.bounds.Center()
-	tc := to.bounds.Center()
+	fw, fh, fc := fo.bounds.Width(), fo.bounds.Height(), fo.bounds.Center()
+	if fo.hasLocalSize && fo.localW > 1e-4 && fo.localH > 1e-4 {
+		fw, fh, fc = fo.localW, fo.localH, fo.localCenter
+	}
+	tw, th, tc := to.bounds.Width(), to.bounds.Height(), to.bounds.Center()
+	if to.hasLocalSize && to.localW > 1e-4 && to.localH > 1e-4 {
+		tw, th, tc = to.localW, to.localH, to.localCenter
+	}
+	if fw <= 1e-4 || fh <= 1e-4 || tw <= 1e-4 || th <= 1e-4 {
+		return gfxgo.Identity(), gfxgo.Identity()
+	}
 	cx := fc.X + (tc.X-fc.X)*ep
 	cy := fc.Y + (tc.Y-fc.Y)*ep
-	w := fo.bounds.Width() + (to.bounds.Width()-fo.bounds.Width())*ep
-	h := fo.bounds.Height() + (to.bounds.Height()-fo.bounds.Height())*ep
-	dRot := 0.0
-	if fo.hasRotation && to.hasRotation {
-		dRot = timelineShortestAngleDiff(fo.rotation, to.rotation)
+	w := fw + (tw-fw)*ep
+	h := fh + (th-fh)*ep
+	r0, r1 := 0.0, 0.0
+	if fo.hasRotation {
+		r0 = fo.rotation
 	}
+	if to.hasRotation {
+		r1 = to.rotation
+	}
+	dRot := timelineShortestAngleDiff(r0, r1)
+	rMid := r0 + dRot*ep
 	mFrom := gfxgo.Translate(cx, cy)
-	mTo := gfxgo.Translate(cx, cy)
-	if math.Abs(dRot) > 1e-5 {
-		mFrom = mFrom.Mul(gfxgo.Rotate(dRot * ep))
-		mTo = mTo.Mul(gfxgo.Rotate(-dRot * (1.0 - ep)))
+	if math.Abs(rMid) > 1e-5 {
+		mFrom = mFrom.Mul(gfxgo.Rotate(rMid))
 	}
-	mFrom = mFrom.Mul(gfxgo.Scale(w/fo.bounds.Width(), h/fo.bounds.Height())).Mul(gfxgo.Translate(-fc.X, -fc.Y))
-	mTo = mTo.Mul(gfxgo.Scale(w/to.bounds.Width(), h/to.bounds.Height())).Mul(gfxgo.Translate(-tc.X, -tc.Y))
+	mFrom = mFrom.Mul(gfxgo.Scale(w/fw, h/fh))
+	if math.Abs(r0) > 1e-5 {
+		mFrom = mFrom.Mul(gfxgo.Rotate(-r0))
+	}
+	mFrom = mFrom.Mul(gfxgo.Translate(-fc.X, -fc.Y))
+	mTo := gfxgo.Translate(cx, cy)
+	if math.Abs(rMid) > 1e-5 {
+		mTo = mTo.Mul(gfxgo.Rotate(rMid))
+	}
+	mTo = mTo.Mul(gfxgo.Scale(w/tw, h/th))
+	if math.Abs(r1) > 1e-5 {
+		mTo = mTo.Mul(gfxgo.Rotate(-r1))
+	}
+	mTo = mTo.Mul(gfxgo.Translate(-tc.X, -tc.Y))
 	return mFrom, mTo
 }
 
@@ -2899,25 +2972,25 @@ func timelineApplyAttrTracks(st *timelineTargetState, tracks []SlideTimelineAttr
 		switch attr {
 		case "ppt_x":
 			if hasNum {
-				if nx := st.dx + val*pageW - rect.Center().X; isFiniteFloat(nx) {
+				if nx := val*pageW - rect.Center().X; isFiniteFloat(nx) {
 					st.dx = nx
 				}
 			}
 		case "ppt_y":
 			if hasNum {
-				if ny := st.dy + val*pageH - rect.Center().Y; isFiniteFloat(ny) {
+				if ny := val*pageH - rect.Center().Y; isFiniteFloat(ny) {
 					st.dy = ny
 				}
 			}
 		case "ppt_w":
 			if hasNum && rect.Width() > 1e-4 {
-				if nsx := st.scaleX * math.Max((val*pageW)/rect.Width(), 0.01); isFiniteFloat(nsx) {
+				if nsx := math.Max((val*pageW)/rect.Width(), 0.01); isFiniteFloat(nsx) {
 					st.scaleX = nsx
 				}
 			}
 		case "ppt_h":
 			if hasNum && rect.Height() > 1e-4 {
-				if nsy := st.scaleY * math.Max((val*pageH)/rect.Height(), 0.01); isFiniteFloat(nsy) {
+				if nsy := math.Max((val*pageH)/rect.Height(), 0.01); isFiniteFloat(nsy) {
 					st.scaleY = nsy
 				}
 			}
@@ -3772,16 +3845,16 @@ func (r *Reader) ExpandSlideBuildSteps(ctx context.Context, slideIndex int) ([]*
 }
 
 // SlideTimeline 编译并返回内存Presentation中指定0基幻灯片索引的动态时间轴模型
-// 入参: slideIdx 0基幻灯片索引
+// 入参: slideIndex 0基幻灯片索引
 // 返回: *SlideTimeline 已编译动态时间轴, error 参数为空或越界错误
-func (p *Presentation) SlideTimeline(slideIdx int) (*SlideTimeline, error) {
-	return p.SlideTimelineContext(context.Background(), slideIdx)
+func (p *Presentation) SlideTimeline(slideIndex int) (*SlideTimeline, error) {
+	return p.SlideTimelineContext(context.Background(), slideIndex)
 }
 
 // SlideTimelineContext 携带上下文编译并返回内存Presentation中指定0基幻灯片索引的动态时间轴模型
-// 入参: ctx 取消上下文，nil采用Background, slideIdx 0基幻灯片索引
+// 入参: ctx 取消上下文，nil采用Background, slideIndex 0基幻灯片索引
 // 返回: *SlideTimeline 已编译动态时间轴, error 取消、参数为空或越界错误
-func (p *Presentation) SlideTimelineContext(ctx context.Context, slideIdx int) (*SlideTimeline, error) {
+func (p *Presentation) SlideTimelineContext(ctx context.Context, slideIndex int) (*SlideTimeline, error) {
 	if p == nil {
 		return nil, ErrNilArgument
 	}
@@ -3791,10 +3864,10 @@ func (p *Presentation) SlideTimelineContext(ctx context.Context, slideIdx int) (
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if slideIdx < 0 || slideIdx >= len(p.Slides) {
-		return nil, fmt.Errorf("%w: slide index %d out of [0,%d)", ErrOutOfRange, slideIdx, len(p.Slides))
+	if slideIndex < 0 || slideIndex >= len(p.Slides) {
+		return nil, fmt.Errorf("%w: slide index %d out of [0,%d)", ErrOutOfRange, slideIndex, len(p.Slides))
 	}
-	return CompileSlideTimeline(p.Slides[slideIdx]), nil
+	return CompileSlideTimeline(p.Slides[slideIndex]), nil
 }
 
 // ExpandSlideBuildSteps 将内存Presentation中指定0基幻灯片的点击构建步骤展开为多帧静态PageScene切片

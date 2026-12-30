@@ -781,11 +781,7 @@ func validateOPCStreamLimits(ra io.ReaderAt, size int64, limits ContainerLimits)
 	}
 	var sumTotal uint64
 	var sumRels uint64
-	for name, f := range pkg.files {
-		if f == nil {
-			continue
-		}
-		uSize := f.UncompressedSize64
+	checkEntry := func(name string, uSize uint64) error {
 		if limits.MaxPartBytes > 0 && uSize > uint64(limits.MaxPartBytes) {
 			return fmt.Errorf("%w: opc part %q size %d exceeds limit %d", ErrLimitExceeded, name, uSize, limits.MaxPartBytes)
 		}
@@ -803,6 +799,30 @@ func validateOPCStreamLimits(ra io.ReaderAt, size int64, limits ContainerLimits)
 				return fmt.Errorf("%w: opc rels decompressed size exceeds limit %d", ErrLimitExceeded, limits.MaxRelsBytes)
 			}
 			sumRels += uSize
+		}
+		return nil
+	}
+	if pkg.fastZip != nil && pkg.files == nil {
+		for _, slot := range pkg.fastZip.slots {
+			if slot == 0 {
+				continue
+			}
+			fidx := int(slot - 1)
+			if pkg.fastZip.entries[fidx].isDir {
+				continue
+			}
+			if err := checkEntry(pkg.fastZip.key(fidx), pkg.fastZip.entries[fidx].uncompSize); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for name, f := range pkg.files {
+		if f == nil {
+			continue
+		}
+		if err := checkEntry(name, f.UncompressedSize64); err != nil {
+			return err
 		}
 	}
 	return nil

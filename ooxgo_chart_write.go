@@ -279,14 +279,14 @@ type ChartPivotSource struct {
 	ShowFieldButtons *bool
 }
 
-// ChartSurfaceStyle 表示三维图表地板、侧墙或背墙的厚度、填充与描边样式
+// ChartSurfaceStyle 表示三维图表基底、侧墙或背墙的厚度、填充与描边样式
 type ChartSurfaceStyle struct {
 	Thickness int
 	Fill      *ScenePaint
 	Stroke    *SceneStroke
 }
 
-// ChartDataTable 表示图表底部内嵌数据表的边框开关、图例键显示、填充边框与字体样式配置
+// ChartDataTable 表示图表底部内嵌数据表的边框开关、图例项标示显示、填充边框与字体样式配置
 type ChartDataTable struct {
 	ShowHorizontalBorder *bool
 	ShowVerticalBorder   *bool
@@ -1491,23 +1491,99 @@ func buildChartSpaceXMLWithRels(c *Chart, externalRelID, userShapesRID string) [
 	}
 	hidePivotBtns := work.PivotSource != nil && work.PivotSource.ShowFieldButtons != nil && !*work.PivotSource.ShowFieldButtons
 	if hidePivotBtns {
-		pivotOptExt := `<c:ext uri="{781A3756-C4B2-4CAC-9D66-4F8BD8637D16}" xmlns:c14="http://schemas.microsoft.com/office/drawing/2007/8/2/chart"><c14:pivotOptions><c14:dropZoneFilter val="0"/><c14:dropZoneCategories val="0"/><c14:dropZoneData val="0"/><c14:dropZoneSeries val="0"/></c14:pivotOptions></c:ext>`
 		if len(work.RawExtXML) > 0 && chartIsWellFormedChartInnerXML(string(work.RawExtXML)) {
-			s := string(work.RawExtXML)
-			if endIdx := strings.LastIndex(s, "</c:extLst>"); endIdx >= 0 {
-				buf = append(buf, s[:endIdx]...)
-				buf = append(buf, pivotOptExt...)
-				buf = append(buf, s[endIdx:]...)
-			} else {
-				buf = append(buf, work.RawExtXML...)
-			}
+			buf = chartAppendRawExtWithPivotOptions(buf, work.RawExtXML)
 		} else {
-			buf = append(buf, `<c:extLst>`+pivotOptExt+`</c:extLst>`...)
+			buf = append(buf, `<c:extLst><c:ext uri="{781A3756-C4B2-4CAC-9D66-4F8BD8637D16}" xmlns:c14="http://schemas.microsoft.com/office/drawing/2007/8/2/chart"><c14:pivotOptions><c14:dropZoneFilter val="0"/><c14:dropZoneCategories val="0"/><c14:dropZoneData val="0"/><c14:dropZoneSeries val="0"/></c14:pivotOptions></c:ext></c:extLst>`...)
 		}
 	} else if len(work.RawExtXML) > 0 && chartIsWellFormedChartInnerXML(string(work.RawExtXML)) {
 		buf = append(buf, work.RawExtXML...)
 	}
 	return append(buf, `</c:chartSpace>`...)
+}
+
+// chartAppendRawExtWithPivotOptions 使用流式xmlScanner将透视图字段按钮隐藏扩展结构化合并到原始RawExtXML的顶层extLst中
+// 入参: buf 目标XML字节缓冲, rawExt 合法的原始扩展XML片段
+// 返回: []byte 追加合并结果后的XML字节缓冲
+func chartAppendRawExtWithPivotOptions(buf, rawExt []byte) []byte {
+	const pivotExtBody = ` uri="{781A3756-C4B2-4CAC-9D66-4F8BD8637D16}" xmlns:c14="http://schemas.microsoft.com/office/drawing/2007/8/2/chart"><c14:pivotOptions><c14:dropZoneFilter val="0"/><c14:dropZoneCategories val="0"/><c14:dropZoneData val="0"/><c14:dropZoneSeries val="0"/></c14:pivotOptions>`
+	buildExtElem := func(pfx []byte, ns string) string {
+		if len(pfx) > 0 {
+			p := string(pfx)
+			return "<" + p + ":ext" + pivotExtBody + "</" + p + ":ext>"
+		}
+		if ns == chartNSChart {
+			return "<ext" + pivotExtBody + "</ext>"
+		}
+		return "<c:ext" + pivotExtBody + "</c:ext>"
+	}
+	rawExt = bytes.TrimPrefix(rawExt, []byte{0xEF, 0xBB, 0xBF})
+	sc := newXMLScanner(rawExt)
+	inTarget := false
+	var curPrefix []byte
+	var curNS string
+	var matchKind xmlEventKind
+	matchStart := -1
+	matchEnd := -1
+	var matchRawName []byte
+	var matchPrefix []byte
+	var matchNS string
+	isTargetExtLst := func() bool {
+		if sc.depth != 1 || !sc.isLocal("extLst") {
+			return false
+		}
+		ns := sc.namespaceURI()
+		if ns != "" {
+			return ns == chartNSChart
+		}
+		pfx := sc.prefix()
+		return len(pfx) == 0 || bytes.Equal(pfx, []byte("c"))
+	}
+	for sc.next() {
+		switch sc.kind {
+		case xmlSelfClose:
+			if isTargetExtLst() && sc.tagStart >= 0 && sc.pos > sc.tagStart+2 && sc.pos <= len(rawExt) && rawExt[sc.pos-2] == '/' && rawExt[sc.pos-1] == '>' {
+				matchKind = xmlSelfClose
+				matchStart = sc.tagStart
+				matchEnd = sc.pos
+				matchRawName = sc.rawName
+				matchPrefix = sc.prefix()
+				matchNS = sc.namespaceURI()
+			}
+		case xmlStart:
+			if isTargetExtLst() {
+				inTarget = true
+				curPrefix = sc.prefix()
+				curNS = sc.namespaceURI()
+			}
+		case xmlEnd:
+			if inTarget && sc.depth == 1 && sc.tagStart >= 0 && sc.tagStart <= len(rawExt) {
+				matchKind = xmlEnd
+				matchStart = sc.tagStart
+				matchPrefix = curPrefix
+				matchNS = curNS
+				inTarget = false
+			}
+		}
+	}
+	switch matchKind {
+	case xmlEnd:
+		buf = append(buf, rawExt[:matchStart]...)
+		buf = append(buf, buildExtElem(matchPrefix, matchNS)...)
+		return append(buf, rawExt[matchStart:]...)
+	case xmlSelfClose:
+		buf = append(buf, rawExt[:matchEnd-2]...)
+		buf = append(buf, '>')
+		buf = append(buf, buildExtElem(matchPrefix, matchNS)...)
+		buf = append(buf, "</"...)
+		buf = append(buf, matchRawName...)
+		buf = append(buf, '>')
+		return append(buf, rawExt[matchEnd:]...)
+	default:
+		buf = append(buf, rawExt...)
+		buf = append(buf, `<c:extLst><c:ext`+pivotExtBody+`</c:ext></c:extLst>`...)
+		return buf
+	}
 }
 
 // chartRawSkipNonElement 跳过XML注释、CDATA、处理指令与DOCTYPE声明并返回新扫描游标

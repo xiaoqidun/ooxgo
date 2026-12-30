@@ -111,8 +111,12 @@ const (
 	pptxNSAM3D                     = "http://schemas.microsoft.com/office/drawing/2017/model3d"
 	pptxGuideExtURI                = "{27BBF7A9-308A-43DC-89C8-2F10F3537804}"
 	pptxCreationIDExtURI           = "{BB962C8B-B14F-4D97-AF65-F5344CB8AC3E}"
-	pptxRelTypeMediaCaption        = "http://schemas.microsoft.com/office/2018/10/relationships/mediaCaption"
-	pptxMediaCaptionExtURI         = "{C809E6BB-EFED-4CB3-B8DF-B2B1F0674C0E}"
+	pptxNSP166                     = "http://schemas.microsoft.com/office/powerpoint/2016/6/main"
+	pptxNSSlideZoom                = "http://schemas.microsoft.com/office/powerpoint/2016/slidezoom"
+	pptxNSSectionZoom              = "http://schemas.microsoft.com/office/powerpoint/2016/sectionzoom"
+	pptxNSSummaryZoom              = "http://schemas.microsoft.com/office/powerpoint/2016/summaryzoom"
+	pptxRelTypeMediaTrack          = "http://schemas.microsoft.com/office/2017/04/relationships/track"
+	pptxTracksInfoExtURI           = "{3AFAAA56-56D3-431D-BCD4-E75A35582382}"
 	pptxRelTypeThemeVariantManager = "http://schemas.microsoft.com/office/2012/relationships/themeVariantManager"
 	pptxRelTypeThemeVariant        = "http://schemas.microsoft.com/office/2012/relationships/themeVariant"
 	pptxCTThemeVariantManager      = "application/vnd.ms-powerpoint.themeVariantManager+xml"
@@ -809,8 +813,10 @@ type Presentation struct {
 	origNotesMasterSnap                 [32]byte
 	origHandoutMasterSnap               [32]byte
 	origDefTxStyleSnap                  [32]byte
+	origExtLstSnap                      [32]byte
 	hasOrigMetaSnap                     bool
 	stripThumbnails                     bool
+	personalInfoStripped                bool
 	directFont                          *pptxDirectFontState
 	extLstXML                           []byte
 	extRels                             []opcRel
@@ -6252,7 +6258,7 @@ func pptxScanACPreserve(raw []byte, includeTransitionControl bool) bool {
 				}
 			}
 			switch loc {
-			case "model3d", "sectionZoom", "slideZoom", "summaryZoom", "cameo", "contentPart", "ink":
+			case "model3d", "sldZm", "sectionZm", "summaryZm", "sldZmObj", "sectionZmObj", "summaryZmObj", "zmPr", "sectionZoom", "slideZoom", "summaryZoom", "cameo", "contentPart", "ink":
 				return true
 			case "transition", "control":
 				if includeTransitionControl {
@@ -6261,7 +6267,7 @@ func pptxScanACPreserve(raw []byte, includeTransitionControl bool) bool {
 			}
 			pfx := string(sc.prefix())
 			switch pfx {
-			case "am3d", "a3danim", "p216", "p223", "p228", "inkml", "msink", "aink", "cx":
+			case "am3d", "a3danim", "p166", "pslz", "psez", "psuz", "p216", "p223", "p228", "inkml", "msink", "aink", "cx":
 				return true
 			case "p173":
 				if includeTransitionControl {
@@ -6271,6 +6277,10 @@ func pptxScanACPreserve(raw []byte, includeTransitionControl bool) bool {
 			if ns := strings.ToLower(sc.namespaceURI()); ns != "" {
 				if strings.Contains(ns, "/drawing/2017/model3d") ||
 					strings.Contains(ns, "/drawing/2014/chartex") ||
+					strings.Contains(ns, "/powerpoint/2016/6/main") ||
+					strings.Contains(ns, "/powerpoint/2016/slidezoom") ||
+					strings.Contains(ns, "/powerpoint/2016/sectionzoom") ||
+					strings.Contains(ns, "/powerpoint/2016/summaryzoom") ||
 					strings.Contains(ns, "/powerpoint/2021/6/main") ||
 					strings.Contains(ns, "/powerpoint/2022/3/main") ||
 					strings.Contains(ns, "/powerpoint/2022/8/main") ||
@@ -6690,6 +6700,29 @@ func pptxScanNVProps(sc *xmlScanner, el *pptxRawElement) {
 					el.mediaBookmarks = append(el.mediaBookmarks, SlideMediaBookmark{
 						Name:   bmkName,
 						TimeMs: int(bmkTime),
+					})
+				}
+			case "track":
+				capRID := ""
+				for _, k := range []string{"r:link", "link", "r:embed", "embed"} {
+					if v, ok := sc.attrString(k); ok && v != "" {
+						capRID = v
+						break
+					}
+				}
+				if capRID == "" {
+					if v, ok := sc.attrByLocal("link"); ok && len(v) > 0 {
+						capRID = decodeXMLText(v)
+					} else if v, ok := sc.attrByLocal("embed"); ok && len(v) > 0 {
+						capRID = decodeXMLText(v)
+					}
+				}
+				if capRID != "" {
+					el.mediaCaptions = append(el.mediaCaptions, pptxRawMediaCaption{
+						rid:    capRID,
+						label:  sc.attrValue("label"),
+						lang:   sc.attrValue("lang"),
+						format: sc.attrValue("format"),
 					})
 				}
 			case "caption":
@@ -14952,7 +14985,8 @@ func pptxRenderTextBoxVerticalEA(scene *PageScene, fonts *fontCatalog, innerX, i
 			if hasVert3D {
 				if el.Kind == SceneElementPath && el.Path != nil && !el.Path.Path.Empty() {
 					back3D, front3D := dmlBuild3DExtrusionElements(el.Path.Path, el.Path.Fill, opts.bodyShape3D, opts.bodyScene3D, shapeMat, opts.theme, opts.clrMap, nil)
-					el.Path.Path = dmlProject3DFrontPath(el.Path.Path, opts.bodyScene3D, el.Path.Path.Bounds())
+					pb := el.Path.Path.Bounds()
+					el.Path.Path = dmlProject3DFrontPathWithZ(el.Path.Path, opts.bodyScene3D, dmlFrontFaceZ(opts.bodyShape3D, pb), pb)
 					scene.Elements = append(scene.Elements, back3D...)
 					prefixSceneElementMatrix(&el, shapeMat)
 					scene.Elements = append(scene.Elements, el)
@@ -14995,7 +15029,8 @@ func pptxRenderTextBoxVerticalEA(scene *PageScene, fonts *fontCatalog, innerX, i
 						back3D, front3D := dmlBuild3DExtrusionElements(tr.glyphPath, fill, opts.bodyShape3D, opts.bodyScene3D, shapeMat, opts.theme, opts.clrMap, nil)
 						scene.Elements = append(scene.Elements, back3D...)
 						if dmlScene3DHasProj(opts.bodyScene3D) {
-							projPath := dmlProject3DFrontPath(tr.glyphPath, opts.bodyScene3D, refBounds)
+							frontZ := dmlFrontFaceZ(opts.bodyShape3D, refBounds)
+							projPath := dmlProject3DFrontPathWithZ(tr.glyphPath, opts.bodyScene3D, frontZ, refBounds)
 							scene.AddPath(&ScenePath{
 								Path:     projPath,
 								Fill:     fill,
@@ -15006,7 +15041,7 @@ func pptxRenderTextBoxVerticalEA(scene *PageScene, fonts *fontCatalog, innerX, i
 								Effects:  cloneSceneEffectsPtr(el.Text.Effects),
 							})
 							if !tr.synBoldPath.Empty() {
-								projBold := dmlProject3DFrontPath(tr.synBoldPath, opts.bodyScene3D, refBounds)
+								projBold := dmlProject3DFrontPathWithZ(tr.synBoldPath, opts.bodyScene3D, frontZ, refBounds)
 								bw := math.Max(el.Text.FontSize*0.032, 0.35)
 								scene.AddPath(&ScenePath{
 									Path:    projBold,
@@ -15016,7 +15051,7 @@ func pptxRenderTextBoxVerticalEA(scene *PageScene, fonts *fontCatalog, innerX, i
 								})
 							}
 							if !tr.fillDecor.Empty() {
-								projDecor := dmlProject3DFrontPath(tr.fillDecor, opts.bodyScene3D, refBounds)
+								projDecor := dmlProject3DFrontPathWithZ(tr.fillDecor, opts.bodyScene3D, frontZ, refBounds)
 								decorFill := fill
 								if el.Text.UnderlineColor != nil && el.Text.Underline {
 									decorFill = SolidScenePaint(*el.Text.UnderlineColor)
@@ -15033,7 +15068,7 @@ func pptxRenderTextBoxVerticalEA(scene *PageScene, fonts *fontCatalog, innerX, i
 								if sd.path.Empty() {
 									continue
 								}
-								projSD := dmlProject3DFrontPath(sd.path, opts.bodyScene3D, refBounds)
+								projSD := dmlProject3DFrontPathWithZ(sd.path, opts.bodyScene3D, frontZ, refBounds)
 								w := sd.width
 								if w <= 0 {
 									w = math.Max(el.Text.FontSize*0.065, 0.5)
@@ -15055,7 +15090,7 @@ func pptxRenderTextBoxVerticalEA(scene *PageScene, fonts *fontCatalog, innerX, i
 								if cl.path.Empty() {
 									continue
 								}
-								projCL := dmlProject3DFrontPath(cl.path, opts.bodyScene3D, refBounds)
+								projCL := dmlProject3DFrontPathWithZ(cl.path, opts.bodyScene3D, frontZ, refBounds)
 								lf := SolidScenePaint(cl.color)
 								if cl.paint != nil && cl.paint.Kind != ScenePaintNone {
 									lf = *cl.paint
@@ -15205,7 +15240,8 @@ func pptxRenderFollowPathWordArt(scene *PageScene, fonts *fontCatalog, temp *Pag
 						if has3D {
 							back3D, front3D = dmlBuild3DExtrusionElements(wp, fill, opts.bodyShape3D, opts.bodyScene3D, warpMat, opts.theme, opts.clrMap, nil)
 							if dmlScene3DHasProj(opts.bodyScene3D) {
-								drawWP = dmlProject3DFrontPath(wp, opts.bodyScene3D, wp.Bounds())
+								wb := wp.Bounds()
+								drawWP = dmlProject3DFrontPathWithZ(wp, opts.bodyScene3D, dmlFrontFaceZ(opts.bodyShape3D, wb), wb)
 							}
 						}
 						scene.Elements = append(scene.Elements, back3D...)
@@ -15650,7 +15686,8 @@ func pptxRenderFollowPathWordArt(scene *PageScene, fonts *fontCatalog, temp *Pag
 							back3D, front3D := dmlBuild3DExtrusionElements(localPath, localFill, opts.bodyShape3D, opts.bodyScene3D, gMat, opts.theme, opts.clrMap, nil)
 							drawP := localPath
 							if dmlScene3DHasProj(opts.bodyScene3D) {
-								drawP = dmlProject3DFrontPath(localPath, opts.bodyScene3D, localPath.Bounds())
+								lb := localPath.Bounds()
+								drawP = dmlProject3DFrontPathWithZ(localPath, opts.bodyScene3D, dmlFrontFaceZ(opts.bodyShape3D, lb), lb)
 							}
 							scene.Elements = append(scene.Elements, back3D...)
 							scene.AddPath(&ScenePath{
@@ -16194,7 +16231,8 @@ func pptxRenderWarpedTextBox(scene *PageScene, fonts *fontCatalog, lines []pptxV
 								if has3D {
 									back3D, front3D := dmlBuild3DExtrusionElements(wp, lf, opts.bodyShape3D, opts.bodyScene3D, warpMat, opts.theme, opts.clrMap, nil)
 									if dmlScene3DHasProj(opts.bodyScene3D) {
-										drawWP = dmlProject3DFrontPath(wp, opts.bodyScene3D, wp.Bounds())
+										wb := wp.Bounds()
+										drawWP = dmlProject3DFrontPathWithZ(wp, opts.bodyScene3D, dmlFrontFaceZ(opts.bodyShape3D, wb), wb)
 									}
 									for _, b3 := range back3D {
 										ringItems = append(ringItems, ringItem{z: z, elem: b3})
@@ -16502,7 +16540,8 @@ func pptxRenderWarpedTextBox(scene *PageScene, fonts *fontCatalog, lines []pptxV
 					if dmlHas3DSceneOrShape(opts.bodyScene3D, opts.bodyShape3D) {
 						back3D, front3D = dmlBuild3DExtrusionElements(wp, fill, opts.bodyShape3D, opts.bodyScene3D, warpMat, opts.theme, opts.clrMap, nil)
 						if dmlScene3DHasProj(opts.bodyScene3D) {
-							drawWP = dmlProject3DFrontPath(wp, opts.bodyScene3D, wp.Bounds())
+							wb := wp.Bounds()
+							drawWP = dmlProject3DFrontPathWithZ(wp, opts.bodyScene3D, dmlFrontFaceZ(opts.bodyShape3D, wb), wb)
 						}
 					}
 					scene.Elements = append(scene.Elements, back3D...)
@@ -17089,7 +17128,8 @@ func pptxRenderTextBoxWithPreLayout(scene *PageScene, fonts *fontCatalog, boxW, 
 					back3D, front3D := dmlBuild3DExtrusionElements(gp, fill, opts.bodyShape3D, opts.bodyScene3D, effShapeMat, opts.theme, opts.clrMap, nil)
 					scene.Elements = append(scene.Elements, back3D...)
 					if dmlScene3DHasProj(opts.bodyScene3D) {
-						projPath := dmlProject3DFrontPath(gp, opts.bodyScene3D, gp.Bounds())
+						gb := gp.Bounds()
+						projPath := dmlProject3DFrontPathWithZ(gp, opts.bodyScene3D, dmlFrontFaceZ(opts.bodyShape3D, gb), gb)
 						scene.AddPath(&ScenePath{
 							Path:     projPath,
 							Fill:     fill,
@@ -19246,11 +19286,22 @@ func pptxCloneTable(src *SlideTable) *SlideTable {
 				cp.FillPaint = cloneScenePaintPtr(cell.FillPaint)
 				for b := 0; b < 4; b++ {
 					cp.Borders[b] = cloneSceneStrokePtr(cell.Borders[b])
+					cp.borderFromStyleSnap[b] = cloneSceneStrokePtr(cell.borderFromStyleSnap[b])
 				}
 				cp.DiagTLBR = cloneSceneStrokePtr(cell.DiagTLBR)
 				cp.DiagBLTR = cloneSceneStrokePtr(cell.DiagBLTR)
 				cp.Cell3D = cloneTableCell3D(cell.Cell3D)
 				cp.TextWrap = pptxCloneBoolPtr(cell.TextWrap)
+				cp.TextSpaceFirstLastParagraph = pptxCloneBoolPtr(cell.TextSpaceFirstLastParagraph)
+				if len(cell.TextWarpAdjusts) > 0 {
+					cp.TextWarpAdjusts = make(map[string]float64, len(cell.TextWarpAdjusts))
+					for k, v := range cell.TextWarpAdjusts {
+						cp.TextWarpAdjusts[k] = v
+					}
+				}
+				cp.fillFromStyleSnap = cloneScenePaintPtr(cell.fillFromStyleSnap)
+				cp.fillSnap = cloneColorPtr(cell.fillSnap)
+				cp.fillPaintSnap = cloneScenePaintPtr(cell.fillPaintSnap)
 				dst.Rows[r][c] = cp
 			}
 		}
@@ -20222,10 +20273,8 @@ func pptxExactPartPath(pkg *opcPackage, partPath string) string {
 	if pkg == nil || cleaned == "" {
 		return cleaned
 	}
-	if f, ok := pkg.files[normalizeOPCPartName(cleaned)]; ok {
-		if orig := cleanOPCPartPath(f.Name); orig != "" {
-			return orig
-		}
+	if orig := pkg.partOriginalName(cleaned); orig != "" {
+		return orig
 	}
 	return cleaned
 }
@@ -21692,6 +21741,9 @@ func pptxSlideFingerprint(s *Slide) [32]byte {
 		}
 		wBytes(s.TimingRawXML)
 		wBytes(s.ControlsXML)
+		wStr(s.creationID)
+		wBytes(s.extLstXML)
+		wBytes(s.cSldExtLstXML)
 		wPaint(s.Background)
 		if s.BackgroundRef == nil {
 			wByte(0)
@@ -22943,7 +22995,7 @@ func pptxRenderDirectElement(scene *PageScene, fonts *fontCatalog, slideIdx int,
 			fullMat = parentMat.Mul(mat)
 		}
 		localBounds := gfxgo.RectXYWH(0, 0, xf.W, xf.H)
-		if el.Kind == "image" && len(el.RawGraphicXML) > 0 && (len(imgData) == 0 || bytes.Contains(el.RawGraphicXML, []byte("slideZoom")) || bytes.Contains(el.RawGraphicXML, []byte("sectionZoom")) || bytes.Contains(el.RawGraphicXML, []byte("summaryZoom")) || bytes.Contains(el.RawGraphicXML, []byte("posterImage")) || bytes.Contains(el.RawGraphicXML, []byte("cameo"))) {
+		if el.Kind == "image" && len(el.RawGraphicXML) > 0 && (len(imgData) == 0 || pptxDetectModernGraphicKind(el.RawGraphicXML) != "") {
 			resolveDirectRel := func(rid string) (string, []byte, bool) {
 				for _, rel := range el.rawRels {
 					if rel.ID == rid {
@@ -23290,7 +23342,7 @@ func pptxRenderDirectElement(scene *PageScene, fonts *fontCatalog, slideIdx int,
 						}
 					}
 					if use3DFrontProj {
-						drawPath = dmlProject3DFrontPathWithZ(drawPath, sp.Scene3D, sp.Shape3D.Z, mergedBounds)
+						drawPath = dmlProject3DFrontPathWithZ(drawPath, sp.Scene3D, dmlFrontFaceZ(sp.Shape3D, mergedBounds), mergedBounds)
 					}
 					var partEff *SceneEffects
 					if el.Effects != nil && len(parts) == 1 && idx == 0 && !hasHead && !hasTail {
@@ -23316,7 +23368,7 @@ func pptxRenderDirectElement(scene *PageScene, fonts *fontCatalog, slideIdx int,
 							return
 						}
 						if use3DFrontProj {
-							arrow = dmlProject3DFrontPathWithZ(arrow, sp.Scene3D, sp.Shape3D.Z, mergedBounds)
+							arrow = dmlProject3DFrontPathWithZ(arrow, sp.Scene3D, dmlFrontFaceZ(sp.Shape3D, mergedBounds), mergedBounds)
 						}
 						if strokeOnly {
 							shapeElems = append(shapeElems, SceneElement{
@@ -25415,6 +25467,73 @@ func pptxRenderCameoPlaceholderToScene(scene *PageScene, bounds gfxgo.Rect, mat 
 	}
 }
 
+// pptxDetectModernGraphicKind 基于XML元素结构判定现代扩展图形类别（model3d优先于cameo且绝不被文本或属性值误触）
+// 入参: raw 原始XML字节片段
+// 返回: string 识别出的扩展类型("ink"/"zoom"/"model3d"/"cameo")，未命中返回空串
+func pptxDetectModernGraphicKind(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var hasInk, hasZoom, hasModel3D, hasCameo bool
+	sc := acquireXMLScanner(raw)
+	defer releaseXMLScanner(sc)
+	for sc.next() {
+		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
+			continue
+		}
+		loc := string(sc.local)
+		pfx := string(sc.prefix())
+		ns := strings.ToLower(sc.namespaceURI())
+		switch loc {
+		case "contentPart", "ink":
+			hasInk = true
+		case "sldZm", "sectionZm", "summaryZm", "sldZmObj", "sectionZmObj", "summaryZmObj", "zmPr", "slideZoom", "sectionZoom", "summaryZoom":
+			hasZoom = true
+		case "model3d", "posterImage":
+			hasModel3D = true
+		case "cameo":
+			hasCameo = true
+		}
+		switch pfx {
+		case "inkml", "msink", "aink":
+			hasInk = true
+		case "p166", "pslz", "psez", "psuz":
+			hasZoom = true
+		case "am3d", "a3danim":
+			hasModel3D = true
+		case "p223":
+			hasCameo = true
+		}
+		if ns != "" {
+			if strings.Contains(ns, "inkml") || strings.Contains(ns, "/drawing/2010/ink") || strings.Contains(ns, "/ink/2010/main") || strings.Contains(ns, "/drawing/2016/ink") {
+				hasInk = true
+			}
+			if strings.Contains(ns, "/powerpoint/2016/6/main") || strings.Contains(ns, "/powerpoint/2016/slidezoom") || strings.Contains(ns, "/powerpoint/2016/sectionzoom") || strings.Contains(ns, "/powerpoint/2016/summaryzoom") {
+				hasZoom = true
+			}
+			if strings.Contains(ns, "/drawing/2017/model3d") || strings.Contains(ns, "/drawing/2018/animation/model3d") {
+				hasModel3D = true
+			}
+			if strings.Contains(ns, "/powerpoint/2022/3/main") {
+				hasCameo = true
+			}
+		}
+	}
+	if hasInk {
+		return "ink"
+	}
+	if hasZoom {
+		return "zoom"
+	}
+	if hasModel3D {
+		return "model3d"
+	}
+	if hasCameo {
+		return "cameo"
+	}
+	return ""
+}
+
 // pptxRenderModernGraphicFrame 渲染PowerPoint 365现代扩展内容(InkML contentPart、slideZoom/sectionZoom/summaryZoom、am3d:model3d、p223:cameo)
 // 入参: scene 目标页面场景, fonts 字体目录, el 幻灯片元素模型, xf 生效位置尺寸变换, grpScale 组合缩放与Zoom回调状态, resolveRelData 按rId解析部件路径与字节回调
 func pptxRenderModernGraphicFrame(scene *PageScene, fonts *fontCatalog, el SlideElement, xf dmlTransform, grpScale pptxGroupScaleMap, resolveRelData func(rid string) (string, []byte, bool)) {
@@ -25424,21 +25543,29 @@ func pptxRenderModernGraphicFrame(scene *PageScene, fonts *fontCatalog, el Slide
 	}
 	mat := dmlTransformMatrix(xf)
 	localBounds := gfxgo.RectXYWH(0, 0, xf.W, xf.H)
-	if bytes.Contains(raw, []byte("contentPart")) || bytes.Contains(raw, []byte("inkml:")) || bytes.Contains(raw, []byte("<ink ")) {
-		if bytes.Contains(raw, []byte("<ink")) {
+	switch pptxDetectModernGraphicKind(raw) {
+	case "ink":
+		hasInlineInk := false
+		var inkRID string
+		sc := acquireXMLScanner(raw)
+		for sc.next() {
+			if sc.kind != xmlStart && sc.kind != xmlSelfClose {
+				continue
+			}
+			if sc.isLocal("ink") {
+				hasInlineInk = true
+				break
+			}
+			if sc.isLocal("contentPart") && inkRID == "" {
+				inkRID = pptxAttrRID(sc)
+			}
+		}
+		releaseXMLScanner(sc)
+		if hasInlineInk {
 			elems := pptxParseInkMLToSceneElements(raw, localBounds, mat)
 			scene.Elements = append(scene.Elements, elems...)
 			return
 		}
-		var inkRID string
-		sc := acquireXMLScanner(raw)
-		for sc.next() {
-			if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("contentPart") {
-				inkRID = pptxAttrRID(sc)
-				break
-			}
-		}
-		releaseXMLScanner(sc)
 		if inkRID != "" && resolveRelData != nil {
 			if _, inkData, ok := resolveRelData(inkRID); ok && len(inkData) > 0 {
 				elems := pptxParseInkMLToSceneElements(inkData, localBounds, mat)
@@ -25446,8 +25573,8 @@ func pptxRenderModernGraphicFrame(scene *PageScene, fonts *fontCatalog, el Slide
 				return
 			}
 		}
-	}
-	if bytes.Contains(raw, []byte("slideZoom")) || bytes.Contains(raw, []byte("sectionZoom")) || bytes.Contains(raw, []byte("summaryZoom")) {
+		return
+	case "zoom":
 		if xf.W <= 0 || xf.H <= 0 {
 			return
 		}
@@ -25462,7 +25589,7 @@ func pptxRenderModernGraphicFrame(scene *PageScene, fonts *fontCatalog, el Slide
 				continue
 			}
 			ln := string(sc.local)
-			if ln == "slideZoom" || ln == "sectionZoom" || ln == "summaryZoom" || ln == "zoomPr" || ln == "zmObj" || ln == "sldId" {
+			if ln == "sldZm" || ln == "sectionZm" || ln == "summaryZm" || ln == "sldZmObj" || ln == "sectionZmObj" || ln == "summaryZmObj" || ln == "zmPr" || ln == "slideZoom" || ln == "sectionZoom" || ln == "summaryZoom" || ln == "zoomPr" || ln == "zmObj" || ln == "sldId" || ln == "hlinkClick" {
 				if rid := pptxAttrRID(sc); rid != "" && resolveRelData != nil {
 					if target, _, ok := resolveRelData(rid); ok && strings.Contains(strings.ToLower(target), "/slides/slide") {
 						zoomTargets = append(zoomTargets, struct {
@@ -25542,62 +25669,8 @@ func pptxRenderModernGraphicFrame(scene *PageScene, fonts *fontCatalog, el Slide
 			scene.AddImage(&SceneImage{Data: el.ImageData, Format: el.ImageFormat, Bounds: localBounds, Matrix: mat, Opacity: 1, Alt: el.Name, Effects: cloneSceneEffectsPtr(el.Effects)})
 			return
 		}
-	}
-	if bytes.Contains(raw, []byte("cameo")) || bytes.Contains(raw, []byte("p223:")) {
-		if xf.W <= 0 || xf.H <= 0 {
-			return
-		}
-		var fallbackRID string
-		inFallback := false
-		fbDepth := 0
-		sc := acquireXMLScanner(raw)
-		for sc.next() {
-			switch sc.kind {
-			case xmlStart, xmlSelfClose:
-				if sc.isLocal("Fallback") && sc.kind == xmlStart {
-					inFallback = true
-					fbDepth = sc.depth
-					continue
-				}
-				if sc.isLocal("prstGeom") && el.PresetGeometry == "" {
-					if prst := sc.attrValue("prst"); prst != "" {
-						el.PresetGeometry = prst
-					}
-				}
-				if sc.isLocal("blip") && (inFallback || fallbackRID == "") {
-					if r := sc.attrValue("embed"); r != "" {
-						fallbackRID = r
-					} else if r := pptxAttrRID(sc); r != "" {
-						fallbackRID = r
-					}
-				}
-			case xmlEnd:
-				if inFallback && sc.isLocal("Fallback") && sc.depth < fbDepth {
-					inFallback = false
-				}
-			}
-		}
-		releaseXMLScanner(sc)
-		var fbData []byte
-		var fbFmt string
-		if fallbackRID != "" && resolveRelData != nil {
-			if target, imgData, ok := resolveRelData(fallbackRID); ok && len(imgData) > 0 {
-				fbData = imgData
-				fbFmt = pptxDetectBulletImageFormat(target, imgData)
-			}
-		}
-		if len(fbData) == 0 && len(el.FallbackImageData) > 0 {
-			fbData = el.FallbackImageData
-			fbFmt = el.FallbackImageFormat
-		}
-		if len(fbData) == 0 && len(el.ImageData) > 0 {
-			fbData = el.ImageData
-			fbFmt = el.ImageFormat
-		}
-		pptxRenderCameoPlaceholderToScene(scene, localBounds, mat, el, fbData, fbFmt, fonts)
 		return
-	}
-	if bytes.Contains(raw, []byte("model3d")) || bytes.Contains(raw, []byte("am3d:")) {
+	case "model3d":
 		if xf.W <= 0 || xf.H <= 0 {
 			return
 		}
@@ -25714,6 +25787,60 @@ func pptxRenderModernGraphicFrame(scene *PageScene, fonts *fontCatalog, el Slide
 			}
 		}
 		pptxRenderModel3DFallbackToScene(scene, localBounds, mat, el.Name, fonts)
+		return
+	case "cameo":
+		if xf.W <= 0 || xf.H <= 0 {
+			return
+		}
+		var fallbackRID string
+		inFallback := false
+		fbDepth := 0
+		sc := acquireXMLScanner(raw)
+		for sc.next() {
+			switch sc.kind {
+			case xmlStart, xmlSelfClose:
+				if sc.isLocal("Fallback") && sc.kind == xmlStart {
+					inFallback = true
+					fbDepth = sc.depth
+					continue
+				}
+				if sc.isLocal("prstGeom") && el.PresetGeometry == "" {
+					if prst := sc.attrValue("prst"); prst != "" {
+						el.PresetGeometry = prst
+					}
+				}
+				if sc.isLocal("blip") && (inFallback || fallbackRID == "") {
+					if r := sc.attrValue("embed"); r != "" {
+						fallbackRID = r
+					} else if r := pptxAttrRID(sc); r != "" {
+						fallbackRID = r
+					}
+				}
+			case xmlEnd:
+				if inFallback && sc.isLocal("Fallback") && sc.depth < fbDepth {
+					inFallback = false
+				}
+			}
+		}
+		releaseXMLScanner(sc)
+		var fbData []byte
+		var fbFmt string
+		if fallbackRID != "" && resolveRelData != nil {
+			if target, imgData, ok := resolveRelData(fallbackRID); ok && len(imgData) > 0 {
+				fbData = imgData
+				fbFmt = pptxDetectBulletImageFormat(target, imgData)
+			}
+		}
+		if len(fbData) == 0 && len(el.FallbackImageData) > 0 {
+			fbData = el.FallbackImageData
+			fbFmt = el.FallbackImageFormat
+		}
+		if len(fbData) == 0 && len(el.ImageData) > 0 {
+			fbData = el.ImageData
+			fbFmt = el.ImageFormat
+		}
+		pptxRenderCameoPlaceholderToScene(scene, localBounds, mat, el, fbData, fbFmt, fonts)
+		return
 	}
 }
 
@@ -26653,8 +26780,8 @@ func pptxAppendMasterPlaceholder(dst *[]*SlideElement, phType, phIdx string, bou
 	return el
 }
 
-// pptxAppendMasterShape 向母版或版式装饰元素切片追加预置形状并返回新元素0基索引
-// 入参: dst 目标装饰元素切片指针, preset 预置几何名称, bounds 元素位置与尺寸(pt), fill 可选填充画刷, stroke 可选描边配置
+// pptxAppendMasterShape 向母版或版式装饰元素切片追加预设形状并返回新元素0基索引
+// 入参: dst 目标装饰元素切片指针, preset 预设几何名称, bounds 元素位置与尺寸(pt), fill 可选填充画刷, stroke 可选描边配置
 // 返回: int 新建形状元素索引
 func pptxAppendMasterShape(dst *[]SlideElement, preset string, bounds gfxgo.Rect, fill *ScenePaint, stroke *SceneStroke) int {
 	if preset == "" {
@@ -26995,8 +27122,8 @@ func (m *SlideMaster) AddPlaceholder(phType, phIdx string, bounds gfxgo.Rect) *S
 	return pptxAppendMasterPlaceholder(&m.Placeholders, phType, phIdx, bounds)
 }
 
-// AddShape 向幻灯片母版追加背景装饰预置形状元素并返回新元素在Elements中的0基索引
-// 入参: preset 预置几何名称, bounds 元素位置与尺寸(pt), fill 可选填充画刷, stroke 可选描边配置
+// AddShape 向幻灯片母版追加背景装饰预设形状元素并返回新元素在Elements中的0基索引
+// 入参: preset 预设几何名称, bounds 元素位置与尺寸(pt), fill 可选填充画刷, stroke 可选描边配置
 // 返回: int 新建形状元素索引，接收者为空时返回-1
 func (m *SlideMaster) AddShape(preset string, bounds gfxgo.Rect, fill *ScenePaint, stroke *SceneStroke) int {
 	if m == nil {
@@ -27035,8 +27162,8 @@ func (l *SlideLayout) AddPlaceholder(phType, phIdx string, bounds gfxgo.Rect) *S
 	return pptxAppendMasterPlaceholder(&l.Placeholders, phType, phIdx, bounds)
 }
 
-// AddShape 向幻灯片版式追加背景装饰预置形状元素并返回新元素在Elements中的0基索引
-// 入参: preset 预置几何名称, bounds 元素位置与尺寸(pt), fill 可选填充画刷, stroke 可选描边配置
+// AddShape 向幻灯片版式追加背景装饰预设形状元素并返回新元素在Elements中的0基索引
+// 入参: preset 预设几何名称, bounds 元素位置与尺寸(pt), fill 可选填充画刷, stroke 可选描边配置
 // 返回: int 新建形状元素索引，接收者为空时返回-1
 func (l *SlideLayout) AddShape(preset string, bounds gfxgo.Rect, fill *ScenePaint, stroke *SceneStroke) int {
 	if l == nil {
@@ -27075,8 +27202,8 @@ func (m *SlideNotesMaster) AddPlaceholder(phType, phIdx string, bounds gfxgo.Rec
 	return pptxAppendMasterPlaceholder(&m.Placeholders, phType, phIdx, bounds)
 }
 
-// AddShape 向备注母版追加背景装饰预置形状元素并返回新元素在Elements中的0基索引
-// 入参: preset 预置几何名称, bounds 元素位置与尺寸(pt), fill 可选填充画刷, stroke 可选描边配置
+// AddShape 向备注母版追加背景装饰预设形状元素并返回新元素在Elements中的0基索引
+// 入参: preset 预设几何名称, bounds 元素位置与尺寸(pt), fill 可选填充画刷, stroke 可选描边配置
 // 返回: int 新建形状元素索引，接收者为空时返回-1
 func (m *SlideNotesMaster) AddShape(preset string, bounds gfxgo.Rect, fill *ScenePaint, stroke *SceneStroke) int {
 	if m == nil {
@@ -27115,8 +27242,8 @@ func (h *SlideHandoutMaster) AddPlaceholder(phType, phIdx string, bounds gfxgo.R
 	return pptxAppendMasterPlaceholder(&h.Placeholders, phType, phIdx, bounds)
 }
 
-// AddShape 向讲义母版追加背景装饰预置形状元素并返回新元素在Elements中的0基索引
-// 入参: preset 预置几何名称, bounds 元素位置与尺寸(pt), fill 可选填充画刷, stroke 可选描边配置
+// AddShape 向讲义母版追加背景装饰预设形状元素并返回新元素在Elements中的0基索引
+// 入参: preset 预设几何名称, bounds 元素位置与尺寸(pt), fill 可选填充画刷, stroke 可选描边配置
 // 返回: int 新建形状元素索引，接收者为空时返回-1
 func (h *SlideHandoutMaster) AddShape(preset string, bounds gfxgo.Rect, fill *ScenePaint, stroke *SceneStroke) int {
 	if h == nil {
@@ -32514,7 +32641,7 @@ func (p *pptxProvider) pptxRenderResolvedElementDepth(scene *PageScene, fonts *f
 			resImgData = m.FallbackImageData
 			resImgFmt = m.FallbackImageFormat
 		}
-		if m.Kind == "image" && len(m.RawGraphicXML) > 0 && (len(resImgData) == 0 || bytes.Contains(m.RawGraphicXML, []byte("slideZoom")) || bytes.Contains(m.RawGraphicXML, []byte("sectionZoom")) || bytes.Contains(m.RawGraphicXML, []byte("summaryZoom")) || bytes.Contains(m.RawGraphicXML, []byte("posterImage")) || bytes.Contains(m.RawGraphicXML, []byte("cameo"))) {
+		if m.Kind == "image" && len(m.RawGraphicXML) > 0 && (len(resImgData) == 0 || pptxDetectModernGraphicKind(m.RawGraphicXML) != "") {
 			resolvePkgRel := func(rid string) (string, []byte, bool) {
 				if p.pkg != nil && el.partPath != "" {
 					if target, ok := p.pkg.resolveRel(el.partPath, rid); ok && target != "" {
@@ -33758,6 +33885,7 @@ func (p *pptxProvider) pptxBuildPresentationContext(ctx context.Context, props D
 		origCustShowsSnap:                   pptxCustomShowsFingerprint(pubCustShows),
 		origNotesMasterSnap:                 pptxNotesMasterFingerprint(pubNotesMaster),
 		origHandoutMasterSnap:               pptxHandoutMasterFingerprint(pubHandoutMaster),
+		origExtLstSnap:                      sha256.Sum256(p.presExtLstXML),
 		hasOrigMetaSnap:                     true,
 		directFont:                          &pptxDirectFontState{},
 		extLstXML:                           bytes.Clone(p.presExtLstXML),

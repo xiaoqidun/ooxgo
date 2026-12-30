@@ -6980,8 +6980,8 @@ func smartArtNodeTitleAndBullets(n *smartArtDataNode) (string, []string) {
 	return title, bullets
 }
 
-// NewSmartArt 以指定布局标识创建结构化SmartArt图示模型（支持12类标准布局名或完整layoutDef URI）
-// 入参: layoutID 布局标识（如list/process/chevron/hierarchy/cycle/radial/matrix/pyramid/venn/funnel/bullseye/picture）
+// NewSmartArt 以指定布局标识创建结构化SmartArt图示模型（支持16类标准布局名或完整layoutDef URI）
+// 入参: layoutID 布局标识（如list/process/chevron/timeline/snake/hierarchy/horizontalHierarchy/hangingOrgChart/cycle/radial/matrix/pyramid/venn/funnel/bullseye/picture）
 // 返回: *SmartArtModel 新建的SmartArt模型指针
 func NewSmartArt(layoutID string) *SmartArtModel {
 	lid := strings.TrimSpace(layoutID)
@@ -8563,6 +8563,18 @@ func dgmEvalAxisWithLimits(cur, docRoot *smartArtDataNode, axis, ptType, stStr, 
 				}
 			case "follow":
 				if docRoot != nil {
+					excluded := make(map[*smartArtDataNode]bool)
+					var markDesc func(x *smartArtDataNode)
+					markDesc = func(x *smartArtDataNode) {
+						if x == nil || excluded[x] {
+							return
+						}
+						excluded[x] = true
+						for _, ch := range x.children {
+							markDesc(ch)
+						}
+					}
+					markDesc(nd)
 					var flat []*smartArtDataNode
 					seen := make(map[*smartArtDataNode]bool)
 					var walk func(x *smartArtDataNode)
@@ -8586,6 +8598,9 @@ func dgmEvalAxisWithLimits(cur, docRoot *smartArtDataNode, axis, ptType, stStr, 
 					}
 					if pos >= 0 {
 						for k := pos + 1; k < len(flat) && !hitLimit(len(stepList)); k++ {
+							if excluded[flat[k]] {
+								continue
+							}
 							if dgmMatchPtType(flat[k], ptF) {
 								stepList = append(stepList, flat[k])
 							}
@@ -8618,6 +8633,10 @@ func dgmEvalAxisWithLimits(cur, docRoot *smartArtDataNode, axis, ptType, stStr, 
 				}
 			case "preced":
 				if docRoot != nil {
+					excluded := make(map[*smartArtDataNode]bool)
+					for p := nd; p != nil && !excluded[p]; p = p.parent {
+						excluded[p] = true
+					}
 					var flat []*smartArtDataNode
 					seen := make(map[*smartArtDataNode]bool)
 					var walk func(x *smartArtDataNode)
@@ -8640,6 +8659,9 @@ func dgmEvalAxisWithLimits(cur, docRoot *smartArtDataNode, axis, ptType, stStr, 
 						}
 					}
 					for k := pos - 1; k >= 0 && !hitLimit(len(stepList)); k-- {
+						if excluded[flat[k]] {
+							continue
+						}
 						if dgmMatchPtType(flat[k], ptF) {
 							stepList = append(stepList, flat[k])
 						}
@@ -11137,11 +11159,23 @@ func dgmRenderConnector(b *dgmBoxNode, st *dgmEngineState, out *[]SceneElement) 
 			if ch := dgmBoxVar(b, "h", 0); ch > 2.0 {
 				ah = math.Min(ch, math.Max(b.fromBox.rect.Height()*0.6, 8.0))
 			}
-			p := buildPresetGeometry(shapeT, aw, ah, b.def.shapeAdjs)
+			geomW, geomH := aw, ah
+			baseAng := 0.0
+			switch strings.ToLower(shapeT) {
+			case "leftarrow":
+				baseAng = math.Pi
+			case "uparrow":
+				geomW, geomH = ah, aw
+				baseAng = -math.Pi * 0.5
+			case "downarrow", "updownarrow":
+				geomW, geomH = ah, aw
+				baseAng = math.Pi * 0.5
+			}
+			p := buildPresetGeometry(shapeT, geomW, geomH, b.def.shapeAdjs)
 			if !p.Empty() {
-				ang := math.Atan2(dy, dx)
+				ang := math.Atan2(dy, dx) - baseAng
 				mid := gfxgo.Pt((p0.X+p1.X)*0.5, (p0.Y+p1.Y)*0.5)
-				mat := gfxgo.Translate(mid.X, mid.Y).Mul(gfxgo.Rotate(ang)).Mul(gfxgo.Translate(-aw*0.5, -ah*0.5))
+				mat := gfxgo.Translate(mid.X, mid.Y).Mul(gfxgo.Rotate(ang)).Mul(gfxgo.Translate(-geomW*0.5, -geomH*0.5))
 				fillP, _, stroke, _, eff := st.ctx.resolveNodeVisual(styleLbl, b.sibIdx, max(b.sibCount, 1), gfxgo.RectXYWH(mid.X-aw*0.5, mid.Y-ah*0.5, aw, ah), 0.8)
 				*out = append(*out, SceneElement{
 					Kind: SceneElementPath,
@@ -11186,6 +11220,13 @@ func dgmRenderConnector(b *dgmBoxNode, st *dgmEngineState, out *[]SceneElement) 
 				td := math.Hypot(tdx, tdy)
 				if td > 1e-4 {
 					smartArtDrawArrow(gfxgo.Pt(p1.X-tdx/td*math.Min(dist*0.35, 10.0), p1.Y-tdy/td*math.Min(dist*0.35, 10.0)), p1, col, w, out)
+				}
+			}
+			if begSty == "arr" {
+				tdx, tdy := p0.X-ctrl.X, p0.Y-ctrl.Y
+				td := math.Hypot(tdx, tdy)
+				if td > 1e-4 {
+					smartArtDrawArrow(gfxgo.Pt(p0.X-tdx/td*math.Min(dist*0.35, 10.0), p0.Y-tdy/td*math.Min(dist*0.35, 10.0)), p0, col, w, out)
 				}
 			}
 			return
@@ -12385,7 +12426,7 @@ func (m *SmartArtModel) DeleteNode(id string) bool {
 }
 
 // SetLayout 设置SmartArt图示的布局标识并返回当前模型指针
-// 入参: layoutID 布局标识（支持12类标准布局名或完整layoutDef URI）
+// 入参: layoutID 布局标识（支持16类标准布局名list/process/chevron/timeline/snake/hierarchy/horizontalHierarchy/hangingOrgChart/cycle/radial/matrix/pyramid/venn/funnel/bullseye/picture或完整layoutDef URI）
 // 返回: *SmartArtModel 当前模型指针
 func (m *SmartArtModel) SetLayout(layoutID string) *SmartArtModel {
 	if m == nil {

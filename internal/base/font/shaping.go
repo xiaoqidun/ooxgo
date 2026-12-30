@@ -427,10 +427,6 @@ type gposScriptData struct {
 	kernDistLookups     []uint16
 	markLookups         []uint16
 	hasNonMarkBase      bool
-	pairs               []gposPairLookup
-	markBase            []gposMarkLookup
-	markLig             []gposMarkLookup
-	markMark            []gposMarkLookup
 	byLang              map[string]*gposScriptData
 }
 
@@ -482,13 +478,8 @@ type otGSUBLookup struct {
 // gsubScriptData 保存单个脚本对应的GSUB特征查找表集合及按语言覆盖表
 type gsubScriptData struct {
 	allowedFeatures map[uint16]bool
-	ligatures       map[uint16][]otLigatureRule
 	ligLookups      []uint16
 	features        map[string][]uint16
-	isol            map[uint16]uint16
-	init            map[uint16]uint16
-	medi            map[uint16]uint16
-	fina            map[uint16]uint16
 	byLang          map[string]*gsubScriptData
 }
 
@@ -1782,7 +1773,7 @@ func readOTLookupTypes(table []byte, extType uint16) (int, int, []uint16) {
 		if lType == extType {
 			subCnt := int(binary.BigEndian.Uint16(table[lOff+4 : lOff+6]))
 			if subCnt > 0 && lOff+8 <= len(table) {
-				subOff := lOff + int(binary.BigEndian.Uint16(table[lOff+6 : lOff+8]))
+				subOff := lOff + int(binary.BigEndian.Uint16(table[lOff+6:lOff+8]))
 				if subOff+8 <= len(table) && binary.BigEndian.Uint16(table[subOff:subOff+2]) == 1 {
 					lType = binary.BigEndian.Uint16(table[subOff+2 : subOff+4])
 				}
@@ -1806,22 +1797,6 @@ func newGPOSParseCtx() *gposParseCtx {
 		ctxCache:     make(map[int]otCtxEntry),
 		chainCache:   make(map[int]otCtxEntry),
 	}
-}
-
-// parseAllGPOSLookups 解析GPOS LookupList中的全部查找表（含LookupType 1/2/3/4/5/6/7/8及Extension）并按偏移缓存防畸形放大
-// 入参: gpos GPOS表原始字节切片
-// 返回: []otGPOSLookup 解析后的全部GPOS查找表切片
-func parseAllGPOSLookups(gpos []byte) []otGPOSLookup {
-	llOff, count, _ := readOTLookupTypes(gpos, gposTypeExtension)
-	if count == 0 {
-		return nil
-	}
-	ctx := newGPOSParseCtx()
-	out := make([]otGPOSLookup, count)
-	for idx := 0; idx < count; idx++ {
-		out[idx] = ctx.parseLookup(gpos, llOff, idx)
-	}
-	return out
 }
 
 // buildContextIndex 为上下文或链式上下文规则切片构建首字形512位快速拒绝位图与保序分桶索引
@@ -2356,22 +2331,6 @@ func newGSUBParseCtx() *gsubParseCtx {
 		chainCache:  make(map[int]otCtxEntry),
 		revCache:    make(map[int]gsubRevEntry),
 	}
-}
-
-// parseAllGSUBLookups 解析GSUB LookupList中的全部查找表及其LookupFlag并按偏移缓存防畸形放大
-// 入参: gsub GSUB表原始字节切片
-// 返回: []otGSUBLookup 解析后的全部GSUB查找表切片
-func parseAllGSUBLookups(gsub []byte) []otGSUBLookup {
-	llOff, count, _ := readOTLookupTypes(gsub, gsubTypeExtension)
-	if count == 0 {
-		return nil
-	}
-	ctx := newGSUBParseCtx()
-	out := make([]otGSUBLookup, count)
-	for idx := 0; idx < count; idx++ {
-		out[idx] = ctx.parseLookup(gsub, llOff, idx)
-	}
-	return out
 }
 
 // parseGSUBScriptMeta 按指定Feature白名单轻量提取单脚本GSUB特征查找表索引，不解析任何Lookup子表
@@ -3878,13 +3837,13 @@ func (fv *otFeatureVariations) resolveTagLookups(allowed map[uint16]bool, tag st
 // empty 判断脚本GPOS查找表集合是否为空
 // 返回: bool 是否无任何GPOS查找表
 func (g gposScriptData) empty() bool {
-	return len(g.features) == 0 && len(g.baseLookups) == 0 && len(g.kernLookups) == 0 && len(g.vkrnLookups) == 0 && len(g.vpalLookups) == 0 && len(g.chwsLookups) == 0 && len(g.vchwLookups) == 0 && len(g.haltLookups) == 0 && len(g.vhalLookups) == 0 && len(g.pairs) == 0 && len(g.markBase) == 0 && len(g.markLig) == 0 && len(g.markMark) == 0
+	return len(g.features) == 0 && len(g.baseLookups) == 0 && len(g.kernLookups) == 0 && len(g.vkrnLookups) == 0 && len(g.vpalLookups) == 0 && len(g.chwsLookups) == 0 && len(g.vchwLookups) == 0 && len(g.haltLookups) == 0 && len(g.vhalLookups) == 0
 }
 
 // empty 判断脚本GSUB查找表集合是否为空
 // 返回: bool 是否无任何GSUB查找表或映射
 func (g gsubScriptData) empty() bool {
-	return len(g.ligatures) == 0 && len(g.features) == 0 && len(g.isol) == 0 && len(g.init) == 0 && len(g.medi) == 0 && len(g.fina) == 0
+	return len(g.features) == 0 && len(g.ligLookups) == 0
 }
 
 // lookup 在Coverage表中二分查找字形编号对应的覆盖索引
@@ -4689,7 +4648,7 @@ func (s *sfntShaping) hasActiveGPOSForLang(script, lang string, coords []float64
 		if enableKern && len(sd.kernLookups) > 0 {
 			return true
 		}
-		if len(coords) > 0 && (s.gposHasFV || s.gposFeatureVars != nil) {
+		if len(coords) > 0 {
 			s.ensureGPOSFeatureVars()
 			if s.gposFeatureVars != nil && len(s.gposFeatureVars.matchSubsts(coords)) > 0 {
 				for _, tag := range []string{"dist", "curs", "mark", "mkmk", "abvm", "blwm", "chws"} {
@@ -4728,7 +4687,7 @@ func (s *sfntShaping) hasActiveGPOSForPlainLang(script, lang string, coords []fl
 		if len(sd.baseLookups) > 0 && (hasMarks || !s.hasGDEF || sd.hasNonMarkBase) {
 			return true
 		}
-		if len(coords) > 0 && (s.gposHasFV || s.gposFeatureVars != nil) {
+		if len(coords) > 0 {
 			s.ensureGPOSFeatureVars()
 			if s.gposFeatureVars != nil && len(s.gposFeatureVars.matchSubsts(coords)) > 0 {
 				for _, tag := range []string{"dist", "curs"} {
@@ -4895,9 +4854,7 @@ func (s *sfntShaping) resolveGPOSFeatureLookups(sd *gposScriptData, tag string, 
 	if len(coords) == 0 {
 		return base
 	}
-	if s.gposHasFV {
-		s.ensureGPOSFeatureVars()
-	}
+	s.ensureGPOSFeatureVars()
 	if s.gposFeatureVars == nil {
 		return base
 	}
@@ -4915,9 +4872,7 @@ func (s *sfntShaping) resolveGSUBFeatureLookups(sd *gsubScriptData, tag string, 
 	if len(coords) == 0 {
 		return base
 	}
-	if s.gsubHasFV {
-		s.ensureGSUBFeatureVars()
-	}
+	s.ensureGSUBFeatureVars()
 	if s.gsubFeatureVars == nil {
 		return base
 	}
@@ -4934,59 +4889,41 @@ func (s *sfntShaping) pairDeltaWithCoords(script string, leftGID, rightGID uint1
 	if sd := s.gposForScript(script); sd != nil {
 		var total PairAdjustment
 		matched := false
-		if len(s.rawGPOS) < 10 && len(sd.pairs) > 0 && len(coords) == 0 {
-			for i := range sd.pairs {
-				if d, ok := sd.pairs[i].lookup(leftGID, rightGID); ok {
-					total.XPlacement1 += float64(d.xPlacement1) + s.evalVarDelta(d.xPlace1Var, coords)
-					total.YPlacement1 += float64(d.yPlacement1) + s.evalVarDelta(d.yPlace1Var, coords)
-					total.XAdvance1 += float64(d.xAdvance1) + s.evalVarDelta(d.xAdv1Var, coords)
-					total.YAdvance1 += float64(d.yAdvance1) + s.evalVarDelta(d.yAdv1Var, coords)
-					total.XPlacement2 += float64(d.xPlacement2) + s.evalVarDelta(d.xPlace2Var, coords)
-					total.YPlacement2 += float64(d.yPlacement2) + s.evalVarDelta(d.yPlace2Var, coords)
-					total.XAdvance2 += float64(d.xAdvance2) + s.evalVarDelta(d.xAdv2Var, coords)
-					total.YAdvance2 += float64(d.yAdvance2) + s.evalVarDelta(d.yAdv2Var, coords)
-					matched = true
-				}
+		useFV := false
+		if len(coords) > 0 {
+			s.ensureGPOSFeatureVars()
+			useFV = s.gposFeatureVars != nil && len(s.gposFeatureVars.matchSubsts(coords)) > 0
+		}
+		idxs := sd.kernDistLookups
+		if useFV {
+			idxs = mergeSortedLookups(
+				s.resolveGPOSFeatureLookups(sd, "kern", coords),
+				s.resolveGPOSFeatureLookups(sd, "dist", coords),
+			)
+		}
+		for _, idx := range idxs {
+			if s.gposLookupType(idx) != gposTypePair {
+				continue
 			}
-			if matched {
-				return total, true
+			lk := s.getGPOSLookup(idx)
+			if lk == nil || len(lk.pairs) == 0 {
+				continue
 			}
-		} else {
-			if len(coords) > 0 && s.gposHasFV {
-				s.ensureGPOSFeatureVars()
+			pl := gposPairLookup{subtables: lk.pairs}
+			if d, ok := pl.lookup(leftGID, rightGID); ok {
+				total.XPlacement1 += float64(d.xPlacement1) + s.evalVarDelta(d.xPlace1Var, coords)
+				total.YPlacement1 += float64(d.yPlacement1) + s.evalVarDelta(d.yPlace1Var, coords)
+				total.XAdvance1 += float64(d.xAdvance1) + s.evalVarDelta(d.xAdv1Var, coords)
+				total.YAdvance1 += float64(d.yAdvance1) + s.evalVarDelta(d.yAdv1Var, coords)
+				total.XPlacement2 += float64(d.xPlacement2) + s.evalVarDelta(d.xPlace2Var, coords)
+				total.YPlacement2 += float64(d.yPlacement2) + s.evalVarDelta(d.yPlace2Var, coords)
+				total.XAdvance2 += float64(d.xAdvance2) + s.evalVarDelta(d.xAdv2Var, coords)
+				total.YAdvance2 += float64(d.yAdvance2) + s.evalVarDelta(d.yAdv2Var, coords)
+				matched = true
 			}
-			useFV := s.gposFeatureVars != nil && len(coords) > 0 && len(s.gposFeatureVars.matchSubsts(coords)) > 0
-			idxs := sd.kernDistLookups
-			if useFV {
-				idxs = mergeSortedLookups(
-					s.resolveGPOSFeatureLookups(sd, "kern", coords),
-					s.resolveGPOSFeatureLookups(sd, "dist", coords),
-				)
-			}
-			for _, idx := range idxs {
-				if s.gposLookupType(idx) != gposTypePair {
-					continue
-				}
-				lk := s.getGPOSLookup(idx)
-				if lk == nil || len(lk.pairs) == 0 {
-					continue
-				}
-				pl := gposPairLookup{subtables: lk.pairs}
-				if d, ok := pl.lookup(leftGID, rightGID); ok {
-					total.XPlacement1 += float64(d.xPlacement1) + s.evalVarDelta(d.xPlace1Var, coords)
-					total.YPlacement1 += float64(d.yPlacement1) + s.evalVarDelta(d.yPlace1Var, coords)
-					total.XAdvance1 += float64(d.xAdvance1) + s.evalVarDelta(d.xAdv1Var, coords)
-					total.YAdvance1 += float64(d.yAdvance1) + s.evalVarDelta(d.yAdv1Var, coords)
-					total.XPlacement2 += float64(d.xPlacement2) + s.evalVarDelta(d.xPlace2Var, coords)
-					total.YPlacement2 += float64(d.yPlacement2) + s.evalVarDelta(d.yPlace2Var, coords)
-					total.XAdvance2 += float64(d.xAdvance2) + s.evalVarDelta(d.xAdv2Var, coords)
-					total.YAdvance2 += float64(d.yAdvance2) + s.evalVarDelta(d.yAdv2Var, coords)
-					matched = true
-				}
-			}
-			if matched {
-				return total, true
-			}
+		}
+		if matched {
+			return total, true
 		}
 	}
 	if len(s.kernTables) > 0 {
@@ -5041,15 +4978,7 @@ func (s *sfntShaping) markOffsetForScriptWithCoords(script string, baseGID, mark
 		}
 		baseCls = s.glyphClassDef.lookup(baseGID)
 	}
-	tryType := func(wantType uint16, staticList []gposMarkLookup) (float64, float64, bool) {
-		if len(s.rawGPOS) < 10 {
-			for i := range staticList {
-				if x, y, found := staticList[i].lookupComponentWithVar(baseGID, markGID, compIdx, s.itemVarStore, coords); found {
-					return x, y, true
-				}
-			}
-			return 0, 0, false
-		}
+	tryType := func(wantType uint16) (float64, float64, bool) {
 		for _, idx := range sd.markLookups {
 			if s.gposLookupType(idx) != wantType {
 				continue
@@ -5067,30 +4996,30 @@ func (s *sfntShaping) markOffsetForScriptWithCoords(script string, baseGID, mark
 	}
 	switch baseCls {
 	case gdefClassMark:
-		if x, y, found := tryType(gposTypeMarkToMark, sd.markMark); found {
+		if x, y, found := tryType(gposTypeMarkToMark); found {
 			return x, y, true
 		}
 	case gdefClassLigature:
-		if x, y, found := tryType(gposTypeMarkToLigature, sd.markLig); found {
+		if x, y, found := tryType(gposTypeMarkToLigature); found {
 			return x, y, true
 		}
 	case gdefClassBase:
-		if x, y, found := tryType(gposTypeMarkToBase, sd.markBase); found {
+		if x, y, found := tryType(gposTypeMarkToBase); found {
 			return x, y, true
 		}
 	}
 	if compIdx >= 0 {
-		if x, y, found := tryType(gposTypeMarkToLigature, sd.markLig); found {
+		if x, y, found := tryType(gposTypeMarkToLigature); found {
 			return x, y, true
 		}
 	}
-	if x, y, found := tryType(gposTypeMarkToBase, sd.markBase); found {
+	if x, y, found := tryType(gposTypeMarkToBase); found {
 		return x, y, true
 	}
-	if x, y, found := tryType(gposTypeMarkToLigature, sd.markLig); found {
+	if x, y, found := tryType(gposTypeMarkToLigature); found {
 		return x, y, true
 	}
-	if x, y, found := tryType(gposTypeMarkToMark, sd.markMark); found {
+	if x, y, found := tryType(gposTypeMarkToMark); found {
 		return x, y, true
 	}
 	return 0, 0, false
@@ -5187,7 +5116,7 @@ func (s *sfntShaping) applyGPOSLookupAtDir(gids []uint16, compIdxs []int, state 
 				state[pos].cursiveNext = nextPos
 				state[pos].cursiveDY = entryY - exitY
 			} else {
-				state[pos].xAdv = exitX - state[pos].origAdv
+				state[pos].xAdv += exitX - state[pos].origAdv
 				state[nextPos].xPlace -= entryX
 				state[nextPos].xAdv -= entryX
 				state[nextPos].cursiveNext = pos
@@ -5366,10 +5295,11 @@ func (s *sfntShaping) applyGPOSWithFeaturesForLangCoordsDirInto(dst []GlyphPos, 
 	sd := s.gposForScriptLang(script, lang)
 	var lookups []uint16
 	hasKernGPOS := false
-	if len(coords) > 0 && s.gposHasFV {
+	useFV := false
+	if len(coords) > 0 {
 		s.ensureGPOSFeatureVars()
+		useFV = s.gposFeatureVars != nil && len(s.gposFeatureVars.matchSubsts(coords)) > 0
 	}
-	useFV := s.gposFeatureVars != nil && len(coords) > 0 && len(s.gposFeatureVars.matchSubsts(coords)) > 0
 	if sd != nil {
 		if useFV {
 			var collected []uint16
@@ -5673,26 +5603,6 @@ func (s *sfntShaping) arabicFormGlyphForLang(gid uint16, form, lang string) (uin
 	if sd == nil {
 		return 0, false
 	}
-	if len(s.rawGSUB) < 10 {
-		var m map[uint16]uint16
-		switch form {
-		case "isol":
-			m = sd.isol
-		case "init":
-			m = sd.init
-		case "medi":
-			m = sd.medi
-		case "fina":
-			m = sd.fina
-		default:
-			return 0, false
-		}
-		if len(m) == 0 {
-			return 0, false
-		}
-		repl, ok := m[gid]
-		return repl, ok
-	}
 	switch form {
 	case "isol", "init", "medi", "fina":
 	default:
@@ -5721,7 +5631,7 @@ func (s *sfntShaping) hasArabicGSUB() bool {
 	}
 	s.ensureGSUBMeta()
 	hasFeat := func(sd *gsubScriptData) bool {
-		return len(sd.isol) > 0 || len(sd.init) > 0 || len(sd.medi) > 0 || len(sd.fina) > 0 || len(sd.features["isol"]) > 0 || len(sd.features["init"]) > 0 || len(sd.features["medi"]) > 0 || len(sd.features["fina"]) > 0 || len(sd.features["med2"]) > 0 || len(sd.features["fin2"]) > 0 || len(sd.features["fin3"]) > 0 || len(sd.features["stch"]) > 0 || len(sd.features["rlig"]) > 0 || len(sd.features["calt"]) > 0 || len(sd.features["ccmp"]) > 0
+		return len(sd.features["isol"]) > 0 || len(sd.features["init"]) > 0 || len(sd.features["medi"]) > 0 || len(sd.features["fina"]) > 0 || len(sd.features["med2"]) > 0 || len(sd.features["fin2"]) > 0 || len(sd.features["fin3"]) > 0 || len(sd.features["stch"]) > 0 || len(sd.features["rlig"]) > 0 || len(sd.features["calt"]) > 0 || len(sd.features["ccmp"]) > 0
 	}
 	if sd := s.gsubByScript["arab"]; sd != nil {
 		if hasFeat(sd) {
@@ -5744,32 +5654,7 @@ func (s *sfntShaping) matchLigatureForScript(script string, gids []uint16) (uint
 		return 0, 0, false
 	}
 	sd := s.gsubForScript(script)
-	if sd == nil {
-		return 0, 0, false
-	}
-	if len(s.rawGSUB) < 10 {
-		if len(sd.ligatures) == 0 {
-			return 0, 0, false
-		}
-		for _, r := range sd.ligatures[gids[0]] {
-			need := 1 + len(r.components)
-			if len(gids) < need {
-				continue
-			}
-			matched := true
-			for i, comp := range r.components {
-				if gids[1+i] != comp {
-					matched = false
-					break
-				}
-			}
-			if matched {
-				return r.ligGID, need, true
-			}
-		}
-		return 0, 0, false
-	}
-	if len(sd.ligLookups) == 0 {
+	if sd == nil || len(sd.ligLookups) == 0 {
 		return 0, 0, false
 	}
 	var bestGID uint16
@@ -6069,13 +5954,11 @@ func (s *sfntShaping) applyLookupAtInfoMasked(items []ShapedGlyph, pos int, lkId
 				Syllable:    items[pos].Syllable,
 				Barrier:     bar,
 			})
-			emittedMarks := 0
 			for cIdx := 0; cIdx < need-1; cIdx++ {
 				for k := matchPos[cIdx] + 1; k < matchPos[cIdx+1]; k++ {
 					m := items[k]
 					m.CompIndex = cIdx
 					out = append(out, m)
-					emittedMarks++
 				}
 			}
 			nextPos := lastPos + 1
@@ -6083,11 +5966,10 @@ func (s *sfntShaping) applyLookupAtInfoMasked(items []ShapedGlyph, pos int, lkId
 				m := items[nextPos]
 				m.CompIndex = need - 1
 				out = append(out, m)
-				emittedMarks++
 				nextPos++
 			}
 			out = append(out, items[nextPos:]...)
-			return out, 1 + emittedMarks, true
+			return out, 1, true
 		}
 	case gsubTypeContext, gsubTypeChaining:
 		bIdxs, gIdxs, mayHit := lk.ctxIndex.candidates(items[pos].GID)
@@ -6131,9 +6013,17 @@ func (s *sfntShaping) applyLookupAtInfoMasked(items []ShapedGlyph, pos int, lkId
 					delta := len(nextItems) - oldLen
 					cur = nextItems
 					if delta != 0 {
+						delEnd := tPos
+						if delta < 0 {
+							delEnd = tPos - delta
+						}
 						for j := range inPos {
 							if inPos[j] > tPos {
-								inPos[j] += delta
+								if delta < 0 && inPos[j] <= delEnd {
+									inPos[j] = -1
+								} else {
+									inPos[j] += delta
+								}
 							}
 						}
 					}
@@ -6361,10 +6251,11 @@ func (s *sfntShaping) applyScriptFeaturesForLangWithInfoCoordsInto(dst []ShapedG
 	if sd == nil {
 		return cur
 	}
-	if len(coords) > 0 && s.gsubHasFV {
+	useFV := false
+	if len(coords) > 0 {
 		s.ensureGSUBFeatureVars()
+		useFV = s.gsubFeatureVars != nil && len(s.gsubFeatureVars.matchSubsts(coords)) > 0
 	}
-	useFV := s.gsubFeatureVars != nil && len(coords) > 0 && len(s.gsubFeatureVars.matchSubsts(coords)) > 0
 	if !useFV && len(sd.features) == 0 {
 		return cur
 	}

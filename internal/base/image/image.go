@@ -1151,9 +1151,6 @@ func decodeTIFFStripsWithLimits(ctx context.Context, data []byte, dir *tiffDir, 
 		if dir.fillOrder == 2 && bps < 8 && !isTIFFCCITTCompression(dir.compression) {
 			reverseBitsSlice(dec)
 		}
-		if dir.predictor == tiffPredHorizontal && dir.compression != tiffCompJPEG && !isTIFFCCITTCompression(dir.compression) {
-			applyTIFFHorizontalPredictor(dec, dir.width, rowsInStrip, samplesPerPlane, bps, dir.bo)
-		}
 		dstOff := startRow * rowBytes
 		copyLen := expected
 		if copyLen > len(dec) {
@@ -1270,9 +1267,6 @@ func decodeTIFFTilesWithLimits(ctx context.Context, data []byte, dir *tiffDir, b
 		}
 		if dir.fillOrder == 2 && bps < 8 && !isTIFFCCITTCompression(dir.compression) {
 			reverseBitsSlice(dec)
-		}
-		if dir.predictor == tiffPredHorizontal && dir.compression != tiffCompJPEG && !isTIFFCCITTCompression(dir.compression) {
-			applyTIFFHorizontalPredictor(dec, dir.tileWidth, dir.tileLength, samplesPerPlane, bps, dir.bo)
 		}
 		copyW := dir.tileWidth
 		if copyW > dir.width-tx*dir.tileWidth {

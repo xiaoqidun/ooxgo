@@ -1327,9 +1327,9 @@ func mergeTIFFJPEGStream(tables, src []byte) []byte {
 }
 
 // decodeTIFFJPEGChunk 解码JPEG-in-TIFF(Compression 7)条带或瓦片为标准8位交错像素字节
-// 入参: dir 已解析的TIFF图像目录, src 压缩JPEG载荷切片, chunkW 块像素宽度, chunkH 块像素高度, samplesPerPlane 单平面每像素通道数, lim 规范化后的资源上限
+// 入参: dir 已解析的TIFF图像目录, src 压缩JPEG载荷切片, chunkW 块像素宽度, chunkH 块像素高度, samplesPerPlane 单平面每像素通道数, planeIdx 当前平面索引, lim 规范化后的资源上限
 // 返回: []byte 解码后的8位像素缓冲, error JPEG解码或超限错误
-func decodeTIFFJPEGChunk(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerPlane int, lim resolvedLimits) ([]byte, error) {
+func decodeTIFFJPEGChunk(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerPlane, planeIdx int, lim resolvedLimits) ([]byte, error) {
 	if chunkW <= 0 || chunkH <= 0 || samplesPerPlane <= 0 {
 		return nil, fmt.Errorf("invalid tiff jpeg chunk dimensions")
 	}
@@ -1345,8 +1345,33 @@ func decodeTIFFJPEGChunk(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerPla
 	if err != nil {
 		return nil, err
 	}
-	out := make([]byte, chunkW*chunkH*samplesPerPlane)
 	b := img.Bounds()
+	sh, sv := dir.ycbcrSubSampleH, dir.ycbcrSubSampleV
+	if samplesPerPlane == 1 && dir.photometric == tiffPhotoYCbCr && dir.planarConfig == tiffPlanarSeparate && (planeIdx == 1 || planeIdx == 2) && (sh > 1 || sv > 1) {
+		subW := (chunkW + sh - 1) / sh
+		subH := (chunkH + sv - 1) / sv
+		if b.Dx() <= subW && b.Dy() <= subH && (b.Dx() < chunkW || b.Dy() < chunkH) {
+			subBuf := make([]byte, subW*subH)
+			copySubW := min(subW, b.Dx())
+			copySubH := min(subH, b.Dy())
+			if g, ok := img.(*stdimg.Gray); ok {
+				for y := 0; y < copySubH; y++ {
+					srcOff := y * g.Stride
+					copy(subBuf[y*subW:y*subW+copySubW], g.Pix[srcOff:srcOff+copySubW])
+				}
+			} else {
+				for y := 0; y < copySubH; y++ {
+					dstRow := subBuf[y*subW:]
+					for x := 0; x < copySubW; x++ {
+						gc := color.GrayModel.Convert(img.At(b.Min.X+x, b.Min.Y+y)).(color.Gray)
+						dstRow[x] = gc.Y
+					}
+				}
+			}
+			return upsampleTIFFChromaPlane(subBuf, subW, subH, chunkW, chunkH, sh, sv, 8), nil
+		}
+	}
+	out := make([]byte, chunkW*chunkH*samplesPerPlane)
 	copyW := min(chunkW, b.Dx())
 	copyH := min(chunkH, b.Dy())
 	rowStride := chunkW * samplesPerPlane
@@ -1392,8 +1417,11 @@ func decodeTIFFJPEGChunk(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerPla
 			}
 		}
 		return out, nil
-	case 4:
-		if dir.photometric == tiffPhotoCMYK {
+	default:
+		if samplesPerPlane < 3 {
+			return nil, fmt.Errorf("unsupported tiff jpeg samples per plane %d", samplesPerPlane)
+		}
+		if samplesPerPlane == 4 && dir.photometric == tiffPhotoCMYK {
 			if cm, ok := img.(*stdimg.CMYK); ok {
 				for y := 0; y < copyH; y++ {
 					srcOff := y * cm.Stride
@@ -1402,20 +1430,8 @@ func decodeTIFFJPEGChunk(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerPla
 				return out, nil
 			}
 		}
-		for y := 0; y < copyH; y++ {
-			dstRow := out[y*rowStride:]
-			for x := 0; x < copyW; x++ {
-				r, g, bl, a := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
-				o := x * 4
-				dstRow[o], dstRow[o+1], dstRow[o+2], dstRow[o+3] = uint8(r>>8), uint8(g>>8), uint8(bl>>8), uint8(a>>8)
-			}
-		}
-		return out, nil
-	default:
-		if samplesPerPlane < 3 {
-			return nil, fmt.Errorf("unsupported tiff jpeg samples per plane %d", samplesPerPlane)
-		}
 		if yc, ok := img.(*stdimg.YCbCr); ok {
+			useCoeffs := dir.photometric == tiffPhotoYCbCr && dir.hasYCbCrCoeffs
 			for y := 0; y < copyH; y++ {
 				dstRow := out[y*rowStride:]
 				sy := b.Min.Y + y
@@ -1424,7 +1440,7 @@ func decodeTIFFJPEGChunk(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerPla
 					yi := yc.YOffset(sx, sy)
 					ci := yc.COffset(sx, sy)
 					var r, g, bl uint8
-					if dir.hasYCbCrCoeffs {
+					if useCoeffs {
 						r, g, bl = tiffYCbCrToRGB(yc.Y[yi], yc.Cb[ci], yc.Cr[ci], dir.ycbcrCoeffs)
 					} else {
 						r, g, bl = color.YCbCrToRGB(yc.Y[yi], yc.Cb[ci], yc.Cr[ci])
@@ -1433,6 +1449,30 @@ func decodeTIFFJPEGChunk(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerPla
 					dstRow[o], dstRow[o+1], dstRow[o+2] = r, g, bl
 					if samplesPerPlane >= 4 {
 						dstRow[o+3] = 255
+					}
+				}
+			}
+			return out, nil
+		}
+		if ny, ok := img.(*stdimg.NYCbCrA); ok {
+			useCoeffs := dir.photometric == tiffPhotoYCbCr && dir.hasYCbCrCoeffs
+			for y := 0; y < copyH; y++ {
+				dstRow := out[y*rowStride:]
+				sy := b.Min.Y + y
+				for x := 0; x < copyW; x++ {
+					sx := b.Min.X + x
+					yi := ny.YOffset(sx, sy)
+					ci := ny.COffset(sx, sy)
+					var r, g, bl uint8
+					if useCoeffs {
+						r, g, bl = tiffYCbCrToRGB(ny.Y[yi], ny.Cb[ci], ny.Cr[ci], dir.ycbcrCoeffs)
+					} else {
+						r, g, bl = color.YCbCrToRGB(ny.Y[yi], ny.Cb[ci], ny.Cr[ci])
+					}
+					o := x * samplesPerPlane
+					dstRow[o], dstRow[o+1], dstRow[o+2] = r, g, bl
+					if samplesPerPlane >= 4 {
+						dstRow[o+3] = ny.A[ny.AOffset(sx, sy)]
 					}
 				}
 			}
@@ -1570,7 +1610,7 @@ func upsampleTIFFChromaPlane(raw []byte, subW, subH, chunkW, chunkH, sh, sv, bps
 	return out
 }
 
-// decodeTIFFChunkPixels 按TIFF目录参数解压并解包单个条带或瓦片载荷（支持CCITT G3/G4、JPEG-in-TIFF与YCbCr子采样）
+// decodeTIFFChunkPixels 按TIFF目录参数解压、在原始采样分辨率逆还原水平预测并解包单个条带或瓦片载荷（支持CCITT G3/G4、JPEG-in-TIFF与YCbCr子采样）
 // 入参: dir 已解析的TIFF图像目录, src 压缩载荷字节切片, chunkW 块像素宽度, chunkH 块像素高度, samplesPerPlane 单平面每像素通道数, bps 单通道位深, planeIdx 当前平面索引, expectedLen 目标展开后字节长度, lim 规范化后的资源上限
 // 返回: []byte 解压与解包后的像素缓冲, error 解码、超限或不支持算法错误
 func decodeTIFFChunkPixels(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerPlane, bps, planeIdx, expectedLen int, lim resolvedLimits) ([]byte, error) {
@@ -1584,7 +1624,7 @@ func decodeTIFFChunkPixels(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerP
 		if bps != 8 {
 			return nil, fmt.Errorf("unsupported jpeg tiff bits per sample %d", bps)
 		}
-		return decodeTIFFJPEGChunk(dir, src, chunkW, chunkH, samplesPerPlane, lim)
+		return decodeTIFFJPEGChunk(dir, src, chunkW, chunkH, samplesPerPlane, planeIdx, lim)
 	}
 	sh, sv := dir.ycbcrSubSampleH, dir.ycbcrSubSampleV
 	if dir.photometric == tiffPhotoYCbCr && (sh > 1 || sv > 1) && (bps == 8 || bps == 16) {
@@ -1596,6 +1636,9 @@ func decodeTIFFChunkPixels(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerP
 			if err != nil {
 				return nil, err
 			}
+			if dir.predictor == tiffPredHorizontal {
+				applyTIFFYCbCrChunkyHorizontalPredictor(raw, blocksX, blocksY, sh, sv, bps, dir.bo)
+			}
 			return unpackTIFFYCbCrChunky(raw, chunkW, chunkH, sh, sv, bps), nil
 		}
 		if dir.planarConfig == tiffPlanarSeparate && (planeIdx == 1 || planeIdx == 2) && samplesPerPlane == 1 {
@@ -1606,10 +1649,20 @@ func decodeTIFFChunkPixels(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerP
 			if err != nil {
 				return nil, err
 			}
+			if dir.predictor == tiffPredHorizontal {
+				applyTIFFHorizontalPredictor(raw, subW, subH, 1, bps, dir.bo)
+			}
 			return upsampleTIFFChromaPlane(raw, subW, subH, chunkW, chunkH, sh, sv, bps), nil
 		}
 	}
-	return decompressTIFFChunk(dir.compression, src, expectedLen)
+	dec, err := decompressTIFFChunk(dir.compression, src, expectedLen)
+	if err != nil {
+		return nil, err
+	}
+	if dir.predictor == tiffPredHorizontal {
+		applyTIFFHorizontalPredictor(dec, chunkW, chunkH, samplesPerPlane, bps, dir.bo)
+	}
+	return dec, nil
 }
 
 // readTIFFDeflateLimited 在预期长度上限内读取Deflate或Zlib解压数据并拦截解压炸弹
@@ -1811,6 +1864,93 @@ func decodeTIFFLZW(src []byte, expectedLen int) ([]byte, error) {
 		}
 	}
 	return out, nil
+}
+
+// applyTIFFYCbCrChunkyHorizontalPredictor 在解包前对Chunky子采样YCbCr MCU原始字节流按各样本平面原始网格执行Predictor=2水平差分逆还原
+// 入参: raw 待原地还原的子采样MCU原始字节流, blocksX 水平MCU块数, blocksY 垂直MCU块数, sh 水平子采样因子, sv 垂直子采样因子, bps 单通道位深（8或16）, bo 字节序
+func applyTIFFYCbCrChunkyHorizontalPredictor(raw []byte, blocksX, blocksY, sh, sv, bps int, bo binary.ByteOrder) {
+	if blocksX <= 0 || blocksY <= 0 || sh <= 0 || sv <= 0 {
+		return
+	}
+	yPerBlock := sh * sv
+	if bps == 8 {
+		blockBytes := yPerBlock + 2
+		for by := 0; by < blocksY; by++ {
+			rowBase := by * blocksX * blockBytes
+			if rowBase >= len(raw) {
+				break
+			}
+			for dy := 0; dy < sv; dy++ {
+				var prevY byte
+				first := true
+				for bx := 0; bx < blocksX; bx++ {
+					bOff := rowBase + bx*blockBytes
+					for dx := 0; dx < sh; dx++ {
+						yOff := bOff + dy*sh + dx
+						if yOff >= len(raw) {
+							break
+						}
+						if first {
+							prevY = raw[yOff]
+							first = false
+						} else {
+							prevY += raw[yOff]
+							raw[yOff] = prevY
+						}
+					}
+				}
+			}
+			for bx := 1; bx < blocksX; bx++ {
+				prevOff := rowBase + (bx-1)*blockBytes + yPerBlock
+				curOff := rowBase + bx*blockBytes + yPerBlock
+				if curOff+1 >= len(raw) {
+					break
+				}
+				raw[curOff] += raw[prevOff]
+				raw[curOff+1] += raw[prevOff+1]
+			}
+		}
+	} else if bps == 16 {
+		blockBytes := (yPerBlock + 2) * 2
+		for by := 0; by < blocksY; by++ {
+			rowBase := by * blocksX * blockBytes
+			if rowBase >= len(raw) {
+				break
+			}
+			for dy := 0; dy < sv; dy++ {
+				var prevY uint16
+				first := true
+				for bx := 0; bx < blocksX; bx++ {
+					bOff := rowBase + bx*blockBytes
+					for dx := 0; dx < sh; dx++ {
+						yOff := bOff + (dy*sh+dx)*2
+						if yOff+2 > len(raw) {
+							break
+						}
+						cur := bo.Uint16(raw[yOff : yOff+2])
+						if first {
+							prevY = cur
+							first = false
+						} else {
+							prevY += cur
+							bo.PutUint16(raw[yOff:yOff+2], prevY)
+						}
+					}
+				}
+			}
+			for bx := 1; bx < blocksX; bx++ {
+				prevCbOff := rowBase + (bx-1)*blockBytes + yPerBlock*2
+				curCbOff := rowBase + bx*blockBytes + yPerBlock*2
+				if curCbOff+4 > len(raw) {
+					break
+				}
+				cb := bo.Uint16(raw[prevCbOff:prevCbOff+2]) + bo.Uint16(raw[curCbOff:curCbOff+2])
+				cr := bo.Uint16(raw[prevCbOff+2:prevCbOff+4]) + bo.Uint16(raw[curCbOff+2:curCbOff+4])
+				bo.PutUint16(raw[curCbOff:curCbOff+2], cb)
+				bo.PutUint16(raw[curCbOff+2:curCbOff+4], cr)
+			}
+		}
+	}
 }
 
 // applyTIFFHorizontalPredictor 对单行像素执行TIFF Predictor=2水平差分逆还原
@@ -2368,7 +2508,7 @@ func renderTIFFPixels(dir *tiffDir, bps int, planes [][]byte) (*stdimg.RGBA, err
 				s0 := tiffSampleToByte(tiffReadSample(planes, dir.planarConfig, rowBytes, dir.samplesPerPix, bps, dir.bo, x, y, 0), bps)
 				s1 := tiffSampleToByte(tiffReadSample(planes, dir.planarConfig, rowBytes, dir.samplesPerPix, bps, dir.bo, x, y, 1), bps)
 				s2 := tiffSampleToByte(tiffReadSample(planes, dir.planarConfig, rowBytes, dir.samplesPerPix, bps, dir.bo, x, y, 2), bps)
-				if dir.compression == tiffCompJPEG {
+				if dir.compression == tiffCompJPEG && dir.planarConfig != tiffPlanarSeparate {
 					r, g, b = s0, s1, s2
 				} else if dir.hasYCbCrCoeffs {
 					r, g, b = tiffYCbCrToRGB(s0, s1, s2, dir.ycbcrCoeffs)

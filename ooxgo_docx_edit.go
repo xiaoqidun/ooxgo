@@ -61,14 +61,15 @@ var (
 	docxWatermarkOpRe    = regexp.MustCompile(`opacity="([0-9.]+)"`)
 )
 
-// WordStyleConflictMode 定义AppendDocumentWithOptions合并文档时的同名样式冲突解决策略
+// WordStyleConflictMode 定义AppendDocument合并文档时的同名样式冲突解决策略
 type WordStyleConflictMode string
 
-// WordAppendOptions 配置AppendDocumentWithOptions的样式冲突策略与分节行为
+// WordAppendOptions 配置AppendDocument的样式冲突策略、页面设置继承与分节行为
+// UseDestinationPageSetup为false（零值默认）时保留源文档页面设置，为true时采用目标文档末节页面设置
 type WordAppendOptions struct {
-	StyleConflict WordStyleConflictMode
-	KeepPageSetup bool
-	Continuous    bool
+	StyleConflict           WordStyleConflictMode
+	UseDestinationPageSetup bool
+	Continuous              bool
 }
 
 // WordCombineOptions 配置CombineWordDocuments三方文档合并的作者、时间与比对选项
@@ -1829,6 +1830,60 @@ func docxFindInParagraphWithOptions(p *WordParagraph, re *regexp.Regexp, opts Wo
 			SectionIndex: secIdx,
 			BlockIndex:   blkIdx,
 			Location:     loc,
+			Text:         txt[span[0]:span[1]],
+			Start:        rs,
+			End:          rePos,
+			Paragraph:    p,
+		})
+	}
+	return out
+}
+
+// docxFindInSmartArtWithOptions 在SmartArt节点文本中按编译正则与WordFindOptions检索全部匹配rune区间
+// 入参: sa 目标SmartArt对象, re 已编译正则, opts 查找选项, secIdx 节索引, blkIdx 块索引, loc 位置标识, p 宿主段落指针
+// 返回: []WordTextMatch 命中切片
+func docxFindInSmartArtWithOptions(sa *WordSmartArt, re *regexp.Regexp, opts WordFindOptions, secIdx, blkIdx int, loc string, p *WordParagraph) []WordTextMatch {
+	if sa == nil || sa.Parts == nil || re == nil {
+		return nil
+	}
+	if opts.StyleID != "" || opts.Color != nil || opts.Bold != nil || opts.Italic != nil {
+		return nil
+	}
+	txt := extractSmartArtText(sa.Parts)
+	if txt == "" {
+		return nil
+	}
+	locs := re.FindAllStringIndex(txt, -1)
+	if len(locs) == 0 {
+		return nil
+	}
+	runes := []rune(txt)
+	byteToRune := make([]int, len(txt)+1)
+	ri := 0
+	for bi := range txt {
+		byteToRune[bi] = ri
+		ri++
+	}
+	byteToRune[len(txt)] = len(runes)
+	var out []WordTextMatch
+	for _, span := range locs {
+		if span[1] <= span[0] {
+			continue
+		}
+		rs := byteToRune[span[0]]
+		rePos := byteToRune[span[1]]
+		if opts.WholeWord {
+			if rs > 0 && docxIsWordRune(runes[rs-1]) {
+				continue
+			}
+			if rePos < len(runes) && docxIsWordRune(runes[rePos]) {
+				continue
+			}
+		}
+		out = append(out, WordTextMatch{
+			SectionIndex: secIdx,
+			BlockIndex:   blkIdx,
+			Location:     loc + ":smartart",
 			Text:         txt[span[0]:span[1]],
 			Start:        rs,
 			End:          rePos,
@@ -12746,7 +12801,7 @@ func (d *WordDocument) AddBuildingBlock(entry WordBuildingBlock) error {
 }
 
 // FindBuildingBlock 按名称与可选Gallery类别查找构建基块条目指针
-// 入参: name 构建基块名称, gallery 可选图库类别（空串忽略类别）
+// 入参: name 构建基块名称, gallery 可选构建基块库类别（空串忽略类别）
 // 返回: *WordBuildingBlock 匹配的构建基块指针，未找到返回nil
 func (d *WordDocument) FindBuildingBlock(name string, gallery ...string) *WordBuildingBlock {
 	if d == nil || d.Glossary == nil || strings.TrimSpace(name) == "" {
@@ -12767,7 +12822,7 @@ func (d *WordDocument) FindBuildingBlock(name string, gallery ...string) *WordBu
 }
 
 // DeleteBuildingBlock 按名称与可选Gallery从GlossaryDocument删除构建基块（未找到返回ErrNotFound）
-// 入参: name 构建基块名称, gallery 可选图库类别
+// 入参: name 构建基块名称, gallery 可选构建基块库类别
 // 返回: error 空文档或未找到错误
 func (d *WordDocument) DeleteBuildingBlock(name string, gallery ...string) error {
 	if d == nil {
@@ -12793,7 +12848,7 @@ func (d *WordDocument) DeleteBuildingBlock(name string, gallery ...string) error
 }
 
 // InsertBuildingBlock 将指定名称的构建基块内容克隆插入至目标选区（dst为nil时追加至文档末尾）
-// 入参: name 构建基块名称, dst 可选目标插入选区, gallery 可选图库类别
+// 入参: name 构建基块名称, dst 可选目标插入选区, gallery 可选构建基块库类别
 // 返回: error 空文档或构建基块不存在错误
 func (d *WordDocument) InsertBuildingBlock(name string, dst *WordRange, gallery ...string) error {
 	if d == nil {
@@ -12907,27 +12962,6 @@ func (d *WordDocument) AddAltChunk(contentType string, data []byte) (*WordAltChu
 	return ac, nil
 }
 
-// FindTextWithOptions 按WordFindOptions（大小写、全词、正则、通配符与格式过滤）在整份文档中检索所有匹配位置
-// 入参: query 目标查询模式, opts 高级查找选项
-// 返回: []WordTextMatch 文本匹配切片
-func (d *WordDocument) FindTextWithOptions(query string, opts WordFindOptions) []WordTextMatch {
-	if d == nil || query == "" {
-		return nil
-	}
-	re, err := docxCompileFindRegexp(query, opts)
-	if err != nil {
-		return nil
-	}
-	var out []WordTextMatch
-	d.Walk(func(node WordNode) bool {
-		if node.Kind == "paragraph" && node.Paragraph != nil {
-			out = append(out, docxFindInParagraphWithOptions(node.Paragraph, re, opts, node.SectionIndex, node.BlockIndex, node.Location)...)
-		}
-		return true
-	})
-	return out
-}
-
 // FindTextRegexp 使用已编译正则表达式在整份文档中检索所有匹配位置
 // 入参: re 正则表达式对象
 // 返回: []WordTextMatch 文本匹配切片
@@ -12952,7 +12986,7 @@ func (d *WordDocument) ReplaceFormat(query string, opts WordFindOptions, fn func
 	if d == nil || query == "" || fn == nil {
 		return 0
 	}
-	matches := d.FindTextWithOptions(query, opts)
+	matches := d.FindText(query, opts)
 	if len(matches) == 0 {
 		return 0
 	}
@@ -12990,7 +13024,7 @@ func (d *WordDocument) ReplaceTextFunc(query string, opts WordFindOptions, repl 
 	if d == nil || query == "" || repl == nil {
 		return 0
 	}
-	matches := d.FindTextWithOptions(query, opts)
+	matches := d.FindText(query, opts)
 	if len(matches) == 0 {
 		return 0
 	}
@@ -13121,15 +13155,19 @@ func (d *WordDocument) MailMergeRegions() []string {
 	return out
 }
 
-// AppendDocumentWithOptions 按指定样式冲突解决策略与分节模式将另一WordDocument深度合并至当前文档末尾
-// 入参: other 待追加源文档指针, opts 追加选项（支持WordStyleConflictUseDestination/WordStyleConflictKeepSource/WordStyleConflictKeepDifferent）
+// AppendDocument 将另一WordDocument深度克隆并自动重编号合并样式、列表、批注、书签与脚注尾注追加至当前文档末尾（省略opts时默认UseDestination样式策略并保留源文档页面设置，多次传入取末项）
+// 入参: other 待追加源文档指针, opts 可选追加选项（支持WordStyleConflictUseDestination/WordStyleConflictKeepSource/WordStyleConflictKeepDifferent）
 // 返回: error 空参数错误
-func (d *WordDocument) AppendDocumentWithOptions(other *WordDocument, opts WordAppendOptions) error {
+func (d *WordDocument) AppendDocument(other *WordDocument, opts ...WordAppendOptions) error {
 	if d == nil || other == nil {
 		return ErrNilArgument
 	}
+	opt := WordAppendOptions{StyleConflict: WordStyleConflictUseDestination}
+	if len(opts) > 0 {
+		opt = opts[len(opts)-1]
+	}
 	cp := docxCloneDocument(other)
-	mode := opts.StyleConflict
+	mode := opt.StyleConflict
 	if mode == "" {
 		mode = WordStyleConflictUseDestination
 	}
@@ -13218,7 +13256,7 @@ func (d *WordDocument) AppendDocumentWithOptions(other *WordDocument, opts WordA
 		}
 		d.Lists = append(d.Lists, cp.Lists[i])
 	}
-	if !opts.KeepPageSetup && len(d.Sections) > 0 {
+	if opt.UseDestinationPageSetup && len(d.Sections) > 0 {
 		var baseSec *WordSection
 		for i := len(d.Sections) - 1; i >= 0; i-- {
 			if d.Sections[i] != nil {
@@ -13261,7 +13299,7 @@ func (d *WordDocument) AppendDocumentWithOptions(other *WordDocument, opts WordA
 	}
 	if len(d.Sections) > 0 && len(cp.Sections) > 0 && cp.Sections[0] != nil {
 		first := cp.Sections[0]
-		if opts.Continuous {
+		if opt.Continuous {
 			first.SectionType = "continuous"
 		}
 		if first.LinkToPrevious == nil {
@@ -15063,6 +15101,7 @@ func (d *WordDocument) ApplyStyleSet(src *WordDocument) error {
 	}
 	if src.Theme != nil {
 		d.Theme = docxCloneTheme(src.Theme)
+		d.origThemeHash = [32]byte{}
 	}
 	d.origStylesHash = [32]byte{}
 	d.origDocDefaultsHash = [32]byte{}

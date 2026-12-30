@@ -1027,8 +1027,8 @@ func xlsxStripStructOuterBracket(s string) (string, bool) {
 	return s, true
 }
 
-// xlsxRewriteTableStructuredFormula 将公式中指向指定超级表的结构化引用全部转换为标准A1单元格或区域引用
-// 入参: formula 原始公式字符串, sameSheet 公式是否与目标超级表位于同一工作表, tbl 目标超级表定义, tblSheetName 超级表所在工作表名, curRow 公式所在零基行号
+// xlsxRewriteTableStructuredFormula 将公式中指向指定结构化表格的结构化引用全部转换为标准A1单元格或区域引用
+// 入参: formula 原始公式字符串, sameSheet 公式是否与目标结构化表格位于同一工作表, tbl 目标结构化表格定义, tblSheetName 结构化表格所在工作表名, curRow 公式所在零基行号
 // 返回: string 转换后的A1公式字符串
 func xlsxRewriteTableStructuredFormula(formula string, sameSheet bool, tbl SheetTable, tblSheetName string, curRow int) string {
 	if formula == "" {
@@ -1274,8 +1274,8 @@ func xlsxRewriteTableStructuredFormula(formula string, sameSheet bool, tbl Sheet
 	return out.String()
 }
 
-// xlsxRewriteFormulaForDeletedTableColumn 在删除超级表指定列时改写全工作簿指向该列的结构化引用（单列改为#REF!，跨列区间端点收缩）
-// 入参: formula 原始公式字符串, sameSheet 是否与超级表同表, tbl 删列前的超级表定义, curRow 公式所在零基行号, delColIdx 被删相对0基列索引, delColName 被删列名
+// xlsxRewriteFormulaForDeletedTableColumn 在删除结构化表格指定列时改写全工作簿指向该列的结构化引用（单列改为#REF!，跨列区间端点收缩）
+// 入参: formula 原始公式字符串, sameSheet 是否与结构化表格同表, tbl 删列前的结构化表格定义, curRow 公式所在零基行号, delColIdx 被删相对0基列索引, delColName 被删列名
 // 返回: string 改写后的公式字符串
 func xlsxRewriteFormulaForDeletedTableColumn(formula string, sameSheet bool, tbl SheetTable, curRow, delColIdx int, delColName string) string {
 	if formula == "" || strings.TrimSpace(delColName) == "" {
@@ -1912,7 +1912,7 @@ func xlsxNormalizePivotSourceName(raw string) (string, string) {
 	return "", s
 }
 
-// xlsxRuneToUTF16Span 将文本中的rune偏移与长度转换为OOXML线程批注标准UTF-16代码单元偏移与长度
+// xlsxRuneToUTF16Span 将文本中的rune偏移与长度转换为OOXML对话式批注标准UTF-16代码单元偏移与长度
 // 入参: text 批注文本, runeStart rune起始偏移, runeLen rune长度
 // 返回: int UTF-16起始偏移, int UTF-16长度
 func xlsxRuneToUTF16Span(text string, runeStart, runeLen int) (int, int) {
@@ -2359,7 +2359,7 @@ func (r *CellRange) Values() [][]any {
 
 // SetValues 按行优先将二维值矩阵批量写入当前区域（超出区域边界的行列自动截断）
 // 入参: vals 二维值矩阵
-// 返回: error 空区域、坐标非法或空工作表错误
+// 返回: error 空区域、坐标非法或未绑定工作表错误
 func (r *CellRange) SetValues(vals [][]any) error {
 	if r == nil || r.sheet == nil {
 		return fmt.Errorf("%w: range", ErrNilArgument)
@@ -2385,7 +2385,7 @@ func (r *CellRange) SetValues(vals [][]any) error {
 
 // SetStyle 为当前区域内每个单元格批量应用或叠加单元格样式
 // 入参: style 待应用的单元格样式指针
-// 返回: error 空区域或空工作表错误
+// 返回: error 空区域或未绑定工作表错误
 func (r *CellRange) SetStyle(style *CellStyle) error {
 	if r == nil || r.sheet == nil {
 		return fmt.Errorf("%w: range", ErrNilArgument)
@@ -2395,7 +2395,7 @@ func (r *CellRange) SetStyle(style *CellStyle) error {
 
 // SetBorder 为当前区域按指定边位集合批量设置单元格边框（缺省sides时默认应用全部内外边框）
 // 入参: border 边框线型与颜色定义, sides 可选目标边位列表
-// 返回: error 空区域、坐标非法或空工作表错误
+// 返回: error 空区域、坐标非法或未绑定工作表错误
 func (r *CellRange) SetBorder(border CellBorder, sides ...CellBorderSide) error {
 	if r == nil || r.sheet == nil {
 		return fmt.Errorf("%w: range", ErrNilArgument)
@@ -2501,7 +2501,7 @@ func (r *CellRange) SetBorder(border CellBorder, sides ...CellBorderSide) error 
 }
 
 // Clear 清除当前区域内所有单元格的值、公式、富文本、超链接与样式（稀疏遍历跳过空行列防整列OOM）
-// 返回: error 空区域、坐标非法或空工作表错误
+// 返回: error 空区域、坐标非法或未绑定工作表错误
 func (r *CellRange) Clear() error {
 	if r == nil || r.sheet == nil {
 		return fmt.Errorf("%w: range", ErrNilArgument)
@@ -2548,7 +2548,7 @@ func (r *CellRange) Merge() error {
 }
 
 // Unmerge 解除与当前区域重叠的全部合并单元格
-// 返回: error 空区域或空工作表错误
+// 返回: error 空区域或未绑定工作表错误
 func (r *CellRange) Unmerge() error {
 	if r == nil || r.sheet == nil {
 		return fmt.Errorf("%w: range", ErrNilArgument)
@@ -2829,7 +2829,7 @@ func (r *CellRange) PasteSpecial(dst *CellRange, opts SheetPasteSpecialOptions) 
 }
 
 // FillDown 将当前区域首行的内容、样式与相对公式向下填充至整个区域
-// 返回: error 空区域或空工作表错误
+// 返回: error 空区域或未绑定工作表错误
 func (r *CellRange) FillDown() error {
 	if r == nil || r.sheet == nil {
 		return fmt.Errorf("%w: range", ErrNilArgument)
@@ -2838,7 +2838,7 @@ func (r *CellRange) FillDown() error {
 }
 
 // FillRight 将当前区域首列的内容、样式与相对公式向右填充至整个区域
-// 返回: error 空区域或空工作表错误
+// 返回: error 空区域或未绑定工作表错误
 func (r *CellRange) FillRight() error {
 	if r == nil || r.sheet == nil {
 		return fmt.Errorf("%w: range", ErrNilArgument)
@@ -3185,7 +3185,7 @@ func (wb *Workbook) UpdateNamedStyle(name string, style *CellStyle) error {
 	return nil
 }
 
-// AddPerson 向工作簿添加现代线程批注作者档案并在ID缺失时自动生成唯一GUID
+// AddPerson 向工作簿添加现代对话式批注作者档案并在ID缺失时自动生成唯一GUID
 // 入参: person 作者档案信息
 // 返回: WorkbookPerson 实际注册后的作者档案
 func (wb *Workbook) AddPerson(person WorkbookPerson) WorkbookPerson {
@@ -3223,7 +3223,7 @@ func (wb *Workbook) AddPerson(person WorkbookPerson) WorkbookPerson {
 	return person
 }
 
-// DeletePerson 按作者ID从工作簿删除现代线程批注作者档案
+// DeletePerson 按作者ID从工作簿删除现代对话式批注作者档案
 // 入参: id 待删除作者GUID
 // 返回: error 空工作簿或未找到错误
 func (wb *Workbook) DeletePerson(id string) error {
@@ -3419,7 +3419,7 @@ func (s *Sheet) CellRange(startRow, startCol, endRow, endCol int) *CellRange {
 
 // CellRangeByRef 通过A1或A1:C5引用字符串创建绑定当前工作表的单元格区域对象
 // 入参: ref A1或区间引用字符串
-// 返回: *CellRange 绑定当前工作表的区域指针, error 空工作表或引用格式错误
+// 返回: *CellRange 绑定当前工作表的区域指针, error 接收者为nil或引用格式错误
 func (s *Sheet) CellRangeByRef(ref string) (*CellRange, error) {
 	if s == nil {
 		return nil, fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -3540,7 +3540,7 @@ func (s *Sheet) CurrentRegion(row, col int) *CellRange {
 
 // PasteSpecial 在当前工作表内按指定选择性粘贴选项将源区域粘贴至目标区域
 // 入参: src 源零基区域, dst 目标起始零基区域, opts 选择性粘贴配置选项
-// 返回: error 空工作表或越界错误
+// 返回: error 接收者为nil或越界错误
 func (s *Sheet) PasteSpecial(src, dst CellRange, opts SheetPasteSpecialOptions) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -3552,7 +3552,7 @@ func (s *Sheet) PasteSpecial(src, dst CellRange, opts SheetPasteSpecialOptions) 
 
 // FillDown 将指定区域首行的内容、样式与公式向下填充至该区域所有后续行并自动平移相对引用
 // 入参: rng 目标区域
-// 返回: error 空工作表或区域无效错误
+// 返回: error 接收者为nil或区域无效错误
 func (s *Sheet) FillDown(rng CellRange) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -3581,7 +3581,7 @@ func (s *Sheet) FillDown(rng CellRange) error {
 
 // FillRight 将指定区域首列的内容、样式与公式向右填充至该区域所有后续列并自动平移相对引用
 // 入参: rng 目标区域
-// 返回: error 空工作表或区域无效错误
+// 返回: error 接收者为nil或区域无效错误
 func (s *Sheet) FillRight(rng CellRange) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -3611,7 +3611,7 @@ func (s *Sheet) FillRight(rng CellRange) error {
 // AutoFill 按Excel自动填充手柄规则将种子区域src智能外推扩展至包含src的整个目标区域dst
 // 支持公式相对引用偏移、线性等差、等比、日期（日/工作日/月/年）、星期月份列表及文本序号(如Q1->Q2、第1项->第2项)
 // 入参: src 源种子区域, dst 包含源区域的目标扩展区域, fillType 可选填充模式
-// 返回: error 空工作表或区域几何不合法错误
+// 返回: error 接收者为nil或区域几何不合法错误
 func (s *Sheet) AutoFill(src, dst CellRange, fillType ...SheetFillType) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -3878,7 +3878,7 @@ func (s *Sheet) AutoFill(src, dst CellRange, fillType ...SheetFillType) error {
 
 // FillSeries 按线性等差、几何等比或日期序列步长配置填充指定区域
 // 入参: rng 待填充零基区域, opts 序列填充选项
-// 返回: error 空工作表或区域越界错误
+// 返回: error 接收者为nil或区域越界错误
 func (s *Sheet) FillSeries(rng CellRange, opts SheetFillSeriesOptions) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -4108,7 +4108,7 @@ func (s *Sheet) FillSeries(rng CellRange, opts SheetFillSeriesOptions) error {
 
 // RemoveDuplicates 对指定区域按多列相对索引组合去重、上移压缩保留行并清空尾部空出区域，返回移除的重复条数
 // 入参: rng 目标区域, colIndices 相对rng.StartCol的0基列索引列表（空则使用全部列）, hasHeader 首行是否为表头
-// 返回: int 实际移除的重复行数, error 空工作表或区域越界错误
+// 返回: int 实际移除的重复行数, error 接收者为nil或区域越界错误
 func (s *Sheet) RemoveDuplicates(rng CellRange, colIndices []int, hasHeader bool) (int, error) {
 	if s == nil {
 		return 0, fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -4205,7 +4205,7 @@ func (s *Sheet) RemoveDuplicates(rng CellRange, colIndices []int, hasHeader bool
 
 // TextToColumns 将单列单元格文本按分隔符模式或固定宽度模式拆分为多列并按类型写入目标区域
 // 入参: colRange 源单列零基区域, opts 分列选项配置
-// 返回: error 空工作表或区域越界错误
+// 返回: error 接收者为nil或区域越界错误
 func (s *Sheet) TextToColumns(colRange CellRange, opts SheetTextToColumnsOptions) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -4288,14 +4288,14 @@ func (s *Sheet) TextToColumns(colRange CellRange, opts SheetTextToColumnsOptions
 
 // shiftLocalRange 执行局部单元格区域水平或垂直插入/删除移位并同步重定向全工作簿受影响的公式引用与工作表元数据
 // 入参: rng 目标局部区域, shiftAxisRow true表示下/上移，false表示右/左移, delta 正值插入，负值删除
-// 返回: error 空工作表、撕裂结构冲突或坐标越界错误
+// 返回: error 接收者为nil、撕裂结构冲突或坐标越界错误
 func (s *Sheet) shiftLocalRange(rng CellRange, shiftAxisRow bool, delta int) error {
 	return s.shiftLocalRangeWithSkip(rng, shiftAxisRow, delta, -1)
 }
 
 // shiftLocalRangeWithSkip 执行局部单元格区域移位并同步维护合并格、批注、区域超链接、验证、条件格式、自动筛选、表格与公式引用
-// 入参: rng 目标局部区域, shiftAxisRow true表示下/上移，false表示右/左移, delta 正值插入，负值删除, skipTableIdx 跳过自动缩放的超级表索引(-1表示处理全部表格)
-// 返回: error 空工作表、撕裂结构冲突或坐标越界错误
+// 入参: rng 目标局部区域, shiftAxisRow true表示下/上移，false表示右/左移, delta 正值插入，负值删除, skipTableIdx 跳过自动缩放的结构化表格索引(-1表示处理全部表格)
+// 返回: error 接收者为nil、撕裂结构冲突或坐标越界错误
 func (s *Sheet) shiftLocalRangeWithSkip(rng CellRange, shiftAxisRow bool, delta, skipTableIdx int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -4793,35 +4793,35 @@ func (s *Sheet) shiftLocalRangeWithSkip(rng CellRange, shiftAxisRow bool, delta,
 
 // InsertRangeShiftRight 插入指定局部单元格区域并将同行右侧单元格向右平移且同步重定向受影响公式
 // 入参: rng 待插入局部零基区域
-// 返回: error 空工作表或区域越界错误
+// 返回: error 接收者为nil或区域越界错误
 func (s *Sheet) InsertRangeShiftRight(rng CellRange) error {
 	return s.shiftLocalRange(rng, false, rng.EndCol-rng.StartCol+1)
 }
 
 // InsertRangeShiftDown 插入指定局部单元格区域并将同列下方单元格向下平移且同步重定向受影响公式
 // 入参: rng 待插入局部零基区域
-// 返回: error 空工作表或区域越界错误
+// 返回: error 接收者为nil或区域越界错误
 func (s *Sheet) InsertRangeShiftDown(rng CellRange) error {
 	return s.shiftLocalRange(rng, true, rng.EndRow-rng.StartRow+1)
 }
 
 // DeleteRangeShiftLeft 删除指定局部单元格区域并将同行右侧单元格向左平移填补且同步重定向受影响公式
 // 入参: rng 待删除局部零基区域
-// 返回: error 空工作表或区域越界错误
+// 返回: error 接收者为nil或区域越界错误
 func (s *Sheet) DeleteRangeShiftLeft(rng CellRange) error {
 	return s.shiftLocalRange(rng, false, -(rng.EndCol - rng.StartCol + 1))
 }
 
 // DeleteRangeShiftUp 删除指定局部单元格区域并将同列下方单元格向上平移填补且同步重定向受影响公式
 // 入参: rng 待删除局部零基区域
-// 返回: error 空工作表或区域越界错误
+// 返回: error 接收者为nil或区域越界错误
 func (s *Sheet) DeleteRangeShiftUp(rng CellRange) error {
 	return s.shiftLocalRange(rng, true, -(rng.EndRow - rng.StartRow + 1))
 }
 
 // Subtotal 对指定数据区域按分组列值变化自动插入分组小计行与总计行、写入SUBTOTAL公式并建立多级行大纲分组
 // 入参: rng 包含表头的源数据区域, groupByCol 相对rng.StartCol的0基分组列索引, aggFunc SUBTOTAL聚合函数码, totalCols 相对rng.StartCol的0基汇总列索引列表, opts 分类汇总选项
-// 返回: error 空工作表或参数越界错误
+// 返回: error 接收者为nil或参数越界错误
 func (s *Sheet) Subtotal(rng CellRange, groupByCol int, aggFunc SheetSubtotalFunc, totalCols []int, opts SheetSubtotalOptions) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -5011,8 +5011,8 @@ func (s *Sheet) Subtotal(rng CellRange, groupByCol int, aggFunc SheetSubtotalFun
 	return nil
 }
 
-// ShowAllData 清除当前工作表与超级表的全部活动筛选条件并恢复所有因筛选隐藏的行
-// 返回: error 空工作表错误
+// ShowAllData 清除当前工作表与结构化表格的全部活动筛选条件并恢复所有因筛选隐藏的行
+// 返回: error 接收者为nil错误
 func (s *Sheet) ShowAllData() error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -5044,7 +5044,7 @@ func (s *Sheet) ShowAllData() error {
 
 // AdvancedFilter 按Excel高级筛选规则执行多条件AND/OR过滤，支持原地隐藏不匹配行或复制到目标区域并可选去重
 // 入参: dataRange 含表头的源数据区域, criteriaRange 含字段名表头的条件区域（同行多列AND，多行OR）, copyTo 可选输出目标起始区域（nil表示原地筛选）, uniqueOnly 是否仅保留唯一记录
-// 返回: error 空工作表或区域越界错误
+// 返回: error 接收者为nil或区域越界错误
 func (s *Sheet) AdvancedFilter(dataRange, criteriaRange CellRange, copyTo *CellRange, uniqueOnly bool) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -5292,7 +5292,7 @@ func (s *Sheet) AdvancedFilter(dataRange, criteriaRange CellRange, copyTo *CellR
 
 // ShowOutlineLevels 按Excel大纲按钮级别（1基）批量展开或折叠工作表行/列大纲分组（<=0表示该轴不改动）
 // 入参: rowLevel 目标行大纲按钮级别（1仅显示OutlineLevel为0的顶层汇总并隐藏>=1的明细，n显示OutlineLevel<n的行并隐藏>=n的行，<=0忽略行大纲）, colLevel 目标列大纲按钮级别（语义同rowLevel，<=0忽略列大纲）
-// 返回: error 空工作表错误
+// 返回: error 接收者为nil错误
 func (s *Sheet) ShowOutlineLevels(rowLevel, colLevel int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -5363,9 +5363,9 @@ func (s *Sheet) ShowOutlineLevels(rowLevel, colLevel int) error {
 	return nil
 }
 
-// ConvertTableToRange 将指定超级表（ListObject）转换为普通单元格区域，固化保留表样式并将全工作簿结构化引用改写为A1引用
-// 入参: tableName 超级表名称或显示名称（大小写不敏感）
-// 返回: error 空工作表或表格未找到错误
+// ConvertTableToRange 将指定结构化表格（ListObject）转换为普通单元格区域，固化保留表样式并将全工作簿结构化引用改写为A1引用
+// 入参: tableName 结构化表格名称或显示名称（大小写不敏感）
+// 返回: error 接收者为nil或表格未找到错误
 func (s *Sheet) ConvertTableToRange(tableName string) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -5440,9 +5440,9 @@ func (s *Sheet) ConvertTableToRange(tableName string) error {
 	return nil
 }
 
-// AddTableColumn 在指定超级表的相对列位置插入新列、写入表头与可选计算列公式并同步扩展表区域与自动筛选
-// 入参: tableName 超级表名称, colIdx 相对表左边界的0基插入位置（<0或>=列数时追加到末尾）, header 新列标题, formula 可选计算列公式
-// 返回: error 空工作表、表未找到或越界错误
+// AddTableColumn 在指定结构化表格的相对列位置插入新列、写入表头与可选计算列公式并同步扩展表区域与自动筛选
+// 入参: tableName 结构化表格名称, colIdx 相对表左边界的0基插入位置（<0或>=列数时追加到末尾）, header 新列标题, formula 可选计算列公式
+// 返回: error 接收者为nil、表未找到或越界错误
 func (s *Sheet) AddTableColumn(tableName string, colIdx int, header, formula string) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -5606,9 +5606,9 @@ func (s *Sheet) AddTableColumn(tableName string, colIdx int, header, formula str
 	return nil
 }
 
-// DeleteTableColumn 删除指定超级表的相对第colIdx列、左移后续表列数据并同步收缩表区域、自动筛选、排序状态与引用该列的结构化公式
-// 入参: tableName 超级表名称, colIdx 相对表左边界的0基列索引
-// 返回: error 空工作表、表未找到或列索引越界错误
+// DeleteTableColumn 删除指定结构化表格的相对第colIdx列、左移后续表列数据并同步收缩表区域、自动筛选、排序状态与引用该列的结构化公式
+// 入参: tableName 结构化表格名称, colIdx 相对表左边界的0基列索引
+// 返回: error 接收者为nil、表未找到或列索引越界错误
 func (s *Sheet) DeleteTableColumn(tableName string, colIdx int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -5710,9 +5710,9 @@ func (s *Sheet) DeleteTableColumn(tableName string, colIdx int) error {
 	return nil
 }
 
-// AddCommentMention 向指定单元格的现代线程批注追加@成员提及记录并生成全局唯一MentionID与UTF-16代码单元偏移长度
-// 入参: row 零基行号, col 零基列号, commentID 线程批注ID(空串匹配该格首条线程批注), personID 被提及人GUID, startIndex 文本rune起始偏移, length 提及文本rune长度
-// 返回: error 空工作表或目标线程批注未找到错误
+// AddCommentMention 向指定单元格的现代对话式批注追加@成员提及记录并生成全局唯一MentionID与UTF-16代码单元偏移长度
+// 入参: row 零基行号, col 零基列号, commentID 对话式批注ID(空串匹配该格首条对话式批注), personID 被提及人GUID, startIndex 文本rune起始偏移, length 提及文本rune长度
+// 返回: error 接收者为nil或目标对话式批注未找到错误
 func (s *Sheet) AddCommentMention(row, col int, commentID, personID string, startIndex, length int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -5773,8 +5773,8 @@ func (s *Sheet) AddCommentMention(row, col int, commentID, personID string, star
 }
 
 // UpdateComment 编辑指定批注的文本内容并自动修正已有Mentions的偏移位置与长度
-// 入参: row 零基行号, col 零基列号, commentID 批注ID(空串优先匹配该格首条线程批注，否则匹配首条普通批注), newText 编辑后的新文本
-// 返回: error 空工作表或目标批注未找到错误
+// 入参: row 零基行号, col 零基列号, commentID 批注ID(空串优先匹配该格首条对话式批注，否则匹配首条普通批注), newText 编辑后的新文本
+// 返回: error 接收者为nil或目标批注未找到错误
 func (s *Sheet) UpdateComment(row, col int, commentID, newText string) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -5827,7 +5827,7 @@ func (s *Sheet) UpdateComment(row, col int, commentID, newText string) error {
 
 // SetRangeHyperlink 为整个矩形单元格区域绑定统一的区域超链接并支持写出与回读
 // 入参: rng 零基单元格区域, uri 外部URL或内部位置目标（以#开头视为工作表内部位置）, tooltip 可选悬停提示文本
-// 返回: error 空工作表或区域越界错误
+// 返回: error 接收者为nil或区域越界错误
 func (s *Sheet) SetRangeHyperlink(rng CellRange, uri, tooltip string) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -5867,7 +5867,7 @@ func (s *Sheet) SetRangeHyperlink(rng CellRange, uri, tooltip string) error {
 
 // SetHeaderFooterImage 在指定页眉页脚槽位（如LH/CH/RH/LF/CF/RF）设置Logo或水印图片资源
 // 入参: key 页眉页脚位置槽位键名, img 页眉页脚图片配置（Data不能为空）
-// 返回: error 空工作表、无效键或空图片数据错误
+// 返回: error 接收者为nil、无效键或空图片数据错误
 func (s *Sheet) SetHeaderFooterImage(key string, img SheetHeaderFooterImage) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -5896,7 +5896,7 @@ func (s *Sheet) SetHeaderFooterImage(key string, img SheetHeaderFooterImage) err
 
 // DeleteHeaderFooterImage 按槽位键名移除工作表的页眉页脚图片资源
 // 入参: key 页眉页脚位置槽位键名（大小写不敏感）
-// 返回: error 空工作表或槽位未找到错误
+// 返回: error 接收者为nil或槽位未找到错误
 func (s *Sheet) DeleteHeaderFooterImage(key string) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -5916,7 +5916,7 @@ func (s *Sheet) DeleteHeaderFooterImage(key string) error {
 
 // SyncFormControlLinkedCells 双向同步工作表所有表单控件（复选框/单选/下拉/列表/微调器/滚动条）状态与其LinkedCell单元格值
 // 当LinkedCell值相对上次同步发生变化时将单元格值同步到控件，否则将控件当前状态写回LinkedCell并标记脏格
-// 返回: error 空工作表错误
+// 返回: error 接收者为nil错误
 func (s *Sheet) SyncFormControlLinkedCells() error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -6093,7 +6093,7 @@ func (s *Sheet) SyncFormControlLinkedCells() error {
 
 // AddPivotChart 为指定数据透视表创建关联透视图（写入PivotSource并自动抽取透视表结果系列）并锚定到当前工作表
 // 入参: anchor 透视图锚点与尺寸模板, pivotTableName 目标透视表名称（支持同表或跨表查找）, chartType 透视图主图表类型
-// 返回: error 空工作表或目标透视表未找到错误
+// 返回: error 接收者为nil或目标透视表未找到错误
 func (s *Sheet) AddPivotChart(anchor SheetChart, pivotTableName string, chartType ChartType) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -6168,7 +6168,7 @@ func (s *Sheet) AddPivotChart(anchor SheetChart, pivotTableName string, chartTyp
 
 // SetPivotItemCollapsed 设置当前工作表指定透视表的字段成员项展开或折叠状态
 // 入参: pivotTableName 透视表名称, field 字段名称, item 成员项标签, collapsed true表示折叠，false表示展开
-// 返回: error 空工作表、透视表或字段未找到错误
+// 返回: error 接收者为nil、透视表或字段未找到错误
 func (s *Sheet) SetPivotItemCollapsed(pivotTableName, field, item string, collapsed bool) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -6187,7 +6187,7 @@ func (s *Sheet) SetPivotItemCollapsed(pivotTableName, field, item string, collap
 
 // DrillDownPivotCell 按Excel ShowDetails语义钻取指定透视表数据格，按行列标签与活动筛选条件提取源明细并生成新明细工作表
 // 入参: row 透视表目标零基行号, col 透视表目标零基列号, destSheetName 目标明细工作表名（空串自动分配不重名名称）
-// 返回: *Sheet 新建的明细工作表指针, error 空工作表、坐标不在透视表内或数据源无效错误
+// 返回: *Sheet 新建的明细工作表指针, error 接收者为nil、坐标不在透视表内或数据源无效错误
 func (s *Sheet) DrillDownPivotCell(row, col int, destSheetName string) (*Sheet, error) {
 	if s == nil || s.wb == nil {
 		return nil, fmt.Errorf("%w: sheet or workbook", ErrNilArgument)
@@ -6446,7 +6446,7 @@ func (s *Sheet) DrillDownPivotCell(row, col int, destSheetName string) (*Sheet, 
 	return detailSheet, nil
 }
 
-// syncSlicerToPivots 将切片器最新选中状态同步至全部绑定及共享同源缓存的跨表透视表对应字段HiddenItems
+// syncSlicerToPivots 将切片器最新选中状态同步至显式绑定的跨表透视表对应字段HiddenItems
 // 入参: sl 发生状态变更的切片器指针
 func (s *Sheet) syncSlicerToPivots(sl *SheetSlicer) {
 	if s == nil || sl == nil || len(sl.PivotNames) == 0 {
@@ -6472,21 +6472,6 @@ func (s *Sheet) syncSlicerToPivots(sl *SheetSlicer) {
 	if s.wb != nil && len(s.wb.Sheets) > 0 {
 		sheetsToScan = s.wb.Sheets
 	}
-	sharedCaches := make(map[int]bool)
-	for _, sh := range sheetsToScan {
-		if sh == nil {
-			continue
-		}
-		for pi := range sh.PivotTables {
-			pt := &sh.PivotTables[pi]
-			for _, pn := range sl.PivotNames {
-				if pt.Name != "" && strings.EqualFold(strings.TrimSpace(pn), pt.Name) && pt.CacheID > 0 {
-					sharedCaches[pt.CacheID] = true
-					break
-				}
-			}
-		}
-	}
 	for _, sh := range sheetsToScan {
 		if sh == nil {
 			continue
@@ -6499,9 +6484,6 @@ func (s *Sheet) syncSlicerToPivots(sl *SheetSlicer) {
 					bound = true
 					break
 				}
-			}
-			if !bound && pt.CacheID > 0 && sharedCaches[pt.CacheID] {
-				bound = true
 			}
 			if !bound {
 				continue
@@ -6521,7 +6503,7 @@ func (s *Sheet) syncSlicerToPivots(sl *SheetSlicer) {
 	}
 }
 
-// syncSlicerToAutoFilter 将切片器当前选中状态同步写入或清理关联超级表与工作表AutoFilter对应列条件
+// syncSlicerToAutoFilter 将切片器当前选中状态同步写入或清理关联结构化表格与工作表AutoFilter对应列条件
 // 入参: sl 发生状态变更的切片器指针
 func (s *Sheet) syncSlicerToAutoFilter(sl *SheetSlicer) {
 	if s == nil || sl == nil {
@@ -6682,9 +6664,9 @@ func (s *Sheet) syncSlicerToAutoFilter(sl *SheetSlicer) {
 	}
 }
 
-// SelectSlicerItems 更新指定切片器的选中项集合并自动联动刷新关联超级表筛选、绑定透视表HiddenItems与跨切片器CrossFilter置灰态
+// SelectSlicerItems 更新指定切片器的选中项集合并自动联动刷新关联结构化表格筛选、绑定透视表HiddenItems与跨切片器CrossFilter置灰态
 // 入参: slicerName 切片器名称或标题（大小写不敏感）, items 待选中项值列表, multiSelect 可选是否保留原有选中项执行多选追加
-// 返回: error 空工作表或切片器未找到错误
+// 返回: error 接收者为nil或切片器未找到错误
 func (s *Sheet) SelectSlicerItems(slicerName string, items []string, multiSelect ...bool) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -6744,9 +6726,9 @@ func (s *Sheet) SelectSlicerItems(slicerName string, items []string, multiSelect
 	return nil
 }
 
-// ClearSlicerFilter 清除指定切片器筛选（全选所有候选项）并同步联动刷新关联超级表、绑定透视表HiddenItems与跨切片器置灰态
+// ClearSlicerFilter 清除指定切片器筛选（全选所有候选项）并同步联动刷新关联结构化表格、绑定透视表HiddenItems与跨切片器置灰态
 // 入参: slicerName 切片器名称或标题（大小写不敏感）
-// 返回: error 空工作表或切片器未找到错误
+// 返回: error 接收者为nil或切片器未找到错误
 func (s *Sheet) ClearSlicerFilter(slicerName string) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -6794,9 +6776,9 @@ func (s *Sheet) ClearSlicerFilter(slicerName string) error {
 	return nil
 }
 
-// SetTimelineRange 设置指定时间线控件的起止日期筛选区间并标记工作簿脏态
-// 入参: timelineName 时间线名称或标题（大小写不敏感）, startDate 起始日期字符串(ISO格式如"2026-01-01"), endDate 结束日期字符串
-// 返回: error 空工作表或时间线未找到错误
+// SetTimelineRange 设置指定日程表控件的起止日期筛选区间并标记工作簿脏态
+// 入参: timelineName 日程表名称或标题（大小写不敏感）, startDate 起始日期字符串(ISO格式如"2026-01-01"), endDate 结束日期字符串
+// 返回: error 接收者为nil或日程表未找到错误
 func (s *Sheet) SetTimelineRange(timelineName, startDate, endDate string) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -6815,7 +6797,7 @@ func (s *Sheet) SetTimelineRange(timelineName, startDate, endDate string) error 
 	return fmt.Errorf("%w: timeline %q", ErrNotFound, timelineName)
 }
 
-// updateSlicerCrossFilter 对绑定到同一超级表或透视表的多个切片器计算跨切片器交叉筛选无数据项置灰状态(NoData)
+// updateSlicerCrossFilter 对绑定到同一结构化表格或透视表的多个切片器计算跨切片器交叉筛选无数据项置灰状态(NoData)
 func (s *Sheet) updateSlicerCrossFilter() {
 	if s == nil {
 		return
@@ -6978,7 +6960,7 @@ func (s *Sheet) updateSlicerCrossFilter() {
 
 // ApplyScenario 将工作表指定假设分析方案的各可变单元格输入值写入目标单元格并标记脏格支持公式重算
 // 入参: name 方案名称（大小写不敏感）
-// 返回: error 空工作表或方案未找到错误
+// 返回: error 接收者为nil或方案未找到错误
 func (s *Sheet) ApplyScenario(name string) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -7032,7 +7014,7 @@ func (s *Sheet) ApplyScenario(name string) error {
 
 // SetCellRichValue 向指定单元格写入结构化富值（支持嵌套字段、数组、类型标签与错误富值元数据）
 // 入参: row 零基行号, col 零基列号, rv 结构化富值指针
-// 返回: error 空工作表、空富值或坐标越界错误
+// 返回: error 接收者为nil、空富值或坐标越界错误
 func (s *Sheet) SetCellRichValue(row, col int, rv *CellRichValue) error {
 	if s == nil || rv == nil {
 		return fmt.Errorf("%w: sheet or rich value", ErrNilArgument)
@@ -7065,8 +7047,8 @@ func (s *Sheet) SetCellRichValue(row, col int, rv *CellRichValue) error {
 	return nil
 }
 
-// findTableIndexByName 按名称或显示名（大小写不敏感）查找超级表索引
-// 入参: tableName 目标超级表名称
+// findTableIndexByName 按名称或显示名（大小写不敏感）查找结构化表格索引
+// 入参: tableName 目标结构化表格名称
 // 返回: int 命中的索引，未找到返回-1
 func (s *Sheet) findTableIndexByName(tableName string) int {
 	if s == nil {
@@ -7081,9 +7063,9 @@ func (s *Sheet) findTableIndexByName(tableName string) int {
 	return -1
 }
 
-// AppendTableRow 向指定超级表的数据行末尾追加一行并自动扩展表范围、下移汇总行与刷新计算列公式
-// 入参: tableName 目标超级表名称, values 按表列顺序排列的单元格值切片
-// 返回: error 空工作表、表未找到或越界错误
+// AppendTableRow 向指定结构化表格的数据行末尾追加一行并自动扩展表范围、下移汇总行与刷新计算列公式
+// 入参: tableName 目标结构化表格名称, values 按表列顺序排列的单元格值切片
+// 返回: error 接收者为nil、表未找到或越界错误
 func (s *Sheet) AppendTableRow(tableName string, values []any) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -7104,9 +7086,9 @@ func (s *Sheet) AppendTableRow(tableName string, values []any) error {
 	return s.InsertTableRow(tableName, dataRows, values)
 }
 
-// InsertTableRow 在指定超级表的零基数据行位置插入一行并自动移位表内数据与汇总行、同步更新表范围及计算列公式
-// 入参: tableName 目标超级表名称, dataRowIdx 零基数据行插入位置（超出末尾则追加）, values 按表列顺序排列的单元格值切片
-// 返回: error 空工作表、表未找到或越界错误
+// InsertTableRow 在指定结构化表格的零基数据行位置插入一行并自动移位表内数据与汇总行、同步更新表范围及计算列公式
+// 入参: tableName 目标结构化表格名称, dataRowIdx 零基数据行插入位置（超出末尾则追加）, values 按表列顺序排列的单元格值切片
+// 返回: error 接收者为nil、表未找到或越界错误
 func (s *Sheet) InsertTableRow(tableName string, dataRowIdx int, values []any) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -7202,9 +7184,9 @@ func (s *Sheet) InsertTableRow(tableName string, dataRowIdx int, values []any) e
 	return nil
 }
 
-// DeleteTableRow 删除指定超级表的零基数据行并上移下方表内数据与汇总行、同步收缩表范围
-// 入参: tableName 目标超级表名称, dataRowIdx 待删除的零基数据行索引
-// 返回: error 空工作表、表未找到或数据行越界错误
+// DeleteTableRow 删除指定结构化表格的零基数据行并上移下方表内数据与汇总行、同步收缩表范围
+// 入参: tableName 目标结构化表格名称, dataRowIdx 待删除的零基数据行索引
+// 返回: error 接收者为nil、表未找到或数据行越界错误
 func (s *Sheet) DeleteTableRow(tableName string, dataRowIdx int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -7237,9 +7219,9 @@ func (s *Sheet) DeleteTableRow(tableName string, dataRowIdx int) error {
 	return s.ResizeTable(tbl.Name, newRef)
 }
 
-// UpdateTableRow 按列名映射更新指定超级表零基数据行的对应单元格值（列名大小写不敏感）
-// 入参: tableName 目标超级表名称, dataRowIdx 零基数据行索引, values 列名到新值的映射表
-// 返回: error 空工作表、表未找到、数据行越界或列名未找到错误
+// UpdateTableRow 按列名映射更新指定结构化表格零基数据行的对应单元格值（列名大小写不敏感）
+// 入参: tableName 目标结构化表格名称, dataRowIdx 零基数据行索引, values 列名到新值的映射表
+// 返回: error 接收者为nil、表未找到、数据行越界或列名未找到错误
 func (s *Sheet) UpdateTableRow(tableName string, dataRowIdx int, values map[string]any) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)

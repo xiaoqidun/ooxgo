@@ -93,14 +93,14 @@ var (
 		"application":     {2, 5, 7},
 		"applications":    {2, 5, 7},
 		"architecture":    {2, 5, 8},
-		"automatically":   {2, 4, 7, 9, 11},
+		"automatically":   {2, 4, 7, 8, 11},
 		"communication":   {3, 5, 7, 9},
 		"communications":  {3, 5, 7, 9},
-		"computer":        {3, 5},
-		"computers":       {3, 5},
-		"configuration":   {3, 6, 8, 10},
+		"computer":        {3, 6},
+		"computers":       {3, 6},
+		"configuration":   {3, 6, 7, 9},
 		"development":     {2, 5, 7},
-		"documentation":   {3, 5, 8, 10},
+		"documentation":   {3, 4, 7, 9},
 		"environment":     {2, 4, 7},
 		"environments":    {2, 4, 7},
 		"hyphenation":     {2, 6, 7},
@@ -108,8 +108,8 @@ var (
 		"information":     {2, 5, 7},
 		"international":   {2, 5, 7, 11},
 		"organization":    {2, 5, 6, 8},
-		"paragraph":       {4, 5},
-		"paragraphs":      {4, 5},
+		"paragraph":       {3, 4},
+		"paragraphs":      {3, 4},
 		"performance":     {3, 6},
 		"presentation":    {4, 6, 8},
 		"representative":  {3, 5, 8, 10},
@@ -247,14 +247,14 @@ func docxBuildHyphenTrie(patterns []string, exceptions map[string][]int, minLeft
 // docxInitDefaultHyphenTries 惰性初始化en/de/fr/es只读压缩前缀树断字规则表
 func docxInitDefaultHyphenTries() {
 	docxHyphenTrieOnce.Do(func() {
-		enAll := make([]string, 0, len(docxLiangPatternsEn)+len(docxHyphenExtraEnPatterns))
-		enAll = append(enAll, docxLiangPatternsEn...)
+		enAll := make([]string, 0, len(docxHyphenPatternsEn)+len(docxHyphenExtraEnPatterns))
+		enAll = append(enAll, docxHyphenPatternsEn...)
 		enAll = append(enAll, docxHyphenExtraEnPatterns...)
 		docxHyphenTries = map[string]*docxHyphenTrie{
 			"en": docxBuildHyphenTrie(enAll, docxHyphenEnExceptions, 2, 2),
-			"de": docxBuildHyphenTrie(docxLiangPatternsDe, nil, 2, 2),
-			"fr": docxBuildHyphenTrie(docxLiangPatternsFr, nil, 2, 2),
-			"es": docxBuildHyphenTrie(docxLiangPatternsEs, nil, 2, 2),
+			"de": docxBuildHyphenTrie(docxHyphenPatternsDe, nil, 2, 2),
+			"fr": docxBuildHyphenTrie(docxHyphenPatternsFr, nil, 2, 2),
+			"es": docxBuildHyphenTrie(docxHyphenPatternsEs, nil, 2, 2),
 		}
 	})
 }
@@ -286,6 +286,13 @@ func docxGetHyphenTrie(lang string) *docxHyphenTrie {
 	return trie
 }
 
+// docxIsHyphenLatinLetter 判断字符是否为允许西文自动断字的拉丁字母（排除汉字/假名/谚文等非西文脚本）
+// 入参: r Unicode码点
+// 返回: bool 是否为拉丁字母
+func docxIsHyphenLatinLetter(r rune) bool {
+	return unicode.Is(unicode.Latin, r) && unicode.IsLetter(r)
+}
+
 // docxHyphenSplitWordWithPunct 提取带前导或尾随标点的单词主体并计算相对于原串rune偏移的可断字切分点
 // 入参: word 待断字词元（可含前导/尾随标点）, lang BCP47语言标签, doNotHyphenateCaps 是否禁止全大写词断字
 // 返回: []int 相对于word起始位置的升序rune切分点切片
@@ -295,23 +302,29 @@ func docxHyphenSplitWordWithPunct(word, lang string, doNotHyphenateCaps bool) []
 	}
 	rs := []rune(word)
 	start := 0
-	for start < len(rs) && !unicode.IsLetter(rs[start]) {
+	for start < len(rs) && !docxIsHyphenLatinLetter(rs[start]) {
+		if unicode.IsLetter(rs[start]) {
+			return nil
+		}
 		start++
 	}
 	end := len(rs)
-	for end > start && !unicode.IsLetter(rs[end-1]) {
+	for end > start && !docxIsHyphenLatinLetter(rs[end-1]) {
+		if unicode.IsLetter(rs[end-1]) {
+			return nil
+		}
 		end--
 	}
 	if end-start < 5 {
 		return nil
 	}
 	for i := start; i < end; i++ {
-		if !unicode.IsLetter(rs[i]) {
+		if !docxIsHyphenLatinLetter(rs[i]) {
 			return nil
 		}
 	}
 	core := string(rs[start:end])
-	pts := docxLiangHyphenSplitPoints(core, lang, doNotHyphenateCaps)
+	pts := docxHyphenSplitPoints(core, lang, doNotHyphenateCaps)
 	if len(pts) == 0 || start == 0 {
 		return pts
 	}
@@ -322,7 +335,7 @@ func docxHyphenSplitWordWithPunct(word, lang string, doNotHyphenateCaps bool) []
 	return out
 }
 
-// docxWordIsHyphenatable 判断文本词元去掉首尾标点后是否包含满足断字条件的纯字母词干
+// docxWordIsHyphenatable 判断文本词元去掉首尾标点后是否包含满足断字条件的纯西文拉丁字母词干
 // 入参: tok 词元文本
 // 返回: bool 是否为可尝试断字的西文词元
 func docxWordIsHyphenatable(tok string) bool {
@@ -331,18 +344,24 @@ func docxWordIsHyphenatable(tok string) bool {
 	}
 	rs := []rune(tok)
 	start := 0
-	for start < len(rs) && !unicode.IsLetter(rs[start]) {
+	for start < len(rs) && !docxIsHyphenLatinLetter(rs[start]) {
+		if unicode.IsLetter(rs[start]) {
+			return false
+		}
 		start++
 	}
 	end := len(rs)
-	for end > start && !unicode.IsLetter(rs[end-1]) {
+	for end > start && !docxIsHyphenLatinLetter(rs[end-1]) {
+		if unicode.IsLetter(rs[end-1]) {
+			return false
+		}
 		end--
 	}
 	if end-start < 5 {
 		return false
 	}
 	for i := start; i < end; i++ {
-		if !unicode.IsLetter(rs[i]) {
+		if !docxIsHyphenLatinLetter(rs[i]) {
 			return false
 		}
 	}

@@ -144,7 +144,7 @@ const (
 	xlsxRelOLEObject              = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject"
 	xlsxRelControl                = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/control"
 	xlsxRelCalcChain              = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain"
-	xlsxRelSheetView              = "http://schemas.microsoft.com/office/2019/04/relationships/sheetView"
+	xlsxRelSheetView              = "http://schemas.microsoft.com/office/2019/04/relationships/namedSheetView"
 	xlsxCTWorksheet               = "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
 	xlsxCTChartsheet              = "application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml"
 	xlsxCTStyles                  = "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"
@@ -176,7 +176,7 @@ const (
 	xlsxCTActiveX                 = "application/vnd.ms-office.activeX+xml"
 	xlsxCTActiveXBin              = "application/vnd.ms-office.activeX"
 	xlsxCTOLEObject               = "application/vnd.openxmlformats-officedocument.oleObject"
-	xlsxCTSheetViews              = "application/vnd.ms-excel.sheetViews+xml"
+	xlsxCTSheetViews              = "application/vnd.ms-excel.namedsheetviews+xml"
 	xlsxNSX14                     = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"
 	xlsxNSX15                     = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/main"
 	xlsxNSXM                      = "http://schemas.microsoft.com/office/excel/2006/main"
@@ -190,7 +190,7 @@ const (
 	xlsxNSWPSCellImg              = "http://www.wps.cn/officeDocument/2017/etCustomData"
 	xlsxNSSlicerDraw              = "http://schemas.microsoft.com/office/drawing/2010/slicer"
 	xlsxNSTimelineDraw            = "http://schemas.microsoft.com/office/drawing/2012/timeline"
-	xlsxNSSheetViews              = "http://schemas.microsoft.com/office/spreadsheetml/2019/sheetviews"
+	xlsxNSSheetViews              = "http://schemas.microsoft.com/office/spreadsheetml/2019/namedsheetviews"
 	xlsxExtURISparklines          = "{05C60535-1F16-4fd2-B633-F4F36F0B64E0}"
 	xlsxExtURIDataValidations     = "{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}"
 	xlsxExtURIDynamicArray        = "{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}"
@@ -201,6 +201,8 @@ const (
 	xlsxExtURITableSlicer         = "{2F2917AC-EB37-4324-AD4E-5DD8C200BD13}"
 	xlsxExtURITimelineList        = "{7E03D99C-DC04-49d9-9315-930204A7B6E9}"
 	xlsxExtURITimelineCaches      = "{962EF5D1-5CA2-4c93-8EF4-DBF5C05439D2}"
+	xlsxExtURIPivotTableDef       = "{962EF5D1-5CA2-4c93-8EF4-DBF5C05439D2}"
+	xlsxExtURIPivotField          = "{2946ED86-A175-432a-8AC1-64E0C546D7DE}"
 	xlsxMaxSafeAnchorRow          = 2000000
 	xlsxMaxSafeAnchorCol          = 100000
 	xlsxMaxCFCells                = 2000000
@@ -1161,7 +1163,7 @@ type SheetShape struct {
 	ImageFormat       string
 }
 
-// WorkbookPerson 描述Office 365现代线程批注作者档案条目
+// WorkbookPerson 描述Office 365现代对话式批注作者档案条目
 type WorkbookPerson struct {
 	ID          string
 	DisplayName string
@@ -1169,7 +1171,7 @@ type WorkbookPerson struct {
 	ProviderID  string
 }
 
-// SheetCommentMention 描述现代线程批注中的@成员提及区间与关联用户标识
+// SheetCommentMention 描述现代对话式批注中的@成员提及区间与关联用户标识
 type SheetCommentMention struct {
 	PersonID   string
 	MentionID  string
@@ -1177,7 +1179,7 @@ type SheetCommentMention struct {
 	Length     int
 }
 
-// SheetComment 描述工作表单个单元格传统批注或现代线程批注内容、提及列表、可见性与VML锚点边界
+// SheetComment 描述工作表单个单元格传统批注或现代对话式批注内容、提及列表、可见性与VML锚点边界
 type SheetComment struct {
 	Row        int
 	Col        int
@@ -1448,7 +1450,7 @@ type SheetFilterColumn struct {
 	IconFilter    *SheetFilterIcon
 }
 
-// SheetSortCondition 描述自动筛选或超级表排序状态中的单条排序键配置
+// SheetSortCondition 描述自动筛选或结构化表格排序状态中的单条排序键配置
 type SheetSortCondition struct {
 	Ref        string
 	Descending bool
@@ -1461,7 +1463,7 @@ type SheetSortCondition struct {
 	IconID     int
 }
 
-// SheetSortState 描述自动筛选或超级表的完整排序状态配置
+// SheetSortState 描述自动筛选或结构化表格的完整排序状态配置
 type SheetSortState struct {
 	Ref           string
 	CaseSensitive bool
@@ -1470,14 +1472,14 @@ type SheetSortState struct {
 	Conditions    []SheetSortCondition
 }
 
-// SheetAutoFilter 描述工作表或超级表的完整自动筛选区域、列筛选条件与排序状态
+// SheetAutoFilter 描述工作表或结构化表格的完整自动筛选区域、列筛选条件与排序状态
 type SheetAutoFilter struct {
 	Ref           string
 	FilterColumns []SheetFilterColumn
 	SortState     *SheetSortState
 }
 
-// SheetTableColumn 描述Excel超级表单列的名称、汇总行、计算列公式与差分样式索引
+// SheetTableColumn 描述Excel结构化表格单列的名称、汇总行、计算列公式与差分样式索引
 type SheetTableColumn struct {
 	ID                      int
 	Name                    string
@@ -1494,7 +1496,7 @@ type SheetTableColumn struct {
 	queryTableFieldID       int
 }
 
-// SheetTable 描述Excel超级表ListObject的区域、表头汇总标志、列定义、自动筛选、排序与样式配置
+// SheetTable 描述Excel结构化表格ListObject的区域、表头汇总标志、列定义、自动筛选、排序与样式配置
 type SheetTable struct {
 	ID                int
 	Name              string
@@ -1559,7 +1561,7 @@ type SheetSlicer struct {
 	PrintObject    *bool
 }
 
-// SheetTimeline 描述工作表时间线控件（xl/timelines + xl/timelineCaches）定位、时间粒度、真实日期边界、滚动位置与筛选起止范围
+// SheetTimeline 描述工作表日程表控件（xl/timelines + xl/timelineCaches）定位、时间粒度、真实日期边界、滚动位置与筛选起止范围
 type SheetTimeline struct {
 	Name                    string
 	CacheName               string
@@ -1866,7 +1868,7 @@ type ConditionalFormatting struct {
 	Pivot    bool
 }
 
-// SheetCollabView 描述Office 365协作临时视图(xl/sheetViews/sheetView*.xml)的标识、名称、筛选排序与原始XML；RawXML用于无损透传原始节点，修改结构化字段时应清空RawXML
+// SheetCollabView 描述Office 365协作命名视图(xl/namedSheetViews/namedSheetView*.xml)的标识、名称、筛选排序与原始XML；RawXML用于无损透传原始节点，修改结构化字段时应清空RawXML
 type SheetCollabView struct {
 	ID         string
 	Name       string
@@ -1875,7 +1877,7 @@ type SheetCollabView struct {
 	RawXML     []byte
 }
 
-// Sheet 描述单个电子表格工作表的完整行列尺寸、样式、数据、超级表、数据透视表、条件格式、批注、页面设置、切片器、时间线、表单控件与绘图对象
+// Sheet 描述单个电子表格工作表的完整行列尺寸、样式、数据、结构化表格、数据透视表、条件格式、批注、页面设置、切片器、日程表、表单控件与绘图对象
 type Sheet struct {
 	Name                   string
 	CodeName               string
@@ -2133,7 +2135,7 @@ type xlsxMetadataInfo struct {
 	futureDAPRProps  []xlsxDynamicArrayProp
 }
 
-// xlsxTableStyleDef 保存styles.xml中自定义的超级表样式要素到dxfId与条纹跨度映射
+// xlsxTableStyleDef 保存styles.xml中自定义的结构化表格样式要素到dxfId与条纹跨度映射
 type xlsxTableStyleDef struct {
 	name     string
 	pivot    bool
@@ -2384,7 +2386,7 @@ type xlsxCFCellEffect struct {
 	hideValue    bool
 }
 
-// xlsxTableOverlay 保存Excel超级表与透视表叠加于单元格基层的完整样式属性
+// xlsxTableOverlay 保存Excel结构化表格与透视表叠加于单元格基层的完整样式属性
 type xlsxTableOverlay struct {
 	hasFill        bool
 	fillColor      gfxgo.Color
@@ -4689,7 +4691,7 @@ func xlsxScanDXFFont(sc *xmlScanner, theme *themeData, pal *[64][3]uint8, dxf *C
 
 // xlsxScanTableStyleDef 扫描styles.xml内自定义<tableStyle>各分区元素对应的dxfId映射
 // 入参: sc XML扫描器
-// 返回: xlsxTableStyleDef 自定义超级表样式定义
+// 返回: xlsxTableStyleDef 自定义结构化表格样式定义
 func xlsxScanTableStyleDef(sc *xmlScanner) xlsxTableStyleDef {
 	def := xlsxTableStyleDef{
 		name:     sc.attrValue("name"),
@@ -7742,6 +7744,26 @@ func xlsxTryFormatDecimalBytesFast(raw []byte, code string) (string, bool) {
 	if intLen == 0 || intLen > 15 || intLen+fracLen > 15 || (intLen > 1 && intPart[0] == '0') {
 		return "", false
 	}
+	if neg {
+		allZero := true
+		for i := 0; i < intLen; i++ {
+			if intPart[i] != '0' {
+				allZero = false
+				break
+			}
+		}
+		if allZero {
+			for i := 0; i < fracLen; i++ {
+				if fracPart[i] != '0' {
+					allZero = false
+					break
+				}
+			}
+		}
+		if allZero {
+			neg = false
+		}
+	}
 	var intBuf [20]byte
 	var fracBuf [8]byte
 	copy(intBuf[:intLen], intPart)
@@ -8599,9 +8621,9 @@ func xlsxScanFilterColumn(sc *xmlScanner) SheetFilterColumn {
 	return fc
 }
 
-// xlsxParseTableXML 解析xl/tables/tableN.xml中的超级表范围、完整列定义、表内筛选排序、表头汇总与样式开关
+// xlsxParseTableXML 解析xl/tables/tableN.xml中的结构化表格范围、完整列定义、表内筛选排序、表头汇总与样式开关
 // 入参: data tableN.xml原始字节
-// 返回: SheetTable 超级表定义, bool 是否解析成功
+// 返回: SheetTable 结构化表格定义, bool 是否解析成功
 func xlsxParseTableXML(data []byte) (SheetTable, bool) {
 	if len(data) == 0 {
 		return SheetTable{}, false
@@ -8922,9 +8944,9 @@ func xlsxParsePersonsXML(data []byte) ([]WorkbookPerson, map[string]WorkbookPers
 	return list, byID
 }
 
-// xlsxParseThreadedCommentsXML 解析Office 365线程批注部件xl/threadedComments/*.xml并映射作者显示名
-// 入参: data 线程批注XML原始字节, persons 作者ID到档案的映射
-// 返回: []SheetComment 现代线程批注切片
+// xlsxParseThreadedCommentsXML 解析Office 365对话式批注部件xl/threadedComments/*.xml并映射作者显示名
+// 入参: data 对话式批注XML原始字节, persons 作者ID到档案的映射
+// 返回: []SheetComment 现代对话式批注切片
 func xlsxParseThreadedCommentsXML(data []byte, persons map[string]WorkbookPerson) []SheetComment {
 	if len(data) == 0 {
 		return nil
@@ -8998,9 +9020,9 @@ func xlsxParseThreadedCommentsXML(data []byte, persons map[string]WorkbookPerson
 	return out
 }
 
-// xlsxIsThreadedCommentFallback 判断传统批注文本是否为Excel 365线程批注自动生成的多语言向下兼容回退占位文本
+// xlsxIsThreadedCommentFallback 判断传统批注文本是否为Excel 365对话式批注自动生成的多语言向下兼容回退占位文本
 // 入参: text 传统批注纯文本
-// 返回: bool 是否为线程批注回退占位文本
+// 返回: bool 是否为对话式批注回退占位文本
 func xlsxIsThreadedCommentFallback(text string) bool {
 	if text == "" {
 		return false
@@ -10445,9 +10467,9 @@ func xlsxParseSlicersForSheet(pkg *opcPackage, wbPath, sheetPath string) ([]Shee
 	return out, nil
 }
 
-// xlsxParseTimelinesForSheet 解析工作表关联的xl/timelines/*.xml与工作簿xl/timelineCaches/*.xml时间线控件集合
+// xlsxParseTimelinesForSheet 解析工作表关联的xl/timelines/*.xml与工作簿xl/timelineCaches/*.xml日程表控件集合
 // 入参: pkg 只读OPC容器包, wbPath 主工作簿部件路径, sheetPath 工作表部件路径
-// 返回: []SheetTimeline 解析得到的时间线控件切片, error MCE校验或超限错误
+// 返回: []SheetTimeline 解析得到的日程表控件切片, error MCE校验或超限错误
 func xlsxParseTimelinesForSheet(pkg *opcPackage, wbPath, sheetPath string) ([]SheetTimeline, error) {
 	if pkg == nil || sheetPath == "" {
 		return nil, nil
@@ -11142,12 +11164,54 @@ func xlsxParseCalcChainXML(data []byte) []WorkbookCalcChainEntry {
 		}
 		isC := data[pos+1] == 'c' && (data[pos+2] == ' ' || data[pos+2] == '\t' || data[pos+2] == '\n' || data[pos+2] == '\r' || data[pos+2] == '/' || data[pos+2] == '>')
 		if !isC {
-			if data[pos+1] != '/' && data[pos+1] != '?' && data[pos+1] != '!' {
-				gt := bytes.IndexByte(data[pos+1:], '>')
-				if gt < 0 {
+			if data[pos+1] == '!' {
+				if pos+4 <= n && data[pos+2] == '-' && data[pos+3] == '-' {
+					end := bytes.Index(data[pos+4:], []byte("-->"))
+					if end < 0 {
+						break
+					}
+					pos += 4 + end + 3
+					continue
+				}
+				if pos+9 <= n && bytes.Equal(data[pos+2:pos+9], []byte("[CDATA[")) {
+					end := bytes.Index(data[pos+9:], []byte("]]>"))
+					if end < 0 {
+						break
+					}
+					pos += 9 + end + 3
+					continue
+				}
+			} else if data[pos+1] == '?' {
+				end := bytes.Index(data[pos+2:], []byte("?>"))
+				if end < 0 {
 					break
 				}
-				tagEnd := pos + 1 + gt
+				pos += 2 + end + 2
+				continue
+			}
+			if data[pos+1] != '/' && data[pos+1] != '?' && data[pos+1] != '!' {
+				tagEnd := -1
+				inQ := byte(0)
+				for i := pos + 1; i < n; i++ {
+					ch := data[i]
+					if inQ != 0 {
+						if ch == inQ {
+							inQ = 0
+						}
+						continue
+					}
+					if ch == '"' || ch == '\'' {
+						inQ = ch
+						continue
+					}
+					if ch == '>' {
+						tagEnd = i
+						break
+					}
+				}
+				if tagEnd < 0 {
+					break
+				}
 				sp := bytes.IndexAny(data[pos+1:tagEnd], " \t\r\n/")
 				nameEnd := tagEnd
 				if sp >= 0 {
@@ -11173,11 +11237,29 @@ func xlsxParseCalcChainXML(data []byte) []WorkbookCalcChainEntry {
 		}
 		pos += 2
 	parseAttrs:
-		gt := bytes.IndexByte(data[pos:], '>')
-		if gt < 0 {
+		tagEnd := -1
+		inQ := byte(0)
+		for i := pos; i < n; i++ {
+			ch := data[i]
+			if inQ != 0 {
+				if ch == inQ {
+					inQ = 0
+				}
+				continue
+			}
+			if ch == '"' || ch == '\'' {
+				inQ = ch
+				continue
+			}
+			if ch == '>' {
+				tagEnd = i
+				break
+			}
+		}
+		if tagEnd < 0 {
 			break
 		}
-		attrEnd := pos + gt
+		attrEnd := tagEnd
 		if attrEnd > pos && data[attrEnd-1] == '/' {
 			attrEnd--
 		}
@@ -11195,18 +11277,18 @@ func xlsxParseCalcChainXML(data []byte) []WorkbookCalcChainEntry {
 				break
 			}
 			ns := i
-			for i < attrEnd && data[i] != '=' && data[i] != ' ' && data[i] != '\t' {
+			for i < attrEnd && data[i] != '=' && data[i] != ' ' && data[i] != '\t' && data[i] != '\n' && data[i] != '\r' {
 				i++
 			}
 			ne := i
-			for i < attrEnd && (data[i] == ' ' || data[i] == '\t') {
+			for i < attrEnd && (data[i] == ' ' || data[i] == '\t' || data[i] == '\n' || data[i] == '\r') {
 				i++
 			}
 			if i >= attrEnd || data[i] != '=' {
 				break
 			}
 			i++
-			for i < attrEnd && (data[i] == ' ' || data[i] == '\t') {
+			for i < attrEnd && (data[i] == ' ' || data[i] == '\t' || data[i] == '\n' || data[i] == '\r') {
 				i++
 			}
 			if i >= attrEnd {
@@ -11251,7 +11333,7 @@ func xlsxParseCalcChainXML(data []byte) []WorkbookCalcChainEntry {
 				newDep = xlsxParseBoolBytes(val)
 			}
 		}
-		pos += gt + 1
+		pos = tagEnd + 1
 		if len(refBytes) == 0 {
 			continue
 		}
@@ -11674,6 +11756,7 @@ func xlsxParsePivotTableXMLChecked(pkg *opcPackage, ptPath string, styles *xlsxS
 	inFormatArea := false
 	inFormatRef := false
 	inCondFmt := false
+	extDepth := 0
 	curFilterFld := -1
 	var curFilter PivotFilter
 	var curAxisItem PivotAxisItemMeta
@@ -11684,6 +11767,10 @@ func xlsxParsePivotTableXMLChecked(pkg *opcPackage, ptPath string, styles *xlsxS
 	var fieldCollapsedIdx [][]int
 	var fieldItemSharedIdx [][]int
 	var pendingFilters map[int][]PivotFilter
+	isX14Elem := func(s *xmlScanner) bool {
+		ns := s.namespaceURI()
+		return ns == xlsxNSX14 || (ns == "" && strings.EqualFold(string(s.prefix()), "x14"))
+	}
 	recordFilter := func(fld int, flt PivotFilter) {
 		if fld < 0 {
 			return
@@ -11714,6 +11801,34 @@ func xlsxParsePivotTableXMLChecked(pkg *opcPackage, ptPath string, styles *xlsxS
 		switch sc.kind {
 		case xmlStart, xmlSelfClose:
 			loc := string(sc.local)
+			if loc == "extLst" {
+				if sc.kind == xmlStart {
+					extDepth++
+				}
+				continue
+			}
+			if extDepth > 0 {
+				if isX14Elem(sc) {
+					switch loc {
+					case "pivotTableDefinition":
+						if section == "" {
+							if s, ok := sc.attrString("fillDownLabelsDefault"); ok {
+								pt.RepeatAllItemLabels = parseXMLBoolAttr(s)
+							}
+						}
+					case "pivotField":
+						if section == "pivotFields" && curFieldIdx >= 0 && curFieldIdx < len(pt.Fields) {
+							if s, ok := sc.attrString("fillDownLabels"); ok {
+								pt.Fields[curFieldIdx].RepeatItemLabels = parseXMLBoolAttr(s)
+							}
+						}
+					}
+				}
+				continue
+			}
+			if isX14Elem(sc) {
+				continue
+			}
 			switch loc {
 			case "pivotTableDefinition":
 				found = true
@@ -11734,9 +11849,6 @@ func xlsxParsePivotTableXMLChecked(pkg *opcPackage, ptPath string, styles *xlsxS
 				}
 				if s, ok := sc.attrString("outline"); ok {
 					pt.Outline = parseXMLBoolAttr(s)
-				}
-				if s, ok := sc.attrString("fillDownLabels"); ok {
-					pt.RepeatAllItemLabels = parseXMLBoolAttr(s)
 				}
 			case "location":
 				if m, ok := xlsxParseRangeRef(sc.attrValue("ref")); ok {
@@ -11868,9 +11980,6 @@ func xlsxParsePivotTableXMLChecked(pkg *opcPackage, ptPath string, styles *xlsxS
 					if s, ok := sc.attrString("defaultSubtotal"); ok {
 						v := parseXMLBoolAttr(s)
 						pf.ShowSubtotals = &v
-					}
-					if s, ok := sc.attrString("fillDownLabels"); ok {
-						pf.RepeatItemLabels = parseXMLBoolAttr(s)
 					}
 					pt.Fields = append(pt.Fields, pf)
 					fieldHiddenIdx = append(fieldHiddenIdx, nil)
@@ -12061,6 +12170,15 @@ func xlsxParsePivotTableXMLChecked(pkg *opcPackage, ptPath string, styles *xlsxS
 			}
 		case xmlEnd:
 			loc := string(sc.local)
+			if loc == "extLst" {
+				if extDepth > 0 {
+					extDepth--
+				}
+				continue
+			}
+			if extDepth > 0 || isX14Elem(sc) {
+				continue
+			}
 			if loc == "i" && inAxisItem {
 				if section == "rowItems" {
 					pt.RowItems = append(pt.RowItems, curAxisItem)
@@ -13188,9 +13306,9 @@ func xlsxApplyDXFToOverlayRegion(ov *xlsxTableOverlay, d ConditionalFormatStyle,
 	}
 }
 
-// xlsxResolveTableOverlay 计算坐标(row,col)在工作表超级表中应叠加的完整表级与列级样式
+// xlsxResolveTableOverlay 计算坐标(row,col)在工作表结构化表格中应叠加的完整表级与列级样式
 // 入参: s 目标工作表, row 零基行号, col 零基列号, theme 主题配色数据, styles 工作簿样式表
-// 返回: *xlsxTableOverlay 超级表叠加样式指针
+// 返回: *xlsxTableOverlay 结构化表格叠加样式指针
 func xlsxResolveTableOverlay(s *Sheet, row, col int, theme *themeData, styles *xlsxStyles) *xlsxTableOverlay {
 	if s == nil || len(s.Tables) == 0 {
 		return nil
@@ -14658,7 +14776,7 @@ func xlsxMergeCFStyles(base, next *ConditionalFormatStyle) *ConditionalFormatSty
 	return &cp
 }
 
-// xlsxEvaluateAutoFilterRows 对工作表及全部超级表的自动筛选条件实时求值并返回应隐藏的数据行集合
+// xlsxEvaluateAutoFilterRows 对工作表及全部结构化表格的自动筛选条件实时求值并返回应隐藏的数据行集合
 // 入参: s 目标工作表, styles 工作簿样式表, cfEffects 条件格式求值结果映射, clock 确定性时钟函数
 // 返回: map[int]bool 应因筛选条件隐藏的零基行号集合
 func xlsxEvaluateAutoFilterRows(s *Sheet, styles *xlsxStyles, cfEffects map[xlsxMergeKey]*xlsxCFCellEffect, clock func() time.Time) map[int]bool {
@@ -20501,13 +20619,6 @@ func xlsxDetectSheetContentBounds(s *Sheet, fonts *fontCatalog, theme *themeData
 	return xlsxSheetLayoutEmptyRows - 1, xlsxSheetLayoutEmptyCols - 1
 }
 
-// xlsxBuildSheetModeRowPages 为自然画布模式按整行边界与超高单行行盒边界切分纵向续页、避开纵向合并单元格并在续页顶部自动重复表头行
-// 入参: minRow 起始0基行号, maxRow 结束0基行号, rowHeights 行高切片, rowOff 行累计偏移切片, availH 单页最大正文可用高度pt, rep 重复表头闭区间（无重复时为-1）, repRowH 重复表头行高映射, merges 工作表合并单元格切片, minCol 区域起始列号, maxCol 区域结束列号
-// 返回: []xlsxAxisPage 切分后的纵向续页切片
-func xlsxBuildSheetModeRowPages(minRow, maxRow int, rowHeights, rowOff []float64, availH float64, rep [2]int, repRowH map[int]float64, merges []CellRange, minCol, maxCol int) []xlsxAxisPage {
-	return xlsxBuildSheetModeRowPagesWithSnap(minRow, maxRow, rowHeights, rowOff, availH, rep, repRowH, merges, minCol, maxCol, nil)
-}
-
 // xlsxBuildSheetModeRowPagesWithSnap 为自然画布模式按整行边界与可选行盒边界执行超高单行无损拆片续页
 // 入参: minRow 起始0基行号, maxRow 结束0基行号, rowHeights 行高切片, rowOff 行累计偏移切片, availH 单页最大正文可用高度pt, rep 重复表头闭区间（无重复时为-1）, repRowH 重复表头行高映射, merges 工作表合并单元格切片, minCol 区域起始列号, maxCol 区域结束列号, snapStopsFn 可选超高单行文本行盒底边坐标回调
 // 返回: []xlsxAxisPage 切分后的纵向续页切片
@@ -23861,7 +23972,7 @@ func xlsxResolveSlicerPalette(styleName string, theme *themeData, bw bool) (acce
 	return
 }
 
-// xlsxDrawClearFilterIcon 在切片器或时间线标题栏右侧绘制清除筛选漏斗与红叉图标
+// xlsxDrawClearFilterIcon 在切片器或日程表标题栏右侧绘制清除筛选漏斗与红叉图标
 // 入参: scene 目标页面场景, x 图标左上X坐标, y 图标左上Y坐标, sz 图标边长, active 是否存在生效筛选, strokeClr 漏斗描边色, scale 页面缩放因子, bw 是否黑白打印模式
 func xlsxDrawClearFilterIcon(scene *PageScene, x, y, sz float64, active bool, strokeClr gfxgo.Color, scale float64, bw bool) {
 	if sz <= 2 {
@@ -23906,7 +24017,7 @@ func xlsxDrawClearFilterIcon(scene *PageScene, x, y, sz float64, active bool, st
 	}
 }
 
-// xlsxParseTimelineDateStr 解析时间线起止日期字符串（支持ISO日期时间与常见日期格式）
+// xlsxParseTimelineDateStr 解析日程表起止日期字符串（支持ISO日期时间与常见日期格式）
 // 入参: raw 原始日期字符串
 // 返回: time.Time 解析日期, bool 是否解析成功
 func xlsxParseTimelineDateStr(raw string) (time.Time, bool) {
@@ -24154,8 +24265,8 @@ func xlsxRenderSlicers(scene *PageScene, slicers []SheetSlicer, theme *themeData
 	}
 }
 
-// xlsxRenderTimelines 在页面场景上渲染工作表时间线控件（标题栏、时间粒度指示、RTL镜像、时间块滑块与当前选中区间高亮）
-// 入参: scene 目标页面场景, timelines 时间线切片, theme 文档主题数据, resolveRect 锚点矩形映射函数, pageOrigRect 当前页源区域矩形, mapBodyRect 页内坐标映射函数, fonts 字体目录, defLatin 默认拉丁字体, defEA 默认东亚字体, defCS 默认复杂脚本字体, scale 页面缩放因子, bw 是否黑白打印模式, sheetRTL 工作表是否从右到左
+// xlsxRenderTimelines 在页面场景上渲染工作表日程表控件（标题栏、时间粒度指示、RTL镜像、时间块滑块与当前选中区间高亮）
+// 入参: scene 目标页面场景, timelines 日程表切片, theme 文档主题数据, resolveRect 锚点矩形映射函数, pageOrigRect 当前页源区域矩形, mapBodyRect 页内坐标映射函数, fonts 字体目录, defLatin 默认拉丁字体, defEA 默认东亚字体, defCS 默认复杂脚本字体, scale 页面缩放因子, bw 是否黑白打印模式, sheetRTL 工作表是否从右到左
 func xlsxRenderTimelines(scene *PageScene, timelines []SheetTimeline, theme *themeData, resolveRect func(uint8, int, int, float64, float64, int, int, float64, float64, float64, float64, float64, float64, string) gfxgo.Rect, pageOrigRect gfxgo.Rect, mapBodyRect func(gfxgo.Rect) gfxgo.Rect, fonts *fontCatalog, defLatin, defEA, defCS string, scale float64, bw bool, sheetRTL bool) {
 	if len(timelines) == 0 {
 		return
@@ -25049,7 +25160,7 @@ func xlsxRenderOLEAndActiveXPreviews(scene *PageScene, oles []SheetOLEObject, co
 	return drawnShapeIDs
 }
 
-// xlsxDrawAutoFilterArrows 在视图模式下为工作表及超级表自动筛选表头单元格绘制下拉箭头与激活漏斗按钮
+// xlsxDrawAutoFilterArrows 在视图模式下为工作表及结构化表格自动筛选表头单元格绘制下拉箭头与激活漏斗按钮
 // 入参: scene 目标页面场景, s 当前工作表, sl 当前分页切片, colX 页内列边界数组, rowY 页内行边界数组, sheetRTL 工作表是否从右到左, scale 页面缩放因子, bw 是否黑白打印模式
 func xlsxDrawAutoFilterArrows(scene *PageScene, s *Sheet, sl xlsxPageSlice, colX, rowY []float64, sheetRTL bool, scale float64, bw bool) {
 	if s == nil {
@@ -30762,9 +30873,9 @@ func xlsxCloneSheetShape(sh SheetShape) SheetShape {
 	return cp
 }
 
-// xlsxCloneSheetTable 深拷贝超级表定义并按preserveOrig决定是否保留源部件路径与原始快照
-// 入参: tbl 源超级表定义, preserveOrig 是否保留源部件保真元数据
-// 返回: SheetTable 深拷贝后的超级表定义
+// xlsxCloneSheetTable 深拷贝结构化表格定义并按preserveOrig决定是否保留源部件路径与原始快照
+// 入参: tbl 源结构化表格定义, preserveOrig 是否保留源部件保真元数据
+// 返回: SheetTable 深拷贝后的结构化表格定义
 func xlsxCloneSheetTable(tbl SheetTable, preserveOrig bool) SheetTable {
 	cp := tbl
 	cp.Columns = append([]SheetTableColumn(nil), tbl.Columns...)
@@ -30820,9 +30931,9 @@ func xlsxCloneSheetSlicer(sl SheetSlicer) SheetSlicer {
 	return cp
 }
 
-// xlsxCloneSheetTimeline 深拷贝工作表时间线及其显示开关指针与关联透视表名切片
-// 入参: tl 源时间线对象
-// 返回: SheetTimeline 深拷贝后的时间线对象
+// xlsxCloneSheetTimeline 深拷贝工作表日程表及其显示开关指针与关联透视表名切片
+// 入参: tl 源日程表对象
+// 返回: SheetTimeline 深拷贝后的日程表对象
 func xlsxCloneSheetTimeline(tl SheetTimeline) SheetTimeline {
 	cp := tl
 	if tl.ShowHeader != nil {
@@ -31979,7 +32090,7 @@ func xlsxCloneSortState(ss *SheetSortState) *SheetSortState {
 	return &cp
 }
 
-// xlsxCloneAutoFilter 深拷贝工作表或超级表的完整自动筛选模型
+// xlsxCloneAutoFilter 深拷贝工作表或结构化表格的完整自动筛选模型
 // 入参: af 源自动筛选指针
 // 返回: *SheetAutoFilter 深拷贝后的自动筛选指针
 func xlsxCloneAutoFilter(af *SheetAutoFilter) *SheetAutoFilter {
@@ -32031,13 +32142,20 @@ func xlsxCloneAutoFilter(af *SheetAutoFilter) *SheetAutoFilter {
 // 入参: s 源工作表指针
 // 返回: *Sheet 深拷贝后的工作表指针
 func xlsxCloneSheet(s *Sheet) *Sheet {
-	return xlsxCloneSheetWithOrigin(s, false)
+	return xlsxCloneSheetMode(s, false, false)
 }
 
 // xlsxCloneSheetWithOrigin 深拷贝Sheet完整结构并按preserveOrig决定是否保留源包绘图与查询表快照
 // 入参: s 源工作表指针, preserveOrig 是否保留源包透传路径与只读快照
 // 返回: *Sheet 深拷贝后的工作表指针
 func xlsxCloneSheetWithOrigin(s *Sheet, preserveOrig bool) *Sheet {
+	return xlsxCloneSheetMode(s, preserveOrig, false)
+}
+
+// xlsxCloneSheetMode 按样式共享策略深拷贝Sheet完整结构
+// 入参: s 源工作表指针, preserveOrig 是否保留源包透传路径与只读快照, shareReadOnlyStyles 是否仅供只读缓存复用原样式指针
+// 返回: *Sheet 深拷贝后的工作表指针
+func xlsxCloneSheetMode(s *Sheet, preserveOrig, shareReadOnlyStyles bool) *Sheet {
 	if s == nil {
 		return nil
 	}
@@ -32172,25 +32290,14 @@ func xlsxCloneSheetWithOrigin(s *Sheet, preserveOrig bool) *Sheet {
 		v := *s.OutlineSummaryRight
 		out.OutlineSummaryRight = &v
 	}
-	styleClones := make(map[*CellStyle]*CellStyle, 16)
-	var lastStyleSrc, lastStyleDst *CellStyle
 	cloneStyle := func(st *CellStyle) *CellStyle {
 		if st == nil {
 			return nil
 		}
-		if st == lastStyleSrc {
-			return lastStyleDst
+		if shareReadOnlyStyles {
+			return st
 		}
-		if cp, ok := styleClones[st]; ok {
-			lastStyleSrc = st
-			lastStyleDst = cp
-			return cp
-		}
-		cp := st.Clone()
-		styleClones[st] = cp
-		lastStyleSrc = st
-		lastStyleDst = cp
-		return cp
+		return st.Clone()
 	}
 	if len(s.colStyleRanges) > 0 {
 		out.colStyleRanges = make([]xlsxColStyleRange, len(s.colStyleRanges))
@@ -32746,10 +32853,10 @@ func xlsxResolveEastAsiaEra(year, month, day int, eraLocale string) (string, str
 	return "", "", "", year, false
 }
 
-// xlsxParseSheetViewsXMLChecked 解析工作表关联的xl/sheetViews/sheetView*.xml协作视图定义并传播MCE错误
-// 入参: pkg 只读OPC容器包, partPath 协作视图部件路径
-// 返回: []SheetCollabView 解析得到的协作视图切片, error MCE或读取错误
-func xlsxParseSheetViewsXMLChecked(pkg *opcPackage, partPath string) ([]SheetCollabView, error) {
+// xlsxParseNamedSheetViewsXMLChecked 解析工作表关联的xl/namedSheetViews/namedSheetView*.xml协作命名视图定义并传播MCE错误
+// 入参: pkg 只读OPC容器包, partPath 协作命名视图部件路径
+// 返回: []SheetCollabView 解析得到的协作命名视图切片, error MCE或读取错误
+func xlsxParseNamedSheetViewsXMLChecked(pkg *opcPackage, partPath string) ([]SheetCollabView, error) {
 	if pkg == nil || partPath == "" {
 		return nil, nil
 	}
@@ -32767,24 +32874,150 @@ func xlsxParseSheetViewsXMLChecked(pkg *opcPackage, partPath string) ([]SheetCol
 	defer releaseXMLScanner(sc)
 	var out []SheetCollabView
 	for sc.next() {
-		if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("sheetView") {
+		if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("namedSheetView") {
 			cv := SheetCollabView{
 				ID:   sc.attrValue("id"),
 				Name: decodeXString(sc.attrValue("name")),
 			}
 			if sc.kind == xmlStart {
+				nsMap := make(map[string]string, len(sc.nsStack))
+				for _, b := range sc.nsStack {
+					if len(b.prefix) > 0 && len(b.uri) > 0 {
+						nsMap[string(b.prefix)] = string(b.uri)
+					}
+				}
 				frag := sc.captureElementXML()
+				if len(nsMap) > 0 {
+					inQ := byte(0)
+					gt := -1
+					for i := 1; i < len(frag); i++ {
+						ch := frag[i]
+						if inQ != 0 {
+							if ch == inQ {
+								inQ = 0
+							}
+							continue
+						}
+						if ch == '"' || ch == '\'' {
+							inQ = ch
+							continue
+						}
+						if ch == '>' {
+							gt = i
+							break
+						}
+					}
+					if gt > 0 {
+						var add []byte
+						pfxs := make([]string, 0, len(nsMap))
+						for pfx := range nsMap {
+							pfxs = append(pfxs, pfx)
+						}
+						sort.Strings(pfxs)
+						for _, pfx := range pfxs {
+							decl := []byte("xmlns:" + pfx + "=")
+							if bytes.Contains(frag[:gt], decl) {
+								continue
+							}
+							if !bytes.Contains(frag, []byte("<"+pfx+":")) && !bytes.Contains(frag, []byte(" "+pfx+":")) && !bytes.Contains(frag, []byte("\t"+pfx+":")) && !bytes.Contains(frag, []byte("\n"+pfx+":")) {
+								continue
+							}
+							add = append(add, ' ')
+							add = append(add, decl...)
+							add = append(add, '"')
+							add = appendXMLEscaped(add, nsMap[pfx])
+							add = append(add, '"')
+						}
+						if len(add) > 0 {
+							fixed := make([]byte, 0, len(frag)+len(add))
+							fixed = append(fixed, frag[:gt]...)
+							fixed = append(fixed, add...)
+							fixed = append(fixed, frag[gt:]...)
+							frag = fixed
+						}
+					}
+				}
 				cv.RawXML = bytes.Clone(frag)
 				sub := acquireXMLScanner(frag)
+				curFilterRef := ""
+				inColFilter := false
+				colFilterColID := 0
+				inSortRules := false
 				for sub.next() {
-					if sub.kind == xmlStart || sub.kind == xmlSelfClose {
-						if sub.isLocal("autoFilter") && cv.AutoFilter == nil {
-							af := xlsxScanAutoFilter(sub)
-							if af.Ref != "" {
-								cv.AutoFilter = af
+					switch sub.kind {
+					case xmlStart, xmlSelfClose:
+						switch string(sub.local) {
+						case "nsvFilter":
+							curFilterRef = sub.attrValue("ref")
+							if curFilterRef != "" && cv.AutoFilter == nil {
+								cv.AutoFilter = &SheetAutoFilter{Ref: curFilterRef}
 							}
-						} else if sub.isLocal("sortState") && cv.SortState == nil {
-							cv.SortState = xlsxScanSortState(sub)
+						case "columnFilter":
+							colFilterColID = 0
+							if cid, ok := parseIntBytes(attrOrEmpty(sub, "colId")); ok && cid >= 0 {
+								colFilterColID = int(cid)
+							}
+							inColFilter = sub.kind == xmlStart
+						case "filter":
+							if inColFilter {
+								fc := xlsxScanFilterColumn(sub)
+								if fc.ColID == 0 && colFilterColID > 0 {
+									fc.ColID = colFilterColID
+								}
+								if cv.AutoFilter == nil {
+									cv.AutoFilter = &SheetAutoFilter{Ref: curFilterRef}
+								}
+								cv.AutoFilter.FilterColumns = append(cv.AutoFilter.FilterColumns, fc)
+							}
+						case "sortRules":
+							if cv.SortState == nil {
+								cv.SortState = &SheetSortState{
+									Ref:           curFilterRef,
+									CaseSensitive: parseXMLBoolAttr(sub.attrValue("caseSensitive")),
+									SortMethod:    sub.attrValue("sortMethod"),
+								}
+							}
+							inSortRules = sub.kind == xmlStart
+						case "sortCondition":
+							if inSortRules && cv.SortState != nil {
+								cond := SheetSortCondition{
+									Ref:        sub.attrValue("ref"),
+									Descending: parseXMLBoolAttr(sub.attrValue("descending")),
+									SortBy:     sub.attrValue("sortBy"),
+									CustomList: decodeXString(sub.attrValue("customList")),
+									IconSet:    sub.attrValue("iconSet"),
+								}
+								if dxfID, ok := parseIntBytes(attrOrEmpty(sub, "dxfId")); ok {
+									cond.DXFID = int(dxfID)
+									cond.HasDXFID = true
+								}
+								if iconID, ok := parseIntBytes(attrOrEmpty(sub, "iconId")); ok {
+									cond.IconID = int(iconID)
+								}
+								cv.SortState.Conditions = append(cv.SortState.Conditions, cond)
+							}
+						case "autoFilter":
+							if cv.AutoFilter == nil {
+								af := xlsxScanAutoFilter(sub)
+								if af.Ref != "" {
+									cv.AutoFilter = af
+								}
+							}
+						case "sortState":
+							if cv.SortState == nil {
+								cv.SortState = xlsxScanSortState(sub)
+							}
+						}
+					case xmlEnd:
+						switch string(sub.local) {
+						case "nsvFilter":
+							curFilterRef = ""
+							inColFilter = false
+							inSortRules = false
+						case "columnFilter":
+							inColFilter = false
+						case "sortRules":
+							inSortRules = false
 						}
 					}
 				}
@@ -34642,7 +34875,7 @@ func (p *xlsxProvider) loadSharedStrings() []xlsxSharedStringItem {
 	return p.ss
 }
 
-// loadPersons 解析工作簿内Office 365线程批注作者目录xl/persons/person.xml
+// loadPersons 解析工作簿内Office 365对话式批注作者目录xl/persons/person.xml
 func (p *xlsxProvider) loadPersons() {
 	personPath := "xl/persons/person.xml"
 	if r, ok := p.pkg.firstRelByType(p.wbPath, xlsxRelPersons); ok {
@@ -35047,7 +35280,7 @@ func (p *xlsxProvider) loadChartSheet(sm *xlsxSheetMeta, data []byte) *Sheet {
 	return sh
 }
 
-// loadSheet 并发安全地按需懒加载并全量解析单个工作表XML、共享公式、超级表、透视表、条件格式、批注、超链接、富数据图片、复选框与绘图部件
+// loadSheet 并发安全地按需懒加载并全量解析单个工作表XML、共享公式、结构化表格、透视表、条件格式、批注、超链接、富数据图片、复选框与绘图部件
 // 入参: idx 工作表0基索引
 // 返回: *Sheet 加载完成的工作表对象, error 索引越界或读取解析错误
 func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
@@ -35741,9 +35974,9 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 					if len(cTypeBytes) == 1 {
 						cTypeCode = cTypeBytes[0]
 					} else if len(cTypeBytes) == 3 && cTypeBytes[0] == 's' && cTypeBytes[1] == 't' && cTypeBytes[2] == 'r' {
-						cTypeCode = 'S'
+						cTypeCode = 1
 					} else if len(cTypeBytes) == 9 && string(cTypeBytes) == "inlineStr" {
-						cTypeCode = 'I'
+						cTypeCode = 2
 					}
 					switch cTypeCode {
 					case 's':
@@ -35770,7 +36003,7 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 						} else {
 							cell.Raw = rawVal
 						}
-					case 'I':
+					case 2:
 						cell.Type = CellString
 						cell.Raw = inlineStr
 						cell.Text = inlineStr
@@ -35789,7 +36022,7 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 							cell.Text = fv.text
 							cell.NumColor = fv.color
 						}
-					case 'S':
+					case 1:
 						decoded := decodeXString(rawVal)
 						cell.Type = CellString
 						cell.Raw = decoded
@@ -36711,7 +36944,7 @@ func (p *xlsxProvider) loadSheet(idx int) (*Sheet, error) {
 		if svRels, sverr := p.pkg.relsByType(sm.partPath, xlsxRelSheetView); sverr == nil {
 			for _, rel := range svRels {
 				if tgt := p.pkg.resolveTarget(sm.partPath, rel.Target); tgt != "" {
-					cvs, cverr := xlsxParseSheetViewsXMLChecked(p.pkg, tgt)
+					cvs, cverr := xlsxParseNamedSheetViewsXMLChecked(p.pkg, tgt)
 					if cverr != nil {
 						p.recordMCEErr(cverr)
 						sm.err = cverr
@@ -36907,7 +37140,7 @@ func (p *xlsxProvider) ensureFormulasEvaluated(ctx context.Context) ([]*Sheet, e
 	staged := make([]*Sheet, len(all))
 	for i, sh := range all {
 		if sh != nil {
-			staged[i] = xlsxCloneSheetWithOrigin(sh, true)
+			staged[i] = xlsxCloneSheetMode(sh, true, true)
 		}
 	}
 	if err := xlsxEvalWorkbookContextWithCalcPal(ctx, staged, p.definedNames, p.externalLinks, p.date1904, p.calcProps, forceAll, pal); err != nil {
@@ -37425,7 +37658,7 @@ func (p *xlsxProvider) pageScene(ctx context.Context, index int, fonts *fontCata
 	return xlsxBuildPageScene(index, ref.sheetIdx, ref.sliceIdx, sh, lay, allLayouts, fonts, p.themeStyle, p.pkg, p.loadStyles(), allSheets, p.definedNames, p.externalLinks, p.date1904, sheetStart, docTitle, p.layoutOptions()), nil
 }
 
-// extractTables 提取工作簿全部结构化表格（提取工作表超级表及同表内超级表范围之外的非空有效数据矩形）
+// extractTables 提取工作簿全部结构化表格（提取工作表结构化表格及同表内结构化表格范围之外的非空有效数据矩形）
 // 入参: ctx 取消上下文，nil采用Background
 // 返回: []ExtractedTable 提取的结构化表格列表, error 取消或加载错误
 func (p *xlsxProvider) extractTables(ctx context.Context) ([]ExtractedTable, error) {

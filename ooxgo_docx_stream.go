@@ -272,7 +272,7 @@ type WordBlockReader struct {
 	fontsLoaded         bool
 	fontsCache          []WordEmbeddedFont
 	cachedNSStack       []xmlNSBinding
-	cachedNSLen         int
+	cachedNSRaw         []xmlStreamNSBinding
 	elemBuf             bytes.Buffer
 }
 
@@ -6758,6 +6758,8 @@ func (w *WordStreamWriter) flushPendingParts() error {
 		}
 		pt.data = nil
 		pt.rawFile = nil
+		pt.rawZip = nil
+		pt.rawIdx = -1
 	}
 	w.flushedPartCount = len(w.st.ow.parts)
 	for part, rels := range w.st.ow.partRels {
@@ -7206,7 +7208,21 @@ func (w *WordStreamWriter) copyTemplateBodyDependencies(docPart string, mergedRe
 		if (w.osw.stripMacros && isOPCMacroContentType(ct)) || (w.osw.stripPrinterSettings && isOPCPrinterSettingsContentType(ct)) {
 			ct = "application/octet-stream"
 		}
-		if zf, ok := w.srcPkg.files[norm]; ok && zf != nil {
+		if w.srcPkg.fastZip != nil {
+			if fidx, fok := w.srcPkg.fastZip.lookup(norm); fok {
+				if err := w.osw.copyFastEntryBounded(w.srcPkg.fastZip, fidx, part, ct, w.srcPkg); err != nil {
+					return err
+				}
+			} else {
+				data, err := w.srcPkg.readPart(part)
+				if err != nil {
+					return err
+				}
+				if err := w.osw.AddPart(part, ct, data); err != nil {
+					return err
+				}
+			}
+		} else if zf, ok := w.srcPkg.files[norm]; ok && zf != nil {
 			if err := w.osw.copyZipFileBounded(zf, part, ct, w.srcPkg); err != nil {
 				return err
 			}
@@ -7979,6 +7995,7 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 		srcCMExtPart := w.st.resolveAuxPartPath(docPart, docxRelTypeCommentsExtended, "word/commentsExtended.xml")
 		srcCMIdsPart := w.st.resolveAuxPartPath(docPart, docxRelTypeCommentsIDs, "word/commentsIds.xml")
 		srcCMExtsPart := w.st.resolveAuxPartPath(docPart, docxRelTypeCommentsExtensible, "word/commentsExtensible.xml")
+		srcTasksPart := w.st.resolveAuxPartPath(docPart, docxRelTypeTasks, "word/tasks.xml")
 		srcPplPart := w.st.resolveAuxPartPath(docPart, docxRelTypePeople, "word/people.xml")
 		if w.srcPkg != nil {
 			mergeSpecs := [][3]string{
@@ -7986,6 +8003,7 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 				{srcCMExtPart, "commentsEx", "0"},
 				{srcCMIdsPart, "commentsIds", "0"},
 				{srcCMExtsPart, "commentsExtensible", "0"},
+				{srcTasksPart, "Tasks", "0"},
 				{srcPplPart, "people", "0"},
 			}
 			for _, sp := range mergeSpecs {
@@ -8019,6 +8037,9 @@ func (w *WordStreamWriter) CloseContext(ctx context.Context) error {
 		}
 		if w.st.ow.hasPart(srcCMIdsPart) {
 			replacedDocRelTypes[docxRelTypeCommentsIDs] = true
+		}
+		if w.st.ow.hasPart(srcTasksPart) {
+			replacedDocRelTypes[docxRelTypeTasks] = true
 		}
 		if w.st.ow.hasPart(srcPplPart) {
 			replacedDocRelTypes[docxRelTypePeople] = true
@@ -8466,10 +8487,20 @@ func (r *WordBlockReader) HasTableRows() bool {
 func (r *WordBlockReader) newSubScanner(raw []byte) *xmlScanner {
 	sub := acquireXMLScanner(raw)
 	if r != nil && r.sc != nil && len(r.sc.nsStack) > 0 {
-		n := len(r.sc.nsStack)
-		if n != r.cachedNSLen {
+		srcNS := r.sc.nsStack
+		n := len(srcNS)
+		changed := n != len(r.cachedNSRaw)
+		if !changed {
+			for i := n - 1; i >= 0; i-- {
+				if srcNS[i].prefix != r.cachedNSRaw[i].prefix || srcNS[i].uri != r.cachedNSRaw[i].uri {
+					changed = true
+					break
+				}
+			}
+		}
+		if changed {
 			stack := make([]xmlNSBinding, n)
-			for i, b := range r.sc.nsStack {
+			for i, b := range srcNS {
 				var pfx []byte
 				if b.prefix != "" {
 					pfx = []byte(b.prefix)
@@ -8481,7 +8512,7 @@ func (r *WordBlockReader) newSubScanner(raw []byte) *xmlScanner {
 				}
 			}
 			r.cachedNSStack = stack[:n:n]
-			r.cachedNSLen = n
+			r.cachedNSRaw = append(r.cachedNSRaw[:0], srcNS...)
 		}
 		sub.nsStack = r.cachedNSStack
 	}

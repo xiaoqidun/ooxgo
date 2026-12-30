@@ -29,7 +29,6 @@ const (
 	mceStreamFastChunkBytes = 32 * 1024
 	mceStreamMaxZeroReads   = 100
 	mceBypassPeekBytes      = 4096
-	mceBypassTailBytes      = 48
 )
 
 // MCE元素处理动作枚举
@@ -344,22 +343,26 @@ type mceXMLReader struct {
 	err             error
 }
 
-// mceBypassReadCloser 对不含MCE特征的XML流实施前4KB窥视与SIMD块级零拷贝直通旁路，延迟命中MCE时无缝切换完整状态机
+// mceBypassReadCloser 对不含MCE特征的XML流实施前4KB窥视与按词法边界直通旁路，维护完整活跃祖先局部命名空间栈并在延迟命中MCE时无缝切换完整状态机
 type mceBypassReadCloser struct {
 	src           io.ReadCloser
 	opts          []mceOption
 	inited        bool
 	fallback      io.ReadCloser
-	head          []byte
-	headPos       int
-	rootNS        []mceNSBinding
+	buf           []byte
+	readPos       int
+	readyPos      int
+	scanPos       int
+	lexState      mceFastLexState
+	docQuote      byte
+	docBracket    int
+	docComment    bool
+	docPI         bool
+	ancestors     []mceFastAncestor
+	nameBuf       []byte
+	everEmitted   bool
 	srcEOF        bool
 	srcErr        error
-	tail          [mceBypassTailBytes]byte
-	tailLen       int
-	joinBuf       [mceBypassTailBytes + 64]byte
-	pendingBytes  []byte
-	pendingPos    int
 	pendingSwitch bool
 	closed        bool
 }
@@ -1300,7 +1303,7 @@ func newMCEXMLReadCloser(rc io.ReadCloser, opts ...mceOption) io.ReadCloser {
 	}
 }
 
-// newMCEBypassReadCloser 包装io.ReadCloser执行前4KB窥视，无MCE特征时完全旁路逐字节扫描以SIMD块级零拷贝直通
+// newMCEBypassReadCloser 包装io.ReadCloser对无MCE特征的XML流按XML词法边界直通旁路并维护活跃祖先命名空间栈，延迟命中MCE时无缝切换完整状态机
 // 入参: rc 底层XML输入流, opts 可选MCE配置项
 // 返回: io.ReadCloser 高速直通或完整MCE过滤读取关闭器
 func newMCEBypassReadCloser(rc io.ReadCloser, opts ...mceOption) io.ReadCloser {
@@ -2547,12 +2550,42 @@ func (r *mceXMLReader) switchToMCE(offset int) {
 	}
 	if r.everEmitted {
 		if len(r.rootSeedNS) > 0 {
-			r.st.nsStack = append(r.st.nsStack, r.rootSeedNS...)
+			seedEmitted := make([]mceNSBinding, 0, len(r.rootSeedNS))
+			for _, nb := range r.rootSeedNS {
+				b := mceNSBinding{
+					prefix:     nb.prefix,
+					uri:        nb.uri,
+					isMCE:      nb.uri == mceNamespaceURI,
+					understood: r.st.isUnderstood(nb.uri),
+					emitted:    true,
+				}
+				r.st.nsStack = append(r.st.nsStack, b)
+				seedEmitted = append(seedEmitted, b)
+			}
+			r.st.scopes = append(r.st.scopes, mceScope{
+				action:    mceActionEmit,
+				nsBaseLen: 0,
+				emittedNS: seedEmitted,
+			})
 		}
 		for _, anc := range r.fastAncestors {
 			ancName := string(r.fastNameBuf[anc.nameOff : anc.nameOff+anc.nameLen])
 			nsBase := len(r.st.nsStack)
-			r.st.nsStack = append(r.st.nsStack, anc.ns...)
+			var emitted []mceNSBinding
+			if len(anc.ns) > 0 {
+				emitted = make([]mceNSBinding, 0, len(anc.ns))
+				for _, nb := range anc.ns {
+					b := mceNSBinding{
+						prefix:     nb.prefix,
+						uri:        nb.uri,
+						isMCE:      nb.uri == mceNamespaceURI,
+						understood: r.st.isUnderstood(nb.uri),
+						emitted:    true,
+					}
+					r.st.nsStack = append(r.st.nsStack, b)
+					emitted = append(emitted, b)
+				}
+			}
 			pfx, loc := mceSplitQName(ancName)
 			r.st.scopes = append(r.st.scopes, mceScope{
 				rawName:   ancName,
@@ -2560,7 +2593,7 @@ func (r *mceXMLReader) switchToMCE(offset int) {
 				local:     loc,
 				action:    mceActionEmit,
 				nsBaseLen: nsBase,
-				emittedNS: append([]mceNSBinding(nil), anc.ns...),
+				emittedNS: emitted,
 			})
 			r.tagStack = append(r.tagStack, ancName)
 		}
@@ -2681,130 +2714,410 @@ func (b *mceBypassReadCloser) initPeek() {
 		b.activateFallback(head, false)
 		return
 	}
-	rootStart, rootEnd, hasRoot := mceFindRootStartTag(head)
+	_, _, hasRoot := mceFindRootStartTag(head)
 	if !hasRoot {
 		b.activateFallback(head, false)
 		return
 	}
-	if !b.srcEOF && bytes.Contains(head[rootStart:rootEnd+1], mceFeatureXmlns) {
-		sc := acquireXMLScanner(head[rootStart : rootEnd+1])
-		for sc.next() {
-			if sc.kind == xmlStart || sc.kind == xmlSelfClose {
-				for i := range sc.attrs {
-					an := sc.attrs[i].name
-					if len(an) == 5 && string(an) == "xmlns" {
-						uri := decodeXMLText(sc.attrs[i].value)
-						b.rootNS = append(b.rootNS, mceNSBinding{prefix: "", uri: uri, understood: mceIsUnderstoodNS(uri, nil), emitted: true})
-					} else if len(an) > 6 && string(an[:6]) == "xmlns:" {
-						uri := decodeXMLText(sc.attrs[i].value)
-						b.rootNS = append(b.rootNS, mceNSBinding{prefix: string(an[6:]), uri: uri, understood: mceIsUnderstoodNS(uri, nil), emitted: true})
-					}
-				}
-				break
-			}
-		}
-		releaseXMLScanner(sc)
-	}
-	b.head = head
-	b.updateTail(head)
-}
-
-// updateTail 滚动保存最近交付字节的末尾窗口以防MCE特征跨越相邻Read块边界
-// 入参: chunk 最新已核验字节块
-func (b *mceBypassReadCloser) updateTail(chunk []byte) {
-	if len(chunk) == 0 {
+	b.buf = head
+	if b.srcEOF {
+		b.readyPos = len(b.buf)
+		b.scanPos = len(b.buf)
 		return
 	}
-	if len(chunk) >= mceBypassTailBytes {
-		copy(b.tail[:], chunk[len(chunk)-mceBypassTailBytes:])
-		b.tailLen = mceBypassTailBytes
+	if b.scanSafeWindow() {
 		return
 	}
-	needDrop := b.tailLen + len(chunk) - mceBypassTailBytes
-	if needDrop > 0 {
-		copy(b.tail[:], b.tail[needDrop:b.tailLen])
-		b.tailLen -= needDrop
+	if b.pendingSwitch {
+		b.pendingSwitch = false
+		b.activateFallback(b.buf, false)
 	}
-	copy(b.tail[b.tailLen:], chunk)
-	b.tailLen += len(chunk)
 }
 
-// activateFallback 将尚未交付的字节前缀与剩余底层流无缝衔接至完整mceXMLReader状态机
+// activateFallback 将尚未交付的完整词法前缀、活跃祖先局部命名空间栈与剩余底层流无缝衔接至完整mceXMLReader状态机
 // 入参: prefix 尚未交付的起始字节切片, keepEmitted 是否已向调用方交付过前导字节
 func (b *mceBypassReadCloser) activateFallback(prefix []byte, keepEmitted bool) {
-	var readers []io.Reader
-	if len(prefix) > 0 {
-		readers = append(readers, bytes.NewReader(bytes.Clone(prefix)))
-	}
-	if !b.srcEOF {
-		readers = append(readers, &mceRetryReader{r: b.src})
-	} else if b.srcErr != nil {
-		readers = append(readers, &mceErrReader{err: b.srcErr})
-	}
-	var merged io.Reader
-	if len(readers) == 0 {
-		merged = bytes.NewReader(nil)
-	} else if len(readers) == 1 {
-		merged = readers[0]
-	} else {
-		merged = io.MultiReader(readers...)
-	}
-	mr := newMCEXMLReader(merged, b.opts...).(*mceXMLReader)
-	mr.closer = b.src
 	if keepEmitted {
+		mr := newMCEXMLReader(b.src, b.opts...).(*mceXMLReader)
+		mr.closer = b.src
+		mr.fastBuf = bytes.Clone(prefix)
+		mr.fastEOF = b.srcEOF
+		mr.fastSrcErr = b.srcErr
 		mr.everEmitted = true
 		mr.bypassTailMode = true
-		if len(b.rootNS) > 0 {
-			mr.rootSeedNS = append([]mceNSBinding(nil), b.rootNS...)
+		if len(b.ancestors) > 0 {
+			mr.fastNameBuf = bytes.Clone(b.nameBuf)
+			mr.fastAncestors = make([]mceFastAncestor, len(b.ancestors))
+			for i, anc := range b.ancestors {
+				cpAnc := anc
+				if len(anc.ns) > 0 {
+					cpAnc.ns = append([]mceNSBinding(nil), anc.ns...)
+				}
+				mr.fastAncestors[i] = cpAnc
+			}
 		}
+		mr.switchToMCE(0)
+		b.fallback = mr
+	} else {
+		var readers []io.Reader
+		if len(prefix) > 0 {
+			readers = append(readers, bytes.NewReader(bytes.Clone(prefix)))
+		}
+		if !b.srcEOF {
+			readers = append(readers, &mceRetryReader{r: b.src})
+		} else if b.srcErr != nil {
+			readers = append(readers, &mceErrReader{err: b.srcErr})
+		}
+		var merged io.Reader
+		if len(readers) == 0 {
+			merged = bytes.NewReader(nil)
+		} else if len(readers) == 1 {
+			merged = readers[0]
+		} else {
+			merged = io.MultiReader(readers...)
+		}
+		mr := newMCEXMLReader(merged, b.opts...).(*mceXMLReader)
+		mr.closer = b.src
+		b.fallback = mr
 	}
-	b.fallback = mr
-	b.head = nil
-	b.pendingBytes = nil
-	b.pendingPos = 0
+	b.buf = nil
+	b.readPos = 0
+	b.readyPos = 0
+	b.scanPos = 0
+	b.ancestors = nil
+	b.nameBuf = nil
 	b.pendingSwitch = false
 }
 
-// detectChunkMCEHit 采用块级字节扫描检测新读入数据块及跨块边界是否延迟出现MCE特征并返回可安全直通的前缀长度
-// 入参: chunk 本次读取的新数据块
-// 返回: bool 是否需要切换至完整MCE状态机, int 可先安全交付的前缀字节数
-func (b *mceBypassReadCloser) detectChunkMCEHit(chunk []byte) (bool, int) {
-	if b.tailLen > 0 {
-		headLen := min(len(chunk), 64)
-		joined := b.joinBuf[:b.tailLen+headLen]
-		copy(joined, b.tail[:b.tailLen])
-		copy(joined[b.tailLen:], chunk[:headLen])
-		if mceHasFeatureBytes(joined) {
-			return true, 0
+// scanSafeWindow 按完整XML词法边界推进可安全交付前缀、维护活跃祖先局部命名空间栈并在发现延迟MCE特征时于标签起点无缝切换
+// 返回: bool 是否已立即切换至完整MCE状态机
+func (b *mceBypassReadCloser) scanSafeWindow() bool {
+	buf := b.buf
+	n := len(buf)
+	pos := b.scanPos
+	chunkHasXmlns := bytes.Index(buf[pos:], mceFeatureXmlns) >= 0
+	chunkHasAC := bytes.Index(buf[pos:], mceFeatureAC) >= 0
+	chunkHasMC := bytes.Index(buf[pos:], mceFeatureMCPrefix) >= 0
+	for pos < n {
+		switch b.lexState {
+		case mceFastText:
+			lt := bytes.IndexByte(buf[pos:], '<')
+			if lt < 0 {
+				pos = n
+				continue
+			}
+			pos += lt
+			if pos+1 >= n {
+				if b.srcEOF {
+					pos = n
+					continue
+				}
+				b.scanPos = pos
+				b.readyPos = pos
+				return false
+			}
+			next := buf[pos+1]
+			if next == '!' {
+				rem := buf[pos:]
+				if !b.srcEOF && len(rem) < 9 && (bytes.HasPrefix([]byte("<![CDATA["), rem) || bytes.HasPrefix([]byte("<!--"), rem)) {
+					b.scanPos = pos
+					b.readyPos = pos
+					return false
+				}
+				if bytes.HasPrefix(rem, []byte("<!--")) {
+					b.lexState = mceFastComment
+					pos += 4
+					continue
+				}
+				if bytes.HasPrefix(rem, []byte("<![CDATA[")) {
+					b.lexState = mceFastCDATA
+					pos += 9
+					continue
+				}
+				b.lexState = mceFastDOCTYPE
+				b.docQuote = 0
+				b.docBracket = 0
+				b.docComment = false
+				b.docPI = false
+				pos += 2
+				continue
+			}
+			if next == '?' {
+				b.lexState = mceFastPI
+				pos += 2
+				continue
+			}
+			if next == '/' {
+				gt := bytes.IndexByte(buf[pos+2:], '>')
+				if gt < 0 {
+					if b.srcEOF {
+						pos = n
+						continue
+					}
+					b.scanPos = pos
+					b.readyPos = pos
+					return false
+				}
+				endNameBytes := bytes.TrimSpace(buf[pos+2 : pos+2+gt])
+				if ancLen := len(b.ancestors); ancLen > 0 {
+					top := b.ancestors[ancLen-1]
+					if top.nameLen == len(endNameBytes) && bytes.Equal(b.nameBuf[top.nameOff:top.nameOff+top.nameLen], endNameBytes) {
+						b.ancestors[ancLen-1].ns = nil
+						b.ancestors = b.ancestors[:ancLen-1]
+						b.nameBuf = b.nameBuf[:top.nameOff]
+					}
+				}
+				pos += 2 + gt + 1
+				continue
+			}
+			tagEnd := mceScanTagEndFast(buf, pos)
+			if tagEnd < 0 {
+				if !b.srcEOF {
+					b.scanPos = pos
+					b.readyPos = pos
+					return false
+				}
+				if mceHasFeatureBytes(buf[pos:]) {
+					if !b.everEmitted && b.readPos == 0 {
+						b.activateFallback(buf, false)
+						return true
+					}
+					if pos > b.readPos {
+						b.scanPos = pos
+						b.readyPos = pos
+						b.pendingSwitch = true
+						return false
+					}
+					b.activateFallback(buf[pos:], b.everEmitted)
+					return true
+				}
+				pos = n
+				continue
+			}
+			tag := buf[pos : tagEnd+1]
+			hitMCE := (chunkHasAC && bytes.Contains(tag, mceFeatureAC)) || (chunkHasMC && bytes.Contains(tag, mceFeatureMCPrefix))
+			selfClose := tagEnd > pos+1 && buf[tagEnd-1] == '/'
+			nameEnd := pos + 1
+			for nameEnd < tagEnd && buf[nameEnd] > ' ' && buf[nameEnd] != '/' {
+				nameEnd++
+			}
+			rawNameBytes := buf[pos+1 : nameEnd]
+			var nsBindings []mceNSBinding
+			if !hitMCE && chunkHasXmlns && bytes.Contains(tag, mceFeatureXmlns) {
+				tsc := acquireXMLScanner(tag)
+				if tsc.next() && (tsc.kind == xmlStart || tsc.kind == xmlSelfClose) {
+					selfClose = tsc.kind == xmlSelfClose
+					rawNameBytes = tsc.rawName
+					for ai := range tsc.attrs {
+						an := tsc.attrs[ai].name
+						if len(an) < 5 || an[0] != 'x' || an[1] != 'm' || an[2] != 'l' || an[3] != 'n' || an[4] != 's' {
+							continue
+						}
+						if len(an) == 5 {
+							uri := decodeXMLText(tsc.attrs[ai].value)
+							if uri == mceNamespaceURI {
+								hitMCE = true
+								break
+							}
+							nsBindings = append(nsBindings, mceNSBinding{prefix: "", uri: uri})
+						} else if len(an) > 6 && an[5] == ':' {
+							uri := decodeXMLText(tsc.attrs[ai].value)
+							if uri == mceNamespaceURI {
+								hitMCE = true
+								break
+							}
+							nsBindings = append(nsBindings, mceNSBinding{prefix: string(an[6:]), uri: uri})
+						}
+					}
+				}
+				releaseXMLScanner(tsc)
+			}
+			if hitMCE {
+				if !b.everEmitted && b.readPos == 0 {
+					b.activateFallback(buf, false)
+					return true
+				}
+				if pos > b.readPos {
+					b.scanPos = pos
+					b.readyPos = pos
+					b.pendingSwitch = true
+					return false
+				}
+				b.activateFallback(buf[pos:], b.everEmitted)
+				return true
+			}
+			if !selfClose && len(rawNameBytes) > 0 {
+				nameOff := len(b.nameBuf)
+				b.nameBuf = append(b.nameBuf, rawNameBytes...)
+				b.ancestors = append(b.ancestors, mceFastAncestor{
+					nameOff: nameOff,
+					nameLen: len(rawNameBytes),
+					ns:      nsBindings,
+				})
+			}
+			pos = tagEnd + 1
+		case mceFastComment:
+			end := bytes.Index(buf[pos:], []byte("-->"))
+			if end >= 0 {
+				pos += end + 3
+				b.lexState = mceFastText
+				continue
+			}
+			if b.srcEOF {
+				pos = n
+				continue
+			}
+			safe := n - 2
+			if safe > pos {
+				pos = safe
+			}
+			b.scanPos = pos
+			b.readyPos = pos
+			return false
+		case mceFastCDATA:
+			end := bytes.Index(buf[pos:], []byte("]]>"))
+			if end >= 0 {
+				pos += end + 3
+				b.lexState = mceFastText
+				continue
+			}
+			if b.srcEOF {
+				pos = n
+				continue
+			}
+			safe := n - 2
+			if safe > pos {
+				pos = safe
+			}
+			b.scanPos = pos
+			b.readyPos = pos
+			return false
+		case mceFastPI:
+			end := bytes.Index(buf[pos:], []byte("?>"))
+			if end >= 0 {
+				pos += end + 2
+				b.lexState = mceFastText
+				continue
+			}
+			if b.srcEOF {
+				pos = n
+				continue
+			}
+			safe := n - 1
+			if safe > pos {
+				pos = safe
+			}
+			b.scanPos = pos
+			b.readyPos = pos
+			return false
+		case mceFastDOCTYPE:
+			if b.docComment {
+				end := bytes.Index(buf[pos:], []byte("-->"))
+				if end >= 0 {
+					pos += end + 3
+					b.docComment = false
+					continue
+				}
+				if b.srcEOF {
+					pos = n
+					continue
+				}
+				safe := n - 2
+				if safe > pos {
+					pos = safe
+				}
+				b.scanPos = pos
+				b.readyPos = pos
+				return false
+			}
+			if b.docPI {
+				end := bytes.Index(buf[pos:], []byte("?>"))
+				if end >= 0 {
+					pos += end + 2
+					b.docPI = false
+					continue
+				}
+				if b.srcEOF {
+					pos = n
+					continue
+				}
+				safe := n - 1
+				if safe > pos {
+					pos = safe
+				}
+				b.scanPos = pos
+				b.readyPos = pos
+				return false
+			}
+			if b.docQuote != 0 {
+				q := bytes.IndexByte(buf[pos:], b.docQuote)
+				if q >= 0 {
+					pos += q + 1
+					b.docQuote = 0
+					continue
+				}
+				if b.srcEOF {
+					pos = n
+					continue
+				}
+				b.scanPos = n
+				b.readyPos = n
+				return false
+			}
+			ch := buf[pos]
+			if ch == '<' {
+				rem := buf[pos:]
+				if !b.srcEOF && len(rem) < 4 && bytes.HasPrefix([]byte("<!--"), rem) {
+					b.scanPos = pos
+					b.readyPos = pos
+					return false
+				}
+				if bytes.HasPrefix(rem, []byte("<!--")) {
+					b.docComment = true
+					pos += 4
+					continue
+				}
+				if !b.srcEOF && len(rem) < 2 {
+					b.scanPos = pos
+					b.readyPos = pos
+					return false
+				}
+				if bytes.HasPrefix(rem, []byte("<?")) {
+					b.docPI = true
+					pos += 2
+					continue
+				}
+				pos++
+				continue
+			}
+			switch ch {
+			case '"', '\'':
+				b.docQuote = ch
+				pos++
+			case '[':
+				b.docBracket++
+				pos++
+			case ']':
+				if b.docBracket > 0 {
+					b.docBracket--
+				}
+				pos++
+			case '>':
+				pos++
+				if b.docBracket == 0 {
+					b.lexState = mceFastText
+				}
+			default:
+				pos++
+			}
 		}
-		if idx := bytes.Index(joined, mceFeatureXmlns); idx >= 0 && bytes.IndexByte(joined[idx:], '>') < 0 && bytes.IndexByte(chunk, '>') < 0 {
-			return true, 0
-		}
 	}
-	hitPos := -1
-	if idx := bytes.Index(chunk, mceFeatureXmlns); idx >= 0 {
-		if mceHasFeatureBytes(chunk[idx:]) || bytes.IndexByte(chunk[idx:], '>') < 0 {
-			hitPos = idx
-		}
-	}
-	if hitPos < 0 {
-		if idx := bytes.Index(chunk, mceFeatureAC); idx >= 0 {
-			hitPos = idx
-		} else if idx := bytes.Index(chunk, mceFeatureMCPrefix); idx >= 0 {
-			hitPos = idx
-		}
-	}
-	if hitPos < 0 {
-		return false, len(chunk)
-	}
-	cut := bytes.LastIndexByte(chunk[:hitPos], '<')
-	if cut < 0 {
-		cut = 0
-	}
-	return true, cut
+	b.scanPos = pos
+	b.readyPos = pos
+	return false
 }
 
-// Read 在无MCE特征时以SIMD块级零拷贝直通返回原始XML流，延迟出现MCE时无缝切换至完整状态机
+// Read 在无MCE特征时按完整XML词法边界高速直通返回原始XML流，延迟出现MCE时携完整未交付标签与活跃祖先局部命名空间栈无缝切换至完整状态机
 // 入参: p 目标接收缓冲区
 // 返回: int 实际读取字节数, error 读取错误或EOF
 func (b *mceBypassReadCloser) Read(p []byte) (int, error) {
@@ -2817,61 +3130,81 @@ func (b *mceBypassReadCloser) Read(p []byte) (int, error) {
 	if b.fallback != nil {
 		return b.fallback.Read(p)
 	}
-	if b.headPos < len(b.head) {
-		n := copy(p, b.head[b.headPos:])
-		b.headPos += n
-		if b.headPos == len(b.head) {
-			b.head = nil
-			b.headPos = 0
-		}
-		return n, nil
-	}
-	if b.pendingSwitch {
-		b.activateFallback(b.pendingBytes[b.pendingPos:], true)
-		return b.fallback.Read(p)
-	}
-	if b.srcEOF {
-		if b.srcErr != nil {
-			return 0, b.srcErr
-		}
-		return 0, io.EOF
-	}
 	if len(p) == 0 {
 		return 0, nil
 	}
-	n, err := b.src.Read(p)
-	if err != nil {
-		if err != io.EOF {
-			b.srcErr = err
-		}
-		b.srcEOF = true
-	}
-	if n > 0 {
-		chunk := p[:n]
-		needSwitch, cut := b.detectChunkMCEHit(chunk)
-		if !needSwitch {
-			b.updateTail(chunk)
-			if err == io.EOF {
-				return n, nil
+	for {
+		if b.readPos < b.readyPos {
+			n := copy(p, b.buf[b.readPos:b.readyPos])
+			b.readPos += n
+			if n > 0 {
+				b.everEmitted = true
 			}
-			return n, err
+			return n, nil
 		}
-		if cut > 0 {
-			b.pendingBytes = bytes.Clone(chunk[cut:])
-			b.pendingPos = 0
-			b.pendingSwitch = true
-			return cut, nil
+		if b.readPos > 0 {
+			rem := copy(b.buf, b.buf[b.readPos:])
+			b.buf = b.buf[:rem]
+			b.scanPos -= b.readPos
+			if b.scanPos < 0 {
+				b.scanPos = 0
+			}
+			b.readPos = 0
+			b.readyPos = 0
 		}
-		b.activateFallback(chunk, true)
-		return b.fallback.Read(p)
+		if b.pendingSwitch {
+			b.pendingSwitch = false
+			b.activateFallback(b.buf, b.everEmitted)
+			return b.fallback.Read(p)
+		}
+		if b.srcEOF {
+			if len(b.buf) > 0 {
+				if b.scanSafeWindow() {
+					return b.fallback.Read(p)
+				}
+				continue
+			}
+			if b.srcErr != nil {
+				return 0, b.srcErr
+			}
+			return 0, io.EOF
+		}
+		if cap(b.buf) < mceStreamFastChunkBytes {
+			nb := make([]byte, len(b.buf), mceStreamFastChunkBytes)
+			copy(nb, b.buf)
+			b.buf = nb
+		}
+		if len(b.buf) == cap(b.buf) {
+			b.activateFallback(b.buf, b.everEmitted)
+			return b.fallback.Read(p)
+		}
+		zeroReads := 0
+		for {
+			n, err := b.src.Read(b.buf[len(b.buf):cap(b.buf)])
+			if n > 0 {
+				b.buf = b.buf[:len(b.buf)+n]
+			}
+			if err != nil {
+				if err != io.EOF {
+					b.srcErr = err
+				}
+				b.srcEOF = true
+				break
+			}
+			if n > 0 {
+				break
+			}
+			zeroReads++
+			if zeroReads >= mceStreamMaxZeroReads {
+				b.srcErr = io.ErrNoProgress
+				b.srcEOF = true
+				break
+			}
+		}
+		if b.scanSafeWindow() {
+			return b.fallback.Read(p)
+		}
 	}
-	if b.srcErr != nil {
-		return 0, b.srcErr
-	}
-	if b.srcEOF {
-		return 0, io.EOF
-	}
-	return 0, nil
 }
 
 // Close 关闭底层XML输入流与可能激活的完整MCE状态机

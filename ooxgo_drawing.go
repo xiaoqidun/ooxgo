@@ -2666,22 +2666,15 @@ func dmlResolve3DRotAngles(scene3d dmlScene3D) (float64, float64, float64, bool)
 		return -26.0, 42.0, 0, true
 	case "isometricoffaxis4bottom":
 		return -38.0, -22.0, 0, true
-	case "obliquetopleft", "legacyobliquetopleft":
-		return -14.0, -14.0, 0, true
-	case "obliquetop", "legacyobliquetop":
-		return -18.0, 0, 0, true
-	case "obliquetopright", "legacyobliquetopright":
-		return -14.0, 14.0, 0, true
-	case "obliqueleft", "legacyobliqueleft":
-		return 0, -18.0, 0, true
-	case "obliqueright", "legacyobliqueright":
-		return 0, 18.0, 0, true
-	case "obliquebottomleft", "legacyobliquebottomleft":
-		return 14.0, -14.0, 0, true
-	case "obliquebottom", "legacyobliquebottom":
-		return 18.0, 0, 0, true
-	case "obliquebottomright", "legacyobliquebottomright":
-		return 14.0, 14.0, 0, true
+	case "obliquetopleft", "legacyobliquetopleft",
+		"obliquetop", "legacyobliquetop",
+		"obliquetopright", "legacyobliquetopright",
+		"obliqueleft", "legacyobliqueleft",
+		"obliqueright", "legacyobliqueright",
+		"obliquebottomleft", "legacyobliquebottomleft",
+		"obliquebottom", "legacyobliquebottom",
+		"obliquebottomright", "legacyobliquebottomright":
+		return 0, 0, 0, false
 	case "perspectivefront":
 		return 10.0, 12.0, 0, true
 	case "perspectiveleft", "legacyperspectiveleft":
@@ -2719,7 +2712,7 @@ func dmlResolve3DRotAngles(scene3d dmlScene3D) (float64, float64, float64, bool)
 		case strings.Contains(low, "perspective"):
 			return 12.0, 14.0, 0, true
 		case strings.Contains(low, "oblique"):
-			return 14.0, 14.0, 0, true
+			return 0, 0, 0, false
 		default:
 			return 0, 0, 0, false
 		}
@@ -2736,14 +2729,14 @@ func dmlResolve3DObliqueSkew(camera string) (float64, float64) {
 	}
 	sx, sy := 0.0, 0.0
 	if strings.Contains(low, "left") {
-		sx = -0.35
-	} else if strings.Contains(low, "right") {
 		sx = 0.35
+	} else if strings.Contains(low, "right") {
+		sx = -0.35
 	}
 	if strings.Contains(low, "top") {
-		sy = -0.35
-	} else if strings.Contains(low, "bottom") {
 		sy = 0.35
+	} else if strings.Contains(low, "bottom") {
+		sy = -0.35
 	}
 	return sx, sy
 }
@@ -2752,7 +2745,7 @@ func dmlResolve3DObliqueSkew(camera string) (float64, float64) {
 // 入参: scene3d 三维相机配置, refBounds 参考二维包围盒
 // 返回: dmlCamera3D 统一三维相机参数
 func dmlResolveCamera3D(scene3d dmlScene3D, refBounds gfxgo.Rect) dmlCamera3D {
-	latDeg, lonDeg, revDeg, _ := dmlResolve3DRotAngles(scene3d)
+	latDeg, lonDeg, revDeg, hasTilt := dmlResolve3DRotAngles(scene3d)
 	bdOffX, bdOffY, bdOffZ, bdLat, bdLon := dmlResolve3DBackdropAdjust(scene3d.Backdrop)
 	rot := dmlBuild3DRotMatrix(latDeg+bdLat, lonDeg+bdLon, revDeg)
 	lowCam := strings.ToLower(strings.TrimSpace(scene3d.Camera))
@@ -2761,7 +2754,7 @@ func dmlResolveCamera3D(scene3d dmlScene3D, refBounds gfxgo.Rect) dmlCamera3D {
 	focalLen := dmlResolve3DFocalLen(scene3d, maxDim)
 	zoom := dmlResolve3DZoom(scene3d)
 	obX, obY := dmlResolve3DObliqueSkew(scene3d.Camera)
-	if scene3d.HasRot {
+	if scene3d.HasRot && hasTilt {
 		obX, obY = 0, 0
 	}
 	return dmlCamera3D{
@@ -2785,9 +2778,9 @@ func dmlProject3DPointCam(pt gfxgo.Point, z float64, center gfxgo.Point, cam dml
 	ux := pt.X - center.X
 	uy := pt.Y - center.Y
 	effZ := z + cam.bdOffZ*0.15
-	rx := cam.rot[0]*ux + cam.rot[1]*uy + cam.rot[2]*effZ + cam.obliqueX*effZ
-	ry := cam.rot[3]*ux + cam.rot[4]*uy + cam.rot[5]*effZ + cam.obliqueY*effZ
 	rz := cam.rot[6]*ux + cam.rot[7]*uy + cam.rot[8]*effZ
+	rx := cam.rot[0]*ux + cam.rot[1]*uy + cam.rot[2]*effZ + cam.obliqueX*rz
+	ry := cam.rot[3]*ux + cam.rot[4]*uy + cam.rot[5]*effZ + cam.obliqueY*rz
 	s := 1.0
 	if cam.isPersp && cam.focalLen > 1.0 {
 		denom := cam.focalLen - rz
@@ -3152,15 +3145,41 @@ func dmlScene3DHasProj(scene3d dmlScene3D) bool {
 	return scene3d.Zoom > 0 && math.Abs(scene3d.Zoom-1.0) > 1e-3
 }
 
-// dmlProject3DPointZoom 使用3x3相机旋转矩阵、透视焦距与相机缩放倍率将三维点投影到二维平面
-// 入参: pt 平面坐标, z 深度坐标, center 旋转中心, rot 3x3旋转矩阵, isPersp 是否启用透视投影, focalLen 透视视距, zoom 相机缩放倍率
-// 返回: gfxgo.Point 投影后的二维点坐标, float64 旋转后的Z深度值
-func dmlProject3DPointZoom(pt gfxgo.Point, z float64, center gfxgo.Point, rot [9]float64, isPersp bool, focalLen, zoom float64) (gfxgo.Point, float64) {
-	p, rz := dmlProject3DPoint(pt, z, center, rot, isPersp, focalLen)
-	if zoom > 0 && math.Abs(zoom-1.0) > 1e-6 {
-		p = gfxgo.Pt(center.X+(p.X-center.X)*zoom, center.Y+(p.Y-center.Y)*zoom)
+// dmlEffectiveBevelDim 计算按图形最小边长比例限幅后的有效倒角宽度与抬升高度
+// 入参: bevel 倒角规格, minDim 图形最小边长
+// 返回: float64 有效倒角宽度, float64 有效倒角高度, bool 是否构成有效倒角
+func dmlEffectiveBevelDim(bevel dmlBevel3D, minDim float64) (float64, float64, bool) {
+	if !bevel.Has || (bevel.W <= 0.1 && bevel.H <= 0.1) || minDim <= 1.0 {
+		return 0, 0, false
 	}
-	return p, rz
+	bw := bevel.W
+	bh := bevel.H
+	if bw <= 0.1 {
+		bw = bh
+	}
+	if bh <= 0.1 {
+		bh = bw
+	}
+	maxInset := math.Max(minDim*0.38, 1.0)
+	if bw > maxInset {
+		scale := maxInset / bw
+		bw = maxInset
+		bh *= scale
+	}
+	return bw, bh, true
+}
+
+// dmlFrontFaceZ 计算含顶面倒角抬升后的主前表面投影Z高度，确保与bevelT内环齐平
+// 入参: sp3 三维形状配置, bounds 目标二维轮廓包围盒
+// 返回: float64 主前表面Z高度pt
+func dmlFrontFaceZ(sp3 dmlShape3D, bounds gfxgo.Rect) float64 {
+	minDim := math.Min(bounds.Width(), bounds.Height())
+	_, bh, ok := dmlEffectiveBevelDim(sp3.BevelT, minDim)
+	if !ok {
+		return sp3.Z
+	}
+	hEnd, _, _ := dmlBevelProfile(sp3.BevelT.Preset, 1.0)
+	return sp3.Z + bh*hEnd
 }
 
 // dmlProject3DFrontPathWithZ 按指定前表面Z抬升、统一相机矩阵与backdrop基准面将二维主体前表面路径投影到三维视图平面
@@ -3360,22 +3379,9 @@ func dmlComputePolyInwardDirs(pts []gfxgo.Point, closed bool, outSign float64) [
 // 入参: polys 轮廓多边形切片, bevel 倒角规格, isTop 是否顶面倒角, zBase 基准Z坐标, minDim 图形最小边长, baseCol 基准色, center 旋转中心, cam 统一三维相机, use3DProj 是否启用三维相机投影, backOff 无旋转时的背面平移偏移, perspScale 无旋转透视缩放, viewDir 默认视线方向, ambient 环境光系数, lights 多光源列表, material 材质预设名, mat 目标仿射矩阵
 // 返回: []SceneElement 深度排序并按色合批后的倒角环带场景元素切片
 func dmlBuild3DBevelRings(polys []dmlSubPoly3D, bevel dmlBevel3D, isTop bool, zBase, minDim float64, baseCol gfxgo.Color, center gfxgo.Point, cam dmlCamera3D, use3DProj bool, backOff gfxgo.Point, perspScale float64, viewDir [3]float64, ambient float64, lights []dmlLightSource3D, material string, mat gfxgo.Matrix) []SceneElement {
-	if !bevel.Has || (bevel.W <= 0.1 && bevel.H <= 0.1) || minDim <= 1.0 || len(polys) == 0 {
+	bw, bh, ok := dmlEffectiveBevelDim(bevel, minDim)
+	if !ok || len(polys) == 0 {
 		return nil
-	}
-	bw := bevel.W
-	bh := bevel.H
-	if bw <= 0.1 {
-		bw = bh
-	}
-	if bh <= 0.1 {
-		bh = bw
-	}
-	maxInset := math.Max(minDim*0.38, 1.0)
-	if bw > maxInset {
-		scale := maxInset / bw
-		bw = maxInset
-		bh *= scale
 	}
 	hRatio := math.Max(0.25, math.Min(3.0, bh/math.Max(bw, 0.1)))
 	ringCount := 6
@@ -3545,6 +3551,9 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 	use3DProj := cam.hasProj
 	zFront := sp3.Z
 	viewDir := [3]float64{0, 0, 1}
+	if math.Abs(cam.obliqueX) > 1e-4 || math.Abs(cam.obliqueY) > 1e-4 {
+		viewDir = dmlNormalize3DVec(-cam.obliqueX, -cam.obliqueY, 1.0)
+	}
 	var backElems, frontElems []SceneElement
 	baseCol := dmlExtractPaintBaseColor(baseFill)
 	extCol := adjustColorForGeomFillMode(baseCol, "darkenLess")
@@ -3559,9 +3568,9 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 	if cam.isPersp {
 		perspScale = math.Max(0.86, 1.0-math.Min(depth, 80.0)*0.0014)
 	}
+	var bElems []SceneElement
 	if sp3.BevelB.Has && (sp3.BevelB.W > 0.1 || sp3.BevelB.H > 0.1) {
-		bElems := dmlBuild3DBevelRings(polys, sp3.BevelB, false, zFront-depth, minDim, extCol, center, cam, use3DProj, off, perspScale, viewDir, ambient*0.9, lights, sp3.Material, mat)
-		backElems = append(backElems, bElems...)
+		bElems = dmlBuild3DBevelRings(polys, sp3.BevelB, false, zFront-depth, minDim, extCol, center, cam, use3DProj, off, perspScale, viewDir, ambient*0.9, lights, sp3.Material, mat)
 	}
 	if sp3.ExtrusionHeight > 0.1 {
 		projectFront := func(pt gfxgo.Point) (gfxgo.Point, float64) {
@@ -3591,10 +3600,10 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 			}
 			backPath = basePath.Transform(backMat)
 		}
-		backElems = append(backElems, SceneElement{
+		backPathElem := SceneElement{
 			Kind: SceneElementPath,
 			Path: &ScenePath{Path: backPath, Fill: SolidScenePaint(backCol), FillRule: gfxgo.FillNonZero, Matrix: mat, Opacity: 1},
-		})
+		}
 		type sideQuad struct {
 			pts   [4]gfxgo.Point
 			avgZ  float64
@@ -3697,6 +3706,7 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 			}
 			return cmp.Compare(quads[i].maxZ, quads[j].maxZ) < 0
 		})
+		var sideElems []SceneElement
 		for i := 0; i < len(quads); {
 			k := quads[i].key
 			col := quads[i].color
@@ -3711,13 +3721,24 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 				i++
 			}
 			if p := pb.Build(); !p.Empty() {
-				backElems = append(backElems, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: p, Fill: SolidScenePaint(col), FillRule: gfxgo.FillNonZero, Matrix: mat, Opacity: 1}})
+				sideElems = append(sideElems, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: p, Fill: SolidScenePaint(col), FillRule: gfxgo.FillNonZero, Matrix: mat, Opacity: 1}})
 			}
 		}
+		if use3DProj && cam.rot[8] < -1e-4 {
+			backElems = append(backElems, sideElems...)
+			backElems = append(backElems, backPathElem)
+			backElems = append(backElems, bElems...)
+		} else {
+			backElems = append(backElems, backPathElem)
+			backElems = append(backElems, bElems...)
+			backElems = append(backElems, sideElems...)
+		}
+	} else if len(bElems) > 0 {
+		backElems = append(backElems, bElems...)
 	}
 	frontBase := basePath
 	if use3DProj {
-		frontBase = dmlProject3DFrontPathWithZ(basePath, scene3d, sp3.Z, bounds)
+		frontBase = dmlProject3DFrontPathWithZ(basePath, scene3d, dmlFrontFaceZ(sp3, bounds), bounds)
 	}
 	if sp3.BevelT.Has && (sp3.BevelT.W > 0.1 || sp3.BevelT.H > 0.1) && minDim > 1.0 {
 		tElems := dmlBuild3DBevelRings(polys, sp3.BevelT, true, zFront, minDim, baseCol, center, cam, use3DProj, off, perspScale, viewDir, ambient, lights, sp3.Material, mat)

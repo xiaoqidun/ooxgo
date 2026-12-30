@@ -41,7 +41,7 @@ const (
 	interopMaxTableCells      = 262144
 )
 
-// InteropOptions 控制跨格式表格与图表互转时的样式、边框、合并、公式与单表单元格数上限（MaxCells为0采用默认防OOM上限262144，负值表示不限）
+// InteropOptions 控制跨格式表格与图表互转时的样式、边框、合并、公式与防OOM单表单元格数上限（MaxCells为0采用防OOM默认值262144，负值表示不限）
 type InteropOptions struct {
 	ExcludeStyles  bool
 	ExcludeBorders bool
@@ -1290,7 +1290,7 @@ func interopSheetContentBoundsInRange(sheet *Sheet, r0, c0, r1, c1 int) (int, in
 	return maxR, maxC, true
 }
 
-// interopResolveMaxCells 按零值取默认、负值不限的规则解析跨格式表格互转的单元格数上限
+// interopResolveMaxCells 按零值取防OOM默认值、负值不限的规则解析跨格式表格互转的单元格数上限
 // 入参: opt 互转配置项
 // 返回: uint64 生效单元格数上限, bool 是否启用上限检查
 func interopResolveMaxCells(opt InteropOptions) (uint64, bool) {

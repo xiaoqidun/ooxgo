@@ -1341,7 +1341,21 @@ func pptxStreamCopyPreservedPartsContext(ctx context.Context, sw *opcStreamWrite
 		if (sw.stripMacros && isOPCMacroContentType(ct)) || (sw.stripPrinterSettings && isOPCPrinterSettingsContentType(ct)) {
 			ct = "application/octet-stream"
 		}
-		if zf, ok := srcPkg.files[norm]; ok && zf != nil {
+		if srcPkg.fastZip != nil {
+			if fidx, fok := srcPkg.fastZip.lookup(norm); fok {
+				if err := sw.copyFastEntryBounded(srcPkg.fastZip, fidx, part, ct, srcPkg); err != nil {
+					return err
+				}
+			} else {
+				data, err := srcPkg.readPart(part)
+				if err != nil {
+					return err
+				}
+				if err := sw.AddPart(part, ct, data); err != nil {
+					return err
+				}
+			}
+		} else if zf, ok := srcPkg.files[norm]; ok && zf != nil {
 			if err := sw.copyZipFileBounded(zf, part, ct, srcPkg); err != nil {
 				return err
 			}
@@ -1465,6 +1479,20 @@ func pptxStreamCopyPreservedPartsTransitionalContext(ctx context.Context, sw *op
 			data, _ = pptxConvertXMLPartToTransitional(data, false)
 			if err := sw.AddPart(part, ct, data); err != nil {
 				return err
+			}
+		} else if srcPkg.fastZip != nil {
+			if fidx, fok := srcPkg.fastZip.lookup(norm); fok {
+				if err := sw.copyFastEntryBounded(srcPkg.fastZip, fidx, part, ct, srcPkg); err != nil {
+					return err
+				}
+			} else {
+				data, err := srcPkg.readPart(part)
+				if err != nil {
+					return err
+				}
+				if err := sw.AddPart(part, ct, data); err != nil {
+					return err
+				}
 			}
 		} else if zf, ok := srcPkg.files[norm]; ok && zf != nil {
 			if err := sw.copyZipFileBounded(zf, part, ct, srcPkg); err != nil {
@@ -2890,6 +2918,20 @@ func (w *PresentationStreamWriter) CloseContext(ctx context.Context) error {
 					if err := w.sw.AddPart(w.tplDefaultMaster, ct, raw); err != nil {
 						return err
 					}
+				} else if w.tplPkg.fastZip != nil {
+					if fidx, fok := w.tplPkg.fastZip.lookup(masterNorm); fok {
+						if err := w.sw.copyFastEntryBounded(w.tplPkg.fastZip, fidx, w.tplDefaultMaster, ct, w.tplPkg); err != nil {
+							return err
+						}
+					} else {
+						raw, rerr := w.tplPkg.readPart(w.tplDefaultMaster)
+						if rerr != nil {
+							return rerr
+						}
+						if err := w.sw.AddPart(w.tplDefaultMaster, ct, raw); err != nil {
+							return err
+						}
+					}
 				} else if zf, ok := w.tplPkg.files[masterNorm]; ok && zf != nil {
 					if err := w.sw.copyZipFileBounded(zf, w.tplDefaultMaster, ct, w.tplPkg); err != nil {
 						return err
@@ -3472,6 +3514,20 @@ func (w *PresentationStreamWriter) CloseContext(ctx context.Context) error {
 					rawPart, _ = pptxConvertXMLPartToTransitional(rawPart, false)
 					if err := w.sw.AddPart(part, ct, rawPart); err != nil {
 						return abort(err)
+					}
+				} else if w.tplPkg.fastZip != nil {
+					if fidx, fok := w.tplPkg.fastZip.lookup(norm); fok {
+						if err := w.sw.copyFastEntryBounded(w.tplPkg.fastZip, fidx, part, ct, w.tplPkg); err != nil {
+							return abort(err)
+						}
+					} else {
+						rawPart, perr := w.tplPkg.readPart(part)
+						if perr != nil {
+							return abort(perr)
+						}
+						if err := w.sw.AddPart(part, ct, rawPart); err != nil {
+							return abort(err)
+						}
 					}
 				} else if zf, ok := w.tplPkg.files[norm]; ok && zf != nil {
 					if err := w.sw.copyZipFileBounded(zf, part, ct, w.tplPkg); err != nil {

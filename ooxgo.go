@@ -302,6 +302,7 @@ type extraOPCContentType struct {
 }
 
 // ContainerLimits 配置OPC容器、嵌套深度与流式输入读取的安全上限，零值使用默认防崩溃安全值，负值表示不限
+// MaxEntries限制容器最大条目总数，MaxPartBytes/MaxTotalBytes/MaxStreamPartBytes/MaxRelsBytes分别限制单部件、整包累计、流式单部件与关系部件解压字节上限，MaxReaderMemoryBytes与MaxReaderTotalBytes限制OpenReader流式打开的内存暂存与总输入上限，MaxDepth限制XML、MCE与递归结构最大嵌套深度
 type ContainerLimits struct {
 	MaxEntries           int
 	MaxPartBytes         int64
@@ -452,8 +453,6 @@ type Reader struct {
 	sceneCacheMu     sync.Mutex
 	sceneCache       []readerSceneCacheEntry
 	sceneFlights     map[int]*readerSceneFlight
-	sceneOutlineMu   sync.Mutex
-	sceneOutlined    map[*PageScene]bool
 	mu               sync.Mutex
 	closed           bool
 	activeReads      int
@@ -667,8 +666,8 @@ func WithShowComments(show bool) ReaderOption {
 	}
 }
 
-// WithContainerLimits 配置打开OOXML文档时的OPC容器与流式输入安全上限（零值使用默认安全值，负值表示不限）
-// 入参: limits 容器与流式读取限额配置
+// WithContainerLimits 配置打开OOXML文档时的OPC容器、嵌套深度与流式输入安全上限（零值使用默认安全值，负值表示不限）
+// 入参: limits 容器、嵌套深度与流式读取限额配置
 // 返回: ReaderOption 阅读器配置项
 func WithContainerLimits(limits ContainerLimits) ReaderOption {
 	return func(c *readerConfig) {
@@ -702,7 +701,7 @@ func WithSceneOutlineMode(mode SceneOutlineMode) ReaderOption {
 	}
 }
 
-// WithZeroCopyReadOnly 配置是否启用只读零拷贝模式，启用后PageScene、Workbook()与WordDocument()均进入只读零拷贝模式，调用方不得修改返回对象且不适用于编辑写回
+// WithZeroCopyReadOnly 配置是否启用只读零拷贝模式，启用后PageScene()、Workbook()与Word()均进入只读零拷贝模式，调用方不得修改返回对象且不适用于编辑写回
 // 入参: enable 是否启用只读零拷贝模式
 // 返回: ReaderOption 阅读器配置项
 func WithZeroCopyReadOnly(enable bool) ReaderOption {
@@ -1123,9 +1122,9 @@ func DetectFormatContext(ctx context.Context, r io.ReaderAt, size int64, limits 
 	return format, false, nil
 }
 
-// DetectFormatBytes 探测字节切片是否为MS-OFFCRYPTO加密包或DOCX/XLSX/PPTX未加密OPC文档
+// DetectFormatBytes 探测字节切片是否为MS-OFFCRYPTO加密包、IRM保护文档或DOCX/XLSX/PPTX未加密OPC文档
 // 入参: data 文档原始字节切片, limits 可选容器安全限额配置
-// 返回: string 识别到的文档格式标识, bool 是否为加密文档, error 探测或格式错误
+// 返回: string 识别到的文档格式标识, bool 是否为加密文档, error 探测、IRM或格式错误
 func DetectFormatBytes(data []byte, limits ...ContainerLimits) (string, bool, error) {
 	return DetectFormatBytesContext(context.Background(), data, limits...)
 }
@@ -4278,25 +4277,7 @@ func (r *Reader) sheetPageRangesWithFonts(ctx context.Context, fonts *fontCatalo
 	return out, nil
 }
 
-// ensureSceneOutlines 并发安全地为只读共享PageScene一次性生成字形1-EM矢量轮廓与预解码位图字节
-// 入参: scene 目标页面场景指针
-func (r *Reader) ensureSceneOutlines(scene *PageScene) {
-	if scene == nil {
-		return
-	}
-	r.sceneOutlineMu.Lock()
-	defer r.sceneOutlineMu.Unlock()
-	if r.sceneOutlined[scene] {
-		return
-	}
-	materializeSceneElementsOutlines(scene.Elements)
-	if r.sceneOutlined == nil {
-		r.sceneOutlined = make(map[*PageScene]bool)
-	}
-	r.sceneOutlined[scene] = true
-}
-
-// buildPageSceneForFlight 在单飞领头协程内构建单页场景、按需预生成只读共享轮廓并原子写入有界LRU缓存
+// buildPageSceneForFlight 在单飞领头协程内构建单页场景、按需安全物化只读轮廓并原子写入有界LRU缓存
 // 入参: ctx 取消上下文, index 零基页面索引, fl 当前页单飞同步句柄
 // 返回: *PageScene 页面场景指针, error 构建或取消错误
 func (r *Reader) buildPageSceneForFlight(ctx context.Context, index int, fl *readerSceneFlight) (*PageScene, error) {
@@ -4305,14 +4286,19 @@ func (r *Reader) buildPageSceneForFlight(ctx context.Context, index int, fl *rea
 		if !completed {
 			r.sceneCacheMu.Lock()
 			delete(r.sceneFlights, index)
-			fl.err = errors.New("ooxgo: panic while building page scene")
+			fl.err = errors.New("panic while building page scene")
 			close(fl.done)
 			r.sceneCacheMu.Unlock()
 		}
 	}()
 	scene, err := r.provider.pageScene(ctx, index, r.fonts)
 	if err == nil && scene != nil && r.zeroCopyReadOnly && r.sceneOutlineMode != SceneOutlineSkip {
-		r.ensureSceneOutlines(scene)
+		switch r.provider.(type) {
+		case *xlsxProvider, *pptxProvider:
+			materializeSceneElementsOutlines(scene.Elements)
+		default:
+			scene = clonePageSceneForPublic(scene, true, true, nil)
+		}
 	}
 	r.sceneCacheMu.Lock()
 	delete(r.sceneFlights, index)
@@ -4526,10 +4512,6 @@ func (r *Reader) Close() error {
 	clear(r.sceneFlights)
 	r.sceneFlights = nil
 	r.sceneCacheMu.Unlock()
-	r.sceneOutlineMu.Lock()
-	clear(r.sceneOutlined)
-	r.sceneOutlined = nil
-	r.sceneOutlineMu.Unlock()
 	var firstErr error
 	if prov != nil {
 		if err := prov.close(); err != nil {
@@ -4563,9 +4545,9 @@ func (r *Reader) propertiesLocked() (DocumentProperties, error) {
 	return r.pkg.propertiesStrict()
 }
 
-// wordLocked 在调用方已持有活跃读计数的前提下解析并返回WordDocument深拷贝副本，避免嵌套acquireRead被并发Close截断
+// wordLocked 在调用方已持有活跃读计数的前提下解析并返回WordDocument（启用WithZeroCopyReadOnly时返回零拷贝只读浅壳，常规模式返回深拷贝副本），避免嵌套acquireRead被并发Close截断
 // 入参: ctx 取消上下文
-// 返回: *WordDocument 文档副本指针, error 解析或取消错误
+// 返回: *WordDocument 文档副本或只读零拷贝壳指针, error 解析或取消错误
 func (r *Reader) wordLocked(ctx context.Context) (*WordDocument, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -4588,13 +4570,30 @@ func (r *Reader) wordLocked(ctx context.Context) (*WordDocument, error) {
 		return nil, err
 	}
 	prov.ensureFontsRegistered(r.fonts)
-	cloned := docxCloneDocument(doc)
 	prov.mu.Lock()
 	cachedBMs := prov.bookmarksCache
 	snapPkg := prov.detachedPkg
 	prov.mu.Unlock()
+	if r.zeroCopyReadOnly {
+		shallow := *doc
+		if len(doc.Bookmarks) > 0 {
+			shallow.Bookmarks = append([]WordBookmark(nil), doc.Bookmarks...)
+			if len(cachedBMs) > 0 && len(shallow.Bookmarks) == len(cachedBMs) {
+				for i := range shallow.Bookmarks {
+					shallow.Bookmarks[i].Page = cachedBMs[i].Page
+					shallow.Bookmarks[i].Top = cachedBMs[i].Top
+					shallow.Bookmarks[i].Left = cachedBMs[i].Left
+				}
+			}
+		}
+		if len(doc.Comments) > 0 {
+			shallow.Comments = append([]WordComment(nil), doc.Comments...)
+		}
+		return &shallow, nil
+	}
+	cloned := docxCloneDocument(doc)
 	if snapPkg == nil && prov.pkg != nil {
-		if built := docxSnapshotOPCPackage(prov.pkg); built != nil {
+		if built := opcSnapshotPackage(prov.pkg); built != nil {
 			prov.mu.Lock()
 			if !prov.closed && prov.detachedPkg == nil {
 				prov.detachedPkg = built

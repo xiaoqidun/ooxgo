@@ -213,14 +213,14 @@ type SVGOptions struct {
 // Renderer 提供复用文档阅读器或内存页面场景、字体目录与图像解码缓存的高性能多页渲染器
 // 实例需单Goroutine顺序使用，多核并行渲染请调用Fork克隆共享缓存的工作视图
 type Renderer struct {
-	reader       *Reader
-	scenes       []*PageScene
-	opts         RenderOptions
-	fonts        *fontCatalog
-	imgCache     *renderImageCache
-	sceneCache   *compiledSceneLRU
-	flowCache    *htmlFlowSnapshotCache
-	pngEncoder   *gfxgo.PNGEncoder
+	reader         *Reader
+	scenes         []*PageScene
+	opts           RenderOptions
+	fonts          *fontCatalog
+	imgCache       *renderImageCache
+	sceneCache     *compiledSceneLRU
+	flowCache      *htmlFlowSnapshotCache
+	pngEncoder     *gfxgo.PNGEncoder
 	sharedPNGEnc   *rendererPNGEncoderBox
 	sceneFontBlobs map[sceneBlobRef][]byte
 	mu             sync.Mutex
@@ -451,6 +451,12 @@ type svgFaceColorKey struct {
 	italic bool
 }
 
+// svgGlyphColorKey 唯一标识按字体面与字形编号缓存的单字形彩色载荷检测键
+type svgGlyphColorKey struct {
+	face *basefont.Face
+	gid  uint16
+}
+
 // svgSceneWriter 维护单页矢量SVG序列化过程中的上下文、定义区、元素正文、共享图像缓存、诊断回调、去重编号与组递归深度状态
 type svgSceneWriter struct {
 	ctx              context.Context
@@ -478,6 +484,7 @@ type svgSceneWriter struct {
 	lastDecodeWarned bool
 	fontFamCache     map[svgFontFamKey]string
 	faceColorCache   map[svgFaceColorKey]bool
+	glyphColorCache  map[svgGlyphColorKey]bool
 }
 
 // PatternBits 查询ECMA-376 DrawingML预置图案的8x8标准像素位掩码（兼容大小写与首尾空白）
@@ -11769,6 +11776,51 @@ func (w *svgSceneWriter) faceHasColorTable(t *SceneText) bool {
 	return has
 }
 
+// faceHasColorGlyph 逐字形缓存检测指定字体面与字形编号是否真正命中COLR彩色图层或CBDT/sbix/SVG彩色字形载荷
+// 入参: face 目标字体面, gid 字形编号, ppem 目标位图字号像素
+// 返回: bool 该字形是否真正具备彩色字形载荷
+func (w *svgSceneWriter) faceHasColorGlyph(face *basefont.Face, gid uint16, ppem int) bool {
+	if face == nil || gid == 0 || !face.HasColorTable() {
+		return false
+	}
+	k := svgGlyphColorKey{face: face, gid: gid}
+	if w.glyphColorCache != nil {
+		if v, ok := w.glyphColorCache[k]; ok {
+			return v
+		}
+	} else {
+		w.glyphColorCache = make(map[svgGlyphColorKey]bool, 32)
+	}
+	has := false
+	if layers, ok := face.ColorGlyphLayers(gid); ok && len(layers) > 0 {
+		has = true
+	} else {
+		var maxPx, maxMem int64
+		if w.opts.Limits != nil && (w.opts.Limits.MaxPixels != 0 || w.opts.Limits.MaxMemoryBytes != 0) {
+			if w.opts.Limits.MaxPixels > 0 {
+				maxPx = w.opts.Limits.MaxPixels
+			} else {
+				maxPx = -1
+			}
+			if w.opts.Limits.MaxMemoryBytes > 0 {
+				maxMem = w.opts.Limits.MaxMemoryBytes
+			} else {
+				maxMem = -1
+			}
+		}
+		if data, _, _, ok := face.ColorGlyphBitmapWithMetricsContext(w.ctx, gid, ppem, maxPx, maxMem); ok && len(data) > 0 {
+			has = true
+		}
+		if w.ctxErr == nil && w.ctx != nil {
+			w.ctxErr = w.ctx.Err()
+		}
+	}
+	if w.ctx == nil || w.ctx.Err() == nil {
+		w.glyphColorCache[k] = has
+	}
+	return has
+}
+
 // writeEscaped 将文本按XML 1.0安全规则转义并剔除非法控制字符与无效码点后批量写入目标缓冲
 // 入参: dst 目标字节缓冲区, s 原始文本字符串
 func (w *svgSceneWriter) writeEscaped(dst *bytes.Buffer, s string) {
@@ -13917,6 +13969,10 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 		}
 	}
 	if !w.opts.TextAsPath && !hasColorGlyph {
+		ppem := max(16, int(math.Round(size*2.0)))
+		if w.fallbackDPI > 0 {
+			ppem = max(16, int(math.Round(size*w.fallbackDPI/72.0)))
+		}
 		if len(t.Glyphs) > 0 {
 			var gfr glyphFaceResolver
 			gfrInit := false
@@ -13924,30 +13980,57 @@ func (w *svgSceneWriter) writeText(t *SceneText) {
 				g := &t.Glyphs[i]
 				face := g.face
 				gid := g.GID
-				if face == nil {
+				if face == nil || gid == 0 || len(g.VariationCoords) > 0 {
 					if !gfrInit {
 						gfr = glyphFaceResolver{fonts: w.fonts, imgCache: w.imgCache}
 						gfrInit = true
 					}
 					face, gid = resolveSceneGlyphFaceAndGIDFast(g, t, &gfr)
 				}
-				if face != nil && gid != 0 && face.HasColorTable() {
+				if w.faceHasColorGlyph(face, gid, ppem) {
 					hasColorGlyph = true
+					break
+				}
+				if w.ctxErr != nil {
 					break
 				}
 			}
 		} else if t.Text != "" && w.fonts != nil && (w.faceHasColorTable(t) || svgTextMayContainColorEmoji(t.Text)) {
+			needShapeCheck := false
 			for _, r := range t.Text {
-				if rf, rgid := w.fonts.resolveGlyphWithWeight(t.FontFamily, t.Weight, t.Bold, t.Italic, r); rf != nil && rgid != 0 && rf.HasColorTable() {
-					hasColorGlyph = true
+				if r == '\u200D' || isVariationSelectorRune(r) || isEmojiRegionalIndicator(r) {
+					needShapeCheck = true
 					break
+				}
+			}
+			if needShapeCheck {
+				pgs, _ := w.fonts.measureRunesWithOpenTypeOpts(t.FontFamily, t.Weight, t.Bold, t.Italic, size, t.Text, false, t.OpenType, t.Lang, false)
+				for i := range pgs {
+					pg := &pgs[i]
+					if (pg.Color != nil && (len(pg.Color.ColorLayers) > 0 || len(pg.Color.BitmapData) > 0)) || w.faceHasColorGlyph(pg.Face, pg.GID, ppem) {
+						hasColorGlyph = true
+						break
+					}
+					if w.ctxErr != nil {
+						break
+					}
+				}
+			} else {
+				for _, r := range t.Text {
+					if rf, rgid := w.fonts.resolveGlyphWithWeight(t.FontFamily, t.Weight, t.Bold, t.Italic, r); w.faceHasColorGlyph(rf, rgid, ppem) {
+						hasColorGlyph = true
+						break
+					}
+					if w.ctxErr != nil {
+						break
+					}
 				}
 			}
 		}
 	}
 	if w.opts.TextAsPath || hasColorGlyph || t.Emboss || t.Imprint || (t.Text == "" && len(t.Glyphs) > 0) {
 		w.writeTextAsPaths(t, size, baseY)
-	} else if t.Text != "" {
+	} else if t.Text != "" && w.ctxErr == nil {
 		useCustomFill := t.Fill != nil && t.Fill.Kind != ScenePaintNone
 		fillAttr := ""
 		fillOp := float64(t.Color.A)

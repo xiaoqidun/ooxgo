@@ -1159,38 +1159,6 @@ func htmlRenderPageSVGFragmentInto(dst *bytes.Buffer, sw *svgSceneWriter, page *
 	return nil
 }
 
-// htmlRenderPageSVGFragmentWithRemap 使用共享defs去重池与可选选页链接重映射表将单页PageScene渲染为内联SVG字符串并杜绝双层重复超链接
-// 入参: ctx 取消上下文, page 页面场景, pageSeq 页面顺序编号, pageRemap 可选原始页码到新页码重映射表, opts HTML导出选项, fonts 字体目录, warn 诊断回调, enc PNG编码器, imgCache 图像缓存, sharedPool 跨页共享defs池
-// 返回: string 内联SVG字符串, error 渲染错误
-func htmlRenderPageSVGFragmentWithRemap(ctx context.Context, page *PageScene, pageSeq int, pageRemap map[int]int, opts HTMLOptions, fonts *fontCatalog, warn WarningFunc, enc *gfxgo.PNGEncoder, imgCache *renderImageCache, sharedPool *svgSharedResourcePool) (string, error) {
-	prec := defaultSVGPrecision
-	if opts.SVGOptions.Precision != nil {
-		if *opts.SVGOptions.Precision < 0 || *opts.SVGOptions.Precision > 12 {
-			return "", fmt.Errorf("%w: invalid SVG precision %d", ErrInvalidArgument, *opts.SVGOptions.Precision)
-		}
-		prec = *opts.SVGOptions.Precision
-	}
-	sw := &svgSceneWriter{
-		ctx:             ctx,
-		prec:            prec,
-		opts:            opts.SVGOptions,
-		fonts:           fonts,
-		imgCache:        imgCache,
-		pngEnc:          enc,
-		fallbackDPI:     opts.SVGOptions.FallbackDPI,
-		warning:         warn,
-		sharedPool:      sharedPool,
-		emitAnchors:     opts.Mode == HTMLModeSlides,
-		skipTextLinks:   opts.SVGOptions.TextAsPath,
-		htmlTargetBlank: true,
-	}
-	var out bytes.Buffer
-	if err := htmlRenderPageSVGFragmentInto(&out, sw, page, pageSeq, pageRemap, opts); err != nil {
-		return "", err
-	}
-	return out.String(), nil
-}
-
 // htmlAppendSelectableTextOverlay 在TextAsPath启用时叠加透明可选SVG文本层，完整遵循组变换、裁剪栈、竖排、水平缩放与文本超链接
 // 入参: dst SVG体缓冲, elems 场景元素列表, sw SVG写入辅助器
 func htmlAppendSelectableTextOverlay(dst *bytes.Buffer, elems []SceneElement, sw *svgSceneWriter) {

@@ -429,8 +429,6 @@ type xlsxStyleBuilder struct {
 	borderIndex       map[xlsxBorderKey]int
 	xfs               []xlsxXfKey
 	xfIndex           map[xlsxXfKey]int
-	ptrCache          map[*CellStyle]int
-	ptrCacheCB        map[*CellStyle]int
 	dxfs              []ConditionalFormatStyle
 	dxfIndex          map[string]int
 	hasCheckbox       bool
@@ -474,7 +472,7 @@ type xlsxPivotCacheWriteRef struct {
 	rid     string
 }
 
-// xlsxWorkbookWriteMeta 封装workbook.xml写出所需的计算属性、代码名、视图、自定义视图、透视缓存、外部链接、工作表ID与切片器时间线缓存元数据
+// xlsxWorkbookWriteMeta 封装workbook.xml写出所需的计算属性、代码名、视图、自定义视图、透视缓存、外部链接、工作表ID与切片器日程表缓存元数据
 type xlsxWorkbookWriteMeta struct {
 	calcProps         *WorkbookCalcProperties
 	codeName          string
@@ -719,8 +717,6 @@ func xlsxNewStyleBuilder(normalFamily, normalScheme string, normalSizePt float64
 		fillIndex:     make(map[string]int),
 		borderIndex:   make(map[xlsxBorderKey]int),
 		xfIndex:       make(map[xlsxXfKey]int),
-		ptrCache:      make(map[*CellStyle]int, 32),
-		ptrCacheCB:    make(map[*CellStyle]int, 8),
 		dxfIndex:      make(map[string]int),
 		checkboxBagID: 1,
 	}
@@ -1147,16 +1143,272 @@ func xlsxRasterizeSVGFallbackPNG(svgData []byte, widthPt, heightPt float64) []by
 	return out.Bytes()
 }
 
-// xlsxBuildSheetViewsXML 将Office 365协作视图切片序列化为xl/sheetViews/sheetView*.xml字节
-// 入参: views 协作视图切片
-// 返回: []byte 标准协作视图XML字节切片
-func xlsxBuildSheetViewsXML(views []SheetCollabView) []byte {
+// xlsxRawXMLHasRootLocal 用XML扫描器检查原始片段首个元素节点的本地名是否匹配目标标签（支持任意命名空间前缀）
+// 入参: raw 原始XML片段字节切片, local 目标元素本地名
+// 返回: bool 首元素节点本地名是否匹配
+func xlsxRawXMLHasRootLocal(raw []byte, local string) bool {
+	if len(raw) == 0 || local == "" {
+		return false
+	}
+	sc := acquireXMLScanner(raw)
+	defer releaseXMLScanner(sc)
+	for sc.next() {
+		if sc.kind == xmlStart || sc.kind == xmlSelfClose {
+			return sc.isLocal(local)
+		}
+	}
+	return false
+}
+
+// xlsxEnsureNamedSheetViewRawNS 为带自定义前缀却缺少xmlns声明的协作命名视图原始XML补齐标准namedSheetViews命名空间绑定
+// 入参: raw 原始协作命名视图XML片段
+// 返回: []byte 命名空间绑定完备的XML片段
+func xlsxEnsureNamedSheetViewRawNS(raw []byte) []byte {
+	sc := acquireXMLScanner(raw)
+	defer releaseXMLScanner(sc)
+	for sc.next() {
+		if sc.kind == xmlStart || sc.kind == xmlSelfClose {
+			pfx := string(sc.prefix())
+			if pfx == "" || sc.namespaceURI() != "" {
+				return raw
+			}
+			inQ := byte(0)
+			gt := -1
+			for i := sc.tagStart + 1; i < len(raw); i++ {
+				ch := raw[i]
+				if inQ != 0 {
+					if ch == inQ {
+						inQ = 0
+					}
+					continue
+				}
+				if ch == '"' || ch == '\'' {
+					inQ = ch
+					continue
+				}
+				if ch == '>' {
+					gt = i
+					break
+				}
+			}
+			if gt <= sc.tagStart {
+				return raw
+			}
+			ins := gt
+			if raw[gt-1] == '/' {
+				ins = gt - 1
+			}
+			var out []byte
+			out = append(out, raw[:ins]...)
+			out = append(out, ` xmlns:`...)
+			out = append(out, pfx...)
+			out = append(out, `="`+xlsxNSSheetViews+`"`...)
+			out = append(out, raw[ins:]...)
+			return out
+		}
+	}
+	return raw
+}
+
+// xlsxAppendFilterColumnBodyXML 将单列筛选条件子元素按可选命名空间前缀序列化为XML字节切片
+// 入参: buf 目标字节缓冲, fc 单列筛选条件, pfx 子元素命名空间前缀（空或"x:"）, sb 样式构建器, srcDxfs 源工作簿原始dxf切片
+// 返回: []byte 追加列筛选条件体后的字节切片
+func xlsxAppendFilterColumnBodyXML(buf []byte, fc SheetFilterColumn, pfx string, sb *xlsxStyleBuilder, srcDxfs []ConditionalFormatStyle) []byte {
+	hasFilters := fc.Blank || len(fc.Values) > 0 || len(fc.DateGroups) > 0
+	if hasFilters {
+		buf = append(buf, '<')
+		buf = append(buf, pfx...)
+		buf = append(buf, "filters"...)
+		if fc.Blank {
+			buf = append(buf, ` blank="1"`...)
+		}
+		if len(fc.Values) == 0 && len(fc.DateGroups) == 0 {
+			buf = append(buf, `/>`...)
+			return buf
+		}
+		buf = append(buf, '>')
+		for _, v := range fc.Values {
+			buf = append(buf, '<')
+			buf = append(buf, pfx...)
+			buf = append(buf, `filter val="`...)
+			buf = xlsxAppendXStringXML(buf, v)
+			buf = append(buf, `"/>`...)
+		}
+		for _, dg := range fc.DateGroups {
+			buf = append(buf, '<')
+			buf = append(buf, pfx...)
+			buf = append(buf, "dateGroupItem"...)
+			if dg.Year > 0 {
+				buf = append(buf, ` year="`...)
+				buf = strconv.AppendInt(buf, int64(dg.Year), 10)
+				buf = append(buf, '"')
+			}
+			if dg.Month > 0 {
+				buf = append(buf, ` month="`...)
+				buf = strconv.AppendInt(buf, int64(dg.Month), 10)
+				buf = append(buf, '"')
+			}
+			if dg.Day > 0 {
+				buf = append(buf, ` day="`...)
+				buf = strconv.AppendInt(buf, int64(dg.Day), 10)
+				buf = append(buf, '"')
+			}
+			if dg.Hour > 0 {
+				buf = append(buf, ` hour="`...)
+				buf = strconv.AppendInt(buf, int64(dg.Hour), 10)
+				buf = append(buf, '"')
+			}
+			if dg.Minute > 0 {
+				buf = append(buf, ` minute="`...)
+				buf = strconv.AppendInt(buf, int64(dg.Minute), 10)
+				buf = append(buf, '"')
+			}
+			if dg.Second > 0 {
+				buf = append(buf, ` second="`...)
+				buf = strconv.AppendInt(buf, int64(dg.Second), 10)
+				buf = append(buf, '"')
+			}
+			grp := dg.DateTimeGrouping
+			if grp == "" {
+				grp = "day"
+			}
+			buf = append(buf, ` dateTimeGrouping="`...)
+			buf = appendXMLEscaped(buf, grp)
+			buf = append(buf, `"/>`...)
+		}
+		buf = append(buf, "</"...)
+		buf = append(buf, pfx...)
+		return append(buf, "filters>"...)
+	}
+	if len(fc.CustomFilters) > 0 {
+		buf = append(buf, '<')
+		buf = append(buf, pfx...)
+		buf = append(buf, "customFilters"...)
+		if fc.CustomAnd {
+			buf = append(buf, ` and="1"`...)
+		}
+		buf = append(buf, '>')
+		for _, cf := range fc.CustomFilters {
+			buf = append(buf, '<')
+			buf = append(buf, pfx...)
+			buf = append(buf, "customFilter"...)
+			if cf.Operator != "" && !strings.EqualFold(cf.Operator, "equal") {
+				buf = append(buf, ` operator="`...)
+				buf = appendXMLEscaped(buf, cf.Operator)
+				buf = append(buf, '"')
+			}
+			buf = append(buf, ` val="`...)
+			buf = xlsxAppendXStringXML(buf, cf.Value)
+			buf = append(buf, `"/>`...)
+		}
+		buf = append(buf, "</"...)
+		buf = append(buf, pfx...)
+		return append(buf, "customFilters>"...)
+	}
+	if fc.Top10 != nil {
+		t := fc.Top10
+		buf = append(buf, '<')
+		buf = append(buf, pfx...)
+		buf = append(buf, "top10"...)
+		if !t.Top {
+			buf = append(buf, ` top="0"`...)
+		}
+		if t.Percent {
+			buf = append(buf, ` percent="1"`...)
+		}
+		tVal := t.Value
+		if math.IsNaN(tVal) || math.IsInf(tVal, 0) {
+			tVal = 10
+		}
+		buf = append(buf, ` val="`...)
+		buf = append(buf, xlsxFormatFloatTrim(tVal, 4)...)
+		buf = append(buf, '"')
+		if t.FilterValue != 0 && !math.IsNaN(t.FilterValue) && !math.IsInf(t.FilterValue, 0) {
+			buf = append(buf, ` filterVal="`...)
+			buf = append(buf, xlsxFormatFloatTrim(t.FilterValue, 6)...)
+			buf = append(buf, '"')
+		}
+		return append(buf, `/>`...)
+	}
+	if fc.DynamicFilter != nil {
+		df := fc.DynamicFilter
+		buf = append(buf, '<')
+		buf = append(buf, pfx...)
+		buf = append(buf, `dynamicFilter type="`...)
+		buf = appendXMLEscaped(buf, df.Type)
+		buf = append(buf, '"')
+		if df.HasValue && !math.IsNaN(df.Value) && !math.IsInf(df.Value, 0) {
+			buf = append(buf, ` val="`...)
+			buf = append(buf, xlsxFormatFloatTrim(df.Value, 6)...)
+			buf = append(buf, '"')
+		}
+		if df.HasMax && !math.IsNaN(df.MaxValue) && !math.IsInf(df.MaxValue, 0) {
+			buf = append(buf, ` maxVal="`...)
+			buf = append(buf, xlsxFormatFloatTrim(df.MaxValue, 6)...)
+			buf = append(buf, '"')
+		}
+		if df.ValueISO != "" {
+			buf = append(buf, ` valIso="`...)
+			buf = appendXMLEscaped(buf, df.ValueISO)
+			buf = append(buf, '"')
+		}
+		if df.MaxISO != "" {
+			buf = append(buf, ` maxValIso="`...)
+			buf = appendXMLEscaped(buf, df.MaxISO)
+			buf = append(buf, '"')
+		}
+		return append(buf, `/>`...)
+	}
+	if fc.ColorFilter != nil {
+		cf := fc.ColorFilter
+		buf = append(buf, '<')
+		buf = append(buf, pfx...)
+		buf = append(buf, "colorFilter"...)
+		if mapped, ok := xlsxRemapDXFID(sb, srcDxfs, cf.HasDXFID || cf.DXFID > 0, cf.DXFID); ok {
+			buf = append(buf, ` dxfId="`...)
+			buf = strconv.AppendInt(buf, int64(mapped), 10)
+			buf = append(buf, '"')
+		} else if cf.Color != nil && sb != nil {
+			var dxf ConditionalFormatStyle
+			cCopy := *cf.Color
+			if cf.CellColor {
+				dxf.FillColor = &cCopy
+			} else {
+				dxf.FontColor = &cCopy
+			}
+			dxfID := sb.addDXF(dxf)
+			buf = append(buf, ` dxfId="`...)
+			buf = strconv.AppendInt(buf, int64(dxfID), 10)
+			buf = append(buf, '"')
+		}
+		if !cf.CellColor {
+			buf = append(buf, ` cellColor="0"`...)
+		}
+		return append(buf, `/>`...)
+	}
+	if fc.IconFilter != nil {
+		ic := fc.IconFilter
+		buf = append(buf, '<')
+		buf = append(buf, pfx...)
+		buf = append(buf, `iconFilter iconSet="`...)
+		buf = appendXMLEscaped(buf, ic.IconSet)
+		buf = append(buf, `" iconId="`...)
+		buf = strconv.AppendInt(buf, int64(ic.IconID), 10)
+		return append(buf, `"/>`...)
+	}
+	return buf
+}
+
+// xlsxBuildNamedSheetViewsXML 将Office 365协作命名视图切片按[MS-XLSX] namedSheetViews规范序列化为xl/namedSheetViews/namedSheetView*.xml字节
+// 入参: views 协作命名视图切片
+// 返回: []byte 标准协作命名视图XML字节切片
+func xlsxBuildNamedSheetViewsXML(views []SheetCollabView) []byte {
 	var buf []byte
 	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`...)
-	buf = append(buf, `<sheetViews xmlns="`+xlsxNSSheetViews+`">`...)
+	buf = append(buf, `<namedSheetViews xmlns="`+xlsxNSSheetViews+`" xmlns:x="`+xlsxNSMain+`">`...)
 	for i, cv := range views {
-		if len(cv.RawXML) > 0 && bytes.Contains(cv.RawXML, []byte("<sheetView")) {
-			buf = append(buf, cv.RawXML...)
+		if xlsxRawXMLHasRootLocal(cv.RawXML, "namedSheetView") {
+			buf = append(buf, xlsxEnsureNamedSheetViewRawNS(cv.RawXML)...)
 			continue
 		}
 		id := cv.ID
@@ -1167,24 +1419,129 @@ func xlsxBuildSheetViewsXML(views []SheetCollabView) []byte {
 		if name == "" {
 			name = "View " + strconv.Itoa(i+1)
 		}
-		buf = append(buf, `<sheetView id="`...)
-		buf = appendXMLEscaped(buf, id)
-		buf = append(buf, `" name="`...)
+		af := cv.AutoFilter
+		ss := cv.SortState
+		if ss == nil && af != nil {
+			ss = af.SortState
+		}
+		filterRef := ""
+		if af != nil && strings.TrimSpace(af.Ref) != "" {
+			filterRef = strings.TrimSpace(af.Ref)
+		} else if ss != nil && strings.TrimSpace(ss.Ref) != "" {
+			filterRef = strings.TrimSpace(ss.Ref)
+		}
+		var validSort []SheetSortCondition
+		if ss != nil {
+			for _, sc := range ss.Conditions {
+				if strings.TrimSpace(sc.Ref) != "" {
+					validSort = append(validSort, sc)
+				}
+			}
+		}
+		hasFilterCols := af != nil && len(af.FilterColumns) > 0
+		hasSort := len(validSort) > 0
+		hasNsvFilter := filterRef != "" || hasFilterCols || hasSort
+		buf = append(buf, `<namedSheetView name="`...)
 		buf = appendXMLEscaped(buf, name)
-		if cv.AutoFilter == nil && cv.SortState == nil {
+		buf = append(buf, `" id="`...)
+		buf = appendXMLEscaped(buf, id)
+		if !hasNsvFilter {
 			buf = append(buf, `"/>`...)
 			continue
 		}
-		buf = append(buf, `">`...)
-		if cv.AutoFilter != nil && cv.AutoFilter.Ref != "" {
-			buf = xlsxAppendAutoFilterXML(buf, cv.AutoFilter, nil, nil)
+		buf = append(buf, `"><nsvFilter filterId="{31000000-0000-0000-0000-`...)
+		buf = append(buf, xlsxFormatPad12(i+1)...)
+		buf = append(buf, `}"`...)
+		if filterRef != "" {
+			buf = append(buf, ` ref="`...)
+			buf = appendXMLEscaped(buf, filterRef)
+			buf = append(buf, '"')
 		}
-		if cv.SortState != nil && (cv.SortState.Ref != "" || len(cv.SortState.Conditions) > 0) {
-			buf = xlsxAppendSortStateXML(buf, cv.SortState, nil, nil)
+		buf = append(buf, ` tableId="0"`...)
+		if !hasFilterCols && !hasSort {
+			buf = append(buf, `/></namedSheetView>`...)
+			continue
 		}
-		buf = append(buf, `</sheetView>`...)
+		buf = append(buf, '>')
+		if hasFilterCols {
+			for _, fc := range af.FilterColumns {
+				cid := max(0, fc.ColID)
+				buf = append(buf, `<columnFilter colId="`...)
+				buf = strconv.AppendInt(buf, int64(cid), 10)
+				buf = append(buf, `"><filter colId="`...)
+				buf = strconv.AppendInt(buf, int64(cid), 10)
+				buf = append(buf, '"')
+				if fc.HiddenButton {
+					buf = append(buf, ` hiddenButton="1"`...)
+				}
+				if fc.ShowButton != nil && !*fc.ShowButton {
+					buf = append(buf, ` showButton="0"`...)
+				}
+				hasChild := fc.Blank || len(fc.Values) > 0 || len(fc.DateGroups) > 0 || len(fc.CustomFilters) > 0 || fc.Top10 != nil || fc.DynamicFilter != nil || fc.ColorFilter != nil || fc.IconFilter != nil
+				if !hasChild {
+					buf = append(buf, `/></columnFilter>`...)
+					continue
+				}
+				buf = append(buf, '>')
+				buf = xlsxAppendFilterColumnBodyXML(buf, fc, "x:", nil, nil)
+				buf = append(buf, `</filter></columnFilter>`...)
+			}
+		}
+		if hasSort {
+			buf = append(buf, `<sortRules`...)
+			if ss.SortMethod != "" && !strings.EqualFold(ss.SortMethod, "none") {
+				buf = append(buf, ` sortMethod="`...)
+				buf = appendXMLEscaped(buf, ss.SortMethod)
+				buf = append(buf, '"')
+			}
+			if ss.CaseSensitive {
+				buf = append(buf, ` caseSensitive="1"`...)
+			}
+			buf = append(buf, '>')
+			baseCol := 0
+			if filterRef != "" {
+				if br, ok := xlsxParseRangeRef(filterRef); ok {
+					baseCol = br.StartCol
+				}
+			}
+			for si, sc := range validSort {
+				colID := si
+				if sr, ok := xlsxParseRangeRef(strings.TrimSpace(sc.Ref)); ok && sr.StartCol >= baseCol {
+					colID = sr.StartCol - baseCol
+				}
+				buf = append(buf, `<sortRule colId="`...)
+				buf = strconv.AppendInt(buf, int64(colID), 10)
+				buf = append(buf, `"><sortCondition`...)
+				if sc.Descending {
+					buf = append(buf, ` descending="1"`...)
+				}
+				if sc.SortBy != "" && !strings.EqualFold(sc.SortBy, "value") {
+					buf = append(buf, ` sortBy="`...)
+					buf = appendXMLEscaped(buf, sc.SortBy)
+					buf = append(buf, '"')
+				}
+				buf = append(buf, ` ref="`...)
+				buf = appendXMLEscaped(buf, strings.TrimSpace(sc.Ref))
+				buf = append(buf, '"')
+				if sc.CustomList != "" {
+					buf = append(buf, ` customList="`...)
+					buf = xlsxAppendXStringXML(buf, sc.CustomList)
+					buf = append(buf, '"')
+				}
+				if sc.IconSet != "" {
+					buf = append(buf, ` iconSet="`...)
+					buf = appendXMLEscaped(buf, sc.IconSet)
+					buf = append(buf, `" iconId="`...)
+					buf = strconv.AppendInt(buf, int64(sc.IconID), 10)
+					buf = append(buf, '"')
+				}
+				buf = append(buf, `/></sortRule>`...)
+			}
+			buf = append(buf, `</sortRules>`...)
+		}
+		buf = append(buf, `</nsvFilter></namedSheetView>`...)
 	}
-	buf = append(buf, `</sheetViews>`...)
+	buf = append(buf, `</namedSheetViews>`...)
 	return buf
 }
 
@@ -2040,7 +2397,7 @@ func xlsxAppendDataValidationsXML(buf []byte, dvs []DataValidation) []byte {
 	return append(buf, `</dataValidations>`...)
 }
 
-// xlsxAppendSortStateXML 将自动筛选或超级表的排序状态序列化为标准<sortState>节点并重映射dxfId
+// xlsxAppendSortStateXML 将自动筛选或结构化表格的排序状态序列化为标准<sortState>节点并重映射dxfId
 // 入参: buf 目标字节缓冲, ss 排序状态指针, sb 样式构建器, srcDxfs 源工作簿原始dxf切片
 // 返回: []byte 追加排序状态XML后的字节切片
 func xlsxAppendSortStateXML(buf []byte, ss *SheetSortState, sb *xlsxStyleBuilder, srcDxfs []ConditionalFormatStyle) []byte {
@@ -2312,8 +2669,8 @@ func xlsxAppendAutoFilterXML(buf []byte, af *SheetAutoFilter, sb *xlsxStyleBuild
 	return append(buf, `</autoFilter>`...)
 }
 
-// xlsxAppendSheetExtLstXMLFull 统一合并写出工作表完整<extLst>（含x14增强条件格式、迷你图、跨表数据验证、切片器列表与时间线引用）
-// 入参: buf 目标字节缓冲, groups 迷你图分组切片, dvs 数据验证规则切片, x14Bars 增强与扩展条件格式条目切片, slicerRIDs 切片器关系ID切片, timelineRIDs 时间线关系ID切片
+// xlsxAppendSheetExtLstXMLFull 统一合并写出工作表完整<extLst>（含x14增强条件格式、迷你图、跨表数据验证、切片器列表与日程表引用）
+// 入参: buf 目标字节缓冲, groups 迷你图分组切片, dvs 数据验证规则切片, x14Bars 增强与扩展条件格式条目切片, slicerRIDs 切片器关系ID切片, timelineRIDs 日程表关系ID切片
 // 返回: []byte 追加扩展列表XML后的字节切片
 func xlsxAppendSheetExtLstXMLFull(buf []byte, groups []SparklineGroup, dvs []DataValidation, x14Bars []xlsxX14DataBarItem, slicerRIDs, timelineRIDs []string) []byte {
 	hasSparklines := false
@@ -3193,9 +3550,9 @@ func xlsxBuildWorkbookXML(sheets []*Sheet, names []string, definedNames []Define
 	return buf, nil
 }
 
-// xlsxBuildTableXML 生成符合ECMA-376第18.5.1.2节规范的xl/tables/tableN.xml超级表定义（含表内AutoFilter、完整列定义、DXFID重映射与SortState）
-// 入参: tbl 超级表定义, id 超级表1基编号, sb 样式构建器(用于将列DXFID重映射到新styles.xml), srcDxfs 源工作簿原始dxf切片
-// 返回: []byte 超级表XML字节切片
+// xlsxBuildTableXML 生成符合ECMA-376第18.5.1.2节规范的xl/tables/tableN.xml结构化表格定义（含表内AutoFilter、完整列定义、DXFID重映射与SortState）
+// 入参: tbl 结构化表格定义, id 结构化表格1基编号, sb 样式构建器(用于将列DXFID重映射到新styles.xml), srcDxfs 源工作簿原始dxf切片
+// 返回: []byte 结构化表格XML字节切片
 func xlsxBuildTableXML(tbl SheetTable, id int, sb *xlsxStyleBuilder, srcDxfs []ConditionalFormatStyle) []byte {
 	remapDxf := func(has bool, origID int) (int, bool) {
 		if !has || origID < 0 {
@@ -6137,7 +6494,7 @@ func xlsxBuildHeaderFooterVML(hfImages map[string]SheetHeaderFooterImage, rids m
 	return append(buf, `</xml>`...)
 }
 
-// xlsxBuildPersonsXML 生成Office 365现代线程批注作者目录xl/persons/person.xml
+// xlsxBuildPersonsXML 生成Office 365现代对话式批注作者目录xl/persons/person.xml
 // 入参: persons 批注作者档案切片
 // 返回: []byte 作者目录XML字节切片
 func xlsxBuildPersonsXML(persons []WorkbookPerson) []byte {
@@ -6165,9 +6522,9 @@ func xlsxBuildPersonsXML(persons []WorkbookPerson) []byte {
 	return append(buf, `</personList>`...)
 }
 
-// xlsxBuildThreadedCommentsXMLWithUsed 在跨工作簿级已写出GUID集合与预留GUID集合约束下生成线程批注XML并同步重映射冲突回复链
-// 入参: comments 线程批注切片, personIDByAuthor 作者名至PersonID的映射, defaultDT 缺省时间戳, emittedGUIDs 跨工作簿已写出GUID集合(可为nil), reservedGUIDs 跨工作簿预留GUID集合(可为nil), nextCIDSeq 跨工作簿批注序号指针(可为nil), nextMIDSeq 跨工作簿提及序号指针(可为nil)
-// 返回: []byte 线程批注XML字节切片
+// xlsxBuildThreadedCommentsXMLWithUsed 在跨工作簿级已写出GUID集合与预留GUID集合约束下生成对话式批注XML并同步重映射冲突回复链
+// 入参: comments 对话式批注切片, personIDByAuthor 作者名至PersonID的映射, defaultDT 缺省时间戳, emittedGUIDs 跨工作簿已写出GUID集合(可为nil), reservedGUIDs 跨工作簿预留GUID集合(可为nil), nextCIDSeq 跨工作簿批注序号指针(可为nil), nextMIDSeq 跨工作簿提及序号指针(可为nil)
+// 返回: []byte 对话式批注XML字节切片
 func xlsxBuildThreadedCommentsXMLWithUsed(comments []SheetComment, personIDByAuthor map[string]string, defaultDT string, emittedGUIDs, reservedGUIDs map[string]bool, nextCIDSeq, nextMIDSeq *int) []byte {
 	if emittedGUIDs == nil {
 		emittedGUIDs = make(map[string]bool, len(comments)*2)
@@ -7442,6 +7799,45 @@ func xlsxBuildPivotParts(wb *Workbook, pt PivotTable, cacheID int, recRelID stri
 		}
 		fieldLabels[strings.ToLower(fieldNames[fi])] = lbls
 	}
+	rowFieldSet := make(map[int]bool, len(pt.RowFields))
+	hasValuesAxis := false
+	for _, fi := range pt.RowFields {
+		rowFieldSet[fi] = true
+		if fi == -2 {
+			hasValuesAxis = true
+		}
+	}
+	colFieldSet := make(map[int]bool, len(pt.ColFields))
+	for _, fi := range pt.ColFields {
+		colFieldSet[fi] = true
+		if fi == -2 {
+			hasValuesAxis = true
+		}
+	}
+	pageFieldSet := make(map[int]bool, len(pt.PageFields))
+	for _, fi := range pt.PageFields {
+		pageFieldSet[fi] = true
+	}
+	dataFieldSet := make(map[int]bool, len(pt.DataFields))
+	for _, df := range pt.DataFields {
+		dataFieldSet[df.FieldIndex] = true
+	}
+	calcItemFieldSet := make(map[int]bool, len(pt.CalculatedItems))
+	for _, ci := range pt.CalculatedItems {
+		fldIdx := ci.FieldIndex
+		if fldIdx < 0 && ci.Field != "" {
+			for fi, fn := range fieldNames {
+				if strings.EqualFold(fn, ci.Field) {
+					fldIdx = fi
+					break
+				}
+			}
+		}
+		if fldIdx >= 0 && fldIdx < nFields {
+			calcItemFieldSet[fldIdx] = true
+		}
+	}
+	inlineNumField := make([]bool, nFields)
 	var defBuf []byte
 	defBuf = append(defBuf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`...)
 	defBuf = append(defBuf, `<pivotCacheDefinition xmlns="`+xlsxNSMain+`" xmlns:r="`+xlsxNSRels+`" r:id="`+recRelID+`" refreshedVersion="6" createdVersion="6" recordCount="`...)
@@ -7478,12 +7874,32 @@ func xlsxBuildPivotParts(wb *Workbook, pt PivotTable, cacheID int, recRelID stri
 			continue
 		}
 		hasStr, hasNum, hasDate, hasBool, hasErr, hasBlank := false, false, false, false, false, false
+		allInt := true
+		minVal, maxVal := 0.0, 0.0
+		hasFinite := false
 		for _, sv := range fieldItems[fi] {
 			switch sv.kind {
 			case "m":
 				hasBlank = true
 			case "n":
 				hasNum = true
+				if isFiniteFloat(sv.num) {
+					if !hasFinite {
+						minVal, maxVal, hasFinite = sv.num, sv.num, true
+					} else {
+						if sv.num < minVal {
+							minVal = sv.num
+						}
+						if sv.num > maxVal {
+							maxVal = sv.num
+						}
+					}
+					if math.Trunc(sv.num) != sv.num {
+						allInt = false
+					}
+				} else {
+					allInt = false
+				}
 			case "d":
 				hasDate = true
 			case "b":
@@ -7494,58 +7910,84 @@ func xlsxBuildPivotParts(wb *Workbook, pt PivotTable, cacheID int, recRelID stri
 				hasStr = true
 			}
 		}
-		defBuf = append(defBuf, `" numFmtId="0"><sharedItems`...)
-		if hasBlank {
-			defBuf = append(defBuf, ` containsBlank="1"`...)
-		}
-		if hasDate {
-			defBuf = append(defBuf, ` containsDate="1"`...)
-		}
-		if hasNum {
-			defBuf = append(defBuf, ` containsNumber="1"`...)
-		}
-		if !hasStr && (hasNum || hasDate || hasBool || hasErr) {
-			defBuf = append(defBuf, ` containsString="0"`...)
-		}
-		if hasStr && (hasNum || hasDate || hasBool || hasErr) {
-			defBuf = append(defBuf, ` containsMixedTypes="1"`...)
-		}
-		defBuf = append(defBuf, ` count="`...)
-		defBuf = strconv.AppendInt(defBuf, int64(len(fieldItems[fi])), 10)
-		defBuf = append(defBuf, `">`...)
-		for _, sv := range fieldItems[fi] {
-			switch sv.kind {
-			case "m":
-				defBuf = append(defBuf, `<m/>`...)
-			case "n":
-				if !isFiniteFloat(sv.num) {
-					defBuf = append(defBuf, `<m/>`...)
-				} else {
-					defBuf = append(defBuf, `<n v="`...)
-					defBuf = append(defBuf, strconv.FormatFloat(sv.num, 'g', 15, 64)...)
-					defBuf = append(defBuf, `"/>`...)
-				}
-			case "d":
-				defBuf = append(defBuf, `<d v="`...)
-				defBuf = appendXMLEscaped(defBuf, sv.str)
-				defBuf = append(defBuf, `"/>`...)
-			case "b":
-				if sv.boolV {
-					defBuf = append(defBuf, `<b v="1"/>`...)
-				} else {
-					defBuf = append(defBuf, `<b v="0"/>`...)
-				}
-			case "e":
-				defBuf = append(defBuf, `<e v="`...)
-				defBuf = appendXMLEscaped(defBuf, sv.str)
-				defBuf = append(defBuf, `"/>`...)
-			default:
-				defBuf = append(defBuf, `<s v="`...)
-				defBuf = xlsxAppendXStringXML(defBuf, sv.str)
-				defBuf = append(defBuf, `"/>`...)
+		isAxisField := rowFieldSet[fi] || colFieldSet[fi] || pageFieldSet[fi]
+		if fi < len(pt.Fields) {
+			switch strings.ToLower(strings.TrimSpace(pt.Fields[fi].Axis)) {
+			case "row", "axisrow", "col", "column", "axiscol", "page", "axispage":
+				isAxisField = true
 			}
 		}
-		defBuf = append(defBuf, `</sharedItems>`...)
+		hasGrouping := fi < len(pt.Fields) && pt.Fields[fi].Grouping != nil
+		useInlineNum := !isAxisField && !hasGrouping && !calcItemFieldSet[fi] && hasNum && hasFinite && !hasStr && !hasDate && !hasBool && !hasErr && len(records) > 0
+		inlineNumField[fi] = useInlineNum
+		defBuf = append(defBuf, `" numFmtId="0"><sharedItems`...)
+		if useInlineNum {
+			defBuf = append(defBuf, ` containsSemiMixedTypes="0"`...)
+			if hasBlank {
+				defBuf = append(defBuf, ` containsBlank="1"`...)
+			}
+			defBuf = append(defBuf, ` containsString="0" containsNumber="1"`...)
+			if allInt {
+				defBuf = append(defBuf, ` containsInteger="1"`...)
+			}
+			defBuf = append(defBuf, ` minValue="`...)
+			defBuf = append(defBuf, strconv.FormatFloat(minVal, 'g', 15, 64)...)
+			defBuf = append(defBuf, `" maxValue="`...)
+			defBuf = append(defBuf, strconv.FormatFloat(maxVal, 'g', 15, 64)...)
+			defBuf = append(defBuf, `"/>`...)
+		} else {
+			if hasBlank {
+				defBuf = append(defBuf, ` containsBlank="1"`...)
+			}
+			if hasDate {
+				defBuf = append(defBuf, ` containsDate="1"`...)
+			}
+			if hasNum {
+				defBuf = append(defBuf, ` containsNumber="1"`...)
+			}
+			if !hasStr && (hasNum || hasDate || hasBool || hasErr) {
+				defBuf = append(defBuf, ` containsString="0"`...)
+			}
+			if hasStr && (hasNum || hasDate || hasBool || hasErr) {
+				defBuf = append(defBuf, ` containsMixedTypes="1"`...)
+			}
+			defBuf = append(defBuf, ` count="`...)
+			defBuf = strconv.AppendInt(defBuf, int64(len(fieldItems[fi])), 10)
+			defBuf = append(defBuf, `">`...)
+			for _, sv := range fieldItems[fi] {
+				switch sv.kind {
+				case "m":
+					defBuf = append(defBuf, `<m/>`...)
+				case "n":
+					if !isFiniteFloat(sv.num) {
+						defBuf = append(defBuf, `<m/>`...)
+					} else {
+						defBuf = append(defBuf, `<n v="`...)
+						defBuf = append(defBuf, strconv.FormatFloat(sv.num, 'g', 15, 64)...)
+						defBuf = append(defBuf, `"/>`...)
+					}
+				case "d":
+					defBuf = append(defBuf, `<d v="`...)
+					defBuf = appendXMLEscaped(defBuf, sv.str)
+					defBuf = append(defBuf, `"/>`...)
+				case "b":
+					if sv.boolV {
+						defBuf = append(defBuf, `<b v="1"/>`...)
+					} else {
+						defBuf = append(defBuf, `<b v="0"/>`...)
+					}
+				case "e":
+					defBuf = append(defBuf, `<e v="`...)
+					defBuf = appendXMLEscaped(defBuf, sv.str)
+					defBuf = append(defBuf, `"/>`...)
+				default:
+					defBuf = append(defBuf, `<s v="`...)
+					defBuf = xlsxAppendXStringXML(defBuf, sv.str)
+					defBuf = append(defBuf, `"/>`...)
+				}
+			}
+			defBuf = append(defBuf, `</sharedItems>`...)
+		}
 		if fi < len(pt.Fields) && pt.Fields[fi].Grouping != nil {
 			g := pt.Fields[fi].Grouping
 			defBuf = append(defBuf, `<fieldGroup><rangePr`...)
@@ -7624,7 +8066,17 @@ func xlsxBuildPivotParts(wb *Workbook, pt PivotTable, cacheID int, recRelID stri
 	recBuf = append(recBuf, `">`...)
 	for _, rec := range records {
 		recBuf = append(recBuf, `<r>`...)
-		for _, idx := range rec {
+		for fi, idx := range rec {
+			if fi < len(inlineNumField) && inlineNumField[fi] {
+				if idx >= 0 && idx < len(fieldItems[fi]) && fieldItems[fi][idx].kind == "n" && isFiniteFloat(fieldItems[fi][idx].num) {
+					recBuf = append(recBuf, `<n v="`...)
+					recBuf = append(recBuf, strconv.FormatFloat(fieldItems[fi][idx].num, 'g', 15, 64)...)
+					recBuf = append(recBuf, `"/>`...)
+				} else {
+					recBuf = append(recBuf, `<m/>`...)
+				}
+				continue
+			}
 			recBuf = append(recBuf, `<x v="`...)
 			recBuf = strconv.AppendInt(recBuf, int64(idx), 10)
 			recBuf = append(recBuf, `"/>`...)
@@ -7632,29 +8084,6 @@ func xlsxBuildPivotParts(wb *Workbook, pt PivotTable, cacheID int, recRelID stri
 		recBuf = append(recBuf, `</r>`...)
 	}
 	recBuf = append(recBuf, `</pivotCacheRecords>`...)
-	rowFieldSet := make(map[int]bool, len(pt.RowFields))
-	hasValuesAxis := false
-	for _, fi := range pt.RowFields {
-		rowFieldSet[fi] = true
-		if fi == -2 {
-			hasValuesAxis = true
-		}
-	}
-	colFieldSet := make(map[int]bool, len(pt.ColFields))
-	for _, fi := range pt.ColFields {
-		colFieldSet[fi] = true
-		if fi == -2 {
-			hasValuesAxis = true
-		}
-	}
-	pageFieldSet := make(map[int]bool, len(pt.PageFields))
-	for _, fi := range pt.PageFields {
-		pageFieldSet[fi] = true
-	}
-	dataFieldSet := make(map[int]bool, len(pt.DataFields))
-	for _, df := range pt.DataFields {
-		dataFieldSet[df.FieldIndex] = true
-	}
 	ptName := pt.Name
 	if ptName == "" {
 		ptName = "PivotTable" + strconv.Itoa(cacheID)
@@ -7711,9 +8140,6 @@ func xlsxBuildPivotParts(wb *Workbook, pt PivotTable, cacheID int, recRelID stri
 	}
 	if pt.Outline {
 		ptBuf = append(ptBuf, ` outline="1" outlineData="1"`...)
-	}
-	if pt.RepeatAllItemLabels {
-		ptBuf = append(ptBuf, ` fillDownLabels="1"`...)
 	}
 	ptBuf = append(ptBuf, `><location ref="`...)
 	ptBuf = append(ptBuf, xlsxFormatRangeRef(loc)...)
@@ -7777,9 +8203,6 @@ func xlsxBuildPivotParts(wb *Workbook, pt PivotTable, cacheID int, recRelID stri
 		if pf.ShowSubtotals != nil && !*pf.ShowSubtotals {
 			ptBuf = append(ptBuf, ` defaultSubtotal="0"`...)
 		}
-		if pf.RepeatItemLabels {
-			ptBuf = append(ptBuf, ` fillDownLabels="1"`...)
-		}
 		for _, subFn := range pf.Subtotals {
 			switch strings.ToLower(strings.TrimSpace(subFn)) {
 			case "sum":
@@ -7816,7 +8239,8 @@ func xlsxBuildPivotParts(wb *Workbook, pt PivotTable, cacheID int, recRelID stri
 		ptBuf = append(ptBuf, ` showAll="0"`...)
 		hasItems := axis != "" && axis != "axisValues"
 		hasAutoSort := pf.SortByDataField != nil && *pf.SortByDataField >= 0 && (strings.EqualFold(pf.SortType, "ascending") || strings.EqualFold(pf.SortType, "descending"))
-		if hasItems || hasAutoSort {
+		hasExt := pf.RepeatItemLabels
+		if hasItems || hasAutoSort || hasExt {
 			ptBuf = append(ptBuf, '>')
 			if hasItems {
 				hiddenSet := make(map[string]bool, len(pf.HiddenItems))
@@ -7865,6 +8289,9 @@ func xlsxBuildPivotParts(wb *Workbook, pt PivotTable, cacheID int, recRelID stri
 				ptBuf = strconv.AppendInt(ptBuf, int64(*pf.SortByDataField), 10)
 				ptBuf = append(ptBuf, `"/></reference></references></pivotArea></autoSortScope>`...)
 			}
+			if hasExt {
+				ptBuf = append(ptBuf, `<extLst><ext uri="`+xlsxExtURIPivotField+`" xmlns:x14="`+xlsxNSX14+`"><x14:pivotField fillDownLabels="1"/></ext></extLst>`...)
+			}
 			ptBuf = append(ptBuf, `</pivotField>`...)
 		} else {
 			ptBuf = append(ptBuf, `/>`...)
@@ -7875,21 +8302,70 @@ func xlsxBuildPivotParts(wb *Workbook, pt PivotTable, cacheID int, recRelID stri
 		if len(items) == 0 {
 			return
 		}
+		hasPreCompressed := false
+		for _, it := range items {
+			if it.Repeat > 0 {
+				hasPreCompressed = true
+				break
+			}
+		}
 		ptBuf = append(ptBuf, '<')
 		ptBuf = append(ptBuf, tag...)
 		ptBuf = append(ptBuf, ` count="`...)
 		ptBuf = strconv.AppendInt(ptBuf, int64(len(items)), 10)
 		ptBuf = append(ptBuf, `">`...)
+		var prevFull []int
 		for _, it := range items {
+			isGrand := strings.EqualFold(it.Type, "grand")
+			isPlainData := it.Type == "" || strings.EqualFold(it.Type, "data")
+			mapped := make([]int, 0, len(it.ItemIDs))
+			for pos, xVal := range it.ItemIDs {
+				mv := xVal
+				if hasItemRemap && !isGrand {
+					afPos := it.Repeat + pos
+					if afPos >= 0 && afPos < len(axisFields) {
+						fi := axisFields[afPos]
+						if fi >= 0 && fi < len(origToNewIdx) {
+							origLen := len(origToNewIdx[fi])
+							if mv >= 0 && mv < origLen {
+								mv = origToNewIdx[fi][mv]
+							} else if mv == origLen {
+								mv = len(fieldItems[fi])
+							}
+						}
+					}
+				}
+				mapped = append(mapped, mv)
+			}
+			if isGrand && len(mapped) == 0 {
+				mapped = []int{max(0, it.DataIndex)}
+			}
+			rep := it.Repeat
+			emitIDs := mapped
+			if !hasPreCompressed && isPlainData && len(axisFields) >= 2 && len(mapped) == len(axisFields) {
+				if len(prevFull) == len(mapped) {
+					common := 0
+					for common < len(mapped)-1 && prevFull[common] == mapped[common] {
+						common++
+					}
+					if common > 0 {
+						rep = common
+						emitIDs = mapped[common:]
+					}
+				}
+				prevFull = mapped
+			} else {
+				prevFull = nil
+			}
 			ptBuf = append(ptBuf, `<i`...)
-			if it.Type != "" && !strings.EqualFold(it.Type, "data") {
+			if !isPlainData {
 				ptBuf = append(ptBuf, ` t="`...)
 				ptBuf = appendXMLEscaped(ptBuf, it.Type)
 				ptBuf = append(ptBuf, '"')
 			}
-			if it.Repeat > 0 {
+			if rep > 0 {
 				ptBuf = append(ptBuf, ` r="`...)
-				ptBuf = strconv.AppendInt(ptBuf, int64(it.Repeat), 10)
+				ptBuf = strconv.AppendInt(ptBuf, int64(rep), 10)
 				ptBuf = append(ptBuf, '"')
 			}
 			if it.DataIndex > 0 {
@@ -7897,33 +8373,17 @@ func xlsxBuildPivotParts(wb *Workbook, pt PivotTable, cacheID int, recRelID stri
 				ptBuf = strconv.AppendInt(ptBuf, int64(it.DataIndex), 10)
 				ptBuf = append(ptBuf, '"')
 			}
-			if len(it.ItemIDs) == 0 {
+			if len(emitIDs) == 0 {
 				ptBuf = append(ptBuf, `/>`...)
 				continue
 			}
 			ptBuf = append(ptBuf, '>')
-			isGrand := strings.EqualFold(it.Type, "grand")
-			for pos, xVal := range it.ItemIDs {
-				mapped := xVal
-				if hasItemRemap && !isGrand {
-					afPos := it.Repeat + pos
-					if afPos >= 0 && afPos < len(axisFields) {
-						fi := axisFields[afPos]
-						if fi >= 0 && fi < len(origToNewIdx) {
-							origLen := len(origToNewIdx[fi])
-							if mapped >= 0 && mapped < origLen {
-								mapped = origToNewIdx[fi][mapped]
-							} else if mapped == origLen {
-								mapped = len(fieldItems[fi])
-							}
-						}
-					}
-				}
-				if mapped == 0 {
+			for _, mv := range emitIDs {
+				if mv == 0 {
 					ptBuf = append(ptBuf, `<x/>`...)
 				} else {
 					ptBuf = append(ptBuf, `<x v="`...)
-					ptBuf = strconv.AppendInt(ptBuf, int64(mapped), 10)
+					ptBuf = strconv.AppendInt(ptBuf, int64(mv), 10)
 					ptBuf = append(ptBuf, `"/>`...)
 				}
 			}
@@ -8306,6 +8766,9 @@ func xlsxBuildPivotParts(wb *Workbook, pt PivotTable, cacheID int, recRelID stri
 		}
 		ptBuf = append(ptBuf, `</filters>`...)
 	}
+	if pt.RepeatAllItemLabels {
+		ptBuf = append(ptBuf, `<extLst><ext uri="`+xlsxExtURIPivotTableDef+`" xmlns:x14="`+xlsxNSX14+`"><x14:pivotTableDefinition fillDownLabelsDefault="1"/></ext></extLst>`...)
+	}
 	ptBuf = append(ptBuf, `</pivotTableDefinition>`...)
 	return defBuf, recBuf, ptBuf, fieldLabels
 }
@@ -8420,7 +8883,7 @@ func xlsxBuildSlicerPivotCacheParts(srcSheet, srcRef, fieldName string, items []
 }
 
 // xlsxBuildSlicerCacheXML 生成符合MS-XLSX规范的切片器缓存部件xl/slicerCaches/slicerCacheN.xml
-// 入参: sl 切片器定义, id 切片器1基编号, pivotCacheID 关联非零透视缓存ID, sharedItems 对应透视缓存共享项顺序表, pivotTabIDs 透视表名至1基sheetId映射, tableID 关联超级表ID(表格切片器时>0), tableColID 超级表1基列号
+// 入参: sl 切片器定义, id 切片器1基编号, pivotCacheID 关联非零透视缓存ID, sharedItems 对应透视缓存共享项顺序表, pivotTabIDs 透视表名至1基sheetId映射, tableID 关联结构化表格ID(表格切片器时>0), tableColID 结构化表格1基列号
 // 返回: []byte 切片器缓存XML
 func xlsxBuildSlicerCacheXML(sl SheetSlicer, id, pivotCacheID int, sharedItems []string, pivotTabIDs map[string]int, tableID, tableColID int) []byte {
 	name := sl.Name
@@ -8523,9 +8986,9 @@ func xlsxBuildSlicerCacheXML(sl SheetSlicer, id, pivotCacheID int, sharedItems [
 	return append(cBuf, `</slicerCacheDefinition>`...)
 }
 
-// xlsxBuildTimelineParts 生成标准时间线部件xl/timelines/timelineN.xml与缓存部件xl/timelineCaches/timelineCacheN.xml
-// 入参: tl 时间线定义, id 时间线1基编号, pivotTabIDs 透视表小写名称至1基sheetId映射
-// 返回: []byte 时间线定义XML, []byte 时间线缓存XML
+// xlsxBuildTimelineParts 生成标准日程表部件xl/timelines/timelineN.xml与缓存部件xl/timelineCaches/timelineCacheN.xml
+// 入参: tl 日程表定义, id 日程表1基编号, pivotTabIDs 透视表小写名称至1基sheetId映射
+// 返回: []byte 日程表定义XML, []byte 日程表缓存XML
 func xlsxBuildTimelineParts(tl SheetTimeline, id int, pivotTabIDs map[string]int) ([]byte, []byte) {
 	name := tl.Name
 	if name == "" {
@@ -8732,15 +9195,15 @@ func xlsxExtractOrigWorkbookRefs(pkg *opcPackage, wbPath string) ([]xlsxPivotCac
 	return pcs, extTargets, nil
 }
 
-// xlsxBuildDrawingXML 生成符合SpreadsheetDrawing规范的工作表图片（支持SVG与PNG回退图并存）、矢量形状、连接线、组合容器、SmartArt、原生/ChartEx图表、切片器与时间线锚点XML
-// 入参: images 锚定图片切片, imgRIDs 图片关系ID切片, shapes 锚定形状切片, charts 锚定图表切片, chartRIDs 图表关系ID切片, chartIsEx 对应ChartEx标志切片, chartFallbackRIDs ChartEx等价经典回退图表关系ID切片, slicers 锚定切片器切片, timelines 锚定时间线切片
+// xlsxBuildDrawingXML 生成符合SpreadsheetDrawing规范的工作表图片（支持SVG与PNG回退图并存）、矢量形状、连接线、组合容器、SmartArt、原生/ChartEx图表、切片器与日程表锚点XML
+// 入参: images 锚定图片切片, imgRIDs 图片关系ID切片, shapes 锚定形状切片, charts 锚定图表切片, chartRIDs 图表关系ID切片, chartIsEx 对应ChartEx标志切片, chartFallbackRIDs ChartEx等价经典回退图表关系ID切片, slicers 锚定切片器切片, timelines 锚定日程表切片
 // 返回: []byte 工作表绘图XML字节切片
 func xlsxBuildDrawingXML(images []SheetImage, imgRIDs []xlsxDrawImageRIDs, shapes []SheetShape, charts []SheetChart, chartRIDs []string, chartIsEx []bool, chartFallbackRIDs []string, slicers []SheetSlicer, timelines []SheetTimeline) []byte {
 	return xlsxBuildDrawingXMLWithHooks(images, imgRIDs, shapes, charts, chartRIDs, chartIsEx, chartFallbackRIDs, slicers, timelines, xlsxDrawingRelHooks{})
 }
 
 // xlsxBuildDrawingXMLWithHooks 生成工作表完整DrawingML XML并通过hooks动态分配形状图片画刷、SmartArt部件与超链接关系
-// 入参: images 锚定图片切片, imgRIDs 图片关系ID切片, shapes 锚定形状切片, charts 锚定图表切片, chartRIDs 图表关系ID切片, chartIsEx 对应ChartEx标志切片, chartFallbackRIDs 回退图表关系ID切片, slicers 切片器切片, timelines 时间线切片, hooks 绘图关系回调集合
+// 入参: images 锚定图片切片, imgRIDs 图片关系ID切片, shapes 锚定形状切片, charts 锚定图表切片, chartRIDs 图表关系ID切片, chartIsEx 对应ChartEx标志切片, chartFallbackRIDs 回退图表关系ID切片, slicers 切片器切片, timelines 日程表切片, hooks 绘图关系回调集合
 // 返回: []byte 工作表绘图XML字节切片
 func xlsxBuildDrawingXMLWithHooks(images []SheetImage, imgRIDs []xlsxDrawImageRIDs, shapes []SheetShape, charts []SheetChart, chartRIDs []string, chartIsEx []bool, chartFallbackRIDs []string, slicers []SheetSlicer, timelines []SheetTimeline, hooks xlsxDrawingRelHooks) []byte {
 	var buf []byte
@@ -9919,8 +10382,8 @@ func xlsxConnectionsEqual(a, b []WorkbookConnection) bool {
 	return true
 }
 
-// xlsxSheetTableEqual 比较两个超级表定义的全部公开字段是否完全一致以决定table XML是否原样透传
-// 入参: a 当前超级表定义, b 源包超级表快照
+// xlsxSheetTableEqual 比较两个结构化表格定义的全部公开字段是否完全一致以决定table XML是否原样透传
+// 入参: a 当前结构化表格定义, b 源包结构化表格快照
 // 返回: bool 是否完全一致
 func xlsxSheetTableEqual(a, b SheetTable) bool {
 	if a.ID != b.ID || a.Name != b.Name || a.DisplayName != b.DisplayName || a.Ref != b.Ref ||
@@ -10161,7 +10624,7 @@ func xlsxSheetSlicersEqual(a, b []SheetSlicer) bool {
 }
 
 // xlsxSheetTimelinesEqual 显式逐字段比较两组SheetTimeline切片是否零修改
-// 入参: a 当前时间线切片, b 快照时间线切片
+// 入参: a 当前日程表切片, b 快照日程表切片
 // 返回: bool 是否完全相等
 func xlsxSheetTimelinesEqual(a, b []SheetTimeline) bool {
 	if len(a) != len(b) {
@@ -10191,7 +10654,7 @@ func xlsxThemesEqual(a, b *Theme) bool {
 	return aErr == nil && bErr == nil && bytes.Equal(aBytes, bBytes)
 }
 
-// xlsxSheetDrawingUnchanged 检测工作表绘图层(图片、形状、图表、切片器、时间线)是否相对源包快照零修改
+// xlsxSheetDrawingUnchanged 检测工作表绘图层(图片、形状、图表、切片器、日程表)是否相对源包快照零修改
 // 入参: sh 目标工作表
 // 返回: bool 绘图层是否可安全原样透传
 func xlsxSheetDrawingUnchanged(sh *Sheet) bool {
@@ -10421,7 +10884,7 @@ func xlsxIsCustomXMLRel(srcPkg *opcPackage, sourcePart string, r opcRel) bool {
 	return false
 }
 
-// xlsxBuildOPC 将完整工作簿序列化并装配为标准OPC写出器（含OPC增量保真、独立图表表、主题、超级表、传统与线程批注、动态数组、内嵌图片、复选框、页眉页脚VML、超链接、背景与绘图）
+// xlsxBuildOPC 将完整工作簿序列化并装配为标准OPC写出器（含OPC增量保真、独立图表表、主题、结构化表格、传统与对话式批注、动态数组、内嵌图片、复选框、页眉页脚VML、超链接、背景与绘图）
 // 入参: wb 待写出工作簿实例, cfg 写出配置
 // 返回: *opcWriter 装配完成的OPC写出器, error 参数或部件构建错误
 func xlsxBuildOPC(wb *Workbook, cfg writeConfig) (*opcWriter, error) {
@@ -11616,10 +12079,10 @@ func xlsxBuildOPC(wb *Workbook, cfg writeConfig) (*opcWriter, error) {
 		if len(sh.CollabViews) > 0 {
 			sheetViewSeq++
 			svStr := strconv.Itoa(sheetViewSeq)
-			svPart := "xl/sheetViews/sheetView" + svStr + ".xml"
-			opc.addPart(svPart, xlsxCTSheetViews, xlsxBuildSheetViewsXML(sh.CollabViews))
+			svPart := "xl/namedSheetViews/namedSheetView" + svStr + ".xml"
+			opc.addPart(svPart, xlsxCTSheetViews, xlsxBuildNamedSheetViewsXML(sh.CollabViews))
 			rid := allocSheetRID()
-			opc.addPartRel(sheetPart, rid, xlsxRelSheetView, "../sheetViews/sheetView"+svStr+".xml")
+			opc.addPartRel(sheetPart, rid, xlsxRelSheetView, "../namedSheetViews/namedSheetView"+svStr+".xml")
 			managedParts[normalizeOPCPartName(svPart)] = true
 		}
 		emitExtraRels := func(extras []xlsxPreservedInlineRel) map[string]string {
@@ -12746,7 +13209,7 @@ func xlsxAdjustAnchorForInsertDelete(isRow bool, at, delta int, fCol, fRow, tCol
 	}
 }
 
-// xlsxRecomputeSheetMaxBounds 根据单元格、合并区域与超级表重新计算工作表最大行列边界
+// xlsxRecomputeSheetMaxBounds 根据单元格、合并区域与结构化表格重新计算工作表最大行列边界
 // 入参: s 目标工作表对象
 func xlsxRecomputeSheetMaxBounds(s *Sheet) {
 	maxR, maxC := -1, -1
@@ -14811,9 +15274,9 @@ func xlsxParseClippedPivotRange(srcSheet *Sheet, ref string) (CellRange, bool) {
 	return rng, true
 }
 
-// xlsxResolvePivotSource 解析透视表数据源工作表与有效区域，优先动态关联ListObject超级表并裁剪至源表实际有效内容边界
+// xlsxResolvePivotSource 解析透视表数据源工作表与有效区域，优先动态关联ListObject结构化表格并裁剪至源表实际有效内容边界
 // 入参: wb 目标工作簿, pt 数据透视表指针
-// 返回: *Sheet 源工作表指针, CellRange 有效数据区域（含表头、剔除超级表汇总行且已防整列OOM裁剪）, bool 是否解析成功
+// 返回: *Sheet 源工作表指针, CellRange 有效数据区域（含表头、剔除结构化表格汇总行且已防整列OOM裁剪）, bool 是否解析成功
 func xlsxResolvePivotSource(wb *Workbook, pt *PivotTable) (*Sheet, CellRange, bool) {
 	if wb == nil || pt == nil {
 		return nil, CellRange{}, false
@@ -14856,7 +15319,7 @@ func xlsxResolvePivotSource(wb *Workbook, pt *PivotTable) (*Sheet, CellRange, bo
 	return srcSheet, srcRng, true
 }
 
-// xlsxPivotExtractCellDate 尝试将工作表单元格解析为UTC日期时间以供时间线筛选与透视日期分组使用
+// xlsxPivotExtractCellDate 尝试将工作表单元格解析为UTC日期时间以供日程表筛选与透视日期分组使用
 // 入参: cell 源单元格, date1904 是否启用1904历法
 // 返回: time.Time 解析后的日期时间, bool 是否为有效日期
 func xlsxPivotExtractCellDate(cell Cell, date1904 bool) (time.Time, bool) {
@@ -16635,8 +17098,8 @@ func xlsxMatchDynamicDateFilter(tm, now time.Time, dt string) (bool, bool) {
 	}
 }
 
-// xlsxTableTotalsSubtotalCode 将超级表列汇总函数名称映射为Excel SUBTOTAL(101..110)编号
-// 入参: fnName 超级表汇总函数名称(sum/average/count/countNums/max/min/stdDev/var)
+// xlsxTableTotalsSubtotalCode 将结构化表格列汇总函数名称映射为Excel SUBTOTAL(101..110)编号
+// 入参: fnName 结构化表格汇总函数名称(sum/average/count/countNums/max/min/stdDev/var)
 // 返回: int SUBTOTAL编号, bool 是否受支持
 func xlsxTableTotalsSubtotalCode(fnName string) (int, bool) {
 	switch strings.ToLower(strings.TrimSpace(fnName)) {
@@ -16661,8 +17124,8 @@ func xlsxTableTotalsSubtotalCode(fnName string) (int, bool) {
 	}
 }
 
-// xlsxApplyTableFormulasAndHeaders 按超级表列定义自动补全表头、计算列公式与汇总行SUBTOTAL或标签
-// 入参: s 目标工作表, tbl 超级表定义指针
+// xlsxApplyTableFormulasAndHeaders 按结构化表格列定义自动补全表头、计算列公式与汇总行SUBTOTAL或标签
+// 入参: s 目标工作表, tbl 结构化表格定义指针
 func xlsxApplyTableFormulasAndHeaders(s *Sheet, tbl *SheetTable) {
 	if s == nil || tbl == nil {
 		return
@@ -16727,7 +17190,7 @@ func xlsxApplyTableFormulasAndHeaders(s *Sheet, tbl *SheetTable) {
 	}
 }
 
-// xlsxApplyOneAutoFilter 对工作表或超级表内的单个AutoFilter对象执行筛选并将结果归并至行可见状态映射以实现多表隔离
+// xlsxApplyOneAutoFilter 对工作表或结构化表格内的单个AutoFilter对象执行筛选并将结果归并至行可见状态映射以实现多表隔离
 // 入参: s 目标工作表指针, af 自动筛选定义指针, cfMap 预计算的条件格式效果表（按需懒加载）, rowTouched 覆盖到的行集合, rowHiddenByAny 被任意筛选器隐藏的行集合
 func xlsxApplyOneAutoFilter(s *Sheet, af *SheetAutoFilter, cfMap *map[xlsxMergeKey]*xlsxCFCellEffect, rowTouched, rowHiddenByAny map[int]bool) {
 	if s == nil || af == nil || af.Ref == "" {
@@ -17060,7 +17523,7 @@ func xlsxRewriteChartSeriesFormulas(ser *ChartSeries, rewrite func(string) strin
 	}
 }
 
-// xlsxCollectUsedCommentIDs 收集工作表（及所属工作簿）已有全部线程批注ID并计算最大序号尾数以防删后碰撞
+// xlsxCollectUsedCommentIDs 收集工作表（及所属工作簿）已有全部对话式批注ID并计算最大序号尾数以防删后碰撞
 // 入参: s 目标工作表指针
 // 返回: map[string]bool 已占用ID集合, int64 已有最大序号尾数
 func xlsxCollectUsedCommentIDs(s *Sheet) (map[string]bool, int64) {
@@ -17096,7 +17559,7 @@ func xlsxCollectUsedCommentIDs(s *Sheet) (map[string]bool, int64) {
 	return used, maxSeq
 }
 
-// xlsxAllocUniqueCommentID 基于已占用ID集合与递增最大序号生成唯一线程批注GUID
+// xlsxAllocUniqueCommentID 基于已占用ID集合与递增最大序号生成唯一对话式批注GUID
 // 入参: prefix GUID前缀（如"{30000000-0000-0000-0001-"）, used 已占用ID集合, seq 递增序号指针
 // 返回: string 唯一GUID字符串
 func xlsxAllocUniqueCommentID(prefix string, used map[string]bool, seq *int64) string {
@@ -17389,8 +17852,8 @@ func xlsxWritePhoneticKey(kb *strings.Builder, phonetic string, runs []CellPhone
 	}
 }
 
-// xlsxTimelineCacheMatchesID 按整段数值或精确等值判断时间线缓存名是否匹配目标透视表CacheID
-// 入参: cacheName 时间线缓存名称, cacheID 透视表缓存编号
+// xlsxTimelineCacheMatchesID 按整段数值或精确等值判断日程表缓存名是否匹配目标透视表CacheID
+// 入参: cacheName 日程表缓存名称, cacheID 透视表缓存编号
 // 返回: bool 是否精确匹配
 func xlsxTimelineCacheMatchesID(cacheName string, cacheID int) bool {
 	s := strings.TrimSpace(cacheName)
@@ -18346,23 +18809,12 @@ func (b *xlsxStyleBuilder) addStyle(st *CellStyle) int {
 	return b.addStyleWithCheckbox(st, false)
 }
 
-// addStyleWithCheckbox 注册单元格样式并可选附加原生复选框xfControls扩展标记（带*CellStyle指针O(1)快缓存）
+// addStyleWithCheckbox 按样式值签名去重注册单元格样式并可选附加原生复选框xfControls扩展标记
 // 入参: st 单元格样式指针, isCheckbox 是否为复选框单元格
 // 返回: int cellXfs零基样式索引
 func (b *xlsxStyleBuilder) addStyleWithCheckbox(st *CellStyle, isCheckbox bool) int {
 	if st == nil && !isCheckbox {
 		return 0
-	}
-	if st != nil {
-		if isCheckbox {
-			if idx, ok := b.ptrCacheCB[st]; ok {
-				return idx
-			}
-		} else {
-			if idx, ok := b.ptrCache[st]; ok {
-				return idx
-			}
-		}
 	}
 	var base CellStyle
 	if st != nil {
@@ -18493,25 +18945,11 @@ func (b *xlsxStyleBuilder) addStyleWithCheckbox(st *CellStyle, isCheckbox bool) 
 		b.hasCheckbox = true
 	}
 	if idx, ok := b.xfIndex[xk]; ok {
-		if st != nil {
-			if isCheckbox {
-				b.ptrCacheCB[st] = idx
-			} else {
-				b.ptrCache[st] = idx
-			}
-		}
 		return idx
 	}
 	idx := len(b.xfs)
 	b.xfs = append(b.xfs, xk)
 	b.xfIndex[xk] = idx
-	if st != nil {
-		if isCheckbox {
-			b.ptrCacheCB[st] = idx
-		} else {
-			b.ptrCache[st] = idx
-		}
-	}
 	return idx
 }
 
@@ -18907,7 +19345,7 @@ func (wb *Workbook) DeleteSheet(name string) error {
 	return nil
 }
 
-// RenameSheet 重命名指定工作表并自动联动更新全工作簿公式、命名区域、图表、数据验证、条件格式、迷你图、表单控件、超级表、透视表与内部超链接引用
+// RenameSheet 重命名指定工作表并自动联动更新全工作簿公式、命名区域、图表、数据验证、条件格式、迷你图、表单控件、结构化表格、透视表与内部超链接引用
 // 入参: oldName 原工作表名称, newName 新工作表名称
 // 返回: error 参数非法、未找到或重名冲突错误
 func (wb *Workbook) RenameSheet(oldName, newName string) error {
@@ -18955,6 +19393,20 @@ func (wb *Workbook) RenameSheet(oldName, newName string) error {
 					nl := renameFn(cell.LinkLocation)
 					if nl != cell.LinkLocation {
 						cell.LinkLocation = nl
+						changed = true
+					}
+				}
+				if cell.DataTableR1 != "" {
+					nr1 := renameFn(cell.DataTableR1)
+					if nr1 != cell.DataTableR1 {
+						cell.DataTableR1 = nr1
+						changed = true
+					}
+				}
+				if cell.DataTableR2 != "" {
+					nr2 := renameFn(cell.DataTableR2)
+					if nr2 != cell.DataTableR2 {
+						cell.DataTableR2 = nr2
 						changed = true
 					}
 				}
@@ -19036,7 +19488,7 @@ func (wb *Workbook) RenameSheet(oldName, newName string) error {
 	return nil
 }
 
-// DuplicateSheet 深拷贝指定源工作表全部数据、样式、绘图、批注、验证与保护配置，独立克隆透视表部件并全局唯一重命名超级表、透视表、切片器与时间线
+// DuplicateSheet 深拷贝指定源工作表全部数据、样式、绘图、批注、验证与保护配置，独立克隆透视表部件并全局唯一重命名结构化表格、透视表、切片器与日程表
 // 入参: srcName 源工作表名称, dstName 新目标工作表名称
 // 返回: *Sheet 拷贝生成的新工作表指针, error 参数非法、未找到或重名错误
 func (wb *Workbook) DuplicateSheet(srcName, dstName string) (*Sheet, error) {
@@ -19507,7 +19959,7 @@ func (wb *Workbook) DeleteNamedStyle(name string) error {
 	return fmt.Errorf("%w: named style %q", ErrNotFound, name)
 }
 
-// AddCustomTableStyle 向工作簿追加或按名称覆写自定义超级表/透视表样式定义
+// AddCustomTableStyle 向工作簿追加或按名称覆写自定义结构化表格/透视表样式定义
 // 入参: ts 自定义表样式定义
 // 返回: error 空工作簿或非法参数错误
 func (wb *Workbook) AddCustomTableStyle(ts WorkbookTableStyle) error {
@@ -21094,7 +21546,7 @@ func (wb *Workbook) RefreshPivotTablesContext(ctx context.Context) error {
 					if hasValuesSlot && nDF >= 2 {
 						return []int{dataIdx}
 					}
-					return nil
+					return []int{0}
 				}
 				nodeIdxByField := make(map[int]int)
 				targetField := -1
@@ -22093,6 +22545,9 @@ func (s *Sheet) SetCell(row, col int, cell Cell) {
 		s.Rows[row] = rowMap
 	}
 	rowMap[col] = cell
+	if xlsxCellHasFormula(cell) {
+		s.hasFormula = true
+	}
 	if s.sharedIndexBuilt && strings.EqualFold(cell.FormulaType, "shared") && cell.FormulaSharedIndex >= 0 {
 		s.recordSharedCellSpan(cell.FormulaSharedIndex, row, col, cell.FormulaRef)
 	}
@@ -22274,6 +22729,9 @@ func (s *Sheet) SetCellFormula(row, col int, formula string) {
 		Style:              existing.Style,
 	}
 	s.SetCell(row, col, cell)
+	if f != "" {
+		s.hasFormula = true
+	}
 }
 
 // SetCellImage 在指定零基行列设置单元格内嵌图片（Office 365 Place in Cell）
@@ -22384,7 +22842,7 @@ func (s *Sheet) SetCellStyle(row, col int, style *CellStyle) {
 
 // SetRowStyle 为指定零基行设置或清除行级默认样式（nil清除行样式）
 // 入参: row 零基行号, style 行默认单元格样式指针
-// 返回: error 空工作表或行号越界错误
+// 返回: error 接收者为nil或行号越界错误
 func (s *Sheet) SetRowStyle(row int, style *CellStyle) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -22408,7 +22866,7 @@ func (s *Sheet) SetRowStyle(row int, style *CellStyle) error {
 
 // SetColStyle 为指定零基列设置或清除列级默认样式（nil清除列样式）
 // 入参: col 零基列号, style 列默认单元格样式指针
-// 返回: error 空工作表或列号越界错误
+// 返回: error 接收者为nil或列号越界错误
 func (s *Sheet) SetColStyle(col int, style *CellStyle) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -22448,7 +22906,7 @@ func (s *Sheet) SetColStyle(col int, style *CellStyle) error {
 
 // SetRangeStyle 为指定零基起止行列闭区间内的所有单元格批量设置样式并自动规范化坐标序
 // 入参: startRow 起始零基行号, startCol 起始零基列号, endRow 结束零基行号, endCol 结束零基列号, style 单元格样式指针
-// 返回: error 空工作表或坐标越界错误
+// 返回: error 接收者为nil或坐标越界错误
 func (s *Sheet) SetRangeStyle(startRow, startCol, endRow, endCol int, style *CellStyle) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -22472,7 +22930,7 @@ func (s *Sheet) SetRangeStyle(startRow, startCol, endRow, endCol int, style *Cel
 
 // SetRangeBorder 为指定零基起止行列闭区间按外框与内网格设置区域边框，完整保留各单元格原有非边框样式
 // 入参: startRow 起始零基行号, startCol 起始零基列号, endRow 结束零基行号, endCol 结束零基列号, outer 外边框线型颜色（nil不改外框）, inner 内网格线型颜色（nil不改内框）
-// 返回: error 空工作表或坐标越界错误
+// 返回: error 接收者为nil或坐标越界错误
 func (s *Sheet) SetRangeBorder(startRow, startCol, endRow, endCol int, outer, inner *CellBorder) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -22537,7 +22995,7 @@ func (s *Sheet) SetRangeBorder(startRow, startCol, endRow, endCol int, outer, in
 
 // MergeCells 合并指定零基起止行列矩形区域并更新工作表最大边界（越界或与已有合并区域重叠返回错误）
 // 入参: startRow 起始零基行号, startCol 起始零基列号, endRow 结束零基行号, endCol 结束零基列号
-// 返回: error 空工作表、坐标越界或区域重叠冲突错误
+// 返回: error 接收者为nil、坐标越界或区域重叠冲突错误
 func (s *Sheet) MergeCells(startRow, startCol, endRow, endCol int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -22575,7 +23033,7 @@ func (s *Sheet) MergeCells(startRow, startCol, endRow, endCol int) error {
 
 // SetColWidthPt 设置指定零基列的宽度（单位pt）
 // 入参: col 零基列号, widthPt 列宽磅值
-// 返回: error 空工作表、列号越界或宽度非法错误
+// 返回: error 接收者为nil、列号越界或宽度非法错误
 func (s *Sheet) SetColWidthPt(col int, widthPt float64) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -22598,7 +23056,7 @@ func (s *Sheet) SetColWidthPt(col int, widthPt float64) error {
 
 // SetRowHeight 设置指定零基行的高度（单位pt）并标记为显式行高
 // 入参: row 零基行号, heightPt 行高磅值（非负有限实数）
-// 返回: error 空工作表、行号越界或行高非法错误
+// 返回: error 接收者为nil、行号越界或行高非法错误
 func (s *Sheet) SetRowHeight(row int, heightPt float64) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -22623,7 +23081,7 @@ func (s *Sheet) SetRowHeight(row int, heightPt float64) error {
 
 // SetColHidden 独立设置指定零基列的隐藏状态而不覆写其原始列宽
 // 入参: col 零基列号, hidden 是否隐藏该列
-// 返回: error 空工作表或列号越界错误
+// 返回: error 接收者为nil或列号越界错误
 func (s *Sheet) SetColHidden(col int, hidden bool) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -22645,7 +23103,7 @@ func (s *Sheet) SetColHidden(col int, hidden bool) error {
 
 // SetRowHidden 独立设置指定零基行的隐藏状态而不覆写其原始行高
 // 入参: row 零基行号, hidden 是否隐藏该行
-// 返回: error 空工作表或行号越界错误
+// 返回: error 接收者为nil或行号越界错误
 func (s *Sheet) SetRowHidden(row int, hidden bool) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -22691,8 +23149,8 @@ func (s *Sheet) AddShape(shape SheetShape) {
 	s.Shapes = append(s.Shapes, xlsxCloneSheetShape(shape))
 }
 
-// AddTable 向工作表追加Excel超级表ListObject、自动生成计算列与汇总行公式并更新最大边界
-// 入参: tbl 超级表定义
+// AddTable 向工作表追加Excel结构化表格ListObject、自动生成计算列与汇总行公式并更新最大边界
+// 入参: tbl 结构化表格定义
 func (s *Sheet) AddTable(tbl SheetTable) {
 	if s == nil {
 		return
@@ -22717,9 +23175,9 @@ func (s *Sheet) AddTable(tbl SheetTable) {
 	}
 }
 
-// UpdateTable 按表名查找并更新工作表中的超级表定义，同步刷新计算列公式、汇总行公式与边界
-// 入参: name 目标超级表名称(或显示名), tbl 更新后的超级表定义
-// 返回: error 空工作表、无效坐标区域或未找到目标超级表错误
+// UpdateTable 按表名查找并更新工作表中的结构化表格定义，同步刷新计算列公式、汇总行公式与边界
+// 入参: name 目标结构化表格名称(或显示名), tbl 更新后的结构化表格定义
+// 返回: error 接收者为nil、无效坐标区域或未找到目标结构化表格错误
 func (s *Sheet) UpdateTable(name string, tbl SheetTable) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -22771,9 +23229,9 @@ func (s *Sheet) UpdateTable(name string, tbl SheetTable) error {
 	return nil
 }
 
-// ResizeTable 按表名调整超级表矩形范围，同步更新列定义、AutoFilter/SortState区域并重算计算列与汇总行公式
-// 入参: name 目标超级表名称(或显示名), newRef 新零基矩形区域
-// 返回: error 空工作表、无效区域或未找到目标超级表错误
+// ResizeTable 按表名调整结构化表格矩形范围，同步更新列定义、AutoFilter/SortState区域并重算计算列与汇总行公式
+// 入参: name 目标结构化表格名称(或显示名), newRef 新零基矩形区域
+// 返回: error 接收者为nil、无效区域或未找到目标结构化表格错误
 func (s *Sheet) ResizeTable(name string, newRef CellRange) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -23040,7 +23498,7 @@ func (s *Sheet) SetFreezePane(rows, cols int) {
 
 // CellByRef 按Excel单元格坐标引用(如"A1")读取完整Cell结构
 // 入参: ref A1格式单元格坐标引用
-// 返回: Cell 读取到的单元格值, error 空工作表或引用格式非法错误
+// 返回: Cell 读取到的单元格值, error 接收者为nil或引用格式非法错误
 func (s *Sheet) CellByRef(ref string) (Cell, error) {
 	if s == nil {
 		return Cell{}, fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -23054,7 +23512,7 @@ func (s *Sheet) CellByRef(ref string) (Cell, error) {
 
 // CellValueByRef 按Excel单元格坐标引用(如"A1")读取单元格的格式化显示文本、原始值或公式文本
 // 入参: ref A1格式单元格坐标引用, opts 可选读取配置（优先级Formula>Raw>显示文本）
-// 返回: string 单元格文本值, error 空工作表或引用格式非法错误
+// 返回: string 单元格文本值, error 接收者为nil或引用格式非法错误
 func (s *Sheet) CellValueByRef(ref string, opts ...SheetReadOptions) (string, error) {
 	cell, err := s.CellByRef(ref)
 	if err != nil {
@@ -23069,7 +23527,7 @@ func (s *Sheet) CellValueByRef(ref string, opts ...SheetReadOptions) (string, er
 
 // SetCellValueByRef 按Excel单元格坐标引用(如"A1")设置单元格Go原生值
 // 入参: ref A1格式单元格坐标引用, val Go原生单元格值
-// 返回: error 空工作表或引用格式非法错误
+// 返回: error 接收者为nil或引用格式非法错误
 func (s *Sheet) SetCellValueByRef(ref string, val any) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -23084,7 +23542,7 @@ func (s *Sheet) SetCellValueByRef(ref string, val any) error {
 
 // SetCellFormulaByRef 按Excel单元格坐标引用(如"B2")设置单元格公式表达式
 // 入参: ref A1格式单元格坐标引用, formula 公式表达式
-// 返回: error 空工作表或引用格式非法错误
+// 返回: error 接收者为nil或引用格式非法错误
 func (s *Sheet) SetCellFormulaByRef(ref, formula string) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -23099,7 +23557,7 @@ func (s *Sheet) SetCellFormulaByRef(ref, formula string) error {
 
 // SetCellStyleByRef 按Excel单元格坐标引用(如"A1")设置单元格样式
 // 入参: ref A1格式单元格坐标引用, style 单元格样式指针
-// 返回: error 空工作表或引用格式非法错误
+// 返回: error 接收者为nil或引用格式非法错误
 func (s *Sheet) SetCellStyleByRef(ref string, style *CellStyle) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -23114,7 +23572,7 @@ func (s *Sheet) SetCellStyleByRef(ref string, style *CellStyle) error {
 
 // SetColWidthChars 按Excel字符数宽度单位设置指定零基列的宽度
 // 入参: col 零基列号, chars Excel字符单位宽度
-// 返回: error 空工作表、列号越界或宽度非法错误
+// 返回: error 接收者为nil、列号越界或宽度非法错误
 func (s *Sheet) SetColWidthChars(col int, chars float64) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -23138,7 +23596,7 @@ func (s *Sheet) SetColWidthChars(col int, chars float64) error {
 
 // ClearCellValue 清空指定零基行列单元格的值、公式、富文本、内嵌图片与复选框，保留样式与超链接
 // 入参: row 零基行号, col 零基列号
-// 返回: error 空工作表或坐标越界错误
+// 返回: error 接收者为nil或坐标越界错误
 func (s *Sheet) ClearCellValue(row, col int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -23187,7 +23645,7 @@ func (s *Sheet) ClearCellValue(row, col int) error {
 
 // ClearCellValueByRef 清空指定引用单元格的值、公式、富文本、内嵌图片与复选框，保留样式与超链接
 // 入参: ref A1格式单元格坐标引用
-// 返回: error 空工作表或引用格式非法错误
+// 返回: error 接收者为nil或引用格式非法错误
 func (s *Sheet) ClearCellValueByRef(ref string) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -23201,7 +23659,7 @@ func (s *Sheet) ClearCellValueByRef(ref string) error {
 
 // ClearCellStyle 清空指定零基行列单元格的样式与条件色并刷新显示文本，保留单元格值、公式与超链接
 // 入参: row 零基行号, col 零基列号
-// 返回: error 空工作表或坐标越界错误
+// 返回: error 接收者为nil或坐标越界错误
 func (s *Sheet) ClearCellStyle(row, col int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -23237,7 +23695,7 @@ func (s *Sheet) ClearCellStyle(row, col int) error {
 
 // ClearCellStyleByRef 清空指定引用单元格的样式与条件色并刷新显示文本，保留单元格值、公式与超链接
 // 入参: ref A1格式单元格坐标引用
-// 返回: error 空工作表或引用格式非法错误
+// 返回: error 接收者为nil或引用格式非法错误
 func (s *Sheet) ClearCellStyleByRef(ref string) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -23251,7 +23709,7 @@ func (s *Sheet) ClearCellStyleByRef(ref string) error {
 
 // GroupRows 将指定零基行区间设为大纲分组（层级递增封顶7级），collapsed为true时联动设置摘要行折叠态并隐藏组内行
 // 入参: startRow 起始零基行号, endRow 结束零基行号, collapsed 是否折叠隐藏该组
-// 返回: error 空工作表或行号越界错误
+// 返回: error 接收者为nil或行号越界错误
 func (s *Sheet) GroupRows(startRow, endRow int, collapsed bool) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -23301,7 +23759,7 @@ func (s *Sheet) GroupRows(startRow, endRow int, collapsed bool) error {
 
 // GroupCols 将指定零基列区间设为大纲分组（层级递增封顶7级），collapsed为true时联动设置摘要列折叠态并隐藏组内列
 // 入参: startCol 起始零基列号, endCol 结束零基列号, collapsed 是否折叠隐藏该组
-// 返回: error 空工作表或列号越界错误
+// 返回: error 接收者为nil或列号越界错误
 func (s *Sheet) GroupCols(startCol, endCol int, collapsed bool) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -23351,25 +23809,21 @@ func (s *Sheet) GroupCols(startCol, endCol int, collapsed bool) error {
 	return nil
 }
 
-// AutoFitColWidth 基于真实字体度量、富文本与数字格式显示文本自动计算并设置指定零基列的最佳列宽
-// 入参: col 零基列号
-// 返回: error 空工作表或列号越界错误
-func (s *Sheet) AutoFitColWidth(col int) error {
-	_, err := s.AutoFitColWidthWithOptions(col, SheetAutoFitOptions{})
-	return err
-}
-
-// AutoFitColWidthWithOptions 按指定宽度上下限、留白与合并单元格参与开关使用真实字体度量计算并设置列宽
-// 入参: col 零基列号, opts 自动列宽配置选项
-// 返回: float64 实际设置后的列宽磅值, error 空工作表或列号越界错误
-func (s *Sheet) AutoFitColWidthWithOptions(col int, opts SheetAutoFitOptions) (float64, error) {
+// AutoFitColWidth 基于真实字体度量、富文本与数字格式显示文本按可选配置自动计算并设置指定零基列的最佳列宽
+// 入参: col 零基列号, opts 可选自动列宽配置选项（多次传入取末项）
+// 返回: float64 实际设置后的列宽磅值, error 接收者为nil或列号越界错误
+func (s *Sheet) AutoFitColWidth(col int, opts ...SheetAutoFitOptions) (float64, error) {
 	if s == nil {
 		return 0, fmt.Errorf("%w: sheet", ErrNilArgument)
 	}
 	if col < 0 {
 		return 0, fmt.Errorf("%w: col %d", ErrOutOfRange, col)
 	}
-	ctx := xlsxNewAutoFitCtx(s, opts)
+	var opt SheetAutoFitOptions
+	if len(opts) > 0 {
+		opt = opts[len(opts)-1]
+	}
+	ctx := xlsxNewAutoFitCtx(s, opt)
 	var colMerges []CellRange
 	for _, m := range s.Merges {
 		if m.EndCol > m.StartCol && col >= m.StartCol && col <= m.EndCol {
@@ -23396,7 +23850,7 @@ func (s *Sheet) AutoFitColWidthWithOptions(col int, opts SheetAutoFitOptions) (f
 			maxW = w
 		}
 	}
-	if opts.IncludeMerged {
+	if opt.IncludeMerged {
 		for _, m := range colMerges {
 			master := s.Cell(m.StartRow, m.StartCol)
 			if w := xlsxAutoFitMeasureCell(s, &ctx, m.StartRow, m.StartCol, master); w > 0 {
@@ -23411,8 +23865,8 @@ func (s *Sheet) AutoFitColWidthWithOptions(col int, opts SheetAutoFitOptions) (f
 }
 
 // AutoFitAllCols 单遍遍历工作表全部有效数据与合并列批量执行自动列宽计算与设置
-// 入参: opts 可选自动列宽配置选项
-// 返回: error 空工作表错误
+// 入参: opts 可选自动列宽配置选项（多次传入取末项）
+// 返回: error 接收者为nil错误
 func (s *Sheet) AutoFitAllCols(opts ...SheetAutoFitOptions) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -23500,7 +23954,7 @@ func (s *Sheet) AutoFitAllCols(opts ...SheetAutoFitOptions) error {
 
 // AutoFitRowHeight 基于字号、富文本、合并跨度、跨列居中、缩进、自动折行与文本旋转自动估算并设置指定零基行的最佳行高
 // 入参: row 零基行号
-// 返回: error 空工作表或行号越界错误
+// 返回: error 接收者为nil或行号越界错误
 func (s *Sheet) AutoFitRowHeight(row int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -23746,7 +24200,7 @@ func (s *Sheet) AutoFitRowHeight(row int) error {
 }
 
 // AutoFitAllRows 遍历工作表已存在内容及合并单元格涉及的全部零基行并依次自动估算最佳行高
-// 返回: error 空工作表或行高更新错误
+// 返回: error 接收者为nil或行高更新错误
 func (s *Sheet) AutoFitAllRows() error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -23780,7 +24234,7 @@ func (s *Sheet) AutoFitAllRows() error {
 
 // ClearCell 清除指定零基行列单元格的内容与样式并在行变空时回收行映射
 // 入参: row 零基行号, col 零基列号
-// 返回: error 空工作表或坐标越界错误
+// 返回: error 接收者为nil或坐标越界错误
 func (s *Sheet) ClearCell(row, col int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -23811,7 +24265,7 @@ func (s *Sheet) ClearCell(row, col int) error {
 
 // ClearCellByRef 清除指定引用单元格的内容与样式并在行变空时回收行映射
 // 入参: ref A1格式单元格坐标引用
-// 返回: error 空工作表或引用格式非法错误
+// 返回: error 接收者为nil或引用格式非法错误
 func (s *Sheet) ClearCellByRef(ref string) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -23825,7 +24279,7 @@ func (s *Sheet) ClearCellByRef(ref string) error {
 
 // UnmergeCells 取消与指定零基起止行列矩形完全匹配或相交的合并单元格（越界返回ErrOutOfRange）
 // 入参: startRow 起始零基行号, startCol 起始零基列号, endRow 结束零基行号, endCol 结束零基列号
-// 返回: error 空工作表或坐标越界错误
+// 返回: error 接收者为nil或坐标越界错误
 func (s *Sheet) UnmergeCells(startRow, startCol, endRow, endCol int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -23873,7 +24327,7 @@ func (s *Sheet) Comment(row, col int) (*SheetComment, bool) {
 	return nil, false
 }
 
-// AddComment 设置单元格批注：传统批注同格已存在时原地覆写，现代线程批注同格同非空ID原地更新否则追加
+// AddComment 设置单元格批注：传统批注同格已存在时原地覆写，现代对话式批注同格同非空ID原地更新否则追加
 // 入参: c 单元格批注定义
 func (s *Sheet) AddComment(c SheetComment) {
 	if s == nil || c.Row < 0 || c.Col < 0 {
@@ -23993,7 +24447,7 @@ func (s *Sheet) AddDataValidation(dv DataValidation) {
 
 // SetProtection 设置工作表保护配置（提供明文Password时自动派生SHA-512保护哈希）
 // 入参: prot 工作表保护配置
-// 返回: error 空工作表或保护口令哈希派生错误
+// 返回: error 接收者为nil或保护口令哈希派生错误
 func (s *Sheet) SetProtection(prot SheetProtection) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -24045,9 +24499,9 @@ func (s *Sheet) VerifyProtectionPasswordContext(ctx context.Context, pw []byte) 
 	return len(s.Protection.Hash.Hash) == 0 && s.Protection.Hash.LegacyXOR == 0 && len(s.Protection.Password) > 0 && subtle.ConstantTimeCompare(s.Protection.Password, pw) == 1, nil
 }
 
-// ReplyComment 向指定零基行列单元格的线程批注追加一条回复条目
-// 入参: row 零基行号, col 零基列号, parentID 父批注ID（为空时自动挂载该格首条线程批注）, author 回复作者名称, text 回复正文
-// 返回: SheetComment 新创建的回复批注条目, error 空工作表、坐标越界、未找到父批注或内容为空错误
+// ReplyComment 向指定零基行列单元格的对话式批注追加一条回复条目
+// 入参: row 零基行号, col 零基列号, parentID 父批注ID（为空时自动挂载该格首条对话式批注）, author 回复作者名称, text 回复正文
+// 返回: SheetComment 新创建的回复批注条目, error 接收者为nil、坐标越界、未找到父批注或内容为空错误
 func (s *Sheet) ReplyComment(row, col int, parentID, author, text string) (SheetComment, error) {
 	if s == nil {
 		return SheetComment{}, fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -24103,9 +24557,9 @@ func (s *Sheet) ReplyComment(row, col int, parentID, author, text string) (Sheet
 	return reply, nil
 }
 
-// ResolveComment 设置指定零基行列单元格线程批注的已解决状态（commentID为空时作用于该格根线程批注）
+// ResolveComment 设置指定零基行列单元格对话式批注的已解决状态（commentID为空时作用于该格根对话式批注）
 // 入参: row 零基行号, col 零基列号, commentID 目标批注ID（可为空）, resolved 是否标记为已解决
-// 返回: error 空工作表、坐标越界或未找到批注错误
+// 返回: error 接收者为nil、坐标越界或未找到批注错误
 func (s *Sheet) ResolveComment(row, col int, commentID string, resolved bool) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -24142,7 +24596,7 @@ func (s *Sheet) ResolveComment(row, col int, commentID string, resolved bool) er
 
 // AddSlicer 向工作表追加切片器控件定义
 // 入参: sl 切片器定义
-// 返回: error 空工作表错误
+// 返回: error 接收者为nil错误
 func (s *Sheet) AddSlicer(sl SheetSlicer) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -24163,7 +24617,7 @@ func (s *Sheet) AddSlicer(sl SheetSlicer) error {
 
 // DeleteSlicer 按名称删除工作表中的切片器（大小写不敏感）
 // 入参: name 切片器名称
-// 返回: error 空工作表、非法名称或未找到错误
+// 返回: error 接收者为nil、非法名称或未找到错误
 func (s *Sheet) DeleteSlicer(name string) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -24180,9 +24634,9 @@ func (s *Sheet) DeleteSlicer(name string) error {
 	return fmt.Errorf("%w: slicer %q", ErrNotFound, name)
 }
 
-// AddTimeline 向工作表追加时间线控件定义
-// 入参: tl 时间线定义
-// 返回: error 空工作表错误
+// AddTimeline 向工作表追加日程表控件定义
+// 入参: tl 日程表定义
+// 返回: error 接收者为nil错误
 func (s *Sheet) AddTimeline(tl SheetTimeline) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -24212,9 +24666,9 @@ func (s *Sheet) AddTimeline(tl SheetTimeline) error {
 	return nil
 }
 
-// DeleteTimeline 按名称删除工作表中的时间线控件（大小写不敏感）
-// 入参: name 时间线名称
-// 返回: error 空工作表、非法名称或未找到错误
+// DeleteTimeline 按名称删除工作表中的日程表控件（大小写不敏感）
+// 入参: name 日程表名称
+// 返回: error 接收者为nil、非法名称或未找到错误
 func (s *Sheet) DeleteTimeline(name string) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -24233,7 +24687,7 @@ func (s *Sheet) DeleteTimeline(name string) error {
 
 // AddFormControl 向工作表追加传统表单控件定义
 // 入参: fc 表单控件定义
-// 返回: error 空工作表错误
+// 返回: error 接收者为nil错误
 func (s *Sheet) AddFormControl(fc SheetFormControl) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -24252,7 +24706,7 @@ func (s *Sheet) AddFormControl(fc SheetFormControl) error {
 
 // DeleteFormControl 按零基索引删除工作表中的表单控件
 // 入参: index 表单控件零基索引
-// 返回: error 空工作表或索引越界错误
+// 返回: error 接收者为nil或索引越界错误
 func (s *Sheet) DeleteFormControl(index int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -24266,7 +24720,7 @@ func (s *Sheet) DeleteFormControl(index int) error {
 
 // AddProtectedRange 向工作表追加允许编辑区域配置（提供明文Password时自动派生SHA-512口令哈希）
 // 入参: pr 允许编辑区域配置
-// 返回: error 空工作表或非法区域错误
+// 返回: error 接收者为nil或非法区域错误
 func (s *Sheet) AddProtectedRange(pr SheetProtectedRange) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -24300,7 +24754,7 @@ func (s *Sheet) AddProtectedRange(pr SheetProtectedRange) error {
 
 // DeleteProtectedRange 按名称删除工作表中的允许编辑区域（大小写不敏感）
 // 入参: name 允许编辑区域名称
-// 返回: error 空工作表、非法名称或未找到错误
+// 返回: error 接收者为nil、非法名称或未找到错误
 func (s *Sheet) DeleteProtectedRange(name string) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -24354,7 +24808,7 @@ func (s *Sheet) AddSparklineGroup(sg SparklineGroup) {
 
 // DeleteImage 按零基索引删除工作表中的锚定图片并同步清理已加载绘图缓存
 // 入参: index 锚定图片零基索引
-// 返回: error 空工作表或索引越界错误
+// 返回: error 接收者为nil或索引越界错误
 func (s *Sheet) DeleteImage(index int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -24381,7 +24835,7 @@ func (s *Sheet) DeleteImage(index int) error {
 
 // DeleteChart 按零基索引删除工作表中的锚定图表并同步清理已加载绘图缓存
 // 入参: index 锚定图表零基索引
-// 返回: error 空工作表或索引越界错误
+// 返回: error 接收者为nil或索引越界错误
 func (s *Sheet) DeleteChart(index int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -24406,9 +24860,9 @@ func (s *Sheet) DeleteChart(index int) error {
 	return nil
 }
 
-// DeleteTable 按超级表名称删除工作表中的ListObject定义
-// 入参: name 超级表名称
-// 返回: error 空工作表或未找到错误
+// DeleteTable 按结构化表格名称删除工作表中的ListObject定义
+// 入参: name 结构化表格名称
+// 返回: error 接收者为nil或未找到错误
 func (s *Sheet) DeleteTable(name string) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -24440,7 +24894,7 @@ func (s *Sheet) DeleteTable(name string) error {
 
 // DeleteDataValidation 按零基索引删除工作表中的数据验证规则
 // 入参: index 数据验证规则零基索引
-// 返回: error 空工作表或索引越界错误
+// 返回: error 接收者为nil或索引越界错误
 func (s *Sheet) DeleteDataValidation(index int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -24454,7 +24908,7 @@ func (s *Sheet) DeleteDataValidation(index int) error {
 
 // DeleteConditionalFormatting 按零基索引删除工作表中的条件格式规则组
 // 入参: index 条件格式规则组零基索引
-// 返回: error 空工作表或索引越界错误
+// 返回: error 接收者为nil或索引越界错误
 func (s *Sheet) DeleteConditionalFormatting(index int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -24466,7 +24920,7 @@ func (s *Sheet) DeleteConditionalFormatting(index int) error {
 	return nil
 }
 
-// shiftAxisMetadata 统一执行行或列插入与删除的单元格、尺寸、样式、合并、批注、公式（含跨表联动）、定义名称、图表、透视表、切片器、时间线、表单控件、忽略错误、窗格、验证、表格、迷你图与绘图锚点全联动平移
+// shiftAxisMetadata 统一执行行或列插入与删除的单元格、尺寸、样式、合并、批注、公式（含跨表联动）、定义名称、图表、透视表、切片器、日程表、表单控件、忽略错误、窗格、验证、表格、迷你图与绘图锚点全联动平移
 // 入参: isRow 是否沿行轴平移, at 变更起始零基位置, delta 偏移行数或列数（正增负删）
 func (s *Sheet) shiftAxisMetadata(isRow bool, at, delta int) {
 	if s == nil || at < 0 || delta == 0 {
@@ -25368,7 +25822,7 @@ func (s *Sheet) shiftAxisMetadata(isRow bool, at, delta int) {
 
 // InsertRows 在零基行row之前插入count行并自动平移单元格、行高、隐藏、合并、批注、公式、验证、表格与绘图锚点（越界返回ErrOutOfRange）
 // 入参: row 插入位置零基行号, count 插入行数
-// 返回: error 空工作表或行号越界错误
+// 返回: error 接收者为nil或行号越界错误
 func (s *Sheet) InsertRows(row, count int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -25385,7 +25839,7 @@ func (s *Sheet) InsertRows(row, count int) error {
 
 // DeleteRows 从零基行startRow起连续删除count行并同步平移关联数据与元数据
 // 入参: startRow 删除起始零基行号, count 删除行数
-// 返回: error 空工作表或行号越界错误
+// 返回: error 接收者为nil或行号越界错误
 func (s *Sheet) DeleteRows(startRow, count int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -25402,7 +25856,7 @@ func (s *Sheet) DeleteRows(startRow, count int) error {
 
 // InsertCols 在零基列col之前插入count列并自动平移单元格、列宽、隐藏、合并、批注、公式、验证、表格与绘图锚点（越界返回ErrOutOfRange）
 // 入参: col 插入位置零基列号, count 插入列数
-// 返回: error 空工作表或列号越界错误
+// 返回: error 接收者为nil或列号越界错误
 func (s *Sheet) InsertCols(col, count int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -25419,7 +25873,7 @@ func (s *Sheet) InsertCols(col, count int) error {
 
 // DeleteCols 从零基列startCol起连续删除count列并同步平移关联数据与元数据
 // 入参: startCol 删除起始零基列号, count 删除列数
-// 返回: error 空工作表或列号越界错误
+// 返回: error 接收者为nil或列号越界错误
 func (s *Sheet) DeleteCols(startCol, count int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -25584,7 +26038,7 @@ func (s *Sheet) AddPivotTable(pt PivotTable) error {
 
 // DeletePivotTable 按名称删除工作表中的数据透视表（大小写不敏感）
 // 入参: name 透视表名称
-// 返回: error 空工作表或未找到错误
+// 返回: error 接收者为nil或未找到错误
 func (s *Sheet) DeletePivotTable(name string) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -25600,7 +26054,7 @@ func (s *Sheet) DeletePivotTable(name string) error {
 
 // CopyRange 将源矩形区域的单元格值、样式、富文本、内嵌图片、超链接、合并格、批注、条件格式与数据验证复制到目标起始位置并自动平移相对公式引用
 // 入参: srcStartRow 源起始零基行号, srcStartCol 源起始零基列号, srcEndRow 源结束零基行号, srcEndCol 源结束零基列号, dstRow 目标起始零基行号, dstCol 目标起始零基列号
-// 返回: error 空工作表或坐标越界错误
+// 返回: error 接收者为nil或坐标越界错误
 func (s *Sheet) CopyRange(srcStartRow, srcStartCol, srcEndRow, srcEndCol, dstRow, dstCol int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -25829,7 +26283,7 @@ func (s *Sheet) CopyRange(srcStartRow, srcStartCol, srcEndRow, srcEndCol, dstRow
 
 // MoveRange 将源矩形区域完整移动至目标起始位置（随迁合并格、批注、条件格式、数据验证与超链接，保护区外共享公式从格并重指向全工作簿指向源区域的公式引用）
 // 入参: srcStartRow 源起始零基行号, srcStartCol 源起始零基列号, srcEndRow 源结束零基行号, srcEndCol 源结束零基列号, dstRow 目标起始零基行号, dstCol 目标起始零基列号
-// 返回: error 空工作表或坐标越界错误
+// 返回: error 接收者为nil或坐标越界错误
 func (s *Sheet) MoveRange(srcStartRow, srcStartCol, srcEndRow, srcEndCol, dstRow, dstCol int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -26157,14 +26611,14 @@ func (s *Sheet) MoveRange(srcStartRow, srcStartCol, srcEndRow, srcEndCol, dstRow
 
 // SortRange 按多列升降序排序键对指定矩形区域内的行执行稳定排序（支持按值、填充色、字体色、条件格式图标、自定义列表排序并随迁批注、合并格、超链接、数据验证与条件格式）
 // 入参: startRow 起始零基行号, startCol 起始零基列号, endRow 结束零基行号, endCol 结束零基列号, keys 排序键列表（Ref指定列如"A"或"A1:A10"）
-// 返回: error 空工作表或坐标越界错误
+// 返回: error 接收者为nil或坐标越界错误
 func (s *Sheet) SortRange(startRow, startCol, endRow, endCol int, keys ...SheetSortCondition) error {
 	return s.SortRangeWithState(startRow, startCol, endRow, endCol, SheetSortState{Conditions: keys})
 }
 
 // SortRangeWithState 按完整SheetSortState配置对指定矩形区域执行行排序或横向按列排序（支持填充色、字体色、图标、自定义列表、区分大小写并随迁批注、合并格、超链接、数据验证与条件格式）
 // 入参: startRow 起始零基行号, startCol 起始零基列号, endRow 结束零基行号, endCol 结束零基列号, state 排序状态配置
-// 返回: error 空工作表或坐标越界错误
+// 返回: error 接收者为nil或坐标越界错误
 func (s *Sheet) SortRangeWithState(startRow, startCol, endRow, endCol int, state SheetSortState) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -26727,8 +27181,8 @@ func (s *Sheet) SortRangeWithState(startRow, startCol, endRow, endCol int, state
 	return nil
 }
 
-// ApplyAutoFilter 根据工作表AutoFilter、超级表内置AutoFilter、表关联切片器与SortState实时排序并过滤匹配行，精准维护筛选隐藏行以与手动隐藏行隔离
-// 返回: error 空工作表或排序错误
+// ApplyAutoFilter 根据工作表AutoFilter、结构化表格内置AutoFilter、表关联切片器与SortState实时排序并过滤匹配行，精准维护筛选隐藏行以与手动隐藏行隔离
+// 返回: error 接收者为nil或排序错误
 func (s *Sheet) ApplyAutoFilter() error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -26977,7 +27431,7 @@ func (s *Sheet) ApplyAutoFilter() error {
 
 // UngroupRows 降低指定闭区间零基行的分组大纲层级（降为0时移除分组并解除隐藏）
 // 入参: startRow 起始零基行号, endRow 结束零基行号
-// 返回: error 空工作表或行号越界错误
+// 返回: error 接收者为nil或行号越界错误
 func (s *Sheet) UngroupRows(startRow, endRow int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -27001,7 +27455,7 @@ func (s *Sheet) UngroupRows(startRow, endRow int) error {
 
 // UngroupCols 降低指定闭区间零基列的分组大纲层级（降为0时移除分组并解除隐藏）
 // 入参: startCol 起始零基列号, endCol 结束零基列号
-// 返回: error 空工作表或列号越界错误
+// 返回: error 接收者为nil或列号越界错误
 func (s *Sheet) UngroupCols(startCol, endCol int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -27026,7 +27480,7 @@ func (s *Sheet) UngroupCols(startCol, endCol int) error {
 
 // SetRowCollapsed 设置指定零基行的大纲折叠按钮状态并按OutlineSummaryBelow联动更新相邻大纲分组成员行的隐藏态
 // 入参: row 零基行号, collapsed 是否标记为折叠
-// 返回: error 空工作表或行号越界错误
+// 返回: error 接收者为nil或行号越界错误
 func (s *Sheet) SetRowCollapsed(row int, collapsed bool) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -27102,7 +27556,7 @@ func (s *Sheet) SetRowCollapsed(row int, collapsed bool) error {
 
 // SetColCollapsed 设置指定零基列的大纲折叠按钮状态并按OutlineSummaryRight联动更新相邻大纲分组成员列的隐藏态
 // 入参: col 零基列号, collapsed 是否标记为折叠
-// 返回: error 空工作表或列号越界错误
+// 返回: error 接收者为nil或列号越界错误
 func (s *Sheet) SetColCollapsed(col int, collapsed bool) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -27174,7 +27628,7 @@ func (s *Sheet) SetColCollapsed(col int, collapsed bool) error {
 
 // DeleteShape 按零基索引删除工作表中的矢量形状并同步清理已加载绘图缓存
 // 入参: index 矢量形状零基索引
-// 返回: error 空工作表或索引越界错误
+// 返回: error 接收者为nil或索引越界错误
 func (s *Sheet) DeleteShape(index int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -27201,7 +27655,7 @@ func (s *Sheet) DeleteShape(index int) error {
 
 // DeleteSparklineGroup 按零基索引删除工作表中的迷你图分组
 // 入参: index 迷你图分组零基索引
-// 返回: error 空工作表或索引越界错误
+// 返回: error 接收者为nil或索引越界错误
 func (s *Sheet) DeleteSparklineGroup(index int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -27229,7 +27683,7 @@ func (s *Sheet) SetTabColor(c *gfxgo.Color) {
 
 // AddRowBreak 在指定零基行上方插入手动水平分页符（row为新页起始0基行号）
 // 入参: row 新页起始零基行号（须大于0）
-// 返回: error 空工作表或行号越界错误
+// 返回: error 接收者为nil或行号越界错误
 func (s *Sheet) AddRowBreak(row int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -27257,7 +27711,7 @@ func (s *Sheet) AddRowBreak(row int) error {
 
 // AddColBreak 在指定零基列左侧插入手动垂直分页符（col为新页起始0基列号）
 // 入参: col 新页起始零基列号（须大于0）
-// 返回: error 空工作表或列号越界错误
+// 返回: error 接收者为nil或列号越界错误
 func (s *Sheet) AddColBreak(col int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -27285,7 +27739,7 @@ func (s *Sheet) AddColBreak(col int) error {
 
 // DeleteRowBreak 删除指定零基行上方的水平分页符
 // 入参: row 分页符对应的零基行号（须大于0）
-// 返回: error 空工作表、行号越界或未找到错误
+// 返回: error 接收者为nil、行号越界或未找到错误
 func (s *Sheet) DeleteRowBreak(row int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -27304,7 +27758,7 @@ func (s *Sheet) DeleteRowBreak(row int) error {
 
 // DeleteColBreak 删除指定零基列左侧的垂直分页符
 // 入参: col 分页符对应的零基列号（须大于0）
-// 返回: error 空工作表、列号越界或未找到错误
+// 返回: error 接收者为nil、列号越界或未找到错误
 func (s *Sheet) DeleteColBreak(col int) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -27889,7 +28343,7 @@ func (wb *Workbook) FlattenFormulas() int {
 
 // SetArrayFormula 在指定零基矩形区域写入传统CSE固定区域数组公式(t="array")
 // 入参: startRow 起始零基行号, startCol 起始零基列号, endRow 结束零基行号, endCol 结束零基列号, formula 公式文本（可带或不带前导=）
-// 返回: error 空工作表、区域越界或空公式错误
+// 返回: error 接收者为nil、区域越界或空公式错误
 func (s *Sheet) SetArrayFormula(startRow, startCol, endRow, endCol int, formula string) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -27938,7 +28392,7 @@ func (s *Sheet) SetArrayFormula(startRow, startCol, endRow, endCol int, formula 
 
 // SetDynamicArrayFormula 在指定零基单元格写入Office 365动态数组公式并标记自动溢出属性
 // 入参: row 零基行号, col 零基列号, formula 公式文本（可带或不带前导=）
-// 返回: error 空工作表、坐标越界或空公式错误
+// 返回: error 接收者为nil、坐标越界或空公式错误
 func (s *Sheet) SetDynamicArrayFormula(row, col int, formula string) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -27972,7 +28426,7 @@ func (s *Sheet) SetDynamicArrayFormula(row, col int, formula string) error {
 
 // SetSharedFormula 在指定零基矩形区域写入共享公式组（自动分配唯一si，主格保存ref与模板公式，从格保存平移后的公式并共享si）
 // 入参: startRow 起始零基行号, startCol 起始零基列号, endRow 结束零基行号, endCol 结束零基列号, formula 主格公式文本（可带或不带前导=）
-// 返回: error 空工作表、区域越界或空公式错误
+// 返回: error 接收者为nil、区域越界或空公式错误
 func (s *Sheet) SetSharedFormula(startRow, startCol, endRow, endCol int, formula string) error {
 	if s == nil {
 		return fmt.Errorf("%w: sheet", ErrNilArgument)
@@ -28104,6 +28558,7 @@ func (s *Sheet) SetSharedFormula(startRow, startCol, endRow, endCol int, formula
 		s.sharedGroupSpans = make(map[int]CellRange)
 	}
 	s.sharedGroupSpans[si] = targetRect
+	s.hasFormula = true
 	if endRow > s.MaxRow {
 		s.MaxRow = endRow
 	}
