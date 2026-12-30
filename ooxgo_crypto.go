@@ -138,13 +138,13 @@ type EncryptionOptions struct {
 
 // IRMInfo 描述受信息权限管理(IRM/DRM)保护文档的复合文件元数据
 type IRMInfo struct {
-	Protected      bool   `json:"protected"`
-	DataSpaceName  string `json:"dataSpaceName,omitempty"`
-	TransformName  string `json:"transformName,omitempty"`
-	PublishLicense string `json:"publishLicense,omitempty"`
-	ContentID      string `json:"contentId,omitempty"`
-	Owner          string `json:"owner,omitempty"`
-	ExternalFlag   bool   `json:"externalFlag,omitempty"`
+	Protected      bool
+	DataSpaceName  string
+	TransformName  string
+	PublishLicense string
+	ContentID      string
+	Owner          string
+	ExternalFlag   bool
 }
 
 // irmProtectedError 包装ErrIRMProtected并携带解析出的IRM元数据
@@ -735,7 +735,15 @@ func resolveCFBMaxEntries(limits ContainerLimits) int {
 	return opcMaxEntries
 }
 
-// validateOPCStreamLimits 校验解密后或透传输出流的显式字节上限及ZIP/OPC容器限额（未显式配置正值字段不额外套用默认拦截）
+// isOPCStreamLargePart 判断指定OPC部件是否属于采用流式上限MaxStreamPartBytes校验的大工作表或共享字符串部件
+// 入参: name 规范化部件路径
+// 返回: bool 是否应采用流式单部件上限校验
+func isOPCStreamLargePart(name string) bool {
+	low := strings.ToLower(name)
+	return (strings.HasPrefix(low, "xl/worksheets/") && strings.HasSuffix(low, ".xml")) || low == "xl/sharedstrings.xml"
+}
+
+// validateOPCStreamLimits 校验解密后或透传输出流的显式字节上限及ZIP/OPC容器限额（大工作表遵循MaxStreamPartBytes且统计全量含重复条目）
 // 入参: ra 目标数据随机读取器, size 数据总字节数, limits 容器安全限额配置
 // 返回: error 超出限额或ZIP结构非法错误
 func validateOPCStreamLimits(ra io.ReaderAt, size int64, limits ContainerLimits) error {
@@ -782,11 +790,17 @@ func validateOPCStreamLimits(ra io.ReaderAt, size int64, limits ContainerLimits)
 	var sumTotal uint64
 	var sumRels uint64
 	checkEntry := func(name string, uSize uint64) error {
-		if limits.MaxPartBytes > 0 && uSize > uint64(limits.MaxPartBytes) {
-			return fmt.Errorf("%w: opc part %q size %d exceeds limit %d", ErrLimitExceeded, name, uSize, limits.MaxPartBytes)
-		}
-		if limits.MaxStreamPartBytes > 0 && uSize > uint64(limits.MaxStreamPartBytes) {
-			return fmt.Errorf("%w: opc stream part %q size %d exceeds limit %d", ErrLimitExceeded, name, uSize, limits.MaxStreamPartBytes)
+		if isOPCStreamLargePart(name) {
+			if limits.MaxStreamPartBytes > 0 && uSize > uint64(limits.MaxStreamPartBytes) {
+				return fmt.Errorf("%w: opc stream part %q size %d exceeds limit %d", ErrLimitExceeded, name, uSize, limits.MaxStreamPartBytes)
+			}
+		} else {
+			if limits.MaxPartBytes > 0 && uSize > uint64(limits.MaxPartBytes) {
+				return fmt.Errorf("%w: opc part %q size %d exceeds limit %d", ErrLimitExceeded, name, uSize, limits.MaxPartBytes)
+			}
+			if limits.MaxStreamPartBytes > 0 && uSize > uint64(limits.MaxStreamPartBytes) {
+				return fmt.Errorf("%w: opc stream part %q size %d exceeds limit %d", ErrLimitExceeded, name, uSize, limits.MaxStreamPartBytes)
+			}
 		}
 		if limits.MaxTotalBytes > 0 {
 			if uSize > math.MaxUint64-sumTotal || sumTotal+uSize > uint64(limits.MaxTotalBytes) {
@@ -802,16 +816,17 @@ func validateOPCStreamLimits(ra io.ReaderAt, size int64, limits ContainerLimits)
 		}
 		return nil
 	}
+	entryCount := 0
 	if pkg.fastZip != nil && pkg.files == nil {
-		for _, slot := range pkg.fastZip.slots {
-			if slot == 0 {
+		for i := range pkg.fastZip.entries {
+			if pkg.fastZip.entries[i].isDir {
 				continue
 			}
-			fidx := int(slot - 1)
-			if pkg.fastZip.entries[fidx].isDir {
-				continue
+			entryCount++
+			if limits.MaxEntries > 0 && entryCount > limits.MaxEntries {
+				return fmt.Errorf("%w: opc entry count %d exceeds limit %d", ErrLimitExceeded, entryCount, limits.MaxEntries)
 			}
-			if err := checkEntry(pkg.fastZip.key(fidx), pkg.fastZip.entries[fidx].uncompSize); err != nil {
+			if err := checkEntry(pkg.fastZip.key(i), pkg.fastZip.entries[i].uncompSize); err != nil {
 				return err
 			}
 		}
@@ -820,6 +835,10 @@ func validateOPCStreamLimits(ra io.ReaderAt, size int64, limits ContainerLimits)
 	for name, f := range pkg.files {
 		if f == nil {
 			continue
+		}
+		entryCount++
+		if limits.MaxEntries > 0 && entryCount > limits.MaxEntries {
+			return fmt.Errorf("%w: opc entry count %d exceeds limit %d", ErrLimitExceeded, entryCount, limits.MaxEntries)
 		}
 		if err := checkEntry(name, f.UncompressedSize64); err != nil {
 			return err
@@ -920,7 +939,8 @@ func DecryptStreamContext(ctx context.Context, dst io.Writer, src io.ReaderAt, s
 		return nil, ErrUnsupportedFormat
 	}
 	copyRange := func(ra io.ReaderAt, total int64) error {
-		buf := make([]byte, openReaderChunkSize)
+		buf := make([]byte, offCryptoStreamMemLimit)
+		defer clear(buf)
 		for off := int64(0); off < total; {
 			if cerr := ctx.Err(); cerr != nil {
 				return cerr
@@ -2465,6 +2485,7 @@ func verifyAgileIntegrity(ctx context.Context, di *agileIntegrityXML, cipherAlg 
 		return fmt.Errorf("%w: truncated data integrity hmac", ErrIntegrity)
 	}
 	buf := make([]byte, 32768)
+	defer clear(buf)
 	for off := int64(0); off < pkgSize; {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {

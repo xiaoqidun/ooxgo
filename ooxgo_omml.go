@@ -206,29 +206,29 @@ type OMMLNodeKind string
 
 // OMMLNode 表示用于结构化构造标准OMML数学公式的公开AST节点
 type OMMLNode struct {
-	Kind        OMMLNodeKind `json:"kind"`
-	Text        string       `json:"text,omitempty"`
-	Operator    string       `json:"operator,omitempty"`
-	BeginChar   string       `json:"beginChar,omitempty"`
-	EndChar     string       `json:"endChar,omitempty"`
-	SepChar     string       `json:"sepChar,omitempty"`
-	BarType     string       `json:"barType,omitempty"`
-	Sub         *OMMLNode    `json:"sub,omitempty"`
-	Sup         *OMMLNode    `json:"sup,omitempty"`
-	Num         *OMMLNode    `json:"num,omitempty"`
-	Den         *OMMLNode    `json:"den,omitempty"`
-	Deg         *OMMLNode    `json:"deg,omitempty"`
-	Base        *OMMLNode    `json:"base,omitempty"`
-	Children    []OMMLNode   `json:"children,omitempty"`
-	Rows        [][]OMMLNode `json:"rows,omitempty"`
-	Italic      bool         `json:"italic,omitempty"`
-	Bold        bool         `json:"bold,omitempty"`
-	Normal      bool         `json:"normal,omitempty"`
-	Script      string       `json:"script,omitempty"`
-	Hidden      bool         `json:"hidden,omitempty"`
-	ZeroWidth   bool         `json:"zeroWidth,omitempty"`
-	ZeroAscent  bool         `json:"zeroAscent,omitempty"`
-	ZeroDescent bool         `json:"zeroDescent,omitempty"`
+	Kind        OMMLNodeKind
+	Text        string
+	Operator    string
+	BeginChar   string
+	EndChar     string
+	SepChar     string
+	BarType     string
+	Sub         *OMMLNode
+	Sup         *OMMLNode
+	Num         *OMMLNode
+	Den         *OMMLNode
+	Deg         *OMMLNode
+	Base        *OMMLNode
+	Children    []OMMLNode
+	Rows        [][]OMMLNode
+	Italic      bool
+	Bold        bool
+	Normal      bool
+	Script      string
+	Hidden      bool
+	ZeroWidth   bool
+	ZeroAscent  bool
+	ZeroDescent bool
 }
 
 // MathFormula 表示可跨DOCX/XLSX/PPTX复用的公开OMML数学公式模型
@@ -243,9 +243,10 @@ type MathFormula struct {
 
 // ommlTextParser 表示线性与LaTeX风格数学文本递归下降解析器
 type ommlTextParser struct {
-	s     string
-	pos   int
-	depth int
+	s        string
+	pos      int
+	depth    int
+	maxDepth int
 }
 
 // ommlNodeKind 定义OMML公式语法树节点类型
@@ -425,18 +426,58 @@ type ommlParaLineLayout struct {
 	numDX   float64
 }
 
+// ommlEffectiveMaxDepth 按ContainerLimits.MaxDepth语义计算OMML生效深度上限（<0表示不限返回0，0采用默认值512）
+// 入参: maxDepth 外部深度上限配置
+// 返回: int 生效深度上限（0表示不限）
+func ommlEffectiveMaxDepth(maxDepth int) int {
+	if maxDepth < 0 {
+		return 0
+	}
+	if maxDepth > 0 {
+		return maxDepth
+	}
+	return ommlMaxParseDepth
+}
+
+// ommlScannerMaxDepth 从xmlScanner继承OMML递归解析深度上限（0表示不限）
+// 入参: sc XML流式扫描器
+// 返回: int 生效深度上限（0表示不限）
+func ommlScannerMaxDepth(sc *xmlScanner) int {
+	if sc == nil {
+		return ommlMaxParseDepth
+	}
+	return ommlEffectiveMaxDepth(sc.maxDepth)
+}
+
+// ommlMCEOptsForDepth 按指定深度配置构造透传给preprocessMCEXML的选项列表
+// 入参: maxDepth 深度上限配置（0维持默认，负值不限，正值显式上限）
+// 返回: []mceOption MCE选项切片
+func ommlMCEOptsForDepth(maxDepth int) []mceOption {
+	if maxDepth != 0 {
+		return []mceOption{mceWithMaxDepth(maxDepth)}
+	}
+	return nil
+}
+
 // ParseOMML 单遍严格校验并解析OMML XML字节(<m:oMath>或<m:oMathPara>)返回公开MathFormula模型
 // 入参: data OMML公式XML原始字节
 // 返回: *MathFormula 解析出的公式模型, error 解析失败错误
 func ParseOMML(data []byte) (*MathFormula, error) {
+	return parseOMMLWithDepth(data, 0)
+}
+
+// parseOMMLWithDepth 按指定深度上限严格预处理并解析OMML XML字节返回公开MathFormula模型
+// 入参: data OMML公式XML原始字节, maxDepth 最大嵌套深度上限（<0不限，0默认）
+// 返回: *MathFormula 解析出的公式模型, error 解析失败错误
+func parseOMMLWithDepth(data []byte, maxDepth int) (*MathFormula, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, fmt.Errorf("%w: empty omml xml", ErrUnsupportedFormat)
 	}
-	processed, err := preprocessMCEXML(data)
+	processed, err := preprocessMCEXML(data, ommlMCEOptsForDepth(maxDepth)...)
 	if err != nil {
 		return nil, err
 	}
-	sc := newStrictXMLScanner(processed)
+	sc := newStrictXMLScannerWithDepth(processed, maxDepth)
 	var n *ommlNode
 	for sc.next() {
 		if n == nil && (sc.kind == xmlStart || sc.kind == xmlSelfClose) {
@@ -1070,14 +1111,21 @@ func ommlMatrixColAlign(n *ommlNode, col int) string {
 // 入参: data XML原始字节
 // 返回: *WordMathProperties 解析出的全局数学属性（未含mathPr时为nil）, error 空输入或XML语法错误
 func ParseOMMLPropertiesXML(data []byte) (*WordMathProperties, error) {
+	return parseOMMLPropertiesXMLWithDepth(data, 0)
+}
+
+// parseOMMLPropertiesXMLWithDepth 按指定深度上限从独立<m:mathPr>片段或Word settings.xml中解析全局数学公式排版属性
+// 入参: data XML原始字节, maxDepth 最大嵌套深度上限（<0不限，0默认）
+// 返回: *WordMathProperties 解析出的全局数学属性（未含mathPr时为nil）, error 空输入或XML语法错误
+func parseOMMLPropertiesXMLWithDepth(data []byte, maxDepth int) (*WordMathProperties, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, fmt.Errorf("%w: empty math properties xml", ErrInvalidArgument)
 	}
-	processed, err := preprocessMCEXML(data)
+	processed, err := preprocessMCEXML(data, ommlMCEOptsForDepth(maxDepth)...)
 	if err != nil {
 		return nil, err
 	}
-	sc := newStrictXMLScanner(processed)
+	sc := newStrictXMLScannerWithDepth(processed, maxDepth)
 	var props *WordMathProperties
 	for sc.next() {
 		if props == nil && (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("mathPr") {
@@ -1913,7 +1961,14 @@ func ommlStripOuterDelim(n *ommlNode) *ommlNode {
 // 入参: expr 原始数学表达式字符串
 // 返回: *ommlNode 解析生成的ommlKindMath根节点
 func parseOMMLTextExpr(expr string) *ommlNode {
-	p := &ommlTextParser{s: strings.TrimSpace(expr)}
+	return parseOMMLTextExprWithDepth(expr, 0)
+}
+
+// parseOMMLTextExprWithDepth 按指定深度上限将线性或LaTeX风格数学表达式文本解析为标准ommlKindMath语法树
+// 入参: expr 原始数学表达式字符串, maxDepth 最大嵌套深度上限（<0不限，0默认）
+// 返回: *ommlNode 解析生成的ommlKindMath根节点
+func parseOMMLTextExprWithDepth(expr string, maxDepth int) *ommlNode {
+	p := &ommlTextParser{s: strings.TrimSpace(expr), maxDepth: maxDepth}
 	children := p.parseSeq(0)
 	if len(children) == 0 && expr != "" {
 		children = []*ommlNode{{Kind: ommlKindRun, Text: expr}}
@@ -1925,17 +1980,27 @@ func parseOMMLTextExpr(expr string) *ommlNode {
 // 入参: data OMML公式XML原始字节
 // 返回: *ommlNode 解析出的公式根节点, error MCE校验或超限错误
 func parseOMMLBytesStrict(data []byte) (*ommlNode, error) {
-	processed, err := preprocessMCEXML(data)
+	return parseOMMLBytesStrictWithDepth(data, 0)
+}
+
+// parseOMMLBytesStrictWithDepth 按指定深度上限严格预处理并从XML字节片段解析<m:oMath>或<m:oMathPara>数学公式树
+// 入参: data OMML公式XML原始字节, maxDepth 最大嵌套深度上限（<0不限，0默认）
+// 返回: *ommlNode 解析出的公式根节点, error MCE校验或超限错误
+func parseOMMLBytesStrictWithDepth(data []byte, maxDepth int) (*ommlNode, error) {
+	processed, err := preprocessMCEXML(data, ommlMCEOptsForDepth(maxDepth)...)
 	if err != nil {
 		return nil, err
 	}
-	sc := newXMLScanner(processed)
+	sc := newXMLScannerWithDepth(processed, maxDepth)
 	for sc.next() {
 		if sc.kind == xmlStart || sc.kind == xmlSelfClose {
 			if sc.isLocal("oMathPara") || sc.isLocal("oMath") {
 				return parseOMMLMath(sc), nil
 			}
 		}
+	}
+	if sc.strictErr != nil {
+		return nil, sc.strictErr
 	}
 	return nil, nil
 }
@@ -1965,7 +2030,7 @@ func parseOMMLMathDepth(sc *xmlScanner, parseDepth int) *ommlNode {
 	if sc == nil || (sc.kind != xmlStart && sc.kind != xmlSelfClose) {
 		return nil
 	}
-	if parseDepth >= ommlMaxParseDepth {
+	if lim := ommlScannerMaxDepth(sc); lim > 0 && parseDepth >= lim {
 		if sc.kind == xmlStart {
 			sc.skipElement()
 		}
@@ -2050,7 +2115,7 @@ func parseOMMLMathParaPr(sc *xmlScanner, node *ommlNode) {
 // 入参: sc XML流式扫描器, parseDepth 当前递归深度
 // 返回: []*ommlNode 解包出的子表达式节点切片, bool 当前元素是否已被识别处理
 func parseOMMLContainerNodes(sc *xmlScanner, parseDepth int) ([]*ommlNode, bool) {
-	if parseDepth >= ommlMaxParseDepth {
+	if lim := ommlScannerMaxDepth(sc); lim > 0 && parseDepth >= lim {
 		if sc.kind == xmlStart {
 			sc.skipElement()
 		}
@@ -2088,13 +2153,14 @@ func parseOMMLContainerNodes(sc *xmlScanner, parseDepth int) ([]*ommlNode, bool)
 func parseOMMLChildren(sc *xmlScanner, parseDepth int) []*ommlNode {
 	var out []*ommlNode
 	depth := 1
+	maxLim := ommlScannerMaxDepth(sc)
 	for depth > 0 && sc.next() {
 		switch sc.kind {
 		case xmlEnd:
 			depth--
 		case xmlStart, xmlSelfClose:
 			if depth == 1 {
-				if parseDepth >= ommlMaxParseDepth {
+				if maxLim > 0 && parseDepth >= maxLim {
 					if sc.kind == xmlStart {
 						sc.skipElement()
 					}
@@ -2129,7 +2195,7 @@ func parseOMMLArg(sc *xmlScanner, parseDepth int) *ommlNode {
 	if sc.kind != xmlStart {
 		return arg
 	}
-	if parseDepth >= ommlMaxParseDepth {
+	if lim := ommlScannerMaxDepth(sc); lim > 0 && parseDepth >= lim {
 		sc.skipElement()
 		return arg
 	}
@@ -2187,7 +2253,7 @@ func parseOMMLArg(sc *xmlScanner, parseDepth int) *ommlNode {
 // 入参: sc XML流式扫描器, parseDepth 当前递归深度
 // 返回: *ommlNode 解析出的结构节点, bool 当前元素是否已被识别处理
 func parseOMMLElement(sc *xmlScanner, parseDepth int) (*ommlNode, bool) {
-	if parseDepth >= ommlMaxParseDepth {
+	if lim := ommlScannerMaxDepth(sc); lim > 0 && parseDepth >= lim {
 		if sc.kind == xmlStart {
 			sc.skipElement()
 		}
@@ -2366,7 +2432,7 @@ func parseOMMLRun(sc *xmlScanner) *ommlNode {
 						continue
 					case "ins", "moveTo", "hyperlink", "sdt", "sdtContent", "smartTag", "customXml", "Choice", "Fallback":
 						if s.kind == xmlStart {
-							if recDepth < ommlMaxParseDepth {
+							if lim := ommlScannerMaxDepth(s); lim == 0 || recDepth < lim {
 								scanRun(s, recDepth+1)
 							} else {
 								s.skipElement()
@@ -2375,7 +2441,7 @@ func parseOMMLRun(sc *xmlScanner) *ommlNode {
 						continue
 					case "AlternateContent":
 						if s.kind == xmlStart {
-							if recDepth < ommlMaxParseDepth {
+							if lim := ommlScannerMaxDepth(s); lim == 0 || recDepth < lim {
 								s.scanAlternateContent(docxMCSupports, func(b *xmlScanner) {
 									if b.kind == xmlStart {
 										scanRun(b, recDepth+1)
@@ -3173,7 +3239,7 @@ func parseOMMLMatrixCol(sc *xmlScanner, parseDepth int) ommlMatrixColSpan {
 			switch string(s.local) {
 			case "AlternateContent":
 				if s.kind == xmlStart {
-					if acDepth < ommlMaxParseDepth {
+					if lim := ommlScannerMaxDepth(s); lim == 0 || acDepth < lim {
 						s.scanAlternateContent(nil, func(b *xmlScanner) {
 							scanMC(b, b.depth, acDepth+1)
 						})
@@ -3217,7 +3283,7 @@ func parseOMMLMatrixProps(sc *xmlScanner, n *ommlNode, parseDepth int) {
 			switch string(s.local) {
 			case "AlternateContent":
 				if s.kind == xmlStart {
-					if acDepth < ommlMaxParseDepth {
+					if lim := ommlScannerMaxDepth(s); lim == 0 || acDepth < lim {
 						s.scanAlternateContent(nil, func(b *xmlScanner) {
 							scanProps(b, b.depth, acDepth+1)
 						})
@@ -3287,7 +3353,7 @@ func parseOMMLMatrix(sc *xmlScanner, parseDepth int) *ommlNode {
 			switch string(s.local) {
 			case "AlternateContent":
 				if s.kind == xmlStart {
-					if acDepth < ommlMaxParseDepth {
+					if lim := ommlScannerMaxDepth(s); lim == 0 || acDepth < lim {
 						s.scanAlternateContent(nil, func(b *xmlScanner) {
 							scanMatrix(b, b.depth, acDepth+1)
 						})
@@ -7650,7 +7716,7 @@ func (p *ommlTextParser) peekRune() (rune, int) {
 // 入参: stop 停止字符(0表示解析至结尾)
 // 返回: []*ommlNode 解析生成的节点切片
 func (p *ommlTextParser) parseSeq(stop byte) []*ommlNode {
-	if p.depth >= ommlMaxParseDepth {
+	if lim := ommlEffectiveMaxDepth(p.maxDepth); lim > 0 && p.depth >= lim {
 		p.pos = len(p.s)
 		return nil
 	}
@@ -7774,7 +7840,7 @@ func (p *ommlTextParser) parseGroupOrAtom() *ommlNode {
 // parseAtom 解析单个基础原子（命令宏、定界符、根号、大型运算符、函数、数字、变量或符号）
 // 返回: *ommlNode 解析生成的原子节点
 func (p *ommlTextParser) parseAtom() *ommlNode {
-	if p.depth >= ommlMaxParseDepth {
+	if lim := ommlEffectiveMaxDepth(p.maxDepth); lim > 0 && p.depth >= lim {
 		p.pos = len(p.s)
 		return nil
 	}
@@ -8047,7 +8113,7 @@ func (p *ommlTextParser) parseCommand() *ommlNode {
 // 入参: op 运算符Unicode字符
 // 返回: *ommlNode 构造完成的ommlKindNary节点
 func (p *ommlTextParser) parseNaryTail(op string) *ommlNode {
-	if p.depth >= ommlMaxParseDepth {
+	if lim := ommlEffectiveMaxDepth(p.maxDepth); lim > 0 && p.depth >= lim {
 		p.pos = len(p.s)
 		return nil
 	}

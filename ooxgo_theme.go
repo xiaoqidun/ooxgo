@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/xiaoqidun/gfxgo"
 )
@@ -526,6 +527,13 @@ type Theme struct {
 	RawXML            []byte
 }
 
+// themeClrMapCache 保存单个themeData实例的并发安全颜色映射重映射缓存
+type themeClrMapCache struct {
+	owner   *themeData
+	mu      sync.RWMutex
+	entries map[[12]string]*themeData
+}
+
 // themeData 表示ECMA-376 DrawingML文档主题配色、字体方案、格式方案、对象默认样式与扩展配色集合
 type themeData struct {
 	Name              string
@@ -538,6 +546,7 @@ type themeData struct {
 	ObjectDefaults    themeObjectDefaults
 	ExtraColorSchemes []themeExtraColorScheme
 	RawXML            []byte
+	clrMapCache       *themeClrMapCache
 }
 
 // DefaultTheme 返回内置默认Office文档主题模型副本
@@ -560,11 +569,18 @@ func parseThemeXMLWithOpts(data []byte, opts ...mceOption) (*Theme, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, fmt.Errorf("%w: empty theme xml", ErrUnsupportedFormat)
 	}
+	cfg := newMCEConfig(opts...)
+	scanDepth := 0
+	if cfg.maxDepth == 0 {
+		scanDepth = -1
+	} else if cfg.maxDepth != mceDefaultMaxDepth {
+		scanDepth = cfg.maxDepth
+	}
 	processed, merr := preprocessMCEXML(data, opts...)
 	if merr != nil {
 		return nil, merr
 	}
-	sc := newXMLScanner(processed)
+	sc := newXMLScannerWithDepth(processed, scanDepth)
 	hasTheme := false
 	for sc.next() {
 		if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.isLocal("theme") {
@@ -572,10 +588,13 @@ func parseThemeXMLWithOpts(data []byte, opts ...mceOption) (*Theme, error) {
 			break
 		}
 	}
+	if sc.strictErr != nil {
+		return nil, sc.strictErr
+	}
 	if !hasTheme {
 		return nil, fmt.Errorf("%w: missing theme root element", ErrUnsupportedFormat)
 	}
-	td, err := parseThemeStrictPreprocessed(processed, data)
+	td, err := parseThemeStrictPreprocessedWithDepth(processed, data, scanDepth)
 	if err != nil {
 		return nil, err
 	}
@@ -661,6 +680,7 @@ func themeDataCloneShallowColors(src *themeData) *themeData {
 		return nil
 	}
 	cp := *src
+	cp.clrMapCache = nil
 	cp.Colors = make(map[string]gfxgo.Color, len(src.Colors))
 	for k, v := range src.Colors {
 		cp.Colors[k] = v
@@ -2351,7 +2371,7 @@ func defaultTheme() *themeData {
 			MiterLim: 8.0,
 		}
 	}
-	return &themeData{
+	th := &themeData{
 		Name:            "Office",
 		ColorSchemeName: "Office",
 		FontSchemeName:  "Office",
@@ -2441,26 +2461,46 @@ func defaultTheme() *themeData {
 			},
 		},
 	}
+	th.clrMapCache = &themeClrMapCache{owner: th}
+	return th
 }
 
 // parseThemeStrict 按ECMA-376规范严格解析主题XML并在MCE校验或深度超限时返回错误（不静默回退原始XML）
 // 入参: data 主题XML原始字节
 // 返回: *themeData 解析后的主题数据, error MCE校验或超限错误
 func parseThemeStrict(data []byte) (*themeData, error) {
+	return parseThemeStrictWithDepth(data, 0)
+}
+
+// parseThemeStrictWithDepth 按指定深度上限严格预处理并解析主题XML（透传mceWithMaxDepth并同步扫描器深度）
+// 入参: data 主题XML原始字节, maxDepth 最大嵌套深度上限（<0不限，0默认）
+// 返回: *themeData 解析后的主题数据, error MCE校验或超限错误
+func parseThemeStrictWithDepth(data []byte, maxDepth int) (*themeData, error) {
 	if len(data) == 0 {
 		return defaultTheme(), nil
 	}
-	processed, err := preprocessMCEXML(data)
+	var mceOpts []mceOption
+	if maxDepth != 0 {
+		mceOpts = append(mceOpts, mceWithMaxDepth(maxDepth))
+	}
+	processed, err := preprocessMCEXML(data, mceOpts...)
 	if err != nil {
 		return nil, err
 	}
-	return parseThemeStrictPreprocessed(processed, data)
+	return parseThemeStrictPreprocessedWithDepth(processed, data, maxDepth)
 }
 
 // parseThemeStrictPreprocessed 解析已完成MCE预处理的主题XML并保留原始RawXML
 // 入参: processed 已预处理的主题XML字节, origRaw 原始未预处理主题XML字节
 // 返回: *themeData 解析后的主题数据, error 解析错误
 func parseThemeStrictPreprocessed(processed, origRaw []byte) (*themeData, error) {
+	return parseThemeStrictPreprocessedWithDepth(processed, origRaw, 0)
+}
+
+// parseThemeStrictPreprocessedWithDepth 按指定深度上限解析已完成MCE预处理的主题XML并保留原始RawXML
+// 入参: processed 已预处理的主题XML字节, origRaw 原始未预处理主题XML字节, maxDepth 最大嵌套深度上限（<0不限，0默认）
+// 返回: *themeData 解析后的主题数据, error 解析错误
+func parseThemeStrictPreprocessedWithDepth(processed, origRaw []byte, maxDepth int) (*themeData, error) {
 	th := defaultTheme()
 	if len(origRaw) > 0 {
 		th.RawXML = bytes.Clone(origRaw)
@@ -2468,7 +2508,7 @@ func parseThemeStrictPreprocessed(processed, origRaw []byte) (*themeData, error)
 	if len(processed) == 0 {
 		return th, nil
 	}
-	sc := newXMLScanner(processed)
+	sc := newXMLScannerWithDepth(processed, maxDepth)
 	inTheme := false
 	themeDepth := 0
 	inThemeElems := false
@@ -2545,6 +2585,9 @@ func parseThemeStrictPreprocessed(processed, origRaw []byte) (*themeData, error)
 				inTheme = false
 			}
 		}
+	}
+	if sc.strictErr != nil {
+		return nil, sc.strictErr
 	}
 	return th, nil
 }

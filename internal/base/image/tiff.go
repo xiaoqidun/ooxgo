@@ -51,6 +51,7 @@ const (
 	tiffPlanarSeparate      = 2
 	tiffPredNone            = 1
 	tiffPredHorizontal      = 2
+	tiffPredFloat           = 3
 	tiffTagSubfileType      = 254
 	tiffTagImageWidth       = 256
 	tiffTagImageLength      = 257
@@ -1350,10 +1351,15 @@ func decodeTIFFJPEGChunk(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerPla
 	if samplesPerPlane == 1 && dir.photometric == tiffPhotoYCbCr && dir.planarConfig == tiffPlanarSeparate && (planeIdx == 1 || planeIdx == 2) && (sh > 1 || sv > 1) {
 		subW := (chunkW + sh - 1) / sh
 		subH := (chunkH + sv - 1) / sv
-		if b.Dx() <= subW && b.Dy() <= subH && (b.Dx() < chunkW || b.Dy() < chunkH) {
+		if b.Dx() < chunkW || b.Dy() < chunkH {
 			subBuf := make([]byte, subW*subH)
 			copySubW := min(subW, b.Dx())
 			copySubH := min(subH, b.Dy())
+			if copySubW < subW || copySubH < subH {
+				for i := range subBuf {
+					subBuf[i] = 128
+				}
+			}
 			if g, ok := img.(*stdimg.Gray); ok {
 				for y := 0; y < copySubH; y++ {
 					srcOff := y * g.Stride
@@ -1614,6 +1620,12 @@ func upsampleTIFFChromaPlane(raw []byte, subW, subH, chunkW, chunkH, sh, sv, bps
 // 入参: dir 已解析的TIFF图像目录, src 压缩载荷字节切片, chunkW 块像素宽度, chunkH 块像素高度, samplesPerPlane 单平面每像素通道数, bps 单通道位深, planeIdx 当前平面索引, expectedLen 目标展开后字节长度, lim 规范化后的资源上限
 // 返回: []byte 解压与解包后的像素缓冲, error 解码、超限或不支持算法错误
 func decodeTIFFChunkPixels(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerPlane, bps, planeIdx, expectedLen int, lim resolvedLimits) ([]byte, error) {
+	if dir.predictor != tiffPredNone && dir.predictor != tiffPredHorizontal && dir.predictor != tiffPredFloat {
+		return nil, fmt.Errorf("invalid tiff predictor %d", dir.predictor)
+	}
+	if dir.predictor == tiffPredFloat {
+		return nil, fmt.Errorf("unsupported tiff floating-point predictor %d", dir.predictor)
+	}
 	if isTIFFCCITTCompression(dir.compression) {
 		if bps != 1 || samplesPerPlane != 1 {
 			return nil, fmt.Errorf("invalid ccitt tiff bps=%d samples=%d", bps, samplesPerPlane)
@@ -1628,11 +1640,28 @@ func decodeTIFFChunkPixels(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerP
 	}
 	sh, sv := dir.ycbcrSubSampleH, dir.ycbcrSubSampleV
 	if dir.photometric == tiffPhotoYCbCr && (sh > 1 || sv > 1) && (bps == 8 || bps == 16) {
+		sampleBytes64 := uint64(bps / 8)
 		if dir.planarConfig == tiffPlanarChunky && samplesPerPlane == 3 {
-			blocksX := (chunkW + sh - 1) / sh
-			blocksY := (chunkH + sv - 1) / sv
-			rawExpected := blocksX * blocksY * (sh*sv + 2) * (bps / 8)
-			raw, err := decompressTIFFChunk(dir.compression, src, rawExpected)
+			if chunkW <= 0 || chunkH <= 0 || expectedLen <= 0 {
+				return nil, fmt.Errorf("invalid tiff ycbcr chunk dimensions")
+			}
+			outPx64, okOut1 := mulUint64(uint64(chunkW), uint64(chunkH))
+			outSmp64, okOut2 := mulUint64(outPx64, 3)
+			outBytes64, okOut3 := mulUint64(outSmp64, sampleBytes64)
+			if !okOut1 || !okOut2 || !okOut3 || outBytes64 > uint64(expectedLen) || outBytes64 > uint64(math.MaxInt) {
+				return nil, fmt.Errorf("tiff ycbcr chunk size overflow")
+			}
+			blocksX64 := (uint64(chunkW) + uint64(sh) - 1) / uint64(sh)
+			blocksY64 := (uint64(chunkH) + uint64(sv) - 1) / uint64(sv)
+			blocks64, ok1 := mulUint64(blocksX64, blocksY64)
+			samples64, ok2 := mulUint64(blocks64, uint64(sh)*uint64(sv)+2)
+			rawExp64, ok3 := mulUint64(samples64, sampleBytes64)
+			if !ok1 || !ok2 || !ok3 || rawExp64 == 0 || rawExp64 > uint64(math.MaxInt) {
+				return nil, fmt.Errorf("tiff ycbcr chunk size overflow")
+			}
+			blocksX := int(blocksX64)
+			blocksY := int(blocksY64)
+			raw, err := decompressTIFFChunk(dir.compression, src, int(rawExp64))
 			if err != nil {
 				return nil, err
 			}
@@ -1642,10 +1671,24 @@ func decodeTIFFChunkPixels(dir *tiffDir, src []byte, chunkW, chunkH, samplesPerP
 			return unpackTIFFYCbCrChunky(raw, chunkW, chunkH, sh, sv, bps), nil
 		}
 		if dir.planarConfig == tiffPlanarSeparate && (planeIdx == 1 || planeIdx == 2) && samplesPerPlane == 1 {
-			subW := (chunkW + sh - 1) / sh
-			subH := (chunkH + sv - 1) / sv
-			rawExpected := subW * subH * (bps / 8)
-			raw, err := decompressTIFFChunk(dir.compression, src, rawExpected)
+			if chunkW <= 0 || chunkH <= 0 || expectedLen <= 0 {
+				return nil, fmt.Errorf("invalid tiff ycbcr chroma chunk dimensions")
+			}
+			outPx64, okOut1 := mulUint64(uint64(chunkW), uint64(chunkH))
+			outBytes64, okOut2 := mulUint64(outPx64, sampleBytes64)
+			if !okOut1 || !okOut2 || outBytes64 > uint64(expectedLen) || outBytes64 > uint64(math.MaxInt) {
+				return nil, fmt.Errorf("tiff ycbcr chroma chunk size overflow")
+			}
+			subW64 := (uint64(chunkW) + uint64(sh) - 1) / uint64(sh)
+			subH64 := (uint64(chunkH) + uint64(sv) - 1) / uint64(sv)
+			subPx64, ok1 := mulUint64(subW64, subH64)
+			rawExp64, ok2 := mulUint64(subPx64, sampleBytes64)
+			if !ok1 || !ok2 || rawExp64 == 0 || rawExp64 > uint64(math.MaxInt) {
+				return nil, fmt.Errorf("tiff ycbcr chroma chunk size overflow")
+			}
+			subW := int(subW64)
+			subH := int(subH64)
+			raw, err := decompressTIFFChunk(dir.compression, src, int(rawExp64))
 			if err != nil {
 				return nil, err
 			}
@@ -1953,34 +1996,84 @@ func applyTIFFYCbCrChunkyHorizontalPredictor(raw []byte, blocksX, blocksY, sh, s
 	}
 }
 
-// applyTIFFHorizontalPredictor 对单行像素执行TIFF Predictor=2水平差分逆还原
+// applyTIFFHorizontalPredictor 对单行像素执行TIFF Predictor=2水平差分逆还原（支持1/4/8/16位并在末尾短行继续还原剩余像素）
 // 入参: buf 待原地还原的像素行缓冲区, width 图像或瓦片像素宽度, height 行数, samples 每像素通道数, bps 单通道位深, bo 字节序
 func applyTIFFHorizontalPredictor(buf []byte, width, height, samples, bps int, bo binary.ByteOrder) {
 	if samples <= 0 || width <= 1 {
 		return
 	}
-	if bps == 8 {
+	switch bps {
+	case 1:
+		rowSamples := width * samples
+		rowBytes := (rowSamples + 7) / 8
+		for y := 0; y < height; y++ {
+			off := y * rowBytes
+			if off >= len(buf) {
+				break
+			}
+			end := min(off+rowBytes, len(buf))
+			row := buf[off:end]
+			avail := min(rowSamples, len(row)*8)
+			for k := samples; k < avail; k++ {
+				p := k - samples
+				prev := (row[p>>3] >> uint(7-(p&7))) & 1
+				if prev != 0 {
+					row[k>>3] ^= byte(1 << uint(7-(k&7)))
+				}
+			}
+		}
+	case 4:
+		rowSamples := width * samples
+		rowBytes := (rowSamples + 1) / 2
+		for y := 0; y < height; y++ {
+			off := y * rowBytes
+			if off >= len(buf) {
+				break
+			}
+			end := min(off+rowBytes, len(buf))
+			row := buf[off:end]
+			avail := min(rowSamples, len(row)*2)
+			for k := samples; k < avail; k++ {
+				p := k - samples
+				var prev byte
+				if p&1 == 0 {
+					prev = (row[p>>1] >> 4) & 0x0F
+				} else {
+					prev = row[p>>1] & 0x0F
+				}
+				if k&1 == 0 {
+					cur := (row[k>>1] >> 4) & 0x0F
+					row[k>>1] = ((prev + cur) << 4) | (row[k>>1] & 0x0F)
+				} else {
+					cur := row[k>>1] & 0x0F
+					row[k>>1] = (row[k>>1] & 0xF0) | ((prev + cur) & 0x0F)
+				}
+			}
+		}
+	case 8:
 		rowBytes := width * samples
 		for y := 0; y < height; y++ {
 			off := y * rowBytes
-			if off+rowBytes > len(buf) {
+			if off >= len(buf) {
 				break
 			}
-			row := buf[off : off+rowBytes]
-			for i := samples; i < rowBytes; i++ {
+			end := min(off+rowBytes, len(buf))
+			row := buf[off:end]
+			for i := samples; i < len(row); i++ {
 				row[i] += row[i-samples]
 			}
 		}
-	} else if bps == 16 {
+	case 16:
 		rowBytes := width * samples * 2
 		stride := samples * 2
 		for y := 0; y < height; y++ {
 			off := y * rowBytes
-			if off+rowBytes > len(buf) {
+			if off >= len(buf) {
 				break
 			}
-			row := buf[off : off+rowBytes]
-			for i := stride; i < rowBytes; i += 2 {
+			end := min(off+rowBytes, len(buf))
+			row := buf[off:end]
+			for i := stride; i+1 < len(row); i += 2 {
 				prev := bo.Uint16(row[i-stride : i-stride+2])
 				cur := bo.Uint16(row[i : i+2])
 				bo.PutUint16(row[i:i+2], prev+cur)
@@ -2214,18 +2307,32 @@ func checkTIFFChunksCapacity(data []byte, comp uint32, offsets, counts []uint64,
 			return 0
 		})
 		if hasCounts {
-			for i := 1; i < len(spans); i++ {
-				if spans[i].start < spans[i-1].end {
-					return fmt.Errorf("overlapping tiff chunk offsets")
+			uniq := spans[:0]
+			for _, sp := range spans {
+				if len(uniq) > 0 {
+					prev := uniq[len(uniq)-1]
+					if sp.start == prev.start && sp.end == prev.end {
+						continue
+					}
+					if sp.start < prev.end {
+						return fmt.Errorf("overlapping tiff chunk offsets")
+					}
 				}
+				uniq = append(uniq, sp)
 			}
+			spans = uniq
 		} else {
-			for i := 1; i < len(spans); i++ {
-				if spans[i].start == spans[i-1].start {
-					return fmt.Errorf("overlapping tiff chunk offsets")
+			uniq := spans[:0]
+			for _, sp := range spans {
+				if len(uniq) > 0 && sp.start == uniq[len(uniq)-1].start {
+					continue
 				}
-				spans[i-1].end = spans[i].start
+				uniq = append(uniq, sp)
 			}
+			for i := 1; i < len(uniq); i++ {
+				uniq[i-1].end = uniq[i].start
+			}
+			spans = uniq
 		}
 	}
 	if needBytes <= maxUncheckedAllocBytes {

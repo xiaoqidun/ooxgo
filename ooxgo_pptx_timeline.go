@@ -1925,12 +1925,21 @@ func timelineExtractMorphObjects(elems []SceneElement) ([]SceneElement, []timeli
 	var objs []timelineMorphObject
 	curMat := gfxgo.Identity()
 	matStack := make([]gfxgo.Matrix, 0, 4)
+	curOpacity := 1.0
+	opStack := make([]float64, 0, 4)
+	clipStack := make([]SceneElement, 0, 4)
 	for _, el := range elems {
 		switch el.Kind {
 		case SceneElementGroupPush:
 			matStack = append(matStack, curMat)
-			if el.Group != nil && !el.Group.Matrix.IsZero() && !el.Group.Matrix.IsIdentity() {
-				curMat = curMat.Mul(el.Group.Matrix)
+			opStack = append(opStack, curOpacity)
+			if el.Group != nil {
+				if !el.Group.Matrix.IsZero() && !el.Group.Matrix.IsIdentity() {
+					curMat = curMat.Mul(el.Group.Matrix)
+				}
+				if el.Group.Opacity > 0 && el.Group.Opacity < 1.0 {
+					curOpacity *= el.Group.Opacity
+				}
 			}
 			continue
 		case SceneElementGroupPop:
@@ -1938,12 +1947,54 @@ func timelineExtractMorphObjects(elems []SceneElement) ([]SceneElement, []timeli
 				curMat = matStack[len(matStack)-1]
 				matStack = matStack[:len(matStack)-1]
 			}
+			if len(opStack) > 0 {
+				curOpacity = opStack[len(opStack)-1]
+				opStack = opStack[:len(opStack)-1]
+			}
 			continue
-		case SceneElementClipPush, SceneElementClipPop:
+		case SceneElementClipPush:
+			clipEl := SceneElement{Kind: SceneElementClipPush}
+			if el.Clip != nil {
+				cp := *el.Clip
+				if !curMat.IsZero() && !curMat.IsIdentity() {
+					if cp.Matrix.IsZero() {
+						cp.Matrix = curMat
+					} else {
+						cp.Matrix = curMat.Mul(cp.Matrix)
+					}
+				}
+				clipEl.Clip = &cp
+			}
+			clipStack = append(clipStack, clipEl)
+			continue
+		case SceneElementClipPop:
+			if len(clipStack) > 0 {
+				clipStack = clipStack[:len(clipStack)-1]
+			}
 			continue
 		}
 		if el.ShapeID == "" {
-			bgElems = append(bgElems, el)
+			elCopy := el
+			if !curMat.IsZero() && !curMat.IsIdentity() {
+				timelineBakeMatrixIntoElement(&elCopy, curMat)
+			}
+			for _, cp := range clipStack {
+				bgElems = append(bgElems, cp)
+			}
+			needOp := curOpacity > 0 && curOpacity < 1.0-1e-4
+			if needOp {
+				bgElems = append(bgElems, SceneElement{
+					Kind:  SceneElementGroupPush,
+					Group: &SceneGroup{Opacity: clamp01(curOpacity), BlendMode: gfxgo.BlendNormal, Isolated: true, Matrix: gfxgo.Identity()},
+				})
+			}
+			bgElems = append(bgElems, elCopy)
+			if needOp {
+				bgElems = append(bgElems, SceneElement{Kind: SceneElementGroupPop})
+			}
+			for range clipStack {
+				bgElems = append(bgElems, SceneElement{Kind: SceneElementClipPop})
+			}
 			continue
 		}
 		idx, ok := objIdx[el.ShapeID]
@@ -2960,37 +3011,58 @@ func timelineApplyTrackState(st *timelineTargetState, tr SlideTimelineTrack, p f
 // timelineApplyAttrTracks 求值轨道上的自定义关键帧属性并更新目标瞬时状态
 // 入参: st 目标状态指针, tracks 属性轨道切片, p 进度[0,1], vars 公式变量表, pageW/pageH 页面尺寸pt, rect 目标包围盒
 func timelineApplyAttrTracks(st *timelineTargetState, tracks []SlideTimelineAttrTrack, p float64, vars map[string]float64, pageW, pageH float64, rect gfxgo.Rect) {
+	baseDX := st.dx
+	baseDY := st.dy
+	baseScaleX := st.scaleX
+	if !isFiniteFloat(baseScaleX) || baseScaleX <= 0 {
+		baseScaleX = 1.0
+	}
+	baseScaleY := st.scaleY
+	if !isFiniteFloat(baseScaleY) || baseScaleY <= 0 {
+		baseScaleY = 1.0
+	}
+	effVars := vars
+	if effVars == nil && pageW > 0 && pageH > 0 {
+		effVars = map[string]float64{
+			"#ppt_x": rect.Center().X / pageW,
+			"#ppt_y": rect.Center().Y / pageH,
+			"#ppt_w": rect.Width() / pageW,
+			"#ppt_h": rect.Height() / pageH,
+			"$":      p,
+			"t":      p,
+		}
+	}
 	for _, at := range tracks {
 		if len(at.Keyframes) == 0 {
 			continue
 		}
 		attr := strings.ToLower(strings.TrimSpace(at.AttrName))
-		val, strVal, clrVal, hasNum := timelineEvalAttrTrack(at, p, vars)
+		val, strVal, clrVal, hasNum := timelineEvalAttrTrack(at, p, effVars)
 		if hasNum && !isFiniteFloat(val) {
 			hasNum = false
 		}
 		switch attr {
 		case "ppt_x":
 			if hasNum {
-				if nx := val*pageW - rect.Center().X; isFiniteFloat(nx) {
+				if nx := baseDX + (val*pageW - rect.Center().X); isFiniteFloat(nx) {
 					st.dx = nx
 				}
 			}
 		case "ppt_y":
 			if hasNum {
-				if ny := val*pageH - rect.Center().Y; isFiniteFloat(ny) {
+				if ny := baseDY + (val*pageH - rect.Center().Y); isFiniteFloat(ny) {
 					st.dy = ny
 				}
 			}
 		case "ppt_w":
 			if hasNum && rect.Width() > 1e-4 {
-				if nsx := math.Max((val*pageW)/rect.Width(), 0.01); isFiniteFloat(nsx) {
+				if nsx := math.Max(baseScaleX*math.Max((val*pageW)/rect.Width(), 0.01), 0.01); isFiniteFloat(nsx) {
 					st.scaleX = nsx
 				}
 			}
 		case "ppt_h":
 			if hasNum && rect.Height() > 1e-4 {
-				if nsy := math.Max((val*pageH)/rect.Height(), 0.01); isFiniteFloat(nsy) {
+				if nsy := math.Max(baseScaleY*math.Max((val*pageH)/rect.Height(), 0.01), 0.01); isFiniteFloat(nsy) {
 					st.scaleY = nsy
 				}
 			}
@@ -3844,17 +3916,10 @@ func (r *Reader) ExpandSlideBuildSteps(ctx context.Context, slideIndex int) ([]*
 	return frames, nil
 }
 
-// SlideTimeline 编译并返回内存Presentation中指定0基幻灯片索引的动态时间轴模型
-// 入参: slideIndex 0基幻灯片索引
-// 返回: *SlideTimeline 已编译动态时间轴, error 参数为空或越界错误
-func (p *Presentation) SlideTimeline(slideIndex int) (*SlideTimeline, error) {
-	return p.SlideTimelineContext(context.Background(), slideIndex)
-}
-
-// SlideTimelineContext 携带上下文编译并返回内存Presentation中指定0基幻灯片索引的动态时间轴模型
+// SlideTimeline 携带上下文编译并返回内存Presentation中指定0基幻灯片索引的动态时间轴模型
 // 入参: ctx 取消上下文，nil采用Background, slideIndex 0基幻灯片索引
 // 返回: *SlideTimeline 已编译动态时间轴, error 取消、参数为空或越界错误
-func (p *Presentation) SlideTimelineContext(ctx context.Context, slideIndex int) (*SlideTimeline, error) {
+func (p *Presentation) SlideTimeline(ctx context.Context, slideIndex int) (*SlideTimeline, error) {
 	if p == nil {
 		return nil, ErrNilArgument
 	}
@@ -3875,7 +3940,7 @@ func (p *Presentation) SlideTimelineContext(ctx context.Context, slideIndex int)
 // 返回: []*PageScene 逐步展开的静态页面场景切片, error 取消、越界或渲染错误
 func (p *Presentation) ExpandSlideBuildSteps(ctx context.Context, slideIndex int, opts ...ReaderOption) ([]*PageScene, error) {
 	if p == nil {
-		return nil, ErrInvalidArgument
+		return nil, ErrNilArgument
 	}
 	if ctx == nil {
 		ctx = context.Background()

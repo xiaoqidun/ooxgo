@@ -169,9 +169,9 @@ func docxCollationSortKey(s, mode, locale string) string {
 			continue
 		}
 		if isCJKRune(r) {
-			primary.WriteByte(0x05)
 			switch eff {
 			case "stroke":
+				primary.WriteByte(0x05)
 				if sc := docxStrokeCount(r); sc > 0 {
 					primary.WriteByte(0x01)
 					primary.WriteByte(byte(sc/10) + '0')
@@ -185,15 +185,18 @@ func docxCollationSortKey(s, mode, locale string) string {
 					primary.WriteRune(r)
 				}
 			case "pinyin":
-				if py, ok := docxPinyinTable[r]; ok {
-					primary.WriteByte(0x01)
-					primary.WriteString(py)
-					primary.WriteByte(' ')
+				if py, ok := docxPinyinTable[r]; ok && len(py) > 0 {
+					for i := 0; i < len(py); i++ {
+						primary.WriteByte(0x03)
+						primary.WriteByte(py[i])
+					}
 				} else {
+					primary.WriteByte(0x05)
 					primary.WriteByte(0x02)
 					primary.WriteRune(r)
 				}
 			default:
+				primary.WriteByte(0x05)
 				primary.WriteRune(r)
 			}
 			secondary.WriteRune(r)

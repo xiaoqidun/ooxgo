@@ -54,6 +54,7 @@ const (
 	cfbMaxPathBytes      = 4096
 	cfbMaxTotalPathBytes = 32 << 20
 	cfbMaxDirMemBytes    = 256 << 20
+	cfbMaxZeroReads      = 100
 )
 
 // cfbSignature 保存MS-CFB复合文件固定8字节魔数
@@ -759,6 +760,9 @@ func cfbBuildDirTreeNodes(streams []cfbWriteStreamSource, sizes []int64) ([]cfbW
 			node.startSector = cfbEndOfChain
 		} else if tn.objectType == cfbObjStream && tn.streamIdx >= 0 {
 			node.size = uint64(sizes[tn.streamIdx])
+			if node.size == 0 {
+				node.startSector = cfbEndOfChain
+			}
 			streamNodeIDs[tn.streamIdx] = int(id)
 		}
 		nodes = append(nodes, node)
@@ -840,6 +844,10 @@ func writeCFBStreamWithVersion(w io.Writer, streams []cfbWriteStreamSource, forc
 		for i, s := range sorted {
 			id := i + 1
 			streamNodeIDs[i] = id
+			startSec := uint32(0)
+			if sizes[i] == 0 {
+				startSec = cfbEndOfChain
+			}
 			nodes[id] = cfbWriteDirNode{
 				name:        s.name,
 				objectType:  cfbObjStream,
@@ -847,7 +855,7 @@ func writeCFBStreamWithVersion(w io.Writer, streams []cfbWriteStreamSource, forc
 				left:        cfbNoStream,
 				right:       cfbNoStream,
 				child:       cfbNoStream,
-				startSector: 0,
+				startSector: startSec,
 				size:        uint64(sizes[i]),
 			}
 		}
@@ -1120,6 +1128,7 @@ func writePaddedStreamReader(w io.Writer, rs io.ReadSeeker, size, secSize int64,
 		return err
 	}
 	rem := size
+	zeroReads := 0
 	for rem > 0 {
 		want := int64(len(buf))
 		if want > rem {
@@ -1127,23 +1136,44 @@ func writePaddedStreamReader(w io.Writer, rs io.ReadSeeker, size, secSize int64,
 		}
 		n, rerr := rs.Read(buf[:int(want)])
 		if n > 0 {
+			if int64(n) > want {
+				n = int(want)
+			}
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				return werr
 			}
 			rem -= int64(n)
+			zeroReads = 0
 		}
 		if rerr != nil {
-			if errors.Is(rerr, io.EOF) && rem == 0 {
-				break
+			if errors.Is(rerr, io.EOF) {
+				if rem == 0 {
+					break
+				}
+				return io.ErrUnexpectedEOF
 			}
 			return rerr
 		}
+		if n == 0 {
+			zeroReads++
+			if zeroReads >= cfbMaxZeroReads {
+				return io.ErrNoProgress
+			}
+		}
 	}
 	if mod := size % secSize; mod != 0 {
-		padLen := int(secSize - mod)
-		clear(buf[:padLen])
-		_, err := w.Write(buf[:padLen])
-		return err
+		padRem := secSize - mod
+		for padRem > 0 {
+			chunk := int64(len(buf))
+			if chunk > padRem {
+				chunk = padRem
+			}
+			clear(buf[:int(chunk)])
+			if _, err := w.Write(buf[:int(chunk)]); err != nil {
+				return err
+			}
+			padRem -= chunk
+		}
 	}
 	return nil
 }

@@ -64,6 +64,7 @@ type PresentationCompareOptions struct {
 	IgnoreComments      bool
 	IgnoreHiddenSlides  bool
 	IgnoreSlideOrder    bool
+	IgnoreMetadata      bool
 	PositionTolerancePt float64
 }
 
@@ -78,7 +79,7 @@ type SlideElementDiff struct {
 	Changes     []string
 }
 
-// SlideDiff 描述两份演示文稿中对应幻灯片的增删移动与元素、表格、图表、备注、批注及切换差异
+// SlideDiff 描述两份演示文稿中对应幻灯片的增删移动与元素、表格、图表、备注、批注及切换差异，OldIndex与NewIndex分别为基准(旧)与目标(新)演示文稿中的0基幻灯片索引（新增时OldIndex为-1，删除时NewIndex为-1）
 type SlideDiff struct {
 	Kind              SlideDiffKind
 	OldIndex          int
@@ -100,7 +101,7 @@ type SlideDiff struct {
 	Summary           []string
 }
 
-// PresentationDiff 汇总两份演示文稿的整体差异结果
+// PresentationDiff 汇总两份演示文稿的整体差异结果，AddedSlides与ModifiedSlides为目标(新)演示文稿0基索引，RemovedSlides为基准(旧)演示文稿0基索引，MovedSlides各项为[旧0基索引,新0基索引]
 type PresentationDiff struct {
 	Equal            bool
 	AddedSlides      []int
@@ -163,12 +164,7 @@ type ThemeVariantOptions struct {
 	Name           string
 	Colors         *ThemeColorScheme
 	ColorOverrides map[string]gfxgo.Color
-	MajorFont      string
-	MinorFont      string
-	MajorEAFont    string
-	MinorEAFont    string
-	MajorCSFont    string
-	MinorCSFont    string
+	Fonts          *ThemeFontScheme
 	Background     *ScenePaint
 	BackgroundFill *ThemeFillStyle
 }
@@ -184,6 +180,33 @@ type pptxOutlineSlideBlock struct {
 	slideNum int
 	title    string
 	entries  []pptxOutlineBodyEntry
+}
+
+// pptxCompareElemKey 表示无文本幻灯片结构相似度比对的元素标识键
+type pptxCompareElemKey struct {
+	id   uint32
+	kind string
+	name string
+}
+
+// pptxCompareShapeKey 表示幻灯片非零ShapeID结构相似度比对键
+type pptxCompareShapeKey struct {
+	id   uint32
+	kind string
+}
+
+// pptxSlideCompareSig 缓存单张幻灯片用于相似度匹配的预提取标题、词频与形状结构特征
+type pptxSlideCompareSig struct {
+	creationID    string
+	title         string
+	textSummary   string
+	tokenFreq     map[string]int
+	tokenCount    int
+	elemCount     int
+	emptyElemSet  map[pptxCompareElemKey]struct{}
+	emptyElemList []pptxCompareElemKey
+	shapeSet      map[pptxCompareShapeKey]struct{}
+	shapeList     []pptxCompareShapeKey
 }
 
 // pptxExtractSlideOutlineBlock 从单张幻灯片提取用于大纲打印视图的标题与多级缩进正文条目
@@ -604,6 +627,136 @@ func pptxSplitCompareTokens(s string) []string {
 	return out
 }
 
+// pptxBuildSlideCompareSig 预提取单张幻灯片的标题、词频多重集合与形状结构特征供相似度匹配复用
+// 入参: sl 幻灯片指针
+// 返回: *pptxSlideCompareSig 预提取特征摘要
+func pptxBuildSlideCompareSig(sl *Slide) *pptxSlideCompareSig {
+	if sl == nil {
+		return nil
+	}
+	sig := &pptxSlideCompareSig{
+		creationID:  sl.creationID,
+		title:       strings.TrimSpace(pptxSlidePlainTitle(sl)),
+		textSummary: pptxSlideAllTextSummary(sl),
+		elemCount:   len(sl.Elements),
+	}
+	toks := pptxSplitCompareTokens(sig.textSummary)
+	sig.tokenCount = len(toks)
+	if len(toks) > 0 {
+		freq := make(map[string]int, len(toks))
+		for _, tok := range toks {
+			freq[tok]++
+		}
+		sig.tokenFreq = freq
+	}
+	if len(sl.Elements) > 0 {
+		if sig.tokenCount == 0 && sig.title == "" {
+			sig.emptyElemSet = make(map[pptxCompareElemKey]struct{}, len(sl.Elements))
+			sig.emptyElemList = make([]pptxCompareElemKey, 0, len(sl.Elements))
+			for _, el := range sl.Elements {
+				if el == nil {
+					continue
+				}
+				var k pptxCompareElemKey
+				if el.ShapeID > 0 {
+					k = pptxCompareElemKey{id: el.ShapeID, kind: el.Kind}
+				} else if el.Name != "" {
+					k = pptxCompareElemKey{kind: el.Kind, name: strings.ToLower(el.Name)}
+				} else {
+					continue
+				}
+				sig.emptyElemSet[k] = struct{}{}
+				sig.emptyElemList = append(sig.emptyElemList, k)
+			}
+		} else {
+			sig.shapeSet = make(map[pptxCompareShapeKey]struct{}, len(sl.Elements))
+			sig.shapeList = make([]pptxCompareShapeKey, 0, len(sl.Elements))
+			for _, el := range sl.Elements {
+				if el != nil && el.ShapeID > 0 {
+					k := pptxCompareShapeKey{id: el.ShapeID, kind: el.Kind}
+					sig.shapeSet[k] = struct{}{}
+					sig.shapeList = append(sig.shapeList, k)
+				}
+			}
+		}
+	}
+	return sig
+}
+
+// pptxSlideSimilarityBySig 基于预提取特征摘要计算两张幻灯片的内容、标题与ShapeID结构综合相似度分值[0,1]
+// 入参: a 源幻灯片特征摘要, b 目标幻灯片特征摘要
+// 返回: float64 相似度分值[0,1]
+func pptxSlideSimilarityBySig(a, b *pptxSlideCompareSig) float64 {
+	if a == nil || b == nil {
+		return 0
+	}
+	if a.creationID != "" && b.creationID != "" && a.creationID == b.creationID {
+		return 1.0
+	}
+	if a.textSummary == b.textSummary && a.textSummary != "" {
+		return 0.98
+	}
+	if a.tokenCount == 0 && b.tokenCount == 0 && a.title == "" && b.title == "" {
+		if a.elemCount == 0 && b.elemCount == 0 {
+			return 0.90
+		}
+		if a.elemCount == 0 || b.elemCount == 0 {
+			return 0
+		}
+		shared := 0
+		for _, k := range b.emptyElemList {
+			if _, ok := a.emptyElemSet[k]; ok {
+				shared++
+			}
+		}
+		unionS := len(a.emptyElemSet) + len(b.emptyElemList) - shared
+		structSim := 0.0
+		if unionS > 0 {
+			structSim = float64(shared) / float64(unionS)
+		}
+		countSim := float64(min(a.elemCount, b.elemCount)) / float64(max(a.elemCount, b.elemCount))
+		return math.Min(1.0, 0.80*structSim+0.20*countSim)
+	}
+	score := 0.0
+	if a.title != "" && a.title == b.title {
+		score += 0.35
+	}
+	if a.tokenCount > 0 && b.tokenCount > 0 {
+		small, large := a.tokenFreq, b.tokenFreq
+		if len(small) > len(large) {
+			small, large = large, small
+		}
+		inter := 0
+		for tok, cnt := range small {
+			if oc := large[tok]; oc > 0 {
+				inter += min(cnt, oc)
+			}
+		}
+		union := a.tokenCount + b.tokenCount - inter
+		if union > 0 {
+			score += 0.45 * float64(inter) / float64(union)
+		}
+	} else if a.tokenCount == 0 && b.tokenCount == 0 && a.elemCount == b.elemCount {
+		score += 0.45
+	}
+	if a.elemCount > 0 && b.elemCount > 0 {
+		shared := 0
+		for _, k := range b.shapeList {
+			if _, ok := a.shapeSet[k]; ok {
+				shared++
+			}
+		}
+		unionS := len(a.shapeSet) + len(b.shapeList) - shared
+		if unionS > 0 {
+			score += 0.35 * float64(shared) / float64(unionS)
+		}
+	}
+	if score > 1.0 {
+		return 1.0
+	}
+	return score
+}
+
 // pptxSlideSimilarity 计算两张幻灯片的内容、标题与ShapeID结构综合相似度分值[0,1]
 // 入参: a 源幻灯片指针, b 目标幻灯片指针
 // 返回: float64 相似度分值[0,1]
@@ -614,118 +767,7 @@ func pptxSlideSimilarity(a, b *Slide) float64 {
 	if a.creationID != "" && b.creationID != "" && a.creationID == b.creationID {
 		return 1.0
 	}
-	ta := strings.TrimSpace(pptxSlidePlainTitle(a))
-	tb := strings.TrimSpace(pptxSlidePlainTitle(b))
-	sa := pptxSlideAllTextSummary(a)
-	sb := pptxSlideAllTextSummary(b)
-	if sa == sb && sa != "" {
-		return 0.98
-	}
-	tokA := pptxSplitCompareTokens(sa)
-	tokB := pptxSplitCompareTokens(sb)
-	if len(tokA) == 0 && len(tokB) == 0 && ta == "" && tb == "" {
-		if len(a.Elements) == 0 && len(b.Elements) == 0 {
-			return 0.90
-		}
-		if len(a.Elements) == 0 || len(b.Elements) == 0 {
-			return 0
-		}
-		type elemKey struct {
-			id   uint32
-			kind string
-			name string
-		}
-		keyOf := func(el *SlideElement) (elemKey, bool) {
-			if el == nil {
-				return elemKey{}, false
-			}
-			if el.ShapeID > 0 {
-				return elemKey{id: el.ShapeID, kind: el.Kind}, true
-			}
-			if el.Name != "" {
-				return elemKey{kind: el.Kind, name: strings.ToLower(el.Name)}, true
-			}
-			return elemKey{}, false
-		}
-		setA := make(map[elemKey]bool, len(a.Elements))
-		for _, el := range a.Elements {
-			if k, ok := keyOf(el); ok {
-				setA[k] = true
-			}
-		}
-		shared := 0
-		totalB := 0
-		for _, el := range b.Elements {
-			if k, ok := keyOf(el); ok {
-				totalB++
-				if setA[k] {
-					shared++
-				}
-			}
-		}
-		unionS := len(setA) + totalB - shared
-		structSim := 0.0
-		if unionS > 0 {
-			structSim = float64(shared) / float64(unionS)
-		}
-		minN := min(len(a.Elements), len(b.Elements))
-		maxN := max(len(a.Elements), len(b.Elements))
-		countSim := float64(minN) / float64(maxN)
-		return math.Min(1.0, 0.80*structSim+0.20*countSim)
-	}
-	score := 0.0
-	if ta != "" && ta == tb {
-		score += 0.35
-	}
-	if len(tokA) > 0 && len(tokB) > 0 {
-		setA := make(map[string]int, len(tokA))
-		for _, t := range tokA {
-			setA[t]++
-		}
-		inter := 0
-		for _, t := range tokB {
-			if setA[t] > 0 {
-				setA[t]--
-				inter++
-			}
-		}
-		union := len(tokA) + len(tokB) - inter
-		if union > 0 {
-			score += 0.45 * float64(inter) / float64(union)
-		}
-	} else if len(tokA) == 0 && len(tokB) == 0 && len(a.Elements) == len(b.Elements) {
-		score += 0.45
-	}
-	if len(a.Elements) > 0 && len(b.Elements) > 0 {
-		type shapeKey struct {
-			id   uint32
-			kind string
-		}
-		setA := make(map[shapeKey]bool, len(a.Elements))
-		for _, el := range a.Elements {
-			if el != nil && el.ShapeID > 0 {
-				setA[shapeKey{id: el.ShapeID, kind: el.Kind}] = true
-			}
-		}
-		shared := 0
-		totalB := 0
-		for _, el := range b.Elements {
-			if el != nil && el.ShapeID > 0 {
-				totalB++
-				if setA[shapeKey{id: el.ShapeID, kind: el.Kind}] {
-					shared++
-				}
-			}
-		}
-		unionS := len(setA) + totalB - shared
-		if unionS > 0 {
-			score += 0.35 * float64(shared) / float64(unionS)
-		}
-	}
-	if score > 1.0 {
-		return 1.0
-	}
-	return score
+	return pptxSlideSimilarityBySig(pptxBuildSlideCompareSig(a), pptxBuildSlideCompareSig(b))
 }
 
 // pptxFloatDiff 按公差比对两个浮点数并正确处理NaN与Inf（同为NaN视为相等，仅一方为NaN视为不同）
@@ -886,7 +928,7 @@ func pptxSmartArtEqual(a, b *SmartArtParts) bool {
 	return true
 }
 
-// pptxCommentContentEqual 递归比对单条批注及其全部嵌套回复的正文、状态与数量是否完全一致
+// pptxCommentContentEqual 递归比对单条批注及其全部嵌套回复的正文、状态与数量是否构成严格双射一致
 // 入参: a 源批注, b 目标批注
 // 返回: bool 批注及全部回复内容是否一致
 func pptxCommentContentEqual(a, b SlideComment) bool {
@@ -896,19 +938,25 @@ func pptxCommentContentEqual(a, b SlideComment) bool {
 	if len(a.Replies) == 0 {
 		return true
 	}
-	keyOf := func(c SlideComment, idx int) string {
-		if c.ID != "" {
-			return "id:" + c.ID
+	usedA := make([]bool, len(a.Replies))
+	for bi, repB := range b.Replies {
+		matched := false
+		if repB.ID != "" {
+			for ai, repA := range a.Replies {
+				if usedA[ai] || repA.ID != repB.ID {
+					continue
+				}
+				if pptxCommentContentEqual(repA, repB) {
+					usedA[ai] = true
+					matched = true
+					break
+				}
+			}
+		} else if bi < len(a.Replies) && !usedA[bi] && a.Replies[bi].ID == "" && pptxCommentContentEqual(a.Replies[bi], repB) {
+			usedA[bi] = true
+			matched = true
 		}
-		return "pos:" + strconv.Itoa(idx)
-	}
-	mapA := make(map[string]SlideComment, len(a.Replies))
-	for i, rep := range a.Replies {
-		mapA[keyOf(rep, i)] = rep
-	}
-	for i, rep := range b.Replies {
-		oldRep, ok := mapA[keyOf(rep, i)]
-		if !ok || !pptxCommentContentEqual(oldRep, rep) {
+		if !matched {
 			return false
 		}
 	}
@@ -1195,6 +1243,9 @@ func pptxCompareElementSlices(aElems, bElems []*SlideElement, opt PresentationCo
 			if !bytes.Equal(ea.SVGData, eb.SVGData) {
 				changes = append(changes, "svg data changed")
 			}
+			if !bytes.Equal(ea.RawGraphicXML, eb.RawGraphicXML) {
+				changes = append(changes, "graphic xml changed")
+			}
 		}
 		if ea.Kind == "media" || ea.Media != nil || eb.Media != nil {
 			if !pptxMediaEqual(ea.Media, eb.Media) {
@@ -1456,13 +1507,14 @@ func pptxPruneElementNode(el *SlideElement, rmOffSlide, rmHidden bool, slideW, s
 			}
 		}
 		if len(kept) != len(el.Children) {
+			clear(el.Children[len(kept):])
 			el.Children = kept
 		}
 	}
 	return true
 }
 
-// pptxStripCommentPersonalInfo 递归清除批注及回复中的作者标识与个人账号信息
+// pptxStripCommentPersonalInfo 递归清除批注及回复中的作者标识、个人账号、@mention列表与mention域ID
 // 入参: comments 批注切片
 // 返回: bool 是否实际清除了任何个人信息
 func pptxStripCommentPersonalInfo(comments []SlideComment) bool {
@@ -1476,6 +1528,19 @@ func pptxStripCommentPersonalInfo(comments []SlideComment) bool {
 			c.UserID = ""
 			c.ProviderID = ""
 			cleared = true
+		}
+		if len(c.Mentions) > 0 {
+			c.Mentions = nil
+			cleared = true
+		}
+		for pi := range c.Paragraphs {
+			for ri := range c.Paragraphs[pi].Runs {
+				r := &c.Paragraphs[pi].Runs[ri]
+				if strings.EqualFold(r.FieldType, "mention") && r.FieldID != "" {
+					r.FieldID = ""
+					cleared = true
+				}
+			}
 		}
 		if len(c.Replies) > 0 && pptxStripCommentPersonalInfo(c.Replies) {
 			cleared = true
@@ -2006,23 +2071,33 @@ func (p *Presentation) UpdateThemeVariant(index int, opts ThemeVariantOptions) e
 			v.Theme.Colors.FollowedHyperlink = col
 		}
 	}
-	if opts.MajorFont != "" {
-		v.Theme.Fonts.Major.Latin = opts.MajorFont
-	}
-	if opts.MinorFont != "" {
-		v.Theme.Fonts.Minor.Latin = opts.MinorFont
-	}
-	if opts.MajorEAFont != "" {
-		v.Theme.Fonts.Major.EastAsia = opts.MajorEAFont
-	}
-	if opts.MinorEAFont != "" {
-		v.Theme.Fonts.Minor.EastAsia = opts.MinorEAFont
-	}
-	if opts.MajorCSFont != "" {
-		v.Theme.Fonts.Major.ComplexScript = opts.MajorCSFont
-	}
-	if opts.MinorCSFont != "" {
-		v.Theme.Fonts.Minor.ComplexScript = opts.MinorCSFont
+	if opts.Fonts != nil {
+		mergeFontSpec := func(dst *ThemeFontSpec, src ThemeFontSpec) {
+			if src.Latin != "" {
+				dst.Latin = src.Latin
+			}
+			if src.EastAsia != "" {
+				dst.EastAsia = src.EastAsia
+			}
+			if src.ComplexScript != "" {
+				dst.ComplexScript = src.ComplexScript
+			}
+			if len(src.Scripts) > 0 {
+				if dst.Scripts == nil {
+					dst.Scripts = make(map[string]string, len(src.Scripts))
+				}
+				for k, val := range src.Scripts {
+					if k != "" && val != "" {
+						dst.Scripts[k] = val
+					}
+				}
+			}
+		}
+		if opts.Fonts.Name != "" {
+			v.Theme.Fonts.Name = opts.Fonts.Name
+		}
+		mergeFontSpec(&v.Theme.Fonts.Major, opts.Fonts.Major)
+		mergeFontSpec(&v.Theme.Fonts.Minor, opts.Fonts.Minor)
 	}
 	if opts.Background != nil || opts.BackgroundFill != nil {
 		if v.Theme.FormatScheme == nil {
@@ -2078,7 +2153,7 @@ func (s *Slide) AddSVG(bounds gfxgo.Rect, svgData []byte) (*SlideElement, error)
 		if err == nil {
 			err = errors.New("empty svg fallback png")
 		}
-		return nil, fmt.Errorf("%w: invalid svg data: %v", ErrInvalidArgument, err)
+		return nil, fmt.Errorf("%w: invalid svg data: %w", ErrInvalidArgument, err)
 	}
 	el := &SlideElement{
 		ShapeID:             s.nextShapeID(),
@@ -2087,7 +2162,7 @@ func (s *Slide) AddSVG(bounds gfxgo.Rect, svgData []byte) (*SlideElement, error)
 		Bounds:              bounds,
 		ImageData:           svgCopy,
 		ImageFormat:         "svg",
-		SVGData:             bytes.Clone(svgCopy),
+		SVGData:             svgCopy,
 		FallbackImageData:   fbPNG,
 		FallbackImageFormat: "png",
 		PresetGeometry:      "rect",
@@ -2120,7 +2195,33 @@ func (s *Slide) AddSlideZoom(bounds gfxgo.Rect, targetSlideIdx int) (*SlideEleme
 	if err != nil {
 		return nil, err
 	}
-	targetPart := pptxEnsureSlideJumpPartPath(s.owner, s.owner.Slides[targetSlideIdx], presDir)
+	targetSlide := s.owner.Slides[targetSlideIdx]
+	targetPart := pptxEnsureSlideJumpPartPath(s.owner, targetSlide, presDir)
+	targetSlideID := targetSlide.origSlideID
+	if targetSlideID < pptxMinSlideID {
+		used := make(map[int64]bool, len(s.owner.Slides))
+		var maxID int64 = pptxMinSlideID - 1
+		for _, slItem := range s.owner.Slides {
+			if slItem != nil && slItem.origSlideID >= pptxMinSlideID {
+				used[slItem.origSlideID] = true
+				if slItem.origSlideID > maxID {
+					maxID = slItem.origSlideID
+				}
+			}
+		}
+		pref := int64(pptxMinSlideID + targetSlideIdx)
+		if !used[pref] && pref <= pptxMaxSlideID {
+			targetSlideID = pref
+		} else {
+			next := maxID + 1
+			if id, idErr := pptxAllocValidSlideID(pref, &next, used); idErr == nil {
+				targetSlideID = id
+			} else {
+				targetSlideID = pref
+			}
+		}
+		targetSlide.origSlideID = targetSlideID
+	}
 	targetRel := pptxResolveRelativeTarget(curPart, "/"+targetPart, "", curPart)
 	shapeID := s.nextShapeID()
 	name := "Slide Zoom " + strconv.Itoa(targetSlideIdx+1)
@@ -2130,7 +2231,7 @@ func (s *Slide) AddSlideZoom(bounds gfxgo.Rect, targetSlideIdx int) (*SlideEleme
 	imgRel := pptxResolveRelativeTarget(curPart, "/"+imgPart, "", curPart)
 	slideRelID := "rIdZoomSlide1"
 	imgRelID := "rIdZoomImg1"
-	rawXML := pptxBuildZoomGraphicXML(false, shapeID, name, bounds, slideRelID, imgRelID, int64(pptxMinSlideID+targetSlideIdx), "")
+	rawXML := pptxBuildZoomGraphicXML(false, shapeID, name, bounds, slideRelID, imgRelID, targetSlideID, "")
 	el := &SlideElement{
 		ShapeID:             shapeID,
 		Kind:                "graphicFrame",
@@ -2138,7 +2239,7 @@ func (s *Slide) AddSlideZoom(bounds gfxgo.Rect, targetSlideIdx int) (*SlideEleme
 		Bounds:              bounds,
 		ImageData:           previewPNG,
 		ImageFormat:         "png",
-		FallbackImageData:   bytes.Clone(previewPNG),
+		FallbackImageData:   previewPNG,
 		FallbackImageFormat: "png",
 		RawGraphicXML:       rawXML,
 		srcPartPath:         curPart,
@@ -2222,7 +2323,7 @@ func (s *Slide) AddSectionZoom(bounds gfxgo.Rect, sectionName string) (*SlideEle
 		Bounds:              bounds,
 		ImageData:           previewPNG,
 		ImageFormat:         "png",
-		FallbackImageData:   bytes.Clone(previewPNG),
+		FallbackImageData:   previewPNG,
 		FallbackImageFormat: "png",
 		RawGraphicXML:       rawXML,
 		srcPartPath:         curPart,
@@ -2273,33 +2374,63 @@ func (p *Presentation) CompareContext(ctx context.Context, other *Presentation, 
 		diff.Equal = false
 		diff.MetadataChanges = append(diff.MetadataChanges, "theme changed")
 	}
-	if p.Properties.Title != other.Properties.Title {
-		diff.Equal = false
-		diff.MetadataChanges = append(diff.MetadataChanges, "title changed")
-	}
-	if p.Properties.Subject != other.Properties.Subject {
-		diff.Equal = false
-		diff.MetadataChanges = append(diff.MetadataChanges, "subject changed")
-	}
-	if p.Properties.Creator != other.Properties.Creator {
-		diff.Equal = false
-		diff.MetadataChanges = append(diff.MetadataChanges, "creator changed")
-	}
-	if p.Properties.Keywords != other.Properties.Keywords {
-		diff.Equal = false
-		diff.MetadataChanges = append(diff.MetadataChanges, "keywords changed")
-	}
-	if p.Properties.Description != other.Properties.Description {
-		diff.Equal = false
-		diff.MetadataChanges = append(diff.MetadataChanges, "description changed")
-	}
-	if p.Properties.LastModifiedBy != other.Properties.LastModifiedBy {
-		diff.Equal = false
-		diff.MetadataChanges = append(diff.MetadataChanges, "lastModifiedBy changed")
-	}
-	if p.Properties.Company != other.Properties.Company {
-		diff.Equal = false
-		diff.MetadataChanges = append(diff.MetadataChanges, "company changed")
+	if !opt.IgnoreMetadata {
+		if p.Properties.Title != other.Properties.Title {
+			diff.Equal = false
+			diff.MetadataChanges = append(diff.MetadataChanges, "title changed")
+		}
+		if p.Properties.Subject != other.Properties.Subject {
+			diff.Equal = false
+			diff.MetadataChanges = append(diff.MetadataChanges, "subject changed")
+		}
+		if p.Properties.Creator != other.Properties.Creator {
+			diff.Equal = false
+			diff.MetadataChanges = append(diff.MetadataChanges, "creator changed")
+		}
+		if p.Properties.Keywords != other.Properties.Keywords {
+			diff.Equal = false
+			diff.MetadataChanges = append(diff.MetadataChanges, "keywords changed")
+		}
+		if p.Properties.Description != other.Properties.Description {
+			diff.Equal = false
+			diff.MetadataChanges = append(diff.MetadataChanges, "description changed")
+		}
+		if p.Properties.LastModifiedBy != other.Properties.LastModifiedBy {
+			diff.Equal = false
+			diff.MetadataChanges = append(diff.MetadataChanges, "lastModifiedBy changed")
+		}
+		if p.Properties.Category != other.Properties.Category {
+			diff.Equal = false
+			diff.MetadataChanges = append(diff.MetadataChanges, "category changed")
+		}
+		if p.Properties.ContentStatus != other.Properties.ContentStatus {
+			diff.Equal = false
+			diff.MetadataChanges = append(diff.MetadataChanges, "contentStatus changed")
+		}
+		if p.Properties.Revision != other.Properties.Revision {
+			diff.Equal = false
+			diff.MetadataChanges = append(diff.MetadataChanges, "revision changed")
+		}
+		if p.Properties.Identifier != other.Properties.Identifier {
+			diff.Equal = false
+			diff.MetadataChanges = append(diff.MetadataChanges, "identifier changed")
+		}
+		if p.Properties.Version != other.Properties.Version {
+			diff.Equal = false
+			diff.MetadataChanges = append(diff.MetadataChanges, "version changed")
+		}
+		if p.Properties.Company != other.Properties.Company {
+			diff.Equal = false
+			diff.MetadataChanges = append(diff.MetadataChanges, "company changed")
+		}
+		if p.Properties.Manager != other.Properties.Manager {
+			diff.Equal = false
+			diff.MetadataChanges = append(diff.MetadataChanges, "manager changed")
+		}
+		if p.Properties.Language != other.Properties.Language {
+			diff.Equal = false
+			diff.MetadataChanges = append(diff.MetadataChanges, "language changed")
+		}
 	}
 	type indexedSlide struct {
 		idx int
@@ -2342,17 +2473,30 @@ func (p *Presentation) CompareContext(ctx context.Context, other *Presentation, 
 			}
 		}
 	}
+	var oldSigs []*pptxSlideCompareSig
 	for ni, ns := range newList {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if usedNew[ni] {
 			continue
 		}
+		if oldSigs == nil {
+			oldSigs = make([]*pptxSlideCompareSig, len(oldList))
+		}
+		newSig := pptxBuildSlideCompareSig(ns.sl)
 		bestOI := -1
 		bestScore := 0.45
 		for oi, os := range oldList {
 			if usedOld[oi] {
 				continue
 			}
-			sc := pptxSlideSimilarity(os.sl, ns.sl)
+			oldSig := oldSigs[oi]
+			if oldSig == nil {
+				oldSig = pptxBuildSlideCompareSig(os.sl)
+				oldSigs[oi] = oldSig
+			}
+			sc := pptxSlideSimilarityBySig(oldSig, newSig)
 			if oi == ni && sc >= 0.45 {
 				sc += 0.05
 			}

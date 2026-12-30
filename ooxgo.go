@@ -124,10 +124,10 @@ var (
 
 // Diagnostic 表示OOXML解析、字体回退、布局或渲染过程中的非致命诊断信息
 type Diagnostic struct {
-	Stage   string `json:"stage"`
-	Code    string `json:"code"`
-	Part    string `json:"part,omitempty"`
-	Message string `json:"message"`
+	Stage   string
+	Code    string
+	Part    string
+	Message string
 }
 
 // WarningFunc 定义接收非致命诊断信息的回调函数类型
@@ -136,14 +136,14 @@ type WarningFunc func(Diagnostic)
 // EncryptionInfo 描述OOXML文档的MS-OFFCRYPTO加密元数据
 // Mode为"agile"/"standard"/"rc4CryptoAPI"/"binaryRC4"，Chaining在流密码RC4模式下为空串
 type EncryptionInfo struct {
-	Mode                 string `json:"mode"`
-	Cipher               string `json:"cipher"`
-	Chaining             string `json:"chaining,omitempty"`
-	Hash                 string `json:"hash"`
-	KeyBits              int    `json:"keyBits"`
-	SpinCount            int    `json:"spinCount,omitempty"`
-	PasswordProtected    bool   `json:"passwordProtected,omitempty"`
-	CertificateProtected bool   `json:"certificateProtected,omitempty"`
+	Mode                 string
+	Cipher               string
+	Chaining             string
+	Hash                 string
+	KeyBits              int
+	SpinCount            int
+	PasswordProtected    bool
+	CertificateProtected bool
 }
 
 // ReaderOption 配置OOXML文档打开与解析参数
@@ -169,104 +169,104 @@ type OPCPart struct {
 
 // ExtractedImage 表示从OOXML文档OPC容器中提取的图像媒体资源与引用关系
 type ExtractedImage struct {
-	Path        string   `json:"path"`
-	Format      string   `json:"format"`
-	ContentType string   `json:"contentType"`
-	Data        []byte   `json:"-"`
-	Width       int      `json:"width,omitempty"`
-	Height      int      `json:"height,omitempty"`
-	UsedBy      []string `json:"usedBy,omitempty"`
+	Path        string
+	Format      string
+	ContentType string
+	Data        []byte
+	Width       int
+	Height      int
+	UsedBy      []string
 }
 
 // ExtractedMedia 表示从OOXML文档OPC容器中提取的图像、音频、视频及嵌入媒体资源与引用关系
 type ExtractedMedia struct {
-	Path        string   `json:"path"`
-	Name        string   `json:"name"`
-	Kind        string   `json:"kind"`
-	Format      string   `json:"format,omitempty"`
-	ContentType string   `json:"contentType"`
-	Data        []byte   `json:"-"`
-	Width       int      `json:"width,omitempty"`
-	Height      int      `json:"height,omitempty"`
-	UsedBy      []string `json:"usedBy,omitempty"`
+	Path        string
+	Name        string
+	Kind        string
+	Format      string
+	ContentType string
+	Data        []byte
+	Width       int
+	Height      int
+	UsedBy      []string
 }
 
 // ExtractedTable 表示从OOXML文档中提取的结构化表格数据
 type ExtractedTable struct {
-	Location    string     `json:"location"`
-	SheetOrPage string     `json:"sheetOrPage"`
-	Headers     []string   `json:"headers,omitempty"`
-	Rows        [][]string `json:"rows,omitempty"`
+	Location    string
+	SheetOrPage string
+	Headers     []string
+	Rows        [][]string
 }
 
 // EmbeddedObject 表示从OOXML文档OPC容器中提取的嵌入OLE对象或嵌入文档包
 type EmbeddedObject struct {
-	PartPath    string `json:"partPath"`
-	Name        string `json:"name"`
-	ContentType string `json:"contentType"`
-	SourcePart  string `json:"sourcePart,omitempty"`
-	RelID       string `json:"relId,omitempty"`
-	Data        []byte `json:"-"`
+	PartPath    string
+	Name        string
+	ContentType string
+	SourcePart  string
+	RelID       string
+	Data        []byte
 }
 
 // DocumentOverview 表示免全量DOM解析快速探测到的OOXML文档宏观安全与结构元数据
 type DocumentOverview struct {
-	Format             string          `json:"format"`
-	Variant            string          `json:"variant"`
-	Encrypted          bool            `json:"encrypted"`
-	Encryption         *EncryptionInfo `json:"encryption,omitempty"`
-	HasMacros          bool            `json:"hasMacros"`
-	HasSignatures      bool            `json:"hasSignatures"`
-	SignaturePartCount int             `json:"signaturePartCount"`
-	HasComments        bool            `json:"hasComments"`
-	HasBookmarks       bool            `json:"hasBookmarks"`
-	HasDefinedNames    bool            `json:"hasDefinedNames"`
-	HasNotes           bool            `json:"hasNotes"`
-	HasEmbeddedFonts   bool            `json:"hasEmbeddedFonts"`
-	HasEmbeddings      bool            `json:"hasEmbeddings"`
-	ExternalLinks      []string        `json:"externalLinks,omitempty"`
-	PartCount          int             `json:"partCount"`
+	Format             string
+	Variant            string
+	Encrypted          bool
+	Encryption         *EncryptionInfo
+	HasMacros          bool
+	HasSignatures      bool
+	SignaturePartCount int
+	HasComments        bool
+	HasBookmarks       bool
+	HasDefinedNames    bool
+	HasNotes           bool
+	HasEmbeddedFonts   bool
+	HasEmbeddings      bool
+	ExternalLinks      []string
+	PartCount          int
 }
 
 // SearchOptions 配置跨格式全文搜索的大小写敏感、全词、正则、页码范围与最大命中数
 // StartPage与EndPage为0基页码半开区间[StartPage,EndPage)，EndPage<=0表示搜索至末页
 type SearchOptions struct {
-	CaseSensitive bool `json:"caseSensitive,omitempty"`
-	WholeWord     bool `json:"wholeWord,omitempty"`
-	Regexp        bool `json:"regexp,omitempty"`
-	StartPage     int  `json:"startPage,omitempty"`
-	EndPage       int  `json:"endPage,omitempty"`
-	MaxMatches    int  `json:"maxMatches,omitempty"`
+	CaseSensitive bool
+	WholeWord     bool
+	Regexp        bool
+	StartPage     int
+	EndPage       int
+	MaxMatches    int
 }
 
 // SearchMatch 表示跨格式全文搜索的单个命中结果及在0基页码上的精确高亮矩形集合
 type SearchMatch struct {
-	Page       int          `json:"page"`
-	Text       string       `json:"text"`
-	Rects      []gfxgo.Rect `json:"rects"`
-	MatchIndex int          `json:"matchIndex"`
+	Page       int
+	Text       string
+	Rects      []gfxgo.Rect
+	MatchIndex int
 }
 
 // StructuredBlock 统一描述跨DOCX/XLSX/PPTX文档的结构化语义内容块
 // Type取值为"heading"/"paragraph"/"list"/"table"/"math"/"comment"/"header"/"footer"/"footnote"/"endnote"/"chart"/"smartart"/"notes"/"pivot"/"image"
 // Page、Location与Level均为1基语义（0表示不适用或无层级）；表格块Headers存放表头行，Rows存放不含表头的数据行且RowSpans/ColSpans与Rows逐行对齐
 type StructuredBlock struct {
-	Type     string     `json:"type"`
-	Text     string     `json:"text,omitempty"`
-	Level    int        `json:"level,omitempty"`
-	Location string     `json:"location,omitempty"`
-	Page     int        `json:"page,omitempty"`
-	Hidden   bool       `json:"hidden,omitempty"`
-	LinkURI  string     `json:"linkUri,omitempty"`
-	Formula  string     `json:"formula,omitempty"`
-	Author   string     `json:"author,omitempty"`
-	Date     string     `json:"date,omitempty"`
-	Headers  []string   `json:"headers,omitempty"`
-	Rows     [][]string `json:"rows,omitempty"`
-	RowSpans [][]int    `json:"rowSpans,omitempty"`
-	ColSpans [][]int    `json:"colSpans,omitempty"`
-	MathXML  string     `json:"mathXml,omitempty"`
-	ListItem string     `json:"listItem,omitempty"`
+	Type     string
+	Text     string
+	Level    int
+	Location string
+	Page     int
+	Hidden   bool
+	LinkURI  string
+	Formula  string
+	Author   string
+	Date     string
+	Headers  []string
+	Rows     [][]string
+	RowSpans [][]int
+	ColSpans [][]int
+	MathXML  string
+	ListItem string
 }
 
 // sceneSearchSpan 保存单个SceneText变换至页坐标后的逐字符序列与字形矩形
@@ -473,7 +473,7 @@ type readerSceneCacheEntry struct {
 	scene *PageScene
 }
 
-// readerSceneFlight 表示Reader单页场景并发构建的单飞同步状态
+// readerSceneFlight 表示Reader单页场景并发构建的并发去重同步状态
 type readerSceneFlight struct {
 	done  chan struct{}
 	scene *PageScene
@@ -4277,8 +4277,8 @@ func (r *Reader) sheetPageRangesWithFonts(ctx context.Context, fonts *fontCatalo
 	return out, nil
 }
 
-// buildPageSceneForFlight 在单飞领头协程内构建单页场景、按需安全物化只读轮廓并原子写入有界LRU缓存
-// 入参: ctx 取消上下文, index 零基页面索引, fl 当前页单飞同步句柄
+// buildPageSceneForFlight 在并发去重领头协程内构建单页场景、按需安全生成只读轮廓并原子写入有界LRU缓存
+// 入参: ctx 取消上下文, index 零基页面索引, fl 当前页并发去重同步句柄
 // 返回: *PageScene 页面场景指针, error 构建或取消错误
 func (r *Reader) buildPageSceneForFlight(ctx context.Context, index int, fl *readerSceneFlight) (*PageScene, error) {
 	completed := false
@@ -4318,7 +4318,7 @@ func (r *Reader) buildPageSceneForFlight(ctx context.Context, index int, fl *rea
 	return scene, err
 }
 
-// getOrBuildPageScene 并发安全按页单飞懒构建并以有界LRU缓存指定页码的只读PageScene供零拷贝视图与隔离克隆复用
+// getOrBuildPageScene 并发安全按页并发去重懒构建并以有界LRU缓存指定页码的只读PageScene供零拷贝视图与隔离克隆复用
 // 入参: ctx 取消上下文, index 零基页面索引
 // 返回: *PageScene 缓存的只读页面场景指针, error 构建或取消错误
 func (r *Reader) getOrBuildPageScene(ctx context.Context, index int) (*PageScene, error) {

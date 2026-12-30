@@ -54,7 +54,7 @@ const (
 	ColorPaintSweepGradient
 )
 
-// ColorLayerDraw 等常量表示COLR彩色图层离屏合成组操作类型枚举
+// ColorLayerDraw 等常量表示COLR彩色图层离屏合成组与裁切栈操作类型枚举
 const (
 	// ColorLayerDraw 表示绘制单个彩色矢量图层
 	ColorLayerDraw uint8 = 0
@@ -62,6 +62,10 @@ const (
 	ColorLayerPushGroup uint8 = 1
 	// ColorLayerPopGroup 表示弹出离屏复合组结束标记
 	ColorLayerPopGroup uint8 = 2
+	// ColorLayerPushClip 表示压入彩色字形轮廓裁剪栈开始标记
+	ColorLayerPushClip uint8 = 3
+	// ColorLayerPopClip 表示弹出彩色字形轮廓裁剪栈结束标记
+	ColorLayerPopClip uint8 = 4
 )
 
 // ColorPaintKind 定义COLR彩色图层画刷类型
@@ -2131,17 +2135,26 @@ func (st *colrV1EvalState) evalPaint(absOff uint64, curMat [6]float64, depth int
 			}
 			return
 		}
-		startIdx := len(st.out)
-		st.evalPaint(subAbs, curMat, depth+1)
 		invUPM := 1.0 / st.colr.unitsPerEm
 		normClipMat, _ := colrNormalizeMatrix(curMat, invUPM)
-		for i := startIdx; i < len(st.out); i++ {
-			if st.out[i].LayerOp == ColorLayerDraw && !st.out[i].HasClipGID {
-				st.out[i].HasClipGID = true
-				st.out[i].ClipGID = gid
-				st.out[i].ClipTransform = normClipMat
-			}
+		pushIdx := len(st.out)
+		st.out = append(st.out, ColorGlyphLayer{
+			LayerOp:       ColorLayerPushClip,
+			Alpha:         1,
+			ClipGID:       gid,
+			ClipTransform: normClipMat,
+			HasClipGID:    true,
+		})
+		contentStart := len(st.out)
+		st.evalPaint(subAbs, curMat, depth+1)
+		if len(st.out) == contentStart {
+			st.out = st.out[:pushIdx]
+			return
 		}
+		st.out = append(st.out, ColorGlyphLayer{
+			LayerOp: ColorLayerPopClip,
+			Alpha:   1,
+		})
 	case 11:
 		if len(paint) < 3 {
 			return

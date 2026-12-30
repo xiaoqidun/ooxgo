@@ -172,13 +172,17 @@ func EncodeEOTFaceWithOptions(sfnt []byte, faceIndex int, family string, xorEncr
 	var panose [10]byte
 	var uniRanges [4]uint32
 	var cpRanges [2]uint32
+	var fsType uint16
 	weight := uint32(EffectiveWeight(info.Weight, info.Bold))
 	var italic byte
 	if info.Italic {
 		italic = 1
 	}
-	if os2 := tables["OS/2"]; len(os2) >= 42 {
-		copy(panose[:], os2[32:42])
+	if os2 := tables["OS/2"]; len(os2) >= 10 {
+		fsType = binary.BigEndian.Uint16(os2[8:10])
+		if len(os2) >= 42 {
+			copy(panose[:], os2[32:42])
+		}
 		if len(os2) >= 58 {
 			uniRanges[0] = binary.BigEndian.Uint32(os2[42:46])
 			uniRanges[1] = binary.BigEndian.Uint32(os2[46:50])
@@ -212,7 +216,7 @@ func EncodeEOTFaceWithOptions(sfnt []byte, faceIndex int, family string, xorEncr
 	hdr[26] = 1
 	hdr[27] = italic
 	binary.LittleEndian.PutUint32(hdr[28:32], weight)
-	binary.LittleEndian.PutUint16(hdr[32:34], 0)
+	binary.LittleEndian.PutUint16(hdr[32:34], fsType)
 	binary.LittleEndian.PutUint16(hdr[34:36], eotMagicNumber)
 	binary.LittleEndian.PutUint32(hdr[36:40], uniRanges[0])
 	binary.LittleEndian.PutUint32(hdr[40:44], uniRanges[1])

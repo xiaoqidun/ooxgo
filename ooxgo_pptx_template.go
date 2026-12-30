@@ -29,7 +29,7 @@ import (
 	baseimg "github.com/xiaoqidun/ooxgo/internal/base/image"
 )
 
-// PPTX模板占位符默认定界符与词元类型常量
+// PPTX模板占位符默认定界符、词元类型与反射解引用防环深度常量
 const (
 	pptxTplDefaultOpenDelim  = "{{"
 	pptxTplDefaultCloseDelim = "}}"
@@ -37,6 +37,7 @@ const (
 	pptxTplTokSectionOpen    = pptxTplTokenKind(2)
 	pptxTplTokSectionClose   = pptxTplTokenKind(3)
 	pptxTplTokImage          = pptxTplTokenKind(4)
+	pptxTplMaxDerefDepth     = 64
 )
 
 // PresentationTemplateImage 表示PPTX模板填充时的替换图片数据与尺寸适配配置
@@ -72,6 +73,7 @@ type PresentationTemplateFieldArgs struct {
 	FieldName      string
 	RawPlaceholder string
 	Value          any
+	Found          bool
 	Handled        bool
 	Override       any
 }
@@ -125,7 +127,29 @@ type pptxTplRowBlock struct {
 	contentFrom int
 	contentTo   int
 	arrayKey    string
+	openRaw     string
 	explicit    bool
+}
+
+// pptxTplPreEval 保存段落单遍替换中已预求值的占位符结果
+type pptxTplPreEval struct {
+	rep string
+	mod bool
+}
+
+// pptxTplRowOrigin 记录表格展开后每行对应的原表行号与所属循环迭代元数据
+type pptxTplRowOrigin struct {
+	origRow int
+	blockID int
+	iterIdx int
+}
+
+// pptxTplMergeRegion 描述原生表格中单个合并单元格的零基行列起止闭区间
+type pptxTplMergeRegion struct {
+	startRow int
+	endRow   int
+	startCol int
+	endCol   int
 }
 
 // pptxTplResolveConfig 将变参选项归一化为内部模板执行配置（多次传入时取最后一项）
@@ -248,7 +272,168 @@ func pptxTplCloneChartSeries(ser ChartSeries) ChartSeries {
 	return cloneChartPtr(&Chart{Series: []ChartSeries{ser}}).Series[0]
 }
 
-// pptxTplLookupInValue 沿点分路径在map、结构体或切片中查找目标值
+// pptxTplIsDecimalIndex 判断路径段是否为合法非负十进制整数下标
+// 入参: s 路径段字符串
+// 返回: int 解析后的下标值, bool 是否为纯十进制非负整数
+func pptxTplIsDecimalIndex(s string) (int, bool) {
+	if s == "" {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	idx, err := strconv.Atoi(s)
+	if err != nil || idx < 0 {
+		return 0, false
+	}
+	return idx, true
+}
+
+// pptxTplDerefValue 安全解引用任意层级指针与接口并记录已访问指针地址防止自引用死循环
+// 入参: val 待解引用值
+// 返回: reflect.Value 解引用后的有效反射值, bool 是否为非空无环值
+func pptxTplDerefValue(val any) (reflect.Value, bool) {
+	if val == nil {
+		return reflect.Value{}, false
+	}
+	rv := reflect.ValueOf(val)
+	var seen map[uintptr]bool
+	for depth := 0; depth < pptxTplMaxDerefDepth; depth++ {
+		if !rv.IsValid() {
+			return reflect.Value{}, false
+		}
+		k := rv.Kind()
+		if k == reflect.Pointer {
+			if rv.IsNil() {
+				return reflect.Value{}, false
+			}
+			ptr := rv.Pointer()
+			if ptr != 0 {
+				if seen == nil {
+					seen = make(map[uintptr]bool, 4)
+				} else if seen[ptr] {
+					return reflect.Value{}, false
+				}
+				seen[ptr] = true
+			}
+			rv = rv.Elem()
+			continue
+		}
+		if k == reflect.Interface {
+			if rv.IsNil() {
+				return reflect.Value{}, false
+			}
+			rv = rv.Elem()
+			continue
+		}
+		return rv, true
+	}
+	return reflect.Value{}, false
+}
+
+// pptxTplStructFieldTag 解析结构体字段的json标签名并判断是否被json:"-"标记忽略
+// 入参: sf 结构体字段元数据
+// 返回: string json标签键名, bool 是否标记为跳过忽略
+func pptxTplStructFieldTag(sf reflect.StructField) (string, bool) {
+	jt := sf.Tag.Get("json")
+	if jt == "-" {
+		return "", true
+	}
+	if jt == "" {
+		return "", false
+	}
+	if comma := strings.IndexByte(jt, ','); comma >= 0 {
+		return jt[:comma], false
+	}
+	return jt, false
+}
+
+// pptxTplDerefEmbeddedStruct 防环解引用匿名嵌入结构体值或指针（兼容非导出嵌入类型）
+// 入参: fv 匿名字段反射值, visited 已访问结构体指针地址集合
+// 返回: reflect.Value 解引用后的结构体反射值, bool 是否为有效非空结构体
+func pptxTplDerefEmbeddedStruct(fv reflect.Value, visited map[uintptr]bool) (reflect.Value, bool) {
+	for depth := 0; depth < pptxTplMaxDerefDepth; depth++ {
+		if !fv.IsValid() {
+			return reflect.Value{}, false
+		}
+		if fv.Kind() == reflect.Pointer {
+			if fv.IsNil() {
+				return reflect.Value{}, false
+			}
+			ptr := fv.Pointer()
+			if ptr != 0 {
+				if visited[ptr] {
+					return reflect.Value{}, false
+				}
+				visited[ptr] = true
+			}
+			fv = fv.Elem()
+			continue
+		}
+		if fv.Kind() == reflect.Struct {
+			return fv, true
+		}
+		return reflect.Value{}, false
+	}
+	return reflect.Value{}, false
+}
+
+// pptxTplLookupStructFieldBFS 按广度优先在外层与匿名嵌入结构体中查找导出字段（外层显式字段优先，跳过json:"-"）
+// 入参: root 根结构体反射值, name 目标字段名, fold 是否执行大小写不敏感确定性匹配
+// 返回: any 字段值, bool 是否命中
+func pptxTplLookupStructFieldBFS(root reflect.Value, name string, fold bool) (any, bool) {
+	queue := []reflect.Value{root}
+	visited := make(map[uintptr]bool)
+	for len(queue) > 0 {
+		var nextQueue []reflect.Value
+		bestKey := ""
+		var bestVal any
+		foundFold := false
+		for _, rv := range queue {
+			rt := rv.Type()
+			numFields := rt.NumField()
+			for i := 0; i < numFields; i++ {
+				sf := rt.Field(i)
+				tagName, ignored := pptxTplStructFieldTag(sf)
+				if ignored {
+					continue
+				}
+				if sf.IsExported() {
+					if !fold {
+						if (tagName != "" && tagName == name) || sf.Name == name {
+							return rv.Field(i).Interface(), true
+						}
+					} else {
+						if tagName != "" && strings.EqualFold(tagName, name) && (!foundFold || tagName < bestKey) {
+							bestKey = tagName
+							bestVal = rv.Field(i).Interface()
+							foundFold = true
+						}
+						if strings.EqualFold(sf.Name, name) && (!foundFold || sf.Name < bestKey) {
+							bestKey = sf.Name
+							bestVal = rv.Field(i).Interface()
+							foundFold = true
+						}
+					}
+				}
+				if sf.Anonymous {
+					if ev, ok := pptxTplDerefEmbeddedStruct(rv.Field(i), visited); ok {
+						nextQueue = append(nextQueue, ev)
+					}
+				}
+			}
+		}
+		if foundFold {
+			return bestVal, true
+		}
+		queue = nextQueue
+	}
+	return nil, false
+}
+
+// pptxTplLookupInValue 沿点分路径在map、结构体或切片中查找目标值（支持防环解引用、匿名嵌入与大小写不敏感确定性回退）
 // 入参: cur 当前根值, fieldPath 字段路径
 // 返回: any 查找到的值, bool 是否命中
 func pptxTplLookupInValue(cur any, fieldPath string) (any, bool) {
@@ -266,20 +451,51 @@ func pptxTplLookupInValue(cur any, fieldPath string) (any, bool) {
 		if val == nil || seg == "" {
 			return nil, false
 		}
-		if m, ok := val.(map[string]any); ok {
-			next, exists := m[seg]
-			if !exists {
+		switch m := val.(type) {
+		case map[string]any:
+			if next, exists := m[seg]; exists {
+				val = next
+				continue
+			}
+			bestKey := ""
+			var bestVal any
+			found := false
+			for k, v := range m {
+				if strings.EqualFold(k, seg) && (!found || k < bestKey) {
+					bestKey = k
+					bestVal = v
+					found = true
+				}
+			}
+			if !found {
 				return nil, false
 			}
-			val = next
+			val = bestVal
+			continue
+		case map[string]string:
+			if next, exists := m[seg]; exists {
+				val = next
+				continue
+			}
+			bestKey := ""
+			bestVal := ""
+			found := false
+			for k, v := range m {
+				if strings.EqualFold(k, seg) && (!found || k < bestKey) {
+					bestKey = k
+					bestVal = v
+					found = true
+				}
+			}
+			if !found {
+				return nil, false
+			}
+			val = bestVal
 			continue
 		}
-		rv := reflect.ValueOf(val)
-		for rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface {
-			if rv.IsNil() {
-				return nil, false
-			}
-			rv = rv.Elem()
+		rv, ok := pptxTplDerefValue(val)
+		if !ok {
+			return nil, false
 		}
 		switch rv.Kind() {
 		case reflect.Map:
@@ -287,10 +503,26 @@ func pptxTplLookupInValue(cur any, fieldPath string) (any, bool) {
 				return nil, false
 			}
 			mv := rv.MapIndex(reflect.ValueOf(seg).Convert(rv.Type().Key()))
-			if !mv.IsValid() {
+			if mv.IsValid() {
+				val = mv.Interface()
+				continue
+			}
+			bestKey := ""
+			var bestVal any
+			found := false
+			iter := rv.MapRange()
+			for iter.Next() {
+				ks := iter.Key().String()
+				if strings.EqualFold(ks, seg) && (!found || ks < bestKey) {
+					bestKey = ks
+					bestVal = iter.Value().Interface()
+					found = true
+				}
+			}
+			if !found {
 				return nil, false
 			}
-			val = mv.Interface()
+			val = bestVal
 		case reflect.Struct:
 			fv, ok := pptxTplLookupStructField(rv, seg)
 			if !ok {
@@ -298,8 +530,8 @@ func pptxTplLookupInValue(cur any, fieldPath string) (any, bool) {
 			}
 			val = fv
 		case reflect.Slice, reflect.Array:
-			idx, err := strconv.Atoi(seg)
-			if err != nil || idx < 0 || idx >= rv.Len() {
+			idx, isIdx := pptxTplIsDecimalIndex(seg)
+			if !isIdx || idx >= rv.Len() {
 				return nil, false
 			}
 			val = rv.Index(idx).Interface()
@@ -310,41 +542,31 @@ func pptxTplLookupInValue(cur any, fieldPath string) (any, bool) {
 	return val, true
 }
 
-// pptxTplLookupStructField 按字段名或json标签在结构体中查找导出字段值
+// pptxTplLookupStructField 按json标签或字段名在结构体（含匿名嵌入结构体）中查找导出字段值
 // 入参: rv 结构体反射值, name 目标字段名
 // 返回: any 字段值, bool 是否命中
 func pptxTplLookupStructField(rv reflect.Value, name string) (any, bool) {
-	rt := rv.Type()
-	for i := 0; i < rt.NumField(); i++ {
-		sf := rt.Field(i)
-		if !sf.IsExported() {
-			continue
-		}
-		if sf.Name == name {
-			return rv.Field(i).Interface(), true
-		}
-		if tag := sf.Tag.Get("json"); tag != "" {
-			if comma := strings.IndexByte(tag, ','); comma >= 0 {
-				tag = tag[:comma]
-			}
-			if tag == name {
-				return rv.Field(i).Interface(), true
-			}
-		}
+	if v, ok := pptxTplLookupStructFieldBFS(rv, name, false); ok {
+		return v, true
 	}
-	return nil, false
+	return pptxTplLookupStructFieldBFS(rv, name, true)
 }
 
-// pptxTplFormatValue 将任意标量值格式化为模板输出字符串
+// pptxTplFormatValue 将任意标量或标量指针值格式化为模板输出字符串（typed nil指针安全返回空串不panic）
 // 入参: val 待格式化值
 // 返回: string 文本表示
 func pptxTplFormatValue(val any) string {
 	if val == nil {
 		return ""
 	}
+	normNL := func(s string) string {
+		return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
+	}
 	switch v := val.(type) {
 	case string:
-		return strings.ReplaceAll(strings.ReplaceAll(v, "\r\n", "\n"), "\r", "\n")
+		return normNL(v)
+	case []byte:
+		return normNL(string(v))
 	case bool:
 		return strconv.FormatBool(v)
 	case int:
@@ -371,11 +593,37 @@ func pptxTplFormatValue(val any) string {
 		return pptxTplFormatFloat(float64(v))
 	case float64:
 		return pptxTplFormatFloat(v)
-	case fmt.Stringer:
-		return strings.ReplaceAll(strings.ReplaceAll(v.String(), "\r\n", "\n"), "\r", "\n")
-	default:
-		return fmt.Sprint(val)
 	}
+	rv, ok := pptxTplDerefValue(val)
+	if !ok {
+		return ""
+	}
+	if s, ok := rv.Interface().(fmt.Stringer); ok {
+		return normNL(s.String())
+	}
+	if s, ok := val.(fmt.Stringer); ok {
+		return normNL(s.String())
+	}
+	if rv.CanAddr() && rv.Addr().Type().Implements(reflect.TypeOf((*fmt.Stringer)(nil)).Elem()) {
+		return normNL(rv.Addr().Interface().(fmt.Stringer).String())
+	}
+	switch rv.Kind() {
+	case reflect.String:
+		return normNL(rv.String())
+	case reflect.Bool:
+		return strconv.FormatBool(rv.Bool())
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return strconv.FormatInt(rv.Int(), 10)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return strconv.FormatUint(rv.Uint(), 10)
+	case reflect.Float32, reflect.Float64:
+		return pptxTplFormatFloat(rv.Float())
+	case reflect.Slice:
+		if rv.Type().Elem().Kind() == reflect.Uint8 {
+			return normNL(string(rv.Bytes()))
+		}
+	}
+	return normNL(fmt.Sprint(rv.Interface()))
 }
 
 // pptxTplFormatFloat 将浮点数格式化为无不必要科学计数法的紧凑字符串
@@ -392,7 +640,22 @@ func pptxTplFormatFloat(v float64) string {
 	return strconv.FormatFloat(v, 'f', -1, 64)
 }
 
-// pptxTplIsScalar 判断值是否为可直接绑定文本的标量类型
+// pptxTplIsScalarKind 判断反射种类是否为基础标量类型
+// 入参: k 反射种类
+// 返回: bool 是否为基础标量种类
+func pptxTplIsScalarKind(k reflect.Kind) bool {
+	switch k {
+	case reflect.String, reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64:
+		return true
+	default:
+		return false
+	}
+}
+
+// pptxTplIsScalar 判断值是否为可直接绑定文本的标量、标量指针（含typed nil空标量）或fmt.Stringer类型
 // 入参: val 待检测值
 // 返回: bool 是否为标量类型
 func pptxTplIsScalar(val any) bool {
@@ -400,11 +663,64 @@ func pptxTplIsScalar(val any) bool {
 		return false
 	}
 	switch val.(type) {
-	case string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64, fmt.Stringer:
+	case string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
 		return true
-	default:
+	}
+	stringerType := reflect.TypeOf((*fmt.Stringer)(nil)).Elem()
+	rv := reflect.ValueOf(val)
+	var seen map[uintptr]bool
+	for depth := 0; depth < pptxTplMaxDerefDepth; depth++ {
+		if !rv.IsValid() {
+			return false
+		}
+		if rv.Kind() == reflect.Pointer {
+			if rv.IsNil() {
+				if rv.Type().Implements(stringerType) {
+					return true
+				}
+				et := rv.Type().Elem()
+				for pDepth := 0; pDepth < pptxTplMaxDerefDepth && et.Kind() == reflect.Pointer; pDepth++ {
+					if et.Implements(stringerType) {
+						return true
+					}
+					et = et.Elem()
+				}
+				if et.Kind() == reflect.Pointer {
+					return false
+				}
+				return pptxTplIsScalarKind(et.Kind()) || et.Implements(stringerType) || reflect.PointerTo(et).Implements(stringerType)
+			}
+			ptr := rv.Pointer()
+			if ptr != 0 {
+				if seen == nil {
+					seen = make(map[uintptr]bool, 4)
+				} else if seen[ptr] {
+					return false
+				}
+				seen[ptr] = true
+			}
+			rv = rv.Elem()
+			continue
+		}
+		if rv.Kind() == reflect.Interface {
+			if rv.IsNil() {
+				return false
+			}
+			rv = rv.Elem()
+			continue
+		}
+		if pptxTplIsScalarKind(rv.Kind()) || rv.Type().Implements(stringerType) {
+			return true
+		}
+		if _, ok := val.(fmt.Stringer); ok {
+			return true
+		}
+		if rv.CanAddr() && rv.Addr().Type().Implements(stringerType) {
+			return true
+		}
 		return false
 	}
+	return false
 }
 
 // pptxTplExtractImage 从任意值中提取PresentationTemplateImage结构
@@ -443,7 +759,7 @@ func pptxTplExtractChartData(val any) (PresentationTemplateChartData, bool) {
 	return PresentationTemplateChartData{}, false
 }
 
-// pptxTplExtractSlice 将任意切片或数组值转换为统一条目切片并标识是否为切片类型
+// pptxTplExtractSlice 将任意切片、数组或其指针值转换为统一条目切片并标识是否为切片类型（排除[]byte）
 // 入参: val 待检测值
 // 返回: []any 展开后的元素切片, bool 是否为切片或数组类型
 func pptxTplExtractSlice(val any) ([]any, bool) {
@@ -451,7 +767,7 @@ func pptxTplExtractSlice(val any) ([]any, bool) {
 		return nil, false
 	}
 	switch v := val.(type) {
-	case []byte:
+	case []byte, *[]byte:
 		return nil, false
 	case []map[string]any:
 		out := make([]any, len(v))
@@ -469,7 +785,44 @@ func pptxTplExtractSlice(val any) ([]any, bool) {
 		return v, true
 	}
 	rv := reflect.ValueOf(val)
-	if rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array {
+	var seen map[uintptr]bool
+	for depth := 0; depth < pptxTplMaxDerefDepth; depth++ {
+		if !rv.IsValid() {
+			return nil, false
+		}
+		if rv.Kind() == reflect.Pointer {
+			if rv.IsNil() {
+				et := rv.Type().Elem()
+				for pDepth := 0; pDepth < pptxTplMaxDerefDepth && et.Kind() == reflect.Pointer; pDepth++ {
+					et = et.Elem()
+				}
+				if et.Kind() == reflect.Slice && et.Elem().Kind() != reflect.Uint8 {
+					return []any{}, true
+				}
+				return nil, false
+			}
+			ptr := rv.Pointer()
+			if ptr != 0 {
+				if seen == nil {
+					seen = make(map[uintptr]bool, 4)
+				} else if seen[ptr] {
+					return nil, false
+				}
+				seen[ptr] = true
+			}
+			rv = rv.Elem()
+			continue
+		}
+		if rv.Kind() == reflect.Interface {
+			if rv.IsNil() {
+				return nil, false
+			}
+			rv = rv.Elem()
+			continue
+		}
+		break
+	}
+	if !rv.IsValid() || (rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array) {
 		return nil, false
 	}
 	if rv.Type().Elem().Kind() == reflect.Uint8 {
@@ -482,7 +835,7 @@ func pptxTplExtractSlice(val any) ([]any, bool) {
 	return out, true
 }
 
-// pptxTplItemToRowMap 将循环单条记录转为map视图以供字段求值
+// pptxTplItemToRowMap 将循环单条记录转为map视图以供字段求值（支持防环解引用、匿名嵌入BFS外层优先与跳过json:"-"）
 // 入参: item 循环单条记录, arrayKey 所属数组键名
 // 返回: map[string]any 归一化后的行字段映射
 func pptxTplItemToRowMap(item any, arrayKey string) map[string]any {
@@ -499,12 +852,9 @@ func pptxTplItemToRowMap(item any, arrayKey string) map[string]any {
 	if arrayKey != "" {
 		out[arrayKey] = item
 	}
-	rv := reflect.ValueOf(item)
-	for rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface {
-		if rv.IsNil() {
-			return out
-		}
-		rv = rv.Elem()
+	rv, ok := pptxTplDerefValue(item)
+	if !ok {
+		return out
 	}
 	switch rv.Kind() {
 	case reflect.Map:
@@ -515,24 +865,37 @@ func pptxTplItemToRowMap(item any, arrayKey string) map[string]any {
 			}
 		}
 	case reflect.Struct:
-		rt := rv.Type()
-		for i := 0; i < rt.NumField(); i++ {
-			sf := rt.Field(i)
-			if !sf.IsExported() {
-				continue
-			}
-			fv := rv.Field(i).Interface()
-			out[sf.Name] = fv
-			if tag := sf.Tag.Get("json"); tag != "" {
-				if comma := strings.IndexByte(tag, ','); comma >= 0 {
-					tag = tag[:comma]
-				}
-				if tag != "" && tag != "-" {
-					if _, exists := out[tag]; !exists {
-						out[tag] = fv
+		queue := []reflect.Value{rv}
+		visited := make(map[uintptr]bool)
+		for len(queue) > 0 {
+			var nextQueue []reflect.Value
+			for _, cur := range queue {
+				rt := cur.Type()
+				for i := 0; i < rt.NumField(); i++ {
+					sf := rt.Field(i)
+					tagName, ignored := pptxTplStructFieldTag(sf)
+					if ignored {
+						continue
+					}
+					if sf.IsExported() {
+						fv := cur.Field(i).Interface()
+						if _, exists := out[sf.Name]; !exists {
+							out[sf.Name] = fv
+						}
+						if tagName != "" {
+							if _, exists := out[tagName]; !exists {
+								out[tagName] = fv
+							}
+						}
+					}
+					if sf.Anonymous {
+						if ev, ok := pptxTplDerefEmbeddedStruct(cur.Field(i), visited); ok {
+							nextQueue = append(nextQueue, ev)
+						}
 					}
 				}
 			}
+			queue = nextQueue
 		}
 	case reflect.Slice, reflect.Array:
 		for i := 0; i < rv.Len(); i++ {
@@ -555,6 +918,7 @@ func pptxTplEvalAny(slideIdx int, elemName, fieldName, rawPlaceholder string, va
 		FieldName:      fieldName,
 		RawPlaceholder: rawPlaceholder,
 		Value:          val,
+		Found:          found,
 	}
 	cfg.onField(&args)
 	if args.Handled {
@@ -635,6 +999,13 @@ func pptxTplReplacePlainText(text string, slideIdx int, elemName string, scope *
 // 入参: runs 段落原始Run切片, slideIdx 幻灯片0基索引, elemName 元素名称, scope 数据作用域, cfg 模板配置, stripSection 是否移除区块起止标记
 // 返回: []SlideRun 替换后Run切片, bool 是否发生变化
 func pptxTplReplaceParagraphRuns(runs []SlideRun, slideIdx int, elemName string, scope *pptxTplScope, cfg pptxTplConfig, stripSection bool) ([]SlideRun, bool) {
+	return pptxTplReplaceParagraphRunsWithPreEval(runs, slideIdx, elemName, scope, cfg, stripSection, nil)
+}
+
+// pptxTplReplaceParagraphRunsWithPreEval 结合预求值词元映射跨Run单遍无损替换段落内占位符并继承首个命中Run格式
+// 入参: runs 段落原始Run切片, slideIdx 幻灯片0基索引, elemName 元素名称, scope 数据作用域, cfg 模板配置, stripSection 是否移除区块起止标记, preEval 按词元起始字节索引缓存的预求值结果
+// 返回: []SlideRun 替换后Run切片, bool 是否发生变化
+func pptxTplReplaceParagraphRunsWithPreEval(runs []SlideRun, slideIdx int, elemName string, scope *pptxTplScope, cfg pptxTplConfig, stripSection bool, preEval map[int]pptxTplPreEval) ([]SlideRun, bool) {
 	if len(runs) == 0 {
 		return runs, false
 	}
@@ -706,35 +1077,40 @@ func pptxTplReplaceParagraphRuns(runs []SlideRun, slideIdx int, elemName string,
 	for _, tok := range tokens {
 		var rep string
 		var mod bool
-		switch tok.kind {
-		case pptxTplTokSectionOpen, pptxTplTokSectionClose:
-			if stripSection || !cfg.keepUnmatched {
-				rep = ""
-				mod = true
-			} else {
-				rep = tok.raw
-				mod = false
-			}
-		case pptxTplTokImage:
-			rawVal, found := scope.lookup(tok.name)
-			if !found {
-				rawVal, found = scope.lookup("image:" + tok.name)
-			}
-			finalVal, resolved := pptxTplEvalAny(slideIdx, elemName, tok.name, tok.raw, rawVal, found, cfg)
-			if resolved {
-				if _, isImg := pptxTplExtractImage(finalVal); !isImg {
-					rep = pptxTplFormatValue(finalVal)
+		if cached, ok := preEval[tok.start]; ok {
+			rep = cached.rep
+			mod = cached.mod
+		} else {
+			switch tok.kind {
+			case pptxTplTokSectionOpen, pptxTplTokSectionClose:
+				if stripSection || !cfg.keepUnmatched {
+					rep = ""
+					mod = true
+				} else {
+					rep = tok.raw
+					mod = false
 				}
-				mod = true
-			} else if cfg.keepUnmatched {
-				rep = tok.raw
-				mod = false
-			} else {
-				rep = ""
-				mod = true
+			case pptxTplTokImage:
+				rawVal, found := scope.lookup(tok.name)
+				if !found {
+					rawVal, found = scope.lookup("image:" + tok.name)
+				}
+				finalVal, resolved := pptxTplEvalAny(slideIdx, elemName, tok.name, tok.raw, rawVal, found, cfg)
+				if resolved {
+					if _, isImg := pptxTplExtractImage(finalVal); !isImg {
+						rep = pptxTplFormatValue(finalVal)
+					}
+					mod = true
+				} else if cfg.keepUnmatched {
+					rep = tok.raw
+					mod = false
+				} else {
+					rep = ""
+					mod = true
+				}
+			default:
+				rep, mod = pptxTplEvalText(slideIdx, elemName, tok, scope, cfg)
 			}
-		default:
-			rep, mod = pptxTplEvalText(slideIdx, elemName, tok, scope, cfg)
 		}
 		if !mod && rep == tok.raw {
 			continue
@@ -771,14 +1147,14 @@ func pptxTplReplaceParagraphRuns(runs []SlideRun, slideIdx int, elemName string,
 		if len(merged) > 0 && !mergedSpecial[len(mergedSpecial)-1] && mergedSrc[len(mergedSrc)-1] == pc.runIdx {
 			merged[len(merged)-1].Text += pc.text
 			if pc.replaced && merged[len(merged)-1].Math != nil {
-				merged[len(merged)-1].Math = &MathFormula{Display: merged[len(merged)-1].Math.Display, Align: merged[len(merged)-1].Math.Align}
+				merged[len(merged)-1].Math = nil
 			}
 			continue
 		}
 		r := pptxTplCloneRun(runs[pc.runIdx])
 		r.Text = pc.text
 		if pc.replaced && r.Math != nil {
-			r.Math = &MathFormula{Display: r.Math.Display, Align: r.Math.Align}
+			r.Math = nil
 		}
 		merged = append(merged, r)
 		mergedSrc = append(mergedSrc, pc.runIdx)
@@ -788,7 +1164,7 @@ func pptxTplReplaceParagraphRuns(runs []SlideRun, slideIdx int, elemName string,
 		empty := pptxTplCloneRun(runs[0])
 		empty.Text = ""
 		if empty.Math != nil {
-			empty.Math = &MathFormula{Display: empty.Math.Display, Align: empty.Math.Align}
+			empty.Math = nil
 		}
 		merged = append(merged, empty)
 	}
@@ -1003,7 +1379,7 @@ func pptxTplApplyImage(el *SlideElement, img PresentationTemplateImage, fromText
 	}
 }
 
-// pptxTplFillImageElement 对图片元素执行占位符与名称/AltText双模式图片替换
+// pptxTplFillImageElement 对图片元素执行占位符与名称/AltText双模式图片替换并同步替换同伴文本占位符
 // 入参: el 图片元素指针, slideIdx 幻灯片0基索引, scope 数据作用域, cfg 模板配置
 // 返回: bool 是否发生修改
 func pptxTplFillImageElement(el *SlideElement, slideIdx int, scope *pptxTplScope, cfg pptxTplConfig) bool {
@@ -1011,15 +1387,17 @@ func pptxTplFillImageElement(el *SlideElement, slideIdx int, scope *pptxTplScope
 		return false
 	}
 	changed := false
-	evalAttr := func(attr string) (PresentationTemplateImage, pptxTplToken, bool, string, bool) {
+	evalAttr := func(attr string, isName bool) (PresentationTemplateImage, bool, string, bool) {
 		tokens := pptxTplScanTokens(attr, cfg.open, cfg.close)
 		if len(tokens) == 0 {
-			return PresentationTemplateImage{}, pptxTplToken{}, false, attr, false
+			return PresentationTemplateImage{}, false, attr, false
 		}
 		var sb strings.Builder
 		sb.Grow(len(attr))
 		last := 0
 		textChanged := false
+		var matchedImg PresentationTemplateImage
+		hasImg := false
 		for _, tok := range tokens {
 			sb.WriteString(attr[last:tok.start])
 			if tok.kind == pptxTplTokImage || tok.kind == pptxTplTokField {
@@ -1030,10 +1408,22 @@ func pptxTplFillImageElement(el *SlideElement, slideIdx int, scope *pptxTplScope
 				finalVal, resolved := pptxTplEvalAny(slideIdx, el.Name, tok.name, tok.raw, rawVal, found, cfg)
 				if resolved {
 					if img, ok := pptxTplExtractImage(finalVal); ok {
-						return img, tok, true, "", false
+						if !hasImg {
+							matchedImg = img
+							hasImg = true
+						}
+						if isName {
+							replName := img.AltText
+							if replName == "" {
+								replName = tok.name
+							}
+							sb.WriteString(replName)
+						}
+						textChanged = true
+					} else {
+						sb.WriteString(pptxTplFormatValue(finalVal))
+						textChanged = true
 					}
-					sb.WriteString(pptxTplFormatValue(finalVal))
-					textChanged = true
 				} else if cfg.keepUnmatched {
 					sb.WriteString(tok.raw)
 				} else {
@@ -1047,25 +1437,23 @@ func pptxTplFillImageElement(el *SlideElement, slideIdx int, scope *pptxTplScope
 			last = tok.end
 		}
 		sb.WriteString(attr[last:])
-		return PresentationTemplateImage{}, pptxTplToken{}, false, sb.String(), textChanged
+		return matchedImg, hasImg, sb.String(), textChanged
 	}
-	if img, tok, ok, newAlt, altChanged := evalAttr(el.Alt); ok {
+	if img, ok, newAlt, altChanged := evalAttr(el.Alt, false); ok {
 		pptxTplApplyImage(el, img, false)
 		if img.AltText == "" {
-			el.Alt = strings.TrimSpace(strings.Replace(el.Alt, tok.raw, "", 1))
+			el.Alt = strings.TrimSpace(newAlt)
 		}
 		return true
 	} else if altChanged {
 		el.Alt = newAlt
 		changed = true
 	}
-	if img, tok, ok, newName, nameChanged := evalAttr(el.Name); ok {
+	if img, ok, newName, nameChanged := evalAttr(el.Name, true); ok {
 		pptxTplApplyImage(el, img, false)
-		replName := img.AltText
-		if replName == "" {
-			replName = tok.name
+		if trimmed := strings.TrimSpace(newName); trimmed != "" {
+			el.Name = trimmed
 		}
-		el.Name = strings.TrimSpace(strings.Replace(el.Name, tok.raw, replName, 1))
 		return true
 	} else if nameChanged && strings.TrimSpace(newName) != "" {
 		el.Name = newName
@@ -1154,6 +1542,41 @@ func pptxTplApplyChartData(ch *Chart, cd PresentationTemplateChartData, clearTit
 			if len(dst.CustomDataLabels) > 0 && len(dst.CustomDataLabels) != maxPts {
 				dst.CustomDataLabels = nil
 			}
+			if len(dst.ErrorBars) > 0 {
+				if maxPts == 0 {
+					dst.ErrorBars = nil
+				} else {
+					keptEB := dst.ErrorBars[:0]
+					for _, eb := range dst.ErrorBars {
+						eb.PlusFormula = ""
+						eb.MinusFormula = ""
+						if strings.EqualFold(eb.ValueType, "cust") {
+							if len(eb.Plus) > maxPts {
+								eb.Plus = eb.Plus[:maxPts]
+							} else if len(eb.Plus) > 0 && len(eb.Plus) != maxPts {
+								eb.Plus = nil
+							}
+							if len(eb.Minus) > maxPts {
+								eb.Minus = eb.Minus[:maxPts]
+							} else if len(eb.Minus) > 0 && len(eb.Minus) != maxPts {
+								eb.Minus = nil
+							}
+							if len(eb.Plus) == 0 && len(eb.Minus) == 0 {
+								continue
+							}
+						} else {
+							eb.Plus = nil
+							eb.Minus = nil
+						}
+						keptEB = append(keptEB, eb)
+					}
+					if len(keptEB) == 0 {
+						dst.ErrorBars = nil
+					} else {
+						dst.ErrorBars = keptEB
+					}
+				}
+			}
 			newSeries[i] = dst
 		}
 		ch.Series = newSeries
@@ -1167,13 +1590,14 @@ func pptxTplApplyChartData(ch *Chart, cd PresentationTemplateChartData, clearTit
 	pptxTplInvalidateChartCache(ch)
 }
 
-// pptxTplInvalidateChartCache 清除图表的原始XML、旧内嵌工作簿与指纹快照确保写出最新数据
+// pptxTplInvalidateChartCache 清除图表的原始XML、扩展XML、旧内嵌工作簿与指纹快照确保写出最新数据
 // 入参: ch 目标图表模型指针
 func pptxTplInvalidateChartCache(ch *Chart) {
 	if ch == nil {
 		return
 	}
 	ch.RawXML = nil
+	ch.RawExtXML = nil
 	ch.ExternalWorkbook = nil
 	ch.hasOrigFingerprint = false
 	ch.origFingerprint = [32]byte{}
@@ -1509,10 +1933,12 @@ func pptxTplDetectTableBlocks(rows [][]SlideTableCell, scope *pptxTplScope, cfg 
 	for r < n {
 		toks := pptxTplRowTokens(rows[r], cfg)
 		openKey := ""
+		openRaw := ""
 		sameRowClose := false
 		for _, tok := range toks {
 			if tok.kind == pptxTplTokSectionOpen && openKey == "" {
 				openKey = tok.name
+				openRaw = tok.raw
 			} else if tok.kind == pptxTplTokSectionClose && openKey != "" && tok.name == openKey {
 				sameRowClose = true
 				break
@@ -1523,11 +1949,17 @@ func pptxTplDetectTableBlocks(rows [][]SlideTableCell, scope *pptxTplScope, cfg 
 			if sameRowClose {
 				endRow = r
 			} else {
+				depth := 1
 				for rr := r + 1; rr < n; rr++ {
 					for _, tok := range pptxTplRowTokens(rows[rr], cfg) {
-						if tok.kind == pptxTplTokSectionClose && tok.name == openKey {
-							endRow = rr
-							break
+						if tok.kind == pptxTplTokSectionOpen && tok.name == openKey {
+							depth++
+						} else if tok.kind == pptxTplTokSectionClose && tok.name == openKey {
+							depth--
+							if depth == 0 {
+								endRow = rr
+								break
+							}
 						}
 					}
 					if endRow >= 0 {
@@ -1537,11 +1969,15 @@ func pptxTplDetectTableBlocks(rows [][]SlideTableCell, scope *pptxTplScope, cfg 
 			}
 			if endRow >= r {
 				cFrom, cTo := r, endRow
-				if cTo > cFrom && pptxTplRowOnlySectionMarkers(rows[cFrom], cfg) {
-					cFrom++
-				}
-				if cTo > cFrom && pptxTplRowOnlySectionMarkers(rows[cTo], cfg) {
-					cTo--
+				if endRow > r {
+					startOnly := pptxTplRowOnlySectionMarkers(rows[r], cfg)
+					endOnly := pptxTplRowOnlySectionMarkers(rows[endRow], cfg)
+					if startOnly {
+						cFrom++
+					}
+					if endOnly {
+						cTo--
+					}
 				}
 				blocks = append(blocks, pptxTplRowBlock{
 					startRow:    r,
@@ -1549,6 +1985,7 @@ func pptxTplDetectTableBlocks(rows [][]SlideTableCell, scope *pptxTplScope, cfg 
 					contentFrom: cFrom,
 					contentTo:   cTo,
 					arrayKey:    openKey,
+					openRaw:     openRaw,
 					explicit:    true,
 				})
 				r = endRow + 1
@@ -1557,19 +1994,24 @@ func pptxTplDetectTableBlocks(rows [][]SlideTableCell, scope *pptxTplScope, cfg 
 		}
 		implicitKey := ""
 		for _, tok := range toks {
-			if tok.kind != pptxTplTokField {
+			if tok.kind != pptxTplTokField || pptxTplIsBuiltinLoopVar(tok.name) || !strings.Contains(tok.name, ".") {
 				continue
 			}
-			dot := strings.IndexByte(tok.name, '.')
-			if dot <= 0 {
-				continue
-			}
-			prefix := tok.name[:dot]
-			if rawVal, found := scope.lookup(prefix); found {
-				if _, isSlice := pptxTplExtractSlice(rawVal); isSlice {
-					implicitKey = prefix
-					break
+			parts := strings.Split(tok.name, ".")
+			for k := 1; k < len(parts); k++ {
+				if _, isIdx := pptxTplIsDecimalIndex(parts[k]); isIdx {
+					continue
 				}
+				prefix := strings.Join(parts[:k], ".")
+				if rawVal, found := scope.lookup(prefix); found {
+					if _, isSlice := pptxTplExtractSlice(rawVal); isSlice {
+						implicitKey = prefix
+						break
+					}
+				}
+			}
+			if implicitKey != "" {
+				break
 			}
 		}
 		if implicitKey != "" {
@@ -1587,7 +2029,7 @@ func pptxTplDetectTableBlocks(rows [][]SlideTableCell, scope *pptxTplScope, cfg 
 	return blocks
 }
 
-// pptxTplLookupMapCaseInsensitive 在映射中按精确键或大小写无关键查找字段值
+// pptxTplLookupMapCaseInsensitive 在映射中按精确键或大小写无关确定性键查找字段值
 // 入参: m 字段映射, key 目标列名
 // 返回: any 查找到的值, bool 是否命中
 func pptxTplLookupMapCaseInsensitive(m map[string]any, key string) (any, bool) {
@@ -1595,15 +2037,230 @@ func pptxTplLookupMapCaseInsensitive(m map[string]any, key string) (any, bool) {
 		return v, true
 	}
 	low := strings.ToLower(strings.TrimSpace(key))
+	bestKey := ""
+	var bestVal any
+	found := false
 	for k, v := range m {
-		if strings.ToLower(strings.TrimSpace(k)) == low {
-			return v, true
+		if strings.ToLower(strings.TrimSpace(k)) == low && (!found || k < bestKey) {
+			bestKey = k
+			bestVal = v
+			found = true
 		}
 	}
-	return nil, false
+	return bestVal, found
 }
 
-// pptxTplFillTableElement 对原生表格执行动态循环行扩充、按Name数组绑定与单元格占位符替换并同步行高和外框高度
+// pptxTplExpandSectionItems 按显式块语义将求值结果展开为记录切片（布尔false、空字符串、nil或空指针按0条删除块，非切片真值按1条渲染）
+// 入参: val 经查找与OnField求值后的块值
+// 返回: []any 展开后的记录切片
+func pptxTplExpandSectionItems(val any) []any {
+	if val == nil {
+		return nil
+	}
+	if items, isSlice := pptxTplExtractSlice(val); isSlice {
+		return items
+	}
+	rv, ok := pptxTplDerefValue(val)
+	if !ok {
+		return nil
+	}
+	switch rv.Kind() {
+	case reflect.Bool:
+		if !rv.Bool() {
+			return nil
+		}
+	case reflect.String:
+		if rv.String() == "" {
+			return nil
+		}
+	case reflect.Map:
+		if rv.IsNil() {
+			return nil
+		}
+	}
+	return []any{val}
+}
+
+// pptxTplCollectOrigTableMerges 从原表格行矩阵收集所有跨行或跨列的合并单元格矩形区域
+// 入参: rows 原表格行矩阵
+// 返回: []pptxTplMergeRegion 原表合并区域切片
+func pptxTplCollectOrigTableMerges(rows [][]SlideTableCell) []pptxTplMergeRegion {
+	nRows := len(rows)
+	if nRows == 0 {
+		return nil
+	}
+	nCols := 0
+	for _, row := range rows {
+		if len(row) > nCols {
+			nCols = len(row)
+		}
+	}
+	if nCols == 0 {
+		return nil
+	}
+	occupied := make([][]bool, nRows)
+	for r := range occupied {
+		occupied[r] = make([]bool, nCols)
+	}
+	var out []pptxTplMergeRegion
+	for r := 0; r < nRows; r++ {
+		for c := 0; c < len(rows[r]); c++ {
+			if occupied[r][c] || rows[r][c].Merged {
+				continue
+			}
+			rs := max(rows[r][c].RowSpan, 1)
+			cs := max(rows[r][c].ColSpan, 1)
+			if r+rs > nRows {
+				rs = nRows - r
+			}
+			if c+cs > nCols {
+				cs = nCols - c
+			}
+			if rs == 1 && cs == 1 {
+				continue
+			}
+			out = append(out, pptxTplMergeRegion{
+				startRow: r,
+				endRow:   r + rs - 1,
+				startCol: c,
+				endCol:   c + cs - 1,
+			})
+			for dr := 0; dr < rs; dr++ {
+				for dc := 0; dc < cs; dc++ {
+					occupied[r+dr][c+dc] = true
+				}
+			}
+		}
+	}
+	return out
+}
+
+// pptxTplReconcileTableMerges 在表格动态增删行后按行映射来源重构并校验所有单元格的RowSpan/ColSpan/Merged状态
+// 入参: origRows 原表格行矩阵, newRows 新表格行矩阵, origins 新表每行对应的源行与块迭代信息, blockRanges 各循环块在原表中的[startRow,endRow]范围
+func pptxTplReconcileTableMerges(origRows, newRows [][]SlideTableCell, origins []pptxTplRowOrigin, blockRanges [][2]int) {
+	if len(newRows) == 0 || len(origRows) == 0 {
+		return
+	}
+	origMerges := pptxTplCollectOrigTableMerges(origRows)
+	nNewRows := len(newRows)
+	nCols := 0
+	for _, row := range newRows {
+		if len(row) > nCols {
+			nCols = len(row)
+		}
+	}
+	for r := range newRows {
+		for c := range newRows[r] {
+			newRows[r][c].RowSpan = 1
+			newRows[r][c].ColSpan = 1
+			newRows[r][c].Merged = false
+		}
+	}
+	if len(origMerges) == 0 || nCols == 0 {
+		return
+	}
+	assigned := make([][]bool, nNewRows)
+	for r := range assigned {
+		assigned[r] = make([]bool, nCols)
+	}
+	applySegment := func(segStart, segEnd, sc, ec int) {
+		if segStart > segEnd || segStart < 0 || segEnd >= nNewRows || sc < 0 || ec < sc {
+			return
+		}
+		for r := segStart; r <= segEnd; r++ {
+			if ec >= len(newRows[r]) {
+				return
+			}
+			for c := sc; c <= ec; c++ {
+				if assigned[r][c] {
+					return
+				}
+			}
+		}
+		rs := segEnd - segStart + 1
+		cs := ec - sc + 1
+		newRows[segStart][sc].RowSpan = rs
+		newRows[segStart][sc].ColSpan = cs
+		newRows[segStart][sc].Merged = false
+		for r := segStart; r <= segEnd; r++ {
+			for c := sc; c <= ec; c++ {
+				assigned[r][c] = true
+				if r == segStart && c == sc {
+					continue
+				}
+				newRows[r][c].RowSpan = 1
+				newRows[r][c].ColSpan = 1
+				newRows[r][c].Merged = true
+				newRows[r][c].Text = ""
+				newRows[r][c].Paragraphs = nil
+			}
+		}
+	}
+	for _, m := range origMerges {
+		if m.startRow == m.endRow {
+			for nr, org := range origins {
+				if org.origRow == m.startRow {
+					applySegment(nr, nr, m.startCol, m.endCol)
+				}
+			}
+			continue
+		}
+		insideBlk := -1
+		for bi, br := range blockRanges {
+			if m.startRow >= br[0] && m.endRow <= br[1] {
+				insideBlk = bi
+				break
+			}
+		}
+		segKeys := make([]int, nNewRows)
+		for i := range segKeys {
+			segKeys[i] = -1
+		}
+		for nr, org := range origins {
+			if insideBlk >= 0 {
+				if org.blockID == insideBlk && org.origRow >= m.startRow && org.origRow <= m.endRow {
+					segKeys[nr] = org.iterIdx + 1
+				}
+				continue
+			}
+			if org.blockID < 0 {
+				if org.origRow >= m.startRow && org.origRow <= m.endRow {
+					segKeys[nr] = 0
+				}
+				continue
+			}
+			br := blockRanges[org.blockID]
+			bStart, bEnd := br[0], br[1]
+			if m.startRow <= bStart && m.endRow >= bEnd {
+				segKeys[nr] = 0
+			} else if m.startRow < bStart && m.endRow >= bStart && m.endRow < bEnd {
+				if org.iterIdx == 0 && org.origRow <= m.endRow {
+					segKeys[nr] = 0
+				}
+			} else if m.startRow >= bStart && m.startRow <= bEnd && m.endRow > bEnd {
+				if org.origRow >= m.startRow {
+					segKeys[nr] = (org.blockID+1)*100000 + org.iterIdx + 1
+				}
+			}
+		}
+		nr := 0
+		for nr < nNewRows {
+			k := segKeys[nr]
+			if k < 0 {
+				nr++
+				continue
+			}
+			end := nr
+			for end+1 < nNewRows && segKeys[end+1] == k {
+				end++
+			}
+			applySegment(nr, end, m.startCol, m.endCol)
+			nr = end + 1
+		}
+	}
+}
+
+// pptxTplFillTableElement 对原生表格执行动态循环行扩充、按Name数组绑定与单元格占位符替换并同步行高、合并状态和外框高度
 // 入参: el 表格元素指针, slideIdx 幻灯片0基索引, scope 数据作用域, cfg 模板配置
 // 返回: bool 是否发生修改
 func pptxTplFillTableElement(el *SlideElement, slideIdx int, scope *pptxTplScope, cfg pptxTplConfig) bool {
@@ -1611,7 +2268,8 @@ func pptxTplFillTableElement(el *SlideElement, slideIdx int, scope *pptxTplScope
 		return false
 	}
 	tbl := el.Table
-	origRowCount := len(tbl.Rows)
+	origRows := tbl.Rows
+	origRowCount := len(origRows)
 	origHeights := make([]float64, origRowCount)
 	fallbackH := 24.0
 	if origRowCount > 0 && el.Bounds.Height() > 0 {
@@ -1624,19 +2282,22 @@ func pptxTplFillTableElement(el *SlideElement, slideIdx int, scope *pptxTplScope
 			origHeights[r] = fallbackH
 		}
 	}
-	blocks := pptxTplDetectTableBlocks(tbl.Rows, scope, cfg)
+	blocks := pptxTplDetectTableBlocks(origRows, scope, cfg)
 	changed := false
 	if len(blocks) > 0 {
-		blockByStart := make(map[int]pptxTplRowBlock, len(blocks))
-		for _, blk := range blocks {
-			blockByStart[blk.startRow] = blk
+		blockByStart := make(map[int]int, len(blocks))
+		blockRanges := make([][2]int, len(blocks))
+		for bi, blk := range blocks {
+			blockByStart[blk.startRow] = bi
+			blockRanges[bi] = [2]int{blk.startRow, blk.endRow}
 		}
 		var newRows [][]SlideTableCell
 		var newHeights []float64
+		var origins []pptxTplRowOrigin
 		for r := 0; r < origRowCount; {
-			blk, isBlk := blockByStart[r]
+			bi, isBlk := blockByStart[r]
 			if !isBlk {
-				rowCopy := pptxTplCloneTableRow(tbl.Rows[r])
+				rowCopy := pptxTplCloneTableRow(origRows[r])
 				for c := range rowCopy {
 					if pptxTplReplaceTableCell(&rowCopy[c], slideIdx, el.Name, scope, cfg, false) {
 						changed = true
@@ -1644,21 +2305,41 @@ func pptxTplFillTableElement(el *SlideElement, slideIdx int, scope *pptxTplScope
 				}
 				newRows = append(newRows, rowCopy)
 				newHeights = append(newHeights, origHeights[r])
+				origins = append(origins, pptxTplRowOrigin{origRow: r, blockID: -1, iterIdx: -1})
 				r++
 				continue
 			}
+			blk := blocks[bi]
 			rawVal, found := scope.lookup(blk.arrayKey)
-			items, isSlice := pptxTplExtractSlice(rawVal)
-			if !found && cfg.keepUnmatched {
-				for rr := blk.startRow; rr <= blk.endRow; rr++ {
-					newRows = append(newRows, pptxTplCloneTableRow(tbl.Rows[rr]))
-					newHeights = append(newHeights, origHeights[rr])
+			var items []any
+			if blk.explicit {
+				finalVal, resolved := pptxTplEvalAny(slideIdx, el.Name, blk.arrayKey, blk.openRaw, rawVal, found, cfg)
+				if !resolved && cfg.keepUnmatched {
+					for rr := blk.startRow; rr <= blk.endRow; rr++ {
+						newRows = append(newRows, pptxTplCloneTableRow(origRows[rr]))
+						newHeights = append(newHeights, origHeights[rr])
+						origins = append(origins, pptxTplRowOrigin{origRow: rr, blockID: bi, iterIdx: 0})
+					}
+					r = blk.endRow + 1
+					continue
 				}
-				r = blk.endRow + 1
-				continue
+				if resolved {
+					items = pptxTplExpandSectionItems(finalVal)
+				}
+			} else {
+				if !found && cfg.keepUnmatched {
+					for rr := blk.startRow; rr <= blk.endRow; rr++ {
+						newRows = append(newRows, pptxTplCloneTableRow(origRows[rr]))
+						newHeights = append(newHeights, origHeights[rr])
+						origins = append(origins, pptxTplRowOrigin{origRow: rr, blockID: bi, iterIdx: 0})
+					}
+					r = blk.endRow + 1
+					continue
+				}
+				items, _ = pptxTplExtractSlice(rawVal)
 			}
 			changed = true
-			if isSlice && len(items) > 0 {
+			if len(items) > 0 && blk.contentFrom <= blk.contentTo {
 				for idx, item := range items {
 					rowScope := &pptxTplScope{
 						parent:   scope,
@@ -1669,17 +2350,19 @@ func pptxTplFillTableElement(el *SlideElement, slideIdx int, scope *pptxTplScope
 						inLoop:   true,
 					}
 					for rr := blk.contentFrom; rr <= blk.contentTo; rr++ {
-						rowCopy := pptxTplCloneTableRow(tbl.Rows[rr])
+						rowCopy := pptxTplCloneTableRow(origRows[rr])
 						for c := range rowCopy {
 							pptxTplReplaceTableCell(&rowCopy[c], slideIdx, el.Name, rowScope, cfg, true)
 						}
 						newRows = append(newRows, rowCopy)
 						newHeights = append(newHeights, origHeights[rr])
+						origins = append(origins, pptxTplRowOrigin{origRow: rr, blockID: bi, iterIdx: idx})
 					}
 				}
 			}
 			r = blk.endRow + 1
 		}
+		pptxTplReconcileTableMerges(origRows, newRows, origins, blockRanges)
 		tbl.Rows = newRows
 		tbl.RowHeights = newHeights
 		if len(newRows) != origRowCount {
@@ -1701,14 +2384,15 @@ func pptxTplFillTableElement(el *SlideElement, slideIdx int, scope *pptxTplScope
 					if hasHeader {
 						tmplRowIdx = 1
 					}
-					tmplRow := tbl.Rows[tmplRowIdx]
+					tmplRow := origRows[tmplRowIdx]
 					tmplH := origHeights[tmplRowIdx]
 					tmplHasTokens := len(pptxTplRowTokens(tmplRow, cfg)) > 0
 					var newRows [][]SlideTableCell
 					var newHeights []float64
+					var origins []pptxTplRowOrigin
 					var headerKeys []string
 					if hasHeader {
-						hdrRow := pptxTplCloneTableRow(tbl.Rows[0])
+						hdrRow := pptxTplCloneTableRow(origRows[0])
 						headerKeys = make([]string, len(hdrRow))
 						for c := range hdrRow {
 							pptxTplReplaceTableCell(&hdrRow[c], slideIdx, el.Name, scope, cfg, false)
@@ -1716,6 +2400,7 @@ func pptxTplFillTableElement(el *SlideElement, slideIdx int, scope *pptxTplScope
 						}
 						newRows = append(newRows, hdrRow)
 						newHeights = append(newHeights, origHeights[0])
+						origins = append(origins, pptxTplRowOrigin{origRow: 0, blockID: -1, iterIdx: -1})
 					}
 					for idx, item := range items {
 						rowCopy := pptxTplCloneTableRow(tmplRow)
@@ -1736,8 +2421,19 @@ func pptxTplFillTableElement(el *SlideElement, slideIdx int, scope *pptxTplScope
 								if rowCopy[c].Merged {
 									continue
 								}
+								fieldName := strconv.Itoa(c)
+								if hasHeader && c < len(headerKeys) && headerKeys[c] != "" {
+									fieldName = headerKeys[c]
+								}
+								var cv any
+								hit := false
 								if c < len(seq) {
-									pptxTplSetCellScalarText(&rowCopy[c], pptxTplFormatValue(seq[c]))
+									cv = seq[c]
+									hit = true
+								}
+								cellVal, cellResolved := pptxTplEvalAny(slideIdx, el.Name, fieldName, "", cv, hit, cfg)
+								if cellResolved {
+									pptxTplSetCellScalarText(&rowCopy[c], pptxTplFormatValue(cellVal))
 								} else {
 									pptxTplSetCellScalarText(&rowCopy[c], "")
 								}
@@ -1757,15 +2453,19 @@ func pptxTplFillTableElement(el *SlideElement, slideIdx int, scope *pptxTplScope
 								if rowCopy[c].Merged {
 									continue
 								}
+								fieldName := strconv.Itoa(c)
 								var cv any
 								var hit bool
 								if hasHeader && c < len(headerKeys) && headerKeys[c] != "" {
-									cv, hit = pptxTplLookupMapCaseInsensitive(rm, headerKeys[c])
+									fieldName = headerKeys[c]
+									cv, hit = pptxTplLookupMapCaseInsensitive(rm, fieldName)
 								} else if !hasHeader && c < len(sortedKeys) {
-									cv, hit = rm[sortedKeys[c]], true
+									fieldName = sortedKeys[c]
+									cv, hit = rm[fieldName], true
 								}
-								if hit {
-									pptxTplSetCellScalarText(&rowCopy[c], pptxTplFormatValue(cv))
+								cellVal, cellResolved := pptxTplEvalAny(slideIdx, el.Name, fieldName, "", cv, hit, cfg)
+								if cellResolved {
+									pptxTplSetCellScalarText(&rowCopy[c], pptxTplFormatValue(cellVal))
 								} else {
 									pptxTplSetCellScalarText(&rowCopy[c], "")
 								}
@@ -1773,7 +2473,20 @@ func pptxTplFillTableElement(el *SlideElement, slideIdx int, scope *pptxTplScope
 						}
 						newRows = append(newRows, rowCopy)
 						newHeights = append(newHeights, tmplH)
+						origins = append(origins, pptxTplRowOrigin{origRow: tmplRowIdx, blockID: 0, iterIdx: idx})
 					}
+					if hasHeader && origRowCount > 2 {
+						for rr := 2; rr < origRowCount; rr++ {
+							tailRow := pptxTplCloneTableRow(origRows[rr])
+							for c := range tailRow {
+								pptxTplReplaceTableCell(&tailRow[c], slideIdx, el.Name, scope, cfg, false)
+							}
+							newRows = append(newRows, tailRow)
+							newHeights = append(newHeights, origHeights[rr])
+							origins = append(origins, pptxTplRowOrigin{origRow: rr, blockID: -1, iterIdx: -1})
+						}
+					}
+					pptxTplReconcileTableMerges(origRows, newRows, origins, [][2]int{{tmplRowIdx, tmplRowIdx}})
 					tbl.Rows = newRows
 					tbl.RowHeights = newHeights
 					if len(newRows) != origRowCount {
@@ -1834,57 +2547,44 @@ func pptxTplFillElement(el *SlideElement, slideIdx int, scope *pptxTplScope, cfg
 		}
 		return changed
 	}
-	if imgTok, hasImgTok := pptxTplParagraphsFirstImageToken(el.Paragraphs, cfg); hasImgTok {
-		rawVal, found := scope.lookup(imgTok.name)
-		if !found {
-			rawVal, found = scope.lookup("image:" + imgTok.name)
-		}
-		finalVal, resolved := pptxTplEvalAny(slideIdx, el.Name, imgTok.name, imgTok.raw, rawVal, found, cfg)
-		if resolved {
-			if img, ok := pptxTplExtractImage(finalVal); ok {
-				pptxTplApplyImage(el, img, true)
-				return true
+	if _, hasImgTok := pptxTplParagraphsFirstImageToken(el.Paragraphs, cfg); hasImgTok {
+		preEvals := make([]map[int]pptxTplPreEval, len(el.Paragraphs))
+		for pi := range el.Paragraphs {
+			var sb strings.Builder
+			for _, r := range el.Paragraphs[pi].Runs {
+				sb.WriteString(r.Text)
+			}
+			for _, tok := range pptxTplScanTokens(sb.String(), cfg.open, cfg.close) {
+				if tok.kind != pptxTplTokImage {
+					continue
+				}
+				rawVal, found := scope.lookup(tok.name)
+				if !found {
+					rawVal, found = scope.lookup("image:" + tok.name)
+				}
+				finalVal, resolved := pptxTplEvalAny(slideIdx, el.Name, tok.name, tok.raw, rawVal, found, cfg)
+				if resolved {
+					if img, ok := pptxTplExtractImage(finalVal); ok {
+						pptxTplApplyImage(el, img, true)
+						return true
+					}
+				}
+				pe := pptxTplPreEval{rep: "", mod: true}
+				if resolved {
+					pe.rep = pptxTplFormatValue(finalVal)
+				} else if cfg.keepUnmatched {
+					pe.rep = tok.raw
+					pe.mod = false
+				}
+				if preEvals[pi] == nil {
+					preEvals[pi] = make(map[int]pptxTplPreEval)
+				}
+				preEvals[pi][tok.start] = pe
 			}
 		}
-		fallbackRep := ""
-		fallbackMod := true
-		if resolved {
-			fallbackRep = pptxTplFormatValue(finalVal)
-		} else if cfg.keepUnmatched {
-			fallbackRep = imgTok.raw
-			fallbackMod = false
-		}
-		if fallbackMod {
-			for pi := range el.Paragraphs {
-				var sb strings.Builder
-				for _, r := range el.Paragraphs[pi].Runs {
-					sb.WriteString(r.Text)
-				}
-				if strings.Contains(sb.String(), imgTok.raw) {
-					repRuns, n := pptxReplaceParagraphRuns(el.Paragraphs[pi].Runs, []string{imgTok.raw}, map[string]string{imgTok.raw: fallbackRep})
-					if n > 0 {
-						el.Paragraphs[pi].Runs = repRuns
-						changed = true
-						break
-					}
-				}
-			}
-		}
-		if pptxTplParagraphsHasTokens(el.Paragraphs, cfg) {
-			if cfg.keepUnmatched && !fallbackMod {
-				skipCfg := cfg
-				skipCfg.onField = func(args *PresentationTemplateFieldArgs) {
-					if args.RawPlaceholder == imgTok.raw {
-						return
-					}
-					if cfg.onField != nil {
-						cfg.onField(args)
-					}
-				}
-				if pptxTplReplaceParagraphs(el.Paragraphs, slideIdx, el.Name, scope, skipCfg, false) {
-					changed = true
-				}
-			} else if pptxTplReplaceParagraphs(el.Paragraphs, slideIdx, el.Name, scope, cfg, false) {
+		for pi := range el.Paragraphs {
+			if newRuns, mod := pptxTplReplaceParagraphRunsWithPreEval(el.Paragraphs[pi].Runs, slideIdx, el.Name, scope, cfg, false, preEvals[pi]); mod {
+				el.Paragraphs[pi].Runs = newRuns
 				changed = true
 			}
 		}
@@ -2400,61 +3100,84 @@ func pptxTplRemapBatchSlideJumps(batchSlides []*Slide, srcSlides []*Slide, srcPr
 		return
 	}
 	srcPartToLocalIdx := make(map[string]int, len(srcSlides))
+	srcSlideParts := make([]string, 0, len(srcSlides))
 	localIdx := 0
 	for _, sl := range srcSlides {
 		if sl == nil {
 			continue
 		}
+		part := ""
 		if sl.srcPartPath != "" {
-			srcPartToLocalIdx[normalizeOPCPartName(cleanOPCPartPath(sl.srcPartPath))] = localIdx
+			part = cleanOPCPartPath(sl.srcPartPath)
+			srcPartToLocalIdx[normalizeOPCPartName(part)] = localIdx
 		}
 		if sl.jumpPartPath != "" {
-			srcPartToLocalIdx[normalizeOPCPartName(cleanOPCPartPath(sl.jumpPartPath))] = localIdx
+			jp := cleanOPCPartPath(sl.jumpPartPath)
+			srcPartToLocalIdx[normalizeOPCPartName(jp)] = localIdx
+			if part == "" {
+				part = jp
+			}
 		}
+		srcSlideParts = append(srcSlideParts, part)
 		localIdx++
 	}
-	remap := func(uri string) (string, bool) {
-		clean, style, isSlide := pptxNormalizeInternalSlideURI(uri)
-		if !isSlide {
-			return uri, true
-		}
-		idx := -1
-		if norm := normalizeOPCPartName(clean); norm != "" {
-			if foundIdx, ok := srcPartToLocalIdx[norm]; ok {
-				idx = foundIdx
+	buildRemap := func(srcSlidePart string) func(string) (string, bool) {
+		return func(uri string) (string, bool) {
+			clean, style, isSlide := pptxNormalizeInternalSlideURI(uri)
+			if !isSlide {
+				return uri, true
 			}
-		}
-		if idx < 0 && style == "slides" {
-			if foundIdx, ok := srcPartToLocalIdx[normalizeOPCPartName(srcPresDir+clean)]; ok {
-				idx = foundIdx
+			idx := -1
+			if norm := normalizeOPCPartName(clean); norm != "" {
+				if foundIdx, ok := srcPartToLocalIdx[norm]; ok {
+					idx = foundIdx
+				}
 			}
-		}
-		if idx < 0 {
-			if n, ok := pptxParseSlideIndexFromURI(uri); ok && n >= 1 && n <= len(batchSlides) {
-				idx = n - 1
+			if idx < 0 && srcSlidePart != "" {
+				if resolved := resolveOPCRelTargetPath(srcSlidePart, uri); resolved != "" {
+					if foundIdx, ok := srcPartToLocalIdx[normalizeOPCPartName(resolved)]; ok {
+						idx = foundIdx
+					}
+				}
 			}
-		}
-		if idx < 0 {
-			return uri, true
-		}
-		targetFile := "slide" + strconv.Itoa(baseSlideOffset+idx+1) + ".xml"
-		switch style {
-		case "../slides":
-			return "../slides/" + targetFile, true
-		case "./":
-			return "./" + targetFile, true
-		case "":
-			return targetFile, true
-		default:
-			dir := path.Dir(clean)
-			if dir != "" && dir != "." {
-				return dir + "/" + targetFile, true
+			if idx < 0 {
+				if resolved := pptxResolveInternalSlidePartPath(uri, srcPresDir); resolved != "" {
+					if foundIdx, ok := srcPartToLocalIdx[normalizeOPCPartName(resolved)]; ok {
+						idx = foundIdx
+					}
+				}
 			}
-			return targetFile, true
+			if idx < 0 && len(srcPartToLocalIdx) == 0 {
+				if n, ok := pptxParseSlideIndexFromURI(uri); ok && n >= 1 && n <= len(batchSlides) {
+					idx = n - 1
+				}
+			}
+			if idx < 0 {
+				return uri, true
+			}
+			targetFile := "slide" + strconv.Itoa(baseSlideOffset+idx+1) + ".xml"
+			switch style {
+			case "../slides":
+				return "../slides/" + targetFile, true
+			case "./":
+				return "./" + targetFile, true
+			case "":
+				return targetFile, true
+			default:
+				dir := path.Dir(clean)
+				if dir != "" && dir != "." {
+					return dir + "/" + targetFile, true
+				}
+				return targetFile, true
+			}
 		}
 	}
-	for _, sl := range batchSlides {
-		pptxRewriteSlideJumps(sl, remap)
+	for i, sl := range batchSlides {
+		srcPart := ""
+		if i < len(srcSlideParts) {
+			srcPart = srcSlideParts[i]
+		}
+		pptxRewriteSlideJumps(sl, buildRemap(srcPart))
 	}
 }
 
@@ -2474,10 +3197,13 @@ func (sc *pptxTplScope) lookup(fieldPath string) (any, bool) {
 		case "$count":
 			return sc.count, true
 		}
-		if sc.arrayKey != "" && strings.HasPrefix(fieldPath, sc.arrayKey+".") {
-			subPath := fieldPath[len(sc.arrayKey)+1:]
-			if v, ok := pptxTplLookupInValue(sc.rowMap, subPath); ok {
-				return v, true
+		if sc.arrayKey != "" {
+			prefix := sc.arrayKey + "."
+			if len(fieldPath) > len(prefix) && strings.EqualFold(fieldPath[:len(prefix)], prefix) {
+				subPath := fieldPath[len(prefix):]
+				if v, ok := pptxTplLookupInValue(sc.rowMap, subPath); ok {
+					return v, true
+				}
 			}
 		}
 		if v, ok := pptxTplLookupInValue(sc.rowMap, fieldPath); ok {
@@ -2623,6 +3349,7 @@ func (p *Presentation) FillTemplateBatchContext(ctx context.Context, records []m
 	cfg := pptxTplResolveConfig(opts)
 	out, layoutMap := pptxTplClonePresShell(p)
 	if len(records) == 0 {
+		pptxTplFillMastersAndLayouts(out, &pptxTplScope{}, cfg)
 		return out, nil
 	}
 	srcPresDir := pptxPartDirPrefix(cleanOPCPartPath(p.srcPresPath))
@@ -2631,6 +3358,7 @@ func (p *Presentation) FillTemplateBatchContext(ctx context.Context, records []m
 	}
 	out.Slides = make([]*Slide, 0, len(records)*len(p.Slides))
 	pptxTplFillMastersAndLayouts(out, &pptxTplScope{data: records[0]}, cfg)
+	usedCommentGUIDs := pptxCollectPresentationCommentGUIDs(out)
 	for _, rec := range records {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -2661,7 +3389,7 @@ func (p *Presentation) FillTemplateBatchContext(ctx context.Context, records []m
 			slideIdx := len(out.Slides)
 			pptxTplFillSlide(sl, slideIdx, scope, cfg)
 			pptxTplEnsureSlideShapeIDs(sl)
-			pptxReassignSlideCommentGUIDs(out, sl)
+			pptxReassignSlideCommentGUIDsWithUsed(sl, usedCommentGUIDs)
 			out.Slides = append(out.Slides, sl)
 			batchSlides = append(batchSlides, sl)
 		}

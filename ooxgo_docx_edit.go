@@ -31,7 +31,7 @@ import (
 	baseimg "github.com/xiaoqidun/ooxgo/internal/base/image"
 )
 
-// WordStyleConflictUseDestination 等常量定义Word文档合并时的样式冲突策略与文献/OLE标准命名空间
+// WordStyleConflictUseDestination 等常量定义Word文档合并时的样式冲突策略
 const (
 	// WordStyleConflictUseDestination 表示发生同名样式冲突时保留目标文档原有样式
 	WordStyleConflictUseDestination WordStyleConflictMode = "useDestination"
@@ -39,6 +39,10 @@ const (
 	WordStyleConflictKeepSource WordStyleConflictMode = "keepSource"
 	// WordStyleConflictKeepDifferent 表示仅在样式定义存在差异时重命名并保留源文档样式
 	WordStyleConflictKeepDifferent WordStyleConflictMode = "keepDifferent"
+)
+
+// WordSortUnicode 等常量定义表格SortRows文本排序所使用的排序策略
+const (
 	// WordSortUnicode 表示按Unicode Collation规则执行多语种文本排序
 	WordSortUnicode WordSortMode = "unicode"
 	// WordSortPinyin 表示按汉语拼音序执行中文文本排序
@@ -46,9 +50,13 @@ const (
 	// WordSortStroke 表示按汉字笔画数序执行中文文本排序
 	WordSortStroke WordSortMode = "stroke"
 	// WordSortBinary 表示按原始Unicode码点字节序执行二进制排序
-	WordSortBinary     WordSortMode = "binary"
-	docxNSBibliography              = "http://schemas.openxmlformats.org/officeDocument/2006/bibliography"
-	docxCTOLEObject                 = "application/vnd.openxmlformats-officedocument.oleObject"
+	WordSortBinary WordSortMode = "binary"
+)
+
+// docxNSBibliography 等常量定义文献与OLE标准命名空间
+const (
+	docxNSBibliography = "http://schemas.openxmlformats.org/officeDocument/2006/bibliography"
+	docxCTOLEObject    = "application/vnd.openxmlformats-officedocument.oleObject"
 )
 
 // docxWatermarkStrRe 等正则用于从VML水印原始XML中提取文字与样式属性
@@ -126,6 +134,7 @@ type WordSanitizeOptions struct {
 	RemoveComments       bool
 	AcceptAllRevisions   bool
 	RemoveHiddenText     bool
+	RemoveProperties     bool
 	RemovePersonalInfo   bool
 	RemoveCustomXML      bool
 	RemoveWatermarks     bool
@@ -140,6 +149,7 @@ type WordSanitizeReport struct {
 	CommentsRemoved       int
 	RevisionsAccepted     int
 	HiddenRunsRemoved     int
+	PropertiesCleared     bool
 	PersonalInfoCleared   bool
 	CustomXMLRemoved      int
 	WatermarksRemoved     int
@@ -970,7 +980,7 @@ func docxClearParagraphListID(d *WordDocument, listID int) {
 	})
 }
 
-// docxDocHasSpecialMailMergeFields 检查文档是否包含ADDRESSBLOCK或GREETINGLINE特殊邮件合并域
+// docxDocHasSpecialMailMergeFields 检查文档是否包含需要统一高级邮件合并引擎求值的特殊邮件合并域
 // 入参: d 文档指针
 // 返回: bool 是否包含特殊合并域
 func docxDocHasSpecialMailMergeFields(d *WordDocument) bool {
@@ -978,10 +988,41 @@ func docxDocHasSpecialMailMergeFields(d *WordDocument) bool {
 		return false
 	}
 	found := false
+	var checkInstr func(instr string, depth int) bool
+	checkInstr = func(instr string, depth int) bool {
+		if depth > 16 || strings.TrimSpace(instr) == "" {
+			return false
+		}
+		fp := docxParseFieldInstruction(strings.TrimSpace(instr))
+		switch fp.cmd {
+		case "ADDRESSBLOCK", "GREETINGLINE", "MERGEREC", "MERGESEQ", "NEXT", "NEXTIF", "SKIPIF":
+			return true
+		case "IF":
+			if strings.ContainsRune(instr, '{') {
+				return true
+			}
+		}
+		pos := 0
+		for pos < len(instr) {
+			rel := strings.IndexByte(instr[pos:], '{')
+			if rel < 0 {
+				break
+			}
+			idx := pos + rel
+			end := docxFindMatchingBrace(instr, idx)
+			if end < 0 {
+				break
+			}
+			if checkInstr(instr[idx+1:end], depth+1) {
+				return true
+			}
+			pos = end + 1
+		}
+		return false
+	}
 	d.Walk(func(node WordNode) bool {
 		if node.Kind == "run" && node.Run != nil && strings.TrimSpace(node.Run.FieldInstr) != "" {
-			fp := docxParseFieldInstruction(strings.TrimSpace(node.Run.FieldInstr))
-			if fp.cmd == "ADDRESSBLOCK" || fp.cmd == "GREETINGLINE" {
+			if checkInstr(node.Run.FieldInstr, 0) {
 				found = true
 				return false
 			}
@@ -1785,57 +1826,183 @@ func docxMatchFormatFilter(p *WordParagraph, runMap []int, startRune, endRune in
 	return true
 }
 
-// docxFindInParagraphWithOptions 在单个段落中按编译正则与WordFindOptions检索全部匹配rune区间
+// docxFindInParagraphWithOptions 在单个段落（含内联SDT、Ruby注音与OMML数学公式）中按编译正则与WordFindOptions检索全部匹配rune区间
 // 入参: p 目标段落, re 已编译正则, opts 查找选项, secIdx 节索引, blkIdx 块索引, loc 位置标识
 // 返回: []WordTextMatch 命中切片
 func docxFindInParagraphWithOptions(p *WordParagraph, re *regexp.Regexp, opts WordFindOptions, secIdx, blkIdx int, loc string) []WordTextMatch {
 	if p == nil || re == nil {
 		return nil
 	}
-	txt, runMap := docxParaVisibleTextAndRunMap(p)
-	if txt == "" {
-		return nil
-	}
-	locs := re.FindAllStringIndex(txt, -1)
-	if len(locs) == 0 {
-		return nil
-	}
-	runes := []rune(txt)
-	byteToRune := make([]int, len(txt)+1)
-	ri := 0
-	for bi := range txt {
-		byteToRune[bi] = ri
-		ri++
-	}
-	byteToRune[len(txt)] = len(runes)
 	var out []WordTextMatch
-	for _, span := range locs {
-		if span[1] <= span[0] {
-			continue
+	matchRunsSlice := func(runs []WordRun, matchLoc string, nonPara bool) {
+		if len(runs) == 0 {
+			return
 		}
-		rs := byteToRune[span[0]]
-		rePos := byteToRune[span[1]]
-		if opts.WholeWord {
-			if rs > 0 && docxIsWordRune(runes[rs-1]) {
+		var sb strings.Builder
+		var runMap []int
+		for ri, r := range runs {
+			if r.Revision != nil {
+				rt := strings.ToLower(strings.TrimSpace(r.Revision.Type))
+				if rt == "del" || rt == "movefrom" {
+					continue
+				}
+			}
+			for _, ch := range r.Text {
+				sb.WriteRune(ch)
+				runMap = append(runMap, ri)
+			}
+		}
+		txt := sb.String()
+		if txt == "" {
+			return
+		}
+		locs := re.FindAllStringIndex(txt, -1)
+		if len(locs) == 0 {
+			return
+		}
+		runes := []rune(txt)
+		byteToRune := make([]int, len(txt)+1)
+		ri := 0
+		for bi := range txt {
+			byteToRune[bi] = ri
+			ri++
+		}
+		byteToRune[len(txt)] = len(runes)
+		tmpPara := p
+		if nonPara {
+			cp := *p
+			cp.Runs = runs
+			tmpPara = &cp
+		}
+		for _, span := range locs {
+			if span[1] <= span[0] {
 				continue
 			}
-			if rePos < len(runes) && docxIsWordRune(runes[rePos]) {
+			rs := byteToRune[span[0]]
+			rePos := byteToRune[span[1]]
+			if opts.WholeWord {
+				if rs > 0 && docxIsWordRune(runes[rs-1]) {
+					continue
+				}
+				if rePos < len(runes) && docxIsWordRune(runes[rePos]) {
+					continue
+				}
+			}
+			if !docxMatchFormatFilter(tmpPara, runMap, rs, rePos, opts) {
 				continue
 			}
+			out = append(out, WordTextMatch{
+				SectionIndex: secIdx,
+				BlockIndex:   blkIdx,
+				Location:     matchLoc,
+				Text:         txt[span[0]:span[1]],
+				Start:        rs,
+				End:          rePos,
+				Paragraph:    p,
+				nonParaText:  nonPara,
+			})
 		}
-		if !docxMatchFormatFilter(p, runMap, rs, rePos, opts) {
-			continue
-		}
-		out = append(out, WordTextMatch{
-			SectionIndex: secIdx,
-			BlockIndex:   blkIdx,
-			Location:     loc,
-			Text:         txt[span[0]:span[1]],
-			Start:        rs,
-			End:          rePos,
-			Paragraph:    p,
-		})
 	}
+	matchPlainText := func(txt string, matchLoc string, ownerRun *WordRun) {
+		if txt == "" {
+			return
+		}
+		if opts.StyleID != "" {
+			want := strings.TrimSpace(opts.StyleID)
+			matchedStyle := strings.EqualFold(strings.TrimSpace(p.StyleID), want)
+			if !matchedStyle && ownerRun != nil {
+				matchedStyle = strings.EqualFold(strings.TrimSpace(ownerRun.StyleID), want)
+			}
+			if !matchedStyle {
+				return
+			}
+		}
+		if opts.Color != nil || opts.Bold != nil || opts.Italic != nil {
+			if ownerRun == nil {
+				return
+			}
+			if opts.Bold != nil && ownerRun.Bold != *opts.Bold {
+				return
+			}
+			if opts.Italic != nil && ownerRun.Italic != *opts.Italic {
+				return
+			}
+			if opts.Color != nil && formatHexRGB(ownerRun.Color) != formatHexRGB(*opts.Color) {
+				return
+			}
+		}
+		locs := re.FindAllStringIndex(txt, -1)
+		if len(locs) == 0 {
+			return
+		}
+		runes := []rune(txt)
+		byteToRune := make([]int, len(txt)+1)
+		ri := 0
+		for bi := range txt {
+			byteToRune[bi] = ri
+			ri++
+		}
+		byteToRune[len(txt)] = len(runes)
+		for _, span := range locs {
+			if span[1] <= span[0] {
+				continue
+			}
+			rs := byteToRune[span[0]]
+			rePos := byteToRune[span[1]]
+			if opts.WholeWord {
+				if rs > 0 && docxIsWordRune(runes[rs-1]) {
+					continue
+				}
+				if rePos < len(runes) && docxIsWordRune(runes[rePos]) {
+					continue
+				}
+			}
+			out = append(out, WordTextMatch{
+				SectionIndex: secIdx,
+				BlockIndex:   blkIdx,
+				Location:     matchLoc,
+				Text:         txt[span[0]:span[1]],
+				Start:        rs,
+				End:          rePos,
+				Paragraph:    p,
+				nonParaText:  true,
+			})
+		}
+	}
+	matchRunsSlice(p.Runs, loc, false)
+	if p.MathPara != nil {
+		matchPlainText(p.MathPara.PlainText(), loc+":math", nil)
+	}
+	var scanInlineRuns func(runs []WordRun, baseLoc string)
+	scanInlineRuns = func(runs []WordRun, baseLoc string) {
+		for ri := range runs {
+			r := &runs[ri]
+			if r.Revision != nil {
+				rt := strings.ToLower(strings.TrimSpace(r.Revision.Type))
+				if rt == "del" || rt == "movefrom" {
+					continue
+				}
+			}
+			if r.SDT != nil && len(r.SDT.Runs) > 0 {
+				matchRunsSlice(r.SDT.Runs, baseLoc+":sdt", true)
+				scanInlineRuns(r.SDT.Runs, baseLoc+":sdt")
+			}
+			if r.Ruby != nil {
+				if len(r.Ruby.Base) > 0 {
+					matchRunsSlice(r.Ruby.Base, baseLoc+":ruby", true)
+					scanInlineRuns(r.Ruby.Base, baseLoc+":ruby")
+				}
+				if len(r.Ruby.RubyText) > 0 {
+					matchRunsSlice(r.Ruby.RubyText, baseLoc+":ruby", true)
+					scanInlineRuns(r.Ruby.RubyText, baseLoc+":ruby")
+				}
+			}
+			if r.Math != nil {
+				matchPlainText(r.Math.PlainText(), baseLoc+":math", r)
+			}
+		}
+	}
+	scanInlineRuns(p.Runs, loc)
 	return out
 }
 
@@ -1888,6 +2055,7 @@ func docxFindInSmartArtWithOptions(sa *WordSmartArt, re *regexp.Regexp, opts Wor
 			Start:        rs,
 			End:          rePos,
 			Paragraph:    p,
+			nonParaText:  true,
 		})
 	}
 	return out
@@ -3260,10 +3428,26 @@ func docxRewriteDocStyleRefs(d *WordDocument, remap map[string]string) int {
 		}
 	}
 	for i := range d.Lists {
+		if nv, ok := lookup(d.Lists[i].NumStyleLink); ok {
+			d.Lists[i].NumStyleLink = nv
+			count++
+		}
+		if nv, ok := lookup(d.Lists[i].StyleLink); ok {
+			d.Lists[i].StyleLink = nv
+			count++
+		}
 		for li := range d.Lists[i].Levels {
 			if nv, ok := lookup(d.Lists[i].Levels[li].ParagraphStyleID); ok {
 				d.Lists[i].Levels[li].ParagraphStyleID = nv
 				count++
+			}
+		}
+		for oi := range d.Lists[i].Overrides {
+			if d.Lists[i].Overrides[oi].LevelDef != nil {
+				if nv, ok := lookup(d.Lists[i].Overrides[oi].LevelDef.ParagraphStyleID); ok {
+					d.Lists[i].Overrides[oi].LevelDef.ParagraphStyleID = nv
+					count++
+				}
 			}
 		}
 	}
@@ -8335,6 +8519,9 @@ func (rg *WordRange) Find(query string, opts ...WordFindOptions) []*WordRange {
 	for pi, p := range paras {
 		matches := docxFindInParagraphWithOptions(p, re, opt, rg.SectionIndex, -1, rg.Location)
 		for _, m := range matches {
+			if m.nonParaText {
+				continue
+			}
 			if rg.StartPara != nil && pi == 0 && m.Start < rg.StartOffset {
 				continue
 			}
@@ -12510,7 +12697,7 @@ func (d *WordDocument) ClearWriteProtection() {
 	d.Protection.WriteProtectRecommended = false
 	d.Protection.WritePassword = nil
 	d.Protection.WriteHash = ProtectionHash{}
-	if !d.Protection.Enforcement && d.Protection.Edit == "" && len(d.Protection.Hash.Hash) == 0 {
+	if !d.Protection.Enforcement && d.Protection.Edit == "" && len(d.Protection.Password) == 0 && len(d.Protection.Hash.Hash) == 0 && d.Protection.Hash.LegacyXOR == 0 {
 		d.Protection = nil
 	}
 }
@@ -12633,7 +12820,7 @@ func (d *WordDocument) AddSignatureLine(line WordSignatureLine, targetPara *Word
 	return &targetPara.Runs[len(targetPara.Runs)-1], nil
 }
 
-// InspectAndSanitize 按WordSanitizeOptions清理文档敏感数据、批注、修订、隐藏文字、CustomXML、水印与页眉页脚
+// InspectAndSanitize 按WordSanitizeOptions清理文档敏感数据、文档属性、批注、修订、隐藏文字、CustomXML、水印与页眉页脚
 // 入参: opts 文档检查器清理配置
 // 返回: WordSanitizeReport 清理执行统计报告
 func (d *WordDocument) InspectAndSanitize(opts WordSanitizeOptions) WordSanitizeReport {
@@ -12645,6 +12832,7 @@ func (d *WordDocument) InspectAndSanitize(opts WordSanitizeOptions) WordSanitize
 		opts.RemoveComments = true
 		opts.AcceptAllRevisions = true
 		opts.RemoveHiddenText = true
+		opts.RemoveProperties = true
 		opts.RemovePersonalInfo = true
 		opts.RemoveCustomXML = true
 		opts.RemoveWatermarks = true
@@ -12695,14 +12883,21 @@ func (d *WordDocument) InspectAndSanitize(opts WordSanitizeOptions) WordSanitize
 			return true
 		})
 	}
+	hadAnyProps := !d.Properties.isZero()
+	hadPersonalProps := d.Properties.Creator != "" ||
+		d.Properties.LastModifiedBy != "" ||
+		d.Properties.Company != "" ||
+		d.Properties.Manager != "" ||
+		len(d.Properties.Custom) > 0 ||
+		d.LastPrinted != ""
+	if opts.RemoveProperties {
+		d.Properties = DocumentProperties{}
+		if hadAnyProps {
+			rep.PropertiesCleared = true
+		}
+	}
 	if opts.RemovePersonalInfo {
-		hadPersonal := d.Properties.Creator != "" ||
-			d.Properties.LastModifiedBy != "" ||
-			d.Properties.Company != "" ||
-			d.Properties.Manager != "" ||
-			len(d.Properties.Custom) > 0 ||
-			d.LastPrinted != "" ||
-			len(d.People) > 0
+		hadPersonal := hadPersonalProps || len(d.People) > 0
 		d.Properties.Creator = ""
 		d.Properties.LastModifiedBy = ""
 		d.Properties.Company = ""
@@ -12973,6 +13168,8 @@ func (d *WordDocument) FindTextRegexp(re *regexp.Regexp) []WordTextMatch {
 	d.Walk(func(node WordNode) bool {
 		if node.Kind == "paragraph" && node.Paragraph != nil {
 			out = append(out, docxFindInParagraphWithOptions(node.Paragraph, re, WordFindOptions{Regexp: true}, node.SectionIndex, node.BlockIndex, node.Location)...)
+		} else if node.Kind == "smartArt" && node.SmartArt != nil {
+			out = append(out, docxFindInSmartArtWithOptions(node.SmartArt, re, WordFindOptions{Regexp: true}, node.SectionIndex, node.BlockIndex, node.Location, node.Paragraph)...)
 		}
 		return true
 	})
@@ -12993,7 +13190,7 @@ func (d *WordDocument) ReplaceFormat(query string, opts WordFindOptions, fn func
 	byPara := make(map[*WordParagraph][]WordTextMatch)
 	var paraOrder []*WordParagraph
 	for _, m := range matches {
-		if m.Paragraph == nil {
+		if m.Paragraph == nil || m.nonParaText || strings.HasSuffix(m.Location, ":smartart") {
 			continue
 		}
 		if _, seen := byPara[m.Paragraph]; !seen {
@@ -13031,7 +13228,7 @@ func (d *WordDocument) ReplaceTextFunc(query string, opts WordFindOptions, repl 
 	byPara := make(map[*WordParagraph][]WordTextMatch)
 	var paraOrder []*WordParagraph
 	for _, m := range matches {
-		if m.Paragraph == nil {
+		if m.Paragraph == nil || m.nonParaText || strings.HasSuffix(m.Location, ":smartart") {
 			continue
 		}
 		if _, seen := byPara[m.Paragraph]; !seen {
@@ -13221,9 +13418,6 @@ func (d *WordDocument) AppendDocument(other *WordDocument, opts ...WordAppendOpt
 	if len(styleRemap) > 0 {
 		docxRewriteDocStyleRefs(cp, styleRemap)
 	}
-	for _, idx := range addIndices {
-		d.AddStyle(cp.Styles[idx])
-	}
 	maxListID, maxAbsID := 0, -1
 	for _, ld := range d.Lists {
 		if ld.ID > maxListID {
@@ -13255,6 +13449,23 @@ func (d *WordDocument) AppendDocument(other *WordDocument, opts ...WordAppendOpt
 			}
 		}
 		d.Lists = append(d.Lists, cp.Lists[i])
+	}
+	for _, idx := range addIndices {
+		if len(listMap) > 0 {
+			if cp.Styles[idx].Paragraph != nil && cp.Styles[idx].Paragraph.ListID > 0 {
+				if nid, ok := listMap[cp.Styles[idx].Paragraph.ListID]; ok {
+					cp.Styles[idx].Paragraph.ListID = nid
+				}
+			}
+			for ci := range cp.Styles[idx].TableConds {
+				if cp.Styles[idx].TableConds[ci].Paragraph != nil && cp.Styles[idx].TableConds[ci].Paragraph.ListID > 0 {
+					if nid, ok := listMap[cp.Styles[idx].TableConds[ci].Paragraph.ListID]; ok {
+						cp.Styles[idx].TableConds[ci].Paragraph.ListID = nid
+					}
+				}
+			}
+		}
+		d.AddStyle(cp.Styles[idx])
 	}
 	if opt.UseDestinationPageSetup && len(d.Sections) > 0 {
 		var baseSec *WordSection

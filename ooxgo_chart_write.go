@@ -1489,12 +1489,18 @@ func buildChartSpaceXMLWithRels(c *Chart, externalRelID, userShapesRID string) [
 		buf = appendXMLEscaped(buf, usRID)
 		buf = append(buf, `"/>`...)
 	}
-	hidePivotBtns := work.PivotSource != nil && work.PivotSource.ShowFieldButtons != nil && !*work.PivotSource.ShowFieldButtons
+	hasExplicitPivotBtns := work.PivotSource != nil && work.PivotSource.ShowFieldButtons != nil
+	hidePivotBtns := hasExplicitPivotBtns && !*work.PivotSource.ShowFieldButtons
+	showPivotBtns := hasExplicitPivotBtns && *work.PivotSource.ShowFieldButtons
 	if hidePivotBtns {
 		if len(work.RawExtXML) > 0 && chartIsWellFormedChartInnerXML(string(work.RawExtXML)) {
-			buf = chartAppendRawExtWithPivotOptions(buf, work.RawExtXML)
+			buf = chartAppendRawExtWithPivotOptions(buf, work.RawExtXML, true)
 		} else {
 			buf = append(buf, `<c:extLst><c:ext uri="{781A3756-C4B2-4CAC-9D66-4F8BD8637D16}" xmlns:c14="http://schemas.microsoft.com/office/drawing/2007/8/2/chart"><c14:pivotOptions><c14:dropZoneFilter val="0"/><c14:dropZoneCategories val="0"/><c14:dropZoneData val="0"/><c14:dropZoneSeries val="0"/></c14:pivotOptions></c:ext></c:extLst>`...)
+		}
+	} else if showPivotBtns {
+		if len(work.RawExtXML) > 0 && chartIsWellFormedChartInnerXML(string(work.RawExtXML)) {
+			buf = chartAppendRawExtWithPivotOptions(buf, work.RawExtXML, false)
 		}
 	} else if len(work.RawExtXML) > 0 && chartIsWellFormedChartInnerXML(string(work.RawExtXML)) {
 		buf = append(buf, work.RawExtXML...)
@@ -1502,11 +1508,110 @@ func buildChartSpaceXMLWithRels(c *Chart, externalRelID, userShapesRID string) [
 	return append(buf, `</c:chartSpace>`...)
 }
 
-// chartAppendRawExtWithPivotOptions 使用流式xmlScanner将透视图字段按钮隐藏扩展结构化合并到原始RawExtXML的顶层extLst中
-// 入参: buf 目标XML字节缓冲, rawExt 合法的原始扩展XML片段
+// chartStripPivotOptionsExt 从顶层图表extLst中剥离已有同URI的pivotOptions扩展项并按需清理空extLst壳
+// 入参: rawExt 原始扩展XML片段, dropEmptyExtLst 剥离后顶层extLst若无剩余子节点是否一并移除
+// 返回: []byte 剥离后的扩展XML字节切片
+func chartStripPivotOptionsExt(rawExt []byte, dropEmptyExtLst bool) []byte {
+	const pivotExtURI = "{781A3756-C4B2-4CAC-9D66-4F8BD8637D16}"
+	rawExt = bytes.TrimPrefix(rawExt, []byte{0xEF, 0xBB, 0xBF})
+	type cutSpan struct {
+		start int
+		end   int
+	}
+	var cuts []cutSpan
+	sc := newXMLScanner(rawExt)
+	inTarget := false
+	targetStart := -1
+	targetCutBase := 0
+	targetHasOther := false
+	skipStart := -1
+	isTargetExtLst := func() bool {
+		if sc.depth != 1 || !sc.isLocal("extLst") {
+			return false
+		}
+		ns := sc.namespaceURI()
+		if ns != "" {
+			return ns == chartNSChart
+		}
+		pfx := sc.prefix()
+		return len(pfx) == 0 || bytes.Equal(pfx, []byte("c"))
+	}
+	for sc.next() {
+		if skipStart >= 0 {
+			if sc.kind == xmlEnd && sc.depth == 2 && sc.pos >= skipStart && sc.pos <= len(rawExt) {
+				cuts = append(cuts, cutSpan{start: skipStart, end: sc.pos})
+				skipStart = -1
+			}
+			continue
+		}
+		switch sc.kind {
+		case xmlStart:
+			if isTargetExtLst() {
+				inTarget = true
+				targetStart = sc.tagStart
+				targetCutBase = len(cuts)
+				targetHasOther = false
+				continue
+			}
+			if inTarget && sc.depth == 2 {
+				if sc.isLocal("ext") && strings.EqualFold(strings.TrimSpace(sc.attrValue("uri")), pivotExtURI) {
+					skipStart = sc.tagStart
+					continue
+				}
+				targetHasOther = true
+			}
+		case xmlSelfClose:
+			if inTarget && sc.depth == 2 {
+				if sc.isLocal("ext") && strings.EqualFold(strings.TrimSpace(sc.attrValue("uri")), pivotExtURI) {
+					if sc.tagStart >= 0 && sc.pos > sc.tagStart && sc.pos <= len(rawExt) {
+						cuts = append(cuts, cutSpan{start: sc.tagStart, end: sc.pos})
+					}
+					continue
+				}
+				targetHasOther = true
+			}
+		case xmlText:
+			if inTarget && sc.depth == 1 && len(bytes.TrimSpace(sc.text)) > 0 {
+				targetHasOther = true
+			}
+		case xmlEnd:
+			if inTarget && sc.depth == 1 {
+				if dropEmptyExtLst && len(cuts) > targetCutBase && !targetHasOther && targetStart >= 0 && sc.pos > targetStart && sc.pos <= len(rawExt) {
+					cuts = append(cuts[:targetCutBase], cutSpan{start: targetStart, end: sc.pos})
+				}
+				inTarget = false
+				targetStart = -1
+			}
+		}
+	}
+	if len(cuts) == 0 {
+		return rawExt
+	}
+	out := make([]byte, 0, len(rawExt))
+	pos := 0
+	for _, c := range cuts {
+		if c.start > pos && c.start <= len(rawExt) {
+			out = append(out, rawExt[pos:c.start]...)
+		}
+		if c.end > pos {
+			pos = c.end
+		}
+	}
+	if pos < len(rawExt) {
+		out = append(out, rawExt[pos:]...)
+	}
+	return out
+}
+
+// chartAppendRawExtWithPivotOptions 先剥离已有同URI的pivotOptions扩展再按需写入透视图字段按钮隐藏扩展以去重并响应显式开关变更
+// 入参: buf 目标XML字节缓冲, rawExt 合法的原始扩展XML片段, writeHide 是否写入隐藏透视图字段按钮扩展
 // 返回: []byte 追加合并结果后的XML字节缓冲
-func chartAppendRawExtWithPivotOptions(buf, rawExt []byte) []byte {
+func chartAppendRawExtWithPivotOptions(buf, rawExt []byte, writeHide bool) []byte {
 	const pivotExtBody = ` uri="{781A3756-C4B2-4CAC-9D66-4F8BD8637D16}" xmlns:c14="http://schemas.microsoft.com/office/drawing/2007/8/2/chart"><c14:pivotOptions><c14:dropZoneFilter val="0"/><c14:dropZoneCategories val="0"/><c14:dropZoneData val="0"/><c14:dropZoneSeries val="0"/></c14:pivotOptions>`
+	rawExt = chartStripPivotOptionsExt(rawExt, !writeHide)
+	if !writeHide {
+		return append(buf, rawExt...)
+	}
 	buildExtElem := func(pfx []byte, ns string) string {
 		if len(pfx) > 0 {
 			p := string(pfx)
@@ -1517,7 +1622,6 @@ func chartAppendRawExtWithPivotOptions(buf, rawExt []byte) []byte {
 		}
 		return "<c:ext" + pivotExtBody + "</c:ext>"
 	}
-	rawExt = bytes.TrimPrefix(rawExt, []byte{0xEF, 0xBB, 0xBF})
 	sc := newXMLScanner(rawExt)
 	inTarget := false
 	var curPrefix []byte
@@ -3237,7 +3341,7 @@ func parsePublicChartXMLWithThemeAndPkg(data []byte, theme *themeData, pkg *opcP
 // 入参: data ChartEx XML原始字节, theme 文档主题数据
 // 返回: *Chart 反序列化后的图表模型, error 解析失败错误
 func parsePublicChartExXML(data []byte, theme *themeData) (*Chart, error) {
-	processed, err := preprocessMCEXML(data)
+	processed, err := chartPreprocessMCE(data, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -6145,7 +6249,7 @@ func chartBuildExFallbackChart(c *Chart) *Chart {
 	return fb
 }
 
-// chartExtractTopExtLst 从c:chartSpace或cx:chartSpace顶层提取原始extLst扩展XML片段供重建时无损保留
+// chartExtractTopExtLst 从c:chartSpace或cx:chartSpace顶层提取原始extLst扩展XML片段并补齐其内部引用但声明在根节点上的命名空间前缀
 // 入参: data 图表XML原始字节
 // 返回: []byte 顶层extLst原始XML字节切片，未出现时返回nil
 func chartExtractTopExtLst(data []byte) []byte {
@@ -6154,21 +6258,44 @@ func chartExtractTopExtLst(data []byte) []byte {
 	}
 	data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 	sc := newXMLScanner(data)
+	var rootNS map[string]string
+	rootDefaultNS := ""
+	rootIsEx := false
 	inExt := false
 	extStart := -1
+	extOpenEnd := -1
+	extSelfClose := false
+	extEnd := -1
 	extDepth := 0
 	for sc.next() {
 		if !inExt {
+			if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.depth == 1 {
+				rootIsEx = strings.Contains(strings.ToLower(sc.namespaceURI()), "chartex") || string(sc.prefix()) == "cx"
+				for _, a := range sc.attrs {
+					if bytes.Equal(a.name, []byte("xmlns")) {
+						rootDefaultNS = decodeXMLText(a.value)
+					} else if bytes.HasPrefix(a.name, []byte("xmlns:")) && len(a.name) > 6 {
+						if rootNS == nil {
+							rootNS = make(map[string]string)
+						}
+						rootNS[string(a.name[6:])] = decodeXMLText(a.value)
+					}
+				}
+				continue
+			}
 			if (sc.kind == xmlStart || sc.kind == xmlSelfClose) && sc.depth == 2 && sc.isLocal("extLst") {
 				tagStart := sc.tagStart
 				if tagStart < 0 || sc.pos <= tagStart || sc.pos > len(data) {
 					continue
 				}
+				extStart = tagStart
+				extOpenEnd = sc.pos
 				if sc.kind == xmlSelfClose {
-					return bytes.Clone(data[tagStart:sc.pos])
+					extSelfClose = true
+					extEnd = sc.pos
+					break
 				}
 				inExt = true
-				extStart = tagStart
 				extDepth = 1
 			}
 			continue
@@ -6179,11 +6306,139 @@ func chartExtractTopExtLst(data []byte) []byte {
 		case xmlEnd:
 			extDepth--
 			if extDepth == 0 && extStart >= 0 && sc.pos > extStart && sc.pos <= len(data) {
-				return bytes.Clone(data[extStart:sc.pos])
+				extEnd = sc.pos
+				break
+			}
+		}
+		if extEnd >= 0 {
+			break
+		}
+	}
+	if extStart < 0 || extEnd <= extStart {
+		return nil
+	}
+	extRaw := data[extStart:extEnd]
+	if len(rootNS) == 0 && rootDefaultNS == "" {
+		return bytes.Clone(extRaw)
+	}
+	insertOff := extOpenEnd - extStart - 1
+	if extSelfClose {
+		insertOff = extOpenEnd - extStart - 2
+	}
+	if insertOff <= 0 || insertOff > len(extRaw) {
+		return bytes.Clone(extRaw)
+	}
+	missing := make(map[string]string)
+	needDefaultNS := false
+	var scopeStack []map[string]bool
+	var defStack []bool
+	isDeclared := func(pfx string, cur map[string]bool) bool {
+		if cur[pfx] {
+			return true
+		}
+		for i := len(scopeStack) - 1; i >= 0; i-- {
+			if scopeStack[i][pfx] {
+				return true
+			}
+		}
+		return false
+	}
+	hasDefaultDeclared := func(cur bool) bool {
+		if cur {
+			return true
+		}
+		for i := len(defStack) - 1; i >= 0; i-- {
+			if defStack[i] {
+				return true
+			}
+		}
+		return false
+	}
+	isStandardOuterPrefix := func(pfx, uri string) bool {
+		if (pfx == "a" && uri == chartNSDrawing) || (pfx == "r" && uri == chartNSRels) {
+			return true
+		}
+		if rootIsEx {
+			return pfx == "cx" && uri == chartExNS
+		}
+		return pfx == "c" && uri == chartNSChart
+	}
+	esc := newXMLScanner(extRaw)
+	for esc.next() {
+		switch esc.kind {
+		case xmlStart, xmlSelfClose:
+			var curScope map[string]bool
+			curDef := false
+			for _, a := range esc.attrs {
+				if bytes.Equal(a.name, []byte("xmlns")) {
+					curDef = true
+				} else if bytes.HasPrefix(a.name, []byte("xmlns:")) && len(a.name) > 6 {
+					if curScope == nil {
+						curScope = make(map[string]bool)
+					}
+					curScope[string(a.name[6:])] = true
+				}
+			}
+			checkPrefix := func(pfx string) {
+				if pfx == "" || pfx == "xml" || pfx == "xmlns" || isDeclared(pfx, curScope) {
+					return
+				}
+				if uri, ok := rootNS[pfx]; ok && !isStandardOuterPrefix(pfx, uri) {
+					missing[pfx] = uri
+				}
+			}
+			if pfx := string(esc.prefix()); pfx != "" {
+				checkPrefix(pfx)
+			} else if rootDefaultNS != "" && !hasDefaultDeclared(curDef) {
+				needDefaultNS = true
+			}
+			for _, a := range esc.attrs {
+				if bytes.Equal(a.name, []byte("xmlns")) || bytes.HasPrefix(a.name, []byte("xmlns:")) {
+					continue
+				}
+				if colon := bytes.IndexByte(a.name, ':'); colon > 0 {
+					checkPrefix(string(a.name[:colon]))
+				}
+			}
+			if esc.kind == xmlStart {
+				scopeStack = append(scopeStack, curScope)
+				defStack = append(defStack, curDef)
+			}
+		case xmlEnd:
+			if len(scopeStack) > 0 {
+				scopeStack = scopeStack[:len(scopeStack)-1]
+				defStack = defStack[:len(defStack)-1]
 			}
 		}
 	}
-	return nil
+	if len(missing) == 0 && !needDefaultNS {
+		return bytes.Clone(extRaw)
+	}
+	var nsBuf []byte
+	if needDefaultNS {
+		nsBuf = append(nsBuf, ` xmlns="`...)
+		nsBuf = appendXMLEscaped(nsBuf, rootDefaultNS)
+		nsBuf = append(nsBuf, '"')
+	}
+	if len(missing) > 0 {
+		pfxs := make([]string, 0, len(missing))
+		for p := range missing {
+			pfxs = append(pfxs, p)
+		}
+		sort.Strings(pfxs)
+		for _, p := range pfxs {
+			nsBuf = append(nsBuf, ` xmlns:`...)
+			nsBuf = append(nsBuf, p...)
+			nsBuf = append(nsBuf, `="`...)
+			nsBuf = appendXMLEscaped(nsBuf, missing[p])
+			nsBuf = append(nsBuf, '"')
+		}
+	}
+	out := make([]byte, 0, len(extRaw)+len(nsBuf))
+	out = append(out, extRaw[:insertOff]...)
+	out = append(out, nsBuf...)
+	out = append(out, extRaw[insertOff:]...)
+	return out
 }
 
 // chartHashTag 向哈希器写入带长度前缀的字段分隔标记

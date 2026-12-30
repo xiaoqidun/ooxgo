@@ -30,10 +30,9 @@ import (
 	"github.com/xiaoqidun/gfxgo"
 )
 
-// CellRange稀疏裁剪与大选区防OOM阈值常量
+// CellRange稀疏裁剪触发阈值常量
 const (
 	xlsxRangeDenseTriggerCells = 1 << 20
-	xlsxRangeMaxDenseCells     = 4 << 20
 )
 
 // CellRangeDirectionUp 等常量定义CellRange边界跳跃的四个方向
@@ -1275,7 +1274,7 @@ func xlsxRewriteTableStructuredFormula(formula string, sameSheet bool, tbl Sheet
 }
 
 // xlsxRewriteFormulaForDeletedTableColumn 在删除结构化表格指定列时改写全工作簿指向该列的结构化引用（单列改为#REF!，跨列区间端点收缩）
-// 入参: formula 原始公式字符串, sameSheet 是否与结构化表格同表, tbl 删列前的结构化表格定义, curRow 公式所在零基行号, delColIdx 被删相对0基列索引, delColName 被删列名
+// 入参: formula 原始公式字符串, sameSheet 是否与结构化表格同表, tbl 删列前的结构化表格定义, curRow 公式所在0基行号, delColIdx 被删相对0基列索引, delColName 被删列名
 // 返回: string 改写后的公式字符串
 func xlsxRewriteFormulaForDeletedTableColumn(formula string, sameSheet bool, tbl SheetTable, curRow, delColIdx int, delColName string) string {
 	if formula == "" || strings.TrimSpace(delColName) == "" {
@@ -2264,11 +2263,42 @@ func (r *CellRange) SpecialCells(kind CellSpecialType) []*CellRange {
 		rowSpan = uint64(er-sr) + 1
 		colSpan = uint64(ec-sc) + 1
 		hi, total = bits.Mul64(rowSpan, colSpan)
-		if hi != 0 || total > xlsxRangeMaxDenseCells {
+		if hi != 0 || total > uint64(math.MaxInt) {
 			return nil
 		}
 	}
 	var out []*CellRange
+	if kind == CellSpecialVisible && total >= xlsxRangeDenseTriggerCells && len(s.Rows) > 0 {
+		type pos struct {
+			row int
+			col int
+		}
+		var hits []pos
+		for row, cols := range s.Rows {
+			if row < sr || row > er || s.HiddenRows[row] {
+				continue
+			}
+			for col, cell := range cols {
+				if col < sc || col > ec || s.HiddenCols[col] {
+					continue
+				}
+				if !xlsxRangeIsCellEmpty(cell) || cell.Style != nil {
+					hits = append(hits, pos{row: row, col: col})
+				}
+			}
+		}
+		sort.Slice(hits, func(i, j int) bool {
+			if hits[i].row != hits[j].row {
+				return hits[i].row < hits[j].row
+			}
+			return hits[i].col < hits[j].col
+		})
+		out = make([]*CellRange, len(hits))
+		for i, h := range hits {
+			out[i] = &CellRange{StartRow: h.row, StartCol: h.col, EndRow: h.row, EndCol: h.col, sheet: s}
+		}
+		return out
+	}
 	for row := sr; row <= er; row++ {
 		if kind == CellSpecialVisible && s.HiddenRows[row] {
 			continue
@@ -2335,7 +2365,7 @@ func (r *CellRange) Values() [][]any {
 		rowSpan = uint64(er-sr) + 1
 		colSpan = uint64(ec-sc) + 1
 		hi, total = bits.Mul64(rowSpan, colSpan)
-		if hi != 0 || total > xlsxRangeMaxDenseCells {
+		if hi != 0 || rowSpan > uint64(math.MaxInt) || colSpan > uint64(math.MaxInt) || total > uint64(math.MaxInt) {
 			return nil
 		}
 	}

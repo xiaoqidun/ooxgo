@@ -1246,23 +1246,25 @@ type emfpContinueBuf struct {
 
 // mfSurfaceBudget 维护单元文件及其嵌套子图元共享的累计像素表面字节、离屏重绘预算、可选资源限额与诊断回调
 type mfSurfaceBudget struct {
-	usedBytes            uint64
-	offscreenOps         int
-	offscreenElemStep    int
-	limits               *gfxgo.Limits
-	warn                 WarningFunc
-	unlimitedGzip        bool
-	unlimitedPixels      bool
-	unlimitedSurfaceMem  bool
-	unlimitedTotalMem    bool
-	unlimitedOffscreen   bool
-	maxGzipBytes         int64
-	maxSurfacePixels     uint64
-	maxSurfaceAllocBytes uint64
-	maxTotalSurfaceBytes uint64
-	gzipWarned           bool
-	surfaceWarned        bool
-	offscreenWarned      bool
+	usedBytes             uint64
+	offscreenOps          int
+	offscreenElemStep     int
+	maxOffscreenOps       int
+	maxOffscreenElemSteps int
+	limits                *gfxgo.Limits
+	warn                  WarningFunc
+	unlimitedGzip         bool
+	unlimitedPixels       bool
+	unlimitedSurfaceMem   bool
+	unlimitedTotalMem     bool
+	unlimitedOffscreen    bool
+	maxGzipBytes          int64
+	maxSurfacePixels      uint64
+	maxSurfaceAllocBytes  uint64
+	maxTotalSurfaceBytes  uint64
+	gzipWarned            bool
+	surfaceWarned         bool
+	offscreenWarned       bool
 }
 
 // emfpParser 保存EMF+流式解码器的完整运行时状态
@@ -1311,8 +1313,10 @@ func getDefaultExpandMetafileFonts() *fontCatalog {
 // 返回: *mfSurfaceBudget 初始化完成的元文件预算指针
 func newMetafileSurfaceBudget(limits *gfxgo.Limits, warn WarningFunc) *mfSurfaceBudget {
 	b := &mfSurfaceBudget{
-		limits: limits,
-		warn:   warn,
+		maxOffscreenOps:       metafileMaxOffscreenOps,
+		maxOffscreenElemSteps: metafileMaxOffscreenElemSteps,
+		limits:                limits,
+		warn:                  warn,
 	}
 	if limits != nil && (limits.MaxPixels != 0 || limits.MaxMemoryBytes != 0) {
 		if limits.MaxMemoryBytes > 0 {
@@ -1331,6 +1335,30 @@ func newMetafileSurfaceBudget(limits *gfxgo.Limits, warn WarningFunc) *mfSurface
 		}
 		if limits.MaxMemoryBytes < 0 || limits.MaxPixels < 0 {
 			b.unlimitedOffscreen = true
+		} else {
+			scale := 1.0
+			if limits.MaxMemoryBytes > 0 {
+				if r := float64(limits.MaxMemoryBytes) / float64(metafileMaxTotalSurfaceBytes); r > scale {
+					scale = r
+				}
+			}
+			if limits.MaxPixels > 0 {
+				if r := float64(limits.MaxPixels) / float64(metafileMaxSurfacePixels); r > scale {
+					scale = r
+				}
+			}
+			if scale > 1.0 {
+				if fOps := math.Ceil(float64(metafileMaxOffscreenOps) * scale); !isFiniteFloat(fOps) || fOps >= float64(math.MaxInt) {
+					b.maxOffscreenOps = math.MaxInt
+				} else {
+					b.maxOffscreenOps = int(fOps)
+				}
+				if fSteps := math.Ceil(float64(metafileMaxOffscreenElemSteps) * scale); !isFiniteFloat(fSteps) || fSteps >= float64(math.MaxInt) {
+					b.maxOffscreenElemSteps = math.MaxInt
+				} else {
+					b.maxOffscreenElemSteps = int(fSteps)
+				}
+			}
 		}
 	}
 	return b
@@ -1685,8 +1713,16 @@ func mfReserveOffscreenOp(budget *mfSurfaceBudget, elemCount int) bool {
 		}
 		return true
 	}
-	if budget.offscreenOps >= metafileMaxOffscreenOps || steps > metafileMaxOffscreenElemSteps || budget.offscreenElemStep > metafileMaxOffscreenElemSteps-steps {
-		budget.warnOffscreenLimit(fmt.Sprintf("metafile offscreen budget exceeded (ops=%d/%d, steps=%d+%d/%d)", budget.offscreenOps, metafileMaxOffscreenOps, budget.offscreenElemStep, steps, metafileMaxOffscreenElemSteps))
+	maxOps := budget.maxOffscreenOps
+	if maxOps <= 0 {
+		maxOps = metafileMaxOffscreenOps
+	}
+	maxSteps := budget.maxOffscreenElemSteps
+	if maxSteps <= 0 {
+		maxSteps = metafileMaxOffscreenElemSteps
+	}
+	if budget.offscreenOps >= maxOps || steps > maxSteps || budget.offscreenElemStep > maxSteps-steps {
+		budget.warnOffscreenLimit(fmt.Sprintf("metafile offscreen budget exceeded (ops=%d/%d, steps=%d+%d/%d)", budget.offscreenOps, maxOps, budget.offscreenElemStep, steps, maxSteps))
 		return false
 	}
 	budget.offscreenOps++

@@ -209,9 +209,15 @@ func docxScanAlternateContent(sc *xmlScanner, onBranch func(branchSc *xmlScanner
 	if sc == nil || sc.kind != xmlStart {
 		return false
 	}
-	if sc.depth > docxMaxParseDepth {
-		sc.skipElement()
-		return false
+	if sc.maxDepth >= 0 {
+		limit := sc.maxDepth
+		if limit == 0 {
+			limit = docxMaxParseDepth
+		}
+		if sc.depth > limit {
+			sc.skipElement()
+			return false
+		}
 	}
 	produced := false
 	sc.scanAlternateContent(docxMCSupports, func(bSc *xmlScanner) {
@@ -2443,7 +2449,17 @@ func docxParseQuoteCodePoint(raw string) (string, bool) {
 	var code int64
 	var err error
 	if len(trimmed) > 2 && (strings.HasPrefix(trimmed, "0x") || strings.HasPrefix(trimmed, "0X")) {
-		code, err = strconv.ParseInt(trimmed[2:], 16, 32)
+		hexPart := trimmed[2:]
+		if hexPart == "" || hexPart[0] == '+' || hexPart[0] == '-' {
+			return "", false
+		}
+		for i := 0; i < len(hexPart); i++ {
+			c := hexPart[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return "", false
+			}
+		}
+		code, err = strconv.ParseInt(hexPart, 16, 32)
 	} else {
 		code, err = strconv.ParseInt(trimmed, 10, 32)
 		if err == nil && strconv.FormatInt(code, 10) != trimmed {
@@ -2520,7 +2536,116 @@ func docxNormalizeTaskCommentAnchorID(raw string) string {
 	if v, err := strconv.ParseInt(s, 10, 64); err == nil && v >= -0x80000000 && v <= 0xFFFFFFFF {
 		return docxFormatHexUpper(uint64(uint32(v)), 8)
 	}
+	if len(s) <= 8 && s[0] != '+' && s[0] != '-' {
+		if v, err := strconv.ParseUint(s, 16, 32); err == nil {
+			return docxFormatHexUpper(v, 8)
+		}
+	}
 	return strings.ToUpper(s)
+}
+
+// docxNormalizeDurableIDKey 将批注durableId规范化为8位大写十六进制查找键
+// 入参: raw 原始durableId字符串
+// 返回: string 规范化后的大写查找键
+func docxNormalizeDurableIDKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if len(s) <= 8 && s[0] != '+' && s[0] != '-' {
+		if v, err := strconv.ParseUint(s, 16, 32); err == nil {
+			return docxFormatHexUpper(v, 8)
+		}
+	}
+	return strings.ToUpper(s)
+}
+
+// docxInjectCommentExtNS 将根元素或父元素声明且被extLst片段实际引用的第三方xmlns前缀声明补写至extLst开标签
+// 入参: rawExt 捕获的extLst原始XML片段, scopeNS 祖先元素上收集的第三方(prefix,uri)命名空间声明列表
+// 返回: []byte 注入缺失第三方xmlns声明后的extLst XML片段
+func docxInjectCommentExtNS(rawExt []byte, scopeNS [][2]string) []byte {
+	if len(rawExt) == 0 || len(scopeNS) == 0 {
+		return rawExt
+	}
+	gt := bytes.IndexByte(rawExt, '>')
+	if gt <= 0 {
+		return rawExt
+	}
+	openTag := rawExt[:gt]
+	latest := make(map[string]string, len(scopeNS))
+	order := make([]string, 0, len(scopeNS))
+	for _, pair := range scopeNS {
+		pfx := pair[0]
+		if pfx == "" || pfx == "w16cex" || pfx == "w16" || pfx == "cr" || pfx == "mc" {
+			continue
+		}
+		if _, seen := latest[pfx]; !seen {
+			order = append(order, pfx)
+		}
+		latest[pfx] = pair[1]
+	}
+	var nsBuf bytes.Buffer
+	for _, pfx := range order {
+		declKey := []byte("xmlns:" + pfx + "=")
+		if bytes.Contains(openTag, declKey) {
+			continue
+		}
+		if !bytes.Contains(rawExt, []byte(pfx+":")) {
+			continue
+		}
+		nsBuf.WriteString(" xmlns:")
+		nsBuf.WriteString(pfx)
+		nsBuf.WriteString(`="`)
+		writeXMLEscaped(&nsBuf, latest[pfx])
+		nsBuf.WriteByte('"')
+	}
+	if nsBuf.Len() == 0 {
+		return rawExt
+	}
+	insertAt := gt
+	if rawExt[gt-1] == '/' {
+		insertAt = gt - 1
+	}
+	out := make([]byte, 0, len(rawExt)+nsBuf.Len())
+	out = append(out, rawExt[:insertAt]...)
+	out = append(out, nsBuf.Bytes()...)
+	out = append(out, rawExt[insertAt:]...)
+	return out
+}
+
+// docxInstrHasDynamicPlaceholder 判断规范化后的域指令是否包含动态占位符或需推迟至动态阶段求值的嵌套子域
+// 入参: normExpr 经docxNormalizeDynamicFieldExpr规范化后的域指令串
+// 返回: bool 是否包含动态占位符或动态子域
+func docxInstrHasDynamicPlaceholder(normExpr string) bool {
+	if strings.Contains(normExpr, docxFieldPageToken) ||
+		strings.Contains(normExpr, docxFieldNumPagesToken) ||
+		strings.Contains(normExpr, docxFieldNumWordsToken) ||
+		strings.Contains(normExpr, docxFieldNumCharsToken) ||
+		strings.Contains(normExpr, docxFieldSectionPagesToken) ||
+		strings.Contains(normExpr, docxFieldSectionToken) ||
+		strings.Contains(normExpr, docxFieldPageRefPrefix) ||
+		strings.Contains(normExpr, docxFieldStyleRefPrefix) ||
+		strings.Contains(normExpr, docxFieldRefPrefix) ||
+		strings.Contains(normExpr, docxFieldNoteRefPrefix) ||
+		strings.Contains(normExpr, docxFieldIfPagePrefix) ||
+		strings.Contains(normExpr, docxFieldComparePrefix) ||
+		strings.Contains(normExpr, docxFieldAutoTextPrefix) ||
+		strings.Contains(normExpr, docxFieldDocVarPrefix) ||
+		strings.Contains(normExpr, docxFieldDocPropPrefix) {
+		return true
+	}
+	for bi := 0; bi < len(normExpr); bi++ {
+		if normExpr[bi] == '{' {
+			if endB := docxFindMatchingBrace(normExpr, bi); endB > bi {
+				subCmd := docxParseFieldInstruction(strings.TrimSpace(normExpr[bi+1 : endB])).cmd
+				switch subCmd {
+				case "DATE", "TIME", "PAGE", "NUMPAGES", "NUMWORDS", "NUMCHARS", "SECTION", "SECTIONPAGES", "PAGEREF", "STYLEREF", "REF", "NOTEREF", "IF", "COMPARE", "AUTOTEXT", "QUOTE", "DOCVARIABLE", "DOCPROPERTY", "SEQ", "INCLUDETEXT", "=":
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // docxParseDocumentTasksXML 按Microsoft [MS-OTASKXML]规范解析word/tasks.xml部件并按批注durableId重放任务历史事件
@@ -2587,10 +2712,6 @@ func docxParseDocumentTasksXML(data []byte) map[string]*WordCommentTask {
 						if norm != "" {
 							curAnchorKeys = append(curAnchorKeys, norm)
 						}
-						up := strings.ToUpper(strings.TrimSpace(cid))
-						if up != "" && up != norm {
-							curAnchorKeys = append(curAnchorKeys, up)
-						}
 					}
 				}
 			case "history":
@@ -2603,7 +2724,7 @@ func docxParseDocumentTasksXML(data []byte) map[string]*WordCommentTask {
 				}
 			case "settitle":
 				if inEvent && curTask != nil {
-					if v := sc.attrValue("title"); v != "" {
+					if v, ok := sc.attrString("title"); ok {
 						curTask.Title = v
 					}
 				}
@@ -2817,6 +2938,7 @@ func docxEvalExternalIncludeFields(d *WordDocument) {
 			r := &runs[ri]
 			if r.SDT != nil {
 				walkRuns(r.SDT.Runs)
+				walkBlocks(r.SDT.Blocks)
 			}
 			if r.Ruby != nil {
 				walkRuns(r.Ruby.Base)
@@ -2925,15 +3047,20 @@ func docxEvalExternalIncludeFields(d *WordDocument) {
 				walkBlocks(b.SDT.Blocks)
 				walkRuns(b.SDT.Runs)
 			}
+			if b.AltChunk != nil {
+				walkBlocks(b.AltChunk.Blocks)
+			}
 		}
 	}
+	seenHF := make(map[*WordHeaderFooter]bool)
 	for _, sec := range d.Sections {
 		if sec == nil {
 			continue
 		}
 		walkBlocks(sec.Blocks)
 		for _, hf := range []*WordHeaderFooter{sec.Header, sec.Footer, sec.FirstHeader, sec.FirstFooter, sec.EvenHeader, sec.EvenFooter} {
-			if hf != nil {
+			if hf != nil && !seenHF[hf] {
+				seenHF[hf] = true
 				walkBlocks(hf.Blocks)
 			}
 		}
@@ -6743,14 +6870,14 @@ func docxExpandAltChunkDataWithOptions(data []byte, contentType, partPath string
 	}
 	if (maxAltDepth > 0 && altDepth >= maxAltDepth) || (maxParseDepth > 0 && parseDepth >= maxParseDepth) {
 		if parentPkg != nil && parentPkg.warning != nil {
-			parentPkg.warning(Diagnostic{Stage: "parse", Code: "docx_altchunk_depth_limit", Part: partPath, Message: fmt.Sprintf("altChunk nesting depth exceeded limit (%d/%d)", altDepth, parseDepth)})
+			parentPkg.warning(Diagnostic{Stage: "parse", Code: "docxAltChunkDepthLimit", Part: partPath, Message: fmt.Sprintf("altChunk nesting depth exceeded limit (%d/%d)", altDepth, parseDepth)})
 		}
 		return nil
 	}
 	if budget != nil {
 		if int64(len(data)) > *budget {
 			if parentPkg != nil && parentPkg.warning != nil {
-				parentPkg.warning(Diagnostic{Stage: "parse", Code: "docx_altchunk_size_limit", Part: partPath, Message: fmt.Sprintf("altChunk byte size %d exceeds remaining budget %d", len(data), *budget)})
+				parentPkg.warning(Diagnostic{Stage: "parse", Code: "docxAltChunkSizeLimit", Part: partPath, Message: fmt.Sprintf("altChunk byte size %d exceeds remaining budget %d", len(data), *budget)})
 			}
 			return nil
 		}
@@ -7627,7 +7754,7 @@ func (p *docxParser) parseNotesPart(part, itemTag string, explicitRel bool) []Wo
 	defer func() { p.fieldStack = savedStack }()
 	isFn := itemTag == "footnote"
 	var notes []WordNote
-	sc := newXMLScanner(data)
+	sc := p.newXMLScanner(data)
 	for sc.next() {
 		if sc.kind != xmlStart || !sc.isLocal(itemTag) {
 			continue
@@ -7729,7 +7856,7 @@ func (p *docxParser) loadComments() []WordComment {
 	p.fieldStack = nil
 	defer func() { p.fieldStack = savedStack }()
 	var comments []WordComment
-	sc := newXMLScanner(data)
+	sc := p.newXMLScanner(data)
 	for sc.next() {
 		if sc.kind != xmlStart || !sc.isLocal("comment") {
 			continue
@@ -7773,7 +7900,7 @@ func (p *docxParser) loadComments() []WordComment {
 	exByPara := make(map[string]commentExMeta)
 	if extPart != "" {
 		if exData, rerr := p.readXMLPartMCE(extPart); rerr == nil && len(exData) > 0 {
-			exSc := newXMLScanner(exData)
+			exSc := p.newXMLScanner(exData)
 			for exSc.next() {
 				if (exSc.kind == xmlStart || exSc.kind == xmlSelfClose) && exSc.isLocal("commentEx") {
 					pid := exSc.attrValue("w15:paraId")
@@ -7809,7 +7936,7 @@ func (p *docxParser) loadComments() []WordComment {
 	durableByPara := make(map[string]string)
 	if idsPart != "" {
 		if idData, rerr := p.readXMLPartMCE(idsPart); rerr == nil && len(idData) > 0 {
-			idSc := newXMLScanner(idData)
+			idSc := p.newXMLScanner(idData)
 			for idSc.next() {
 				if (idSc.kind == xmlStart || idSc.kind == xmlSelfClose) && idSc.isLocal("commentId") {
 					pid := idSc.attrValue("w16cid:paraId")
@@ -7843,9 +7970,33 @@ func (p *docxParser) loadComments() []WordComment {
 	var cexList []commentCexMeta
 	if cexPart != "" {
 		if cexData, rerr := p.pkg.readPart(cexPart); rerr == nil && len(cexData) > 0 {
-			cexSc := newXMLScanner(cexData)
+			cexSc := p.newXMLScanner(cexData)
+			var rootNS [][2]string
 			for cexSc.next() {
+				if (cexSc.kind == xmlStart || cexSc.kind == xmlSelfClose) && cexSc.isLocal("commentsExtensible") {
+					for _, a := range cexSc.attrs {
+						if bytes.HasPrefix(a.name, []byte("xmlns:")) {
+							pfx := string(a.name[6:])
+							if pfx != "w16cex" && pfx != "w16" && pfx != "cr" && pfx != "mc" {
+								rootNS = append(rootNS, [2]string{pfx, decodeXMLText(a.value)})
+							}
+						}
+					}
+					continue
+				}
 				if (cexSc.kind == xmlStart || cexSc.kind == xmlSelfClose) && cexSc.isLocal("commentExtensible") {
+					scopeNS := rootNS
+					for _, a := range cexSc.attrs {
+						if bytes.HasPrefix(a.name, []byte("xmlns:")) {
+							pfx := string(a.name[6:])
+							if pfx != "w16cex" && pfx != "w16" && pfx != "cr" && pfx != "mc" {
+								if len(scopeNS) == len(rootNS) {
+									scopeNS = append([][2]string(nil), rootNS...)
+								}
+								scopeNS = append(scopeNS, [2]string{pfx, decodeXMLText(a.value)})
+							}
+						}
+					}
 					did := cexSc.attrValue("w16cex:durableId")
 					if did == "" {
 						did = cexSc.attrValue("durableId")
@@ -7861,7 +8012,7 @@ func (p *docxParser) loadComments() []WordComment {
 							switch cexSc.kind {
 							case xmlStart, xmlSelfClose:
 								if cDepth == 1 && cexSc.isLocal("extLst") {
-									rawExt = append(rawExt, cexSc.captureElementXML()...)
+									rawExt = append(rawExt, docxInjectCommentExtNS(cexSc.captureElementXML(), scopeNS)...)
 									if cexSc.kind == xmlStart {
 										continue
 									}
@@ -7936,8 +8087,8 @@ func (p *docxParser) loadComments() []WordComment {
 			}
 		}
 		if len(tasksByDurable) > 0 && comments[i].DurableID != "" {
-			didUp := strings.ToUpper(strings.TrimSpace(comments[i].DurableID))
-			if tk, ok := tasksByDurable[didUp]; ok && tk != nil {
+			didKey := docxNormalizeDurableIDKey(comments[i].DurableID)
+			if tk, ok := tasksByDurable[didKey]; ok && tk != nil {
 				cp := *tk
 				if len(tk.AssignedTo) > 0 {
 					cp.AssignedTo = append([]WordCommentTaskUser(nil), tk.AssignedTo...)
@@ -7971,7 +8122,7 @@ func (p *docxParser) loadPeople() []WordPerson {
 	}
 	var out []WordPerson
 	indexByAuthor := make(map[string]int)
-	pSc := newXMLScanner(pData)
+	pSc := p.newXMLScanner(pData)
 	curIdx := -1
 	for pSc.next() {
 		if pSc.kind == xmlEnd && pSc.isLocal("person") {
@@ -8109,7 +8260,7 @@ func (p *docxParser) parseRubyElement(sc *xmlScanner, part string, linkURI strin
 	if sc.kind != xmlStart {
 		return rb
 	}
-	if p.parseDepth >= docxMaxParseDepth {
+	if p.depthExceeded(p.parseDepth) {
 		sc.skipElement()
 		return rb
 	}
@@ -8182,7 +8333,7 @@ func (p *docxParser) parseRubyElement(sc *xmlScanner, part string, linkURI strin
 // 入参: sc 指向rt或rubyBase元素的XML扫描器, part 所属OPC部件路径, linkURI 外层继承的超链接地址
 // 返回: []docxRawChild 原始内联原子切片
 func (p *docxParser) parseRubyRuns(sc *xmlScanner, part, linkURI string) []docxRawChild {
-	if p.parseDepth >= docxMaxParseDepth {
+	if p.depthExceeded(p.parseDepth) {
 		sc.skipElement()
 		return nil
 	}
@@ -8220,7 +8371,7 @@ func (p *docxParser) parsePictElement(sc *xmlScanner, part string) *WordVML {
 	if len(raw) == 0 {
 		return nil
 	}
-	vmlSc := newXMLScanner(raw)
+	vmlSc := p.newXMLScanner(raw)
 	for vmlSc.next() {
 		if vmlSc.kind == xmlStart && vmlSc.isLocal("pict") {
 			break
@@ -8240,7 +8391,7 @@ func (p *docxParser) parsePictElement(sc *xmlScanner, part string) *WordVML {
 	v := p.buildWordVML(shapes, part, false, "")
 	v.RawXML = raw
 	docxPopulateVMLStyleFlags(v, raw)
-	sigSc := newXMLScanner(raw)
+	sigSc := p.newXMLScanner(raw)
 	for sigSc.next() {
 		if (sigSc.kind == xmlStart || sigSc.kind == xmlSelfClose) && strings.EqualFold(string(sigSc.local), "signatureline") {
 			v.SignatureLine = docxParseSignatureLineAttrs(sigSc)
@@ -8301,7 +8452,7 @@ func (p *docxParser) parseObjectElement(sc *xmlScanner, part string) *WordVML {
 		return nil
 	}
 	progID := ""
-	metaSc := newXMLScanner(raw)
+	metaSc := p.newXMLScanner(raw)
 	for metaSc.next() {
 		if (metaSc.kind == xmlStart || metaSc.kind == xmlSelfClose) && metaSc.isLocal("OLEObject") {
 			if pid := metaSc.attrValue("ProgID"); pid != "" {
@@ -8309,7 +8460,7 @@ func (p *docxParser) parseObjectElement(sc *xmlScanner, part string) *WordVML {
 			}
 		}
 	}
-	vmlSc := newXMLScanner(raw)
+	vmlSc := p.newXMLScanner(raw)
 	for vmlSc.next() {
 		if vmlSc.kind == xmlStart && vmlSc.isLocal("object") {
 			break
@@ -9055,7 +9206,7 @@ func (p *docxParser) parseDMLPic(sc *xmlScanner, part string, w, h float64) *Wor
 // 入参: sc 指向wsp或cxnSp元素的XML扫描器, part 所属OPC部件路径, w 外部声明宽度，单位pt, h 外部声明高度，单位pt, isCxn 是否为连接线形状
 // 返回: *WordShape 解析后的矢量形状对象
 func (p *docxParser) parseWSPShape(sc *xmlScanner, part string, w, h float64, isCxn bool) *WordShape {
-	if p.parseDepth >= docxMaxParseDepth {
+	if p.depthExceeded(p.parseDepth) {
 		sc.skipElement()
 		return nil
 	}
@@ -9275,7 +9426,7 @@ func (p *docxParser) parseTxbxElement(sc *xmlScanner, part string) []WordBlock {
 // 入参: sc 指向wgp元素的XML扫描器, part 所属OPC部件路径, w 外部声明宽度，单位pt, h 外部声明高度，单位pt
 // 返回: *WordShape 解析后的组合形状对象
 func (p *docxParser) parseWPGGroup(sc *xmlScanner, part string, w, h float64) *WordShape {
-	if p.parseDepth >= docxMaxParseDepth {
+	if p.depthExceeded(p.parseDepth) {
 		sc.skipElement()
 		return nil
 	}
@@ -9361,7 +9512,7 @@ func (p *docxParser) parseWPGGroup(sc *xmlScanner, part string, w, h float64) *W
 // 入参: sc 指向wpc元素的XML扫描器, part 所属OPC部件路径, w 画布宽度，单位pt, h 画布高度，单位pt
 // 返回: *WordShape 解析后的画布形状对象
 func (p *docxParser) parseWPCCanvas(sc *xmlScanner, part string, w, h float64) *WordShape {
-	if p.parseDepth >= docxMaxParseDepth {
+	if p.depthExceeded(p.parseDepth) {
 		sc.skipElement()
 		return nil
 	}
@@ -9691,6 +9842,9 @@ func (p *docxParser) evalFieldInstruction(rawInstr, cachedResult string) (text s
 		return "", "", true, trimmedRaw, ""
 	case "QUOTE":
 		normQ := docxNormalizeDynamicFieldExpr(trimmedRaw)
+		if docxInstrHasDynamicPlaceholder(normQ) {
+			return "", "", false, trimmedRaw, fmtSw
+		}
 		qFP := fp
 		if normQ != trimmedRaw {
 			qFP = docxParseFieldInstruction(normQ)
@@ -9698,21 +9852,7 @@ func (p *docxParser) evalFieldInstruction(rawInstr, cachedResult string) (text s
 		return docxEvalQuoteField(qFP), "", true, trimmedRaw, fmtSw
 	case "COMPARE":
 		normCmp := docxNormalizeDynamicFieldExpr(trimmedRaw)
-		if strings.Contains(normCmp, docxFieldPageToken) ||
-			strings.Contains(normCmp, docxFieldNumPagesToken) ||
-			strings.Contains(normCmp, docxFieldNumWordsToken) ||
-			strings.Contains(normCmp, docxFieldNumCharsToken) ||
-			strings.Contains(normCmp, docxFieldSectionPagesToken) ||
-			strings.Contains(normCmp, docxFieldSectionToken) ||
-			strings.Contains(normCmp, docxFieldPageRefPrefix) ||
-			strings.Contains(normCmp, docxFieldStyleRefPrefix) ||
-			strings.Contains(normCmp, docxFieldRefPrefix) ||
-			strings.Contains(normCmp, docxFieldNoteRefPrefix) ||
-			strings.Contains(normCmp, docxFieldIfPagePrefix) ||
-			strings.Contains(normCmp, docxFieldComparePrefix) ||
-			strings.Contains(normCmp, docxFieldAutoTextPrefix) ||
-			strings.Contains(normCmp, docxFieldDocVarPrefix) ||
-			strings.Contains(normCmp, docxFieldDocPropPrefix) {
+		if docxInstrHasDynamicPlaceholder(normCmp) {
 			return docxFieldComparePrefix + normCmp + docxFieldTokenSuffix, "", true, trimmedRaw, fmtSw
 		}
 		if res, ok := docxEvalCompareField(fp.args); ok {
@@ -9973,32 +10113,7 @@ func (p *docxParser) evalFieldInstruction(rawInstr, cachedResult string) (text s
 		return "", "", false, trimmedRaw, fmtSw
 	case "IF":
 		normIf := docxNormalizeDynamicFieldExpr(trimmedRaw)
-		hasNestedDateTime := false
-		for bi := 0; bi < len(normIf); bi++ {
-			if normIf[bi] == '{' {
-				if endB := docxFindMatchingBrace(normIf, bi); endB > bi {
-					subCmd := docxParseFieldInstruction(strings.TrimSpace(normIf[bi+1 : endB])).cmd
-					if subCmd == "DATE" || subCmd == "TIME" {
-						hasNestedDateTime = true
-						break
-					}
-				}
-			}
-		}
-		if hasNestedDateTime ||
-			strings.Contains(normIf, docxFieldPageToken) ||
-			strings.Contains(normIf, docxFieldNumPagesToken) ||
-			strings.Contains(normIf, docxFieldNumWordsToken) ||
-			strings.Contains(normIf, docxFieldNumCharsToken) ||
-			strings.Contains(normIf, docxFieldSectionPagesToken) ||
-			strings.Contains(normIf, docxFieldSectionToken) ||
-			strings.Contains(normIf, docxFieldPageRefPrefix) ||
-			strings.Contains(normIf, docxFieldStyleRefPrefix) ||
-			strings.Contains(normIf, docxFieldIfPagePrefix) ||
-			strings.Contains(normIf, docxFieldRefPrefix) ||
-			strings.Contains(normIf, docxFieldNoteRefPrefix) ||
-			strings.Contains(normIf, docxFieldDocVarPrefix) ||
-			strings.Contains(normIf, docxFieldDocPropPrefix) {
+		if docxInstrHasDynamicPlaceholder(normIf) {
 			return docxFieldIfPagePrefix + normIf + docxFieldTokenSuffix, "", true, trimmedRaw, fmtSw
 		}
 		if res, ok := docxEvalIfField(fp.args); ok {
@@ -10431,16 +10546,17 @@ func (e *docxLayoutEngine) buildShapeElementsEx(sh *WordShape, x, y float64) ([]
 		}
 		var under3D, over3D []SceneElement
 		drawPath := path
-		if sh.Shape3D != nil {
+		if sh.Scene3D != nil || sh.Shape3D != nil {
 			sp3 := dmlShape3DFromPublic(sh.Shape3D)
 			sc3 := dmlScene3DFromPublic(sh.Scene3D)
-			if dmlHas3D(sp3) {
+			if dmlHas3DSceneOrShape(sc3, sp3) {
 				th := sh.theme
 				if th == nil && e.doc != nil && e.doc.Theme != nil {
 					th = themeDataFromPublic(e.doc.Theme)
 				}
 				under3D, over3D = dmlBuild3DExtrusionElements(path, fill, sp3, sc3, mat, th, nil, nil)
-				drawPath = dmlProject3DFrontPath(path, sc3, path.Bounds())
+				bounds := path.Bounds()
+				drawPath = dmlProject3DFrontPathWithZ(path, sc3, dmlFrontFaceZ(sp3, bounds), bounds)
 			}
 		}
 		out = append(out, under3D...)

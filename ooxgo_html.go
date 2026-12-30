@@ -22,6 +22,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -39,7 +40,7 @@ import (
 	baseimg "github.com/xiaoqidun/ooxgo/internal/base/image"
 )
 
-// 原生HTML导出模式枚举与默认生成器标识常量
+// 原生HTML导出模式枚举常量
 const (
 	// HTMLModeAuto 根据源文档自动选择最佳HTML模式（多页PPTX或含动画/切换效果的PPTX选演示模式，单页静态文档选洁净固定版式）
 	HTMLModeAuto HTMLMode = iota
@@ -49,6 +50,10 @@ const (
 	HTMLModeFlow
 	// HTMLModeSlides 表示PPTX动态交互演示幻灯片HTML5导出（含CSS关键帧动画、Morph过渡、键盘步进、自动换片与演讲者备注批注）
 	HTMLModeSlides
+)
+
+// 默认HTML生成器标识、语言与内置矢量图标常量
+const (
 	htmlDefaultGenerator = "xiaoqidun/ooxgo"
 	htmlDefaultLang      = "zh-CN"
 	htmlIconSide         = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M5.8 2.5v11"/></svg>`
@@ -405,6 +410,9 @@ type htmlXLSXSparklineEntry struct {
 // htmlLimitsCtxKey 作为上下文键在HTML导出链路中透传调用方配置的光栅与解码资源上限
 type htmlLimitsCtxKey struct{}
 
+// htmlWarnCtxKey 作为上下文键在HTML导出链路中透传调用方配置的诊断回调
+type htmlWarnCtxKey struct{}
+
 // acquireHTMLBufioWriter 从对象池借用并绑定目标写入器的bufio.Writer
 // 入参: w 目标底层写入器
 // 返回: *bufio.Writer 绑定目标写入器后的缓冲写入器
@@ -450,6 +458,34 @@ func htmlRenderLimitsFromContext(ctx context.Context) *gfxgo.Limits {
 	return nil
 }
 
+// htmlWithWarning 将可选非致命诊断回调绑定至HTML导出上下文
+// 入参: ctx 基础上下文, warn 可选诊断回调函数
+// 返回: context.Context 携带诊断回调的上下文
+func htmlWithWarning(ctx context.Context, warn WarningFunc) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if warn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, htmlWarnCtxKey{}, warn)
+}
+
+// htmlWarningFromContext 从HTML导出上下文或备用字体目录中读取有效诊断回调
+// 入参: ctx 导出上下文, fonts 可选字体目录
+// 返回: WarningFunc 生效诊断回调（未配置返回nil）
+func htmlWarningFromContext(ctx context.Context, fonts *fontCatalog) WarningFunc {
+	if ctx != nil {
+		if fn, ok := ctx.Value(htmlWarnCtxKey{}).(WarningFunc); ok && fn != nil {
+			return fn
+		}
+	}
+	if fonts != nil && fonts.warning != nil {
+		return fonts.warning
+	}
+	return nil
+}
+
 // ExportHTML 携带可选幻灯片时间轴/备注元数据与文档大纲树将PageScene切片导出为固定版式、动态交互或流式语义单文件HTML5
 // 入参: ctx 取消上下文, scenes 页面场景切片, meta 可选逐页幻灯片元数据切片, outlines 可选文档大纲目录树, w 目标HTML输出流, opts HTML导出选项
 // 返回: error 参数、取消或写入错误
@@ -464,6 +500,7 @@ func ExportHTML(ctx context.Context, scenes []*PageScene, meta []HTMLSlideMeta, 
 		return err
 	}
 	ctx = htmlWithRenderLimits(ctx, opts.SVGOptions.Limits)
+	ctx = htmlWithWarning(ctx, opts.SVGOptions.Warning)
 	selected := htmlSelectIndices(len(scenes), opts.Pages)
 	if len(selected) == 0 && len(scenes) > 0 && len(opts.Pages) > 0 {
 		return fmt.Errorf("%w: no valid page indices selected", ErrOutOfRange)
@@ -2304,6 +2341,7 @@ func htmlWriteDocumentCoreStreamWithMedia(ctx context.Context, pageCount int, vi
 		return err
 	}
 	ctx = htmlWithRenderLimits(ctx, opts.SVGOptions.Limits)
+	ctx = htmlWithWarning(ctx, warn)
 	if opts.Mode == HTMLModeAuto {
 		if htmlMetaHasSlidesEffects(meta) {
 			opts.Mode = HTMLModeSlides
@@ -3434,6 +3472,7 @@ func htmlFlowEncodeBrowserPayloadWithDPI(ctx context.Context, data []byte, forma
 		return "", nil, err
 	}
 	limits := htmlRenderLimitsFromContext(ctx)
+	warn := htmlWarningFromContext(ctx, fonts)
 	_, maxMem := extractBaseImageLimits(limits)
 	det := strings.ToLower(strings.TrimSpace(baseimg.DetectWithLimits(data, maxMem)))
 	switch det {
@@ -3461,8 +3500,11 @@ func htmlFlowEncodeBrowserPayloadWithDPI(ctx context.Context, data []byte, forma
 	fmtLow := strings.ToLower(strings.TrimSpace(format))
 	if fmtLow == "emf" || fmtLow == "wmf" || fmtLow == "emz" || fmtLow == "wmz" || htmlFlowIsMetafileBytes(data) {
 		wPt, hPt := htmlFlowMetafileTargetSize(data, hintW, hintH)
-		elems, ok := parseMetafileToSceneElementsWithLimits(data, wPt, hPt, fonts, limits, nil)
+		elems, ok := parseMetafileToSceneElementsWithLimits(data, wPt, hPt, fonts, limits, warn)
 		if !ok || len(elems) == 0 {
+			if warn != nil {
+				warn(Diagnostic{Stage: "html", Code: "metafileDecodeFailed", Message: "failed to decode embedded metafile"})
+			}
 			return "", nil, nil
 		}
 		if err := ctx.Err(); err != nil {
@@ -3492,20 +3534,35 @@ func htmlFlowEncodeBrowserPayloadWithDPI(ctx context.Context, data []byte, forma
 		if ic == nil {
 			ic = newRenderImageCache()
 		}
-		rgba, rerr := renderSceneToRGBACore(ctx, tmpScene, RenderOptions{DPI: dpi, Background: &tr, Limits: limits}, fonts, nil, ic)
+		rgba, rerr := renderSceneToRGBACore(ctx, tmpScene, RenderOptions{DPI: dpi, Background: &tr, Limits: limits}, fonts, warn, ic)
 		if rerr != nil {
 			if isContextCancelErr(rerr, ctx) {
 				return "", nil, contextCancelErr(rerr, ctx)
 			}
+			if errors.Is(rerr, ErrLimitExceeded) || errors.Is(rerr, gfxgo.ErrLimit) {
+				return "", nil, rerr
+			}
+			if warn != nil {
+				warn(Diagnostic{Stage: "html", Code: "metafileDecodeFailed", Message: rerr.Error()})
+			}
 			return "", nil, nil
 		}
 		if rgba == nil {
+			if warn != nil {
+				warn(Diagnostic{Stage: "html", Code: "metafileDecodeFailed", Message: "failed to rasterize embedded metafile"})
+			}
 			return "", nil, nil
 		}
 		var pngBuf bytes.Buffer
 		if err := enc.EncodeContext(ctx, &pngBuf, rgba, gfxgo.PNGEncodeOptions{CompressionLevel: 5}); err != nil {
 			if isContextCancelErr(err, ctx) {
 				return "", nil, contextCancelErr(err, ctx)
+			}
+			if errors.Is(err, ErrLimitExceeded) || errors.Is(err, gfxgo.ErrLimit) {
+				return "", nil, err
+			}
+			if warn != nil {
+				warn(Diagnostic{Stage: "html", Code: "imageEncodeFailed", Message: err.Error()})
 			}
 			return "", nil, nil
 		}
@@ -3522,14 +3579,23 @@ func htmlFlowEncodeBrowserPayloadWithDPI(ctx context.Context, data []byte, forma
 		if isContextCancelErr(derr, ctx) {
 			return "", nil, contextCancelErr(derr, ctx)
 		}
+		if errors.Is(derr, ErrLimitExceeded) || errors.Is(derr, gfxgo.ErrLimit) {
+			return "", nil, derr
+		}
 		if det == "bmp" {
 			return htmlFlowSanitizeImageMIME("image/bmp"), data, nil
+		}
+		if warn != nil {
+			warn(Diagnostic{Stage: "html", Code: "imageDecodeFailed", Message: derr.Error()})
 		}
 		return "", nil, nil
 	}
 	if bm == nil {
 		if det == "bmp" {
 			return htmlFlowSanitizeImageMIME("image/bmp"), data, nil
+		}
+		if warn != nil {
+			warn(Diagnostic{Stage: "html", Code: "imageDecodeFailed", Message: "failed to decode embedded image"})
 		}
 		return "", nil, nil
 	}
@@ -3538,12 +3604,21 @@ func htmlFlowEncodeBrowserPayloadWithDPI(ctx context.Context, data []byte, forma
 		if det == "bmp" {
 			return htmlFlowSanitizeImageMIME("image/bmp"), data, nil
 		}
+		if warn != nil {
+			warn(Diagnostic{Stage: "html", Code: "imageDecodeFailed", Message: "failed to convert decoded image to RGBA"})
+		}
 		return "", nil, nil
 	}
 	var pngBuf bytes.Buffer
 	if err := enc.EncodeContext(ctx, &pngBuf, rgba, gfxgo.PNGEncodeOptions{CompressionLevel: 5}); err != nil {
 		if isContextCancelErr(err, ctx) {
 			return "", nil, contextCancelErr(err, ctx)
+		}
+		if errors.Is(err, ErrLimitExceeded) || errors.Is(err, gfxgo.ErrLimit) {
+			return "", nil, err
+		}
+		if warn != nil {
+			warn(Diagnostic{Stage: "html", Code: "imageEncodeFailed", Message: err.Error()})
 		}
 		return "", nil, nil
 	}
@@ -6344,7 +6419,8 @@ func htmlWriteDOCXFlowCore(ctx context.Context, doc *WordDocument, snap *htmlFlo
 					if target, ok := v.pkg.resolveRel(v.PartPath, rid); ok {
 						if raw, err := v.pkg.readPart(target); err == nil && len(raw) > 0 {
 							emittedImgHashes[sha256.Sum256(raw)] = true
-							return target, raw, baseimg.Detect(raw)
+							_, maxMem := extractBaseImageLimits(htmlRenderLimitsFromContext(ctx))
+							return target, raw, baseimg.DetectWithLimits(raw, maxMem)
 						}
 					}
 					return "", nil, ""
@@ -12447,6 +12523,7 @@ func (r *Renderer) renderReaderFlowHTML(ctx context.Context, rd *Reader, w io.Wr
 		return err
 	}
 	ctx = htmlWithRenderLimits(ctx, opts.SVGOptions.Limits)
+	ctx = htmlWithWarning(ctx, opts.SVGOptions.Warning)
 	docFormat := rd.Format()
 	skipXLSXPagination := docFormat == FormatXLSX && len(opts.Pages) == 0
 	totalPages := 0
@@ -12640,6 +12717,7 @@ func (r *Renderer) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOptions
 		return err
 	}
 	ctx = htmlWithRenderLimits(ctx, opts.SVGOptions.Limits)
+	ctx = htmlWithWarning(ctx, opts.SVGOptions.Warning)
 	rd, total, baseFonts, imgCache, pngEnc, err := r.stateWithEncoder()
 	if err != nil {
 		return err
@@ -12936,6 +13014,7 @@ func (d *WordDocument) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOpt
 		return err
 	}
 	ctx = htmlWithRenderLimits(ctx, opts.SVGOptions.Limits)
+	ctx = htmlWithWarning(ctx, opts.SVGOptions.Warning)
 	effFonts, warn, err := resolveStandaloneFontsWithCache(opts.SVGOptions.FontCache, opts.SVGOptions.Fonts, opts.SVGOptions.Warning)
 	if err != nil {
 		return err
@@ -13073,6 +13152,7 @@ func (wb *Workbook) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOption
 		return err
 	}
 	ctx = htmlWithRenderLimits(ctx, opts.SVGOptions.Limits)
+	ctx = htmlWithWarning(ctx, opts.SVGOptions.Warning)
 	effFonts, warn, err := resolveStandaloneFontsWithCache(opts.SVGOptions.FontCache, opts.SVGOptions.Fonts, opts.SVGOptions.Warning)
 	if err != nil {
 		return err
@@ -13243,6 +13323,7 @@ func (p *Presentation) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOpt
 		return err
 	}
 	ctx = htmlWithRenderLimits(ctx, opts.SVGOptions.Limits)
+	ctx = htmlWithWarning(ctx, opts.SVGOptions.Warning)
 	effFonts, warn, err := resolveStandaloneFontsWithCache(opts.SVGOptions.FontCache, opts.SVGOptions.Fonts, opts.SVGOptions.Warning)
 	if err != nil {
 		return err
@@ -13312,7 +13393,7 @@ func (p *Presentation) ExportHTML(ctx context.Context, w io.Writer, opts HTMLOpt
 			if idx >= 0 && idx < len(p.Slides) && p.Slides[idx] != nil {
 				sl := p.Slides[idx]
 				if effOpts.Mode == HTMLModeSlides {
-					if tl, terr := p.SlideTimelineContext(ctx, idx); terr == nil && tl != nil {
+					if tl, terr := p.SlideTimeline(ctx, idx); terr == nil && tl != nil {
 						sm.Timeline = tl
 						sm.Transition = tl.Transition
 						sm.Title = tl.SlideName

@@ -60,7 +60,6 @@ var (
 	xlsxFastTagF                         = []byte("<f")
 	xlsxFastXEsc                         = []byte("_x")
 	xlsxFastSheetDataClose               = []byte("</sheetData>")
-	xlsxFastCloseRow                     = []byte("</row>")
 )
 
 // SheetStreamOption 配置流式写出工作表的页面设置、冻结/拆分窗格、视图、标签色、隐藏状态、筛选、保护、维度与字符串存储模式
@@ -124,13 +123,19 @@ type xlsxStreamSheetConfig struct {
 	dimension        string
 }
 
-// SheetStreamCell 描述流式写入单行中的单个单元格数据、公式（含数组/动态数组/共享）、预注册样式、富文本、注音、内嵌图片、复选框与内外超链接
+// SheetStreamCell 描述流式写入单行中的单个单元格数据、公式（含数组/动态数组/共享/模拟运算表）、预注册样式、富文本、注音、内嵌图片、复选框与内外超链接
 type SheetStreamCell struct {
 	Value              any
 	Formula            string
 	FormulaType        string
 	FormulaRef         string
 	FormulaSharedIndex int
+	DataTable2D        bool
+	DataTableRow       bool
+	DataTableR1        string
+	DataTableR2        string
+	DataTableDel1      bool
+	DataTableDel2      bool
 	DynamicArray       bool
 	StyleID            int
 	RichText           []CellRichRun
@@ -1470,7 +1475,7 @@ func NewWorkbookStreamWriterFromReader(w io.Writer, src *Reader, opts ...WriteOp
 }
 
 // xlsxNewStreamWriteSSTWithConfig 按指定临时文件与内存预算配置创建写侧共享字符串构建器
-// 入参: tempDir 临时文件目录(空用系统默认), disableTempFiles 是否禁止写临时文件, maxMemBytes 内存模式硬上限字节数(<=0采用默认上限)
+// 入参: tempDir 临时文件目录(空用系统默认), disableTempFiles 是否禁止写临时文件, maxMemBytes 内存模式硬上限字节数(0采用默认上限,<0不限)
 // 返回: *xlsxStreamWriteSST 写侧共享字符串构建器
 func xlsxNewStreamWriteSSTWithConfig(tempDir string, disableTempFiles bool, maxMemBytes int64) *xlsxStreamWriteSST {
 	return &xlsxStreamWriteSST{
@@ -5046,17 +5051,6 @@ func xlsxStreamMergeTemplateRichDataParts(origStructXML, origRVXML, origRelXML [
 	return finalStruct, finalRV, finalRel, rids
 }
 
-// xlsxStreamFindTagSliceBytes 在字节切片中提取首个匹配指定本地标签名的完整XML片段（兼容命名空间前缀与注释/CDATA跳过）
-// 入参: raw XML字节切片, localName 目标本地标签名
-// 返回: []byte 匹配到的完整元素切片（未找到为nil）
-func xlsxStreamFindTagSliceBytes(raw []byte, localName string) []byte {
-	os, _, _, ce, _, _, ok := xlsxStreamFindXMLElementBytes(raw, localName)
-	if !ok || os < 0 || ce <= os || ce > len(raw) {
-		return nil
-	}
-	return raw[os:ce]
-}
-
 // xlsxFastFindTagEnd 在XML字节切片中按单双引号状态机查找开始标签的闭合'>'位置（忽略属性值内的'>'）
 // 入参: b XML字节切片, start 开始搜索的字节偏移
 // 返回: int 引号外闭合'>'的绝对下标，未找到返回-1
@@ -6433,15 +6427,17 @@ func (s *xlsxStreamSST) appendItem(encBuf []byte, it xlsxSharedStringItem) ([]by
 			}
 		}
 		if !s.diskMode {
-			hardLimit := s.maxMemBytes
-			if hardLimit <= 0 {
-				hardLimit = xlsxStreamSSMemLimitBytes * 2
-				if hardLimit <= 0 {
-					hardLimit = 128 * 1024 * 1024
+			if s.maxMemBytes >= 0 {
+				hardLimit := s.maxMemBytes
+				if hardLimit == 0 {
+					hardLimit = xlsxStreamSSMemLimitBytes * 2
+					if hardLimit <= 0 {
+						hardLimit = 128 * 1024 * 1024
+					}
 				}
-			}
-			if s.memBytes+est > hardLimit {
-				return encBuf, fmt.Errorf("%w: sharedStrings memory limit exceeded", ErrLimitExceeded)
+				if s.memBytes+est > hardLimit {
+					return encBuf, fmt.Errorf("%w: sharedStrings memory limit exceeded", ErrLimitExceeded)
+				}
 			}
 			s.items = append(s.items, it)
 			s.memBytes += est
@@ -6695,18 +6691,20 @@ func (b *xlsxStreamWriteSST) addWithPhonetic(s, phonetic string) int {
 			b.spillToDisk()
 		}
 		if !b.diskMode {
-			hardLimit := b.maxMemBytes
-			if hardLimit <= 0 {
-				hardLimit = xlsxStreamWriteSSMemLimitBytes * 4
-				if hardLimit <= 0 {
-					hardLimit = 64 * 1024 * 1024
+			if b.maxMemBytes >= 0 {
+				hardLimit := b.maxMemBytes
+				if hardLimit == 0 {
+					hardLimit = xlsxStreamWriteSSMemLimitBytes * 4
+					if hardLimit <= 0 {
+						hardLimit = 64 * 1024 * 1024
+					}
 				}
-			}
-			if b.memBytes+est > hardLimit {
-				if b.err == nil {
-					b.err = fmt.Errorf("%w: stream sharedStrings memory limit exceeded", ErrLimitExceeded)
+				if b.memBytes+est > hardLimit {
+					if b.err == nil {
+						b.err = fmt.Errorf("%w: stream sharedStrings memory limit exceeded", ErrLimitExceeded)
+					}
+					return b.baseOffset
 				}
-				return b.baseOffset
 			}
 			idx := b.uniqueCnt
 			b.uniqueCnt++
@@ -6802,18 +6800,20 @@ func (b *xlsxStreamWriteSST) addRichWithPhonetic(runs []CellRichRun, phonetic st
 			b.spillToDisk()
 		}
 		if !b.diskMode {
-			hardLimit := b.maxMemBytes
-			if hardLimit <= 0 {
-				hardLimit = xlsxStreamWriteSSMemLimitBytes * 4
-				if hardLimit <= 0 {
-					hardLimit = 64 * 1024 * 1024
+			if b.maxMemBytes >= 0 {
+				hardLimit := b.maxMemBytes
+				if hardLimit == 0 {
+					hardLimit = xlsxStreamWriteSSMemLimitBytes * 4
+					if hardLimit <= 0 {
+						hardLimit = 64 * 1024 * 1024
+					}
 				}
-			}
-			if b.memBytes+est > hardLimit {
-				if b.err == nil {
-					b.err = fmt.Errorf("%w: stream sharedStrings memory limit exceeded", ErrLimitExceeded)
+				if b.memBytes+est > hardLimit {
+					if b.err == nil {
+						b.err = fmt.Errorf("%w: stream sharedStrings memory limit exceeded", ErrLimitExceeded)
+					}
+					return b.baseOffset
 				}
-				return b.baseOffset
 			}
 			idx := b.uniqueCnt
 			b.uniqueCnt++
@@ -9156,6 +9156,12 @@ func (w *WorkbookStreamWriter) WriteSheet(sheet *Sheet) error {
 					FormulaType:        cell.FormulaType,
 					FormulaRef:         cell.FormulaRef,
 					FormulaSharedIndex: cell.FormulaSharedIndex,
+					DataTable2D:        cell.DataTable2D,
+					DataTableRow:       cell.DataTableRow,
+					DataTableR1:        cell.DataTableR1,
+					DataTableR2:        cell.DataTableR2,
+					DataTableDel1:      cell.DataTableDel1,
+					DataTableDel2:      cell.DataTableDel2,
 					DynamicArray:       cell.DynamicArray,
 					StyleID:            regStyle(cell.Style),
 					RichText:           xlsxCloneRichRuns(cell.RichText),
@@ -10004,7 +10010,7 @@ func (p *SheetStreamPatcher) mergeToWriter(dst io.Writer, finalActiveIdx int, ne
 				maxSharedSI = si
 			}
 		}
-		hasContent := cell.Value != nil || strings.TrimSpace(cell.Formula) != "" || strings.EqualFold(cell.FormulaType, "shared") || len(cell.RichText) > 0 || cell.StyleID > 0 || (cell.Image != nil && len(cell.Image.Data) > 0) || cell.DynamicArray || cell.IsCheckbox || cell.LinkURI != "" || cell.LinkLocation != "" || (p.inheritColStyles != nil && p.inheritColStyles[ci] > 0)
+		hasContent := cell.Value != nil || strings.TrimSpace(cell.Formula) != "" || strings.EqualFold(cell.FormulaType, "shared") || strings.EqualFold(cell.FormulaType, "dataTable") || len(cell.RichText) > 0 || cell.StyleID > 0 || (cell.Image != nil && len(cell.Image.Data) > 0) || cell.DynamicArray || cell.IsCheckbox || cell.LinkURI != "" || cell.LinkLocation != "" || (p.inheritColStyles != nil && p.inheritColStyles[ci] > 0)
 		if hasContent {
 			if minPatchCol < 0 || ci < minPatchCol {
 				minPatchCol = ci
@@ -12020,7 +12026,7 @@ func (s *SheetStreamWriter) appendStreamCellXMLRaw(buf []byte, row, col int, cel
 		s.hyperlinks = append(s.hyperlinks, hl)
 	}
 	formula := strings.TrimPrefix(strings.TrimSpace(cell.Formula), "=")
-	hasFormula := formula != "" || strings.EqualFold(cell.FormulaType, "shared")
+	hasFormula := formula != "" || strings.EqualFold(cell.FormulaType, "shared") || strings.EqualFold(cell.FormulaType, "dataTable")
 	styleID := cell.StyleID
 	if styleID < 0 || styleID > *maxStyleID {
 		styleID = 0
@@ -12139,6 +12145,44 @@ func (s *SheetStreamWriter) appendStreamCellXMLRaw(buf []byte, row, col int, cel
 			buf = append(buf, '>')
 			buf = xlsxAppendXStringXML(buf, xlsxNormalizeExcelFormulaForWrite(formula))
 			buf = append(buf, `</f>`...)
+			return
+		}
+		if strings.EqualFold(fType, "dataTable") {
+			buf = append(buf, `<f t="dataTable"`...)
+			if cell.DataTable2D {
+				buf = append(buf, ` dt2D="1"`...)
+			}
+			if cell.DataTableRow {
+				buf = append(buf, ` dtr="1"`...)
+			}
+			if cell.DataTableDel1 {
+				buf = append(buf, ` del1="1"`...)
+			}
+			if cell.DataTableDel2 {
+				buf = append(buf, ` del2="1"`...)
+			}
+			if cell.DataTableR1 != "" {
+				buf = append(buf, ` r1="`...)
+				buf = appendXMLEscaped(buf, cell.DataTableR1)
+				buf = append(buf, '"')
+			}
+			if cell.DataTableR2 != "" {
+				buf = append(buf, ` r2="`...)
+				buf = appendXMLEscaped(buf, cell.DataTableR2)
+				buf = append(buf, '"')
+			}
+			if fRef != "" {
+				buf = append(buf, ` ref="`...)
+				buf = appendXMLEscaped(buf, fRef)
+				buf = append(buf, '"')
+			}
+			if formula != "" {
+				buf = append(buf, '>')
+				buf = xlsxAppendXStringXML(buf, xlsxNormalizeExcelFormulaForWrite(formula))
+				buf = append(buf, `</f>`...)
+			} else {
+				buf = append(buf, `/>`...)
+			}
 			return
 		}
 		buf = append(buf, `<f`...)
@@ -14156,7 +14200,7 @@ func (sr *SheetRowReader) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 						vmIdx = int(vv)
 					}
 				}
-				var rawVal, formula, fType, fRef, inlineStr, inlinePhonetic string
+				var rawVal, formula, fType, fRef, fR1, fR2, inlineStr, inlinePhonetic string
 				var rawInt int64
 				var rawFloat float64
 				hasRawInt := false
@@ -14164,6 +14208,7 @@ func (sr *SheetRowReader) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 				rawBool := false
 				var inlineRuns []CellRichRun
 				fSI := -1
+				fDT2D, fDTR, fDel1, fDel2 := false, false, false, false
 				hasFormulaTag := false
 				hasCachedVal := false
 				if ev == xmlStart {
@@ -14228,10 +14273,24 @@ func (sr *SheetRowReader) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 												if siV, ok := parseIntBytes(fAttrs[i].value); ok && siV >= 0 {
 													fSI = int(siV)
 												}
+											} else if an[0] == 'r' && an[1] == '1' {
+												fR1 = decodeXMLText(fAttrs[i].value)
+											} else if an[0] == 'r' && an[1] == '2' {
+												fR2 = decodeXMLText(fAttrs[i].value)
 											}
 										case 3:
 											if an[0] == 'r' && an[1] == 'e' && an[2] == 'f' {
 												fRef = decodeXMLText(fAttrs[i].value)
+											} else if an[0] == 'd' && an[1] == 't' && an[2] == 'r' {
+												fDTR = xlsxParseBoolBytes(fAttrs[i].value)
+											}
+										case 4:
+											if an[0] == 'd' && an[1] == 't' && an[2] == '2' && an[3] == 'D' {
+												fDT2D = xlsxParseBoolBytes(fAttrs[i].value)
+											} else if an[0] == 'd' && an[1] == 'e' && an[2] == 'l' && an[3] == '1' {
+												fDel1 = xlsxParseBoolBytes(fAttrs[i].value)
+											} else if an[0] == 'd' && an[1] == 'e' && an[2] == 'l' && an[3] == '2' {
+												fDel2 = xlsxParseBoolBytes(fAttrs[i].value)
 											}
 										}
 									}
@@ -14299,6 +14358,12 @@ func (sr *SheetRowReader) parseStreamRowCells(rowIdx, rowStyleIdx int) error {
 				cell.FormulaType = fType
 				cell.FormulaRef = fRef
 				cell.FormulaSharedIndex = fSI
+				cell.DataTable2D = fDT2D
+				cell.DataTableRow = fDTR
+				cell.DataTableR1 = fR1
+				cell.DataTableR2 = fR2
+				cell.DataTableDel1 = fDel1
+				cell.DataTableDel2 = fDel2
 				cell.hasCachedValue = hasCachedVal
 				if cmIdx > 0 {
 					if !sr.metaLoaded && sr.xp != nil {
@@ -15158,7 +15223,15 @@ func (sr *SheetRowReader) parseFastRowCells(rowIdx, rowStyleIdx int, inner []byt
 			if end < 0 {
 				return 0, false
 			}
-			if bytes.IndexByte(body[p+1:end], ':') >= 0 {
+			nameStart := p + 1
+			if nameStart < end && body[nameStart] == '/' {
+				nameStart++
+			}
+			nameEnd := nameStart
+			for nameEnd < end && !isXMLSpace(body[nameEnd]) && body[nameEnd] != '/' {
+				nameEnd++
+			}
+			if bytes.IndexByte(body[nameStart:nameEnd], ':') >= 0 {
 				return 0, false
 			}
 			p = end + 1
@@ -15344,7 +15417,7 @@ func (sr *SheetRowReader) parseFastRowCells(rowIdx, rowStyleIdx int, inner []byt
 				vmIdx = int(vv)
 			}
 		}
-		var rawVal, formula, fType, fRef, inlineStr string
+		var rawVal, formula, fType, fRef, fR1, fR2, inlineStr string
 		var rawBytes, formulaBytes []byte
 		var rawInt int64
 		var rawFloat float64
@@ -15352,6 +15425,7 @@ func (sr *SheetRowReader) parseFastRowCells(rowIdx, rowStyleIdx int, inner []byt
 		hasRawFloat := false
 		rawBool := false
 		fSI := -1
+		fDT2D, fDTR, fDel1, fDel2 := false, false, false, false
 		hasFormulaTag := false
 		hasCachedVal := false
 		if cSelfClose {
@@ -15520,10 +15594,24 @@ func (sr *SheetRowReader) parseFastRowCells(rowIdx, rowStyleIdx int, inner []byt
 									if siV, ok := parseIntBytes(fval); ok && siV >= 0 {
 										fSI = int(siV)
 									}
+								} else if fan[0] == 'r' && fan[1] == '1' {
+									fR1 = decodeXMLText(fval)
+								} else if fan[0] == 'r' && fan[1] == '2' {
+									fR2 = decodeXMLText(fval)
 								}
 							case 3:
 								if fan[0] == 'r' && fan[1] == 'e' && fan[2] == 'f' {
 									fRef = decodeXMLText(fval)
+								} else if fan[0] == 'd' && fan[1] == 't' && fan[2] == 'r' {
+									fDTR = xlsxParseBoolBytes(fval)
+								}
+							case 4:
+								if fan[0] == 'd' && fan[1] == 't' && fan[2] == '2' && fan[3] == 'D' {
+									fDT2D = xlsxParseBoolBytes(fval)
+								} else if fan[0] == 'd' && fan[1] == 'e' && fan[2] == 'l' && fan[3] == '1' {
+									fDel1 = xlsxParseBoolBytes(fval)
+								} else if fan[0] == 'd' && fan[1] == 'e' && fan[2] == 'l' && fan[3] == '2' {
+									fDel2 = xlsxParseBoolBytes(fval)
 								}
 							}
 						}
@@ -15617,6 +15705,12 @@ func (sr *SheetRowReader) parseFastRowCells(rowIdx, rowStyleIdx int, inner []byt
 		cell.FormulaType = fType
 		cell.FormulaRef = fRef
 		cell.FormulaSharedIndex = fSI
+		cell.DataTable2D = fDT2D
+		cell.DataTableRow = fDTR
+		cell.DataTableR1 = fR1
+		cell.DataTableR2 = fR2
+		cell.DataTableDel1 = fDel1
+		cell.DataTableDel2 = fDel2
 		cell.hasCachedValue = hasCachedVal
 		if cmIdx > 0 {
 			if !sr.metaLoaded && sr.xp != nil {

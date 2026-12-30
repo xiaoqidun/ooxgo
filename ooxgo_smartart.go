@@ -449,7 +449,7 @@ type smartArtTextMatch struct {
 	val   string
 }
 
-// smartArtStyleContext 汇聚配色方案、QuickStyle、文档主题与节点modelId追溯状态供所有降级布局共享
+// smartArtStyleContext 汇聚配色方案、QuickStyle、文档主题、限额控制与节点modelId追溯状态供所有降级布局共享
 type smartArtStyleContext struct {
 	colors       *smartArtColorTheme
 	quickStyle   *smartArtQuickStyle
@@ -457,6 +457,7 @@ type smartArtStyleContext struct {
 	clrMap       map[string]string
 	palette      []gfxgo.Color
 	elemModelIDs map[int]string
+	limits       *smartArtLimits
 }
 
 // dgmLayoutDef 表示完整解析后的<dgm:layoutDef>通用DiagramML布局定义树
@@ -616,6 +617,7 @@ type dgmEngineState struct {
 type smartArtLimits struct {
 	maxTotalBoxes    int
 	maxDepth         int
+	mceMaxDepth      int
 	maxAxisResults   int
 	warn             WarningFunc
 	part             string
@@ -645,6 +647,16 @@ func smartArtPreprocessMCE(data []byte, pkg *opcPackage) ([]byte, error) {
 	return preprocessMCEXML(data)
 }
 
+// smartArtPreprocessMCEWithLimits 按smartArtLimits中的MCE深度限额对SmartArt XML字节执行MCE预处理
+// 入参: data 原始XML字节, lim SmartArt限额控制对象（可为nil）
+// 返回: []byte 预处理后XML字节, error MCE校验或深度超限错误
+func smartArtPreprocessMCEWithLimits(data []byte, lim *smartArtLimits) ([]byte, error) {
+	if lim != nil && lim.mceMaxDepth != 0 {
+		return preprocessMCEXML(data, mceWithMaxDepth(lim.mceMaxDepth))
+	}
+	return preprocessMCEXML(data)
+}
+
 // resolveSmartArtLimits 根据OPC包ContainerLimits与诊断回调构造SmartArt限额控制对象（MaxDepth<0或MaxPartBytes<0时放开对应保护）
 // 入参: pkg OPC文档包（可为nil）, fonts 字体目录（可为nil）, part 关联部件路径
 // 返回: *smartArtLimits SmartArt限额控制对象
@@ -654,6 +666,9 @@ func resolveSmartArtLimits(pkg *opcPackage, fonts *fontCatalog, part string) *sm
 		maxDepth:       resolveOPCDepthLimit(pkg, smartArtMaxDepth),
 		maxAxisResults: dgmMaxAxisResults,
 		part:           part,
+	}
+	if pkg != nil {
+		lim.mceMaxDepth = pkg.maxDepth
 	}
 	if pkg != nil && pkg.warning != nil {
 		lim.warn = pkg.warning
@@ -952,7 +967,7 @@ func renderSmartArtDrawingXMLWithResolverLimits(data []byte, resolveBlip func(ri
 		return nil
 	}
 	if !preprocessed {
-		p, err := preprocessMCEXML(data)
+		p, err := smartArtPreprocessMCEWithLimits(data, lim)
 		if err != nil {
 			smartArtEmitWarning(nil, fonts, "parse", "smartArtMCEFailed", "", err.Error())
 			return nil
@@ -1333,6 +1348,13 @@ func remapSmartArtImageRelIDs(rawXML []byte, idMap map[string]string) []byte {
 // 入参: parts 自包含SmartArt资源包指针, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, bounds 目标绘制区域
 // 返回: []SceneElement 渲染后的场景元素切片
 func renderSmartArtPartsToSceneElements(parts *SmartArtParts, theme *themeData, clrMap map[string]string, fonts *fontCatalog, bounds gfxgo.Rect) []SceneElement {
+	return renderSmartArtPartsToSceneElementsWithLimits(parts, theme, clrMap, fonts, bounds, resolveSmartArtLimits(nil, fonts, ""))
+}
+
+// renderSmartArtPartsToSceneElementsWithLimits 在给定SmartArt限额与MCE深度下将自包含SmartArtParts渲染为场景元素序列
+// 入参: parts 自包含SmartArt资源包指针, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, bounds 目标绘制区域, lim SmartArt限额控制对象
+// 返回: []SceneElement 渲染后的场景元素切片
+func renderSmartArtPartsToSceneElementsWithLimits(parts *SmartArtParts, theme *themeData, clrMap map[string]string, fonts *fontCatalog, bounds gfxgo.Rect, lim *smartArtLimits) []SceneElement {
 	if parts == nil || bounds.Width() <= 0 || bounds.Height() <= 0 {
 		return nil
 	}
@@ -1358,19 +1380,19 @@ func renderSmartArtPartsToSceneElements(parts *SmartArtParts, theme *themeData, 
 		}
 	}
 	if len(parts.DrawingXML) > 0 {
-		if elems := renderSmartArtDrawingXMLWithResolver(parts.DrawingXML, resolveBlip, th, clrMap, fonts, bounds); len(elems) > 0 {
+		if elems := renderSmartArtDrawingXMLWithResolverLimits(parts.DrawingXML, resolveBlip, th, clrMap, fonts, bounds, lim, false); len(elems) > 0 {
 			return elems
 		}
 	}
 	if len(parts.DataXML) > 0 {
-		dataP, derr := preprocessMCEXML(parts.DataXML)
+		dataP, derr := smartArtPreprocessMCEWithLimits(parts.DataXML, lim)
 		if derr != nil {
 			smartArtEmitWarning(nil, fonts, "parse", "smartArtMCEFailed", "", derr.Error())
 			return nil
 		}
 		var layoutP, colorP, quickP []byte
 		if len(parts.LayoutXML) > 0 {
-			p, lerr := preprocessMCEXML(parts.LayoutXML)
+			p, lerr := smartArtPreprocessMCEWithLimits(parts.LayoutXML, lim)
 			if lerr != nil {
 				smartArtEmitWarning(nil, fonts, "parse", "smartArtMCEFailed", "", lerr.Error())
 				return nil
@@ -1378,7 +1400,7 @@ func renderSmartArtPartsToSceneElements(parts *SmartArtParts, theme *themeData, 
 			layoutP = p
 		}
 		if len(parts.ColorXML) > 0 {
-			p, cerr := preprocessMCEXML(parts.ColorXML)
+			p, cerr := smartArtPreprocessMCEWithLimits(parts.ColorXML, lim)
 			if cerr != nil {
 				smartArtEmitWarning(nil, fonts, "parse", "smartArtMCEFailed", "", cerr.Error())
 				return nil
@@ -1386,14 +1408,14 @@ func renderSmartArtPartsToSceneElements(parts *SmartArtParts, theme *themeData, 
 			colorP = p
 		}
 		if len(parts.QuickStyleXML) > 0 {
-			p, qerr := preprocessMCEXML(parts.QuickStyleXML)
+			p, qerr := smartArtPreprocessMCEWithLimits(parts.QuickStyleXML, lim)
 			if qerr != nil {
 				smartArtEmitWarning(nil, fonts, "parse", "smartArtMCEFailed", "", qerr.Error())
 				return nil
 			}
 			quickP = p
 		}
-		return renderSmartArtDataFallbackStyledPreprocessed(dataP, layoutP, colorP, quickP, th, clrMap, fonts, bounds, resolveBlip, nil, resolveSmartArtLimits(nil, fonts, ""))
+		return renderSmartArtDataFallbackStyledPreprocessed(dataP, layoutP, colorP, quickP, th, clrMap, fonts, bounds, resolveBlip, nil, lim)
 	}
 	return nil
 }
@@ -4282,17 +4304,24 @@ func smartArtImageFormatFromPath(p string, data []byte) string {
 // 入参: dataXML 数据模型XML字节, layoutXML 布局定义XML字节, colorXML 配色定义XML字节, quickStyleXML 快速样式XML字节, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, bounds 目标绘制区域, resolveBlip 图片关系ID解析回调, elemModelIDs 可选的场景图元索引到逻辑节点modelId映射输出
 // 返回: []SceneElement 降级排版生成的场景元素切片
 func renderSmartArtDataFallbackStyled(dataXML, layoutXML, colorXML, quickStyleXML []byte, theme *themeData, clrMap map[string]string, fonts *fontCatalog, bounds gfxgo.Rect, resolveBlip func(string) ([]byte, string, bool), elemModelIDs map[int]string) []SceneElement {
+	return renderSmartArtDataFallbackStyledWithLimits(dataXML, layoutXML, colorXML, quickStyleXML, theme, clrMap, fonts, bounds, resolveBlip, elemModelIDs, resolveSmartArtLimits(nil, fonts, ""))
+}
+
+// renderSmartArtDataFallbackStyledWithLimits 在给定SmartArt限额与MCE深度下执行四部件MCE预处理与拓扑矢量排版
+// 入参: dataXML 数据模型XML字节, layoutXML 布局定义XML字节, colorXML 配色定义XML字节, quickStyleXML 快速样式XML字节, theme 文档主题数据, clrMap 颜色映射表, fonts 字体目录, bounds 目标绘制区域, resolveBlip 图片关系ID解析回调, elemModelIDs 可选的场景图元索引到逻辑节点modelId映射输出, lim SmartArt限额控制对象
+// 返回: []SceneElement 降级排版生成的场景元素切片
+func renderSmartArtDataFallbackStyledWithLimits(dataXML, layoutXML, colorXML, quickStyleXML []byte, theme *themeData, clrMap map[string]string, fonts *fontCatalog, bounds gfxgo.Rect, resolveBlip func(string) ([]byte, string, bool), elemModelIDs map[int]string, lim *smartArtLimits) []SceneElement {
 	if len(dataXML) == 0 || bounds.Width() <= 0 || bounds.Height() <= 0 {
 		return nil
 	}
-	dataP, derr := preprocessMCEXML(dataXML)
+	dataP, derr := smartArtPreprocessMCEWithLimits(dataXML, lim)
 	if derr != nil {
 		smartArtEmitWarning(nil, fonts, "parse", "smartArtMCEFailed", "", derr.Error())
 		return nil
 	}
 	var layoutP, colorP, quickP []byte
 	if len(layoutXML) > 0 {
-		p, lerr := preprocessMCEXML(layoutXML)
+		p, lerr := smartArtPreprocessMCEWithLimits(layoutXML, lim)
 		if lerr != nil {
 			smartArtEmitWarning(nil, fonts, "parse", "smartArtMCEFailed", "", lerr.Error())
 			return nil
@@ -4300,7 +4329,7 @@ func renderSmartArtDataFallbackStyled(dataXML, layoutXML, colorXML, quickStyleXM
 		layoutP = p
 	}
 	if len(colorXML) > 0 {
-		p, cerr := preprocessMCEXML(colorXML)
+		p, cerr := smartArtPreprocessMCEWithLimits(colorXML, lim)
 		if cerr != nil {
 			smartArtEmitWarning(nil, fonts, "parse", "smartArtMCEFailed", "", cerr.Error())
 			return nil
@@ -4308,14 +4337,14 @@ func renderSmartArtDataFallbackStyled(dataXML, layoutXML, colorXML, quickStyleXM
 		colorP = p
 	}
 	if len(quickStyleXML) > 0 {
-		p, qerr := preprocessMCEXML(quickStyleXML)
+		p, qerr := smartArtPreprocessMCEWithLimits(quickStyleXML, lim)
 		if qerr != nil {
 			smartArtEmitWarning(nil, fonts, "parse", "smartArtMCEFailed", "", qerr.Error())
 			return nil
 		}
 		quickP = p
 	}
-	return renderSmartArtDataFallbackStyledPreprocessed(dataP, layoutP, colorP, quickP, theme, clrMap, fonts, bounds, resolveBlip, elemModelIDs, resolveSmartArtLimits(nil, fonts, ""))
+	return renderSmartArtDataFallbackStyledPreprocessed(dataP, layoutP, colorP, quickP, theme, clrMap, fonts, bounds, resolveBlip, elemModelIDs, lim)
 }
 
 // renderSmartArtDataFallbackStyledPreprocessed 在给定限额下基于已完成MCE预处理的四类SmartArt部件执行拓扑矢量排版
@@ -4343,8 +4372,9 @@ func renderSmartArtDataFallbackStyledPreprocessed(dataXML, layoutXML, colorXML, 
 		clrMap:       clrMap,
 		palette:      palette,
 		elemModelIDs: elemModelIDs,
+		limits:       lim,
 	}
-	if layoutDef := parseSmartArtLayoutDefPreprocessed(layoutXML); layoutDef != nil && dgmLayoutNodeHasExecutableAlg(layoutDef.root) {
+	if layoutDef := parseSmartArtLayoutDefPreprocessedWithLimits(layoutXML, lim); layoutDef != nil && dgmLayoutNodeHasExecutableAlgWithLimits(layoutDef.root, lim) {
 		if elems := renderSmartArtLayoutDefWithLimits(layoutDef, roots, ctx, th, fonts, bounds, resolveBlip, lim); len(elems) > 0 {
 			return elems
 		}
@@ -5354,7 +5384,14 @@ func smartArtSplitHierarchyChildren(n *smartArtDataNode) ([]*smartArtDataNode, [
 // 入参: n 逻辑数据节点指针, visited 已访问节点集合, memo 节点叶子宽度缓存表, depth 当前递归深度
 // 返回: int 叶子宽度单位数，最小为1
 func smartArtHierarchyLeafCountMemo(n *smartArtDataNode, visited map[*smartArtDataNode]bool, memo map[*smartArtDataNode]int, depth int) int {
-	if n == nil || depth >= smartArtMaxDepth {
+	return smartArtHierarchyLeafCountMemoWithLimits(n, visited, memo, depth, nil)
+}
+
+// smartArtHierarchyLeafCountMemoWithLimits 在给定SmartArt限额与记忆化缓存表保护下统计子树主干叶子宽度单位数
+// 入参: n 逻辑数据节点指针, visited 已访问节点集合, memo 节点叶子宽度缓存表, depth 当前递归深度, lim SmartArt限额控制对象
+// 返回: int 叶子宽度单位数，最小为1
+func smartArtHierarchyLeafCountMemoWithLimits(n *smartArtDataNode, visited map[*smartArtDataNode]bool, memo map[*smartArtDataNode]int, depth int, lim *smartArtLimits) int {
+	if n == nil || smartArtLimitsDepthExceeded(lim, depth) {
 		return 1
 	}
 	if memo != nil {
@@ -5378,7 +5415,7 @@ func smartArtHierarchyLeafCountMemo(n *smartArtDataNode, visited map[*smartArtDa
 		if ch == nil || visited[ch] {
 			continue
 		}
-		sum += smartArtHierarchyLeafCountMemo(ch, visited, memo, depth+1)
+		sum += smartArtHierarchyLeafCountMemoWithLimits(ch, visited, memo, depth+1, lim)
 	}
 	if sum < 1 {
 		sum = 1
@@ -5396,12 +5433,16 @@ func layoutSmartArtHierarchy(roots []*smartArtDataNode, ctx *smartArtStyleContex
 	if len(roots) == 0 {
 		return nil
 	}
+	var lim *smartArtLimits
+	if ctx != nil {
+		lim = ctx.limits
+	}
 	maxDepth := 0
 	asstRowsAtDepth := make(map[int]int)
 	visitedMeasure := make(map[*smartArtDataNode]bool)
 	var measureTree func(n *smartArtDataNode, d int)
 	measureTree = func(n *smartArtDataNode, d int) {
-		if n == nil || d >= smartArtMaxDepth || visitedMeasure[n] {
+		if n == nil || smartArtLimitsDepthExceeded(lim, d) || visitedMeasure[n] {
 			return
 		}
 		visitedMeasure[n] = true
@@ -5435,7 +5476,7 @@ func layoutSmartArtHierarchy(roots []*smartArtDataNode, ctx *smartArtStyleContex
 		}
 		measureTree(r, 0)
 		if !visitedLeaves[r] {
-			totalLeaves += smartArtHierarchyLeafCountMemo(r, visitedLeaves, leafMemo, 0)
+			totalLeaves += smartArtHierarchyLeafCountMemoWithLimits(r, visitedLeaves, leafMemo, 0, lim)
 		}
 	}
 	getLeafW := func(n *smartArtDataNode) int {
@@ -5505,7 +5546,7 @@ func layoutSmartArtHierarchy(roots []*smartArtDataNode, ctx *smartArtStyleContex
 	visitedDraw := make(map[*smartArtDataNode]bool)
 	var drawTree func(n *smartArtDataNode, depth int, x0, x1 float64) gfxgo.Rect
 	drawTree = func(n *smartArtDataNode, depth int, x0, x1 float64) gfxgo.Rect {
-		if n == nil || depth >= smartArtMaxDepth || depth > maxDepth || visitedDraw[n] {
+		if n == nil || smartArtLimitsDepthExceeded(lim, depth) || depth > maxDepth || visitedDraw[n] {
 			return gfxgo.Rect{}
 		}
 		visitedDraw[n] = true
@@ -5668,12 +5709,16 @@ func layoutSmartArtHorizHierarchy(roots []*smartArtDataNode, ctx *smartArtStyleC
 	if len(roots) == 0 {
 		return nil
 	}
+	var lim *smartArtLimits
+	if ctx != nil {
+		lim = ctx.limits
+	}
 	maxDepth := 0
 	leafCounts := make(map[*smartArtDataNode]int)
 	visitedCount := make(map[*smartArtDataNode]bool)
 	var countLeaves func(n *smartArtDataNode, d int) int
 	countLeaves = func(n *smartArtDataNode, d int) int {
-		if n == nil || d >= smartArtMaxDepth {
+		if n == nil || smartArtLimitsDepthExceeded(lim, d) {
 			return 0
 		}
 		if w, ok := leafCounts[n]; ok {
@@ -5722,7 +5767,7 @@ func layoutSmartArtHorizHierarchy(roots []*smartArtDataNode, ctx *smartArtStyleC
 	visitedDraw := make(map[*smartArtDataNode]bool)
 	var drawNode func(n *smartArtDataNode, depth int, y0, y1 float64) gfxgo.Rect
 	drawNode = func(n *smartArtDataNode, depth int, y0, y1 float64) gfxgo.Rect {
-		if n == nil || depth >= smartArtMaxDepth || depth > maxDepth || visitedDraw[n] {
+		if n == nil || smartArtLimitsDepthExceeded(lim, depth) || depth > maxDepth || visitedDraw[n] {
 			return gfxgo.Rect{}
 		}
 		visitedDraw[n] = true
@@ -5866,10 +5911,14 @@ func layoutSmartArtHangingOrgChart(roots []*smartArtDataNode, ctx *smartArtStyle
 			}
 		}
 	}
+	var lim *smartArtLimits
+	if ctx != nil {
+		lim = ctx.limits
+	}
 	subRowMemo := make(map[*smartArtDataNode]int)
 	var countSubRows func(n *smartArtDataNode, d int) int
 	countSubRows = func(n *smartArtDataNode, d int) int {
-		if n == nil || d >= smartArtMaxDepth {
+		if n == nil || smartArtLimitsDepthExceeded(lim, d) {
 			return 0
 		}
 		if v, ok := subRowMemo[n]; ok {
@@ -6013,7 +6062,7 @@ func layoutSmartArtHangingOrgChart(roots []*smartArtDataNode, ctx *smartArtStyle
 			rowCursor := 1
 			var drawHanging func(parentRect gfxgo.Rect, children []*smartArtDataNode, depth int)
 			drawHanging = func(parentRect gfxgo.Rect, children []*smartArtDataNode, depth int) {
-				if len(children) == 0 || depth >= smartArtMaxDepth {
+				if len(children) == 0 || smartArtLimitsDepthExceeded(lim, depth) {
 					return
 				}
 				step := math.Min(10.0, colW*0.12)
@@ -7735,6 +7784,13 @@ func parseSmartArtLayoutDef(layoutXML []byte) *dgmLayoutDef {
 // 入参: layoutXML 已预处理的布局定义XML字节
 // 返回: *dgmLayoutDef 解析出的布局定义树，无效或缺少layoutNode时返回nil
 func parseSmartArtLayoutDefPreprocessed(layoutXML []byte) *dgmLayoutDef {
+	return parseSmartArtLayoutDefPreprocessedWithLimits(layoutXML, nil)
+}
+
+// parseSmartArtLayoutDefPreprocessedWithLimits 按给定SmartArt限额解析已完成MCE预处理的diagrams/layoutN.xml布局定义树
+// 入参: layoutXML 已预处理的布局定义XML字节, lim SmartArt限额控制对象
+// 返回: *dgmLayoutDef 解析出的布局定义树，无效或缺少layoutNode时返回nil
+func parseSmartArtLayoutDefPreprocessedWithLimits(layoutXML []byte, lim *smartArtLimits) *dgmLayoutDef {
 	if len(layoutXML) == 0 {
 		return nil
 	}
@@ -7761,7 +7817,7 @@ func parseSmartArtLayoutDefPreprocessed(layoutXML []byte) *dgmLayoutDef {
 							}
 						case "layoutNode":
 							if def.root == nil {
-								def.root = scanDGMLayoutNode(sc, 0)
+								def.root = scanDGMLayoutNodeWithLimits(sc, 0, lim)
 								continue
 							}
 						}
@@ -7773,23 +7829,23 @@ func parseSmartArtLayoutDefPreprocessed(layoutXML []byte) *dgmLayoutDef {
 					depth--
 				}
 			}
-			dgmIndexNamedForEach(def)
+			dgmIndexNamedForEachWithLimits(def, lim)
 			return def
 		}
 	}
 	return nil
 }
 
-// dgmIndexNamedForEach 递归索引layoutDef内全部具名forEach节点以支持<dgm:forEach ref="..."/>复用与递归
-// 入参: def 布局定义树指针
-func dgmIndexNamedForEach(def *dgmLayoutDef) {
+// dgmIndexNamedForEachWithLimits 按给定限额递归索引layoutDef内全部具名forEach节点以支持<dgm:forEach ref="..."/>复用与递归
+// 入参: def 布局定义树指针, lim SmartArt限额控制对象
+func dgmIndexNamedForEachWithLimits(def *dgmLayoutDef, lim *smartArtLimits) {
 	if def == nil || def.root == nil {
 		return
 	}
 	def.forEachByName = make(map[string]*dgmForEach)
 	var walkItems func(items []dgmLayoutItem, depth int)
 	walkItems = func(items []dgmLayoutItem, depth int) {
-		if depth >= smartArtMaxDepth {
+		if smartArtLimitsDepthExceeded(lim, depth) {
 			return
 		}
 		for _, it := range items {
@@ -7822,11 +7878,11 @@ func dgmIndexNamedForEach(def *dgmLayoutDef) {
 	walkItems(def.root.items, 0)
 }
 
-// scanDGMLayoutNode 递归解析<dgm:layoutNode>的算法、参数、形状、变量、呈现绑定、约束、规则与有序子项
-// 入参: sc XML流式扫描器, nestDepth 当前嵌套深度
+// scanDGMLayoutNodeWithLimits 按给定限额递归解析<dgm:layoutNode>的算法、参数、形状、变量、呈现绑定、约束、规则与有序子项
+// 入参: sc XML流式扫描器, nestDepth 当前嵌套深度, lim SmartArt限额控制对象
 // 返回: *dgmLayoutNode 解析出的布局树节点
-func scanDGMLayoutNode(sc *xmlScanner, nestDepth int) *dgmLayoutNode {
-	if nestDepth >= smartArtMaxDepth {
+func scanDGMLayoutNodeWithLimits(sc *xmlScanner, nestDepth int, lim *smartArtLimits) *dgmLayoutNode {
+	if smartArtLimitsDepthExceeded(lim, nestDepth) {
 		if sc.kind == xmlStart {
 			sc.skipElement()
 		}
@@ -8022,35 +8078,35 @@ func scanDGMLayoutNode(sc *xmlScanner, nestDepth int) *dgmLayoutNode {
 						continue
 					}
 				case "layoutNode":
-					if nestDepth+1 >= smartArtMaxDepth {
+					if smartArtLimitsDepthExceeded(lim, nestDepth+1) {
 						if sc.kind == xmlStart {
 							sc.skipElement()
 						}
 						continue
 					}
-					if ch := scanDGMLayoutNode(sc, nestDepth+1); ch != nil {
+					if ch := scanDGMLayoutNodeWithLimits(sc, nestDepth+1, lim); ch != nil {
 						nd.items = append(nd.items, dgmLayoutItem{kind: "layoutNode", node: ch})
 					}
 					continue
 				case "forEach":
-					if nestDepth+1 >= smartArtMaxDepth {
+					if smartArtLimitsDepthExceeded(lim, nestDepth+1) {
 						if sc.kind == xmlStart {
 							sc.skipElement()
 						}
 						continue
 					}
-					if ch := scanDGMForEach(sc, nestDepth+1); ch != nil {
+					if ch := scanDGMForEachWithLimits(sc, nestDepth+1, lim); ch != nil {
 						nd.items = append(nd.items, dgmLayoutItem{kind: "forEach", forEach: ch})
 					}
 					continue
 				case "choose":
-					if nestDepth+1 >= smartArtMaxDepth {
+					if smartArtLimitsDepthExceeded(lim, nestDepth+1) {
 						if sc.kind == xmlStart {
 							sc.skipElement()
 						}
 						continue
 					}
-					if ch := scanDGMChoose(sc, nestDepth+1); ch != nil {
+					if ch := scanDGMChooseWithLimits(sc, nestDepth+1, lim); ch != nil {
 						nd.items = append(nd.items, dgmLayoutItem{kind: "choose", choose: ch})
 					}
 					continue
@@ -8066,11 +8122,11 @@ func scanDGMLayoutNode(sc *xmlScanner, nestDepth int) *dgmLayoutNode {
 	return nd
 }
 
-// scanDGMForEach 解析<dgm:forEach>轴遍历属性及其内部有序子指令
-// 入参: sc XML流式扫描器, nestDepth 当前嵌套深度
+// scanDGMForEachWithLimits 按给定限额解析<dgm:forEach>轴遍历属性及其内部有序子指令
+// 入参: sc XML流式扫描器, nestDepth 当前嵌套深度, lim SmartArt限额控制对象
 // 返回: *dgmForEach 解析出的遍历指令
-func scanDGMForEach(sc *xmlScanner, nestDepth int) *dgmForEach {
-	if nestDepth >= smartArtMaxDepth {
+func scanDGMForEachWithLimits(sc *xmlScanner, nestDepth int, lim *smartArtLimits) *dgmForEach {
+	if smartArtLimitsDepthExceeded(lim, nestDepth) {
 		if sc.kind == xmlStart {
 			sc.skipElement()
 		}
@@ -8096,35 +8152,35 @@ func scanDGMForEach(sc *xmlScanner, nestDepth int) *dgmForEach {
 			if depth == 1 {
 				switch string(sc.local) {
 				case "layoutNode":
-					if nestDepth+1 >= smartArtMaxDepth {
+					if smartArtLimitsDepthExceeded(lim, nestDepth+1) {
 						if sc.kind == xmlStart {
 							sc.skipElement()
 						}
 						continue
 					}
-					if ch := scanDGMLayoutNode(sc, nestDepth+1); ch != nil {
+					if ch := scanDGMLayoutNodeWithLimits(sc, nestDepth+1, lim); ch != nil {
 						fe.items = append(fe.items, dgmLayoutItem{kind: "layoutNode", node: ch})
 					}
 					continue
 				case "forEach":
-					if nestDepth+1 >= smartArtMaxDepth {
+					if smartArtLimitsDepthExceeded(lim, nestDepth+1) {
 						if sc.kind == xmlStart {
 							sc.skipElement()
 						}
 						continue
 					}
-					if ch := scanDGMForEach(sc, nestDepth+1); ch != nil {
+					if ch := scanDGMForEachWithLimits(sc, nestDepth+1, lim); ch != nil {
 						fe.items = append(fe.items, dgmLayoutItem{kind: "forEach", forEach: ch})
 					}
 					continue
 				case "choose":
-					if nestDepth+1 >= smartArtMaxDepth {
+					if smartArtLimitsDepthExceeded(lim, nestDepth+1) {
 						if sc.kind == xmlStart {
 							sc.skipElement()
 						}
 						continue
 					}
-					if ch := scanDGMChoose(sc, nestDepth+1); ch != nil {
+					if ch := scanDGMChooseWithLimits(sc, nestDepth+1, lim); ch != nil {
 						fe.items = append(fe.items, dgmLayoutItem{kind: "choose", choose: ch})
 					}
 					continue
@@ -8140,11 +8196,11 @@ func scanDGMForEach(sc *xmlScanner, nestDepth int) *dgmForEach {
 	return fe
 }
 
-// scanDGMChoose 解析<dgm:choose>内的全部<dgm:if>与<dgm:else>条件分支
-// 入参: sc XML流式扫描器, nestDepth 当前嵌套深度
+// scanDGMChooseWithLimits 按给定限额解析<dgm:choose>内的全部<dgm:if>与<dgm:else>条件分支
+// 入参: sc XML流式扫描器, nestDepth 当前嵌套深度, lim SmartArt限额控制对象
 // 返回: *dgmChoose 解析出的条件选择指令
-func scanDGMChoose(sc *xmlScanner, nestDepth int) *dgmChoose {
-	if nestDepth >= smartArtMaxDepth {
+func scanDGMChooseWithLimits(sc *xmlScanner, nestDepth int, lim *smartArtLimits) *dgmChoose {
+	if smartArtLimitsDepthExceeded(lim, nestDepth) {
 		if sc.kind == xmlStart {
 			sc.skipElement()
 		}
@@ -8160,25 +8216,25 @@ func scanDGMChoose(sc *xmlScanner, nestDepth int) *dgmChoose {
 		case xmlStart, xmlSelfClose:
 			if depth == 1 {
 				if sc.isLocal("if") {
-					if nestDepth+1 >= smartArtMaxDepth {
+					if smartArtLimitsDepthExceeded(lim, nestDepth+1) {
 						if sc.kind == xmlStart {
 							sc.skipElement()
 						}
 						continue
 					}
-					if br := scanDGMIfBranch(sc, nestDepth+1); br != nil {
+					if br := scanDGMIfBranchWithLimits(sc, nestDepth+1, lim); br != nil {
 						ch.ifs = append(ch.ifs, br)
 					}
 					continue
 				}
 				if sc.isLocal("else") {
-					if nestDepth+1 >= smartArtMaxDepth {
+					if smartArtLimitsDepthExceeded(lim, nestDepth+1) {
 						if sc.kind == xmlStart {
 							sc.skipElement()
 						}
 						continue
 					}
-					ch.elseBr = scanDGMIfBranch(sc, nestDepth+1)
+					ch.elseBr = scanDGMIfBranchWithLimits(sc, nestDepth+1, lim)
 					continue
 				}
 			}
@@ -8192,11 +8248,11 @@ func scanDGMChoose(sc *xmlScanner, nestDepth int) *dgmChoose {
 	return ch
 }
 
-// scanDGMIfBranch 解析单个<dgm:if>条件表达式或<dgm:else>分支及其有序子指令
-// 入参: sc XML流式扫描器, nestDepth 当前嵌套深度
+// scanDGMIfBranchWithLimits 按给定限额解析单个<dgm:if>条件表达式或<dgm:else>分支及其有序子指令
+// 入参: sc XML流式扫描器, nestDepth 当前嵌套深度, lim SmartArt限额控制对象
 // 返回: *dgmIfBranch 解析出的分支结构
-func scanDGMIfBranch(sc *xmlScanner, nestDepth int) *dgmIfBranch {
-	if nestDepth >= smartArtMaxDepth {
+func scanDGMIfBranchWithLimits(sc *xmlScanner, nestDepth int, lim *smartArtLimits) *dgmIfBranch {
+	if smartArtLimitsDepthExceeded(lim, nestDepth) {
 		if sc.kind == xmlStart {
 			sc.skipElement()
 		}
@@ -8225,35 +8281,35 @@ func scanDGMIfBranch(sc *xmlScanner, nestDepth int) *dgmIfBranch {
 			if depth == 1 {
 				switch string(sc.local) {
 				case "layoutNode":
-					if nestDepth+1 >= smartArtMaxDepth {
+					if smartArtLimitsDepthExceeded(lim, nestDepth+1) {
 						if sc.kind == xmlStart {
 							sc.skipElement()
 						}
 						continue
 					}
-					if ch := scanDGMLayoutNode(sc, nestDepth+1); ch != nil {
+					if ch := scanDGMLayoutNodeWithLimits(sc, nestDepth+1, lim); ch != nil {
 						br.items = append(br.items, dgmLayoutItem{kind: "layoutNode", node: ch})
 					}
 					continue
 				case "forEach":
-					if nestDepth+1 >= smartArtMaxDepth {
+					if smartArtLimitsDepthExceeded(lim, nestDepth+1) {
 						if sc.kind == xmlStart {
 							sc.skipElement()
 						}
 						continue
 					}
-					if ch := scanDGMForEach(sc, nestDepth+1); ch != nil {
+					if ch := scanDGMForEachWithLimits(sc, nestDepth+1, lim); ch != nil {
 						br.items = append(br.items, dgmLayoutItem{kind: "forEach", forEach: ch})
 					}
 					continue
 				case "choose":
-					if nestDepth+1 >= smartArtMaxDepth {
+					if smartArtLimitsDepthExceeded(lim, nestDepth+1) {
 						if sc.kind == xmlStart {
 							sc.skipElement()
 						}
 						continue
 					}
-					if ch := scanDGMChoose(sc, nestDepth+1); ch != nil {
+					if ch := scanDGMChooseWithLimits(sc, nestDepth+1, lim); ch != nil {
 						br.items = append(br.items, dgmLayoutItem{kind: "choose", choose: ch})
 					}
 					continue
@@ -8273,14 +8329,21 @@ func scanDGMIfBranch(sc *xmlScanner, nestDepth int) *dgmIfBranch {
 // 入参: nd 布局根节点指针
 // 返回: bool 是否可交由通用DiagramML引擎执行
 func dgmLayoutNodeHasExecutableAlg(nd *dgmLayoutNode) bool {
-	return dgmLayoutNodeHasExecutableAlgDepth(nd, 0)
+	return dgmLayoutNodeHasExecutableAlgWithLimits(nd, nil)
+}
+
+// dgmLayoutNodeHasExecutableAlgWithLimits 按给定SmartArt限额判断布局定义树是否包含至少一个可执行布局算法或有效子指令节点
+// 入参: nd 布局根节点指针, lim SmartArt限额控制对象
+// 返回: bool 是否可交由通用DiagramML引擎执行
+func dgmLayoutNodeHasExecutableAlgWithLimits(nd *dgmLayoutNode, lim *smartArtLimits) bool {
+	return dgmLayoutNodeHasExecutableAlgDepth(nd, 0, lim)
 }
 
 // dgmLayoutNodeHasExecutableAlgDepth 按嵌套深度上限判断布局定义树是否包含可执行布局算法或有效子指令节点
-// 入参: nd 布局节点指针, depth 当前嵌套深度
+// 入参: nd 布局节点指针, depth 当前嵌套深度, lim SmartArt限额控制对象
 // 返回: bool 是否可交由通用DiagramML引擎执行
-func dgmLayoutNodeHasExecutableAlgDepth(nd *dgmLayoutNode, depth int) bool {
-	if nd == nil || depth >= smartArtMaxDepth {
+func dgmLayoutNodeHasExecutableAlgDepth(nd *dgmLayoutNode, depth int, lim *smartArtLimits) bool {
+	if nd == nil || smartArtLimitsDepthExceeded(lim, depth) {
 		return false
 	}
 	if nd.algType != "" {
@@ -8289,7 +8352,7 @@ func dgmLayoutNodeHasExecutableAlgDepth(nd *dgmLayoutNode, depth int) bool {
 	for _, it := range nd.items {
 		switch it.kind {
 		case "layoutNode":
-			if dgmLayoutNodeHasExecutableAlgDepth(it.node, depth+1) {
+			if dgmLayoutNodeHasExecutableAlgDepth(it.node, depth+1, lim) {
 				return true
 			}
 		case "forEach":
@@ -8707,10 +8770,17 @@ func dgmNodeDepth(nd *smartArtDataNode) int {
 // 入参: nd 数据节点指针, memo 子树深度缓存表, visiting 当前递归路径防环集合, depth 当前递归深度
 // 返回: int 子树最大深度, bool 是否触发递归深度上限截断, bool 是否命中环路
 func dgmSubtreeMaxDepthMemo(nd *smartArtDataNode, memo map[*smartArtDataNode]int, visiting map[*smartArtDataNode]bool, depth int) (int, bool, bool) {
+	return dgmSubtreeMaxDepthMemoWithLimits(nd, memo, visiting, depth, nil)
+}
+
+// dgmSubtreeMaxDepthMemoWithLimits 在给定SmartArt限额与记忆化缓存表保护下计算逻辑数据节点子树的最大相对深度
+// 入参: nd 数据节点指针, memo 子树深度缓存表, visiting 当前递归路径防环集合, depth 当前递归深度, lim SmartArt限额控制对象
+// 返回: int 子树最大深度, bool 是否触发递归深度上限截断, bool 是否命中环路
+func dgmSubtreeMaxDepthMemoWithLimits(nd *smartArtDataNode, memo map[*smartArtDataNode]int, visiting map[*smartArtDataNode]bool, depth int, lim *smartArtLimits) (int, bool, bool) {
 	if nd == nil {
 		return 0, false, false
 	}
-	if depth >= smartArtMaxDepth {
+	if smartArtLimitsDepthExceeded(lim, depth) {
 		return 0, true, false
 	}
 	if memo != nil {
@@ -8726,7 +8796,7 @@ func dgmSubtreeMaxDepthMemo(nd *smartArtDataNode, memo map[*smartArtDataNode]int
 	truncated := false
 	hitCycle := false
 	for _, ch := range nd.children {
-		d, chTrunc, chCycle := dgmSubtreeMaxDepthMemo(ch, memo, visiting, depth+1)
+		d, chTrunc, chCycle := dgmSubtreeMaxDepthMemoWithLimits(ch, memo, visiting, depth+1, lim)
 		if d > best {
 			best = d
 		}
@@ -8830,13 +8900,15 @@ func dgmEvalConditionMemo(br *dgmIfBranch, cur, docRoot *smartArtDataNode, pos, 
 		actual = strconv.Itoa(dgmNodeDepth(cur))
 	case "maxdepth":
 		var memo map[*smartArtDataNode]int
+		var lim *smartArtLimits
 		if st != nil {
 			if st.subtreeDepthMemo == nil {
 				st.subtreeDepthMemo = make(map[*smartArtDataNode]int)
 			}
 			memo = st.subtreeDepthMemo
+			lim = st.limits
 		}
-		d, _, _ := dgmSubtreeMaxDepthMemo(cur, memo, make(map[*smartArtDataNode]bool), 0)
+		d, _, _ := dgmSubtreeMaxDepthMemoWithLimits(cur, memo, make(map[*smartArtDataNode]bool), 0, lim)
 		actual = strconv.Itoa(d)
 	case "pos":
 		actual = strconv.Itoa(pos)
@@ -10153,7 +10225,7 @@ func dgmLayoutHier(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 		if b == nil {
 			return 0, false, false
 		}
-		if depth >= smartArtMaxDepth {
+		if smartArtLimitsDepthExceeded(st.limits, depth) {
 			return 0, true, false
 		}
 		if v, ok := depthMemo[b]; ok {
@@ -10191,7 +10263,7 @@ func dgmLayoutHier(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 		if b == nil {
 			return 1, false, false
 		}
-		if depth >= smartArtMaxDepth {
+		if smartArtLimitsDepthExceeded(st.limits, depth) {
 			return 1, true, false
 		}
 		memo := weightRegMemo
@@ -10236,7 +10308,7 @@ func dgmLayoutHier(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 		if b == nil {
 			return 0, false, false
 		}
-		if depth >= smartArtMaxDepth {
+		if smartArtLimitsDepthExceeded(st.limits, depth) {
 			return 0, true, false
 		}
 		if v, ok := rowSpanMemo[b]; ok {
@@ -10302,7 +10374,7 @@ func dgmLayoutHier(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 		placedH := make(map[*dgmBoxNode]bool)
 		var placeH func(b *dgmBoxNode, col int, y0, y1 float64)
 		placeH = func(b *dgmBoxNode, col int, y0, y1 float64) {
-			if b == nil || col >= smartArtMaxDepth || placedH[b] {
+			if b == nil || smartArtLimitsDepthExceeded(st.limits, col) || placedH[b] {
 				return
 			}
 			placedH[b] = true
@@ -10382,7 +10454,7 @@ func dgmLayoutHier(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 		seenFlat := make(map[*dgmBoxNode]bool)
 		var collectFlat func(b *dgmBoxNode, d int)
 		collectFlat = func(b *dgmBoxNode, d int) {
-			if b == nil || d >= smartArtMaxDepth || seenFlat[b] {
+			if b == nil || smartArtLimitsDepthExceeded(st.limits, d) || seenFlat[b] {
 				return
 			}
 			seenFlat[b] = true
@@ -10422,7 +10494,7 @@ func dgmLayoutHier(box *dgmBoxNode, rect gfxgo.Rect, st *dgmEngineState) {
 	placedV := make(map[*dgmBoxNode]bool)
 	var placeV func(b *dgmBoxNode, row, depth int, x0, x1 float64)
 	placeV = func(b *dgmBoxNode, row, depth int, x0, x1 float64) {
-		if b == nil || depth >= smartArtMaxDepth || placedV[b] {
+		if b == nil || smartArtLimitsDepthExceeded(st.limits, depth) || placedV[b] {
 			return
 		}
 		placedV[b] = true

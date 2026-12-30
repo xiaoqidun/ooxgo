@@ -915,15 +915,7 @@ func (s *xmlStreamScanner) nextCDATAChunk() bool {
 			return true
 		}
 		if s.eof {
-			s.text = s.buf[s.tokStart:s.end]
-			s.pos = s.end
-			s.inCDATAStream = false
-			s.kind = xmlText
-			s.rawName = nil
-			s.local = nil
-			s.attrs = s.attrScratch[:0]
-			s.inCDATA = true
-			return len(s.text) > 0
+			return s.failLimit(fmt.Errorf("unterminated xml cdata section: %w", io.ErrUnexpectedEOF))
 		}
 		avail := s.end - s.tokStart
 		if avail >= s.cdataChunkThreshold() {
@@ -949,7 +941,7 @@ func (s *xmlStreamScanner) nextCDATAChunk() bool {
 	}
 }
 
-// skipComment 流式跳过XML注释直至-->闭合
+// skipComment 流式跳过XML注释直至-->闭合，EOF未闭合时记录截断错误
 func (s *xmlStreamScanner) skipComment() {
 	s.pos += 4
 	for {
@@ -958,7 +950,7 @@ func (s *xmlStreamScanner) skipComment() {
 			return
 		}
 		if s.eof {
-			s.pos = s.end
+			s.failLimit(fmt.Errorf("unterminated xml comment: %w", io.ErrUnexpectedEOF))
 			return
 		}
 		if s.end-s.pos > 2 {
@@ -968,7 +960,7 @@ func (s *xmlStreamScanner) skipComment() {
 	}
 }
 
-// skipPI 流式跳过XML处理指令直至?>闭合
+// skipPI 流式跳过XML处理指令直至?>闭合，EOF未闭合时记录截断错误
 func (s *xmlStreamScanner) skipPI() {
 	s.pos += 2
 	for {
@@ -977,7 +969,7 @@ func (s *xmlStreamScanner) skipPI() {
 			return
 		}
 		if s.eof {
-			s.pos = s.end
+			s.failLimit(fmt.Errorf("unterminated xml processing instruction: %w", io.ErrUnexpectedEOF))
 			return
 		}
 		if s.end-s.pos > 1 {
@@ -987,7 +979,7 @@ func (s *xmlStreamScanner) skipPI() {
 	}
 }
 
-// skipDeclaration 流式跳过DOCTYPE等<!声明并正确处理内部注释、处理指令、引号与嵌套>
+// skipDeclaration 流式跳过DOCTYPE等<!声明并正确处理内部注释、处理指令、引号与嵌套>，EOF未闭合时记录截断错误
 func (s *xmlStreamScanner) skipDeclaration() {
 	s.pos += 2
 	depth := 1
@@ -998,6 +990,7 @@ func (s *xmlStreamScanner) skipDeclaration() {
 			return
 		}
 		if !s.ensureAvail(1) {
+			s.failLimit(fmt.Errorf("unterminated xml declaration: %w", io.ErrUnexpectedEOF))
 			return
 		}
 		b := s.buf[s.pos]
@@ -1590,13 +1583,15 @@ func (s *xmlStreamScanner) next() bool {
 			}
 		}
 		if !s.ensureAvail(2) {
-			s.pos = s.end
-			break
+			return s.failLimit(fmt.Errorf("unterminated xml tag: %w", io.ErrUnexpectedEOF))
 		}
 		switch s.buf[s.pos+1] {
 		case '!':
 			if s.ensureAvail(4) && s.buf[s.pos+2] == '-' && s.buf[s.pos+3] == '-' {
 				s.skipComment()
+				if s.readErr != nil {
+					return false
+				}
 				continue
 			}
 			if s.ensureAvail(9) && bytes.Equal(s.buf[s.pos+2:s.pos+9], []byte("[CDATA[")) {
@@ -1605,12 +1600,21 @@ func (s *xmlStreamScanner) next() bool {
 				if s.nextCDATAChunk() {
 					return true
 				}
+				if s.readErr != nil {
+					return false
+				}
 				continue
 			}
 			s.skipDeclaration()
+			if s.readErr != nil {
+				return false
+			}
 			continue
 		case '?':
 			s.skipPI()
+			if s.readErr != nil {
+				return false
+			}
 			continue
 		case '/':
 			return s.scanEndTag()

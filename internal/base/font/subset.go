@@ -25,13 +25,13 @@ import (
 
 // 子集化输出表安全预算与OpenType子表单元上限常量
 const (
-	subsetMaxTableBytes     = uint64(1) << (27 + (^uint(0)>>63)*1)
+	subsetMaxTableBytes     = uint64(0xFFFFFFFF)
 	subsetMinTableBudget    = uint64(8) << 20
 	subsetTableBudgetFactor = uint64(8)
-	subsetMaxGPOSPairCount  = 65536
+	subsetMaxGPOSPairCount  = math.MaxInt32
 	subsetMaxGPOSPair2Cells = 32760
 	subsetMaxGPOSMarkCells  = 32766
-	subsetMaxGPOSLigCells   = 65536
+	subsetMaxGPOSLigCells   = math.MaxInt32
 )
 
 // subsetRuneMapping 记录单个Unicode码点到子集化后新字形编号的映射项
@@ -1768,19 +1768,20 @@ func sfntTableChecksum(b []byte) uint32 {
 // 入参: origLen 原始表字节长度
 // 返回: uint64 允许的最大子集化输出字节上限
 func subsetTableByteBudget(origLen int) uint64 {
+	maxLim := min(subsetMaxTableBytes, uint64(math.MaxInt))
 	if origLen <= 0 {
 		return subsetMinTableBudget
 	}
 	u := uint64(origLen)
-	if u > subsetMaxTableBytes/subsetTableBudgetFactor {
-		return subsetMaxTableBytes
+	if u > maxLim/subsetTableBudgetFactor {
+		return maxLim
 	}
 	b := u * subsetTableBudgetFactor
 	if b < subsetMinTableBudget {
 		return subsetMinTableBudget
 	}
-	if b > subsetMaxTableBytes {
-		return subsetMaxTableBytes
+	if b > maxLim {
+		return maxLim
 	}
 	return b
 }
@@ -1805,7 +1806,7 @@ func hasOverlappingSFNTTables(data []byte, faceIndex int) bool {
 		offset = int(off)
 	}
 	numTables := int(binary.BigEndian.Uint16(data[offset+4:]))
-	if numTables <= 1 || numTables > 4096 || uint64(offset)+12+uint64(numTables)*16 > uint64(len(data)) {
+	if numTables <= 1 || uint64(offset)+12+uint64(numTables)*16 > uint64(len(data)) {
 		return false
 	}
 	type tblSpan struct {

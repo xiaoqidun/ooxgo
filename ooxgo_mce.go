@@ -320,7 +320,6 @@ type mceXMLReader struct {
 	fastEOF         bool
 	fastSrcErr      error
 	everEmitted     bool
-	bypassTailMode  bool
 	pendingSwitch   bool
 	fastBuf         []byte
 	fastRead        int
@@ -333,7 +332,6 @@ type mceXMLReader struct {
 	fastDocPI       bool
 	fastAncestors   []mceFastAncestor
 	fastNameBuf     []byte
-	rootSeedNS      []mceNSBinding
 	sc              *xmlStreamScanner
 	st              *mceState
 	tagStack        []string
@@ -347,6 +345,8 @@ type mceXMLReader struct {
 type mceBypassReadCloser struct {
 	src           io.ReadCloser
 	opts          []mceOption
+	maxDepth      int
+	maxTokenBuf   int
 	inited        bool
 	fallback      io.ReadCloser
 	buf           []byte
@@ -363,6 +363,7 @@ type mceBypassReadCloser struct {
 	everEmitted   bool
 	srcEOF        bool
 	srcErr        error
+	err           error
 	pendingSwitch bool
 	closed        bool
 }
@@ -687,6 +688,83 @@ func mceValidatePreservedAC(parent *mceState, rawAC []byte) error {
 	}
 	if !hasRoot || len(tagStack) > 0 || clone.skipDepth > 0 || len(clone.scopes) != baseScopes {
 		return fmt.Errorf("%w: unclosed preserved AlternateContent element", io.ErrUnexpectedEOF)
+	}
+	return nil
+}
+
+// mceProcessSubtreeInto 在当前MCE状态机上下文中对捕获的AlternateContent原始子树执行常规MCE协商并直接写出至目标缓冲
+// 入参: st 当前MCE状态机, buf 目标字节缓冲区, raw 捕获的完整元素原始字节切片
+// 返回: error MCE校验、深度超限、闭合错配或截断错误
+func mceProcessSubtreeInto(st *mceState, buf *bytes.Buffer, raw []byte) error {
+	raw = stripUTF8BOM(raw)
+	baseScopes := len(st.scopes)
+	sub := acquireXMLScanner(raw)
+	defer releaseXMLScanner(sub)
+	if st.cfg.maxDepth <= 0 {
+		sub.applyMaxDepth(-1)
+	} else {
+		sub.applyMaxDepth(st.cfg.maxDepth)
+	}
+	var rawAttrs []mceRawAttr
+	var tagStack []string
+	hasRoot := false
+	for sub.next() {
+		switch sub.kind {
+		case xmlStart, xmlSelfClose:
+			hasRoot = true
+			selfClose := sub.kind == xmlSelfClose
+			rawName := string(sub.rawName)
+			if !selfClose {
+				tagStack = append(tagStack, rawName)
+			}
+			pfx, loc := mceSplitQName(rawName)
+			rawAttrs = rawAttrs[:0]
+			for i := range sub.attrs {
+				an := string(sub.attrs[i].name)
+				ap, al := mceSplitQName(an)
+				rawAttrs = append(rawAttrs, mceRawAttr{
+					rawName: an,
+					prefix:  ap,
+					local:   al,
+					value:   decodeXMLText(sub.attrs[i].value),
+					rawVal:  sub.attrs[i].value,
+				})
+			}
+			res, err := st.enterStart(rawName, pfx, loc, rawAttrs, selfClose)
+			if err != nil {
+				return err
+			}
+			if res.action == mceActionEmit {
+				mceWriteStartTag(buf, rawName, res, selfClose)
+			}
+		case xmlEnd:
+			endName := string(sub.rawName)
+			if len(tagStack) == 0 || tagStack[len(tagStack)-1] != endName {
+				return fmt.Errorf("%w: malformed xml: mismatched closing tag </%s>", ErrUnsupportedFormat, endName)
+			}
+			tagStack = tagStack[:len(tagStack)-1]
+			if emit, rawName := st.leaveEnd(); emit {
+				buf.WriteString("</")
+				buf.WriteString(rawName)
+				buf.WriteByte('>')
+			}
+		case xmlText:
+			if st.shouldEmitContent() {
+				if sub.inCDATA {
+					buf.WriteString("<![CDATA[")
+					buf.Write(sub.text)
+					buf.WriteString("]]>")
+				} else {
+					buf.Write(sub.text)
+				}
+			}
+		}
+	}
+	if sub.strictErr != nil {
+		return sub.strictErr
+	}
+	if !hasRoot || len(tagStack) > 0 || st.skipDepth > 0 || len(st.scopes) != baseScopes {
+		return fmt.Errorf("%w: unclosed AlternateContent element", io.ErrUnexpectedEOF)
 	}
 	return nil
 }
@@ -1310,14 +1388,16 @@ func newMCEBypassReadCloser(rc io.ReadCloser, opts ...mceOption) io.ReadCloser {
 	var copied []mceOption
 	if len(opts) > 0 {
 		copied = append([]mceOption(nil), opts...)
-		cfg := newMCEConfig(copied...)
-		if cfg.preserveAC != nil || cfg.onlyUnderstood || len(cfg.understoodNS) > 0 {
-			return newMCEXMLReadCloser(rc, copied...)
-		}
+	}
+	cfg := newMCEConfig(copied...)
+	if cfg.preserveAC != nil || cfg.onlyUnderstood || len(cfg.understoodNS) > 0 {
+		return newMCEXMLReadCloser(rc, copied...)
 	}
 	return &mceBypassReadCloser{
-		src:  rc,
-		opts: copied,
+		src:         rc,
+		opts:        copied,
+		maxDepth:    cfg.maxDepth,
+		maxTokenBuf: cfg.maxTokenBuf,
 	}
 }
 
@@ -2208,10 +2288,6 @@ func (r *mceXMLReader) advanceFastScan() bool {
 				endNameBytes := bytes.TrimSpace(buf[pos+2 : pos+2+gt])
 				ancLen := len(r.fastAncestors)
 				if ancLen == 0 {
-					if r.bypassTailMode {
-						pos += 2 + gt + 1
-						continue
-					}
 					r.fastScanPos = pos
 					r.fastReady = pos
 					r.err = fmt.Errorf("%w: malformed xml: mismatched closing tag </%s>", ErrUnsupportedFormat, string(endNameBytes))
@@ -2549,25 +2625,6 @@ func (r *mceXMLReader) switchToMCE(offset int) {
 		r.sc.setTokenBufLimit(r.st.cfg.maxTokenBuf)
 	}
 	if r.everEmitted {
-		if len(r.rootSeedNS) > 0 {
-			seedEmitted := make([]mceNSBinding, 0, len(r.rootSeedNS))
-			for _, nb := range r.rootSeedNS {
-				b := mceNSBinding{
-					prefix:     nb.prefix,
-					uri:        nb.uri,
-					isMCE:      nb.uri == mceNamespaceURI,
-					understood: r.st.isUnderstood(nb.uri),
-					emitted:    true,
-				}
-				r.st.nsStack = append(r.st.nsStack, b)
-				seedEmitted = append(seedEmitted, b)
-			}
-			r.st.scopes = append(r.st.scopes, mceScope{
-				action:    mceActionEmit,
-				nsBaseLen: 0,
-				emittedNS: seedEmitted,
-			})
-		}
 		for _, anc := range r.fastAncestors {
 			ancName := string(r.fastNameBuf[anc.nameOff : anc.nameOff+anc.nameLen])
 			nsBase := len(r.st.nsStack)
@@ -2601,7 +2658,6 @@ func (r *mceXMLReader) switchToMCE(offset int) {
 	}
 	r.fastAncestors = nil
 	r.fastNameBuf = nil
-	r.rootSeedNS = nil
 	r.fastDone = true
 }
 
@@ -2622,9 +2678,6 @@ func (r *mceXMLReader) pumpOne() bool {
 	case xmlStart, xmlSelfClose:
 		selfClose := r.sc.event() == xmlSelfClose
 		rawName := string(r.sc.rawName)
-		if !selfClose {
-			r.tagStack = append(r.tagStack, rawName)
-		}
 		pfx, loc := mceSplitQName(rawName)
 		rawAttrs := r.rawAttrsScratch[:0]
 		for i := range r.sc.attrs {
@@ -2639,6 +2692,43 @@ func (r *mceXMLReader) pumpOne() bool {
 			})
 		}
 		r.rawAttrsScratch = rawAttrs
+		if r.st.cfg.preserveAC != nil && !selfClose && r.st.skipDepth == 0 && loc == "AlternateContent" {
+			parentIsAC := len(r.st.scopes) > 0 && r.st.scopes[len(r.st.scopes)-1].action == mceActionAC
+			if !parentIsAC {
+				elemNS := r.st.resolvePrefix(pfx)
+				for _, a := range rawAttrs {
+					if pfx == "" && a.prefix == "" && a.local == "xmlns" {
+						elemNS = a.value
+					} else if pfx != "" && a.prefix == "xmlns" && a.local == pfx {
+						elemNS = a.value
+					}
+				}
+				if elemNS == mceNamespaceURI {
+					rawAC, cerr := r.sc.captureElementXML()
+					if cerr != nil {
+						r.err = cerr
+						return false
+					}
+					if r.st.cfg.preserveAC(rawAC) {
+						if verr := mceValidatePreservedAC(r.st, rawAC); verr != nil {
+							r.err = verr
+							return false
+						}
+						pending := mceCollectMissingNSForRaw(r.st, rawAC)
+						mceWritePreservedAC(&r.buf, rawAC, pending)
+						return true
+					}
+					if perr := mceProcessSubtreeInto(r.st, &r.buf, rawAC); perr != nil {
+						r.err = perr
+						return false
+					}
+					return true
+				}
+			}
+		}
+		if !selfClose {
+			r.tagStack = append(r.tagStack, rawName)
+		}
 		res, err := r.st.enterStart(rawName, pfx, loc, rawAttrs, selfClose)
 		if err != nil {
 			r.err = err
@@ -2649,17 +2739,7 @@ func (r *mceXMLReader) pumpOne() bool {
 		}
 	case xmlEnd:
 		endName := string(r.sc.rawName)
-		if len(r.tagStack) == 0 {
-			if r.bypassTailMode {
-				r.buf.WriteString("</")
-				r.buf.WriteString(endName)
-				r.buf.WriteByte('>')
-				return true
-			}
-			r.err = fmt.Errorf("%w: malformed xml: mismatched closing tag </%s>", ErrUnsupportedFormat, endName)
-			return false
-		}
-		if r.tagStack[len(r.tagStack)-1] != endName {
+		if len(r.tagStack) == 0 || r.tagStack[len(r.tagStack)-1] != endName {
 			r.err = fmt.Errorf("%w: malformed xml: mismatched closing tag </%s>", ErrUnsupportedFormat, endName)
 			return false
 		}
@@ -2681,6 +2761,15 @@ func (r *mceXMLReader) pumpOne() bool {
 		}
 	}
 	return true
+}
+
+// setEOFErr 在直通旁路触达流尾且XML词法未闭合时优先透传底层读取错误，否则记录io.ErrUnexpectedEOF
+func (b *mceBypassReadCloser) setEOFErr() {
+	if b.srcErr != nil {
+		b.err = b.srcErr
+		return
+	}
+	b.err = io.ErrUnexpectedEOF
 }
 
 // initPeek 窥视输入流前4KB确认首个非声明/非注释根元素起始标签已闭合且无MCE特征，否则立即切换至完整流式MCE状态机
@@ -2720,11 +2809,6 @@ func (b *mceBypassReadCloser) initPeek() {
 		return
 	}
 	b.buf = head
-	if b.srcEOF {
-		b.readyPos = len(b.buf)
-		b.scanPos = len(b.buf)
-		return
-	}
 	if b.scanSafeWindow() {
 		return
 	}
@@ -2744,7 +2828,6 @@ func (b *mceBypassReadCloser) activateFallback(prefix []byte, keepEmitted bool) 
 		mr.fastEOF = b.srcEOF
 		mr.fastSrcErr = b.srcErr
 		mr.everEmitted = true
-		mr.bypassTailMode = true
 		if len(b.ancestors) > 0 {
 			mr.fastNameBuf = bytes.Clone(b.nameBuf)
 			mr.fastAncestors = make([]mceFastAncestor, len(b.ancestors))
@@ -2808,12 +2891,11 @@ func (b *mceBypassReadCloser) scanSafeWindow() bool {
 			}
 			pos += lt
 			if pos+1 >= n {
-				if b.srcEOF {
-					pos = n
-					continue
-				}
 				b.scanPos = pos
 				b.readyPos = pos
+				if b.srcEOF {
+					b.setEOFErr()
+				}
 				return false
 			}
 			next := buf[pos+1]
@@ -2850,29 +2932,54 @@ func (b *mceBypassReadCloser) scanSafeWindow() bool {
 			if next == '/' {
 				gt := bytes.IndexByte(buf[pos+2:], '>')
 				if gt < 0 {
-					if b.srcEOF {
-						pos = n
-						continue
-					}
 					b.scanPos = pos
 					b.readyPos = pos
+					if b.srcEOF {
+						b.setEOFErr()
+						return false
+					}
+					if b.maxTokenBuf > 0 && n-pos > b.maxTokenBuf {
+						b.err = errXMLStreamTokenTooLarge
+						return false
+					}
+					return false
+				}
+				if b.maxTokenBuf > 0 && 2+gt+1 > b.maxTokenBuf {
+					b.scanPos = pos
+					b.readyPos = pos
+					b.err = errXMLStreamTokenTooLarge
 					return false
 				}
 				endNameBytes := bytes.TrimSpace(buf[pos+2 : pos+2+gt])
-				if ancLen := len(b.ancestors); ancLen > 0 {
-					top := b.ancestors[ancLen-1]
-					if top.nameLen == len(endNameBytes) && bytes.Equal(b.nameBuf[top.nameOff:top.nameOff+top.nameLen], endNameBytes) {
-						b.ancestors[ancLen-1].ns = nil
-						b.ancestors = b.ancestors[:ancLen-1]
-						b.nameBuf = b.nameBuf[:top.nameOff]
-					}
+				ancLen := len(b.ancestors)
+				if ancLen == 0 {
+					b.scanPos = pos
+					b.readyPos = pos
+					b.err = fmt.Errorf("%w: malformed xml: mismatched closing tag </%s>", ErrUnsupportedFormat, string(endNameBytes))
+					return false
 				}
+				top := b.ancestors[ancLen-1]
+				if top.nameLen != len(endNameBytes) || !bytes.Equal(b.nameBuf[top.nameOff:top.nameOff+top.nameLen], endNameBytes) {
+					b.scanPos = pos
+					b.readyPos = pos
+					b.err = fmt.Errorf("%w: malformed xml: mismatched closing tag </%s>", ErrUnsupportedFormat, string(endNameBytes))
+					return false
+				}
+				b.ancestors[ancLen-1].ns = nil
+				b.ancestors = b.ancestors[:ancLen-1]
+				b.nameBuf = b.nameBuf[:top.nameOff]
 				pos += 2 + gt + 1
 				continue
 			}
 			tagEnd := mceScanTagEndFast(buf, pos)
 			if tagEnd < 0 {
 				if !b.srcEOF {
+					if b.maxTokenBuf > 0 && n-pos > b.maxTokenBuf {
+						b.scanPos = pos
+						b.readyPos = pos
+						b.err = errXMLStreamTokenTooLarge
+						return false
+					}
 					b.scanPos = pos
 					b.readyPos = pos
 					return false
@@ -2891,8 +2998,22 @@ func (b *mceBypassReadCloser) scanSafeWindow() bool {
 					b.activateFallback(buf[pos:], b.everEmitted)
 					return true
 				}
-				pos = n
-				continue
+				b.scanPos = pos
+				b.readyPos = pos
+				b.setEOFErr()
+				return false
+			}
+			if b.maxTokenBuf > 0 && tagEnd+1-pos > b.maxTokenBuf {
+				b.scanPos = pos
+				b.readyPos = pos
+				b.err = errXMLStreamTokenTooLarge
+				return false
+			}
+			if b.maxDepth > 0 && len(b.ancestors) >= b.maxDepth {
+				b.scanPos = pos
+				b.readyPos = pos
+				b.err = fmt.Errorf("%w: mce nesting depth exceeds limit %d", ErrLimitExceeded, b.maxDepth)
+				return false
 			}
 			tag := buf[pos : tagEnd+1]
 			hitMCE := (chunkHasAC && bytes.Contains(tag, mceFeatureAC)) || (chunkHasMC && bytes.Contains(tag, mceFeatureMCPrefix))
@@ -2964,8 +3085,10 @@ func (b *mceBypassReadCloser) scanSafeWindow() bool {
 				continue
 			}
 			if b.srcEOF {
-				pos = n
-				continue
+				b.scanPos = pos
+				b.readyPos = pos
+				b.setEOFErr()
+				return false
 			}
 			safe := n - 2
 			if safe > pos {
@@ -2982,8 +3105,10 @@ func (b *mceBypassReadCloser) scanSafeWindow() bool {
 				continue
 			}
 			if b.srcEOF {
-				pos = n
-				continue
+				b.scanPos = pos
+				b.readyPos = pos
+				b.setEOFErr()
+				return false
 			}
 			safe := n - 2
 			if safe > pos {
@@ -3000,8 +3125,10 @@ func (b *mceBypassReadCloser) scanSafeWindow() bool {
 				continue
 			}
 			if b.srcEOF {
-				pos = n
-				continue
+				b.scanPos = pos
+				b.readyPos = pos
+				b.setEOFErr()
+				return false
 			}
 			safe := n - 1
 			if safe > pos {
@@ -3019,8 +3146,10 @@ func (b *mceBypassReadCloser) scanSafeWindow() bool {
 					continue
 				}
 				if b.srcEOF {
-					pos = n
-					continue
+					b.scanPos = pos
+					b.readyPos = pos
+					b.setEOFErr()
+					return false
 				}
 				safe := n - 2
 				if safe > pos {
@@ -3038,8 +3167,10 @@ func (b *mceBypassReadCloser) scanSafeWindow() bool {
 					continue
 				}
 				if b.srcEOF {
-					pos = n
-					continue
+					b.scanPos = pos
+					b.readyPos = pos
+					b.setEOFErr()
+					return false
 				}
 				safe := n - 1
 				if safe > pos {
@@ -3057,8 +3188,10 @@ func (b *mceBypassReadCloser) scanSafeWindow() bool {
 					continue
 				}
 				if b.srcEOF {
-					pos = n
-					continue
+					b.scanPos = pos
+					b.readyPos = pos
+					b.setEOFErr()
+					return false
 				}
 				b.scanPos = n
 				b.readyPos = n
@@ -3114,6 +3247,9 @@ func (b *mceBypassReadCloser) scanSafeWindow() bool {
 	}
 	b.scanPos = pos
 	b.readyPos = pos
+	if b.srcEOF && !b.pendingSwitch && (len(b.ancestors) > 0 || b.lexState != mceFastText) {
+		b.setEOFErr()
+	}
 	return false
 }
 
@@ -3142,6 +3278,9 @@ func (b *mceBypassReadCloser) Read(p []byte) (int, error) {
 			}
 			return n, nil
 		}
+		if b.err != nil {
+			return 0, b.err
+		}
 		if b.readPos > 0 {
 			rem := copy(b.buf, b.buf[b.readPos:])
 			b.buf = b.buf[:rem]
@@ -3166,6 +3305,10 @@ func (b *mceBypassReadCloser) Read(p []byte) (int, error) {
 			}
 			if b.srcErr != nil {
 				return 0, b.srcErr
+			}
+			if len(b.ancestors) > 0 || b.lexState != mceFastText {
+				b.err = io.ErrUnexpectedEOF
+				return 0, b.err
 			}
 			return 0, io.EOF
 		}

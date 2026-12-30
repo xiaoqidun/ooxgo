@@ -43,6 +43,7 @@ type WorkbookTemplateFieldArgs struct {
 	FieldName      string
 	RawPlaceholder string
 	Value          any
+	Found          bool
 	Handled        bool
 	Override       any
 }
@@ -50,12 +51,13 @@ type WorkbookTemplateFieldArgs struct {
 // WorkbookTemplateFieldFunc 定义Excel原生模板填充过程中拦截并定制单字段解析结果的回调函数类型
 type WorkbookTemplateFieldFunc func(args *WorkbookTemplateFieldArgs)
 
-// WorkbookTemplateOptions 配置Excel原生模板解析与填充的定界符、未匹配策略、公式重算控制与字段回调（SkipEvaluateFormulas为true时同时跳过公式重算与图表缓存刷新并置CalcProperties.FullCalcOnLoad为true）
+// WorkbookTemplateOptions 配置Excel原生模板解析与填充的定界符、未匹配策略、公式重算控制、求值选项与字段回调（SkipEvaluateFormulas为true时同时跳过公式重算与图表缓存刷新并置CalcProperties.FullCalcOnLoad为true）
 type WorkbookTemplateOptions struct {
 	OpenDelim            string
 	CloseDelim           string
 	KeepUnmatched        bool
 	SkipEvaluateFormulas bool
+	EvalOptions          []EvalOption
 	OnField              WorkbookTemplateFieldFunc
 }
 
@@ -588,6 +590,13 @@ func xlsxTplFormatInlineValue(val any) string {
 	switch v := val.(type) {
 	case string:
 		return v
+	case CellImage:
+		return v.Alt
+	case *CellImage:
+		if v == nil {
+			return ""
+		}
+		return v.Alt
 	case []byte:
 		return string(v)
 	case bool:
@@ -634,12 +643,11 @@ func xlsxTplFormatInlineValue(val any) string {
 			return v.Format("2006-01-02 15:04:05")
 		}
 		return v.Format("2006-01-02")
-	case fmt.Stringer:
-		rv := reflect.ValueOf(val)
-		if rv.Kind() == reflect.Pointer && rv.IsNil() {
+	case *time.Time:
+		if v == nil {
 			return ""
 		}
-		return v.String()
+		return xlsxTplFormatInlineValue(*v)
 	}
 	rv, ok := xlsxTplDerefValue(val)
 	if !ok {
@@ -647,6 +655,20 @@ func xlsxTplFormatInlineValue(val any) string {
 	}
 	if rv.Type() == reflect.TypeOf(time.Time{}) {
 		return xlsxTplFormatInlineValue(rv.Interface())
+	}
+	if rv.Type() == reflect.TypeOf(CellImage{}) {
+		return rv.Interface().(CellImage).Alt
+	}
+	if s, ok := rv.Interface().(fmt.Stringer); ok {
+		return s.String()
+	}
+	if s, ok := val.(fmt.Stringer); ok {
+		return s.String()
+	}
+	if rv.CanAddr() {
+		if s, ok := rv.Addr().Interface().(fmt.Stringer); ok {
+			return s.String()
+		}
 	}
 	switch rv.Kind() {
 	case reflect.String:
@@ -664,6 +686,10 @@ func xlsxTplFormatInlineValue(val any) string {
 		return xlsxTplFormatInlineValue(float32(rv.Float()))
 	case reflect.Float64:
 		return xlsxTplFormatInlineValue(rv.Float())
+	case reflect.Slice:
+		if rv.Type().Elem().Kind() == reflect.Uint8 {
+			return string(rv.Bytes())
+		}
 	}
 	return fmt.Sprint(rv.Interface())
 }
@@ -918,6 +944,7 @@ func xlsxTplEvalTextTokens(text, sheetName string, row, col int, scope *xlsxTplS
 				FieldName:      tok.expr,
 				RawPlaceholder: tok.raw,
 				Value:          val,
+				Found:          found,
 			}
 			opt.OnField(args)
 			if args.Handled {
@@ -1020,9 +1047,33 @@ func xlsxTplWriteTypedCell(s *Sheet, row, col int, existing Cell, val any) {
 		cell.Text = fv.text
 		cell.NumColor = fv.color
 	}
+	applyImage := func(img CellImage) {
+		cell.Type = CellEmpty
+		cell.Raw = ""
+		cell.Text = ""
+		cell.RichText = nil
+		cell.NumColor = nil
+		if len(img.Data) == 0 {
+			return
+		}
+		cp := img
+		cp.Data = append([]byte(nil), img.Data...)
+		if cp.Format == "" {
+			cp.Format, _ = detectMediaExtAndMIME(cp.Data, "png")
+		}
+		cell.Image = &cp
+	}
 	switch v := val.(type) {
 	case nil:
 		cell.Type = CellEmpty
+	case CellImage:
+		applyImage(v)
+	case *CellImage:
+		if v == nil {
+			cell.Type = CellEmpty
+		} else {
+			applyImage(*v)
+		}
 	case string:
 		applyStr(v)
 	case []byte:
@@ -1080,12 +1131,11 @@ func xlsxTplWriteTypedCell(s *Sheet, row, col int, existing Cell, val any) {
 		}
 	case time.Time:
 		applyTime(v)
-	case fmt.Stringer:
-		rv := reflect.ValueOf(val)
-		if rv.Kind() == reflect.Pointer && rv.IsNil() {
+	case *time.Time:
+		if v == nil {
 			cell.Type = CellEmpty
 		} else {
-			applyStr(v.String())
+			applyTime(*v)
 		}
 	default:
 		rv, ok := xlsxTplDerefValue(val)
@@ -1093,6 +1143,14 @@ func xlsxTplWriteTypedCell(s *Sheet, row, col int, existing Cell, val any) {
 			cell.Type = CellEmpty
 		} else if rv.Type() == reflect.TypeOf(time.Time{}) {
 			applyTime(rv.Interface().(time.Time))
+		} else if rv.Type() == reflect.TypeOf(CellImage{}) {
+			applyImage(rv.Interface().(CellImage))
+		} else if strer, isStr := rv.Interface().(fmt.Stringer); isStr {
+			applyStr(strer.String())
+		} else if strer, isStr := val.(fmt.Stringer); isStr {
+			applyStr(strer.String())
+		} else if rv.CanAddr() && rv.Addr().Type().Implements(reflect.TypeOf((*fmt.Stringer)(nil)).Elem()) {
+			applyStr(rv.Addr().Interface().(fmt.Stringer).String())
 		} else {
 			switch rv.Kind() {
 			case reflect.Bool:
@@ -1135,6 +1193,12 @@ func xlsxTplWriteTypedCell(s *Sheet, row, col int, existing Cell, val any) {
 				}
 			case reflect.String:
 				applyStr(rv.String())
+			case reflect.Slice:
+				if rv.Type().Elem().Kind() == reflect.Uint8 {
+					applyStr(string(rv.Bytes()))
+				} else {
+					applyStr(fmt.Sprint(rv.Interface()))
+				}
 			default:
 				applyStr(fmt.Sprint(rv.Interface()))
 			}
@@ -1179,6 +1243,7 @@ func xlsxTplApplyCellTemplate(s *Sheet, row, col int, cell Cell, scope *xlsxTplS
 				FieldName:      tok.expr,
 				RawPlaceholder: tok.raw,
 				Value:          val,
+				Found:          found,
 			}
 			opt.OnField(args)
 			if args.Handled {
@@ -1718,7 +1783,7 @@ func xlsxTplAdjustAnchor(tplStart, tplEnd, count int, fRow, tRow *int, oneCell, 
 // 返回: string 归约动作("sumArg"/"zeroCall"/""), int 需要回退的前缀字节数, int 需要跳过的尾部字节数
 func xlsxTplInspectEmptyAggContext(built, rest string) (string, int, int) {
 	i := len(built) - 1
-	for i >= 0 && (built[i] == ' ' || built[i] == '\t') {
+	for i >= 0 && (built[i] == ' ' || built[i] == '\t' || built[i] == '\r' || built[i] == '\n') {
 		i--
 	}
 	if i < 0 {
@@ -1728,24 +1793,59 @@ func xlsxTplInspectEmptyAggContext(built, rest string) (string, int, int) {
 	if sep != '(' && sep != ',' {
 		return "", 0, 0
 	}
+	j := 0
+	for j < len(rest) && (rest[j] == ' ' || rest[j] == '\t' || rest[j] == '\r' || rest[j] == '\n') {
+		j++
+	}
+	if j >= len(rest) || (rest[j] != ',' && rest[j] != ')') {
+		return "", 0, 0
+	}
 	openParen := i
 	if sep == ',' {
-		depth := 0
-		openParen = -1
-		for k := i - 1; k >= 0; k-- {
-			if built[k] == ')' {
-				depth++
-			} else if built[k] == '(' {
-				if depth == 0 {
-					openParen = k
-					break
+		var parenStack []int
+		for k := 0; k < i; {
+			ch := built[k]
+			if ch == '"' {
+				k++
+				for k < i {
+					if built[k] == '"' {
+						k++
+						if k < i && built[k] == '"' {
+							k++
+							continue
+						}
+						break
+					}
+					k++
 				}
-				depth--
+				continue
 			}
+			if ch == '\'' {
+				k++
+				for k < i {
+					if built[k] == '\'' {
+						k++
+						if k < i && built[k] == '\'' {
+							k++
+							continue
+						}
+						break
+					}
+					k++
+				}
+				continue
+			}
+			if ch == '(' {
+				parenStack = append(parenStack, k)
+			} else if ch == ')' && len(parenStack) > 0 {
+				parenStack = parenStack[:len(parenStack)-1]
+			}
+			k++
 		}
-		if openParen < 0 {
+		if len(parenStack) == 0 {
 			return "", 0, 0
 		}
+		openParen = parenStack[len(parenStack)-1]
 	}
 	nameEnd := openParen
 	for nameEnd > 0 && (built[nameEnd-1] == ' ' || built[nameEnd-1] == '\t') {
@@ -1770,14 +1870,8 @@ func xlsxTplInspectEmptyAggContext(built, rest string) (string, int, int) {
 	if fnName == "SUM" {
 		return "sumArg", 0, 0
 	}
-	if sep == '(' && (fnName == "COUNT" || fnName == "COUNTA" || fnName == "MIN" || fnName == "MAX") {
-		j := 0
-		for j < len(rest) && (rest[j] == ' ' || rest[j] == '\t') {
-			j++
-		}
-		if j < len(rest) && rest[j] == ')' {
-			return "zeroCall", len(built) - nameStart, j + 1
-		}
+	if sep == '(' && rest[j] == ')' && (fnName == "COUNT" || fnName == "COUNTA" || fnName == "MIN" || fnName == "MAX") {
+		return "zeroCall", len(built) - nameStart, j + 1
 	}
 	return "", 0, 0
 }
@@ -1829,10 +1923,18 @@ func xlsxTplTryRewriteRefToken(s string, pos, tplStart, tplEnd, count int, hasSh
 						r1, c1 := bRef[0], bRef[1]
 						var valid bool
 						if belowOnly {
-							var okA, okB bool
-							r0, okA = adjustBelowOnlyRow(r0)
-							r1, okB = adjustBelowOnlyRow(r1)
-							valid = okA && okB
+							lo, hi := r0, r1
+							if lo > hi {
+								lo, hi = hi, lo
+							}
+							if aRef[2] != 0 && bRef[2] != 0 && lo <= tplStart && hi >= tplEnd {
+								r0, r1, valid = xlsxTplAdjustRowRange(r0, r1, tplStart, tplEnd, count)
+							} else {
+								var okA, okB bool
+								r0, okA = adjustBelowOnlyRow(r0)
+								r1, okB = adjustBelowOnlyRow(r1)
+								valid = okA && okB
+							}
 						} else {
 							r0, r1, valid = xlsxTplAdjustRowRange(r0, r1, tplStart, tplEnd, count)
 						}
@@ -1895,10 +1997,18 @@ func xlsxTplTryRewriteRefToken(s string, pos, tplStart, tplEnd, count int, hasSh
 					var nr1, nr2 int
 					var valid bool
 					if belowOnly {
-						var okA, okB bool
-						nr1, okA = adjustBelowOnlyRow(row1)
-						nr2, okB = adjustBelowOnlyRow(row2)
-						valid = okA && okB
+						lo, hi := row1, row2
+						if lo > hi {
+							lo, hi = hi, lo
+						}
+						if abs1 && abs2 && lo <= tplStart && hi >= tplEnd {
+							nr1, nr2, valid = xlsxTplAdjustRowRange(row1, row2, tplStart, tplEnd, count)
+						} else {
+							var okA, okB bool
+							nr1, okA = adjustBelowOnlyRow(row1)
+							nr2, okB = adjustBelowOnlyRow(row2)
+							valid = okA && okB
+						}
 					} else {
 						nr1, nr2, valid = xlsxTplAdjustRowRange(row1, row2, tplStart, tplEnd, count)
 					}
@@ -2817,6 +2927,7 @@ func xlsxTplExpandRegion(ctx context.Context, s *Sheet, tplStart, tplEnd int, lo
 			}
 		}
 		if s.wb != nil && targetName != "" {
+			s.wb.CalcChain = nil
 			s.wb.markFullDirty()
 			for i := range s.wb.DefinedNames {
 				if s.wb.DefinedNames[i].Formula != "" {
@@ -2908,6 +3019,34 @@ func xlsxTplExpandRegion(ctx context.Context, s *Sheet, tplStart, tplEnd int, lo
 						if nr, ok := xlsxTplAdjustRangeRefText(other.PivotTables[pi].SourceRef, tplStart, tplEnd, count); ok {
 							other.PivotTables[pi].SourceRef = nr
 						}
+					}
+				}
+				for hi := range other.rangeHyperlinks {
+					if other.rangeHyperlinks[hi].location != "" {
+						other.rangeHyperlinks[hi].location = xlsxTplRewriteFormula(other.rangeHyperlinks[hi].location, oName, targetName, tplStart, tplEnd, count, false, false, rewriteCtx)
+					}
+				}
+				for ti := range other.Tables {
+					tblChanged := false
+					for ci := range other.Tables[ti].Columns {
+						if other.Tables[ti].Columns[ci].CalculatedColumnFormula != "" {
+							nf := xlsxTplRewriteFormula(other.Tables[ti].Columns[ci].CalculatedColumnFormula, oName, targetName, tplStart, tplEnd, count, false, false, rewriteCtx)
+							if nf != other.Tables[ti].Columns[ci].CalculatedColumnFormula {
+								other.Tables[ti].Columns[ci].CalculatedColumnFormula = nf
+								tblChanged = true
+							}
+						}
+						if other.Tables[ti].Columns[ci].TotalsRowFormula != "" {
+							nf := xlsxTplRewriteFormula(other.Tables[ti].Columns[ci].TotalsRowFormula, oName, targetName, tplStart, tplEnd, count, false, true, rewriteCtx)
+							if nf != other.Tables[ti].Columns[ci].TotalsRowFormula {
+								other.Tables[ti].Columns[ci].TotalsRowFormula = nf
+								tblChanged = true
+							}
+						}
+					}
+					if tblChanged {
+						other.Tables[ti].origSnapshot = nil
+						other.Tables[ti].origPartPath = ""
 					}
 				}
 			}
@@ -3114,11 +3253,20 @@ func xlsxTplFillComment(cm *SheetComment, sheetName string, scope *xlsxTplScope,
 func xlsxTplFillShapes(shapes []SheetShape, sheetName string, scope *xlsxTplScope, opt WorkbookTemplateOptions) {
 	for i := range shapes {
 		sh := &shapes[i]
-		if sh.Text != "" {
+		hasParas := len(sh.Paragraphs) > 0
+		syncTextFromParas := false
+		if hasParas {
+			parasPlain := pptxParagraphsPlainText(sh.Paragraphs)
+			if sh.Text == "" || sh.Text == parasPlain {
+				syncTextFromParas = true
+			}
+		}
+		if !syncTextFromParas && sh.Text != "" {
 			if _, newText, changed := xlsxTplEvalTextTokens(sh.Text, sheetName, -1, -1, scope, opt); changed {
 				sh.Text = newText
 			}
 		}
+		parasChanged := false
 		for pi := range sh.Paragraphs {
 			runs := sh.Paragraphs[pi].Runs
 			if len(runs) == 0 {
@@ -3136,6 +3284,7 @@ func xlsxTplFillShapes(shapes []SheetShape, sheetName string, scope *xlsxTplScop
 			if !changed {
 				continue
 			}
+			parasChanged = true
 			type span struct {
 				idx   int
 				start int
@@ -3157,16 +3306,22 @@ func xlsxTplFillShapes(shapes []SheetShape, sheetName string, scope *xlsxTplScop
 			}
 			var nextRuns []SlideRun
 			var nextSrc []int
-			appendPiece := func(ri int, txt string) {
+			appendPiece := func(ri int, txt string, replaced bool) {
 				if txt == "" {
 					return
 				}
 				if len(nextRuns) > 0 && nextSrc[len(nextSrc)-1] == ri {
 					nextRuns[len(nextRuns)-1].Text += txt
+					if replaced && nextRuns[len(nextRuns)-1].Math != nil {
+						nextRuns[len(nextRuns)-1].Math = nil
+					}
 					return
 				}
-				cp := runs[ri]
+				cp := pptxTplCloneRun(runs[ri])
 				cp.Text = txt
+				if replaced && cp.Math != nil {
+					cp.Math = nil
+				}
 				nextRuns = append(nextRuns, cp)
 				nextSrc = append(nextSrc, ri)
 			}
@@ -3178,7 +3333,7 @@ func xlsxTplFillShapes(shapes []SheetShape, sheetName string, scope *xlsxTplScop
 						end = b
 					}
 					if end > a {
-						appendPiece(ri, full[a:end])
+						appendPiece(ri, full[a:end], false)
 						a = end
 					} else {
 						a++
@@ -3201,14 +3356,23 @@ func xlsxTplFillShapes(shapes []SheetShape, sheetName string, scope *xlsxTplScop
 							stylePos = cand
 						}
 					}
-					appendPiece(findRun(stylePos), rep.newText)
+					appendPiece(findRun(stylePos), rep.newText, true)
 				}
 				last = rep.end
 			}
 			if last < len(full) {
 				appendRange(last, len(full))
 			}
+			if len(nextRuns) == 0 && len(runs) > 0 {
+				emptyRun := pptxTplCloneRun(runs[0])
+				emptyRun.Text = ""
+				emptyRun.Math = nil
+				nextRuns = []SlideRun{emptyRun}
+			}
 			sh.Paragraphs[pi].Runs = nextRuns
+		}
+		if syncTextFromParas && parasChanged {
+			sh.Text = pptxParagraphsPlainText(sh.Paragraphs)
 		}
 		if len(sh.Children) > 0 {
 			xlsxTplFillShapes(sh.Children, sheetName, scope, opt)
@@ -3252,11 +3416,66 @@ func xlsxTplFillSheetScalars(ctx context.Context, s *Sheet, rootScope *xlsxTplSc
 	}
 	for ti := range s.Tables {
 		tbl := &s.Tables[ti]
+		hasHeader := tbl.HeaderRowCount > 0
+		hdrRow := tbl.Ref.StartRow
+		usedColNames := make(map[string]bool, len(tbl.Columns))
 		for ci := range tbl.Columns {
-			if tbl.Columns[ci].Name != "" {
+			hdrCol := tbl.Ref.StartCol + ci
+			if hasHeader {
+				if rowCells := s.Rows[hdrRow]; rowCells != nil {
+					if hdrCell, exists := rowCells[hdrCol]; exists {
+						if txt := xlsxCellSearchText(hdrCell); strings.TrimSpace(txt) != "" {
+							usedColNames[strings.ToLower(txt)] = true
+						}
+						continue
+					}
+				}
+			}
+			if tbl.Columns[ci].Name != "" && len(xlsxTplScanTokens(tbl.Columns[ci].Name, opt.OpenDelim, opt.CloseDelim)) == 0 {
+				usedColNames[strings.ToLower(tbl.Columns[ci].Name)] = true
+			}
+		}
+		allocColName := func(base int) string {
+			for n := base; ; n++ {
+				cand := "Column" + strconv.Itoa(n)
+				low := strings.ToLower(cand)
+				if !usedColNames[low] {
+					usedColNames[low] = true
+					return cand
+				}
+			}
+		}
+		for ci := range tbl.Columns {
+			hdrCol := tbl.Ref.StartCol + ci
+			hasHdrCell := false
+			var hdrCell Cell
+			if hasHeader {
+				if rowCells := s.Rows[hdrRow]; rowCells != nil {
+					hdrCell, hasHdrCell = rowCells[hdrCol]
+				}
+			}
+			if hasHdrCell {
+				hdrText := xlsxCellSearchText(hdrCell)
+				if strings.TrimSpace(hdrText) == "" {
+					hdrText = allocColName(ci + 1)
+				} else {
+					usedColNames[strings.ToLower(hdrText)] = true
+				}
+				if tbl.Columns[ci].Name != hdrText {
+					tbl.Columns[ci].Name = hdrText
+					tbl.origSnapshot = nil
+				}
+			} else if tbl.Columns[ci].Name != "" {
 				if _, v, chg := xlsxTplEvalTextTokens(tbl.Columns[ci].Name, s.Name, -1, -1, rootScope, opt); chg {
+					if strings.TrimSpace(v) == "" {
+						v = allocColName(ci + 1)
+					} else {
+						usedColNames[strings.ToLower(v)] = true
+					}
 					tbl.Columns[ci].Name = v
 					tbl.origSnapshot = nil
+				} else {
+					usedColNames[strings.ToLower(tbl.Columns[ci].Name)] = true
 				}
 			}
 			if tbl.Columns[ci].TotalsRowLabel != "" {
@@ -3298,20 +3517,24 @@ func xlsxTplFillSheetScalars(ctx context.Context, s *Sheet, rootScope *xlsxTplSc
 			continue
 		}
 		chartChanged := false
-		if ch.Title != "" {
-			if _, v, chg := xlsxTplEvalTextTokens(ch.Title, s.Name, -1, -1, rootScope, opt); chg {
-				ch.Title = v
-				chartChanged = true
-			}
-		}
 		if len(ch.TitleRichText) > 0 {
 			plain := xlsxTplChartRichPlainText(ch.TitleRichText)
-			if repls, _, chg := xlsxTplEvalTextTokens(plain, s.Name, -1, -1, rootScope, opt); chg {
-				newRuns, richPlain := xlsxTplReplaceChartRichRuns(ch.TitleRichText, repls, len(opt.OpenDelim))
-				ch.TitleRichText = newRuns
-				if ch.Title != "" {
+			if len(xlsxTplScanTokens(plain, opt.OpenDelim, opt.CloseDelim)) > 0 {
+				if repls, _, chg := xlsxTplEvalTextTokens(plain, s.Name, -1, -1, rootScope, opt); chg {
+					newRuns, richPlain := xlsxTplReplaceChartRichRuns(ch.TitleRichText, repls, len(opt.OpenDelim))
+					ch.TitleRichText = newRuns
 					ch.Title = richPlain
+					chartChanged = true
 				}
+			} else if ch.Title != "" {
+				if _, v, chg := xlsxTplEvalTextTokens(ch.Title, s.Name, -1, -1, rootScope, opt); chg {
+					ch.Title = v
+					chartChanged = true
+				}
+			}
+		} else if ch.Title != "" {
+			if _, v, chg := xlsxTplEvalTextTokens(ch.Title, s.Name, -1, -1, rootScope, opt); chg {
+				ch.Title = v
 				chartChanged = true
 			}
 		}
@@ -3359,7 +3582,16 @@ func xlsxTplRenameSheets(wb *Workbook, rootScope *xlsxTplScope, opt WorkbookTemp
 			continue
 		}
 		target := xlsxTplSanitizeSheetName(replaced)
-		if target == "" || target == oldName {
+		if target == "" {
+			for idx := 1; ; idx++ {
+				cand := "Sheet" + strconv.Itoa(idx)
+				if wb.SheetIndex(cand) < 0 {
+					target = cand
+					break
+				}
+			}
+		}
+		if target == oldName {
 			continue
 		}
 		if err := wb.RenameSheet(oldName, target); err != nil {
@@ -3592,9 +3824,10 @@ func (wb *Workbook) FillTemplateContext(ctx context.Context, data map[string]any
 	if err := xlsxTplRenameSheets(out, rootScope, opt); err != nil {
 		return nil, err
 	}
+	out.CalcChain = nil
 	out.markFullDirty()
 	if !opt.SkipEvaluateFormulas {
-		if err := out.EvaluateFormulasContext(ctx); err != nil {
+		if err := out.EvaluateFormulasContext(ctx, opt.EvalOptions...); err != nil {
 			return nil, err
 		}
 		if err := xlsxTplRefreshCharts(out); err != nil {

@@ -2395,8 +2395,9 @@ func docxStreamInferRowColWidths(row WordTableRow, secAvailW float64) []float64 
 	if numCols <= 0 {
 		numCols = 1
 	}
-	if numCols > docxMaxTableGridCols {
-		numCols = docxMaxTableGridCols
+	colLimit := max(len(row.Cells)*2, docxMaxTableGridCols)
+	if numCols > colLimit {
+		numCols = colLimit
 	}
 	colWidths := make([]float64, numCols)
 	fixedSum := 0.0
@@ -2736,6 +2737,9 @@ func docxStreamWriteTableRow(s *docxWriterState, b *bytes.Buffer, part string, r
 		b.WriteString(`</w:trPr>`)
 	}
 	colCap := max(len(colWidths), docxMaxTableGridCols)
+	if s != nil && s.srcPkg != nil && s.srcPkg.maxDepth < 0 {
+		colCap = 0
+	}
 	col := docxClampGridCount(row.GridBefore, len(colWidths))
 	var openCellSDTs []*WordSDT
 	for _, cell := range row.Cells {
@@ -5816,6 +5820,22 @@ func (w *WordStreamWriter) BeginComment(comment WordComment) (int, error) {
 	if len(comment.Mentions) > 0 {
 		cm.Mentions = append([]WordCommentMention(nil), comment.Mentions...)
 	}
+	if len(comment.Reactions) > 0 {
+		cm.Reactions = make([]WordCommentReaction, len(comment.Reactions))
+		for i, rx := range comment.Reactions {
+			cm.Reactions[i] = WordCommentReaction{
+				Type:  rx.Type,
+				Users: append([]WordCommentReactionUser(nil), rx.Users...),
+			}
+		}
+	}
+	if comment.Task != nil {
+		tk := *comment.Task
+		if len(comment.Task.AssignedTo) > 0 {
+			tk.AssignedTo = append([]WordCommentTaskUser(nil), comment.Task.AssignedTo...)
+		}
+		cm.Task = &tk
+	}
 	cm.RawExtXML = bytes.Clone(comment.RawExtXML)
 	w.comments = append(w.comments, cm)
 	if w.openComments == nil {
@@ -8481,11 +8501,16 @@ func (r *WordBlockReader) HasTableRows() bool {
 	return r.inStreamTable
 }
 
-// newSubScanner 从对象池借用继承根命名空间作用域的块级xmlScanner（零分配共享容量封顶根命名空间切片，调用方使用完毕应调用releaseXMLScanner归还）
+// newSubScanner 从对象池借用继承根命名空间作用域的块级xmlScanner（为每个子扫描器分配独立命名空间副本防止归还清零破坏缓存，调用方使用完毕应调用releaseXMLScanner归还）
 // 入参: raw 待扫描的子元素XML字节
 // 返回: *xmlScanner 继承根命名空间作用域的池化XML扫描器
 func (r *WordBlockReader) newSubScanner(raw []byte) *xmlScanner {
-	sub := acquireXMLScanner(raw)
+	var sub *xmlScanner
+	if r != nil && r.parser != nil && r.parser.pkg != nil && r.parser.pkg.maxDepth != 0 {
+		sub = acquireXMLScannerWithDepth(raw, r.parser.pkg.maxDepth)
+	} else {
+		sub = acquireXMLScanner(raw)
+	}
 	if r != nil && r.sc != nil && len(r.sc.nsStack) > 0 {
 		srcNS := r.sc.nsStack
 		n := len(srcNS)
@@ -8514,7 +8539,7 @@ func (r *WordBlockReader) newSubScanner(raw []byte) *xmlScanner {
 			r.cachedNSStack = stack[:n:n]
 			r.cachedNSRaw = append(r.cachedNSRaw[:0], srcNS...)
 		}
-		sub.nsStack = r.cachedNSStack
+		sub.nsStack = append([]xmlNSBinding(nil), r.cachedNSStack...)
 	}
 	return sub
 }
@@ -9955,7 +9980,13 @@ func (d *WordDocument) ExecuteMailMergeStreamFuncContext(ctx context.Context, w 
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	sw, err := NewWordStreamWriter(w, writeOpts...)
+	allWriteOpts := writeOpts
+	if !d.Properties.isZero() {
+		allWriteOpts = make([]WriteOption, 0, len(writeOpts)+1)
+		allWriteOpts = append(allWriteOpts, WithProperties(d.Properties))
+		allWriteOpts = append(allWriteOpts, writeOpts...)
+	}
+	sw, err := NewWordStreamWriter(w, allWriteOpts...)
 	if err != nil {
 		return 0, err
 	}
@@ -9983,6 +10014,12 @@ func (d *WordDocument) ExecuteMailMergeStreamFuncContext(ctx context.Context, w 
 			return 0, err
 		}
 	}
+	if d.LatentStyles != nil {
+		if err := sw.SetLatentStyles(d.LatentStyles); err != nil {
+			sw.Abort()
+			return 0, err
+		}
+	}
 	if len(d.DocVars) > 0 {
 		if err := sw.SetDocVars(d.DocVars); err != nil {
 			sw.Abort()
@@ -9995,11 +10032,50 @@ func (d *WordDocument) ExecuteMailMergeStreamFuncContext(ctx context.Context, w 
 			return 0, err
 		}
 	}
+	if d.FootnoteProperties != nil {
+		if err := sw.SetFootnoteProperties(d.FootnoteProperties); err != nil {
+			sw.Abort()
+			return 0, err
+		}
+	}
+	if d.EndnoteProperties != nil {
+		if err := sw.SetEndnoteProperties(d.EndnoteProperties); err != nil {
+			sw.Abort()
+			return 0, err
+		}
+	}
+	if len(d.FootnoteSeparator) > 0 || len(d.FootnoteContinuationSeparator) > 0 || len(d.FootnoteContinuationNotice) > 0 {
+		if err := sw.SetFootnoteSeparators(d.FootnoteSeparator, d.FootnoteContinuationSeparator, d.FootnoteContinuationNotice); err != nil {
+			sw.Abort()
+			return 0, err
+		}
+	}
+	if len(d.EndnoteSeparator) > 0 || len(d.EndnoteContinuationSeparator) > 0 || len(d.EndnoteContinuationNotice) > 0 {
+		if err := sw.SetEndnoteSeparators(d.EndnoteSeparator, d.EndnoteContinuationSeparator, d.EndnoteContinuationNotice); err != nil {
+			sw.Abort()
+			return 0, err
+		}
+	}
+	if d.MathProperties != nil {
+		if err := sw.SetMathProperties(d.MathProperties); err != nil {
+			sw.Abort()
+			return 0, err
+		}
+	}
+	if d.NoLineBreaksBefore != "" || d.NoLineBreaksAfter != "" {
+		if err := sw.SetLineBreakRules(d.NoLineBreaksBefore, d.NoLineBreaksAfter); err != nil {
+			sw.Abort()
+			return 0, err
+		}
+	}
 	if d.DefaultTabStop > 0 {
 		if err := sw.SetDefaultTabStop(d.DefaultTabStop); err != nil {
 			sw.Abort()
 			return 0, err
 		}
+	}
+	if len(d.People) > 0 && sw.st != nil {
+		sw.st.people = append([]WordPerson(nil), d.People...)
 	}
 	for _, ef := range d.EmbeddedFonts {
 		if err := sw.AddEmbeddedFont(ef); err != nil {
@@ -10011,6 +10087,140 @@ func (d *WordDocument) ExecuteMailMergeStreamFuncContext(ctx context.Context, w 
 		if err := sw.AddCustomXML(cx); err != nil {
 			sw.Abort()
 			return 0, err
+		}
+	}
+	nextFN := sw.tplMaxFootnoteID
+	nextEN := sw.tplMaxEndnoteID
+	nextCmt := sw.tplMaxCommentID
+	usedParaIDs := make(map[string]bool)
+	usedDurableIDs := make(map[string]bool)
+	nextParaSeq := uint32(0x20000001)
+	nextDurableSeq := uint32(0x20000001)
+	usedBMs := make(map[string]bool)
+	registerMergedAux := func(doc *WordDocument) {
+		if doc == nil {
+			return
+		}
+		fnMap := make(map[int]int, len(doc.Footnotes))
+		for i := range doc.Footnotes {
+			oldID := doc.Footnotes[i].ID
+			nextFN++
+			doc.Footnotes[i].ID = nextFN
+			if oldID > 0 {
+				fnMap[oldID] = nextFN
+			}
+		}
+		enMap := make(map[int]int, len(doc.Endnotes))
+		for i := range doc.Endnotes {
+			oldID := doc.Endnotes[i].ID
+			nextEN++
+			doc.Endnotes[i].ID = nextEN
+			if oldID > 0 {
+				enMap[oldID] = nextEN
+			}
+		}
+		cmtMap := make(map[int]int, len(doc.Comments))
+		paraIDMap := make(map[string]string, len(doc.Comments))
+		for i := range doc.Comments {
+			oldID := doc.Comments[i].ID
+			nextCmt++
+			doc.Comments[i].ID = nextCmt
+			if oldID >= 0 {
+				cmtMap[oldID] = nextCmt
+			}
+			oldPID := strings.ToUpper(strings.TrimSpace(doc.Comments[i].ParaID))
+			if oldPID != "" && usedParaIDs[oldPID] {
+				for {
+					cand := docxFormatParaID(nextParaSeq)
+					nextParaSeq++
+					if nextParaSeq == 0 {
+						nextParaSeq = 1
+					}
+					if !usedParaIDs[cand] {
+						usedParaIDs[cand] = true
+						paraIDMap[oldPID] = cand
+						doc.Comments[i].ParaID = cand
+						break
+					}
+				}
+			} else if oldPID != "" {
+				usedParaIDs[oldPID] = true
+			}
+			if did, ok := docxNormalizeValidDurableID(doc.Comments[i].DurableID); ok {
+				if usedDurableIDs[did] {
+					for {
+						cand := docxFormatHexUpper(uint64(nextDurableSeq), 8)
+						nextDurableSeq++
+						if !usedDurableIDs[cand] {
+							usedDurableIDs[cand] = true
+							doc.Comments[i].DurableID = cand
+							break
+						}
+					}
+				} else {
+					usedDurableIDs[did] = true
+					doc.Comments[i].DurableID = did
+				}
+			}
+		}
+		for i := range doc.Comments {
+			pp := strings.ToUpper(strings.TrimSpace(doc.Comments[i].ParentParaID))
+			if np, ok := paraIDMap[pp]; ok {
+				doc.Comments[i].ParentParaID = np
+			}
+		}
+		otherBMs := make(map[string]bool, len(doc.Bookmarks))
+		docxCollectDocumentBookmarks(doc, otherBMs)
+		bmMap := make(map[string]string)
+		for nm := range otherBMs {
+			if usedBMs[nm] {
+				for k := 2; ; k++ {
+					cand := nm + "_" + strconv.Itoa(k)
+					if !usedBMs[cand] && !otherBMs[cand] {
+						usedBMs[cand] = true
+						bmMap[nm] = cand
+						break
+					}
+				}
+			} else {
+				usedBMs[nm] = true
+			}
+		}
+		if len(fnMap) > 0 || len(enMap) > 0 || len(cmtMap) > 0 || len(bmMap) > 0 {
+			seenHF := make(map[*WordHeaderFooter]bool)
+			for _, sec := range doc.Sections {
+				if sec == nil {
+					continue
+				}
+				docxRemapBlocksIDs(sec.Blocks, nil, cmtMap, fnMap, enMap, bmMap)
+				for _, hf := range []*WordHeaderFooter{sec.Header, sec.Footer, sec.FirstHeader, sec.FirstFooter, sec.EvenHeader, sec.EvenFooter} {
+					if hf != nil && !seenHF[hf] {
+						seenHF[hf] = true
+						docxRemapBlocksIDs(hf.Blocks, nil, cmtMap, fnMap, enMap, bmMap)
+					}
+				}
+			}
+			for i := range doc.Footnotes {
+				docxRemapBlocksIDs(doc.Footnotes[i].Blocks, nil, cmtMap, fnMap, enMap, bmMap)
+			}
+			for i := range doc.Endnotes {
+				docxRemapBlocksIDs(doc.Endnotes[i].Blocks, nil, cmtMap, fnMap, enMap, bmMap)
+			}
+			for i := range doc.Comments {
+				docxRemapBlocksIDs(doc.Comments[i].Blocks, nil, cmtMap, fnMap, enMap, bmMap)
+			}
+		}
+		for _, fn := range doc.Footnotes {
+			sw.collectBlocksRunes(fn.Blocks)
+			sw.footnotes = append(sw.footnotes, WordNote{ID: fn.ID, Blocks: docxCloneBlocks(fn.Blocks)})
+		}
+		for _, en := range doc.Endnotes {
+			sw.collectBlocksRunes(en.Blocks)
+			sw.endnotes = append(sw.endnotes, WordNote{ID: en.ID, Blocks: docxCloneBlocks(en.Blocks)})
+		}
+		for _, c := range doc.Comments {
+			sw.collectBlocksRunes(c.Blocks)
+			sw.comments = append(sw.comments, docxCloneComment(c))
 		}
 	}
 	firstSectionWritten := false
@@ -10029,12 +10239,67 @@ func (d *WordDocument) ExecuteMailMergeStreamFuncContext(ctx context.Context, w 
 			break
 		}
 		recordCount++
-		merged, merr := d.ExecuteMailMergeWithRegionsContext(ctx, rec, mergeOpts)
+		merged, merr := d.executeMailMergeWithRegionsContext(ctx, rec, recordCount, recordCount, mergeOpts)
 		if merr != nil {
 			sw.Abort()
 			return 0, merr
 		}
-		for _, sec := range merged.Sections {
+		registerMergedAux(merged)
+		for si, sec := range merged.Sections {
+			if sec == nil {
+				continue
+			}
+			secCopy := docxCloneSection(sec)
+			secCopy.Blocks = nil
+			if !firstSectionWritten {
+				if err := sw.SetPageSetup(*secCopy); err != nil {
+					sw.Abort()
+					return 0, err
+				}
+				firstSectionWritten = true
+			} else {
+				if si == 0 && recordCount > 1 {
+					unlink := false
+					secCopy.LinkToPrevious = &unlink
+					if secCopy.Header == nil {
+						secCopy.headerUnlinked = true
+					}
+					if secCopy.Footer == nil {
+						secCopy.footerUnlinked = true
+					}
+					if secCopy.FirstHeader == nil {
+						secCopy.firstHeaderUnlinked = true
+					}
+					if secCopy.FirstFooter == nil {
+						secCopy.firstFooterUnlinked = true
+					}
+					if secCopy.EvenHeader == nil {
+						secCopy.evenHeaderUnlinked = true
+					}
+					if secCopy.EvenFooter == nil {
+						secCopy.evenFooterUnlinked = true
+					}
+				}
+				if secCopy.SectionType == "" || (si == 0 && strings.EqualFold(secCopy.SectionType, "continuous")) {
+					secCopy.SectionType = "nextPage"
+				}
+				if err := sw.WriteSectionBreak(*secCopy); err != nil {
+					sw.Abort()
+					return 0, err
+				}
+			}
+			for _, blk := range sec.Blocks {
+				if err := sw.WriteBlock(blk); err != nil {
+					sw.Abort()
+					return 0, err
+				}
+			}
+		}
+	}
+	if recordCount == 0 && len(d.Sections) > 0 {
+		emptyDoc := docxCloneDocument(d)
+		registerMergedAux(emptyDoc)
+		for _, sec := range emptyDoc.Sections {
 			if sec == nil {
 				continue
 			}
@@ -10060,20 +10325,6 @@ func (d *WordDocument) ExecuteMailMergeStreamFuncContext(ctx context.Context, w 
 					sw.Abort()
 					return 0, err
 				}
-			}
-		}
-	}
-	if recordCount == 0 && len(d.Sections) > 0 && d.Sections[0] != nil {
-		secCopy := docxCloneSection(d.Sections[0])
-		secCopy.Blocks = nil
-		if err := sw.SetPageSetup(*secCopy); err != nil {
-			sw.Abort()
-			return 0, err
-		}
-		for _, blk := range d.Sections[0].Blocks {
-			if err := sw.WriteBlock(blk); err != nil {
-				sw.Abort()
-				return 0, err
 			}
 		}
 	}

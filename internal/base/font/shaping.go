@@ -432,18 +432,29 @@ type gposScriptData struct {
 
 // gposRunState 保存GPOS定位执行期间单个字形的设计空间偏移、附着关系与连笔链状态
 type gposRunState struct {
-	xPlace       float64
-	yPlace       float64
-	xAdv         float64
-	yAdv         float64
-	rtlAdvShift  float64
-	origAdv      float64
-	attached     bool
-	attachParent int
-	attachDX     float64
-	attachDY     float64
-	cursiveNext  int
-	cursiveDY    float64
+	xPlace              float64
+	yPlace              float64
+	xAdv                float64
+	yAdv                float64
+	rtlAdvShift         float64
+	origAdv             float64
+	attached            bool
+	attachParent        int
+	attachDX            float64
+	attachDY            float64
+	cursiveNext         int
+	cursiveDY           float64
+	cursiveEntryApplied bool
+	cursiveEntryShift   float64
+	cursiveExitApplied  bool
+	cursiveExitShift    float64
+}
+
+// otPosTracker 维护嵌套GSUB上下文查找栈上共享的输入位置槽位与右开边界以在连字或多替换时精确重映射存活字形
+type otPosTracker struct {
+	parent   *otPosTracker
+	inPos    []int
+	endBound *int
 }
 
 // otLigatureRule 保存GSUB连字替换规则的后续组件及目标连字GID
@@ -2719,11 +2730,6 @@ func parseGSUBLigatureSubstWithBudget(sub []byte, dst map[uint16][]otLigatureRul
 				}
 				rules = append(rules, otLigatureRule{components: comps, ligGID: ligGID})
 			}
-			if len(rules) > 1 {
-				sort.SliceStable(rules, func(i, j int) bool {
-					return len(rules[i].components) > len(rules[j].components)
-				})
-			}
 			lsCache[lsOff] = rules
 		}
 		if len(rules) == 0 {
@@ -2748,13 +2754,6 @@ func parseGSUBLigatureSubstWithBudget(sub []byte, dst map[uint16][]otLigatureRul
 		}
 		return true
 	})
-	for first := range dirty {
-		rules := dst[first]
-		sort.SliceStable(rules, func(i, j int) bool {
-			return len(rules[i].components) > len(rules[j].components)
-		})
-		dst[first] = rules
-	}
 }
 
 // parseSeqLookupRecords 从字节切片指定位置解析OpenType SequenceLookupRecord数组
@@ -3640,13 +3639,6 @@ func (ctx *gsubParseCtx) parseLookup(gsub []byte, llOff, idx int) otGSUBLookup {
 						m[first] = append(existing, rules...)
 					}
 				}
-			}
-			for first := range dirty {
-				rules := m[first]
-				sort.SliceStable(rules, func(i, j int) bool {
-					return len(rules[i].components) > len(rules[j].components)
-				})
-				m[first] = rules
 			}
 			if len(m) > 0 {
 				lk.ligatures = m
@@ -5109,16 +5101,27 @@ func (s *sfntShaping) applyGPOSLookupAtDir(gids []uint16, compIdxs []int, state 
 			entryX := float64(nextRec.entry.x) + s.evalVarDelta(nextRec.entry.xVar, coords)
 			entryY := float64(nextRec.entry.y) + s.evalVarDelta(nextRec.entry.yVar, coords)
 			if lk.lookupFlag&lookupFlagRightToLeft != 0 {
-				state[nextPos].xAdv = entryX - state[nextPos].origAdv
-				state[nextPos].rtlAdvShift = 0
+				if state[pos].cursiveExitApplied {
+					state[pos].xPlace += state[pos].cursiveExitShift
+					state[pos].xAdv += state[pos].cursiveExitShift
+				}
+				state[nextPos].xAdv = state[nextPos].xPlace + state[nextPos].rtlAdvShift + entryX - state[nextPos].origAdv
 				state[pos].xPlace -= exitX
 				state[pos].xAdv -= exitX
+				state[pos].cursiveExitApplied = true
+				state[pos].cursiveExitShift = exitX
 				state[pos].cursiveNext = nextPos
 				state[pos].cursiveDY = entryY - exitY
 			} else {
-				state[pos].xAdv += exitX - state[pos].origAdv
+				if state[nextPos].cursiveEntryApplied {
+					state[nextPos].xPlace += state[nextPos].cursiveEntryShift
+					state[nextPos].xAdv += state[nextPos].cursiveEntryShift
+				}
+				state[pos].xAdv = state[pos].xPlace + exitX - state[pos].origAdv
 				state[nextPos].xPlace -= entryX
 				state[nextPos].xAdv -= entryX
+				state[nextPos].cursiveEntryApplied = true
+				state[nextPos].cursiveEntryShift = entryX
 				state[nextPos].cursiveNext = pos
 				state[nextPos].cursiveDY = exitY - entryY
 			}
@@ -5441,26 +5444,45 @@ func (s *sfntShaping) applyGPOSWithFeaturesForLangCoordsDirInto(dst []GlyphPos, 
 		}
 		return out
 	}
-	cursiveYResolved := make([]bool, n)
+	cursiveState := make([]uint8, n)
 	cursiveY := make([]float64, n)
-	var resolveCursiveY func(idx, depth int) float64
-	resolveCursiveY = func(idx, depth int) float64 {
-		if idx < 0 || idx >= n || depth > 64 {
-			return 0
-		}
-		if cursiveYResolved[idx] {
-			return cursiveY[idx]
-		}
-		cursiveYResolved[idx] = true
-		y := state[idx].yPlace
-		if state[idx].cursiveNext >= 0 {
-			y += state[idx].cursiveDY + resolveCursiveY(state[idx].cursiveNext, depth+1)
-		}
-		cursiveY[idx] = y
-		return y
-	}
+	var cursiveChain []int
 	for i := 0; i < n; i++ {
-		resolveCursiveY(i, 0)
+		if cursiveState[i] != 0 {
+			continue
+		}
+		cursiveChain = cursiveChain[:0]
+		cur := i
+		var tailY float64
+		for cur >= 0 && cur < n {
+			if cursiveState[cur] == 2 {
+				tailY = cursiveY[cur]
+				break
+			}
+			if cursiveState[cur] == 1 {
+				tailY = 0
+				break
+			}
+			cursiveState[cur] = 1
+			cursiveChain = append(cursiveChain, cur)
+			nxt := state[cur].cursiveNext
+			if nxt < 0 || nxt >= n {
+				tailY = 0
+				break
+			}
+			cur = nxt
+		}
+		accY := tailY
+		for k := len(cursiveChain) - 1; k >= 0; k-- {
+			idx := cursiveChain[k]
+			y := state[idx].yPlace
+			if state[idx].cursiveNext >= 0 && state[idx].cursiveNext < n {
+				y += state[idx].cursiveDY + accY
+			}
+			cursiveY[idx] = y
+			cursiveState[idx] = 2
+			accY = y
+		}
 	}
 	curX := make([]float64, n)
 	accX := 0.0
@@ -5848,6 +5870,13 @@ func (s *sfntShaping) matchContextRuleInSyllable(rule *otContextRule, items []Sh
 // 入参: items 当前带元数据字形序列, pos 应用起始下标, lkIdx GSUB查找表索引, reqMask 要求字形具备的特征位掩码（0表示全局）, syl 继承的音节隔离编号（0表示不限制）, enforceSyl 是否按当前字形音节边界隔离, depth 嵌套递归深度, maxLen 累计输出字形安全上限, budget 跨递归共享剩余查找步数指针
 // 返回: []ShapedGlyph 替换后的字形序列, int 位置推进步长, bool 是否发生替换
 func (s *sfntShaping) applyLookupAtInfoMasked(items []ShapedGlyph, pos int, lkIdx uint16, reqMask uint32, syl uint16, enforceSyl bool, depth int, maxLen int, budget *int) ([]ShapedGlyph, int, bool) {
+	return s.applyLookupAtInfoMaskedTracked(items, pos, lkIdx, reqMask, syl, enforceSyl, depth, maxLen, budget, nil)
+}
+
+// applyLookupAtInfoMaskedTracked 执行单步GSUB查找并沿嵌套上下文追踪链按真实消耗或展开字形位置精确重映射所有外层输入槽位与结束边界
+// 入参: items 当前带元数据字形序列, pos 应用起始下标, lkIdx GSUB查找表索引, reqMask 要求字形具备的特征位掩码（0表示全局）, syl 继承的音节隔离编号（0表示不限制）, enforceSyl 是否按当前字形音节边界隔离, depth 嵌套递归深度, maxLen 累计输出字形安全上限, budget 跨递归共享剩余查找步数指针, tracker 外层嵌套上下文位置追踪链
+// 返回: []ShapedGlyph 替换后的字形序列, int 位置推进步长, bool 是否发生替换
+func (s *sfntShaping) applyLookupAtInfoMaskedTracked(items []ShapedGlyph, pos int, lkIdx uint16, reqMask uint32, syl uint16, enforceSyl bool, depth int, maxLen int, budget *int, tracker *otPosTracker) ([]ShapedGlyph, int, bool) {
 	if depth > 8 || pos < 0 || pos >= len(items) {
 		return items, 1, false
 	}
@@ -5890,6 +5919,18 @@ func (s *sfntShaping) applyLookupAtInfoMasked(items []ShapedGlyph, pos int, lkId
 				out = append(out, ShapedGlyph{GID: g, SourceIndex: src.SourceIndex, SourceEnd: src.SourceEnd, CompIndex: src.CompIndex, Mask: src.Mask, Syllable: src.Syllable, Barrier: src.Barrier})
 			}
 			out = append(out, items[pos+1:]...)
+			if delta := len(seq) - 1; delta != 0 {
+				for tr := tracker; tr != nil; tr = tr.parent {
+					for j := range tr.inPos {
+						if tr.inPos[j] > pos {
+							tr.inPos[j] += delta
+						}
+					}
+					if tr.endBound != nil && pos < *tr.endBound {
+						*tr.endBound += delta
+					}
+				}
+			}
 			return out, len(seq), true
 		}
 	case gsubTypeAlternate:
@@ -5969,6 +6010,39 @@ func (s *sfntShaping) applyLookupAtInfoMasked(items []ShapedGlyph, pos int, lkId
 				nextPos++
 			}
 			out = append(out, items[nextPos:]...)
+			for tr := tracker; tr != nil; tr = tr.parent {
+				for j, idx := range tr.inPos {
+					if idx <= pos {
+						continue
+					}
+					removed := 0
+					deleted := false
+					for m := 1; m < need; m++ {
+						if idx == matchPos[m] {
+							deleted = true
+							break
+						}
+						if idx < matchPos[m] {
+							break
+						}
+						removed++
+					}
+					if deleted {
+						tr.inPos[j] = -1
+					} else {
+						tr.inPos[j] = idx - removed
+					}
+				}
+				if tr.endBound != nil {
+					removedBefore := 0
+					for m := 1; m < need; m++ {
+						if matchPos[m] < *tr.endBound {
+							removedBefore++
+						}
+					}
+					*tr.endBound -= removedBefore
+				}
+			}
 			return out, 1, true
 		}
 	case gsubTypeContext, gsubTypeChaining:
@@ -5992,6 +6066,7 @@ func (s *sfntShaping) applyLookupAtInfoMasked(items []ShapedGlyph, pos int, lkId
 			cur := items
 			applied := false
 			endBound := inPos[len(inPos)-1] + 1
+			tr := otPosTracker{parent: tracker, inPos: inPos, endBound: &endBound}
 			for _, rec := range lk.context[i].records {
 				if budget != nil && *budget <= 0 {
 					break
@@ -6003,41 +6078,29 @@ func (s *sfntShaping) applyLookupAtInfoMasked(items []ShapedGlyph, pos int, lkId
 				if tPos < 0 || tPos >= len(cur) {
 					continue
 				}
-				oldLen := len(cur)
-				nextItems, subStep, hit := s.applyLookupAtInfoMasked(cur, tPos, rec.lookupIndex, 0, syl, false, depth+1, maxLen, budget)
+				nextItems, subStep, hit := s.applyLookupAtInfoMaskedTracked(cur, tPos, rec.lookupIndex, 0, syl, false, depth+1, maxLen, budget, &tr)
 				if hit {
 					applied = true
 					if subStep < 1 {
 						subStep = 1
 					}
-					delta := len(nextItems) - oldLen
 					cur = nextItems
-					if delta != 0 {
-						delEnd := tPos
-						if delta < 0 {
-							delEnd = tPos - delta
-						}
-						for j := range inPos {
-							if inPos[j] > tPos {
-								if delta < 0 && inPos[j] <= delEnd {
-									inPos[j] = -1
-								} else {
-									inPos[j] += delta
-								}
-							}
-						}
-					}
-					if tPos < endBound {
-						endBound += delta
-					}
 					if subEnd := tPos + subStep; subEnd > endBound {
 						endBound = subEnd
 					}
 				}
 			}
 			if len(lk.context[i].records) == 0 || applied {
-				if lastEnd := inPos[len(inPos)-1] + 1; lastEnd > endBound {
-					endBound = lastEnd
+				for k := len(inPos) - 1; k >= 0; k-- {
+					if inPos[k] >= 0 {
+						if lastEnd := inPos[k] + 1; lastEnd > endBound {
+							endBound = lastEnd
+						}
+						break
+					}
+				}
+				if endBound > len(cur) {
+					endBound = len(cur)
 				}
 				step := endBound - pos
 				if step < 1 {

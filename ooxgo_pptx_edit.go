@@ -3740,11 +3740,13 @@ func (p *Presentation) ApplyTheme(theme *Theme) error {
 		if m != nil && len(m.ColorMap) > 0 {
 			layers = append(layers, m.ColorMap)
 		}
-		if ly != nil && !ly.ResetColorMap && len(ly.ColorMapOverride) > 0 {
-			layers = append(layers, ly.ColorMapOverride)
-		}
-		if len(sl.ColorMapOverride) > 0 {
-			layers = append(layers, sl.ColorMapOverride)
+		if !sl.ResetColorMap {
+			if ly != nil && !ly.ResetColorMap && len(ly.ColorMapOverride) > 0 {
+				layers = append(layers, ly.ColorMapOverride)
+			}
+			if len(sl.ColorMapOverride) > 0 {
+				layers = append(layers, sl.ColorMapOverride)
+			}
 		}
 		cm := pptxMergeColorMapLayers(layers...)
 		for _, el := range sl.Elements {

@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -32,15 +33,18 @@ import (
 	"weak"
 )
 
-// 全局本地字体文件弱缓存单文件上限、受限读上限、本地文件常驻强引用缓存LRU上限、系统共享解析器强LRU驻留上限与负缓存容量上限常量
+// 全局本地字体文件弱缓存单文件上限、本地文件常驻强引用缓存LRU上限、系统共享解析器强LRU驻留上限与负缓存容量上限常量
 const (
 	maxCachedFontFileBytes      = 64 << 20
-	maxLocalFontReadBytes       = 256 << 20
 	defaultLocalFontPinMaxBytes = 64 << 20
 	defaultSystemPinMaxBytes    = 64 << 20
 	maxBoundedNegQueryEntries   = 1024
 	maxBoundedNegScriptEntries  = 256
 	maxBoundedNegGlyphFBEntries = 2048
+	maxResolverFaceEntries      = 256
+	maxResolverQueryEntries     = 2048
+	maxResolverScriptFBEntries  = 256
+	maxResolverGlyphFBEntries   = 4096
 )
 
 // indexedPathCache 缓存已按需解析的单个本地字体文件元数据，避免重复打开文件
@@ -268,6 +272,7 @@ type Options struct {
 	FS            []fs.FS
 	Lookup        LookupFunc
 	DisableSystem bool
+	MaxCacheBytes int64
 }
 
 // candidateEntry 保存单个可寻址字体面的元数据、规范化名称及物理来源
@@ -399,6 +404,7 @@ type Resolver struct {
 	extOnce        sync.Once
 	extEntries     []candidateEntry
 	mu             sync.RWMutex
+	cacheGen       uint64
 	faceCache      map[string]*Face
 	faceWeak       map[string]weak.Pointer[Face]
 	pinNodes       []pinnedFaceNode
@@ -700,7 +706,7 @@ func readLocalFontFileCached(path string) ([]byte, *cachedFontFile, error) {
 		}
 	}
 	var data []byte
-	if sz > 0 && sz <= maxLocalFontReadBytes {
+	if sz > 0 && sz <= int64(math.MaxInt) {
 		data = make([]byte, sz)
 		n, rerr := io.ReadFull(f, data)
 		if rerr != nil {
@@ -711,7 +717,7 @@ func readLocalFontFileCached(path string) ([]byte, *cachedFontFile, error) {
 		}
 	} else {
 		var rerr error
-		data, rerr = io.ReadAll(io.LimitReader(f, maxLocalFontReadBytes))
+		data, rerr = io.ReadAll(f)
 		if rerr != nil {
 			return nil, nil, rerr
 		}
@@ -727,17 +733,45 @@ func readLocalFontFileCached(path string) ([]byte, *cachedFontFile, error) {
 	return data, nil, nil
 }
 
+// evictResolverMap 在映射缓存触及容量上限时按批淘汰四分之一旧项以防止无界增长
+// 入参: m 目标缓存映射, limit 允许的最大条目数
+func evictResolverMap[K comparable, V any](m map[K]V, limit int) {
+	if len(m) < limit {
+		return
+	}
+	drop := limit / 4
+	if drop < 1 {
+		drop = 1
+	}
+	for k := range m {
+		delete(m, k)
+		drop--
+		if drop == 0 {
+			break
+		}
+	}
+}
+
 // NewResolver 构造字体解析器
 // 入参: opts 字体查找策略配置
 // 返回: *Resolver 并发安全的字体解析器实例
 func NewResolver(opts Options) *Resolver {
-	return &Resolver{
+	r := &Resolver{
 		opts:         opts,
 		faceCache:    make(map[string]*Face),
 		queryCache:   make(map[Query]*Face),
 		scriptFB:     make(map[string]*Face),
 		glyphFBCache: make(map[glyphFallbackKey]glyphFallbackResult),
 	}
+	if opts.MaxCacheBytes > 0 {
+		r.bounded = true
+		r.pinMaxBytes = opts.MaxCacheBytes
+		r.faceWeak = make(map[string]weak.Pointer[Face])
+		r.queryWeak = make(map[Query]weakFaceEntry)
+		r.scriptFBWeak = make(map[string]weakFaceEntry)
+		r.glyphFBWeak = make(map[glyphFallbackKey]weakGlyphFBEntry)
+	}
+	return r
 }
 
 // StripSubsetPrefix 剥离6位大写子集前缀（如ABCDEF+SimSun）
@@ -892,10 +926,11 @@ func readFaceCmapsFromReaderAt(ra io.ReaderAt, size int64) []entryCmap {
 	case "\x00\x01\x00\x00", "OTTO", "true":
 		offsets = []int64{0}
 	case "ttcf":
-		count := int(binary.BigEndian.Uint32(hdr[8:12]))
-		if count <= 0 || count > 256 || int64(12+count*4) > size {
+		count64 := uint64(binary.BigEndian.Uint32(hdr[8:12]))
+		if count64 == 0 || size < 12 || count64 > uint64(size-12)/4 || count64 > uint64(math.MaxInt/4) {
 			return nil
 		}
+		count := int(count64)
 		buf := make([]byte, count*4)
 		if _, err := ra.ReadAt(buf, 12); err != nil {
 			return nil
@@ -917,7 +952,7 @@ func readFaceCmapsFromReaderAt(ra io.ReaderAt, size int64) []entryCmap {
 			continue
 		}
 		numTables := int(binary.BigEndian.Uint16(sfHdr[4:6]))
-		if numTables <= 0 || numTables > 512 || off+12+int64(numTables*16) > size {
+		if numTables <= 0 || int64(numTables)*16 > size-off-12 {
 			continue
 		}
 		dir := make([]byte, numTables*16)
@@ -931,7 +966,7 @@ func readFaceCmapsFromReaderAt(ra io.ReaderAt, size int64) []entryCmap {
 			}
 			tOff := int64(binary.BigEndian.Uint32(dir[rec+8:]))
 			tLen := int64(binary.BigEndian.Uint32(dir[rec+12:]))
-			if tOff < 0 || tLen < 4 || tLen > 4<<20 || tOff+tLen > size {
+			if tOff < 0 || tLen < 4 || tOff > size || tLen > size-tOff || tLen > int64(math.MaxInt) {
 				break
 			}
 			buf := make([]byte, tLen)
@@ -1160,10 +1195,11 @@ func readFacesFromReaderAt(ra io.ReaderAt, size int64) ([]FaceInfo, error) {
 	case "\x00\x01\x00\x00", "OTTO", "true":
 		offsets = []int64{0}
 	case "ttcf":
-		count := int(binary.BigEndian.Uint32(hdr[8:12]))
-		if count <= 0 || count > 256 || int64(12+count*4) > size {
+		count64 := uint64(binary.BigEndian.Uint32(hdr[8:12]))
+		if count64 == 0 || size < 12 || count64 > uint64(size-12)/4 || count64 > uint64(math.MaxInt/4) {
 			return nil, io.ErrUnexpectedEOF
 		}
+		count := int(count64)
 		buf := make([]byte, count*4)
 		if _, err := ra.ReadAt(buf, 12); err != nil {
 			return nil, err
@@ -1185,7 +1221,7 @@ func readFacesFromReaderAt(ra io.ReaderAt, size int64) ([]FaceInfo, error) {
 			continue
 		}
 		numTables := int(binary.BigEndian.Uint16(sfHdr[4:6]))
-		if numTables <= 0 || numTables > 512 || off+12+int64(numTables*16) > size {
+		if numTables <= 0 || int64(numTables)*16 > size-off-12 {
 			continue
 		}
 		dir := make([]byte, numTables*16)
@@ -1201,7 +1237,7 @@ func readFacesFromReaderAt(ra io.ReaderAt, size int64) ([]FaceInfo, error) {
 			}
 			tOff := int64(binary.BigEndian.Uint32(dir[rec+8:]))
 			tLen := int64(binary.BigEndian.Uint32(dir[rec+12:]))
-			if tOff < 0 || tLen <= 0 || tLen > 2<<20 || tOff+tLen > size {
+			if tOff < 0 || tLen <= 0 || tOff > size || tLen > size-tOff || tLen > int64(math.MaxInt) {
 				continue
 			}
 			buf := make([]byte, tLen)
@@ -1552,6 +1588,7 @@ func (r *Resolver) ClearCache() {
 		return
 	}
 	r.mu.Lock()
+	r.cacheGen++
 	clear(r.faceCache)
 	clear(r.faceWeak)
 	clear(r.pinNodes)
@@ -1581,6 +1618,7 @@ func (r *Resolver) ClearCache() {
 func (r *Resolver) Resolve(q Query) *Face {
 	q = resolveQueryStyle(q)
 	r.mu.RLock()
+	gen := r.cacheGen
 	if r.bounded {
 		if ent, ok := r.queryWeak[q]; ok {
 			if ent.isNil {
@@ -1626,20 +1664,23 @@ func (r *Resolver) Resolve(q Query) *Face {
 	var addCleanup bool
 	var cleanupWP weak.Pointer[Face]
 	r.mu.Lock()
-	if r.bounded {
-		if face == nil {
-			r.storeNegQueryLocked(q)
-		} else {
-			wp := weak.Make(face)
-			if prev, ok := r.queryWeak[q]; !ok || prev.isNil || prev.wp != wp {
-				r.queryWeak[q] = weakFaceEntry{wp: wp}
-				addCleanup = true
-				cleanupWP = wp
+	if r.cacheGen == gen {
+		if r.bounded {
+			if face == nil {
+				r.storeNegQueryLocked(q)
+			} else {
+				wp := weak.Make(face)
+				if prev, ok := r.queryWeak[q]; !ok || prev.isNil || prev.wp != wp {
+					r.queryWeak[q] = weakFaceEntry{wp: wp}
+					addCleanup = true
+					cleanupWP = wp
+				}
+				r.pinFaceLocked(face)
 			}
-			r.pinFaceLocked(face)
+		} else {
+			evictResolverMap(r.queryCache, maxResolverQueryEntries)
+			r.queryCache[q] = face
 		}
-	} else {
-		r.queryCache[q] = face
 	}
 	r.mu.Unlock()
 	if addCleanup {
@@ -1652,6 +1693,7 @@ func (r *Resolver) Resolve(q Query) *Face {
 // 返回: *Face 通用回退字体面，无可用字体返回nil
 func (r *Resolver) Fallback() *Face {
 	r.mu.RLock()
+	gen := r.cacheGen
 	if r.fbChecked {
 		if r.bounded {
 			if r.fallbackWeak.isNil {
@@ -1689,17 +1731,19 @@ func (r *Resolver) Fallback() *Face {
 		}
 	}
 	r.mu.Lock()
-	if r.bounded {
-		if picked == nil {
-			r.fallbackWeak = weakFaceEntry{isNil: true}
+	if r.cacheGen == gen {
+		if r.bounded {
+			if picked == nil {
+				r.fallbackWeak = weakFaceEntry{isNil: true}
+			} else {
+				r.fallbackWeak = weakFaceEntry{wp: weak.Make(picked)}
+				r.pinFaceLocked(picked)
+			}
 		} else {
-			r.fallbackWeak = weakFaceEntry{wp: weak.Make(picked)}
-			r.pinFaceLocked(picked)
+			r.fallback = picked
 		}
-	} else {
-		r.fallback = picked
+		r.fbChecked = true
 	}
-	r.fbChecked = true
 	r.mu.Unlock()
 	return picked
 }
@@ -1727,6 +1771,7 @@ func (r *Resolver) FallbackForScriptWithWeight(script string, weight int, bold, 
 		cacheKey += ":i"
 	}
 	r.mu.RLock()
+	gen := r.cacheGen
 	if r.bounded {
 		if ent, ok := r.scriptFBWeak[cacheKey]; ok {
 			if ent.isNil {
@@ -1761,20 +1806,23 @@ func (r *Resolver) FallbackForScriptWithWeight(script string, weight int, bold, 
 	var addCleanup bool
 	var cleanupWP weak.Pointer[Face]
 	r.mu.Lock()
-	if r.bounded {
-		if picked == nil {
-			r.storeNegScriptLocked(cacheKey)
-		} else {
-			wp := weak.Make(picked)
-			if prev, ok := r.scriptFBWeak[cacheKey]; !ok || prev.isNil || prev.wp != wp {
-				r.scriptFBWeak[cacheKey] = weakFaceEntry{wp: wp}
-				addCleanup = true
-				cleanupWP = wp
+	if r.cacheGen == gen {
+		if r.bounded {
+			if picked == nil {
+				r.storeNegScriptLocked(cacheKey)
+			} else {
+				wp := weak.Make(picked)
+				if prev, ok := r.scriptFBWeak[cacheKey]; !ok || prev.isNil || prev.wp != wp {
+					r.scriptFBWeak[cacheKey] = weakFaceEntry{wp: wp}
+					addCleanup = true
+					cleanupWP = wp
+				}
+				r.pinFaceLocked(picked)
 			}
-			r.pinFaceLocked(picked)
+		} else {
+			evictResolverMap(r.scriptFB, maxResolverScriptFBEntries)
+			r.scriptFB[cacheKey] = picked
 		}
-	} else {
-		r.scriptFB[cacheKey] = picked
 	}
 	r.mu.Unlock()
 	if addCleanup {
@@ -1793,6 +1841,7 @@ func (r *Resolver) FindGlyphFallback(ch rune, weight int, bold, italic bool) (*F
 	effW := EffectiveWeight(weight, bold)
 	key := glyphFallbackKey{r: ch, weight: effW, italic: italic}
 	r.mu.RLock()
+	gen := r.cacheGen
 	var loaded []loadedFaceEntry
 	if r.bounded {
 		if ent, ok := r.glyphFBWeak[key]; ok {
@@ -1908,20 +1957,23 @@ func (r *Resolver) FindGlyphFallback(ch rune, weight int, bold, italic bool) (*F
 	var addCleanup bool
 	var cleanupWP weak.Pointer[Face]
 	r.mu.Lock()
-	if r.bounded {
-		if bestFace == nil {
-			r.storeNegGlyphFBLocked(key)
-		} else {
-			wp := weak.Make(bestFace)
-			if prev, ok := r.glyphFBWeak[key]; !ok || prev.isNil || prev.wp != wp {
-				r.glyphFBWeak[key] = weakGlyphFBEntry{wp: wp, gid: bestGID}
-				addCleanup = true
-				cleanupWP = wp
+	if r.cacheGen == gen {
+		if r.bounded {
+			if bestFace == nil {
+				r.storeNegGlyphFBLocked(key)
+			} else {
+				wp := weak.Make(bestFace)
+				if prev, ok := r.glyphFBWeak[key]; !ok || prev.isNil || prev.wp != wp {
+					r.glyphFBWeak[key] = weakGlyphFBEntry{wp: wp, gid: bestGID}
+					addCleanup = true
+					cleanupWP = wp
+				}
+				r.pinFaceLocked(bestFace)
 			}
-			r.pinFaceLocked(bestFace)
+		} else {
+			evictResolverMap(r.glyphFBCache, maxResolverGlyphFBEntries)
+			r.glyphFBCache[key] = glyphFallbackResult{face: bestFace, gid: bestGID}
 		}
-	} else {
-		r.glyphFBCache[key] = glyphFallbackResult{face: bestFace, gid: bestGID}
 	}
 	r.mu.Unlock()
 	if addCleanup {
@@ -2105,6 +2157,7 @@ func (r *Resolver) loadCandidate(entry candidateEntry) *Face {
 		cacheKey = "fs:" + strconv.Itoa(entry.fsIndex) + ":" + cacheKey
 	}
 	r.mu.RLock()
+	gen := r.cacheGen
 	if r.bounded {
 		if wp, ok := r.faceWeak[cacheKey]; ok {
 			if face := wp.Value(); face != nil {
@@ -2140,21 +2193,24 @@ func (r *Resolver) loadCandidate(entry candidateEntry) *Face {
 	var addCleanup bool
 	var cleanupWP weak.Pointer[Face]
 	r.mu.Lock()
-	if r.bounded {
-		if wp, ok := r.faceWeak[cacheKey]; ok {
-			if old := wp.Value(); old != nil {
-				r.pinFaceLocked(old)
-				r.mu.Unlock()
-				return old
+	if r.cacheGen == gen {
+		if r.bounded {
+			if wp, ok := r.faceWeak[cacheKey]; ok {
+				if old := wp.Value(); old != nil {
+					r.pinFaceLocked(old)
+					r.mu.Unlock()
+					return old
+				}
 			}
+			wp := weak.Make(face)
+			r.faceWeak[cacheKey] = wp
+			r.pinFaceLocked(face)
+			addCleanup = true
+			cleanupWP = wp
+		} else {
+			evictResolverMap(r.faceCache, maxResolverFaceEntries)
+			r.faceCache[cacheKey] = face
 		}
-		wp := weak.Make(face)
-		r.faceWeak[cacheKey] = wp
-		r.pinFaceLocked(face)
-		addCleanup = true
-		cleanupWP = wp
-	} else {
-		r.faceCache[cacheKey] = face
 	}
 	r.mu.Unlock()
 	if addCleanup {

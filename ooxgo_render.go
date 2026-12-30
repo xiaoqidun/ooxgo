@@ -4432,7 +4432,14 @@ func isMetafileFormat(format string) bool {
 // 入参: data 图像原始字节切片, declared 声明的图像格式名
 // 返回: string 规范化后的小写格式标识
 func detectSceneImageFormat(data []byte, declared string) string {
-	if det := svgDetectImageFormat(data); det != "" {
+	return detectSceneImageFormatWithLimits(data, declared, nil)
+}
+
+// detectSceneImageFormatWithLimits 透传上层资源限额按二进制魔数探测位图、SVG或元文件格式并在无法判定时回退声明格式
+// 入参: data 图像原始字节切片, declared 声明的图像格式名, limits 可选渲染资源上限
+// 返回: string 规范化后的小写格式标识
+func detectSceneImageFormatWithLimits(data []byte, declared string, limits *gfxgo.Limits) string {
+	if det := svgDetectImageFormatWithLimits(data, limits); det != "" {
 		return det
 	}
 	return strings.ToLower(strings.TrimSpace(declared))
@@ -4520,7 +4527,7 @@ func loadScenePaintBitmap(ctx context.Context, p ScenePaint, shapePath *gfxgo.Pa
 	if imgCache == nil {
 		imgCache = newRenderImageCache()
 	}
-	fmtLow := detectSceneImageFormat(p.ImageData, p.ImageFormat)
+	fmtLow := detectSceneImageFormatWithLimits(p.ImageData, p.ImageFormat, limits)
 	effScale := math.Max(scale, 1.0)
 	if !isFiniteFloat(effScale) || effScale <= 0 {
 		effScale = 1.0
@@ -7944,7 +7951,7 @@ func recordSceneImage(rec *gfxgo.Recorder, img *SceneImage, rc *renderContext) {
 	if opacity > 1 {
 		opacity = 1
 	}
-	format := detectSceneImageFormat(img.Data, img.Format)
+	format := detectSceneImageFormatWithLimits(img.Data, img.Format, rc.limits)
 	hasMat := !img.Matrix.IsZero() && !img.Matrix.IsIdentity()
 	sc3 := dmlScene3DFromPublic(img.Scene3D)
 	sp3 := dmlShape3DFromPublic(img.Shape3D)
@@ -7953,7 +7960,7 @@ func recordSceneImage(rec *gfxgo.Recorder, img *SceneImage, rc *renderContext) {
 		rectP := rectToPath(img.Bounds)
 		back3D, front3D = dmlBuild3DExtrusionElements(rectP, SolidScenePaint(gfxgo.RGBA8(110, 120, 135, 255)), sp3, sc3, gfxgo.Identity(), builtinDefaultTheme, nil, nil)
 	}
-	quad3DMat, has3DProj := dmlProject3DQuadMatrix(img.Bounds, sc3, sp3.Z)
+	quad3DMat, has3DProj := dmlProject3DQuadMatrix(img.Bounds, sc3, dmlFrontFaceZ(sp3, img.Bounds))
 	rec.Save()
 	drawBody := func(r *gfxgo.Recorder) {
 		if len(back3D) > 0 {
@@ -8016,11 +8023,15 @@ func recordSceneImage(rec *gfxgo.Recorder, img *SceneImage, rc *renderContext) {
 									if hasPixelImageEffects(img.ImageEffects) {
 										if effSF, _, ferr := applyImageColorEffectsSurface(rc.ctx, sf, img.ImageEffects); ferr == nil && effSF != nil {
 											sf = effSF
-										} else if ferr != nil && isContextCancelErr(ferr, rc.ctx) {
-											if rc.err == nil {
-												rc.err = contextCancelErr(ferr, rc.ctx)
+										} else if ferr != nil {
+											if isContextCancelErr(ferr, rc.ctx) {
+												if rc.err == nil {
+													rc.err = contextCancelErr(ferr, rc.ctx)
+												}
+												effOK = false
+											} else if rc.warning != nil {
+												rc.warning(Diagnostic{Stage: "render", Code: "imageDecodeFailed", Message: ferr.Error()})
 											}
-											effOK = false
 										}
 									}
 									if effOK {
@@ -8042,6 +8053,8 @@ func recordSceneImage(rec *gfxgo.Recorder, img *SceneImage, rc *renderContext) {
 														if flip == "y" || flip == "xy" {
 															tileH *= 2
 														}
+													} else if rc.warning != nil {
+														rc.warning(Diagnostic{Stage: "render", Code: "imageDecodeFailed", Message: serr.Error()})
 													}
 												}
 											}
@@ -8057,6 +8070,14 @@ func recordSceneImage(rec *gfxgo.Recorder, img *SceneImage, rc *renderContext) {
 											r.DrawImage(sf, drawRect, gfxgo.FilterBilinear, float32(opacity))
 											r.PopClip()
 										}
+									}
+								} else if serr != nil {
+									if errors.Is(serr, ErrLimitExceeded) || errors.Is(serr, gfxgo.ErrLimit) {
+										if rc.err == nil {
+											rc.err = serr
+										}
+									} else if rc.warning != nil {
+										rc.warning(Diagnostic{Stage: "render", Code: "imageDecodeFailed", Message: serr.Error()})
 									}
 								}
 							} else if rerr != nil {
@@ -8126,11 +8147,15 @@ func recordSceneImage(rec *gfxgo.Recorder, img *SceneImage, rc *renderContext) {
 						if hasPixelImageEffects(img.ImageEffects) {
 							if effSF, _, ferr := applyImageColorEffectsSurface(rc.ctx, sf, img.ImageEffects); ferr == nil && effSF != nil {
 								sf = effSF
-							} else if ferr != nil && isContextCancelErr(ferr, rc.ctx) {
-								if rc.err == nil {
-									rc.err = contextCancelErr(ferr, rc.ctx)
+							} else if ferr != nil {
+								if isContextCancelErr(ferr, rc.ctx) {
+									if rc.err == nil {
+										rc.err = contextCancelErr(ferr, rc.ctx)
+									}
+									effOK = false
+								} else if rc.warning != nil {
+									rc.warning(Diagnostic{Stage: "render", Code: "metafileDecodeFailed", Message: ferr.Error()})
 								}
-								effOK = false
 							}
 						}
 						if effOK {
@@ -8152,6 +8177,8 @@ func recordSceneImage(rec *gfxgo.Recorder, img *SceneImage, rc *renderContext) {
 											if flip == "y" || flip == "xy" {
 												tileH *= 2
 											}
+										} else if rc.warning != nil {
+											rc.warning(Diagnostic{Stage: "render", Code: "metafileDecodeFailed", Message: serr.Error()})
 										}
 									}
 								}
@@ -8167,6 +8194,14 @@ func recordSceneImage(rec *gfxgo.Recorder, img *SceneImage, rc *renderContext) {
 								r.DrawImage(sf, drawRect, gfxgo.FilterBilinear, float32(opacity))
 								r.PopClip()
 							}
+						}
+					} else if serr != nil {
+						if errors.Is(serr, ErrLimitExceeded) || errors.Is(serr, gfxgo.ErrLimit) {
+							if rc.err == nil {
+								rc.err = serr
+							}
+						} else if rc.warning != nil {
+							rc.warning(Diagnostic{Stage: "render", Code: "metafileDecodeFailed", Message: serr.Error()})
 						}
 					}
 				} else if rerr != nil {
@@ -8205,6 +8240,8 @@ func recordSceneImage(rec *gfxgo.Recorder, img *SceneImage, rc *renderContext) {
 				if needClip {
 					r.PopClip()
 				}
+			} else if !ok && rc.warning != nil {
+				rc.warning(Diagnostic{Stage: "render", Code: "metafileDecodeFailed", Message: "failed to decode embedded metafile"})
 			}
 		default:
 			var bm *cachedBitmap
@@ -8247,6 +8284,8 @@ func recordSceneImage(rec *gfxgo.Recorder, img *SceneImage, rc *renderContext) {
 						} else if flipped != nil {
 							if fs, serr := gfxgo.SurfaceFromRGBA(flipped, gfxgo.SRGB()); serr == nil {
 								surf = fs
+							} else if rc.warning != nil {
+								rc.warning(Diagnostic{Stage: "render", Code: "imageDecodeFailed", Message: serr.Error()})
 							}
 						}
 					}
@@ -8843,14 +8882,15 @@ func svgFontFamilyValue(family, text string) string {
 	return buildSafeFontFamilyStack(family, text, false)
 }
 
-// svgDetectImageFormat 优先按真实二进制魔数探测图像或元文件实际格式以避免错误扩展名输出破图
-// 入参: data 图像原始字节切片
-// 返回: string 真实格式标识（如png/jpeg/gif/bmp/tiff/webp/svg/emf/wmf），无法识别返回空串
-func svgDetectImageFormat(data []byte) string {
+// svgDetectImageFormatWithLimits 透传上层资源限额按真实二进制魔数探测图像或元文件实际格式（解除EMZ/WMZ默认64MiB硬上限）
+// 入参: data 图像原始字节切片, limits 可选渲染资源上限
+// 返回: string 真实格式标识（如png/jpeg/gif/bmp/tiff/webp/svg/emf/wmf/emz/wmz），无法识别返回空串
+func svgDetectImageFormatWithLimits(data []byte, limits *gfxgo.Limits) string {
 	if len(data) == 0 {
 		return ""
 	}
-	if det := strings.ToLower(strings.TrimSpace(baseimg.Detect(data))); det != "" {
+	_, maxMem := extractBaseImageLimits(limits)
+	if det := strings.ToLower(strings.TrimSpace(baseimg.DetectWithLimits(data, maxMem))); det != "" {
 		return det
 	}
 	if htmlFlowIsSVGBytes(data) {
@@ -12978,7 +13018,7 @@ func (w *svgSceneWriter) resolveSVGPaintForPath(p ScenePaint, shapePath *gfxgo.P
 		if b.Empty() {
 			b = gfxgo.RectXYWH(0, 0, 64, 64)
 		}
-		fmtLow := detectSceneImageFormat(p.ImageData, p.ImageFormat)
+		fmtLow := detectSceneImageFormatWithLimits(p.ImageData, p.ImageFormat, w.opts.Limits)
 		if isMetafileFormat(fmtLow) && !p.Tile && !hasPixelImageEffects(p.ImageEffects) {
 			if w.recursionDepth < maxSceneGroupRecursionDepth {
 				drawRect, _ := computeImageCropRect(b, p.Crop)
@@ -13226,9 +13266,10 @@ func (w *svgSceneWriter) rasterizePaintFallbackPatternForPath(p ScenePaint, shap
 		scale = 2.0
 	}
 	limPx, hasLim := resolveRenderPixelLimit(w.opts.Limits, svgFallbackMaxPixels)
+	isDefaultLim := w.opts.Limits == nil || (w.opts.Limits.MaxPixels == 0 && w.opts.Limits.MaxMemoryBytes == 0)
 	clamped := false
 	if hasLim {
-		if w.opts.Limits == nil || w.opts.Limits.MaxPixels == 0 {
+		if isDefaultLim {
 			maxSide := math.Max(wPt, hPt)
 			if maxSide*scale > maxDimLimit {
 				scale = maxDimLimit / maxSide
@@ -13265,7 +13306,7 @@ func (w *svgSceneWriter) rasterizePaintFallbackPatternForPath(p ScenePaint, shap
 	pxW := max(1, int(pxWF))
 	pxH := max(1, int(pxHF))
 	if hasLim {
-		if w.opts.Limits == nil || w.opts.Limits.MaxPixels == 0 {
+		if isDefaultLim {
 			maxDimInt := int(maxDimLimit)
 			if pxW > maxDimInt {
 				pxW = maxDimInt
@@ -13371,7 +13412,7 @@ func (w *svgSceneWriter) decodeImageToRGBA(data []byte, format string, bounds gf
 			return nil
 		}
 	}
-	det := svgDetectImageFormat(data)
+	det := svgDetectImageFormatWithLimits(data, w.opts.Limits)
 	fmtLow := det
 	if fmtLow == "" {
 		fmtLow = strings.ToLower(strings.TrimSpace(format))
@@ -13522,7 +13563,7 @@ func (w *svgSceneWriter) prepareImagePayload(data []byte, format string, bounds 
 			return nil, nil, ""
 		}
 	}
-	det := svgDetectImageFormat(data)
+	det := svgDetectImageFormatWithLimits(data, w.opts.Limits)
 	fmtLow := det
 	if fmtLow == "" {
 		fmtLow = strings.ToLower(strings.TrimSpace(format))
@@ -14565,7 +14606,8 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 	}
 	sc3 := dmlScene3DFromPublic(img.Scene3D)
 	sp3 := dmlShape3DFromPublic(img.Shape3D)
-	quad3DMat, has3DProj := dmlProject3DQuadMatrix(img.Bounds, sc3, sp3.Z)
+	frontZ := dmlFrontFaceZ(sp3, img.Bounds)
+	quad3DMat, has3DProj := dmlProject3DQuadMatrix(img.Bounds, sc3, frontZ)
 	effMat := img.Matrix
 	if has3DProj && quad3DMat.IsAffine() {
 		if effMat.IsZero() || effMat.IsIdentity() {
@@ -14604,7 +14646,7 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 			return
 		}
 	}
-	format := svgDetectImageFormat(imgData)
+	format := svgDetectImageFormatWithLimits(imgData, w.opts.Limits)
 	if format == "" {
 		format = strings.ToLower(strings.TrimSpace(img.Format))
 	}
@@ -14627,85 +14669,93 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 	if has3DProj && !quad3DMat.IsAffine() && !w.opts.OmitImages {
 		projB := transformRectBounds(img.Bounds, quad3DMat)
 		wPt, hPt := projB.Width(), projB.Height()
-		if !projB.Empty() && isFiniteFloat(wPt) && isFiniteFloat(hPt) {
-			scale := 2.0
-			if w.fallbackDPI > 0 && isFiniteFloat(w.fallbackDPI) {
-				scale = w.fallbackDPI / 72.0
-			}
-			if limPx, hasLim := resolveRenderPixelLimit(w.opts.Limits, renderMaxDecodePixels); hasLim {
-				maxPixels := float64(limPx)
-				if area := (wPt * scale) * (hPt * scale); !isFiniteFloat(area) || area > maxPixels {
-					if area > 0 && isFiniteFloat(area) {
-						scale *= math.Sqrt(maxPixels / area)
-					} else {
-						scale = 2.0
-					}
-				}
-			}
-			dpi := 72.0 * scale
-			if !isFiniteFloat(dpi) || dpi <= 0 {
-				dpi = 144.0
-			}
-			tmpScene := &PageScene{Width: wPt, Height: hPt, Background: gfxgo.Transparent}
-			cp := *img
-			cp.Matrix = gfxgo.Translate(-projB.Min.X, -projB.Min.Y)
-			cp.Effects = nil
-			if img.Shape3D != nil && img.Shape3D.Z != 0 {
-				cp.Shape3D = &Drawing3DShape{Z: img.Shape3D.Z}
-			} else {
-				cp.Shape3D = nil
-			}
-			tmpScene.AddImage(&cp)
-			bg3D := gfxgo.Transparent
-			ic := w.imgCache
-			if ic == nil {
-				ic = newRenderImageCache()
-			}
-			rgba3D, rerr := renderSceneToRGBACore(w.ctx, tmpScene, RenderOptions{DPI: dpi, Background: &bg3D, Limits: w.opts.Limits}, w.fonts, w.warning, ic)
-			if rerr != nil {
-				if isContextCancelErr(rerr, w.ctx) {
-					if w.ctxErr == nil {
-						w.ctxErr = contextCancelErr(rerr, w.ctx)
-					}
-					return
-				}
-			} else if rgba3D != nil {
-				bodyMark := w.body.Len()
-				w.body.WriteString(`<image x="`)
-				w.writeNum(&w.body, projB.Min.X)
-				w.body.WriteString(`" y="`)
-				w.writeNum(&w.body, projB.Min.Y)
-				w.body.WriteString(`" width="`)
-				w.writeNum(&w.body, projB.Width())
-				w.body.WriteString(`" height="`)
-				w.writeNum(&w.body, projB.Height())
-				w.body.WriteString(`" preserveAspectRatio="none" href="data:image/png;base64,`)
-				if err := w.writePNGDataBase64(&w.body, rgba3D); err != nil {
-					w.body.Truncate(bodyMark)
-					if isContextCancelErr(err, w.ctx) {
-						if w.ctxErr == nil {
-							w.ctxErr = contextCancelErr(err, w.ctx)
-						}
-						return
-					}
+		if projB.Empty() || !isFiniteFloat(wPt) || !isFiniteFloat(hPt) {
+			w.warn("svg", "image3DRasterFailed", "invalid projected 3D image bounds")
+			return
+		}
+		scale := 2.0
+		if w.fallbackDPI > 0 && isFiniteFloat(w.fallbackDPI) {
+			scale = w.fallbackDPI / 72.0
+		}
+		if limPx, hasLim := resolveRenderPixelLimit(w.opts.Limits, renderMaxDecodePixels); hasLim {
+			maxPixels := float64(limPx)
+			if area := (wPt * scale) * (hPt * scale); !isFiniteFloat(area) || area > maxPixels {
+				if area > 0 && isFiniteFloat(area) {
+					scale *= math.Sqrt(maxPixels / area)
 				} else {
-					w.body.WriteByte('"')
-					if fid3D := w.addEffectFilterDef(img.Effects, projB, 0); fid3D != "" {
-						w.body.WriteString(` filter="url(#`)
-						w.body.WriteString(fid3D)
-						w.body.WriteString(`)"`)
-					}
-					w.writeMatrixAttr(&w.body, img.Matrix)
-					w.body.WriteString(`/>`)
-					if len(front3D) > 0 {
-						if err := w.writeElements(w.ctx, front3D); err != nil && w.ctxErr == nil {
-							w.ctxErr = err
-						}
-					}
-					return
+					scale = 2.0
 				}
 			}
 		}
+		dpi := 72.0 * scale
+		if !isFiniteFloat(dpi) || dpi <= 0 {
+			dpi = 144.0
+		}
+		tmpScene := &PageScene{Width: wPt, Height: hPt, Background: gfxgo.Transparent}
+		cp := *img
+		cp.Matrix = gfxgo.Translate(-projB.Min.X, -projB.Min.Y)
+		cp.Effects = nil
+		if frontZ != 0 {
+			cp.Shape3D = &Drawing3DShape{Z: frontZ}
+		} else {
+			cp.Shape3D = nil
+		}
+		tmpScene.AddImage(&cp)
+		bg3D := gfxgo.Transparent
+		ic := w.imgCache
+		if ic == nil {
+			ic = newRenderImageCache()
+		}
+		rgba3D, rerr := renderSceneToRGBACore(w.ctx, tmpScene, RenderOptions{DPI: dpi, Background: &bg3D, Limits: w.opts.Limits}, w.fonts, w.warning, ic)
+		if rerr != nil {
+			if isContextCancelErr(rerr, w.ctx) {
+				if w.ctxErr == nil {
+					w.ctxErr = contextCancelErr(rerr, w.ctx)
+				}
+				return
+			}
+			w.warn("svg", "image3DRasterFailed", rerr.Error())
+			return
+		}
+		if rgba3D == nil {
+			w.warn("svg", "image3DRasterFailed", "failed to rasterize perspective 3D image")
+			return
+		}
+		bodyMark := w.body.Len()
+		w.body.WriteString(`<image x="`)
+		w.writeNum(&w.body, projB.Min.X)
+		w.body.WriteString(`" y="`)
+		w.writeNum(&w.body, projB.Min.Y)
+		w.body.WriteString(`" width="`)
+		w.writeNum(&w.body, projB.Width())
+		w.body.WriteString(`" height="`)
+		w.writeNum(&w.body, projB.Height())
+		w.body.WriteString(`" preserveAspectRatio="none" href="data:image/png;base64,`)
+		if err := w.writePNGDataBase64(&w.body, rgba3D); err != nil {
+			w.body.Truncate(bodyMark)
+			if isContextCancelErr(err, w.ctx) {
+				if w.ctxErr == nil {
+					w.ctxErr = contextCancelErr(err, w.ctx)
+				}
+				return
+			}
+			w.warn("svg", "imageEncodeFailed", err.Error())
+			return
+		}
+		w.body.WriteByte('"')
+		if fid3D := w.addEffectFilterDef(img.Effects, projB, 0); fid3D != "" {
+			w.body.WriteString(` filter="url(#`)
+			w.body.WriteString(fid3D)
+			w.body.WriteString(`)"`)
+		}
+		w.writeMatrixAttr(&w.body, img.Matrix)
+		w.body.WriteString(`/>`)
+		if len(front3D) > 0 {
+			if err := w.writeElements(w.ctx, front3D); err != nil && w.ctxErr == nil {
+				w.ctxErr = err
+			}
+		}
+		return
 	}
 	fid := w.addEffectFilterDef(img.Effects, img.Bounds, 0)
 	if isVectorMetafile {
@@ -14878,8 +14928,11 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 						w.ctxErr = contextCancelErr(err, w.ctx)
 					}
 					return
+				} else {
+					w.defs.Truncate(mark)
+					w.warn("svg", "imageEncodeFailed", err.Error())
+					return
 				}
-				w.defs.Truncate(mark)
 			}
 		}
 	}
@@ -14938,9 +14991,13 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 			}
 			if err := w.ensurePNGEncoder().EncodeContext(encCtx, &encBuf, rgbaImg, gfxgo.PNGEncodeOptions{CompressionLevel: 5}); err != nil {
 				w.body.Truncate(bodyMark)
-				if isContextCancelErr(err, w.ctx) && w.ctxErr == nil {
-					w.ctxErr = contextCancelErr(err, w.ctx)
+				if isContextCancelErr(err, w.ctx) {
+					if w.ctxErr == nil {
+						w.ctxErr = contextCancelErr(err, w.ctx)
+					}
+					return
 				}
+				w.warn("svg", "imageEncodeFailed", err.Error())
 				return
 			}
 			payload = encBuf.Bytes()
@@ -15077,9 +15134,13 @@ func (w *svgSceneWriter) writeImage(img *SceneImage) {
 	if rgbaImg != nil {
 		if err := w.writePNGDataBase64(&w.body, rgbaImg); err != nil {
 			w.body.Truncate(bodyMark)
-			if isContextCancelErr(err, w.ctx) && w.ctxErr == nil {
-				w.ctxErr = contextCancelErr(err, w.ctx)
+			if isContextCancelErr(err, w.ctx) {
+				if w.ctxErr == nil {
+					w.ctxErr = contextCancelErr(err, w.ctx)
+				}
+				return
 			}
+			w.warn("svg", "imageEncodeFailed", err.Error())
 			return
 		}
 	} else {

@@ -35,9 +35,12 @@ const (
 	FontEmbedEOT
 	// FontEmbedODTTF 表示按ECMA-376 GUID逆序异或混淆为ODTTF（Word原生嵌入格式）
 	FontEmbedODTTF
+)
+
+// 内嵌字体默认回退族键与解包校验安全上限常量
+const (
 	fontEmbedDefaultFamilyKey = "*"
 	fontEmbedMaxTTCFaceBytes  = 128 << 20
-	fontEmbedMaxSFNTTables    = 4096
 )
 
 // fontEmbedAutoNumRuneSets 定义各自动编号格式实际可能生成的字符闭包模板
@@ -91,17 +94,17 @@ type FontEmbedResult struct {
 
 // DocumentFontInfo 描述单个文档或字体二进制中检视出的字体元数据、用字统计与表特征
 type DocumentFontInfo struct {
-	Family        string `json:"family"`
-	Style         string `json:"style"`
-	FullName      string `json:"fullName"`
-	FaceIndex     int    `json:"faceIndex"`
-	Format        string `json:"format"`
-	GlyphCount    int    `json:"glyphCount"`
-	UsedRuneCount int    `json:"usedRuneCount,omitempty"`
-	ByteSize      int    `json:"byteSize"`
-	HasGSUB       bool   `json:"hasGsub"`
-	HasGPOS       bool   `json:"hasGpos"`
-	Subset        bool   `json:"subset"`
+	Family        string
+	Style         string
+	FullName      string
+	FaceIndex     int
+	Format        string
+	GlyphCount    int
+	UsedRuneCount int
+	ByteSize      int
+	HasGSUB       bool
+	HasGPOS       bool
+	Subset        bool
 }
 
 // CollectUsedRunesByFamily 按字体族名分组收集DOCX/XLSX/PPTX文档（正文/母版/表格/SmartArt/Chart/OMML公式/自动编号）实际使用的Unicode字符集合
@@ -1273,7 +1276,7 @@ func fontEmbedExtractTTCFaceWithLimit(data []byte, faceIndex int, maxBytes int64
 	}
 	sfntTag := binary.BigEndian.Uint32(data[off : off+4])
 	rawNumTables := int(binary.BigEndian.Uint16(data[off+4 : off+6]))
-	if rawNumTables <= 0 || rawNumTables > fontEmbedMaxSFNTTables || off+12+uint64(rawNumTables)*16 > uint64(len(data)) {
+	if rawNumTables <= 0 || off+12+uint64(rawNumTables)*16 > uint64(len(data)) {
 		return nil, fmt.Errorf("%w: invalid SFNT table directory count %d", ErrInvalidArgument, rawNumTables)
 	}
 	type tableSpan struct {

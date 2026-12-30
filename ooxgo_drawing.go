@@ -2821,26 +2821,6 @@ func dmlBuild3DRotMatrix(latDeg, lonDeg, revDeg float64) [9]float64 {
 	}
 }
 
-// dmlProject3DPoint 使用3x3相机旋转矩阵与可选透视焦距将三维局部点投影到二维平面
-// 入参: pt 平面坐标, z 深度坐标(前表面0，挤出背面为负), center 旋转中心, rot 3x3旋转矩阵, isPersp 是否启用透视投影, focalLen 透视相机视距
-// 返回: gfxgo.Point 投影后的二维点坐标, float64 旋转后的Z深度值
-func dmlProject3DPoint(pt gfxgo.Point, z float64, center gfxgo.Point, rot [9]float64, isPersp bool, focalLen float64) (gfxgo.Point, float64) {
-	ux := pt.X - center.X
-	uy := pt.Y - center.Y
-	rx := rot[0]*ux + rot[1]*uy + rot[2]*z
-	ry := rot[3]*ux + rot[4]*uy + rot[5]*z
-	rz := rot[6]*ux + rot[7]*uy + rot[8]*z
-	s := 1.0
-	if isPersp && focalLen > 1.0 {
-		denom := focalLen - rz
-		if denom < focalLen*0.25 {
-			denom = focalLen * 0.25
-		}
-		s = focalLen / denom
-	}
-	return gfxgo.Pt(center.X+rx*s, center.Y+ry*s), rz
-}
-
 // dmlResolve3DFocalLen 根据三维相机视场角fov与参考尺寸求解透视投影视距
 // 入参: scene3d 三维相机配置, maxDim 目标图形最大边长pt
 // 返回: float64 透视相机视距pt
@@ -3084,12 +3064,16 @@ func dmlBevelProfile(preset string, t float64) (float64, float64, gfxgo.LineJoin
 		ang := u * math.Pi * 0.5
 		return math.Pow(math.Sin(ang), 1.38), math.Cos(ang) * 1.38, gfxgo.JoinRound
 	case "relaxedinset":
-		return 1.0 - math.Sin(u*math.Pi*0.5), -math.Cos(u*math.Pi*0.5) * 0.85, gfxgo.JoinRound
+		ang := u * math.Pi * 0.5
+		return 1.0 - math.Cos(ang), math.Sin(ang) * 1.15, gfxgo.JoinRound
 	case "divot":
-		if u < 0.5 {
-			return 1.0 - u*1.6, -1.35, gfxgo.JoinRound
+		if u < 0.2 {
+			return u * 3.0, 1.8, gfxgo.JoinRound
 		}
-		return 0.2 + (u-0.5)*1.6, 1.35, gfxgo.JoinRound
+		if u < 0.6 {
+			return 0.6 - (u-0.2)*1.125, -1.125, gfxgo.JoinRound
+		}
+		return 0.15 + (u-0.6)*2.125, 1.8, gfxgo.JoinRound
 	case "riblet":
 		wave := 0.5*u + 0.25*math.Sin(u*math.Pi*3.0)
 		slope := 0.5 + 1.15*math.Cos(u*math.Pi*3.0)
@@ -3180,6 +3164,21 @@ func dmlFrontFaceZ(sp3 dmlShape3D, bounds gfxgo.Rect) float64 {
 	}
 	hEnd, _, _ := dmlBevelProfile(sp3.BevelT.Preset, 1.0)
 	return sp3.Z + bh*hEnd
+}
+
+// dmlBackFaceZ 计算含底面倒角下沉后的背表面投影Z高度，确保与bevelB内环齐平
+// 入参: sp3 三维形状配置, bounds 目标二维轮廓包围盒
+// 返回: float64 背表面Z高度pt
+func dmlBackFaceZ(sp3 dmlShape3D, bounds gfxgo.Rect) float64 {
+	depth := math.Max(sp3.ExtrusionHeight, 0)
+	zBack := sp3.Z - depth
+	minDim := math.Min(bounds.Width(), bounds.Height())
+	_, bh, ok := dmlEffectiveBevelDim(sp3.BevelB, minDim)
+	if !ok {
+		return zBack
+	}
+	hEnd, _, _ := dmlBevelProfile(sp3.BevelB.Preset, 1.0)
+	return zBack - bh*hEnd
 }
 
 // dmlProject3DFrontPathWithZ 按指定前表面Z抬升、统一相机矩阵与backdrop基准面将二维主体前表面路径投影到三维视图平面
@@ -3386,8 +3385,10 @@ func dmlBuild3DBevelRings(polys []dmlSubPoly3D, bevel dmlBevel3D, isTop bool, zB
 	hRatio := math.Max(0.25, math.Min(3.0, bh/math.Max(bw, 0.1)))
 	ringCount := 6
 	switch strings.ToLower(strings.TrimSpace(bevel.Preset)) {
-	case "riblet", "artdeco", "cross", "divot":
+	case "riblet", "artdeco", "cross":
 		ringCount = 8
+	case "divot":
+		ringCount = 10
 	}
 	zSign := 1.0
 	if !isTop {
@@ -3568,10 +3569,14 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 	if cam.isPersp {
 		perspScale = math.Max(0.86, 1.0-math.Min(depth, 80.0)*0.0014)
 	}
+	isBackView := use3DProj && cam.rot[8] < -1e-4
 	var bElems []SceneElement
 	if sp3.BevelB.Has && (sp3.BevelB.W > 0.1 || sp3.BevelB.H > 0.1) {
 		bElems = dmlBuild3DBevelRings(polys, sp3.BevelB, false, zFront-depth, minDim, extCol, center, cam, use3DProj, off, perspScale, viewDir, ambient*0.9, lights, sp3.Material, mat)
 	}
+	var backPathElem SceneElement
+	hasBackPathElem := false
+	var sideElems []SceneElement
 	if sp3.ExtrusionHeight > 0.1 {
 		projectFront := func(pt gfxgo.Point) (gfxgo.Point, float64) {
 			if use3DProj {
@@ -3592,7 +3597,7 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 		backCol := dmlShade3DBlinnPhong(extCol, backNormal, viewDir, ambient*0.82, lights, sp3.Material)
 		var backPath gfxgo.Path
 		if use3DProj {
-			backPath = dmlProject3DFrontPathWithZ(basePath, scene3d, sp3.Z-depth, bounds)
+			backPath = dmlProject3DFrontPathWithZ(basePath, scene3d, dmlBackFaceZ(sp3, bounds), bounds)
 		} else {
 			backMat := gfxgo.Translate(off.X, off.Y)
 			if perspScale != 1.0 {
@@ -3600,10 +3605,11 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 			}
 			backPath = basePath.Transform(backMat)
 		}
-		backPathElem := SceneElement{
+		backPathElem = SceneElement{
 			Kind: SceneElementPath,
 			Path: &ScenePath{Path: backPath, Fill: SolidScenePaint(backCol), FillRule: gfxgo.FillNonZero, Matrix: mat, Opacity: 1},
 		}
+		hasBackPathElem = true
 		type sideQuad struct {
 			pts   [4]gfxgo.Point
 			avgZ  float64
@@ -3706,7 +3712,6 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 			}
 			return cmp.Compare(quads[i].maxZ, quads[j].maxZ) < 0
 		})
-		var sideElems []SceneElement
 		for i := 0; i < len(quads); {
 			k := quads[i].key
 			col := quads[i].color
@@ -3724,16 +3729,12 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 				sideElems = append(sideElems, SceneElement{Kind: SceneElementPath, Path: &ScenePath{Path: p, Fill: SolidScenePaint(col), FillRule: gfxgo.FillNonZero, Matrix: mat, Opacity: 1}})
 			}
 		}
-		if use3DProj && cam.rot[8] < -1e-4 {
-			backElems = append(backElems, sideElems...)
-			backElems = append(backElems, backPathElem)
-			backElems = append(backElems, bElems...)
-		} else {
+		if !isBackView {
 			backElems = append(backElems, backPathElem)
 			backElems = append(backElems, bElems...)
 			backElems = append(backElems, sideElems...)
 		}
-	} else if len(bElems) > 0 {
+	} else if len(bElems) > 0 && !isBackView {
 		backElems = append(backElems, bElems...)
 	}
 	frontBase := basePath
@@ -3760,6 +3761,17 @@ func dmlBuild3DExtrusionElements(basePath gfxgo.Path, baseFill ScenePaint, sp3 d
 				Opacity: 1,
 			},
 		})
+	}
+	if isBackView {
+		if len(sideElems) > 0 {
+			frontElems = append(frontElems, sideElems...)
+		}
+		if hasBackPathElem {
+			frontElems = append(frontElems, backPathElem)
+		}
+		if len(bElems) > 0 {
+			frontElems = append(frontElems, bElems...)
+		}
 	}
 	if !dmlHas3D(sp3) && use3DProj {
 		frontNormal := dmlNormalize3DVec(cam.rot[2], cam.rot[5], cam.rot[8])

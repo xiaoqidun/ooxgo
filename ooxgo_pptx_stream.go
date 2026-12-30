@@ -186,11 +186,24 @@ func NewPresentationStreamWriter(w io.Writer, opts ...WriteOption) (*Presentatio
 	if cfg.hasCompressionLevel {
 		sw.setCompressionLevel(cfg.compressionLevel)
 	}
+	wctx := newPPTXWriteContext(&pptxOPCStreamAdapter{sw: sw})
+	wctx.slideIDByNorm = make(map[string]int64)
+	wctx.origSlideIDToFinal = make(map[int64]int64)
+	wctx.resolveSlideJump = func(uri string) (string, bool) {
+		if n, ok := pptxParseSlideIndexFromURI(uri); ok && n >= 1 {
+			part := "ppt/slides/slide" + strconv.Itoa(n) + ".xml"
+			if sid := int64(pptxMinSlideID + n - 1); sid >= pptxMinSlideID && sid <= pptxMaxSlideID {
+				wctx.slideIDByNorm[normalizeOPCPartName(part)] = sid
+			}
+			return part, true
+		}
+		return "", false
+	}
 	return &PresentationStreamWriter{
 		cfg:           cfg,
 		sink:          sink,
 		sw:            sw,
-		ctx:           newPPTXWriteContext(&pptxOPCStreamAdapter{sw: sw}),
+		ctx:           wctx,
 		width:         pptxDefaultWidthPt,
 		height:        pptxDefaultHeightPt,
 		notesWidth:    pptxDefaultNotesWidthPt,
@@ -2644,6 +2657,17 @@ func (w *PresentationStreamWriter) WriteSlideWithLayoutName(slide Slide, layoutN
 	if realSlideID > pptxMaxSlideID {
 		return w.fail(fmt.Errorf("%w: slide count exceeds ST_SlideId limit", ErrOutOfRange))
 	}
+	if w.ctx.slideIDByNorm == nil {
+		w.ctx.slideIDByNorm = make(map[string]int64)
+	}
+	curPart := "ppt/slides/slide" + strconv.Itoa(w.slideCount) + ".xml"
+	w.ctx.slideIDByNorm[normalizeOPCPartName(curPart)] = realSlideID
+	if slide.origSlideID >= pptxMinSlideID {
+		if w.ctx.origSlideIDToFinal == nil {
+			w.ctx.origSlideIDToFinal = make(map[int64]int64)
+		}
+		w.ctx.origSlideIDToFinal[slide.origSlideID] = realSlideID
+	}
 	layoutTarget := pptxStreamResolveLayoutTarget(w.masters, w.layoutTargets, slide.layoutRef, layoutName)
 	if err := pptxWriteSlidePartExt(w.ctx, slide, w.slideCount, realSlideID, "ppt/presentation.xml", slideRID, layoutTarget, pageBounds); err != nil {
 		return w.fail(err)
@@ -2792,6 +2816,59 @@ func (w *PresentationStreamWriter) CloseContext(ctx context.Context) error {
 			return "", false
 		}
 		w.ctx.resolveSlideJump = resolveFinalJump
+		w.ctx.slideIDByNorm = make(map[string]int64, len(w.tplSlides)*2)
+		w.ctx.origSlideIDToFinal = make(map[int64]int64, len(w.tplSlides))
+		w.ctx.deadOrigSlideIDs = make(map[int64]bool)
+		for _, sl := range w.tplSlides {
+			if sl.id < pptxMinSlideID {
+				continue
+			}
+			if sl.partPath != "" {
+				w.ctx.slideIDByNorm[normalizeOPCPartName(sl.partPath)] = sl.id
+			}
+			if sl.isOrig && sl.origPart != "" {
+				w.ctx.slideIDByNorm[normalizeOPCPartName(sl.origPart)] = sl.id
+			}
+			if sl.pending != nil && sl.pending.origSlideID >= pptxMinSlideID {
+				w.ctx.origSlideIDToFinal[sl.pending.origSlideID] = sl.id
+			}
+		}
+		if w.tplPkg != nil && w.tplPresPath != "" {
+			origMeta := pptxScanOrigPresentationMeta(w.tplPkg, w.tplPresPath)
+			for normS, entry := range origMeta.slidesByNorm {
+				if entry.id < pptxMinSlideID {
+					continue
+				}
+				if mapped, ok := resolveFinalJump(normS); ok && mapped != "" {
+					if finalSID, sok := w.ctx.slideIDByNorm[normalizeOPCPartName(mapped)]; sok && finalSID >= pptxMinSlideID {
+						w.ctx.origSlideIDToFinal[entry.id] = finalSID
+						continue
+					}
+				}
+				w.ctx.deadOrigSlideIDs[entry.id] = true
+			}
+		}
+		if len(w.sections) > 0 {
+			w.ctx.sectionFirstSlideIDs = make(map[string]string, len(w.sections))
+			for _, sec := range w.sections {
+				secKey := strings.ToUpper(strings.TrimSpace(sec.ID))
+				if secKey == "" {
+					continue
+				}
+				for _, si := range sec.SlideIndices {
+					if si >= 0 && si < len(w.tplSlides) {
+						sp := w.tplSlides[si].partPath
+						if sp == "" {
+							sp = w.tplSlides[si].origPart
+						}
+						if sp != "" {
+							w.ctx.sectionFirstSlideIDs[secKey] = cleanOPCPartPath(sp)
+							break
+						}
+					}
+				}
+			}
+		}
 		writtenManagedParts := map[string]bool{
 			normalizeOPCPartName(w.tplPresPath): true,
 			"docprops/core.xml":                 true,
@@ -3319,6 +3396,9 @@ func (w *PresentationStreamWriter) CloseContext(ctx context.Context) error {
 						w.ctx.sink.addPartRel(lp, ovrRID, relTypeThemeOverride, pptxResolveRelativeTarget(lp, "/"+ovrPart, "", lp), "")
 					}
 					lyXML := pptxBuildCustomSlideLayoutXML(ly, lp, w.ctx, &lyNextRID, pageBounds, addLyMedia, m.ColorMap)
+					if w.ctx.err != nil {
+						return abort(w.ctx.err)
+					}
 					if err := w.ctx.sink.addPart(lp, pptxCTSlideLayout, lyXML); err != nil {
 						return abort(err)
 					}
@@ -3329,6 +3409,9 @@ func (w *PresentationStreamWriter) CloseContext(ctx context.Context) error {
 				w.ctx.sink.addPartRel(masterPart, themeRIDOnMaster, relTypeTheme, pptxResolveRelativeTarget(masterPart, "/"+mThemePart, "", masterPart), "")
 				layoutIDBase := w.tplAddedMasterIDs[mi] + 1
 				masterXML := pptxBuildCustomSlideMasterXML(m, masterPart, w.ctx, &masterNextRID, layoutRIDs, layoutIDBase, pageBounds, addMasterMedia)
+				if w.ctx.err != nil {
+					return abort(w.ctx.err)
+				}
 				if err := w.ctx.sink.addPart(masterPart, pptxCTSlideMaster, masterXML); err != nil {
 					return abort(err)
 				}
@@ -3656,6 +3739,34 @@ func (w *PresentationStreamWriter) CloseContext(ctx context.Context) error {
 			}
 		}
 	} else {
+		w.ctx.slideIDByNorm = make(map[string]int64, w.slideCount)
+		for i := 1; i <= w.slideCount; i++ {
+			part := "ppt/slides/slide" + strconv.Itoa(i) + ".xml"
+			if sid := int64(pptxMinSlideID + i - 1); sid >= pptxMinSlideID && sid <= pptxMaxSlideID {
+				w.ctx.slideIDByNorm[normalizeOPCPartName(part)] = sid
+			}
+		}
+		w.ctx.resolveSlideJump = func(uri string) (string, bool) {
+			if n, ok := pptxParseSlideIndexFromURI(uri); ok && n >= 1 && n <= w.slideCount {
+				return "ppt/slides/slide" + strconv.Itoa(n) + ".xml", true
+			}
+			return "", false
+		}
+		if len(w.sections) > 0 {
+			w.ctx.sectionFirstSlideIDs = make(map[string]string, len(w.sections))
+			for _, sec := range w.sections {
+				secKey := strings.ToUpper(strings.TrimSpace(sec.ID))
+				if secKey == "" {
+					continue
+				}
+				for _, si := range sec.SlideIndices {
+					if si >= 0 && si < w.slideCount {
+						w.ctx.sectionFirstSlideIDs[secKey] = "ppt/slides/slide" + strconv.Itoa(si+1) + ".xml"
+						break
+					}
+				}
+			}
+		}
 		for _, m := range w.masters {
 			if m == nil {
 				continue

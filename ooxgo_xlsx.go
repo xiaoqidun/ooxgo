@@ -186,7 +186,6 @@ const (
 	xlsxNSRichData2               = "http://schemas.microsoft.com/office/spreadsheetml/2017/richdata2"
 	xlsxNSFeatureBag              = "http://schemas.microsoft.com/office/spreadsheetml/2022/featurepropertybag"
 	xlsxNSXFCtrl                  = "http://schemas.microsoft.com/office/spreadsheetml/2022/xfcontrols"
-	xlsxNSSVGBlip                 = "http://schemas.microsoft.com/office/drawing/2016/SVG/main"
 	xlsxNSWPSCellImg              = "http://www.wps.cn/officeDocument/2017/etCustomData"
 	xlsxNSSlicerDraw              = "http://schemas.microsoft.com/office/drawing/2010/slicer"
 	xlsxNSTimelineDraw            = "http://schemas.microsoft.com/office/drawing/2012/timeline"
@@ -194,7 +193,6 @@ const (
 	xlsxExtURISparklines          = "{05C60535-1F16-4fd2-B633-F4F36F0B64E0}"
 	xlsxExtURIDataValidations     = "{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}"
 	xlsxExtURIDynamicArray        = "{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}"
-	xlsxExtURISVGBlip             = "{96DAC541-7B7A-43D3-8B79-37D633B846F1}"
 	xlsxExtURIXFControls          = "{C7286773-470A-42A8-94C5-96B5CB345126}"
 	xlsxExtURISlicerList          = "{A8765BA9-456A-4dab-B4F3-ACF838C121DE}"
 	xlsxExtURISlicerCacheList     = "{B58B0392-4F1F-4190-BB64-5DF3571DCE5F}"
@@ -728,12 +726,12 @@ type CellRange struct {
 
 // CellTextMatch 表示工作表单元格文本搜索命中的位置与内容，SheetIndex、Row与Col均为0基索引
 type CellTextMatch struct {
-	SheetIndex int    `json:"sheetIndex"`
-	SheetName  string `json:"sheetName"`
-	Row        int    `json:"row"`
-	Col        int    `json:"col"`
-	Ref        string `json:"ref"`
-	Text       string `json:"text"`
+	SheetIndex int
+	SheetName  string
+	Row        int
+	Col        int
+	Ref        string
+	Text       string
 }
 
 // DefinedName 描述工作簿或工作表级命名常量与命名区域
@@ -2733,7 +2731,7 @@ func newXLSXProvider(pkg *opcPackage, cfg *readerConfig) (documentProvider, erro
 		strict = cfg.strict
 		tempDir = cfg.tempDir
 		disableTempFiles = cfg.disableTempFiles
-		if cfg.limits.MaxPartBytes > 0 {
+		if cfg.limits.MaxPartBytes != 0 {
 			maxSSTMemBytes = cfg.limits.MaxPartBytes
 		}
 		excelFitToWidth = cfg.excelFitToWidth
@@ -30366,7 +30364,7 @@ func xlsxCloneProtectionHash(ph ProtectionHash) ProtectionHash {
 	return out
 }
 
-// xlsxCloneSheetImage 深拷贝工作表锚定图片及其字节数据与边框指针
+// xlsxCloneSheetImage 深拷贝工作表锚定图片及其字节数据、边框与打印标记指针
 // 入参: img 源锚定图片对象
 // 返回: SheetImage 深拷贝后的锚定图片对象
 func xlsxCloneSheetImage(img SheetImage) SheetImage {
@@ -30378,7 +30376,15 @@ func xlsxCloneSheetImage(img SheetImage) SheetImage {
 			c := *b.Color
 			b.Color = &c
 		}
+		if b.ThemeColor != nil {
+			tc := *b.ThemeColor
+			b.ThemeColor = &tc
+		}
 		cp.Stroke = &b
+	}
+	if img.PrintObject != nil {
+		v := *img.PrintObject
+		cp.PrintObject = &v
 	}
 	return cp
 }
@@ -30870,6 +30876,10 @@ func xlsxCloneSheetShape(sh SheetShape) SheetShape {
 	}
 	cp.SmartArt = cloneSmartArtParts(sh.SmartArt)
 	cp.ImageData = bytes.Clone(sh.ImageData)
+	if sh.PrintObject != nil {
+		v := *sh.PrintObject
+		cp.PrintObject = &v
+	}
 	return cp
 }
 
@@ -30926,6 +30936,10 @@ func xlsxCloneSheetSlicer(sl SheetSlicer) SheetSlicer {
 		v := *sl.LockedPosition
 		cp.LockedPosition = &v
 	}
+	if sl.PrintObject != nil {
+		v := *sl.PrintObject
+		cp.PrintObject = &v
+	}
 	cp.PivotNames = append([]string(nil), sl.PivotNames...)
 	cp.Items = append([]SheetSlicerItem(nil), sl.Items...)
 	return cp
@@ -30952,15 +30966,23 @@ func xlsxCloneSheetTimeline(tl SheetTimeline) SheetTimeline {
 		v := *tl.ShowHorizontalScrollbar
 		cp.ShowHorizontalScrollbar = &v
 	}
+	if tl.PrintObject != nil {
+		v := *tl.PrintObject
+		cp.PrintObject = &v
+	}
 	cp.PivotNames = append([]string(nil), tl.PivotNames...)
 	return cp
 }
 
-// xlsxCloneSheetChart 深拷贝工作表锚定图表对象及其内部Chart模型
+// xlsxCloneSheetChart 深拷贝工作表锚定图表对象及其内部Chart模型与打印标记指针
 // 入参: sc 源锚定图表对象
 // 返回: SheetChart 深拷贝后的锚定图表对象
 func xlsxCloneSheetChart(sc SheetChart) SheetChart {
 	sc.Chart = cloneChartPtr(sc.Chart)
+	if sc.PrintObject != nil {
+		v := *sc.PrintObject
+		sc.PrintObject = &v
+	}
 	return sc
 }
 
@@ -32523,6 +32545,7 @@ func xlsxCloneSheetMode(s *Sheet, preserveOrig, shareReadOnlyStyles bool) *Sheet
 			fc.Items = append([]string(nil), f.Items...)
 			fc.ItemTypes = append([]string(nil), f.ItemTypes...)
 			fc.HiddenItems = append([]string(nil), f.HiddenItems...)
+			fc.CollapsedItems = append([]string(nil), f.CollapsedItems...)
 			fc.Subtotals = append([]string(nil), f.Subtotals...)
 			if f.SortByDataField != nil {
 				v := *f.SortByDataField

@@ -856,14 +856,23 @@ func chartEmitWarning(pkg *opcPackage, fonts *fontCatalog, stage, code, part, ms
 	}
 }
 
-// chartPreprocessMCE 结合可选OPC包深度限额对图表XML字节执行ECMA-376 Part 3 MCE预处理
+// chartPreprocessMCE 结合可选OPC包深度与流式缓冲限额对图表XML字节执行ECMA-376 Part 3 MCE预处理
 // 入参: data 原始XML字节, pkg 可选OPC文档包
 // 返回: []byte 预处理后XML字节, error MCE校验或深度超限错误
 func chartPreprocessMCE(data []byte, pkg *opcPackage) ([]byte, error) {
-	if pkg != nil && pkg.maxDepth != 0 {
-		return preprocessMCEXML(data, mceWithMaxDepth(pkg.maxDepth))
+	if pkg == nil {
+		return preprocessMCEXML(data, mceWithMaxDepth(mceDefaultMaxDepth))
 	}
-	return preprocessMCEXML(data)
+	var opts []mceOption
+	if pkg.maxDepth != 0 {
+		opts = append(opts, mceWithMaxDepth(pkg.maxDepth))
+	}
+	if effBufLim := resolveStreamXMLBufferLimit(pkg.rawMaxPartBytes, pkg.maxStreamBytes); effBufLim < 0 {
+		opts = append(opts, mceWithMaxTokenBuf(-1))
+	} else if effBufLim > 0 {
+		opts = append(opts, mceWithMaxTokenBuf(effBufLim))
+	}
+	return preprocessMCEXML(data, opts...)
 }
 
 // resolveChartLimits 根据OPC包ContainerLimits与诊断回调构造图表限额上下文（MaxDepth<0或MaxPartBytes<0时放开节点与曲面保护）
@@ -1158,7 +1167,27 @@ func buildChartEmbeddedWorkbookLookup(pkg *opcPackage, chartPart string, chartXM
 		if err != nil || len(raw) == 0 {
 			return nil
 		}
-		rd, err := OpenBytes(raw)
+		var openOpts []ReaderOption
+		if pkg != nil {
+			lim := ContainerLimits{
+				MaxEntries:         pkg.rawMaxEntries,
+				MaxPartBytes:       pkg.rawMaxPartBytes,
+				MaxStreamPartBytes: pkg.maxStreamBytes,
+				MaxRelsBytes:       pkg.maxRelsBytes,
+				MaxDepth:           pkg.maxDepth,
+			}
+			if pkg.hasExplicitMaxTotal {
+				lim.MaxTotalBytes = pkg.maxTotalBytes
+			}
+			openOpts = append(openOpts, WithContainerLimits(lim))
+			if pkg.strict {
+				openOpts = append(openOpts, WithStrictValidation(true))
+			}
+			if pkg.warning != nil {
+				openOpts = append(openOpts, WithWarning(pkg.warning))
+			}
+		}
+		rd, err := OpenBytes(raw, openOpts...)
 		if err != nil {
 			return nil
 		}
@@ -1632,7 +1661,7 @@ func parseChartColorStyleXML(data []byte) *chartColorStyle {
 	if len(data) == 0 {
 		return nil
 	}
-	processed, err := preprocessMCEXML(data)
+	processed, err := chartPreprocessMCE(data, nil)
 	if err != nil {
 		return nil
 	}
@@ -1724,7 +1753,7 @@ func parseChartStyleXML(data []byte) *chartStyle {
 	if len(data) == 0 {
 		return nil
 	}
-	processed, err := preprocessMCEXML(data)
+	processed, err := chartPreprocessMCE(data, nil)
 	if err != nil {
 		return nil
 	}
@@ -2034,7 +2063,7 @@ func applyChartStyleToCXSpace(cx *cxChartSpace, st *chartStyle) {
 // 入参: data 图表XML原始字节
 // 返回: bool 是否为ChartEx扩展图表XML
 func isChartExXML(data []byte) bool {
-	processed, err := preprocessMCEXML(data)
+	processed, err := chartPreprocessMCE(data, nil)
 	if err != nil {
 		return false
 	}
@@ -2078,7 +2107,7 @@ func chartBoolAttr(sc *xmlScanner) bool {
 // 入参: data 图表XML原始字节, lookup 基础公式回查回调, lookupVis 支持plotVisOnly的公式回查回调
 // 返回: *chartSpace 解析后的图表空间模型
 func parseChartSpace(data []byte, lookup chartFormulaLookup, lookupVis chartFormulaLookupVis) *chartSpace {
-	processed, err := preprocessMCEXML(data)
+	processed, err := chartPreprocessMCE(data, nil)
 	if err != nil {
 		return nil
 	}
@@ -2098,6 +2127,8 @@ func parseChartSpacePreprocessed(data []byte, lookup chartFormulaLookup, lookupV
 		limits:  lim,
 	}
 	pointBudget := lim
+	hasPivotOpts := false
+	pivotShowBtns := false
 	sc := newXMLScanner(data)
 	for sc.next() {
 		if sc.kind != xmlStart && sc.kind != xmlSelfClose {
@@ -2133,35 +2164,33 @@ func parseChartSpacePreprocessed(data []byte, lookup chartFormulaLookup, lookupV
 				cs.pivotSource = scanChartPivotSource(sc)
 			}
 		case "pivotOptions":
-			if cs.pivotSource != nil {
-				df, hasDF := sc.attrString("dropZoneFilter")
-				dc, hasDC := sc.attrString("dropZoneCategories")
-				dd, hasDD := sc.attrString("dropZoneData")
-				ds, hasDS := sc.attrString("dropZoneSeries")
-				hasAny := hasDF || hasDC || hasDD || hasDS
-				show := (hasDF && parseXMLBoolAttr(df)) || (hasDC && parseXMLBoolAttr(dc)) || (hasDD && parseXMLBoolAttr(dd)) || (hasDS && parseXMLBoolAttr(ds))
-				if sc.kind == xmlStart {
-					poDepth := sc.depth
-					for sc.next() {
-						if sc.kind == xmlEnd && sc.depth == poDepth-1 {
-							break
-						}
-						if sc.kind != xmlStart && sc.kind != xmlSelfClose {
-							continue
-						}
-						switch string(sc.local) {
-						case "dropZoneFilter", "dropZoneCategories", "dropZoneData", "dropZoneSeries":
-							hasAny = true
-							if chartBoolAttr(sc) {
-								show = true
-							}
+			df, hasDF := sc.attrString("dropZoneFilter")
+			dc, hasDC := sc.attrString("dropZoneCategories")
+			dd, hasDD := sc.attrString("dropZoneData")
+			ds, hasDS := sc.attrString("dropZoneSeries")
+			hasAny := hasDF || hasDC || hasDD || hasDS
+			show := (hasDF && parseXMLBoolAttr(df)) || (hasDC && parseXMLBoolAttr(dc)) || (hasDD && parseXMLBoolAttr(dd)) || (hasDS && parseXMLBoolAttr(ds))
+			if sc.kind == xmlStart {
+				poDepth := sc.depth
+				for sc.next() {
+					if sc.kind == xmlEnd && sc.depth == poDepth {
+						break
+					}
+					if sc.kind != xmlStart && sc.kind != xmlSelfClose {
+						continue
+					}
+					switch string(sc.local) {
+					case "dropZoneFilter", "dropZoneCategories", "dropZoneData", "dropZoneSeries":
+						hasAny = true
+						if chartBoolAttr(sc) {
+							show = true
 						}
 					}
 				}
-				if hasAny {
-					cs.pivotSource.hasShowFieldButtons = true
-					cs.pivotSource.showFieldButtons = show
-				}
+			}
+			if hasAny {
+				hasPivotOpts = true
+				pivotShowBtns = show
 			}
 		case "userShapes":
 			if rid := strings.TrimSpace(sc.attrValue("id")); rid != "" {
@@ -2181,6 +2210,10 @@ func parseChartSpacePreprocessed(data []byte, lookup chartFormulaLookup, lookupV
 				scanChartElement(sc, cs, pointBudget)
 			}
 		}
+	}
+	if hasPivotOpts && cs.pivotSource != nil {
+		cs.pivotSource.hasShowFieldButtons = true
+		cs.pivotSource.showFieldButtons = pivotShowBtns
 	}
 	chartMaterializeChartSpace(cs, pointBudget)
 	resolveChartSpaceLookups(cs, lookup, lookupVis)
@@ -14002,7 +14035,7 @@ func drawChartDataTable(cs *chartSpace, dt *chartDataTable, cats []string, serie
 // 入参: data ChartEx XML原始字节, lookup 公式回退查询回调
 // 返回: *cxChartSpace 解析出的扩展图表空间模型
 func parseCXChartSpace(data []byte, lookup chartFormulaLookup) *cxChartSpace {
-	processed, err := preprocessMCEXML(data)
+	processed, err := chartPreprocessMCE(data, nil)
 	if err != nil {
 		return nil
 	}

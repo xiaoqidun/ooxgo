@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"path"
@@ -46,6 +47,8 @@ const (
 	repairCodeAddedDefaultStyles     = "addedDefaultStyles"
 	repairCodeNormalizedZipStructure = "normalizedZipStructure"
 	repairMinimalXLSXStylesXML       = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`
+	repairMinimalStrictXLSXStylesXML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://purl.oclc.org/ooxml/spreadsheetml/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`
+	repairStrictXLSXRelStyles        = "http://purl.oclc.org/ooxml/officeDocument/relationships/styles"
 	repairCTWordVBAData              = "application/vnd.ms-word.vbaData+xml"
 	repairCTExcelMacroSheet          = "application/vnd.ms-excel.macrosheet+xml"
 	repairCTExcelDialogSheet         = "application/vnd.openxmlformats-officedocument.spreadsheetml.dialogsheet+xml"
@@ -58,6 +61,7 @@ const (
 	repairCTDiagramDrawing           = "application/vnd.ms-office.drawingml.diagramDrawing+xml"
 	repairCTVMLDrawing               = "application/vnd.openxmlformats-officedocument.vmlDrawing"
 	repairCTOctetStream              = "application/octet-stream"
+	repairMaxSafeSheetID             = uint64(math.MaxInt32)
 	repairMinSlideMasterID           = uint64(2147483648)
 	repairMaxUint32                  = uint64(4294967295)
 )
@@ -91,34 +95,38 @@ var (
 	}
 )
 
-// RepairOptions 配置OOXML轻量安全结构修复开关（零值启用全部安全结构修复）
+// RepairOptions 配置OOXML轻量安全结构修复开关、容器限额与校验选项（零值启用全部安全结构修复）
 type RepairOptions struct {
 	SkipContentTypes  bool
 	SkipRelationships bool
 	SkipDefaultStyles bool
 	SkipDuplicateIDs  bool
 	SkipCalcChain     bool
+	SkipZipNormalize  bool
+	Limits            ContainerLimits
+	ValidateOptions   ValidateOptions
 }
 
 // RepairAction 表示OOXML结构修复过程中执行的单条原子修复记录
 // Code标准取值为"addedContentType"/"removedOrphanOverride"/"removedDanglingRel"/"removedOrphanRels"/"normalizedTargetMode"/"deduplicatedRelID"/"fixedSheetID"/"fixedSlideID"/"removedBrokenCalcChain"/"addedDefaultStyles"/"normalizedZipStructure"
 type RepairAction struct {
-	Code    string `json:"code"`
-	Part    string `json:"part,omitempty"`
-	Message string `json:"message"`
+	Code    string
+	Part    string
+	Message string
 }
 
 // RepairReport 汇总OOXML结构修复执行结果、修复动作列表与修复后剩余合规问题
 type RepairReport struct {
-	Modified        bool              `json:"modified"`
-	Actions         []RepairAction    `json:"actions,omitempty"`
-	RemainingIssues []ValidationIssue `json:"remainingIssues,omitempty"`
+	Modified        bool
+	Actions         []RepairAction
+	RemainingIssues []ValidationIssue
 }
 
 // opcRepairSrcState 记录单个OPCPackage源包一次性结构审计状态以确保重复调用Repair幂等
 type opcRepairSrcState struct {
 	ctAudited   bool
 	relsAudited bool
+	zipAudited  bool
 }
 
 // opcRepairRelExactKey 表示单条OPC关系用于完全重复去重的精确复合键
@@ -186,22 +194,17 @@ func RepairBytesContext(ctx context.Context, data []byte, opts ...RepairOptions)
 	if len(data) == 0 {
 		return nil, nil, ErrUnsupportedFormat
 	}
-	hasDir, dupEntries, _ := repairInspectRawZip(bytes.NewReader(data), int64(len(data)))
-	pkg, err := OpenOPCPackageBytesContext(ctx, data)
+	opt := repairResolveOptions(opts)
+	pkg, err := openOPCPackageBytesContextWithLimits(ctx, data, opt.Limits)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer func() {
 		_ = pkg.Close()
 	}()
-	report, err := pkg.Repair(ctx, opts...)
+	report, err := pkg.Repair(ctx, opt)
 	if err != nil {
 		return nil, nil, err
-	}
-	if hasDir || len(dupEntries) > 0 {
-		zipAction := repairBuildZipNormalizeAction(hasDir, dupEntries)
-		report.Actions = append([]RepairAction{zipAction}, report.Actions...)
-		report.Modified = true
 	}
 	if !report.Modified {
 		return bytes.Clone(data), report, nil
@@ -252,8 +255,8 @@ func RepairFileContext(ctx context.Context, srcPath, dstPath string, opts ...Rep
 	if srcInfo.IsDir() {
 		return nil, ErrInvalidArgument
 	}
-	hasDir, dupEntries, _ := repairInspectRawZip(f, srcInfo.Size())
-	pkg, err := OpenOPCPackageContext(ctx, f, srcInfo.Size())
+	opt := repairResolveOptions(opts)
+	pkg, err := openOPCPackageContextWithLimits(ctx, f, srcInfo.Size(), opt.Limits)
 	if err != nil {
 		return nil, err
 	}
@@ -265,14 +268,9 @@ func RepairFileContext(ctx context.Context, srcPath, dstPath string, opts ...Rep
 		}
 	}
 	defer closePkg()
-	report, err := pkg.Repair(ctx, opts...)
+	report, err := pkg.Repair(ctx, opt)
 	if err != nil {
 		return nil, err
-	}
-	if hasDir || len(dupEntries) > 0 {
-		zipAction := repairBuildZipNormalizeAction(hasDir, dupEntries)
-		report.Actions = append([]RepairAction{zipAction}, report.Actions...)
-		report.Modified = true
 	}
 	dstInfo, statErr := os.Stat(dstPath)
 	sameFile := statErr == nil && os.SameFile(srcInfo, dstInfo)
@@ -385,6 +383,33 @@ func repairInspectRawZip(r io.ReaderAt, size int64) (bool, []string, bool) {
 	}
 	sort.Strings(dups)
 	return hasDir, dups, true
+}
+
+// repairInspectSrcPkgZipLocked 检测只读源包底层ZIP是否包含目录条目或重复条目
+// 入参: src 只读OPC容器包
+// 返回: bool 是否含目录条目, []string 去重排序后的重复条目名列表
+func repairInspectSrcPkgZipLocked(src *opcPackage) (bool, []string) {
+	if src == nil {
+		return false, nil
+	}
+	if src.fastZip != nil && src.fastZip.r != nil && src.fastZip.size > 0 {
+		if hasDir, dups, ok := repairInspectRawZip(src.fastZip.r, src.fastZip.size); ok {
+			return hasDir, dups
+		}
+	}
+	hasDir := false
+	for _, f := range src.files {
+		if f != nil && (f.FileInfo().IsDir() || strings.HasSuffix(f.Name, "/") || strings.HasSuffix(f.Name, "\\")) {
+			hasDir = true
+			break
+		}
+	}
+	if len(src.duplicateEntries) == 0 {
+		return hasDir, nil
+	}
+	dups := append([]string(nil), src.duplicateEntries...)
+	sort.Strings(dups)
+	return hasDir, dups
 }
 
 // repairBuildZipNormalizeAction 构造ZIP容器结构净化修复动作记录
@@ -515,7 +540,7 @@ func repairBuildPartSetLocked(p *OPCPackage) map[string]bool {
 		}
 	}
 	for _, rs := range p.rels {
-		if rs == nil || rs.deleted || len(rs.rels) == 0 {
+		if !rs.isActive() {
 			continue
 		}
 		rp := opcRelsPathFor(rs.sourcePart)
@@ -615,14 +640,11 @@ func repairNormalizeTargetMode(rawMode, target, srcPart string, partSet map[stri
 	if strings.EqualFold(mode, "External") {
 		return "External", true
 	}
-	lowTarget := strings.ToLower(target)
+	lowTarget := strings.ToLower(strings.TrimSpace(target))
 	if strings.Contains(lowTarget, "://") || strings.HasPrefix(lowTarget, "mailto:") || strings.HasPrefix(lowTarget, "tel:") {
 		return "External", true
 	}
-	if !repairIsInternalTargetDangling(srcPart, target, partSet) {
-		return "Internal", true
-	}
-	return "External", true
+	return "Internal", true
 }
 
 // repairNextUniqueRelID 基于已占用ID集合分配首个未使用的rIdN关系标识
@@ -691,9 +713,12 @@ func repairIsInternalTargetDangling(srcPart, target string, partSet map[string]b
 // 返回: bool 是否修改了包结构, error 取消错误
 func repairRelsLocked(ctx context.Context, p *OPCPackage, state *opcRepairSrcState, actions *[]RepairAction) (bool, error) {
 	modified := false
-	if p.srcPkg != nil && !state.relsAudited {
-		state.relsAudited = true
+	needAuditRels := p.srcPkg != nil && !state.relsAudited
+	if needAuditRels {
 		for _, rp := range p.srcPkg.allRelsPartPaths() {
+			if err := ctx.Err(); err != nil {
+				return modified, err
+			}
 			if _, ok := opcSourcePartFromRelsPath(rp); !ok {
 				*actions = append(*actions, RepairAction{
 					Code:    repairCodeRemovedOrphanRels,
@@ -881,6 +906,9 @@ func repairRelsLocked(ctx context.Context, p *OPCPackage, state *opcRepairSrcSta
 			modified = true
 		}
 	}
+	if needAuditRels && ctx.Err() == nil {
+		state.relsAudited = true
+	}
 	return modified, nil
 }
 
@@ -1052,6 +1080,47 @@ func repairApplyByteEdits(data []byte, edits []opcRepairByteEdit) []byte {
 	return out
 }
 
+// repairAllocUniqueUint64ID 在闭区间[minID,maxID]内按游标优先与空洞回绕扫描分配首个未占用的唯一ID并防止上界溢出
+// 入参: minID 合法最小ID, maxID 合法最大ID, cursor 分配起始游标指针, used 全量已占用集合, seen 本轮已登记集合
+// 返回: uint64 新分配的唯一ID, bool 是否分配成功
+func repairAllocUniqueUint64ID(minID, maxID uint64, cursor *uint64, used, seen map[uint64]bool) (uint64, bool) {
+	if minID > maxID {
+		return 0, false
+	}
+	start := minID
+	if cursor != nil && *cursor >= minID && *cursor <= maxID {
+		start = *cursor
+	}
+	for cand := start; ; cand++ {
+		if !used[cand] && !seen[cand] {
+			used[cand] = true
+			seen[cand] = true
+			if cursor != nil {
+				if cand < maxID {
+					*cursor = cand + 1
+				} else {
+					*cursor = minID
+				}
+			}
+			return cand, true
+		}
+		if cand == maxID {
+			break
+		}
+	}
+	for cand := minID; cand < start; cand++ {
+		if !used[cand] && !seen[cand] {
+			used[cand] = true
+			seen[cand] = true
+			if cursor != nil {
+				*cursor = cand + 1
+			}
+			return cand, true
+		}
+	}
+	return 0, false
+}
+
 // repairWorkbookSheetIDsLocked 字节级就地修复xl/workbook.xml中重复或非法的sheetId属性并保持XML其余字节原样不变
 // 入参: p 目标OPCPackage, wbPart 工作簿部件路径, actions 修复动作输出切片指针
 // 返回: bool 是否发生修改
@@ -1109,15 +1178,20 @@ func repairWorkbookSheetIDsLocked(p *OPCPackage, wbPart string, actions *[]Repai
 		return false
 	}
 	used := make(map[uint64]bool, len(refs))
-	maxID := uint64(0)
+	maxSafeID := uint64(0)
 	for _, r := range refs {
 		if r.valid {
 			used[r.val] = true
-			if r.val > maxID {
-				maxID = r.val
+			if r.val <= repairMaxSafeSheetID && r.val > maxSafeID {
+				maxSafeID = r.val
 			}
 		}
 	}
+	safeCursor := uint64(1)
+	if maxSafeID > 0 && maxSafeID < repairMaxSafeSheetID {
+		safeCursor = maxSafeID + 1
+	}
+	highCursor := repairMaxSafeSheetID + 1
 	seen := make(map[uint64]bool, len(refs))
 	var edits []opcRepairByteEdit
 	for _, r := range refs {
@@ -1125,16 +1199,13 @@ func repairWorkbookSheetIDsLocked(p *OPCPackage, wbPart string, actions *[]Repai
 			seen[r.val] = true
 			continue
 		}
-		cand := maxID + 1
-		if cand < 1 {
-			cand = 1
+		cand, allocOK := repairAllocUniqueUint64ID(1, repairMaxSafeSheetID, &safeCursor, used, seen)
+		if !allocOK {
+			cand, allocOK = repairAllocUniqueUint64ID(repairMaxSafeSheetID+1, repairMaxUint32, &highCursor, used, seen)
 		}
-		for used[cand] || seen[cand] {
-			cand++
+		if !allocOK {
+			continue
 		}
-		maxID = cand
-		used[cand] = true
-		seen[cand] = true
 		newID := strconv.FormatUint(cand, 10)
 		if r.hasAttr {
 			edits = append(edits, opcRepairByteEdit{start: r.start, end: r.end, repl: []byte(newID)})
@@ -1244,14 +1315,14 @@ func repairPresentationSlideIDsLocked(p *OPCPackage, presPart string, actions *[
 		return false
 	}
 	usedSlide := make(map[uint64]bool, len(refs))
-	maxSlideID := uint64(pptxMinSlideID - 1)
+	maxSlideID := uint64(0)
 	usedMaster := make(map[uint64]bool)
-	maxMasterID := repairMinSlideMasterID - 1
+	maxMasterID := uint64(0)
 	for _, r := range refs {
 		if r.isMaster {
 			if r.valid {
 				usedMaster[r.val] = true
-				if r.val > maxMasterID {
+				if r.val >= repairMinSlideMasterID && r.val > maxMasterID {
 					maxMasterID = r.val
 				}
 			}
@@ -1262,6 +1333,14 @@ func repairPresentationSlideIDsLocked(p *OPCPackage, presPart string, actions *[
 			}
 		}
 	}
+	slideCursor := uint64(pptxMinSlideID)
+	if maxSlideID >= pptxMinSlideID && maxSlideID < pptxMaxSlideID {
+		slideCursor = maxSlideID + 1
+	}
+	masterCursor := repairMinSlideMasterID
+	if maxMasterID >= repairMinSlideMasterID && maxMasterID < repairMaxUint32 {
+		masterCursor = maxMasterID + 1
+	}
 	seenSlide := make(map[uint64]bool, len(refs))
 	seenMaster := make(map[uint64]bool)
 	var edits []opcRepairByteEdit
@@ -1271,16 +1350,10 @@ func repairPresentationSlideIDsLocked(p *OPCPackage, presPart string, actions *[
 				seenMaster[r.val] = true
 				continue
 			}
-			cand := maxMasterID + 1
-			if cand < repairMinSlideMasterID {
-				cand = repairMinSlideMasterID
+			cand, allocOK := repairAllocUniqueUint64ID(repairMinSlideMasterID, repairMaxUint32, &masterCursor, usedMaster, seenMaster)
+			if !allocOK {
+				continue
 			}
-			for usedMaster[cand] || seenMaster[cand] {
-				cand++
-			}
-			maxMasterID = cand
-			usedMaster[cand] = true
-			seenMaster[cand] = true
 			newID := strconv.FormatUint(cand, 10)
 			edits = append(edits, opcRepairByteEdit{start: r.start, end: r.end, repl: []byte(newID)})
 			*actions = append(*actions, RepairAction{
@@ -1294,16 +1367,10 @@ func repairPresentationSlideIDsLocked(p *OPCPackage, presPart string, actions *[
 			seenSlide[r.val] = true
 			continue
 		}
-		cand := maxSlideID + 1
-		if cand < pptxMinSlideID {
-			cand = pptxMinSlideID
+		cand, allocOK := repairAllocUniqueUint64ID(pptxMinSlideID, pptxMaxSlideID, &slideCursor, usedSlide, seenSlide)
+		if !allocOK {
+			continue
 		}
-		for usedSlide[cand] || seenSlide[cand] {
-			cand++
-		}
-		maxSlideID = cand
-		usedSlide[cand] = true
-		seenSlide[cand] = true
 		newID := strconv.FormatUint(cand, 10)
 		if r.hasAttr {
 			edits = append(edits, opcRepairByteEdit{start: r.start, end: r.end, repl: []byte(newID)})
@@ -1401,9 +1468,9 @@ func repairCollectWorkbookSheetsLocked(p *OPCPackage, wbPart string) map[int]str
 	return out
 }
 
-// repairCheckWorksheetFormulasLocked 在持有p.mu锁的前提下流式检查工作表部件中calcChain引用的单元格是否均真实包含公式
+// repairCheckWorksheetFormulasLocked 在持有p.mu锁的前提下流式检查工作表部件中calcChain引用的单元格是否均真实包含公式（兼容省略r属性单元格且不吞读表错误）
 // 入参: ctx 取消上下文, p 目标OPCPackage, sheetPath 工作表部件路径, needed 待校验单元格坐标集合
-// 返回: bool 目标单元格是否全部含公式, error 取消错误
+// 返回: bool 目标单元格是否全部含公式, error 取消或读取错误
 func repairCheckWorksheetFormulasLocked(ctx context.Context, p *OPCPackage, sheetPath string, needed map[opcRepairCellCoord]bool) (bool, error) {
 	if len(needed) == 0 {
 		return true, nil
@@ -1414,21 +1481,30 @@ func repairCheckWorksheetFormulasLocked(ctx context.Context, p *OPCPackage, shee
 		return false, nil
 	}
 	var rc io.ReadCloser
-	if !pt.modified && pt.rawZip != nil && pt.rawIdx >= 0 {
+	if !pt.modified && p.srcPkg != nil {
+		r, err := p.srcPkg.openPart(pt.name)
+		if err != nil {
+			return false, err
+		}
+		rc = r
+	} else if !pt.modified && pt.rawZip != nil && pt.rawIdx >= 0 {
 		r, err := pt.rawZip.open(pt.rawIdx, 0)
 		if err != nil {
-			return false, nil
+			return false, err
 		}
 		rc = r
 	} else {
 		data, err := p.readPartLocked(sheetPath)
 		if err != nil {
-			return false, nil
+			return false, err
 		}
 		rc = io.NopCloser(bytes.NewReader(data))
 	}
+	closed := false
 	defer func() {
-		_ = rc.Close()
+		if !closed {
+			_ = rc.Close()
+		}
 	}()
 	ssc := newXMLStreamScanner(rc)
 	maxDepth := p.maxDepthLocked()
@@ -1439,6 +1515,9 @@ func repairCheckWorksheetFormulasLocked(ctx context.Context, p *OPCPackage, shee
 		ssc.maxDepth = maxDepth
 	}
 	matched := make(map[opcRepairCellCoord]bool, len(needed))
+	inRow := false
+	curRow := -1
+	nextCol := 0
 	inCell := false
 	curCoord := opcRepairCellCoord{}
 	curValid := false
@@ -1450,23 +1529,47 @@ func repairCheckWorksheetFormulasLocked(ctx context.Context, p *OPCPackage, shee
 				return false, err
 			}
 		}
-		if ssc.kind == xmlEnd && ssc.isLocal("c") {
-			inCell = false
-			curValid = false
+		if ssc.kind == xmlEnd {
+			if ssc.isLocal("c") {
+				inCell = false
+				curValid = false
+			} else if ssc.isLocal("row") {
+				inRow = false
+			}
 			continue
 		}
 		if ssc.kind != xmlStart && ssc.kind != xmlSelfClose {
 			continue
 		}
 		loc := string(ssc.localName())
+		if loc == "row" {
+			if rStr := strings.TrimSpace(ssc.attrValue("r")); rStr != "" {
+				if rv, rerr := strconv.Atoi(rStr); rerr == nil && rv >= 1 {
+					curRow = rv - 1
+				} else {
+					curRow++
+				}
+			} else {
+				curRow++
+			}
+			nextCol = 0
+			inRow = ssc.kind == xmlStart
+			continue
+		}
 		if loc == "c" {
 			inCell = ssc.kind == xmlStart
 			curValid = false
 			if ref := strings.TrimSpace(ssc.attrValue("r")); ref != "" {
 				if r, c, rok := xlsxParseCellRef(ref); rok {
 					curCoord = opcRepairCellCoord{row: r, col: c}
+					curRow = r
+					nextCol = c + 1
 					curValid = true
 				}
+			} else if inRow && curRow >= 0 {
+				curCoord = opcRepairCellCoord{row: curRow, col: nextCol}
+				nextCol++
+				curValid = true
 			}
 			continue
 		}
@@ -1488,8 +1591,14 @@ func repairCheckWorksheetFormulasLocked(ctx context.Context, p *OPCPackage, shee
 			}
 		}
 	}
-	if ssc.err() != nil {
-		return false, nil
+	serr := ssc.err()
+	closed = true
+	cerr := rc.Close()
+	if serr != nil {
+		return false, serr
+	}
+	if cerr != nil {
+		return false, cerr
 	}
 	return len(matched) == len(needed), nil
 }
@@ -2007,7 +2116,7 @@ func repairContentTypesLocked(ctx context.Context, p *OPCPackage, state *opcRepa
 	mainNorm := validatePartKey(mainPart)
 	hasActiveRels := false
 	for _, rs := range p.rels {
-		if rs != nil && !rs.deleted && len(rs.rels) > 0 {
+		if rs.isActive() {
 			hasActiveRels = true
 			break
 		}
@@ -2015,8 +2124,8 @@ func repairContentTypesLocked(ctx context.Context, p *OPCPackage, state *opcRepa
 	origDefaults := make(map[string]bool)
 	origOverrides := make(map[string]bool)
 	hasValidOrigCT := false
-	if p.srcPkg != nil && !state.ctAudited {
-		state.ctAudited = true
+	needAuditCT := p.srcPkg != nil && !state.ctAudited
+	if needAuditCT {
 		rawCT, rerr := p.srcPkg.readPart("[Content_Types].xml")
 		if rerr != nil || validateStrictXMLBytes(rawCT, p.maxDepthLocked()) != nil {
 			*actions = append(*actions, RepairAction{
@@ -2084,7 +2193,7 @@ func repairContentTypesLocked(ctx context.Context, p *OPCPackage, state *opcRepa
 			if hasValidOrigCT && hasActiveRels && !origDefaults["rels"] {
 				allRelsCovered := true
 				for _, rs := range p.rels {
-					if rs == nil || rs.deleted || len(rs.rels) == 0 {
+					if !rs.isActive() {
 						continue
 					}
 					if !origOverrides[validatePartKey(opcRelsPathFor(rs.sourcePart))] {
@@ -2129,6 +2238,13 @@ func repairContentTypesLocked(ctx context.Context, p *OPCPackage, state *opcRepa
 		}
 		wantCT := repairInferPartContentTypeLocked(p, pt.name, mainNorm)
 		if wantCT != "" {
+			ext := strings.ToLower(strings.TrimPrefix(path.Ext(pt.name), "."))
+			if !pt.hasOverride && ext != "" && strings.EqualFold(p.defaults[ext], wantCT) {
+				if pt.contentType == "" {
+					pt.contentType = p.defaults[ext]
+				}
+				continue
+			}
 			needsOverride := !pt.hasOverride || pt.contentType == "" || strings.EqualFold(pt.contentType, ctXML) || (strings.HasSuffix(k, ".bin") && strings.EqualFold(pt.contentType, repairCTOctetStream))
 			if needsOverride {
 				pt.contentType = wantCT
@@ -2188,10 +2304,45 @@ func repairContentTypesLocked(ctx context.Context, p *OPCPackage, state *opcRepa
 		})
 		modified = true
 	}
+	if needAuditCT && ctx.Err() == nil {
+		state.ctAudited = true
+	}
 	return modified, nil
 }
 
-// repairEnsureXLSXStylesLocked 在XLSX工作簿缺失有效styles部件或关系时补齐最小合法默认样式表
+// repairIsStrictWorkbookLocked 判断XLSX工作簿主部件或关系是否采用Strict OOXML变体
+// 入参: p 目标OPCPackage, mainPart 工作簿主部件路径
+// 返回: bool 是否为Strict OOXML工作簿
+func repairIsStrictWorkbookLocked(p *OPCPackage, mainPart string) bool {
+	if raw, err := p.readPartLocked(mainPart); err == nil && len(raw) > 0 {
+		sc := acquireXMLScannerWithDepth(raw, p.maxDepthLocked())
+		for sc.next() {
+			if sc.kind == xmlStart || sc.kind == xmlSelfClose {
+				if strings.EqualFold(sc.attrValue("conformance"), "strict") || strings.Contains(strings.ToLower(sc.namespaceURI()), "purl.oclc.org/ooxml/") {
+					releaseXMLScanner(sc)
+					return true
+				}
+				break
+			}
+		}
+		releaseXMLScanner(sc)
+	}
+	wbNorm := normalizeOPCPartName(mainPart)
+	strictPrefixLow := strings.ToLower(relPrefixStrict)
+	for _, key := range []string{"", wbNorm} {
+		if rs, ok := p.rels[key]; ok && rs != nil && !rs.deleted {
+			for _, r := range rs.rels {
+				low := strings.ToLower(r.Type)
+				if strings.HasPrefix(low, strictPrefixLow) || strings.Contains(low, "purl.oclc.org/ooxml/") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// repairEnsureXLSXStylesLocked 在XLSX工作簿缺失有效styles部件或关系时补齐最小合法默认样式表（兼容Transitional与Strict变体）
 // 入参: p 目标OPCPackage, actions 修复动作输出切片指针
 // 返回: bool 是否发生修改
 func repairEnsureXLSXStylesLocked(p *OPCPackage, actions *[]RepairAction) bool {
@@ -2211,6 +2362,13 @@ func repairEnsureXLSXStylesLocked(p *OPCPackage, actions *[]RepairAction) bool {
 			}
 		}
 	}
+	isStrict := repairIsStrictWorkbookLocked(p, mainPart)
+	stylesXML := repairMinimalXLSXStylesXML
+	stylesRelType := xlsxRelStyles
+	if isStrict {
+		stylesXML = repairMinimalStrictXLSXStylesXML
+		stylesRelType = repairStrictXLSXRelStyles
+	}
 	wbDir := path.Dir(mainPart)
 	stylesPart := "xl/styles.xml"
 	if wbDir != "" && wbDir != "." {
@@ -2222,7 +2380,7 @@ func repairEnsureXLSXStylesLocked(p *OPCPackage, actions *[]RepairAction) bool {
 			name:        stylesPart,
 			contentType: xlsxCTStyles,
 			hasOverride: true,
-			data:        []byte(repairMinimalXLSXStylesXML),
+			data:        []byte(stylesXML),
 			modified:    true,
 		}
 	} else {
@@ -2250,7 +2408,7 @@ func repairEnsureXLSXStylesLocked(p *OPCPackage, actions *[]RepairAction) bool {
 	}
 	rs.rels = append(rs.rels, opcRel{
 		ID:     repairNextUniqueRelID(usedIDs),
-		Type:   xlsxRelStyles,
+		Type:   stylesRelType,
 		Target: relTarget,
 	})
 	rs.modified = true
@@ -2283,7 +2441,21 @@ func (p *OPCPackage) Repair(ctx context.Context, opts ...RepairOptions) (*Repair
 		if p.closed || p.isUninitializedLocked() {
 			return os.ErrClosed
 		}
+		p.preserveRawInvalidRels = opt.SkipRelationships
+		p.preserveRawCT = opt.SkipContentTypes
 		state := repairGetSrcStateLocked(p)
+		if !opt.SkipZipNormalize && p.srcPkg != nil && !state.zipAudited {
+			hasDir, dupEntries := repairInspectSrcPkgZipLocked(p.srcPkg)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			state.zipAudited = true
+			p.zipNormalized = true
+			if hasDir || len(dupEntries) > 0 {
+				report.Actions = append(report.Actions, repairBuildZipNormalizeAction(hasDir, dupEntries))
+				report.Modified = true
+			}
+		}
 		if !opt.SkipRelationships {
 			mod, rerr := repairRelsLocked(ctx, p, state, &report.Actions)
 			if rerr != nil {
@@ -2332,7 +2504,7 @@ func (p *OPCPackage) Repair(ctx context.Context, opts ...RepairOptions) (*Repair
 	if err != nil {
 		return nil, err
 	}
-	issues, err := p.Validate(ctx)
+	issues, err := p.Validate(ctx, opt.ValidateOptions)
 	if err != nil {
 		return nil, err
 	}

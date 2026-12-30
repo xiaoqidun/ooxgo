@@ -594,32 +594,32 @@ type SceneTable struct {
 
 // OutlineItem 描述文档大纲目录树中的单个导航条目（Page为0基页码索引）
 type OutlineItem struct {
-	Title    string        `json:"title"`
-	Level    int           `json:"level"`
-	Page     int           `json:"page"`
-	Top      float64       `json:"top"`
-	Children []OutlineItem `json:"children,omitempty"`
+	Title    string
+	Level    int
+	Page     int
+	Top      float64
+	Children []OutlineItem
 }
 
 // PageTextRun 描述页面提取文本中带几何边界、逐字符簇矩形与样式信息的单个片段
 type PageTextRun struct {
-	Text       string       `json:"text"`
-	Bounds     gfxgo.Rect   `json:"bounds"`
-	CharBounds []gfxgo.Rect `json:"charBounds,omitempty"`
-	FontFamily string       `json:"fontFamily,omitempty"`
-	FontSize   float64      `json:"fontSize"`
-	Bold       bool         `json:"bold,omitempty"`
-	Italic     bool         `json:"italic,omitempty"`
-	LinkURI    string       `json:"linkUri,omitempty"`
+	Text       string
+	Bounds     gfxgo.Rect
+	CharBounds []gfxgo.Rect
+	FontFamily string
+	FontSize   float64
+	Bold       bool
+	Italic     bool
+	LinkURI    string
 }
 
 // PageText 描述单页结构化文本与定位片段集合（Page为0基页码索引）
 type PageText struct {
-	Page   int           `json:"page"`
-	Width  float64       `json:"width"`
-	Height float64       `json:"height"`
-	Text   string        `json:"text"`
-	Runs   []PageTextRun `json:"runs,omitempty"`
+	Page   int
+	Width  float64
+	Height float64
+	Text   string
+	Runs   []PageTextRun
 }
 
 // PageScene 描述单页统一矢量与语义场景（Index为0基页码索引，坐标统一采用标准pt，原点左上角、Y轴向下）
@@ -1493,9 +1493,10 @@ func dmlShapeToSceneElementsWithGroup(sp dmlShapeProps, grpFill dmlFill, childTo
 	}
 	use3DFrontProj := dmlScene3DHasProj(sp.Scene3D)
 	mergedBounds := mergedPath.Bounds()
+	frontZ := dmlFrontFaceZ(sp.Shape3D, mergedBounds)
 	clipMergedPath := mergedPath
 	if use3DFrontProj {
-		clipMergedPath = dmlProject3DFrontPathWithZ(mergedPath, sp.Scene3D, sp.Shape3D.Z, mergedBounds)
+		clipMergedPath = dmlProject3DFrontPathWithZ(mergedPath, sp.Scene3D, frontZ, mergedBounds)
 	}
 	localBounds := gfxgo.RectXYWH(0, 0, w, h)
 	mat := dmlTransformMatrix(sp.Transform)
@@ -1556,11 +1557,13 @@ func dmlShapeToSceneElementsWithGroup(sp dmlShapeProps, grpFill dmlFill, childTo
 			if has3D {
 				imgSc3 = dmlScene3DToPublic(sp.Scene3D)
 				if needClip && has3DExtrude {
+					imgFrontZ := frontZ
 					if extrudePath := mergeGeomPartsPathForExtrusion(parts); !extrudePath.Empty() {
+						imgFrontZ = dmlFrontFaceZ(sp.Shape3D, extrudePath.Bounds())
 						back3D, front3D = dmlBuild3DExtrusionElements(extrudePath, SolidScenePaint(gfxgo.RGBA8(110, 120, 135, 255)), sp.Shape3D, sp.Scene3D, mat, theme, clrMap, phColor)
 					}
-					if sp.Shape3D.Z != 0 {
-						imgSp3 = &Drawing3DShape{Z: sp.Shape3D.Z}
+					if imgFrontZ != 0 {
+						imgSp3 = &Drawing3DShape{Z: imgFrontZ}
 					}
 				} else {
 					imgSp3 = dmlShape3DToPublic(sp.Shape3D, theme, clrMap)
@@ -1647,9 +1650,9 @@ func dmlShapeToSceneElementsWithGroup(sp dmlShapeProps, grpFill dmlFill, childTo
 			}
 		}
 		if use3DFrontProj {
-			drawPath = dmlProject3DFrontPathWithZ(drawPath, sp.Scene3D, sp.Shape3D.Z, mergedBounds)
+			drawPath = dmlProject3DFrontPathWithZ(drawPath, sp.Scene3D, frontZ, mergedBounds)
 			if partFill.Kind != ScenePaintNone && partFill.Kind != ScenePaintSolid {
-				if hm, ok := dmlProject3DQuadMatrix(mergedBounds, sp.Scene3D, sp.Shape3D.Z); ok && !hm.IsIdentity() {
+				if hm, ok := dmlProject3DQuadMatrix(mergedBounds, sp.Scene3D, frontZ); ok && !hm.IsIdentity() {
 					hmCopy := hm
 					partFill.Homography = &hmCopy
 				}
@@ -1679,7 +1682,7 @@ func dmlShapeToSceneElementsWithGroup(sp dmlShapeProps, grpFill dmlFill, childTo
 				return
 			}
 			if use3DFrontProj {
-				arrow = dmlProject3DFrontPathWithZ(arrow, sp.Scene3D, sp.Shape3D.Z, mergedBounds)
+				arrow = dmlProject3DFrontPathWithZ(arrow, sp.Scene3D, frontZ, mergedBounds)
 			}
 			if strokeOnly {
 				out = append(out, SceneElement{
@@ -2364,18 +2367,6 @@ func buildSceneTextFromPositionedGlyphs(scene *PageScene, fonts *fontCatalog, x,
 	return st
 }
 
-// buildSceneTextIntoScene 完成文本定位、通过PageScene连续Arena分配SceneText与SceneGlyph并追加至目标场景
-// 入参: scene 目标页面场景（可为nil）, fonts 字体目录, x 左上角横坐标pt, y 左上角纵坐标pt, fontSize 字号pt, family 字体族名, weight 显式100..900字重, bold 是否粗体, italic 是否斜体, color 文字颜色, text 文本内容, ot OpenType高级排版特性配置
-// 返回: *SceneText 构造并追加完成的文本图元
-func buildSceneTextIntoScene(scene *PageScene, fonts *fontCatalog, x, y, fontSize float64, family string, weight int, bold, italic bool, color gfxgo.Color, text string, ot *OpenTypeFeatures) *SceneText {
-	posGlyphs, totalW := fonts.measureRunesWithOpenType(family, weight, bold, italic, fontSize, text, false, ot)
-	st := buildSceneTextFromPositionedGlyphs(scene, fonts, x, y, fontSize, family, weight, bold, italic, color, text, posGlyphs, totalW, ot)
-	if scene != nil {
-		scene.AddText(st)
-	}
-	return st
-}
-
 // buildSceneTextWithOpenType 按字重与OpenType高级特性完成文本定位、真实行度量与轮廓提取并构造完整SceneText图元
 // 入参: fonts 字体目录, x 左上角横坐标pt, y 左上角纵坐标pt, fontSize 字号pt, family 字体族名, weight 显式100..900字重, bold 是否粗体, italic 是否斜体, color 文字颜色, text 文本内容, ot OpenType高级排版特性配置
 // 返回: *SceneText 构造完成的文本图元
@@ -2984,18 +2975,6 @@ func (s *PageScene) allocGlyphs(n int) []SceneGlyph {
 	end := start + n
 	s.glyphArena = s.glyphArena[:end]
 	return s.glyphArena[start:end:end]
-}
-
-// addTextArena 通过连续内存池拷贝并向页面场景追加文本图元
-// 入参: t 待追加的文本图元值
-// 返回: *SceneText 指向场景内已追加文本图元的指针
-func (s *PageScene) addTextArena(t SceneText) *SceneText {
-	p := s.allocText()
-	*p = t
-	if s != nil {
-		s.Elements = append(s.Elements, SceneElement{Kind: SceneElementText, Text: p})
-	}
-	return p
 }
 
 // AddText 向页面场景追加文本元素

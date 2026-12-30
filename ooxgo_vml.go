@@ -1205,6 +1205,7 @@ type vmlRenderContext struct {
 	fonts                *fontCatalog
 	pageW                float64
 	pageH                float64
+	maxDepth             int
 }
 
 // vmlFloatHint 描述VML图形的定位、层级、绕排与水印语义提示供上层浮动布局消费
@@ -1253,14 +1254,66 @@ type vmlArcPolyline struct {
 	total  float64
 }
 
+// vmlEffectiveMaxDepth 按ContainerLimits.MaxDepth语义计算VML生效嵌套深度上限（<0表示不限返回0，0采用默认值128）
+// 入参: maxDepth 外部深度上限配置
+// 返回: int 生效嵌套深度上限（0表示不限）
+func vmlEffectiveMaxDepth(maxDepth int) int {
+	if maxDepth < 0 {
+		return 0
+	}
+	if maxDepth > 0 {
+		return maxDepth
+	}
+	return vmlMaxNestDepth
+}
+
+// vmlScannerMaxDepth 从xmlScanner继承VML嵌套解析深度上限（0表示不限）
+// 入参: sc XML流式扫描器
+// 返回: int 生效嵌套深度上限（0表示不限）
+func vmlScannerMaxDepth(sc *xmlScanner) int {
+	if sc == nil {
+		return vmlMaxNestDepth
+	}
+	return vmlEffectiveMaxDepth(sc.maxDepth)
+}
+
 // parseVMLDocument 解析完整VML文档字节流（如vmlDrawing*.vml）返回vmlNode
 // 入参: data VML文档原始XML字节
 // 返回: *vmlNode 解析出的形状与模板集合
 func parseVMLDocument(data []byte) *vmlNode {
-	sc := newXMLScanner(data)
+	return parseVMLDocumentWithDepth(data, 0)
+}
+
+// parseVMLDocumentStrictWithDepth 按指定深度上限执行MCE预处理并解析完整VML文档字节流
+// 入参: data VML文档原始XML字节, maxDepth 最大嵌套深度上限（<0不限，0默认）
+// 返回: *vmlNode 解析出的形状与模板集合, error MCE校验或超限错误
+func parseVMLDocumentStrictWithDepth(data []byte, maxDepth int) (*vmlNode, error) {
+	var mceOpts []mceOption
+	if maxDepth != 0 {
+		mceOpts = append(mceOpts, mceWithMaxDepth(maxDepth))
+	}
+	processed, err := preprocessMCEXML(data, mceOpts...)
+	if err != nil {
+		return nil, err
+	}
+	sc := newXMLScannerWithDepth(processed, maxDepth)
 	types := make(map[string]vmlShapeType)
 	shapes := parseVMLSubtreeWithTypes(sc, "", types)
-	return &vmlNode{Shapes: shapes, ShapeTypes: types}
+	if sc.strictErr != nil {
+		return nil, sc.strictErr
+	}
+	return &vmlNode{Shapes: shapes, ShapeTypes: types}, nil
+}
+
+// parseVMLDocumentWithDepth 按指定深度上限解析完整VML文档字节流返回vmlNode（MCE校验失败时返回空节点）
+// 入参: data VML文档原始XML字节, maxDepth 最大嵌套深度上限（<0不限，0默认）
+// 返回: *vmlNode 解析出的形状与模板集合
+func parseVMLDocumentWithDepth(data []byte, maxDepth int) *vmlNode {
+	node, err := parseVMLDocumentStrictWithDepth(data, maxDepth)
+	if err != nil {
+		return &vmlNode{ShapeTypes: make(map[string]vmlShapeType)}
+	}
+	return node
 }
 
 // parseVMLSubtree 从当前xmlScanner位置扫描VML子树直到匹配的stopTag结束标签并返回已绑定模板的形状列表
@@ -1278,6 +1331,7 @@ func parseVMLSubtreeWithTypes(sc *xmlScanner, stopTag string, types map[string]v
 	if sc == nil {
 		return nil
 	}
+	maxDepth := vmlScannerMaxDepth(sc)
 	var shapes []vmlShape
 	depth := 1
 	for sc.next() {
@@ -1285,7 +1339,7 @@ func parseVMLSubtreeWithTypes(sc *xmlScanner, stopTag string, types map[string]v
 		case xmlEnd:
 			depth--
 			if stopTag != "" && depth <= 0 {
-				applyVMLShapeTypes(shapes, types)
+				applyVMLShapeTypesDepth(shapes, types, 0, maxDepth)
 				return shapes
 			}
 		case xmlStart, xmlSelfClose:
@@ -1310,7 +1364,7 @@ func parseVMLSubtreeWithTypes(sc *xmlScanner, stopTag string, types map[string]v
 			}
 		}
 	}
-	applyVMLShapeTypes(shapes, types)
+	applyVMLShapeTypesDepth(shapes, types, 0, maxDepth)
 	return shapes
 }
 
@@ -1397,7 +1451,8 @@ func scanVMLShapeType(sc *xmlScanner) vmlShapeType {
 // 入参: sc XML流式扫描器, kind VML形状分类, types 模板映射表, nestDepth 当前嵌套深度
 // 返回: vmlShape 解析出的形状或组合节点
 func scanVMLShapeElement(sc *xmlScanner, kind vmlShapeKind, types map[string]vmlShapeType, nestDepth int) vmlShape {
-	if nestDepth >= vmlMaxNestDepth {
+	maxNest := vmlScannerMaxDepth(sc)
+	if maxNest > 0 && nestDepth >= maxNest {
 		if sc.kind == xmlStart {
 			sc.skipElement()
 		}
@@ -1498,7 +1553,7 @@ func scanVMLShapeElement(sc *xmlScanner, kind vmlShapeKind, types map[string]vml
 						continue
 					}
 					if ck, cok := vmlElementKind(loc); cok {
-						if nestDepth+1 >= vmlMaxNestDepth {
+						if maxNest > 0 && nestDepth+1 >= maxNest {
 							if sc.kind == xmlStart {
 								sc.skipElement()
 							}
@@ -2124,19 +2179,19 @@ func scanVMLTextBox(sc *xmlScanner) vmlTextBox {
 // applyVMLShapeTypes 递归为v:shape绑定shapetype模板（优先文档内定义，其次内置预设）
 // 入参: shapes 待绑定模板的形状切片, types 文档内收集的模板映射表
 func applyVMLShapeTypes(shapes []vmlShape, types map[string]vmlShapeType) {
-	applyVMLShapeTypesDepth(shapes, types, 0)
+	applyVMLShapeTypesDepth(shapes, types, 0, vmlMaxNestDepth)
 }
 
-// applyVMLShapeTypesDepth 按嵌套深度上限递归为v:shape绑定shapetype模板
-// 入参: shapes 待绑定模板的形状切片, types 文档内收集的模板映射表, depth 当前嵌套深度
-func applyVMLShapeTypesDepth(shapes []vmlShape, types map[string]vmlShapeType, depth int) {
-	if depth >= vmlMaxNestDepth {
+// applyVMLShapeTypesDepth 按嵌套深度上限递归为v:shape绑定shapetype模板（maxDepth<=0表示不限）
+// 入参: shapes 待绑定模板的形状切片, types 文档内收集的模板映射表, depth 当前嵌套深度, maxDepth 最大嵌套深度上限
+func applyVMLShapeTypesDepth(shapes []vmlShape, types map[string]vmlShapeType, depth, maxDepth int) {
+	if maxDepth > 0 && depth >= maxDepth {
 		return
 	}
 	for i := range shapes {
 		sh := &shapes[i]
 		if len(sh.Children) > 0 {
-			applyVMLShapeTypesDepth(sh.Children, types, depth+1)
+			applyVMLShapeTypesDepth(sh.Children, types, depth+1, maxDepth)
 		}
 		if sh.Kind != vmlKindShape {
 			continue
@@ -3552,7 +3607,8 @@ func renderVMLShapeRecursive(sh vmlShape, bounds gfxgo.Rect, parentMat gfxgo.Mat
 // 入参: sh 当前VML形状节点, bounds 形状在当前坐标空间中的包围盒, parentMat 父级仿射变换矩阵, ctx VML渲染上下文参数, depth 当前嵌套深度
 // 返回: []SceneElement 渲染生成的场景元素切片
 func renderVMLShapeRecursiveDepth(sh vmlShape, bounds gfxgo.Rect, parentMat gfxgo.Matrix, ctx vmlRenderContext, depth int) []SceneElement {
-	if sh.Style.Hidden || depth >= vmlMaxNestDepth || !vmlRectFinite(bounds) {
+	maxNest := vmlEffectiveMaxDepth(ctx.maxDepth)
+	if sh.Style.Hidden || (maxNest > 0 && depth >= maxNest) || !vmlRectFinite(bounds) {
 		return nil
 	}
 	if !vmlMatrixFinite(parentMat) {

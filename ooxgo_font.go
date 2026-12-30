@@ -44,6 +44,7 @@ const (
 	fontCatalogMaxLineMetricsEntries = 2048
 	fontCatalogMaxStyleEntries       = 2048
 	fontCatalogMaxWarnedEntries      = 1024
+	fontCatalogExternalResolverBytes = 64 << 20
 )
 
 // UAX #9双向算法字符方向类型枚举
@@ -1167,6 +1168,7 @@ type fontCatalog struct {
 	resolver          *basefont.Resolver
 	sharedBase        *fontCatalog
 	mu                sync.RWMutex
+	cacheGen          uint64
 	embedded          map[fontStyleKey]*basefont.Face
 	embeddedList      []embeddedFontEntry
 	parsedByHash      map[fontBlobKey]*basefont.Face
@@ -1231,11 +1233,11 @@ func newFontCatalogWithOptions(opts FontOptions, warn WarningFunc) *fontCatalog 
 	cp := cloneFontOptions(opts)
 	var fsRes *basefont.Resolver
 	if len(cp.FS) > 0 {
-		fsRes = basefont.NewResolver(basefont.Options{FS: cp.FS, DisableSystem: true})
+		fsRes = basefont.NewResolver(basefont.Options{FS: cp.FS, DisableSystem: true, MaxCacheBytes: fontCatalogExternalResolverBytes})
 	}
 	var dirRes *basefont.Resolver
 	if len(cp.Dirs) > 0 {
-		dirRes = basefont.NewResolver(basefont.Options{Dirs: cp.Dirs, DisableSystem: true})
+		dirRes = basefont.NewResolver(basefont.Options{Dirs: cp.Dirs, DisableSystem: true, MaxCacheBytes: fontCatalogExternalResolverBytes})
 	}
 	var sysRes *basefont.Resolver
 	if !cp.DisableSystem {
@@ -3466,6 +3468,22 @@ func convertBaseColorLayer(fonts *fontCatalog, face *basefont.Face, cl basefont.
 			layer.HasClipBox = true
 			layer.ClipBox = gfxgo.Rect{Min: gfxgo.Pt(cl.ClipBox[0], cl.ClipBox[1]), Max: gfxgo.Pt(cl.ClipBox[2], cl.ClipBox[3])}
 		}
+		if cl.HasClipGID {
+			var cp gfxgo.Path
+			var cok bool
+			if fonts != nil {
+				cp, cok = fonts.glyphOutline(face, cl.ClipGID)
+			} else if op, ook, oerr := face.Outline(cl.ClipGID); oerr == nil && ook {
+				cp, cok = op, true
+			}
+			if cok && !cp.Empty() {
+				cm := gfxgo.Affine(cl.ClipTransform[0], cl.ClipTransform[1], cl.ClipTransform[2], cl.ClipTransform[3], cl.ClipTransform[4], cl.ClipTransform[5])
+				if !cm.IsZero() && !cm.IsIdentity() {
+					cp = cp.Transform(cm)
+				}
+				layer.ClipOutline = cp
+			}
+		}
 		return layer, true
 	}
 	var p gfxgo.Path
@@ -5199,6 +5217,7 @@ func (c *fontCatalog) clearCaches() {
 		return
 	}
 	c.mu.Lock()
+	c.cacheGen++
 	clear(c.parsedByHash)
 	clear(c.resolveCache)
 	clear(c.runeCache)
@@ -5230,6 +5249,7 @@ func (c *fontCatalog) applyFaceVariation(face *basefont.Face, effWeight int, eff
 	baseID := face.ID()
 	key := fontVarFaceKey{baseID: baseID, weight: effWeight, italic: effItalic}
 	c.mu.RLock()
+	gen := c.cacheGen
 	if cached, ok := c.varFaceCache[key]; ok {
 		c.mu.RUnlock()
 		return cached
@@ -5245,6 +5265,10 @@ func (c *fontCatalog) applyFaceVariation(face *basefont.Face, effWeight int, eff
 	}
 	coordKey := sb.String()
 	c.mu.Lock()
+	if c.cacheGen != gen {
+		c.mu.Unlock()
+		return inst
+	}
 	if c.varFaceCache == nil {
 		c.varFaceCache = make(map[fontVarFaceKey]*basefont.Face)
 	}
@@ -5406,6 +5430,7 @@ func (c *fontCatalog) registerEmbedded(family, style string, data []byte, odttfG
 		italic:   italic,
 		face:     face,
 	})
+	c.cacheGen++
 	clear(c.resolveCache)
 	clear(c.runeCache)
 	clear(c.styleBuckets)
@@ -5436,6 +5461,7 @@ func (c *fontCatalog) parseAndCacheByKey(data []byte, key fontBlobKey) (*basefon
 		return c.sharedBase.parseAndCacheByKey(data, key)
 	}
 	c.mu.RLock()
+	gen := c.cacheGen
 	if cached, ok := c.parsedByHash[key]; ok {
 		c.mu.RUnlock()
 		return cached, nil
@@ -5446,6 +5472,10 @@ func (c *fontCatalog) parseAndCacheByKey(data []byte, key fontBlobKey) (*basefon
 		return nil, err
 	}
 	c.mu.Lock()
+	if c.cacheGen != gen {
+		c.mu.Unlock()
+		return face, nil
+	}
 	if c.parsedByHash == nil {
 		c.parsedByHash = make(map[fontBlobKey]*basefont.Face, 8)
 	}
@@ -5673,6 +5703,7 @@ func (c *fontCatalog) resolveFaceNormalized(fam, norm string, effWeight int, eff
 func (c *fontCatalog) resolveFaceNormalizedDetailed(fam, norm string, effWeight int, effBold, effItalic bool) (*basefont.Face, bool) {
 	key := fontStyleKey{family: norm, weight: effWeight, italic: effItalic}
 	c.mu.RLock()
+	gen := c.cacheGen
 	if cached, ok := c.resolveCache[key]; ok {
 		c.mu.RUnlock()
 		return cached.face, cached.fallback
@@ -5685,8 +5716,10 @@ func (c *fontCatalog) resolveFaceNormalizedDetailed(fam, norm string, effWeight 
 			c.warnFontFallback("face:"+key.family, fam, face)
 		}
 		c.mu.Lock()
-		evictMapBatch(c.resolveCache, fontCatalogMaxResolveEntries)
-		c.resolveCache[key] = resolvedFaceEntry{face: face, fallback: fallback}
+		if c.cacheGen == gen {
+			evictMapBatch(c.resolveCache, fontCatalogMaxResolveEntries)
+			c.resolveCache[key] = resolvedFaceEntry{face: face, fallback: fallback}
+		}
 		c.mu.Unlock()
 		return face, fallback
 	}
@@ -5710,8 +5743,10 @@ func (c *fontCatalog) resolveFaceNormalizedDetailed(fam, norm string, effWeight 
 		}
 	}
 	c.mu.Lock()
-	evictMapBatch(c.resolveCache, fontCatalogMaxResolveEntries)
-	c.resolveCache[key] = resolvedFaceEntry{face: face, fallback: fallback}
+	if c.cacheGen == gen {
+		evictMapBatch(c.resolveCache, fontCatalogMaxResolveEntries)
+		c.resolveCache[key] = resolvedFaceEntry{face: face, fallback: fallback}
+	}
 	c.mu.Unlock()
 	return face, fallback
 }
@@ -5755,9 +5790,11 @@ func (c *fontCatalog) resolveGlyphWithWeight(family string, weight int, bold, it
 // 返回: *basefont.Face 命中的字体面, uint16 对应字形编号
 func (c *fontCatalog) resolveGlyphNormalized(fam, norm string, effWeight int, effBold, effItalic bool, r rune) (*basefont.Face, uint16) {
 	key := fontRuneKey{family: norm, weight: effWeight, italic: effItalic, r: r}
+	var gen uint64
 	if r >= 0 && r < 128 {
 		sKey := fontStyleKey{family: norm, weight: effWeight, italic: effItalic}
 		c.mu.RLock()
+		gen = c.cacheGen
 		bkt := c.styleBuckets[sKey]
 		c.mu.RUnlock()
 		if bkt != nil {
@@ -5767,6 +5804,7 @@ func (c *fontCatalog) resolveGlyphNormalized(fam, norm string, effWeight int, ef
 		}
 	} else {
 		c.mu.RLock()
+		gen = c.cacheGen
 		if cached, ok := c.runeCache[key]; ok {
 			c.mu.RUnlock()
 			return cached.face, cached.gid
@@ -5781,14 +5819,14 @@ func (c *fontCatalog) resolveGlyphNormalized(fam, norm string, effWeight int, ef
 		mappedR = mapSymbolFontRune(fam, r)
 		if primary != nil && isSymbolFontFamily(primary.Info.Family) {
 			if gid, ok := primary.GlyphID(r); ok && gid != 0 {
-				c.storeRuneCache(key, primary, gid)
+				c.storeRuneCacheGen(key, primary, gid, gen)
 				return primary, gid
 			}
 		}
 		useMapped = mappedR != r
 	} else if primary != nil {
 		if gid, ok := primary.GlyphID(r); ok && gid != 0 {
-			c.storeRuneCache(key, primary, gid)
+			c.storeRuneCacheGen(key, primary, gid, gen)
 			return primary, gid
 		}
 	}
@@ -5798,7 +5836,7 @@ func (c *fontCatalog) resolveGlyphNormalized(fam, norm string, effWeight int, ef
 	}
 	if useMapped && primary != nil && !isSymbolFontFamily(primary.Info.Family) {
 		if gid, ok := primary.GlyphID(targetR); ok && gid != 0 {
-			c.storeRuneCache(key, primary, gid)
+			c.storeRuneCacheGen(key, primary, gid, gen)
 			return primary, gid
 		}
 	}
@@ -5807,7 +5845,7 @@ func (c *fontCatalog) resolveGlyphNormalized(fam, norm string, effWeight int, ef
 			if f, perr := c.parseAndCache(data, idx); perr == nil {
 				f = c.applyFaceVariation(f, effWeight, effItalic)
 				if gid, ok := f.GlyphID(targetR); ok && gid != 0 {
-					c.storeRuneCache(key, f, gid)
+					c.storeRuneCacheGen(key, f, gid, gen)
 					return f, gid
 				}
 			}
@@ -5879,7 +5917,7 @@ func (c *fontCatalog) resolveGlyphNormalized(fam, norm string, effWeight int, ef
 				continue
 			}
 			if gid, ok := f.GlyphID(targetR); ok && gid != 0 {
-				c.storeRuneCache(key, f, gid)
+				c.storeRuneCacheGen(key, f, gid, gen)
 				if c.warning != nil && primary != nil {
 					c.warnFontFallback("glyph:"+key.family+"->"+normalizeFontFamily(f.Info.Family), fam, f)
 				}
@@ -5924,7 +5962,7 @@ func (c *fontCatalog) resolveGlyphNormalized(fam, norm string, effWeight int, ef
 	}
 	if bestEmbFace != nil {
 		bestEmbFace = c.applyFaceVariation(bestEmbFace, effWeight, effItalic)
-		c.storeRuneCache(key, bestEmbFace, bestEmbGID)
+		c.storeRuneCacheGen(key, bestEmbFace, bestEmbGID, gen)
 		if c.warning != nil && primary != nil {
 			c.warnFontFallback("glyph:"+key.family+"->"+normalizeFontFamily(bestEmbFace.Info.Family), fam, bestEmbFace)
 		}
@@ -5936,7 +5974,7 @@ func (c *fontCatalog) resolveGlyphNormalized(fam, norm string, effWeight int, ef
 		}
 		if f, gid := res.FindGlyphFallback(targetR, effWeight, effBold, effItalic); f != nil && f != primary && gid != 0 {
 			f = c.applyFaceVariation(f, effWeight, effItalic)
-			c.storeRuneCache(key, f, gid)
+			c.storeRuneCacheGen(key, f, gid, gen)
 			if c.warning != nil && primary != nil {
 				c.warnFontFallback("glyph:"+key.family+"->"+normalizeFontFamily(f.Info.Family), fam, f)
 			}
@@ -5945,17 +5983,17 @@ func (c *fontCatalog) resolveGlyphNormalized(fam, norm string, effWeight int, ef
 	}
 	if primary != nil {
 		if gid, ok := primary.GlyphID(targetR); ok {
-			c.storeRuneCache(key, primary, gid)
+			c.storeRuneCacheGen(key, primary, gid, gen)
 			return primary, gid
 		}
 		if targetR != r {
 			if gid, ok := primary.GlyphID(r); ok {
-				c.storeRuneCache(key, primary, gid)
+				c.storeRuneCacheGen(key, primary, gid, gen)
 				return primary, gid
 			}
 		}
 	}
-	c.storeRuneCache(key, primary, 0)
+	c.storeRuneCacheGen(key, primary, 0, gen)
 	return primary, 0
 }
 
@@ -5991,31 +6029,52 @@ func (c *fontCatalog) evictStyleBucketsLocked() {
 // storeRuneCache 将码点回退结果写入ASCII无锁分桶或并发安全非ASCII映射缓存
 // 入参: key 字体样式与码点组合缓存键, face 命中的字体面, gid 对应字形编号
 func (c *fontCatalog) storeRuneCache(key fontRuneKey, face *basefont.Face, gid uint16) {
+	c.mu.RLock()
+	gen := c.cacheGen
+	c.mu.RUnlock()
+	c.storeRuneCacheGen(key, face, gid, gen)
+}
+
+// storeRuneCacheGen 按缓存代次校验将码点回退结果写入ASCII无锁分桶或并发安全非ASCII映射缓存
+// 入参: key 字体样式与码点组合缓存键, face 命中的字体面, gid 对应字形编号, gen 发起解析时的缓存代次
+func (c *fontCatalog) storeRuneCacheGen(key fontRuneKey, face *basefont.Face, gid uint16, gen uint64) {
 	if key.r >= 0 && key.r < 128 {
 		sKey := fontStyleKey{family: key.family, weight: key.weight, italic: key.italic}
 		c.mu.RLock()
-		bkt := c.styleBuckets[sKey]
-		c.mu.RUnlock()
-		if bkt == nil {
-			c.mu.Lock()
-			if c.styleBuckets == nil {
-				c.styleBuckets = make(map[fontStyleKey]*fontStyleBucket, 16)
-			}
-			bkt = c.styleBuckets[sKey]
-			if bkt == nil {
-				c.evictStyleBucketsLocked()
-				bkt = &fontStyleBucket{}
-				c.styleBuckets[sKey] = bkt
-			}
-			c.mu.Unlock()
+		if c.cacheGen != gen {
+			c.mu.RUnlock()
+			return
 		}
-		rg := &resolvedGlyph{face: face, gid: gid}
-		bkt.ascii[key.r].Store(rg)
+		bkt := c.styleBuckets[sKey]
+		if bkt != nil {
+			bkt.ascii[key.r].Store(&resolvedGlyph{face: face, gid: gid})
+			c.mu.RUnlock()
+			return
+		}
+		c.mu.RUnlock()
+		c.mu.Lock()
+		if c.cacheGen != gen {
+			c.mu.Unlock()
+			return
+		}
+		if c.styleBuckets == nil {
+			c.styleBuckets = make(map[fontStyleKey]*fontStyleBucket, 16)
+		}
+		bkt = c.styleBuckets[sKey]
+		if bkt == nil {
+			c.evictStyleBucketsLocked()
+			bkt = &fontStyleBucket{}
+			c.styleBuckets[sKey] = bkt
+		}
+		bkt.ascii[key.r].Store(&resolvedGlyph{face: face, gid: gid})
+		c.mu.Unlock()
 		return
 	}
 	c.mu.Lock()
-	evictMapBatch(c.runeCache, fontCatalogMaxRuneEntries)
-	c.runeCache[key] = resolvedGlyph{face: face, gid: gid}
+	if c.cacheGen == gen {
+		evictMapBatch(c.runeCache, fontCatalogMaxRuneEntries)
+		c.runeCache[key] = resolvedGlyph{face: face, gid: gid}
+	}
 	c.mu.Unlock()
 }
 
@@ -6083,6 +6142,7 @@ func (c *fontCatalog) resolveCachedStyle(family string, weight int, bold, italic
 	if c != nil {
 		key := fontLineMetricsKey{family: family, weight: weight, bold: bold, italic: italic}
 		c.mu.RLock()
+		gen := c.cacheGen
 		if st, ok := c.styleCache[key]; ok {
 			c.mu.RUnlock()
 			return st
@@ -6096,6 +6156,10 @@ func (c *fontCatalog) resolveCachedStyle(family string, weight int, bold, italic
 		ew, eb, ei := resolveEffectiveStyle(fam, weight, bold, italic)
 		sKey := fontStyleKey{family: norm, weight: ew, italic: ei}
 		c.mu.Lock()
+		if c.cacheGen != gen {
+			c.mu.Unlock()
+			return resolvedFontStyle{fam: fam, norm: norm, effWeight: ew, effBold: eb, effItalic: ei}
+		}
 		if st, ok := c.styleCache[key]; ok {
 			c.mu.Unlock()
 			return st
@@ -7972,9 +8036,11 @@ func (c *fontCatalog) lineMetricsWithWeight(family string, weight int, bold, ita
 	}
 	scale := sizePt / 1000.0
 	var key fontLineMetricsKey
+	var gen uint64
 	if c != nil {
 		key = fontLineMetricsKey{family: family, weight: weight, bold: bold, italic: italic}
 		c.mu.RLock()
+		gen = c.cacheGen
 		if mv, ok := c.lineMetricsCache[key]; ok {
 			c.mu.RUnlock()
 			return mv.asc1000 * scale, mv.desc1000 * scale, mv.gap1000 * scale
@@ -8034,11 +8100,13 @@ func (c *fontCatalog) lineMetricsWithWeight(family string, weight int, bold, ita
 	}
 	if c != nil {
 		c.mu.Lock()
-		if c.lineMetricsCache == nil {
-			c.lineMetricsCache = make(map[fontLineMetricsKey]fontLineMetricsVal, 16)
+		if c.cacheGen == gen {
+			if c.lineMetricsCache == nil {
+				c.lineMetricsCache = make(map[fontLineMetricsKey]fontLineMetricsVal, 16)
+			}
+			evictMapBatch(c.lineMetricsCache, fontCatalogMaxLineMetricsEntries)
+			c.lineMetricsCache[key] = fontLineMetricsVal{asc1000: asc, desc1000: desc, gap1000: gap}
 		}
-		evictMapBatch(c.lineMetricsCache, fontCatalogMaxLineMetricsEntries)
-		c.lineMetricsCache[key] = fontLineMetricsVal{asc1000: asc, desc1000: desc, gap1000: gap}
 		c.mu.Unlock()
 	}
 	return asc * scale, desc * scale, gap * scale

@@ -1400,9 +1400,9 @@ func xlsxAppendFilterColumnBodyXML(buf []byte, fc SheetFilterColumn, pfx string,
 }
 
 // xlsxBuildNamedSheetViewsXML 将Office 365协作命名视图切片按[MS-XLSX] namedSheetViews规范序列化为xl/namedSheetViews/namedSheetView*.xml字节
-// 入参: views 协作命名视图切片
+// 入参: views 协作命名视图切片, sb 样式构建器, srcDxfs 源工作簿原始dxf切片
 // 返回: []byte 标准协作命名视图XML字节切片
-func xlsxBuildNamedSheetViewsXML(views []SheetCollabView) []byte {
+func xlsxBuildNamedSheetViewsXML(views []SheetCollabView, sb *xlsxStyleBuilder, srcDxfs []ConditionalFormatStyle) []byte {
 	var buf []byte
 	buf = append(buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`...)
 	buf = append(buf, `<namedSheetViews xmlns="`+xlsxNSSheetViews+`" xmlns:x="`+xlsxNSMain+`">`...)
@@ -1442,7 +1442,7 @@ func xlsxBuildNamedSheetViewsXML(views []SheetCollabView) []byte {
 		hasSort := len(validSort) > 0
 		hasNsvFilter := filterRef != "" || hasFilterCols || hasSort
 		buf = append(buf, `<namedSheetView name="`...)
-		buf = appendXMLEscaped(buf, name)
+		buf = xlsxAppendXStringXML(buf, name)
 		buf = append(buf, `" id="`...)
 		buf = appendXMLEscaped(buf, id)
 		if !hasNsvFilter {
@@ -1483,7 +1483,7 @@ func xlsxBuildNamedSheetViewsXML(views []SheetCollabView) []byte {
 					continue
 				}
 				buf = append(buf, '>')
-				buf = xlsxAppendFilterColumnBodyXML(buf, fc, "x:", nil, nil)
+				buf = xlsxAppendFilterColumnBodyXML(buf, fc, "x:", sb, srcDxfs)
 				buf = append(buf, `</filter></columnFilter>`...)
 			}
 		}
@@ -1526,6 +1526,23 @@ func xlsxBuildNamedSheetViewsXML(views []SheetCollabView) []byte {
 				if sc.CustomList != "" {
 					buf = append(buf, ` customList="`...)
 					buf = xlsxAppendXStringXML(buf, sc.CustomList)
+					buf = append(buf, '"')
+				}
+				if mapped, ok := xlsxRemapDXFID(sb, srcDxfs, sc.HasDXFID, sc.DXFID); ok {
+					buf = append(buf, ` dxfId="`...)
+					buf = strconv.AppendInt(buf, int64(mapped), 10)
+					buf = append(buf, '"')
+				} else if sc.Color != nil && sb != nil {
+					var dxf ConditionalFormatStyle
+					cCopy := *sc.Color
+					if strings.EqualFold(sc.SortBy, "fontColor") {
+						dxf.FontColor = &cCopy
+					} else {
+						dxf.FillColor = &cCopy
+					}
+					dxfID := sb.addDXF(dxf)
+					buf = append(buf, ` dxfId="`...)
+					buf = strconv.AppendInt(buf, int64(dxfID), 10)
 					buf = append(buf, '"')
 				}
 				if sc.IconSet != "" {
@@ -12080,7 +12097,7 @@ func xlsxBuildOPC(wb *Workbook, cfg writeConfig) (*opcWriter, error) {
 			sheetViewSeq++
 			svStr := strconv.Itoa(sheetViewSeq)
 			svPart := "xl/namedSheetViews/namedSheetView" + svStr + ".xml"
-			opc.addPart(svPart, xlsxCTSheetViews, xlsxBuildNamedSheetViewsXML(sh.CollabViews))
+			opc.addPart(svPart, xlsxCTSheetViews, xlsxBuildNamedSheetViewsXML(sh.CollabViews, sb, wb.srcDxfs))
 			rid := allocSheetRID()
 			opc.addPartRel(sheetPart, rid, xlsxRelSheetView, "../namedSheetViews/namedSheetView"+svStr+".xml")
 			managedParts[normalizeOPCPartName(svPart)] = true
@@ -13311,7 +13328,7 @@ func xlsxRenameSheetInFormula(formula, oldName, newName string) string {
 			}
 			if i < n && formula[i] == '!' {
 				token := raw.String()
-				if !strings.HasPrefix(token, "[") {
+				if !strings.ContainsAny(token, "[]\\/") {
 					if strings.EqualFold(token, oldName) {
 						out.WriteString(xlsxQuoteSheetName(newName))
 						out.WriteByte('!')
@@ -13376,7 +13393,7 @@ func xlsxRenameSheetInFormula(formula, oldName, newName string) string {
 						changed = true
 					}
 					if changed {
-						needsQ := strings.ContainsAny(left, " '+-*/=!&(),:;") || strings.ContainsAny(right, " '+-*/=!&(),:;")
+						needsQ := xlsxSheetNameNeedsQuotes(left) || xlsxSheetNameNeedsQuotes(right)
 						if needsQ {
 							out.WriteByte('\'')
 							out.WriteString(strings.ReplaceAll(left, "'", "''"))
@@ -13401,6 +13418,64 @@ func xlsxRenameSheetInFormula(formula, oldName, newName string) string {
 		i++
 	}
 	return out.String()
+}
+
+// xlsxSheetNameNeedsQuotes 判断工作表名在Excel公式引用或3D工作表引用中是否必须使用单引号包裹
+// 入参: name 原始工作表名称
+// 返回: bool 是否需要单引号包裹
+func xlsxSheetNameNeedsQuotes(name string) bool {
+	if name == "" {
+		return true
+	}
+	if strings.EqualFold(name, "TRUE") || strings.EqualFold(name, "FALSE") {
+		return true
+	}
+	c0 := name[0]
+	if (c0 >= '0' && c0 <= '9') || c0 == '.' {
+		return true
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isIdent := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c >= 0x80
+		if !isIdent {
+			return true
+		}
+	}
+	if _, _, err := CellNameToCoordinates(name); err == nil {
+		return true
+	}
+	up := strings.ToUpper(name)
+	if up == "R" || up == "C" {
+		return true
+	}
+	if up[0] == 'R' || up[0] == 'C' {
+		pos := 1
+		if up[0] == 'R' {
+			for pos < len(up) && up[pos] >= '0' && up[pos] <= '9' {
+				pos++
+			}
+			if pos == len(up) {
+				return true
+			}
+			if up[pos] == 'C' {
+				pos++
+				for pos < len(up) && up[pos] >= '0' && up[pos] <= '9' {
+					pos++
+				}
+				if pos == len(up) {
+					return true
+				}
+			}
+		} else {
+			for pos < len(up) && up[pos] >= '0' && up[pos] <= '9' {
+				pos++
+			}
+			if pos == len(up) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // xlsxEstimateTextLineWidthPt 基于字符宽窄、字号与粗体估算单行文本的渲染宽度（单位pt）
@@ -13562,6 +13637,30 @@ func xlsxFindSheetText(s *Sheet, sheetIdx int, query string, out *[]CellTextMatc
 		for _, c := range xlsxSortedColKeys(cols) {
 			txt := xlsxCellSearchText(cols[c])
 			if txt != "" && strings.Contains(txt, query) {
+				*out = append(*out, CellTextMatch{
+					SheetIndex: sheetIdx,
+					SheetName:  s.Name,
+					Row:        r,
+					Col:        c,
+					Ref:        xlsxFormatCellRef(r, c),
+					Text:       txt,
+				})
+			}
+		}
+	}
+}
+
+// xlsxFindSheetTextRegexp 按行列升序在单个工作表中查找匹配正则表达式的全部单元格
+// 入参: s 目标工作表对象, sheetIdx 工作表零基索引, re 已编译正则表达式, out 命中结果追加切片指针
+func xlsxFindSheetTextRegexp(s *Sheet, sheetIdx int, re *regexp.Regexp, out *[]CellTextMatch) {
+	if s == nil || re == nil || len(s.Rows) == 0 {
+		return
+	}
+	for _, r := range xlsxSortedRowKeys(s.Rows) {
+		cols := s.Rows[r]
+		for _, c := range xlsxSortedColKeys(cols) {
+			txt := xlsxCellSearchText(cols[c])
+			if txt != "" && re.MatchString(txt) {
 				*out = append(*out, CellTextMatch{
 					SheetIndex: sheetIdx,
 					SheetName:  s.Name,
@@ -19446,12 +19545,48 @@ func (wb *Workbook) RenameSheet(oldName, newName string) error {
 				sh.SparklineGroups[i].DateAxisFormula = renameFn(sh.SparklineGroups[i].DateAxisFormula)
 			}
 		}
+		for i := range sh.rangeHyperlinks {
+			if sh.rangeHyperlinks[i].location != "" {
+				sh.rangeHyperlinks[i].location = renameFn(sh.rangeHyperlinks[i].location)
+			}
+		}
 		for i := range sh.Charts {
-			if sh.Charts[i].Chart == nil {
+			ch := sh.Charts[i].Chart
+			if ch == nil {
 				continue
 			}
-			for j := range sh.Charts[i].Chart.Series {
-				xlsxRewriteChartSeriesFormulas(&sh.Charts[i].Chart.Series[j], renameFn)
+			chartChanged := false
+			renameChart := func(expr string) string {
+				upd := renameFn(expr)
+				if upd != expr {
+					chartChanged = true
+				}
+				return upd
+			}
+			if ch.TitleFormula != "" {
+				ch.TitleFormula = renameChart(ch.TitleFormula)
+			}
+			for j := range ch.Series {
+				xlsxRewriteChartSeriesFormulas(&ch.Series[j], renameChart)
+			}
+			if chartChanged {
+				if len(ch.Series) > 0 {
+					ch.RawXML = nil
+					ch.hasOrigFingerprint = false
+					ch.hasOrigSeriesFingerprint = false
+				} else if len(ch.RawXML) > 0 {
+					ch.RawXML, _ = xlsxRewriteRawChartFormulaXML(ch.RawXML, renameFn)
+				}
+			} else if len(ch.RawXML) > 0 {
+				if upd, ok := xlsxRewriteRawChartFormulaXML(ch.RawXML, renameFn); ok {
+					if len(ch.Series) > 0 {
+						ch.RawXML = nil
+						ch.hasOrigFingerprint = false
+						ch.hasOrigSeriesFingerprint = false
+					} else {
+						ch.RawXML = upd
+					}
+				}
 			}
 		}
 		for i := range sh.FormControls {
@@ -22169,6 +22304,22 @@ func (wb *Workbook) FindText(query string) []CellTextMatch {
 	for si, sh := range wb.Sheets {
 		if sh != nil {
 			xlsxFindSheetText(sh, si, query, &matches)
+		}
+	}
+	return matches
+}
+
+// FindTextRegexp 使用已编译正则表达式在整份工作簿全部工作表中查找匹配单元格位置与文本内容
+// 入参: re 编译后的正则表达式
+// 返回: []CellTextMatch 命中单元格结果切片
+func (wb *Workbook) FindTextRegexp(re *regexp.Regexp) []CellTextMatch {
+	if wb == nil || re == nil {
+		return nil
+	}
+	var matches []CellTextMatch
+	for si, sh := range wb.Sheets {
+		if sh != nil {
+			xlsxFindSheetTextRegexp(sh, si, re, &matches)
 		}
 	}
 	return matches
@@ -24955,6 +25106,20 @@ func (s *Sheet) shiftAxisMetadata(isRow bool, at, delta int) {
 		}
 		return xlsxAdjustFormulaForInsertDeleteSheetWithCtx(loc, curSheet, targetName, isRow, at, delta, rewriteCtx)
 	}
+	shiftDataTableInput := func(ref, curSheet string, delFlag *bool) (string, bool) {
+		if ref == "" {
+			return "", false
+		}
+		adj := xlsxAdjustFormulaForInsertDeleteSheetWithCtx(ref, curSheet, targetName, isRow, at, delta, rewriteCtx)
+		if strings.Contains(adj, "#REF!") {
+			*delFlag = true
+			return "", true
+		}
+		if adj != ref {
+			return adj, true
+		}
+		return ref, false
+	}
 	selfMasters := xlsxCollectSharedFormulaMasters(s)
 	shiftCellFormulaMeta := func(origR, origC int, cell *Cell) {
 		resolved, wasShared := xlsxResolveSharedCellFormula(selfMasters, origR, origC, *cell)
@@ -24969,6 +25134,16 @@ func (s *Sheet) shiftAxisMetadata(isRow bool, at, delta int) {
 		}
 		if cell.LinkLocation != "" {
 			cell.LinkLocation = shiftLinkLoc(cell.LinkLocation, targetName)
+		}
+		if cell.DataTableR1 != "" {
+			if nr1, ok1 := shiftDataTableInput(cell.DataTableR1, targetName, &cell.DataTableDel1); ok1 {
+				cell.DataTableR1 = nr1
+			}
+		}
+		if cell.DataTableR2 != "" {
+			if nr2, ok2 := shiftDataTableInput(cell.DataTableR2, targetName, &cell.DataTableDel2); ok2 {
+				cell.DataTableR2 = nr2
+			}
 		}
 		if cell.SpillRef != "" {
 			cell.SpillRef = ""
@@ -25563,6 +25738,108 @@ func (s *Sheet) shiftAxisMetadata(isRow bool, at, delta int) {
 			s.SortState.Conditions = keptConds
 		}
 	}
+	if len(s.rangeHyperlinks) > 0 {
+		keptHL := s.rangeHyperlinks[:0]
+		for _, rhl := range s.rangeHyperlinks {
+			adj, valid := xlsxAdjustCellRange(rhl.rng, isRow, at, delta)
+			if !valid {
+				continue
+			}
+			rhl.rng = adj
+			if rhl.location != "" {
+				rhl.location = shiftLinkLoc(rhl.location, targetName)
+			}
+			keptHL = append(keptHL, rhl)
+		}
+		s.rangeHyperlinks = keptHL
+	}
+	if len(s.CollabViews) > 0 {
+		adjustViewSort := func(ss *SheetSortState) (*SheetSortState, bool) {
+			if ss == nil {
+				return nil, false
+			}
+			changed := false
+			if ss.Ref != "" {
+				nr, ok2 := xlsxAdjustRangeRefText(ss.Ref, isRow, at, delta)
+				if !ok2 {
+					return nil, true
+				}
+				if nr != ss.Ref {
+					ss.Ref = nr
+					changed = true
+				}
+			}
+			if len(ss.Conditions) > 0 {
+				keptConds := ss.Conditions[:0]
+				for _, cond := range ss.Conditions {
+					if cond.Ref != "" {
+						nr, ok2 := xlsxAdjustRangeRefText(cond.Ref, isRow, at, delta)
+						if !ok2 {
+							changed = true
+							continue
+						}
+						if nr != cond.Ref {
+							cond.Ref = nr
+							changed = true
+						}
+					}
+					keptConds = append(keptConds, cond)
+				}
+				ss.Conditions = keptConds
+			}
+			return ss, changed
+		}
+		adjustViewFilter := func(af *SheetAutoFilter) (*SheetAutoFilter, bool) {
+			if af == nil || af.Ref == "" {
+				return af, false
+			}
+			oldM, okM := xlsxParseRangeRef(af.Ref)
+			if !okM {
+				return af, false
+			}
+			newM, valid := xlsxAdjustCellRange(oldM, isRow, at, delta)
+			if !valid {
+				return nil, true
+			}
+			changed := false
+			newRef := xlsxFormatRangeRef(newM)
+			if newRef != af.Ref {
+				af.Ref = newRef
+				changed = true
+			}
+			if !isRow && len(af.FilterColumns) > 0 {
+				keptFC := af.FilterColumns[:0]
+				for _, fc := range af.FilterColumns {
+					absCol := oldM.StartCol + fc.ColID
+					if newAbs, okC := shiftKey(absCol); okC && newAbs >= newM.StartCol && newAbs <= newM.EndCol {
+						newColID := newAbs - newM.StartCol
+						if newColID != fc.ColID {
+							fc.ColID = newColID
+							changed = true
+						}
+						keptFC = append(keptFC, fc)
+					} else {
+						changed = true
+					}
+				}
+				af.FilterColumns = keptFC
+			}
+			var ssChanged bool
+			af.SortState, ssChanged = adjustViewSort(af.SortState)
+			if ssChanged {
+				changed = true
+			}
+			return af, changed
+		}
+		for i := range s.CollabViews {
+			var afChanged, ssChanged bool
+			s.CollabViews[i].AutoFilter, afChanged = adjustViewFilter(s.CollabViews[i].AutoFilter)
+			s.CollabViews[i].SortState, ssChanged = adjustViewSort(s.CollabViews[i].SortState)
+			if afChanged || ssChanged {
+				s.CollabViews[i].RawXML = nil
+			}
+		}
+	}
 	for i := range s.Slicers {
 		xlsxAdjustAnchorForInsertDelete(isRow, at, delta, &s.Slicers[i].FromCol, &s.Slicers[i].FromRow, &s.Slicers[i].ToCol, &s.Slicers[i].ToRow, s.Slicers[i].OneCell, s.Slicers[i].Absolute)
 	}
@@ -25663,12 +25940,41 @@ func (s *Sheet) shiftAxisMetadata(isRow bool, at, delta int) {
 	}
 	for i := range s.Charts {
 		xlsxAdjustAnchorForInsertDelete(isRow, at, delta, &s.Charts[i].FromCol, &s.Charts[i].FromRow, &s.Charts[i].ToCol, &s.Charts[i].ToRow, s.Charts[i].OneCell, s.Charts[i].Absolute)
-		if s.Charts[i].Chart != nil {
-			adjFn := func(expr string) string {
-				return xlsxAdjustFormulaForInsertDeleteSheetWithCtx(expr, targetName, targetName, isRow, at, delta, rewriteCtx)
+		ch := s.Charts[i].Chart
+		if ch == nil {
+			continue
+		}
+		chartChanged := false
+		adjFn := func(expr string) string {
+			upd := xlsxAdjustFormulaForInsertDeleteSheetWithCtx(expr, targetName, targetName, isRow, at, delta, rewriteCtx)
+			if upd != expr {
+				chartChanged = true
 			}
-			for j := range s.Charts[i].Chart.Series {
-				xlsxRewriteChartSeriesFormulas(&s.Charts[i].Chart.Series[j], adjFn)
+			return upd
+		}
+		if ch.TitleFormula != "" {
+			ch.TitleFormula = adjFn(ch.TitleFormula)
+		}
+		for j := range ch.Series {
+			xlsxRewriteChartSeriesFormulas(&ch.Series[j], adjFn)
+		}
+		if chartChanged {
+			if len(ch.Series) > 0 {
+				ch.RawXML = nil
+				ch.hasOrigFingerprint = false
+				ch.hasOrigSeriesFingerprint = false
+			} else if len(ch.RawXML) > 0 {
+				ch.RawXML, _ = xlsxRewriteRawChartFormulaXML(ch.RawXML, adjFn)
+			}
+		} else if len(ch.RawXML) > 0 {
+			if upd, ok := xlsxRewriteRawChartFormulaXML(ch.RawXML, adjFn); ok {
+				if len(ch.Series) > 0 {
+					ch.RawXML = nil
+					ch.hasOrigFingerprint = false
+					ch.hasOrigSeriesFingerprint = false
+				} else {
+					ch.RawXML = upd
+				}
 			}
 		}
 	}
@@ -25754,9 +26060,26 @@ func (s *Sheet) shiftAxisMetadata(isRow bool, at, delta int) {
 							changed = true
 						}
 					}
+					if cell.DataTableR1 != "" {
+						if nr1, ok1 := shiftDataTableInput(cell.DataTableR1, oName, &cell.DataTableDel1); ok1 {
+							cell.DataTableR1 = nr1
+							changed = true
+						}
+					}
+					if cell.DataTableR2 != "" {
+						if nr2, ok2 := shiftDataTableInput(cell.DataTableR2, oName, &cell.DataTableDel2); ok2 {
+							cell.DataTableR2 = nr2
+							changed = true
+						}
+					}
 					if changed {
 						cols[c] = cell
 					}
+				}
+			}
+			for hi := range other.rangeHyperlinks {
+				if other.rangeHyperlinks[hi].location != "" {
+					other.rangeHyperlinks[hi].location = shiftLinkLoc(other.rangeHyperlinks[hi].location, oName)
 				}
 			}
 			for fci := range other.FormControls {
@@ -25798,14 +26121,42 @@ func (s *Sheet) shiftAxisMetadata(isRow bool, at, delta int) {
 				}
 			}
 			for chi := range other.Charts {
-				if other.Charts[chi].Chart == nil {
+				ch := other.Charts[chi].Chart
+				if ch == nil {
 					continue
 				}
+				chartChanged := false
 				adjFn := func(expr string) string {
-					return xlsxAdjustFormulaForInsertDeleteSheetWithCtx(expr, oName, targetName, isRow, at, delta, rewriteCtx)
+					upd := xlsxAdjustFormulaForInsertDeleteSheetWithCtx(expr, oName, targetName, isRow, at, delta, rewriteCtx)
+					if upd != expr {
+						chartChanged = true
+					}
+					return upd
 				}
-				for sj := range other.Charts[chi].Chart.Series {
-					xlsxRewriteChartSeriesFormulas(&other.Charts[chi].Chart.Series[sj], adjFn)
+				if ch.TitleFormula != "" {
+					ch.TitleFormula = adjFn(ch.TitleFormula)
+				}
+				for sj := range ch.Series {
+					xlsxRewriteChartSeriesFormulas(&ch.Series[sj], adjFn)
+				}
+				if chartChanged {
+					if len(ch.Series) > 0 {
+						ch.RawXML = nil
+						ch.hasOrigFingerprint = false
+						ch.hasOrigSeriesFingerprint = false
+					} else if len(ch.RawXML) > 0 {
+						ch.RawXML, _ = xlsxRewriteRawChartFormulaXML(ch.RawXML, adjFn)
+					}
+				} else if len(ch.RawXML) > 0 {
+					if upd, ok := xlsxRewriteRawChartFormulaXML(ch.RawXML, adjFn); ok {
+						if len(ch.Series) > 0 {
+							ch.RawXML = nil
+							ch.hasOrigFingerprint = false
+							ch.hasOrigSeriesFingerprint = false
+						} else {
+							ch.RawXML = upd
+						}
+					}
 				}
 			}
 			for pi := range other.PivotTables {
@@ -25897,6 +26248,18 @@ func (s *Sheet) FindText(query string) []CellTextMatch {
 	}
 	var matches []CellTextMatch
 	xlsxFindSheetText(s, xlsxResolveSheetIndex(s), query, &matches)
+	return matches
+}
+
+// FindTextRegexp 使用已编译正则表达式在当前工作表中按行列升序查找匹配单元格位置与文本内容
+// 入参: re 编译后的正则表达式
+// 返回: []CellTextMatch 命中单元格结果切片
+func (s *Sheet) FindTextRegexp(re *regexp.Regexp) []CellTextMatch {
+	if s == nil || re == nil {
+		return nil
+	}
+	var matches []CellTextMatch
+	xlsxFindSheetTextRegexp(s, xlsxResolveSheetIndex(s), re, &matches)
 	return matches
 }
 
